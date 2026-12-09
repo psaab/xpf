@@ -212,9 +212,12 @@ pub(in crate::afxdp) fn enforce_ha_resolution_snapshot(
             &resolution,
         ) {
             true => resolution,
+            // #19236: retain sibling `route_mtu` alongside `source_ifindex` so
+            // `#16216` DiscardRoute->FabricRedirect rescue preserves any route
+            // MTU constraint; clear `transport_route_mtu` so no tunnel/flag
+            // bits sit on DiscardRoute.
             false => ForwardingResolution {
                 disposition: ForwardingDisposition::DiscardRoute,
-                route_mtu: 0,
                 transport_route_mtu: 0,
                 ..resolution
             },
@@ -283,8 +286,6 @@ pub(in crate::afxdp) fn enforce_ha_resolution_snapshot(
         {
             return ForwardingResolution {
                 disposition: ForwardingDisposition::HAInactive,
-                route_mtu: 0,
-                transport_route_mtu: 0,
                 ..resolution
             };
         }
@@ -293,16 +294,12 @@ pub(in crate::afxdp) fn enforce_ha_resolution_snapshot(
     let Some(group) = ha_state.get(&owner_rg_id) else {
         return ForwardingResolution {
             disposition: ForwardingDisposition::HAInactive,
-            route_mtu: 0,
-            transport_route_mtu: 0,
             ..resolution
         };
     };
     if !group.is_forwarding_active(now_secs) {
         return ForwardingResolution {
             disposition: ForwardingDisposition::HAInactive,
-            route_mtu: 0,
-            transport_route_mtu: 0,
             ..resolution
         };
     }
@@ -324,8 +321,6 @@ pub(in crate::afxdp) fn enforce_ha_resolution_snapshot(
         else {
             return ForwardingResolution {
                 disposition: ForwardingDisposition::HAInactive,
-                route_mtu: 0,
-                transport_route_mtu: 0,
                 ..resolution
             };
         };
@@ -340,8 +335,6 @@ pub(in crate::afxdp) fn enforce_ha_resolution_snapshot(
             let Some(next_hop) = resolution.next_hop else {
                 return ForwardingResolution {
                     disposition: ForwardingDisposition::HAInactive,
-                    route_mtu: 0,
-                    transport_route_mtu: 0,
                     ..resolution
                 };
             };
@@ -380,8 +373,6 @@ pub(in crate::afxdp) fn enforce_ha_resolution_snapshot(
         let Some(outer_rg_id) = outer_rg_id else {
             return ForwardingResolution {
                 disposition: ForwardingDisposition::HAInactive,
-                route_mtu: 0,
-                transport_route_mtu: 0,
                 ..resolution
             };
         };
@@ -396,8 +387,6 @@ pub(in crate::afxdp) fn enforce_ha_resolution_snapshot(
         {
             return ForwardingResolution {
                 disposition: ForwardingDisposition::HAInactive,
-                route_mtu: 0,
-                transport_route_mtu: 0,
                 ..resolution
             };
         }

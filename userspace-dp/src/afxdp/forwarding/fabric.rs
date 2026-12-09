@@ -919,6 +919,202 @@ pub(in crate::afxdp) fn redirect_via_fabric_if_needed(
 /// redirect it across the fabric instead of stranding it as a drop
 /// on the split node. Operator discards never carry the stamp and
 /// never rescue; fabric ingress never re-redirects.
+/// #19236: derive the pre-redirect peer-owned egress MTU summary for a
+/// `FabricRedirect` resolution so the redirecting node sizes PMTUD against the
+/// real peer-owned egress (plain interface/route MTU, cluster-terminal
+/// would-be egress, GRE inner MTU, WireGuard per-peer inner MTU, or NAT64
+/// miss) rather than only the jumbo fabric link MTU.
+fn derive_tunnel_peer_mtu(
+    forwarding: &ForwardingState,
+    mut pre: ForwardingResolution,
+    inner_dst: Option<IpAddr>,
+    dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
+    is_nat64_miss: bool,
+) -> FabricRedirectPeerMtu {
+    let Some(endpoint) = forwarding.tunnel_endpoints.get(&pre.tunnel_endpoint_id) else {
+        return FabricRedirectPeerMtu {
+            mtu: 0,
+            uses_native_tunnel: true,
+            sub1280_v4_outer_tunnel: false,
+            is_nat64: is_nat64_miss,
+        };
+    };
+    match endpoint.kind {
+        TunnelKind::Gre => {
+            if pre.tx_ifindex <= 0
+                && let Some(outer) =
+                    super::resolve_tunnel_outer(forwarding, dynamic_neighbors, pre.tunnel_endpoint_id, 0)
+            {
+                pre.tx_ifindex = outer.resolution.tx_ifindex;
+                pre.tx_vlan_id = outer.resolution.tx_vlan_id;
+                pre.transport_route_mtu = outer.resolution.route_mtu;
+                pre.outer_egress_ifindex = outer.resolution.egress_ifindex;
+            }
+            let pre_decision = SessionDecision {
+                resolution: pre,
+                nat: NatDecision::default(),
+                install_table_domain: 0,
+                install_table_check: 0,
+            };
+            let inner = super::native_gre_inner_mtu(forwarding, &pre_decision);
+            let mtu = if inner == 0 {
+                0
+            } else {
+                super::min_nonzero_mtu(inner, pre.route_mtu as usize)
+            };
+            let outer_mtu = super::tunnel_outer_mtu(forwarding, &pre_decision, endpoint);
+            let sub1280_v4_outer_tunnel =
+                endpoint.outer_family == libc::AF_INET && outer_mtu > 20 && mtu > 0 && mtu < 1280;
+            FabricRedirectPeerMtu {
+                mtu: mtu.min(u32::MAX as usize) as u32,
+                uses_native_tunnel: true,
+                sub1280_v4_outer_tunnel,
+                is_nat64: is_nat64_miss,
+            }
+        }
+        TunnelKind::WireGuard => {
+            let pre_decision = SessionDecision {
+                resolution: pre,
+                nat: NatDecision::default(),
+                install_table_domain: 0,
+                install_table_check: 0,
+            };
+            let (outer_family, outer_mtu) = crate::afxdp::frame::wg_selected_peer_outer(
+                &pre_decision,
+                forwarding,
+                endpoint,
+                inner_dst,
+                dynamic_neighbors,
+            );
+            let inner = crate::afxdp::wg::mss::wg_inner_mtu(outer_family, outer_mtu);
+            let mtu = if inner == 0 {
+                0
+            } else {
+                super::min_nonzero_mtu(inner, pre.route_mtu as usize)
+            };
+            let sub1280_v4_outer_tunnel =
+                outer_family == libc::AF_INET && outer_mtu > 20 && mtu > 0 && mtu < 1280;
+            FabricRedirectPeerMtu {
+                mtu: mtu.min(u32::MAX as usize) as u32,
+                uses_native_tunnel: true,
+                sub1280_v4_outer_tunnel,
+                is_nat64: is_nat64_miss,
+            }
+        }
+        TunnelKind::Unknown => FabricRedirectPeerMtu {
+            mtu: 0,
+            uses_native_tunnel: true,
+            sub1280_v4_outer_tunnel: false,
+            is_nat64: is_nat64_miss,
+        },
+    }
+}
+
+pub(in crate::afxdp) fn derive_fabric_redirect_peer_mtu(
+    forwarding: &ForwardingState,
+    pre_redirect: ForwardingResolution,
+    inner_dst: Option<IpAddr>,
+    dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
+    is_nat64_miss: bool,
+) -> FabricRedirectPeerMtu {
+    if pre_redirect.disposition == ForwardingDisposition::FabricRedirect {
+        let mut carried = pre_redirect.fabric_redirect_peer_mtu();
+        carried.is_nat64 |= is_nat64_miss;
+        return carried;
+    }
+    if pre_redirect.tunnel_endpoint_id != 0 {
+        return derive_tunnel_peer_mtu(
+            forwarding,
+            pre_redirect,
+            inner_dst,
+            dynamic_neighbors,
+            is_nat64_miss,
+        );
+    }
+    if pre_redirect.egress_ifindex <= 0 && pre_redirect.source_ifindex > 0 {
+        if let Some(&tid) = forwarding
+            .tunnel_endpoint_by_ifindex
+            .get(&pre_redirect.source_ifindex)
+            && tid != 0
+        {
+            let mut pre_tun = pre_redirect;
+            pre_tun.tunnel_endpoint_id = tid;
+            pre_tun.egress_ifindex = pre_redirect.source_ifindex;
+            return derive_tunnel_peer_mtu(
+                forwarding,
+                pre_tun,
+                inner_dst,
+                dynamic_neighbors,
+                is_nat64_miss,
+            );
+        }
+        if ingress_is_fabric(forwarding, pre_redirect.source_ifindex) {
+            return FabricRedirectPeerMtu {
+                mtu: 0,
+                uses_native_tunnel: false,
+                sub1280_v4_outer_tunnel: false,
+                is_nat64: is_nat64_miss,
+            };
+        }
+        let iface_mtu = forwarding
+            .egress
+            .get(&pre_redirect.source_ifindex)
+            .map(|e| e.mtu)
+            .unwrap_or(0);
+        let mtu = super::min_nonzero_mtu(iface_mtu, pre_redirect.route_mtu as usize);
+        return FabricRedirectPeerMtu {
+            mtu: mtu.min(u32::MAX as usize) as u32,
+            uses_native_tunnel: false,
+            sub1280_v4_outer_tunnel: false,
+            is_nat64: is_nat64_miss,
+        };
+    }
+    if pre_redirect.egress_ifindex > 0 && ingress_is_fabric(forwarding, pre_redirect.egress_ifindex)
+    {
+        return FabricRedirectPeerMtu {
+            mtu: 0,
+            uses_native_tunnel: false,
+            sub1280_v4_outer_tunnel: false,
+            is_nat64: is_nat64_miss,
+        };
+    }
+    let iface_mtu = forwarding
+        .egress
+        .get(&pre_redirect.egress_ifindex)
+        .or_else(|| forwarding.egress.get(&pre_redirect.tx_ifindex))
+        .map(|e| e.mtu)
+        .unwrap_or(0);
+    let mtu = super::min_nonzero_mtu(iface_mtu, pre_redirect.route_mtu as usize);
+    FabricRedirectPeerMtu {
+        mtu: mtu.min(u32::MAX as usize) as u32,
+        uses_native_tunnel: false,
+        sub1280_v4_outer_tunnel: false,
+        is_nat64: is_nat64_miss,
+    }
+}
+
+#[inline]
+pub(in crate::afxdp) fn stamp_fabric_redirect_peer_mtu(
+    mut redirect: ForwardingResolution,
+    forwarding: &ForwardingState,
+    pre_redirect: ForwardingResolution,
+    inner_dst: Option<IpAddr>,
+    dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
+    is_nat64_miss: bool,
+) -> ForwardingResolution {
+    if redirect.disposition == ForwardingDisposition::FabricRedirect {
+        let peer_mtu = derive_fabric_redirect_peer_mtu(
+            forwarding,
+            pre_redirect,
+            inner_dst,
+            dynamic_neighbors,
+            is_nat64_miss,
+        );
+        redirect.apply_fabric_redirect_peer_mtu(peer_mtu);
+    }
+    redirect
+}
+
 pub(in crate::afxdp) fn redirect_via_fabric_if_needed_at(
     forwarding: &ForwardingState,
     ha_state: &BTreeMap<i32, HAGroupRuntime>,
@@ -939,7 +1135,11 @@ pub(in crate::afxdp) fn redirect_via_fabric_if_needed_at(
     if ingress_is_fabric(forwarding, ingress_ifindex) {
         return resolution;
     }
-    resolve_fabric_redirect_for_ingress_zone(forwarding, ingress_zone_id).unwrap_or(resolution)
+    resolve_fabric_redirect_for_ingress_zone(forwarding, ingress_zone_id)
+        .map(|redirect| {
+            stamp_fabric_redirect_peer_mtu(redirect, forwarding, resolution, None, None, false)
+        })
+        .unwrap_or(resolution)
 }
 
 #[cfg(test)]

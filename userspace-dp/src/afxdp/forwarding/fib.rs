@@ -1386,8 +1386,13 @@ fn lookup_forwarding_resolution_v4_inner(
                     // #15742: stamp the selected forwarding default's
                     // gateway ifindex before the terminal zeroes the
                     // egress, so HA enforcement can attribute the
-                    // would-be egress RG for this destination
-                    resolution.source_ifindex = select_source_ifindex_v4(state, ip, table);
+                    // would-be egress RG for this destination.
+                    // #19236: also preserve the forwarding sibling's route MTU
+                    // so split-RG fabric redirect PMTUD sees route constraints.
+                    let (source_ifindex, source_route_mtu) =
+                        select_source_ifindex_and_mtu_v4(state, ip, table);
+                    resolution.source_ifindex = source_ifindex;
+                    resolution.route_mtu = source_route_mtu;
                 }
                 return selected_route_lookup_result(state, table, resolution);
             }
@@ -1765,8 +1770,11 @@ fn lookup_forwarding_resolution_v6_inner(
                     outer_egress_ifindex: 0,
                 };
                 if route.cluster_terminal() {
-                    // #15742: see the v4 twin.
-                    resolution.source_ifindex = select_source_ifindex_v6(state, ip, table);
+                    // #15742 / #19236: see the v4 twin.
+                    let (source_ifindex, source_route_mtu) =
+                        select_source_ifindex_and_mtu_v6(state, ip, table);
+                    resolution.source_ifindex = source_ifindex;
+                    resolution.route_mtu = source_route_mtu;
                 }
                 return selected_route_lookup_result(state, table, resolution);
             }
@@ -2590,7 +2598,11 @@ fn connected_lpm_ifindex_ledger_v6(state: &ForwardingState, ip: Ipv6Addr, table:
 /// zeroes it, so HA enforcement can attribute the destination's
 /// would-be RG. Returns 0 when no forwarding row or connected prefix
 /// matches.
-pub(super) fn select_source_ifindex_v4(state: &ForwardingState, ip: Ipv4Addr, table: &str) -> i32 {
+pub(super) fn select_source_ifindex_and_mtu_v4(
+    state: &ForwardingState,
+    ip: Ipv4Addr,
+    table: &str,
+) -> (i32, u32) {
     let connected = state
         .connected_v4
         .iter()
@@ -2606,13 +2618,13 @@ pub(super) fn select_source_ifindex_v4(state: &ForwardingState, ip: Ipv4Addr, ta
         if let Some(first) = iter.next() {
             if let Some(conn) = connected {
                 if conn.prefix.prefix_len() >= first.prefix.prefix_len() {
-                    return conn.ifindex;
+                    return (conn.ifindex, 0);
                 }
             }
             // Same live-tier rule as select_v4_route: first row with a
             // live member wins; otherwise remember the preferred row's
             // drivable member.
-            let mut fallback_ifindex = 0;
+            let mut fallback: (i32, u32) = (0, 0);
             for route in std::iter::once(first).chain(iter) {
                 let hash = ecmp_hash_v4(ip);
                 match select_route_next_hop_with_status(
@@ -2623,18 +2635,18 @@ pub(super) fn select_source_ifindex_v4(state: &ForwardingState, ip: Ipv4Addr, ta
                     |nh| nh.ifindex > 0 && !nh.link_down && state.egress.contains_key(&nh.ifindex),
                     |nh| nh.is_drivable(),
                 ) {
-                    Some((nh, true)) => return nh.ifindex,
-                    Some((nh, false)) if fallback_ifindex == 0 && nh.is_drivable() => {
-                        fallback_ifindex = nh.ifindex;
+                    Some((nh, true)) => return (nh.ifindex, route.mtu),
+                    Some((nh, false)) if fallback.0 == 0 && nh.is_drivable() => {
+                        fallback = (nh.ifindex, route.mtu);
                     }
                     _ => {}
                 }
             }
-            if fallback_ifindex > 0 {
-                return fallback_ifindex;
+            if fallback.0 > 0 {
+                return fallback;
             }
             if let Some(conn) = connected {
-                return conn.ifindex;
+                return (conn.ifindex, 0);
             }
         }
     }
@@ -2653,7 +2665,7 @@ pub(super) fn select_source_ifindex_v4(state: &ForwardingState, ip: Ipv4Addr, ta
                 if let Some(gw) = nh.next_hop {
                     let owner = connected_lpm_ifindex_v4(state, gw, table);
                     if owner > 0 && !state.egress_link_down.contains(&owner) {
-                        return owner;
+                        return (owner, route.mtu);
                     }
                 }
             }
@@ -2664,17 +2676,22 @@ pub(super) fn select_source_ifindex_v4(state: &ForwardingState, ip: Ipv4Addr, ta
     // off-link lookups return above without scanning `connected_v4_by_ifindex`.
     // Keep the lazy ledger fallback only for hand-built test fixtures that
     // populate `connected_v4_by_ifindex` without `connected_v4`.
-    connected
+    let ifindex = connected
         .map(|conn| conn.ifindex)
         .or_else(|| {
             let by_ifindex = connected_lpm_ifindex_v4(state, ip, table);
             (by_ifindex > 0).then_some(by_ifindex)
         })
-        .unwrap_or(0)
+        .unwrap_or(0);
+    (ifindex, 0)
 }
 
-/// #15742: v6 twin of `select_source_ifindex_v4`.
-pub(super) fn select_source_ifindex_v6(state: &ForwardingState, ip: Ipv6Addr, table: &str) -> i32 {
+/// #15742 / #19236: v6 twin of `select_source_ifindex_and_mtu_v4`.
+pub(super) fn select_source_ifindex_and_mtu_v6(
+    state: &ForwardingState,
+    ip: Ipv6Addr,
+    table: &str,
+) -> (i32, u32) {
     let connected = state
         .connected_v6
         .iter()
@@ -2690,10 +2707,10 @@ pub(super) fn select_source_ifindex_v6(state: &ForwardingState, ip: Ipv6Addr, ta
         if let Some(first) = iter.next() {
             if let Some(conn) = connected {
                 if conn.prefix.prefix_len() >= first.prefix.prefix_len() {
-                    return conn.ifindex;
+                    return (conn.ifindex, 0);
                 }
             }
-            let mut fallback_ifindex = 0;
+            let mut fallback: (i32, u32) = (0, 0);
             for route in std::iter::once(first).chain(iter) {
                 let hash = ecmp_hash_v6(ip);
                 match select_route_next_hop_with_status(
@@ -2704,18 +2721,18 @@ pub(super) fn select_source_ifindex_v6(state: &ForwardingState, ip: Ipv6Addr, ta
                     |nh| nh.ifindex > 0 && !nh.link_down && state.egress.contains_key(&nh.ifindex),
                     |nh| nh.is_drivable(),
                 ) {
-                    Some((nh, true)) => return nh.ifindex,
-                    Some((nh, false)) if fallback_ifindex == 0 && nh.is_drivable() => {
-                        fallback_ifindex = nh.ifindex;
+                    Some((nh, true)) => return (nh.ifindex, route.mtu),
+                    Some((nh, false)) if fallback.0 == 0 && nh.is_drivable() => {
+                        fallback = (nh.ifindex, route.mtu);
                     }
                     _ => {}
                 }
             }
-            if fallback_ifindex > 0 {
-                return fallback_ifindex;
+            if fallback.0 > 0 {
+                return fallback;
             }
             if let Some(conn) = connected {
-                return conn.ifindex;
+                return (conn.ifindex, 0);
             }
         }
     }
@@ -2732,20 +2749,31 @@ pub(super) fn select_source_ifindex_v6(state: &ForwardingState, ip: Ipv6Addr, ta
                 if let Some(gw) = nh.next_hop {
                     let owner = connected_lpm_ifindex_v6(state, gw, table);
                     if owner > 0 && !state.egress_link_down.contains(&owner) {
-                        return owner;
+                        return (owner, route.mtu);
                     }
                 }
             }
         }
     }
     // #19171 Stage B: see the v4 twin.
-    connected
+    let ifindex = connected
         .map(|conn| conn.ifindex)
         .or_else(|| {
             let by_ifindex = connected_lpm_ifindex_v6(state, ip, table);
             (by_ifindex > 0).then_some(by_ifindex)
         })
-        .unwrap_or(0)
+        .unwrap_or(0);
+    (ifindex, 0)
+}
+
+#[cfg(test)]
+pub(super) fn select_source_ifindex_v4(state: &ForwardingState, ip: Ipv4Addr, table: &str) -> i32 {
+    select_source_ifindex_and_mtu_v4(state, ip, table).0
+}
+
+#[cfg(test)]
+pub(super) fn select_source_ifindex_v6(state: &ForwardingState, ip: Ipv6Addr, table: &str) -> i32 {
+    select_source_ifindex_and_mtu_v6(state, ip, table).0
 }
 
 /// Choose the most-specific route, then the first live preference/metric row.

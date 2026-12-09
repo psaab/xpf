@@ -774,7 +774,9 @@ pub(in crate::afxdp::icmp_embed) fn finalize_embedded_icmp_resolution_parts(
         if let Some(redirect) =
             resolve_fabric_redirect_for_ingress_zone(forwarding, Some(ingress_zone))
         {
-            return redirect;
+            return crate::afxdp::forwarding::stamp_fabric_redirect_peer_mtu(
+                redirect, forwarding, enforced, None, None, false,
+            );
         }
     }
     redirect_via_fabric_if_needed(forwarding, enforced, ingress_ifindex, Some(ingress_zone))

@@ -38,6 +38,8 @@ mod cookie_reply;
 #[cfg(any(test, feature = "debug-log"))]
 mod debug_log_throttle;
 mod embedded_icmp;
+#[cfg(test)]
+pub(in crate::afxdp) use embedded_icmp::restamp_embedded_fabric_redirect;
 pub(in crate::afxdp) mod filter;
 mod flow_cache_hit;
 mod flow_cache_seed;
@@ -3358,6 +3360,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // (HA, then the fabric-arrival composition) before it
                         // is persisted or used.
                         let stale_pbr_route = stale_pbr_route.map(|mut route| {
+                            let pre_judge = route.resolution;
                             route.resolution = crate::afxdp::session_glue::judge_packet_route(
                                 worker_ctx.forwarding,
                                 worker_ctx.ha_state,
@@ -3368,6 +3371,26 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 fabric_link_ingress,
                                 resolved.metadata.ingress_zone,
                             );
+                            if route.resolution.disposition
+                                == ForwardingDisposition::FabricRedirect
+                                && pre_judge.disposition != ForwardingDisposition::FabricRedirect
+                            {
+                                let peer_dst = resolved
+                                    .metadata
+                                    .nat64_reverse
+                                    .as_ref()
+                                    .map(|r| IpAddr::V6(r.orig_src_v6))
+                                    .or(resolved.decision.nat.rewrite_dst)
+                                    .unwrap_or(flow.dst_ip);
+                                route.resolution = stamp_fabric_redirect_peer_mtu(
+                                    route.resolution,
+                                    worker_ctx.forwarding,
+                                    pre_judge,
+                                    Some(peer_dst),
+                                    Some(worker_ctx.dynamic_neighbors),
+                                    false,
+                                );
+                            }
                             route
                         });
                         // #3073: re-count established packets on the admitting
@@ -5937,6 +5960,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // and run before a screen drop can consume the
                         // packet. `decision.resolution` is stamped there.
                         {
+                            let pre_finalize_resolution = decision.resolution;
                             let final_resolution = finalize_new_flow_ha_resolution(
                                 worker_ctx.forwarding,
                                 worker_ctx.ha_state,
@@ -5949,6 +5973,27 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 ha_startup_grace_until_secs,
                             );
                             decision.resolution = final_resolution;
+                            // #19236: `finalize_new_flow_ha_resolution` converts
+                            // `HAInactive` into `FabricRedirect` without the
+                            // miss-path NAT64 / inner-destination / dynamic-
+                            // neighbor context. Re-stamp the peer-owned egress
+                            // MTU summary with full miss context so Node A
+                            // applies RFC 7915 NAT64 sizing, per-peer WG MTU,
+                            // and dynamic outer routes accurately.
+                            if decision.resolution.disposition
+                                == ForwardingDisposition::FabricRedirect
+                                && pre_finalize_resolution.disposition
+                                    != ForwardingDisposition::FabricRedirect
+                            {
+                                decision.resolution = stamp_fabric_redirect_peer_mtu(
+                                    decision.resolution,
+                                    worker_ctx.forwarding,
+                                    pre_finalize_resolution,
+                                    Some(effective_resolution_target),
+                                    Some(worker_ctx.dynamic_neighbors),
+                                    nat64_match.is_some(),
+                                );
+                            }
                             // The counted policy/NAT path uses the finalized
                             // resolution's zone pair. Punt-seed authorization
                             // retains the original routed pair above (#7770).
@@ -8805,7 +8850,19 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         .forwarding
                                         .egress_zone_id(decision.resolution.egress_ifindex);
                                 }
-                                decision.resolution = redirect;
+                                // #19236: carry the pre-redirect peer-owned
+                                // egress MTU budget onto the FabricRedirect so
+                                // Node A emits PMTUD against the real egress
+                                // rather than forwarding oversize frames across
+                                // the fabric to a peer that suppresses PTBs.
+                                decision.resolution = stamp_fabric_redirect_peer_mtu(
+                                    redirect,
+                                    worker_ctx.forwarding,
+                                    decision.resolution,
+                                    Some(effective_resolution_target),
+                                    Some(worker_ctx.dynamic_neighbors),
+                                    nat64_match.is_some(),
+                                );
                             }
                             // #15742: split-RG cluster-terminal flows reach
                             // this arm (not the seed else-if below, which the
@@ -10161,11 +10218,22 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 .forwarding
                                 .egress_zone_id(base_resolution.egress_ifindex)
                         };
+                        let flowless_peer_dst = policy_l3_ctx.map(|f| f.dst_ip);
                         let redirected = resolve_fabric_redirect_for_ingress_identity(
                             worker_ctx.forwarding,
                             ingress_zone_id,
                             fabric_nat_scope_ifindex_for_redirect,
                         )
+                        .map(|redirect| {
+                            stamp_fabric_redirect_peer_mtu(
+                                redirect,
+                                worker_ctx.forwarding,
+                                base_resolution,
+                                flowless_peer_dst,
+                                Some(worker_ctx.dynamic_neighbors),
+                                false,
+                            )
+                        })
                         .unwrap_or(base_resolution);
                         if redirected.disposition == ForwardingDisposition::FabricRedirect
                             && flowless_intended_to_zone != 0
@@ -10796,7 +10864,24 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 .forwarding
                                 .egress_zone_id(intended_egress_ifindex);
                         }
-                        decision.resolution = redirect;
+                        let tail_peer_dst = session_nat64_reverse
+                            .as_ref()
+                            .map(|r| IpAddr::V6(r.orig_src_v6))
+                            .or(decision.nat.rewrite_dst)
+                            .or_else(|| flow.as_ref().map(|f| f.dst_ip))
+                            .or_else(|| {
+                                ForwardPacketMeta::from(meta)
+                                    .l3_addrs_unfiltered()
+                                    .map(|(_, dst)| dst)
+                            });
+                        decision.resolution = stamp_fabric_redirect_peer_mtu(
+                            redirect,
+                            worker_ctx.forwarding,
+                            decision.resolution,
+                            tail_peer_dst,
+                            Some(worker_ctx.dynamic_neighbors),
+                            false,
+                        );
                     }
                 }
                 // #16216: the DiscardRoute twin of the safety net above.
@@ -10835,7 +10920,24 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         zone_id,
                         fabric_nat_scope_ifindex_for_redirect,
                     ) {
-                        decision.resolution = redirect;
+                        let tail_peer_dst = session_nat64_reverse
+                            .as_ref()
+                            .map(|r| IpAddr::V6(r.orig_src_v6))
+                            .or(decision.nat.rewrite_dst)
+                            .or_else(|| flow.as_ref().map(|f| f.dst_ip))
+                            .or_else(|| {
+                                ForwardPacketMeta::from(meta)
+                                    .l3_addrs_unfiltered()
+                                    .map(|(_, dst)| dst)
+                            });
+                        decision.resolution = stamp_fabric_redirect_peer_mtu(
+                            redirect,
+                            worker_ctx.forwarding,
+                            decision.resolution,
+                            tail_peer_dst,
+                            Some(worker_ctx.dynamic_neighbors),
+                            false,
+                        );
                     }
                 }
                 let transit_destination = flow.as_ref().map(|flow| flow.dst_ip).or_else(|| {

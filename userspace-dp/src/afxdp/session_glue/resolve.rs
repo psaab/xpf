@@ -62,7 +62,39 @@ pub(in crate::afxdp) fn reverse_hit_departed_destination_redirect(
         && !destination_local
         && !super::forwarding::more_specific_route_than_connected(forwarding, resolution_target, table)
     {
-        super::forwarding::resolve_zone_encoded_fabric_redirect_by_id(forwarding, egress_zone)
+        let redirect =
+            super::forwarding::resolve_zone_encoded_fabric_redirect_by_id(forwarding, egress_zone)?;
+        if let Some(peer_ifindex) = super::forwarding::connected_lpm_ifindex(
+            forwarding,
+            resolution_target,
+            table,
+            super::forwarding::ConnectedSources::RowsThenLedger,
+        ) {
+            let synthetic_pre = ForwardingResolution {
+                disposition: ForwardingDisposition::ClusterTerminalHAInactive,
+                local_ifindex: 0,
+                egress_ifindex: 0,
+                tx_ifindex: 0,
+                tunnel_endpoint_id: 0,
+                next_hop: None,
+                neighbor_mac: None,
+                src_mac: None,
+                tx_vlan_id: 0,
+                source_ifindex: peer_ifindex,
+                route_mtu: 0,
+                transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
+            };
+            return Some(super::forwarding::stamp_fabric_redirect_peer_mtu(
+                redirect,
+                forwarding,
+                synthetic_pre,
+                Some(resolution_target),
+                None,
+                false,
+            ));
+        }
+        Some(redirect)
     } else {
         None
     }
@@ -984,6 +1016,29 @@ now_secs: u64,
 resolution: ForwardingResolution,
 fabric_ingress: bool,
 ingress_zone: u32,) -> ForwardingResolution {
+    redirect_session_via_fabric_if_needed_at_with_context(
+        forwarding,
+        ha_state,
+        now_secs,
+        resolution,
+        fabric_ingress,
+        ingress_zone,
+        None,
+        None,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "#19236: threads per-peer inner_dst + dynamic_neighbors into peer-egress MTU derivation")]
+pub(in crate::afxdp) fn redirect_session_via_fabric_if_needed_at_with_context(
+    forwarding: &ForwardingState,
+    ha_state: &BTreeMap<i32, HAGroupRuntime>,
+    now_secs: u64,
+    resolution: ForwardingResolution,
+    fabric_ingress: bool,
+    ingress_zone: u32,
+    inner_dst: Option<IpAddr>,
+    dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
+) -> ForwardingResolution {
     let rescuable = matches!(
         resolution.disposition,
         ForwardingDisposition::HAInactive | ForwardingDisposition::ClusterTerminalHAInactive
@@ -997,6 +1052,16 @@ ingress_zone: u32,) -> ForwardingResolution {
         return resolution;
     }
     resolve_fabric_redirect_for_ingress_zone(forwarding, Some(ingress_zone))
+        .map(|redirect| {
+            crate::afxdp::forwarding::stamp_fabric_redirect_peer_mtu(
+                redirect,
+                forwarding,
+                resolution,
+                inner_dst,
+                dynamic_neighbors,
+                false,
+            )
+        })
         .unwrap_or(resolution)
 }
 /// #16217: reclassify the HA-enforcement outcome for a FABRIC-ADOPTED

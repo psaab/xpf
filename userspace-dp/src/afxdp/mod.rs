@@ -772,6 +772,10 @@ mod tests_icmp_zero_hop_15707;
 #[cfg(test)]
 #[path = "tests_mtr_icmp_errors_18174.rs"]
 mod tests_mtr_icmp_errors_18174;
+// #19236: split-RG fabric-redirect PMTUD end-to-end tests.
+#[cfg(test)]
+#[path = "tests_fabric_redirect_pmtud_19236.rs"]
+mod tests_fabric_redirect_pmtud_19236;
 
 #[cfg(test)]
 #[path = "tests_neighbor_learn_fresh_18533.rs"]

@@ -221,8 +221,25 @@ pub(in crate::afxdp) fn build_reverse_session_from_forward_match_in_table(
     policy_counter_idx: forward_match.metadata.policy_counter_idx,
     policy_counter: forward_match.metadata.policy_counter.clone(),
     nat_scope_ifindex: forward_match.metadata.nat_scope_ifindex, };
+    let redirected_resolution =
+        redirect_session_resolution_for_metadata(forwarding, resolution, &metadata);
+    let redirected_resolution = if redirected_resolution.disposition
+        == ForwardingDisposition::FabricRedirect
+        && resolution.disposition != ForwardingDisposition::FabricRedirect
+    {
+        super::forwarding::stamp_fabric_redirect_peer_mtu(
+            redirected_resolution,
+            forwarding,
+            resolution,
+            Some(forward_match.key.src_ip),
+            Some(dynamic_neighbors),
+            false,
+        )
+    } else {
+        redirected_resolution
+    };
     let decision = SessionDecision {
-        resolution: redirect_session_resolution_for_metadata(forwarding, resolution, &metadata),
+        resolution: redirected_resolution,
         nat: forward_match.decision.nat.reverse(
             forward_match.key.src_ip,
             forward_match.key.dst_ip,
@@ -685,6 +702,52 @@ pub(in crate::afxdp) fn reverse_resolution_for_session_in_table_gated(
             enforced.disposition,
             ForwardingDisposition::ForwardCandidate | ForwardingDisposition::MissingNeighbor
         );
+    let stamp_reverse_redirect = |redirect: ForwardingResolution| -> ForwardingResolution {
+        if matches!(
+            enforced.disposition,
+            ForwardingDisposition::HAInactive | ForwardingDisposition::ClusterTerminalHAInactive
+        ) {
+            return super::forwarding::stamp_fabric_redirect_peer_mtu(
+                redirect,
+                forwarding,
+                enforced,
+                Some(target_ip),
+                Some(dynamic_neighbors),
+                false,
+            );
+        }
+        if let Some(peer_ifindex) = super::forwarding::connected_lpm_ifindex(
+            forwarding,
+            target_ip,
+            table,
+            super::forwarding::ConnectedSources::RowsThenLedger,
+        ) {
+            let synthetic_pre = ForwardingResolution {
+                disposition: ForwardingDisposition::ClusterTerminalHAInactive,
+                local_ifindex: 0,
+                egress_ifindex: 0,
+                tx_ifindex: 0,
+                tunnel_endpoint_id: 0,
+                next_hop: None,
+                neighbor_mac: None,
+                src_mac: None,
+                tx_vlan_id: 0,
+                source_ifindex: peer_ifindex,
+                route_mtu: 0,
+                transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
+            };
+            return super::forwarding::stamp_fabric_redirect_peer_mtu(
+                redirect,
+                forwarding,
+                synthetic_pre,
+                Some(target_ip),
+                Some(dynamic_neighbors),
+                false,
+            );
+        }
+        redirect
+    };
     if !fabric_ingress
         && forward_is_fabric_redirect
         && dest_rg > 0
@@ -693,7 +756,7 @@ pub(in crate::afxdp) fn reverse_resolution_for_session_in_table_gated(
         && let Some(redirect) =
             super::forwarding::resolve_zone_encoded_fabric_redirect_by_id(forwarding, ingress_zone)
     {
-        return redirect;
+        return stamp_reverse_redirect(redirect);
     }
     if fabric_ingress
         && owner_rg_id > 0
@@ -705,7 +768,7 @@ pub(in crate::afxdp) fn reverse_resolution_for_session_in_table_gated(
         && let Some(redirect) =
             super::forwarding::resolve_zone_encoded_fabric_redirect_by_id(forwarding, ingress_zone)
     {
-        return redirect;
+        return stamp_reverse_redirect(redirect);
     }
     if allow_unseeded_tunnel_local
         && enforced.disposition == ForwardingDisposition::HAInactive

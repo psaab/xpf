@@ -220,6 +220,7 @@ const RAW_LOOKUP_CALLERS: &[(&str, &str, &str, usize, Class)] = &[
     ("afxdp/coordinator/mod.rs", "queue_warm_pass", "lookup_forwarding_resolution_in_table_with_dynamic", 1, Class::Judged),
     ("afxdp/coordinator/tunnel_supervision.rs", "resolve_underlay_egress_mtu", "lookup_forwarding_resolution_in_table_with_dynamic", 1, Class::ReadOnly),
     ("afxdp/coordinator/wg_control/tun_origin.rs", "build_wg_tun_origin_entries", "resolve_tunnel_outer_to", 1, Class::Judged),
+    ("afxdp/forwarding/fabric.rs", "derive_tunnel_peer_mtu", "resolve_tunnel_outer", 1, Class::ReadOnly),
     ("afxdp/forwarding/fabric.rs", "prefer_local_forward_candidate_for_fabric_ingress_for_flow", "lookup_forwarding_resolution_in_table_with_dynamic", 1, Class::Judged),
     ("afxdp/forwarding/fabric.rs", "prefer_local_forward_candidate_for_fabric_ingress_for_flow", "lookup_forwarding_resolution_with_dynamic", 1, Class::Judged),
     ("afxdp/forwarding/fabric.rs", "prefer_local_forward_candidate_for_fabric_ingress_for_flow", "lookup_forwarding_resolution_with_dynamic_for_flow", 1, Class::Judged),

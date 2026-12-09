@@ -220,6 +220,29 @@ pub(in crate::afxdp) fn compute_forwarded_egress_ptb_with_dynamic(
 ) -> EgressPtbOutcome {
     let mut ptb_reply: Option<Vec<u8>> = None;
     let mut mtu_signalled = false;
+    let is_fabric_redirect =
+        decision.resolution.disposition == ForwardingDisposition::FabricRedirect;
+    let peer_mtu_info = decision.resolution.fabric_redirect_peer_mtu();
+    let effective_is_nat64 = is_nat64 || peer_mtu_info.is_nat64;
+    // #19236: session-miss NAT64 (`!is_nat64 && peer_mtu_info.is_nat64`) crosses
+    // the fabric wire untranslated in the ingress family (the peer translates on
+    // egress). Established NAT64 (`is_nat64 == true`) translates on THIS node
+    // before fabric TX, so it crosses the fabric in the translated family and
+    // uses the standard `else if is_nat64 || uses_native_tunnel` path where
+    // `egress_mtu = min_nonzero_mtu(fabric_interface_mtu, peer_mtu_info.mtu)`.
+    let peer_miss_nat64 = is_fabric_redirect && !is_nat64 && peer_mtu_info.is_nat64;
+    let effective_uses_native_tunnel =
+        uses_native_tunnel || (peer_mtu_info.uses_native_tunnel && peer_mtu_info.mtu != 0);
+    let fabric_interface_mtu = if is_fabric_redirect {
+        forwarding
+            .egress
+            .get(&decision.resolution.egress_ifindex)
+            .or_else(|| forwarding.egress.get(&decision.resolution.tx_ifindex))
+            .map(|egress| egress.mtu)
+            .unwrap_or(0)
+    } else {
+        0
+    };
     let egress_mtu = forwarded_egress_mtu(decision, forwarding);
     // WG's MTU lookup must use the destination in the transformed inner frame:
     // NAT64 still has the original-family destination in `source_frame`.
@@ -233,18 +256,43 @@ pub(in crate::afxdp) fn compute_forwarded_egress_ptb_with_dynamic(
         is_nat64,
         crate::afxdp::icmp_ptb::post_transform_needs_inner_dst(decision, forwarding),
     );
-    let mtu = if is_nat64 || uses_native_tunnel {
-        crate::afxdp::icmp_ptb::post_transform_inner_mtu(
-            decision,
-            forwarding,
-            is_nat64,
-            meta.addr_family,
-            egress_mtu,
-            inner_dst,
-            dynamic_neighbors,
+    let (mtu, run_nat64_v6_v4_branch) = if peer_miss_nat64 {
+        // #19236: for a session-miss NAT64 fabric redirect, `peer_mtu_info.mtu`
+        // is the peer's effective egress (or tunnel inner) MTU in the
+        // translated family, while the packet crosses the fabric wire
+        // untranslated in the inner family. When the peer egress MTU is known,
+        // apply the RFC 7915 ±20 header delta and cap against the fabric link
+        // MTU; when unknown (0), fall back to a plain check against the fabric
+        // link MTU only.
+        let peer_base = peer_mtu_info.mtu as usize;
+        if peer_base == 0 {
+            (fabric_interface_mtu, false)
+        } else {
+            let peer_inner = match meta.addr_family as i32 {
+                libc::AF_INET6 => peer_base.saturating_add(20),
+                libc::AF_INET => peer_base.saturating_sub(20),
+                _ => 0,
+            };
+            (
+                crate::afxdp::forwarding::min_nonzero_mtu(fabric_interface_mtu, peer_inner),
+                meta.addr_family as i32 == libc::AF_INET6,
+            )
+        }
+    } else if is_nat64 || uses_native_tunnel {
+        (
+            crate::afxdp::icmp_ptb::post_transform_inner_mtu(
+                decision,
+                forwarding,
+                is_nat64,
+                meta.addr_family,
+                egress_mtu,
+                inner_dst,
+                dynamic_neighbors,
+            ),
+            is_nat64 && meta.addr_family as i32 == libc::AF_INET6,
         )
     } else {
-        egress_mtu
+        (egress_mtu, false)
     };
     let ptb_meta: UserspaceDpMeta = meta.into();
     // Perf #14300: prefer the shim-stamped L3 offset (one nibble check,
@@ -265,9 +313,9 @@ pub(in crate::afxdp) fn compute_forwarded_egress_ptb_with_dynamic(
             crate::afxdp::icmp_ptb::counters::EGRESS_MTU_UNKNOWN_FORWARD_TOTAL
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let egress_decision = if is_nat64 && meta.addr_family as i32 == libc::AF_INET6 {
+        let egress_decision = if run_nat64_v6_v4_branch {
             let translated = &source_frame[l3..];
-            match crate::nat64::v6_to_v4_output_len(translated) {
+            let nat64_decision = match crate::nat64::v6_to_v4_output_len(translated) {
                 Some(translated_len) if mtu != 0 => {
                     let v4_mtu = mtu.saturating_sub(20);
                     if translated_len <= v4_mtu
@@ -300,6 +348,24 @@ pub(in crate::afxdp) fn compute_forwarded_egress_ptb_with_dynamic(
                     EgressMtuDecision::Forward
                 }
                 None => forwarded_egress_mtu_decision(source_frame, l3, meta.addr_family, mtu),
+            };
+            // #19236: for session-miss NAT64 (`!is_nat64`), if NAT64 allows v4
+            // fragmentation on the peer, the untranslated IPv6 packet still
+            // must fit the fabric link MTU. Established NAT64 (`is_nat64`) has
+            // already translated to IPv4 before fabric TX, so its wire length
+            // is bounded by `egress_mtu` above rather than the raw IPv6 length.
+            if peer_miss_nat64
+                && fabric_interface_mtu != 0
+                && matches!(nat64_decision, EgressMtuDecision::Forward)
+            {
+                forwarded_egress_mtu_decision(
+                    source_frame,
+                    l3,
+                    meta.addr_family,
+                    fabric_interface_mtu,
+                )
+            } else {
+                nat64_decision
             }
         } else {
             forwarded_egress_mtu_decision(source_frame, l3, meta.addr_family, mtu)
@@ -321,7 +387,9 @@ pub(in crate::afxdp) fn compute_forwarded_egress_ptb_with_dynamic(
         // still RFC-suppressed below (fail-closed drop, same disposition
         // the encap guard gave it, now with an exception record).
         let egress_decision = match egress_decision {
-            EgressMtuDecision::ForwardOversizeNoDf if uses_native_tunnel && mtu != 0 => {
+            EgressMtuDecision::ForwardOversizeNoDf
+                if effective_uses_native_tunnel && mtu != 0 =>
+            {
                 EgressMtuDecision::EmitPacketTooBig {
                     next_hop_mtu: crate::afxdp::icmp_ptb::clamp_next_hop_mtu(mtu, meta.addr_family),
                 }
@@ -351,6 +419,30 @@ pub(in crate::afxdp) fn compute_forwarded_egress_ptb_with_dynamic(
                 None,
                 forwarding,
             );
+        }
+        // #19236 + #16512: on a FabricRedirect whose peer egress is an
+        // IPv4-outer native tunnel with inner budget < 1280, an IPv6 inner
+        // <= 1280 that fits the fabric link will be delivered by the peer via
+        // outer IPv4 fragmentation. Forward it across fabric instead of
+        // PTB(1280)+dropping on the redirecting node.
+        if is_fabric_redirect
+            && !effective_is_nat64
+            && peer_mtu_info.sub1280_v4_outer_tunnel
+            && meta.addr_family as i32 == libc::AF_INET6
+            && matches!(egress_decision, EgressMtuDecision::EmitPacketTooBig { .. })
+        {
+            let inner_len =
+                crate::afxdp::frame::packet_trimmed_len(&source_frame[l3..], meta.addr_family);
+            if inner_len.is_some_and(|len| {
+                len <= 1280 && (fabric_interface_mtu == 0 || len <= fabric_interface_mtu)
+            }) {
+                return EgressPtbOutcome {
+                    ptb_reply: None,
+                    mtu_signalled: false,
+                    outer_fragments: Vec::new(),
+                    outer_wg_commit: None,
+                };
+            }
         }
         // #16512: an IPv6 inner in (budget, 1280] on a sub-1280 tunnel
         // must be DELIVERED by outer fragmentation, never PTB(1280)+drop.
@@ -2554,7 +2646,10 @@ pub(in crate::afxdp) fn flow_cache_hit_requires_pending_forward(
     forwarding: &ForwardingState,
 ) -> bool {
     let meta = meta.into();
-    if decision.nat.nat64 || decision.resolution.tunnel_endpoint_id != 0 {
+    if decision.nat.nat64
+        || decision.resolution.tunnel_endpoint_id != 0
+        || decision.resolution.fabric_redirect_peer_nat64()
+    {
         return true;
     }
     let l3_offset = frame_l3_offset(frame).or_else(|| {
@@ -2587,6 +2682,8 @@ fn forwarded_tcp_may_need_segmentation(
     if meta.protocol != PROTO_TCP
         || decision.nat.nat64
         || decision.resolution.tunnel_endpoint_id != 0
+        || decision.resolution.fabric_redirect_peer_uses_native_tunnel()
+        || decision.resolution.fabric_redirect_peer_nat64()
     {
         return false;
     }

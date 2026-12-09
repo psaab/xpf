@@ -818,11 +818,15 @@ pub(in crate::afxdp) fn reresolve_stored_session(
             ha_state,
             now_secs,
         );
-        let enforced = redirect_session_via_fabric_if_needed(
+        let enforced = redirect_session_via_fabric_if_needed_at_with_context(
             forwarding,
+            &BTreeMap::new(),
+            0,
             enforced,
             fabric.redirect_fabric_flag(),
             stored_metadata.ingress_zone,
+            Some(target),
+            Some(dynamic_neighbors),
         );
         if fabric.rehome_skipped() {
             enforced
@@ -839,20 +843,30 @@ pub(in crate::afxdp) fn reresolve_stored_session(
         }
     } else {
         match fabric {
-            FabricArrival::Packet { .. } => redirect_session_via_fabric_if_needed_at(
-                forwarding,
-                ha_state,
-                now_secs,
-                enforced,
-                fabric.redirect_fabric_flag(),
-                stored_metadata.ingress_zone,
-            ),
-            FabricArrival::Command { .. } => redirect_session_via_fabric_if_needed(
-                forwarding,
-                enforced,
-                fabric.redirect_fabric_flag(),
-                stored_metadata.ingress_zone,
-            ),
+            FabricArrival::Packet { .. } => {
+                redirect_session_via_fabric_if_needed_at_with_context(
+                    forwarding,
+                    ha_state,
+                    now_secs,
+                    enforced,
+                    fabric.redirect_fabric_flag(),
+                    stored_metadata.ingress_zone,
+                    Some(target),
+                    Some(dynamic_neighbors),
+                )
+            }
+            FabricArrival::Command { .. } => {
+                redirect_session_via_fabric_if_needed_at_with_context(
+                    forwarding,
+                    &BTreeMap::new(),
+                    0,
+                    enforced,
+                    fabric.redirect_fabric_flag(),
+                    stored_metadata.ingress_zone,
+                    Some(target),
+                    Some(dynamic_neighbors),
+                )
+            }
         }
     }
 }
@@ -977,7 +991,15 @@ pub(in crate::afxdp) fn rehome_or_retain_fabric_redirect(
         forwarding,
         destination_zone,
     ) {
-        Some(current_redirect) => current_redirect,
+        Some(mut current_redirect) => {
+            // #19236: preserve the peer-owned egress MTU carried on `stored`
+            // (do not take `candidate`'s MTU — `candidate` is the wrong local
+            // fallback route, not the peer-owned connected egress).
+            if stored.disposition == ForwardingDisposition::FabricRedirect {
+                current_redirect.apply_fabric_redirect_peer_mtu(stored.fabric_redirect_peer_mtu());
+            }
+            current_redirect
+        }
         None => ForwardingResolution {
             disposition: ForwardingDisposition::FabricRedirect,
             egress_ifindex: 0,
@@ -1047,6 +1069,10 @@ pub(in crate::afxdp) fn alias_reverse_return_resolution(
         && let Some(redirect) =
             resolve_fabric_redirect_for_ingress_zone(forwarding, Some(metadata.ingress_zone))
     {
+        // #19236: do NOT stamp `fallback`'s MTU here — when
+        // `reverse_un_nat_targets_itself` holds, `fallback` is local VIP
+        // `LocalDelivery` or wrong-side WAN egress rather than peer client
+        // egress; leaving `peer_mtu == 0` falls back cleanly to fabric MTU.
         return redirect;
     }
     // No redirect (a fabric arrival, or no fabric): the reply is not this
@@ -1064,6 +1090,11 @@ metadata: &SessionMetadata,) -> ForwardingResolution {
         return resolution;
     }
     resolve_fabric_redirect_for_ingress_zone(forwarding, Some(metadata.ingress_zone))
+        .map(|redirect| {
+            super::forwarding::stamp_fabric_redirect_peer_mtu(
+                redirect, forwarding, resolution, None, None, false,
+            )
+        })
         .unwrap_or(resolution)
 }
 

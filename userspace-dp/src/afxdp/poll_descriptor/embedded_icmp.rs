@@ -831,7 +831,7 @@ pub(in crate::afxdp) fn enforce_queued_embedded_icmp_policy_verdict(
 /// single-table deployments (`!has_routing_domains`) receive an unstamped
 /// `fabric.local_mac` redirect, while routing-domain deployments (or any
 /// topology without a live fabric) fail closed to `HAInactive`.
-pub(super) fn restamp_embedded_fabric_redirect(
+pub(in crate::afxdp) fn restamp_embedded_fabric_redirect(
     forwarding: &ForwardingState,
     meta: UserspaceDpMeta,
     resolution: ForwardingResolution,
@@ -842,16 +842,23 @@ pub(super) fn restamp_embedded_fabric_redirect(
     {
         return resolution;
     }
+    let peer_mtu = resolution.fabric_redirect_peer_mtu();
     crate::afxdp::forwarding::resolve_fabric_redirect_for_ingress_zone(
         forwarding,
         (arrival_zone != 0).then_some(arrival_zone),
     )
+    .map(|mut redirect| {
+        redirect.apply_fabric_redirect_peer_mtu(peer_mtu);
+        redirect
+    })
     .unwrap_or(ForwardingResolution {
         disposition: ForwardingDisposition::HAInactive,
         egress_ifindex: 0,
         tx_ifindex: 0,
         neighbor_mac: None,
         src_mac: None,
+        route_mtu: 0,
+        transport_route_mtu: 0,
         ..resolution
     })
 }

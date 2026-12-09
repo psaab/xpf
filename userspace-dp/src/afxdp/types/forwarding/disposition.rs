@@ -167,9 +167,22 @@ pub(crate) struct ForwardingResolution {
     /// Zero on every other resolution.
     pub(crate) source_ifindex: i32,
     /// Selected route's L3 MTU. Zero means no route-specific constraint.
+    ///
+    /// #19236: on a `FabricRedirect` resolution (`tunnel_endpoint_id == 0`),
+    /// carries the effective pre-redirect peer-owned egress L3 MTU (plain
+    /// egress/route MTU or tunnel inner MTU; 0 = unknown) so the redirecting
+    /// node emits ICMP Frag-Needed / Packet-Too-Big against the real egress
+    /// instead of forwarding oversized packets across a jumbo fabric to a peer
+    /// that suppresses stamped-fabric PTBs (#12647).
     pub(crate) route_mtu: u32,
     /// Outer transport route's MTU for native tunnel resolutions. Kept
     /// distinct from `route_mtu`, which constrains the inner/overlay packet.
+    ///
+    /// #19236: on a `FabricRedirect` resolution (`tunnel_endpoint_id == 0`,
+    /// where no outer transport route exists), carries packed
+    /// `FABRIC_REDIRECT_FLAG_PEER_*` bits describing the pre-redirect peer
+    /// egress (native tunnel, sub-1280 IPv4-outer tunnel, session-miss NAT64).
+    /// Zero on non-redirect non-tunnel resolutions.
     pub(crate) transport_route_mtu: u32,
     /// #19078: selected outer transport L3 egress ifindex for native tunnel
     /// resolutions (`map_outer_onto_tunnel_logical`). Records the exact ECMP
@@ -180,7 +193,80 @@ pub(crate) struct ForwardingResolution {
     pub(crate) outer_egress_ifindex: i32,
 }
 
+/// #19236: pre-redirect peer-owned egress MTU summary carried on a
+/// `FabricRedirect` resolution without growing `ForwardingResolution` past
+/// one 64-byte cache line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::afxdp) struct FabricRedirectPeerMtu {
+    /// Effective peer egress L3 MTU in bytes (plain egress min route MTU, or
+    /// native tunnel inner MTU min route MTU). Zero = unknown / unconstrained.
+    pub(in crate::afxdp) mtu: u32,
+    /// True when the pre-redirect egress is a native tunnel (GRE / WireGuard):
+    /// enables #10705 DF=0->PTB conversion and skips plain TCP segmentation.
+    pub(in crate::afxdp) uses_native_tunnel: bool,
+    /// True when the pre-redirect egress is a native tunnel with IPv4 outer
+    /// and inner budget < 1280 (#16512): IPv6 <= 1280 must cross the fabric so
+    /// the peer can outer-fragment and deliver it instead of PTB(1280)+drop.
+    pub(in crate::afxdp) sub1280_v4_outer_tunnel: bool,
+    /// True when a session-miss `FabricRedirect` matched a NAT64 prefix so the
+    /// peer will translate v6->v4 on egress (applies RFC 7915 sizing on Node A).
+    pub(in crate::afxdp) is_nat64: bool,
+}
+
 impl ForwardingResolution {
+    const FABRIC_REDIRECT_FLAG_PEER_TUNNEL: u32 = 1 << 0;
+    const FABRIC_REDIRECT_FLAG_PEER_SUB1280_V4_OUTER: u32 = 1 << 1;
+    const FABRIC_REDIRECT_FLAG_PEER_NAT64: u32 = 1 << 2;
+
+    #[inline]
+    pub(in crate::afxdp) fn apply_fabric_redirect_peer_mtu(
+        &mut self,
+        peer_mtu: FabricRedirectPeerMtu,
+    ) {
+        if self.disposition != ForwardingDisposition::FabricRedirect {
+            return;
+        }
+        self.route_mtu = peer_mtu.mtu;
+        let mut flags = 0u32;
+        if peer_mtu.uses_native_tunnel {
+            flags |= Self::FABRIC_REDIRECT_FLAG_PEER_TUNNEL;
+        }
+        if peer_mtu.sub1280_v4_outer_tunnel {
+            flags |= Self::FABRIC_REDIRECT_FLAG_PEER_SUB1280_V4_OUTER;
+        }
+        if peer_mtu.is_nat64 {
+            flags |= Self::FABRIC_REDIRECT_FLAG_PEER_NAT64;
+        }
+        self.transport_route_mtu = flags;
+    }
+
+    #[inline]
+    pub(in crate::afxdp) fn fabric_redirect_peer_mtu(self) -> FabricRedirectPeerMtu {
+        if self.disposition != ForwardingDisposition::FabricRedirect {
+            return FabricRedirectPeerMtu::default();
+        }
+        FabricRedirectPeerMtu {
+            mtu: self.route_mtu,
+            uses_native_tunnel: (self.transport_route_mtu & Self::FABRIC_REDIRECT_FLAG_PEER_TUNNEL)
+                != 0,
+            sub1280_v4_outer_tunnel: (self.transport_route_mtu
+                & Self::FABRIC_REDIRECT_FLAG_PEER_SUB1280_V4_OUTER)
+                != 0,
+            is_nat64: (self.transport_route_mtu & Self::FABRIC_REDIRECT_FLAG_PEER_NAT64) != 0,
+        }
+    }
+
+    #[inline]
+    pub(in crate::afxdp) fn fabric_redirect_peer_uses_native_tunnel(self) -> bool {
+        self.disposition == ForwardingDisposition::FabricRedirect
+            && (self.transport_route_mtu & Self::FABRIC_REDIRECT_FLAG_PEER_TUNNEL) != 0
+    }
+
+    #[inline]
+    pub(in crate::afxdp) fn fabric_redirect_peer_nat64(self) -> bool {
+        self.disposition == ForwardingDisposition::FabricRedirect
+            && (self.transport_route_mtu & Self::FABRIC_REDIRECT_FLAG_PEER_NAT64) != 0
+    }
     pub(in crate::afxdp) fn status(
         self,
         debug: Option<&ResolutionDebug>,
