@@ -540,12 +540,20 @@ sync.
       `WorkerContext::peer_worker_commands` excludes this worker, so a
       broadcast alone teaches everyone but the worker that saw the segment —
       and RSS does not co-locate control and data channels.
-    - **Control-channel close is replicated.** An admitted FIN/RST calls
-      `forget_pptp_control_channel`; control-session expiry uses the same path.
-      The helper clears local calls, purges buffered Reply segments, and queues
-      a dedicated channel-scoped forget. Full peer queues are retried by the
-      periodic control-inbox drain; the close timestamp prevents a delayed
-      command from deleting a later call learned on a reused tuple.
+    - **Control-channel close is replicated (#11053/#19303).** An admitted
+      FIN/RST calls `forget_pptp_control_channel_with_liveness`; control-session
+      expiry uses the same path. Channels that never taught any PPTP association
+      (neither local `PptpAssociations::by_control` nor node-wide
+      `PptpControlInbox::taught_channels` / pending installs) short-circuit
+      without locking peer queues or recording retries (and lock-free when no
+      PPTP channel state is active). Taught closes clear local calls, purge
+      buffered Reply segments in one inbox lock, shed dead peers via
+      `WorkerCommandQueues`, and record only live full peer queues in O(1)
+      hash-keyed, 256-capped, `FORGET_RETRY_TTL_NS`-pruned retry maps
+      (`MAX_PENDING_CHANNEL_FORGETS` / `MAX_PENDING_CALL_FORGETS`). Periodic
+      drain retries forgets once per peer queue lock with single-pass batch
+      acknowledgement — including while the PPTP ALG is disabled (teardowns
+      only, never installs) so disabled-ALG closes cannot leak retry rows.
 
     The control-port test is two comparisons on an already-parsed tuple;
     copying additionally needs the TCP data-offset read

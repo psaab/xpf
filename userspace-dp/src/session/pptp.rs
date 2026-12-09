@@ -92,6 +92,13 @@ impl PptpCall {
             || (self.hi == allocator && self.hi_call_id == call_id)
     }
 
+    /// #19303: both `(allocator, call_id)` aliases owned by this call, for O(1)
+    /// keyed lookups in `PptpControlInbox::pending_call_forgets`.
+    #[inline]
+    pub(crate) fn aliases(&self) -> [(IpAddr, u16); 2] {
+        [(self.lo, self.lo_call_id), (self.hi, self.hi_call_id)]
+    }
+
     /// Whether the directional outer endpoints belong to this call.
     ///
     /// A data packet's Call ID is allocated by its destination, so accepting
@@ -326,6 +333,10 @@ pub(crate) struct PptpAssociations {
     by_allocator: FxHashMap<(u32, IpAddr, u16), u32>,
     /// `handle -> record`, for teardown, expiry and collision detection.
     by_handle: FxHashMap<u32, AssociationRecord>,
+    /// #19303: secondary index `control_channel -> handles` so channel presence
+    /// probes and channel teardowns are O(1) / O(calls on channel) instead of
+    /// scanning every association in `by_handle`.
+    by_control: FxHashMap<ControlChannelId, Vec<u32>>,
     /// Version-1 packets that resolved to no association.
     ///
     /// **Expected non-zero during startup and after a restart**, and after any
@@ -371,13 +382,23 @@ impl PptpAssociations {
                 // replication. Only a real (re)learn on a control channel
                 // restarts the fence clock; last_seen always refreshes.
                 let is_local_learn = control.is_some();
+                let old_control = existing.control;
+                let new_control = control.or(old_control);
                 self.by_handle.entry(handle).and_modify(|r| {
-                    r.control = control.or(r.control);
+                    r.control = new_control;
                     if is_local_learn {
                         r.learned_ns = now_ns;
                     }
                     r.last_seen_ns = now_ns;
                 });
+                if old_control != new_control {
+                    if let Some(prev) = old_control {
+                        self.unlink_control_handle(prev, handle);
+                    }
+                    if let Some(next) = new_control {
+                        self.link_control_handle(next, handle);
+                    }
+                }
                 return Ok(handle);
             }
             Some(existing) => {
@@ -421,7 +442,35 @@ impl PptpAssociations {
             .insert((call.routing_domain, call.lo, call.lo_call_id), handle);
         self.by_allocator
             .insert((call.routing_domain, call.hi, call.hi_call_id), handle);
+        if let Some(c) = control {
+            self.link_control_handle(c, handle);
+        }
         Ok(handle)
+    }
+
+    fn link_control_handle(&mut self, control: ControlChannelId, handle: u32) {
+        let handles = self.by_control.entry(control).or_default();
+        if !handles.contains(&handle) {
+            handles.push(handle);
+        }
+    }
+
+    fn unlink_control_handle(&mut self, control: ControlChannelId, handle: u32) {
+        if let Some(handles) = self.by_control.get_mut(&control) {
+            if let Some(pos) = handles.iter().position(|&h| h == handle) {
+                handles.swap_remove(pos);
+            }
+            if handles.is_empty() {
+                self.by_control.remove(&control);
+            }
+        }
+    }
+
+    /// #19303: O(1) check whether this worker currently holds any local PPTP
+    /// association bound to `control` (short-circuits without hashing when empty).
+    #[inline]
+    pub(crate) fn has_control_channel(&self, control: ControlChannelId) -> bool {
+        !self.by_control.is_empty() && self.by_control.contains_key(&control)
     }
 
     /// Resolve a data packet to its call handle.
@@ -545,16 +594,16 @@ impl PptpAssociations {
     /// session's own timeout, not waiting for per-call notifies that will never
     /// arrive. The timeout sweep remains the fallback if no close is observed.
     pub(crate) fn forget_control_channel(&mut self, control: ControlChannelId) -> usize {
-        let doomed: Vec<u32> = self
-            .by_handle
-            .iter()
-            .filter(|(_, rec)| rec.control == Some(control))
-            .map(|(handle, _)| *handle)
-            .collect();
-        for handle in &doomed {
-            self.remove(*handle);
+        let Some(doomed) = self.by_control.remove(&control) else {
+            return 0;
+        };
+        let mut removed = 0;
+        for handle in doomed {
+            if self.remove(handle) {
+                removed += 1;
+            }
         }
-        doomed.len()
+        removed
     }
 
     /// Drop associations on this channel learned no later than the close.
@@ -566,11 +615,17 @@ impl PptpAssociations {
         control: ControlChannelId,
         closed_ns: u64,
     ) -> usize {
-        let doomed: Vec<u32> = self
-            .by_handle
+        let Some(candidates) = self.by_control.get(&control) else {
+            return 0;
+        };
+        let doomed: Vec<u32> = candidates
             .iter()
-            .filter(|(_, rec)| rec.control == Some(control) && rec.learned_ns <= closed_ns)
-            .map(|(handle, _)| *handle)
+            .copied()
+            .filter(|handle| {
+                self.by_handle.get(handle).is_some_and(|rec| {
+                    rec.control == Some(control) && rec.learned_ns <= closed_ns
+                })
+            })
             .collect();
         for handle in &doomed {
             self.remove(*handle);
@@ -588,6 +643,9 @@ impl PptpAssociations {
             .remove(&(call.routing_domain, call.lo, call.lo_call_id));
         self.by_allocator
             .remove(&(call.routing_domain, call.hi, call.hi_call_id));
+        if let Some(c) = rec.control {
+            self.unlink_control_handle(c, handle);
+        }
         true
     }
 

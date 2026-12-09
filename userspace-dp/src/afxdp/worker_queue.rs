@@ -65,11 +65,13 @@ pub(in crate::afxdp) static WORKER_COMMAND_QUEUE_POISON_RECOVERIES: AtomicU64 = 
 ///     `BTreeMap`, which changes WHERE the set comes from. `WorkerManager`'s
 ///     dead-worker check sheds these producers' commands instead of enqueueing
 ///     to a dead worker;
-///   - session-upsert replication is also liveness-aware (#12192): its
-///     generation-scoped `WorkerCommandQueues` resolves each bare peer handle
-///     to the runtime atomics paired with that exact Arc;
+///   - session-upsert replication (#12192) and PPTP broadcast/forget retries
+///     (#19303) are also liveness-aware: their generation-scoped
+///     `WorkerCommandQueues` resolves each bare peer handle to the runtime
+///     atomics paired with that exact Arc and sheds dead workers without
+///     locking their queues or retaining dead-worker retry rows;
 ///   - other producers that receive only a peer-queue slice have no dead flag:
-///     CoS redirect, PPTP broadcast, session-delete replication
+///     CoS redirect, session-delete replication
 ///     (`replicate_session_delete`, `replicate_purge_delete`,
 ///     `replicate_session_delete_repairing`,
 ///     `replicate_session_delete_conditional`) and local-tunnel `UpsertLocal`
@@ -1022,7 +1024,7 @@ pub(in crate::afxdp) mod pptp_broadcast;
 #[cfg(test)]
 pub(in crate::afxdp) use pptp_broadcast::drain_pptp_control_inbox;
 pub(in crate::afxdp) use pptp_broadcast::{
-    drain_pptp_control_inbox_at_epoch,
+    drain_pptp_control_inbox_at_epoch, retry_pending_pptp_control_forgets_only,
 };
 #[cfg(test)]
 pub(in crate::afxdp) use pptp_broadcast::{

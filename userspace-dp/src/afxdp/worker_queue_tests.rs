@@ -1640,3 +1640,648 @@ fn pending_call_installs_are_capped_and_age_pruned_16609() {
     assert!(inbox.take_call_install_retries(past_ttl).is_empty());
     assert_eq!(inbox.pending_call_installs_len(), 0);
 }
+
+/// #19303: a TCP/1723 channel that never taught any PPTP association must NOT
+/// fan out `ForgetPptpControlChannel` to peer workers or leak forget retries
+/// when a peer queue is full — both when the inbox is idle (zero inbox mutex
+/// locks) and when another unrelated PPTP channel IS active.
+#[test]
+fn untaught_port_1723_close_does_not_fan_out_or_leak_retries_19303() {
+    use crate::session::pptp::ControlChannelId;
+    use crate::session::pptp_control::PptpControlInbox;
+
+    let inbox = PptpControlInbox::default();
+    let mut local = crate::session::SessionTable::new();
+    let queues = queues(2);
+    {
+        let mut full = queues[1].lock().expect("full peer queue");
+        for _ in 0..MAX_PENDING_WORKER_COMMANDS {
+            full.push_back(WorkerCommand::VacateAllSharedExactSlots);
+        }
+    }
+
+    // Phase 1: completely idle inbox — zero inbox mutex locks and zero peer fan-out.
+    let locks_before_idle = inbox.lock_acquisition_count();
+    for i in 0..32u16 {
+        let control_key = SessionKey {
+            addr_family: libc::AF_INET as u8,
+            protocol: libc::IPPROTO_TCP as u8,
+            src_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, (i as u8).wrapping_add(1))),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)),
+            src_port: 1723,
+            dst_port: 40_000 + i,
+            discriminator: crate::session::TunnelDiscriminator::None,
+            routing_domain: 0,
+        };
+        let (forgotten, queued) = crate::afxdp::poll_descriptor::forget_pptp_control_channel(
+            &mut local,
+            &inbox,
+            None,
+            &queues,
+            &control_key,
+            100 + u64::from(i),
+        );
+        assert_eq!(forgotten, 0);
+        assert_eq!(
+            queued, 0,
+            "untaught port-1723 tuple {i} must not fan out to peer workers (#19303)"
+        );
+    }
+    assert_eq!(
+        inbox.lock_acquisition_count(),
+        locks_before_idle,
+        "idle inbox must short-circuit untaught port-1723 closes without locking (#19303)"
+    );
+
+    // Phase 2: an unrelated legitimate PPTP channel IS taught; untaught tuples
+    // must STILL not fan out or leak retries.
+    let legit = ControlChannelId::new(
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+        1723,
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
+        55_555,
+    );
+    inbox.note_channel_taught(legit, 50);
+    for i in 32..64u16 {
+        let control_key = SessionKey {
+            addr_family: libc::AF_INET as u8,
+            protocol: libc::IPPROTO_TCP as u8,
+            src_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, (i as u8).wrapping_add(1))),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)),
+            src_port: 1723,
+            dst_port: 40_000 + i,
+            discriminator: crate::session::TunnelDiscriminator::None,
+            routing_domain: 0,
+        };
+        let (forgotten, queued) = crate::afxdp::poll_descriptor::forget_pptp_control_channel(
+            &mut local,
+            &inbox,
+            None,
+            &queues,
+            &control_key,
+            100 + u64::from(i),
+        );
+        assert_eq!((forgotten, queued), (0, 0));
+    }
+    assert!(
+        queues[0].lock().expect("live peer queue").is_empty(),
+        "live peer queue must stay empty for untaught port-1723 closes (#19303)"
+    );
+    assert_eq!(inbox.pending_forgets_len(), 0);
+    assert!(
+        inbox.take_channel_forget_retries(1_000_000_000).is_empty(),
+        "full peer queue must not accumulate forget retries for untaught port-1723 closes (#19303)"
+    );
+}
+
+/// #19303: both `pending_forgets` and `pending_call_forgets` must enforce a
+/// hard cap (256, matching #16609), coalesce duplicate closes on the same key
+/// in O(1), opportunistically prune TTL-expired entries when saturated, and
+/// TTL-prune past the association idle timeout on retry take.
+#[test]
+fn pending_forget_retries_are_capped_and_age_pruned_19303() {
+    use crate::session::pptp::{ControlChannelId, PptpCallDisconnect};
+    use crate::session::pptp_control::{
+        FORGET_RETRY_TTL_NS, MAX_PENDING_CALL_FORGETS, MAX_PENDING_CHANNEL_FORGETS,
+        PptpControlInbox,
+    };
+
+    let pac: IpAddr = "198.51.100.7".parse().unwrap();
+    let pns: IpAddr = "203.0.113.9".parse().unwrap();
+    let inbox = PptpControlInbox::default();
+
+    for i in 0..(MAX_PENDING_CHANNEL_FORGETS as u16 + 64) {
+        let control = ControlChannelId::new(pac, 1723, pns, 30_000 + i);
+        inbox.record_channel_forget(control, 10, vec![77]);
+        inbox.record_call_forget(
+            PptpCallDisconnect {
+                allocator: pac,
+                call_id: 0x1000 + i,
+                control,
+                disconnected_ns: 10,
+            },
+            vec![77],
+        );
+    }
+
+    // Repeated closes for an already-tracked channel coalesce in O(1) without
+    // consuming a new slot, advancing closed_ns and merging unsent queues.
+    let first_control = ControlChannelId::new(pac, 1723, pns, 30_000);
+    inbox.record_channel_forget(first_control, 25, vec![77, 88]);
+    assert_eq!(inbox.pending_forgets_len(), MAX_PENDING_CHANNEL_FORGETS);
+    assert_eq!(inbox.pending_call_forgets_len(), MAX_PENDING_CALL_FORGETS);
+    assert_eq!(
+        inbox.forget_retries_dropped(),
+        128,
+        "64 overflow channel forgets + 64 overflow call forgets must be drop-counted (#19303)"
+    );
+
+    let channel_retries = inbox.take_channel_forget_retries(1_000_000_000);
+    assert_eq!(
+        channel_retries.len(),
+        MAX_PENDING_CHANNEL_FORGETS,
+        "pending_forgets must be hard-capped at 256 (#19303)"
+    );
+    let coalesced = channel_retries
+        .iter()
+        .find(|r| r.control == first_control)
+        .expect("first channel present");
+    assert_eq!(coalesced.closed_ns, 25);
+    assert_eq!(coalesced.unsent_queue_ids, vec![77, 88]);
+
+    let call_retries = inbox.take_call_forget_retries(1_000_000_000);
+    assert_eq!(
+        call_retries.len(),
+        MAX_PENDING_CALL_FORGETS,
+        "pending_call_forgets must be hard-capped at 256 (#19303)"
+    );
+
+    // Opportunistic TTL eviction at cap: a fresh close past TTL evicts expired
+    // rows instead of being starved by stale entries.
+    let fresh_ts = 25 + FORGET_RETRY_TTL_NS + 5_000_000_000;
+    let fresh_control = ControlChannelId::new(pac, 1723, pns, 59_999);
+    inbox.record_channel_forget(fresh_control, fresh_ts, vec![99]);
+    assert_eq!(
+        inbox.pending_forgets_len(),
+        1,
+        "saturated table must prune TTL-expired rows to admit a fresh forget (#19303)"
+    );
+
+    let past_ttl = fresh_ts + FORGET_RETRY_TTL_NS + 2_000_000_000;
+    assert!(
+        inbox.take_channel_forget_retries(past_ttl).is_empty(),
+        "expired pending_forgets must be TTL-pruned (#19303)"
+    );
+    assert!(
+        inbox.take_call_forget_retries(past_ttl).is_empty(),
+        "expired pending_call_forgets must be TTL-pruned (#19303)"
+    );
+    assert_eq!(inbox.pending_forgets_len(), 0);
+    assert_eq!(inbox.pending_call_forgets_len(), 0);
+}
+
+/// #19303: dead peer workers are shed immediately on close broadcast AND on
+/// retry ticks without touching their queues, inflating queue drops, or
+/// leaking permanent retry rows.
+#[test]
+fn dead_peer_worker_is_shed_immediately_without_forget_retry_leak_19303() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::Ordering;
+    use crate::afxdp::types::WorkerCommandQueues;
+    use crate::session::pptp::{ControlChannelId, PptpCallDisconnect};
+    use crate::session::pptp_control::PptpControlInbox;
+
+    let _shed_guard = SHED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let qs = queues(3);
+    let wq = WorkerCommandQueues::new(BTreeMap::from([
+        (0, qs[0].clone()),
+        (1, qs[1].clone()),
+        (2, qs[2].clone()),
+    ]));
+    // Peer 1 is already dead; peer 2 starts live & full.
+    wq.runtime_atomics_for_queue(&qs[1])
+        .expect("peer 1 atomics")
+        .dead
+        .store(true, Ordering::Relaxed);
+    {
+        let mut full = qs[2].lock().expect("peer 2 queue");
+        for _ in 0..MAX_PENDING_WORKER_COMMANDS {
+            full.push_back(WorkerCommand::VacateAllSharedExactSlots);
+        }
+    }
+
+    let inbox = PptpControlInbox::default();
+    let mut local = crate::session::SessionTable::new();
+    let shed_before = WORKER_COMMAND_QUEUE_SHED_TOTAL.load(Ordering::Relaxed);
+    let drops_before = current_thread_worker_command_queue_drops_for_test();
+
+    // Part A: close 32 taught channels against [live peer 0, dead peer 1].
+    for i in 0..32u16 {
+        let control_key = SessionKey {
+            addr_family: libc::AF_INET as u8,
+            protocol: libc::IPPROTO_TCP as u8,
+            src_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)),
+            src_port: 1723,
+            dst_port: 41_000 + i,
+            discriminator: crate::session::TunnelDiscriminator::None,
+            routing_domain: 0,
+        };
+        let control = ControlChannelId::new(
+            control_key.src_ip,
+            control_key.src_port,
+            control_key.dst_ip,
+            control_key.dst_port,
+        );
+        inbox.note_channel_taught(control, 1);
+        let (_, queued) = crate::afxdp::poll_descriptor::forget_pptp_control_channel_with_liveness(
+            &mut local,
+            &inbox,
+            None,
+            &qs[0..2],
+            Some(&wq),
+            &control_key,
+            50 + u64::from(i),
+        );
+        assert_eq!(queued, 1, "only live peer 0 should accept");
+    }
+    assert_eq!(qs[0].lock().expect("peer 0").len(), 32);
+    assert!(
+        qs[1].lock().expect("dead peer 1").is_empty(),
+        "dead peer 1 queue must never receive commands (#19303)"
+    );
+    assert_eq!(
+        inbox.pending_forgets_len(),
+        0,
+        "dead peer 1 must never leak retry rows (#19303)"
+    );
+    assert_eq!(
+        current_thread_worker_command_queue_drops_for_test(),
+        drops_before,
+        "dead peer shedding must not inflate WORKER_COMMAND_QUEUE_DROPS (#19303)"
+    );
+    assert_eq!(
+        WORKER_COMMAND_QUEUE_SHED_TOTAL.load(Ordering::Relaxed) - shed_before,
+        32,
+        "each dead-peer forget must be counted as shed (#19303)"
+    );
+
+    // Part B: peer 2 was live & full when forgets were recorded, then dies
+    // before the retry tick. The retry tick must shed peer 2 immediately and
+    // drain pending_forgets + pending_call_forgets to 0.
+    let q2_id = Arc::as_ptr(&qs[2]) as usize;
+    let pac: IpAddr = "198.51.100.7".parse().unwrap();
+    let pns: IpAddr = "203.0.113.9".parse().unwrap();
+    for i in 0..16u16 {
+        let control = ControlChannelId::new(pac, 1723, pns, 42_000 + i);
+        inbox.record_channel_forget(control, 100, vec![q2_id]);
+        inbox.record_call_forget(
+            PptpCallDisconnect {
+                allocator: pac,
+                call_id: 0x2000 + i,
+                control,
+                disconnected_ns: 100,
+            },
+            vec![q2_id],
+        );
+    }
+    assert_eq!(inbox.pending_forgets_len(), 16);
+    assert_eq!(inbox.pending_call_forgets_len(), 16);
+
+    wq.runtime_atomics_for_queue(&qs[2])
+        .expect("peer 2 atomics")
+        .dead
+        .store(true, Ordering::Relaxed);
+    let shed_before_retry = WORKER_COMMAND_QUEUE_SHED_TOTAL.load(Ordering::Relaxed);
+    let drops_before_retry = current_thread_worker_command_queue_drops_for_test();
+    retry_pending_pptp_control_forgets_only(
+        &inbox,
+        &mut local,
+        None,
+        std::slice::from_ref(&qs[2]),
+        Some(&wq),
+        1_000_000_000,
+    );
+    assert_eq!(
+        inbox.pending_forgets_len(),
+        0,
+        "dead peer 2 channel retries must be evicted immediately on retry (#19303)"
+    );
+    assert_eq!(
+        inbox.pending_call_forgets_len(),
+        0,
+        "dead peer 2 call retries must be evicted immediately on retry (#19303)"
+    );
+    assert_eq!(
+        WORKER_COMMAND_QUEUE_SHED_TOTAL.load(Ordering::Relaxed) - shed_before_retry,
+        32
+    );
+    assert_eq!(
+        current_thread_worker_command_queue_drops_for_test(),
+        drops_before_retry,
+        "dead peer 2 retry shedding must not bump drops (#19303)"
+    );
+}
+
+/// #19303: retry acknowledgement must run in a single batch per table (O(1)
+/// inbox mutex locks, no per-ack `retain_mut` O(P^2) rescans), and a full peer
+/// queue must short-circuit after its first refusal instead of amplifying
+/// `WORKER_COMMAND_QUEUE_DROPS` across all pending rows.
+#[test]
+fn forget_retry_batch_ack_avoids_per_item_inbox_lock_bounce_19303() {
+    use crate::session::pptp::{ControlChannelId, PptpCallDisconnect};
+    use crate::session::pptp_control::PptpControlInbox;
+
+    let pac: IpAddr = "198.51.100.7".parse().unwrap();
+    let pns: IpAddr = "203.0.113.9".parse().unwrap();
+    let qs = queues(2);
+    let q0_id = Arc::as_ptr(&qs[0]) as usize;
+    let q1_id = Arc::as_ptr(&qs[1]) as usize;
+    {
+        let mut full = qs[1].lock().expect("full peer queue");
+        for _ in 0..MAX_PENDING_WORKER_COMMANDS {
+            full.push_back(WorkerCommand::VacateAllSharedExactSlots);
+        }
+    }
+
+    let inbox = PptpControlInbox::default();
+    let mut local = crate::session::SessionTable::new();
+    for i in 0..200u16 {
+        let control = ControlChannelId::new(pac, 1723, pns, 43_000 + i);
+        inbox.record_channel_forget(control, 100, vec![q0_id, q1_id]);
+        inbox.record_call_forget(
+            PptpCallDisconnect {
+                allocator: pac,
+                call_id: 0x3000 + i,
+                control,
+                disconnected_ns: 100,
+            },
+            vec![q0_id],
+        );
+    }
+
+    let locks_before = inbox.lock_acquisition_count();
+    let drops_before = current_thread_worker_command_queue_drops_for_test();
+    retry_pending_pptp_control_forgets_only(&inbox, &mut local, None, &qs, None, 1_000_000_000);
+    let locks_used = inbox.lock_acquisition_count() - locks_before;
+    let drops_used = current_thread_worker_command_queue_drops_for_test() - drops_before;
+
+    assert_eq!(
+        qs[0].lock().expect("peer 0").len(),
+        400,
+        "all 200 channel forgets + 200 call forgets must be delivered to live peer 0"
+    );
+    assert_eq!(
+        inbox.pending_call_forgets_len(),
+        0,
+        "all 200 call forgets delivered to peer 0 must be acked"
+    );
+    assert_eq!(
+        inbox.pending_forgets_len(),
+        200,
+        "channel forgets still awaiting full peer 1 stay pending for peer 1 only"
+    );
+    assert!(
+        locks_used <= 4,
+        "single-pass batch ack for 400 deliveries must take <= 4 inbox mutex locks \
+         (2 takes + 2 batch acks), got {locks_used} (#19303)"
+    );
+    assert_eq!(
+        drops_used, 1,
+        "full peer 1 must stop after 1 refusal instead of bumping drops 200x (#19303)"
+    );
+}
+
+/// #19303: with PPTP ALG disabled (`!pptp_enabled`), `retry_pending_pptp_control_forgets_only`
+/// still drains and TTL-prunes pending forget retries without parsing or
+/// installing buffered `CallReply` segments.
+#[test]
+fn disabled_alg_still_drains_and_expires_forget_retries_without_installing_19303() {
+    use crate::session::pptp::{ControlChannelId, PptpCallDisconnect};
+    use crate::session::pptp_control::{
+        FORGET_RETRY_TTL_NS, PendingControlSegment, PptpControlInbox,
+        fixtures_7699::outgoing_call_reply,
+    };
+
+    let pac: IpAddr = "198.51.100.7".parse().unwrap();
+    let pns: IpAddr = "203.0.113.9".parse().unwrap();
+    let qs = queues(2);
+    let q0_id = Arc::as_ptr(&qs[0]) as usize;
+    let q1_id = Arc::as_ptr(&qs[1]) as usize;
+    {
+        let mut full = qs[1].lock().expect("full peer 1");
+        for _ in 0..MAX_PENDING_WORKER_COMMANDS {
+            full.push_back(WorkerCommand::VacateAllSharedExactSlots);
+        }
+    }
+
+    let inbox = PptpControlInbox::default();
+    let mut local = crate::session::SessionTable::new();
+    // Buffered Reply captured before disable must NOT be installed by disabled drain.
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pac,
+        dst: pns,
+        src_port: 1723,
+        dst_port: 44_001,
+        captured_ns: 10,
+        payload: outgoing_call_reply(0x1111, 0x2222, 1),
+    }));
+    let c0 = ControlChannelId::new(pac, 1723, pns, 44_002);
+    let c1 = ControlChannelId::new(pac, 1723, pns, 44_003);
+    inbox.record_channel_forget(c0, 20, vec![q0_id]);
+    inbox.record_channel_forget(c1, 20, vec![q1_id]);
+    inbox.record_call_forget(
+        PptpCallDisconnect {
+            allocator: pac,
+            call_id: 0x4444,
+            control: c1,
+            disconnected_ns: 20,
+        },
+        vec![q1_id],
+    );
+
+    // Disabled drain delivers c0 to freed peer 0, leaves c1 pending for full peer 1,
+    // and does NOT parse/install the buffered CallReply.
+    retry_pending_pptp_control_forgets_only(&inbox, &mut local, None, &qs, None, 1_000_000_000);
+    assert_eq!(qs[0].lock().expect("peer 0").len(), 1);
+    assert_eq!(inbox.pending_forgets_len(), 1);
+    assert_eq!(
+        local.pptp().resolve(pac, 0x1111),
+        None,
+        "disabled drain must not install buffered CallReply (#15950/#19303)"
+    );
+    assert_eq!(inbox.pending_len(), 1);
+
+    // Past TTL while still disabled: remaining retries against full peer 1 expire cleanly.
+    let past_ttl = 20 + FORGET_RETRY_TTL_NS + 2_000_000_000;
+    retry_pending_pptp_control_forgets_only(&inbox, &mut local, None, &qs, None, past_ttl);
+    assert_eq!(
+        inbox.pending_forgets_len(),
+        0,
+        "disabled drain must TTL-prune expired channel forgets (#19303)"
+    );
+    assert_eq!(
+        inbox.pending_call_forgets_len(),
+        0,
+        "disabled drain must TTL-prune expired call forgets (#19303)"
+    );
+}
+
+/// #19303: legitimate cross-worker PPTP channel teach + forget continues to
+/// tear down a peer worker's association even after the closing worker's own
+/// local call already idle-expired.
+#[test]
+fn legitimate_cross_worker_pptp_teach_and_forget_still_works_19303() {
+    use crate::session::pptp_control::{
+        PendingControlSegment, PptpControlInbox, fixtures_7699::outgoing_call_reply,
+    };
+
+    let pac: IpAddr = "198.51.100.7".parse().unwrap();
+    let pns: IpAddr = "203.0.113.9".parse().unwrap();
+    let qs = queues(2);
+    let inbox = PptpControlInbox::default();
+    let mut worker_a = crate::session::SessionTable::new();
+    let mut worker_b = crate::session::SessionTable::new();
+
+    // Worker A drains CallReply: installs locally and broadcasts to Worker B.
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pac,
+        dst: pns,
+        src_port: 1723,
+        dst_port: 49_152,
+        captured_ns: 10,
+        payload: outgoing_call_reply(0x1111, 0x2222, 1),
+    }));
+    assert_eq!(
+        drain_pptp_control_inbox_for_worker(
+            &inbox,
+            &mut worker_a,
+            Some(&qs[0]),
+            std::slice::from_ref(&qs[1]),
+            1_000_000_000,
+        ),
+        1
+    );
+    // Worker B applies the broadcast InstallPptpCall.
+    let cmd = qs[1]
+        .lock()
+        .expect("worker B queue")
+        .pop_front()
+        .expect("InstallPptpCall for worker B");
+    match cmd {
+        WorkerCommand::InstallPptpCall {
+            call,
+            control,
+            learned_ns,
+        } => {
+            worker_b
+                .pptp_mut()
+                .install(call, control, learned_ns)
+                .expect("worker B install");
+        }
+        other => panic!("unexpected command for worker B: {other:?}"),
+    }
+
+    // Worker A's local association expires on its independent idle clock,
+    // leaving ONLY Worker B holding the call.
+    assert_eq!(
+        worker_a
+            .pptp_mut()
+            .expire_idle(10 + crate::session::pptp::ASSOCIATION_IDLE_TIMEOUT_NS + 1, crate::session::pptp::ASSOCIATION_IDLE_TIMEOUT_NS),
+        1
+    );
+    assert_eq!(worker_a.pptp().resolve(pac, 0x1111), None);
+    assert!(worker_b.pptp().resolve(pac, 0x1111).is_some());
+
+    // Worker A observes TCP/1723 control close: even though worker_a holds 0
+    // local calls, inbox's taught-channel tracking MUST still fan out to B.
+    let control_key = SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: libc::IPPROTO_TCP as u8,
+        src_ip: pac,
+        dst_ip: pns,
+        src_port: 1723,
+        dst_port: 49_152,
+        discriminator: crate::session::TunnelDiscriminator::None,
+        routing_domain: 0,
+    };
+    let (forgotten, queued) = crate::afxdp::poll_descriptor::forget_pptp_control_channel(
+        &mut worker_a,
+        &inbox,
+        Some(&qs[0]),
+        std::slice::from_ref(&qs[1]),
+        &control_key,
+        50,
+    );
+    assert_eq!((forgotten, queued), (0, 1));
+    let forget_cmd = qs[1]
+        .lock()
+        .expect("worker B queue")
+        .pop_front()
+        .expect("ForgetPptpControlChannel for worker B");
+    match forget_cmd {
+        WorkerCommand::ForgetPptpControlChannel { control, closed_ns } => {
+            assert_eq!(
+                worker_b
+                    .pptp_mut()
+                    .forget_control_channel_learned_by(control, closed_ns),
+                1
+            );
+        }
+        other => panic!("unexpected command for worker B: {other:?}"),
+    }
+    assert_eq!(
+        worker_b.pptp().resolve(pac, 0x1111),
+        None,
+        "peer worker B's association must be torn down by the control close (#19303)"
+    );
+}
+
+/// #19303: forged Call-Disconnect-Notify / Stop-Control segments on a port-1723
+/// channel that never taught any PPTP association must NOT fan out to peers or
+/// leak retry rows against a full peer queue.
+#[test]
+fn untaught_stop_control_and_cdn_do_not_fan_out_19303() {
+    use crate::session::pptp_control::{
+        PendingControlSegment, PptpControlInbox, fixtures_7699::call_disconnect_notify,
+    };
+
+    let pac: IpAddr = "198.51.100.7".parse().unwrap();
+    let pns: IpAddr = "203.0.113.9".parse().unwrap();
+    let qs = queues(2);
+    {
+        let mut full = qs[1].lock().expect("full peer 1");
+        for _ in 0..MAX_PENDING_WORKER_COMMANDS {
+            full.push_back(WorkerCommand::VacateAllSharedExactSlots);
+        }
+    }
+    let inbox = PptpControlInbox::default();
+    let mut local = crate::session::SessionTable::new();
+
+    // Stop-Control-Connection-Request (type 3, len 16).
+    let mut stop_req = vec![0u8; 16];
+    stop_req[0..2].copy_from_slice(&16u16.to_be_bytes());
+    stop_req[2..4].copy_from_slice(&1u16.to_be_bytes());
+    stop_req[4..8].copy_from_slice(&0x1A2B_3C4Du32.to_be_bytes());
+    stop_req[8..10].copy_from_slice(&3u16.to_be_bytes());
+
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pac,
+        dst: pns,
+        src_port: 1723,
+        dst_port: 47_001,
+        captured_ns: 10,
+        payload: call_disconnect_notify(0x1111),
+    }));
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pac,
+        dst: pns,
+        src_port: 1723,
+        dst_port: 47_002,
+        captured_ns: 11,
+        payload: stop_req,
+    }));
+
+    assert_eq!(
+        drain_pptp_control_inbox(&inbox, &mut local, &qs, 1_000_000_000),
+        0
+    );
+    assert!(
+        qs[0].lock().expect("live peer 0").is_empty(),
+        "untaught CDN/StopControl must not fan out to live peers (#19303)"
+    );
+    assert_eq!(
+        inbox.pending_forgets_len(),
+        0,
+        "untaught StopControl must not leak channel forget retries (#19303)"
+    );
+    assert_eq!(
+        inbox.pending_call_forgets_len(),
+        0,
+        "untaught CDN must not leak call forget retries (#19303)"
+    );
+}

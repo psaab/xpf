@@ -206,15 +206,40 @@ pub(super) fn pptp_resolve_routing_domain(
     )
 }
 
-/// #11053: close the PPTP control channel locally, purge buffered Reply
-/// segments, and queue a channel-scoped forget for every worker. Full queues
-/// are recorded for retry by the periodic control-inbox drain.
+/// #11053 / #19303: close a PPTP control channel locally, purge buffered Reply
+/// segments, and queue a channel-scoped forget for every live worker — ONLY
+/// when this channel actually holds local PPTP state or previously taught a
+/// call / had a pending install on this node. Untaught port-1723 closes short-
+/// circuit with zero peer queue locks and zero retry rows (and zero inbox mutex
+/// locks when no PPTP channel state is active).
 #[cold]
+#[cfg(test)]
 pub(in crate::afxdp) fn forget_pptp_control_channel(
     sessions: &mut SessionTable,
     inbox: &crate::session::pptp_control::PptpControlInbox,
     self_worker_commands: Option<&Arc<Mutex<VecDeque<WorkerCommand>>>>,
     peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    control_key: &SessionKey,
+    closed_ns: u64,
+) -> (usize, usize) {
+    forget_pptp_control_channel_with_liveness(
+        sessions,
+        inbox,
+        self_worker_commands,
+        peer_worker_commands,
+        None,
+        control_key,
+        closed_ns,
+    )
+}
+
+#[cold]
+pub(in crate::afxdp) fn forget_pptp_control_channel_with_liveness(
+    sessions: &mut SessionTable,
+    inbox: &crate::session::pptp_control::PptpControlInbox,
+    self_worker_commands: Option<&Arc<Mutex<VecDeque<WorkerCommand>>>>,
+    peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    worker_command_queues: Option<&WorkerCommandQueues>,
     control_key: &SessionKey,
     closed_ns: u64,
 ) -> (usize, usize) {
@@ -225,28 +250,41 @@ pub(in crate::afxdp) fn forget_pptp_control_channel(
         control_key.dst_ip,
         control_key.dst_port,
     );
-    inbox.forget_channel(control);
-    inbox.forget_call_installs_for_channel(control, closed_ns);
+    // #19303: lock-free fast path when neither this worker nor the node-wide
+    // inbox holds any PPTP channel state.
+    let local_has = sessions.pptp().has_control_channel(control);
+    if !local_has && !inbox.has_any_channel_state() {
+        return (0, 0);
+    }
+    let close_res = inbox.close_control_channel(control, closed_ns);
+    if !local_has && !close_res.was_taught && close_res.cancelled_installs == 0 {
+        return (0, 0);
+    }
 
     let mut forgotten = 0;
     let mut queued = 0;
     let mut unsent = Vec::new();
     if let Some(queue) = self_worker_commands {
-        let mut pending = crate::afxdp::worker_queue::lock_recover(queue);
-        if pending.is_empty() {
-            forgotten = sessions.pptp_mut().forget_control_channel(control);
-        } else if crate::afxdp::worker_queue::push_bounded(
-            &mut pending,
-            WorkerCommand::ForgetPptpControlChannel { control, closed_ns },
-        ) {
-            queued += 1;
-        } else {
-            unsent.push(Arc::as_ptr(queue) as usize);
+        if !worker_command_queues.is_some_and(|wq| wq.shed_if_dead(queue)) {
+            let mut pending = crate::afxdp::worker_queue::lock_recover(queue);
+            if pending.is_empty() {
+                forgotten = sessions.pptp_mut().forget_control_channel(control);
+            } else if crate::afxdp::worker_queue::push_bounded(
+                &mut pending,
+                WorkerCommand::ForgetPptpControlChannel { control, closed_ns },
+            ) {
+                queued += 1;
+            } else {
+                unsent.push(Arc::as_ptr(queue) as usize);
+            }
         }
     } else {
         forgotten = sessions.pptp_mut().forget_control_channel(control);
     }
     for queue in peer_worker_commands {
+        if worker_command_queues.is_some_and(|wq| wq.shed_if_dead(queue)) {
+            continue;
+        }
         let mut pending = crate::afxdp::worker_queue::lock_recover(queue);
         if crate::afxdp::worker_queue::push_bounded(
             &mut pending,
@@ -257,7 +295,9 @@ pub(in crate::afxdp) fn forget_pptp_control_channel(
             unsent.push(Arc::as_ptr(queue) as usize);
         }
     }
-    inbox.record_channel_forget(control, closed_ns, unsent);
+    if !unsent.is_empty() {
+        inbox.record_channel_forget(control, closed_ns, unsent);
+    }
     (forgotten, queued)
 }
 
@@ -11548,13 +11588,14 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 || crate::tcp_flags::is_closing(meta.tcp_flags))
                         {
                             if crate::tcp_flags::is_closing(meta.tcp_flags) {
-                                forget_pptp_control_channel(
+                                forget_pptp_control_channel_with_liveness(
                                     sessions,
                                     worker_ctx.pptp_control,
                                     worker_ctx
                                         .worker_commands_by_id
                                         .get(&worker_ctx.ident.worker_id),
                                     worker_ctx.peer_worker_commands,
+                                    Some(worker_ctx.worker_commands_by_id),
                                     &flow.forward_key,
                                     now_ns,
                                 );
@@ -15275,7 +15316,12 @@ mod pptp_control_teardown_tests_11053 {
     #[test]
     fn full_peer_queue_retries_control_forget_11053() {
         let (a, _, key) = control_key();
+        let channel =
+            crate::session::pptp::ControlChannelId::new(a, 49152, key.dst_ip, 1723);
         let inbox = crate::session::pptp_control::PptpControlInbox::default();
+        // #19303: seed that a peer worker previously learned a call on this
+        // channel (while local worker holds 0 calls) so close must fan out.
+        inbox.note_channel_taught(channel, 1);
         let mut sessions = SessionTable::new();
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         {
@@ -15374,6 +15420,9 @@ mod pptp_control_teardown_tests_11053 {
         ])));
         let peer_queue = Arc::new(Mutex::new(VecDeque::new()));
         let inbox = crate::session::pptp_control::PptpControlInbox::default();
+        // #19303: in production `InstallPptpCall` enters `own_queue` only after
+        // draining `inbox`, which records `control` as taught.
+        inbox.note_channel_taught(control, 1);
         let mut sessions = SessionTable::new();
 
         assert_eq!(

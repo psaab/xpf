@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use super::super::types::WorkerCommand;
+use super::super::types::{WorkerCommand, WorkerCommandQueues};
 use super::super::worker_queue::{lock_recover, push_bounded, try_lock_recover};
 
 /// #7699: broadcast a PPTP association install to EVERY worker.
@@ -29,8 +29,19 @@ use super::super::worker_queue::{lock_recover, push_bounded, try_lock_recover};
 /// worker that missed the install resolves that call's packets as UNASSOCIATED
 /// until it is re-published, which is the forward-and-count path rather than a
 /// drop.
+#[cfg(test)]
 pub(in crate::afxdp) fn broadcast_pptp_install(
     queues: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    call: crate::session::pptp::PptpCall,
+    control: crate::session::pptp::ControlChannelId,
+    learned_ns: u64,
+) -> (usize, Vec<usize>) {
+    broadcast_pptp_install_with_liveness(queues, None, call, control, learned_ns)
+}
+
+pub(in crate::afxdp) fn broadcast_pptp_install_with_liveness(
+    queues: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    worker_command_queues: Option<&WorkerCommandQueues>,
     call: crate::session::pptp::PptpCall,
     control: crate::session::pptp::ControlChannelId,
     learned_ns: u64,
@@ -38,6 +49,9 @@ pub(in crate::afxdp) fn broadcast_pptp_install(
     let mut accepted = 0;
     let mut unsent_queue_ids = Vec::new();
     for q in queues {
+        if worker_command_queues.is_some_and(|wq| wq.shed_if_dead(q)) {
+            continue;
+        }
         let mut pending = lock_recover(q);
         if push_bounded(
             &mut pending,
@@ -149,6 +163,7 @@ fn retry_pending_pptp_call_installs(
     sessions: &mut crate::session::SessionTable,
     self_worker_commands: Option<&Arc<Mutex<VecDeque<WorkerCommand>>>>,
     peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    worker_command_queues: Option<&WorkerCommandQueues>,
     now_ns: u64,
     current_epoch: u64,
 ) {
@@ -158,53 +173,85 @@ fn retry_pending_pptp_call_installs(
             && let Some(queue_id) = self_worker_queue_id
             && retry.unsent_queue_ids.contains(&queue_id)
         {
-            let mut pending = lock_recover(queue);
-            if pending.is_empty() {
-                // #16609: probe WITHOUT counting; only call the
-                // counting install when the alias has actually freed.
-                if sessions.pptp().install_error_for(retry.call).is_some() {
-                    if install_collision_is_transient(sessions, inbox, &retry, self_worker_commands, peer_worker_commands) {
-                        debug_log!("PPTP association still refused; retaining retry");
+            if worker_command_queues.is_some_and(|wq| wq.shed_if_dead(queue)) {
+                inbox.mark_call_install_sent(retry.call, retry.control, retry.learned_ns, queue_id);
+            } else {
+                let mut pending = lock_recover(queue);
+                if pending.is_empty() {
+                    // #16609: probe WITHOUT counting; only call the
+                    // counting install when the alias has actually freed.
+                    if sessions.pptp().install_error_for(retry.call).is_some() {
+                        if install_collision_is_transient(
+                            sessions,
+                            inbox,
+                            &retry,
+                            self_worker_commands,
+                            peer_worker_commands,
+                        ) {
+                            debug_log!("PPTP association still refused; retaining retry");
+                        } else {
+                            debug_log!("PPTP association permanently refused; dropping retry");
+                            inbox.drop_call_install(retry.call, retry.control, retry.learned_ns);
+                        }
                     } else {
-                        debug_log!("PPTP association permanently refused; dropping retry");
-                        inbox.drop_call_install(retry.call, retry.control, retry.learned_ns);
-                    }
-                } else {
-                    match sessions
-                        .pptp_mut()
-                        .install(retry.call, retry.control, retry.learned_ns)
-                    {
-                        Ok(_) => inbox.mark_call_install_sent(
-                            retry.call,
-                            retry.control,
-                            retry.learned_ns,
-                            queue_id,
-                        ),
-                        Err(e) => {
-                            if install_collision_is_transient(sessions, inbox, &retry, self_worker_commands, peer_worker_commands) {
-                                debug_log!("PPTP association refused; retaining retry: {:?}", e);
-                            } else {
-                                inbox.drop_call_install(retry.call, retry.control, retry.learned_ns);
+                        match sessions
+                            .pptp_mut()
+                            .install(retry.call, retry.control, retry.learned_ns)
+                        {
+                            Ok(_) => inbox.mark_call_install_sent(
+                                retry.call,
+                                retry.control,
+                                retry.learned_ns,
+                                queue_id,
+                            ),
+                            Err(e) => {
+                                if install_collision_is_transient(
+                                    sessions,
+                                    inbox,
+                                    &retry,
+                                    self_worker_commands,
+                                    peer_worker_commands,
+                                ) {
+                                    debug_log!(
+                                        "PPTP association refused; retaining retry: {:?}",
+                                        e
+                                    );
+                                } else {
+                                    inbox.drop_call_install(
+                                        retry.call,
+                                        retry.control,
+                                        retry.learned_ns,
+                                    );
+                                }
+                                let _ = &e;
                             }
-                            let _ = &e;
                         }
                     }
+                } else if push_bounded(
+                    &mut pending,
+                    WorkerCommand::InstallPptpCall {
+                        call: retry.call,
+                        control: retry.control,
+                        learned_ns: retry.learned_ns,
+                    },
+                ) {
+                    inbox.mark_call_install_sent(
+                        retry.call,
+                        retry.control,
+                        retry.learned_ns,
+                        queue_id,
+                    );
                 }
-            } else if push_bounded(
-                &mut pending,
-                WorkerCommand::InstallPptpCall {
-                    call: retry.call,
-                    control: retry.control,
-                    learned_ns: retry.learned_ns,
-                },
-            ) {
-                inbox.mark_call_install_sent(retry.call, retry.control, retry.learned_ns, queue_id);
             }
         }
         for queue in peer_worker_commands {
             let queue_id = Arc::as_ptr(queue) as usize;
             if Some(queue_id) == self_worker_queue_id || !retry.unsent_queue_ids.contains(&queue_id)
             {
+                continue;
+            }
+            if worker_command_queues.is_some_and(|wq| wq.shed_if_dead(queue)) {
+                inbox.mark_call_install_sent(retry.call, retry.control, retry.learned_ns, queue_id);
                 continue;
             }
             let mut pending = lock_recover(queue);
@@ -219,7 +266,51 @@ fn retry_pending_pptp_call_installs(
                 inbox.mark_call_install_sent(retry.call, retry.control, retry.learned_ns, queue_id);
             }
         }
+        if let Some(wq) = worker_command_queues
+            && !wq.is_empty()
+        {
+            for &qid in &retry.unsent_queue_ids {
+                if qid == usize::MAX
+                    || Some(qid) == self_worker_queue_id
+                    || peer_worker_commands
+                        .iter()
+                        .any(|q| Arc::as_ptr(q) as usize == qid)
+                {
+                    continue;
+                }
+                if wq.shed_dead_queue_id(qid, 1) || !wq.contains_queue_id(qid) {
+                    inbox.mark_call_install_sent(retry.call, retry.control, retry.learned_ns, qid);
+                }
+            }
+        }
     }
+}
+
+/// #19303: retry pending channel and per-call forgets (also invoked while the
+/// PPTP ALG is disabled so pre-disable or in-flight teardowns still deliver or
+/// expire instead of leaking permanently).
+///
+/// Acquires each target peer queue mutex AT MOST ONCE per retry tick, stops
+/// pushing to a full queue on its first refusal (avoiding drop-counter
+/// amplification), sheds dead workers immediately without locking their queues,
+/// and acknowledges all delivered/shed entries in a single batch lock on the
+/// inbox instead of O(P^2) per-delivery `retain_mut` rescans.
+pub(in crate::afxdp) fn retry_pending_pptp_control_forgets_only(
+    inbox: &crate::session::pptp_control::PptpControlInbox,
+    sessions: &mut crate::session::SessionTable,
+    self_worker_commands: Option<&Arc<Mutex<VecDeque<WorkerCommand>>>>,
+    peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    worker_command_queues: Option<&WorkerCommandQueues>,
+    now_ns: u64,
+) {
+    retry_pending_pptp_control_forgets(
+        inbox,
+        sessions,
+        self_worker_commands,
+        peer_worker_commands,
+        worker_command_queues,
+        now_ns,
+    );
 }
 
 fn retry_pending_pptp_control_forgets(
@@ -227,37 +318,159 @@ fn retry_pending_pptp_control_forgets(
     sessions: &mut crate::session::SessionTable,
     self_worker_commands: Option<&Arc<Mutex<VecDeque<WorkerCommand>>>>,
     peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    worker_command_queues: Option<&WorkerCommandQueues>,
     now_ns: u64,
 ) {
+    if !inbox.has_pending_forgets() {
+        return;
+    }
+    let channel_retries = inbox.take_channel_forget_retries(now_ns);
+    let call_retries = inbox.take_call_forget_retries(now_ns);
+    if channel_retries.is_empty() && call_retries.is_empty() {
+        return;
+    }
+
     let self_worker_queue_id = self_worker_commands.map(|queue| Arc::as_ptr(queue) as usize);
-    for retry in inbox.take_channel_forget_retries(now_ns) {
-        if let Some(queue) = self_worker_commands
-            && let Some(queue_id) = self_worker_queue_id
-            && retry.unsent_queue_ids.contains(&queue_id)
-        {
-            let mut pending = lock_recover(queue);
-            if pending.is_empty() {
-                sessions
-                    .pptp_mut()
-                    .forget_control_channel_learned_by(retry.control, retry.closed_ns);
-                inbox.mark_channel_forget_sent(retry.control, retry.closed_ns, queue_id);
-            } else if push_bounded(
-                &mut pending,
-                WorkerCommand::ForgetPptpControlChannel {
-                    control: retry.control,
-                    closed_ns: retry.closed_ns,
-                },
-            ) {
-                inbox.mark_channel_forget_sent(retry.control, retry.closed_ns, queue_id);
+    let mut acked_channels: Vec<(crate::session::pptp::ControlChannelId, u64, usize)> = Vec::new();
+    let mut acked_calls: Vec<(
+        crate::session::pptp::ControlChannelId,
+        std::net::IpAddr,
+        u16,
+        u64,
+        usize,
+    )> = Vec::new();
+
+    if let Some(queue) = self_worker_commands
+        && let Some(queue_id) = self_worker_queue_id
+    {
+        let self_count = channel_retries
+            .iter()
+            .filter(|r| r.unsent_queue_ids.contains(&queue_id))
+            .count()
+            + call_retries
+                .iter()
+                .filter(|r| r.unsent_queue_ids.contains(&queue_id))
+                .count();
+        if self_count > 0 {
+            if worker_command_queues.is_some_and(|wq| wq.shed_dead_queue_id(queue_id, self_count)) {
+                for retry in &channel_retries {
+                    if retry.unsent_queue_ids.contains(&queue_id) {
+                        acked_channels.push((retry.control, u64::MAX, queue_id));
+                    }
+                }
+                for retry in &call_retries {
+                    if retry.unsent_queue_ids.contains(&queue_id) {
+                        acked_calls.push((
+                            retry.disconnect.control,
+                            retry.disconnect.allocator,
+                            retry.disconnect.call_id,
+                            u64::MAX,
+                            queue_id,
+                        ));
+                    }
+                }
+            } else {
+                let mut pending = lock_recover(queue);
+                let mut self_full = false;
+                for retry in &channel_retries {
+                    if !retry.unsent_queue_ids.contains(&queue_id) {
+                        continue;
+                    }
+                    if pending.is_empty() {
+                        sessions
+                            .pptp_mut()
+                            .forget_control_channel_learned_by(retry.control, retry.closed_ns);
+                        acked_channels.push((retry.control, retry.closed_ns, queue_id));
+                    } else if push_bounded(
+                        &mut pending,
+                        WorkerCommand::ForgetPptpControlChannel {
+                            control: retry.control,
+                            closed_ns: retry.closed_ns,
+                        },
+                    ) {
+                        acked_channels.push((retry.control, retry.closed_ns, queue_id));
+                    } else {
+                        self_full = true;
+                        break;
+                    }
+                }
+                if !self_full {
+                    for retry in &call_retries {
+                        if !retry.unsent_queue_ids.contains(&queue_id) {
+                            continue;
+                        }
+                        if pending.is_empty() {
+                            sessions
+                                .pptp_mut()
+                                .forget_call_disconnected_by(retry.disconnect);
+                            acked_calls.push((
+                                retry.disconnect.control,
+                                retry.disconnect.allocator,
+                                retry.disconnect.call_id,
+                                retry.disconnect.disconnected_ns,
+                                queue_id,
+                            ));
+                        } else if push_bounded(
+                            &mut pending,
+                            WorkerCommand::ForgetPptpCallByControl(retry.disconnect),
+                        ) {
+                            acked_calls.push((
+                                retry.disconnect.control,
+                                retry.disconnect.allocator,
+                                retry.disconnect.call_id,
+                                retry.disconnect.disconnected_ns,
+                                queue_id,
+                            ));
+                        } else {
+                            break;
+                        }
+                    }
+                }
             }
         }
-        for queue in peer_worker_commands {
-            let queue_id = Arc::as_ptr(queue) as usize;
-            if Some(queue_id) == self_worker_queue_id || !retry.unsent_queue_ids.contains(&queue_id)
-            {
+    }
+
+    for queue in peer_worker_commands {
+        let queue_id = Arc::as_ptr(queue) as usize;
+        if Some(queue_id) == self_worker_queue_id {
+            continue;
+        }
+        let peer_count = channel_retries
+            .iter()
+            .filter(|r| r.unsent_queue_ids.contains(&queue_id))
+            .count()
+            + call_retries
+                .iter()
+                .filter(|r| r.unsent_queue_ids.contains(&queue_id))
+                .count();
+        if peer_count == 0 {
+            continue;
+        }
+        if worker_command_queues.is_some_and(|wq| wq.shed_dead_queue_id(queue_id, peer_count)) {
+            for retry in &channel_retries {
+                if retry.unsent_queue_ids.contains(&queue_id) {
+                    acked_channels.push((retry.control, u64::MAX, queue_id));
+                }
+            }
+            for retry in &call_retries {
+                if retry.unsent_queue_ids.contains(&queue_id) {
+                    acked_calls.push((
+                        retry.disconnect.control,
+                        retry.disconnect.allocator,
+                        retry.disconnect.call_id,
+                        u64::MAX,
+                        queue_id,
+                    ));
+                }
+            }
+            continue;
+        }
+        let mut pending = lock_recover(queue);
+        let mut peer_full = false;
+        for retry in &channel_retries {
+            if !retry.unsent_queue_ids.contains(&queue_id) {
                 continue;
             }
-            let mut pending = lock_recover(queue);
             if push_bounded(
                 &mut pending,
                 WorkerCommand::ForgetPptpControlChannel {
@@ -265,43 +478,77 @@ fn retry_pending_pptp_control_forgets(
                     closed_ns: retry.closed_ns,
                 },
             ) {
-                inbox.mark_channel_forget_sent(retry.control, retry.closed_ns, queue_id);
+                acked_channels.push((retry.control, retry.closed_ns, queue_id));
+            } else {
+                peer_full = true;
+                break;
+            }
+        }
+        if !peer_full {
+            for retry in &call_retries {
+                if !retry.unsent_queue_ids.contains(&queue_id) {
+                    continue;
+                }
+                if push_bounded(
+                    &mut pending,
+                    WorkerCommand::ForgetPptpCallByControl(retry.disconnect),
+                ) {
+                    acked_calls.push((
+                        retry.disconnect.control,
+                        retry.disconnect.allocator,
+                        retry.disconnect.call_id,
+                        retry.disconnect.disconnected_ns,
+                        queue_id,
+                    ));
+                } else {
+                    break;
+                }
             }
         }
     }
-    for retry in inbox.take_call_forget_retries(now_ns) {
-        if let Some(queue) = self_worker_commands
-            && let Some(queue_id) = self_worker_queue_id
-            && retry.unsent_queue_ids.contains(&queue_id)
-        {
-            let mut pending = lock_recover(queue);
-            if pending.is_empty() {
-                sessions
-                    .pptp_mut()
-                    .forget_call_disconnected_by(retry.disconnect);
-                inbox.mark_call_forget_sent(retry.disconnect, queue_id);
-            } else if push_bounded(
-                &mut pending,
-                WorkerCommand::ForgetPptpCallByControl(retry.disconnect),
-            ) {
-                inbox.mark_call_forget_sent(retry.disconnect, queue_id);
+
+    // #19303: prune any dead or prior-generation queue IDs not in self/peers.
+    if let Some(wq) = worker_command_queues
+        && !wq.is_empty()
+    {
+        for retry in &channel_retries {
+            for &qid in &retry.unsent_queue_ids {
+                if Some(qid) == self_worker_queue_id
+                    || peer_worker_commands
+                        .iter()
+                        .any(|q| Arc::as_ptr(q) as usize == qid)
+                {
+                    continue;
+                }
+                if wq.shed_dead_queue_id(qid, 1) || !wq.contains_queue_id(qid) {
+                    acked_channels.push((retry.control, u64::MAX, qid));
+                }
             }
         }
-        for queue in peer_worker_commands {
-            let queue_id = Arc::as_ptr(queue) as usize;
-            if Some(queue_id) == self_worker_queue_id || !retry.unsent_queue_ids.contains(&queue_id)
-            {
-                continue;
-            }
-            let mut pending = lock_recover(queue);
-            if push_bounded(
-                &mut pending,
-                WorkerCommand::ForgetPptpCallByControl(retry.disconnect),
-            ) {
-                inbox.mark_call_forget_sent(retry.disconnect, queue_id);
+        for retry in &call_retries {
+            for &qid in &retry.unsent_queue_ids {
+                if Some(qid) == self_worker_queue_id
+                    || peer_worker_commands
+                        .iter()
+                        .any(|q| Arc::as_ptr(q) as usize == qid)
+                {
+                    continue;
+                }
+                if wq.shed_dead_queue_id(qid, 1) || !wq.contains_queue_id(qid) {
+                    acked_calls.push((
+                        retry.disconnect.control,
+                        retry.disconnect.allocator,
+                        retry.disconnect.call_id,
+                        u64::MAX,
+                        qid,
+                    ));
+                }
             }
         }
     }
+
+    inbox.ack_channel_forgets(&acked_channels);
+    inbox.ack_call_forgets(&acked_calls);
 }
 
 #[cfg(test)]
@@ -350,13 +597,22 @@ pub(in crate::afxdp) fn drain_pptp_control_inbox_for_worker(
     peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
     now_ns: u64,
 ) -> usize {
-    drain_pptp_control_inbox_at_epoch(inbox, sessions, self_worker_commands, peer_worker_commands, now_ns, 0)
+    drain_pptp_control_inbox_at_epoch(
+        inbox,
+        sessions,
+        self_worker_commands,
+        peer_worker_commands,
+        None,
+        now_ns,
+        0,
+    )
 }
 pub(in crate::afxdp) fn drain_pptp_control_inbox_at_epoch(
     inbox: &crate::session::pptp_control::PptpControlInbox,
     sessions: &mut crate::session::SessionTable,
     self_worker_commands: Option<&Arc<Mutex<VecDeque<WorkerCommand>>>>,
     peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    worker_command_queues: Option<&WorkerCommandQueues>,
     now_ns: u64,
     current_epoch: u64,
 ) -> usize {
@@ -368,6 +624,7 @@ pub(in crate::afxdp) fn drain_pptp_control_inbox_at_epoch(
         sessions,
         self_worker_commands,
         peer_worker_commands,
+        worker_command_queues,
         now_ns,
     );
     retry_pending_pptp_call_installs(
@@ -375,6 +632,7 @@ pub(in crate::afxdp) fn drain_pptp_control_inbox_at_epoch(
         sessions,
         self_worker_commands,
         peer_worker_commands,
+        worker_command_queues,
         now_ns,
         current_epoch,
     );
@@ -410,8 +668,13 @@ pub(in crate::afxdp) fn drain_pptp_control_inbox_at_epoch(
                     );
                     let _ = e;
                 }
-                let (accepted, mut unsent) =
-                    broadcast_pptp_install(peer_worker_commands, call, control, seg.captured_ns);
+                let (accepted, mut unsent) = broadcast_pptp_install_with_liveness(
+                    peer_worker_commands,
+                    worker_command_queues,
+                    call,
+                    control,
+                    seg.captured_ns,
+                );
                 if local_install_failed {
                     // #16609: permanent first-learn refusals are
                     // broadcast to peers but do NOT retain a
@@ -423,7 +686,13 @@ pub(in crate::afxdp) fn drain_pptp_control_inbox_at_epoch(
                         epoch: seg.epoch,
                         unsent_queue_ids: Vec::new(),
                     };
-                    let permanent = !install_collision_is_transient(sessions, inbox, &probe, self_worker_commands, peer_worker_commands);
+                    let permanent = !install_collision_is_transient(
+                        sessions,
+                        inbox,
+                        &probe,
+                        self_worker_commands,
+                        peer_worker_commands,
+                    );
                     if !permanent {
                         if let Some(queue) = self_worker_commands {
                             let self_queue_id = Arc::as_ptr(queue) as usize;
@@ -458,38 +727,57 @@ pub(in crate::afxdp) fn drain_pptp_control_inbox_at_epoch(
                     control,
                     disconnected_ns: seg.captured_ns,
                 };
+                let local_has = sessions.pptp().has_control_channel(control);
+                let cancelled_installs = inbox.forget_call_installs_for_disconnect(disconnect);
+                // #19303: do not fan out or record CDN retries for a channel
+                // that never taught any association on any worker.
+                if !local_has && cancelled_installs == 0 && !inbox.is_channel_taught(control) {
+                    continue;
+                }
                 let self_worker_queue_id =
                     self_worker_commands.map(|queue| Arc::as_ptr(queue) as usize);
                 let mut unsent_self = Vec::new();
                 if let Some(queue) = self_worker_commands {
-                    let queue_id = self_worker_queue_id.expect("queue id");
-                    let mut pending = lock_recover(queue);
-                    if pending.is_empty() {
-                        let _ = sessions.pptp_mut().forget_call_disconnected_by(disconnect);
-                    } else if !push_bounded(
-                        &mut pending,
-                        WorkerCommand::ForgetPptpCallByControl(disconnect),
-                    ) {
-                        unsent_self.push(queue_id);
+                    if !worker_command_queues.is_some_and(|wq| wq.shed_if_dead(queue)) {
+                        let queue_id = self_worker_queue_id.expect("queue id");
+                        let mut pending = lock_recover(queue);
+                        if pending.is_empty() {
+                            let _ = sessions.pptp_mut().forget_call_disconnected_by(disconnect);
+                        } else if !push_bounded(
+                            &mut pending,
+                            WorkerCommand::ForgetPptpCallByControl(disconnect),
+                        ) {
+                            unsent_self.push(queue_id);
+                        }
                     }
                 } else {
                     let _ = sessions.pptp_mut().forget_call_disconnected_by(disconnect);
                 }
-                inbox.forget_call_installs_for_disconnect(disconnect);
-                let mut unsent = broadcast_pptp_call_forget(peer_worker_commands, disconnect);
+                let mut unsent = broadcast_pptp_call_forget_with_liveness(
+                    peer_worker_commands,
+                    worker_command_queues,
+                    disconnect,
+                );
                 unsent.extend(unsent_self);
                 inbox.record_call_forget(disconnect, unsent);
             }
             crate::session::pptp_control::ControlParse::StopControl => {
-                // #15950: Stop-Control tears down every call on this channel,
-                // reusing the channel-forget machinery (local + broadcast +
-                // buffered-segment purge via forget_pptp_control_channel's
-                // inbox half is not reachable here, so purge directly).
-                inbox.forget_channel(control);
-                inbox.forget_call_installs_for_channel(control, seg.captured_ns);
-                let _ = sessions.pptp_mut().forget_control_channel_learned_by(control, seg.captured_ns);
+                // #15950 / #19303: Stop-Control tears down every call on this
+                // channel, using a single-lock inbox close and skipping peer
+                // fan-out if this channel never taught any association.
+                let local_has = sessions.pptp().has_control_channel(control);
+                let close_res = inbox.close_control_channel(control, seg.captured_ns);
+                if !local_has && !close_res.was_taught && close_res.cancelled_installs == 0 {
+                    continue;
+                }
+                let _ = sessions
+                    .pptp_mut()
+                    .forget_control_channel_learned_by(control, seg.captured_ns);
                 let mut unsent: Vec<usize> = Vec::new();
                 for queue in peer_worker_commands {
+                    if worker_command_queues.is_some_and(|wq| wq.shed_if_dead(queue)) {
+                        continue;
+                    }
                     let mut pending = lock_recover(queue);
                     if !push_bounded(
                         &mut pending,
@@ -501,7 +789,9 @@ pub(in crate::afxdp) fn drain_pptp_control_inbox_at_epoch(
                         unsent.push(Arc::as_ptr(queue) as usize);
                     }
                 }
-                if let Some(queue) = self_worker_commands {
+                if let Some(queue) = self_worker_commands
+                    && !worker_command_queues.is_some_and(|wq| wq.shed_if_dead(queue))
+                {
                     let mut pending = lock_recover(queue);
                     if !pending.is_empty()
                         && !push_bounded(
@@ -548,14 +838,19 @@ pub(in crate::afxdp) fn broadcast_pptp_forget(
     accepted
 }
 
-/// Broadcast a per-call CDN. Return only queues that refused it so the shared
-/// inbox can retry those recipients without duplicating accepted commands.
-pub(in crate::afxdp) fn broadcast_pptp_call_forget(
+/// Broadcast a per-call CDN. Return only live queues that refused it so the
+/// shared inbox can retry those recipients without duplicating accepted
+/// commands or targeting dead workers.
+pub(in crate::afxdp) fn broadcast_pptp_call_forget_with_liveness(
     queues: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    worker_command_queues: Option<&WorkerCommandQueues>,
     disconnect: crate::session::pptp::PptpCallDisconnect,
 ) -> Vec<usize> {
     let mut unsent = Vec::new();
     for queue in queues {
+        if worker_command_queues.is_some_and(|wq| wq.shed_if_dead(queue)) {
+            continue;
+        }
         let queue_id = Arc::as_ptr(queue) as usize;
         let mut pending = lock_recover(queue);
         if !push_bounded(
@@ -581,6 +876,7 @@ pub(in crate::afxdp) fn retry_pending_pptp_call_installs_for_test(
         sessions,
         self_worker_commands,
         peer_worker_commands,
+        None,
         now_ns,
         0,
     )

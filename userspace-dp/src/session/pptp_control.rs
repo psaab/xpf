@@ -37,9 +37,12 @@
 //! The association is not needed for the control packet itself — it is needed
 //! for the GRE data packets that follow.
 
+use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+use rustc_hash::FxHashMap;
 
 /// A TCP/1723 segment copied off the hot path, waiting to be parsed (#7699).
 ///
@@ -85,6 +88,28 @@ pub(crate) const MAX_PENDING_CALL_INSTALLS: usize = 256;
 pub(crate) const CALL_INSTALL_RETRY_TTL_NS: u64 =
     crate::session::pptp::ASSOCIATION_IDLE_TIMEOUT_NS;
 
+/// #19303: hard cap on retained channel-forget retries. Matches
+/// [`MAX_PENDING_CALL_INSTALLS`] (#16609): drop-NEWEST on overflow after
+/// opportunistically pruning TTL-expired rows; associations still idle-expire
+/// independently on `ASSOCIATION_IDLE_TIMEOUT_NS`.
+pub(crate) const MAX_PENDING_CHANNEL_FORGETS: usize = 256;
+
+/// #19303: hard cap on retained per-call CDN forget retries. Matches
+/// [`MAX_PENDING_CALL_INSTALLS`] (#16609): drop-NEWEST on overflow after
+/// opportunistically pruning TTL-expired rows.
+pub(crate) const MAX_PENDING_CALL_FORGETS: usize = 256;
+
+/// #19303: age bound on retained channel/call forget retries, equal to the
+/// association idle timeout: past this age any call learned before the
+/// close/CDN has definitionally idle-expired on its own (or been replaced
+/// past the timestamp fence).
+pub(crate) const FORGET_RETRY_TTL_NS: u64 =
+    crate::session::pptp::ASSOCIATION_IDLE_TIMEOUT_NS;
+
+/// #19303: hard cap on control channels tracked as having taught at least one
+/// PPTP call association on this node (bounded O(1) FIFO eviction).
+pub(crate) const MAX_TAUGHT_CONTROL_CHANNELS: usize = 4096;
+
 /// How often the inbox is drained.
 ///
 /// Matches `SESSION_GC_INTERVAL_NS`. The drain rides the periodic work the
@@ -122,7 +147,18 @@ pub(crate) struct PptpControlInbox {
     last_forget_retry_atomic: AtomicU64,
     last_call_forget_retry_atomic: AtomicU64,
     last_call_install_retry_atomic: AtomicU64,
-    /// Test-only proof that the lock-free pre-check short-circuits (#16240).
+    /// #19303: lock-free hint of whether the inbox holds ANY per-channel state
+    /// (`pending.len() + pending_call_installs.len() + taught_channels.len()`).
+    /// Stored under `inner` lock with `Ordering::Release`; loaded with
+    /// `Ordering::Acquire` so observing 0 lets untaught port-1723 closes skip
+    /// the inbox mutex completely.
+    channel_state_hint: AtomicUsize,
+    /// #19303: lock-free counts of pending forget retries so retry ticks with
+    /// no queued forgets avoid locking the inbox mutex.
+    pending_forgets_count: AtomicUsize,
+    pending_call_forgets_count: AtomicUsize,
+    /// Test-only proof that the lock-free pre-check and batch acks minimize
+    /// inbox mutex acquisitions (#16240, #19303).
     #[cfg(test)]
     lock_acquisitions: AtomicU64,
 }
@@ -135,6 +171,9 @@ impl Default for PptpControlInbox {
             last_forget_retry_atomic: AtomicU64::new(0),
             last_call_forget_retry_atomic: AtomicU64::new(0),
             last_call_install_retry_atomic: AtomicU64::new(0),
+            channel_state_hint: AtomicUsize::new(0),
+            pending_forgets_count: AtomicUsize::new(0),
+            pending_call_forgets_count: AtomicUsize::new(0),
             #[cfg(test)]
             lock_acquisitions: AtomicU64::new(0),
         }
@@ -143,7 +182,7 @@ impl Default for PptpControlInbox {
 
 impl PptpControlInbox {
     #[cfg(test)]
-    fn lock_acquisition_count(&self) -> u64 {
+    pub(crate) fn lock_acquisition_count(&self) -> u64 {
         self.lock_acquisitions.load(Ordering::Relaxed)
     }
 
@@ -155,11 +194,54 @@ impl PptpControlInbox {
             Err(poisoned) => poisoned.into_inner(),
         }
     }
+
+    #[inline]
+    fn sync_hints(&self, inner: &InboxInner) {
+        self.channel_state_hint.store(
+            inner
+                .pending
+                .len()
+                .saturating_add(inner.pending_call_installs.len())
+                .saturating_add(inner.taught_channels.len()),
+            Ordering::Release,
+        );
+        self.pending_forgets_count
+            .store(inner.pending_forgets.len(), Ordering::Release);
+        self.pending_call_forgets_count
+            .store(inner.pending_call_forgets.len(), Ordering::Release);
+    }
+
+    /// #19303: lock-free fast-path check for `forget_pptp_control_channel` and
+    /// `DeleteSynced` cleanup. Returns `false` iff the inbox holds zero
+    /// buffered segments, zero pending call installs, and zero taught channels.
+    #[inline]
+    pub(crate) fn has_any_channel_state(&self) -> bool {
+        self.channel_state_hint.load(Ordering::Acquire) != 0
+    }
+
+    /// #19303: lock-free fast-path check for forget-retry ticks (including when
+    /// the PPTP ALG is disabled).
+    #[inline]
+    pub(crate) fn has_pending_forgets(&self) -> bool {
+        self.pending_forgets_count.load(Ordering::Acquire) != 0
+            || self.pending_call_forgets_count.load(Ordering::Acquire) != 0
+    }
+}
+
+/// #19303: result of atomically closing a control channel in `PptpControlInbox`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ControlChannelCloseResult {
+    pub(crate) purged_segments: usize,
+    pub(crate) cancelled_installs: usize,
+    pub(crate) was_taught: bool,
 }
 
 #[derive(Default)]
 struct InboxInner {
     pending: Vec<(u32, PendingControlSegment)>,
+    /// #19303: O(1) index of channels currently present in `pending` (at most
+    /// `PENDING_CONTROL_CAPACITY = 64` entries).
+    pending_segment_channels: FxHashMap<crate::session::pptp::ControlChannelId, usize>,
     /// When [`PptpControlInbox::take_pending`] last handed the buffer out.
     last_drain_ns: u64,
     /// Segments dropped because the buffer was full.
@@ -169,16 +251,72 @@ struct InboxInner {
     /// this one means the drain could not keep up, the other means the data
     /// simply arrived first.
     dropped: u64,
-    /// Control closes refused by full worker queues, retried by periodic drain.
-    pending_forgets: Vec<PendingChannelForget>,
+    /// #19303: control channels known to have taught at least one PPTP call
+    /// (`control -> (order_seq, last_taught_ns)`), bounded by
+    /// `MAX_TAUGHT_CONTROL_CHANNELS` with O(1) amortized FIFO eviction.
+    taught_channels: FxHashMap<crate::session::pptp::ControlChannelId, (u64, u64)>,
+    taught_order: VecDeque<(u64, crate::session::pptp::ControlChannelId)>,
+    next_taught_seq: u64,
+    /// #19303: control closes refused by full live worker queues, keyed by
+    /// `ControlChannelId` for O(1) dedup/ack and capped at
+    /// `MAX_PENDING_CHANNEL_FORGETS` with `FORGET_RETRY_TTL_NS` expiry.
+    pending_forgets: FxHashMap<crate::session::pptp::ControlChannelId, PendingChannelForget>,
     last_forget_retry_ns: u64,
-    /// Per-call CDN commands refused by full worker queues.
-    pending_call_forgets: Vec<PendingCallForget>,
+    /// #19303: per-call CDN commands refused by full live worker queues, keyed
+    /// by `(control, allocator, call_id)` for O(1) dedup/ack/probe and capped
+    /// at `MAX_PENDING_CALL_FORGETS` with `FORGET_RETRY_TTL_NS` expiry.
+    pending_call_forgets:
+        FxHashMap<(crate::session::pptp::ControlChannelId, IpAddr, u16), PendingCallForget>,
     last_call_forget_retry_ns: u64,
+    /// #19303: count of channel/call forget retries dropped newest at cap.
+    forget_retries_dropped: u64,
     /// PPTP installs refused by full worker queues or a transient
     /// local collision (#16609: capped at MAX_PENDING_CALL_INSTALLS).
     pending_call_installs: Vec<PendingCallInstall>,
     last_call_install_retry_ns: u64,
+}
+
+impl InboxInner {
+    fn compact_taught_order(&mut self) {
+        let map = &self.taught_channels;
+        self.taught_order
+            .retain(|(seq, ctrl)| map.get(ctrl).is_some_and(|(cur_seq, _)| *cur_seq == *seq));
+    }
+
+    fn note_channel_taught_locked(
+        &mut self,
+        control: crate::session::pptp::ControlChannelId,
+        learned_ns: u64,
+    ) {
+        let seq = self.next_taught_seq;
+        self.next_taught_seq = self.next_taught_seq.wrapping_add(1);
+        if let Some(slot) = self.taught_channels.get_mut(&control) {
+            slot.0 = seq;
+            slot.1 = slot.1.max(learned_ns);
+            self.taught_order.push_back((seq, control));
+            if self.taught_order.len() > MAX_TAUGHT_CONTROL_CHANNELS * 2 {
+                self.compact_taught_order();
+            }
+            return;
+        }
+        while self.taught_channels.len() >= MAX_TAUGHT_CONTROL_CHANNELS {
+            let Some((evict_seq, evict_ctrl)) = self.taught_order.pop_front() else {
+                break;
+            };
+            if self
+                .taught_channels
+                .get(&evict_ctrl)
+                .is_some_and(|(cur_seq, _)| *cur_seq == evict_seq)
+            {
+                self.taught_channels.remove(&evict_ctrl);
+            }
+        }
+        self.taught_channels.insert(control, (seq, learned_ns));
+        self.taught_order.push_back((seq, control));
+        if self.taught_order.len() > MAX_TAUGHT_CONTROL_CHANNELS * 2 {
+            self.compact_taught_order();
+        }
+    }
 }
 
 /// A control close still waiting for a bounded worker queue or local table.
@@ -224,17 +362,23 @@ impl PptpControlInbox {
     }
 
     pub(crate) fn push_in_domain(&self, routing_domain: u32, seg: PendingControlSegment) -> bool {
-        let mut inner = match self.inner.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut inner = self.lock_inner();
         if inner.pending.len() >= PENDING_CONTROL_CAPACITY {
             inner.dropped = inner.dropped.saturating_add(1);
             return false;
         }
+        let control = crate::session::pptp::ControlChannelId::new_in_domain(
+            routing_domain,
+            seg.src,
+            seg.src_port,
+            seg.dst,
+            seg.dst_port,
+        );
         // Epoch is publisher-stamped at capture (the view under which
         // the segment was buffered); the inbox never infers it.
         inner.pending.push((routing_domain, seg));
+        *inner.pending_segment_channels.entry(control).or_insert(0) += 1;
+        self.sync_hints(&inner);
         true
     }
 
@@ -276,20 +420,115 @@ impl PptpControlInbox {
         // under a view this worker has not adopted yet (a stale enabled
         // view must not install them after a later publish).
         let all = std::mem::take(&mut inner.pending);
-        all.into_iter().filter(|(_, seg)| seg.epoch == current_epoch).collect()
+        inner.pending_segment_channels.clear();
+        let eligible: Vec<(u32, PendingControlSegment)> = all
+            .into_iter()
+            .filter(|(_, seg)| seg.epoch == current_epoch)
+            .collect();
+        // #19303: atomically promote any eligible CallReply's channel into
+        // `taught_channels` BEFORE releasing the inbox lock, eliminating any
+        // TOCTOU window where a concurrent FIN/RST could observe neither a
+        // buffered segment nor a taught channel while the drainer installs it.
+        for (routing_domain, seg) in &eligible {
+            if matches!(
+                parse_control_segment(&seg.payload),
+                ControlParse::CallReply { .. }
+            ) {
+                let control = crate::session::pptp::ControlChannelId::new_in_domain(
+                    *routing_domain,
+                    seg.src,
+                    seg.src_port,
+                    seg.dst,
+                    seg.dst_port,
+                );
+                inner.note_channel_taught_locked(control, seg.captured_ns);
+            }
+        }
+        self.sync_hints(&inner);
+        eligible
     }
 
     pub(crate) fn dropped_count(&self) -> u64 {
-        match self.inner.lock() {
-            Ok(g) => g.dropped,
-            Err(poisoned) => poisoned.into_inner().dropped,
-        }
+        self.lock_inner().dropped
     }
 
     pub(crate) fn pending_len(&self) -> usize {
-        match self.inner.lock() {
-            Ok(g) => g.pending.len(),
-            Err(poisoned) => poisoned.into_inner().pending.len(),
+        self.lock_inner().pending.len()
+    }
+
+    /// #19303: record that `control` taught at least one PPTP association.
+    #[cfg(test)]
+    pub(crate) fn note_channel_taught(
+        &self,
+        control: crate::session::pptp::ControlChannelId,
+        learned_ns: u64,
+    ) {
+        let mut inner = self.lock_inner();
+        inner.note_channel_taught_locked(control, learned_ns);
+        self.sync_hints(&inner);
+    }
+
+    /// #19303: O(1) check whether `control` is tracked as having taught a call.
+    pub(crate) fn is_channel_taught(
+        &self,
+        control: crate::session::pptp::ControlChannelId,
+    ) -> bool {
+        if !self.has_any_channel_state() {
+            return false;
+        }
+        self.lock_inner().taught_channels.contains_key(&control)
+    }
+
+    /// #19303: atomically purge buffered segments, cancel pending call installs
+    /// learned no later than `closed_ns`, and clear taught-channel tracking for
+    /// `control` in a single mutex acquisition.
+    pub(crate) fn close_control_channel(
+        &self,
+        control: crate::session::pptp::ControlChannelId,
+        closed_ns: u64,
+    ) -> ControlChannelCloseResult {
+        if !self.has_any_channel_state() {
+            return ControlChannelCloseResult::default();
+        }
+        let mut inner = self.lock_inner();
+        let was_taught = match inner.taught_channels.get(&control).copied() {
+            Some((_, last_taught_ns)) => {
+                if last_taught_ns <= closed_ns {
+                    inner.taught_channels.remove(&control);
+                }
+                true
+            }
+            None => false,
+        };
+        let purged_segments = if inner.pending_segment_channels.remove(&control).is_some() {
+            let before = inner.pending.len();
+            inner.pending.retain(|(routing_domain, segment)| {
+                crate::session::pptp::ControlChannelId::new_in_domain(
+                    *routing_domain,
+                    segment.src,
+                    segment.src_port,
+                    segment.dst,
+                    segment.dst_port,
+                ) != control
+            });
+            before - inner.pending.len()
+        } else {
+            0
+        };
+        let cancelled_installs = if !inner.pending_call_installs.is_empty() {
+            let before = inner.pending_call_installs.len();
+            inner
+                .pending_call_installs
+                .retain(|pending| pending.control != control || pending.learned_ns > closed_ns);
+            before - inner.pending_call_installs.len()
+        } else {
+            0
+        };
+        self.sync_hints(&inner);
+        ControlChannelCloseResult {
+            purged_segments,
+            cancelled_installs,
+            was_taught,
         }
     }
 
@@ -305,13 +544,12 @@ impl PptpControlInbox {
     /// advance carry the new epoch).
     /// #15950: drop every buffered segment (ALG disabled). Returns count.
     pub(crate) fn purge_pending(&self) -> usize {
-        let mut inner = match self.inner.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut inner = self.lock_inner();
         let n = inner.pending.len();
         inner.pending.clear();
+        inner.pending_segment_channels.clear();
         inner.pending_call_installs.clear();
+        self.sync_hints(&inner);
         n
     }
 
@@ -319,11 +557,12 @@ impl PptpControlInbox {
     ///
     /// A Reply may be admitted into the interval-gated inbox just before FIN
     /// or RST; purge it now so a later drain cannot resurrect the call.
+    #[cfg(test)]
     pub(crate) fn forget_channel(&self, control: crate::session::pptp::ControlChannelId) -> usize {
-        let mut inner = match self.inner.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut inner = self.lock_inner();
+        if inner.pending_segment_channels.remove(&control).is_none() {
+            return 0;
+        }
         let before = inner.pending.len();
         inner.pending.retain(|(routing_domain, segment)| {
             crate::session::pptp::ControlChannelId::new_in_domain(
@@ -334,11 +573,15 @@ impl PptpControlInbox {
                 segment.dst_port,
             ) != control
         });
+        self.sync_hints(&inner);
         before - inner.pending.len()
     }
 
-    /// Remember queues that refused a close so the periodic worker drain can
-    /// retry it without losing the per-recipient acknowledgement state.
+    /// Remember live queues that refused a close so the periodic worker drain
+    /// can retry it without losing per-recipient acknowledgement state.
+    ///
+    /// #19303: O(1) keyed by `control`, capped at [`MAX_PENDING_CHANNEL_FORGETS`]
+    /// (opportunistically pruning TTL-expired rows before applying drop-newest).
     pub(crate) fn record_channel_forget(
         &self,
         control: crate::session::pptp::ControlChannelId,
@@ -348,30 +591,50 @@ impl PptpControlInbox {
         if unsent_queue_ids.is_empty() {
             return;
         }
-        let mut inner = match self.inner.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if let Some(existing) = inner
-            .pending_forgets
-            .iter_mut()
-            .find(|pending| pending.control == control && pending.closed_ns == closed_ns)
-        {
+        let mut inner = self.lock_inner();
+        if let Some(existing) = inner.pending_forgets.get_mut(&control) {
+            if closed_ns > existing.closed_ns {
+                existing.closed_ns = closed_ns;
+            }
             for queue_id in unsent_queue_ids {
                 if !existing.unsent_queue_ids.contains(&queue_id) {
                     existing.unsent_queue_ids.push(queue_id);
                 }
             }
-        } else {
-            inner.pending_forgets.push(PendingChannelForget {
+            return;
+        }
+        if inner.pending_forgets.len() >= MAX_PENDING_CHANNEL_FORGETS {
+            inner.pending_forgets.retain(|_, pending| {
+                closed_ns.saturating_sub(pending.closed_ns) <= FORGET_RETRY_TTL_NS
+            });
+            if inner.pending_forgets.len() >= MAX_PENDING_CHANNEL_FORGETS {
+                inner.forget_retries_dropped = inner.forget_retries_dropped.saturating_add(1);
+                self.sync_hints(&inner);
+                return;
+            }
+        }
+        let mut deduped = Vec::with_capacity(unsent_queue_ids.len());
+        for queue_id in unsent_queue_ids {
+            if !deduped.contains(&queue_id) {
+                deduped.push(queue_id);
+            }
+        }
+        inner.pending_forgets.insert(
+            control,
+            PendingChannelForget {
                 control,
                 closed_ns,
-                unsent_queue_ids,
-            });
-        }
+                unsent_queue_ids: deduped,
+            },
+        );
+        self.sync_hints(&inner);
     }
 
-    /// Remember queues that refused a CDN for later bounded retry.
+    /// Remember live queues that refused a CDN for later bounded retry.
+    ///
+    /// #19303: O(1) keyed by `(control, allocator, call_id)`, capped at
+    /// [`MAX_PENDING_CALL_FORGETS`] (opportunistically pruning TTL-expired rows
+    /// before applying drop-newest).
     pub(crate) fn record_call_forget(
         &self,
         disconnect: crate::session::pptp::PptpCallDisconnect,
@@ -380,26 +643,46 @@ impl PptpControlInbox {
         if unsent_queue_ids.is_empty() {
             return;
         }
-        let mut inner = match self.inner.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if let Some(existing) = inner
-            .pending_call_forgets
-            .iter_mut()
-            .find(|pending| pending.disconnect == disconnect)
-        {
+        let key = (disconnect.control, disconnect.allocator, disconnect.call_id);
+        let mut inner = self.lock_inner();
+        if let Some(existing) = inner.pending_call_forgets.get_mut(&key) {
+            if disconnect.disconnected_ns > existing.disconnect.disconnected_ns {
+                existing.disconnect.disconnected_ns = disconnect.disconnected_ns;
+            }
             for queue_id in unsent_queue_ids {
                 if !existing.unsent_queue_ids.contains(&queue_id) {
                     existing.unsent_queue_ids.push(queue_id);
                 }
             }
-        } else {
-            inner.pending_call_forgets.push(PendingCallForget {
-                disconnect,
-                unsent_queue_ids,
-            });
+            return;
         }
+        if inner.pending_call_forgets.len() >= MAX_PENDING_CALL_FORGETS {
+            inner.pending_call_forgets.retain(|_, pending| {
+                disconnect
+                    .disconnected_ns
+                    .saturating_sub(pending.disconnect.disconnected_ns)
+                    <= FORGET_RETRY_TTL_NS
+            });
+            if inner.pending_call_forgets.len() >= MAX_PENDING_CALL_FORGETS {
+                inner.forget_retries_dropped = inner.forget_retries_dropped.saturating_add(1);
+                self.sync_hints(&inner);
+                return;
+            }
+        }
+        let mut deduped = Vec::with_capacity(unsent_queue_ids.len());
+        for queue_id in unsent_queue_ids {
+            if !deduped.contains(&queue_id) {
+                deduped.push(queue_id);
+            }
+        }
+        inner.pending_call_forgets.insert(
+            key,
+            PendingCallForget {
+                disconnect,
+                unsent_queue_ids: deduped,
+            },
+        );
+        self.sync_hints(&inner);
     }
 
     /// Track the recipients still missing the latest install for this call.
@@ -423,10 +706,7 @@ impl PptpControlInbox {
         epoch: u64,
         unsent_queue_ids: Vec<usize>,
     ) {
-        let mut inner = match self.inner.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut inner = self.lock_inner();
         if let Some(index) = inner
             .pending_call_installs
             .iter()
@@ -458,6 +738,7 @@ impl PptpControlInbox {
                 unsent_queue_ids,
             });
         }
+        self.sync_hints(&inner);
     }
 
     /// #16609: drop the retained install retry for exactly this
@@ -469,67 +750,76 @@ impl PptpControlInbox {
         control: crate::session::pptp::ControlChannelId,
         learned_ns: u64,
     ) {
-        let mut inner = match self.inner.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut inner = self.lock_inner();
         inner.pending_call_installs.retain(|pending| {
             pending.call != call
                 || pending.control != control
                 || pending.learned_ns != learned_ns
         });
+        self.sync_hints(&inner);
     }
 
     /// #16609 test seam: how many install retries are retained.
     #[cfg(test)]
     pub(crate) fn pending_call_installs_len(&self) -> usize {
-        match self.inner.lock() {
-            Ok(g) => g.pending_call_installs.len(),
-            Err(poisoned) => poisoned.into_inner().pending_call_installs.len(),
-        }
+        self.lock_inner().pending_call_installs.len()
     }
 
-    /// #16609: is a CDN or channel forget that would retire an alias
-    /// of `retry.call` (or its whole channel) still awaiting delivery?
+    /// #19303 test seams: retained forget retry counts and drop-newest tally.
+    #[cfg(test)]
+    pub(crate) fn pending_forgets_len(&self) -> usize {
+        self.lock_inner().pending_forgets.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_call_forgets_len(&self) -> usize {
+        self.lock_inner().pending_call_forgets.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forget_retries_dropped(&self) -> u64 {
+        self.lock_inner().forget_retries_dropped
+    }
+
+    /// #16609 / #19303: O(1) check whether a CDN or channel forget that would
+    /// retire an alias of `retry.call` (or its whole channel) is still awaiting
+    /// delivery.
     pub(crate) fn has_pending_forget_touching(
         &self,
         retry: &PendingCallInstall,
     ) -> bool {
-        let inner = match self.inner.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        inner.pending_call_forgets.iter().any(|pending| {
-            pending.disconnect.control == retry.control
-                && retry
-                    .call
-                    .has_alias(pending.disconnect.allocator, pending.disconnect.call_id)
-        }) || inner
-            .pending_forgets
-            .iter()
-            .any(|pending| pending.control == retry.control)
+        if !self.has_pending_forgets() {
+            return false;
+        }
+        let inner = self.lock_inner();
+        if inner.pending_forgets.contains_key(&retry.control) {
+            return true;
+        }
+        let [(a1, c1), (a2, c2)] = retry.call.aliases();
+        inner
+            .pending_call_forgets
+            .contains_key(&(retry.control, a1, c1))
+            || inner
+                .pending_call_forgets
+                .contains_key(&(retry.control, a2, c2))
     }
 
-    /// #16609: is a CDN naming exactly `(allocator, call_id)` on this
-    /// channel (or a channel forget for it) still awaiting delivery?
+    /// #16609 / #19303: O(1) check whether a CDN naming `(allocator, call_id)`
+    /// on this channel (or a channel forget for it) is still awaiting delivery.
     pub(crate) fn has_pending_forget_for_alias(
         &self,
         control: crate::session::pptp::ControlChannelId,
         allocator: std::net::IpAddr,
         call_id: u16,
     ) -> bool {
-        let inner = match self.inner.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        inner.pending_call_forgets.iter().any(|pending| {
-            pending.disconnect.control == control
-                && pending.disconnect.allocator == allocator
-                && pending.disconnect.call_id == call_id
-        }) || inner
-            .pending_forgets
-            .iter()
-            .any(|pending| pending.control == control)
+        if !self.has_pending_forgets() {
+            return false;
+        }
+        let inner = self.lock_inner();
+        inner.pending_forgets.contains_key(&control)
+            || inner
+                .pending_call_forgets
+                .contains_key(&(control, allocator, call_id))
     }
 
     /// Forget install retries superseded by a complete broadcast.
@@ -539,13 +829,11 @@ impl PptpControlInbox {
         control: crate::session::pptp::ControlChannelId,
         learned_ns: u64,
     ) {
-        let mut inner = match self.inner.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut inner = self.lock_inner();
         inner.pending_call_installs.retain(|pending| {
             pending.call != call || pending.control != control || pending.learned_ns > learned_ns
         });
+        self.sync_hints(&inner);
     }
 
     /// A call disconnect cancels retries for that call learned no later than
@@ -553,11 +841,9 @@ impl PptpControlInbox {
     pub(crate) fn forget_call_installs_for_disconnect(
         &self,
         disconnect: crate::session::pptp::PptpCallDisconnect,
-    ) {
-        let mut inner = match self.inner.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+    ) -> usize {
+        let mut inner = self.lock_inner();
+        let before = inner.pending_call_installs.len();
         inner.pending_call_installs.retain(|pending| {
             pending.control != disconnect.control
                 || pending.learned_ns > disconnect.disconnected_ns
@@ -565,27 +851,31 @@ impl PptpControlInbox {
                     .call
                     .has_alias(disconnect.allocator, disconnect.call_id)
         });
+        self.sync_hints(&inner);
+        before - inner.pending_call_installs.len()
     }
 
     /// A control-channel close cancels retries learned no later than the close.
+    #[cfg(test)]
     pub(crate) fn forget_call_installs_for_channel(
         &self,
         control: crate::session::pptp::ControlChannelId,
         closed_ns: u64,
     ) {
-        let mut inner = match self.inner.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut inner = self.lock_inner();
         inner
             .pending_call_installs
             .retain(|pending| pending.control != control || pending.learned_ns > closed_ns);
+        self.sync_hints(&inner);
     }
 
-    /// Take a snapshot of due close retries. Queue locks are acquired only
-    /// after this inbox lock has been released.
+    /// Take a snapshot of due close retries (pruning TTL-expired rows under
+    /// lock). Queue locks are acquired only after this inbox lock has been
+    /// released.
     pub(crate) fn take_channel_forget_retries(&self, now_ns: u64) -> Vec<PendingChannelForget> {
-        if gate_closed(&self.last_forget_retry_atomic, now_ns) {
+        if self.pending_forgets_count.load(Ordering::Acquire) == 0
+            || gate_closed(&self.last_forget_retry_atomic, now_ns)
+        {
             return Vec::new();
         }
         let mut inner = self.lock_inner();
@@ -596,13 +886,20 @@ impl PptpControlInbox {
         }
         inner.last_forget_retry_ns = now_ns;
         self.last_forget_retry_atomic.store(now_ns, Ordering::Relaxed);
-        inner.pending_forgets.clone()
+        // #19303: prune retries past their age bound before snapshotting.
+        inner.pending_forgets.retain(|_, pending| {
+            now_ns.saturating_sub(pending.closed_ns) <= FORGET_RETRY_TTL_NS
+        });
+        self.sync_hints(&inner);
+        inner.pending_forgets.values().cloned().collect()
     }
 
-    /// Take due CDN retries without holding the inbox lock while workers are
-    /// queued.
+    /// Take due CDN retries (pruning TTL-expired rows under lock) without
+    /// holding the inbox lock while workers are queued.
     pub(crate) fn take_call_forget_retries(&self, now_ns: u64) -> Vec<PendingCallForget> {
-        if gate_closed(&self.last_call_forget_retry_atomic, now_ns) {
+        if self.pending_call_forgets_count.load(Ordering::Acquire) == 0
+            || gate_closed(&self.last_call_forget_retry_atomic, now_ns)
+        {
             return Vec::new();
         }
         let mut inner = self.lock_inner();
@@ -612,8 +909,14 @@ impl PptpControlInbox {
             return Vec::new();
         }
         inner.last_call_forget_retry_ns = now_ns;
-        self.last_call_forget_retry_atomic.store(now_ns, Ordering::Relaxed);
-        inner.pending_call_forgets.clone()
+        self.last_call_forget_retry_atomic
+            .store(now_ns, Ordering::Relaxed);
+        // #19303: prune retries past their age bound before snapshotting.
+        inner.pending_call_forgets.retain(|_, pending| {
+            now_ns.saturating_sub(pending.disconnect.disconnected_ns) <= FORGET_RETRY_TTL_NS
+        });
+        self.sync_hints(&inner);
+        inner.pending_call_forgets.values().cloned().collect()
     }
 
     /// Take due install retries without holding the inbox lock while workers
@@ -637,6 +940,7 @@ impl PptpControlInbox {
         inner.pending_call_installs.retain(|pending| {
             now_ns.saturating_sub(pending.learned_ns) <= CALL_INSTALL_RETRY_TTL_NS
         });
+        self.sync_hints(&inner);
         inner
             .pending_call_installs
             .iter()
@@ -645,41 +949,65 @@ impl PptpControlInbox {
             .collect()
     }
 
-    /// Acknowledge a close delivered to its queue or applied to its local table.
-    pub(crate) fn mark_channel_forget_sent(
+    /// #19303: single-pass batch acknowledgement for delivered or dead-shed
+    /// channel forgets. Acquires the inbox mutex ONCE and performs O(1) hash
+    /// lookups instead of per-delivery O(P) `retain_mut` scans.
+    ///
+    /// Pass `ack_closed_ns = u64::MAX` to strip a dead/stale queue regardless
+    /// of any concurrently recorded newer `closed_ns`.
+    pub(crate) fn ack_channel_forgets(
         &self,
-        control: crate::session::pptp::ControlChannelId,
-        closed_ns: u64,
-        queue_id: usize,
+        acks: &[(crate::session::pptp::ControlChannelId, u64, usize)],
     ) {
-        let mut inner = match self.inner.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        inner.pending_forgets.retain_mut(|pending| {
-            if pending.control == control && pending.closed_ns == closed_ns {
-                pending.unsent_queue_ids.retain(|id| *id != queue_id);
+        if acks.is_empty() {
+            return;
+        }
+        let mut inner = self.lock_inner();
+        for &(control, ack_closed_ns, queue_id) in acks {
+            let remove_entry = if let Some(pending) = inner.pending_forgets.get_mut(&control) {
+                if pending.closed_ns <= ack_closed_ns {
+                    pending.unsent_queue_ids.retain(|id| *id != queue_id);
+                }
+                pending.unsent_queue_ids.is_empty()
+            } else {
+                false
+            };
+            if remove_entry {
+                inner.pending_forgets.remove(&control);
             }
-            !pending.unsent_queue_ids.is_empty()
-        });
+        }
+        self.sync_hints(&inner);
     }
 
-    /// Acknowledge a CDN delivered to its queue or applied to its local table.
-    pub(crate) fn mark_call_forget_sent(
+    /// #19303: single-pass batch acknowledgement for delivered or dead-shed
+    /// per-call CDN forgets. Acquires the inbox mutex ONCE with O(1) hash
+    /// lookups per ack.
+    ///
+    /// Pass `ack_disconnected_ns = u64::MAX` to strip a dead/stale queue
+    /// unconditionally.
+    pub(crate) fn ack_call_forgets(
         &self,
-        disconnect: crate::session::pptp::PptpCallDisconnect,
-        queue_id: usize,
+        acks: &[(crate::session::pptp::ControlChannelId, IpAddr, u16, u64, usize)],
     ) {
-        let mut inner = match self.inner.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        inner.pending_call_forgets.retain_mut(|pending| {
-            if pending.disconnect == disconnect {
-                pending.unsent_queue_ids.retain(|id| *id != queue_id);
+        if acks.is_empty() {
+            return;
+        }
+        let mut inner = self.lock_inner();
+        for &(control, allocator, call_id, ack_disconnected_ns, queue_id) in acks {
+            let key = (control, allocator, call_id);
+            let remove_entry = if let Some(pending) = inner.pending_call_forgets.get_mut(&key) {
+                if pending.disconnect.disconnected_ns <= ack_disconnected_ns {
+                    pending.unsent_queue_ids.retain(|id| *id != queue_id);
+                }
+                pending.unsent_queue_ids.is_empty()
+            } else {
+                false
+            };
+            if remove_entry {
+                inner.pending_call_forgets.remove(&key);
             }
-            !pending.unsent_queue_ids.is_empty()
-        });
+        }
+        self.sync_hints(&inner);
     }
 
     /// Acknowledge an install delivered to its queue or applied to its local table.
@@ -690,10 +1018,7 @@ impl PptpControlInbox {
         learned_ns: u64,
         queue_id: usize,
     ) {
-        let mut inner = match self.inner.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut inner = self.lock_inner();
         inner.pending_call_installs.retain_mut(|pending| {
             if pending.call == call
                 && pending.control == control
@@ -703,6 +1028,7 @@ impl PptpControlInbox {
             }
             !pending.unsent_queue_ids.is_empty()
         });
+        self.sync_hints(&inner);
     }
 }
 

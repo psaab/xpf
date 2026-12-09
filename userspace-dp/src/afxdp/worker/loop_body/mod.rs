@@ -1196,11 +1196,13 @@ pub(crate) fn worker_loop(
         } = command_results;
         transition_debt_pending = transition_debt_pending_now;
         session_import_repair_pending = session_import_repair_pending_now;
-        // #15950: a deleted PPTP control session must not leave buffered
-        // segments that a later drain would install as associations.
-        for ch in &deleted_pptp_control_channels {
-            pptp_control.forget_channel(*ch);
-            pptp_control.forget_call_installs_for_channel(*ch, loop_now_ns);
+        // #15950 / #19303: a deleted PPTP control session must not leave
+        // buffered segments or stale taught-channel entries; lock-free fast
+        // path skips the inbox mutex when no PPTP channel state is active.
+        if !deleted_pptp_control_channels.is_empty() && pptp_control.has_any_channel_state() {
+            for ch in &deleted_pptp_control_channels {
+                pptp_control.close_control_channel(*ch, loop_now_ns);
+            }
         }
         if !session_import_repairs.is_empty() {
             crate::afxdp::session_glue::apply_session_import_repairs(
@@ -1425,6 +1427,7 @@ pub(crate) fn worker_loop(
             &mut sessions,
             &commands,
             &peer_worker_commands,
+            &worker_commands_by_id,
             loop_now_ns,
             forwarding.pptp_enabled(),
             forwarding.pptp_epoch,

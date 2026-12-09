@@ -204,21 +204,21 @@ pub(super) fn run_session_housekeeping(
         flush_deltas,
     );
     let expired_entries = sessions.expire_stale_entries_ha(loop_now_ns, Some(&ha_ctx));
-    // #11053: if the control TCP session idles out, forget its PPTP calls
-    // and replicate the exact control tuple to peer workers. The delete
-    // command also clears a peer's channel even if this worker's call rows
-    // already expired on their independent data-idle clock.
+    // #11053 / #19303: if the control TCP session idles out, forget its PPTP
+    // calls and replicate the exact control tuple to live peer workers — only
+    // when this channel actually holds local or node-wide taught PPTP state.
     for expired in &expired_entries {
         let key = &expired.key;
         if key.protocol == crate::ip_proto::PROTO_TCP
             && (key.src_port == crate::session::pptp_control::PPTP_CONTROL_PORT
                 || key.dst_port == crate::session::pptp_control::PPTP_CONTROL_PORT)
         {
-            crate::afxdp::poll_descriptor::forget_pptp_control_channel(
+            crate::afxdp::poll_descriptor::forget_pptp_control_channel_with_liveness(
                 &mut sessions,
                 &pptp_control,
                 worker_commands_by_id,
                 &peer_worker_commands,
+                Some(worker_command_queues),
                 key,
                 loop_now_ns,
             );

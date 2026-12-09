@@ -1570,6 +1570,39 @@ impl WorkerCommandQueues {
             false
         }
     }
+
+    /// #19303: whether `queue_id` (an `Arc::as_ptr` identity) belongs to this
+    /// generation's queue map.
+    #[inline]
+    pub(in crate::afxdp) fn contains_queue_id(&self, queue_id: usize) -> bool {
+        self.runtime_atomics_by_queue.contains_key(&queue_id)
+    }
+
+    /// #19303: whether `queue_id` belongs to a worker marked dead in this
+    /// generation, without incrementing the shed counter.
+    #[inline]
+    pub(in crate::afxdp) fn is_queue_id_dead(&self, queue_id: usize) -> bool {
+        self.runtime_atomics_by_queue
+            .get(&queue_id)
+            .is_some_and(|atomics| {
+                atomics.dead.load(std::sync::atomic::Ordering::Relaxed)
+            })
+    }
+
+    /// #19303: shed `count` batched commands addressed to a dead worker queue
+    /// identity without acquiring its mutex.
+    #[inline]
+    pub(in crate::afxdp) fn shed_dead_queue_id(&self, queue_id: usize, count: usize) -> bool {
+        if self.is_queue_id_dead(queue_id) {
+            if count > 0 {
+                crate::afxdp::worker_queue::WORKER_COMMAND_QUEUE_SHED_TOTAL
+                    .fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl std::ops::Deref for WorkerCommandQueues {
