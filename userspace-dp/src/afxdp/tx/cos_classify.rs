@@ -1055,6 +1055,7 @@ pub(in crate::afxdp) fn reclassify_cached_cos_lp_rewrite(
     )
 }
 
+#[cfg(test)]
 pub(in crate::afxdp) fn resolve_cos_queue_id(
     forwarding: &ForwardingState,
     egress_ifindex: i32,

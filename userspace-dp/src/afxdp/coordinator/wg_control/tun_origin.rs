@@ -34,8 +34,8 @@
 use super::super::*;
 use crate::afxdp::forwarding::{map_outer_onto_tunnel_logical, resolve_tunnel_outer_to};
 use crate::afxdp::tunnel::{
-    local_origin_packet_meta, prune_local_tunnel_sessions, tun_origin_refresh_after_ns,
-    tun_origin_session_entry, wrap_raw_ip_packet_for_tunnel,
+    advance_local_origin_meta_for_ethernet, local_origin_packet_meta, prune_local_tunnel_sessions,
+    tun_origin_refresh_after_ns, tun_origin_session_entry, wrap_raw_ip_packet_for_tunnel,
 };
 use std::net::SocketAddr;
 
@@ -65,9 +65,7 @@ pub(in crate::afxdp) fn parse_wg_tun_origin_flow(
 ) -> Option<WgTunOriginParsed> {
     let mut meta = local_origin_packet_meta(packet)?;
     let frame = wrap_raw_ip_packet_for_tunnel(packet, meta.addr_family);
-    meta.l3_offset = 14;
-    meta.l4_offset = meta.l4_offset.saturating_add(14);
-    meta.payload_offset = meta.payload_offset.saturating_add(14);
+    advance_local_origin_meta_for_ethernet(&mut meta, frame.len())?;
     let mut flow = parse_session_flow_from_bytes(&frame, meta)?;
     // Parent-review (GPT-3 + SPARK-A1): TUN-read provenance. The kernel
     // routes ANYTHING onto a wgN TUN — including, pre-#10527, peer-originated

@@ -1675,6 +1675,14 @@ sync.
   encapsulators (#2303) copy the remarked inner DSCP+ECN onto the outer header.
   The post-encap `TxRequest.dscp_rewrite` is cleared to `None` on those native-
   tunnel paths to avoid redundant outer re-writes at TX/drain time.
+  **Local-origin tunnel metadata parity (#19327):** `tunnel.rs::local_origin_packet_meta`
+  stamps `flow_src_addr`/`flow_dst_addr`, `dscp`, declared-bounded ports/ICMP
+  identifiers, and fragment-safe `tcp_flags`/`tcp_flags_unknown` (mirroring
+  `logical_ingress.rs` #15772/#11809); `advance_local_origin_meta_for_ethernet`
+  advances `pkt_len` along with `l3_offset`/`l4_offset`/`payload_offset` (+14,
+  #8581) on both GRE and WireGuard TUN-origin paths, and local-origin GRE uses
+  `term_match_extra_from_frame(&inner_frame, meta)` so tunnel-unit `filter output`
+  evaluates real wire fields across both flow-bearing and flowless packets.
   Producers must use the event-stream worker handle so rate limiting,
   queue-budget accounting, replay, and daemon callback ACK behavior stay
   centralized in `event_stream/`.

@@ -1594,6 +1594,7 @@ pub(in crate::afxdp) fn term_match_extra_from_frame(
 /// authoritative shim-stamped `tcp_flags` keeps matching (tcp-flags terms only
 /// apply to TCP anyway). `icmp_type` / `icmp_code` are left 0 but are now inert
 /// on the ICMP path because the `l4_present` gate rejects the term first.
+#[cfg(test)]
 #[inline]
 pub(in crate::afxdp) fn term_match_extra_from_meta(
     meta: ForwardPacketMeta,
@@ -1652,6 +1653,7 @@ pub(in crate::afxdp) fn term_match_extra_from_meta(
 /// bytes needed to identify TCP are present. Unrecoverable bytes leave
 /// `fragment_protocol: None`, preserving the existing fail-closed matcher
 /// behavior for protocol-qualified terms.
+#[cfg(test)]
 pub(in crate::afxdp) fn term_match_extra_from_meta_and_frame(
     frame: &[u8],
     meta: ForwardPacketMeta,

@@ -644,9 +644,8 @@ pub(super) fn build_local_origin_tunnel_tx_request(
     let mut meta = local_origin_packet_meta(packet)
         .ok_or_else(|| "unsupported_local_origin_packet".to_string())?;
     let mut inner_frame = wrap_raw_ip_packet_for_tunnel(packet, meta.addr_family);
-    meta.l3_offset = 14;
-    meta.l4_offset = meta.l4_offset.saturating_add(14);
-    meta.payload_offset = meta.payload_offset.saturating_add(14);
+    advance_local_origin_meta_for_ethernet(&mut meta, inner_frame.len())
+        .ok_or_else(|| "unsupported_local_origin_packet".to_string())?;
     // #1881 (AGY plan r1): the caller loads HA state ONCE per loop
     // iteration and passes the map down — resolution enforcement and
     // the reverse-entry synthesis below must see the same HA map.
@@ -781,22 +780,43 @@ pub(super) fn build_local_origin_tunnel_tx_request(
         return Err("local_tunnel_source_not_owned_in_routing_instance".to_string());
     }
     let now_ns = monotonic_nanos();
-    // #2362 fold B / #19326: evaluate CoS / output-filter selection BEFORE
-    // GRE encapsulation so a drop avoids seeding/encap and `cos.dscp_rewrite`
-    // rewrites the INNER IP header before `encapsulate_native_gre_frame` copies
-    // inner DSCP+ECN onto the outer header (#2303 uniform model).
-    let cos_extra =
-        crate::afxdp::frame::term_match_extra_from_meta_and_frame(&inner_frame, meta.into());
-    let cos = resolve_cos_tx_selection_at(
+    // #2362 fold B / #19326 / #19327: evaluate CoS / output-filter selection
+    // BEFORE GRE encapsulation so a drop avoids seeding/encap and
+    // `cos.dscp_rewrite` rewrites the INNER IP header before
+    // `encapsulate_native_gre_frame` copies inner DSCP+ECN onto the outer
+    // header (#2303 uniform model). `inner_frame` is the contiguous pre-encap
+    // Ethernet-wrapped frame whose offsets and `pkt_len` match `meta`, so
+    // `term_match_extra_from_frame` supplies full wire match inputs (tcp-flags,
+    // icmp-type/icmp-code, is-fragment, fragment_protocol, flex slices).
+    // For flowless packets (`flow.is_none()`), resolve `flowless_wire` via
+    // `l3_enforcement_flow_from_frame` (parity with `forward_request.rs` /
+    // #10729) so IPv6 AH-sighted chains evaluate under `PROTO_AH` (51) rather
+    // than the authenticated inner protocol.
+    let cos_extra = crate::afxdp::frame::term_match_extra_from_frame(&inner_frame, meta);
+    let flow_key = flow.as_ref().map(|f| &f.forward_key);
+    let flowless_wire = if flow_key.is_none() {
+        crate::afxdp::frame::l3_enforcement_flow_from_frame(&inner_frame, meta)
+    } else {
+        None
+    };
+    let cos = resolve_cos_tx_selection_at_prenat(
         forwarding,
         decision.resolution.egress_ifindex,
         meta,
-        flow.as_ref().map(|f| &f.forward_key),
+        flow_key,
+        flow_key,
         cos_extra,
         now_ns,
+        flowless_wire.as_ref().map(|f| &f.forward_key),
+        None,
     );
     if cos.drop {
-        return Err("local_tunnel_packet_dropped_by_three_color_policer".to_string());
+        let reason = if cos.reject {
+            "local_tunnel_packet_rejected_by_output_filter"
+        } else {
+            "local_tunnel_packet_dropped_by_output_filter_or_policer"
+        };
+        return Err(reason.to_string());
     }
     if let Some(dscp) = cos.dscp_rewrite {
         let _ = crate::afxdp::frame::apply_dscp_rewrite_to_frame(&mut inner_frame, dscp);
@@ -893,6 +913,27 @@ pub(super) fn build_local_origin_tunnel_tx_request(
     })
 }
 
+/// #8581/#19327: advance a bare-IP `local_origin_packet_meta` after
+/// `wrap_raw_ip_packet_for_tunnel` prepends the 14-byte synthetic Ethernet
+/// header. Keeping `pkt_len == frame_len` maintains the `#8581` invariant
+/// (`pkt_len - l3_offset == inner_len`) across both GRE and WG TUN-origin
+/// paths, matching `logical_ingress.rs` (which fails closed via
+/// `u16::try_from(frame_len)`) and the XDP shim.
+#[inline]
+pub(super) fn advance_local_origin_meta_for_ethernet(
+    meta: &mut UserspaceDpMeta,
+    frame_len: usize,
+) -> Option<()> {
+    debug_assert_eq!(meta.l3_offset, 0);
+    debug_assert!(frame_len >= 14);
+    let pkt_len = u16::try_from(frame_len).ok()?;
+    meta.l3_offset = 14;
+    meta.l4_offset = meta.l4_offset.checked_add(14)?;
+    meta.payload_offset = meta.payload_offset.checked_add(14)?;
+    meta.pkt_len = pkt_len;
+    Some(())
+}
+
 pub(super) fn local_origin_packet_meta(packet: &[u8]) -> Option<UserspaceDpMeta> {
     let version = packet.first()? >> 4;
     let addr_family = match version {
@@ -901,12 +942,68 @@ pub(super) fn local_origin_packet_meta(packet: &[u8]) -> Option<UserspaceDpMeta>
         _ => return None,
     };
     let (l4_offset, protocol) = packet_rel_l4_offset_and_protocol(packet, addr_family)?;
-    // #14937: payload_offset is the TCP header END, not the L4 start.
+    // #15772/#19327: stamp L3 addresses from the IP header independently of
+    // whether the packet carries L4 ports (parity with the decap twin in
+    // `logical_ingress.rs` and the XDP shim). `packet_rel_l4_offset_and_protocol`
+    // has already verified the fixed L3 header length (>= 20 for v4, >= 40 for v6).
+    let mut flow_src_addr = [0u8; 16];
+    let mut flow_dst_addr = [0u8; 16];
+    match addr_family as i32 {
+        libc::AF_INET => {
+            flow_src_addr[..4].copy_from_slice(&packet[12..16]);
+            flow_dst_addr[..4].copy_from_slice(&packet[16..20]);
+        }
+        libc::AF_INET6 => {
+            flow_src_addr.copy_from_slice(&packet[8..24]);
+            flow_dst_addr.copy_from_slice(&packet[24..40]);
+        }
+        _ => return None,
+    }
+    // #19327/#10729: bound L4 reads (ports/ICMP ident and TCP flags) by the
+    // IP-declared datagram end and skip L4 stamping when IPv6 AH was sighted
+    // or on non-first fragments (`protocol == SHIM_PROTO_FRAGMENT_NO_L4` from
+    // `packet_rel_l4_offset_and_protocol` since #15787).
+    let ah_sighted = addr_family as i32 == libc::AF_INET6
+        && crate::afxdp::frame::ipv6_ah_sighted(packet, addr_family, 0);
+    let declared_end = crate::afxdp::frame::declared_l3_end(packet, 0, addr_family);
+    let (flow_src_port, flow_dst_port) = if ah_sighted {
+        (0, 0)
+    } else {
+        declared_end
+            .and_then(|end| crate::afxdp::frame::parse_flow_ports(packet, l4_offset, protocol, end))
+            .unwrap_or_default()
+    };
+    // #19327/#5568/#16007: stamp TCP flags only when `protocol == PROTO_TCP`
+    // (never on non-first fragments, which carry `SHIM_PROTO_FRAGMENT_NO_L4`)
+    // and the flags byte at `l4_offset + 13` lies inside the IP-declared
+    // datagram. A tiny first fragment or truncated TCP header leaves
+    // `tcp_flags = 0` with `tcp_flags_unknown = 1`.
+    let (tcp_flags, tcp_flags_unknown) =
+        if protocol == crate::ip_proto::PROTO_TCP && !ah_sighted {
+            if declared_end.is_some_and(|end| {
+                l4_offset
+                    .checked_add(14)
+                    .is_some_and(|flags_end| flags_end <= end)
+            }) {
+                (packet.get(l4_offset + 13).copied().unwrap_or(0), 0)
+            } else {
+                (0, 1)
+            }
+        } else {
+            (0, 0)
+        };
+    // #14937/#19327: payload_offset is the TCP header END, not the L4 start.
     // The previous stamp counted the header as payload, so a bare ACK
     // on a local-origin (GRE/WG TUN) flow falsely claimed payload
-    // progress. Derive the true payload start; non-TCP keeps l4_offset.
-    let payload_offset = if protocol == crate::ip_proto::PROTO_TCP {
-        crate::afxdp::frame::tcp_payload_offset_from_l3(packet, addr_family, l4_offset)
+    // progress. Derive the true payload start from the IP-declared slice so
+    // short-declared + trailing-slack TCP packets cannot read `tcp[12]` out
+    // of slack; non-TCP keeps l4_offset.
+    let payload_offset = if protocol == crate::ip_proto::PROTO_TCP && !ah_sighted {
+        declared_end
+            .and_then(|end| packet.get(..end))
+            .and_then(|declared| {
+                crate::afxdp::frame::tcp_payload_offset_from_l3(declared, addr_family, l4_offset)
+            })
             .unwrap_or(l4_offset)
     } else {
         l4_offset
@@ -921,6 +1018,12 @@ pub(super) fn local_origin_packet_meta(packet: &[u8]) -> Option<UserspaceDpMeta>
         addr_family,
         protocol,
         dscp: crate::afxdp::gre::inner_tos_byte(packet, addr_family) >> 2,
+        tcp_flags,
+        tcp_flags_unknown,
+        flow_src_port,
+        flow_dst_port,
+        flow_src_addr,
+        flow_dst_addr,
         ..UserspaceDpMeta::default()
     })
 }

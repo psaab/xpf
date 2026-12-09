@@ -118,20 +118,22 @@ pub(in crate::afxdp) use inspect::{
     l2_dst_is_group_or_broadcast, l3_enforcement_flow_from_frame, l3_enforcement_flow_from_meta,
     meta_icmp_identifier_bearing, meta_l4_ports_in_declared_end,
     neighbor_ip_is_learnable, neighbor_mac_is_learnable,
-    post_nat_expected_ports, source_is_invalid_for_icmp_error, src_is_directed_broadcast, term_match_extra_from_frame,
-    term_match_extra_from_meta, term_match_extra_from_meta_and_frame, transit_dst_is_martian,
-    transit_src_is_martian,
+    post_nat_expected_ports, source_is_invalid_for_icmp_error, src_is_directed_broadcast,
+    term_match_extra_from_frame, transit_dst_is_martian, transit_src_is_martian,
     try_parse_metadata,
 };
 #[cfg(test)]
-pub(in crate::afxdp) use inspect::{ipv6_is_any_fragment, parse_session_flow};
+pub(in crate::afxdp) use inspect::{
+    ipv6_is_any_fragment, parse_session_flow, term_match_extra_from_meta,
+    term_match_extra_from_meta_and_frame,
+};
 
 pub(super) use inspect::{
     ZoneEncodedFabricStamp, frame_is_non_first_fragment, frame_l3_offset, frame_l4_offset,
     live_frame_ports_bytes, live_frame_ports_from_meta_bytes,
     nibble_checked_l3, nibble_trusted_stamp, packet_rel_l4_offset,
     packet_rel_l4_offset_and_protocol,
-    parse_packet_destination_from_frame, parse_packet_source_from_frame,
+    parse_flow_ports, parse_packet_destination_from_frame, parse_packet_source_from_frame,
     frame_l4_flags_unknown, local_origin_flowless_eligible,
     parse_session_flow_from_bytes, parse_session_flow_from_frame, parse_session_flow_from_meta,
     parse_zone_encoded_fabric_ingress_from_frame,
@@ -139,7 +141,7 @@ pub(super) use inspect::{
 };
 #[cfg(test)]
 pub(super) use inspect::{
-    metadata_tuple_complete, parse_flow_ports, parse_ipv4_session_flow_from_frame,
+    metadata_tuple_complete, parse_ipv4_session_flow_from_frame,
 };
 #[cfg(test)]
 pub(super) use inspect::parse_zone_encoded_fabric_ingress;

@@ -1588,3 +1588,1055 @@ fn gre_encap_sub1280_v6_inner_clears_outer_df_16512() {
         "in-budget inner builds whole"
     );
 }
+
+// =========================================================================
+// #19327: local-origin native GRE meta stamping, +14 pkt_len invariant,
+//         frame-backed TermMatchExtra, and output-filter drop attribution.
+// =========================================================================
+
+const GRE_LOGICAL_IFINDEX_19327: i32 = 362;
+
+fn gre_filter_snapshot_19327(
+    filter_output_v4: &str,
+    filter_output_v6: &str,
+    filters: Vec<crate::FirewallFilterSnapshot>,
+) -> crate::ConfigSnapshot {
+    let mut snap = native_gre_snapshot(true);
+    if let Some(gre) = snap
+        .interfaces
+        .iter_mut()
+        .find(|iface| iface.ifindex == GRE_LOGICAL_IFINDEX_19327)
+    {
+        gre.filter_output_v4 = filter_output_v4.to_string();
+        gre.filter_output_v6 = filter_output_v6.to_string();
+        gre.addresses.push(crate::InterfaceAddressSnapshot {
+            family: "inet6".to_string(),
+            address: "2001:db8:255:192::42/64".to_string(),
+            scope: 0,
+            ..Default::default()
+        });
+    }
+    snap.routes.push(crate::RouteSnapshot {
+        table: "sfmix.inet6.0".to_string(),
+        family: "inet6".to_string(),
+        destination: "::/0".to_string(),
+        next_hops: vec!["2001:db8:255:192::41".to_string()],
+        ..Default::default()
+    });
+    snap.filters = filters;
+    snap
+}
+
+fn active_ha_runtime_19327() -> BTreeMap<i32, HAGroupRuntime> {
+    BTreeMap::from([(
+        1,
+        HAGroupRuntime {
+            active: true,
+            watchdog_timestamp: u64::MAX,
+            lease: crate::afxdp::types::HAForwardingLease::ActiveUntil(u64::MAX),
+        },
+    )])
+}
+
+fn raw_v4_packet_19327(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    protocol: u8,
+    dscp: u8,
+    frag_flags_off: u16,
+    l4_payload: &[u8],
+) -> Vec<u8> {
+    let total_len = (20 + l4_payload.len()) as u16;
+    let mut pkt = Vec::with_capacity(total_len as usize);
+    pkt.push(0x45);
+    pkt.push(dscp << 2);
+    pkt.extend_from_slice(&total_len.to_be_bytes());
+    pkt.extend_from_slice(&0x1932u16.to_be_bytes());
+    pkt.extend_from_slice(&frag_flags_off.to_be_bytes());
+    pkt.push(64);
+    pkt.push(protocol);
+    pkt.extend_from_slice(&[0, 0]);
+    pkt.extend_from_slice(&src.octets());
+    pkt.extend_from_slice(&dst.octets());
+    let csum = checksum16(&pkt[..20]);
+    pkt[10..12].copy_from_slice(&csum.to_be_bytes());
+    pkt.extend_from_slice(l4_payload);
+    pkt
+}
+
+fn raw_v6_packet_19327(
+    src: std::net::Ipv6Addr,
+    dst: std::net::Ipv6Addr,
+    next_header: u8,
+    dscp: u8,
+    l4_payload: &[u8],
+) -> Vec<u8> {
+    let tc = dscp << 2;
+    let mut pkt = Vec::with_capacity(40 + l4_payload.len());
+    pkt.push(0x60 | (tc >> 4));
+    pkt.push(tc << 4);
+    pkt.push(0);
+    pkt.push(0);
+    pkt.extend_from_slice(&(l4_payload.len() as u16).to_be_bytes());
+    pkt.push(next_header);
+    pkt.push(64);
+    pkt.extend_from_slice(&src.octets());
+    pkt.extend_from_slice(&dst.octets());
+    pkt.extend_from_slice(l4_payload);
+    pkt
+}
+
+fn tcp_hdr_19327(src_port: u16, dst_port: u16, flags: u8) -> [u8; 20] {
+    let mut tcp = [0u8; 20];
+    tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
+    tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
+    tcp[12] = 0x50; // data offset = 5 (20 bytes)
+    tcp[13] = flags;
+    tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
+    tcp
+}
+
+#[test]
+fn local_origin_packet_meta_stamps_l3_addrs_dscp_tcp_flags_and_ports_19327() {
+    let src4 = Ipv4Addr::new(10, 255, 192, 42);
+    let dst4 = Ipv4Addr::new(10, 255, 192, 41);
+    let src6: std::net::Ipv6Addr = "2001:db8:255:192::42".parse().unwrap();
+    let dst6: std::net::Ipv6Addr = "2001:db8:255:192::41".parse().unwrap();
+
+    // 1. IPv4 TCP SYN with CS6 (48) DSCP.
+    let v4_tcp = raw_v4_packet_19327(
+        src4,
+        dst4,
+        PROTO_TCP,
+        48,
+        0,
+        &tcp_hdr_19327(51234, 179, crate::tcp_flags::TCP_SYN),
+    );
+    let meta4 = local_origin_packet_meta(&v4_tcp).expect("v4 TCP meta");
+    assert_eq!(meta4.l3_offset, 0);
+    assert_eq!(meta4.l4_offset, 20);
+    assert_eq!(meta4.payload_offset, 40);
+    assert_eq!(meta4.pkt_len, v4_tcp.len() as u16);
+    assert_eq!(meta4.dscp, 48);
+    assert_eq!(meta4.tcp_flags, crate::tcp_flags::TCP_SYN);
+    assert_eq!(meta4.tcp_flags_unknown, 0);
+    assert_eq!(&meta4.flow_src_addr[..4], &src4.octets());
+    assert_eq!(&meta4.flow_dst_addr[..4], &dst4.octets());
+    assert_eq!(meta4.flow_src_port, 51234);
+    assert_eq!(meta4.flow_dst_port, 179);
+
+    // 2. IPv6 TCP SYN+ACK with CS6 (48) DSCP.
+    let v6_tcp = raw_v6_packet_19327(
+        src6,
+        dst6,
+        PROTO_TCP,
+        48,
+        &tcp_hdr_19327(
+            51234,
+            179,
+            crate::tcp_flags::TCP_SYN | crate::tcp_flags::TCP_ACK,
+        ),
+    );
+    let meta6 = local_origin_packet_meta(&v6_tcp).expect("v6 TCP meta");
+    assert_eq!(meta6.dscp, 48);
+    assert_eq!(
+        meta6.tcp_flags,
+        crate::tcp_flags::TCP_SYN | crate::tcp_flags::TCP_ACK
+    );
+    assert_eq!(meta6.tcp_flags_unknown, 0);
+    assert_eq!(meta6.flow_src_addr, src6.octets());
+    assert_eq!(meta6.flow_dst_addr, dst6.octets());
+    assert_eq!(meta6.flow_src_port, 51234);
+    assert_eq!(meta6.flow_dst_port, 179);
+
+    // 3. Flowless IPv4 OSPF Hello -> 224.0.0.5 (CS6).
+    let ospf_dst = Ipv4Addr::new(224, 0, 0, 5);
+    let v4_ospf = raw_v4_packet_19327(
+        src4,
+        ospf_dst,
+        crate::ip_proto::PROTO_OSPF,
+        48,
+        0,
+        &[2, 1, 0, 44, 10, 255, 192, 42],
+    );
+    let meta_ospf = local_origin_packet_meta(&v4_ospf).expect("v4 OSPF meta");
+    assert_eq!(meta_ospf.dscp, 48);
+    assert_eq!(meta_ospf.tcp_flags, 0);
+    assert_eq!(&meta_ospf.flow_src_addr[..4], &src4.octets());
+    assert_eq!(&meta_ospf.flow_dst_addr[..4], &ospf_dst.octets());
+    assert_eq!(meta_ospf.flow_src_port, 0);
+    assert_eq!(meta_ospf.flow_dst_port, 0);
+
+    // 4. Flowless IPv6 OSPFv3 Hello -> ff02::5 (CS6).
+    let ospf6_dst: std::net::Ipv6Addr = "ff02::5".parse().unwrap();
+    let v6_ospf = raw_v6_packet_19327(
+        src6,
+        ospf6_dst,
+        crate::ip_proto::PROTO_OSPF,
+        48,
+        &[3, 1, 0, 36, 10, 255, 192, 42],
+    );
+    let meta_ospf6 = local_origin_packet_meta(&v6_ospf).expect("v6 OSPFv3 meta");
+    assert_eq!(meta_ospf6.dscp, 48);
+    assert_eq!(meta_ospf6.tcp_flags, 0);
+    assert_eq!(meta_ospf6.flow_src_addr, src6.octets());
+    assert_eq!(meta_ospf6.flow_dst_addr, ospf6_dst.octets());
+    assert_eq!(meta_ospf6.flow_src_port, 0);
+    assert_eq!(meta_ospf6.flow_dst_port, 0);
+
+    // 5. ICMPv4 & ICMPv6 Echo Request preserve real ICMP identifier in flow_src_port.
+    let icmp_echo = [8u8, 0, 0, 0, 0x42, 0x42, 0, 1];
+    let v4_icmp = raw_v4_packet_19327(src4, dst4, PROTO_ICMP, 0, 0, &icmp_echo);
+    let meta_icmp = local_origin_packet_meta(&v4_icmp).expect("v4 ICMP echo meta");
+    assert_eq!(&meta_icmp.flow_src_addr[..4], &src4.octets());
+    assert_eq!(&meta_icmp.flow_dst_addr[..4], &dst4.octets());
+    assert_eq!(meta_icmp.flow_src_port, 0x4242);
+    assert_eq!(meta_icmp.flow_dst_port, 0);
+    assert_eq!(meta_icmp.tcp_flags, 0);
+
+    let icmp6_echo = [128u8, 0, 0, 0, 0x77, 0x88, 0, 1];
+    let v6_icmp = raw_v6_packet_19327(src6, dst6, PROTO_ICMPV6, 0, &icmp6_echo);
+    let meta_icmp6 = local_origin_packet_meta(&v6_icmp).expect("v6 ICMPv6 echo meta");
+    assert_eq!(meta_icmp6.flow_src_addr, src6.octets());
+    assert_eq!(meta_icmp6.flow_dst_addr, dst6.octets());
+    assert_eq!(meta_icmp6.flow_src_port, 0x7788);
+    assert_eq!(meta_icmp6.flow_dst_port, 0);
+
+    // 6. Non-first IPv4 TCP fragment (payload mimics SYN at byte 13) MUST NOT stamp
+    // tcp_flags or ports, while still stamping real L3 addresses and DSCP.
+    let fake_tcp_payload = tcp_hdr_19327(179, 179, crate::tcp_flags::TCP_SYN);
+    let v4_non_first = raw_v4_packet_19327(src4, dst4, PROTO_TCP, 46, 0x0002, &fake_tcp_payload);
+    let meta_frag4 = local_origin_packet_meta(&v4_non_first).expect("v4 non-first frag meta");
+    assert_eq!(meta_frag4.protocol, crate::session::SHIM_PROTO_FRAGMENT_NO_L4);
+    assert_eq!(meta_frag4.tcp_flags, 0);
+    assert_eq!(meta_frag4.tcp_flags_unknown, 0);
+    assert_eq!(meta_frag4.flow_src_port, 0);
+    assert_eq!(meta_frag4.flow_dst_port, 0);
+    assert_eq!(meta_frag4.dscp, 46);
+    assert_eq!(&meta_frag4.flow_src_addr[..4], &src4.octets());
+    assert_eq!(&meta_frag4.flow_dst_addr[..4], &dst4.octets());
+
+    // 7. Non-first IPv6 TCP fragment (Fragment ext hdr offset=16) MUST NOT stamp
+    // tcp_flags or ports, while still stamping real L3 addresses and DSCP.
+    let mut v6_frag_payload = Vec::with_capacity(8 + fake_tcp_payload.len());
+    v6_frag_payload.push(PROTO_TCP);
+    v6_frag_payload.push(0);
+    v6_frag_payload.extend_from_slice(&0x0010u16.to_be_bytes());
+    v6_frag_payload.extend_from_slice(&0x12345678u32.to_be_bytes());
+    v6_frag_payload.extend_from_slice(&fake_tcp_payload);
+    let v6_non_first = raw_v6_packet_19327(src6, dst6, 44, 46, &v6_frag_payload);
+    let meta_frag6 = local_origin_packet_meta(&v6_non_first).expect("v6 non-first frag meta");
+    assert_eq!(meta_frag6.protocol, crate::session::SHIM_PROTO_FRAGMENT_NO_L4);
+    assert_eq!(meta_frag6.tcp_flags, 0);
+    assert_eq!(meta_frag6.flow_src_port, 0);
+    assert_eq!(meta_frag6.flow_dst_port, 0);
+    assert_eq!(meta_frag6.dscp, 46);
+    assert_eq!(meta_frag6.flow_src_addr, src6.octets());
+    assert_eq!(meta_frag6.flow_dst_addr, dst6.octets());
+
+    // 8. Tiny first IPv4 TCP fragment (MF=1, off=0, 8 bytes TCP -> no flags byte):
+    // tcp_flags stays 0 and tcp_flags_unknown is 1 (#16007).
+    let tiny_first = raw_v4_packet_19327(src4, dst4, PROTO_TCP, 48, 0x2000, &fake_tcp_payload[..8]);
+    let meta_tiny = local_origin_packet_meta(&tiny_first).expect("tiny first frag meta");
+    assert_eq!(meta_tiny.protocol, PROTO_TCP);
+    assert_eq!(meta_tiny.tcp_flags, 0);
+    assert_eq!(meta_tiny.tcp_flags_unknown, 1);
+    assert_eq!(&meta_tiny.flow_src_addr[..4], &src4.octets());
+    assert_eq!(&meta_tiny.flow_dst_addr[..4], &dst4.octets());
+}
+
+#[test]
+fn local_origin_gre_output_filter_matches_flowless_ospf_v4_and_v6_addrs_and_dscp_19327() {
+    let filters = vec![
+        crate::FirewallFilterSnapshot {
+            name: "gre-out-v4".to_string(),
+            family: "inet".to_string(),
+            terms: vec![
+                crate::FirewallTermSnapshot {
+                    name: "allow-ospf-cs6".to_string(),
+                    source_addresses: vec!["10.255.192.42/32".to_string()],
+                    destination_addresses: vec!["224.0.0.5/32".to_string()],
+                    protocols: vec!["ospf".to_string()],
+                    dscp_values: vec![48],
+                    count: "ospf-v4-ok".to_string(),
+                    action: "accept".to_string(),
+                    ..Default::default()
+                },
+                crate::FirewallTermSnapshot {
+                    name: "default-deny".to_string(),
+                    action: "discard".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+        crate::FirewallFilterSnapshot {
+            name: "gre-out-v6".to_string(),
+            family: "inet6".to_string(),
+            terms: vec![
+                crate::FirewallTermSnapshot {
+                    name: "allow-ospfv3-cs6".to_string(),
+                    source_addresses: vec!["2001:db8:255:192::42/128".to_string()],
+                    destination_addresses: vec!["ff02::5/128".to_string()],
+                    protocols: vec!["ospf".to_string()],
+                    dscp_values: vec![48],
+                    count: "ospf-v6-ok".to_string(),
+                    action: "accept".to_string(),
+                    ..Default::default()
+                },
+                crate::FirewallTermSnapshot {
+                    name: "default-deny-v6".to_string(),
+                    action: "discard".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+    ];
+    let snap = gre_filter_snapshot_19327("gre-out-v4", "gre-out-v6", filters);
+    let forwarding = build_forwarding_state(&snap);
+    let ha_runtime = active_ha_runtime_19327();
+    let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
+    let ike = crate::afxdp::forwarding::IkeExchangeTable::new();
+
+    let src4 = Ipv4Addr::new(10, 255, 192, 42);
+    let ospf_hello_v4 = raw_v4_packet_19327(
+        src4,
+        Ipv4Addr::new(224, 0, 0, 5),
+        crate::ip_proto::PROTO_OSPF,
+        48,
+        0,
+        &[2, 1, 0, 44, 10, 255, 192, 42],
+    );
+    let plan4 = build_local_origin_tunnel_tx_request(
+        &ospf_hello_v4,
+        1,
+        &forwarding,
+        &ha_runtime,
+        &dynamic_neighbors,
+        &ike,
+    )
+    .expect("matching OSPF Hello (224.0.0.5, CS6) must pass GRE output filter");
+    assert!(plan4.tx_request.flow_key.is_none());
+
+    crate::filter::flush_recorded_filter_counters();
+    let f4 = forwarding
+        .filter_state
+        .iface_filter_out_v4_fast
+        .get(&GRE_LOGICAL_IFINDEX_19327)
+        .expect("v4 GRE output filter");
+    assert_eq!(f4.terms[0].counter.packets.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        f4.terms[0].counter.bytes.load(Ordering::Relaxed),
+        (14 + ospf_hello_v4.len()) as u64,
+        "#8581: local-origin GRE pkt_len must include the 14-byte synthetic Ethernet header"
+    );
+
+    // Non-matching destination address (224.0.0.6) must be dropped with filter/policer reason.
+    let wrong_dst_v4 = raw_v4_packet_19327(
+        src4,
+        Ipv4Addr::new(224, 0, 0, 6),
+        crate::ip_proto::PROTO_OSPF,
+        48,
+        0,
+        &[2, 1, 0, 44, 10, 255, 192, 42],
+    );
+    let err_dst = build_local_origin_tunnel_tx_request(
+        &wrong_dst_v4,
+        1,
+        &forwarding,
+        &ha_runtime,
+        &dynamic_neighbors,
+        &ike,
+    )
+    .expect_err("non-matching OSPF dst 224.0.0.6 must be dropped by output filter");
+    assert_eq!(
+        err_dst,
+        "local_tunnel_packet_dropped_by_output_filter_or_policer"
+    );
+
+    // Non-matching DSCP (0 instead of CS6=48) must be dropped.
+    let wrong_dscp_v4 = raw_v4_packet_19327(
+        src4,
+        Ipv4Addr::new(224, 0, 0, 5),
+        crate::ip_proto::PROTO_OSPF,
+        0,
+        0,
+        &[2, 1, 0, 44, 10, 255, 192, 42],
+    );
+    assert!(
+        build_local_origin_tunnel_tx_request(
+            &wrong_dscp_v4,
+            1,
+            &forwarding,
+            &ha_runtime,
+            &dynamic_neighbors,
+            &ike,
+        )
+        .is_err(),
+        "OSPF with DSCP 0 must not match CS6 term"
+    );
+
+    // IPv6 OSPFv3 Hello -> ff02::5 with CS6.
+    let src6: std::net::Ipv6Addr = "2001:db8:255:192::42".parse().unwrap();
+    let ospf_hello_v6 = raw_v6_packet_19327(
+        src6,
+        "ff02::5".parse().unwrap(),
+        crate::ip_proto::PROTO_OSPF,
+        48,
+        &[3, 1, 0, 36, 10, 255, 192, 42],
+    );
+    let plan6 = build_local_origin_tunnel_tx_request(
+        &ospf_hello_v6,
+        1,
+        &forwarding,
+        &ha_runtime,
+        &dynamic_neighbors,
+        &ike,
+    )
+    .expect("matching OSPFv3 Hello (ff02::5, CS6) must pass GRE v6 output filter");
+    assert!(plan6.tx_request.flow_key.is_none());
+
+    crate::filter::flush_recorded_filter_counters();
+    let f6 = forwarding
+        .filter_state
+        .iface_filter_out_v6_fast
+        .get(&GRE_LOGICAL_IFINDEX_19327)
+        .expect("v6 GRE output filter");
+    assert_eq!(f6.terms[0].counter.packets.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        f6.terms[0].counter.bytes.load(Ordering::Relaxed),
+        (14 + ospf_hello_v6.len()) as u64,
+        "#8581: v6 local-origin GRE pkt_len must include the 14-byte synthetic Ethernet header"
+    );
+
+    let wrong_dst_v6 = raw_v6_packet_19327(
+        src6,
+        "ff02::6".parse().unwrap(),
+        crate::ip_proto::PROTO_OSPF,
+        48,
+        &[3, 1, 0, 36, 10, 255, 192, 42],
+    );
+    assert!(
+        build_local_origin_tunnel_tx_request(
+            &wrong_dst_v6,
+            1,
+            &forwarding,
+            &ha_runtime,
+            &dynamic_neighbors,
+            &ike,
+        )
+        .is_err(),
+        "OSPFv3 to ff02::6 must be dropped by output filter"
+    );
+}
+
+#[test]
+fn local_origin_gre_output_filter_matches_tcp_flags_syn_and_dscp_v4_and_v6_19327() {
+    let filters = vec![
+        crate::FirewallFilterSnapshot {
+            name: "bgp-out-v4".to_string(),
+            family: "inet".to_string(),
+            terms: vec![
+                crate::FirewallTermSnapshot {
+                    name: "allow-bgp-syn-cs6".to_string(),
+                    protocols: vec!["tcp".to_string()],
+                    destination_ports: vec!["179".to_string()],
+                    dscp_values: vec![48],
+                    tcp_flags: Some(crate::tcp_flags::TCP_SYN),
+                    tcp_flags_forbidden: Some(crate::tcp_flags::TCP_ACK),
+                    count: "bgp-syn-v4".to_string(),
+                    action: "accept".to_string(),
+                    ..Default::default()
+                },
+                crate::FirewallTermSnapshot {
+                    name: "deny-rest".to_string(),
+                    action: "reject".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+        crate::FirewallFilterSnapshot {
+            name: "bgp-out-v6".to_string(),
+            family: "inet6".to_string(),
+            terms: vec![
+                crate::FirewallTermSnapshot {
+                    name: "allow-bgp-syn-cs6-v6".to_string(),
+                    protocols: vec!["tcp".to_string()],
+                    destination_ports: vec!["179".to_string()],
+                    dscp_values: vec![48],
+                    tcp_flags: Some(crate::tcp_flags::TCP_SYN),
+                    tcp_flags_forbidden: Some(crate::tcp_flags::TCP_ACK),
+                    count: "bgp-syn-v6".to_string(),
+                    action: "accept".to_string(),
+                    ..Default::default()
+                },
+                crate::FirewallTermSnapshot {
+                    name: "deny-rest-v6".to_string(),
+                    action: "discard".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+    ];
+    let snap = gre_filter_snapshot_19327("bgp-out-v4", "bgp-out-v6", filters);
+    let forwarding = build_forwarding_state(&snap);
+    let ha_runtime = active_ha_runtime_19327();
+    let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
+    let ike = crate::afxdp::forwarding::IkeExchangeTable::new();
+
+    let src4 = Ipv4Addr::new(10, 255, 192, 42);
+    let dst4 = Ipv4Addr::new(10, 255, 192, 41);
+    let bgp_syn_v4 = raw_v4_packet_19327(
+        src4,
+        dst4,
+        PROTO_TCP,
+        48,
+        0,
+        &tcp_hdr_19327(50179, 179, crate::tcp_flags::TCP_SYN),
+    );
+    let plan4 = build_local_origin_tunnel_tx_request(
+        &bgp_syn_v4,
+        1,
+        &forwarding,
+        &ha_runtime,
+        &dynamic_neighbors,
+        &ike,
+    )
+    .expect("BGP TCP SYN with CS6 must pass GRE output filter");
+    assert!(plan4.tx_request.flow_key.is_some());
+
+    crate::filter::flush_recorded_filter_counters();
+    let f4 = forwarding
+        .filter_state
+        .iface_filter_out_v4_fast
+        .get(&GRE_LOGICAL_IFINDEX_19327)
+        .expect("v4 filter");
+    assert_eq!(f4.terms[0].counter.packets.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        f4.terms[0].counter.bytes.load(Ordering::Relaxed),
+        (14 + bgp_syn_v4.len()) as u64
+    );
+
+    // Same 5-tuple & CS6, but ACK (no SYN) -> must hit reject term.
+    let bgp_ack_v4 = raw_v4_packet_19327(
+        src4,
+        dst4,
+        PROTO_TCP,
+        48,
+        0,
+        &tcp_hdr_19327(50179, 179, crate::tcp_flags::TCP_ACK),
+    );
+    let err_ack = build_local_origin_tunnel_tx_request(
+        &bgp_ack_v4,
+        1,
+        &forwarding,
+        &ha_runtime,
+        &dynamic_neighbors,
+        &ike,
+    )
+    .expect_err("BGP TCP ACK must fail tcp-flags syn term");
+    assert_eq!(err_ack, "local_tunnel_packet_rejected_by_output_filter");
+
+    // IPv6 BGP SYN with CS6 passes; IPv6 BGP SYN with DSCP 0 fails.
+    let src6: std::net::Ipv6Addr = "2001:db8:255:192::42".parse().unwrap();
+    let dst6: std::net::Ipv6Addr = "2001:db8:255:192::41".parse().unwrap();
+    let bgp_syn_v6 = raw_v6_packet_19327(
+        src6,
+        dst6,
+        PROTO_TCP,
+        48,
+        &tcp_hdr_19327(50179, 179, crate::tcp_flags::TCP_SYN),
+    );
+    build_local_origin_tunnel_tx_request(
+        &bgp_syn_v6,
+        1,
+        &forwarding,
+        &ha_runtime,
+        &dynamic_neighbors,
+        &ike,
+    )
+    .expect("v6 BGP TCP SYN with CS6 must pass GRE v6 output filter");
+
+    let bgp_syn_be_v6 = raw_v6_packet_19327(
+        src6,
+        dst6,
+        PROTO_TCP,
+        0,
+        &tcp_hdr_19327(50179, 179, crate::tcp_flags::TCP_SYN),
+    );
+    assert!(
+        build_local_origin_tunnel_tx_request(
+            &bgp_syn_be_v6,
+            1,
+            &forwarding,
+            &ha_runtime,
+            &dynamic_neighbors,
+            &ike,
+        )
+        .is_err(),
+        "v6 BGP TCP SYN with DSCP 0 must be dropped"
+    );
+}
+
+#[test]
+fn local_origin_gre_output_filter_matches_icmp_type_code_and_fragment_terms_19327() {
+    let ha_runtime = active_ha_runtime_19327();
+    let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
+    let ike = crate::afxdp::forwarding::IkeExchangeTable::new();
+    let src4 = Ipv4Addr::new(10, 255, 192, 42);
+    let dst4 = Ipv4Addr::new(10, 255, 192, 41);
+    let src6: std::net::Ipv6Addr = "2001:db8:255:192::42".parse().unwrap();
+    let dst6: std::net::Ipv6Addr = "2001:db8:255:192::41".parse().unwrap();
+
+    // (a) ICMPv4 error (type 3 code 4, flowless) + ICMPv4 Echo Request (type 8, flow-bearing)
+    //     + ICMPv6 NS (type 135 code 0, flowless).
+    let icmp_filters = vec![
+        crate::FirewallFilterSnapshot {
+            name: "icmp-out-v4".to_string(),
+            family: "inet".to_string(),
+            terms: vec![
+                crate::FirewallTermSnapshot {
+                    name: "allow-frag-needed".to_string(),
+                    source_addresses: vec!["10.255.192.42/32".to_string()],
+                    destination_addresses: vec!["10.255.192.41/32".to_string()],
+                    protocols: vec!["icmp".to_string()],
+                    icmp_types: vec![3],
+                    icmp_codes: vec![4],
+                    action: "accept".to_string(),
+                    ..Default::default()
+                },
+                crate::FirewallTermSnapshot {
+                    name: "allow-echo-req".to_string(),
+                    protocols: vec!["icmp".to_string()],
+                    icmp_types: vec![8],
+                    icmp_codes: vec![0],
+                    action: "accept".to_string(),
+                    ..Default::default()
+                },
+                crate::FirewallTermSnapshot {
+                    name: "deny-all".to_string(),
+                    action: "discard".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+        crate::FirewallFilterSnapshot {
+            name: "icmp-out-v6".to_string(),
+            family: "inet6".to_string(),
+            terms: vec![
+                crate::FirewallTermSnapshot {
+                    name: "allow-nd-ns".to_string(),
+                    source_addresses: vec!["2001:db8:255:192::42/128".to_string()],
+                    protocols: vec!["icmp6".to_string()],
+                    icmp_types: vec![135],
+                    icmp_codes: vec![0],
+                    action: "accept".to_string(),
+                    ..Default::default()
+                },
+                crate::FirewallTermSnapshot {
+                    name: "deny-all-v6".to_string(),
+                    action: "discard".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+    ];
+    let icmp_fw = build_forwarding_state(&gre_filter_snapshot_19327(
+        "icmp-out-v4",
+        "icmp-out-v6",
+        icmp_filters,
+    ));
+
+    let frag_needed =
+        raw_v4_packet_19327(src4, dst4, PROTO_ICMP, 0, 0, &[3, 4, 0, 0, 0, 0, 0x05, 0xDC]);
+    build_local_origin_tunnel_tx_request(
+        &frag_needed,
+        1,
+        &icmp_fw,
+        &ha_runtime,
+        &dynamic_neighbors,
+        &ike,
+    )
+    .expect("flowless ICMP type 3 code 4 must match icmp-type/icmp-code output filter");
+
+    let time_exceeded =
+        raw_v4_packet_19327(src4, dst4, PROTO_ICMP, 0, 0, &[11, 0, 0, 0, 0, 0, 0, 0]);
+    assert!(
+        build_local_origin_tunnel_tx_request(
+            &time_exceeded,
+            1,
+            &icmp_fw,
+            &ha_runtime,
+            &dynamic_neighbors,
+            &ike,
+        )
+        .is_err(),
+        "flowless ICMP type 11 must not match type 3/8 terms"
+    );
+
+    let echo_req =
+        raw_v4_packet_19327(src4, dst4, PROTO_ICMP, 0, 0, &[8, 0, 0, 0, 0x42, 0x42, 0, 1]);
+    let echo_plan = build_local_origin_tunnel_tx_request(
+        &echo_req,
+        1,
+        &icmp_fw,
+        &ha_runtime,
+        &dynamic_neighbors,
+        &ike,
+    )
+    .expect("flow-bearing ICMP echo request must match icmp-type 8 output filter");
+    assert_eq!(
+        echo_plan.tx_request.flow_key.as_ref().map(|k| k.src_port),
+        Some(0x4242),
+        "ICMP echo identifier must be preserved in flow_key"
+    );
+
+    let nd_ns = raw_v6_packet_19327(src6, dst6, PROTO_ICMPV6, 0, &[135, 0, 0, 0, 0, 0, 0, 0]);
+    build_local_origin_tunnel_tx_request(
+        &nd_ns,
+        1,
+        &icmp_fw,
+        &ha_runtime,
+        &dynamic_neighbors,
+        &ike,
+    )
+    .expect("flowless ICMPv6 NS (type 135) must match icmp6 output filter");
+
+    // (b) Non-first TCP fragment with SYN-shaped payload byte 13:
+    //     - MUST NOT match `tcp-flags syn; then discard`
+    //     - MUST match `protocol tcp; is-fragment; destination-address; then discard`
+    let syn_deny_fw = build_forwarding_state(&gre_filter_snapshot_19327(
+        "deny-syn",
+        "",
+        vec![crate::FirewallFilterSnapshot {
+            name: "deny-syn".to_string(),
+            family: "inet".to_string(),
+            terms: vec![
+                crate::FirewallTermSnapshot {
+                    name: "drop-syn".to_string(),
+                    protocols: vec!["tcp".to_string()],
+                    tcp_flags: Some(crate::tcp_flags::TCP_SYN),
+                    action: "discard".to_string(),
+                    ..Default::default()
+                },
+                crate::FirewallTermSnapshot {
+                    name: "allow-rest".to_string(),
+                    action: "accept".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+    ));
+    let fake_tcp_payload = tcp_hdr_19327(50179, 179, crate::tcp_flags::TCP_SYN);
+    let non_first_frag =
+        raw_v4_packet_19327(src4, dst4, PROTO_TCP, 0, 0x0002, &fake_tcp_payload);
+    build_local_origin_tunnel_tx_request(
+        &non_first_frag,
+        1,
+        &syn_deny_fw,
+        &ha_runtime,
+        &dynamic_neighbors,
+        &ike,
+    )
+    .expect("non-first TCP fragment must not false-match tcp-flags syn");
+
+    let frag_deny_fw = build_forwarding_state(&gre_filter_snapshot_19327(
+        "deny-tcp-frag",
+        "",
+        vec![crate::FirewallFilterSnapshot {
+            name: "deny-tcp-frag".to_string(),
+            family: "inet".to_string(),
+            terms: vec![
+                crate::FirewallTermSnapshot {
+                    name: "drop-tcp-frag".to_string(),
+                    destination_addresses: vec!["10.255.192.41/32".to_string()],
+                    protocols: vec!["tcp".to_string()],
+                    is_fragment: true,
+                    action: "discard".to_string(),
+                    ..Default::default()
+                },
+                crate::FirewallTermSnapshot {
+                    name: "allow-rest".to_string(),
+                    action: "accept".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+    ));
+    assert!(
+        build_local_origin_tunnel_tx_request(
+            &non_first_frag,
+            1,
+            &frag_deny_fw,
+            &ha_runtime,
+            &dynamic_neighbors,
+            &ike,
+        )
+        .is_err(),
+        "non-first TCP fragment must match protocol tcp + is-fragment + destination-address"
+    );
+}
+
+#[test]
+fn wg_tun_origin_parse_maintains_pkt_len_and_icmp_ident_parity_19327() {
+    let forwarding = build_forwarding_state(&crate::afxdp::test_fixtures::wg_outer_mtu_snapshot());
+    let src4 = Ipv4Addr::new(10, 123, 0, 1);
+    let dst4 = Ipv4Addr::new(10, 123, 0, 5);
+
+    let tcp_pkt = raw_v4_packet_19327(
+        src4,
+        dst4,
+        PROTO_TCP,
+        48,
+        0,
+        &tcp_hdr_19327(51234, 179, crate::tcp_flags::TCP_SYN),
+    );
+    let parsed_tcp =
+        crate::afxdp::coordinator::parse_wg_tun_origin_flow(&tcp_pkt, &forwarding, 1)
+            .expect("WG TUN-origin TCP flow must parse");
+    assert_eq!(parsed_tcp.meta.l3_offset, 14);
+    assert_eq!(
+        parsed_tcp.meta.pkt_len,
+        parsed_tcp.frame.len() as u16,
+        "#8581: WG TUN-origin meta.pkt_len must equal wrapped frame length"
+    );
+    assert_eq!(parsed_tcp.meta.dscp, 48);
+    assert_eq!(parsed_tcp.meta.tcp_flags, crate::tcp_flags::TCP_SYN);
+    assert_eq!(&parsed_tcp.meta.flow_src_addr[..4], &src4.octets());
+    assert_eq!(&parsed_tcp.meta.flow_dst_addr[..4], &dst4.octets());
+
+    let icmp_pkt =
+        raw_v4_packet_19327(src4, dst4, PROTO_ICMP, 0, 0, &[8, 0, 0, 0, 0x31, 0x37, 0, 1]);
+    let parsed_icmp =
+        crate::afxdp::coordinator::parse_wg_tun_origin_flow(&icmp_pkt, &forwarding, 1)
+            .expect("WG TUN-origin ICMP echo flow must parse");
+    assert_eq!(parsed_icmp.flow.forward_key.src_port, 0x3137);
+    assert_eq!(parsed_icmp.meta.pkt_len, parsed_icmp.frame.len() as u16);
+}
+
+#[test]
+fn local_origin_gre_output_filter_ipv6_ah_evaluates_under_proto_ah_19327() {
+    let ha_runtime = active_ha_runtime_19327();
+    let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
+    let ike = crate::afxdp::forwarding::IkeExchangeTable::new();
+    let src6: std::net::Ipv6Addr = "2001:db8:255:192::42".parse().unwrap();
+    let dst6: std::net::Ipv6Addr = "ff02::5".parse().unwrap();
+
+    // IPv6 + AH (24 bytes: next_hdr=89 OSPF, hdr_len=4 => (4+2)*4=24) + OSPF payload.
+    let mut ah_and_ospf = vec![0u8; 24 + 8];
+    ah_and_ospf[0] = crate::ip_proto::PROTO_OSPF;
+    ah_and_ospf[1] = 4;
+    ah_and_ospf[24..32].copy_from_slice(&[3, 1, 0, 36, 10, 255, 192, 42]);
+    let pkt_ah_ospf = raw_v6_packet_19327(src6, dst6, 51, 48, &ah_and_ospf);
+
+    // Verify directly that the flowless wire enforcement flow resolves to
+    // PROTO_AH (51), not the authenticated inner OSPF (89) (#10729).
+    let mut ah_meta = local_origin_packet_meta(&pkt_ah_ospf).expect("IPv6+AH+OSPF meta");
+    let ah_frame = wrap_raw_ip_packet_for_tunnel(&pkt_ah_ospf, ah_meta.addr_family);
+    advance_local_origin_meta_for_ethernet(&mut ah_meta, ah_frame.len())
+        .expect("advance IPv6+AH+OSPF meta");
+    let wire_flow = crate::afxdp::frame::l3_enforcement_flow_from_frame(&ah_frame, ah_meta)
+        .expect("flowless wire flow for IPv6+AH+OSPF");
+    assert_eq!(
+        wire_flow.forward_key.protocol, 51,
+        "IPv6 AH-sighted chain must evaluate under PROTO_AH (51), not inner OSPF (89)"
+    );
+
+    // 1. `from protocol ospf; then accept` + default discard MUST NOT match IPv6+AH+OSPF
+    //    (effective flowless protocol is AH=51, not authenticated inner OSPF=89;
+    //    note #14633 forbids authoring `protocol ah` in an inet6 filter itself).
+    //    Fail-on-revert: without `flowless_wire`, `resolve_cos_tx_selection_at`
+    //    falls back to `meta.protocol` (89) and falsely ACCEPTS this packet.
+    let allow_ospf_only_fw = build_forwarding_state(&gre_filter_snapshot_19327(
+        "",
+        "allow-ospf-only-v6",
+        vec![crate::FirewallFilterSnapshot {
+            name: "allow-ospf-only-v6".to_string(),
+            family: "inet6".to_string(),
+            terms: vec![
+                crate::FirewallTermSnapshot {
+                    name: "allow-ospf".to_string(),
+                    protocols: vec!["ospf".to_string()],
+                    action: "accept".to_string(),
+                    ..Default::default()
+                },
+                crate::FirewallTermSnapshot {
+                    name: "deny-rest".to_string(),
+                    action: "discard".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+    ));
+    let err_ospf = build_local_origin_tunnel_tx_request(
+        &pkt_ah_ospf,
+        1,
+        &allow_ospf_only_fw,
+        &ha_runtime,
+        &dynamic_neighbors,
+        &ike,
+    )
+    .expect_err("IPv6+AH+OSPF must not match `from protocol ospf` when AH is sighted");
+    assert_eq!(
+        err_ospf,
+        "local_tunnel_packet_dropped_by_output_filter_or_policer"
+    );
+
+    // Control: plain OSPFv3 (no AH) DOES match the exact same `from protocol ospf` filter.
+    let plain_ospf_v6 = raw_v6_packet_19327(
+        src6,
+        dst6,
+        crate::ip_proto::PROTO_OSPF,
+        48,
+        &[3, 1, 0, 36, 10, 255, 192, 42],
+    );
+    build_local_origin_tunnel_tx_request(
+        &plain_ospf_v6,
+        1,
+        &allow_ospf_only_fw,
+        &ha_runtime,
+        &dynamic_neighbors,
+        &ike,
+    )
+    .expect("plain OSPFv3 (no AH) must still match `from protocol ospf`");
+
+    // 2. Protocol-unconstrained L3+DSCP term MUST still match and accept IPv6+AH+OSPF.
+    let allow_l3_dscp_fw = build_forwarding_state(&gre_filter_snapshot_19327(
+        "",
+        "allow-l3-dscp-v6",
+        vec![crate::FirewallFilterSnapshot {
+            name: "allow-l3-dscp-v6".to_string(),
+            family: "inet6".to_string(),
+            terms: vec![
+                crate::FirewallTermSnapshot {
+                    name: "allow-src-dst-cs6".to_string(),
+                    source_addresses: vec!["2001:db8:255:192::42/128".to_string()],
+                    destination_addresses: vec!["ff02::5/128".to_string()],
+                    dscp_values: vec![48],
+                    action: "accept".to_string(),
+                    ..Default::default()
+                },
+                crate::FirewallTermSnapshot {
+                    name: "deny-rest".to_string(),
+                    action: "discard".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+    ));
+    let plan = build_local_origin_tunnel_tx_request(
+        &pkt_ah_ospf,
+        1,
+        &allow_l3_dscp_fw,
+        &ha_runtime,
+        &dynamic_neighbors,
+        &ike,
+    )
+    .expect("IPv6+AH+OSPF must pass protocol-unconstrained src/dst/dscp term");
+    assert!(plan.tx_request.flow_key.is_none());
+}
+
+#[test]
+fn local_origin_packet_meta_bounds_tcp_slack_and_icmp_variants_19327() {
+    let src4 = Ipv4Addr::new(10, 255, 192, 42);
+    let dst4 = Ipv4Addr::new(10, 255, 192, 41);
+    let src6: std::net::Ipv6Addr = "2001:db8:255:192::42".parse().unwrap();
+    let dst6: std::net::Ipv6Addr = "2001:db8:255:192::41".parse().unwrap();
+
+    // 1. Short-declared IPv4 TCP (`total_len = 28` => only 8 declared L4 bytes)
+    //    with 12 bytes of trailing TCP slack carrying data-offset=5 (0x50) and
+    //    SYN (0x02): MUST NOT read tcp[12] (`payload_offset`) or tcp[13] (`tcp_flags`)
+    //    out of trailing slack.
+    let mut short_with_slack = raw_v4_packet_19327(
+        src4,
+        dst4,
+        PROTO_TCP,
+        48,
+        0,
+        &tcp_hdr_19327(51234, 179, crate::tcp_flags::TCP_SYN),
+    );
+    short_with_slack[2..4].copy_from_slice(&28u16.to_be_bytes());
+    short_with_slack[10..12].copy_from_slice(&[0, 0]);
+    let csum = checksum16(&short_with_slack[..20]);
+    short_with_slack[10..12].copy_from_slice(&csum.to_be_bytes());
+    let mut meta_slack =
+        local_origin_packet_meta(&short_with_slack).expect("short-declared TCP meta");
+    assert_eq!(meta_slack.l4_offset, 20);
+    assert_eq!(
+        meta_slack.payload_offset, 20,
+        "payload_offset must not read tcp[12] past IP-declared total_len"
+    );
+    assert_eq!(
+        meta_slack.tcp_flags, 0,
+        "tcp_flags must not read tcp[13] past IP-declared total_len"
+    );
+    assert_eq!(meta_slack.tcp_flags_unknown, 1);
+
+    // 2. `advance_local_origin_meta_for_ethernet` fails closed when `frame_len > u16::MAX`.
+    assert!(
+        advance_local_origin_meta_for_ethernet(&mut meta_slack, usize::from(u16::MAX) + 1)
+            .is_none(),
+        "wrapped frame_len exceeding u16::MAX must fail closed"
+    );
+    assert_eq!(
+        meta_slack.l3_offset, 0,
+        "failed advance must leave meta untouched"
+    );
+
+    // 3. Non-query ICMPv4 & ICMPv6 leave flow ports at 0 even with non-zero bytes
+    //    at [l4+4..l4+6], while stamping real L3 addresses.
+    let non_query_v4 = raw_v4_packet_19327(
+        src4,
+        dst4,
+        PROTO_ICMP,
+        0,
+        0,
+        &[3, 4, 0, 0, 0xAB, 0xCD, 0x05, 0xDC],
+    );
+    let meta_nq4 = local_origin_packet_meta(&non_query_v4).expect("non-query ICMPv4 meta");
+    assert_eq!(&meta_nq4.flow_src_addr[..4], &src4.octets());
+    assert_eq!(&meta_nq4.flow_dst_addr[..4], &dst4.octets());
+    assert_eq!(meta_nq4.flow_src_port, 0);
+    assert_eq!(meta_nq4.flow_dst_port, 0);
+
+    let non_query_v6 = raw_v6_packet_19327(
+        src6,
+        dst6,
+        PROTO_ICMPV6,
+        0,
+        &[135, 0, 0, 0, 0xAB, 0xCD, 0, 0],
+    );
+    let meta_nq6 = local_origin_packet_meta(&non_query_v6).expect("non-query ICMPv6 meta");
+    assert_eq!(meta_nq6.flow_src_addr, src6.octets());
+    assert_eq!(meta_nq6.flow_dst_addr, dst6.octets());
+    assert_eq!(meta_nq6.flow_src_port, 0);
+    assert_eq!(meta_nq6.flow_dst_port, 0);
+
+    // 4. ICMPv4 Timestamp (13/14) and Information (15/16) queries stamp their
+    //    identifier in `flow_src_port` (#3067).
+    for icmp_type in [13u8, 14, 15, 16] {
+        let q = raw_v4_packet_19327(
+            src4,
+            dst4,
+            PROTO_ICMP,
+            0,
+            0,
+            &[icmp_type, 0, 0, 0, 0x55, 0xAA, 0, 1],
+        );
+        let meta_q = local_origin_packet_meta(&q).expect("ICMPv4 query meta");
+        assert_eq!(
+            meta_q.flow_src_port, 0x55AA,
+            "ICMPv4 type {icmp_type} must stamp real query identifier"
+        );
+        assert_eq!(meta_q.flow_dst_port, 0);
+    }
+}

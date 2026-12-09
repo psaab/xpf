@@ -1150,6 +1150,30 @@ cannot be tricked by a duplicate-ifindex overwrite. PR-2A rewired the gate onto
 this aggregate; PR-2B then deleted the now-unread `has_output_tx_selection_*`
 fields and their production-dead accessor `filter_state_has_output_tx_selection`.
 
+**Local-origin native GRE output-filter metadata parity (#19327).**
+`afxdp/tunnel.rs::local_origin_packet_meta` mirrors the decap twin in
+`afxdp/logical_ingress.rs` (#15772/#11809/#8581): it stamps `flow_src_addr`,
+`flow_dst_addr`, `dscp` (IPv4 TOS / IPv6 Traffic Class), declared-bounded
+`flow_src_port`/`flow_dst_port` (TCP/UDP ports and query ICMP/ICMPv6
+identifiers; zeroed on flowless protocols, non-first fragments, and IPv6
+AH-sighted chains), and declared-bounded `tcp_flags`/`tcp_flags_unknown` (never
+reading payload bytes on non-first fragments). When
+`build_local_origin_tunnel_tx_request` (and WG `tun_origin.rs`) wraps the raw IP
+packet in a 14-byte synthetic Ethernet header,
+`advance_local_origin_meta_for_ethernet` advances `l3_offset`, `l4_offset`,
+`payload_offset`, and `pkt_len` (`14 + inner_len`, #8581, failing closed when
+`frame_len > u16::MAX`), and `build_local_origin_tunnel_tx_request` builds
+`TermMatchExtra` via `term_match_extra_from_frame(&inner_frame, meta)` while
+passing `flowless_wire = l3_enforcement_flow_from_frame(&inner_frame, meta)` on
+flowless packets (`resolve_cos_tx_selection_at_prenat`, parity with
+`forward_request.rs` / #10729 so IPv6+AH chains evaluate under `PROTO_AH`). Both
+flow-bearing (TCP/UDP/ICMP query) and flowless (OSPF/PIM/ESP/VRRP/IPv6+AH/
+non-query ICMP/non-first fragment) local-origin GRE packets therefore evaluate the tunnel unit's `filter output`
+against real L3 addresses, DSCP, TCP flags, ICMP type/code, fragment status,
+and wire-equivalent byte counts, returning
+`local_tunnel_packet_rejected_by_output_filter` or
+`local_tunnel_packet_dropped_by_output_filter_or_policer` on deny.
+
 Unparseable tcp-flags backstop (#3367): a term whose Junos `tcp-flags`
 expression the Go control plane could not parse into required/forbidden masks
 (disjunction, negated groups, unknown flags) is marked with the
