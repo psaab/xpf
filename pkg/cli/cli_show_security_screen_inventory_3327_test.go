@@ -16,7 +16,7 @@ import (
 // previously-omitted checks appears in the output.
 //
 // RED-on-revert: routing showScreen / the "Enabled checks" zones line back
-// through a hand-built list (dropping the config.ScreenEnabledCheckList
+// through a hand-built list (dropping the config.ScreenEnabledCheckListForConfig
 // delegation), or deleting the completed rows from showScreenIdsOption /
 // showScreenIdsOptionDetail, fails the matching sub-assertion below.
 

@@ -242,7 +242,7 @@ func (c *CLI) showZonesDisplay(cfg *config.Config, detail bool, filterZone strin
 				if profile, ok := cfg.Security.Screen[zone.ScreenProfile]; ok && profile != nil {
 					fmt.Printf("  Screen profile details (%s):\n", zone.ScreenProfile)
 					// #3327: route the enabled-check inventory through the
-					// cross-package SSOT (config.ScreenEnabledCheckList ->
+					// cross-package SSOT (config.ScreenEnabledCheckListForConfig ->
 					// config.ScreenChecks / config.ScreenThresholds) instead of a
 					// hand-built list that omitted port-scan, ip-sweep, the
 					// source/destination session limits, and icmp-fragment. This

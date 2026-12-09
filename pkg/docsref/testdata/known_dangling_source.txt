@@ -159,7 +159,6 @@ docs/userspace-dataplane-architecture.md	handlers/mod.rs
 docs/userspace-dataplane-architecture.md	handlers/rebind.rs
 docs/userspace-dataplane-architecture.md	interfaces.go
 docs/userspace-dataplane-architecture.md	nat.rs
-docs/userspace-dataplane-architecture.md	nat/source.rs
 docs/userspace-dataplane-architecture.md	snapshot.rs
 docs/userspace-dataplane-architecture.md	src/state_writer.rs
 docs/userspace-dataplane-architecture.md	userspace-dp/src/server/helpers.rs

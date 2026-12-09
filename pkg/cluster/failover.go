@@ -574,7 +574,7 @@ func (m *Manager) DualActiveConfirmBudget() time.Duration {
 // epoch (#18559). It resigns rgID only while this node is still its primary at
 // the mastership generation the caller captured with LocalMastershipSnapshot
 // (bumped on every primary edge, setLocalRGStateLocked). The fence is the
-// manualFailoverWith admission predicate, so it is evaluated under m.mu in the
+// manualFailoverWithConfirm admission predicate, so it is evaluated under m.mu in the
 // same critical section that installs the hold: a demotion and re-promotion
 // between the caller's observation and the resign (a newer, completed move)
 // fails it with ErrMastershipChanged and resigns nothing.
@@ -795,17 +795,6 @@ func (m *Manager) ReleaseDualActiveTakeoverPrimary(rgID int, token uint64) bool 
 	rg.clearDualActiveHold()
 	slog.Info("cluster: released dual-active primaryship hold (#19029)", "rg", rgID, "token", token)
 	return true
-}
-
-// manualFailoverWith is ManualFailover with an optional admission predicate
-// that runs under m.mu twice: before the pre-hook (a cheap early refusal) and
-// again in the critical section that installs the hold, so nothing can change
-// between the authoritative check and the hold (#18715 ownerless accept).
-//
-// beforeHold, when set, runs in that same critical section after the lease is
-// cleared and before the hold is written, so it sees the RG as it was.
-func (m *Manager) manualFailoverWith(rgID int, admit func(rg *RedundancyGroupState, now time.Time) error, beforeHold func(rg *RedundancyGroupState)) (FailoverOutcome, error) {
-	return m.manualFailoverWithConfirm(rgID, admit, beforeHold, nil, 0, false)
 }
 
 func (m *Manager) manualFailoverWithConfirm(rgID int, admit func(rg *RedundancyGroupState, now time.Time) error, beforeHold func(rg *RedundancyGroupState), confirm func() error, remoteReqID uint64, remoteTransfer bool) (FailoverOutcome, error) {

@@ -142,17 +142,6 @@ func RegisterClusterNull0Verifier(fn ClusterNull0Verifier) func() {
 	}
 }
 
-// SetClusterNull0Verifier installs the production provenance verifier used by
-// ImportLearnedRoutes to confirm whether a main-table default static negative
-// route at kernel priority 20 is the internal tag-2500 cluster Null0 (#19081).
-// Passing nil restores the fail-closed default (never stamp ClusterTerminal).
-func SetClusterNull0Verifier(fn ClusterNull0Verifier) {
-	clusterNull0VerifierMu.Lock()
-	clusterNull0VerifierID++
-	clusterNull0Verifier = fn
-	clusterNull0VerifierMu.Unlock()
-}
-
 // SetClusterNull0VerifierForTest installs a test provenance verifier and
 // returns a restore closure for t.Cleanup (#19081).
 func SetClusterNull0VerifierForTest(fn ClusterNull0Verifier) func() {

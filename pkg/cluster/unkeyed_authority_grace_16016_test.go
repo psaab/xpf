@@ -142,6 +142,7 @@ func TestElectionCallerCensus16016(t *testing.T) {
 			"commitRequestedPeerFailoverWith.runElection":  1,
 			"abortRequestedPeerFailover.runElection":       1,
 			"AbortRemoteTransferOut.runElection":           1,
+			"AbortRemoteTransferOutBatch.runElection":      1,
 			"commitRequestedPeerFailoverBatch.runElection": 1,
 			"abortRequestedPeerFailoverBatch.runElection":  1,
 		},

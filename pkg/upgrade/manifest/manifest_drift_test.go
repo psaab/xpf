@@ -398,7 +398,7 @@ var censusAllowlist = map[string][]string{
 	"test/debian/postinst-test.sh": {
 		"fixture-loop-missing-xpfd", "fixture-loop-missing-xpfd",
 		"fixture-loop-missing-xpfd", "fixture-loop-missing-xpfd",
-		"fixture-loop-missing-xpfd", "fixture-loop-missing-xpfd",
+		"fixture-loop-missing-xpfd",
 	},
 	"test/debian/postrm-test.sh": {
 		"fixture-loop-missing-xpfd", "fixture-loop-missing-xpfd",

@@ -7,7 +7,7 @@ import (
 	"github.com/psaab/xpf/pkg/dhcp"
 )
 
-// #9135: dhcpRouteVRFMap is the PRODUCER side of the #8963 remedy, and it keyed
+// #9135: dhcpLeaseRoutingInstances is the PRODUCER side of the #8963 remedy, and it keyed
 // on the routing instance's `interface` list VERBATIM — i.e. the Junos SLASH
 // spelling the compiler stores (`ge-0/0/1.0`). The CONSUMER looks the map up by
 // `lease.Interface`, which is `config.DHCPLeaseIfName` = LinuxIfName, i.e. the

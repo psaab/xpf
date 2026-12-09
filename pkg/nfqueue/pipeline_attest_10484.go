@@ -798,14 +798,6 @@ func d11GoFrameDigest(payload []byte, lease ReinjectLease, origin CaptureOrigin,
 	return digest
 }
 
-func (p *CapturePipeline) dispatchAttestEligible(frames []CaptureFrame) {
-	state := D11Inactive
-	if p != nil && p.attestation != nil && p.attestation.Armer != nil {
-		state = p.attestation.Armer.State()
-	}
-	p.dispatchAttestEligibleWithState(frames, state, 1)
-}
-
 func (p *CapturePipeline) dispatchAttestEligibleWithState(frames []CaptureFrame, state D11ArmState, window int) {
 	if p == nil || p.attestation == nil || p.attestation.Armer == nil {
 		p.submitEligible(frames)

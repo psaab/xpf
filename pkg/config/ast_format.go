@@ -1322,11 +1322,6 @@ func formatAnnotationChange(b *strings.Builder, indent string, o, n *Node) {
 	}
 }
 
-// EscapedAnnotation renders annotation text as a quoted flat-load token (#15718).
-func EscapedAnnotation(s string) string {
-	return `"` + keyEscaper.Replace(s) + `"`
-}
-
 // formatPrefixedChildren writes all children with the same +/- prefix.
 func formatPrefixedChildren(b *strings.Builder, prefix, indent string, nodes []*Node) {
 	for _, n := range canonicalOrder(nodes) {

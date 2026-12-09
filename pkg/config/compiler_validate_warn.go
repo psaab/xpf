@@ -30,28 +30,6 @@ func deterministicIPv4Enforced(det *DeterministicNATConfig) bool {
 	return bits == 32 && ones > 0
 }
 
-// deterministicNAPT64Enforced reports whether a deterministic-NAT pool uses the
-// IPv6-subscriber path (mode 2 / NAPT64) with an installable NAT64 rule-set
-// and no conflicting source-NAT pool rule (#4559, #19446).
-func deterministicNAPT64Enforced(cfg *Config, poolName string, det *DeterministicNATConfig) bool {
-	if cfg == nil || det == nil || det.BlockSize <= 0 || det.HostAddress == "" || poolName == "" {
-		return false
-	}
-	ip, hostNet, err := net.ParseCIDR(det.HostAddress)
-	if err != nil {
-		return false
-	}
-	if ip.To4() != nil || ip.To16() == nil {
-		return false // not a genuine IPv6 host (mode 1 / unparseable)
-	}
-	ones, bits := hostNet.Mask.Size()
-	if bits != 128 || (ones != 32 && ones != 64) {
-		return false // unsupported subscriber-prefix length
-	}
-	ref := DeterministicPoolReferences(cfg)[poolName]
-	return ref.NAT64Installable && !ref.SNAT
-}
-
 // sortedPoolNames returns the keys of a NAT pool map in deterministic sorted
 // order, so advisory / warning messages that enumerate pools are stable across
 // compiles (Go map iteration order is randomized). Used by the #4291/#4292

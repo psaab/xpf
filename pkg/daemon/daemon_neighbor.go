@@ -672,13 +672,6 @@ func defaultCriticalGatewayResolveOps() criticalGatewayResolveOps {
 
 const criticalNeighborRefreshConcurrency = 8
 
-// collectCriticalGatewayTargets returns configured route next-hops (static
-// routes, DHCP gateways, backup router) and HA fabric peers owned by this node,
-// excluding cluster-owned addresses and standby RETH interfaces (#18617, #19232).
-func (d *Daemon) collectCriticalGatewayTargets(cfg *config.Config) []neighborProbeTarget {
-	return d.collectCriticalGatewayTargetsWith(cfg, defaultCriticalGatewayResolveOps())
-}
-
 func (d *Daemon) collectCriticalGatewayTargetsWith(
 	cfg *config.Config,
 	ops criticalGatewayResolveOps,

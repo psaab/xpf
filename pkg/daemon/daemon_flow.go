@@ -44,7 +44,7 @@ func (d *Daemon) publishMgmtVRFIfaces(m map[string]bool) {
 
 // dhcpLeaseKeysForMember enumerates every interface-name spelling under which
 // a DHCP lease learned on routing-instance member `member` can be keyed, so
-// dhcpRouteVRFMap's PRODUCER side is reachable by the CONSUMER's key.
+// dhcpLeaseRoutingInstances's PRODUCER side is reachable by the CONSUMER's key.
 //
 // The two sides genuinely disagree on spelling and neither is free to change:
 //
@@ -163,11 +163,6 @@ func dhcpLeaseRoutingInstances(cfg *config.Config) map[string]string {
 		}
 	}
 	return out
-}
-
-// dhcpRouteVRFMap is dhcpLeaseRoutingInstances over the ACTIVE config.
-func (d *Daemon) dhcpRouteVRFMap() map[string]string {
-	return dhcpLeaseRoutingInstances(d.store.ActiveConfig())
 }
 
 // collectDHCPRoutes builds FRR DHCPRoute entries from active DHCP leases.

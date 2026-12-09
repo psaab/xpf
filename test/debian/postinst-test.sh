@@ -1189,7 +1189,8 @@ run_failure_case() {
 exit 0
 EOF
     chmod +x "$VERSIONS/v1/xpfd"
-    for b in cli xpf-userspace-dp xpf-day0-config; do
+    for b in $BINS; do
+        [ "$b" = xpfd ] && continue
         : > "$VERSIONS/v1/$b"
         ln -sf "$CURRENT/$b" "$SBIN/$b"
     done
@@ -1515,7 +1516,8 @@ build_standalone_systemd_fixture() {
 exit 0
 EOF
     chmod +x "$VERSIONS/v1/xpfd"
-    for b in cli xpf-userspace-dp xpf-day0-config; do
+    for b in $BINS; do
+        [ "$b" = xpfd ] && continue
         : > "$VERSIONS/v1/$b"
         ln -sf "$CURRENT/$b" "$SBIN/$b"
     done

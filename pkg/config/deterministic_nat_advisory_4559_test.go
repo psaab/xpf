@@ -126,7 +126,7 @@ func TestDeterministicNAPT64UnreferencedEmitsAdvisory(t *testing.T) {
 // (An unsupported IPv6 subscriber-prefix length — e.g. /48 — is HARD-REJECTED
 // at commit by the compiler_nat.go validator "IPv6 host prefix must be /32 or
 // /64", so it never reaches ValidateConfig. The advisory's unsupported-prefix
-// branch and deterministicNAPT64Enforced's prefix-len gate are defense-in-depth
+// branch and DeterministicPoolEnforced's prefix-len gate are defense-in-depth
 // for the lenient / HA-sync load path only.)
 
 // TestNonDeterministicNATNoInertAdvisory proves the advisory is scoped: a plain

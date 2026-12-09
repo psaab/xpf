@@ -276,7 +276,7 @@ const ScreenUnresolvedDisposition = "the profile reference does not resolve, " +
 //
 // It exists so the local-CLI and gRPC `show security screen` renderers emit ONE
 // wording from ONE predicate — the same no-drift discipline
-// config.ScreenEnabledCheckList enforces for the enabled-check inventory. Both
+// config.ScreenEnabledCheckListForConfig enforces for the enabled-check inventory. Both
 // renderers otherwise early-return "No screen profiles configured" when
 // cfg.Security.Screen is empty, which is EXACTLY the tolerant-load shape that
 // strands a zone's screen reference: the profile definitions are gone, the zone
