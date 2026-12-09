@@ -8247,6 +8247,276 @@ fn a_legitimate_teardown_does_not_inherit_the_bind_failure_cause_8558() {
     );
 }
 
+/// #19312 — ACCEPTANCE TEST: a worker blocked in an EBUSY bind retry past the
+/// startup readiness barrier deadline must:
+/// 1. unblock promptly when `stop_preserving_forwarding` -> `stop_inner`
+///    signals `stop` (stop-aware `wait_for_ebusy_retry`, milliseconds not 60 s);
+/// 2. emit its late `WorkerStartupReport` carrying the EBUSY causes for its
+///    >=2 bindings before `join.join()` returns;
+/// 3. have those late causes drained from `startup_report_rx` post-join and
+///    recorded into `last_bind_failures`, `last_reconcile_stage`, and every
+///    subsequent `refresh_bindings` (`BindingStatus::last_error`), so Go's
+///    `hasBusyBindingsWedgeLocked` evaluates `busyErr=true` and fires #8558
+///    auto-rebind + #9043 GAVE-UP recovery instead of seeing an empty timeout.
+///
+/// Fail-on-revert:
+/// - Revert post-join `drain_late_startup_reports`: `last_bind_failures` and
+///   `bindings[0..2].last_error` are empty and the assertions red.
+/// - Revert stop-aware `wait_for_ebusy_retry`: `stop_inner` stalls for the
+///   stub's 60 s retry wait and the elapsed assertion reds.
+#[test]
+fn late_ebusy_report_after_barrier_timeout_is_captured_and_unblocks_stop_19312() {
+    let mut coordinator = Coordinator::new();
+    coordinator.force_ipsec_sa_ready = true;
+    coordinator.force_startup_barrier_timeout_ns = Some(50_000_000); // 50 ms
+    coordinator.force_worker_late_ebusy_on_stop = 1;
+    coordinator.force_worker_healthy_stub = true;
+
+    // Realistic multi-NIC shape: worker 0 owns two sequential bindings (slots 1
+    // & 2 across two interfaces), worker 1 owns slot 3 (healthy sibling).
+    let mut bindings = vec![
+        BindingStatus {
+            slot: 1,
+            worker_id: 0,
+            queue_id: 0,
+            interface: "ge-0-0-0".into(),
+            ifindex: 10,
+            registered: true,
+            armed: true,
+            ..BindingStatus::default()
+        },
+        BindingStatus {
+            slot: 2,
+            worker_id: 0,
+            queue_id: 0,
+            interface: "ge-0-0-1".into(),
+            ifindex: 11,
+            registered: true,
+            armed: true,
+            ..BindingStatus::default()
+        },
+        BindingStatus {
+            slot: 3,
+            worker_id: 1,
+            queue_id: 1,
+            interface: "ge-0-0-0".into(),
+            ifindex: 10,
+            registered: true,
+            armed: true,
+            ..BindingStatus::default()
+        },
+    ];
+
+    let snap = mandatory_ok_snapshot(5);
+    let started = std::time::Instant::now();
+    let result = coordinator.reconcile(Some(&snap), &mut bindings, 64);
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "#19312: stop_inner must unblock the stub's 60 s retry wait promptly via stop-aware sleep, took {elapsed:?}"
+    );
+    let stage = match result {
+        Err(ReconcileError::WorkerBindIncomplete(stage)) => stage,
+        other => panic!("expected WorkerBindIncomplete, got {other:?}"),
+    };
+    let ReconcileStage::WorkerBindIncomplete(ref shortfall) = stage else {
+        panic!("expected WorkerBindIncomplete stage, got {stage:?}");
+    };
+    assert_eq!(shortfall.worker_id, 0);
+    assert_eq!(
+        shortfall.bound, None,
+        "fixture must hit the readiness barrier timeout path (bound=None)"
+    );
+    assert_eq!(
+        shortfall.failures.len(),
+        2,
+        "both late EBUSY failures from worker 0 must attach to the timeout shortfall, got {:?}",
+        shortfall.failures
+    );
+    let rendered = stage.to_string();
+    assert!(
+        rendered.contains("timeout") && rendered.contains("Device or resource busy"),
+        "rendered stage must preserve timeout and carry the late EBUSY cause, got {rendered:?}"
+    );
+    assert_eq!(
+        coordinator.last_reconcile_stage, stage,
+        "coordinator.last_reconcile_stage must retain the post-drain stage with attached late EBUSY failures"
+    );
+
+    // Coordinator map and immediate BindingStatus must carry EBUSY on slots 1 & 2,
+    // and nothing on healthy sibling slot 3.
+    for slot in [1u32, 2] {
+        let recorded = coordinator
+            .last_bind_failures
+            .get(&slot)
+            .expect("late EBUSY failure must be recorded in last_bind_failures");
+        assert!(
+            recorded.to_lowercase().contains("resource busy"),
+            "slot {slot} recorded cause must contain 'resource busy', got {recorded:?}"
+        );
+    }
+    assert!(
+        !coordinator.last_bind_failures.contains_key(&3),
+        "healthy sibling slot 3 must not inherit a bind failure cause"
+    );
+
+    for poll in 0..=2 {
+        if poll > 0 {
+            coordinator.refresh_bindings(&mut bindings);
+        }
+        for idx in [0usize, 1] {
+            assert!(
+                bindings[idx]
+                    .last_error
+                    .to_lowercase()
+                    .contains("resource busy"),
+                "poll {poll}: slot {} must publish 'resource busy' so hasBusyBindingsWedgeLocked fires, got {:?}",
+                bindings[idx].slot,
+                bindings[idx].last_error
+            );
+            assert!(
+                !bindings[idx].bound && bindings[idx].registered && bindings[idx].armed,
+                "poll {poll}: slot {} must remain registered+armed+unbound",
+                bindings[idx].slot
+            );
+        }
+        assert!(
+            bindings[2].last_error.is_empty(),
+            "poll {poll}: healthy sibling slot 3 must carry empty last_error, got {:?}",
+            bindings[2].last_error
+        );
+    }
+}
+
+/// #19312 — NEGATIVE CONTROL: a truly silent timeout (worker exits on stop
+/// without ever emitting a `WorkerStartupReport`) must NOT fabricate any
+/// `last_bind_failures` entry and keeps the legacy counts-only timeout stage.
+#[test]
+fn silent_barrier_timeout_records_no_fabricated_cause_19312() {
+    let mut coordinator = Coordinator::new();
+    coordinator.force_ipsec_sa_ready = true;
+    coordinator.force_startup_barrier_timeout_ns = Some(50_000_000); // 50 ms
+    coordinator.force_worker_silent_timeout_on_stop = 1;
+    coordinator.force_worker_healthy_stub = true;
+
+    let mut bindings = wedge8388_three_worker_bindings();
+    let snap = mandatory_ok_snapshot(5);
+    let started = std::time::Instant::now();
+    let result = coordinator.reconcile(Some(&snap), &mut bindings, 64);
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "silent-timeout stub must still unblock promptly on stop, took {elapsed:?}"
+    );
+    let stage = match result {
+        Err(ReconcileError::WorkerBindIncomplete(stage)) => stage,
+        other => panic!("expected WorkerBindIncomplete, got {other:?}"),
+    };
+    assert_eq!(
+        stage.to_string(),
+        "worker_bind_incomplete:0:timeout:planned=1",
+        "silent timeout with no late report must preserve exact counts-only stage string"
+    );
+    assert!(
+        coordinator.last_bind_failures.is_empty(),
+        "silent timeout must not fabricate per-slot bind failure causes"
+    );
+    assert!(
+        bindings.iter().all(|b| b.last_error.is_empty()),
+        "silent timeout must leave all BindingStatus::last_error empty"
+    );
+}
+
+/// #19312 — CROSS-WORKER PRESERVATION: when worker 0 misses the barrier
+/// silently (no report even after stop+join, so `shortfall.worker_id == 0` has
+/// empty `failures`) while worker 1 reports a late EBUSY on stop,
+/// `record_bind_failure_causes`'s cross-worker loop must still record worker
+/// 1's EBUSY cause in `last_bind_failures` and publish it across subsequent
+/// `refresh_bindings` polls without polluting worker 0's or worker 2's slots.
+///
+/// Fail-on-revert: delete the `for report in report_by_worker.values()` loop
+/// from `record_bind_failure_causes` and `last_bind_failures` is empty, reding
+/// this test.
+#[test]
+fn silent_timeout_on_worker0_still_preserves_late_ebusy_from_worker1_19312() {
+    let mut coordinator = Coordinator::new();
+    coordinator.force_ipsec_sa_ready = true;
+    coordinator.force_startup_barrier_timeout_ns = Some(50_000_000); // 50 ms
+    coordinator.force_worker_silent_timeout_on_stop = 1; // worker 0 -> slot 1
+    coordinator.force_worker_late_ebusy_on_stop = 1; // worker 1 -> slot 2
+    coordinator.force_worker_healthy_stub = true; // worker 2 -> slot 3
+
+    let mut bindings = wedge8388_three_worker_bindings();
+    let snap = mandatory_ok_snapshot(5);
+    let started = std::time::Instant::now();
+    let result = coordinator.reconcile(Some(&snap), &mut bindings, 64);
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "#19312: both worker 0 and worker 1 must unblock promptly on stop, took {elapsed:?}"
+    );
+    let stage = match result {
+        Err(ReconcileError::WorkerBindIncomplete(stage)) => stage,
+        other => panic!("expected WorkerBindIncomplete, got {other:?}"),
+    };
+    let ReconcileStage::WorkerBindIncomplete(ref shortfall) = stage else {
+        panic!("expected WorkerBindIncomplete stage, got {stage:?}");
+    };
+    assert_eq!(shortfall.worker_id, 0);
+    assert_eq!(shortfall.bound, None);
+    assert!(
+        shortfall.failures.is_empty(),
+        "worker 0 timed out silently and must not fabricate failures on its shortfall"
+    );
+    assert_eq!(coordinator.last_reconcile_stage, stage);
+
+    // Worker 1's slot (slot 2) must be preserved in last_bind_failures even
+    // though shortfall.worker_id is worker 0.
+    let recorded = coordinator
+        .last_bind_failures
+        .get(&2)
+        .expect("worker 1's late EBUSY cause must survive a silent timeout on worker 0");
+    assert!(
+        recorded.to_lowercase().contains("resource busy"),
+        "slot 2 recorded cause must contain 'resource busy', got {recorded:?}"
+    );
+    assert!(
+        !coordinator.last_bind_failures.contains_key(&1),
+        "silent-timeout worker 0 slot 1 must not receive a fabricated cause"
+    );
+    assert!(
+        !coordinator.last_bind_failures.contains_key(&3),
+        "healthy sibling worker 2 slot 3 must not receive a bind failure cause"
+    );
+
+    for poll in 0..=2 {
+        if poll > 0 {
+            coordinator.refresh_bindings(&mut bindings);
+        }
+        assert!(
+            bindings[0].last_error.is_empty(),
+            "poll {poll}: slot 1 must stay empty, got {:?}",
+            bindings[0].last_error
+        );
+        assert!(
+            bindings[1]
+                .last_error
+                .to_lowercase()
+                .contains("resource busy"),
+            "poll {poll}: slot 2 must keep publishing worker 1's EBUSY cause, got {:?}",
+            bindings[1].last_error
+        );
+        assert!(
+            bindings[2].last_error.is_empty(),
+            "poll {poll}: healthy slot 3 must stay empty, got {:?}",
+            bindings[2].last_error
+        );
+    }
+}
+
 /// #6242 — teardown atomicity / no double-clear. `stop_inner` drops each worker
 /// record's FOUR owners (handle + panic + exception ring + last-resolution)
 /// EXACTLY ONCE via the teardown's record publish (#7209: `clear_records`,

@@ -1,6 +1,7 @@
 use super::*;
 use crate::xsk_ffi::{self, DeviceQueue, IfInfo, RingRx, RingTx, SocketConfig};
 use std::path::Path;
+use std::time::Instant;
 
 // #9924 AUTO row: request zero-copy and NEED_WAKEUP explicitly, then fall
 // back to copy mode with NEED_WAKEUP if the driver cannot do zero-copy. A
@@ -136,8 +137,11 @@ pub(super) fn ebusy_retry_allowed(role: XskSocketRole) -> bool {
 /// outer reconcile loop retries on a FRESH UMEM (a fresh
 /// `WorkerUmemPool` per group attempt, then private fallback).
 /// Create failures themselves (no socket was created — e.g. a
-/// `-EBUSY` before any create succeeded) keep the ladder: the UMEM
-/// is untouched and the next candidate may legitimately succeed.
+/// `-EOPNOTSUPP` or `-EINVAL` when zero-copy is unsupported) keep the
+/// ladder: the UMEM is untouched and the next candidate may legitimately
+/// succeed. Create-time `-EBUSY` exits the ladder early per #19312 because
+/// queue pool occupancy (`xsk_reg_pool_at_qid`) is queue-scoped rather than
+/// ZC-vs-COPY negotiable.
 #[derive(Debug)]
 pub(super) struct PostCreateBindError {
     message: String,
@@ -160,6 +164,69 @@ pub(super) fn post_create_bind_error(message: String) -> Box<dyn std::error::Err
 /// without a bound socket.
 pub(super) fn is_post_create_bind_error(err: &(dyn std::error::Error + 'static)) -> bool {
     err.is::<PostCreateBindError>()
+}
+
+/// #19312: sleep granularity for polling the worker `stop` flag during an
+/// EBUSY bind retry wait. Short enough that `WorkerManager::stop_and_clear`
+/// unblocks in ~10 ms instead of blocking behind a multi-second retry ladder.
+const BIND_RETRY_STOP_POLL_SLICE: Duration = Duration::from_millis(10);
+
+/// #19312: per-worker cancellation and shared EBUSY retry budget threaded from
+/// `worker_loop_setup` through `BindingWorker::create` into `try_open_bind`.
+///
+/// All old workers are stopped and joined before bring-up spawns new workers,
+/// so every queue's kernel pool teardown advances concurrently from bring-up
+/// start. Sharing one `ebusy_deadline` across all sequential bindings on a
+/// worker gives transient teardown races the full ~5 s recovery window while
+/// ensuring durable EBUSY on >=2 bindings finishes well inside
+/// `WORKER_STARTUP_BARRIER_TIMEOUT_NS` (10 s).
+#[derive(Clone, Copy)]
+pub(super) struct BindRetryContext<'a> {
+    pub(super) stop: &'a AtomicBool,
+    pub(super) ebusy_deadline: Instant,
+}
+
+impl<'a> BindRetryContext<'a> {
+    pub(super) fn new(stop: &'a AtomicBool, budget: Duration) -> Self {
+        Self {
+            stop,
+            ebusy_deadline: Instant::now() + budget,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+}
+
+/// #19312: wait before the next EBUSY bind retry, bounded by both `delay` and
+/// `retry_ctx.ebusy_deadline`, while polling `retry_ctx.stop` every
+/// `BIND_RETRY_STOP_POLL_SLICE`.
+///
+/// Returns `true` when the caller should execute the next attempt, or `false`
+/// when worker stop was signalled or the per-worker EBUSY retry budget was
+/// already exhausted.
+pub(super) fn wait_for_ebusy_retry(delay: Duration, retry_ctx: BindRetryContext<'_>) -> bool {
+    if retry_ctx.is_stopped() {
+        return false;
+    }
+    let now = Instant::now();
+    if now >= retry_ctx.ebusy_deadline {
+        return false;
+    }
+    let wait_until = (now + delay).min(retry_ctx.ebusy_deadline);
+    loop {
+        if retry_ctx.is_stopped() {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= wait_until {
+            return !retry_ctx.is_stopped();
+        }
+        let remaining = wait_until.saturating_duration_since(now);
+        thread::sleep(remaining.min(BIND_RETRY_STOP_POLL_SLICE));
+    }
 }
 
 /// Total UMEM frames per binding: reserved TX + 2×ring_entries for RX fill.
@@ -266,6 +333,7 @@ pub(super) unsafe fn open_binding_worker_rings(
     driver_name: Option<&str>,
     poll_mode: crate::PollMode,
     pre_bind_fill_offsets: Option<&[u64]>,
+    retry_ctx: BindRetryContext<'_>,
 ) -> Result<
     (
         User,
@@ -290,6 +358,10 @@ pub(super) unsafe fn open_binding_worker_rings(
     let mut last_err: Option<Box<dyn std::error::Error + Send + Sync>> = None;
     for (strategy_idx, strategy) in strategies.iter().copied().enumerate() {
         for (flags_idx, flags) in bind_flag_candidates.iter().copied().enumerate() {
+            if retry_ctx.is_stopped() {
+                return Err(last_err
+                    .unwrap_or_else(|| "AF_XDP bind aborted: worker stop signalled".into()));
+            }
             match try_open_bind(
                 worker_umem,
                 info,
@@ -298,6 +370,7 @@ pub(super) unsafe fn open_binding_worker_rings(
                 socket_role,
                 poll_mode,
                 pre_bind_fill_offsets,
+                retry_ctx,
             ) {
                 Ok((user, rx, tx, bind_mode, actual_flags, device, uninserted_fill)) => {
                     return Ok((
@@ -323,6 +396,16 @@ pub(super) unsafe fn open_binding_worker_rings(
                     // cause now; the outer reconcile loop retries on
                     // a fresh UMEM.
                     if is_post_create_bind_error(err.as_ref()) {
+                        return Err(err);
+                    }
+                    // #19312: create-time EBUSY means the kernel queue/UMEM
+                    // already has a pool bound or pending teardown, which is
+                    // queue-scoped rather than ZC-vs-COPY negotiable. Trying
+                    // COPY next burns a second retry ladder (9.5 s per busy
+                    // binding) and risks silently downgrading mode if teardown
+                    // clears during COPY. Also exit immediately once worker
+                    // stop is signalled so the true bind cause surfaces.
+                    if should_exit_bind_ladder_19312(err.as_ref(), retry_ctx.stop) {
                         return Err(err);
                     }
                     last_err = Some(err);
@@ -695,6 +778,7 @@ fn fail_identity_mismatched_bind(
     post_create_bind_error(format!("bind identity mismatch: {mismatch}"))
 }
 
+#[expect(clippy::too_many_arguments, reason = "#19312: cold bind path carries stop-aware retry context alongside libxdp bind parameters")]
 fn try_open_bind(
     worker_umem: &mut WorkerUmem,
     info: &IfInfo,
@@ -703,6 +787,7 @@ fn try_open_bind(
     socket_role: XskSocketRole,
     poll_mode: crate::PollMode,
     pre_bind_fill_offsets: Option<&[u64]>,
+    retry_ctx: BindRetryContext<'_>,
 ) -> Result<
     (
         User,
@@ -844,8 +929,8 @@ fn try_open_bind(
                 if ebusy_retry_allowed(socket_role)
                     && attempt + 1 < BIND_RETRY_ATTEMPTS
                     && msg.contains("Device or resource busy")
+                    && wait_for_ebusy_retry(BIND_RETRY_DELAY, retry_ctx)
                 {
-                    thread::sleep(BIND_RETRY_DELAY);
                     continue;
                 }
                 return Err(format!(
@@ -862,6 +947,23 @@ fn try_open_bind(
         BIND_RETRY_ATTEMPTS, bind_flags,
     )
     .into())
+}
+
+/// #19312: whether a pre-create bind failure must exit the flag/strategy ladder
+/// in `open_binding_worker_rings` immediately rather than trying the remaining
+/// flag candidates (e.g. `XSK_BIND_FLAGS_COPY` after `XSK_BIND_FLAGS_ZEROCOPY`).
+///
+/// Defined after `try_open_bind` so the `#15088` source tripwire continues to
+/// anchor the first EBUSY string in `bind.rs` strictly after
+/// `ebusy_retry_allowed(socket_role)`.
+pub(super) fn should_exit_bind_ladder_19312(
+    err: &(dyn std::error::Error + 'static),
+    stop: &AtomicBool,
+) -> bool {
+    if stop.load(Ordering::Relaxed) {
+        return true;
+    }
+    err.to_string().contains("Device or resource busy")
 }
 
 fn query_bound_xsk_mode(fd: c_int) -> Option<XskBindMode> {
@@ -1531,6 +1633,116 @@ mod bind_post_create_terminal_15244_tests {
             tagged.to_string(),
             "prime fill ring after socket create: x",
             "the tagged error must carry its message verbatim"
+        );
+    }
+}
+
+#[cfg(test)]
+mod bind_ebusy_stop_aware_19312_tests {
+    use super::*;
+
+    // #19312: create-time EBUSY must exit the flag/strategy ladder immediately
+    // rather than burning a second 4.75 s ladder on XSK_BIND_FLAGS_COPY, while
+    // non-EBUSY errors (e.g. EOPNOTSUPP on a driver without zero-copy) keep
+    // falling through to COPY unless worker stop is signalled.
+    #[test]
+    fn ebusy_and_stop_exit_flag_ladder_while_non_ebusy_keeps_copy_fallback_19312() {
+        let stop = AtomicBool::new(false);
+        let ebusy: Box<dyn std::error::Error + Send + Sync> =
+            "libxdp private bind(flags=0x0004): Device or resource busy".into();
+        let eopnotsupp: Box<dyn std::error::Error + Send + Sync> =
+            "libxdp private bind(flags=0x0004): Operation not supported".into();
+
+        assert!(
+            should_exit_bind_ladder_19312(ebusy.as_ref(), &stop),
+            "#19312: create-time EBUSY must exit the flag ladder without trying COPY"
+        );
+        assert!(
+            !should_exit_bind_ladder_19312(eopnotsupp.as_ref(), &stop),
+            "control: non-EBUSY create error (e.g. EOPNOTSUPP) must still fall back to COPY"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        assert!(
+            should_exit_bind_ladder_19312(eopnotsupp.as_ref(), &stop),
+            "#19312: worker stop must abort the flag ladder immediately on any error"
+        );
+    }
+
+    // #19312: wait_for_ebusy_retry must wake up in milliseconds (not wait the
+    // full retry delay) once worker stop is signalled.
+    #[test]
+    fn wait_for_ebusy_retry_aborts_promptly_on_stop_19312() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_trigger = Arc::clone(&stop);
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            stop_trigger.store(true, Ordering::Relaxed);
+        });
+
+        let started = Instant::now();
+        let retry_ctx = BindRetryContext::new(&stop, Duration::from_secs(5));
+        let should_retry = wait_for_ebusy_retry(Duration::from_secs(5), retry_ctx);
+        let elapsed = started.elapsed();
+        trigger.join().expect("stop trigger thread");
+
+        assert!(
+            !should_retry,
+            "#19312: wait_for_ebusy_retry must return false when stop is signalled"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "#19312: stop-aware EBUSY retry wait must unblock promptly (well under 5 s delay), took {elapsed:?}"
+        );
+    }
+
+    // #19312: sequential persistently-EBUSY bindings on one worker share one
+    // per-worker EBUSY retry budget (WORKER_EBUSY_RETRY_BUDGET = 4.75 s), so
+    // >=2 busy bindings finish within ONE budget rather than multiplying
+    // N x 9.5 s past the 10 s startup readiness barrier.
+    #[test]
+    fn shared_worker_ebusy_budget_caps_sequential_bindings_19312() {
+        assert_eq!(
+            WORKER_EBUSY_RETRY_BUDGET,
+            Duration::from_millis(4750),
+            "WORKER_EBUSY_RETRY_BUDGET must equal (BIND_RETRY_ATTEMPTS - 1) * BIND_RETRY_DELAY"
+        );
+
+        let stop = AtomicBool::new(false);
+        let budget = Duration::from_millis(250);
+        let delay = Duration::from_millis(25);
+        let retry_ctx = BindRetryContext::new(&stop, budget);
+        let started = Instant::now();
+
+        let mut attempts_per_binding = Vec::new();
+        for _binding_idx in 0..3 {
+            let mut attempts = 0usize;
+            for attempt in 0..BIND_RETRY_ATTEMPTS {
+                attempts += 1;
+                if attempt + 1 < BIND_RETRY_ATTEMPTS && wait_for_ebusy_retry(delay, retry_ctx) {
+                    continue;
+                }
+                break;
+            }
+            attempts_per_binding.push(attempts);
+        }
+        let elapsed = started.elapsed();
+
+        assert!(
+            attempts_per_binding[0] > 1,
+            "first binding must still retry transiently within the budget: {attempts_per_binding:?}"
+        );
+        assert_eq!(
+            attempts_per_binding[1], 1,
+            "second sequential EBUSY binding must fail immediately once the worker budget is spent: {attempts_per_binding:?}"
+        );
+        assert_eq!(
+            attempts_per_binding[2], 1,
+            "third sequential EBUSY binding must fail immediately once the worker budget is spent: {attempts_per_binding:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "3 sequential EBUSY bindings must stay bounded near 1x budget ({budget:?}), took {elapsed:?}"
         );
     }
 }

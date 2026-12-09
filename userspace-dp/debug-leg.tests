@@ -141,6 +141,7 @@ xpf-userspace-dp	afxdp::coordinator::tests::delete_synced_tunnel_variants_strict
 xpf-userspace-dp	afxdp::coordinator::tests::every_wg_control_loop_capture_is_in_spawn_inputs_17089
 xpf-userspace-dp	afxdp::coordinator::tests::fabric_refresh_after_full_apply_ships_no_rebinds_15188
 xpf-userspace-dp	afxdp::coordinator::tests::ipsec_sa_not_ready_unwinds_plan_and_same_plan_retries_14130
+xpf-userspace-dp	afxdp::coordinator::tests::late_ebusy_report_after_barrier_timeout_is_captured_and_unblocks_stop_19312
 xpf-userspace-dp	afxdp::coordinator::tests::late_replay_over_cap_records_import_repair_debt_15105
 xpf-userspace-dp	afxdp::coordinator::tests::later_full_apply_still_ships_fresh_rebinds_15188
 xpf-userspace-dp	afxdp::coordinator::tests::neighbor_push_after_full_apply_ships_no_rebinds_15188
@@ -155,6 +156,8 @@ xpf-userspace-dp	afxdp::coordinator::tests::reconcile_partial_spawn_failure_stop
 xpf-userspace-dp	afxdp::coordinator::tests::refresh_fabric_links_revocation_clears_link_authenticated_16023
 xpf-userspace-dp	afxdp::coordinator::tests::refresh_runtime_snapshot_revocation_clears_link_authenticated_16023
 xpf-userspace-dp	afxdp::coordinator::tests::scheduled_reintroduction_through_refresh_is_not_expired_15093
+xpf-userspace-dp	afxdp::coordinator::tests::silent_barrier_timeout_records_no_fabricated_cause_19312
+xpf-userspace-dp	afxdp::coordinator::tests::silent_timeout_on_worker0_still_preserves_late_ebusy_from_worker1_19312
 xpf-userspace-dp	afxdp::coordinator::tests::snapshot_duplicate_if_id_claimants_deny_through_adjudication_10540
 xpf-userspace-dp	afxdp::coordinator::tests::snapshot_empty_rows_refresh_path_withdraws_generation_deny_10540
 xpf-userspace-dp	afxdp::coordinator::tests::snapshot_empty_rows_withdraw_published_generation_deny_through_load_10540

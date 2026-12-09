@@ -87,6 +87,10 @@ pub(super) fn worker_loop_setup(
     rg_epochs: &Arc<[AtomicU32; MAX_RG_EPOCHS]>,
     // #18640: this worker's (rank, width) in the bring-up's worker set.
     session_limit_shard: (u32, u32),
+    // #19312: worker stop signal so sequential binds and EBUSY retry sleeps
+    // abort promptly when `WorkerManager::stop_and_clear` tears down a
+    // bring-up instead of stalling `join.join()` behind multi-second sleeps.
+    stop: &AtomicBool,
 ) -> WorkerLoopSetup {
     pin_current_thread(worker_id);
     // #1620: per-worker cold-path TSC calibration. Runs ONCE at
@@ -102,7 +106,9 @@ pub(super) fn worker_loop_setup(
     // redundant /proc/cpuinfo + /sys probes inside the calibrators.
     let cp_clock_source = crate::afxdp::cold_path_hist::probe_clock_source();
     let (cp_ns_per_tsc_q32, cp_wrapper_baseline) =
-        if cp_clock_source == crate::afxdp::cold_path_hist::ClockSource::Tsc {
+        if !stop.load(Ordering::Relaxed)
+            && cp_clock_source == crate::afxdp::cold_path_hist::ClockSource::Tsc
+        {
             let q32 = crate::afxdp::cold_path_hist::calibrate_ns_per_tsc_q32();
             let baseline = crate::afxdp::cold_path_hist::calibrate_wrapper_baseline_ns(q32);
             (q32, baseline)
@@ -184,7 +190,16 @@ pub(super) fn worker_loop_setup(
     let mut binding_failures: Vec<BindingSetupFailure> = Vec::new();
     let mut recovered_fallbacks: Vec<BindingRecoveredFallback> = Vec::new();
     let (private_plans, shared_groups) = partition_binding_plans(binding_plans);
+    // #19312: share one stop-aware EBUSY retry budget across every sequential
+    // binding this worker creates (private plans, shared-UMEM groups, and
+    // shared->private fallbacks) so durable EBUSY across >=2 bindings finishes
+    // well inside the 10 s startup readiness barrier and unblocks promptly on
+    // `stop`.
+    let retry_ctx = BindRetryContext::new(stop, WORKER_EBUSY_RETRY_BUDGET);
     for plan in private_plans {
+        if retry_ctx.is_stopped() {
+            break;
+        }
         let live = plan.live.clone();
         // #6245: capture the slot BEFORE `plan` is moved into the bind call so
         // a failure can be reported explicitly (was lost with the moved plan).
@@ -192,7 +207,7 @@ pub(super) fn worker_loop_setup(
         // #7497: the NIC coordinate, captured at the same moment and for the
         // same reason — `plan` is moved into the bind call below.
         let coord = BindingCoordinate::of(&plan.status);
-        match create_private_binding_from_plan(plan) {
+        match create_private_binding_from_plan(plan, retry_ctx) {
             Ok(binding) => bindings.push(binding),
             Err(err) => {
                 // #5143: an in-thread XSK/UMEM bind failure. Continuing past it
@@ -217,10 +232,14 @@ pub(super) fn worker_loop_setup(
         }
     }
     for (group_key, plans) in shared_groups {
-        match create_shared_binding_group(&group_key, plans) {
+        if retry_ctx.is_stopped() {
+            break;
+        }
+        match create_shared_binding_group(&group_key, plans, retry_ctx) {
             Ok(mut group_bindings) => bindings.append(&mut group_bindings),
             Err(err) => fallback_shared_group_to_private(
                 err,
+                retry_ctx,
                 &mut bindings,
                 &mut binding_failures,
                 &mut recovered_fallbacks,
@@ -380,6 +399,14 @@ mod worker_setup_harness {
         binding_plans: Vec<BindingPlan>,
         session_limit_shard: (u32, u32),
     ) -> SetupObservation {
+        drive_worker_setup_with_shard_and_stop(binding_plans, session_limit_shard, false)
+    }
+
+    pub(super) fn drive_worker_setup_with_shard_and_stop(
+        binding_plans: Vec<BindingPlan>,
+        session_limit_shard: (u32, u32),
+        stop_signalled: bool,
+    ) -> SetupObservation {
         // DO NOT "simplify" this to an inline call. `worker_loop_setup` opens
         // with `pin_current_thread(worker_id)`, so calling it on the cargo test
         // thread PINS that thread — and the pin outlives this cell and follows
@@ -403,6 +430,7 @@ mod worker_setup_harness {
             let cold_path_atomics = crate::afxdp::cold_path_hist::WorkerColdPathAtomics::new();
             let rg_epochs: Arc<[AtomicU32; MAX_RG_EPOCHS]> =
                 Arc::new(std::array::from_fn(|_| AtomicU32::new(0)));
+            let stop = AtomicBool::new(stop_signalled);
             rg_epochs[0].store(RG0_EPOCH_18550, Ordering::Relaxed);
             rg_epochs[1].store(RG1_EPOCH_18550, Ordering::Relaxed);
             let setup = worker_loop_setup(
@@ -423,6 +451,7 @@ mod worker_setup_harness {
                 &cold_path_atomics,
                 &rg_epochs,
                 session_limit_shard,
+                &stop,
             );
             let returned_at_ns = crate::afxdp::monotonic_nanos();
             SetupObservation {
@@ -533,6 +562,123 @@ mod worker_setup_harness {
         assert!(
             setup.returned_at_ns >= setup.elapsed_ns,
             "monotonic clock sanity"
+        );
+    }
+
+    /// #19312: once worker `stop` is signalled, `worker_loop_setup` must break
+    /// out of its sequential binding loops immediately rather than continuing
+    /// to allocate UMEMs and enter new bind ladders while `stop_and_clear` is
+    /// waiting on `join.join()`.
+    #[test]
+    fn worker_setup_skips_binds_when_stop_already_set_19312() {
+        let setup = drive_worker_setup_with_shard_and_stop(
+            vec![unbindable_plan(), unbindable_plan()],
+            (0, 1),
+            true,
+        );
+        assert_eq!(
+            setup.bindings, 0,
+            "a stopped worker setup must not create bindings"
+        );
+        assert_eq!(
+            setup.binding_failures, 0,
+            "a worker stopped before binding must break before attempting plans"
+        );
+    }
+
+    /// #19312: if worker stop fires after a shared-UMEM group fails with EBUSY
+    /// (before private fallback runs), `fallback_shared_group_to_private` must
+    /// skip private UMEM allocation/binds AND preserve the shared group's EBUSY
+    /// reason in `binding_failures` rather than dropping it or reporting
+    /// `recovered_fallbacks`.
+    #[test]
+    fn shared_group_fallback_preserves_ebusy_and_skips_binds_on_stop_19312() {
+        let stop = AtomicBool::new(true);
+        let retry_ctx = BindRetryContext::new(&stop, WORKER_EBUSY_RETRY_BUDGET);
+        let mut plan1 = unbindable_plan();
+        plan1.status.slot = 1;
+        let mut plan2 = unbindable_plan();
+        plan2.status.slot = 2;
+        let err = SharedGroupBindError::new(
+            "mlx5:0000:01:00.0",
+            vec![plan1, plan2],
+            "libxdp shared-owner bind(flags=0x0004): Device or resource busy".to_string(),
+        );
+        let mut bindings = Vec::new();
+        let mut binding_failures = Vec::new();
+        let mut recovered_fallbacks = Vec::new();
+
+        fallback_shared_group_to_private(
+            err,
+            retry_ctx,
+            &mut bindings,
+            &mut binding_failures,
+            &mut recovered_fallbacks,
+        );
+
+        assert!(bindings.is_empty(), "stopped fallback must bind nothing");
+        assert!(
+            recovered_fallbacks.is_empty(),
+            "stopped fallback must not be marked recovered"
+        );
+        assert_eq!(
+            binding_failures.len(),
+            2,
+            "stopped fallback must preserve the shared-group failure cause across every remaining member without attempting binds"
+        );
+        for (idx, expected_slot) in [1u32, 2].into_iter().enumerate() {
+            assert_eq!(binding_failures[idx].slot, expected_slot);
+            assert_eq!(
+                binding_failures[idx].phase,
+                BindingSetupPhase::SharedFallback
+            );
+            assert!(
+                binding_failures[idx]
+                    .reason
+                    .contains("Device or resource busy"),
+                "fallback failure on slot {expected_slot} must preserve EBUSY cause, got {:?}",
+                binding_failures[idx].reason
+            );
+        }
+    }
+
+    /// #19312: if private fallback fails with a non-EBUSY error (e.g. UMEM
+    /// allocation, ifindex lookup, or mid-fallback worker stop) after a
+    /// shared-UMEM group failed with EBUSY, the recorded failure must still
+    /// retain the shared group's EBUSY `reason`.
+    #[test]
+    fn shared_group_fallback_preserves_shared_ebusy_when_private_fails_non_ebusy_19312() {
+        let stop = AtomicBool::new(false);
+        let retry_ctx = BindRetryContext::new(&stop, WORKER_EBUSY_RETRY_BUDGET);
+        let mut plan = unbindable_plan();
+        plan.status.slot = 7;
+        let err = SharedGroupBindError::new(
+            "mlx5:0000:01:00.0",
+            vec![plan],
+            "libxdp shared-owner bind(flags=0x0004): Device or resource busy".to_string(),
+        );
+        let mut bindings = Vec::new();
+        let mut binding_failures = Vec::new();
+        let mut recovered_fallbacks = Vec::new();
+
+        fallback_shared_group_to_private(
+            err,
+            retry_ctx,
+            &mut bindings,
+            &mut binding_failures,
+            &mut recovered_fallbacks,
+        );
+
+        assert!(bindings.is_empty());
+        assert!(recovered_fallbacks.is_empty());
+        assert_eq!(binding_failures.len(), 1);
+        assert_eq!(binding_failures[0].slot, 7);
+        assert!(
+            binding_failures[0]
+                .reason
+                .contains("Device or resource busy"),
+            "non-EBUSY private fallback failure must retain shared UMEM EBUSY cause, got {:?}",
+            binding_failures[0].reason
         );
     }
 }

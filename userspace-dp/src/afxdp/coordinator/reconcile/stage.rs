@@ -62,12 +62,14 @@ pub(crate) struct WorkerBindShortfall {
     /// deadline (treated as failed / timed out).
     pub(crate) bound: Option<usize>,
     pub(crate) planned: usize,
-    /// #6245: the EXPLICIT per-slot binding-setup failures (slot + phase +
-    /// owned error) that produced this shortfall, carried through from the
-    /// worker's `WorkerStartupReport`. Empty for the timeout/no-report case
-    /// (`bound: None`) — there is no reported cause to attribute — and
-    /// rendered only for the `Some` (partial-bind) case by [`Display`], where
-    /// an empty list surfaces as `failures=[no-explicit-failure]`.
+    /// #6245 / #19312: the EXPLICIT per-slot binding-setup failures (slot +
+    /// phase + owned error) that produced this shortfall, carried through from
+    /// the worker's `WorkerStartupReport` (including late post-stop reports
+    /// drained after `stop_preserving_forwarding` joins the workers). Rendered
+    /// for the `Some` (partial-bind) case as `:failures=[...]` (with an empty
+    /// list surfacing as `failures=[no-explicit-failure]`), and for the `None`
+    /// (timeout) case only when non-empty (keeping silent timeouts byte-identical
+    /// to the pre-#6245 counts-only string).
     pub(crate) failures: Vec<BindingSetupFailure>,
 }
 
@@ -185,14 +187,27 @@ impl std::fmt::Display for ReconcileStage {
                     shortfall.planned,
                     render_binding_setup_failures(&shortfall.failures)
                 ),
-                // The timeout / no-report case has no reported cause to
-                // attribute, so it keeps the pre-#6245 counts-only string
-                // (byte-identical).
-                None => write!(
-                    f,
-                    "worker_bind_incomplete:{}:timeout:planned={}",
-                    shortfall.worker_id, shortfall.planned
-                ),
+                // The silent timeout / no-report case keeps the pre-#6245
+                // counts-only string byte-identical. #19312: if a late
+                // post-stop report attached explicit failures (e.g. EBUSY),
+                // append them so the operator diagnostic still names the cause.
+                None => {
+                    if shortfall.failures.is_empty() {
+                        write!(
+                            f,
+                            "worker_bind_incomplete:{}:timeout:planned={}",
+                            shortfall.worker_id, shortfall.planned
+                        )
+                    } else {
+                        write!(
+                            f,
+                            "worker_bind_incomplete:{}:timeout:planned={}:{}",
+                            shortfall.worker_id,
+                            shortfall.planned,
+                            render_binding_setup_failures(&shortfall.failures)
+                        )
+                    }
+                }
             },
             ReconcileStage::Spawned {
                 handles,

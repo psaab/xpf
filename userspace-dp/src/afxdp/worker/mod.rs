@@ -482,6 +482,7 @@ impl BindingWorker {
         frame_pool: &mut VecDeque<u64>,
         shared_umem: bool,
         register_xsk_now: bool,
+        retry_ctx: BindRetryContext<'_>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let driver_name = interface_driver_name(&binding.interface);
         let total_frames =
@@ -536,6 +537,7 @@ impl BindingWorker {
                 driver_name.as_deref(),
                 poll_mode,
                 Some(&initial_fill_frames),
+                retry_ctx,
             )
         }
         .map_err(|err| format!("configure AF_XDP rings: {err}"))?;
@@ -1156,7 +1158,11 @@ fn prepare_shared_binding_plan_for_create(
 
 fn create_private_binding_from_plan(
     plan: BindingPlan,
+    retry_ctx: BindRetryContext<'_>,
 ) -> Result<BindingWorker, Box<dyn std::error::Error + Send + Sync>> {
+    if retry_ctx.is_stopped() {
+        return Err("private bind skipped: worker stop signalled".into());
+    }
     publish_plan_shared_umem_status(&plan.live, &plan.status);
     let driver_name = interface_driver_name(&plan.status.interface);
     let total_frames =
@@ -1181,6 +1187,7 @@ fn create_private_binding_from_plan(
             &mut free_frames,
             false,
             true,
+            retry_ctx,
         ),
         Err(err) => Err(err.to_string().into()),
     }
@@ -1227,7 +1234,15 @@ impl std::error::Error for SharedGroupBindError {}
 fn create_shared_binding_group(
     group_key: &str,
     mut plans: Vec<BindingPlan>,
+    retry_ctx: BindRetryContext<'_>,
 ) -> Result<Vec<BindingWorker>, SharedGroupBindError> {
+    if retry_ctx.is_stopped() {
+        return Err(SharedGroupBindError::new(
+            group_key,
+            plans,
+            "worker stop signalled before shared UMEM bind".to_string(),
+        ));
+    }
     plans.sort_by_key(|plan| (plan.status.queue_id, plan.status.ifindex, plan.status.slot));
     let group_lives = plans
         .iter()
@@ -1248,6 +1263,15 @@ fn create_shared_binding_group(
 
     let mut created: Vec<(BindingWorker, c_int)> = Vec::with_capacity(plans.len());
     for plan in plans.iter().cloned() {
+        if retry_ctx.is_stopped() {
+            let msg = format!("shared UMEM group {group_key} aborted: worker stop signalled");
+            for live in &group_lives {
+                live.clear_socket_state();
+                live.set_last_heartbeat_at(0);
+                live.set_error(msg.clone());
+            }
+            return Err(SharedGroupBindError::new(group_key, plans, msg));
+        }
         let socket_role = if created.is_empty() {
             XskSocketRole::SharedOwner
         } else {
@@ -1270,6 +1294,7 @@ fn create_shared_binding_group(
             &mut free_frames,
             true,
             false,
+            retry_ctx,
         ) {
             Ok(binding) => created.push((binding, plan.xsk_map_fd)),
             Err(err) => {
@@ -1324,6 +1349,7 @@ fn create_shared_binding_group(
 // fails is a terminal `BindingSetupFailure { phase: SharedFallback }`.
 fn fallback_shared_group_to_private(
     err: SharedGroupBindError,
+    retry_ctx: BindRetryContext<'_>,
     bindings: &mut Vec<BindingWorker>,
     binding_failures: &mut Vec<BindingSetupFailure>,
     recovered_fallbacks: &mut Vec<BindingRecoveredFallback>,
@@ -1340,18 +1366,57 @@ fn fallback_shared_group_to_private(
     // group is a `BindingRecoveredFallback` (a partially-recovered group has its
     // failed slots recorded as terminal failures below, so it is not "recovered").
     let mut all_slots_recovered = true;
-    for mut plan in plans {
+    let mut plans_iter = plans.into_iter();
+    while let Some(mut plan) = plans_iter.next() {
         let live = plan.live.clone();
-        let _slot = plan.status.slot;
         // #7497: captured before `plan` is moved into the bind call, like slot.
         let coord = BindingCoordinate::of(&plan.status);
+        if retry_ctx.is_stopped() {
+            // #19312: worker stop was signalled before this fallback member
+            // ran. Do not allocate a fresh UMEM or start another bind, and
+            // attribute the shared-group failure cause across this and every
+            // remaining unattempted member so per-slot diagnostics stay
+            // truthful and never lose an EBUSY cause.
+            let msg = format!(
+                "private fallback skipped on worker stop after shared UMEM failure: {reason}"
+            );
+            live.set_error(msg.clone());
+            binding_failures.push(BindingSetupFailure::at(
+                &coord,
+                BindingSetupPhase::SharedFallback,
+                msg.clone(),
+            ));
+            for rem in plans_iter {
+                let rem_coord = BindingCoordinate::of(&rem.status);
+                rem.live.set_error(msg.clone());
+                binding_failures.push(BindingSetupFailure::at(
+                    &rem_coord,
+                    BindingSetupPhase::SharedFallback,
+                    msg.clone(),
+                ));
+            }
+            all_slots_recovered = false;
+            break;
+        }
         let mode = plan.shared_umem.mode;
         plan.shared_umem = SharedUmemBindingPlan::disabled(mode, fallback_reason.clone());
         publish_shared_umem_plan_to_binding_status(&mut plan.status, &plan.shared_umem);
-        match create_private_binding_from_plan(plan) {
+        match create_private_binding_from_plan(plan, retry_ctx) {
             Ok(binding) => bindings.push(binding),
             Err(err) => {
-                let msg = format!("private fallback after shared UMEM failure failed: {err}");
+                // #19312: if stop fired mid-fallback (e.g. during UMEM alloc or
+                // before the first bind syscall) or private creation failed
+                // without repeating EBUSY, keep the shared-group `reason` so
+                // Go `hasBusyBindingsWedgeLocked` never loses the EBUSY cause.
+                let err_str = err.to_string();
+                let msg = if retry_ctx.is_stopped() || !err_str.contains("Device or resource busy")
+                {
+                    format!(
+                        "private fallback after shared UMEM failure failed: {err_str}; shared UMEM error: {reason}"
+                    )
+                } else {
+                    format!("private fallback after shared UMEM failure failed: {err_str}")
+                };
                 eprintln!("xpf-userspace-dp: {msg}");
                 live.set_error(msg.clone());
                 binding_failures.push(BindingSetupFailure::at(
@@ -1360,6 +1425,21 @@ fn fallback_shared_group_to_private(
                     msg,
                 ));
                 all_slots_recovered = false;
+                if retry_ctx.is_stopped() {
+                    let skip_msg = format!(
+                        "private fallback skipped on worker stop after shared UMEM failure: {reason}"
+                    );
+                    for rem in plans_iter {
+                        let rem_coord = BindingCoordinate::of(&rem.status);
+                        rem.live.set_error(skip_msg.clone());
+                        binding_failures.push(BindingSetupFailure::at(
+                            &rem_coord,
+                            BindingSetupPhase::SharedFallback,
+                            skip_msg.clone(),
+                        ));
+                    }
+                    break;
+                }
             }
         }
     }

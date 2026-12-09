@@ -55,6 +55,15 @@ var controlVerbDeadlineFloors9344 = map[string]time.Duration{
 	// fib_dump over the page budget (half the cap), plus one round trip.
 	"export_idle_leases":              leaseExportWorstCaseWork16589 + controlBaseDeadline,
 	"export_persistent_lease_display": leaseExportWorstCaseWork16589 + controlBaseDeadline,
+	// #19312: rebind sends a ~20-byte request body, so without a work floor it
+	// landed on controlBaseDeadline (3 s) while the helper runs tear_down
+	// (up to 500 ms ZC quiesce) + bring_up_workers (up to
+	// WORKER_STARTUP_BARRIER_TIMEOUT_NS = 10 s, including the ~4.75 s
+	// per-worker EBUSY retry budget and stop-aware join). Budget the helper's
+	// startup barrier plus one ordinary round trip (3 s) as margin, matching
+	// the export_owner_rg_sessions pattern without raising the #7675 reachable
+	// bound (67 s) or slowing unrelated verbs.
+	"rebind": workerStartupBarrierTimeout19312 + controlBaseDeadline,
 }
 
 const (
@@ -77,6 +86,12 @@ const (
 // A number restated in two languages with a comment saying "keep these in sync"
 // is a number that will drift.
 const ownerRGExportAckWait = 15 * time.Second
+
+// workerStartupBarrierTimeout19312 mirrors WORKER_STARTUP_BARRIER_TIMEOUT_NS in
+// userspace-dp/src/afxdp/coordinator/reconcile/bringup.rs.
+// TestRebindWorkDeadlineMatchesHelperBarrier19312 reads the Rust constant
+// directly to keep the rebind work-deadline floor in lockstep.
+const workerStartupBarrierTimeout19312 = 10 * time.Second
 const (
 	// Two helper-side JSON traversals (per-route sizing and full-response
 	// cap counting), response encoding/write, and Go response

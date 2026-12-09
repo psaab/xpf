@@ -53,6 +53,20 @@ pub(super) fn test_sa_ready_override(_coord: &mut Coordinator) -> Option<bool> {
     None
 }
 
+/// #19312: startup-readiness barrier timeout override for test builds so
+/// barrier-timeout cells run in milliseconds rather than waiting 10 s.
+#[cfg(test)]
+pub(super) fn test_startup_barrier_timeout_ns(coord: &Coordinator) -> Option<u64> {
+    coord.force_startup_barrier_timeout_ns
+}
+
+/// #19312: release no-op — see the `cfg(test)` twin above.
+#[cfg(not(test))]
+#[inline]
+pub(super) fn test_startup_barrier_timeout_ns(_coord: &Coordinator) -> Option<u64> {
+    None
+}
+
 /// #17111: whether the spawn seam pre-empted the production spawn.
 /// `FallThrough` hands the untouched worker body back so `bringup.rs`
 /// runs its single `spawn_supervised_worker` call with it.
@@ -157,7 +171,72 @@ where
     // slot, then heartbeats until stopped — exercising the readiness
     // barrier's fail-close + stop/join end to end. Checked BEFORE the
     // spawn-fail seam so the two are mutually exclusive per worker.
-    if coord.force_worker_bind_incomplete > 0 {
+    if coord.force_worker_silent_timeout_on_stop > 0 {
+        // #19312 negative-control test seam: miss the barrier deadline and exit
+        // on stop WITHOUT sending any startup report (simulating a worker that
+        // panicked or hung silently in setup). Evaluated before
+        // `force_worker_late_ebusy_on_stop` so multi-worker tests can place a
+        // silent timeout on worker 0 and a late EBUSY report on worker 1.
+        coord.force_worker_silent_timeout_on_stop -= 1;
+        drop(body);
+        let startup_gate_for_stub = Arc::clone(ctx.startup_gate);
+        let stub_stop = ctx.stop.clone();
+        TestSpawnOutcome::Override(spawn_supervised_worker(
+            worker_id,
+            runtime_atomics,
+            panic_slot,
+            move || {
+                startup_gate_for_stub.wait();
+                let retry_ctx = BindRetryContext::new(&stub_stop, Duration::from_secs(60));
+                let _ = wait_for_ebusy_retry(Duration::from_secs(60), retry_ctx);
+            },
+        ))
+    } else if coord.force_worker_late_ebusy_on_stop > 0 {
+        // #19312 test seam: block inside the real stop-aware EBUSY retry wait
+        // past the readiness barrier deadline, then send a WorkerStartupReport
+        // carrying explicit EBUSY failures for every planned slot before the
+        // thread exits and join() returns.
+        coord.force_worker_late_ebusy_on_stop -= 1;
+        drop(body);
+        let stub_failures: Vec<BindingSetupFailure> = planned_slots
+            .iter()
+            .copied()
+            .map(|slot| BindingSetupFailure {
+                slot,
+                interface: "ge-0-0-1".to_string(),
+                queue_id: slot,
+                phase: BindingSetupPhase::Private,
+                reason: "libxdp private bind(flags=0x0004): Device or resource \
+busy — late report on stop (test seam #19312)"
+                    .to_string(),
+            })
+            .collect();
+        let startup_gate_for_stub = Arc::clone(ctx.startup_gate);
+        let stub_stop = ctx.stop.clone();
+        let stub_tx = ctx.startup_report_tx.clone();
+        let stub_worker_id = worker_id;
+        TestSpawnOutcome::Override(spawn_supervised_worker(
+            worker_id,
+            runtime_atomics,
+            panic_slot,
+            move || {
+                startup_gate_for_stub.wait();
+                // Sleep in the REAL stop-aware EBUSY retry helper with a long
+                // delay (60 s) so the readiness barrier times out first; once
+                // `stop_preserving_forwarding` sets `stop=true`, this must
+                // unblock within ~10 ms and emit the late EBUSY report before
+                // exiting.
+                let retry_ctx = BindRetryContext::new(&stub_stop, Duration::from_secs(60));
+                let _ = wait_for_ebusy_retry(Duration::from_secs(60), retry_ctx);
+                let _ = stub_tx.send(WorkerStartupReport {
+                    worker_id: stub_worker_id,
+                    bound_slots: Vec::new(),
+                    binding_failures: stub_failures,
+                    recovered_fallbacks: Vec::new(),
+                });
+            },
+        ))
+    } else if coord.force_worker_bind_incomplete > 0 {
         coord.force_worker_bind_incomplete -= 1;
         drop(body);
         // Report every planned slot EXCEPT one (`skip(1)`), so with a

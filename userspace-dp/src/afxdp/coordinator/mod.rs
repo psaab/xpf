@@ -584,6 +584,25 @@ pub struct Coordinator {
     /// Always 0 in release builds; per-instance so parallel tests never race.
     #[cfg(test)]
     pub(crate) force_worker_bind_incomplete: u32,
+    /// #19312 test seam: override `WORKER_STARTUP_BARRIER_TIMEOUT_NS` on this
+    /// coordinator so barrier-timeout tests run in milliseconds rather than
+    /// sleeping 10 real seconds. Always absent in release builds.
+    #[cfg(test)]
+    pub(crate) force_startup_barrier_timeout_ns: Option<u64>,
+    /// #19312 test seam: force the FIRST `force_worker_late_ebusy_on_stop`
+    /// spawned workers to block inside the real stop-aware EBUSY retry wait
+    /// (`wait_for_ebusy_retry`) past the readiness barrier deadline, then
+    /// report an explicit EBUSY `WorkerStartupReport` before exiting once
+    /// `stop` is signalled. Exercises both stop-aware unblocking and post-join
+    /// `startup_report_rx` draining end to end.
+    #[cfg(test)]
+    pub(crate) force_worker_late_ebusy_on_stop: u32,
+    /// #19312 test seam (negative control): force the FIRST
+    /// `force_worker_silent_timeout_on_stop` spawned workers to wait until
+    /// `stop` and exit WITHOUT sending any `WorkerStartupReport`, pinning that
+    /// a truly silent timeout still fabricates no `last_bind_failures` cause.
+    #[cfg(test)]
+    pub(crate) force_worker_silent_timeout_on_stop: u32,
     /// #6242 test seam: number of worker spawns to let SUCCEED before the
     /// `force_worker_spawn_fail` failure fires. `force_worker_spawn_fail` alone
     /// always fails the FIRST planned worker, so it cannot characterise
@@ -797,6 +816,12 @@ impl Coordinator {
             force_worker_spawn_fail: 0,
             #[cfg(test)]
             force_worker_bind_incomplete: 0,
+            #[cfg(test)]
+            force_startup_barrier_timeout_ns: None,
+            #[cfg(test)]
+            force_worker_late_ebusy_on_stop: 0,
+            #[cfg(test)]
+            force_worker_silent_timeout_on_stop: 0,
             #[cfg(test)]
             force_worker_spawn_fail_skip: 0,
             #[cfg(test)]

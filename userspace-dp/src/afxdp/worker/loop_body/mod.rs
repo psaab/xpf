@@ -419,6 +419,7 @@ pub(crate) fn worker_loop(
         &cold_path_atomics,
         &rg_epochs,
         session_limit_shard,
+        &stop,
     );
     // #18562: every worker of this node publishes its #7770 punt seeds to the
     // node's ONE directory, which the embedded-ICMP matcher reads when an

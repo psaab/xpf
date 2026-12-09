@@ -50,6 +50,10 @@ use super::super::{Coordinator, WorkerHandle, WorkerRuntimeRecord};
 /// so the barrier fails fast without approaching this deadline; only a worker
 /// that dies/hangs inside setup consumes the full budget.
 const WORKER_STARTUP_BARRIER_TIMEOUT_NS: u64 = 10_000_000_000;
+const _: () = assert!(
+    WORKER_EBUSY_RETRY_BUDGET.as_nanos() as u64 <= WORKER_STARTUP_BARRIER_TIMEOUT_NS / 2,
+    "per-worker EBUSY retry budget must fit well inside WORKER_STARTUP_BARRIER_TIMEOUT_NS (#19312)"
+);
 
 /// #5143: the two DISTINCT post-teardown worker-bringup failures, both raised
 /// AFTER `tear_down` has stopped the old workers (so the data plane HAS moved
@@ -269,15 +273,17 @@ pub(super) fn bring_up_workers(
             // actually bound, then require bound == planned. A worker that bound
             // a PARTIAL/EMPTY set (the #5143 silent forwarding outage) or never
             // reported in time fails the reconcile CLOSED.
-            if let Some(stage) = await_readiness(
+            let barrier_timeout_ns = super::test_seams::test_startup_barrier_timeout_ns(coord)
+                .unwrap_or(WORKER_STARTUP_BARRIER_TIMEOUT_NS);
+            if let Some(ReadinessShortfall {
+                mut stage,
+                mut report_by_worker,
+            }) = await_readiness(
                 &startup_report_rx,
                 &spawned_worker_ids,
                 &planned_slots_by_worker,
+                barrier_timeout_ns,
             ) {
-                eprintln!(
-                    "xpf-userspace-dp: worker bring-up FAILED ({stage}); a spawned worker did not \
-                     bind its full planned queue set after teardown — failing reconcile closed"
-                );
                 // #4952 differential ARM 2 (stays in the shell): stop + JOIN the
                 // newly-started workers (the teardown path) so no live-but-unbound
                 // worker keeps heartbeating past this fail-closed reconcile, and
@@ -288,14 +294,28 @@ pub(super) fn bring_up_workers(
                 // typed bind-incomplete identity is recorded once, after the
                 // teardown, and survives.
                 coord.stop_preserving_forwarding();
-                record_bind_failure_causes(coord, &stage);
+                // #19312: workers are stop-aware during EBUSY retry sleeps and
+                // emit their `WorkerStartupReport` before exiting. Drain any
+                // late reports queued before `join.join()` returned and merge
+                // them BEFORE logging/recording causes so a barrier timeout
+                // never loses an EBUSY `last_error` and silences `#8558`
+                // auto-rebind / `#9043` GAVE-UP recovery.
+                drain_late_startup_reports(&startup_report_rx, &mut report_by_worker);
+                attach_late_failures_to_stage(&mut stage, &report_by_worker);
+                eprintln!(
+                    "xpf-userspace-dp: worker bring-up FAILED ({stage}); a spawned worker did not \
+                     bind its full planned queue set after teardown — failing reconcile closed"
+                );
+                record_bind_failure_causes(coord, &stage, &report_by_worker);
                 // #8558: `stop_inner` above emptied `workers.live`, which is
                 // what makes `refresh_bindings` route every slot through
                 // `zero_unbound_slot` and erase the per-slot `last_error` the
                 // bind actually produced. Re-record the causes on the
                 // coordinator, AFTER the teardown that clears the map, so the
                 // status the Go manager polls carries them for as long as the
-                // fault lasts. Ordering is the whole fix: recorded before
+                // fault lasts. Ordering is the whole fix: recorded after
+                // `stop_preserving_forwarding()` clears `last_bind_failures`
+                // and before `reconcile`'s closing `refresh_bindings` runs.
                 coord.last_reconcile_stage = stage.clone();
                 return Err(WorkerBringUpError::BindIncomplete(stage));
             }
@@ -1298,42 +1318,68 @@ fn start_post_readiness_neighbor_services(coord: &mut Coordinator) {
     coord.spawn_wg_control_threads();
 }
 
-/// #5143: the STARTUP READINESS BARRIER. Wait for every SPAWNED worker to
-/// report the slot set its in-thread XSK/UMEM binds actually brought up, under
-/// a bounded deadline ([`WORKER_STARTUP_BARRIER_TIMEOUT_NS`]), then check
-/// `bound == planned` for each. Returns `None` when every worker bound its full
-/// planned set (the reconcile may proceed), or `Some(stage)` — the typed
-/// [`ReconcileStage::WorkerBindIncomplete`] identity — on the FIRST worker that
-/// bound a partial/empty set OR never reported in time (fail closed).
-///
-/// #6240: the shell owns the two-armed rollback DECISION — this barrier only
-/// COMPUTES the verdict (it never calls `stop_inner`); the shell calls
-/// `stop_inner(false)` on `Some(stage)`.
-///
-/// The barrier does NOT block forever: it stops waiting at the deadline and
-/// treats any worker with no report as failed. A worker that finished setup
-/// with a partial binding set reports IMMEDIATELY (the common failure), so this
-/// returns fast without approaching the deadline; only a worker that
-/// hangs/dies inside setup consumes the full budget. Reads a moved-value report
-/// off the channel — no shared mutable state, so the channel's send→recv
-/// establishes the happens-before for the reported set.
-/// #8558: re-record the TERMINAL per-slot bind-failure causes a fail-closed
-/// bring-up produced, so `Coordinator::refresh_bindings` can re-publish them
-/// into `BindingStatus::last_error` on every subsequent status refresh.
+/// #19312: outcome returned by [`await_readiness`] when bring-up fails the
+/// startup barrier, carrying both the failing worker's typed stage and all
+/// `WorkerStartupReport`s received before the deadline so `bring_up_workers`
+/// can merge late post-stop reports before recording `last_bind_failures`.
+struct ReadinessShortfall {
+    stage: ReconcileStage,
+    report_by_worker: BTreeMap<u32, WorkerStartupReport>,
+}
+
+/// #19312: drain any `WorkerStartupReport`s emitted by workers while unwinding
+/// on `stop` (or arriving after the barrier deadline before `join.join()`
+/// returned inside `stop_preserving_forwarding`).
+fn drain_late_startup_reports(
+    startup_report_rx: &mpsc::Receiver<WorkerStartupReport>,
+    report_by_worker: &mut BTreeMap<u32, WorkerStartupReport>,
+) {
+    while let Ok(report) = startup_report_rx.try_recv() {
+        report_by_worker.insert(report.worker_id, report);
+    }
+}
+
+/// #19312: if the barrier timed out (`bound: None`, empty `failures`) on
+/// `shortfall.worker_id`, attach the explicit per-slot failure causes that
+/// worker reported while unwinding on `stop` before join returned.
+fn attach_late_failures_to_stage(
+    stage: &mut ReconcileStage,
+    report_by_worker: &BTreeMap<u32, WorkerStartupReport>,
+) {
+    let ReconcileStage::WorkerBindIncomplete(shortfall) = stage else {
+        return;
+    };
+    if shortfall.failures.is_empty() {
+        if let Some(report) = report_by_worker.get(&shortfall.worker_id) {
+            if !report.binding_failures.is_empty() {
+                shortfall.failures = report.binding_failures.clone();
+            }
+        }
+    }
+}
+
+/// #8558 / #19312: re-record the TERMINAL per-slot bind-failure causes a
+/// fail-closed bring-up produced, so `Coordinator::refresh_bindings` can
+/// re-publish them into `BindingStatus::last_error` on every subsequent status
+/// refresh.
 ///
 /// Extracted rather than inlined in the `BindIncomplete` arm because the
 /// SELECTION — which slots get which reason — is the part a guard has to bind.
 /// Inline it and the only thing a cell can reach is the arm as a whole.
 ///
 /// Scope is deliberately the EXPLICIT failures only (#6245's per-slot
-/// `BindingSetupFailure`). The timeout / no-report shortfall (`bound: None`)
-/// carries no per-slot cause to attribute, and inventing one would put a
-/// reason on slots that may well have bound. That sub-case therefore still
-/// reaches the Go wedge predicate with an empty `last_error`, and recovery
-/// still does not fire for it — widening the predicate to cover a wedge whose
-/// cause is unknown is a separate decision, because the `maxConsecutiveAuto
-/// Rebinds` derivation assumes the rebind is being fired for a teardown race.
-fn record_bind_failure_causes(coord: &mut Coordinator, stage: &ReconcileStage) {
+/// `BindingSetupFailure`), including late post-stop reports drained after
+/// `stop_preserving_forwarding()` joins the workers (#19312) and explicit
+/// failures reported by sibling workers. A truly silent timeout (`bound: None`
+/// with no `WorkerStartupReport` emitted even after stop+join) still carries no
+/// per-slot cause to attribute, and inventing one would put a reason on slots
+/// that may well have bound; recovery therefore still does not fire for a
+/// silent timeout whose cause is unknown.
+fn record_bind_failure_causes(
+    coord: &mut Coordinator,
+    stage: &ReconcileStage,
+    report_by_worker: &BTreeMap<u32, WorkerStartupReport>,
+) {
     let ReconcileStage::WorkerBindIncomplete(shortfall) = stage else {
         return;
     };
@@ -1342,19 +1388,52 @@ fn record_bind_failure_causes(coord: &mut Coordinator, stage: &ReconcileStage) {
             .last_bind_failures
             .insert(failure.slot, failure.reason.clone());
     }
+    // #19312: also preserve explicit per-slot failures reported by any other
+    // worker (including late reports drained after `stop_preserving_forwarding`),
+    // so a silent timeout or earlier-id shortfall never hides another worker's
+    // EBUSY failure cause.
+    for report in report_by_worker.values() {
+        for failure in &report.binding_failures {
+            coord
+                .last_bind_failures
+                .entry(failure.slot)
+                .or_insert_with(|| failure.reason.clone());
+        }
+    }
 }
 
+/// #5143: the STARTUP READINESS BARRIER. Wait for every SPAWNED worker to
+/// report the slot set its in-thread XSK/UMEM binds actually brought up, under
+/// a bounded deadline ([`WORKER_STARTUP_BARRIER_TIMEOUT_NS`]), then check
+/// `bound == planned` for each. Returns `None` when every worker bound its full
+/// planned set (the reconcile may proceed), or `Some(ReadinessShortfall)` — the
+/// typed [`ReconcileStage::WorkerBindIncomplete`] identity plus the collected
+/// reports — on the FIRST worker that bound a partial/empty set OR never
+/// reported in time (fail closed).
+///
+/// #6240: the shell owns the two-armed rollback DECISION — this barrier only
+/// COMPUTES the verdict (it never calls `stop_inner`); the shell calls
+/// `stop_preserving_forwarding()` on `Some(shortfall)`.
+///
+/// The barrier does NOT block forever: it stops waiting at the deadline and
+/// treats any worker with no report as failed. A worker that finished setup
+/// with a partial binding set reports IMMEDIATELY (the common failure), so this
+/// returns fast without approaching the deadline; only a worker that
+/// hangs/dies inside setup consumes the full budget. Reads a moved-value report
+/// off the channel — no shared mutable state, so the channel's send→recv
+/// establishes the happens-before for the reported set.
 fn await_readiness(
     startup_report_rx: &mpsc::Receiver<WorkerStartupReport>,
     spawned_worker_ids: &[u32],
     planned_slots_by_worker: &BTreeMap<u32, std::collections::BTreeSet<u32>>,
-) -> Option<ReconcileStage> {
+    timeout_ns: u64,
+) -> Option<ReadinessShortfall> {
     if spawned_worker_ids.is_empty() {
         return None;
     }
     // Collect one report per spawned worker (last write wins per id) until we
     // have them all or the deadline elapses.
-    let deadline_ns = monotonic_nanos().saturating_add(WORKER_STARTUP_BARRIER_TIMEOUT_NS);
+    let deadline_ns = monotonic_nanos().saturating_add(timeout_ns);
     // #6245: retain the FULL report (not just the bound-slot set) so a
     // shortfall can be attributed to its EXPLICIT per-slot failure(s) rather
     // than inferred from the missing slots alone.
@@ -1397,22 +1476,30 @@ fn await_readiness(
                 // each terminal bind failure that produced the shortfall (empty
                 // only if a slot went missing without a recorded failure, which
                 // the renderer flags as `no-explicit-failure`).
-                return Some(ReconcileStage::WorkerBindIncomplete(WorkerBindShortfall {
-                    worker_id,
-                    bound: Some(bound.len()),
-                    planned: planned.len(),
-                    failures: report.binding_failures.clone(),
-                }));
+                let failures = report.binding_failures.clone();
+                return Some(ReadinessShortfall {
+                    stage: ReconcileStage::WorkerBindIncomplete(WorkerBindShortfall {
+                        worker_id,
+                        bound: Some(bound.len()),
+                        planned: planned.len(),
+                        failures,
+                    }),
+                    report_by_worker,
+                });
             }
             None => {
-                // No report before the deadline (timeout / setup panic). There
-                // is no explicit per-slot failure to attribute — empty.
-                return Some(ReconcileStage::WorkerBindIncomplete(WorkerBindShortfall {
-                    worker_id,
-                    bound: None,
-                    planned: planned.len(),
-                    failures: Vec::new(),
-                }));
+                // No report before the deadline (timeout / setup panic). Late
+                // reports emitted while stopping are drained post-join by
+                // `bring_up_workers` before `record_bind_failure_causes`.
+                return Some(ReadinessShortfall {
+                    stage: ReconcileStage::WorkerBindIncomplete(WorkerBindShortfall {
+                        worker_id,
+                        bound: None,
+                        planned: planned.len(),
+                        failures: Vec::new(),
+                    }),
+                    report_by_worker,
+                });
             }
         }
     }

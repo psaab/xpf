@@ -219,15 +219,15 @@ mod wg;
 #[cfg(test)]
 use self::bind::bind_flag_candidates_for_driver;
 use self::bind::{
-    AfXdpBindStrategy, XskSocketRole, binding_frame_count_for_driver, ifinfo_from_binding,
-    interface_driver_name, open_binding_worker_rings, preferred_bind_strategy,
+    AfXdpBindStrategy, BindRetryContext, XskSocketRole, binding_frame_count_for_driver,
+    ifinfo_from_binding, interface_driver_name, open_binding_worker_rings, preferred_bind_strategy,
     reserved_tx_frames_for_driver, rx_fill_frames_for_driver, umem_ring_size,
 };
 #[cfg(test)]
 use self::bind::{
     AfXdpBinder, alternate_bind_strategy, bind_flag_candidates_for_socket_role,
     bind_strategy_for_driver, binder_for_strategy, describe_bind_flags,
-    shared_umem_group_key_for_device,
+    shared_umem_group_key_for_device, wait_for_ebusy_retry,
 };
 use self::binding_state::*;
 use self::bpf_map::*;
@@ -598,6 +598,16 @@ pub(crate) fn transfer_tombstone_drops_for_export_test(drops: u64) -> u64 {
 }
 const BIND_RETRY_ATTEMPTS: usize = 20;
 const BIND_RETRY_DELAY: Duration = Duration::from_millis(250);
+/// #19312: total EBUSY retry budget shared across all bindings a single worker
+/// binds sequentially during `worker_loop_setup` (including private fallback
+/// after a shared-UMEM group failure). Sized to one single-binding retry ladder
+/// (`(BIND_RETRY_ATTEMPTS - 1) * BIND_RETRY_DELAY` = 4.75 s) so transient
+/// teardown EBUSY across all queues gets the full ~5 s recovery window while
+/// durable EBUSY on >=2 sequential bindings still finishes well inside
+/// `WORKER_STARTUP_BARRIER_TIMEOUT_NS` (10 s) and reports its explicit cause.
+const WORKER_EBUSY_RETRY_BUDGET: Duration = Duration::from_millis(
+    BIND_RETRY_DELAY.as_millis() as u64 * (BIND_RETRY_ATTEMPTS.saturating_sub(1) as u64),
+);
 const DEFAULT_SLOW_PATH_TUN: &str = "xpf-usp0";
 /// #9637-D4 / #11326: delegated TUN for fallback reinjects that remain
 /// eligible for generic TUN copying. Because IFF_NO_PI loses original iif,
