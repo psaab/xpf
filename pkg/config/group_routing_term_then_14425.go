@@ -150,14 +150,15 @@ func isRoutingTermThenNextPolicy15259(ancestorPath [][]string, n *Node) bool {
 		return false
 	}
 	termThen := routingTermThenSchema14425()
-	if termThen == nil {
+	stmtThen := policyStatementThenSchema8939()
+	if termThen == nil && stmtThen == nil {
 		return false
 	}
 	key := n.Keys[0]
 	switch {
 	case key == "then" && parent == routingTermSchema14425():
 		return routingTermThenNextPolicy15259(n)
-	case key == "next" && parent == termThen:
+	case key == "next" && (parent == termThen || (stmtThen != nil && parent == stmtThen)):
 		return true
 	case key == "term" && parent == routingPolicyStatementSchema14425():
 		return routingPackedTermThenNextPolicy15259(n)

@@ -69,6 +69,11 @@ func failClosedRoutingStatementDefaultConflicts14433(cfg *Config) {
 		}
 		if hasAccept && hasReject {
 			stmt.DefaultAction = "reject"
+			if stmt.DefaultThen != nil {
+				stmt.DefaultThen.NextPolicy = false
+				stmt.DefaultThen.NextTerm = false
+				stmt.DefaultThen.Action = "reject"
+			}
 		}
 	}
 }

@@ -922,6 +922,51 @@ func (c *CLI) showPolicyOptions() error {
 					fmt.Printf("      then load-balance %s\n", t.LoadBalance)
 				}
 			}
+			if dt := ps.DefaultThen; dt != nil {
+				if dt.NextTerm {
+					fmt.Println("    then next term")
+				}
+				if dt.NextPolicy {
+					fmt.Println("    then next policy")
+				}
+				if dt.NextHop != "" {
+					fmt.Printf("    then next-hop %s\n", dt.NextHop)
+				}
+				if dt.LoadBalance != "" {
+					fmt.Printf("    then load-balance %s\n", dt.LoadBalance)
+				}
+				if dt.HasLocalPreference {
+					fmt.Printf("    then local-preference %d\n", dt.LocalPreference)
+				}
+				if dt.HasMetric {
+					fmt.Printf("    then metric %d\n", dt.Metric)
+				}
+				if dt.MetricType != 0 {
+					fmt.Printf("    then metric-type %d\n", dt.MetricType)
+				}
+				if dt.Origin != "" {
+					fmt.Printf("    then origin %s\n", dt.Origin)
+				}
+				if len(dt.ASPathPrepend) > 0 {
+					fmt.Printf("    then as-path-prepend %s\n", strings.Join(dt.ASPathPrepend, " "))
+				}
+				for _, comm := range dt.CommunityDelete {
+					fmt.Printf("    then community delete %s\n", comm)
+				}
+				if dt.CommunityOp == "none" {
+					fmt.Println("    then community none")
+				}
+				if dt.Community != "" {
+					if dt.CommunityOp == "set" {
+						fmt.Printf("    then community set %s\n", dt.Community)
+					} else {
+						fmt.Printf("    then community %s\n", dt.Community)
+					}
+				}
+				if dt.CommunityAdd != "" {
+					fmt.Printf("    then community add %s\n", dt.CommunityAdd)
+				}
+			}
 		}
 	}
 

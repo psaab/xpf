@@ -89,7 +89,7 @@ func narrowedSurvivorShapeForDirection19329(kept []string, po *config.PolicyOpti
 			!policyHasNextPolicyTerm(ps) {
 			return "terminating-default"
 		}
-		if len(ps.Terms) == 0 {
+		if len(ps.Terms) == 0 && ps.DefaultThen == nil {
 			sawEmpty = true
 			continue
 		}
@@ -125,7 +125,7 @@ func narrowedSurvivorShapeForDirection19329(kept []string, po *config.PolicyOpti
 		allEmpty := true
 		for _, name := range kept {
 			ps := stmts[name]
-			if ps != nil && (len(ps.Terms) != 0 || ps.DefaultAction != "") {
+			if ps != nil && (len(ps.Terms) != 0 || ps.DefaultAction != "" || ps.DefaultThen != nil) {
 				allEmpty = false
 				break
 			}

@@ -455,7 +455,7 @@ func gateLeafChangesWarnings(g gateLeaf, pre string, epath []string) bool {
 // table export`/`generate route policy`/`rib-groups import-rib` compare; the
 // `generate route discard` flag and `rib-groups import-policy` advisory/blind
 // rows are recorded in testdata/spelling_gate_members_7484.txt).
-const gateCoverageFloor = 871 // #19365: +2 compared leaves (global + routing-instance `protocols ospf3 area <*> interface <*> interface-type`, 869 -> 871).
+const gateCoverageFloor = 881 // #19331: +10 compared leaves (+8 statement-level `policy-options policy-statement <*> then` modifiers + `accept`/`reject` reclassified from flag to COMPARED via packedFlatRun, 871 -> 881).
 
 var gateBlindCeiling = map[gateBlindClass]int{
 	// #7492 moved leaves out of `unreachable` in two rounds. The parent
@@ -806,7 +806,7 @@ var gateBlindCeiling = map[gateBlindClass]int{
 	// named in the members registry diff, not just counted.
 	// #10078's four modeled ALG `disable` leaves are value-less flags, raising
 	// the measured ceiling 239 -> 243; their kind roots leave `unreachable`.
-	gateBlindFlag: 281, // #19365: +2 value-less flags (global + routing-instance `protocols isis interface <*> point-to-point`, 279 -> 281; exact member diff recorded in testdata/spelling_gate_members_7484.txt).
+	gateBlindFlag: 280, // #19331: -1 net (`policy-options policy-statement <*> then accept|reject` moved flag -> COMPARED, `then next` arrived in flag, 281 -> 280; exact member diff recorded in testdata/spelling_gate_members_7484.txt).
 	// #9882 raises it 43 -> 44. The three-color twin,
 	// `firewall three-color-policer <*> then forwarding-class`, lands here
 	// because the differential's three-color parent stanza does not compile

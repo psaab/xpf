@@ -1471,208 +1471,7 @@ func (m *Manager) renderPolicyTermSequencesWithDefinitions(po *config.PolicyOpti
 			}
 
 			// then actions
-			if term.NextHop != "" {
-				if !config.ValidPolicyThenNextHop(term.NextHop) {
-					slog.Warn("frr: omitting invalid then next-hop value",
-						"route_map", routeMapName, "term", term.Name, "value", sanitizeFRRValue(term.NextHop))
-				} else if term.NextHop == "peer-address" {
-					// Junos "next-hop peer-address" → FRR. The session AF is not
-					// known here, so emit both forms; FRR applies each only to
-					// the matching address family of the carrying BGP session.
-					fmt.Fprintf(&b, " set ip next-hop peer-address\n")
-					fmt.Fprintf(&b, " set ipv6 next-hop peer-address\n")
-				} else if term.NextHop == "self" {
-					// Junos `then next-hop self` sets the advertised next-hop to
-					// THIS router's own session address for ONLY the routes that
-					// match this term. FRR has no literal `set ... next-hop self`
-					// (the parser rejects it and takes the whole route-map down),
-					// but in an OUTBOUND route-map `set ip next-hop peer-address`
-					// resolves to the local end of the BGP session — i.e. self —
-					// and is evaluated per-route, so it rewrites exactly this
-					// term's routes and leaves every other term's routes intact.
-					// A BGP export policy is always rendered as `route-map <name>
-					// out`, so this always evaluates in the outbound direction.
-					//
-					// This lowering REPLACES the pre-#5115 neighbor-wide
-					// `neighbor <peer> next-hop-self force` knob, which ran after
-					// route selection and rewrote EVERY route advertised to the
-					// peer — including routes accepted by OTHER terms that never
-					// requested self (the #5115 semantic widening). A term with
-					// no `from` match still renders a match-all sequence, so a
-					// genuinely neighbor-wide `then next-hop self` keeps its
-					// neighbor-wide effect. Like the old `force`, an outbound
-					// `set` overrides the next-hop on iBGP routes — and on
-					// route-reflector-REFLECTED routes too, provided the
-					// stanza renders `bgp route-reflector
-					// allow-outbound-policy` (#16800: without it bgpd runs
-					// the outbound route-map on a dummy attribute copy for
-					// IBGP->IBGP advertisements and discards every `set`
-					// clause), so the #2977 iBGP blackhole stays fixed —
-					// now correctly scoped to the term's routes.
-					//
-					// The session AF is unknown at render time; emit both forms
-					// and FRR applies each only to its matching address family
-					// (mirrors the `peer-address` branch above).
-					fmt.Fprintf(&b, " set ip next-hop peer-address\n")
-					fmt.Fprintf(&b, " set ipv6 next-hop peer-address\n")
-				} else if strings.Contains(term.NextHop, ":") {
-					// IPv6 literal next-hop. FRR rejects "set ip next-hop" for a
-					// v6 address (whole route-map fails to parse); v6 uses the
-					// dedicated "set ipv6 next-hop global" form. Mirror the
-					// AF detection used by the prefix-list renderer above.
-					fmt.Fprintf(&b, " set ipv6 next-hop global %s\n", sanitizeFRRValue(term.NextHop))
-				} else {
-					// #12070 validates next-hop before this point and omits an
-					// invalid operand on tolerant loads. Keep sanitization as
-					// defense-in-depth for the emitted literal, not as a way to
-					// collapse unsupported input into an FRR command.
-					fmt.Fprintf(&b, " set ip next-hop %s\n", sanitizeFRRValue(term.NextHop))
-				}
-			}
-
-			if term.LoadBalance != "" {
-				// FRR handles ECMP load balancing via forwarding-table export
-				// The route-map just needs to be a permit
-			}
-
-			// Emit on PRESENCE, not value: local-preference 0 is a
-			// valid BGP value (maximally deprioritize a route within
-			// the AS). Gating on LocalPreference > 0 silently dropped
-			// `set local-preference 0` (#2857). #12513: a value outside
-			// FRR's u32 operand fails the reload, and a negative one would
-			// read as FRR's relative `-N` form; strict commit rejects both,
-			// so omit a tolerant-load value with a warning.
-			if term.HasLocalPreference {
-				if validRouteMapU32(term.LocalPreference) {
-					fmt.Fprintf(&b, " set local-preference %d\n", term.LocalPreference)
-				} else {
-					slog.Warn("frr: omitting out-of-range then local-preference value",
-						"route_map", routeMapName, "term", term.Name, "value", term.LocalPreference)
-				}
-			}
-			// Emit on PRESENCE, not value: metric/MED 0 is a valid
-			// traffic-engineering value (advertise a highly preferred
-			// route). Gating on Metric > 0 silently dropped `set metric
-			// 0` (#2847). #12513: omit an out-of-range value as above.
-			if term.HasMetric {
-				if validRouteMapU32(term.Metric) {
-					fmt.Fprintf(&b, " set metric %d\n", term.Metric)
-				} else {
-					slog.Warn("frr: omitting out-of-range then metric value",
-						"route_map", routeMapName, "term", term.Name, "value", term.Metric)
-				}
-			}
-			if term.MetricType == 1 || term.MetricType == 2 {
-				fmt.Fprintf(&b, " set metric-type type-%d\n", term.MetricType)
-			}
-			// BGP community operations (#2848). Junos/vSRX supports
-			// append/delete/strip in addition to whole-attribute replace;
-			// emitting only the replace clause wiped upstream-set
-			// communities. Map each Junos operation to its FRR route-map
-			// set clause. #12069 resolves authored community names exactly
-			// once in the compiler; this renderer checks and emits only the
-			// already-resolved FRR literal, never looking the value up again.
-			// #4482 keeps a sanitize belt on free-text route-map values, but
-			// typed operands also need semantic validation before emission.
-			// #12070 validates next-hop above and prepend below, omitting an
-			// invalid clause rather than sanitizing it onto one line. The
-			// earlier #4498 sweep also found `set origin` and `match
-			// source-protocol`; #4919 now omits invalid origins, while
-			// source-protocol remains a sanitize-on-one-line value.
-			//   - add    → `set community <v> additive` (append)
-			//   - delete → `set comm-list <name> delete` (strip by list)
-			//   - none   → `set community none` (strip all)
-			//   - set/"" → `set community <v>` (replace; legacy bare form)
-			// #15665: delete is decoupled from the value-carrying op —
-			// emit one delete line per CommunityDelete entry whenever
-			// non-empty, in addition to the set/add/none action below,
-			// in authored (statement) order relative to them: deletes
-			// were accumulated independently, so they render first.
-			// FRR's `set comm-list <name> delete` strips ONE
-			// community-list per line, so a multi-list
-			// `then community delete [ listA listB ]` emits one clause
-			// per referenced list — every name in order (#2902).
-			// #15008: a multi-member definition's public name is the
-			// conjunctive entry, which strips nothing per-value, so
-			// delete targets its generated per-member backing
-			// (communityDeleteTarget); single-member targets are
-			// unchanged.
-			if term.CommunityOp != "none" {
-				for _, name := range term.CommunityDelete {
-					if name != "" {
-						fmt.Fprintf(&b, " set comm-list %s delete\n", communityDeleteTarget(po, name))
-					}
-				}
-			}
-			switch term.CommunityOp {
-			case "none":
-				b.WriteString(" set community none\n")
-			case "add", "delete":
-				if term.CommunityAdd != "" {
-					resolutionFailed := term.CommunityAddResolutionFailed
-					authoredValue := sanitizeFRRValue(term.CommunityAdd)
-					if !resolutionFailed && config.ValidCommunityValueLiteral(term.CommunityAdd) {
-						fmt.Fprintf(&b, " set community %s additive\n", sanitizeFRRValue(term.CommunityAdd))
-					} else {
-						slog.Warn("frr: omitting an unresolvable then community add value",
-							"route_map", routeMapName, "term", term.Name, "value", authoredValue)
-					}
-				}
-			default: // "" or "set" — whole-attribute replace, plus any coexisting add
-				if term.Community != "" {
-					resolutionFailed := term.CommunityResolutionFailed
-					authoredValue := sanitizeFRRValue(term.Community)
-					if !resolutionFailed && config.ValidCommunityValueLiteral(term.Community) {
-						fmt.Fprintf(&b, " set community %s\n", sanitizeFRRValue(term.Community))
-					} else {
-						slog.Warn("frr: omitting an unresolvable then community replacement value",
-							"route_map", routeMapName, "term", term.Name, "value", authoredValue)
-					}
-				}
-				if term.CommunityAdd != "" {
-					resolutionFailed := term.CommunityAddResolutionFailed
-					authoredValue := sanitizeFRRValue(term.CommunityAdd)
-					if !resolutionFailed && config.ValidCommunityValueLiteral(term.CommunityAdd) {
-						fmt.Fprintf(&b, " set community %s additive\n", sanitizeFRRValue(term.CommunityAdd))
-					} else {
-						slog.Warn("frr: omitting an unresolvable then community add value",
-							"route_map", routeMapName, "term", term.Name, "value", authoredValue)
-					}
-				}
-			}
-			// AS-path prepend (#2892). Junos `then as-path-prepend
-			// "<asn> <asn> ..."` → FRR `set as-path prepend <asn> <asn>
-			// ...`. The repeated ASNs lengthen the advertised AS_PATH so
-			// peers prefer a shorter alternate path. Emit every ASN in
-			// order (repetition is the mechanism) on a single clause; skip
-			// entirely when no ASNs were configured.
-			if len(term.ASPathPrepend) > 0 {
-				values := config.SplitPolicyASPathPrependOperands(term.ASPathPrepend)
-				valid := len(values) > 0
-				for _, asn := range values {
-					if !config.ValidPolicyASPathPrependASN(asn) {
-						valid = false
-						break
-					}
-				}
-				if valid {
-					fmt.Fprintf(&b, " set as-path prepend %s\n", sanitizeFRRValue(strings.Join(values, " ")))
-				} else {
-					slog.Warn("frr: omitting invalid then as-path-prepend value",
-						"route_map", routeMapName, "term", term.Name,
-						"value", sanitizeFRRValue(strings.Join(term.ASPathPrepend, " ")))
-				}
-			}
-			if term.Origin != "" && validBGPOrigin(term.Origin) {
-				// #4919: skip an invalid origin (fail-closed) — a non-control
-				// typo like `igpp` or a leniently-loaded / peer-synced bad
-				// value would fail the FRR route-map grammar and poison the
-				// reload. Only igp | egp | incomplete are valid. #4498:
-				// sanitize the accepted token too (defense-in-depth; a valid
-				// origin has no control chars, so it is a no-op on the happy
-				// path).
-				fmt.Fprintf(&b, " set origin %s\n", sanitizeFRRValue(term.Origin))
-			}
+			renderPolicyThenSetClauses(&b, po, routeMapName, term)
 
 			// Non-terminating term: fall through to the next term after running
 			// this term's set clauses (Junos fall-through; #2451). Single-variant
@@ -1999,6 +1798,138 @@ func (m *Manager) renderPolicyTermSequencesWithDefinitions(po *config.PolicyOpti
 	return definitions.String(), b.String(), seq
 }
 
+// renderPolicyThenSetClauses is the single SSOT emitter for route-map `set`
+// clauses shared by term-level `then` and statement-level `DefaultThen`
+// (#19331), guaranteeing identical FRR rendering and tolerant-load safety belts
+// across standalone maps, composed chains, and QNH metric maps.
+func renderPolicyThenSetClauses(b *strings.Builder, po *config.PolicyOptionsConfig, routeMapName string, term *config.PolicyTerm) {
+	if term == nil {
+		return
+	}
+	if term.NextHop != "" {
+		if !config.ValidPolicyThenNextHop(term.NextHop) {
+			slog.Warn("frr: omitting invalid then next-hop value",
+				"route_map", routeMapName, "term", term.Name, "value", sanitizeFRRValue(term.NextHop))
+		} else if term.NextHop == "peer-address" {
+			// Junos "next-hop peer-address" → FRR. The session AF is not
+			// known here, so emit both forms; FRR applies each only to
+			// the matching address family of the carrying BGP session.
+			fmt.Fprintf(b, " set ip next-hop peer-address\n")
+			fmt.Fprintf(b, " set ipv6 next-hop peer-address\n")
+		} else if term.NextHop == "self" {
+			// Junos `then next-hop self` sets the advertised next-hop to
+			// THIS router's own session address for ONLY the routes that
+			// match this term (or statement-level default, #19331). FRR has
+			// no literal `set ... next-hop self`, but in an OUTBOUND route-map
+			// `set ip next-hop peer-address` resolves to the local end of the
+			// BGP session — i.e. self — and is evaluated per-route (#5115,
+			// #16800, #2977). Emit both AFs; FRR applies the matching family.
+			fmt.Fprintf(b, " set ip next-hop peer-address\n")
+			fmt.Fprintf(b, " set ipv6 next-hop peer-address\n")
+		} else if strings.Contains(term.NextHop, ":") {
+			// IPv6 literal next-hop. FRR uses "set ipv6 next-hop global".
+			fmt.Fprintf(b, " set ipv6 next-hop global %s\n", sanitizeFRRValue(term.NextHop))
+		} else {
+			// #12070 validates next-hop before this point and omits an
+			// invalid operand on tolerant loads.
+			fmt.Fprintf(b, " set ip next-hop %s\n", sanitizeFRRValue(term.NextHop))
+		}
+	}
+
+	if term.LoadBalance != "" {
+		// FRR handles ECMP load balancing via forwarding-table export
+		// (resolveECMP); the route-map just needs to be a permit.
+	}
+
+	// Emit on PRESENCE, not value: local-preference 0 is valid (#2857).
+	// #12513: omit out-of-range u32 values on tolerant loads.
+	if term.HasLocalPreference {
+		if validRouteMapU32(term.LocalPreference) {
+			fmt.Fprintf(b, " set local-preference %d\n", term.LocalPreference)
+		} else {
+			slog.Warn("frr: omitting out-of-range then local-preference value",
+				"route_map", routeMapName, "term", term.Name, "value", term.LocalPreference)
+		}
+	}
+	// Emit on PRESENCE, not value: metric/MED 0 is valid (#2847).
+	if term.HasMetric {
+		if validRouteMapU32(term.Metric) {
+			fmt.Fprintf(b, " set metric %d\n", term.Metric)
+		} else {
+			slog.Warn("frr: omitting out-of-range then metric value",
+				"route_map", routeMapName, "term", term.Name, "value", term.Metric)
+		}
+	}
+	if term.MetricType == 1 || term.MetricType == 2 {
+		fmt.Fprintf(b, " set metric-type type-%d\n", term.MetricType)
+	}
+	// BGP community operations (#2848, #12069, #15008, #15665).
+	if term.CommunityOp != "none" {
+		for _, name := range term.CommunityDelete {
+			if name != "" {
+				fmt.Fprintf(b, " set comm-list %s delete\n", communityDeleteTarget(po, name))
+			}
+		}
+	}
+	switch term.CommunityOp {
+	case "none":
+		b.WriteString(" set community none\n")
+	case "add", "delete":
+		if term.CommunityAdd != "" {
+			resolutionFailed := term.CommunityAddResolutionFailed
+			authoredValue := sanitizeFRRValue(term.CommunityAdd)
+			if !resolutionFailed && config.ValidCommunityValueLiteral(term.CommunityAdd) {
+				fmt.Fprintf(b, " set community %s additive\n", sanitizeFRRValue(term.CommunityAdd))
+			} else {
+				slog.Warn("frr: omitting an unresolvable then community add value",
+					"route_map", routeMapName, "term", term.Name, "value", authoredValue)
+			}
+		}
+	default: // "" or "set" — whole-attribute replace, plus any coexisting add
+		if term.Community != "" {
+			resolutionFailed := term.CommunityResolutionFailed
+			authoredValue := sanitizeFRRValue(term.Community)
+			if !resolutionFailed && config.ValidCommunityValueLiteral(term.Community) {
+				fmt.Fprintf(b, " set community %s\n", sanitizeFRRValue(term.Community))
+			} else {
+				slog.Warn("frr: omitting an unresolvable then community replacement value",
+					"route_map", routeMapName, "term", term.Name, "value", authoredValue)
+			}
+		}
+		if term.CommunityAdd != "" {
+			resolutionFailed := term.CommunityAddResolutionFailed
+			authoredValue := sanitizeFRRValue(term.CommunityAdd)
+			if !resolutionFailed && config.ValidCommunityValueLiteral(term.CommunityAdd) {
+				fmt.Fprintf(b, " set community %s additive\n", sanitizeFRRValue(term.CommunityAdd))
+			} else {
+				slog.Warn("frr: omitting an unresolvable then community add value",
+					"route_map", routeMapName, "term", term.Name, "value", authoredValue)
+			}
+		}
+	}
+	// AS-path prepend (#2892, #12070).
+	if len(term.ASPathPrepend) > 0 {
+		values := config.SplitPolicyASPathPrependOperands(term.ASPathPrepend)
+		valid := len(values) > 0
+		for _, asn := range values {
+			if !config.ValidPolicyASPathPrependASN(asn) {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			fmt.Fprintf(b, " set as-path prepend %s\n", sanitizeFRRValue(strings.Join(values, " ")))
+		} else {
+			slog.Warn("frr: omitting invalid then as-path-prepend value",
+				"route_map", routeMapName, "term", term.Name,
+				"value", sanitizeFRRValue(strings.Join(term.ASPathPrepend, " ")))
+		}
+	}
+	if term.Origin != "" && validBGPOrigin(term.Origin) {
+		fmt.Fprintf(b, " set origin %s\n", sanitizeFRRValue(term.Origin))
+	}
+}
+
 // renderRouteMapForPolicy renders ONE FRR route-map for policy-statement ps
 // under emitName, appending the caller-supplied trailing default action. The
 // body — terms, match/set clauses, and inline route-filter prefix-lists whose
@@ -2030,6 +1961,15 @@ func (m *Manager) renderRouteMapForPolicyWithFallback(po *config.PolicyOptionsCo
 	body, seq := m.renderPolicyTermSequences(po, emitName, emitName, ps, 10)
 	hasNextPolicy := policyHasNextPolicyTerm(ps)
 	hasExplicitDefault := ps.DefaultAction == "accept" || ps.DefaultAction == "reject"
+	hasNonTermDefault := ps.HasNonTerminatingDefaultThen()
+	defaultThenSeq := seq
+	if hasNonTermDefault {
+		// #19331: non-terminating statement-level `then` (no explicit
+		// accept/reject) emits one permit+set `on-match next` sequence before
+		// the protocol fallback (or carved BGP-only pair). Any `then next
+		// policy` term in ps.Terms skips this statement-level `then` as well.
+		seq += 10
+	}
 	// #16869: in a carved export map with an explicit default, a
 	// `next policy` term skips the default and must land on the Junos
 	// BGP default export, not on the policy's own default. The carved
@@ -2060,6 +2000,12 @@ func (m *Manager) renderRouteMapForPolicyWithFallback(po *config.PolicyOptionsCo
 	}
 	var b strings.Builder
 	b.WriteString(body)
+	if hasNonTermDefault {
+		fmt.Fprintf(&b, "route-map %s permit %d\n", frrName(emitName), defaultThenSeq)
+		renderPolicyThenSetClauses(&b, po, emitName, ps.DefaultThen)
+		b.WriteString(" on-match next\n")
+		b.WriteString("exit\n")
+	}
 
 	// Trailing default action, resolved by the caller — Junos BGP
 	// default-accept (#2998) or the fail-closed redistribute /
@@ -2089,6 +2035,9 @@ func (m *Manager) renderRouteMapForPolicyWithFallback(po *config.PolicyOptionsCo
 		return b.String()
 	}
 	fmt.Fprintf(&b, "route-map %s %s %d\n", frrName(emitName), trailingAction, seq)
+	if ps.DefaultAction == "accept" && ps.DefaultThen != nil {
+		renderPolicyThenSetClauses(&b, po, emitName, ps.DefaultThen)
+	}
 	b.WriteString("exit\n")
 	if carvedEscape {
 		fmt.Fprintf(&b, "route-map %s permit %d\n", frrName(emitName), seq+10)

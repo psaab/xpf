@@ -1183,10 +1183,13 @@ func resolveECMP(fc *FullConfig) int {
 		return ecmpMaxPaths
 	}
 	ps, ok := fc.PolicyOptions.PolicyStatements[fc.ForwardingTableExport]
-	if !ok {
+	if !ok || ps == nil {
 		return ecmpMaxPaths
 	}
-	for _, term := range ps.Terms {
+	checkLoadBalance := func(term *config.PolicyTerm, rejected bool) {
+		if term == nil || rejected || term.Action == "reject" {
+			return
+		}
 		if term.LoadBalance != "" {
 			ecmpMaxPaths = 64
 		}
@@ -1194,5 +1197,9 @@ func resolveECMP(fc *FullConfig) int {
 			fc.ConsistentHash = true
 		}
 	}
+	for _, term := range ps.Terms {
+		checkLoadBalance(term, false)
+	}
+	checkLoadBalance(ps.DefaultThen, ps.DefaultAction == "reject")
 	return ecmpMaxPaths
 }

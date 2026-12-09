@@ -511,13 +511,17 @@ func consistentHashConfigured(fc *frr.FullConfig) bool {
 		return false
 	}
 	ps, ok := fc.PolicyOptions.PolicyStatements[fc.ForwardingTableExport]
-	if !ok {
+	if !ok || ps == nil {
 		return false
 	}
 	for _, term := range ps.Terms {
-		if term.LoadBalance == "consistent-hash" {
+		if term != nil && term.Action != "reject" && term.LoadBalance == "consistent-hash" {
 			return true
 		}
+	}
+	if ps.DefaultThen != nil && ps.DefaultAction != "reject" && ps.DefaultThen.Action != "reject" &&
+		ps.DefaultThen.LoadBalance == "consistent-hash" {
+		return true
 	}
 	return false
 }

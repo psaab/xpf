@@ -598,6 +598,29 @@ known-but-unmodelled Junos `then` actions (e.g. `preference`, `tag`) on
 #11779 gate, so a neighbor-scoped import accept no longer widens to every
 peer. Arbitrary unknown `then` words stay #10707 warn-only (#12517 B2).
 
+**Statement-level (termless or trailing) `policy-statement <p> then` shares
+term-level `then` semantics (#19331):** `schema_routing.go` shares
+`schemaRoutingPolicyThenChildren` and `packedFlatRun: true` across both
+`policy-statement -> term -> then` and `policy-statement -> then` (kept as
+distinct `*schemaNode` pointers for `#12516`/`#12674`/`#14425`/`#14433`).
+`parsePolicyThenNode19331` compiles statement-level modifiers (`next-hop`,
+`local-preference`, `metric`, `metric-type`, `community`, `as-path-prepend`,
+`origin`, `load-balance`, `next policy`/`next term`) onto
+`PolicyStatement.DefaultThen` across braced, compact, packed, flat-set, and
+apply-groups spellings while preserving `DefaultAction`/`DefaultActionsSeen`
+and `#12674` statement-level `from`/`to` rejection. All term-level validators
+(`#4688`, `#11779`/`#16569`, `#11780`, `#12069`/`#15665`, `#12070`, `#12513`,
+`#12517`, `#14433`, `RouteMapSequenceCount`) and FRR renderers
+(`renderPolicyThenSetClauses`, `renderRouteMapForPolicyWithFallback`,
+`composeChainRouteMap`, `resolveECMP`, QNH metric maps, RIP native-export
+fail-closed guard) consume `DefaultThen` through one SSOT. Non-terminating
+statement-level `then` (`HasNonTerminatingDefaultThen()`, e.g. `then { next-hop
+self; }`) emits one `permit` + `set` + `on-match next` sequence before the
+protocol fallback or next chain member (counted as `+1` in
+`RouteMapSequenceCount`); terminating statement-level `then` (e.g. `then {
+local-preference 200; accept; }`) attaches its `set` clauses directly to the
+explicit default sequence.
+
 **Routing policy-statement conflicting `then` actions are rejected (#14425):**
 a merged term carrying both `then accept` and `then reject` — whether
 hand-authored, flat-set, or composed by apply-groups (group terminal

@@ -53,6 +53,13 @@ type PolicyStatement struct {
 	Name          string
 	Terms         []*PolicyTerm
 	DefaultAction string // "accept", "reject", or "" (implicit reject)
+	// DefaultThen holds statement-level (termless or trailing) `then`
+	// modifiers, flow-control actions (`next policy`/`next term`), and
+	// compiler validation evidence (#19331), parsed by the same term-level
+	// `then` readers, validated by the same strict gates, and rendered by
+	// the same FRR `set`-clause emitter. Nil when the statement has no
+	// statement-level `then` beyond a bare accept/reject (or none at all).
+	DefaultThen *PolicyTerm `json:",omitempty"`
 	// DefaultActionsSeen records every distinct statement-level default
 	// authored across all `then` nodes of this statement (#14433), in
 	// first-seen order. DefaultAction is single-valued last-wins, so a
@@ -67,6 +74,15 @@ type PolicyStatement struct {
 	// so strict compilation rejects them and tolerant compilation forces
 	// the statement default and every term to reject.
 	UnknownTo []string
+}
+
+// HasNonTerminatingDefaultThen reports whether ps carries a statement-level
+// `then` body without an explicit `accept`/`reject` terminal action (#19331).
+// Such a statement-level `then` renders as one non-terminating permit+set
+// sequence (`on-match next`) before the protocol fallback or next chain member.
+func (ps *PolicyStatement) HasNonTerminatingDefaultThen() bool {
+	return ps != nil && ps.DefaultThen != nil &&
+		ps.DefaultAction != "accept" && ps.DefaultAction != "reject"
 }
 
 // PolicyTerm is a single match+action clause within a policy-statement.

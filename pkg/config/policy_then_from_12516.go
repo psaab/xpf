@@ -70,6 +70,15 @@ func policyTermThenFromSplit12516(path []string, quoted, grouped []bool) (thenAt
 	if thenAt < 0 {
 		return -1, -1, nil
 	}
+	fromAt, err = scanPolicyThenFromSplit12516(path, quoted, grouped, thenAt)
+	return thenAt, fromAt, err
+}
+
+// scanPolicyThenFromSplit12516 scans the action run after `then` at thenAt
+// (shared by term-level #12516 and statement-level #12674/#19331) to locate a
+// trailing `from` clause without mistaking a `then community` operand named
+// `from` for a match clause.
+func scanPolicyThenFromSplit12516(path []string, quoted, grouped []bool, thenAt int) (fromAt int, err error) {
 	actions := policyTermThenSchema8939()
 	owner, operands := "", 0 // the preceding action and the operands still owed to it
 	for j := thenAt + 1; j < len(path); j++ {
@@ -91,21 +100,21 @@ func policyTermThenFromSplit12516(path []string, quoted, grouped []bool) (thenAt
 		}
 		switch {
 		case grouped != nil && grouped[j]:
-			return thenAt, -1, fmt.Errorf("%s: a bracketed \"from\" after \"then\" cannot start "+
+			return -1, fmt.Errorf("%s: a bracketed \"from\" after \"then\" cannot start "+
 				"the term's match clause, and replaying it under the action would drop that "+
 				"clause (#12516); write the match clause unbracketed",
 				joinKeysProvGrouped(path, quoted, grouped))
 		case operand && owner == "community":
 			continue
 		case operand && quoted != nil && quoted[j]:
-			return thenAt, -1, fmt.Errorf("%s: the quoted \"from\" fills the operand slot of "+
+			return -1, fmt.Errorf("%s: the quoted \"from\" fills the operand slot of "+
 				"\"then %s\", so it could be that value or the term's match clause (#12516); "+
 				"write the match clause as an unquoted from after the complete action",
 				joinKeysProvGrouped(path, quoted, grouped), owner)
 		}
-		return thenAt, j, nil
+		return j, nil
 	}
-	return thenAt, -1, nil
+	return -1, nil
 }
 
 // setPolicyTermThenFrom12516 replays a then-first policy term path as two
@@ -131,6 +140,16 @@ func (t *ConfigTree) setPolicyTermThenFrom12516(path []string, quoted, grouped [
 // what to address instead. The verbs carry no quote provenance, so every
 // unbracketed `from` reads as written unquoted.
 func refusePolicyTermThenFromEdit12516(verb string, path []string, grouped []bool) error {
+	_, stmtFromAt, err := policyStatementThenFromSplit12674(path, nil, grouped)
+	if err != nil {
+		return fmt.Errorf("%s %w", verb, err)
+	}
+	if stmtFromAt >= 0 {
+		return fmt.Errorf("%s %s: a then-first policy-statement line with a from clause is stored as "+
+			"separate from and then statements (#12674), so it names no single statement; %s the "+
+			"policy-statement, or its from and then statements, instead",
+			verb, joinKeysProvGrouped(path, nil, grouped), verb)
+	}
 	_, fromAt, err := policyTermThenFromSplit12516(path, nil, grouped)
 	if err != nil {
 		return fmt.Errorf("%s %w", verb, err)

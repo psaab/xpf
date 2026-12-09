@@ -438,68 +438,91 @@ func validatePolicyCommunityReferencesStrict(cfg *Config) error {
 			continue
 		}
 		for _, term := range ps.Terms {
-			if term == nil {
-				continue
+			if err := validatePolicyTermCommunityStrict(psName, fmt.Sprintf("term %s", termNameOrEmpty(term)), term, defined); err != nil {
+				return err
 			}
-			for _, c := range term.FromCommunity {
-				if c == "" || defined(c) {
-					continue
-				}
-				return fmt.Errorf("policy-statement %s term %s `from community %s` "+
-					"references undefined community %q — xpf renders no "+
-					"`bgp community-list %s`, so the `match community` line would "+
-					"fail frr-reload (failing the entire FRR config load); define "+
-					"`policy-options community %s` or fix the name",
-					psName, term.Name, c, c, c, c)
+		}
+		if ps.DefaultThen != nil {
+			if err := validatePolicyTermCommunityStrict(psName, "", ps.DefaultThen, defined); err != nil {
+				return err
 			}
-			for _, c := range term.CommunityDelete {
-				if c == "" || defined(c) {
-					continue
-				}
-				return fmt.Errorf("policy-statement %s term %s `then community delete %s` "+
-					"references undefined community %q — xpf renders no "+
-					"`bgp community-list %s`, so the `set comm-list %s delete` line "+
-					"would fail frr-reload (failing the entire FRR config load); "+
-					"define `policy-options community %s` or fix the name",
-					psName, term.Name, c, c, c, c, c)
-			}
+		}
+	}
+	return nil
+}
 
-			// #12069: the compiler post-pass expands an authored community
-			// name once. This strict gate then accepts only the resulting
-			// FRR literal and must not look it up as a name again.
-			// #15665: check EVERY value-carrying action present (set/bare
-			// and add can coexist with each other and with delete), each
-			// against its own resolution flag, so a combined term cannot
-			// hide an unresolvable add behind a valid set or vice versa.
-			type communityCheck struct {
-				verb, value string
-				failed      bool
+func termNameOrEmpty(term *PolicyTerm) string {
+	if term == nil {
+		return ""
+	}
+	return term.Name
+}
+
+func validatePolicyTermCommunityStrict(psName, scopeLabel string, term *PolicyTerm, defined func(string) bool) error {
+	if term == nil {
+		return nil
+	}
+	subject := fmt.Sprintf("policy-statement %s", psName)
+	if scopeLabel != "" {
+		subject = fmt.Sprintf("policy-statement %s %s", psName, scopeLabel)
+	}
+	for _, c := range term.FromCommunity {
+		if c == "" || defined(c) {
+			continue
+		}
+		return fmt.Errorf("%s `from community %s` "+
+			"references undefined community %q — xpf renders no "+
+			"`bgp community-list %s`, so the `match community` line would "+
+			"fail frr-reload (failing the entire FRR config load); define "+
+			"`policy-options community %s` or fix the name",
+			subject, c, c, c, c)
+	}
+	for _, c := range term.CommunityDelete {
+		if c == "" || defined(c) {
+			continue
+		}
+		return fmt.Errorf("%s `then community delete %s` "+
+			"references undefined community %q — xpf renders no "+
+			"`bgp community-list %s`, so the `set comm-list %s delete` line "+
+			"would fail frr-reload (failing the entire FRR config load); "+
+			"define `policy-options community %s` or fix the name",
+			subject, c, c, c, c, c)
+	}
+
+	// #12069: the compiler post-pass expands an authored community
+	// name once. This strict gate then accepts only the resulting
+	// FRR literal and must not look it up as a name again.
+	// #15665: check EVERY value-carrying action present (set/bare
+	// and add can coexist with each other and with delete), each
+	// against its own resolution flag, so a combined term cannot
+	// hide an unresolvable add behind a valid set or vice versa.
+	type communityCheck struct {
+		verb, value string
+		failed      bool
+	}
+	var checks []communityCheck
+	if term.CommunityAdd != "" {
+		checks = append(checks, communityCheck{"add", term.CommunityAdd, term.CommunityAddResolutionFailed})
+	}
+	if term.Community != "" {
+		verb := ""
+		if term.CommunityOp == "set" {
+			verb = "set"
+		}
+		checks = append(checks, communityCheck{verb, term.Community, term.CommunityResolutionFailed})
+	}
+	for _, chk := range checks {
+		if chk.failed || !ValidCommunityValueLiteral(chk.value) {
+			clause := fmt.Sprintf("`then community %s`", chk.value)
+			if chk.verb != "" {
+				clause = fmt.Sprintf("`then community %s %s`", chk.verb, chk.value)
 			}
-			var checks []communityCheck
-			if term.CommunityAdd != "" {
-				checks = append(checks, communityCheck{"add", term.CommunityAdd, term.CommunityAddResolutionFailed})
-			}
-			if term.Community != "" {
-				verb := ""
-				if term.CommunityOp == "set" {
-					verb = "set"
-				}
-				checks = append(checks, communityCheck{verb, term.Community, term.CommunityResolutionFailed})
-			}
-			for _, chk := range checks {
-				if chk.failed || !ValidCommunityValueLiteral(chk.value) {
-					clause := fmt.Sprintf("`then community %s`", chk.value)
-					if chk.verb != "" {
-						clause = fmt.Sprintf("`then community %s %s`", chk.verb, chk.value)
-					}
-					return fmt.Errorf("policy-statement %s term %s %s uses %q, "+
-						"which is neither an FRR community literal nor a defined "+
-						"community whose members are all literals; the rendered "+
-						"`set community` line would be invalid — use a valid literal "+
-						"or define `policy-options community %s` with literal members",
-						psName, term.Name, clause, chk.value, chk.value)
-				}
-			}
+			return fmt.Errorf("%s %s uses %q, "+
+				"which is neither an FRR community literal nor a defined "+
+				"community whose members are all literals; the rendered "+
+				"`set community` line would be invalid — use a valid literal "+
+				"or define `policy-options community %s` with literal members",
+				subject, clause, chk.value, chk.value)
 		}
 	}
 	return nil
@@ -2750,39 +2773,12 @@ func validatePolicyThenOperandsStrict(cfg *Config) error {
 			continue
 		}
 		for _, term := range ps.Terms {
-			if term == nil {
-				continue
+			if err := validatePolicyTermThenOperandsStrict(cfg, name, term, true); err != nil {
+				return err
 			}
-			if (term.NextHop != "" && !ValidPolicyThenNextHop(term.NextHop)) ||
-				(term.hasNextHopOperand12070 && term.NextHop == "") {
-				return fmt.Errorf(
-					"policy-options policy-statement %q term %q then next-hop: invalid value %q: unsupported next-hop %q: %s",
-					name, term.Name, term.NextHop, term.NextHop, policyThenNextHopUnsupportedReason(term.NextHop))
-			}
-			if term.invalidNextHopExtra12070 {
-				return fmt.Errorf(
-					"policy-options policy-statement %q term %q then next-hop: unknown modifier %q",
-					name, term.Name, term.invalidNextHopExtraValue12070)
-			}
-			prependOperands := SplitPolicyASPathPrependOperands(term.ASPathPrepend)
-			for _, asn := range prependOperands {
-				if !ValidPolicyASPathPrependASN(asn) {
-					return fmt.Errorf(
-						"policy-options policy-statement %q term %q then as-path-prepend: invalid value %q: AS path prepend value %q is not an ASN in 1..4294967295 (canonical decimal digits only)",
-						name, term.Name, asn, asn)
-				}
-			}
-			if term.invalidASPathPrependExtra12070 {
-				return fmt.Errorf(
-					"policy-options policy-statement %q term %q then as-path-prepend: unknown modifier %q",
-					name, term.Name, term.invalidASPathPrependExtraValue12070)
-			}
-			if term.hasASPathPrependOperand12070 && len(prependOperands) == 0 {
-				return fmt.Errorf(
-					"policy-options policy-statement %q term %q then as-path-prepend: invalid value %q: AS path prepend value %q contains no ASN operands",
-					name, term.Name, "", "")
-			}
-			if err := validatePolicyThenValueOperands12513(cfg, name, term); err != nil {
+		}
+		if ps.DefaultThen != nil {
+			if err := validatePolicyTermThenOperandsStrict(cfg, name, ps.DefaultThen, false); err != nil {
 				return err
 			}
 		}
@@ -2790,11 +2786,58 @@ func validatePolicyThenOperandsStrict(cfg *Config) error {
 	return nil
 }
 
-// validatePolicyThenTailsStrict12517 hard-rejects a compiled policy term whose
-// `then` readers kept #12517 tail evidence: a token past a recognized action's
-// operands, an unknown packed action word, or a then-side from-match word the
-// inline reader would turn into a match or drop. Both readers record only the
-// first such token per term.
+func policyThenErrorPrefix19331(policy string, term *PolicyTerm, isTerm bool) string {
+	if isTerm && term != nil {
+		return fmt.Sprintf("policy-options policy-statement %q term %q", policy, term.Name)
+	}
+	return fmt.Sprintf("policy-options policy-statement %q", policy)
+}
+
+func validatePolicyTermThenOperandsStrict(cfg *Config, name string, term *PolicyTerm, isTerm bool) error {
+	if term == nil {
+		return nil
+	}
+	prefix := policyThenErrorPrefix19331(name, term, isTerm)
+	if (term.NextHop != "" && !ValidPolicyThenNextHop(term.NextHop)) ||
+		(term.hasNextHopOperand12070 && term.NextHop == "") {
+		return fmt.Errorf(
+			"%s then next-hop: invalid value %q: unsupported next-hop %q: %s",
+			prefix, term.NextHop, term.NextHop, policyThenNextHopUnsupportedReason(term.NextHop))
+	}
+	if term.invalidNextHopExtra12070 {
+		return fmt.Errorf(
+			"%s then next-hop: unknown modifier %q",
+			prefix, term.invalidNextHopExtraValue12070)
+	}
+	prependOperands := SplitPolicyASPathPrependOperands(term.ASPathPrepend)
+	for _, asn := range prependOperands {
+		if !ValidPolicyASPathPrependASN(asn) {
+			return fmt.Errorf(
+				"%s then as-path-prepend: invalid value %q: AS path prepend value %q is not an ASN in 1..4294967295 (canonical decimal digits only)",
+				prefix, asn, asn)
+		}
+	}
+	if term.invalidASPathPrependExtra12070 {
+		return fmt.Errorf(
+			"%s then as-path-prepend: unknown modifier %q",
+			prefix, term.invalidASPathPrependExtraValue12070)
+	}
+	if term.hasASPathPrependOperand12070 && len(prependOperands) == 0 {
+		return fmt.Errorf(
+			"%s then as-path-prepend: invalid value %q: AS path prepend value %q contains no ASN operands",
+			prefix, "", "")
+	}
+	if err := validatePolicyThenValueOperands12513(cfg, name, term, isTerm); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validatePolicyThenTailsStrict12517 hard-rejects a compiled policy term (or
+// statement-level DefaultThen, #19331) whose `then` readers kept #12517 tail
+// evidence: a token past a recognized action's operands, an unknown packed
+// action word, or a then-side from-match word the inline reader would turn
+// into a match or drop. Both readers record only the first such token per term.
 //
 // It runs after the #11780 next-policy and #11779 from-match gates, so their
 // more specific diagnostics win when one input trips both (a bare
@@ -2821,7 +2864,10 @@ func validatePolicyThenTailsStrict12517(cfg *Config) error {
 			if term == nil || !term.invalidPolicyThenTail12517 {
 				continue
 			}
-			return policyThenTailError12517(name, term)
+			return policyThenTailError12517(name, term, true)
+		}
+		if ps.DefaultThen != nil && ps.DefaultThen.invalidPolicyThenTail12517 {
+			return policyThenTailError12517(name, ps.DefaultThen, false)
 		}
 	}
 	return nil
@@ -2830,27 +2876,28 @@ func validatePolicyThenTailsStrict12517(cfg *Config) error {
 // policyThenTailError12517 words the kept evidence for the operator. Action
 // "then" means the token sat where an action belongs; any other action names
 // the statement whose operands the token followed.
-func policyThenTailError12517(policy string, term *PolicyTerm) error {
+func policyThenTailError12517(policy string, term *PolicyTerm, isTerm bool) error {
+	prefix := policyThenErrorPrefix19331(policy, term, isTerm)
 	action, value := term.invalidPolicyThenTailAction12517, term.invalidPolicyThenTailValue12517
 	switch {
 	case action == "then" && isPolicyThenFromWord12517(value):
 		return fmt.Errorf(
-			"policy-options policy-statement %q term %q then: %q is a from-match keyword, not a then action",
-			policy, term.Name, value)
+			"%s then: %q is a from-match keyword, not a then action",
+			prefix, value)
 	case action == "then":
 		return fmt.Errorf(
-			"policy-options policy-statement %q term %q then: unknown action %q",
-			policy, term.Name, value)
+			"%s then: unknown action %q",
+			prefix, value)
 	case policyTermClauseKeyword11779(value):
 		// A set-path replay nests a then-first term's `from` clause under
 		// the action (#12516); the reader never compiles it as a match.
 		return fmt.Errorf(
-			"policy-options policy-statement %q term %q then %s: unexpected %q clause after the action (not compiled as a match)",
-			policy, term.Name, action, value)
+			"%s then %s: unexpected %q clause after the action (not compiled as a match)",
+			prefix, action, value)
 	default:
 		return fmt.Errorf(
-			"policy-options policy-statement %q term %q then %s: unknown modifier %q",
-			policy, term.Name, action, value)
+			"%s then %s: unknown modifier %q",
+			prefix, action, value)
 	}
 }
 

@@ -198,6 +198,82 @@ var schemaRoutingOptions = &schemaNode{desc: "Routing options", children: map[st
 	}},
 }}
 
+// schemaRoutingPolicyThenChildren is the single source of truth for `then`
+// actions under both `policy-statement <p> term <t> then` and statement-level
+// (termless or trailing default) `policy-statement <p> then` (#19331). The two
+// parent `then` nodes remain distinct *schemaNode structs so pointer-identity
+// checks (#12516, #12674, #14425, #14433) keep telling term-level and
+// statement-level `then` apart, while sharing this one child map so schema
+// validation, completion, flat-run expansion, and compilation can never drift.
+var schemaRoutingPolicyThenChildren = map[string]*schemaNode{
+	// `then next policy` leaves this policy's remaining terms and
+	// default action, then continues at the next policy in the chain.
+	// `then next term` (#16872) skips to the next term of the same
+	// policy — the explicit spelling of modifier-only fall-through.
+	"next": {desc: "Continue with the next policy or next term", args: 1,
+		valueType: ValueEnumOf, valueDesc: "Policy continuation (policy) or next term (term)",
+		valueExamples: []string{"policy", "term"}, validator: ValidateEnum([]string{"policy", "term"}),
+		placeholder: "<policy|term>", children: nil},
+	"accept": {desc: "Accept route", children: nil},
+	"reject": {desc: "Reject route", children: nil},
+	"next-hop": {
+		desc: "Next hop (IPv4/IPv6 address | peer-address | self; Junos discard/reject/next-table are unsupported by FRR)",
+		args: 1, valueType: ValueIPAddress, valueDesc: "IPv4/IPv6 address, peer-address, or self",
+		valueExamples: []string{"192.0.2.1", "2001:db8::1", "peer-address", "self"},
+		validator:     ValidatePolicyThenNextHop, placeholder: "<address>", children: nil,
+	},
+	"load-balance": {desc: "Load balance", args: 1, placeholder: "<policy>", children: nil},
+	// #4688: type these three `then` leaves. Without a validator a
+	// non-numeric value (`then local-preference abc`) committed
+	// silently — the compiler's strconv.Atoi failed under an
+	// err==nil gate with no else, so HasLocalPreference stayed false
+	// and the FRR clause was never emitted (fail-open, no warning).
+	// A uint32-overflow value (`then local-preference 42949672960`)
+	// parsed as int64 in the compiler, rendered, then FRR (u32)
+	// rejected it at frr-reload and aborted the WHOLE reload
+	// (fable-167 R-1 class). ValidateInteger(0, maxWireU32) gates
+	// local-preference/metric at commit — naming the leaf — so a
+	// bad value never reaches FRR. metric-type is the OSPF external
+	// route type, valid values 1 or 2.
+	"local-preference": {desc: "Local preference", args: 1, placeholder: "<value>",
+		valueType: ValueInteger, valueDesc: "Local preference (0..4294967295)",
+		valueExamples: []string{"100", "200"}, validator: ValidateInteger(0, maxWireU32), children: nil},
+	"metric": {desc: "Metric", args: 1, placeholder: "<value>",
+		valueType: ValueInteger, valueDesc: "Metric (0..4294967295)",
+		valueExamples: []string{"5", "100"}, validator: ValidateInteger(0, maxWireU32), children: nil},
+	"metric-type": {desc: "Metric type", args: 1, placeholder: "<type>",
+		valueType: ValueInteger, valueDesc: "OSPF external metric type (1 or 2)",
+		valueExamples: []string{"1", "2"}, validator: ValidateInteger(1, 2), children: nil},
+	// `then community` supports the Junos community operations
+	// (add | delete | set | none) plus the legacy bare
+	// `then community <value>` (= replace). multi:true packs the
+	// optional operation keyword and the value onto one leaf's
+	// Keys (`community add 65000:100`, `community none`,
+	// `community 65000:100`); the compiler interprets the first
+	// token as the operation when it is add/delete/set/none and
+	// otherwise treats it as a bare replace value (#2848).
+	"community": {desc: "Community (add | delete | set | none | <value>)", args: 1, multi: true, groupReplace: true, placeholder: "<add|delete|set|none|community>", refuseNonLeafBlockChildren: true, children: nil},
+	// `then as-path-prepend "<asn> <asn> ..."` prepends the listed
+	// ASNs to the advertised AS_PATH (FRR `set as-path prepend`).
+	// multi:true so a quoted "65001 65001" or bracketed
+	// [ 65001 65001 ] list keeps EVERY ASN (order + repetition
+	// matter — repeating the ASN is the whole mechanism); a
+	// single-value leaf would drop all but the first (#2892).
+	"as-path-prepend": {
+		desc: "AS path prepend", args: 1, multi: true, groupReplace: true,
+		valueType: ValueInteger, valueDesc: "ASN (1..4294967295; decimal digits)",
+		valueExamples: []string{"65001", "4294967295"},
+		validator:     ValidatePolicyASPathPrependASN, placeholder: "<asn>",
+		allChildKeysAreValues: true, refuseNonLeafBlockChildren: true, children: nil,
+	},
+	// #4919: type `then origin` as an enum. Without a validator a
+	// non-control invalid token (e.g. `igpp`) passed the #4498
+	// sanitize belt and reached FRR verbatim, failing the route-map
+	// grammar at frr-reload and stalling the WHOLE managed section.
+	// FRR `set origin` accepts only igp | egp | incomplete.
+	"origin": {desc: "Origin", args: 1, valueType: ValueEnumOf, valueDesc: "BGP origin (igp | egp | incomplete)", valueExamples: []string{"igp", "egp", "incomplete"}, validator: ValidateEnum([]string{"igp", "egp", "incomplete"}), placeholder: "<origin>", children: nil},
+}
+
 var schemaPolicyOptions = &schemaNode{desc: "Policy options", children: map[string]*schemaNode{
 	"prefix-list": {desc: "Prefix list", args: 1, placeholder: "<name>", keyValidator: ValidateFRRPrefixListName, children: nil},
 	"community": {desc: "Community", args: 1, placeholder: "<name>", keyValidator: ValidateFRRObjectName, closedWorld: true, children: map[string]*schemaNode{
@@ -239,88 +315,14 @@ var schemaPolicyOptions = &schemaNode{desc: "Policy options", children: map[stri
 				"community":    {desc: "Community", args: 1, multi: true, placeholder: "<community>", children: nil},
 				"as-path":      {desc: "AS path", args: 1, multi: true, placeholder: "<name>", children: nil},
 			}},
-			// parsePolicyTermChildren consumes this chain through
-			// expandFlatRun; commit validation must inspect the same actions.
-			"then": {desc: "Action", packedFlatRun: true, children: map[string]*schemaNode{
-				// `then next policy` leaves this policy's remaining terms and
-				// default action, then continues at the next policy in the chain.
-				// `then next term` (#16872) skips to the next term of the same
-				// policy — the explicit spelling of modifier-only fall-through.
-				"next": {desc: "Continue with the next policy or next term", args: 1,
-					valueType: ValueEnumOf, valueDesc: "Policy continuation (policy) or next term (term)",
-					valueExamples: []string{"policy", "term"}, validator: ValidateEnum([]string{"policy", "term"}),
-					placeholder: "<policy|term>", children: nil},
-				"accept": {desc: "Accept route", children: nil},
-				"reject": {desc: "Reject route", children: nil},
-				"next-hop": {
-					desc: "Next hop (IPv4/IPv6 address | peer-address | self; Junos discard/reject/next-table are unsupported by FRR)",
-					args: 1, valueType: ValueIPAddress, valueDesc: "IPv4/IPv6 address, peer-address, or self",
-					valueExamples: []string{"192.0.2.1", "2001:db8::1", "peer-address", "self"},
-					validator:     ValidatePolicyThenNextHop, placeholder: "<address>", children: nil,
-				},
-				"load-balance": {desc: "Load balance", args: 1, placeholder: "<policy>", children: nil},
-				// #4688: type these three `then` leaves. Without a validator a
-				// non-numeric value (`then local-preference abc`) committed
-				// silently — the compiler's strconv.Atoi failed under an
-				// err==nil gate with no else, so HasLocalPreference stayed false
-				// and the FRR clause was never emitted (fail-open, no warning).
-				// A uint32-overflow value (`then local-preference 42949672960`)
-				// parsed as int64 in the compiler, rendered, then FRR (u32)
-				// rejected it at frr-reload and aborted the WHOLE reload
-				// (fable-167 R-1 class). ValidateInteger(0, maxWireU32) gates
-				// local-preference/metric at commit — naming the leaf — so a
-				// bad value never reaches FRR. metric-type is the OSPF external
-				// route type, valid values 1 or 2.
-				"local-preference": {desc: "Local preference", args: 1, placeholder: "<value>",
-					valueType: ValueInteger, valueDesc: "Local preference (0..4294967295)",
-					valueExamples: []string{"100", "200"}, validator: ValidateInteger(0, maxWireU32), children: nil},
-				"metric": {desc: "Metric", args: 1, placeholder: "<value>",
-					valueType: ValueInteger, valueDesc: "Metric (0..4294967295)",
-					valueExamples: []string{"5", "100"}, validator: ValidateInteger(0, maxWireU32), children: nil},
-				"metric-type": {desc: "Metric type", args: 1, placeholder: "<type>",
-					valueType: ValueInteger, valueDesc: "OSPF external metric type (1 or 2)",
-					valueExamples: []string{"1", "2"}, validator: ValidateInteger(1, 2), children: nil},
-				// `then community` supports the Junos community operations
-				// (add | delete | set | none) plus the legacy bare
-				// `then community <value>` (= replace). multi:true packs the
-				// optional operation keyword and the value onto one leaf's
-				// Keys (`community add 65000:100`, `community none`,
-				// `community 65000:100`); the compiler interprets the first
-				// token as the operation when it is add/delete/set/none and
-				// otherwise treats it as a bare replace value (#2848).
-				"community": {desc: "Community (add | delete | set | none | <value>)", args: 1, multi: true, groupReplace: true, placeholder: "<add|delete|set|none|community>", refuseNonLeafBlockChildren: true, children: nil},
-				// `then as-path-prepend "<asn> <asn> ..."` prepends the listed
-				// ASNs to the advertised AS_PATH (FRR `set as-path prepend`).
-				// multi:true so a quoted "65001 65001" or bracketed
-				// [ 65001 65001 ] list keeps EVERY ASN (order + repetition
-				// matter — repeating the ASN is the whole mechanism); a
-				// single-value leaf would drop all but the first (#2892).
-				"as-path-prepend": {
-					desc: "AS path prepend", args: 1, multi: true, groupReplace: true,
-					valueType: ValueInteger, valueDesc: "ASN (1..4294967295; decimal digits)",
-					valueExamples: []string{"65001", "4294967295"},
-					validator:     ValidatePolicyASPathPrependASN, placeholder: "<asn>",
-					allChildKeysAreValues: true, refuseNonLeafBlockChildren: true, children: nil,
-				},
-				// #4919: type `then origin` as an enum. Without a validator a
-				// non-control invalid token (e.g. `igpp`) passed the #4498
-				// sanitize belt and reached FRR verbatim, failing the route-map
-				// grammar at frr-reload and stalling the WHOLE managed section.
-				// FRR `set origin` accepts only igp | egp | incomplete.
-				"origin": {desc: "Origin", args: 1, valueType: ValueEnumOf, valueDesc: "BGP origin (igp | egp | incomplete)", valueExamples: []string{"igp", "egp", "incomplete"}, validator: ValidateEnum([]string{"igp", "egp", "incomplete"}), placeholder: "<origin>", children: nil},
-			}},
+			// parsePolicyThenNode consumes this chain through expandFlatRun;
+			// commit validation must inspect the same actions.
+			"then": {desc: "Action", packedFlatRun: true, children: schemaRoutingPolicyThenChildren},
 		}},
-		// #8807-followup: compiler_routing.go:908 ITERATES this node's children
-		// ("Default action at the policy level"), so it is a container the
-		// schema declared as a bare leaf. Nothing was dropped — the compiler
-		// never consulted the schema here — but `policy-statement <p> then
-		// <TAB>` offered nothing, so the default action was undiscoverable
-		// through `?` help. Declaring the two arms the compiler actually
-		// reads makes completion match compilation.
-		"then": {desc: "Default action", children: map[string]*schemaNode{
-			"accept": {desc: "Accept routes not matched by any term", children: nil},
-			"reject": {desc: "Reject routes not matched by any term", children: nil},
-		}},
+		// #19331: statement-level (termless or trailing default) `then` shares
+		// the exact same action set and packedFlatRun grammar as term-level
+		// `then`, compiled onto PolicyStatement.DefaultThen via parsePolicyThenNode.
+		"then": {desc: "Default action", packedFlatRun: true, children: schemaRoutingPolicyThenChildren},
 	}},
 }}
 

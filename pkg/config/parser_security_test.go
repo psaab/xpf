@@ -3755,6 +3755,9 @@ func TestPolicyStatementSetSyntax(t *testing.T) {
 	if lb == nil {
 		t.Fatal("lb not found")
 	}
+	if lb.DefaultThen == nil || lb.DefaultThen.LoadBalance != "consistent-hash" {
+		t.Errorf("lb statement-level then load-balance = %+v, want consistent-hash (#19331)", lb.DefaultThen)
+	}
 }
 
 func TestPolicyStatementRouteMapAttributesSetSyntax(t *testing.T) {

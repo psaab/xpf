@@ -446,9 +446,15 @@ func (m *Manager) renderQNHMetricPolicyVariantCluster15158(po *config.PolicyOpti
 	rules, next := renderQNHMetricTerms11447(scope, routeMap, 10)
 	definitions, body, seq := m.renderPolicyTermSequencesWithDefinitions(variantPO, routeMap, routeMap, policy, next)
 	hasNextPolicy := policyHasNextPolicyTerm(policy)
+	hasExplicitDefault := policy.DefaultAction == "accept" || policy.DefaultAction == "reject"
+	hasNonTermDefault := policy.HasNonTerminatingDefaultThen()
+	defaultThenSeq := seq
+	if hasNonTermDefault {
+		seq += 10
+	}
 	if hasNextPolicy {
 		nextPolicySequence := seq
-		if policy.DefaultAction == "accept" || policy.DefaultAction == "reject" {
+		if hasExplicitDefault {
 			nextPolicySequence += 10
 		}
 		body = renderNextPolicyTarget(body, nextPolicySequence)
@@ -460,6 +466,11 @@ func (m *Manager) renderQNHMetricPolicyVariantCluster15158(po *config.PolicyOpti
 	}
 	b.WriteString(rules)
 	b.WriteString(body)
+	if hasNonTermDefault {
+		fmt.Fprintf(&b, "route-map %s permit %d\n", frrName(routeMap), defaultThenSeq)
+		renderPolicyThenSetClauses(&b, variantPO, routeMap, policy.DefaultThen)
+		b.WriteString(" on-match next\nexit\n")
+	}
 	trailingAction := "deny"
 	switch policy.DefaultAction {
 	case "accept":
@@ -467,8 +478,12 @@ func (m *Manager) renderQNHMetricPolicyVariantCluster15158(po *config.PolicyOpti
 	case "reject":
 		trailingAction = "deny"
 	}
-	fmt.Fprintf(&b, "route-map %s %s %d\nexit\n", frrName(routeMap), trailingAction, seq)
-	if hasNextPolicy && (policy.DefaultAction == "accept" || policy.DefaultAction == "reject") {
+	fmt.Fprintf(&b, "route-map %s %s %d\n", frrName(routeMap), trailingAction, seq)
+	if policy.DefaultAction == "accept" && policy.DefaultThen != nil {
+		renderPolicyThenSetClauses(&b, variantPO, routeMap, policy.DefaultThen)
+	}
+	b.WriteString("exit\n")
+	if hasNextPolicy && hasExplicitDefault {
 		fmt.Fprintf(&b, "route-map %s deny %d\nexit\n", frrName(routeMap), seq+10)
 	}
 	return b.String()

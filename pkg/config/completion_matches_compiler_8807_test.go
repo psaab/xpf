@@ -55,10 +55,14 @@ func TestCompletionMatchesCompiler8807(t *testing.T) {
 				"already know it", af, len(got), got)
 		}
 	}
-	if got := comp(t, "policy-options", "policy-statement", "ps1", "then", ""); len(got) != 2 ||
-		!has(got, "accept") || !has(got, "reject") {
-		t.Errorf("`policy-statement <p> then <TAB>` offered %v, want exactly accept+reject — "+
-			"the compiler iterates this node's children and reads those two", got)
+	// #19331: statement-level `policy-statement <p> then` now shares the exact
+	// same action set as `policy-statement <p> term <t> then` (all 11 actions).
+	stmtThen := comp(t, "policy-options", "policy-statement", "ps1", "then", "")
+	termThen := comp(t, "policy-options", "policy-statement", "ps1", "term", "t1", "then", "")
+	if len(stmtThen) != len(termThen) || !has(stmtThen, "accept") || !has(stmtThen, "reject") ||
+		!has(stmtThen, "next-hop") || !has(stmtThen, "local-preference") || !has(stmtThen, "load-balance") {
+		t.Errorf("`policy-statement <p> then <TAB>` offered %v, want same 11 actions as `term <t> then <TAB>` (%v) (#19331)",
+			stmtThen, termThen)
 	}
 
 	// ---- half 2: the CONTROL, which is what makes half 1 a measurement ----

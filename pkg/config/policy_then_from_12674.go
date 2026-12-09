@@ -1,17 +1,24 @@
 package config
 
+import "slices"
+
 // policyStatementThenFromSplit12674 locates a `from` clause following the
 // policy-level default `then` action. That path has no term container, so the
-// SetPath schema walk otherwise nests `from` under accept/reject and the
-// compiler never observes it.
-func policyStatementThenFromSplit12674(path []string, grouped []bool) (thenAt, fromAt int) {
+// SetPath schema walk otherwise nests `from` under the preceding action and the
+// compiler never observes it. Shares scanPolicyThenFromSplit12516 (#19331) so
+// statement-level `then` modifiers (including a community literally named
+// `from`) are scanned identically to term-level `then`.
+func policyStatementThenFromSplit12674(path []string, quoted, grouped []bool) (thenAt, fromAt int, err error) {
+	if !slices.Contains(path, "from") {
+		return -1, -1, nil
+	}
 	thenSchema := policyStatementThenSchema8939()
 	schema := setSchema
 	thenAt = -1
 	for i := 0; i < len(path); {
 		child := schemaChildFor(schema, path[i])
 		if child == nil {
-			return -1, -1
+			return -1, -1, nil
 		}
 		if child == thenSchema {
 			thenAt = i
@@ -21,14 +28,10 @@ func policyStatementThenFromSplit12674(path []string, grouped []bool) (thenAt, f
 		schema = child
 	}
 	if thenAt < 0 {
-		return -1, -1
+		return -1, -1, nil
 	}
-	for i := thenAt + 1; i < len(path); i++ {
-		if path[i] == "from" {
-			return thenAt, i
-		}
-	}
-	return thenAt, -1
+	fromAt, err = scanPolicyThenFromSplit12516(path, quoted, grouped, thenAt)
+	return thenAt, fromAt, err
 }
 
 // setPolicyStatementThenFrom12674 replays a policy-level then-first line as a

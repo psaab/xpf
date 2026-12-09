@@ -110,47 +110,48 @@ func readPolicyThenCommunityValues12513(term *PolicyTerm, dst, keys []string, br
 // evidence kept by parsePolicyTermInlineKeys, then applies the schema
 // validators to the compiled local-preference, metric, metric-type, and
 // origin values.
-func validatePolicyThenValueOperands12513(cfg *Config, policy string, term *PolicyTerm) error {
+func validatePolicyThenValueOperands12513(cfg *Config, policy string, term *PolicyTerm, isTerm bool) error {
+	prefix := policyThenErrorPrefix19331(policy, term, isTerm)
 	if leaf := term.invalidThenOperand12513; leaf != "" {
 		value := term.invalidThenOperandValue12513
 		return fmt.Errorf(
-			"policy-options policy-statement %q term %q then %s: invalid value %q: %s",
-			policy, term.Name, leaf, value, policyThenOperandReason12513(cfg, leaf, value))
+			"%s then %s: invalid value %q: %s",
+			prefix, leaf, value, policyThenOperandReason12513(cfg, leaf, value))
 	}
 	if term.HasLocalPreference {
-		if err := checkPolicyThenOperand12513(cfg, policy, term.Name, "local-preference", strconv.Itoa(term.LocalPreference)); err != nil {
+		if err := checkPolicyThenOperand12513(cfg, prefix, "local-preference", strconv.Itoa(term.LocalPreference)); err != nil {
 			return err
 		}
 	}
 	if term.HasMetric {
-		if err := checkPolicyThenOperand12513(cfg, policy, term.Name, "metric", strconv.Itoa(term.Metric)); err != nil {
+		if err := checkPolicyThenOperand12513(cfg, prefix, "metric", strconv.Itoa(term.Metric)); err != nil {
 			return err
 		}
 	}
 	if term.MetricType != 0 {
-		if err := checkPolicyThenOperand12513(cfg, policy, term.Name, "metric-type", strconv.Itoa(term.MetricType)); err != nil {
+		if err := checkPolicyThenOperand12513(cfg, prefix, "metric-type", strconv.Itoa(term.MetricType)); err != nil {
 			return err
 		}
 	}
 	if term.Origin != "" {
-		if err := checkPolicyThenOperand12513(cfg, policy, term.Name, "origin", term.Origin); err != nil {
+		if err := checkPolicyThenOperand12513(cfg, prefix, "origin", term.Origin); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func checkPolicyThenOperand12513(cfg *Config, policy, termName, leaf, value string) error {
+func checkPolicyThenOperand12513(cfg *Config, prefix, leaf, value string) error {
 	validate := policyThenLeafValidator12513(leaf)
 	if validate == nil {
 		return fmt.Errorf(
-			"policy-options policy-statement %q term %q then %s: the schema declares no validator for this leaf",
-			policy, termName, leaf)
+			"%s then %s: the schema declares no validator for this leaf",
+			prefix, leaf)
 	}
 	if err := validate(value); err != nil {
 		return fmt.Errorf(
-			"policy-options policy-statement %q term %q then %s: invalid value %q: %v",
-			policy, termName, leaf, value, err)
+			"%s then %s: invalid value %q: %v",
+			prefix, leaf, value, err)
 	}
 	return nil
 }

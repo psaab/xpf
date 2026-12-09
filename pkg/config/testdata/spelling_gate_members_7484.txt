@@ -431,8 +431,17 @@ flag (read, but value-less)	policy-options policy-statement <*> term <*> then ne
 COMPARED	policy-options policy-statement <*> term <*> then next-hop
 COMPARED	policy-options policy-statement <*> term <*> then origin
 flag (read, but value-less)	policy-options policy-statement <*> term <*> then reject
-flag (read, but value-less)	policy-options policy-statement <*> then accept
-flag (read, but value-less)	policy-options policy-statement <*> then reject
+COMPARED	policy-options policy-statement <*> then accept
+COMPARED	policy-options policy-statement <*> then as-path-prepend
+COMPARED	policy-options policy-statement <*> then community
+COMPARED	policy-options policy-statement <*> then load-balance
+COMPARED	policy-options policy-statement <*> then local-preference
+COMPARED	policy-options policy-statement <*> then metric
+COMPARED	policy-options policy-statement <*> then metric-type
+flag (read, but value-less)	policy-options policy-statement <*> then next
+COMPARED	policy-options policy-statement <*> then next-hop
+COMPARED	policy-options policy-statement <*> then origin
+COMPARED	policy-options policy-statement <*> then reject
 advisory (read, value ignored, warning says so)	protocols bgp authentication-algorithm
 COMPARED	protocols bgp authentication-key
 advisory (read, value ignored, warning says so)	protocols bgp authentication-key-chain

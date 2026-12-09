@@ -2727,3 +2727,31 @@ form from the same resolved sources (`redistributeEntries`) the other routers us
   own AS. `TestRenderBGPRemovePrivateAll15202` pins both address
   families, the iBGP omission belt, the non-flag control, and the
   local `vtysh -C` grammar acceptance of the `all` spelling.
+- **Statement-level `policy-statement then` modifiers (#19331).**
+  `PolicyStatement.DefaultThen` carries statement-level `then` modifiers
+  (`next-hop`, `local-preference`, `metric`, `metric-type`, `community`,
+  `as-path-prepend`, `origin`, `load-balance`, `next term`/`next policy`,
+  `unknown-then`) using the exact same `renderPolicyThenSetClauses` SSOT as
+  named `term`s across standalone route-maps (`policy_render.go`),
+  multi-policy chains (`route_map_chain.go`), and QNH metric variants
+  (`qnh_metric_11447.go`):
+  - Terminating statement-level `then` (`DefaultAction` = `accept`/`reject`,
+    e.g. `then { local-preference 200; accept; }`) attaches `set` clauses
+    directly to the explicit default sequence (no extra sequence; `reject`
+    denies without `set` clauses).
+  - Non-terminating statement-level `then` (`DefaultAction == ""`, e.g.
+    `then { next-hop self; }` or `then { load-balance consistent-hash; }`)
+    emits one `permit` sequence with `set` clauses and `on-match next` before
+    the protocol fallback (or carved `#15157` BGP-only pair, or next chain
+    member), matching `config.RouteMapSequenceCount`'s `+1` accounting; terms
+    with `then next policy` jump over it to the protocol fallback.
+  - `resolveECMP` (`config_render.go`) and `pkg/daemon`'s
+    `consistentHashConfigured` (`daemon_ipmon.go`) inspect
+    `DefaultThen.LoadBalance` alongside `Terms` (excluding `reject` terms and
+    `DefaultAction == "reject"` defaults, and guarding nil statement entries)
+    so termless `forwarding-table export` policies enable ECMP
+    (`maximum-paths 64` and `consistent-hash` / `fib_multipath_hash_policy=1`)
+    without failing open on rejected or fail-closed policies.
+  - `policy_chain_narrowed_deny_10129.go` treats `DefaultThen != nil` as
+    non-empty (fall-through) and `protocols_render_rip_group_16625.go` fails
+    closed (`ok=false`) when `DefaultThen` carries `UnknownThen` or `NextHop`.

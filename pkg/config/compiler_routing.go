@@ -1891,34 +1891,31 @@ func compilePolicyOptions(node *Node, po *PolicyOptionsConfig) error {
 				// strict and forces every term to reject on tolerant loads.
 				ps.UnknownTo = append(ps.UnknownTo, policyStatementUnknownFrom11779(prop)...)
 			case "then":
-				// Default action at the policy level. #8939: the only two
-				// leaves here are `accept` and `reject`, which are mutually
-				// exclusive, so a flat run of both is not a command an
-				// operator writes -- but the two spellings disagreed about
-				// which one won (split last-wins `reject`, packed `accept`),
-				// and a spelling difference on a contradictory input is still
-				// a spelling difference.
-				// #12674: packed `then accept from ...` keeps the trailing
-				// clause on this node, not the policy-statement node. Preserve
-				// it in UnknownFrom so strict and tolerant policy gates reject.
-				parsePolicyStatementInlineKeys11779(ps, prop.Keys)
-				for _, ac := range prop.Children {
-					parsePolicyStatementInlineKeys11779(ps, ac.Keys)
-				}
-				for _, ac := range expandFlatRun(prop.Children, policyStatementThenSchema8939()) {
-					switch ac.Name() {
-					case "accept":
-						recordPolicyDefaultAction14433(ps, "accept")
-					case "reject":
-						recordPolicyDefaultAction14433(ps, "reject")
-					}
-				}
-				if len(prop.Keys) >= 2 && (prop.Keys[1] == "accept" || prop.Keys[1] == "reject") {
-					recordPolicyDefaultAction14433(ps, prop.Keys[1])
-				}
+				// #19331: statement-level (termless or trailing default) `then`
+				// uses the exact same schema, flat-run expansion, and inline
+				// action readers as term-level `then` so modifiers (`next-hop`,
+				// `local-preference`, `metric`, `metric-type`, `community`,
+				// `as-path-prepend`, `origin`, `load-balance`, `next`) are
+				// compiled, validated, and rendered with zero drift from terms.
+				// #12674/#16569 statement-level `from`/`to` tails are still
+				// captured onto ps.UnknownFrom / ps.UnknownTo.
+				dt := ensurePolicyStatementDefaultThen19331(ps)
+				prevActions := len(dt.TerminalActions)
+				parsePolicyThenNode19331(dt, prop, policyStatementThenSchema8939(), ps)
+				syncPolicyStatementDefaultThen19331(ps, dt, prevActions)
 			}
 		}
-		parsePolicyStatementInlineKeys11779(ps, instanceValueTail(inst.node, inst.name))
+		if tail := instanceValueTail(inst.node, inst.name); len(tail) > 0 {
+			offset := len(inst.node.Keys) - len(tail)
+			var bracketed, quoted []bool
+			if len(inst.node.KeysBracketed) == len(inst.node.Keys) {
+				bracketed = inst.node.KeysBracketed[offset:]
+			}
+			if len(inst.node.KeysQuoted) == len(inst.node.Keys) {
+				quoted = inst.node.KeysQuoted[offset:]
+			}
+			parsePolicyStatementInlineTail19331(ps, tail, bracketed, quoted, inst.node.BracketedClosed)
+		}
 		// #5824: NO unconditional overwrite here — ps is the SHARED map entry, so
 		// this instance's contributions are already merged into any earlier
 		// same-name block's terms/actions in authored order.
@@ -1942,29 +1939,223 @@ func resolvePolicyCommunityOperands(cfg *Config) {
 			continue
 		}
 		for _, term := range ps.Terms {
-			if term == nil {
+			resolvePolicyTermCommunityOperands(po, term)
+		}
+		resolvePolicyTermCommunityOperands(po, ps.DefaultThen)
+	}
+}
+
+func resolvePolicyTermCommunityOperands(po *PolicyOptionsConfig, term *PolicyTerm) {
+	if term == nil {
+		return
+	}
+	// #15665: resolve each value-carrying action independently.
+	// Community (set/bare) and CommunityAdd (add) can coexist with
+	// each other and with CommunityDelete. Each action keeps its
+	// own failure flag: CommunityResolutionFailed for set/bare,
+	// CommunityAddResolutionFailed for add.
+	term.CommunityResolutionFailed = false
+	term.CommunityAddResolutionFailed = false
+	if term.CommunityAdd != "" {
+		if value, ok := ResolveCommunityValueTokens(po, term.CommunityAdd); ok {
+			term.CommunityAdd = value
+		} else {
+			term.CommunityAddResolutionFailed = true
+		}
+	}
+	if term.Community != "" {
+		if value, ok := ResolveCommunityValueTokens(po, term.Community); ok {
+			term.Community = value
+		} else {
+			term.CommunityResolutionFailed = true
+		}
+	}
+}
+
+func ensurePolicyStatementDefaultThen19331(ps *PolicyStatement) *PolicyTerm {
+	if ps.DefaultThen != nil {
+		return ps.DefaultThen
+	}
+	dt := &PolicyTerm{Action: ps.DefaultAction}
+	if len(ps.DefaultActionsSeen) > 0 {
+		dt.TerminalActions = append([]string(nil), ps.DefaultActionsSeen...)
+	}
+	return dt
+}
+
+func policyDefaultThenHasContent19331(t *PolicyTerm) bool {
+	if t == nil {
+		return false
+	}
+	return t.NextHop != "" ||
+		t.LoadBalance != "" ||
+		t.HasLocalPreference ||
+		t.HasMetric ||
+		t.MetricType != 0 ||
+		t.Community != "" ||
+		t.CommunityOp != "" ||
+		t.CommunityAdd != "" ||
+		len(t.CommunityDelete) > 0 ||
+		len(t.ASPathPrepend) > 0 ||
+		t.Origin != "" ||
+		t.NextPolicy ||
+		t.NextTerm ||
+		len(t.UnknownThen) > 0 ||
+		t.hasNextHopOperand12070 ||
+		t.hasASPathPrependOperand12070 ||
+		t.invalidNextHopExtra12070 ||
+		t.invalidASPathPrependExtra12070 ||
+		t.invalidThenOperand12513 != "" ||
+		t.invalidPolicyThenTail12517 ||
+		t.quotedThenNextHopReject12517 ||
+		t.invalidNextPolicy11780
+}
+
+func syncPolicyStatementDefaultThen19331(ps *PolicyStatement, dt *PolicyTerm, prevActions int) {
+	if ps == nil || dt == nil {
+		return
+	}
+	for _, a := range dt.TerminalActions[prevActions:] {
+		recordPolicyDefaultAction14433(ps, a)
+	}
+	if dt.quotedThenNextHopReject12517 {
+		ps.DefaultAction = "reject"
+	}
+	dt.Action = ps.DefaultAction
+	if policyDefaultThenHasContent19331(dt) {
+		ps.DefaultThen = dt
+	} else {
+		ps.DefaultThen = nil
+	}
+}
+
+func parsePolicyStatementInlineTail19331(ps *PolicyStatement, keys []string, bracketed, quoted []bool, bracketedClosed bool) {
+	if ps == nil || len(keys) == 0 {
+		return
+	}
+	dt := ensurePolicyStatementDefaultThen19331(ps)
+	prevActions := len(dt.TerminalActions)
+	parsePolicyTermInlineKeysWithStmt(dt, ps, keys, bracketed, quoted, bracketedClosed)
+	syncPolicyStatementDefaultThen19331(ps, dt, prevActions)
+}
+
+func recordPolicyStatementTrailingClause19331(stmt *PolicyStatement, node *Node, start int) {
+	if stmt == nil || node == nil {
+		return
+	}
+	recordFromKeys := func(keys []string, fromIdx int) {
+		for i := fromIdx; i < len(keys); i++ {
+			switch keys[i] {
+			case "from":
+				if i+1 >= len(keys) || keys[i+1] == "then" || keys[i+1] == "from" || keys[i+1] == "to" {
+					stmt.UnknownFrom = append(stmt.UnknownFrom, policyFromMissingPredicate11779)
+				} else {
+					stmt.UnknownFrom = append(stmt.UnknownFrom, keys[i+1])
+				}
+			case "to":
+				if i+1 >= len(keys) || keys[i+1] == "then" || keys[i+1] == "from" || keys[i+1] == "to" {
+					stmt.UnknownTo = append(stmt.UnknownTo, policyFromMissingPredicate11779)
+				} else {
+					stmt.UnknownTo = append(stmt.UnknownTo, keys[i+1])
+				}
+			}
+		}
+	}
+	var scanChild func(*Node)
+	scanChild = func(child *Node) {
+		if child == nil {
+			return
+		}
+		switch child.Name() {
+		case "from":
+			stmt.UnknownFrom = append(stmt.UnknownFrom, policyStatementUnknownFrom11779(child)...)
+		case "to":
+			stmt.UnknownTo = append(stmt.UnknownTo, policyStatementUnknownFrom11779(child)...)
+		default:
+			recordFromKeys(child.Keys, 0)
+			for _, gc := range child.Children {
+				scanChild(gc)
+			}
+		}
+	}
+	if start < len(node.Keys) {
+		recordFromKeys(node.Keys, start)
+	}
+	for _, child := range node.Children {
+		scanChild(child)
+	}
+}
+
+// recordPolicyStatementCommunityTail19331 scans a statement-level `then
+// community` node beyond its operation + operand(s) for trailing `from`/`to`
+// clauses, without mistaking a community literally named `from` or `to` for a
+// match clause.
+func recordPolicyStatementCommunityTail19331(stmt *PolicyStatement, node *Node) {
+	if stmt == nil || node == nil || len(node.Keys) == 0 {
+		return
+	}
+	var vals []string
+	var bracketed []bool
+	var collect func(*Node, int)
+	collect = func(cur *Node, start int) {
+		if cur == nil {
+			return
+		}
+		for i := start; i < len(cur.Keys); i++ {
+			if start == 1 && cur.Keys[i] == cur.Keys[0] && !cur.KeyQuoted(i) {
 				continue
 			}
-			// #15665: resolve each value-carrying action independently.
-			// Community (set/bare) and CommunityAdd (add) can coexist with
-			// each other and with CommunityDelete. Each action keeps its
-			// own failure flag: CommunityResolutionFailed for set/bare,
-			// CommunityAddResolutionFailed for add.
-			term.CommunityResolutionFailed = false
-			term.CommunityAddResolutionFailed = false
-			if term.CommunityAdd != "" {
-				if value, ok := ResolveCommunityValueTokens(po, term.CommunityAdd); ok {
-					term.CommunityAdd = value
-				} else {
-					term.CommunityAddResolutionFailed = true
-				}
+			if cur.Keys[i] == "" {
+				continue
 			}
-			if term.Community != "" {
-				if value, ok := ResolveCommunityValueTokens(po, term.Community); ok {
-					term.Community = value
-				} else {
-					term.CommunityResolutionFailed = true
-				}
+			vals = append(vals, cur.Keys[i])
+			bracketed = append(bracketed, cur.KeyBracketed(i))
+		}
+		for _, child := range cur.Children {
+			collect(child, 0)
+		}
+	}
+	collect(node, 1)
+	if len(vals) == 0 {
+		return
+	}
+	start := 0
+	end := 0
+	switch vals[0] {
+	case "none":
+		end = 1
+	case "add", "delete", "set":
+		start = 1
+		if start >= len(vals) {
+			return
+		}
+		end = start + 1
+		if bracketed[start] {
+			for end < len(vals) && bracketed[end] {
+				end++
+			}
+		}
+	default:
+		end = 1
+		if bracketed[0] {
+			for end < len(vals) && bracketed[end] {
+				end++
+			}
+		}
+	}
+	for i := end; i < len(vals); i++ {
+		switch vals[i] {
+		case "from":
+			if i+1 >= len(vals) || vals[i+1] == "then" || vals[i+1] == "from" || vals[i+1] == "to" {
+				stmt.UnknownFrom = append(stmt.UnknownFrom, policyFromMissingPredicate11779)
+			} else {
+				stmt.UnknownFrom = append(stmt.UnknownFrom, vals[i+1])
+			}
+		case "to":
+			if i+1 >= len(vals) || vals[i+1] == "then" || vals[i+1] == "from" || vals[i+1] == "to" {
+				stmt.UnknownTo = append(stmt.UnknownTo, policyFromMissingPredicate11779)
+			} else {
+				stmt.UnknownTo = append(stmt.UnknownTo, vals[i+1])
 			}
 		}
 	}
@@ -1997,39 +2188,6 @@ func recordPolicyDefaultAction14433(stmt *PolicyStatement, action string) {
 		}
 	}
 	stmt.DefaultActionsSeen = append(stmt.DefaultActionsSeen, action)
-}
-
-// parsePolicyStatementInlineKeys11779 records policy-level clauses packed
-// onto the named policy-statement node. Policy-level `from`/`to` have no typed
-// representation in the FRR compiler, so every such clause must remain
-// visible to the strict reject / tolerant fail-closed gate (#11779/#16569).
-func parsePolicyStatementInlineKeys11779(stmt *PolicyStatement, keys []string) {
-	if stmt == nil {
-		return
-	}
-	for i := range keys {
-		switch keys[i] {
-		case "from":
-			if i+1 >= len(keys) || keys[i+1] == "then" || keys[i+1] == "from" || keys[i+1] == "to" {
-				stmt.UnknownFrom = append(stmt.UnknownFrom, policyFromMissingPredicate11779)
-				continue
-			}
-			stmt.UnknownFrom = append(stmt.UnknownFrom, keys[i+1])
-		case "to":
-			if i+1 >= len(keys) || keys[i+1] == "then" || keys[i+1] == "from" || keys[i+1] == "to" {
-				stmt.UnknownTo = append(stmt.UnknownTo, policyFromMissingPredicate11779)
-				continue
-			}
-			stmt.UnknownTo = append(stmt.UnknownTo, keys[i+1])
-		case "then":
-			if i+1 < len(keys) {
-				switch keys[i+1] {
-				case "accept", "reject":
-					recordPolicyDefaultAction14433(stmt, keys[i+1])
-				}
-			}
-		}
-	}
 }
 
 const policyFromMissingPredicate11779 = "<missing match predicate>"
@@ -2386,102 +2544,150 @@ func parsePolicyTermChildren(term *PolicyTerm, children []*Node) {
 			// let the gate strict-reject / tolerant-force-reject.
 			term.UnknownTo = append(term.UnknownTo, policyStatementUnknownFrom11779(tc)...)
 		case "then":
-			// #8939: `set … term t1 then accept load-balance per-packet
-			// local-preference 200` nests each action under the previous one,
-			// so this loop saw only `accept`. The route is still ACCEPTED --
-			// `accept` is alphabetically first, so it is the one token that
-			// survives -- and installed WITHOUT the attributes the operator
-			// attached to it: default local-preference, no ECMP.
-			for _, ac := range expandFlatRun(tc.Children, policyTermThenSchema8939()) {
-				action := ac.Name()
-				extraCount := -1
-				switch action {
-				case "accept":
-					term.Action = "accept"
-					term.TerminalActions = append(term.TerminalActions, "accept")
-					extraCount = 0
-				case "reject":
-					term.Action = "reject"
-					term.TerminalActions = append(term.TerminalActions, "reject")
-					extraCount = 0
-				case "next":
-					recordPolicyNextAction11780(term, nodeVal(ac))
-					extraCount = 1
-				case "next-hop":
-					term.hasNextHopOperand12070 = true
-					term.NextHop = nodeVal(ac)
-				case "load-balance":
-					term.LoadBalance = nodeVal(ac)
-					extraCount = 1
-				case "local-preference":
-					if v := nodeVal(ac); v != "" {
-						if n, err := strconv.Atoi(v); err == nil {
-							term.LocalPreference = n
-							term.HasLocalPreference = true
-						}
-					}
-					extraCount = 1
-				case "metric":
-					if v := nodeVal(ac); v != "" {
-						if n, err := strconv.Atoi(v); err == nil {
-							term.Metric = n
-							term.HasMetric = true
-						}
-					}
-					extraCount = 1
-				case "metric-type":
-					if v := nodeVal(ac); v != "" {
-						if n, err := strconv.Atoi(v); err == nil {
-							term.MetricType = n
-						}
-					}
-					extraCount = 1
-				case "community":
-					// `then community` is a multi-value leaf that packs an
-					// optional operation keyword (add|delete|set|none) plus the
-					// community value onto Keys / Children. Read every token via
-					// the SSOT and interpret the operation (#2848).
-					applyCommunityAction(term, firewallMatchValues(ac))
-					if extra := policyThenCommunityTail12517(ac); extra != "" {
-						recordPolicyThenTail12517(term, action, extra)
-					}
-				case "as-path-prepend":
-					// `then as-path-prepend` is multi-value. Read every entry
-					// through the firewallMatchValues SSOT, then split quoted
-					// multi-ASN values before storing the operands (#2892/#12070).
-					term.hasASPathPrependOperand12070 = true
-					term.ASPathPrepend = appendPolicyASPathPrependOperands(term.ASPathPrepend, firewallMatchValues(ac))
-				case "origin":
-					term.Origin = nodeVal(ac)
-					extraCount = 1
-				default:
-					// #16569: a *known Junos* `then` action keyword xpf
-					// does not model (e.g. `preference`, `tag`) was
-					// silently skipped here with only the #10707
-					// advisory, while the packed term-line spelling
-					// already strict-rejects unknown actions via #12517.
-					// Arbitrary unknown words stay the #10707 open-world
-					// case (#12517 B2) and are NOT recorded; only the
-					// known-but-unmodelled Junos actions are.
-					if action != "" && policyTermKnownUnmodelledThen16569[action] {
-						term.UnknownThen = append(term.UnknownThen, action)
-					}
-				}
-				// An unknown statement keyword here is a separate authored
-				// statement under an open-world container: the #10707
-				// prewalk names it, `show configuration` keeps it, and strict
-				// commit stays compatible. Only tails of the recognized
-				// actions above are #12517 evidence.
-				if extraCount >= 0 {
-					if extra := policyThenNodeExtra12517(ac, extraCount); extra != "" {
-						recordPolicyThenTail12517(term, action, extra)
-					}
-				}
+			parsePolicyThenNode19331(term, tc, policyTermThenSchema8939(), nil)
+		}
+	}
+	if term.quotedThenNextHopReject12517 {
+		term.Action = "reject"
+	}
+}
+
+// parsePolicyThenNode19331 is the single SSOT reader for both term-level `then`
+// (stmt == nil) and statement-level `then` (stmt != nil). Both expand flat runs
+// against their shared policyThenChildren grammar, parse every modelled action
+// identically, capture #16569 unmodelled Junos actions on UnknownThen, retain
+// #12517 extra tails, and delegate inline packed keys on tc.Keys to
+// parsePolicyTermInlineKeysWithStmt. When stmt != nil, any statement-level
+// `from`/`to` clause or trailing `from`/`to` tail is recorded on
+// stmt.UnknownFrom / stmt.UnknownTo (#11779/#12674/#16569).
+func parsePolicyThenNode19331(term *PolicyTerm, tc *Node, thenSchema *schemaNode, stmt *PolicyStatement) {
+	if term == nil || tc == nil {
+		return
+	}
+	// #8939: `set … then accept load-balance per-packet local-preference 200`
+	// nests each action under the previous one, so expandFlatRun flattens them
+	// into sibling nodes before reading.
+	for _, ac := range expandFlatRun(tc.Children, thenSchema) {
+		action := ac.Name()
+		extraCount := -1
+		switch action {
+		case "from":
+			if stmt != nil {
+				stmt.UnknownFrom = append(stmt.UnknownFrom, policyStatementUnknownFrom11779(ac)...)
 			}
-			if len(tc.Keys) >= 2 {
-				parsePolicyTermInlineKeys(term, tc.Keys, tc.KeysBracketed, tc.KeysQuoted, tc.BracketedClosed)
+		case "to":
+			if stmt != nil {
+				stmt.UnknownTo = append(stmt.UnknownTo, policyStatementUnknownFrom11779(ac)...)
+			}
+		case "accept":
+			term.Action = "accept"
+			term.TerminalActions = append(term.TerminalActions, "accept")
+			extraCount = 0
+		case "reject":
+			term.Action = "reject"
+			term.TerminalActions = append(term.TerminalActions, "reject")
+			extraCount = 0
+		case "next":
+			recordPolicyNextAction11780(term, nodeVal(ac))
+			extraCount = 1
+		case "next-hop":
+			term.hasNextHopOperand12070 = true
+			term.NextHop = nodeVal(ac)
+			if stmt != nil && (len(ac.Keys) > 2 || len(ac.Children) > 0) {
+				recordPolicyStatementTrailingClause19331(stmt, ac, 2)
+			}
+		case "load-balance":
+			v := nodeVal(ac)
+			if v == "" {
+				recordInvalidPolicyThenOperand12513(term, "load-balance", "")
+			} else {
+				term.LoadBalance = v
+			}
+			extraCount = 1
+		case "local-preference":
+			v := nodeVal(ac)
+			if n, err := strconv.Atoi(v); err == nil && v != "" {
+				term.LocalPreference = n
+				term.HasLocalPreference = true
+			} else {
+				recordInvalidPolicyThenOperand12513(term, "local-preference", v)
+			}
+			extraCount = 1
+		case "metric":
+			v := nodeVal(ac)
+			if n, err := strconv.Atoi(v); err == nil && v != "" {
+				term.Metric = n
+				term.HasMetric = true
+			} else {
+				recordInvalidPolicyThenOperand12513(term, "metric", v)
+			}
+			extraCount = 1
+		case "metric-type":
+			v := nodeVal(ac)
+			if n, err := strconv.Atoi(v); err == nil && v != "" && n != 0 {
+				term.MetricType = n
+			} else {
+				recordInvalidPolicyThenOperand12513(term, "metric-type", v)
+			}
+			extraCount = 1
+		case "community":
+			// `then community` is a multi-value leaf that packs an
+			// optional operation keyword (add|delete|set|none) plus the
+			// community value onto Keys / Children. Read every token via
+			// the SSOT and interpret the operation (#2848).
+			applyCommunityAction(term, firewallMatchValues(ac))
+			if extra := policyThenCommunityTail12517(ac); extra != "" {
+				recordPolicyThenTail12517(term, action, extra)
+			}
+			if stmt != nil {
+				recordPolicyStatementCommunityTail19331(stmt, ac)
+			}
+		case "as-path-prepend":
+			// `then as-path-prepend` is multi-value. Read every entry
+			// through the firewallMatchValues SSOT, then split quoted
+			// multi-ASN values before storing the operands (#2892/#12070).
+			term.hasASPathPrependOperand12070 = true
+			term.ASPathPrepend = appendPolicyASPathPrependOperands(term.ASPathPrepend, firewallMatchValues(ac))
+			if stmt != nil {
+				recordPolicyStatementTrailingClause19331(stmt, ac, 1)
+			}
+		case "origin":
+			v := nodeVal(ac)
+			if v == "" {
+				recordInvalidPolicyThenOperand12513(term, "origin", "")
+			} else {
+				term.Origin = v
+			}
+			extraCount = 1
+		default:
+			// #16569: a *known Junos* `then` action keyword xpf
+			// does not model (e.g. `preference`, `tag`) was
+			// silently skipped here with only the #10707
+			// advisory, while the packed term-line spelling
+			// already strict-rejects unknown actions via #12517.
+			// Arbitrary unknown words stay the #10707 open-world
+			// case (#12517 B2) and are NOT recorded; only the
+			// known-but-unmodelled Junos actions are.
+			if action != "" && policyTermKnownUnmodelledThen16569[action] {
+				term.UnknownThen = append(term.UnknownThen, action)
 			}
 		}
+		// An unknown statement keyword here is a separate authored
+		// statement under an open-world container: the #10707
+		// prewalk names it, `show configuration` keeps it, and strict
+		// commit stays compatible. Only tails of the recognized
+		// actions above are #12517 evidence.
+		if extraCount >= 0 {
+			if extra := policyThenNodeExtra12517(ac, extraCount); extra != "" {
+				recordPolicyThenTail12517(term, action, extra)
+				if stmt != nil {
+					recordPolicyStatementTrailingClause19331(stmt, ac, 1+extraCount)
+				}
+			}
+		}
+	}
+	if len(tc.Keys) >= 2 {
+		parsePolicyTermInlineKeysWithStmt(term, stmt, tc.Keys, tc.KeysBracketed, tc.KeysQuoted, tc.BracketedClosed)
 	}
 	if term.quotedThenNextHopReject12517 {
 		term.Action = "reject"
@@ -2543,6 +2749,7 @@ func recordPolicyNextAction11780(term *PolicyTerm, value string) {
 // therefore still clears every other community action.
 func applyCommunityAction(term *PolicyTerm, vals []string) {
 	if len(vals) == 0 {
+		recordInvalidPolicyThenOperand12513(term, "community", "")
 		return
 	}
 	switch vals[0] {
@@ -2552,22 +2759,24 @@ func applyCommunityAction(term *PolicyTerm, vals []string) {
 		term.CommunityAdd = ""
 		term.CommunityDelete = nil
 	case "add":
-		if len(vals) >= 2 {
-			joined := strings.Join(vals[1:], " ")
-			if term.CommunityAdd == "" {
-				term.CommunityAdd = joined
-			} else {
-				term.CommunityAdd += " " + joined
-			}
-			if term.CommunityOp == "none" || term.CommunityOp == "delete" {
-				term.CommunityOp = "add"
-			} else if term.CommunityOp != "set" && term.Community == "" {
-				// No set/bare replace coexists: the add is the term's
-				// value-carrying operation. When a replace does coexist
-				// (CommunityOp ""/"set" with Community set), keep
-				// CommunityOp on the replace and render the add after it.
-				term.CommunityOp = "add"
-			}
+		joined := strings.TrimSpace(strings.Join(vals[1:], " "))
+		if len(vals) < 2 || joined == "" {
+			recordInvalidPolicyThenOperand12513(term, "community", "")
+			return
+		}
+		if term.CommunityAdd == "" {
+			term.CommunityAdd = joined
+		} else {
+			term.CommunityAdd += " " + joined
+		}
+		if term.CommunityOp == "none" || term.CommunityOp == "delete" {
+			term.CommunityOp = "add"
+		} else if term.CommunityOp != "set" && term.Community == "" {
+			// No set/bare replace coexists: the add is the term's
+			// value-carrying operation. When a replace does coexist
+			// (CommunityOp ""/"set" with Community set), keep
+			// CommunityOp on the replace and render the add after it.
+			term.CommunityOp = "add"
 		}
 	case "delete":
 		// `then community delete [ listA listB ]` flattens (the lexer strips
@@ -2578,25 +2787,41 @@ func applyCommunityAction(term *PolicyTerm, vals []string) {
 		// listB... — the #2419/#2902 multi-value trap) and append so repeated
 		// `set ... then community delete` lines also keep every name.
 		// #15665: do NOT touch CommunityOp/Community/CommunityAdd here.
-		if len(vals) >= 2 {
-			term.CommunityDelete = append(term.CommunityDelete, vals[1:]...)
-			if term.CommunityOp == "" && term.Community == "" && term.CommunityAdd == "" {
-				// Pure-delete term: keep the legacy scalar marker so
-				// persisted/legacy consumers still recognise it. The
-				// renderer no longer depends on it (it emits delete
-				// whenever CommunityDelete is non-empty).
-				term.CommunityOp = "delete"
+		var names []string
+		for _, v := range vals[1:] {
+			if strings.TrimSpace(v) != "" {
+				names = append(names, v)
 			}
 		}
-	case "set":
-		if len(vals) >= 2 {
-			term.CommunityOp = "set"
-			term.Community = strings.Join(vals[1:], " ")
+		if len(names) == 0 {
+			recordInvalidPolicyThenOperand12513(term, "community", "")
+			return
 		}
+		term.CommunityDelete = append(term.CommunityDelete, names...)
+		if term.CommunityOp == "" && term.Community == "" && term.CommunityAdd == "" {
+			// Pure-delete term: keep the legacy scalar marker so
+			// persisted/legacy consumers still recognise it. The
+			// renderer no longer depends on it (it emits delete
+			// whenever CommunityDelete is non-empty).
+			term.CommunityOp = "delete"
+		}
+	case "set":
+		joined := strings.TrimSpace(strings.Join(vals[1:], " "))
+		if len(vals) < 2 || joined == "" {
+			recordInvalidPolicyThenOperand12513(term, "community", "")
+			return
+		}
+		term.CommunityOp = "set"
+		term.Community = joined
 	default:
 		// Bare `then community <value>` — legacy replace form.
+		joined := strings.TrimSpace(strings.Join(vals, " "))
+		if joined == "" {
+			recordInvalidPolicyThenOperand12513(term, "community", "")
+			return
+		}
 		term.CommunityOp = ""
-		term.Community = strings.Join(vals, " ")
+		term.Community = joined
 	}
 }
 
@@ -2849,10 +3074,22 @@ func isPolicyTermCommunityActionOperand(keys []string, i int) bool {
 // or "then", "accept" or "then", "next-hop", "192.0.2.1" or "then",
 // "as-path-prepend", "65001"
 func parsePolicyTermInlineKeys(term *PolicyTerm, keys []string, bracketed, quoted []bool, bracketedClosed bool) {
+	parsePolicyTermInlineKeysWithStmt(term, nil, keys, bracketed, quoted, bracketedClosed)
+}
+
+func parsePolicyTermInlineKeysWithStmt(term *PolicyTerm, stmt *PolicyStatement, keys []string, bracketed, quoted []bool, bracketedClosed bool) {
 	inFrom := false
+	inStmtFrom := false
 	inTo := false
 	seenThen := false
 	for i := 0; i < len(keys); i++ {
+		if inStmtFrom {
+			if keys[i] == "from" || keys[i] == "then" || keys[i] == "to" {
+				inStmtFrom = false
+			} else {
+				continue
+			}
+		}
 		if inTo {
 			// #16569: first `to` predicate leaf is the recorded unknown;
 			// skip its operands until the next clause keyword.
@@ -2870,8 +3107,21 @@ func parsePolicyTermInlineKeys(term *PolicyTerm, keys []string, bracketed, quote
 		if seenThen && !inFrom && isPolicyThenFromWord12517(keys[i]) {
 			recordPolicyThenTail12517(term, "then", keys[i])
 		}
+		if stmt != nil && !seenThen && keys[i] != "from" && keys[i] != "to" && keys[i] != "then" {
+			continue
+		}
 		switch keys[i] {
 		case "from":
+			if stmt != nil {
+				inStmtFrom = true
+				inTo = false
+				if i+1 >= len(keys) || keys[i+1] == "then" || keys[i+1] == "from" || keys[i+1] == "to" {
+					stmt.UnknownFrom = append(stmt.UnknownFrom, policyFromMissingPredicate11779)
+				} else {
+					stmt.UnknownFrom = append(stmt.UnknownFrom, keys[i+1])
+				}
+				continue
+			}
 			inFrom = true
 			if i+1 >= len(keys) || keys[i+1] == "then" || keys[i+1] == "from" || keys[i+1] == "to" {
 				term.UnknownFrom = append(term.UnknownFrom, policyFromMissingPredicate11779)
@@ -2879,7 +3129,16 @@ func parsePolicyTermInlineKeys(term *PolicyTerm, keys []string, bracketed, quote
 			continue
 		case "to":
 			inFrom = false
+			inStmtFrom = false
 			inTo = true
+			if stmt != nil {
+				if i+1 >= len(keys) || keys[i+1] == "then" || keys[i+1] == "from" || keys[i+1] == "to" {
+					stmt.UnknownTo = append(stmt.UnknownTo, policyFromMissingPredicate11779)
+				} else {
+					stmt.UnknownTo = append(stmt.UnknownTo, keys[i+1])
+				}
+				continue
+			}
 			if i+1 >= len(keys) || keys[i+1] == "then" || keys[i+1] == "from" || keys[i+1] == "to" {
 				term.UnknownTo = append(term.UnknownTo, policyFromMissingPredicate11779)
 			} else {
@@ -2889,6 +3148,7 @@ func parsePolicyTermInlineKeys(term *PolicyTerm, keys []string, bracketed, quote
 		case "then":
 			seenThen = true
 			inFrom = false
+			inStmtFrom = false
 			inTo = false
 			if i+1 < len(keys) {
 				if keys[i+1] == "next" {
@@ -2923,8 +3183,8 @@ func parsePolicyTermInlineKeys(term *PolicyTerm, keys []string, bracketed, quote
 					continue
 				}
 				i++
-				term.Action = keys[i]
-				if term.Action == "accept" || term.Action == "reject" {
+				if keys[i] == "accept" || keys[i] == "reject" {
+					term.Action = keys[i]
 					term.TerminalActions = append(term.TerminalActions, term.Action)
 					recordPolicyThenInlineTail12517(term, keys, i, term.Action, true)
 				} else {
@@ -2934,7 +3194,12 @@ func parsePolicyTermInlineKeys(term *PolicyTerm, keys []string, bracketed, quote
 					// and its operands fall through to the main switch.
 					// Action keeps it so #11780 still reports a `then foo
 					// next policy` conflict; the tail gate rejects it.
-					recordPolicyThenTail12517(term, "then", term.Action)
+					if stmt == nil {
+						term.Action = keys[i]
+					} else if policyTermKnownUnmodelledThen16569[keys[i]] {
+						term.UnknownThen = append(term.UnknownThen, keys[i])
+					}
+					recordPolicyThenTail12517(term, "then", keys[i])
 				}
 			}
 		case "next":
@@ -2948,6 +3213,9 @@ func parsePolicyTermInlineKeys(term *PolicyTerm, keys []string, bracketed, quote
 				recordPolicyThenInlineTail12517(term, keys, i, "next", seenThen)
 			}
 		case "protocol":
+			if stmt != nil {
+				continue
+			}
 			// "from protocol [ bgp ospf static ]" — the lexer strips the
 			// brackets, so every protocol arrives as a separate key. Consume
 			// all consecutive values until the next clause keyword, so a
@@ -2977,6 +3245,9 @@ func parsePolicyTermInlineKeys(term *PolicyTerm, keys []string, bracketed, quote
 				markMalformedPolicyFromList11779(term, "protocol", "list did not close")
 			}
 		case "prefix-list":
+			if stmt != nil {
+				continue
+			}
 			var badClause string
 			term.PrefixList, i, badClause = appendInlineBracketedMatchValues11779(
 				term.PrefixList, keys, bracketed, quoted, i, bracketedClosed)
@@ -2984,6 +3255,9 @@ func parsePolicyTermInlineKeys(term *PolicyTerm, keys []string, bracketed, quote
 				markMalformedPolicyFromList11779(term, "prefix-list", badClause)
 			}
 		case "route-filter":
+			if stmt != nil {
+				continue
+			}
 			if i+2 < len(keys) {
 				rf := &RouteFilter{
 					Prefix:    keys[i+1],
@@ -3052,7 +3326,11 @@ func parsePolicyTermInlineKeys(term *PolicyTerm, keys []string, bracketed, quote
 			}
 		case "load-balance":
 			if v, ok := policyThenScalarOperand12513(term, keys, &i); ok {
-				term.LoadBalance = v
+				if v == "" {
+					recordInvalidPolicyThenOperand12513(term, "load-balance", "")
+				} else {
+					term.LoadBalance = v
+				}
 			}
 			recordPolicyThenInlineTail12517(term, keys, i, "load-balance", seenThen)
 		case "local-preference":
@@ -3127,6 +3405,9 @@ func parsePolicyTermInlineKeys(term *PolicyTerm, keys []string, bracketed, quote
 				recordPolicyThenInlineTail12517(term, keys, i, "community", seenThen)
 			}
 		case "as-path":
+			if stmt != nil {
+				continue
+			}
 			var badClause string
 			term.FromASPath, i, badClause = appendInlineBracketedMatchValues11779(
 				term.FromASPath, keys, bracketed, quoted, i, bracketedClosed)
@@ -3168,7 +3449,11 @@ func parsePolicyTermInlineKeys(term *PolicyTerm, keys []string, bracketed, quote
 			}
 		case "origin":
 			if v, ok := policyThenScalarOperand12513(term, keys, &i); ok {
-				term.Origin = v
+				if v == "" {
+					recordInvalidPolicyThenOperand12513(term, "origin", "")
+				} else {
+					term.Origin = v
+				}
 			}
 			recordPolicyThenInlineTail12517(term, keys, i, "origin", seenThen)
 		case "accept":
@@ -3364,16 +3649,10 @@ func RibGroupConnectedPrefixes(cfg *Config) map[string][]string {
 }
 
 // policyStatementThenSchema8939 / policyTermThenSchema8939 resolve the two
-// `then` containers under `policy-options policy-statement`.
-//
-// THEY ARE NOT EQUALLY INTERESTING AND THE CENSUS CANNOT SAY SO. The
-// policy-level `then` declares exactly `accept` and `reject`, which are
-// mutually exclusive, so its census row is the only pair that exists and is
-// not a command anyone writes. The TERM-level `then` declares ten children --
-// `load-balance`, `local-preference`, `metric`, `next-hop`, `origin`,
-// `as-path-prepend`, `community` among them -- and `then { local-preference
-// 200; load-balance per-packet; accept; }` is ordinary Junos. That is the row
-// with the operator behind it.
+// `then` containers under `policy-options policy-statement`. Both share
+// policyThenChildren (#19331) and packedFlatRun: true while remaining distinct
+// schema nodes so pointer-identity checks (#12516, #12674, #14425, #14433)
+// distinguish statement-level from term-level `then`.
 func policyStatementThenSchema8939() *schemaNode {
 	return refPolicyStatementInstanceThen.resolve()
 }

@@ -422,6 +422,9 @@ func ripGroupAcceptedPrefixes16625(chain []string, po *config.PolicyOptionsConfi
 		if len(ps.UnknownFrom) > 0 || len(ps.UnknownTo) > 0 {
 			return nil, nil, false
 		}
+		if ps.DefaultThen != nil && (len(ps.DefaultThen.UnknownThen) > 0 || ps.DefaultThen.NextHop != "") {
+			return nil, nil, false
+		}
 		// Explicit statement-level reject terminates the chain
 		// (#16866 re-review F1): later policies are unreachable
 		// for candidates this statement rejects, so the chain

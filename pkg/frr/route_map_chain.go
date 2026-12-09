@@ -117,12 +117,14 @@ func (m *Manager) composeChainRouteMap(renderPO *config.PolicyOptionsConfig, nam
 	}
 
 	type policyPart struct {
-		definitions string
-		body        string
-		nextPolicy  bool
-		startSeq    int
-		defaultSeq  int
-		defaultVerb string
+		definitions    string
+		body           string
+		nextPolicy     bool
+		startSeq       int
+		defaultSeq     int
+		defaultVerb    string
+		defaultThen    *config.PolicyTerm
+		defaultNonTerm bool
 	}
 	parts := make([]policyPart, 0, len(members))
 	seq := 10
@@ -132,7 +134,13 @@ func (m *Manager) composeChainRouteMap(renderPO *config.PolicyOptionsConfig, nam
 			continue
 		}
 		definitions, body, next := m.renderPolicyTermSequencesWithDefinitions(renderPO, name, name+"-"+member.name, member.stmt, seq)
-		part := policyPart{definitions: definitions, body: body, nextPolicy: policyHasNextPolicyTerm(member.stmt), startSeq: seq}
+		part := policyPart{
+			definitions: definitions,
+			body:        body,
+			nextPolicy:  policyHasNextPolicyTerm(member.stmt),
+			startSeq:    seq,
+			defaultThen: member.stmt.DefaultThen,
+		}
 		seq = next
 		switch member.stmt.DefaultAction {
 		case "accept":
@@ -145,6 +153,13 @@ func (m *Manager) composeChainRouteMap(renderPO *config.PolicyOptionsConfig, nam
 			part.defaultSeq = seq
 			seq += 10
 			terminated = !part.nextPolicy
+		default:
+			if member.stmt.HasNonTerminatingDefaultThen() {
+				part.defaultVerb = "permit"
+				part.defaultSeq = seq
+				part.defaultNonTerm = true
+				seq += 10
+			}
 		}
 		parts = append(parts, part)
 		if terminated {
@@ -173,6 +188,12 @@ func (m *Manager) composeChainRouteMap(renderPO *config.PolicyOptionsConfig, nam
 		b.WriteString(part.body)
 		if part.defaultVerb != "" {
 			fmt.Fprintf(&b, "route-map %s %s %d\n", frrName(name), part.defaultVerb, part.defaultSeq)
+			if part.defaultVerb == "permit" && part.defaultThen != nil {
+				renderPolicyThenSetClauses(&b, renderPO, name, part.defaultThen)
+			}
+			if part.defaultNonTerm {
+				b.WriteString(" on-match next\n")
+			}
 			b.WriteString("exit\n")
 		}
 	}

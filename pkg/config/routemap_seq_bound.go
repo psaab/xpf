@@ -143,6 +143,12 @@ func RouteMapSequenceCount(po *PolicyOptionsConfig, ps *PolicyStatement) uint64 
 		}
 		total += v
 	}
+	if ps.HasNonTerminatingDefaultThen() {
+		// #19331: non-terminating statement-level `then` (no explicit
+		// accept/reject) emits one permit+set `on-match next` sequence before
+		// the protocol fallback or next chain member.
+		total = checkedAddU64(total, 1)
+	}
 	if policyStatementHasNextPolicy(ps) &&
 		(ps.DefaultAction == "accept" || ps.DefaultAction == "reject") {
 		// +1 for the explicit default the escape jumps over, +1 for the

@@ -936,12 +936,29 @@ func mergeNodes(dst *[]*Node, src []*Node, ancestorPath [][]string, budget *grou
 					continue
 				}
 			}
-			// #14433 leaf arm: a group `then accept;` leaf beside an inline
-			// `then reject;` leaf (or container) at statement level.
+			// #14433 / #19331: expand packed statement-level `then` runs on
+			// both dst peers and src into individual child nodes and merge via
+			// container recursion so inline-wins precedence, accept/reject
+			// conflicts (#14433), next conflicts (#15259/#11780), and trailing
+			// from/to clauses (#11779) all survive.
 			if peer := policyStatementThenPeer14433(ancestorPath, *dst, s); peer != nil && peer != s {
-				if adoptPolicyStatementThenArm14433(peer, s) {
-					continue
+				expandPolicyStatementThenPeers19331(*dst)
+				synth := synthesizeExpandedPolicyStatementThen19331(s)
+				if haveExcept {
+					contrib := s.fromGroups
+					if len(contrib) == 0 {
+						contrib = []string{group}
+					}
+					addNodeContrib9862([]*Node{synth}, contrib)
 				}
+				appendDuplicateBlockMergeMarkersToLeaves9023([]*Node{synth}, markers)
+				if err := budget.charge(countNodes(synth.Children)); err != nil {
+					return err
+				}
+				if err := mergeNodes(dst, []*Node{synth}, ancestorPath, budget, group, vars, level, haveExcept, deferWildcards); err != nil {
+					return err
+				}
+				continue
 			}
 			key := ""
 			if len(s.Keys) > 0 {
@@ -1495,12 +1512,18 @@ func mergeNodes(dst *[]*Node, src []*Node, ancestorPath [][]string, budget *grou
 				// keep adopt-beside twin → collision gate.
 			}
 		}
-		// #14433: a group statement-level `then` beside an inline `then`
-		// keeps both arms (see group_policy_default_14433.go).
+		// #14433 / #19331: expand statement-level `then` peers and packed
+		// children on s before container merge so every action merges cleanly
+		// under sameKeyedContainers9802 / receivingContainer9802.
 		if peer := policyStatementThenPeer14433(ancestorPath, *dst, s); peer != nil && peer != s {
-			if adoptPolicyStatementThenArm14433(peer, s) {
-				continue
+			expandPolicyStatementThenPeers19331(*dst)
+			expanded := synthesizeExpandedPolicyStatementThen19331(s)
+			if extra := countNodes(expanded.Children) - countNodes(s.Children); extra > 0 {
+				if err := budget.charge(extra); err != nil {
+					return err
+				}
 			}
+			s = expanded
 		}
 
 		// Container node: find matching containers in dst.

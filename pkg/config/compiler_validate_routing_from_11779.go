@@ -44,6 +44,11 @@ func validatePolicyFromUnknownStrict11779(cfg *Config) error {
 				"policy-options policy-statement %q: policy-level `to %s` is not enforced by the routing-policy compiler (#16569)",
 				stmtName, strings.Join(stmt.UnknownTo, ", ")))
 		}
+		if stmt.DefaultThen != nil && len(stmt.DefaultThen.UnknownThen) > 0 {
+			problems = append(problems, fmt.Sprintf(
+				"policy-options policy-statement %q: policy-level `then %s` is not enforced by the routing-policy compiler (#16569/#19331); supported `then` actions are accept, reject, next, next-hop, load-balance, local-preference, metric, metric-type, community, as-path-prepend, and origin",
+				stmtName, strings.Join(stmt.DefaultThen.UnknownThen, ", ")))
+		}
 		for _, term := range stmt.Terms {
 			if term == nil {
 				continue
@@ -92,6 +97,17 @@ func failClosedUnknownPolicyFrom11779(cfg *Config) {
 		}
 		if len(stmt.UnknownFrom) > 0 || len(stmt.UnknownTo) > 0 {
 			stmt.DefaultAction = "reject"
+			if stmt.DefaultThen != nil {
+				stmt.DefaultThen.NextPolicy = false
+				stmt.DefaultThen.NextTerm = false
+				stmt.DefaultThen.Action = "reject"
+			}
+		}
+		if stmt.DefaultThen != nil && len(stmt.DefaultThen.UnknownThen) > 0 {
+			stmt.DefaultAction = "reject"
+			stmt.DefaultThen.NextPolicy = false
+			stmt.DefaultThen.NextTerm = false
+			stmt.DefaultThen.Action = "reject"
 		}
 		for _, term := range stmt.Terms {
 			if term != nil && (len(stmt.UnknownFrom) > 0 || len(stmt.UnknownTo) > 0 ||
