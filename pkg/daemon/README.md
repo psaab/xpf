@@ -4995,6 +4995,26 @@ never lock an operator out of a remote box it manages.
   `TestNftRuleFromTermUnknownActionFailsClosed` (known accept/discard still map
   correctly; unknown actions render `drop`).
 
+  **IPv4 `from is-fragment` strict commit gate (#13955, #19333):** Linux IPv4
+  defragmentation (`ip_local_deliver` -> `ip_defrag`) runs before
+  `NF_INET_LOCAL_IN`, so the kernel `inet xpf_lo0` input chain can never match
+  an IPv4 fragment header and both renderers refuse IPv4 `is-fragment` terms
+  atomically (#13955). `config.validateLo0IPv4FragmentStrict` (wired in
+  `runUniformGatesFirewallNAT2`) hard-rejects any `interfaces lo0 unit 0 family
+  inet filter input` carrying `from is-fragment` (including a dual-compiled
+  `family any` filter and HA peer-effective `groups nodeN` views via #9619)
+  pre-promotion at `commit check` / `commit`, preventing promotion/peer-sync of
+  an uninstallable filter that would otherwise retain a stale kernel `xpf_lo0`
+  table on day-2 and trap a subsequent restart on the cold-boot fence with the
+  #10751 early host-input barrier held unbounded. Tolerant load / HA peer-sync
+  (`lenientLo0IPv4Fragment19333`, #1960) warns while preserving the fail-closed
+  runtime refusal until repaired, and `rollbackTargetAppliablePreflight` /
+  `#9615` feed/DNS classifiers consult `config.Lo0IPv4FragmentRefusal` so
+  `commit confirmed` refuses to arm over a legacy `#19333` active config and
+  cannot strand kernel `xpf_lo0` on an unconfirmed candidate upon rollback
+  timeout (#6707, #9615). Non-lo0 IPv4 transit filters and IPv6 lo0
+  `is-fragment` (`exthdr frag exists`) remain permitted.
+
   **Non-terminating `then` modifier policy (#3445, #19482):** the kernel lo0 chain is
   the PRIMARY enforcement for host-bound traffic, so a term's non-terminating
   `then` modifiers must not silently diverge from userspace. The policy is

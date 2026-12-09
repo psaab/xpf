@@ -381,5 +381,26 @@ func runUniformGatesFirewallNAT2(tree *ConfigTree, cfg *Config, opts compileOpts
 		}
 	}
 
+	// #19333: an IPv4 lo0 input filter carrying `from is-fragment` cannot be
+	// installed by the kernel lo0 nftables mirror (`netlink_lo0.go` refuses the
+	// whole candidate atomically because Linux IPv4 defragmentation runs before
+	// NF_INET_LOCAL_IN, #13955). Without a strict commit gate, `commit check`
+	// passed clean, `commit` promoted and peer-synced the uninstallable config,
+	// day-2 retained a stale kernel `xpf_lo0` table while userspace received
+	// the new filter, and any later `xpfd` restart trapped the node on the
+	// cold-boot fence with the #10751 early host-input barrier retained
+	// unbounded. Strict on commit / commit-check (hard reject pre-promotion);
+	// lenient on load / peer-sync (warn — #1960 no-brick; `applyLo0Filter`
+	// keeps its fail-closed refusal, cold-boot fence, and early input barrier
+	// until repaired).
+	if err := validateLo0IPv4FragmentStrict(cfg); err != nil {
+		if opts.lenientLo0IPv4Fragment19333 {
+			cfg.Warnings = append(cfg.Warnings,
+				fmt.Sprintf("lo0 IPv4 is-fragment filter (downgraded to warning on tolerant path; kernel xpf_lo0 will refuse install until repaired): %v", err))
+		} else {
+			return err
+		}
+	}
+
 	return nil
 }

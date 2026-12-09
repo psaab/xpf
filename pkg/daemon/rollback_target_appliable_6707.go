@@ -77,6 +77,16 @@ func rollbackTargetAppliablePreflight(rollbackTarget *config.Config, feedOverlay
 		return nil
 	}
 	reasons := dpuserspace.PolicyContentRejectionReasons(rollbackTarget, feedOverlay)
+	// #19333: an IPv4 lo0 input filter carrying `from is-fragment` can never be
+	// installed by the kernel lo0 mirror (#13955). If a node booted leniently
+	// on such a legacy config A and the operator repairs it with `commit
+	// confirmed` B, rolling back to A on timeout would revert the store to A
+	// while applyLo0Filter(A) fails closed and leaves kernel xpf_lo0 stuck on
+	// unconfirmed B. Refuse to arm `commit confirmed` over A so the operator
+	// repairs it with a plain `commit`.
+	if lo0Err := config.Lo0IPv4FragmentRefusal(rollbackTarget); lo0Err != nil {
+		reasons = append(reasons, lo0Err.Error())
+	}
 	if len(reasons) == 0 {
 		return nil
 	}

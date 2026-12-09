@@ -1616,6 +1616,16 @@ type compileOpts struct {
 	// loaded config is no worse than before the gate. Same doctrine as
 	// lenientRoutingExportRef.
 	lenientFirewallRefs bool
+	// lenientLo0IPv4Fragment19333 (#19333) downgrades the IPv4 lo0 input filter
+	// `from is-fragment` gate (validateLo0IPv4FragmentStrict) from a hard
+	// compile error to a cfg.Warnings entry. Linux IPv4 defragmentation runs
+	// before NF_INET_LOCAL_IN, so the kernel lo0 input mirror (`inet xpf_lo0`,
+	// pkg/nftables/netlink_lo0.go) refuses any IPv4 `is-fragment` term
+	// atomically (#13955). Strict commit / commit-check hard-rejects before
+	// promotion and peer-sync; tolerant load / peer-sync warns (#1960 no-brick)
+	// while `applyLo0Filter` keeps its fail-closed refusal, cold-boot fence,
+	// and early input barrier until repaired.
+	lenientLo0IPv4Fragment19333 bool
 	// lenientFlowServerTemplateRef (#2461) downgrades the per-flow-server
 	// NetFlow v9 / IPFIX template cross-reference gate
 	// (validateFlowServerTemplateReferencesStrict) from a hard compile
@@ -4226,6 +4236,7 @@ func lenientCompileOpts() (o compileOpts) {
 	o.lenientNAT64Prefix = true
 	o.lenientNATPoolOverlap = true
 	o.lenientFirewallRefs = true
+	o.lenientLo0IPv4Fragment19333 = true
 	o.lenientFlowServerTemplateRef = true
 	o.lenientSamplingInstanceConflicts = true
 	o.lenientSamplingInputRate = true
