@@ -1402,7 +1402,11 @@ impl SessionTable {
             };
             let close_progress = propagate.close;
             let promoted_only = propagate.established && !propagate.handshake_completed;
+            let non_tcp_promoted = actual_key.protocol != PROTO_TCP && propagate.established;
             self.propagate_tcp_state_to_companion(&actual_key, now_ns, propagate);
+            if non_tcp_promoted {
+                self.queue_non_tcp_promotion_relay(&actual_key);
+            }
             self.emit_session_state_update(&actual_key, close_class_before, handshake_state_before);
             if close_progress {
                 if let Some(out) = outcome.as_deref_mut() {

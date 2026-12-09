@@ -953,8 +953,9 @@ impl SessionEntry {
     /// single-FIN `-> CLOSE_WAIT` (responder FIN only) / `FIN_WAIT` (initiator
     /// FIN or directionless wire `Closing`), `handshake_pending -> SYN_RECV`,
     /// `!established -> SYN_SENT`, and completed open `-> ESTABLISHED`.
-    /// Non-TCP maps `counters.replied()` (`rev_packets > 0`) `-> ESTABLISHED`
-    /// and unreplied `-> NEW`.
+    /// Non-TCP maps `counters.replied()` (`rev_packets > 0`) or a promoted
+    /// custom-app-timeout entry (`inactivity_timeout_ns.is_some() && established`,
+    /// `#19302`) `-> ESTABLISHED`, and unreplied `-> NEW`.
     #[inline]
     pub(crate) fn conntrack_state(&self, protocol: u8) -> u8 {
         if protocol == PROTO_TCP {
@@ -982,7 +983,9 @@ impl SessionEntry {
                 return crate::afxdp::bpf_map::SESS_STATE_SYN_SENT;
             }
             crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED
-        } else if self.counters.replied() {
+        } else if self.counters.replied()
+            || (self.metadata.inactivity_timeout_ns.is_some() && self.established)
+        {
             crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED
         } else {
             crate::afxdp::bpf_map::SESS_STATE_NEW
@@ -1900,8 +1903,10 @@ struct SessionEntry {
     /// packet promotes both halves; sessions without an app override start true.
     ///
     /// #10888 carries TCP handshake state explicitly. A legacy or absent wire
-    /// value retains established import behavior; non-TCP reply evidence still
-    /// remains local because the wire field is TCP-only.
+    /// value retains established import behavior; for non-TCP custom app
+    /// timeouts, #19302 carries reply promotion across HA import via
+    /// `rev_packets > 0` (#16217) and across split-RSS workers via
+    /// `HandshakeRelayStage::NonTcpPromoted` (+ #19300 GC fallback).
     established: bool,
     /// #6752/#10891: `handshake_pending` marks the gap after a SYN-ACK is seen
     /// (or a SYN-ACK-first session is installed) but before its completing ACK.
@@ -5003,6 +5008,7 @@ impl SessionTable {
                 !entry.established || entry.handshake_pending
             } else {
                 !entry.counters.replied()
+                    && !(entry.metadata.inactivity_timeout_ns.is_some() && entry.established)
             }
     }
 
@@ -7459,7 +7465,14 @@ impl SessionTable {
             fabric_redirect_sync: false,
             created_ns: forward.created_ns,
             last_seen_ns: forward.last_seen_ns,
-            counters: forward.counters,
+            // #19302: merge the shared-map counter maxima so an owner worker
+            // whose sibling served all replies still emits `rev_packets > 0`
+            // on the HA Update wire.
+            counters: SessionCounters {
+                fwd_packets: forward.counters.fwd_packets.max(shared_fwd_packets),
+                rev_packets: forward.counters.rev_packets.max(shared_rev_packets),
+                ..forward.counters
+            },
             observed_tos: forward.observed_tos,
             observed_tcp_flags: forward.observed_tcp_flags,
             session_id: forward.session_id,
@@ -7467,7 +7480,7 @@ impl SessionTable {
             is_admission: false,
             tcp_close_class: class_wire,
             purge_retirement: false,
-            tcp_handshake_state: if completed {
+            tcp_handshake_state: if forward_key.protocol == PROTO_TCP && completed {
                 established
             } else {
                 forward.tcp_handshake_state_wire(forward_key.protocol)
@@ -7940,12 +7953,12 @@ impl SessionTable {
                 entry.established = true;
                 entry.handshake_pending = true;
             } else if established && !entry.closing {
-                // #10889: the reverse datagram is real activity for the whole
+                // #10889/#19302: the reverse datagram is real activity for the whole
                 // bidirectional session. Start both halves' application idle
                 // clocks together and schedule the forward half on its new
                 // window.
                 entry.established = true;
-                entry.last_seen_ns = now_ns;
+                entry.last_seen_ns = entry.last_seen_ns.max(now_ns);
                 entry.expires_after_ns = session_timeout_ns(
                     companion_key.protocol,
                     0,
@@ -8283,6 +8296,7 @@ impl SessionTable {
                 // #10507 A1: live policy generation for the Fresh-only reset below.
                 let live_policy_gen = self.policy_revalidation_gen;
                 let reverse_syn_ack;
+                let non_tcp_reverse_promoted;
                 let handshake_completed;
                 // #16489: set inside the borrow block when this update is the
                 // pair's first transition into CLOSING.
@@ -8397,10 +8411,12 @@ impl SessionTable {
                     // #3152/#4109: TCP promotes on a genuine reverse SYN-ACK. #10889:
                     // a non-TCP app-managed session promotes on a genuine reverse
                     // packet; a forward-only refresh cannot open the long idle window.
-                    record.entry.established |= reverse_syn_ack
-                        || (!matches!(protocol, PROTO_TCP)
-                            && metadata.is_reverse
-                            && metadata.inactivity_timeout_ns.is_some());
+                    non_tcp_reverse_promoted = !record.entry.closing
+                        && !record.entry.established
+                        && !matches!(protocol, PROTO_TCP)
+                        && metadata.is_reverse
+                        && metadata.inactivity_timeout_ns.is_some();
+                    record.entry.established |= reverse_syn_ack || non_tcp_reverse_promoted;
                     // #13678/#6752: a reverse SYN-ACK on an OPENING entry opens the
                     // handshake gap exactly as lookup.rs does — `established` above
                     // must NOT grant the established window before the completing ACK.
@@ -8436,7 +8452,7 @@ impl SessionTable {
                 if update_became_closing {
                     self.seed_closing_counters_baseline(key, decision.nat);
                 }
-                if reverse_syn_ack || handshake_completed {
+                if reverse_syn_ack || handshake_completed || non_tcp_reverse_promoted {
                     self.propagate_tcp_state_to_companion(
                         key,
                         now_ns,
@@ -8445,10 +8461,13 @@ impl SessionTable {
                             close: false,
                             reset: false,
                             fin: false,
-                            established: reverse_syn_ack,
+                            established: reverse_syn_ack || non_tcp_reverse_promoted,
                             handshake_completed,
                         },
                     );
+                    if non_tcp_reverse_promoted {
+                        self.queue_non_tcp_promotion_relay(key);
+                    }
                     // #15947 (H29-04): HA Update on completion/promotion, as in
                     // the lookup path — emit_session_state_update is
                     // transition-only, so a non-transition emits nothing.
@@ -8464,9 +8483,11 @@ impl SessionTable {
                         } else {
                             self.pressure_shed_unreplied.remove(key);
                         }
-                    } else if protocol == PROTO_TCP && handshake_completed {
+                    } else if (protocol == PROTO_TCP && handshake_completed)
+                        || non_tcp_reverse_promoted
+                    {
                         // The pressure-shed index is keyed by the forward half even
-                        // when the completing ACK updated its reverse companion.
+                        // when the completing ACK or non-TCP reply updated its reverse companion.
                         self.pressure_shed_unreplied.remove(key);
                         let forward_key = reverse_session_key(key, decision.nat);
                         self.pressure_shed_unreplied.remove(&forward_key);
@@ -10609,3 +10630,9 @@ mod pair_gc_straddle_19037_tests;
 #[cfg(test)]
 #[path = "non_tcp_sibling_keepalive_19300_tests.rs"]
 mod non_tcp_sibling_keepalive_19300_tests;
+
+// #19302: cross-worker RSS-steered non-TCP reply promotion and HA SyncImport
+// preservation of custom inactivity_timeout_ns when rev_packets > 0.
+#[cfg(test)]
+#[path = "non_tcp_reply_promotion_19302_tests.rs"]
+mod non_tcp_reply_promotion_19302_tests;

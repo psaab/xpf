@@ -182,11 +182,17 @@ pub(in crate::afxdp::session_glue) fn dispatch_worker_commands(
                     let timeout_secs = match relay.stage {
                         crate::session::HandshakeRelayStage::Promoted => 0,
                         crate::session::HandshakeRelayStage::Completed
-                        | crate::session::HandshakeRelayStage::Closed => {
+                        | crate::session::HandshakeRelayStage::Closed
+                        | crate::session::HandshakeRelayStage::NonTcpPromoted => {
                             ctx.sessions.timeout_secs_for(&relay.forward_key)
                         }
                     };
-                    let state = ctx.sessions.conntrack_state_for(&relay.forward_key);
+                    let state = match relay.stage {
+                        crate::session::HandshakeRelayStage::NonTcpPromoted => {
+                            crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED
+                        }
+                        _ => ctx.sessions.conntrack_state_for(&relay.forward_key),
+                    };
                     crate::afxdp::bpf_map::restamp_bpf_conntrack_timeout_and_state(
                         ctx.conntrack_v4_fd,
                         ctx.conntrack_v6_fd,

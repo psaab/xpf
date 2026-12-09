@@ -217,6 +217,13 @@ const (
 	// receive the legacy 41/43/50/51 layouts with the typed fields
 	// stripped, so their helper decode-fallback still applies.
 	capFlag2PersistentNatLeaseTypedPool uint8 = 1 << 3
+	// capFlag2NonTCPAppReplyPromotion (#19302): the peer promotes imported
+	// non-TCP rows carrying a custom application timeout onto that override
+	// when the sync row carries rev_packets > 0. Senders talking to an older
+	// peer without this bit retain the global receiverTimeout cap in
+	// primaryNonTCPLivenessTimeout so a pre-#19302 standby does not reap
+	// replied app-timeout flows at 4*receiverTimeout during a rolling upgrade.
+	capFlag2NonTCPAppReplyPromotion uint8 = 1 << 4
 )
 
 // localCapabilityFlags is what this build advertises. It is a compile-time
@@ -226,10 +233,11 @@ const (
 const localCapabilityFlags = capFlagFenceAck | capFlagPeerDeleteOwnership | capFlagPurgeRetirementForwardOnly | capFlagInstallTableIdentity | capFlagConfigAncestry | capFlagConfigEpochReverseTag | capFlagIpsecTunnelDiscriminator
 
 // localCapabilityFlags2 is what this build advertises in the second
-// capability byte (#16756, extended by #16877 and #16880), appended after the
-// wire-version field in syncMsgPeerCapabilities. Compile-time for the same
-// reason as localCapabilityFlags: a property of the binary, not runtime state.
-const localCapabilityFlags2 = capFlag2ConfigApplyAck | capFlag2PersistentNatLeaseProvenance | capFlag2PrimaryLiveness | capFlag2PersistentNatLeaseTypedPool
+// capability byte (#16756, extended by #16877, #16880, #17099, and #19302),
+// appended after the wire-version field in syncMsgPeerCapabilities.
+// Compile-time for the same reason as localCapabilityFlags: a property of the
+// binary, not runtime state.
+const localCapabilityFlags2 = capFlag2ConfigApplyAck | capFlag2PersistentNatLeaseProvenance | capFlag2PrimaryLiveness | capFlag2PersistentNatLeaseTypedPool | capFlag2NonTCPAppReplyPromotion
 
 // FenceResult is what the local fence handler reports about what it achieved.
 // It is the daemon's answer to "how many RGs did you just drive to
@@ -487,14 +495,31 @@ func (s *SessionSync) PrimaryLivenessCapable() bool {
 	return s != nil && uint8(s.peerIncarnationState().peerCapabilityFlags2.Load())&capFlag2PrimaryLiveness != 0
 }
 
+// NonTCPAppReplyPromotionCapable reports whether the current peer promotes
+// imported non-TCP rows with a custom application timeout when rev_packets > 0
+// (#19302). Before discovery or with an older peer, primary liveness keeps
+// capping replied non-TCP cadences to the receiver's global timeout so a
+// pre-#19302 standby does not reap live flows during a rolling upgrade.
+func (s *SessionSync) NonTCPAppReplyPromotionCapable() bool {
+	return s != nil && uint8(s.peerIncarnationState().peerCapabilityFlags2.Load())&capFlag2NonTCPAppReplyPromotion != 0
+}
+
 func (s *SessionSync) storePeerCapabilityFlags2(flags uint32) {
 	if s == nil {
 		return
 	}
 	old := s.peerIncarnationState().peerCapabilityFlags2.Swap(flags)
-	livenessMask := uint32(capFlag2PrimaryLiveness)
+	livenessMask := uint32(capFlag2PrimaryLiveness | capFlag2NonTCPAppReplyPromotion)
 	if old&livenessMask != flags&livenessMask {
-		s.wakeSyncSweep()
+		s.primaryLivenessScanIntervalMu.Lock()
+		s.primaryLivenessScanIntervalSeconds.Store(initialPrimaryLivenessScanIntervalSeconds)
+		if pending := s.pendingPrimaryLivenessScanIntervalSeconds; pending == 0 ||
+			initialPrimaryLivenessScanIntervalSeconds < pending {
+			s.pendingPrimaryLivenessScanIntervalSeconds = initialPrimaryLivenessScanIntervalSeconds
+		}
+		s.pendingPrimaryLivenessScanGeneration++
+		s.primaryLivenessScanIntervalMu.Unlock()
+		s.wakeSyncSweepForInterval(initialPrimaryLivenessScanIntervalSeconds)
 	}
 }
 

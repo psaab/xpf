@@ -476,3 +476,205 @@ fn cross_worker_completed_handshake_relay_refreshes_conntrack_timeout_18530() {
         "#18530: Completed relay timeout refresh must use RMW, not republish"
     );
 }
+
+/// #19302: cross-worker `WorkerCommand::HandshakeRelay` with
+/// `HandshakeRelayStage::NonTcpPromoted` must refresh the forward conntrack
+/// mirror row's timeout to the promoted application inactivity timeout and
+/// advance its state from `SESS_STATE_NEW` to `SESS_STATE_ESTABLISHED` via RMW.
+///
+/// RED on revert: removing the `NonTcpPromoted` arm in
+/// `worker_command_dispatch.rs` leaves the conntrack mirror row stuck at
+/// `60s / SESS_STATE_NEW`.
+#[test]
+fn cross_worker_non_tcp_promoted_handshake_relay_refreshes_conntrack_19302() {
+    let _publish_guard = crate::afxdp::bpf_map::take_conntrack_publish_guard();
+    crate::afxdp::bpf_map::clear_conntrack_rows_for_test();
+
+    const GLOBAL_UDP_SECS: u32 = 60;
+    const APP_TIMEOUT_SECS: u32 = 3_600;
+    const APP_TIMEOUT_NS: u64 = (APP_TIMEOUT_SECS as u64) * 1_000_000_000;
+
+    let mut forward = key_18530(49_302);
+    forward.protocol = crate::ip_proto::PROTO_UDP;
+    let decision = decision_18530();
+    let reverse = crate::session::reverse_session_key(&forward, decision.nat);
+    let mut fwd_meta = metadata_18530(false);
+    fwd_meta.inactivity_timeout_ns = Some(APP_TIMEOUT_NS);
+    let mut rev_meta = metadata_18530(true);
+    rev_meta.inactivity_timeout_ns = Some(APP_TIMEOUT_NS);
+    let forwarding = forwarding_18530();
+
+    let mut sessions = SessionTable::new();
+    sessions.set_session_id_namespace(0, 1);
+    assert!(sessions.install_with_protocol_with_origin(
+        forward.clone(),
+        decision,
+        fwd_meta.clone(),
+        SessionOrigin::ForwardFlow,
+        1_000_000,
+        crate::ip_proto::PROTO_UDP,
+        0,
+    ));
+    let session_id = sessions.session_id_for(&forward);
+    assert_ne!(session_id, 0);
+    assert!(
+        sessions.install_with_protocol_with_origin_and_source_nat_with_session_id(
+            reverse.clone(),
+            decision,
+            rev_meta,
+            SessionOrigin::ReverseFlow,
+            1_000_000,
+            crate::ip_proto::PROTO_UDP,
+            0,
+            None,
+            session_id,
+        )
+    );
+    assert_eq!(sessions.timeout_secs_for(&forward), GLOBAL_UDP_SECS);
+    assert_eq!(
+        sessions.conntrack_state_for(&forward),
+        crate::afxdp::bpf_map::SESS_STATE_NEW
+    );
+
+    assert_eq!(
+        crate::afxdp::bpf_map::publish_bpf_conntrack_entry(
+            crate::afxdp::bpf_map::CONNTRACK_TEST_MAP_FD,
+            -1,
+            &forward,
+            decision,
+            &fwd_meta,
+            0,
+            0,
+            session_id,
+            GLOBAL_UDP_SECS,
+            SessionOrigin::ForwardFlow,
+            crate::afxdp::bpf_map::SESS_STATE_NEW,
+        ),
+        crate::afxdp::bpf_map::ConntrackPublishResult::Written,
+        "premise: forward UDP conntrack mirror row seeded at global 60s / NEW"
+    );
+    let initial_row = crate::afxdp::bpf_map::conntrack_row_for_test(&forward)
+        .expect("premise: forward conntrack mirror row exists");
+    assert_eq!(initial_row.timeout_secs, GLOBAL_UDP_SECS);
+    assert_eq!(initial_row.state, crate::afxdp::bpf_map::SESS_STATE_NEW);
+
+    let ha_state = BTreeMap::new();
+    let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
+    let mut cancelled_keys = Vec::new();
+    let mut cancelled_keys_seen = FastSet::default();
+    let mut exported_sequences = Vec::new();
+    let mut export_window_sequences = Vec::new();
+    let mut export_owner_rgs = Vec::new();
+    let mut export_kick_epoch = None;
+    let mut stale_replay_dropped_keys = Vec::new();
+    let mut deleted_synced_keys = Vec::new();
+    let mut deleted_pptp_control_channels = Vec::new();
+    let mut shaped_tx_requests = Vec::new();
+    let mut vacate_all_shared_exact_slots = false;
+
+    let publishes_before = crate::afxdp::bpf_map::conntrack_publishes().len();
+    let mut scratch = VecDeque::new();
+    // Negative control: wrong session_id must leave mirror row untouched.
+    scratch.push_back(WorkerCommand::HandshakeRelay(HandshakeRelay {
+        forward_key: forward.clone(),
+        session_id: session_id.wrapping_add(1),
+        stage: HandshakeRelayStage::NonTcpPromoted,
+        target_worker: None,
+        synack_ack: None,
+        server_ack_end: None,
+        close_bits: 0,
+    }));
+    {
+        let mut refresh_sweep = RefreshOwnerRgsSweep::default();
+        let mut ctx = commands::WorkerCommandDispatchContext {
+            sessions: &mut sessions,
+            session_map: SteeringMap::unshared_for_test(-1),
+            conntrack_v4_fd: crate::afxdp::bpf_map::CONNTRACK_TEST_MAP_FD,
+            conntrack_v6_fd: -1,
+            forwarding: &forwarding,
+            ha_state: &ha_state,
+            dynamic_neighbors: &dynamic_neighbors,
+            worker_id: 1,
+            now_ns: 2_000_000,
+            now_secs: 2,
+            cancelled_keys: &mut cancelled_keys,
+            cancelled_keys_seen: &mut cancelled_keys_seen,
+            exported_sequences: &mut exported_sequences,
+            export_window_sequences: &mut export_window_sequences,
+            export_owner_rgs: &mut export_owner_rgs,
+            export_kick_epoch: &mut export_kick_epoch,
+            stale_replay_dropped_keys: &mut stale_replay_dropped_keys,
+            deleted_synced_keys: &mut deleted_synced_keys,
+            deleted_pptp_control_channels: &mut deleted_pptp_control_channels,
+            shaped_tx_requests: &mut shaped_tx_requests,
+            vacate_all_shared_exact_slots: &mut vacate_all_shared_exact_slots,
+            refresh_sweep: &mut refresh_sweep,
+        };
+        commands::dispatch_worker_commands(&mut ctx, &mut scratch);
+    }
+    assert_eq!(
+        crate::afxdp::bpf_map::conntrack_row_for_test(&forward)
+            .expect("row still present after wrong-id relay"),
+        initial_row,
+        "#19302 negative control: rejected NonTcpPromoted relay must not alter conntrack row"
+    );
+
+    // Positive leg: matching NonTcpPromoted relay advances mirror row to 3600s / ESTABLISHED.
+    scratch.push_back(WorkerCommand::HandshakeRelay(HandshakeRelay {
+        forward_key: forward.clone(),
+        session_id,
+        stage: HandshakeRelayStage::NonTcpPromoted,
+        target_worker: None,
+        synack_ack: None,
+        server_ack_end: None,
+        close_bits: 0,
+    }));
+    {
+        let mut refresh_sweep = RefreshOwnerRgsSweep::default();
+        let mut ctx = commands::WorkerCommandDispatchContext {
+            sessions: &mut sessions,
+            session_map: SteeringMap::unshared_for_test(-1),
+            conntrack_v4_fd: crate::afxdp::bpf_map::CONNTRACK_TEST_MAP_FD,
+            conntrack_v6_fd: -1,
+            forwarding: &forwarding,
+            ha_state: &ha_state,
+            dynamic_neighbors: &dynamic_neighbors,
+            worker_id: 1,
+            now_ns: 3_000_000,
+            now_secs: 3,
+            cancelled_keys: &mut cancelled_keys,
+            cancelled_keys_seen: &mut cancelled_keys_seen,
+            exported_sequences: &mut exported_sequences,
+            export_window_sequences: &mut export_window_sequences,
+            export_owner_rgs: &mut export_owner_rgs,
+            export_kick_epoch: &mut export_kick_epoch,
+            stale_replay_dropped_keys: &mut stale_replay_dropped_keys,
+            deleted_synced_keys: &mut deleted_synced_keys,
+            deleted_pptp_control_channels: &mut deleted_pptp_control_channels,
+            shaped_tx_requests: &mut shaped_tx_requests,
+            vacate_all_shared_exact_slots: &mut vacate_all_shared_exact_slots,
+            refresh_sweep: &mut refresh_sweep,
+        };
+        commands::dispatch_worker_commands(&mut ctx, &mut scratch);
+    }
+
+    assert_eq!(sessions.timeout_secs_for(&forward), APP_TIMEOUT_SECS);
+    assert_eq!(
+        sessions.conntrack_state_for(&forward),
+        crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED
+    );
+    let refreshed_row = crate::afxdp::bpf_map::conntrack_row_for_test(&forward)
+        .expect("conntrack mirror row remains present after NonTcpPromoted relay");
+    let mut expected_row = initial_row;
+    expected_row.timeout_secs = APP_TIMEOUT_SECS;
+    expected_row.state = crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED;
+    assert_eq!(
+        refreshed_row, expected_row,
+        "#19302: NonTcpPromoted HandshakeRelay dispatch must refresh conntrack mirror timeout to 3600s and state to ESTABLISHED"
+    );
+    assert_eq!(
+        crate::afxdp::bpf_map::conntrack_publishes().len(),
+        publishes_before,
+        "#19302: NonTcpPromoted relay conntrack refresh must use RMW, not republish"
+    );
+}

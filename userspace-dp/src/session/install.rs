@@ -1124,6 +1124,41 @@ impl SessionTable {
             }
             other => other,
         };
+        // #10889/#19302: non-TCP custom app-timeout promotion rides the HA
+        // sync wire via `rev_packets > 0` (#16217). Keep promotion monotonic
+        // per same-incarnation session_id across both halves so a stale
+        // `rev_packets == 0` snapshot or synthesized companion never regresses
+        // an already-promoted entry back to the global timeout, while a fresh
+        // unreplied import (`rev_packets == 0`) stays gated on the global
+        // window per #10889.
+        let non_tcp_promoted = if !matches!(protocol, PROTO_TCP) {
+            let mut promoted = metadata.inactivity_timeout_ns.is_none() || wire_rev_packets > 0;
+            if !promoted && wire_session_id != 0 {
+                if let Some(existing) = self.entry_by_key_quiet(&key)
+                    && existing.session_id == wire_session_id
+                    && existing.metadata.inactivity_timeout_ns.is_some()
+                    && existing.established
+                {
+                    promoted = true;
+                }
+                if !promoted {
+                    let companion_key = reverse_session_key(&key, decision.nat);
+                    if companion_key != key
+                        && let Some(companion) = self.entry_by_key_quiet(&companion_key)
+                        && companion.session_id == wire_session_id
+                        && companion.metadata.is_reverse != metadata.is_reverse
+                        && !companion.closing
+                        && companion.metadata.inactivity_timeout_ns.is_some()
+                        && companion.established
+                    {
+                        promoted = true;
+                    }
+                }
+            }
+            promoted
+        } else {
+            false
+        };
         // Reject peer data that would clobber a locally-owned session
         // unless explicitly allowed (e.g. during HA activation). #18620: a
         // punt seed is not locally owned (`yields_to_peer`).
@@ -1180,13 +1215,16 @@ impl SessionTable {
                             && existing.origin == SessionOrigin::WorkerLocalImport
                             && TcpCloseClass::wire_rank(existing_close)
                                 >= TcpCloseClass::wire_rank(incoming_close));
-                    let same_tcp_state = !matches!(protocol, PROTO_TCP)
-                        || (existing.tcp_handshake_state_wire(protocol)
+                    let same_lifecycle_state = if matches!(protocol, PROTO_TCP) {
+                        existing.tcp_handshake_state_wire(protocol)
                             == wire_handshake
                                 .unwrap_or(TcpHandshakeState::Established)
                                 .to_wire()
-                            && same_close_state);
-                    if same_id && same_tcp_state {
+                            && same_close_state
+                    } else {
+                        existing.established == non_tcp_promoted
+                    };
+                    if same_id && same_lifecycle_state {
                         // #16043: an anchor-preserved re-import is a pure
                         // snapshot resend — it must not clear the standby
                         // HOLD clock either, or continuing re-imports
@@ -1447,8 +1485,11 @@ impl SessionTable {
         } else {
             self.alloc_session_id()
         };
-        // #10889: a synced datagram has no carried reply-promotion bit, so an
-        // app override stays gated until this node observes reverse traffic.
+        // #10889/#19302: a synced non-TCP row carries the owner's `rev_packets`
+        // count (#16217), so a replied datagram (`rev_packets > 0`) preserves
+        // its per-application inactivity timeout across HA import/failover,
+        // while an unreplied row (`rev_packets == 0`) stays gated on the global
+        // timeout until reverse traffic arrives.
         let (established, handshake_pending, syn_ack_first) =
             if matches!(protocol, PROTO_TCP) {
                 match wire_handshake {
@@ -1458,7 +1499,7 @@ impl SessionTable {
                     Some(TcpHandshakeState::Established) | None => (true, false, false),
                 }
             } else {
-                (metadata.inactivity_timeout_ns.is_none(), false, false)
+                (non_tcp_promoted, false, false)
             };
         let opening_override_ns = self.opening_override_for(metadata.ingress_zone);
         let mut record = SessionRecord {
@@ -2336,9 +2377,9 @@ fn ha_resolution_carry_applies(
 ///   `forwarding_generation` with it, see [`ha_resolution_carry_applies`];
 ///   `next` already holds both when this runs, so the decision compare
 ///   above sees the kept resolution.);
-/// - non-TCP `established`: the idle-class promotion bit (expiry only); a
-///   re-import resets it for app-timeout UDP while the row was promoted in
-///   place, so comparing it would mint on every such import;
+/// - non-TCP `established`: the idle-class promotion bit (expiry only); #19302
+///   keeps it monotonic across same-incarnation re-imports via `rev_packets > 0`,
+///   and a promotion transition must not mint a new forwarding `install_epoch`;
 /// - liveness and expiry clocks the probe and the expiry walk read live:
 ///   `last_seen_ns`, `last_packet_seen_ns`, `created_ns`, `expires_after_ns`,
 ///   `wheel_tick`, `held_wheel_*`, `first_held_ns`, `seen_rg_epoch`;

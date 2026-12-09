@@ -1,4 +1,4 @@
-// #18520: cross-worker TCP handshake relay.
+// #18520 / #19302: cross-worker TCP handshake/close and non-TCP reply-promotion relay.
 //
 // Every worker owns its `SessionTable`, and RSS hashes the two directions of
 // a flow independently — under SNAT they land on different workers by
@@ -12,10 +12,9 @@
 // "node-level evidence" arms that were meant to bridge this read
 // `node_served_stamps`, which only the table's OWN completions ever wrote.
 //
-// The relay carries exactly the two handshake transitions a single worker
-// would have made itself, from the worker that observed the segment to its
-// siblings, so the receiving table runs the SAME validation it would have run
-// had the segment landed on it:
+// The relay carries the transitions a single worker would have made itself,
+// from the worker that observed the segment to its siblings, so the receiving
+// table runs the SAME validation it would have run had the segment landed on it:
 //
 // * `Promoted` — B admitted a SYN-ACK on a replica pair. Carries the SYN-ACK's
 //   ack (the receiver validates it against ITS client SYN ACK interval
@@ -43,12 +42,19 @@
 //   reaches no sibling (a replica close announces only to the HA peer,
 //   #9582), so a relay-established authoritative row outlived a server RST
 //   by 1800 s.
+// * `NonTcpPromoted` (#19302) — a worker observed the first reverse datagram
+//   on a split non-TCP pair carrying a custom `inactivity_timeout_ns`
+//   (`!established -> established`). Broadcast to live siblings (`target_worker:
+//   None`, matching `Completed`/`Closed`) so both the authoring worker and any
+//   serving `SharedPromote` sibling promote immediately onto the application
+//   timeout while idle replicas (`!served_here`) refuse it.
 //
 // Producers queue into a bounded per-table outbox; the worker loop drains it
 // once per pass (`session_glue::fan_out_handshake_relays`), never per packet.
 // A `Promoted` relay targets only the author worker when its id is in the
-// forward session id's namespace on this node; a `Completed` relay goes to
-// every sibling (the SYN-ACK worker's id is not recorded anywhere). A
+// forward session id's namespace on this node; `Completed`, `Closed`, and
+// `NonTcpPromoted` relays go to every live sibling (the serving worker's id is
+// not recorded anywhere). A
 // receiver applies a relay only to the same incarnation (forward session id)
 // and only to a pair that serves traffic on its table (the author, or a
 // replica whose `served_here` bit a packet hit here set — a flag, because a
@@ -95,6 +101,9 @@ pub(crate) enum HandshakeRelayStage {
     /// The sender's pair took close progress (FIN or RST); `close_bits`
     /// says which. Whatever a relay can establish, a relay can close.
     Closed,
+    /// #19302: a genuine reverse datagram promoted a non-TCP session with a
+    /// custom `inactivity_timeout_ns` on a sibling replica pair.
+    NonTcpPromoted,
 }
 
 /// `HandshakeRelay::close_bits`: a RST was seen on the pair.
@@ -231,6 +240,65 @@ impl SessionTable {
             target_worker,
             synack_ack: Some(ack),
             server_ack_end: Some(seq.wrapping_add(1).wrapping_add(payload_len)),
+            close_bits: 0,
+        });
+    }
+
+    /// Producer (#19302 non-TCP reply promotion): called once when a genuine
+    /// reverse packet promotes a non-TCP entry carrying a custom
+    /// `inactivity_timeout_ns` (`!established -> established`). On a split-RSS
+    /// pair, broadcasts to every live sibling (`target_worker: None`, matching
+    /// TCP `Completed`/`Closed`) so both the authoring worker and any serving
+    /// `SharedPromote` sibling promote immediately while idle replicas refuse
+    /// it. Non-split local pairs queue nothing.
+    pub(in crate::session) fn queue_non_tcp_promotion_relay(&mut self, key: &SessionKey) {
+        if key.protocol == PROTO_TCP {
+            return;
+        }
+        let Some(record) = self.revalidation_record(key) else {
+            return;
+        };
+        let reverse = &record.entry;
+        if !reverse.metadata.is_reverse
+            || reverse.closing
+            || !reverse.established
+            || reverse.metadata.inactivity_timeout_ns.is_none()
+        {
+            return;
+        }
+        let forward_key = reverse_session_key(&record.key, reverse.decision.nat);
+        let reverse_split = reverse.handshake_split_across_workers();
+        let reverse_session_id = reverse.session_id;
+        let same_key = forward_key == record.key;
+        let session_id = match self.entry_by_key_quiet(&forward_key) {
+            Some(forward) => {
+                if forward.metadata.is_reverse
+                    || forward.session_id == 0
+                    || !(reverse_split || forward.handshake_split_across_workers())
+                {
+                    return;
+                }
+                forward.session_id
+            }
+            None => {
+                // #18530/#19302: on split-RSS flows, Worker B may materialize
+                // the reverse half from `shared_sessions` before draining
+                // Worker A's queued `UpsertSynced(forward)` command. Reverse
+                // companions carry the forward incarnation's full session id
+                // (#18718), so propagate via `reverse.session_id`.
+                if !reverse_split || reverse_session_id == 0 || same_key {
+                    return;
+                }
+                reverse_session_id
+            }
+        };
+        self.push_handshake_relay(HandshakeRelay {
+            forward_key,
+            session_id,
+            stage: HandshakeRelayStage::NonTcpPromoted,
+            target_worker: None,
+            synack_ack: None,
+            server_ack_end: None,
             close_bits: 0,
         });
     }
@@ -374,7 +442,16 @@ impl SessionTable {
     /// never on the packet path.
     pub(crate) fn apply_handshake_relay(&mut self, relay: &HandshakeRelay, now_ns: u64) -> bool {
         let forward_key = &relay.forward_key;
-        if forward_key.protocol != PROTO_TCP || relay.session_id == 0 {
+        if relay.session_id == 0 {
+            return false;
+        }
+        let protocol_matches = match relay.stage {
+            HandshakeRelayStage::NonTcpPromoted => forward_key.protocol != PROTO_TCP,
+            HandshakeRelayStage::Promoted
+            | HandshakeRelayStage::Completed
+            | HandshakeRelayStage::Closed => forward_key.protocol == PROTO_TCP,
+        };
+        if !protocol_matches {
             return false;
         }
         let Some(forward) = self.entry_by_key_quiet(forward_key) else {
@@ -482,6 +559,48 @@ impl SessionTable {
                     TcpHandshakeState::Established.to_wire(),
                     rev.max(1),
                 );
+            }
+            HandshakeRelayStage::NonTcpPromoted => {
+                // #19302: promote an unestablished non-TCP pair carrying a
+                // custom `inactivity_timeout_ns` onto its application window
+                // (one-shot; already-established or non-app-timeout rows are
+                // no-ops so a duplicate relay never slides `last_seen_ns`).
+                if forward.established || forward.metadata.inactivity_timeout_ns.is_none() {
+                    return false;
+                }
+                let timeouts = self.timeouts;
+                let promoted_timeout_ns = session_timeout_ns(
+                    forward_key.protocol,
+                    0,
+                    true,
+                    &timeouts,
+                    forward.metadata.inactivity_timeout_ns,
+                    None,
+                );
+                if let Some(entry) = self.entry_by_key_mut(forward_key) {
+                    entry.established = true;
+                    entry.handshake_relayed = true;
+                    entry.last_seen_ns = entry.last_seen_ns.max(now_ns);
+                    entry.expires_after_ns = promoted_timeout_ns;
+                }
+                self.propagate_tcp_state_to_companion(
+                    forward_key,
+                    now_ns,
+                    TcpStatePropagation {
+                        nat,
+                        close: false,
+                        reset: false,
+                        fin: false,
+                        established: true,
+                        handshake_completed: false,
+                    },
+                );
+                if let Some(entry) = self.entry_by_key_mut(&reverse_key) {
+                    entry.handshake_relayed = true;
+                }
+                self.pressure_shed_unreplied.remove(forward_key);
+                self.pressure_shed_unreplied.remove(&reverse_key);
+                self.push_to_wheel(forward_key, now_ns);
             }
         }
         // No HA Update here: the sender published this transition for the

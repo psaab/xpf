@@ -487,6 +487,10 @@ func primaryLivenessSwept16880(t *testing.T, protocol uint8, value dataplane.Ses
 }
 
 func primaryLivenessSweptWithProfile16880(t *testing.T, protocol uint8, value dataplane.SessionValue, now, previous uint64, profile ReceiverSessionTimeoutProfile) bool {
+	return primaryLivenessSweptWithFlags2Profile16880(t, protocol, value, now, previous, profile, capFlag2PrimaryLiveness)
+}
+
+func primaryLivenessSweptWithFlags2Profile16880(t *testing.T, protocol uint8, value dataplane.SessionValue, now, previous uint64, profile ReceiverSessionTimeoutProfile, peerFlags2 uint8) bool {
 	t.Helper()
 	key := dataplane.SessionKey{
 		SrcIP: [4]byte{10, 0, 0, 1}, DstIP: [4]byte{10, 0, 0, 2},
@@ -516,7 +520,7 @@ func primaryLivenessSweptWithProfile16880(t *testing.T, protocol uint8, value da
 		ss.genState.genSentMu.Unlock()
 	}
 	ss.stats.Connected.Store(true)
-	ss.peerIncarnationState().peerCapabilityFlags2.Store(uint32(capFlag2PrimaryLiveness))
+	ss.peerIncarnationState().peerCapabilityFlags2.Store(uint32(peerFlags2))
 	ss.IsPrimaryFn = func() bool { return true }
 	ss.lastSweepTime = value.Created + 1
 	ss.lastPrimaryLivenessSweepTime = previous
@@ -571,6 +575,9 @@ func TestPrimaryLivenessCadenceUsesReceiverTimeout16880(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			// Pre-#19302 peer (capFlag2PrimaryLiveness only): receiver does not
+			// promote non-TCP app overrides on import, so cadence stays capped
+			// at the receiver's global timeout during a rolling upgrade.
 			promoted := dataplane.SessionValue{
 				State: dataplane.SessStateEstablished, Created: created,
 				Timeout: long, AppTimeout: long, RevPackets: 1,
@@ -1001,4 +1008,109 @@ func TestQueuedPrimaryLivenessFrameRechecksPeerAfterDowngrade16880(t *testing.T)
 	}
 	cancel()
 	<-done
+}
+
+func TestPrimaryNonTCPLivenessTimeoutPromotesOnReplyPackets19302(t *testing.T) {
+	// #19302: when the peer advertises capFlag2NonTCPAppReplyPromotion
+	// (peerPromotesNonTCPApp=true) and reply traffic is present (replyPackets > 0),
+	// the receiver promotes imported non-TCP rows with an app override to
+	// appOverride just like the primary. Against a pre-#19302 peer
+	// (peerPromotesNonTCPApp=false), keep capping to receiverTimeout so an older
+	// standby does not reap live sessions at 4*receiverTimeout during a rolling
+	// upgrade. Unreplied rows (replyPackets == 0) always stay on receiverTimeout.
+	if got := primaryNonTCPLivenessTimeout(3600, 3600, 1, 60, true); got != 3600 {
+		t.Fatalf("#19302: upgraded peer replied UDP app override got %d, want 3600", got)
+	}
+	if got := primaryNonTCPLivenessTimeout(0, 3600, 1, 10, true); got != 3600 {
+		t.Fatalf("#19302: upgraded peer replied UDP app override with zero sessionTimeout got %d, want 3600", got)
+	}
+	if got := primaryNonTCPLivenessTimeout(60, 10, 1, 60, true); got != 10 {
+		t.Fatalf("#19302: upgraded peer replied UDP short app override got %d, want 10", got)
+	}
+	if got := primaryNonTCPLivenessTimeout(3600, 3600, 1, 60, false); got != 60 {
+		t.Fatalf("#19302 rolling-upgrade: pre-#19302 peer must keep 60s receiverTimeout cap, got %d", got)
+	}
+	if got := primaryNonTCPLivenessTimeout(3600, 3600, 1, 10, false); got != 10 {
+		t.Fatalf("#19302 rolling-upgrade: pre-#19302 peer must keep configured 10s cap, got %d", got)
+	}
+	if got := primaryNonTCPLivenessTimeout(3600, 3600, 0, 60, true); got != 60 {
+		t.Fatalf("#10889/#19302: unreplied UDP app override must stay on global 60s, got %d", got)
+	}
+	if got := primaryNonTCPLivenessTimeout(3600, 3600, 0, 10, true); got != 10 {
+		t.Fatalf("#10889/#19302: unreplied UDP app override must honor configured global 10s, got %d", got)
+	}
+	if got := primaryNonTCPLivenessTimeout(3600, 0, 5, 10, true); got != 10 {
+		t.Fatalf("#19302: replied UDP without app override must honor configured global 10s, got %d", got)
+	}
+}
+
+func TestPrimaryLivenessNonTCPAppPromotionCapabilityGate19302(t *testing.T) {
+	if localCapabilityFlags2&capFlag2NonTCPAppReplyPromotion == 0 {
+		t.Fatal("#19302: localCapabilityFlags2 must advertise capFlag2NonTCPAppReplyPromotion")
+	}
+	for _, other := range []uint8{
+		capFlag2ConfigApplyAck,
+		capFlag2PersistentNatLeaseProvenance,
+		capFlag2PrimaryLiveness,
+		capFlag2PersistentNatLeaseTypedPool,
+	} {
+		if capFlag2NonTCPAppReplyPromotion&other != 0 {
+			t.Fatalf("#19302: capFlag2NonTCPAppReplyPromotion (%#x) overlaps existing bit %#x", capFlag2NonTCPAppReplyPromotion, other)
+		}
+	}
+
+	// Wire capability round-trip and downgrade scan-interval reset.
+	ss := NewSessionSync(":0", "10.0.0.2:4785", nil)
+	upgradedFlags := capFlag2PrimaryLiveness | capFlag2NonTCPAppReplyPromotion
+	payloadUpgraded := append(capabilityFrame14161(t, 8, localCapabilityFlags, SessionSyncWireVersion), make([]byte, bootIncarnationLen+8+8)...)
+	payloadUpgraded = append(payloadUpgraded, upgradedFlags)
+	ss.handleMessage(nil, syncMsgPeerCapabilities, payloadUpgraded)
+	if !ss.NonTCPAppReplyPromotionCapable() {
+		t.Fatal("#19302: upgraded peer capability must set NonTCPAppReplyPromotionCapable")
+	}
+	ss.primaryLivenessScanIntervalSeconds.Store(10)
+	payloadLegacy := append(capabilityFrame14161(t, 8, localCapabilityFlags, SessionSyncWireVersion), make([]byte, bootIncarnationLen+8+8)...)
+	payloadLegacy = append(payloadLegacy, capFlag2PrimaryLiveness)
+	ss.handleMessage(nil, syncMsgPeerCapabilities, payloadLegacy)
+	if ss.NonTCPAppReplyPromotionCapable() {
+		t.Fatal("#19302: pre-#19302 peer capability must clear NonTCPAppReplyPromotionCapable")
+	}
+	if got := ss.primaryLivenessScanIntervalSeconds.Load(); got != initialPrimaryLivenessScanIntervalSeconds {
+		t.Fatalf("#19302: peer downgrade must reset liveness scan interval to %d, got %d", initialPrimaryLivenessScanIntervalSeconds, got)
+	}
+
+	// Mixed-version rolling upgrade vs upgraded peer cadence end-to-end via syncSweep.
+	const (
+		created = uint64(2000)
+		long    = uint32(3600)
+	)
+	profile := ReceiverSessionTimeoutProfile{UDPSessionSeconds: 10, ICMPSessionSeconds: 10}
+	replied := dataplane.SessionValue{
+		State: dataplane.SessStateEstablished, Created: created,
+		Timeout: long, AppTimeout: long, RevPackets: 1, SessionID: 3600,
+	}
+	unreplied := replied
+	unreplied.RevPackets = 0
+
+	for _, proto := range []uint8{unix.IPPROTO_UDP, unix.IPPROTO_ICMP} {
+		// Pre-#19302 peer (no capFlag2NonTCPAppReplyPromotion): refreshes at 10s
+		// so the older standby never reaps at 4*10s = 40s.
+		if !primaryLivenessSweptWithFlags2Profile16880(t, proto, replied, created+10, created+9, profile, capFlag2PrimaryLiveness) {
+			t.Fatalf("#19302 rolling-upgrade proto=%d: pre-#19302 peer must refresh at 10s configured global timeout", proto)
+		}
+		// Upgraded #19302 peer: replied row uses 3600s app override (no 10s churn).
+		if primaryLivenessSweptWithFlags2Profile16880(t, proto, replied, created+10, created+9, profile, upgradedFlags) {
+			t.Fatalf("#19302 proto=%d: upgraded peer must not refresh replied 3600s flow at 10s", proto)
+		}
+		if primaryLivenessSweptWithFlags2Profile16880(t, proto, replied, created+uint64(long)-1, created+uint64(long)-2, profile, upgradedFlags) {
+			t.Fatalf("#19302 proto=%d: upgraded peer refreshed replied 3600s flow before 3600s", proto)
+		}
+		if !primaryLivenessSweptWithFlags2Profile16880(t, proto, replied, created+uint64(long), created+uint64(long)-1, profile, upgradedFlags) {
+			t.Fatalf("#19302 proto=%d: upgraded peer did not refresh replied 3600s flow at 3600s", proto)
+		}
+		// Upgraded #19302 peer: unreplied row (RevPackets == 0) stays gated on 10s.
+		if !primaryLivenessSweptWithFlags2Profile16880(t, proto, unreplied, created+10, created+9, profile, upgradedFlags) {
+			t.Fatalf("#10889/#19302 proto=%d: upgraded peer must keep unreplied row on 10s global timeout", proto)
+		}
+	}
 }

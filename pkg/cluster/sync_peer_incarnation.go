@@ -56,7 +56,10 @@ type peerIncarnationState struct {
 	// (capFlag2ConfigApplyAck) means the peer sends syncMsgConfigApplyAck;
 	// bit 1 (capFlag2PersistentNatLeaseProvenance) means it decodes lease
 	// provenance frames (types 50/51); bit 2 (capFlag2PrimaryLiveness)
-	// means it accepts the primary-liveness marker on session frames.
+	// means it accepts the primary-liveness marker on session frames; bit 3
+	// (capFlag2PersistentNatLeaseTypedPool) means it decodes typed-pool lease
+	// frames (types 52/53); bit 4 (capFlag2NonTCPAppReplyPromotion) means it
+	// promotes imported non-TCP app-timeout rows when rev_packets > 0 (#19302).
 	peerCapabilityFlags2 atomic.Uint32
 	// peerSessionSyncWire holds the peer's advertised
 	// SessionSyncWireVersion (#7990), carried as a trailing u16 on

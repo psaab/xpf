@@ -326,19 +326,29 @@ const (
 	primaryLivenessOSPFProtocol               = uint8(89)
 )
 
-func primaryNonTCPLivenessTimeout(sessionTimeout, appOverride uint64, replyPackets uint64, receiverTimeout uint64) uint64 {
-	primaryTimeout := sessionTimeout
+func primaryNonTCPLivenessTimeout(
+	sessionTimeout, appOverride uint64, replyPackets uint64, receiverTimeout uint64,
+	peerPromotesNonTCPApp bool,
+) uint64 {
 	if appOverride != 0 && replyPackets > 0 {
+		if peerPromotesNonTCPApp {
+			if sessionTimeout == 0 {
+				return appOverride
+			}
+			return min(sessionTimeout, appOverride)
+		}
+		primaryTimeout := sessionTimeout
 		if primaryTimeout == 0 {
 			primaryTimeout = appOverride
 		} else {
 			primaryTimeout = min(primaryTimeout, appOverride)
 		}
+		return min(primaryTimeout, receiverTimeout)
 	}
-	if primaryTimeout == 0 {
+	if sessionTimeout == 0 {
 		return receiverTimeout
 	}
-	return min(primaryTimeout, receiverTimeout)
+	return min(sessionTimeout, receiverTimeout)
 }
 
 func (s *SessionSync) receiverSessionTimeoutProfile() ReceiverSessionTimeoutProfile {
@@ -350,28 +360,32 @@ func (s *SessionSync) receiverSessionTimeoutProfile() ReceiverSessionTimeoutProf
 
 // primaryLivenessTimeout returns the tighter of the primary's active idle
 // timeout and the receiver's import-time timeout. Non-TCP app overrides are
-// promoted only after reply traffic on the primary, but the receiver does not
-// learn that reply-promotion state from the sync row and therefore uses its
-// global per-protocol timeout. For TCP, session-row timeouts may carry the
-// 1800s no-entry fallback, so opening and closing rows are capped at their
-// source-derived state defaults before applying a shorter measured window.
+// promoted on the receiver once reply traffic is present (replyPackets > 0)
+// when the peer advertises capFlag2NonTCPAppReplyPromotion (#19302); against a
+// pre-#19302 peer or for unreplied rows (replyPackets == 0, #10889), the
+// receiver stays on its global per-protocol timeout so a rolling upgrade never
+// lets an older standby reap live flows at 4*receiverTimeout. For TCP,
+// session-row timeouts may carry the 1800s no-entry fallback, so opening and
+// closing rows are capped at their source-derived state defaults before
+// applying a shorter measured window.
 func primaryLivenessTimeout(protocol uint8, timeout, appTimeout uint32, replyPackets uint64, handshakeState, closeClass uint8) uint64 {
 	return primaryLivenessTimeoutWithProfile(
 		protocol, timeout, appTimeout, replyPackets, handshakeState, closeClass,
-		defaultReceiverSessionTimeoutProfile(),
+		defaultReceiverSessionTimeoutProfile(), false,
 	)
 }
 
 func (s *SessionSync) primaryLivenessTimeout(protocol uint8, timeout, appTimeout uint32, replyPackets uint64, handshakeState, closeClass uint8) uint64 {
 	return primaryLivenessTimeoutWithProfile(
 		protocol, timeout, appTimeout, replyPackets, handshakeState, closeClass,
-		s.receiverSessionTimeoutProfile(),
+		s.receiverSessionTimeoutProfile(), s.NonTCPAppReplyPromotionCapable(),
 	)
 }
 
 func primaryLivenessTimeoutWithProfile(
 	protocol uint8, timeout, appTimeout uint32, replyPackets uint64,
 	handshakeState, closeClass uint8, profile ReceiverSessionTimeoutProfile,
+	peerPromotesNonTCPApp bool,
 ) uint64 {
 	appOverride := uint64(appTimeout)
 	if appOverride == 0 || appOverride > 86_400 {
@@ -385,7 +399,7 @@ func primaryLivenessTimeoutWithProfile(
 		if protocol == unix.IPPROTO_ICMP || protocol == unix.IPPROTO_ICMPV6 {
 			receiverTimeout = uint64(profile.ICMPSessionSeconds)
 		}
-		return primaryNonTCPLivenessTimeout(sessionTimeout, appOverride, replyPackets, receiverTimeout)
+		return primaryNonTCPLivenessTimeout(sessionTimeout, appOverride, replyPackets, receiverTimeout, peerPromotesNonTCPApp)
 	case unix.IPPROTO_TCP:
 		if closeClass != 0 {
 			closeTimeout := uint64(profile.TCPClosingSeconds)
@@ -445,7 +459,7 @@ func primaryLivenessTimeoutWithProfile(
 		if protocol == primaryLivenessOSPFProtocol {
 			receiverTimeout = uint64(config.DataplaneOSPFSessionTimeoutSecs)
 		}
-		return primaryNonTCPLivenessTimeout(sessionTimeout, appOverride, replyPackets, receiverTimeout)
+		return primaryNonTCPLivenessTimeout(sessionTimeout, appOverride, replyPackets, receiverTimeout, peerPromotesNonTCPApp)
 	}
 }
 

@@ -257,8 +257,11 @@ cross-node session-sync wire — the helper emits it (in seconds) on the
 SESSION_OPEN delta and on `SessionSyncRequest.inactivity_timeout`, and
 `build_synced_session_entry` re-applies it via `app_inactivity_timeout_ns`.
 A peer-promoted TCP session still uses the app's idle window after failover.
-Non-TCP reply history is not carried on the wire, so a custom app timeout stays
-gated on the imported session until this node observes a genuine reverse packet.
+**#19302:** `SessionSyncRequest` carries live `rev_packets` (#16217), so an
+imported non-TCP session with a custom app timeout promotes immediately to the
+app window when `rev_packets > 0` (monotonic per same-incarnation `session_id`
+across both halves), while an unreplied import (`rev_packets == 0`) stays gated
+on the global timeout until reverse traffic arrives (#10889).
 An old peer omits the field (`serde(default)` 0 → `None` → the global timeout),
 bit-identical to pre-#3301 (rolling-upgrade safe).
 
@@ -481,9 +484,12 @@ half-open reap. Promotion is sticky and is applied on the timeout-selection
 sites (`install` / `upsert_synced`, `lookup`, `update_session`). For TCP,
 `established` starts false for a bare SYN or SYN-ACK-first packet and true for
 other midstream pickups. A non-TCP session with a custom app timeout starts
-false and promotes only after a genuine reverse packet; without a custom app
-timeout it starts true. TCP peer imports start established; non-TCP app-timeout
-imports remain gated because reply history is not on the wire (#10889).
+false and promotes only after a genuine reverse packet (on the owning table,
+via the `#19302` `HandshakeRelayStage::NonTcpPromoted` sibling relay under split
+RSS, or via `#19300` sibling evidence at GC); without a custom app timeout it
+starts true. TCP peer imports start established; non-TCP app-timeout imports
+promote when the synced row carries `rev_packets > 0` (#19302) and remain gated
+on the global timeout when `rev_packets == 0` (#10889).
 
 On a new-flow miss, the SYN flood gate also counts a SYN-ACK-first packet
 before install. Because it cannot be answered with a valid SYN-cookie
@@ -1266,6 +1272,7 @@ The relay carries the two transitions a single worker would have made itself:
 | `Promoted` | `note_tcp_seq_scaled` on an admitted SYN-ACK that just promoted a pair split across workers (replica origin or relayed marker); targets the author worker named by the forward session id when it is on this node | the receiver's pair is pure Opening, the relayed SYN-ACK ack falls within ITS client SYN ACK interval (`[ISN + 1, ISN + 1 + payload]`, #16042/#19228), same forward session id, and the pair serves traffic here. Sets `established && handshake_pending` (the #6752 opening-class gap) and seeds the reverse half's SYN ACK range with the server SYN end, so a bare completing ACK is validated exactly as on a single worker. A DATA segment completes a pending pair through the #16223 companion arm, which constrains a parsed ACK to the validated server SYN start (`ISN + 1`) through the further-ahead of `ISN + 1 + payload` and the locally observed server send end; on a relay with no later local server progress it permits only the exact SYN-end ACK. Unknown ACK evidence retains fail-open behavior (#18528/#19228). |
 | `Completed` | `emit_session_state_update_inner` on a transition INTO Established of a split pair — the single choke point every packet-driven completion publishes through, so a deferred cache-hit completion relays only after TX admission, exactly like its HA Update; fans out to every sibling | the receiver's pair is already handshake-pending — a SYN-ACK was seen on it (validated, for a SYN-first pair; the installing segment itself, for a SYN-ACK-first pickup) — same session id, serving. Never applied to a pure Opening pair (#6752/#13679). |
 | `Closed` | the same choke point on a close-CLASS transition (first FIN, second FIN, RST) of a split pair, carrying the pair's close bits (RST, FIN forward, FIN reverse). The reverse FIN is also read from the forward half's `fin_peer`, so a sender whose reverse half is gone still relays it (the forward half is always present and carries every forward FIN as `fin_own`). Fans out to every sibling | same session id, serving. ORs the FIN bits into both halves exactly as a local FIN stamps them. A RST bit makes the pair CLOSING and never sets the sticky `reset` fuse (see "Blind RST" under Limits). The pair then goes on the shared close window (`tcp_close_window_for_entry`: 30 s closing, TIME_WAIT once one FIN per direction has been seen on ANY worker) and is re-stamped from now (close progress, #10885). A relay that adds nothing changes nothing. Whatever a relay can establish, a relay can close: before this stage, a server RST that RSS delivered only to B left A's relay-established authoritative row Established for 1800 s, pinning its SNAT port, slot and limit-session count (a replica's close announces only to the HA peer, #9582, and replica expiry sends no Close). |
+| `NonTcpPromoted` | `queue_non_tcp_promotion_relay` (#19302) on the one-shot `!established -> established` transition of a split non-TCP reverse row with a custom `inactivity_timeout_ns` (`lookup_with_origin_inner` and `refresh_in_place` `RefreshPolicy::Update`); broadcasts to every live sibling (`target_worker: None`, matching `Completed`/`Closed`, with `#18530` `reverse.session_id` fallback if forward has not materialized yet) | non-TCP protocol, same forward `session_id`, non-closing, serving (authoring worker or `served_here` `SharedPromote` sibling), unestablished, and carrying `inactivity_timeout_ns.is_some()`. Promotes both halves onto the application timeout window, re-buckets them on the expiry wheel, clears `pressure_shed_unreplied`, and refreshes the BPF conntrack mirror timeout/state (`SESS_STATE_ESTABLISHED`). One-shot and idempotent; `#19300` GC keepalive remains the resilient fallback if the bounded relay outbox or worker queue is saturated. |
 
 Producers push into a bounded outbox (`HANDSHAKE_RELAY_OUTBOX_CAP` = 256,
 drop-newest, counted in `HANDSHAKE_RELAY_OUTBOX_DROPS`); the worker loop
