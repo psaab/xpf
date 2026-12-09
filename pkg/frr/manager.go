@@ -23,12 +23,12 @@
 //     (bfdSection, newBFDSection, addProfile/addPeer,
 //     bfdProfileName).
 //   - prefix_list_render.go: route-filter / from-prefix-list rendering
-//     (renderRouteFilterEntry, renderFromPrefixListACL,
+//     (renderRouteFilterEntry, combineRouteFiltersWithPrefixLists,
 //     partitionRouteFiltersByFamily, fromPrefixListRefs).
 //   - render_validate.go: sanitizeFRRValue + the FRR value-validation
 //     belt (validRouterID / validClusterID / validBGPOrigin).
 //   - naming.go:         FRR identifier naming for xpf-generated objects
-//     (#5872 routeFilterACLName + collision precheck).
+//     (#12068 inlinePrefixListName + collision precheck).
 //   - vtysh.go:          frrExecutor interface + realExecutor + thin raw
 //     Get* shells.
 //   - status_parse.go:   Parsed Get* methods + their public types +
@@ -816,14 +816,12 @@ func (m *Manager) applyFull(fc *FullConfig, current func() bool) error {
 		if err := bgpImportAliasCollision19329(fc); err != nil {
 			return err
 		}
-		// #5872 render-side belt: refuse to render when the route-filter
-		// access-list names xpf generates for a `from prefix-list` materialized
-		// beside a same-family route-filter (renderFromPrefixListACL) would
-		// collide — a reserved-namespace intrusion or a final-name hash collision.
-		// FRR merges same-named access-lists → a silent routing-policy
-		// widen/narrow, so fail the whole apply CLOSED (FRR keeps its last-good
-		// config), mirroring the two collision guards above.
-		if err := routeFilterACLNameCollision(fc.PolicyOptions); err != nil {
+		// #12068 render-side belt: refuse to render when an operator
+		// prefix-list name intrudes on the reserved inline route-filter
+		// prefix-list namespace (`-xpf-inline-`). FRR merges same-named
+		// prefix-lists → a silent routing-policy widen/narrow, so fail the
+		// whole apply CLOSED (FRR keeps its last-good config).
+		if err := inlinePrefixListNameCollision(fc.PolicyOptions); err != nil {
 			return err
 		}
 		// #16866 gate5 R1 belt, same posture: operator

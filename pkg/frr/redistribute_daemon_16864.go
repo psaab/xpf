@@ -214,52 +214,64 @@ func redistVariantTerm16864(po *config.PolicyOptionsConfig, term *config.PolicyT
 	actionDeny := (term.Action == "reject" && !term.NextPolicy) || (term.NextPolicy && term.Action != "") ||
 		(term.NextTerm && term.Action != "") || (term.NextTerm && term.NextPolicy)
 
-	// A known impossible family conjunct makes the whole Junos term
-	// impossible, even if another conjunct (such as a BGP-only community)
-	// cannot be evaluated by this daemon. Classify these before applying
-	// the fail-closed unsupported-attribute fallback below.
+	// Destination-prefix dimension (#19330): `from route-filter` and
+	// `from prefix-list` inside one term are evaluated as logical OR /
+	// longest-match, not AND. The term is off-family impossible for ctx
+	// only when NEITHER route-filters NOR prefix-lists hold any same-family
+	// match (and no dangling prefix-list). Classify before applying the
+	// fail-closed unsupported-attribute fallback below.
 	v4rf, v6rf := partitionRouteFiltersByFamily(term.RouteFilters)
-	if len(term.RouteFilters) > 0 {
-		local := v4rf
-		if ctx.v6 {
-			local = v6rf
-		}
-		if len(local) == 0 {
-			return nil, true, false
-		}
+	localRF := v4rf
+	if ctx.v6 {
+		localRF = v6rf
 	}
+	rfSame := len(localRF) > 0
 
 	// Prefix-list dimension: OR across names and per-family refs.
+	// Align dangling detection with prefixListRefMissingAtRender (#14136 /
+	// #19330) so undefined, empty, all-malformed, and locally-malformed
+	// prefix-lists all fail closed to bare deny-all on reject/next-policy
+	// terms across IGP daemons instead of silently dropping.
 	plSame, plDangling := false, false
 	var keptLists []string
 	for _, name := range term.PrefixList {
-		_, defined := po.PrefixLists[name]
-		if defined && po.PrefixLists[name] != nil && len(po.PrefixLists[name].Prefixes) == 0 {
-			defined = false
-		}
-		same := false
-		for _, ref := range fromPrefixListRefs(po, name) {
+		refs := fromPrefixListRefs(po, name)
+		allMissing := len(refs) > 0
+		sameRef := false
+		sameMissing := false
+		for _, ref := range refs {
+			missing := prefixListRefMissingAtRender(po, ref.name, ref.matchKW)
+			if !missing {
+				allMissing = false
+			}
 			if ref.name != "" && (ref.matchKW == "ipv6") == ctx.v6 {
-				same = true
+				sameRef = true
+				if missing {
+					sameMissing = true
+				}
 			}
 		}
-		if !defined {
+		if allMissing || sameMissing {
 			plDangling = true
-			// An undefined list yields the default ip ref; keep the
-			// name only where that ref is same-family so the generic
-			// renderer's own dangling rule can fire there.
-			if same {
+			// When the missing ref is same-family (including an undefined
+			// list's default ip ref on an IPv4 daemon), keep the name for
+			// non-deny terms so quarantine bounds (#6807) and the generic
+			// renderer's own #14136 dangling rule still see it; reject and
+			// next-policy terms fail closed to bare deny-all below.
+			if sameRef {
 				keptLists = append(keptLists, name)
 				plSame = true
 			}
 			continue
 		}
-		if same {
+		if sameRef {
 			plSame = true
 			keptLists = append(keptLists, name)
 		}
 	}
-	if len(term.PrefixList) > 0 && !plSame && !plDangling {
+	hasDest := len(term.RouteFilters) > 0 || len(term.PrefixList) > 0
+	destSame := rfSame || plSame
+	if hasDest && !destSame && !plDangling {
 		return nil, true, false
 	}
 
@@ -273,7 +285,14 @@ func redistVariantTerm16864(po *config.PolicyOptionsConfig, term *config.PolicyT
 		return nil, true, false
 	}
 
-	if len(term.PrefixList) > 0 && !plSame {
+	// #14136 / #19330: a dangling prefix-list OR-branch on a reject or
+	// next-policy term has an unknowable match set, so fail closed to bare
+	// deny-all even if a same-family route-filter also survived; for
+	// accept/modify, omit only when no same-family destination survived.
+	if plDangling && (actionDeny || term.NextPolicy) {
+		return &config.PolicyTerm{Name: term.Name, Action: "reject"}, true, true
+	}
+	if hasDest && !destSame {
 		if actionDeny || term.NextPolicy {
 			return &config.PolicyTerm{Name: term.Name, Action: "reject"}, true, true
 		}
@@ -281,14 +300,14 @@ func redistVariantTerm16864(po *config.PolicyOptionsConfig, term *config.PolicyT
 	}
 
 	c := *term
-	if len(term.RouteFilters) > 0 && len(v4rf) > 0 && len(v6rf) > 0 {
-		src := v4rf
-		if ctx.v6 {
-			src = v6rf
-		}
-		c.RouteFilters = make([]*config.RouteFilter, len(src))
-		for i, irf := range src {
-			c.RouteFilters[i] = irf.rf
+	if len(term.RouteFilters) > 0 {
+		if len(localRF) == 0 {
+			c.RouteFilters = nil
+		} else if len(v4rf) > 0 && len(v6rf) > 0 {
+			c.RouteFilters = make([]*config.RouteFilter, len(localRF))
+			for i, irf := range localRF {
+				c.RouteFilters[i] = irf.rf
+			}
 		}
 	}
 	if len(term.PrefixList) > 0 {

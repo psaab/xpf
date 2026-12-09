@@ -11,58 +11,21 @@ import (
 	"github.com/psaab/xpf/pkg/config"
 )
 
-// FRR identifier naming for xpf-GENERATED objects (#5872).
+// FRR identifier naming for xpf-GENERATED objects (#5872, #12068, #16867).
 //
-// When a route-map sequence carries BOTH a same-family route-filter
-// "match ip|ipv6 address prefix-list" line AND a `from prefix-list` match, the
-// two same-type rules would COLLIDE inside FRR (route_map_add_match REPLACES a
-// same-type rule, keeping the last), silently dropping the route-filter
-// constraint (#5730). The renderer therefore materializes the from-prefix-list
-// as an ACCESS-LIST — a distinct FRR rule type — so FRR ANDs the two
-// constraints. That access-list needs a name, and the pre-#5872 renderer built
-// it as `fromPrefixList + "_rf"`: a bare concatenation of an
-// operator-controlled identifier with no namespace, no byte-length bound, and
-// no collision registry. Three failure modes followed:
+// Generated inline route-filter prefix-lists (inlinePrefixListName) carry a
+// bounded, namespaced, deterministically-hashed identifier so operator names
+// never collide with or truncate-alias generated objects. Collision prechecks
+// (inlinePrefixListNameCollision, frrNameAliasCollision, ripGateNameCollision16866)
+// fail ApplyFull CLOSED if an operator name intrudes on a reserved namespace or
+// two distinct operator identities alias to one FRR name.
 //
-//   1. Length overflow — a long-but-valid Junos prefix-list name plus "_rf"
-//      can exceed FRR's access-list identifier limit (128 bytes across FRR
-//      versions), so the generated line is rejected on reload and the whole
-//      managed section fails to load.
-//   2. Truncation-collision — two DISTINCT long prefix-list names that share a
-//      >=125-byte prefix produce "<name>_rf" values that FRR truncates to the
-//      SAME stored identifier, merging two unrelated access-list definitions.
-//      The route-filter of one term is then applied to the other — a silent,
-//      security-relevant widening/narrowing of a routing policy.
-//   3. Namespace confusion — a generated name and a raw operator name live in
-//      one flat FRR access-list namespace with nothing distinguishing them.
-//
-// routeFilterACLName replaces the concatenation with a bounded, namespaced,
-// deterministically-hashed name, and routeFilterACLNameCollision fails the
-// apply CLOSED if two distinct logical identities would still map to one name
-// or an operator name intrudes on the reserved namespace.
+// Note (#19330): the legacy #5730/#5872 `xpf-rf-` access-list naming path was
+// retired when combined `from route-filter` + `from prefix-list` terms moved to
+// Junos OR/longest-match lowering inside the term's per-family inline
+// route-filter prefix-list.
 
 const (
-	// frrACLNameMaxLen bounds a GENERATED FRR access-list identifier. FRR's
-	// config parser caps an access-list name at 128 bytes across the versions
-	// xpf targets; 96 leaves generous margin (and headroom for any stricter
-	// downstream tooling) while still admitting a human-readable slice of the
-	// source name.
-	frrACLNameMaxLen = 96
-
-	// routeFilterACLNamespace is the reserved prefix every xpf-generated
-	// route-filter access-list name carries. It gives generated names a
-	// distinct namespace so a generated name can never be confused with — or
-	// silently collide with — a raw operator-supplied prefix-list name. Operator
-	// prefix-list names that intrude on this namespace are rejected at commit by
-	// routeFilterACLNameCollision, exactly as config.ReservedRedistSuffix is
-	// reserved for protocol-specific redistribute route-maps.
-	routeFilterACLNamespace = "xpf-rf-"
-
-	// routeFilterACLHashHexLen is the length (in hex chars) of the deterministic
-	// suffix. 16 hex chars = 8 bytes = 64 bits of SHA-256, so two distinct
-	// logical identities collide only on a 64-bit hash collision — astronomically
-	// unlikely, and routeFilterACLNameCollision still catches it and fails closed.
-	routeFilterACLHashHexLen = 16
 	// frrInlinePrefixListMaxLen bounds generated inline route-filter prefix-list
 	// names well below FRR's 128-byte identifier limit.
 	frrInlinePrefixListMaxLen = 96
@@ -70,7 +33,7 @@ const (
 	// inlinePrefixListNamespace is the reserved infix embedded in every
 	// xpf-generated route-filter prefix-list name, between the readable
 	// prefix and the 16-hex identity digest. Operator prefix-lists using it
-	// are rejected by routeFilterACLNameCollision.
+	// are rejected by inlinePrefixListNameCollision.
 	inlinePrefixListNamespace  = "-xpf-inline-"
 	inlinePrefixListHashHexLen = 16
 )
@@ -82,9 +45,7 @@ const (
 // every route, fail-closed).
 //
 // This is the per-family generalization of the pre-#2607 single-family selector
-// and is the SINGLE source of the family decision, shared by the renderer
-// (fromPrefixListRefs) and the collision precheck (routeFilterACLNameCollision)
-// so the two never disagree. Binding BOTH families for a mixed referenced
+// and is the SINGLE source of the family decision used by fromPrefixListRefs. Binding BOTH families for a mixed referenced
 // `from prefix-list` is the #2607 fix: the old collapse to one family
 // ("ipv6 if any v6 entry") emitted only one `match ip|ipv6 address` line, so the
 // other family's routes silently failed the term. A single-family (or empty)
@@ -193,99 +154,6 @@ func appendFRRInlineIdent(name *strings.Builder, value string, maxLen int) {
 	}
 }
 
-// routeFilterACLName derives the FRR access-list name for the from-prefix-list
-// materialized as an access-list (#5730 same-family coexistence). The name is:
-//
-//   - namespaced with routeFilterACLNamespace so it lives in a distinct space
-//     from raw operator names;
-//   - suffixed with a deterministic SHA-256 hash of (matchKW, FULL prefixList)
-//     so two different logical identities never map to one name AND the output
-//     is STABLE across daemon restarts (no map-iteration order, no randomness) —
-//     hashing the FULL name (not the truncated readable slice) is what defeats
-//     the truncation-collision of two long same-prefix names;
-//   - bounded to frrACLNameMaxLen bytes, well under FRR's 128-byte limit.
-//
-// The renderer uses the SAME return value for both the access-list DEFINITION
-// and the route-map REFERENCE, so the two always agree by construction.
-func routeFilterACLName(prefixList, matchKW string) string {
-	sum := sha256.Sum256([]byte(matchKW + "\x00" + prefixList))
-	hashHex := hex.EncodeToString(sum[:])[:routeFilterACLHashHexLen]
-
-	// Fixed overhead: namespace + readable + "-" + hash. Give the readable slice
-	// whatever budget remains under the cap.
-	fixed := len(routeFilterACLNamespace) + 1 + routeFilterACLHashHexLen
-	readableBudget := frrACLNameMaxLen - fixed
-	if readableBudget < 0 {
-		readableBudget = 0
-	}
-	readable := sanitizeFRRIdent(prefixList)
-	if len(readable) > readableBudget {
-		readable = readable[:readableBudget]
-	}
-	return routeFilterACLNamespace + readable + "-" + hashHex
-}
-
-// routeFilterACLNameCollision fails the apply CLOSED when generated route-
-// filter access-list or inline prefix-list names are not provably unambiguous:
-//
-//   - an operator prefix-list name intrudes on either reserved namespace; or
-//   - two distinct from-prefix-list identities map to one generated access-list
-//     name in the same address family.
-//
-// (Inline-vs-inline identity collisions need no gate: names embed a 64-bit
-// digest over the full structured identity. Opus review, PR #12321.)
-//
-// FRR merges same-named objects, so any case could silently widen or narrow a
-// routing policy. Refuse to render — FRR keeps its last-good config — mirroring
-// redistProtocolMapCollision / bgpComposedChainCollision. The order is
-// deterministic so the first offending pair is reported stably.
-func routeFilterACLNameCollision(po *config.PolicyOptionsConfig) error {
-	if po == nil {
-		return nil
-	}
-	names := make([]string, 0, len(po.PrefixLists))
-	for name := range po.PrefixLists {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-
-	// Reserved-namespace intrusion first: a deterministic, name-only check.
-	for _, name := range names {
-		if strings.HasPrefix(name, routeFilterACLNamespace) {
-			return fmt.Errorf(
-				"prefix-list %q uses the reserved %q namespace xpf reserves for "+
-					"generated route-filter access-list names (#5872); FRR merges "+
-					"same-named access-lists, so an operator name in this namespace "+
-					"could shadow a generated one and silently alter a routing policy "+
-					"— rename the prefix-list off the reserved prefix",
-				name, routeFilterACLNamespace)
-		}
-	}
-
-	// Final-name collision within each address family. A mixed v4+v6 referenced
-	// prefix-list can materialize an access-list in BOTH families (#2607), so
-	// check EVERY family the list renders under — not just one collapsed family
-	// — else two lists colliding on the off-checked family's ACL name would slip
-	// past and silently merge in FRR.
-	seen := map[string]string{} // "<family>\x00<finalName>" -> prefix-list name
-	for _, name := range names {
-		for _, matchKW := range prefixListFamilies(po.PrefixLists[name]) {
-			final := routeFilterACLName(name, matchKW)
-			key := matchKW + "\x00" + final
-			if prev, ok := seen[key]; ok && prev != name {
-				return fmt.Errorf(
-					"prefix-lists %q and %q map to the same generated route-filter "+
-						"access-list name %q in the %s family (#5872 hash collision); "+
-						"FRR would merge them and silently alter a routing policy — "+
-						"refusing to render",
-					prev, name, final, matchKW)
-			}
-			seen[key] = name
-		}
-	}
-	return inlinePrefixListNameCollision(po)
-}
-
 // frrNameAliasCollision fails the apply CLOSED when two distinct operator
 // names in the same FRR object class render to the SAME final FRR name,
 // or an operator name is spelled identically to another name's frrName
@@ -348,6 +216,9 @@ func sortedKeys16867[V any](m map[string]V) []string {
 // structured identity, so distinct identities collide with probability
 // 2^-64 (Opus review, PR #12321).
 func inlinePrefixListNameCollision(po *config.PolicyOptionsConfig) error {
+	if po == nil {
+		return nil
+	}
 	names := make([]string, 0, len(po.PrefixLists))
 	for name := range po.PrefixLists {
 		names = append(names, name)

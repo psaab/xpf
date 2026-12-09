@@ -5,7 +5,7 @@
 // the emitted frr.conf is byte-identical.
 //
 // Symbols:
-//   - renderRouteFilterEntry, renderFromPrefixListACL
+//   - renderRouteFilterEntry, combineRouteFiltersWithPrefixLists
 //   - indexedRouteFilter, partitionRouteFiltersByFamily
 //   - fromPrefixListRef, fromPrefixListRefs
 package frr
@@ -228,6 +228,35 @@ func routeFilterPermitLine(isV6 bool, rf *config.RouteFilter) (string, bool) {
 	return b.String(), true
 }
 
+// routeFilterPermitIsExact reports whether a rendered permit body (from
+// routeFilterPermitLine or ripRouteFilterEntryText16625, with or without
+// trailing newline) matches ONLY the exact base prefix length (no `ge`/`le`
+// qualifiers). Sharing this predicate across combineRouteFiltersWithPrefixLists,
+// renderRouteFilterListGroup, and ripTermEntries16625 keeps `exact` and
+// exact-collapsing `upto` forms (e.g. `/24 upto /24`, `/32|/128 upto`) in
+// lockstep with routeFilterDerivation16762.emit (#19330).
+func routeFilterPermitIsExact(permit string) bool {
+	return permit != "" && !strings.Contains(permit, " ge ") && !strings.Contains(permit, " le ")
+}
+
+// routeFilterPermitCoversBase reports whether a rendered permit body covers
+// EVERY possible prefix length under its base [plen, maxLen], so no route
+// under that base can fail the match and fall through to a broader outer
+// filter (#19330):
+//   - on a /32 or /128 host base (plen == maxLen), any non-empty permit covers
+//     the only possible prefix length;
+//   - on a shorter base, `<base> le <maxLen>` with no `ge` (`orlonger`,
+//     `upto /maxLen`) covers the full [plen, maxLen] range.
+func routeFilterPermitCoversBase(permit string, plen, maxLen int) bool {
+	if permit == "" {
+		return false
+	}
+	if plen == maxLen {
+		return true
+	}
+	return !strings.Contains(permit, " ge ") && strings.HasSuffix(permit, fmt.Sprintf(" le %d", maxLen))
+}
+
 // --- #16762: Junos longest-match layout for one term's route-filters ---
 //
 // Junos' default route-filter evaluation is a longest-match lookup over
@@ -400,17 +429,39 @@ func renderRouteFilterListGroup(definitions *strings.Builder, plName string, rfs
 		return 0, false
 	}
 	firstIsV6 = strings.Contains(entries[0].rf.Prefix, ":")
-	// Precompute whether each entry could fall through to a broader
-	// renderable base. Only such a group needs longest-match reordering
-	// and interposed stops; otherwise retain its authored order and
-	// original sequence slots to preserve the historical bytes.
+	// Precompute whether each entry could fail its base group and fall
+	// through to a broader non-exact renderable base. Bases whose entries
+	// already cover [plen, maxLen] (e.g. a /32 or /128 permit, or an
+	// `orlonger` / `upto /maxLen` permit) cannot fail under that base, and
+	// outer exact-only permits can never catch a route under a strictly
+	// more-specific inner base (#19330). Only groups that genuinely need at
+	// least one interposed stop require longest-match reordering; otherwise
+	// retain authored order and original sequence slots.
+	baseCovered := func(idx int) bool {
+		e := entries[idx]
+		if e.ipnet == nil {
+			return false
+		}
+		maxLen := 32
+		if strings.Contains(e.rf.Prefix, ":") {
+			maxLen = 128
+		}
+		for k := range entries {
+			if entries[k].ipnet != nil && sameRouteFilterBase16762(e.ipnet, entries[k].ipnet) {
+				if routeFilterPermitCoversBase(entries[k].permit, entries[k].plen, maxLen) {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	hasContainment := false
 	for i := range entries {
-		if entries[i].ipnet == nil {
+		if entries[i].ipnet == nil || baseCovered(i) {
 			continue
 		}
 		for j := range entries {
-			if i == j || entries[j].permit == "" {
+			if i == j || entries[j].permit == "" || routeFilterPermitIsExact(entries[j].permit) {
 				continue
 			}
 			if entries[j].ipnet == nil || routeFilterBaseContains16762(entries[j].ipnet, entries[i].ipnet) {
@@ -495,56 +546,91 @@ func routeFilterEntrySkipped(rf *config.RouteFilter) bool {
 	return config.RouteFilterEntrySkipped(rf)
 }
 
-// renderFromPrefixListACL writes an FRR access-list DEFINITION mirroring the
-// matchKW-family entries of Junos from-prefix-list pl into access-list aclName,
-// so the caller can reference it with a `match ip|ipv6 address <aclName>`
-// clause. It exists to break the #5730 collision: when one route-map sequence
-// carries BOTH a route-filter and a SAME-FAMILY `from prefix-list`, both would
-// otherwise render as `match ip|ipv6 address prefix-list`, and FRR's
-// route_map_add_match REPLACES a same-type rule (keeps the LAST) — silently
-// dropping the route-filter constraint and loosening "(route-filter) AND
-// (prefix-list)" to prefix-list-only (a fail-open policy-semantics change). An
-// access-list match is a DISTINCT FRR rule type (`route_match_ip_address`
-// vs `route_match_ip_address_prefix_list`), so FRR ANDs the two constraints
-// instead of replacing. Entries use `exact-match` to mirror Junos `from
-// prefix-list` (and the prefix-list renderer's bare-permit) exact semantics.
-// Only the matchKW-family entries are emitted, mirroring the single-family
-// match the prefix-list branch derives (a mixed v4+v6 list selects the IPv6
-// matcher — the same #2071 homogeneous-family limitation). An empty family set
-// (or nil list) emits NO definition: the undefined access-list then NOMATCHes
-// every route (fail-closed), matching an undefined prefix-list. The prefix is
-// sanitized as a #4482-style belt against a leniently-loaded stored value.
-// These unindented definition lines are collected separately from route-map
-// bodies so the caller can emit them before the first route-map header.
-func renderFromPrefixListACL(b *strings.Builder, aclName, matchKW string, pl *config.PrefixList) {
-	if pl == nil {
-		return
-	}
-	v6 := matchKW == "ipv6"
-	seqn := 5
-	for _, prefix := range pl.Prefixes {
-		if strings.Contains(prefix, ":") != v6 {
+// combineRouteFiltersWithPrefixLists lowers a term's `from route-filter` and
+// `from prefix-list` clauses into one unified route-filter slice (#19330).
+//
+// In Junos routing-policy semantics, `from route-filter` and `from prefix-list`
+// inside the same term form a single destination-prefix radix-tree lookup
+// evaluated as logical OR / longest-match, where each prefix-list entry acts
+// as `route-filter <prefix> exact` — NEVER logical AND. Lowering every
+// referenced prefix-list entry as an `exact` member into the term's per-family
+// inline route-filter list lets family splitting and the #16762 longest-match
+// layout govern the union with zero extra route-map sequences or legacy AND
+// access-lists.
+//
+// Deduplication: exact entries whose normalized masked prefix already appears
+// as an `exact` route-filter or an earlier lowered prefix-list entry are
+// skipped so FRR never sees duplicate identical prefix-list entries at
+// different sequence numbers.
+//
+// Malformed entries: a fully-dangling prefix-list (undefined/empty/all-invalid)
+// is skipped (reject terms have already diverted to deny-all via
+// anyDanglingPrefixList; accept/non-terminating terms drop the dangling OR
+// branch). Within a partially-valid prefix-list (#14700), a malformed entry is
+// logged and preserved with MatchType "" so partitionRouteFiltersByFamily +
+// routeFilterGroupDangling still detect an all-invalid family group while
+// renderRouteFilterListGroup skips the malformed entry itself.
+func combineRouteFiltersWithPrefixLists(
+	po *config.PolicyOptionsConfig,
+	rfs []*config.RouteFilter,
+	plNames []string,
+	danglingPrefixList map[string]bool,
+) []*config.RouteFilter {
+	combined := make([]*config.RouteFilter, 0, len(rfs)+len(plNames))
+	seenExact := make(map[netip.Prefix]bool)
+	for _, rf := range rfs {
+		if rf == nil {
 			continue
 		}
-		// #10823: policy-options prefix-list entries are also copied into
-		// inline access-lists when a route-filter and from-prefix-list share
-		// a route-map term. Keep malformed entries out of this second FRR
-		// emission path as well as the top-level prefix-list definition.
-		// #15012: the shared normaliser also renders a bare host with its
-		// /32 or /128 mask instead of omitting it.
-		normalized, ok := config.NormalizePrefixListEntry(prefix)
-		if !ok {
-			slog.Warn("frr: omitting malformed prefix-list entry from inline access-list",
-				"list", pl.Name, "prefix", prefix)
+		combined = append(combined, rf)
+		// Record any route-filter that renders as a bare exact permit (including
+		// exact-collapsing `upto /baseLen` and `/32|/128 upto` forms) or a
+		// max-length host permit so overlapping `from prefix-list` entries do
+		// not emit duplicate FRR prefix-list lines at a second seq number.
+		isV6 := strings.Contains(rf.Prefix, ":")
+		if body, ok := routeFilterPermitLine(isV6, rf); ok {
+			if pfx, err := netip.ParsePrefix(rf.Prefix); err == nil {
+				if routeFilterPermitIsExact(body) || pfx.Bits() == pfx.Addr().BitLen() {
+					seenExact[pfx.Masked()] = true
+				}
+			}
+		}
+	}
+	if po == nil {
+		return combined
+	}
+	for _, plName := range plNames {
+		if plName == "" || danglingPrefixList[plName] {
 			continue
 		}
-		if v6 {
-			fmt.Fprintf(b, "ipv6 access-list %s seq %d permit %s exact-match\n", aclName, seqn, sanitizeFRRValue(normalized))
-		} else {
-			fmt.Fprintf(b, "access-list %s seq %d permit %s exact-match\n", aclName, seqn, sanitizeFRRValue(normalized))
+		pl := po.PrefixLists[plName]
+		if pl == nil {
+			continue
 		}
-		seqn += 5
+		for _, prefix := range pl.Prefixes {
+			// #10823 / #15012: share the canonical normalizer so bare hosts
+			// render as /32 or /128 and malformed entries never reach FRR.
+			normalized, ok := config.NormalizePrefixListEntry(prefix)
+			if !ok {
+				slog.Warn("frr: omitting malformed prefix-list entry from inline route-filter",
+					"list", pl.Name, "prefix", prefix)
+				combined = append(combined, &config.RouteFilter{Prefix: prefix})
+				continue
+			}
+			if pfx, err := netip.ParsePrefix(normalized); err == nil {
+				masked := pfx.Masked()
+				if seenExact[masked] {
+					continue
+				}
+				seenExact[masked] = true
+			}
+			combined = append(combined, &config.RouteFilter{
+				Prefix:    normalized,
+				MatchType: "exact",
+			})
+		}
 	}
+	return combined
 }
 
 // indexedRouteFilter carries a route-filter together with its ORIGINAL

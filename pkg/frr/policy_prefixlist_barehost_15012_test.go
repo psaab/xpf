@@ -12,7 +12,8 @@ import (
 // — the #7273 firewall classifier accepts it as /32 or /128, and Junos
 // treats a mask-less entry as a host route — but the #10823 render belt
 // required net.ParseCIDR, so it warned "malformed" and omitted the entry
-// from both FRR prefix-list definitions and inline ACLs, and
+// from both FRR prefix-list definitions and unified inline route-filter
+// prefix-lists, and
 // prefixListRefMissingAtRender treated an all-bare list as dangling
 // (deny-all for a reject term / dropped branch for accept). In a mixed
 // list the host route silently escaped a `then reject` term (fail-open).
@@ -46,8 +47,8 @@ func bareHostRender15012(t *testing.T, src string) string {
 }
 
 // bare_mixed: a bare host alongside a valid CIDR renders as /32, keeping
-// its seq slot, in both the top-level definition and the inline ACL
-// (the route-filter + from-prefix-list same-term collision form).
+// its seq slot, in both the top-level definition and the unified inline
+// route-filter prefix-list (combined route-filter + from-prefix-list term).
 func TestBareHostPrefixListMixedRendersHost32_15012(t *testing.T) {
 	got := bareHostRender15012(t, `policy-options {
   prefix-list PL {
@@ -65,25 +66,46 @@ func TestBareHostPrefixListMixedRendersHost32_15012(t *testing.T) {
     }
   }
 }`)
+	v4Inline := inlinePrefixListName("P", "P", "t1", "_v4")
+	v6Inline := inlinePrefixListName("P", "P", "t1", "_v6")
 	for _, want := range []string{
 		"ip prefix-list PL seq 5 permit 10.0.0.0/8\n",
 		"ip prefix-list PL seq 10 permit 10.0.0.1/32\n",
 		"ipv6 prefix-list PL seq 15 permit 2001:db8::1/128\n",
-		" permit 10.0.0.1/32 exact-match\n",
-		" permit 10.0.0.0/8 exact-match\n",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("bare-host entry not rendered as host route %q:\n%s", want, got)
 		}
 	}
+	v4Lines := prefixListLines16762(t, got, v4Inline)
+	wantV4 := []string{
+		"ip prefix-list " + v4Inline + " seq 5 permit 192.0.2.0/24",
+		"ip prefix-list " + v4Inline + " seq 10 permit 10.0.0.0/8",
+		"ip prefix-list " + v4Inline + " seq 15 permit 10.0.0.1/32",
+	}
+	if len(v4Lines) != len(wantV4) {
+		t.Fatalf("v4Inline lines = %v, want %v (no spurious stop-deny):\n%s", v4Lines, wantV4, got)
+	}
+	for i := range wantV4 {
+		if v4Lines[i] != wantV4[i] {
+			t.Errorf("v4Inline[%d] = %q, want %q", i, v4Lines[i], wantV4[i])
+		}
+	}
+	v6Lines := prefixListLines16762(t, got, v6Inline)
+	wantV6 := []string{
+		"ipv6 prefix-list " + v6Inline + " seq 20 permit 2001:db8::1/128",
+	}
+	if len(v6Lines) != len(wantV6) || v6Lines[0] != wantV6[0] {
+		t.Fatalf("v6Inline lines = %v, want %v:\n%s", v6Lines, wantV6, got)
+	}
 	if strings.Contains(got, "permit 10.0.0.1\n") || strings.Contains(got, "permit 2001:db8::1\n") {
 		t.Errorf("bare host rendered without host mask (FRR-invalid):\n%s", got)
 	}
-	// The reject term must keep its match — here via the #5730 inline ACL
-	// (the term also carries a route-filter), not a bare deny-all — so the
-	// host route must not escape the reject.
-	if !strings.Contains(got, "match ip address xpf-rf-PL-") {
-		t.Errorf("reject term lost its inline prefix-list ACL match:\n%s", got)
+	// The reject term must keep its unified inline prefix-list matches (#19330),
+	// not a bare deny-all — so the host route must not escape the reject.
+	if !strings.Contains(got, "match ip address prefix-list "+v4Inline+"\n") ||
+		!strings.Contains(got, "match ipv6 address prefix-list "+v6Inline+"\n") {
+		t.Errorf("reject term lost its unified inline prefix-list matches:\n%s", got)
 	}
 }
 

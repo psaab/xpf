@@ -112,9 +112,9 @@ func TestInlinePrefixListNamesCollisionFree_12068(t *testing.T) {
 				"operator-xpf-inline-name": {Name: "operator-xpf-inline-name", Prefixes: []string{"192.0.2.0/24"}},
 			},
 		}
-		err := routeFilterACLNameCollision(po)
+		err := inlinePrefixListNameCollision(po)
 		if err == nil || !strings.Contains(err.Error(), "reserved") {
-			t.Fatalf("routeFilterACLNameCollision = %v, want reserved inline-prefix-list namespace error", err)
+			t.Fatalf("inlinePrefixListNameCollision = %v, want reserved inline-prefix-list namespace error", err)
 		}
 	})
 

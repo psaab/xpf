@@ -104,10 +104,6 @@ func RouteMapSequenceCount(po *PolicyOptionsConfig, ps *PolicyStatement) uint64 
 		if term == nil {
 			continue
 		}
-		fam := uint64(1)
-		if termRouteFiltersMixFamily(term) {
-			fam = 2
-		}
 		// #18018: chain-lowering COLLAPSES the mixed term's community
 		// multiplicity (the chain gates the shared body once) — but the
 		// renderer declines the chain when either family group of a
@@ -131,7 +127,7 @@ func RouteMapSequenceCount(po *PolicyOptionsConfig, ps *PolicyStatement) uint64 
 		if chainLowered {
 			communityRefs = 1
 		}
-		v := checkedMulU64(fam, TermPrefixListRefCount(po, term.PrefixList))
+		v := termDestinationSeqCount(po, term)
 		v = checkedMulU64(v, orOneU64(communityRefs))
 		v = checkedMulU64(v, orOneU64(len(term.FromASPath)))
 		v = checkedMulU64(v, orOneU64(uniqueCanonicalProtocolCount(term.FromProtocols)))
@@ -405,6 +401,72 @@ func orOneU64(n int) uint64 {
 		return 1
 	}
 	return uint64(n)
+}
+
+// termDestinationSeqCount returns how many destination-prefix route-map
+// variants term expands into:
+//   - No route-filters: TermPrefixListRefCount(po, term.PrefixList) (1 when
+//     neither is set; sum of per-family refs across from prefix-list names).
+//   - Route-filters only: 2 if termRouteFiltersMixFamily(term), else 1.
+//   - Both route-filters and from prefix-list (#19330): Junos evaluates the
+//     combination as a single OR / longest-match destination-prefix set, so
+//     pkg/frr lowers all referenced prefix-list entries as `exact` members
+//     into the term's per-family inline route-filter list(s). The union emits
+//     2 sequences when its entries span both IPv4 and IPv6, else 1.
+func termDestinationSeqCount(po *PolicyOptionsConfig, term *PolicyTerm) uint64 {
+	if len(term.RouteFilters) == 0 {
+		return TermPrefixListRefCount(po, term.PrefixList)
+	}
+	if len(term.PrefixList) == 0 {
+		if termRouteFiltersMixFamily(term) {
+			return 2
+		}
+		return 1
+	}
+	if termCombinedDestinationMixFamily(po, term) {
+		return 2
+	}
+	return 1
+}
+
+// termCombinedDestinationMixFamily reports whether the union of a term's
+// route-filters and referenced from prefix-list entries spans BOTH IPv4 and
+// IPv6 (#19330). Undefined or empty prefix-lists contribute no entries here
+// (the non-empty RouteFilters already guarantee at least one family).
+func termCombinedDestinationMixFamily(po *PolicyOptionsConfig, term *PolicyTerm) bool {
+	var v4, v6 bool
+	for _, rf := range term.RouteFilters {
+		if rf == nil {
+			continue
+		}
+		if strings.Contains(rf.Prefix, ":") {
+			v6 = true
+		} else {
+			v4 = true
+		}
+		if v4 && v6 {
+			return true
+		}
+	}
+	if po != nil {
+		for _, name := range term.PrefixList {
+			pl := po.PrefixLists[name]
+			if pl == nil {
+				continue
+			}
+			for _, p := range pl.Prefixes {
+				if strings.Contains(p, ":") {
+					v6 = true
+				} else {
+					v4 = true
+				}
+				if v4 && v6 {
+					return true
+				}
+			}
+		}
+	}
+	return v4 && v6
 }
 
 // termRouteFiltersMixFamily reports whether a term's route-filters carry BOTH

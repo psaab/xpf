@@ -107,69 +107,73 @@ func TestFromPrefixListMixed_Deny_2607(t *testing.T) {
 	}
 }
 
-// TestFromPrefixListMixed_CoResidentV4RouteFilter_2607 proves the conjunction
-// semantics with a co-resident v4 route-filter (#5730 same-family ACL AND +
-// #5702 off-family unsatisfiable AND both preserved):
-//   - v4 sequence: the mixed list's v4 half is rendered as an ACCESS-LIST match
-//     (distinct FRR type) so it ANDs with the same-type v4 route-filter instead
-//     of one silently replacing the other (#5730).
-//   - v6 sequence: the mixed list's v6 half (`match ipv6 address prefix-list`)
-//     co-resides with the v4 route-filter's `match ip address` — emitted and
-//     off-family unsatisfiable, NOT dropped (#5702).
+// TestFromPrefixListMixed_CoResidentV4RouteFilter_2607 (updated for #19330)
+// proves Junos OR / longest-match unification when a mixed v4+v6 prefix-list
+// shares a term with a v4 route-filter:
+//   - v4 sequence (`_v4`): unifies `10.1.0.0/16 orlonger` + `10.0.0.0/8 exact`
+//     into one inline IPv4 prefix-list under #16762 longest-match.
+//   - v6 sequence (`_v6`): carries `2001:db8::/32 exact` in its own inline
+//     IPv6 prefix-list (NO cross-family AND-NOMATCH, NO legacy ACL).
 func TestFromPrefixListMixed_CoResidentV4RouteFilter_2607(t *testing.T) {
 	m := New()
 	got := m.generatePolicyOptions(mixedFromPrefixListPO("accept", "v4"))
-	routeFilterName := inlinePrefixListName("p", "p", "t1", "")
+	v4Name := inlinePrefixListName("p", "p", "t1", "_v4")
+	v6Name := inlinePrefixListName("p", "p", "t1", "_v6")
 
-	ipACL := routeFilterACLName("mixed", "ip")
-	// v4 half ANDs via an access-list (#5730), NOT a colliding prefix-list match.
-	if !strings.Contains(got, "access-list "+ipACL+" seq 5 permit 10.0.0.0/8 exact-match\n") {
-		t.Errorf("co-resident v4 rf: mixed list v4 half must render as an access-list (#5730 same-family AND):\n%s", got)
+	if strings.Contains(got, "access-list ") {
+		t.Errorf("co-resident v4 rf must not emit legacy AND access-lists (#19330):\n%s", got)
 	}
-	seqV4 := routeMapSequenceContaining(got, "p", " match ip address "+ipACL+"\n")
-	if seqV4 == "" {
-		t.Fatalf("co-resident v4 rf: missing the access-list match for the mixed v4 half:\n%s", got)
+	seqV4 := routeMapSequenceContaining(got, "p", " match ip address prefix-list "+v4Name+"\n")
+	if seqV4 == "" || strings.Contains(seqV4, "match ipv6 ") {
+		t.Fatalf("co-resident v4 rf: missing clean v4 sequence:\n%s", got)
 	}
-	if !strings.Contains(seqV4, " match ip address prefix-list "+routeFilterName+"\n") {
-		t.Errorf("co-resident v4 rf: the v4 route-filter and the mixed v4 half must AND in ONE sequence (#5730):\n%s", seqV4)
+	seqV6 := routeMapSequenceContaining(got, "p", " match ipv6 address prefix-list "+v6Name+"\n")
+	if seqV6 == "" || strings.Contains(seqV6, "match ip ") {
+		t.Fatalf("co-resident v4 rf: missing clean v6 sequence:\n%s", got)
 	}
-	// v6 half: off-family unsatisfiable AND — the v4 route-filter match must
-	// STILL co-reside in the v6-half sequence, not be dropped (#5702).
-	seqV6 := routeMapSequenceContaining(got, "p", " match ipv6 address prefix-list mixed\n")
-	if seqV6 == "" {
-		t.Fatalf("co-resident v4 rf: the mixed list v6 half must still be emitted:\n%s", got)
-	}
-	if !strings.Contains(seqV6, " match ip address prefix-list "+routeFilterName+"\n") {
-		t.Errorf("co-resident v4 rf: the off-family v6 sequence must still AND the v4 route-filter (unsatisfiable, not dropped — #5702):\n%s", seqV6)
+	for route, want := range map[string]string{
+		"10.0.0.0/8":      "permit",
+		"10.1.0.0/16":     "permit",
+		"10.1.2.0/24":     "permit",
+		"2001:db8::/32":   "permit",
+		"2001:db8:1::/48": "deny",
+	} {
+		if verdict, _ := evalRouteMap19330(t, got, "p", evalRoute19330{prefix: route}); verdict != want {
+			t.Errorf("route %s = %s, want %s\n%s", route, verdict, want, got)
+		}
 	}
 }
 
-// TestFromPrefixListMixed_CoResidentV6RouteFilter_2607 is the mirror: a
-// co-resident v6 route-filter ANDs the mixed list's v6 half via an ipv6
-// access-list (#5730), and the v4 half is the off-family unsatisfiable AND.
+// TestFromPrefixListMixed_CoResidentV6RouteFilter_2607 (updated for #19330) is
+// the mirror: a co-resident v6 route-filter unifies with the mixed list's v6
+// half in `_v6`, while the v4 half matches cleanly in `_v4`.
 func TestFromPrefixListMixed_CoResidentV6RouteFilter_2607(t *testing.T) {
 	m := New()
 	got := m.generatePolicyOptions(mixedFromPrefixListPO("accept", "v6"))
-	routeFilterName := inlinePrefixListName("p", "p", "t1", "")
+	v4Name := inlinePrefixListName("p", "p", "t1", "_v4")
+	v6Name := inlinePrefixListName("p", "p", "t1", "_v6")
 
-	v6ACL := routeFilterACLName("mixed", "ipv6")
-	if !strings.Contains(got, "ipv6 access-list "+v6ACL+" seq 5 permit 2001:db8::/32 exact-match\n") {
-		t.Errorf("co-resident v6 rf: mixed list v6 half must render as an ipv6 access-list (#5730 same-family AND):\n%s", got)
+	if strings.Contains(got, "access-list ") {
+		t.Errorf("co-resident v6 rf must not emit legacy AND access-lists (#19330):\n%s", got)
 	}
-	seqV6 := routeMapSequenceContaining(got, "p", " match ipv6 address "+v6ACL+"\n")
-	if seqV6 == "" {
-		t.Fatalf("co-resident v6 rf: missing the ipv6 access-list match for the mixed v6 half:\n%s", got)
+	seqV4 := routeMapSequenceContaining(got, "p", " match ip address prefix-list "+v4Name+"\n")
+	if seqV4 == "" || strings.Contains(seqV4, "match ipv6 ") {
+		t.Fatalf("co-resident v6 rf: missing clean v4 sequence:\n%s", got)
 	}
-	if !strings.Contains(seqV6, " match ipv6 address prefix-list "+routeFilterName+"\n") {
-		t.Errorf("co-resident v6 rf: the v6 route-filter and the mixed v6 half must AND in ONE sequence (#5730):\n%s", seqV6)
+	seqV6 := routeMapSequenceContaining(got, "p", " match ipv6 address prefix-list "+v6Name+"\n")
+	if seqV6 == "" || strings.Contains(seqV6, "match ip ") {
+		t.Fatalf("co-resident v6 rf: missing clean v6 sequence:\n%s", got)
 	}
-	// v4 half off-family unsatisfiable, still emitted (#5702).
-	seqV4 := routeMapSequenceContaining(got, "p", " match ip address prefix-list mixed\n")
-	if seqV4 == "" {
-		t.Fatalf("co-resident v6 rf: the mixed list v4 half must still be emitted:\n%s", got)
-	}
-	if !strings.Contains(seqV4, " match ipv6 address prefix-list "+routeFilterName+"\n") {
-		t.Errorf("co-resident v6 rf: the off-family v4 sequence must still AND the v6 route-filter (unsatisfiable, not dropped — #5702):\n%s", seqV4)
+	for route, want := range map[string]string{
+		"10.0.0.0/8":      "permit",
+		"10.1.0.0/16":     "deny",
+		"2001:db8::/32":   "permit",
+		"2001:db8:1::/48": "permit",
+		"2001:db8:1::/64": "permit",
+	} {
+		if verdict, _ := evalRouteMap19330(t, got, "p", evalRoute19330{prefix: route}); verdict != want {
+			t.Errorf("route %s = %s, want %s\n%s", route, verdict, want, got)
+		}
 	}
 }
 
@@ -228,29 +232,25 @@ func TestFromPrefixListEmpty_FailClosed_2607(t *testing.T) {
 	}
 }
 
-// TestRouteFilterACLNameCollision_MixedPerFamily_2607 proves the collision
-// precheck now inspects EVERY family a referenced list renders under. A mixed
-// list intruding on the reserved namespace is rejected regardless of family
-// (fail-closed), and a normal mix of mixed + single-family lists is accepted
-// without a false positive.
+// TestRouteFilterACLNameCollision_MixedPerFamily_2607 (updated for #19330)
+// verifies the inline prefix-list reserved-namespace precheck accepts clean
+// mixed + single-family lists and fails closed on reserved-namespace intrusion.
 func TestRouteFilterACLNameCollision_MixedPerFamily_2607(t *testing.T) {
 	ok := &config.PolicyOptionsConfig{PrefixLists: map[string]*config.PrefixList{
 		"mixed":  {Name: "mixed", Prefixes: []string{"10.0.0.0/8", "2001:db8::/32"}},
 		"v4only": {Name: "v4only", Prefixes: []string{"192.0.2.0/24"}},
 		"v6only": {Name: "v6only", Prefixes: []string{"2001:db8:aaaa::/48"}},
 	}}
-	if err := routeFilterACLNameCollision(ok); err != nil {
+	if err := inlinePrefixListNameCollision(ok); err != nil {
 		t.Errorf("clean mixed + single-family lists must not collide: %v", err)
 	}
-	// A mixed list whose NAME intrudes on the reserved generated-ACL namespace
-	// is rejected — the fail-closed path (#5872), now reached for mixed lists too.
 	bad := &config.PolicyOptionsConfig{PrefixLists: map[string]*config.PrefixList{
-		routeFilterACLNamespace + "x": {
-			Name:     routeFilterACLNamespace + "x",
+		"x" + inlinePrefixListNamespace + "y": {
+			Name:     "x" + inlinePrefixListNamespace + "y",
 			Prefixes: []string{"10.0.0.0/8", "2001:db8::/32"},
 		},
 	}}
-	if err := routeFilterACLNameCollision(bad); err == nil {
-		t.Error("a mixed prefix-list intruding on the reserved ACL namespace must be rejected (fail-closed)")
+	if err := inlinePrefixListNameCollision(bad); err == nil {
+		t.Error("a mixed prefix-list intruding on the reserved inline namespace must be rejected (fail-closed)")
 	}
 }

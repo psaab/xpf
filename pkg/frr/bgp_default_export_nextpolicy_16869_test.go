@@ -602,7 +602,7 @@ func TestBeltTotalSaturates16869(t *testing.T) {
 func TestBGPCarvedSaturatedCountQuarantines16869(t *testing.T) {
 	const n = 46341
 	saturatedPO := func(withNext bool) *config.PolicyOptionsConfig {
-		protos := make([]string, 2*n)
+		protos := make([]string, 4*n)
 		for i := range protos {
 			protos[i] = "x" + strconv.Itoa(i)
 		}
@@ -610,12 +610,12 @@ func TestBGPCarvedSaturatedCountQuarantines16869(t *testing.T) {
 		for i := range repeat {
 			repeat[i] = "MISSING"
 		}
-		// Four ~46341-wide dimensions: 46341^4 (x2 family split)
-		// overflows uint64 and the count saturates. The refs are
-		// dangling so a (buggy) render folds closed instead of
-		// expanding — never define them.
+		// Four dimensions: (4*46341) * 46341^3 > MaxUint64, so the count
+		// saturates (without RouteFilters so PrefixList retains its full
+		// OR multiplicity under #19330). The refs are dangling so a (buggy)
+		// render folds closed instead of expanding — never define them.
 		terms := []*config.PolicyTerm{
-			{Name: "wide", FromProtocols: protos, FromASPath: repeat, PrefixList: repeat, FromCommunity: repeat, RouteFilters: []*config.RouteFilter{{Prefix: "10.0.0.0/8", MatchType: "exact"}, {Prefix: "2001:db8::/32", MatchType: "exact"}}, Action: "reject"},
+			{Name: "wide", FromProtocols: protos, FromASPath: repeat, PrefixList: repeat, FromCommunity: repeat, Action: "reject"},
 		}
 		if withNext {
 			terms = append(terms, &config.PolicyTerm{Name: "esc", FromCommunity: []string{"C"}, NextPolicy: true})

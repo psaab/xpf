@@ -314,35 +314,44 @@ func ripGroupAcceptedPrefixes16625(chain []string, po *config.PolicyOptionsConfi
 			if term == nil {
 				return false
 			}
-			if len(term.PrefixList) > 0 && len(term.RouteFilters) > 0 {
-				return true
-			}
-			if len(term.PrefixList) > 0 {
-				for _, name := range term.PrefixList {
-					pl, found := po.PrefixLists[name]
-					if !found || pl == nil {
-						return true
-					}
-					for _, prefix := range pl.Prefixes {
-						normalized, ok := config.NormalizePrefixListEntry(prefix)
-						if !ok {
-							return true
-						}
-						base, _ := parseRouteFilterPrefix16762(normalized)
-						if sameRouteFilterBase16762(base, boundaryBase) {
-							return true
-						}
-					}
-				}
-				return false
-			}
-			if len(term.RouteFilters) == 0 {
+			if len(term.PrefixList) == 0 && len(term.RouteFilters) == 0 {
 				// No destination match means the term can match any
 				// route, including this host.
 				return true
 			}
+			// #19330: Junos evaluates `from prefix-list` (each entry as
+			// `exact`) and `from route-filter` in one term as a single
+			// longest-match radix lookup.
 			mostSpecificBaseLen := -1
 			matchesMostSpecific := false
+			consider := func(base *net.IPNet, baseLen int, matches bool) {
+				if !routeFilterContains16762(base, boundaryBase.IP, boundaryLen) || baseLen < mostSpecificBaseLen {
+					return
+				}
+				if baseLen > mostSpecificBaseLen {
+					mostSpecificBaseLen = baseLen
+					matchesMostSpecific = matches
+				} else if matches {
+					matchesMostSpecific = true
+				}
+			}
+			for _, name := range term.PrefixList {
+				pl, found := po.PrefixLists[name]
+				if !found || pl == nil {
+					return true
+				}
+				for _, prefix := range pl.Prefixes {
+					normalized, ok := config.NormalizePrefixListEntry(prefix)
+					if !ok {
+						return true
+					}
+					base, baseLen := parseRouteFilterPrefix16762(normalized)
+					if base == nil {
+						return true
+					}
+					consider(base, baseLen, sameRouteFilterBase16762(base, boundaryBase))
+				}
+			}
 			for _, rf := range term.RouteFilters {
 				if rf == nil {
 					continue
@@ -350,9 +359,6 @@ func ripGroupAcceptedPrefixes16625(chain []string, po *config.PolicyOptionsConfi
 				base, baseLen := parseRouteFilterPrefix16762(rf.Prefix)
 				if base == nil {
 					return true
-				}
-				if !routeFilterContains16762(base, boundaryBase.IP, boundaryLen) || baseLen < mostSpecificBaseLen {
-					continue
 				}
 				matches := false
 				switch rf.MatchType {
@@ -371,12 +377,7 @@ func ripGroupAcceptedPrefixes16625(chain []string, po *config.PolicyOptionsConfi
 					// do not weaken the existing fail-closed behavior.
 					return true
 				}
-				if baseLen > mostSpecificBaseLen {
-					mostSpecificBaseLen = baseLen
-					matchesMostSpecific = matches
-				} else if matches {
-					matchesMostSpecific = true
-				}
+				consider(base, baseLen, matches)
 			}
 			return matchesMostSpecific
 		}
@@ -584,24 +585,26 @@ func ripGroupAcceptedPrefixes16625(chain []string, po *config.PolicyOptionsConfi
 // ripTermEntries16625 collects one terminal term's prefix
 // entries (prefix-list refs expanded, route-filters lowered),
 // ok=false when the term is inexpressible at a destination-only
-// gate. Junos ANDs distinct `from` types in one term (the
-// route-map renderer keeps them as separate ANDed matches,
-// policy_render.go from-prefix-list arm), so a term carrying
-// BOTH prefix-list refs and route-filters cannot be lowered to
-// one union list — inexpressible, fail closed (gate3 B1).
+// gate. Under Junos OR / longest-match semantics (#19330),
+// `from prefix-list` entries (acting as `exact`) and `from
+// route-filter` entries in one term share a single longest-match
+// lookup: disjoint or exact-only combinations lower cleanly, while
+// an entry nested under a non-exact broader filter emits a stop-deny
+// that the caller classifies as inexpressible (fail closed).
 // Prefix-list entries are normalised through
 // config.NormalizePrefixListEntry + sanitizeFRRValue exactly
 // like the canonical renderer (policy_render.go): a malformed
 // entry would otherwise break the whole vtysh reload (exit 2)
 // and a newline-bearing entry would inject frr.conf lines
 // (gate3 B2, #10823/#4482). Any unrenderable entry fails the
-// term closed. Route-filters of one term are lowered with
-// Junos longest-match semantics (#16762): permits sort by
-// descending base length, and after each distinct base that a
-// broader renderable filter contains, a deny stop is emitted.
-// Ordinary stops are pre-tagged "deny\x00"; empty max-length
-// `longer` boundaries use a distinct marker so an accepting
-// sibling broader permit can retain a bare exact-host exclusion.
+// term closed. Route-filters (and co-resident prefix-list exact
+// entries) of one term are lowered with Junos longest-match
+// semantics (#16762): permits sort by descending base length, and
+// after each distinct base that a broader non-exact renderable
+// filter contains, a deny stop is emitted. Ordinary stops are
+// pre-tagged "deny\x00"; empty max-length `longer` boundaries use
+// a distinct marker so an accepting sibling broader permit can
+// retain a bare exact-host exclusion.
 func ripTermEntries16625(term *config.PolicyTerm, po *config.PolicyOptionsConfig) (entries []struct {
 	text string
 	v6   bool
@@ -610,9 +613,35 @@ func ripTermEntries16625(term *config.PolicyTerm, po *config.PolicyOptionsConfig
 		text string
 		v6   bool
 	}
-	if len(term.PrefixList) > 0 && len(term.RouteFilters) > 0 {
-		return nil, false
+	// Prefix-list-only terms: all entries are `exact`, so no broader
+	// entry can catch a failed match under a more-specific entry.
+	if len(term.RouteFilters) == 0 {
+		for _, plName := range term.PrefixList {
+			pl, found := po.PrefixLists[plName]
+			if !found || pl == nil {
+				return nil, false
+			}
+			for _, p := range pl.Prefixes {
+				normalized, normOK := config.NormalizePrefixListEntry(p)
+				if !normOK {
+					return nil, false
+				}
+				entries = append(entries, entry{sanitizeFRRValue(normalized), strings.Contains(normalized, ":")})
+			}
+		}
+		return entries, true
 	}
+	// Route-filters (plus any co-resident prefix-list exact entries under
+	// #19330): collect renderable permits with bases.
+	type rfEntry struct {
+		text    string
+		base    string
+		v6      bool
+		isExact bool
+		ipnet   *net.IPNet
+		plen    int
+	}
+	var rfs []rfEntry
 	for _, plName := range term.PrefixList {
 		pl, found := po.PrefixLists[plName]
 		if !found || pl == nil {
@@ -623,18 +652,17 @@ func ripTermEntries16625(term *config.PolicyTerm, po *config.PolicyOptionsConfig
 			if !normOK {
 				return nil, false
 			}
-			entries = append(entries, entry{sanitizeFRRValue(normalized), strings.Contains(normalized, ":")})
+			ipnet, plen := parseRouteFilterPrefix16762(normalized)
+			rfs = append(rfs, rfEntry{
+				text:    sanitizeFRRValue(normalized),
+				base:    normalized,
+				v6:      strings.Contains(normalized, ":"),
+				isExact: true,
+				ipnet:   ipnet,
+				plen:    plen,
+			})
 		}
 	}
-	// Route-filters: collect renderable permits with bases.
-	type rfEntry struct {
-		text  string
-		base  string
-		v6    bool
-		ipnet *net.IPNet
-		plen  int
-	}
-	var rfs []rfEntry
 	emptyBoundary := false
 	for _, rf := range term.RouteFilters {
 		if rf == nil {
@@ -648,7 +676,14 @@ func ripTermEntries16625(term *config.PolicyTerm, po *config.PolicyOptionsConfig
 			emptyBoundary = true
 		}
 		ipnet, plen := parseRouteFilterPrefix16762(rf.Prefix)
-		rfs = append(rfs, rfEntry{text: text, base: rf.Prefix, v6: is6, ipnet: ipnet, plen: plen})
+		rfs = append(rfs, rfEntry{
+			text:    text,
+			base:    rf.Prefix,
+			v6:      is6,
+			isExact: routeFilterPermitIsExact(text),
+			ipnet:   ipnet,
+			plen:    plen,
+		})
 	}
 	// Longest-match order: descending base length, stable.
 	sort.SliceStable(rfs, func(i, j int) bool { return rfs[i].plen > rfs[j].plen })
@@ -659,11 +694,13 @@ func ripTermEntries16625(term *config.PolicyTerm, po *config.PolicyOptionsConfig
 		if e.ipnet == nil || e.plen <= 0 {
 			continue
 		}
-		// Stop needed only when a BROADER renderable filter
-		// could otherwise catch a failed candidate.
+		// Stop needed only when a BROADER non-exact renderable filter
+		// could otherwise catch a failed candidate (an `exact` outer
+		// filter only matches length == o.plen and can never catch a
+		// route under a strictly more-specific inner base).
 		canStillMatch := false
 		for _, o := range rfs {
-			if o.text == "" {
+			if o.text == "" || o.isExact {
 				continue
 			}
 			if o.ipnet == nil {
@@ -691,6 +728,22 @@ func ripTermEntries16625(term *config.PolicyTerm, po *config.PolicyOptionsConfig
 		maxLen := 32
 		if e.v6 {
 			maxLen = 128
+		}
+		// #19330: if any permit on this base already covers [plen, maxLen]
+		// (a /32 or /128 host permit, or an `orlonger` / `upto /maxLen`
+		// permit), no route under this base can fail and fall through, so
+		// emitting a stop-deny would spuriously fail the RIP gate closed.
+		covered := false
+		for k := range rfs {
+			if rfs[k].ipnet != nil && sameRouteFilterBase16762(e.ipnet, rfs[k].ipnet) {
+				if routeFilterPermitCoversBase(rfs[k].text, rfs[k].plen, maxLen) {
+					covered = true
+					break
+				}
+			}
+		}
+		if covered {
+			continue
 		}
 		// The stop body names the BASE prefix (authored text
 		// before any ge/le), mirroring #16762's layout.

@@ -35,20 +35,29 @@ func TestRouteMapSequenceCount_5701(t *testing.T) {
 			12,
 		},
 		{
-			"mixed-family-doubles", // mixed v4+v6 route-filters → x2; x 4 pl = 8
+			"mixed-family-doubles", // mixed v4+v6 route-filters → x2; x 4 comm = 8
 			&PolicyStatement{Terms: []*PolicyTerm{{
-				Name:         "t",
-				RouteFilters: []*RouteFilter{{Prefix: "10.0.0.0/8"}, {Prefix: "2001:db8::/32"}},
-				PrefixList:   []string{"a", "b", "c", "d"},
+				Name:          "t",
+				RouteFilters:  []*RouteFilter{{Prefix: "10.0.0.0/8"}, {Prefix: "2001:db8::/32"}},
+				FromCommunity: []string{"c1", "c2", "c3", "c4"},
 			}}},
 			8,
 		},
 		{
-			"single-family-no-double", // all v4 route-filters → x1
+			"single-family-no-double", // all v4 route-filters → x1; x 2 comm = 2
+			&PolicyStatement{Terms: []*PolicyTerm{{
+				Name:          "t",
+				RouteFilters:  []*RouteFilter{{Prefix: "10.0.0.0/8"}, {Prefix: "192.0.2.0/24"}},
+				FromCommunity: []string{"c1", "c2"},
+			}}},
+			2,
+		},
+		{
+			"combined-rf-pl-unifies-by-family", // #19330: RF + PL unify into per-family inline lists
 			&PolicyStatement{Terms: []*PolicyTerm{{
 				Name:         "t",
-				RouteFilters: []*RouteFilter{{Prefix: "10.0.0.0/8"}, {Prefix: "192.0.2.0/24"}},
-				PrefixList:   []string{"a", "b"},
+				RouteFilters: []*RouteFilter{{Prefix: "10.0.0.0/8"}, {Prefix: "2001:db8::/32"}},
+				PrefixList:   []string{"a", "b", "c", "d"},
 			}}},
 			2,
 		},

@@ -5339,34 +5339,25 @@ func TestPrefixListMatch_Mixed_BindsBothFamilies_2607(t *testing.T) {
 
 func TestPrefixListMatch_CoResidentRouteFilter_2607(t *testing.T) {
 	m := New()
-	// Term with BOTH a v4 route-filter and a mixed prefix-list. Post-#2607 the
-	// mixed list expands per-family, so the term emits two sequences: the v4
-	// half co-resides with the v4 route-filter (same FRR type → the from-
-	// prefix-list v4 entries render as an ACCESS-LIST so FRR ANDs them, #5730),
-	// and the v6 half ANDs `match ipv6 address prefix-list mixed` with the v4
-	// route-filter — a distinct type, off-family unsatisfiable, emitted not
-	// dropped (#5702). The route-filter inline definition is re-emitted per
-	// sequence (idempotent in FRR), like the existing #2642 OR-split.
+	// Term with BOTH a v4 route-filter and a mixed prefix-list. Under #19330
+	// Junos OR/longest-match unification, the union spans both v4 and v6, so
+	// the term splits into two clean per-family inline prefix-list sequences
+	// (`_v4` unifying the v4 route-filter + mixed's v4 entry, `_v6` holding
+	// mixed's v6 entry) with no legacy AND access-list.
 	po := policyOptionsWithPrefixListTerm("mixed", []string{"10.0.0.0/8", "2001:db8::/32"}, true)
 	got := m.generatePolicyOptions(po)
-	inlineName := inlinePrefixListName("p", "p", "t1", "")
-	if !strings.Contains(got, " match ip address prefix-list "+inlineName+"\n") {
-		t.Errorf("co-resident: route-filter v4 matcher missing in:\n%s", got)
+	v4Name := inlinePrefixListName("p", "p", "t1", "_v4")
+	v6Name := inlinePrefixListName("p", "p", "t1", "_v6")
+	if !strings.Contains(got, " match ip address prefix-list "+v4Name+"\n") {
+		t.Errorf("co-resident: unified v4 inline matcher missing in:\n%s", got)
 	}
-	// v4 half of the mixed list rendered as an access-list (#5730), not a
-	// colliding `match ip address prefix-list mixed`.
-	ipACL := routeFilterACLName("mixed", "ip")
-	if !strings.Contains(got, "access-list "+ipACL+" seq 5 permit 10.0.0.0/8 exact-match\n") {
-		t.Errorf("co-resident: mixed list v4 half must render as an access-list (#5730) in:\n%s", got)
+	if !strings.Contains(got, " match ipv6 address prefix-list "+v6Name+"\n") {
+		t.Errorf("co-resident: unified v6 inline matcher missing in:\n%s", got)
 	}
-	if !strings.Contains(got, " match ip address "+ipACL+"\n") {
-		t.Errorf("co-resident: missing the access-list match for the mixed v4 half in:\n%s", got)
+	if strings.Contains(got, "access-list ") {
+		t.Errorf("co-resident: must not emit legacy AND access-list (#19330) in:\n%s", got)
 	}
-	// v6 half still emitted (off-family AND, #5702).
-	if !strings.Contains(got, " match ipv6 address prefix-list mixed\n") {
-		t.Errorf("co-resident: mixed list v6 half must still be emitted in:\n%s", got)
-	}
-	// Two term sequences (one per mixed-list family).
+	// Two term sequences (one per family).
 	if !strings.Contains(got, "route-map p permit 10\n") || !strings.Contains(got, "route-map p permit 20\n") {
 		t.Errorf("co-resident: want two term sequences (one per family) in:\n%s", got)
 	}
@@ -6167,25 +6158,12 @@ func TestGenerateProtocols_ISISBFDInsideInterfaceBlock(t *testing.T) {
 	}
 }
 
-// TestPolicyRouteFilterPrefixListSameFamilyNoCollision locks the #5730 fix: a
-// policy term carrying BOTH an on-family route-filter AND a same-family
-// `from prefix-list` must render the two as DISTINCT FRR match rule types so
-// FRR ANDs them, not as two `match ipv6 address prefix-list` clauses (which
-// collide — FRR's route_map_add_match REPLACES a same-type rule and keeps only
-// the LAST, silently dropping the route-filter constraint and loosening
-// "(route-filter) AND (prefix-list)" to prefix-list-only).
-//
-// The fix renders the from-prefix-list as an ACCESS-LIST match
-// (`match ipv6 address <generated ACL name>`, a distinct FRR rule type from
-// `match ipv6 address prefix-list`; the name is the #5872 bounded/namespaced/
-// hashed identifier). A v6 route in the prefix-list but OUTSIDE
-// the route-filter range therefore still fails the route-filter's prefix-list
-// clause and does NOT match the term.
-//
-// Fail-on-revert: neutralize the collision branch so the from-prefix-list
-// renders as a second `match ipv6 address prefix-list V6ONLY` — the
-// access-list match / definition assertions fail AND the "must NOT collide"
-// assertion fires.
+// TestPolicyRouteFilterPrefixListSameFamilyNoCollision (updated for #19330):
+// a policy term carrying BOTH a v6 route-filter (`2001:db8::/32 orlonger`) AND
+// a same-family `from prefix-list` (`2001:db8:ffff::/48`) unifies both into
+// ONE inline ipv6 prefix-list under #16762 longest-match (never emitting two
+// colliding `match ipv6 address prefix-list` lines in one sequence, and never
+// emitting a legacy #5730 AND access-list).
 func TestPolicyRouteFilterPrefixListSameFamilyNoCollision(t *testing.T) {
 	m := New()
 	po := &config.PolicyOptionsConfig{
@@ -6213,44 +6191,38 @@ func TestPolicyRouteFilterPrefixListSameFamilyNoCollision(t *testing.T) {
 	got := m.generatePolicyOptions(po)
 	routeFilterName := inlinePrefixListName("MIX", "MIX", "t1", "")
 
-	// The route-filter's prefix-list match line must still be present.
 	if !strings.Contains(got, "match ipv6 address prefix-list "+routeFilterName) {
-		t.Errorf("route-filter match line dropped; want %q in:\n%s",
+		t.Errorf("unified inline prefix-list match missing; want %q in:\n%s",
 			"match ipv6 address prefix-list "+routeFilterName, got)
 	}
-	// The from-prefix-list must render as an ACCESS-LIST match (distinct FRR
-	// rule type) so FRR ANDs it with the route-filter's prefix-list match. The
-	// access-list name is the #5872 bounded/namespaced/hashed identifier; the
-	// definition and the reference MUST use the identical name (helper output).
-	aclName := routeFilterACLName("V6ONLY", "ipv6")
-	if !strings.Contains(got, "match ipv6 address "+aclName) {
-		t.Errorf("from-prefix-list not rendered as an access-list match; want %q in:\n%s",
-			"match ipv6 address "+aclName, got)
+	if strings.Contains(got, "access-list ") || strings.Contains(got, "match ipv6 address prefix-list V6ONLY") {
+		t.Errorf("must not emit legacy access-list or duplicate prefix-list match (#19330); got:\n%s", got)
 	}
-	// Its access-list definition must be emitted (exact-match preserves the
-	// Junos `from prefix-list` exact semantics).
-	wantACL := "ipv6 access-list " + aclName + " seq 5 permit 2001:db8:ffff::/48 exact-match"
-	if !strings.Contains(got, wantACL) {
-		t.Errorf("missing access-list definition; want %q in:\n%s", wantACL, got)
-	}
-	// The COLLISION form must NOT appear: a second `match ipv6 address
-	// prefix-list` for the from-prefix-list would let FRR replace the
-	// route-filter clause (the #5730 bug).
-	if strings.Contains(got, "match ipv6 address prefix-list V6ONLY") {
-		t.Errorf("from-prefix-list collided as a second same-type prefix-list match (#5730 regression); got:\n%s", got)
-	}
-	// Exactly ONE `match ipv6 address prefix-list` line — the route-filter's.
 	if n := strings.Count(got, "match ipv6 address prefix-list "); n != 1 {
-		t.Errorf("expected exactly 1 `match ipv6 address prefix-list` line (the route-filter's), got %d:\n%s", n, got)
+		t.Errorf("expected exactly 1 `match ipv6 address prefix-list` line, got %d:\n%s", n, got)
+	}
+	// Verify longest-match semantics over the unified list.
+	lines := prefixListLines16762(t, got, routeFilterName)
+	want := []string{
+		"ipv6 prefix-list " + routeFilterName + " seq 5 permit 2001:db8:ffff::/48",
+		"ipv6 prefix-list " + routeFilterName + " seq 10 deny 2001:db8:ffff::/48 le 128",
+		"ipv6 prefix-list " + routeFilterName + " seq 15 permit 2001:db8::/32 le 128",
+	}
+	if len(lines) != len(want) {
+		t.Fatalf("got %d unified entries, want %d:\n%s", len(lines), len(want), got)
+	}
+	for i := range want {
+		if lines[i] != want[i] {
+			t.Errorf("line %d = %q, want %q", i, lines[i], want[i])
+		}
 	}
 }
 
-// TestPolicyRouteFilterPrefixListOffFamilyUnchanged guards that the #5730 fix
-// does NOT touch the #5702 off-family coexistence: a v4 route-filter co-resident
-// with a v6 `from prefix-list` are ALREADY distinct FRR rule types
-// (`match ip address prefix-list` vs `match ipv6 address prefix-list`), so the
-// from-prefix-list stays a prefix-list match (fail-closed AND — no v4 route can
-// satisfy a v6-only list), never an access-list.
+// TestPolicyRouteFilterPrefixListOffFamilyUnchanged (updated for #19330):
+// combining a v4 route-filter with a v6 `from prefix-list` produces a dual-
+// stack OR term split into separate `_v4` and `_v6` inline prefix-list
+// sequences so BOTH families match (never cross-family AND-NOMATCH, never an
+// access-list).
 func TestPolicyRouteFilterPrefixListOffFamilyUnchanged(t *testing.T) {
 	m := New()
 	po := &config.PolicyOptionsConfig{
@@ -6276,17 +6248,18 @@ func TestPolicyRouteFilterPrefixListOffFamilyUnchanged(t *testing.T) {
 	}
 
 	got := m.generatePolicyOptions(po)
-	routeFilterName := inlinePrefixListName("OFF", "OFF", "t1", "")
+	v4Name := inlinePrefixListName("OFF", "OFF", "t1", "_v4")
+	v6Name := inlinePrefixListName("OFF", "OFF", "t1", "_v6")
 
-	if !strings.Contains(got, "match ip address prefix-list "+routeFilterName) {
-		t.Errorf("v4 route-filter match line missing; got:\n%s", got)
+	seqV4 := routeMapSequenceContaining(got, "OFF", "match ip address prefix-list "+v4Name)
+	if seqV4 == "" || strings.Contains(seqV4, "match ipv6 ") {
+		t.Errorf("v4 sequence must carry only v4 inline match (#19330); got:\n%s", got)
 	}
-	// Off-family from-prefix-list must remain a prefix-list match (#5702),
-	// NOT be converted to an access-list.
-	if !strings.Contains(got, "match ipv6 address prefix-list V6ONLY") {
-		t.Errorf("off-family from-prefix-list must stay a prefix-list match (#5702); got:\n%s", got)
+	seqV6 := routeMapSequenceContaining(got, "OFF", "match ipv6 address prefix-list "+v6Name)
+	if seqV6 == "" || strings.Contains(seqV6, "match ip ") {
+		t.Errorf("v6 sequence must carry only v6 inline match (#19330); got:\n%s", got)
 	}
-	if strings.Contains(got, routeFilterACLNamespace) {
-		t.Errorf("off-family from-prefix-list must NOT be converted to an access-list (#5872 generated-ACL namespace present); got:\n%s", got)
+	if strings.Contains(got, "access-list ") {
+		t.Errorf("must not emit access-lists (#19330); got:\n%s", got)
 	}
 }

@@ -663,11 +663,14 @@ func TestRIPCrossTermLongestMatchStopFailsClosed16866(t *testing.T) {
 }
 
 func TestRIPMixedPrefixListRouteFilterFailsClosed16866(t *testing.T) {
-	// Gate3 B1: Junos ANDs distinct from-types in one term.
-	// Term {PL=[10.50.0.0/24], RF 10.0.0.0/8 orlonger} accepts
-	// only the intersection (10.50.0.0/24). A union lowering
-	// would permit 10.60.0.0/24 and 10.99.0.0/24 natively.
-	// The mixed term is inexpressible: deny-all gate.
+	// #19330: Junos evaluates `from prefix-list` (exact) and `from
+	// route-filter` in one term via longest-match. Here PL's 10.50.0.0/24
+	// exact is strictly contained inside 10.0.0.0/8 orlonger, so routes
+	// under 10.50.0.0/24 with length > 24 fail the /24 exact and must fall
+	// through to later terms (longest-match stop). A single destination-only
+	// distribute-list cannot express term fall-through, so this overlapping
+	// shape fails closed to deny-all. (Disjoint combinations lower cleanly;
+	// see TestCombinedRouteFilterPrefixListRIPAndRedistDaemon_19330.)
 	po := &config.PolicyOptionsConfig{
 		PrefixLists: map[string]*config.PrefixList{"PL": {Name: "PL", Prefixes: []string{"10.50.0.0/24"}}},
 		PolicyStatements: map[string]*config.PolicyStatement{

@@ -11,7 +11,8 @@ import (
 // #10823: routing-only policy-options prefix-lists bypass the firewall-scoped
 // CIDR gate. Even strict compilation can therefore carry malformed values into
 // rendering, and tolerant compilation must keep persisted configurations
-// bootable. Neither path may emit an FRR-invalid definition or inline ACL line.
+// bootable. Neither path may emit an FRR-invalid definition or inline
+// route-filter prefix-list line.
 func TestPolicyPrefixListRenderOmitsMalformedCIDRs10823(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -66,16 +67,16 @@ func TestPolicyPrefixListRenderOmitsMalformedCIDRs10823(t *testing.T) {
 					if strings.Contains(got, tc.invalid) {
 						t.Fatalf("malformed prefix-list entry %q reached FRR output:\n%s", tc.invalid, got)
 					}
+					inlineName := inlinePrefixListName("P", "P", "t1", "")
 					for _, want := range []string{
 						"ip prefix-list PL seq 5 permit 192.0.2.0/24\n",
 						"ip prefix-list PL seq 15 permit 203.0.113.0/24\n",
-						"access-list ",
-						" permit 192.0.2.0/24 exact-match\n",
-						" permit 203.0.113.0/24 exact-match\n",
+						"ip prefix-list " + inlineName + " seq 5 permit 192.0.2.0/24\n",
+						"ip prefix-list " + inlineName + " seq 15 permit 203.0.113.0/24\n",
 						"route-map SIBLING permit 10\n",
 					} {
 						if !strings.Contains(got, want) {
-							t.Errorf("valid sibling / required inline ACL output %q missing:\n%s", want, got)
+							t.Errorf("valid sibling / required unified inline prefix-list output %q missing:\n%s", want, got)
 						}
 					}
 				})

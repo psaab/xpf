@@ -177,7 +177,6 @@ func TestEveryRenderedObjectNameIsOneTokenAndResolves9493(t *testing.T) {
 		"prefix-list": regexp.MustCompile(`(?m)^(?:ip|ipv6) prefix-list (\S+) seq `),
 		"community":   regexp.MustCompile(`(?m)^bgp community-list (?:standard|expanded) (\S+) permit `),
 		"as-path":     regexp.MustCompile(`(?m)^bgp as-path access-list (\S+) permit `),
-		"access-list": regexp.MustCompile(`(?m)^(?:ipv6 )?access-list (\S+) seq `),
 	}
 	refs := []struct {
 		kind string
@@ -186,7 +185,6 @@ func TestEveryRenderedObjectNameIsOneTokenAndResolves9493(t *testing.T) {
 		{"route-map", regexp.MustCompile(`(?m)^\s*neighbor \S+ route-map (\S+) (?:in|out)$`)},
 		{"route-map", regexp.MustCompile(`(?m)^\s*redistribute \S+ route-map (\S+)$`)},
 		{"prefix-list", regexp.MustCompile(`(?m)^\s*match (?:ip|ipv6) address prefix-list (\S+)$`)},
-		{"access-list", regexp.MustCompile(`(?m)^\s*match (?:ip|ipv6) address (\S+)$`)},
 		{"community", regexp.MustCompile(`(?m)^\s*match community (\S+)$`)},
 		{"community", regexp.MustCompile(`(?m)^\s*set comm-list (\S+) delete$`)},
 		{"as-path", regexp.MustCompile(`(?m)^\s*match as-path (\S+)$`)},

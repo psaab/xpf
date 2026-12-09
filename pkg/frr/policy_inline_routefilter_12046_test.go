@@ -80,14 +80,17 @@ func TestInlineRouteFilterDefinitionsPrecedeRouteMaps12046(t *testing.T) {
 
 	assertInlineDefinitionsBeforePolicyRouteMap12046(t, section, "V4", "ip prefix-list "+v4Name+" seq 5 permit 10.0.0.0/8 le 32\n")
 	assertInlineDefinitionsBeforePolicyRouteMap12046(t, section, "V6", "ipv6 prefix-list "+v6Name+" seq 5 permit 2001:db8::/32 le 128\n")
-	aclName := routeFilterACLName("FROM", "ip")
-	assertInlineDefinitionsBeforePolicyRouteMap12046(t, section, "ACL", fmt.Sprintf("access-list %s seq 5 permit 10.1.0.0/16 exact-match\n", aclName))
+	// #19330: combined route-filter + prefix-list lowers FROM's entries into the
+	// term's inline prefix-list definition before the route-map.
+	assertInlineDefinitionsBeforePolicyRouteMap12046(t, section, "ACL",
+		fmt.Sprintf("ip prefix-list %s seq 5 permit 10.2.0.0/16\n", aclRouteFilterName),
+		fmt.Sprintf("ip prefix-list %s seq 10 permit 10.1.0.0/16\n", aclRouteFilterName),
+	)
 
 	for _, want := range []string{
 		" match ip address prefix-list " + v4Name + "\n",
 		" match ipv6 address prefix-list " + v6Name + "\n",
 		" match ip address prefix-list " + aclRouteFilterName + "\n",
-		" match ip address " + aclName + "\n",
 	} {
 		if !strings.Contains(section, want) {
 			t.Errorf("managed section lost route-map match %q:\n%s", want, section)

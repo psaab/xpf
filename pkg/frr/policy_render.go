@@ -123,7 +123,7 @@ const communityRegexChars = config.CommunityRegexChars
 // community-list namespace, so communityListCollision fails the apply
 // closed when two operator names normalize to the same FRR name, when
 // a generated backing would collide with any operator list, or when
-// two generated backings collide (mirroring routeFilterACLNameCollision).
+// two generated backings collide (mirroring inlinePrefixListNameCollision).
 
 // communityListKind returns "expanded" when any member forces the
 // expanded kind (#2643 per-definition decision), else "standard".
@@ -337,7 +337,7 @@ func communityExpandedConjunctionPatterns(members []string) []string {
 // the generated per-member chain lists of multi-member expanded
 // definitions: a chain list colliding with an operator list, a
 // delete backing, or another definition's chain list refuses the
-// apply. Mirrors routeFilterACLNameCollision; deterministic sorted
+// apply. Mirrors inlinePrefixListNameCollision; deterministic sorted
 // order.
 func communityListCollision(po *config.PolicyOptionsConfig) error {
 	if po == nil || len(po.Communities) == 0 {
@@ -1170,10 +1170,7 @@ func (m *Manager) renderPolicyTermSequencesWithDefinitions(po *config.PolicyOpti
 		// rendered entry for that family (undefined, empty, or
 		// all-malformed-for-family) dangles, so reject terms over any such
 		// OR-branch render deny-all; other terms skip the dangling branch in
-		// the dispatch below. Never emit a dangling prefix-list match. The
-		// inline ACL form (#5730) is covered too: renderFromPrefixListACL
-		// omits the same malformed entries, so an all-malformed family would
-		// reference an undefined access-list instead.
+		// the dispatch below. Never emit a dangling prefix-list match.
 		// A name is fully dangling when EVERY per-family ref under it has
 		// no rendered entry. A mixed list with ONE rendered family is not
 		// fully dangling: its fine ref keeps emitting below.
@@ -1255,6 +1252,23 @@ func (m *Manager) renderPolicyTermSequencesWithDefinitions(po *config.PolicyOpti
 		// (#2103). A partially-rendered group renders its valid subset
 		// under Junos' default longest-match lookup (#16762, see
 		// renderRouteFilterListGroup).
+		// #19330: In Junos routing-policy semantics, combining `from
+		// route-filter` and `from prefix-list` inside the same term's `from`
+		// stanza is evaluated as logical OR / longest-match (each prefix-list
+		// entry acting as `exact`), NEVER logical AND. Lower all referenced
+		// prefix-list entries into the term's inline route-filter set so
+		// family splitting and #16762 longest-match govern the union, and
+		// suppress the separate `from prefix-list` dispatch dimension.
+		// Prefix-list-only terms keep their top-level `match ip|ipv6 address
+		// prefix-list <PL>` expansion (all entries are `exact`, so OR and
+		// longest-match are identical).
+		effectiveRouteFilters := term.RouteFilters
+		effectivePrefixLists := term.PrefixList
+		if len(term.RouteFilters) > 0 && len(term.PrefixList) > 0 {
+			effectiveRouteFilters = combineRouteFiltersWithPrefixLists(po, term.RouteFilters, term.PrefixList, danglingPrefixList)
+			effectivePrefixLists = nil
+		}
+
 		routeFilterGroupDangling := func(rfs []indexedRouteFilter) bool {
 			if len(rfs) == 0 {
 				return false
@@ -1266,35 +1280,58 @@ func (m *Manager) renderPolicyTermSequencesWithDefinitions(po *config.PolicyOpti
 			}
 			return true
 		}
+		v4rf, v6rf := partitionRouteFiltersByFamily(effectiveRouteFilters)
+		mixedFamily := len(effectiveRouteFilters) > 0 && len(v4rf) > 0 && len(v6rf) > 0
 		v4Dangling := false
 		v6Dangling := false
 		singleDangling := false
-		if len(term.RouteFilters) > 0 {
-			v4rfCheck, v6rfCheck := partitionRouteFiltersByFamily(term.RouteFilters)
-			if len(v4rfCheck) > 0 && len(v6rfCheck) > 0 {
-				v4Dangling = routeFilterGroupDangling(v4rfCheck)
-				v6Dangling = routeFilterGroupDangling(v6rfCheck)
+		if len(effectiveRouteFilters) > 0 {
+			if mixedFamily {
+				v4Dangling = routeFilterGroupDangling(v4rf)
+				v6Dangling = routeFilterGroupDangling(v6rf)
 			} else {
-				all := make([]indexedRouteFilter, len(term.RouteFilters))
-				for i, rf := range term.RouteFilters {
+				all := make([]indexedRouteFilter, len(effectiveRouteFilters))
+				for i, rf := range effectiveRouteFilters {
 					all[i] = indexedRouteFilter{i, rf}
 				}
 				singleDangling = routeFilterGroupDangling(all)
+			}
+		}
+		// #14700 / #19330: on a combined `then reject` term whose mixed
+		// `from prefix-list` has one all-malformed family, a valid same-family
+		// route-filter prevents routeFilterGroupDangling from seeing that
+		// dropped prefix-list family as all-invalid. Propagate each dropped
+		// prefix-list family into v4Dangling/v6Dangling so emitDanglingGroup
+		// still renders a bare deny-all in that family's slot (keeping
+		// rendered sequences <= config.RouteMapSequenceCount). Non-deny terms
+		// keep valid route-filters and exact bodyVariantCount / goto targets.
+		if action == "deny" && len(term.RouteFilters) > 0 && len(term.PrefixList) > 0 && hasPartialDanglingPrefixList {
+			for plName, dangling := range danglingPrefixList {
+				if dangling {
+					continue
+				}
+				for _, ref := range prefixListDanglingFamilies[plName] {
+					if ref.matchKW == "ipv6" {
+						v6Dangling = true
+					} else {
+						v4Dangling = true
+					}
+				}
 			}
 		}
 
 		// emitTermBody renders one route-map SEQUENCE for this term: the
 		// header, this term's family-specific route-filter match line, the
 		// family-agnostic match clauses (source-protocol/community/as-path),
-		// the optional `from prefix-list` clause, the `set`/then actions,
-		// and `on-match next`/`exit`. seqFam scopes which family-specific
-		// clauses are emitted:
+		// the optional `from prefix-list` clause (prefix-list-only terms;
+		// combined terms are lowered into effectiveRouteFilters under #19330),
+		// the `set`/then actions, and `on-match next`/`on-match goto`/`exit`.
+		// seqFam scopes which family-specific clauses are emitted:
 		//   - ""   single (unsplit) sequence — the term has homogeneous or
 		//          no route-filters; ALL clauses emit on one sequence.
 		//   - "v4" / "v6" one half of a SPLIT mixed-family route-filter
-		//          term — only that family's route-filter entries + match
-		//          line are emitted, and `from prefix-list` is emitted only
-		//          when the referenced list's family matches seqFam.
+		//          term — only that family's inline route-filter entries +
+		//          match line are emitted.
 		//
 		// Why split rather than emit both `match ip` and `match ipv6` in
 		// ONE sequence: FRR ANDs match clauses of DIFFERENT types within a
@@ -1318,17 +1355,10 @@ func (m *Manager) renderPolicyTermSequencesWithDefinitions(po *config.PolicyOpti
 		) {
 			fmt.Fprintf(&b, "route-map %s %s %d\n", frrName(routeMapName), action, seqNum)
 
-			// rfMatchEmitted / rfMatchV6 record whether THIS sequence emitted a
-			// route-filter "match ip|ipv6 address prefix-list" line and its
-			// family, so the from-prefix-list branch below can detect a
-			// same-family, same-type collision (#5730) and render the
-			// from-prefix-list as a DISTINCT-type access-list match instead of a
-			// second (colliding) prefix-list match.
-			rfMatchEmitted := false
-			rfMatchV6 := false
-
-			// Collect prefix-list definitions for this sequence's route-filters.
-			if len(term.RouteFilters) > 0 {
+			// Collect prefix-list definitions for this sequence's route-filters
+			// (which already incorporate any co-resident `from prefix-list`
+			// entries as `exact` members under #19330).
+			if len(effectiveRouteFilters) > 0 {
 				// matchV6 selects the address family of the
 				// "match ip/ipv6 address prefix-list" line. For a split
 				// sequence the family is fixed by seqFam. For a single
@@ -1382,76 +1412,23 @@ func (m *Manager) renderPolicyTermSequencesWithDefinitions(po *config.PolicyOpti
 				} else {
 					fmt.Fprintf(&b, " match ip address prefix-list %s\n", frrName(plName))
 				}
-				rfMatchEmitted = true
-				rfMatchV6 = matchV6
 			}
 
 			if fromPL.name != "" {
-				// The address family of THIS `from prefix-list` match is fixed
-				// by the typed ref (fromPrefixListRef.matchKW): a mixed v4+v6
-				// referenced list is expanded UPSTREAM (fromPrefixListRefs) into
-				// two refs — one "ip", one "ipv6" — each emitted in its own
-				// route-map sequence, so BOTH families bind their own `match
-				// ip|ipv6 address` line and neither family's routes silently
-				// fail the term (#2607). A single-family or undefined/empty list
-				// yields exactly one ref with the same match behavior.
+				// Prefix-list-only term (no co-resident `from route-filter`;
+				// combined terms were unified into effectiveRouteFilters above
+				// under #19330). The address family of THIS `from prefix-list`
+				// match is fixed by the typed ref (fromPrefixListRef.matchKW):
+				// a mixed v4+v6 referenced list is expanded UPSTREAM
+				// (fromPrefixListRefs) into two refs — one "ip", one "ipv6" —
+				// each emitted in its own route-map sequence, so BOTH families
+				// bind their own `match ip|ipv6 address prefix-list` line and
+				// neither family's routes silently fail the term (#2607).
 				// FRR keeps `ip` and `ipv6` prefix-lists in independent
-				// namespaces, so `match ip address prefix-list PL` resolves to PL's
-				// v4 entries and `match ipv6 address prefix-list PL` to its v6
-				// entries even though both share the name PL.
-				//
-				// In a SPLIT mixed-route-filter term (seqFam != "") this
-				// `from prefix-list` match is ANDed with this sequence's
-				// route-filter match. When the ref's family is the OPPOSITE of the
-				// route-filter's, the match line MUST STILL be emitted: it names a
-				// different FRR match type than the `match ip/ipv6 address
-				// <route-filter>`, so the two coexist and the sequence
-				// AND-NOMATCHes every route — exactly the intended Junos semantics
-				// ("(route-filter) AND (off-family prefix-list)" is unsatisfiable
-				// for this family, so the term is non-matching for it). Dropping
-				// the off-family match instead (the pre-#5702 behavior) silently
-				// LOOSENED the term to its route-filter half — a fail-open
-				// policy-semantics change (#5702). This is a DIFFERENT-type
-				// coexistence, NOT the #2071/#5730 same-type collision: a v4
-				// route-filter is `match ip` and a v6 prefix-list is `match ipv6`,
-				// so neither replaces the other.
-				//
-				// A referenced list is ONE entry of a possibly multi-valued
-				// `from prefix-list` set (#2642), and a mixed list adds its own
-				// per-family OR-dimension (#2607). Both are the SAME structure:
-				// FRR's route_map_add_match REPLACES a same-type rule
-				// (lib/routemap.c), so OR is expressed by one route-map SEQUENCE
-				// per (list, family) value — the dispatch loop below — each
-				// carrying the full term body.
-				plObj := po.PrefixLists[fromPL.name]
-				matchKW := fromPL.matchKW
-				// #5730: when THIS sequence ALSO emitted a same-family
-				// route-filter "match ip|ipv6 address prefix-list" line, a
-				// second same-type "match ... prefix-list" for the
-				// from-prefix-list COLLIDES — FRR's route_map_add_match REPLACES
-				// a same-type rule (keeps the LAST), silently dropping the
-				// route-filter constraint and loosening "(route-filter) AND
-				// (prefix-list)" to prefix-list-only. Render the from-prefix-list
-				// as an ACCESS-LIST match — a DISTINCT FRR rule type — so FRR
-				// ANDs the two constraints. A DIFFERENT-family route-filter (the
-				// #5702 off-family fail-closed coexistence) is already a distinct
-				// FRR type, so it keeps the prefix-list match unchanged.
-				if rfMatchEmitted && rfMatchV6 == (matchKW == "ipv6") {
-					// #5872: a bounded, namespaced, deterministically-hashed
-					// access-list name (routeFilterACLName, naming.go) — NOT the
-					// pre-#5872 `fromPrefixList + "_rf"` concatenation, which had no
-					// length bound (FRR-identifier overflow) and no collision
-					// namespace (two long same-prefix names truncate-collide → FRR
-					// merges the access-lists → silent policy widen/narrow). The
-					// SAME value backs the definition and the reference below, so
-					// they always agree; routeFilterACLNameCollision (wired into
-					// ApplyFull) fails the apply CLOSED on any residual collision.
-					aclName := routeFilterACLName(fromPL.name, matchKW)
-					renderFromPrefixListACL(&definitions, aclName, matchKW, plObj)
-					fmt.Fprintf(&b, " match %s address %s\n", matchKW, aclName)
-				} else {
-					fmt.Fprintf(&b, " match %s address prefix-list %s\n", matchKW, frrName(fromPL.name))
-				}
+				// namespaces, so `match ip address prefix-list PL` resolves to
+				// PL's v4 entries and `match ipv6 address prefix-list PL` to
+				// its v6 entries even though both share the name PL.
+				fmt.Fprintf(&b, " match %s address prefix-list %s\n", fromPL.matchKW, frrName(fromPL.name))
 			}
 
 			// Junos "from protocol [ bgp ospf static ]" matches ANY listed
@@ -1741,9 +1718,6 @@ func (m *Manager) renderPolicyTermSequencesWithDefinitions(po *config.PolicyOpti
 		//
 		// The common single-valued / no-match case collapses to ONE
 		// sequence; each OR-set defaults to a single "" sentinel.
-		v4rf, v6rf := partitionRouteFiltersByFamily(term.RouteFilters)
-		mixedFamily := len(term.RouteFilters) > 0 && len(v4rf) > 0 && len(v6rf) > 0
-
 		// Normalize aliases and deduplicate before sequence expansion. This
 		// matches the source-protocol spelling emitted by emitTermBody.
 		protocols := uniquePolicySourceProtocols(term.FromProtocols)
@@ -1799,7 +1773,7 @@ func (m *Manager) renderPolicyTermSequencesWithDefinitions(po *config.PolicyOpti
 		// output), a mixed v4+v6 list yields an ip ref and an ipv6 ref so BOTH
 		// families bind a family-correct match line (#2607).
 		emitVariantsForCommunities := func(seqFam string, rfs []indexedRouteFilter, famPL string, communities []string) {
-			for _, plName := range orElseEmpty(term.PrefixList) {
+			for _, plName := range orElseEmpty(effectivePrefixLists) {
 				// #14136: never emit a dangling `match ... prefix-list`
 				// (see the term rule above). "" is the no-match sentinel,
 				// never dangling. Reject terms never reach here with a
@@ -1850,10 +1824,10 @@ func (m *Manager) renderPolicyTermSequencesWithDefinitions(po *config.PolicyOpti
 		// allocating per-prefix-list family-ref slices.
 		bodyVariantCount := func(communities []string) int {
 			prefixListRefs := 0
-			if len(term.PrefixList) == 0 {
+			if len(effectivePrefixLists) == 0 {
 				prefixListRefs = 1
 			} else {
-				for _, plName := range term.PrefixList {
+				for _, plName := range effectivePrefixLists {
 					if plName == "" {
 						prefixListRefs++
 						continue
@@ -1928,15 +1902,15 @@ func (m *Manager) renderPolicyTermSequencesWithDefinitions(po *config.PolicyOpti
 		// already terminated at the fine deny, and valid configs never
 		// reach here (every family rendered). This mirrors the #14137
 		// split case where a per-family deny-all is likewise bare.
-		// Suppressed when the term has same-type route-filters: then a
-		// bare deny would also deny opposite-family routes the valid
-		// route-filter + dropped prefix-list AND combination could never
-		// have matched (both families split separately there).
+		// Suppressed when the term carries route-filters: combined terms
+		// lower prefix-list entries into effectiveRouteFilters (#19330),
+		// so a dropped family renders its bare deny-all via emitDanglingGroup
+		// below instead of emitting a second deny here.
 		emitPartialPrefixListDeny14700 := func() {
 			if action != "deny" || !hasPartialDanglingPrefixList {
 				return
 			}
-			if len(term.RouteFilters) > 0 {
+			if len(effectivePrefixLists) == 0 {
 				return
 			}
 			n := 0
@@ -1993,8 +1967,8 @@ func (m *Manager) renderPolicyTermSequencesWithDefinitions(po *config.PolicyOpti
 			} else if singleDangling {
 				emitDanglingGroup()
 			} else {
-				all := make([]indexedRouteFilter, len(term.RouteFilters))
-				for i, rf := range term.RouteFilters {
+				all := make([]indexedRouteFilter, len(effectiveRouteFilters))
+				for i, rf := range effectiveRouteFilters {
 					all[i] = indexedRouteFilter{i, rf}
 				}
 				emitVariantsForCommunities("", all, inlinePrefixListName(routeMapName, plPrefix, term.Name, ""), communities)
