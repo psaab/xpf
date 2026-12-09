@@ -604,13 +604,16 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *config.Config) (ret
 	// is unconditionally before every early-return path in the body (the only
 	// aborting one is the dataplane apply at compileErrorMustAbortApply).
 	//
-	// reconcileSNMP is idempotent: an unchanged SNMP stanza and management-VRF
-	// bind are a no-op (no listener bounce). The in-place SNMP stanza swap holds
-	// the agent's cfgMu so the UDP listener and in-flight polls are not
-	// interrupted; a changed VRF bind restarts the listener. During the boot
-	// apply it no-ops the start (snmpBootReady is still false) so the boot block
-	// owns the first start, which honors config-only / bootstrap suppression.
-	d.reconcileSNMP(cfg)
+	// reconcileSNMPPreVRF is idempotent: an unchanged SNMP stanza and
+	// management-VRF bind are a no-op (no listener bounce). The in-place SNMP
+	// stanza swap holds the agent's cfgMu so the UDP listener and in-flight
+	// polls are not interrupted; a changed VRF bind tears down the stale
+	// listener immediately and defers any vrf-mgmt start/restart until right
+	// after applyVRFReconcile below (#19337) so SO_BINDTODEVICE binds against
+	// the live VRF instead of failing ENODEV. During the boot apply it no-ops
+	// the start (snmpBootReady is still false) so the boot block owns the
+	// first start, which honors config-only / bootstrap suppression.
+	d.reconcileSNMPPreVRF(cfg)
 
 	// #5866: reconcile the live management HTTP/HTTPS listener + authentication
 	// snapshot against the committed web-management config, for the SAME reason
@@ -706,6 +709,19 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *config.Config) (ret
 	// threaded into the tail commit-error join below so the commit fails closed
 	// (with a retry owner) instead of reporting a VRF configured while its device
 	// is absent — exactly like ifaceErr/routeLeakErr/routingRuleErr.
+
+	// #19337: reconcile a management-VRF-pinned SNMP listener AFTER
+	// applyVRFReconcile has created/reconciled vrf-mgmt (and still before
+	// applyDataplaneAndHACore). reconcileSNMPPreVRF above already enforced
+	// revocations, disables, in-place config swaps, and main-table starts,
+	// while deferring vrf-mgmt starts/restarts to here so SO_BINDTODEVICE binds
+	// against the live VRF in the same apply without ENODEV. Unchanged healthy
+	// listeners are a no-op; if vrf-mgmt creation failed (vrfErr), the bind
+	// failure leaves d.snmpAgent nil and mgmtVRFReassertLoop recovers it once
+	// the VRF exists.
+	if snmpVRFDeviceForConfig(cfg) != "" {
+		d.reconcileSNMP(cfg)
+	}
 
 	// #18989: re-adopt unexpired persisted DHCP leases BEFORE
 	// applyMgmtVRFRoutes (and applyMgmtDNSRules / applyDataplaneAndHACore /

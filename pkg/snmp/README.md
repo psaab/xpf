@@ -405,20 +405,32 @@ monitor to the committed config:
 - **enabled → enabled (unchanged)** — a no-op, gated on an FNV fingerprint of
   the SNMP stanza (`snmpConfigHash`): an unchanged stanza never bounces the
   listener.
-- **management VRF re-created out of band (#16626/#17686)** — the listener
-  socket is pinned by `SO_BINDTODEVICE`, which resolves the device name to its
-  kernel ifindex at bind time. If `vrf-mgmt` is deleted and re-created (the
-  #15223 reassert path), the name and hash are unchanged but the ifindex differs,
-  so the old socket stays bound to a dead index and polls go unanswered. The
-  daemon records an index only for an actual `*netlink.Vrf`; same-name foreign
-  links are never adopted, cause no rebind, and block a new listener start.
-  `reconcileSNMP` restarts on a changed VRF index or a confirmed
-  `LinkNotFoundError`, but ignores transient lookup errors. If the initial index
-  lookup failed, a successful live VRF lookup restarts/rebinds once because it
-  cannot prove whether the device was re-created before that first success. The
-  periodic management reassert tick also checks for an ifindex mismatch, so it
-  heals a recreation performed by another reassert owner without a commit or
-  daemon restart.
+- **management VRF creation & out-of-band re-create (#16626/#17686/#19337)** — the
+  listener socket is pinned by `SO_BINDTODEVICE`, which resolves the device name
+  to its kernel ifindex at bind time. Because `applyConfigLocked` runs its early
+  SNMP pass (`reconcileSNMPPreVRF`) before `applyVRFReconcile` creates or
+  re-creates `vrf-mgmt`, that early pass immediately enforces revocations
+  (disable, in-place community/v3/trap updates, teardown of a stale or wrong-VRF
+  listener) and main-table starts, while deferring starts/restarts that bind to
+  `vrf-mgmt` to a post-`applyVRFReconcile` `reconcileSNMP` call (still before
+  `applyDataplaneAndHACore`). That prevents a first management-interface commit,
+  a combined SNMP + first management-interface commit, or a commit after
+  out-of-band `vrf-mgmt` deletion from tearing the agent down, failing
+  `SO_BINDTODEVICE` with `ENODEV`, and burning `engineBoots` (#19337). If
+  `vrf-mgmt` is deleted and re-created out of band (the #15223 reassert path),
+  the name and hash are unchanged but the ifindex differs, so the old socket
+  stays bound to a dead index and polls go unanswered. The daemon records an
+  index only for an actual `*netlink.Vrf`; same-name foreign links are never
+  adopted, cause no rebind, and block a new listener start. `reconcileSNMP`
+  restarts on a changed VRF index or a confirmed `LinkNotFoundError`, but
+  ignores transient lookup errors. If the initial index lookup failed, a
+  successful live VRF lookup restarts/rebinds once because it cannot prove
+  whether the device was re-created before that first success. The periodic
+  management reassert tick (`mgmtVRFReassertLoop`) also checks both for a
+  running listener's ifindex mismatch (#17686) and for a stopped-but-desired
+  management-VRF agent once a real `*netlink.Vrf` `vrf-mgmt` exists (#19337), so
+  cross-owner re-creation and prior bind/apply failures self-heal without a
+  commit or daemon restart.
 
 `snmpEnabled` is the single predicate both the boot start (`daemon_run.go`) and
 `reconcileSNMP` use, so boot and day-2 can never disagree on what "SNMP is on"

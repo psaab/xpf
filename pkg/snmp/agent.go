@@ -817,6 +817,11 @@ func (a *Agent) SetVRFDevice(device string) {
 	a.mu.Unlock()
 }
 
+// VRFDevice returns the configured socket device (empty for main routing table).
+func (a *Agent) VRFDevice() string {
+	return a.getVRFDevice()
+}
+
 // getVRFDevice returns the configured socket device. The setting is normally
 // installed before Bind, but trap workers may outlive concurrent reconfiguration.
 func (a *Agent) getVRFDevice() string {

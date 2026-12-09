@@ -857,6 +857,21 @@ func deriveIfCounters(entry *snmp.IfData, stats *netlink.LinkStatistics) {
 // config-only / bootstrap suppression). The UpdateConfig and disable paths do
 // not depend on snmpBootReady, so an agent that IS running is always reconciled.
 func (d *Daemon) reconcileSNMP(cfg *config.Config) bool {
+	return d.reconcileSNMPWithOptions(cfg, false)
+}
+
+// reconcileSNMPPreVRF runs the early pre-VRF SNMP pass in applyConfigLocked
+// (#19337). It immediately enforces every revocation and main-table lifecycle
+// change (disable, in-place community/v3/trap updates, teardown of a stale or
+// wrong-VRF listener, and main-table starts), while deferring starts/restarts
+// that bind to vrf-mgmt until the post-applyVRFReconcile pass in the same
+// apply so SO_BINDTODEVICE never races VRF creation or burns engineBoots on
+// ENODEV.
+func (d *Daemon) reconcileSNMPPreVRF(cfg *config.Config) bool {
+	return d.reconcileSNMPWithOptions(cfg, true)
+}
+
+func (d *Daemon) reconcileSNMPWithOptions(cfg *config.Config, deferVRFStart bool) bool {
 	d.snmpReconMu.Lock()
 	defer d.snmpReconMu.Unlock()
 
@@ -875,11 +890,14 @@ func (d *Daemon) reconcileSNMP(cfg *config.Config) bool {
 
 	h := snmpConfigHash(cfg)
 	vrfDevice := snmpVRFDeviceForConfig(cfg)
-	// Enable path, no agent running: start it. Gated on the boot handoff so
-	// the boot apply does not race the boot block into a double-start, and on
-	// daemonCtx so we have a lifetime to bind the goroutines to.
+	// Enable path, no agent running: start it. Gated on the boot handoff, a
+	// live uncancelled daemonCtx, and an unfenced daemon so neither the boot
+	// apply nor a shutdown race can start a duplicate or zombie listener.
 	if d.snmpAgent == nil {
-		if !d.snmpBootReady || d.daemonCtx == nil {
+		if !d.snmpStartAllowedLocked() {
+			return false
+		}
+		if deferVRFStart && vrfDevice != "" {
 			return false
 		}
 		// Record the desired hash ONLY on a confirmed-listening agent. If the
@@ -927,6 +945,12 @@ func (d *Daemon) reconcileSNMP(cfg *config.Config) bool {
 	if d.snmpVRFDevice != vrfDevice || vrfIndexChanged {
 		d.teardownSNMPLocked()
 		d.snmpHash, d.snmpHashSet = 0, false
+		if d.daemonCtx == nil || d.daemonCtx.Err() != nil || d.applyFencedForBackground() {
+			return true
+		}
+		if deferVRFStart && vrfDevice != "" && d.snmpStartAllowedLocked() {
+			return true
+		}
 		if err := d.startSNMPLocked(cfg); err != nil {
 			slog.Warn("SNMP agent restart for management-VRF change failed; next apply will retry",
 				"err", err)
@@ -976,22 +1000,60 @@ func snmpVRFIdentityIndex(link netlink.Link) (int, bool) {
 	return vrf.Attrs().Index, true
 }
 
-// snmpVRFNeedsIndexReconcile reports whether a running management-VRF-bound
-// listener's recorded ifindex needs a live check/reconciliation. Transient
-// link-lookup failures are not evidence of device recreation.
+// snmpStartAllowedLocked reports whether starting a new SNMP listener is
+// permitted: boot handoff must have completed, the daemon lifetime context must
+// be live (non-nil and uncancelled), and background applies must not be fenced
+// for shutdown (#6788/#19337). The caller MUST hold snmpReconMu.
+func (d *Daemon) snmpStartAllowedLocked() bool {
+	return d.snmpBootReady &&
+		d.daemonCtx != nil &&
+		d.daemonCtx.Err() == nil &&
+		!d.applyFencedForBackground()
+}
+
+// snmpVRFNeedsIndexReconcile reports whether the management-VRF SNMP listener
+// needs a reconcile: either a running vrf-mgmt listener's recorded ifindex
+// drifted/vanished (#16626/#17686), or a stopped SNMP agent should be started
+// because SNMP + management interfaces are active and a real vrf-mgmt *netlink.Vrf
+// now exists (#19337). Transient link-lookup failures, foreign non-VRF links,
+// cancelled daemon contexts, and shutdown-fenced daemons return false.
 func (d *Daemon) snmpVRFNeedsIndexReconcile() bool {
 	d.snmpReconMu.Lock()
-	defer d.snmpReconMu.Unlock()
-	if d.snmpAgent == nil || d.snmpVRFDevice != config.ManagementVRFDeviceName {
+	agent := d.snmpAgent
+	boundDevice := d.snmpVRFDevice
+	boundIndex := d.snmpVRFIndex
+	startAllowed := d.snmpStartAllowedLocked()
+	fenced := d.applyFencedForBackground() || (d.daemonCtx != nil && d.daemonCtx.Err() != nil)
+	d.snmpReconMu.Unlock()
+
+	if fenced {
 		return false
 	}
-	live, err := d.fabricLinkByName(d.snmpVRFDevice)
+	if agent == nil {
+		if !startAllowed || d.store == nil {
+			return false
+		}
+		cfg := d.store.ActiveConfig()
+		if !snmpEnabled(cfg) || snmpVRFDeviceForConfig(cfg) != config.ManagementVRFDeviceName {
+			return false
+		}
+		live, err := d.fabricLinkByName(config.ManagementVRFDeviceName)
+		if err != nil {
+			return false
+		}
+		liveIndex, liveIsVRF := snmpVRFIdentityIndex(live)
+		return liveIsVRF && liveIndex != 0
+	}
+	if boundDevice != config.ManagementVRFDeviceName {
+		return false
+	}
+	live, err := d.fabricLinkByName(boundDevice)
 	if err != nil {
-		return d.snmpVRFIndex != 0 && isSNMPVRFLinkNotFound(err)
+		return boundIndex != 0 && isSNMPVRFLinkNotFound(err)
 	}
 	liveIndex, liveIsVRF := snmpVRFIdentityIndex(live)
 	return liveIsVRF && liveIndex != 0 &&
-		(d.snmpVRFIndex == 0 || d.snmpVRFIndex != liveIndex)
+		(boundIndex == 0 || boundIndex != liveIndex)
 }
 
 // startSNMPLocked creates the SNMP agent for cfg and starts its UDP/161

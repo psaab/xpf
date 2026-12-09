@@ -91,6 +91,9 @@ func (d *Daemon) reassertMgmtVRFOnce(ctx context.Context) {
 	hbOwed = d.heartbeatRestartOwed()
 	if len(drifted) == 0 && !bindingChanged && !fab1Ready && !hbOwed {
 		if recreated || snmpNeedsIndexReconcile {
+			if ctx.Err() != nil || d.applyFencedForBackground() {
+				return
+			}
 			d.restartSNMPForVRFRecreate()
 		}
 		if recreated || webMgmtNeedsVRFRebind {
@@ -140,6 +143,9 @@ func (d *Daemon) reassertMgmtVRFOnce(ctx context.Context) {
 		d.noteMgmtRouteReconcileResult(routeErr)
 	}
 	if recreated || snmpNeedsIndexReconcile {
+		if ctx.Err() != nil || d.applyFencedForBackground() {
+			return
+		}
 		d.restartSNMPForVRFRecreate()
 	}
 	if recreated || webMgmtNeedsVRFRebind {
@@ -165,20 +171,24 @@ func (d *Daemon) fab1DebtUpgradeReady(active clusterTransportKey) bool {
 	return fab1UpgradeReady(cfg)
 }
 
-// restartSNMPForVRFRecreate reconciles a running listener pinned to vrf-mgmt
-// after a confirmed device re-create or an ifindex check detects a mismatch.
-// The old socket's SO_BINDTODEVICE resolved the name to the dead ifindex;
-// the name alone (snmpConfigHash / snmpVRFDevice) is unchanged. A periodic
-// reassert tick also calls this after a successful live-index probe, so a
-// re-create by another owner is healed without a commit. A main-table listener
-// or a stopped agent needs no check. The normal reconcileSNMP path performs a
-// conservative restart/rebind when the recorded index is unknown; a bind
-// failure remains retryable (#5110 contract).
+// restartSNMPForVRFRecreate reconciles a management-VRF SNMP listener after a
+// confirmed device re-create or an ifindex check detects a mismatch (#16626 /
+// #17686), and recovers a stopped agent when SNMP + management interfaces are
+// active and a live *netlink.Vrf vrf-mgmt exists (#19337). The old socket's
+// SO_BINDTODEVICE resolved the name to the dead ifindex; the name alone
+// (snmpConfigHash / snmpVRFDevice) is unchanged. A periodic reassert tick also
+// calls this after a successful live-index probe, so a re-create by another
+// owner or recovery after a failed apply is healed without a commit. A running
+// main-table listener is left untouched, and a stopped agent never attempts a
+// bind against a missing or foreign non-VRF link; a bind failure remains
+// retryable (#5110 contract).
 func (d *Daemon) restartSNMPForVRFRecreate() {
 	d.snmpReconMu.Lock()
-	running := d.snmpAgent != nil && d.snmpVRFDevice == config.ManagementVRFDeviceName
+	runningOnMgmtVRF := d.snmpAgent != nil && d.snmpVRFDevice == config.ManagementVRFDeviceName
+	stoppedReady := d.snmpAgent == nil && d.snmpStartAllowedLocked()
+	fenced := d.applyFencedForBackground() || (d.daemonCtx != nil && d.daemonCtx.Err() != nil)
 	d.snmpReconMu.Unlock()
-	if !running {
+	if fenced || (!runningOnMgmtVRF && !stoppedReady) {
 		return
 	}
 	if d.store == nil {
@@ -188,8 +198,24 @@ func (d *Daemon) restartSNMPForVRFRecreate() {
 	if cfg == nil || !snmpEnabled(cfg) {
 		return
 	}
+	if stoppedReady {
+		if snmpVRFDeviceForConfig(cfg) != config.ManagementVRFDeviceName {
+			return
+		}
+		live, err := d.fabricLinkByName(config.ManagementVRFDeviceName)
+		if err != nil {
+			return
+		}
+		if liveIndex, liveIsVRF := snmpVRFIdentityIndex(live); !liveIsVRF || liveIndex == 0 {
+			return
+		}
+	}
 	if d.reconcileSNMP(cfg) {
-		slog.Info("SNMP agent restarted after management VRF re-create", "issue", "#16626")
+		if stoppedReady {
+			slog.Info("SNMP agent started after management VRF became available", "issue", "#19337")
+		} else {
+			slog.Info("SNMP agent restarted after management VRF re-create", "issue", "#16626")
+		}
 	}
 }
 
