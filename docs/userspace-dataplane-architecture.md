@@ -649,9 +649,14 @@ that this made every such flow deny was wrong: a zero egress zone reached
 motivation was the obsolete egress-row lookup; `egress_zone_id` now reads the
 unambiguous zone ledger, so a correctly configured MAC-less tunnel reaches its
 actual zone and remains policy-controlled. A zero-identity NoRoute
-(`egress_ifindex == 0`) keeps the default-policy decision. A tunnel NoRoute
-retaining a logical egress uses that zone, and a zone-0 logical egress is
-denied.
+(`egress_ifindex == 0`) with a zoned ingress adjudicates in normal Junos tier
+precedence: transit exact-pair DENY/REJECT from the known ingress (deny-only),
+transit `from-zone any to-zone <z>` DENY/REJECT (deny-only) merged in config
+order with `to-zone any`, both-any, and `junos-global` (`Any` to-zone plus
+transit to-zone-scoped DENY/REJECT, #16021/#19239), falling back to the
+default-policy decision only when no eligible rule matches (egress-scoped
+PERMITs never rescue it). A tunnel NoRoute retaining a logical egress uses that
+zone, and a zone-0 logical egress is denied.
 
 `pending_neigh_admission` returns one of three outcomes, each counted
 separately so an operator can tell normal cold-start coalescing from an
@@ -1888,17 +1893,21 @@ Scope of the fallback:
 
 - **Both directions of the 0 sentinel, stated.** The sections above discuss the
   fail-CLOSED consequence because that is what the reference cluster runs
-  (`default-policy deny-all`). Zone id 0 still matches no rule in ANY tier —
-  exact pair, from-any, to-any, both-any or `junos-global` — so a rule written
-  for a zone pair is not an answer when the dataplane has no zone to adjudicate.
-  #6682 and #11067 make unzoned transit fail closed: a zero ingress or a
-  resolved zero-zone egress cannot fall through to `default-policy permit-all`.
-  A NoRoute with no logical egress identity keeps its existing default-policy
-  decision; a tunnel NoRoute with a nonzero logical egress uses that zone, and
-  zone 0 is denied. The #6722 B2 ambiguity can therefore still blackhole transit
-  on a deny-default box through availability loss, but a resolved unzoned
-  egress no longer turns a permit-all posture into a bypass of configured
-  deny rules.
+  (`default-policy deny-all`). Resolved zone id 0 still matches no rule in ANY
+  tier — exact pair, from-any, to-any, both-any or `junos-global` — so a rule
+  written for a zone pair is not an answer when the dataplane has no zone to
+  adjudicate. #6682 and #11067 make unzoned transit fail closed: a zero ingress
+  or a resolved zero-zone egress cannot fall through to `default-policy
+  permit-all`. A base NoRoute with no logical egress identity (`egress_ifindex
+  == 0`) and a zoned ingress adjudicates its eligible NoRoute tiers (#16021,
+  #19239: transit exact-pair / `from-zone any to-zone <z>` / to-zone-scoped
+  `junos-global` DENY/REJECT deny-only plus egress-unconstrained `to-zone any`,
+  both-any, and `Any`-to-zone `junos-global` rules in normal precedence) and
+  reaches the default-policy decision only when unmatched; a tunnel NoRoute with
+  a nonzero logical egress uses that zone, and zone 0 is denied. The #6722 B2
+  ambiguity can therefore still blackhole transit on a deny-default box through
+  availability loss, but a resolved unzoned egress no longer turns a permit-all
+  posture into a bypass of configured deny rules.
 
   **Provenance, stated so a bisect is not misled.** This ambiguity was already
   latent in the index-keyed `egress` map before #6713/#6722: on `origin/master`
@@ -2284,12 +2293,20 @@ egress zone.
 
 **NoRoute without a logical egress identity.** A base NoRoute resolution has
 `egress_ifindex == 0` and no egress zone to adjudicate; its dedicated
-`evaluate_policy_result_l3_aware_unresolved_egress` entry point preserves the
-existing default-policy decision, so a default-permit can still delegate that
-route miss to the kernel. Tunnel resolution can remap an outer NoRoute onto a
-nonzero logical egress. That shape uses the normal policy evaluator: a configured
-logical zone remains policy-controlled, and a zero-zone logical egress is denied.
-The distinction is identity-based, not disposition-based.
+`evaluate_policy_result_l3_aware_unresolved_egress` entry point adjudicates in
+normal Junos tier precedence (#16021, #19239): transit exact-pair DENY/REJECT
+for the known ingress (deny-only), transit `from-zone any to-zone <z>`
+DENY/REJECT (deny-only) merged in config order with egress-unconstrained
+`from-zone <from> to-zone any`, `from-zone any to-zone any`, and `junos-global`
+(`Any` to-zone PERMIT/DENY/REJECT plus transit to-zone-scoped DENY/REJECT,
+`global_from_zone` still matching the known ingress). Egress-scoped PERMITs
+stay ineligible (uncounted, never rescuing or shadowing), and only an unmatched
+NoRoute flow reaches the default-policy decision so default-permit (or an
+eligible egress-unconstrained permit) can still delegate that route miss to the
+kernel. Tunnel resolution can remap an outer NoRoute onto a nonzero logical
+egress. That shape uses the normal policy evaluator: a configured logical zone
+remains policy-controlled, and a zero-zone logical egress is denied. The
+distinction is identity-based, not disposition-based.
 
 The #6713-class configured path is unaffected: the egress-zone resolver reads
 the unambiguous configuration ledger rather than requiring a link-layer egress
@@ -4114,14 +4131,21 @@ is [`userspace-dataplane-gaps.md`](userspace-dataplane-gaps.md).
   but ONLY for the slow-path-eligible dispositions: `LocalDelivery`,
   `NoRoute`, and `MissingNeighbor`
   (`ForwardingDisposition::is_slow_path_eligible`, the single source of
-  truth). #7480: `NoRoute` is additionally ADJUDICATED against the
-  computable zone pair in its own `poll_descriptor` arm before the trailing
-  chokepoint — a denied frame is downgraded to `PolicyDenied` and refused
-  there. Its egress is unresolved by construction (`egress_ifindex: 0`), so
-  the to-zone is the #3110 unzoned sentinel and the verdict is the DEFAULT
-  action: a zone-pair or `junos-global` permit does NOT rescue it. It stays
-  slow-path eligible because #7409 bounds the kernel/helper FIB divergence
-  without closing it, so a PERMITTED NoRoute frame must still be delegated.
+  truth). #7480 / #16021 / #19239: `NoRoute` is additionally ADJUDICATED
+  against the computable zone pair in its own `poll_descriptor` arm before the
+  trailing chokepoint — a denied frame is downgraded to `PolicyDenied` and
+  refused there. For a base NoRoute (`egress_ifindex: 0`, `to_id == 0`) with a
+  zoned ingress, `evaluate_policy_result_l3_aware_unresolved_egress_at` walks
+  transit exact-pair DENY/REJECT (deny-only), transit `from-zone any to-zone
+  <z>` DENY/REJECT (deny-only) merged in config order with `to-zone any`,
+  both-any, and `junos-global` (`Any` to-zone plus transit to-zone-scoped
+  DENY/REJECT, matching the known ingress), falling back to the default action
+  only when unmatched: egress-scoped PERMITs (exact-pair, `from-zone any
+  to-zone <z>`, or to-zone-scoped `junos-global`) do NOT rescue it, whereas an
+  eligible egress-unconstrained PERMIT (or default-permit when unmatched) still
+  delegates. It stays slow-path eligible because #7409 bounds the kernel/helper
+  FIB divergence without closing it, so a PERMITTED NoRoute frame must still be
+  delegated.
   **#9522 owns the cap crossing in the fail-closed direction.** The #8355
   learned-route cap still declines the ENTIRE import above ~65,000 kernel
   routes, so every dynamically learned destination resolves `NoRoute` for a

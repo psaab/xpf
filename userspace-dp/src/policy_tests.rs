@@ -11741,3 +11741,195 @@ fn policy_rule_clone_shares_hit_counter_17118() {
     assert_eq!(rule.hit_counter.test_packet_count(), 1);
     assert_eq!(rule.hit_counter.test_byte_count(), 64);
 }
+
+// #19239: NoRoute (unresolved-egress) evaluation must adjudicate transit
+// `from-zone any to-zone <z>` DENY/REJECT and to-zone-scoped `junos-global`
+// DENY/REJECT while excluding functional-zone-only rules, honoring hit-count
+// policy, preserving logging flags, and failing closed when an inactive
+// scheduled deny's lease expires.
+#[test]
+fn unresolved_egress_scoped_denies_functional_and_scheduler_19239() {
+    let mut zones = test_zone_name_to_id();
+    let mgmt_id = 99u32;
+    zones.insert("mgmt".to_string(), mgmt_id);
+    let functional: FxHashSet<u32> = [mgmt_id].into_iter().collect();
+    let src: IpAddr = "10.0.61.100".parse().expect("src");
+    let dst: IpAddr = "172.16.80.200".parse().expect("dst");
+
+    // 1. Functional-zone-only denies in exact-pair, from-any, and global
+    //    must NOT drop a transit NoRoute flow from LAN.
+    let functional_rules = vec![
+        PolicyRuleSnapshot {
+            name: "deny-lan-mgmt".to_string(),
+            from_zone: "lan".to_string(),
+            to_zone: "mgmt".to_string(),
+            source_addresses: vec!["any".to_string()],
+            destination_addresses: vec!["any".to_string()],
+            applications: vec!["any".to_string()],
+            action: "deny".to_string(),
+            ..Default::default()
+        },
+        PolicyRuleSnapshot {
+            name: "deny-any-mgmt".to_string(),
+            from_zone: "any".to_string(),
+            to_zone: "mgmt".to_string(),
+            source_addresses: vec!["any".to_string()],
+            destination_addresses: vec!["any".to_string()],
+            applications: vec!["any".to_string()],
+            action: "deny".to_string(),
+            ..Default::default()
+        },
+        PolicyRuleSnapshot {
+            name: "deny-global-mgmt".to_string(),
+            from_zone: "junos-global".to_string(),
+            to_zone: "junos-global".to_string(),
+            match_to_zone: "mgmt".to_string(),
+            source_addresses: vec!["any".to_string()],
+            destination_addresses: vec!["any".to_string()],
+            applications: vec!["any".to_string()],
+            action: "deny".to_string(),
+            ..Default::default()
+        },
+    ];
+    let state = parse_policy_state_with_functional(
+        "permit",
+        &functional_rules,
+        &zones,
+        &functional,
+    );
+    let res = evaluate_policy_result_l3_aware_unresolved_egress_at(
+        &state,
+        TEST_LAN_ZONE_ID,
+        0,
+        src,
+        dst,
+        PROTO_TCP,
+        40000,
+        443,
+        None,
+        64,
+        true,
+        1_000,
+    );
+    assert_eq!(
+        res.action,
+        PolicyAction::Permit,
+        "functional-zone-only denies must not fire on transit NoRoute"
+    );
+
+    // 2. Logging flags + PolicyHitCount::Never vs Count on to-scoped global
+    //    REJECT and from-any/to-zone DENY.
+    let mut from_any_deny = PolicyRuleSnapshot {
+        name: "deny-any-wan-log".to_string(),
+        policy_id: 7001,
+        from_zone: "any".to_string(),
+        to_zone: "wan".to_string(),
+        source_addresses: vec!["any".to_string()],
+        destination_addresses: vec!["172.16.80.200/32".to_string()],
+        applications: vec!["any".to_string()],
+        action: "deny".to_string(),
+        log_session_init: true,
+        ..Default::default()
+    };
+    from_any_deny.log_session_close = true;
+    let state = parse_policy_state("permit", &[from_any_deny], &zones);
+    let uncounted = evaluate_policy_query(
+        &state,
+        &PolicyQuery {
+            from_id: TEST_LAN_ZONE_ID,
+            to_id: 0,
+            src_ip: src,
+            dst_ip: dst,
+            protocol: PROTO_TCP,
+            src_port: 40000,
+            dst_port: 443,
+            packet_icmp: None,
+            packet_len: 128,
+            l4_present: true,
+            hit_count: PolicyHitCount::Never,
+            egress_resolved: false,
+            now_ns: 1_000,
+        },
+    );
+    assert_eq!(uncounted.action, PolicyAction::Deny);
+    assert_eq!(uncounted.policy_id, 7001);
+    assert!(uncounted.log_session_init);
+    assert!(uncounted.log_session_close);
+    assert_eq!(state.rules[0].hit_counter.test_packet_count(), 0);
+
+    let counted = evaluate_policy_result_l3_aware_unresolved_egress_at(
+        &state,
+        TEST_LAN_ZONE_ID,
+        0,
+        src,
+        dst,
+        PROTO_TCP,
+        40000,
+        443,
+        None,
+        128,
+        true,
+        1_000,
+    );
+    assert_eq!(counted.action, PolicyAction::Deny);
+    assert_eq!(state.rules[0].hit_counter.test_packet_count(), 1);
+    assert_eq!(state.rules[0].hit_counter.test_byte_count(), 128);
+
+    // 3. Inactive scheduled to-scoped global DENY stays inactive while lease
+    //    is fresh, then fails closed when the scheduler heartbeat lease expires.
+    let sched_global_deny = PolicyRuleSnapshot {
+        name: "sched-global-wan-deny".to_string(),
+        policy_id: 7002,
+        from_zone: "junos-global".to_string(),
+        to_zone: "junos-global".to_string(),
+        match_to_zone: "wan".to_string(),
+        source_addresses: vec!["any".to_string()],
+        destination_addresses: vec!["any".to_string()],
+        applications: vec!["any".to_string()],
+        action: "deny".to_string(),
+        scheduler_name: "after-hours".to_string(),
+        inactive: true,
+        ..Default::default()
+    };
+    let sched_state = parse_policy_state("permit", &[sched_global_deny], &zones);
+    sched_state.scheduler_lease.apply(1, 1_000);
+    let fresh = evaluate_policy_result_l3_aware_unresolved_egress_at(
+        &sched_state,
+        TEST_LAN_ZONE_ID,
+        0,
+        src,
+        dst,
+        PROTO_TCP,
+        40000,
+        443,
+        None,
+        64,
+        true,
+        5_000,
+    );
+    assert_eq!(
+        fresh.action,
+        PolicyAction::Permit,
+        "fresh inactive scheduled scoped global deny must not fire"
+    );
+    let expired = evaluate_policy_result_l3_aware_unresolved_egress_at(
+        &sched_state,
+        TEST_LAN_ZONE_ID,
+        0,
+        src,
+        dst,
+        PROTO_TCP,
+        40000,
+        443,
+        None,
+        64,
+        true,
+        1_000 + SCHEDULER_HEARTBEAT_LEASE_NS + 1,
+    );
+    assert_eq!(
+        expired.action,
+        PolicyAction::Deny,
+        "expired inactive scheduled scoped global deny must fail closed on NoRoute"
+    );
+    assert_eq!(expired.policy_id, 7002);
+}

@@ -123,10 +123,14 @@ pub(super) fn zone_pair_for_flow_with_override(
 /// NoRoute may still carry a logical egress identity — for example, a tunnel
 /// whose outer destination has no route. Use that identity to select the policy
 /// gate: a nonzero logical egress evaluates its configured zone (and denies
-/// zone 0), while `egress_ifindex == 0` adjudicates the known ingress's
-/// exact-pair DENY/REJECT rules deny-only plus the egress-unconstrained
-/// tiers (`to-zone any`, both-any, unscoped-to `junos-global`; #16021)
-/// and falls back to the default policy only when none of them matches.
+/// zone 0), while `egress_ifindex == 0` adjudicates in normal Junos tier
+/// precedence: transit exact-pair DENY/REJECT from the known ingress
+/// (deny-only), transit `from-zone any to-zone <z>` DENY/REJECT (deny-only)
+/// merged in config order with `from-zone <from> to-zone any`, both-any, and
+/// `junos-global` (`Any` to-zone plus transit to-zone-scoped DENY/REJECT,
+/// `global_from_zone` matching the known ingress; #16021, #19239). Egress-
+/// scoped PERMITs and host/functional-only scopes stay ineligible; only an
+/// unmatched NoRoute flow falls back to the default policy.
 ///
 pub(in crate::afxdp) fn noroute_policy_denial(
     policy: &crate::policy::PolicyState,
@@ -240,13 +244,16 @@ pub(in crate::afxdp) fn noroute_policy_denial_at(
 ///     ForwardCandidate gate and the #4024 MissingNeighbor arm.
 ///
 /// A base NoRoute resolution has `egress_ifindex: 0`, so it has no egress
-/// identity: it adjudicates the known ingress's exact-pair DENY/REJECT
-/// rules deny-only plus the egress-unconstrained tiers (#16021) and
-/// preserves the default-policy decision only when none matches. Tunnel
-/// resolution may remap an outer NoRoute onto a nonzero logical egress; that
-/// case evaluates the logical zone, and resolved zone 0 is denied rather
-/// than defaulted. #3110 still makes zone 0 ineligible for exact-pair
-/// permits, the `from-zone any` tier and egress-scoped `junos-global` rules.
+/// identity: it adjudicates transit exact-pair DENY/REJECT from the known
+/// ingress (deny-only), transit `from-zone any to-zone <z>` DENY/REJECT
+/// (deny-only) merged in config order with `to-zone any`, both-any, and
+/// `junos-global` (`Any` to-zone plus transit to-zone-scoped DENY/REJECT;
+/// #16021, #19239) and preserves the default-policy decision only when none
+/// matches. Tunnel resolution may remap an outer NoRoute onto a nonzero
+/// logical egress; that case evaluates the logical zone, and resolved zone 0
+/// is denied rather than defaulted. #3110 still makes zone 0 ineligible for
+/// all egress-scoped PERMITs (exact-pair, `from-zone any to-zone <z>`, and
+/// to-zone-scoped `junos-global`).
 pub(in crate::afxdp) fn noroute_policy_denial_gated(
     forwarding: &ForwardingState,
     from_zone_id: u32,

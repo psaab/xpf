@@ -424,6 +424,33 @@ impl GlobalZoneScope {
             GlobalZoneScope::Zones(zs) => zs.as_slice() == [JUNOS_HOST_ZONE_ID],
         }
     }
+
+    /// #19239: whether this TO-zone scope covers at least one transit zone
+    /// (non-zero, below `ZONE_ID_RESERVED_MIN`, and not a host-only functional
+    /// zone). Used on the NoRoute (`unresolved_egress`) global-tier walk so
+    /// transit to-zone-scoped DENY/REJECT rules adjudicate fail-closed while
+    /// `junos-host` and functional-zone-only scopes stay excluded from transit.
+    #[inline]
+    pub(crate) fn matches_any_transit_zone(&self, functional_zone_ids: &FxHashSet<u32>) -> bool {
+        match self {
+            GlobalZoneScope::Any => true,
+            GlobalZoneScope::Zones(zs) => zs
+                .iter()
+                .any(|&id| is_transit_zone_id(id, functional_zone_ids)),
+        }
+    }
+}
+
+/// #19239: whether `id` is a concrete transit security zone (non-zero, below
+/// `ZONE_ID_RESERVED_MIN` — excluding `junos-host`/`junos-global` — and not a
+/// host-only functional zone). Shared across `concrete_zone_ids` and the
+/// NoRoute deny-only indexes (`exact_pair_deny_by_from`, `from_any_deny_indices`,
+/// and to-zone-scoped `junos-global` denies).
+#[inline]
+fn is_transit_zone_id(id: u32, functional_zone_ids: &FxHashSet<u32>) -> bool {
+    id != 0
+        && id < ZONE_ID_RESERVED_MIN
+        && (functional_zone_ids.is_empty() || !functional_zone_ids.contains(&id))
 }
 
 /// #3148: resolve a global policy's `match from-zone`/`to-zone` name into a
@@ -1830,6 +1857,14 @@ pub(crate) struct PolicyState {
     /// in the single-wildcard precedence tier (after the exact zone pair,
     /// before both-any and global).
     from_any_index: FxHashMap<u32, Vec<usize>>,
+    /// #19239: transit DENY/REJECT indices from `from-zone any to-zone <z>`
+    /// in ascending config order, used by the NoRoute (`unresolved_egress`)
+    /// single-wildcard tier merge with `to_any_index[from_id]`. Permits stay
+    /// excluded (an egress-scoped permit must not rescue a NoRoute flow or
+    /// shadow a lower-precedence deny). `junos-host` and functional zones are
+    /// excluded because they are never transit egress zones. Built once per
+    /// snapshot; the resolved-egress path never consults it.
+    from_any_deny_indices: Vec<usize>,
     /// #3090: wildcard `to-zone any` index — key = the concrete from-zone id,
     /// value = indices (config order) of rules whose to-zone is `any` and whose
     /// from-zone is that concrete zone. Matches a flow OUT of that from-zone
@@ -1948,6 +1983,7 @@ impl Default for PolicyState {
             zone_pair_index: FxHashMap::default(),
             exact_pair_deny_by_from: FxHashMap::default(),
             from_any_index: FxHashMap::default(),
+            from_any_deny_indices: Vec::new(),
             to_any_index: FxHashMap::default(),
             both_any_indices: Vec::new(),
             global_indices: Vec::new(),
@@ -2744,7 +2780,7 @@ pub(crate) fn parse_policy_state_with_counters_and_functional(
     let mut concrete_zone_ids: Vec<u32> = zone_name_to_id
         .values()
         .copied()
-        .filter(|&id| id != 0 && id < ZONE_ID_RESERVED_MIN && !functional_zone_ids.contains(&id))
+        .filter(|&id| is_transit_zone_id(id, functional_zone_ids))
         .collect();
     concrete_zone_ids.sort_unstable();
     concrete_zone_ids.dedup();
@@ -2755,6 +2791,7 @@ pub(crate) fn parse_policy_state_with_counters_and_functional(
         zone_pair_index: FxHashMap::default(),
         exact_pair_deny_by_from: FxHashMap::default(),
         from_any_index: FxHashMap::default(),
+        from_any_deny_indices: Vec::new(),
         to_any_index: FxHashMap::default(),
         both_any_indices: Vec::new(),
         global_indices: Vec::new(),
@@ -3254,6 +3291,18 @@ pub(crate) fn parse_policy_state_with_counters_and_functional(
                 (true, false) => match resolve_policy_zone_id(zone_name_to_id, &snap.to_zone) {
                     Some(to_id) => {
                         state.from_any_index.entry(to_id).or_default().push(idx);
+                        // #19239: also index transit DENY/REJECT `from-zone
+                        // any to-zone <z>` rules in config order for the
+                        // NoRoute single-wildcard tier merge. Permits,
+                        // `junos-host`, and functional zones stay excluded.
+                        if is_transit_zone_id(to_id, functional_zone_ids)
+                            && matches!(
+                                state.rules[idx].action,
+                                PolicyAction::Deny | PolicyAction::Reject
+                            )
+                        {
+                            state.from_any_deny_indices.push(idx);
+                        }
                     }
                     // #3402: an unresolvable to-zone fails the whole snapshot
                     // closed (was a stderr-only "rule kept, but not indexed"
@@ -3285,11 +3334,11 @@ pub(crate) fn parse_policy_state_with_counters_and_functional(
                         (Some(from_id), Some(to_id)) => {
                             let key = zone_pair_key(from_id, to_id);
                             state.zone_pair_index.entry(key).or_default().push(idx);
-                            // #16021 fold: also index transit DENY/REJECT
-                            // pairs by from-zone for the NoRoute deny-only
-                            // adjudication. Host-scoped pairs are self
-                            // traffic, never NoRoute transit.
-                            if to_id != JUNOS_HOST_ZONE_ID
+                            // #16021 fold / #19239: also index transit
+                            // DENY/REJECT pairs by from-zone for the NoRoute
+                            // deny-only adjudication. Host-scoped (`junos-host`)
+                            // and functional zones are never NoRoute transit.
+                            if is_transit_zone_id(to_id, functional_zone_ids)
                                 && matches!(
                                     state.rules[idx].action,
                                     PolicyAction::Deny | PolicyAction::Reject
@@ -3861,13 +3910,23 @@ pub(crate) fn evaluate_policy_result_l3_aware_at(
 
 /// Evaluate a flow whose route lookup found no egress interface.
 ///
-/// #16021: a NoRoute flow still adjudicates the known ingress's
-/// exact-pair DENY/REJECT rules deny-only plus the egress-unconstrained
-/// tiers (`to-zone any`, both-any, and `junos-global` with an `Any`
-/// to-zone scope whose from-zone scope matches) on its ingress + L3/L4
-/// identity; only an unmatched NoRoute flow reaches the default-policy
-/// decision, so default-permit can delegate the packet to the kernel. A
-/// resolved egress in zone 0 is denied by
+/// #16021 / #19239: a NoRoute flow still adjudicates, in normal Junos tier
+/// precedence on its known ingress + L3/L4 identity:
+///   * Tier 0 (deny-only): exact-pair DENY/REJECT rules `from-zone <from>
+///     to-zone <z>` for transit zones `<z>`,
+///   * Tier 1: transit `from-zone any to-zone <z>` DENY/REJECT rules (deny-only)
+///     merged in config order with egress-unconstrained `from-zone <from>
+///     to-zone any` rules (PERMIT/DENY/REJECT),
+///   * Tier 2: `from-zone any to-zone any` rules (PERMIT/DENY/REJECT),
+///   * Tier 3 (`junos-global`, `global_from_zone` matching `<from>`):
+///     egress-unconstrained (`Any`) rules (PERMIT/DENY/REJECT) and transit
+///     to-zone-scoped DENY/REJECT rules in global config order.
+///
+/// Egress-scoped PERMITs (exact-pair, `from-zone any to-zone <z>`, and
+/// to-zone-scoped `junos-global`), host-only (`junos-host`), and
+/// functional-zone-only rules stay ineligible. Only an unmatched NoRoute flow
+/// reaches the default-policy decision, so default-permit can delegate the
+/// packet to the kernel. A resolved egress in zone 0 is denied by
 /// `evaluate_policy_result_l3_aware` instead.
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(crate) fn evaluate_policy_result_l3_aware_unresolved_egress(
@@ -4122,37 +4181,35 @@ fn evaluate_policy_result_counted(
     // The gates after the tier walk reject an unzoned ingress or a resolved
     // unzoned egress.
     //
-    // #16021 (ZP-07): a NoRoute flow (`egress_resolved == false`, hence
-    // `to_id == 0`) has no egress zone, but it is NOT policy-free. It is
-    // adjudicated on the ingress + L3/L4 identity the packet does carry:
-    //   * deny-only, most specific first: every exact-pair DENY/REJECT
-    //     `from-zone <from> to-zone <z>` for the known ingress (deny-only
-    //     because the fold acceptance is asymmetric — a deny written for
-    //     the destination that would egress `<z>` covers exactly the
-    //     kernel-routable destination being delegated, while an
-    //     exact-pair PERMIT names an egress the flow does not have and
-    //     must not rescue it; cf. #7480),
-    //   * `from-zone <from> to-zone any` (to_any, keyed by from_id),
-    //   * `from-zone any to-zone any` (both_any),
-    //   * `junos-global` rules whose to-zone scope is `Any` and whose
-    //     from-zone scope matches `from_id`.
-    // The remaining egress-constrained shapes stay ineligible: exact-pair
-    // permits, `from-zone any to-zone <z>` (keyed by the unknown egress),
-    // and global rules with a concrete to-zone scope. The tiers keep
-    // their normal relative precedence (exact before single-wildcard
-    // before both-any before global); within the exact tier only DENY/
-    // REJECT matches decide the flow — a matched PERMIT there is skipped
-    // (not counted: it did not adjudicate this flow's egress) and the
-    // walk continues, so a later egress-unconstrained rule or the default
-    // still decides, exactly as if the permit were absent. Previously the
-    // whole walk was skipped for `to_id == 0`, so under `default-policy
-    // permit-all` a NoRoute packet was delegated to the kernel FIB and an
-    // explicit `trust->untrust deny` was bypassed during a flap /
-    // FIB-not-loaded / capped-import window. With no match the default
-    // still decides. A resolved unzoned egress (`egress_resolved &&
-    // to_id == 0`) still denies below, and a zone-0 ingress still denies
-    // below (the eligible lookups are keyed by / scoped to `from_id`, so
-    // they cannot fire for `from_id == 0`).
+    // #16021 (ZP-07) / #19239: a NoRoute flow (`egress_resolved == false`,
+    // hence `to_id == 0`) has no egress zone, but it is NOT policy-free. It is
+    // adjudicated in normal Junos tier precedence on the ingress + L3/L4
+    // identity the packet does carry:
+    //   * Tier 0 (deny-only, most specific first): every transit exact-pair
+    //     DENY/REJECT `from-zone <from> to-zone <z>` for the known ingress
+    //     (deny-only because the fold acceptance is asymmetric — a deny
+    //     written for the destination that would egress `<z>` covers the
+    //     kernel-routable destination being delegated, while an exact-pair
+    //     PERMIT names an egress the flow does not have and must not rescue
+    //     it; cf. #7480),
+    //   * Tier 1 (single-wildcard, merged in config order): transit
+    //     `from-zone any to-zone <z>` DENY/REJECT rules (`from_any_deny_indices`,
+    //     deny-only) merged with `from-zone <from> to-zone any` (`to_any_index`,
+    //     keyed by `from_id`, PERMIT/DENY/REJECT). Preserving config-order
+    //     merge ensures an earlier scoped deny blocks a lower-precedence
+    //     `to-zone any` permit, while a higher-precedence `to-zone any` permit
+    //     is never shadowed by a lower-precedence scoped deny,
+    //   * Tier 2: `from-zone any to-zone any` (`both_any_indices`),
+    //   * Tier 3 (`junos-global`, in global config order, with
+    //     `global_from_zone` still matching `from_id`): rules whose
+    //     `global_to_zone` is `Any` (PERMIT/DENY/REJECT) AND transit
+    //     to-zone-scoped DENY/REJECT rules.
+    // Egress-scoped PERMITs (exact-pair, `from-zone any to-zone <z>`, and
+    // to-zone-scoped `junos-global`) stay ineligible (uncounted, never
+    // rescuing or shadowing), and `junos-host`/functional-zone-only scopes
+    // stay excluded from transit. With no match the default still decides. A
+    // resolved unzoned egress (`egress_resolved && to_id == 0`) and a zone-0
+    // ingress still deny unattributed below.
     //
     // #4569: fragment-association fail-closed. On the FLOWLESS path
     // (l4_present == false) a non-first fragment's post-IP bytes are payload,
@@ -4257,12 +4314,15 @@ fn evaluate_policy_result_counted(
         // such rules exist), so a config with no wildcard policy pays only two
         // empty-slice probes per cold-path evaluation — no N×N materialization.
         //
-        // #16021: on a NoRoute flow the `from-zone any` half is keyed by the
-        // unknown egress (to_id == 0) and stays ineligible; only the
-        // `to-zone any` half (keyed by the known ingress) is walked. The
-        // merge below collapses to that single ascending list.
+        // #19239 (residual of #16021): on a NoRoute flow, transit
+        // `from-zone any to-zone <z>` DENY/REJECT rules (`from_any_deny_indices`,
+        // ascending config order) merge with `to_any_index[from_id]` in global
+        // config order. Egress-scoped `from-zone any` PERMITs are absent from
+        // `from_any_deny_indices`, so they never rescue or shadow, while a
+        // higher-precedence `to-zone any` PERMIT still beats a later scoped
+        // deny and an earlier scoped deny blocks a lower-precedence permit.
         let from_any: &[usize] = if unresolved_egress {
-            &[]
+            state.from_any_deny_indices.as_slice()
         } else {
             state
                 .from_any_index
@@ -4314,13 +4374,24 @@ fn evaluate_policy_result_counted(
             // SnapshotIntegrityError::UnresolvableZoneReference), so a live
             // scope is only ever Any or a resolved Zone(id).
             //
-            // #16021: on a NoRoute flow a concrete to-zone scope names an
-            // egress the flow does not have, so only `Any`-scoped globals
-            // are eligible here; the exact-pair deny-only tier above has
-            // already adjudicated scoped denies for the known ingress.
-            // The from-zone scope still applies as usual.
+            // #19239 (residual of #16021): on a NoRoute flow, `global_indices`
+            // are NEVER indexed in `exact_pair_deny_by_from`. Unconstrained
+            // (`Any`) to-zone globals remain eligible for both PERMIT and
+            // DENY/REJECT, while concrete to-zone-scoped globals are eligible
+            // deny-only when they cover at least one transit zone (excluding
+            // `junos-host` and functional-zone-only rules). To-zone-scoped
+            // global PERMITs stay ineligible, global config order is preserved,
+            // and `global_from_zone` still gates on the known ingress.
             let to_ok = if unresolved_egress {
-                matches!(rule.global_to_zone, GlobalZoneScope::Any)
+                match &rule.global_to_zone {
+                    GlobalZoneScope::Any => true,
+                    GlobalZoneScope::Zones(_) => {
+                        matches!(rule.action, PolicyAction::Deny | PolicyAction::Reject)
+                            && rule
+                                .global_to_zone
+                                .matches_any_transit_zone(&state.functional_zone_ids)
+                    }
+                }
             } else {
                 rule.global_to_zone.matches(to_id)
             };

@@ -1103,3 +1103,158 @@ fn noroute_denied_downgrades_and_never_reinjects_17292() {
         "positive control: permitted NoRoute must credit slow_path_packets"
     );
 }
+
+/// #19239 end-to-end descriptor + SlowPathReinjector proof:
+/// under `default-policy deny-all`, an explicit `from-zone any to-zone wan`
+/// DENY ahead of `from-zone lan to-zone any permit` — and a to-zone-scoped
+/// `junos-global match to-zone wan` DENY ahead of an unscoped `junos-global`
+/// PERMIT — must downgrade a base `NoRoute` descriptor to `PolicyDenied` and
+/// enqueue ZERO frames to `SlowPathReinjector` (never delegate to kernel FIB).
+/// Reversing rule order (higher-precedence egress-unconstrained PERMIT first)
+/// must still delegate 1 frame, proving the denies are not over-promoted.
+///
+/// FAIL-ON-REVERT: skipping `from-zone any to-zone <z>` denies or to-zone-scoped
+/// global denies on `unresolved_egress` lets the lower-precedence permit win,
+/// so `dbg.policy_deny == 0`, `batch.policy_denied_packets == 0`, and 1 frame
+/// is reinjected to the kernel FIB -> RED.
+#[test]
+fn noroute_scoped_denies_downgrade_and_never_reinject_19239() {
+    let run_with_policies = |policies: Vec<crate::PolicyRuleSnapshot>| {
+        let mut snapshot = nat_snapshot();
+        snapshot.routes.clear();
+        snapshot.source_nat_rules.clear();
+        snapshot.destination_nat_rules.clear();
+        snapshot.static_nat_rules.clear();
+        snapshot.default_policy = "deny".to_string();
+        snapshot.policies = policies;
+        let forwarding = build_forwarding_state(&snapshot);
+        let ha_state = crate::afxdp::tests_support::txn_ha_state();
+
+        let unrouted_dst = std::net::Ipv4Addr::new(198, 51, 100, 42);
+        let frame = crate::afxdp::tests_support::build_txn_tcp_syn_frame_v4(
+            std::net::Ipv4Addr::new(10, 0, 61, 102),
+            unrouted_dst,
+            40000,
+            443,
+            crate::afxdp::TCP_FLAG_SYN,
+            crate::afxdp::tests_support::TEST_LAN_MAC,
+        );
+        let meta = crate::afxdp::tests_support::txn_meta_v4(
+            24,
+            crate::afxdp::TCP_FLAG_SYN,
+            frame.len() as u16,
+        );
+        let mut binding = crate::afxdp::worker::BindingWorker::new_for_mirror_test(0, 0, 24, 0);
+        binding.interface = std::sync::Arc::<str>::from("reth1.0");
+        let mut sessions = crate::session::SessionTable::new();
+        let reinjector = Arc::new(crate::slowpath::SlowPathReinjector::new_without_worker(
+            1500,
+        ));
+        reinjector.enable_test_packet_capture();
+
+        let (batch, dbg) = crate::afxdp::tests_support::txn_run_descriptor_with_reinjector(
+            &mut binding,
+            &mut sessions,
+            &forwarding,
+            &ha_state,
+            &frame,
+            meta,
+            &reinjector,
+        );
+        (batch, dbg, reinjector)
+    };
+
+    let deny_any_wan = crate::PolicyRuleSnapshot {
+        name: "deny-any-wan-badnet".to_string(),
+        policy_id: 9101,
+        from_zone: "any".to_string(),
+        to_zone: "wan".to_string(),
+        source_addresses: vec!["any".to_string()],
+        destination_addresses: vec!["198.51.100.0/24".to_string()],
+        applications: vec!["any".to_string()],
+        action: "deny".to_string(),
+        ..Default::default()
+    };
+    let permit_lan_any = crate::PolicyRuleSnapshot {
+        name: "permit-lan-any".to_string(),
+        policy_id: 9102,
+        from_zone: "lan".to_string(),
+        to_zone: "any".to_string(),
+        source_addresses: vec!["any".to_string()],
+        destination_addresses: vec!["any".to_string()],
+        applications: vec!["any".to_string()],
+        action: "permit".to_string(),
+        ..Default::default()
+    };
+    let deny_global_wan = crate::PolicyRuleSnapshot {
+        name: "deny-global-wan-badnet".to_string(),
+        policy_id: 9103,
+        from_zone: "junos-global".to_string(),
+        to_zone: "junos-global".to_string(),
+        match_to_zone: "wan".to_string(),
+        source_addresses: vec!["any".to_string()],
+        destination_addresses: vec!["198.51.100.0/24".to_string()],
+        applications: vec!["any".to_string()],
+        action: "deny".to_string(),
+        ..Default::default()
+    };
+    let permit_global_any = crate::PolicyRuleSnapshot {
+        name: "permit-global-any".to_string(),
+        policy_id: 9104,
+        from_zone: "junos-global".to_string(),
+        to_zone: "junos-global".to_string(),
+        source_addresses: vec!["any".to_string()],
+        destination_addresses: vec!["any".to_string()],
+        applications: vec!["any".to_string()],
+        action: "permit".to_string(),
+        ..Default::default()
+    };
+
+    // Case 1: `from-zone any to-zone wan deny` before `from-zone lan to-zone any permit`.
+    let (batch, dbg, reinjector) =
+        run_with_policies(vec![deny_any_wan.clone(), permit_lan_any.clone()]);
+    assert_eq!(dbg.no_route, 1);
+    assert_eq!(
+        dbg.policy_deny, 1,
+        "from-zone any to-zone wan deny ahead of to-any permit must deny NoRoute"
+    );
+    assert_eq!(batch.policy_denied_packets, 1);
+    assert_eq!(batch.route_miss_packets, 0);
+    assert!(
+        reinjector.test_enqueued_packets().is_empty(),
+        "denied NoRoute must never delegate to kernel FIB"
+    );
+
+    // Case 2: `junos-global match to-zone wan deny` before `junos-global permit any`.
+    let (batch, dbg, reinjector) =
+        run_with_policies(vec![deny_global_wan.clone(), permit_global_any.clone()]);
+    assert_eq!(dbg.no_route, 1);
+    assert_eq!(
+        dbg.policy_deny, 1,
+        "to-zone-scoped global deny ahead of unscoped global permit must deny NoRoute"
+    );
+    assert_eq!(batch.policy_denied_packets, 1);
+    assert_eq!(batch.route_miss_packets, 0);
+    assert!(
+        reinjector.test_enqueued_packets().is_empty(),
+        "global-denied NoRoute must never delegate to kernel FIB"
+    );
+
+    // Case 3 (positive control): higher-precedence `from-zone lan to-zone any permit`
+    // ahead of `from-zone any to-zone wan deny` still delegates.
+    let (batch, dbg, reinjector) = run_with_policies(vec![permit_lan_any, deny_any_wan]);
+    assert_eq!(dbg.no_route, 1);
+    assert_eq!(dbg.policy_deny, 0);
+    assert_eq!(batch.policy_denied_packets, 0);
+    assert_eq!(batch.route_miss_packets, 1);
+    assert_eq!(reinjector.test_enqueued_packets().len(), 1);
+
+    // Case 4 (positive control): higher-precedence unscoped `junos-global permit`
+    // ahead of `junos-global match to-zone wan deny` still delegates.
+    let (batch, dbg, reinjector) = run_with_policies(vec![permit_global_any, deny_global_wan]);
+    assert_eq!(dbg.no_route, 1);
+    assert_eq!(dbg.policy_deny, 0);
+    assert_eq!(batch.policy_denied_packets, 0);
+    assert_eq!(batch.route_miss_packets, 1);
+    assert_eq!(reinjector.test_enqueued_packets().len(), 1);
+}

@@ -11,13 +11,22 @@
 //! `noroute_policy_denial` with `egress_ifindex == 0`, the base NoRoute
 //! shape the arm adjudicates.
 //!
-//! Eligible on NoRoute: exact-pair DENY/REJECT from the known ingress
-//! (deny-only — an exact-pair permit names an egress the flow does not
-//! have and must not rescue it), `from-zone <from> to-zone any`,
-//! `from-zone any to-zone any`, and `junos-global` with an `Any` to-zone
-//! scope (from-zone scope still applies). Ineligible: exact-pair permits,
-//! `from-zone any to-zone <z>`, and `junos-global` with a concrete
-//! to-zone scope.
+//! Eligible on NoRoute (#16021, #19239):
+//!   * Tier 0 (deny-only): exact-pair DENY/REJECT from the known ingress
+//!     (`from-zone <from> to-zone <z>` for transit zones `<z>`).
+//!   * Tier 1: `from-zone any to-zone <z>` DENY/REJECT (transit zones `<z>`,
+//!     deny-only) merged in config order with `from-zone <from> to-zone any`
+//!     (PERMIT/DENY/REJECT).
+//!   * Tier 2: `from-zone any to-zone any` (PERMIT/DENY/REJECT).
+//!   * Tier 3 (`junos-global`, `global_from_zone` still matching `<from>`):
+//!     egress-unconstrained (`Any`) PERMIT/DENY/REJECT and to-zone-scoped
+//!     (`Zones(...)` covering at least one transit zone) DENY/REJECT, in
+//!     global config order.
+//!
+//! Ineligible on NoRoute: all egress-scoped PERMITs (exact-pair, `from-zone
+//! any to-zone <z>`, and to-zone-scoped `junos-global`), host-only
+//! (`to-zone junos-host`) and functional-zone-only denies, and rules scoped
+//! to a different ingress zone.
 
 use super::noroute_policy_denial;
 use crate::policy::{PolicyAction, PolicyState, parse_policy_state};
@@ -248,33 +257,31 @@ fn noroute_exact_pair_permit_stays_delegated_16021() {
 }
 
 /// The remaining egress-constrained shapes stay ineligible without an
-/// egress zone: a `from-zone any` or scoped-global deny must not drop
-/// (its ingress/egress is not this flow's), and an exact-pair permit must
-/// not rescue a default-deny box.
+/// egress zone: egress-scoped PERMITs (exact-pair, `from-zone any to-zone
+/// <z>`, and to-zone-scoped `junos-global`) must never rescue a default-deny
+/// box or shadow a lower-tier deny, and a from-scoped global for a different
+/// ingress must not match (#16021, #19239).
 #[test]
 fn noroute_egress_constrained_rules_stay_ineligible_16021() {
-    // `from-zone any to-zone wan deny` does not fire: its ingress is `any`,
-    // not the known ingress's exact pair.
+    // `from-zone any to-zone wan permit` must not rescue under default-deny.
     let state = parse_policy_state(
-        "permit",
-        &[rule("deny-any-wan", "any", "wan", "deny")],
+        "deny",
+        &[rule("permit-any-wan", "any", "wan", "permit")],
         &zones(),
     );
-    assert!(
-        verdict(&state).is_none(),
-        "a from-any/to-zone<wan> deny is not an exact pair of the known ingress"
-    );
+    let v = verdict(&state).expect("a from-any/to-zone<wan> permit must not rescue NoRoute");
+    assert_eq!(v.action, PolicyAction::Deny);
+    assert_eq!(state.rules[0].hit_counter.test_packet_count(), 0);
 
-    // `junos-global` with a concrete to-zone scope does not fire.
+    // `junos-global` with a concrete to-zone scope PERMIT must not rescue.
     let state = parse_policy_state(
-        "permit",
-        &[global_rule("deny-global-wan", "", "wan", "deny")],
+        "deny",
+        &[global_rule("permit-global-wan", "", "wan", "permit")],
         &zones(),
     );
-    assert!(
-        verdict(&state).is_none(),
-        "a to-scoped global deny is egress-constrained and stays ineligible"
-    );
+    let v = verdict(&state).expect("a to-scoped global permit must not rescue NoRoute");
+    assert_eq!(v.action, PolicyAction::Deny);
+    assert_eq!(state.rules[0].hit_counter.test_packet_count(), 0);
 
     // A from-scoped global for a DIFFERENT ingress does not fire.
     let state = parse_policy_state(
@@ -285,6 +292,17 @@ fn noroute_egress_constrained_rules_stay_ineligible_16021() {
     assert!(
         verdict(&state).is_none(),
         "a global scoped to another from-zone must not match this ingress"
+    );
+
+    // A from+to scoped global for a DIFFERENT ingress does not fire either.
+    let state = parse_policy_state(
+        "permit",
+        &[global_rule("deny-global-wan-to-lan", "wan", "lan", "deny")],
+        &zones(),
+    );
+    assert!(
+        verdict(&state).is_none(),
+        "a from+to global scoped to another from-zone must not match this ingress"
     );
 
     // An eligible PERMIT decides the flow under default-deny (delegation).
@@ -406,5 +424,327 @@ fn noroute_eligible_deny_still_requires_l3_l4_match_16021() {
     assert!(
         flowless.is_some(),
         "a flowless packet must fail closed against the port-bearing eligible deny"
+    );
+}
+
+/// #19239 DECISIVE CELL (Part 1 — `from-zone any to-zone <z>` DENY/REJECT):
+/// a `from-zone any to-zone <z>` DENY or REJECT must adjudicate on NoRoute
+/// ahead of lower-precedence egress-unconstrained PERMITs (even under
+/// `default-policy deny-all`) and ahead of `default-policy permit-all`.
+///
+/// FAIL-ON-REVERT: forcing `from_any` to `&[]` on `unresolved_egress` skips
+/// every `from-zone any to-zone wan` deny below, hitting the lower-precedence
+/// permit or default-permit (`None`, kernel FIB delegation) -> RED.
+#[test]
+fn noroute_from_any_to_zone_deny_beats_lower_permit_19239() {
+    // 1. Blocklist ahead of `from-zone lan to-zone any permit` under default-deny.
+    let mut deny_badnet = rule("deny-any-wan-badnet", "any", "wan", "deny");
+    deny_badnet.destination_addresses = vec!["172.16.80.0/24".to_string()];
+    let state = parse_policy_state(
+        "deny",
+        &[deny_badnet.clone(), rule("permit-lan-any", "lan", "any", "permit")],
+        &zones(),
+    );
+    let v = verdict(&state).expect("earlier from-any/to-wan deny must beat later to-any permit");
+    assert_eq!(v.action, PolicyAction::Deny);
+    assert_eq!(v.policy_id, state.rules[0].policy_id);
+    assert_eq!(state.rules[0].hit_counter.test_packet_count(), 1);
+    assert_eq!(state.rules[1].hit_counter.test_packet_count(), 0);
+
+    // Destination outside BADNET misses the deny and delegates via to-any permit.
+    let other_dst: IpAddr = "198.51.100.77".parse().expect("other dst");
+    assert!(
+        noroute_policy_denial(
+            &state,
+            LAN,
+            UNZONED,
+            0,
+            src(),
+            other_dst,
+            6,
+            Some((40000, 443)),
+            None,
+            64,
+        )
+        .is_none(),
+        "non-matching destination must bypass the scoped deny and hit the to-any permit"
+    );
+    assert_eq!(state.rules[1].hit_counter.test_packet_count(), 1);
+
+    // 2. Tier 1 `from-zone any to-zone wan deny` beats Tier 2 `both-any permit`
+    //    regardless of config order (both-any placed first in snapshot).
+    let state = parse_policy_state(
+        "deny",
+        &[
+            rule("permit-any-any", "any", "any", "permit"),
+            deny_badnet.clone(),
+        ],
+        &zones(),
+    );
+    let v = verdict(&state).expect("Tier 1 from-any/to-wan deny must beat Tier 2 both-any permit");
+    assert_eq!(v.action, PolicyAction::Deny);
+    assert_eq!(v.policy_id, state.rules[1].policy_id);
+
+    // 3. Tier 1 `from-zone any to-zone wan reject` beats Tier 3 `junos-global permit`
+    //    and preserves PolicyAction::Reject.
+    let mut reject_badnet = rule("reject-any-wan-badnet", "any", "wan", "reject");
+    reject_badnet.destination_addresses = vec!["172.16.80.0/24".to_string()];
+    let state = parse_policy_state(
+        "deny",
+        &[
+            rule("permit-global", "junos-global", "junos-global", "permit"),
+            reject_badnet,
+        ],
+        &zones(),
+    );
+    let v = verdict(&state).expect("Tier 1 from-any/to-wan reject must beat global permit");
+    assert_eq!(v.action, PolicyAction::Reject);
+    assert_eq!(v.policy_id, state.rules[1].policy_id);
+
+    // 4. Alone under `default-policy permit-all`.
+    let state = parse_policy_state("permit", &[deny_badnet], &zones());
+    let v = verdict(&state).expect("from-any/to-wan deny must beat default permit-all");
+    assert_eq!(v.action, PolicyAction::Deny);
+    assert_eq!(v.policy_id, state.rules[0].policy_id);
+
+    // 5. Flowless packet fails closed against a port-bearing `from-zone any to-zone wan deny`
+    //    placed ahead of a lower-precedence `from-zone lan to-zone any permit`.
+    let mut port_deny = rule("deny-any-wan-https", "any", "wan", "deny");
+    port_deny.application_terms = vec![PolicyApplicationSnapshot {
+        name: "tcp-443".to_string(),
+        protocol: "tcp".to_string(),
+        source_port: String::new(),
+        destination_port: "443".to_string(),
+        icmp_type: None,
+        icmp_code: None,
+        inactivity_timeout: None,
+    }];
+    let state = parse_policy_state(
+        "deny",
+        &[port_deny, rule("permit-lan-any", "lan", "any", "permit")],
+        &zones(),
+    );
+    let flowless = noroute_policy_denial(&state, LAN, UNZONED, 0, src(), dst(), 6, None, None, 64)
+        .expect("flowless packet must fail closed against port-bearing from-any/to-wan deny");
+    assert_eq!(flowless.action, PolicyAction::Deny);
+    assert_eq!(flowless.policy_id, state.rules[0].policy_id);
+}
+
+/// #19239 DECISIVE CELL (Part 2 — to-zone-scoped `junos-global` DENY/REJECT):
+/// a `junos-global` DENY/REJECT with a concrete to-zone scope (unscoped from,
+/// matching concrete from, or plural to-zone list) must adjudicate on NoRoute
+/// ahead of a later unscoped `junos-global` PERMIT (under `default-policy
+/// deny-all`) and ahead of `default-policy permit-all`.
+///
+/// FAIL-ON-REVERT: requiring `matches!(rule.global_to_zone, GlobalZoneScope::Any)`
+/// on `unresolved_egress` skips every scoped global deny below, falling through
+/// to the later global permit or default-permit (`None`, kernel FIB delegation)
+/// -> RED.
+#[test]
+fn noroute_scoped_global_deny_beats_lower_permit_19239() {
+    // 1. `global match to-zone wan dst BADNET deny` before `global permit any`
+    //    under default-deny.
+    let mut deny_global_wan = global_rule("deny-global-wan-badnet", "", "wan", "deny");
+    deny_global_wan.destination_addresses = vec!["172.16.80.0/24".to_string()];
+    let state = parse_policy_state(
+        "deny",
+        &[
+            deny_global_wan.clone(),
+            rule("permit-global-any", "junos-global", "junos-global", "permit"),
+        ],
+        &zones(),
+    );
+    let v = verdict(&state).expect("earlier to-scoped global deny must beat later global permit");
+    assert_eq!(v.action, PolicyAction::Deny);
+    assert_eq!(v.policy_id, state.rules[0].policy_id);
+    assert_eq!(state.rules[0].hit_counter.test_packet_count(), 1);
+    assert_eq!(state.rules[1].hit_counter.test_packet_count(), 0);
+
+    // 2. `global match from-zone lan to-zone wan reject` before `global permit any`.
+    let reject_global_pair = global_rule("reject-global-lan-wan", "lan", "wan", "reject");
+    let state = parse_policy_state(
+        "deny",
+        &[
+            reject_global_pair,
+            rule("permit-global-any", "junos-global", "junos-global", "permit"),
+        ],
+        &zones(),
+    );
+    let v = verdict(&state)
+        .expect("earlier from+to scoped global reject must beat later global permit");
+    assert_eq!(v.action, PolicyAction::Reject);
+    assert_eq!(v.policy_id, state.rules[0].policy_id);
+    assert_eq!(state.rules[0].hit_counter.test_packet_count(), 1);
+
+    // 3. Plural `match_to_zones` scope (`["wan", "dmz"]`) under default-permit.
+    let mut z = zones();
+    z.insert("dmz".to_string(), 13);
+    let mut plural_deny = global_rule("deny-global-plural", "", "", "deny");
+    plural_deny.match_to_zones = vec!["wan".to_string(), "dmz".to_string()];
+    let state = parse_policy_state("permit", &[plural_deny], &z);
+    let v = verdict(&state).expect("plural to-scoped global deny must beat default permit-all");
+    assert_eq!(v.action, PolicyAction::Deny);
+    assert_eq!(v.policy_id, state.rules[0].policy_id);
+
+    // 4. Alone under `default-policy permit-all`.
+    let state = parse_policy_state("permit", &[deny_global_wan], &zones());
+    let v = verdict(&state).expect("to-scoped global deny must beat default permit-all");
+    assert_eq!(v.action, PolicyAction::Deny);
+
+    // 5. Flowless packet fails closed against a port-bearing to-scoped global deny
+    //    placed ahead of an unscoped global permit.
+    let mut port_global_deny = global_rule("deny-global-wan-https", "", "wan", "deny");
+    port_global_deny.application_terms = vec![PolicyApplicationSnapshot {
+        name: "tcp-443".to_string(),
+        protocol: "tcp".to_string(),
+        source_port: String::new(),
+        destination_port: "443".to_string(),
+        icmp_type: None,
+        icmp_code: None,
+        inactivity_timeout: None,
+    }];
+    let state = parse_policy_state(
+        "deny",
+        &[
+            port_global_deny,
+            rule("permit-global-any", "junos-global", "junos-global", "permit"),
+        ],
+        &zones(),
+    );
+    let flowless = noroute_policy_denial(&state, LAN, UNZONED, 0, src(), dst(), 6, None, None, 64)
+        .expect("flowless packet must fail closed against port-bearing to-scoped global deny");
+    assert_eq!(flowless.action, PolicyAction::Deny);
+    assert_eq!(flowless.policy_id, state.rules[0].policy_id);
+}
+
+/// #19239 PRECEDENCE GUARD: a higher-precedence egress-unconstrained PERMIT
+/// MUST NOT be shadowed by a lower-precedence scoped DENY (within Tier 1 by
+/// config order, across Tier 1/2 vs Tier 3, or within Tier 3 by config order).
+#[test]
+fn noroute_higher_precedence_unconstrained_permit_not_shadowed_19239() {
+    // 1. Within Tier 1: earlier `from-zone lan to-zone any permit` beats later
+    //    `from-zone any to-zone wan deny`.
+    let state = parse_policy_state(
+        "deny",
+        &[
+            rule("permit-lan-any", "lan", "any", "permit"),
+            rule("deny-any-wan", "any", "wan", "deny"),
+        ],
+        &zones(),
+    );
+    assert!(
+        verdict(&state).is_none(),
+        "earlier to-any permit must beat later from-any/to-wan deny in Tier 1 config order"
+    );
+    assert_eq!(state.rules[0].hit_counter.test_packet_count(), 1);
+    assert_eq!(state.rules[1].hit_counter.test_packet_count(), 0);
+
+    // 2. Tier 1 `to-any permit` beats Tier 3 to-scoped `junos-global deny`
+    //    even if the global rule appears earlier in snapshot order.
+    let state = parse_policy_state(
+        "deny",
+        &[
+            global_rule("deny-global-wan", "lan", "wan", "deny"),
+            rule("permit-lan-any", "lan", "any", "permit"),
+        ],
+        &zones(),
+    );
+    assert!(
+        verdict(&state).is_none(),
+        "Tier 1 to-any permit must beat Tier 3 scoped global deny"
+    );
+
+    // 3. Tier 2 `both-any permit` beats Tier 3 to-scoped `junos-global deny`.
+    let state = parse_policy_state(
+        "deny",
+        &[
+            global_rule("deny-global-wan", "", "wan", "deny"),
+            rule("permit-any-any", "any", "any", "permit"),
+        ],
+        &zones(),
+    );
+    assert!(
+        verdict(&state).is_none(),
+        "Tier 2 both-any permit must beat Tier 3 scoped global deny"
+    );
+
+    // 4. Within Tier 3: earlier unscoped `junos-global permit` beats later
+    //    to-scoped `junos-global deny`.
+    let state = parse_policy_state(
+        "deny",
+        &[
+            rule("permit-global-any", "junos-global", "junos-global", "permit"),
+            global_rule("deny-global-wan", "lan", "wan", "deny"),
+        ],
+        &zones(),
+    );
+    assert!(
+        verdict(&state).is_none(),
+        "earlier unscoped global permit must beat later to-scoped global deny"
+    );
+    assert_eq!(state.rules[0].hit_counter.test_packet_count(), 1);
+    assert_eq!(state.rules[1].hit_counter.test_packet_count(), 0);
+}
+
+/// #19239 EXCLUSION GUARD:
+///   * Egress-scoped PERMITs (`from-zone any to-zone <z> permit` and to-scoped
+///     `junos-global permit`) neither rescue a NoRoute flow nor shadow a later
+///     DENY, and are never counted.
+///   * Host-inbound (`to-zone junos-host`) DENY rules in `from-zone any` or
+///     `junos-global` are self-traffic only and MUST NOT drop transit NoRoute.
+#[test]
+fn noroute_scoped_permit_and_host_deny_stay_ineligible_19239() {
+    // `from-zone any to-zone wan permit` before `from-zone any to-zone any deny`:
+    // permit is skipped uncounted; both-any deny fires.
+    let state = parse_policy_state(
+        "permit",
+        &[
+            rule("permit-any-wan", "any", "wan", "permit"),
+            rule("deny-any-any", "any", "any", "deny"),
+        ],
+        &zones(),
+    );
+    let v = verdict(&state).expect("from-any/to-wan permit must not shadow later both-any deny");
+    assert_eq!(v.action, PolicyAction::Deny);
+    assert_eq!(v.policy_id, state.rules[1].policy_id);
+    assert_eq!(state.rules[0].hit_counter.test_packet_count(), 0);
+    assert_eq!(state.rules[1].hit_counter.test_packet_count(), 1);
+
+    // To-scoped `junos-global permit` before unscoped `junos-global deny`:
+    // scoped permit is skipped uncounted; later global deny fires.
+    let state = parse_policy_state(
+        "permit",
+        &[
+            global_rule("permit-global-wan", "", "wan", "permit"),
+            rule("deny-global-any", "junos-global", "junos-global", "deny"),
+        ],
+        &zones(),
+    );
+    let v = verdict(&state).expect("to-scoped global permit must not shadow later global deny");
+    assert_eq!(v.action, PolicyAction::Deny);
+    assert_eq!(v.policy_id, state.rules[1].policy_id);
+    assert_eq!(state.rules[0].hit_counter.test_packet_count(), 0);
+    assert_eq!(state.rules[1].hit_counter.test_packet_count(), 1);
+
+    // Host-inbound `from-zone any to-zone junos-host deny` must not drop transit NoRoute.
+    let state = parse_policy_state(
+        "permit",
+        &[rule("deny-any-host", "any", "junos-host", "deny")],
+        &zones(),
+    );
+    assert!(
+        verdict(&state).is_none(),
+        "from-zone any to-zone junos-host deny is self-traffic only and must not drop transit NoRoute"
+    );
+
+    // Host-inbound `junos-global match to-zone junos-host deny` must not drop transit NoRoute.
+    let state = parse_policy_state(
+        "permit",
+        &[global_rule("deny-global-host", "", "junos-host", "deny")],
+        &zones(),
+    );
+    assert!(
+        verdict(&state).is_none(),
+        "junos-global match to-zone junos-host deny is self-traffic only and must not drop transit NoRoute"
     );
 }
