@@ -118,6 +118,9 @@ func (c *xpfCollector) emitNeighborWarmCounters(ch chan<- prometheus.Metric, sta
 	c.emitConstMetric(ch, c.neighborNetlinkRedumpUpsertsTotal,
 		prometheus.CounterValue,
 		float64(status.NeighborNetlinkRedumpUpsertsTotal))
+	c.emitConstMetric(ch, c.neighborProbeBudgetDropsTotal,
+		prometheus.CounterValue,
+		float64(status.NeighborProbeBudgetDropsTotal))
 	c.emitConstMetric(ch, c.neighborPendingKeys,
 		prometheus.GaugeValue,
 		float64(status.NeighborPendingKeys))

@@ -262,6 +262,9 @@ pub(super) fn poll_binding(
                 recent_exceptions,
                 dbg,
             );
+            binding
+                .neigh_probe_budget
+                .flush_drops_to(neighbor_resolver.map(Arc::as_ref));
             counters.flush(&binding.live);
             update_binding_idle_debug_state(binding, now_ns);
             return did_work;
@@ -541,6 +544,9 @@ pub(super) fn poll_binding(
         recent_exceptions,
         dbg,
     );
+    binding
+        .neigh_probe_budget
+        .flush_drops_to(neighbor_resolver.map(Arc::as_ref));
     counters.flush(&binding.live);
     update_binding_debug_state(binding);
     did_work

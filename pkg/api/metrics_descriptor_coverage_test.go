@@ -396,6 +396,7 @@ func populatedCoverageStatus() dpuserspace.ProcessStatus {
 		NeighborNetlinkEnobufsTotal:             1,
 		NeighborNetlinkRedumpsTotal:             1,
 		NeighborNetlinkRedumpUpsertsTotal:       6,
+		NeighborProbeBudgetDropsTotal:           5,
 		NeighborPendingKeys:                     2,
 		NegNeighKeys:                            1,
 	}
@@ -714,6 +715,7 @@ func TestCollectorDescriptorCoverage(t *testing.T) {
 		"xpf_userspace_neighbor_netlink_enobufs_total",
 		"xpf_userspace_neighbor_netlink_redumps_total",
 		"xpf_userspace_neighbor_netlink_redump_upserts_total",
+		"xpf_userspace_neighbor_probe_budget_drops_total",
 		"xpf_userspace_neighbor_pending_keys",
 		"xpf_userspace_neg_neigh_keys",
 		// #10516 XFRM-SA snapshot-gate counters

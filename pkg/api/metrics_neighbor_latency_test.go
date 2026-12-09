@@ -135,6 +135,8 @@ func TestEmitNeighborPhase3CountersAndGauges(t *testing.T) {
 			"xpf_userspace_neighbor_netlink_redumps_total"),
 		neighborNetlinkRedumpUpsertsTotal: newDesc(
 			"xpf_userspace_neighbor_netlink_redump_upserts_total"),
+		neighborProbeBudgetDropsTotal: newDesc(
+			"xpf_userspace_neighbor_probe_budget_drops_total"),
 		neighborPendingKeys: newDesc("xpf_userspace_neighbor_pending_keys"),
 		negNeighKeys:        newDesc("xpf_userspace_neg_neigh_keys"),
 		neighborPendingDwellSeconds: newDesc(
@@ -150,6 +152,7 @@ func TestEmitNeighborPhase3CountersAndGauges(t *testing.T) {
 		NeighborNetlinkEnobufsTotal:             4,
 		NeighborNetlinkRedumpsTotal:             2,
 		NeighborNetlinkRedumpUpsertsTotal:       13,
+		NeighborProbeBudgetDropsTotal:           17,
 		NeighborPendingKeys:                     3,
 		NegNeighKeys:                            1,
 	}
@@ -166,6 +169,7 @@ func TestEmitNeighborPhase3CountersAndGauges(t *testing.T) {
 	assertCounterClose(t, got, c.neighborNetlinkEnobufsTotal, nil, 4)
 	assertCounterClose(t, got, c.neighborNetlinkRedumpsTotal, nil, 2)
 	assertCounterClose(t, got, c.neighborNetlinkRedumpUpsertsTotal, nil, 13)
+	assertCounterClose(t, got, c.neighborProbeBudgetDropsTotal, nil, 17)
 	assertGaugeClose(t, got, c.neighborPendingKeys, nil, 3)
 	assertGaugeClose(t, got, c.negNeighKeys, nil, 1)
 }

@@ -1226,13 +1226,35 @@ pub(super) fn handle_refused_probe(
     held_mac: [u8; 6],
     now_ns: u64,
 ) {
+    let reprobe_kernel_if_gc =
+        dynamic_neighbors.is_kernel_gc_evicted_for_held(&key, held_mac)
+            && !dynamic_neighbors.is_kernel_diverged_for_held(&key, held_mac);
+    let solicit = |ifindex: i32, target: IpAddr, mac: [u8; 6]| -> bool {
+        let ok = send_held_mac_solicitation(ifindex, target, mac);
+        // #19232: when kernel GC evicted a live non-diverged entry, also nudge
+        // the kernel to recreate NUD_REACHABLE so kernel and dataplane re-sync
+        // immediately. The probe token remains MAC-bound to `Some(held_mac)`
+        // (never wildcard), so an attacker cannot hijack the re-probe.
+        if reprobe_kernel_if_gc {
+            let mut name_buf = [0 as libc::c_char; libc::IFNAMSIZ];
+            let name_ptr =
+                unsafe { libc::if_indextoname(ifindex as u32, name_buf.as_mut_ptr()) };
+            if !name_ptr.is_null()
+                && let Ok(name) =
+                    unsafe { std::ffi::CStr::from_ptr(name_buf.as_ptr()) }.to_str()
+            {
+                let _ = trigger_kernel_arp_probe(name, ifindex, target);
+            }
+        }
+        ok
+    };
     let _ = handle_refused_probe_with_solicit(
         dynamic_neighbors,
         key,
         held_mac,
         now_ns,
         false,
-        &send_held_mac_solicitation,
+        &solicit,
     );
 }
 
@@ -2341,6 +2363,25 @@ pub(super) fn parse_neighbor_msg_with_verify_at(
                 }
                 return NeighborMsgEffect::None;
             }
+            // #19232: Linux kernel GC (`neigh_forced_gc` / `neigh_periodic_work`)
+            // evicts idle usable entries (`STALE`/`REACHABLE`/`DELAY`/`PROBE`/
+            // `PERMANENT`) carrying the held MAC because AF_XDP transit bypasses
+            // kernel TX timestamps. Retain under bounded active held-MAC
+            // verification instead of blindly mirroring GC eviction as an
+            // authoritative removal; explicit deletes (`NUD_FAILED`/`NUD_NONE`)
+            // and probe failures still remove immediately.
+            let gc_evicted_usable = matches!(
+                classify_nud_bits(state),
+                NudClass::Confirmed | NudClass::Unconfirmed
+            ) && matches!((held, mac), (Some(held_mac), Some(msg_mac)) if msg_mac == held_mac);
+            if gc_evicted_usable && let Some(held_mac) = held {
+                dynamic_neighbors.note_kernel_gc_eviction(key, held_mac);
+                verify(dynamic_neighbors.as_ref(), key, held_mac, now_ns);
+                if dynamic_neighbors.get(&key).is_none() {
+                    return NeighborMsgEffect::Removed;
+                }
+                return NeighborMsgEffect::None;
+            }
             clear_refused_probe_verification(dynamic_neighbors.as_ref(), &key);
             removal(remove_dynamic_neighbor(dynamic_neighbors, ifindex, ip))
         }
@@ -2845,6 +2886,10 @@ fn neigh_monitor_steady_state(
                 super::sharded_neighbor::RX_LEARNED_NEIGHBOR_MAX_AGE_NS,
                 &manager_keys,
             );
+            drop(manager_keys);
+            // #19232: expire GC-evicted entries that outlived the bounded grace
+            // window without kernel re-confirmation or an active verification.
+            dynamic_neighbors.age_expired_gc_evicted_neighbors(now);
             last_rx_age_sweep_ns = now;
         }
         if dynamic_neighbors.has_refused_probe_verifications() {
@@ -6782,6 +6827,7 @@ mod held_mac_verification_19231_tests {
             hop: ip,
             iface_name: "ge-0-0-0".to_string(),
             epoch: 1,
+            priority: false,
         };
 
         for action in [

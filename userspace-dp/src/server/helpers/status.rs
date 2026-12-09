@@ -519,6 +519,7 @@ fn project_status_inner(state: &mut ServerState, consume_cos_sojourn_window: boo
     state.status.neighbor_netlink_enobufs_total = r.netlink_enobufs;
     state.status.neighbor_netlink_redumps_total = r.netlink_redumps;
     state.status.neighbor_netlink_redump_upserts_total = r.netlink_redump_upserts;
+    state.status.neighbor_probe_budget_drops_total = r.probe_budget_drops;
     // #10516: XFRM-SA snapshot gate counters. Read the shared monitor
     // atomics once per status refresh; Stage 11 never traverses this path.
     let sa = state.afxdp.ipsec_sa_counters();

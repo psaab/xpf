@@ -200,6 +200,14 @@ pub(crate) const REFUSED_PROBE_VERIFY_MAX_KEYS: usize = 4096;
 /// immediately dropping a held MAC without a fresh verification window.
 pub(crate) const REFUSED_PROBE_VERIFY_MAX_AGE_NS: u64 = 60_000_000_000;
 
+/// #19232: bounded grace window during which a usable-state (`NUD_STALE` /
+/// `REACHABLE` / `DELAY` / `PROBE` / `PERMANENT`) kernel GC eviction matching
+/// the held MAC is retained across Go `NeighborReplace: true` pushes after
+/// active held-MAC verification proved liveness. Covers at least one full
+/// daemon `forceProbeNeighbors` cycle while ensuring a subsequently-dead host
+/// cannot stay pinned forever if the kernel table never re-learns it.
+pub(crate) const KERNEL_GC_EVICTION_GRACE_NS: u64 = 30_000_000_000;
+
 /// Dynamic-neighbor metadata kept private to the sharded map. RX source
 /// learns and XSK ARP/NDP learns carry an age lease; kernel and
 /// control-plane updates clear it.
@@ -220,6 +228,12 @@ pub(crate) struct NeighborRecord {
     /// kernel confirms `entry.mac` or `entry.mac` is legitimately replaced
     /// or removed.
     kernel_diverged: bool,
+    /// #19232: true iff Linux kernel GC evicted a usable-state matching-MAC
+    /// entry (`RTM_DELNEIGH` with `lladdr == Some(entry.mac)` and usable NUD
+    /// state). Fits in the 1-byte tail padding next to `kernel_diverged` so
+    /// `size_of::<NeighborRecord>()` remains 32 bytes (#19230). Cleared on any
+    /// usable `RTM_NEWNEIGH` matching `entry.mac` or on replacement/removal.
+    kernel_gc_evicted: bool,
 }
 
 impl NeighborRecord {
@@ -229,6 +243,7 @@ impl NeighborRecord {
             last_rx_learned_ns: None,
             last_seen_ns: 0,
             kernel_diverged: false,
+            kernel_gc_evicted: false,
         }
     }
 
@@ -238,6 +253,7 @@ impl NeighborRecord {
             last_rx_learned_ns: Some(now_ns),
             last_seen_ns: now_ns,
             kernel_diverged: false,
+            kernel_gc_evicted: false,
         }
     }
 }
@@ -780,6 +796,7 @@ impl ShardedNeighborMap {
                 last_rx_learned_ns: None,
                 last_seen_ns,
                 kernel_diverged: false,
+                kernel_gc_evicted: false,
             },
         );
         if changed_mac {
@@ -1187,6 +1204,119 @@ impl ShardedNeighborMap {
             .is_some_and(|r| r.entry.mac == held_mac && r.kernel_diverged)
     }
 
+    /// #19232: mark a held neighbor record as evicted by Linux kernel GC while
+    /// still in a usable NUD state (matching `held_mac`). Protects the live
+    /// binding across Go's debounced `NeighborReplace: true` while active
+    /// held-MAC verification runs and kernel re-probing restores the entry.
+    /// Does NOT fabricate `last_seen_ns`: active verification protects the
+    /// entry while probing, and only genuine wire replies advance `last_seen_ns`.
+    pub(crate) fn note_kernel_gc_eviction(&self, key: (i32, IpAddr), held_mac: [u8; 6]) {
+        let mut shard = self.lock_shard(shard_idx(&key));
+        if let Some(record) = shard.get_mut(&key)
+            && record.entry.mac == held_mac
+        {
+            record.kernel_gc_evicted = true;
+        }
+    }
+
+    /// #19232: true iff the held record for `key` currently carries `held_mac`
+    /// with an active kernel GC-eviction mark.
+    pub(crate) fn is_kernel_gc_evicted_for_held(
+        &self,
+        key: &(i32, IpAddr),
+        held_mac: [u8; 6],
+    ) -> bool {
+        self.lock_shard(shard_idx(key))
+            .get(key)
+            .is_some_and(|r| r.entry.mac == held_mac && r.kernel_gc_evicted)
+    }
+
+    /// #19232: true iff `key` holds `held_mac` under active kernel GC-eviction
+    /// protection — either active held-MAC verification is still running (will
+    /// drop at 5 s if silent), or liveness was confirmed within
+    /// `KERNEL_GC_EVICTION_GRACE_NS`.
+    pub(crate) fn is_gc_eviction_protected_for_held(
+        &self,
+        key: &(i32, IpAddr),
+        held_mac: [u8; 6],
+        now_ns: u64,
+    ) -> bool {
+        let record = {
+            let shard = self.lock_shard(shard_idx(key));
+            shard.get(key).copied()
+        };
+        let Some(r) = record else {
+            return false;
+        };
+        if r.entry.mac != held_mac || !r.kernel_gc_evicted {
+            return false;
+        }
+        if self.has_active_verification_for_held(key, held_mac) {
+            return true;
+        }
+        r.last_seen_ns != 0 && now_ns.saturating_sub(r.last_seen_ns) < KERNEL_GC_EVICTION_GRACE_NS
+    }
+
+    /// #19232: expire `kernel_gc_evicted` entries that have outlived
+    /// `KERNEL_GC_EVICTION_GRACE_NS` without kernel re-confirmation and without
+    /// an active held-MAC verification in flight. Prevents a host that replied
+    /// once during verification and then died (or never re-entered the kernel
+    /// table) from staying cached indefinitely in `dynamic_neighbors`.
+    ///
+    /// Lock ordering: snapshots `refused_probe_verifications` FIRST, releases
+    /// it, then acquires shard locks one by one (never nested).
+    pub(crate) fn age_expired_gc_evicted_neighbors(&self, now_ns: u64) -> usize {
+        let active_verifications: FastMap<(i32, IpAddr), [u8; 6]> =
+            if self.active_verifications.load(Ordering::Acquire) != 0 {
+                let map = self
+                    .refused_probe_verifications
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                map.iter().map(|(&k, v)| (k, v.held_mac)).collect()
+            } else {
+                FastMap::default()
+            };
+        let mut removed = 0;
+        for idx in 0..NUM_SHARDS {
+            let mut shard = self.lock_shard(idx);
+            let before = shard.len();
+            shard.retain(|key, record| {
+                if !record.kernel_gc_evicted {
+                    return true;
+                }
+                if active_verifications
+                    .get(key)
+                    .is_some_and(|&mac| mac == record.entry.mac)
+                {
+                    return true;
+                }
+                record.last_seen_ns != 0
+                    && now_ns.saturating_sub(record.last_seen_ns) < KERNEL_GC_EVICTION_GRACE_NS
+            });
+            let shard_removed = before - shard.len();
+            if shard_removed != 0 {
+                self.bump_shard_epoch(idx);
+                removed += shard_removed;
+            }
+        }
+        removed
+    }
+
+    pub(crate) fn has_active_verification_for_held(
+        &self,
+        key: &(i32, IpAddr),
+        held_mac: [u8; 6],
+    ) -> bool {
+        if self.active_verifications.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let map = self
+            .refused_probe_verifications
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(key).is_some_and(|v| v.held_mac == held_mac)
+    }
+
     /// #19231: observe a wire-level ARP Reply or solicited NDP NA matching
     /// `(key, mac)` on the active-verification `AF_PACKET` RX observer.
     /// Advances `last_seen_ns` under the shard lock (preserving
@@ -1552,6 +1682,7 @@ impl ShardedNeighborMap {
         {
             record.last_seen_ns = record.last_seen_ns.max(now_ns);
             record.kernel_diverged = false;
+            record.kernel_gc_evicted = false;
             if confirmed || record.last_rx_learned_ns.is_none() {
                 record.last_rx_learned_ns = None;
             }
@@ -1668,19 +1799,23 @@ impl ShardedNeighborMap {
             // #5147: mark the SHARD of each key that genuinely changed MAC,
             // so the bump below is per-shard, not a single global epoch.
             let mut changed_shards = [false; NUM_SHARDS];
-            let mut preserved_meta: Vec<(u64, bool)> = Vec::with_capacity(insert_entries.len());
+            let mut preserved_meta: Vec<(u64, bool, bool)> = Vec::with_capacity(insert_entries.len());
             for (ifindex, ip, entry) in insert_entries {
-                if let Some((prior, last_seen_ns, diverged)) =
+                if let Some((prior, last_seen_ns, diverged, _gc_evicted)) =
                     bulk.get_with_liveness_and_divergence(&(*ifindex, *ip))
                 {
                     if prior.mac != entry.mac {
                         changed_shards[shard_idx(&(*ifindex, *ip))] = true;
-                        preserved_meta.push((0, false));
+                        preserved_meta.push((0, false, false));
                     } else {
-                        preserved_meta.push((last_seen_ns, diverged));
+                        // A key explicitly present in `insert_entries` is back
+                        // in the Go kernel neighbor snapshot; clear any prior
+                        // `kernel_gc_evicted` mark while preserving `last_seen_ns`
+                        // and `kernel_diverged`.
+                        preserved_meta.push((last_seen_ns, diverged, false));
                     }
                 } else {
-                    preserved_meta.push((0, false));
+                    preserved_meta.push((0, false, false));
                 }
             }
             for key in remove_keys {
@@ -1692,10 +1827,16 @@ impl ShardedNeighborMap {
                     changed_shards[shard_idx(key)] = true;
                 }
             }
-            for ((ifindex, ip, entry), (last_seen_ns, kernel_diverged)) in
+            for ((ifindex, ip, entry), (last_seen_ns, kernel_diverged, kernel_gc_evicted)) in
                 insert_entries.iter().zip(preserved_meta.into_iter())
             {
-                bulk.insert_with_meta((*ifindex, *ip), *entry, last_seen_ns, kernel_diverged);
+                bulk.insert_with_meta(
+                    (*ifindex, *ip),
+                    *entry,
+                    last_seen_ns,
+                    kernel_diverged,
+                    kernel_gc_evicted,
+                );
             }
             // Bump under the same bulk lock as the mutation so a
             // concurrent fast-path hit cannot keep a stale decision.
@@ -2030,17 +2171,19 @@ pub(crate) struct BulkShardGuard<'a> {
 impl<'a> BulkShardGuard<'a> {
     /// Insert `key → val` into the appropriate shard as a non-RX entry.
     pub(crate) fn insert(&mut self, key: (i32, IpAddr), val: NeighborEntry) {
-        self.insert_with_meta(key, val, 0, false);
+        self.insert_with_meta(key, val, 0, false, false);
     }
 
     /// Insert `key → val` into the appropriate shard as a non-RX entry while
-    /// preserving same-MAC `last_seen_ns` and `kernel_diverged` metadata (#19231).
+    /// preserving same-MAC `last_seen_ns`, `kernel_diverged` (#19231), and
+    /// `kernel_gc_evicted` (#19232) metadata.
     pub(crate) fn insert_with_meta(
         &mut self,
         key: (i32, IpAddr),
         val: NeighborEntry,
         last_seen_ns: u64,
         kernel_diverged: bool,
+        kernel_gc_evicted: bool,
     ) {
         let i = shard_idx(&key);
         self.guards[i].insert(
@@ -2050,6 +2193,7 @@ impl<'a> BulkShardGuard<'a> {
                 last_rx_learned_ns: None,
                 last_seen_ns,
                 kernel_diverged,
+                kernel_gc_evicted,
             },
         );
     }
@@ -2059,12 +2203,13 @@ impl<'a> BulkShardGuard<'a> {
     /// a new or changed MAC starts a userspace-only lease.
     fn insert_rx_learned(&mut self, key: (i32, IpAddr), val: NeighborEntry, now_ns: u64) {
         let i = shard_idx(&key);
-        let (last_rx_learned_ns, last_seen_ns, kernel_diverged) =
+        let (last_rx_learned_ns, last_seen_ns, kernel_diverged, kernel_gc_evicted) =
             match self.guards[i].get(&key).copied() {
                 Some(prior) if prior.entry.mac == val.mac => (
                     prior.last_rx_learned_ns.map(|seen| seen.max(now_ns)),
                     prior.last_seen_ns.max(now_ns),
                     prior.kernel_diverged,
+                    prior.kernel_gc_evicted,
                 ),
                 Some(prior) => (
                     Some(
@@ -2074,8 +2219,9 @@ impl<'a> BulkShardGuard<'a> {
                     ),
                     now_ns,
                     false,
+                    false,
                 ),
-                None => (Some(now_ns), now_ns, false),
+                None => (Some(now_ns), now_ns, false, false),
             };
         self.guards[i].insert(
             key,
@@ -2084,6 +2230,7 @@ impl<'a> BulkShardGuard<'a> {
                 last_rx_learned_ns,
                 last_seen_ns,
                 kernel_diverged,
+                kernel_gc_evicted,
             },
         );
     }
@@ -2112,11 +2259,16 @@ impl<'a> BulkShardGuard<'a> {
     pub(crate) fn get_with_liveness_and_divergence(
         &self,
         key: &(i32, IpAddr),
-    ) -> Option<(NeighborEntry, u64, bool)> {
+    ) -> Option<(NeighborEntry, u64, bool, bool)> {
         let i = shard_idx(key);
-        self.guards[i]
-            .get(key)
-            .map(|record| (record.entry, record.last_seen_ns, record.kernel_diverged))
+        self.guards[i].get(key).map(|record| {
+            (
+                record.entry,
+                record.last_seen_ns,
+                record.kernel_diverged,
+                record.kernel_gc_evicted,
+            )
+        })
     }
 
     /// Iterate every shard's underlying map mutably. Used for

@@ -150,21 +150,29 @@ func (d *Daemon) applyStep0TunablesWith(userspaceDP, claimHostTunables bool,
 		// claim-host-tunables — it is a neighbor-resolution timing knob,
 		// strictly beneficial for forwarding, captured + restored on stop.
 		applyNeighRetransTime(fs, prior)
-	} else if len(prior.neighRetrans) > 0 {
-		// #1636 (Codex r1 / AGY r1 #3): userspace-dp was disabled at
-		// runtime (without a daemon stop). Restore the neighbor
-		// retrans_time_ms values we previously lowered and discard the
-		// captures so a later re-enable re-captures cleanly. Without this
-		// the lowered values would persist for the daemon lifetime even
-		// though the dataplane that wanted them is gone.
-		//
-		// #5114: drop only the paths whose restore write SUCCEEDED;
-		// restoreNeighRetransTime returns the failed captures, which we
-		// keep as retry debt so the next reconcile (this same branch
-		// re-fires while userspace-dp stays disabled and captures remain)
-		// retries them. A transient /proc write failure must not strand
-		// the host at the lowered 250ms.
-		prior.neighRetrans = restoreNeighRetransTime(prior, fs)
+		// #19232: raise neighbor table gc_thresh{1,2,3} above Linux's 128/512/1024
+		// defaults (raise-only; never lowers an operator's higher setting).
+		applyNeighGCThresholds(fs, prior)
+	} else {
+		if len(prior.neighRetrans) > 0 {
+			// #1636 (Codex r1 / AGY r1 #3): userspace-dp was disabled at
+			// runtime (without a daemon stop). Restore the neighbor
+			// retrans_time_ms values we previously lowered and discard the
+			// captures so a later re-enable re-captures cleanly. Without this
+			// the lowered values would persist for the daemon lifetime even
+			// though the dataplane that wanted them is gone.
+			//
+			// #5114: drop only the paths whose restore write SUCCEEDED;
+			// restoreNeighRetransTime returns the failed captures, which we
+			// keep as retry debt so the next reconcile (this same branch
+			// re-fires while userspace-dp stays disabled and captures remain)
+			// retries them. A transient /proc write failure must not strand
+			// the host at the lowered 250ms.
+			prior.neighRetrans = restoreNeighRetransTime(prior, fs)
+		}
+		if len(prior.neighGCThresh) > 0 {
+			prior.neighGCThresh = restoreNeighGCThresholds(prior, fs)
+		}
 	}
 
 	// Host-scope restore path: previously claimed, now gated off.
@@ -328,7 +336,9 @@ func restoreStep0Captures(prior *priorHostTunables, active bool,
 	}
 	slog.Info("shutdown: restoring tunables to pre-xpfd values",
 		"host_scope", hasHostScope, "coalesce_ifaces", len(prior.mlx5Adaptive),
-		"neigh_retrans", len(prior.neighRetrans) > 0, "rss_ifaces", len(prior.rssOwned))
+		"neigh_retrans", len(prior.neighRetrans) > 0,
+		"neigh_gc_thresh", len(prior.neighGCThresh) > 0,
+		"rss_ifaces", len(prior.rssOwned))
 	// Host-scope restore is gated on `active`: if the opt-in was
 	// already flipped off during runtime, we already restored those
 	// fields in applyStep0TunablesWith; running the write again would
@@ -344,6 +354,8 @@ func restoreStep0Captures(prior *priorHostTunables, active bool,
 	// apply was never gated on claim-host-tunables) so a co-tenant's
 	// tuned value is put back when xpfd exits.
 	restoreNeighRetransTime(prior, fs)
+	// #19232: restore any neighbor gc_thresh* values xpfd raised.
+	restoreNeighGCThresholds(prior, fs)
 	// #7619: and the RSS indirection table, which this path did not restore.
 	restoreOwnedRSSOnShutdown(prior, execer, rssShutdownRestoreBudget)
 }
@@ -378,6 +390,7 @@ func step0RestoreHasCaptures(prior *priorHostTunables, active bool) bool {
 	return step0HasHostScope(prior, active) ||
 		len(prior.mlx5Adaptive) > 0 ||
 		len(prior.neighRetrans) > 0 ||
+		len(prior.neighGCThresh) > 0 ||
 		len(prior.rssOwned) > 0
 }
 

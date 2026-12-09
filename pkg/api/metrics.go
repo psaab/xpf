@@ -1098,6 +1098,7 @@ type xpfCollector struct {
 	neighborNetlinkEnobufsTotal             *prometheus.Desc
 	neighborNetlinkRedumpsTotal             *prometheus.Desc
 	neighborNetlinkRedumpUpsertsTotal       *prometheus.Desc
+	neighborProbeBudgetDropsTotal           *prometheus.Desc
 	neighborPendingKeys                     *prometheus.Desc
 	negNeighKeys                            *prometheus.Desc
 	// #10516: XFRM-SA snapshot gate counters.

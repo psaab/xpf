@@ -141,6 +141,11 @@ func (c *xpfCollector) initNeighborDescriptors() {
 		"Dynamic-neighbor entries (re)added by an upsert-only re-dump reply — RTM_NEWNEIGH dump replies whose insert changed the map. Nonzero proves a re-dump repopulated keys that lost multicast events had desynced (#1771 §2.5).",
 		nil, nil,
 	)
+	c.neighborProbeBudgetDropsTotal = prometheus.NewDesc(
+		"xpf_userspace_neighbor_probe_budget_drops_total",
+		"Kernel neighbor resolution probes refused by the per-worker / resolver aggregate rate and outstanding-unresolved destination budget (RFC 6583 scan containment; configured route gateways use an isolated priority budget) (#19232).",
+		nil, nil,
+	)
 	c.neighborPendingKeys = prometheus.NewDesc(
 		"xpf_userspace_neighbor_pending_keys",
 		"Distinct unresolved (egress_ifindex, next_hop) keys currently holding a buffered packet in the per-binding pending_neigh maps, summed across bindings (gauge; refreshed at the ~65ms per-binding debug tick) (#1771 §2.6).",

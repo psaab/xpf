@@ -654,7 +654,8 @@ pub(in crate::afxdp) use prerouting_scope::prerouting_ingress_scope as preroutin
 pub(in crate::afxdp) use prerouting_scope::prerouting_ingress_scope_ambiguous as prerouting_ingress_scope_ambiguous_for_poll_stages;
 use reject_reply::{deny_reply_and_emit, enqueue_filter_reject_reply, enqueue_session_miss_rst};
 use resolver_enqueue::{
-    claim_window_attempt, note_kernel_probe, probe_throttled, try_enqueue_resolver,
+    claim_window_attempt, note_kernel_probe, probe_throttled,
+    try_enqueue_resolver_with_priority,
 };
 
 use filter::{
@@ -13102,11 +13103,15 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         // try_send per fast-failed packet. See
                                         // try_enqueue_resolver.
                                         if let Some(resolver) = worker_ctx.neighbor_resolver {
-                                            try_enqueue_resolver(
+                                            let is_priority = worker_ctx
+                                                .forwarding
+                                                .is_priority_neighbor_key(&neg_key);
+                                            try_enqueue_resolver_with_priority(
                                                 resolver,
                                                 &mut binding.resolver_enqueue_throttle,
                                                 &worker_ctx.forwarding.ifindex_to_name,
                                                 neg_key,
+                                                is_priority,
                                                 now_ns,
                                             );
                                         }
@@ -13145,6 +13150,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 // the normal stack, which correctly handles VLAN
                                 // tagging and TX offload. The netlink monitor then
                                 // picks up the resolved entry instantly.
+                                let mut probe_budget_refused_19232 = false;
                                 if !egress_is_lladdrless
                                     && let Some(next_hop) = decision.resolution.next_hop
                                 {
@@ -13218,25 +13224,30 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     // non-tunnel flow tunnel_marked is false so
                                     // this never suppresses (byte-identical).
                                     let tunnel_without_outer = tunnel_marked && !outer_if_distinct;
+                                    let is_priority_hop = worker_ctx
+                                        .forwarding
+                                        .is_priority_neighbor_key(&throttle_key);
+                                    let at_pending_cap = !tunnel_marked
+                                        && owned_packet_frame.is_none()
+                                        && !already_probing
+                                        && binding.pending_neigh.len()
+                                            >= binding.pending_neigh_cap;
                                     if !already_probing
                                         && !is_probe_throttled
                                         && !tunnel_without_outer
                                         && !suppress_neighbor_probe_14661
+                                        && (!at_pending_cap || is_priority_hop)
                                     {
-                                        if let Some(name) = worker_ctx
-                                            .forwarding
-                                            .ifindex_to_name
-                                            .get(&neigh_if)
-                                            .map(String::as_str)
+                                        if try_trigger_budgeted_kernel_probe(
+                                            &mut binding.neigh_probe_budget,
+                                            worker_ctx.forwarding,
+                                            worker_ctx.dynamic_neighbors,
+                                            throttle_key,
+                                            false,
+                                            now_ns,
+                                        ) == ProbeAttemptOutcome::BudgetDenied
                                         {
-                                            // Fast path: ICMP socket triggers kernel ARP
-                                            // in microseconds (no fork/exec).
-                                            if trigger_kernel_arp_probe(name, neigh_if, next_hop) {
-                                                worker_ctx.dynamic_neighbors.record_neighbor_probe(
-                                                    throttle_key,
-                                                    monotonic_nanos(),
-                                                );
-                                            }
+                                            probe_budget_refused_19232 = true;
                                         }
                                     }
                                     // #1912: for a tunnel-marked MissingNeighbor
@@ -13256,13 +13267,15 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     if outer_if_distinct
                                         && !is_probe_throttled
                                         && !suppress_neighbor_probe_14661
+                                        && !probe_budget_refused_19232
                                     {
                                         if let Some(resolver) = worker_ctx.neighbor_resolver {
-                                            try_enqueue_resolver(
+                                            try_enqueue_resolver_with_priority(
                                                 resolver,
                                                 &mut binding.resolver_enqueue_throttle,
                                                 &worker_ctx.forwarding.ifindex_to_name,
                                                 throttle_key,
+                                                is_priority_hop,
                                                 now_ns,
                                             );
                                         } else {
@@ -13276,6 +13289,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     } else if !tunnel_marked
                                         && !already_probing
                                         && !is_probe_throttled
+                                        && !probe_budget_refused_19232
                                     {
                                         // Capacity/NAT64 misses aren't retained
                                         // in pending_neigh. Record the probe
@@ -13333,37 +13347,31 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                 key,
                                                 now_ns,
                                                 || {
-                                                    if let Some(resolver) =
-                                                        worker_ctx.neighbor_resolver
-                                                    {
-                                                        if let Some(name) = worker_ctx
+                                                    let is_priority = worker_ctx
+                                                        .forwarding
+                                                        .is_priority_neighbor_key(&key);
+                                                    let outcome = try_trigger_budgeted_kernel_probe(
+                                                        &mut binding.neigh_probe_budget,
+                                                        worker_ctx.forwarding,
+                                                        worker_ctx.dynamic_neighbors,
+                                                        key,
+                                                        false,
+                                                        now_ns,
+                                                    );
+                                                    if outcome != ProbeAttemptOutcome::BudgetDenied
+                                                        && let Some(resolver) =
+                                                            worker_ctx.neighbor_resolver
+                                                        && let Some(name) = worker_ctx
                                                             .forwarding
                                                             .ifindex_to_name
                                                             .get(&neigh_if)
-                                                        {
-                                                            resolver.enqueue(
-                                                                neigh_if,
-                                                                next_hop,
-                                                                name.clone(),
-                                                            );
-                                                        }
-                                                    }
-                                                    if let Some(name) = worker_ctx
-                                                        .forwarding
-                                                        .ifindex_to_name
-                                                        .get(&neigh_if)
-                                                        .map(String::as_str)
                                                     {
-                                                        if trigger_kernel_arp_probe(
-                                                            name, neigh_if, next_hop,
-                                                        ) {
-                                                            worker_ctx
-                                                                .dynamic_neighbors
-                                                                .record_neighbor_probe(
-                                                                    key,
-                                                                    monotonic_nanos(),
-                                                                );
-                                                        }
+                                                        resolver.enqueue_with_priority(
+                                                            neigh_if,
+                                                            next_hop,
+                                                            name.clone(),
+                                                            is_priority,
+                                                        );
                                                     }
                                                 },
                                             );
@@ -13993,34 +14001,48 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                             .egress_ifindex;
                                                 let tunnel_without_outer =
                                                     tunnel_marked && !outer_distinct;
-                                                if !already && !tunnel_without_outer {
-                                                    if let Some(name) = worker_ctx
-                                                        .forwarding
-                                                        .ifindex_to_name
-                                                        .get(&neigh_if)
-                                                        .map(String::as_str)
+                                                let is_priority_hop = worker_ctx
+                                                    .forwarding
+                                                    .is_priority_neighbor_key(&key);
+                                                let at_pending_cap = !tunnel_marked
+                                                    && owned_packet_frame.is_none()
+                                                    && !already
+                                                    && binding.pending_neigh.len()
+                                                        >= binding.pending_neigh_cap;
+                                                if !already
+                                                    && !tunnel_without_outer
+                                                    && (!at_pending_cap || is_priority_hop)
+                                                {
+                                                    if try_trigger_budgeted_kernel_probe(
+                                                        &mut binding.neigh_probe_budget,
+                                                        worker_ctx.forwarding,
+                                                        worker_ctx.dynamic_neighbors,
+                                                        key,
+                                                        false,
+                                                        now_ns,
+                                                    ) == ProbeAttemptOutcome::BudgetDenied
                                                     {
-                                                        if trigger_kernel_arp_probe(
-                                                            name, neigh_if, next_hop,
-                                                        ) {
-                                                            worker_ctx
-                                                                .dynamic_neighbors
-                                                                .record_neighbor_probe(
-                                                                    key,
-                                                                    monotonic_nanos(),
-                                                                );
-                                                        }
+                                                        probe_budget_refused_19232 = true;
+                                                        // #19232: clear the early-arm
+                                                        // throttle entry so a second
+                                                        // packet to this same scan IP
+                                                        // cannot see is_probe_throttled
+                                                        // and bypass budget refusal.
+                                                        binding
+                                                            .resolver_enqueue_throttle
+                                                            .remove(&key);
                                                     }
                                                 }
-                                                if outer_distinct {
+                                                if outer_distinct && !probe_budget_refused_19232 {
                                                     if let Some(resolver) =
                                                         worker_ctx.neighbor_resolver
                                                     {
-                                                        try_enqueue_resolver(
+                                                        try_enqueue_resolver_with_priority(
                                                             resolver,
                                                             &mut binding.resolver_enqueue_throttle,
                                                             &worker_ctx.forwarding.ifindex_to_name,
                                                             key,
+                                                            is_priority_hop,
                                                             now_ns,
                                                         );
                                                     }
@@ -14203,6 +14225,28 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 {
                                     let pending_key =
                                         (pending_decision.resolution.egress_ifindex, hop);
+                                    let pending_budget_refused = !binding
+                                        .pending_neigh
+                                        .contains_key(&pending_key)
+                                        && binding.pending_neigh.len() < binding.pending_neigh_cap
+                                        && (probe_budget_refused_19232
+                                            || (!worker_ctx
+                                                .forwarding
+                                                .is_priority_neighbor_key(&pending_key)
+                                                && worker_ctx
+                                                    .forwarding
+                                                    .ifindex_to_name
+                                                    .contains_key(&pending_key.0)
+                                                && !binding
+                                                    .neigh_probe_budget
+                                                    .has_outstanding(pending_key, now_ns)));
+                                    if pending_budget_refused {
+                                        // #19232: aggregate neighbor-probe budget
+                                        // refused this new non-priority destination;
+                                        // recycle without parking an unprobed UMEM
+                                        // frame in `pending_neigh`.
+                                        suppress_slow_path_reinject = true;
+                                    } else {
                                     // #1782: split the buffer-admission test so
                                     // the capture can tell WHY a sibling was not
                                     // buffered. The DuplicateDrop branch is the
@@ -14366,6 +14410,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             // with the original source.
                                             suppress_slow_path_reinject = true;
                                         }
+                                    }
                                     }
                                 }
                                 #[cfg(feature = "debug-log")]

@@ -1044,6 +1044,9 @@ mod tests_ipsec_selector_fence_10683;
 #[path = "tests_missing_neighbor_probe_gate_14661.rs"]
 mod tests_missing_neighbor_probe_gate_14661;
 #[cfg(test)]
+#[path = "tests_neighbor_probe_budget_19232.rs"]
+mod tests_neighbor_probe_budget_19232;
+#[cfg(test)]
 #[path = "tests_snat_failure_terminates_19132.rs"]
 mod tests_snat_failure_terminates_19132;
 #[cfg(test)]
@@ -2178,6 +2181,11 @@ use neg_neigh::{neg_neigh_gate, neg_neigh_record};
 // worker.
 mod neighbor_program_limiter;
 use neighbor_program_limiter::KernelNeighborProgramLimiter;
+mod neighbor_probe_budget;
+use neighbor_probe_budget::{
+    NeighborProbeBudget, ProbeAttemptOutcome, populate_priority_neighbor_keys,
+    try_trigger_budgeted_kernel_probe,
+};
 
 // #1769: shared, per-key, rate-limited on-demand neighbor resolver. On a
 // negative-cache fast-fail the worker enqueues the dst here; the resolver

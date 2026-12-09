@@ -431,11 +431,25 @@ func (d *Daemon) forceProbeNeighbors(cfg *config.Config) {
 // Targets are returned in deterministic priority order: tier, criticality, link
 // index, then IP address.
 func (d *Daemon) collectMonitoredNeighbors(cfg *config.Config) []probeTarget {
+	return d.collectMonitoredNeighborsWith(cfg, defaultCriticalGatewayResolveOps())
+}
+
+func (d *Daemon) collectMonitoredNeighborsWith(
+	cfg *config.Config,
+	gwOps criticalGatewayResolveOps,
+) []probeTarget {
+	if gwOps.linkByName == nil {
+		gwOps.linkByName = netlink.LinkByName
+	}
+	listNeigh := d.neighListFn
+	if listNeigh == nil {
+		listNeigh = netlink.NeighList
+	}
 	type key struct {
 		linkIndex int
 		ip        string
 	}
-	seen := make(map[key]bool)
+	seenIdx := make(map[key]int)
 	var targets []probeTarget
 
 	// Helper: NUD state lookup via NeighList per (ifindex, family).
@@ -456,7 +470,7 @@ func (d *Daemon) collectMonitoredNeighbors(cfg *config.Config) []probeTarget {
 		if m, ok := stateCache[k]; ok {
 			return m[ip.String()]
 		}
-		neighs, err := netlink.NeighList(ifindex, family)
+		neighs, err := listNeigh(ifindex, family)
 		m := make(map[string]uint16)
 		if err == nil {
 			for _, n := range neighs {
@@ -474,10 +488,13 @@ func (d *Daemon) collectMonitoredNeighbors(cfg *config.Config) []probeTarget {
 			return
 		}
 		k := key{linkIndex, ip.String()}
-		if seen[k] {
+		if idx, exists := seenIdx[k]; exists {
+			if criticality > targets[idx].criticality {
+				targets[idx].criticality = criticality
+			}
 			return
 		}
-		seen[k] = true
+		seenIdx[k] = len(targets)
 		st := getState(linkIndex, ip)
 		targets = append(targets, probeTarget{
 			ip:          ip,
@@ -538,6 +555,16 @@ func (d *Daemon) collectMonitoredNeighbors(cfg *config.Config) []probeTarget {
 	// that must stay warm. Cold-start "fill missing" is
 	// resolveNeighbors's responsibility.
 
+	// Source 2 (#19232): configured route gateways (static routes, DHCP
+	// gateways, backup router) get criticalityNextHop so they are never
+	// crowded out by normal snapshot entries under cap pressure and still get
+	// re-probed if kernel GC evicted them from the snapshot. Cluster-owned
+	// addresses and standby RETHs are already filtered out by
+	// collectCriticalGatewayTargetsWith.
+	for _, gw := range d.collectCriticalGatewayTargetsWith(cfg, gwOps) {
+		addTarget(gw.neighborIP, gw.linkIndex, criticalityNextHop)
+	}
+
 	// Source 3: fabric peers (probed via fabric overlay link). Copy only
 	// the fabricMu-guarded fields — refreshCh belongs to clusterCommsMu.
 	d.fabricMu.RLock()
@@ -552,7 +579,7 @@ func (d *Daemon) collectMonitoredNeighbors(cfg *config.Config) []probeTarget {
 	d.fabricMu.RUnlock()
 	for _, s := range fabricSlots {
 		if s.peerIP != nil && s.overlay != "" {
-			if link, err := netlink.LinkByName(s.overlay); err == nil {
+			if link, err := gwOps.linkByName(s.overlay); err == nil {
 				addTarget(s.peerIP, link.Attrs().Index, criticalityFabric)
 			}
 		}

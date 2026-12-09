@@ -280,6 +280,10 @@ pub(crate) struct BindingWorker {
     /// thread (the ARP/NDP learn in `stage_link_layer_classify`); no cross-core
     /// sync — neighbor programming is LOCAL, not HA/session-sync state.
     pub(crate) neigh_program_limiter: super::KernelNeighborProgramLimiter,
+    /// #19232: worker-local, lock-free, zero-allocation aggregate neighbor
+    /// probe budget (rate limit + outstanding-unresolved destination cap per
+    /// `(ifindex, family)` with priority isolation for configured gateways).
+    pub(in crate::afxdp) neigh_probe_budget: super::NeighborProbeBudget,
     /// #959 Phase 1: 23 `dbg_*` debug counters extracted into
     /// `WorkerTelemetry` to reduce BindingWorker's mutable surface
     /// area. Field semantics unchanged; access via `binding.telemetry.dbg_X`.
@@ -694,6 +698,7 @@ impl BindingWorker {
             },
             last_learned_neighbor: LearnedNeighborDedup::default(),
             neigh_program_limiter: super::KernelNeighborProgramLimiter::new(),
+            neigh_probe_budget: super::NeighborProbeBudget::new(),
             telemetry: WorkerTelemetry::default(),
             tx_counters: WorkerTxCounters {
                 pending_direct_tx_packets: 0,
@@ -859,6 +864,7 @@ impl BindingWorker {
             },
             last_learned_neighbor: LearnedNeighborDedup::default(),
             neigh_program_limiter: super::KernelNeighborProgramLimiter::new(),
+            neigh_probe_budget: super::NeighborProbeBudget::new(),
             telemetry: WorkerTelemetry::default(),
             tx_counters: WorkerTxCounters {
                 pending_direct_tx_packets: 0,
@@ -1021,6 +1027,7 @@ impl BindingWorker {
             },
             last_learned_neighbor: LearnedNeighborDedup::default(),
             neigh_program_limiter: super::KernelNeighborProgramLimiter::new(),
+            neigh_probe_budget: super::NeighborProbeBudget::new(),
             telemetry: WorkerTelemetry::default(),
             tx_counters: WorkerTxCounters {
                 pending_direct_tx_packets: 0,

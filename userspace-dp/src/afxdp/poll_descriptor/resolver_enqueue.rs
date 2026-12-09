@@ -136,6 +136,20 @@ pub(super) fn try_enqueue_resolver(
     key: (i32, IpAddr),
     now_ns: u64,
 ) -> bool {
+    try_enqueue_resolver_with_priority(resolver, throttle, ifindex_to_name, key, false, now_ns)
+}
+
+/// #19232: priority-aware variant of [`try_enqueue_resolver`] forwarding
+/// configured-gateway priority into `ResolveItem::priority`.
+#[inline]
+pub(super) fn try_enqueue_resolver_with_priority(
+    resolver: &NeighborResolver,
+    throttle: &mut FastMap<(i32, IpAddr), u64>,
+    ifindex_to_name: &FastMap<i32, String>,
+    key: (i32, IpAddr),
+    priority: bool,
+    now_ns: u64,
+) -> bool {
     // Cheap (i32, IpAddr) map check runs before any clone.
     if probe_throttled(throttle, &key, now_ns) {
         return false;
@@ -143,7 +157,7 @@ pub(super) fn try_enqueue_resolver(
     let Some(name) = ifindex_to_name.get(&key.0) else {
         return false;
     };
-    resolver.enqueue(key.0, key.1, name.clone());
+    resolver.enqueue_with_priority(key.0, key.1, name.clone(), priority);
     // #13646: bound the throttle map like the negative cache without a
     // wholesale clear — reclaim expired entries, else the oldest (#6905).
     if throttle.len() >= MAX_NEG_NEIGH_CACHE && !throttle.contains_key(&key) {

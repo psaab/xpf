@@ -557,12 +557,19 @@ net.ipv6.conf.all.forwarding=1
 net.ipv6.conf.all.accept_ra=0
 net.ipv6.conf.default.accept_ra=0
 EOF'
-	# #1636 option B: lower neighbor retrans_time_ms 1000ms->250ms so a
-	# dropped ARP/NDP solicit is re-driven ~4x sooner (cold-connect fix).
+	# #1636 option B + #19232: lower neighbor retrans_time_ms 1000ms->250ms
+	# and raise gc_thresh{1,2,3} above the 128/512/1024 defaults so a
+	# connected-subnet scan cannot trigger forced-GC eviction of live gateways.
 	# xpfd also writes these at start; this persists across reboots.
 	incus exec "$rinst" -- bash -c 'cat > /etc/sysctl.d/99-xpf-neighbor.conf <<EOF
 net.ipv4.neigh.default.retrans_time_ms = 250
 net.ipv6.neigh.default.retrans_time_ms = 250
+net.ipv4.neigh.default.gc_thresh3 = 8192
+net.ipv4.neigh.default.gc_thresh2 = 4096
+net.ipv4.neigh.default.gc_thresh1 = 1024
+net.ipv6.neigh.default.gc_thresh3 = 8192
+net.ipv6.neigh.default.gc_thresh2 = 4096
+net.ipv6.neigh.default.gc_thresh1 = 1024
 EOF'
 	incus exec "$rinst" -- sysctl --system
 

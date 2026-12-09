@@ -1326,6 +1326,9 @@ fn build_fallible_forwarding_state(
         }
     }
     state.wireguard_peer_outer_egress_rgs = wireguard_peer_outer_egress_rgs;
+    // #19232: precompute priority route next-hops, raw+resolved fabric peers,
+    // and resolved GRE/WG tunnel outer transport next-hops once per build.
+    super::populate_priority_neighbor_keys(snapshot, &mut state);
 
     Ok(state)
 }

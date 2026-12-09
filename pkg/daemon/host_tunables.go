@@ -367,7 +367,78 @@ const (
 	// retrans_time_ms to its internal jiffy resolution (a write of 250
 	// reads back as 252 on HZ=100 hosts).
 	neighRetransTargetMs = 250
+	// #19232: neighbor table GC thresholds (RFC 6583 hardening). Raised above
+	// the Linux 128/512/1024 defaults so a connected-subnet sweep cannot
+	// trivially force-evict active gateways. Strictly raise-only: an operator
+	// setting already >= target is never lowered.
+	neighGCThresh1Target = 1024
+	neighGCThresh2Target = 4096
+	neighGCThresh3Target = 8192
 )
+
+type neighGCThreshSpec struct {
+	path   string
+	target int
+}
+
+// neighGCThreshSpecs returns the per-family gc_thresh sysctls in descending
+// threshold order (3 -> 2 -> 1) so raising preserves gc_thresh1 <= gc_thresh2
+// <= gc_thresh3 at every write. Restore reverses the order (1 -> 2 -> 3).
+func neighGCThreshSpecs() []neighGCThreshSpec {
+	return []neighGCThreshSpec{
+		{sysctlNeighV4Dir + "/default/gc_thresh3", neighGCThresh3Target},
+		{sysctlNeighV4Dir + "/default/gc_thresh2", neighGCThresh2Target},
+		{sysctlNeighV4Dir + "/default/gc_thresh1", neighGCThresh1Target},
+		{sysctlNeighV6Dir + "/default/gc_thresh3", neighGCThresh3Target},
+		{sysctlNeighV6Dir + "/default/gc_thresh2", neighGCThresh2Target},
+		{sysctlNeighV6Dir + "/default/gc_thresh1", neighGCThresh1Target},
+	}
+}
+
+// applyNeighGCThresholds raises net.ipv{4,6}.neigh.default.gc_thresh{1,2,3} to
+// at least 1024/4096/8192 (#19232). Strictly raise-only: paths that cannot be
+// read or already read >= target are skipped without touching the host value.
+// Mirrors applyNeighRetransTime: idempotent, best-effort, and captures prior
+// values once for restore on userspace-dp disable or daemon shutdown.
+func applyNeighGCThresholds(fs hostTunableFS, capture *priorHostTunables) {
+	applied, skipped, failed := 0, 0, 0
+	for _, spec := range neighGCThreshSpecs() {
+		existing, err := fs.readFile(spec.path)
+		if err != nil {
+			continue
+		}
+		liveVal := strings.TrimSpace(string(existing))
+		liveInt, err := strconv.Atoi(liveVal)
+		if err != nil {
+			continue
+		}
+		if liveInt >= spec.target {
+			skipped++
+			continue
+		}
+		want := strconv.Itoa(spec.target)
+		if err := fs.writeFile(spec.path, []byte(want)); err != nil {
+			failed++
+			if errors.Is(err, os.ErrPermission) {
+				slog.Warn("linksetup: neigh gc_thresh write denied (read-only /proc?)",
+					"path", spec.path, "value", want, "err", err)
+				continue
+			}
+			slog.Warn("linksetup: neigh gc_thresh write failed",
+				"path", spec.path, "value", want, "err", err)
+			continue
+		}
+		capture.captureNeighGCThresh(spec.path, liveVal)
+		applied++
+	}
+	if applied > 0 {
+		slog.Info("linksetup: neigh gc_thresh raised",
+			"applied", applied, "already_gte_target", skipped, "failed", failed)
+	} else {
+		slog.Debug("linksetup: neigh gc_thresh unchanged",
+			"already_gte_target", skipped, "failed", failed)
+	}
+}
 
 // applyNeighRetransTime lowers the kernel neighbor retrans_time_ms to
 // neighRetransTargetMs across BOTH IPv4 and IPv6 neighbor tables.
@@ -577,6 +648,9 @@ type priorHostTunables struct {
 	// that path; restore does nothing on it. Stored as a string so the
 	// exact byte form the kernel served is round-tripped on restore.
 	neighRetrans map[string]string
+	// neighGCThresh maps a neighbor gc_thresh{1,2,3} sysctl path → the
+	// original value captured before xpfd raised it (#19232).
+	neighGCThresh map[string]string
 	// rssOwned is the set of interfaces (any driver, #15253) whose RSS
 	// indirection table xpfd may have moved away from the kernel
 	// default (#6801; the capability-probed apply set since #9040).
@@ -606,10 +680,11 @@ type mlx5CoalesceState struct {
 // captured" via nil-map checks.
 func newPriorHostTunables() *priorHostTunables {
 	return &priorHostTunables{
-		governors:    map[string]string{},
-		mlx5Adaptive: map[string]mlx5CoalesceState{},
-		neighRetrans: map[string]string{},
-		rssOwned:     map[string]struct{}{},
+		governors:     map[string]string{},
+		mlx5Adaptive:  map[string]mlx5CoalesceState{},
+		neighRetrans:  map[string]string{},
+		neighGCThresh: map[string]string{},
+		rssOwned:      map[string]struct{}{},
 	}
 }
 
@@ -654,6 +729,21 @@ func (p *priorHostTunables) captureNeighRetrans(path, value string) {
 		return
 	}
 	p.neighRetrans[path] = strings.TrimSpace(value)
+}
+
+// captureNeighGCThresh stores the pre-xpfd value of a neighbor gc_thresh*
+// sysctl (#19232). No-op once captured for that path (first-apply wins).
+func (p *priorHostTunables) captureNeighGCThresh(path, value string) {
+	if p == nil {
+		return
+	}
+	if p.neighGCThresh == nil {
+		p.neighGCThresh = map[string]string{}
+	}
+	if _, already := p.neighGCThresh[path]; already {
+		return
+	}
+	p.neighGCThresh[path] = strings.TrimSpace(value)
 }
 
 // captureMlx5Coalesce stores the pre-xpfd coalescence state of a
@@ -827,6 +917,52 @@ func restoreNeighRetransTime(p *priorHostTunables, fs hostTunableFS) map[string]
 	if restored > 0 {
 		slog.Info("linksetup: neigh retrans_time_ms restored to pre-xpfd value",
 			"restored", restored, "total", len(p.neighRetrans))
+	}
+	return retained
+}
+
+// restoreNeighGCThresholds writes every captured neighbor gc_thresh{1,2,3}
+// value back to the kernel in ascending threshold order (1 -> 2 -> 3) so
+// lowering preserves gc_thresh1 <= gc_thresh2 <= gc_thresh3 (#19232).
+// Returns any failed captures as #5114 retry debt.
+func restoreNeighGCThresholds(p *priorHostTunables, fs hostTunableFS) map[string]string {
+	retained := map[string]string{}
+	if p == nil || len(p.neighGCThresh) == 0 {
+		return retained
+	}
+	specs := neighGCThreshSpecs()
+	ordered := make([]string, 0, len(p.neighGCThresh))
+	seen := make(map[string]struct{}, len(specs))
+	// Reverse neighGCThreshSpecs so gc_thresh1 restores before gc_thresh2 before gc_thresh3.
+	for i := len(specs) - 1; i >= 0; i-- {
+		path := specs[i].path
+		if _, ok := p.neighGCThresh[path]; ok {
+			ordered = append(ordered, path)
+			seen[path] = struct{}{}
+		}
+	}
+	for path := range p.neighGCThresh {
+		if _, ok := seen[path]; !ok {
+			ordered = append(ordered, path)
+		}
+	}
+	restored := 0
+	for _, path := range ordered {
+		value := p.neighGCThresh[path]
+		if value == "" {
+			continue
+		}
+		if err := fs.writeFile(path, []byte(value)); err != nil {
+			slog.Warn("linksetup: host tunable restore — neigh gc_thresh write failed",
+				"path", path, "want", value, "err", err)
+			retained[path] = value
+			continue
+		}
+		restored++
+	}
+	if restored > 0 {
+		slog.Info("linksetup: neigh gc_thresh restored to pre-xpfd value",
+			"restored", restored, "total", len(p.neighGCThresh))
 	}
 	return retained
 }

@@ -1316,6 +1316,18 @@ impl Coordinator {
         // `G` while `NeighborRecord::kernel_diverged` is active (never
         // expires at 60 s and immune to verification-map saturation) so a
         // replace push cannot silently flush `G` and let `A` first-learn.
+        //
+        // #19232: do NOT retain `kernel_gc_evicted` entries in
+        // `self.forwarding.neighbors` — let `self.neighbors.dynamic` own the
+        // temporary GC-evicted row so `lookup_neighbor_entry` falls through to
+        // `dynamic` while protected, AND `sweep_refused_probe_verifications`,
+        // `age_expired_gc_evicted_neighbors`, post-drop MAC changes (`M1->M2`),
+        // and `egress_link_down` take immediate effect without stale static pins.
+        let now_ns = if replace && !prior_manager_keys.is_empty() {
+            crate::afxdp::neighbor::monotonic_nanos()
+        } else {
+            0
+        };
         if replace && !prior_manager_keys.is_empty() {
             let accepted_keys: FastSet<(i32, IpAddr)> = accepted
                 .iter()
@@ -1415,9 +1427,39 @@ impl Coordinator {
         // absent from the new snapshot. Same-MAC reinsertions and brand-new
         // keys do not bump. `old_manager_keys` is empty when `!replace`, so
         // the removals are skipped exactly as before.
+        // #19232: omit temporarily GC-eviction-protected keys on up interfaces
+        // from the dynamic-map removal list while still removing them from
+        // `self.forwarding.neighbors` below. `lookup_neighbor_entry` falls
+        // through seamlessly to `dynamic`, and the 5 s verification drop / 30 s
+        // grace expiry / link-down invalidation clear `dynamic` immediately.
+        let dynamic_remove_keys: Vec<(i32, IpAddr)> = if replace && !old_manager_keys.is_empty() {
+            let inserted_keys: FastSet<(i32, IpAddr)> = neighbors
+                .iter()
+                .map(|(ifindex, ip, _)| (*ifindex, *ip))
+                .collect();
+            old_manager_keys
+                .iter()
+                .copied()
+                .filter(|key| {
+                    if inserted_keys.contains(key) {
+                        return true;
+                    }
+                    if self.forwarding.egress_link_down.contains(&key.0) {
+                        return true;
+                    }
+                    !self.neighbors.dynamic.get(key).is_some_and(|held| {
+                        self.neighbors
+                            .dynamic
+                            .is_gc_eviction_protected_for_held(key, held.mac, now_ns)
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.neighbors
             .dynamic
-            .bulk_replace_neighbors(&old_manager_keys, neighbors);
+            .bulk_replace_neighbors(&dynamic_remove_keys, neighbors);
         if replace {
             for key in &old_manager_keys {
                 self.forwarding.neighbors.remove(key);

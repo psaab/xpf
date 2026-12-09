@@ -63,6 +63,9 @@ pub(crate) struct ResolveItem {
     pub(in crate::afxdp) hop: IpAddr,
     pub(in crate::afxdp) iface_name: String,
     pub(in crate::afxdp) epoch: u64,
+    /// #19232: true for configured route next-hops and HA fabric peers so the
+    /// resolver thread routes their probes through the isolated priority bucket.
+    pub(in crate::afxdp) priority: bool,
 }
 
 /// Bounded resolver queue depth. The resolver coalesces per-key so the
@@ -162,6 +165,11 @@ pub(crate) struct ResolverCounters {
     /// nlmsg_seq) whose insert CHANGED the map. Nonzero proves a re-dump
     /// repopulated keys the dropped multicast events had desynced.
     pub(crate) netlink_redump_upserts: AtomicU64,
+    /// #19232: kernel neighbor resolution probes refused by the aggregate
+    /// per-`(ifindex, family)` rate or outstanding-unresolved destination
+    /// budget (RFC 6583 defense). Counted on worker and resolver probe
+    /// refusals without modifying `BindingLiveState` layout.
+    pub(crate) probe_budget_drops: AtomicU64,
 }
 
 /// Plain snapshot of [`ResolverCounters`] for the status path (all
@@ -181,6 +189,7 @@ pub(crate) struct NeighborResolverCounters {
     pub(crate) netlink_enobufs: u64,
     pub(crate) netlink_redumps: u64,
     pub(crate) netlink_redump_upserts: u64,
+    pub(crate) probe_budget_drops: u64,
 }
 
 /// Handle held by the coordinator and cloned (as the producer + counter
@@ -237,6 +246,17 @@ impl NeighborResolver {
         self.pending_timeout_drops.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// #19232: add a batched worker-local delta of probe-budget drops to the
+    /// shared resolver counter (called once per poll tick, never per packet).
+    #[inline]
+    pub(crate) fn record_probe_budget_drops(&self, delta: u64) {
+        if delta != 0 {
+            self.counters
+                .probe_budget_drops
+                .fetch_add(delta, Ordering::Relaxed);
+        }
+    }
+
     /// #1772: update the pending-neigh queue-depth high-water mark with a
     /// monotonic max. Cheap relaxed CAS loop; only loops under a true new
     /// maximum, which is rare.
@@ -264,11 +284,25 @@ impl NeighborResolver {
     /// availability is not affected — it just misses one on-demand
     /// nudge); on a dead worker increments `disconnected`. Never blocks.
     pub(crate) fn enqueue(&self, ifindex: i32, hop: IpAddr, iface_name: String) {
+        self.enqueue_with_priority(ifindex, hop, iface_name, false);
+    }
+
+    /// #19232: priority-aware variant of [`Self::enqueue`]. Configured route
+    /// next-hops and fabric peers pass `priority = true` so resolver-driven
+    /// probes draw from the isolated priority budget.
+    pub(crate) fn enqueue_with_priority(
+        &self,
+        ifindex: i32,
+        hop: IpAddr,
+        iface_name: String,
+        priority: bool,
+    ) {
         let item = ResolveItem {
             ifindex,
             hop,
             iface_name,
             epoch: self.neighbor_generation.load(Ordering::Acquire),
+            priority,
         };
         // Increment the depth gauge BEFORE the send so the consumer's
         // post-dequeue decrement can never observe a not-yet-incremented
@@ -676,6 +710,49 @@ pub(in crate::afxdp) fn apply_resolver_action(
     }
 }
 
+/// #19232: production budgeted wrapper around [`apply_resolver_action`] used by
+/// `neighbor_resolver_loop` and unit tests. Releases the key's outstanding
+/// slot on `ResolveAction::Cache`, enforces `probe_budget.admit` with
+/// `item.priority` before any kernel probe, and counts refusals in
+/// `counters.probe_budget_drops`.
+#[expect(clippy::too_many_arguments, reason = "#19232: cold-path resolver dispatch helper")]
+pub(in crate::afxdp) fn dispatch_resolver_action_budgeted(
+    dynamic_neighbors: &ShardedNeighborMap,
+    neighbor_generation: &AtomicU64,
+    counters: &ResolverCounters,
+    probe_budget: &mut super::neighbor_probe_budget::NeighborProbeBudget,
+    item: &ResolveItem,
+    action: ResolveAction,
+    epoch_before: u64,
+    now_ns: u64,
+    probe: &dyn Fn(&str, i32, IpAddr) -> bool,
+) {
+    let key = (item.ifindex, item.hop);
+    if matches!(action, ResolveAction::Cache(_)) {
+        probe_budget.mark_resolved(key);
+    }
+    let budget_cell = std::cell::RefCell::new(probe_budget);
+    let budgeted_probe = |iface_name: &str, ifindex: i32, target: IpAddr| -> bool {
+        let admitted = budget_cell
+            .borrow_mut()
+            .admit((ifindex, target), item.priority, false, now_ns);
+        if !admitted {
+            counters.probe_budget_drops.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        probe(iface_name, ifindex, target)
+    };
+    apply_resolver_action(
+        dynamic_neighbors,
+        neighbor_generation,
+        counters,
+        item,
+        action,
+        epoch_before,
+        &budgeted_probe,
+    );
+}
+
 /// The long-lived resolver worker loop. Spawned once at coordinator
 /// bring-up. Holds one persistent netlink socket. For each dequeued
 /// item it rate-limits per key, issues a single-key GET, and either
@@ -701,6 +778,9 @@ pub(super) fn neighbor_resolver_loop(
         return;
     }
     let mut last_resolved: FastMap<(i32, IpAddr), u64> = FastMap::default();
+    // #19232: resolver-thread-local aggregate probe budget so negative-cache
+    // backoff retries cannot bypass worker-side RFC 6583 probe caps.
+    let mut probe_budget = super::neighbor_probe_budget::NeighborProbeBudget::new();
     let mut seq: u32 = 1;
     let mut last_gc_ns = monotonic_nanos();
     while !stop.load(Ordering::Relaxed) {
@@ -784,13 +864,16 @@ pub(super) fn neighbor_resolver_loop(
         // even when a removal lands between this load and the insert (the
         // Codex/AGY F1 counterexample).
         let epoch_after = neighbor_generation.load(Ordering::Acquire);
-        apply_resolver_action(
+        let action = decide_action(outcome, epoch_before, epoch_after);
+        dispatch_resolver_action_budgeted(
             dynamic_neighbors.as_ref(),
             neighbor_generation.as_ref(),
             counters.as_ref(),
+            &mut probe_budget,
             &item,
-            decide_action(outcome, epoch_before, epoch_after),
+            action,
             epoch_before,
+            monotonic_nanos(),
             &trigger_kernel_arp_probe,
         );
     }

@@ -432,11 +432,15 @@ pub(super) fn retry_pending_neigh(
             // most one probe per hop per sweep with no extra dedup. Advance
             // probe_attempts in place so each schedule slot fires once.
             if probe_due(now_ns.saturating_sub(queued_ns), probe_attempts) {
-                if let Some(name) = forwarding.ifindex_to_name.get(&key.0) {
-                    if trigger_kernel_arp_probe(name, key.0, key.1) {
-                        dynamic_neighbors
-                            .record_neighbor_probe(key, super::neighbor::monotonic_nanos());
-                    }
+                if forwarding.ifindex_to_name.contains_key(&key.0) {
+                    let _ = try_trigger_budgeted_kernel_probe(
+                        &mut binding.neigh_probe_budget,
+                        forwarding,
+                        dynamic_neighbors,
+                        key,
+                        true,
+                        now_ns,
+                    );
                     if let Some(p) = binding.pending_neigh.get_mut(&key) {
                         p.probe_attempts = p.probe_attempts.saturating_add(1);
                     }
@@ -474,6 +478,9 @@ pub(super) fn retry_pending_neigh(
             }
             continue;
         };
+        // #19232: release the resolved host's outstanding-unresolved probe slot
+        // immediately so legitimate live hosts do not consume scan budget.
+        binding.neigh_probe_budget.mark_resolved(key);
         // #1772: the neighbor is now usable — record the pending-neigh
         // dwell (`now_ns - queued_ns`). This is THE key metric: how long
         // the buffered packet waited for its neighbor to resolve. Both

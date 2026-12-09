@@ -1166,6 +1166,10 @@ pub(crate) struct ProcessStatus {
     pub neighbor_netlink_redumps_total: u64,
     #[serde(rename = "neighbor_netlink_redump_upserts_total", default)]
     pub neighbor_netlink_redump_upserts_total: u64,
+    /// #19232: kernel neighbor resolution probes refused by the aggregate
+    /// per-`(ifindex, family)` rate or outstanding-unresolved budget.
+    #[serde(rename = "neighbor_probe_budget_drops_total", default)]
+    pub neighbor_probe_budget_drops_total: u64,
     /// #10516: XFRM-SA snapshot gate telemetry. All fields are additive and
     /// default to zero for older managers and mixed-version daemons.
     #[serde(rename = "ipsec_sa_miss_dropped_packets_total", default)]

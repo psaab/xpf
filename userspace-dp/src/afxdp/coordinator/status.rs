@@ -1174,6 +1174,7 @@ impl super::Coordinator {
             netlink_enobufs: c.netlink_enobufs.load(Ordering::Relaxed),
             netlink_redumps: c.netlink_redumps.load(Ordering::Relaxed),
             netlink_redump_upserts: c.netlink_redump_upserts.load(Ordering::Relaxed),
+            probe_budget_drops: c.probe_budget_drops.load(Ordering::Relaxed),
         }
     }
 

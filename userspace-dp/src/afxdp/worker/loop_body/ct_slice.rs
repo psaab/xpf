@@ -127,6 +127,9 @@ pub(super) fn run_pending_neigh_timer(
             recent_exceptions,
             &mut timer.dbg,
         );
+        binding
+            .neigh_probe_budget
+            .flush_drops_to(neighbor_resolver.map(Arc::as_ref));
         timer.counters.flush(&binding.live);
     }
     true

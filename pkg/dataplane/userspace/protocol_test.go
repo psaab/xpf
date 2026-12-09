@@ -1618,6 +1618,7 @@ func TestProcessStatusNeighborPhase3CountersRoundTrip(t *testing.T) {
 		NeighborNetlinkEnobufsTotal:             3,
 		NeighborNetlinkRedumpsTotal:             2,
 		NeighborNetlinkRedumpUpsertsTotal:       11,
+		NeighborProbeBudgetDropsTotal:           19,
 		NeighborPendingKeys:                     4,
 		NegNeighKeys:                            5,
 	}
@@ -1634,6 +1635,7 @@ func TestProcessStatusNeighborPhase3CountersRoundTrip(t *testing.T) {
 		"neighbor_netlink_enobufs_total",
 		"neighbor_netlink_redumps_total",
 		"neighbor_netlink_redump_upserts_total",
+		"neighbor_probe_budget_drops_total",
 		"neighbor_pending_keys",
 		"neg_neigh_keys",
 	} {
@@ -1650,6 +1652,7 @@ func TestProcessStatusNeighborPhase3CountersRoundTrip(t *testing.T) {
 		back.NeighborNetlinkEnobufsTotal != in.NeighborNetlinkEnobufsTotal ||
 		back.NeighborNetlinkRedumpsTotal != in.NeighborNetlinkRedumpsTotal ||
 		back.NeighborNetlinkRedumpUpsertsTotal != in.NeighborNetlinkRedumpUpsertsTotal ||
+		back.NeighborProbeBudgetDropsTotal != in.NeighborProbeBudgetDropsTotal ||
 		back.NeighborPendingKeys != in.NeighborPendingKeys ||
 		back.NegNeighKeys != in.NegNeighKeys {
 		t.Fatalf("round-trip mismatch: got %+v, want %+v", back, in)
@@ -1664,6 +1667,7 @@ func TestProcessStatusNeighborPhase3CountersRoundTrip(t *testing.T) {
 		legacy.NeighborNetlinkEnobufsTotal != 0 ||
 		legacy.NeighborNetlinkRedumpsTotal != 0 ||
 		legacy.NeighborNetlinkRedumpUpsertsTotal != 0 ||
+		legacy.NeighborProbeBudgetDropsTotal != 0 ||
 		legacy.NeighborPendingKeys != 0 ||
 		legacy.NegNeighKeys != 0 {
 		t.Fatalf("legacy decode must zero-default Phase-3 fields: %+v", legacy)

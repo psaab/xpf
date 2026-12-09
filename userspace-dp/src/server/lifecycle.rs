@@ -646,6 +646,7 @@ pub(crate) fn run() -> Result<(), String> {
             neighbor_netlink_enobufs_total: 0,
             neighbor_netlink_redumps_total: 0,
             neighbor_netlink_redump_upserts_total: 0,
+            neighbor_probe_budget_drops_total: 0,
             ipsec_sa_miss_dropped_packets_total: 0,
             ipsec_sa_miss_no_sa_total: 0,
             ipsec_sa_miss_truncated_total: 0,

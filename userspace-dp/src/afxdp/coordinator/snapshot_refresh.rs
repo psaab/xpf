@@ -399,13 +399,35 @@ impl super::Coordinator {
         // flows, and removing its row without a bump would break the
         // first-insert and DELNEIGH rules a later learn relies on
         // (`ShardedNeighborMap::bulk_remove_manager_keys`).
+        // #19232: exclude temporarily GC-eviction-protected rows on up
+        // interfaces when the new snapshot omits them, BEFORE computing
+        // `changed`, so `refresh_changed_neighbor_keys` sees the preserved
+        // `dynamic` row (matching `apply_manager_neighbors_with_permanent`) and
+        // neither removes it nor spuriously bumps its shard epoch.
+        let now_ns = crate::afxdp::neighbor::monotonic_nanos();
+        let removable_old_manager_keys: Vec<(i32, IpAddr)> = old_manager_keys
+            .iter()
+            .copied()
+            .filter(|key| {
+                if still_manager_keys.contains(key)
+                    || new_forwarding.egress_link_down.contains(&key.0)
+                {
+                    return true;
+                }
+                !self.neighbors.dynamic.get(key).is_some_and(|held| {
+                    self.neighbors
+                        .dynamic
+                        .is_gc_eviction_protected_for_held(key, held.mac, now_ns)
+                })
+            })
+            .collect();
         let changed = refresh_changed_neighbor_keys(
             &self.forwarding,
             &new_forwarding,
             &self.neighbors.dynamic,
-            &old_manager_keys,
+            &removable_old_manager_keys,
         );
-        let remove_keys = old_manager_keys
+        let remove_keys = removable_old_manager_keys
             .iter()
             .copied()
             .filter(|key| changed.contains(key) || !still_manager_keys.contains(key))

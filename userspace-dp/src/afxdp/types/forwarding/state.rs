@@ -784,6 +784,10 @@ pub(in crate::afxdp) struct ForwardingState {
     /// recycles the frame BEFORE the slow-path reinject that is the only way
     /// LAN→tunnel traffic reaches the kernel XFRM stack at all.
     pub(in crate::afxdp) lladdrless_egress: FastSet<i32>,
+    /// #19232: configured/FIB route next-hops (gateways) and HA fabric peers
+    /// precomputed once per snapshot build. Used by `NeighborProbeBudget` to
+    /// isolate gateway resolution from on-link scan probe budgets.
+    pub(in crate::afxdp) priority_neighbor_keys: FastSet<(i32, IpAddr)>,
     /// #1635: direct `(from_zone_id, to_zone_id) → slot` map for the
     /// cold-path histogram, built at config apply from the configured
     /// policy zone-pairs. Replaces the splitmix64 16-slot hash. Shared
@@ -855,6 +859,13 @@ static LOCAL_DERIVATION_EPOCHS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
 impl ForwardingState {
+    /// #19232: true iff `(ifindex, next_hop)` is a configured route gateway or
+    /// HA fabric peer entitled to the isolated priority neighbor-probe budget.
+    #[inline]
+    pub(in crate::afxdp) fn is_priority_neighbor_key(&self, key: &(i32, IpAddr)) -> bool {
+        self.priority_neighbor_keys.contains(key)
+    }
+
     /// #18534 fold: give a worker-local derivation of a published snapshot
     /// (same tables with one field replaced, e.g. the ct-slice fabric swap)
     /// an identity of its own. Keeping the published epoch would let a memo

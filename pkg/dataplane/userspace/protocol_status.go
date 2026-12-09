@@ -1066,6 +1066,7 @@ type ProcessStatus struct {
 	NeighborNetlinkEnobufsTotal             uint64 `json:"neighbor_netlink_enobufs_total,omitempty"`
 	NeighborNetlinkRedumpsTotal             uint64 `json:"neighbor_netlink_redumps_total,omitempty"`
 	NeighborNetlinkRedumpUpsertsTotal       uint64 `json:"neighbor_netlink_redump_upserts_total,omitempty"`
+	NeighborProbeBudgetDropsTotal           uint64 `json:"neighbor_probe_budget_drops_total,omitempty"`
 	NeighborPendingKeys                     uint64 `json:"neighbor_pending_keys,omitempty"`
 	NegNeighKeys                            uint64 `json:"neg_neigh_keys,omitempty"`
 	// #10516: XFRM-SA snapshot gate telemetry. These additive counters

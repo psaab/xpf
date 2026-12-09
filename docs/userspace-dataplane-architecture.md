@@ -714,6 +714,36 @@ self-heal counters `neighbor_netlink_enobufs_total` /
 (lost-multicast detection → throttled upsert-only re-dump → entries
 actually re-added).
 
+**RFC 6583 aggregate probe containment & GC-eviction protection (#19232):**
+per-key throttles alone cannot stop a permitted sender sweeping distinct
+unused addresses in a connected `/64` from exhausting the kernel neighbor
+table (`gc_thresh3`, Linux default 1024/family) and forcing `RTM_DELNEIGH`
+evictions of active gateways. Each AF_XDP worker and the shared resolver
+thread therefore own a lock-free, zero-allocation `NeighborProbeBudget`
+(`neighbor_probe_budget.rs`) enforcing per-`(ifindex, family)` token-bucket
+rate limits (16 burst, 16/s) and a bounded outstanding-unresolved
+destination cap (32 per worker, 5 s TTL, freed immediately on resolution),
+with an isolated priority bucket for precomputed route next-hops, HA fabric
+peers (including unresolved `snapshot.fabrics`), and GRE/WireGuard tunnel
+outer transport hops (`ForwardingState::priority_neighbor_keys`) so scans
+cannot starve gateway resolution. Non-priority `CapacityDrop` packets suppress
+probing, budget-denied non-priority keys skip both `neighbor_resolver` enqueue
+and `pending_neigh` parking (closing multi-packet scan bypasses), and worker
+refusals batch-flush once per poll tick into `neighbor_probe_budget_drops_total`
+(`xpf_userspace_neighbor_probe_budget_drops_total`). On the monitor/control
+side, usable-state (`NUD_STALE`/`REACHABLE`/`DELAY`/`PROBE`/`PERMANENT`) kernel
+GC `RTM_DELNEIGH` evictions matching the held MAC are retained only in
+`dynamic_neighbors` (never pinned in `forwarding.neighbors`) under bounded
+active held-MAC verification and 30 s post-reply grace expiry
+(`age_expired_gc_evicted_neighbors`), dropping immediately on `egress_link_down`,
+`NUD_FAILED`/`NUD_NONE`, lladdr-less delete, or 5 s unanswered verification so
+MAC changes (`M1 -> M2`) converge immediately. `cleanFailedNeighborsOnIfindexes`
+bounds non-priority `NUD_FAILED` reprobe churn with a 60 s cooldown while
+prioritizing gateways, HA RG-gated (`#18617`) critical gateways refresh with
+bounded concurrency on the 5 s tick inside Linux's forced-GC grace window, and
+`xpfd` + `etc/sysctl.d/99-xpf-neighbor.conf` raise `gc_thresh{1,2,3}` to
+`1024/4096/8192` (raise-only, capture+restore).
+
 #### AF_XDP Ring Management
 
 Each binding manages four rings:

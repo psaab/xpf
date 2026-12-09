@@ -832,6 +832,7 @@ var collectorDescNeighbor = []int{
 	xpfCollectorDescFieldIndex("neighborNetlinkEnobufsTotal"),
 	xpfCollectorDescFieldIndex("neighborNetlinkRedumpsTotal"),
 	xpfCollectorDescFieldIndex("neighborNetlinkRedumpUpsertsTotal"),
+	xpfCollectorDescFieldIndex("neighborProbeBudgetDropsTotal"),
 	xpfCollectorDescFieldIndex("neighborPendingKeys"),
 	xpfCollectorDescFieldIndex("negNeighKeys"),
 	xpfCollectorDescFieldIndex("fabricLinkSkippedMalformedTotal"),

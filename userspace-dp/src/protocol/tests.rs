@@ -258,6 +258,7 @@ fn process_status_neighbor_phase3_counters_roundtrip() {
         neighbor_netlink_enobufs_total: 3,
         neighbor_netlink_redumps_total: 2,
         neighbor_netlink_redump_upserts_total: 11,
+        neighbor_probe_budget_drops_total: 19,
         neighbor_pending_keys: 4,
         neg_neigh_keys: 5,
         ..Default::default()
@@ -269,6 +270,7 @@ fn process_status_neighbor_phase3_counters_roundtrip() {
         ("neighbor_netlink_enobufs_total", 3),
         ("neighbor_netlink_redumps_total", 2),
         ("neighbor_netlink_redump_upserts_total", 11),
+        ("neighbor_probe_budget_drops_total", 19),
         ("neighbor_pending_keys", 4),
         ("neg_neigh_keys", 5),
     ];
@@ -280,6 +282,7 @@ fn process_status_neighbor_phase3_counters_roundtrip() {
     assert_eq!(back.neighbor_netlink_enobufs_total, 3);
     assert_eq!(back.neighbor_netlink_redumps_total, 2);
     assert_eq!(back.neighbor_netlink_redump_upserts_total, 11);
+    assert_eq!(back.neighbor_probe_budget_drops_total, 19);
     assert_eq!(back.neighbor_pending_keys, 4);
     assert_eq!(back.neg_neigh_keys, 5);
 
@@ -299,6 +302,7 @@ fn process_status_neighbor_phase3_counters_roundtrip() {
     assert_eq!(legacy.neighbor_netlink_enobufs_total, 0);
     assert_eq!(legacy.neighbor_netlink_redumps_total, 0);
     assert_eq!(legacy.neighbor_netlink_redump_upserts_total, 0);
+    assert_eq!(legacy.neighbor_probe_budget_drops_total, 0);
     assert_eq!(legacy.neighbor_pending_keys, 0);
     assert_eq!(legacy.neg_neigh_keys, 0);
 }
