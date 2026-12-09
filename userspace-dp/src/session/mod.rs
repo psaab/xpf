@@ -898,6 +898,43 @@ impl TcpHandshakeState {
 }
 
 impl SessionEntry {
+    /// #19301: effective activity timestamp governing idle-deadline liveness,
+    /// wheel expiry, companion retention, and idle-time reporting.
+    ///
+    /// Flow-cache hits (`probe_hit_inner`, `touch_if_stale_with_ack`) throttle
+    /// `last_seen_ns` re-stamping + wheel re-bucketing until idle time reaches
+    /// `expires_after_ns / SESSION_KEEPALIVE_DIVISOR` (`T/4`, #2220), while
+    /// recording the real admitted packet time in `last_packet_seen_ns`.
+    /// Folding `last_seen_ns.max(last_packet_seen_ns)` prevents premature
+    /// expiry/fail-closed drops after as little as `0.75 * T` without removing
+    /// the hot-path `T/4` wheel-relink throttle.
+    ///
+    /// Closing entries (#10885/#14935):
+    /// - RST (`reset`) and TIME_WAIT (`fin_own && fin_peer`) carry a fixed
+    ///   close fuse and MUST ignore `last_packet_seen_ns`.
+    /// - The FIN-owning side of a single-FIN half-close (`closing && fin_own`)
+    ///   also keeps its fixed fuse on bare ACKs; `payload_progress` cache hits
+    ///   re-stamp `last_seen_ns` directly.
+    /// - The non-FINed side of a single-FIN half-close
+    ///   (`closing && !reset && !fin_own`) is refresh-eligible on every hit,
+    ///   so folding `last_packet_seen_ns` preserves its full closing window
+    ///   while keeping the `T/4` throttle intact.
+    #[inline]
+    pub(super) fn effective_last_seen_ns(&self) -> u64 {
+        if !self.closing || (!self.reset && !self.fin_own) {
+            self.last_seen_ns.max(self.last_packet_seen_ns)
+        } else {
+            self.last_seen_ns
+        }
+    }
+
+    /// True when `now_ns` has strictly crossed this entry's idle deadline
+    /// (`now_ns - effective_last_seen_ns() > expires_after_ns`).
+    #[inline]
+    pub(super) fn is_idle_crossed(&self, now_ns: u64) -> bool {
+        now_ns.saturating_sub(self.effective_last_seen_ns()) > self.expires_after_ns
+    }
+
     /// #10888: encode only the states whose semantics are meaningful to TCP HA.
     /// The asymmetric SYN-ACK-first marker must survive failover so the
     /// completing reverse ACK remains distinguishable from a retransmission.
@@ -5267,7 +5304,7 @@ impl SessionTable {
         self.entry_by_key(key).map(|entry| SessionCloseSnapshot {
             policy_generation: entry.policy_generation,
             created_ns: entry.created_ns,
-            last_seen_ns: entry.last_seen_ns,
+            last_seen_ns: entry.effective_last_seen_ns(),
             counters: entry.counters,
             observed_tos: entry.observed_tos,
             observed_tcp_flags: entry.observed_tcp_flags,
@@ -6165,7 +6202,7 @@ impl SessionTable {
                 entry.tcp_seq_seen = snap.tcp_seq_seen;
                 entry.tcp_ack_high = snap.tcp_ack_high;
                 entry.tcp_ack_high_seen = snap.tcp_ack_high_seen;
-                seen = entry.last_seen_ns;
+                seen = entry.effective_last_seen_ns();
             }
             table.push_to_wheel(half_key, seen);
         };
@@ -6359,8 +6396,7 @@ impl SessionTable {
                 }
                 let entry_non_terminal =
                     !packet_is_rst && !entry.reset && !(entry.fin_own && entry.fin_peer);
-                let age = now_ns.saturating_sub(entry.last_seen_ns);
-                if age > entry.expires_after_ns {
+                if entry.is_idle_crossed(now_ns) {
                     // #16223: this half idle-crossed, but a live
                     // companion may still prove the flow is active
                     // (split-path replicas are never re-stamped on the
@@ -6370,7 +6406,7 @@ impl SessionTable {
                 } else {
                 // The cache probe precedes optional output admission; its undo
                 // snapshot restores this stamp if a later filter/policer drops.
-                entry.last_packet_seen_ns = now_ns;
+                entry.last_packet_seen_ns = entry.last_packet_seen_ns.max(now_ns);
                 if entry_non_terminal {
                     if !entry.metadata.is_reverse {
                         live_served_target = Some((probed_handle, entry.session_id));
@@ -6430,6 +6466,7 @@ impl SessionTable {
                     && !is_closing(tcp_flags)
                     && (!entry.established || entry.handshake_pending)
                     && crate::tcp_flags::has_payload_progress(tcp_flags, payload_len);
+                let wheel_age = now_ns.saturating_sub(entry.last_seen_ns);
                 let refresh_after = entry.expires_after_ns.max(SESSION_KEEPALIVE_DIVISOR)
                     / SESSION_KEEPALIVE_DIVISOR;
                 let payload_progress = entry.closing
@@ -6439,7 +6476,16 @@ impl SessionTable {
                 let refresh_allowed = !entry.closing
                     || (!entry.reset && !entry.fin_own)
                     || payload_progress;
-                if age >= refresh_after && refresh_allowed {
+                // #19301: steady-state flows keep the T/4 wheel-relink throttle
+                // (`wheel_age >= refresh_after`) because `effective_last_seen_ns()`
+                // folds `last_packet_seen_ns`. On the FIN-owning side of a
+                // single-FIN half-close (`closing && fin_own`), `effective_last_seen_ns()`
+                // ignores `last_packet_seen_ns` so bare ACKs keep their fixed
+                // #10885 fuse, so a rare payload-bearing retransmit (#14935)
+                // re-stamps `last_seen_ns` directly.
+                if (wheel_age >= refresh_after && refresh_allowed)
+                    || (payload_progress && entry.fin_own)
+                {
                     canonical_refresh_key = Some(record.key.clone());
                 }
                 // #2501/#2749 accounting, folded onto the canonical
@@ -6607,7 +6653,7 @@ impl SessionTable {
                 entry.syn_ack_first = false;
                 entry.last_seen_ns = now_ns;
                 if companion_crossed {
-                    entry.last_packet_seen_ns = now_ns;
+                    entry.last_packet_seen_ns = entry.last_packet_seen_ns.max(now_ns);
                     if !packet_is_rst && !entry.reset && !(entry.fin_own && entry.fin_peer) {
                         live_served_target = Some((completed_handle, entry.session_id));
                     }
@@ -6875,9 +6921,7 @@ impl SessionTable {
     #[inline]
     pub fn session_is_live_at(&self, key: &SessionKey, now_ns: u64) -> bool {
         match self.record_by_key(key) {
-            Some(record) => {
-                now_ns.saturating_sub(record.entry.last_seen_ns) <= record.entry.expires_after_ns
-            }
+            Some(record) => !record.entry.is_idle_crossed(now_ns),
             // #18656: the flow-cache TTL arm's liveness probe resolves a
             // post-NAT forward tuple through the forward-wire scope, like
             // the fused probe (`probe_hit_inner`); the candidate selection
@@ -6967,13 +7011,13 @@ impl SessionTable {
         let mut close_class_before = 0u8;
         // #16042 / #19228: pending-only companion resolution (see helper).
         let expected_ack = self.handshake_expected_ack_range(key);
-        let canonical_refresh_key = match self.record_by_key(key) {
+        let canonical_refresh_key = match self.record_by_key_mut(key) {
             Some(record) => {
-                let entry = &record.entry;
-                let age = now_ns.saturating_sub(entry.last_seen_ns);
-                if age > entry.expires_after_ns {
+                let entry = &mut record.entry;
+                if entry.is_idle_crossed(now_ns) {
                     return false;
                 }
+                entry.last_packet_seen_ns = entry.last_packet_seen_ns.max(now_ns);
                 // #14939: handshake completion is not a keepalive
                 // refresh — it must apply even inside the throttle
                 // window, or the completing segment is consumed without
@@ -7005,6 +7049,7 @@ impl SessionTable {
                 {
                     companion_progress = true;
                 }
+                let wheel_age = now_ns.saturating_sub(entry.last_seen_ns);
                 let refresh_after = entry.expires_after_ns.max(SESSION_KEEPALIVE_DIVISOR)
                     / SESSION_KEEPALIVE_DIVISOR;
                 let payload_progress = entry.closing
@@ -7014,7 +7059,9 @@ impl SessionTable {
                 let refresh_allowed = !entry.closing
                     || (!entry.reset && !entry.fin_own)
                     || payload_progress;
-                (age >= refresh_after && refresh_allowed).then(|| record.key.clone())
+                ((wheel_age >= refresh_after && refresh_allowed)
+                    || (payload_progress && entry.fin_own))
+                    .then(|| record.key.clone())
             }
             None => return false,
         };
@@ -7119,7 +7166,7 @@ impl SessionTable {
     pub fn account_packet(&mut self, key: &SessionKey, len: u64, tcp_flags: u8, dscp: u8) {
         let packet_seen_ns = self
             .record_by_key(key)
-            .map_or(0, |record| record.entry.last_seen_ns);
+            .map_or(0, |record| record.entry.effective_last_seen_ns());
         self.account_packet_at(key, len, tcp_flags, dscp, packet_seen_ns);
     }
 
@@ -7149,7 +7196,8 @@ impl SessionTable {
         let packet_is_rst = matches!(key.protocol, PROTO_TCP) && has_rst(tcp_flags);
         let (record_key, nat, rev_live) = match self.record_by_key_mut_with_handle(key) {
             Some((probed_handle, record)) => {
-                record.entry.last_packet_seen_ns = packet_seen_ns;
+                record.entry.last_packet_seen_ns =
+                    record.entry.last_packet_seen_ns.max(packet_seen_ns);
                 let non_terminal = !packet_is_rst
                     && !record.entry.reset
                     && !(record.entry.fin_own && record.entry.fin_peer);
@@ -7464,7 +7512,7 @@ impl SessionTable {
             origin: forward.origin,
             fabric_redirect_sync: false,
             created_ns: forward.created_ns,
-            last_seen_ns: forward.last_seen_ns,
+            last_seen_ns: forward.effective_last_seen_ns(),
             // #19302: merge the shared-map counter maxima so an owner worker
             // whose sibling served all replies still emits `rev_packets > 0`
             // on the HA Update wire.
@@ -7586,7 +7634,7 @@ impl SessionTable {
             origin: forward.origin,
             fabric_redirect_sync: false,
             created_ns: forward.created_ns,
-            last_seen_ns: forward.last_seen_ns,
+            last_seen_ns: forward.effective_last_seen_ns(),
             // #16217: live counters (the forward entry is in hand) so
             // the stage-advance Update carries the service evidence
             // the peer's adoption gate reads, not install-time zero.
@@ -8089,7 +8137,11 @@ impl SessionTable {
     #[cfg(test)]
     pub(crate) fn idle_cross_for_test(&mut self, key: &SessionKey, now_ns: u64) -> bool {
         self.entry_by_key_mut(key).is_some_and(|entry| {
-            entry.last_seen_ns = now_ns.saturating_sub(2_000);
+            let stale = now_ns.saturating_sub(2_000);
+            entry.last_seen_ns = stale;
+            if entry.last_packet_seen_ns > stale {
+                entry.last_packet_seen_ns = stale;
+            }
             entry.expires_after_ns = 1_000;
             true
         })
@@ -10636,3 +10688,8 @@ mod non_tcp_sibling_keepalive_19300_tests;
 #[cfg(test)]
 #[path = "non_tcp_reply_promotion_19302_tests.rs"]
 mod non_tcp_reply_promotion_19302_tests;
+
+// #19301: flow-cache keepalive throttle effective packet liveness clock.
+#[cfg(test)]
+#[path = "keepalive_throttle_19301_tests.rs"]
+mod keepalive_throttle_19301_tests;

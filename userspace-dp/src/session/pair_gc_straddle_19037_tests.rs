@@ -394,6 +394,7 @@ fn straddling_pair_preserves_18742_retention_floor_19037() {
     {
         let r = table.entry_by_key_mut(&reverse).expect("rev");
         r.last_seen_ns = t0;
+        r.last_packet_seen_ns = t0;
         r.expires_after_ns = window;
     }
     table.push_to_wheel(&reverse, t0);
@@ -502,6 +503,7 @@ fn straddling_pair_preserves_18742_retention_floor_19037() {
     {
         let r = table2.entry_by_key_mut(&rev2).expect("rev2");
         r.last_seen_ns = t0 - SEC; // floor ends at t0 + 30.0 s (tick t0+30)
+        r.last_packet_seen_ns = t0 - SEC;
         r.expires_after_ns = window;
     }
     table2.push_to_wheel(&rev2, t0);
@@ -610,6 +612,7 @@ fn straddling_pair_preserves_18742_retention_floor_19037() {
     {
         let r = table3.entry_by_key_mut(&rev3).expect("rev3");
         r.last_seen_ns = t0 - SEC; // floor ends at t0 + 30.0 s -> reaps at t0 + 31.3 s
+        r.last_packet_seen_ns = t0 - SEC;
         r.expires_after_ns = 6 * SEC;
     }
     table3.push_to_wheel(&rev3, t0);
@@ -916,6 +919,7 @@ fn duplicate_companion_keys_are_deduplicated_in_pair_completion_19037() {
         for rev in [&rev1, &rev2] {
             let r = table.entry_by_key_mut(rev).expect("rev");
             r.last_seen_ns = t0 - SEC; // floor ends at t0 + 30.0 s (tick t0+30)
+            r.last_packet_seen_ns = t0 - SEC;
             r.expires_after_ns = window;
             table.push_to_wheel(rev, t0);
         }

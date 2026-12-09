@@ -77,7 +77,7 @@ impl SessionTable {
                 }
                 let app_timeout_ns = entry.metadata.inactivity_timeout_ns;
                 Some((
-                    entry.last_seen_ns,
+                    entry.effective_last_seen_ns(),
                     entry.expires_after_ns,
                     !entry.established && app_timeout_ns.is_some(),
                     app_timeout_ns,

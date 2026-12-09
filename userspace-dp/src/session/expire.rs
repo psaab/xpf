@@ -89,9 +89,10 @@ impl SessionTable {
         let cursor_tick = self.wheel.cursor_tick;
         let new_tick = match self.entry_by_key_mut(key) {
             Some(entry) => {
+                let effective_last_seen = entry.effective_last_seen_ns();
                 if entry.first_held_ns != 0 && entry.held_wheel_tick != 0 {
                     let schedule_inputs_unchanged = entry.held_wheel_last_seen_ns
-                        == entry.last_seen_ns
+                        == effective_last_seen
                         && entry.held_wheel_expires_after_ns == entry.expires_after_ns
                         && entry.held_wheel_first_held_ns == entry.first_held_ns;
                     if schedule_inputs_unchanged && entry.wheel_tick >= cursor_tick {
@@ -109,7 +110,7 @@ impl SessionTable {
                         entry.held_wheel_expires_after_ns = 0;
                         entry.held_wheel_first_held_ns = 0;
                         let expiration_ns =
-                            entry.last_seen_ns.saturating_add(entry.expires_after_ns);
+                            effective_last_seen.saturating_add(entry.expires_after_ns);
                         let tick = target_tick_for(now_ns, expiration_ns);
                         entry.wheel_tick = tick;
                         Some(tick)
@@ -119,7 +120,7 @@ impl SessionTable {
                     entry.held_wheel_last_seen_ns = 0;
                     entry.held_wheel_expires_after_ns = 0;
                     entry.held_wheel_first_held_ns = 0;
-                    let expiration_ns = entry.last_seen_ns.saturating_add(entry.expires_after_ns);
+                    let expiration_ns = effective_last_seen.saturating_add(entry.expires_after_ns);
                     let tick = target_tick_for(now_ns, expiration_ns);
                     if tick != entry.wheel_tick {
                         entry.wheel_tick = tick;
@@ -405,8 +406,11 @@ impl SessionTable {
             return;
         }
         // Case 3 vs 4: canonical entry. Match today's strict `>`
-        // expiration semantics.
-        if now_ns.saturating_sub(entry.last_seen_ns) > entry.expires_after_ns {
+        // expiration semantics against the effective packet activity clock
+        // (#19301) so cache hits inside the T/4 throttle window re-bucket to
+        // `last_packet_seen_ns + expires_after_ns` instead of reaping early.
+        let e_effective_last_seen_ns = entry.effective_last_seen_ns();
+        if now_ns.saturating_sub(e_effective_last_seen_ns) > entry.expires_after_ns {
             // #2120: the standby retention gate. Decide SELF-HEAL /
             // HOLD / AGE before remove_entry. Snapshot the Copy
             // fields we need so the immutable `entry` borrow can be
@@ -415,7 +419,7 @@ impl SessionTable {
             let e_owner_rg = entry.metadata.owner_rg_id;
             let e_is_reverse = entry.metadata.is_reverse;
             let e_fabric_ingress = entry.metadata.fabric_ingress;
-            let e_last_seen_ns = entry.last_seen_ns;
+            let e_last_seen_ns = e_effective_last_seen_ns;
             let e_expires_after_ns = entry.expires_after_ns;
             let e_first_held_ns = entry.first_held_ns;
             let e_seen_rg_epoch = entry.seen_rg_epoch;
@@ -848,6 +852,7 @@ impl SessionTable {
                 self.last_pop_stats.expired += 1;
                 let decision = removed.decision;
                 let close_class = removed.tcp_close_class_wire();
+                let removed_last_seen_ns = removed.effective_last_seen_ns();
                 let metadata = removed.metadata;
                 if key.protocol == PROTO_TCP {
                     debug_log!(
@@ -857,7 +862,7 @@ impl SessionTable {
                         key.dst_ip,
                         key.dst_port,
                         removed.closing,
-                        now_ns.saturating_sub(removed.last_seen_ns),
+                        now_ns.saturating_sub(removed_last_seen_ns),
                         removed.expires_after_ns,
                         metadata.is_reverse,
                         removed.origin.as_str(),
@@ -890,7 +895,7 @@ impl SessionTable {
                         // instants from the expiring entry so the
                         // RT_FLOW close frame reports a true StartTime.
                         created_ns: removed.created_ns,
-                        last_seen_ns: removed.last_seen_ns,
+                        last_seen_ns: removed_last_seen_ns,
                         // #2501: harvest the per-direction byte/packet
                         // counters off the entry BEFORE it is dropped
                         // (remove_entry has already returned it). These
@@ -948,12 +953,15 @@ impl SessionTable {
             // pushing a stale-tick wheel entry (Copilot review).
             let new_target_tick = target_tick_for(
                 now_ns,
-                entry.last_seen_ns.saturating_add(entry.expires_after_ns),
+                e_effective_last_seen_ns.saturating_add(entry.expires_after_ns),
             );
             let new_bucket = bucket_for_tick(new_target_tick);
             let entry_mut = self
                 .entry_by_key_mut(&key)
                 .expect("entry was just read via entry_by_key; no concurrent mutation");
+            if entry_mut.last_seen_ns < e_effective_last_seen_ns {
+                entry_mut.last_seen_ns = e_effective_last_seen_ns;
+            }
             let already_queued = hint_still_queued
                 && new_target_tick == entry_mut.wheel_tick
                 && entry_mut.held_wheel_tick == 0;
@@ -1001,9 +1009,7 @@ impl SessionTable {
         let Some(entry) = self.entry_by_key(key) else {
             return false;
         };
-        if !entry.origin.is_peer_synced()
-            || now_ns.saturating_sub(entry.last_seen_ns) <= entry.expires_after_ns
-        {
+        if !entry.origin.is_peer_synced() || !entry.is_idle_crossed(now_ns) {
             return false;
         }
         let epoch = self.current_rg_epoch(entry.metadata.owner_rg_id);
@@ -1078,7 +1084,7 @@ impl SessionTable {
             };
             let tick = entry.wheel_tick;
             let canonical = entry.held_wheel_tick == 0 || entry.held_wheel_tick == tick;
-            let idle_crossed = now_ns.saturating_sub(entry.last_seen_ns) > entry.expires_after_ns;
+            let idle_crossed = entry.is_idle_crossed(now_ns);
             if !(canonical && idle_crossed && tick <= now_tick) {
                 continue;
             }
@@ -1095,7 +1101,8 @@ impl SessionTable {
                     .promote_fence_holds
                     .get(&companion)
                     .is_some_and(|hold| {
-                        hold.armed_last_seen_ns == entry.last_seen_ns && now_ns < hold.until_ns
+                        hold.armed_last_seen_ns == entry.effective_last_seen_ns()
+                            && now_ns < hold.until_ns
                     });
             if active_promote_fence_hold {
                 continue;
@@ -1115,7 +1122,9 @@ impl SessionTable {
         let Some(entry) = self.entry_by_key(key) else {
             return;
         };
-        let natural_expiration = entry.last_seen_ns.saturating_add(entry.expires_after_ns);
+        let natural_expiration = entry
+            .effective_last_seen_ns()
+            .saturating_add(entry.expires_after_ns);
         let expiration_for_schedule = natural_expiration.max(now_ns);
         let new_target_tick = target_tick_for(now_ns, expiration_for_schedule);
         let new_bucket = bucket_for_tick(new_target_tick);
@@ -1184,7 +1193,7 @@ impl SessionTable {
             .expect("HOLD: entry was just read via entry_by_key; no concurrent mutation");
         entry_mut.wheel_tick = scheduled_tick;
         entry_mut.held_wheel_tick = scheduled_tick;
-        entry_mut.held_wheel_last_seen_ns = entry_mut.last_seen_ns;
+        entry_mut.held_wheel_last_seen_ns = entry_mut.effective_last_seen_ns();
         entry_mut.held_wheel_expires_after_ns = entry_mut.expires_after_ns;
         entry_mut.held_wheel_first_held_ns = first_held_ns;
         let bucket = bucket_for_tick(scheduled_tick);
@@ -1386,10 +1395,11 @@ impl SessionTable {
                 // Case-3 `> expires_after` expiry test) → the whole flow is
                 // active; keep this half. Otherwise fall through: both halves
                 // are idle, this one reaps normally.
-                if now_ns.saturating_sub(companion.last_seen_ns) > companion.expires_after_ns {
+                let companion_last_seen = companion.effective_last_seen_ns();
+                if now_ns.saturating_sub(companion_last_seen) > companion.expires_after_ns {
                     return false;
                 }
-                companion.last_seen_ns
+                companion_last_seen
             }
             // No companion (single-entry flow, e.g. a FabricRedirect half with
             // no local reverse, or a half already independently reaped) → no
@@ -1587,7 +1597,8 @@ impl SessionTable {
         if companion.closing || companion.syn_ack_first {
             return false;
         }
-        if now_ns.saturating_sub(companion.last_seen_ns) > companion.expires_after_ns {
+        let companion_last_seen = companion.effective_last_seen_ns();
+        if now_ns.saturating_sub(companion_last_seen) > companion.expires_after_ns {
             return false;
         }
         if self.cache_hit_handshake_progress(key, 0, None).is_none() {
@@ -1602,7 +1613,6 @@ impl SessionTable {
         if !served_reverse {
             return false;
         }
-        let companion_last_seen = companion.last_seen_ns;
         let Some(em) = self.entry_by_key_mut(key) else {
             return false;
         };

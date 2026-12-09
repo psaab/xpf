@@ -108,12 +108,14 @@ are covered by the last bullet):
   preserve the pending tick only while its scheduling inputs are unchanged.
   The worker still sweeps expiry once per second from its poll loop
   (`expire_stale_entries` in `afxdp/worker/loop_body/mod.rs`). Packet lookups
-  enforce the same strict idle
-  deadline and return a miss once
-  `now - last_seen_ns > expires_after_ns`; the stale entry remains for the
-  wheel's physical cleanup (including HA HOLD/SELF-HEAL retention). The former
-  "lazy-delete on lookup" wording is obsolete: lookups reject idle-crossed
-  entries but do not refresh or physically delete them.
+  enforce the same strict idle deadline and return a miss once
+  `now - effective_last_seen_ns > expires_after_ns` (#19301:
+  `effective_last_seen_ns = last_seen_ns.max(last_packet_seen_ns)` on open
+  and non-FINed half-close rows, and `last_seen_ns` alone on RST, TIME_WAIT,
+  and FIN-owning closing rows so fixed close fuses stay intact); the stale
+  entry remains for the wheel's physical cleanup (including HA HOLD/SELF-HEAL
+  retention). The former "lazy-delete on lookup" wording is obsolete: lookups
+  reject idle-crossed entries but do not refresh or physically delete them.
 - `tests.rs` and `*_tests.rs` — co-located unit tests.
 
 ## Timeouts
@@ -1206,12 +1208,29 @@ check and never refreshes, completes or accounts the packet. A cached
 replaying the terminal verdict; it invalidates the stale deny slot and
 falls through, preventing an earlier unsolicited packet's cached reject
 from blackholing or RST-killing a subsequently established reverse flow.
-The probe re-stamps the matched session ONLY once it has gone idle for at
-least `expires_after_ns / SESSION_KEEPALIVE_DIVISOR` (a quarter of its OWN
-timeout). An actively-forwarding cached flow is thus re-stamped whenever
-its idle time crosses `expires_after_ns / N`, keeping its age ~`T/N` in
-steady state regardless of co-resident flow rates, so it can never be
-GC'd mid-flow (reaped only if a real inter-packet gap exceeds `T`).
+The probe re-stamps the matched session's `last_seen_ns` (and re-buckets in
+the timer wheel) ONLY once `now_ns - last_seen_ns` reaches
+`expires_after_ns / SESSION_KEEPALIVE_DIVISOR` (a quarter of its OWN timeout),
+keeping the hot-path wheel-churn throttle intact. Meanwhile every live cache
+hit records `last_packet_seen_ns = last_packet_seen_ns.max(now_ns)` (restored
+on `#15947` dropped-probe rollback). **#19301:** every liveness predicate,
+slow-path lookup, wheel expiry Case 3/4 check, companion retention check, and
+idle-time report (`iter_with_idle*`) consults `effective_last_seen_ns()`:
+- For open sessions and the refresh-eligible non-FINed half of a single-FIN
+  half-close (`!closing || (!reset && !fin_own)`), `effective_last_seen_ns()`
+  folds `last_seen_ns.max(last_packet_seen_ns)`. When a flow stops inside the
+  `T/4` throttle window, it stays live across all lookups/probes past
+  `t0 + T`, wheel Case 4 syncs `last_seen_ns` to `last_packet_seen_ns` (never
+  `now_ns`) and re-buckets to `last_packet_seen_ns + T`, and the session reaps
+  promptly only once the real inter-packet gap exceeds the full timeout `T`.
+- For RST (`reset`), TIME_WAIT (`fin_own && fin_peer`), and the FIN-owning
+  side of a single-FIN half-close (`closing && fin_own`),
+  `effective_last_seen_ns()` returns `last_seen_ns` alone so `#10885`/`#14935`
+  fixed close fuses cannot be slid by `last_packet_seen_ns`; a rare
+  payload-bearing retransmit on `closing && fin_own` (`#14935`) bypasses the
+  `T/4` throttle and stamps `last_seen_ns` directly.
+- `SessionEntry` stays 648 B (`#18722`), with zero locks, allocs, or atomics
+  added to the hot path.
 The liveness check, keepalive and accounting have shared the cache-hit
 record borrow since #14945; today it is the rollback-capable deferring
 probe. An established forward hit costs one session-index lookup in total

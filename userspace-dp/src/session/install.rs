@@ -1196,6 +1196,8 @@ impl SessionTable {
             preserved_held_wheel_expires_after_ns,
             preserved_held_wheel_first_held_ns,
             preserved_node_served,
+            preserved_fin_own,
+            preserved_fin_peer,
         ) = if wire_session_id != 0 {
             match self.entry_by_key(&key) {
                 Some(existing) => {
@@ -1318,9 +1320,31 @@ impl SessionTable {
                                 },
                             }
                         };
+                        // #19301 fold cycle 1: clamp `last_packet_seen_ns` to
+                        // `effective_last_seen_ns()` so an ineligible post-close
+                        // packet timestamp on a `closing && fin_own`, `TIME_WAIT`,
+                        // or `Reset` row (including `WorkerLocalImport`
+                        // `Reset -> Closing` before `carry_close_progress`) never
+                        // leaks across a same-incarnation re-import to slide
+                        // `#10885` fuses or invalidate `#16881`
+                        // `held_wheel_last_seen_ns`.
+                        let clamped_packet_seen = existing
+                            .last_packet_seen_ns
+                            .min(existing.effective_last_seen_ns());
+                        // Preserve locally learned single-FIN direction on a
+                        // same-id `Closing == Closing` re-import while keeping
+                        // `tcp_close_class_wire() == Closing`.
+                        let (keep_fin_own, keep_fin_peer) = if existing.closing
+                            && existing_close == incoming_close
+                            && incoming_close == TcpCloseClass::Closing.to_wire()
+                        {
+                            (existing.fin_own, existing.fin_peer)
+                        } else {
+                            (false, false)
+                        };
                         (
                             Some(existing.last_seen_ns),
-                            Some(existing.last_packet_seen_ns),
+                            Some(clamped_packet_seen),
                             existing.first_held_ns,
                             Some(existing.wheel_tick),
                             Some(existing.held_wheel_tick),
@@ -1328,6 +1352,8 @@ impl SessionTable {
                             Some(existing.held_wheel_expires_after_ns),
                             Some(existing.held_wheel_first_held_ns),
                             preserved_served,
+                            keep_fin_own,
+                            keep_fin_peer,
                         )
                     } else {
                         (
@@ -1340,6 +1366,8 @@ impl SessionTable {
                             None,
                             None,
                             PreservedNodeServed::Fresh,
+                            false,
+                            false,
                         )
                     }
                 }
@@ -1353,6 +1381,8 @@ impl SessionTable {
                     None,
                     None,
                     PreservedNodeServed::Fresh,
+                    false,
+                    false,
                 ),
             }
         } else {
@@ -1366,6 +1396,8 @@ impl SessionTable {
                 None,
                 None,
                 PreservedNodeServed::Fresh,
+                false,
+                false,
             )
         };
         // A primary-liveness frame renews the HOLD ceiling without changing
@@ -1585,8 +1617,10 @@ impl SessionTable {
                 // reads CLOSING, because `closing` is set and neither `reset` nor
                 // both FIN bits are.
                 fin_own: matches!(wire_close, Some(TcpCloseClass::TimeWait))
+                    || preserved_fin_own
                     || (matches!(protocol, PROTO_TCP) && has_fin(tcp_flags)),
-                fin_peer: matches!(wire_close, Some(TcpCloseClass::TimeWait)),
+                fin_peer: matches!(wire_close, Some(TcpCloseClass::TimeWait))
+                    || preserved_fin_peer,
                 // #16881: same-incarnation re-imports preserve both pending
                 // wheel hints, so snapshot resends cannot duplicate ordinary
                 // or held horizon entries.
@@ -2169,7 +2203,7 @@ impl SessionTable {
             origin: removed.origin,
             fabric_redirect_sync: false,
             created_ns: removed.created_ns,
-            last_seen_ns: removed.last_seen_ns,
+            last_seen_ns: removed.effective_last_seen_ns(),
             counters: removed.counters,
             observed_tos: removed.observed_tos,
             observed_tcp_flags: removed.observed_tcp_flags,

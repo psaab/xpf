@@ -773,8 +773,7 @@ impl SessionTable {
     /// colliding forward-wire candidate.
     pub(crate) fn has_session_hit_at(&self, key: &SessionKey, now_ns: u64) -> bool {
         if let Some(record) = self.probe_record_with_origin(key) {
-            return now_ns.saturating_sub(record.entry.last_seen_ns)
-                <= record.entry.expires_after_ns;
+            return !record.entry.is_idle_crossed(now_ns);
         }
 
         let Some(bucket) = self.forward_wire_index.get(key) else {
@@ -787,7 +786,7 @@ impl SessionTable {
             let entry = &record.entry;
             if entry.metadata.is_reverse
                 || forward_wire_key(&record.key, entry.decision.nat) != *key
-                || now_ns.saturating_sub(entry.last_seen_ns) > entry.expires_after_ns
+                || entry.is_idle_crossed(now_ns)
             {
                 continue;
             }
@@ -811,7 +810,7 @@ impl SessionTable {
         now_ns: u64,
     ) -> Option<(bool, bool, bool, bool)> {
         let live = |entry: &SessionEntry| {
-            (now_ns.saturating_sub(entry.last_seen_ns) <= entry.expires_after_ns).then_some((
+            (!entry.is_idle_crossed(now_ns)).then_some((
                 entry.established,
                 entry.handshake_pending,
                 entry.syn_ack_first,
@@ -884,7 +883,7 @@ impl SessionTable {
         now_ns: u64,
     ) -> Option<(SessionLookup, SessionOrigin)> {
         let record = self.probe_record_with_origin(key)?;
-        if now_ns.saturating_sub(record.entry.last_seen_ns) > record.entry.expires_after_ns {
+        if record.entry.is_idle_crossed(now_ns) {
             return None;
         }
         Some((self.lookup_snapshot_from(record), record.entry.origin))
@@ -899,7 +898,7 @@ impl SessionTable {
         let Some(record) = self.probe_record_with_origin(key) else {
             return SessionExpiryProbe::Absent;
         };
-        if now_ns.saturating_sub(record.entry.last_seen_ns) > record.entry.expires_after_ns {
+        if record.entry.is_idle_crossed(now_ns) {
             return SessionExpiryProbe::IdleCrossed;
         }
         SessionExpiryProbe::Live((self.lookup_snapshot_from(record), record.entry.origin))
@@ -919,7 +918,7 @@ impl SessionTable {
         let Some(record) = self.probe_record_with_origin(key) else {
             return SessionExpiryProbe::Absent;
         };
-        if now_ns.saturating_sub(record.entry.last_seen_ns) > record.entry.expires_after_ns {
+        if record.entry.is_idle_crossed(now_ns) {
             return SessionExpiryProbe::IdleCrossed;
         }
         SessionExpiryProbe::Live((
@@ -1000,7 +999,7 @@ impl SessionTable {
         // `probe_record_with_origin` returns reverse records, rejected
         // by the non-reverse checks.
         if let Some(record) = self.probe_record_with_origin(wire_key)
-            && now_ns.saturating_sub(record.entry.last_seen_ns) <= record.entry.expires_after_ns
+            && !record.entry.is_idle_crossed(now_ns)
             && !matches!(record.entry.origin, SessionOrigin::SyncImport | SessionOrigin::SharedMaterialize)
             && !record.entry.metadata.is_reverse
             && !record.entry.closing
@@ -1160,7 +1159,7 @@ impl SessionTable {
             // remains the owner of physical removal (and HA HOLD/SELF-HEAL
             // retention), but an idle-crossed entry cannot be re-admitted by
             // traffic before that sweep runs.
-            if now_ns.saturating_sub(record.entry.last_seen_ns) > record.entry.expires_after_ns {
+            if record.entry.is_idle_crossed(now_ns) {
                 return SessionExpiryProbe::IdleCrossed;
             }
             let is_tcp = matches!(key.protocol, PROTO_TCP);
@@ -1752,7 +1751,7 @@ impl SessionTable {
                     || !ipsec_reply_alias_keys(&record.key, entry.decision.nat)
                         .iter()
                         .any(|alias| alias == &probe)
-                    || now_ns.saturating_sub(entry.last_seen_ns) > entry.expires_after_ns
+                    || entry.is_idle_crossed(now_ns)
                 {
                     continue;
                 }
@@ -1885,7 +1884,7 @@ impl SessionTable {
             {
                 continue;
             }
-            if now_ns.saturating_sub(entry.last_seen_ns) > entry.expires_after_ns {
+            if entry.is_idle_crossed(now_ns) {
                 idle_crossed = true;
                 continue;
             }
@@ -1952,7 +1951,7 @@ impl SessionTable {
             {
                 continue;
             }
-            if now_ns.saturating_sub(entry.last_seen_ns) > entry.expires_after_ns {
+            if entry.is_idle_crossed(now_ns) {
                 continue;
             }
             if let Some(previous) = candidate {
@@ -2004,7 +2003,7 @@ impl SessionTable {
                 || entry.handshake_pending
                 || crate::session::is_quarantined_routing_domain(record.key.routing_domain)
                 || !reply_matches_forward_session(&record.key, entry.decision.nat, reply_key)
-                || now_ns.saturating_sub(entry.last_seen_ns) > entry.expires_after_ns
+                || entry.is_idle_crossed(now_ns)
             {
                 continue;
             }
@@ -2059,9 +2058,7 @@ impl SessionTable {
             let entry = &record.entry;
             if entry.metadata.is_reverse
                 || !reply_matches_forward_session(&record.key, entry.decision.nat, probe)
-                || now_ns.is_some_and(|now| {
-                    now.saturating_sub(entry.last_seen_ns) > entry.expires_after_ns
-                })
+                || now_ns.is_some_and(|now| entry.is_idle_crossed(now))
             {
                 continue;
             }
@@ -2261,7 +2258,7 @@ impl SessionTable {
             {
                 continue;
             }
-            if now_ns.is_some_and(|now| now.saturating_sub(entry.last_seen_ns) > entry.expires_after_ns) {
+            if now_ns.is_some_and(|now| entry.is_idle_crossed(now)) {
                 idle_crossed = true;
                 continue;
             }
@@ -2361,7 +2358,7 @@ impl SessionTable {
                 &self.entries.get(handle as usize)?.entry
             }
         };
-        if now_ns.saturating_sub(entry.last_seen_ns) > entry.expires_after_ns {
+        if entry.is_idle_crossed(now_ns) {
             return None;
         }
         Some(entry.metadata.ingress_zone == arrival_zone)
@@ -2390,7 +2387,7 @@ impl SessionTable {
             return true;
         }
         if let Some(record) = self.probe_record_with_origin(wire_key)
-            && now_ns.saturating_sub(record.entry.last_seen_ns) <= record.entry.expires_after_ns
+            && !record.entry.is_idle_crossed(now_ns)
             && record.entry.fabric_established
             && !record.entry.metadata.is_reverse
             && !record.entry.closing
@@ -2429,7 +2426,7 @@ impl SessionTable {
             return Some(entry.decision);
         }
         if let Some(record) = self.probe_record_with_origin(wire_key)
-            && now_ns.saturating_sub(record.entry.last_seen_ns) <= record.entry.expires_after_ns
+            && !record.entry.is_idle_crossed(now_ns)
             && record.entry.fabric_established
             && !record.entry.metadata.is_reverse
             && !record.entry.closing
@@ -3074,7 +3071,7 @@ impl SessionTable {
         for (key, handle) in &self.key_to_handle {
             if let Some(record) = self.entries.get(*handle as usize) {
                 let entry = &record.entry;
-                let idle_ns = now_ns.saturating_sub(entry.last_seen_ns);
+                let idle_ns = now_ns.saturating_sub(entry.effective_last_seen_ns());
                 f(
                     key,
                     entry.decision,
@@ -3234,7 +3231,7 @@ impl SessionTable {
         for idx in start..end {
             if let Some(record) = self.entries.get(idx) {
                 let entry = &record.entry;
-                let idle_ns = now_ns.saturating_sub(entry.last_seen_ns);
+                let idle_ns = now_ns.saturating_sub(entry.effective_last_seen_ns());
                 // #8125: the entry's OWN window, so the refresh can correct the
                 // `Timeout:` column the publisher stamped with a constant. Read
                 // here rather than looked up again by the callback: the walk
@@ -3387,7 +3384,7 @@ where
         if entry.metadata.is_reverse
             || l3_reverse_fragment_index_key(forward_reply_key) != *index_key
             || (exact && forward_reply_key.protocol != reply_key.protocol)
-            || now_ns.saturating_sub(entry.last_seen_ns) > entry.expires_after_ns
+            || entry.is_idle_crossed(now_ns)
         {
             continue;
         }
