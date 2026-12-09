@@ -821,22 +821,6 @@ pub(super) fn acquire_persistent_inbound_hold(
     None
 }
 
-/// #15111: drop an inbound hold that will not be anchored by a session.
-pub(super) fn rollback_persistent_inbound_hold(
-    forwarding: &crate::afxdp::ForwardingState,
-    hold: Option<crate::nat::PersistentSourceKey>,
-    now_ns: u64,
-) {
-    let Some(key) = hold else {
-        return;
-    };
-    for rule in &forwarding.source_nat_rules {
-        if rule.pool_mode {
-            rule.pool_allocator.rollback_persistent_inbound(key, now_ns);
-        }
-    }
-}
-
 /// Roll back a reference already acquired from a recorded owner.
 pub(super) fn rollback_recorded_persistent_inbound_hold(
     forwarding: &crate::afxdp::ForwardingState,
@@ -851,6 +835,59 @@ pub(super) fn rollback_recorded_persistent_inbound_hold(
         Some(hold),
         now_ns,
     );
+}
+
+/// #19299: single-consume ownership guard for a persistent-NAT inbound lease
+/// hold acquired during one session-miss descriptor iteration.
+///
+/// Structural invariants (zero heap, zero locks, zero release overhead):
+/// - Cannot be constructed from an unacquired lookup key
+///   (`PersistentSourceKey`); only [`Self::acquire`] can mint it after
+///   incrementing `inbound_flows`.
+/// - Non-`Copy`, non-`Clone`: every exit either transfers ownership to a
+///   committed session via [`Self::commit`] or rolls back the exact recorded
+///   `(allocator_id, incarnation)` hold at most once via [`Self::rollback`].
+/// - In debug/test builds, dropping an unconsumed hold panics immediately so
+///   no future refusal exit can silently leak an acquired reference.
+#[derive(Debug)]
+pub(super) struct AcquiredPersistentInboundHold {
+    hold: Option<crate::nat::PersistentLeaseHold>,
+}
+
+impl AcquiredPersistentInboundHold {
+    #[inline]
+    pub(super) fn acquire(
+        forwarding: &crate::afxdp::ForwardingState,
+        candidate_key: Option<crate::nat::PersistentSourceKey>,
+        decision_nat: crate::nat::NatDecision,
+        now_ns: u64,
+    ) -> Self {
+        Self {
+            hold: acquire_persistent_inbound_hold(forwarding, candidate_key, decision_nat, now_ns),
+        }
+    }
+
+    #[inline]
+    pub(super) fn commit(&mut self) -> Option<crate::nat::PersistentLeaseHold> {
+        self.hold.take()
+    }
+
+    #[inline]
+    pub(super) fn rollback(&mut self, forwarding: &crate::afxdp::ForwardingState, now_ns: u64) {
+        if let Some(hold) = self.hold.take() {
+            rollback_recorded_persistent_inbound_hold(forwarding, Some(hold), now_ns);
+        }
+    }
+}
+
+impl Drop for AcquiredPersistentInboundHold {
+    #[inline]
+    fn drop(&mut self) {
+        debug_assert!(
+            self.hold.is_none(),
+            "AcquiredPersistentInboundHold dropped without commit() or rollback()"
+        );
+    }
 }
 // #17190 fold (B3): the routed-pair store (`note_admission_to_zone` below)
 // is restored loop-visible state, NOT the burn-down's inert
@@ -2813,8 +2850,14 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 let mut pre_routing_dnat_counter: Option<
                     std::sync::Arc<crate::nat::NatRuleCounter>,
                 > = None;
-                // #15111: persistent lease key held by an inbound session installed in this miss iteration (allocator resolved at install time).
-                let mut persistent_lease_hold_outer: Option<crate::nat::PersistentSourceKey> = None;
+                // #15111/#19299: read-only candidate persistent lease key from
+                // pre-routing DNAT lookup. NO `inbound_flows` reference has
+                // been acquired yet; a hold is only minted when consumed by
+                // `acquire_persistent_inbound_hold` or
+                // `AcquiredPersistentInboundHold::acquire`. Never roll back
+                // this unacquired key on drop.
+                let mut persistent_inbound_lease_key: Option<crate::nat::PersistentSourceKey> =
+                    None;
                 // #3918/#5147: snapshot EVERY shard's neighbor-MAC-change
                 // epoch BEFORE the neighbor MAC that backs this packet's
                 // forwarding decision is resolved. `resolve_flow_session_
@@ -5086,8 +5129,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 pre_routing_dnat_counter = counter;
                                 Some(decision)
                             }
-                            PreroutingDnatVerdict::Persistent(decision, lease_hold) => {
-                                persistent_lease_hold_outer = lease_hold;
+                            PreroutingDnatVerdict::Persistent(decision, lease_key) => {
+                                persistent_inbound_lease_key = lease_key;
                                 Some(decision)
                             }
                             PreroutingDnatVerdict::Poisoned(counter) => {
@@ -6101,14 +6144,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     dbg_count!(telemetry.dbg.local += 1);
                                     dbg_count!(telemetry.dbg.policy_deny += 1);
                                     telemetry.counters.touched = true;
-                                    if let Some(hold_key) = persistent_lease_hold_outer.take() {
-                                        rollback_persistent_inbound_hold(
-                                            worker_ctx.forwarding,
-                                            Some(hold_key),
-
-                                            now_ns,
-                                        );
-                                    }
+                                    // #19299: no hold was acquired yet; discard
+                                    // the read-only lookup key without rollback.
+                                    let _ = persistent_inbound_lease_key.take();
                                     binding.scratch.scratch_recycle.push(desc.addr);
                                     continue;
                                 }
@@ -7054,15 +7092,14 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 // #15111: host-local inbound session anchors the lease hold.
                                 if let Some(hold) = acquire_persistent_inbound_hold(
                                     worker_ctx.forwarding,
-                                    persistent_lease_hold_outer,
+                                    persistent_inbound_lease_key.take(),
                                     decision.nat,
                                     now_ns,
                                 ) {
-                                        sessions.set_persistent_lease_hold(
-                                            &flow.forward_key,
-                                            Some(hold),
-                                        );
-                                    persistent_lease_hold_outer = None;
+                                    sessions.set_persistent_lease_hold(
+                                        &flow.forward_key,
+                                        Some(hold),
+                                    );
                                 }
                                 telemetry.counters.session_creates += 1;
                                 dbg_count!(telemetry.dbg.session_create += 1);
@@ -7154,14 +7191,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 );
                             } else {
                                 sessions.note_admission_refused();
-                                if let Some(hold_key) = persistent_lease_hold_outer.take() {
-                                    rollback_persistent_inbound_hold(
-                                        worker_ctx.forwarding,
-                                        Some(hold_key),
-
-                                        now_ns,
-                                    );
-                                }
+                                // #19299: LocalMiss install refused before any
+                                // persistent inbound hold was acquired.
+                                let _ = persistent_inbound_lease_key.take();
                                 binding.scratch.scratch_recycle.push(desc.addr);
                                 continue;
                             }
@@ -7520,17 +7552,14 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     }
                                     None
                                 };
-                                // #15111/#16619: final NAT is composed; take the inbound lease hold whenever the persistent lookup admitted the flow and rewrite_dst survives composition (SNAT's remote-keyed lease does not cover it).
+                                // #15111/#16619/#19299: final NAT is composed; take the inbound lease hold whenever the persistent lookup admitted the flow and rewrite_dst survives composition (SNAT's remote-keyed lease does not cover it).
                                 let mut persistent_inbound_acquired =
-                                    acquire_persistent_inbound_hold(
+                                    AcquiredPersistentInboundHold::acquire(
                                         worker_ctx.forwarding,
-                                        persistent_lease_hold_outer,
+                                        persistent_inbound_lease_key.take(),
                                         decision.nat,
                                         now_ns,
                                     );
-                                if persistent_inbound_acquired.is_some() {
-                                    persistent_lease_hold_outer = None;
-                                }
                                 // #12904: allocation composed the final NAT
                                 // tuple (SNAT/NPTv6/NAT64 translated source),
                                 // which can match a selector pair the
@@ -7580,14 +7609,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         now_ns,
                                         worker_id,
                                     );
-                                    if persistent_inbound_acquired.is_some() {
-                                        rollback_recorded_persistent_inbound_hold(
-                                            worker_ctx.forwarding,
-                                            persistent_inbound_acquired,
-                                            now_ns,
-                                        );
-                                        persistent_inbound_acquired = None;
-                                    }
+                                    persistent_inbound_acquired
+                                        .rollback(worker_ctx.forwarding, now_ns);
                                     dbg_count!(telemetry.dbg.policy_deny += 1);
                                     telemetry.counters.record_transit_ipsec_fence_drop();
                                     binding.scratch.scratch_recycle.push(desc.addr);
@@ -7653,14 +7676,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         now_ns,
                                         worker_id,
                                     );
-                                    if persistent_inbound_acquired.is_some() {
-                                        rollback_recorded_persistent_inbound_hold(
-                                            worker_ctx.forwarding,
-                                            persistent_inbound_acquired,
-                                            now_ns,
-                                        );
-                                        persistent_inbound_acquired = None;
-                                    }
+                                    persistent_inbound_acquired
+                                        .rollback(worker_ctx.forwarding, now_ns);
                                     binding.scratch.scratch_forwards.push(request);
                                     // #14831: consume the descriptor, as on
                                     // session hits. The prebuilt reply owns
@@ -7686,14 +7703,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         now_ns,
                                         worker_id,
                                     );
-                                    if persistent_inbound_acquired.is_some() {
-                                        rollback_recorded_persistent_inbound_hold(
-                                            worker_ctx.forwarding,
-                                            persistent_inbound_acquired,
-                                            now_ns,
-                                        );
-                                        persistent_inbound_acquired = None;
-                                    }
+                                    persistent_inbound_acquired
+                                        .rollback(worker_ctx.forwarding, now_ns);
                                     binding.scratch.scratch_recycle.push(desc.addr);
                                     continue;
                                 } else {
@@ -7820,14 +7831,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         && (!admission_allowed || !shed_teardown_allowed)
                                     {
                                         sessions.note_admission_refused();
-                                        if persistent_inbound_acquired.is_some() {
-                                            rollback_recorded_persistent_inbound_hold(
-                                                worker_ctx.forwarding,
-                                                persistent_inbound_acquired,
-                                                now_ns,
-                                            );
-                                            persistent_inbound_acquired = None;
-                                        }
+                                        persistent_inbound_acquired
+                                            .rollback(worker_ctx.forwarding, now_ns);
                                         rollback_source_nat_allocation_for_worker(
                                             &worker_ctx.forwarding.iface_nat_allocators,
                                             &worker_ctx.forwarding.source_nat_rules,
@@ -7981,14 +7986,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             Ok(permits) => permits,
                                             Err(_) => {
                                                 sessions.note_admission_refused();
-                                                if persistent_inbound_acquired.is_some() {
-                                                    rollback_recorded_persistent_inbound_hold(
-                                                        worker_ctx.forwarding,
-                                                        persistent_inbound_acquired,
-                                                        now_ns,
-                                                    );
-                                                    persistent_inbound_acquired = None;
-                                                }
+                                                persistent_inbound_acquired
+                                                    .rollback(worker_ctx.forwarding, now_ns);
                                                 rollback_source_nat_allocation_for_worker(
                                                     &worker_ctx.forwarding.iface_nat_allocators,
                                                     &worker_ctx.forwarding.source_nat_rules,
@@ -8099,11 +8098,11 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             .expect("successful forward install has a table entry")
                                     });
                                     if forward_installed {
-                                        if let Some(hold) = persistent_inbound_acquired {
-                                                sessions.set_persistent_lease_hold(
-                                                    &flow.forward_key,
-                                                    Some(hold),
-                                                );
+                                        if let Some(hold) = persistent_inbound_acquired.commit() {
+                                            sessions.set_persistent_lease_hold(
+                                                &flow.forward_key,
+                                                Some(hold),
+                                            );
                                         }
                                     }
                                     if forward_installed {
@@ -8136,14 +8135,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             "forward install failed after can_admit preflight"
                                         );
                                         sessions.note_install_partial();
-                                        if persistent_inbound_acquired.is_some() {
-                                            rollback_recorded_persistent_inbound_hold(
-                                                worker_ctx.forwarding,
-                                                persistent_inbound_acquired,
-                                                now_ns,
-                                            );
-                                            persistent_inbound_acquired = None;
-                                        }
+                                        persistent_inbound_acquired
+                                            .rollback(worker_ctx.forwarding, now_ns);
                                         rollback_source_nat_allocation_for_worker(
                                             &worker_ctx.forwarding.iface_nat_allocators,
                                             &worker_ctx.forwarding.source_nat_rules,
@@ -8396,14 +8389,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         // release any allocation. No-op for the
                                         // DNS fast-path (its guard requires no
                                         // NAT).
-                                        if persistent_inbound_acquired.is_some() {
-                                            rollback_recorded_persistent_inbound_hold(
-                                                worker_ctx.forwarding,
-                                                persistent_inbound_acquired,
-                                                now_ns,
-                                            );
-                                            persistent_inbound_acquired = None;
-                                        }
+                                        persistent_inbound_acquired
+                                            .rollback(worker_ctx.forwarding, now_ns);
                                         rollback_source_nat_allocation_for_worker(
                                             &worker_ctx.forwarding.iface_nat_allocators,
                                             &worker_ctx.forwarding.source_nat_rules,
@@ -8701,14 +8688,10 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 // resolved from the POST-translation dst port
                                 // (#2520/#3058) so a DNAT'd deny logs the inside
                                 // app, not UNKNOWN(pre-NAT port).
-                                if persistent_lease_hold_outer.is_some() {
-                                    rollback_persistent_inbound_hold(
-                                        worker_ctx.forwarding,
-                                        persistent_lease_hold_outer,
-                                        now_ns,
-                                    );
-                                    persistent_lease_hold_outer = None;
-                                }
+                                // #19299: transit policy deny/reject occurs
+                                // before any persistent inbound hold is
+                                // acquired; discard the read-only lookup key.
+                                let _ = persistent_inbound_lease_key.take();
                                 let policy_app_id = resolve_policy_deny_app_id(
                                     &worker_ctx.forwarding.app_catalog,
                                     flow,
@@ -9006,7 +8989,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                 );
                                                 if let Some(hold) = acquire_persistent_inbound_hold(
                                                     worker_ctx.forwarding,
-                                                    persistent_lease_hold_outer,
+                                                    persistent_inbound_lease_key.take(),
                                                     decision.nat,
                                                     now_ns,
                                                 ) {
@@ -9014,7 +8997,6 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                         &flow.forward_key,
                                                         Some(hold),
                                                     );
-                                                    persistent_lease_hold_outer = None;
                                                 }
                                             }
                                         } else {
@@ -9213,15 +9195,14 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             // #15111: punt seed anchors the inbound hold.
                                             if let Some(hold) = acquire_persistent_inbound_hold(
                                                 worker_ctx.forwarding,
-                                                persistent_lease_hold_outer,
+                                                persistent_inbound_lease_key.take(),
                                                 decision.nat,
                                                 now_ns,
                                             ) {
-                                                    sessions.set_persistent_lease_hold(
-                                                        &flow.forward_key,
-                                                        Some(hold),
-                                                    );
-                                                persistent_lease_hold_outer = None;
+                                                sessions.set_persistent_lease_hold(
+                                                    &flow.forward_key,
+                                                    Some(hold),
+                                                );
                                             }
                                         }
                                     } else {
@@ -12969,12 +12950,12 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 // so the shared slow-path boundary drops it
                                 // fail-closed with `slow_path_ingress_identity_lost`
                                 // without leaking a session or NAT slot. Note:
-                                // `persistent_lease_hold_outer` has NOT been
+                                // `persistent_inbound_lease_key` has NOT been
                                 // acquired yet (acquisition happens only after
-                                // `pending_installed`), so clear it without calling
-                                // `rollback_persistent_inbound_hold`.
+                                // `pending_installed`), so discard it without
+                                // rolling back any lease hold.
                                 if egress_is_lladdrless && !lladdrless_main_admitted {
-                                    let _ = persistent_lease_hold_outer.take();
+                                    let _ = persistent_inbound_lease_key.take();
                                     missing_neighbor_slow_path_decision = Some(decision);
                                     break 'missing_neighbor StageOutcome::Continue(());
                                 }
@@ -12989,7 +12970,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         Some(true)
                                     )
                                 {
-                                    let _ = persistent_lease_hold_outer.take();
+                                    let _ = persistent_inbound_lease_key.take();
                                     if let Some(flow) = flow.as_ref()
                                         && let Some(request) = build_local_time_exceeded_request(
                                             packet_frame,
@@ -13496,15 +13477,10 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                 worker_id,
                                             );
                                         }
-                                        if let Some(hold_key) =
-                                            persistent_lease_hold_outer.take()
-                                        {
-                                            rollback_persistent_inbound_hold(
-                                                worker_ctx.forwarding,
-                                                Some(hold_key),
-                                                now_ns,
-                                            );
-                                        }
+                                        // #19299: no persistent inbound hold
+                                        // was acquired before the selector
+                                        // fence; discard the candidate key.
+                                        let _ = persistent_inbound_lease_key.take();
                                         dbg_count!(telemetry.dbg.policy_deny += 1);
                                         telemetry.counters.record_transit_ipsec_fence_drop();
                                         break 'missing_neighbor StageOutcome::RecycleAndContinue;
@@ -13544,7 +13520,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                     worker_id,
                                                 );
                                             }
-                                            let _ = persistent_lease_hold_outer.take();
+                                            let _ = persistent_inbound_lease_key.take();
                                             record_exception(
                                                 worker_ctx.recent_exceptions,
                                                 &worker_ctx.ident,
@@ -13581,7 +13557,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                         worker_id,
                                                     );
                                                 }
-                                                let _ = persistent_lease_hold_outer.take();
+                                                let _ = persistent_inbound_lease_key.take();
                                                 break 'missing_neighbor
                                                     StageOutcome::RecycleAndContinue;
                                             }
@@ -13763,7 +13739,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     if pending_installed
                                         && let Some(hold) = acquire_persistent_inbound_hold(
                                             worker_ctx.forwarding,
-                                            persistent_lease_hold_outer,
+                                            persistent_inbound_lease_key.take(),
                                             pending_decision.nat,
                                             now_ns,
                                         )
@@ -13772,7 +13748,6 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             &flow.forward_key,
                                             Some(hold),
                                         );
-                                        persistent_lease_hold_outer = None;
                                     }
                                     let pending_install_info = pending_installed.then(|| {
                                         sessions
@@ -14016,15 +13991,10 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         // and drop the frame instead of
                                         // buffering it for replay.
                                         seed_install_refused = true;
-                                        if let Some(hold_key) =
-                                            persistent_lease_hold_outer.take()
-                                        {
-                                            rollback_persistent_inbound_hold(
-                                                worker_ctx.forwarding,
-                                                Some(hold_key),
-                                                now_ns,
-                                            );
-                                        }
+                                        // #19299: seed install failed before
+                                        // any persistent inbound hold was
+                                        // acquired; discard the candidate key.
+                                        let _ = persistent_inbound_lease_key.take();
                                         rollback_source_nat_allocation_for_worker(
                                             &worker_ctx.forwarding.iface_nat_allocators,
                                             &worker_ctx.forwarding.source_nat_rules,

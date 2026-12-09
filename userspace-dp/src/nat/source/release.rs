@@ -240,16 +240,6 @@ pub(crate) fn release_persistent_inbound_for_session(
     }
 }
 
-/// #15111: rollback twin of `release_persistent_inbound_for_session`.
-pub(crate) fn rollback_persistent_inbound_for_session(
-    rules: &[SourceNatRule],
-    key: &crate::session::SessionKey,
-    nat: NatDecision,
-    now_ns: u64,
-) {
-    release_persistent_inbound_for_session(rules, key, nat, now_ns);
-}
-
 /// #16615: release for a session whose recorded hold is known (ExpiredSession
 /// or live entry). Recorded hold wins; only sessions with no recorded hold
 /// (legacy/pre-fix entries) fall back to re-derivation from arrival domain.
@@ -362,32 +352,6 @@ pub(crate) fn release_synced_source_nat_allocation_untracked_preserving_persiste
     )
 }
 
-pub(crate) fn rollback_source_nat_allocation_for_worker_with_hold(
-    iface_allocs: &InterfaceNatAllocators,
-    rules: &[SourceNatRule],
-    key: &crate::session::SessionKey,
-    nat: NatDecision,
-    is_reverse: bool,
-    now_ns: u64,
-    worker_id: u32,
-    hold: Option<crate::nat::PersistentLeaseHold>,
-) {
-    if !is_reverse {
-        // rollback is same allocator op as release for persistent holds
-        release_persistent_inbound_with_hold(rules, key, nat, hold, now_ns);
-    }
-    release_source_nat_allocation_with_mode(
-        iface_allocs,
-        rules,
-        key,
-        nat,
-        is_reverse,
-        now_ns,
-        true,
-        NatHolder::Worker(worker_id),
-    );
-}
-
 /// Roll back an UNTRACKED (single-holder) source-NAT allocation. See
 /// [`release_synced_source_nat_allocation_untracked`]; production paths use
 /// [`rollback_source_nat_allocation_for_worker`].
@@ -420,6 +384,13 @@ pub(crate) fn rollback_source_nat_allocation(
 
 /// #6211 F2: roll back THIS worker's hold on a source-NAT allocation. The
 /// holder-aware twin of [`rollback_source_nat_allocation`].
+///
+/// #19299: rolls back ONLY the outbound source-NAT allocation (`rewrite_src`),
+/// NEVER a persistent-NAT inbound DNAT lease hold. Inbound persistent holds are
+/// acquired explicitly as recorded [`crate::nat::PersistentLeaseHold`] tokens
+/// and rolled back exclusively via [`rollback_recorded_persistent_inbound`];
+/// re-deriving a bare key here both double-released after a recorded rollback
+/// and stripped another live session's hold on pre-acquire refusal exits.
 pub(crate) fn rollback_source_nat_allocation_for_worker(
     // #6751: see `release_source_nat_allocation`.
     iface_allocs: &InterfaceNatAllocators,
@@ -430,10 +401,6 @@ pub(crate) fn rollback_source_nat_allocation_for_worker(
     now_ns: u64,
     worker_id: u32,
 ) {
-    // #15111: undo a failed inbound install's lease hold (see release twin).
-    if !is_reverse {
-        rollback_persistent_inbound_for_session(rules, key, nat, now_ns);
-    }
     release_source_nat_allocation_with_mode(
         iface_allocs,
         rules,

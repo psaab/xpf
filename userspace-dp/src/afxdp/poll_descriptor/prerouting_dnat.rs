@@ -36,13 +36,15 @@ use crate::nat::PersistentInbound;
 ///   once at a committed session install (#2218), except for the
 ///   `Poisoned` arm, which the caller charges at the drop because no
 ///   session is ever installed (#16483).
-/// - `Persistent` carries the lease key the caller holds for the
-///   installed session's lifetime (#15111).
+/// - `Persistent` carries the read-only candidate lease key (#15111/#19299):
+///   no `inbound_flows` hold is taken here; the caller acquires an explicit
+///   hold only when committing/admitting an anchoring session.
 #[derive(Clone, Debug)]
 pub(in crate::afxdp) enum PreroutingDnatVerdict {
     /// Static-NAT (1:1) translation won.
     Static(NatDecision, Option<Arc<crate::nat::NatRuleCounter>>),
-    /// A live persistent-NAT lease admitted the packet.
+    /// A live persistent-NAT lease admitted the packet (read-only candidate key,
+    /// no hold taken yet).
     Persistent(NatDecision, Option<crate::nat::PersistentSourceKey>),
     /// The dynamic DNAT pool table translated the packet.
     Dynamic(NatDecision, Option<Arc<crate::nat::NatRuleCounter>>),
@@ -213,7 +215,7 @@ fn prerouting_dnat_verdict_inner(
     // ingress-keyed; under ambiguous provenance the reader is skipped.
     if !scope_ambiguous {
         let mut persistent_dnat = None;
-        let mut persistent_lease_hold: Option<crate::nat::PersistentSourceKey> = None;
+        let mut persistent_lease_key: Option<crate::nat::PersistentSourceKey> = None;
         let mut persistent_dnat_denied = false;
         for rule in &forwarding.source_nat_rules {
             if !rule.persistent_nat || !rule.pool_mode {
@@ -300,7 +302,7 @@ fn prerouting_dnat_verdict_inner(
                         persistent_dnat_denied = true;
                     } else {
                         if persistent_dnat.is_none() {
-                            persistent_lease_hold = lease_key;
+                            persistent_lease_key = lease_key;
                         }
                         persistent_dnat = Some(candidate);
                     }
@@ -311,7 +313,7 @@ fn prerouting_dnat_verdict_inner(
             return PreroutingDnatVerdict::Denied;
         }
         if let Some(decision) = persistent_dnat {
-            return PreroutingDnatVerdict::Persistent(decision, persistent_lease_hold);
+            return PreroutingDnatVerdict::Persistent(decision, persistent_lease_key);
         }
     }
     // Dynamic DNAT pool last. #14947: a poisoned DNAT claim drops the

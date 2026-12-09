@@ -3041,10 +3041,6 @@ impl PortAllocator {
         }
         true
     }
-    /// #15111: rollback an inbound hold for a failed install (same as release).
-    pub(crate) fn rollback_persistent_inbound(&self, key: PersistentSourceKey, now_ns: u64) {
-        self.release_persistent_inbound(key, now_ns);
-    }
 
     /// Resolve an unsolicited packet addressed to a persistent NAT tuple.
     /// A leased tuple with no matching remote permission is terminally denied.
@@ -3297,6 +3293,15 @@ impl PortAllocator {
     #[cfg(test)]
     pub(crate) fn debug_persistent_by_source_scans(&self) -> usize {
         PERSISTENT_BY_SOURCE_SCANS.with(|c| c.get())
+    }
+
+    /// #19299 test seam: whether `key` currently sits in the idle expiry index.
+    #[cfg(test)]
+    pub(crate) fn debug_lease_in_expiry_index(&self, key: PersistentSourceKey) -> bool {
+        self.read_live()
+            .lease_expirations
+            .iter()
+            .any(|(_, k)| *k == key)
     }
 
     /// Test-only: identity of the shared allocator state, for proving a
