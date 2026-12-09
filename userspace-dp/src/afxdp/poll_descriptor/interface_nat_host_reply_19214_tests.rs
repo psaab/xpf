@@ -282,6 +282,11 @@ fn ipv4_tcp_replies_delegate_and_unsolicited_syn_drops_19214() {
             "{label}: reply must reinject via dedicated HostReply (xpf-usp2)"
         );
         assert_eq!(
+            reinjector.adjudicated_status().queued_packets,
+            0,
+            "{label}: reply must NOT share Adjudicated (xpf-usp1 q0)"
+        );
+        assert_eq!(
             reinjector.delegated_status().queued_packets,
             0,
             "{label}: reply must NOT share Delegated (xpf-usp1)"
@@ -319,6 +324,7 @@ fn ipv4_tcp_replies_delegate_and_unsolicited_syn_drops_19214() {
         );
         assert_eq!(dbg.host_inbound_deny, 1, "{label}: host_inbound_deny");
         assert_eq!(reinjector.host_reply_status().queued_packets, 0, "{label}");
+        assert_eq!(reinjector.adjudicated_status().queued_packets, 0, "{label}");
         assert_eq!(reinjector.delegated_status().queued_packets, 0, "{label}");
         assert_eq!(reinjector.status().queued_packets, 0, "{label}");
         assert_eq!(sessions.len(), 0, "{label}: must NOT install a session");
@@ -345,6 +351,7 @@ fn ipv4_udp_reply_delegates_on_ping_only_interface_nat_19214() {
         1,
         "UDP reply must reinject via HostReply (xpf-usp2)"
     );
+    assert_eq!(reinjector.adjudicated_status().queued_packets, 0);
     assert_eq!(reinjector.delegated_status().queued_packets, 0);
     assert_eq!(reinjector.status().queued_packets, 0);
     assert_eq!(sessions.len(), 0);
@@ -373,6 +380,7 @@ fn ipv6_tcp_and_udp_replies_delegate_and_syn_drops_19214() {
             run_one_packet(&forwarding, WAN_IFINDEX as i32, "reth0.80", &frame, meta);
         assert_eq!(batch.host_inbound_denied_packets, 0, "{label}");
         assert_eq!(reinjector.host_reply_status().queued_packets, 1, "{label}");
+        assert_eq!(reinjector.adjudicated_status().queued_packets, 0, "{label}");
         assert_eq!(reinjector.delegated_status().queued_packets, 0, "{label}");
         assert_eq!(reinjector.status().queued_packets, 0, "{label}");
         assert_eq!(sessions.len(), 0, "{label}");
@@ -389,6 +397,7 @@ fn ipv6_tcp_and_udp_replies_delegate_and_syn_drops_19214() {
     );
     assert_eq!(batch.host_inbound_denied_packets, 0, "v6 UDP reply");
     assert_eq!(reinjector.host_reply_status().queued_packets, 1);
+    assert_eq!(reinjector.adjudicated_status().queued_packets, 0);
     assert_eq!(reinjector.delegated_status().queued_packets, 0);
     assert_eq!(reinjector.status().queued_packets, 0);
     assert_eq!(sessions.len(), 0);
@@ -404,6 +413,7 @@ fn ipv6_tcp_and_udp_replies_delegate_and_syn_drops_19214() {
     );
     assert_eq!(batch.host_inbound_denied_packets, 1);
     assert_eq!(reinjector.host_reply_status().queued_packets, 0);
+    assert_eq!(reinjector.adjudicated_status().queued_packets, 0);
     assert_eq!(reinjector.delegated_status().queued_packets, 0);
     assert_eq!(reinjector.status().queued_packets, 0);
     assert_eq!(sessions.len(), 0);
@@ -451,6 +461,7 @@ fn junos_host_deny_reject_and_permit_counter_parity_19214() {
         assert_eq!(batch.host_inbound_denied_packets, 0, "{action} TCP SYN|ACK");
         assert_eq!(dbg.tx, 0, "{action} TCP SYN|ACK must not emit reject RST");
         assert_eq!(reinjector.host_reply_status().queued_packets, 1);
+        assert_eq!(reinjector.adjudicated_status().queued_packets, 0);
         assert_eq!(reinjector.delegated_status().queued_packets, 0);
         assert_eq!(reinjector.status().queued_packets, 0);
         assert_eq!(sessions.len(), 0);
@@ -468,6 +479,7 @@ fn junos_host_deny_reject_and_permit_counter_parity_19214() {
         assert_eq!(batch.host_inbound_denied_packets, 0, "{action} UDP reply");
         assert_eq!(dbg.tx, 0, "{action} UDP reply must not emit reject");
         assert_eq!(reinjector.host_reply_status().queued_packets, 1);
+        assert_eq!(reinjector.adjudicated_status().queued_packets, 0);
         assert_eq!(reinjector.delegated_status().queued_packets, 0);
         assert_eq!(reinjector.status().queued_packets, 0);
         assert_eq!(sessions.len(), 0);
@@ -564,6 +576,7 @@ fn junos_host_deny_reject_and_permit_counter_parity_19214() {
     );
     assert_eq!(batch.policy_denied_packets, 0);
     assert_eq!(reinjector.host_reply_status().queued_packets, 1);
+    assert_eq!(reinjector.adjudicated_status().queued_packets, 0);
     assert_eq!(reinjector.delegated_status().queued_packets, 0);
     assert_eq!(reinjector.status().queued_packets, 0);
     assert_eq!(sessions.len(), 0);
@@ -751,6 +764,7 @@ fn cross_zone_owner_admitted_service_denied_in_userspace_19214() {
     );
     assert_eq!(batch.host_inbound_denied_packets, 1);
     assert_eq!(reinjector.host_reply_status().queued_packets, 0);
+    assert_eq!(reinjector.adjudicated_status().queued_packets, 0);
     assert_eq!(reinjector.delegated_status().queued_packets, 0);
     assert_eq!(reinjector.status().queued_packets, 0);
     assert_eq!(sessions.len(), 0);
@@ -766,6 +780,7 @@ fn cross_zone_owner_admitted_service_denied_in_userspace_19214() {
     );
     assert_eq!(batch.host_inbound_denied_packets, 1);
     assert_eq!(reinjector.host_reply_status().queued_packets, 0);
+    assert_eq!(reinjector.adjudicated_status().queued_packets, 0);
     assert_eq!(reinjector.delegated_status().queued_packets, 0);
     assert_eq!(reinjector.status().queued_packets, 0);
     assert_eq!(sessions.len(), 0);
@@ -800,6 +815,7 @@ fn admitted_cross_zone_inbound_stays_trusted_and_cached_19214() {
     assert_eq!(batch.host_inbound_denied_packets, 0);
     assert_eq!(reinjector.status().queued_packets, 1);
     assert_eq!(reinjector.host_reply_status().queued_packets, 0);
+    assert_eq!(reinjector.adjudicated_status().queued_packets, 0);
     assert_eq!(reinjector.delegated_status().queued_packets, 0);
     assert_eq!(sessions.len(), 1);
 
@@ -816,6 +832,7 @@ fn admitted_cross_zone_inbound_stays_trusted_and_cached_19214() {
     assert_eq!(batch.host_inbound_denied_packets, 0);
     assert_eq!(reinjector.status().queued_packets, 1);
     assert_eq!(reinjector.host_reply_status().queued_packets, 0);
+    assert_eq!(reinjector.adjudicated_status().queued_packets, 0);
     assert_eq!(reinjector.delegated_status().queued_packets, 0);
     assert_eq!(sessions.len(), 1);
 }
@@ -861,6 +878,7 @@ fn dnat_nptv6_and_cross_zone_wg_listener_never_delegate_19214() {
     );
     assert_eq!(batch.host_inbound_denied_packets, 1);
     assert_eq!(reinjector.host_reply_status().queued_packets, 0);
+    assert_eq!(reinjector.adjudicated_status().queued_packets, 0);
     assert_eq!(reinjector.delegated_status().queued_packets, 0);
     assert_eq!(reinjector.status().queued_packets, 0);
     assert_eq!(sessions.len(), 0);
@@ -1102,6 +1120,7 @@ fn ha_standby_never_delegates_host_reply_19214() {
         0,
         "HA standby RG must not delegate to xpf-usp2"
     );
+    assert_eq!(reinjector.adjudicated_status().queued_packets, 0);
     assert_eq!(reinjector.delegated_status().queued_packets, 0);
     assert_eq!(reinjector.status().queued_packets, 0);
     assert_eq!(sessions.len(), 0);
@@ -1146,8 +1165,10 @@ fn host_reply_flood_never_starves_adjudicated_or_trusted_outlets_19214() {
         reinjector.enqueue(vec![0x45u8; 64]),
         Ok(crate::slowpath::EnqueueOutcome::Accepted)
     ));
+    assert_eq!(reinjector.adjudicated_status().dropped_packets, 0);
+    assert_eq!(reinjector.adjudicated_status().queued_packets, 1);
     assert_eq!(reinjector.delegated_status().dropped_packets, 0);
-    assert_eq!(reinjector.delegated_status().queued_packets, 2);
+    assert_eq!(reinjector.delegated_status().queued_packets, 1);
     assert_eq!(reinjector.status().dropped_packets, 0);
     assert_eq!(reinjector.status().queued_packets, 1);
 }

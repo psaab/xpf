@@ -464,11 +464,13 @@ pub(in crate::afxdp) fn reconcile_preserved_slow_path_mtu(
     mut programmer: impl FnMut(&str, i32) -> Result<(), String>,
 ) -> bool {
     let trusted = slow_path.status();
+    let adjudicated = slow_path.adjudicated_status();
     let delegated = slow_path.delegated_status();
     let host_reply = slow_path.host_reply_status();
     let host_reply_named = !host_reply.device_name.is_empty();
     let trusted_needs_reconcile = desired_mtu != trusted.live_mtu;
-    let delegated_needs_reconcile = desired_mtu != delegated.live_mtu;
+    let delegated_needs_reconcile =
+        desired_mtu != delegated.live_mtu || desired_mtu != adjudicated.live_mtu;
     let host_reply_needs_reconcile = host_reply_named && desired_mtu != host_reply.live_mtu;
 
     if !trusted_needs_reconcile && !delegated_needs_reconcile && !host_reply_needs_reconcile {
@@ -476,12 +478,13 @@ pub(in crate::afxdp) fn reconcile_preserved_slow_path_mtu(
     }
 
     // Trusted is already converged, so retry only lagging non-trusted outlets
-    // (delegated and/or named host-reply). This avoids re-issuing a trusted
-    // ioctl while backoff recovery is in progress.
+    // (delegated/adjudicated on `xpf-usp1` and/or named host-reply on `xpf-usp2`).
+    // This avoids re-issuing a trusted ioctl while backoff recovery is in progress.
     if !trusted_needs_reconcile && (delegated_needs_reconcile || host_reply_needs_reconcile) {
-        if !slow_path
-            .delegated_mtu_retry_permitted(desired_mtu, delegated.degraded || host_reply.degraded)
-        {
+        if !slow_path.delegated_mtu_retry_permitted(
+            desired_mtu,
+            delegated.degraded || adjudicated.degraded || host_reply.degraded,
+        ) {
             return false;
         }
         // `reconcile_delegated_mtu` returns the aggregate minimum MTU for the
@@ -490,6 +493,7 @@ pub(in crate::afxdp) fn reconcile_preserved_slow_path_mtu(
         // delegated or host-reply remains lagging and degraded.
         slow_path.reconcile_delegated_mtu(desired_mtu, &mut programmer);
         let succeeded = slow_path.delegated_status().live_mtu == desired_mtu
+            && slow_path.adjudicated_status().live_mtu == desired_mtu
             && (!host_reply_named || slow_path.host_reply_status().live_mtu == desired_mtu);
         slow_path.record_delegated_mtu_retry(succeeded);
         if succeeded {

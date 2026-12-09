@@ -1684,6 +1684,7 @@ fn submit_adjudicated_dry_run_flag_refused_without_q0_enqueue() {
     assert_eq!(d.reason, ADMIT_NON_DRY_RUN);
     assert_eq!(core.stats_snapshot().non_dry_run_refused, 1);
     assert_eq!(core.live_count(), 0);
+    assert_eq!(reinjector.adjudicated_status().queued_packets, 0);
     assert_eq!(reinjector.delegated_status().queued_packets, 0);
     assert!(core.drain_ready(16).is_empty());
 }
@@ -1774,6 +1775,7 @@ fn dry_run_writer_refusal_counts_adjudicated_class() {
     assert_eq!(stats.non_dry_run_refused, 1);
     assert_eq!(stats.adjudicated_refused, 1);
     assert_eq!(core.live_count(), 0);
+    assert_eq!(reinjector.adjudicated_status().queued_packets, 0);
     assert_eq!(reinjector.delegated_status().queued_packets, 0);
 }
 

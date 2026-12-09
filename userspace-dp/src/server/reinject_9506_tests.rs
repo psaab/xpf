@@ -117,10 +117,19 @@ fn submit_conn_admits_enqueues_and_cancels_serially() {
         target
             .load_full()
             .unwrap()
-            .delegated_status()
+            .adjudicated_status()
             .queued_packets,
         0,
         "dry-run submit must not enqueue a q0 packet"
+    );
+    assert_eq!(
+        target
+            .load_full()
+            .unwrap()
+            .delegated_status()
+            .queued_packets,
+        0,
+        "dry-run submit must not enqueue a q1 packet"
     );
 
     // CANCEL is one-way (no reply): pipeline a second dry-run submit behind
@@ -184,10 +193,19 @@ fn dry_run_expired_or_wrong_clock_deadlines_refuse_without_side_effects() {
         target
             .load_full()
             .unwrap()
+            .adjudicated_status()
+            .queued_packets,
+        0,
+        "refused dry-run frames must not touch the q0 worker queue"
+    );
+    assert_eq!(
+        target
+            .load_full()
+            .unwrap()
             .delegated_status()
             .queued_packets,
         0,
-        "refused dry-run frames must not touch the worker queue"
+        "refused dry-run frames must not touch the q1 worker queue"
     );
 
     drop(client);
@@ -307,9 +325,14 @@ fn submit_conn_unflagged_routes_v1_transport_not_q0() {
     assert_eq!(core.live_count(), 1);
     let reinjector = target.load_full().unwrap();
     assert_eq!(
-        reinjector.delegated_status().queued_packets,
+        reinjector.adjudicated_status().queued_packets,
         0,
         "V1 submit must never reach the q0 writer channel"
+    );
+    assert_eq!(
+        reinjector.delegated_status().queued_packets,
+        0,
+        "V1 submit must never reach the q1 writer channel"
     );
     assert_eq!(
         reinjector.ipsec_inner_transport().worker_pending(0),
@@ -410,8 +433,12 @@ fn submit_conn_pooled_worker_queue_busy_refuses_admit_full_17169() {
         "pooled WORKER_QUEUE_BUSY must map to ADMIT_FULL"
     );
     assert_eq!(
-        reinjector.delegated_status().queued_packets, 0,
+        reinjector.adjudicated_status().queued_packets, 0,
         "V1 pooled submit must never reach the q0 writer channel"
+    );
+    assert_eq!(
+        reinjector.delegated_status().queued_packets, 0,
+        "V1 pooled submit must never reach the q1 writer channel"
     );
     assert_eq!(
         reinjector.ipsec_inner_transport().worker_pending(0),

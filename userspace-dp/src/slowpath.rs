@@ -272,14 +272,32 @@ fn admission_class(queue: PacketQueue) -> Option<AdmissionClass> {
         PacketQueue::Trusted | PacketQueue::HostReply => None,
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SlowPathWorkerOutlet {
-    Trusted,
-    Delegated,
-    HostReply,
+/// Guard holding the adjudicated (`xpf-usp1` queue 0) TUN fd and the shared TC
+/// queue-mark classifier. Declaration order guarantees `tun` (q0) is dropped
+/// BEFORE `_classifier`, so TC detaches only after the last fd closes.
+struct AdjudicatedTunGuard {
+    tun: Arc<std::fs::File>,
+    _classifier: Arc<QueueMarkClassifier>,
+}
+
+/// Guard holding the delegated (`xpf-usp1` queue 1) TUN fd, a pin reference to
+/// queue 0's fd, and the shared TC queue-mark classifier.
+///
+/// #19238 Linux `drivers/net/tun.c` (`__tun_detach`) safety invariant:
+/// Closing queue 0 while queue 1 is still open causes the kernel to swap the
+/// last queue (`tfiles[1]`, delegated) into slot 0 (`queue_index = 0`), which
+/// would cause `xpf_usp1_queue_mark` to stamp delegated packets with
+/// `ADJUDICATED_TRANSIT_MARK`. Field drop order drops `tun` (q1) FIRST, then
+/// `_pin_q0` (q0), then `_classifier`, making it structurally impossible for
+/// q0 to close while q1 can still write — even if the adjudicated worker exits
+/// or panics first.
+struct DelegatedTunGuard {
+    tun: std::fs::File,
+    _pin_q0: Arc<std::fs::File>,
+    _classifier: Arc<QueueMarkClassifier>,
 }
 struct QueueMarkClassifier {
-    hook: libbpf_sys::bpf_tc_hook,
+    ifindex: i32,
     handle: u32,
     priority: u32,
     owns_clsact: bool,
@@ -287,6 +305,12 @@ struct QueueMarkClassifier {
 
 impl Drop for QueueMarkClassifier {
     fn drop(&mut self) {
+        let mut hook = libbpf_sys::bpf_tc_hook {
+            sz: std::mem::size_of::<libbpf_sys::bpf_tc_hook>() as u64,
+            ifindex: self.ifindex,
+            attach_point: libbpf_sys::BPF_TC_INGRESS,
+            ..Default::default()
+        };
         let opts = libbpf_sys::bpf_tc_opts {
             sz: std::mem::size_of::<libbpf_sys::bpf_tc_opts>() as u64,
             handle: self.handle,
@@ -297,9 +321,9 @@ impl Drop for QueueMarkClassifier {
         // detach failure in that case is harmless; do not mask the worker's
         // terminal status with a best-effort cleanup error.
         unsafe {
-            let _ = libbpf_sys::bpf_tc_detach(&self.hook, &opts);
+            let _ = libbpf_sys::bpf_tc_detach(&hook, &opts);
             if self.owns_clsact {
-                let _ = libbpf_sys::bpf_tc_hook_destroy(&mut self.hook);
+                let _ = libbpf_sys::bpf_tc_hook_destroy(&mut hook);
             }
         }
     }
@@ -453,7 +477,7 @@ fn install_queue_mark_classifier(ifname: &str) -> Result<QueueMarkClassifier, St
         ));
     }
     Ok(QueueMarkClassifier {
-        hook,
+        ifindex: ifindex as i32,
         handle: opts.handle,
         priority,
         owns_clsact,
@@ -634,7 +658,7 @@ impl SharedStatus {
     /// the constructor handshake can never combine a stale `active` with
     /// a fresh diagnostic (or vice versa).
     fn init_outcome(&self) -> OutletInit {
-        match self.init_state.load(Ordering::Relaxed) {
+        match self.init_state.load(Ordering::Acquire) {
             1 => OutletInit::Live,
             2 => OutletInit::Failed,
             _ => OutletInit::Starting,
@@ -785,6 +809,12 @@ pub struct SlowPathReinjector {
     /// D11 per-worker slab transport shared by the submit socket and workers.
     ipsec_inner_transport: Arc<IpsecInnerWorkerTransport>,
     tx: SyncSender<PacketRequest>,
+    /// #19238: isolated bounded channel for userspace-adjudicated (`xpf-usp1`
+    /// queue 0) packets — IPsec-inner `#9506` permits and `#19213` xfrmi
+    /// reinjects. Kept strictly separate from `tx_delegated` so a delegated
+    /// flood (e.g. unauthenticated ESP-in-UDP / IKE) can never fill the
+    /// adjudicated queue or head-of-line block permitted IPsec transit.
+    tx_adjudicated: SyncSender<PacketRequest>,
     /// #9637 operator narrowing / #11326 route-identity gate: outlet for
     /// generic fallback reinjects not covered by host-inbound adjudication
     /// and still eligible for TUN copying. Non-tunnel MissingNeighbor and
@@ -793,8 +823,8 @@ pub struct SlowPathReinjector {
     /// exact-marked q0 traffic is admitted; unmarked delegated q1 stays DROP.
     tx_delegated: SyncSender<PacketRequest>,
     /// #19214: dedicated reply-only outlet (`xpf-usp2`), completely isolated
-    /// from `tx_delegated` so WAN floods can never starve `#19213`/`#9506`
-    /// `Adjudicated` (`xfrmi`/IPsec) traffic.
+    /// from `tx_delegated` and `tx_adjudicated` so WAN floods can never starve
+    /// `#19213`/`#9506` `Adjudicated` (`xfrmi`/IPsec) traffic.
     tx_host_reply: SyncSender<PacketRequest>,
     /// Independent buckets prevent one outlet from starving its siblings.
     limiters: [Mutex<RateLimiter>; 3],
@@ -802,8 +832,13 @@ pub struct SlowPathReinjector {
     /// before allocating a `Vec<u8>`.
     host_reply_limiter: AtomicHostReplyRateLimiter,
     status: Arc<SharedStatus>,
-    /// Per-outlet status for the delegated TUN (live MTU, degraded, active,
-    /// counters). Admission and MTU gating read the outlet's own status.
+    /// #19238: dedicated per-outlet status for the adjudicated queue
+    /// (`xpf-usp1` q0), isolated from `status_delegated` so delegated flood
+    /// drops never contend with or pollute adjudicated counters.
+    status_adjudicated: Arc<SharedStatus>,
+    /// Per-outlet status for the delegated queue (`xpf-usp1` q1: live MTU,
+    /// degraded, active, counters). Admission and MTU gating read the outlet's
+    /// own status.
     status_delegated: Arc<SharedStatus>,
     /// #19214: per-outlet status for the reply-only TUN (`xpf-usp2`).
     status_host_reply: Arc<SharedStatus>,
@@ -845,6 +880,16 @@ enum HandshakePoll {
     Wait,
     Ready,
     Fail,
+}
+
+fn combine_init(a: OutletInit, b: OutletInit) -> OutletInit {
+    if a == OutletInit::Failed || b == OutletInit::Failed {
+        OutletInit::Failed
+    } else if a == OutletInit::Live && b == OutletInit::Live {
+        OutletInit::Live
+    } else {
+        OutletInit::Starting
+    }
 }
 
 fn handshake_step(a: OutletInit, b: OutletInit, timed_out: bool) -> HandshakePoll {
@@ -972,39 +1017,47 @@ impl SlowPathReinjector {
         thread::Builder::new()
             .name("xpf-slowpath".to_string())
             .spawn(move || {
-                slow_path_worker(
+                slow_path_single_queue_worker(
                     &name,
                     mtu,
                     rx,
                     thread_status,
-                    SlowPathWorkerOutlet::Trusted,
-                    None,
+                    PacketQueue::Trusted,
                 )
             })
             .map_err(|e| format!("spawn slow-path worker: {e}"))?;
-        // #9637 operator narrowing: the delegated outlet gets its own worker
-        // + TUN. Either worker failing to come up fails construction: an
-        // adjudicated-only reinjector would silently re-widen (delegated
-        // traffic with nowhere safe to go), and a delegated-only one would
-        // silently reopen the residual.
+        // #9637 / #19238: `xpf-usp1` is a multi-queue TUN whose queue 0
+        // (`Adjudicated`) and queue 1 (`Delegated`) get independent bounded
+        // channels, independent `SharedStatus` counters, and independent
+        // writer threads (`xpf-slowpath-adjudicated` and
+        // `xpf-slowpath-delegated`). Queue 0 and queue 1 are opened
+        // sequentially by `xpf-slowpath-adjudicated` BEFORE spawning
+        // `xpf-slowpath-delegated` so queue index assignment (q0 -> marked,
+        // q1 -> cleared) is strictly deterministic, and `DelegatedTunGuard`
+        // pins q0 open until q1 closes to prevent kernel `__tun_detach`
+        // queue-index swap.
+        let status_adjudicated = Arc::new(SharedStatus::new());
+        let (tx_adjudicated, rx_adjudicated) = mpsc::sync_channel(DEFAULT_QUEUE_DEPTH);
         let status_delegated = Arc::new(SharedStatus::new());
         let (tx_delegated, rx_delegated) = mpsc::sync_channel(DEFAULT_QUEUE_DEPTH);
+        let thread_status_adjudicated = status_adjudicated.clone();
         let thread_status_delegated = status_delegated.clone();
-        let delegated_core = reinject_core.clone();
-        let delegated_name = crate::afxdp::DELEGATED_SLOW_PATH_TUN.to_string();
+        let adjudicated_core = reinject_core.clone();
+        let usp1_name = crate::afxdp::DELEGATED_SLOW_PATH_TUN.to_string();
         thread::Builder::new()
-            .name("xpf-slowpath-delegated".to_string())
+            .name("xpf-slowpath-adjudicated".to_string())
             .spawn(move || {
-                slow_path_worker(
-                    &delegated_name,
+                slow_path_usp1_adjudicated_worker(
+                    &usp1_name,
                     mtu,
+                    rx_adjudicated,
                     rx_delegated,
+                    thread_status_adjudicated,
                     thread_status_delegated,
-                    SlowPathWorkerOutlet::Delegated,
-                    Some(delegated_core),
+                    adjudicated_core,
                 )
             })
-            .map_err(|e| format!("spawn delegated slow-path worker: {e}"))?;
+            .map_err(|e| format!("spawn adjudicated slow-path worker: {e}"))?;
 
         // #19214: dedicated reply-only outlet (`xpf-usp2`) with its own
         // bounded queue and worker thread so interface-SNAT reply candidates
@@ -1016,13 +1069,12 @@ impl SlowPathReinjector {
         thread::Builder::new()
             .name("xpf-slowpath-reply".to_string())
             .spawn(move || {
-                slow_path_worker(
+                slow_path_single_queue_worker(
                     &host_reply_name,
                     mtu,
                     rx_host_reply,
                     thread_status_host_reply,
-                    SlowPathWorkerOutlet::HostReply,
-                    None,
+                    PacketQueue::HostReply,
                 )
             })
             .map_err(|e| format!("spawn host-reply slow-path worker: {e}"))?;
@@ -1030,7 +1082,7 @@ impl SlowPathReinjector {
         // #7820: wait for the worker to report EITHER that it is live or why it
         // is not, instead of returning Ok the instant the thread is spawned.
         //
-        // `slow_path_worker` opens the TUN as its first act, and on failure it
+        // Each worker opens its TUN(s) as its first act, and on failure it
         // records the cause, clears `active`, and RETURNS. Without this
         // handshake `new` had already handed back an `Ok` reinjector whose
         // worker was gone and whose receiver was dropped, so the real cause
@@ -1050,16 +1102,14 @@ impl SlowPathReinjector {
             // One load per outlet: no read-skew between a flag and a
             // diagnostic is possible here by construction.
             let a = status.init_outcome();
-            let b = status_delegated.init_outcome();
-            let c = status_host_reply.init_outcome();
-            let ab = if a == OutletInit::Failed || b == OutletInit::Failed {
-                OutletInit::Failed
-            } else if a == OutletInit::Live && b == OutletInit::Live {
-                OutletInit::Live
-            } else {
-                OutletInit::Starting
-            };
-            match handshake_step(ab, c, Instant::now() >= deadline) {
+            let b = status_adjudicated.init_outcome();
+            let c = status_delegated.init_outcome();
+            let d = status_host_reply.init_outcome();
+            match handshake_step(
+                combine_init(a, b),
+                combine_init(c, d),
+                Instant::now() >= deadline,
+            ) {
                 HandshakePoll::Wait => thread::sleep(INIT_HANDSHAKE_POLL),
                 HandshakePoll::Ready => break,
                 HandshakePoll::Fail => {
@@ -1071,6 +1121,12 @@ impl SlowPathReinjector {
                         }));
                     }
                     if b == OutletInit::Failed {
+                        return Err(status_adjudicated.last_error_if_set().unwrap_or_else(|| {
+                            "adjudicated slow-path worker failed without a recorded cause"
+                                .to_string()
+                        }));
+                    }
+                    if c == OutletInit::Failed {
                         return Err(status_delegated.last_error_if_set().unwrap_or_else(|| {
                             "delegated slow-path worker failed without a recorded cause".to_string()
                         }));
@@ -1086,6 +1142,7 @@ impl SlowPathReinjector {
             reinject_core,
             ipsec_inner_transport: Arc::new(IpsecInnerWorkerTransport::new([])),
             tx,
+            tx_adjudicated,
             tx_delegated,
             tx_host_reply,
             limiters: std::array::from_fn(|_| {
@@ -1099,6 +1156,7 @@ impl SlowPathReinjector {
                 HOST_REPLY_RATE_LIMIT_BYTES_PER_SEC,
             ),
             status,
+            status_adjudicated,
             status_delegated,
             status_host_reply,
             mtu_retry: Mutex::new(MtuRetryState::default()),
@@ -1150,13 +1208,20 @@ impl SlowPathReinjector {
         status
             .init_state
             .store(OutletInit::Live as u8, Ordering::Relaxed);
+        let status_adjudicated = Arc::new(SharedStatus::new());
+        let (tx_adjudicated, rx_adjudicated) = mpsc::sync_channel(DEFAULT_QUEUE_DEPTH);
+        std::mem::forget(rx_adjudicated);
+        status_adjudicated.active.store(true, Ordering::Relaxed);
+        status_adjudicated
+            .init_state
+            .store(OutletInit::Live as u8, Ordering::Release);
         let status_delegated = Arc::new(SharedStatus::new());
         let (tx_delegated, rx_delegated) = mpsc::sync_channel(DEFAULT_QUEUE_DEPTH);
         std::mem::forget(rx_delegated);
         status_delegated.active.store(true, Ordering::Relaxed);
         status_delegated
             .init_state
-            .store(OutletInit::Live as u8, Ordering::Relaxed);
+            .store(OutletInit::Live as u8, Ordering::Release);
         let status_host_reply = Arc::new(SharedStatus::new());
         let (tx_host_reply, rx_host_reply) = mpsc::sync_channel(HOST_REPLY_QUEUE_DEPTH);
         std::mem::forget(rx_host_reply);
@@ -1166,11 +1231,12 @@ impl SlowPathReinjector {
             .store(mtu as i64, Ordering::Relaxed);
         status_host_reply
             .init_state
-            .store(OutletInit::Live as u8, Ordering::Relaxed);
+            .store(OutletInit::Live as u8, Ordering::Release);
         Self {
             reinject_core,
             ipsec_inner_transport: Arc::new(IpsecInnerWorkerTransport::new([])),
             tx,
+            tx_adjudicated,
             tx_delegated,
             tx_host_reply,
             limiters: std::array::from_fn(|_| {
@@ -1184,6 +1250,7 @@ impl SlowPathReinjector {
                 HOST_REPLY_RATE_LIMIT_BYTES_PER_SEC,
             ),
             status,
+            status_adjudicated,
             status_delegated,
             status_host_reply,
             mtu_retry: Mutex::new(MtuRetryState::default()),
@@ -1237,6 +1304,40 @@ impl SlowPathReinjector {
         self.status_delegated
             .degraded
             .store(degraded, Ordering::Relaxed);
+        self.sync_adjudicated_mtu_from_delegated();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_adjudicated_active_for_test(&self, active: bool) {
+        self.status_adjudicated
+            .active
+            .store(active, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_delegated_active_for_test(&self, active: bool) {
+        self.status_delegated
+            .active
+            .store(active, Ordering::Relaxed);
+    }
+
+    /// #19238: `Adjudicated` (q0) and `Delegated` (q1) share the physical
+    /// `xpf-usp1` TUN netdev, so a single `SIOCSIFMTU` reprogram updates both
+    /// outlets' live MTU and degraded flags in lockstep.
+    fn sync_adjudicated_mtu_from_delegated(&self) {
+        self.status_adjudicated.live_mtu.store(
+            self.status_delegated.live_mtu.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        let degraded = self.status_delegated.degraded.load(Ordering::Relaxed);
+        self.status_adjudicated
+            .degraded
+            .store(degraded, Ordering::Relaxed);
+        if degraded {
+            if let Some(err) = self.status_delegated.last_error_if_set() {
+                self.status_adjudicated.set_last_error(err);
+            }
+        }
     }
 
     /// Reprogram the live slow-path TUN to `desired_mtu` on a day-2 config MTU
@@ -1268,6 +1369,7 @@ impl SlowPathReinjector {
         let live_trusted = self.reconcile_outlet_mtu(&self.status, desired_mtu, &mut programmer);
         let live_delegated =
             self.reconcile_outlet_mtu(&self.status_delegated, desired_mtu, &mut programmer);
+        self.sync_adjudicated_mtu_from_delegated();
         // #19214: reprogram live `xpf-usp2` when its worker has named the TUN
         // (keeps 2-outlet workerless MTU-retry unit tests untouched).
         let host_reply_named =
@@ -1284,17 +1386,22 @@ impl SlowPathReinjector {
         self.mtu.store(live as i64, Ordering::Relaxed);
         live
     }
-    /// Reprogram lagging non-trusted outlets (delegated and, when named,
-    /// host-reply). Used once the trusted outlet has converged, so recovery
-    /// does not re-issue a trusted ioctl on every retry.
+    /// Reprogram lagging non-trusted outlets (delegated/adjudicated on
+    /// `xpf-usp1` and, when named, host-reply on `xpf-usp2`). Used once the
+    /// trusted outlet has converged, so recovery does not re-issue a trusted
+    /// ioctl on every retry.
     pub(crate) fn reconcile_delegated_mtu(
         &self,
         desired_mtu: i32,
         mut programmer: impl FnMut(&str, i32) -> Result<(), String>,
     ) -> i32 {
         let cur_delegated = self.status_delegated.live_mtu.load(Ordering::Relaxed) as i32;
-        let live_delegated = if cur_delegated != desired_mtu {
-            self.reconcile_outlet_mtu(&self.status_delegated, desired_mtu, &mut programmer)
+        let cur_adjudicated = self.status_adjudicated.live_mtu.load(Ordering::Relaxed) as i32;
+        let live_delegated = if cur_delegated != desired_mtu || cur_adjudicated != desired_mtu {
+            let live =
+                self.reconcile_outlet_mtu(&self.status_delegated, desired_mtu, &mut programmer);
+            self.sync_adjudicated_mtu_from_delegated();
+            live
         } else {
             cur_delegated
         };
@@ -1388,14 +1495,16 @@ impl SlowPathReinjector {
         self.enqueue_on(&self.tx, &self.status, bytes, PacketQueue::Trusted)
     }
 
-    /// #10391: enqueue a userspace-adjudicated xfrm/reinject packet to queue
-    /// zero of the shared xpf-usp1 TUN. The TC ingress classifier maps that
-    /// structural queue identity to the fence mark; callers cannot choose the
-    /// queue through the delegated API.
+    /// #10391 / #19238: enqueue a userspace-adjudicated xfrm/reinject packet
+    /// to queue zero of the multi-queue `xpf-usp1` TUN via its isolated
+    /// `tx_adjudicated` channel and dedicated `status_adjudicated` counters.
+    /// The TC ingress classifier maps queue zero to `ADJUDICATED_TRANSIT_MARK`;
+    /// callers cannot choose the queue through the delegated API, and a
+    /// saturated `tx_delegated` queue cannot drop or block adjudicated frames.
     pub fn enqueue_adjudicated(&self, bytes: Vec<u8>) -> Result<EnqueueOutcome, String> {
         self.enqueue_on(
-            &self.tx_delegated,
-            &self.status_delegated,
+            &self.tx_adjudicated,
+            &self.status_adjudicated,
             bytes,
             PacketQueue::Adjudicated,
         )
@@ -1512,8 +1621,8 @@ impl SlowPathReinjector {
             return false;
         }
         match self.enqueue_request(
-            &self.tx_delegated,
-            &self.status_delegated,
+            &self.tx_adjudicated,
+            &self.status_adjudicated,
             bytes,
             PacketQueue::Adjudicated,
             Some(lease),
@@ -1682,7 +1791,7 @@ impl SlowPathReinjector {
         }
         if decision.admitted {
             let packet_len = frame.bytes.len() as u64;
-            let live_mtu = self.status_delegated.live_mtu.load(Ordering::Relaxed);
+            let live_mtu = self.status_adjudicated.live_mtu.load(Ordering::Relaxed);
             if live_mtu > 0 && packet_len > live_mtu as u64 {
                 decision.admitted = false;
                 decision.reason = ADMIT_BAD_LEASE;
@@ -1915,10 +2024,15 @@ impl SlowPathReinjector {
     pub fn status(&self) -> SlowPathStatus {
         self.status.snapshot()
     }
-    /// Snapshot of the delegated outlet's status (live MTU, degraded, active,
-    /// counters). Consumed by reconcile_mtu internals, the partial-failure
-    /// pin, and the Coordinator's operator-facing status-wire and metrics
-    /// projections.
+    /// #19238: snapshot of the isolated adjudicated outlet's status
+    /// (`xpf-usp1` queue 0: live MTU, degraded, active, counters).
+    pub fn adjudicated_status(&self) -> SlowPathStatus {
+        self.status_adjudicated.snapshot()
+    }
+    /// Snapshot of the delegated outlet's status (`xpf-usp1` queue 1: live MTU,
+    /// degraded, active, counters). Consumed by reconcile_mtu internals, the
+    /// partial-failure pin, and the Coordinator's operator-facing status-wire
+    /// and metrics projections.
     pub fn delegated_status(&self) -> SlowPathStatus {
         self.status_delegated.snapshot()
     }
@@ -1927,9 +2041,9 @@ impl SlowPathReinjector {
         self.status_host_reply.snapshot()
     }
     /// Test-only observation of successfully queued packet classes. `true`
-    /// means the packet carried `PacketQueue::Delegated`; `false` means the
-    /// trusted/adjudicated queue. This keeps outlet cells independent from
-    /// the shared delegated status, which both queue APIs use.
+    /// means the packet carried `PacketQueue::Delegated`; `false` means
+    /// `PacketQueue::Trusted` or `PacketQueue::Adjudicated`. This lets outlet
+    /// tests assert the exact sequence of enqueue classes in order.
     #[cfg(test)]
     pub(crate) fn test_enqueued_delegated(&self) -> Vec<bool> {
         self.test_enqueued_delegated
@@ -1955,75 +2069,22 @@ impl SlowPathReinjector {
     }
 }
 
-fn slow_path_worker(
+fn slow_path_single_queue_worker(
     name: &str,
     mtu: i32,
     rx: Receiver<PacketRequest>,
     status: Arc<SharedStatus>,
-    outlet: SlowPathWorkerOutlet,
-    reinject_core: Option<Arc<ReinjectCore>>,
+    expected_queue: PacketQueue,
 ) {
-    let (tun, adjudicated_tun, actual_name, _classifier) = match outlet {
-        SlowPathWorkerOutlet::Trusted | SlowPathWorkerOutlet::HostReply => {
-            match open_tun_with_flags(name, false) {
-                Ok((tun, actual_name)) => (tun, None, actual_name, None),
-                Err(err) => {
-                    status.set_last_error(err);
-                    status
-                        .init_state
-                        .store(OutletInit::Failed as u8, Ordering::Relaxed);
-                    status.active.store(false, Ordering::Relaxed);
-                    return;
-                }
-            }
-        }
-        SlowPathWorkerOutlet::Delegated => {
-            let first = match open_tun_with_flags(name, true) {
-                Ok(v) => v,
-                Err(err) => {
-                    status.set_last_error(err);
-                    status
-                        .init_state
-                        .store(OutletInit::Failed as u8, Ordering::Relaxed);
-                    status.active.store(false, Ordering::Relaxed);
-                    return;
-                }
-            };
-            let second = match open_tun_with_flags(name, true) {
-                Ok(v) => v,
-                Err(err) => {
-                    status.set_last_error(err);
-                    status
-                        .init_state
-                        .store(OutletInit::Failed as u8, Ordering::Relaxed);
-                    status.active.store(false, Ordering::Relaxed);
-                    return;
-                }
-            };
-            if first.1 != second.1 {
-                let err = format!(
-                    "xpf-usp1 multi-queue TUN name changed from {} to {}",
-                    first.1, second.1
-                );
-                status.set_last_error(err);
-                status
-                    .init_state
-                    .store(OutletInit::Failed as u8, Ordering::Relaxed);
-                status.active.store(false, Ordering::Relaxed);
-                return;
-            }
-            let classifier = match install_queue_mark_classifier(&first.1) {
-                Ok(classifier) => classifier,
-                Err(err) => {
-                    status.set_last_error(err);
-                    status
-                        .init_state
-                        .store(OutletInit::Failed as u8, Ordering::Relaxed);
-                    status.active.store(false, Ordering::Relaxed);
-                    return;
-                }
-            };
-            (second.0, Some(first.0), second.1, Some(classifier))
+    let (tun, actual_name) = match open_tun_with_flags(name, false) {
+        Ok(v) => v,
+        Err(err) => {
+            status.set_last_error(err);
+            status.active.store(false, Ordering::Relaxed);
+            status
+                .init_state
+                .store(OutletInit::Failed as u8, Ordering::Release);
+            return;
         }
     };
     // #2408: the kernel creates the TUN at the default 1500 MTU. Raise it to
@@ -2034,12 +2095,162 @@ fn slow_path_worker(
     status.apply_mtu_status(&actual_name, mtu, set_if_mtu);
     status.set_device_name(&actual_name);
     status.active.store(true, Ordering::Relaxed);
-    // #9637 GPT-1: publish initialization only after the complete outlet
-    // setup, including the structural queue classifier.
+    // #9637 GPT-1: publish initialization only after complete outlet setup.
     status
         .init_state
-        .store(OutletInit::Live as u8, Ordering::Relaxed);
+        .store(OutletInit::Live as u8, Ordering::Release);
 
+    run_slow_path_loop(rx, &status, tun.as_raw_fd(), expected_queue, None);
+    drop(tun);
+}
+
+fn fail_usp1_outlets(
+    status_adjudicated: &SharedStatus,
+    status_delegated: &SharedStatus,
+    err: String,
+) {
+    status_adjudicated.set_last_error(err.clone());
+    status_adjudicated.active.store(false, Ordering::Relaxed);
+    status_adjudicated
+        .init_state
+        .store(OutletInit::Failed as u8, Ordering::Release);
+    status_delegated.set_last_error(err);
+    status_delegated.active.store(false, Ordering::Relaxed);
+    status_delegated
+        .init_state
+        .store(OutletInit::Failed as u8, Ordering::Release);
+}
+
+/// #19238: isolated writer setup and q0 drain loop for the multi-queue
+/// `xpf-usp1` TUN. Opens queue 0 (`Adjudicated`) and queue 1 (`Delegated`)
+/// sequentially, installs the TC `clsact` queue-mark classifier, programs MTU
+/// once for both statuses, spawns the dedicated `xpf-slowpath-delegated`
+/// writer for queue 1, and then drains `rx_adjudicated` onto queue 0 with its
+/// own independent `io_uring` / sync write path.
+fn slow_path_usp1_adjudicated_worker(
+    name: &str,
+    mtu: i32,
+    rx_adjudicated: Receiver<PacketRequest>,
+    rx_delegated: Receiver<PacketRequest>,
+    status_adjudicated: Arc<SharedStatus>,
+    status_delegated: Arc<SharedStatus>,
+    reinject_core: Arc<ReinjectCore>,
+) {
+    let first = match open_tun_with_flags(name, true) {
+        Ok(v) => v,
+        Err(err) => {
+            fail_usp1_outlets(&status_adjudicated, &status_delegated, err);
+            return;
+        }
+    };
+    let second = match open_tun_with_flags(name, true) {
+        Ok(v) => v,
+        Err(err) => {
+            drop(first);
+            fail_usp1_outlets(&status_adjudicated, &status_delegated, err);
+            return;
+        }
+    };
+    if first.1 != second.1 {
+        let err = format!(
+            "xpf-usp1 multi-queue TUN name changed from {} to {}",
+            first.1, second.1
+        );
+        drop(second);
+        drop(first);
+        fail_usp1_outlets(&status_adjudicated, &status_delegated, err);
+        return;
+    }
+    let classifier = match install_queue_mark_classifier(&first.1) {
+        Ok(classifier) => Arc::new(classifier),
+        Err(err) => {
+            drop(second);
+            drop(first);
+            fail_usp1_outlets(&status_adjudicated, &status_delegated, err);
+            return;
+        }
+    };
+    let actual_name = second.1;
+    // Program MTU ONCE on the shared `xpf-usp1` netdev and mirror onto both
+    // queue statuses before publishing Live.
+    let live_mtu = status_adjudicated.apply_mtu_status(&actual_name, mtu, set_if_mtu);
+    let degraded = status_adjudicated.degraded.load(Ordering::Relaxed);
+    status_delegated
+        .live_mtu
+        .store(live_mtu as i64, Ordering::Relaxed);
+    status_delegated.degraded.store(degraded, Ordering::Relaxed);
+    if degraded {
+        if let Some(err) = status_adjudicated.last_error_if_set() {
+            status_delegated.set_last_error(err);
+        }
+    }
+    status_adjudicated.set_device_name(&actual_name);
+    status_delegated.set_device_name(&actual_name);
+
+    let q0_tun = Arc::new(first.0);
+    let delegated_guard = DelegatedTunGuard {
+        tun: second.0,
+        _pin_q0: q0_tun.clone(),
+        _classifier: classifier.clone(),
+    };
+    let adjudicated_guard = AdjudicatedTunGuard {
+        tun: q0_tun,
+        _classifier: classifier,
+    };
+
+    let delegated_status_for_thread = status_delegated.clone();
+    let spawn_res = thread::Builder::new()
+        .name("xpf-slowpath-delegated".to_string())
+        .spawn(move || {
+            delegated_status_for_thread
+                .active
+                .store(true, Ordering::Relaxed);
+            delegated_status_for_thread
+                .init_state
+                .store(OutletInit::Live as u8, Ordering::Release);
+            run_slow_path_loop(
+                rx_delegated,
+                &delegated_status_for_thread,
+                delegated_guard.tun.as_raw_fd(),
+                PacketQueue::Delegated,
+                None,
+            );
+            drop(delegated_guard);
+        });
+    if let Err(err) = spawn_res {
+        // Drop `adjudicated_guard` cleanly; `delegated_guard` was moved into
+        // the failed spawn closure and already dropped q1 before q0.
+        drop(adjudicated_guard);
+        fail_usp1_outlets(
+            &status_adjudicated,
+            &status_delegated,
+            format!("spawn delegated slow-path worker: {err}"),
+        );
+        return;
+    }
+
+    status_adjudicated.active.store(true, Ordering::Relaxed);
+    status_adjudicated
+        .init_state
+        .store(OutletInit::Live as u8, Ordering::Release);
+
+    run_slow_path_loop(
+        rx_adjudicated,
+        &status_adjudicated,
+        adjudicated_guard.tun.as_raw_fd(),
+        PacketQueue::Adjudicated,
+        Some(&reinject_core),
+    );
+    drop(adjudicated_guard);
+}
+
+fn run_slow_path_loop(
+    rx: Receiver<PacketRequest>,
+    status: &Arc<SharedStatus>,
+    fd: i32,
+    expected_queue: PacketQueue,
+    reinject_core: Option<&Arc<ReinjectCore>>,
+) {
     let mut mode = match crate::io_uring_write::RingWriter::new(256) {
         Ok(ring) => {
             status.set_mode("io_uring");
@@ -2054,28 +2265,18 @@ fn slow_path_worker(
 
     while let Ok(req) = rx.recv() {
         status.queued_packets.fetch_sub(1, Ordering::Relaxed);
-        let fd = match (outlet, req.queue) {
-            (SlowPathWorkerOutlet::Trusted, PacketQueue::Trusted)
-            | (SlowPathWorkerOutlet::Delegated, PacketQueue::Delegated)
-            | (SlowPathWorkerOutlet::HostReply, PacketQueue::HostReply) => tun.as_raw_fd(),
-            (SlowPathWorkerOutlet::Delegated, PacketQueue::Adjudicated) => adjudicated_tun
-                .as_ref()
-                .expect("delegated outlet owns the adjudicated queue")
-                .as_raw_fd(),
-            _ => {
-                status.dropped_packets.fetch_add(1, Ordering::Relaxed);
-                status
-                    .dropped_bytes
-                    .fetch_add(req.bytes.len() as u64, Ordering::Relaxed);
-                continue;
-            }
-        };
+        if req.queue != expected_queue {
+            status.dropped_packets.fetch_add(1, Ordering::Relaxed);
+            status
+                .dropped_bytes
+                .fetch_add(req.bytes.len() as u64, Ordering::Relaxed);
+            continue;
+        }
         // The q0 lease check is the authorization linearization point:
         // immediately before entering the TUN write, never at admission.
         let lease = req.lease;
         if let Some(lease) = lease {
             let pre = reinject_core
-                .as_ref()
                 .map(|core| core.pre_write_check_for(req.connection_id, &lease))
                 .unwrap_or(crate::slowpath_reinject_9506::PreWrite::Unknown);
             if !matches!(pre, crate::slowpath_reinject_9506::PreWrite::Proceed) {
@@ -2096,14 +2297,16 @@ fn slow_path_worker(
             (write_packet_with_mode(&mut mode, fd, req.bytes), None)
         };
         if let (Some(lease), Some(verdict), Some(core)) =
-            (lease, leased_verdict, reinject_core.as_ref())
+            (lease, leased_verdict, reinject_core)
         {
             // No post-write epoch check: a definitive full-frame success
             // after WRITE_STARTED is the REINJECT COMMIT point.
             core.resolve_write_for(req.connection_id, &lease, verdict);
         }
-        apply_slowpath_outcome(outcome, &mut mode, bytes_len, &status);
+        apply_slowpath_outcome(outcome, &mut mode, bytes_len, status);
     }
+    // Drain/close io_uring while the caller's TUN guard still holds `fd` open.
+    drop(mode);
     status.active.store(false, Ordering::Relaxed);
 }
 

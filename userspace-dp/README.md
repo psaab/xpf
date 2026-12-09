@@ -177,15 +177,29 @@ logging rules, not these specific hot-path constants.
   avoidable serial bringup latency across 16 queues) is cut. The
   iteration driver `drive_fill_prime_loop` is a pure seam so the early-out
   is unit-tested (fail-on-revert) without a bound `DeviceQueue`.
-- **Slow-path per-outlet rate limiters** (`src/slowpath.rs`, `RateLimiter`):
-  each trusted, adjudicated, and delegated TUN queue has its own dual
-  **token bucket** (packets/s and bytes/s). Tokens accrue continuously at
-  the configured rate and each bucket caps at one second of tokens, so one
-  outlet cannot starve another. Tokens are returned if a rate-admitted
-  request cannot enter its bounded queue. Each bucket preserves the smooth
-  time-based admission behavior that replaced the fixed 1-second window
-  (#2912); `allow_at(now, len)` keeps its boundary behavior unit-tested
-  without sleeping, and `allow(len)` is the production wrapper.
+- **Slow-path per-outlet rate limiters and queue/writer isolation** (`src/slowpath.rs`, `RateLimiter`):
+  each trusted (`xpf-usp0`), adjudicated (`xpf-usp1` q0), and delegated
+  (`xpf-usp1` q1) TUN queue has its own dual **token bucket** (packets/s and
+  bytes/s), its own bounded `mpsc::sync_channel` (`tx`, `tx_adjudicated`,
+  `tx_delegated`), its own `SharedStatus` counters, and its own dedicated
+  writer thread (`xpf-slowpath`, `xpf-slowpath-adjudicated`,
+  `xpf-slowpath-delegated`) with an independent `io_uring`/sync write path
+  (#13707, #19238), alongside the isolated reply-only outlet (`xpf-usp2`,
+  `tx_host_reply`, `xpf-slowpath-reply`, #19214). Tokens accrue continuously at
+  the configured rate and each bucket caps at one second of tokens, and
+  isolated bounded channels + writers guarantee a delegated flood can never
+  consume tokens, fill queues, or head-of-line block trusted control-plane
+  punts or adjudicated IPsec-inner permits. On multi-queue `xpf-usp1`, queue 0
+  and queue 1 are opened sequentially before spawning `xpf-slowpath-delegated`
+  so queue-index assignment (`q0` → `ADJUDICATED_TRANSIT_MARK`, `q1` → mark 0)
+  is deterministic, and `DelegatedTunGuard` holds a pin reference to queue 0
+  and the shared TC classifier dropped strictly after queue 1 closes so Linux
+  `__tun_detach` can never swap queue 1 into slot 0 during teardown. Tokens
+  are returned if a rate-admitted request cannot enter its bounded queue. Each
+  bucket preserves the smooth time-based admission behavior that replaced the
+  fixed 1-second window (#2912); `allow_at(now, len)` keeps its boundary
+  behavior unit-tested without sleeping, and `allow(len)` is the production
+  wrapper.
 - **dnat_table reverse-NAT lifecycle (#2979, retired in #17229)**: previously,
   dynamic SNAT reverse-NAT records were published into `dnat_table` /
   `dnat_table_v6` BPF hash maps and deleted on session Close/expiry. #17229

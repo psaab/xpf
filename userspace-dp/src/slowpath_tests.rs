@@ -1409,6 +1409,7 @@ fn v1_submit_reason_map_table_17169() {
         assert!(!d.admitted);
         assert_eq!(d.reason, ADMIT_SHUTDOWN, "EVALUATOR_UNAVAILABLE cell");
         assert_eq!(core.live_count(), 1, "refused entry stays live until purge (socket pin)");
+        assert_eq!(r.adjudicated_status().queued_packets, 0);
         assert_eq!(r.delegated_status().queued_packets, 0);
     }
     // Success: descriptor lands in worker queue, never q0.
@@ -1418,7 +1419,8 @@ fn v1_submit_reason_map_table_17169() {
         let d = r.submit_adjudicated_frame(v1_frame(2, 1, future()));
         assert!(d.admitted, "success cell must admit: {d:?}");
         assert_eq!(core.live_count(), 1);
-        assert_eq!(r.delegated_status().queued_packets, 0, "V1 never q0");
+        assert_eq!(r.adjudicated_status().queued_packets, 0, "V1 never q0");
+        assert_eq!(r.delegated_status().queued_packets, 0, "V1 never q1");
         assert_eq!(r.ipsec_inner_transport().worker_pending(0), Some(1));
     }
     // WORKER_QUEUE_FULL -> ADMIT_FULL. Fill via transport directly (core
@@ -1433,6 +1435,7 @@ fn v1_submit_reason_map_table_17169() {
         let d = r.submit_adjudicated_frame(v1_frame(9999, 9999, future()));
         assert!(!d.admitted);
         assert_eq!(d.reason, ADMIT_FULL, "WORKER_QUEUE_FULL cell");
+        assert_eq!(r.adjudicated_status().queued_packets, 0);
         assert_eq!(r.delegated_status().queued_packets, 0);
     }
     // WORKER_QUEUE_BUSY -> ADMIT_FULL (mutating arm to BAD_LEASE fails here).
@@ -1445,6 +1448,7 @@ fn v1_submit_reason_map_table_17169() {
         let d = r.submit_adjudicated_frame(v1_frame(7, 1, future()));
         assert!(!d.admitted, "BUSY cell must refuse: {d:?}");
         assert_eq!(d.reason, ADMIT_FULL, "WORKER_QUEUE_BUSY cell");
+        assert_eq!(r.adjudicated_status().queued_packets, 0);
         assert_eq!(r.delegated_status().queued_packets, 0);
     }
     // Core P2 deadline refusal -> ADMIT_BAD_LEASE.
@@ -1455,6 +1459,7 @@ fn v1_submit_reason_map_table_17169() {
         let d = r.submit_adjudicated_frame(v1_frame(8, 1, past.max(1)));
         assert!(!d.admitted);
         assert_eq!(d.reason, ADMIT_BAD_LEASE, "expired deadline cell");
+        assert_eq!(r.adjudicated_status().queued_packets, 0);
         assert_eq!(r.delegated_status().queued_packets, 0);
     }
     // Slab exhausted (submit acquire fails) -> ADMIT_FULL.
@@ -1787,4 +1792,193 @@ fn host_reply_partial_mtu_failure_recovers_19214() {
         vec![(crate::afxdp::HOST_REPLY_SLOW_PATH_TUN.to_string(), 9000)],
         "recovery must reprogram only the lagging xpf-usp2 outlet"
     );
+}
+
+/// #19238 fail-on-revert: filling `tx_delegated` to `DEFAULT_QUEUE_DEPTH` until
+/// `QueueFull` must NEVER cause `enqueue_adjudicated` or
+/// `forward_ipsec_inner_permit` to hit `QueueFull` or terminally `Refused`.
+/// On the buggy shared-channel code both paths push into `tx_delegated`, so
+/// `enqueue_adjudicated` returns `QueueFull` and `forward_ipsec_inner_permit`
+/// returns `false` (terminalizing the `#9506` lease as `Refused`).
+#[test]
+fn delegated_queue_full_does_not_starve_adjudicated_or_ipsec_permit_19238() {
+    let r = SlowPathReinjector::new_without_worker(1500);
+    r.publish_reinject_epochs(7, &[(1, 11)]);
+
+    let lease = ReinjectLease {
+        permit_epoch: 7,
+        queue_epoch: 11,
+        queue_number: 1,
+        request_id: 42,
+    };
+    let future = crate::afxdp::monotonic_nanos() + 500_000_000;
+    let permit_frame = SubmitFrame {
+        lease,
+        flow_tag: 1,
+        flags: 0,
+        origin: CaptureOrigin::inet_forward(42, "owner", "stn"),
+        bytes: vec![0x45u8; 64],
+        snapshot_generation: 1,
+        config_generation: 1,
+        fib_generation: 1,
+        zone_id: 1,
+        if_id: 1,
+        pmech_inventory_generation: 0,
+        pmech_inventory_fib_generation: 0,
+        pmech_policy_identity: [0; 32],
+        deadline_mono_ns: future,
+        deadline_clock_id: 1,
+    };
+    let admit = r.reinject_core().admit(&permit_frame);
+    assert!(admit.admitted, "permit frame must admit into ReinjectCore");
+
+    // Saturate the Delegated queue to its exact bounded capacity.
+    for i in 0..DEFAULT_QUEUE_DEPTH {
+        let outcome = r
+            .enqueue_delegated(vec![0x45u8; 64])
+            .expect("enqueue delegated fill");
+        assert!(
+            matches!(outcome, EnqueueOutcome::Accepted),
+            "delegated fill slot {i} must be Accepted"
+        );
+    }
+    let overflow = r
+        .enqueue_delegated(vec![0x45u8; 64])
+        .expect("enqueue delegated overflow");
+    assert!(
+        matches!(overflow, EnqueueOutcome::QueueFull),
+        "delegated queue must report QueueFull at DEFAULT_QUEUE_DEPTH"
+    );
+
+    // Adjudicated enqueue and IPsec-inner permit forward must remain completely
+    // unaffected while tx_delegated is saturated.
+    let adj = r
+        .enqueue_adjudicated(vec![0x45u8; 64])
+        .expect("enqueue adjudicated under delegated flood");
+    assert!(
+        matches!(adj, EnqueueOutcome::Accepted),
+        "saturated tx_delegated must NOT cause enqueue_adjudicated QueueFull (#19238)"
+    );
+    assert!(
+        r.forward_ipsec_inner_permit(vec![0x45u8; 64], lease, 1, 0),
+        "saturated tx_delegated must NOT cause forward_ipsec_inner_permit refusal (#19238)"
+    );
+    assert!(
+        r.reinject_core().drain_ready(16).is_empty(),
+        "armed IPsec-inner permit lease must not be terminalized as Refused"
+    );
+
+    // Status isolation: delegated overflow stays strictly on status_delegated,
+    // while status_adjudicated accounts for the two accepted q0 frames cleanly.
+    let del = r.delegated_status();
+    let adj_status = r.adjudicated_status();
+    assert_eq!(del.queued_packets, DEFAULT_QUEUE_DEPTH as u64);
+    assert_eq!(del.queue_full_packets, 1);
+    assert_eq!(del.dropped_packets, 1);
+    assert_eq!(adj_status.queued_packets, 2);
+    assert_eq!(adj_status.queue_full_packets, 0);
+    assert_eq!(adj_status.dropped_packets, 0);
+}
+
+/// #19238 negative control: `tx_adjudicated` is still bounded at its own cap
+/// (`DEFAULT_QUEUE_DEPTH`), and saturating `tx_adjudicated` returns `QueueFull`
+/// without affecting `tx_delegated`, `tx_host_reply`, or `tx` (Trusted).
+#[test]
+fn adjudicated_queue_full_is_bounded_and_isolated_from_siblings_19238() {
+    let r = SlowPathReinjector::new_without_worker(1500);
+    for i in 0..DEFAULT_QUEUE_DEPTH {
+        let outcome = r
+            .enqueue_adjudicated(vec![0x45u8; 64])
+            .expect("enqueue adjudicated fill");
+        assert!(
+            matches!(outcome, EnqueueOutcome::Accepted),
+            "adjudicated fill slot {i} must be Accepted"
+        );
+    }
+    let overflow = r
+        .enqueue_adjudicated(vec![0x45u8; 64])
+        .expect("enqueue adjudicated overflow");
+    assert!(
+        matches!(overflow, EnqueueOutcome::QueueFull),
+        "adjudicated queue must still be bounded at DEFAULT_QUEUE_DEPTH"
+    );
+
+    // Sibling outlets remain completely unaffected when tx_adjudicated is full.
+    assert!(
+        matches!(
+            r.enqueue_delegated(vec![0x45u8; 64])
+                .expect("enqueue delegated"),
+            EnqueueOutcome::Accepted
+        ),
+        "full tx_adjudicated must not block tx_delegated (#19238)"
+    );
+    assert!(
+        matches!(
+            r.try_enqueue_host_reply_slice(&[0x45u8; 64])
+                .expect("enqueue host reply"),
+            EnqueueOutcome::Accepted
+        ),
+        "full tx_adjudicated must not block tx_host_reply (#19238)"
+    );
+    assert!(
+        matches!(
+            r.enqueue(vec![0x45u8; 64]).expect("enqueue trusted"),
+            EnqueueOutcome::Accepted
+        ),
+        "full tx_adjudicated must not block tx (Trusted) (#19238)"
+    );
+
+    // Status isolation in the negative direction too.
+    assert_eq!(r.adjudicated_status().queued_packets, DEFAULT_QUEUE_DEPTH as u64);
+    assert_eq!(r.adjudicated_status().queue_full_packets, 1);
+    assert_eq!(r.adjudicated_status().dropped_packets, 1);
+    assert_eq!(r.delegated_status().queued_packets, 1);
+    assert_eq!(r.delegated_status().queue_full_packets, 0);
+    assert_eq!(r.delegated_status().dropped_packets, 0);
+    assert_eq!(r.host_reply_status().queued_packets, 1);
+    assert_eq!(r.host_reply_status().dropped_packets, 0);
+    assert_eq!(r.status().queued_packets, 1);
+    assert_eq!(r.status().dropped_packets, 0);
+}
+
+/// #19238: `Adjudicated` (q0) and `Delegated` (q1) share the `xpf-usp1` TUN
+/// netdev, so a single day-2 `reconcile_mtu` ioctl on `xpf-usp1` updates BOTH
+/// `status_adjudicated` and `status_delegated` in lockstep without issuing a
+/// duplicate `SIOCSIFMTU` call.
+#[test]
+fn reconcile_mtu_syncs_adjudicated_and_delegated_with_single_usp1_ioctl_19238() {
+    let r = SlowPathReinjector::new_without_worker(1500);
+    *crate::sync_util::lock_tolerant(&r.status.device_name) = "xpf-usp0".to_string();
+    *crate::sync_util::lock_tolerant(&r.status_delegated.device_name) =
+        crate::afxdp::DELEGATED_SLOW_PATH_TUN.to_string();
+    *crate::sync_util::lock_tolerant(&r.status_adjudicated.device_name) =
+        crate::afxdp::DELEGATED_SLOW_PATH_TUN.to_string();
+
+    assert!(matches!(
+        r.enqueue_adjudicated(vec![0x45u8; 8000]).unwrap(),
+        EnqueueOutcome::MtuExceeded
+    ));
+
+    let mut calls = Vec::new();
+    let live = r.reconcile_mtu(9000, |name, mtu| {
+        calls.push((name.to_string(), mtu));
+        Ok(())
+    });
+    assert_eq!(live, 9000);
+    assert_eq!(
+        calls,
+        vec![
+            ("xpf-usp0".to_string(), 9000),
+            (crate::afxdp::DELEGATED_SLOW_PATH_TUN.to_string(), 9000),
+        ],
+        "xpf-usp1 must be programmed once for both q0 and q1"
+    );
+    assert_eq!(r.adjudicated_status().live_mtu, 9000);
+    assert!(!r.adjudicated_status().degraded);
+    assert_eq!(r.delegated_status().live_mtu, 9000);
+    assert!(!r.delegated_status().degraded);
+    assert!(matches!(
+        r.enqueue_adjudicated(vec![0x45u8; 8000]).unwrap(),
+        EnqueueOutcome::Accepted
+    ));
 }

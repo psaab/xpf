@@ -78,13 +78,19 @@ pub(super) fn tear_down(coord: &mut Coordinator, will_rebind: bool) -> Preserved
         .map(|(id, ep)| (*id, ep.interface.clone()))
         .collect();
     let snapshot_was_installed = coord.validation.snapshot_installed;
-    // Keep a healthy slow-path worker across back-to-back reconciles.
+    // Keep a healthy slow-path reinjector across back-to-back reconciles.
     // The userspace helper can receive multiple snapshot refreshes
-    // during HA role changes; recreating the fixed-name TUN on every
+    // during HA role changes; recreating fixed-name TUNs on every
     // reconcile can race with teardown and leave the new owner
-    // without xpf-usp0.
+    // without xpf-usp0/xpf-usp1/xpf-usp2. Preserve ONLY when every outlet
+    // worker is still active (#19238) so a dead q0/q1/reply writer is
+    // replaced on reconcile instead of silently carried forward.
     let slow_path = coord.slow_path.as_ref().and_then(|slow| {
-        if slow.status().active {
+        if slow.status().active
+            && slow.adjudicated_status().active
+            && slow.delegated_status().active
+            && slow.host_reply_status().active
+        {
             Some(slow.clone())
         } else {
             None
@@ -106,5 +112,50 @@ pub(super) fn tear_down(coord: &mut Coordinator, will_rebind: bool) -> Preserved
         slow_path,
         tunnel_owners,
         snapshot_was_installed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::slowpath::SlowPathReinjector;
+    use std::sync::Arc;
+
+    /// #19238: `tear_down` preserves `slow_path` only when all outlet workers
+    /// (including isolated `Adjudicated` q0 and `Delegated` q1) remain active;
+    /// a dead adjudicated or delegated worker must not be preserved across a
+    /// reconcile.
+    #[test]
+    fn tear_down_drops_slow_path_when_adjudicated_or_delegated_inactive_19238() {
+        // Healthy reinjector (all outlets active): preserved.
+        let mut coord = Coordinator::new();
+        coord.slow_path = Some(Arc::new(SlowPathReinjector::new_without_worker(1500)));
+        let preserved = tear_down(&mut coord, false);
+        assert!(
+            preserved.slow_path.is_some(),
+            "healthy reinjector with all outlets active must be preserved"
+        );
+
+        // Dead Adjudicated (q0) worker: must NOT be preserved.
+        let mut coord = Coordinator::new();
+        let dead_adj = Arc::new(SlowPathReinjector::new_without_worker(1500));
+        dead_adj.force_adjudicated_active_for_test(false);
+        coord.slow_path = Some(dead_adj);
+        let preserved = tear_down(&mut coord, false);
+        assert!(
+            preserved.slow_path.is_none(),
+            "reinjector with dead adjudicated worker must not be preserved (#19238)"
+        );
+
+        // Dead Delegated (q1) worker: must NOT be preserved.
+        let mut coord = Coordinator::new();
+        let dead_del = Arc::new(SlowPathReinjector::new_without_worker(1500));
+        dead_del.force_delegated_active_for_test(false);
+        coord.slow_path = Some(dead_del);
+        let preserved = tear_down(&mut coord, false);
+        assert!(
+            preserved.slow_path.is_none(),
+            "reinjector with dead delegated worker must not be preserved (#19238)"
+        );
     }
 }

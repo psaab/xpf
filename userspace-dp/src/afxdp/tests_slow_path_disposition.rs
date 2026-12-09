@@ -5060,8 +5060,9 @@ fn lladdrless_xfrmi_native_lan_reinjects_adjudicated_q0_19213() {
         "#19213: no slow_path_ingress_identity_lost exception on MAIN xfrmi"
     );
     assert_eq!(reinjector.status().queued_packets, 0);
+    assert_eq!(reinjector.delegated_status().queued_packets, 0);
     assert_eq!(
-        reinjector.delegated_status().queued_packets,
+        reinjector.adjudicated_status().queued_packets,
         1,
         "#19213: native LAN->xfrmi must deliver one Adjudicated (q0) TUN enqueue"
     );
@@ -5141,7 +5142,8 @@ fn lladdrless_xfrmi_native_lan_reinjects_adjudicated_q0_19213() {
             .any(|e| e.reason() == "slow_path_ingress_identity_lost")
     );
     assert_eq!(reinjector.status().queued_packets, 0);
-    assert_eq!(reinjector.delegated_status().queued_packets, 2);
+    assert_eq!(reinjector.delegated_status().queued_packets, 0);
+    assert_eq!(reinjector.adjudicated_status().queued_packets, 2);
     assert_eq!(reinjector.test_enqueued_delegated(), vec![false, false]);
     let captured2 = reinjector.test_enqueued_packets();
     assert_eq!(captured2.len(), 2);
@@ -5198,7 +5200,8 @@ fn lladdrless_xfrmi_native_lan_reinjects_adjudicated_q0_19213() {
     );
     assert_eq!(binding.scratch.scratch_rst_teardowns[0].0, fwd_key);
     assert_eq!(binding.scratch.scratch_recycle.len(), 1);
-    assert_eq!(reinjector.delegated_status().queued_packets, 3);
+    assert_eq!(reinjector.delegated_status().queued_packets, 0);
+    assert_eq!(reinjector.adjudicated_status().queued_packets, 3);
     assert_eq!(
         reinjector.test_enqueued_delegated(),
         vec![false, false, false]
@@ -5260,7 +5263,8 @@ fn lladdrless_xfrmi_gre_decap_reinjects_adjudicated_q0_19213() {
             .any(|e| e.reason() == "slow_path_ingress_identity_lost")
     );
     assert_eq!(reinjector.status().queued_packets, 0);
-    assert_eq!(reinjector.delegated_status().queued_packets, 1);
+    assert_eq!(reinjector.delegated_status().queued_packets, 0);
+    assert_eq!(reinjector.adjudicated_status().queued_packets, 1);
     assert_eq!(reinjector.test_enqueued_delegated(), vec![false]);
     let captured = reinjector.test_enqueued_packets();
     assert_eq!(captured.len(), 1);
@@ -5880,6 +5884,7 @@ fn lladdrless_xfrmi_vrf_drop_preserves_active_persistent_nat_lease_hold_19213() 
     assert_eq!(sessions.len(), 0);
     assert_eq!(binding.scratch.scratch_recycle.len(), 1);
     assert_eq!(binding.live.slow_path_drops.load(Ordering::Relaxed), 1);
+    assert_eq!(reinjector.adjudicated_status().queued_packets, 0);
     assert_eq!(reinjector.delegated_status().queued_packets, 0);
     assert_eq!(
         exceptions
@@ -6097,6 +6102,7 @@ fn lladdrless_xfrmi_egress_output_filter_discard_blocks_miss_and_hit_19213() {
         assert_eq!(batch.session_creates, 0);
         assert_eq!(sessions.len(), 0);
         assert_eq!(binding.scratch.scratch_recycle.len(), 1);
+        assert_eq!(reinjector.adjudicated_status().queued_packets, 0);
         assert_eq!(reinjector.delegated_status().queued_packets, 0);
         assert_eq!(
             exceptions
@@ -6164,7 +6170,8 @@ fn lladdrless_xfrmi_egress_output_filter_discard_blocks_miss_and_hit_19213() {
             &exceptions,
         );
         assert_eq!(batch1.session_creates, 1);
-        assert_eq!(reinjector.delegated_status().queued_packets, 1);
+        assert_eq!(reinjector.delegated_status().queued_packets, 0);
+        assert_eq!(reinjector.adjudicated_status().queued_packets, 1);
 
         binding.scratch.scratch_recycle.clear();
         let ack_frame = build_txn_tcp_syn_frame_v4(
@@ -6192,8 +6199,9 @@ fn lladdrless_xfrmi_egress_output_filter_discard_blocks_miss_and_hit_19213() {
             "#19213: established xfrmi hit must enforce post-SNAT filter_output_v4"
         );
         assert_eq!(binding.scratch.scratch_recycle.len(), 1);
+        assert_eq!(reinjector.delegated_status().queued_packets, 0);
         assert_eq!(
-            reinjector.delegated_status().queued_packets,
+            reinjector.adjudicated_status().queued_packets,
             1,
             "#19213: output-filter-dropped hit must not enqueue to TUN"
         );
@@ -6332,6 +6340,7 @@ fn lladdrless_xfrmi_mss_clamp_and_ttl_expiry_hygiene_19213() {
         );
         assert_eq!(batch.session_creates, 0);
         assert_eq!(sessions.len(), 0);
+        assert_eq!(reinjector.adjudicated_status().queued_packets, 0);
         assert_eq!(reinjector.delegated_status().queued_packets, 0);
         assert_eq!(
             binding.scratch.scratch_forwards.len(),
@@ -6375,6 +6384,7 @@ fn lladdrless_xfrmi_mss_clamp_and_ttl_expiry_hygiene_19213() {
         assert_eq!(sessions.len(), 0);
         assert_eq!(binding.scratch.scratch_forwards.len(), 0);
         assert_eq!(binding.scratch.scratch_recycle.len(), 1);
+        assert_eq!(reinjector.adjudicated_status().queued_packets, 0);
         assert_eq!(reinjector.delegated_status().queued_packets, 0);
     }
 
@@ -6451,7 +6461,8 @@ fn lladdrless_xfrmi_mss_clamp_and_ttl_expiry_hygiene_19213() {
             &reinjector,
             &exceptions,
         );
-        assert_eq!(reinjector.delegated_status().queued_packets, 1);
+        assert_eq!(reinjector.delegated_status().queued_packets, 0);
+        assert_eq!(reinjector.adjudicated_status().queued_packets, 1);
 
         // Second fragment: offset 1 (8 bytes) overlaps bytes [8..16) of f1!
         binding.scratch.scratch_recycle.clear();
@@ -6466,8 +6477,9 @@ fn lladdrless_xfrmi_mss_clamp_and_ttl_expiry_hygiene_19213() {
             &reinjector,
             &exceptions,
         );
+        assert_eq!(reinjector.delegated_status().queued_packets, 0);
         assert_eq!(
-            reinjector.delegated_status().queued_packets,
+            reinjector.adjudicated_status().queued_packets,
             1,
             "#19213/#9950: overlapping fragment to lladdrless xfrmi must be dropped"
         );
@@ -6585,7 +6597,8 @@ fn lladdrless_xfrmi_ipv6_main_admits_and_vrf_drops_19213() {
         assert_eq!(binding.scratch.scratch_recycle.len(), 1);
         assert!(binding.pending_neigh.is_empty());
         assert_eq!(binding.live.slow_path_drops.load(Ordering::Relaxed), 0);
-        assert_eq!(reinjector.delegated_status().queued_packets, 1);
+        assert_eq!(reinjector.delegated_status().queued_packets, 0);
+        assert_eq!(reinjector.adjudicated_status().queued_packets, 1);
         assert_eq!(reinjector.test_enqueued_delegated(), vec![false]);
         let captured = reinjector.test_enqueued_packets();
         assert_eq!(captured.len(), 1);
@@ -6629,6 +6642,7 @@ fn lladdrless_xfrmi_ipv6_main_admits_and_vrf_drops_19213() {
         assert_eq!(binding.scratch.scratch_recycle.len(), 1);
         assert!(binding.pending_neigh.is_empty());
         assert_eq!(binding.live.slow_path_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(reinjector.adjudicated_status().queued_packets, 0);
         assert_eq!(reinjector.delegated_status().queued_packets, 0);
         assert_eq!(
             exceptions
@@ -6694,7 +6708,8 @@ fn lladdrless_xfrmi_dnat_miss_and_hit_reinjects_translated_dst_19213() {
     assert_eq!(batch1.session_creates, 1);
     assert_eq!(batch1.dnat_packets, 1);
     assert_eq!(binding.scratch.scratch_recycle.len(), 1);
-    assert_eq!(reinjector.delegated_status().queued_packets, 1);
+    assert_eq!(reinjector.delegated_status().queued_packets, 0);
+    assert_eq!(reinjector.adjudicated_status().queued_packets, 1);
     assert_eq!(reinjector.test_enqueued_delegated(), vec![false]);
     let captured1 = reinjector.test_enqueued_packets();
     assert_eq!(&captured1[0].1[16..20], &[192, 168, 99, 77]);
@@ -6728,7 +6743,8 @@ fn lladdrless_xfrmi_dnat_miss_and_hit_reinjects_translated_dst_19213() {
     assert_eq!(batch2.session_creates, 0);
     assert_eq!(batch2.dnat_packets, 1);
     assert_eq!(binding.scratch.scratch_recycle.len(), 1);
-    assert_eq!(reinjector.delegated_status().queued_packets, 2);
+    assert_eq!(reinjector.delegated_status().queued_packets, 0);
+    assert_eq!(reinjector.adjudicated_status().queued_packets, 2);
     assert_eq!(reinjector.test_enqueued_delegated(), vec![false, false]);
     let captured2 = reinjector.test_enqueued_packets();
     assert_eq!(&captured2[1].1[16..20], &[192, 168, 99, 77]);
