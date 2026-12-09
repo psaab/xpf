@@ -802,24 +802,6 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
         parsed.is_fragment,
         (ctrl.flags & USERSPACE_CTRL_FLAG_NATIVE_GRE) != 0,
     );
-    // #15102: a fragmented WG outer likewise stays on the XSK path. Only
-    // the TAIL needs this bit: a head (protocol UDP) already reaches the
-    // worker through wg_worker_claim / ordinary session-miss fallthrough,
-    // and computing the head row here spent verifier state for no
-    // disposition change. The tail has no port/type, so this predicate
-    // keeps it off every kernel-pass arm and the worker buffers it only
-    // against an admitted head.
-    // #17223: the tail-only conjunct is the shared `kernel_pass::wg_tail_fragment`
-    // predicate, also called by the degraded composition, so the healthy
-    // narrowing and its degraded twin cannot diverge again (#16438).
-    let wg_fragment = parsed.is_fragment
-        && kernel_pass::wg_tail_fragment(parsed.protocol, PROTO_FRAGMENT_NO_L4)
-        && wg_fragment_stays_on_helper(
-            parsed.protocol,
-            parsed.wire_protocol,
-            parsed.is_fragment,
-            (ctrl.flags & USERSPACE_CTRL_FLAG_WG_RX) != 0,
-        );
 
     // #5173: wrap the coordinate at the ONE point it leaves the context, so
     // nothing downstream can reduce it — `RawRxQueue` has a private field and no
@@ -949,6 +931,27 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
         incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_WG_STEER);
         return Ok(cpumap_or_pass(ctrl));
     }
+    // #15102/#19322: keep fragmented UDP addressed to a WG-admitted local
+    // listener (head AND tail, after `wg_steer` handles WG handshakes) on
+    // the helper so WG outer fragments reassemble before decap (#15102) AND
+    // co-hosted non-WG UDP (e.g. IKE/500, DNS/53 on that same listener IP)
+    // stays together through the helper's #13926 LocalDelivery FragAssoc
+    // rather than splitting head->kernel / tail->helper. Non-WG local
+    // addresses (no port-0 sentinel in USERSPACE_WG_ZONE_ADMISSION) leave
+    // `wg_fragment = false`, so both head and tail take `local_destination
+    // -> cpumap_or_pass` to the kernel. Computed here (immediately before
+    // its first use, after readiness and `wg_steer`) and short-circuited on
+    // cheap scalar fields so non-fragmented packets never touch the WG maps.
+    let wg_fragment = parsed.is_fragment
+        && (ctrl.flags & USERSPACE_CTRL_FLAG_WG_RX) != 0
+        && parsed.wire_protocol == PROTO_UDP
+        && wg_fragment_stays_on_helper(
+            parsed.protocol,
+            parsed.wire_protocol,
+            parsed.is_fragment,
+            true,
+            wg_zone_admits_packet(&parsed, ingress_ifindex, true),
+        );
     if !native_gre_fragment && !wg_fragment && should_fallback_early(&parsed) {
         incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_EARLY_FILTER);
         record_trace(
@@ -1092,7 +1095,7 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
                 let wg_port_admitted = wg_rx_enabled
                     && parsed.protocol == PROTO_UDP
                     && wg_port_is_steered(parsed.flow_dst_port, &ctrl.wg_ports, ctrl.wg_port_count)
-                    && wg_zone_admits_packet(&parsed, ingress_ifindex);
+                    && wg_zone_admits_packet(&parsed, ingress_ifindex, false);
                 let wg_worker_claim = wg_worker_claims_record(
                     wg_rx_enabled,
                     wg_port_admitted,
@@ -1859,23 +1862,23 @@ fn is_degraded_local_or_control(
         parsed.is_fragment,
         (ctrl.flags & USERSPACE_CTRL_FLAG_NATIVE_GRE) != 0,
     );
-    // #16438: only a WG TAIL is excluded here (the executed
-    // `wg_degraded_fragment_excluded` helper, gated on the shared
-    // `kernel_pass::wg_tail_fragment` predicate). A head keeps UDP
-    // (17/17) and carries a port, so it is not provably WG: an
-    // IKE/NAT-T/DNS head to a local (or interface-NAT) address must
-    // reach the local/control arms below, exactly as the healthy
-    // path's `wg_tail_fragment`-gated wg_fragment binding allows.
-    // Tails (255/17) have no port and follow their head: a WG tail
-    // drops in degraded mode, and a non-WG tail to a local address was
-    // never kernel-reassemblable as a lone fragment either — the head
-    // decides the datagram.
-    let wg_tail_excluded = kernel_pass::wg_tail_fragment(parsed.protocol, PROTO_FRAGMENT_NO_L4)
+    // #16438/#19322: exclude only a WG TAIL (255/17) whose arrival zone
+    // and destination address carry a port-0 listener sentinel in
+    // USERSPACE_WG_ZONE_ADMISSION. Non-WG local addresses leave
+    // `wg_tail_excluded = false`, so both head and tail pass to the kernel
+    // and reassemble cleanly in degraded mode, while WG-listener tails
+    // still drop fail-closed (#16438). Short-circuit on cheap scalars first
+    // so non-fragmented / non-UDP packets never touch the WG maps.
+    let wg_tail_excluded = parsed.is_fragment
+        && (ctrl.flags & USERSPACE_CTRL_FLAG_WG_RX) != 0
+        && parsed.wire_protocol == PROTO_UDP
+        && kernel_pass::wg_tail_fragment(parsed.protocol, PROTO_FRAGMENT_NO_L4)
         && wg_degraded_fragment_excluded(
             parsed.protocol,
             parsed.wire_protocol,
             parsed.is_fragment,
-            (ctrl.flags & USERSPACE_CTRL_FLAG_WG_RX) != 0,
+            true,
+            wg_zone_admits_packet(parsed, ingress_ifindex, true),
         );
     // #16038: never kernel-PASS an unresolved ext chain on the degraded
     // path. `parse_ipv6` drops these before a ParsedPacket exists, so
@@ -2548,8 +2551,8 @@ fn wg_steer_to_kernel(ctrl: &UserspaceCtrl, pkt: &ParsedPacket, ingress_ifindex:
     // data stays in the worker so its authenticated plaintext is policy
     // checked. The owner-map fallback is restricted to the exact configured
     // listener destination, ingress zone, and port.
-    let local_destination =
-        is_local_destination(pkt, ingress_domain) || wg_zone_admits_packet(pkt, ingress_ifindex);
+    let local_destination = is_local_destination(pkt, ingress_domain)
+        || wg_zone_admits_packet(pkt, ingress_ifindex, false);
     wg_steer_to_kernel_on_port_match(local_destination, pkt.udp_wg_transport_data)
 }
 
@@ -2645,10 +2648,15 @@ fn land_gate(pkt: &ParsedPacket, ingress_ifindex: u32) -> bool {
 // `make generate-userspace-xdp` (which runs cmd/shimverify). Do not re-inline
 // without re-measuring through cmd/shimverify.
 #[inline(never)]
-fn wg_zone_admits_packet(pkt: &ParsedPacket, ingress_ifindex: u32) -> bool {
-    if pkt.protocol != PROTO_UDP || pkt.flow_dst_port == 0 {
-        return false;
-    }
+fn wg_zone_admits_packet(pkt: &ParsedPacket, ingress_ifindex: u32, listener_only: bool) -> bool {
+    let port = if listener_only {
+        0
+    } else {
+        if pkt.protocol != PROTO_UDP || pkt.flow_dst_port == 0 {
+            return false;
+        }
+        pkt.flow_dst_port
+    };
     let ingress_key = UserspaceWgIngressZoneKey {
         ifindex: ingress_ifindex,
         vlan_id: if pkt.vlan_present {
@@ -2666,7 +2674,7 @@ fn wg_zone_admits_packet(pkt: &ParsedPacket, ingress_ifindex: u32) -> bool {
     }
     let admission_key = UserspaceWgAdmissionKey {
         zone_id: *zone_id,
-        port: pkt.flow_dst_port,
+        port,
         addr_family: pkt.addr_family,
         pad: [0; 3],
         addr: pkt.dst_addr,

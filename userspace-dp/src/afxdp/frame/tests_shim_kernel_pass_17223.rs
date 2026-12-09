@@ -443,14 +443,22 @@ fn degraded_twin_covers_every_kernel_pass_arm_17223() {
         "wg_steer must declare its Narrowed degraded twin"
     );
     // The shim source no longer carries line-number prose linking the
-    // two copies, and both paths call the shared WG-tail predicate.
+    // two copies; the degraded path calls `kernel_pass::wg_tail_fragment`
+    // and BOTH healthy and degraded paths qualify WG fragment steering
+    // on the port-0 listener sentinel (`wg_zone_admits_packet(..., true)`,
+    // #19322).
     assert!(
         !src.contains("(:1077)") && !src.contains("(healthy :"),
         "line-number twin prose remains in the shim"
     );
     assert!(
-        src.matches("kernel_pass::wg_tail_fragment").count() >= 2,
-        "healthy and degraded paths must both call kernel_pass::wg_tail_fragment"
+        src.matches("kernel_pass::wg_tail_fragment").count() >= 1,
+        "degraded path must call kernel_pass::wg_tail_fragment"
+    );
+    assert!(
+        src.matches("wg_zone_admits_packet(&parsed, ingress_ifindex, true)").count() >= 1
+            && src.matches("wg_zone_admits_packet(parsed, ingress_ifindex, true)").count() >= 1,
+        "#19322: both healthy and degraded WG fragment arms must qualify on the port-0 listener sentinel"
     );
     // The degraded path executes the shared composition staged:
     // exactly one head, prefix and mid call exist in the shim (the

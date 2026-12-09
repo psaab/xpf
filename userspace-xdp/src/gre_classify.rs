@@ -145,30 +145,35 @@ pub fn native_gre_fragment_stays_on_helper(
         && ((protocol == 47 && wire_protocol == 47) || (protocol == 255 && wire_protocol == 47))
 }
 
-/// #15102: must a WireGuard outer fragment be kept on the userspace (XSK)
-/// path instead of a kernel pass? `protocol`/`wire_protocol` are the parsed
-/// and pre-substitution protocols; `is_fragment` separates a fragmented
-/// datagram from a whole one. A first fragment keeps UDP (and, when it is a
-/// transport-data record to a steered listener, `wg_worker_claim` already
-/// claims it); this predicate's load-bearing row is the TAIL: protocol 255
-/// with wire protocol UDP. The tail carries no port and no record type, so
-/// the shim cannot prove it is WG — it keeps EVERY UDP tail on the helper,
-/// where the worker buffers it only if the head was already admitted to a
-/// configured listener (see `is_wg_fragment_candidate`); every other UDP
-/// tail is then adjudicated as an ordinary fragment by downstream stages,
-/// never kernel-passed merely for being a tail. `wg_rx_armed` is the
-/// `USERSPACE_CTRL_FLAG_WG_RX` state: with no WG tunnel configured there
-/// is no listener to reassemble for and tails keep today's disposition.
-/// Host-executed by the userspace-dp test.
+/// #15102/#19322: must a fragmented UDP datagram be kept on the userspace
+/// (XSK) path instead of a kernel pass? `protocol`/`wire_protocol` are the
+/// parsed and pre-substitution protocols; `is_fragment` separates a fragmented
+/// datagram from a whole one. `wg_rx_armed` is the `USERSPACE_CTRL_FLAG_WG_RX`
+/// state, and `listener_admitted` is the `(ingress_zone, port=0, addr_family,
+/// dst_addr)` lookup in `USERSPACE_WG_ZONE_ADMISSION` proving this arrival
+/// zone and destination address actually host a configured WG listener.
+///
+/// Qualifying on `listener_admitted` closes #19322: with any WG tunnel
+/// configured, non-WG local destinations (other interfaces/zones or non-source
+/// local IPs with no port-0 sentinel) return `false` for BOTH head and tail so
+/// both take `local_destination -> cpumap_or_pass` to the kernel instead of
+/// splitting head->kernel / tail->helper. For an actual WG-listener address,
+/// BOTH head (17/17, after `wg_steer` handles WG handshakes) and tail (255/17)
+/// stay on the helper so WG outer fragments reassemble before decap (#15102)
+/// AND any co-hosted non-WG UDP service (e.g. IKE/500, DNS/53 on that same
+/// listener IP) stays together through the helper's #13926 LocalDelivery
+/// FragAssoc instead of splitting. Host-executed by the userspace-dp test.
 #[inline(always)]
 pub fn wg_fragment_stays_on_helper(
     protocol: u8,
     wire_protocol: u8,
     is_fragment: bool,
     wg_rx_armed: bool,
+    listener_admitted: bool,
 ) -> bool {
     wg_rx_armed
         && is_fragment
+        && listener_admitted
         && ((protocol == 17 && wire_protocol == 17) || (protocol == 255 && wire_protocol == 17))
 }
 
@@ -176,15 +181,16 @@ pub fn wg_fragment_stays_on_helper(
 /// reason as in `tunnel_frag.rs` (255 = IANA Reserved).
 pub const IP_PROTO_NO_L4: u8 = 255;
 
-/// #16438: must this fragment be excluded from the degraded
+/// #16438/#19322: must this fragment be excluded from the degraded
 /// local/control pass as a WireGuard tail? Only the tail row of
 /// [`wg_fragment_stays_on_helper`] (protocol `PROTO_FRAGMENT_NO_L4`
-/// = 255, wire UDP): the tail has no port/type and follows its head,
-/// dropping in degraded mode. A head keeps UDP (17/17) with ports and
-/// is not provably WG — an IKE/NAT-T/DNS head to a local address must
-/// reach the degraded local/control arms, so heads are never
-/// excluded here. The healthy path already gates its WG-fragment
-/// redirect the same way (`parsed.protocol == PROTO_FRAGMENT_NO_L4`).
+/// = 255, wire UDP) AND ONLY when `listener_admitted` proves the
+/// arrival zone and destination address host a configured WG listener.
+/// Non-WG local addresses (`listener_admitted == false`) return `false`
+/// so both head and tail take the degraded local pass to the kernel and
+/// reassemble; WG-listener tails (`listener_admitted == true`) remain
+/// excluded and drop fail-closed in degraded mode (#16438). A head keeps
+/// UDP (17/17) with ports and is never excluded here.
 /// Host-executed by the userspace-dp test.
 #[inline(always)]
 pub fn wg_degraded_fragment_excluded(
@@ -192,9 +198,16 @@ pub fn wg_degraded_fragment_excluded(
     wire_protocol: u8,
     is_fragment: bool,
     wg_rx_armed: bool,
+    listener_admitted: bool,
 ) -> bool {
     protocol == IP_PROTO_NO_L4
-        && wg_fragment_stays_on_helper(protocol, wire_protocol, is_fragment, wg_rx_armed)
+        && wg_fragment_stays_on_helper(
+            protocol,
+            wire_protocol,
+            is_fragment,
+            wg_rx_armed,
+            listener_admitted,
+        )
 }
 
 /// #14954: may the native-GRE inner classifier build a session key from

@@ -10,8 +10,15 @@
 //!
 //! What is actually shared, per predicate (no broader claim is made):
 //!
-//! * `wg_tail_fragment` is called by BOTH the healthy dispatch and the
-//!   degraded path (which computes its `wg_tail_excluded` fact with it).
+//! * `wg_tail_fragment` narrows the degraded WG-fragment exclusion to
+//!   tails (`parsed_protocol == 255`), while both the healthy and
+//!   degraded paths additionally gate their WG fragment predicates on
+//!   the exact `(ingress_zone, port=0, addr_family, dst_addr)` listener
+//!   sentinel in `USERSPACE_WG_ZONE_ADMISSION` (#19322). On the healthy
+//!   path a WG-admitted listener address keeps BOTH UDP heads and tails
+//!   on the helper so co-hosted fragmented UDP stays together via #13926
+//!   FragAssoc while non-WG local addresses pass both head and tail to
+//!   the kernel.
 //! * `wg_steer_passes_to_kernel` is called ONLY by the healthy dispatch.
 //!   The degraded WG arm is a declared `Narrowed` twin (see
 //!   `DEGRADED_TWIN`): it does not call this predicate and does not

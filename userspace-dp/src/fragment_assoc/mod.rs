@@ -457,6 +457,13 @@ struct FragEntry {
     /// Key and unique incarnation of the session that admitted this fragment.
     admitting_session: SessionKey,
     admitting_session_id: u64,
+    /// #19322: true only for a Stage-11 sessionless IPsec-passthrough
+    /// (IKE/500, NAT-T/4500) LocalDelivery first fragment admitted through
+    /// host-inbound + input/lo0/junos-host gates without creating a session
+    /// row. Generation, owner-RG, authority, per-tuple quota, 2s TTL, and
+    /// completion eviction still apply; only the live-session probe is
+    /// skipped.
+    sessionless_local_passthrough: bool,
     /// #9901 (F-010): install instant (`now_ns` at `install`), NEVER refreshed
     /// by a consult. The absolute lifetime is measured from here: an entry
     /// older than `FRAG_MAX_LIFETIME_NS` is reclaimed even when idle-fresh. A
@@ -624,6 +631,66 @@ impl FragAssoc {
         owner_rg: i32,
         initial_range: Option<FragmentRange>,
     ) -> bool {
+        self.install_entry_with_range(
+            key,
+            decision,
+            reverse,
+            admitting_session,
+            admitting_session_id,
+            false,
+            now_ns,
+            generation,
+            owner_rg,
+            initial_range,
+        )
+    }
+
+    /// #19322: install a sessionless LocalDelivery fragment association for a
+    /// Stage-11 IPsec-passthrough first fragment (IKE/500, NAT-T/4500) that
+    /// passed all host-inbound, input-filter, lo0-filter, junos-host, and
+    /// overlap gates and was reinjected to the host without installing a
+    /// session table row. Retains per-tuple quota isolation (`admitting_session`),
+    /// config-generation invalidation, owner-RG fencing, 2s TTL, and completion
+    /// eviction.
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+    pub(crate) fn install_sessionless_local_passthrough_with_range(
+        &self,
+        key: FragKey,
+        decision: SessionDecision,
+        admitting_session: SessionKey,
+        now_ns: u64,
+        generation: u64,
+        owner_rg: i32,
+        initial_range: Option<FragmentRange>,
+    ) -> bool {
+        self.install_entry_with_range(
+            key,
+            decision,
+            None,
+            admitting_session,
+            0,
+            true,
+            now_ns,
+            generation,
+            owner_rg,
+            initial_range,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+    fn install_entry_with_range(
+        &self,
+        key: FragKey,
+        decision: SessionDecision,
+        reverse: Option<Nat64ReverseInfo>,
+        admitting_session: SessionKey,
+        admitting_session_id: u64,
+        sessionless_local_passthrough: bool,
+        now_ns: u64,
+        generation: u64,
+        owner_rg: i32,
+        initial_range: Option<FragmentRange>,
+    ) -> bool {
         let deadline_ns = now_ns.saturating_add(FRAG_TTL_NS);
         let idx = frag_shard_index(&key);
         let mut shard = self.shards.shard_at(idx).get()
@@ -644,6 +711,7 @@ impl FragAssoc {
             // a prior-config verdict.
             e.admitting_session = admitting_session;
             e.admitting_session_id = admitting_session_id;
+            e.sessionless_local_passthrough = sessionless_local_passthrough;
             e.generation = generation;
             // #6857: refresh the owner RG too. A refresh happens when a LATER
             // first fragment of the same datagram re-admits under current
@@ -729,6 +797,7 @@ impl FragAssoc {
             deadline_ns,
             admitting_session,
             admitting_session_id,
+            sessionless_local_passthrough,
             created_ns: now_ns,
             generation,
             owner_rg,
@@ -809,6 +878,29 @@ impl FragAssoc {
         session_is_live: impl Fn(&SessionKey, u64) -> bool,
         owner_rg_forwarding_active: impl Fn(i32) -> bool,
     ) -> Option<(SessionDecision, Option<Nat64ReverseInfo>)> {
+        self.lookup_with_session_and_passthrough(
+            key,
+            now_ns,
+            generation,
+            session_is_live,
+            owner_rg_forwarding_active,
+        )
+        .map(|(decision, reverse, _)| (decision, reverse))
+    }
+
+    /// #19322: identical to [`Self::lookup_with_session`], also returning
+    /// whether the matched entry was installed by Stage-11 sessionless
+    /// IPsec-passthrough (`sessionless_local_passthrough`), so callers keep
+    /// delegated outlet parity (`xpf-usp1`) instead of upgrading tails to
+    /// `xpf-usp0` (`Trusted`).
+    pub(crate) fn lookup_with_session_and_passthrough(
+        &self,
+        key: &FragKey,
+        now_ns: u64,
+        generation: u64,
+        session_is_live: impl Fn(&SessionKey, u64) -> bool,
+        owner_rg_forwarding_active: impl Fn(i32) -> bool,
+    ) -> Option<(SessionDecision, Option<Nat64ReverseInfo>, bool)> {
         let idx = frag_shard_index(key);
         let mut shard = self.shards.shard_at(idx).get()
             .lock()
@@ -858,10 +950,12 @@ impl FragAssoc {
         // letting stale fragments keep inheriting the old verdict.
         // Session key alone is insufficient: a later flow can reuse the same
         // tuple after close. The stable session id fences that replacement.
-        if !session_is_live(
-            &shard[pos].admitting_session,
-            shard[pos].admitting_session_id,
-        ) {
+        if !shard[pos].sessionless_local_passthrough
+            && !session_is_live(
+                &shard[pos].admitting_session,
+                shard[pos].admitting_session_id,
+            )
+        {
             shard.remove(pos);
             return None;
         }
@@ -889,7 +983,7 @@ impl FragAssoc {
         }
         let mut e = shard.remove(pos);
         e.deadline_ns = now_ns.saturating_add(FRAG_TTL_NS);
-        let value = (e.decision, e.reverse);
+        let value = (e.decision, e.reverse, e.sessionless_local_passthrough);
         shard.push(e);
         Some(value)
     }

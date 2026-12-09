@@ -12,8 +12,13 @@ import (
 
 const (
 	userspaceWGIngressZoneMapCapacity = 65_536
-	userspaceWGAdmissionMapCapacity   = 2 * userspaceLocalAddressMapCapacity * config.MaxSteeredWireGuardPorts
-	userspaceWGUnTaggedVLANID         = uint16(0xffff)
+	// Pinned to USERSPACE_WG_ZONE_ADMISSION max_entries (131,072). Includes one
+	// Port: 0 listener sentinel per unique admitted (ZoneID, AddrFamily, Addr)
+	// alongside up to config.MaxSteeredWireGuardPorts port-scoped rows per
+	// address (#19322); buildUserspaceWGZoneMaps fails closed before map write
+	// if len(plan.admission) exceeds this cap.
+	userspaceWGAdmissionMapCapacity = 2 * userspaceLocalAddressMapCapacity * config.MaxSteeredWireGuardPorts
+	userspaceWGUnTaggedVLANID       = uint16(0xffff)
 )
 
 // These key layouts mirror UserspaceWgIngressZoneKey and
@@ -295,6 +300,17 @@ func buildUserspaceWGZoneMaps(snapshot *ConfigSnapshot) (userspaceWGZoneMaps, er
 				Pad: address.Pad, Addr: address.Addr, Reserved: [2]byte{},
 			}
 			plan.admission[key] = 1
+			// #19322: port-0 listener-address sentinel for portless non-first
+			// UDP fragments (protocol 255, wire UDP) and co-hosted fragmented
+			// UDP on the same WG-admitted local listener IP. Valid WireGuard
+			// listen ports are always non-zero (selectedPorts/WgListenPort > 0),
+			// and wg_zone_admits_packet rejects flow_dst_port == 0 for port-
+			// scoped lookups, so port 0 cannot collide with any port-scoped row.
+			listenerKey := userspaceWGAdmissionKey{
+				ZoneID: owner.zoneID, Port: 0, AddrFamily: address.AddrFamily,
+				Pad: address.Pad, Addr: address.Addr, Reserved: [2]byte{},
+			}
+			plan.admission[listenerKey] = 1
 		}
 	}
 	if len(plan.ingress) > userspaceWGIngressZoneMapCapacity {

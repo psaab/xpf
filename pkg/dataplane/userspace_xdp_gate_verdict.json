@@ -1,24 +1,24 @@
 {
   "schema_version": 3,
-  "verified_at": "2026-11-03T18:39:43.014627545Z",
-  "object_sha256": "51e4b644cd52a0163227d2ae798e4dc61a8dabc4b6dabb2672c73181c438a191",
-  "build_digest": "0a966e305cafa917d750a7120114be91116393ad3dc5c7b2430e37c7ad456cef",
+  "verified_at": "2026-12-09T15:26:27.040460491Z",
+  "object_sha256": "103f087ecef0fd3b3ecc6d55ba26087ab2721656546d879b33a98254d5d1286d",
+  "build_digest": "20f20bc47f7c622b33a5c6c4051156c8ba2b87a8a3f972376487ecf283e07c51",
   "verdict": "PASS",
   "override_consumed": false,
-  "reason": "measured headroom 22.08% meets the 15.0% floor",
+  "reason": "measured headroom 23.72% meets the 15.0% floor",
   "stats": {
     "measured": true,
-    "processed_insns": 779213,
+    "processed_insns": 762827,
     "insn_limit": 1000000,
-    "headroom_pct": 22.0787,
+    "headroom_pct": 23.7173,
     "floor_pct": 15,
-    "slack_to_floor_insns": 70787
+    "slack_to_floor_insns": 87173
   },
   "provenance": {
     "toolchain": "nightly-2026-05-23",
     "pinned": true,
     "bpf_linker": "0.10.2",
     "codegen_env_digest": "c913ffc49c07557f9577f5bc0cbd4af7863c161072e3e6d82f65a2a939d844b3",
-    "kernel_release": "7.2.12+deb14-amd64"
+    "kernel_release": "7.3.6+deb14-amd64"
   }
 }

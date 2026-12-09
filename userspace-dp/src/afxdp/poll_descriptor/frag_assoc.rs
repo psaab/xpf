@@ -295,6 +295,110 @@ pub(super) fn same_family_or_plain_install_forward_fragment_assoc(
     false
 }
 
+/// #19322: resolve the HA owner RG for a Stage-11 IPsec-passthrough local
+/// destination VIP. Prefers the destination local VIP's owning interface RG
+/// (primary address via `owner_rg_for_local_address`, then secondary/connected
+/// local host entries in `connected_v4`/`connected_v6`), falling back to the
+/// ingress interface RG only when the destination VIP itself has RG 0. This
+/// ensures cross-RG / non-RG-ingress / V1-fabric VIPs are fenced immediately
+/// when the destination VIP's RG demotes on HA failover.
+#[inline]
+pub(super) fn ipsec_passthrough_owner_rg(
+    forwarding: &ForwardingState,
+    dst_ip: IpAddr,
+    ingress_ifindex: i32,
+) -> i32 {
+    let primary = crate::afxdp::forwarding::owner_rg_for_local_address(forwarding, dst_ip);
+    if primary > 0 {
+        return primary;
+    }
+    let connected_rg = match dst_ip {
+        IpAddr::V4(v4) => forwarding
+            .connected_v4
+            .iter()
+            .filter(|entry| entry.host == v4)
+            .filter_map(|entry| {
+                let rg = forwarding
+                    .egress
+                    .get(&entry.ifindex)
+                    .map(|iface| iface.redundancy_group.max(0))
+                    .unwrap_or(0);
+                (rg > 0).then_some((entry.ifindex, rg))
+            })
+            .min_by_key(|&(ifindex, _)| ifindex)
+            .map(|(_, rg)| rg)
+            .unwrap_or(0),
+        IpAddr::V6(v6) => forwarding
+            .connected_v6
+            .iter()
+            .filter(|entry| entry.host == v6)
+            .filter_map(|entry| {
+                let rg = forwarding
+                    .egress
+                    .get(&entry.ifindex)
+                    .map(|iface| iface.redundancy_group.max(0))
+                    .unwrap_or(0);
+                (rg > 0).then_some((entry.ifindex, rg))
+            })
+            .min_by_key(|&(ifindex, _)| ifindex)
+            .map(|(_, rg)| rg)
+            .unwrap_or(0),
+    };
+    if connected_rg > 0 {
+        return connected_rg;
+    }
+    forwarding
+        .egress
+        .get(&ingress_ifindex)
+        .map(|iface| iface.redundancy_group.max(0))
+        .unwrap_or(0)
+}
+
+/// #19322: on a Stage-11 IPsec-passthrough FIRST fragment (IKE/500 or
+/// NAT-T/4500) that passed all host-inbound, input-filter, lo0-filter,
+/// junos-host, and overlap gates and was reinjected to the host, install a
+/// sessionless LocalDelivery fragment association so non-first tails of that
+/// datagram inherit host delivery instead of hitting `HostInboundDeny` on
+/// the flowless path. Only offset-0 MF=1 UDP first fragments with plain
+/// `LocalDelivery` decisions may install; generation, owner-RG, authority,
+/// per-tuple quota, 2s TTL, and completion eviction remain enforced.
+#[inline]
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+pub(super) fn same_family_or_plain_install_ipsec_passthrough_fragment_assoc(
+    forwarding: &ForwardingState,
+    l3_packet: &[u8],
+    addr_family: i32,
+    authority: crate::fragment_assoc::FragAuthority,
+    decision: &SessionDecision,
+    admitting_session: &crate::session::SessionKey,
+    owner_rg: i32,
+    now_ns: u64,
+) -> bool {
+    if decision.nat != crate::nat::NatDecision::default()
+        || decision.resolution.disposition != ForwardingDisposition::LocalDelivery
+    {
+        return false;
+    }
+    if let Some(key) = crate::fragment_assoc::first_fragment_key(l3_packet, addr_family, authority)
+    {
+        let initial_range =
+            crate::fragment_assoc::fragment_range(l3_packet, addr_family, authority);
+        return forwarding
+            .nat64
+            .frag_assoc
+            .install_sessionless_local_passthrough_with_range(
+                key,
+                *decision,
+                admitting_session.clone(),
+                now_ns,
+                forwarding.nat64.build_generation,
+                owner_rg,
+                initial_range,
+            );
+    }
+    false
+}
+
 /// #5689/#11412/#13926: consult the fragment association for a NON-first
 /// same-family NAT / NPTv6 fragment or a plain no-NAT fragment (forward, reply,
 /// or admitted host-bound LocalDelivery — #9950 installs replies at the
@@ -336,20 +440,23 @@ pub(super) fn same_family_or_plain_consult_forward_fragment_assoc(
     // stamped owner RG is STILL forwarding-active locally.
     ha_state: &std::collections::BTreeMap<i32, crate::afxdp::types::HAGroupRuntime>,
     now_secs: u64,
-) -> Option<SessionDecision> {
+) -> Option<(SessionDecision, bool)> {
     let key = crate::fragment_assoc::nonfirst_fragment_key(l3_packet, addr_family, authority)?;
     let range = crate::fragment_assoc::fragment_range(l3_packet, addr_family, authority);
-    let (decision, _reverse) = forwarding.nat64.frag_assoc.lookup_with_session(
-        &key,
-        now_ns,
-        forwarding.nat64.build_generation,
-        session_is_live,
-        |rg| {
-            ha_state
-                .get(&rg)
-                .is_some_and(|group| group.is_forwarding_active(now_secs))
-        },
-    )?;
+    let (decision, _reverse, sessionless_local_passthrough) = forwarding
+        .nat64
+        .frag_assoc
+        .lookup_with_session_and_passthrough(
+            &key,
+            now_ns,
+            forwarding.nat64.build_generation,
+            session_is_live,
+            |rg| {
+                ha_state
+                    .get(&rg)
+                    .is_some_and(|group| group.is_forwarding_active(now_secs))
+            },
+        )?;
     // NAT64 is handled by `nat64_consult_forward_fragment_assoc`. Accept the
     // existing same-family address rewrites, or exact-default no-NAT only if
     // no NAT64 reverse metadata was stored. This excludes port-only decisions.
@@ -366,7 +473,7 @@ pub(super) fn same_family_or_plain_consult_forward_fragment_assoc(
     if let Some(range) = range {
         forwarding.nat64.frag_assoc.record_fragment(&key, range);
     }
-    Some(decision)
+    Some((decision, sessionless_local_passthrough))
 }
 
 /// #13526: a committed first fragment parked for a missing neighbor must

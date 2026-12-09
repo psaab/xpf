@@ -77,6 +77,42 @@ enum IsakmpDemux<'a> {
     Truncated,
 }
 
+/// #19322: true iff `packet_frame` carries a genuine IP first fragment
+/// (IPv4 MF=1 && offset=0, or IPv6 non-atomic Fragment header with offset=0).
+/// In a first fragment the UDP header's `udp_len` declares the full
+/// reassembled datagram length and legitimately exceeds this fragment's
+/// IP-trimmed length; an unfragmented packet whose `udp_len` exceeds its
+/// frame length remains truncated.
+#[inline]
+fn packet_is_first_ip_fragment(packet_frame: &[u8]) -> bool {
+    let Some(l3) = crate::afxdp::frame::frame_l3_offset(packet_frame) else {
+        return false;
+    };
+    let Some(&ver_byte) = packet_frame.get(l3) else {
+        return false;
+    };
+    match ver_byte >> 4 {
+        4 => {
+            let Some(frag_bytes) = packet_frame.get(l3 + 6..l3 + 8) else {
+                return false;
+            };
+            let frag = u16::from_be_bytes([frag_bytes[0], frag_bytes[1]]);
+            (frag & 0x2000) != 0 && (frag & 0x1fff) == 0
+        }
+        6 => {
+            let walk = crate::afxdp::frame::walk_ipv6_ext_chain(packet_frame, l3);
+            matches!(
+                walk.outcome,
+                crate::afxdp::frame::ExtChainOutcome::L4(_, PROTO_UDP)
+            ) && walk.first_non_atomic_fragment.is_some()
+                && !walk.non_first_fragment_offset_seen
+                && !walk.fragment_truncated
+                && !walk.second_non_atomic_seen
+        }
+        _ => false,
+    }
+}
+
 /// #6471: demux the IKE payload out of a packet `is_ipsec_traffic` matched.
 /// `l4_offset` is the UDP header offset within `packet_frame`; the ISAKMP
 /// header follows the 8-byte UDP header (and, on NAT-T UDP 4500, the 4-byte
@@ -109,24 +145,34 @@ fn isakmp_demux(
     let Some(udp_end) = l4_offset.checked_add(udp_len) else {
         return IsakmpDemux::Truncated;
     };
-    // A UDP declaration extending beyond the authoritative IP/frame end is
-    // itself truncated. Do not clamp it: a complete-looking marker/header
-    // prefix in the available bytes must never become positive IKE.
-    if udp_end > packet_frame.len() {
-        if dst_port == 4500 {
-            let Some(prefix) = packet_frame.get(header_end..) else {
-                return IsakmpDemux::Truncated;
-            };
-            if matches!(prefix.get(0..4), Some([0, 0, 0, 0])) {
-                return IsakmpDemux::Truncated;
+    // For an unfragmented packet, a UDP declaration extending beyond the
+    // authoritative IP/frame end is itself truncated: never clamp it so a
+    // complete-looking prefix in a truncated datagram cannot become positive
+    // IKE. For a genuine IP first fragment (MF=1, offset=0), `udp_len` is the
+    // total reassembled datagram length and legitimately exceeds this
+    // fragment's IP-trimmed end (#19322), so inspect the fragment's available
+    // bytes (still enforcing the full 16-byte SPI prefix downstream).
+    let payload_end = if udp_end > packet_frame.len() {
+        if packet_is_first_ip_fragment(packet_frame) {
+            packet_frame.len()
+        } else {
+            if dst_port == 4500 {
+                let Some(prefix) = packet_frame.get(header_end..) else {
+                    return IsakmpDemux::Truncated;
+                };
+                if matches!(prefix.get(0..4), Some([0, 0, 0, 0])) {
+                    return IsakmpDemux::Truncated;
+                }
+                // Non-marker 4500 remains on the ESP-in-UDP path, whose strict
+                // UDP-length parser returns a truncated miss.
+                return IsakmpDemux::NotIsakmp;
             }
-            // Non-marker 4500 remains on the ESP-in-UDP path, whose strict
-            // UDP-length parser returns a truncated miss.
-            return IsakmpDemux::NotIsakmp;
+            return IsakmpDemux::Truncated;
         }
-        return IsakmpDemux::Truncated;
-    }
-    let Some(payload) = packet_frame.get(header_end..udp_end) else {
+    } else {
+        udp_end
+    };
+    let Some(payload) = packet_frame.get(header_end..payload_end) else {
         return IsakmpDemux::Truncated;
     };
     if dst_port == 4500 {
@@ -1103,5 +1149,144 @@ mod tests {
         maybe_seed_local_origin_ike(&table2, &est, 34, &seed_flow(PROTO_UDP, 500), 7, 0, 1_000);
         maybe_seed_local_origin_ike(&table2, &init, 34, &seed_flow(PROTO_ESP, 0), 7, 0, 1_000);
         assert_eq!(table2.len(), 0);
+    }
+
+    #[test]
+    fn isakmp_demux_first_ip_fragments_and_malformed_chains_19322() {
+        fn build_v4_udp_frame(frag_field: u16, dst_port: u16, declared_udp_len: u16, udp_payload: &[u8]) -> Vec<u8> {
+            let mut f = vec![0u8; 14 + 20 + 8 + udp_payload.len()];
+            f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+            f[14] = 0x45;
+            let total_len = (20 + 8 + udp_payload.len()) as u16;
+            f[16..18].copy_from_slice(&total_len.to_be_bytes());
+            f[18..20].copy_from_slice(&0x1932u16.to_be_bytes());
+            f[20..22].copy_from_slice(&frag_field.to_be_bytes());
+            f[22] = 64;
+            f[23] = PROTO_UDP;
+            f[34..36].copy_from_slice(&dst_port.to_be_bytes());
+            f[36..38].copy_from_slice(&dst_port.to_be_bytes());
+            f[38..40].copy_from_slice(&declared_udp_len.to_be_bytes());
+            f[42..].copy_from_slice(udp_payload);
+            f
+        }
+
+        fn build_v6_udp_frame(
+            ext_headers: &[(u8, Vec<u8>)],
+            first_nh: u8,
+            dst_port: u16,
+            declared_udp_len: u16,
+            udp_payload: &[u8],
+        ) -> (Vec<u8>, usize) {
+            let ext_len: usize = ext_headers.iter().map(|(_, b)| b.len()).sum();
+            let payload_len = ext_len + 8 + udp_payload.len();
+            let mut f = vec![0u8; 14 + 40];
+            f[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+            f[14] = 0x60;
+            f[18..20].copy_from_slice(&(payload_len as u16).to_be_bytes());
+            f[20] = first_nh;
+            f[21] = 64;
+            for (_, hdr) in ext_headers {
+                f.extend_from_slice(hdr);
+            }
+            let l4_off = f.len();
+            f.extend_from_slice(&dst_port.to_be_bytes());
+            f.extend_from_slice(&dst_port.to_be_bytes());
+            f.extend_from_slice(&declared_udp_len.to_be_bytes());
+            f.extend_from_slice(&0u16.to_be_bytes());
+            f.extend_from_slice(udp_payload);
+            (f, l4_off)
+        }
+
+        fn frag_hdr(next_hdr: u8, off_more: u16, ident: u32) -> Vec<u8> {
+            let mut h = vec![next_hdr, 0, 0, 0, 0, 0, 0, 0];
+            h[2..4].copy_from_slice(&off_more.to_be_bytes());
+            h[4..8].copy_from_slice(&ident.to_be_bytes());
+            h
+        }
+
+        let mut ike_body = vec![0u8; 28];
+        ike_body[0..8].copy_from_slice(&0x1122_3344_5566_7788u64.to_be_bytes());
+        let mut natt_ike_body = vec![0u8; 4 + 28];
+        natt_ike_body[4..12].copy_from_slice(&0x1122_3344_5566_7788u64.to_be_bytes());
+
+        // 1. Genuine IPv4 first fragments (MF=1, off=0) on UDP/500 & NAT-T/4500.
+        let v4_500 = build_v4_udp_frame(0x2000, 500, 128, &ike_body);
+        assert!(packet_is_first_ip_fragment(&v4_500));
+        assert!(matches!(isakmp_demux(&v4_500, 34, PROTO_UDP, 500), IsakmpDemux::Isakmp(p) if p.len() == 28));
+        assert!(is_admitted_positive_ike(&v4_500, 34, PROTO_UDP, 500));
+
+        let v4_4500 = build_v4_udp_frame(0x2000, 4500, 128, &natt_ike_body);
+        assert!(packet_is_first_ip_fragment(&v4_4500));
+        assert!(matches!(isakmp_demux(&v4_4500, 34, PROTO_UDP, 4500), IsakmpDemux::Isakmp(p) if p.len() == 28));
+        assert!(is_admitted_positive_ike(&v4_4500, 34, PROTO_UDP, 4500));
+
+        // 2. Genuine IPv6 first fragments (non-atomic Fragment header off=0, M=1) on UDP/500 & NAT-T/4500.
+        let (v6_500, l4_v6_500) = build_v6_udp_frame(&[(44, frag_hdr(PROTO_UDP, 0x0001, 0x1932))], 44, 500, 128, &ike_body);
+        assert!(packet_is_first_ip_fragment(&v6_500));
+        assert!(matches!(isakmp_demux(&v6_500, l4_v6_500, PROTO_UDP, 500), IsakmpDemux::Isakmp(p) if p.len() == 28));
+        assert!(is_admitted_positive_ike(&v6_500, l4_v6_500, PROTO_UDP, 500));
+
+        let (v6_4500, l4_v6_4500) = build_v6_udp_frame(&[(44, frag_hdr(PROTO_UDP, 0x0001, 0x1932))], 44, 4500, 128, &natt_ike_body);
+        assert!(packet_is_first_ip_fragment(&v6_4500));
+        assert!(matches!(isakmp_demux(&v6_4500, l4_v6_4500, PROTO_UDP, 4500), IsakmpDemux::Isakmp(p) if p.len() == 28));
+        assert!(is_admitted_positive_ike(&v6_4500, l4_v6_4500, PROTO_UDP, 4500));
+
+        // 3. IPv6 atomic fragment (off=0, M=0) with udp_len > frame.len() MUST stay Truncated.
+        let (v6_atomic, l4_atomic) = build_v6_udp_frame(&[(44, frag_hdr(PROTO_UDP, 0x0000, 0x1932))], 44, 500, 128, &ike_body);
+        assert!(!packet_is_first_ip_fragment(&v6_atomic));
+        assert!(matches!(isakmp_demux(&v6_atomic, l4_atomic, PROTO_UDP, 500), IsakmpDemux::Truncated));
+        assert!(!is_admitted_positive_ike(&v6_atomic, l4_atomic, PROTO_UDP, 500));
+
+        // 4. Malformed IPv6 chains: duplicate non-atomic Fragment header & non-first offset & truncated EH.
+        let (v6_dup_frag, l4_dup) = build_v6_udp_frame(
+            &[
+                (44, frag_hdr(44, 0x0001, 0x1932)),
+                (44, frag_hdr(PROTO_UDP, 0x0001, 0x1933)),
+            ],
+            44,
+            500,
+            128,
+            &ike_body,
+        );
+        assert!(!packet_is_first_ip_fragment(&v6_dup_frag));
+        assert!(matches!(isakmp_demux(&v6_dup_frag, l4_dup, PROTO_UDP, 500), IsakmpDemux::Truncated));
+
+        let (v6_nonfirst, l4_nf) = build_v6_udp_frame(&[(44, frag_hdr(PROTO_UDP, 0x0018, 0x1932))], 44, 500, 128, &ike_body);
+        assert!(!packet_is_first_ip_fragment(&v6_nonfirst));
+        assert!(matches!(isakmp_demux(&v6_nonfirst, l4_nf, PROTO_UDP, 500), IsakmpDemux::Truncated));
+
+        // Truncated Fragment header after first non-atomic Fragment header (only 4 bytes of second EH).
+        let mut v6_trunc_eh = vec![0u8; 14 + 40];
+        v6_trunc_eh[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+        v6_trunc_eh[14] = 0x60;
+        v6_trunc_eh[18..20].copy_from_slice(&12u16.to_be_bytes());
+        v6_trunc_eh[20] = 44;
+        v6_trunc_eh[21] = 64;
+        v6_trunc_eh.extend_from_slice(&frag_hdr(44, 0x0001, 0x1932));
+        v6_trunc_eh.extend_from_slice(&[PROTO_UDP, 0, 0, 1]);
+        assert!(!packet_is_first_ip_fragment(&v6_trunc_eh));
+
+        // 5. Unfragmented truncated IPv4 & IPv6 on UDP/500 & 4500 (with 4-zero marker) MUST stay Truncated.
+        let v4_unfrag_trunc = build_v4_udp_frame(0x0000, 500, 128, &ike_body);
+        assert!(!packet_is_first_ip_fragment(&v4_unfrag_trunc));
+        assert!(matches!(isakmp_demux(&v4_unfrag_trunc, 34, PROTO_UDP, 500), IsakmpDemux::Truncated));
+
+        let v4_4500_unfrag_trunc = build_v4_udp_frame(0x0000, 4500, 128, &natt_ike_body);
+        assert!(matches!(isakmp_demux(&v4_4500_unfrag_trunc, 34, PROTO_UDP, 4500), IsakmpDemux::Truncated));
+
+        let (v6_unfrag_trunc, l4_v6_ut) = build_v6_udp_frame(&[], PROTO_UDP, 500, 128, &ike_body);
+        assert!(!packet_is_first_ip_fragment(&v6_unfrag_trunc));
+        assert!(matches!(isakmp_demux(&v6_unfrag_trunc, l4_v6_ut, PROTO_UDP, 500), IsakmpDemux::Truncated));
+
+        // 6. Tiny 8-byte first fragments (UDP header only, 0 payload bytes) MUST fail closed on 500 & 4500.
+        let tiny_500 = build_v4_udp_frame(0x2000, 500, 128, &[]);
+        assert!(packet_is_first_ip_fragment(&tiny_500));
+        assert!(!is_admitted_positive_ike(&tiny_500, 34, PROTO_UDP, 500));
+        assert!(is_malformed_ike(&tiny_500, 34, PROTO_UDP, 500));
+
+        let tiny_4500 = build_v4_udp_frame(0x2000, 4500, 128, &[]);
+        assert!(packet_is_first_ip_fragment(&tiny_4500));
+        assert!(matches!(isakmp_demux(&tiny_4500, 34, PROTO_UDP, 4500), IsakmpDemux::NotIsakmp));
+        assert!(!is_admitted_positive_ike(&tiny_4500, 34, PROTO_UDP, 4500));
     }
 }

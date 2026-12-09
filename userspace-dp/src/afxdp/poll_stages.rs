@@ -1871,7 +1871,7 @@ pub(super) fn stage_screen_syn_cookie_ack_on_session_miss_with_ambiguous(
 /// reinject, keyed on the resolved ingress zone — never by setting a real
 /// `local_ifindex` here, which would divert the reinject into the GRE
 /// channel.
-fn ipsec_passthrough_decision() -> SessionDecision {
+pub(super) fn ipsec_passthrough_decision() -> SessionDecision {
     SessionDecision {
         resolution: ForwardingResolution {
             disposition: ForwardingDisposition::LocalDelivery,

@@ -106,9 +106,11 @@ use frag_assoc::{
     flowbacked_no_route_requires_nat_translation, flowless_nat_rule_possible,
     flowless_nat_wire_info, flowless_no_route_requires_nat_translation,
     flowless_requires_nat_translation, flowless_source_nat_requires_translation,
-    frag_ingress_authority_with_nat_scope, frag_ingress_zone, nat64_consult_forward_fragment_assoc,
-    nat64_install_forward_fragment_assoc, same_family_or_plain_consult_forward_fragment_assoc,
+    frag_ingress_authority_with_nat_scope, frag_ingress_zone, ipsec_passthrough_owner_rg,
+    nat64_consult_forward_fragment_assoc, nat64_install_forward_fragment_assoc,
+    same_family_or_plain_consult_forward_fragment_assoc,
     same_family_or_plain_install_forward_fragment_assoc,
+    same_family_or_plain_install_ipsec_passthrough_fragment_assoc,
     session_gated_reverse_fragment_requires_nat_translation,
 };
 pub(in crate::afxdp) use host_inbound_policy::policy_packet_icmp;
@@ -2549,6 +2551,50 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             // therefore never mint an established follow-up.
                             if let Some(seed) = pending_ike_seed {
                                 worker_ctx.ike_exchanges.seed(seed, now_ns);
+                            }
+                            // #19322: anchor an admitted Stage-11 positive IKE
+                            // / NAT-T UDP first fragment so its non-first tails
+                            // inherit LocalDelivery via SlowPathOutlet::Delegated
+                            // (xpf-usp1) instead of hitting HostInboundDeny on
+                            // the flowless path. Non-IKE ESP-in-UDP (`is_positive_ike
+                            // == false`) must never install a sessionless entry.
+                            if is_positive_ike
+                                && meta.protocol == PROTO_UDP
+                                && overlap_pre_9950.is_some()
+                                && let Some(flow) = flow.as_ref()
+                                && let Some(l3_packet) = packet_frame.get(
+                                    verified_l3_or_stamp(
+                                        packet_frame,
+                                        meta.l3_offset,
+                                        meta.addr_family,
+                                    )..,
+                                )
+                            {
+                                let authority = frag_ingress_authority_with_nat_scope(
+                                    worker_ctx.forwarding,
+                                    meta,
+                                    ingress_zone_override.or(ambiguous_zone),
+                                    ingress_nat_scope_ifindex.or(ambiguous_scope_ifindex),
+                                );
+                                let owner_rg = ipsec_passthrough_owner_rg(
+                                    worker_ctx.forwarding,
+                                    flow.dst_ip,
+                                    authority.ingress_ifindex as i32,
+                                );
+                                let decision =
+                                    crate::afxdp::poll_stages::ipsec_passthrough_decision();
+                                if same_family_or_plain_install_ipsec_passthrough_fragment_assoc(
+                                    worker_ctx.forwarding,
+                                    l3_packet,
+                                    meta.addr_family as i32,
+                                    authority,
+                                    &decision,
+                                    &flow.forward_key,
+                                    owner_rg,
+                                    now_ns,
+                                ) {
+                                    telemetry.counters.record_nat64_frag_assoc_evicted();
+                                }
                             }
                         }
                         if let Some(admission) = admission_to_commit {
@@ -9265,7 +9311,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         decision
                         }
                     }
-                } else if let Some(hit) = packet_frame
+                } else if let Some((hit, sessionless_local_passthrough)) = packet_frame
                     .get(verified_l3_or_stamp(packet_frame, meta.l3_offset, meta.addr_family)..)
                     .and_then(|l3| {
                         // #2562: NAT64 forward non-first fragment fast path. A
@@ -9314,7 +9360,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         )
                         .map(|(decision, reverse)| {
                             session_nat64_reverse = reverse;
-                            decision
+                            (decision, false)
                         })
                         // #5689/#11412: fall back to the same-family NAT / NPTv6
                         // OR plain-forward fragment association. NAT fragments
@@ -9567,7 +9613,14 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 continue;
                             }
                         }
-                        host_inbound_gate_proof = true;
+                        // #19322: Stage-11 sessionless IKE/NAT-T passthrough
+                        // heads reinject via SlowPathOutlet::Delegated
+                        // (xpf-usp1) so Stage 11 never mints the armed xpf-usp0
+                        // Trusted token (#9637). Keep their tails on Delegated
+                        // too by leaving host_inbound_gate_proof = false;
+                        // session-bound #13926 LocalDelivery hits continue to
+                        // carry Trusted proof.
+                        host_inbound_gate_proof = !sessionless_local_passthrough;
                     }
                     // #13744: a first fragment admitted while its neighbor was
                     // cold stores a MissingNeighbor resolution in the fragment
