@@ -3373,6 +3373,8 @@ fn wire_invariant_default_specimens() {
             wg_steered_listen_ports: vec![51820],
             no_ipv6_reject_zero_hop_limit: true,
             clear_policies: true,
+            clear_zones: true,
+            clear_interfaces: true,
             cold_path_sample_mask: Some(22),
             content_digest: "16132-digest".into(),
             // #17134: populated typed userspace subtree so the

@@ -506,6 +506,11 @@ func TestRetryDebtRetryConvergesAndSteadies9642(t *testing.T) {
 	h.mu.Unlock()
 	h.m.mu.Lock()
 	var status ProcessStatus
+	// Model a Compile-origin empty build in debt (#19349: build-origin
+	// authorization provenance survives send-site spending).
+	attempted.clearPoliciesAuthorized = true
+	attempted.clearZonesAuthorized = true
+	attempted.clearInterfacesAuthorized = true
 	h.m.prepareSnapshotForApply(attempted)
 	if err := h.m.publishPreparedSnapshotFailClosedLocked(attempted, &status, true /*mapsMutatedInPlace*/); err == nil {
 		h.m.mu.Unlock()
@@ -536,13 +541,15 @@ func TestRetryDebtRetryConvergesAndSteadies9642(t *testing.T) {
 	if retryBody.Generation != 9 {
 		t.Fatalf("retry published generation %d, want 9 (the debt, not a fresh build)", retryBody.Generation)
 	}
-	// #15937 (348f6a291d): an empty-policy full-build retry re-marks
-	// ClearPolicies=true on the wire before sending (spent back to false after
-	// the send), and snapshotContentHash intentionally covers ClearPolicies.
-	if !retryBody.ClearPolicies {
-		t.Fatal("empty-policy full-build retry did not carry #15937 ClearPolicies authorization")
+	// #15937/#19349: an empty full-build retry re-marks ClearPolicies,
+	// ClearZones, and ClearInterfaces on the wire before sending (spent back
+	// to false after the send), and snapshotContentHash intentionally covers
+	// all three authorized-clear markers.
+	if !retryBody.ClearPolicies || !retryBody.ClearZones || !retryBody.ClearInterfaces {
+		t.Fatalf("empty full-build retry missing clear markers: ClearPolicies=%v ClearZones=%v ClearInterfaces=%v",
+			retryBody.ClearPolicies, retryBody.ClearZones, retryBody.ClearInterfaces)
 	}
-	wantHash, ok1 := snapshotContentHashWithClear(attempted, true)
+	wantHash, ok1 := snapshotContentHashWithClears(attempted, true, true, true)
 	gotHash, ok2 := snapshotContentHash(&retryBody)
 	if !ok1 || !ok2 || wantHash != gotHash {
 		t.Fatal("retry published different content than the attempted snapshot")

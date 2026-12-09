@@ -61,6 +61,30 @@ pub(super) fn apply(
         );
         return;
     }
+    // #19349: fail closed on contradictory clear_policies marker — it
+    // authorizes an EMPTY policy install, so pairing it with non-empty
+    // policies or a non-zero summary count indicates producer corruption.
+    if snapshot.clear_policies
+        && (!snapshot.policies.is_empty() || snapshot.summary.policy_count != 0)
+    {
+        guard.snapshot_policy_mismatch_total =
+            guard.snapshot_policy_mismatch_total.saturating_add(1);
+        guard.status.snapshot_policy_mismatch_total = guard.snapshot_policy_mismatch_total;
+        response.ok = false;
+        response.error = format!(
+            "snapshot policy count mismatch: contradictory clear_policies=true with {} policies (summary.policy_count={}); refusing apply (keeping prior policies)",
+            snapshot.policies.len(),
+            snapshot.summary.policy_count
+        );
+        eprintln!(
+            "ERROR: apply_snapshot refused (snapshot policy mismatch): contradictory clear_policies=true policies_len={} policy_count={} generation={} total={}",
+            snapshot.policies.len(),
+            snapshot.summary.policy_count,
+            snapshot.generation,
+            guard.snapshot_policy_mismatch_total
+        );
+        return;
+    }
     // HARDENING (#15742 follow-up, joint-omission arm): an empty policy
     // install over a NON-EMPTY installed set is refused even when the
     // transmitted counts agree (both zeroed), UNLESS the snapshot
@@ -90,8 +114,8 @@ pub(super) fn apply(
         );
         return;
     }
-    // #16056 (A6-06): the same literal-omission shape one section over.
-    // interface_count/zone_count are summary claims about the built
+    // #16056 (A6-06) + #19349: the same literal-omission shape one section
+    // over. interface_count/zone_count are summary claims about the built
     // sections the helper installs; a producer that drops the section
     // while retaining the summary (interface_count>0, interfaces=[])
     // would build forwarding with zero bindings, unbind all workers,
@@ -99,10 +123,11 @@ pub(super) fn apply(
     // with global-only policies (zone-pair policies fail the preflight
     // closed), so it must be refused here rather than installed. An
     // empty-over-nonempty install is refused even when both transmitted
-    // counts agree (both zeroed): deleting every zone/interface is
-    // never legitimate on a partial publish, and the full-build path
-    // that legitimately empties a config re-derives its summary from
-    // the built sections, so it agrees with the (empty) section.
+    // counts agree (both zeroed), UNLESS the snapshot carries the #19349
+    // authorized-clear marker (`clear_interfaces` / `clear_zones`), the
+    // exact twin of #15937's `clear_policies`: only the Go full-Compile
+    // path sets it on a full build whose built section is empty, the Go
+    // send site spends it after each send, and partial clones strip it.
     if snapshot.summary.interface_count != snapshot.interfaces.len()
         || snapshot.summary.zone_count != snapshot.zones.len()
     {
@@ -128,6 +153,36 @@ pub(super) fn apply(
         );
         return;
     }
+    if (snapshot.clear_zones && (!snapshot.zones.is_empty() || snapshot.summary.zone_count != 0))
+        || (snapshot.clear_interfaces
+            && (!snapshot.interfaces.is_empty() || snapshot.summary.interface_count != 0))
+    {
+        guard.snapshot_policy_mismatch_total =
+            guard.snapshot_policy_mismatch_total.saturating_add(1);
+        guard.status.snapshot_policy_mismatch_total = guard.snapshot_policy_mismatch_total;
+        response.ok = false;
+        response.error = format!(
+            "snapshot section count mismatch: contradictory clear marker (clear_interfaces={} interfaces={} interface_count={}, clear_zones={} zones={} zone_count={}); refusing apply (keeping prior forwarding)",
+            snapshot.clear_interfaces,
+            snapshot.interfaces.len(),
+            snapshot.summary.interface_count,
+            snapshot.clear_zones,
+            snapshot.zones.len(),
+            snapshot.summary.zone_count
+        );
+        eprintln!(
+            "ERROR: apply_snapshot refused (snapshot section mismatch): contradictory clear marker clear_interfaces={} interfaces_len={} interface_count={} clear_zones={} zones_len={} zone_count={} generation={} total={}",
+            snapshot.clear_interfaces,
+            snapshot.interfaces.len(),
+            snapshot.summary.interface_count,
+            snapshot.clear_zones,
+            snapshot.zones.len(),
+            snapshot.summary.zone_count,
+            snapshot.generation,
+            guard.snapshot_policy_mismatch_total
+        );
+        return;
+    }
     let installed_interfaces = guard
         .snapshot
         .as_ref()
@@ -136,8 +191,8 @@ pub(super) fn apply(
         .snapshot
         .as_ref()
         .map_or(0, |installed| installed.zones.len());
-    if (snapshot.interfaces.is_empty() && installed_interfaces > 0)
-        || (snapshot.zones.is_empty() && installed_zones > 0)
+    if (snapshot.interfaces.is_empty() && installed_interfaces > 0 && !snapshot.clear_interfaces)
+        || (snapshot.zones.is_empty() && installed_zones > 0 && !snapshot.clear_zones)
     {
         guard.snapshot_policy_mismatch_total =
             guard.snapshot_policy_mismatch_total.saturating_add(1);
@@ -151,9 +206,11 @@ pub(super) fn apply(
             installed_zones
         );
         eprintln!(
-            "ERROR: apply_snapshot refused (snapshot section mismatch): interfaces_len={} zones_len={} installed_interfaces={} installed_zones={} generation={} total={}",
+            "ERROR: apply_snapshot refused (snapshot section mismatch): interfaces_len={} zones_len={} clear_interfaces={} clear_zones={} installed_interfaces={} installed_zones={} generation={} total={}",
             snapshot.interfaces.len(),
             snapshot.zones.len(),
+            snapshot.clear_interfaces,
+            snapshot.clear_zones,
             installed_interfaces,
             installed_zones,
             snapshot.generation,

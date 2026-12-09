@@ -80,7 +80,7 @@ func preparePrehashedPublish(next *ConfigSnapshot) prehashedPublish {
 		snap:         publishSnap,
 		hash:         hash,
 		hashOK:       ok,
-		preSendClear: publishSnap.ClearPolicies,
+		preSendClear: snapshotHasClearMarker(&publishSnap),
 	}
 }
 
@@ -108,6 +108,7 @@ func (m *Manager) adoptPublishedSnapshotLocked(next *ConfigSnapshot, pub prehash
 	m.commitPolicySchedulerActiveStateFromSnapshotLocked(next)
 	m.logWgEndpointSetTransitionLocked(&pub.snap, path)
 	m.adoptPublishedGenerationLocked(next, pub.snap.Generation)
+	spendClearMarkers(next)
 	m.lastSnapshot = next
 	m.publishBindingIfindexViewLocked()
 	m.rebuildNeighborIndex()

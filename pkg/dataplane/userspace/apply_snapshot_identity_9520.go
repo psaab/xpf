@@ -128,6 +128,7 @@ func (m *Manager) prepareSnapshotForApply(snap *ConfigSnapshot) {
 		// revalidated). The helper refuses a summary/section mismatch,
 		// so the count follows the rows actually published.
 		snap.Summary.InterfaceCount = len(snap.Interfaces)
+		clearNonEmptySectionMarkers(snap)
 	}
 }
 
@@ -363,17 +364,26 @@ func (m *Manager) requestApplySnapshotInternalLocked(snap *ConfigSnapshot, statu
 	if preHeartbeat {
 		m.sendSchedulerHeartbeatLocked()
 	}
-	// #15937: ClearPolicies is single-use. It rides this send (whichever
-	// round trip ultimately lands the content) and is spent on the way
+	// #15937/#19349: authorized-clear markers (ClearPolicies, ClearZones,
+	// ClearInterfaces) are single-use. They ride this send (whichever
+	// round trip ultimately lands the content) and are spent on the way
 	// out — success, refusal, or lost response alike — so the retained
-	// snapshot and its future partial clones can never replay the
+	// snapshot and its future partial clones can never replay any clear
 	// authorization. A re-mark happens only when publish provenance is
-	// re-established (full Compile, or status observation proving the
-	// helper already holds the cleared set).
-	spendClear := snap.ClearPolicies
+	// re-established (full Compile, or syncSnapshotLocked retrying a
+	// retained full build in debt).
+	spendClearPolicies := snap.ClearPolicies
+	spendClearZones := snap.ClearZones
+	spendClearInterfaces := snap.ClearInterfaces
 	defer func() {
-		if spendClear {
+		if spendClearPolicies {
 			snap.ClearPolicies = false
+		}
+		if spendClearZones {
+			snap.ClearZones = false
+		}
+		if spendClearInterfaces {
+			snap.ClearInterfaces = false
 		}
 	}()
 	err = m.requestLocked(ControlRequest{Type: "apply_snapshot", Snapshot: snap}, status)

@@ -546,6 +546,26 @@ func snapshotContentHash(snap *ConfigSnapshot) ([32]byte, bool) {
 	return sha256.Sum256(data), true
 }
 
+// snapshotHasClearMarker reports whether any single-use authorized-clear
+// wire marker is currently set on snap (#15937/#19349). Because these
+// markers are helper-visible content (not hash-zeroed) and are spent by the
+// send site after stamping, postPublishHash must recompute over the spent
+// struct whenever any of them was in force before the send.
+func snapshotHasClearMarker(snap *ConfigSnapshot) bool {
+	return snap != nil && (snap.ClearPolicies || snap.ClearZones || snap.ClearInterfaces)
+}
+
+// snapshotContentHashWithClears hashes snap exactly as snapshotContentHash
+// does, except the caller supplies the ClearPolicies / ClearZones /
+// ClearInterfaces values the hash must describe (#15955/#19349).
+func snapshotContentHashWithClears(snap *ConfigSnapshot, clearPolicies, clearZones, clearInterfaces bool) ([32]byte, bool) {
+	tmp := *snap
+	tmp.ClearPolicies = clearPolicies
+	tmp.ClearZones = clearZones
+	tmp.ClearInterfaces = clearInterfaces
+	return snapshotContentHash(&tmp)
+}
+
 // snapshotContentHashWithClear hashes snap exactly as snapshotContentHash
 // does, except the caller supplies the ClearPolicies value the hash must
 // describe (#15955). ClearPolicies is deliberately NOT zeroed by
@@ -558,28 +578,26 @@ func snapshotContentHash(snap *ConfigSnapshot) ([32]byte, bool) {
 // through this variant, or it would record the spent-marker hash and the
 // next dedup compare would miss the content the helper actually holds.
 func snapshotContentHashWithClear(snap *ConfigSnapshot, clear bool) ([32]byte, bool) {
-	tmp := *snap
-	tmp.ClearPolicies = clear
-	return snapshotContentHash(&tmp)
+	return snapshotContentHashWithClears(snap, clear, snap.ClearZones, snap.ClearInterfaces)
 }
 
 // postPublishHash returns the hash to record as lastSnapshotHash after a
-// successful prehashed publish (#15955). publishSnap has been through the
-// send, so its ClearPolicies is the SPENT value (false). When the marker
-// was not in force before the send (the common case) nothing the hash
+// successful prehashed publish (#15955/#19349). publishSnap has been through
+// the send, so its clear markers are the SPENT values (false). When no clear
+// marker was in force before the send (the common case) nothing the hash
 // covers changed across the send — ContentDigest and Generation are
 // zeroed inside snapshotContentHash — so the pre-send publishHash IS the
-// post-publish hash and no recompute is needed. When the marker WAS in
+// post-publish hash and no recompute is needed. When any clear marker WAS in
 // force, the stamped digest described marker-in-force content while the
 // recorded hash must describe the spent struct (exactly what the
 // pre-#15955 post-send snapshotContentHash computed), so recompute once
-// with the marker cleared. That recompute happens only on the
+// with all clear markers cleared. That recompute happens only on the
 // authorized-clear path.
 func postPublishHash(publishSnap *ConfigSnapshot, publishHash [32]byte, publishHashOK bool, preSendClear bool) ([32]byte, bool) {
 	if !preSendClear {
 		return publishHash, publishHashOK
 	}
-	return snapshotContentHashWithClear(publishSnap, false)
+	return snapshotContentHashWithClears(publishSnap, false, false, false)
 }
 
 func userspaceMapPins() UserspaceMapPins {

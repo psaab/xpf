@@ -538,7 +538,13 @@ const (
 	// one shared policer bucket. A v78 helper ignores origin_family and
 	// mints two independent per-family buckets (2x aggregate CIR/CBS),
 	// which is the defect this field closes.
-	ProtocolVersion = 79
+	// v79 -> v80 (#19349): ConfigSnapshot carries clear_zones and
+	// clear_interfaces so full builds emptying zones or interfaces
+	// authorize the #16056 empty-over-nonempty section gate (in force
+	// since v68). A v79 helper ignores clear_zones/clear_interfaces and
+	// refuses zone-less commits and commit-confirmed rollbacks forever —
+	// the defect this field closes — so exact equality must fence v79.
+	ProtocolVersion = 80
 
 	// MinProtocolMultiZoneScopedPolicy is the FIRST snapshot protocol version
 	// that can represent a multi-zone scoped global policy — the plural
@@ -1162,8 +1168,26 @@ type ConfigSnapshot struct {
 	// clone can never carry a live authorization. Additive/omitempty +
 	// serde(default), no protocol bump: old helpers ignore it (their
 	// installed-set gate simply does not exist), old Go sends false.
-	ClearPolicies bool                 `json:"clear_policies,omitempty"`
-	Policies      []PolicyRuleSnapshot `json:"policies,omitempty"`
+	ClearPolicies bool `json:"clear_policies,omitempty"`
+	// ClearZones (#19349 authorized clear, twin of ClearPolicies): set ONLY
+	// by Manager.Compile on a full build when len(Zones) == 0 (never by
+	// partial publishers; spent at the send site and on committed
+	// m.lastSnapshot; stripped on partial clones; re-marked on full-build
+	// retry debt in syncSnapshotLocked only when clearZonesAuthorized is
+	// set). Authorizes the helper's #16056 empty-over-nonempty zone gate so
+	// a strict-valid zone-less commit or commit-confirmed rollback succeeds.
+	// Bumps ProtocolVersion 79 -> 80 (#8892) so a v79 helper cannot ignore
+	// it and wedge zone-less applies forever.
+	ClearZones bool `json:"clear_zones,omitempty"`
+	// ClearInterfaces (#19349 authorized clear, twin of ClearPolicies): set
+	// ONLY by Manager.Compile on a full build when len(Interfaces) == 0
+	// (never by partial publishers; spent at the send site and on committed
+	// m.lastSnapshot; stripped on partial clones; re-marked on full-build
+	// retry debt in syncSnapshotLocked only when clearInterfacesAuthorized
+	// is set). Authorizes the helper's #16056 empty-over-nonempty interface
+	// gate (ProtocolVersion 79 -> 80).
+	ClearInterfaces bool                 `json:"clear_interfaces,omitempty"`
+	Policies        []PolicyRuleSnapshot `json:"policies,omitempty"`
 	// PolicyRematchExtensive enables the conditional retain/rebind rotation arm.
 	PolicyRematchExtensive bool                         `json:"policy_rematch_extensive,omitempty"`
 	PolicyRenameAncestry   []PolicyRenameAncestry       `json:"policy_rename_ancestry,omitempty"`
@@ -1295,6 +1319,19 @@ type ConfigSnapshot struct {
 	// partial publishers that rebuild policy sections re-derive content
 	// under the stamp instead. See snapshot_policy_invariant.go.
 	fullBuild bool
+	// clearPoliciesAuthorized / clearZonesAuthorized / clearInterfacesAuthorized
+	// (#19349): unexported build-origin provenance flags set ONLY by
+	// Manager.Compile on a full build when that section was legitimately empty
+	// at build time (never set by prepareSnapshotForApply). Unlike the wire
+	// Clear* booleans — which requestApplySnapshotInternalLocked spends on
+	// every send — these provenance bits survive a failed/deferred send so
+	// syncSnapshotLocked re-marks retry-debt publishes ONLY for sections
+	// Compile intentionally built empty. Cleared whenever a section becomes
+	// non-empty (clearNonEmptySectionMarkers) and stripped alongside
+	// fullBuild by stripSingleUseCommitMetadata.
+	clearPoliciesAuthorized   bool
+	clearZonesAuthorized      bool
+	clearInterfacesAuthorized bool
 	// zoneIDCollisions is the manager-facing (#3719) record of every security
 	// zone the snapshot builder QUARANTINED because its StableZoneID collided
 	// with an earlier-sorting zone. It is unexported so it never rides the wire

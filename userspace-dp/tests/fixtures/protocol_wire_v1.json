@@ -676,7 +676,9 @@
       "unsupported_reasons": []
     },
     "class_of_service": null,
+    "clear_interfaces": true,
     "clear_policies": true,
+    "clear_zones": true,
     "cold_path_sample_mask": 22,
     "config": null,
     "content_digest": "16132-digest",

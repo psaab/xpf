@@ -135,6 +135,7 @@ func TestPublishHashDedupClearPoliciesHash15955(t *testing.T) {
 	snap := ConfigSnapshot{Version: ProtocolVersion, Generation: 7, FIBGeneration: 3,
 		GeneratedAt: time.Unix(100, 0).UTC(), DefaultPolicy: "permit"}
 	snap.ClearPolicies = true // an authorized clear, as Manager.Compile marks
+	snap.fullBuild = true     // authorized-clear markers require full-build provenance (#19349)
 
 	// The caller's prehash is computed BEFORE the reset so the counter
 	// measures only what the send site itself hashes: with the dedup it

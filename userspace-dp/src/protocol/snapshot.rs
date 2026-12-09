@@ -802,6 +802,31 @@ pub(crate) struct ConfigSnapshot {
         skip_serializing_if = "crate::protocol::bool_is_false"
     )]
     pub clear_policies: bool,
+    /// #19349 authorized clear (twin of `clear_policies`): set ONLY by the
+    /// Go full-Compile path on a full build when `zones` is empty; partial
+    /// publishers clone the retained snapshot and the send site spends the
+    /// marker after each send, so a competent helper treats
+    /// `clear_zones && zones.is_empty()` as an authorized delete-all-zones
+    /// install over a non-empty installed zone set (protocol v79 -> v80).
+    #[serde(
+        rename = "clear_zones",
+        default,
+        skip_serializing_if = "crate::protocol::bool_is_false"
+    )]
+    pub clear_zones: bool,
+    /// #19349 authorized clear (twin of `clear_policies`): set ONLY by the
+    /// Go full-Compile path on a full build when `interfaces` is empty;
+    /// partial publishers clone the retained snapshot and the send site
+    /// spends the marker after each send, so a competent helper treats
+    /// `clear_interfaces && interfaces.is_empty()` as an authorized
+    /// delete-all-interfaces install over a non-empty installed interface
+    /// set (protocol v79 -> v80).
+    #[serde(
+        rename = "clear_interfaces",
+        default,
+        skip_serializing_if = "crate::protocol::bool_is_false"
+    )]
+    pub clear_interfaces: bool,
     #[serde(default)]
     pub policies: Vec<PolicyRuleSnapshot>,
     #[serde(rename = "policy_rematch_extensive", default)]

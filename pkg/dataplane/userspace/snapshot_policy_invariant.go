@@ -261,6 +261,40 @@ func (m *Manager) validateSnapshotForSend(snap *ConfigSnapshot) error {
 		return fmt.Errorf("%w: summary policy_count=%d but snapshot carries %d policies (first zone pair %s)",
 			errSnapshotPolicyMismatch, snap.Summary.PolicyCount, len(snap.Policies), firstPolicyZonePair(snap, snap.Config))
 	}
+	// #19349: authorized-clear markers are valid ONLY on a full build whose
+	// corresponding section and summary count are both zero. A partial clone
+	// (fullBuild=false) or a non-empty section carrying a clear marker is a
+	// contradiction and must be refused known-unsent fail-closed.
+	if snap.ClearZones && (len(snap.Zones) != 0 || snap.Summary.ZoneCount != 0 || !snap.fullBuild) {
+		slog.Error("userspace: refusing snapshot send: contradictory clear_zones marker",
+			"clear_zones", snap.ClearZones,
+			"zone_count", snap.Summary.ZoneCount,
+			"zones_len", len(snap.Zones),
+			"full_build", snap.fullBuild,
+			"generation", snap.Generation)
+		return fmt.Errorf("%w: contradictory clear_zones marker (zones=%d summary.zone_count=%d full_build=%t)",
+			errSnapshotPolicyMismatch, len(snap.Zones), snap.Summary.ZoneCount, snap.fullBuild)
+	}
+	if snap.ClearInterfaces && (len(snap.Interfaces) != 0 || snap.Summary.InterfaceCount != 0 || !snap.fullBuild) {
+		slog.Error("userspace: refusing snapshot send: contradictory clear_interfaces marker",
+			"clear_interfaces", snap.ClearInterfaces,
+			"interface_count", snap.Summary.InterfaceCount,
+			"interfaces_len", len(snap.Interfaces),
+			"full_build", snap.fullBuild,
+			"generation", snap.Generation)
+		return fmt.Errorf("%w: contradictory clear_interfaces marker (interfaces=%d summary.interface_count=%d full_build=%t)",
+			errSnapshotPolicyMismatch, len(snap.Interfaces), snap.Summary.InterfaceCount, snap.fullBuild)
+	}
+	if snap.ClearPolicies && (len(snap.Policies) != 0 || snap.Summary.PolicyCount != 0 || !snap.fullBuild) {
+		slog.Error("userspace: refusing snapshot send: contradictory clear_policies marker",
+			"clear_policies", snap.ClearPolicies,
+			"policy_count", snap.Summary.PolicyCount,
+			"policies_len", len(snap.Policies),
+			"full_build", snap.fullBuild,
+			"generation", snap.Generation)
+		return fmt.Errorf("%w: contradictory clear_policies marker (policies=%d summary.policy_count=%d full_build=%t)",
+			errSnapshotPolicyMismatch, len(snap.Policies), snap.Summary.PolicyCount, snap.fullBuild)
+	}
 	// FULL builds bypass the stamp arm entirely (Codex3): a full build
 	// is ground truth — the builder invariant already validated its
 	// count against the post-quarantine expectation — and ANY ordinary
@@ -286,4 +320,41 @@ func (m *Manager) validateSnapshotForSend(snap *ConfigSnapshot) error {
 			errSnapshotPolicyMismatch, m.expectedPolicyCount, len(snap.Policies), snap.Summary.PolicyCount, firstPolicyZonePair(snap, snap.Config))
 	}
 	return nil
+}
+
+// clearNonEmptySectionMarkers clears any wire Clear* marker AND its
+// build-origin clear*Authorized provenance whenever the corresponding
+// snapshot section is non-empty (#19349). Called after rebuilding/resyncing
+// sections in prepareSnapshotForApply, RefreshInterfaceRowsForLink, and
+// rebuildScheduledPolicySectionsWithLatchLocked so an inherited empty-build
+// marker can never become contradictory if a link or scheduled policy
+// materializes.
+func clearNonEmptySectionMarkers(snap *ConfigSnapshot) {
+	if snap == nil {
+		return
+	}
+	if len(snap.Policies) > 0 {
+		snap.ClearPolicies = false
+		snap.clearPoliciesAuthorized = false
+	}
+	if len(snap.Zones) > 0 {
+		snap.ClearZones = false
+		snap.clearZonesAuthorized = false
+	}
+	if len(snap.Interfaces) > 0 {
+		snap.ClearInterfaces = false
+		snap.clearInterfacesAuthorized = false
+	}
+}
+
+// spendClearMarkers zeroes the single-use wire Clear* markers on snap while
+// preserving the unexported clear*Authorized provenance bits (which only
+// stripSingleUseCommitMetadata or clearNonEmptySectionMarkers clear).
+func spendClearMarkers(snap *ConfigSnapshot) {
+	if snap == nil {
+		return
+	}
+	snap.ClearPolicies = false
+	snap.ClearZones = false
+	snap.ClearInterfaces = false
 }

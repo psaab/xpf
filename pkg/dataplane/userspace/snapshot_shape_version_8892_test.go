@@ -260,7 +260,7 @@ func shapeDigest8892(t *testing.T) (string, int) {
 // refuse every snapshot in exchange for nothing. The golden below moved to the
 // #9984-merge digest; ProtocolVersion was 24 until #10018's lease-wire bump.
 const (
-	snapshotShapeGolden8892 = "954da79e32d698c704adb56440416b0f60d9dc3113df05e539dd5f0b31b00dc8"
+	snapshotShapeGolden8892 = "7c4d3998c1bd61a472b91b6fb9543630b270ccb5025d629d49cfca80dd6275c5"
 	// v13 BUMPED (issue 9412) against the SAME digest. The TCP close class
 	// crosses the HA session-sync path, and the old behaviour is the defect it
 	// fixes, so the v9 rule requires the bump. The session-sync messages are not
@@ -716,7 +716,16 @@ const (
 	// tag, moving the digest by that single line (same STANDS arm as #18728).
 	// ProtocolVersion stays at 79.
 	// Digest: 954da79e32d698c704adb56440416b0f60d9dc3113df05e539dd5f0b31b00dc8.
-	snapshotShapeVersion8892 = 79
+	// v79 -> v80 (#19349): ConfigSnapshot adds authorized-clear markers
+	// `clear_zones` (`ClearZones`) and `clear_interfaces` (`ClearInterfaces`),
+	// mirroring #15937's `clear_policies` with Go `omitempty` and Rust
+	// `#[serde(default, skip_serializing_if = bool_is_false)]`. Because #16056's
+	// empty-over-nonempty zone/interface gate has been active since v68, a v79
+	// helper would ignore `clear_zones`/`clear_interfaces` and refuse zone-less
+	// commits and commit-confirmed rollbacks forever — the exact defect #19349
+	// fixes — so ProtocolVersion and golden move together (79 -> 80).
+	// Digest: 7c4d3998c1bd61a472b91b6fb9543630b270ccb5025d629d49cfca80dd6275c5.
+	snapshotShapeVersion8892 = 80
 )
 
 func TestSnapshotShapeIsPinnedToProtocolVersion8892(t *testing.T) {

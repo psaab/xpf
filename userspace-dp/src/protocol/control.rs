@@ -345,7 +345,12 @@ use super::snapshot::{ConfigSnapshot, FabricSnapshot, NeighborSnapshot};
 // for dual-compiled `firewall family any filter` arms) so both inet and
 // inet6 arms bind to one shared policer bucket instead of two independent
 // per-family buckets (2x aggregate CIR/CBS).
-pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 79;
+// v79 -> v80 (#19349): ConfigSnapshot carries clear_zones and clear_interfaces
+// so full-build commits or commit-confirmed rollbacks emptying zones or
+// interfaces authorize the #16056 empty-over-nonempty gate. A v79 helper
+// ignores them and refuses zone-less applies forever, so exact equality
+// fences v79.
+pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 80;
 
 /// #16589: hard cap on lease rows in ONE paged lease-export response.
 /// Sized so even a worst-case row (many permitted remotes) stays far

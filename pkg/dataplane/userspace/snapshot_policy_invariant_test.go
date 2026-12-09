@@ -294,6 +294,8 @@ func TestFullBuilderPopulatesEverySnapshotField(t *testing.T) {
 		"ColdPathSampleMask":            "only with operator cold-path sampling flags",
 		"ContentDigest":                 "stamped at the send site, not by the builder",
 		"ClearPolicies":                 "authorized-clear marker set only by Manager.Compile on an empty full build; the representative build is non-empty",
+		"ClearZones":                    "authorized-clear marker set only by Manager.Compile on an empty full build; the representative build is non-empty",
+		"ClearInterfaces":               "authorized-clear marker set only by Manager.Compile on an empty full build; the representative build is non-empty",
 		"DestinationNAT":                "representative config has no destination NAT rules",
 		"SourceNAT":                     "representative config has no source NAT rules",
 		"NAT64":                         "representative config has no NAT64 rules",
@@ -894,7 +896,8 @@ func TestSyncRetryRemarksUnlandedClear(t *testing.T) {
 	// empty-over-nonempty arm refuses a both-zeroed section with no
 	// full-clear signal for it).
 	retained.ClearPolicies = false // spent by the first send
-	retained.fullBuild = true      // still the Compile's own build in debt
+	retained.clearPoliciesAuthorized = true
+	retained.fullBuild = true // still the Compile's own build in debt
 	retained.Generation = 8
 	m.lastSnapshot = &retained
 	m.publishedPlanKey = snapshotBindingPlanKey(&retained)

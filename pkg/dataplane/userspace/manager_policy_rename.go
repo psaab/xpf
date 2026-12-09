@@ -122,11 +122,16 @@ func stripSingleUseCommitMetadata(next *ConfigSnapshot) {
 	}
 	next.PolicyRenameAncestry = nil
 	next.PolicySessionRebinds = nil
-	// #15937: the authorized-clear marker is single-use like the rename
-	// metadata — a partial clone of the retained snapshot must never
-	// inherit a live authorization. syncSnapshotLocked re-marks only
-	// when helper status proves the cleared set already landed.
+	// #15937/#19349: the authorized-clear markers and their build-origin
+	// provenance are single-use like the rename metadata — a partial clone
+	// of the retained snapshot must never inherit a live authorization.
+	// syncSnapshotLocked re-marks only from retained full-build provenance.
 	next.ClearPolicies = false
+	next.ClearZones = false
+	next.ClearInterfaces = false
+	next.clearPoliciesAuthorized = false
+	next.clearZonesAuthorized = false
+	next.clearInterfacesAuthorized = false
 	// #15937 (Codex3): a partial clone is NOT the full build even when
 	// it copies the retained struct verbatim — clear the provenance so
 	// the send-site stamp arm enforces the last accepted full count on

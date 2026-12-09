@@ -188,6 +188,7 @@ func (m *Manager) RefreshInterfaceRowsForLink(cfg *config.Config, linuxName stri
 	next.Summary.InterfaceCount = len(next.Interfaces)
 	next.Summary.ZoneCount = len(next.Zones)
 	next.Summary.PolicyCount = len(next.Policies)
+	clearNonEmptySectionMarkers(&next)
 	reportInterfaceSNATPoolOverlaps(&next)
 	// Policy refusal reasons must name the exact post-quarantine policy/zone
 	// sets this refresh publishes (builder.go recomputes them the same way);

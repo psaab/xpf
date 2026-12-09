@@ -426,15 +426,21 @@ func (m *Manager) Compile(cfg *config.Config) (*dataplane.CompileResult, error) 
 	snap.PolicyRenameAncestry = append([]PolicyRenameAncestry(nil), ancestry...)
 	snap.PolicySessionRebinds = append([]PolicySessionRebind(nil), rebinds...)
 	snap.ColdPathSampleMask = m.coldPathSampleMask
-	// HARDENING (#15742/#15937): set the authorized-clear marker on THIS
-	// full build when it empties the policy set, and re-affirm full-build
-	// provenance. Only full Compile marks (partials clone the retained
-	// snapshot; the send site spends the marker after the send, and the
-	// metadata strip clears both bits, so clones never inherit either).
+	// HARDENING (#15742/#15937/#19349): set the authorized-clear markers on
+	// THIS full build when it empties policies, zones, or interfaces, and
+	// re-affirm full-build provenance. Only full Compile marks (partials
+	// clone the retained snapshot; the send site spends all three markers
+	// after the send, and the metadata strip clears them along with
+	// fullBuild, so clones never inherit any authorization).
 	// The expected-count stamp is deliberately NOT committed here: it
 	// moves ONLY once the helper provably holds the build (below), so a
 	// refused Compile cannot poison partials sized for the retained set.
 	snap.ClearPolicies = len(snap.Policies) == 0
+	snap.ClearZones = len(snap.Zones) == 0
+	snap.ClearInterfaces = len(snap.Interfaces) == 0
+	snap.clearPoliciesAuthorized = snap.ClearPolicies
+	snap.clearZonesAuthorized = snap.ClearZones
+	snap.clearInterfacesAuthorized = snap.ClearInterfaces
 	snap.fullBuild = true
 	m.mu.Unlock()
 	compiled, applyErr := m.applyCompiledSnapshot(cfg, result, snap, ucfg, caps)
@@ -782,7 +788,7 @@ func (m *Manager) applyCompiledSnapshot(
 	// publisher has no earlier dedup hash (applyCompiledSnapshot always
 	// sends), so the saving here is stamp+post (2 hashes → 1).
 	publishHash, publishHashOK := snapshotContentHash(&publishSnap)
-	preSendClear := publishSnap.ClearPolicies
+	preSendClear := snapshotHasClearMarker(&publishSnap)
 	// #4959: on the samePlanRefresh path the classifier BPF maps were already
 	// mutated IN PLACE above (syncUserspaceClassifierMapsFailClosedLocked) with
 	// ctrl still enabled; publishPreparedSnapshotFailClosedLocked disables ctrl if this
@@ -799,6 +805,7 @@ func (m *Manager) applyCompiledSnapshot(
 	m.logWgEndpointSetTransitionLocked(&publishSnap, "apply")
 	// #9520: a content-conflict republish moves the snapshot to a fresh generation.
 	m.adoptPublishedGenerationLocked(snap, publishSnap.Generation)
+	spendClearMarkers(snap)
 	m.lastSnapshot = snap
 	m.publishBindingIfindexViewLocked()
 	// #5485: apply_snapshot landed and the retained authority has advanced, so
@@ -1257,6 +1264,7 @@ func (m *Manager) rebuildScheduledPolicySectionsWithLatchLocked(next *ConfigSnap
 	// address-book rows before scheduler republish.
 	// Keep operator-facing counts tied to the published snapshot.
 	next.Summary.PolicyCount = len(policies)
+	clearNonEmptySectionMarkers(next)
 	next.AddressBooks = books
 	invalidatePolicySnapshotIdentity(next)
 	next.Capabilities.PolicyContentRejected = collectPolicyContentDiagnostics(policies)

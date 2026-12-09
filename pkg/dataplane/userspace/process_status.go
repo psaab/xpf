@@ -227,22 +227,43 @@ func (m *Manager) syncSnapshotLocked() error {
 	// tail). retained was prepared and resampled above and nothing after
 	// this point mutates its hashed content before the send:
 	// ensureRequiredSnapshotProtocolLocked and
-	// disarmBeforeUnsupportedPublishLocked only read it. The pre-send
-	// ClearPolicies value is captured before the send spends the marker
-	// so the tail can rebuild the stamped hash without recomputing over
-	// the spent struct — ClearPolicies is not hash-zeroed, so a naive
-	// post-send hash would differ exactly on the authorized-clear path.
+	// disarmBeforeUnsupportedPublishLocked only read it. `preSendClear`
+	// captures whether any clear marker (ClearPolicies, ClearZones,
+	// ClearInterfaces) was in force before the send spends them, so the tail's
+	// postPublishHash recomputes once over the spent struct when needed.
 	publishSnap := retained
 	publishSnap.Neighbors = filterPublishableNeighbors(retained.Neighbors)
-	if len(retained.Policies) == 0 && retained.fullBuild {
-		publishSnap.ClearPolicies = true
+	if retained.fullBuild {
+		// #19349: re-mark each authorized-clear marker ONLY when the
+		// original Manager.Compile full build recorded build-origin
+		// authorization (`clear*Authorized`) AND both the prepared copy
+		// and retained full build still have zero rows. A transient
+		// netlink vanish during prepareSnapshotForApply (which never sets
+		// clearInterfacesAuthorized) can therefore never falsely mint
+		// ClearInterfaces=true and bypass #16056.
+		if retained.clearPoliciesAuthorized && len(retained.Policies) == 0 && len(m.lastSnapshot.Policies) == 0 {
+			publishSnap.ClearPolicies = true
+		}
+		if retained.clearZonesAuthorized && len(retained.Zones) == 0 && len(m.lastSnapshot.Zones) == 0 {
+			publishSnap.ClearZones = true
+		}
+		if retained.clearInterfacesAuthorized && len(retained.Interfaces) == 0 && len(m.lastSnapshot.Interfaces) == 0 {
+			publishSnap.ClearInterfaces = true
+		}
 	}
 	publishHash, publishHashOK := snapshotContentHash(&publishSnap)
+	preSendClear := snapshotHasClearMarker(&publishSnap)
 	// The re-mark above must also land on the retained copy the tail
 	// retains: pre-#15955 it was applied to `retained` before the dedup
 	// hash, so a dedup skip retained the marked struct. Keep that.
 	if publishSnap.ClearPolicies {
 		retained.ClearPolicies = true
+	}
+	if publishSnap.ClearZones {
+		retained.ClearZones = true
+	}
+	if publishSnap.ClearInterfaces {
+		retained.ClearInterfaces = true
 	}
 	hash, hashOK := publishHash, publishHashOK
 	// #9520 / #9684: not while an earlier apply's or partial update's outcome is
@@ -313,6 +334,7 @@ func (m *Manager) syncSnapshotLocked() error {
 	// while hash below was taken from retained. Neighbors/Fabrics keep
 	// the resampled-only write-back below: publishSnap.Neighbors is the
 	// publishable-only filter, not the retained set.
+	spendClearMarkers(&retained)
 	*m.lastSnapshot = retained
 	m.publishBindingIfindexViewLocked()
 	// The deferred snapshot has now landed in the helper. Commit its scheduler
@@ -346,13 +368,14 @@ func (m *Manager) syncSnapshotLocked() error {
 	m.publishedPlanKey = snapshotBindingPlanKey(&publishSnap)
 	// #2079: deferred full apply_snapshot succeeded — record applied.
 	m.markAppliedSnapshotLocked()
-	// `hash` is the single pre-send hash over publishSnap (#15955). The
-	// send spent ClearPolicies on publishSnap after stamping, but `hash`
-	// was computed with preSendClear in force, so it already describes
-	// the content the helper holds — no post-send recompute is needed
-	// (and one over the spent struct would differ on the clear path).
-	if hashOK {
-		m.lastSnapshotHash = hash
+	// #15955/#19349: `publishHash` is the single pre-send hash over
+	// publishSnap. When no clear marker was in force before the send,
+	// postPublishHash reuses it directly; when any clear marker
+	// (ClearPolicies, ClearZones, ClearInterfaces) was spent by the send,
+	// postPublishHash recomputes once over the spent publishSnap so
+	// subsequent stripped partial clones match m.lastSnapshotHash on dedup.
+	if h, ok := postPublishHash(&publishSnap, publishHash, publishHashOK, preSendClear); ok {
+		m.lastSnapshotHash = h
 	}
 
 	// Arm this obligation immediately after apply_snapshot succeeds. The

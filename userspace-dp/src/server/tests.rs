@@ -12018,6 +12018,458 @@ fn apply_snapshot_authorized_clear_marker_installs_empty() {
     );
 }
 
+/// #19349 authorized clear (zones arm): a full-build zone-less commit or
+/// commit-confirmed rollback carries `clear_zones: true` alongside
+/// `zones: []` and `summary.zone_count: 0`, authorizing an empty zone
+/// install over a non-empty installed set. An unmarked both-zeroed zone
+/// apply still refuses (#16056 preserved), and contradictory `clear_zones`
+/// combinations fail closed.
+#[test]
+fn apply_snapshot_authorized_clear_zones_installs_empty_and_preserves_unmarked_refusal_19349() {
+    use crate::protocol::snapshot::{InterfaceSnapshot, SnapshotSummary};
+    use crate::{CONFIG_SNAPSHOT_PROTOCOL_VERSION, ConfigSnapshot, PolicyRuleSnapshot};
+    let zones = || {
+        vec![
+            crate::ZoneSnapshot {
+                name: "lan".to_string(),
+                id: 100,
+                ..crate::ZoneSnapshot::default()
+            },
+            crate::ZoneSnapshot {
+                name: "wan".to_string(),
+                id: 200,
+                ..crate::ZoneSnapshot::default()
+            },
+        ]
+    };
+    let ifaces = |with_zones: bool| {
+        vec![
+            InterfaceSnapshot {
+                name: "ge-0/0/0".to_string(),
+                linux_name: "ge-0-0-0".to_string(),
+                ifindex: 10,
+                zone: if with_zones {
+                    "lan".to_string()
+                } else {
+                    String::new()
+                },
+                ..InterfaceSnapshot::default()
+            },
+            InterfaceSnapshot {
+                name: "ge-0/0/1".to_string(),
+                linux_name: "ge-0-0-1".to_string(),
+                ifindex: 11,
+                zone: if with_zones {
+                    "wan".to_string()
+                } else {
+                    String::new()
+                },
+                ..InterfaceSnapshot::default()
+            },
+        ]
+    };
+    let state = new_state(ProcessStatus::default());
+    // Seed 2 interfaces, 2 zones, 1 permit policy.
+    {
+        let mut request = req("apply_snapshot");
+        request.snapshot = Some(ConfigSnapshot {
+            version: CONFIG_SNAPSHOT_PROTOCOL_VERSION,
+            generation: 1,
+            generated_at: chrono::Utc::now(),
+            summary: SnapshotSummary {
+                interface_count: 2,
+                zone_count: 2,
+                policy_count: 1,
+                ..SnapshotSummary::default()
+            },
+            policies: vec![PolicyRuleSnapshot {
+                rule_id: "lan->wan/allow-all".to_string(),
+                name: "allow-all".to_string(),
+                from_zone: "lan".to_string(),
+                to_zone: "wan".to_string(),
+                source_addresses: vec!["any".to_string()],
+                destination_addresses: vec!["any".to_string()],
+                applications: vec!["any".to_string()],
+                action: "permit".to_string(),
+                ..PolicyRuleSnapshot::default()
+            }],
+            zones: zones(),
+            interfaces: ifaces(true),
+            ..ConfigSnapshot::default()
+        });
+        let response = run_request(state.clone(), request);
+        assert!(response.ok, "seed apply must succeed: {}", response.error);
+    }
+    // 1. Unmarked empty zones over installed 2 zones MUST still refuse (#16056).
+    {
+        let mut request = req("apply_snapshot");
+        request.snapshot = Some(ConfigSnapshot {
+            version: CONFIG_SNAPSHOT_PROTOCOL_VERSION,
+            generation: 2,
+            generated_at: chrono::Utc::now(),
+            summary: SnapshotSummary {
+                interface_count: 2,
+                zone_count: 0,
+                policy_count: 0,
+                ..SnapshotSummary::default()
+            },
+            policies: Vec::new(),
+            clear_policies: true,
+            zones: Vec::new(),
+            clear_zones: false,
+            interfaces: ifaces(false),
+            ..ConfigSnapshot::default()
+        });
+        let response = run_request(state.clone(), request);
+        assert!(
+            !response.ok,
+            "unmarked empty zones over installed zones must still be refused"
+        );
+        assert!(
+            response.error.contains("no full-clear signal"),
+            "unexpected error: {}",
+            response.error
+        );
+        let guard = state.lock().expect("state");
+        assert_eq!(guard.snapshot_policy_mismatch_total, 1);
+        let installed = guard.snapshot.as_ref().expect("retained");
+        assert_eq!(installed.generation, 1);
+        assert_eq!(installed.zones.len(), 2);
+        assert_eq!(installed.policies.len(), 1);
+    }
+    // 2. Contradictory clear_zones=true with non-empty zones must refuse.
+    {
+        let mut request = req("apply_snapshot");
+        request.snapshot = Some(ConfigSnapshot {
+            version: CONFIG_SNAPSHOT_PROTOCOL_VERSION,
+            generation: 2,
+            generated_at: chrono::Utc::now(),
+            summary: SnapshotSummary {
+                interface_count: 2,
+                zone_count: 2,
+                policy_count: 0,
+                ..SnapshotSummary::default()
+            },
+            policies: Vec::new(),
+            clear_policies: true,
+            zones: zones(),
+            clear_zones: true,
+            interfaces: ifaces(true),
+            ..ConfigSnapshot::default()
+        });
+        let response = run_request(state.clone(), request);
+        assert!(
+            !response.ok,
+            "contradictory clear_zones=true with non-empty zones must be refused"
+        );
+        assert!(
+            response.error.contains("contradictory clear marker"),
+            "unexpected error: {}",
+            response.error
+        );
+        let guard = state.lock().expect("state");
+        assert_eq!(guard.snapshot_policy_mismatch_total, 2);
+        assert_eq!(guard.snapshot.as_ref().expect("retained").generation, 1);
+    }
+    // 3. Contradictory clear_zones=true with empty zones but summary.zone_count=2 must refuse.
+    {
+        let mut request = req("apply_snapshot");
+        request.snapshot = Some(ConfigSnapshot {
+            version: CONFIG_SNAPSHOT_PROTOCOL_VERSION,
+            generation: 2,
+            generated_at: chrono::Utc::now(),
+            summary: SnapshotSummary {
+                interface_count: 2,
+                zone_count: 2,
+                policy_count: 0,
+                ..SnapshotSummary::default()
+            },
+            policies: Vec::new(),
+            clear_policies: true,
+            zones: Vec::new(),
+            clear_zones: true,
+            interfaces: ifaces(false),
+            ..ConfigSnapshot::default()
+        });
+        let response = run_request(state.clone(), request);
+        assert!(
+            !response.ok,
+            "contradictory clear_zones=true with summary.zone_count!=0 must be refused"
+        );
+        let guard = state.lock().expect("state");
+        assert_eq!(guard.snapshot_policy_mismatch_total, 3);
+        assert_eq!(guard.snapshot.as_ref().expect("retained").generation, 1);
+    }
+    // 4. Authorized full-build clear_zones=true with zones=[] & zone_count=0 SUCCEEDS.
+    {
+        let mut request = req("apply_snapshot");
+        request.snapshot = Some(ConfigSnapshot {
+            version: CONFIG_SNAPSHOT_PROTOCOL_VERSION,
+            generation: 2,
+            generated_at: chrono::Utc::now(),
+            summary: SnapshotSummary {
+                interface_count: 2,
+                zone_count: 0,
+                policy_count: 0,
+                ..SnapshotSummary::default()
+            },
+            policies: Vec::new(),
+            clear_policies: true,
+            zones: Vec::new(),
+            clear_zones: true,
+            interfaces: ifaces(false),
+            ..ConfigSnapshot::default()
+        });
+        let response = run_request(state.clone(), request);
+        assert!(
+            response.ok,
+            "authorized full-build zone clear must succeed: {}",
+            response.error
+        );
+        let guard = state.lock().expect("state");
+        assert_eq!(
+            guard.snapshot_policy_mismatch_total, 3,
+            "authorized zone clear must not increment mismatch counter"
+        );
+        let installed = guard.snapshot.as_ref().expect("snapshot installed");
+        assert_eq!(installed.generation, 2);
+        assert_eq!(installed.zones.len(), 0, "zones must be cleared");
+        assert_eq!(installed.policies.len(), 0, "policies must be cleared");
+        assert_eq!(installed.interfaces.len(), 2, "interfaces stay installed");
+        assert_eq!(guard.status.last_snapshot_generation, 2);
+        assert_eq!(guard.status.last_snapshot_policy_count, 0);
+    }
+}
+
+/// #19349 authorized clear (interfaces arm): twin of `clear_zones` for
+/// `clear_interfaces`. Preserves #16056 unmarked refusal, refuses
+/// contradictory markers, and admits authorized full-build empty installs.
+#[test]
+fn apply_snapshot_authorized_clear_interfaces_installs_empty_and_preserves_unmarked_refusal_19349()
+{
+    use crate::protocol::snapshot::{InterfaceSnapshot, SnapshotSummary};
+    use crate::{CONFIG_SNAPSHOT_PROTOCOL_VERSION, ConfigSnapshot};
+    let zones = || {
+        vec![
+            crate::ZoneSnapshot {
+                name: "lan".to_string(),
+                id: 100,
+                ..crate::ZoneSnapshot::default()
+            },
+            crate::ZoneSnapshot {
+                name: "wan".to_string(),
+                id: 200,
+                ..crate::ZoneSnapshot::default()
+            },
+        ]
+    };
+    let ifaces = || {
+        vec![
+            InterfaceSnapshot {
+                name: "ge-0/0/0".to_string(),
+                linux_name: "ge-0-0-0".to_string(),
+                ifindex: 10,
+                zone: "lan".to_string(),
+                ..InterfaceSnapshot::default()
+            },
+            InterfaceSnapshot {
+                name: "ge-0/0/1".to_string(),
+                linux_name: "ge-0-0-1".to_string(),
+                ifindex: 11,
+                zone: "wan".to_string(),
+                ..InterfaceSnapshot::default()
+            },
+        ]
+    };
+    let state = new_state(ProcessStatus::default());
+    {
+        let mut request = req("apply_snapshot");
+        request.snapshot = Some(ConfigSnapshot {
+            version: CONFIG_SNAPSHOT_PROTOCOL_VERSION,
+            generation: 1,
+            generated_at: chrono::Utc::now(),
+            summary: SnapshotSummary {
+                interface_count: 2,
+                zone_count: 2,
+                ..SnapshotSummary::default()
+            },
+            zones: zones(),
+            interfaces: ifaces(),
+            ..ConfigSnapshot::default()
+        });
+        let response = run_request(state.clone(), request);
+        assert!(response.ok, "seed apply must succeed: {}", response.error);
+    }
+    // 1. Unmarked empty interfaces over installed 2 interfaces MUST still refuse (#16056).
+    {
+        let mut request = req("apply_snapshot");
+        request.snapshot = Some(ConfigSnapshot {
+            version: CONFIG_SNAPSHOT_PROTOCOL_VERSION,
+            generation: 2,
+            generated_at: chrono::Utc::now(),
+            summary: SnapshotSummary {
+                interface_count: 0,
+                zone_count: 2,
+                ..SnapshotSummary::default()
+            },
+            zones: zones(),
+            interfaces: Vec::new(),
+            clear_interfaces: false,
+            ..ConfigSnapshot::default()
+        });
+        let response = run_request(state.clone(), request);
+        assert!(
+            !response.ok,
+            "unmarked empty interfaces over installed interfaces must still be refused"
+        );
+        assert!(
+            response.error.contains("no full-clear signal"),
+            "unexpected error: {}",
+            response.error
+        );
+        let guard = state.lock().expect("state");
+        assert_eq!(guard.snapshot_policy_mismatch_total, 1);
+        assert_eq!(
+            guard.snapshot.as_ref().expect("retained").interfaces.len(),
+            2
+        );
+    }
+    // 2. Contradictory clear_interfaces=true with non-empty interfaces must refuse.
+    {
+        let mut request = req("apply_snapshot");
+        request.snapshot = Some(ConfigSnapshot {
+            version: CONFIG_SNAPSHOT_PROTOCOL_VERSION,
+            generation: 2,
+            generated_at: chrono::Utc::now(),
+            summary: SnapshotSummary {
+                interface_count: 2,
+                zone_count: 2,
+                ..SnapshotSummary::default()
+            },
+            zones: zones(),
+            interfaces: ifaces(),
+            clear_interfaces: true,
+            ..ConfigSnapshot::default()
+        });
+        let response = run_request(state.clone(), request);
+        assert!(
+            !response.ok,
+            "contradictory clear_interfaces=true with non-empty interfaces must be refused"
+        );
+        assert!(
+            response.error.contains("contradictory clear marker"),
+            "unexpected error: {}",
+            response.error
+        );
+        let guard = state.lock().expect("state");
+        assert_eq!(guard.snapshot_policy_mismatch_total, 2);
+    }
+    // 3. Contradictory clear_interfaces=true with summary.interface_count!=0 must refuse.
+    {
+        let mut request = req("apply_snapshot");
+        request.snapshot = Some(ConfigSnapshot {
+            version: CONFIG_SNAPSHOT_PROTOCOL_VERSION,
+            generation: 2,
+            generated_at: chrono::Utc::now(),
+            summary: SnapshotSummary {
+                interface_count: 2,
+                zone_count: 2,
+                ..SnapshotSummary::default()
+            },
+            zones: zones(),
+            interfaces: Vec::new(),
+            clear_interfaces: true,
+            ..ConfigSnapshot::default()
+        });
+        let response = run_request(state.clone(), request);
+        assert!(
+            !response.ok,
+            "contradictory clear_interfaces=true with summary.interface_count!=0 must be refused"
+        );
+        let guard = state.lock().expect("state");
+        assert_eq!(guard.snapshot_policy_mismatch_total, 3);
+    }
+    // 4. Authorized clear_interfaces=true with interfaces=[] & interface_count=0 SUCCEEDS.
+    {
+        let mut request = req("apply_snapshot");
+        request.snapshot = Some(ConfigSnapshot {
+            version: CONFIG_SNAPSHOT_PROTOCOL_VERSION,
+            generation: 2,
+            generated_at: chrono::Utc::now(),
+            summary: SnapshotSummary {
+                interface_count: 0,
+                zone_count: 0,
+                ..SnapshotSummary::default()
+            },
+            zones: Vec::new(),
+            clear_zones: true,
+            interfaces: Vec::new(),
+            clear_interfaces: true,
+            ..ConfigSnapshot::default()
+        });
+        let response = run_request(state.clone(), request);
+        assert!(
+            response.ok,
+            "authorized full-build interface clear must succeed: {}",
+            response.error
+        );
+        let guard = state.lock().expect("state");
+        assert_eq!(
+            guard.snapshot_policy_mismatch_total, 3,
+            "authorized interface clear must not increment mismatch counter"
+        );
+        let installed = guard.snapshot.as_ref().expect("snapshot installed");
+        assert_eq!(installed.generation, 2);
+        assert_eq!(installed.interfaces.len(), 0, "interfaces must be cleared");
+        assert_eq!(installed.zones.len(), 0, "zones must be cleared");
+    }
+}
+
+/// #19349: contradictory `clear_policies: true` alongside non-empty policies
+/// must also fail closed and increment `snapshot_policy_mismatch_total`.
+#[test]
+fn apply_snapshot_contradictory_clear_policies_refused_19349() {
+    use crate::protocol::snapshot::SnapshotSummary;
+    use crate::{CONFIG_SNAPSHOT_PROTOCOL_VERSION, ConfigSnapshot, PolicyRuleSnapshot};
+    let state = new_state(ProcessStatus::default());
+    let mut request = req("apply_snapshot");
+    request.snapshot = Some(ConfigSnapshot {
+        version: CONFIG_SNAPSHOT_PROTOCOL_VERSION,
+        generation: 1,
+        generated_at: chrono::Utc::now(),
+        summary: SnapshotSummary {
+            policy_count: 1,
+            ..SnapshotSummary::default()
+        },
+        policies: vec![PolicyRuleSnapshot {
+            rule_id: "global/allow-all".to_string(),
+            name: "allow-all".to_string(),
+            from_zone: "junos-global".to_string(),
+            to_zone: "junos-global".to_string(),
+            source_addresses: vec!["any".to_string()],
+            destination_addresses: vec!["any".to_string()],
+            applications: vec!["any".to_string()],
+            action: "permit".to_string(),
+            ..PolicyRuleSnapshot::default()
+        }],
+        clear_policies: true,
+        ..ConfigSnapshot::default()
+    });
+    let response = run_request(state.clone(), request);
+    assert!(
+        !response.ok,
+        "contradictory clear_policies=true with non-empty policies must be refused"
+    );
+    assert!(
+        response.error.contains("contradictory clear_policies"),
+        "unexpected error: {}",
+        response.error
+    );
+    let guard = state.lock().expect("state");
+    assert_eq!(guard.snapshot_policy_mismatch_total, 1);
+    assert!(guard.snapshot.is_none());
+}
+
 /// #17123 B1: refresh_status must project REINJECT_HANDLER_PANICS onto its
 /// own ProcessStatus field. Deleting or mis-wiring that one assignment
 /// leaves the field at 0 while the counter holds before+29, red here.
