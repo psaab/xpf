@@ -43,7 +43,17 @@ cd "$ROOT" || { echo "FATAL: cannot cd to repo root $ROOT" >&2; exit 1; }
 TMPDIR="${TMPDIR:-/var/worktrees/.cache/tmpdir}"
 GOCACHE="${GOCACHE:-/var/worktrees/.cache/go-build}"
 GOTMPDIR="${GOTMPDIR:-/wtgt}"
-CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/var/worktrees/.cache/cargo}"
+if [ -z "${CARGO_TARGET_DIR:-}" ]; then
+	_ctd_id=$(sh "$ROOT/userspace-dp/build_support/dp-target-dir-id.sh" "$ROOT") || {
+		echo "FATAL: cannot compute per-worktree CARGO_TARGET_DIR ID (#19427)" >&2
+		exit 1
+	}
+	[ -n "$_ctd_id" ] || {
+		echo "FATAL: empty per-worktree CARGO_TARGET_DIR ID (#19427)" >&2
+		exit 1
+	}
+	CARGO_TARGET_DIR="/var/worktrees/.cache/wt-cargo/$_ctd_id"
+fi
 export TMPDIR GOCACHE GOTMPDIR CARGO_TARGET_DIR
 mkdir -p "$TMPDIR" "$GOCACHE" "$GOTMPDIR" "$CARGO_TARGET_DIR"
 RESIDUE_DIR=$(mktemp -d "$TMPDIR/run-selftests-residue.XXXXXX")
@@ -233,6 +243,10 @@ scripts/dist/install.sh
 scripts/dist/build-apt-repo.sh
 userspace-dp/build_support/dp-toolchain.sh
 userspace-dp/build_support/dp-cargo.sh
+userspace-dp/build_support/dp-target-dir-id.sh
+userspace-dp/build_support/dp-source-stamp.sh
+userspace-dp/build_support/build-helper.sh
+scripts/deb-cargo-isolation-selftest.sh
 scripts/run-selftests.sh
 scripts/mutate-lib.sh
 scripts/mutate.sh
@@ -540,6 +554,7 @@ run_shell test/mutation/selftest-bpf-exist-cannot-create_6923.sh --selftest
 # #18839: `make clean` must never delete the box-wide shared cargo target dir.
 # Dry runs (`make -n clean`) only, with a positive control on the old recipe.
 run_shell scripts/clean-shared-cargo-selftest.sh
+run_bash scripts/deb-cargo-isolation-selftest.sh
 # #19133: `make test-rust` reports every failure. Its real recipe (from
 # `make -n test-rust`), run line by line as make runs it: leg 1 under real
 # cargo on a red fixture crate must report both failures, and the whole recipe

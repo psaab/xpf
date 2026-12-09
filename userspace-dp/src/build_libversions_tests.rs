@@ -134,3 +134,33 @@ fn recorded_library_versions_pass_the_build_checks_9726() {
         "Cargo.lock locks libbpf-sys {locked}"
     );
 }
+
+// #19427: helper binary embeds a non-empty source stamp and exposes it cleanly
+// via `--version` without touching runtime sockets or sysctls.
+#[test]
+fn version_line_exposes_embedded_source_stamp_19427() {
+    let stamp = env!("XPF_DP_SOURCE_STAMP");
+    assert!(!stamp.is_empty(), "XPF_DP_SOURCE_STAMP must be non-empty");
+    let line = crate::server::lifecycle::format_version_line();
+    assert!(
+        line.starts_with("xpf-userspace-dp source-stamp="),
+        "unexpected version line: {line}"
+    );
+    assert!(
+        line.contains(&format!("source-stamp={stamp}")),
+        "version line missing embedded stamp: {line}"
+    );
+    assert!(crate::server::lifecycle::should_print_version(["--version"]));
+    assert!(!crate::server::lifecycle::should_print_version(
+        std::iter::empty::<&str>()
+    ));
+    assert!(!crate::server::lifecycle::should_print_version([
+        "--version",
+        "--workers",
+        "2"
+    ]));
+    assert!(!crate::server::lifecycle::should_print_version([
+        "--workers",
+        "2"
+    ]));
+}

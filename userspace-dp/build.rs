@@ -93,6 +93,17 @@ fn main() {
     // libxdp.pc and libbpf.pc, so those builds also re-run on a content change. A
     // raw `cargo build` outside the Makefile relies on mtimes alone.
     println!("cargo:rerun-if-env-changed=XPF_LINKED_LIBS_STAMP");
+    // #19427: bind the compiled helper binary to its exact userspace-dp source
+    // content digest (computed by dp-source-stamp.sh and exported by
+    // dp-cargo.sh) so older-mtime checkouts or shared CARGO_TARGET_DIR builds
+    // force recompilation and packaging/deploy gates can verify provenance via
+    // `xpf-userspace-dp --version`.
+    println!("cargo:rerun-if-env-changed=XPF_DP_SOURCE_STAMP");
+    let source_stamp = env::var("XPF_DP_SOURCE_STAMP")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unverified-direct-cargo".to_string());
+    println!("cargo:rustc-env=XPF_DP_SOURCE_STAMP={source_stamp}");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG");
 
@@ -885,7 +896,9 @@ fn record_library_versions(
     let manifest_dir = env::var("CARGO_MANIFEST_DIR")
         .unwrap_or_else(|_| panic!("#9726: Cargo did not set CARGO_MANIFEST_DIR"));
     let lock_path = Path::new(&manifest_dir).join("Cargo.lock");
-    println!("cargo:rerun-if-changed={}", lock_path.display());
+    // #19427: emit package-relative Cargo.lock (matching csrc/xsk_bridge.c),
+    // never an absolute path from another worktree into shared OUT_DIR.
+    println!("cargo:rerun-if-changed=Cargo.lock");
     let lock = fs::read_to_string(&lock_path)
         .unwrap_or_else(|e| panic!("#9726: read {}: {e}", lock_path.display()));
     let locked = libversions::locked_package_version(&lock, "libbpf-sys")

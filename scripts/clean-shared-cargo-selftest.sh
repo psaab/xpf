@@ -1,9 +1,11 @@
 #!/bin/sh
-# #18839: `make clean` must never delete the box-wide SHARED cargo target dir
-# (/var/worktrees/.cache/cargo), the CARGO_TARGET_DIR default every worktree
-# and lane on this host builds into. Hermetic: every cell is `make -n clean`
-# (a dry run; nothing is deleted), so the only side effects are the Makefile's
-# own parse-time `mkdir -p` of the scratch dirs.
+# #18839 + #19427: `make clean` must never delete the legacy box-wide SHARED
+# cargo target dir (/var/worktrees/.cache/cargo) or the per-worktree cargo
+# parent root (/var/worktrees/.cache/wt-cargo), while removing userspace-dp/target
+# and THIS worktree's own per-worktree CARGO_TARGET_DIR default under
+# /var/worktrees/.cache/wt-cargo/<slug>-<hash16>. Hermetic: every cell is
+# `make -n clean` (a dry run; nothing is deleted), so the only side effects are
+# the Makefile's own parse-time `mkdir -p` of the scratch dirs.
 #
 # Cells:
 #   1 default env: the dry run does not NAME the shared dir at all, and still
@@ -31,6 +33,9 @@ set -u
 command -v make >/dev/null 2>&1 || { echo "SKIP: make not found"; exit 77; }
 cd "$(dirname "$0")/.." || exit 1
 SHARED=/var/worktrees/.cache/cargo
+WT_ROOT=/var/worktrees/.cache/wt-cargo
+WT_ID=$(sh userspace-dp/build_support/dp-target-dir-id.sh "$PWD") || exit 1
+WT_DEFAULT="$WT_ROOT/$WT_ID"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/cleansel.XXXXXX") || exit 1
 trap 'rm -rf "$WORK"' EXIT
 fails=0
@@ -45,7 +50,7 @@ dry() {
 		"$@" make --no-print-directory -n -f "$mf" clean 2>&1
 }
 names_shared() { printf '%s\n' "$1" | grep -qF "$SHARED"; }
-removes() { printf '%s\n' "$1" | grep -qE "^rm -rf $2/?\$"; }
+removes() { printf '%s\n' "$1" | grep -qE "^rm -rf '?$2/?'?\$"; }
 
 out=$(dry Makefile)
 if names_shared "$out"; then
@@ -53,8 +58,10 @@ if names_shared "$out"; then
 	printf '%s\n' "$out" | grep -F "$SHARED" | sed 's/^/      /'
 elif ! removes "$out" userspace-dp/target; then
 	failc "1 default env: userspace-dp/target is no longer removed"
+elif ! removes "$out" "$WT_DEFAULT"; then
+	failc "1 default env: per-worktree target dir $WT_DEFAULT is not removed"
 else
-	pass "1 default env: $SHARED not named; userspace-dp/target removed"
+	pass "1 default env: $SHARED not named; userspace-dp/target and per-worktree $WT_DEFAULT removed"
 fi
 
 out=$(dry Makefile CARGO_TARGET_DIR="$WORK/wt-target")
@@ -62,6 +69,13 @@ if removes "$out" "$WORK/wt-target" && ! names_shared "$out"; then
 	pass "2 a per-worktree CARGO_TARGET_DIR is removed"
 else
 	failc "2 per-worktree CARGO_TARGET_DIR=$WORK/wt-target: $(printf '%s' "$out" | tail -2)"
+fi
+
+out=$(dry Makefile CARGO_TARGET_DIR="$SHARED")
+if ! removes "$out" "$SHARED" && printf '%s\n' "$out" | grep -q "kept the box-wide shared"; then
+	pass "3a explicit CARGO_TARGET_DIR=$SHARED is kept"
+else
+	failc "3a CARGO_TARGET_DIR=$SHARED: $(printf '%s' "$out" | tail -2)"
 fi
 
 out=$(dry Makefile CARGO_TARGET_DIR="$SHARED/")
@@ -87,6 +101,20 @@ else
 	failc "5 CARGO_TARGET_DIR=$parent: $(printf '%s' "$out" | tail -2)"
 fi
 
+out=$(dry Makefile CARGO_TARGET_DIR="$WT_ROOT")
+if ! removes "$out" "$WT_ROOT" && printf '%s\n' "$out" | grep -q "REFUSING"; then
+	pass "5a per-worktree cargo parent root ($WT_ROOT) is refused"
+else
+	failc "5a CARGO_TARGET_DIR=$WT_ROOT: $(printf '%s' "$out" | tail -2)"
+fi
+
+out=$(dry Makefile CARGO_TARGET_DIR="$WT_ROOT/*")
+if printf '%s\n' "$out" | grep -qF "rm -rf '$WT_ROOT/*'"; then
+	pass "5b glob in per-worktree CARGO_TARGET_DIR is single-quoted (no shell expansion)"
+else
+	failc "5b CARGO_TARGET_DIR=$WT_ROOT/* not single-quoted: $(printf '%s' "$out" | tail -2)"
+fi
+
 child="$SHARED/release"
 out=$(dry Makefile CARGO_TARGET_DIR="$child")
 if ! removes "$out" "$child" && printf '%s\n' "$out" | grep -q "REFUSING"; then
@@ -95,7 +123,7 @@ else
 	failc "6 CARGO_TARGET_DIR=$child: $(printf '%s' "$out" | tail -2)"
 fi
 
-out=$(dry Makefile CLEAN_SHARED_CARGO=1)
+out=$(dry Makefile CARGO_TARGET_DIR="$SHARED" CLEAN_SHARED_CARGO=1)
 if removes "$out" "$SHARED" && printf '%s\n' "$out" | grep -q "WARNING: CLEAN_SHARED_CARGO=1"; then
 	pass "7 CLEAN_SHARED_CARGO=1 removes the shared dir, loudly"
 else
@@ -187,7 +215,7 @@ s = s[:m.start()] + "\trm -rf $(CARGO_TARGET_DIR) userspace-dp/target\n" + s[m.e
 open(dst, "w").write(s)
 PY
 if [ -f "$WORK/Makefile.pre18839" ]; then
-	out=$(dry "$WORK/Makefile.pre18839")
+	out=$(dry "$WORK/Makefile.pre18839" CARGO_TARGET_DIR="$SHARED")
 	if names_shared "$out"; then
 		pass "P positive control: the pre-#18839 recipe names $SHARED (cell 1 can see the defect)"
 	else

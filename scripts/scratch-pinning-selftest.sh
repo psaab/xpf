@@ -36,6 +36,7 @@ scripts/mutate-selftest.sh
 scripts/mutate.sh
 scripts/miri-leg.sh
 scripts/debug-leg-census-selftest.sh
+scripts/deb-cargo-isolation-selftest.sh
 scripts/dist/selftest.sh
 scripts/image/test-grow-root.sh
 scripts/image/bake.py
@@ -110,7 +111,8 @@ if [ -n "${ctd_shim:-}" ]; then
     make -s --no-print-directory --eval 'xpf-print-cargo-target-dir: ; @echo $(CARGO_TARGET_DIR)' xpf-print-cargo-target-dir 2>/dev/null)
   rm -rf "$ctd_shim"
 fi
-[ "$ctd_default" = /var/worktrees/.cache/cargo ] || { echo "FAIL: Makefile CARGO_TARGET_DIR default is '$ctd_default', not /var/worktrees/.cache/cargo"; fail=1; }
+ctd_expected="/var/worktrees/.cache/wt-cargo/$(sh "$root/userspace-dp/build_support/dp-target-dir-id.sh" "$root")"
+[ "$ctd_default" = "$ctd_expected" ] || { echo "FAIL: Makefile CARGO_TARGET_DIR default is '$ctd_default', not per-worktree '$ctd_expected' (#19427)"; fail=1; }
 grep -q 'TMPDIR=/wtgt' "$root/Makefile" || { echo "FAIL: memlock TMPDIR not pinned to the short root"; fail=1; }
 grep -q 'GOTMPDIR:-/wtgt' "$root/scripts/run-selftests.sh" || { echo "FAIL: run-selftests GOTMPDIR default missing or not the short /wtgt root (#16494)"; fail=1; }
 grep -q 'TMPDIR:-/var/worktrees/.cache/tmpdir' "$root/scripts/run-selftests.sh" || { echo "FAIL: run-selftests TMPDIR default missing"; fail=1; }
@@ -151,7 +153,7 @@ done
 # point at a fresh directory that does not exist yet).
 mkdir -p "${TMPDIR:-/var/worktrees/.cache/tmpdir}" || { echo "FAIL: cannot create scratch dir ${TMPDIR:-/var/worktrees/.cache/tmpdir}"; fail=1; }
 mkdir -p "${GOCACHE:-/var/worktrees/.cache/go-build}" || { echo "FAIL: cannot create scratch dir ${GOCACHE:-/var/worktrees/.cache/go-build}"; fail=1; }
-[ -n "${CARGO_TARGET_DIR:-}" ] || mkdir -p /var/worktrees/.cache/cargo || { echo "FAIL: cannot create scratch dir /var/worktrees/.cache/cargo"; fail=1; }
+[ -n "${CARGO_TARGET_DIR:-}" ] || mkdir -p "$ctd_expected" || { echo "FAIL: cannot create scratch dir $ctd_expected"; fail=1; }
 
 mk_testgo_unset=""
 mk_testgo_long=""

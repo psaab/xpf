@@ -4309,10 +4309,42 @@ teardown_make_fixture() {
 _make_n() { # extra make args...
 	(cd "$SCRIPT_DIR/../.." && make --no-print-directory -n "$@" DEB_OUT="$MAKE_FIXTURE_OUT" 2>&1)
 }
+# #19427: build a minimal real .deb in MAKE_FIXTURE_OUT carrying
+# X-Xpf-Helper-Source-Stamp (default: this checkout's dp-source-stamp.sh).
+# Falls back to an empty file only if dpkg-deb is absent.
+_make_fixture_deb() { # <out_path> <version> [helper_stamp|-none-]
+	local out="$1" ver="$2" stamp="${3:-}"
+	if [[ -z "$stamp" ]]; then
+		stamp=$(sh "$SCRIPT_DIR/../../userspace-dp/build_support/dp-source-stamp.sh")
+	elif [[ "$stamp" == "-none-" ]]; then
+		stamp=""
+	fi
+	if ! command -v dpkg-deb >/dev/null 2>&1; then
+		: > "$out"
+		return 0
+	fi
+	local stage
+	stage=$(mktemp -d)
+	mkdir -p "$stage/DEBIAN" "$stage/usr/local/share/xpf/staged"
+	chmod 0755 "$stage" "$stage/DEBIAN"
+	printf 'xpfd\n' >"$stage/usr/local/share/xpf/staged/xpfd"
+	printf 'cli\n' >"$stage/usr/local/share/xpf/staged/cli"
+	printf 'helper\n' >"$stage/usr/local/share/xpf/staged/xpf-userspace-dp"
+	{
+		printf 'Package: xpf\n'
+		printf 'Version: %s\n' "$ver"
+		printf 'Architecture: amd64\n'
+		printf 'Maintainer: test <test@example.com>\n'
+		[[ -n "$stamp" ]] && printf 'X-Xpf-Helper-Source-Stamp: %s\n' "$stamp"
+		printf 'Description: selftest fixture\n'
+	} >"$stage/DEBIAN/control"
+	dpkg-deb --root-owner-group --build "$stage" "$out" >/dev/null 2>&1
+	rm -rf "$stage"
+}
 
 test_prepare_deb_reuses_prebuilt_99() {
 	setup_make_fixture
-	: > "$MAKE_FIXTURE_OUT/xpf_99.0.16308+601c5462a991_amd64.deb"
+	_make_fixture_deb "$MAKE_FIXTURE_OUT/xpf_99.0.16308+601c5462a991_amd64.deb" "99.0.16308+601c5462a991"
 	local out rc
 	out=$(_make_n prepare-deb); rc=$?
 	if [[ $rc -eq 0 && "$out" == *'Reusing prebuilt deb'*99.0.16308* && "$out" != *"dpkg-buildpackage"* ]]; then
@@ -4510,7 +4542,7 @@ test_rolling_upgrade_candidate_is_pinned_to_built_deb() {
 	setup_deb_fixture
 	# Foreign high-version deb present in the fixture DEB_OUT; the gate's
 	# own candidate (stock version from the Makefile) must still be pinned.
-	: > "$MAKE_FIXTURE_OUT/xpf_99.0.16308+601c5462a991_amd64.deb"
+	_make_fixture_deb "$MAKE_FIXTURE_OUT/xpf_99.0.16308+601c5462a991_amd64.deb" "99.0.16308+601c5462a991"
 	local out rc pin
 	out=$(_make_n test-rolling-upgrade); rc=$?
 	pin=$(printf '%s\n' "$out" | grep -o 'XPF_DEPLOY_DEB_PATH="[^"]*"' | head -1 || true)
@@ -4647,7 +4679,7 @@ test_select_deb_17305_prepare_and_deploy_agree() {
 		bad "#17305(ii): deploy_select_deb before rebuild rc=$rc got='$got'"
 	fi
 	# Once rebuild lands the stock deb, prepare-deb and deploy_select_deb pick the EXACT same file.
-	: > "$MAKE_FIXTURE_OUT/xpf_${stock}_amd64.deb"
+	_make_fixture_deb "$MAKE_FIXTURE_OUT/xpf_${stock}_amd64.deb" "$stock"
 	out=$(_make_n prepare-deb DEB_GIT_COUNT="$n" DEB_GIT_SHA="$sha" DEB_GIT_DIRTY=); rc=$?
 	got=$(XPF_STOCK_DEB_VERSION="$stock" deploy_select_deb "$MAKE_FIXTURE_OUT" 2>/dev/null) || got=""
 	local announced
@@ -4748,7 +4780,7 @@ test_select_deb_17305_operator_bump_reused() {
 	setup_make_fixture
 	local stock="0.0.23485+g0ce804221fda"
 	local op_deb="$MAKE_FIXTURE_OUT/xpf_99.0.16308+601c5462a991_amd64.deb"
-	: > "$op_deb"
+	_make_fixture_deb "$op_deb" "99.0.16308+601c5462a991"
 	: > "$MAKE_FIXTURE_OUT/xpf_0.0.99999+gffffffffffff_amd64.deb"
 	local err got out rc=0
 	err=$(mktemp)
@@ -9319,6 +9351,121 @@ test_ha_smoke_unscoped_grep_census_19522() {
 	fi
 }
 
+# #19427: prepare-deb, deploy_select_deb, and deploy_write_manifest refuse
+# any exact-stock or operator-bump deb whose X-Xpf-Helper-Source-Stamp is
+# missing or disagrees with this checkout's userspace-dp source stamp.
+test_helper_source_stamp_enforcement_19427() {
+	if ! command -v dpkg-deb >/dev/null 2>&1; then
+		echo "  (skipped #19427: dpkg-deb unavailable)"
+		return
+	fi
+	setup_make_fixture
+	local stock="0.0.29999+g0ce804221fda"
+	local wrong_stamp="00000000000000000000000000000000"
+	local good_stamp
+	good_stamp=$(sh "$SCRIPT_DIR/../../userspace-dp/build_support/dp-source-stamp.sh")
+	[[ "$good_stamp" != "$wrong_stamp" ]] || wrong_stamp="ffffffffffffffffffffffffffffffff"
+
+	# 1. Exact stock deb with mismatched helper stamp -> rebuild.
+	_make_fixture_deb "$MAKE_FIXTURE_OUT/xpf_${stock}_amd64.deb" "$stock" "$wrong_stamp"
+	local out rc=0 got=""
+	out=$(_make_n prepare-deb DEB_GIT_COUNT=29999 DEB_GIT_SHA=0ce804221fda DEB_GIT_DIRTY=); rc=$?
+	got=$(XPF_STOCK_DEB_VERSION="$stock" deploy_select_deb "$MAKE_FIXTURE_OUT" 2>/dev/null) || got=""
+	if [[ $rc -eq 0 && "$out" == *"stale_helper_stamp=1"* && "$out" == *"dpkg-buildpackage"* && -z "$got" ]]; then
+		ok "#19427: prepare-deb and deploy_select_deb refuse exact-stock deb with wrong helper stamp"
+	else
+		bad "#19427 wrong helper stamp: rc=$rc got='$got' out='$out'"
+	fi
+
+	# 2. Exact stock deb with missing helper stamp (pre-#19427 deb) -> rebuild.
+	rm -f "$MAKE_FIXTURE_OUT"/xpf_*.deb
+	_make_fixture_deb "$MAKE_FIXTURE_OUT/xpf_${stock}_amd64.deb" "$stock" "-none-"
+	out=$(_make_n prepare-deb DEB_GIT_COUNT=29999 DEB_GIT_SHA=0ce804221fda DEB_GIT_DIRTY=); rc=$?
+	got=$(XPF_STOCK_DEB_VERSION="$stock" deploy_select_deb "$MAKE_FIXTURE_OUT" 2>/dev/null) || got=""
+	if [[ $rc -eq 0 && "$out" == *"stale_helper_stamp=1"* && "$out" == *"dpkg-buildpackage"* && -z "$got" ]]; then
+		ok "#19427: prepare-deb and deploy_select_deb refuse exact-stock deb missing helper stamp"
+	else
+		bad "#19427 missing helper stamp: rc=$rc got='$got' out='$out'"
+	fi
+
+	# 3. Matching helper stamp -> reused by both prepare-deb and deploy_select_deb.
+	rm -f "$MAKE_FIXTURE_OUT"/xpf_*.deb
+	_make_fixture_deb "$MAKE_FIXTURE_OUT/xpf_${stock}_amd64.deb" "$stock" "$good_stamp"
+	out=$(_make_n prepare-deb DEB_GIT_COUNT=29999 DEB_GIT_SHA=0ce804221fda DEB_GIT_DIRTY=); rc=$?
+	got=$(XPF_STOCK_DEB_VERSION="$stock" deploy_select_deb "$MAKE_FIXTURE_OUT" 2>/dev/null) || got=""
+	if [[ $rc -eq 0 && "$out" == *"Reusing prebuilt deb"* && "$out" != *"dpkg-buildpackage"* && "$got" == "$MAKE_FIXTURE_OUT/xpf_${stock}_amd64.deb" ]]; then
+		ok "#19427: prepare-deb and deploy_select_deb reuse exact-stock deb with matching helper stamp"
+	else
+		bad "#19427 matching helper stamp: rc=$rc got='$got' out='$out'"
+	fi
+
+	# 4. deploy_write_manifest refuses unpinned checkout deb with wrong helper stamp
+	#    and records helper_source_stamp when matching (self-contained temp git
+	#    checkout so this runs even on no-git runner lanes).
+	local mfix="$MAKE_FIXTURE_OUT/manifest-repo"
+	mkdir -p "$mfix/userspace-dp/src" "$mfix/userspace-dp/csrc" "$mfix/userspace-dp/build_support"
+	cp -a "$SCRIPT_DIR/../../userspace-dp/build_support/dp-source-stamp.sh" "$mfix/userspace-dp/build_support/"
+	printf '[package]\nname="xpf-userspace-dp"\nversion="0.1.0"\n' >"$mfix/userspace-dp/Cargo.toml"
+	printf 'version = 4\n' >"$mfix/userspace-dp/Cargo.lock"
+	printf '[toolchain]\nchannel = "1.98.1"\n' >"$mfix/userspace-dp/rust-toolchain.toml"
+	printf 'fn main() {}\n' >"$mfix/userspace-dp/build.rs"
+	printf 'fn main() {}\n' >"$mfix/userspace-dp/src/main.rs"
+	printf 'int x = 0;\n' >"$mfix/userspace-dp/csrc/xsk_bridge.c"
+	git -C "$mfix" init -q
+	git -C "$mfix" config user.email t@t
+	git -C "$mfix" config user.name t
+	git -C "$mfix" add userspace-dp && git -C "$mfix" commit -qm init
+	local head12 head_count head_stock mfix_stamp bad_deb good_deb manifest err
+	head12=$(git -C "$mfix" rev-parse --short=12 HEAD)
+	head_count=$(git -C "$mfix" rev-list --count HEAD)
+	head_stock="0.0.${head_count}+g${head12}"
+	mfix_stamp=$(sh "$mfix/userspace-dp/build_support/dp-source-stamp.sh" "$mfix/userspace-dp")
+	[[ "$mfix_stamp" != "$wrong_stamp" ]] || wrong_stamp="11111111111111111111111111111111"
+	bad_deb="$MAKE_FIXTURE_OUT/xpf_${head_stock}_amd64.deb"
+	manifest="$MAKE_FIXTURE_OUT/manifest.json"
+	err="$MAKE_FIXTURE_OUT/manifest.err"
+	_make_fixture_deb "$bad_deb" "$head_stock" "$wrong_stamp"
+	rc=0
+	(
+		unset XPF_DEPLOY_DEB_VERSION XPF_DEPLOY_DEB_PATH
+		XPF_DEPLOY_MANIFEST="$manifest" deploy_write_manifest "$mfix" "$bad_deb" "$head12" 0
+	) >/dev/null 2>"$err" || rc=$?
+	if (( rc != 0 )) && [[ "$(<"$err")" == *"X-Xpf-Helper-Source-Stamp"* ]]; then
+		ok "#19427: deploy_write_manifest refuses unpinned deb with wrong helper stamp"
+	else
+		bad "#19427 manifest wrong stamp: rc=$rc err='$(<"$err")'"
+	fi
+
+	good_deb="$MAKE_FIXTURE_OUT/xpf_${head_stock}_amd64.deb"
+	_make_fixture_deb "$good_deb" "$head_stock" "$mfix_stamp"
+	rc=0
+	(
+		unset XPF_DEPLOY_DEB_VERSION XPF_DEPLOY_DEB_PATH
+		XPF_DEPLOY_MANIFEST="$manifest" deploy_write_manifest "$mfix" "$good_deb" "$head12" 0
+	) >/dev/null 2>"$err" || rc=$?
+	if (( rc == 0 )) && grep -q "\"helper_source_stamp\":\"$mfix_stamp\"" "$manifest"; then
+		ok "#19427: deploy_write_manifest records matching helper_source_stamp in manifest"
+	else
+		bad "#19427 manifest matching stamp: rc=$rc err='$(<"$err")' manifest='$(cat "$manifest" 2>/dev/null || true)'"
+	fi
+
+	# 5. deploy_select_deb fails closed if dp-source-stamp.sh fails (never
+	#    silently degrades to empty stamp and reuses a deb).
+	rm -f "$mfix/userspace-dp/Cargo.lock"
+	rc=0
+	got=$(
+		unset XPF_DEPLOY_DEB_VERSION XPF_DEPLOY_DEB_PATH XPF_STOCK_HELPER_SOURCE_STAMP
+		PROJECT_ROOT="$mfix" XPF_STOCK_DEB_VERSION="$head_stock" \
+			deploy_select_deb "$MAKE_FIXTURE_OUT" 2>"$err"
+	) || rc=$?
+	if (( rc != 0 )) && [[ -z "$got" ]]; then
+		ok "#19427: deploy_select_deb fails closed when dp-source-stamp.sh fails"
+	else
+		bad "#19427 deploy_select_deb fail-closed: rc=$rc got='$got' err='$(<"$err")'"
+	fi
+	teardown_make_fixture
+}
+
 test_key_id_derivation_and_active_json_parser_18991
 test_verify_key_id_parity_end_to_end_18991
 test_key_id_parity_wiring_and_gate_cell_18991
@@ -9327,6 +9474,7 @@ test_held_cell_lock_preflight_static_audit_19520
 test_rejoin_secondary_hold_and_partial_preempt_19522
 test_takeover_ready_every_rg_19522
 test_ha_smoke_unscoped_grep_census_19522
+test_helper_source_stamp_enforcement_19427
 echo "----------------------------------------"
 echo "deploy-lib selftest: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

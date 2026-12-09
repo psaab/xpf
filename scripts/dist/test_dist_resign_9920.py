@@ -674,12 +674,16 @@ class HelperPinTests(unittest.TestCase):
 
     @classmethod
     def _audit_cargo_pin_contract(
-        cls, makefile_text: str, wrapper_text: str
+        cls,
+        makefile_text: str,
+        wrapper_text: str,
+        helper_text: str | None = None,
     ) -> list[str]:
-        """Audit Makefile + dp-cargo.sh against #9920 F-148 + #9726 + #17300."""
+        """Audit Makefile + dp-cargo.sh + build-helper.sh against #9920/#9726/#17300/#19427."""
         violations: list[str] = []
         wrapped_targets: set[str] = set()
         dp_wrapper = "userspace-dp/build_support/dp-cargo.sh"
+        dp_helper = "userspace-dp/build_support/build-helper.sh"
 
         for target, lineno, cmd in cls._logical_recipe_lines(makefile_text):
             if "dp-toolchain.sh" in cmd:
@@ -687,6 +691,7 @@ class HelperPinTests(unittest.TestCase):
                     f"{target}:{lineno}: direct dp-toolchain.sh prelude remains; use {dp_wrapper}"
                 )
             mentions_dp_manifest = "userspace-dp/Cargo.toml" in cmd
+            mentions_dp_helper = dp_helper in cmd
             mentions_dp_runner = (
                 "scripts/rust-lint-baseline.py" in cmd
                 or "scripts/debug-leg-census.py" in cmd
@@ -699,12 +704,19 @@ class HelperPinTests(unittest.TestCase):
 
             needs_wrapper = (
                 mentions_dp_manifest
+                or mentions_dp_helper
                 or mentions_dp_runner
                 or (direct_cargo and not mentions_other_manifest)
             )
             if not needs_wrapper:
                 continue
-            if dp_wrapper not in cmd:
+            uses_authorized_helper = (
+                target == "build-userspace-dp"
+                and mentions_dp_helper
+                and not direct_cargo
+                and not unwrapped_runners
+            )
+            if dp_wrapper not in cmd and not uses_authorized_helper:
                 violations.append(
                     f"{target}:{lineno}: missing {dp_wrapper} wrapper on cargo recipe: {cmd}"
                 )
@@ -716,7 +728,7 @@ class HelperPinTests(unittest.TestCase):
                 violations.append(
                     f"{target}:{lineno}: helper runner(s) {unwrapped_runners} not wrapped with `{dp_wrapper} --exec`: {cmd}"
                 )
-            if dp_wrapper in cmd and not direct_cargo and not unwrapped_runners:
+            if (dp_wrapper in cmd or uses_authorized_helper) and not direct_cargo and not unwrapped_runners:
                 wrapped_targets.add(target)
 
         required_targets = {
@@ -744,41 +756,84 @@ class HelperPinTests(unittest.TestCase):
             violations.append(
                 "dp-cargo.sh must compute and export XPF_LINKED_LIBS_STAMP via linked-libs-stamp.sh (#9726)"
             )
+        if "dp-source-stamp.sh" not in wrapper_code or "export XPF_DP_SOURCE_STAMP=" not in wrapper_code:
+            violations.append(
+                "dp-cargo.sh must compute and export XPF_DP_SOURCE_STAMP via dp-source-stamp.sh (#19427)"
+            )
         if not re.search(r'exec\s+"\$\{?CARGO_BIN\}?"\s+"\+\$\{?pin\}?"\s+"\$@"', wrapper_code):
             violations.append(
                 'dp-cargo.sh must exec "$CARGO_BIN" "+$pin" "$@" (#9920)'
             )
+
+        if helper_text is None:
+            helper_text = (
+                _ROOT / "userspace-dp" / "build_support" / "build-helper.sh"
+            ).read_text()
+        helper_code = "\n".join(
+            line for line in helper_text.splitlines()
+            if not line.lstrip().startswith("#")
+        )
+        # Collapse line continuations for helper-script auditing.
+        helper_joined = re.sub(r"\\\n\s*", " ", helper_code)
+        if not re.search(r'sh\s+"\$SCRIPT_DIR/dp-cargo\.sh"\s+clean\b', helper_joined):
+            violations.append(
+                "build-helper.sh must route `clean` through dp-cargo.sh (#19427)"
+            )
+        if not re.search(r'sh\s+"\$SCRIPT_DIR/dp-cargo\.sh"\s+build\b', helper_joined):
+            violations.append(
+                "build-helper.sh must route `build` through dp-cargo.sh (#19427)"
+            )
+        for line in helper_joined.splitlines():
+            scrubbed = cls._strip_echo_literals(line)
+            scrubbed = re.sub(r'\bCARGO_BIN=\$\{CARGO:-cargo\}', "", scrubbed)
+            scrubbed = re.sub(r'\bCARGO="\$CARGO_BIN"', "", scrubbed)
+            if cls._has_direct_cargo_invocation(scrubbed) or re.search(
+                r'(?<!=)"\$\{?CARGO_BIN\}?"\s+', scrubbed
+            ):
+                violations.append(
+                    f"build-helper.sh invokes unpinned cargo directly: {line.strip()}"
+                )
         return violations
 
     def test_all_cargo_recipes_use_pinned_toolchain(self):
-        # kill: drop dp-cargo.sh from any userspace-dp cargo recipe, add an
-        # unpinned cargo run anywhere in Makefile, or drop the #9726 stamp
-        # from dp-cargo.sh (#17300).
+        # kill: drop dp-cargo.sh / build-helper.sh from any userspace-dp cargo
+        # recipe, add an unpinned cargo run anywhere in Makefile or
+        # build-helper.sh, or drop the #9726/#19427 stamps from dp-cargo.sh.
         makefile_text = (_ROOT / "Makefile").read_text()
         wrapper_path = _ROOT / "userspace-dp" / "build_support" / "dp-cargo.sh"
+        helper_path = _ROOT / "userspace-dp" / "build_support" / "build-helper.sh"
         self.assertTrue(wrapper_path.is_file(), "dp-cargo.sh is missing")
         self.assertTrue(os.access(wrapper_path, os.X_OK), "dp-cargo.sh must be executable")
+        self.assertTrue(helper_path.is_file(), "build-helper.sh is missing")
+        self.assertTrue(os.access(helper_path, os.X_OK), "build-helper.sh must be executable")
         wrapper_text = wrapper_path.read_text()
-        violations = self._audit_cargo_pin_contract(makefile_text, wrapper_text)
+        helper_text = helper_path.read_text()
+        violations = self._audit_cargo_pin_contract(
+            makefile_text, wrapper_text, helper_text
+        )
         self.assertEqual(violations, [], "\n".join(violations))
 
     def test_pin_guard_mutation_matrix_17300(self):
-        # Verify the 3 original positive controls AND all 4 #17300 mutations
+        # Verify the 3 original positive controls AND all #17300/#19427 mutations
         # (M1 test-xfrm-lifecycle, M2 check-userspace-dt-needed, M3 new recipe,
-        # M4 dropped #9726 stamp in dp-cargo.sh) all red the guard.
+        # M4 dropped #9726 stamp, M5 dropped dp-cargo.sh in build-helper.sh,
+        # M6 dropped #19427 stamp) all red the guard.
         makefile_text = (_ROOT / "Makefile").read_text()
         wrapper_text = (
             _ROOT / "userspace-dp" / "build_support" / "dp-cargo.sh"
         ).read_text()
+        helper_text = (
+            _ROOT / "userspace-dp" / "build_support" / "build-helper.sh"
+        ).read_text()
 
         # Positive control 1: unpinned cargo in build-userspace-dp.
         m_pc1 = makefile_text.replace(
-            'CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh build --manifest-path userspace-dp/Cargo.toml --release',
+            'CARGO="$(CARGO)" sh userspace-dp/build_support/build-helper.sh "$(CARGO_TARGET_DIR)" ./xpf-userspace-dp',
             '$(CARGO) build --manifest-path userspace-dp/Cargo.toml --release',
             1,
         )
         self.assertNotEqual(m_pc1, makefile_text)
-        self.assertTrue(self._audit_cargo_pin_contract(m_pc1, wrapper_text))
+        self.assertTrue(self._audit_cargo_pin_contract(m_pc1, wrapper_text, helper_text))
 
         # Positive control 2: unpinned cargo in build-userspace-dp-debug-log.
         m_pc2 = makefile_text.replace(
@@ -825,7 +880,28 @@ class HelperPinTests(unittest.TestCase):
         # M4: dropped #9726 stamp in dp-cargo.sh.
         m4 = wrapper_text.replace('export XPF_LINKED_LIBS_STAMP="$stamp"', "")
         self.assertNotEqual(m4, wrapper_text)
-        self.assertTrue(self._audit_cargo_pin_contract(makefile_text, m4))
+        self.assertTrue(self._audit_cargo_pin_contract(makefile_text, m4, helper_text))
+
+        # M5: dropped dp-cargo.sh in build-helper.sh (direct unpinned cargo call).
+        m5a = helper_text.replace(
+            'sh "$SCRIPT_DIR/dp-cargo.sh" build',
+            '"$CARGO_BIN" build',
+            1,
+        )
+        self.assertNotEqual(m5a, helper_text)
+        self.assertTrue(self._audit_cargo_pin_contract(makefile_text, wrapper_text, m5a))
+        m5b = helper_text.replace(
+            'sh "$SCRIPT_DIR/dp-cargo.sh" clean',
+            '"$CARGO_BIN" clean',
+            1,
+        )
+        self.assertNotEqual(m5b, helper_text)
+        self.assertTrue(self._audit_cargo_pin_contract(makefile_text, wrapper_text, m5b))
+
+        # M6: dropped #19427 source stamp in dp-cargo.sh.
+        m6 = wrapper_text.replace('export XPF_DP_SOURCE_STAMP="$source_stamp"', "")
+        self.assertNotEqual(m6, wrapper_text)
+        self.assertTrue(self._audit_cargo_pin_contract(makefile_text, m6, helper_text))
 
         # Round-1 review P1 bypass shapes (all must red the guard):
         # (a) path-qualified cargo invocations.

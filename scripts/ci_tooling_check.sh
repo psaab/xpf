@@ -128,6 +128,10 @@ scripts/dist/install.sh
 scripts/dist/build-apt-repo.sh
 userspace-dp/build_support/dp-toolchain.sh
 userspace-dp/build_support/dp-cargo.sh
+userspace-dp/build_support/dp-target-dir-id.sh
+userspace-dp/build_support/dp-source-stamp.sh
+userspace-dp/build_support/build-helper.sh
+scripts/deb-cargo-isolation-selftest.sh
 scripts/run-selftests.sh
 scripts/mutate-lib.sh
 scripts/mutate.sh

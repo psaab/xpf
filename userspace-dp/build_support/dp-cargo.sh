@@ -32,8 +32,10 @@ fi
 
 pin=$(sh "$SCRIPT_DIR/dp-toolchain.sh" "$TOML" "$CARGO_BIN")
 stamp=$(sh "$SCRIPT_DIR/linked-libs-stamp.sh")
+source_stamp=$(sh "$SCRIPT_DIR/dp-source-stamp.sh" "$DP_DIR")
 
 export XPF_LINKED_LIBS_STAMP="$stamp"
+export XPF_DP_SOURCE_STAMP="$source_stamp"
 
 if [ "$1" = "--exec" ]; then
     shift

@@ -42,11 +42,11 @@ STAGED = /usr/local/share/xpf/staged
 
 # Build the binary set via the project Makefile so the embedded shim
 # and the pinned-toolchain helper build are used unchanged.
-# CARGO_TARGET_DIR is left at the project default on purpose: the
-# Makefile's build-userspace-dp installs from
-# $(CARGO_TARGET_DIR)/release/ (the box-wide shared cargo dir by default,
-# #14833/#18839), and overriding the target dir here would split the deb
-# build from the cache every other build warms.
+# CARGO_TARGET_DIR is inherited from the project Makefile, which defaults
+# per-worktree under /var/worktrees/.cache/wt-cargo/<id> (#19427) so sibling
+# worktrees build in parallel without sharing release/xpf-userspace-dp, while
+# an explicit caller CARGO_TARGET_DIR is protected by build-helper.sh's
+# target-dir flock, cross-worktree clean, and source-stamp verification.
 #
 # Stage the systemd units into debian/ under the package-canonical
 # names so dh_installsystemd finds them. The unit sources remain in
@@ -139,6 +139,9 @@ override_dh_auto_install:
 	@# (TestManagedBinaryDriftCanary, pkg/upgrade/manifest) FAILS the suite if
 	@# this set diverges from manifest.Names(). Add a managed binary here AND
 	@# in the manifest.
+	@# #19427: verify the helper binary carries THIS checkout's exact
+	@# userspace-dp source stamp before staging it into the .deb.
+	sh userspace-dp/build_support/build-helper.sh --verify ./xpf-userspace-dp
 	install -m 0755 xpfd              debian/xpf$(STAGED)/xpfd
 	install -m 0755 cli               debian/xpf$(STAGED)/cli
 	install -m 0755 xpf-userspace-dp  debian/xpf$(STAGED)/xpf-userspace-dp
@@ -294,6 +297,16 @@ override_dh_usrlocal:
 override_dh_strip:
 
 override_dh_dwz:
+
+# #19427: re-verify the staged helper binary directly (closing any TOCTOU
+# window after install) and record the verified userspace-dp source stamp in
+# the xpf package's DEBIAN/control so prepare-deb, deploy-lib.sh, and
+# build-apt-repo.sh refuse any deb whose helper does not match this checkout.
+override_dh_gencontrol:
+	sh userspace-dp/build_support/build-helper.sh --verify debian/xpf$(STAGED)/xpf-userspace-dp && \
+	    stamp=$$(sh userspace-dp/build_support/dp-source-stamp.sh) && \
+	    dh_gencontrol -pxpf -- -DX-Xpf-Helper-Source-Stamp="$$stamp" && \
+	    dh_gencontrol -Nxpf
 
 # #18178: emit both .deb files into the recipe-private stage instead of
 # the shared source parent; dpkg-buildpackage is told the same stage

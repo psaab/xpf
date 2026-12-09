@@ -302,7 +302,35 @@ pub(crate) fn ignore_sighup() -> Result<(), String> {
     Ok(())
 }
 
+/// #19427: format the read-only build identity reported by `xpf-userspace-dp --version`.
+pub(crate) fn format_version_line() -> String {
+    format!(
+        "xpf-userspace-dp source-stamp={} linked-libxdp={} linked-libbpf={} linked-libelf={} linked-zlib={} linked-zstd={} build-host-libbpf={}",
+        env!("XPF_DP_SOURCE_STAMP"),
+        env!("XPF_LINKED_LIBXDP_VERSION"),
+        env!("XPF_LINKED_LIBBPF_VERSION"),
+        env!("XPF_LINKED_LIBELF_VERSION"),
+        env!("XPF_LINKED_ZLIB_VERSION"),
+        env!("XPF_LINKED_ZSTD_VERSION"),
+        env!("XPF_BUILD_HOST_LIBBPF_VERSION"),
+    )
+}
+
+/// #19427: return true iff the CLI args request a read-only `--version` print.
+pub(crate) fn should_print_version<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut iter = args.into_iter();
+    matches!(iter.next(), Some(first) if first.as_ref() == "--version") && iter.next().is_none()
+}
+
 pub(crate) fn run() -> Result<(), String> {
+    if should_print_version(env::args().skip(1)) {
+        println!("{}", format_version_line());
+        return Ok(());
+    }
     // #16431: ignore SIGHUP first - before workers spawn (see
     // `ignore_sighup`). xpfd already ignores HUP (#15084); the helper
     // must too, or `systemctl kill -s HUP xpfd` still drops transit.
@@ -373,9 +401,10 @@ pub(crate) fn run() -> Result<(), String> {
         .set_nonblocking(true)
         .map_err(|e| format!("set nonblocking session listener: {e}"))?;
     eprintln!("xpf-userspace-dp: session socket at {}", session_socket);
-    // #9726/#9931: name every static library this binary linked, once.
+    // #9726/#9931/#19427: name the source stamp and every static library this binary linked, once.
     eprintln!(
-        "xpf-userspace-dp: linked libxdp {} and vendored libbpf {}; linked libelf {}, zlib {} and zstd {}; the build host's libbpf (pkg-config) was {}",
+        "xpf-userspace-dp: source-stamp={} linked libxdp {} and vendored libbpf {}; linked libelf {}, zlib {} and zstd {}; the build host's libbpf (pkg-config) was {}",
+        env!("XPF_DP_SOURCE_STAMP"),
         env!("XPF_LINKED_LIBXDP_VERSION"),
         env!("XPF_LINKED_LIBBPF_VERSION"),
         env!("XPF_LINKED_LIBELF_VERSION"),

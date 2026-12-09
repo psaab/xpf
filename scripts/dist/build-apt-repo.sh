@@ -32,6 +32,11 @@
 #                      signed metadata fresh by rebuilding/re-signing before
 #                      expiry; operators may override this for their cadence.
 #   XPF_APT_ORIGIN     Origin/Label/Suite text (default "xpf").
+#   XPF_DP_SOURCE_STAMP Optional expected 32-hex X-Xpf-Helper-Source-Stamp for
+#                      Package: xpf (#19427). Exported by `make dist-repo`;
+#                      when set, both flat and reprepro paths require dpkg-deb
+#                      and fail closed BEFORE publishing/committing any package
+#                      if an xpf deb is missing or mismatches the stamp.
 set -eu
 
 # shellcheck disable=SC1007  # `CDPATH= cd` clears CDPATH for this command only
@@ -205,6 +210,19 @@ Description: xpf firewall appliance ($SUITE channel)
 SignWith: $XPF_GPG_KEY
 ValidFor: ${VALID_DAYS}d
 EOF
+    # #19427: validate all debs BEFORE calling reprepro includedeb so a bad
+    # xpf_*.deb cannot leave earlier packages (e.g. xpf-appliance) partially
+    # committed in $APT/db, and fail closed if dpkg-deb is absent or errors.
+    if [ -n "${XPF_DP_SOURCE_STAMP:-}" ]; then
+        command -v dpkg-deb >/dev/null 2>&1 || die "dpkg-deb is required to verify XPF_DP_SOURCE_STAMP (#19427)"
+        for d in $DEBS; do
+            _rp_pkg=$(dpkg-deb -f "$d" Package 2>/dev/null) || die "cannot read Package from $d"
+            if [ "$_rp_pkg" = xpf ]; then
+                _rp_stamp=$(dpkg-deb -f "$d" X-Xpf-Helper-Source-Stamp 2>/dev/null | tr -d '[:space:]') || die "cannot read X-Xpf-Helper-Source-Stamp from $d"
+                [ "$_rp_stamp" = "$XPF_DP_SOURCE_STAMP" ] || die "package $(basename "$d") X-Xpf-Helper-Source-Stamp=${_rp_stamp:-missing} does not match expected XPF_DP_SOURCE_STAMP=$XPF_DP_SOURCE_STAMP (#19427)"
+            fi
+        done
+    fi
     for d in $DEBS; do
         info "reprepro includedeb $SUITE $d"
         reprepro -b "$APT" includedeb "$SUITE" "$d"
@@ -265,6 +283,10 @@ for d in $DEBS; do
     [ "$_arch" = "$ARCH" ] || die "package $_base Architecture=$_arch does not match repo arch $ARCH"
     if [ "$VERSION_PINNED" = 1 ] && [ -n "${XPF_DEB_VERSION:-}" ]; then
         [ "$_version" = "$XPF_DEB_VERSION" ] || die "package $_base Version=$_version does not match authoritative XPF_DEB_VERSION=$XPF_DEB_VERSION"
+    fi
+    if [ -n "${XPF_DP_SOURCE_STAMP:-}" ] && [ "$_package" = xpf ]; then
+        _helper_stamp=$(dpkg-deb -f "$d" X-Xpf-Helper-Source-Stamp 2>/dev/null | tr -d '[:space:]') || die "cannot read X-Xpf-Helper-Source-Stamp from $d"
+        [ "$_helper_stamp" = "$XPF_DP_SOURCE_STAMP" ] || die "package $_base X-Xpf-Helper-Source-Stamp=${_helper_stamp:-missing} does not match expected XPF_DP_SOURCE_STAMP=$XPF_DP_SOURCE_STAMP (#19427)"
     fi
     case "$_seen_packages" in *"
 $_package/$_arch

@@ -224,30 +224,43 @@ stack, where the next bare `pop` can take it.
   32 are plausibly real. Tidying the stack is the destructive move it already
   documents.
 
-### The box-wide build caches are SHARED. Never clean them from one worktree.
+### Build caches: `GOCACHE` is shared; `CARGO_TARGET_DIR` defaults per-worktree. Never clean shared caches from one worktree.
 
-`GOCACHE` (`/var/worktrees/.cache/go-build`) and the default `CARGO_TARGET_DIR`
-(`/var/worktrees/.cache/cargo`) serve every worktree and lane on the host.
-`go clean -cache` cold-rebuilds every other session. Deleting the cargo dir
-breaks every in-flight cargo build: on 2026-11-01, `make clean` emptied it and
-a concurrent `make deb` died with "could not write output ... No such file or
-directory" (#18839).
+`GOCACHE` (`/var/worktrees/.cache/go-build`) is content-addressed and serves
+every worktree and lane on the host — `go clean -cache` cold-rebuilds every
+other session.
 
-- `make deb` was a deleter too. `dpkg-buildpackage` runs `dh clean`, and its
-  default `dh_auto_clean` runs `make clean`, so every deb build in any worktree
-  emptied the shared dir and forced the next cargo build cold.
-  `debian/rules` now overrides `dh_auto_clean` to remove only the three
-  top-level binaries.
-- `make clean` keeps the shared cargo dir. It removes `userspace-dp/target`
-  and a per-worktree `CARGO_TARGET_DIR` you set explicitly. It refuses a
-  parent or child of the shared dir, `/`, an empty value, and a value with
-  whitespace. Only `CLEAN_SHARED_CARGO=1` deletes the shared dir, with a
-  WARNING, and only when nothing else is building.
-  `make test-clean-shared-cargo-lib` pins both paths, the dh one included.
-- With one shared target dir, `$(CARGO_TARGET_DIR)/release/xpf-userspace-dp`
-  is last-writer-wins across worktrees. `make deb` builds and installs it
-  inside one heavy-cargo flock hold, which is safe. Run any other cargo build
-  under the same flock, or a copied binary can be the other checkout's.
+For Rust, `CARGO_TARGET_DIR` defaults **per-worktree** to
+`/var/worktrees/.cache/wt-cargo/<slug>-<hash16>` (derived from the
+canonicalized checkout path via `userspace-dp/build_support/dp-target-dir-id.sh`,
+#19427), so concurrent or sequential `make deb` / `make build-userspace-dp` /
+`make test-rust` runs across sibling worktrees never race on
+`release/xpf-userspace-dp` or hit Cargo's cross-worktree mtime freshness reuse.
+The legacy box-wide shared cargo dir (`/var/worktrees/.cache/cargo`) is still
+protected by `make clean` if a caller explicitly points `CARGO_TARGET_DIR` at
+it (deleting it broke in-flight concurrent builds, #18839):
+
+- `debian/rules` overrides `dh_auto_clean` to remove only the three top-level
+  binaries (`xpfd`, `cli`, `xpf-userspace-dp`) so `make deb` keeps the
+  worktree's incremental cargo cache warm.
+- `make clean` removes `userspace-dp/target` and THIS worktree's own
+  per-worktree `CARGO_TARGET_DIR` (or an explicit per-worktree override). It
+  keeps `/var/worktrees/.cache/cargo` when explicitly targeted unless
+  `CLEAN_SHARED_CARGO=1` (with a WARNING), and refuses `/var/worktrees/.cache/wt-cargo`,
+  any parent or child of `/var/worktrees/.cache/cargo`, `/`, an empty value,
+  and a value with whitespace. `make test-clean-shared-cargo-lib` pins these
+  paths, the dh one included.
+- Even when a caller explicitly shares one `CARGO_TARGET_DIR` across
+  worktrees, `make build-userspace-dp` (via
+  `userspace-dp/build_support/build-helper.sh`) holds an exclusive target-dir
+  `flock` (`$(CARGO_TARGET_DIR)/.xpf-userspace-dp-build.lock`), cleans
+  `xpf-userspace-dp` release artifacts on cross-worktree owner switch (leaving
+  external deps warm), exports `XPF_DP_SOURCE_STAMP` into `build.rs`, installs
+  atomically, and verifies `./xpf-userspace-dp --version` reports this
+  checkout's exact `source-stamp`. `debian/rules` re-verifies before staging
+  and writes `X-Xpf-Helper-Source-Stamp` into `xpf`'s control metadata so
+  `prepare-deb`, `deploy-lib.sh`, and `scripts/dist/build-apt-repo.sh` refuse
+  contaminated or unattested packages (`make test-deb-cargo-isolation-lib`).
 
 
 ## First principles

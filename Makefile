@@ -57,10 +57,25 @@ GOTMPDIR ?= /wtgt
 ifeq ($(strip $(GOTMPDIR)),)
 override GOTMPDIR := /wtgt
 endif
-# #18839: the default CARGO_TARGET_DIR is BOX-WIDE, shared by every worktree
-# and lane on this host. `make clean` must never delete it (see `clean:`).
+# #18839 + #19427: CARGO_TARGET_DIR_SHARED is the legacy box-wide shared cargo
+# dir; `make clean` still protects it (and its parent/children) if a caller
+# explicitly points CARGO_TARGET_DIR at it.
+# By default, however, each worktree gets its OWN target dir under
+# /var/worktrees/.cache/wt-cargo/<slug>-<hash16> keyed by the canonicalized
+# checkout path, so concurrent or sequential builds in sibling worktrees never
+# share release/xpf-userspace-dp or hit Cargo's cross-worktree mtime freshness
+# reuse (#19427). An explicit caller CARGO_TARGET_DIR still wins (and an
+# explicit empty CARGO_TARGET_DIR= still triggers clean's refusal).
 CARGO_TARGET_DIR_SHARED := /var/worktrees/.cache/cargo
-CARGO_TARGET_DIR ?= $(CARGO_TARGET_DIR_SHARED)
+CARGO_TARGET_DIR_WT_ROOT := /var/worktrees/.cache/wt-cargo
+ifeq ($(origin CARGO_TARGET_DIR),undefined)
+CARGO_WORKTREE_ROOT := $(or $(realpath $(CURDIR)),$(abspath $(CURDIR)))
+CARGO_WORKTREE_ID := $(strip $(if $(wildcard $(CURDIR)/userspace-dp/build_support/dp-target-dir-id.sh),$(shell sh '$(subst ','\'',$(CURDIR))/userspace-dp/build_support/dp-target-dir-id.sh' '$(subst ','\'',$(CARGO_WORKTREE_ROOT))'),$(shell sum=$$(printf '%s' '$(subst ','\'',$(CARGO_WORKTREE_ROOT))' | sha256sum | cut -c1-16); [ "$${#sum}" -eq 16 ] && printf 'wt-%s' "$$sum")))
+ifeq ($(CARGO_WORKTREE_ID),)
+$(error failed to compute per-worktree CARGO_TARGET_DIR ID for $(CARGO_WORKTREE_ROOT) (#19427))
+endif
+CARGO_TARGET_DIR := $(CARGO_TARGET_DIR_WT_ROOT)/$(CARGO_WORKTREE_ID)
+endif
 export TMPDIR GOCACHE GOTMPDIR CARGO_TARGET_DIR
 
 # #18038: test recipes that invoke Go get the fail-closed shims without
@@ -90,14 +105,16 @@ $(shell mkdir -p $(TMPDIR) $(GOCACHE) $(GOTMPDIR) $(CARGO_TARGET_DIR))
 #   words         more than one word: rm would delete each word, refuse
 #   root          `/`: the parent of everything, refuse
 #   overlap       a parent or a child of the shared dir, refuse
-clean_cargo_abs := $(or $(realpath $(CARGO_TARGET_DIR)),$(abspath $(CARGO_TARGET_DIR)))
-clean_shared_abs := $(or $(realpath $(CARGO_TARGET_DIR_SHARED)),$(abspath $(CARGO_TARGET_DIR_SHARED)))
+clean_cargo_abs := $(if $(filter 1,$(words $(CARGO_TARGET_DIR))),$(or $(realpath $(CARGO_TARGET_DIR)),$(shell readlink -m -- '$(subst ','\'',$(CARGO_TARGET_DIR))' 2>/dev/null),$(abspath $(CARGO_TARGET_DIR))))
+clean_shared_abs := $(or $(realpath $(CARGO_TARGET_DIR_SHARED)),$(shell readlink -m -- '$(CARGO_TARGET_DIR_SHARED)' 2>/dev/null),$(abspath $(CARGO_TARGET_DIR_SHARED)))
+clean_wt_root_abs := $(or $(realpath $(CARGO_TARGET_DIR_WT_ROOT)),$(shell readlink -m -- '$(CARGO_TARGET_DIR_WT_ROOT)' 2>/dev/null),$(abspath $(CARGO_TARGET_DIR_WT_ROOT)))
 clean_cargo_verdict := $(strip \
   $(if $(strip $(CARGO_TARGET_DIR)),,empty) \
   $(if $(filter-out 0 1,$(words $(CARGO_TARGET_DIR))),words) \
   $(if $(filter /,$(clean_cargo_abs)),root) \
   $(if $(filter $(clean_shared_abs),$(clean_cargo_abs)),shared) \
-  $(if $(filter $(clean_shared_abs)/%,$(clean_cargo_abs))$(if $(clean_cargo_abs),$(filter $(clean_cargo_abs)/%,$(clean_shared_abs))),overlap))
+  $(if $(filter $(clean_wt_root_abs),$(clean_cargo_abs)),overlap) \
+  $(if $(filter $(clean_shared_abs)/%,$(clean_cargo_abs))$(if $(clean_cargo_abs),$(filter $(clean_cargo_abs)/%,$(clean_shared_abs))$(filter $(clean_cargo_abs)/%,$(clean_wt_root_abs))),overlap))
 clean_cargo_verdict := $(or $(firstword $(clean_cargo_verdict)),remove)
 
 # eBPF compilation flags
@@ -149,10 +166,11 @@ build-ctl:
 #     and `XPF_LINKED_LIBS_STAMP` for helper runners (`debug-leg-census.py`,
 #     `rust-lint-baseline.py`) that invoke cargo themselves.
 
-# Build the userspace dataplane helper
+# Build the userspace dataplane helper (#19427: locked, owner-checked, and
+# source-stamp-verified via build-helper.sh so even an explicitly shared
+# CARGO_TARGET_DIR cannot cross-contaminate sibling worktrees).
 build-userspace-dp:
-	CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh build --manifest-path userspace-dp/Cargo.toml --release
-	install -m 0755 $(CARGO_TARGET_DIR)/release/xpf-userspace-dp ./xpf-userspace-dp
+	CARGO="$(CARGO)" sh userspace-dp/build_support/build-helper.sh "$(CARGO_TARGET_DIR)" ./xpf-userspace-dp
 
 # Manual build check for the diagnostic `debug-log` feature (#1678).
 # The debug-log build is not the production target and is deliberately
@@ -1168,7 +1186,11 @@ dist-sign:
 # Bind the default dist-deb selection to the same authoritative version used by
 # `make deb`; stale and higher-version files in append-only dist-deb are ignored.
 dist-repo:
-	XPF_GPG_KEY="$(XPF_GPG_KEY)" XPF_DEB_VERSION="$(DEB_VERSION)" sh scripts/dist/build-apt-repo.sh
+	@stamp=$$(sh "$(CURDIR)/userspace-dp/build_support/dp-source-stamp.sh") || { \
+	  echo "FATAL: failed to compute userspace-dp source stamp (#19427)" >&2; exit 1; }; \
+	XPF_GPG_KEY="$(XPF_GPG_KEY)" XPF_DEB_VERSION="$(DEB_VERSION)" \
+	  XPF_DP_SOURCE_STAMP="$$stamp" \
+	  sh scripts/dist/build-apt-repo.sh
 
 # Fail-closed publish: verifies every artifact is signed, then dispatches
 # XPF_PUBLISH_CMD once per URL. Refuses to upload anything unsigned.
@@ -1206,13 +1228,13 @@ clean:
 #   - a parent or child of the shared dir, `/`, an empty value, or a value with
 #     whitespace: refused, opt-in or not.
 ifeq ($(clean_cargo_verdict),remove)
-	rm -rf $(CARGO_TARGET_DIR)
+	rm -rf '$(subst ','\'',$(CARGO_TARGET_DIR))'
 else ifeq ($(clean_cargo_verdict),shared)
 ifeq ($(CLEAN_SHARED_CARGO),1)
 	@echo "make clean: WARNING: CLEAN_SHARED_CARGO=1 deletes the box-wide SHARED cargo target dir; every other lane's in-flight cargo build on this host will fail (#18839)" >&2
 	rm -rf $(CARGO_TARGET_DIR_SHARED)
 else
-	@echo "make clean: kept the box-wide shared cargo target dir (the CARGO_TARGET_DIR default); removed only userspace-dp/target. A per-worktree CARGO_TARGET_DIR is removed; CLEAN_SHARED_CARGO=1 forces the shared one (#18839)"
+	@echo "make clean: kept the box-wide shared cargo target dir ($(CARGO_TARGET_DIR_SHARED)); removed only userspace-dp/target. A per-worktree CARGO_TARGET_DIR is removed; CLEAN_SHARED_CARGO=1 forces the shared one (#18839/#19427)"
 endif
 else ifeq ($(clean_cargo_verdict),empty)
 	@echo "make clean: REFUSING: CARGO_TARGET_DIR is set but empty, so it names no directory to remove (#18839)" >&2
@@ -1233,9 +1255,12 @@ endif
 # a per-worktree dir is removed, a parent or child of the shared dir is refused,
 # and CLEAN_SHARED_CARGO=1 is the only way to delete the shared one. A positive
 # control rebuilds the pre-#18839 recipe and requires the detector to fire.
-.PHONY: test-clean-shared-cargo-lib
+.PHONY: test-clean-shared-cargo-lib test-deb-cargo-isolation-lib
 test-clean-shared-cargo-lib:
 	sh ./scripts/clean-shared-cargo-selftest.sh
+
+test-deb-cargo-isolation-lib:
+	bash ./scripts/deb-cargo-isolation-selftest.sh
 
 # #19139: vm-test-run.sh keeps a command's stdout/stderr in write order
 # (hermetic: mock incus, control + mutation cells).
@@ -2577,8 +2602,10 @@ else ifneq ($(DEB_VERSION_EXPLICIT),)
 	$(MAKE) --no-print-directory deb
 else
 	@stock="$(DEB_VERSION)"; out_dir="$(DEB_OUT)"; \
+	  helper_stamp=$$(sh "$(CURDIR)/userspace-dp/build_support/dp-source-stamp.sh") || { \
+	    echo "FATAL: failed to compute userspace-dp source stamp (#19427)" >&2; exit 1; }; \
 	  rc=0; \
-	  selected=$$(bash -c 'source ./test/incus/deploy-lib.sh; deploy_select_deb_for_checkout "$$1" "$$2"' _ "$$out_dir" "$$stock") || rc=$$?; \
+	  selected=$$(bash -c 'source ./test/incus/deploy-lib.sh; deploy_select_deb_for_checkout "$$1" "$$2" "$$3"' _ "$$out_dir" "$$stock" "$$helper_stamp") || rc=$$?; \
 	  if [ "$$rc" -eq 0 ] && [ -n "$$selected" ]; then \
 	    echo "==> Reusing prebuilt deb: $$selected (stock $$stock) — no rebuild (#16308/#17305)"; \
 	  elif [ "$$rc" -eq 1 ]; then \

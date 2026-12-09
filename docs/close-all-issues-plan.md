@@ -250,8 +250,10 @@ flowchart LR
 
 Rules:
 
-- **Per-lane caches, explicit on every build:**
-  `CARGO_TARGET_DIR=/var/worktrees/.cache/cargo-<lane>` and
+- **Per-lane caches (now also the Makefile default, #19427):**
+  `CARGO_TARGET_DIR` defaults per-worktree to
+  `/var/worktrees/.cache/wt-cargo/<slug>-<hash16>` (explicit
+  `CARGO_TARGET_DIR=/var/worktrees/.cache/cargo-<lane>` still wins) and
   `GOCACHE=/var/worktrees/.cache/go-build` (Go's content-addressed
   cache is concurrency-safe). **`GOTMPDIR` is never overridden:**
   it stays at the Makefile default `/wtgt` — the long
@@ -259,18 +261,13 @@ Rules:
   AF_UNIX `sun_path` limit and failed 45+ socket tests
   (`Makefile`, #16494 comment; `scripts/scratch-pinning-selftest.sh`
   pins the bound). Per-lane `TMPDIR` under `/var/worktrees/.cache/`
-  is fine; only `GOTMPDIR` is the exception. The `Makefile` defaults
-  (`/var/worktrees/.cache/cargo`) are the *shared* cargo dir: with
-  one shared target dir, `release/xpf-userspace-dp` is
-  last-writer-wins across worktrees (`docs/engineering-style.md`,
-  "With one shared target dir"). A lane that deliberately builds
-  into the shared dir holds `flock -x
-  /var/worktrees/.cache/heavy-cargo.lock` (path declared here as
-  the convention; it must also be recorded in
-  `docs/engineering-style.md` — until then per-lane dirs, which
-  need no flock, are the default) for the whole `make deb`.
-  (The previous campaign serialized all builds because lanes
-  shared the default dir; that was a default, not a requirement.)
+  is fine; only `GOTMPDIR` is the exception. If a lane explicitly
+  shares one `CARGO_TARGET_DIR` across worktrees, `make build-userspace-dp`
+  (`userspace-dp/build_support/build-helper.sh`) takes an exclusive
+  target-dir `flock`, cleans `xpf-userspace-dp` release artifacts on
+  worktree owner switch, embeds `XPF_DP_SOURCE_STAMP`, and verifies
+  `./xpf-userspace-dp --version` before install (`docs/engineering-style.md`).
+  Per-worktree target dirs need no cross-worktree lock at all.
 - **One deb per head serves all three machines.** Build once,
   attest, enqueue. Each machine's cell runs in its **own
   per-machine gate worktree** checked out at the exact PR head

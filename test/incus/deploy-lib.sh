@@ -808,7 +808,7 @@ deploy_manifest_sha_from_deb() {
 # A write failure is fatal to the deploy.
 deploy_write_manifest() {
 	local root="$1" deb="${2:-}" expected_git_sha="${3:-}" scope="${4:-}"
-	local manifest xpfd_sha="" cli_sha="" helper_sha=""
+	local manifest xpfd_sha="" cli_sha="" helper_sha="" helper_stamp=""
 	local build_git_sha version build_time mode deb_name="" deb_version=""
 	[[ "$scope" == 0 || "$scope" == 1 || "$scope" == all ]] || {
 		warn "deploy manifest: node scope must be 0, 1, or all"
@@ -829,6 +829,7 @@ deploy_write_manifest() {
 		xpfd_sha=$(deploy_manifest_sha_from_deb "$deb" xpfd || true)
 		cli_sha=$(deploy_manifest_sha_from_deb "$deb" cli || true)
 		helper_sha=$(deploy_manifest_sha_from_deb "$deb" xpf-userspace-dp || true)
+		helper_stamp=$(deploy_deb_helper_source_stamp "$deb" 2>/dev/null || true)
 		[[ -n "$xpfd_sha" ]] || {
 			warn "deploy manifest: cannot read staged xpfd from $deb"
 			return 1
@@ -837,8 +838,12 @@ deploy_write_manifest() {
 		mode="raw"
 		[[ -f "$root/xpfd" ]] && xpfd_sha=$(sha256sum "$root/xpfd" | awk '{print $1}')
 		[[ -f "$root/cli" ]] && cli_sha=$(sha256sum "$root/cli" | awk '{print $1}')
-		[[ -f "$root/xpf-userspace-dp" ]] &&
+		if [[ -f "$root/xpf-userspace-dp" ]]; then
 			helper_sha=$(sha256sum "$root/xpf-userspace-dp" | awk '{print $1}')
+			if [[ -x "$root/xpf-userspace-dp" ]]; then
+				helper_stamp=$("$root/xpf-userspace-dp" --version 2>/dev/null | sed -nE 's/.*source-stamp=([0-9a-f]{32})([[:space:]]|$).*/\1/p' | head -n 1 || true)
+			fi
+		fi
 	fi
 	if [[ ! "$xpfd_sha" =~ ^[0-9a-f]{64}$ ]]; then
 		warn "deploy manifest: no xpfd sha available (mode=$mode)"
@@ -868,6 +873,20 @@ deploy_write_manifest() {
 			return 1
 		fi
 	fi
+	# #19427: refuse to attest an unpinned checkout deb whose helper source
+	# stamp is missing or disagrees with this checkout's userspace-dp sources.
+	if [[ -n "$deb" && -z "${XPF_DEPLOY_DEB_VERSION:-}" && -z "${XPF_DEPLOY_DEB_PATH:-}" ]] &&
+		[[ -f "$root/userspace-dp/build_support/dp-source-stamp.sh" ]]; then
+		local expected_helper_stamp=""
+		if ! expected_helper_stamp=$(deploy_checkout_helper_source_stamp "$root"); then
+			warn "deploy manifest: failed to compute checkout userspace-dp source stamp for $root (#19427)"
+			return 1
+		fi
+		if [[ "$helper_stamp" != "$expected_helper_stamp" ]]; then
+			warn "deploy manifest: refusing deb $deb_name (version $deb_version): X-Xpf-Helper-Source-Stamp (${helper_stamp:-missing}) does not match checkout userspace-dp source stamp ($expected_helper_stamp) (#19427)"
+			return 1
+		fi
+	fi
 	version=$(git -C "$root" describe --tags --always --dirty 2>/dev/null || echo "dev")
 	build_time=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
 	command -v python3 >/dev/null 2>&1 || {
@@ -881,6 +900,7 @@ deploy_write_manifest() {
 		MANIFEST_TIME="$build_time" MANIFEST_MODE="$mode" \
 		MANIFEST_DEB="$deb_name" MANIFEST_DEB_VERSION="$deb_version" MANIFEST_XPFD="$xpfd_sha" \
 		MANIFEST_CLI="$cli_sha" MANIFEST_HELPER="$helper_sha" \
+		MANIFEST_HELPER_STAMP="$helper_stamp" \
 		MANIFEST_SCOPE="$scope" \
 		python3 - <<'PY'
 import json, os
@@ -894,6 +914,7 @@ entry = {
     "mode": os.environ["MANIFEST_MODE"],
     "deb": opt("MANIFEST_DEB"),
     "deb_version": opt("MANIFEST_DEB_VERSION"),
+    "helper_source_stamp": opt("MANIFEST_HELPER_STAMP"),
     "binaries": {
         "xpfd": os.environ["MANIFEST_XPFD"],
         "cli": opt("MANIFEST_CLI"),
@@ -2348,9 +2369,40 @@ deploy_stock_deb_version() {
 	printf '0.0.%s+g%s%s\n' "$count" "$sha" "$dirty"
 }
 
-# deploy_select_deb_for_checkout <dir> <stock_version> -> single canonical
-# checkout-identity deb selector shared by Makefile `prepare-deb` and
-# `deploy_select_deb` (#17305):
+# deploy_checkout_helper_source_stamp [project_root]: compute the 32-hex
+# userspace-dp source content stamp for [project_root] (default: repo root).
+# XPF_STOCK_HELPER_SOURCE_STAMP overrides for callers that already resolved it.
+# (#19427)
+deploy_checkout_helper_source_stamp() {
+	if [[ -n "${XPF_STOCK_HELPER_SOURCE_STAMP:-}" ]]; then
+		printf '%s\n' "$XPF_STOCK_HELPER_SOURCE_STAMP"
+		return 0
+	fi
+	local root="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+	[[ -f "$root/userspace-dp/build_support/dp-source-stamp.sh" ]] || return 1
+	sh "$root/userspace-dp/build_support/dp-source-stamp.sh" "$root/userspace-dp"
+}
+
+# deploy_deb_helper_source_stamp <deb>: echo the 32-hex
+# X-Xpf-Helper-Source-Stamp control field from <deb>, or nothing (rc 1) when
+# absent/unreadable/malformed. Returns 2 if host dpkg-deb cannot be resolved
+# (#19014, #19427).
+deploy_deb_helper_source_stamp() {
+	local deb="$1" dpkg_deb_bin stamp=""
+	[[ -f "$deb" ]] || return 1
+	dpkg_deb_bin=$(deploy_host_dpkg_deb) || {
+		printf 'deploy_deb_helper_source_stamp: cannot resolve the host dpkg-deb (it resolved to the #18038 testguard shim or is missing) for %s (#19014)\n' "$deb" >&2
+		return 2
+	}
+	stamp=$("$dpkg_deb_bin" -f "$deb" X-Xpf-Helper-Source-Stamp 2>/dev/null || true)
+	stamp="${stamp//[[:space:]]/}"
+	[[ "$stamp" =~ ^[0-9a-f]{32}$ ]] || return 1
+	printf '%s\n' "$stamp"
+}
+
+# deploy_select_deb_for_checkout <dir> <stock_version> [expected_helper_stamp]
+# -> single canonical checkout-identity deb selector shared by Makefile
+# `prepare-deb` and `deploy_select_deb` (#17305, #19427):
 #   1. `reuse-exact`: an exact stock-version deb (`xpf_<stock_version>_*.deb`,
 #      preferring `_amd64.deb`) wins. Echoes its path on stdout, logs rule to
 #      stderr, returns 0.
@@ -2361,10 +2413,12 @@ deploy_stock_deb_version() {
 #      stderr, returns 0.
 #   3. `rebuild`: otherwise (dir missing/empty, only stale stock-shaped debs
 #      from other commits — same count or higher/lower count — or only older
-#      non-stock debs). Logs rule to stderr, echoes nothing on stdout, returns 1.
-# Returns 2 on invalid arguments or unresolved host dpkg (#19014).
+#      non-stock debs, or candidates whose X-Xpf-Helper-Source-Stamp is missing
+#      or mismatches expected_helper_stamp when provided). Logs rule to stderr,
+#      echoes nothing on stdout, returns 1.
+# Returns 2 on invalid arguments or unresolved host dpkg/dpkg-deb (#19014).
 deploy_select_deb_for_checkout() {
-	local dir="${1:-}" stock="${2:-}"
+	local dir="${1:-}" stock="${2:-}" expected_helper_stamp="${3:-}"
 	if [[ -z "$dir" || -z "$stock" ]]; then
 		printf 'deploy_select_deb_for_checkout: dir and stock_version are required\n' >&2
 		return 2
@@ -2374,13 +2428,25 @@ deploy_select_deb_for_checkout() {
 		return 1
 	fi
 	local deb ver exact="" best_bump="" best_bump_ver=""
-	local stale_stock=0 older_non_stock=0 cmp_rc=0
+	local stale_stock=0 older_non_stock=0 stale_helper_stamp=0 cmp_rc=0
+	local cand_stamp="" stamp_rc=0
 
-	# Pass 1: exact stock-version match (no dpkg invocation required).
+	# Pass 1: exact stock-version match.
 	for deb in "$dir"/xpf_*.deb; do
 		[[ -f "$deb" ]] || continue
 		ver=$(deploy_deb_filename_version "$deb") || continue
 		if [[ "$ver" == "$stock" ]]; then
+			if [[ -n "$expected_helper_stamp" ]]; then
+				stamp_rc=0
+				cand_stamp=$(deploy_deb_helper_source_stamp "$deb") || stamp_rc=$?
+				if (( stamp_rc == 2 )); then
+					return 2
+				fi
+				if (( stamp_rc != 0 )) || [[ "$cand_stamp" != "$expected_helper_stamp" ]]; then
+					stale_helper_stamp=$((stale_helper_stamp + 1))
+					continue
+				fi
+			fi
 			if [[ -z "$exact" ]] ||
 				[[ "$deb" == *_amd64.deb && "$exact" != *_amd64.deb ]] ||
 				[[ "$exact" != *_amd64.deb && "$deb" -nt "$exact" ]]; then
@@ -2412,6 +2478,17 @@ deploy_select_deb_for_checkout() {
 			older_non_stock=$((older_non_stock + 1))
 			continue
 		fi
+		if [[ -n "$expected_helper_stamp" ]]; then
+			stamp_rc=0
+			cand_stamp=$(deploy_deb_helper_source_stamp "$deb") || stamp_rc=$?
+			if (( stamp_rc == 2 )); then
+				return 2
+			fi
+			if (( stamp_rc != 0 )) || [[ "$cand_stamp" != "$expected_helper_stamp" ]]; then
+				stale_helper_stamp=$((stale_helper_stamp + 1))
+				continue
+			fi
+		fi
 		if [[ -z "$best_bump" ]]; then
 			best_bump="$deb"
 			best_bump_ver="$ver"
@@ -2434,8 +2511,8 @@ deploy_select_deb_for_checkout() {
 		printf '%s\n' "$best_bump"
 		return 0
 	fi
-	printf 'deploy_select_deb_for_checkout: rule=rebuild stock=%s dir=%s (stale_stock=%d older_non_stock=%d)\n' \
-		"$stock" "$dir" "$stale_stock" "$older_non_stock" >&2
+	printf 'deploy_select_deb_for_checkout: rule=rebuild stock=%s dir=%s (stale_stock=%d older_non_stock=%d stale_helper_stamp=%d)\n' \
+		"$stock" "$dir" "$stale_stock" "$older_non_stock" "$stale_helper_stamp" >&2
 	return 1
 }
 
@@ -2479,7 +2556,11 @@ deploy_select_deb() {
 	if [[ -z "$stock" ]]; then
 		stock=$(deploy_stock_deb_version "${PROJECT_ROOT:-}") || return $?
 	fi
-	deploy_select_deb_for_checkout "$dir" "$stock"
+	local helper_stamp="" root="${PROJECT_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+	if [[ -n "${XPF_STOCK_HELPER_SOURCE_STAMP:-}" || -f "$root/userspace-dp/build_support/dp-source-stamp.sh" ]]; then
+		helper_stamp=$(deploy_checkout_helper_source_stamp "$root") || return $?
+	fi
+	deploy_select_deb_for_checkout "$dir" "$stock" "$helper_stamp"
 }
 
 # ── Lab cluster control-channel key (#18724) ─────────────────────────────

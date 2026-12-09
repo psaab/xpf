@@ -50,6 +50,9 @@ mkdir -p "$SCRATCH/fixture"
 	mkdir -p "$SCRATCH/fixture/userspace-dp/build_support"
 	cp userspace-dp/build_support/dp-toolchain.sh \
 		userspace-dp/build_support/dp-cargo.sh \
+		userspace-dp/build_support/dp-target-dir-id.sh \
+		userspace-dp/build_support/dp-source-stamp.sh \
+		userspace-dp/build_support/build-helper.sh \
 		"$SCRATCH/fixture/userspace-dp/build_support/"
 	cp docs/install-images.md "$SCRATCH/fixture/docs/"
 	cp Makefile "$SCRATCH/fixture/"
