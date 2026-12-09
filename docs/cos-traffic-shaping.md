@@ -1330,7 +1330,19 @@ Important current behavior:
   strict-priority surplus, and the interface default queue prefers the
   operator's queue-0 class among equally-low queues so a renamed queue-0
   class (e.g. an exact-capped `be`) keeps unclassified traffic under its cap
-  instead of being displaced by the synthetic queue.
+  instead of being displaced by the synthetic queue. When a `low`-priority
+  queue-0 class is already materialized on the interface, no ghost synthetic
+  `best-effort` queue is added at all (#19310); and whenever a synthetic
+  `best-effort` queue IS needed (empty scheduler-map or no `low`-priority
+  queue-0 class), its `queue_id` is chosen from the global class table
+  (`select_synthetic_best_effort_queue_id` — reusing `"best-effort"`'s own
+  unaliased global id if defined, else the lowest `u8` id unclaimed by any
+  global forwarding-class or interface queue, failing closed with
+  `CosNoLowPriorityDefaultQueue` if all 256 ids are claimed and no
+  `medium-low`/`low` queue exists). This preserves the global
+  `forwarding-class <-> queue_id` bijection so unmaterialized BA classes clamp
+  to `default_queue` (matching filter classification) and never inherit
+  `best-effort`'s DSCP rewrite via queue-id aliasing.
 - a scheduler-map entry naming a scheduler that is NOT defined (a
   dangling reference) is hard-rejected at strict commit
   (`validateClassOfServiceSchedulerMapRefsStrict`), so an operator can

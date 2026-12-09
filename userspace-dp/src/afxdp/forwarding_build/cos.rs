@@ -882,6 +882,51 @@ pub(super) fn build_cos_classifier_tables(
     })
 }
 
+/// #19310: pick a `queue_id` for a synthetic `best-effort` queue that never
+/// aliases another forwarding-class's global queue id.
+///
+/// Ingress BA classifiers compile every class to its GLOBAL `queue_id` from
+/// `tables.class_to_queue`. If a synthetic `best-effort` queue took a queue id
+/// globally owned by another class (for instance, an unmaterialized `ef` on
+/// queue 1 or `voice` on queue 0), `queue_id_bitmap` and `materialized_queues`
+/// would mark that global id as materialized — steering BA traffic of the
+/// unmaterialized class into the uncapped synthetic queue instead of clamping
+/// to `default_queue`, and matching `queue_id == final_class_queue_id` in
+/// `resolve_cos_priority_class_lp_rewrite` (re-marking that class with
+/// `best-effort`'s DSCP rewrite).
+///
+/// Selection order:
+/// 1. If `"best-effort"` is defined in `class_to_queue` and its global id is
+///    neither already in `queues` nor claimed by any other class, reuse that
+///    own global id (zero cross-class aliasing).
+/// 2. Otherwise choose the lowest `u8` id (`0..=255`) not claimed by any other
+///    class in `class_to_queue` and not already in `queues`.
+/// 3. Return `None` if all 256 ids are claimed so the caller enforces the
+///    fail-closed low-priority check.
+fn select_synthetic_best_effort_queue_id(
+    queues: &[CoSQueueConfig],
+    class_to_queue: &FastMap<String, u8>,
+) -> Option<u8> {
+    let mut claimed_by_other = [0_u64; 4];
+    for (name, &queue_id) in class_to_queue {
+        if name != "best-effort" {
+            claimed_by_other[usize::from(queue_id) >> 6] |= 1_u64 << (queue_id & 63);
+        }
+    }
+    for queue in queues {
+        claimed_by_other[usize::from(queue.queue_id) >> 6] |= 1_u64 << (queue.queue_id & 63);
+    }
+    let is_available = |queue_id: u8| -> bool {
+        claimed_by_other[usize::from(queue_id) >> 6] & (1_u64 << (queue_id & 63)) == 0
+    };
+    if let Some(&global_be_qid) = class_to_queue.get("best-effort")
+        && is_available(global_be_qid)
+    {
+        return Some(global_be_qid);
+    }
+    (0..=u8::MAX).find(|&queue_id| is_available(queue_id))
+}
+
 /// Per-interface CoS config builder. Returns `None` when the
 /// `useful_cos_state` gate (#1183 fix) admits the interface for no
 /// usable CoS state — semantically equivalent to the original
@@ -1075,7 +1120,24 @@ pub(super) fn build_cos_iface_config(
             queues.iter().map(|q| q.forwarding_class.as_str()).collect(),
         )
     } else {
-        (vec![0], vec!["best-effort"])
+        // #19310: an empty scheduler-map materializes only the synthetic
+        // `best-effort` queue. Match classifiers against its queue id only when
+        // `"best-effort"` itself is defined globally without colliding with
+        // another class; hardcoding queue 0 would falsely admit a classifier
+        // targeting another class that happens to own global queue 0.
+        let synth_qids = tables
+            .class_to_queue
+            .get("best-effort")
+            .copied()
+            .filter(|&qid| {
+                !tables
+                    .class_to_queue
+                    .iter()
+                    .any(|(name, &other)| name != "best-effort" && other == qid)
+            })
+            .into_iter()
+            .collect();
+        (synth_qids, vec!["best-effort"])
     };
 
     // A classifier arm contributes only if it maps at least one
@@ -1163,20 +1225,32 @@ pub(super) fn build_cos_iface_config(
     // would bypass an operator's exact cap on a renamed queue-0 class for
     // unclassified traffic. It keeps the shaping rate as its effective rate
     // for burst sizing / surplus weight, mirroring residual-only real queues.
+    // #19310: do not synthesize a ghost `best-effort` queue when the interface
+    // already materializes a `low`-priority class on queue 0 (the #14637
+    // renamed queue-0 default, e.g. exact-capped `be`): `default_queue` always
+    // selects that queue-0 class, so a synthetic `best-effort` beside it could
+    // never be the default and would only materialize an omitted `"best-effort"`
+    // class as an uncapped bypass. When a synthetic `best-effort` IS needed,
+    // pick its queue id through `select_synthetic_best_effort_queue_id` so it
+    // consults `tables.class_to_queue` and never aliases another class's global
+    // queue id.
     let has_real_queues = scheduler_map_resolved_to_queues;
-    if !queues
+    let lowest_priority_rank =
+        cos_priority_rank("low").expect("\"low\" is a known scheduler priority");
+    let has_best_effort_queue = queues
         .iter()
-        .any(|queue| queue.forwarding_class == "best-effort")
-    {
-        // Prefer queue 0, matching the empty-map fallback, but avoid aliasing a
-        // configured class that already occupies that id.
+        .any(|queue| queue.forwarding_class == "best-effort");
+    let has_queue_zero_low = queues
+        .iter()
+        .any(|queue| queue.queue_id == 0 && queue.priority == lowest_priority_rank);
+    if !has_best_effort_queue && !has_queue_zero_low {
         let unused_queue_id =
-            (0..=u8::MAX).find(|queue_id| !queues.iter().any(|q| q.queue_id == *queue_id));
+            select_synthetic_best_effort_queue_id(&queues, &tables.class_to_queue);
         if let Some(queue_id) = unused_queue_id {
             queues.push(CoSQueueConfig {
                 queue_id,
                 forwarding_class: "best-effort".to_string(),
-                priority: cos_priority_rank("low").expect("\"low\" is a known scheduler priority"),
+                priority: lowest_priority_rank,
                 transmit_rate_bytes: iface.cos_shaping_rate_bytes_per_sec,
                 guarantee_enabled: !has_real_queues,
                 exact: false,

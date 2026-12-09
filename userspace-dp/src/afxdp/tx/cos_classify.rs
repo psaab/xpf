@@ -2616,3 +2616,6 @@ mod cos_filter_fc_14663_tests;
 #[cfg(test)]
 #[path = "cos_flowless_output_filter_19309_tests.rs"]
 mod cos_flowless_output_filter_19309_tests;
+#[cfg(test)]
+#[path = "cos_synthetic_qid_19310_tests.rs"]
+mod cos_synthetic_qid_19310_tests;

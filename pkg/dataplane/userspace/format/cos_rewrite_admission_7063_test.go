@@ -152,7 +152,10 @@ func TestCoSSyntheticDefaultClassMatchesRust_7063(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read %s: %v (the synthetic-default lockstep guard cannot run)", path, err)
 	}
-	re := regexp.MustCompile(`\(vec!\[0\],\s*vec!\["([^"]+)"\]\)`)
+	// #19310 reshaped the empty-map tuple from `(vec![0], vec!["best-effort"])`
+	// to `(synth_qids, vec!["best-effort"])` so queue-id admission consults the
+	// global class table; the synthetic class name lockstep invariant is unchanged.
+	re := regexp.MustCompile(`\(synth_qids,\s*vec!\["([^"]+)"\]\)`)
 	m := re.FindSubmatch(src)
 	if m == nil {
 		t.Fatalf("the synthetic default queue literal was not found in %s. If it was "+
