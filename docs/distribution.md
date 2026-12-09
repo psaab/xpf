@@ -168,7 +168,15 @@ and pin.
   identity. An absent floor enrolls on the first verified commit/promotion;
   stage/arm alone does not advance it. Named `xpfd upgrade --rollback`
   remains available and never lowers the floor. `xpf.postrm purge` removes
-  both floors, so purge/reinstall is the clean-slate reset.
+  both floors, so purge/reinstall is the clean-slate reset. The binary floor
+  is also enforced on the installed-package boundary (#19395) via the APT
+  `DPkg::Pre-Install-Pkgs` hook (`/etc/apt/apt.conf.d/90xpf-binary-floor` ->
+  `/usr/local/lib/xpf/apt-binary-floor-check`) and the installed maintainer
+  scripts (`debian/xpf.prerm`, `debian/xpf.preinst`, and `debian/xpf.postrm`,
+  which skips pre-floor teardown and disarms unpacked below-floor staged
+  binaries before `new-postinst` can run if a raw `dpkg -i` replays a
+  pre-#19395 `.deb` whose Policy §6.6 `failed-upgrade` exits 0); operators may
+  override explicitly with `XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1`.
 - Images: `latest.json` (signed) names the current version per channel, and
   `xpf-deploy.py fetch` **consumes** it: with no `--version` it fetches
   `<channel>/latest.json`, minisign-verifies it against any configured image

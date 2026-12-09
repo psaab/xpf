@@ -191,6 +191,8 @@ test/incus/test-ha-crash.sh
 test/incus/test-ha-crash-selftest.sh
 test/xsk-repro/selftest-probe-filter_6898.sh
 test/xsk-repro/selftest-veth-netns_19574.sh
+debian/xpf.apt-binary-floor-check
+test/debian/binary-floor-downgrade-test.sh
 "
 
 sh_ran=0

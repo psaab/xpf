@@ -1659,7 +1659,32 @@ per-host Debian-version high-water floors: binary candidates are checked in
 the `Run` INIT phase before STOP; kernel candidates are checked in `Arm`
 before apt mutation. A floor advances only after a healthy binary commit or
 kernel promotion. Named rollback remains available without lowering the
-floor, and purge removes both floor files. The APT `Release`/`InRelease`
+floor, and purge removes both floor files.
+
+On the installed-package boundary (#19395), `/var/lib/xpf/binary-floor` is also
+enforced BEFORE incoming package code can publish or auto-cut a standalone node:
+- **APT pre-install hook** (`/etc/apt/apt.conf.d/90xpf-binary-floor` ->
+  `/usr/local/lib/xpf/apt-binary-floor-check`): checks incoming `xpf` `.deb`
+  versions before `apt` invokes `dpkg`, blocking `apt install --allow-downgrades`
+  of both pre-floor and post-floor packages before unpack without ever blocking
+  unrelated OS packages.
+- **Maintainer scripts** (`debian/xpf.prerm` `upgrade`/`failed-upgrade`,
+  `debian/xpf.preinst` `upgrade`/`install` over `rc` state, and
+  `debian/xpf.postrm` `upgrade`/`failed-upgrade`): enforce the same fail-closed
+  Debian-version comparison (rejecting symlinks, non-regular/unreadable/empty/
+  multi-token/corrupt floors and unorderable incoming versions once enrolled).
+  Downgrades to post-#19395 packages abort cleanly before unpack; for a raw
+  `dpkg -i` of a historical pre-#19395 `.deb` whose Policy §6.6 `failed-upgrade`
+  hooks exit 0, `old-postrm upgrade` skips all pre-floor teardown branches and
+  disarms the unpacked below-floor binaries under `/usr/local/share/xpf/staged/`
+  before exiting 1 so `new-postinst configure` cannot publish or cut the
+  standalone node over (preserving the live versioned runtime, `/usr/local/sbin`
+  symlinks, `10-xpf-version.conf`, and `staged-gen/`). Reinstall a package `>=`
+  the enrolled floor to recover dpkg state.
+- **Override:** set `XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1` for deliberate
+  operator repair/downgrade without purging.
+
+The APT `Release`/`InRelease`
 `Valid-Until` default is 30 days; see
 [distribution.md](distribution.md#freshness--anti-rollback) for details.
 

@@ -1,0 +1,118 @@
+#!/bin/sh
+# xpf (#19395): APT DPkg::Pre-Install-Pkgs (Version 1) anti-rollback guard.
+# Reads incoming .deb paths on stdin before apt invokes dpkg. Whenever an
+# incoming package is `xpf`, enforces /var/lib/xpf/binary-floor fail-closed
+# (unless XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1). Unrelated packages are never
+# blocked, even if the binary-floor file is corrupt.
+set -e
+
+BINARY_FLOOR=/var/lib/xpf/binary-floor
+
+is_valid_debian_version() {
+    _ver="$1"
+    [ -n "$_ver" ] || return 1
+    case "$_ver" in
+        *:*:*) return 1 ;;
+    esac
+    case "$_ver" in
+        *:*)
+            _epoch="${_ver%%:*}"
+            _rest="${_ver#*:}"
+            [ -n "$_epoch" ] || return 1
+            case "$_epoch" in
+                *[!0123456789]*) return 1 ;;
+            esac
+            ;;
+        *)
+            _rest="$_ver"
+            ;;
+    esac
+    case "$_rest" in
+        *-*)
+            _up="${_rest%-*}"
+            _rev="${_rest##*-}"
+            [ -n "$_rev" ] || return 1
+            [ "$(printf '%s!' "$_rev" | LC_ALL=C tr -d -- 'A-Za-z0-9.+~')" = "!" ] || return 1
+            ;;
+        *)
+            _up="$_rest"
+            ;;
+    esac
+    case "$_up" in
+        [0123456789]*) ;;
+        *) return 1 ;;
+    esac
+    [ "$(printf '%s!' "$_up" | LC_ALL=C tr -d -- 'A-Za-z0-9.+~-')" = "!" ] || return 1
+    return 0
+}
+
+check_binary_floor_upgrade() {
+    _incoming="$1"
+    if [ "${XPF_ALLOW_BINARY_FLOOR_DOWNGRADE:-}" = "1" ]; then
+        echo "xpf: WARNING binary anti-rollback floor check overridden (XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1)." >&2
+        return 0
+    fi
+    if [ ! -e "$BINARY_FLOOR" ] && [ ! -L "$BINARY_FLOOR" ]; then
+        return 0
+    fi
+    if [ -L "$BINARY_FLOOR" ] || [ ! -f "$BINARY_FLOOR" ]; then
+        echo "xpf: refusing upgrade (#19395): anti-rollback floor $BINARY_FLOOR is not a regular file; failing closed." >&2
+        echo "xpf: recover via named rollback ('xpfd upgrade --rollback'), purge/reinstall, or set XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1." >&2
+        return 1
+    fi
+    if [ ! -r "$BINARY_FLOOR" ] || ! cat "$BINARY_FLOOR" >/dev/null 2>&1; then
+        echo "xpf: refusing upgrade (#19395): cannot read anti-rollback floor $BINARY_FLOOR; failing closed." >&2
+        echo "xpf: recover via named rollback ('xpfd upgrade --rollback'), purge/reinstall, or set XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1." >&2
+        return 1
+    fi
+    _bad=$(LC_ALL=C tr '\000' '!' < "$BINARY_FLOOR" 2>/dev/null | LC_ALL=C tr -d -- 'A-Za-z0-9.+:~ \t\r\n-' || printf 'err')
+    if [ -n "$_bad" ]; then
+        echo "xpf: refusing upgrade (#19395): anti-rollback floor $BINARY_FLOOR contains invalid bytes; failing closed." >&2
+        echo "xpf: recover via named rollback ('xpfd upgrade --rollback'), purge/reinstall, or set XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1." >&2
+        return 1
+    fi
+    _tokens=$(awk '{for (i=1; i<=NF; i++) n++} END {print n+0}' "$BINARY_FLOOR" 2>/dev/null || echo 0)
+    if [ "$_tokens" != "1" ]; then
+        echo "xpf: refusing upgrade (#19395): anti-rollback floor $BINARY_FLOOR is empty or malformed; failing closed." >&2
+        echo "xpf: recover via named rollback ('xpfd upgrade --rollback'), purge/reinstall, or set XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1." >&2
+        return 1
+    fi
+    _floor=$(awk 'NF {print $1; exit}' "$BINARY_FLOOR" 2>/dev/null || true)
+    if ! is_valid_debian_version "$_floor"; then
+        echo "xpf: refusing upgrade (#19395): anti-rollback floor $BINARY_FLOOR holds unorderable version '$_floor'; failing closed." >&2
+        echo "xpf: recover via named rollback ('xpfd upgrade --rollback'), purge/reinstall, or set XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1." >&2
+        return 1
+    fi
+    if ! is_valid_debian_version "$_incoming"; then
+        echo "xpf: refusing upgrade (#19395): incoming package version '${_incoming:-<empty>}' is not a valid Debian version while anti-rollback floor $_floor ($BINARY_FLOOR) is enrolled; failing closed." >&2
+        echo "xpf: recover via named rollback ('xpfd upgrade --rollback'), purge/reinstall, or set XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1." >&2
+        return 1
+    fi
+    _cmp_rc=0
+    dpkg --compare-versions -- "$_incoming" lt "$_floor" 2>/dev/null || _cmp_rc=$?
+    if [ "$_cmp_rc" -eq 0 ]; then
+        echo "xpf: refusing downgrade (#19395): incoming package version $_incoming is BELOW enrolled anti-rollback floor $_floor ($BINARY_FLOOR)." >&2
+        echo "xpf: named rollback ('xpfd upgrade --rollback') remains available without lowering the floor; purge/reinstall resets the floor, or set XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1 to override." >&2
+        return 1
+    elif [ "$_cmp_rc" -ne 1 ]; then
+        echo "xpf: refusing upgrade (#19395): failed to compare incoming version $_incoming against anti-rollback floor $_floor ($BINARY_FLOOR); failing closed." >&2
+        return 1
+    fi
+    return 0
+}
+
+# Fast path: unenrolled host needs no dpkg-deb inspection.
+if [ ! -e "$BINARY_FLOOR" ] && [ ! -L "$BINARY_FLOOR" ]; then
+    exit 0
+fi
+
+while IFS= read -r _deb; do
+    [ -n "$_deb" ] || continue
+    [ -f "$_deb" ] || continue
+    _pkg=$(dpkg-deb -f "$_deb" Package 2>/dev/null || true)
+    [ "$_pkg" = "xpf" ] || continue
+    _ver=$(dpkg-deb -f "$_deb" Version 2>/dev/null || true)
+    check_binary_floor_upgrade "$_ver" || exit 1
+done
+
+exit 0

@@ -63,6 +63,7 @@ patched_prerm() {
       -e "s#^SYSTEMD_ETC_DIR=.*#SYSTEMD_ETC_DIR=\${DPKG_ROOT:-$ROOT}/etc/systemd/system#" \
       -e "s#^DSH_ENABLED_DIR=.*#DSH_ENABLED_DIR=\${DPKG_ROOT:-$ROOT}/var/lib/systemd/deb-systemd-helper-enabled#" \
       -e "s#^DSH_MASKED_DIR=.*#DSH_MASKED_DIR=\${DPKG_ROOT:-$ROOT}/var/lib/systemd/deb-systemd-helper-masked#" \
+      -e "s#^BINARY_FLOOR=.*#BINARY_FLOOR=\${DPKG_ROOT:-$ROOT}/var/lib/xpf/binary-floor#" \
       -e "s#^TRANSIT_CLOSED_REQUIRES_LINK=.*#TRANSIT_CLOSED_REQUIRES_LINK=\"\$SYSTEMD_ETC_DIR/systemd-networkd.service.requires/xpf-transit-closed.service\"#" \
       -e "s#^INPUT_CLOSED_REQUIRES_LINK=.*#INPUT_CLOSED_REQUIRES_LINK=\"\$SYSTEMD_ETC_DIR/systemd-networkd.service.requires/xpf-input-closed.service\"#" \
       -e "s#^INPUT_CLOSED_XPFD_REQUIRES_LINK=.*#INPUT_CLOSED_XPFD_REQUIRES_LINK=\"\$SYSTEMD_ETC_DIR/xpfd.service.requires/xpf-input-closed.service\"#" \

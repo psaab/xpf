@@ -60,7 +60,7 @@
 
 set -e
 
-STAGED=/usr/local/share/xpf/staged
+STAGED="${DPKG_ROOT:-}/usr/local/share/xpf/staged"
 SBIN=/usr/local/sbin
 VERSIONS=/var/lib/xpf/versions
 CURRENT="$VERSIONS/current"
@@ -69,7 +69,7 @@ CURRENT="$VERSIONS/current"
 # removes it. We must remove it on purge (else an orphan dir survives, a Policy
 # violation) and on a pre-B downgrade (the old postrm never learns about it).
 STAGED_GEN=/var/lib/xpf/staged-gen
-BINARY_FLOOR=/var/lib/xpf/binary-floor
+BINARY_FLOOR="${DPKG_ROOT:-}/var/lib/xpf/binary-floor"
 KERNEL_FLOOR=/var/lib/xpf/kernel-floor
 XPF_UPGRADE_STATUS=/var/lib/xpf/upgrade-deferred
 XPF_UPGRADE_STATUS_UNREADABLE=/var/lib/dpkg/info/xpf.upgrade-deferred-unreadable
@@ -505,6 +505,121 @@ purge_downgraded_fence_unit() {
     fi
 }
 
+# is_valid_debian_version VER reports (exit 0) whether VER conforms to the
+# Debian package version grammar (mirroring pkg/upgrade/debian_version.go:
+# splitDebianVersion).
+is_valid_debian_version() {
+    _ver="$1"
+    [ -n "$_ver" ] || return 1
+    case "$_ver" in
+        *:*:*) return 1 ;;
+    esac
+    case "$_ver" in
+        *:*)
+            _epoch="${_ver%%:*}"
+            _rest="${_ver#*:}"
+            [ -n "$_epoch" ] || return 1
+            case "$_epoch" in
+                *[!0123456789]*) return 1 ;;
+            esac
+            ;;
+        *)
+            _rest="$_ver"
+            ;;
+    esac
+    case "$_rest" in
+        *-*)
+            _up="${_rest%-*}"
+            _rev="${_rest##*-}"
+            [ -n "$_rev" ] || return 1
+            [ "$(printf '%s!' "$_rev" | LC_ALL=C tr -d -- 'A-Za-z0-9.+~')" = "!" ] || return 1
+            ;;
+        *)
+            _up="$_rest"
+            ;;
+    esac
+    case "$_up" in
+        [0123456789]*) ;;
+        *) return 1 ;;
+    esac
+    [ "$(printf '%s!' "$_up" | LC_ALL=C tr -d -- 'A-Za-z0-9.+~-')" = "!" ] || return 1
+    return 0
+}
+
+# #19395: enforce /var/lib/xpf/binary-floor (#10848) from the installed
+# package on downgrade/failed-upgrade. Mirrors debian/xpf.prerm and
+# pkg/upgrade/rollback_floor.go fail-closed semantics.
+# Override: XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1.
+check_binary_floor_upgrade() {
+    _incoming="$1"
+    if [ "${XPF_ALLOW_BINARY_FLOOR_DOWNGRADE:-}" = "1" ]; then
+        echo "xpf: WARNING binary anti-rollback floor check overridden (XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1)." >&2
+        return 0
+    fi
+    if [ ! -e "$BINARY_FLOOR" ] && [ ! -L "$BINARY_FLOOR" ]; then
+        return 0
+    fi
+    if [ -L "$BINARY_FLOOR" ] || [ ! -f "$BINARY_FLOOR" ]; then
+        echo "xpf: refusing upgrade (#19395): anti-rollback floor $BINARY_FLOOR is not a regular file; failing closed." >&2
+        echo "xpf: recover via named rollback ('xpfd upgrade --rollback'), purge/reinstall, or set XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1." >&2
+        return 1
+    fi
+    if [ ! -r "$BINARY_FLOOR" ] || ! cat "$BINARY_FLOOR" >/dev/null 2>&1; then
+        echo "xpf: refusing upgrade (#19395): cannot read anti-rollback floor $BINARY_FLOOR; failing closed." >&2
+        echo "xpf: recover via named rollback ('xpfd upgrade --rollback'), purge/reinstall, or set XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1." >&2
+        return 1
+    fi
+    _bad=$(LC_ALL=C tr '\000' '!' < "$BINARY_FLOOR" 2>/dev/null | LC_ALL=C tr -d -- 'A-Za-z0-9.+:~ \t\r\n-' || printf 'err')
+    if [ -n "$_bad" ]; then
+        echo "xpf: refusing upgrade (#19395): anti-rollback floor $BINARY_FLOOR contains invalid bytes; failing closed." >&2
+        echo "xpf: recover via named rollback ('xpfd upgrade --rollback'), purge/reinstall, or set XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1." >&2
+        return 1
+    fi
+    _tokens=$(awk '{for (i=1; i<=NF; i++) n++} END {print n+0}' "$BINARY_FLOOR" 2>/dev/null || echo 0)
+    if [ "$_tokens" != "1" ]; then
+        echo "xpf: refusing upgrade (#19395): anti-rollback floor $BINARY_FLOOR is empty or malformed; failing closed." >&2
+        echo "xpf: recover via named rollback ('xpfd upgrade --rollback'), purge/reinstall, or set XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1." >&2
+        return 1
+    fi
+    _floor=$(awk 'NF {print $1; exit}' "$BINARY_FLOOR" 2>/dev/null || true)
+    if ! is_valid_debian_version "$_floor"; then
+        echo "xpf: refusing upgrade (#19395): anti-rollback floor $BINARY_FLOOR holds unorderable version '$_floor'; failing closed." >&2
+        echo "xpf: recover via named rollback ('xpfd upgrade --rollback'), purge/reinstall, or set XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1." >&2
+        return 1
+    fi
+    if ! is_valid_debian_version "$_incoming"; then
+        echo "xpf: refusing upgrade (#19395): incoming package version '${_incoming:-<empty>}' is not a valid Debian version while anti-rollback floor $_floor ($BINARY_FLOOR) is enrolled; failing closed." >&2
+        echo "xpf: recover via named rollback ('xpfd upgrade --rollback'), purge/reinstall, or set XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1." >&2
+        return 1
+    fi
+    _cmp_rc=0
+    dpkg --compare-versions -- "$_incoming" lt "$_floor" 2>/dev/null || _cmp_rc=$?
+    if [ "$_cmp_rc" -eq 0 ]; then
+        echo "xpf: refusing downgrade (#19395): incoming package version $_incoming is BELOW enrolled anti-rollback floor $_floor ($BINARY_FLOOR)." >&2
+        echo "xpf: named rollback ('xpfd upgrade --rollback') remains available without lowering the floor; purge/reinstall resets the floor, or set XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1 to override." >&2
+        return 1
+    elif [ "$_cmp_rc" -ne 1 ]; then
+        echo "xpf: refusing upgrade (#19395): failed to compare incoming version $_incoming against anti-rollback floor $_floor ($BINARY_FLOOR); failing closed." >&2
+        return 1
+    fi
+    return 0
+}
+
+# #19395: remove just-unpacked below-floor binaries from $STAGED before exiting
+# non-zero on a refused downgrade. Pre-#19395 packages exit 0 on Policy §6.6
+# failed-upgrade and proceed into `new-postinst configure`, which executes
+# `$STAGED/xpfd publish-generation` / `$STAGED/xpfd upgrade`. Disarming $STAGED
+# guarantees a replayed pre-floor postinst cannot publish or cut the host over,
+# while leaving the live versioned runtime, sbin links, drop-in, and staged-gen
+# intact. For post-#19395 packages, `new-postrm failed-upgrade` exits 1 and dpkg
+# unwinds unpack, restoring the old package's backed-up staged files.
+disarm_below_floor_staged() {
+    echo "xpf: disarming below-floor staged binaries under $STAGED so a pre-floor postinst cannot cut over; reinstall a package >= the enrolled floor to recover dpkg state." >&2
+    for _b in $BINS; do
+        rm -f "$STAGED/$_b"
+    done
+}
+
 case "$1" in
     remove|purge)
         cleanup_transit_state
@@ -546,6 +661,15 @@ case "$1" in
         fi
         ;;
     upgrade)
+        # #19395: enforce /var/lib/xpf/binary-floor BEFORE any pre-floor
+        # teardown (hardened layout, staged-gen, boot fences). Disarm the
+        # just-unpacked below-floor staged binaries before exiting 1 so a
+        # replayed pre-#19395 package whose `new-postrm failed-upgrade` exits 0
+        # cannot publish or cut a standalone node over in `new-postinst`.
+        if ! check_binary_floor_upgrade "${2:-}"; then
+            disarm_below_floor_staged
+            exit 1
+        fi
         # $2 is the version being installed. On a DOWNGRADE to a package that
         # predates the #1964 hardened layout, tear our hardened artifacts
         # down so the downgraded package's direct-staged links take effect.
@@ -638,7 +762,12 @@ case "$1" in
             systemctl daemon-reload 2>/dev/null || true
         fi
         ;;
-    failed-upgrade|abort-install|abort-upgrade|disappear)
+    failed-upgrade)
+        # #19395 (Debian Policy §6.6): refuse swallowing an old-postrm
+        # binary-floor refusal ($3 is the incoming version).
+        check_binary_floor_upgrade "${3:-}" || exit 1
+        ;;
+    abort-install|abort-upgrade|disappear)
         ;;
     *)
         echo "postrm called with unknown argument \`$1'" >&2

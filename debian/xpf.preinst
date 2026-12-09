@@ -41,6 +41,7 @@ STAGED=/usr/local/share/xpf/staged
 SBIN=/usr/local/sbin
 VERSIONS=/var/lib/xpf/versions
 CURRENT="$VERSIONS/current"
+BINARY_FLOOR="${DPKG_ROOT:-}/var/lib/xpf/binary-floor"
 # Managed-binary set (#1982). The single source of truth is the Go manifest
 # pkg/upgrade/manifest; this literal is kept self-contained on purpose (no
 # build-time sed into the tracked checkout). The drift canary
@@ -277,8 +278,112 @@ implicit_discard_gate() {
     return 1
 }
 
+# is_valid_debian_version VER reports (exit 0) whether VER conforms to the
+# Debian package version grammar (mirroring pkg/upgrade/debian_version.go:
+# splitDebianVersion).
+is_valid_debian_version() {
+    _ver="$1"
+    [ -n "$_ver" ] || return 1
+    case "$_ver" in
+        *:*:*) return 1 ;;
+    esac
+    case "$_ver" in
+        *:*)
+            _epoch="${_ver%%:*}"
+            _rest="${_ver#*:}"
+            [ -n "$_epoch" ] || return 1
+            case "$_epoch" in
+                *[!0123456789]*) return 1 ;;
+            esac
+            ;;
+        *)
+            _rest="$_ver"
+            ;;
+    esac
+    case "$_rest" in
+        *-*)
+            _up="${_rest%-*}"
+            _rev="${_rest##*-}"
+            [ -n "$_rev" ] || return 1
+            [ "$(printf '%s!' "$_rev" | LC_ALL=C tr -d -- 'A-Za-z0-9.+~')" = "!" ] || return 1
+            ;;
+        *)
+            _up="$_rest"
+            ;;
+    esac
+    case "$_up" in
+        [0123456789]*) ;;
+        *) return 1 ;;
+    esac
+    [ "$(printf '%s!' "$_up" | LC_ALL=C tr -d -- 'A-Za-z0-9.+~-')" = "!" ] || return 1
+    return 0
+}
+
+# #19395: enforce /var/lib/xpf/binary-floor (#10848) before unpack on upgrades
+# and reinstalls from config-files (rc) state.
+# Override: XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1.
+check_binary_floor_upgrade() {
+    _incoming="$1"
+    if [ "${XPF_ALLOW_BINARY_FLOOR_DOWNGRADE:-}" = "1" ]; then
+        echo "xpf: WARNING binary anti-rollback floor check overridden (XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1)." >&2
+        return 0
+    fi
+    if [ ! -e "$BINARY_FLOOR" ] && [ ! -L "$BINARY_FLOOR" ]; then
+        return 0
+    fi
+    if [ -L "$BINARY_FLOOR" ] || [ ! -f "$BINARY_FLOOR" ]; then
+        echo "xpf: refusing upgrade (#19395): anti-rollback floor $BINARY_FLOOR is not a regular file; failing closed." >&2
+        echo "xpf: recover via named rollback ('xpfd upgrade --rollback'), purge/reinstall, or set XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1." >&2
+        return 1
+    fi
+    if [ ! -r "$BINARY_FLOOR" ] || ! cat "$BINARY_FLOOR" >/dev/null 2>&1; then
+        echo "xpf: refusing upgrade (#19395): cannot read anti-rollback floor $BINARY_FLOOR; failing closed." >&2
+        echo "xpf: recover via named rollback ('xpfd upgrade --rollback'), purge/reinstall, or set XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1." >&2
+        return 1
+    fi
+    _bad=$(LC_ALL=C tr '\000' '!' < "$BINARY_FLOOR" 2>/dev/null | LC_ALL=C tr -d -- 'A-Za-z0-9.+:~ \t\r\n-' || printf 'err')
+    if [ -n "$_bad" ]; then
+        echo "xpf: refusing upgrade (#19395): anti-rollback floor $BINARY_FLOOR contains invalid bytes; failing closed." >&2
+        echo "xpf: recover via named rollback ('xpfd upgrade --rollback'), purge/reinstall, or set XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1." >&2
+        return 1
+    fi
+    _tokens=$(awk '{for (i=1; i<=NF; i++) n++} END {print n+0}' "$BINARY_FLOOR" 2>/dev/null || echo 0)
+    if [ "$_tokens" != "1" ]; then
+        echo "xpf: refusing upgrade (#19395): anti-rollback floor $BINARY_FLOOR is empty or malformed; failing closed." >&2
+        echo "xpf: recover via named rollback ('xpfd upgrade --rollback'), purge/reinstall, or set XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1." >&2
+        return 1
+    fi
+    _floor=$(awk 'NF {print $1; exit}' "$BINARY_FLOOR" 2>/dev/null || true)
+    if ! is_valid_debian_version "$_floor"; then
+        echo "xpf: refusing upgrade (#19395): anti-rollback floor $BINARY_FLOOR holds unorderable version '$_floor'; failing closed." >&2
+        echo "xpf: recover via named rollback ('xpfd upgrade --rollback'), purge/reinstall, or set XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1." >&2
+        return 1
+    fi
+    if ! is_valid_debian_version "$_incoming"; then
+        echo "xpf: refusing upgrade (#19395): incoming package version '${_incoming:-<empty>}' is not a valid Debian version while anti-rollback floor $_floor ($BINARY_FLOOR) is enrolled; failing closed." >&2
+        echo "xpf: recover via named rollback ('xpfd upgrade --rollback'), purge/reinstall, or set XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1." >&2
+        return 1
+    fi
+    _cmp_rc=0
+    dpkg --compare-versions -- "$_incoming" lt "$_floor" 2>/dev/null || _cmp_rc=$?
+    if [ "$_cmp_rc" -eq 0 ]; then
+        echo "xpf: refusing downgrade (#19395): incoming package version $_incoming is BELOW enrolled anti-rollback floor $_floor ($BINARY_FLOOR)." >&2
+        echo "xpf: named rollback ('xpfd upgrade --rollback') remains available without lowering the floor; purge/reinstall resets the floor, or set XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1 to override." >&2
+        return 1
+    elif [ "$_cmp_rc" -ne 1 ]; then
+        echo "xpf: refusing upgrade (#19395): failed to compare incoming version $_incoming against anti-rollback floor $_floor ($BINARY_FLOOR); failing closed." >&2
+        return 1
+    fi
+    return 0
+}
+
 case "$1" in
     upgrade)
+        # #19395: enforce /var/lib/xpf/binary-floor before unpack whenever dpkg
+        # supplies the incoming version ($3, standard since dpkg 1.18.5).
+        if [ "$#" -ge 3 ]; then
+            check_binary_floor_upgrade "$3" || exit 1
+        fi
         # /run is tmpfs and may lack our subdir on a fresh boot.
         # #16050: 0750/0600, asserted with chmod — mkdir/flock creation mode
         # is umask-dependent, and a readable lock in a traversable dir lets
@@ -345,7 +450,17 @@ case "$1" in
                  "daemon. Continuing the upgrade." >&2
         fi
         ;;
-    install|abort-upgrade)
+    install)
+        # #19395: reinstalling over config-files (rc) state does not invoke
+        # old-prerm while /var/lib/xpf/binary-floor stays enrolled (only purge
+        # removes it). Fresh installs pass only $1="install" ($# = 1); rc-state
+        # reinstalls pass $2=<old-version> (and $3=<new-version> since dpkg
+        # 1.18.5). Fail closed on 2-arg rc-state reinstalls when enrolled.
+        if [ "$#" -ge 2 ]; then
+            check_binary_floor_upgrade "${3:-}" || exit 1
+        fi
+        ;;
+    abort-upgrade)
         ;;
     *)
         echo "preinst called with unknown argument \`$1'" >&2

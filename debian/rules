@@ -150,6 +150,17 @@ override_dh_auto_install:
 	install -d debian/xpf/etc/needrestart/conf.d
 	install -m 0644 debian/xpf.needrestart \
 	                debian/xpf/etc/needrestart/conf.d/xpf.conf
+	@# #19395: APT DPkg::Pre-Install-Pkgs binary anti-rollback floor hook.
+	@# Blocks `apt install --allow-downgrades` of a replayed pre-floor .deb
+	@# before dpkg even runs (closing Debian Policy §6.6 failed-upgrade
+	@# bypass on apt paths); the helper-presence guard keeps apt working
+	@# when xpf is in rc state.
+	install -d debian/xpf/etc/apt/apt.conf.d
+	install -m 0644 debian/xpf.apt-binary-floor \
+	                debian/xpf/etc/apt/apt.conf.d/90xpf-binary-floor
+	install -d debian/xpf/usr/local/lib/xpf
+	install -m 0755 debian/xpf.apt-binary-floor-check \
+	                debian/xpf/usr/local/lib/xpf/apt-binary-floor-check
 	@# #16804: stage the networkd foreign-rule drop-in so every xpf
 	@# install (baked image or foreign host) keeps xpf's ip-rule bands
 	@# across `networkctl reconfigure` and networkd restarts. /usr/lib is

@@ -1,0 +1,5 @@
+// xpf (#19395): enforce /var/lib/xpf/binary-floor before apt invokes dpkg.
+// Stops `apt install --allow-downgrades` of a replayed pre-floor xpf .deb
+// before dpkg unpacks or executes pre-floor Policy §6.6 failed-upgrade hooks.
+// Guarded on executable presence so apt stays clean when xpf is in rc state.
+DPkg::Pre-Install-Pkgs { "if [ -x /usr/local/lib/xpf/apt-binary-floor-check ]; then /usr/local/lib/xpf/apt-binary-floor-check; fi"; };
