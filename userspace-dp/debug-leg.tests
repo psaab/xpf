@@ -107,6 +107,8 @@ xpf-userspace-dp	afxdp::coordinator::reconcile::snapshot::manager_keys_reconcile
 xpf-userspace-dp	afxdp::coordinator::reconcile::snapshot::manager_keys_reconcile_19233_tests::full_reconcile_manager_keys_ipv4_and_ipv6_withdraw_parity_19233
 xpf-userspace-dp	afxdp::coordinator::reconcile::snapshot::manager_keys_reconcile_19233_tests::full_reconcile_manager_keys_permanent_vs_dynamic_and_non_manager_19233
 xpf-userspace-dp	afxdp::coordinator::reconcile::snapshot::manager_keys_reconcile_19233_tests::full_reconcile_populates_manager_keys_so_first_replace_withdraws_neighbor_19233
+xpf-userspace-dp	afxdp::coordinator::reconcile::teardown::tests::stop_inner_joins_retired_slowpath_even_with_held_arc_19323
+xpf-userspace-dp	afxdp::coordinator::reconcile::teardown::tests::tear_down_no_rebind_joins_slowpath_even_with_held_arc_19323
 xpf-userspace-dp	afxdp::coordinator::refresh_bindings::refresh_bindings_9956_tests::fabric_trust_boundary_counters_round_trip_to_status_11061
 xpf-userspace-dp	afxdp::coordinator::refresh_bindings::refresh_bindings_9956_tests::hugepage_backing_round_trips_live_to_status_to_zero_10729
 xpf-userspace-dp	afxdp::coordinator::refresh_bindings::refresh_bindings_9956_tests::kernel_rx_ring_full_round_trip_to_status_15285

@@ -201,6 +201,7 @@ fn serve_submit_conn_with_running(
         }
         match message_type {
             MSG_ANNOUNCE => {
+                drop(target_reinjector);
                 let announcement = match decode_announce(&payload) {
                     Ok(announcement) => announcement,
                     Err(_) => break,
@@ -253,12 +254,17 @@ fn serve_submit_conn_with_running(
                         Err(_) => break,
                     }
                 };
+                // #19323: release the temporary `Arc<SlowPathReinjector>` before
+                // socket encoding/write I/O so teardown never waits on client
+                // backpressure.
+                drop(target_reinjector);
                 let response = encode_message(MSG_ADMIT, &encode_admit(&decisions));
                 if stream.write_all(&response).is_err() {
                     break;
                 }
             }
             MSG_CANCEL => {
+                drop(target_reinjector);
                 let scope = match decode_cancel(&payload) {
                     Ok(scope) => scope,
                     Err(_) => break,
@@ -323,9 +329,8 @@ pub(crate) fn serve_complete_conn_with_target(
                 break;
             }
         }
-        let target_reinjector = target.and_then(|slot| slot.load_full());
-        let core = target_reinjector
-            .as_ref()
+        let core = target
+            .and_then(|slot| slot.load_full())
             .map(|reinjector| reinjector.reinject_core())
             .unwrap_or_else(|| fallback_core.clone());
         let completions = core.peek_ready(crate::slowpath_reinject_9506::SUBMIT_MAX_FRAMES);

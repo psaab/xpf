@@ -1503,6 +1503,14 @@ impl Coordinator {
     }
 
     pub(crate) fn stop_inner(&mut self, clear_synced_state: bool) {
+        self.stop_inner_with_slow_path(clear_synced_state, false);
+    }
+
+    pub(crate) fn stop_inner_with_slow_path(
+        &mut self,
+        clear_synced_state: bool,
+        preserve_slow_path: bool,
+    ) {
         // #18641 (B1): stop and join the deferred RG-activation prewarm
         // executor BEFORE tearing down workers or clearing synced state so a
         // retired activation job cannot push `PrewarmKeys` after stop.
@@ -1685,22 +1693,40 @@ impl Coordinator {
         self.cos.exact_backlogs.store(Arc::new(BTreeMap::new()));
         self.cos.queue_leases.store(Arc::new(BTreeMap::new()));
         self.cos.queue_vtime_floors.store(Arc::new(BTreeMap::new()));
-        self.last_slow_path_status = self
-            .slow_path
-            .as_ref()
-            .map(|slow| slow.status())
-            .unwrap_or_default();
-        self.last_slow_path_delegated_status = self
-            .slow_path
-            .as_ref()
-            .map(|slow| slow.delegated_status())
-            .unwrap_or_default();
-        self.last_s5_reinject_status = self
-            .slow_path
-            .as_ref()
-            .and_then(|slow| slow.reinject_status());
-        self.slow_path = None;
+        let retired_slow_path = self.slow_path.take();
         self.publish_reinject_target();
+        if !preserve_slow_path {
+            if let Some(slow) = retired_slow_path {
+                // #19323: synchronously stop and join all 4 slow-path worker
+                // threads before returning, even if a concurrent 9506 socket
+                // thread momentarily holds a cloned `Arc<SlowPathReinjector>`
+                // from `reinject_target.load_full()`. Otherwise the next
+                // reconcile could open `xpf-usp1` while the previous generation
+                // still holds queue fds or its TC classifier.
+                slow.shutdown();
+                // Snapshot status AFTER shutdown so `Coordinator::slow_path_status()`
+                // reports truthful `active: false` and post-abandonment counters.
+                self.last_slow_path_status = slow.status();
+                self.last_slow_path_delegated_status = slow.delegated_status();
+                self.last_s5_reinject_status = slow.reinject_status();
+            } else {
+                self.last_slow_path_status = SlowPathStatus::default();
+                self.last_slow_path_delegated_status = SlowPathStatus::default();
+                self.last_s5_reinject_status = None;
+            }
+        } else {
+            self.last_slow_path_status = retired_slow_path
+                .as_ref()
+                .map(|slow| slow.status())
+                .unwrap_or_default();
+            self.last_slow_path_delegated_status = retired_slow_path
+                .as_ref()
+                .map(|slow| slow.delegated_status())
+                .unwrap_or_default();
+            self.last_s5_reinject_status = retired_slow_path
+                .as_ref()
+                .and_then(|slow| slow.reinject_status());
+        }
         // #7209: ONE store of the whole set; the previous set's fds close when
         // the last holder releases (see `BpfMaps`). With no readers this is
         // identical to the seven field assignments it replaces.

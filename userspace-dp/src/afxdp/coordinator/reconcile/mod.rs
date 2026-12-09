@@ -353,6 +353,12 @@ impl Coordinator {
         let will_rebind = snapshot.is_some();
         let preserved = teardown::tear_down(self, will_rebind);
         let Some(snapshot) = snapshot else {
+            // #19323: defensive backstop — `tear_down(self, false)` already
+            // retires and joins `slow_path`, and if any preserved handle were
+            // ever returned here it must be shut down synchronously.
+            if let Some(slow) = preserved.slow_path {
+                slow.shutdown();
+            }
             self.policy_counters.reconcile_rules(&[]);
             // #2218: no snapshot -> no active NAT rules -> drop all counters.
             self.nat_counters.reconcile_ids(&[]);
@@ -403,6 +409,10 @@ impl Coordinator {
             // #3789: still surface a reject rather than a false ok if it
             // ever fires (teardown already ran here, so this is a
             // fail-closed backstop, not a prior-state restore).
+            if let Some(slow) = self.slow_path.take() {
+                self.publish_reinject_target();
+                slow.shutdown();
+            }
             return Err(ReconcileError::MapSetup(self.last_reconcile_stage.clone()));
         };
         let bringup_result = bringup::bring_up_workers(

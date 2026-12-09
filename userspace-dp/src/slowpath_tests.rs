@@ -1982,3 +1982,582 @@ fn reconcile_mtu_syncs_adjudicated_and_delegated_with_single_usp1_ioctl_19238() 
         EnqueueOutcome::Accepted
     ));
 }
+
+/// #19323 fail-on-revert (kernel/netns): dropping a backlogged
+/// `SlowPathReinjector` G1 must synchronously join all worker threads and close
+/// `xpf-usp1` before `drop(G1)` returns, so an immediate G2 recreation gets a
+/// fresh `xpf-usp1` with an intact TC ingress queue-mark classifier; and
+/// dropping one `QueueMarkClassifier` must detach only its own `(handle,
+/// priority)` without flushing a sibling filter via `bpf_tc_hook_destroy`.
+#[test]
+fn netns_usp1_drop_recreate_preserves_queue_mark_and_classifier_19323() {
+    if !tun_creation_usable() {
+        eprintln!("SKIP: requires CAP_NET_ADMIN / TUN creation");
+        return;
+    }
+    let handle = std::thread::Builder::new()
+        .name("test-19323-netns".to_string())
+        .spawn(|| {
+            let rc = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+            assert_eq!(
+                rc,
+                0,
+                "unshare(CLONE_NEWNET) failed: {}",
+                io::Error::last_os_error()
+            );
+
+            // Part 1: QueueMarkClassifier::drop must NEVER flush a sibling
+            // ingress filter on the same ifindex (no wildcard
+            // bpf_tc_hook_destroy on BPF_TC_INGRESS).
+            let (probe_tun, probe_name) =
+                open_tun("xpf-tc19323").expect("open probe TUN in netns");
+            let c1 = install_queue_mark_classifier(&probe_name).expect("install classifier 1");
+            let c2 = install_queue_mark_classifier(&probe_name).expect("install classifier 2");
+            let c2_ifindex = c2.ifindex;
+            let c2_handle = c2.handle;
+            let c2_priority = c2.priority;
+            drop(c1);
+            let hook = libbpf_sys::bpf_tc_hook {
+                sz: std::mem::size_of::<libbpf_sys::bpf_tc_hook>() as u64,
+                ifindex: c2_ifindex,
+                attach_point: libbpf_sys::BPF_TC_INGRESS,
+                ..Default::default()
+            };
+            let mut query_opts = libbpf_sys::bpf_tc_opts {
+                sz: std::mem::size_of::<libbpf_sys::bpf_tc_opts>() as u64,
+                handle: c2_handle,
+                priority: c2_priority,
+                ..Default::default()
+            };
+            let query_rc = unsafe { libbpf_sys::bpf_tc_query(&hook, &mut query_opts) };
+            assert_eq!(
+                query_rc,
+                0,
+                "dropping C1 must NOT flush C2's TC ingress filter (#19323): {}",
+                io::Error::from_raw_os_error(-query_rc)
+            );
+            drop(c2);
+            drop(probe_tun);
+
+            // Part 2: drop a backlogged G1 SlowPathReinjector and verify
+            // xpf-usp1 is already gone before drop(G1) returns, then
+            // immediately create G2 and verify its xpf-usp1 TC classifier
+            // survives intact.
+            let g1 = SlowPathReinjector::new("xpf-usp0", 1500)
+                .expect("create G1 SlowPathReinjector in netns");
+            // Defense-in-depth (#19323): while G1 owns `xpf-usp1`, opening q0
+            // with `IFF_TUN_EXCL` MUST fail closed with EBUSY instead of
+            // silently attaching at queue index 2.
+            let excl_err = open_tun_with_flags(
+                crate::afxdp::DELEGATED_SLOW_PATH_TUN,
+                true,
+                true,
+            )
+            .expect_err("IFF_TUN_EXCL q0 open must fail while G1 holds xpf-usp1 (#19323)");
+            assert!(
+                excl_err.contains("Device or resource busy")
+                    || excl_err.contains("EBUSY")
+                    || excl_err.contains("File exists")
+                    || excl_err.contains("EEXIST"),
+                "expected EBUSY from IFF_TUN_EXCL on live xpf-usp1, got: {excl_err}"
+            );
+            // Minimal valid IPv4 header (20 bytes) to backlog delegated q1.
+            let mut pkt = vec![0u8; 64];
+            pkt[0] = 0x45;
+            pkt[2] = 0;
+            pkt[3] = 64;
+            pkt[8] = 64;
+            pkt[9] = 17;
+            for _ in 0..4096 {
+                let _ = g1.enqueue_delegated(pkt.clone());
+            }
+            drop(g1);
+
+            let usp1_cstr = CString::new(crate::afxdp::DELEGATED_SLOW_PATH_TUN).unwrap();
+            let ifindex_after_drop = unsafe { libc::if_nametoindex(usp1_cstr.as_ptr()) };
+            assert_eq!(
+                ifindex_after_drop, 0,
+                "xpf-usp1 must already be destroyed when drop(G1) returns — unjoined worker still pins xpf-usp1 (#19323)"
+            );
+
+            let g2 = SlowPathReinjector::new("xpf-usp0", 1500)
+                .expect("create G2 SlowPathReinjector immediately after drop(G1)");
+            std::thread::sleep(Duration::from_millis(50));
+            let g2_ifindex = unsafe { libc::if_nametoindex(usp1_cstr.as_ptr()) };
+            assert_ne!(g2_ifindex, 0, "G2 xpf-usp1 must be live");
+            let g2_hook = libbpf_sys::bpf_tc_hook {
+                sz: std::mem::size_of::<libbpf_sys::bpf_tc_hook>() as u64,
+                ifindex: g2_ifindex as i32,
+                attach_point: libbpf_sys::BPF_TC_INGRESS,
+                ..Default::default()
+            };
+            let mut g2_query = libbpf_sys::bpf_tc_opts {
+                sz: std::mem::size_of::<libbpf_sys::bpf_tc_opts>() as u64,
+                // On a freshly created `xpf-usp1` (guaranteed by G1 join +
+                // IFF_TUN_EXCL), the first attached clsact ingress filter gets
+                // handle 1; libbpf `bpf_tc_query` requires non-zero handle and
+                // priority.
+                handle: 1,
+                priority: ADJUDICATED_TC_PRIORITY,
+                ..Default::default()
+            };
+            let g2_rc = unsafe { libbpf_sys::bpf_tc_query(&g2_hook, &mut g2_query) };
+            assert_eq!(
+                g2_rc,
+                0,
+                "G2 xpf-usp1 TC ingress queue-mark classifier must remain intact (#19323): {}",
+                io::Error::from_raw_os_error(-g2_rc)
+            );
+            drop(g2);
+            let ifindex_after_g2 = unsafe { libc::if_nametoindex(usp1_cstr.as_ptr()) };
+            assert_eq!(
+                ifindex_after_g2, 0,
+                "xpf-usp1 must already be destroyed when drop(G2) returns (#19323)"
+            );
+
+            // Part 3: genuinely pin production `SlowPathReinjector::new(...)`
+            // against a pre-existing stale `xpf-usp1` — production q0 open MUST
+            // fail closed with EBUSY/EEXIST via `IFF_TUN_EXCL`, AND the
+            // handshake-failure path MUST synchronously stop and join sibling
+            // workers (`xpf-slowpath`, `xpf-slowpath-reply`) so neither
+            // `xpf-usp0` nor `xpf-usp2` leaks behind the error (#19323).
+            let (stale_usp1, _stale_name) = open_tun_with_flags(
+                crate::afxdp::DELEGATED_SLOW_PATH_TUN,
+                true,
+                true,
+            )
+            .expect("open stale xpf-usp1 in netns");
+            let err = match SlowPathReinjector::new("xpf-usp0", 1500) {
+                Ok(_) => panic!(
+                    "SlowPathReinjector::new must fail closed via IFF_TUN_EXCL when stale xpf-usp1 exists (#19323)"
+                ),
+                Err(err) => err,
+            };
+            assert!(
+                err.contains("Device or resource busy")
+                    || err.contains("EBUSY")
+                    || err.contains("File exists")
+                    || err.contains("EEXIST"),
+                "expected EBUSY/EEXIST from production xpf-usp1 IFF_TUN_EXCL open, got: {err}"
+            );
+            let usp0_cstr = CString::new("xpf-usp0").unwrap();
+            let usp2_cstr = CString::new(crate::afxdp::HOST_REPLY_SLOW_PATH_TUN).unwrap();
+            assert_eq!(
+                unsafe { libc::if_nametoindex(usp0_cstr.as_ptr()) },
+                0,
+                "failed SlowPathReinjector::new must stop and join xpf-slowpath (xpf-usp0) before returning Err (#19323)"
+            );
+            assert_eq!(
+                unsafe { libc::if_nametoindex(usp2_cstr.as_ptr()) },
+                0,
+                "failed SlowPathReinjector::new must stop and join xpf-slowpath-reply (xpf-usp2) before returning Err (#19323)"
+            );
+            drop(stale_usp1);
+            assert_eq!(
+                unsafe { libc::if_nametoindex(usp1_cstr.as_ptr()) },
+                0,
+                "dropping stale xpf-usp1 must remove the device"
+            );
+            let g3 = SlowPathReinjector::new("xpf-usp0", 1500)
+                .expect("SlowPathReinjector::new must succeed once stale xpf-usp1 is closed");
+            drop(g3);
+            assert_eq!(
+                unsafe { libc::if_nametoindex(usp1_cstr.as_ptr()) },
+                0,
+                "xpf-usp1 must be destroyed when drop(G3) returns (#19323)"
+            );
+        })
+        .expect("spawn netns test thread");
+    handle.join().expect("netns test thread panicked");
+}
+
+/// #19323 fail-on-revert: `xpf-usp1` queue 0 (adjudicated) MUST open with
+/// `IFF_TUN_EXCL` (0x8000) so any stale/orphan `xpf-usp1` fails closed with
+/// `EBUSY`; queue 1 (delegated) attaches to the freshly created multi-queue
+/// device without `IFF_TUN_EXCL`; single-queue devices (`xpf-usp0`, `xpf-usp2`,
+/// persistent `wgN`) set neither `IFF_MULTI_QUEUE` nor `IFF_TUN_EXCL`.
+#[test]
+fn usp1_open_flags_require_exclusive_q0_and_shared_q1_19323() {
+    let q0 = tun_set_iff_flags(true, true) as u16;
+    assert_eq!(
+        q0,
+        (IFF_TUN as u16) | (IFF_NO_PI as u16) | (IFF_MULTI_QUEUE as u16) | 0x8000,
+        "adjudicated q0 must include IFF_MULTI_QUEUE and IFF_TUN_EXCL (#19323)"
+    );
+    let q1 = tun_set_iff_flags(true, false) as u16;
+    assert_eq!(
+        q1,
+        (IFF_TUN as u16) | (IFF_NO_PI as u16) | (IFF_MULTI_QUEUE as u16),
+        "delegated q1 must attach with IFF_MULTI_QUEUE and without IFF_TUN_EXCL (#19323)"
+    );
+    assert_eq!(q1 & 0x8000, 0, "q1 must not carry IFF_TUN_EXCL");
+
+    let single = tun_set_iff_flags(false, false) as u16;
+    assert_eq!(
+        single,
+        (IFF_TUN as u16) | (IFF_NO_PI as u16),
+        "single-queue open must set only IFF_TUN | IFF_NO_PI"
+    );
+}
+
+/// #19323 fail-on-revert: `QueueMarkClassifier` teardown MUST invoke per-handle
+/// detach (`ifindex`, `BPF_TC_INGRESS`, `handle`, `priority`) and NEVER flush
+/// all ingress filters via `bpf_tc_hook_destroy`.
+#[test]
+fn queue_mark_classifier_drop_detaches_only_own_handle_19323() {
+    let classifier = QueueMarkClassifier {
+        ifindex: 77,
+        handle: 0x1234,
+        priority: ADJUDICATED_TC_PRIORITY,
+    };
+    let mut observed = Vec::new();
+    classifier.detach_with(|hook, opts| {
+        observed.push((hook.ifindex, hook.attach_point, opts.handle, opts.priority));
+        0
+    });
+    assert_eq!(
+        observed,
+        vec![(77, libbpf_sys::BPF_TC_INGRESS, 0x1234, ADJUDICATED_TC_PRIORITY)],
+        "classifier teardown must detach only its exact (handle, priority) filter (#19323)"
+    );
+    // Avoid calling real libbpf_sys::bpf_tc_detach on synthetic ifindex 77 during drop.
+    std::mem::forget(classifier);
+}
+
+/// #19323 fail-on-revert: `SlowPathReinjector::drop` MUST signal `stop`,
+/// abandon a deep delegated backlog in milliseconds (NOT draining all queued
+/// packets), terminally refuse any queued armed `#9506` leases on the
+/// adjudicated channel, and synchronously join ALL 4 worker threads (including
+/// `xpf-slowpath-delegated` spawned by `xpf-slowpath-adjudicated`) BEFORE
+/// `drop()` returns.
+#[test]
+fn drop_joins_all_workers_and_abandons_backlog_19323() {
+    use crate::slowpath_reinject_9506::ReinjectOutcome;
+    use std::io::Read;
+    use std::sync::atomic::AtomicUsize;
+
+    let live_workers = Arc::new(AtomicUsize::new(0));
+    let core = ReinjectCore::new_shared();
+    let (reinjector, _trusted_r, mut adjudicated_r, mut delegated_r, _reply_r) =
+        SlowPathReinjector::new_with_pipe_workers_for_test(1500, core.clone(), live_workers.clone());
+    assert_eq!(
+        live_workers.load(Ordering::SeqCst),
+        4,
+        "all 4 slow-path workers must be live before drop"
+    );
+
+    // Shrink both pipes to the minimum 4 KiB and read back the ACTUAL kernel
+    // pipe capacity via `F_GETPIPE_SZ` so the backlogs are guaranteed strictly
+    // larger than the pipe buffer on every kernel configuration.
+    unsafe {
+        let _ = libc::fcntl(delegated_r.as_raw_fd(), libc::F_SETPIPE_SZ, 4096);
+        let _ = libc::fcntl(adjudicated_r.as_raw_fd(), libc::F_SETPIPE_SZ, 4096);
+    }
+    let del_pipe_sz = unsafe { libc::fcntl(delegated_r.as_raw_fd(), libc::F_GETPIPE_SZ) };
+    let del_pipe_pkts = if del_pipe_sz > 0 {
+        (del_pipe_sz as usize) / 64
+    } else {
+        1024
+    };
+    let del_total_pkts = (del_pipe_pkts + 1024).min(DEFAULT_QUEUE_DEPTH);
+
+    let adj_pipe_sz = unsafe { libc::fcntl(adjudicated_r.as_raw_fd(), libc::F_GETPIPE_SZ) };
+    let adj_pipe_pkts = if adj_pipe_sz > 0 {
+        (adj_pipe_sz as usize) / 64
+    } else {
+        1024
+    };
+    let adj_filler_pkts = (adj_pipe_pkts + 128).min(DEFAULT_QUEUE_DEPTH - 2);
+
+    // Keep BOTH read ends OPEN behind slow readers (5 ms/packet) so neither
+    // writer ever sees EPIPE — the in-flight write completes cleanly within
+    // ~5 ms, and the remaining backlog (including the armed #9506 lease) MUST
+    // be abandoned in memory via `abandon_queued_packet_on_shutdown`.
+    let reader_stop = Arc::new(AtomicBool::new(false));
+    let del_reader_stop = reader_stop.clone();
+    let del_reader_thread = std::thread::Builder::new()
+        .name("test-19323-del-reader".to_string())
+        .spawn(move || {
+            let mut buf = [0u8; 64];
+            while !del_reader_stop.load(Ordering::Relaxed) {
+                match delegated_r.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => std::thread::sleep(Duration::from_millis(5)),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        })
+        .expect("spawn slow delegated pipe reader");
+
+    let adj_reader_stop = reader_stop.clone();
+    let adj_reader_thread = std::thread::Builder::new()
+        .name("test-19323-adj-reader".to_string())
+        .spawn(move || {
+            let mut buf = [0u8; 64];
+            while !adj_reader_stop.load(Ordering::Relaxed) {
+                match adjudicated_r.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => std::thread::sleep(Duration::from_millis(5)),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        })
+        .expect("spawn slow adjudicated pipe reader");
+
+    // Fill delegated backlog strictly above pipe capacity (>5 s to drain).
+    let pkt = vec![0x45u8; 64];
+    for _ in 0..del_total_pkts {
+        assert!(matches!(
+            reinjector
+                .enqueue_delegated(pkt.clone())
+                .expect("enqueue delegated"),
+            EnqueueOutcome::Accepted
+        ));
+    }
+
+    // Fill adjudicated pipe + channel filler strictly above pipe capacity, then
+    // enqueue an armed #9506 lease behind it with a generous 10 s deadline so a
+    // loaded KVM runner never expires it prematurely.
+    reinjector.publish_reinject_epochs(7, &[(1, 11)]);
+    let lease = ReinjectLease {
+        permit_epoch: 7,
+        queue_epoch: 11,
+        queue_number: 1,
+        request_id: 19323,
+    };
+    let future = crate::afxdp::monotonic_nanos() + 10_000_000_000;
+    let permit_frame = SubmitFrame {
+        lease,
+        flow_tag: 1,
+        flags: 0,
+        origin: CaptureOrigin::inet_forward(42, "owner", "stn"),
+        bytes: vec![0x45u8; 64],
+        snapshot_generation: 1,
+        config_generation: 1,
+        fib_generation: 1,
+        zone_id: 1,
+        if_id: 1,
+        pmech_inventory_generation: 0,
+        pmech_inventory_fib_generation: 0,
+        pmech_policy_identity: [0; 32],
+        deadline_mono_ns: future,
+        deadline_clock_id: 1,
+    };
+    assert!(core.admit(&permit_frame).admitted);
+
+    for _ in 0..adj_filler_pkts {
+        assert!(matches!(
+            reinjector
+                .enqueue_adjudicated(pkt.clone())
+                .expect("enqueue adjudicated filler"),
+            EnqueueOutcome::Accepted
+        ));
+    }
+    assert!(
+        reinjector.forward_ipsec_inner_permit(vec![0x45u8; 64], lease, 1, 0),
+        "armed permit must enqueue onto tx_adjudicated"
+    );
+
+    // Wait briefly until both workers have started writing into their pipes.
+    let wait_start = Instant::now();
+    while reinjector.delegated_status().injected_packets == 0
+        || reinjector.adjudicated_status().injected_packets == 0
+    {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(2),
+            "slow-path workers did not start writing"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let delegated_status_ref = reinjector.status_delegated.clone();
+    let adjudicated_status_ref = reinjector.status_adjudicated.clone();
+
+    let drop_start = Instant::now();
+    drop(reinjector);
+    let drop_elapsed = drop_start.elapsed();
+
+    assert_eq!(
+        live_workers.load(Ordering::SeqCst),
+        0,
+        "ALL 4 slow-path workers (including xpf-slowpath-delegated) must be joined before Drop returns (#19323)"
+    );
+    assert!(
+        drop_elapsed < Duration::from_millis(1000),
+        "Drop must abandon queued backlog promptly instead of draining all {del_total_pkts} packets (elapsed={drop_elapsed:?}) (#19323)"
+    );
+    let del_snap = delegated_status_ref.snapshot();
+    assert_eq!(
+        del_snap.queued_packets, 0,
+        "abandoned backlog must decrement queued_packets back to 0 (#19323)"
+    );
+    assert!(
+        del_snap.dropped_packets >= 512,
+        "shutdown must abandon deep backlog instead of draining all {del_total_pkts} packets (injected={}, dropped={}) (#19323)",
+        del_snap.injected_packets,
+        del_snap.dropped_packets
+    );
+
+    let adj_snap = adjudicated_status_ref.snapshot();
+    assert_eq!(
+        adj_snap.queued_packets, 0,
+        "abandoned adjudicated backlog must decrement queued_packets back to 0 (#19323)"
+    );
+    assert_eq!(
+        adj_snap.write_errors, 0,
+        "adjudicated lease must be refused by shutdown abandonment, not an EPIPE write error (#19323)"
+    );
+
+    // Verify the queued armed #9506 lease received a definitive `Refused`
+    // terminal completion from `abandon_queued_packet_on_shutdown`.
+    let ready = core.drain_ready(16);
+    assert_eq!(
+        ready.len(),
+        1,
+        "expected 1 terminal completion for the armed lease on slow-path shutdown (#19323)"
+    );
+    assert_eq!(ready[0].request_id, lease.request_id);
+    assert_eq!(
+        ready[0].outcome,
+        ReinjectOutcome::Refused,
+        "abandoned armed #9506 lease must terminate as Refused (#19323)"
+    );
+    assert_eq!(
+        core.live_count(),
+        0,
+        "draining the terminalized shutdown completion must leave 0 live entries (#19323)"
+    );
+
+    reader_stop.store(true, Ordering::Relaxed);
+    let _ = del_reader_thread.join();
+    let _ = adj_reader_thread.join();
+}
+
+/// #19323 fail-on-revert: `SlowPathMessage` must add zero bytes to
+/// `PacketRequest` (via `PacketQueue` niche optimization), and every enqueue /
+/// permit-forward entrypoint called after `shutdown()` must fail closed without
+/// leaking `queued_packets` or stranding an armed `#9506` lease.
+#[test]
+fn slowpath_message_size_matches_packet_request_and_post_shutdown_enqueues_fail_closed_19323() {
+    use crate::slowpath_reinject_9506::ReinjectOutcome;
+    use std::sync::atomic::AtomicUsize;
+
+    assert_eq!(
+        std::mem::size_of::<SlowPathMessage>(),
+        std::mem::size_of::<PacketRequest>(),
+        "SlowPathMessage must use PacketQueue niches and add 0 bytes to PacketRequest (#19323)"
+    );
+
+    let live_workers = Arc::new(AtomicUsize::new(0));
+    let core = ReinjectCore::new_shared();
+    let (reinjector, _r0, _r1, _r2, _r3) =
+        SlowPathReinjector::new_with_pipe_workers_for_test(1500, core.clone(), live_workers.clone());
+    reinjector.publish_reinject_epochs(9, &[(2, 17)]);
+
+    let lease = ReinjectLease {
+        permit_epoch: 9,
+        queue_epoch: 17,
+        queue_number: 2,
+        request_id: 1932302,
+    };
+    let permit_frame = SubmitFrame {
+        lease,
+        flow_tag: 1,
+        flags: 0,
+        origin: CaptureOrigin::inet_forward(42, "owner", "stn"),
+        bytes: vec![0x45u8; 64],
+        snapshot_generation: 1,
+        config_generation: 1,
+        fib_generation: 1,
+        zone_id: 1,
+        if_id: 1,
+        pmech_inventory_generation: 0,
+        pmech_inventory_fib_generation: 0,
+        pmech_policy_identity: [0; 32],
+        deadline_mono_ns: crate::afxdp::monotonic_nanos() + 10_000_000_000,
+        deadline_clock_id: 1,
+    };
+    assert!(core.admit(&permit_frame).admitted);
+
+    reinjector.shutdown();
+    assert_eq!(live_workers.load(Ordering::SeqCst), 0);
+
+    assert!(
+        reinjector.enqueue(vec![0x45u8; 64]).is_err(),
+        "post-shutdown trusted enqueue must fail closed (#19323)"
+    );
+    assert!(
+        reinjector.enqueue_adjudicated(vec![0x45u8; 64]).is_err(),
+        "post-shutdown adjudicated enqueue must fail closed (#19323)"
+    );
+    assert!(
+        reinjector.enqueue_delegated(vec![0x45u8; 64]).is_err(),
+        "post-shutdown delegated enqueue must fail closed (#19323)"
+    );
+    assert!(
+        reinjector
+            .try_enqueue_host_reply_slice(&[0x45u8; 64])
+            .is_err(),
+        "post-shutdown host-reply enqueue must fail closed (#19323)"
+    );
+    assert!(
+        !reinjector.forward_ipsec_inner_permit(vec![0x45u8; 64], lease, 1, 0),
+        "post-shutdown forward_ipsec_inner_permit must refuse without arming (#19323)"
+    );
+
+    assert_eq!(reinjector.status().queued_packets, 0);
+    assert_eq!(reinjector.adjudicated_status().queued_packets, 0);
+    assert_eq!(reinjector.delegated_status().queued_packets, 0);
+    assert_eq!(reinjector.host_reply_status().queued_packets, 0);
+    assert!(!reinjector.status().active);
+    assert!(!reinjector.adjudicated_status().active);
+    assert!(!reinjector.delegated_status().active);
+    assert!(!reinjector.host_reply_status().active);
+
+    let ready = core.drain_ready(16);
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].request_id, lease.request_id);
+    assert_eq!(
+        ready[0].outcome,
+        ReinjectOutcome::Refused,
+        "post-shutdown forward_ipsec_inner_permit must terminate the lease as Refused (#19323)"
+    );
+    assert_eq!(core.live_count(), 0);
+}
+
+/// #19323 fail-on-revert: back-to-back drop + recreate across multiple
+/// generations must NEVER overlap worker lifetimes (`live_workers` must return
+/// to 0 before each next generation starts and never exceed 4).
+#[test]
+fn back_to_back_drop_and_recreate_never_overlaps_19323() {
+    use std::sync::atomic::AtomicUsize;
+
+    let live_workers = Arc::new(AtomicUsize::new(0));
+    for generation in 0..5 {
+        assert_eq!(
+            live_workers.load(Ordering::SeqCst),
+            0,
+            "generation {generation} must start with 0 workers from prior generation (#19323)"
+        );
+        let (reinjector, _r0, _r1, _r2, _r3) = SlowPathReinjector::new_with_pipe_workers_for_test(
+            1500,
+            ReinjectCore::new_shared(),
+            live_workers.clone(),
+        );
+        assert_eq!(
+            live_workers.load(Ordering::SeqCst),
+            4,
+            "generation {generation} must have exactly 4 live workers"
+        );
+        for _ in 0..64 {
+            let _ = reinjector.enqueue_delegated(vec![0x45u8; 64]);
+        }
+        drop(reinjector);
+        assert_eq!(
+            live_workers.load(Ordering::SeqCst),
+            0,
+            "generation {generation} drop must join all 4 workers before returning (#19323)"
+        );
+    }
+}

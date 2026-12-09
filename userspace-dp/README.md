@@ -190,11 +190,18 @@ logging rules, not these specific hot-path constants.
   isolated bounded channels + writers guarantee a delegated flood can never
   consume tokens, fill queues, or head-of-line block trusted control-plane
   punts or adjudicated IPsec-inner permits. On multi-queue `xpf-usp1`, queue 0
-  and queue 1 are opened sequentially before spawning `xpf-slowpath-delegated`
-  so queue-index assignment (`q0` → `ADJUDICATED_TRANSIT_MARK`, `q1` → mark 0)
-  is deterministic, and `DelegatedTunGuard` holds a pin reference to queue 0
-  and the shared TC classifier dropped strictly after queue 1 closes so Linux
-  `__tun_detach` can never swap queue 1 into slot 0 during teardown. Tokens
+  opens with `IFF_TUN_EXCL` (failing closed with `EBUSY` if a stale `xpf-usp1`
+  exists) and queue 1 attaches immediately after before spawning
+  `xpf-slowpath-delegated` so queue-index assignment (`q0` →
+  `ADJUDICATED_TRANSIT_MARK`, `q1` → mark 0) is deterministic;
+  `DelegatedTunGuard` holds a pin reference to queue 0 and the shared TC
+  classifier dropped strictly after queue 1 closes so Linux `__tun_detach` can
+  never swap queue 1 into slot 0 during teardown, `QueueMarkClassifier::drop`
+  detaches only its own `(handle, priority)` filter without wildcard
+  `bpf_tc_hook_destroy` flushes, and `SlowPathReinjector::shutdown()` / `Drop`
+  sets an atomic stop flag, abandons buffered backlog (terminally refusing
+  queued `#9506` leases), and synchronously joins all 4 worker threads before
+  returning (#19323). Tokens
   are returned if a rate-admitted request cannot enter its bounded queue. Each
   bucket preserves the smooth time-based admission behavior that replaced the
   fixed 1-second window (#2912); `allow_at(now, len)` keeps its boundary
