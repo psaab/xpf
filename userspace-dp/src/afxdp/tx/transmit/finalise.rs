@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use crate::afxdp::types::PreparedTxRequest;
 use crate::afxdp::worker::BindingWorker;
 
-use super::super::rings::maybe_wake_tx;
+use super::super::rings::{maybe_wake_tx, maybe_wake_tx_or_defer};
 use super::{remember_prepared_recycle, TxError, TxRetryReason};
 
 #[inline]
@@ -76,7 +76,8 @@ pub(super) fn finalise_prepared(
         }
     }
 
-    // Prepared cross-binding forwards need the same explicit TX kick.
-    maybe_wake_tx(binding, true, now_ns);
+    // Prepared cross-binding forwards need the same TX kick (coalesced to a
+    // single wake at drain_pending_tx exit when deferred).
+    maybe_wake_tx_or_defer(binding, now_ns);
     Ok((sent_packets, sent_bytes))
 }

@@ -918,7 +918,7 @@ fn settle_exact_prepared_fifo_submission_pops_only_committed_prefix() {
             len: 1,
         },
     ];
-    let mut in_flight_prepared_recycles = FastMap::default();
+    let mut in_flight_prepared_recycles = InFlightPreparedRecycles::default();
     let mut in_flight_untracked_tx = FastSet::default();
 
     let (sent_packets, sent_bytes) = settle_exact_prepared_fifo_submission(

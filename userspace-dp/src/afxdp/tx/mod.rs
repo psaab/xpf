@@ -8,7 +8,8 @@ pub(in crate::afxdp) use stats::{record_kick_latency, record_tx_completions_with
 pub(super) mod rings;
 pub(super) use rings::{drain_pending_fill, maybe_wake_rx};
 pub(in crate::afxdp) use rings::{
-    maybe_wake_tx, maybe_wake_tx_fields, reap_tx_completions, reap_tx_completions_fields,
+    maybe_wake_tx, maybe_wake_tx_fields, maybe_wake_tx_or_defer_fields, reap_tx_completions,
+    reap_tx_completions_fields,
 };
 #[cfg(test)]
 pub(in crate::afxdp) use rings::recycle_completed_tx_offset;

@@ -1221,7 +1221,7 @@ fn fill_frame_counter_lifecycle_push_pop_rollback_promote_demote_reset_drop_1931
         assert_eq!(binding.umem.cos_pinned_fill_frames(binding.slot), 4);
 
         let mut scratch = Vec::new();
-        let mut in_flight_recycles = FastMap::default();
+        let mut in_flight_recycles = crate::afxdp::InFlightPreparedRecycles::default();
         let mut in_flight_untracked = FastSet::default();
         let build = drain_exact_prepared_fifo_items_to_scratch(
             &mut binding.cos.cos_interfaces.get_mut(&IFINDEX).unwrap().queues[0],

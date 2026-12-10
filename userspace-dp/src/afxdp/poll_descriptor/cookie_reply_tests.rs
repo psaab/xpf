@@ -29,10 +29,12 @@ fn tx_pipeline(
         max_pending_tx,
         outstanding_tx: 0,
         pending_fill_frames: VecDeque::new(),
-        in_flight_prepared_recycles: FastMap::default(),
+        in_flight_prepared_recycles: crate::afxdp::InFlightPreparedRecycles::default(),
         in_flight_untracked_tx: FastSet::default(),
         tx_submit_ns: Vec::new().into_boxed_slice(),
-                tx_pending_kick_descriptors: 0,
+        tx_pending_kick_descriptors: 0,
+        defer_tx_kick: false,
+        deferred_tx_kick_pending: false,
     };
     for _ in 0..pending_local {
         pipeline.pending_tx_local.push_back(dummy_tx_request());

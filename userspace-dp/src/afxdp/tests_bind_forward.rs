@@ -931,10 +931,12 @@ fn build_live_forward_request_from_frame_output_filter_reject_sends_rst_3608() {
         max_pending_tx: 256,
         outstanding_tx: 0,
         pending_fill_frames: std::collections::VecDeque::new(),
-        in_flight_prepared_recycles: FastMap::default(),
+        in_flight_prepared_recycles: InFlightPreparedRecycles::default(),
         in_flight_untracked_tx: FastSet::default(),
         tx_submit_ns: Vec::new().into_boxed_slice(),
-                tx_pending_kick_descriptors: 0,
+        tx_pending_kick_descriptors: 0,
+        defer_tx_kick: false,
+        deferred_tx_kick_pending: false,
     };
     let mut counters = BatchCounters::default();
 
@@ -1139,10 +1141,12 @@ fn output_filter_reject_carries_the_configured_icmp_code_6854() {
         max_pending_tx: 256,
         outstanding_tx: 0,
         pending_fill_frames: std::collections::VecDeque::new(),
-        in_flight_prepared_recycles: FastMap::default(),
+        in_flight_prepared_recycles: InFlightPreparedRecycles::default(),
         in_flight_untracked_tx: FastSet::default(),
         tx_submit_ns: Vec::new().into_boxed_slice(),
-                tx_pending_kick_descriptors: 0,
+        tx_pending_kick_descriptors: 0,
+        defer_tx_kick: false,
+        deferred_tx_kick_pending: false,
     };
     let mut counters = BatchCounters::default();
 
@@ -1218,10 +1222,12 @@ fn output_filter_reject_carries_the_configured_icmp_code_6854() {
         max_pending_tx: 256,
         outstanding_tx: 0,
         pending_fill_frames: std::collections::VecDeque::new(),
-        in_flight_prepared_recycles: FastMap::default(),
+        in_flight_prepared_recycles: InFlightPreparedRecycles::default(),
         in_flight_untracked_tx: FastSet::default(),
         tx_submit_ns: Vec::new().into_boxed_slice(),
-                tx_pending_kick_descriptors: 0,
+        tx_pending_kick_descriptors: 0,
+        defer_tx_kick: false,
+        deferred_tx_kick_pending: false,
     };
     let mut counters2 = BatchCounters::default();
     crate::afxdp::icmp_ratelimit::reset_bucket_for_test(

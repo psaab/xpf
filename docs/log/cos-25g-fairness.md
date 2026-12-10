@@ -79,3 +79,47 @@
   - `XPF_AUDIT_BASE_REF=5fddc17f88 bash scripts/refactoring-audit-touched.sh` -> 0 floor crossings.
 - **Risk:**
   - Low. Exact-guarantee service bypasses `RootNonExactFairState` and `next_root_retry_ns` completely; single-flow FIFO non-exact queues keep `flow_fair_state == None` (`#1183`); all multi-worker `#18748` / `#19073` / `#19075` / `#19100` / `#19025` simulations pass without weakening any assertion.
+
+## Phase 3 — Hot-Path TX Kick Coalescing, Zero-Alloc RG Set, Flat Recycle Table, and Batched Exact-Backlog Publish
+
+- **Timestamp:** 2026-12-10T02:11:00Z
+- **Action:**
+  - Coalesced post-commit TX kicks across `drain_pending_tx` via `defer_tx_kick` / `deferred_tx_kick_pending` on `WorkerTxPipeline`, `maybe_wake_tx_or_defer*` in `tx/rings.rs`, and a single `drain_phase_flush_tx_kick` (`maybe_wake_tx(binding, false, ctx.now_ns)`) on every `drain_pending_tx` exit (preserving immediate `force = true` backpressure kicks on ring-full / no-free-frame and immediate kicks for standalone callers outside `drain_pending_tx`).
+  - Eliminated the per-`poll_binding()` `BTreeSet<i32>` heap allocation (`worker/lifecycle.rs`) by introducing stack-backed `ForwardingActiveRgs` (`types/forwarding_active_rgs.rs`, inline `u64` bitmask for RGs `0..64` with cold overflow `Vec<i32>` for arbitrary `i32` IDs).
+  - Replaced hashed `FastMap<u64, PreparedTxRecycle>` on `WorkerTxPipeline::in_flight_prepared_recycles` with flat direct-indexed `InFlightPreparedRecycles` (`types/prepared_recycle_table.rs`, `Box<[Option<(u64, PreparedTxRecycle)>]>` sized to `tx_submit_sidecar_len` = `worker_umem.total_frames()` per `#15244 A61-01`, exact-offset matching per slot, cold overflow fallback for synthetic/out-of-range offsets). `BindingLiveState` remains pinned at 3136 B and `SessionEntry` at 648 B.
+  - Coalesced per-packet `publish_cos_exact_backlog` across `ingest_cos_pending_tx_with_provenance` (`tx/drain/mod.rs`, `tx/cos_classify.rs`, `worker/cos_state.rs`) to flush once per unique dirty egress ifindex on ingest exit while keeping immediate publish for standalone callers.
+  - Added 6 Phase 3 fail-on-revert tests registered in `userspace-dp/debug-leg.tests`.
+- **File(s):**
+  - `userspace-dp/src/afxdp/types/forwarding_active_rgs.rs`
+  - `userspace-dp/src/afxdp/types/prepared_recycle_table.rs`
+  - `userspace-dp/src/afxdp/types/mod.rs`
+  - `userspace-dp/src/afxdp/types/runtime.rs`
+  - `userspace-dp/src/afxdp/forwarding/ha.rs`
+  - `userspace-dp/src/afxdp/shared_ops/lookup.rs`
+  - `userspace-dp/src/afxdp/worker/lifecycle.rs`
+  - `userspace-dp/src/afxdp/worker/cos_state.rs`
+  - `userspace-dp/src/afxdp/worker/tx_pipeline.rs`
+  - `userspace-dp/src/afxdp/worker/mod.rs`
+  - `userspace-dp/src/afxdp/tx/rings.rs`
+  - `userspace-dp/src/afxdp/tx/mod.rs`
+  - `userspace-dp/src/afxdp/tx/drain/mod.rs`
+  - `userspace-dp/src/afxdp/tx/drain/phase_trivial.rs`
+  - `userspace-dp/src/afxdp/tx/drain/tests.rs`
+  - `userspace-dp/src/afxdp/tx/transmit/finalise.rs`
+  - `userspace-dp/src/afxdp/tx/transmit/mod.rs`
+  - `userspace-dp/src/afxdp/tx/cos_classify.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/mod.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/service.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/service_prepared.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/settle.rs`
+  - `userspace-dp/debug-leg.tests`
+- **Validation:**
+  - `./scripts/vm-test-run.sh --name cos-25g -- ./userspace-dp/build_support/dp-cargo.sh test --release --manifest-path userspace-dp/Cargo.toml --bin xpf-userspace-dp -- afxdp::cos:: shared_cos_lease afxdp::tx:: forwarding_active_rgs prepared_recycle_table session_entry_size_is_pinned_18722 binding_live_state wire_invariant_default_specimens 16217` -> **972 passed, 0 failed, 13 ignored** (50.60s).
+  - `./scripts/vm-test-run.sh --name cos-25g -- ./userspace-dp/build_support/dp-cargo.sh test --release --manifest-path userspace-dp/Cargo.toml --bin xpf-userspace-dp -- afxdp::worker:: --skip ct_slice_drops_stale_pending_update_after_same_key_reinstall_18662 --skip ct_slice_withholds_partial_alias_folds_until_resumed_pass_completes_18662` -> **340 passed, 0 failed, 1 ignored** (29.91s; the 2 skipped `ct_slice_scan_18655_tests` are pre-existing failures on base `5fddc17f88` from `deb125362f` `#19473`).
+  - `./scripts/vm-test-run.sh --name cos-25g -- ./userspace-dp/build_support/dp-cargo.sh test --manifest-path userspace-dp/Cargo.toml --bin xpf-userspace-dp -- afxdp::cos:: afxdp::tx::drain::tests:: forwarding_active_rgs prepared_recycle_table` (Debug) -> **497 passed, 0 failed, 13 ignored** (727.28s).
+  - `LC_ALL=C sort -c userspace-dp/debug-leg.tests` -> pass.
+  - `XPF_AUDIT_BASE_REF=5fddc17f88 bash scripts/refactoring-audit-touched.sh` -> 0 floor crossings.
+  - `python3 scripts/close_keyword_lint.py --commits 5fddc17f88..HEAD` -> 0 refused.
+  - `git diff --check` -> clean.
+- **Risk:**
+  - Low. Ring-full / no-free-frame backpressure kicks remain immediate (`force = true`); zerocopy idle bindings still kick immediately on `needs_wakeup()` or `>= TX_WAKE_MIN_INTERVAL_NS` (50 us); HA RG adoption handles arbitrary `i32` IDs via overflow; flat recycle table enforces exact offset matching and preserves full `FastMap` semantics.

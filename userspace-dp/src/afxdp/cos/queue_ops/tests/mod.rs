@@ -19,8 +19,8 @@ use crate::afxdp::tx::cos_classify::cos_queue_accepts_prepared;
 use crate::afxdp::tx::test_support::*;
 use crate::afxdp::tx_frame_capacity;
 use crate::afxdp::types::{
-    COS_FLOW_FAIR_BUCKETS, CoSInterfaceRuntime, CoSQueueConfig, FastMap, FlowRrRing,
-    PreparedTxRecycle, PreparedTxRequest, TxRequest,
+    COS_FLOW_FAIR_BUCKETS, CoSInterfaceRuntime, CoSQueueConfig, FlowRrRing, PreparedTxRecycle,
+    PreparedTxRequest, TxRequest,
 };
 use crate::afxdp::umem::MmapArea;
 

@@ -163,7 +163,7 @@ pub(in crate::afxdp) fn settle_exact_local_scratch_submission_flow_fair(
 pub(in crate::afxdp) fn settle_exact_prepared_fifo_submission(
     queue: &mut CoSQueueRuntime,
     scratch_prepared_tx: &mut Vec<ExactPreparedScratchTxRequest>,
-    in_flight_prepared_recycles: &mut FastMap<u64, PreparedTxRecycle>,
+    in_flight_prepared_recycles: &mut InFlightPreparedRecycles,
     in_flight_untracked_tx: &mut FastSet<u64>,
     inserted: usize,
 ) -> (u64, u64) {
@@ -204,7 +204,7 @@ pub(in crate::afxdp) fn settle_exact_prepared_fifo_submission(
 pub(super) fn settle_exact_prepared_scratch_submission_flow_fair(
     queue: &mut CoSQueueRuntime,
     scratch_prepared_tx: &mut Vec<PreparedTxRequest>,
-    in_flight_prepared_recycles: &mut FastMap<u64, PreparedTxRecycle>,
+    in_flight_prepared_recycles: &mut InFlightPreparedRecycles,
     in_flight_untracked_tx: &mut FastSet<u64>,
     inserted: usize,
     now_ns: u64,
@@ -321,7 +321,7 @@ pub(super) fn settle_exact_prepared_fifo_submission_queue_gone(
 
 pub(super) fn settle_exact_prepared_scratch_submission_flow_fair_queue_gone(
     scratch_prepared_tx: &mut Vec<PreparedTxRequest>,
-    in_flight_prepared_recycles: &mut FastMap<u64, PreparedTxRecycle>,
+    in_flight_prepared_recycles: &mut InFlightPreparedRecycles,
     in_flight_untracked_tx: &mut FastSet<u64>,
     inserted: usize,
 ) {

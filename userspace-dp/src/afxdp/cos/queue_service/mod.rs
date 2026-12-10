@@ -19,15 +19,17 @@ use std::sync::Arc;
 use crate::afxdp::frame::{apply_dscp_rewrite_to_frame, frame_has_tcp_rst};
 use crate::afxdp::mirror::MIRROR_TX_FRAME_RESERVE;
 use crate::afxdp::neighbor::monotonic_nanos;
+#[cfg(test)]
+use crate::afxdp::types::PreparedTxRecycle;
 use crate::afxdp::types::{
     CoSInterfaceRuntime, CoSOversubscriptionPolicy, CoSPendingTxItem, CoSQueueRuntime,
     ExactDemandQueueMask, ExactLocalScratchTxRequest, ExactPreparedScratchTxRequest,
-    PreparedTxRecycle, PreparedTxRequest, ResidualSurplusReservation, SharedCoSExactBacklog,
+    InFlightPreparedRecycles, PreparedTxRequest, ResidualSurplusReservation, SharedCoSExactBacklog,
     SharedCoSRootLease, TxRequest, WorkerCoSQueueFastPath, COS_PRIORITY_LEVELS,
 };
 use crate::afxdp::umem::MmapArea;
 use crate::afxdp::worker::BindingWorker;
-use crate::afxdp::{tx_frame_capacity, FastMap, FastSet, TX_BATCH_SIZE};
+use crate::afxdp::{tx_frame_capacity, FastSet, TX_BATCH_SIZE};
 use crate::xsk_ffi::xdp::XdpDesc;
 
 use super::{
@@ -165,9 +167,9 @@ use super::tx_completion::{
 // prepared-frame primitives — primitives that own the kernel ring
 // state and are hosted there for that reason.
 use crate::afxdp::tx::{
-    TxError, TxRetryReason, maybe_wake_tx_fields, reap_tx_completions_fields,
-    recycle_cancelled_prepared_offset_with_shared, remember_prepared_recycle, stamp_submits,
-    transmit_batch, transmit_prepared_queue,
+    TxError, TxRetryReason, maybe_wake_tx_fields, maybe_wake_tx_or_defer_fields,
+    reap_tx_completions_fields, recycle_cancelled_prepared_offset_with_shared,
+    remember_prepared_recycle, stamp_submits, transmit_batch, transmit_prepared_queue,
 };
 
 pub(in crate::afxdp) enum CoSBatch {

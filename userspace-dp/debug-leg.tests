@@ -2690,10 +2690,16 @@ xpf-userspace-dp	afxdp::tx::dispatch::tests::segmentation::segment_forwarded_tcp
 xpf-userspace-dp	afxdp::tx::dispatch::tests::segmentation::segmentation_miss_counter_skips_mtu_sized_vlan_frame_with_stale_meta
 xpf-userspace-dp	afxdp::tx::dispatch::tests::shared_recycle::shared_recycle_unknown_slot_preserves_frame_in_single_region_9904
 xpf-userspace-dp	afxdp::tx::dispatch::tests::tunnel_dscp_rewrite_19326::nat64_over_gre_and_wg_rewrites_translated_inner_and_outer_dscp_19326
+xpf-userspace-dp	afxdp::tx::drain::tests::drain_pending_tx_coalesces_multiple_tx_batches_into_single_kick
+xpf-userspace-dp	afxdp::tx::drain::tests::ingest_cos_pending_tx_coalesces_exact_backlog_publish_per_batch
 xpf-userspace-dp	afxdp::types::forwarding::state::paired_insert_16208_tests::insert_nat_external_no_table_is_fail_closed
 xpf-userspace-dp	afxdp::types::forwarding::state::paired_insert_16208_tests::insert_nat_external_scoped_records_table_and_to_self
 xpf-userspace-dp	afxdp::types::forwarding::state::paired_insert_16208_tests::insert_nat_external_to_self_is_conjunction
 xpf-userspace-dp	afxdp::types::forwarding::state::paired_insert_16208_tests::insert_nat_external_wildcard_records_any_table
+xpf-userspace-dp	afxdp::types::forwarding_active_rgs::tests::forwarding_active_rgs_inline_bitmask_is_zero_alloc_and_exact
+xpf-userspace-dp	afxdp::types::forwarding_active_rgs::tests::forwarding_active_rgs_overflow_handles_high_and_negative_ids
+xpf-userspace-dp	afxdp::types::prepared_recycle_table::tests::in_flight_prepared_recycles_direct_indexes_frames_and_headroom_without_overflow
+xpf-userspace-dp	afxdp::types::prepared_recycle_table::tests::in_flight_prepared_recycles_handles_same_frame_and_out_of_range_overflow
 xpf-userspace-dp	afxdp::types::session_index::bare_tuple_keyed_hash_tests_12778::shared_bare_tuple_index_preserves_cross_scope_lookup_12778
 xpf-userspace-dp	afxdp::types::session_index::bare_tuple_keyed_hash_tests_12778::shared_bare_tuple_index_uses_keyed_hash_12778
 xpf-userspace-dp	afxdp::types::session_index::keyed_hash_19405_tests::fx_colliding_session_keys_disperse_and_lookup_fast_19405

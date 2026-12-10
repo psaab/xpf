@@ -497,6 +497,35 @@ pub(in crate::afxdp) fn maybe_wake_tx(binding: &mut BindingWorker, force: bool, 
     );
 }
 
+/// Phase 3: post-commit TX wake that defers to a single coalesced kick at
+/// `drain_pending_tx` exit when `defer_tx_kick` is armed, while kicking
+/// immediately for standalone callers outside `drain_pending_tx`.
+#[inline]
+pub(in crate::afxdp) fn maybe_wake_tx_or_defer(binding: &mut BindingWorker, now_ns: u64) {
+    if binding.tx_pipeline.defer_tx_kick {
+        binding.tx_pipeline.deferred_tx_kick_pending = true;
+        return;
+    }
+    maybe_wake_tx(binding, true, now_ns);
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(in crate::afxdp) fn maybe_wake_tx_or_defer_fields(
+    live: &BindingLiveState,
+    xsk: &WorkerXskRings,
+    timers: &mut WorkerTimers,
+    telemetry: &mut WorkerTelemetry,
+    tx_pipeline: &mut WorkerTxPipeline,
+    now_ns: u64,
+) {
+    if tx_pipeline.defer_tx_kick {
+        tx_pipeline.deferred_tx_kick_pending = true;
+        return;
+    }
+    maybe_wake_tx_fields(live, xsk, timers, telemetry, tx_pipeline, true, now_ns);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::afxdp) fn maybe_wake_tx_fields(
     live: &BindingLiveState,
@@ -535,6 +564,8 @@ pub(in crate::afxdp) fn maybe_wake_tx_fields(
             )
         };
         let kick_end = monotonic_nanos();
+        // An actual sendto subsumes any previously deferred post-commit kick.
+        tx_pipeline.deferred_tx_kick_pending = false;
         // #16242: attribute descriptors committed since the previous
         // kick to THIS kick (per-kick batch histogram). Drained
         // unconditionally on an actual sendto so a failed kick still

@@ -210,10 +210,12 @@ pub(super) fn pbr_reject_tx_pipeline(max_pending_tx: usize) -> crate::afxdp::wor
         max_pending_tx,
         outstanding_tx: 0,
         pending_fill_frames: std::collections::VecDeque::new(),
-        in_flight_prepared_recycles: FastMap::default(),
+        in_flight_prepared_recycles: crate::afxdp::InFlightPreparedRecycles::default(),
         in_flight_untracked_tx: FastSet::default(),
         tx_submit_ns: Vec::new().into_boxed_slice(),
-                tx_pending_kick_descriptors: 0,
+        tx_pending_kick_descriptors: 0,
+        defer_tx_kick: false,
+        deferred_tx_kick_pending: false,
     }
 }
 

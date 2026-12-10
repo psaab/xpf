@@ -329,7 +329,7 @@ pub(in crate::afxdp) fn fabric_adoption_established_for_wire(
 pub(in crate::afxdp) fn fabric_adoption_gate_for_wire(
     forwarding: &crate::afxdp::ForwardingState,
     ha_state: &std::collections::BTreeMap<i32, crate::afxdp::HAGroupRuntime>,
-    forwarding_active_rgs: &std::collections::BTreeSet<i32>,
+    forwarding_active_rgs: &crate::afxdp::ForwardingActiveRgs,
     _now_secs: u64,
     sessions: &crate::session::SessionTable,
     shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
@@ -458,7 +458,7 @@ pub(in crate::afxdp) fn fabric_adoption_gate_for_wire(
 pub(in crate::afxdp) fn fabric_adoption_recovery_for_wire(
     forwarding: &crate::afxdp::ForwardingState,
     ha_state: &std::collections::BTreeMap<i32, crate::afxdp::HAGroupRuntime>,
-    forwarding_active_rgs: &std::collections::BTreeSet<i32>,
+    forwarding_active_rgs: &crate::afxdp::ForwardingActiveRgs,
     now_secs: u64,
     sessions: &crate::session::SessionTable,
     shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,

@@ -58,6 +58,16 @@ pub(super) fn drain_phase_ingest_cos(
 /// in `drain_phase_maybe_rekick`. Invariant: this is the single
 /// `update_binding_debug_state` call on the fall-through path.
 #[inline]
+pub(super) fn drain_phase_flush_tx_kick(binding: &mut BindingWorker, now_ns: u64) {
+    binding.tx_pipeline.defer_tx_kick = false;
+    if core::mem::take(&mut binding.tx_pipeline.deferred_tx_kick_pending)
+        && binding.tx_pipeline.outstanding_tx > 0
+    {
+        maybe_wake_tx(binding, false, now_ns);
+    }
+}
+
+#[inline]
 pub(super) fn drain_phase_finish(binding: &mut BindingWorker, did_work: bool) -> bool {
     update_binding_debug_state(binding);
     did_work || super::binding_has_pending_tx_work(binding)

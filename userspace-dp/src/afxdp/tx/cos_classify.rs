@@ -2613,7 +2613,17 @@ fn enqueue_cos_item(
     }
     if accepted {
         if accepted_exact {
-            publish_cos_exact_backlog(binding, egress_ifindex);
+            if binding.cos.defer_exact_backlog_publish {
+                if !binding
+                    .cos
+                    .dirty_exact_backlog_ifindexes
+                    .contains(&egress_ifindex)
+                {
+                    binding.cos.dirty_exact_backlog_ifindexes.push(egress_ifindex);
+                }
+            } else {
+                publish_cos_exact_backlog(binding, egress_ifindex);
+            }
         }
         return Ok(());
     }

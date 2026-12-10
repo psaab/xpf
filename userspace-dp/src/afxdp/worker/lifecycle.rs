@@ -146,7 +146,8 @@ pub(super) fn poll_binding(
     // #16217 (ownership lag): authoritative RG forwarding-active set
     // freshly loaded from the coordinator snapshot for THIS poll --
     // the adoption gate reads this, not the cached `ha_state`.
-    let forwarding_active_rgs: std::collections::BTreeSet<i32> = ha_state_fresh
+    // Stack-backed `ForwardingActiveRgs` eliminates the per-poll heap alloc.
+    let forwarding_active_rgs: ForwardingActiveRgs = ha_state_fresh
         .load()
         .iter()
         .filter(|(_, g)| g.is_forwarding_active(now_secs))

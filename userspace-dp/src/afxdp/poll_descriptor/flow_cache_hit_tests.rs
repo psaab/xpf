@@ -540,10 +540,12 @@ fn tx_pipeline() -> WorkerTxPipeline {
         max_pending_tx: 64,
         outstanding_tx: 0,
         pending_fill_frames: VecDeque::new(),
-        in_flight_prepared_recycles: FastMap::default(),
+        in_flight_prepared_recycles: crate::afxdp::InFlightPreparedRecycles::default(),
         in_flight_untracked_tx: FastSet::default(),
         tx_submit_ns: Vec::new().into_boxed_slice(),
-                tx_pending_kick_descriptors: 0,
+        tx_pending_kick_descriptors: 0,
+        defer_tx_kick: false,
+        deferred_tx_kick_pending: false,
     }
 }
 
@@ -646,7 +648,7 @@ struct LiveCallSiteFixture {
     /// #16217 (fold B6): fresh RG set handed to `worker_ctx`; tests
     /// override it to prove the cache/session marks judge the fresh
     /// set, not the lagging `ha_state` snapshot.
-    fresh_active_rgs: std::collections::BTreeSet<i32>,
+    fresh_active_rgs: crate::afxdp::ForwardingActiveRgs,
     /// were severable with the whole crate green: `worker_ctx()` handed
     /// production a `None` sink, so both emissions ran to completion and
     /// produced nothing any test could look at.
@@ -764,7 +766,7 @@ impl LiveCallSiteFixture {
             peer_worker_commands: Vec::new(),
             pptp_control: Arc::new(crate::session::pptp_control::PptpControlInbox::default()),
             rg_epochs: std::array::from_fn(|_| AtomicU32::new(0)),
-            fresh_active_rgs: std::collections::BTreeSet::new(),
+            fresh_active_rgs: crate::afxdp::ForwardingActiveRgs::new(),
         }
     }
 
@@ -7840,8 +7842,8 @@ fn adopted_mark_fresh_set_revalidation_16217() {
         transport_route_mtu: 0,
         outer_egress_ifindex: 0,
     };
-    let fresh_owner: std::collections::BTreeSet<i32> = [1].into_iter().collect();
-    let fresh_departed: std::collections::BTreeSet<i32> = std::collections::BTreeSet::new();
+    let fresh_owner: crate::afxdp::ForwardingActiveRgs = [1].into_iter().collect();
+    let fresh_departed = crate::afxdp::ForwardingActiveRgs::new();
     assert!(
         crate::afxdp::forwarding::revalidate_fabric_established_fresh(
             &forwarding,
@@ -8098,7 +8100,7 @@ fn stage_hit_egress_rg_fence_and_nonowner_gate_16217() {
             !crate::afxdp::shared_ops::fabric_adoption_gate_for_wire(
                 &forwarding,
                 &non_owner_ha,
-                &std::collections::BTreeSet::new(),
+                &crate::afxdp::ForwardingActiveRgs::new(),
                 1,
                 &sessions,
                 &shared_sessions,
@@ -8123,7 +8125,7 @@ fn stage_hit_egress_rg_fence_and_nonowner_gate_16217() {
             crate::afxdp::shared_ops::fabric_adoption_gate_for_wire(
                 &forwarding,
                 &owner_ha,
-                &std::collections::BTreeSet::from([1]),
+                &crate::afxdp::ForwardingActiveRgs::from([1]),
                 1,
                 &sessions,
                 &shared_sessions,
@@ -8145,7 +8147,7 @@ fn stage_hit_egress_rg_fence_and_nonowner_gate_16217() {
             !crate::afxdp::shared_ops::fabric_adoption_gate_for_wire(
                 &forwarding,
                 &owner_ha,
-                &std::collections::BTreeSet::new(),
+                &crate::afxdp::ForwardingActiveRgs::new(),
                 1,
                 &sessions,
                 &shared_sessions,
@@ -8161,7 +8163,7 @@ fn stage_hit_egress_rg_fence_and_nonowner_gate_16217() {
             crate::afxdp::shared_ops::fabric_adoption_gate_for_wire(
                 &forwarding,
                 &non_owner_ha,
-                &std::collections::BTreeSet::from([1]),
+                &crate::afxdp::ForwardingActiveRgs::from([1]),
                 1,
                 &sessions,
                 &shared_sessions,
@@ -8259,7 +8261,7 @@ fn gate_resolves_in_session_install_table_not_main_16217() {
         crate::afxdp::shared_ops::fabric_adoption_gate_for_wire(
             &forwarding,
             &ha,
-            &std::collections::BTreeSet::from([2]),
+            &crate::afxdp::ForwardingActiveRgs::from([2]),
             1,
             &sessions,
             &shared_sessions,
@@ -8275,7 +8277,7 @@ fn gate_resolves_in_session_install_table_not_main_16217() {
         !crate::afxdp::shared_ops::fabric_adoption_gate_for_wire(
             &forwarding,
             &ha,
-            &std::collections::BTreeSet::from([1]),
+            &crate::afxdp::ForwardingActiveRgs::from([1]),
             1,
             &sessions,
             &shared_sessions,

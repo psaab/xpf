@@ -6106,7 +6106,7 @@ fn gate_falls_back_to_stored_forward_candidate_on_standby_fib_16217() {
                 shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
                 shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
                 shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
-                active: &std::collections::BTreeSet<i32>| {
+                active: &crate::afxdp::ForwardingActiveRgs| {
         let sessions = SessionTable::new();
         let mut ha = BTreeMap::new();
         ha.insert(1, active_ha_runtime(1));
@@ -6137,11 +6137,11 @@ fn gate_falls_back_to_stored_forward_candidate_on_standby_fib_16217() {
     {
         let (forwarding, dyn_map, ss, _sn, sfw, idx) = standby_fib(stored_candidate);
         assert!(
-            gate(&forwarding, &dyn_map, &ss, &sfw, &idx, &std::collections::BTreeSet::from([1])),
+            gate(&forwarding, &dyn_map, &ss, &sfw, &idx, &crate::afxdp::ForwardingActiveRgs::from([1])),
             "#16217 FZDiag33-A: owner must adopt via stored ForwardCandidate egress RG when re-resolution is ClusterTerminal egress 0"
         );
         assert!(
-            !gate(&forwarding, &dyn_map, &ss, &sfw, &idx, &std::collections::BTreeSet::new()),
+            !gate(&forwarding, &dyn_map, &ss, &sfw, &idx, &crate::afxdp::ForwardingActiveRgs::new()),
             "#16217 FZDiag33-A: non-owner (fresh set without RG1) must still decline via the stored fallback"
         );
     }
@@ -6158,7 +6158,7 @@ fn gate_falls_back_to_stored_forward_candidate_on_standby_fib_16217() {
     {
         let (forwarding, dyn_map, ss, _sn, sfw, idx) = standby_fib(stored_terminal);
         assert!(
-            !gate(&forwarding, &dyn_map, &ss, &sfw, &idx, &std::collections::BTreeSet::from([1])),
+            !gate(&forwarding, &dyn_map, &ss, &sfw, &idx, &crate::afxdp::ForwardingActiveRgs::from([1])),
             "#16217 FZDiag33-A: stored terminal (egress 0) names no egress RG and must decline"
         );
     }

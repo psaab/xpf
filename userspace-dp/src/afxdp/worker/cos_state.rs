@@ -65,4 +65,10 @@ pub(crate) struct WorkerCos {
     /// other keeps its capacity untouched. Allocation-free after warmup.
     pub(crate) cos_local_batch_scratch: std::collections::VecDeque<TxRequest>,
     pub(crate) cos_prepared_batch_scratch: std::collections::VecDeque<PreparedTxRequest>,
+    /// Phase 3: armed across `ingest_cos_pending_tx_with_provenance` so
+    /// `enqueue_cos_item` records dirty exact-backlog egress ifindexes and
+    /// flushes `publish_cos_exact_backlog` once per dirty interface at ingest
+    /// exit instead of once per enqueued packet.
+    pub(crate) defer_exact_backlog_publish: bool,
+    pub(crate) dirty_exact_backlog_ifindexes: Vec<i32>,
 }

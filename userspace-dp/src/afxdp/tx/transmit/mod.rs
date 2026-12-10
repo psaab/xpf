@@ -6,12 +6,14 @@ use std::sync::atomic::Ordering;
 
 use crate::afxdp::frame::{apply_dscp_rewrite_to_frame, decode_frame_summary, frame_has_tcp_rst};
 use crate::afxdp::neighbor::monotonic_nanos;
-use crate::afxdp::types::{FastMap, FastSet, PreparedTxRecycle, PreparedTxRequest, TxRequest};
+use crate::afxdp::types::{
+    FastSet, InFlightPreparedRecycles, PreparedTxRecycle, PreparedTxRequest, TxRequest,
+};
 use crate::afxdp::worker::BindingWorker;
 use crate::afxdp::{MIRROR_TX_FRAME_RESERVE, TX_BATCH_SIZE, tx_frame_capacity};
 use crate::xsk_ffi::xdp::XdpDesc;
 
-use super::rings::{maybe_wake_tx, reap_tx_completions};
+use super::rings::{maybe_wake_tx, maybe_wake_tx_or_defer, reap_tx_completions};
 use super::stats::stamp_submits;
 
 /// TX submit outcome error (#4971). Both payloads are `Copy` C-like
@@ -163,7 +165,7 @@ pub(in crate::afxdp) fn recycle_prepared_immediately_with_shared(
 }
 
 pub(in crate::afxdp) fn remember_prepared_recycle(
-    in_flight_prepared_recycles: &mut FastMap<u64, PreparedTxRecycle>,
+    in_flight_prepared_recycles: &mut InFlightPreparedRecycles,
     in_flight_untracked_tx: &mut FastSet<u64>,
     req: &PreparedTxRequest,
 ) {
@@ -464,8 +466,9 @@ pub(in crate::afxdp) fn transmit_batch(
     }
 
     // Latency-sensitive reply traffic can stall indefinitely on otherwise idle zerocopy
-    // bindings unless we explicitly kick TX after committing descriptors.
-    maybe_wake_tx(binding, true, now_ns);
+    // bindings unless we kick TX after committing descriptors (coalesced to a single
+    // wake at drain_pending_tx exit when deferred).
+    maybe_wake_tx_or_defer(binding, now_ns);
     Ok((sent_packets, sent_bytes))
 }
 

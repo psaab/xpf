@@ -856,3 +856,225 @@ fn drain_phase_names_and_anchors_stay_current_17166() {
         "phase 6 must be named drain_phase_finish (#17166)"
     );
 }
+
+#[test]
+fn drain_pending_tx_coalesces_multiple_tx_batches_into_single_kick() {
+    // 4 x 1500 B packets in a surplus-weight-1 queue drain as 4 separate
+    // batches inside a single `drain_pending_tx` pass. Without Phase 3 kick
+    // coalescing, each batch called `maybe_wake_tx(..., true, ...)` -> 4
+    // sendto() syscalls. With coalescing:
+    // - copy mode issues exactly 1 coalesced sendto() at drain exit;
+    // - zerocopy mode within TX_WAKE_MIN_INTERVAL_NS with needs_wakeup()==false
+    //   issues 0 redundant sendto() syscalls.
+    let mut root = test_cos_interface_runtime(1_000_000_000);
+    root.shaping_rate_bytes = 3_125_000_000;
+    root.burst_bytes = 1_000_000;
+    root.queues[0].config.exact = false;
+    root.queues[0].config.guarantee_enabled = false;
+    root.queues[0].config.surplus_weight = 1;
+    root.tokens = 1_000_000;
+    let fast_path = test_cos_fast_interfaces(
+        42,
+        42,
+        0,
+        vec![(0, test_queue_fast_path(false, 0, None, None))],
+        None,
+        None,
+    )
+    .remove(&42)
+    .expect("fast path");
+    let mut binding = BindingWorker::new_for_cos_drain_test(0, 0, 42, root, fast_path);
+    binding
+        .live
+        .bind_mode
+        .store(XskBindMode::Copy.as_u8(), Ordering::Relaxed);
+    let forwarding = forwarding_with_cos_17151();
+    let worker_commands_by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> =
+        BTreeMap::new();
+    let now_ns = monotonic_nanos().max(1_000_000_000u64);
+    for _ in 0..4 {
+        binding.tx_pipeline.pending_tx_local.push_back(TxRequest {
+            bytes: vec![0u8; 1500].into(),
+            expected_ports: None,
+            expected_addr_family: libc::AF_INET as u8,
+            expected_protocol: PROTO_TCP,
+            flow_key: None,
+            egress_ifindex: 42,
+            cos_queue_id: Some(0),
+            dscp_rewrite: None,
+            mirror_clone: false,
+            overlap_admissions: None,
+            enqueue_ns: now_ns,
+        });
+    }
+    let mut shared = Vec::new();
+    assert!(drain_pending_tx(
+        &mut binding,
+        now_ns,
+        &mut shared,
+        &forwarding,
+        0,
+        &worker_commands_by_id,
+    ));
+    assert_eq!(binding.telemetry.dbg_tx_ring_submitted, 4);
+    assert!(
+        shaped_serviced_counts_17151(&binding, 42).1 >= 4,
+        "premise: 4 x 1500 B items with quantum 1500 drain across 4 batches"
+    );
+    assert_eq!(
+        binding.telemetry.dbg_sendto_calls, 1,
+        "4 batches in one drain_pending_tx pass must coalesce to 1 sendto() kick"
+    );
+    assert!(!binding.tx_pipeline.defer_tx_kick);
+    assert!(!binding.tx_pipeline.deferred_tx_kick_pending);
+
+    // Zerocopy arm: with needs_wakeup() == false and last_tx_wake_ns fresh,
+    // coalesced drain exit must issue 0 redundant sendto() syscalls.
+    binding
+        .live
+        .bind_mode
+        .store(XskBindMode::ZeroCopy.as_u8(), Ordering::Relaxed);
+    let now_ns2 = monotonic_nanos().max(now_ns + 20_000);
+    binding.timers.last_tx_wake_ns = now_ns2;
+    binding.cos.cos_interfaces.get_mut(&42).expect("root").tokens = 1_000_000;
+    let mut descs = Vec::new();
+    binding.xsk.tx.take_submitted_for_test(&mut descs);
+    for desc in &descs {
+        binding.xsk.device.push_comp_for_test(desc.addr);
+    }
+    for _ in 0..4 {
+        binding.tx_pipeline.pending_tx_local.push_back(TxRequest {
+            bytes: vec![0u8; 1500].into(),
+            expected_ports: None,
+            expected_addr_family: libc::AF_INET as u8,
+            expected_protocol: PROTO_TCP,
+            flow_key: None,
+            egress_ifindex: 42,
+            cos_queue_id: Some(0),
+            dscp_rewrite: None,
+            mirror_clone: false,
+            overlap_admissions: None,
+            enqueue_ns: now_ns2,
+        });
+    }
+    assert!(drain_pending_tx(
+        &mut binding,
+        now_ns2,
+        &mut shared,
+        &forwarding,
+        0,
+        &worker_commands_by_id,
+    ));
+    assert_eq!(binding.telemetry.dbg_tx_ring_submitted, 8);
+    assert_eq!(
+        binding.telemetry.dbg_sendto_calls, 1,
+        "zerocopy drain with needs_wakeup()==false within wake interval must skip redundant sendto()"
+    );
+}
+
+#[test]
+fn ingest_cos_pending_tx_coalesces_exact_backlog_publish_per_batch() {
+    let backlog = Arc::new(SharedCoSExactBacklog::new(2));
+    let mut root = test_cos_interface_runtime(1_000_000_000);
+    root.queues[0].config.exact = true;
+    root.queues[0].config.guarantee_enabled = true;
+    root.queues[0].hot.tokens = 64 * 1024;
+    let mut fast_map = test_cos_fast_interfaces(
+        42,
+        42,
+        0,
+        vec![(0, test_queue_fast_path(true, 0, None, None))],
+        None,
+        None,
+    );
+    fast_map
+        .get_mut(&42)
+        .expect("fast")
+        .shared_exact_backlog = Some(backlog.clone());
+    let fast_path = fast_map.remove(&42).expect("fast path");
+    let mut binding = BindingWorker::new_for_cos_drain_test(0, 0, 42, root, fast_path);
+    let mut forwarding = forwarding_with_cos_17151();
+    forwarding
+        .cos
+        .interfaces
+        .get_mut(&42)
+        .expect("cos iface")
+        .queues[0]
+        .exact = true;
+    let worker_commands_by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> =
+        BTreeMap::new();
+    let now_ns = 1_000_000_000u64;
+    for _ in 0..4 {
+        binding.tx_pipeline.pending_tx_local.push_back(TxRequest {
+            bytes: vec![0u8; 1500].into(),
+            expected_ports: None,
+            expected_addr_family: libc::AF_INET as u8,
+            expected_protocol: PROTO_TCP,
+            flow_key: None,
+            egress_ifindex: 42,
+            cos_queue_id: Some(0),
+            dscp_rewrite: None,
+            mirror_clone: false,
+            overlap_admissions: None,
+            enqueue_ns: now_ns,
+        });
+    }
+    assert!(backlog.peer_exact_demand_queue_mask(1).is_empty());
+    let mut shared = Vec::new();
+    ingest_cos_pending_tx_with_provenance(
+        &mut binding,
+        &forwarding,
+        now_ns,
+        0,
+        &worker_commands_by_id,
+        true,
+        &mut shared,
+    );
+    assert_eq!(
+        binding.cos.cos_interfaces[&42].queues[0].hot.queued_bytes,
+        4 * 1500
+    );
+    assert!(
+        !backlog.peer_exact_demand_queue_mask(1).is_empty(),
+        "batch ingest must flush exact backlog publish on exit"
+    );
+    assert!(!binding.cos.defer_exact_backlog_publish);
+    assert!(binding.cos.dirty_exact_backlog_ifindexes.is_empty());
+
+    // Standalone enqueue outside batch ingest must still publish immediately.
+    let backlog2 = Arc::new(SharedCoSExactBacklog::new(2));
+    let mut root2 = test_cos_interface_runtime(1_000_000_000);
+    root2.queues[0].config.exact = true;
+    root2.queues[0].config.guarantee_enabled = true;
+    root2.queues[0].hot.tokens = 64 * 1024;
+    let mut fast_map2 = test_cos_fast_interfaces(
+        42,
+        42,
+        0,
+        vec![(0, test_queue_fast_path(true, 0, None, None))],
+        None,
+        None,
+    );
+    fast_map2
+        .get_mut(&42)
+        .expect("fast")
+        .shared_exact_backlog = Some(backlog2.clone());
+    let mut binding2 =
+        BindingWorker::new_for_cos_drain_test(0, 0, 42, root2, fast_map2.remove(&42).unwrap());
+    assert!(backlog2.peer_exact_demand_queue_mask(1).is_empty());
+    assert!(
+        crate::afxdp::tx::cos_classify::enqueue_cos_item_for_test(
+            &mut binding2,
+            42,
+            0,
+            test_cos_item(1500),
+            now_ns,
+        )
+        .is_ok(),
+        "standalone exact enqueue accepted"
+    );
+    assert!(
+        !backlog2.peer_exact_demand_queue_mask(1).is_empty(),
+        "standalone enqueue must publish exact backlog immediately"
+    );
+}

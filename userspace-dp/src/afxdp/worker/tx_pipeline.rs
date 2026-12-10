@@ -72,7 +72,7 @@ pub(crate) struct WorkerTxPipeline {
     /// saturating gauge of in-flight work.
     pub(crate) outstanding_tx: u32,
     pub(crate) pending_fill_frames: VecDeque<u64>,
-    pub(crate) in_flight_prepared_recycles: FastMap<u64, PreparedTxRecycle>,
+    pub(crate) in_flight_prepared_recycles: InFlightPreparedRecycles,
     /// #9900 F-092 (GPT-2): ownership set for UNTRACKED TX submits (local-TX
     /// + `FreeTxFrame` prepared). Inserted at submit-settle for the
     /// kernel-accepted prefix, removed by the completion else-branch; a
@@ -103,6 +103,12 @@ pub(crate) struct WorkerTxPipeline {
     /// immediately; under `needs_wakeup == false` zerocopy polls it
     /// accumulates exactly the per-kick batch the kernel will see.
     pub(crate) tx_pending_kick_descriptors: u32,
+    /// Phase 3: armed across `drain_pending_tx` so post-commit batch kicks
+    /// coalesce into at most one `maybe_wake_tx(..., false, now_ns)` at drain
+    /// exit (backpressure kicks still fire immediately). Standalone callers
+    /// leave `defer_tx_kick == false` and kick immediately.
+    pub(crate) defer_tx_kick: bool,
+    pub(crate) deferred_tx_kick_pending: bool,
 }
 
 /// #15244 (A61-01): length of the per-binding submit-timestamp
@@ -151,10 +157,12 @@ impl WorkerTxPipeline {
             max_pending_tx: 0,
             outstanding_tx: 0,
             pending_fill_frames: VecDeque::new(),
-            in_flight_prepared_recycles: FastMap::default(),
+            in_flight_prepared_recycles: InFlightPreparedRecycles::default(),
             in_flight_untracked_tx: FastSet::default(),
             tx_submit_ns: Box::new([]),
             tx_pending_kick_descriptors: 0,
+            defer_tx_kick: false,
+            deferred_tx_kick_pending: false,
         }
     }
 

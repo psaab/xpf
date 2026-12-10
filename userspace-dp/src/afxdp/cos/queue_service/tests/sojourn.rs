@@ -199,7 +199,7 @@ fn sojourn_prepared_settle_samples_committed_prefix_exactly_once() {
     let mut free_tx_frames = VecDeque::new();
     let mut pending_fill_frames = VecDeque::new();
     let mut shared_recycles = Vec::new();
-    let mut in_flight_prepared_recycles = FastMap::default();
+    let mut in_flight_prepared_recycles = InFlightPreparedRecycles::default();
     let mut scratch_prepared_tx = Vec::new();
     let build = drain_exact_prepared_items_to_scratch_flow_fair(
         &mut root.queues[0],

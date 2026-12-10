@@ -1199,7 +1199,7 @@ pub(in crate::afxdp) fn revalidate_fabric_established(
 /// unknown RG (0) and unmarked entries never qualify.
 pub(in crate::afxdp) fn revalidate_fabric_established_fresh(
     forwarding: &ForwardingState,
-    forwarding_active_rgs: &std::collections::BTreeSet<i32>,
+    forwarding_active_rgs: &ForwardingActiveRgs,
     fabric_established: bool,
     resolution: ForwardingResolution,
 ) -> bool {

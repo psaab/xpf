@@ -40,6 +40,12 @@ pub use forwarding::NeighborEntry;
 mod tx;
 pub(in crate::afxdp) use tx::*;
 
+// Phase 3: zero-alloc stack RG set + flat direct-indexed UMEM recycle table.
+mod forwarding_active_rgs;
+pub(in crate::afxdp) use forwarding_active_rgs::ForwardingActiveRgs;
+mod prepared_recycle_table;
+pub(in crate::afxdp) use prepared_recycle_table::InFlightPreparedRecycles;
+
 // Issue 68.4: worker / runtime types extracted into types/runtime.rs.
 mod runtime;
 pub(in crate::afxdp) use runtime::*;

@@ -12,8 +12,8 @@ use phase_shaped::drain_phase_drain_cos;
 #[cfg(test)]
 use phase_shaped::{AFTER_INITIAL_DRAIN_HOOK, service_shaped_until_noop};
 use phase_trivial::{
-    drain_phase_finish, drain_phase_ingest_cos, drain_phase_maybe_rekick,
-    drain_phase_reap_completions,
+    drain_phase_finish, drain_phase_flush_tx_kick, drain_phase_ingest_cos,
+    drain_phase_maybe_rekick, drain_phase_reap_completions,
 };
 
 /// Per-tick drain context — references-only, stack-built once
@@ -106,6 +106,9 @@ pub(in crate::afxdp) fn drain_pending_tx(
         now_ns,
     };
 
+    binding.tx_pipeline.defer_tx_kick = true;
+    binding.tx_pipeline.deferred_tx_kick_pending = false;
+
     let mut did_work = drain_phase_reap_completions(binding, shared_recycles);
     drain_phase_maybe_rekick(binding, &ctx);
     drain_phase_ingest_cos(binding, &ctx, shared_recycles);
@@ -125,10 +128,12 @@ pub(in crate::afxdp) fn drain_pending_tx(
     match drain_phase_drain_local_backup(binding, &ctx, shared_recycles, &mut did_work) {
         BackupOutcome::Continue => {}
         BackupOutcome::Return(result) => {
+            drain_phase_flush_tx_kick(binding, ctx.now_ns);
             update_binding_debug_state(binding);
             return result;
         }
     }
+    drain_phase_flush_tx_kick(binding, ctx.now_ns);
     drain_phase_finish(binding, did_work)
 }
 
@@ -383,6 +388,9 @@ pub(super) fn ingest_cos_pending_tx_with_provenance(
         return;
     }
 
+    binding.cos.defer_exact_backlog_publish = true;
+    binding.cos.dirty_exact_backlog_ifindexes.clear();
+
     if !binding.tx_pipeline.pending_tx_prepared.is_empty() {
         let mut pending = core::mem::take(&mut binding.tx_pipeline.pending_tx_prepared);
         process_pending_queue_in_place(&mut pending, |req| {
@@ -553,6 +561,18 @@ pub(super) fn ingest_cos_pending_tx_with_provenance(
     });
     binding.tx_pipeline.pending_tx_local = pending;
     bound_pending_tx_local(binding);
+    flush_deferred_exact_backlog_publishes(binding);
+}
+
+#[inline]
+fn flush_deferred_exact_backlog_publishes(binding: &mut BindingWorker) {
+    binding.cos.defer_exact_backlog_publish = false;
+    let mut dirty = core::mem::take(&mut binding.cos.dirty_exact_backlog_ifindexes);
+    for &ifindex in &dirty {
+        publish_cos_exact_backlog(binding, ifindex);
+    }
+    dirty.clear();
+    binding.cos.dirty_exact_backlog_ifindexes = dirty;
 }
 
 fn process_pending_queue_in_place<T, F>(pending: &mut VecDeque<T>, mut f: F)

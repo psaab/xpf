@@ -8,7 +8,7 @@ use crate::afxdp::PROTO_TCP;
 
 #[test]
 fn remember_prepared_recycle_tracks_only_shared_fill_recycles() {
-    let mut in_flight_prepared_recycles = FastMap::default();
+    let mut in_flight_prepared_recycles = crate::afxdp::InFlightPreparedRecycles::default();
     let mut in_flight_untracked_tx = FastSet::default();
 
     remember_prepared_recycle(

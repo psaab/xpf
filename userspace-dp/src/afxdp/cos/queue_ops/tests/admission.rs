@@ -358,7 +358,7 @@ fn exact_prepared_fifo_boundary_survives_partial_commit() {
     assert!(matches!(build, ExactCoSScratchBuild::Ready));
     assert_eq!(scratch_prepared_tx.len(), 2);
 
-    let mut in_flight_prepared_recycles = FastMap::default();
+    let mut in_flight_prepared_recycles = crate::afxdp::InFlightPreparedRecycles::default();
     let mut in_flight_untracked_tx = crate::afxdp::FastSet::default();
     let (sent_packets, sent_bytes) = settle_exact_prepared_fifo_submission(
         &mut root.queues[0],

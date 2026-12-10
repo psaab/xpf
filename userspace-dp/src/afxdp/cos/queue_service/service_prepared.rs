@@ -222,13 +222,12 @@ pub(super) fn service_exact_prepared_queue_direct(
         sent_packets,
         sent_bytes,
     );
-    maybe_wake_tx_fields(
+    maybe_wake_tx_or_defer_fields(
         &binding.live,
         &binding.xsk,
         &mut binding.timers,
         &mut binding.telemetry,
         &mut binding.tx_pipeline,
-        true,
         now_ns,
     );
     (sent_packets > 0 || sent_bytes > 0).into()
@@ -460,13 +459,12 @@ fn service_exact_prepared_queue_direct_flow_fair(
         sent_packets,
         sent_bytes,
     );
-    maybe_wake_tx_fields(
+    maybe_wake_tx_or_defer_fields(
         &binding.live,
         &binding.xsk,
         &mut binding.timers,
         &mut binding.telemetry,
         &mut binding.tx_pipeline,
-        true,
         now_ns,
     );
     (sent_packets > 0 || sent_bytes > 0).into()

@@ -1290,7 +1290,7 @@ fn settle_miss_prepared_flow_fair_remembers_prefix_only_17186() {
         mk(128, PreparedTxRecycle::FreeTxFrame),
         mk(192, PreparedTxRecycle::FreeTxFrame),
     ];
-    let mut recycles: crate::afxdp::FastMap<u64, PreparedTxRecycle> = Default::default();
+    let mut recycles = InFlightPreparedRecycles::default();
     let mut untracked = crate::afxdp::FastSet::default();
     settle_exact_prepared_scratch_submission_flow_fair_queue_gone(
         &mut scratch,
