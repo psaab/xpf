@@ -939,7 +939,7 @@ fn settle_exact_prepared_fifo_submission_pops_only_committed_prefix() {
     assert!(scratch_prepared_tx.is_empty());
     assert_eq!(
         in_flight_prepared_recycles.get(&64),
-        Some(&PreparedTxRecycle::FillOnSlot(7))
+        Some(PreparedTxRecycle::FillOnSlot(7))
     );
     assert!(!in_flight_prepared_recycles.contains_key(&128));
     assert!(!in_flight_prepared_recycles.contains_key(&192));

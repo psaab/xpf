@@ -14,7 +14,6 @@ use crate::afxdp::{MIRROR_TX_FRAME_RESERVE, TX_BATCH_SIZE, tx_frame_capacity};
 use crate::xsk_ffi::xdp::XdpDesc;
 
 use super::rings::{maybe_wake_tx, maybe_wake_tx_or_defer, reap_tx_completions};
-use super::stats::stamp_submits;
 
 /// TX submit outcome error (#4971). Both payloads are `Copy` C-like
 /// reason codes, NOT `String`s: the expected-backpressure retry path
@@ -164,6 +163,7 @@ pub(in crate::afxdp) fn recycle_prepared_immediately_with_shared(
     );
 }
 
+#[inline]
 pub(in crate::afxdp) fn remember_prepared_recycle(
     in_flight_prepared_recycles: &mut InFlightPreparedRecycles,
     in_flight_untracked_tx: &mut FastSet<u64>,
@@ -398,16 +398,18 @@ pub(in crate::afxdp) fn transmit_batch(
     // scheduler preemption window between insert and ring submission
     // from inflating the observed latency.
     let ts_submit = monotonic_nanos();
-    stamp_submits(
-        &mut binding.tx_pipeline.tx_submit_ns,
-        binding
-            .scratch
-            .scratch_local_tx
-            .iter()
-            .take(inserted as usize)
-            .map(|(offset, _)| *offset),
-        ts_submit,
-    );
+    binding
+        .tx_pipeline
+        .in_flight_prepared_recycles
+        .stamp_submits(
+            binding
+                .scratch
+                .scratch_local_tx
+                .iter()
+                .take(inserted as usize)
+                .map(|(offset, _)| *offset),
+            ts_submit,
+        );
     // #16242: descriptors-per-commit sample for this ring commit.
     crate::afxdp::tx::record_tx_commit(binding, inserted);
 

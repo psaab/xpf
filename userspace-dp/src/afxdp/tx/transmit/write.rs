@@ -15,8 +15,6 @@ use crate::afxdp::neighbor::monotonic_nanos;
 use crate::afxdp::worker::BindingWorker;
 use crate::xsk_ffi::xdp::XdpDesc;
 
-use super::super::stats::stamp_submits;
-
 #[inline]
 pub(super) fn reserve_and_write_descriptors(binding: &mut BindingWorker) -> u32 {
     let mut writer = binding
@@ -46,16 +44,18 @@ pub(super) fn reserve_and_write_descriptors(binding: &mut BindingWorker) -> u32 
     // continuation variant). Post-commit stamping ensures we measure
     // kernel-visible submit time, not the pre-submit planning window.
     let ts_submit = monotonic_nanos();
-    stamp_submits(
-        &mut binding.tx_pipeline.tx_submit_ns,
-        binding
-            .scratch
-            .scratch_prepared_tx
-            .iter()
-            .take(inserted as usize)
-            .map(|req| req.offset),
-        ts_submit,
-    );
+    binding
+        .tx_pipeline
+        .in_flight_prepared_recycles
+        .stamp_submits(
+            binding
+                .scratch
+                .scratch_prepared_tx
+                .iter()
+                .take(inserted as usize)
+                .map(|req| req.offset),
+            ts_submit,
+        );
     // #16242: descriptors-per-commit sample for this ring commit.
     crate::afxdp::tx::record_tx_commit(binding, inserted);
     inserted

@@ -9,6 +9,7 @@ use crate::afxdp::types::{
     CoSPendingTxItem, CoSQueuePopSnapshot, CoSQueueRuntime, ExactDemandQueueMask, FlowFairState,
 };
 use crate::afxdp::TX_BATCH_SIZE;
+#[cfg(test)]
 use crate::session::SessionKey;
 
 use super::flow_hash::{cos_flow_bucket_index, cos_flow_hash_seed_from_os, cos_item_flow_key};
@@ -32,6 +33,8 @@ mod drain;
 // finish-time math; the helpers are available for future call sites
 // that don't have an active `ff` borrow.
 pub(in crate::afxdp) mod active_buckets;
+use accounting::{account_cos_queue_flow_dequeue_bucket, account_cos_queue_flow_enqueue_bucket};
+#[cfg(test)]
 use accounting::{account_cos_queue_flow_dequeue, account_cos_queue_flow_enqueue};
 pub(in crate::afxdp) use drain::{
     cos_queue_clear_orphan_snapshot_after_drop, cos_queue_drain_all,
@@ -49,7 +52,9 @@ mod push;
 #[cfg(test)]
 pub(in crate::afxdp) use pop::{cos_queue_pop_front, cos_queue_pop_front_with_cap};
 pub(in crate::afxdp) use pop::{cos_queue_pop_front_no_snapshot, cos_queue_pop_known_bucket};
-pub(in crate::afxdp) use push::{cos_queue_push_back, cos_queue_push_front};
+pub(in crate::afxdp) use push::{
+    cos_queue_push_back, cos_queue_push_back_with_bucket, cos_queue_push_front,
+};
 
 #[inline]
 pub(in crate::afxdp) fn cos_queue_is_empty(queue: &CoSQueueRuntime) -> bool {

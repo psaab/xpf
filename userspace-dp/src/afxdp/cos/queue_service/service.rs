@@ -176,16 +176,18 @@ pub(super) fn service_exact_local_queue_direct(
     // usize)`) is stamped — the retry tail returns to
     // `free_tx_frames` and MUST NOT be stamped.
     let ts_submit = monotonic_nanos();
-    stamp_submits(
-        &mut binding.tx_pipeline.tx_submit_ns,
-        binding
-            .scratch
-            .scratch_exact_local_tx
-            .iter()
-            .take(inserted as usize)
-            .map(|req| req.offset),
-        ts_submit,
-    );
+    binding
+        .tx_pipeline
+        .in_flight_prepared_recycles
+        .stamp_submits(
+            binding
+                .scratch
+                .scratch_exact_local_tx
+                .iter()
+                .take(inserted as usize)
+                .map(|req| req.offset),
+            ts_submit,
+        );
     // #16242: descriptors-per-commit sample for this ring commit.
     crate::afxdp::tx::record_tx_commit_fields(&binding.live, &mut binding.tx_pipeline, inserted);
 
@@ -440,16 +442,18 @@ fn service_exact_local_queue_direct_flow_fair(
     // post-commit prevents a preemption window between `insert` and
     // ring submit from being attributed to submit→completion latency.
     let ts_submit = monotonic_nanos();
-    stamp_submits(
-        &mut binding.tx_pipeline.tx_submit_ns,
-        binding
-            .scratch
-            .scratch_local_tx
-            .iter()
-            .take(inserted as usize)
-            .map(|(offset, _)| *offset),
-        ts_submit,
-    );
+    binding
+        .tx_pipeline
+        .in_flight_prepared_recycles
+        .stamp_submits(
+            binding
+                .scratch
+                .scratch_local_tx
+                .iter()
+                .take(inserted as usize)
+                .map(|(offset, _)| *offset),
+            ts_submit,
+        );
     // #16242: descriptors-per-commit sample for this ring commit.
     crate::afxdp::tx::record_tx_commit_fields(&binding.live, &mut binding.tx_pipeline, inserted);
 

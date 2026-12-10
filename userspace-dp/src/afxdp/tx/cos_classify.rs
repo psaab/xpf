@@ -8,10 +8,9 @@ use crate::afxdp::mirror::MIRROR_TX_FRAME_RESERVE;
 #[path = "cos_classify_ba.rs"]
 mod ba;
 use ba::{
-    BaIngressTrust, ba_ingress_trust_for_packet, resolve_cos_class_lp_rewrite,
-    resolve_cos_priority_class_lp_rewrite,
-    resolve_trusted_ba_class_queue_id,
-    resolve_trusted_ba_queue_id,
+    BaIngressTrust, ba_ingress_trust_for_packet, ba_ingress_trust_for_packet_with_logical,
+    resolve_cos_class_lp_rewrite, resolve_cos_priority_class_lp_rewrite,
+    resolve_trusted_ba_class_queue_id, resolve_trusted_ba_queue_id,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -937,6 +936,7 @@ fn resolve_cached_cos_tx_selection_impl(
 /// returns the packet's queue and the `(queue, loss-priority)` rewrite, if one
 /// is configured. The caller retains cached filter rewrite precedence and does
 /// not fall back to a seed CoS rewrite when this lookup has no result.
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(in crate::afxdp) fn reclassify_cached_ba_queue_and_lp_rewrite(
     forwarding: &ForwardingState,
     egress_ifindex: i32,
@@ -947,19 +947,45 @@ pub(in crate::afxdp) fn reclassify_cached_ba_queue_and_lp_rewrite(
     ingress_vlan_id: u16,
     fabric_ingress_ifindex: u32,
 ) -> Option<(u8, Option<u8>)> {
+    let logical_ifindex = resolve_ingress_logical_ifindex(
+        forwarding,
+        ingress_ifindex as i32,
+        ingress_vlan_id,
+    )
+    .unwrap_or(ingress_ifindex as i32);
+    reclassify_cached_ba_queue_and_lp_rewrite_with_logical(
+        forwarding,
+        egress_ifindex,
+        dscp,
+        ingress_pcp,
+        ingress_vlan_present,
+        ingress_ifindex,
+        fabric_ingress_ifindex,
+        logical_ifindex,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+pub(in crate::afxdp) fn reclassify_cached_ba_queue_and_lp_rewrite_with_logical(
+    forwarding: &ForwardingState,
+    egress_ifindex: i32,
+    dscp: u8,
+    ingress_pcp: u8,
+    ingress_vlan_present: bool,
+    ingress_ifindex: u32,
+    fabric_ingress_ifindex: u32,
+    logical_ifindex: i32,
+) -> Option<(u8, Option<u8>)> {
     forwarding
         .cos
         .interfaces
         .get(&egress_ifindex)
         .and_then(|iface| {
-            let trust = ba_ingress_trust_for_packet(
+            let trust = ba_ingress_trust_for_packet_with_logical(
                 forwarding,
-                UserspaceDpMeta {
-                    ingress_ifindex,
-                    ingress_vlan_id,
-                    fabric_ingress_ifindex,
-                    ..Default::default()
-                },
+                ingress_ifindex,
+                fabric_ingress_ifindex,
+                logical_ifindex,
             );
             let queue_id = resolve_trusted_ba_queue_id(
                 forwarding,
@@ -1014,14 +1040,44 @@ pub(in crate::afxdp) fn reclassify_cached_cos_lp_rewrite(
     fabric_ingress_ifindex: u32,
     filter_class_queue_id: Option<u8>,
 ) -> Option<u8> {
-    let trust = ba_ingress_trust_for_packet(
+    let logical_ifindex = resolve_ingress_logical_ifindex(
         forwarding,
-        UserspaceDpMeta {
-            ingress_ifindex,
-            ingress_vlan_id,
-            fabric_ingress_ifindex,
-            ..Default::default()
-        },
+        ingress_ifindex as i32,
+        ingress_vlan_id,
+    )
+    .unwrap_or(ingress_ifindex as i32);
+    reclassify_cached_cos_lp_rewrite_with_logical(
+        forwarding,
+        egress_ifindex,
+        queue_id,
+        dscp,
+        ingress_pcp,
+        ingress_vlan_present,
+        ingress_ifindex,
+        fabric_ingress_ifindex,
+        logical_ifindex,
+        filter_class_queue_id,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+pub(in crate::afxdp) fn reclassify_cached_cos_lp_rewrite_with_logical(
+    forwarding: &ForwardingState,
+    egress_ifindex: i32,
+    queue_id: u8,
+    dscp: u8,
+    ingress_pcp: u8,
+    ingress_vlan_present: bool,
+    ingress_ifindex: u32,
+    fabric_ingress_ifindex: u32,
+    logical_ifindex: i32,
+    filter_class_queue_id: Option<u8>,
+) -> Option<u8> {
+    let trust = ba_ingress_trust_for_packet_with_logical(
+        forwarding,
+        ingress_ifindex,
+        fabric_ingress_ifindex,
+        logical_ifindex,
     );
     // #13968/#14636/#16506: the pinned queue may be the clamped default for
     // an unmaterialized class; key the LP rewrite ONLY by the final
@@ -2033,6 +2089,7 @@ pub(super) fn prepare_local_request_for_cos(
     Ok(req.into_prepared_request(offset, PreparedTxRecycle::FreeTxFrame))
 }
 
+#[inline]
 pub(super) fn enqueue_prepared_into_cos(
     binding: &mut BindingWorker,
     forwarding: &ForwardingState,
@@ -2044,29 +2101,27 @@ pub(super) fn enqueue_prepared_into_cos(
     if !ensure_cos_interface_runtime(binding, forwarding, egress_ifindex, now_ns) {
         return Err(req);
     }
-    // #19096: route an oversize prepared request directly to `enqueue_cos_item`
-    // so it is dropped and recycled as `PreparedFrameExceedsCapacity` without
-    // copying >`tx_frame_capacity()` bytes out of UMEM on a local-mode queue.
-    if req.len as usize > tx_frame_capacity()
-        || binding
-            .cos
-            .cos_interfaces
-            .get(&egress_ifindex)
-            .is_some_and(|root| cos_queue_accepts_prepared(root, req.cos_queue_id))
-    {
-        let item_len = req.len as u64;
-        match enqueue_cos_item(
-            binding,
-            egress_ifindex,
-            req.cos_queue_id,
-            item_len,
-            CoSPendingTxItem::Prepared(req),
-            now_ns,
-            shared_recycles.as_deref_mut(),
-        ) {
-            Ok(()) => return Ok(()),
-            Err(CoSPendingTxItem::Prepared(req)) => return Err(req),
-            Err(CoSPendingTxItem::Local(_)) => unreachable!("prepared request returned local item"),
+    // Single `cos_interfaces` lookup + `resolve_cos_queue_idx` on the fast
+    // prepared-only path; falls back to Local copy only when the target queue
+    // currently holds local items (`local_item_count > 0`) and `len` fits one
+    // UMEM frame (#19096).
+    let item_len = req.len as u64;
+    match enqueue_cos_item_inner(
+        binding,
+        egress_ifindex,
+        req.cos_queue_id,
+        item_len,
+        CoSPendingTxItem::Prepared(req),
+        now_ns,
+        shared_recycles.as_deref_mut(),
+        true,
+    ) {
+        CosEnqueueOutcome::Accepted => return Ok(()),
+        CosEnqueueOutcome::NoQueue(CoSPendingTxItem::Prepared(req)) => return Err(req),
+        CosEnqueueOutcome::NeedsLocalFallback(CoSPendingTxItem::Prepared(r)) => req = r,
+        CosEnqueueOutcome::NoQueue(CoSPendingTxItem::Local(_))
+        | CosEnqueueOutcome::NeedsLocalFallback(CoSPendingTxItem::Local(_)) => {
+            unreachable!("prepared request returned local item")
         }
     }
 
@@ -2079,7 +2134,7 @@ pub(super) fn enqueue_prepared_into_cos(
     // local head item can block behind prepared frames that are holding every
     // free TX frame on the owner binding.
     let item_len = local_req.bytes.len() as u64;
-    match enqueue_cos_item(
+    match enqueue_cos_item_inner(
         binding,
         egress_ifindex,
         local_req.cos_queue_id,
@@ -2087,16 +2142,19 @@ pub(super) fn enqueue_prepared_into_cos(
         CoSPendingTxItem::Local(local_req),
         now_ns,
         shared_recycles.as_deref_mut(),
+        false,
     ) {
-        Ok(()) => {
+        CosEnqueueOutcome::Accepted => {
             recycle_prepared_immediately_with_shared(binding, &req, shared_recycles.as_deref_mut());
             Ok(())
         }
-        Err(CoSPendingTxItem::Local(mut local_req)) => {
+        CosEnqueueOutcome::NoQueue(CoSPendingTxItem::Local(mut local_req))
+        | CosEnqueueOutcome::NeedsLocalFallback(CoSPendingTxItem::Local(mut local_req)) => {
             req.overlap_admissions = local_req.overlap_admissions.take();
             Err(req)
         }
-        Err(CoSPendingTxItem::Prepared(_)) => {
+        CosEnqueueOutcome::NoQueue(CoSPendingTxItem::Prepared(_))
+        | CosEnqueueOutcome::NeedsLocalFallback(CoSPendingTxItem::Prepared(_)) => {
             unreachable!("prepared queueing converted to local request")
         }
     }
@@ -2384,15 +2442,71 @@ fn drop_oversize_cos_item(
     binding.live.set_error(reason.message());
 }
 
+enum CosEnqueueOutcome {
+    Accepted,
+    NoQueue(CoSPendingTxItem),
+    NeedsLocalFallback(CoSPendingTxItem),
+}
+
+#[cold]
+#[inline(never)]
+fn handle_cos_enqueue_drop(
+    binding: &mut BindingWorker,
+    recycle: Option<(PreparedTxRecycle, u64)>,
+    mut shared_recycles: Option<&mut Vec<(u32, u64)>>,
+) {
+    if let Some((recycle, offset)) = recycle {
+        recycle_cancelled_prepared_offset_with_shared(
+            &mut binding.tx_pipeline.free_tx_frames,
+            &mut binding.tx_pipeline.pending_fill_frames,
+            shared_recycles.as_deref_mut(),
+            binding.slot,
+            recycle,
+            offset,
+        );
+    }
+    // #804 / #hb166 T-6(g): CoS admission drop is designed shaping, counted
+    // on `dbg_cos_queue_overflow` without inflating `tx_errors` or allocating.
+    binding.telemetry.dbg_cos_queue_overflow += 1;
+}
+
+#[inline]
 fn enqueue_cos_item(
+    binding: &mut BindingWorker,
+    egress_ifindex: i32,
+    requested_queue: Option<u8>,
+    item_len: u64,
+    item: CoSPendingTxItem,
+    now_ns: u64,
+    shared_recycles: Option<&mut Vec<(u32, u64)>>,
+) -> Result<(), CoSPendingTxItem> {
+    match enqueue_cos_item_inner(
+        binding,
+        egress_ifindex,
+        requested_queue,
+        item_len,
+        item,
+        now_ns,
+        shared_recycles,
+        false,
+    ) {
+        CosEnqueueOutcome::Accepted => Ok(()),
+        CosEnqueueOutcome::NoQueue(item) | CosEnqueueOutcome::NeedsLocalFallback(item) => Err(item),
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn enqueue_cos_item_inner(
     binding: &mut BindingWorker,
     egress_ifindex: i32,
     requested_queue: Option<u8>,
     item_len: u64,
     mut item: CoSPendingTxItem,
     now_ns: u64,
-    mut shared_recycles: Option<&mut Vec<(u32, u64)>>,
-) -> Result<(), CoSPendingTxItem> {
+    shared_recycles: Option<&mut Vec<(u32, u64)>>,
+    require_prepared_mode: bool,
+) -> CosEnqueueOutcome {
     debug_assert_eq!(item_len, crate::afxdp::cos::cos_item_len(&item));
     if item_len > tx_frame_capacity() as u64 {
         let has_queue = binding
@@ -2402,19 +2516,13 @@ fn enqueue_cos_item(
             .and_then(|root| resolve_cos_queue_idx(root, requested_queue))
             .is_some();
         if !has_queue {
-            return Err(item);
+            return CosEnqueueOutcome::NoQueue(item);
         }
         drop_oversize_cos_item(binding, item, shared_recycles);
-        return Ok(());
+        return CosEnqueueOutcome::Accepted;
     }
     // #1829 Phase 1: stamp the CoS enqueue timestamp at the single
-    // admission choke point. Every item entering a CoS queue passes
-    // through here exactly once per admission attempt; promote
-    // migrations and pop->push_front rollbacks re-insert via
-    // `cos_queue_push_back`/`cos_queue_push_front` directly and
-    // therefore keep the ORIGINAL stamp (correct for sojourn). One
-    // u64 store from the already-threaded pass `now_ns` -- no clock
-    // syscall (#1734).
+    // admission choke point.
     match &mut item {
         CoSPendingTxItem::Local(req) => req.enqueue_ns = now_ns,
         CoSPendingTxItem::Prepared(req) => req.enqueue_ns = now_ns,
@@ -2422,33 +2530,20 @@ fn enqueue_cos_item(
     let mut root_became_nonempty = false;
     let mut accepted_exact = false;
     let (accepted, _queue_id, recycle) = {
-        // Split-borrow: `umem` sits alongside `cos_interfaces` on
-        // `BindingWorker`, so we can take a shared borrow on the umem
-        // field while holding `&mut binding.cos.cos_interfaces` for the
-        // admission-gate block. The Prepared-variant ECN marker
-        // (#727) needs this to mutate frame bytes in the UMEM
-        // in-place; the admission gate runs strictly before the
-        // frame is enqueued, so nothing else in the system observes
-        // the bytes concurrently. Both fields are borrowed explicitly
-        // here so the borrow checker keeps us honest.
         let umem_ref = &binding.umem;
         let umem = umem_ref.area();
         let fallback_rx_fill_frames = binding.rx_fill_frames;
         let Some(root) = binding.cos.cos_interfaces.get_mut(&egress_ifindex) else {
-            return Err(item);
+            return CosEnqueueOutcome::NoQueue(item);
         };
-        // #hb166 T-4: `resolve_cos_queue_idx` always returns a `position()` into
-        // `root.queues` (or `None` only when the interface has no queues at
-        // all), so the resolved index is in-bounds by construction. The prior
-        // `if queue_idx >= root.queues.len() { queue_idx = 0; }` clamp was
-        // dead code that implied a fallback the resolver did not actually
-        // provide for an unmaterialized requested queue — the real fallback now
-        // lives inside `resolve_cos_queue_idx` (default-queue substitution).
         let Some(queue_idx) = resolve_cos_queue_idx(root, requested_queue) else {
-            return Err(item);
+            return CosEnqueueOutcome::NoQueue(item);
         };
         let root_was_empty = root.nonempty_queues == 0;
         let queue = &mut root.queues[queue_idx];
+        if require_prepared_mode && queue.hot.local_item_count != 0 {
+            return CosEnqueueOutcome::NeedsLocalFallback(item);
+        }
         // #19311: ensure the queue carries this binding's UMEM fill-frame
         // ledger (already attached at runtime materialization in production;
         // lazy fallback covers synthetic test runtimes inserted directly into
@@ -2590,7 +2685,8 @@ fn enqueue_cos_item(
                 .as_ref()
                 .map_or(0, |ff| ff.active_flow_buckets);
             queue.hot.queued_bytes = queue.hot.queued_bytes.saturating_add(item_len);
-            cos_queue_push_back(queue, item);
+            let known_bucket = queue.flow_fair().then_some(flow_bucket);
+            crate::afxdp::cos::cos_queue_push_back_with_bucket(queue, item, known_bucket);
             accepted_exact = queue.config.exact;
             let q_priority = queue.config.priority;
             let flow_buckets_changed = queue
@@ -2644,34 +2740,10 @@ fn enqueue_cos_item(
                 publish_cos_exact_backlog(binding, egress_ifindex);
             }
         }
-        return Ok(());
+        return CosEnqueueOutcome::Accepted;
     }
-    if let Some((recycle, offset)) = recycle {
-        recycle_cancelled_prepared_offset_with_shared(
-            &mut binding.tx_pipeline.free_tx_frames,
-            &mut binding.tx_pipeline.pending_fill_frames,
-            shared_recycles.as_deref_mut(),
-            binding.slot,
-            recycle,
-            offset,
-        );
-    }
-    // #804: CoS admission overflow — NOT bound-pending. Pre-#804 this
-    // site incremented `dbg_pending_overflow` which conflated it with
-    // the bound-pending FIFO evict sites; the two are now tracked on
-    // separate counters so operators can disambiguate CoS shaping
-    // pressure from bound-pending pressure.
-    binding.telemetry.dbg_cos_queue_overflow += 1;
-    // #hb166 T-6(g): a CoS admission drop is DESIGNED shaping, not a TX
-    // error. It is already attributed above to the dedicated per-reason
-    // `admission_flow_share_drops` / `admission_buffer_drops` counters, so
-    // do NOT also inflate the aggregate `tx_errors` (an operator reads a
-    // saturated shaper as a fault) and do NOT allocate a per-drop
-    // `set_error(format!())` String: under a sustained shaping-drop storm
-    // this classify path runs once per excess packet (~1M allocs/sec), a
-    // hot-path-allocation-rule violation (CLAUDE.md). `dbg_cos_queue_overflow`
-    // (plain, non-allocating) keeps the #804 disambiguation signal.
-    Ok(())
+    handle_cos_enqueue_drop(binding, recycle, shared_recycles);
+    CosEnqueueOutcome::Accepted
 }
 
 #[cfg(test)]

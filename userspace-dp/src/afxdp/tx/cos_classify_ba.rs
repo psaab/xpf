@@ -3,7 +3,25 @@ use super::*;
 /// Behavior-aggregate trust from the ingress unit's classifier bindings.
 pub(super) type BaIngressTrust = crate::afxdp::types::CoSIngressClassifierBindings;
 
+#[inline]
+pub(super) fn ba_ingress_trust_with_logical(
+    forwarding: &ForwardingState,
+    ingress_ifindex: u32,
+    logical_ifindex: i32,
+) -> BaIngressTrust {
+    if ingress_ifindex == 0 {
+        return BaIngressTrust::default();
+    }
+    forwarding
+        .cos
+        .ingress_classifier_bindings
+        .get(&logical_ifindex)
+        .copied()
+        .unwrap_or_default()
+}
+
 /// Read the classifier-type bindings from the logical ingress unit.
+#[inline]
 pub(super) fn ba_ingress_trust(
     forwarding: &ForwardingState,
     ingress_ifindex: u32,
@@ -20,12 +38,25 @@ pub(super) fn ba_ingress_trust(
         ingress_vlan_id,
     )
     .unwrap_or(ingress_ifindex as i32);
-    forwarding
-        .cos
-        .ingress_classifier_bindings
-        .get(&logical)
-        .copied()
-        .unwrap_or_default()
+    ba_ingress_trust_with_logical(forwarding, ingress_ifindex, logical)
+}
+
+#[inline]
+pub(super) fn ba_ingress_trust_for_packet_with_logical(
+    forwarding: &ForwardingState,
+    ingress_ifindex: u32,
+    fabric_ingress_ifindex: u32,
+    logical_ifindex: i32,
+) -> BaIngressTrust {
+    if fabric_ingress_ifindex != 0 {
+        return forwarding
+            .cos
+            .ingress_classifier_bindings
+            .get(&(fabric_ingress_ifindex as i32))
+            .copied()
+            .unwrap_or_default();
+    }
+    ba_ingress_trust_with_logical(forwarding, ingress_ifindex, logical_ifindex)
 }
 
 /// Read BA bindings from the validated peer logical unit when the V2 fabric

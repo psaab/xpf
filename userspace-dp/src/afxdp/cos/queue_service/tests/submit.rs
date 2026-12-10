@@ -1299,7 +1299,7 @@ fn settle_miss_prepared_flow_fair_remembers_prefix_only_17186() {
         1,
     );
     assert!(scratch.is_empty());
-    assert_eq!(recycles.get(&64), Some(&PreparedTxRecycle::FillOnSlot(7)), "prefix recycle remembered");
+    assert_eq!(recycles.get(&64), Some(PreparedTxRecycle::FillOnSlot(7)), "prefix recycle remembered");
     assert!(!untracked.contains(&128) && !untracked.contains(&192), "suffix must not be remembered");
     assert!(recycles.get(&128).is_none() && recycles.get(&192).is_none());
 }

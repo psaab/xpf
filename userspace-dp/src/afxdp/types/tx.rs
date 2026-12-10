@@ -21,7 +21,7 @@ pub(in crate::afxdp) struct TxRequest {
     /// Fragment-overlap admission ownership. This is moved through every
     /// local/CoS/prepared queue until the TX ring accepts or drops it.
     pub(in crate::afxdp) overlap_admissions:
-        Option<crate::fragment_overlap::OverlapAdmissionTokens>,
+        Option<Box<crate::fragment_overlap::OverlapAdmissionTokens>>,
     /// #1829 Phase 1: CoS enqueue timestamp (pass-level `now_ns`),
     /// stamped ONCE at the single CoS admission choke point
     /// (`enqueue_cos_item`). 0 means "never CoS-enqueued" (direct TX
@@ -145,7 +145,7 @@ pub(in crate::afxdp) struct PendingForwardRequest {
     pub(in crate::afxdp) nat64_reverse: Option<Nat64ReverseInfo>,
     /// Fragment-overlap admission ownership transferred to TX queues.
     pub(in crate::afxdp) overlap_admissions:
-        Option<crate::fragment_overlap::OverlapAdmissionTokens>,
+        Option<Box<crate::fragment_overlap::OverlapAdmissionTokens>>,
     pub(in crate::afxdp) cos_queue_id: Option<u8>,
     pub(in crate::afxdp) dscp_rewrite: Option<u8>,
     pub(in crate::afxdp) cos_tx_selection_resolved: bool,
@@ -170,7 +170,7 @@ pub(in crate::afxdp) struct PreparedTxRequest {
     pub(in crate::afxdp) flow_key: Option<SessionKey>,
     /// Fragment-overlap admission ownership transferred to TX queues.
     pub(in crate::afxdp) overlap_admissions:
-        Option<crate::fragment_overlap::OverlapAdmissionTokens>,
+        Option<Box<crate::fragment_overlap::OverlapAdmissionTokens>>,
     pub(in crate::afxdp) egress_ifindex: i32,
     pub(in crate::afxdp) cos_queue_id: Option<u8>,
     pub(in crate::afxdp) dscp_rewrite: Option<u8>,
@@ -274,4 +274,36 @@ pub(in crate::afxdp) struct LocalTunnelTxPlan {
     /// `Some` only when provenance is proven; the loop still TXes either way.
     pub(in crate::afxdp) session_entry: Option<SyncedSessionEntry>,
     pub(in crate::afxdp) reverse_session_entry: Option<SyncedSessionEntry>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PreparedTxRequest, TxRequest};
+    use crate::afxdp::types::CoSPendingTxItem;
+
+    #[test]
+    fn prepared_tx_request_and_cos_pending_item_sizes_are_compact() {
+        // Phase 4 D1: boxing `OverlapAdmissionTokens` shrinks PreparedTxRequest
+        // from 304 B -> <= 136 B and CoSPendingTxItem from 312 B -> <= 144 B,
+        // eliminating per-packet 300+ B memmove copies in VecDeque push/pop.
+        let prep_size = core::mem::size_of::<PreparedTxRequest>();
+        let tx_size = core::mem::size_of::<TxRequest>();
+        let item_size = core::mem::size_of::<CoSPendingTxItem>();
+        eprintln!(
+            "PHASE4_SIZES: PreparedTxRequest={prep_size} TxRequest={tx_size} CoSPendingTxItem={item_size} BindingLiveState={}",
+            core::mem::size_of::<crate::afxdp::binding_state::BindingLiveState>(),
+        );
+        assert!(
+            prep_size <= 136,
+            "PreparedTxRequest regressed past 136 B (got {prep_size} B)"
+        );
+        assert!(
+            tx_size <= 136,
+            "TxRequest regressed past 136 B (got {tx_size} B)"
+        );
+        assert!(
+            item_size <= 144,
+            "CoSPendingTxItem regressed past 144 B (got {item_size} B)"
+        );
+    }
 }

@@ -136,16 +136,18 @@ pub(super) fn service_exact_prepared_queue_direct(
     // the moment the ring submission actually landed in the kernel,
     // not the moment before a potential preemption window.
     let ts_submit = monotonic_nanos();
-    stamp_submits(
-        &mut binding.tx_pipeline.tx_submit_ns,
-        binding
-            .scratch
-            .scratch_exact_prepared_tx
-            .iter()
-            .take(inserted as usize)
-            .map(|req| req.offset),
-        ts_submit,
-    );
+    binding
+        .tx_pipeline
+        .in_flight_prepared_recycles
+        .stamp_submits(
+            binding
+                .scratch
+                .scratch_exact_prepared_tx
+                .iter()
+                .take(inserted as usize)
+                .map(|req| req.offset),
+            ts_submit,
+        );
     // #16242: descriptors-per-commit sample for this ring commit.
     crate::afxdp::tx::record_tx_commit_fields(&binding.live, &mut binding.tx_pipeline, inserted);
 
@@ -357,16 +359,18 @@ fn service_exact_prepared_queue_direct_flow_fair(
     // service_exact_prepared_queue_direct_flow_fair variant). See the
     // exact_local variant in service.rs for the preemption-window rationale.
     let ts_submit = monotonic_nanos();
-    stamp_submits(
-        &mut binding.tx_pipeline.tx_submit_ns,
-        binding
-            .scratch
-            .scratch_prepared_tx
-            .iter()
-            .take(inserted as usize)
-            .map(|req| req.offset),
-        ts_submit,
-    );
+    binding
+        .tx_pipeline
+        .in_flight_prepared_recycles
+        .stamp_submits(
+            binding
+                .scratch
+                .scratch_prepared_tx
+                .iter()
+                .take(inserted as usize)
+                .map(|req| req.offset),
+            ts_submit,
+        );
     // #16242: descriptors-per-commit sample for this ring commit.
     crate::afxdp::tx::record_tx_commit_fields(&binding.live, &mut binding.tx_pipeline, inserted);
 

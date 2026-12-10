@@ -24,21 +24,29 @@ pub(super) fn submit_prepared(
     // path — transmit_prepared_queue consumes the successful
     // prefix in-place). Stack array avoids per-batch
     // allocation; only populated for flow-fair queues.
-    let prepared_seed_opt = binding
+    let prepared_ff_opt = binding
         .cos
         .cos_interfaces
         .get(&root_ifindex)
         .and_then(|root| root.queues.get(queue_idx))
-        .and_then(|q| q.flow_fair_state.as_ref())
-        .map(|ff| ff.flow_hash_seed);
+        .and_then(|q| q.flow_fair_state.as_ref());
     let mut sidecar = [(0u16, 0u64); TX_BATCH_SIZE];
-    let sidecar_len = if let Some(seed) = prepared_seed_opt {
+    let sidecar_len = if let Some(ff) = prepared_ff_opt {
+        let seed = ff.flow_hash_seed;
+        let use_snapshots = ff.pop_snapshot_stack.len() == items.len();
         let mut n = 0usize;
         for req in items.iter().take(TX_BATCH_SIZE) {
-            sidecar[n] = (
-                cos_flow_bucket_index(seed, req.flow_key.as_ref()) as u16,
-                req.len as u64,
-            );
+            let bucket = if use_snapshots {
+                let b = ff.pop_snapshot_stack[n].bucket;
+                debug_assert_eq!(
+                    b,
+                    cos_flow_bucket_index(seed, req.flow_key.as_ref()) as u16
+                );
+                b
+            } else {
+                cos_flow_bucket_index(seed, req.flow_key.as_ref()) as u16
+            };
+            sidecar[n] = (bucket, req.len as u64);
             n += 1;
         }
         n

@@ -378,6 +378,7 @@ pub(super) fn is_dns_query_port_flow(flow: &SessionFlow) -> bool {
 }
 
 
+#[inline]
 pub(super) fn resolve_ingress_logical_ifindex(
     forwarding: &ForwardingState,
     ingress_ifindex: i32,
@@ -478,9 +479,20 @@ pub(in crate::afxdp) fn ingress_routing_domain(
     ingress_vlan_id: u16,
     fabric_ingress_zone: Option<u32>,
 ) -> u32 {
-    // Single-bool gate: a deployment with no routing-instance interface
-    // membership never probes either map, so its session identity is
-    // bit-identical to pre-#7160.
+    if !forwarding.has_routing_domains {
+        return 0;
+    }
+    let logical = resolve_ingress_logical_ifindex(forwarding, ingress_ifindex, ingress_vlan_id)
+        .unwrap_or(ingress_ifindex);
+    ingress_routing_domain_with_logical(forwarding, logical, fabric_ingress_zone)
+}
+
+#[inline]
+pub(in crate::afxdp) fn ingress_routing_domain_with_logical(
+    forwarding: &ForwardingState,
+    logical_ifindex: i32,
+    fabric_ingress_zone: Option<u32>,
+) -> u32 {
     if !forwarding.has_routing_domains {
         return 0;
     }
@@ -493,11 +505,9 @@ pub(in crate::afxdp) fn ingress_routing_domain(
             .copied()
             .unwrap_or(crate::session::AMBIGUOUS_FABRIC_DOMAIN_BASE | u32::from(zone));
     }
-    let logical = resolve_ingress_logical_ifindex(forwarding, ingress_ifindex, ingress_vlan_id)
-        .unwrap_or(ingress_ifindex);
     forwarding
         .ifindex_to_routing_domain
-        .get(&logical)
+        .get(&logical_ifindex)
         .copied()
         .unwrap_or(0)
 }

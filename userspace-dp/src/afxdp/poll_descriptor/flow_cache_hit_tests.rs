@@ -542,7 +542,6 @@ fn tx_pipeline() -> WorkerTxPipeline {
         pending_fill_frames: VecDeque::new(),
         in_flight_prepared_recycles: crate::afxdp::InFlightPreparedRecycles::default(),
         in_flight_untracked_tx: FastSet::default(),
-        tx_submit_ns: Vec::new().into_boxed_slice(),
         tx_pending_kick_descriptors: 0,
         defer_tx_kick: false,
         deferred_tx_kick_pending: false,
@@ -1394,6 +1393,7 @@ fn run_stage_seeded(
             &fixture.worker_ctx(),
             &mut last_learned_neighbor,
             &mut telemetry,
+            FlowCacheHitHints::default(),
         );
         if seed.warm_before_measure && first_call {
             inline_tx.ingress.tx_pipeline.pending_tx_prepared.clear();

@@ -102,6 +102,15 @@ fn promote_to_flow_fair(queue: &mut CoSQueueRuntime) {
 
 #[inline]
 pub(in crate::afxdp) fn cos_queue_push_back(queue: &mut CoSQueueRuntime, item: CoSPendingTxItem) {
+    cos_queue_push_back_with_bucket(queue, item, None);
+}
+
+#[inline]
+pub(in crate::afxdp) fn cos_queue_push_back_with_bucket(
+    queue: &mut CoSQueueRuntime,
+    item: CoSPendingTxItem,
+    known_bucket: Option<usize>,
+) {
     // #1735: lazy flow-fair promotion probe (hash-free; see
     // `maybe_promote_best_effort`). Runs FIRST so the rest of this fn
     // observes the post-promotion `flow_fair()` state. On a promoted
@@ -110,8 +119,6 @@ pub(in crate::afxdp) fn cos_queue_push_back(queue: &mut CoSQueueRuntime, item: C
     // the incoming `item` below is then accounted exactly once by the
     // normal path.
     maybe_promote_best_effort(queue, &item);
-    let item_len = cos_item_len(&item);
-    let flow_key = cos_item_flow_key(&item);
     // #774: maintain local_item_count alongside the queue pushes
     // so cos_queue_accepts_prepared becomes O(1). `matches!` on a
     // tagged enum is a single branch; far cheaper than an O(n)
@@ -120,32 +127,36 @@ pub(in crate::afxdp) fn cos_queue_push_back(queue: &mut CoSQueueRuntime, item: C
         queue.hot.local_item_count = queue.hot.local_item_count.saturating_add(1);
     }
     account_cos_queue_fill_frame_insert(queue, cos_item_fill_slot(&item));
-    // #785 Phase 3 — Codex round-3 HIGH + NEW-1: any push_back
-    // invalidates every outstanding pop snapshot. A subsequent
-    // push_front must re-anchor fresh rather than restoring
-    // pre-pop head/tail of a bucket whose state has since changed
-    // underneath us. Cleared in bulk (not per-bucket) because the
-    // cost of a tiny Vec::clear is ~zero and the safety contract is
-    // simpler: after any new enqueue, no rollback can use ANY
-    // snapshot captured before it.
-    if let Some(ff) = queue.flow_fair_state.as_mut() {
-        ff.pop_snapshot_stack.clear();
-    }
-    account_cos_queue_flow_enqueue(queue, flow_key, item_len);
     if !queue.flow_fair() {
         queue.hot.items.push_back(item);
         return;
     }
-    // Invariant: `flow_fair() == true` ↔ `flow_fair_state.is_some()`.
-    // Set together at every promotion / demotion site (admission.rs:508,
-    // tx/test_support.rs enable_/disable_test_flow_fair). A mismatch is
-    // a structural bug — silently dropping the packet would leak
-    // local_item_count and flow accounting; panic instead.
+    let item_len = cos_item_len(&item);
+    // #785 Phase 3 — Codex round-3 HIGH + NEW-1: any push_back
+    // invalidates every outstanding pop snapshot.
+    let bucket = {
+        let ff = queue
+            .flow_fair_state
+            .as_mut()
+            .expect("cos_queue_push_back_with_bucket: flow_fair queue without flow_fair_state");
+        ff.pop_snapshot_stack.clear();
+        match known_bucket {
+            Some(b) => {
+                debug_assert_eq!(
+                    b,
+                    cos_flow_bucket_index(ff.flow_hash_seed, cos_item_flow_key(&item)),
+                    "known_bucket must match flow_hash_seed"
+                );
+                b
+            }
+            None => cos_flow_bucket_index(ff.flow_hash_seed, cos_item_flow_key(&item)),
+        }
+    };
+    account_cos_queue_flow_enqueue_bucket(queue, bucket, item_len);
     let ff = queue
         .flow_fair_state
         .as_mut()
-        .expect("cos_queue_push_back: flow_fair queue without flow_fair_state");
-    let bucket = cos_flow_bucket_index(ff.flow_hash_seed, flow_key);
+        .expect("cos_queue_push_back_with_bucket: flow_fair queue without flow_fair_state");
     let bucket_queue = &mut ff.flow_bucket_items[bucket];
     let was_empty = bucket_queue.is_empty();
     bucket_queue.push_back(item);
@@ -171,7 +182,6 @@ pub(in crate::afxdp) fn cos_queue_push_front(queue: &mut CoSQueueRuntime, item: 
     }
     account_cos_queue_fill_frame_insert(queue, cos_item_fill_slot(&item));
     if !queue.flow_fair() {
-        account_cos_queue_flow_enqueue(queue, flow_key, item_len);
         queue.hot.items.push_front(item);
         return;
     }

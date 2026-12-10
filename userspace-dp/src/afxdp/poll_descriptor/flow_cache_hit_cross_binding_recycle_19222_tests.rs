@@ -184,6 +184,7 @@ fn transit_cross_binding_inline_bound_target_routes_evicted_fill_to_ingress_1922
             &fixture.worker_ctx(),
             &mut last_learned_neighbor,
             &mut telemetry,
+            FlowCacheHitHints::default(),
         );
         assert!(matches!(warm_outcome, FlowCacheOutcome::Consumed));
     }
@@ -253,6 +254,7 @@ fn transit_cross_binding_inline_bound_target_routes_evicted_fill_to_ingress_1922
             &fixture.worker_ctx(),
             &mut last_learned_neighbor,
             &mut telemetry,
+            FlowCacheHitHints::default(),
         )
     });
 
@@ -466,6 +468,7 @@ fn transit_cross_binding_inline_bound_target_conserves_frames_across_three_bindi
             &fixture.worker_ctx(),
             &mut last_learned_neighbor,
             &mut telemetry,
+            FlowCacheHitHints::default(),
         );
         assert!(matches!(outcome, FlowCacheOutcome::Consumed));
     }
@@ -678,6 +681,7 @@ fn transit_cross_binding_inline_bound_target_unknown_slot_respects_region_policy
             &fixture.worker_ctx(),
             &mut last_learned_neighbor,
             &mut telemetry,
+            FlowCacheHitHints::default(),
         );
         assert!(matches!(outcome, FlowCacheOutcome::Consumed));
         assert_eq!(
@@ -800,6 +804,7 @@ fn transit_cross_binding_inline_bound_target_unknown_slot_respects_region_policy
             &fixture.worker_ctx(),
             &mut last_learned_neighbor,
             &mut telemetry,
+            FlowCacheHitHints::default(),
         );
         assert!(matches!(outcome, FlowCacheOutcome::Consumed));
         assert!(
@@ -960,6 +965,7 @@ fn transit_cross_binding_inline_bound_target_left_target_routes_right_sibling_an
             &fixture.worker_ctx(),
             &mut last_learned_neighbor,
             &mut telemetry,
+            FlowCacheHitHints::default(),
         );
         assert!(matches!(outcome, FlowCacheOutcome::Consumed));
     }

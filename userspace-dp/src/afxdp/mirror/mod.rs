@@ -62,23 +62,31 @@ pub(in crate::afxdp) fn resolve_mirror_config(
     ingress_ifindex: i32,
     ingress_vlan_id: u16,
 ) -> Option<MirrorRuntimeConfig> {
+    if forwarding.mirror_configs.is_empty() && forwarding.mirror_configs_scoped.is_empty() {
+        return None;
+    }
     let logical_ifindex =
         resolve_ingress_logical_ifindex(forwarding, ingress_ifindex, ingress_vlan_id)
             .filter(|ifindex| *ifindex > 0)
             .unwrap_or(ingress_ifindex);
-    // #15113: a unit-scoped row matches only its own VID. It wins over
-    // the bare fallback on the same bind port; a different VID must
-    // not fall through to a unit-0 row keyed by the shared ifindex.
-    // VID 0 also covers the native VID: ingress_logical resolution
-    // maps native traffic to its unit, whose scoped row is keyed by
-    // the parent bind ifindex here, so check both the raw and the
-    // logical bind keys at VID 0 and at the packet VID.
-    // #16063: a unit-scoped row whose (ifindex, VID) is shared by
-    // sibling tunnel units is never published by the Go builder (it
-    // refuses the input), so a scoped row here always keys a unit the
-    // packet's VID + logical resolution can identify (VLAN units, unit
-    // 0). Match the packet's unit when its logical ingress is a unit
-    // row; otherwise fall through to the bare table only.
+    resolve_mirror_config_with_logical(forwarding, ingress_ifindex, ingress_vlan_id, logical_ifindex)
+}
+
+#[inline]
+pub(in crate::afxdp) fn resolve_mirror_config_with_logical(
+    forwarding: &ForwardingState,
+    ingress_ifindex: i32,
+    ingress_vlan_id: u16,
+    logical_ifindex: i32,
+) -> Option<MirrorRuntimeConfig> {
+    if forwarding.mirror_configs.is_empty() && forwarding.mirror_configs_scoped.is_empty() {
+        return None;
+    }
+    let logical_ifindex = if logical_ifindex > 0 {
+        logical_ifindex
+    } else {
+        ingress_ifindex
+    };
     let unit = forwarding
         .ingress_unit_by_logical
         .get(&logical_ifindex)
@@ -96,9 +104,6 @@ pub(in crate::afxdp) fn resolve_mirror_config(
             return Some(*cfg);
         }
     }
-    // Scoped rows live only in the scoped map, so the bare fallback
-    // below cannot return one: pre-fix the unit-0 row lived in the
-    // bare map under the shared ifindex and captured every VID.
     forwarding
         .mirror_configs
         .get(&logical_ifindex)

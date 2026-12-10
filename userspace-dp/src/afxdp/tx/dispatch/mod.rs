@@ -884,7 +884,7 @@ pub(in crate::afxdp) fn enqueue_forwarded_ptb_reply(
 struct CopyFallbackInputs<'a> {
     source_frame: &'a [u8],
     request: &'a PendingForwardRequest,
-    overlap_admissions: Option<crate::fragment_overlap::OverlapAdmissionTokens>,
+    overlap_admissions: Option<Box<crate::fragment_overlap::OverlapAdmissionTokens>>,
     expected_ports: Option<(u16, u16)>,
     is_nat64: bool,
     forwarding: &'a ForwardingState,
@@ -2642,7 +2642,10 @@ fn nat64_tunnel_is_encapsulable(forwarding: &ForwardingState, tunnel_endpoint_id
 /// forward, while tunnel transport MTUs are composed after encapsulation-aware
 /// conversion in `post_transform_inner_mtu`.
 #[inline(always)]
-fn forwarded_egress_mtu(decision: &SessionDecision, forwarding: &ForwardingState) -> usize {
+pub(in crate::afxdp) fn forwarded_egress_mtu(
+    decision: &SessionDecision,
+    forwarding: &ForwardingState,
+) -> usize {
     let interface_mtu = forwarding
         .egress
         .get(&decision.resolution.egress_ifindex)
@@ -2745,6 +2748,17 @@ pub(in crate::afxdp) fn flow_cache_hit_requires_pending_forward(
     decision: &SessionDecision,
     forwarding: &ForwardingState,
 ) -> bool {
+    let mtu = forwarded_egress_mtu(decision, forwarding);
+    flow_cache_hit_requires_pending_forward_with_mtu(frame, meta, decision, mtu)
+}
+
+#[inline(always)]
+pub(in crate::afxdp) fn flow_cache_hit_requires_pending_forward_with_mtu(
+    frame: &[u8],
+    meta: impl Into<ForwardPacketMeta>,
+    decision: &SessionDecision,
+    egress_mtu: usize,
+) -> bool {
     let meta = meta.into();
     if decision.nat.nat64
         || decision.resolution.tunnel_endpoint_id != 0
@@ -2759,12 +2773,7 @@ pub(in crate::afxdp) fn flow_cache_hit_requires_pending_forward(
         return false;
     };
     !matches!(
-        forwarded_egress_mtu_decision(
-            frame,
-            l3_offset,
-            meta.addr_family,
-            forwarded_egress_mtu(decision, forwarding),
-        ),
+        forwarded_egress_mtu_decision(frame, l3_offset, meta.addr_family, egress_mtu),
         EgressMtuDecision::Forward
     )
 }

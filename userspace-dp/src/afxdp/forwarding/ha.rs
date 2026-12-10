@@ -527,6 +527,39 @@ pub(in crate::afxdp) fn cached_flow_decision_invalid_reason_for_cached_flow(
     resolution: ForwardingResolution,
     destination_owner_rg: impl FnOnce() -> i32,
 ) -> Option<CachedDecisionInvalid> {
+    cached_flow_decision_invalid_reason_for_cached_flow_with_egress_rg(
+        forwarding,
+        ha_state,
+        dynamic_neighbors,
+        now_secs,
+        cached_owner_rg_id,
+        fabric_ingress,
+        fabric_link_ingress,
+        flow_key,
+        target_ip,
+        install_table,
+        resolution,
+        None,
+        destination_owner_rg,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+pub(in crate::afxdp) fn cached_flow_decision_invalid_reason_for_cached_flow_with_egress_rg(
+    forwarding: &ForwardingState,
+    ha_state: &BTreeMap<i32, HAGroupRuntime>,
+    dynamic_neighbors: &Arc<ShardedNeighborMap>,
+    now_secs: u64,
+    cached_owner_rg_id: i32,
+    fabric_ingress: bool,
+    fabric_link_ingress: bool,
+    flow_key: Option<&crate::session::SessionKey>,
+    target_ip: IpAddr,
+    install_table: Option<&str>,
+    resolution: ForwardingResolution,
+    memoized_egress_owner_rg: Option<i32>,
+    destination_owner_rg: impl FnOnce() -> i32,
+) -> Option<CachedDecisionInvalid> {
     cached_flow_decision_invalid_reason_inner(
         forwarding,
         ha_state,
@@ -538,6 +571,7 @@ pub(in crate::afxdp) fn cached_flow_decision_invalid_reason_for_cached_flow(
         target_ip,
         install_table,
         resolution,
+        memoized_egress_owner_rg,
         destination_owner_rg,
     )
 }
@@ -565,6 +599,7 @@ pub(in crate::afxdp) fn cached_flow_decision_invalid_reason(
         target_ip,
         install_table,
         resolution,
+        None,
         || {
             crate::afxdp::session_glue::connected_owner_rg_for_target_in_table(
                 forwarding,
@@ -587,8 +622,61 @@ fn cached_flow_decision_invalid_reason_inner(
     target_ip: IpAddr,
     install_table: Option<&str>,
     resolution: ForwardingResolution,
+    memoized_egress_owner_rg: Option<i32>,
     destination_owner_rg: impl FnOnce() -> i32,
 ) -> Option<CachedDecisionInvalid> {
+    // Phase 4: for clustered non-tunnel ForwardCandidate hits (the 99.9%
+    // established-flow fast path), reuse the caller's publish_epoch-memoized
+    // `egress_owner_rg` and deduplicate live `ha_state.get` lookups across the
+    // egress / seed-owner / destination-owner / enforce arms (1 BTreeMap probe
+    // instead of 4 when they name the same RG; live HA activeness is NEVER
+    // cached across packets).
+    if resolution.disposition == ForwardingDisposition::ForwardCandidate
+        && resolution.tunnel_endpoint_id == 0
+    {
+        let egress_rg = memoized_egress_owner_rg
+            .unwrap_or_else(|| owner_rg_for_resolution(forwarding, resolution));
+        if ha_state.is_empty() {
+            // Standalone node: departure arms never fire; enforce only rejects
+            // positive egress_rg absent from ha_state (matching enforce_ha_resolution_snapshot).
+            if egress_rg > 0 {
+                return Some(CachedDecisionInvalid::EnforceChanged);
+            }
+            return None;
+        }
+        let mut checked_rg: i32 = 0;
+        let mut checked_active = false;
+        let mut rg_is_active = |rg: i32| -> bool {
+            if rg == checked_rg && checked_rg > 0 {
+                return checked_active;
+            }
+            let active = ha_state
+                .get(&rg)
+                .is_some_and(|group| group.is_forwarding_active(now_secs));
+            checked_rg = rg;
+            checked_active = active;
+            active
+        };
+        if egress_rg > 0 && !rg_is_active(egress_rg) {
+            return Some(CachedDecisionInvalid::ForwardCandidateEgressDeparted);
+        }
+        if cached_owner_rg_id > 0 && !rg_is_active(cached_owner_rg_id) {
+            return Some(CachedDecisionInvalid::ForwardCandidateEgressDeparted);
+        }
+        let dest_rg = destination_owner_rg();
+        if dest_rg > 0
+            && !rg_is_active(dest_rg)
+            && !more_specific_route_than_connected(forwarding, target_ip, install_table)
+        {
+            return Some(CachedDecisionInvalid::ForwardCandidateEgressDeparted);
+        }
+        // Enforce check: egress_rg > 0 was already proven active above;
+        // egress_rg <= 0 on a clustered node with egress_ifindex > 0 demotes.
+        if egress_rg <= 0 && resolution.egress_ifindex > 0 {
+            return Some(CachedDecisionInvalid::EnforceChanged);
+        }
+        return None;
+    }
     // #16217: a cached ForwardCandidate whose egress RG has departed
     // this node is superseded BEFORE enforce demotion is judged.
     // Enforce re-derives HAInactive for exactly these entries whenever

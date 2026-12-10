@@ -74,11 +74,11 @@ fn remember_prepared_recycle_tracks_only_shared_fill_recycles() {
     assert_eq!(in_flight_prepared_recycles.len(), 2);
     assert_eq!(
         in_flight_prepared_recycles.get(&42),
-        Some(&PreparedTxRecycle::FillOnSlot(7))
+        Some(PreparedTxRecycle::FillOnSlot(7))
     );
     assert_eq!(
         in_flight_prepared_recycles.get(&43),
-        Some(&PreparedTxRecycle::FillOnSlotWithOffset {
+        Some(PreparedTxRecycle::FillOnSlotWithOffset {
             slot: 8,
             offset: 1234,
         })

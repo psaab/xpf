@@ -172,6 +172,17 @@ impl InlineTxBindings<'_> {
     }
 }
 
+/// Phase 4: optional caller-precomputed ingress hints threaded from
+/// `poll_binding_process_descriptor` into `stage_flow_cache_hit` so the
+/// established-flow fast path avoids redundant `resolve_ingress_logical_ifindex`
+/// and `ingress_routing_domain` map probes while direct test callers pass
+/// `Default::default()` and preserve their exact resolution behavior.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct FlowCacheHitHints {
+    pub(super) logical_ingress_ifindex: Option<i32>,
+    pub(super) stamped_routing_domain: Option<u32>,
+}
+
 #[inline(always)]
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(super) fn stage_flow_cache_hit(
@@ -208,6 +219,7 @@ pub(super) fn stage_flow_cache_hit(
     worker_ctx: &WorkerContext,
     last_learned_neighbor: &mut LearnedNeighborDedup,
     telemetry: &mut TelemetryContext,
+    hints: FlowCacheHitHints,
 ) -> FlowCacheOutcome {
     // Re-derive packet_frame locally (matches L477 of the caller's
     // pre-flow-cache code). The shared borrow lives only inside
@@ -241,12 +253,17 @@ pub(super) fn stage_flow_cache_hit(
         false
     };
 
+    let lookup = match hints.logical_ingress_ifindex {
+        Some(logical) => FlowCacheLookup::for_packet_with_logical(meta, logical, validation),
+        None => FlowCacheLookup::for_packet(meta, validation, worker_ctx.forwarding),
+    };
+    let logical_ingress_ifindex = lookup.logical_ingress_ifindex;
     if let Some(cached) = flow_state.flow_cache.lookup_counted_with_scheduler_expiry(
         &flow.forward_key,
         // #5139: resolve the LOGICAL (VLAN-selecting) ingress ifindex into the
         // lookup identity so co-parented VLANs don't alias — `worker_ctx.
         // forwarding` carries the (physical, vlan) → logical map.
-        FlowCacheLookup::for_packet(meta, validation, worker_ctx.forwarding),
+        lookup,
         now_secs,
         &worker_ctx.rg_epochs,
         meta.pkt_len,
@@ -318,19 +335,22 @@ pub(super) fn stage_flow_cache_hit(
         // BEFORE enforce in the validator), ordinary revalidation
         // owns the entry: it supersedes and re-resolves toward
         // FabricRedirect -- failback converts again.
+        let mut cached_egress_mtu: Option<usize> = None;
         let invalid_reason = if neighbor_mac_stale
             || (fabric_link_ingress
                 && cached.decision.resolution.disposition == ForwardingDisposition::FabricRedirect)
         {
             None
         } else {
-            // #18534: the destination-owner arm's connected-owner RG comes
-            // from the entry's per-snapshot memo, not a per-packet walk of
-            // the connected-owner index.
+            // #18534 + Phase 4: egress owner RG, egress MTU, and destination
+            // connected-owner RG are memoized per published forwarding snapshot
+            // on the cached entry; live HA activeness is checked per packet.
+            let (egress_rg, egress_mtu) = cached.egress_owner_rg_and_mtu(worker_ctx.forwarding);
+            cached_egress_mtu = Some(egress_mtu);
             let target_ip = resolution_target_for_session(flow, cached.decision);
             let install_table =
                 install_table_name_for_session(worker_ctx.forwarding, cached.decision, target_ip);
-            let reason = crate::afxdp::forwarding::cached_flow_decision_invalid_reason_for_cached_flow(
+            let reason = crate::afxdp::forwarding::cached_flow_decision_invalid_reason_for_cached_flow_with_egress_rg(
                 worker_ctx.forwarding,
                 worker_ctx.ha_state,
                 worker_ctx.dynamic_neighbors,
@@ -342,6 +362,7 @@ pub(super) fn stage_flow_cache_hit(
                 target_ip,
                 install_table,
                 cached.decision.resolution,
+                Some(egress_rg),
                 || cached.destination_owner_rg(worker_ctx.forwarding, target_ip, install_table),
             );
             // #16217 (fold B6): the mark suppresses ONLY the
@@ -640,23 +661,36 @@ pub(super) fn stage_flow_cache_hit(
             scratch.scratch_recycle.push(desc.addr);
             return FlowCacheOutcome::Consumed;
         }
-        // #11413: a Consumed FlowCache hit bypasses the slow-path destination
-        // class gate, so reject it before liveness, rewrite, accounting or TX.
-        // #18533 round 2: both address-class gates below judge in one
-        // routing domain; resolve it once for the pair.
-        let transit_domain = transit_class_routing_domain(
-            worker_ctx.forwarding,
-            cached_decision.resolution.disposition,
-            flow.forward_key.routing_domain,
-            ForwardPacketMeta::from(meta),
-            fabric_arrival_zone,
-        );
-        if transit_destination_class_drop_in(
-            worker_ctx.forwarding,
-            flow.dst_ip,
-            cached_decision.nat.rewrite_dst,
-            transit_domain,
-        ) {
+        // #11413 + #18533 round 2 + Phase 4: both address-class gates judge in
+        // one routing domain. Production poll loop passes the already-stamped
+        // routing domain (skipping duplicate `ingress_routing_domain` when
+        // domain == 0); direct test callers fall back to `transit_class_routing_domain`.
+        // Once both martian gates pass for `(publish_epoch, transit_domain)`,
+        // memoize that pure-function verdict on the cached entry.
+        let transit_domain = match hints.stamped_routing_domain {
+            Some(domain) => {
+                transit_source_class_disposition(cached_decision.resolution.disposition)
+                    .then_some(domain)
+            }
+            None => transit_class_routing_domain(
+                worker_ctx.forwarding,
+                cached_decision.resolution.disposition,
+                flow.forward_key.routing_domain,
+                ForwardPacketMeta::from(meta),
+                fabric_arrival_zone,
+            ),
+        };
+        let transit_class_memo_hit = transit_domain.is_some_and(|domain| {
+            cached.transit_class_ok_for(worker_ctx.forwarding, domain)
+        });
+        if !transit_class_memo_hit
+            && transit_destination_class_drop_in(
+                worker_ctx.forwarding,
+                flow.dst_ip,
+                cached_decision.nat.rewrite_dst,
+                transit_domain,
+            )
+        {
             scratch.scratch_recycle.push(desc.addr);
             telemetry.counters.record_martian_drop();
             return FlowCacheOutcome::Consumed;
@@ -664,17 +698,22 @@ pub(super) fn stage_flow_cache_hit(
         // #10683: cached transit decisions still require the immutable
         // bind-less selector fence; an SA-up transition never authorizes
         // bypassing policy-based XFRM through AF_XDP.
-        if matches!(
-            cached_decision.resolution.disposition,
-            ForwardingDisposition::ForwardCandidate | ForwardingDisposition::FabricRedirect
-        ) && ForwardPacketMeta::from(meta)
-            .l3_addrs_unfiltered()
-            .is_some_and(|(source, destination)| {
-                worker_ctx
-                    .forwarding
-                    .bindless_ipsec_selector_fence
-                    .matches_with_nat(source, destination, cached_decision.nat)
-            })
+        if !worker_ctx
+            .forwarding
+            .bindless_ipsec_selector_fence
+            .is_empty()
+            && matches!(
+                cached_decision.resolution.disposition,
+                ForwardingDisposition::ForwardCandidate | ForwardingDisposition::FabricRedirect
+            )
+            && ForwardPacketMeta::from(meta)
+                .l3_addrs_unfiltered()
+                .is_some_and(|(source, destination)| {
+                    worker_ctx
+                        .forwarding
+                        .bindless_ipsec_selector_fence
+                        .matches_with_nat(source, destination, cached_decision.nat)
+                })
         {
             scratch.scratch_recycle.push(desc.addr);
             dbg_count!(telemetry.dbg.policy_deny += 1);
@@ -685,10 +724,15 @@ pub(super) fn stage_flow_cache_hit(
         // #10689: a Consumed flow-cache hit bypasses every poll-loop
         // slow-path source-class gate, so enforce the same transit invariant
         // here before liveness, TTL, filters, accounting or TX side effects.
-        if transit_source_class_drop_in(worker_ctx.forwarding, flow.src_ip, transit_domain) {
-            scratch.scratch_recycle.push(desc.addr);
-            telemetry.counters.record_transit_source_martian_drop();
-            return FlowCacheOutcome::Consumed;
+        if !transit_class_memo_hit {
+            if transit_source_class_drop_in(worker_ctx.forwarding, flow.src_ip, transit_domain) {
+                scratch.scratch_recycle.push(desc.addr);
+                telemetry.counters.record_transit_source_martian_drop();
+                return FlowCacheOutcome::Consumed;
+            }
+            if let Some(domain) = transit_domain {
+                cached.record_transit_class_ok(worker_ctx.forwarding, domain);
+            }
         }
         // #10691: a Consumed flow-cache hit bypasses every poll-loop
         // slow-path pkt_type gate, so enforce the same transit invariant
@@ -1098,15 +1142,15 @@ pub(super) fn stage_flow_cache_hit(
         // but a filter-pinned queue must not be reclassified. The separate
         // `cos_lp_reclassify` arm refreshes only that pinned queue's rewrite.
         let ba_selection = if cached_descriptor.tx_selection.ba_reclassify {
-            reclassify_cached_ba_queue_and_lp_rewrite(
+            reclassify_cached_ba_queue_and_lp_rewrite_with_logical(
                 worker_ctx.forwarding,
                 cached_decision.resolution.egress_ifindex,
                 meta.dscp,
                 meta.ingress_pcp,
                 meta.ingress_vlan_present != 0,
                 meta.ingress_ifindex,
-                meta.ingress_vlan_id,
                 meta.fabric_ingress_ifindex,
+                logical_ingress_ifindex,
             )
         } else {
             None
@@ -1116,7 +1160,7 @@ pub(super) fn stage_flow_cache_hit(
             .or(cached_descriptor.tx_selection.queue_id);
         let cos_lp_rewrite = if cached_descriptor.tx_selection.cos_lp_reclassify {
             cached_queue_id.and_then(|queue_id| {
-                reclassify_cached_cos_lp_rewrite(
+                reclassify_cached_cos_lp_rewrite_with_logical(
                     worker_ctx.forwarding,
                     cached_decision.resolution.egress_ifindex,
                     queue_id,
@@ -1124,8 +1168,8 @@ pub(super) fn stage_flow_cache_hit(
                     meta.ingress_pcp,
                     meta.ingress_vlan_present != 0,
                     meta.ingress_ifindex,
-                    meta.ingress_vlan_id,
                     meta.fabric_ingress_ifindex,
+                    logical_ingress_ifindex,
                     cached_descriptor.tx_selection.filter_class_queue_id,
                 )
             })
@@ -1270,21 +1314,25 @@ pub(super) fn stage_flow_cache_hit(
             // where PMTUD and TCP segmentation are admitted. Keep oversized
             // packets on that path; it also derives the correct inner MTU and
             // encapsulates native-tunnel forwards.
+            let egress_mtu = cached_egress_mtu.unwrap_or_else(|| {
+                crate::afxdp::tx::forwarded_egress_mtu(&cached_decision, worker_ctx.forwarding)
+            });
             if inline_target.is_some()
                 && owned_packet_frame.is_none()
-                && !flow_cache_hit_requires_pending_forward(
+                && !crate::afxdp::tx::flow_cache_hit_requires_pending_forward_with_mtu(
                     packet_frame,
                     meta,
                     &cached_decision,
-                    worker_ctx.forwarding,
+                    egress_mtu,
                 )
             {
                 let ingress_slot = binding_slot;
                 let flow_key = flow.forward_key.clone();
-                let mirror_config = resolve_mirror_config(
+                let mirror_config = resolve_mirror_config_with_logical(
                     worker_ctx.forwarding,
                     meta.ingress_ifindex as i32,
                     meta.ingress_vlan_id,
+                    logical_ingress_ifindex,
                 );
                 let mut mirror_next_counter = None;
                 let mut mirror_admission = mirror_config.and_then(|config| {

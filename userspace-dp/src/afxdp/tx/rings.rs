@@ -5,7 +5,9 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::afxdp::binding_state::BindingLiveState;
+use crate::afxdp::binding_state::{
+    BindingLiveState, TX_SIDECAR_UNSTAMPED, TX_SUBMIT_LAT_BUCKETS, bucket_index_for_ns,
+};
 use crate::afxdp::neighbor::monotonic_nanos;
 use crate::afxdp::types::PreparedTxRecycle;
 use crate::afxdp::worker::{
@@ -16,7 +18,7 @@ use crate::afxdp::{
     RX_WAKE_MIN_INTERVAL_NS, TX_WAKE_MIN_INTERVAL_NS, UMEM_FRAME_SIZE,
 };
 
-use super::stats::{record_kick_latency, record_tx_completions_with_stamp};
+use super::stats::{flush_tx_submit_latency_hist, record_kick_latency};
 use super::update_binding_debug_state;
 // #14641: test-only seam that runs after `drain_pending_fill` has published a
 // batch to the kernel FILL ring but before it returns. A test can scribble
@@ -163,19 +165,25 @@ pub(in crate::afxdp) fn reap_tx_completions_fields(
     let stale_drain = tx_pipeline.outstanding_tx == 0;
     if !stale_drain {
         let ts_completion = monotonic_nanos();
-        // #812: delegate the per-offset fold to the shared helper so
-        // tests exercising `record_tx_completions_with_stamp` cover the
-        // exact production algorithm — NOT a test-only fake. See unit
-        // pins under `#[cfg(test)]` below.
-        record_tx_completions_with_stamp(
-            &mut tx_pipeline.tx_submit_ns,
-            &scratch.scratch_completed_offsets,
-            ts_completion,
-            &live.owner_profile_owner,
-        );
+        // #812 + Phase 4: fused single-pass completion fold. Each completed
+        // offset reads+clears BOTH `tx_submit_ns` AND any packed recycle entry
+        // from the same 16 B cache-line slot before recycling the frame.
+        let mut hist_fire_count = 0u64;
+        let mut hist_fire_sum_ns = 0u64;
+        let mut hist_fire_per_bucket = [0u64; TX_SUBMIT_LAT_BUCKETS];
         for i in 0..scratch.scratch_completed_offsets.len() {
             let offset = scratch.scratch_completed_offsets[i];
-            recycle_completed_tx_offset_fields(
+            let (ts_submit, recycle) = tx_pipeline
+                .in_flight_prepared_recycles
+                .take_submit_ns_and_recycle(offset);
+            if ts_submit != TX_SIDECAR_UNSTAMPED && ts_completion >= ts_submit {
+                let delta_ns = ts_completion - ts_submit;
+                let bucket = bucket_index_for_ns(delta_ns);
+                hist_fire_per_bucket[bucket] = hist_fire_per_bucket[bucket].saturating_add(1);
+                hist_fire_count = hist_fire_count.saturating_add(1);
+                hist_fire_sum_ns = hist_fire_sum_ns.saturating_add(delta_ns);
+            }
+            recycle_completed_tx_offset_with_recycle(
                 tx_pipeline,
                 slot,
                 ifindex,
@@ -183,8 +191,15 @@ pub(in crate::afxdp) fn reap_tx_completions_fields(
                 region_len,
                 shared_recycles,
                 offset,
+                recycle,
             );
         }
+        flush_tx_submit_latency_hist(
+            &live.owner_profile_owner,
+            &hist_fire_per_bucket,
+            hist_fire_count,
+            hist_fire_sum_ns,
+        );
     }
     // #9900 F-092: count over-delivery instead of saturating it away. The
     // `reaped > outstanding > 0` residual (a bogus offset inside an otherwise
@@ -437,6 +452,7 @@ pub(in crate::afxdp) fn recycle_completed_tx_offset(
     );
 }
 
+#[cfg(test)]
 fn recycle_completed_tx_offset_fields(
     tx_pipeline: &mut WorkerTxPipeline,
     slot: u32,
@@ -446,7 +462,32 @@ fn recycle_completed_tx_offset_fields(
     shared_recycles: &mut Vec<(u32, u64)>,
     offset: u64,
 ) {
-    if let Some(recycle) = tx_pipeline.in_flight_prepared_recycles.remove(&offset) {
+    let recycle = tx_pipeline.in_flight_prepared_recycles.remove(&offset);
+    recycle_completed_tx_offset_with_recycle(
+        tx_pipeline,
+        slot,
+        ifindex,
+        queue_id,
+        region_len,
+        shared_recycles,
+        offset,
+        recycle,
+    );
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn recycle_completed_tx_offset_with_recycle(
+    tx_pipeline: &mut WorkerTxPipeline,
+    slot: u32,
+    ifindex: i32,
+    queue_id: u32,
+    region_len: u64,
+    shared_recycles: &mut Vec<(u32, u64)>,
+    offset: u64,
+    recycle: Option<PreparedTxRecycle>,
+) {
+    if let Some(recycle) = recycle {
         apply_prepared_recycle(
             &mut tx_pipeline.free_tx_frames,
             shared_recycles,
@@ -895,9 +936,8 @@ mod tests {
         // The sidecar fold is skipped too: no live stamp is disturbed.
         assert!(binding
             .tx_pipeline
-            .tx_submit_ns
-            .iter()
-            .all(|s| *s == crate::afxdp::binding_state::TX_SIDECAR_UNSTAMPED));
+            .in_flight_prepared_recycles
+            .all_submit_ns_unstamped());
     }
 
     #[test]

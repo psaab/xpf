@@ -618,25 +618,6 @@ impl BindingWorker {
                 pending_fill_frames,
                 in_flight_prepared_recycles: InFlightPreparedRecycles::new(tx_submit_sidecar_len),
                 in_flight_untracked_tx: FastSet::default(),
-                // #812: pre-allocate the submit-timestamp sidecar once,
-                // sized to the WHOLE UMEM region so every legal
-                // `offset >> UMEM_FRAME_SHIFT` index lands inside the
-                // vec. #15244 (A61-01): that is
-                // `worker_umem.total_frames()` — under a shared UMEM
-                // the group sum, NOT this binding's own
-                // `total_frames` carve-out: the pool hands the
-                // secondary offsets in `[N, 2N)`, and a sidecar of
-                // length N silently dropped every one of its stamps
-                // (and the matching completions), leaving the #812
-                // histogram covering only a subset. Initial contents
-                // are the unstamped sentinel so any stray pre-existing
-                // offset in flight (cross-restart completion) is
-                // skipped by the reap path (plan §5.4). Allocation
-                // happens here — NEVER on the hot path.
-                // Rust round-1 MED-1: Box<[u64]> — allocate-once, never
-                // grow. `vec![...].into_boxed_slice()` produces an
-                // exactly-sized heap allocation with no spare capacity.
-                tx_submit_ns: vec![TX_SIDECAR_UNSTAMPED; tx_submit_sidecar_len].into_boxed_slice(),
                 tx_pending_kick_descriptors: 0,
                 defer_tx_kick: false,
                 deferred_tx_kick_pending: false,
@@ -814,7 +795,6 @@ impl BindingWorker {
                 pending_fill_frames: VecDeque::new(),
                 in_flight_prepared_recycles: InFlightPreparedRecycles::new(total_frames as usize),
                 in_flight_untracked_tx: FastSet::default(),
-                tx_submit_ns: vec![TX_SIDECAR_UNSTAMPED; total_frames as usize].into_boxed_slice(),
                 tx_pending_kick_descriptors: 0,
                 defer_tx_kick: false,
                 deferred_tx_kick_pending: false,
@@ -983,7 +963,6 @@ impl BindingWorker {
                 pending_fill_frames: VecDeque::new(),
                 in_flight_prepared_recycles: InFlightPreparedRecycles::new(total_frames as usize),
                 in_flight_untracked_tx: FastSet::default(),
-                tx_submit_ns: vec![TX_SIDECAR_UNSTAMPED; total_frames as usize].into_boxed_slice(),
                 tx_pending_kick_descriptors: 0,
                 defer_tx_kick: false,
                 deferred_tx_kick_pending: false,

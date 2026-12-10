@@ -5,10 +5,50 @@ use std::sync::atomic::Ordering;
 // counters that the MQFQ queue uses to compute virtual finish times.
 // Both fns are called from push/pop hot paths in queue_ops/mod.rs.
 
+#[cfg(test)]
 #[inline]
 pub(super) fn account_cos_queue_flow_enqueue(
     queue: &mut CoSQueueRuntime,
     flow_key: Option<&SessionKey>,
+    item_len: u64,
+) {
+    if !queue.flow_fair() || item_len == 0 {
+        return;
+    }
+    let bucket = {
+        let ff = queue
+            .flow_fair_state
+            .as_ref()
+            .expect("account_cos_queue_flow_enqueue: flow_fair queue without flow_fair_state");
+        cos_flow_bucket_index(ff.flow_hash_seed, flow_key)
+    };
+    account_cos_queue_flow_enqueue_bucket(queue, bucket, item_len);
+}
+
+#[cfg(test)]
+#[inline]
+pub(super) fn account_cos_queue_flow_dequeue(
+    queue: &mut CoSQueueRuntime,
+    flow_key: Option<&SessionKey>,
+    item_len: u64,
+) {
+    if !queue.flow_fair() || item_len == 0 {
+        return;
+    }
+    let bucket = {
+        let ff = queue
+            .flow_fair_state
+            .as_ref()
+            .expect("account_cos_queue_flow_dequeue: flow_fair queue without flow_fair_state");
+        cos_flow_bucket_index(ff.flow_hash_seed, flow_key)
+    };
+    account_cos_queue_flow_dequeue_bucket(queue, bucket, item_len);
+}
+
+#[inline]
+pub(super) fn account_cos_queue_flow_enqueue_bucket(
+    queue: &mut CoSQueueRuntime,
+    bucket: usize,
     item_len: u64,
 ) {
     if !queue.flow_fair() || item_len == 0 {
@@ -59,8 +99,7 @@ pub(super) fn account_cos_queue_flow_enqueue(
     let ff = queue
         .flow_fair_state
         .as_mut()
-        .expect("account_cos_queue_flow_enqueue: flow_fair queue without flow_fair_state");
-    let bucket = cos_flow_bucket_index(ff.flow_hash_seed, flow_key);
+        .expect("account_cos_queue_flow_enqueue_bucket: flow_fair queue without flow_fair_state");
     // #15154 (B14-01): apply the re-entry reseed BEFORE the bucket
     // anchor below (`max(tail, queue_vtime) + item_len`), so the new
     // bucket anchors at the frontier, not the frozen vtime. Max
@@ -122,9 +161,9 @@ pub(super) fn account_cos_queue_flow_enqueue(
 }
 
 #[inline]
-pub(super) fn account_cos_queue_flow_dequeue(
+pub(super) fn account_cos_queue_flow_dequeue_bucket(
     queue: &mut CoSQueueRuntime,
-    flow_key: Option<&SessionKey>,
+    bucket: usize,
     item_len: u64,
 ) {
     if !queue.flow_fair() || item_len == 0 {
@@ -136,14 +175,13 @@ pub(super) fn account_cos_queue_flow_dequeue(
     // after which `queue.queue_lease_v8` is a separate field that can
     // be borrowed without cloning the Arc.
     let worker_id = queue.v_min.worker_id as usize;
-    // Invariant: see account_cos_queue_flow_enqueue. Silent return here
+    // Invariant: see account_cos_queue_flow_enqueue_bucket. Silent return here
     // would leave active_flow_buckets / finish-times stale and break
     // V_min slot vacate logic.
     let ff = queue
         .flow_fair_state
         .as_mut()
-        .expect("account_cos_queue_flow_dequeue: flow_fair queue without flow_fair_state");
-    let bucket = cos_flow_bucket_index(ff.flow_hash_seed, flow_key);
+        .expect("account_cos_queue_flow_dequeue_bucket: flow_fair queue without flow_fair_state");
     let remaining = ff.flow_bucket_bytes[bucket].saturating_sub(item_len);
     let bucket_drained = ff.flow_bucket_bytes[bucket] > 0 && remaining == 0;
     if bucket_drained {

@@ -746,7 +746,7 @@ pub(super) fn retry_pending_neigh(
         // ranges as protection until TTL — the same lifecycle as the forward
         // queue's reservations).
         let mut retry_overlap_admissions_10659: Option<
-            crate::fragment_overlap::OverlapAdmissionTokens,
+            Box<crate::fragment_overlap::OverlapAdmissionTokens>,
         > = None;
         if let crate::fragment_overlap::OverlapParse::Fragment(
             mut okey,
@@ -849,7 +849,7 @@ pub(super) fn retry_pending_neigh(
                 }
                 _ => {}
             }
-            retry_overlap_admissions_10659 = Some(admissions);
+            retry_overlap_admissions_10659 = Some(Box::new(admissions));
         }
         // #2362 fold B: this is the ARP/NDP-resolved retransmit of a real
         // buffered transit frame — build the fragment-safe per-packet match
@@ -1358,7 +1358,7 @@ pub(in crate::afxdp) fn enqueue_replayed_outer_fragments(
     target: &mut BindingWorker,
     outer_fragments: Vec<Vec<u8>>,
     outer_wg_commit: Option<crate::afxdp::frame::WgEncapCommit>,
-    overlap_admissions: &mut Option<crate::fragment_overlap::OverlapAdmissionTokens>,
+    overlap_admissions: &mut Option<Box<crate::fragment_overlap::OverlapAdmissionTokens>>,
     ctx: &OuterFragReplayTarget<'_>,
     dbg: &mut DebugPollCounters,
 ) {
@@ -1681,6 +1681,10 @@ fn rx_learn_dedup_state(
     epochs: [u32; 2],
     forwarding_epoch: u64,
 ) -> LearnedNeighborDedup {
+    let mut shard_indices = [0u16; 2];
+    for (slot, key) in shard_indices.iter_mut().zip(keys[..key_count].iter()) {
+        *slot = ShardedNeighborMap::shard_index(key) as u16;
+    }
     LearnedNeighborDedup {
         key: Some(LearnedNeighborKey {
             ingress_ifindex,
@@ -1691,6 +1695,7 @@ fn rx_learn_dedup_state(
         last_refresh_ns: now_ns,
         logical_alias_ifindex: if key_count == 2 { keys[1].0 } else { 0 },
         epochs,
+        shard_indices,
         forwarding_epoch,
     }
 }
@@ -1738,12 +1743,11 @@ fn learned_neighbor_is_fresh(
     {
         return false;
     }
-    let keys = [
-        (meta.ingress_ifindex as i32, src_ip),
-        (dedup.logical_alias_ifindex, src_ip),
-    ];
     let n = if dedup.logical_alias_ifindex != 0 { 2 } else { 1 };
-    rx_learn_epochs(dynamic_neighbors, &keys[..n])[..n] == dedup.epochs[..n]
+    dynamic_neighbors.shard_mac_epoch(dedup.shard_indices[0] as usize) == dedup.epochs[0]
+        && (n == 1
+            || dynamic_neighbors.shard_mac_epoch(dedup.shard_indices[1] as usize)
+                == dedup.epochs[1])
 }
 
 fn learn_dynamic_neighbor_with_mode(

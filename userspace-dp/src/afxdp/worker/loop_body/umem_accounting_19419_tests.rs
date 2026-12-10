@@ -63,8 +63,8 @@ fn make_shared_group(per_binding: &[(u32, i32, u32, u32, u32, u32)]) -> Vec<Bind
                     .store(carve_out, Ordering::Relaxed);
                 b.tx_pipeline.free_tx_frames.clear();
                 b.tx_pipeline.pending_fill_frames.clear();
-                b.tx_pipeline.tx_submit_ns =
-                    vec![TX_SIDECAR_UNSTAMPED; group_total as usize].into_boxed_slice();
+                b.tx_pipeline.in_flight_prepared_recycles =
+                    InFlightPreparedRecycles::new(group_total as usize);
                 for _ in 0..free_tx_count {
                     b.tx_pipeline
                         .free_tx_frames

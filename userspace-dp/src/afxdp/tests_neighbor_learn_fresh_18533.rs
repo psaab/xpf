@@ -151,3 +151,44 @@ fn unpublished_snapshot_never_shortcuts_18533() {
     admitted(&state, &neighbors, &mut dedup, MAC_A, 300);
     assert_eq!(full_learns() - start, 3, "epoch 0 is never trusted");
 }
+
+#[test]
+fn learned_neighbor_dedup_uses_cached_shard_indices_and_invalidates_on_mac_change() {
+    let mut state = published_state(1);
+    let prefixes = state
+        .connected_v4_by_ifindex
+        .get(&LEARN_IFINDEX)
+        .cloned()
+        .expect("premise: LEARN_IFINDEX has connected v4 prefix");
+    state.connected_v4_by_ifindex.insert(21, prefixes);
+    state.ingress_logical_ifindex.insert((LEARN_IFINDEX, 0), 21);
+    let neighbors = Arc::new(ShardedNeighborMap::new());
+    let mut dedup = LearnedNeighborDedup::default();
+    let src = learn_ip();
+    let start = full_learns();
+
+    admitted(&state, &neighbors, &mut dedup, MAC_A, 100);
+    assert_eq!(full_learns() - start, 1);
+    assert_eq!(dedup.logical_alias_ifindex, 21);
+    assert_eq!(
+        dedup.shard_indices[0],
+        ShardedNeighborMap::shard_index(&(LEARN_IFINDEX, src)) as u16
+    );
+    assert_eq!(
+        dedup.shard_indices[1],
+        ShardedNeighborMap::shard_index(&(21, src)) as u16
+    );
+
+    // Steady-state duplicate hits fast shard-indexed path (no full learn).
+    admitted(&state, &neighbors, &mut dedup, MAC_A, 200);
+    assert_eq!(full_learns() - start, 1);
+
+    // Changing MAC on the logical alias shard invalidates freshness immediately.
+    neighbors.learn_pair_if_changed_at(&[(21, src)], NeighborEntry { mac: MAC_B }, 250);
+    admitted(&state, &neighbors, &mut dedup, MAC_A, 300);
+    assert_eq!(
+        full_learns() - start,
+        2,
+        "logical alias shard epoch bump must invalidate cached shard-index freshness"
+    );
+}

@@ -134,7 +134,7 @@ pub(in crate::afxdp) fn settle_exact_local_scratch_submission_flow_fair(
             // scope reuses that single value for every packet.
             let bytes = req.bytes.len() as u64;
             if let Some(ff) = queue.flow_fair_state.as_mut() {
-                let bucket = cos_flow_bucket_index(flow_hash_seed, req.flow_key.as_ref()) as u16;
+                let bucket = pop_committed_flow_bucket(ff, flow_hash_seed, req.flow_key.as_ref());
                 account_flow_bucket_tx(ff, bucket, bytes, now_ns);
             }
             // #1829 Phase 1 (Codex review on PR #1846): sojourn is
@@ -228,7 +228,7 @@ pub(super) fn settle_exact_prepared_scratch_submission_flow_fair(
             }
             let bytes = req.len as u64;
             if let Some(ff) = queue.flow_fair_state.as_mut() {
-                let bucket = cos_flow_bucket_index(flow_hash_seed, req.flow_key.as_ref()) as u16;
+                let bucket = pop_committed_flow_bucket(ff, flow_hash_seed, req.flow_key.as_ref());
                 account_flow_bucket_tx(ff, bucket, bytes, now_ns);
             }
             // #1829 Phase 1 (Codex review on PR #1846): committed-

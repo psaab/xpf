@@ -221,6 +221,24 @@ pub(in crate::afxdp) fn record_tx_completions_with_stamp(
             hist_fire_sum_ns = hist_fire_sum_ns.saturating_add(delta_ns);
         }
     }
+    flush_tx_submit_latency_hist(
+        owner,
+        &hist_fire_per_bucket,
+        hist_fire_count,
+        hist_fire_sum_ns,
+    );
+    (hist_fire_count, hist_fire_sum_ns)
+}
+
+/// #812 + Phase 4: flush locally aggregated TX submit->completion latency
+/// histogram deltas into the owner-profile atomics in one pass.
+#[inline]
+pub(in crate::afxdp) fn flush_tx_submit_latency_hist(
+    owner: &OwnerProfileOwnerWrites,
+    hist_fire_per_bucket: &[u64; TX_SUBMIT_LAT_BUCKETS],
+    hist_fire_count: u64,
+    hist_fire_sum_ns: u64,
+) {
     for (b, add) in hist_fire_per_bucket.iter().enumerate() {
         if *add != 0 {
             owner.tx_submit_latency_hist[b].fetch_add(*add, Ordering::Relaxed);
@@ -234,5 +252,4 @@ pub(in crate::afxdp) fn record_tx_completions_with_stamp(
             .tx_submit_latency_sum_ns
             .fetch_add(hist_fire_sum_ns, Ordering::Relaxed);
     }
-    (hist_fire_count, hist_fire_sum_ns)
 }

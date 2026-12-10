@@ -967,6 +967,10 @@ pub(in crate::afxdp) struct LearnedNeighborDedup {
     /// Epochs read before the map refresh/write. A concurrent mutation only
     /// leaves an older epoch, forcing one extra refresh.
     pub(in crate::afxdp) epochs: [u32; 2],
+    /// Phase 4: precomputed `ShardedNeighborMap` shard indices for `key` and
+    /// `logical_alias_ifindex` so `learned_neighbor_is_fresh` reads shard
+    /// epochs directly with zero per-packet hashing.
+    pub(in crate::afxdp) shard_indices: [u16; 2],
     /// #18533 round 2: `ForwardingState::publish_epoch` of the snapshot this
     /// state was derived under (0 = unpublished, never trusted). The on-link,
     /// learnable/owned-IP and VLAN-alias answers behind a stored state are

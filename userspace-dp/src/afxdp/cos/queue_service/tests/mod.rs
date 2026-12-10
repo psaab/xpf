@@ -34,7 +34,7 @@ const TEST_EPOCH_DURATION_NS: u64 = 200_000;
 fn test_overlap_admissions_10285(
     tracker: &crate::fragment_overlap::OverlapTracker,
     ident: u32,
-) -> crate::fragment_overlap::OverlapAdmissionTokens {
+) -> Box<crate::fragment_overlap::OverlapAdmissionTokens> {
     let key = crate::fragment_overlap::OverlapKey {
         addr_family: libc::AF_INET as u8,
         src: std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 61, 100)),
@@ -54,11 +54,11 @@ fn test_overlap_admissions_10285(
         &crate::fragment_overlap::FRAG_OVERLAP_DROPPED,
     );
     let admission = result.admission.take().expect("test overlap admission");
-    crate::fragment_overlap::OverlapAdmissionTokens::new(
+    Box::new(crate::fragment_overlap::OverlapAdmissionTokens::new(
         tracker.clone(),
         Some(admission),
         None,
-    )
+    ))
 }
 
 fn attach_test_overlap_admission_10285(

@@ -169,7 +169,7 @@ use super::tx_completion::{
 use crate::afxdp::tx::{
     TxError, TxRetryReason, maybe_wake_tx_fields, maybe_wake_tx_or_defer_fields,
     reap_tx_completions_fields, recycle_cancelled_prepared_offset_with_shared,
-    remember_prepared_recycle, stamp_submits, transmit_batch, transmit_prepared_queue,
+    remember_prepared_recycle, transmit_batch, transmit_prepared_queue,
 };
 
 pub(in crate::afxdp) enum CoSBatch {
@@ -752,6 +752,21 @@ fn service_exact_guarantee_queue_direct_with_info(
         }
     }
     None
+}
+
+#[inline]
+pub(super) fn pop_committed_flow_bucket(
+    ff: &mut crate::afxdp::types::FlowFairState,
+    flow_hash_seed: u64,
+    flow_key: Option<&crate::session::SessionKey>,
+) -> u16 {
+    let bucket = ff
+        .pop_snapshot_stack
+        .pop()
+        .map(|snap| snap.bucket)
+        .unwrap_or_else(|| cos_flow_bucket_index(flow_hash_seed, flow_key) as u16);
+    debug_assert_eq!(bucket, cos_flow_bucket_index(flow_hash_seed, flow_key) as u16);
+    bucket
 }
 
 #[cfg(test)]

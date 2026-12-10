@@ -96,7 +96,9 @@ pub(in crate::afxdp) use embedded_icmp::{
     enforce_queued_embedded_icmp_policy_verdict, queued_embedded_icmp_identity,
     related_forward_zones, try_reverse_embedded_icmp_error,
 };
-use flow_cache_hit::{FlowCacheOutcome, InlineTxBindings, InlineTxTarget, stage_flow_cache_hit};
+use flow_cache_hit::{
+    FlowCacheHitHints, FlowCacheOutcome, InlineTxBindings, InlineTxTarget, stage_flow_cache_hit,
+};
 use flow_cache_seed::{stage_flow_cache_deny_seed, stage_flow_cache_seed};
 use flowless_verdict::{
     FlowlessLocalVerdict, flowless_base_resolution, flowless_local_delivery_verdict,
@@ -138,9 +140,9 @@ use super::poll_stages::{
     FabricIngressOutcome, IpsecPassthroughOutcome, ScreenCheckOutcome, StageOutcome,
     SynCookieAckOutcome, stage_classify_fabric_ingress,
     ike_host_inbound_gate_context_with_ambiguous,
-    reinject_ipsec_passthrough, screen_zone_roles,
+    reinject_ipsec_passthrough, screen_zone_roles_with_logical,
     stage_ipsec_passthrough_check_with_scope, stage_link_layer_classify, stage_native_gre_decap,
-    stage_parse_flow_and_learn, stage_screen_check_with_ambiguous,
+    stage_parse_flow_and_learn, stage_screen_check_with_roles,
     stage_screen_syn_cookie_ack_on_session_miss_with_ambiguous, stage_wg_decap,
 };
 use super::*;
@@ -1364,14 +1366,23 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // #10314: perform destination acceptance before ARP/NDP
                 // classification as well as before decap, source-neighbor
                 // learning, and all L3 resolution.
-                let fabric_link_ingress = !is_injected
-                    && ingress_is_fabric(worker_ctx.forwarding, meta.ingress_ifindex as i32);
-                if !ingress_destination_mac_accepted(
+                // Phase 4: resolve logical ingress ifindex ONCE per descriptor
+                // and refresh only if tunnel decap mutates `meta`.
+                let mut logical_ingress_ifindex = resolve_ingress_logical_ifindex(
                     worker_ctx.forwarding,
                     meta.ingress_ifindex as i32,
                     meta.ingress_vlan_id,
-                    raw_frame,
-                ) && !is_injected
+                )
+                .unwrap_or(meta.ingress_ifindex as i32);
+                let fabric_link_ingress = !is_injected
+                    && ingress_is_fabric(worker_ctx.forwarding, meta.ingress_ifindex as i32);
+                if !is_injected
+                    && !ingress_destination_mac_accepted_with_logical(
+                        worker_ctx.forwarding,
+                        meta.ingress_ifindex as i32,
+                        logical_ingress_ifindex,
+                        raw_frame,
+                    )
                 {
                     telemetry.counters.touched = true;
                     telemetry.counters.dst_mac_dropped += 1;
@@ -1571,10 +1582,17 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 if owned_packet_frame.is_some() {
                     // The underlay gate applies to the outer packet only; a
                     // successful decap continues with the inner packet's own
-                    // filter and route decision.
+                    // filter and route decision. Refresh logical ingress because
+                    // decap rebinds `meta.ingress_ifindex` / `ingress_vlan_id`.
                     tunnel_outer_filter_accepted = false;
                     tunnel_outer_filter_charged = false;
                     tunnel_outer_pbr_route_override = None;
+                    logical_ingress_ifindex = resolve_ingress_logical_ifindex(
+                        worker_ctx.forwarding,
+                        meta.ingress_ifindex as i32,
+                        meta.ingress_vlan_id,
+                    )
+                    .unwrap_or(meta.ingress_ifindex as i32);
                 }
                 let packet_frame = owned_packet_frame.as_deref().unwrap_or(raw_frame);
                 // #10686: mapped/compatible native frames were checked before
@@ -1605,23 +1623,6 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // redirect replaces the resolution. Zone counters credit
                 // this, never the redirect transport's zone.
                 let mut admission_to_zone: u32 = 0;
-                // Preserve only identities admitted by stage 9; local arrivals
-                // use their configured logical interface when creating a punt.
-                let fabric_nat_scope_ifindex_for_redirect =
-                    ingress_nat_scope_ifindex.or_else(|| {
-                        if packet_fabric_ingress {
-                            None
-                        } else {
-                            Some(
-                                resolve_ingress_logical_ifindex(
-                                    worker_ctx.forwarding,
-                                    meta.ingress_ifindex as i32,
-                                    meta.ingress_vlan_id,
-                                )
-                                .unwrap_or(meta.ingress_ifindex as i32),
-                            )
-                        }
-                    });
                 // #11061: an invalid zone stamp is not the legacy "unstamped"
                 // case. Drop it before neighbor/session/cache lookup so stale
                 // or forged identity cannot collapse to routing domain 0 / MAIN.
@@ -1793,10 +1794,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // owner-RG promotion below).
                 if let Some(flow) = flow.as_mut() {
                     flow.forward_key.routing_domain =
-                        crate::afxdp::forwarding::ingress_routing_domain(
+                        crate::afxdp::forwarding::ingress_routing_domain_with_logical(
                             worker_ctx.forwarding,
-                            meta.ingress_ifindex as i32,
-                            meta.ingress_vlan_id,
+                            logical_ingress_ifindex,
                             if packet_fabric_ingress {
                                 ingress_zone_override.or(ambiguous_zone)
                             } else {
@@ -1847,9 +1847,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // different zone must not buy this zone a filter re-walk.
                 // #16051: an ambiguous arrival has TWO candidate zones (raw
                 // ingress + withheld claimed); the walk runs if either does.
-                let screen_roles = screen_zone_roles(
+                let screen_roles = screen_zone_roles_with_logical(
                     worker_ctx,
-                    meta,
+                    logical_ingress_ifindex,
                     ingress_zone_override,
                     ambiguous_zone,
                     screen,
@@ -1869,12 +1869,11 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // enforcement site below without mutating screens or producing
                 // a challenge. Caller still owns the recycle push.
                 if !input_filter_denied_before_screens {
-                    match stage_screen_check_with_ambiguous(
+                    match stage_screen_check_with_roles(
                         flow.as_ref(),
                         packet_frame,
                         meta,
-                        ingress_zone_override,
-                        ambiguous_zone,
+                        screen_roles,
                         now_ns,
                         now_secs,
                         screen,
@@ -1917,7 +1916,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // hook, and ESP/AH outer fragments are checked while their encrypted
                 // inner is unknowable — both documented, neither silently closed.
                 let mut overlap_admission_9950: Option<
-                    crate::fragment_overlap::OverlapAdmissionTokens,
+                    Box<crate::fragment_overlap::OverlapAdmissionTokens>,
                 > = None;
                 let (overlap_pre_9950, overlap_skip_cache_9950) = match packet_frame
                     .get(verified_l3_or_stamp(packet_frame, meta.l3_offset, meta.addr_family)..)
@@ -2776,6 +2775,10 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         worker_ctx,
                         &mut binding.last_learned_neighbor,
                         telemetry,
+                        FlowCacheHitHints {
+                            logical_ingress_ifindex: Some(logical_ingress_ifindex),
+                            stamped_routing_domain: Some(flow.forward_key.routing_domain),
+                        },
                     ) {
                         FlowCacheOutcome::Consumed => {
                             // #18560: the witness that the grace saved a
@@ -2791,6 +2794,18 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         FlowCacheOutcome::FallThrough => {}
                     }
                 }
+                // Preserve only identities admitted by stage 9; local arrivals
+                // use their configured logical interface when creating a punt.
+                // Hoisted below `stage_flow_cache_hit` so established cache hits
+                // skip it completely.
+                let fabric_nat_scope_ifindex_for_redirect =
+                    ingress_nat_scope_ifindex.or_else(|| {
+                        if packet_fabric_ingress {
+                            None
+                        } else {
+                            Some(logical_ingress_ifindex)
+                        }
+                    });
                 // #18560: packets reaching this held-pass guard were not
                 // consumed by the cache, so drop them instead of entering the
                 // slow path. A miss or hit-stage fall-through is not a
@@ -11234,7 +11249,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         }
                         _ => {}
                     }
-                    overlap_admission_9950 = Some(admissions);
+                    overlap_admission_9950 = Some(Box::new(admissions));
                 }
                 if matches!(
                     decision.resolution.disposition,
@@ -14847,7 +14862,7 @@ fn check_and_record_lladdrless_overlap_9950(
     overlap_pre_9950: Option<(crate::fragment_overlap::OverlapKey, u8, u32, u32, bool)>,
     now_ns: u64,
     counters: &mut BatchCounters,
-) -> Result<Option<crate::fragment_overlap::OverlapAdmissionTokens>, ()> {
+) -> Result<Option<Box<crate::fragment_overlap::OverlapAdmissionTokens>>, ()> {
     let Some((pre_key, fragment_next_header, start, end, is_last)) = overlap_pre_9950 else {
         return Ok(None);
     };
@@ -14912,7 +14927,7 @@ fn check_and_record_lladdrless_overlap_9950(
         }
         _ => {}
     }
-    Ok(Some(admissions))
+    Ok(Some(Box::new(admissions)))
 }
 
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]

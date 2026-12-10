@@ -79,22 +79,10 @@ pub(crate) struct WorkerTxPipeline {
     /// completion for an offset NOT in the set is a duplicate, stale, or
     /// never-submitted fault and is dropped + counted instead of
     /// double-pushed into the free pool. (Tracked `Fill*` submits already
-    /// carry exact ownership in `in_flight_prepared_recycles`.)
+    /// carry exact ownership in `in_flight_prepared_recycles`, which also
+    /// co-locates the per-frame #812/#15244 submit timestamp sidecar in the
+    /// same 16 B/frame `Box<[(u64, u64)]>` table.)
     pub(crate) in_flight_untracked_tx: FastSet<u64>,
-    /// #812 per-UMEM-frame submit timestamp sidecar. Indexed by
-    /// `offset >> UMEM_FRAME_SHIFT`, where the offset spans the
-    /// WHOLE UMEM region. Pre-allocated to
-    /// `worker_umem.total_frames()` at `BindingWorker::create` —
-    /// under a shared UMEM the group sum, so a secondary whose
-    /// frames live at `[N, 2N)` still stamps its own slots (#15244
-    /// A61-01) — so the hot-path stamp write is a single store —
-    /// NO allocation, NO grow. `Box<[u64]>` (not `Vec<u64>`) at
-    /// the type level so any future `push` attempt fails to
-    /// compile (Rust round-1 MED-1). Unstamped slots hold
-    /// `TX_SIDECAR_UNSTAMPED` (`u64::MAX`); the reap path skips
-    /// the histogram increment for these to avoid biasing the
-    /// tail toward bucket 0 (plan §5.4).
-    pub(crate) tx_submit_ns: Box<[u64]>,
     /// #16242: descriptors committed since the last actual TX kick
     /// (`sendto` in `maybe_wake_tx`). Worker-local (owner thread only,
     /// no atomic): `record_tx_commit` adds each commit's `inserted`,
@@ -159,7 +147,6 @@ impl WorkerTxPipeline {
             pending_fill_frames: VecDeque::new(),
             in_flight_prepared_recycles: InFlightPreparedRecycles::default(),
             in_flight_untracked_tx: FastSet::default(),
-            tx_submit_ns: Box::new([]),
             tx_pending_kick_descriptors: 0,
             defer_tx_kick: false,
             deferred_tx_kick_pending: false,

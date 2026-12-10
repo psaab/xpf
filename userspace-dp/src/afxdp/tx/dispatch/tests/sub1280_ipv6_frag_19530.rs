@@ -632,11 +632,11 @@ fn sub1280_enqueue_pending_forwards_delivers_only_outer_fragments_19530() {
             &crate::fragment_overlap::FRAG_OVERLAP_DROPPED,
         );
         let admission = overlap_res.admission.take().expect("overlap admission");
-        request.overlap_admissions = Some(crate::fragment_overlap::OverlapAdmissionTokens::new(
+        request.overlap_admissions = Some(Box::new(crate::fragment_overlap::OverlapAdmissionTokens::new(
             state.nat64.frag_overlap.clone(),
             Some(admission),
             None,
-        ));
+        )));
 
         let mut bindings = vec![
             BindingWorker::new_for_mirror_test(0, 0, 11, 0),
@@ -1190,11 +1190,11 @@ fn sub1280_retry_pending_neigh_delivers_gre_outer_frags_and_overlap_19530() {
             .admission
             .take()
             .expect("retry overlap admission");
-        let mut tokens = Some(crate::fragment_overlap::OverlapAdmissionTokens::new(
+        let mut tokens = Some(Box::new(crate::fragment_overlap::OverlapAdmissionTokens::new(
             state.nat64.frag_overlap.clone(),
             Some(admission),
             None,
-        ));
+        )));
         let mut target =
             BindingWorker::new_for_mirror_test(1, 0, decision.resolution.tx_ifindex, 0);
         let ctx = crate::afxdp::neighbor_dispatch::OuterFragReplayTarget {

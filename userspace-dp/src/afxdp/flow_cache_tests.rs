@@ -4576,3 +4576,124 @@ fn n1_probe_concurrent_outer_ecmp_switch_stamps_selected_member_19078() {
         "#19078: withdrawal of the originally selected member must make the entry stale"
     );
 }
+
+#[test]
+fn flow_cache_egress_and_transit_class_memos_invalidate_on_publish_epoch_change() {
+    let mut forwarding = ForwardingState::default();
+    forwarding.egress.insert(
+        5,
+        EgressInterface {
+            bind_ifindex: 5,
+            vlan_id: 0,
+            mtu: 1500,
+            src_mac: [0x02, 0, 0, 0, 0, 5],
+            zone_id: TEST_UNTRUST_ZONE_ID,
+            redundancy_group: 1,
+            primary_v4: None,
+            primary_v6: None,
+        },
+    );
+    let stamp = FlowCacheStamp {
+        config_generation: 1,
+        fib_generation: 1,
+        owner_rg_id: 1,
+        owner_rg_epoch: 0,
+        owner_rg_lease_until: 0,
+    };
+    let mut entry = make_entry(make_key(), stamp, 11);
+    entry.decision.resolution.egress_ifindex = 5;
+    entry.decision.resolution.tx_ifindex = 5;
+
+    // Unpublished snapshot (publish_epoch == 0) must NEVER memoize.
+    assert_eq!(entry.egress_owner_rg_and_mtu(&forwarding), (1, 1500));
+    entry.record_transit_class_ok(&forwarding, 0);
+    assert!(!entry.transit_class_ok_for(&forwarding, 0));
+
+    // Published snapshot (publish_epoch == 7) memoizes both until epoch changes.
+    forwarding.publish_epoch = 7;
+    assert_eq!(entry.egress_owner_rg_and_mtu(&forwarding), (1, 1500));
+    entry.record_transit_class_ok(&forwarding, 0);
+    assert!(entry.transit_class_ok_for(&forwarding, 0));
+    assert!(!entry.transit_class_ok_for(&forwarding, 2));
+
+    // Advance publish_epoch + change egress RG/MTU -> memo invalidates immediately.
+    forwarding.publish_epoch = 8;
+    forwarding.egress.get_mut(&5).unwrap().redundancy_group = 2;
+    forwarding.egress.get_mut(&5).unwrap().mtu = 9000;
+    assert_eq!(entry.egress_owner_rg_and_mtu(&forwarding), (2, 9000));
+    assert!(!entry.transit_class_ok_for(&forwarding, 0));
+}
+
+#[test]
+fn flow_cache_deduped_ha_validator_never_caches_live_ha_activeness() {
+    let mut forwarding = ForwardingState::default();
+    forwarding.publish_epoch = 42;
+    forwarding.egress.insert(
+        5,
+        EgressInterface {
+            bind_ifindex: 5,
+            vlan_id: 0,
+            mtu: 1500,
+            src_mac: [0x02, 0, 0, 0, 0, 5],
+            zone_id: TEST_UNTRUST_ZONE_ID,
+            redundancy_group: 1,
+            primary_v4: None,
+            primary_v6: None,
+        },
+    );
+    let mut ha_state = BTreeMap::new();
+    ha_state.insert(
+        1,
+        HAGroupRuntime {
+            active: true,
+            watchdog_timestamp: 100,
+            lease: HAForwardingLease::ActiveUntil(200),
+        },
+    );
+    let neighbors = Arc::new(ShardedNeighborMap::new());
+    let mut res = make_decision(ForwardingDisposition::ForwardCandidate).resolution;
+    res.egress_ifindex = 5;
+    res.tx_ifindex = 5;
+    let dst = IpAddr::V4(Ipv4Addr::new(172, 16, 80, 200));
+
+    // Active RG1 -> valid.
+    assert_eq!(
+        crate::afxdp::forwarding::cached_flow_decision_invalid_reason_for_cached_flow_with_egress_rg(
+            &forwarding,
+            &ha_state,
+            &neighbors,
+            100,
+            1,
+            false,
+            false,
+            None,
+            dst,
+            None,
+            res,
+            Some(1),
+            || 1,
+        ),
+        None
+    );
+
+    // Same publish_epoch, live HA deactivates RG1 -> immediately rejected!
+    ha_state.get_mut(&1).unwrap().active = false;
+    assert_eq!(
+        crate::afxdp::forwarding::cached_flow_decision_invalid_reason_for_cached_flow_with_egress_rg(
+            &forwarding,
+            &ha_state,
+            &neighbors,
+            100,
+            1,
+            false,
+            false,
+            None,
+            dst,
+            None,
+            res,
+            Some(1),
+            || 1,
+        ),
+        Some(crate::afxdp::forwarding::CachedDecisionInvalid::ForwardCandidateEgressDeparted)
+    );
+}

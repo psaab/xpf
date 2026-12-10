@@ -282,9 +282,18 @@ impl FlowCacheLookup {
         let logical =
             resolve_ingress_logical_ifindex(forwarding, meta_ingress, meta.ingress_vlan_id)
                 .unwrap_or(meta_ingress);
+        Self::for_packet_with_logical(meta, logical, validation)
+    }
+
+    #[inline]
+    pub(super) fn for_packet_with_logical(
+        meta: UserspaceDpMeta,
+        logical_ingress_ifindex: i32,
+        validation: ValidationState,
+    ) -> Self {
         Self {
-            ingress_ifindex: meta_ingress,
-            logical_ingress_ifindex: logical,
+            ingress_ifindex: meta.ingress_ifindex as i32,
+            logical_ingress_ifindex,
             config_generation: validation.config_generation,
             fib_generation: validation.fib_generation,
         }
@@ -413,16 +422,28 @@ pub(super) struct FlowCacheEntry {
     pub(super) backing_install_epoch: u64,
 }
 
-/// #18534: `(ForwardingState::publish_epoch, target, owner RG)` for the
-/// last destination-owner resolution on this entry; epoch 0 = empty. A
-/// `Cell` because the hit path holds the entry by shared reference after
-/// the lookup.
+/// #18534 + Phase 4: per-snapshot (`ForwardingState::publish_epoch`) memos on
+/// a cached flow entry. `publish_epoch == 0` (unpublished test fixtures mutated
+/// in place) is NEVER memoized; live HA activeness is NEVER memoized.
+/// Uses `Cell` because the hit path holds the entry by shared reference.
 #[derive(Clone)]
-pub(super) struct DestOwnerMemo(std::cell::Cell<(u64, std::net::IpAddr, i32)>);
+pub(super) struct DestOwnerMemo {
+    dest_owner: std::cell::Cell<(u64, std::net::IpAddr, i32)>,
+    egress_meta: std::cell::Cell<(u64, i32, u32)>,
+    transit_class_ok: std::cell::Cell<(u64, u32)>,
+}
 
 impl Default for DestOwnerMemo {
     fn default() -> Self {
-        Self(std::cell::Cell::new((0, std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)))
+        Self {
+            dest_owner: std::cell::Cell::new((
+                0,
+                std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                0,
+            )),
+            egress_meta: std::cell::Cell::new((0, 0, 0)),
+            transit_class_ok: std::cell::Cell::new((0, 0)),
+        }
     }
 }
 
@@ -455,7 +476,7 @@ impl FlowCacheEntry {
     ) -> i32 {
         let epoch = forwarding.publish_epoch;
         if epoch != 0 {
-            let (memo_epoch, memo_target, rg) = self.dest_owner_memo.0.get();
+            let (memo_epoch, memo_target, rg) = self.dest_owner_memo.dest_owner.get();
             if memo_epoch == epoch && memo_target == target {
                 return rg;
             }
@@ -464,9 +485,64 @@ impl FlowCacheEntry {
             forwarding, target, table,
         );
         if epoch != 0 {
-            self.dest_owner_memo.0.set((epoch, target, rg));
+            self.dest_owner_memo.dest_owner.set((epoch, target, rg));
         }
         rg
+    }
+
+    /// Phase 4: memoize `(egress_owner_rg, egress_mtu)` per published
+    /// `ForwardingState::publish_epoch`. Both are pure functions of the
+    /// forwarding snapshot and the entry's immutable decision; live HA
+    /// activeness is NEVER cached here. Unpublished snapshots (`epoch == 0`)
+    /// bypass the memo.
+    #[inline]
+    pub(super) fn egress_owner_rg_and_mtu(&self, forwarding: &ForwardingState) -> (i32, usize) {
+        let epoch = forwarding.publish_epoch;
+        if epoch != 0 {
+            let (memo_epoch, rg, mtu) = self.dest_owner_memo.egress_meta.get();
+            if memo_epoch == epoch {
+                return (rg, mtu as usize);
+            }
+        }
+        let rg =
+            crate::afxdp::forwarding::owner_rg_for_resolution(forwarding, self.decision.resolution);
+        let mtu = crate::afxdp::tx::forwarded_egress_mtu(&self.decision, forwarding);
+        if epoch != 0 {
+            self.dest_owner_memo
+                .egress_meta
+                .set((epoch, rg, mtu.min(u32::MAX as usize) as u32));
+        }
+        (rg, mtu)
+    }
+
+    /// Phase 4: true when transit source+destination martian class checks
+    /// already passed for `(forwarding.publish_epoch, transit_domain)`.
+    #[inline]
+    pub(super) fn transit_class_ok_for(
+        &self,
+        forwarding: &ForwardingState,
+        transit_domain: u32,
+    ) -> bool {
+        let epoch = forwarding.publish_epoch;
+        if epoch == 0 {
+            return false;
+        }
+        let (memo_epoch, memo_domain) = self.dest_owner_memo.transit_class_ok.get();
+        memo_epoch == epoch && memo_domain == transit_domain
+    }
+
+    #[inline]
+    pub(super) fn record_transit_class_ok(
+        &self,
+        forwarding: &ForwardingState,
+        transit_domain: u32,
+    ) {
+        let epoch = forwarding.publish_epoch;
+        if epoch != 0 {
+            self.dest_owner_memo
+                .transit_class_ok
+                .set((epoch, transit_domain));
+        }
     }
 
     /// #3048/#5147: true when the neighbor table has changed THIS flow's
@@ -1758,67 +1834,48 @@ impl FlowCache {
                 // unaffected — its exemption below still wins. Deny
                 // entries carry no ForwardCandidate and are never
                 // admitted.
-                let fence_departed_candidate = forwarding.is_some_and(|fwd| {
-                    crate::afxdp::forwarding::forward_candidate_egress_departed(
-                        fwd,
-                        ha_state,
-                        now_secs,
-                        entry.decision.resolution,
-                    )
-                });
-                // the RG-epoch/lease lookup fences: the adoption gate already
-                // proved this node owns the egress RG, and the epoch bump +
-                // lease drop AT the failover are exactly the fences that
-                // evicted adopted entries before the hit path could serve
-                // them (fw0 post-FO stats: lookup_rg_epoch/lease evictions,
-                // enforce_changed=0). Other fences (generation, deny expiry,
-                // scheduler) still apply.
-                if entry.fabric_established {
-                    // skip epoch + lease fences for adopted entries
-                } else if fence_departed_candidate {
-                    // #16217 (Wire18): admit a departed-egress candidate to
-                    // the hit stage — its decision revalidation owns the
-                    // supersession and the FabricRedirect re-resolve. The
-                    // entry is NOT evicted here and the packet is counted
-                    // as a candidate hit below; the hit stage reclassifies
-                    // it to the PostHit supersession arm when it falls
-                    // through (and serves it only if the egress RG is in
-                    // fact locally active after all).
-                } else if current_epoch != entry.stamp.owner_rg_epoch {
-                    self.entries[entry_idx] = None;
-                    self.note_eviction(FlowCacheEvictionArm::LookupRgEpoch);
-                    self.demote_lru(set, way as u8);
-                    self.misses += 1;
-                    return None;
-                }
-                // #14943: validate against the CURRENT runtime lease, not
-                // the insert-frozen stamp. The runtime lease is renewed
-                // every few seconds (10s receipt-anchored); a frozen copy
-                // self-evicts every live entry ~10s after seeding and the
-                // downstream HA validator then demotes the resolution to
-                // HAInactive. Only a lease-carrying entry (stamp != 0) is
-                // gated, and only by the live lease: a genuinely expired
-                // runtime lease (current != 0, now past it) still fails
-                // closed, as does an owner that vanished from a PROVIDED
-                // (non-empty) runtime map or was inactivated there
-                // (current == 0 with a lease-carrying stamp — the lease is
-                // gone, not merely unrecorded). An empty map means no HA
-                // snapshot was provided (standalone / test seam): not
-                // gated here, exactly as before — the caller's
-                // `cached_flow_decision_valid` re-checks HA against the
-                // same live map on the production path.
-                let current_lease = FlowCacheStamp::current_lease_until(owner, ha_state);
-                if !entry.fabric_established
-                    && !fence_departed_candidate
-                    && entry.stamp.owner_rg_lease_until != 0
-                    && !ha_state.is_empty()
-                    && (current_lease == 0 || now_secs > current_lease)
+                let current_lease = if entry.stamp.owner_rg_lease_until != 0 && !ha_state.is_empty()
                 {
-                    self.entries[entry_idx] = None;
-                    self.note_eviction(FlowCacheEvictionArm::LookupLease);
-                    self.demote_lru(set, way as u8);
-                    self.misses += 1;
-                    return None;
+                    FlowCacheStamp::current_lease_until(owner, ha_state)
+                } else {
+                    0
+                };
+                // Phase 4: compute `fence_departed_candidate` (#16217) lazily
+                // ONLY when `!entry.fabric_established` AND an epoch or lease
+                // mismatch actually triggers a lookup fence — zero egress-RG or
+                // HA-map probes on steady-state matching hits.
+                if !entry.fabric_established {
+                    let mut departed_cache: Option<bool> = None;
+                    let mut is_departed = || -> bool {
+                        *departed_cache.get_or_insert_with(|| {
+                            forwarding.is_some_and(|fwd| {
+                                crate::afxdp::forwarding::forward_candidate_egress_departed(
+                                    fwd,
+                                    ha_state,
+                                    now_secs,
+                                    entry.decision.resolution,
+                                )
+                            })
+                        })
+                    };
+                    if current_epoch != entry.stamp.owner_rg_epoch && !is_departed() {
+                        self.entries[entry_idx] = None;
+                        self.note_eviction(FlowCacheEvictionArm::LookupRgEpoch);
+                        self.demote_lru(set, way as u8);
+                        self.misses += 1;
+                        return None;
+                    }
+                    if entry.stamp.owner_rg_lease_until != 0
+                        && !ha_state.is_empty()
+                        && (current_lease == 0 || now_secs > current_lease)
+                        && !is_departed()
+                    {
+                        self.entries[entry_idx] = None;
+                        self.note_eviction(FlowCacheEvictionArm::LookupLease);
+                        self.demote_lru(set, way as u8);
+                        self.misses += 1;
+                        return None;
+                    }
                 }
                 if entry.deny_expires_at_secs != 0 && now_secs >= entry.deny_expires_at_secs {
                     self.entries[entry_idx] = None;

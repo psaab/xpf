@@ -226,6 +226,24 @@ pub(in crate::afxdp) fn ingress_destination_mac_accepted(
     ingress_vlan_id: u16,
     frame: &[u8],
 ) -> bool {
+    let logical_ifindex =
+        resolve_ingress_logical_ifindex(forwarding, ingress_ifindex, ingress_vlan_id)
+            .unwrap_or(ingress_ifindex);
+    ingress_destination_mac_accepted_with_logical(
+        forwarding,
+        ingress_ifindex,
+        logical_ifindex,
+        frame,
+    )
+}
+
+#[inline]
+pub(in crate::afxdp) fn ingress_destination_mac_accepted_with_logical(
+    forwarding: &ForwardingState,
+    ingress_ifindex: i32,
+    logical_ifindex: i32,
+    frame: &[u8],
+) -> bool {
     let Some(dst_mac) = frame.get(..6) else {
         return false;
     };
@@ -235,20 +253,21 @@ pub(in crate::afxdp) fn ingress_destination_mac_accepted(
         return true;
     }
 
-    let logical_ifindex =
-        resolve_ingress_logical_ifindex(forwarding, ingress_ifindex, ingress_vlan_id)
-            .unwrap_or(ingress_ifindex);
     let expected_mac = forwarding
         .egress
         .get(&logical_ifindex)
         .map(|egress| egress.src_mac)
         .filter(|mac| *mac != [0; 6])
         .or_else(|| {
-            forwarding
-                .egress
-                .get(&ingress_ifindex)
-                .map(|egress| egress.src_mac)
-                .filter(|mac| *mac != [0; 6])
+            if logical_ifindex != ingress_ifindex {
+                forwarding
+                    .egress
+                    .get(&ingress_ifindex)
+                    .map(|egress| egress.src_mac)
+                    .filter(|mac| *mac != [0; 6])
+            } else {
+                None
+            }
         })
         .or_else(|| {
             fabric_for_ingress(forwarding, ingress_ifindex)

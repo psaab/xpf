@@ -31,7 +31,6 @@ fn tx_pipeline(
         pending_fill_frames: VecDeque::new(),
         in_flight_prepared_recycles: crate::afxdp::InFlightPreparedRecycles::default(),
         in_flight_untracked_tx: FastSet::default(),
-        tx_submit_ns: Vec::new().into_boxed_slice(),
         tx_pending_kick_descriptors: 0,
         defer_tx_kick: false,
         deferred_tx_kick_pending: false,

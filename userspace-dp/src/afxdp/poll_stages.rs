@@ -1087,6 +1087,26 @@ pub(super) fn screen_zone_roles<'a>(
         meta.ingress_vlan_id,
     )
     .unwrap_or(meta.ingress_ifindex as i32);
+    screen_zone_roles_with_logical(
+        worker_ctx,
+        logical_ifindex,
+        ingress_zone_override,
+        ambiguous_zone,
+        screen,
+    )
+}
+
+#[inline]
+pub(super) fn screen_zone_roles_with_logical<'a>(
+    worker_ctx: &'a WorkerContext,
+    logical_ifindex: i32,
+    ingress_zone_override: Option<u32>,
+    ambiguous_zone: Option<u32>,
+    screen: &ScreenState,
+) -> ScreenZoneRoles<'a> {
+    if !screen.has_screen_state() {
+        return ScreenZoneRoles::default();
+    }
     let raw_zone_id = ingress_zone_override
         .filter(|id| worker_ctx.forwarding.zone_id_to_name.contains_key(id))
         .or_else(|| {
@@ -1173,15 +1193,34 @@ pub(super) fn stage_screen_check_with_ambiguous(
     counters: &mut BatchCounters,
     worker_ctx: &WorkerContext,
 ) -> StageOutcome<ScreenCheckOutcome> {
-    // #12875: gate on the INGRESS zone's own screen state, not merely on
-    // ANY zone having state. `screen_zone_with_state` keeps the #6860
-    // global gate (has_screen_state, so the missing-profile WARN still
-    // fires in the all-unresolved configuration) and adds the per-zone
-    // question: a zone with no screen configuration must not inherit
-    // another zone's extract_screen_info parse cost and #2146 fail-close
-    // drop.
     let roles =
         screen_zone_roles(worker_ctx, meta, ingress_zone_override, ambiguous_zone, screen);
+    stage_screen_check_with_roles(
+        flow,
+        packet_frame,
+        meta,
+        roles,
+        now_ns,
+        now_secs,
+        screen,
+        counters,
+        worker_ctx,
+    )
+}
+
+#[inline]
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+pub(super) fn stage_screen_check_with_roles(
+    flow: Option<&SessionFlow>,
+    packet_frame: &[u8],
+    meta: UserspaceDpMeta,
+    roles: ScreenZoneRoles<'_>,
+    now_ns: u64,
+    now_secs: u64,
+    screen: &mut ScreenState,
+    counters: &mut BatchCounters,
+    worker_ctx: &WorkerContext,
+) -> StageOutcome<ScreenCheckOutcome> {
     let claimed_zone = roles.claimed_zone;
     let raw_profile_zone = roles
         .raw_zone

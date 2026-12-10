@@ -179,3 +179,67 @@
   - `git diff --check` -> clean.
 - **Risk:**
   - Low. Fixes concurrency, seqlock fencing, fair-share tracking, and Phase-2 v8 park/telemetry gaps surfaced by 3-seat hostile review without weakening any existing contract or adding locks/allocations.
+
+## Phase 4 — Hot-Path CPU Lift (Packet Struct Compaction, Single Flow-Bucket Hash, Ingress Dedup, Flow-Cache Memos, Co-Located TX Sidecar)
+
+- **Timestamp:** 2026-12-10T03:59:00Z
+- **Action:**
+  - **D1 (Struct compaction & single flow-bucket hash):**
+    - Boxed `OverlapAdmissionTokens` into `Option<Box<OverlapAdmissionTokens>>` on `PreparedTxRequest`, `TxRequest`, and `PendingForwardRequest` (`types/tx.rs`), shrinking `PreparedTxRequest` **304 B -> 120 B**, `TxRequest` **304 B -> 120 B**, and `CoSPendingTxItem` **312 B -> 128 B** (zero heap allocation on non-fragments). `BindingLiveState` remains pinned at **3136 B** and `SessionEntry` at **648 B**.
+    - Eliminated redundant per-packet `cos_flow_bucket_index` hashing (5x -> 1x): computed once in `enqueue_cos_item_inner`, threaded into `cos_queue_push_back_with_bucket` and `account_cos_queue_flow_enqueue_bucket`, reused known `bucket_u16` in `cos_queue_pop_known_bucket_inner` -> `account_cos_queue_flow_dequeue_bucket`, and reused `ff.pop_snapshot_stack` buckets in `settle_exact_*_flow_fair`, `submit_prepared`, and `submit_local` (with debug-build hash-equivalence `debug_assert_eq!`).
+    - Marked `enqueue_cos_item_inner` and `enqueue_prepared_into_cos` `#[inline]`, outlined cold admission drops (`handle_cos_enqueue_drop`) as `#[cold] #[inline(never)]`, and collapsed the double `cos_interfaces.get` + `resolve_cos_queue_idx` on the prepared-only fast path into a single lookup.
+  - **D2 (Ingress logical-ifindex deduplication & empty-mirror fast exit):**
+    - Added `#[inline]` to `resolve_ingress_logical_ifindex`, resolved `logical_ingress_ifindex` once per descriptor after `unknown_ingress_vlan` (refreshing only if tunnel decap mutates `meta`), hoisted `fabric_nat_scope_ifindex_for_redirect` below `stage_flow_cache_hit`, reused `screen_roles` across pre-screen filter and `stage_screen_check_with_roles`, threaded `logical_ingress_ifindex` and `stamped_routing_domain` via `FlowCacheHitHints` into `stage_flow_cache_hit` (`FlowCacheLookup::for_packet_with_logical`, `resolve_mirror_config_with_logical`, `reclassify_cached_*_with_logical`, `ba_ingress_trust_for_packet_with_logical`), and added an `is_empty()` fast exit in `resolve_mirror_config` / `resolve_mirror_config_with_logical`.
+  - **D3 (Flow-cache lazy departure fence, per-epoch memos, and `ha_state.get` dedup):**
+    - Deferred `fence_departed_candidate` (`flow_cache.rs`) lazily so steady-state matching hits run zero egress-RG/HA probes.
+    - Memoized `(egress_owner_rg, egress_mtu)` and `transit_class_ok` per published `ForwardingState::publish_epoch` on `FlowCacheEntry` (never memoized when `publish_epoch == 0`; live HA activeness is NEVER cached).
+    - Deduplicated live `ha_state.get` lookups across egress / seed-owner / destination-owner / enforce arms for non-tunnel `ForwardCandidate` hits in `forwarding/ha.rs` (1 BTreeMap probe instead of 4 when they name the same RG) and passed memoized `egress_mtu` to `flow_cache_hit_requires_pending_forward_with_mtu`.
+  - **D4 (Compact co-located 16 B/frame TX sidecar):**
+    - Packed common-case `PreparedTxRecycle` (`FillOnSlot` and same-frame `FillOnSlotWithOffset`) into an 8-byte `u64` co-located with `tx_submit_ns: u64` in one 16 B/frame `Box<[(u64, u64)]>` inside `InFlightPreparedRecycles` (4 entries/cacheline, power-of-2 stride, cold `overflow` map for cross-frame / out-of-range / synthetic collisions), fusing `reap_tx_completions_fields` into a single pass (`take_submit_ns_and_recycle`), removing the separate `tx_submit_ns` array from `WorkerTxPipeline`, and marking `remember_prepared_recycle` `#[inline]`.
+  - **D5 (Precomputed neighbor dedup shard indices):**
+    - Cached `shard_indices: [u16; 2]` on `LearnedNeighborDedup` at learn time (`types/runtime.rs`, `neighbor_dispatch.rs`) so `learned_neighbor_is_fresh` reads shard epochs via `ShardedNeighborMap::shard_mac_epoch` with zero per-packet hashing.
+  - Added 5 fail-on-revert unit tests registered in `userspace-dp/debug-leg.tests`.
+- **File(s):**
+  - `userspace-dp/debug-leg.tests`
+  - `userspace-dp/src/afxdp/types/tx.rs`
+  - `userspace-dp/src/afxdp/types/runtime.rs`
+  - `userspace-dp/src/afxdp/types/prepared_recycle_table.rs`
+  - `userspace-dp/src/afxdp/cos/mod.rs`
+  - `userspace-dp/src/afxdp/cos/queue_ops/accounting.rs`
+  - `userspace-dp/src/afxdp/cos/queue_ops/mod.rs`
+  - `userspace-dp/src/afxdp/cos/queue_ops/pop.rs`
+  - `userspace-dp/src/afxdp/cos/queue_ops/push.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/mod.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/service.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/service_prepared.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/settle.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/submit_local.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/submit_prepared.rs`
+  - `userspace-dp/src/afxdp/tx/cos_classify.rs`
+  - `userspace-dp/src/afxdp/tx/cos_classify_ba.rs`
+  - `userspace-dp/src/afxdp/tx/dispatch/mod.rs`
+  - `userspace-dp/src/afxdp/tx/mod.rs`
+  - `userspace-dp/src/afxdp/tx/rings.rs`
+  - `userspace-dp/src/afxdp/tx/stats.rs`
+  - `userspace-dp/src/afxdp/tx/transmit/mod.rs`
+  - `userspace-dp/src/afxdp/tx/transmit/write.rs`
+  - `userspace-dp/src/afxdp/worker/mod.rs`
+  - `userspace-dp/src/afxdp/worker/tx_pipeline.rs`
+  - `userspace-dp/src/afxdp/flow_cache.rs`
+  - `userspace-dp/src/afxdp/forwarding/fabric.rs`
+  - `userspace-dp/src/afxdp/forwarding/ha.rs`
+  - `userspace-dp/src/afxdp/forwarding/mod.rs`
+  - `userspace-dp/src/afxdp/mirror/mod.rs`
+  - `userspace-dp/src/afxdp/neighbor_dispatch.rs`
+  - `userspace-dp/src/afxdp/poll_descriptor/flow_cache_hit.rs`
+  - `userspace-dp/src/afxdp/poll_descriptor/mod.rs`
+  - `userspace-dp/src/afxdp/poll_stages.rs`
+  - Test updates/additions: `flow_cache_tests.rs`, `mirror/mod_tests.rs`, `tests_neighbor_learn_fresh_18533.rs`, `tx/transmit_tests.rs`, `cos/queue_service/tests/{drain,mod,submit}.rs`, `poll_descriptor/{cookie_reply_tests,filter,flow_cache_hit_tests,flow_cache_hit_cross_binding_recycle_19222_tests,reject_reply_tests}.rs`, `frame/tests_support.rs`, `tests_bind_forward.rs`, `tx/dispatch/tests/sub1280_ipv6_frag_19530.rs`, `worker/loop_body/umem_accounting_19419_tests.rs`.
+- **Validation:**
+  - VM Release comprehensive suite (`afxdp::cos::`, `shared_cos_lease`, `afxdp::tx::`, `forwarding_active_rgs`, `prepared_recycle_table`, `flow_cache`, `neighbor`, `mirror`, `dscp_rewrite_19468`, `binding_live_state`, `session_entry_size_is_pinned_18722`, `wire_invariant_default_specimens`, `16217`, `18533`, `18534`, `18566`, `19222`, `afxdp::worker::`): **2,130 passed** (only pre-existing `#19232` `tests_fragment` 4 tests + `#19473` `ct_slice_scan_18655` 2 tests on base `5fddc17f88`), followed by VM Release targeted verification of all Phase 4 + pin tests: **16 passed, 0 failed** (`PreparedTxRequest=120`, `TxRequest=120`, `CoSPendingTxItem=128`, `BindingLiveState=3136`, `SessionEntry=648`).
+  - VM Debug suite (all new + touched CoS/TX/flow-cache/mirror/neighbor/size-pin tests with `debug_assert_eq!` hash checks enabled): **200 passed, 0 failed, 2 ignored** (0.78s).
+  - `LC_ALL=C sort -c userspace-dp/debug-leg.tests` -> pass.
+  - `XPF_AUDIT_BASE_REF=5fddc17f88 bash scripts/refactoring-audit-touched.sh` -> 0 floor crossings.
+  - `git diff --check` -> clean.
+- **Risk:**
+  - Low. Zero fast-path locks or heap allocations added; all `publish_epoch` memos automatically invalidate on snapshot publish and never cache live HA activeness; `BindingLiveState` (3136 B) and `SessionEntry` (648 B) layouts are unchanged.

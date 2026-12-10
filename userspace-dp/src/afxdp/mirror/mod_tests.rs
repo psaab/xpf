@@ -1968,3 +1968,19 @@ fn mirror_output_filter_accept_counter_counts_once_13656() {
     );
     // #14656: counters are coalesced per-thread in every build; flush before asserting.
 }
+
+#[test]
+fn resolve_mirror_config_with_logical_fast_exits_when_empty_and_matches_full_lookup() {
+    let mut forwarding = ForwardingState::default();
+    assert_eq!(resolve_mirror_config(&forwarding, 11, 50), None);
+    assert_eq!(resolve_mirror_config_with_logical(&forwarding, 11, 50, 21), None);
+
+    forwarding.ingress_logical_ifindex.insert((11, 50), 21);
+    let cfg = MirrorRuntimeConfig { output_ifindex: 22, rate: 4 };
+    forwarding.mirror_configs.insert(21, cfg);
+    assert_eq!(resolve_mirror_config(&forwarding, 11, 50), Some(cfg));
+    assert_eq!(
+        resolve_mirror_config_with_logical(&forwarding, 11, 50, 21),
+        Some(cfg)
+    );
+}
