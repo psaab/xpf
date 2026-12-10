@@ -184,14 +184,23 @@ pub(in crate::afxdp) fn maybe_top_up_cos_root_lease(
 #[inline]
 fn acquire_via_lease(
     lease: &SharedCoSQueueLease,
-    queue: &CoSQueueRuntime,
+    queue: &mut CoSQueueRuntime,
     now_ns: u64,
     requested: u64,
 ) -> (u64, CoSQueueLeaseAcquireTelemetry) {
     if lease.is_v8() {
         let worker_id = queue.v_min.worker_id as usize;
-        let (granted, cause, room, epoch_end_ns) =
-            lease.acquire_v8_with_room_and_epoch_end(worker_id, now_ns, requested);
+        let recent_flows = queue
+            .flow_fair_state
+            .as_mut()
+            .map(|ff| u32::from(ff.recent_active_flows_at(now_ns)))
+            .unwrap_or(0);
+        let (granted, cause, room, epoch_end_ns) = lease.acquire_v8_with_room_epoch_and_flows(
+            worker_id,
+            now_ns,
+            requested,
+            recent_flows,
+        );
         let mut telemetry = CoSQueueLeaseAcquireTelemetry::default();
         telemetry.record_v8_grant(granted, cause, room, epoch_end_ns);
         (granted, telemetry)
@@ -462,6 +471,22 @@ pub(in crate::afxdp) fn release_cos_root_lease_on_cos(
     cos: &mut crate::afxdp::worker::WorkerCos,
     root_ifindex: i32,
 ) {
+    release_cos_root_lease_on_cos_inner(cos, root_ifindex, true);
+}
+
+#[inline]
+pub(in crate::afxdp) fn release_cos_root_lease_on_cos_drain_empty(
+    cos: &mut crate::afxdp::worker::WorkerCos,
+    root_ifindex: i32,
+) {
+    release_cos_root_lease_on_cos_inner(cos, root_ifindex, false);
+}
+
+fn release_cos_root_lease_on_cos_inner(
+    cos: &mut crate::afxdp::worker::WorkerCos,
+    root_ifindex: i32,
+    clear_recent_flows: bool,
+) {
     let (released, worker_id) = cos
         .cos_interfaces
         .get_mut(&root_ifindex)
@@ -471,6 +496,13 @@ pub(in crate::afxdp) fn release_cos_root_lease_on_cos(
                 .first()
                 .map(|q| q.v_min.worker_id as usize)
                 .unwrap_or(0);
+            if clear_recent_flows {
+                for queue in &mut root.queues {
+                    if let Some(ff) = queue.flow_fair_state.as_mut() {
+                        ff.clear_recent_flow_window();
+                    }
+                }
+            }
             root.published_nonexact_active_flows = 0;
             root.nonexact_root_fair_tag = 0;
             root.nonexact_root_fair_reserved = 0;

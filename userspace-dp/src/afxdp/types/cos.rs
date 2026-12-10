@@ -1269,6 +1269,14 @@ pub(in crate::afxdp) struct FlowFairState {
     /// packet "100+ Gbps over 100 ns" microspike Gemini round-4
     /// flagged.
     pub(in crate::afxdp) flow_bucket_pending_bytes: [u32; COS_FLOW_FAIR_BUCKETS],
+    /// 2-generation sliding-window (2-4 ms) active-flow bucket bitmaps.
+    /// Prevents low-sojourn TCP from flickering `active_flow_buckets` down to
+    /// 0 between bursts while leaving `active_flow_buckets` untouched for
+    /// `#941` vacate and queue-emptiness invariants.
+    pub(in crate::afxdp) recent_cur_bits: [u64; COS_FLOW_FAIR_BUCKETS / 64],
+    pub(in crate::afxdp) recent_prev_bits: [u64; COS_FLOW_FAIR_BUCKETS / 64],
+    pub(in crate::afxdp) recent_window_start_ns: u64,
+    pub(in crate::afxdp) recent_active_flows: u16,
 }
 
 impl FlowFairState {
@@ -1297,6 +1305,10 @@ impl FlowFairState {
             flow_bucket_observed_bps: [0; COS_FLOW_FAIR_BUCKETS],
             flow_bucket_last_tx_ns: [0; COS_FLOW_FAIR_BUCKETS],
             flow_bucket_pending_bytes: [0; COS_FLOW_FAIR_BUCKETS],
+            recent_cur_bits: [0; COS_FLOW_FAIR_BUCKETS / 64],
+            recent_prev_bits: [0; COS_FLOW_FAIR_BUCKETS / 64],
+            recent_window_start_ns: 0,
+            recent_active_flows: 0,
         }
     }
 
@@ -1362,6 +1374,10 @@ impl FlowFairState {
             addr_of_mut!((*ptr).flow_bucket_observed_bps).write_bytes(0, 1);
             addr_of_mut!((*ptr).flow_bucket_last_tx_ns).write_bytes(0, 1);
             addr_of_mut!((*ptr).flow_bucket_pending_bytes).write_bytes(0, 1);
+            addr_of_mut!((*ptr).recent_cur_bits).write_bytes(0, 1);
+            addr_of_mut!((*ptr).recent_prev_bits).write_bytes(0, 1);
+            addr_of_mut!((*ptr).recent_window_start_ns).write(0);
+            addr_of_mut!((*ptr).recent_active_flows).write(0);
 
             // POD ring (`[u16; N]` + two `u16`); `Default` == all-zero, so
             // zero in place to avoid an 8 KB stack temporary.

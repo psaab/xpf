@@ -420,6 +420,7 @@ pub(in crate::afxdp) fn maybe_demote_drained_best_effort(queue: &mut CoSQueueRun
     if ff.active_flow_buckets != 0
         || !ff.flow_rr_buckets.is_empty()
         || queue.hot.queued_bytes != 0
+        || (ff.recent_window_start_ns != 0 && ff.recent_active_flows > 1)
     {
         queue.hot.cos_demote_empty_settles = 0;
         return;
@@ -431,6 +432,14 @@ pub(in crate::afxdp) fn maybe_demote_drained_best_effort(queue: &mut CoSQueueRun
         // until the front-key probe re-promotes it.
         queue.flow_fair_state = None;
         queue.hot.cos_demote_empty_settles = 0;
+    }
+}
+
+#[inline]
+pub(in crate::afxdp) fn cos_item_enqueue_ns(item: &CoSPendingTxItem) -> u64 {
+    match item {
+        CoSPendingTxItem::Local(req) => req.enqueue_ns,
+        CoSPendingTxItem::Prepared(req) => req.enqueue_ns,
     }
 }
 

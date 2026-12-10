@@ -35,6 +35,10 @@ fn new_boxed_matches_new_field_for_field() {
     assert_eq!(boxed.flow_bucket_observed_bps, owned.flow_bucket_observed_bps);
     assert_eq!(boxed.flow_bucket_last_tx_ns, owned.flow_bucket_last_tx_ns);
     assert_eq!(boxed.flow_bucket_pending_bytes, owned.flow_bucket_pending_bytes);
+    assert_eq!(boxed.recent_cur_bits, owned.recent_cur_bits);
+    assert_eq!(boxed.recent_prev_bits, owned.recent_prev_bits);
+    assert_eq!(boxed.recent_window_start_ns, owned.recent_window_start_ns);
+    assert_eq!(boxed.recent_active_flows, owned.recent_active_flows);
 
     // Collection fields: every bucket queue is a real, empty VecDeque;
     // the pop-snapshot stack is empty with the preallocated capacity.
@@ -77,4 +81,42 @@ fn new_boxed_collections_are_usable() {
     assert_eq!(boxed.pop_snapshot_stack[0].bucket, 3);
     // Dropping `boxed` here drops all 4096 VecDeques + the Vec; under
     // miri this proves every collection field is a valid drop target.
+}
+
+#[test]
+fn flow_fair_recent_active_flows_persists_across_low_sojourn_drain_and_decays_when_idle() {
+    let mut ff = FlowFairState::new_boxed(0x55aa);
+    let t0 = 10_000_000u64;
+    for b in [3usize, 17, 65, 4095] {
+        ff.note_recent_flow_bucket(b, t0);
+    }
+    // Even after all 4 buckets drain to empty (`active_flow_buckets == 0`),
+    // the 2-4 ms sliding window preserves the 4-flow count.
+    assert_eq!(ff.active_flow_buckets, 0);
+    assert_eq!(ff.recent_active_flows_at(t0 + 100_000), 4);
+    assert_eq!(ff.recent_active_flows_at(t0 + 1_900_000), 4);
+    // Crossing one half-window (2 ms) rotates cur -> prev, keeping count = 4.
+    assert_eq!(
+        ff.recent_active_flows_at(t0 + COS_RECENT_FLOW_HALF_WINDOW_NS),
+        4
+    );
+    // Re-marking an already-counted flow in the second half-window must NOT double-count.
+    ff.note_recent_flow_bucket(17, t0 + COS_RECENT_FLOW_HALF_WINDOW_NS + 200_000);
+    assert_eq!(
+        ff.recent_active_flows_at(t0 + COS_RECENT_FLOW_HALF_WINDOW_NS + 500_000),
+        4
+    );
+    // Advancing one more half-window drops the 3 idle flows and keeps only bucket 17.
+    assert_eq!(
+        ff.recent_active_flows_at(t0 + 2 * COS_RECENT_FLOW_HALF_WINDOW_NS + 100_000),
+        1
+    );
+    // Going completely idle for >= 2 half-windows (4+ ms) decays cleanly to 0.
+    assert_eq!(
+        ff.recent_active_flows_at(t0 + 5 * COS_RECENT_FLOW_HALF_WINDOW_NS),
+        0
+    );
+    // Synthetic now_ns == 0 always returns exact `active_flow_buckets`.
+    ff.note_recent_flow_bucket(9, t0 + 6 * COS_RECENT_FLOW_HALF_WINDOW_NS);
+    assert_eq!(ff.recent_active_flows_at(0), 0);
 }

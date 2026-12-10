@@ -50,25 +50,43 @@ pub(super) enum NonExactRootOutcome {
     },
 }
 
-/// Compute this worker's live active non-exact flow count across all backlogged
-/// non-exact queues on `root`:
-/// - `0` when all non-exact queues are empty;
+/// Compute this worker's active non-exact flow count across non-exact queues
+/// on `root` at timestamp `now_ns`:
+/// - `0` when all non-exact queues are empty (or idle > 4 ms);
 /// - `1` per single-flow FIFO non-exact queue (zero `FlowFairState` allocation,
 ///   preserving `#1183`);
-/// - `ff.active_flow_buckets.max(1)` for promoted flow-fair non-exact queues.
+/// - `ff.recent_active_flows_at(now_ns).max(1)` for promoted flow-fair queues
+///   (2-4 ms sliding window eliminates low-sojourn TCP flicker).
 #[inline]
-pub(in crate::afxdp) fn local_nonexact_active_flows(root: &CoSInterfaceRuntime) -> u32 {
+pub(in crate::afxdp) fn local_nonexact_active_flows_at(
+    root: &mut CoSInterfaceRuntime,
+    now_ns: u64,
+) -> u32 {
     let mut total: u32 = 0;
-    for queue in &root.queues {
-        if queue.config.exact || cos_queue_is_empty(queue) {
+    let any_nonempty = root.nonempty_queues > 0;
+    for queue in &mut root.queues {
+        if queue.config.exact {
             continue;
         }
-        let q_flows = queue
-            .flow_fair_state
-            .as_ref()
-            .map(|ff| u32::from(ff.active_flow_buckets).max(1))
-            .unwrap_or(1);
-        total = total.saturating_add(q_flows);
+        if !cos_queue_is_empty(queue) {
+            let q_flows = queue
+                .flow_fair_state
+                .as_mut()
+                .map(|ff| {
+                    let recent = if now_ns > 0 {
+                        ff.recent_active_flows_at(now_ns)
+                    } else {
+                        ff.recent_active_flows.max(ff.active_flow_buckets)
+                    };
+                    u32::from(recent).max(1)
+                })
+                .unwrap_or(1);
+            total = total.saturating_add(q_flows);
+        } else if any_nonempty && now_ns > 0 {
+            if let Some(ff) = queue.flow_fair_state.as_mut() {
+                total = total.saturating_add(u32::from(ff.recent_active_flows_at(now_ns)));
+            }
+        }
     }
     total
 }
@@ -77,10 +95,18 @@ pub(in crate::afxdp) fn local_nonexact_active_flows(root: &CoSInterfaceRuntime) 
 /// only when changed (single Relaxed store on transition, zero traffic in steady state).
 #[inline]
 pub(in crate::afxdp) fn publish_cos_nonexact_root_active_flows(root: &mut CoSInterfaceRuntime) {
-    let Some(lease) = root.shared_root_lease.as_ref() else {
+    publish_cos_nonexact_root_active_flows_at(root, 0);
+}
+
+#[inline]
+pub(in crate::afxdp) fn publish_cos_nonexact_root_active_flows_at(
+    root: &mut CoSInterfaceRuntime,
+    now_ns: u64,
+) {
+    if root.shared_root_lease.is_none() {
         return;
-    };
-    let active_flows = local_nonexact_active_flows(root);
+    }
+    let active_flows = local_nonexact_active_flows_at(root, now_ns);
     if active_flows == root.published_nonexact_active_flows {
         return;
     }
@@ -89,7 +115,9 @@ pub(in crate::afxdp) fn publish_cos_nonexact_root_active_flows(root: &mut CoSInt
         .first()
         .map(|q| q.v_min.worker_id as usize)
         .unwrap_or(0);
-    lease.publish_nonexact_active_flows(worker_id, active_flows);
+    if let Some(lease) = root.shared_root_lease.as_ref() {
+        lease.publish_nonexact_active_flows(worker_id, active_flows);
+    }
     root.published_nonexact_active_flows = active_flows;
 }
 
@@ -106,6 +134,7 @@ pub(super) fn acquire_nonexact_batch_root(
     limit: RootGrantLimit,
     now_ns: u64,
 ) -> NonExactRootOutcome {
+    let effective_flows = local_nonexact_active_flows_at(root, now_ns).max(1);
     let Some(lease) = root.shared_root_lease.as_deref() else {
         return if root.tokens >= min_bytes {
             NonExactRootOutcome::Granted
@@ -121,12 +150,13 @@ pub(super) fn acquire_nonexact_batch_root(
     }
     let want_from_lease = target.saturating_sub(root.tokens);
     let min_grant = min_bytes.saturating_sub(root.tokens);
-    let (fair_cap, fair_tag) = match lease.reserve_nonexact_share(
+    let (fair_cap, fair_tag, fair_surplus) = match lease.reserve_nonexact_share_with_flows(
         worker_id,
         effective_rate_bytes,
         now_ns,
         want_from_lease,
         min_grant,
+        effective_flows,
     ) {
         Ok(ok) => ok,
         Err(denied) => {
@@ -141,7 +171,12 @@ pub(super) fn acquire_nonexact_batch_root(
             if fair_tag != 0 {
                 let excess = fair_cap.saturating_sub(granted);
                 if excess > 0 {
-                    lease.refund_nonexact_share(worker_id, fair_tag, excess);
+                    lease.refund_nonexact_share_with_surplus(
+                        worker_id,
+                        fair_tag,
+                        excess,
+                        excess.min(fair_surplus),
+                    );
                 }
                 if root.nonexact_root_fair_tag == fair_tag {
                     root.nonexact_root_fair_reserved =
@@ -156,7 +191,12 @@ pub(super) fn acquire_nonexact_batch_root(
         }
         Err(shortfall_avail) => {
             if fair_tag != 0 {
-                lease.refund_nonexact_share(worker_id, fair_tag, fair_cap);
+                lease.refund_nonexact_share_with_surplus(
+                    worker_id,
+                    fair_tag,
+                    fair_cap,
+                    fair_surplus,
+                );
             }
             NonExactRootOutcome::PoolShort {
                 avail_above_floor: root.tokens.saturating_add(shortfall_avail),

@@ -782,6 +782,16 @@ impl SharedCoSQueueLease {
         now_ns: u64,
         requested: u64,
     ) -> (u64, AcquireV8ShortfallCause, u64, u64) {
+        self.acquire_v8_with_room_epoch_and_flows(worker_id, now_ns, requested, 0)
+    }
+
+    pub(in crate::afxdp) fn acquire_v8_with_room_epoch_and_flows(
+        &self,
+        worker_id: usize,
+        now_ns: u64,
+        requested: u64,
+        recent_flows: u32,
+    ) -> (u64, AcquireV8ShortfallCause, u64, u64) {
         let Some(v8) = self.v8.as_ref() else {
             debug_assert!(false, "acquire_v8 called on legacy lease");
             return (0, AcquireV8ShortfallCause::None, 0, 0);
@@ -833,28 +843,19 @@ impl SharedCoSQueueLease {
             .get(worker_id)
             .map(|a| a.0.load(Ordering::Relaxed))
             .unwrap_or(0);
-        let active = active_flows > 0;
+        let effective_flows = active_flows.max(recent_flows);
+        let active = effective_flows > 0;
         if active {
-            // Store sticky-max active_flows (>= 1) in worker_demand_events:
-            // preserves `old_demand_count > 0` demand semantics while giving
-            // rotation a 1-epoch sticky-max flow count across all v8 modes
-            // with zero extra atomics (and leaves worker_equal_flow_active_samples
-            // untouched in CstructDefault mode per #1745).
             record_equal_flow_active_sample(
                 &v8.worker_demand_events[worker_id],
                 my_tag,
-                active_flows,
+                effective_flows,
             );
-            // #1745: in EqualFlowSuppress mode, record a tagged sticky-max
-            // active-flow sample at acquire time. This is the sample source
-            // the rotation/publisher uses for the equal-flow set, decoupled
-            // from the rotation-instant flow-bucket read. The default
-            // CstructDefault path is byte-unaffected (no write here).
             if v8.rate_mode == V8RateMode::EqualFlowSuppress {
                 record_equal_flow_active_sample(
                     &v8.worker_equal_flow_active_samples[worker_id],
                     my_tag,
-                    active_flows,
+                    effective_flows,
                 );
             }
         }
@@ -884,6 +885,15 @@ impl SharedCoSQueueLease {
                 break;
             }
             if (class_granted as u64) >= cap {
+                if active {
+                    let my_curr = my_pg.0.load(Ordering::Acquire);
+                    let (my_curr_tag, my_consumed) = PackedEpochGrant::unpack(my_curr);
+                    if my_curr_tag == my_tag && (my_consumed as u64) < my_effective_share {
+                        v8.epoch
+                            .class_cap_robbed_primary
+                            .store(true, Ordering::Relaxed);
+                    }
+                }
                 shortfall = AcquireV8ShortfallCause::ClassCap;
                 break;
             }
@@ -1002,54 +1012,18 @@ impl SharedCoSQueueLease {
         let bypass_was_reason = bypass && now_ns < grace;
         if still_needed > 0 && surplus_open && active {
             let surplus_start_total = total_granted;
-            loop {
-                if still_needed == 0 {
-                    break;
-                }
-                let class_curr = v8.epoch.packed_granted.0.load(Ordering::Acquire);
-                let (class_tag, class_granted) = PackedEpochGrant::unpack(class_curr);
-                if class_tag != my_tag {
-                    shortfall = AcquireV8ShortfallCause::EpochRotated;
-                    break;
-                }
-                if (class_granted as u64) >= cap {
-                    shortfall = AcquireV8ShortfallCause::ClassCap;
-                    break;
-                }
-                let class_room = cap - class_granted as u64;
-                let take = still_needed.min(class_room).min(u32::MAX as u64);
-                if take == 0 {
-                    break;
-                }
-                let class_new = PackedEpochGrant::pack(class_tag, class_granted + take as u32);
-                if v8
-                    .epoch
-                    .packed_granted
-                    .0
-                    .compare_exchange_weak(
-                        class_curr,
-                        class_new,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_err()
-                {
-                    continue;
-                }
-                if !try_bump_outstanding(&self.state, take, self.config.max_total_leased) {
-                    tag_checked_rollback(
-                        &v8.epoch.packed_granted,
-                        my_tag,
-                        take as u32,
-                        &v8.epoch.rollback_retry_exceeded,
-                    );
-                    shortfall = AcquireV8ShortfallCause::OutstandingCap;
-                    break;
-                }
-                let _ = worker_grant_bump(&v8.worker_grants[worker_id], my_tag, take as u32);
-                total_granted += take;
-                still_needed -= take;
-            }
+            super::surplus_bypass::claim_v8_bypass_surplus(
+                v8,
+                &self.state,
+                self.config.max_total_leased,
+                worker_id,
+                my_tag,
+                cap,
+                my_effective_share,
+                &mut still_needed,
+                &mut total_granted,
+                &mut shortfall,
+            );
             if bypass_was_reason && total_granted > surplus_start_total {
                 v8.epoch
                     .bypass_grace_use_count
@@ -1694,7 +1668,7 @@ impl SharedCoSQueueLease {
 // move across the file boundary would otherwise lose the implicit
 // single-translation-unit inlining the pre-split form had. (#2158 §6)
 #[inline]
-fn try_bump_outstanding(state: &SharedCoSLeaseState, take: u64, max_total_leased: u64) -> bool {
+pub(super) fn try_bump_outstanding(state: &SharedCoSLeaseState, take: u64, max_total_leased: u64) -> bool {
     loop {
         let credits = state.credits.load(Ordering::Acquire);
         let (available, outstanding) = unpack_shared_cos_lease_credits(credits);
@@ -1785,7 +1759,7 @@ static WORKER_GRANT_OVERFLOWS: AtomicU64 = AtomicU64::new(0);
 /// caller treats that as "abandon this grant", since rotation already
 /// reset accounting.
 #[inline]
-fn worker_grant_bump(pg: &PackedEpochGrant, my_tag: u32, take: u32) -> bool {
+pub(super) fn worker_grant_bump(pg: &PackedEpochGrant, my_tag: u32, take: u32) -> bool {
     loop {
         let curr = pg.0.load(Ordering::Acquire);
         let (curr_tag, curr_granted) = PackedEpochGrant::unpack(curr);
@@ -1834,7 +1808,7 @@ fn worker_grant_bump(pg: &PackedEpochGrant, my_tag: u32, take: u32) -> bool {
 /// uses it so its #1630 diagnostic counter only counts bytes that
 /// genuinely reached `packed_granted` (#4246 Copilot comment 3).
 #[inline]
-fn tag_checked_rollback(pg: &PackedEpochGrant, my_tag: u32, take: u32, metric: &AtomicU64) -> u32 {
+pub(super) fn tag_checked_rollback(pg: &PackedEpochGrant, my_tag: u32, take: u32, metric: &AtomicU64) -> u32 {
     for _retry in 0..MAX_ROLLBACK_RETRIES {
         let curr = pg.0.load(Ordering::Acquire);
         let (curr_tag, curr_granted) = PackedEpochGrant::unpack(curr);

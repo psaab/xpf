@@ -380,17 +380,16 @@ impl SharedCoSQueueLease {
         }
 
         // #1231 v5.5 + #1290 round-2 STEP 3.5: peer-utilization
-        // gate. iperf-c saturation has CPU-bound peers consuming
-        // <60% of share; iperf-e shaper-bound peers consume ~90%.
-        // #1290 adds the demand flag so a naturally quiet peer whose
-        // active-flow counter is merely nonzero cannot be mistaken
-        // for a CPU-bound peer with stranded capacity.
+        // gate + peer-protected stranded-bytes accounting.
+        // Sum ONLY the unspent primary share (`share - prev_grants`) of active,
+        // non-signaling, demanding peers consuming <60% of their share so bypass
+        // never steals a peer's consumed `prev_grants`, and split that surplus
+        // fairly across active claiming workers (`claiming_workers`).
         let mut any_peer_cpu_bound_under_util = false;
+        let mut stranded_peer_bytes: u64 = 0;
+        let mut claiming_workers: u64 = 0;
         for id in 0..n_workers {
-            if !active_by_worker[id] || signaled_by_worker[id] {
-                continue;
-            }
-            if !demanded_by_worker[id] {
+            if !active_by_worker[id] {
                 continue;
             }
             let share = v8
@@ -398,54 +397,123 @@ impl SharedCoSQueueLease {
                 .get(id)
                 .map(|s| s.load(Ordering::Relaxed))
                 .unwrap_or(0);
-            if share == 0 {
-                continue;
-            }
-            // util < 60%: 5 * prev_grant < 3 * share. Empirical
-            // sweep:
-            // - 75% threshold (v5.6) caused iperf-d 5-flow worker
-            //   to drop to 770 Mbps/flow (other workers claimed its
-            //   surplus too aggressively, starving its 5 flows).
-            // - 60% threshold (v5.5) leaves moderately-utilized
-            //   peers alone; only fires on CPU-bound regimes.
-            if (prev_grants[id] as u64).saturating_mul(5) < share.saturating_mul(3) {
+            let is_underutil_peer = !signaled_by_worker[id]
+                && demanded_by_worker[id]
+                && share > 0
+                && (prev_grants[id] as u64).saturating_mul(5) < share.saturating_mul(3);
+            if is_underutil_peer {
                 any_peer_cpu_bound_under_util = true;
-                break;
+                stranded_peer_bytes = stranded_peer_bytes
+                    .saturating_add(share.saturating_sub(prev_grants[id] as u64));
+            } else if signaled_by_worker[id] {
+                claiming_workers = claiming_workers.saturating_add(1);
             }
         }
 
-        // #1231 v5.1 STEP 4: aggregate-underuse condition. Tightened
-        // from 5% to 14% slack (cap / 7) per empirical comparison:
-        // - iperf-e at ~89% of cap (14.2G/16G) → 11% under cap →
-        //   does NOT fire (margin 3pp).
-        // - iperf-c push at ~80% of cap (20.2G/25G) → 20% under cap →
-        //   fires (margin 6pp).
         let underuse_slack = prev_cap / 7;
         let aggregate_underuse = prev_granted.saturating_add(underuse_slack) < prev_cap;
+        let robbed_primary = v8
+            .epoch
+            .class_cap_robbed_primary
+            .swap(false, Ordering::AcqRel);
+        let prev_bypass_rem = v8
+            .epoch
+            .bypass_grace_rotations_remaining
+            .load(Ordering::Acquire);
 
-        // #1231 v5 + #1290 round-2 STEP 5: arm or decay bypass.
-        // All conditions must hold: some active worker hit its
-        // primary share while class room remained, aggregate grants
-        // were materially sub-cap, and at least one active
-        // non-signaling peer both requested queue-lease credit and
-        // consumed <60% of its primary share.
-        if any_active_worker_signaled && aggregate_underuse && any_peer_cpu_bound_under_util {
+        // #1231 v5 + #1290 round-2 STEP 5: arm, sustain, or disarm bypass.
+        // If any active worker hit `ClassCap` while still below its own primary
+        // share (`robbed_primary`), disarm immediately so a recovering peer can
+        // never be trapped in a `ClassCap` starvation spiral.
+        if robbed_primary {
             v8.epoch
                 .bypass_grace_rotations_remaining
-                .store(5, Ordering::Release);
+                .store(0, Ordering::Release);
             v8.epoch
-                .bypass_grace_arm_count
-                .fetch_add(1, Ordering::Relaxed);
-        } else {
-            let curr = v8
-                .epoch
+                .bypass_surplus_budget
+                .store(u64::MAX, Ordering::Release);
+            v8.epoch
+                .bypass_worker_excess_cap
+                .store(u64::MAX, Ordering::Release);
+            v8.epoch
+                .bypass_surplus_used
+                .0
+                .store(new_packed_zero, Ordering::Release);
+        } else if any_active_worker_signaled
+            && any_peer_cpu_bound_under_util
+            && (aggregate_underuse || prev_bypass_rem > 0)
+        {
+            v8.epoch
                 .bypass_grace_rotations_remaining
-                .load(Ordering::Acquire);
-            if curr > 0 {
+                .store(2, Ordering::Release);
+            let surplus_budget = stranded_peer_bytes.min(new_cap);
+            let worker_excess_cap = if surplus_budget == 0 {
+                0
+            } else {
+                (surplus_budget / claiming_workers.max(1))
+                    .max(FRAME_BYTES)
+                    .min(surplus_budget)
+            };
+            v8.epoch
+                .bypass_surplus_budget
+                .store(surplus_budget, Ordering::Release);
+            v8.epoch
+                .bypass_worker_excess_cap
+                .store(worker_excess_cap, Ordering::Release);
+            v8.epoch
+                .bypass_surplus_used
+                .0
+                .store(new_packed_zero, Ordering::Release);
+            if aggregate_underuse {
                 v8.epoch
-                    .bypass_grace_rotations_remaining
-                    .store(curr - 1, Ordering::Release);
+                    .bypass_grace_arm_count
+                    .fetch_add(1, Ordering::Relaxed);
             }
+        } else if prev_bypass_rem > 0 {
+            let next = prev_bypass_rem - 1;
+            v8.epoch
+                .bypass_grace_rotations_remaining
+                .store(next, Ordering::Release);
+            if next > 0 {
+                let surplus_budget = stranded_peer_bytes
+                    .max(prev_cap.saturating_sub(prev_granted))
+                    .min(new_cap);
+                let worker_excess_cap = if surplus_budget == 0 {
+                    0
+                } else {
+                    (surplus_budget / claiming_workers.max(1))
+                        .max(FRAME_BYTES)
+                        .min(surplus_budget)
+                };
+                v8.epoch
+                    .bypass_surplus_budget
+                    .store(surplus_budget, Ordering::Release);
+                v8.epoch
+                    .bypass_worker_excess_cap
+                    .store(worker_excess_cap, Ordering::Release);
+            } else {
+                v8.epoch
+                    .bypass_surplus_budget
+                    .store(u64::MAX, Ordering::Release);
+                v8.epoch
+                    .bypass_worker_excess_cap
+                    .store(u64::MAX, Ordering::Release);
+            }
+            v8.epoch
+                .bypass_surplus_used
+                .0
+                .store(new_packed_zero, Ordering::Release);
+        } else {
+            v8.epoch
+                .bypass_surplus_budget
+                .store(u64::MAX, Ordering::Release);
+            v8.epoch
+                .bypass_worker_excess_cap
+                .store(u64::MAX, Ordering::Release);
+            v8.epoch
+                .bypass_surplus_used
+                .0
+                .store(new_packed_zero, Ordering::Release);
         }
 
         // STEP 6: publication of total_flows / fair_share / cap /

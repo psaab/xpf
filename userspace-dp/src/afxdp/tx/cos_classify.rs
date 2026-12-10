@@ -2683,7 +2683,7 @@ fn enqueue_cos_item_inner(
             let prev_flow_buckets = queue
                 .flow_fair_state
                 .as_ref()
-                .map_or(0, |ff| ff.active_flow_buckets);
+                .map_or(0, |ff| ff.active_flow_buckets.max(ff.recent_active_flows));
             queue.hot.queued_bytes = queue.hot.queued_bytes.saturating_add(item_len);
             let known_bucket = queue.flow_fair().then_some(flow_bucket);
             crate::afxdp::cos::cos_queue_push_back_with_bucket(queue, item, known_bucket);
@@ -2692,7 +2692,7 @@ fn enqueue_cos_item_inner(
             let flow_buckets_changed = queue
                 .flow_fair_state
                 .as_ref()
-                .map_or(0, |ff| ff.active_flow_buckets)
+                .map_or(0, |ff| ff.active_flow_buckets.max(ff.recent_active_flows))
                 != prev_flow_buckets;
             if accepted_exact
                 || (root.next_root_retry_ns > 0
@@ -2718,7 +2718,9 @@ fn enqueue_cos_item_inner(
                 && root.shared_root_lease.is_some()
                 && (queue_was_empty || flow_buckets_changed)
             {
-                crate::afxdp::cos::queue_service::publish_cos_nonexact_root_active_flows(root);
+                crate::afxdp::cos::queue_service::publish_cos_nonexact_root_active_flows_at(
+                    root, now_ns,
+                );
             }
             (true, qid, None)
         }

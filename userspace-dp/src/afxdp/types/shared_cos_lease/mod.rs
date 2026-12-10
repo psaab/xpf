@@ -94,6 +94,7 @@ use epoch::{
 // across the sibling-submodule boundary.
 mod publish_equal_flow_epoch_v8;
 mod rotate_epoch_v8;
+mod surplus_bypass;
 
 #[cfg(test)]
 #[path = "shared_cos_lease_tests.rs"]

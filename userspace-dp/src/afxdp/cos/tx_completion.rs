@@ -22,7 +22,9 @@ use super::exact_demand::{exact_demand_rate_bytes_for_mask, local_exact_demand_m
 use super::queue_ops::{
     cos_queue_is_empty, cos_queue_push_front, maybe_demote_drained_best_effort,
 };
-use super::token_bucket::{maybe_top_up_cos_root_lease, release_cos_root_lease_on_cos};
+use super::token_bucket::{
+    maybe_top_up_cos_root_lease, release_cos_root_lease_on_cos_drain_empty,
+};
 
 // ============================================================================
 // Service phase + park-reason types
@@ -1117,7 +1119,7 @@ pub(in crate::afxdp) fn refresh_cos_interface_activity_on_cos(
         cos.cos_nonempty_interfaces = cos.cos_nonempty_interfaces.saturating_add(1);
     } else if old_nonempty > 0 && new_nonempty == 0 {
         cos.cos_nonempty_interfaces = cos.cos_nonempty_interfaces.saturating_sub(1);
-        release_cos_root_lease_on_cos(cos, root_ifindex);
+        release_cos_root_lease_on_cos_drain_empty(cos, root_ifindex);
     }
     if let Some(iface_fast) = cos.cos_fast_interfaces.get(&root_ifindex) {
         for &(queue_idx, worker_id, released) in &released_queue_leases {

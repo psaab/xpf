@@ -277,3 +277,43 @@
   - `git diff --check 5fddc17f88` -> clean.
 - **Risk:**
   - Low. Non-CoS RX polling is unchanged; solo non-exact scaling is visit-local (never leaks `surplus_deficit` across exact wake-ups or DRR sibling arrival) and preserves all `#18748` wake-up and jumbo-frame invariants.
+
+## Phase 5 Commit 1 — Low-Sojourn Flow-Count Stability and Peer-Protected Bypass
+
+- **Timestamp:** 2026-12-10T07:03:00Z
+- **Action:**
+  - **1A (2-Generation 4 ms Sliding-Window Active-Flow Bitmap on `Box<FlowFairState>`):**
+    - Added 4 POD fields (`recent_cur_bits`, `recent_prev_bits`, `recent_window_start_ns`, `recent_active_flows`) to `FlowFairState` (`types/cos.rs`), initialized in-place in both `new()` and `new_boxed()` via `addr_of_mut!` + `write_bytes(0, 1)` (preserving `#1755` zero-stack-frame init and `#1183` single-flow FIFO `flow_fair_state == None`).
+    - Added `types/cos_recent_flows.rs` (`COS_RECENT_FLOW_HALF_WINDOW_NS = 2_000_000`, `rotate_recent_window_if_due`, `note_recent_flow_bucket`, `recent_active_flows_at`, `clear_recent_flow_window`), called on enqueue (`cos/queue_ops/push.rs`) including FIFO-to-flow-fair promotion while preventing premature `maybe_demote_drained_best_effort` demotion during an active multi-flow 4 ms window (`cos/queue_ops/mod.rs`).
+    - Kept `ff.active_flow_buckets` and `v8.worker_active_flow_buckets` untouched (`#941` vacate/emptiness preserved); wired `recent_active_flows_at(now_ns)` into v8 `acquire_v8_with_room_epoch_and_flows` (`cos/token_bucket.rs`, `types/shared_cos_lease/lease.rs`) and non-exact `RootNonExactFairState` (`cos/queue_service/root_fair_acquire.rs`, `cos/queue_service/mod.rs`, `tx/cos_classify.rs`), while preserving recent flow windows across transient empty drains (`release_cos_root_lease_on_cos_drain_empty` in `cos/tx_completion.rs`) and clearing them on teardown/HA demote.
+  - **1B (Peer-Protected & Fair-Bounded Bypass in `SharedCoSQueueLease` and `RootNonExactFairState`):**
+    - Extracted `types/shared_cos_lease/surplus_bypass.rs` (shrinking `lease.rs` from 1,995 to 1,969 LOC, below the 2,000-LOC ceiling).
+    - Added `bypass_surplus_budget`, `bypass_worker_excess_cap`, cache-line-isolated `bypass_surplus_used`, and `class_cap_robbed_primary` on `V8Epoch` (`epoch.rs`, `rotate_epoch_v8.rs`, `surplus_bypass.rs`): bypass decays over 2 rotations (400 us), immediately disarms if any peer hits `ClassCap` below its primary share, bounds total surplus to genuinely stranded peer bytes (`sum(share - prev_grants)` across under-utilized peers), and splits excess fairly across claiming workers (`claiming_workers`) without touching any peer's consumed `prev_grants`.
+    - Updated `RootNonExactFairState` (`root_fair.rs`) with `ROOT_FAIR_BYPASS_DECAY_ROTATIONS = 2`, stranded-peer surplus budget + per-worker fair-split excess cap + exact LIFO surplus refund via `worker_surplus_grants` (preserving `#18748`/`#19025`/`#19073` residual work-conservation).
+  - Added 3 fail-on-revert tests: `flow_fair_recent_active_flows_persists_across_low_sojourn_drain_and_decays_when_idle`, `v8_bypass_protects_peer_primary_share_and_bounds_worker_excess`, and `root_nonexact_fair_bypass_bounds_worker_excess_and_protects_peers`.
+- **File(s):**
+  - `userspace-dp/src/afxdp/types/cos.rs`
+  - `userspace-dp/src/afxdp/types/cos_recent_flows.rs`
+  - `userspace-dp/src/afxdp/types/cos_flow_fair_tests.rs`
+  - `userspace-dp/src/afxdp/types/mod.rs`
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/epoch.rs`
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/lease.rs`
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/mod.rs`
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/root_fair.rs`
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/rotate_epoch_v8.rs`
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/surplus_bypass.rs`
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/cos_25g_tests.rs`
+  - `userspace-dp/src/afxdp/cos/queue_ops/mod.rs`
+  - `userspace-dp/src/afxdp/cos/queue_ops/push.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/mod.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/root_fair_acquire.rs`
+  - `userspace-dp/src/afxdp/cos/token_bucket.rs`
+  - `userspace-dp/src/afxdp/cos/tx_completion.rs`
+  - `userspace-dp/src/afxdp/tx/cos_classify.rs`
+  - `docs/log/cos-25g-fairness.md`
+- **Validation:**
+  - `./scripts/vm-test-run.sh --runner tcp:xpf-testrunner --name cos-25g-p5 -- cargo test --manifest-path userspace-dp/Cargo.toml --release -- afxdp::cos:: shared_cos_lease flow_fair_state_tests` -> **623 passed, 0 failed, 13 ignored** (46.55s).
+  - `XPF_AUDIT_BASE_REF=cc86362a52 bash scripts/refactoring-audit-touched.sh` -> **0 floor crossings**.
+  - `git diff --check` -> clean.
+- **Risk:**
+  - Low. Zero fast-path locks or heap allocations; `FlowFairState` remains heap-boxed with in-place zero init (`#1755`) and single-flow FIFO queues remain unallocated (`#1183`); all layout pins and `#18748`/`#19025`/`#19031`/`#19073` simulation invariants pass untouched.

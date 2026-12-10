@@ -18,6 +18,9 @@ pub(super) use shared_cos_lease::lease_cas_probe;
 // `crate::afxdp::types::*` resolve unchanged.
 mod cos;
 pub(in crate::afxdp) use cos::*;
+mod cos_recent_flows;
+#[cfg(test)]
+pub(in crate::afxdp) use cos_recent_flows::COS_RECENT_FLOW_HALF_WINDOW_NS;
 
 // #19470: consumer-acknowledged per-worker CoS status snapshot slot and
 // worker-local unacked sojourn window-peak tracker.

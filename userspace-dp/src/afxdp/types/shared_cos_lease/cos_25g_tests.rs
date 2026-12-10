@@ -200,9 +200,13 @@ fn root_nonexact_fair_work_conserving_bypass_when_peer_cpu_capped() {
     {
         e2_w0 += cap;
     }
+    // 25G * 200 us = 625,000 B -> base share = 312,500 B; worker 1 only used
+    // 15,000 B (stranding 297,500 B). Fair-bounded bypass protects worker 1's
+    // 15,000 B while letting worker 0 claim up to the stranded 297,500 B
+    // (total <= 610,000 B, > 550,000 B).
     assert!(
-        e2_w0 >= 550_000,
-        "work-conserving bypass_grace must let worker 0 claim peer's unused capacity after grace (got {e2_w0})"
+        e2_w0 >= 550_000 && e2_w0 <= 610_000,
+        "work-conserving bypass_grace must grant peer's stranded capacity while protecting peer's consumed bytes (got {e2_w0})"
     );
 }
 
@@ -354,4 +358,138 @@ fn root_nonexact_fair_disabled_on_single_shard_lease() {
     );
     let multi = SharedCoSRootLease::new_with_workers(RATE_25G, 256 * 1024, 2, 5);
     assert!(multi.has_nonexact_fair_for_test());
+}
+
+#[test]
+fn v8_bypass_protects_peer_primary_share_and_bounds_worker_excess() {
+    // 20 Gbps exact class -> 500,000 B per 200 us epoch.
+    // 3 active workers:
+    //   worker 0: 4 flows (4/6 share = 333,333 B) — temporarily uses 150,000 B (< 60%)
+    //   worker 1: 1 flow  (1/6 share =  83,333 B) — exhausts share + starves
+    //   worker 2: 1 flow  (1/6 share =  83,333 B) — exhausts share + starves
+    // Stranded bytes from worker 0 = 183,333 B; split across 2 claiming workers
+    // (~91,666 B each). Neither claiming worker can drain class_cap into worker 0's
+    // protected 150,000 B, and if worker 0 recovers and hits ClassCap before its
+    // primary share, bypass immediately disarms on the very next rotation.
+    const RATE_20G: u64 = 20_000_000_000 / 8;
+    let lease = SharedCoSQueueLease::new_v8(RATE_20G, 8 * 1024 * 1024, 3, 2);
+    lease.rehydrate_worker_active_count(0, 4);
+    lease.rehydrate_worker_active_count(1, 1);
+    lease.rehydrate_worker_active_count(2, 1);
+
+    let t0 = 1_000_000_000u64;
+    let _ = lease.acquire_v8(1, t0, 100_000);
+    assert_eq!(lease.acquire_v8(1, t0, 16_000), 0);
+    let _ = lease.acquire_v8(2, t0, 100_000);
+    assert_eq!(lease.acquire_v8(2, t0, 16_000), 0);
+    assert_eq!(lease.acquire_v8(0, t0, 150_000), 150_000);
+
+    let t1 = t0 + EPOCH_DURATION_NS;
+    let (g1_e2, cause_w1) = lease.acquire_v8_with_cause(1, t1, u64::MAX);
+    assert!(lease.v8_bypass_grace_active(), "bypass must arm in epoch 2");
+    assert_eq!(
+        cause_w1,
+        AcquireV8ShortfallCause::ShareExhausted,
+        "worker 1 must stop at its fair share of stranded bytes, not ClassCap"
+    );
+    let v8 = lease.v8.as_ref().expect("v8");
+    let cap_e2 = v8.epoch.epoch_total_grant_cap.load(Ordering::Relaxed);
+    let w1_share_e2 = v8.worker_fair_share[1].load(Ordering::Relaxed);
+    let excess_cap_e2 = v8.epoch.bypass_worker_excess_cap.load(Ordering::Relaxed);
+    assert!(
+        g1_e2 > w1_share_e2 && g1_e2 <= w1_share_e2.saturating_add(excess_cap_e2),
+        "worker 1 grant ({g1_e2}) must stay within share ({w1_share_e2}) + fair excess ({excess_cap_e2})"
+    );
+    assert!(
+        g1_e2 < cap_e2 / 2,
+        "1-flow worker 1 must NEVER drain class_cap ({g1_e2} vs cap {cap_e2})"
+    );
+
+    // Worker 2 also takes its fair slice; worker 0's 150,000 B remains protected.
+    let _ = lease.acquire_v8(2, t1, u64::MAX);
+    let g0_e2 = lease.acquire_v8(0, t1, 500_000);
+    assert!(
+        g0_e2 >= 150_000,
+        "4-flow peer's prior consumed share must remain protected during bypass (got {g0_e2})"
+    );
+    // If worker 0 wanted more than remained and hit ClassCap below its primary
+    // share, the next rotation MUST immediately disarm bypass.
+    let w0_share_e2 = v8.worker_fair_share[0].load(Ordering::Relaxed);
+    if g0_e2 < w0_share_e2 {
+        let _ = lease.acquire_v8(0, t1, 16_000);
+        let t2 = t1 + EPOCH_DURATION_NS;
+        let _ = lease.acquire_v8(0, t2, 16_000);
+        assert!(
+            !lease.v8_bypass_grace_active(),
+            "ClassCap primary-share robbery must immediately disarm bypass on next rotation"
+        );
+    }
+}
+
+#[test]
+fn root_nonexact_fair_bypass_bounds_worker_excess_and_protects_peers() {
+    // 25 Gbps root -> 625,000 B per 200 us epoch.
+    // 3 workers: [1, 1, 4] flows -> shares [104,166, 104,166, 416,666].
+    // Epoch 1: worker 2 consumes 150,000 B (< 60% of 416,666 B -> 266,666 B stranded);
+    // workers 0 and 1 exhaust their shares and signal starvation.
+    // In epoch 2 after grace, stranded bytes (266,666 B) split evenly across
+    // the 2 claiming workers (~133,333 B each), so worker 0 cannot hog all
+    // 625,000 B and worker 2's 150,000 B stays protected.
+    const RATE_25G: u64 = 25_000_000_000 / 8;
+    let lease = SharedCoSRootLease::new_with_workers(RATE_25G, 256 * 1024, 3, 2);
+    lease.publish_nonexact_active_flows(0, 1);
+    lease.publish_nonexact_active_flows(1, 1);
+    lease.publish_nonexact_active_flows(2, 4);
+
+    let t0 = 1_000_000_000u64;
+    let mut w2_e1 = 0u64;
+    while w2_e1 < 150_000 {
+        let (c, _) = lease
+            .reserve_nonexact_share(2, RATE_25G, t0, 30_000, 1_500)
+            .expect("w2 within share");
+        w2_e1 += c;
+    }
+    while lease
+        .reserve_nonexact_share(0, RATE_25G, t0, 32_000, 1_500)
+        .is_ok()
+    {}
+    while lease
+        .reserve_nonexact_share(1, RATE_25G, t0, 32_000, 1_500)
+        .is_ok()
+    {}
+
+    let t1 = t0 + EPOCH_DURATION_NS;
+    let mut w0_e2 = 0u64;
+    if let Ok((c, _)) = lease.reserve_nonexact_share(0, RATE_25G, t1, 32_000, 1_500) {
+        w0_e2 += c;
+    }
+    assert!(
+        lease.nonexact_bypass_grace_active_for_test(),
+        "bypass must arm in epoch 2"
+    );
+    while let Ok((c, _)) =
+        lease.reserve_nonexact_share(0, RATE_25G, t1 + EPOCH_DURATION_NS / 2 + 1, 32_000, 1_500)
+    {
+        w0_e2 += c;
+    }
+    // Base share ~104 KB + fair 1/2 split of ~266 KB stranded (~133 KB) = ~237 KB,
+    // strictly below 300 KB (cannot hog 625 KB effective_cap!).
+    assert!(
+        w0_e2 > 104_166 && w0_e2 <= 250_000,
+        "1-flow worker 0 must stay bounded at base_share + fair split of stranded bytes (got {w0_e2})"
+    );
+    // Worker 2 (4 flows) must still retain its full primary share in epoch 2.
+    let mut w2_e2 = 0u64;
+    while let Ok((c, _)) =
+        lease.reserve_nonexact_share(2, RATE_25G, t1 + EPOCH_DURATION_NS / 2 + 1, 64_000, 1_500)
+    {
+        w2_e2 += c;
+        if w2_e2 >= 400_000 {
+            break;
+        }
+    }
+    assert!(
+        w2_e2 >= 400_000,
+        "4-flow peer must retain its primary share during armed bypass (got {w2_e2})"
+    );
 }

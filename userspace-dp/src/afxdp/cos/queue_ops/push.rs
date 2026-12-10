@@ -132,6 +132,7 @@ pub(in crate::afxdp) fn cos_queue_push_back_with_bucket(
         return;
     }
     let item_len = cos_item_len(&item);
+    let item_enqueue_ns = cos_item_enqueue_ns(&item);
     // #785 Phase 3 — Codex round-3 HIGH + NEW-1: any push_back
     // invalidates every outstanding pop snapshot.
     let bucket = {
@@ -157,6 +158,9 @@ pub(in crate::afxdp) fn cos_queue_push_back_with_bucket(
         .flow_fair_state
         .as_mut()
         .expect("cos_queue_push_back_with_bucket: flow_fair queue without flow_fair_state");
+    if item_enqueue_ns > 0 {
+        ff.note_recent_flow_bucket(bucket, item_enqueue_ns);
+    }
     let bucket_queue = &mut ff.flow_bucket_items[bucket];
     let was_empty = bucket_queue.is_empty();
     bucket_queue.push_back(item);

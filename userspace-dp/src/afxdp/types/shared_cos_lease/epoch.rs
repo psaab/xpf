@@ -23,7 +23,7 @@
 // (they are re-exported by `types/mod.rs` and consumed across afxdp).
 
 use super::*;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 // === #1229 Phase 6 v8: per-worker fair lease ===
@@ -305,6 +305,21 @@ pub(super) struct SharedCoSEpochState {
     /// otherwise). Useful to confirm bypass is actually being
     /// consumed when armed.
     pub(super) bypass_grace_use_count: AtomicU64,
+    /// Stranded primary-share bytes from under-utilized peers in the prior
+    /// epoch (`u64::MAX` sentinel when not rotation-armed, e.g. manual test poke).
+    pub(super) bypass_surplus_budget: AtomicU64,
+    /// Per-worker cap on excess bytes above `my_effective_share` during armed
+    /// bypass (`surplus_budget / claiming_workers`, `u64::MAX` sentinel when
+    /// not rotation-armed).
+    pub(super) bypass_worker_excess_cap: AtomicU64,
+    /// Tag-checked `(epoch_tag, used_bytes)` consumed from `bypass_surplus_budget`
+    /// in the current epoch; cache-line-isolated via `PackedEpochGrant`.
+    pub(super) bypass_surplus_used: PackedEpochGrant,
+    /// Set whenever an active worker hits `ClassCap` while still below its own
+    /// `my_effective_share`; rotation swaps it to `false` and immediately
+    /// disarms bypass so a recovering peer can never be trapped in a `ClassCap`
+    /// starvation spiral.
+    pub(super) class_cap_robbed_primary: AtomicBool,
     /// Cross-epoch give-back bytes returned by `release_unused_v8` after
     /// the granting epoch already rotated. Cache-line-isolated so rare
     /// cross-epoch returns never bounce `packed_granted`/`epoch_seq`; drained
@@ -330,6 +345,10 @@ impl SharedCoSEpochState {
             bypass_grace_rotations_remaining: AtomicU32::new(0),
             bypass_grace_arm_count: AtomicU64::new(0),
             bypass_grace_use_count: AtomicU64::new(0),
+            bypass_surplus_budget: AtomicU64::new(u64::MAX),
+            bypass_worker_excess_cap: AtomicU64::new(u64::MAX),
+            bypass_surplus_used: PackedEpochGrant::new(),
+            class_cap_robbed_primary: AtomicBool::new(false),
             pending_cross_epoch_return: PaddedAtomicU64(AtomicU64::new(0)),
             total_active_flows: AtomicU32::new(0),
         }

@@ -98,7 +98,8 @@ use residual::{
     reserve_nonexact_surplus_for_candidate, NonExactSurplusBudget,
 };
 pub(in crate::afxdp) use root_fair_acquire::{
-    publish_cos_nonexact_root_active_flows, select_nonexact_cos_guarantee_batch_into,
+    publish_cos_nonexact_root_active_flows, publish_cos_nonexact_root_active_flows_at,
+    select_nonexact_cos_guarantee_batch_into,
 };
 use root_fair_acquire::{
     NonExactRootOutcome, acquire_exact_visit_root, acquire_nonexact_batch_root,
@@ -554,7 +555,7 @@ fn build_nonexact_cos_batch_with_demand(
         let local_scratch = &mut binding.cos.cos_local_batch_scratch;
         let prepared_scratch = &mut binding.cos.cos_prepared_batch_scratch;
         let root = binding.cos.cos_interfaces.get_mut(&root_ifindex)?;
-        publish_cos_nonexact_root_active_flows(root);
+        publish_cos_nonexact_root_active_flows_at(root, now_ns);
         // The local mask is the one the republish check just computed in
         // this pass (no queue state changed in between).
         let exact_demand_rate =
