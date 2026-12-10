@@ -445,3 +445,26 @@
   - Static gates: `XPF_AUDIT_BASE_REF=cc86362a52 bash scripts/refactoring-audit-touched.sh` **0 floor crossings**, `python3 scripts/close_keyword_lint.py` **0 refused**, `git diff --check` clean.
 - **Risk:**
   - Low. Zero fast-path locks, heap allocations, or layout pin changes; preserves all `#18748`/`#19031`/`#19073`/`#19100` simulation contracts and Gate 5b carry-reader-privacy while eliminating orphaned cap bytes, CPU-bound double-banking, and sustained 1-flow spikes on backlogged `loss` queues.
+
+## Phase 5 Commit 5 — Seat 1 Review Fixes (3-Worker Disarm, Low-Rate Carry, Streak Reset)
+
+- **Timestamp:** 2026-12-10T10:18:00Z
+- **Action:**
+  - **[HIGH-1] 3-worker `robbed_primary` disarm (`rotate_epoch_v8.rs`):** Tracked `any_backlogged_peer_under_util` in STEP 3.5 for any under-utilized peer not satisfying the source-limited predicate (`prev_grants * 3 < share && live * 2 < sticky`), and changed STEP 5 disarm to `if robbed_primary && (!any_peer_source_limited || any_backlogged_peer_under_util)` so a robbed backlogged peer disarms bypass immediately even alongside a separate source-limited peer.
+  - **[HIGH-2] `#15100` low-rate (`< 60 Mbps`) Regime-1 multi-worker carry drain (`rotate_epoch_v8.rs`, `root_fair.rs`):** When `base_cap_raw < FRAME_BYTES`, preserved `effective_drain_max = carry_drain_max` instead of clamping to `base_cap_raw / 4` (which floored to `0` below `160 kbps` and froze banked carry forever). Zero behavior change for `>= 60 Mbps` classes (`base_cap_raw >= FRAME_BYTES`).
+  - **[LOW-3] Early-disarm streak reset (`root_fair.rs`):** Added `self.bypass_sustained_streak.store(0, Ordering::Relaxed)` inside `if !bypass_armed && bypass_grace && surplus_budget == 0` so a subsequent re-arm starts fresh at streak `1` (`<= 1.20x`) instead of immediately resuming at `>= 3`.
+  - Added 3 fail-on-revert unit tests in `cos_25g_tests.rs`: `v8_three_worker_robbed_backlogged_peer_disarms_bypass_despite_source_limited_peer`, `v8_low_rate_64kbps_multi_worker_drains_banked_carry_without_blackhole`, and `root_nonexact_fair_early_disarm_resets_sustained_bypass_streak`.
+- **File(s):**
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/rotate_epoch_v8.rs`
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/root_fair.rs`
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/cos_25g_tests.rs`
+  - `docs/log/cos-25g-fairness.md`
+- **Validation:**
+  - VM Release full `userspace-dp` suite (`tcp:xpf-testrunner`, including all 31 `#18748`/`#19031`/`#19073` simulation tests + all 3 new Seat 1 tests, skipping pre-existing `#19473` 2 `ct_slice_scan_18655` tests): **3,750 passed, 0 failed, 19 ignored** (79.18s).
+  - VM Debug targeted suite (`tcp:xpf-testrunner2`, `shared_cos_lease`, `cos_25g`, `debug_state`, `flow_fair`): **190 passed, 0 failed, 0 ignored** (0.85s).
+  - VM Release per-file warnings census on `shared_cos_lease/`: **0 new/increased warnings** (`rotate_epoch_v8.rs` 0, `root_fair.rs` 0, `epoch.rs` 2 pre-existing, `lease.rs` 11 pre-existing).
+  - VM live `debug-leg-census.py`: `missing [<none>]` (only 22 pre-existing base entries).
+  - VM `--with-git -- make test-git-leg`: **19/19 PASS**.
+  - Static gates: `XPF_AUDIT_BASE_REF=cc86362a52 bash scripts/refactoring-audit-touched.sh` **0 floor crossings**, `python3 scripts/close_keyword_lint.py --commits cc86362a52..HEAD` **0 refused**, `git diff --check` clean.
+- **Risk:**
+  - Low. Surgical 3-finding review fold with zero fast-path locks, heap allocations, or layout pin changes.

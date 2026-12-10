@@ -954,3 +954,242 @@ fn root_nonexact_fair_sustained_bypass_bounds_full_rate_and_unlocks_residual() {
         w0_res_by_epoch[5]
     );
 }
+
+#[test]
+fn v8_three_worker_robbed_backlogged_peer_disarms_bypass_despite_source_limited_peer() {
+    // Regression for Seat 1 HIGH-1: 3-worker class with W0 greedy (1 flow),
+    // W1 source-limited (8 recent flows, live == 0, < 33.3% utilization), and
+    // W2 backlogged (1 flow, live == 1). When W0's unlocked bypass + W1's
+    // arrival jitter rob W2 below its primary share (`ClassCap` ->
+    // `robbed_primary`), the very next rotation MUST disarm bypass immediately
+    // even though W1 is still source-limited, allowing W2 to recover.
+    const RATE_20G: u64 = 20_000_000_000 / 8; // 500,000 B / 200 us epoch
+    let lease = SharedCoSQueueLease::new_v8(RATE_20G, 8 * 1024 * 1024, 3, 2);
+    lease.rehydrate_worker_active_count(0, 1);
+    lease.rehydrate_worker_active_count(1, 8);
+    lease.rehydrate_worker_active_count(2, 1);
+    let v8 = lease.v8.as_ref().expect("v8");
+
+    let t0 = 1_000_000_000u64;
+    // Epochs 0..=2: W1 stays source-limited (20,000 B = 5% of 400 KB, live == 0),
+    // W2 takes its full 1/10 share, W0 starves -> ramps sustained streak to 3.
+    for ep in 0..=2u64 {
+        let now = t0 + ep * EPOCH_DURATION_NS;
+        let (g1, _, _, _) =
+            lease.acquire_v8_with_room_epoch_and_flows(1, now, 20_000, 8);
+        assert_eq!(g1, 20_000);
+        if ep == 0 {
+            v8.worker_active_flow_buckets[1]
+                .0
+                .store(0, Ordering::Relaxed);
+        }
+        let (g2, _, _, _) =
+            lease.acquire_v8_with_room_epoch_and_flows(2, now, 50_000, 1);
+        let (g0, _, _, _) =
+            lease.acquire_v8_with_room_epoch_and_flows(0, now, u64::MAX, 1);
+        lease.consume(g0);
+        lease.consume(g1);
+        lease.consume(g2);
+    }
+
+    // Epoch 3 (`streak == 3`, unlocked): W0 grabs primary + large stranded surplus;
+    // W1 takes 60,000 B (still < 33.3% of ~440 KB and live == 0 -> source-limited);
+    // W2 (backlogged `live == 1`) hits ClassCap well below its ~55 KB primary share.
+    let t3 = t0 + 3 * EPOCH_DURATION_NS;
+    let (g0_e3, _, _, _) =
+        lease.acquire_v8_with_room_epoch_and_flows(0, t3, u64::MAX, 1);
+    let cap_e3 = v8.epoch.epoch_total_grant_cap.load(Ordering::Relaxed);
+    let w2_share_e3 = v8.worker_fair_share[2].load(Ordering::Relaxed);
+    assert!(
+        lease.v8_bypass_grace_active() && g0_e3 > w2_share_e3 * 5,
+        "premise: epoch 3 must unlock sustained source-limited bypass (g0={g0_e3}, cap={cap_e3})"
+    );
+    // Have W1 consume enough (while staying < 33.3% of its share) to leave
+    // only 15,000 B (< 60% of W2's ~55 KB share) in the class cap for W2.
+    let w1_ask = cap_e3.saturating_sub(g0_e3).saturating_sub(15_000);
+    let w1_share_e3 = v8.worker_fair_share[1].load(Ordering::Relaxed);
+    assert!(
+        w1_ask.saturating_mul(3) < w1_share_e3,
+        "premise: W1 must remain source-limited (< 33.3%) in epoch 3 (ask={w1_ask}, share={w1_share_e3})"
+    );
+    let (g1_e3, _, _, _) =
+        lease.acquire_v8_with_room_epoch_and_flows(1, t3, w1_ask, 8);
+    assert_eq!(g1_e3, w1_ask);
+    let (g2_e3, cause_w2, _, _) =
+        lease.acquire_v8_with_room_epoch_and_flows(2, t3, w2_share_e3, 1);
+    assert_eq!(
+        cause_w2,
+        AcquireV8ShortfallCause::ClassCap,
+        "premise: backlogged W2 must hit ClassCap below its primary share"
+    );
+    assert!(
+        g2_e3.saturating_mul(5) < w2_share_e3.saturating_mul(3),
+        "premise: W2 was robbed below 60% of primary share (g2={g2_e3}, share={w2_share_e3})"
+    );
+    lease.consume(g0_e3);
+    lease.consume(g1_e3);
+    lease.consume(g2_e3);
+
+    // Epoch 4: rotation must disarm bypass immediately despite W1 still being
+    // source-limited, and W2 must recover its full primary share.
+    let t4 = t0 + 4 * EPOCH_DURATION_NS;
+    let (g2_e4, _, _, _) =
+        lease.acquire_v8_with_room_epoch_and_flows(2, t4, 50_000, 1);
+    assert!(
+        !lease.v8_bypass_grace_active(),
+        "robbed backlogged W2 must disarm bypass immediately even alongside source-limited W1"
+    );
+    assert_eq!(
+        g2_e4, 50_000,
+        "W2 must recover its full primary share once bypass disarms"
+    );
+}
+
+#[test]
+fn v8_low_rate_64kbps_multi_worker_drains_banked_carry_without_blackhole() {
+    // Regression for Seat 1 HIGH-2 (#15100): on a 64 kbps (8,000 B/s) 2-worker
+    // v8 lease visited on a 200 us cadence, `base_cap_raw` is 1 B (< 4,096 B).
+    // Regime-1 multi-worker carry draw must NOT clamp to `base_cap_raw / 4` (0),
+    // which would freeze banked carry forever and blackhole both workers.
+    const RATE_64K: u64 = 8_000; // 64 kbps = 8,000 B/s
+    let lease = SharedCoSQueueLease::new_v8(RATE_64K, 16_384, 2, 1);
+    lease.rehydrate_worker_active_count(0, 1);
+    lease.rehydrate_worker_active_count(1, 1);
+
+    // Epoch 1: cold-resume at t0.
+    let t0 = 1_000_000_000u64;
+    let _ = lease.acquire_v8(0, t0, 1_500);
+
+    // Epoch 2: 600 ms park (> lag_window 512 ms, <= stall_window 1,024 ms ->
+    // Regime 2) grants 4,096 B cap and banks (600 - 512) ms * 8,000 B/s = 704 B
+    // into carry; W0 claims 1,500 B.
+    let t1 = t0 + 600_000_000;
+    let g0_e2 = lease.acquire_v8(0, t1, 1_500);
+    assert!(g0_e2 >= 1_500);
+    lease.consume(g0_e2);
+    assert!(
+        super::tests::published_carry(&lease) >= 700,
+        "premise: Regime 2 must bank overshoot carry (got {})",
+        super::tests::published_carry(&lease)
+    );
+
+    // Epoch 3: normal 200 us visit (Regime 1, `base_cap_raw = 1 B < FRAME_BYTES`).
+    // Banked carry MUST drain via `carry_drain_max` so both workers make
+    // forward progress instead of freezing at 0 B.
+    let t2 = t1 + EPOCH_DURATION_NS;
+    let g0_e3 = lease.acquire_v8(0, t2, 4_096);
+    let g1_e3 = lease.acquire_v8(1, t2, 4_096);
+    assert!(
+        g0_e3 >= 1_000 && g1_e3 >= 1_000,
+        "both workers on 64 kbps lease must drain banked carry and progress (g0={g0_e3}, g1={g1_e3})"
+    );
+    assert_eq!(
+        super::tests::published_carry(&lease),
+        0,
+        "banked carry must drain cleanly on 200 us cadence rather than freezing"
+    );
+}
+
+#[test]
+fn root_nonexact_fair_early_disarm_resets_sustained_bypass_streak() {
+    // Regression for Seat 1 LOW-3: when `RootNonExactFairState` disarms early
+    // because `!bypass_armed && bypass_grace && surplus_budget == 0`, it must
+    // also reset `bypass_sustained_streak` to 0 so a subsequent re-arm starts
+    // fresh from streak 1 (capped at <= 1.20x) instead of resuming at >= 3.
+    const RATE_25G: u64 = 25_000_000_000 / 8;
+    const RATE_5G: u64 = 5_000_000_000 / 8;
+    let lease = SharedCoSRootLease::new_with_workers(RATE_25G, 256 * 1024, 3, 2);
+    lease.publish_nonexact_active_flows(0, 1);
+    lease.publish_nonexact_active_flows(1, 1);
+    lease.publish_nonexact_active_flows(2, 4);
+    let fair = lease.nonexact_fair.as_ref().expect("root fair");
+
+    let t0 = 1_000_000_000u64;
+    // Epochs 0..=4: W2 under-utilizes (25,000 B < 60% of 83,333 B residual share),
+    // W0 & W1 starve -> bypass arms consecutively until streak >= 3.
+    for ep in 0..=4u64 {
+        let now = t0 + ep * EPOCH_DURATION_NS;
+        let post_grace = now + EPOCH_DURATION_NS / 2 + 1;
+        let mut w2 = 0u64;
+        while w2 < 25_000 {
+            let (c, _) = lease
+                .reserve_nonexact_share(2, RATE_5G, now, 5_000, 1_500)
+                .expect("w2 within residual share");
+            w2 += c;
+        }
+        while lease
+            .reserve_nonexact_share(0, RATE_5G, post_grace, 8_000, 1_500)
+            .is_ok()
+        {}
+        while lease
+            .reserve_nonexact_share(1, RATE_5G, post_grace, 8_000, 1_500)
+            .is_ok()
+        {}
+    }
+    assert!(
+        fair.bypass_sustained_streak_for_test() >= 3,
+        "premise: sustained residual bypass must reach streak >= 3 (got {})",
+        fair.bypass_sustained_streak_for_test()
+    );
+
+    // Epoch 5: W2 recovers and consumes its full 83,333 B residual share ->
+    // `stranded_peer_bytes == 0`.
+    let t5 = t0 + 5 * EPOCH_DURATION_NS;
+    while lease
+        .reserve_nonexact_share(2, RATE_5G, t5, 8_000, 1_500)
+        .is_ok()
+    {}
+    while lease
+        .reserve_nonexact_share(0, RATE_5G, t5, 8_000, 1_500)
+        .is_ok()
+    {}
+    while lease
+        .reserve_nonexact_share(1, RATE_5G, t5, 8_000, 1_500)
+        .is_ok()
+    {}
+
+    // Epoch 6 rotation: `!bypass_armed && bypass_grace && surplus_budget == 0`
+    // triggers early disarm and MUST reset `bypass_sustained_streak` to 0.
+    let t6 = t0 + 6 * EPOCH_DURATION_NS;
+    let _ = lease.reserve_nonexact_share(2, RATE_5G, t6, 25_000, 1_500);
+    assert!(
+        !lease.nonexact_bypass_grace_active_for_test(),
+        "early disarm on surplus_budget == 0 must clear bypass_grace"
+    );
+    assert_eq!(
+        fair.bypass_sustained_streak_for_test(),
+        0,
+        "early disarm on surplus_budget == 0 must reset bypass_sustained_streak to 0"
+    );
+
+    // Have W0 & W1 starve in Epoch 6 while W2 only took 25,000 B -> Epoch 7
+    // re-arms at streak 1 (< 3), so W0 MUST stay capped at <= 1.20x residual share.
+    let post_grace_6 = t6 + EPOCH_DURATION_NS / 2 + 1;
+    while lease
+        .reserve_nonexact_share(0, RATE_5G, post_grace_6, 8_000, 1_500)
+        .is_ok()
+    {}
+    while lease
+        .reserve_nonexact_share(1, RATE_5G, post_grace_6, 8_000, 1_500)
+        .is_ok()
+    {}
+
+    let t7 = t0 + 7 * EPOCH_DURATION_NS;
+    let post_grace_7 = t7 + EPOCH_DURATION_NS / 2 + 1;
+    let mut w0_e7 = 0u64;
+    if let Ok((c, _)) = lease.reserve_nonexact_share(0, RATE_5G, t7, 8_000, 1_500) {
+        w0_e7 += c;
+    }
+    while let Ok((c, _)) = lease.reserve_nonexact_share(0, RATE_5G, post_grace_7, 8_000, 1_500) {
+        w0_e7 += c;
+    }
+    assert_eq!(
+        fair.bypass_sustained_streak_for_test(),
+        1,
+        "re-arm after early disarm must start fresh at streak 1"
+    );
+    assert!(
+        w0_e7 > 20_833 && w0_e7 <= 25_500,
+        "re-armed epoch 7 must enforce 1.20x transient ceiling (got {w0_e7})"
+    );
+}

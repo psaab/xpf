@@ -199,6 +199,7 @@ impl SharedCoSQueueLease {
         // fairly across active claiming workers (`claiming_workers`).
         let mut any_peer_cpu_bound_under_util = false;
         let mut any_peer_source_limited = false;
+        let mut any_backlogged_peer_under_util = false;
         let mut stranded_peer_bytes: u64 = 0;
         let mut claiming_workers: u64 = 0;
         for id in 0..n_workers {
@@ -229,6 +230,8 @@ impl SharedCoSQueueLease {
                     && live.saturating_mul(2) < prior_demand_max_flows[id]
                 {
                     any_peer_source_limited = true;
+                } else {
+                    any_backlogged_peer_under_util = true;
                 }
                 stranded_peer_bytes = stranded_peer_bytes
                     .saturating_add(share.saturating_sub(prev_grants[id] as u64));
@@ -392,12 +395,21 @@ impl SharedCoSQueueLease {
             } else {
                 let base_cap_raw =
                     ((rate_bytes * (raw_elapsed_ns as u128)) / 1_000_000_000u128) as u64;
-                let multi_cap = if any_peer_cpu_bound_under_util {
-                    base_cap_raw / 10
+                if base_cap_raw < FRAME_BYTES {
+                    // #15100: low-rate classes (< 60 Mbps, where one epoch is
+                    // smaller than a single frame) rely on the frame-floored
+                    // `carry_drain_max` to reassemble frames; dividing
+                    // `base_cap_raw` by 4/10 would floor to 0 below 160 kbps
+                    // and freeze banked carry forever.
+                    carry_drain_max
                 } else {
-                    base_cap_raw / 4
-                };
-                carry_drain_max.min(multi_cap)
+                    let multi_cap = if any_peer_cpu_bound_under_util {
+                        base_cap_raw / 10
+                    } else {
+                        base_cap_raw / 4
+                    };
+                    carry_drain_max.min(multi_cap)
+                }
             };
             let draw = banked.min(effective_drain_max);
             v8.epoch
@@ -466,13 +478,14 @@ impl SharedCoSQueueLease {
 
         // #1231 v5 + #1290 round-2 STEP 5: arm, sustain, or disarm bypass.
         // If any active backlogged/recovering worker hit `ClassCap` while still
-        // below its own primary share (`robbed_primary && !any_peer_source_limited`),
-        // disarm immediately so a recovering peer can never be trapped in a
-        // `ClassCap` starvation spiral. A still-source-limited peer whose
-        // speculative bank top-up merely bumped into the exact class cap while
-        // staying `< 33.3%` utilized and unbacklogged does not reset the
-        // sustained source-limited streak (`#18748`/`#19031` `V8UNDER`).
-        if robbed_primary && !any_peer_source_limited {
+        // below its own primary share (`robbed_primary && (!any_peer_source_limited ||
+        // any_backlogged_peer_under_util)`), disarm immediately so a recovering
+        // or backlogged peer can never be trapped in a `ClassCap` starvation
+        // spiral even when a separate source-limited peer is present. Only when
+        // every under-utilized peer is strictly source-limited (`< 33.3%` and
+        // unbacklogged) does a speculative bank top-up bumping into the exact
+        // class cap keep the sustained source-limited streak (`#18748`/`#19031`).
+        if robbed_primary && (!any_peer_source_limited || any_backlogged_peer_under_util) {
             v8.epoch
                 .bypass_grace_rotations_remaining
                 .store(0, Ordering::Release);

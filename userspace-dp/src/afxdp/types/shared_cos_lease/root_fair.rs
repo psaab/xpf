@@ -185,6 +185,12 @@ impl RootNonExactFairState {
         self.nonexact_carry_bytes.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn bypass_sustained_streak_for_test(&self) -> u32 {
+        self.bypass_sustained_streak.load(Ordering::Relaxed)
+    }
+
     /// Snapshot stable epoch fields via Boehm seqlock.
     #[inline]
     fn snapshot(&self, worker_id: usize) -> Option<(u64, u64, u64, u64, bool, u32, u64, u64, u32, u32)> {
@@ -459,12 +465,16 @@ impl RootNonExactFairState {
                 } else {
                     let base_cap_raw = ((rate_u128 * (raw_elapsed_ns as u128)) / 1_000_000_000u128)
                         .min(u32::MAX as u128) as u64;
-                    let multi_cap = if any_peer_cpu_bound_under_util {
-                        base_cap_raw / 10
+                    if base_cap_raw < FRAME_BYTES {
+                        carry_drain_max
                     } else {
-                        base_cap_raw / 4
-                    };
-                    carry_drain_max.min(multi_cap)
+                        let multi_cap = if any_peer_cpu_bound_under_util {
+                            base_cap_raw / 10
+                        } else {
+                            base_cap_raw / 4
+                        };
+                        carry_drain_max.min(multi_cap)
+                    }
                 };
                 let draw = banked.min(effective_drain_max);
                 self.nonexact_carry_bytes
@@ -508,6 +518,7 @@ impl RootNonExactFairState {
             bypass_grace = false;
             self.bypass_grace_rotations_remaining
                 .store(0, Ordering::Relaxed);
+            self.bypass_sustained_streak.store(0, Ordering::Relaxed);
         }
         let worker_excess_cap = if surplus_budget == 0 || claiming_workers == 0 {
             0
