@@ -305,6 +305,136 @@ fn no_backing_row_sentinel_matches_no_row_19173() {
     assert_eq!(probe(&mut table, &key, PROBE_NO_BACKING_ROW, 2 * SEC), ProbeHitVerdict::Replaced);
 }
 
+/// Fail-on-revert ABA safety + fast-path test for `FlowCacheEntry` slab handle
+/// hints (`backing_handle_hint` / `backing_fwd_handle_hint`):
+/// 1. First hinted probe populates `probed_hint`; second probe hits directly
+///    via the slab slot with zero `key_to_handle` hash probes.
+/// 2. Removing the session and reusing the SAME slab slot (both for a different
+///    key and for a same-key reinstall with a new `install_epoch`) MUST reject
+///    the stale hint and never hit the wrong incarnation.
+#[test]
+fn probe_hit_slab_handle_hint_hits_matching_incarnation_and_rejects_reused_slot_aba() {
+    use std::cell::Cell;
+    use std::sync::atomic::Ordering;
+
+    let mut table = SessionTable::new();
+    let key = key_v4();
+    import(&mut table, &key, SEC);
+    let orig_epoch = epoch(&table, &key);
+    let orig_handle = table.debug_handle_for_key(&key).expect("original handle");
+
+    let probed_hint = Cell::new(u32::MAX);
+    let fwd_hint = Cell::new(u32::MAX);
+    let mut canonical = None;
+
+    // 1. Cold hinted probe populates `probed_hint` via fallback lookup.
+    let v1 = table.probe_hit_deferring_state_update_with_seq_verdict_lazy_with_hints(
+        &key,
+        orig_epoch,
+        2 * SEC,
+        1514,
+        TCP_ACK | TCP_PSH,
+        1448,
+        0,
+        || None,
+        false,
+        None,
+        &mut canonical,
+        (&probed_hint, &fwd_hint),
+    );
+    assert_eq!(v1, ProbeHitVerdict::Live);
+    assert_eq!(probed_hint.get(), orig_handle);
+
+    // 2. Warm hinted probe hits the slab slot directly with zero key-index probes.
+    let probes_before = table.expiry_key_index_probes.load(Ordering::Relaxed);
+    let v2 = table.probe_hit_deferring_state_update_with_seq_verdict_lazy_with_hints(
+        &key,
+        orig_epoch,
+        3 * SEC,
+        1514,
+        TCP_ACK | TCP_PSH,
+        1448,
+        0,
+        || None,
+        false,
+        None,
+        &mut canonical,
+        (&probed_hint, &fwd_hint),
+    );
+    assert_eq!(v2, ProbeHitVerdict::Live);
+    assert_eq!(
+        table.expiry_key_index_probes.load(Ordering::Relaxed),
+        probes_before,
+        "warm slab-handle hint must bypass key_to_handle hashing"
+    );
+
+    // 3. ABA test A: delete `key` and reuse the EXACT same slab slot with a different key.
+    table.delete(&key);
+    let mut other_key = key.clone();
+    other_key.src_port = other_key.src_port.wrapping_add(1);
+    import(&mut table, &other_key, 4 * SEC);
+    assert_eq!(
+        table.debug_handle_for_key(&other_key),
+        Some(orig_handle),
+        "premise: slab reused the exact same handle slot"
+    );
+    let other_pkts_before = table.entry_by_key(&other_key).expect("other").counters.fwd_packets;
+    let v3 = table.probe_hit_deferring_state_update_with_seq_verdict_lazy_with_hints(
+        &key,
+        orig_epoch,
+        5 * SEC,
+        1514,
+        TCP_ACK | TCP_PSH,
+        1448,
+        0,
+        || None,
+        false,
+        None,
+        &mut canonical,
+        (&probed_hint, &fwd_hint),
+    );
+    assert_eq!(
+        v3,
+        ProbeHitVerdict::NoRecord,
+        "reused slot for a different key must fail closed"
+    );
+    assert_eq!(probed_hint.get(), u32::MAX, "stale hint must be cleared");
+    assert_eq!(
+        table.entry_by_key(&other_key).expect("other").counters.fwd_packets,
+        other_pkts_before,
+        "reused slot's session must not be mutated"
+    );
+
+    // 4. ABA test B: delete `other_key` and reinstall `key` into the same slot
+    //    with a newer `install_epoch` while priming the old hint value.
+    table.delete(&other_key);
+    import(&mut table, &key, 6 * SEC);
+    let new_epoch = epoch(&table, &key);
+    assert_ne!(new_epoch, orig_epoch);
+    assert_eq!(table.debug_handle_for_key(&key), Some(orig_handle));
+    probed_hint.set(orig_handle);
+    let v4 = table.probe_hit_deferring_state_update_with_seq_verdict_lazy_with_hints(
+        &key,
+        orig_epoch,
+        7 * SEC,
+        1514,
+        TCP_ACK | TCP_PSH,
+        1448,
+        0,
+        || None,
+        false,
+        None,
+        &mut canonical,
+        (&probed_hint, &fwd_hint),
+    );
+    assert_eq!(
+        v4,
+        ProbeHitVerdict::Replaced,
+        "same-key reinstall with newer install_epoch must be refused as Replaced"
+    );
+    assert_eq!(probed_hint.get(), u32::MAX, "stale hint must be cleared on Replaced");
+}
+
 /// MEASUREMENT: which cache lines of `SessionEntry` the incarnation compare
 /// reads (`install_epoch`) against the fields the fused probe already reads
 /// on every steady-state hit. Prints only.

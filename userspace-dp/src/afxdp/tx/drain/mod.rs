@@ -393,36 +393,89 @@ pub(super) fn ingest_cos_pending_tx_with_provenance(
 
     if !binding.tx_pipeline.pending_tx_prepared.is_empty() {
         let mut pending = core::mem::take(&mut binding.tx_pipeline.pending_tx_prepared);
-        process_pending_queue_in_place(&mut pending, |req| {
-            let req = match redirect_prepared_cos_request_to_owner(
-                binding,
-                req,
-                worker_id,
-                worker_commands_by_id,
-                Some(&mut *shared_recycles),
-            ) {
-                Ok(()) => return Ok(()),
-                Err(req) => req,
+        let mut cached_key: Option<(i32, Option<u8>)> = None;
+        let mut cached_decision = PreparedRoutingDecision {
+            try_step1: false,
+            try_step2: false,
+        };
+        let mut cached_ensured = false;
+        let mut remaining = pending.len();
+        while remaining > 0 {
+            let Some(req) = pending.pop_front() else {
+                break;
             };
-            let req = match redirect_prepared_cos_request_to_owner_binding(
-                binding,
-                req,
-                Some(&mut *shared_recycles),
-            ) {
-                Ok(()) => return Ok(()),
-                Err(req) => req,
+            remaining -= 1;
+            let key = (req.egress_ifindex, req.cos_queue_id);
+            if cached_key != Some(key) {
+                cached_key = Some(key);
+                let iface_fast_opt = binding.cos.cos_fast_interfaces.get(&key.0);
+                cached_decision = resolve_prepared_routing_decision(
+                    binding.ifindex,
+                    iface_fast_opt,
+                    key.1,
+                    worker_id,
+                    &binding.live,
+                );
+                cached_ensured = if cached_decision.is_local_only() {
+                    ensure_cos_interface_runtime(binding, forwarding, key.0, now_ns)
+                } else {
+                    false
+                };
+            }
+            if cached_decision.is_local_only() {
+                if !cached_ensured {
+                    pending.push_back(req);
+                    continue;
+                }
+                enqueue_prepared_local_run_ensured(
+                    binding,
+                    forwarding,
+                    &mut pending,
+                    &mut remaining,
+                    req,
+                    key.0,
+                    key.1,
+                    now_ns,
+                    Some(&mut *shared_recycles),
+                );
+                continue;
+            }
+            let req = if cached_decision.try_step1 {
+                match redirect_prepared_cos_request_to_owner(
+                    binding,
+                    req,
+                    worker_id,
+                    worker_commands_by_id,
+                    Some(&mut *shared_recycles),
+                ) {
+                    Ok(()) => continue,
+                    Err(req) => req,
+                }
+            } else {
+                req
             };
-            match enqueue_prepared_into_cos(
+            let req = if cached_decision.try_step2 {
+                match redirect_prepared_cos_request_to_owner_binding(
+                    binding,
+                    req,
+                    Some(&mut *shared_recycles),
+                ) {
+                    Ok(()) => continue,
+                    Err(req) => req,
+                }
+            } else {
+                req
+            };
+            if let Err(req) = enqueue_prepared_into_cos(
                 binding,
                 forwarding,
                 req,
                 now_ns,
                 Some(&mut *shared_recycles),
             ) {
-                Ok(()) => Ok(()),
-                Err(req) => Err(req),
+                pending.push_back(req);
             }
-        });
+        }
         binding.tx_pipeline.pending_tx_prepared = pending;
     }
 

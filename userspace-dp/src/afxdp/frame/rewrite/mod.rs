@@ -21,8 +21,8 @@ use ipv4::{apply_rewrite_descriptor_ipv4, validate_rewrite_descriptor_ipv4};
 use ipv6::{apply_rewrite_descriptor_ipv6, validate_rewrite_descriptor_ipv6};
 
 use super::{
-    is_non_first_fragment, rewrite_commit_eth_from_plan, rewrite_plan_eth_from_parts,
-    verify_built_frame_checksums, InPlaceRewriteResult, RewriteEthParams,
+    is_non_first_fragment, rewrite_commit_eth_from_plan, verify_built_frame_checksums,
+    InPlaceRewriteResult, RewriteEthParams,
 };
 use crate::afxdp::{MmapArea, RewriteDescriptor, UserspaceDpMeta, XdpDesc};
 
@@ -57,6 +57,18 @@ pub(in crate::afxdp) fn apply_rewrite_descriptor(
     rd: &RewriteDescriptor,
     expected_ports: Option<(u16, u16)>,
 ) -> Option<InPlaceRewriteResult> {
+    apply_rewrite_descriptor_with_l3_info(area, desc, meta, rd, expected_ports, None)
+}
+
+#[inline]
+pub(in crate::afxdp) fn apply_rewrite_descriptor_with_l3_info(
+    area: &MmapArea,
+    desc: XdpDesc,
+    meta: UserspaceDpMeta,
+    rd: &RewriteDescriptor,
+    expected_ports: Option<(u16, u16)>,
+    l3_info: Option<super::ParsedPacketL3Info>,
+) -> Option<InPlaceRewriteResult> {
     // NAT64 is a version-changing translation (IPv6 40B <-> IPv4 20B header
     // rebuild, fragment handling) built by the generic NAT64 frame builder —
     // the in-place descriptor byte-write path cannot express it, so fall back.
@@ -76,23 +88,16 @@ pub(in crate::afxdp) fn apply_rewrite_descriptor(
         vlan_id: rd.tx_vlan_id,
         ether_type: rd.ether_type,
         apply_nat: !rd.fabric_redirect || rd.apply_nat_on_fabric,
+        preencoded_eth: (rd.eth_len != 0).then_some((rd.eth_header, rd.eth_len)),
     };
 
-    // #5466: make the descriptor rewrite transactional. Compute the eth
-    // rewrite plan WITHOUT mutating UMEM, then run every bail gate
-    // (non-first-fragment, header length, TTL/hop-limit, DMA-race port
-    // mismatch, and the fold-gated L4-checksum-field bound) against the
-    // PRISTINE frame. `rewrite_commit_eth_from_plan` mutates the buffer
-    // (eth-header write + VLAN-push memmove), so any gate that can still
-    // return `None` MUST run before the commit — otherwise
-    // the caller's `.or_else(generic-rewrite)` fallback reprocesses a frame
-    // we already clobbered (corrupt eth header / shifted payload). The gates
-    // read the ORIGINAL L3 payload at `plan.l3`; because the commit's memmove
-    // is a pure relocation and the eth-header write never touches the L3/L4
-    // region, these decisions are byte-identical to the post-commit checks
-    // they replace, and `validate_*` returns the L4 offset the infallible
-    // `apply_*` mutation half needs.
-    let plan = rewrite_plan_eth_from_parts(area, desc, meta.into(), &eth_params)?;
+    let plan = super::rewrite_plan_eth_from_parts_with_l3_info(
+        area,
+        desc,
+        meta.into(),
+        &eth_params,
+        l3_info,
+    )?;
     // GPT-5: cohere the offsets for the gates + apply below (see the
     // in-place path: a corrected L3 with a stale L4 mis-drives the v6
     // transport rewrites).
@@ -116,7 +121,11 @@ pub(in crate::afxdp) fn apply_rewrite_descriptor(
         // `.or_else(...)`), which carries the leaf-level fragment gate. This
         // preserves the #1838 P-N3 descriptor-vs-generic byte parity (the
         // generic path is the single source of truth for fragments).
-        if !l3_payload.is_empty() && is_non_first_fragment(l3_payload, meta.addr_family) {
+        let skip_non_first_frag_check = l3_info.is_some_and(|info| info.valid && !info.is_non_first_frag);
+        if !skip_non_first_frag_check
+            && !l3_payload.is_empty()
+            && is_non_first_fragment(l3_payload, meta.addr_family)
+        {
             return None;
         }
         match rd.ether_type {

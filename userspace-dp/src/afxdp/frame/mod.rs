@@ -106,7 +106,7 @@ pub(crate) use inspect::{
     walk_ipv6_ext_chain,
 };
 pub(in crate::afxdp) use inspect::{
-    L3_CTX_NONE_UNSPECIFIED_ADDR, authoritative_forward_ports, declared_l3_end,
+    L3_CTX_NONE_UNSPECIFIED_ADDR, ParsedPacketL3Info, authoritative_forward_ports, declared_l3_end,
     decode_frame_summary, dest_is_directed_broadcast,
     dest_is_multicast_or_broadcast, flowless_effective_protocol, forward_tuple_mismatch_reason,
     fragment_protocol_from_frame, icmp_error_table_for_meta, icmp_reply_type,
@@ -135,7 +135,8 @@ pub(super) use inspect::{
     packet_rel_l4_offset_and_protocol,
     parse_flow_ports, parse_packet_destination_from_frame, parse_packet_source_from_frame,
     frame_l4_flags_unknown, local_origin_flowless_eligible,
-    parse_session_flow_from_bytes, parse_session_flow_from_frame, parse_session_flow_from_meta,
+    parse_session_flow_and_l3_info_from_bytes, parse_session_flow_from_bytes,
+    parse_session_flow_from_frame, parse_session_flow_from_meta,
     parse_zone_encoded_fabric_ingress_from_frame,
     verified_l3_or_stamp,
 };
@@ -203,7 +204,9 @@ pub(in crate::afxdp) use build::build_forwarded_frame_into_from_frame;
 
 // #1352 — extracted apply_rewrite_descriptor orchestrator + per-AF helpers.
 mod rewrite;
+#[cfg(test)]
 pub(in crate::afxdp) use rewrite::apply_rewrite_descriptor;
+pub(in crate::afxdp) use rewrite::apply_rewrite_descriptor_with_l3_info;
 
 /// IPv6 L4 offset relative to the L3 header: trust the metadata when it
 /// is plausible (`meta_rel >= 40` and `l4 > l3`), else walk the
@@ -1237,6 +1240,9 @@ struct RewriteEthParams {
     vlan_id: u16,
     ether_type: u16,
     apply_nat: bool,
+    /// Optional pre-encoded L2 Ethernet (+ 802.1Q VLAN) header bytes from
+    /// `RewriteDescriptor::encode_eth_header` for single-copy commit.
+    preencoded_eth: Option<([u8; 18], u8)>,
 }
 
 #[inline]
@@ -1313,19 +1319,34 @@ fn rewrite_plan_eth_from_parts(
     meta: ForwardPacketMeta,
     params: &RewriteEthParams,
 ) -> Option<EthRewritePlan> {
+    rewrite_plan_eth_from_parts_with_l3_info(area, desc, meta, params, None)
+}
+
+#[inline]
+fn rewrite_plan_eth_from_parts_with_l3_info(
+    area: &MmapArea,
+    desc: XdpDesc,
+    meta: ForwardPacketMeta,
+    params: &RewriteEthParams,
+    l3_info: Option<ParsedPacketL3Info>,
+) -> Option<EthRewritePlan> {
     let current_len = desc.len as usize;
-    let (l3, stamp_trusted, payload_len) = {
+    let (l3, stamp_trusted, payload_len) = if let Some(info) = l3_info
+        && info.valid
+        && (info.l3_offset as usize) < current_len
+        && (info.declared_l3_end as usize) >= (info.l3_offset as usize)
+        && (info.declared_l3_end as usize) <= current_len
+    {
+        let l3 = info.l3_offset as usize;
+        let payload_len = (info.declared_l3_end as usize) - l3;
+        (l3, info.stamp_trusted, payload_len)
+    } else {
         let frame = area.slice(desc.addr as usize, current_len)?;
         let checked = nibble_checked_l3(frame, meta.l3_offset, meta.addr_family)?;
         let l3 = checked.l3;
         if l3 >= current_len {
             return None;
         }
-        // GPT-5: cohere the offsets BEFORE trimming — the `pkt_len` fallback
-        // math reads `l3_offset`, and a stale stamp would mis-size it. When
-        // the stamp was distrusted the L4 stamp dies with it (neutralize to
-        // `l3`, forcing wire derivation downstream); `l3` fits `u16`: the
-        // slice above proved `current_len <= 4096`.
         let mut meta = meta;
         meta.l3_offset = l3 as u16;
         if !checked.stamp_trusted {
@@ -1401,22 +1422,36 @@ fn rewrite_commit_eth_from_plan(
         // the transactional guarantee (no mutation before a possible None)
         // holds — the sole mutation past a possible None is unreachable.
         frame.copy_within(l3..source_end, eth_len);
-        write_eth_header_slice(
-            frame.get_mut(..eth_len)?,
-            params.dst_mac,
-            params.src_mac,
-            params.vlan_id,
-            params.ether_type,
-        )?;
+        let dst = frame.get_mut(..eth_len)?;
+        if let Some((hdr, hdr_len)) = params.preencoded_eth
+            && hdr_len as usize == eth_len
+        {
+            dst.copy_from_slice(&hdr[..eth_len]);
+        } else {
+            write_eth_header_slice(
+                dst,
+                params.dst_mac,
+                params.src_mac,
+                params.vlan_id,
+                params.ether_type,
+            )?;
+        }
     } else {
         let packet = unsafe { area.slice_mut_unchecked(tx_offset as usize, frame_len)? };
-        write_eth_header_slice(
-            packet.get_mut(..eth_len)?,
-            params.dst_mac,
-            params.src_mac,
-            params.vlan_id,
-            params.ether_type,
-        )?;
+        let dst = packet.get_mut(..eth_len)?;
+        if let Some((hdr, hdr_len)) = params.preencoded_eth
+            && hdr_len as usize == eth_len
+        {
+            dst.copy_from_slice(&hdr[..eth_len]);
+        } else {
+            write_eth_header_slice(
+                dst,
+                params.dst_mac,
+                params.src_mac,
+                params.vlan_id,
+                params.ether_type,
+            )?;
+        }
     }
     Some(())
 }
@@ -1461,6 +1496,7 @@ fn rewrite_eth_params(
         vlan_id,
         ether_type,
         apply_nat,
+        preencoded_eth: None,
     })
 }
 
@@ -2971,6 +3007,7 @@ mod rewrite_plan_nibble_tests_9900 {
             vlan_id: 0,
             ether_type: 0x0800,
             apply_nat: false,
+            preencoded_eth: None,
         };
         let desc = XdpDesc {
             addr: 0,

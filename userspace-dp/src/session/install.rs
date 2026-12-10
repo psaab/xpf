@@ -842,6 +842,11 @@ impl SessionTable {
         // advanced to cover this new slot.
         let raw = self.insert_record(record);
         let handle: u32 = raw.try_into().expect("slab handle exceeds u32");
+        if !self.reverse_translated_index.is_empty()
+            && self.reverse_translated_index.contains_key(&key)
+        {
+            self.has_shadowed_reverse_alias = true;
+        }
         self.key_to_handle.insert(key.clone(), handle);
         self.index_forward_nat_key(&key, handle, decision, &metadata);
         // #965: schedule the new entry for expiration check.
@@ -1775,6 +1780,11 @@ impl SessionTable {
         let raw = self.insert_record(record);
         let handle: u32 = raw.try_into().expect("slab handle exceeds u32");
         let index_key = key.clone();
+        if !self.reverse_translated_index.is_empty()
+            && self.reverse_translated_index.contains_key(&index_key)
+        {
+            self.has_shadowed_reverse_alias = true;
+        }
         self.key_to_handle.insert(key, handle);
         self.index_forward_nat_key(&index_key, handle, decision, &metadata);
         if let Some(ack_high) = carried_tcp_ack_high {

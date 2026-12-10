@@ -50,7 +50,7 @@ pub(super) use cos_classify::{
 };
 // Private use, not a re-export: a `pub(super) use` of a `pub(super)`
 // item triggers E0364. The drain submodule reaches this through `use super::*;`.
-use cos_classify::enqueue_prepared_into_cos;
+use cos_classify::{enqueue_prepared_into_cos, enqueue_prepared_local_run_ensured};
 
 #[cfg(test)]
 pub(in crate::afxdp) mod test_support;
@@ -58,13 +58,12 @@ pub(in crate::afxdp) mod test_support;
 #[cfg(test)]
 use super::cos::COS_MIN_BURST_BYTES;
 use super::cos::{
-    LocalRoutingDecision, Step1Action, apply_cos_admission_ecn_policy_with_fill_pressure,
-    cos_fill_frame_admission_exceeded, cos_fill_frame_ecn_pressure, cos_flow_aware_buffer_limit,
-    cos_flow_bucket_index, cos_item_fill_slot, cos_item_flow_key, cos_queue_drain_all,
-    cos_queue_flow_share_limit_with_active_shards, cos_queue_is_empty, cos_queue_push_back,
-    cos_queue_restore_front, cos_shared_exact_buffer_limit,
-    drain_shaped_tx, ensure_cos_interface_runtime, mark_cos_queue_runnable,
-    publish_committed_queue_vtime, publish_cos_exact_backlog,
+    LocalRoutingDecision, PreparedRoutingDecision, Step1Action,
+    apply_cos_admission_ecn_policy_with_fill_pressure, cos_admission_limits_fused,
+    cos_fill_frame_admission_exceeded, cos_fill_frame_ecn_pressure, cos_flow_bucket_index,
+    cos_item_fill_slot, cos_item_flow_key, cos_queue_drain_all, cos_queue_is_empty,
+    cos_queue_push_back, cos_queue_restore_front, drain_shaped_tx, ensure_cos_interface_runtime,
+    mark_cos_queue_runnable, publish_committed_queue_vtime, publish_cos_exact_backlog,
     redirect_prepared_cos_request_to_owner, redirect_prepared_cos_request_to_owner_binding,
-    resolve_local_routing_decision,
+    resolve_local_routing_decision, resolve_prepared_routing_decision,
 };

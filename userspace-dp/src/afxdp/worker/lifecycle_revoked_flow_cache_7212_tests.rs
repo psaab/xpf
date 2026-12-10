@@ -102,6 +102,8 @@ fn seed_with_logical_ingress(
             fabric_redirect: false,
             tx_vlan_id: 0,
             ether_type: 0x0800,
+            eth_header: [0; 18],
+            eth_len: 0,
             rewrite_src_ip: None,
             rewrite_dst_ip: None,
             rewrite_src_port: None,
@@ -139,6 +141,8 @@ fn seed_with_logical_ingress(
         fabric_established: false,
         dest_owner_memo: Default::default(),
         backing_install_epoch: crate::session::PROBE_ANY_INCARNATION,
+        backing_handle_hint: std::cell::Cell::new(u32::MAX),
+        backing_fwd_handle_hint: std::cell::Cell::new(u32::MAX),
     });
 }
 

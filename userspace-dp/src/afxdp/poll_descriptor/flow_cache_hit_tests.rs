@@ -313,6 +313,8 @@ fn cached_entry() -> FlowCacheEntry {
             // rewrite is a pure header overwrite with no payload memmove.
             tx_vlan_id: INGRESS_VLAN_ID,
             ether_type: 0x0800,
+            eth_header: [0; 18],
+            eth_len: 0,
             rewrite_src_ip: None,
             rewrite_dst_ip: None,
             rewrite_src_port: None,
@@ -393,6 +395,8 @@ fn cached_entry() -> FlowCacheEntry {
         fabric_established: false,
         dest_owner_memo: Default::default(),
         backing_install_epoch: crate::session::PROBE_ANY_INCARNATION,
+        backing_handle_hint: std::cell::Cell::new(u32::MAX),
+        backing_fwd_handle_hint: std::cell::Cell::new(u32::MAX),
     }
 }
 

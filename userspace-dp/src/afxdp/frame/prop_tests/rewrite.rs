@@ -241,6 +241,8 @@ fn descriptor_fast_path_gre_preserves_l4_header() {
         fabric_redirect: false,
         tx_vlan_id: 0,
         ether_type: 0x0800,
+        eth_header: [0; 18],
+        eth_len: 0,
         rewrite_src_ip: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 1))),
         rewrite_dst_ip: None,
         // A buggy allocator would hand the fast path a pseudo-port; the

@@ -139,31 +139,32 @@ pub(super) fn stage_link_layer_classify(
     // inline hot stage; the ordinary (non-ARP/NDP) fast path is
     // byte-for-byte unchanged — it only classifies the EtherType and
     // probes the ARP/NDP parsers, exactly as before.
-    match parser::classify_arp(raw_frame) {
-        parser::ArpClassification::Reply(arp) => {
-            // #6261: the accepted ARP-reply learn-and-program tail
-            // (validation gates, #2370 logical-ifindex resolve,
-            // change-detecting learn, #5288-limited kernel program) is
-            // outlined to a #[cold] #[inline(never)] handler. ARP frames
-            // never transit the firewall — recycle either way, preserving
-            // the ARP-recycle semantics.
-            outline_arp_reply_learn_and_program(arp, meta, now_ns, neigh_limiter, worker_ctx);
-            return StageOutcome::RecycleAndContinue;
+    // Fast-skip ARP classification when the XDP shim already stamped an IP
+    // address family AND an L4 protocol (EtherType 0x0806 leaves `addr_family == 0`,
+    // and synthetic ARP tests with `addr_family == AF_INET` leave `protocol == 0`).
+    let is_stamped_ip = (meta.addr_family == libc::AF_INET as u8
+        || meta.addr_family == libc::AF_INET6 as u8)
+        && meta.protocol != 0;
+    if !is_stamped_ip {
+        match parser::classify_arp(raw_frame) {
+            parser::ArpClassification::Reply(arp) => {
+                outline_arp_reply_learn_and_program(arp, meta, now_ns, neigh_limiter, worker_ctx);
+                return StageOutcome::RecycleAndContinue;
+            }
+            parser::ArpClassification::OtherArp => {
+                return StageOutcome::RecycleAndContinue;
+            }
+            parser::ArpClassification::NotArp => {}
         }
-        parser::ArpClassification::OtherArp => {
-            return StageOutcome::RecycleAndContinue;
-        }
-        parser::ArpClassification::NotArp => {}
     }
-    // #6261: the NDP parser probe (`parse_ndp_neighbor_advert`) and its
-    // Target Link-Layer Address destructure stay inline; only the accepted
-    // learn-and-program tail (unicast/own-IP gates, #2370 resolve, #4475
-    // Override=0 CAS (#9893 atomic), change-detecting learn, #5288-limited
-    // program) is outlined to a #[cold] #[inline(never)] handler. NDP
-    // "continue" semantics are unchanged — an NA frame still transits the
-    // firewall (we fall through to `Continue` below regardless of whether
-    // the learn happened).
-    if let Some(na) = parser::parse_ndp_neighbor_advert(raw_frame)
+    // Fast-skip NDP NA parsing on IPv4 frames and on stamped non-ICMPv6 IPv6
+    // protocols (TCP/UDP/GRE/ESP), while preserving untyped link-layer metadata
+    // (`addr_family == 0`) and the #17254 unknown-protocol sentinel (`255`).
+    let may_be_ndp = meta.addr_family != libc::AF_INET as u8
+        && (meta.addr_family != libc::AF_INET6 as u8
+            || matches!(meta.protocol, 0 | PROTO_ICMPV6 | 255));
+    if may_be_ndp
+        && let Some(na) = parser::parse_ndp_neighbor_advert(raw_frame)
         && let Some(mac) = na.target_mac
     {
         outline_ndp_na_learn_and_program(na, mac, meta, now_ns, neigh_limiter, worker_ctx);
@@ -698,6 +699,7 @@ pub(super) fn stage_wg_decap(
 /// Side effects: `worker_ctx.dynamic_neighbors` (interior mut),
 /// `last_learned_neighbor` (caller's &mut), kernel neighbor table.
 #[inline]
+#[cfg(test)]
 pub(super) fn stage_parse_flow_and_learn(
     area: &MmapArea,
     desc: XdpDesc,
@@ -708,7 +710,32 @@ pub(super) fn stage_parse_flow_and_learn(
     last_learned_neighbor: &mut LearnedNeighborDedup,
     worker_ctx: &WorkerContext,
 ) -> Option<SessionFlow> {
-    let flow = parse_session_flow_from_bytes(packet_frame, meta);
+    stage_parse_flow_and_learn_with_l3_info(
+        area,
+        desc,
+        packet_frame,
+        meta,
+        learn_from_live_frame,
+        now_ns,
+        last_learned_neighbor,
+        worker_ctx,
+    )
+    .0
+}
+
+#[inline]
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+pub(super) fn stage_parse_flow_and_learn_with_l3_info(
+    area: &MmapArea,
+    desc: XdpDesc,
+    packet_frame: &[u8],
+    meta: UserspaceDpMeta,
+    learn_from_live_frame: bool,
+    now_ns: u64,
+    last_learned_neighbor: &mut LearnedNeighborDedup,
+    worker_ctx: &WorkerContext,
+) -> (Option<SessionFlow>, crate::afxdp::frame::ParsedPacketL3Info) {
+    let (flow, l3_info) = parse_session_flow_and_l3_info_from_bytes(packet_frame, meta);
     // #7188: transit GRE has no 5-tuple identity, so #6837 leaves it FLOWLESS —
     // `metadata_tuple_complete` refuses protocol 47 on both arms. With
     // `gre-performance-acceleration` on, give it an identity keyed on the RFC
@@ -770,7 +797,7 @@ pub(super) fn stage_parse_flow_and_learn(
     // #11053: capture happens only after the session/policy path admits the
     // packet. Capturing here teaches from a pre-policy segment, so a denied
     // Outgoing-Call-Reply could install attacker-chosen call IDs on the drain.
-    flow
+    (flow, l3_info)
 }
 
 /// Is this flow the PPTP control channel? (#7699)
@@ -904,12 +931,24 @@ pub(in crate::afxdp) fn capture_pptp_control_segment_at_epoch(
 /// classifier, but before stage 7+8 parses a routed flow or learns its source
 /// neighbor. Invalid stamps and strict RI-node absent-stamp drops therefore
 /// precede those IP-side effects.
+#[cfg(test)]
 #[inline]
 pub(super) fn stage_classify_fabric_ingress(
     packet_frame: &[u8],
     meta: &mut UserspaceDpMeta,
     now_secs: u64,
     worker_ctx: &WorkerContext,
+) -> FabricIngressOutcome {
+    stage_classify_fabric_ingress_with_overlay(packet_frame, meta, now_secs, worker_ctx, None)
+}
+
+#[inline]
+pub(super) fn stage_classify_fabric_ingress_with_overlay(
+    packet_frame: &[u8],
+    meta: &mut UserspaceDpMeta,
+    now_secs: u64,
+    worker_ctx: &WorkerContext,
+    known_is_fabric_overlay: Option<bool>,
 ) -> FabricIngressOutcome {
     let stamp = parse_zone_encoded_fabric_ingress_from_frame(
         packet_frame,
@@ -937,7 +976,9 @@ pub(super) fn stage_classify_fabric_ingress(
     let invalid_zone_stamp = stamp == ZoneEncodedFabricStamp::Invalid;
     let packet_fabric_ingress = ingress_zone_override.is_some()
         || ambiguous_zone.is_some()
-        || ingress_is_fabric_overlay(worker_ctx.forwarding, meta.ingress_ifindex as i32);
+        || known_is_fabric_overlay.unwrap_or_else(|| {
+            ingress_is_fabric_overlay(worker_ctx.forwarding, meta.ingress_ifindex as i32)
+        });
     if packet_fabric_ingress {
         meta.meta_flags |= FABRIC_INGRESS_FLAG;
     }

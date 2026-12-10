@@ -2495,6 +2495,290 @@ fn enqueue_cos_item(
     }
 }
 
+/// Result of enqueuing one item into an already-resolved `(root, queue_idx)`.
+enum ResolvedQueueEnqueueOutcome {
+    Admitted {
+        root_became_nonempty: bool,
+        accepted_exact: bool,
+    },
+    Dropped(Option<(PreparedTxRecycle, u64)>),
+    NeedsLocalFallback(CoSPendingTxItem),
+}
+
+/// Core single-item admission and enqueue on an already-resolved `(root, queue_idx)`.
+/// Shared by `enqueue_cos_item_inner` and `enqueue_prepared_local_run_ensured` so
+/// admission, ECN marking, fill-frame budgeting, and non-exact flow publication
+/// stay 100% identical without redundant `cos_interfaces` / queue-index lookups.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn enqueue_cos_item_on_resolved_queue(
+    root: &mut CoSInterfaceRuntime,
+    queue_idx: usize,
+    umem_ref: &crate::afxdp::WorkerUmem,
+    fallback_rx_fill_frames: u32,
+    item_len: u64,
+    mut item: CoSPendingTxItem,
+    now_ns: u64,
+    require_prepared_mode: bool,
+) -> ResolvedQueueEnqueueOutcome {
+    let root_was_empty = root.nonempty_queues == 0;
+    let queue = &mut root.queues[queue_idx];
+    if require_prepared_mode && queue.hot.local_item_count != 0 {
+        return ResolvedQueueEnqueueOutcome::NeedsLocalFallback(item);
+    }
+    if queue.fill_ledger.is_none() {
+        queue.fill_ledger = Some(umem_ref.fill_ledger());
+    }
+    let flow_bucket = if queue.flow_fair() {
+        let ff = queue
+            .flow_fair_state
+            .as_ref()
+            .expect("flow_fair queue missing FlowFairState");
+        cos_flow_bucket_index(ff.flow_hash_seed, cos_item_flow_key(&item))
+    } else {
+        0
+    };
+    let active_shards = if queue.shared_exact() {
+        root.shared_root_lease
+            .as_ref()
+            .map(|lease| lease.active_shards())
+            .unwrap_or(1)
+            .max(1)
+    } else {
+        1
+    };
+    let (buffer_limit, flow_share_limit) =
+        cos_admission_limits_fused(queue, flow_bucket, active_shards);
+    let flow_share_exceeded = if queue.flow_fair() {
+        let ff = queue
+            .flow_fair_state
+            .as_ref()
+            .expect("flow_fair queue missing FlowFairState");
+        ff.flow_bucket_bytes[flow_bucket].saturating_add(item_len) > flow_share_limit
+    } else {
+        false
+    };
+    let (fill_frame_exceeded, fill_frame_ecn_pressure) =
+        if let Some(fill_slot) = cos_item_fill_slot(&item) {
+            let (slot_rx_fill_frames, slot_pinned) = umem_ref
+                .fill_ledger_ref()
+                .ensure_slot_state(fill_slot, fallback_rx_fill_frames);
+            let exceeded = cos_fill_frame_admission_exceeded(
+                slot_rx_fill_frames,
+                queue.config.priority,
+                queue.hot.pinned_fill_frames,
+                slot_pinned,
+            );
+            let ecn_pressure = !exceeded
+                && cos_fill_frame_ecn_pressure(
+                    slot_rx_fill_frames,
+                    queue.config.priority,
+                    queue.hot.pinned_fill_frames,
+                    slot_pinned,
+                );
+            (exceeded, ecn_pressure)
+        } else {
+            (false, false)
+        };
+    let buffer_exceeded =
+        queue.hot.queued_bytes.saturating_add(item_len) > buffer_limit || fill_frame_exceeded;
+    let _ = apply_cos_admission_ecn_policy_with_fill_pressure(
+        queue,
+        buffer_limit,
+        flow_bucket,
+        flow_share_limit,
+        flow_share_exceeded,
+        buffer_exceeded,
+        fill_frame_ecn_pressure,
+        &mut item,
+        umem_ref.area(),
+    );
+    if flow_share_exceeded || buffer_exceeded {
+        if flow_share_exceeded {
+            queue.telemetry.drop_counters.admission_flow_share_drops = queue
+                .telemetry
+                .drop_counters
+                .admission_flow_share_drops
+                .wrapping_add(1);
+        } else {
+            queue.telemetry.drop_counters.admission_buffer_drops = queue
+                .telemetry
+                .drop_counters
+                .admission_buffer_drops
+                .wrapping_add(1);
+        }
+        let recycle = match &item {
+            CoSPendingTxItem::Prepared(req) => Some((req.recycle, req.offset)),
+            CoSPendingTxItem::Local(_) => None,
+        };
+        return ResolvedQueueEnqueueOutcome::Dropped(recycle);
+    }
+    let queue_was_empty = cos_queue_is_empty(queue);
+    let prev_flow_buckets = queue
+        .flow_fair_state
+        .as_ref()
+        .map_or(0, |ff| ff.active_flow_buckets.max(ff.recent_active_flows));
+    queue.hot.queued_bytes = queue.hot.queued_bytes.saturating_add(item_len);
+    let known_bucket = queue.flow_fair().then_some(flow_bucket);
+    crate::afxdp::cos::cos_queue_push_back_with_bucket(queue, item, known_bucket);
+    let accepted_exact = queue.config.exact;
+    let q_priority = queue.config.priority;
+    let flow_buckets_changed = queue
+        .flow_fair_state
+        .as_ref()
+        .map_or(0, |ff| ff.active_flow_buckets.max(ff.recent_active_flows))
+        != prev_flow_buckets;
+    if accepted_exact
+        || (root.next_root_retry_ns > 0
+            && (q_priority < root.next_root_retry_priority
+                || item_len < root.next_root_retry_head_len))
+    {
+        root.next_root_retry_ns = 0;
+        root.next_root_retry_priority = u8::MAX;
+        root.next_root_retry_head_len = 0;
+    }
+    let mut root_became_nonempty = false;
+    if queue_was_empty {
+        root.nonempty_queues = root.nonempty_queues.saturating_add(1);
+        root_became_nonempty = root_was_empty;
+    }
+    if !queue.hot.parked && !queue.hot.runnable {
+        root.runnable_queues = root.runnable_queues.saturating_add(1);
+    }
+    if !queue.hot.parked {
+        mark_cos_queue_runnable(queue);
+    }
+    if !accepted_exact
+        && root.shared_root_lease.is_some()
+        && (queue_was_empty || flow_buckets_changed)
+    {
+        crate::afxdp::cos::queue_service::publish_cos_nonexact_root_active_flows_at(root, now_ns);
+    }
+    ResolvedQueueEnqueueOutcome::Admitted {
+        root_became_nonempty,
+        accepted_exact,
+    }
+}
+
+/// Fast-path run enqueue for consecutive `pending_tx_prepared` items routed to
+/// the same local `(egress_ifindex, cos_queue_id)` whose CoS interface runtime
+/// is already ensured. Resolves `(root, queue_idx)` once per run instead of
+/// repeating `FastMap::get` and `resolve_cos_queue_idx` on every packet.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn enqueue_prepared_local_run_ensured(
+    binding: &mut BindingWorker,
+    forwarding: &ForwardingState,
+    pending: &mut VecDeque<PreparedTxRequest>,
+    remaining: &mut usize,
+    first_req: PreparedTxRequest,
+    egress_ifindex: i32,
+    cos_queue_id: Option<u8>,
+    now_ns: u64,
+    mut shared_recycles: Option<&mut Vec<(u32, u64)>>,
+) {
+    let max_frame_len = tx_frame_capacity() as u64;
+    let mut fallback_req: Option<PreparedTxRequest> = None;
+    let mut pending_drop_recycle: Option<(PreparedTxRecycle, u64)> = None;
+    let mut any_root_became_nonempty = false;
+    let mut any_accepted_exact = false;
+
+    {
+        let umem_ref = &binding.umem;
+        let fallback_rx_fill_frames = binding.rx_fill_frames;
+        let resolved = binding
+            .cos
+            .cos_interfaces
+            .get_mut(&egress_ifindex)
+            .and_then(|root| {
+                let queue_idx = resolve_cos_queue_idx(root, cos_queue_id)?;
+                Some((root, queue_idx))
+            });
+        let Some((root, queue_idx)) = resolved else {
+            pending.push_back(first_req);
+            return;
+        };
+
+        let mut current = Some(first_req);
+        while let Some(mut req) = current.take() {
+            let item_len = req.len as u64;
+            if item_len > max_frame_len {
+                fallback_req = Some(req);
+                break;
+            }
+            req.enqueue_ns = now_ns;
+            match enqueue_cos_item_on_resolved_queue(
+                root,
+                queue_idx,
+                umem_ref,
+                fallback_rx_fill_frames,
+                item_len,
+                CoSPendingTxItem::Prepared(req),
+                now_ns,
+                true,
+            ) {
+                ResolvedQueueEnqueueOutcome::Admitted {
+                    root_became_nonempty,
+                    accepted_exact,
+                } => {
+                    any_root_became_nonempty |= root_became_nonempty;
+                    any_accepted_exact |= accepted_exact;
+                }
+                ResolvedQueueEnqueueOutcome::Dropped(recycle) => {
+                    pending_drop_recycle = recycle;
+                    break;
+                }
+                ResolvedQueueEnqueueOutcome::NeedsLocalFallback(CoSPendingTxItem::Prepared(r)) => {
+                    fallback_req = Some(r);
+                    break;
+                }
+                ResolvedQueueEnqueueOutcome::NeedsLocalFallback(CoSPendingTxItem::Local(_)) => {
+                    unreachable!("prepared run returned local item")
+                }
+            }
+            if *remaining > 0
+                && pending.front().is_some_and(|next| {
+                    next.egress_ifindex == egress_ifindex && next.cos_queue_id == cos_queue_id
+                })
+            {
+                *remaining -= 1;
+                current = pending.pop_front();
+            }
+        }
+    }
+
+    if any_root_became_nonempty {
+        binding.cos.cos_nonempty_interfaces = binding.cos.cos_nonempty_interfaces.saturating_add(1);
+    }
+    if any_accepted_exact {
+        if binding.cos.defer_exact_backlog_publish {
+            if !binding
+                .cos
+                .dirty_exact_backlog_ifindexes
+                .contains(&egress_ifindex)
+            {
+                binding.cos.dirty_exact_backlog_ifindexes.push(egress_ifindex);
+            }
+        } else {
+            publish_cos_exact_backlog(binding, egress_ifindex);
+        }
+    }
+    if pending_drop_recycle.is_some() {
+        handle_cos_enqueue_drop(binding, pending_drop_recycle, shared_recycles.as_deref_mut());
+    }
+    if let Some(req) = fallback_req {
+        if let Err(req) = enqueue_prepared_into_cos(
+            binding,
+            forwarding,
+            req,
+            now_ns,
+            shared_recycles.as_deref_mut(),
+        ) {
+            pending.push_back(req);
+        }
+    }
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn enqueue_cos_item_inner(
@@ -2527,11 +2811,8 @@ fn enqueue_cos_item_inner(
         CoSPendingTxItem::Local(req) => req.enqueue_ns = now_ns,
         CoSPendingTxItem::Prepared(req) => req.enqueue_ns = now_ns,
     }
-    let mut root_became_nonempty = false;
-    let mut accepted_exact = false;
-    let (accepted, _queue_id, recycle) = {
+    let outcome = {
         let umem_ref = &binding.umem;
-        let umem = umem_ref.area();
         let fallback_rx_fill_frames = binding.rx_fill_frames;
         let Some(root) = binding.cos.cos_interfaces.get_mut(&egress_ifindex) else {
             return CosEnqueueOutcome::NoQueue(item);
@@ -2539,213 +2820,49 @@ fn enqueue_cos_item_inner(
         let Some(queue_idx) = resolve_cos_queue_idx(root, requested_queue) else {
             return CosEnqueueOutcome::NoQueue(item);
         };
-        let root_was_empty = root.nonempty_queues == 0;
-        let queue = &mut root.queues[queue_idx];
-        if require_prepared_mode && queue.hot.local_item_count != 0 {
-            return CosEnqueueOutcome::NeedsLocalFallback(item);
-        }
-        // #19311: ensure the queue carries this binding's UMEM fill-frame
-        // ledger (already attached at runtime materialization in production;
-        // lazy fallback covers synthetic test runtimes inserted directly into
-        // `cos_interfaces`).
-        if queue.fill_ledger.is_none() {
-            queue.fill_ledger = Some(umem_ref.fill_ledger());
-        }
-        // Compute `flow_bucket` once so both the per-flow gate and the
-        // queue's buffer gate key off the same state snapshot.
-        let flow_bucket = if queue.flow_fair() {
-            let ff = queue
-                .flow_fair_state
-                .as_ref()
-                .expect("flow_fair queue missing FlowFairState");
-            cos_flow_bucket_index(ff.flow_hash_seed, cos_item_flow_key(&item))
-        } else {
-            0
-        };
-        // Shared_exact queues partition their configured base among workers,
-        // then restore the prospective-flow expansion (#707) over that share.
-        // Owner-local queues keep the unchanged flow-aware buffer limit.
-        // #16536: hoist active_shards so the per-flow BDP floor below
-        // uses the same per-worker partition as buffer_limit.
-        let mut active_shards = 1usize;
-        let buffer_limit = if queue.shared_exact() {
-            // #13073: read the shard count from the runtime's own lease
-            // snapshot (attached at materialization, refreshed on fast-map
-            // swap) instead of re-probing `cos_fast_interfaces` — the root
-            // is already in scope here, so this drops a per-packet FastMap
-            // hash lookup + `Arc` pointer chase from every shared_exact
-            // admission. A missing lease keeps owner-local semantics.
-            active_shards = root
-                .shared_root_lease
-                .as_ref()
-                .map(|lease| lease.active_shards())
-                .unwrap_or(1)
-                .max(1);
-            cos_shared_exact_buffer_limit(queue, flow_bucket, active_shards)
-        } else {
-            cos_flow_aware_buffer_limit(queue, flow_bucket)
-        };
-        // #13064 (research D1-12): derive the per-flow share cap ONCE
-        // per packet. The flow-share admission gate below and the ECN
-        // policy both key off this single value;
-        // `apply_cos_admission_ecn_policy` takes it as a parameter
-        // instead of recomputing it — the recompute cost a 64-bit
-        // `div_ceil` (two on shared_exact queues, where the BDP floor
-        // adds a division) on every enqueued packet, including packets
-        // the ECN policy then refused to mark and shared_exact packets
-        // whose per-flow arm is discarded outright. Non-flow-fair
-        // queues early-return `buffer_limit` inside the (inlined)
-        // helper, so the unconditional call is free there.
-        let flow_share_limit = cos_queue_flow_share_limit_with_active_shards(
-            queue,
-            buffer_limit,
-            flow_bucket,
-            active_shards,
-        );
-        let flow_share_exceeded = if queue.flow_fair() {
-            let ff = queue
-                .flow_fair_state
-                .as_ref()
-                .expect("flow_fair queue missing FlowFairState");
-            ff.flow_bucket_bytes[flow_bucket].saturating_add(item_len) > flow_share_limit
-        } else {
-            false
-        };
-        // #19311: two-dimensional (byte + UMEM fill-frame) admission check
-        // with priority-aware headroom and fill-frame ECN pressure.
-        let (fill_frame_exceeded, fill_frame_ecn_pressure) =
-            if let Some(fill_slot) = cos_item_fill_slot(&item) {
-                let (slot_rx_fill_frames, slot_pinned) = umem_ref
-                    .fill_ledger_ref()
-                    .ensure_slot_state(fill_slot, fallback_rx_fill_frames);
-                let exceeded = cos_fill_frame_admission_exceeded(
-                    slot_rx_fill_frames,
-                    queue.config.priority,
-                    queue.hot.pinned_fill_frames,
-                    slot_pinned,
-                );
-                let ecn_pressure = !exceeded
-                    && cos_fill_frame_ecn_pressure(
-                        slot_rx_fill_frames,
-                        queue.config.priority,
-                        queue.hot.pinned_fill_frames,
-                        slot_pinned,
-                    );
-                (exceeded, ecn_pressure)
-            } else {
-                (false, false)
-            };
-        let buffer_exceeded =
-            queue.hot.queued_bytes.saturating_add(item_len) > buffer_limit || fill_frame_exceeded;
-        // #718 + #722 + #19311: ECN CE-mark above threshold so ECN-negotiated
-        // TCP flows back off smoothly rather than tail-dropping into RTO.
-        // Mark only when the packet will actually be admitted (drop flags gate
-        // first inside `apply_cos_admission_ecn_policy_with_fill_pressure`).
-        let _ = apply_cos_admission_ecn_policy_with_fill_pressure(
-            queue,
-            buffer_limit,
-            flow_bucket,
-            flow_share_limit,
-            flow_share_exceeded,
-            buffer_exceeded,
-            fill_frame_ecn_pressure,
-            &mut item,
-            umem,
-        );
-        if flow_share_exceeded || buffer_exceeded {
-            // #710: attribute the drop to the specific admission-path
-            // reason. `flow_share_exceeded` is checked first so that
-            // when both caps trip simultaneously, the root cause
-            // (per-flow bucket saturation under SFQ collision / cap
-            // undersizing) is counted rather than the buffer cap — the
-            // buffer-cap hit is a symptom downstream of flow-share
-            // admission failing to throttle the flow.
-            if flow_share_exceeded {
-                queue.telemetry.drop_counters.admission_flow_share_drops = queue
-                    .telemetry
-                    .drop_counters
-                    .admission_flow_share_drops
-                    .wrapping_add(1);
-            } else {
-                queue.telemetry.drop_counters.admission_buffer_drops = queue
-                    .telemetry
-                    .drop_counters
-                    .admission_buffer_drops
-                    .wrapping_add(1);
-            }
-            let recycle = match &item {
-                CoSPendingTxItem::Prepared(req) => Some((req.recycle, req.offset)),
-                CoSPendingTxItem::Local(_) => None,
-            };
-            (false, queue.queue_id(), recycle)
-        } else {
-            let queue_was_empty = cos_queue_is_empty(queue);
-            let prev_flow_buckets = queue
-                .flow_fair_state
-                .as_ref()
-                .map_or(0, |ff| ff.active_flow_buckets.max(ff.recent_active_flows));
-            queue.hot.queued_bytes = queue.hot.queued_bytes.saturating_add(item_len);
-            let known_bucket = queue.flow_fair().then_some(flow_bucket);
-            crate::afxdp::cos::cos_queue_push_back_with_bucket(queue, item, known_bucket);
-            accepted_exact = queue.config.exact;
-            let q_priority = queue.config.priority;
-            let flow_buckets_changed = queue
-                .flow_fair_state
-                .as_ref()
-                .map_or(0, |ff| ff.active_flow_buckets.max(ff.recent_active_flows))
-                != prev_flow_buckets;
-            if accepted_exact
-                || (root.next_root_retry_ns > 0
-                    && (q_priority < root.next_root_retry_priority
-                        || item_len < root.next_root_retry_head_len))
-            {
-                root.next_root_retry_ns = 0;
-                root.next_root_retry_priority = u8::MAX;
-                root.next_root_retry_head_len = 0;
-            }
-            if queue_was_empty {
-                root.nonempty_queues = root.nonempty_queues.saturating_add(1);
-                root_became_nonempty = root_was_empty;
-            }
-            if !queue.hot.parked && !queue.hot.runnable {
-                root.runnable_queues = root.runnable_queues.saturating_add(1);
-            }
-            if !queue.hot.parked {
-                mark_cos_queue_runnable(queue);
-            }
-            let qid = queue.queue_id();
-            if !accepted_exact
-                && root.shared_root_lease.is_some()
-                && (queue_was_empty || flow_buckets_changed)
-            {
-                crate::afxdp::cos::queue_service::publish_cos_nonexact_root_active_flows_at(
-                    root, now_ns,
-                );
-            }
-            (true, qid, None)
-        }
+        enqueue_cos_item_on_resolved_queue(
+            root,
+            queue_idx,
+            umem_ref,
+            fallback_rx_fill_frames,
+            item_len,
+            item,
+            now_ns,
+            require_prepared_mode,
+        )
     };
-    if root_became_nonempty {
-        binding.cos.cos_nonempty_interfaces = binding.cos.cos_nonempty_interfaces.saturating_add(1);
-    }
-    if accepted {
-        if accepted_exact {
-            if binding.cos.defer_exact_backlog_publish {
-                if !binding
-                    .cos
-                    .dirty_exact_backlog_ifindexes
-                    .contains(&egress_ifindex)
-                {
-                    binding.cos.dirty_exact_backlog_ifindexes.push(egress_ifindex);
-                }
-            } else {
-                publish_cos_exact_backlog(binding, egress_ifindex);
-            }
+    match outcome {
+        ResolvedQueueEnqueueOutcome::NeedsLocalFallback(item) => {
+            CosEnqueueOutcome::NeedsLocalFallback(item)
         }
-        return CosEnqueueOutcome::Accepted;
+        ResolvedQueueEnqueueOutcome::Admitted {
+            root_became_nonempty,
+            accepted_exact,
+        } => {
+            if root_became_nonempty {
+                binding.cos.cos_nonempty_interfaces =
+                    binding.cos.cos_nonempty_interfaces.saturating_add(1);
+            }
+            if accepted_exact {
+                if binding.cos.defer_exact_backlog_publish {
+                    if !binding
+                        .cos
+                        .dirty_exact_backlog_ifindexes
+                        .contains(&egress_ifindex)
+                    {
+                        binding.cos.dirty_exact_backlog_ifindexes.push(egress_ifindex);
+                    }
+                } else {
+                    publish_cos_exact_backlog(binding, egress_ifindex);
+                }
+            }
+            CosEnqueueOutcome::Accepted
+        }
+        ResolvedQueueEnqueueOutcome::Dropped(recycle) => {
+            handle_cos_enqueue_drop(binding, recycle, shared_recycles);
+            CosEnqueueOutcome::Accepted
+        }
     }
-    handle_cos_enqueue_drop(binding, recycle, shared_recycles);
-    CosEnqueueOutcome::Accepted
 }
 
 #[cfg(test)]

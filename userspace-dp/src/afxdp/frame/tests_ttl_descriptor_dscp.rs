@@ -1176,6 +1176,8 @@ fn apply_descriptor_nat64_falls_back() {
         fabric_redirect: false,
         tx_vlan_id: 0,
         ether_type: 0x0800,
+        eth_header: [0; 18],
+        eth_len: 0,
         rewrite_src_ip: None,
         rewrite_dst_ip: None,
         rewrite_src_port: None,

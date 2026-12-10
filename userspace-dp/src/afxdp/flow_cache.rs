@@ -136,6 +136,11 @@ pub(super) struct RewriteDescriptor {
     pub(super) fabric_redirect: bool,
     pub(super) tx_vlan_id: u16,
     pub(super) ether_type: u16,
+    /// Pre-encoded L2 Ethernet (+ optional 802.1Q VLAN) header bytes for single
+    /// `copy_nonoverlapping` commit on the descriptor rewrite fast path.
+    /// `eth_len == 0` falls back to `write_eth_header_slice` (synthetic/default).
+    pub(super) eth_header: [u8; 18],
+    pub(super) eth_len: u8,
     pub(super) rewrite_src_ip: Option<std::net::IpAddr>,
     pub(super) rewrite_dst_ip: Option<std::net::IpAddr>,
     pub(super) rewrite_src_port: Option<u16>,
@@ -178,6 +183,29 @@ pub(super) struct RewriteDescriptor {
 }
 
 impl RewriteDescriptor {
+    /// Pre-encode the constant Ethernet (+ optional 802.1Q VLAN) header once at
+    /// flow-cache seed time so per-packet descriptor commit writes all 14 or 18
+    /// bytes with one `copy_nonoverlapping`.
+    #[inline]
+    pub(super) fn encode_eth_header(
+        dst_mac: [u8; 6],
+        src_mac: [u8; 6],
+        vlan_id: u16,
+        ether_type: u16,
+    ) -> ([u8; 18], u8) {
+        let mut buf = [0u8; 18];
+        buf[0..6].copy_from_slice(&dst_mac);
+        buf[6..12].copy_from_slice(&src_mac);
+        if vlan_id > 0 {
+            buf[12..14].copy_from_slice(&0x8100u16.to_be_bytes());
+            buf[14..16].copy_from_slice(&(vlan_id & 0x0fff).to_be_bytes());
+            buf[16..18].copy_from_slice(&ether_type.to_be_bytes());
+            (buf, 18)
+        } else {
+            buf[12..14].copy_from_slice(&ether_type.to_be_bytes());
+            (buf, 14)
+        }
+    }
     /// Populate the NAT-related descriptor fields from the same decision
     /// used by the generic rewrite path. Keeping checksum deltas here makes
     /// production flow-cache entries and parity tests share the construction.
@@ -420,6 +448,12 @@ pub(super) struct FlowCacheEntry {
     /// record; `PROBE_ANY_INCARNATION` (no check) only on an entry built
     /// without the seed (deny entries never reach the probe; tests).
     pub(super) backing_install_epoch: u64,
+    /// ABA-proof slab handle hint for `SessionTable::probe_hit_inner`:
+    /// `(via_alias << 31) | (handle & 0x7fff_ffff)`, or `u32::MAX` when unset.
+    pub(super) backing_handle_hint: std::cell::Cell<u32>,
+    /// ABA-proof slab handle hint for the forward companion fold on reverse hits
+    /// (`handle & 0x7fff_ffff`), or `u32::MAX` when unset.
+    pub(super) backing_fwd_handle_hint: std::cell::Cell<u32>,
 }
 
 /// #18534 + Phase 4: per-snapshot (`ForwardingState::publish_epoch`) memos on
@@ -882,6 +916,16 @@ impl FlowCacheEntry {
             )) as u16,
             None => NEIGHBOR_SHARD_NONE,
         };
+        let dst_mac = decision.resolution.neighbor_mac.unwrap_or([0; 6]);
+        let src_mac = decision.resolution.src_mac.unwrap_or([0; 6]);
+        let tx_vlan_id = decision.resolution.tx_vlan_id;
+        let ether_type = if meta.addr_family as i32 == libc::AF_INET {
+            0x0800
+        } else {
+            0x86dd
+        };
+        let (eth_header, eth_len) =
+            RewriteDescriptor::encode_eth_header(dst_mac, src_mac, tx_vlan_id, ether_type);
         Some(Self {
             key: flow.forward_key.clone(),
             // `FlowCache::insert` replaces the packet metadata ifindex with
@@ -894,16 +938,14 @@ impl FlowCacheEntry {
             // as the additional in-set match discriminator.
             logical_ingress_ifindex: ingress_ifindex,
             descriptor: RewriteDescriptor {
-                dst_mac: decision.resolution.neighbor_mac.unwrap_or([0; 6]),
-                src_mac: decision.resolution.src_mac.unwrap_or([0; 6]),
+                dst_mac,
+                src_mac,
                 fabric_redirect: decision.resolution.disposition
                     == ForwardingDisposition::FabricRedirect,
-                tx_vlan_id: decision.resolution.tx_vlan_id,
-                ether_type: if meta.addr_family as i32 == libc::AF_INET {
-                    0x0800
-                } else {
-                    0x86dd
-                },
+                tx_vlan_id,
+                ether_type,
+                eth_header,
+                eth_len,
                 egress_ifindex: decision.resolution.egress_ifindex,
                 tx_ifindex: decision.resolution.tx_ifindex,
                 target_binding_index,
@@ -980,6 +1022,8 @@ impl FlowCacheEntry {
             // #19173: bound by `stage_flow_cache_seed`, which owns the
             // session table; unbound until then.
             backing_install_epoch: crate::session::PROBE_ANY_INCARNATION,
+            backing_handle_hint: std::cell::Cell::new(u32::MAX),
+            backing_fwd_handle_hint: std::cell::Cell::new(u32::MAX),
         })
     }
     #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
@@ -1118,6 +1162,8 @@ impl FlowCacheEntry {
             // #19173: a deny entry carries no backing-session dependency
             // and never reaches the fused probe.
             backing_install_epoch: crate::session::PROBE_ANY_INCARNATION,
+            backing_handle_hint: std::cell::Cell::new(u32::MAX),
+            backing_fwd_handle_hint: std::cell::Cell::new(u32::MAX),
         })
     }
 }
@@ -1609,7 +1655,7 @@ impl FlowCache {
         // / pre-HA entries keep their pre-#14943 behaviour). Cells that
         // exercise the current-lease gate call `lookup_with_ha_state`.
         let empty_ha = BTreeMap::new();
-        self.lookup_with_observed_bytes(key, lookup, now_secs, rg_epochs, 0, None, false, &empty_ha, None)
+        self.lookup_with_observed_bytes(key, lookup, now_secs, rg_epochs, 0, None, false, &empty_ha, None, None)
     }
 
     #[cfg(test)]
@@ -1622,7 +1668,7 @@ impl FlowCache {
         rg_epochs: &[AtomicU32; MAX_RG_EPOCHS],
         ha_state: &BTreeMap<i32, HAGroupRuntime>,
     ) -> Option<&FlowCacheEntry> {
-        self.lookup_with_observed_bytes(key, lookup, now_secs, rg_epochs, 0, None, false, ha_state, None)
+        self.lookup_with_observed_bytes(key, lookup, now_secs, rg_epochs, 0, None, false, ha_state, None, None)
     }
 
     #[inline]
@@ -1644,6 +1690,7 @@ impl FlowCache {
             None,
             false,
             ha_state,
+            None,
             None,
         )
     }
@@ -1680,6 +1727,35 @@ impl FlowCache {
         policy: &crate::policy::PolicyState,
         scheduler_expired: bool,
         ha_state: &BTreeMap<i32, HAGroupRuntime>,
+        forwarding: &ForwardingState,
+    ) -> Option<&FlowCacheEntry> {
+        self.lookup_counted_with_scheduler_expiry_and_ha(
+            key,
+            lookup,
+            now_secs,
+            rg_epochs,
+            packet_len,
+            policy,
+            scheduler_expired,
+            ha_state,
+            None,
+            forwarding,
+        )
+    }
+
+    #[inline]
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+    pub(super) fn lookup_counted_with_scheduler_expiry_and_ha(
+        &mut self,
+        key: &crate::session::SessionKey,
+        lookup: FlowCacheLookup,
+        now_secs: u64,
+        rg_epochs: &[AtomicU32; MAX_RG_EPOCHS],
+        packet_len: u16,
+        policy: &crate::policy::PolicyState,
+        scheduler_expired: bool,
+        ha_state: &BTreeMap<i32, HAGroupRuntime>,
+        batch_ha: Option<&super::poll_descriptor::BatchHaTable<'_>>,
         forwarding: &ForwardingState,
     ) -> Option<&FlowCacheEntry> {
         // A held pass carries an older policy snapshot, so its scheduler
@@ -1735,11 +1811,13 @@ impl FlowCache {
             Some(policy),
             scheduler_expired,
             ha_state,
+            batch_ha,
             Some(forwarding),
         )
     }
 
     #[inline]
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
     fn lookup_with_observed_bytes(
         &mut self,
         key: &crate::session::SessionKey,
@@ -1750,6 +1828,7 @@ impl FlowCache {
         policy: Option<&crate::policy::PolicyState>,
         scheduler_expired: bool,
         ha_state: &BTreeMap<i32, HAGroupRuntime>,
+        batch_ha: Option<&super::poll_descriptor::BatchHaTable<'_>>,
         forwarding: Option<&ForwardingState>,
     ) -> Option<&FlowCacheEntry> {
         let ingress_ifindex = if self.binding_ifindex != 0 {
@@ -1834,9 +1913,14 @@ impl FlowCache {
                 // unaffected — its exemption below still wins. Deny
                 // entries carry no ForwardCandidate and are never
                 // admitted.
-                let current_lease = if entry.stamp.owner_rg_lease_until != 0 && !ha_state.is_empty()
-                {
-                    FlowCacheStamp::current_lease_until(owner, ha_state)
+                let current_lease = if entry.stamp.owner_rg_lease_until != 0 {
+                    if let Some(batch_ha) = batch_ha {
+                        batch_ha.current_lease_until(owner)
+                    } else if !ha_state.is_empty() {
+                        FlowCacheStamp::current_lease_until(owner, ha_state)
+                    } else {
+                        0
+                    }
                 } else {
                     0
                 };

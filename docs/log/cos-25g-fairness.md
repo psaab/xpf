@@ -317,3 +317,58 @@
   - `git diff --check` -> clean.
 - **Risk:**
   - Low. Zero fast-path locks or heap allocations; `FlowFairState` remains heap-boxed with in-place zero init (`#1755`) and single-flow FIFO queues remain unallocated (`#1183`); all layout pins and `#18748`/`#19025`/`#19031`/`#19073` simulation invariants pass untouched.
+
+## Phase 5 Commit 2 — Hot-Path CPU Lift (`__udivti3`, Slab Handle Hints, Batch CoS & Ingress Memos, L2/L3 Rewrite)
+
+- **Timestamp:** 2026-12-10T07:36:00Z
+- **Action:**
+  - **Win #4 (`__udivti3` elimination):**
+    - Added 64-bit `checked_mul` / `mul_div_u64` fast paths in `cos/admission.rs` (before `u128` fallback), 64-bit remainder fast paths in `cos/token_bucket.rs` (`refill_cos_tokens` + `cos_refill_ns_until`) and `filter/policer.rs` (`compute_refill_add`), and compile-time `V61_PHI_MAX_DEN - 1` (`31`) + 64-bit division fast paths in `cos/queue_service/residual.rs` (`v61_accrue_exact`, keeping `residual.rs` at 729 LOC `< 800`).
+  - **Win #1 (ABA-proof `FlowCacheEntry` slab handle hints):**
+    - Added `backing_handle_hint: Cell<u32>` (`(via_alias << 31) | (handle & 0x7fff_ffff)`, sentinel `u32::MAX`) and `backing_fwd_handle_hint: Cell<u32>` on `FlowCacheEntry` (`flow_cache.rs`), wired into `SessionTable::probe_hit_deferring_state_update_with_seq_verdict_lazy_with_hints` (`session/mod.rs`, `poll_descriptor/flow_cache_hit.rs`) with `has_shadowed_reverse_alias` guard (`session/install.rs`) so direct and reverse-NAT slab lookups verify `expected_install_epoch` + exact key/alias match in O(1) without hashing `SessionKey`, falling back verbatim on any ABA mismatch.
+    - Added fail-on-revert ABA unit test `session::cache_incarnation_19173_tests::probe_hit_slab_handle_hint_hits_matching_incarnation_and_rejects_reused_slot_aba` and registered it in `userspace-dp/debug-leg.tests` (`xpf-userspace-dp\t<path>`, sorted `LC_ALL=C`).
+  - **Win #2 (`pending_tx_prepared` batch routing memo, resolved-queue run enqueue, fused admission stats):**
+    - Added `PreparedRoutingDecision` / `resolve_prepared_routing_decision` (`cos/cross_binding.rs`), batch-local `(egress_ifindex, cos_queue_id)` memoization in `tx/drain/mod.rs`, resolved-`(root, queue_idx)` run enqueue `enqueue_prepared_local_run_ensured` (`tx/cos_classify.rs`), and fused `cos_admission_limits_fused` (`cos/admission.rs`) avoiding duplicate `(prospective_active, global_flows)` queries per packet.
+  - **Win #3 (Stack-local `BatchIngressMemo`, flat `BatchHaTable`, ARP/NDP fast-skip, non-TLS `PolicyHitCoalescer`):**
+    - Added `poll_descriptor/batch_memo.rs` (`BatchIngressMemo`, `BatchHaTable`) wired into `poll_descriptor/mod.rs`, `poll_descriptor/flow_cache_hit.rs`, `flow_cache.rs`, `forwarding/ha.rs`, and `poll_stages.rs` (`stage_classify_fabric_ingress_with_overlay`), keeping `forwarding/fabric.rs` untouched (1,470 LOC) and `forwarding/ha.rs` below 1,500 LOC (1,417 LOC).
+    - Fast-skipped `classify_arp` on stamped IP+L4 packets and `parse_ndp_neighbor_advert` on IPv4 / non-ICMPv6 stamped IPv6 packets (`poll_stages.rs`, preserving `#17254` protocol 255 and untyped `protocol == 0` ARP/NDP fixtures).
+    - Moved established-hit `PolicyHitCoalescer` onto the stack of `poll_binding_process_descriptor_in_view` (flushed at batch exit, with TLS fallback when `FlowCacheHitHints::policy_hit_coalescer` is `None`).
+  - **Win #5 (Single-pass `declared_l3_end`, pre-encoded L2 header, branchless IPv4 csum fold):**
+    - Computed `ParsedPacketL3Info` (`l3_offset`, `declared_l3_end`, `stamp_trusted`, `is_non_first_frag`) once in `parse_session_flow_and_l3_info_from_bytes` (`frame/inspect.rs`) and threaded it into `tcp_payload_len_with_l3_info` and `apply_rewrite_descriptor_with_l3_info`.
+    - Pre-encoded `eth_header: [u8; 18]` + `eth_len: u8` on `RewriteDescriptor` (`flow_cache.rs`) for single-slice commit in `rewrite_commit_eth_from_plan` (`frame/mod.rs`, `frame/rewrite/mod.rs`, with `eth_len == 0` fallback).
+    - Replaced both `while (sum >> 16) != 0` loops in `frame/rewrite/ipv4.rs` with branchless 2-step folds.
+- **File(s):**
+  - `userspace-dp/src/afxdp/cos/admission.rs`
+  - `userspace-dp/src/afxdp/cos/cross_binding.rs`
+  - `userspace-dp/src/afxdp/cos/mod.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/residual.rs`
+  - `userspace-dp/src/afxdp/cos/token_bucket.rs`
+  - `userspace-dp/src/filter/policer.rs`
+  - `userspace-dp/src/afxdp/flow_cache.rs`
+  - `userspace-dp/src/afxdp/forwarding/ha.rs`
+  - `userspace-dp/src/afxdp/frame/inspect.rs`
+  - `userspace-dp/src/afxdp/frame/mod.rs`
+  - `userspace-dp/src/afxdp/frame/rewrite/ipv4.rs`
+  - `userspace-dp/src/afxdp/frame/rewrite/mod.rs`
+  - `userspace-dp/src/afxdp/poll_descriptor/batch_memo.rs`
+  - `userspace-dp/src/afxdp/poll_descriptor/flow_cache_hit.rs`
+  - `userspace-dp/src/afxdp/poll_descriptor/mod.rs`
+  - `userspace-dp/src/afxdp/poll_stages.rs`
+  - `userspace-dp/src/afxdp/tx/cos_classify.rs`
+  - `userspace-dp/src/afxdp/tx/drain/mod.rs`
+  - `userspace-dp/src/afxdp/tx/mod.rs`
+  - `userspace-dp/src/session/install.rs`
+  - `userspace-dp/src/session/mod.rs`
+  - `userspace-dp/src/session/cache_incarnation_19173_tests.rs`
+  - `userspace-dp/debug-leg.tests`
+  - Test literal updates: `binding_state/tests/debug_state.rs`, `flow_cache_tests.rs`, `frame/prop_tests/rewrite.rs`, `frame/tests_ttl_descriptor_dscp.rs`, `poll_descriptor/flow_cache_hit_tests.rs`, `session_glue/tests.rs`, `tests_fabric_zone_stamp.rs`, `tests_session_hit_authority_window_10591.rs`, `worker/lifecycle_revoked_flow_cache_7212_tests.rs`, `worker/loop_body/parked_close_remat_19047_tests.rs`, `worker/loop_body/tests.rs`
+  - `docs/log/cos-25g-fairness.md`
+- **Validation:**
+  - VM Release full suite (`tcp:xpf-testrunner`, `afxdp::cos::`, `shared_cos_lease`, `afxdp::tx::`, `afxdp::worker::`, `afxdp::flow_cache`, `afxdp::frame`, `afxdp::poll_descriptor`, `afxdp::poll_stages`, `session::`, `policy::`, `filter::policer`, `dscp_rewrite_19468`, `prepared_tx_request_and_cos_pending_item_sizes_are_compact`, `binding_live_state`, `session_entry_size_is_pinned_18722`, `wire_invariant_default_specimens`, skipping pre-existing `#19473` 2 `ct_slice_scan_18655` tests): **3,739 passed, 0 failed, 19 ignored** (78.24s).
+  - VM Debug targeted suite (all new + touched tests): **194 passed, 0 failed, 1 ignored** (4.13s).
+  - VM live `debug-leg-census.py`: `missing [<none>]` (0 new missing/unexpected entries; only 22 pre-existing base entries).
+  - `awk -F'\t' 'NF != 2' userspace-dp/debug-leg.tests` -> 0 lines; `LC_ALL=C sort -c userspace-dp/debug-leg.tests` -> pass.
+  - `XPF_AUDIT_BASE_REF=cc86362a52 bash scripts/refactoring-audit-touched.sh` -> **0 floor crossings**.
+  - `git diff --check cc86362a52` -> clean.
+- **Risk:**
+  - Low. Zero fast-path locks or heap allocations; all batch-local memos live on the RX batch stack and never cache stale HA or forwarding state across batches; slab handle hints are strictly ABA-checked against `install_epoch` + key/alias equality + `has_shadowed_reverse_alias`; all struct size pins (`BindingLiveState=3136`, `SessionEntry=648`, `PreparedTxRequest=120`, `CoSPendingTxItem=128`) are unchanged.

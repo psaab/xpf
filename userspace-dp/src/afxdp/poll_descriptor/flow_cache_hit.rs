@@ -177,10 +177,28 @@ impl InlineTxBindings<'_> {
 /// established-flow fast path avoids redundant `resolve_ingress_logical_ifindex`
 /// and `ingress_routing_domain` map probes while direct test callers pass
 /// `Default::default()` and preserve their exact resolution behavior.
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct FlowCacheHitHints {
+#[derive(Default)]
+pub(super) struct FlowCacheHitHints<'a> {
     pub(super) logical_ingress_ifindex: Option<i32>,
     pub(super) stamped_routing_domain: Option<u32>,
+    pub(super) batch_ha: Option<&'a super::BatchHaTable<'a>>,
+    pub(super) policy_hit_coalescer: Option<&'a mut crate::policy::PolicyHitCoalescer>,
+    pub(super) parsed_l3_info: crate::afxdp::frame::ParsedPacketL3Info,
+}
+
+impl<'a> FlowCacheHitHints<'a> {
+    #[inline]
+    fn record_policy_hit(
+        &mut self,
+        counter: &std::sync::Arc<crate::policy::PolicyRuleCounter>,
+        packet_bytes: u64,
+    ) {
+        if let Some(coalescer) = self.policy_hit_coalescer.as_deref_mut() {
+            coalescer.record(counter, packet_bytes);
+        } else {
+            crate::policy::record_policy_hit_counter(counter, packet_bytes);
+        }
+    }
 }
 
 #[inline(always)]
@@ -219,7 +237,7 @@ pub(super) fn stage_flow_cache_hit(
     worker_ctx: &WorkerContext,
     last_learned_neighbor: &mut LearnedNeighborDedup,
     telemetry: &mut TelemetryContext,
-    hints: FlowCacheHitHints,
+    mut hints: FlowCacheHitHints<'_>,
 ) -> FlowCacheOutcome {
     // Re-derive packet_frame locally (matches L477 of the caller's
     // pre-flow-cache code). The shared borrow lives only inside
@@ -258,25 +276,29 @@ pub(super) fn stage_flow_cache_hit(
         None => FlowCacheLookup::for_packet(meta, validation, worker_ctx.forwarding),
     };
     let logical_ingress_ifindex = lookup.logical_ingress_ifindex;
-    if let Some(cached) = flow_state.flow_cache.lookup_counted_with_scheduler_expiry(
-        &flow.forward_key,
-        // #5139: resolve the LOGICAL (VLAN-selecting) ingress ifindex into the
-        // lookup identity so co-parented VLANs don't alias — `worker_ctx.
-        // forwarding` carries the (physical, vlan) → logical map.
-        lookup,
-        now_secs,
-        &worker_ctx.rg_epochs,
-        meta.pkt_len,
-        &worker_ctx.forwarding.policy,
-        worker_ctx
-            .forwarding
-            .policy
-            .scheduler_rules_expired_at(now_ns),
-        // #14943: validate/re-stamp the entry against the CURRENT runtime
-        // lease from this batch's live HA snapshot, not the insert stamp.
-        worker_ctx.ha_state,
-        worker_ctx.forwarding,
-    ) {
+    if let Some(cached) = flow_state
+        .flow_cache
+        .lookup_counted_with_scheduler_expiry_and_ha(
+            &flow.forward_key,
+            // #5139: resolve the LOGICAL (VLAN-selecting) ingress ifindex into the
+            // lookup identity so co-parented VLANs don't alias — `worker_ctx.
+            // forwarding` carries the (physical, vlan) → logical map.
+            lookup,
+            now_secs,
+            &worker_ctx.rg_epochs,
+            meta.pkt_len,
+            &worker_ctx.forwarding.policy,
+            worker_ctx
+                .forwarding
+                .policy
+                .scheduler_rules_expired_at(now_ns),
+            // #14943: validate/re-stamp the entry against the CURRENT runtime
+            // lease from this batch's live HA snapshot, not the insert stamp.
+            worker_ctx.ha_state,
+            hints.batch_ha,
+            worker_ctx.forwarding,
+        )
+    {
         // #3048/#5147: an ARP/NDP MAC replacement or neighbor deletion may
         // invalidate this descriptor's next-hop mapping (gateway VRRP
         // failover, NIC swap, or DELNEIGH). The neighbor map advances only
@@ -350,9 +372,10 @@ pub(super) fn stage_flow_cache_hit(
             let target_ip = resolution_target_for_session(flow, cached.decision);
             let install_table =
                 install_table_name_for_session(worker_ctx.forwarding, cached.decision, target_ip);
-            let reason = crate::afxdp::forwarding::cached_flow_decision_invalid_reason_for_cached_flow_with_egress_rg(
+            let reason = crate::afxdp::forwarding::cached_flow_decision_invalid_reason_for_cached_flow_with_egress_rg_and_ha(
                 worker_ctx.forwarding,
                 worker_ctx.ha_state,
+                hints.batch_ha,
                 worker_ctx.dynamic_neighbors,
                 now_secs,
                 cached.stamp.owner_rg_id,
@@ -636,7 +659,7 @@ pub(super) fn stage_flow_cache_hit(
                     cached_metadata.policy_counter.as_ref(),
                     cached_metadata.policy_counter_idx,
                 ) {
-                    crate::policy::record_policy_hit_counter(counter, meta.pkt_len as u64);
+                    hints.record_policy_hit(counter, meta.pkt_len as u64);
                 }
             }
             let resolution_debug = ResolutionDebug::from_flow(meta.ingress_ifindex as i32, flow);
@@ -833,7 +856,7 @@ pub(super) fn stage_flow_cache_hit(
                 window,
                 max_window: worker_ctx.forwarding.tcp_maximum_window,
             });
-            sessions.probe_hit_deferring_state_update_with_seq_verdict_lazy(
+            sessions.probe_hit_deferring_state_update_with_seq_verdict_lazy_with_hints(
                 &flow.forward_key,
                 // #19173: the incarnation this entry was seeded from. A
                 // same-key replacement since the seed is refused as
@@ -842,7 +865,7 @@ pub(super) fn stage_flow_cache_hit(
                 now_ns,
                 meta.pkt_len as u64,
                 meta.tcp_flags,
-                super::tcp_payload_len(packet_frame, meta),
+                super::tcp_payload_len_with_l3_info(packet_frame, meta, hints.parsed_l3_info),
                 meta.dscp,
                 || {
                     crate::afxdp::frame::extract_tcp_seq_ack_window(packet_frame)
@@ -852,6 +875,7 @@ pub(super) fn stage_flow_cache_hit(
                     || !cached_descriptor.tx_selection.three_color_policers.is_empty(),
                 tcp_seq,
                 &mut probe_wire_canonical,
+                (&cached.backing_handle_hint, &cached.backing_fwd_handle_hint),
             )
         };
         let probe_session_key = probe_wire_canonical.as_ref().unwrap_or(&flow.forward_key);
@@ -958,7 +982,7 @@ pub(super) fn stage_flow_cache_hit(
             cached_metadata.policy_counter.as_ref(),
             cached_metadata.policy_counter_idx,
         ) {
-            crate::policy::record_policy_hit_counter(counter, meta.pkt_len as u64);
+            hints.record_policy_hit(counter, meta.pkt_len as u64);
         }
         let policer_action = crate::filter::apply_cached_three_color_policers(
             &cached_descriptor.tx_selection.three_color_policers,
@@ -1371,12 +1395,13 @@ pub(super) fn stage_flow_cache_hit(
                 // Try descriptor-based straight-line rewrite first (no branches
                 // for AF, NAT type, or checksum recomputation). Falls back to
                 // generic rewrite on port mismatch, NAT64, or NPTv6.
-                let rewrite_result = apply_rewrite_descriptor(
+                let rewrite_result = crate::afxdp::frame::apply_rewrite_descriptor_with_l3_info(
                     area.area(),
                     desc,
                     meta,
                     &cached_descriptor,
                     expected_ports,
+                    Some(hints.parsed_l3_info),
                 )
                 .or_else(|| {
                     // Flow-cache eligibility currently admits ACK-only

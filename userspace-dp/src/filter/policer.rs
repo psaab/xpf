@@ -75,7 +75,11 @@ fn compute_refill_add(rate_bytes_per_sec: u64, last_ns: u64, now_ns: u64) -> Opt
     // `remainder < 1e9` and `rate >= 1`, so `leftover_ns < 1e9` and (since
     // `added_full >= 1` implies `elapsed_ns >= 1e9 / rate`) `leftover_ns <=
     // elapsed_ns`; `now_ns - leftover_ns` stays in `[last_ns, now_ns]`.
-    let leftover_ns = (remainder / u128::from(rate_bytes_per_sec)) as u64;
+    let leftover_ns = if rate_bytes_per_sec >= 1_000_000_000 {
+        0
+    } else {
+        (remainder as u64) / rate_bytes_per_sec
+    };
     let added = added_full.min(u128::from(TOKEN_BYTE_CAP)) as u64;
     Some((added, now_ns - leftover_ns))
 }

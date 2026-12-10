@@ -2908,6 +2908,8 @@ fn pressure_shed_cache_entry_17012(
         fabric_established: false,
         dest_owner_memo: Default::default(),
         backing_install_epoch: crate::session::PROBE_ANY_INCARNATION,
+        backing_handle_hint: std::cell::Cell::new(u32::MAX),
+        backing_fwd_handle_hint: std::cell::Cell::new(u32::MAX),
     }
 }
 

@@ -146,9 +146,10 @@ pub(in crate::afxdp::frame) fn apply_rewrite_descriptor_ipv4(
         // TTL-1 delta is always 0xFEFF in one's complement arithmetic
         sum += 0xFEFF;
     }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
+    // Branchless 2-step 16-bit one's complement fold: `sum <= 0x2fefd`, so
+    // step 1 yields `<= 0x10001` and step 2 eliminates any remaining carry.
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
     let new_csum = !(sum as u16);
     packet[ip + 10..ip + 12].copy_from_slice(&new_csum.to_be_bytes());
 
@@ -163,9 +164,9 @@ pub(in crate::afxdp::frame) fn apply_rewrite_descriptor_ipv4(
             if !l4_udp_checksum_optional(meta.protocol, ChecksumFamily::V4) || old_l4_csum != 0 {
                 let mut l4sum = (!old_l4_csum as u32) & 0xffff;
                 l4sum += rd.l4_csum_delta as u32;
-                while (l4sum >> 16) != 0 {
-                    l4sum = (l4sum & 0xffff) + (l4sum >> 16);
-                }
+                // Branchless 2-step fold: `l4sum <= 0x1fffe`, so two steps are exact.
+                l4sum = (l4sum & 0xffff) + (l4sum >> 16);
+                l4sum = (l4sum & 0xffff) + (l4sum >> 16);
                 let new_l4 = !(l4sum as u16);
                 let final_csum =
                     if new_l4 == 0 && adjust_zero_checksum_illegal(meta.protocol, ChecksumFamily::V4) {

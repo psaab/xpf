@@ -424,7 +424,13 @@ pub(in crate::afxdp) fn refill_cos_tokens(
     // never overshoots. `rate_bytes_per_sec != 0` is guaranteed by the
     // early return above, so the division is safe.
     let remainder = scaled - (added as u128) * 1_000_000_000u128;
-    let leftover_ns = (remainder / (rate_bytes_per_sec as u128)) as u64;
+    // `remainder < 1_000_000_000`, so when `rate >= 1e9` the integer quotient
+    // is identically 0 and otherwise a single 64-bit divide avoids `__udivti3`.
+    let leftover_ns = if rate_bytes_per_sec >= 1_000_000_000 {
+        0
+    } else {
+        (remainder as u64) / rate_bytes_per_sec
+    };
     *last_refill_ns = now_ns - leftover_ns;
 }
 
@@ -457,9 +463,12 @@ pub(in crate::afxdp) fn cos_refill_ns_until(
     if rate_bytes_per_sec == 0 {
         return None;
     }
-    let deficit = need.saturating_sub(tokens) as u128;
+    let deficit = need.saturating_sub(tokens);
+    if let Some(scaled) = deficit.checked_mul(1_000_000_000) {
+        return Some(scaled.div_ceil(rate_bytes_per_sec));
+    }
     let rate = rate_bytes_per_sec as u128;
-    Some(deficit.saturating_mul(1_000_000_000u128).div_ceil(rate) as u64)
+    Some((deficit as u128).saturating_mul(1_000_000_000u128).div_ceil(rate) as u64)
 }
 
 pub(in crate::afxdp) fn release_cos_root_lease(binding: &mut BindingWorker, root_ifindex: i32) {

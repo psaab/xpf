@@ -2841,6 +2841,10 @@ pub(crate) struct SessionTable {
     /// colliding reverse sessions resolvable instead of displacing the earlier
     /// one.
     reverse_translated_index: SeededReverseTranslatedIndex,
+    /// Latched when a direct `key_to_handle` insert collides with a key present
+    /// in `reverse_translated_index`, keeping `via_alias` slab-handle hints
+    /// shadow-proof in O(1) on the hot path.
+    has_shadowed_reverse_alias: bool,
     /// #10130/#10674: forward-session handles indexed by reply fragment
     /// family and addresses before reverse NAT. Ports are absent because a
     /// non-first fragment has no L4 header; its protocol is validated per
@@ -3428,6 +3432,7 @@ impl SessionTable {
             nat_reverse_index: HashMap::with_hasher(state.clone()),
             forward_wire_index: HashMap::with_hasher(state.clone()),
             reverse_translated_index: HashMap::with_hasher(state.clone()),
+            has_shadowed_reverse_alias: false,
             reply_alias_index: HashMap::with_hasher(state.clone()),
             l3_reverse_index: HashMap::with_hasher(state.clone()),
             l3_bucket_hasher: state.clone(),
@@ -5467,6 +5472,58 @@ impl SessionTable {
     /// the matched record so callers can index handle-keyed side tables
     /// (`live_served_slots`) without re-hashing `key`.
     #[inline]
+    fn record_by_key_mut_with_handle_and_hint(
+        &mut self,
+        key: &SessionKey,
+        expected_install_epoch: u64,
+        hint: Option<&std::cell::Cell<u32>>,
+    ) -> Option<(usize, &mut SessionRecord)> {
+        if expected_install_epoch != PROBE_ANY_INCARNATION
+            && let Some(hint_cell) = hint
+        {
+            let raw = hint_cell.get();
+            if raw != u32::MAX {
+                let via_alias = (raw >> 31) != 0;
+                let handle = (raw & 0x7fff_ffff) as usize;
+                let valid = (!via_alias || !self.has_shadowed_reverse_alias)
+                    && self.entries.get(handle).is_some_and(|record| {
+                        record.entry.install_epoch == expected_install_epoch
+                            && Self::lookup_record_matches_key(record, key, via_alias)
+                    });
+                if valid {
+                    return self.entries.get_mut(handle).map(|record| (handle, record));
+                }
+                hint_cell.set(u32::MAX);
+            }
+        }
+        let Some((handle_u32, via_alias)) = self.resolve_lookup_handle(key) else {
+            self.lookup_miss_no_handle
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            return None;
+        };
+        let handle = handle_u32 as usize;
+        let Some(record) = self.entries.get_mut(handle) else {
+            self.lookup_miss_stale_handle
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            return None;
+        };
+        if !Self::lookup_record_matches_key(record, key, via_alias) {
+            self.lookup_miss_key_mismatch
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            return None;
+        }
+        if expected_install_epoch != PROBE_ANY_INCARNATION
+            && record.entry.install_epoch == expected_install_epoch
+            && handle < 0x7fff_ffff
+            && let Some(hint_cell) = hint
+        {
+            let encoded = ((via_alias as u32) << 31) | (handle as u32);
+            hint_cell.set(encoded);
+        }
+        Some((handle, record))
+    }
+
+    #[inline]
     fn record_by_key_mut_with_handle(
         &mut self,
         key: &SessionKey,
@@ -6087,6 +6144,7 @@ impl SessionTable {
             false,
             None,
             &mut wire_canonical,
+            None,
         )
         .is_live()
     }
@@ -6120,6 +6178,7 @@ impl SessionTable {
             false,
             None,
             &mut wire_canonical,
+            None,
         )
         .is_live()
     }
@@ -6159,6 +6218,7 @@ impl SessionTable {
             true,
             None,
             &mut wire_canonical,
+            None,
         )
         .is_live()
     }
@@ -6299,6 +6359,7 @@ impl SessionTable {
             rollback_possible,
             None,
             wire_canonical,
+            None,
         )
     }
 
@@ -6339,6 +6400,50 @@ impl SessionTable {
             rollback_possible,
             tcp_seq,
             wire_canonical,
+            None,
+        )
+    }
+
+    /// Slab-handle-hinted twin of
+    /// [`Self::probe_hit_deferring_state_update_with_seq_verdict_lazy`]:
+    /// validates the cached `(via_alias << 31) | handle` hint against
+    /// `expected_install_epoch` and exact key/alias match to bypass per-packet
+    /// `SessionKey` hashing, falling back verbatim on any ABA mismatch.
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+    pub fn probe_hit_deferring_state_update_with_seq_verdict_lazy_with_hints<F>(
+        &mut self,
+        key: &SessionKey,
+        expected_install_epoch: u64,
+        now_ns: u64,
+        len: u64,
+        tcp_flags: u8,
+        payload_len: u32,
+        dscp: u8,
+        mut ack_provider: F,
+        rollback_possible: bool,
+        tcp_seq: Option<TcpHitSeq>,
+        wire_canonical: &mut Option<SessionKey>,
+        handle_hints: (&std::cell::Cell<u32>, &std::cell::Cell<u32>),
+    ) -> ProbeHitVerdict
+    where
+        F: FnMut() -> Option<u32>,
+    {
+        let mut ack_cache = None;
+        self.probe_hit_inner(
+            key,
+            expected_install_epoch,
+            now_ns,
+            len,
+            tcp_flags,
+            payload_len,
+            dscp,
+            false,
+            &mut ack_provider,
+            &mut ack_cache,
+            rollback_possible,
+            tcp_seq,
+            wire_canonical,
+            Some(handle_hints),
         )
     }
 
@@ -6616,6 +6721,7 @@ impl SessionTable {
         record_undo: bool,
         tcp_seq: Option<TcpHitSeq>,
         wire_canonical: &mut Option<SessionKey>,
+        handle_hints: Option<(&std::cell::Cell<u32>, &std::cell::Cell<u32>)>,
     ) -> ProbeHitVerdict
     where
         F: FnMut() -> Option<u32>,
@@ -6663,7 +6769,11 @@ impl SessionTable {
         let mut sibling_counter_target: Option<(usize, bool)> = None;
         let packet_is_rst = matches!(key.protocol, PROTO_TCP) && has_rst(tcp_flags);
         let ((probed_is_reverse, probed_nat), ack_validation_candidate) =
-            match self.record_by_key_mut_with_handle(key) {
+            match self.record_by_key_mut_with_handle_and_hint(
+                key,
+                expected_install_epoch,
+                handle_hints.map(|(probed_hint, _)| probed_hint),
+            ) {
             Some((probed_handle, record)) => {
                 // #19173: the cache entry was seeded from ONE incarnation of
                 // this key's record. A same-key replacement (UpsertSynced,
@@ -6861,6 +6971,7 @@ impl SessionTable {
                     record_undo,
                     tcp_seq,
                     wire_canonical,
+                    None,
                 );
             }
         };
@@ -7108,7 +7219,37 @@ impl SessionTable {
         if let Some((record_key, nat)) = reverse_fold {
             let mut stamped: Option<(SessionKey, u8, u64)> = None;
             let fwd_key = reverse_session_key(&record_key, nat);
-            if let Some((fwd_handle, record)) = self.record_by_key_mut_with_handle(&fwd_key) {
+            let fwd_hint_cell = handle_hints.map(|(_, fwd_hint)| fwd_hint);
+            let fwd_hint_valid = fwd_hint_cell.is_some_and(|cell| {
+                let raw = cell.get();
+                if raw == u32::MAX {
+                    return false;
+                }
+                let handle = (raw & 0x7fff_ffff) as usize;
+                let ok = self
+                    .entries
+                    .get(handle)
+                    .is_some_and(|r| r.key == fwd_key && !r.entry.metadata.is_reverse);
+                if !ok {
+                    cell.set(u32::MAX);
+                }
+                ok
+            });
+            let fwd_resolved = if fwd_hint_valid {
+                let handle = (fwd_hint_cell.unwrap().get() & 0x7fff_ffff) as usize;
+                self.entries.get_mut(handle).map(|r| (handle, r))
+            } else {
+                let found = self.record_by_key_mut_with_handle(&fwd_key);
+                if let (Some(cell), Some((fwd_handle, record))) = (fwd_hint_cell, found.as_ref())
+                    && record.key == fwd_key
+                    && !record.entry.metadata.is_reverse
+                    && *fwd_handle < 0x7fff_ffff
+                {
+                    cell.set(*fwd_handle as u32);
+                }
+                found
+            };
+            if let Some((fwd_handle, record)) = fwd_resolved {
                 // #18533: the forward companion's pre-charge state, from the
                 // borrow that charges it (no extra lookup). Skipped when a
                 // completion already captured it (that copy is the pre-probe

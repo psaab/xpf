@@ -163,6 +163,61 @@ pub(in crate::afxdp) fn redirect_local_cos_request_to_owner_binding(
     owner_live.enqueue_tx_owned(req)
 }
 
+/// Batch-local routing decision for `pending_tx_prepared` mirroring the exact
+/// Step 1 (`redirect_prepared_cos_request_to_owner`) -> Step 2
+/// (`redirect_prepared_cos_request_to_owner_binding`) -> Step 3
+/// (`enqueue_prepared_into_cos`) cascade.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::afxdp) struct PreparedRoutingDecision {
+    pub(in crate::afxdp) try_step1: bool,
+    pub(in crate::afxdp) try_step2: bool,
+}
+
+impl PreparedRoutingDecision {
+    #[inline]
+    pub(in crate::afxdp) fn is_local_only(self) -> bool {
+        !self.try_step1 && !self.try_step2
+    }
+}
+
+/// Resolve the prepared-TX routing decision once per `(egress_ifindex, cos_queue_id)`
+/// run in `ingest_cos_pending_tx_with_provenance`.
+#[inline]
+pub(in crate::afxdp) fn resolve_prepared_routing_decision(
+    binding_ifindex: i32,
+    iface_fast_opt: Option<&WorkerCoSInterfaceFastPath>,
+    cos_queue_id: Option<u8>,
+    current_worker_id: u32,
+    current_live: &Arc<BindingLiveState>,
+) -> PreparedRoutingDecision {
+    let Some(iface_fast) = iface_fast_opt else {
+        return PreparedRoutingDecision {
+            try_step1: false,
+            try_step2: false,
+        };
+    };
+    let Some(queue_fast) = iface_fast.queue_fast_path(cos_queue_id) else {
+        return PreparedRoutingDecision {
+            try_step1: false,
+            try_step2: false,
+        };
+    };
+    let try_step1 = !(queue_fast.shared_exact && iface_fast.tx_owner_live.is_some())
+        && queue_fast.owner_worker_id != current_worker_id;
+    let try_step2 = !prepared_cos_request_stays_on_current_tx_binding(
+        binding_ifindex,
+        iface_fast,
+        queue_fast,
+    ) && iface_fast
+        .tx_owner_live
+        .as_ref()
+        .is_some_and(|owner_live| !Arc::ptr_eq(owner_live, current_live));
+    PreparedRoutingDecision {
+        try_step1,
+        try_step2,
+    }
+}
+
 #[inline]
 pub(in crate::afxdp) fn prepared_cos_request_stays_on_current_tx_binding(
     binding_ifindex: i32,

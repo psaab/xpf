@@ -2283,71 +2283,93 @@ pub(in crate::afxdp) fn frame_is_non_first_fragment(frame: &[u8], meta: Userspac
     }
 }
 
+/// Single-pass L3 geometry derived once during `parse_session_flow_and_l3_info_from_bytes`
+/// and threaded into `tcp_payload_len_with_l3_info` and `apply_rewrite_descriptor_with_l3_info`
+/// so established hits never re-parse L3 offset, `declared_l3_end`, or non-first-fragment status.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::afxdp) struct ParsedPacketL3Info {
+    pub(in crate::afxdp) l3_offset: u16,
+    pub(in crate::afxdp) declared_l3_end: u16,
+    pub(in crate::afxdp) stamp_trusted: bool,
+    pub(in crate::afxdp) is_non_first_frag: bool,
+    pub(in crate::afxdp) valid: bool,
+}
+
 pub(in crate::afxdp) fn parse_session_flow_from_bytes(
     frame: &[u8],
     meta: UserspaceDpMeta,
 ) -> Option<SessionFlow> {
-    // #2344: a non-first IP fragment carries no L4 header. Refuse to build
-    // any ported SessionFlow for it — this is the single chokepoint that
-    // also defeats the meta fast path below (the XDP shim does NOT gate
-    // non-first fragments, so `meta.flow_*_port` may hold payload bytes
-    // read at the post-IP-header offset). Returning `None` makes the
-    // fragment flowless: it follows the route-based, session-less forward
-    // path instead of polluting policy / flow-cache / session indexes.
-    // Composes with #1852 (NAT leaves gated on the same predicate) and
-    // #2293-era screen fragment classification.
-    if frame_is_non_first_fragment(frame, meta) {
-        return None;
-    }
-    // #10729 X2-F6: a v6 chain sighting AH classifies as AH, not as its
-    // inner protocol — symmetric with v4, where the protocol byte is
-    // terminal and AH never mints a ported flow. The shim walks THROUGH
-    // AH and stamps the inner TCP tuple, so without this the packet
-    // installs/hits a cleartext-aliased TCP session, matches port-bearing
-    // policy, and takes L4 NAT/MSS treatment — all of which v4+AH fails
-    // closed. Returning `None` makes it flowless (route-based, session-less,
-    // proto-51 policy identity downstream). The sighting walks from the
-    // VERIFIED L3 (not the stamp) so meta-led and frame-led arbitration
-    // agree even on distrusted stamps; terminal-first chains skip the walk.
-    if ipv6_ah_sighted(
-        frame,
-        meta.addr_family,
-        verified_l3_or_stamp(frame, meta.l3_offset, meta.addr_family),
-    ) {
-        IPV6_AH_FLOWLESS_TOTAL.fetch_add(1, Ordering::Relaxed);
-        return None;
+    parse_session_flow_and_l3_info_from_bytes(frame, meta).0
+}
+
+pub(in crate::afxdp) fn parse_session_flow_and_l3_info_from_bytes(
+    frame: &[u8],
+    meta: UserspaceDpMeta,
+) -> (Option<SessionFlow>, ParsedPacketL3Info) {
+    // Single-pass L3 verification: derive (l3, stamp_trusted, is_non_first_frag,
+    // declared_l3_end) ONCE instead of repeating `nibble_checked_l3` /
+    // `declared_l3_end` across fragment gate, AH gate, meta port bound,
+    // `tcp_payload_len`, and `apply_rewrite_descriptor`.
+    let checked = nibble_checked_l3(frame, meta.l3_offset, meta.addr_family);
+    let mut l3_info = ParsedPacketL3Info::default();
+    if let Some(checked) = checked {
+        let l3 = checked.l3;
+        let non_first = frame
+            .get(l3..)
+            .is_some_and(|slice| is_non_first_fragment(slice, meta.addr_family));
+        if non_first {
+            l3_info.is_non_first_frag = true;
+            return (None, l3_info);
+        }
+        if ipv6_ah_sighted(frame, meta.addr_family, l3) {
+            IPV6_AH_FLOWLESS_TOTAL.fetch_add(1, Ordering::Relaxed);
+            return (None, l3_info);
+        }
+        if let Some(end) = declared_l3_end(frame, l3, meta.addr_family)
+            && let (Ok(l3_u16), Ok(end_u16)) = (u16::try_from(l3), u16::try_from(end))
+        {
+            l3_info = ParsedPacketL3Info {
+                l3_offset: l3_u16,
+                declared_l3_end: end_u16,
+                stamp_trusted: checked.stamp_trusted,
+                is_non_first_frag: false,
+                valid: true,
+            };
+        }
+    } else {
+        if frame_is_non_first_fragment(frame, meta) {
+            l3_info.is_non_first_frag = true;
+            return (None, l3_info);
+        }
+        if ipv6_ah_sighted(
+            frame,
+            meta.addr_family,
+            verified_l3_or_stamp(frame, meta.l3_offset, meta.addr_family),
+        ) {
+            IPV6_AH_FLOWLESS_TOTAL.fetch_add(1, Ordering::Relaxed);
+            return (None, l3_info);
+        }
     }
     let meta_flow = parse_session_flow_from_meta(meta);
-    // #3290: the metadata fallback below copies `meta.flow_src_port` verbatim
-    // into the SessionKey, but the XDP shim stamps bytes [l4+4..l4+6] as
-    // `flow_src_port` for EVERY ICMP/ICMPv6 type with NO query-type gate. An
-    // ICMP error/control packet (Dest-Unreachable, Packet-Too-Big,
-    // Time-Exceeded, Parameter-Problem, Redirect, ND/MLD, ...) would otherwise
-    // install a stateful session keyed on a non-port control word, bypassing
-    // the #3067 invariant the frame parser (`parse_flow_ports`) enforces.
-    // Discard the metadata flow for a non-query ICMP type so the packet stays
-    // flowless: `frame_flow` is already `None` for it (the frame parser gates),
-    // and the offset fallback re-runs the same `parse_flow_ports` gate, so the
-    // packet follows the session-less, route-based forward path. Only
-    // identifier-bearing query types keep their metadata tuple (where it equals
-    // the frame-derived identifier anyway).
     let meta_flow = match meta.protocol {
         PROTO_ICMP | PROTO_ICMPV6 if !meta_icmp_identifier_bearing(frame, meta) => None,
         _ => meta_flow,
     };
+    let ports_in_declared_end = if l3_info.valid {
+        (meta.l4_offset as usize)
+            .checked_add(4)
+            .is_some_and(|end| end <= l3_info.declared_l3_end as usize)
+    } else {
+        meta_l4_ports_in_declared_end(frame, meta)
+    };
     // Fast path: for TCP/UDP with complete metadata tuple, use meta directly
-    // without parsing the frame. This avoids extra L3/L4 parsing for the
-    // common established-flow case.
-    // #9894: a complete tuple is NOT sufficient — the shim reads L4 against
-    // the frame end INCLUDING slack, so the 4 port bytes must ALSO lie inside
-    // the IP-declared datagram (#2361). On failure fall through to the frame
-    // parse (authoritative, declared-bounded), not to None.
+    // without parsing the frame.
     if matches!(meta.protocol, PROTO_TCP | PROTO_UDP)
         && let Some(meta_flow) = meta_flow.as_ref()
         && metadata_tuple_complete(meta, meta_flow)
-        && meta_l4_ports_in_declared_end(frame, meta)
+        && ports_in_declared_end
     {
-        return Some(meta_flow.clone());
+        return (Some(meta_flow.clone()), l3_info);
     }
 
     let frame_flow = if matches!(meta.addr_family as i32, libc::AF_INET) {
@@ -2356,56 +2378,42 @@ pub(in crate::afxdp) fn parse_session_flow_from_bytes(
         parse_session_flow_from_frame(frame, meta)
     };
 
-    // #9894: same declared-end gate as the fast path (defense-in-depth here:
-    // TCP/UDP with a complete tuple already returned above, so this arm is
-    // reachable only for ICMP, whose meta tuple passed the #3290 gate above).
-    // Agreement stays IPs-ONLY (#3290 arbitration retained): the session key
-    // must equal the key the shim probes (`live_userspace_session_action`
-    // keys USERSPACE_SESSIONS on the STAMPED tuple) and the identifier the
-    // forward path restores (`restore_l4_tuple_from_meta` writes
-    // `meta.flow_src_port`). Preferring the frame identifier on disagreement
-    // would key the session on an ident the shim never probes while emitting
-    // another — a session/wire split. TCP/UDP never reach this arm with a
-    // complete tuple (the fast path returns first), so the length fix for
-    // them lives entirely in the fast-path gate above.
     if let Some(meta_flow) = meta_flow
         && metadata_tuple_complete(meta, &meta_flow)
-        && meta_l4_ports_in_declared_end(frame, meta)
+        && ports_in_declared_end
     {
         if let Some(ref frame_flow) = frame_flow {
             if frame_flow.src_ip == meta_flow.src_ip && frame_flow.dst_ip == meta_flow.dst_ip {
-                return Some(meta_flow);
+                return (Some(meta_flow), l3_info);
             }
-            return Some(frame_flow.clone());
+            return (Some(frame_flow.clone()), l3_info);
         }
-        return Some(meta_flow);
+        return (Some(meta_flow), l3_info);
     }
 
     if let Some(flow) = frame_flow {
-        return Some(flow);
+        return (Some(flow), l3_info);
     }
 
-    // #9900 F-095 (SPARK-m4+): last-resort meta-offset fallback — verify the
-    // stamp before fabricating a session key from it. A distrusted stamp
-    // derives L3 from the wire and L4 along with it (GPT-5 coherence: a
-    // corrected L3 with a stale L4 mis-keys the flow); if neither resolves,
-    // decline rather than keying a session on garbage bytes.
-    let checked = nibble_checked_l3(frame, meta.l3_offset, meta.addr_family)?;
+    let Some(checked) = checked else {
+        return (None, l3_info);
+    };
     let l3 = checked.l3;
     let l4 = if checked.stamp_trusted {
         meta.l4_offset as usize
     } else {
-        frame_l4_offset(frame, meta.addr_family)?
+        match frame_l4_offset(frame, meta.addr_family) {
+            Some(off) => off,
+            None => return (None, l3_info),
+        }
     };
-    match meta.addr_family as i32 {
+    let flow = match meta.addr_family as i32 {
         libc::AF_INET => {
             if frame.len() < l3 + 20 || frame.len() < l4 {
-                return None;
+                return (None, l3_info);
             }
-            // #2344: same non-first-fragment gate as the frame parsers —
-            // this meta-offset fallback must not fabricate ports either.
             if ipv4_is_non_first_fragment(&frame[l3..]) {
-                return None;
+                return (None, l3_info);
             }
             let src_ip = IpAddr::V4(Ipv4Addr::new(
                 frame[l3 + 12],
@@ -2420,8 +2428,13 @@ pub(in crate::afxdp) fn parse_session_flow_from_bytes(
                 frame[l3 + 19],
             ));
             // #2361: bound by the IP-declared packet end, not just the slice.
-            let declared_end = ipv4_declared_l3_end(frame, l3)?;
-            let (src_port, dst_port) = parse_flow_ports(frame, l4, meta.protocol, declared_end)?;
+            let Some(declared_end) = ipv4_declared_l3_end(frame, l3) else {
+                return (None, l3_info);
+            };
+            let Some((src_port, dst_port)) = parse_flow_ports(frame, l4, meta.protocol, declared_end)
+            else {
+                return (None, l3_info);
+            };
             Some(SessionFlow {
                 src_ip,
                 dst_ip,
@@ -2432,28 +2445,35 @@ pub(in crate::afxdp) fn parse_session_flow_from_bytes(
                     dst_ip,
                     src_port,
                     dst_port,
-                                    discriminator: Default::default(),
-                                    routing_domain: 0,
+                    discriminator: Default::default(),
+                    routing_domain: 0,
                 },
             })
         }
         libc::AF_INET6 => {
             if frame.len() < l3 + 40 || frame.len() < l4 {
-                return None;
+                return (None, l3_info);
             }
             // #2344: same non-first-fragment gate as the frame parsers.
             if ipv6_is_non_first_fragment(&frame[l3..]) {
-                return None;
+                return (None, l3_info);
             }
-            let src_ip = IpAddr::V6(Ipv6Addr::from(
-                <[u8; 16]>::try_from(&frame[l3 + 8..l3 + 24]).ok()?,
-            ));
-            let dst_ip = IpAddr::V6(Ipv6Addr::from(
-                <[u8; 16]>::try_from(&frame[l3 + 24..l3 + 40]).ok()?,
-            ));
+            let Ok(src_octets) = <[u8; 16]>::try_from(&frame[l3 + 8..l3 + 24]) else {
+                return (None, l3_info);
+            };
+            let Ok(dst_octets) = <[u8; 16]>::try_from(&frame[l3 + 24..l3 + 40]) else {
+                return (None, l3_info);
+            };
+            let src_ip = IpAddr::V6(Ipv6Addr::from(src_octets));
+            let dst_ip = IpAddr::V6(Ipv6Addr::from(dst_octets));
             // #2361: bound by the IP-declared packet end, not just the slice.
-            let declared_end = ipv6_declared_l3_end(frame, l3)?;
-            let (src_port, dst_port) = parse_flow_ports(frame, l4, meta.protocol, declared_end)?;
+            let Some(declared_end) = ipv6_declared_l3_end(frame, l3) else {
+                return (None, l3_info);
+            };
+            let Some((src_port, dst_port)) = parse_flow_ports(frame, l4, meta.protocol, declared_end)
+            else {
+                return (None, l3_info);
+            };
             Some(SessionFlow {
                 src_ip,
                 dst_ip,
@@ -2464,13 +2484,14 @@ pub(in crate::afxdp) fn parse_session_flow_from_bytes(
                     dst_ip,
                     src_port,
                     dst_port,
-                                    discriminator: Default::default(),
-                                    routing_domain: 0,
+                    discriminator: Default::default(),
+                    routing_domain: 0,
                 },
             })
         }
         _ => None,
-    }
+    };
+    (flow, l3_info)
 }
 
 #[cfg(test)]

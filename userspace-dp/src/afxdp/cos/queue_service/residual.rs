@@ -381,10 +381,22 @@ pub(in crate::afxdp) fn v61_accrue_turn_credit(
     }
     #[cfg(test)]
     V61_ACCRUALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let den = reserved_eff as u128;
+    let div_rem_v61 = |num: u128| -> (i64, u64) {
+        if reserved_eff == V61_PHI_MAX_DEN - 1 && num <= u64::MAX as u128 {
+            let n = num as u64;
+            const MAX_DEN_M1: u64 = V61_PHI_MAX_DEN - 1;
+            ((n / MAX_DEN_M1).min(i64::MAX as u64) as i64, n % MAX_DEN_M1)
+        } else if num <= u64::MAX as u128 {
+            let n = num as u64;
+            ((n / reserved_eff).min(i64::MAX as u64) as i64, n % reserved_eff)
+        } else {
+            let den = reserved_eff as u128;
+            ((num / den).min(i64::MAX as u128) as i64, (num % den) as u64)
+        }
+    };
     let num = ((sent_bytes as u128 * residual as u128) << V61_CREDIT_SHIFT) + root.v6_credit_rem as u128;
-    let add = (num / den).min(i64::MAX as u128) as i64;
-    root.v6_credit_rem = (num % den) as u64;
+    let (add, rem) = div_rem_v61(num);
+    root.v6_credit_rem = rem;
     let frame = crate::afxdp::tx_frame_capacity() as i64;
     // The cap bounds the WHOLE represented balance: at the cap the sub-unit
     // remainder is dropped too, so a full bank is exactly the cap and the
@@ -400,8 +412,8 @@ pub(in crate::afxdp) fn v61_accrue_turn_credit(
         root.v61_byte_credit = byte_credit;
     }
     let opp_num = ((sent_packets as u128 * residual as u128) << V61_CREDIT_SHIFT) + root.v61_opp_rem as u128;
-    let opp_add = (opp_num / den).min(i64::MAX as u128) as i64;
-    root.v61_opp_rem = (opp_num % den) as u64;
+    let (opp_add, opp_rem) = div_rem_v61(opp_num);
+    root.v61_opp_rem = opp_rem;
     let opp_cap = V61_OPP_CAP_PACKETS << V61_CREDIT_SHIFT;
     let opp_credit = root.v61_opp_credit.saturating_add(opp_add);
     if opp_credit >= opp_cap {

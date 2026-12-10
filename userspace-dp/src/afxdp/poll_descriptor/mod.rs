@@ -77,6 +77,9 @@ mod no_syn_check_in_tunnel_19462_tests;
 #[cfg(test)]
 #[path = "persistent_inbound_hold_16619_tests.rs"]
 mod persistent_inbound_hold_16619_tests;
+mod batch_memo;
+pub(in crate::afxdp) use batch_memo::BatchHaTable;
+use batch_memo::BatchIngressMemo;
 mod pmech_replay;
 #[cfg(test)]
 #[path = "poll_descriptor_structure_13081_tests.rs"]
@@ -138,12 +141,12 @@ use session_hit_authority::{
 
 use super::poll_stages::{
     FabricIngressOutcome, IpsecPassthroughOutcome, ScreenCheckOutcome, StageOutcome,
-    SynCookieAckOutcome, stage_classify_fabric_ingress,
-    ike_host_inbound_gate_context_with_ambiguous,
+    SynCookieAckOutcome, ike_host_inbound_gate_context_with_ambiguous,
     reinject_ipsec_passthrough, screen_zone_roles_with_logical,
-    stage_ipsec_passthrough_check_with_scope, stage_link_layer_classify, stage_native_gre_decap,
-    stage_parse_flow_and_learn, stage_screen_check_with_roles,
-    stage_screen_syn_cookie_ack_on_session_miss_with_ambiguous, stage_wg_decap,
+    stage_classify_fabric_ingress_with_overlay, stage_ipsec_passthrough_check_with_scope,
+    stage_link_layer_classify, stage_native_gre_decap, stage_parse_flow_and_learn_with_l3_info,
+    stage_screen_check_with_roles, stage_screen_syn_cookie_ack_on_session_miss_with_ambiguous,
+    stage_wg_decap,
 };
 use super::*;
 use crate::policy::evaluate_policy_result_with_icmp_at;
@@ -592,13 +595,30 @@ fn stage11_declared_frame(packet_frame: &[u8], meta: UserspaceDpMeta) -> &[u8] {
 /// direction (no payload progress, no closing-state refresh).
 #[inline]
 pub(super) fn tcp_payload_len(packet_frame: &[u8], meta: UserspaceDpMeta) -> u32 {
+    tcp_payload_len_with_l3_info(
+        packet_frame,
+        meta,
+        crate::afxdp::frame::ParsedPacketL3Info::default(),
+    )
+}
+
+#[inline]
+pub(super) fn tcp_payload_len_with_l3_info(
+    packet_frame: &[u8],
+    meta: UserspaceDpMeta,
+    l3_info: crate::afxdp::frame::ParsedPacketL3Info,
+) -> u32 {
     if meta.protocol != crate::ip_proto::PROTO_TCP {
         return 0;
     }
-    let Some(declared_end) =
-        declared_l3_end(packet_frame, meta.l3_offset as usize, meta.addr_family)
-    else {
-        return 0;
+    let declared_end = if l3_info.valid && l3_info.stamp_trusted {
+        l3_info.declared_l3_end as usize
+    } else {
+        let Some(end) = declared_l3_end(packet_frame, meta.l3_offset as usize, meta.addr_family)
+        else {
+            return 0;
+        };
+        end
     };
     // #14937: an unstamped payload_offset (0) falls back to the
     // frame-derived TCP header end instead of reporting "unknown".
@@ -1178,6 +1198,11 @@ pub(super) fn poll_binding_process_descriptor_in_view(
     // #18560: a held pass's flow-cache lookups compare only. Cleared below
     // before the pass returns, so no ordinary pass ever runs with it set.
     binding.flow.flow_cache.held_compare_only = pass.held_pass;
+    // Phase 5: batch-local stack memos (O(1) HA activeness/lease lookup,
+    // 1-entry ingress metadata memo, and non-TLS policy hit coalescer).
+    let batch_ha = BatchHaTable::from_map(worker_ctx.ha_state);
+    let mut ingress_memo = BatchIngressMemo::default();
+    let mut policy_hit_coalescer = crate::policy::PolicyHitCoalescer::default();
     loop {
         let mut deferred_syn_cookie_challenge: Option<crate::screen::SynCookieChallenge> = None;
         // #15243 (A60-01): a held packet that carries an owned inner frame
@@ -1351,38 +1376,35 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // here before that scope can consume the parent's fallback.
                 // #10597: injected WG records arrive post-decap with logical
                 // ingress; the native link-layer guards below are bypassed.
-                if !is_injected
-                    && crate::afxdp::forwarding::unknown_ingress_vlan(
+                let native_ingress_memo = if !is_injected {
+                    Some(ingress_memo.resolve(
                         worker_ctx.forwarding,
                         meta.ingress_ifindex as i32,
                         meta.ingress_vlan_id,
-                    )
+                    ))
+                } else {
+                    None
+                };
+                if let Some(memo) = native_ingress_memo
+                    && memo.unknown_vlan
                 {
                     telemetry.counters.touched = true;
                     telemetry.counters.unknown_vlan_dropped += 1;
                     binding.scratch.scratch_recycle.push(desc.addr);
                     continue;
                 }
-                // #10314: perform destination acceptance before ARP/NDP
-                // classification as well as before decap, source-neighbor
-                // learning, and all L3 resolution.
-                // Phase 4: resolve logical ingress ifindex ONCE per descriptor
-                // and refresh only if tunnel decap mutates `meta`.
-                let mut logical_ingress_ifindex = resolve_ingress_logical_ifindex(
-                    worker_ctx.forwarding,
-                    meta.ingress_ifindex as i32,
-                    meta.ingress_vlan_id,
-                )
-                .unwrap_or(meta.ingress_ifindex as i32);
-                let fabric_link_ingress = !is_injected
-                    && ingress_is_fabric(worker_ctx.forwarding, meta.ingress_ifindex as i32);
-                if !is_injected
-                    && !ingress_destination_mac_accepted_with_logical(
+                let mut logical_ingress_ifindex = match native_ingress_memo {
+                    Some(memo) => memo.logical_ifindex,
+                    None => resolve_ingress_logical_ifindex(
                         worker_ctx.forwarding,
                         meta.ingress_ifindex as i32,
-                        logical_ingress_ifindex,
-                        raw_frame,
+                        meta.ingress_vlan_id,
                     )
+                    .unwrap_or(meta.ingress_ifindex as i32),
+                };
+                let fabric_link_ingress = native_ingress_memo.is_some_and(|m| m.fabric_link_ingress);
+                if let Some(memo) = native_ingress_memo
+                    && !memo.dst_mac_accepted(raw_frame)
                 {
                     telemetry.counters.touched = true;
                     telemetry.counters.dst_mac_dropped += 1;
@@ -1610,6 +1632,11 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // decapsulation, but before stage 7+8 can learn a source
                 // neighbor. Invalid claims are terminal; an absent stamp on
                 // an RI node is also gated before that pre-policy side effect.
+                let known_is_fabric_overlay = if owned_packet_frame.is_none() {
+                    native_ingress_memo.map(|m| m.is_fabric_overlay)
+                } else {
+                    None
+                };
                 let FabricIngressOutcome {
                     ingress_zone_override,
                     ingress_nat_scope_ifindex,
@@ -1617,7 +1644,13 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     invalid_zone_stamp,
                     ambiguous_zone,
                     ambiguous_scope_ifindex,
-                } = stage_classify_fabric_ingress(packet_frame, &mut meta, now_secs, worker_ctx);
+                } = stage_classify_fabric_ingress_with_overlay(
+                    packet_frame,
+                    &mut meta,
+                    now_secs,
+                    worker_ctx,
+                    known_is_fabric_overlay,
+                );
                 // #12865: the admission-resolved destination zone, captured
                 // at each gated zone-pair computation before any fabric
                 // redirect replaces the resolution. Zone counters credit
@@ -1662,7 +1695,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // GRE guard at the original line 113 (neighbor learning uses
                 // the live UMEM Ethernet frame, so the source MAC is the
                 // outer host's and not the GRE tunnel egress).
-                let mut flow = stage_parse_flow_and_learn(
+                let (mut flow, parsed_l3_info) = stage_parse_flow_and_learn_with_l3_info(
                     area.area(),
                     desc,
                     packet_frame,
@@ -1793,16 +1826,23 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // unpromoted (every such site gates through the
                 // owner-RG promotion below).
                 if let Some(flow) = flow.as_mut() {
-                    flow.forward_key.routing_domain =
+                    let fabric_zone = if packet_fabric_ingress {
+                        ingress_zone_override.or(ambiguous_zone)
+                    } else {
+                        None
+                    };
+                    flow.forward_key.routing_domain = if fabric_zone.is_none()
+                        && owned_packet_frame.is_none()
+                        && let Some(memo) = native_ingress_memo
+                    {
+                        memo.base_routing_domain
+                    } else {
                         crate::afxdp::forwarding::ingress_routing_domain_with_logical(
                             worker_ctx.forwarding,
                             logical_ingress_ifindex,
-                            if packet_fabric_ingress {
-                                ingress_zone_override.or(ambiguous_zone)
-                            } else {
-                                None
-                            },
-                        );
+                            fabric_zone,
+                        )
+                    };
                 }
                 let mut unique_unstamped_fabric_nat_match = None;
                 if absent_fabric_ingress_suspect {
@@ -2778,6 +2818,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         FlowCacheHitHints {
                             logical_ingress_ifindex: Some(logical_ingress_ifindex),
                             stamped_routing_domain: Some(flow.forward_key.routing_domain),
+                            batch_ha: Some(&batch_ha),
+                            policy_hit_coalescer: Some(&mut policy_hit_coalescer),
+                            parsed_l3_info,
                         },
                     ) {
                         FlowCacheOutcome::Consumed => {
@@ -4734,7 +4777,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     resolved.metadata.policy_counter_idx,
                                 )
                             {
-                            crate::policy::record_policy_hit_counter(counter, meta.pkt_len as u64);
+                            policy_hit_coalescer.record(counter, meta.pkt_len as u64);
                             }
                         // TTL/hop-limit check on session-hit path: generate
                         // ICMP Time Exceeded for packets that would expire
@@ -14784,6 +14827,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
     if pass.held_pass {
         crate::afxdp::worker::flush_pending_zone_and_flood_counters(worker_ctx.forwarding);
     }
+    policy_hit_coalescer.flush();
 }
 #[expect(
     clippy::too_many_arguments,

@@ -563,6 +563,41 @@ pub(in crate::afxdp) fn cached_flow_decision_invalid_reason_for_cached_flow_with
     cached_flow_decision_invalid_reason_inner(
         forwarding,
         ha_state,
+        None,
+        dynamic_neighbors,
+        now_secs,
+        cached_owner_rg_id,
+        fabric_ingress || fabric_link_ingress,
+        flow_key,
+        target_ip,
+        install_table,
+        resolution,
+        memoized_egress_owner_rg,
+        destination_owner_rg,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+pub(in crate::afxdp) fn cached_flow_decision_invalid_reason_for_cached_flow_with_egress_rg_and_ha(
+    forwarding: &ForwardingState,
+    ha_state: &BTreeMap<i32, HAGroupRuntime>,
+    batch_ha: Option<&crate::afxdp::poll_descriptor::BatchHaTable<'_>>,
+    dynamic_neighbors: &Arc<ShardedNeighborMap>,
+    now_secs: u64,
+    cached_owner_rg_id: i32,
+    fabric_ingress: bool,
+    fabric_link_ingress: bool,
+    flow_key: Option<&crate::session::SessionKey>,
+    target_ip: IpAddr,
+    install_table: Option<&str>,
+    resolution: ForwardingResolution,
+    memoized_egress_owner_rg: Option<i32>,
+    destination_owner_rg: impl FnOnce() -> i32,
+) -> Option<CachedDecisionInvalid> {
+    cached_flow_decision_invalid_reason_inner(
+        forwarding,
+        ha_state,
+        batch_ha,
         dynamic_neighbors,
         now_secs,
         cached_owner_rg_id,
@@ -591,6 +626,7 @@ pub(in crate::afxdp) fn cached_flow_decision_invalid_reason(
     cached_flow_decision_invalid_reason_inner(
         forwarding,
         ha_state,
+        None,
         dynamic_neighbors,
         now_secs,
         cached_owner_rg_id,
@@ -614,6 +650,7 @@ pub(in crate::afxdp) fn cached_flow_decision_invalid_reason(
 fn cached_flow_decision_invalid_reason_inner(
     forwarding: &ForwardingState,
     ha_state: &BTreeMap<i32, HAGroupRuntime>,
+    batch_ha: Option<&crate::afxdp::poll_descriptor::BatchHaTable<'_>>,
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
     now_secs: u64,
     cached_owner_rg_id: i32,
@@ -625,20 +662,16 @@ fn cached_flow_decision_invalid_reason_inner(
     memoized_egress_owner_rg: Option<i32>,
     destination_owner_rg: impl FnOnce() -> i32,
 ) -> Option<CachedDecisionInvalid> {
-    // Phase 4: for clustered non-tunnel ForwardCandidate hits (the 99.9%
-    // established-flow fast path), reuse the caller's publish_epoch-memoized
-    // `egress_owner_rg` and deduplicate live `ha_state.get` lookups across the
-    // egress / seed-owner / destination-owner / enforce arms (1 BTreeMap probe
-    // instead of 4 when they name the same RG; live HA activeness is NEVER
-    // cached across packets).
+    // Phase 4 + Phase 5: for clustered non-tunnel ForwardCandidate hits, use
+    // the caller's publish_epoch-memoized `egress_owner_rg` and O(1) flat
+    // `BatchHaTable` lookup (falling back to deduplicated `ha_state.get`).
     if resolution.disposition == ForwardingDisposition::ForwardCandidate
         && resolution.tunnel_endpoint_id == 0
     {
         let egress_rg = memoized_egress_owner_rg
             .unwrap_or_else(|| owner_rg_for_resolution(forwarding, resolution));
-        if ha_state.is_empty() {
-            // Standalone node: departure arms never fire; enforce only rejects
-            // positive egress_rg absent from ha_state (matching enforce_ha_resolution_snapshot).
+        let ha_empty = batch_ha.map_or_else(|| ha_state.is_empty(), |t| t.is_empty());
+        if ha_empty {
             if egress_rg > 0 {
                 return Some(CachedDecisionInvalid::EnforceChanged);
             }
@@ -647,6 +680,9 @@ fn cached_flow_decision_invalid_reason_inner(
         let mut checked_rg: i32 = 0;
         let mut checked_active = false;
         let mut rg_is_active = |rg: i32| -> bool {
+            if let Some(table) = batch_ha {
+                return table.is_forwarding_active(rg, now_secs);
+            }
             if rg == checked_rg && checked_rg > 0 {
                 return checked_active;
             }
