@@ -19,7 +19,7 @@ use super::*;
 /// builder budget this head. Unshaped or non-flow-fair queues get
 /// `u64::MAX` as the target, so their head is unchanged.
 #[inline]
-fn nonexact_builder_head(queue: &CoSQueueRuntime) -> Option<&CoSPendingTxItem> {
+pub(super) fn nonexact_builder_head(queue: &CoSQueueRuntime) -> Option<&CoSPendingTxItem> {
     cos_queue_peek_min_bucket(queue, compute_drain_target_bps(queue)).map(|(_, head)| head)
 }
 
@@ -405,117 +405,6 @@ pub(in crate::afxdp) fn select_nonexact_cos_guarantee_batch(
     )
 }
 
-#[inline]
-pub(in crate::afxdp) fn select_nonexact_cos_guarantee_batch_into(
-    root: &mut CoSInterfaceRuntime,
-    queue_fast_path: &[WorkerCoSQueueFastPath],
-    now_ns: u64,
-    root_limit: RootGrantLimit,
-    local_scratch: &mut VecDeque<TxRequest>,
-    prepared_scratch: &mut VecDeque<PreparedTxRequest>,
-) -> Option<CoSBatch> {
-    let queue_count = root.queues.len();
-    if queue_count == 0 {
-        return None;
-    }
-    let per_batch = cos_root_credit_per_batch(root);
-    let start = root.nonexact_guarantee_rr % queue_count;
-    for offset in 0..queue_count {
-        let queue_idx = (start + offset) % queue_count;
-        let queue = &mut root.queues[queue_idx];
-        if cos_queue_is_empty(queue)
-            || !queue.hot.runnable
-            || !queue.config.guarantee_enabled
-            || queue.config.exact
-        {
-            continue;
-        }
-        // #4265 (R-2): meter the guarantee refill through the shared queue
-        // lease when the coordinator attached one (a sharded non-exact
-        // guaranteed queue, rate >= COS_SHARED_EXACT_MIN_RATE_BYTES). All
-        // workers draw from the one legacy lease -> aggregate admission ==
-        // configured rate. When no lease is attached (single-owner low-rate
-        // non-exact queue), `maybe_top_up_cos_queue_lease` falls through to
-        // the same per-worker `refill_cos_tokens` used before this change,
-        // so single-owner behaviour is unchanged. The legacy lease returns
-        // default (no-v8) telemetry, so nothing is dropped by ignoring it.
-        let _ = maybe_top_up_cos_queue_lease(
-            queue,
-            queue_fast_path
-                .get(queue_idx)
-                .and_then(|queue_fast| queue_fast.shared_queue_lease.as_ref()),
-            now_ns,
-        );
-        let Some(head) = nonexact_builder_head(queue) else {
-            continue;
-        };
-        let head_len = cos_item_len(head);
-        let wake_root_tokens = if per_batch {
-            // #18748 (Rule 2 and the pool floor): root for this visit only
-            // once the guarantee's own tokens cover its head, leaving the
-            // pool floor (`root_limit`).
-            if queue.hot.tokens < head_len {
-                continue;
-            }
-            let visit = queue
-                .hot
-                .tokens
-                .min(cos_guarantee_visit_cap_bytes())
-                .max(head_len);
-            acquire_root_for_batch(
-                &mut root.tokens,
-                root.shared_root_lease.as_deref(),
-                visit,
-                head_len,
-                root_limit,
-                now_ns,
-            )
-        } else {
-            root.tokens
-        };
-        if root.tokens < head_len {
-            if let Some(wake_tick) = estimate_cos_queue_wakeup_tick(
-                wake_root_tokens,
-                root.shaping_rate_bytes,
-                queue.hot.tokens,
-                queue.transmit_rate_bytes(),
-                head_len,
-                now_ns,
-                false,
-            ) {
-                count_park_reason(root, queue_idx, ParkReason::RootTokenStarvation);
-                park_cos_queue(root, queue_idx, wake_tick);
-            }
-            continue;
-        }
-        if queue.hot.tokens < head_len {
-            continue;
-        }
-        root.nonexact_guarantee_rr = (start + offset + 1) % queue_count;
-        // #1630 (P2): per-visit FRAME-count cap. The non-exact guarantee
-        // bucket already accumulates to `buffer_bytes` (refill_cos_tokens),
-        // so it needs only this P2 half — the quantum clamp was its sole
-        // sub-frame-discard cause.
-        let guarantee_budget = queue
-            .hot
-            .tokens
-            .min(cos_guarantee_visit_cap_bytes())
-            .max(head_len);
-        if let Some(batch) = build_cos_batch_from_queue(
-            queue,
-            queue_idx,
-            root.tokens,
-            guarantee_budget,
-            CoSServicePhase::Guarantee,
-            local_scratch,
-            prepared_scratch,
-        ) {
-            return Some(batch);
-        }
-    }
-    None
-}
-
 // #4973: unit-test-facing surplus selector. The production drain calls
 // `select_cos_surplus_batch_filtered` directly with the per-worker reusable
 // batch deques; this wrapper allocates throwaway deques so tests keep the
@@ -577,6 +466,10 @@ pub(super) fn select_cos_surplus_batch_filtered(
     prepared_scratch: &mut VecDeque<PreparedTxRequest>,
 ) -> Option<CoSBatch> {
     let per_batch = cos_root_credit_per_batch(root);
+    let scale_nonexact_quantum = root.exact_queues_by_rate_ascending.is_empty()
+        && !pass.colocated()
+        && root_limit.pool_floor == 0;
+    let nonexact_retry_pending = root.next_root_retry_ns > now_ns;
     for priority in 0..COS_PRIORITY_LEVELS {
         let indices_len = root.queue_indices_by_priority[priority].len();
         if indices_len == 0 {
@@ -596,7 +489,8 @@ pub(super) fn select_cos_surplus_batch_filtered(
                     continue;
                 }
                 if !queue.config.exact
-                    && matches!(nonexact_surplus_budget, NonExactSurplusBudget::Local(0))
+                    && ((nonexact_retry_pending && !pass.colocated())
+                        || matches!(nonexact_surplus_budget, NonExactSurplusBudget::Local(0)))
                 {
                     continue;
                 }
@@ -633,66 +527,89 @@ pub(super) fn select_cos_surplus_batch_filtered(
             else {
                 continue;
             };
-            let queue = &mut root.queues[queue_idx];
-            // #19143: a colocated turn bounded by `turn_bytes < head_len` can
-            // never build a packet from this queue; skip without advancing RR
-            // or touching DRR deficit.
             if pass.colocated()
                 && effective_nonexact_budget.is_some_and(|budget| budget < head_len)
             {
                 continue;
             }
+            let mut nonexact_root_outcome = None;
             let wake_root_tokens = if per_batch {
-                // #18748 (Rule 2 and the pool floor): surplus takes root per
-                // batch, leaving the pool floor (`root_limit`), and only for a
-                // batch it can build: a non-exact queue needs the residual
-                // budget to cover its head, and a visit needs its deficit
-                // (after this visit's quantum) to.
-                let base_deficit = if pass.colocated() {
-                    queue
-                        .hot
-                        .surplus_deficit
-                        .max(effective_nonexact_budget.unwrap_or(0))
-                } else {
-                    queue.hot.surplus_deficit
-                };
-                let deficit = if base_deficit < head_len {
-                    base_deficit.saturating_add(cos_surplus_quantum_bytes(queue))
-                } else {
-                    base_deficit
-                };
-                if deficit < head_len {
-                    // The visit cannot send: for ordinary surplus, bank its
-                    // quantum, as the deficit step below does when root is
-                    // held, without taking root. Colocated turns never mutate
-                    // DRR deficit (#19143).
-                    if !pass.colocated() {
-                        queue.hot.surplus_deficit = deficit;
+                let (is_exact, worker_id, need) = {
+                    let queue = &mut root.queues[queue_idx];
+                    let base_deficit = if pass.colocated() {
+                        queue
+                            .hot
+                            .surplus_deficit
+                            .max(effective_nonexact_budget.unwrap_or(0))
+                    } else {
+                        queue.hot.surplus_deficit
+                    };
+                    let deficit = if base_deficit < head_len {
+                        base_deficit.saturating_add(cos_surplus_quantum_bytes_scaled(
+                            queue,
+                            scale_nonexact_quantum,
+                        ))
+                    } else {
+                        base_deficit
+                    };
+                    if deficit < head_len {
+                        if !pass.colocated() {
+                            queue.hot.surplus_deficit = deficit;
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                let budget = if queue.config.exact {
-                    deficit
-                } else {
-                    deficit.min(effective_nonexact_budget.unwrap_or(u64::MAX))
+                    let budget = if queue.config.exact {
+                        deficit
+                    } else {
+                        deficit.min(effective_nonexact_budget.unwrap_or(u64::MAX))
+                    };
+                    (
+                        queue.config.exact,
+                        queue.v_min.worker_id as usize,
+                        budget
+                            .min(queue.hot.queued_bytes)
+                            .min(cos_guarantee_visit_cap_bytes())
+                            .max(head_len),
+                    )
                 };
-                acquire_root_for_batch(
-                    &mut root.tokens,
-                    root.shared_root_lease.as_deref(),
-                    budget.min(cos_guarantee_visit_cap_bytes()).max(head_len),
-                    head_len,
-                    root_limit,
-                    now_ns,
-                )
+                if !pass.colocated() && !is_exact {
+                    let shaping_rate = root.shaping_rate_bytes;
+                    let outcome = acquire_nonexact_batch_root(
+                        root,
+                        worker_id,
+                        shaping_rate,
+                        need,
+                        head_len,
+                        root_limit,
+                        now_ns,
+                    );
+                    nonexact_root_outcome = Some(outcome);
+                    root.tokens
+                } else {
+                    acquire_root_for_batch(
+                        &mut root.tokens,
+                        root.shared_root_lease.as_deref(),
+                        need,
+                        head_len,
+                        root_limit,
+                        now_ns,
+                    )
+                }
             } else {
                 root.tokens
             };
-            if root.tokens < head_len {
-                // A turn never parks (`SurplusPass::Colocated`).
+            if let Some(outcome) = nonexact_root_outcome {
+                if !matches!(outcome, NonExactRootOutcome::Granted) {
+                    handle_nonexact_root_shortfall(
+                        root, queue_idx, head_len, now_ns, root_limit, outcome,
+                    );
+                    continue;
+                }
+            } else if root.tokens < head_len {
                 if pass.colocated() {
                     continue;
                 }
-                // #18748: whether this queue parks still demanding its reservation.
+                let queue = &root.queues[queue_idx];
                 let parks_with_demand = queue.config.exact && queue.hot.tokens >= head_len;
                 if let Some(wake_tick) = estimate_cos_queue_wakeup_tick(
                     wake_root_tokens,
@@ -709,6 +626,7 @@ pub(super) fn select_cos_surplus_batch_filtered(
                 }
                 continue;
             }
+            let queue = &mut root.queues[queue_idx];
             let visit_deficit = if pass.colocated() {
                 // #19143: colocated turns read `max(surplus_deficit, turn_budget)`
                 // without banking or mutating `queue.hot.surplus_deficit`.
@@ -727,10 +645,9 @@ pub(super) fn select_cos_surplus_batch_filtered(
                 }
             } else {
                 if queue.hot.surplus_deficit < head_len {
-                    queue.hot.surplus_deficit = queue
-                        .hot
-                        .surplus_deficit
-                        .saturating_add(cos_surplus_quantum_bytes(queue));
+                    queue.hot.surplus_deficit = queue.hot.surplus_deficit.saturating_add(
+                        cos_surplus_quantum_bytes_scaled(queue, scale_nonexact_quantum),
+                    );
                     if queue.hot.surplus_deficit < head_len {
                         continue;
                     }

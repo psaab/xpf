@@ -657,6 +657,28 @@ pub(in crate::afxdp) fn cos_surplus_quantum_bytes(queue: &CoSQueueRuntime) -> u6
     COS_SURPLUS_ROUND_QUANTUM_BYTES.saturating_mul(u64::from(queue.config.surplus_weight.max(1)))
 }
 
+/// Flow-weighted surplus DRR quantum for non-exact queues when no exact class
+/// is configured on the root (avoids multi-frame non-exact bursts against
+/// exact pool floors or waking colocated exact classes while scaling batch
+/// quantum by `local_active_flows.clamp(1, 16)` on pure non-exact roots).
+#[inline]
+pub(super) fn cos_surplus_quantum_bytes_scaled(
+    queue: &CoSQueueRuntime,
+    scale_by_flows: bool,
+) -> u64 {
+    let base = cos_surplus_quantum_bytes(queue);
+    if scale_by_flows && !queue.config.exact {
+        let local_flows = queue
+            .flow_fair_state
+            .as_ref()
+            .map(|ff| u64::from(ff.active_flow_buckets).clamp(1, 16))
+            .unwrap_or(1);
+        base.saturating_mul(local_flows)
+    } else {
+        base
+    }
+}
+
 #[inline]
 pub(in crate::afxdp) fn cos_guarantee_quantum_bytes(queue: &CoSQueueRuntime) -> u64 {
     let bytes_for_visit = ((queue.transmit_rate_bytes() as u128) * (COS_GUARANTEE_VISIT_NS as u128)

@@ -269,7 +269,17 @@ pub(in crate::afxdp) fn cos_queue_flow_share_limit_with_active_shards(
         // rate by active_shards restores the #914 mouse protection
         // consistently with the partitioned buffer. Single-shard
         // callers (active_shards == 1) are bit-identical to before.
-        let per_worker_rate = queue.transmit_rate_bytes() / (active_shards.max(1) as u64);
+        let global_flows = queue
+            .queue_lease_v8
+            .as_ref()
+            .map(|lease| u64::from(lease.v8_global_active_flows()))
+            .unwrap_or(0);
+        let per_worker_rate = if global_flows > 0 {
+            let denom = global_flows.max(prospective);
+            ((queue.transmit_rate_bytes() as u128 * prospective as u128) / denom as u128) as u64
+        } else {
+            queue.transmit_rate_bytes() / (active_shards.max(1) as u64)
+        };
         let bdp = bdp_floor_bytes(per_worker_rate, prospective);
         return clamp_flow_share_to_buffer(
             fair_share
@@ -392,7 +402,19 @@ pub(in crate::afxdp) fn cos_shared_exact_buffer_limit(
     active_shards: usize,
 ) -> u64 {
     let buffer_bytes = cos_effective_burst_bytes(queue.config.buffer_bytes);
-    let shard_limit = cos_shared_exact_buffer_shard_limit(buffer_bytes, active_shards);
+    let global_flows = queue
+        .queue_lease_v8
+        .as_ref()
+        .map(|lease| u64::from(lease.v8_global_active_flows()))
+        .unwrap_or(0);
+    let shard_limit = if global_flows > 0 {
+        let local_flows = cos_queue_prospective_active_flows(queue, flow_bucket);
+        let denom = global_flows.max(local_flows);
+        (((buffer_bytes as u128 * local_flows as u128) / denom as u128) as u64)
+            .max(tx_frame_capacity() as u64)
+    } else {
+        cos_shared_exact_buffer_shard_limit(buffer_bytes, active_shards)
+    };
     cos_flow_aware_buffer_limit_from_base(queue, flow_bucket, shard_limit)
 }
 

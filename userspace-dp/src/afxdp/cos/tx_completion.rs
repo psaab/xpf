@@ -445,6 +445,14 @@ pub(in crate::afxdp) fn cos_root_can_service_after_prime(
     if root.nonempty_queues == 0 {
         return false;
     }
+    if root.next_root_retry_ns > now_ns
+        && !root
+            .queues
+            .iter()
+            .any(|q| q.config.exact && !cos_queue_is_empty(q) && q.hot.runnable)
+    {
+        return false;
+    }
     if root.runnable_queues > 0 {
         return true;
     }
@@ -576,8 +584,19 @@ pub(in crate::afxdp) fn return_unspent_batch_root_credit(
         return;
     }
     let unspent = core::mem::take(&mut root.tokens);
+    let fair_tag = core::mem::take(&mut root.nonexact_root_fair_tag);
+    let fair_reserved = core::mem::take(&mut root.nonexact_root_fair_reserved);
     if let Some(lease) = root.shared_root_lease.as_ref() {
         lease.release_unused(unspent);
+        let fair_refund = unspent.min(fair_reserved);
+        if fair_refund > 0 && fair_tag != 0 {
+            let worker_id = root
+                .queues
+                .first()
+                .map(|q| q.v_min.worker_id as usize)
+                .unwrap_or(0);
+            lease.refund_nonexact_share(worker_id, fair_tag, fair_refund);
+        }
     }
 }
 
@@ -601,6 +620,9 @@ pub(in crate::afxdp) fn prime_cos_root_for_service(
         let Some(root) = binding.cos.cos_interfaces.get_mut(&root_ifindex) else {
             return false;
         };
+        if root.next_root_retry_ns <= now_ns {
+            root.next_root_retry_ns = 0;
+        }
         ticks_advanced = advance_cos_timer_wheel(root, now_ns);
         if let Some(shared_root_lease) = shared_root_lease {
             // #18748 review cycle 3 (Rule 2) + #19075: every shaped root with
@@ -1077,6 +1099,7 @@ pub(in crate::afxdp) fn refresh_cos_interface_activity_on_cos(
         }
         root.nonempty_queues = new_nonempty;
         root.runnable_queues = new_runnable;
+        super::queue_service::publish_cos_nonexact_root_active_flows(root);
     }
     if let Some(slot) = publish_slot {
         publish_cos_exact_backlog_on_cos(cos, slot, root_ifindex);

@@ -228,6 +228,10 @@ xpf-userspace-dp	afxdp::cos::queue_ops::v_min::tests::hard_cap::vmin_suspension_
 xpf-userspace-dp	afxdp::cos::queue_service::tests::colocated_lab_shape_19100::a_small_claim_still_passes_a_full_frame_19100
 xpf-userspace-dp	afxdp::cos::queue_service::tests::colocated_share_19025::a_minimum_survives_alternating_exact_denominators_19100
 xpf-userspace-dp	afxdp::cos::queue_service::tests::colocated_share_19025::repeated_minima_survive_alternating_exact_classes_in_real_drains_19100
+xpf-userspace-dp	afxdp::cos::queue_service::tests::cos_25g_phase2::global_flow_share_scales_admission_buffer_and_drain_target_bps
+xpf-userspace-dp	afxdp::cos::queue_service::tests::cos_25g_phase2::multi_worker_flow_weighted_nonexact_root_achieves_high_jfi
+xpf-userspace-dp	afxdp::cos::queue_service::tests::cos_25g_phase2::single_flow_fifo_nonexact_publishes_one_active_flow_without_flow_fair_alloc
+xpf-userspace-dp	afxdp::cos::queue_service::tests::cos_25g_phase2::sub_tick_non_parking_root_yield_avoids_wheel_parks_on_pool_miss
 xpf-userspace-dp	afxdp::cos::queue_service::tests::drain::release_exact_local_scratch_frames_preserves_queue_after_failed_submit
 xpf-userspace-dp	afxdp::cos::queue_service::tests::root_reservation_18748::nonexact_root_grants_leave_one_frame_of_the_pool_18748
 xpf-userspace-dp	afxdp::cos::queue_service::tests::selector::guarantee_phase_visit_cap_drains_banked_frames
@@ -2694,6 +2698,8 @@ xpf-userspace-dp	afxdp::types::session_index::bare_tuple_keyed_hash_tests_12778:
 xpf-userspace-dp	afxdp::types::session_index::bare_tuple_keyed_hash_tests_12778::shared_bare_tuple_index_uses_keyed_hash_12778
 xpf-userspace-dp	afxdp::types::session_index::keyed_hash_19405_tests::fx_colliding_session_keys_disperse_and_lookup_fast_19405
 xpf-userspace-dp	afxdp::types::session_index::keyed_hash_19405_tests::shared_session_maps_pin_hot_path_seeded_hasher_19405
+xpf-userspace-dp	afxdp::types::shared_cos_lease::cos_25g_tests::root_nonexact_fair_allocates_proportional_to_sticky_flows_1_2_3
+xpf-userspace-dp	afxdp::types::shared_cos_lease::cos_25g_tests::root_nonexact_fair_work_conserving_bypass_when_peer_cpu_capped
 xpf-userspace-dp	afxdp::types::shared_cos_lease::cos_25g_tests::v8_cross_epoch_release_folds_into_next_rotation_carry
 xpf-userspace-dp	afxdp::types::shared_cos_lease::cos_25g_tests::v8_sticky_max_active_flows_prevents_transient_zero_fair_share
 xpf-userspace-dp	afxdp::types::shared_cos_lease::tests::shared_cos_root_lease_small_burst_floors_outstanding_cap_at_frame_19051

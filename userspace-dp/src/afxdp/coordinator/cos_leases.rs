@@ -85,9 +85,11 @@ impl super::Coordinator {
             &self.workers.live,
         );
         let current_leases = self.cos.root_leases.load();
-        let next_leases = build_shared_cos_root_leases_reusing_existing(
+        let root_worker_slots = self.workers.last_planned_worker_slots().max(1);
+        let next_leases = build_shared_cos_root_leases_reusing_existing_with_workers(
             &self.forwarding,
             &active_shards_by_egress_ifindex,
+            root_worker_slots.saturating_sub(1),
             current_leases.as_ref(),
         );
         let current_exact_backlogs = self.cos.exact_backlogs.load();
@@ -595,6 +597,20 @@ pub(super) fn build_shared_cos_root_leases_reusing_existing(
     active_shards_by_egress_ifindex: &BTreeMap<i32, usize>,
     existing: &BTreeMap<i32, Arc<SharedCoSRootLease>>,
 ) -> BTreeMap<i32, Arc<SharedCoSRootLease>> {
+    build_shared_cos_root_leases_reusing_existing_with_workers(
+        forwarding,
+        active_shards_by_egress_ifindex,
+        0,
+        existing,
+    )
+}
+
+pub(super) fn build_shared_cos_root_leases_reusing_existing_with_workers(
+    forwarding: &ForwardingState,
+    active_shards_by_egress_ifindex: &BTreeMap<i32, usize>,
+    max_worker_id: usize,
+    existing: &BTreeMap<i32, Arc<SharedCoSRootLease>>,
+) -> BTreeMap<i32, Arc<SharedCoSRootLease>> {
     let mut out = BTreeMap::new();
     for (&ifindex, iface) in &forwarding.cos.interfaces {
         let active_shards = active_shards_by_egress_ifindex
@@ -602,19 +618,26 @@ pub(super) fn build_shared_cos_root_leases_reusing_existing(
             .copied()
             .unwrap_or(1)
             .max(1);
+        let effective_max_worker_id = max_worker_id.max(active_shards.saturating_sub(1));
         let burst_bytes = cos_effective_burst_bytes(iface.burst_bytes);
         if let Some(lease) = existing.get(&ifindex).filter(|lease| {
-            lease.matches_config(iface.shaping_rate_bytes, burst_bytes, active_shards)
+            lease.matches_config_with_workers(
+                iface.shaping_rate_bytes,
+                burst_bytes,
+                active_shards,
+                effective_max_worker_id,
+            )
         }) {
             out.insert(ifindex, lease.clone());
             continue;
         }
         out.insert(
             ifindex,
-            Arc::new(SharedCoSRootLease::new(
+            Arc::new(SharedCoSRootLease::new_with_workers(
                 iface.shaping_rate_bytes,
                 burst_bytes,
                 active_shards,
+                effective_max_worker_id,
             )),
         );
     }

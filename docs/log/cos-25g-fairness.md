@@ -41,3 +41,41 @@
   - `XPF_AUDIT_BASE_REF=5fddc17f88 bash scripts/refactoring-audit-touched.sh` -> 0 floor crossings.
 - **Risk:**
   - Low. All existing `#18748`, `#19073`, `#19100`, `#19144`, `#19031`, `#1630`, `#4246`, `#6958`, `#11680`, and `#13063` contracts preserved verbatim; zero locks or heap allocations added on any packet path.
+
+## Phase 2 — Flow-Weighted Cross-Worker Root Fairness and Sub-Tick Root Yield
+
+- **Timestamp:** 2026-12-10T01:48:00Z
+- **Action:**
+  - Added lock-free, cache-line-aligned `RootNonExactFairState` on `SharedCoSRootLease` (`types/shared_cos_lease/root_fair.rs`) with Boehm seqlock 200 us epoch rotation, per-worker `PaddedAtomicU32` active non-exact flow publication with 1-epoch sticky-max, flow-proportional per-worker non-exact root shares, and work-conserving `bypass_grace` when peers under-utilize. Exact traffic stays completely unthrottled by this layer (`#18748` / `#19073`).
+  - Wired worker-slot-sized root lease creation/reuse in `coordinator/cos_leases.rs` (`build_shared_cos_root_leases_reusing_existing_with_workers`).
+  - Added `cos/queue_service/root_fair_acquire.rs` (keeping all `queue_service/` files below the `#13065` 800-LOC ceiling) with `#1183`-preserving single-flow FIFO active-flow publication (`1` without allocating `FlowFairState`), fair-share root acquisition + unspent refund (`cos/tx_completion.rs`), and sub-tick non-parking root yield (`next_root_retry_ns`, gated strictly to non-exact service when exact pool floor is off and never blocking waking exact queues).
+  - Added flow-weighted non-exact DRR surplus quantum scaling (`cos_surplus_quantum_bytes_scaled`) on pure non-exact roots, and scaled `cos_shared_exact_buffer_limit` / `cos_queue_flow_share_limit_with_active_shards` (`cos/admission.rs`) and `compute_drain_target_bps` (`cos/queue_ops/mod.rs`) by global active flow share when available.
+  - Extracted `types/cos_flow_fair_tests.rs` from `types/cos.rs` to keep `types/cos.rs` below the 2000-LOC refactor floor.
+  - Added 6 Phase 2 fail-on-revert tests registered in `userspace-dp/debug-leg.tests`.
+- **File(s):**
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/root_fair.rs`
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/lease.rs`
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/mod.rs`
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/cos_25g_tests.rs`
+  - `userspace-dp/src/afxdp/types/cos.rs`
+  - `userspace-dp/src/afxdp/types/cos_flow_fair_tests.rs`
+  - `userspace-dp/src/afxdp/coordinator/cos_leases.rs`
+  - `userspace-dp/src/afxdp/cos/admission.rs`
+  - `userspace-dp/src/afxdp/cos/builders.rs`
+  - `userspace-dp/src/afxdp/cos/queue_ops/mod.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/mod.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/root_fair_acquire.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/selectors.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/settle.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/tests/cos_25g_phase2.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/tests/mod.rs`
+  - `userspace-dp/src/afxdp/cos/tx_completion.rs`
+  - `userspace-dp/src/afxdp/tx/cos_classify.rs`
+  - `userspace-dp/src/afxdp/worker/cos/tests.rs`
+  - `userspace-dp/debug-leg.tests`
+- **Validation:**
+  - `./scripts/vm-test-run.sh --name cos-25g -- ./userspace-dp/build_support/dp-cargo.sh test --release --manifest-path userspace-dp/Cargo.toml --bin xpf-userspace-dp -- afxdp::cos:: shared_cos_lease afxdp::coordinator:: flow_fair_state_tests` -> 1061 passed, 0 failed, 13 ignored.
+  - `LC_ALL=C sort -c userspace-dp/debug-leg.tests` -> pass.
+  - `XPF_AUDIT_BASE_REF=5fddc17f88 bash scripts/refactoring-audit-touched.sh` -> 0 floor crossings.
+- **Risk:**
+  - Low. Exact-guarantee service bypasses `RootNonExactFairState` and `next_root_retry_ns` completely; single-flow FIFO non-exact queues keep `flow_fair_state == None` (`#1183`); all multi-worker `#18748` / `#19073` / `#19075` / `#19100` / `#19025` simulations pass without weakening any assertion.

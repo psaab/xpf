@@ -53,6 +53,9 @@ pub(in crate::afxdp) struct SharedCoSRootLease {
     // inherent-private access when this struct lived in `mod.rs`.
     pub(super) config: SharedCoSLeaseConfig,
     pub(super) state: SharedCoSLeaseState,
+    /// Flow-weighted 200 us epoch fair-share layer for non-exact traffic
+    /// (`root_fair.rs`). Exact traffic stays completely unthrottled by this.
+    pub(super) nonexact_fair: Option<super::root_fair::RootNonExactFairState>,
 }
 
 // pub(super): named/field-reached by the co-located `tests` module and
@@ -88,7 +91,7 @@ const COS_ROOT_LEASE_MAX_BYTES: u64 = 512 * 1024;
 /// floored at the bank. It MUST be the same for a given lease across
 /// rebuilds (it is fixed by the lease kind), so `matches_config*` passes
 /// the same value the constructor did.
-fn compute_shared_cos_lease_config(
+pub(super) fn compute_shared_cos_lease_config(
     rate_bytes: u64,
     burst_bytes: u64,
     active_shards: usize,
@@ -1838,20 +1841,36 @@ fn tag_checked_rollback(pg: &PackedEpochGrant, my_tag: u32, take: u32, metric: &
 }
 
 impl SharedCoSRootLease {
-    pub(in crate::afxdp) fn new(
-        shaping_rate_bytes: u64,
-        burst_bytes: u64,
-        active_shards: usize,
+    pub(super) fn from_parts(
+        config: SharedCoSLeaseConfig,
+        nonexact_fair: Option<super::root_fair::RootNonExactFairState>,
     ) -> Self {
-        let config =
-            compute_shared_cos_lease_config(shaping_rate_bytes, burst_bytes, active_shards);
         Self {
             config,
             state: SharedCoSLeaseState {
                 credits: AtomicU64::new(pack_shared_cos_lease_credits(config.burst_bytes, 0)),
                 last_refill_ns: AtomicU64::new(0),
             },
+            nonexact_fair,
         }
+    }
+
+    #[inline]
+    pub(super) fn shaping_rate_bytes(&self) -> u64 {
+        self.config.rate_bytes
+    }
+
+    pub(in crate::afxdp) fn new(
+        shaping_rate_bytes: u64,
+        burst_bytes: u64,
+        active_shards: usize,
+    ) -> Self {
+        Self::new_with_workers(
+            shaping_rate_bytes,
+            burst_bytes,
+            active_shards,
+            active_shards.saturating_sub(1),
+        )
     }
 
     #[inline]

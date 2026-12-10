@@ -1,0 +1,334 @@
+// Non-exact root fair-share acquisition, sub-tick non-parking root yield,
+// and per-worker active non-exact flow publication (Phase 2).
+//
+// Extracted into a sibling submodule of `queue_service/` to keep every file
+// in `queue_service/` comfortably below the 800-LOC ceiling (#13065).
+
+use super::*;
+
+#[inline]
+pub(super) fn acquire_exact_visit_root(
+    root_tokens: &mut u64,
+    root_lease: Option<&SharedCoSRootLease>,
+    queue_tokens: u64,
+    queued_bytes: u64,
+    head_len: u64,
+    now_ns: u64,
+) -> Option<u64> {
+    if root_lease.is_none() {
+        return Some(*root_tokens);
+    }
+    if queue_tokens < head_len {
+        return None;
+    }
+    // Bound root acquisition to actual queue backlog (`queued_bytes`) as well
+    // as own tokens and visit cap, so a lightly-queued exact class does not
+    // hold tens of KiB of unused root credit hostage from peers during a batch.
+    let visit = queue_tokens
+        .min(queued_bytes)
+        .min(cos_guarantee_visit_cap_bytes())
+        .max(head_len);
+    Some(acquire_root_for_batch(
+        root_tokens,
+        root_lease,
+        visit,
+        head_len,
+        RootGrantLimit::FULL,
+        now_ns,
+    ))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum NonExactRootOutcome {
+    Granted,
+    ShareExhausted { epoch_end_ns: u64 },
+    PoolShort { avail_above_floor: u64 },
+}
+
+/// Compute this worker's live active non-exact flow count across all backlogged
+/// non-exact queues on `root`:
+/// - `0` when all non-exact queues are empty;
+/// - `1` per single-flow FIFO non-exact queue (zero `FlowFairState` allocation,
+///   preserving `#1183`);
+/// - `ff.active_flow_buckets.max(1)` for promoted flow-fair non-exact queues.
+#[inline]
+pub(in crate::afxdp) fn local_nonexact_active_flows(root: &CoSInterfaceRuntime) -> u32 {
+    let mut total: u32 = 0;
+    for queue in &root.queues {
+        if queue.config.exact || cos_queue_is_empty(queue) {
+            continue;
+        }
+        let q_flows = queue
+            .flow_fair_state
+            .as_ref()
+            .map(|ff| u32::from(ff.active_flow_buckets).max(1))
+            .unwrap_or(1);
+        total = total.saturating_add(q_flows);
+    }
+    total
+}
+
+/// Publish this worker's active non-exact flow count to `shared_root_lease`
+/// only when changed (single Relaxed store on transition, zero traffic in steady state).
+#[inline]
+pub(in crate::afxdp) fn publish_cos_nonexact_root_active_flows(root: &mut CoSInterfaceRuntime) {
+    let Some(lease) = root.shared_root_lease.as_ref() else {
+        return;
+    };
+    let active_flows = local_nonexact_active_flows(root);
+    if active_flows == root.published_nonexact_active_flows {
+        return;
+    }
+    let worker_id = root
+        .queues
+        .first()
+        .map(|q| q.v_min.worker_id as usize)
+        .unwrap_or(0);
+    lease.publish_nonexact_active_flows(worker_id, active_flows);
+    root.published_nonexact_active_flows = active_flows;
+}
+
+/// Acquire per-batch root credit for a non-exact batch, gated by the lock-free
+/// flow-weighted 200 us `RootNonExactFairState` epoch fair-share layer.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn acquire_nonexact_batch_root(
+    root: &mut CoSInterfaceRuntime,
+    worker_id: usize,
+    effective_rate_bytes: u64,
+    need: u64,
+    min_bytes: u64,
+    limit: RootGrantLimit,
+    now_ns: u64,
+) -> NonExactRootOutcome {
+    let Some(lease) = root.shared_root_lease.as_deref() else {
+        return if root.tokens >= min_bytes {
+            NonExactRootOutcome::Granted
+        } else {
+            NonExactRootOutcome::PoolShort {
+                avail_above_floor: root.tokens,
+            }
+        };
+    };
+    let target = need.min(lease.max_total_leased());
+    if root.tokens >= target {
+        return NonExactRootOutcome::Granted;
+    }
+    let want_from_lease = target.saturating_sub(root.tokens);
+    let min_grant = min_bytes.saturating_sub(root.tokens);
+    let (fair_cap, fair_tag) = match lease.reserve_nonexact_share(
+        worker_id,
+        effective_rate_bytes,
+        now_ns,
+        want_from_lease,
+        min_grant,
+    ) {
+        Ok(ok) => ok,
+        Err(epoch_end_ns) => return NonExactRootOutcome::ShareExhausted { epoch_end_ns },
+    };
+    match lease.acquire_per_batch(now_ns, fair_cap, min_grant, limit.pool_floor) {
+        Ok(granted) => {
+            if fair_tag != 0 {
+                let excess = fair_cap.saturating_sub(granted);
+                if excess > 0 {
+                    lease.refund_nonexact_share(worker_id, fair_tag, excess);
+                }
+                root.nonexact_root_fair_tag = fair_tag;
+                root.nonexact_root_fair_reserved =
+                    root.nonexact_root_fair_reserved.saturating_add(granted);
+            }
+            root.tokens = root.tokens.saturating_add(granted);
+            NonExactRootOutcome::Granted
+        }
+        Err(shortfall_avail) => {
+            if fair_tag != 0 {
+                lease.refund_nonexact_share(worker_id, fair_tag, fair_cap);
+            }
+            NonExactRootOutcome::PoolShort {
+                avail_above_floor: root.tokens.saturating_add(shortfall_avail),
+            }
+        }
+    }
+}
+
+/// Sub-tick non-parking root retry wait: returns `Some(refill_ns)` when the
+/// root refill wait is strictly shorter than one 50 us timer-wheel tick.
+#[inline]
+pub(super) fn cos_root_sub_tick_retry_ns(
+    wake_root_tokens: u64,
+    need_bytes: u64,
+    root_rate_bytes: u64,
+) -> Option<u64> {
+    if root_rate_bytes == 0 {
+        return None;
+    }
+    let refill_ns = cos_refill_ns_until(wake_root_tokens, need_bytes, root_rate_bytes)?;
+    (refill_ns < COS_TIMER_WHEEL_TICK_NS).then_some(refill_ns)
+}
+
+/// Handle a non-exact per-batch root acquisition shortfall:
+/// - `ShareExhausted`: park on `RootTokenStarvation` aligned to `epoch_end_ns`
+///   (wakes once at the 200 us rotation boundary instead of 50 us mid-epoch).
+/// - `PoolShort` with exact pool floor OFF (`limit.pool_floor == 0`) and
+///   sub-tick refill wait (`< 50 us`): record worker-local `next_root_retry_ns`
+///   and yield WITHOUT parking on the 50 us timer wheel (eliminates >99% of
+///   650k+ 25G root parks while preserving exact-class floor backoff when
+///   `limit.pool_floor > 0`).
+#[inline]
+pub(super) fn handle_nonexact_root_shortfall(
+    root: &mut CoSInterfaceRuntime,
+    queue_idx: usize,
+    head_len: u64,
+    now_ns: u64,
+    limit: RootGrantLimit,
+    outcome: NonExactRootOutcome,
+) {
+    match outcome {
+        NonExactRootOutcome::Granted => {}
+        NonExactRootOutcome::ShareExhausted { epoch_end_ns } => {
+            let min_tick = cos_tick_for_ns(now_ns).saturating_add(1);
+            let wake_tick = epoch_end_ns
+                .div_ceil(COS_TIMER_WHEEL_TICK_NS)
+                .max(min_tick);
+            count_park_reason(root, queue_idx, ParkReason::RootTokenStarvation);
+            record_exact_park_demand(root, queue_idx, false);
+            park_cos_queue(root, queue_idx, wake_tick);
+        }
+        NonExactRootOutcome::PoolShort { avail_above_floor } => {
+            if limit.pool_floor == 0
+                && let Some(retry_ns) = cos_root_sub_tick_retry_ns(
+                    avail_above_floor,
+                    head_len,
+                    root.shaping_rate_bytes,
+                )
+            {
+                root.next_root_retry_ns = root
+                    .next_root_retry_ns
+                    .max(now_ns.saturating_add(retry_ns.max(1)));
+                return;
+            }
+            let queue = &root.queues[queue_idx];
+            if let Some(wake_tick) = estimate_cos_queue_wakeup_tick(
+                avail_above_floor,
+                root.shaping_rate_bytes,
+                queue.hot.tokens,
+                queue.transmit_rate_bytes(),
+                head_len,
+                now_ns,
+                false,
+            ) {
+                count_park_reason(root, queue_idx, ParkReason::RootTokenStarvation);
+                record_exact_park_demand(root, queue_idx, false);
+                park_cos_queue(root, queue_idx, wake_tick);
+            }
+        }
+    }
+}
+
+#[inline]
+pub(in crate::afxdp) fn select_nonexact_cos_guarantee_batch_into(
+    root: &mut CoSInterfaceRuntime,
+    queue_fast_path: &[WorkerCoSQueueFastPath],
+    now_ns: u64,
+    root_limit: RootGrantLimit,
+    local_scratch: &mut VecDeque<TxRequest>,
+    prepared_scratch: &mut VecDeque<PreparedTxRequest>,
+) -> Option<CoSBatch> {
+    if root.next_root_retry_ns > now_ns {
+        return None;
+    }
+    let queue_count = root.queues.len();
+    if queue_count == 0 {
+        return None;
+    }
+    let per_batch = cos_root_credit_per_batch(root);
+    let start = root.nonexact_guarantee_rr % queue_count;
+    for offset in 0..queue_count {
+        let queue_idx = (start + offset) % queue_count;
+        let queue = &mut root.queues[queue_idx];
+        if cos_queue_is_empty(queue)
+            || !queue.hot.runnable
+            || !queue.config.guarantee_enabled
+            || queue.config.exact
+        {
+            continue;
+        }
+        // #4265 (R-2): meter the guarantee refill through the shared queue
+        // lease when the coordinator attached one.
+        let _ = maybe_top_up_cos_queue_lease(
+            queue,
+            queue_fast_path
+                .get(queue_idx)
+                .and_then(|queue_fast| queue_fast.shared_queue_lease.as_ref()),
+            now_ns,
+        );
+        let Some(head) = nonexact_builder_head(queue) else {
+            continue;
+        };
+        let head_len = cos_item_len(head);
+        if per_batch {
+            if queue.hot.tokens < head_len {
+                continue;
+            }
+            let visit = queue
+                .hot
+                .tokens
+                .min(queue.hot.queued_bytes)
+                .min(cos_guarantee_visit_cap_bytes())
+                .max(head_len);
+            let worker_id = queue.v_min.worker_id as usize;
+            let shaping_rate = root.shaping_rate_bytes;
+            let outcome = acquire_nonexact_batch_root(
+                root,
+                worker_id,
+                shaping_rate,
+                visit,
+                head_len,
+                root_limit,
+                now_ns,
+            );
+            if !matches!(outcome, NonExactRootOutcome::Granted) {
+                handle_nonexact_root_shortfall(
+                    root, queue_idx, head_len, now_ns, root_limit, outcome,
+                );
+                continue;
+            }
+        } else if root.tokens < head_len {
+            if let Some(wake_tick) = estimate_cos_queue_wakeup_tick(
+                root.tokens,
+                root.shaping_rate_bytes,
+                queue.hot.tokens,
+                queue.transmit_rate_bytes(),
+                head_len,
+                now_ns,
+                false,
+            ) {
+                count_park_reason(root, queue_idx, ParkReason::RootTokenStarvation);
+                park_cos_queue(root, queue_idx, wake_tick);
+            }
+            continue;
+        }
+        let queue = &mut root.queues[queue_idx];
+        if queue.hot.tokens < head_len {
+            continue;
+        }
+        root.nonexact_guarantee_rr = (start + offset + 1) % queue_count;
+        let guarantee_budget = queue
+            .hot
+            .tokens
+            .min(cos_guarantee_visit_cap_bytes())
+            .max(head_len);
+        if let Some(batch) = build_cos_batch_from_queue(
+            queue,
+            queue_idx,
+            root.tokens,
+            guarantee_budget,
+            CoSServicePhase::Guarantee,
+            local_scratch,
+            prepared_scratch,
+        ) {
+            return Some(batch);
+        }
+    }
+    None
+}

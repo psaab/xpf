@@ -255,7 +255,13 @@ pub(in crate::afxdp) fn compute_drain_target_bps(queue: &CoSQueueRuntime) -> u64
     // at 100+ Gbps configured rates; clamp to u64::MAX before narrowing
     // so extreme configured rates saturate rather than silently wrap.
     let queue_bw_bps = (rate_bytes as u128).saturating_mul(8).min(u64::MAX as u128) as u64;
-    let denom = ff.active_flow_buckets.max(1) as u64;
+    let local_flows = ff.active_flow_buckets.max(1) as u64;
+    let global_flows = queue
+        .queue_lease_v8
+        .as_ref()
+        .map(|lease| u64::from(lease.v8_global_active_flows()))
+        .unwrap_or(0);
+    let denom = global_flows.max(local_flows);
     queue_bw_bps / denom
 }
 

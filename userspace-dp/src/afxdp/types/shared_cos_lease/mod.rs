@@ -32,6 +32,7 @@ use super::*;
 mod backlog;
 mod epoch;
 mod lease;
+mod root_fair;
 mod vtime;
 
 // Re-export the lease/vtime/backlog surface at module scope so the

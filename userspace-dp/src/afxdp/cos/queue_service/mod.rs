@@ -86,6 +86,7 @@ pub(in crate::afxdp) use residual::{v61_accrue_turn_credit, v61_settle_turn};
 pub(in crate::afxdp) use residual::{
     V61_CREDIT_SHIFT, v61_funded_credits, v61_minimum_credits, v61_pace_share,
 };
+mod root_fair_acquire;
 mod selectors;
 mod settle;
 mod waterfill;
@@ -94,12 +95,19 @@ use residual::{
     build_colocated_nonexact_turn_batch, nonexact_surplus_budget_under_exact_demand,
     reserve_nonexact_surplus_for_candidate, NonExactSurplusBudget,
 };
+pub(in crate::afxdp) use root_fair_acquire::{
+    publish_cos_nonexact_root_active_flows, select_nonexact_cos_guarantee_batch_into,
+};
+use root_fair_acquire::{
+    NonExactRootOutcome, acquire_exact_visit_root, acquire_nonexact_batch_root,
+    handle_nonexact_root_shortfall,
+};
 #[cfg(test)]
 use residual::residual_rate_and_burst;
 
 use selectors::{
-    SurplusPass, exact_builder_head, select_cos_surplus_batch_filtered,
-    select_exact_cos_guarantee_queue_with_lease_telemetry, select_nonexact_cos_guarantee_batch_into,
+    SurplusPass, exact_builder_head, nonexact_builder_head, select_cos_surplus_batch_filtered,
+    select_exact_cos_guarantee_queue_with_lease_telemetry,
 };
 #[cfg(test)]
 pub(in crate::afxdp) use settle::{
@@ -109,7 +117,7 @@ pub(in crate::afxdp) use settle::{
 use settle::{
     COS_GUARANTEE_QUANTUM_MIN_BYTES, COS_GUARANTEE_VISIT_NS, build_cos_batch_from_queue,
     build_cos_batch_from_queue_capped, cos_batch_tx_made_progress, cos_guarantee_quantum_bytes,
-    cos_surplus_quantum_bytes, estimate_cos_queue_wakeup_tick,
+    cos_surplus_quantum_bytes, cos_surplus_quantum_bytes_scaled, estimate_cos_queue_wakeup_tick,
     estimate_cos_queue_wakeup_tick_with_epoch_end, release_exact_local_scratch_frames,
     release_exact_prepared_scratch, restore_exact_local_scratch_to_queue_head_flow_fair,
     restore_exact_local_scratch_to_queue_head_flow_fair_queue_gone,
@@ -544,6 +552,7 @@ fn build_nonexact_cos_batch_with_demand(
         let local_scratch = &mut binding.cos.cos_local_batch_scratch;
         let prepared_scratch = &mut binding.cos.cos_prepared_batch_scratch;
         let root = binding.cos.cos_interfaces.get_mut(&root_ifindex)?;
+        publish_cos_nonexact_root_active_flows(root);
         // The local mask is the one the republish check just computed in
         // this pass (no queue state changed in between).
         let exact_demand_rate =
@@ -623,51 +632,6 @@ fn build_nonexact_cos_batch_with_demand(
     // `refresh_cos_interface_activity` at the true post-submit settle boundary,
     // matching `build_colocated_nonexact_turn_batch`.
     selected
-}
-
-/// #18748 review cycle 3 (Rule 2) + #19073: the exact selectors' root step on a
-/// root that takes root credit per batch (`root_lease` is `Some` only there).
-/// An exact queue whose own tokens cover its head acquires root for its visit
-/// (own tokens, capped at the visit cap) via `acquire_root_for_batch` with
-/// `RootGrantLimit::FULL`; one whose own tokens are short takes no root at all,
-/// so a worker never holds root while its exact queue waits on queue-lease
-/// credit (the crossed lease). Returns `Some(wake_root_tokens)` when the
-/// selector's root-token gate applies (carrying the effective root balance for
-/// wakeup-tick estimation on sub-head miss without stealing credit), or `None`
-/// for a short queue on a per-batch root, which the own-token gate handles
-/// (parks it on its own tokens, or leaves a surplus-sharing queue to the
-/// surplus pass). On other roots (`root_lease.is_none()`) it is a no-op that
-/// returns `Some(*root_tokens)`.
-#[inline]
-fn acquire_exact_visit_root(
-    root_tokens: &mut u64,
-    root_lease: Option<&SharedCoSRootLease>,
-    queue_tokens: u64,
-    queued_bytes: u64,
-    head_len: u64,
-    now_ns: u64,
-) -> Option<u64> {
-    if root_lease.is_none() {
-        return Some(*root_tokens);
-    }
-    if queue_tokens < head_len {
-        return None;
-    }
-    // Bound root acquisition to actual queue backlog (`queued_bytes`) as well
-    // as own tokens and visit cap, so a lightly-queued exact class does not
-    // hold tens of KiB of unused root credit hostage from peers during a batch.
-    let visit = queue_tokens
-        .min(queued_bytes)
-        .min(cos_guarantee_visit_cap_bytes())
-        .max(head_len);
-    Some(acquire_root_for_batch(
-        root_tokens,
-        root_lease,
-        visit,
-        head_len,
-        RootGrantLimit::FULL,
-        now_ns,
-    ))
 }
 
 /// The root lease a selector acquires from per batch: `Some` only on a root

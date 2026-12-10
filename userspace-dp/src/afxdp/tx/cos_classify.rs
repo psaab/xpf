@@ -2588,6 +2588,9 @@ fn enqueue_cos_item(
             queue.hot.queued_bytes = queue.hot.queued_bytes.saturating_add(item_len);
             cos_queue_push_back(queue, item);
             accepted_exact = queue.config.exact;
+            if accepted_exact {
+                root.next_root_retry_ns = 0;
+            }
             if queue_was_empty {
                 root.nonempty_queues = root.nonempty_queues.saturating_add(1);
                 root_became_nonempty = root_was_empty;
@@ -2598,7 +2601,11 @@ fn enqueue_cos_item(
             if !queue.hot.parked {
                 mark_cos_queue_runnable(queue);
             }
-            (true, queue.queue_id(), None)
+            let qid = queue.queue_id();
+            if !accepted_exact {
+                crate::afxdp::cos::queue_service::publish_cos_nonexact_root_active_flows(root);
+            }
+            (true, qid, None)
         }
     };
     if root_became_nonempty {
