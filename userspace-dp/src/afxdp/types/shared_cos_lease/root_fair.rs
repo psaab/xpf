@@ -31,8 +31,10 @@ const ROOT_FAIR_LAG_EPOCHS: u64 = 8;
 const ROOT_FAIR_LAG_WINDOW_NS: u64 = EPOCH_DURATION_NS * ROOT_FAIR_LAG_EPOCHS;
 const ROOT_FAIR_STALL_WINDOW_NS: u64 = 51_200_000;
 const ROOT_FAIR_BYPASS_DECAY_ROTATIONS: u32 = 2;
+const ROOT_FAIR_BYPASS_SUSTAINED_STREAK: u32 = 3;
 const ROOT_FAIR_TRANSIENT_RESIDUAL_RETRY_NS: u64 = 2_000;
 const ROOT_FAIR_ROTATE_RETRIES: usize = 4;
+const MAX_ROLLBACK_RETRIES: usize = 16;
 
 /// Denial reason from `reserve_nonexact_share`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,7 +51,7 @@ pub(in crate::afxdp) struct NonExactShareDenied {
 pub(super) struct RootNonExactFairState {
     epoch_seq: PaddedAtomicU64,
     epoch_start_ns: AtomicU64,
-    epoch_cap_bytes: AtomicU64,
+    pub(super) epoch_cap_bytes: AtomicU64,
     /// Highest effective non-exact cap observed by any worker in the current
     /// epoch (equals the residual cap under sustained exact saturation, or full
     /// cap when exact is idle/intermittent). Isolated on its own 64-byte cache
@@ -62,6 +64,7 @@ pub(super) struct RootNonExactFairState {
     epoch_grace_expires_ns: AtomicU64,
     total_active_flows: AtomicU32,
     bypass_grace_rotations_remaining: AtomicU32,
+    bypass_sustained_streak: AtomicU32,
     bypass_grace_active: AtomicBool,
     /// Stranded non-exact bytes budget (`sum(eff_share - granted)` across
     /// under-utilized peers) available during an armed bypass rotation.
@@ -71,7 +74,7 @@ pub(super) struct RootNonExactFairState {
     epoch_bypass_worker_excess_cap: AtomicU64,
     /// Tag-checked `(tag, used_bytes)` consumed above `base_share` from
     /// `epoch_bypass_surplus_budget` in the current epoch.
-    epoch_bypass_surplus_used: PackedEpochGrant,
+    pub(super) epoch_bypass_surplus_used: PackedEpochGrant,
     max_worker_id: usize,
     /// Live per-worker non-exact active flow count (0 when all non-exact queues
     /// on this worker are empty, 1 for single-flow FIFO without `FlowFairState`,
@@ -92,7 +95,7 @@ pub(super) struct RootNonExactFairState {
     /// the current epoch.
     worker_demand_events: Box<[PackedEpochGrant]>,
     /// Published per-worker fair share for the current 200 us epoch.
-    worker_fair_share: Box<[PaddedAtomicU64]>,
+    pub(super) worker_fair_share: Box<[PaddedAtomicU64]>,
     /// Rotation-private scratch (written/read exclusively inside the odd
     /// seqlock critical section).
     worker_sticky_scratch: Box<[AtomicU32]>,
@@ -104,6 +107,7 @@ pub(super) struct RootNonExactFairState {
 impl RootNonExactFairState {
     pub(super) fn new(max_worker_id: usize) -> Self {
         let len = max_worker_id.saturating_add(1).max(1);
+        let mk_pg = || (0..len).map(|_| PackedEpochGrant::new()).collect::<Vec<_>>().into_boxed_slice();
         Self {
             epoch_seq: PaddedAtomicU64(AtomicU64::new(0)),
             epoch_start_ns: AtomicU64::new(0),
@@ -113,55 +117,23 @@ impl RootNonExactFairState {
             epoch_grace_expires_ns: AtomicU64::new(0),
             total_active_flows: AtomicU32::new(0),
             bypass_grace_rotations_remaining: AtomicU32::new(0),
+            bypass_sustained_streak: AtomicU32::new(0),
             bypass_grace_active: AtomicBool::new(false),
             epoch_bypass_surplus_budget: AtomicU64::new(0),
             epoch_bypass_worker_excess_cap: AtomicU64::new(0),
             epoch_bypass_surplus_used: PackedEpochGrant::new(),
             max_worker_id,
-            worker_active_flows: (0..len)
-                .map(|_| PaddedAtomicU32(AtomicU32::new(0)))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-            worker_grants: (0..len)
-                .map(|_| PackedEpochGrant::new())
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-            worker_surplus_grants: (0..len)
-                .map(|_| PackedEpochGrant::new())
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-            worker_epoch_max_flows: (0..len)
-                .map(|_| PackedEpochGrant::new())
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-            worker_starvation_events: (0..len)
-                .map(|_| PackedEpochGrant::new())
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-            worker_demand_events: (0..len)
-                .map(|_| PackedEpochGrant::new())
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-            worker_fair_share: (0..len)
-                .map(|_| PaddedAtomicU64(AtomicU64::new(0)))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-            worker_sticky_scratch: (0..len)
-                .map(|_| AtomicU32::new(0))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-            worker_prev_grants_scratch: (0..len)
-                .map(|_| AtomicU64::new(0))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-            worker_demanded_scratch: (0..len)
-                .map(|_| AtomicBool::new(false))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-            worker_signaled_scratch: (0..len)
-                .map(|_| AtomicBool::new(false))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
+            worker_active_flows: (0..len).map(|_| PaddedAtomicU32(AtomicU32::new(0))).collect::<Vec<_>>().into_boxed_slice(),
+            worker_grants: mk_pg(),
+            worker_surplus_grants: mk_pg(),
+            worker_epoch_max_flows: mk_pg(),
+            worker_starvation_events: mk_pg(),
+            worker_demand_events: mk_pg(),
+            worker_fair_share: (0..len).map(|_| PaddedAtomicU64(AtomicU64::new(0))).collect::<Vec<_>>().into_boxed_slice(),
+            worker_sticky_scratch: (0..len).map(|_| AtomicU32::new(0)).collect::<Vec<_>>().into_boxed_slice(),
+            worker_prev_grants_scratch: (0..len).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice(),
+            worker_demanded_scratch: (0..len).map(|_| AtomicBool::new(false)).collect::<Vec<_>>().into_boxed_slice(),
+            worker_signaled_scratch: (0..len).map(|_| AtomicBool::new(false)).collect::<Vec<_>>().into_boxed_slice(),
         }
     }
 
@@ -201,6 +173,7 @@ impl RootNonExactFairState {
         self.bypass_grace_active.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn global_active_flows(&self) -> u32 {
         self.total_active_flows.load(Ordering::Relaxed)
@@ -208,7 +181,7 @@ impl RootNonExactFairState {
 
     /// Snapshot stable epoch fields via Boehm seqlock.
     #[inline]
-    fn snapshot(&self, worker_id: usize) -> Option<(u64, u64, u64, u64, bool, u64, u64, u32, u32)> {
+    fn snapshot(&self, worker_id: usize) -> Option<(u64, u64, u64, u64, bool, u32, u64, u64, u32, u32)> {
         for _ in 0..MAX_SEQ_SPINS {
             let s1 = self.epoch_seq.0.load(Ordering::Acquire);
             if (s1 & 1) != 0 {
@@ -219,6 +192,7 @@ impl RootNonExactFairState {
             let start = self.epoch_start_ns.load(Ordering::Relaxed);
             let grace = self.epoch_grace_expires_ns.load(Ordering::Relaxed);
             let bypass = self.bypass_grace_active.load(Ordering::Relaxed);
+            let bypass_streak = self.bypass_sustained_streak.load(Ordering::Relaxed);
             let surplus_budget = self.epoch_bypass_surplus_budget.load(Ordering::Relaxed);
             let worker_excess_cap = self.epoch_bypass_worker_excess_cap.load(Ordering::Relaxed);
             let total_flows = self.total_active_flows.load(Ordering::Relaxed);
@@ -237,6 +211,7 @@ impl RootNonExactFairState {
                     grace,
                     start,
                     bypass,
+                    bypass_streak,
                     surplus_budget,
                     worker_excess_cap,
                     total_flows,
@@ -373,10 +348,17 @@ impl RootNonExactFairState {
                     && granted.saturating_mul(5) < eff_share.saturating_mul(3);
                 if is_underutil_peer {
                     any_peer_cpu_bound_under_util = true;
-                }
-                if !signaled && eff_share > granted {
-                    stranded_peer_bytes =
-                        stranded_peer_bytes.saturating_add(eff_share.saturating_sub(granted));
+                    // Normalize stranded bytes back to full `prev_cap` units so
+                    // `reserve_nonexact_share_with_flows` scales them once by
+                    // `effective_rate / shaping_rate` under `is_residual`.
+                    let stranded_eff = eff_share.saturating_sub(granted);
+                    let stranded_full = if prev_eff_cap < prev_cap {
+                        (((stranded_eff as u128) * (prev_cap as u128)) / (prev_eff_cap as u128))
+                            .min(u64::MAX as u128) as u64
+                    } else {
+                        stranded_eff
+                    };
+                    stranded_peer_bytes = stranded_peer_bytes.saturating_add(stranded_full);
                 } else if signaled {
                     claiming_workers = claiming_workers.saturating_add(1);
                 }
@@ -388,22 +370,35 @@ impl RootNonExactFairState {
         let prev_rem = self
             .bypass_grace_rotations_remaining
             .load(Ordering::Relaxed);
-        let prev_surplus_budget = self.epoch_bypass_surplus_budget.load(Ordering::Relaxed);
 
-        let (bypass_grace, bypass_armed) = if any_active_worker_signaled
+        let (mut bypass_grace, bypass_armed) = if any_active_worker_signaled
             && any_peer_cpu_bound_under_util
             && (aggregate_underuse || prev_rem > 0)
         {
             self.bypass_grace_rotations_remaining
                 .store(ROOT_FAIR_BYPASS_DECAY_ROTATIONS, Ordering::Relaxed);
+            let streak = self
+                .bypass_sustained_streak
+                .load(Ordering::Relaxed)
+                .saturating_add(1)
+                .min(ROOT_FAIR_BYPASS_SUSTAINED_STREAK + 1);
+            self.bypass_sustained_streak
+                .store(streak, Ordering::Relaxed);
             (true, true)
         } else if prev_rem > 1 {
             self.bypass_grace_rotations_remaining
                 .store(prev_rem - 1, Ordering::Relaxed);
+            let streak = self
+                .bypass_sustained_streak
+                .load(Ordering::Relaxed)
+                .saturating_sub(1);
+            self.bypass_sustained_streak
+                .store(streak, Ordering::Relaxed);
             (true, false)
         } else {
             self.bypass_grace_rotations_remaining
                 .store(0, Ordering::Relaxed);
+            self.bypass_sustained_streak.store(0, Ordering::Relaxed);
             (false, false)
         };
 
@@ -415,6 +410,21 @@ impl RootNonExactFairState {
             * ((EPOCH_DURATION_NS * (ROOT_FAIR_LAG_EPOCHS - 1)) as u128))
             / 1_000_000_000u128)
             .min(u32::MAX as u128) as u64;
+        let prev_unclaimed_norm = if prev_eff_cap > 0 && prev_eff_cap < prev_cap {
+            let rem_eff = prev_eff_cap.saturating_sub(total_granted);
+            (((rem_eff as u128) * (prev_cap as u128)) / (prev_eff_cap as u128))
+                .min(u64::MAX as u128) as u64
+        } else {
+            prev_cap.saturating_sub(total_granted)
+        };
+        let one_epoch_cap =
+            ((rate_u128 * (EPOCH_DURATION_NS as u128)) / 1_000_000_000u128) as u64;
+        let unclaimed_carry_in =
+            if !any_peer_cpu_bound_under_util && prev_eff_cap > 0 && prev_eff_cap < prev_cap {
+                prev_unclaimed_norm.min(one_epoch_cap / 20)
+            } else {
+                0
+            };
         let (elapsed_ns, carry_draw) =
             if start_recheck == 0 || raw_elapsed_ns > ROOT_FAIR_STALL_WINDOW_NS {
                 self.nonexact_carry_bytes.store(0, Ordering::Relaxed);
@@ -424,31 +434,43 @@ impl RootNonExactFairState {
                 let owed = ((rate_u128 * overshoot) / 1_000_000_000u128) as u64;
                 let prev_carry = self.nonexact_carry_bytes.load(Ordering::Relaxed);
                 self.nonexact_carry_bytes.store(
-                    prev_carry.saturating_add(owed).min(carry_max),
+                    prev_carry
+                        .saturating_add(owed)
+                        .saturating_add(unclaimed_carry_in)
+                        .min(carry_max),
                     Ordering::Relaxed,
                 );
                 (ROOT_FAIR_LAG_WINDOW_NS, 0u64)
             } else {
                 let prev_carry = self.nonexact_carry_bytes.load(Ordering::Relaxed);
-                let draw = prev_carry.min(carry_drain_max);
+                let banked = prev_carry.saturating_add(unclaimed_carry_in).min(carry_max);
+                let draw = banked.min(carry_drain_max);
                 self.nonexact_carry_bytes
-                    .store(prev_carry.saturating_sub(draw), Ordering::Relaxed);
+                    .store(banked.saturating_sub(draw), Ordering::Relaxed);
                 (raw_elapsed_ns, draw)
             };
 
+        let base_epoch_cap = (((rate_u128 * (elapsed_ns as u128)) / 1_000_000_000u128)
+            .min(u32::MAX as u128) as u64)
+            .max(FRAME_BYTES);
         let raw_cap = ((rate_u128 * (elapsed_ns as u128)) / 1_000_000_000u128)
             .saturating_add(carry_draw as u128)
             .min(u32::MAX as u128) as u64;
         let new_cap = raw_cap.max(FRAME_BYTES);
+        let multi_worker_share_budget =
+            new_cap.min(base_epoch_cap.saturating_add(base_epoch_cap / 10));
 
         let denom = total_sticky.max(1);
         for id in 0..n_workers {
             let sticky = u64::from(self.worker_sticky_scratch[id].load(Ordering::Relaxed));
-            let share = if sticky > 0 {
-                let proportional = ((new_cap as u128) * (sticky as u128) / (denom as u128)) as u64;
-                proportional.max(FRAME_BYTES).min(new_cap)
-            } else {
+            let share = if sticky == 0 {
                 0
+            } else if sticky == denom {
+                new_cap
+            } else {
+                let proportional = ((multi_worker_share_budget as u128) * (sticky as u128)
+                    / (denom as u128)) as u64;
+                proportional.max(FRAME_BYTES).min(new_cap)
             };
             self.worker_fair_share[id].0.store(share, Ordering::Relaxed);
         }
@@ -459,22 +481,20 @@ impl RootNonExactFairState {
             .store(now_ns.saturating_add(EPOCH_DURATION_NS / 2), Ordering::Relaxed);
         self.total_active_flows
             .store(total_sticky.min(u32::MAX as u64) as u32, Ordering::Relaxed);
-        let surplus_budget = if bypass_armed {
-            stranded_peer_bytes
-                .max(prev_eff_cap.saturating_sub(total_granted))
-                .min(new_cap)
-        } else if bypass_grace {
-            stranded_peer_bytes
-                .max(prev_eff_cap.saturating_sub(total_granted))
-                .max(prev_surplus_budget)
-                .min(new_cap)
+        let surplus_budget = if bypass_armed || bypass_grace {
+            stranded_peer_bytes.min(new_cap)
         } else {
             0
         };
-        let worker_excess_cap = if surplus_budget == 0 {
+        if !bypass_armed && bypass_grace && surplus_budget == 0 {
+            bypass_grace = false;
+            self.bypass_grace_rotations_remaining
+                .store(0, Ordering::Relaxed);
+        }
+        let worker_excess_cap = if surplus_budget == 0 || claiming_workers == 0 {
             0
         } else {
-            (surplus_budget / claiming_workers.max(1))
+            (surplus_budget / claiming_workers)
                 .max(FRAME_BYTES)
                 .min(surplus_budget)
         };
@@ -520,6 +540,7 @@ impl RootNonExactFairState {
                 grace,
                 start,
                 bypass,
+                bypass_streak,
                 surplus_budget,
                 worker_excess_cap,
                 total_flows,
@@ -576,12 +597,31 @@ impl RootNonExactFairState {
                 full_share
             };
 
-            let bypass_open = now_ns >= grace && bypass && (is_residual || surplus_budget > 0);
-            let effective_limit = if bypass_open {
-                let per_worker_excess = if is_residual {
-                    surplus_budget.max(base_share)
+            let (scaled_surplus_budget, scaled_worker_excess_cap) = if is_residual {
+                let sb = (((surplus_budget as u128) * (effective_rate_bytes as u128))
+                    / (shaping_rate_bytes as u128))
+                    .min(effective_cap as u128) as u64;
+                let we_raw = (((worker_excess_cap as u128) * (effective_rate_bytes as u128))
+                    / (shaping_rate_bytes as u128))
+                    .min(effective_cap as u128) as u64;
+                let we = if worker_excess_cap > 0 {
+                    we_raw.max(min_bytes).min(sb)
                 } else {
-                    worker_excess_cap.min(surplus_budget)
+                    0
+                };
+                (sb, we)
+            } else {
+                (surplus_budget, worker_excess_cap)
+            };
+            let bypass_open = bypass && scaled_surplus_budget > 0;
+            let effective_limit = if bypass_open {
+                let fair_excess_cap = (base_share / 5).max(min_bytes).max(FRAME_BYTES);
+                let per_worker_excess = if bypass_streak >= ROOT_FAIR_BYPASS_SUSTAINED_STREAK {
+                    scaled_worker_excess_cap.min(scaled_surplus_budget)
+                } else {
+                    scaled_worker_excess_cap
+                        .min(scaled_surplus_budget)
+                        .min(fair_excess_cap)
                 };
                 base_share
                     .saturating_add(per_worker_excess)
@@ -608,13 +648,13 @@ impl RootNonExactFairState {
                 let rem = effective_limit.saturating_sub(used);
                 let primary_rem = base_share.saturating_sub(used);
                 let (take, excess_take, surplus_cur, surplus_used_bytes) =
-                    if bypass_open && !is_residual && requested > primary_rem && rem > primary_rem {
+                    if bypass_open && requested > primary_rem && rem > primary_rem {
                         let sc = self.epoch_bypass_surplus_used.0.load(Ordering::Acquire);
                         let (stag, sbytes) = PackedEpochGrant::unpack(sc);
                         if stag != tag {
                             continue 'attempt;
                         }
-                        let pool_rem = surplus_budget.saturating_sub(u64::from(sbytes));
+                        let pool_rem = scaled_surplus_budget.saturating_sub(u64::from(sbytes));
                         let capped_rem = rem.min(primary_rem.saturating_add(pool_rem));
                         let t = requested.min(capped_rem).min(u32::MAX as u64 - used);
                         (t, t.saturating_sub(primary_rem), sc, sbytes)
@@ -666,7 +706,7 @@ impl RootNonExactFairState {
                 {
                     if excess_take > 0 {
                         let sslot = &self.worker_surplus_grants[worker_id];
-                        for _ in 0..8 {
+                        for _ in 0..MAX_ROLLBACK_RETRIES {
                             let wcur = sslot.0.load(Ordering::Acquire);
                             let (wtag, wbytes) = PackedEpochGrant::unpack(wcur);
                             if wtag != tag {
@@ -694,29 +734,35 @@ impl RootNonExactFairState {
                 }
                 if excess_take > 0 {
                     // Roll back the surplus reservation on the same tag.
-                    for _ in 0..8 {
-                        let sc = self.epoch_bypass_surplus_used.0.load(Ordering::Acquire);
-                        let (stag, sbytes) = PackedEpochGrant::unpack(sc);
-                        if stag != tag {
-                            break;
-                        }
-                        let snext = PackedEpochGrant::pack(
-                            tag,
-                            sbytes.saturating_sub(excess_take as u32),
-                        );
-                        if self
-                            .epoch_bypass_surplus_used
-                            .0
-                            .compare_exchange_weak(sc, snext, Ordering::AcqRel, Ordering::Acquire)
-                            .is_ok()
-                        {
-                            break;
-                        }
-                    }
+                    Self::cas_sub_packed_grant(&self.epoch_bypass_surplus_used, tag, excess_take);
                 }
             }
         }
         Ok((requested, 0, 0))
+    }
+
+    #[inline]
+    fn cas_sub_packed_grant(slot: &PackedEpochGrant, tag: u32, delta: u64) -> u64 {
+        for _ in 0..MAX_ROLLBACK_RETRIES {
+            let cur = slot.0.load(Ordering::Acquire);
+            let (ctag, cbytes) = PackedEpochGrant::unpack(cur);
+            if ctag != tag || cbytes == 0 {
+                return 0;
+            }
+            let sub = delta.min(u64::from(cbytes)) as u32;
+            if sub == 0 {
+                return 0;
+            }
+            let next = PackedEpochGrant::pack(tag, cbytes - sub);
+            if slot
+                .0
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return u64::from(sub);
+            }
+        }
+        0
     }
 
     #[inline]
@@ -730,51 +776,17 @@ impl RootNonExactFairState {
         if bytes == 0 || tag == 0 {
             return;
         }
-        let mut surplus_to_refund = surplus_bytes;
-        if let Some(sslot) = self.worker_surplus_grants.get(worker_id) {
-            for _ in 0..8 {
-                let wcur = sslot.0.load(Ordering::Acquire);
-                let (wtag, wbytes) = PackedEpochGrant::unpack(wcur);
-                if wtag != tag || wbytes == 0 {
-                    break;
-                }
-                let max_refund = if surplus_bytes > 0 {
-                    surplus_bytes.min(u64::from(wbytes))
-                } else {
-                    bytes.min(u64::from(wbytes))
-                };
-                if max_refund == 0 {
-                    break;
-                }
-                let wnext = PackedEpochGrant::pack(tag, wbytes - max_refund as u32);
-                if sslot
-                    .0
-                    .compare_exchange_weak(wcur, wnext, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    surplus_to_refund = max_refund;
-                    break;
-                }
-            }
-        }
+        // Only credit `epoch_bypass_surplus_used` with the exact amount
+        // atomically debited from `worker_surplus_grants` so repeated refunds
+        // or CAS exhaustion never double-credit the shared surplus pool.
+        let req_surplus = if surplus_bytes > 0 { surplus_bytes } else { bytes };
+        let surplus_to_refund = self
+            .worker_surplus_grants
+            .get(worker_id)
+            .map(|sslot| Self::cas_sub_packed_grant(sslot, tag, req_surplus))
+            .unwrap_or(0);
         if surplus_to_refund > 0 {
-            for _ in 0..8 {
-                let sc = self.epoch_bypass_surplus_used.0.load(Ordering::Acquire);
-                let (stag, sbytes) = PackedEpochGrant::unpack(sc);
-                if stag != tag || sbytes == 0 {
-                    break;
-                }
-                let snext =
-                    PackedEpochGrant::pack(tag, sbytes.saturating_sub(surplus_to_refund as u32));
-                if self
-                    .epoch_bypass_surplus_used
-                    .0
-                    .compare_exchange_weak(sc, snext, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    break;
-                }
-            }
+            let _ = Self::cas_sub_packed_grant(&self.epoch_bypass_surplus_used, tag, surplus_to_refund);
         }
         let Some(slot) = self.worker_grants.get(worker_id) else {
             return;
@@ -885,6 +897,7 @@ impl SharedCoSRootLease {
         self.nonexact_fair.is_some()
     }
 
+    #[cfg(test)]
     #[inline]
     pub(in crate::afxdp) fn nonexact_global_active_flows(&self) -> u32 {
         self.nonexact_fair
@@ -893,6 +906,7 @@ impl SharedCoSRootLease {
             .unwrap_or(0)
     }
 
+    #[cfg(test)]
     #[inline]
     pub(in crate::afxdp) fn reserve_nonexact_share(
         &self,

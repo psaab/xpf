@@ -1716,6 +1716,7 @@ impl FlowCache {
     /// admitting rule: expiry can enable scheduled DENY/REJECTs or suppress
     /// scheduled PERMITs, while recovery can re-enable those permits and
     /// invalidate fail-closed DENYs admitted during the outage.
+    #[cfg(test)]
     #[inline]
     pub(super) fn lookup_counted_with_scheduler_expiry(
         &mut self,

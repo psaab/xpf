@@ -142,6 +142,7 @@ pub(super) fn submit_local(
                 residual_reservation,
                 bytes,
                 packets,
+                now_ns,
                 items,
             );
             // #1229 v7 + #5157: account per-bucket bytes for the
@@ -257,6 +258,7 @@ pub(super) fn submit_local(
                 root_ifindex,
                 queue_idx,
                 batch_bytes,
+                now_ns,
                 items,
                 &dropped[..dropped_len],
             );
@@ -295,6 +297,7 @@ pub(super) fn submit_local(
                 root_ifindex,
                 queue_idx,
                 batch_bytes,
+                now_ns,
                 items,
                 &dropped[..dropped_len],
             );
@@ -378,6 +381,7 @@ fn restore_cos_local_items(
     root_ifindex: i32,
     queue_idx: usize,
     batch_bytes: u64,
+    now_ns: u64,
     mut retry: VecDeque<TxRequest>,
     dropped_mirror: &[u16],
 ) -> VecDeque<TxRequest> {
@@ -398,6 +402,6 @@ fn restore_cos_local_items(
                 .saturating_add(retry_bytes);
         }
     }
-    refresh_cos_interface_activity(binding, root_ifindex);
+    refresh_cos_interface_activity(binding, root_ifindex, now_ns);
     retry
 }

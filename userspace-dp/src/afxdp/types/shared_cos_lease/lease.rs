@@ -730,6 +730,7 @@ impl SharedCoSQueueLease {
     /// if `worker_id` is out of range (in addition to the normal
     /// requested==0 / cap-reached paths). Caller passes the worker's
     /// stable id; the lease's per-worker arrays index by that id.
+    #[cfg(test)]
     pub(in crate::afxdp) fn acquire_v8(
         &self,
         worker_id: usize,
@@ -762,6 +763,7 @@ impl SharedCoSQueueLease {
     /// ensures a worker whose own fair share equals the class cap (e.g. a
     /// single-worker class at its configured rate) reports `ClassCap` with
     /// zero room rather than `ShareExhausted`.
+    #[cfg(test)]
     pub(in crate::afxdp) fn acquire_v8_with_room(
         &self,
         worker_id: usize,
@@ -776,6 +778,7 @@ impl SharedCoSQueueLease {
     /// `acquire_v8_with_room` plus `epoch_end_ns` when ending short on
     /// `ShareExhausted` or `ClassCap` (0 otherwise), so selectors can park
     /// directly to the next v8 epoch boundary instead of waking mid-epoch.
+    #[cfg(test)]
     pub(in crate::afxdp) fn acquire_v8_with_room_and_epoch_end(
         &self,
         worker_id: usize,
@@ -888,9 +891,17 @@ impl SharedCoSQueueLease {
                 if active {
                     let my_curr = my_pg.0.load(Ordering::Acquire);
                     let (my_curr_tag, my_consumed) = PackedEpochGrant::unpack(my_curr);
-                    if my_curr_tag == my_tag && (my_consumed as u64) < my_effective_share {
+                    if my_curr_tag == my_tag
+                        && (my_consumed as u64) < my_effective_share
+                        && !v8
+                            .epoch
+                            .class_cap_robbed_primary
+                            .0
+                            .load(Ordering::Relaxed)
+                    {
                         v8.epoch
                             .class_cap_robbed_primary
+                            .0
                             .store(true, Ordering::Relaxed);
                     }
                 }
@@ -1024,7 +1035,10 @@ impl SharedCoSQueueLease {
                 &mut total_granted,
                 &mut shortfall,
             );
-            if bypass_was_reason && total_granted > surplus_start_total {
+            let surplus_granted = total_granted.saturating_sub(surplus_start_total);
+            share_under_granted_room =
+                share_under_granted_room.saturating_sub(surplus_granted);
+            if bypass_was_reason && surplus_granted > 0 {
                 v8.epoch
                     .bypass_grace_use_count
                     .fetch_add(1, Ordering::Relaxed);
@@ -1314,11 +1328,7 @@ impl SharedCoSQueueLease {
     /// the cap and applied to `rate_bytes`. `None` without v8, with an empty
     /// cap, or when the seqlock read gives up (the caller then falls back).
     pub(in crate::afxdp) fn v8_worker_share_of_rate(&self, id: usize, rate_bytes: u64) -> Option<u64> {
-        let (cap, share, _grace, _tag) = self.snapshot_epoch_v8(id)?;
-        if cap == 0 {
-            return None;
-        }
-        Some((rate_bytes as u128 * share.min(cap) as u128 / cap as u128) as u64)
+        self.v8.as_ref()?.worker_share_of_rate(id, rate_bytes)
     }
 
     /// #19100 (test-only): publish an epoch's grant cap and worker `id`'s

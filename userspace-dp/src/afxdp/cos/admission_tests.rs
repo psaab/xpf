@@ -1802,6 +1802,190 @@ fn shared_exact_per_flow_cap_scales_with_active_shards() {
     );
 }
 
+#[test]
+fn mul_div_u64_and_refill_cos_tokens_u64_max_edges() {
+    // 64-bit fast path and u128 overflow fallback must agree with exact u128 math.
+    assert_eq!(mul_div_u64(1_000_000, 3, 4), 750_000);
+    assert_eq!(mul_div_u64(1_000_000, 4, 4), 1_000_000);
+    assert_eq!(
+        mul_div_u64(u64::MAX, u64::MAX - 1, u64::MAX),
+        u64::MAX - 1
+    );
+    assert_eq!(
+        mul_div_u64(u64::MAX, 1, 2),
+        ((u64::MAX as u128) / 2) as u64
+    );
+
+    // Seat 3 MEDIUM-2: refill_cos_tokens at u64::MAX elapsed x u64::MAX rate
+    // must saturate `added` without panicking or corrupting `remainder < 1e9`.
+    let mut tokens = 0u64;
+    let mut last_refill_ns = 1u64;
+    crate::afxdp::cos::token_bucket::refill_cos_tokens(
+        &mut tokens,
+        u64::MAX,
+        1_000_000,
+        &mut last_refill_ns,
+        u64::MAX,
+    );
+    assert_eq!(tokens, 1_000_000);
+    assert_eq!(last_refill_ns, u64::MAX);
+
+    // Sub-1e9 rate with huge elapsed (u64::MAX * 999_999_999 > u64::MAX * 1e9 / 2):
+    // `added_full` exceeds u64::MAX when rate = 999_999_999? Check boundary:
+    // (u64::MAX - 1) * 999_999_999 / 1e9 < u64::MAX, while rate = 2_000_000_000
+    // has added_full > u64::MAX and leftover_ns = 0.
+    let mut tokens2 = 0u64;
+    let mut last2 = 1u64;
+    crate::afxdp::cos::token_bucket::refill_cos_tokens(
+        &mut tokens2,
+        2_000_000_000,
+        500_000,
+        &mut last2,
+        u64::MAX,
+    );
+    assert_eq!(tokens2, 500_000);
+    assert_eq!(last2, u64::MAX);
+
+    // Fractional remainder preservation at low rate (8_000 B/s, 200 us = 1.6 B):
+    let mut tokens3 = 0u64;
+    let mut last3 = 1_000_000_000u64;
+    crate::afxdp::cos::token_bucket::refill_cos_tokens(
+        &mut tokens3,
+        8_000,
+        64_000,
+        &mut last3,
+        1_000_200_000,
+    );
+    assert_eq!(tokens3, 1);
+    assert_eq!(last3, 1_000_125_000, "0.6 B remainder must rewind 75 us");
+}
+
+#[test]
+fn cos_admission_limits_fused_matches_standalone_helpers() {
+    let mut root = test_cos_runtime_with_queues(
+        25_000_000_000 / 8,
+        vec![CoSQueueConfig {
+            queue_id: 3,
+            forwarding_class: "fused-check".into(),
+            priority: 3,
+            transmit_rate_bytes: 10_000_000_000 / 8,
+            guarantee_enabled: true,
+            exact: true,
+            surplus_sharing: false,
+            equal_flow_enforcement: false,
+            equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
+            surplus_weight: 1,
+            buffer_bytes: 8_000_000,
+            codel_target_ns: 0,
+        }],
+    );
+    let queue = &mut root.queues[0];
+    // 1. Non-flow-fair, owner-local.
+    let (buf, share) = cos_admission_limits_fused(queue, 0, 4);
+    assert_eq!(buf, cos_flow_aware_buffer_limit(queue, 0));
+    assert_eq!(share, cos_queue_flow_share_limit_with_active_shards(queue, buf, 0, 4));
+
+    // 2. Flow-fair, owner-local.
+    enable_test_flow_fair(queue);
+    test_flow_fair_state_mut(queue).active_flow_buckets = 3;
+    for b in 0..3 {
+        test_flow_fair_state_mut(queue).flow_bucket_bytes[b] = 1_500;
+    }
+    let (buf, share) = cos_admission_limits_fused(queue, 3, 4);
+    assert_eq!(buf, cos_flow_aware_buffer_limit(queue, 3));
+    assert_eq!(share, cos_queue_flow_share_limit_with_active_shards(queue, buf, 3, 4));
+
+    // 3. Flow-fair, shared_exact without lease.
+    queue.config.shared_exact = true;
+    let (buf, share) = cos_admission_limits_fused(queue, 3, 4);
+    assert_eq!(buf, cos_shared_exact_buffer_limit(queue, 3, 4));
+    assert_eq!(share, cos_queue_flow_share_limit_with_active_shards(queue, buf, 3, 4));
+}
+
+#[test]
+fn resolve_prepared_routing_decision_matches_step1_local_and_redirect() {
+    use crate::afxdp::BindingLiveState;
+    use crate::afxdp::cos::cross_binding::{
+        PreparedRoutingDecision, resolve_prepared_routing_decision,
+    };
+    use crate::afxdp::types::{
+        COS_FAST_QUEUE_INDEX_MISS, WorkerCoSInterfaceFastPath, WorkerCoSQueueFastPath,
+    };
+    use std::sync::Arc;
+
+    let live_w0 = Arc::new(BindingLiveState::new());
+    let live_w1 = Arc::new(BindingLiveState::new());
+
+    // Missing interface -> local only.
+    assert_eq!(
+        resolve_prepared_routing_decision(10, None, Some(0), 0, &live_w0),
+        PreparedRoutingDecision {
+            try_step1: false,
+            try_step2: false,
+        }
+    );
+
+    let mut queue_index_by_id = [COS_FAST_QUEUE_INDEX_MISS; 256];
+    queue_index_by_id[0] = 0;
+    queue_index_by_id[1] = 1;
+    queue_index_by_id[2] = 2;
+    let iface = WorkerCoSInterfaceFastPath {
+        tx_ifindex: 10,
+        default_queue_index: 0,
+        queue_index_by_id,
+        tx_owner_live: Some(Arc::clone(&live_w0)),
+        shared_root_lease: None,
+        shared_exact_backlog: None,
+        queue_fast_path: vec![
+            WorkerCoSQueueFastPath {
+                shared_exact: false,
+                owner_worker_id: 0,
+                owner_live: Some(Arc::clone(&live_w0)),
+                shared_queue_lease: None,
+                vtime_floor: None,
+            },
+            WorkerCoSQueueFastPath {
+                shared_exact: false,
+                owner_worker_id: 1,
+                owner_live: Some(Arc::clone(&live_w1)),
+                shared_queue_lease: None,
+                vtime_floor: None,
+            },
+            WorkerCoSQueueFastPath {
+                shared_exact: true,
+                owner_worker_id: 1,
+                owner_live: Some(Arc::clone(&live_w1)),
+                shared_queue_lease: None,
+                vtime_floor: None,
+            },
+        ],
+    };
+    assert!(
+        resolve_prepared_routing_decision(10, Some(&iface), Some(0), 0, &live_w0).is_local_only(),
+        "local owner queue on tx_ifindex must take local-only fast path"
+    );
+    assert_eq!(
+        resolve_prepared_routing_decision(10, Some(&iface), Some(1), 0, &live_w0),
+        PreparedRoutingDecision {
+            try_step1: true,
+            try_step2: false,
+        },
+        "remote owner non-shared-exact queue must redirect via Step 1"
+    );
+    assert!(
+        resolve_prepared_routing_decision(10, Some(&iface), Some(2), 0, &live_w0).is_local_only(),
+        "shared_exact queue on tx_ifindex must stay local"
+    );
+    assert_eq!(
+        resolve_prepared_routing_decision(99, Some(&iface), Some(2), 1, &live_w1),
+        PreparedRoutingDecision {
+            try_step1: false,
+            try_step2: true,
+        },
+        "shared_exact queue arriving on a different binding ifindex must redirect via Step 2"
+    );
+}
+
 proptest::proptest! {
     /// If integer division already gives each worker a full-frame share, its
     /// summed base stays within the configured value. When it does not, the

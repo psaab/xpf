@@ -180,6 +180,7 @@ fn apply_cos_send_result_counts_nonexact_bytes_when_exact_queue_backlogged() {
         ResidualSurplusReservation::default(),
         1500,
         1,
+        0,
         std::collections::VecDeque::new(),
     );
 
@@ -246,6 +247,7 @@ fn apply_cos_send_result_counts_nonexact_bytes_when_peer_exact_queue_backlogged(
         ResidualSurplusReservation::default(),
         1500,
         1,
+        0,
         std::collections::VecDeque::new(),
     );
 
@@ -376,6 +378,7 @@ fn apply_cos_send_result_counts_same_worker_sibling_exact_backlog() {
         ResidualSurplusReservation::default(),
         1500,
         1,
+        0,
         std::collections::VecDeque::new(),
     );
 
@@ -459,6 +462,7 @@ fn apply_cos_send_result_debits_shared_residual_surplus_budget() {
         reservation,
         1500,
         1,
+        0,
         std::collections::VecDeque::new(),
     );
 
@@ -486,6 +490,7 @@ fn apply_cos_send_result_debits_shared_residual_surplus_budget() {
         CoSServicePhase::Surplus,
         1500,
         zero_res,
+        0,
         0,
         0,
         std::collections::VecDeque::new(),
@@ -517,6 +522,7 @@ fn apply_cos_send_result_debits_shared_residual_surplus_budget() {
         teardown_res,
         1500,
         1,
+        0,
         std::collections::VecDeque::new(),
     );
     assert_eq!(
@@ -592,6 +598,7 @@ fn apply_cos_prepared_result_debits_shared_residual_surplus_budget() {
         reservation,
         1500,
         1,
+        0,
         std::collections::VecDeque::new(),
     );
 
@@ -618,6 +625,7 @@ fn apply_cos_prepared_result_debits_shared_residual_surplus_budget() {
         CoSServicePhase::Surplus,
         1500,
         zero_res,
+        0,
         0,
         0,
         std::collections::VecDeque::new(),
@@ -648,6 +656,7 @@ fn apply_cos_prepared_result_debits_shared_residual_surplus_budget() {
         teardown_res,
         1500,
         1,
+        0,
         std::collections::VecDeque::new(),
     );
     assert_eq!(
@@ -722,6 +731,7 @@ fn apply_cos_send_result_nonempty_retry_readds_restored_bytes() {
         ResidualSurplusReservation::default(),
         1500,
         1,
+        0,
         retry,
     );
 
@@ -803,6 +813,7 @@ fn apply_cos_prepared_result_nonempty_retry_readds_restored_bytes() {
         ResidualSurplusReservation::default(),
         1500,
         1,
+        0,
         retry,
     );
 
@@ -1318,7 +1329,7 @@ fn refresh_cos_interface_activity_publishes_exact_backlog_17186() {
     let fast_path = fast_interfaces.get(&42).expect("test fast path").clone();
     let mut binding = BindingWorker::new_for_cos_drain_test(0, 0, 42, root, fast_path);
     assert!(!shared_exact_backlog.has_peer_backlog(1), "precondition: nothing published yet");
-    refresh_cos_interface_activity(&mut binding, 42);
+    refresh_cos_interface_activity(&mut binding, 42, 0);
     assert!(
         shared_exact_backlog.has_peer_backlog(1),
         "whole-binding refresh must publish exact backlog for slot 0"

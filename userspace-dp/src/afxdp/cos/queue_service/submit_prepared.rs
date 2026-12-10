@@ -111,6 +111,7 @@ pub(super) fn submit_prepared(
                 residual_reservation,
                 bytes,
                 packets,
+                now_ns,
                 items,
             );
             if committed_len > 0 && sidecar_len > 0 {
@@ -215,6 +216,7 @@ pub(super) fn submit_prepared(
                 root_ifindex,
                 queue_idx,
                 batch_bytes,
+                now_ns,
                 items,
                 &dropped[..dropped_len],
             );
@@ -245,6 +247,7 @@ pub(super) fn submit_prepared(
                 root_ifindex,
                 queue_idx,
                 batch_bytes,
+                now_ns,
                 items,
                 &dropped[..dropped_len],
             );
@@ -316,6 +319,7 @@ fn restore_cos_prepared_items(
     root_ifindex: i32,
     queue_idx: usize,
     batch_bytes: u64,
+    now_ns: u64,
     mut retry: VecDeque<PreparedTxRequest>,
     dropped_prepared: &[u16],
 ) -> VecDeque<PreparedTxRequest> {
@@ -335,6 +339,6 @@ fn restore_cos_prepared_items(
                 .saturating_add(retry_bytes);
         }
     }
-    refresh_cos_interface_activity(binding, root_ifindex);
+    refresh_cos_interface_activity(binding, root_ifindex, now_ns);
     retry
 }

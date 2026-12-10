@@ -93,6 +93,7 @@ pub(in crate::afxdp) fn local_nonexact_active_flows_at(
 
 /// Publish this worker's active non-exact flow count to `shared_root_lease`
 /// only when changed (single Relaxed store on transition, zero traffic in steady state).
+#[cfg(test)]
 #[inline]
 pub(in crate::afxdp) fn publish_cos_nonexact_root_active_flows(root: &mut CoSInterfaceRuntime) {
     publish_cos_nonexact_root_active_flows_at(root, 0);

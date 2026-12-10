@@ -195,12 +195,30 @@ fn acquire_via_lease(
             .as_mut()
             .map(|ff| u32::from(ff.recent_active_flows_at(now_ns)))
             .unwrap_or(0);
-        let (granted, cause, room, epoch_end_ns) = lease.acquire_v8_with_room_epoch_and_flows(
-            worker_id,
-            now_ns,
-            requested,
-            recent_flows,
-        );
+        let (mut granted, mut cause, mut room, mut epoch_end_ns) = lease
+            .acquire_v8_with_room_epoch_and_flows(worker_id, now_ns, requested, recent_flows);
+        // Prevent small-lease (`max_total_leased == 4096`) multi-worker
+        // OutstandingCap deadlock: if this worker holds sub-frame tokens
+        // (`< 1500 B`) and its full top-up ask exceeded remaining outstanding
+        // room, retry for ONLY the exact shortfall needed to reach 1 MTU frame.
+        if granted == 0
+            && cause == AcquireV8ShortfallCause::OutstandingCap
+            && queue.hot.tokens < 1_500
+        {
+            let min_frame_need = (1_500 - queue.hot.tokens).min(requested);
+            if min_frame_need > 0 && min_frame_need < requested {
+                let retry = lease.acquire_v8_with_room_epoch_and_flows(
+                    worker_id,
+                    now_ns,
+                    min_frame_need,
+                    recent_flows,
+                );
+                granted = retry.0;
+                cause = retry.1;
+                room = retry.2;
+                epoch_end_ns = retry.3;
+            }
+        }
         let mut telemetry = CoSQueueLeaseAcquireTelemetry::default();
         telemetry.record_v8_grant(granted, cause, room, epoch_end_ns);
         (granted, telemetry)
@@ -397,33 +415,35 @@ pub(in crate::afxdp) fn refill_cos_tokens(
     }
     let elapsed_ns = now_ns - *last_refill_ns;
     let scaled = (elapsed_ns as u128) * (rate_bytes_per_sec as u128);
-    let added = (scaled / 1_000_000_000u128) as u64;
-    if added == 0 {
+    let added_full = scaled / 1_000_000_000u128;
+    if added_full == 0 {
         // No whole byte accrued this call. Leave `last_refill_ns`
         // untouched so the sub-byte credit keeps accumulating against
         // the original timestamp (advancing it here would discard it —
         // the #4261 dust bug for low-rate classes).
         return;
     }
+    let added = added_full.min(u64::MAX as u128) as u64;
     *tokens = tokens.saturating_add(added).min(burst_bytes);
     // #4261 (hb166 R-4) — carry the fractional remainder across refills.
-    // `added` floors the byte grant; advancing `last_refill_ns` fully to
+    // `added_full` floors the byte grant; advancing `last_refill_ns` fully to
     // `now_ns` would discard `scaled % 1e9` byte-nanoseconds of accrued-
     // but-ungranted credit EVERY refill. At 64 kbps (8000 B/s) on the
     // ~200 µs drain cadence that is added = 1.6 → 1 with 0.6 B dropped per
     // interval — a 37.5% shortfall the low-rate class never recovers.
     // Instead of advancing to `now_ns`, rewind by the time-equivalent of
     // the ungranted fraction so it stays on the clock for the next refill.
-    // `remainder` is the leftover byte-nanoseconds (`< 1e9`); dividing by
-    // the rate converts it back to the elapsed time not yet turned into a
-    // whole byte. Conservation: cumulative granted == floor(total_elapsed ×
-    // rate / 1e9), matching the #1630 byte-carry precedent one decade up.
-    // Bounds: `leftover_ns = remainder / rate ≤ elapsed_ns` (remainder ≤
-    // elapsed×rate), so `now_ns - leftover_ns` stays in
-    // `[*last_refill_ns, now_ns]` — the timestamp never moves backward and
-    // never overshoots. `rate_bytes_per_sec != 0` is guaranteed by the
-    // early return above, so the division is safe.
-    let remainder = scaled - (added as u128) * 1_000_000_000u128;
+    // `remainder` is computed from `added_full` (untruncated u128 quotient), so
+    // `remainder < 1e9` holds unconditionally across all `u64 x u64` inputs;
+    // dividing by `rate_bytes_per_sec` converts it back to elapsed time not yet
+    // turned into a whole byte. Conservation: cumulative granted ==
+    // floor(total_elapsed × rate / 1e9), matching the #1630 byte-carry
+    // precedent one decade up. Bounds: `leftover_ns = remainder / rate ≤
+    // elapsed_ns` (remainder ≤ elapsed×rate), so `now_ns - leftover_ns` stays
+    // in `[*last_refill_ns, now_ns]` — the timestamp never moves backward and
+    // never overshoots. `rate_bytes_per_sec != 0` is guaranteed by the early
+    // return above, so the division is safe.
+    let remainder = scaled - added_full * 1_000_000_000u128;
     // `remainder < 1_000_000_000`, so when `rate >= 1e9` the integer quotient
     // is identically 0 and otherwise a single 64-bit divide avoids `__udivti3`.
     let leftover_ns = if rate_bytes_per_sec >= 1_000_000_000 {

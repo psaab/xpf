@@ -201,12 +201,12 @@ fn root_nonexact_fair_work_conserving_bypass_when_peer_cpu_capped() {
         e2_w0 += cap;
     }
     // 25G * 200 us = 625,000 B -> base share = 312,500 B; worker 1 only used
-    // 15,000 B (stranding 297,500 B). Fair-bounded bypass protects worker 1's
-    // 15,000 B while letting worker 0 claim up to the stranded 297,500 B
-    // (total <= 610,000 B, > 550,000 B).
+    // 15,000 B (stranding 297,500 B). Fair-bounded bypass grants work-conserving
+    // surplus beyond 50% while enforcing the 1.20x per-worker ceiling
+    // (312,500 + 62,500 = 375,000 B) so one worker can never hog the class.
     assert!(
-        e2_w0 >= 550_000 && e2_w0 <= 610_000,
-        "work-conserving bypass_grace must grant peer's stranded capacity while protecting peer's consumed bytes (got {e2_w0})"
+        e2_w0 > 312_500 && e2_w0 <= 375_000,
+        "work-conserving bypass_grace must grant surplus beyond 50% within 1.20x ceiling (got {e2_w0})"
     );
 }
 
@@ -396,9 +396,11 @@ fn v8_bypass_protects_peer_primary_share_and_bounds_worker_excess() {
     let cap_e2 = v8.epoch.epoch_total_grant_cap.load(Ordering::Relaxed);
     let w1_share_e2 = v8.worker_fair_share[1].load(Ordering::Relaxed);
     let excess_cap_e2 = v8.epoch.bypass_worker_excess_cap.load(Ordering::Relaxed);
+    let fair_excess_e2 = (w1_share_e2 / 5).max(FRAME_BYTES);
+    let bounded_excess_e2 = excess_cap_e2.min(fair_excess_e2);
     assert!(
-        g1_e2 > w1_share_e2 && g1_e2 <= w1_share_e2.saturating_add(excess_cap_e2),
-        "worker 1 grant ({g1_e2}) must stay within share ({w1_share_e2}) + fair excess ({excess_cap_e2})"
+        g1_e2 > w1_share_e2 && g1_e2 <= w1_share_e2.saturating_add(bounded_excess_e2),
+        "worker 1 grant ({g1_e2}) must stay within share ({w1_share_e2}) + 1.20x fair excess ({bounded_excess_e2})"
     );
     assert!(
         g1_e2 < cap_e2 / 2,
@@ -472,11 +474,11 @@ fn root_nonexact_fair_bypass_bounds_worker_excess_and_protects_peers() {
     {
         w0_e2 += c;
     }
-    // Base share ~104 KB + fair 1/2 split of ~266 KB stranded (~133 KB) = ~237 KB,
-    // strictly below 300 KB (cannot hog 625 KB effective_cap!).
+    // Base share ~104,166 B + 1.20x fair-excess ceiling (~20,833 B) = ~125,000 B
+    // (cannot hog 625 KB effective_cap or 5.4x fair share!).
     assert!(
-        w0_e2 > 104_166 && w0_e2 <= 250_000,
-        "1-flow worker 0 must stay bounded at base_share + fair split of stranded bytes (got {w0_e2})"
+        w0_e2 > 104_166 && w0_e2 <= 126_000,
+        "1-flow worker 0 must stay bounded at <= 1.20x base_share during armed bypass (got {w0_e2})"
     );
     // Worker 2 (4 flows) must still retain its full primary share in epoch 2.
     let mut w2_e2 = 0u64;
@@ -491,5 +493,224 @@ fn root_nonexact_fair_bypass_bounds_worker_excess_and_protects_peers() {
     assert!(
         w2_e2 >= 400_000,
         "4-flow peer must retain its primary share during armed bypass (got {w2_e2})"
+    );
+}
+
+#[test]
+fn root_nonexact_fair_is_residual_bypass_enforces_pool_and_fair_excess_cap() {
+    // 25 Gbps root, 3 workers [1, 1, 4]. Epoch 1 runs at full 25G while worker 2
+    // consumes only 150,000 B (< 60% of 416,666 B) and workers 0 & 1 starve ->
+    // arms bypass. Epoch 2 runs under active exact traffic (`is_residual == true`,
+    // effective_rate = 5 Gbps = 1/5 of shaping rate -> effective_cap = 125,000 B,
+    // base_share for w0/w1 = 20,833 B). Both w0 and w1 must:
+    // (i) stay bounded by base_share + min(scaled_worker_excess, fair_excess_cap),
+    // (ii) debit the shared `epoch_bypass_surplus_used` pool (<= scaled_surplus_budget).
+    const RATE_25G: u64 = 25_000_000_000 / 8;
+    const RATE_5G: u64 = 5_000_000_000 / 8;
+    let lease = SharedCoSRootLease::new_with_workers(RATE_25G, 256 * 1024, 3, 2);
+    lease.publish_nonexact_active_flows(0, 1);
+    lease.publish_nonexact_active_flows(1, 1);
+    lease.publish_nonexact_active_flows(2, 4);
+
+    let t0 = 1_000_000_000u64;
+    let mut w2_e1 = 0u64;
+    while w2_e1 < 150_000 {
+        let (c, _) = lease
+            .reserve_nonexact_share(2, RATE_25G, t0, 30_000, 1_500)
+            .expect("w2 within share");
+        w2_e1 += c;
+    }
+    while lease
+        .reserve_nonexact_share(0, RATE_25G, t0, 32_000, 1_500)
+        .is_ok()
+    {}
+    while lease
+        .reserve_nonexact_share(1, RATE_25G, t0, 32_000, 1_500)
+        .is_ok()
+    {}
+
+    let t1 = t0 + EPOCH_DURATION_NS;
+    let mut w0_e2 = 0u64;
+    let mut w0_surplus = 0u64;
+    // Rotate into epoch 2 at exact t1 (200 us elapsed), then claim past grace.
+    if let Ok((c, _tag, s)) =
+        lease.reserve_nonexact_share_with_flows(0, RATE_5G, t1, 8_000, 1_500, 1)
+    {
+        w0_e2 += c;
+        w0_surplus += s;
+    }
+    let post_grace = t1 + EPOCH_DURATION_NS / 2 + 1;
+    while let Ok((c, _tag, s)) =
+        lease.reserve_nonexact_share_with_flows(0, RATE_5G, post_grace, 8_000, 1_500, 1)
+    {
+        w0_e2 += c;
+        w0_surplus += s;
+    }
+    assert!(lease.nonexact_bypass_grace_active_for_test());
+    // base_share = 20,833 B; 1.20x fair excess = 4,166 B -> max ~25,000 B.
+    assert!(
+        w0_e2 > 20_833 && w0_e2 <= 25_500,
+        "is_residual bypass must cap worker 0 at <= 1.20x residual base_share (got {w0_e2})"
+    );
+    assert!(
+        w0_surplus > 0,
+        "is_residual bypass must track excess in shared pool accounting"
+    );
+    let fair = lease.nonexact_fair.as_ref().expect("nonexact fair");
+    let (_tag, pool_used_after_w0) =
+        PackedEpochGrant::unpack(fair.epoch_bypass_surplus_used.0.load(Ordering::Acquire));
+    assert_eq!(
+        u64::from(pool_used_after_w0),
+        w0_surplus,
+        "is_residual bypass must charge shared epoch_bypass_surplus_used"
+    );
+}
+
+#[test]
+fn root_nonexact_fair_refund_surplus_empty_and_repeated_safe() {
+    // Regression for Seat 1 HIGH-2: refunding when `worker_surplus_grants` is
+    // empty (or refunding twice) must NEVER double-subtract from another
+    // worker's live reservation in shared `epoch_bypass_surplus_used`.
+    const RATE_25G: u64 = 25_000_000_000 / 8;
+    let lease = SharedCoSRootLease::new_with_workers(RATE_25G, 256 * 1024, 3, 2);
+    lease.publish_nonexact_active_flows(0, 1);
+    lease.publish_nonexact_active_flows(1, 1);
+    lease.publish_nonexact_active_flows(2, 4);
+
+    let t0 = 1_000_000_000u64;
+    let _ = lease.reserve_nonexact_share(2, RATE_25G, t0, 60_000, 1_500);
+    while lease
+        .reserve_nonexact_share(0, RATE_25G, t0, 32_000, 1_500)
+        .is_ok()
+    {}
+    while lease
+        .reserve_nonexact_share(1, RATE_25G, t0, 32_000, 1_500)
+        .is_ok()
+    {}
+
+    let t1 = t0 + EPOCH_DURATION_NS;
+    // Rotate into epoch 2 at exact t1, then claim past grace.
+    let mut w0_tag = 0u32;
+    let mut w0_surplus = 0u64;
+    if let Ok((_c, tag, s)) =
+        lease.reserve_nonexact_share_with_flows(0, RATE_25G, t1, 20_000, 1_500, 1)
+    {
+        w0_tag = tag;
+        w0_surplus += s;
+    }
+    let post_grace = t1 + EPOCH_DURATION_NS / 2 + 1;
+    // Worker 0 claims its primary share plus bypass surplus.
+    while let Ok((_c, tag, s)) =
+        lease.reserve_nonexact_share_with_flows(0, RATE_25G, post_grace, 20_000, 1_500, 1)
+    {
+        w0_tag = tag;
+        w0_surplus += s;
+    }
+    assert!(w0_surplus > 0 && w0_tag > 0);
+    // Worker 1 also claims bypass surplus.
+    let mut w1_surplus = 0u64;
+    while let Ok((_c, _tag, s)) =
+        lease.reserve_nonexact_share_with_flows(1, RATE_25G, post_grace, 20_000, 1_500, 1)
+    {
+        w1_surplus += s;
+    }
+    assert!(w1_surplus > 0);
+
+    let fair = lease.nonexact_fair.as_ref().expect("nonexact fair");
+    let (_t, used_before) =
+        PackedEpochGrant::unpack(fair.epoch_bypass_surplus_used.0.load(Ordering::Acquire));
+    assert_eq!(u64::from(used_before), w0_surplus + w1_surplus);
+
+    // Refund worker 0's surplus ONCE -> shared pool drops by w0_surplus only.
+    lease.refund_nonexact_share_with_surplus(0, w0_tag, w0_surplus, w0_surplus);
+    let (_t, used_after_first) =
+        PackedEpochGrant::unpack(fair.epoch_bypass_surplus_used.0.load(Ordering::Acquire));
+    assert_eq!(u64::from(used_after_first), w1_surplus);
+
+    // Refund worker 0 a SECOND time (worker_surplus_grants is now 0) -> MUST be a
+    // no-op on `epoch_bypass_surplus_used`, preserving worker 1's `w1_surplus`!
+    lease.refund_nonexact_share_with_surplus(0, w0_tag, w0_surplus, w0_surplus);
+    let (_t, used_after_second) =
+        PackedEpochGrant::unpack(fair.epoch_bypass_surplus_used.0.load(Ordering::Acquire));
+    assert_eq!(
+        u64::from(used_after_second),
+        w1_surplus,
+        "repeated/empty surplus refund must NEVER corrupt peer surplus accounting"
+    );
+}
+
+#[test]
+fn v8_and_root_fair_carry_bounds_multi_worker_fair_share() {
+    // Regression for A.2: when 2+ workers are active and cross-epoch carry
+    // inflates `new_cap` 2x-3x, each worker's published `worker_fair_share`
+    // stays capped at <= 1.10x nominal epoch rate while `epoch_total_grant_cap`
+    // retains full `new_cap` for delayed peers. Solo 1-worker keeps full `new_cap`.
+    const RATE_10G: u64 = 10_000_000_000 / 8; // 250,000 B / 200 us epoch
+    let base_epoch = 250_000u64;
+    let lease = SharedCoSQueueLease::new_v8(RATE_10G, 8 * 1024 * 1024, 2, 1);
+    lease.rehydrate_worker_active_count(0, 1);
+    lease.rehydrate_worker_active_count(1, 3);
+
+    // Bank 3 epochs of unclaimed credit via minimal claims.
+    for i in 1..=3u64 {
+        let _ = lease.acquire_v8(0, i * EPOCH_DURATION_NS, 1_500);
+    }
+    // Epoch 4: both workers active -> carry inflates `epoch_total_grant_cap`
+    // well above 2x base_epoch, but w0's 1/4 share must stay <= 1.10x * base/4.
+    let _ = lease.acquire_v8(0, 4 * EPOCH_DURATION_NS, 1_500);
+    let v8 = lease.v8.as_ref().expect("v8");
+    let cap_e4 = v8.epoch.epoch_total_grant_cap.load(Ordering::Relaxed);
+    let w0_share = v8.worker_fair_share[0].load(Ordering::Relaxed);
+    let w1_share = v8.worker_fair_share[1].load(Ordering::Relaxed);
+    assert!(
+        cap_e4 >= base_epoch * 2,
+        "premise: carry must inflate class cap >= 2x nominal (got {cap_e4})"
+    );
+    let max_multi_budget = base_epoch + base_epoch / 10;
+    assert_eq!(
+        w0_share,
+        max_multi_budget / 4,
+        "multi-worker 1-flow share must be capped at 1.10x nominal, not 2x-3x carry"
+    );
+    assert_eq!(w1_share, (max_multi_budget * 3) / 4);
+
+    // Solo active worker (worker 1 vacates): worker 0 keeps full `new_cap` carry recovery.
+    v8.worker_active_flow_buckets[1]
+        .0
+        .store(0, Ordering::Relaxed);
+    let _ = lease.acquire_v8(0, 5 * EPOCH_DURATION_NS, 1_500);
+    let _ = lease.acquire_v8(0, 6 * EPOCH_DURATION_NS, 1_500);
+    let cap_e6 = v8.epoch.epoch_total_grant_cap.load(Ordering::Relaxed);
+    let w0_solo_share = v8.worker_fair_share[0].load(Ordering::Relaxed);
+    assert!(cap_e6 > base_epoch * 2);
+    assert_eq!(
+        w0_solo_share, cap_e6,
+        "solo active worker must retain full carry recovery"
+    );
+
+    // RootNonExactFairState parity: multi-worker lag carry caps `worker_fair_share`
+    // at <= 1.10x nominal epoch rate while preserving full `epoch_cap_bytes`.
+    let root = SharedCoSRootLease::new_with_workers(RATE_10G, 256 * 1024, 2, 1);
+    root.publish_nonexact_active_flows(0, 1);
+    root.publish_nonexact_active_flows(1, 3);
+    let t0 = 1_000_000_000u64;
+    let _ = root.reserve_nonexact_share(0, RATE_10G, t0, 1_500, 1_500);
+    // 10-epoch lag -> regime 2 banks 2 epochs of carry into nonexact_carry_bytes.
+    let t1 = t0 + 10 * EPOCH_DURATION_NS;
+    let _ = root.reserve_nonexact_share(0, RATE_10G, t1, 1_500, 1_500);
+    // Next normal 1-epoch visit draws the banked 2-epoch carry -> cap = 3x base.
+    let t2 = t1 + EPOCH_DURATION_NS;
+    let _ = root.reserve_nonexact_share(0, RATE_10G, t2, 1_500, 1_500);
+    let fair = root.nonexact_fair.as_ref().expect("root fair");
+    let root_cap = fair.epoch_cap_bytes.load(Ordering::Relaxed);
+    let root_w0_share = fair.worker_fair_share[0].0.load(Ordering::Relaxed);
+    assert!(
+        root_cap >= base_epoch * 2,
+        "premise: root carry must inflate epoch_cap_bytes >= 2x nominal (got {root_cap})"
+    );
+    assert_eq!(
+        root_w0_share,
+        max_multi_budget / 4,
+        "root multi-worker 1-flow share must stay capped at 1.10x nominal"
     );
 }

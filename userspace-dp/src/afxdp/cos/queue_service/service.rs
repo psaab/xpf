@@ -97,7 +97,7 @@ pub(super) fn service_exact_local_queue_direct(
                     dropped_bytes,
                 );
             }
-            refresh_cos_interface_activity_on_cos(&mut binding.cos, root_ifindex, Some(binding.slot));
+            refresh_cos_interface_activity_on_cos(&mut binding.cos, root_ifindex, Some(binding.slot), now_ns);
             binding.live.tx_errors.fetch_add(1, Ordering::Relaxed);
             // #710: the scratch-build fell through `ExactCoSScratchBuild::Drop`
             // with a frame-level error (capacity or slice). Subset of
@@ -118,7 +118,7 @@ pub(super) fn service_exact_local_queue_direct(
                     dropped_bytes,
                 );
             }
-            refresh_cos_interface_activity_on_cos(&mut binding.cos, root_ifindex, Some(binding.slot));
+            refresh_cos_interface_activity_on_cos(&mut binding.cos, root_ifindex, Some(binding.slot), now_ns);
             binding
                 .live
                 .mirror_drops_tx_frame_reserve
@@ -213,7 +213,7 @@ pub(super) fn service_exact_local_queue_direct(
             &mut binding.tx_pipeline.free_tx_frames,
             &mut binding.scratch.scratch_exact_local_tx,
         );
-        refresh_cos_interface_activity_on_cos(&mut binding.cos, root_ifindex, Some(binding.slot));
+        refresh_cos_interface_activity_on_cos(&mut binding.cos, root_ifindex, Some(binding.slot), now_ns);
         // #4971: expected TX backpressure — lock-free status, no mutex.
         binding
             .live
@@ -272,6 +272,7 @@ pub(super) fn service_exact_local_queue_direct(
         queue_idx,
         sent_packets,
         sent_bytes,
+        now_ns,
     );
     maybe_wake_tx_or_defer_fields(
         &binding.live,
@@ -370,7 +371,7 @@ fn service_exact_local_queue_direct_flow_fair(
                     dropped_bytes,
                 );
             }
-            refresh_cos_interface_activity_on_cos(&mut binding.cos, root_ifindex, Some(binding.slot));
+            refresh_cos_interface_activity_on_cos(&mut binding.cos, root_ifindex, Some(binding.slot), now_ns);
             binding.live.tx_errors.fetch_add(1, Ordering::Relaxed);
             // #710: the scratch-build fell through `ExactCoSScratchBuild::Drop`
             // with a frame-level error (capacity or slice). Subset of
@@ -391,7 +392,7 @@ fn service_exact_local_queue_direct_flow_fair(
                     dropped_bytes,
                 );
             }
-            refresh_cos_interface_activity_on_cos(&mut binding.cos, root_ifindex, Some(binding.slot));
+            refresh_cos_interface_activity_on_cos(&mut binding.cos, root_ifindex, Some(binding.slot), now_ns);
             binding
                 .live
                 .mirror_drops_tx_frame_reserve
@@ -492,7 +493,7 @@ fn service_exact_local_queue_direct_flow_fair(
                 &mut binding.scratch.scratch_local_tx,
             );
         }
-        refresh_cos_interface_activity_on_cos(&mut binding.cos, root_ifindex, Some(binding.slot));
+        refresh_cos_interface_activity_on_cos(&mut binding.cos, root_ifindex, Some(binding.slot), now_ns);
         // #4971: expected TX backpressure — lock-free status, no mutex.
         binding
             .live
@@ -548,6 +549,7 @@ fn service_exact_local_queue_direct_flow_fair(
         queue_idx,
         sent_packets,
         sent_bytes,
+        now_ns,
     );
     maybe_wake_tx_or_defer_fields(
         &binding.live,

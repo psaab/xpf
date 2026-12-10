@@ -49,6 +49,7 @@ use crate::afxdp::{MmapArea, RewriteDescriptor, UserspaceDpMeta, XdpDesc};
 /// A pure single-sided NPTv6 rewrite leaves the L4 checksum untouched;
 /// when it composes with DNAT and both address slots are present, the
 /// DNAT-side delta is folded instead of being blanket-skipped.
+#[cfg(test)]
 #[inline]
 pub(in crate::afxdp) fn apply_rewrite_descriptor(
     area: &MmapArea,

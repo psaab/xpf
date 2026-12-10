@@ -219,6 +219,12 @@ pub(super) struct PaddedAtomicU32(pub(super) AtomicU32);
 const _: () = assert!(core::mem::align_of::<PaddedAtomicU32>() == 64);
 const _: () = assert!(core::mem::size_of::<PaddedAtomicU32>() == 64);
 
+#[repr(align(64))]
+pub(super) struct PaddedAtomicBool(pub(super) AtomicBool);
+
+const _: () = assert!(core::mem::align_of::<PaddedAtomicBool>() == 64);
+const _: () = assert!(core::mem::size_of::<PaddedAtomicBool>() == 64);
+
 impl PackedEpochGrant {
     // pub(super): pack/unpack/new called from `lease.rs` and
     // `rotate_epoch_v8.rs`. `store_for_new_epoch` retained at its
@@ -256,6 +262,13 @@ pub(super) struct SharedCoSEpochState {
     /// rotation, where `elapsed` is bounded by `K × EPOCH_DURATION_NS`
     /// (#1630 cause-1 credit carry — was `rate × min(elapsed, EPOCH)`).
     pub(super) epoch_total_grant_cap: AtomicU64,
+    /// Tag-checked `(epoch_tag, share_budget)` denominator used to derive
+    /// `worker_fair_share[id]` (`new_cap` for a solo active worker, or
+    /// `min(new_cap, 1.10 * base_epoch_cap)` for 2+ active workers). Read by
+    /// `v8_worker_share_of_rate` so cross-epoch carry in `epoch_total_grant_cap`
+    /// never dilutes the reported fraction (`#19100`), while direct test writes
+    /// to `(epoch_total_grant_cap, worker_fair_share)` fall back to `cap`.
+    pub(super) epoch_share_budget: PackedEpochGrant,
     /// #1630 (cause-1): ROTATION-PRIVATE bounded credit deficit (bytes).
     ///
     /// Holds the rate credit a lagged rotation could not grant in full
@@ -312,14 +325,20 @@ pub(super) struct SharedCoSEpochState {
     /// bypass (`surplus_budget / claiming_workers`, `u64::MAX` sentinel when
     /// not rotation-armed).
     pub(super) bypass_worker_excess_cap: AtomicU64,
+    /// Consecutive rotations on which bypass armed without `robbed_primary`.
+    /// Transient dips (`streak < 3`) clamp per-worker excess to `1.20x` fair
+    /// share; sustained CPU/source-bound peers (`streak >= 3`) unlock full
+    /// peer-protected `bypass_worker_excess_cap`.
+    pub(super) bypass_sustained_streak: AtomicU32,
     /// Tag-checked `(epoch_tag, used_bytes)` consumed from `bypass_surplus_budget`
     /// in the current epoch; cache-line-isolated via `PackedEpochGrant`.
     pub(super) bypass_surplus_used: PackedEpochGrant,
     /// Set whenever an active worker hits `ClassCap` while still below its own
     /// `my_effective_share`; rotation swaps it to `false` and immediately
     /// disarms bypass so a recovering peer can never be trapped in a `ClassCap`
-    /// starvation spiral.
-    pub(super) class_cap_robbed_primary: AtomicBool,
+    /// starvation spiral. Isolated on its own 64-byte cache line so hot-path
+    /// writes never false-share with read-mostly seqlock fields.
+    pub(super) class_cap_robbed_primary: PaddedAtomicBool,
     /// Cross-epoch give-back bytes returned by `release_unused_v8` after
     /// the granting epoch already rotated. Cache-line-isolated so rare
     /// cross-epoch returns never bounce `packed_granted`/`epoch_seq`; drained
@@ -337,6 +356,7 @@ impl SharedCoSEpochState {
             epoch_seq: AtomicU64::new(0),
             epoch_start_ns: AtomicU64::new(0),
             epoch_total_grant_cap: AtomicU64::new(0),
+            epoch_share_budget: PackedEpochGrant::new(),
             epoch_carry_bytes: AtomicU64::new(0),
             epoch_grace_expires_ns: AtomicU64::new(0),
             packed_granted: PackedEpochGrant::new(),
@@ -347,11 +367,47 @@ impl SharedCoSEpochState {
             bypass_grace_use_count: AtomicU64::new(0),
             bypass_surplus_budget: AtomicU64::new(u64::MAX),
             bypass_worker_excess_cap: AtomicU64::new(u64::MAX),
+            bypass_sustained_streak: AtomicU32::new(0),
             bypass_surplus_used: PackedEpochGrant::new(),
-            class_cap_robbed_primary: AtomicBool::new(false),
+            class_cap_robbed_primary: PaddedAtomicBool(AtomicBool::new(false)),
             pending_cross_epoch_return: PaddedAtomicU64(AtomicU64::new(0)),
             total_active_flows: AtomicU32::new(0),
         }
+    }
+}
+
+impl V8State {
+    #[inline]
+    pub(super) fn worker_share_of_rate(&self, id: usize, rate_bytes: u64) -> Option<u64> {
+        let share_slot = self.worker_fair_share.get(id)?;
+        for _ in 0..MAX_SEQ_SPINS {
+            let s1 = self.epoch.epoch_seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let cap = self.epoch.epoch_total_grant_cap.load(Ordering::Relaxed);
+            let share_budget_packed = self.epoch.epoch_share_budget.0.load(Ordering::Relaxed);
+            let share = share_slot.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = self.epoch.epoch_seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                let tag = (s1 >> 1) as u32;
+                let (b_tag, b_bytes) = PackedEpochGrant::unpack(share_budget_packed);
+                let b_u64 = u64::from(b_bytes);
+                let denom = if b_tag == tag && b_u64 > 0 && b_u64 <= cap && share <= b_u64 {
+                    b_u64
+                } else {
+                    cap
+                };
+                if denom == 0 {
+                    return None;
+                }
+                return Some((rate_bytes as u128 * share.min(denom) as u128 / denom as u128) as u64);
+            }
+            core::hint::spin_loop();
+        }
+        None
     }
 }
 

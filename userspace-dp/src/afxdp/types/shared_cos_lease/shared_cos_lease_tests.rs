@@ -2372,10 +2372,11 @@ fn v8_equal_flow_mode_never_banks_unclaimed_budget() {
 fn v8_unclaimed_carry_redeals_flow_proportionally_across_workers() {
     // Two workers, one flow each (5,000 B/epoch share at 50 MB/s →
     // 10,000 B/epoch cap). Worker 1 misses epoch 1 entirely (sampling
-    // loss); its unclaimed share banks. Epoch 2's cap = 10,000 + 5,000
-    // and the share formula re-deals it 50/50 — BOTH workers' epoch-2
-    // shares are 7,500, preserving flow-proportional isolation (the
-    // carried budget is not first-come-first-served).
+    // loss); its unclaimed 5,000 B banks so epoch 2's class cap is 15,000 B.
+    // With 2+ active workers, per-worker primary shares are bounded to at most
+    // 1.10x nominal epoch rate (11,000 B split 50/50 → 5,500 B each) so
+    // cross-epoch carry cannot spike a single epoch by 2x-3x while the
+    // remaining 4,000 B stays banked and drains smoothly over subsequent epochs.
     let lease = SharedCoSQueueLease::new_v8(50_000_000, 256 * 1024, 2, 1);
     lease.rehydrate_worker_active_count(0, 1);
     lease.rehydrate_worker_active_count(1, 1);
@@ -2384,10 +2385,16 @@ fn v8_unclaimed_carry_redeals_flow_proportionally_across_workers() {
     // Worker 1 never acquires in epoch 1. Epoch 2:
     let g0_e2 = lease.acquire_v8(0, 2 * EPOCH_DURATION_NS, 50_000);
     let g1_e2 = lease.acquire_v8(1, 2 * EPOCH_DURATION_NS, 50_000);
+    let v8 = lease.v8.as_ref().expect("v8");
+    assert_eq!(
+        v8.epoch.epoch_total_grant_cap.load(Ordering::Relaxed),
+        15_000,
+        "epoch 2 class cap must preserve full banked carry"
+    );
     assert_eq!(
         (g0_e2, g1_e2),
-        (7_500, 7_500),
-        "epoch 2 re-deals the banked 5,000 flow-proportionally"
+        (5_500, 5_500),
+        "epoch 2 re-deals banked carry flow-proportionally within the 1.10x multi-worker share cap"
     );
 }
 

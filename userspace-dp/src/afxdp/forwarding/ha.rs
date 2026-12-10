@@ -512,6 +512,7 @@ pub(in crate::afxdp) fn cached_flow_decision_invalid_reason_for_flow(
 /// per packet. Evaluated only when the destination-owner arm is reached
 /// (ForwardCandidate on a clustered node); the RG-activeness half of that arm
 /// is still judged per packet against `ha_state`.
+#[cfg(test)]
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(in crate::afxdp) fn cached_flow_decision_invalid_reason_for_cached_flow(
     forwarding: &ForwardingState,
@@ -544,6 +545,7 @@ pub(in crate::afxdp) fn cached_flow_decision_invalid_reason_for_cached_flow(
     )
 }
 
+#[cfg(test)]
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(in crate::afxdp) fn cached_flow_decision_invalid_reason_for_cached_flow_with_egress_rg(
     forwarding: &ForwardingState,

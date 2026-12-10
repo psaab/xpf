@@ -2890,7 +2890,9 @@ fn pre_cache_learn_skips_sharded_map_inside_dedup_interval_14945() {
         let mut dedup = LearnedNeighborDedup::default();
 
         // First packet: full learn lands under the logical ifindex.
-        let flow = stage_parse_flow_and_learn(&area, desc, &frame, meta, true, t0, &mut dedup, ctx);
+        let flow = stage_parse_flow_and_learn(
+            &area, desc, &frame, meta, true, t0, &mut dedup, ctx, None,
+        );
         assert!(flow.is_some(), "fixture frame must parse to a flow");
         assert_eq!(
             neighbors.get(&(12, src_ip)).map(|e| e.mac),
@@ -2910,7 +2912,9 @@ fn pre_cache_learn_skips_sharded_map_inside_dedup_interval_14945() {
         neighbors.remove(&(11, src_ip));
         let repeat_ns = t0 + super::sharded_neighbor::RX_LEARNED_NEIGHBOR_REFRESH_INTERVAL_NS / 2;
         let flow =
-            stage_parse_flow_and_learn(&area, desc, &frame, meta, true, repeat_ns, &mut dedup, ctx);
+            stage_parse_flow_and_learn(
+                &area, desc, &frame, meta, true, repeat_ns, &mut dedup, ctx, None,
+            );
         assert!(flow.is_some());
         assert!(
             neighbors.get(&(12, src_ip)).is_none() && neighbors.get(&(11, src_ip)).is_none(),
@@ -2927,7 +2931,7 @@ fn pre_cache_learn_skips_sharded_map_inside_dedup_interval_14945() {
         // recreates the entry.
         let refresh_ns = t0 + super::sharded_neighbor::RX_LEARNED_NEIGHBOR_REFRESH_INTERVAL_NS + 1;
         let flow = stage_parse_flow_and_learn(
-            &area, desc, &frame, meta, true, refresh_ns, &mut dedup, ctx,
+            &area, desc, &frame, meta, true, refresh_ns, &mut dedup, ctx, None,
         );
         assert!(flow.is_some());
         assert_eq!(
@@ -6090,6 +6094,7 @@ mod pptp_dispatch_join_tests_7699 {
             super::super::neighbor::monotonic_nanos(),
             &mut last_learned,
             ctx,
+            None,
         )
     }
 

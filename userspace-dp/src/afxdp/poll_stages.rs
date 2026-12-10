@@ -699,7 +699,7 @@ pub(super) fn stage_wg_decap(
 /// Side effects: `worker_ctx.dynamic_neighbors` (interior mut),
 /// `last_learned_neighbor` (caller's &mut), kernel neighbor table.
 #[inline]
-#[cfg(test)]
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(super) fn stage_parse_flow_and_learn(
     area: &MmapArea,
     desc: XdpDesc,
@@ -709,33 +709,12 @@ pub(super) fn stage_parse_flow_and_learn(
     now_ns: u64,
     last_learned_neighbor: &mut LearnedNeighborDedup,
     worker_ctx: &WorkerContext,
+    out_l3_info: Option<&mut crate::afxdp::frame::ParsedPacketL3Info>,
 ) -> Option<SessionFlow> {
-    stage_parse_flow_and_learn_with_l3_info(
-        area,
-        desc,
-        packet_frame,
-        meta,
-        learn_from_live_frame,
-        now_ns,
-        last_learned_neighbor,
-        worker_ctx,
-    )
-    .0
-}
-
-#[inline]
-#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
-pub(super) fn stage_parse_flow_and_learn_with_l3_info(
-    area: &MmapArea,
-    desc: XdpDesc,
-    packet_frame: &[u8],
-    meta: UserspaceDpMeta,
-    learn_from_live_frame: bool,
-    now_ns: u64,
-    last_learned_neighbor: &mut LearnedNeighborDedup,
-    worker_ctx: &WorkerContext,
-) -> (Option<SessionFlow>, crate::afxdp::frame::ParsedPacketL3Info) {
     let (flow, l3_info) = parse_session_flow_and_l3_info_from_bytes(packet_frame, meta);
+    if let Some(slot) = out_l3_info {
+        *slot = l3_info;
+    }
     // #7188: transit GRE has no 5-tuple identity, so #6837 leaves it FLOWLESS —
     // `metadata_tuple_complete` refuses protocol 47 on both arms. With
     // `gre-performance-acceleration` on, give it an identity keyed on the RFC
@@ -797,7 +776,7 @@ pub(super) fn stage_parse_flow_and_learn_with_l3_info(
     // #11053: capture happens only after the session/policy path admits the
     // packet. Capturing here teaches from a pre-policy segment, so a denied
     // Outgoing-Call-Reply could install attacker-chosen call IDs on the drain.
-    (flow, l3_info)
+    flow
 }
 
 /// Is this flow the PPTP control channel? (#7699)

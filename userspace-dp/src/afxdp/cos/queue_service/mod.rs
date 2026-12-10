@@ -97,9 +97,10 @@ use residual::{
     build_colocated_nonexact_turn_batch, nonexact_surplus_budget_under_exact_demand,
     reserve_nonexact_surplus_for_candidate, NonExactSurplusBudget,
 };
+#[cfg(test)]
+pub(in crate::afxdp) use root_fair_acquire::publish_cos_nonexact_root_active_flows;
 pub(in crate::afxdp) use root_fair_acquire::{
-    publish_cos_nonexact_root_active_flows, publish_cos_nonexact_root_active_flows_at,
-    select_nonexact_cos_guarantee_batch_into,
+    publish_cos_nonexact_root_active_flows_at, select_nonexact_cos_guarantee_batch_into,
 };
 use root_fair_acquire::{
     NonExactRootOutcome, acquire_exact_visit_root, acquire_nonexact_batch_root,

@@ -977,6 +977,7 @@ pub(in crate::afxdp) fn apply_direct_exact_send_result(
         queue_idx,
         sent_packets,
         sent_bytes,
+        0,
     );
 }
 
@@ -992,6 +993,7 @@ pub(in crate::afxdp) fn apply_direct_exact_send_result_fields(
     queue_idx: usize,
     sent_packets: u64,
     sent_bytes: u64,
+    now_ns: u64,
 ) {
     if let Some(root) = cos.cos_interfaces.get_mut(&root_ifindex) {
         apply_direct_exact_queue_accounting(root, queue_idx, sent_packets, sent_bytes);
@@ -1011,7 +1013,7 @@ pub(in crate::afxdp) fn apply_direct_exact_send_result_fields(
     {
         shared_queue_lease.consume(sent_bytes);
     }
-    refresh_cos_interface_activity_on_cos(cos, root_ifindex, Some(slot));
+    refresh_cos_interface_activity_on_cos(cos, root_ifindex, Some(slot), now_ns);
     if sent_packets > 0 {
         live.tx_packets.fetch_add(sent_packets, Ordering::Relaxed);
         live.tx_bytes.fetch_add(sent_bytes, Ordering::Relaxed);
@@ -1029,8 +1031,14 @@ pub(in crate::afxdp) fn apply_direct_exact_send_result_fields(
 pub(in crate::afxdp) fn refresh_cos_interface_activity(
     binding: &mut BindingWorker,
     root_ifindex: i32,
+    now_ns: u64,
 ) {
-    refresh_cos_interface_activity_on_cos(&mut binding.cos, root_ifindex, Some(binding.slot));
+    refresh_cos_interface_activity_on_cos(
+        &mut binding.cos,
+        root_ifindex,
+        Some(binding.slot),
+        now_ns,
+    );
 }
 
 /// #17186: field-split form for callers holding only `&mut WorkerCos`.
@@ -1047,6 +1055,7 @@ pub(in crate::afxdp) fn refresh_cos_interface_activity_on_cos(
     cos: &mut crate::afxdp::worker::WorkerCos,
     root_ifindex: i32,
     publish_slot: Option<u32>,
+    now_ns: u64,
 ) {
     let mut new_nonempty = 0usize;
     let mut new_runnable = 0usize;
@@ -1110,7 +1119,7 @@ pub(in crate::afxdp) fn refresh_cos_interface_activity_on_cos(
         }
         root.nonempty_queues = new_nonempty;
         root.runnable_queues = new_runnable;
-        super::queue_service::publish_cos_nonexact_root_active_flows(root);
+        super::queue_service::publish_cos_nonexact_root_active_flows_at(root, now_ns);
     }
     if let Some(slot) = publish_slot {
         publish_cos_exact_backlog_on_cos(cos, slot, root_ifindex);
@@ -1147,6 +1156,7 @@ pub(in crate::afxdp) fn refresh_cos_interface_activity_on_cos(
 // gone, so those items were already unrecoverable). Behavior is otherwise
 // identical; only the deque's ownership is threaded back out.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub(in crate::afxdp) fn apply_cos_send_result(
     binding: &mut BindingWorker,
     root_ifindex: i32,
@@ -1156,6 +1166,7 @@ pub(in crate::afxdp) fn apply_cos_send_result(
     residual_reservation: ResidualSurplusReservation,
     sent_bytes: u64,
     sent_packets: u64,
+    now_ns: u64,
     mut retry: VecDeque<TxRequest>,
 ) -> VecDeque<TxRequest> {
     // #4265 (R-2): the serviced queue's shared lease is debited in the
@@ -1272,7 +1283,7 @@ pub(in crate::afxdp) fn apply_cos_send_result(
             .and_then(|queue_fast| queue_fast.shared_queue_lease.as_ref());
         maybe_consume_exact_queue_lease(shared_queue_lease, phase, sent_bytes);
     }
-    refresh_cos_interface_activity(binding, root_ifindex);
+    refresh_cos_interface_activity(binding, root_ifindex, now_ns);
     // #4973: hand the drained deque back for batch-scratch reuse.
     retry
 }
@@ -1281,6 +1292,7 @@ pub(in crate::afxdp) fn apply_cos_send_result(
 // deque so the submit handler can reuse it as the per-worker Prepared batch
 // scratch. See `apply_cos_send_result` for the ownership rationale.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub(in crate::afxdp) fn apply_cos_prepared_result(
     binding: &mut BindingWorker,
     root_ifindex: i32,
@@ -1290,6 +1302,7 @@ pub(in crate::afxdp) fn apply_cos_prepared_result(
     residual_reservation: ResidualSurplusReservation,
     sent_bytes: u64,
     sent_packets: u64,
+    now_ns: u64,
     mut retry: VecDeque<PreparedTxRequest>,
 ) -> VecDeque<PreparedTxRequest> {
     // #4265 (R-2): the serviced queue's shared lease is debited in the
@@ -1408,7 +1421,7 @@ pub(in crate::afxdp) fn apply_cos_prepared_result(
             .and_then(|queue_fast| queue_fast.shared_queue_lease.as_ref());
         maybe_consume_exact_queue_lease(shared_queue_lease, phase, sent_bytes);
     }
-    refresh_cos_interface_activity(binding, root_ifindex);
+    refresh_cos_interface_activity(binding, root_ifindex, now_ns);
     // #4973: hand the drained deque back for batch-scratch reuse.
     retry
 }

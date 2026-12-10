@@ -1325,7 +1325,7 @@ impl FlowFairState {
     ///
     /// SAFETY contract (verified by the `flow_fair_state_tests` field-
     /// equivalence test and `cargo +nightly miri`):
-    ///   * Every one of the 14 fields is written exactly once below — keep
+    ///   * Every one of the 18 fields is written exactly once below — keep
     ///     this in lockstep with the struct definition and with `new()`.
     ///   * `flow_bucket_items` (`[VecDeque; N]`) and `pop_snapshot_stack`
     ///     (`Vec`) are NON-trivial types: a zeroed `Vec`/`VecDeque` is NOT a

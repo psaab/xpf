@@ -31,15 +31,21 @@ pub(super) fn claim_v8_bypass_surplus(
     total_granted: &mut u64,
     shortfall: &mut AcquireV8ShortfallCause,
 ) {
+    const BYPASS_SUSTAINED_STREAK_THRESHOLD: u32 = 3;
     let budget = v8.epoch.bypass_surplus_budget.load(Ordering::Acquire);
     let excess_cap = v8.epoch.bypass_worker_excess_cap.load(Ordering::Acquire);
-    let worker_bypass_cap = if excess_cap == u64::MAX {
-        my_effective_share
-            .saturating_add((my_effective_share / 5).max(FRAME_BYTES))
-            .min(cap)
+    let streak = v8.epoch.bypass_sustained_streak.load(Ordering::Acquire);
+    let fair_excess_cap = (my_effective_share / 5).max(FRAME_BYTES);
+    let bounded_excess_cap = if excess_cap == u64::MAX {
+        fair_excess_cap
+    } else if streak >= BYPASS_SUSTAINED_STREAK_THRESHOLD {
+        excess_cap
     } else {
-        my_effective_share.saturating_add(excess_cap).min(cap)
+        excess_cap.min(fair_excess_cap)
     };
+    let worker_bypass_cap = my_effective_share
+        .saturating_add(bounded_excess_cap)
+        .min(cap);
     loop {
         if *still_needed == 0 {
             break;

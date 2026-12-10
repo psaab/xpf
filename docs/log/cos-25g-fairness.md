@@ -372,3 +372,44 @@
   - `git diff --check cc86362a52` -> clean.
 - **Risk:**
   - Low. Zero fast-path locks or heap allocations; all batch-local memos live on the RX batch stack and never cache stale HA or forwarding state across batches; slab handle hints are strictly ABA-checked against `install_epoch` + key/alias equality + `has_shadowed_reverse_alias`; all struct size pins (`BindingLiveState=3136`, `SessionEntry=648`, `PreparedTxRequest=120`, `CoSPendingTxItem=128`) are unchanged.
+
+## Phase 5 Commit 3 — Unified Fold Cycle 1 (Review Fixes, Bounded Bypass/Carry Shares, Release Lint Hygiene)
+
+- **Timestamp:** 2026-12-10T08:54:00Z
+- **Action:**
+  - **A. Live-proven per-flow variance fixes (Seat 1 MEDIUM-5 + live `Q0`/`Q9`/`Q10`/`Q11`):**
+    - Enforced the `1.20x` per-worker fair-share excess ceiling (`fair_excess_cap = (share / 5).max(FRAME_BYTES)`) on transient bypass epochs (`streak < 3`) in BOTH `surplus_bypass.rs` and `root_fair.rs`, while allowing sustained (`streak >= 3`, >= 600 us) genuinely CPU/source-bound peers (`#18748`/`#19031` `V8UNDER`, `#19073` `SIM-NE1st`) to reclaim full peer-protected `stranded_peer_bytes / claiming_workers` without robbing peer `prev_grants`.
+    - Bounded multi-worker proportional `worker_fair_share` in BOTH `rotate_epoch_v8.rs` STEP 6 and `root_fair.rs` to at most `1.10x` nominal epoch rate (`multi_worker_share_budget = new_cap.min(base_epoch_cap + base_epoch_cap / 10)`) while keeping full `new_cap` in `epoch_total_grant_cap`/`epoch_cap_bytes` (solo active workers retain full `new_cap`). Published tag-checked `epoch_share_budget` (`PackedEpochGrant`) on `SharedCoSEpochState` and read it in `V8State::worker_share_of_rate` so cross-epoch carry never dilutes `#19100` colocated turn pace fractions while keeping direct-write seqlock unit tests intact.
+  - **B. Seat 1 review fixes (HIGH-1..3, MEDIUM-4/6/7, LOW-8..10):**
+    - `[HIGH-1]` Under `is_residual == true` in `root_fair.rs`, normalized `stranded_peer_bytes` to full `prev_cap` units at rotation, scaled `surplus_budget` and `worker_excess_cap` by `effective_rate_bytes / shaping_rate_bytes` (capped by `effective_cap`, floored at `min_bytes` when `worker_excess_cap > 0`), gated `bypass_open` on `scaled_surplus_budget > 0`, and enforced shared `epoch_bypass_surplus_used` pool accounting unconditionally across both residual and full-rate regimes. Added residual-only (`prev_eff_cap < prev_cap && !any_peer_cpu_bound_under_util`) 5% frame-rounding dust carry into `nonexact_carry_bytes`.
+    - `[HIGH-2]` In `RootNonExactFairState::refund_nonexact_share_with_surplus`, factored `cas_sub_packed_grant` (`MAX_ROLLBACK_RETRIES = 16`) so `epoch_bypass_surplus_used` is credited ONLY by the exact amount atomically debited from `worker_surplus_grants` (preventing double-subtraction on empty/repeated/contended refunds).
+    - `[HIGH-3]` In `rotate_epoch_v8.rs` STEP 2 & STEP 3.5, gated `active_by_worker`, `signaled_by_worker`, `stranded_peer_bytes`, and `claiming_workers` on sticky `live.max(prior_demand)` (clearing stale prior demand when `start == 0 || raw_elapsed_ns > 2 * EPOCH_DURATION_NS`).
+    - `[MEDIUM-4]` Stopped carrying stale `prev_surplus_budget` or `prev_cap - prev_granted` across decay rotations in both `rotate_epoch_v8.rs` and `root_fair.rs` (disarming cleanly if `stranded_peer_bytes == 0`), restricted `root_fair.rs` `stranded_peer_bytes` strictly to `< 60%` under-utilized demanding peers, and set `worker_excess_cap = 0` whenever `claiming_workers == 0`.
+    - `[MEDIUM-6]` Threaded `now_ns` into `refresh_cos_interface_activity_on_cos` / `refresh_cos_interface_activity` / `apply_direct_exact_send_result_fields` / `apply_cos_send_result` / `apply_cos_prepared_result` (`cos/tx_completion.rs` and `cos/queue_service/{service,service_prepared,submit_local,submit_prepared}.rs`) so `publish_cos_nonexact_root_active_flows_at(root, now_ns)` preserves recent active flows on mixed-queue roots.
+    - `[MEDIUM-7]` Isolated `class_cap_robbed_primary` in 64-byte-aligned `PaddedAtomicBool` (`epoch.rs`) with compile-time align/size assertions and a TTAS guard in `lease.rs`.
+    - `[LOW-8/9/10]` Reduced `share_under_granted_room` by `surplus_granted` after v8 bypass (`lease.rs`), raised `root_fair.rs` CAS rollback retry count to `MAX_ROLLBACK_RETRIES = 16`, updated stale `FlowFairState::new_boxed` doc comment (`14` -> `18` fields in `types/cos.rs`), and added a targeted 1-frame fallback in `cos/token_bucket.rs` preventing `max_total_leased == 4096` two-worker `OutstandingCap` sub-frame deadlock.
+  - **C. Seat 3 review fixes (release dead-code lint hygiene + `refill_cos_tokens` + admission dedup/tests):**
+    - Gated all newly test-only wrappers with `#[cfg(test)]` across `cos/admission.rs`, `forwarding/ha.rs`, `frame/rewrite/mod.rs`, `session/mod.rs`, `flow_cache.rs`, `cos/queue_service/{root_fair_acquire,mod}.rs`, `types/shared_cos_lease/{lease,root_fair}.rs`; folded `stage_parse_flow_and_learn_with_l3_info` back into `stage_parse_flow_and_learn(..., out_l3_info)` (`poll_stages.rs`, `poll_descriptor/mod.rs`) eliminating the wrapper while preserving the `#7699` PPTP guard (`descriptor_loop_resolves_the_pptp_data_channel_7699`).
+    - Fixed `refill_cos_tokens` (`cos/token_bucket.rs`) to compute `added_full = scaled / 1_000_000_000u128`, clamp `added = added_full.min(u64::MAX as u128) as u64`, and derive `remainder = scaled - added_full * 1_000_000_000u128` (`< 1e9` unconditionally across all `u64 x u64` inputs).
+    - Deduplicated `#[cfg(test)]` admission helpers in `cos/admission.rs` onto `cos_admission_limits_fused` / `cos_flow_share_limit_with_stats` / `cos_flow_aware_buffer_from_prospective` and added `debug_assert!(den > 0 && num <= den)` + doc comment to `mul_div_u64`.
+    - Added 6 fail-on-revert unit tests: `root_nonexact_fair_is_residual_bypass_enforces_pool_and_fair_excess_cap`, `root_nonexact_fair_refund_surplus_empty_and_repeated_safe`, `v8_and_root_fair_carry_bounds_multi_worker_fair_share`, `mul_div_u64_and_refill_cos_tokens_u64_max_edges`, `cos_admission_limits_fused_matches_standalone_helpers`, and `resolve_prepared_routing_decision_matches_step1_local_and_redirect`.
+- **File(s):**
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/{epoch.rs, lease.rs, root_fair.rs, rotate_epoch_v8.rs, surplus_bypass.rs, cos_25g_tests.rs, shared_cos_lease_tests.rs}`
+  - `userspace-dp/src/afxdp/types/cos.rs`
+  - `userspace-dp/src/afxdp/cos/{admission.rs, admission_tests.rs, token_bucket.rs, tx_completion.rs, tx_completion_tests.rs}`
+  - `userspace-dp/src/afxdp/cos/queue_service/{mod.rs, root_fair_acquire.rs, service.rs, service_prepared.rs, submit_local.rs, submit_prepared.rs}`
+  - `userspace-dp/src/afxdp/{flow_cache.rs, poll_stages.rs, poll_stages_tests.rs}`
+  - `userspace-dp/src/afxdp/forwarding/ha.rs`
+  - `userspace-dp/src/afxdp/frame/rewrite/mod.rs`
+  - `userspace-dp/src/afxdp/poll_descriptor/mod.rs`
+  - `userspace-dp/src/session/mod.rs`
+  - `docs/log/cos-25g-fairness.md`
+- **Validation:**
+  - VM `make lint-rust-baseline` + per-file `--release` JSON census: **0 new/increased warnings** across all touched files (`cos/admission.rs` 1->0, `session/mod.rs` 31->30, `root_fair.rs` 0, `lease.rs` 11==11, `flow_cache.rs` 7==7, `forwarding/ha.rs` 3==3, `frame/rewrite/mod.rs` 0; remaining baseline drift is strictly pre-existing in untouched files on `cc86362a52`).
+  - VM Release full suite (`tcp:xpf-testrunner`, skipping pre-existing `#19473` 2 `ct_slice_scan_18655` tests): **3,741 passed, 0 failed, 19 ignored** (78.74s).
+  - VM Debug targeted suite (all new + touched tests + size pins + PPTP guard + policer): **43 passed, 0 failed, 0 ignored** (2.27s).
+  - VM live `debug-leg-census.py`: `missing [<none>]`.
+  - VM `--with-git -- make test-git-leg`: **19/19 PASS**.
+  - Static gates: `debug-leg.tests` 2-col & `LC_ALL=C` sorted, `XPF_AUDIT_BASE_REF=cc86362a52 bash scripts/refactoring-audit-touched.sh` **0 floor crossings**, `close_keyword_lint.py` **0 refused**, `git diff --check cc86362a52..HEAD` clean.
+- **Risk:**
+  - Low. Zero fast-path locks or heap allocations; all layout pins (`BindingLiveState=3136`, `SessionEntry=648`, `PreparedTxRequest=120`, `CoSPendingTxItem=128`) and `#1183`/`#18748`/`#19025`/`#19031`/`#19073`/`#19100` invariants preserved.

@@ -144,7 +144,7 @@ use super::poll_stages::{
     SynCookieAckOutcome, ike_host_inbound_gate_context_with_ambiguous,
     reinject_ipsec_passthrough, screen_zone_roles_with_logical,
     stage_classify_fabric_ingress_with_overlay, stage_ipsec_passthrough_check_with_scope,
-    stage_link_layer_classify, stage_native_gre_decap, stage_parse_flow_and_learn_with_l3_info,
+    stage_link_layer_classify, stage_native_gre_decap, stage_parse_flow_and_learn,
     stage_screen_check_with_roles, stage_screen_syn_cookie_ack_on_session_miss_with_ambiguous,
     stage_wg_decap,
 };
@@ -1695,7 +1695,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // GRE guard at the original line 113 (neighbor learning uses
                 // the live UMEM Ethernet frame, so the source MAC is the
                 // outer host's and not the GRE tunnel egress).
-                let (mut flow, parsed_l3_info) = stage_parse_flow_and_learn_with_l3_info(
+                let mut parsed_l3_info = crate::afxdp::frame::ParsedPacketL3Info::default();
+                let mut flow = stage_parse_flow_and_learn(
                     area.area(),
                     desc,
                     packet_frame,
@@ -1704,6 +1705,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     now_ns,
                     &mut binding.last_learned_neighbor,
                     worker_ctx,
+                    Some(&mut parsed_l3_info),
                 );
                 // #7699 stage 7b: THE PPTP DATA-CHANNEL RESOLVE.
                 //

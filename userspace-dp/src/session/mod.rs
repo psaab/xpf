@@ -6367,6 +6367,7 @@ impl SessionTable {
     /// [`TcpHitSeq`] snapshot alongside the lazy #17268 handshake ACK
     /// provider. Updates TCP sequence/ack/window state inside the existing
     /// session-entry borrow(s) with zero extra `SessionKey` hashes.
+    #[cfg(test)]
     #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
     pub fn probe_hit_deferring_state_update_with_seq_verdict_lazy<F>(
         &mut self,

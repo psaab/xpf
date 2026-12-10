@@ -132,8 +132,14 @@ impl SharedCoSQueueLease {
         let active_by_worker = &mut scratch.active_by_worker;
         let prior_demand_max_flows = &mut scratch.prior_demand_max_flows;
         let just_ended_tag = (seq >> 1) as u32;
+        let raw_elapsed_ns = now_ns.saturating_sub(start);
+        let clear_prior_demand =
+            start == 0 || raw_elapsed_ns > EPOCH_DURATION_NS.saturating_mul(2);
 
         // STEP 2: swap event slots, track per-worker signal/demand flags.
+        // Gate activity and starvation on sticky `live.max(prior_demand)` so a
+        // low-sojourn worker that momentarily drained empty at rotation is not
+        // dropped before STEP 3.5 or STEP 6.
         let mut any_active_worker_signaled = false;
         for id in 0..n_workers {
             let old_starvation = v8.worker_starvation_events[id]
@@ -145,19 +151,21 @@ impl SharedCoSQueueLease {
                 .0
                 .swap(new_packed_zero, Ordering::AcqRel);
             let (old_demand_tag, old_demand_count) = PackedEpochGrant::unpack(old_demand);
-            let active = v8
+            let live = v8
                 .worker_active_flow_buckets
                 .get(id)
                 .map(|c| c.0.load(Ordering::Relaxed))
                 .unwrap_or(0);
-            active_by_worker[id] = active > 0;
-            demanded_by_worker[id] = old_demand_count > 0;
-            prior_demand_max_flows[id] = if old_demand_tag == just_ended_tag {
+            let prior_demand = if !clear_prior_demand && old_demand_tag == just_ended_tag {
                 old_demand_count
             } else {
                 0
             };
-            let signaled = active > 0 && old_starvation_count > 0;
+            let sticky = live.max(prior_demand);
+            active_by_worker[id] = sticky > 0;
+            demanded_by_worker[id] = old_demand_count > 0;
+            prior_demand_max_flows[id] = prior_demand;
+            let signaled = sticky > 0 && old_starvation_count > 0;
             signaled_by_worker[id] = signaled;
             any_active_worker_signaled |= signaled;
         }
@@ -227,7 +235,7 @@ impl SharedCoSQueueLease {
         // instead of dropping stale carry across an HA gap. Comparing raw
         // nanoseconds against the exact `K×EPOCH` and stall-window
         // thresholds closes both boundary holes.
-        let raw_elapsed_ns = now_ns.saturating_sub(start);
+        // `raw_elapsed_ns` was computed above STEP 2 from `now_ns.saturating_sub(start)`.
         // #15100 (A70-02): rate-relative lag window stored at lease
         // creation (fixed K×EPOCH OR one full frame's refill at this
         // rate). A self-parked low-rate class revisits after
@@ -415,6 +423,7 @@ impl SharedCoSQueueLease {
         let robbed_primary = v8
             .epoch
             .class_cap_robbed_primary
+            .0
             .swap(false, Ordering::AcqRel);
         let prev_bypass_rem = v8
             .epoch
@@ -428,6 +437,9 @@ impl SharedCoSQueueLease {
         if robbed_primary {
             v8.epoch
                 .bypass_grace_rotations_remaining
+                .store(0, Ordering::Release);
+            v8.epoch
+                .bypass_sustained_streak
                 .store(0, Ordering::Release);
             v8.epoch
                 .bypass_surplus_budget
@@ -446,11 +458,20 @@ impl SharedCoSQueueLease {
             v8.epoch
                 .bypass_grace_rotations_remaining
                 .store(2, Ordering::Release);
+            let streak = v8
+                .epoch
+                .bypass_sustained_streak
+                .load(Ordering::Relaxed)
+                .saturating_add(1)
+                .min(4);
+            v8.epoch
+                .bypass_sustained_streak
+                .store(streak, Ordering::Release);
             let surplus_budget = stranded_peer_bytes.min(new_cap);
-            let worker_excess_cap = if surplus_budget == 0 {
+            let worker_excess_cap = if surplus_budget == 0 || claiming_workers == 0 {
                 0
             } else {
-                (surplus_budget / claiming_workers.max(1))
+                (surplus_budget / claiming_workers)
                     .max(FRAME_BYTES)
                     .min(surplus_budget)
             };
@@ -471,20 +492,26 @@ impl SharedCoSQueueLease {
             }
         } else if prev_bypass_rem > 0 {
             let next = prev_bypass_rem - 1;
-            v8.epoch
-                .bypass_grace_rotations_remaining
-                .store(next, Ordering::Release);
-            if next > 0 {
-                let surplus_budget = stranded_peer_bytes
-                    .max(prev_cap.saturating_sub(prev_granted))
-                    .min(new_cap);
-                let worker_excess_cap = if surplus_budget == 0 {
+            let surplus_budget = stranded_peer_bytes.min(new_cap);
+            if next > 0 && surplus_budget > 0 {
+                let streak = v8
+                    .epoch
+                    .bypass_sustained_streak
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(1);
+                v8.epoch
+                    .bypass_sustained_streak
+                    .store(streak, Ordering::Release);
+                let worker_excess_cap = if claiming_workers == 0 {
                     0
                 } else {
-                    (surplus_budget / claiming_workers.max(1))
+                    (surplus_budget / claiming_workers)
                         .max(FRAME_BYTES)
                         .min(surplus_budget)
                 };
+                v8.epoch
+                    .bypass_grace_rotations_remaining
+                    .store(next, Ordering::Release);
                 v8.epoch
                     .bypass_surplus_budget
                     .store(surplus_budget, Ordering::Release);
@@ -492,6 +519,12 @@ impl SharedCoSQueueLease {
                     .bypass_worker_excess_cap
                     .store(worker_excess_cap, Ordering::Release);
             } else {
+                v8.epoch
+                    .bypass_sustained_streak
+                    .store(0, Ordering::Release);
+                v8.epoch
+                    .bypass_grace_rotations_remaining
+                    .store(0, Ordering::Release);
                 v8.epoch
                     .bypass_surplus_budget
                     .store(u64::MAX, Ordering::Release);
@@ -504,6 +537,9 @@ impl SharedCoSQueueLease {
                 .0
                 .store(new_packed_zero, Ordering::Release);
         } else {
+            v8.epoch
+                .bypass_sustained_streak
+                .store(0, Ordering::Release);
             v8.epoch
                 .bypass_surplus_budget
                 .store(u64::MAX, Ordering::Release);
@@ -522,10 +558,14 @@ impl SharedCoSQueueLease {
         // worker that demanded bytes in the just-ended epoch and momentarily
         // drained empty between RX polls never publishes `worker_fair_share = 0`.
         let mut total_flows_raw: u64 = 0;
+        let mut active_workers_count: u32 = 0;
         for (id, count_atom) in v8.worker_active_flow_buckets.iter().enumerate() {
             let live = count_atom.0.load(Ordering::Relaxed);
             let sticky = live.max(prior_demand_max_flows[id]);
             prior_demand_max_flows[id] = sticky;
+            if sticky > 0 {
+                active_workers_count = active_workers_count.saturating_add(1);
+            }
             total_flows_raw = total_flows_raw.saturating_add(u64::from(sticky));
         }
         let total_flows = total_flows_raw.max(1);
@@ -542,9 +582,33 @@ impl SharedCoSQueueLease {
         v8.epoch
             .epoch_grace_expires_ns
             .store(grace_ns, Ordering::Relaxed);
+        // When 2+ workers share the class, cap proportional per-worker primary
+        // shares to at most 1.10x nominal epoch rate while keeping full
+        // `new_cap` in `epoch_total_grant_cap`: cross-epoch `carry_draw` can
+        // otherwise balloon `new_cap` 2x-3x and let a 1-flow worker run away.
+        // A solo active worker (`active_workers_count <= 1`) keeps full `new_cap`.
+        let base_epoch_cap = base_cap.max(FRAME_BYTES);
+        let share_budget = if active_workers_count <= 1 {
+            new_cap
+        } else {
+            new_cap.min(base_epoch_cap.saturating_add(base_epoch_cap / 10))
+        };
+        v8.epoch
+            .epoch_share_budget
+            .0
+            .store(
+                PackedEpochGrant::pack(new_tag, share_budget.min(u32::MAX as u64) as u32),
+                Ordering::Relaxed,
+            );
         for (id, &sticky) in prior_demand_max_flows.iter().enumerate() {
             let my_count = u64::from(sticky);
-            let my_share = ((new_cap as u128) * (my_count as u128) / (total_flows as u128)) as u64;
+            let my_share = if my_count == 0 {
+                0
+            } else if active_workers_count <= 1 {
+                new_cap
+            } else {
+                ((share_budget as u128) * (my_count as u128) / (total_flows as u128)) as u64
+            };
             if let Some(share_atom) = v8.worker_fair_share.get(id) {
                 share_atom.store(my_share, Ordering::Relaxed);
             }
