@@ -2585,11 +2585,27 @@ fn enqueue_cos_item(
             (false, queue.queue_id(), recycle)
         } else {
             let queue_was_empty = cos_queue_is_empty(queue);
+            let prev_flow_buckets = queue
+                .flow_fair_state
+                .as_ref()
+                .map_or(0, |ff| ff.active_flow_buckets);
             queue.hot.queued_bytes = queue.hot.queued_bytes.saturating_add(item_len);
             cos_queue_push_back(queue, item);
             accepted_exact = queue.config.exact;
-            if accepted_exact {
+            let q_priority = queue.config.priority;
+            let flow_buckets_changed = queue
+                .flow_fair_state
+                .as_ref()
+                .map_or(0, |ff| ff.active_flow_buckets)
+                != prev_flow_buckets;
+            if accepted_exact
+                || (root.next_root_retry_ns > 0
+                    && (q_priority < root.next_root_retry_priority
+                        || item_len < root.next_root_retry_head_len))
+            {
                 root.next_root_retry_ns = 0;
+                root.next_root_retry_priority = u8::MAX;
+                root.next_root_retry_head_len = 0;
             }
             if queue_was_empty {
                 root.nonempty_queues = root.nonempty_queues.saturating_add(1);
@@ -2602,7 +2618,10 @@ fn enqueue_cos_item(
                 mark_cos_queue_runnable(queue);
             }
             let qid = queue.queue_id();
-            if !accepted_exact {
+            if !accepted_exact
+                && root.shared_root_lease.is_some()
+                && (queue_was_empty || flow_buckets_changed)
+            {
                 crate::afxdp::cos::queue_service::publish_cos_nonexact_root_active_flows(root);
             }
             (true, qid, None)

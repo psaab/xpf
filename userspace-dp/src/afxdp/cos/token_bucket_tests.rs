@@ -978,7 +978,9 @@ fn shared_exact_high_rate_v8_top_up_sizes_to_demand_while_low_rate_keeps_bank() 
     const RATE_100M: u64 = 100_000_000 / 8;
 
     let hi_lease = Arc::new(SharedCoSQueueLease::new_v8(RATE_24G, 4 * 1024 * 1024, 6, 5));
-    hi_lease.rehydrate_worker_active_count(0, 1);
+    for w in 0..6 {
+        hi_lease.rehydrate_worker_active_count(w, 1);
+    }
     let lo_lease = Arc::new(SharedCoSQueueLease::new_v8(RATE_100M, 512 * 1024, 2, 1));
     lo_lease.rehydrate_worker_active_count(0, 1);
 
@@ -1033,10 +1035,17 @@ fn shared_exact_high_rate_v8_top_up_sizes_to_demand_while_low_rate_keeps_bank() 
     root.queues[0].hot.queued_bytes = 24_000;
     root.queues[0].v_min.worker_id = 0;
     let _ = maybe_top_up_cos_queue_lease(&mut root.queues[0], Some(&hi_lease), NOW_NS);
-    let expected_hi = crate::afxdp::cos::queue_service::cos_guarantee_visit_cap_bytes() / 2;
+    let half_visit_cap = crate::afxdp::cos::queue_service::cos_guarantee_visit_cap_bytes() / 2;
+    let expected_share = hi_lease.v8_worker_expected_share(0);
+    let expected_hi = expected_share.max(32 * 1024).min(half_visit_cap);
     assert_eq!(
         root.queues[0].hot.tokens, expected_hi,
-        "24G shared_exact with 24 KB queued must size top-up to half visit cap ({expected_hi} B), not full 600 KB epoch lease"
+        "24G shared_exact with 24 KB queued must size top-up to worker fair share ({expected_hi} B), not half visit cap ({half_visit_cap} B) or full 600 KB epoch lease"
+    );
+    assert!(
+        root.queues[0].hot.tokens < half_visit_cap,
+        "6-worker 24G top-up ({}) must stay below 128 KiB half visit cap to avoid false starvation",
+        root.queues[0].hot.tokens
     );
 
     // Low-rate (< 2.5 Gbps) keeps the #1630 N-frame burst bank watermark.

@@ -665,6 +665,7 @@ pub(in crate::afxdp) fn cos_surplus_quantum_bytes(queue: &CoSQueueRuntime) -> u6
 pub(super) fn cos_surplus_quantum_bytes_scaled(
     queue: &CoSQueueRuntime,
     scale_by_flows: bool,
+    max_scaled_bytes: u64,
 ) -> u64 {
     let base = cos_surplus_quantum_bytes(queue);
     if scale_by_flows && !queue.config.exact {
@@ -674,6 +675,7 @@ pub(super) fn cos_surplus_quantum_bytes_scaled(
             .map(|ff| u64::from(ff.active_flow_buckets).clamp(1, 16))
             .unwrap_or(1);
         base.saturating_mul(local_flows)
+            .min(max_scaled_bytes.max(base))
     } else {
         base
     }

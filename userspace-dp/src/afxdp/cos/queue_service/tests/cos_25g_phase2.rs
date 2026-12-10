@@ -273,3 +273,228 @@ fn global_flow_share_scales_admission_buffer_and_drain_target_bps() {
     assert_eq!(target_w0, expected, "worker 0 drain target must divide by global_flows (4)");
     assert_eq!(target_w1, expected, "worker 1 drain target must divide by global_flows (4)");
 }
+
+#[test]
+fn return_unspent_batch_root_credit_clears_fair_tracking_when_tokens_zero() {
+    // Seat 2 B1: After a non-exact batch spends 100% of its root tokens
+    // (`root.tokens == 0`), `return_unspent_batch_root_credit` must STILL clear
+    // `nonexact_root_fair_tag`/`nonexact_root_fair_reserved` so a subsequent
+    // exact/colocated bailout with unspent `root.tokens > 0` does NOT refund
+    // the prior non-exact batch's `worker_grants`.
+    let now = 2_000_000_000u64;
+    let root_lease = Arc::new(SharedCoSRootLease::new_with_workers(
+        SHAPING_BYTES,
+        256 * 1024,
+        2,
+        1,
+    ));
+    root_lease.publish_nonexact_active_flows(0, 1);
+    root_lease.publish_nonexact_active_flows(1, 1);
+    let mut fast = test_cos_fast_interfaces(
+        IFX,
+        IFX,
+        NONEXACT_QUEUE,
+        vec![(NONEXACT_QUEUE, test_queue_fast_path(true, 0, None, None))],
+        None,
+        Some(root_lease.clone()),
+    );
+    let fast = fast.remove(&IFX).expect("fast");
+    let mut root = lab_runtime(&[], 256 * 1024);
+    root.shared_root_lease = Some(root_lease.clone());
+    apply_cos_queue_flow_fair_promotion(&mut root, &fast.queue_fast_path, 0);
+    let mut binding = BindingWorker::new_for_cos_drain_test(0, 0, IFX, root, fast);
+
+    // Reserve a non-exact share and spend all `root.tokens` (`root.tokens == 0`).
+    let (granted, tag) = root_lease
+        .reserve_nonexact_share(0, SHAPING_BYTES, now, 12_000, 1_500)
+        .expect("non-exact reserve");
+    let (_, before_bytes) = root_lease.nonexact_worker_grant_for_test(0);
+    assert_eq!(u64::from(before_bytes), granted);
+    {
+        let r = binding.cos.cos_interfaces.get_mut(&IFX).expect("root");
+        r.tokens = 0;
+        r.nonexact_root_fair_tag = tag;
+        r.nonexact_root_fair_reserved = granted;
+    }
+    return_unspent_batch_root_credit(&mut binding.cos, IFX);
+    let r = &binding.cos.cos_interfaces[&IFX];
+    assert_eq!(r.nonexact_root_fair_tag, 0);
+    assert_eq!(r.nonexact_root_fair_reserved, 0);
+
+    // Subsequent exact/colocated bailout returns unspent `root.tokens` without
+    // refunding the previously spent non-exact `worker_grants`.
+    let exact_take = root_lease.acquire(now, 6_000);
+    binding.cos.cos_interfaces.get_mut(&IFX).expect("root").tokens = exact_take;
+    return_unspent_batch_root_credit(&mut binding.cos, IFX);
+    let (_, after_bytes) = root_lease.nonexact_worker_grant_for_test(0);
+    assert_eq!(
+        u64::from(after_bytes),
+        granted,
+        "spent non-exact batch must not be refunded by a later exact bailout"
+    );
+}
+
+#[test]
+fn nonexact_quantum_scales_above_one_frame_with_configured_idle_exact_queues() {
+    // Seat 2 B3: On a production-like 25G root with configured-but-idle exact
+    // queues (Q10 24G) and a 4-flow non-exact queue (Q11), `select_cos_surplus_batch_filtered`
+    // must scale quantum above 1500 B and build a multi-frame batch instead of
+    // 1 packet per drain invocation.
+    let now = 2_000_000_000u64;
+    let root_burst = 256 * 1024u64;
+    let root_lease = Arc::new(SharedCoSRootLease::new_with_workers(
+        SHAPING_BYTES,
+        root_burst,
+        2,
+        1,
+    ));
+    let mut root = lab_runtime(&[24 * GBIT], root_burst);
+    root.shared_root_lease = Some(root_lease.clone());
+    let fast_queues = vec![
+        test_queue_fast_path(true, 0, None, None),
+        test_queue_fast_path(true, 0, None, None),
+    ];
+    apply_cos_queue_flow_fair_promotion(&mut root, &fast_queues, 0);
+    // Queue 0 (exact 24G) stays EMPTY (idle); Queue 1 (Q11) has 4 distinct flows.
+    let q_nonexact = &mut root.queues[1];
+    q_nonexact.hot.runnable = true;
+    for i in 0..8u16 {
+        let item = sim_item(NONEXACT_QUEUE, 40_000 + (i % 4), now);
+        q_nonexact.hot.queued_bytes += FRAME as u64;
+        cos_queue_push_back(q_nonexact, item);
+    }
+    root.nonempty_queues = 1;
+    root.runnable_queues = 1;
+    let mut local_scratch = VecDeque::new();
+    let mut prepared_scratch = VecDeque::new();
+    let batch = select_cos_surplus_batch_filtered(
+        &mut root,
+        now,
+        SurplusPass::Ordinary,
+        NonExactSurplusBudget::Unbounded,
+        RootGrantLimit::FULL,
+        &mut local_scratch,
+        &mut prepared_scratch,
+    )
+    .expect("non-exact batch selected");
+    assert!(
+        batch.batch_bytes() >= 4 * FRAME as u64,
+        "4-flow Q11 beside idle Q10 must scale quantum above 1 frame (got {} B)",
+        batch.batch_bytes()
+    );
+}
+
+#[test]
+fn release_cos_root_lease_clears_nonexact_active_flows_even_when_tokens_zero() {
+    // Seat 2 B5: On HA demote/rebind/teardown (`release_cos_root_lease_on_cos`),
+    // `worker_active_flows[worker_id]` must be zeroed even when `root.tokens == 0`.
+    let now = 2_000_000_000u64;
+    let root_lease = Arc::new(SharedCoSRootLease::new_with_workers(
+        SHAPING_BYTES,
+        256 * 1024,
+        2,
+        1,
+    ));
+    let mut fast = test_cos_fast_interfaces(
+        IFX,
+        IFX,
+        NONEXACT_QUEUE,
+        vec![(NONEXACT_QUEUE, test_queue_fast_path(true, 0, None, None))],
+        None,
+        Some(root_lease.clone()),
+    );
+    let fast = fast.remove(&IFX).expect("fast");
+    let mut root = lab_runtime(&[], 256 * 1024);
+    root.shared_root_lease = Some(root_lease.clone());
+    apply_cos_queue_flow_fair_promotion(&mut root, &fast.queue_fast_path, 1);
+    let mut binding = BindingWorker::new_for_cos_drain_test(1, 1, IFX, root, fast);
+    assert!(sim_enqueue(
+        &mut binding,
+        NONEXACT_QUEUE,
+        sim_item(NONEXACT_QUEUE, 40_001, now)
+    ));
+    assert_eq!(root_lease.nonexact_worker_active_flows_for_test(1), 1);
+    binding.cos.cos_interfaces.get_mut(&IFX).expect("root").tokens = 0;
+
+    crate::afxdp::cos::token_bucket::release_cos_root_lease_on_cos(&mut binding.cos, IFX);
+    assert_eq!(
+        root_lease.nonexact_worker_active_flows_for_test(1),
+        0,
+        "teardown must zero worker_active_flows even when root.tokens == 0"
+    );
+    assert_eq!(
+        binding.cos.cos_interfaces[&IFX].published_nonexact_active_flows,
+        0
+    );
+}
+
+#[test]
+fn next_root_retry_exempts_waking_parked_exact_and_clears_on_small_or_high_prio_arrival() {
+    // Seat 2 B6:
+    // (i) `cos_root_can_service_after_prime` must return true when
+    //     `next_root_retry_ns > now_ns` and a parked exact queue's wakeup tick
+    //     is due (`<= now_tick`).
+    // (ii) A smaller (64 B ACK) or higher-priority non-exact arrival must clear
+    //      `next_root_retry_ns = 0` immediately so it is not blocked behind a
+    //      stalled 1500 B low-priority retry wait.
+    let now = 2_000_000_000u64;
+    let mut root = lab_runtime(&[8 * GBIT], 64 * 1024);
+    let fast = test_cos_fast_interfaces(
+        IFX,
+        IFX,
+        NONEXACT_QUEUE,
+        vec![
+            (EXACT_QUEUE_IDS[0], test_queue_fast_path(true, 0, None, None)),
+            (NONEXACT_QUEUE, test_queue_fast_path(true, 0, None, None)),
+        ],
+        None,
+        None,
+    )
+    .remove(&IFX)
+    .expect("fast");
+    // Seed a parked exact queue whose wakeup tick is now due.
+    root.queues[0].hot.items.push_back(sim_item(EXACT_QUEUE_IDS[0], 30_001, now));
+    root.queues[0].hot.queued_bytes = FRAME as u64;
+    root.queues[0].hot.parked = true;
+    root.queues[0].hot.runnable = false;
+    root.queues[0].hot.next_wakeup_tick = cos_tick_for_ns(now);
+    root.nonempty_queues = 1;
+    root.next_root_retry_ns = now + 25_000;
+    root.next_root_retry_priority = 5;
+    root.next_root_retry_head_len = 1500;
+    assert!(
+        cos_root_can_service_after_prime(&root, now),
+        "waking parked exact queue must bypass non-exact next_root_retry_ns"
+    );
+
+    // Arriving 64 B non-exact packet clears `next_root_retry_ns` set by 1500 B wait.
+    let mut binding = BindingWorker::new_for_cos_drain_test(0, 0, IFX, root, fast);
+    assert!(sim_enqueue(
+        &mut binding,
+        NONEXACT_QUEUE,
+        sim_item_len(NONEXACT_QUEUE, 40_001, now, 64)
+    ));
+    assert_eq!(
+        binding.cos.cos_interfaces[&IFX].next_root_retry_ns, 0,
+        "smaller non-exact arrival (64 B < 1500 B) must clear next_root_retry_ns"
+    );
+
+    // Re-arm retry wait at priority 5, head_len 64, and lower queue 1 priority to 1:
+    // higher-priority arrival must also clear `next_root_retry_ns`.
+    {
+        let r = binding.cos.cos_interfaces.get_mut(&IFX).expect("root");
+        r.next_root_retry_ns = now + 25_000;
+        r.next_root_retry_priority = 5;
+        r.next_root_retry_head_len = 64;
+        r.queues[1].config.priority = 1;
+    }
+    assert!(sim_enqueue(
+        &mut binding,
+        NONEXACT_QUEUE,
+        sim_item_len(NONEXACT_QUEUE, 40_002, now, 1500)
+    ));
+    assert_eq!(
+        binding.cos.cos_interfaces[&IFX].next_root_retry_ns, 0,
+        "higher-priority non-exact arrival must clear next_root_retry_ns"
+    );
+}

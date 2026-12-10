@@ -680,8 +680,12 @@ pub(in crate::afxdp) struct CoSInterfaceRuntime {
     /// floor stays on for `COS_EXACT_FLOOR_HOLD_NS` after it.
     pub(in crate::afxdp) exact_work_seen_ns: u64,
     /// Sub-tick non-parking root retry deadline (0 = ready now) when root
-    /// refill wait is shorter than one 50 us wheel tick and exact floor is off.
+    /// refill wait is shorter than one 50 us wheel tick and exact floor is off,
+    /// plus the priority and head length of the stalled packet so higher-priority
+    /// or smaller arrivals clear the backoff immediately.
     pub(in crate::afxdp) next_root_retry_ns: u64,
+    pub(in crate::afxdp) next_root_retry_priority: u8,
+    pub(in crate::afxdp) next_root_retry_head_len: u64,
     /// Epoch tag + reserved bytes for the active non-exact root fair-share
     /// batch (refunded if unspent in `return_unspent_batch_root_credit`).
     pub(in crate::afxdp) nonexact_root_fair_tag: u32,
@@ -798,6 +802,12 @@ pub(in crate::afxdp) struct CoSInterfaceRuntime {
     /// tick OR a Phase-2 WRAP (`waterfill_epoch_wrap_pending`) with no V_min
     /// skip — NOT on every Phase-1 budget refill. Single-writer owner worker.
     pub(in crate::afxdp) waterfill_honored_epoch_bits: Vec<u64>,
+    /// Dedicated bitset (same ordinal layout as `waterfill_honored_epoch_bits`)
+    /// marking ONLY queues explicitly V_min-deferred in the current waterfill
+    /// epoch by `defer_v_min_skipped_waterfill_queue`, so a queue that returned
+    /// `Sent` after a partial pop with `consecutive_v_min_skips > 0` is never
+    /// misclassified as V_min-deferred.
+    pub(in crate::afxdp) waterfill_v_min_deferred_bits: Vec<u64>,
     /// #1628: completed waterfill epochs (Phase-1 budget refills) on this
     /// interface, THIS WORKER's view. Bumped at the lazy Phase-1 refill
     /// site. NOT a per-queue normalizer (the cross-worker SUM would be

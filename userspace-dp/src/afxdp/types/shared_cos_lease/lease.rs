@@ -1367,6 +1367,22 @@ impl SharedCoSQueueLease {
         v8.epoch.epoch_seq.store(seq | 1, Ordering::Release);
     }
 
+    #[inline]
+    pub(in crate::afxdp) fn v8_worker_expected_share(&self, id: usize) -> u64 {
+        if let Some(share) = self
+            .v8
+            .as_ref()
+            .and_then(|v| v.worker_fair_share.get(id))
+            .map(|s| s.load(Ordering::Relaxed))
+            && share > 0
+        {
+            return share;
+        }
+        let cap = ((self.config.rate_bytes as u128) * (EPOCH_DURATION_NS as u128)
+            / 1_000_000_000u128) as u64;
+        cap / (self.config.active_shards.max(1) as u64)
+    }
+
     /// #9117: the per-worker fair share this lease last published. Test-only
     /// accessor so a cell can assert the PRECONDITION of the mid-epoch-newcomer
     /// shape (share published as 0) rather than assuming its setup produced it.

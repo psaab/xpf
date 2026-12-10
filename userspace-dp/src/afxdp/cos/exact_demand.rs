@@ -11,25 +11,17 @@
 use crate::afxdp::types::{CoSInterfaceRuntime, ExactDemandQueueMask};
 
 use super::queue_ops::{
-    cos_exact_queue_demands_reservation, cos_exact_queue_runnable_v8_demands_reservation,
-    cos_exact_queue_v8_undergrant_demands_reservation,
+    cos_exact_queue_demands_reservation, cos_exact_queue_demands_reservation_fused,
 };
 
 /// Mask of the exact guarantee queues that DEMAND their reserved rate:
 /// backlogged, with their own token bucket covering the head
 /// (`cos_exact_queue_demands_reservation`), OR runnable with an attached v8
-/// lease that still has aggregate class-cap room in the current epoch
-/// (`cos_exact_queue_runnable_v8_demands_reservation`), OR parked on a
-/// per-worker v8 fair-share under-grant while the class still has aggregate
-/// configured-rate headroom (`cos_exact_queue_v8_undergrant_demands_reservation`,
-/// #19031).
-/// A queue limited by its own configured rate (empty, parked on `ClassCap` or
-/// non-v8 own tokens, or `EqualFlowSuppress`-enforced) releases its rate to
-/// best-effort (#hb166 T-6(b)); a queue short only of ROOT tokens, including
-/// one parked on root, keeps it (#18748), because the root is what the
-/// reservation protects and dropping it there starved the exact class and the
-/// non-exact queue on its worker. Used for the local reservation and published
-/// for peer workers by `publish_cos_exact_backlog`.
+/// lease that still has aggregate class-cap room in the current epoch,
+/// OR parked on a per-worker v8 fair-share under-grant while the class still
+/// has aggregate configured-rate headroom (#19031).
+/// Uses a single fused check per queue so runnable queues scan MQFQ buckets
+/// at most once.
 #[inline]
 pub(in crate::afxdp) fn local_exact_demand_mask(
     root: &CoSInterfaceRuntime,
@@ -42,13 +34,12 @@ pub(in crate::afxdp) fn local_exact_demand_mask(
         .filter(|(queue_idx, queue)| {
             queue.config.exact
                 && queue.config.guarantee_enabled
-                && (cos_exact_queue_demands_reservation(parked_demand, *queue_idx, queue)
-                    || cos_exact_queue_runnable_v8_demands_reservation(queue)
-                    || cos_exact_queue_v8_undergrant_demands_reservation(
-                        parked_v8_undergrant,
-                        *queue_idx,
-                        queue,
-                    ))
+                && cos_exact_queue_demands_reservation_fused(
+                    parked_demand,
+                    parked_v8_undergrant,
+                    *queue_idx,
+                    queue,
+                )
         })
         .fold(ExactDemandQueueMask::EMPTY, |mask, (queue_idx, _)| {
             mask.with_queue(queue_idx)

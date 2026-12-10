@@ -139,6 +139,7 @@ pub(in crate::afxdp) fn build_cos_interface_runtime(
     };
     let waterfill_honored_epoch_bits =
         vec![0; exact_queues_by_rate_ascending.len().div_ceil(u64::BITS as usize)];
+    let waterfill_v_min_deferred_bits = vec![0; waterfill_honored_epoch_bits.len()];
 
     CoSInterfaceRuntime {
         shaping_rate_bytes: config.shaping_rate_bytes,
@@ -150,6 +151,8 @@ pub(in crate::afxdp) fn build_cos_interface_runtime(
         parked_v8_undergrant_demand: ExactDemandQueueMask::EMPTY,
         exact_work_seen_ns: 0,
         next_root_retry_ns: 0,
+        next_root_retry_priority: u8::MAX,
+        next_root_retry_head_len: 0,
         nonexact_root_fair_tag: 0,
         nonexact_root_fair_reserved: 0,
         published_nonexact_active_flows: 0,
@@ -182,6 +185,7 @@ pub(in crate::afxdp) fn build_cos_interface_runtime(
         waterfill_pass1_remaining_bytes: 0,
         waterfill_phase2_cursor: 0,
         waterfill_honored_epoch_bits,
+        waterfill_v_min_deferred_bits,
         waterfill_epochs: 0,
         waterfill_phase1_budget_breaks: 0,
         // #1743: 0 forces the first selector call to take the budget-spent

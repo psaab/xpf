@@ -25,8 +25,14 @@ pub(super) fn defer_v_min_skipped_waterfill_queue(
     if let Some(refund) = selection.phase1_honor {
         // Return the unspent Phase-1 byte budget so a V_min skip does not
         // steal budget from other small exact classes, while keeping the
-        // honored bit set so this lagged queue is not retried inside the same
-        // poll until either its peer catches up or the 200 us boundary arrives.
+        // honored bit set and recording explicit V_min deferral so this lagged
+        // queue is not retried inside the same poll until either its peer
+        // catches up or the 200 us boundary arrives.
+        let word = refund.bit_ordinal / u64::BITS as usize;
+        let bit = refund.bit_ordinal % u64::BITS as usize;
+        if let Some(slot) = root.waterfill_v_min_deferred_bits.get_mut(word) {
+            *slot |= 1u64 << bit;
+        }
         root.waterfill_pass1_remaining_bytes = root
             .waterfill_pass1_remaining_bytes
             .saturating_add(refund.cost_bytes);
@@ -39,8 +45,12 @@ pub(super) fn defer_v_min_skipped_waterfill_queue(
         .iter()
         .position(|&idx| idx == selection.queue_idx)
     {
-        root.waterfill_honored_epoch_bits[ordinal / u64::BITS as usize] |=
-            1u64 << (ordinal % u64::BITS as usize);
+        let word = ordinal / u64::BITS as usize;
+        let bit = ordinal % u64::BITS as usize;
+        root.waterfill_honored_epoch_bits[word] |= 1u64 << bit;
+        if let Some(slot) = root.waterfill_v_min_deferred_bits.get_mut(word) {
+            *slot |= 1u64 << bit;
+        }
         let counters = &mut root.queues[selection.queue_idx]
             .telemetry
             .waterfill_counters;
@@ -121,6 +131,7 @@ pub(super) fn refill_waterfill_epoch(root: &mut CoSInterfaceRuntime, now_ns: u64
         let epoch_boundary = time_refresh || root.waterfill_epoch_wrap_pending;
         if epoch_boundary {
             root.waterfill_honored_epoch_bits.fill(0);
+            root.waterfill_v_min_deferred_bits.fill(0);
             root.waterfill_v_min_skipped_epoch = false;
         }
         root.waterfill_epoch_wrap_pending = false;
@@ -146,16 +157,26 @@ pub(super) fn waterfill_non_oversubscribed_fast_path_active(root: &CoSInterfaceR
         return false;
     }
     let mut active_exact_quantum_sum: u64 = 0;
+    let mut active_exact_rate_sum: u64 = 0;
     let mut active_exact_count: usize = 0;
     for &qi in &root.exact_queues_by_rate_ascending {
         let queue = &root.queues[qi];
         if !cos_queue_is_empty(queue) && queue.config.guarantee_enabled && queue.config.exact {
             active_exact_quantum_sum =
                 active_exact_quantum_sum.saturating_add(cos_guarantee_quantum_bytes(queue));
+            active_exact_rate_sum =
+                active_exact_rate_sum.saturating_add(queue.transmit_rate_bytes());
             active_exact_count += 1;
         }
     }
+    // Check both quantum sum AND un-clamped transmit_rate_bytes sum:
+    // `cos_guarantee_quantum_bytes` clamps at 512 KiB (~20.97 Gbps), which
+    // would otherwise misclassify oversubscribed mixes like 1G+3G+24G=28G on
+    // 25G (or 4x40G=160G on 100G) as non-oversubscribed.
     active_exact_quantum_sum > nominal_pass1
-        && ((active_exact_count == 1 && active_exact_quantum_sum <= cap_per_epoch)
-            || active_exact_quantum_sum < cap_per_epoch)
+        && ((active_exact_count == 1
+            && active_exact_quantum_sum <= cap_per_epoch
+            && active_exact_rate_sum <= root.shaping_rate_bytes)
+            || (active_exact_quantum_sum < cap_per_epoch
+                && active_exact_rate_sum < root.shaping_rate_bytes))
 }

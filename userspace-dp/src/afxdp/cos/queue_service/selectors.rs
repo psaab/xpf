@@ -466,9 +466,19 @@ pub(super) fn select_cos_surplus_batch_filtered(
     prepared_scratch: &mut VecDeque<PreparedTxRequest>,
 ) -> Option<CoSBatch> {
     let per_batch = cos_root_credit_per_batch(root);
-    let scale_nonexact_quantum = root.exact_queues_by_rate_ascending.is_empty()
-        && !pass.colocated()
-        && root_limit.pool_floor == 0;
+    // Scale non-exact DRR surplus quantum by active flows whenever exact demand
+    // is runtime-idle (pool floor off and surplus unbounded), including on
+    // production roots that have configured-but-idle exact classes (`Q1..Q10`),
+    // capped at `C / 4` when a shared root lease exists so micro-burst roots
+    // (`12k..32k`) keep 1-frame granularity while 25G roots (`312.5k`) batch up
+    // to 13 frames per drain pass.
+    let scale_nonexact_quantum = !pass.colocated()
+        && root_limit.pool_floor == 0
+        && matches!(nonexact_surplus_budget, NonExactSurplusBudget::Unbounded);
+    let max_scaled_quantum = root
+        .shared_root_lease
+        .as_ref()
+        .map_or(u64::MAX, |lease| lease.max_total_leased() / 4);
     let nonexact_retry_pending = root.next_root_retry_ns > now_ns;
     for priority in 0..COS_PRIORITY_LEVELS {
         let indices_len = root.queue_indices_by_priority[priority].len();
@@ -548,6 +558,7 @@ pub(super) fn select_cos_surplus_batch_filtered(
                         base_deficit.saturating_add(cos_surplus_quantum_bytes_scaled(
                             queue,
                             scale_nonexact_quantum,
+                            max_scaled_quantum,
                         ))
                     } else {
                         base_deficit
@@ -573,11 +584,16 @@ pub(super) fn select_cos_surplus_batch_filtered(
                     )
                 };
                 if !pass.colocated() && !is_exact {
-                    let shaping_rate = root.shaping_rate_bytes;
+                    let effective_rate = match nonexact_surplus_budget {
+                        NonExactSurplusBudget::Shared { rate_bytes, .. } if rate_bytes > 0 => {
+                            rate_bytes
+                        }
+                        _ => root.shaping_rate_bytes,
+                    };
                     let outcome = acquire_nonexact_batch_root(
                         root,
                         worker_id,
-                        shaping_rate,
+                        effective_rate,
                         need,
                         head_len,
                         root_limit,
@@ -646,7 +662,11 @@ pub(super) fn select_cos_surplus_batch_filtered(
             } else {
                 if queue.hot.surplus_deficit < head_len {
                     queue.hot.surplus_deficit = queue.hot.surplus_deficit.saturating_add(
-                        cos_surplus_quantum_bytes_scaled(queue, scale_nonexact_quantum),
+                        cos_surplus_quantum_bytes_scaled(
+                            queue,
+                            scale_nonexact_quantum,
+                            max_scaled_quantum,
+                        ),
                     );
                     if queue.hot.surplus_deficit < head_len {
                         continue;

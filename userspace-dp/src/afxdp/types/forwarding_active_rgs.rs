@@ -30,11 +30,12 @@ impl ForwardingActiveRgs {
             inserted
         } else {
             let overflow = self.overflow.get_or_insert_with(Vec::new);
-            if overflow.contains(&rg) {
-                false
-            } else {
-                overflow.push(rg);
-                true
+            match overflow.binary_search(&rg) {
+                Ok(_) => false,
+                Err(pos) => {
+                    overflow.insert(pos, rg);
+                    true
+                }
             }
         }
     }
@@ -47,16 +48,14 @@ impl ForwardingActiveRgs {
         } else {
             self.overflow
                 .as_ref()
-                .is_some_and(|overflow| overflow.contains(&rg))
+                .is_some_and(|overflow| overflow.binary_search(&rg).is_ok())
         }
     }
 
     #[inline]
     pub(in crate::afxdp) fn clear(&mut self) {
         self.bits = 0;
-        if let Some(overflow) = self.overflow.as_mut() {
-            overflow.clear();
-        }
+        self.overflow = None;
     }
 
     #[inline]
@@ -131,5 +130,17 @@ mod tests {
         set.clear();
         assert!(set.is_empty());
         assert!(!set.contains(&64));
+        assert_eq!(set, ForwardingActiveRgs::default());
+
+        // Order-independent set equality for overflow IDs.
+        let mut a = ForwardingActiveRgs::new();
+        a.insert(100);
+        a.insert(70);
+        a.insert(1);
+        let mut b = ForwardingActiveRgs::new();
+        b.insert(70);
+        b.insert(1);
+        b.insert(100);
+        assert_eq!(a, b);
     }
 }

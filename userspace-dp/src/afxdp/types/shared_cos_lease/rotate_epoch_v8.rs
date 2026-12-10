@@ -291,10 +291,16 @@ impl SharedCoSQueueLease {
         let (elapsed_ns, carry_draw) = if start == 0 || raw_elapsed_ns > stall_window_ns {
             // REGIME 3 — cold-resume. One epoch, drop any stale carry
             // (including the just-ended epoch's unclaimed remainder: a
-            // post-stall class must not burst stale budget).
+            // post-stall class must not burst stale budget) and clear
+            // stale pre-idle demand flow counts so a resuming worker is not
+            // diluted by long-idle peers.
             v8.epoch.epoch_carry_bytes.store(0, Ordering::Release);
+            prior_demand_max_flows.fill(0);
             (EPOCH_DURATION_NS, 0u64)
         } else if raw_elapsed_ns > k_window_ns {
+            if raw_elapsed_ns > EPOCH_DURATION_NS.saturating_mul(2) {
+                prior_demand_max_flows.fill(0);
+            }
             // REGIME 2 — bank residual beyond the K-epoch ceiling. Grant
             // exactly `K×EPOCH` now; bank `rate × (raw − K×EPOCH)` plus
             // the just-ended epoch's unclaimed remainder (#1863 A-ii).
@@ -308,6 +314,9 @@ impl SharedCoSQueueLease {
             v8.epoch.epoch_carry_bytes.store(carry, Ordering::Release);
             (k_window_ns, 0u64)
         } else {
+            if raw_elapsed_ns > EPOCH_DURATION_NS.saturating_mul(2) {
+                prior_demand_max_flows.fill(0);
+            }
             // REGIME 1 — normal recovery. `raw_elapsed_ns ≤ K×EPOCH` here
             // (regime 2 caught anything above), so the base grant is
             // bounded by `K×rate×EPOCH`; the carry drain adds at most

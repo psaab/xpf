@@ -299,8 +299,15 @@ pub(in crate::afxdp) fn maybe_top_up_cos_queue_lease(
         let lease_bytes = if queue.transmit_rate_bytes()
             >= crate::afxdp::worker::COS_SHARED_EXACT_MIN_RATE_BYTES
         {
-            let demand_floor =
+            let half_visit_cap =
                 crate::afxdp::cos::queue_service::cos_guarantee_visit_cap_bytes() / 2;
+            let expected_share =
+                shared_queue_lease.v8_worker_expected_share(queue.v_min.worker_id as usize);
+            let demand_floor = if expected_share > 0 {
+                expected_share.max(32 * 1024).min(half_visit_cap)
+            } else {
+                half_visit_cap
+            };
             let demand_target = queue
                 .hot
                 .queued_bytes
@@ -455,20 +462,33 @@ pub(in crate::afxdp) fn release_cos_root_lease_on_cos(
     cos: &mut crate::afxdp::worker::WorkerCos,
     root_ifindex: i32,
 ) {
-    let released = cos
+    let (released, worker_id) = cos
         .cos_interfaces
         .get_mut(&root_ifindex)
-        .map(|root| core::mem::take(&mut root.tokens))
-        .unwrap_or(0);
-    if released == 0 {
-        return;
-    }
+        .map(|root| {
+            let wid = root
+                .queues
+                .first()
+                .map(|q| q.v_min.worker_id as usize)
+                .unwrap_or(0);
+            root.published_nonexact_active_flows = 0;
+            root.nonexact_root_fair_tag = 0;
+            root.nonexact_root_fair_reserved = 0;
+            (core::mem::take(&mut root.tokens), wid)
+        })
+        .unwrap_or((0, 0));
     if let Some(shared_root_lease) = cos
         .cos_fast_interfaces
         .get(&root_ifindex)
         .and_then(|iface_fast| iface_fast.shared_root_lease.as_ref())
     {
-        shared_root_lease.release_unused(released);
+        // Unconditionally clear this worker's active non-exact flow count on
+        // teardown/quiescence even when `released == 0`, so HA demote/rebind
+        // does not leave ghost active flows diluting peer shares.
+        shared_root_lease.publish_nonexact_active_flows(worker_id, 0);
+        if released > 0 {
+            shared_root_lease.release_unused(released);
+        }
     }
 }
 

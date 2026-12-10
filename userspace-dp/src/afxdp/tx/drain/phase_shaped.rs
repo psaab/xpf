@@ -75,6 +75,24 @@ pub(super) fn service_shaped_until_noop(
 ) -> bool {
     let mut serviced_any = false;
     while should_enter_shaped_drain(binding) {
+        // Avoid spinning monotonic_nanos() + drain_shaped_tx + noop telemetry
+        // when every non-empty CoS root is strictly in sub-tick non-exact root
+        // retry backoff (`next_root_retry_ns > ctx.now_ns`) with no runnable
+        // or waking exact queue.
+        let all_nonempty_retry_gated = binding
+            .cos
+            .cos_interfaces
+            .values()
+            .filter(|root| root.nonempty_queues > 0)
+            .all(|root| {
+                root.next_root_retry_ns > ctx.now_ns
+                    && !crate::afxdp::cos::tx_completion::cos_root_can_service_after_prime(
+                        root, ctx.now_ns,
+                    )
+            });
+        if all_nonempty_retry_gated {
+            break;
+        }
         let start_ns = monotonic_nanos();
         // Pass fresh start_ns (floored at ctx.now_ns for synthetic-clock tests)
         // so SharedCoSRootLease/v8 refills never skip on stale loop timestamps.

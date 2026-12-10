@@ -41,8 +41,13 @@ pub(super) fn acquire_exact_visit_root(
 #[derive(Clone, Copy, Debug)]
 pub(super) enum NonExactRootOutcome {
     Granted,
-    ShareExhausted { epoch_end_ns: u64 },
-    PoolShort { avail_above_floor: u64 },
+    ShareExhausted {
+        epoch_end_ns: u64,
+        transient_residual: bool,
+    },
+    PoolShort {
+        avail_above_floor: u64,
+    },
 }
 
 /// Compute this worker's live active non-exact flow count across all backlogged
@@ -124,7 +129,12 @@ pub(super) fn acquire_nonexact_batch_root(
         min_grant,
     ) {
         Ok(ok) => ok,
-        Err(epoch_end_ns) => return NonExactRootOutcome::ShareExhausted { epoch_end_ns },
+        Err(denied) => {
+            return NonExactRootOutcome::ShareExhausted {
+                epoch_end_ns: denied.wake_ns,
+                transient_residual: denied.transient_residual,
+            };
+        }
     };
     match lease.acquire_per_batch(now_ns, fair_cap, min_grant, limit.pool_floor) {
         Ok(granted) => {
@@ -133,9 +143,13 @@ pub(super) fn acquire_nonexact_batch_root(
                 if excess > 0 {
                     lease.refund_nonexact_share(worker_id, fair_tag, excess);
                 }
-                root.nonexact_root_fair_tag = fair_tag;
-                root.nonexact_root_fair_reserved =
-                    root.nonexact_root_fair_reserved.saturating_add(granted);
+                if root.nonexact_root_fair_tag == fair_tag {
+                    root.nonexact_root_fair_reserved =
+                        root.nonexact_root_fair_reserved.saturating_add(granted);
+                } else {
+                    root.nonexact_root_fair_tag = fair_tag;
+                    root.nonexact_root_fair_reserved = granted;
+                }
             }
             root.tokens = root.tokens.saturating_add(granted);
             NonExactRootOutcome::Granted
@@ -185,7 +199,23 @@ pub(super) fn handle_nonexact_root_shortfall(
 ) {
     match outcome {
         NonExactRootOutcome::Granted => {}
-        NonExactRootOutcome::ShareExhausted { epoch_end_ns } => {
+        NonExactRootOutcome::ShareExhausted {
+            epoch_end_ns,
+            transient_residual,
+        } => {
+            if transient_residual {
+                let q_priority = root.queues[queue_idx].config.priority;
+                if root.next_root_retry_ns <= now_ns {
+                    root.next_root_retry_ns = epoch_end_ns.max(now_ns.saturating_add(1));
+                    root.next_root_retry_priority = q_priority;
+                    root.next_root_retry_head_len = head_len;
+                } else {
+                    root.next_root_retry_ns = root.next_root_retry_ns.max(epoch_end_ns);
+                    root.next_root_retry_priority = root.next_root_retry_priority.min(q_priority);
+                    root.next_root_retry_head_len = root.next_root_retry_head_len.min(head_len);
+                }
+                return;
+            }
             let min_tick = cos_tick_for_ns(now_ns).saturating_add(1);
             let wake_tick = epoch_end_ns
                 .div_ceil(COS_TIMER_WHEEL_TICK_NS)
@@ -202,9 +232,17 @@ pub(super) fn handle_nonexact_root_shortfall(
                     root.shaping_rate_bytes,
                 )
             {
-                root.next_root_retry_ns = root
-                    .next_root_retry_ns
-                    .max(now_ns.saturating_add(retry_ns.max(1)));
+                let deadline = now_ns.saturating_add(retry_ns.max(1));
+                let q_priority = root.queues[queue_idx].config.priority;
+                if root.next_root_retry_ns <= now_ns {
+                    root.next_root_retry_ns = deadline;
+                    root.next_root_retry_priority = q_priority;
+                    root.next_root_retry_head_len = head_len;
+                } else {
+                    root.next_root_retry_ns = root.next_root_retry_ns.max(deadline);
+                    root.next_root_retry_priority = root.next_root_retry_priority.min(q_priority);
+                    root.next_root_retry_head_len = root.next_root_retry_head_len.min(head_len);
+                }
                 return;
             }
             let queue = &root.queues[queue_idx];

@@ -445,18 +445,22 @@ pub(in crate::afxdp) fn cos_root_can_service_after_prime(
     if root.nonempty_queues == 0 {
         return false;
     }
+    let now_tick = cos_tick_for_ns(now_ns);
     if root.next_root_retry_ns > now_ns
-        && !root
-            .queues
-            .iter()
-            .any(|q| q.config.exact && !cos_queue_is_empty(q) && q.hot.runnable)
+        && !root.queues.iter().any(|q| {
+            q.config.exact
+                && !cos_queue_is_empty(q)
+                && (q.hot.runnable
+                    || (q.hot.parked
+                        && q.hot.next_wakeup_tick > 0
+                        && q.hot.next_wakeup_tick <= now_tick))
+        })
     {
         return false;
     }
     if root.runnable_queues > 0 {
         return true;
     }
-    let now_tick = cos_tick_for_ns(now_ns);
     root.queues.iter().any(|queue| {
         !cos_queue_is_empty(queue)
             && queue.hot.parked
@@ -580,12 +584,15 @@ pub(in crate::afxdp) fn return_unspent_batch_root_credit(
     let Some(root) = cos.cos_interfaces.get_mut(&root_ifindex) else {
         return;
     };
+    // Unconditionally clear per-batch non-exact fair-share tracking before any
+    // early exit so a fully spent non-exact batch (`root.tokens == 0`) cannot
+    // leak its reservation tag/bytes into a subsequent exact/colocated bailout.
+    let fair_tag = core::mem::take(&mut root.nonexact_root_fair_tag);
+    let fair_reserved = core::mem::take(&mut root.nonexact_root_fair_reserved);
     if root.tokens == 0 || !cos_root_credit_per_batch(root) {
         return;
     }
     let unspent = core::mem::take(&mut root.tokens);
-    let fair_tag = core::mem::take(&mut root.nonexact_root_fair_tag);
-    let fair_reserved = core::mem::take(&mut root.nonexact_root_fair_reserved);
     if let Some(lease) = root.shared_root_lease.as_ref() {
         lease.release_unused(unspent);
         let fair_refund = unspent.min(fair_reserved);
@@ -622,6 +629,8 @@ pub(in crate::afxdp) fn prime_cos_root_for_service(
         };
         if root.next_root_retry_ns <= now_ns {
             root.next_root_retry_ns = 0;
+            root.next_root_retry_priority = u8::MAX;
+            root.next_root_retry_head_len = 0;
         }
         ticks_advanced = advance_cos_timer_wheel(root, now_ns);
         if let Some(shared_root_lease) = shared_root_lease {

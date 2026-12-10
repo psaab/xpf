@@ -123,3 +123,59 @@
   - `git diff --check` -> clean.
 - **Risk:**
   - Low. Ring-full / no-free-frame backpressure kicks remain immediate (`force = true`); zerocopy idle bindings still kick immediately on `needs_wakeup()` or `>= TX_WAKE_MIN_INTERVAL_NS` (50 us); HA RG adoption handles arbitrary `i32` IDs via overflow; flat recycle table enforces exact offset matching and preserves full `FastMap` semantics.
+
+## Fold Cycle 1 — Hostile Review Findings (Seats 1–3)
+
+- **Timestamp:** 2026-12-10T03:25:00Z
+- **Action:**
+  - Seat 1 (Phase 1 waterfill & v8 lease):
+    - Added dedicated `waterfill_v_min_deferred_bits` bitset on `CoSInterfaceRuntime` (`types/cos.rs`, `cos/builders.rs`, `waterfill_epoch.rs`, `waterfill.rs`) so a queue returning `ExactServiceOutcome::Sent` with `consecutive_v_min_skips > 0` is never re-admitted in Phase 1 or misclassified as lagging.
+    - Added un-clamped `active_exact_rate_sum` gate to `waterfill_non_oversubscribed_fast_path_active` so clamped-quantum oversubscribed mixes (`1G + 3G + 24G` on 25G) keep fast-path OFF.
+    - Added symmetric `QueueTokenStarvation` park + `#1782` telemetry in `waterfill_phase2_select` for shared-lease exact queues (preserving owner-local `#19227` skip-without-parking semantics).
+    - Cleared stale `prior_demand_max_flows` on Regime-3 cold-resume in `rotate_epoch_v8.rs`.
+    - Restored `hot.tokens == 0` fast exit in `cos_exact_queue_demands_reservation` and fused `local_exact_demand_mask` into a single MQFQ bucket scan (`cos_exact_queue_demands_reservation_fused`).
+    - Capped `>= 2.5G` v8 top-up `demand_floor` by the worker's expected fair share (`v8_worker_expected_share`, clamped `[32 KiB, visit_cap/2]`) while keeping `< 2.5G` `#1630` burst bank unchanged.
+  - Seat 2 (Phase 2 non-exact root fair-share & sub-tick yield):
+    - Unconditionally `mem::take`'d `nonexact_root_fair_tag` & `nonexact_root_fair_reserved` before early return in `return_unspent_batch_root_credit`, and reset `nonexact_root_fair_reserved = granted` on epoch tag change.
+    - Added writer-entry `fence(Ordering::Release)` after EVEN->ODD CAS in `RootNonExactFairState::maybe_rotate`, never rewound `worker_grants` backwards on concurrent rotation, and renamed `nonexact_carry_bytes` for `#1630` carry-privacy lint parity.
+    - Switched `scale_nonexact_quantum` from static `exact_queues_by_rate_ascending.is_empty()` to runtime exact-idleness gating (`!pass.colocated() && root_limit.pool_floor == 0 && Unbounded`) with `C / 4` micro-burst cap.
+    - Upgraded `RootNonExactFairState` `bypass_grace` to v8's 3-condition CPU-bound detector (`signaled && aggregate_underuse && peer_under_util`), wired `NonExactSurplusBudget::Shared { rate_bytes, .. }` residual rate + `transient_residual` sub-tick yield, added 3-regime bounded rotation lag carry, and broke out of `service_shaped_until_noop` when all non-empty roots are retry-gated.
+    - Unconditionally zeroed `worker_active_flows[worker_id]` and fair tracking in `release_cos_root_lease_on_cos` even when `root.tokens == 0`.
+    - Exempted waking parked exact queues in `cos_root_can_service_after_prime`, cleared `next_root_retry_ns` on smaller/higher-priority non-exact arrivals, gated `enqueue_cos_item` active-flow publication on `queue_was_empty || flow_buckets_changed`, and disabled `RootNonExactFairState` on single-shard leases (`active_shards < 2`).
+  - Seat 3 (Phase 3 TX hygiene):
+    - Strengthened `ingest_cos_pending_tx_coalesces_exact_backlog_publish_per_batch` with explicit mid-deferral assertions, made `ForwardingActiveRgs` `PartialEq`/`Eq` order-independent with `overflow = None` on `clear()`, and made `timers.last_tx_wake_ns` monotonic in `drain_phase_flush_tx_kick`.
+  - Added 11 fail-on-revert unit tests registered in `userspace-dp/debug-leg.tests`.
+- **File(s):**
+  - `userspace-dp/debug-leg.tests`
+  - `userspace-dp/src/afxdp/cos/builders.rs`
+  - `userspace-dp/src/afxdp/cos/exact_demand.rs`
+  - `userspace-dp/src/afxdp/cos/queue_ops/mod.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/root_fair_acquire.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/selectors.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/settle.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/waterfill.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/waterfill_epoch.rs`
+  - `userspace-dp/src/afxdp/cos/token_bucket.rs`
+  - `userspace-dp/src/afxdp/cos/tx_completion.rs`
+  - `userspace-dp/src/afxdp/tx/cos_classify.rs`
+  - `userspace-dp/src/afxdp/tx/drain/phase_shaped.rs`
+  - `userspace-dp/src/afxdp/tx/rings.rs`
+  - `userspace-dp/src/afxdp/types/cos.rs`
+  - `userspace-dp/src/afxdp/types/forwarding_active_rgs.rs`
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/lease.rs`
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/root_fair.rs`
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/rotate_epoch_v8.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/tests/cos_25g_phase2.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/tests/v_min_skip.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/tests/waterfill.rs`
+  - `userspace-dp/src/afxdp/cos/token_bucket_tests.rs`
+  - `userspace-dp/src/afxdp/tx/drain/tests.rs`
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/cos_25g_tests.rs`
+  - `userspace-dp/src/afxdp/worker/cos/tests.rs`
+- **Validation:**
+  - `./scripts/vm-test-run.sh --name cos-25g -- ./userspace-dp/build_support/dp-cargo.sh test --release --manifest-path userspace-dp/Cargo.toml --bin xpf-userspace-dp -- afxdp::cos:: shared_cos_lease afxdp::tx::drain::tests:: forwarding_active_rgs prepared_recycle_table` -> 635 passed (1 test expectation updated to 6-worker fair share), followed by targeted VM Release rerun of all 17 fixed/new tests -> **17 passed, 0 failed**.
+  - `LC_ALL=C sort -c userspace-dp/debug-leg.tests` -> pass.
+  - `XPF_AUDIT_BASE_REF=5fddc17f88 bash scripts/refactoring-audit-touched.sh` -> 0 floor crossings.
+  - `git diff --check` -> clean.
+- **Risk:**
+  - Low. Fixes concurrency, seqlock fencing, fair-share tracking, and Phase-2 v8 park/telemetry gaps surfaced by 3-seat hostile review without weakening any existing contract or adding locks/allocations.

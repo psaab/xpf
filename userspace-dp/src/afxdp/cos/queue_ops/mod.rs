@@ -562,47 +562,48 @@ pub(in crate::afxdp) fn cos_exact_queue_demands_reservation(
     queue_idx: usize,
     queue: &CoSQueueRuntime,
 ) -> bool {
-    if cos_queue_is_empty(queue) {
+    if cos_queue_is_empty(queue) || queue.hot.tokens == 0 {
         return false;
     }
     if queue.hot.parked {
-        // Own tokens first, before the cached park decision (#18748 review cycle
-        // 2, Codex F2): a live lease-set replacement returns a parked queue's
-        // tokens to its lease (`release_all_cos_queue_leases`) and leaves the
-        // queue parked with its wake tick, so the demand recorded at the park
-        // was decided on credit the queue no longer holds.
-        if queue.hot.tokens == 0 {
-            return false;
-        }
         return parked_demand.counts(queue_idx);
     }
     cos_queue_front_with_cap(queue, compute_drain_target_bps(queue))
         .is_some_and(|head| queue.hot.tokens >= cos_item_len(head))
 }
 
-/// Runnable backlogged exact queue with an attached v8 lease whose aggregate
-/// class cap still has epoch headroom for the queue's current head.
-///
-/// Closes the `hot.tokens == 0` flicker window between empty-queue token yank /
-/// enqueue and the next selector top-up so `Q11` / non-exact surplus cannot
-/// burst unbounded during that window, while keeping
-/// `cos_exact_queue_demands_reservation` strictly own-token-gated for `#19100`
-/// colocated funded turns and releasing immediately on `ClassCap` exhaustion
-/// or `EqualFlowSuppress` enforcement (#hb166 T-6(b)).
+/// Fused reservation-demand check for `local_exact_demand_mask`: avoids
+/// scanning MQFQ flow buckets twice when `0 < hot.tokens < head_len`.
+/// Parked queues stay strictly O(1) (zero bucket scan).
 #[inline]
-pub(in crate::afxdp) fn cos_exact_queue_runnable_v8_demands_reservation(
+pub(in crate::afxdp) fn cos_exact_queue_demands_reservation_fused(
+    parked_demand: ExactDemandQueueMask,
+    parked_v8_undergrant: ExactDemandQueueMask,
+    queue_idx: usize,
     queue: &CoSQueueRuntime,
 ) -> bool {
-    if queue.hot.parked || cos_queue_is_empty(queue) {
+    if cos_queue_is_empty(queue) {
         return false;
     }
-    let Some(lease) = queue.queue_lease_v8.as_ref() else {
+    if queue.hot.parked {
+        if queue.hot.tokens > 0 && parked_demand.counts(queue_idx) {
+            return true;
+        }
+        return cos_exact_queue_v8_undergrant_demands_reservation(
+            parked_v8_undergrant,
+            queue_idx,
+            queue,
+        );
+    }
+    if queue.hot.tokens == 0 && queue.queue_lease_v8.is_none() {
         return false;
-    };
+    }
     cos_queue_front_with_cap(queue, compute_drain_target_bps(queue)).is_some_and(|head| {
         let head_len = cos_item_len(head);
-        queue.hot.tokens < head_len
-            && lease.v8_epoch_has_class_room(queue.v_min.worker_id as usize, head_len)
+        queue.hot.tokens >= head_len
+            || queue.queue_lease_v8.as_ref().is_some_and(|lease| {
+                lease.v8_epoch_has_class_room(queue.v_min.worker_id as usize, head_len)
+            })
     })
 }
 

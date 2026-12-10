@@ -118,15 +118,20 @@ pub(super) fn select_exact_cos_guarantee_queue_waterfill(
         for i in 0..ascending_len {
             let word = i / u64::BITS as usize;
             let bit = i % u64::BITS as usize;
-            if (root.waterfill_honored_epoch_bits[word] & (1u64 << bit)) == 0 {
+            if (root
+                .waterfill_v_min_deferred_bits
+                .get(word)
+                .copied()
+                .unwrap_or(0)
+                & (1u64 << bit))
+                == 0
+            {
                 continue;
             }
             let qi = root.exact_queues_by_rate_ascending[i];
             let queue = &root.queues[qi];
-            if queue.v_min.consecutive_v_min_skips == 0 {
-                continue;
-            }
             if cos_queue_v_min_peer_caught_up(queue) {
+                root.waterfill_v_min_deferred_bits[word] &= !(1u64 << bit);
                 root.waterfill_honored_epoch_bits[word] &= !(1u64 << bit);
                 undeferred_any = true;
             } else {
@@ -553,8 +558,47 @@ fn waterfill_phase2_select(
             continue;
         }
         if queue.hot.tokens < head_len {
-            // Don't park on queue tokens in Phase 2 — the queue may
-            // legitimately wait for next epoch.
+            // Preserve Phase-1 QueueTokenStarvation parking and #1782
+            // telemetry symmetry for shared-lease exact queues after hoisting
+            // `phase1_cost > pass1_remaining` ahead of
+            // `maybe_top_up_cos_queue_lease`: otherwise oversubscribed
+            // Phase-2-bound shared_exact queues hot-spin `acquire_v8` and
+            // prematurely wrap waterfill epochs without parking. Owner-local
+            // queues (no shared lease) keep the #19227 skip-without-parking
+            // contract.
+            let has_shared_lease = queue.queue_lease_v8.is_some()
+                || queue_fast_path
+                    .get(queue_idx)
+                    .and_then(|queue_fast| queue_fast.shared_queue_lease.as_ref())
+                    .is_some();
+            if has_shared_lease {
+                queue
+                    .telemetry
+                    .owner_profile
+                    .drain_park_queue_tokens
+                    .fetch_add(1, Ordering::Relaxed);
+                lease_telemetry.count_v8_undergrant(top_up.v8_shortfall_cause);
+                if !queue.config.surplus_sharing
+                    && let Some(wake_tick) = estimate_cos_queue_wakeup_tick_with_epoch_end(
+                        root.tokens,
+                        root.shaping_rate_bytes,
+                        queue.hot.tokens,
+                        queue.transmit_rate_bytes(),
+                        head_len,
+                        now_ns,
+                        true,
+                        top_up.v8_shortfall_epoch_end_ns,
+                    )
+                {
+                    count_park_reason(root, queue_idx, ParkReason::QueueTokenStarvation);
+                    record_exact_v8_undergrant_park_demand(
+                        root,
+                        queue_idx,
+                        top_up.v8_share_under_granted_room >= head_len,
+                    );
+                    park_cos_queue(root, queue_idx, wake_tick);
+                }
+            }
             phase2_idx = (phase2_idx + 1) % ascending_len;
             if phase2_idx == start_phase2 {
                 break;

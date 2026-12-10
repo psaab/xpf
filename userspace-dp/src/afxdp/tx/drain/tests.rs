@@ -1020,6 +1020,41 @@ fn ingest_cos_pending_tx_coalesces_exact_backlog_publish_per_batch() {
         });
     }
     assert!(backlog.peer_exact_demand_queue_mask(1).is_empty());
+    // Fail-on-revert mid-deferral assertion: while `defer_exact_backlog_publish`
+    // is armed, enqueues record dirty ifindex 42 without publishing per packet;
+    // flushing publishes once and clears state.
+    binding.cos.defer_exact_backlog_publish = true;
+    binding.cos.dirty_exact_backlog_ifindexes.clear();
+    for _ in 0..2 {
+        assert!(
+            crate::afxdp::tx::cos_classify::enqueue_cos_item_for_test(
+                &mut binding,
+                42,
+                0,
+                test_cos_item(1500),
+                now_ns,
+            )
+            .is_ok()
+        );
+    }
+    assert!(
+        backlog.peer_exact_demand_queue_mask(1).is_empty(),
+        "mid-deferral: enqueue_cos_item must defer publish_cos_exact_backlog while armed"
+    );
+    assert_eq!(
+        binding.cos.dirty_exact_backlog_ifindexes,
+        vec![42],
+        "mid-deferral: dirty ifindex list must deduplicate repeated enqueues"
+    );
+    flush_deferred_exact_backlog_publishes(&mut binding);
+    assert!(
+        !backlog.peer_exact_demand_queue_mask(1).is_empty(),
+        "flush must publish exact backlog once"
+    );
+    assert!(!binding.cos.defer_exact_backlog_publish);
+    assert!(binding.cos.dirty_exact_backlog_ifindexes.is_empty());
+
+    // End-to-end batch ingest path also flushes cleanly.
     let mut shared = Vec::new();
     ingest_cos_pending_tx_with_provenance(
         &mut binding,
@@ -1032,7 +1067,7 @@ fn ingest_cos_pending_tx_coalesces_exact_backlog_publish_per_batch() {
     );
     assert_eq!(
         binding.cos.cos_interfaces[&42].queues[0].hot.queued_bytes,
-        4 * 1500
+        6 * 1500
     );
     assert!(
         !backlog.peer_exact_demand_queue_mask(1).is_empty(),

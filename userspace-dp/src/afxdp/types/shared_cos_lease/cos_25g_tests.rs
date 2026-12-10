@@ -205,3 +205,153 @@ fn root_nonexact_fair_work_conserving_bypass_when_peer_cpu_capped() {
         "work-conserving bypass_grace must let worker 0 claim peer's unused capacity after grace (got {e2_w0})"
     );
 }
+
+#[test]
+fn v8_cold_resume_clears_stale_prior_demand_flows() {
+    // Seat 1 A4: Worker 0 runs 10 active flows, then goes idle for 200 ms
+    // (Regime 3 cold-resume). Worker 1 wakes with 1 active flow -> must receive
+    // 100% of the class share (v8_global_active_flows == 1), NOT 1/11.
+    const RATE_10G: u64 = 10_000_000_000 / 8;
+    let lease = SharedCoSQueueLease::new_v8(RATE_10G, 4 * 1024 * 1024, 2, 1);
+    let t0 = 1_000_000_000u64;
+    lease.rehydrate_worker_active_count(0, 10);
+    let _ = lease.acquire_v8(0, t0, 16_000);
+    assert_eq!(lease.v8_global_active_flows(), 10);
+
+    // Worker 0 drains to 0 flows and the class sits idle for 200 ms.
+    lease
+        .worker_active_flow_buckets_for(0)
+        .expect("worker 0 slot")
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    lease.rehydrate_worker_active_count(1, 1);
+    let t_resume = t0 + 200_000_000;
+    let g1 = lease.acquire_v8(1, t_resume, 300_000);
+    assert_eq!(
+        lease.v8_global_active_flows(),
+        1,
+        "cold-resume must clear stale pre-idle prior_demand_max_flows"
+    );
+    // 10 Gbps * 200 us = 250,000 B; worker 1 must get the full ~250 KB share,
+    // NOT 250 KB / 11 (~22.7 KB).
+    assert!(
+        g1 >= 240_000,
+        "resuming solo worker 1 must get full share, not diluted 1/11 (got {g1})"
+    );
+}
+
+#[test]
+fn root_nonexact_fair_concurrent_rotation_never_rewinds_worker_grants() {
+    // Seat 2 B2: Concurrent reservations across epoch rotations must keep
+    // worker_grants tags monotonically non-decreasing (no backward rewind).
+    use std::sync::Arc;
+    const RATE_25G: u64 = 25_000_000_000 / 8;
+    let lease = Arc::new(SharedCoSRootLease::new_with_workers(RATE_25G, 256 * 1024, 4, 3));
+    for w in 0..4 {
+        lease.publish_nonexact_active_flows(w, 1);
+    }
+    let t0 = 1_000_000_000u64;
+    let mut handles = Vec::new();
+    for w in 0..4 {
+        let lease = Arc::clone(&lease);
+        handles.push(std::thread::spawn(move || {
+            let mut max_tag_seen = 0u32;
+            for step in 0..400u64 {
+                let now = t0 + step * 50_000; // rotates every 4 steps
+                if let Ok((_cap, tag)) =
+                    lease.reserve_nonexact_share(w, RATE_25G, now, 12_000, 1_500)
+                {
+                    if tag != 0 {
+                        assert!(
+                            tag >= max_tag_seen,
+                            "worker {w} observed tag rewind {tag} < {max_tag_seen}"
+                        );
+                        max_tag_seen = tag;
+                    }
+                }
+                let (slot_tag, _slot_bytes) = lease.nonexact_worker_grant_for_test(w);
+                assert!(
+                    slot_tag >= max_tag_seen,
+                    "worker {w} grant slot rewound to {slot_tag} < {max_tag_seen}"
+                );
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("thread finished cleanly");
+    }
+}
+
+#[test]
+fn root_nonexact_fair_3_condition_bypass_avoids_jitter_and_exact_false_arm() {
+    // Seat 2 B4:
+    // (i) [1, 2, 3] with 80% transient utilization on worker 2 (>= 60% threshold)
+    //     must NOT arm bypass_grace;
+    // (ii) active exact class reducing effective_rate to 5G on a 25G root where
+    //     non-exact workers consume their 5G residual must NOT arm bypass_grace.
+    const RATE_25G: u64 = 25_000_000_000 / 8;
+    const RATE_5G: u64 = 5_000_000_000 / 8;
+    let t0 = 1_000_000_000u64;
+
+    // (i) 80% jitter on worker 2 (not CPU-bound < 60%).
+    let lease_jitter = SharedCoSRootLease::new_with_workers(RATE_25G, 256 * 1024, 3, 2);
+    lease_jitter.publish_nonexact_active_flows(0, 1);
+    lease_jitter.publish_nonexact_active_flows(1, 2);
+    lease_jitter.publish_nonexact_active_flows(2, 3);
+    // Epoch 1: workers 0 & 1 exhaust shares (starvation signal), worker 2 uses
+    // 80% of its 3/6 share (~250 KB out of 312.5 KB).
+    let mut w2 = 0u64;
+    while w2 < 250_000 {
+        let (c, _) = lease_jitter
+            .reserve_nonexact_share(2, RATE_25G, t0, 25_000, 1_500)
+            .expect("w2 within share");
+        w2 += c;
+    }
+    while lease_jitter
+        .reserve_nonexact_share(0, RATE_25G, t0, 25_000, 1_500)
+        .is_ok()
+    {}
+    while lease_jitter
+        .reserve_nonexact_share(1, RATE_25G, t0, 25_000, 1_500)
+        .is_ok()
+    {}
+    // Rotate to Epoch 2: bypass_grace must stay OFF.
+    let _ = lease_jitter.reserve_nonexact_share(0, RATE_25G, t0 + EPOCH_DURATION_NS, 12_000, 1_500);
+    assert!(
+        !lease_jitter.nonexact_bypass_grace_active_for_test(),
+        "80% peer utilization (>= 60%) must NOT false-arm bypass_grace"
+    );
+
+    // (ii) Active exact class leaves 5G residual on 25G root; both workers consume
+    // 100% of their 2.5G residual share -> aggregate is 100% of effective cap (5G),
+    // so bypass_grace must stay OFF even though 5G << 25G.
+    let lease_exact = SharedCoSRootLease::new_with_workers(RATE_25G, 256 * 1024, 2, 1);
+    lease_exact.publish_nonexact_active_flows(0, 1);
+    lease_exact.publish_nonexact_active_flows(1, 1);
+    while lease_exact
+        .reserve_nonexact_share(0, RATE_5G, t0, 16_000, 1_500)
+        .is_ok()
+    {}
+    while lease_exact
+        .reserve_nonexact_share(1, RATE_5G, t0, 16_000, 1_500)
+        .is_ok()
+    {}
+    let _ = lease_exact.reserve_nonexact_share(0, RATE_5G, t0 + EPOCH_DURATION_NS, 12_000, 1_500);
+    assert!(
+        !lease_exact.nonexact_bypass_grace_active_for_test(),
+        "active exact class using 20G of 25G root must NOT false-arm non-exact bypass_grace"
+    );
+}
+
+#[test]
+fn root_nonexact_fair_disabled_on_single_shard_lease() {
+    // Seat 2 B8: single-shard interfaces (active_shards < 2) must not construct
+    // RootNonExactFairState even when max_worker_id >= 1.
+    const RATE_25G: u64 = 25_000_000_000 / 8;
+    let solo = SharedCoSRootLease::new_with_workers(RATE_25G, 256 * 1024, 1, 5);
+    assert!(
+        !solo.has_nonexact_fair_for_test(),
+        "single-shard root lease must omit RootNonExactFairState"
+    );
+    let multi = SharedCoSRootLease::new_with_workers(RATE_25G, 256 * 1024, 2, 5);
+    assert!(multi.has_nonexact_fair_for_test());
+}

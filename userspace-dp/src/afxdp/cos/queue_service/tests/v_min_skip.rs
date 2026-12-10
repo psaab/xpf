@@ -472,3 +472,97 @@ fn waterfill_v_min_skipped_queue_resumes_mid_epoch_when_peer_catches_up() {
         "un-deferring all lagging queues must clear waterfill_v_min_skipped_epoch"
     );
 }
+
+#[test]
+fn waterfill_sent_queue_with_consecutive_v_min_skips_not_readmitted_or_blocking_wrap() {
+    // Seat 1 A1: Queue 0 transmits in Phase 1 (honored bit 0 set) and ends up
+    // with `consecutive_v_min_skips == 1` (e.g., partial pop tripped cadence
+    // V_min on a later frame -> returned `Sent`), while Queue 1 is explicitly
+    // V_min-deferred (`waterfill_v_min_deferred_bits` bit 1 set). When Queue 1's
+    // peer catches up, Queue 0 must NOT be re-admitted in Phase 1 and must NOT
+    // keep `waterfill_v_min_skipped_epoch` stuck true.
+    let mut root = test_cos_runtime_with_queues(
+        10_000_000_000 / 8,
+        vec![
+            vmin_skip_exact_queue(0, 100_000_000),
+            vmin_skip_exact_queue(1, 100_000_000),
+        ],
+    );
+    root.oversubscription_policy = CoSOversubscriptionPolicy::GuaranteeRate;
+    root.oversubscription_guarantee_fraction = 1.0;
+    root.exact_queues_by_rate_ascending = vec![0, 1];
+    root.waterfill_honored_epoch_bits = vec![0];
+    root.waterfill_v_min_deferred_bits = vec![0];
+    root.tokens = 4 * 1024 * 1024;
+    root.nonempty_queues = 2;
+    root.runnable_queues = 2;
+
+    let floor0 = attach_test_vtime_floor(&mut root.queues[0], 2, 0);
+    let floor1 = attach_test_vtime_floor(&mut root.queues[1], 2, 0);
+    // Queue 0 has already been honored in Phase 1, sent packets, and has
+    // `consecutive_v_min_skips == 1` with a lagging peer (simulating partial
+    // pop cadence skip on frame 8 of an ExactServiceOutcome::Sent batch).
+    floor0.slots[1].publish(0);
+    test_flow_fair_state_mut(&mut root.queues[0]).queue_vtime = 100 * 1024 * 1024;
+    cos_queue_push_back(&mut root.queues[0], test_flow_cos_item(10_001, 1500));
+    root.queues[0].hot.tokens = 128 * 1024;
+    root.queues[0].hot.last_refill_ns = 1;
+    root.queues[0].hot.runnable = true;
+    root.queues[0].v_min.consecutive_v_min_skips = 1;
+    // Queue 1 is genuinely lagging on peer floor1.
+    floor1.slots[1].publish(0);
+    test_flow_fair_state_mut(&mut root.queues[1]).queue_vtime = 100 * 1024 * 1024;
+    cos_queue_push_back(&mut root.queues[1], test_flow_cos_item(10_002, 1500));
+    root.queues[1].hot.tokens = 128 * 1024;
+    root.queues[1].hot.last_refill_ns = 1;
+    root.queues[1].hot.runnable = true;
+
+    let mut binding = vmin_skip_binding(root);
+    // Seed current epoch with Queue 0 already honored (NOT in v_min_deferred_bits).
+    {
+        let r = binding.cos.cos_interfaces.get_mut(&42).expect("root");
+        r.waterfill_epoch_start_ns = 1;
+        r.waterfill_epoch_wrap_pending = false;
+        r.waterfill_pass1_remaining_bytes = 512 * 1024;
+        r.waterfill_honored_epoch_bits[0] = 0b01;
+        r.waterfill_v_min_deferred_bits[0] = 0b00;
+    }
+    let mut shared_recycles = Vec::new();
+    let mut tel = CoSQueueLeaseAcquireTelemetry::default();
+    // Service selects Queue 1, which hits V_min skip and gets explicitly deferred.
+    let res1 = service_exact_guarantee_queue_direct_with_info(
+        &mut binding,
+        42,
+        1,
+        &mut shared_recycles,
+        &mut tel,
+    );
+    assert!(res1.is_none(), "lagged queue 1 must defer");
+    assert_eq!(
+        binding.cos.cos_interfaces[&42].waterfill_v_min_deferred_bits[0],
+        0b10,
+        "only explicitly V_min-skipped queue 1 may be set in waterfill_v_min_deferred_bits"
+    );
+
+    // Queue 1's peer catches up while Queue 0's peer stays at 0 (lagging).
+    floor1.slots[1].publish(100 * 1024 * 1024);
+    let res2 = service_exact_guarantee_queue_direct_with_info(
+        &mut binding,
+        42,
+        1,
+        &mut shared_recycles,
+        &mut tel,
+    );
+    assert_eq!(
+        res2.flatten().map(|r| r.queue_idx),
+        Some(1),
+        "queue 1 must resume once its peer catches up (queue 0 must NOT be re-admitted)"
+    );
+    let r = &binding.cos.cos_interfaces[&42];
+    assert_eq!(r.queues[0].telemetry.waterfill_counters.phase1_admissions, 0);
+    assert!(
+        !r.waterfill_v_min_skipped_epoch,
+        "queue 0 (Sent with consecutive_v_min_skips == 1) must NOT block clearing waterfill_v_min_skipped_epoch"
+    );
+    assert_eq!(r.waterfill_v_min_deferred_bits[0], 0);
+}

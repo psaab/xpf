@@ -628,7 +628,7 @@ pub(in crate::afxdp) fn maybe_wake_tx_fields(
                 }
             }
         }
-        timers.last_tx_wake_ns = now_ns;
+        timers.last_tx_wake_ns = timers.last_tx_wake_ns.max(now_ns);
     }
 }
 

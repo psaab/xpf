@@ -1282,3 +1282,159 @@ fn waterfill_phase1_budget_gate_hoisted_before_v8_lease_acquire() {
         "hoisted Phase-1 budget gate must prevent duplicate v8 acquire before breaking to Phase 2"
     );
 }
+
+#[test]
+fn waterfill_fast_path_stays_off_for_oversubscribed_clamped_quantum_mix() {
+    // Seat 1 A2: 1G + 3G + 24G = 28G on a 25G shaper with guarantee-rate 0.7.
+    // Because `cos_guarantee_quantum_bytes` clamps at 512 KiB (~20.97 Gbps),
+    // the clamped quantum sum is < 25G cap_per_epoch, but un-clamped rate sum
+    // is 28G > 25G. The non-oversubscribed fast path MUST stay OFF so
+    // `guarantee_fraction` (0.7) is honored.
+    const SHAPING_25G: u64 = 25_000_000_000 / 8;
+    const NOW_NS: u64 = 2_000_000_000;
+    let mk_q = |id: u8, gbps: u64| CoSQueueConfig {
+        queue_id: id,
+        forwarding_class: format!("exact-{gbps}g").into(),
+        priority: 5,
+        transmit_rate_bytes: gbps * 1_000_000_000 / 8,
+        guarantee_enabled: true,
+        exact: true,
+        surplus_sharing: false,
+        equal_flow_enforcement: false,
+        equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
+        surplus_weight: 1,
+        buffer_bytes: 4 * 1024 * 1024,
+        codel_target_ns: 0,
+    };
+    let mut root = test_cos_runtime_with_queues(
+        SHAPING_25G,
+        vec![mk_q(1, 1), mk_q(2, 3), mk_q(10, 24)],
+    );
+    root.oversubscription_policy = CoSOversubscriptionPolicy::GuaranteeRate;
+    root.oversubscription_guarantee_fraction = 0.7;
+    root.exact_queues_by_rate_ascending = vec![0, 1, 2];
+    root.tokens = 8 * 1024 * 1024;
+    for q in &mut root.queues {
+        q.hot.tokens = 1024 * 1024;
+        q.hot.last_refill_ns = NOW_NS;
+        q.hot.runnable = true;
+        q.hot.items.push_back(test_cos_item(1500));
+        q.hot.queued_bytes = 1500;
+    }
+    root.nonempty_queues = 3;
+    root.runnable_queues = 3;
+
+    let cap_per_epoch =
+        ((SHAPING_25G as u128) * (COS_GUARANTEE_VISIT_NS as u128) / 1_000_000_000u128) as u64;
+    let nominal_pass1 = ((cap_per_epoch as f64) * 0.7).floor() as u64;
+    // Select queue 0 (1G) -> refills epoch using nominal_pass1 (NOT cap_per_epoch).
+    let mut tel = CoSQueueLeaseAcquireTelemetry::default();
+    let sel0 = select_exact_cos_guarantee_queue_with_lease_telemetry(&mut root, &[], NOW_NS, &mut tel);
+    assert_eq!(sel0.map(|s| s.queue_idx), Some(0));
+    let q0_cost = cos_guarantee_quantum_bytes(&root.queues[0]);
+    assert_eq!(
+        root.waterfill_pass1_remaining_bytes,
+        nominal_pass1 - q0_cost,
+        "1G + 3G + 24G = 28G on 25G must NOT activate non-oversubscribed fast path"
+    );
+}
+
+#[test]
+fn waterfill_phase2_oversubscribed_queue_parks_on_queue_tokens_with_telemetry() {
+    // Seat 1 A3: 10G + 20G on 25G with guarantee-rate 0.7. Phase 1 admits 10G
+    // (250 KB) out of nominal_pass1 (437.5 KB), leaving 187.5 KB < 500 KB (20G
+    // quantum), so 20G breaks directly to Phase 2. When 20G's v8 lease is
+    // exhausted, Phase 2 must park 20G on QueueTokenStarvation, record
+    // drain_park_queue_tokens + lease_telemetry under-grant, and NOT hot-spin.
+    const SHAPING_25G: u64 = 25_000_000_000 / 8;
+    const RATE_10G: u64 = 10_000_000_000 / 8;
+    const RATE_20G: u64 = 20_000_000_000 / 8;
+    const NOW_NS: u64 = 2_000_000_000;
+    let lease_20g = Arc::new(SharedCoSQueueLease::new_v8(RATE_20G, 4 * 1024 * 1024, 2, 1));
+    lease_20g.rehydrate_worker_active_count(0, 1);
+    lease_20g.rehydrate_worker_active_count(1, 1);
+    // Exhaust worker 0's v8 share on the 20G lease so the next top-up returns 0.
+    while lease_20g.acquire_v8(0, NOW_NS, 64 * 1024) > 0 {}
+
+    let mk_q = |id: u8, rate: u64| CoSQueueConfig {
+        queue_id: id,
+        forwarding_class: format!("exact-{id}").into(),
+        priority: 5,
+        transmit_rate_bytes: rate,
+        guarantee_enabled: true,
+        exact: true,
+        surplus_sharing: false,
+        equal_flow_enforcement: false,
+        equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
+        surplus_weight: 1,
+        buffer_bytes: 4 * 1024 * 1024,
+        codel_target_ns: 0,
+    };
+    let mut root = test_cos_runtime_with_queues(
+        SHAPING_25G,
+        vec![mk_q(7, RATE_10G), mk_q(9, RATE_20G)],
+    );
+    root.oversubscription_policy = CoSOversubscriptionPolicy::GuaranteeRate;
+    root.oversubscription_guarantee_fraction = 0.7;
+    root.exact_queues_by_rate_ascending = vec![0, 1];
+    root.tokens = 8 * 1024 * 1024;
+    for q in &mut root.queues {
+        q.hot.last_refill_ns = NOW_NS;
+        q.hot.runnable = true;
+        q.v_min.worker_id = 0;
+        q.hot.items.push_back(test_cos_item(1500));
+        q.hot.queued_bytes = 1500;
+    }
+    root.queues[0].hot.tokens = 512 * 1024;
+    root.queues[1].hot.tokens = 0;
+    root.queues[1].queue_lease_v8 = Some(lease_20g.clone());
+    root.nonempty_queues = 2;
+    root.runnable_queues = 2;
+    let fast_queues = vec![
+        test_queue_fast_path(true, 0, None, None),
+        test_queue_fast_path(true, 0, None, Some(lease_20g)),
+    ];
+
+    let mut tel = CoSQueueLeaseAcquireTelemetry::default();
+    // Call 1: admits 10G in Phase 1.
+    let sel0 = select_exact_cos_guarantee_queue_with_lease_telemetry(
+        &mut root,
+        &fast_queues,
+        NOW_NS,
+        &mut tel,
+    );
+    assert_eq!(sel0.map(|s| s.queue_idx), Some(0));
+
+    // Call 2: 20G breaks Phase 1 budget -> Phase 2 tops up -> 0 tokens -> parks!
+    let mut tel2 = CoSQueueLeaseAcquireTelemetry::default();
+    let sel1 = select_exact_cos_guarantee_queue_with_lease_telemetry(
+        &mut root,
+        &fast_queues,
+        NOW_NS,
+        &mut tel2,
+    );
+    assert!(sel1.is_none());
+    assert!(
+        root.queues[1].hot.parked,
+        "Phase-2 oversubscribed queue with 0 tokens must park on QueueTokenStarvation"
+    );
+    assert_eq!(
+        root.queues[1]
+            .telemetry
+            .drop_counters
+            .queue_token_starvation_parks,
+        1
+    );
+    assert_eq!(
+        root.queues[1]
+            .telemetry
+            .owner_profile
+            .drain_park_queue_tokens
+            .load(Ordering::Relaxed),
+        1
+    );
+    assert!(
+        tel2.v8_undergrants.share_exhausted + tel2.v8_undergrants.class_cap >= 1,
+        "Phase-2 queue-token starvation must record #1782 undergrant telemetry"
+    );
+}
