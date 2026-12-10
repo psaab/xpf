@@ -120,7 +120,7 @@ pub(in crate::afxdp) fn select_cos_guarantee_batch_with_fast_path(
         }
         if queue.hot.tokens < head_len {
             if queue.config.exact {
-                if let Some(wake_tick) = estimate_cos_queue_wakeup_tick(
+                if let Some(wake_tick) = estimate_cos_queue_wakeup_tick_with_epoch_end(
                     root.tokens,
                     root.shaping_rate_bytes,
                     queue.hot.tokens,
@@ -128,6 +128,7 @@ pub(in crate::afxdp) fn select_cos_guarantee_batch_with_fast_path(
                     head_len,
                     now_ns,
                     true,
+                    top_up.v8_shortfall_epoch_end_ns,
                 ) {
                     count_park_reason(root, queue_idx, ParkReason::QueueTokenStarvation);
                     record_exact_v8_undergrant_park_demand(
@@ -249,6 +250,7 @@ pub(super) fn select_exact_cos_guarantee_queue_with_lease_telemetry(
             &mut root.tokens,
             per_batch_root_lease(per_batch, &root.shared_root_lease),
             queue.hot.tokens,
+            queue.hot.queued_bytes,
             head_len,
             now_ns,
         );
@@ -328,7 +330,7 @@ pub(super) fn select_exact_cos_guarantee_queue_with_lease_telemetry(
             if queue.config.surplus_sharing {
                 continue;
             }
-            if let Some(wake_tick) = estimate_cos_queue_wakeup_tick(
+            if let Some(wake_tick) = estimate_cos_queue_wakeup_tick_with_epoch_end(
                 root.tokens,
                 root.shaping_rate_bytes,
                 queue.hot.tokens,
@@ -336,6 +338,7 @@ pub(super) fn select_exact_cos_guarantee_queue_with_lease_telemetry(
                 head_len,
                 now_ns,
                 true,
+                top_up.v8_shortfall_epoch_end_ns,
             ) {
                 count_park_reason(root, queue_idx, ParkReason::QueueTokenStarvation);
                 record_exact_v8_undergrant_park_demand(

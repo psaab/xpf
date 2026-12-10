@@ -1152,3 +1152,133 @@ fn waterfill_sixty_five_exact_queues_honor_each_ordinal_once_per_epoch() {
          admission is the >64 re-honor skew (#11680)"
     );
 }
+
+#[test]
+fn waterfill_non_oversubscribed_high_rate_solo_admits_in_phase1_without_budget_breaks() {
+    // 25 Gbps shaper with guarantee-rate 0.7 (nominal pass1 = 17.5 Gbps =
+    // 437,500 B/epoch). Solo Q8 (18G), Q9 (21G), and Q10 (24G) are NOT
+    // oversubscribing the shaper, so each must admit cleanly in Phase 1 with
+    // zero budget breaks and zero spurious wrap `None` drops across consecutive
+    // same-tick selections.
+    const SHAPING_25G: u64 = 25_000_000_000 / 8;
+    const NOW_NS: u64 = 1_000_000;
+    for rate_gbps in [18u64, 21, 24] {
+        let rate_bytes = rate_gbps * 1_000_000_000 / 8;
+        let mut root = test_cos_runtime_with_queues(
+            SHAPING_25G,
+            vec![CoSQueueConfig {
+                queue_id: 8,
+                forwarding_class: format!("exact-{rate_gbps}g").into(),
+                priority: 5,
+                transmit_rate_bytes: rate_bytes,
+                guarantee_enabled: true,
+                exact: true,
+                surplus_sharing: false,
+                equal_flow_enforcement: false,
+                equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
+                surplus_weight: 1,
+                buffer_bytes: 4 * 1024 * 1024,
+                codel_target_ns: 0,
+            }],
+        );
+        root.oversubscription_policy = CoSOversubscriptionPolicy::GuaranteeRate;
+        root.oversubscription_guarantee_fraction = 0.7;
+        root.exact_queues_by_rate_ascending = vec![0];
+        root.tokens = 8 * 1024 * 1024;
+        root.queues[0].hot.tokens = 1024 * 1024;
+        root.queues[0].hot.last_refill_ns = NOW_NS;
+        root.queues[0].hot.runnable = true;
+        for _ in 0..8 {
+            root.queues[0].hot.items.push_back(test_cos_item(1500));
+        }
+        root.queues[0].hot.queued_bytes = 8 * 1500;
+        root.nonempty_queues = 1;
+        root.runnable_queues = 1;
+
+        for call in 0..4 {
+            let mut tel = CoSQueueLeaseAcquireTelemetry::default();
+            let sel = select_exact_cos_guarantee_queue_with_lease_telemetry(
+                &mut root,
+                &[],
+                NOW_NS,
+                &mut tel,
+            );
+            assert!(
+                sel.is_some(),
+                "{rate_gbps}g solo call {call} must not return spurious None wrap"
+            );
+        }
+        assert_eq!(
+            root.waterfill_phase1_budget_breaks, 0,
+            "{rate_gbps}g solo must not break Phase-1 budget"
+        );
+        assert_eq!(
+            root.queues[0].telemetry.waterfill_counters.phase1_admissions, 4,
+            "{rate_gbps}g solo must admit all 4 calls in Phase 1"
+        );
+        assert_eq!(
+            root.queues[0].telemetry.waterfill_counters.phase2_admissions, 0,
+            "{rate_gbps}g solo must not spill into Phase 2"
+        );
+    }
+}
+
+#[test]
+fn waterfill_phase1_budget_gate_hoisted_before_v8_lease_acquire() {
+    // Under true oversubscription (two 20G queues on a 25G shaper, frac = 0.2,
+    // nominal pass1 = 125,000 B < quantum 500,000 B), Phase 1 must break to
+    // Phase 2 BEFORE calling maybe_top_up_cos_queue_lease, so v8 acquire runs
+    // once (in Phase 2) instead of twice (Phase 1 + Phase 2).
+    const SHAPING_25G: u64 = 25_000_000_000 / 8;
+    const RATE_20G: u64 = 20_000_000_000 / 8;
+    const NOW_NS: u64 = 2_000_000_000;
+    let lease0 = Arc::new(SharedCoSQueueLease::new_v8(RATE_20G, 4 * 1024 * 1024, 2, 1));
+    let lease1 = Arc::new(SharedCoSQueueLease::new_v8(RATE_20G, 4 * 1024 * 1024, 2, 1));
+    lease0.rehydrate_worker_active_count(0, 1);
+    lease1.rehydrate_worker_active_count(0, 1);
+    let mk_q = |id: u8| CoSQueueConfig {
+        queue_id: id,
+        forwarding_class: format!("exact-{id}").into(),
+        priority: 5,
+        transmit_rate_bytes: RATE_20G,
+        guarantee_enabled: true,
+        exact: true,
+        surplus_sharing: false,
+        equal_flow_enforcement: false,
+        equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
+        surplus_weight: 1,
+        buffer_bytes: 4 * 1024 * 1024,
+        codel_target_ns: 0,
+    };
+    let mut root = test_cos_runtime_with_queues(SHAPING_25G, vec![mk_q(8), mk_q(9)]);
+    root.oversubscription_policy = CoSOversubscriptionPolicy::GuaranteeRate;
+    root.oversubscription_guarantee_fraction = 0.2;
+    root.exact_queues_by_rate_ascending = vec![0, 1];
+    root.tokens = 8 * 1024 * 1024;
+    for q in &mut root.queues {
+        q.hot.tokens = 0;
+        q.hot.last_refill_ns = NOW_NS;
+        q.hot.runnable = true;
+        q.v_min.worker_id = 0;
+        for _ in 0..4 {
+            q.hot.items.push_back(test_cos_item(1500));
+        }
+        q.hot.queued_bytes = 4 * 1500;
+    }
+    root.nonempty_queues = 2;
+    root.runnable_queues = 2;
+    let fast_queues = vec![
+        test_queue_fast_path(true, 0, None, Some(lease0)),
+        test_queue_fast_path(true, 0, None, Some(lease1)),
+    ];
+
+    let mut tel = CoSQueueLeaseAcquireTelemetry::default();
+    let sel =
+        select_exact_cos_guarantee_queue_with_lease_telemetry(&mut root, &fast_queues, NOW_NS, &mut tel);
+    assert!(sel.is_some(), "Phase 2 must select the oversubscribed queue");
+    assert_eq!(root.waterfill_phase1_budget_breaks, 1);
+    assert_eq!(
+        tel.v8_calls, 1,
+        "hoisted Phase-1 budget gate must prevent duplicate v8 acquire before breaking to Phase 2"
+    );
+}

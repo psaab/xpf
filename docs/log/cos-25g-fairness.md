@@ -1,0 +1,43 @@
+# CoS 25G Shaper Core Fixes, Flow-Weighted Root Fairness, and Hot-Path TX Efficiency
+
+## Phase 1 — CoS 25G Shaper Core Fixes (Throughput, Parks, and Reservation Integrity)
+
+- **Timestamp:** 2026-12-10T01:13:00Z
+- **Action:**
+  - Added non-oversubscribed waterfill Phase-1 fast path and hoisted the Phase-1 budget gate before `maybe_top_up_cos_queue_lease` / `acquire_exact_visit_root`, with symmetric Phase-2 root-exhaustion backoff and `waterfill_epoch.rs` split (<800 LOC per `#13065`).
+  - Added mid-epoch `V_min` peer-catchup un-deferral and Phase-1 budget refund on `V_min` skip (`v_min.rs`, `waterfill.rs`, `waterfill_epoch.rs`).
+  - Bounded `acquire_exact_visit_root` by `queued_bytes` so lightly-queued exact queues never hold unused root burst hostage from peers.
+  - Added demand-sized v8 top-up for high-rate `shared_exact` queues (`>= 2.5 Gbps`, preserving `#1630` burst bank below 2.5 Gbps).
+  - Added lock-free cache-line-aligned `pending_cross_epoch_return` carry folding in `release_unused_v8` / `rotate_epoch_v8.rs`, 1-epoch sticky-max active-flow counts across all v8 modes, and epoch-end aligned `QueueTokenStarvation` wakeups (`estimate_cos_queue_wakeup_tick_with_epoch_end`).
+  - Passed freshly sampled `start_ns` into `drain_shaped_tx` (`tx/drain/phase_shaped.rs`).
+  - Closed the runnable `hot.tokens == 0` `demand_queue_mask` flicker window (`cos_exact_queue_runnable_v8_demands_reservation` in `local_exact_demand_mask`, while keeping `cos_exact_queue_demands_reservation` and `local_exact_own_token_demand_mask` own-token-gated for `#19100` colocated turns).
+  - Added 8 fail-on-revert tests registered in `userspace-dp/debug-leg.tests`.
+- **File(s):**
+  - `userspace-dp/src/afxdp/cos/exact_demand.rs`
+  - `userspace-dp/src/afxdp/cos/mod.rs`
+  - `userspace-dp/src/afxdp/cos/queue_ops/mod.rs`
+  - `userspace-dp/src/afxdp/cos/queue_ops/v_min.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/mod.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/residual.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/selectors.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/settle.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/waterfill.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/waterfill_epoch.rs`
+  - `userspace-dp/src/afxdp/cos/token_bucket.rs`
+  - `userspace-dp/src/afxdp/tx/drain/phase_shaped.rs`
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/epoch.rs`
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/lease.rs`
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/mod.rs`
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/rotate_epoch_v8.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/tests/v8_undergrant_19031.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/tests/v_min_skip.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/tests/waterfill.rs`
+  - `userspace-dp/src/afxdp/cos/token_bucket_tests.rs`
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/cos_25g_tests.rs`
+  - `userspace-dp/debug-leg.tests`
+- **Validation:**
+  - `./scripts/vm-test-run.sh --name cos-25g -- ./userspace-dp/build_support/dp-cargo.sh test --release --manifest-path userspace-dp/Cargo.toml --bin xpf-userspace-dp -- afxdp::cos:: shared_cos_lease` -> 600 passed, 0 failed, 13 ignored.
+  - `LC_ALL=C sort -c userspace-dp/debug-leg.tests` -> pass.
+  - `XPF_AUDIT_BASE_REF=5fddc17f88 bash scripts/refactoring-audit-touched.sh` -> 0 floor crossings.
+- **Risk:**
+  - Low. All existing `#18748`, `#19073`, `#19100`, `#19144`, `#19031`, `#1630`, `#4246`, `#6958`, `#11680`, and `#13063` contracts preserved verbatim; zero locks or heap allocations added on any packet path.

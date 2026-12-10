@@ -313,6 +313,34 @@ pub(in crate::afxdp) fn cos_queue_v_min_continue(
     false
 }
 
+/// Read-only check of whether a V_min-deferred queue's peers have caught up
+/// (local `queue_vtime <= peer_v_min + lag`, or no participating peers).
+/// Does not mutate `consecutive_v_min_skips` or throttle counters; lets the
+/// waterfill selector resume a V_min-deferred queue as soon as peers catch up
+/// instead of waiting out the full 200 us epoch.
+#[inline]
+pub(in crate::afxdp) fn cos_queue_v_min_peer_caught_up(queue: &CoSQueueRuntime) -> bool {
+    if !queue.shared_exact() {
+        return true;
+    }
+    let transmit_rate_bytes = queue.transmit_rate_bytes();
+    if transmit_rate_bytes == 0 {
+        return true;
+    }
+    let Some(ff) = queue.flow_fair_state.as_ref() else {
+        return true;
+    };
+    let Some(floor) = queue.v_min.vtime_floor.as_ref() else {
+        return true;
+    };
+    let (participating, v_min) = floor.participating_v_min_snapshot(queue.v_min.worker_id);
+    let Some(v_min) = v_min else {
+        return true;
+    };
+    let lag = compute_v_min_lag_threshold(transmit_rate_bytes, participating + 1);
+    ff.queue_vtime <= v_min.saturating_add(lag)
+}
+
 #[cfg(test)]
 #[path = "v_min_tests/mod.rs"]
 mod tests;

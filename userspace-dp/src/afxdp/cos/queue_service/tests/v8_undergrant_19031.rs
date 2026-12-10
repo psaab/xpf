@@ -283,3 +283,59 @@ fn v8_undergrant_park_keeps_demand_without_rescan_and_releases_on_class_cap_1903
 fn v8_undergrant_park_keeps_demand_under_proportional_policy_19031() {
     assert_v8_undergrant_park_keeps_demand_and_releases(CoSOversubscriptionPolicy::Proportional);
 }
+
+#[test]
+fn runnable_v8_exact_queue_with_zero_own_tokens_keeps_demand_until_class_cap_exhausted() {
+    // Runnable backlogged exact queue with hot.tokens == 0 and attached v8
+    // lease with aggregate class room must keep demand in local_exact_demand_mask
+    // (closing the Q11 Unbounded 25G flicker window), stay false in
+    // cos_exact_queue_demands_reservation (preserving #19100 colocated turns),
+    // and release immediately once peers exhaust ClassCap (#hb166 T-6(b)).
+    let now = 2_000_000_000u64;
+    let exact_lease = Arc::new(SharedCoSQueueLease::new_v8_with_rate_mode_and_policy(
+        3 * GBIT,
+        4 * 1024 * 1024,
+        2,
+        1,
+        V8RateMode::CstructDefault,
+        EqualFlowTargetPolicy::Slowest,
+    ));
+    exact_lease.rehydrate_worker_active_count(0, 1);
+    exact_lease.rehydrate_worker_active_count(1, 1);
+    let _ = exact_lease.acquire_v8_with_room(1, now, 1_500);
+
+    let mut root = lab_runtime(&[3 * GBIT], 96_000);
+    root.queues[EXACT_IDX].v_min.worker_id = 0;
+    root.queues[EXACT_IDX].queue_lease_v8 = Some(exact_lease.clone());
+    root.queues[EXACT_IDX].hot.tokens = 0;
+    root.queues[EXACT_IDX].hot.runnable = true;
+    root.queues[EXACT_IDX].hot.parked = false;
+    root.queues[EXACT_IDX]
+        .hot
+        .items
+        .push_back(sim_item(EXACT_QUEUE, 30_001, now));
+    root.queues[EXACT_IDX].hot.queued_bytes = FRAME as u64;
+    root.nonempty_queues = 1;
+    root.runnable_queues = 1;
+
+    assert!(
+        local_exact_demand_mask(&root).counts(EXACT_IDX),
+        "runnable v8 exact queue with hot.tokens == 0 and class room must keep exact demand"
+    );
+    assert!(
+        !crate::afxdp::cos::queue_ops::cos_exact_queue_demands_reservation(
+            ExactDemandQueueMask::EMPTY,
+            EXACT_IDX,
+            &root.queues[EXACT_IDX],
+        ),
+        "own-token predicate must remain false while hot.tokens == 0 (preserves #19100 turns)"
+    );
+
+    // Exhaust aggregate ClassCap across both active workers -> demand releases immediately.
+    let _ = exact_lease.acquire_v8_with_room(0, now, 1_000_000);
+    let _ = exact_lease.acquire_v8_with_room(1, now, 1_000_000);
+    assert!(
+        !local_exact_demand_mask(&root).counts(EXACT_IDX),
+        "once ClassCap is exhausted, runnable v8 demand must release immediately"
+    );
+}

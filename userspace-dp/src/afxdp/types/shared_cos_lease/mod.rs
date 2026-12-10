@@ -97,3 +97,5 @@ mod rotate_epoch_v8;
 #[cfg(test)]
 #[path = "shared_cos_lease_tests.rs"]
 mod tests;
+#[cfg(test)]
+mod cos_25g_tests;

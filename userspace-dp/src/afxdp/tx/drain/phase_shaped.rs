@@ -76,7 +76,9 @@ pub(super) fn service_shaped_until_noop(
     let mut serviced_any = false;
     while should_enter_shaped_drain(binding) {
         let start_ns = monotonic_nanos();
-        let serviced = drain_shaped_tx(binding, ctx.now_ns, shared_recycles);
+        // Pass fresh start_ns (floored at ctx.now_ns for synthetic-clock tests)
+        // so SharedCoSRootLease/v8 refills never skip on stale loop timestamps.
+        let serviced = drain_shaped_tx(binding, start_ns.max(ctx.now_ns), shared_recycles);
         if let Some(serviced) = serviced.as_ref() {
             let delta = monotonic_nanos().saturating_sub(start_ns);
             let bucket = bucket_index_for_ns(delta);

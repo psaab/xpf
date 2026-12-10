@@ -11,14 +11,18 @@
 use crate::afxdp::types::{CoSInterfaceRuntime, ExactDemandQueueMask};
 
 use super::queue_ops::{
-    cos_exact_queue_demands_reservation, cos_exact_queue_v8_undergrant_demands_reservation,
+    cos_exact_queue_demands_reservation, cos_exact_queue_runnable_v8_demands_reservation,
+    cos_exact_queue_v8_undergrant_demands_reservation,
 };
 
 /// Mask of the exact guarantee queues that DEMAND their reserved rate:
 /// backlogged, with their own token bucket covering the head
-/// (`cos_exact_queue_demands_reservation`), OR parked on a per-worker v8
-/// fair-share under-grant while the class still has aggregate configured-rate
-/// headroom (`cos_exact_queue_v8_undergrant_demands_reservation`, #19031).
+/// (`cos_exact_queue_demands_reservation`), OR runnable with an attached v8
+/// lease that still has aggregate class-cap room in the current epoch
+/// (`cos_exact_queue_runnable_v8_demands_reservation`), OR parked on a
+/// per-worker v8 fair-share under-grant while the class still has aggregate
+/// configured-rate headroom (`cos_exact_queue_v8_undergrant_demands_reservation`,
+/// #19031).
 /// A queue limited by its own configured rate (empty, parked on `ClassCap` or
 /// non-v8 own tokens, or `EqualFlowSuppress`-enforced) releases its rate to
 /// best-effort (#hb166 T-6(b)); a queue short only of ROOT tokens, including
@@ -39,11 +43,34 @@ pub(in crate::afxdp) fn local_exact_demand_mask(
             queue.config.exact
                 && queue.config.guarantee_enabled
                 && (cos_exact_queue_demands_reservation(parked_demand, *queue_idx, queue)
+                    || cos_exact_queue_runnable_v8_demands_reservation(queue)
                     || cos_exact_queue_v8_undergrant_demands_reservation(
                         parked_v8_undergrant,
                         *queue_idx,
                         queue,
                     ))
+        })
+        .fold(ExactDemandQueueMask::EMPTY, |mask, (queue_idx, _)| {
+            mask.with_queue(queue_idx)
+        })
+}
+
+/// Own-token-only subset of `local_exact_demand_mask` for `#19100` colocated
+/// funded turns (`residual.rs`): a funded turn pace window opens only when a
+/// local exact queue actually holds own tokens covering its head (not merely
+/// newly enqueued before its first selector top-up).
+#[inline]
+pub(in crate::afxdp) fn local_exact_own_token_demand_mask(
+    root: &CoSInterfaceRuntime,
+) -> ExactDemandQueueMask {
+    let parked_demand = root.parked_exact_demand;
+    root.queues
+        .iter()
+        .enumerate()
+        .filter(|(queue_idx, queue)| {
+            queue.config.exact
+                && queue.config.guarantee_enabled
+                && cos_exact_queue_demands_reservation(parked_demand, *queue_idx, queue)
         })
         .fold(ExactDemandQueueMask::EMPTY, |mask, (queue_idx, _)| {
             mask.with_queue(queue_idx)

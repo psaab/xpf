@@ -38,7 +38,7 @@ pub(super) use queue_ops::{
     cos_queue_peek_min_bucket, cos_queue_pop_front_no_snapshot, cos_queue_pop_known_bucket,
     cos_queue_push_back, cos_queue_push_front, cos_queue_remove_orphan_snapshot_at,
     cos_queue_restore_front, cos_queue_v_min_consume_suspension, cos_queue_v_min_continue,
-    publish_committed_queue_vtime,
+    cos_queue_v_min_peer_caught_up, publish_committed_queue_vtime,
 };
 #[cfg(test)]
 pub(super) use queue_ops::cos_queue_front;

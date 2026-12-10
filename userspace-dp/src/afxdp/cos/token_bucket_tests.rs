@@ -967,3 +967,110 @@ fn unleased_nonexact_burst_survives_lease_swap_6272() {
          #6272 gate does not regress leased-queue conservation."
     );
 }
+
+#[test]
+fn shared_exact_high_rate_v8_top_up_sizes_to_demand_while_low_rate_keeps_bank() {
+    use crate::afxdp::cos::builders::build_cos_interface_runtime;
+    use crate::afxdp::{CoSInterfaceConfig, CoSOversubscriptionPolicy, FastMap};
+
+    const NOW_NS: u64 = 1_000_000_000;
+    const RATE_24G: u64 = 24_000_000_000 / 8;
+    const RATE_100M: u64 = 100_000_000 / 8;
+
+    let hi_lease = Arc::new(SharedCoSQueueLease::new_v8(RATE_24G, 4 * 1024 * 1024, 6, 5));
+    hi_lease.rehydrate_worker_active_count(0, 1);
+    let lo_lease = Arc::new(SharedCoSQueueLease::new_v8(RATE_100M, 512 * 1024, 2, 1));
+    lo_lease.rehydrate_worker_active_count(0, 1);
+
+    let cfg = CoSInterfaceConfig {
+        queue_id_bitmap: [(1u64 << 10) | (1u64 << 4), 0, 0, 0],
+        shaping_rate_bytes: 25_000_000_000 / 8,
+        burst_bytes: 4 * 1024 * 1024,
+        default_queue: 0,
+        dscp_classifier: String::new(),
+        ieee8021_classifier: String::new(),
+        inet_precedence_classifier: String::new(),
+        dscp_queue_by_dscp: [u8::MAX; 64],
+        ieee8021_queue_by_pcp: [u8::MAX; 8],
+        inet_precedence_queue_by_prec: [u8::MAX; 8],
+        queue_by_forwarding_class: FastMap::default(),
+        queues: vec![
+            CoSQueueConfig {
+                queue_id: 10,
+                forwarding_class: "exact-24g".into(),
+                priority: 5,
+                transmit_rate_bytes: RATE_24G,
+                guarantee_enabled: true,
+                exact: true,
+                surplus_sharing: false,
+                equal_flow_enforcement: false,
+                equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
+                surplus_weight: 1,
+                buffer_bytes: 4 * 1024 * 1024,
+                codel_target_ns: 0,
+            },
+            CoSQueueConfig {
+                queue_id: 4,
+                forwarding_class: "exact-100m".into(),
+                priority: 5,
+                transmit_rate_bytes: RATE_100M,
+                guarantee_enabled: true,
+                exact: true,
+                surplus_sharing: false,
+                equal_flow_enforcement: false,
+                equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
+                surplus_weight: 1,
+                buffer_bytes: 512 * 1024,
+                codel_target_ns: 0,
+            },
+        ],
+        oversubscription_policy: CoSOversubscriptionPolicy::GuaranteeRate,
+        oversubscription_guarantee_fraction: 0.7,
+        priority_low_min_share_bytes: 0,
+    };
+    let mut root = build_cos_interface_runtime(&cfg, NOW_NS);
+    root.queues[0].hot.tokens = 0;
+    root.queues[0].hot.queued_bytes = 24_000;
+    root.queues[0].v_min.worker_id = 0;
+    let _ = maybe_top_up_cos_queue_lease(&mut root.queues[0], Some(&hi_lease), NOW_NS);
+    let expected_hi = crate::afxdp::cos::queue_service::cos_guarantee_visit_cap_bytes() / 2;
+    assert_eq!(
+        root.queues[0].hot.tokens, expected_hi,
+        "24G shared_exact with 24 KB queued must size top-up to half visit cap ({expected_hi} B), not full 600 KB epoch lease"
+    );
+
+    // Low-rate (< 2.5 Gbps) keeps the #1630 N-frame burst bank watermark.
+    root.queues[1].hot.tokens = 0;
+    root.queues[1].hot.queued_bytes = 1_500;
+    root.queues[1].v_min.worker_id = 0;
+    let tel_lo = maybe_top_up_cos_queue_lease(&mut root.queues[1], Some(&lo_lease), NOW_NS);
+    assert!(
+        tel_lo.v8_calls == 1 && root.queues[1].hot.tokens >= 2_500,
+        "low-rate exact queue must still acquire via #1630 burst-bank path"
+    );
+}
+
+#[test]
+fn v8_share_exhausted_wakeup_aligns_to_epoch_end() {
+    use crate::afxdp::cos::queue_service::estimate_cos_queue_wakeup_tick_with_epoch_end_for_test;
+    use crate::afxdp::cos::tx_completion::COS_TIMER_WHEEL_TICK_NS;
+
+    let now_ns = 1_000_000_000u64;
+    let epoch_end_ns = now_ns + 180_000;
+    let tick = estimate_cos_queue_wakeup_tick_with_epoch_end_for_test(
+        1_000_000,
+        3_125_000_000,
+        0,
+        3_000_000_000,
+        1500,
+        now_ns,
+        true,
+        epoch_end_ns,
+    )
+    .expect("wakeup tick");
+    let min_epoch_tick = epoch_end_ns.div_ceil(COS_TIMER_WHEEL_TICK_NS);
+    assert_eq!(
+        tick, min_epoch_tick,
+        "v8 ShareExhausted/ClassCap park must align to epoch_end_ns tick ({min_epoch_tick}) instead of waking 50 us mid-epoch"
+    );
+}

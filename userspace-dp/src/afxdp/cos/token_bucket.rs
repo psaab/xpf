@@ -71,6 +71,10 @@ pub(in crate::afxdp) struct CoSQueueLeaseAcquireTelemetry {
     /// `QueueTokenStarvation` park site to distinguish v8 under-grants from
     /// aggregate `ClassCap` parks.
     pub(in crate::afxdp) v8_share_under_granted_room: u64,
+    /// End timestamp (`epoch_start_ns + EPOCH_DURATION_NS`) of the v8 epoch
+    /// when a shortfall ended on `ShareExhausted` or `ClassCap` (0 otherwise).
+    /// Lets `QueueTokenStarvation` park directly to the next epoch boundary.
+    pub(in crate::afxdp) v8_shortfall_epoch_end_ns: u64,
     /// #1782 Step-1 (ii): per-cause under-grant counts recorded by the
     /// selector sites via `count_v8_undergrant` (only when the
     /// post-top-up `queue.hot.tokens < head_len` comparison fails).
@@ -85,16 +89,24 @@ impl CoSQueueLeaseAcquireTelemetry {
         if other.v8_shortfall_cause != AcquireV8ShortfallCause::None {
             self.v8_shortfall_cause = other.v8_shortfall_cause;
             self.v8_share_under_granted_room = other.v8_share_under_granted_room;
+            self.v8_shortfall_epoch_end_ns = other.v8_shortfall_epoch_end_ns;
         }
         self.v8_undergrants.add_assign(&other.v8_undergrants);
     }
 
     #[inline]
-    fn record_v8_grant(&mut self, granted: u64, cause: AcquireV8ShortfallCause, under_granted_room: u64) {
+    fn record_v8_grant(
+        &mut self,
+        granted: u64,
+        cause: AcquireV8ShortfallCause,
+        under_granted_room: u64,
+        epoch_end_ns: u64,
+    ) {
         self.v8_calls = self.v8_calls.wrapping_add(1);
         self.v8_granted_bytes = self.v8_granted_bytes.wrapping_add(granted);
         self.v8_shortfall_cause = cause;
         self.v8_share_under_granted_room = under_granted_room;
+        self.v8_shortfall_epoch_end_ns = epoch_end_ns;
     }
 
     /// #1782 Step-1 (ii): attribute one under-grant observation
@@ -178,9 +190,10 @@ fn acquire_via_lease(
 ) -> (u64, CoSQueueLeaseAcquireTelemetry) {
     if lease.is_v8() {
         let worker_id = queue.v_min.worker_id as usize;
-        let (granted, cause, room) = lease.acquire_v8_with_room(worker_id, now_ns, requested);
+        let (granted, cause, room, epoch_end_ns) =
+            lease.acquire_v8_with_room_and_epoch_end(worker_id, now_ns, requested);
         let mut telemetry = CoSQueueLeaseAcquireTelemetry::default();
-        telemetry.record_v8_grant(granted, cause, room);
+        telemetry.record_v8_grant(granted, cause, room, epoch_end_ns);
         (granted, telemetry)
     } else {
         (
@@ -273,11 +286,30 @@ pub(in crate::afxdp) fn maybe_top_up_cos_queue_lease(
         // preserved. The companion `max_total_leased` raise in
         // `compute_shared_cos_lease_config` keeps the outstanding-credit
         // cap from defeating this watermark at low `active_shards`.
-        let lease_bytes = shared_queue_lease
+        let base_lease_bytes = shared_queue_lease
             .lease_bytes()
             .max(COS_EXACT_QUEUE_LEASE_BANK_BYTES)
             .max(tx_frame_capacity() as u64)
             .min(cos_effective_burst_bytes(queue.config.buffer_bytes));
+        // For high-rate shared_exact queues (>= 2.5 Gbps), size the top-up
+        // target to current demand (bounded below by half a visit cap and one
+        // max frame, and above by `base_lease_bytes`). Preserves the #1630
+        // N-frame burst bank for < 2.5 Gbps queues while eliminating 512 KiB
+        // over-borrowing and false worker_starvation_events on 18-24 Gbps classes.
+        let lease_bytes = if queue.transmit_rate_bytes()
+            >= crate::afxdp::worker::COS_SHARED_EXACT_MIN_RATE_BYTES
+        {
+            let demand_floor =
+                crate::afxdp::cos::queue_service::cos_guarantee_visit_cap_bytes() / 2;
+            let demand_target = queue
+                .hot
+                .queued_bytes
+                .max(demand_floor)
+                .max(tx_frame_capacity() as u64);
+            base_lease_bytes.min(demand_target)
+        } else {
+            base_lease_bytes
+        };
         if queue.hot.tokens >= lease_bytes {
             return CoSQueueLeaseAcquireTelemetry::default();
         }

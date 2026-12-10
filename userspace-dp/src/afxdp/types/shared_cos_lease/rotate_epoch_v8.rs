@@ -130,6 +130,8 @@ impl SharedCoSQueueLease {
         let demanded_by_worker = &mut scratch.demanded_by_worker;
         let prev_grants = &mut scratch.prev_grants;
         let active_by_worker = &mut scratch.active_by_worker;
+        let prior_demand_max_flows = &mut scratch.prior_demand_max_flows;
+        let just_ended_tag = (seq >> 1) as u32;
 
         // STEP 2: swap event slots, track per-worker signal/demand flags.
         let mut any_active_worker_signaled = false;
@@ -142,7 +144,7 @@ impl SharedCoSQueueLease {
             let old_demand = v8.worker_demand_events[id]
                 .0
                 .swap(new_packed_zero, Ordering::AcqRel);
-            let (_old_demand_tag, old_demand_count) = PackedEpochGrant::unpack(old_demand);
+            let (old_demand_tag, old_demand_count) = PackedEpochGrant::unpack(old_demand);
             let active = v8
                 .worker_active_flow_buckets
                 .get(id)
@@ -150,6 +152,11 @@ impl SharedCoSQueueLease {
                 .unwrap_or(0);
             active_by_worker[id] = active > 0;
             demanded_by_worker[id] = old_demand_count > 0;
+            prior_demand_max_flows[id] = if old_demand_tag == just_ended_tag {
+                old_demand_count
+            } else {
+                0
+            };
             let signaled = active > 0 && old_starvation_count > 0;
             signaled_by_worker[id] = signaled;
             any_active_worker_signaled |= signaled;
@@ -268,10 +275,17 @@ impl SharedCoSQueueLease {
         // therefore keep the pre-#1863 evaporation semantics
         // byte-for-byte (their suite pins this); the #1863 gap was
         // measured and is fixed in the default mode.
+        let cross_epoch_returned = v8
+            .epoch
+            .pending_cross_epoch_return
+            .0
+            .swap(0, Ordering::AcqRel);
         let prev_unclaimed = if v8.rate_mode == V8RateMode::EqualFlowSuppress {
             0
         } else {
-            prev_cap.saturating_sub(prev_granted)
+            prev_cap
+                .saturating_sub(prev_granted)
+                .saturating_add(cross_epoch_returned)
         };
 
         let (elapsed_ns, carry_draw) = if start == 0 || raw_elapsed_ns > stall_window_ns {
@@ -323,7 +337,6 @@ impl SharedCoSQueueLease {
             // matches the just-ended epoch tag (= seq>>1); a slot never
             // written this epoch swaps out with the prior tag and is
             // correctly excluded as 0.
-            let just_ended_tag = (seq >> 1) as u32;
             let sampled_active_flows_by_worker = &mut scratch.sampled_active_flows_by_worker;
             debug_assert_eq!(v8.worker_equal_flow_active_samples.len(), n_workers);
             for id in 0..n_workers {
@@ -426,14 +439,22 @@ impl SharedCoSQueueLease {
             }
         }
 
-        // STEP 6: existing publication of total_flows / fair_share /
-        // cap / grace_expires_ns / start_ns / seq EVEN bump.
-        let total_flows: u64 = v8
-            .worker_active_flow_buckets
-            .iter()
-            .map(|c| c.0.load(Ordering::Relaxed) as u64)
-            .sum::<u64>()
-            .max(1);
+        // STEP 6: publication of total_flows / fair_share / cap /
+        // grace_expires_ns / start_ns / seq EVEN bump.
+        // Use 1-epoch sticky-max active-flow counts across all v8 modes so a
+        // worker that demanded bytes in the just-ended epoch and momentarily
+        // drained empty between RX polls never publishes `worker_fair_share = 0`.
+        let mut total_flows_raw: u64 = 0;
+        for (id, count_atom) in v8.worker_active_flow_buckets.iter().enumerate() {
+            let live = count_atom.0.load(Ordering::Relaxed);
+            let sticky = live.max(prior_demand_max_flows[id]);
+            prior_demand_max_flows[id] = sticky;
+            total_flows_raw = total_flows_raw.saturating_add(u64::from(sticky));
+        }
+        let total_flows = total_flows_raw.max(1);
+        v8.epoch
+            .total_active_flows
+            .store(total_flows_raw.min(u32::MAX as u64) as u32, Ordering::Relaxed);
         // #1643: payload store downgraded to Relaxed — the single Release
         // on `epoch_seq` below is the sole publish the fenced-Acquire reader
         // synchronizes-with (matching the cold_path_hist reference writer).
@@ -444,8 +465,8 @@ impl SharedCoSQueueLease {
         v8.epoch
             .epoch_grace_expires_ns
             .store(grace_ns, Ordering::Relaxed);
-        for (id, count_atom) in v8.worker_active_flow_buckets.iter().enumerate() {
-            let my_count = count_atom.0.load(Ordering::Relaxed) as u64;
+        for (id, &sticky) in prior_demand_max_flows.iter().enumerate() {
+            let my_count = u64::from(sticky);
             let my_share = ((new_cap as u128) * (my_count as u128) / (total_flows as u128)) as u64;
             if let Some(share_atom) = v8.worker_fair_share.get(id) {
                 share_atom.store(my_share, Ordering::Relaxed);

@@ -5,7 +5,7 @@
 // it under the #13065 800-line ceiling.
 
 use super::*;
-use crate::afxdp::cos::exact_demand::local_exact_demand_mask;
+use crate::afxdp::cos::exact_demand::local_exact_own_token_demand_mask;
 
 /// #19025 / #19100: the colocated non-exact turn, if this binding has one.
 ///
@@ -95,7 +95,7 @@ pub(super) fn build_colocated_nonexact_turn_batch(
     if funded_credits {
         let exact_sent_now = v61_exact_sent_bytes(root);
         if !root.v61_pace_valid {
-            let local_demand_mask = local_exact_demand_mask(root);
+            let local_demand_mask = local_exact_own_token_demand_mask(root);
             #[cfg(test)]
             {
                 diag_demand_empty = local_demand_mask.is_empty();

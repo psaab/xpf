@@ -16,7 +16,8 @@ use super::flow_hash::{cos_flow_bucket_index, cos_flow_hash_seed_from_os, cos_it
 // #1034 P1: MQFQ V_min coordination split into a sibling submodule.
 mod v_min;
 pub(in crate::afxdp) use v_min::{
-    cos_queue_v_min_consume_suspension, cos_queue_v_min_continue, publish_committed_queue_vtime,
+    cos_queue_v_min_consume_suspension, cos_queue_v_min_continue,
+    cos_queue_v_min_peer_caught_up, publish_committed_queue_vtime,
 };
 
 // #1034 P2: flow accounting + drain orchestration split into siblings.
@@ -558,19 +559,45 @@ pub(in crate::afxdp) fn cos_exact_queue_demands_reservation(
     if cos_queue_is_empty(queue) {
         return false;
     }
-    // Own tokens first, before the cached park decision (#18748 review cycle
-    // 2, Codex F2): a live lease-set replacement returns a parked queue's
-    // tokens to its lease (`release_all_cos_queue_leases`) and leaves the
-    // queue parked with its wake tick, so the demand recorded at the park
-    // was decided on credit the queue no longer holds.
-    if queue.hot.tokens == 0 {
-        return false;
-    }
     if queue.hot.parked {
+        // Own tokens first, before the cached park decision (#18748 review cycle
+        // 2, Codex F2): a live lease-set replacement returns a parked queue's
+        // tokens to its lease (`release_all_cos_queue_leases`) and leaves the
+        // queue parked with its wake tick, so the demand recorded at the park
+        // was decided on credit the queue no longer holds.
+        if queue.hot.tokens == 0 {
+            return false;
+        }
         return parked_demand.counts(queue_idx);
     }
     cos_queue_front_with_cap(queue, compute_drain_target_bps(queue))
         .is_some_and(|head| queue.hot.tokens >= cos_item_len(head))
+}
+
+/// Runnable backlogged exact queue with an attached v8 lease whose aggregate
+/// class cap still has epoch headroom for the queue's current head.
+///
+/// Closes the `hot.tokens == 0` flicker window between empty-queue token yank /
+/// enqueue and the next selector top-up so `Q11` / non-exact surplus cannot
+/// burst unbounded during that window, while keeping
+/// `cos_exact_queue_demands_reservation` strictly own-token-gated for `#19100`
+/// colocated funded turns and releasing immediately on `ClassCap` exhaustion
+/// or `EqualFlowSuppress` enforcement (#hb166 T-6(b)).
+#[inline]
+pub(in crate::afxdp) fn cos_exact_queue_runnable_v8_demands_reservation(
+    queue: &CoSQueueRuntime,
+) -> bool {
+    if queue.hot.parked || cos_queue_is_empty(queue) {
+        return false;
+    }
+    let Some(lease) = queue.queue_lease_v8.as_ref() else {
+        return false;
+    };
+    cos_queue_front_with_cap(queue, compute_drain_target_bps(queue)).is_some_and(|head| {
+        let head_len = cos_item_len(head);
+        queue.hot.tokens < head_len
+            && lease.v8_epoch_has_class_room(queue.v_min.worker_id as usize, head_len)
+    })
 }
 
 /// #19031: whether a parked exact queue that parked on `QueueTokenStarvation`

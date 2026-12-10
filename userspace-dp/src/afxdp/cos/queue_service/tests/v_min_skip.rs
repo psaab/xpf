@@ -413,3 +413,62 @@ fn v_min_skipped_prepared_queue_services_next_exact_queue() {
         1,
     );
 }
+
+#[test]
+fn waterfill_v_min_skipped_queue_resumes_mid_epoch_when_peer_catches_up() {
+    // A V_min-skipped queue stays deferred while its peer floor lags (preserving
+    // #13063's single-skip-per-epoch guard), refunds its Phase-1 budget, and
+    // immediately un-defers within the SAME 200 us epoch once the peer catches up.
+    let mut root = test_cos_runtime_with_queues(
+        10_000_000_000 / 8,
+        vec![vmin_skip_exact_queue(0, 125_000_000)],
+    );
+    root.oversubscription_policy = CoSOversubscriptionPolicy::GuaranteeRate;
+    root.oversubscription_guarantee_fraction = 1.0;
+    root.exact_queues_by_rate_ascending = vec![0];
+    root.tokens = 1024 * 1024;
+    root.nonempty_queues = 1;
+    root.runnable_queues = 1;
+
+    let floor = attach_test_vtime_floor(&mut root.queues[0], 2, 0);
+    floor.slots[1].publish(0);
+    test_flow_fair_state_mut(&mut root.queues[0]).queue_vtime = 100 * 1024 * 1024;
+    cos_queue_push_back(&mut root.queues[0], test_flow_cos_item(10_000, 1500));
+    root.queues[0].hot.tokens = 128 * 1024;
+    root.queues[0].hot.last_refill_ns = 1;
+    root.queues[0].hot.runnable = true;
+
+    let mut binding = vmin_skip_binding(root);
+    let mut shared_recycles = Vec::new();
+    let mut tel = CoSQueueLeaseAcquireTelemetry::default();
+    let skipped = service_exact_guarantee_queue_direct_with_info(
+        &mut binding,
+        42,
+        1,
+        &mut shared_recycles,
+        &mut tel,
+    );
+    assert!(skipped.is_none(), "lagged peer must defer queue 0");
+    assert!(
+        binding.cos.cos_interfaces[&42].waterfill_v_min_skipped_epoch,
+        "queue 0 must remain deferred while peer still lags"
+    );
+
+    // Peer catches up mid-epoch (clock still frozen at now_ns = 1).
+    floor.slots[1].publish(100 * 1024 * 1024);
+    let resumed = service_exact_guarantee_queue_direct_with_info(
+        &mut binding,
+        42,
+        1,
+        &mut shared_recycles,
+        &mut tel,
+    );
+    assert!(
+        resumed.is_some(),
+        "once peer catches up, queue 0 must immediately un-defer within the same epoch"
+    );
+    assert!(
+        !binding.cos.cos_interfaces[&42].waterfill_v_min_skipped_epoch,
+        "un-deferring all lagging queues must clear waterfill_v_min_skipped_epoch"
+    );
+}

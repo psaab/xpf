@@ -702,6 +702,29 @@ pub(in crate::afxdp) fn estimate_cos_queue_wakeup_tick(
     now_ns: u64,
     require_queue_tokens: bool,
 ) -> Option<u64> {
+    estimate_cos_queue_wakeup_tick_with_epoch_end(
+        root_tokens,
+        root_rate_bytes,
+        queue_tokens,
+        queue_rate_bytes,
+        need_bytes,
+        now_ns,
+        require_queue_tokens,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::afxdp) fn estimate_cos_queue_wakeup_tick_with_epoch_end(
+    root_tokens: u64,
+    root_rate_bytes: u64,
+    queue_tokens: u64,
+    queue_rate_bytes: u64,
+    need_bytes: u64,
+    now_ns: u64,
+    require_queue_tokens: bool,
+    v8_epoch_end_ns: u64,
+) -> Option<u64> {
     // #916: transparent root or transparent queue. When the
     // corresponding rate is 0 the bucket is always-full (see the
     // top-up fast path in `maybe_top_up_cos_root_lease` /
@@ -733,6 +756,15 @@ pub(in crate::afxdp) fn estimate_cos_queue_wakeup_tick(
     } else {
         0
     };
-    let wake_ns = now_ns.saturating_add(root_refill_ns.max(queue_refill_ns));
-    Some(cos_tick_for_ns(wake_ns).max(cos_tick_for_ns(now_ns).saturating_add(1)))
+    let refill_wake_ns = now_ns.saturating_add(root_refill_ns.max(queue_refill_ns));
+    let min_tick = cos_tick_for_ns(now_ns).saturating_add(1);
+    if v8_epoch_end_ns > refill_wake_ns {
+        // Align v8 ShareExhausted/ClassCap parks to the epoch boundary so the
+        // queue wakes once the next 200 us rotation is due instead of waking
+        // 3-4x mid-epoch.
+        let epoch_tick = v8_epoch_end_ns.div_ceil(COS_TIMER_WHEEL_TICK_NS);
+        Some(epoch_tick.max(min_tick))
+    } else {
+        Some(cos_tick_for_ns(refill_wake_ns).max(min_tick))
+    }
 }

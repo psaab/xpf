@@ -305,6 +305,14 @@ pub(super) struct SharedCoSEpochState {
     /// otherwise). Useful to confirm bypass is actually being
     /// consumed when armed.
     pub(super) bypass_grace_use_count: AtomicU64,
+    /// Cross-epoch give-back bytes returned by `release_unused_v8` after
+    /// the granting epoch already rotated. Cache-line-isolated so rare
+    /// cross-epoch returns never bounce `packed_granted`/`epoch_seq`; drained
+    /// once per rotation into bounded carry (dropped on cold-resume).
+    pub(super) pending_cross_epoch_return: PaddedAtomicU64,
+    /// Global active flow count published at the latest v8 rotation (sticky-max
+    /// sum across workers) for O(1) per-flow admission/target scaling.
+    pub(super) total_active_flows: AtomicU32,
 }
 
 impl SharedCoSEpochState {
@@ -322,6 +330,8 @@ impl SharedCoSEpochState {
             bypass_grace_rotations_remaining: AtomicU32::new(0),
             bypass_grace_arm_count: AtomicU64::new(0),
             bypass_grace_use_count: AtomicU64::new(0),
+            pending_cross_epoch_return: PaddedAtomicU64(AtomicU64::new(0)),
+            total_active_flows: AtomicU32::new(0),
         }
     }
 }
@@ -455,6 +465,7 @@ pub(super) struct V8RotationScratch {
     pub(super) active_by_worker: Box<[bool]>,
     pub(super) prev_grants: Box<[u32]>,
     pub(super) sampled_active_flows_by_worker: Box<[u32]>,
+    pub(super) prior_demand_max_flows: Box<[u32]>,
 }
 
 impl V8RotationScratch {
@@ -466,6 +477,7 @@ impl V8RotationScratch {
             active_by_worker: vec![false; len].into_boxed_slice(),
             prev_grants: vec![0u32; len].into_boxed_slice(),
             sampled_active_flows_by_worker: vec![0u32; len].into_boxed_slice(),
+            prior_demand_max_flows: vec![0u32; len].into_boxed_slice(),
         }
     }
 }

@@ -36,7 +36,8 @@ use super::{
     cos_queue_clear_orphan_snapshot_after_drop, cos_queue_front_with_cap, cos_queue_is_empty,
     cos_queue_peek_min_bucket, cos_queue_pop_known_bucket, cos_queue_push_front,
     cos_queue_remove_orphan_snapshot_at, cos_queue_v_min_consume_suspension,
-    cos_queue_v_min_continue, cos_refill_ns_until, maybe_top_up_cos_queue_lease,
+    cos_queue_v_min_continue, cos_queue_v_min_peer_caught_up, cos_refill_ns_until,
+    maybe_top_up_cos_queue_lease,
     publish_committed_queue_vtime, refill_cos_tokens, CoSQueueLeaseAcquireTelemetry,
     COS_MIN_BURST_BYTES,
 };
@@ -88,6 +89,7 @@ pub(in crate::afxdp) use residual::{
 mod selectors;
 mod settle;
 mod waterfill;
+mod waterfill_epoch;
 use residual::{
     build_colocated_nonexact_turn_batch, nonexact_surplus_budget_under_exact_demand,
     reserve_nonexact_surplus_for_candidate, NonExactSurplusBudget,
@@ -100,13 +102,16 @@ use selectors::{
     select_exact_cos_guarantee_queue_with_lease_telemetry, select_nonexact_cos_guarantee_batch_into,
 };
 #[cfg(test)]
-pub(in crate::afxdp) use settle::estimate_cos_queue_wakeup_tick as estimate_cos_queue_wakeup_tick_for_test;
+pub(in crate::afxdp) use settle::{
+    estimate_cos_queue_wakeup_tick as estimate_cos_queue_wakeup_tick_for_test,
+    estimate_cos_queue_wakeup_tick_with_epoch_end as estimate_cos_queue_wakeup_tick_with_epoch_end_for_test,
+};
 use settle::{
     COS_GUARANTEE_QUANTUM_MIN_BYTES, COS_GUARANTEE_VISIT_NS, build_cos_batch_from_queue,
     build_cos_batch_from_queue_capped, cos_batch_tx_made_progress, cos_guarantee_quantum_bytes,
-    cos_guarantee_visit_cap_bytes, cos_surplus_quantum_bytes, estimate_cos_queue_wakeup_tick,
-    release_exact_local_scratch_frames, release_exact_prepared_scratch,
-    restore_exact_local_scratch_to_queue_head_flow_fair,
+    cos_surplus_quantum_bytes, estimate_cos_queue_wakeup_tick,
+    estimate_cos_queue_wakeup_tick_with_epoch_end, release_exact_local_scratch_frames,
+    release_exact_prepared_scratch, restore_exact_local_scratch_to_queue_head_flow_fair,
     restore_exact_local_scratch_to_queue_head_flow_fair_queue_gone,
     restore_exact_prepared_scratch_to_queue_head_flow_fair,
     settle_exact_local_fifo_submission_queue_gone,
@@ -119,13 +124,11 @@ use settle::{
 #[cfg(test)]
 use settle::{COS_GUARANTEE_QUANTUM_MAX_BYTES, COS_SURPLUS_ROUND_QUANTUM_BYTES};
 pub(in crate::afxdp) use settle::{
-    settle_exact_local_fifo_submission, settle_exact_local_scratch_submission_flow_fair,
-    settle_exact_prepared_fifo_submission,
+    cos_guarantee_visit_cap_bytes, settle_exact_local_fifo_submission,
+    settle_exact_local_scratch_submission_flow_fair, settle_exact_prepared_fifo_submission,
 };
-use waterfill::{
-    defer_v_min_skipped_waterfill_queue, refund_phase1_waterfill_honor,
-    select_exact_cos_guarantee_queue_waterfill,
-};
+use waterfill::select_exact_cos_guarantee_queue_waterfill;
+use waterfill_epoch::{defer_v_min_skipped_waterfill_queue, refund_phase1_waterfill_honor};
 
 #[cfg(test)]
 pub(in crate::afxdp) use selectors::{
@@ -135,13 +138,13 @@ pub(in crate::afxdp) use selectors::{
 #[cfg(test)]
 use selectors::{select_cos_surplus_batch, select_nonexact_cos_guarantee_batch};
 #[cfg(test)]
-use waterfill::apply_phase1_waterfill_honor_refund;
+use waterfill_epoch::apply_phase1_waterfill_honor_refund;
 
 use super::tx_completion::{
-    acquire_root_for_batch, apply_cos_prepared_result, apply_cos_send_result,
-    apply_direct_exact_send_result_fields, cos_exact_class_has_work, cos_exact_floor_on,
-    cos_root_can_service_after_prime, cos_root_credit_per_batch, cos_tick_for_ns,
-    count_park_reason, count_tx_ring_full_submit_stall,
+    COS_TIMER_WHEEL_TICK_NS, acquire_root_for_batch, apply_cos_prepared_result,
+    apply_cos_send_result, apply_direct_exact_send_result_fields, cos_exact_class_has_work,
+    cos_exact_floor_on, cos_root_can_service_after_prime, cos_root_credit_per_batch,
+    cos_tick_for_ns, count_park_reason, count_tx_ring_full_submit_stall,
     count_tx_ring_full_submit_stall_on_interfaces, park_cos_queue, prime_cos_root_for_service,
     publish_cos_exact_backlog_on_cos, record_exact_park_demand,
     record_exact_v8_undergrant_park_demand, refresh_cos_interface_activity,
@@ -640,6 +643,7 @@ fn acquire_exact_visit_root(
     root_tokens: &mut u64,
     root_lease: Option<&SharedCoSRootLease>,
     queue_tokens: u64,
+    queued_bytes: u64,
     head_len: u64,
     now_ns: u64,
 ) -> Option<u64> {
@@ -649,7 +653,11 @@ fn acquire_exact_visit_root(
     if queue_tokens < head_len {
         return None;
     }
+    // Bound root acquisition to actual queue backlog (`queued_bytes`) as well
+    // as own tokens and visit cap, so a lightly-queued exact class does not
+    // hold tens of KiB of unused root credit hostage from peers during a batch.
     let visit = queue_tokens
+        .min(queued_bytes)
         .min(cos_guarantee_visit_cap_bytes())
         .max(head_len);
     Some(acquire_root_for_batch(

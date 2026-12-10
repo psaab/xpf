@@ -7,103 +7,9 @@
 // settlement helpers in settle.rs. Pure code motion: no logic changed.
 
 use super::*;
-
-/// A queue ahead of its peer V_min must be bypassed for this waterfill
-/// epoch, not refunded and immediately reselected. Phase-1 already set
-/// the ordinal bit; Phase-2 did not, so mark it for the same epoch here.
-/// Do not count either as a TX admission; the V_min throttle has its
-/// own telemetry. Neither path allocates or scans on a successful TX.
-#[inline]
-pub(super) fn defer_v_min_skipped_waterfill_queue(
-    root: &mut CoSInterfaceRuntime,
-    selection: &ExactCoSQueueSelection,
-) {
-    if !matches!(
-        root.oversubscription_policy,
-        CoSOversubscriptionPolicy::GuaranteeRate
-    ) || root.oversubscription_guarantee_fraction <= 0.0
-    {
-        return;
-    }
-    root.waterfill_v_min_skipped_epoch = true;
-    if selection.phase1_honor.is_some() {
-        let counters = &mut root.queues[selection.queue_idx]
-            .telemetry
-            .waterfill_counters;
-        counters.phase1_admissions = counters.phase1_admissions.saturating_sub(1);
-    } else if let Some(ordinal) = root
-        .exact_queues_by_rate_ascending
-        .iter()
-        .position(|&idx| idx == selection.queue_idx)
-    {
-        root.waterfill_honored_epoch_bits[ordinal / u64::BITS as usize] |=
-            1u64 << (ordinal % u64::BITS as usize);
-        let counters = &mut root.queues[selection.queue_idx]
-            .telemetry
-            .waterfill_counters;
-        counters.phase2_admissions = counters.phase2_admissions.saturating_sub(1);
-    }
-}
-
-/// hb166 T-2: undo the Phase-1 waterfill honor for a queue that was
-/// SELECTED via the Phase-1 honored walk but transmitted zero bytes (TX
-/// ring full / no free UMEM frame / frame-build Drop / empty build →
-/// `ExactServiceOutcome::NoProgress` or `ExactServiceOutcome::EmptyBuild`).
-///
-/// The waterfill selector commits the honor at SELECTION: it debits
-/// `waterfill_pass1_remaining_bytes` by the queue's stable `phase1_cost`
-/// and sets the queue's ascending-ordinal bit in
-/// `waterfill_honored_epoch_bits`, marking it "already took its guarantee
-/// this epoch" so BOTH phases skip it until the epoch refills (~200 us).
-/// An interface-wide no-progress TX must NOT burn that guarantee: the
-/// small class must remain eligible to retry when TX-ring / free-frame
-/// pressure clears. This refund restores the debit and clears the bit so
-/// the queue is re-selectable this same epoch.
-///
-/// Correctness: the debit is undone by the exact `cost_bytes` captured at
-/// selection, and nothing else mutates `waterfill_pass1_remaining_bytes`
-/// between selection and this refund on the single-threaded owner (so the
-/// `saturating_add` cannot exceed the pre-selection budget → no honor
-/// leak). A queue that DID transmit keeps its honor consumed (this runs
-/// only on `ExactServiceOutcome::NoProgress` /
-/// `ExactServiceOutcome::EmptyBuild` → no double-consume). Telemetry:
-/// `phase1_admissions` was bumped at selection, so decrement it (it must
-/// count only progressing services) and record the no-progress in
-/// `phase1_selected_no_progress`.
-#[inline]
-pub(super) fn refund_phase1_waterfill_honor(
-    binding: &mut BindingWorker,
-    root_ifindex: i32,
-    queue_idx: usize,
-    refund: Phase1HonorRefund,
-) {
-    if let Some(root) = binding.cos.cos_interfaces.get_mut(&root_ifindex) {
-        apply_phase1_waterfill_honor_refund(root, queue_idx, refund);
-    }
-}
-
-/// Root-scoped body of the Phase-1 honor refund (see
-/// `refund_phase1_waterfill_honor`), split out so it is exercisable
-/// without a full `BindingWorker`. Restores the debited budget, clears
-/// the honored-epoch bit, and corrects the telemetry.
-#[inline]
-pub(super) fn apply_phase1_waterfill_honor_refund(
-    root: &mut CoSInterfaceRuntime,
-    queue_idx: usize,
-    refund: Phase1HonorRefund,
-) {
-    root.waterfill_pass1_remaining_bytes = root
-        .waterfill_pass1_remaining_bytes
-        .saturating_add(refund.cost_bytes);
-    let word = refund.bit_ordinal / u64::BITS as usize;
-    let bit = refund.bit_ordinal % u64::BITS as usize;
-    root.waterfill_honored_epoch_bits[word] &= !(1u64 << bit);
-    if let Some(queue) = root.queues.get_mut(queue_idx) {
-        let counters = &mut queue.telemetry.waterfill_counters;
-        counters.phase1_admissions = counters.phase1_admissions.saturating_sub(1);
-        counters.phase1_selected_no_progress = counters.phase1_selected_no_progress.wrapping_add(1);
-    }
-}
+use super::waterfill_epoch::{
+    refill_waterfill_epoch, waterfill_non_oversubscribed_fast_path_active,
+};
 
 // #1614 A1: two-phase waterfill selector for `guarantee-rate`
 // oversubscription policy. Activated when the interface's
@@ -201,16 +107,96 @@ pub(super) fn select_exact_cos_guarantee_queue_waterfill(
     ) {
         return Some(selection);
     }
-    // A V_min-throttled queue is deferred until the time boundary. An
-    // empty Phase-2 walk is not a completed service epoch in that case:
-    // clearing its bit here would retry the same lagged queue on every
-    // drain call and trip the hard-cap while other classes are runnable.
+    // A V_min-throttled queue is deferred while its peer floor remains behind
+    // (preserving #13063's single-skip-per-epoch guard against burning the #941
+    // hard cap inside one epoch). If the peer has already caught up mid-epoch,
+    // immediately un-defer that queue instead of freezing for the remaining
+    // 200 us epoch.
     if root.waterfill_v_min_skipped_epoch {
-        return None;
+        let mut undeferred_any = false;
+        let mut any_still_lagging = false;
+        for i in 0..ascending_len {
+            let word = i / u64::BITS as usize;
+            let bit = i % u64::BITS as usize;
+            if (root.waterfill_honored_epoch_bits[word] & (1u64 << bit)) == 0 {
+                continue;
+            }
+            let qi = root.exact_queues_by_rate_ascending[i];
+            let queue = &root.queues[qi];
+            if queue.v_min.consecutive_v_min_skips == 0 {
+                continue;
+            }
+            if cos_queue_v_min_peer_caught_up(queue) {
+                root.waterfill_honored_epoch_bits[word] &= !(1u64 << bit);
+                undeferred_any = true;
+            } else {
+                any_still_lagging = true;
+            }
+        }
+        if !any_still_lagging {
+            root.waterfill_v_min_skipped_epoch = false;
+        }
+        if undeferred_any {
+            if let Some(selection) = waterfill_phase1_select(
+                root,
+                queue_fast_path,
+                now_ns,
+                lease_telemetry,
+                queue_count,
+                ascending_len,
+            ) {
+                return Some(selection);
+            }
+            if let Some(selection) = waterfill_phase2_select(
+                root,
+                queue_fast_path,
+                now_ns,
+                lease_telemetry,
+                queue_count,
+                ascending_len,
+            ) {
+                return Some(selection);
+            }
+        }
+        if root.waterfill_v_min_skipped_epoch {
+            return None;
+        }
     }
+    let had_honored_before_wrap = root.waterfill_honored_epoch_bits.iter().any(|&w| w != 0);
     root.waterfill_pass1_remaining_bytes = 0;
     root.waterfill_phase2_cursor = 0;
     root.waterfill_epoch_wrap_pending = true;
+    // When the shaped root's currently active exact queues are NOT
+    // oversubscribing the shaper (so our Phase-1 fast path admitted them above
+    // `nominal_pass1`) and at least one queue was honored in the finished
+    // epoch, immediately roll into the next epoch instead of returning a
+    // spurious `None` on every second drain pass (which would hand alternating
+    // drain opportunities to non-exact surplus and halve solo exact throughput).
+    // Under oversubscription or transparent roots (and all unit tests pinning
+    // the #6958 / #11680 Phase-2 wrap tail), keep returning `None`.
+    if had_honored_before_wrap && waterfill_non_oversubscribed_fast_path_active(root) {
+        refill_waterfill_epoch(root, now_ns);
+        if let Some(selection) = waterfill_phase1_select(
+            root,
+            queue_fast_path,
+            now_ns,
+            lease_telemetry,
+            queue_count,
+            ascending_len,
+        ) {
+            return Some(selection);
+        }
+        if let Some(selection) = waterfill_phase2_select(
+            root,
+            queue_fast_path,
+            now_ns,
+            lease_telemetry,
+            queue_count,
+            ascending_len,
+        ) {
+            return Some(selection);
+        }
+    }
     None
 }
 
@@ -270,6 +256,31 @@ fn waterfill_phase1_select(
         {
             continue;
         }
+        // Hoist the pure-config Phase-1 budget gate BEFORE `maybe_top_up_cos_queue_lease`
+        // and `acquire_exact_visit_root` so a queue that cannot fit in Phase 1
+        // breaks straight into Phase 2 without a duplicate v8/root acquire.
+        let quantum = cos_guarantee_quantum_bytes(queue);
+        if quantum > root.waterfill_pass1_remaining_bytes {
+            root.waterfill_phase1_budget_breaks =
+                root.waterfill_phase1_budget_breaks.wrapping_add(1);
+            break;
+        }
+        let Some(head) = exact_builder_head(queue) else {
+            continue;
+        };
+        let head_len = cos_item_len(head);
+        // #1628 (r4 AGY): hoist `kind` next to `head_len` so `head`'s
+        // immutable borrow of `queue` ends HERE — both are `Copy`.
+        let kind = match head {
+            CoSPendingTxItem::Local(_) => ExactCoSQueueKind::Local,
+            CoSPendingTxItem::Prepared(_) => ExactCoSQueueKind::Prepared,
+        };
+        let phase1_cost = quantum.max(head_len);
+        if phase1_cost > root.waterfill_pass1_remaining_bytes {
+            root.waterfill_phase1_budget_breaks =
+                root.waterfill_phase1_budget_breaks.wrapping_add(1);
+            break;
+        }
         let top_up = maybe_top_up_cos_queue_lease(
             queue,
             queue_fast_path
@@ -278,22 +289,9 @@ fn waterfill_phase1_select(
             now_ns,
         );
         lease_telemetry.add_assign(top_up);
-        let Some(head) = exact_builder_head(queue) else {
-            continue;
-        };
-        let head_len = cos_item_len(head);
-        // #1628 (r4 AGY): hoist `kind` next to `head_len` so `head`'s
-        // immutable borrow of `queue` ends HERE — both are `Copy`. This
-        // lets the per-queue telemetry mutations below (`&mut queue`)
-        // compile, and the `return` reuses `kind` instead of re-matching
-        // `head`.
-        let kind = match head {
-            CoSPendingTxItem::Local(_) => ExactCoSQueueKind::Local,
-            CoSPendingTxItem::Prepared(_) => ExactCoSQueueKind::Prepared,
-        };
         // #1628 site 2: Phase-1 eligible visit — counted after the
-        // eligibility gate + head-present, BEFORE the token gate, so a
-        // token-starved-but-owned queue is still a visit.
+        // eligibility gate + head-present + Phase-1 budget gate, BEFORE the
+        // token gate, so a token-starved-but-owned queue is still a visit.
         queue.telemetry.waterfill_counters.eligible_visits = queue
             .telemetry
             .waterfill_counters
@@ -305,6 +303,7 @@ fn waterfill_phase1_select(
             &mut root.tokens,
             per_batch_root_lease(per_batch, &root.shared_root_lease),
             queue.hot.tokens,
+            queue.hot.queued_bytes,
             head_len,
             now_ns,
         );
@@ -348,7 +347,7 @@ fn waterfill_phase1_select(
             if queue.config.surplus_sharing {
                 continue;
             }
-            if let Some(wake_tick) = estimate_cos_queue_wakeup_tick(
+            if let Some(wake_tick) = estimate_cos_queue_wakeup_tick_with_epoch_end(
                 root.tokens,
                 root.shaping_rate_bytes,
                 queue.hot.tokens,
@@ -356,6 +355,7 @@ fn waterfill_phase1_select(
                 head_len,
                 now_ns,
                 true,
+                top_up.v8_shortfall_epoch_end_ns,
             ) {
                 count_park_reason(root, queue_idx, ParkReason::QueueTokenStarvation);
                 record_exact_v8_undergrant_park_demand(
@@ -367,49 +367,11 @@ fn waterfill_phase1_select(
             }
             continue;
         }
-        // Picked. #1630 (P2): decouple the two roles the quantum used
-        // to play. The Phase-1 budget gate / consumption stays on the
-        // RATE-SCALED quantum (`phase1_cost`) so the small-first
-        // ordering and the shaper-anchored Phase-1 budget remain
-        // consistent with `oversubscription_guarantee_fraction`.
-        // The actual per-visit send budget (`send_budget`) is the
-        // FRAME-count cap so a queue whose token bucket has banked
-        // several frames (#1630 P1) drains them whole instead of
-        // discarding the sub-frame remainder of the small quantum.
-        //
-        // #1743 Hunk B: charge the STABLE configured quantum, NOT
-        // `queue.hot.tokens.min(quantum)`. Under v8-lease pressure
-        // `queue.hot.tokens` collapses toward one frame, which collapsed
-        // `phase1_cost` to `head_len`: the queue then trivially passed
-        // the budget gate, consumed almost none of `pass1`, yet was
-        // marked fully honored (below) — so Phase-2 skipped it
-        // (phase2_admit stayed 0) while pass1 never neared exhaustion.
-        // The honor decision must reflect the queue's full guaranteed
-        // share for the epoch, independent of its current token bank.
-        // (`send_budget` keeps the token clamp — it bounds the bytes
-        // actually drained this visit, which legitimately tracks tokens.)
-        let phase1_cost = cos_guarantee_quantum_bytes(queue).max(head_len);
         let send_budget = queue
             .hot
             .tokens
             .min(cos_guarantee_visit_cap_bytes())
             .max(head_len);
-        // Phase 1 gate: if the rate-scaled cost for this queue exceeds
-        // the remaining Phase 1 byte budget, this queue is past the
-        // Phase 1 boundary. Mark all queues up to this point as
-        // honored (they're the small classes that fit), break to
-        // Phase 2 descending walk.
-        if phase1_cost > root.waterfill_pass1_remaining_bytes {
-            // Budget exhausted before this ascending queue could
-            // be honored. Fall through to Phase 2 (descending walk over
-            // queues NOT in the persistent honored set).
-            // #1628 site 3: Phase-1 budget-exhausted break. Per-INTERFACE
-            // (the break only sees the first crossing queue). Disjoint
-            // `root` field, same pattern as the `:913` write below.
-            root.waterfill_phase1_budget_breaks =
-                root.waterfill_phase1_budget_breaks.wrapping_add(1);
-            break;
-        }
         // Phase 1 honor: consume the budget, mark honored, return.
         root.waterfill_pass1_remaining_bytes = root
             .waterfill_pass1_remaining_bytes
@@ -547,18 +509,52 @@ fn waterfill_phase2_select(
             .wrapping_add(1);
         // #18748 review cycle 3 (Rule 2): root for this visit only once the
         // queue's own tokens cover its head (a no-op off a per-batch root).
-        let _ = acquire_exact_visit_root(
+        let wake_root_tokens = acquire_exact_visit_root(
             &mut root.tokens,
             per_batch_root_lease(per_batch, &root.shared_root_lease),
             queue.hot.tokens,
+            queue.hot.queued_bytes,
             head_len,
             now_ns,
         );
-        if root.tokens < head_len || queue.hot.tokens < head_len {
-            // Don't park in Phase 2 — the queue may legitimately
-            // wait for next epoch. The legacy selector parks; we
-            // skip silently here because Phase 2 service is
-            // best-effort residual, not a guarantee.
+        if let Some(wake_root_tokens) = wake_root_tokens
+            && root.tokens < head_len
+        {
+            // Preserve Phase-1 root-exhaustion backoff symmetry after hoisting
+            // `phase1_cost > pass1_remaining` ahead of `acquire_exact_visit_root`:
+            // if Phase 2 skipped parking on root exhaustion while Phase 1 parked,
+            // large Phase-2 classes would poll 50x faster than Phase-1 classes on
+            // small-burst roots (e.g. 16 KB root with 15G + 10G exact classes).
+            let parks_with_demand = queue.hot.tokens >= head_len;
+            queue
+                .telemetry
+                .owner_profile
+                .drain_park_root_tokens
+                .fetch_add(1, Ordering::Relaxed);
+            if !queue.config.surplus_sharing
+                && let Some(wake_tick) = estimate_cos_queue_wakeup_tick(
+                    wake_root_tokens,
+                    root.shaping_rate_bytes,
+                    queue.hot.tokens,
+                    queue.transmit_rate_bytes(),
+                    head_len,
+                    now_ns,
+                    true,
+                )
+            {
+                count_park_reason(root, queue_idx, ParkReason::RootTokenStarvation);
+                record_exact_park_demand(root, queue_idx, parks_with_demand);
+                park_cos_queue(root, queue_idx, wake_tick);
+            }
+            phase2_idx = (phase2_idx + 1) % ascending_len;
+            if phase2_idx == start_phase2 {
+                break;
+            }
+            continue;
+        }
+        if queue.hot.tokens < head_len {
+            // Don't park on queue tokens in Phase 2 — the queue may
+            // legitimately wait for next epoch.
             phase2_idx = (phase2_idx + 1) % ascending_len;
             if phase2_idx == start_phase2 {
                 break;
@@ -594,123 +590,4 @@ fn waterfill_phase2_select(
         });
     }
     None
-}
-
-// Phase 1 epoch refill. The BUDGET is refilled on two triggers:
-//   (a) `pass1 == 0` — budget spent. Covers both the genuine Phase-2
-//       wrap (the `None` path zeroes pass1 and arms wrap-pending) and a
-//       mid-walk Phase-1 exact-fit honor that subtracted the last bytes.
-//       Also the first-call path (pass1 seeds to 0 in the builder).
-//   (b) #1743 time-based: `elapsed >= COS_GUARANTEE_VISIT_NS` since the
-//       last refill. Phase-2 selections do NOT decrement `pass1`, so
-//       under saturation `pass1` freezes at a small non-zero value below
-//       every remaining quantum and small classes stop being honored;
-//       the time tick refreshes the budget once per 200µs window.
-//
-// The honored BITSET, however, is cleared (allowing re-honoring) ONLY on
-// a genuine epoch boundary: the time tick OR a Phase-2 WRAP
-// (`waterfill_epoch_wrap_pending`, suppressed while a V_min skip is
-// pending). #1743 r3: a bare mid-walk `pass1 == 0` refills the budget
-// but must NOT clear the bits, else an all-min-quantum exact-fit config
-// livelocks Phase 1 on q0 and never reaches Phase 2.
-//
-// CRITICAL: NEITHER refill path resets `waterfill_phase2_cursor`
-// (#1743 r2 — only the genuine Phase-2 wrap at the end-of-function `None`
-// path does) so the descending RR walk advances through ALL large classes
-// across epochs rather than restarting at the largest (the
-// residual-starvation regression #1630 r4 caught).
-//
-// #4408 Increment 3a: lifted verbatim out of
-// `select_exact_cos_guarantee_queue_waterfill` so the selector reads as
-// three named phases rather than one 432-line body. This block MUST stay
-// atomic: the order of the `waterfill_epochs` bump, the
-// `epoch_boundary`-gated honored-bitset clear, and the
-// `waterfill_epoch_wrap_pending = false` reset IS the #1743 r3 livelock
-// fix. Do not split it further into "compute budget" + "clear bits".
-//
-// `#[inline(always)]` + same-module is deliberate: the post-inline IR is
-// by construction the shape it was before the split, so no coldness claim
-// is made or needed (plan §2d).
-#[inline(always)]
-fn refill_waterfill_epoch(root: &mut CoSInterfaceRuntime, now_ns: u64) {
-    let elapsed_since_refresh = now_ns.saturating_sub(root.waterfill_epoch_start_ns);
-    let time_refresh = elapsed_since_refresh >= COS_GUARANTEE_VISIT_NS;
-    let exhausted = root.waterfill_pass1_remaining_bytes == 0;
-    if time_refresh || exhausted {
-        // fraction is clamped 0.0..1.0 at config-apply time; the
-        // dispatch gate also requires fraction > 0. We use f64 → u64
-        // with a floor + saturating cast guarded by the multiplication.
-        let frac = root.oversubscription_guarantee_fraction;
-        let raw_pass1 = if root.shaping_rate_bytes == 0 {
-            // Transparent (unshaped) root: there is no shaper-delivered
-            // cap to anchor against, so fall back to the legacy
-            // `quantum_sum × fraction` over the current eligible set.
-            // The result fits in u64 because quantum_sum ≤ 512 KB ×
-            // N_queues and fraction ≤ 1.0.
-            let mut quantum_sum: u64 = 0;
-            for &qi in &root.exact_queues_by_rate_ascending {
-                quantum_sum =
-                    quantum_sum.saturating_add(cos_guarantee_quantum_bytes(&root.queues[qi]));
-            }
-            ((quantum_sum as f64) * frac).floor() as u64
-        } else {
-            // #1743 Hunk A: anchor pass1 to the shaper-delivered bytes
-            // per epoch × fraction — the documented contract "fraction ×
-            // cap" where cap = shaper × VISIT_NS (docs/fairness-regimes.md).
-            // The legacy `quantum_sum × fraction` over-provisioned pass1
-            // by ~4× for any oversubscribed config (Σ R_i > shaper), so
-            // Phase 2 never fired and the selector degenerated to
-            // ascending RR over all classes. shaping_rate_bytes is
-            // bytes/sec; the u128 product is overflow-safe.
-            let cap_per_epoch = ((root.shaping_rate_bytes as u128)
-                * (COS_GUARANTEE_VISIT_NS as u128)
-                / 1_000_000_000u128) as u64;
-            ((cap_per_epoch as f64) * frac).floor() as u64
-        };
-        // AGY RISK-1 (Codex code-r1 #2): a tiny-positive fraction floors
-        // `raw_pass1` to 0 on EITHER branch — the dispatch gate admits any
-        // `fraction > 0`, including transparent + tiny-fraction. A zero
-        // budget makes `exhausted` true on every selector call → refill +
-        // cursor-reset thrash → Phase-2 starves from index 0. Clamp BOTH
-        // branches to at least one min-quantum so the smallest class is
-        // honorable and the exhausted path can't fire every call. (The
-        // clamp is a no-op for normal fractions where raw_pass1 already
-        // exceeds the smallest quantum.)
-        let pass1 = raw_pass1.max(COS_GUARANTEE_QUANTUM_MIN_BYTES);
-        root.waterfill_pass1_remaining_bytes = pass1;
-        // Bare budget exhaustion while a V_min skip is pending must not
-        // postpone the time boundary that makes the lagged queue eligible
-        // again; otherwise repeated exact-fit honors can defer it forever.
-        if time_refresh || !root.waterfill_v_min_skipped_epoch {
-            root.waterfill_epoch_start_ns = now_ns;
-        }
-        // #1743 (Codex code-r3): clear the persistent honored bitset ONLY on
-        // a genuine epoch boundary — the time tick OR a Phase-2 WRAP
-        // (`waterfill_epoch_wrap_pending`, set by the end-of-function `None`
-        // path). A bare `exhausted` (pass1 == 0) that did NOT come from a
-        // wrap — e.g. a Phase-1 exact-fit honor that subtracted the last
-        // bytes mid-walk — must NOT clear the bits: clearing there re-enabled
-        // a degenerate all-min-quantum livelock where q0 is honored, pass1
-        // hits 0, the next call clears its bit, q0 is re-honored, and Phase 2
-        // is never reached. With the bits intact, the already-honored small
-        // queue is skipped, so the walk advances
-        // to the next queue or breaks to Phase 2 — guaranteeing forward
-        // progress. The budget is still refilled on a bare `exhausted` so
-        // Phase 1 can resume against the un-honored queues.
-        let epoch_boundary = time_refresh || root.waterfill_epoch_wrap_pending;
-        if epoch_boundary {
-            root.waterfill_honored_epoch_bits.fill(0);
-            root.waterfill_v_min_skipped_epoch = false;
-        }
-        root.waterfill_epoch_wrap_pending = false;
-        // #1743 (Codex code-r2): the refill never resets the Phase-2 cursor.
-        // The cursor's ONLY reset is the genuine Phase-2 WRAP at the
-        // end-of-function `None` path (which also re-arms epoch_wrap_pending),
-        // so the descending walk advances continuously across epochs — the
-        // #1630 r4 continuity invariant.
-        //
-        // #1628 site 1: completed-epoch / Phase-1-refill counter. Bumped
-        // here (no `queue` borrowed yet) on every refill, either trigger.
-        root.waterfill_epochs = root.waterfill_epochs.wrapping_add(1);
-    }
 }

@@ -765,12 +765,26 @@ impl SharedCoSQueueLease {
         now_ns: u64,
         requested: u64,
     ) -> (u64, AcquireV8ShortfallCause, u64) {
+        let (granted, cause, room, _) =
+            self.acquire_v8_with_room_and_epoch_end(worker_id, now_ns, requested);
+        (granted, cause, room)
+    }
+
+    /// `acquire_v8_with_room` plus `epoch_end_ns` when ending short on
+    /// `ShareExhausted` or `ClassCap` (0 otherwise), so selectors can park
+    /// directly to the next v8 epoch boundary instead of waking mid-epoch.
+    pub(in crate::afxdp) fn acquire_v8_with_room_and_epoch_end(
+        &self,
+        worker_id: usize,
+        now_ns: u64,
+        requested: u64,
+    ) -> (u64, AcquireV8ShortfallCause, u64, u64) {
         let Some(v8) = self.v8.as_ref() else {
             debug_assert!(false, "acquire_v8 called on legacy lease");
-            return (0, AcquireV8ShortfallCause::None, 0);
+            return (0, AcquireV8ShortfallCause::None, 0, 0);
         };
         if requested == 0 {
-            return (0, AcquireV8ShortfallCause::None, 0);
+            return (0, AcquireV8ShortfallCause::None, 0, 0);
         }
         if v8.worker_grants.get(worker_id).is_none() {
             debug_assert!(
@@ -779,7 +793,7 @@ impl SharedCoSQueueLease {
                 worker_id,
                 v8.worker_grants.len()
             );
-            return (0, AcquireV8ShortfallCause::None, 0);
+            return (0, AcquireV8ShortfallCause::None, 0, 0);
         }
         // #1863 Step-0: count the ask unconditionally (even calls that
         // end 0-granted on SeqlockGiveUp / CapZero / rotation) — the
@@ -796,11 +810,16 @@ impl SharedCoSQueueLease {
         // Phase 2: seqlock snapshot of stable epoch state.
         let Some((cap, my_share, grace, my_tag)) = self.snapshot_epoch_v8(worker_id) else {
             // gave up after MAX_SEQ_SPINS
-            return (0, AcquireV8ShortfallCause::SeqlockGiveUp, 0);
+            return (0, AcquireV8ShortfallCause::SeqlockGiveUp, 0, 0);
         };
         if cap == 0 {
-            return (0, AcquireV8ShortfallCause::CapZero, 0);
+            return (0, AcquireV8ShortfallCause::CapZero, 0, 0);
         }
+        let epoch_end_ns = if grace > 0 {
+            grace.saturating_add(EPOCH_DURATION_NS / 2)
+        } else {
+            0
+        };
         // #1782 Step-1: last limiting bound observed at a break site.
         // Overwritten as the call progresses; only reported when the
         // call ends with `still_needed > 0`.
@@ -813,7 +832,16 @@ impl SharedCoSQueueLease {
             .unwrap_or(0);
         let active = active_flows > 0;
         if active {
-            bump_epoch_event(&v8.worker_demand_events[worker_id], my_tag);
+            // Store sticky-max active_flows (>= 1) in worker_demand_events:
+            // preserves `old_demand_count > 0` demand semantics while giving
+            // rotation a 1-epoch sticky-max flow count across all v8 modes
+            // with zero extra atomics (and leaves worker_equal_flow_active_samples
+            // untouched in CstructDefault mode per #1745).
+            record_equal_flow_active_sample(
+                &v8.worker_demand_events[worker_id],
+                my_tag,
+                active_flows,
+            );
             // #1745: in EqualFlowSuppress mode, record a tagged sticky-max
             // active-flow sample at acquire time. This is the sample source
             // the rotation/publisher uses for the equal-flow set, decoupled
@@ -1043,7 +1071,7 @@ impl SharedCoSQueueLease {
         // not exhaust `ClassCap` or hit `OutstandingCap`/`EpochRotated`) and
         // room exceeds per-worker integer-division rounding dust.
         if still_needed == 0 {
-            (total_granted, AcquireV8ShortfallCause::None, 0)
+            (total_granted, AcquireV8ShortfallCause::None, 0, 0)
         } else {
             let room = if shortfall == AcquireV8ShortfallCause::ShareExhausted
                 && share_under_granted_room >= v8.worker_grants.len() as u64
@@ -1052,7 +1080,15 @@ impl SharedCoSQueueLease {
             } else {
                 0
             };
-            (total_granted, shortfall, room)
+            let wake_epoch_end_ns = if matches!(
+                shortfall,
+                AcquireV8ShortfallCause::ShareExhausted | AcquireV8ShortfallCause::ClassCap
+            ) {
+                epoch_end_ns
+            } else {
+                0
+            };
+            (total_granted, shortfall, room, wake_epoch_end_ns)
         }
     }
 
@@ -1425,7 +1461,14 @@ impl SharedCoSQueueLease {
             // than this worker holds this epoch.
             let credit = bytes.min(consumed as u64) as u32;
             if credit == 0 {
-                return; // nothing granted this epoch, or rotated — no-op
+                // Epoch already rotated (or prior-epoch banked tokens): fold
+                // into pending_cross_epoch_return so the next rotation credits
+                // it into bounded carry instead of vaporizing valid tokens.
+                v8.epoch
+                    .pending_cross_epoch_return
+                    .0
+                    .fetch_add(bytes, Ordering::Relaxed);
+                return;
             }
             let new = PackedEpochGrant::pack(tag, consumed - credit);
             if my_pg
@@ -1455,6 +1498,16 @@ impl SharedCoSQueueLease {
                 .release_recredited_bytes
                 .fetch_add(recredited as u64, Ordering::Relaxed);
         }
+        // Any remainder that could not be re-credited into the current epoch's
+        // ledger (prior-epoch banked bytes or a step-2->step-3 rotation race)
+        // is folded into bounded carry at the next rotation.
+        let uncredited = bytes.saturating_sub(recredited as u64);
+        if uncredited > 0 {
+            v8.epoch
+                .pending_cross_epoch_return
+                .0
+                .fetch_add(uncredited, Ordering::Relaxed);
+        }
     }
 
     /// #4246 (T-1): cumulative bytes re-credited to the epoch ledger by
@@ -1464,6 +1517,16 @@ impl SharedCoSQueueLease {
         self.v8
             .as_ref()
             .map(|v| v.epoch.release_recredited_bytes.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    /// Global active flow count published at the latest v8 rotation (0 if legacy
+    /// or not yet rotated). Lock-free single Relaxed load.
+    #[inline]
+    pub(in crate::afxdp) fn v8_global_active_flows(&self) -> u32 {
+        self.v8
+            .as_ref()
+            .map(|v| v.epoch.total_active_flows.load(Ordering::Relaxed))
             .unwrap_or(0)
     }
 
