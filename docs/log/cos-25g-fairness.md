@@ -243,3 +243,37 @@
   - `git diff --check` -> clean.
 - **Risk:**
   - Low. Zero fast-path locks or heap allocations added; all `publish_epoch` memos automatically invalidate on snapshot publish and never cache live HA activeness; `BindingLiveState` (3136 B) and `SessionEntry` (648 B) layouts are unchanged.
+
+## Fold Cycle 2 — Review Polish, CoS-Active RX Pacing, and Solo Non-Exact Batching
+
+- **Timestamp:** 2026-12-10T04:51:00Z
+- **Action:**
+  - **A1 (`userspace-dp/debug-leg.tests`):** Normalized all branch additions to `xpf-userspace-dp\t<path>` 2-column format, aligned strictly to `scripts/debug-leg-census.py`'s `FAMILY_TOKENS` (`frame`, `nat`, `session`, `checksum`) partition (base 4,845 + 4 matching branch tests = 4,849 lines), and sorted with `LC_ALL=C`.
+  - **A2 (`types/shared_cos_lease/root_fair.rs`):** Isolated `epoch_effective_cap_seen` in `PaddedAtomicU64` (own 64-byte cache line away from read-mostly seqlock snapshot payload) and guarded `fetch_max` with a read-only `load(Relaxed) < effective_cap` check.
+  - **A3 (`cos/queue_service/settle.rs`):** Updated `cos_surplus_quantum_bytes_scaled` doc comment to match runtime exact-idleness gating.
+  - **A4 (`types/prepared_recycle_table.rs`):** Added assertions covering `FillOnSlot(u32::from(u16::MAX) + 1)` overflow and inline-to-overflow slot replacement.
+  - **B1 (`worker/lifecycle.rs`):** Added `cos_rx_poll_limits(has_cos_interfaces)` (`COS_ACTIVE_RX_BATCHES_PER_POLL = 1`, `COS_ACTIVE_RX_BATCH_SIZE = 32`) and `RxPollPassBudget` wired into `poll_binding` when `!forwarding.cos.interfaces.is_empty()` so RX -> CoS drain -> TX loops stay under the 100 us v8 grace window on CPU-saturated `loss` workers (non-CoS interfaces keep `4 x 64` untouched) while `#18560` `held_pass` iterations do not consume the single CoS RX batch or drop `injected_packet` (bounded by `max_total_passes = max_rx_batches.max(MAX_RX_BATCHES_PER_POLL)`). Added unit tests `cos_rx_poll_limits_caps_batches_and_frames_only_when_cos_active` and `held_pass_does_not_consume_cos_rx_batch_budget`.
+  - **B2 (`cos/queue_service/selectors.rs`, `settle.rs`, `root_fair_acquire.rs`):**
+    - Scaled solo runnable non-exact queues at a priority (exact demand runtime-idle, shared root lease attached, zero DRR sibling contention) via a visit-local `solo_visit_cap` without banking leftover credit into `surplus_deficit` (preserving jumbo-packet DRR accumulation when `solo_cap < head_len`, scaling pure non-exact roots to `min(C / 4, visit_cap / 2)`, bounding mixed roots with configured-but-idle exact classes to 8 MTU frames = `12,000 B` for `#18748` instant exact wake-up, and keeping flow-weighted DRR `base * local_flows` whenever 2+ siblings contend).
+    - Eliminated up to 49 us timer-wheel overshoot on `RootNonExactFairState` `ShareExhausted` (`root_fair_acquire.rs`) by yielding on `next_root_retry_ns` when `< 50 us` remains in the epoch and parking to `epoch_end_ns / COS_TIMER_WHEEL_TICK_NS` otherwise.
+    - Added unit test `solo_nonexact_scales_to_batch_cap_while_contending_siblings_keep_flow_drr`.
+- **File(s):**
+  - `userspace-dp/debug-leg.tests`
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/root_fair.rs`
+  - `userspace-dp/src/afxdp/types/prepared_recycle_table.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/settle.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/selectors.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/root_fair_acquire.rs`
+  - `userspace-dp/src/afxdp/cos/queue_service/tests/cos_25g_phase2.rs`
+  - `userspace-dp/src/afxdp/worker/lifecycle.rs`
+  - `docs/log/cos-25g-fairness.md`
+- **Validation:**
+  - VM Release targeted verification (`root_reservation_18748`, `cos_25g_phase2`, `drain_pending_tx_coalesces_multiple_tx_batches_into_single_kick`, `cos_rx_poll_limits`, `prepared_recycle_table`): **23 passed, 0 failed, 1 ignored** (11.80s).
+  - VM Release full suite (`afxdp::cos::`, `shared_cos_lease`, `afxdp::tx::`, `afxdp::worker::`, `flow_cache`, `mirror`, `prepared_recycle_table`, `forwarding_active_rgs`, `dscp_rewrite_19468`, `prepared_tx_request_and_cos_pending_item_sizes_are_compact`, `tests_neighbor_learn_fresh_18533`, `binding_live_state`, `session_entry_size_is_pinned_18722`, `wire_invariant_default_specimens`, skipping pre-existing `#19473` 2 `ct_slice_scan_18655` tests): **1,672 passed, 0 failed, 19 ignored** (76.50s).
+  - VM Debug suite (all new + touched CoS, shared_cos_lease, TX, worker, flow_cache, mirror, neighbor, recycle table, active RGs, size pins): **196 passed, 0 failed, 2 ignored** (0.66s).
+  - VM `debug-leg-census.py`: `missing [<none>]` (0 branch regressions; only 22 pre-existing unregistered tests on base `5fddc17f88`).
+  - `awk -F'\t' 'NF != 2' userspace-dp/debug-leg.tests` -> 0 lines; `LC_ALL=C sort -c userspace-dp/debug-leg.tests` -> pass.
+  - `XPF_AUDIT_BASE_REF=5fddc17f88 bash scripts/refactoring-audit-touched.sh` -> 0 floor crossings.
+  - `git diff --check 5fddc17f88` -> clean.
+- **Risk:**
+  - Low. Non-CoS RX polling is unchanged; solo non-exact scaling is visit-local (never leaks `surplus_deficit` across exact wake-ups or DRR sibling arrival) and preserves all `#18748` wake-up and jumbo-frame invariants.

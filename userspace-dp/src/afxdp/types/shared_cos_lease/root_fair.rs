@@ -52,10 +52,10 @@ pub(super) struct RootNonExactFairState {
     epoch_cap_bytes: AtomicU64,
     /// Highest effective non-exact cap observed by any worker in the current
     /// epoch (equals the residual cap under sustained exact saturation, or full
-    /// cap when exact is idle/intermittent). Used by the 3-condition
-    /// `bypass_grace` detector at rotation so active exact traffic does not
-    /// chronically false-arm bypass.
-    epoch_effective_cap_seen: AtomicU64,
+    /// cap when exact is idle/intermittent). Isolated on its own 64-byte cache
+    /// line so hot-path `fetch_max` writes never false-share with read-mostly
+    /// seqlock snapshot fields.
+    epoch_effective_cap_seen: PaddedAtomicU64,
     /// Rotation-private bounded carry reservoir (written/read exclusively inside
     /// the odd seqlock section).
     nonexact_carry_bytes: AtomicU64,
@@ -95,7 +95,7 @@ impl RootNonExactFairState {
             epoch_seq: PaddedAtomicU64(AtomicU64::new(0)),
             epoch_start_ns: AtomicU64::new(0),
             epoch_cap_bytes: AtomicU64::new(0),
-            epoch_effective_cap_seen: AtomicU64::new(0),
+            epoch_effective_cap_seen: PaddedAtomicU64(AtomicU64::new(0)),
             nonexact_carry_bytes: AtomicU64::new(0),
             epoch_grace_expires_ns: AtomicU64::new(0),
             total_active_flows: AtomicU32::new(0),
@@ -250,7 +250,7 @@ impl RootNonExactFairState {
         let new_tag = just_ended_tag.wrapping_add(1);
         let new_zero = PackedEpochGrant::pack(new_tag, 0);
         let prev_cap = self.epoch_cap_bytes.load(Ordering::Relaxed);
-        let prev_eff_seen = self.epoch_effective_cap_seen.swap(0, Ordering::Relaxed);
+        let prev_eff_seen = self.epoch_effective_cap_seen.0.swap(0, Ordering::Relaxed);
         let prev_eff_cap = if prev_eff_seen > 0 {
             prev_eff_seen.min(prev_cap)
         } else {
@@ -473,8 +473,11 @@ impl RootNonExactFairState {
             } else {
                 cap
             };
-            self.epoch_effective_cap_seen
-                .fetch_max(effective_cap, Ordering::Relaxed);
+            if self.epoch_effective_cap_seen.0.load(Ordering::Relaxed) < effective_cap {
+                self.epoch_effective_cap_seen
+                    .0
+                    .fetch_max(effective_cap, Ordering::Relaxed);
+            }
 
             let full_share = if my_share == 0 {
                 if total_flows <= live_flows {

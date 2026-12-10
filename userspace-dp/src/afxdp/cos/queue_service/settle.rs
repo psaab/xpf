@@ -657,25 +657,30 @@ pub(in crate::afxdp) fn cos_surplus_quantum_bytes(queue: &CoSQueueRuntime) -> u6
     COS_SURPLUS_ROUND_QUANTUM_BYTES.saturating_mul(u64::from(queue.config.surplus_weight.max(1)))
 }
 
-/// Flow-weighted surplus DRR quantum for non-exact queues when no exact class
-/// is configured on the root (avoids multi-frame non-exact bursts against
-/// exact pool floors or waking colocated exact classes while scaling batch
-/// quantum by `local_active_flows.clamp(1, 16)` on pure non-exact roots).
+/// Flow-weighted surplus DRR quantum for non-exact queues when exact demand is
+/// runtime-idle (scales solo queues up to the bounded batch cap while keeping
+/// flow-weighted DRR `base * local_flows` across contending sibling queues).
 #[inline]
 pub(super) fn cos_surplus_quantum_bytes_scaled(
     queue: &CoSQueueRuntime,
     scale_by_flows: bool,
+    solo_at_priority: bool,
     max_scaled_bytes: u64,
 ) -> u64 {
     let base = cos_surplus_quantum_bytes(queue);
     if scale_by_flows && !queue.config.exact {
+        let cap = max_scaled_bytes
+            .min(cos_guarantee_visit_cap_bytes() / 2)
+            .max(base);
+        if solo_at_priority {
+            return cap;
+        }
         let local_flows = queue
             .flow_fair_state
             .as_ref()
             .map(|ff| u64::from(ff.active_flow_buckets).clamp(1, 16))
             .unwrap_or(1);
-        base.saturating_mul(local_flows)
-            .min(max_scaled_bytes.max(base))
+        base.saturating_mul(local_flows).min(cap)
     } else {
         base
     }

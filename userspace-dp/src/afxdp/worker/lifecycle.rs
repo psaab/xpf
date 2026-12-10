@@ -177,7 +177,10 @@ pub(super) fn poll_binding(
     let mut counters = BatchCounters::default();
     let mut injected_packet = injected_packet;
     let mut ident: Option<BindingIdentity> = None;
-    for _ in 0..MAX_RX_BATCHES_PER_POLL {
+    let (max_rx_batches, rx_batch_cap) =
+        cos_rx_poll_limits(!forwarding.cos.interfaces.is_empty());
+    let mut rx_budget = RxPollPassBudget::new(max_rx_batches);
+    while rx_budget.can_continue() {
         // Backpressure: skip RX when TX queues (including CoS-pinned fill
         // frames for this ingress slot, #19311) are heavily loaded to prevent
         // fill ring exhaustion. The NIC holds packets until we refill (#201).
@@ -213,7 +216,7 @@ pub(super) fn poll_binding(
         }
 
         let raw_avail = binding.xsk.rx.available();
-        let available = raw_avail.min(RX_BATCH_SIZE);
+        let available = raw_avail.min(rx_batch_cap);
         if raw_avail > 0 && !binding.bind_meta.xsk_rx_confirmed {
             binding.bind_meta.xsk_rx_confirmed = true;
         }
@@ -516,6 +519,7 @@ pub(super) fn poll_binding(
                 .extend(binding.scratch.scratch_recycle.drain(..));
         }
         let _ = drain_pending_fill(binding, now_ns);
+        rx_budget.record_pass(held_pass);
         if !held_pass {
             counters.rx_batches += 1;
         }
@@ -773,6 +777,105 @@ pub(in crate::afxdp) fn invalidate_flow_cache_slots_for_keys(
         for binding in bindings.iter_mut() {
             invalidate_flow_cache_key_on_binding(binding, key);
         }
+    }
+}
+
+/// CoS-active RX pacing limits: cap each `poll_binding` tick to 1 RX batch of
+/// 32 frames when CoS is configured so heavy multi-flow workers return to CoS
+/// drain / `acquire_v8` well within the 100 us v8 grace window (matching mlx5e
+/// rx-frames=32 coalescing); non-CoS bindings keep `MAX_RX_BATCHES_PER_POLL`
+/// x `RX_BATCH_SIZE` unchanged.
+pub(in crate::afxdp) const COS_ACTIVE_RX_BATCHES_PER_POLL: usize = 1;
+pub(in crate::afxdp) const COS_ACTIVE_RX_BATCH_SIZE: u32 = 32;
+
+#[inline]
+pub(in crate::afxdp) fn cos_rx_poll_limits(has_cos_interfaces: bool) -> (usize, u32) {
+    if has_cos_interfaces {
+        (COS_ACTIVE_RX_BATCHES_PER_POLL, COS_ACTIVE_RX_BATCH_SIZE)
+    } else {
+        (MAX_RX_BATCHES_PER_POLL, RX_BATCH_SIZE)
+    }
+}
+
+/// Pass budget for `poll_binding`: counts only non-held RX passes against
+/// `max_rx_batches`, while keeping a defensive `max_total_passes` ceiling so
+/// `#18560` held-view passes never starve a single CoS-paced RX batch or drop
+/// an `injected_packet`, and consecutive held passes cannot spin unboundedly.
+#[derive(Clone, Copy, Debug)]
+struct RxPollPassBudget {
+    rx_batches_done: usize,
+    total_passes: usize,
+    max_rx_batches: usize,
+    max_total_passes: usize,
+}
+
+impl RxPollPassBudget {
+    #[inline]
+    fn new(max_rx_batches: usize) -> Self {
+        Self {
+            rx_batches_done: 0,
+            total_passes: 0,
+            max_rx_batches,
+            max_total_passes: max_rx_batches.max(MAX_RX_BATCHES_PER_POLL),
+        }
+    }
+
+    #[inline]
+    fn can_continue(&self) -> bool {
+        self.rx_batches_done < self.max_rx_batches && self.total_passes < self.max_total_passes
+    }
+
+    #[inline]
+    fn record_pass(&mut self, held_pass: bool) {
+        self.total_passes += 1;
+        if !held_pass {
+            self.rx_batches_done += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod cos_rx_pacing_tests {
+    use super::*;
+
+    #[test]
+    fn cos_rx_poll_limits_caps_batches_and_frames_only_when_cos_active() {
+        assert_eq!(cos_rx_poll_limits(true), (1, 32));
+        assert_eq!(
+            cos_rx_poll_limits(false),
+            (MAX_RX_BATCHES_PER_POLL, RX_BATCH_SIZE)
+        );
+    }
+
+    #[test]
+    fn held_pass_does_not_consume_cos_rx_batch_budget() {
+        let (max_rx_batches, _) = cos_rx_poll_limits(true);
+        let mut budget = RxPollPassBudget::new(max_rx_batches);
+        assert!(budget.can_continue());
+        // Pass 1 is a #18560 held-view pass (`take_injected == false`, no RX read):
+        // must NOT consume the single CoS RX batch so injected_packet + RX run next.
+        budget.record_pass(true);
+        assert!(
+            budget.can_continue(),
+            "held_pass must not exhaust max_rx_batches=1 before non-held RX/injected pass"
+        );
+        // Pass 2 is the non-held RX / injected pass: consumes the CoS RX batch.
+        budget.record_pass(false);
+        assert!(
+            !budget.can_continue(),
+            "single non-held RX pass must satisfy CoS max_rx_batches=1"
+        );
+
+        // Defensive ceiling: consecutive held passes stop at MAX_RX_BATCHES_PER_POLL.
+        let mut held_only = RxPollPassBudget::new(max_rx_batches);
+        for _ in 0..MAX_RX_BATCHES_PER_POLL {
+            assert!(held_only.can_continue());
+            held_only.record_pass(true);
+        }
+        assert!(
+            !held_only.can_continue(),
+            "defensive max_total_passes must bound consecutive held passes"
+        );
     }
 }
 

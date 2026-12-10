@@ -6,6 +6,7 @@
 // lives in waterfill.rs; batch building and settlement live in
 // settle.rs. Pure code motion: no logic changed.
 
+use super::settle::COS_SURPLUS_ROUND_QUANTUM_BYTES;
 use super::*;
 
 /// #19098 / #19227: the head a non-exact batch build will actually take. The
@@ -475,16 +476,43 @@ pub(super) fn select_cos_surplus_batch_filtered(
     let scale_nonexact_quantum = !pass.colocated()
         && root_limit.pool_floor == 0
         && matches!(nonexact_surplus_budget, NonExactSurplusBudget::Unbounded);
-    let max_scaled_quantum = root
-        .shared_root_lease
-        .as_ref()
-        .map_or(u64::MAX, |lease| lease.max_total_leased() / 4);
+    let max_scaled_quantum = {
+        let lease_cap = root
+            .shared_root_lease
+            .as_ref()
+            .map_or(u64::MAX, |lease| lease.max_total_leased() / 4);
+        if root.exact_queues_by_rate_ascending.is_empty() {
+            lease_cap
+        } else {
+            // #18748: when exact classes are configured on this root (even
+            // while runtime-idle), cap solo non-exact bursts to 8 MTU frames
+            // (12 KB) so a waking exact class is never head-of-line blocked
+            // behind a 64-frame best-effort burst on the same worker.
+            lease_cap.min(COS_SURPLUS_ROUND_QUANTUM_BYTES.saturating_mul(8))
+        }
+    };
     let nonexact_retry_pending = root.next_root_retry_ns > now_ns;
     for priority in 0..COS_PRIORITY_LEVELS {
         let indices_len = root.queue_indices_by_priority[priority].len();
         if indices_len == 0 {
             continue;
         }
+        // When exact demand is runtime-idle and only a single non-exact queue
+        // is runnable at this priority (no sibling DRR contention), allow a
+        // full bounded batch quantum instead of small per-flow DRR slices.
+        let solo_at_priority = scale_nonexact_quantum
+            && root.shared_root_lease.is_some()
+            && root.queue_indices_by_priority[priority]
+                .iter()
+                .filter(|&&idx| {
+                    let q = &root.queues[idx];
+                    (!q.config.exact || q.config.surplus_sharing)
+                        && !cos_queue_is_empty(q)
+                        && q.hot.runnable
+                })
+                .take(2)
+                .count()
+                == 1;
         let start = root.rr_index_by_priority[priority] % indices_len;
         for offset in 0..indices_len {
             let queue_idx =
@@ -546,11 +574,27 @@ pub(super) fn select_cos_surplus_batch_filtered(
             let wake_root_tokens = if per_batch {
                 let (is_exact, worker_id, need) = {
                     let queue = &mut root.queues[queue_idx];
+                    let solo_visit_cap = if !pass.colocated()
+                        && solo_at_priority
+                        && !queue.config.exact
+                    {
+                        let cap = queue.hot.surplus_deficit.max(cos_surplus_quantum_bytes_scaled(
+                            queue,
+                            true,
+                            true,
+                            max_scaled_quantum,
+                        ));
+                        (cap >= head_len).then_some(cap)
+                    } else {
+                        None
+                    };
                     let base_deficit = if pass.colocated() {
                         queue
                             .hot
                             .surplus_deficit
                             .max(effective_nonexact_budget.unwrap_or(0))
+                    } else if let Some(cap) = solo_visit_cap {
+                        cap
                     } else {
                         queue.hot.surplus_deficit
                     };
@@ -558,13 +602,14 @@ pub(super) fn select_cos_surplus_batch_filtered(
                         base_deficit.saturating_add(cos_surplus_quantum_bytes_scaled(
                             queue,
                             scale_nonexact_quantum,
+                            false,
                             max_scaled_quantum,
                         ))
                     } else {
                         base_deficit
                     };
                     if deficit < head_len {
-                        if !pass.colocated() {
+                        if !pass.colocated() && solo_visit_cap.is_none() {
                             queue.hot.surplus_deficit = deficit;
                         }
                         continue;
@@ -659,12 +704,29 @@ pub(super) fn select_cos_surplus_batch_filtered(
                 } else {
                     base
                 }
+            } else if let Some(solo_cap) = (solo_at_priority && !queue.config.exact).then(|| {
+                let cap = queue.hot.surplus_deficit.max(cos_surplus_quantum_bytes_scaled(
+                    queue,
+                    true,
+                    true,
+                    max_scaled_quantum,
+                ));
+                (cap >= head_len).then_some(cap)
+            }).flatten() {
+                // Visit-local solo batch cap: never bank the solo cap into
+                // `surplus_deficit`, so waking exact classes or newly
+                // contending DRR siblings never inherit stale surplus credit
+                // across regime transitions. Falls back to normal DRR banking
+                // below when `solo_cap < head_len` (e.g. jumbo frame on tiny
+                // root).
+                solo_cap
             } else {
                 if queue.hot.surplus_deficit < head_len {
                     queue.hot.surplus_deficit = queue.hot.surplus_deficit.saturating_add(
                         cos_surplus_quantum_bytes_scaled(
                             queue,
                             scale_nonexact_quantum,
+                            false,
                             max_scaled_quantum,
                         ),
                     );

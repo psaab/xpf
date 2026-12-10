@@ -203,7 +203,9 @@ pub(super) fn handle_nonexact_root_shortfall(
             epoch_end_ns,
             transient_residual,
         } => {
-            if transient_residual {
+            if transient_residual
+                || epoch_end_ns.saturating_sub(now_ns) < COS_TIMER_WHEEL_TICK_NS
+            {
                 let q_priority = root.queues[queue_idx].config.priority;
                 if root.next_root_retry_ns <= now_ns {
                     root.next_root_retry_ns = epoch_end_ns.max(now_ns.saturating_add(1));
@@ -217,9 +219,7 @@ pub(super) fn handle_nonexact_root_shortfall(
                 return;
             }
             let min_tick = cos_tick_for_ns(now_ns).saturating_add(1);
-            let wake_tick = epoch_end_ns
-                .div_ceil(COS_TIMER_WHEEL_TICK_NS)
-                .max(min_tick);
+            let wake_tick = (epoch_end_ns / COS_TIMER_WHEEL_TICK_NS).max(min_tick);
             count_park_reason(root, queue_idx, ParkReason::RootTokenStarvation);
             record_exact_park_demand(root, queue_idx, false);
             park_cos_queue(root, queue_idx, wake_tick);

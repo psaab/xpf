@@ -344,14 +344,22 @@ mod tests {
         // Out-of-range frame index (>= 2).
         let far = (10 * UMEM_FRAME_SIZE) as u64;
         assert!(table.insert(far, PreparedTxRecycle::FillOnSlot(4)).is_none());
+        // Slot > u16::MAX spills to overflow cleanly, and replacing an inline
+        // slot with an overflow-only entry leaves no stale inline entry.
+        let high_slot = PreparedTxRecycle::FillOnSlot(u32::from(u16::MAX) + 1);
+        assert_eq!(
+            table.insert(42, high_slot),
+            Some(PreparedTxRecycle::FillOnSlot(0))
+        );
         assert_eq!(table.len(), 4);
-        assert_eq!(table.get(&42), Some(PreparedTxRecycle::FillOnSlot(0)));
+        assert_eq!(table.get(&42), Some(high_slot));
         assert_eq!(table.get(&43), Some(PreparedTxRecycle::FillOnSlot(9)));
         assert_eq!(table.get(&off_cross), Some(cross));
         assert_eq!(table.get(&far), Some(PreparedTxRecycle::FillOnSlot(4)));
 
-        // Remove primary slot while sibling sits in overflow, then re-insert sibling.
-        assert_eq!(table.remove(&42), Some(PreparedTxRecycle::FillOnSlot(0)));
+        // Remove overflow-replaced entry while sibling sits in overflow, then re-insert sibling.
+        assert_eq!(table.remove(&42), Some(high_slot));
+        assert_eq!(table.remove(&42), None);
         assert_eq!(table.len(), 3);
         assert_eq!(
             table.insert(43, PreparedTxRecycle::FillOnSlot(11)),

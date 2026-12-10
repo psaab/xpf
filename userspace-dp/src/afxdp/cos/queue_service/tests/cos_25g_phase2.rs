@@ -498,3 +498,157 @@ fn next_root_retry_exempts_waking_parked_exact_and_clears_on_small_or_high_prio_
         "higher-priority non-exact arrival must clear next_root_retry_ns"
     );
 }
+
+#[test]
+fn solo_nonexact_scales_to_batch_cap_while_contending_siblings_keep_flow_drr() {
+    // Fold Cycle 2 B2: a solo runnable non-exact queue at its priority (exact
+    // demand runtime-idle) scales directly to `max_scaled_quantum` (~78 KB on
+    // 25G), whereas two contending non-exact queues at the same priority keep
+    // exact flow-weighted DRR `base * local_flows`.
+    use crate::afxdp::cos::builders::build_cos_interface_runtime;
+    use crate::afxdp::CoSInterfaceConfig;
+    const RATE_25G: u64 = 25_000_000_000 / 8;
+    const NOW: u64 = 3_000_000_000;
+    let lease = Arc::new(SharedCoSRootLease::new_with_workers(
+        RATE_25G,
+        312_500,
+        6,
+        5,
+    ));
+    let expected_pure_cap = (lease.max_total_leased() / 4).min(cos_guarantee_visit_cap_bytes() / 2);
+    let expected_mixed_cap = expected_pure_cap.min(COS_SURPLUS_ROUND_QUANTUM_BYTES * 8);
+
+    // Case 1a: Pure non-exact root (no configured exact classes), solo queue q0.
+    let cfg_pure = CoSInterfaceConfig {
+        queue_id_bitmap: [(1u64 << 0) | (1u64 << 1), 0, 0, 0],
+        shaping_rate_bytes: RATE_25G,
+        burst_bytes: 312_500,
+        default_queue: 0,
+        dscp_classifier: String::new(),
+        ieee8021_classifier: String::new(),
+        inet_precedence_classifier: String::new(),
+        dscp_queue_by_dscp: [u8::MAX; 64],
+        ieee8021_queue_by_pcp: [u8::MAX; 8],
+        inet_precedence_queue_by_prec: [u8::MAX; 8],
+        queue_by_forwarding_class: FastMap::default(),
+        queues: vec![queue_config(0, 0, false), queue_config(1, 0, false)],
+        oversubscription_policy: CoSOversubscriptionPolicy::GuaranteeRate,
+        oversubscription_guarantee_fraction: 0.7,
+        priority_low_min_share_bytes: 0,
+    };
+    let mut root_pure_solo = build_cos_interface_runtime(&cfg_pure, NOW);
+    root_pure_solo.shared_root_lease = Some(lease.clone());
+    root_pure_solo.tokens = 312_500;
+    for i in 0..64u16 {
+        cos_queue_push_back(&mut root_pure_solo.queues[0], sim_item(0, 50_000, NOW + i as u64));
+        root_pure_solo.queues[0].hot.queued_bytes += FRAME as u64;
+    }
+    root_pure_solo.queues[0].hot.runnable = true;
+    root_pure_solo.nonempty_queues = 1;
+    root_pure_solo.runnable_queues = 1;
+    let mut local_scratch = VecDeque::new();
+    let mut prepared_scratch = VecDeque::new();
+    let batch_pure_solo = select_cos_surplus_batch_filtered(
+        &mut root_pure_solo,
+        NOW,
+        SurplusPass::Ordinary,
+        NonExactSurplusBudget::Unbounded,
+        RootGrantLimit::FULL,
+        &mut local_scratch,
+        &mut prepared_scratch,
+    )
+    .expect("pure solo non-exact batch");
+    let pure_solo_bytes = batch_pure_solo.batch_bytes();
+    assert!(
+        pure_solo_bytes >= expected_pure_cap - FRAME as u64,
+        "pure solo non-exact must scale near batch cap ({expected_pure_cap} B), got {pure_solo_bytes} B"
+    );
+    assert_eq!(
+        root_pure_solo.queues[0].hot.surplus_deficit, 0,
+        "visit-local solo batch cap must not bank leftover surplus_deficit"
+    );
+
+    let cfg = CoSInterfaceConfig {
+        queue_id_bitmap: [(1u64 << 0) | (1u64 << 1) | (1u64 << 10), 0, 0, 0],
+        shaping_rate_bytes: RATE_25G,
+        burst_bytes: 312_500,
+        default_queue: 0,
+        dscp_classifier: String::new(),
+        ieee8021_classifier: String::new(),
+        inet_precedence_classifier: String::new(),
+        dscp_queue_by_dscp: [u8::MAX; 64],
+        ieee8021_queue_by_pcp: [u8::MAX; 8],
+        inet_precedence_queue_by_prec: [u8::MAX; 8],
+        queue_by_forwarding_class: FastMap::default(),
+        queues: vec![
+            queue_config(10, 10_000_000_000 / 8, true),
+            queue_config(0, 0, false),
+            queue_config(1, 0, false),
+        ],
+        oversubscription_policy: CoSOversubscriptionPolicy::GuaranteeRate,
+        oversubscription_guarantee_fraction: 0.7,
+        priority_low_min_share_bytes: 0,
+    };
+
+    // Case 1b: Mixed root with configured-but-idle exact q10, solo runnable q0.
+    let mut root_solo = build_cos_interface_runtime(&cfg, NOW);
+    root_solo.shared_root_lease = Some(lease.clone());
+    root_solo.tokens = 312_500;
+    for i in 0..64u16 {
+        cos_queue_push_back(&mut root_solo.queues[1], sim_item(0, 50_000, NOW + i as u64));
+        root_solo.queues[1].hot.queued_bytes += FRAME as u64;
+    }
+    root_solo.queues[1].hot.runnable = true;
+    root_solo.nonempty_queues = 1;
+    root_solo.runnable_queues = 1;
+    let batch_solo = select_cos_surplus_batch_filtered(
+        &mut root_solo,
+        NOW,
+        SurplusPass::Ordinary,
+        NonExactSurplusBudget::Unbounded,
+        RootGrantLimit::FULL,
+        &mut local_scratch,
+        &mut prepared_scratch,
+    )
+    .expect("mixed solo non-exact batch");
+    let solo_bytes = batch_solo.batch_bytes();
+    assert_eq!(
+        solo_bytes, expected_mixed_cap,
+        "mixed-root solo non-exact must scale to 8-frame cap ({expected_mixed_cap} B), got {solo_bytes} B"
+    );
+
+    // Case 2: Two contending non-exact queues at same priority (q0 + q1, 1 flow each).
+    let mut root_drr = build_cos_interface_runtime(&cfg, NOW);
+    root_drr.shared_root_lease = Some(lease);
+    root_drr.tokens = 312_500;
+    for idx in [1usize, 2usize] {
+        let qid = if idx == 1 { 0 } else { 1 };
+        for i in 0..16u16 {
+            cos_queue_push_back(
+                &mut root_drr.queues[idx],
+                sim_item(qid, 51_000 + idx as u16, NOW + i as u64),
+            );
+            root_drr.queues[idx].hot.queued_bytes += FRAME as u64;
+        }
+        root_drr.queues[idx].hot.runnable = true;
+    }
+    root_drr.nonempty_queues = 2;
+    root_drr.runnable_queues = 2;
+    let batch_drr = select_cos_surplus_batch_filtered(
+        &mut root_drr,
+        NOW,
+        SurplusPass::Ordinary,
+        NonExactSurplusBudget::Unbounded,
+        RootGrantLimit::FULL,
+        &mut local_scratch,
+        &mut prepared_scratch,
+    )
+    .expect("contending DRR batch");
+    assert_eq!(
+        batch_drr.batch_bytes(),
+        FRAME as u64,
+        "contending sibling non-exact queues must keep 1-flow DRR quantum ({} B), got {} B",
+        FRAME,
+        batch_drr.batch_bytes()
+    );
+}
