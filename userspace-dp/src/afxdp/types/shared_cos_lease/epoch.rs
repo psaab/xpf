@@ -263,11 +263,10 @@ pub(super) struct SharedCoSEpochState {
     /// (#1630 cause-1 credit carry — was `rate × min(elapsed, EPOCH)`).
     pub(super) epoch_total_grant_cap: AtomicU64,
     /// Tag-checked `(epoch_tag, share_budget)` denominator used to derive
-    /// `worker_fair_share[id]` (`new_cap` for a solo active worker, or
-    /// `min(new_cap, 1.10 * base_epoch_cap)` for 2+ active workers). Read by
-    /// `v8_worker_share_of_rate` so cross-epoch carry in `epoch_total_grant_cap`
-    /// never dilutes the reported fraction (`#19100`), while direct test writes
-    /// to `(epoch_total_grant_cap, worker_fair_share)` fall back to `cap`.
+    /// `worker_fair_share[id]` (equals `new_cap` with multi-worker Regime-1
+    /// carry draw bounded so `sum(worker_fair_share) == epoch_total_grant_cap`).
+    /// Read by `v8_worker_share_of_rate` while direct test writes to
+    /// `(epoch_total_grant_cap, worker_fair_share)` fall back to `cap`.
     pub(super) epoch_share_budget: PackedEpochGrant,
     /// #1630 (cause-1): ROTATION-PRIVATE bounded credit deficit (bytes).
     ///
@@ -325,10 +324,13 @@ pub(super) struct SharedCoSEpochState {
     /// bypass (`surplus_budget / claiming_workers`, `u64::MAX` sentinel when
     /// not rotation-armed).
     pub(super) bypass_worker_excess_cap: AtomicU64,
-    /// Consecutive rotations on which bypass armed without `robbed_primary`.
-    /// Transient dips (`streak < 3`) clamp per-worker excess to `1.20x` fair
-    /// share; sustained CPU/source-bound peers (`streak >= 3`) unlock full
-    /// peer-protected `bypass_worker_excess_cap`.
+    /// Consecutive rotations on which bypass armed with a genuinely
+    /// source-limited under-utilized peer (`< 33.3%` of share and queue
+    /// draining empty `live * 2 < sticky`) without `robbed_primary`. Backlogged
+    /// CPU-bound peers keep this at 0 so per-worker excess stays strictly
+    /// `<= 1.20x` primary share; sustained source-limited peers (`streak >= 3`,
+    /// e.g. `#18748`/`#19031` `V8UNDER`) unlock full peer-protected
+    /// `bypass_worker_excess_cap`.
     pub(super) bypass_sustained_streak: AtomicU32,
     /// Tag-checked `(epoch_tag, used_bytes)` consumed from `bypass_surplus_budget`
     /// in the current epoch; cache-line-isolated via `PackedEpochGrant`.

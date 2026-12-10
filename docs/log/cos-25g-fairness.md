@@ -413,3 +413,35 @@
   - Static gates: `debug-leg.tests` 2-col & `LC_ALL=C` sorted, `XPF_AUDIT_BASE_REF=cc86362a52 bash scripts/refactoring-audit-touched.sh` **0 floor crossings**, `close_keyword_lint.py` **0 refused**, `git diff --check cc86362a52..HEAD` clean.
 - **Risk:**
   - Low. Zero fast-path locks or heap allocations; all layout pins (`BindingLiveState=3136`, `SessionEntry=648`, `PreparedTxRequest=120`, `CoSPendingTxItem=128`) and `#1183`/`#18748`/`#19025`/`#19031`/`#19073`/`#19100` invariants preserved.
+
+## Phase 5 Commit 4 — Multi-Worker Carry Conservation and CPU-Bound vs. Source-Limited Bypass Discrimination
+
+- **Timestamp:** 2026-12-10T10:06:00Z
+- **Action:**
+  - **Carry conservation (`new_cap == share_budget`, zero orphaned bytes) in `rotate_epoch_v8.rs` and `root_fair.rs`:**
+    - Moved v8 STEP 3.5 (`any_peer_cpu_bound_under_util`, `any_peer_source_limited`, `stranded_peer_bytes`, `claiming_workers`) and sticky-max active-flow / `active_workers_count` accounting BEFORE carry banking/drawing.
+    - Bounded multi-worker Regime-1 carry draw (`active_workers_count > 1`) BEFORE subtracting from the carry reservoir (`base_cap_raw / 10` under `any_peer_cpu_bound_under_util`, `base_cap_raw / 4` when healthy; solo `active_workers_count <= 1` keeps full `carry_drain_max`) in BOTH `rotate_epoch_v8.rs` and `root_fair.rs`, so un-drawn carry stays banked in `epoch_carry_bytes`/`nonexact_carry_bytes` and `epoch_total_grant_cap == epoch_share_budget == sum(worker_fair_share)` with zero orphaned bytes (eliminating Commit 3's false `aggregate_underuse` and `Q5`–`Q8` burst starvation).
+    - Subtracted `stranded_peer_bytes` from `prev_unclaimed` when `active_workers_count > 1 && any_peer_cpu_bound_under_util && !any_peer_source_limited` in `rotate_epoch_v8.rs`, eliminating structural CPU-bound peer double-banking into carry while preserving chunk-phase unclaimed carry for source-limited peers (`#19031` `V8UNDER-20g`).
+  - **CPU-bound backlogged vs. source-limited sustained bypass discrimination (`surplus_bypass.rs`, `rotate_epoch_v8.rs`, `epoch.rs`, `root_fair.rs`):**
+    - In `rotate_epoch_v8.rs` / `surplus_bypass.rs`: restricted `bypass_sustained_streak` increment (and `robbed_primary` exemption for speculative bank top-ups) strictly to genuinely source-limited peers (`prev_grants * 3 < share` `< 33.3%` AND unbacklogged `live * 2 < sticky`, preserving `#18748` `V8UNDER cfg12` and `#19031` `V8UNDER-20g`). Backlogged CPU-bound peers (such as live `loss` `Q9`/`Q10` 4-flow cores at 44–55% with `live == sticky`) keep `bypass_sustained_streak == 0` and remain strictly bounded at `<= 1.20x` primary share ALWAYS.
+    - In `root_fair.rs`: kept pure non-exact (`!is_residual`, e.g. solo `Q0`/`Q11`) strictly `<= 1.20x` primary share ALWAYS even at `bypass_streak >= 3`, while allowing sustained `is_residual && bypass_streak >= 3` unlock within `scaled_worker_excess_cap.min(scaled_surplus_budget)` to preserve `#19073` `SIM-NE1st`.
+  - **Fail-on-revert unit tests (`shared_cos_lease_tests.rs`, `cos_25g_tests.rs`):**
+    - Updated `v8_unclaimed_carry_redeals_flow_proportionally_across_workers`, `v8_cross_epoch_release_folds_into_next_rotation_carry`, and `v8_and_root_fair_carry_bounds_multi_worker_fair_share` to assert exact carry conservation (`epoch_total_grant_cap == share_budget == sum(worker_fair_share)` and exact banked remainder in carry).
+    - Added `v8_sustained_bypass_bounds_backlogged_cpu_bound_peer_and_unlocks_source_limited_peer` and `root_nonexact_fair_sustained_bypass_bounds_full_rate_and_unlocks_residual`.
+- **File(s):**
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/epoch.rs`
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/root_fair.rs`
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/rotate_epoch_v8.rs`
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/shared_cos_lease_tests.rs`
+  - `userspace-dp/src/afxdp/types/shared_cos_lease/cos_25g_tests.rs`
+  - `docs/log/cos-25g-fairness.md`
+- **Validation:**
+  - VM Release simulation verification (`v8_undergrant_19031`, `exact_starvation_18748`, `concurrent_root_reserve_19073`): **31 passed, 0 failed, 1 ignored** (13.31s).
+  - VM Release full suite (`tcp:xpf-testrunner`, skipping pre-existing `#19473` 2 `ct_slice_scan_18655` tests): **3,747 passed, 0 failed, 19 ignored** (79.04s).
+  - VM Debug targeted suite (`tcp:xpf-testrunner2`, `shared_cos_lease`, `cos_25g`, `debug_state`, `flow_fair`): **187 passed, 0 failed, 0 ignored** (0.86s).
+  - VM Release per-file warnings census on `shared_cos_lease/`: **0 new/increased warnings** (`surplus_bypass.rs` 0, `rotate_epoch_v8.rs` 0, `root_fair.rs` 0, `epoch.rs` 2 pre-existing, `lease.rs` 11 pre-existing).
+  - VM live `debug-leg-census.py`: `missing [<none>]` (only 22 pre-existing base entries).
+  - VM `--with-git -- make test-git-leg`: **19/19 PASS**.
+  - Static gates: `XPF_AUDIT_BASE_REF=cc86362a52 bash scripts/refactoring-audit-touched.sh` **0 floor crossings**, `python3 scripts/close_keyword_lint.py` **0 refused**, `git diff --check` clean.
+- **Risk:**
+  - Low. Zero fast-path locks, heap allocations, or layout pin changes; preserves all `#18748`/`#19031`/`#19073`/`#19100` simulation contracts and Gate 5b carry-reader-privacy while eliminating orphaned cap bytes, CPU-bound double-banking, and sustained 1-flow spikes on backlogged `loss` queues.

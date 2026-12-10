@@ -41,17 +41,33 @@ fn v8_cross_epoch_release_folds_into_next_rotation_carry() {
         "cross-epoch release must stage into pending_cross_epoch_return"
     );
 
-    // Rotate into epoch 3: staged cross-epoch bytes must fold into epoch_cap
-    // via carry (exceeding base 250,000 B epoch cap).
+    let v8 = lease.v8.as_ref().expect("v8");
+    let epoch2_cap = v8.epoch.epoch_total_grant_cap.load(Ordering::Relaxed);
+    let (_, epoch2_granted) = PackedEpochGrant::unpack(v8.epoch.packed_granted.0.load(Ordering::Relaxed));
+    let epoch2_unclaimed = epoch2_cap.saturating_sub(u64::from(epoch2_granted));
+    let carry_before_e3 = super::tests::published_carry(&lease);
+
+    // Rotate into epoch 3: staged cross-epoch bytes must fold into carry,
+    // drawing up to base_cap / 4 for 2 active workers and conserving the
+    // remainder in banked carry (exact conservation, zero orphaned bytes).
     let t2 = t1 + EPOCH_DURATION_NS;
     let _ = lease.acquire_v8(0, t2, 1_500);
-    let v8 = lease.v8.as_ref().expect("v8");
     let epoch3_cap = v8.epoch.epoch_total_grant_cap.load(Ordering::Relaxed);
     let base_cap = ((RATE_10G as u128) * (EPOCH_DURATION_NS as u128) / 1_000_000_000u128) as u64;
-    assert!(
-        epoch3_cap >= base_cap + 80_000,
-        "epoch 3 cap ({epoch3_cap}) must include folded cross-epoch return (>= {})",
-        base_cap + 80_000
+    let carry_after_e3 = super::tests::published_carry(&lease);
+    assert_eq!(
+        epoch3_cap,
+        base_cap + base_cap / 4,
+        "epoch 3 multi-worker cap must equal base + bounded 25% carry draw"
+    );
+    let expected_pool = carry_before_e3
+        .saturating_add(epoch2_unclaimed)
+        .saturating_add(80_000)
+        .min(v8.carry_max_bytes);
+    assert_eq!(
+        (epoch3_cap - base_cap) + carry_after_e3,
+        expected_pool,
+        "cross-epoch 80 KB return must be conserved across epoch 3 draw + remaining carry"
     );
     assert_eq!(
         v8.epoch.pending_cross_epoch_return.0.load(Ordering::Relaxed),
@@ -641,76 +657,300 @@ fn root_nonexact_fair_refund_surplus_empty_and_repeated_safe() {
 
 #[test]
 fn v8_and_root_fair_carry_bounds_multi_worker_fair_share() {
-    // Regression for A.2: when 2+ workers are active and cross-epoch carry
-    // inflates `new_cap` 2x-3x, each worker's published `worker_fair_share`
-    // stays capped at <= 1.10x nominal epoch rate while `epoch_total_grant_cap`
-    // retains full `new_cap` for delayed peers. Solo 1-worker keeps full `new_cap`.
+    // Regression for Commit 4 carry conservation: when 2+ workers are active,
+    // Regime-1 carry draw itself is bounded (<= 25% healthy, <= 10% under an
+    // under-utilized peer) so `epoch_total_grant_cap == share_budget == sum(worker_fair_share)`
+    // with ZERO orphaned cap bytes, while excess carry stays banked in the carry
+    // reservoir. Solo 1-worker retains full carry recovery.
     const RATE_10G: u64 = 10_000_000_000 / 8; // 250,000 B / 200 us epoch
     let base_epoch = 250_000u64;
     let lease = SharedCoSQueueLease::new_v8(RATE_10G, 8 * 1024 * 1024, 2, 1);
     lease.rehydrate_worker_active_count(0, 1);
     lease.rehydrate_worker_active_count(1, 3);
 
-    // Bank 3 epochs of unclaimed credit via minimal claims.
+    // Bank 3 epochs of unclaimed credit via minimal worker-0 claims (< 60% of
+    // share -> `any_peer_cpu_bound_under_util == true`, bounding draw to base/10).
     for i in 1..=3u64 {
         let _ = lease.acquire_v8(0, i * EPOCH_DURATION_NS, 1_500);
     }
-    // Epoch 4: both workers active -> carry inflates `epoch_total_grant_cap`
-    // well above 2x base_epoch, but w0's 1/4 share must stay <= 1.10x * base/4.
     let _ = lease.acquire_v8(0, 4 * EPOCH_DURATION_NS, 1_500);
     let v8 = lease.v8.as_ref().expect("v8");
     let cap_e4 = v8.epoch.epoch_total_grant_cap.load(Ordering::Relaxed);
+    let (_, share_budget_e4) =
+        PackedEpochGrant::unpack(v8.epoch.epoch_share_budget.0.load(Ordering::Relaxed));
     let w0_share = v8.worker_fair_share[0].load(Ordering::Relaxed);
     let w1_share = v8.worker_fair_share[1].load(Ordering::Relaxed);
-    assert!(
-        cap_e4 >= base_epoch * 2,
-        "premise: carry must inflate class cap >= 2x nominal (got {cap_e4})"
-    );
-    let max_multi_budget = base_epoch + base_epoch / 10;
+    let cpu_bound_cap = base_epoch + base_epoch / 10; // 275,000 B
     assert_eq!(
-        w0_share,
-        max_multi_budget / 4,
-        "multi-worker 1-flow share must be capped at 1.10x nominal, not 2x-3x carry"
+        cap_e4, cpu_bound_cap,
+        "multi-worker CPU-bound Regime-1 carry draw must bound cap to 1.10x nominal"
     );
-    assert_eq!(w1_share, (max_multi_budget * 3) / 4);
+    assert_eq!(
+        u64::from(share_budget_e4),
+        cap_e4,
+        "share_budget must exactly equal epoch_total_grant_cap (zero orphaned bytes)"
+    );
+    assert_eq!(w0_share, cpu_bound_cap / 4);
+    assert_eq!(w1_share, (cpu_bound_cap * 3) / 4);
+    assert_eq!(w0_share + w1_share, cap_e4);
+    assert!(
+        super::tests::published_carry(&lease) > base_epoch,
+        "un-drawn banked carry must remain conserved in the carry reservoir"
+    );
 
-    // Solo active worker (worker 1 vacates): worker 0 keeps full `new_cap` carry recovery.
+    // Healthy multi-worker rotation: worker 0 exhausts its share while worker 1
+    // misses the epoch (sampling loss, `!any_peer_cpu_bound_under_util`) ->
+    // draw bounds to base/4 (1.25x nominal) with exact conservation.
+    let _ = lease.acquire_v8(0, 4 * EPOCH_DURATION_NS, u64::MAX);
+    let _ = lease.acquire_v8(0, 5 * EPOCH_DURATION_NS, 1_500);
+    let cap_e5 = v8.epoch.epoch_total_grant_cap.load(Ordering::Relaxed);
+    let healthy_cap = base_epoch + base_epoch / 4; // 312,500 B
+    assert_eq!(
+        cap_e5, healthy_cap,
+        "healthy multi-worker Regime-1 carry draw must bound cap to 1.25x nominal"
+    );
+    assert_eq!(
+        v8.worker_fair_share[0].load(Ordering::Relaxed)
+            + v8.worker_fair_share[1].load(Ordering::Relaxed),
+        cap_e5,
+        "healthy multi-worker shares must sum to epoch_total_grant_cap"
+    );
+
+    // Solo active worker (worker 1 vacates): worker 0 keeps full carry recovery.
     v8.worker_active_flow_buckets[1]
         .0
         .store(0, Ordering::Relaxed);
-    let _ = lease.acquire_v8(0, 5 * EPOCH_DURATION_NS, 1_500);
     let _ = lease.acquire_v8(0, 6 * EPOCH_DURATION_NS, 1_500);
-    let cap_e6 = v8.epoch.epoch_total_grant_cap.load(Ordering::Relaxed);
+    let _ = lease.acquire_v8(0, 7 * EPOCH_DURATION_NS, 1_500);
+    let cap_e7 = v8.epoch.epoch_total_grant_cap.load(Ordering::Relaxed);
     let w0_solo_share = v8.worker_fair_share[0].load(Ordering::Relaxed);
-    assert!(cap_e6 > base_epoch * 2);
+    assert!(
+        cap_e7 > base_epoch * 2,
+        "solo active worker must draw full banked carry (got {cap_e7})"
+    );
     assert_eq!(
-        w0_solo_share, cap_e6,
+        w0_solo_share, cap_e7,
         "solo active worker must retain full carry recovery"
     );
 
-    // RootNonExactFairState parity: multi-worker lag carry caps `worker_fair_share`
-    // at <= 1.10x nominal epoch rate while preserving full `epoch_cap_bytes`.
+    // RootNonExactFairState parity: multi-worker lag carry bounds Regime-1 draw
+    // so `epoch_cap_bytes == sum(worker_fair_share)` and excess carry stays banked.
     let root = SharedCoSRootLease::new_with_workers(RATE_10G, 256 * 1024, 2, 1);
     root.publish_nonexact_active_flows(0, 1);
     root.publish_nonexact_active_flows(1, 3);
     let t0 = 1_000_000_000u64;
     let _ = root.reserve_nonexact_share(0, RATE_10G, t0, 1_500, 1_500);
-    // 10-epoch lag -> regime 2 banks 2 epochs of carry into nonexact_carry_bytes.
+    // 10-epoch lag -> regime 2 banks 2 epochs (500,000 B) into nonexact_carry_bytes.
     let t1 = t0 + 10 * EPOCH_DURATION_NS;
-    let _ = root.reserve_nonexact_share(0, RATE_10G, t1, 1_500, 1_500);
-    // Next normal 1-epoch visit draws the banked 2-epoch carry -> cap = 3x base.
+    // Exhaust worker 0's share in the lagged epoch so `!any_peer_cpu_bound_under_util`.
+    while root
+        .reserve_nonexact_share(0, RATE_10G, t1, 64_000, 1_500)
+        .is_ok()
+    {}
+    // Next normal 1-epoch visit draws base/4 (62,500 B), leaving 437,500 B banked.
     let t2 = t1 + EPOCH_DURATION_NS;
     let _ = root.reserve_nonexact_share(0, RATE_10G, t2, 1_500, 1_500);
     let fair = root.nonexact_fair.as_ref().expect("root fair");
     let root_cap = fair.epoch_cap_bytes.load(Ordering::Relaxed);
     let root_w0_share = fair.worker_fair_share[0].0.load(Ordering::Relaxed);
-    assert!(
-        root_cap >= base_epoch * 2,
-        "premise: root carry must inflate epoch_cap_bytes >= 2x nominal (got {root_cap})"
-    );
+    let root_w1_share = fair.worker_fair_share[1].0.load(Ordering::Relaxed);
     assert_eq!(
-        root_w0_share,
-        max_multi_budget / 4,
-        "root multi-worker 1-flow share must stay capped at 1.10x nominal"
+        root_cap, healthy_cap,
+        "root multi-worker Regime-1 draw must bound epoch_cap_bytes to 1.25x nominal"
+    );
+    assert_eq!(root_w0_share, healthy_cap / 4);
+    assert_eq!(root_w1_share, (healthy_cap * 3) / 4);
+    assert_eq!(root_w0_share + root_w1_share, root_cap);
+    assert_eq!(
+        fair.nonexact_carry_bytes_for_test(),
+        500_000 - base_epoch / 4,
+        "un-drawn root carry must stay conserved in nonexact_carry_bytes"
+    );
+}
+
+#[test]
+fn v8_sustained_bypass_bounds_backlogged_cpu_bound_peer_and_unlocks_source_limited_peer() {
+    // Part A: Backlogged CPU-bound peer (45% utilized, `live == sticky`, matching
+    // live `loss` Q9/Q10 4-flow cores): even after 5+ consecutive bypass epochs,
+    // claiming 1-flow worker stays strictly <= 1.20x primary share AND structural
+    // CPU-bound peer shortfall (`stranded_peer_bytes`) is NOT double-banked into carry.
+    const RATE_20G: u64 = 20_000_000_000 / 8; // 500,000 B / 200 us epoch
+    let base_cap = 500_000u64;
+    let lease_cpu = SharedCoSQueueLease::new_v8(RATE_20G, 8 * 1024 * 1024, 2, 1);
+    lease_cpu.rehydrate_worker_active_count(0, 1);
+    lease_cpu.rehydrate_worker_active_count(1, 4);
+
+    let t0 = 1_000_000_000u64;
+    for ep in 0..6u64 {
+        let now = t0 + ep * EPOCH_DURATION_NS;
+        let g0 = lease_cpu.acquire_v8(0, now, u64::MAX);
+        // Backlogged worker 1 consumes 45% (180,000 B) of its 400,000 B share.
+        let g1 = lease_cpu.acquire_v8(1, now, 180_000);
+        assert_eq!(g1, 180_000);
+        lease_cpu.consume(g0);
+        lease_cpu.consume(g1);
+        if ep >= 1 {
+            assert!(
+                lease_cpu.v8_bypass_grace_active(),
+                "epoch {ep}: bypass must arm for 45%-utilized peer"
+            );
+            let v8 = lease_cpu.v8.as_ref().expect("v8");
+            let cap = v8.epoch.epoch_total_grant_cap.load(Ordering::Relaxed);
+            let w0_share = v8.worker_fair_share[0].load(Ordering::Relaxed);
+            let max_allowed = w0_share + (w0_share / 5).max(FRAME_BYTES);
+            assert!(
+                g0 <= max_allowed,
+                "epoch {ep}: backlogged CPU-bound peer must NEVER unlock > 1.20x \
+                 (g0={g0}, max_allowed={max_allowed}, share={w0_share})"
+            );
+            assert!(
+                cap <= base_cap + base_cap / 10,
+                "epoch {ep}: CPU-bound stranded_peer_bytes must not inflate cap past 1.10x (cap={cap})"
+            );
+            assert!(
+                super::tests::published_carry(&lease_cpu) < 20_000,
+                "epoch {ep}: structural CPU-bound peer shortfall must not double-bank into carry \
+                 (carry={})",
+                super::tests::published_carry(&lease_cpu)
+            );
+        }
+    }
+
+    // Part B: Source-limited peer (< 33.3% utilized AND unbacklogged `live * 2 < sticky`,
+    // matching #18748/#19031 `V8UNDER` 15-flow light peer): transient epochs (< 3)
+    // stay <= 1.20x, while sustained source-limited streak (>= 3) unlocks peer-protected
+    // stranded bytes so the 1-flow worker reclaims the full unused class rate.
+    let lease_src = SharedCoSQueueLease::new_v8(RATE_20G, 8 * 1024 * 1024, 2, 1);
+    lease_src.rehydrate_worker_active_count(0, 1);
+    lease_src.rehydrate_worker_active_count(1, 15);
+    // Worker 1 starts with 15 flows in epoch 0, then drains empty (`live == 0`)
+    // before every subsequent rotation while still reporting 15 recent flows.
+    let v8_src = lease_src.v8.as_ref().expect("v8");
+    let mut g0_by_epoch = [0u64; 6];
+    let mut share0_by_epoch = [0u64; 6];
+    for ep in 0..6u64 {
+        let now = t0 + ep * EPOCH_DURATION_NS;
+        // Worker 1 arrives with 15 recent flows (`observed_flows = 15`) and takes
+        // 125,000 B (26.7% of 468,750 B share), leaving `live = 0` at rotation.
+        let (g1, _, _, _) =
+            lease_src.acquire_v8_with_room_epoch_and_flows(1, now, 125_000, 15);
+        assert_eq!(g1, 125_000);
+        if ep == 0 {
+            v8_src.worker_active_flow_buckets[1]
+                .0
+                .store(0, Ordering::Relaxed);
+        }
+        let (g0, _, _, _) =
+            lease_src.acquire_v8_with_room_epoch_and_flows(0, now, u64::MAX, 1);
+        lease_src.consume(g1);
+        lease_src.consume(g0);
+        g0_by_epoch[ep as usize] = g0;
+        share0_by_epoch[ep as usize] = v8_src.worker_fair_share[0].load(Ordering::Relaxed);
+    }
+    // Epochs 1..=2 (`streak = 1, 2`): strictly <= 1.20x primary share.
+    for ep in 1..=2usize {
+        let max_transient = share0_by_epoch[ep] + (share0_by_epoch[ep] / 5).max(FRAME_BYTES);
+        assert!(
+            g0_by_epoch[ep] <= max_transient,
+            "epoch {ep}: transient source-limited bypass must stay <= 1.20x \
+             (got {}, max {max_transient})",
+            g0_by_epoch[ep]
+        );
+    }
+    // Epoch 4..=5 (`streak >= 3`): sustained source-limited peer unlocks full stranded surplus.
+    assert!(
+        g0_by_epoch[5] > share0_by_epoch[5] * 5,
+        "epoch 5: sustained source-limited peer must unlock stranded surplus \
+         (got {}, share {})",
+        g0_by_epoch[5],
+        share0_by_epoch[5]
+    );
+}
+
+#[test]
+fn root_nonexact_fair_sustained_bypass_bounds_full_rate_and_unlocks_residual() {
+    // Part A (`!is_residual` full-rate 25G root, e.g. solo Q0/Q11 on `loss`):
+    // even after 5+ consecutive bypass epochs, per-worker excess stays strictly
+    // <= 1.20x primary share (no sustained-streak unlock on pure non-exact).
+    const RATE_25G: u64 = 25_000_000_000 / 8; // 625,000 B / 200 us epoch
+    const RATE_5G: u64 = 5_000_000_000 / 8; // 125,000 B / 200 us epoch
+    let lease_full = SharedCoSRootLease::new_with_workers(RATE_25G, 256 * 1024, 3, 2);
+    lease_full.publish_nonexact_active_flows(0, 1);
+    lease_full.publish_nonexact_active_flows(1, 1);
+    lease_full.publish_nonexact_active_flows(2, 4);
+
+    let t0 = 1_000_000_000u64;
+    for ep in 0..6u64 {
+        let now = t0 + ep * EPOCH_DURATION_NS;
+        let post_grace = now + EPOCH_DURATION_NS / 2 + 1;
+        // Worker 2 uses 150,000 B (36% < 60% of 416,666 B share).
+        let mut w2 = 0u64;
+        while w2 < 150_000 {
+            let (c, _) = lease_full
+                .reserve_nonexact_share(2, RATE_25G, now, 30_000, 1_500)
+                .expect("w2 within share");
+            w2 += c;
+        }
+        let mut w0 = 0u64;
+        while let Ok((c, _)) = lease_full.reserve_nonexact_share(0, RATE_25G, post_grace, 32_000, 1_500)
+        {
+            w0 += c;
+        }
+        while lease_full
+            .reserve_nonexact_share(1, RATE_25G, post_grace, 32_000, 1_500)
+            .is_ok()
+        {}
+        if ep >= 1 {
+            assert!(lease_full.nonexact_bypass_grace_active_for_test());
+            // base_share = 104,166 B; 1.20x ceiling = 124,999 B.
+            assert!(
+                w0 > 104_166 && w0 <= 126_000,
+                "epoch {ep}: pure non-exact (!is_residual) must stay <= 1.20x even at streak >= 3 (got {w0})"
+            );
+        }
+    }
+
+    // Part B (`is_residual == true`, 5G residual on 25G root, matching #19073 SIM-NE1st):
+    // transient epochs (< 3) stay <= 1.20x residual share, while sustained streak (>= 3)
+    // unlocks peer-protected scaled stranded surplus within `scaled_surplus_budget`.
+    let lease_res = SharedCoSRootLease::new_with_workers(RATE_25G, 256 * 1024, 3, 2);
+    lease_res.publish_nonexact_active_flows(0, 1);
+    lease_res.publish_nonexact_active_flows(1, 1);
+    lease_res.publish_nonexact_active_flows(2, 4);
+
+    let mut w0_res_by_epoch = [0u64; 6];
+    for ep in 0..6u64 {
+        let now = t0 + ep * EPOCH_DURATION_NS;
+        let post_grace = now + EPOCH_DURATION_NS / 2 + 1;
+        // Worker 2 uses 25,000 B (30% < 60% of 83,333 B residual share -> 58,333 B stranded).
+        let mut w2 = 0u64;
+        while w2 < 25_000 {
+            let (c, _) = lease_res
+                .reserve_nonexact_share(2, RATE_5G, now, 5_000, 1_500)
+                .expect("w2 within residual share");
+            w2 += c;
+        }
+        let mut w0 = 0u64;
+        while let Ok((c, _)) = lease_res.reserve_nonexact_share(0, RATE_5G, post_grace, 8_000, 1_500)
+        {
+            w0 += c;
+        }
+        while lease_res
+            .reserve_nonexact_share(1, RATE_5G, post_grace, 8_000, 1_500)
+            .is_ok()
+        {}
+        w0_res_by_epoch[ep as usize] = w0;
+    }
+    // Epoch 1 (`streak == 1 < 3`): capped at <= 1.20x residual base_share (~25,000 B).
+    assert!(
+        w0_res_by_epoch[1] > 20_833 && w0_res_by_epoch[1] <= 25_500,
+        "epoch 1: transient is_residual bypass must stay <= 1.20x (got {})",
+        w0_res_by_epoch[1]
+    );
+    // Epoch 5 (`streak >= 3`): unlocks scaled stranded surplus (~20,833 + ~29,166 = ~50,000 B).
+    assert!(
+        w0_res_by_epoch[5] > 35_000,
+        "epoch 5: sustained is_residual bypass must unlock scaled stranded surplus (got {})",
+        w0_res_by_epoch[5]
     );
 }

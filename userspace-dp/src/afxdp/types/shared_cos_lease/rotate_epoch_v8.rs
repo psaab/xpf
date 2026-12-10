@@ -133,14 +133,21 @@ impl SharedCoSQueueLease {
         let prior_demand_max_flows = &mut scratch.prior_demand_max_flows;
         let just_ended_tag = (seq >> 1) as u32;
         let raw_elapsed_ns = now_ns.saturating_sub(start);
-        let clear_prior_demand =
-            start == 0 || raw_elapsed_ns > EPOCH_DURATION_NS.saturating_mul(2);
+        // #15100 (A70-02): rate-relative stall window — the fixed
+        // 51.2 ms floor OR twice the lag window, whichever is longer.
+        // Must sit above the lag window or a self-parked class whose
+        // lag lands between them cold-resumes and drops its carry.
+        let stall_window_ns = stall_window_ns_for_rate(self.config.rate_bytes);
+        let clear_prior_sticky = start == 0
+            || raw_elapsed_ns > stall_window_ns
+            || raw_elapsed_ns > EPOCH_DURATION_NS.saturating_mul(2);
 
-        // STEP 2: swap event slots, track per-worker signal/demand flags.
-        // Gate activity and starvation on sticky `live.max(prior_demand)` so a
-        // low-sojourn worker that momentarily drained empty at rotation is not
-        // dropped before STEP 3.5 or STEP 6.
+        // STEP 2: swap event slots, track per-worker signal/demand flags and
+        // 1-epoch sticky-max active-flow counts across all v8 modes so STEP 3.5,
+        // carry draw bounding, and STEP 6 all observe the exact same active set.
         let mut any_active_worker_signaled = false;
+        let mut total_flows_raw: u64 = 0;
+        let mut active_workers_count: u32 = 0;
         for id in 0..n_workers {
             let old_starvation = v8.worker_starvation_events[id]
                 .0
@@ -156,7 +163,7 @@ impl SharedCoSQueueLease {
                 .get(id)
                 .map(|c| c.0.load(Ordering::Relaxed))
                 .unwrap_or(0);
-            let prior_demand = if !clear_prior_demand && old_demand_tag == just_ended_tag {
+            let prior_demand = if !clear_prior_sticky && old_demand_tag == just_ended_tag {
                 old_demand_count
             } else {
                 0
@@ -164,7 +171,11 @@ impl SharedCoSQueueLease {
             let sticky = live.max(prior_demand);
             active_by_worker[id] = sticky > 0;
             demanded_by_worker[id] = old_demand_count > 0;
-            prior_demand_max_flows[id] = prior_demand;
+            prior_demand_max_flows[id] = sticky;
+            if sticky > 0 {
+                active_workers_count = active_workers_count.saturating_add(1);
+            }
+            total_flows_raw = total_flows_raw.saturating_add(u64::from(sticky));
             let signaled = sticky > 0 && old_starvation_count > 0;
             signaled_by_worker[id] = signaled;
             any_active_worker_signaled |= signaled;
@@ -175,6 +186,55 @@ impl SharedCoSQueueLease {
             let old = grant.0.swap(new_packed_zero, Ordering::AcqRel);
             let (_, prev) = PackedEpochGrant::unpack(old);
             prev_grants[id] = prev;
+        }
+
+        // #1231 v5.5 + #1290 round-2 STEP 3.5: peer-utilization
+        // gate + peer-protected stranded-bytes accounting.
+        // Computed BEFORE carry banking/drawing so structural CPU-bound peer
+        // shortfall is not double-banked into carry alongside `surplus_bypass`
+        // and multi-worker Regime-1 carry draw stays tightly bounded.
+        // Sum ONLY the unspent primary share (`share - prev_grants`) of active,
+        // non-signaling, demanding peers consuming <60% of their share so bypass
+        // never steals a peer's consumed `prev_grants`, and split that surplus
+        // fairly across active claiming workers (`claiming_workers`).
+        let mut any_peer_cpu_bound_under_util = false;
+        let mut any_peer_source_limited = false;
+        let mut stranded_peer_bytes: u64 = 0;
+        let mut claiming_workers: u64 = 0;
+        for id in 0..n_workers {
+            if !active_by_worker[id] {
+                continue;
+            }
+            let share = v8
+                .worker_fair_share
+                .get(id)
+                .map(|s| s.load(Ordering::Relaxed))
+                .unwrap_or(0);
+            let is_underutil_peer = !signaled_by_worker[id]
+                && demanded_by_worker[id]
+                && share > 0
+                && (prev_grants[id] as u64).saturating_mul(5) < share.saturating_mul(3);
+            if is_underutil_peer {
+                any_peer_cpu_bound_under_util = true;
+                let live = v8
+                    .worker_active_flow_buckets
+                    .get(id)
+                    .map(|c| c.0.load(Ordering::Relaxed))
+                    .unwrap_or(0);
+                // Distinguish a genuinely source-limited peer (consumes < 33.3%
+                // of share AND queue drains empty / < half of recent flows)
+                // from a CPU-bound backlogged peer (`live == sticky`, typically
+                // 44-55% utilization on `loss` Q9/Q10).
+                if (prev_grants[id] as u64).saturating_mul(3) < share
+                    && live.saturating_mul(2) < prior_demand_max_flows[id]
+                {
+                    any_peer_source_limited = true;
+                }
+                stranded_peer_bytes = stranded_peer_bytes
+                    .saturating_add(share.saturating_sub(prev_grants[id] as u64));
+            } else if signaled_by_worker[id] {
+                claiming_workers = claiming_workers.saturating_add(1);
+            }
         }
 
         // #1746 (Codex r1 F1): the carry/elapsed/new_cap computation moved
@@ -243,11 +303,6 @@ impl SharedCoSQueueLease {
         // 1.6 ms of, banking the rest past a stall cutoff that then
         // dropped it.
         let k_window_ns = v8.lag_window_ns;
-        // #15100 (A70-02): rate-relative stall window — the fixed
-        // 51.2 ms floor OR twice the lag window, whichever is longer.
-        // Must sit above the lag window or a self-parked class whose
-        // lag lands between them cold-resumes and drops its carry.
-        let stall_window_ns = stall_window_ns_for_rate(self.config.rate_bytes);
 
         // #1863 Path A-ii: the just-ended epoch's UNCLAIMED class budget.
         // Workers claim their flow-proportional share only at drain-visit
@@ -291,24 +346,24 @@ impl SharedCoSQueueLease {
         let prev_unclaimed = if v8.rate_mode == V8RateMode::EqualFlowSuppress {
             0
         } else {
-            prev_cap
-                .saturating_sub(prev_granted)
-                .saturating_add(cross_epoch_returned)
+            let mut epoch_unclaimed = prev_cap.saturating_sub(prev_granted);
+            if active_workers_count > 1
+                && any_peer_cpu_bound_under_util
+                && !any_peer_source_limited
+            {
+                epoch_unclaimed = epoch_unclaimed.saturating_sub(stranded_peer_bytes);
+            }
+            epoch_unclaimed.saturating_add(cross_epoch_returned)
         };
 
         let (elapsed_ns, carry_draw) = if start == 0 || raw_elapsed_ns > stall_window_ns {
             // REGIME 3 — cold-resume. One epoch, drop any stale carry
             // (including the just-ended epoch's unclaimed remainder: a
-            // post-stall class must not burst stale budget) and clear
-            // stale pre-idle demand flow counts so a resuming worker is not
-            // diluted by long-idle peers.
+            // post-stall class must not burst stale budget). Stale pre-idle
+            // prior_demand was already cleared in STEP 2 (`clear_prior_sticky`).
             v8.epoch.epoch_carry_bytes.store(0, Ordering::Release);
-            prior_demand_max_flows.fill(0);
             (EPOCH_DURATION_NS, 0u64)
         } else if raw_elapsed_ns > k_window_ns {
-            if raw_elapsed_ns > EPOCH_DURATION_NS.saturating_mul(2) {
-                prior_demand_max_flows.fill(0);
-            }
             // REGIME 2 — bank residual beyond the K-epoch ceiling. Grant
             // exactly `K×EPOCH` now; bank `rate × (raw − K×EPOCH)` plus
             // the just-ended epoch's unclaimed remainder (#1863 A-ii).
@@ -322,19 +377,29 @@ impl SharedCoSQueueLease {
             v8.epoch.epoch_carry_bytes.store(carry, Ordering::Release);
             (k_window_ns, 0u64)
         } else {
-            if raw_elapsed_ns > EPOCH_DURATION_NS.saturating_mul(2) {
-                prior_demand_max_flows.fill(0);
-            }
             // REGIME 1 — normal recovery. `raw_elapsed_ns ≤ K×EPOCH` here
-            // (regime 2 caught anything above), so the base grant is
-            // bounded by `K×rate×EPOCH`; the carry drain adds at most
-            // `(K−1)×rate×EPOCH`, keeping the per-rotation grant ≤
-            // `(2K−1)×rate×EPOCH`. #1863 A-ii: bank the just-ended
-            // epoch's unclaimed remainder BEFORE drawing, so a one-epoch
-            // sampling miss is redistributable on the very next epoch.
+            // (regime 2 caught anything above). #1863 A-ii: bank the
+            // just-ended epoch's unclaimed remainder BEFORE drawing, so a
+            // one-epoch sampling miss is redistributable on the very next
+            // epoch. When 2+ workers share the class, bound `effective_drain_max`
+            // (<= 25% healthy, <= 10% under CPU-bound peer) and leave any
+            // remainder banked in `epoch_carry_bytes` so `new_cap == share_budget`
+            // holds with exact conservation (zero orphaned cap bytes).
             let prev_carry = v8.epoch.epoch_carry_bytes.load(Ordering::Acquire);
             let banked = prev_carry.saturating_add(prev_unclaimed).min(carry_max);
-            let draw = banked.min(carry_drain_max);
+            let effective_drain_max = if active_workers_count <= 1 {
+                carry_drain_max
+            } else {
+                let base_cap_raw =
+                    ((rate_bytes * (raw_elapsed_ns as u128)) / 1_000_000_000u128) as u64;
+                let multi_cap = if any_peer_cpu_bound_under_util {
+                    base_cap_raw / 10
+                } else {
+                    base_cap_raw / 4
+                };
+                carry_drain_max.min(multi_cap)
+            };
+            let draw = banked.min(effective_drain_max);
             v8.epoch
                 .epoch_carry_bytes
                 .store(banked - draw, Ordering::Release);
@@ -387,37 +452,6 @@ impl SharedCoSQueueLease {
             v8.equal_flow.disable_for_epoch(new_tag);
         }
 
-        // #1231 v5.5 + #1290 round-2 STEP 3.5: peer-utilization
-        // gate + peer-protected stranded-bytes accounting.
-        // Sum ONLY the unspent primary share (`share - prev_grants`) of active,
-        // non-signaling, demanding peers consuming <60% of their share so bypass
-        // never steals a peer's consumed `prev_grants`, and split that surplus
-        // fairly across active claiming workers (`claiming_workers`).
-        let mut any_peer_cpu_bound_under_util = false;
-        let mut stranded_peer_bytes: u64 = 0;
-        let mut claiming_workers: u64 = 0;
-        for id in 0..n_workers {
-            if !active_by_worker[id] {
-                continue;
-            }
-            let share = v8
-                .worker_fair_share
-                .get(id)
-                .map(|s| s.load(Ordering::Relaxed))
-                .unwrap_or(0);
-            let is_underutil_peer = !signaled_by_worker[id]
-                && demanded_by_worker[id]
-                && share > 0
-                && (prev_grants[id] as u64).saturating_mul(5) < share.saturating_mul(3);
-            if is_underutil_peer {
-                any_peer_cpu_bound_under_util = true;
-                stranded_peer_bytes = stranded_peer_bytes
-                    .saturating_add(share.saturating_sub(prev_grants[id] as u64));
-            } else if signaled_by_worker[id] {
-                claiming_workers = claiming_workers.saturating_add(1);
-            }
-        }
-
         let underuse_slack = prev_cap / 7;
         let aggregate_underuse = prev_granted.saturating_add(underuse_slack) < prev_cap;
         let robbed_primary = v8
@@ -431,10 +465,14 @@ impl SharedCoSQueueLease {
             .load(Ordering::Acquire);
 
         // #1231 v5 + #1290 round-2 STEP 5: arm, sustain, or disarm bypass.
-        // If any active worker hit `ClassCap` while still below its own primary
-        // share (`robbed_primary`), disarm immediately so a recovering peer can
-        // never be trapped in a `ClassCap` starvation spiral.
-        if robbed_primary {
+        // If any active backlogged/recovering worker hit `ClassCap` while still
+        // below its own primary share (`robbed_primary && !any_peer_source_limited`),
+        // disarm immediately so a recovering peer can never be trapped in a
+        // `ClassCap` starvation spiral. A still-source-limited peer whose
+        // speculative bank top-up merely bumped into the exact class cap while
+        // staying `< 33.3%` utilized and unbacklogged does not reset the
+        // sustained source-limited streak (`#18748`/`#19031` `V8UNDER`).
+        if robbed_primary && !any_peer_source_limited {
             v8.epoch
                 .bypass_grace_rotations_remaining
                 .store(0, Ordering::Release);
@@ -458,12 +496,15 @@ impl SharedCoSQueueLease {
             v8.epoch
                 .bypass_grace_rotations_remaining
                 .store(2, Ordering::Release);
-            let streak = v8
-                .epoch
-                .bypass_sustained_streak
-                .load(Ordering::Relaxed)
-                .saturating_add(1)
-                .min(4);
+            let streak = if any_peer_source_limited {
+                v8.epoch
+                    .bypass_sustained_streak
+                    .load(Ordering::Relaxed)
+                    .saturating_add(1)
+                    .min(4)
+            } else {
+                0
+            };
             v8.epoch
                 .bypass_sustained_streak
                 .store(streak, Ordering::Release);
@@ -494,11 +535,14 @@ impl SharedCoSQueueLease {
             let next = prev_bypass_rem - 1;
             let surplus_budget = stranded_peer_bytes.min(new_cap);
             if next > 0 && surplus_budget > 0 {
-                let streak = v8
-                    .epoch
-                    .bypass_sustained_streak
-                    .load(Ordering::Relaxed)
-                    .saturating_sub(1);
+                let streak = if any_peer_source_limited {
+                    v8.epoch
+                        .bypass_sustained_streak
+                        .load(Ordering::Relaxed)
+                        .saturating_sub(1)
+                } else {
+                    0
+                };
                 v8.epoch
                     .bypass_sustained_streak
                     .store(streak, Ordering::Release);
@@ -554,20 +598,10 @@ impl SharedCoSQueueLease {
 
         // STEP 6: publication of total_flows / fair_share / cap /
         // grace_expires_ns / start_ns / seq EVEN bump.
-        // Use 1-epoch sticky-max active-flow counts across all v8 modes so a
-        // worker that demanded bytes in the just-ended epoch and momentarily
-        // drained empty between RX polls never publishes `worker_fair_share = 0`.
-        let mut total_flows_raw: u64 = 0;
-        let mut active_workers_count: u32 = 0;
-        for (id, count_atom) in v8.worker_active_flow_buckets.iter().enumerate() {
-            let live = count_atom.0.load(Ordering::Relaxed);
-            let sticky = live.max(prior_demand_max_flows[id]);
-            prior_demand_max_flows[id] = sticky;
-            if sticky > 0 {
-                active_workers_count = active_workers_count.saturating_add(1);
-            }
-            total_flows_raw = total_flows_raw.saturating_add(u64::from(sticky));
-        }
+        // Sticky-max `prior_demand_max_flows`, `total_flows_raw`, and
+        // `active_workers_count` were captured in STEP 2; Regime-1 carry draw
+        // already bounded `new_cap` for multi-worker classes, so
+        // `share_budget == new_cap` with exact conservation (zero orphaned cap).
         let total_flows = total_flows_raw.max(1);
         v8.epoch
             .total_active_flows
@@ -582,17 +616,7 @@ impl SharedCoSQueueLease {
         v8.epoch
             .epoch_grace_expires_ns
             .store(grace_ns, Ordering::Relaxed);
-        // When 2+ workers share the class, cap proportional per-worker primary
-        // shares to at most 1.10x nominal epoch rate while keeping full
-        // `new_cap` in `epoch_total_grant_cap`: cross-epoch `carry_draw` can
-        // otherwise balloon `new_cap` 2x-3x and let a 1-flow worker run away.
-        // A solo active worker (`active_workers_count <= 1`) keeps full `new_cap`.
-        let base_epoch_cap = base_cap.max(FRAME_BYTES);
-        let share_budget = if active_workers_count <= 1 {
-            new_cap
-        } else {
-            new_cap.min(base_epoch_cap.saturating_add(base_epoch_cap / 10))
-        };
+        let share_budget = new_cap;
         v8.epoch
             .epoch_share_budget
             .0

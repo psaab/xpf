@@ -1799,7 +1799,7 @@ fn published_cap(lease: &SharedCoSQueueLease) -> u64 {
         .load(Ordering::Acquire)
 }
 
-fn published_carry(lease: &SharedCoSQueueLease) -> u64 {
+pub(super) fn published_carry(lease: &SharedCoSQueueLease) -> u64 {
     lease
         .v8
         .as_ref()
@@ -2372,11 +2372,11 @@ fn v8_equal_flow_mode_never_banks_unclaimed_budget() {
 fn v8_unclaimed_carry_redeals_flow_proportionally_across_workers() {
     // Two workers, one flow each (5,000 B/epoch share at 50 MB/s →
     // 10,000 B/epoch cap). Worker 1 misses epoch 1 entirely (sampling
-    // loss); its unclaimed 5,000 B banks so epoch 2's class cap is 15,000 B.
-    // With 2+ active workers, per-worker primary shares are bounded to at most
-    // 1.10x nominal epoch rate (11,000 B split 50/50 → 5,500 B each) so
-    // cross-epoch carry cannot spike a single epoch by 2x-3x while the
-    // remaining 4,000 B stays banked and drains smoothly over subsequent epochs.
+    // loss); its unclaimed 5,000 B banks into carry. With 2+ active workers
+    // and no CPU-bound peer, Regime-1 carry draw is bounded to base/4 (2,500 B),
+    // giving exact conservation: epoch_total_grant_cap == share_budget == 12,500 B,
+    // split 50/50 (6,250 B each), while the remaining 2,500 B stays banked in
+    // `epoch_carry_bytes` (zero orphaned bytes in `epoch_total_grant_cap`).
     let lease = SharedCoSQueueLease::new_v8(50_000_000, 256 * 1024, 2, 1);
     lease.rehydrate_worker_active_count(0, 1);
     lease.rehydrate_worker_active_count(1, 1);
@@ -2388,13 +2388,18 @@ fn v8_unclaimed_carry_redeals_flow_proportionally_across_workers() {
     let v8 = lease.v8.as_ref().expect("v8");
     assert_eq!(
         v8.epoch.epoch_total_grant_cap.load(Ordering::Relaxed),
-        15_000,
-        "epoch 2 class cap must preserve full banked carry"
+        12_500,
+        "epoch 2 class cap must equal base (10,000) + bounded multi-worker draw (2,500)"
     );
     assert_eq!(
         (g0_e2, g1_e2),
-        (5_500, 5_500),
-        "epoch 2 re-deals banked carry flow-proportionally within the 1.10x multi-worker share cap"
+        (6_250, 6_250),
+        "epoch 2 must conserve new_cap == sum(worker_fair_share) across workers"
+    );
+    assert_eq!(
+        published_carry(&lease),
+        2_500,
+        "un-drawn carry (5,000 - 2,500) must remain banked in carry, not orphaned in cap"
     );
 }
 

@@ -179,6 +179,12 @@ impl RootNonExactFairState {
         self.total_active_flows.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn nonexact_carry_bytes_for_test(&self) -> u64 {
+        self.nonexact_carry_bytes.load(Ordering::Relaxed)
+    }
+
     /// Snapshot stable epoch fields via Boehm seqlock.
     #[inline]
     fn snapshot(&self, worker_id: usize) -> Option<(u64, u64, u64, u64, bool, u32, u64, u64, u32, u32)> {
@@ -268,6 +274,7 @@ impl RootNonExactFairState {
         let clear_prior_sticky = start_recheck == 0 || raw_elapsed_ns > EPOCH_DURATION_NS * 2;
 
         let mut total_sticky: u64 = 0;
+        let mut active_workers_count: u32 = 0;
         let mut total_granted: u64 = 0;
         let mut any_active_worker_signaled = false;
 
@@ -301,6 +308,9 @@ impl RootNonExactFairState {
             };
             let sticky = live.max(prior_max);
             self.worker_sticky_scratch[id].store(sticky, Ordering::Relaxed);
+            if sticky > 0 {
+                active_workers_count = active_workers_count.saturating_add(1);
+            }
             total_sticky = total_sticky.saturating_add(u64::from(sticky));
 
             let granted = if old_grant_tag == just_ended_tag {
@@ -444,21 +454,29 @@ impl RootNonExactFairState {
             } else {
                 let prev_carry = self.nonexact_carry_bytes.load(Ordering::Relaxed);
                 let banked = prev_carry.saturating_add(unclaimed_carry_in).min(carry_max);
-                let draw = banked.min(carry_drain_max);
+                let effective_drain_max = if active_workers_count <= 1 {
+                    carry_drain_max
+                } else {
+                    let base_cap_raw = ((rate_u128 * (raw_elapsed_ns as u128)) / 1_000_000_000u128)
+                        .min(u32::MAX as u128) as u64;
+                    let multi_cap = if any_peer_cpu_bound_under_util {
+                        base_cap_raw / 10
+                    } else {
+                        base_cap_raw / 4
+                    };
+                    carry_drain_max.min(multi_cap)
+                };
+                let draw = banked.min(effective_drain_max);
                 self.nonexact_carry_bytes
                     .store(banked.saturating_sub(draw), Ordering::Relaxed);
                 (raw_elapsed_ns, draw)
             };
 
-        let base_epoch_cap = (((rate_u128 * (elapsed_ns as u128)) / 1_000_000_000u128)
-            .min(u32::MAX as u128) as u64)
-            .max(FRAME_BYTES);
         let raw_cap = ((rate_u128 * (elapsed_ns as u128)) / 1_000_000_000u128)
             .saturating_add(carry_draw as u128)
             .min(u32::MAX as u128) as u64;
         let new_cap = raw_cap.max(FRAME_BYTES);
-        let multi_worker_share_budget =
-            new_cap.min(base_epoch_cap.saturating_add(base_epoch_cap / 10));
+        let multi_worker_share_budget = new_cap;
 
         let denom = total_sticky.max(1);
         for id in 0..n_workers {
@@ -616,7 +634,13 @@ impl RootNonExactFairState {
             let bypass_open = bypass && scaled_surplus_budget > 0;
             let effective_limit = if bypass_open {
                 let fair_excess_cap = (base_share / 5).max(min_bytes).max(FRAME_BYTES);
-                let per_worker_excess = if bypass_streak >= ROOT_FAIR_BYPASS_SUSTAINED_STREAK {
+                let per_worker_excess = if is_residual
+                    && bypass_streak >= ROOT_FAIR_BYPASS_SUSTAINED_STREAK
+                {
+                    // Under sustained exact residual contention (#19073 SIM-NE1st),
+                    // unlock peer-protected `scaled_worker_excess_cap` within
+                    // `scaled_surplus_budget`. Pure non-exact (`!is_residual`,
+                    // e.g. solo Q0/Q11) stays strictly <= 1.20x primary share ALWAYS.
                     scaled_worker_excess_cap.min(scaled_surplus_budget)
                 } else {
                     scaled_worker_excess_cap
