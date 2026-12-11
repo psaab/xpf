@@ -468,3 +468,18 @@
   - Static gates: `XPF_AUDIT_BASE_REF=cc86362a52 bash scripts/refactoring-audit-touched.sh` **0 floor crossings**, `python3 scripts/close_keyword_lint.py --commits cc86362a52..HEAD` **0 refused**, `git diff --check` clean.
 - **Risk:**
   - Low. Surgical 3-finding review fold with zero fast-path locks, heap allocations, or layout pin changes.
+
+## Phase 6 — v8 Per-Queue CPU-Saturation Discriminator & Hardware `ethtool -N` Flow Steering
+
+- **Timestamp:** 2026-12-10T23:26:00Z
+- **Action:**
+  - **Slice 1 (`cos: add v8 CPU-saturation discriminator` + review fold):** Added a 0-atomic, 0-syscall per-queue `u16` CPU-saturation monitor (`worker/loop_body/cpu_sat.rs`) driven by `did_real_work` (`DrainTxOutcome`, excluding passive `binding_has_pending_tx_work` wakefulness) on a `400 µs` window with `>= 90% / < 80%` asymmetric hysteresis, `< 20%` non-exact dominance gate (preserving `#18748`/`#19031` `V8UNDER` under mixed `Q0`+exact), and `>= 25%` per-queue TX share gate. Piggybacked bit 31 (`DEMAND_CPU_SATURATED_BIT`) onto existing `worker_demand_events` (`PackedEpochGrant::record_demand_sample`, isolated from `worker_equal_flow_active_samples`) and gated all four `rotate_epoch_v8.rs` mixed-peer sites on `purely_source_limited = any_peer_source_limited && !any_backlogged_peer_under_util`. Eliminates the `4.00 Gbps` 1-flow runaway on CPU-bound `loss` `Q10` `[1, 2, 3, 6, 0, 0]`.
+  - **Slice 2 (`afxdp: lift Xeon-D hot-path CPU` + review fold):** See `docs/log/cos-hotpath-cpu-lift.md` (Rust batch RX desc read + `N+3` prefetch, CoS admission 5-division memoization + 16B flow-bucket cache + ledger MRU, 128-bit keyed `wymix` `FlowCache::set_index`, 5× redundant L2/L3/GRE/fabric/MTU parse elimination, zero-clone cold-arm outlining + fused single-slice no-NAT IPv4 rewrite, `FlowNeighborLearnMemo`, `BatchZoneTrafficCoalescer`, and top-N `active_flow_debug_entries`).
+  - **Slice 3 (`daemon: add hardware ethtool -N elephant-flow RX-ring balancer` + review fold):** Added a capability-probed (`#9040`, zero driver-name gates) hardware `ethtool -N` (`ntuple`) elephant-flow RX-ring balancer in `pkg/daemon/{flow_steering.go,flow_steering_plan.go,flow_steering_ethtool.go}` with 1 Hz cached `Status()` sequence dedup, post-migration tail-delta target pinning, `cpuSkew` `0.85` hysteresis + best-fit selection + 1 Hz CPU epoch guard, off-lock `ethtool` execution, `#19108` bounded `stopFlowSteeringWithBudget`, worker-shrink / unbound-queue rule purge, multi-VRF baseline summing, cached-deny & ineffective-rule eviction, and automatic GC/cleanup. Zero hot-path cost; AF_XDP zero-copy 100% preserved.
+- **Validation:**
+  - All 3 slices independently verified 3/3 `MERGE-READY` across 9 hostile review seats.
+  - Slice 1 VM Rust tests: 488 passed, 0 failed (`shared_cos_lease`, `cos::token_bucket`, `tx::drain`, `worker::loop_body::cpu_sat`, `cos::queue_service`, source pins, `cos_doc_drift`, `fairness_eval_blackbox`).
+  - Slice 2 VM Rust tests: 531 targeted + 2,197 broader sibling suite passed, 0 failed.
+  - Slice 3 VM Go `-race` tests: 19/19 `TestFlowSteering*` / `TestDaemonFlowSteering*` + `TestRunShutdownSequenceDeferredLoopStopsDoNotReWaitAfterTimeout19108` + `Shutdown|ApplyTail|RSSIndirection|BootstrapExit` passed, 0 failed.
+- **Risk:**
+  - Low. All 3 slices have zero fast-path locks/allocations, clean modularity headroom (`< 2000` LOC on all audited files), and strict fail-closed teardown/kill-switch behavior.
