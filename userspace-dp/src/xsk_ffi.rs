@@ -638,6 +638,11 @@ impl std::os::fd::AsRawFd for User {
 // guaranteed to succeed (no entries can become *less* free between the
 // two calls — the kernel only advances the consumer).
 
+#[inline]
+fn prod_ring_free(ring: &mut XskRingProd, max: u32) -> u32 {
+    unsafe { bridge_xsk_prod_nb_free(ring, max) }
+}
+
 fn reserve_up_to(ring: &mut XskRingProd, max: u32, idx: &mut u32) -> u32 {
     if max == 0 {
         return 0;
@@ -649,7 +654,7 @@ fn reserve_up_to(ring: &mut XskRingProd, max: u32, idx: &mut u32) -> u32 {
     }
     // All-or-nothing failed.  Query actual free count (this refreshes
     // the cached consumer from the kernel side) and retry with that.
-    let free = unsafe { bridge_xsk_prod_nb_free(ring, max) };
+    let free = prod_ring_free(ring, max);
     let want = free.min(max);
     if want == 0 {
         return 0;
@@ -740,6 +745,13 @@ impl DeviceQueue {
             },
             fd,
         }
+    }
+
+    /// Free slots available in the fill ring (refreshes the cached consumer
+    /// from the kernel if fewer than `max` are cached free).
+    #[inline]
+    pub fn fill_free(&mut self, max: u32) -> u32 {
+        prod_ring_free(self.rings.fill_mut(), max)
     }
 
     /// Submit buffers to the fill ring.

@@ -6327,4 +6327,108 @@ mod expiry_resync_lossless_wait_18780_tests {
              flush_session_deltas_loop"
         );
     }
+
+    #[test]
+    fn should_yield_passive_tx_wait_only_when_no_real_control_queue_or_export_work() {
+        // Pure passive TX wait: did_work is true only because outstanding_tx > 0.
+        assert!(should_yield_passive_tx_wait(true, false, false, false, false));
+
+        // Already idle: did_work is false -> already enters idle path.
+        assert!(!should_yield_passive_tx_wait(false, false, false, false, false));
+
+        // Each active-work signal independently prevents entering passive idle-poll.
+        assert!(
+            !should_yield_passive_tx_wait(true, true, false, false, false),
+            "did_real_work must stay active"
+        );
+        assert!(
+            !should_yield_passive_tx_wait(true, false, true, false, false),
+            "control_work_pending (commands_backlogged / repairs / timer / sweep) must stay active"
+        );
+        assert!(
+            !should_yield_passive_tx_wait(true, false, false, true, false),
+            "has_active_tx_or_cos (CoS queues or queued TX) must never sleep in poll()"
+        );
+        assert!(
+            !should_yield_passive_tx_wait(true, false, false, false, true),
+            "export_did_work must stay active"
+        );
+    }
+
+    #[test]
+    fn has_active_tx_or_cos_queue_guards_cos_and_queued_tx_but_allows_pure_outstanding_tx() {
+        // Pure outstanding_tx > 0 with empty queues -> NOT active queue work (may yield to poll).
+        let mut b = BindingWorker::new_for_mirror_test(0, 0, 11, 0);
+        b.tx_pipeline.outstanding_tx = 64;
+        assert!(
+            !has_active_tx_or_cos_queue(std::slice::from_ref(&b)),
+            "pure outstanding_tx > 0 with empty queues must allow passive idle-poll"
+        );
+
+        // Non-empty CoS interface -> MUST stay active so pacing never sleeps.
+        b.cos.cos_nonempty_interfaces = 1;
+        assert!(
+            has_active_tx_or_cos_queue(std::slice::from_ref(&b)),
+            "cos_nonempty_interfaces > 0 must prevent entering idle-poll"
+        );
+        b.cos.cos_nonempty_interfaces = 0;
+
+        // Pending prepared TX -> MUST stay active.
+        b.tx_pipeline.pending_tx_prepared.push_back(PreparedTxRequest {
+            offset: 0,
+            len: 64,
+            recycle: PreparedTxRecycle::FreeTxFrame,
+            expected_ports: None,
+            expected_addr_family: 0,
+            expected_protocol: 0,
+            flow_key: None,
+            overlap_admissions: None,
+            egress_ifindex: 11,
+            cos_queue_id: None,
+            dscp_rewrite: None,
+            mirror_clone: false,
+            enqueue_ns: 0,
+        });
+        assert!(
+            has_active_tx_or_cos_queue(std::slice::from_ref(&b)),
+            "pending_tx_prepared must prevent entering idle-poll"
+        );
+        b.tx_pipeline.pending_tx_prepared.clear();
+
+        // Pending local TX -> MUST stay active.
+        let sample_tx_req = || TxRequest {
+            bytes: vec![0u8; 64].into(),
+            expected_ports: None,
+            expected_addr_family: 0,
+            expected_protocol: 0,
+            flow_key: None,
+            egress_ifindex: 11,
+            cos_queue_id: None,
+            dscp_rewrite: None,
+            mirror_clone: false,
+            overlap_admissions: None,
+            enqueue_ns: 0,
+        };
+        b.tx_pipeline.pending_tx_local.push_back(sample_tx_req());
+        assert!(
+            has_active_tx_or_cos_queue(std::slice::from_ref(&b)),
+            "pending_tx_local must prevent entering idle-poll"
+        );
+        b.tx_pipeline.pending_tx_local.clear();
+
+        // Cross-worker MPSC pending TX -> MUST stay active.
+        assert!(b.live.enqueue_tx_owned(sample_tx_req()).is_ok());
+        assert!(
+            has_active_tx_or_cos_queue(std::slice::from_ref(&b)),
+            "MPSC live pending_tx must prevent entering idle-poll"
+        );
+        let mut drained = VecDeque::new();
+        // SAFETY: single-consumer test harness owns `b`.
+        unsafe { b.live.take_pending_tx_into(&mut drained) };
+        assert_eq!(drained.len(), 1);
+        assert!(
+            !has_active_tx_or_cos_queue(std::slice::from_ref(&b)),
+            "once all queues drain, pure outstanding_tx allows passive idle-poll again"
+        );
+    }
 }

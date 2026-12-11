@@ -1631,3 +1631,38 @@ fn read_rx_batch_copy_wraparound_and_partial_consume_preserves_unread_last_19059
         assert_eq!(rx.available(), 0);
     }
 }
+
+#[test]
+fn device_queue_fill_free_reports_available_and_exhausted_slots() {
+    let mut dq = DeviceQueue::new_for_test(-1, 8);
+    // Empty 8-slot ring reports full capacity (`xsk_prod_nb_free` returns the
+    // total cached free count, refreshing from kernel consumer when `< max`).
+    assert_eq!(dq.fill_free(4), 8);
+    assert_eq!(dq.fill_free(16), 8);
+
+    // Commit 5 entries -> 3 free slots remain.
+    {
+        let mut fill = dq.fill(5);
+        assert_eq!(fill.insert([0u64, 4096, 8192, 12288, 16384].into_iter()), 5);
+        fill.commit();
+    }
+    assert_eq!(dq.fill_free(8), 3);
+    assert_eq!(dq.fill_free(2), 3);
+
+    // Fill the remaining 3 slots -> ring is full (`fill_free == 0`).
+    {
+        let mut fill = dq.fill(3);
+        assert_eq!(fill.insert([20480u64, 24576, 28672].into_iter()), 3);
+        fill.commit();
+    }
+    assert_eq!(dq.fill_free(8), 0);
+    assert_eq!(dq.fill_free(1), 0);
+
+    // Kernel advances consumer by 2 -> `fill_free` refreshes cached_cons and
+    // sees 2 free slots.
+    unsafe {
+        let cons = dq.rings.fill_mut().consumer;
+        *cons = (*cons).wrapping_add(2);
+    }
+    assert_eq!(dq.fill_free(8), 2);
+}

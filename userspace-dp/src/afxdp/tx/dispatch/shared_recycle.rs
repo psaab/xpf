@@ -28,6 +28,7 @@ trait SharedRecycleBindings {
     fn slot_at(&self, target_index: usize) -> Option<u32>;
     fn push(&mut self, target_index: usize, offset: u64);
     fn blame_live(&self) -> Option<&BindingLiveState>;
+    fn single_region_backstop(&self) -> Option<usize>;
 }
 
 impl SharedRecycleBindings for [BindingWorker] {
@@ -44,6 +45,9 @@ impl SharedRecycleBindings for [BindingWorker] {
     }
     fn blame_live(&self) -> Option<&BindingLiveState> {
         self.first().map(|binding| binding.live.as_ref())
+    }
+    fn single_region_backstop(&self) -> Option<usize> {
+        single_region_backstop_index(self)
     }
 }
 
@@ -63,6 +67,7 @@ struct SplitBindingParts<'a> {
     left: &'a mut [BindingWorker],
     current_index: usize,
     current_slot: u32,
+    current_umem: &'a WorkerUmem,
     current_pending_fill_frames: &'a mut VecDeque<u64>,
     current_live: &'a BindingLiveState,
     right: &'a mut [BindingWorker],
@@ -104,28 +109,46 @@ impl SharedRecycleBindings for SplitBindingParts<'_> {
     fn blame_live(&self) -> Option<&BindingLiveState> {
         Some(self.current_live)
     }
+    fn single_region_backstop(&self) -> Option<usize> {
+        split_is_single_region_umem(self.left, self.current_umem, self.right)
+            .then_some(self.current_index)
+    }
 }
 
 fn drain_shared_recycles<B: SharedRecycleBindings + ?Sized>(
     bindings: &mut B,
     binding_lookup: &WorkerBindingLookup,
     shared_recycles: &mut Vec<(u32, u64)>,
-    backstop: Option<usize>,
 ) -> u64 {
     let mut dropped = 0u64;
     let mut rescued = 0u64;
     let mut first_drop = None;
     let mut first_rescue = None;
+    // F-149 (#9904): computed lazily ONLY if an unknown slot is encountered
+    // (saves an O(N) `Rc::ptr_eq` scan on every healthy completion reap).
+    let mut backstop: Option<Option<usize>> = None;
+    // Consecutive completions in a TX batch almost always originate from the
+    // same ingress slot; cache the resolved `(slot, target_index)` to skip
+    // repeated lookup calls.
+    let mut last_slot: Option<(u32, usize)> = None;
     for (slot, offset) in shared_recycles.drain(..) {
+        if let Some((cached_slot, cached_index)) = last_slot
+            && cached_slot == slot
+        {
+            bindings.push(cached_index, offset);
+            continue;
+        }
         let target_index =
             shared_recycle_target_index(bindings.binding_count(), binding_lookup, slot, |idx| {
                 bindings.slot_at(idx)
             });
         if let Some(target_index) = target_index {
+            last_slot = Some((slot, target_index));
             bindings.push(target_index, offset);
             continue;
         }
-        if let Some(host) = backstop {
+        let host = *backstop.get_or_insert_with(|| bindings.single_region_backstop());
+        if let Some(host) = host {
             // Same-region per the premise on `split_is_single_region`:
             // kernel-masked to the chunk base on consume, bounds-checked,
             // growth-bounded. See note there.
@@ -137,14 +160,37 @@ fn drain_shared_recycles<B: SharedRecycleBindings + ?Sized>(
             dropped = dropped.saturating_add(1);
         }
     }
-    log_shared_recycle_unknown_slot_drops(dropped, first_drop);
-    log_shared_recycle_unknown_slot_rescues(rescued, first_rescue);
-    let blame_live = bindings.blame_live();
-    record_shared_recycle_unknown_slot_drops(blame_live, dropped);
-    record_shared_recycle_unknown_slot_rescues(blame_live, rescued);
+    if dropped != 0 || rescued != 0 {
+        log_shared_recycle_unknown_slot_drops(dropped, first_drop);
+        log_shared_recycle_unknown_slot_rescues(rescued, first_rescue);
+        let blame_live = bindings.blame_live();
+        record_shared_recycle_unknown_slot_drops(blame_live, dropped);
+        record_shared_recycle_unknown_slot_rescues(blame_live, rescued);
+    }
     dropped
 }
 
+#[inline(never)]
+fn apply_shared_recycles_split_nonempty(
+    left: &mut [BindingWorker],
+    current: SplitRecycleCurrent<'_>,
+    right: &mut [BindingWorker],
+    binding_lookup: &WorkerBindingLookup,
+    shared_recycles: &mut Vec<(u32, u64)>,
+) {
+    let mut bindings = SplitBindingParts {
+        left,
+        current_index: current.index,
+        current_slot: current.slot,
+        current_umem: current.umem,
+        current_pending_fill_frames: current.pending_fill_frames,
+        current_live: current.live,
+        right,
+    };
+    drain_shared_recycles(&mut bindings, binding_lookup, shared_recycles);
+}
+
+#[inline]
 pub(in crate::afxdp) fn apply_shared_recycles_split(
     left: &mut [BindingWorker],
     current: SplitRecycleCurrent<'_>,
@@ -155,23 +201,10 @@ pub(in crate::afxdp) fn apply_shared_recycles_split(
     if shared_recycles.is_empty() {
         return;
     }
-    // F-149 (#9904): computed ONCE per drain, not per unknown slot: O(N)
-    // `Rc::ptr_eq` compares where N = worker bindings (typically < 32) —
-    // single-digit ns against the drain's per-frame ring ops. Deliberately
-    // not lazy-gated behind the first unknown: the gate would cost the same
-    // order as the scan it skips. The rescue host is `current` itself.
-    let backstop = split_is_single_region_umem(left, current.umem, right).then_some(current.index);
-    let mut bindings = SplitBindingParts {
-        left,
-        current_index: current.index,
-        current_slot: current.slot,
-        current_pending_fill_frames: current.pending_fill_frames,
-        current_live: current.live,
-        right,
-    };
-    drain_shared_recycles(&mut bindings, binding_lookup, shared_recycles, backstop);
+    apply_shared_recycles_split_nonempty(left, current, right, binding_lookup, shared_recycles);
 }
 
+#[inline]
 pub(in crate::afxdp) fn apply_shared_recycles(
     left: &mut [BindingWorker],
     current_index: usize,
@@ -180,7 +213,10 @@ pub(in crate::afxdp) fn apply_shared_recycles(
     binding_lookup: &WorkerBindingLookup,
     shared_recycles: &mut Vec<(u32, u64)>,
 ) {
-    apply_shared_recycles_split(
+    if shared_recycles.is_empty() {
+        return;
+    }
+    apply_shared_recycles_split_nonempty(
         left,
         SplitRecycleCurrent {
             index: current_index,
@@ -381,6 +417,16 @@ pub(in crate::afxdp) fn log_shared_recycle_unknown_slot_rescues(
     }
 }
 
+#[inline(never)]
+fn apply_shared_recycles_to_bindings_nonempty(
+    bindings: &mut [BindingWorker],
+    binding_lookup: &WorkerBindingLookup,
+    shared_recycles: &mut Vec<(u32, u64)>,
+) -> u64 {
+    drain_shared_recycles(bindings, binding_lookup, shared_recycles)
+}
+
+#[inline]
 pub(in crate::afxdp) fn apply_shared_recycles_to_bindings(
     bindings: &mut [BindingWorker],
     binding_lookup: &WorkerBindingLookup,
@@ -389,13 +435,7 @@ pub(in crate::afxdp) fn apply_shared_recycles_to_bindings(
     if shared_recycles.is_empty() {
         return 0;
     }
-    // F-149 (#9904): computed ONCE per drain, not per unknown slot: O(N)
-    // `Rc::ptr_eq` compares where N = worker bindings (typically < 32) —
-    // single-digit ns against the drain's per-frame ring ops. Deliberately
-    // not lazy-gated behind the first unknown: the gate would cost the same
-    // order as the scan it skips.
-    let backstop = single_region_backstop_index(bindings);
-    drain_shared_recycles(bindings, binding_lookup, shared_recycles, backstop)
+    apply_shared_recycles_to_bindings_nonempty(bindings, binding_lookup, shared_recycles)
 }
 
 pub(in crate::afxdp) fn resolve_tx_binding_ifindex(

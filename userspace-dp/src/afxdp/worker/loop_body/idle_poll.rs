@@ -26,6 +26,61 @@
 // one work scan, not a spin. Treating it as an error would add a sleep to
 // ordinary signal delivery; treating it as readiness would busy-loop.
 
+use crate::afxdp::worker::BindingWorker;
+
+/// Whether any binding has locally queued TX work or active CoS queues that
+/// must keep spinning/pacing without sleeping in `poll(2)`.
+///
+/// Safety invariant for CoS pacing (`loss` 25G fairness): whenever
+/// `cos_nonempty_interfaces > 0` or any pending prepared/local/MPSC TX item
+/// exists, this returns `true`, preventing passive-TX idle backoff from ever
+/// delaying a paced CoS packet.
+#[inline]
+pub(super) fn has_active_tx_or_cos_queue(bindings: &[BindingWorker]) -> bool {
+    bindings.iter().any(|b| {
+        !b.tx_pipeline.pending_tx_prepared.is_empty()
+            || !b.tx_pipeline.pending_tx_local.is_empty()
+            || !b.live.pending_tx_empty()
+            || b.cos.cos_nonempty_interfaces > 0
+    })
+}
+
+/// Whether `did_work == true` is caused solely by passive TX completion wait
+/// (`outstanding_tx > 0` with no real packet/fill/control/export work and no
+/// queued local/prepared/MPSC/CoS packets) and should therefore fall through
+/// into the `idle_iters` spin-then-block path (relieving KVM P-core spin).
+#[inline]
+pub(super) fn should_yield_passive_tx_wait(
+    did_work: bool,
+    did_real_work: bool,
+    control_work_pending: bool,
+    has_active_tx_or_cos: bool,
+    export_did_work: bool,
+) -> bool {
+    did_work
+        && !did_real_work
+        && !control_work_pending
+        && !has_active_tx_or_cos
+        && !export_did_work
+}
+
+/// Before entering blocking `libc::poll(POLLIN, 1)` in Interrupt mode, kick
+/// any binding whose TX ring has outstanding descriptors needing a wakeup or
+/// at/above the zerocopy backlog threshold so the worker never sleeps with an
+/// unkicked TX ring.
+#[inline]
+pub(super) fn kick_outstanding_tx_before_idle_poll(bindings: &mut [BindingWorker], now_ns: u64) {
+    for b in bindings.iter_mut() {
+        if b.tx_pipeline.outstanding_tx > 0
+            && (b.xsk.tx.needs_wakeup()
+                || b.tx_pipeline.outstanding_tx
+                    >= crate::afxdp::tx::rings::ZEROCOPY_TX_BACKLOG_WAKE_THRESHOLD)
+        {
+            crate::afxdp::tx::maybe_wake_tx(b, false, now_ns);
+        }
+    }
+}
+
 /// What one idle-regulation `poll(2)` return means to the caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum IdlePoll {

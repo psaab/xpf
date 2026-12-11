@@ -669,13 +669,21 @@ pub(in crate::afxdp) struct RetainedView {
 #[derive(Clone, Default)]
 pub(in crate::afxdp) struct PrevViews {
     slots: [Option<RetainedView>; MATCHED_VIEW_SLOTS],
+    active_count: u8,
 }
 
 impl PrevViews {
+    #[inline]
+    fn recount_active(&mut self) {
+        self.active_count = self.slots.iter().filter(|slot| slot.is_some()).count() as u8;
+    }
+
     /// Record the view a worker is leaving for `next`. Only a forward move
     /// with both views installed earns a slot: a first install has no stamp to
     /// match, a generation that went DOWN (a reset) keeps the strict fence,
     /// and a neighbor-only republish changes neither stamp.
+    #[cold]
+    #[inline(never)]
     pub(in crate::afxdp) fn retain(
         &mut self,
         prev: ValidationState,
@@ -701,12 +709,16 @@ impl PrevViews {
             forwarding: Arc::clone(prev_forwarding),
             until_ns: now_ns.saturating_add(MATCHED_VIEW_GRACE_NS),
         });
+        self.recount_active();
     }
 
     /// The retained view a packet stamped `(config, fib)` belongs to: an
     /// exact pair match, inside its deadline.
     #[inline]
     pub(in crate::afxdp) fn find(&self, config: u64, fib: u32, now_ns: u64) -> Option<usize> {
+        if self.active_count == 0 {
+            return None;
+        }
         self.slots.iter().position(|slot| {
             slot.as_ref().is_some_and(|view| {
                 now_ns < view.until_ns
@@ -720,27 +732,33 @@ impl PrevViews {
         self.slots.get(index).and_then(Option::as_ref)
     }
 
+    #[inline]
     pub(in crate::afxdp) fn is_empty(&self) -> bool {
-        self.slots.iter().all(Option::is_none)
+        self.active_count == 0
     }
 
     /// Release expired views (their tables are dropped with the Arc).
+    #[cold]
+    #[inline(never)]
     pub(in crate::afxdp) fn expire(&mut self, now_ns: u64) {
         for slot in &mut self.slots {
             if slot.as_ref().is_some_and(|view| now_ns >= view.until_ns) {
                 *slot = None;
             }
         }
+        self.recount_active();
     }
 
     pub(in crate::afxdp) fn clear(&mut self) {
         self.slots = Default::default();
+        self.active_count = 0;
     }
 
     /// The worker loop's per-tick step (#18560): expire every view against
     /// its deadline, regardless of neighbor-only validation publishes; on
     /// an adoption also keep the view being left (`current`, whose tables
     /// are `current_forwarding` until the swap).
+    #[inline]
     pub(in crate::afxdp) fn on_tick(
         &mut self,
         current: ValidationState,

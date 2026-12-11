@@ -87,6 +87,13 @@ fn fill_offset_submittable(offset: u64, region_len: u64) -> bool {
 /// #9900 F-092: fold a reap batch into the gauge, counting over-delivery
 /// instead of hiding it. Returns `(new_gauge, skew_delta)`; the caller adds
 /// the delta to `TX_COMPLETION_SKEW_TOTAL`.
+/// Outstanding-TX backlog threshold above which zerocopy mode proactively
+/// issues a rate-limited `sendto()` kick (at most once per
+/// `TX_WAKE_MIN_INTERVAL_NS`) even while completions are flowing and
+/// `!xsk.tx.needs_wakeup()`. Prevents TX ring backlog growth when mlx5 TX NAPI
+/// lags behind high-rate burst submission.
+pub(in crate::afxdp) const ZEROCOPY_TX_BACKLOG_WAKE_THRESHOLD: u32 = 256;
+
 /// Minimum completion stall duration (500 us) before zerocopy mode issues a
 /// periodic safety-net `sendto()` when `!xsk.tx.needs_wakeup()`. While NIC
 /// completions are actively flowing, zerocopy mode skips redundant kicks.
@@ -264,11 +271,16 @@ pub(in crate::afxdp) fn drain_pending_fill(binding: &mut BindingWorker, now_ns: 
     if binding.tx_pipeline.pending_fill_frames.is_empty() {
         return false;
     }
-    let batch_size = binding
+    let want = binding
         .tx_pipeline
         .pending_fill_frames
         .len()
-        .min(FILL_BATCH_SIZE);
+        .min(FILL_BATCH_SIZE) as u32;
+    let ring_free = binding.xsk.device.fill_free(want);
+    if ring_free == 0 {
+        return false;
+    }
+    let batch_size = (want.min(ring_free)) as usize;
     binding.scratch.scratch_fill.clear();
     while binding.scratch.scratch_fill.len() < batch_size {
         let Some(offset) = binding.tx_pipeline.pending_fill_frames.pop_front() else {
@@ -603,12 +615,15 @@ pub(in crate::afxdp) fn maybe_wake_tx_fields(
     now_ns: u64,
 ) {
     let bind_mode = XskBindMode::from_u8(live.bind_mode.load(Ordering::Relaxed));
+    let backlog_wake = tx_pipeline.outstanding_tx >= ZEROCOPY_TX_BACKLOG_WAKE_THRESHOLD
+        && now_ns.saturating_sub(timers.last_tx_wake_ns) >= TX_WAKE_MIN_INTERVAL_NS;
     let periodic_stall_wake = tx_pipeline.outstanding_tx > 0
         && now_ns.saturating_sub(timers.last_tx_wake_ns) >= TX_WAKE_MIN_INTERVAL_NS
         && now_ns.saturating_sub(timers.last_tx_completion_ns) >= ZEROCOPY_TX_STALL_WAKE_NS;
     if !bind_mode.is_zerocopy()
         || xsk.tx.needs_wakeup()
         || force
+        || backlog_wake
         || periodic_stall_wake
     {
         // Use a direct sendto() syscall (not any wrapper) so we can
@@ -1156,6 +1171,138 @@ mod tests {
         assert_eq!(
             binding.telemetry.dbg_rx_wakeups, 1,
             "suppression must resume after safety-net wake updates last_rx_wake_ns"
+        );
+    }
+
+    #[test]
+    fn drain_pending_fill_full_ring_skips_pop_and_preserves_queue_and_scratch() {
+        let mut binding = BindingWorker::new_for_mirror_test(7, 1, 11, 0);
+        // Saturate the fill ring completely so `fill_free == 0`.
+        loop {
+            let free = binding.xsk.device.fill_free(64);
+            if free == 0 {
+                break;
+            }
+            let mut fill = binding.xsk.device.fill(free);
+            let inserted = fill.insert((0..free).map(|i| (i as u64) * 4096));
+            fill.commit();
+            assert_eq!(inserted, free);
+        }
+        assert_eq!(binding.xsk.device.fill_free(1), 0);
+
+        let expected_pending = VecDeque::from(vec![0u64, 4096, 8192, 12288]);
+        binding.tx_pipeline.pending_fill_frames = expected_pending.clone();
+        binding.scratch.scratch_fill = vec![0xCAFE_0000];
+
+        assert!(
+            !drain_pending_fill(&mut binding, monotonic_nanos()),
+            "full fill ring must return false without draining"
+        );
+        assert_eq!(
+            binding.tx_pipeline.pending_fill_frames, expected_pending,
+            "full fill ring must preserve pending_fill_frames order and length without popping"
+        );
+        assert_eq!(
+            binding.scratch.scratch_fill,
+            vec![0xCAFE_0000],
+            "full fill ring must return before touching scratch_fill"
+        );
+        assert_eq!(
+            binding.telemetry.dbg_fill_failed, 0,
+            "pre-checked full fill ring must not incur failed reserve churn"
+        );
+    }
+
+    #[test]
+    fn drain_pending_fill_partial_ring_submits_available_without_fill_failed() {
+        let mut binding = BindingWorker::new_for_mirror_test(7, 1, 11, 0);
+        // Leave exactly 2 slots free in the fill ring.
+        let cap = binding.xsk.device.fill_free(u32::MAX);
+        assert!(cap >= 4);
+        {
+            let prefill = cap - 2;
+            let mut fill = binding.xsk.device.fill(prefill);
+            assert_eq!(
+                fill.insert((0..prefill).map(|i| (i as u64) * 4096)),
+                prefill
+            );
+            fill.commit();
+        }
+        assert_eq!(binding.xsk.device.fill_free(8), 2);
+
+        binding.tx_pipeline.pending_fill_frames =
+            VecDeque::from(vec![0u64, 4096, 8192, 12288, 16384]);
+        assert!(drain_pending_fill(&mut binding, monotonic_nanos()));
+        assert_eq!(binding.telemetry.dbg_fill_submitted, 2);
+        assert_eq!(binding.telemetry.dbg_fill_failed, 0);
+        assert_eq!(
+            binding.tx_pipeline.pending_fill_frames,
+            VecDeque::from(vec![8192u64, 12288, 16384]),
+            "only the free-slot prefix must be popped; remainder stays in FIFO order"
+        );
+    }
+
+    #[test]
+    fn zerocopy_maybe_wake_tx_backlog_threshold_and_rate_limit() {
+        let mut binding = BindingWorker::new_for_mirror_test(7, 1, 11, 0);
+        binding
+            .live
+            .bind_mode
+            .store(XskBindMode::ZeroCopy.as_u8(), Ordering::Relaxed);
+        // Silence expected EBADF stderr from test fd = -1.
+        binding.telemetry.dbg_sendto_err = 5;
+
+        let t0 = 20_000_000u64;
+        binding.timers.last_tx_wake_ns = t0;
+        binding.timers.last_tx_completion_ns = t0 + TX_WAKE_MIN_INTERVAL_NS;
+
+        // Just below threshold (255) with active completions & !needs_wakeup():
+        // stays suppressed even past TX_WAKE_MIN_INTERVAL_NS.
+        binding.tx_pipeline.outstanding_tx = ZEROCOPY_TX_BACKLOG_WAKE_THRESHOLD - 1;
+        let t_past_interval = t0 + TX_WAKE_MIN_INTERVAL_NS * 2;
+        maybe_wake_tx(&mut binding, false, t_past_interval);
+        assert_eq!(
+            binding.telemetry.dbg_sendto_calls, 0,
+            "outstanding_tx below ZEROCOPY_TX_BACKLOG_WAKE_THRESHOLD must stay suppressed"
+        );
+
+        // At threshold (256), still within TX_WAKE_MIN_INTERVAL_NS: rate-limited.
+        binding.tx_pipeline.outstanding_tx = ZEROCOPY_TX_BACKLOG_WAKE_THRESHOLD;
+        let t_too_soon = t0 + TX_WAKE_MIN_INTERVAL_NS - 1;
+        maybe_wake_tx(&mut binding, false, t_too_soon);
+        assert_eq!(
+            binding.telemetry.dbg_sendto_calls, 0,
+            "backlog wake must remain rate-limited within TX_WAKE_MIN_INTERVAL_NS"
+        );
+
+        // At threshold (256) and past TX_WAKE_MIN_INTERVAL_NS, even with recent
+        // completions (< ZEROCOPY_TX_STALL_WAKE_NS): fires sendto() once.
+        binding.timers.last_tx_completion_ns = t_past_interval - 1_000;
+        maybe_wake_tx(&mut binding, false, t_past_interval);
+        assert_eq!(
+            binding.telemetry.dbg_sendto_calls, 1,
+            "outstanding_tx >= ZEROCOPY_TX_BACKLOG_WAKE_THRESHOLD past interval must kick"
+        );
+        assert_eq!(binding.timers.last_tx_wake_ns, t_past_interval);
+
+        // Immediately after firing, even a larger backlog stays rate-limited
+        // until TX_WAKE_MIN_INTERVAL_NS elapses again.
+        binding.tx_pipeline.outstanding_tx = ZEROCOPY_TX_BACKLOG_WAKE_THRESHOLD * 4;
+        let t_still_limited = t_past_interval + TX_WAKE_MIN_INTERVAL_NS - 1;
+        binding.timers.last_tx_completion_ns = t_still_limited;
+        maybe_wake_tx(&mut binding, false, t_still_limited);
+        assert_eq!(
+            binding.telemetry.dbg_sendto_calls, 1,
+            "backlog wake must stay rate-limited after firing"
+        );
+
+        // Once TX_WAKE_MIN_INTERVAL_NS elapses again, fires a second kick.
+        let t_next_kick = t_past_interval + TX_WAKE_MIN_INTERVAL_NS;
+        binding.timers.last_tx_completion_ns = t_next_kick;
+        maybe_wake_tx(&mut binding, false, t_next_kick);
+        assert_eq!(
+            binding.telemetry.dbg_sendto_calls, 2,
+            "backlog wake must fire again after TX_WAKE_MIN_INTERVAL_NS"
         );
     }
 }

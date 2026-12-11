@@ -425,3 +425,58 @@ fn shared_recycle_unknown_slot_logs_are_throttled_17178() {
     assert!(rescues_after >= rescues_before + 12);
     assert!(drops_after >= 10 && rescues_after >= 10);
 }
+
+#[test]
+fn shared_recycle_slot_cache_routes_repeated_alternating_and_unknown_slots_in_order() {
+    let mut bindings = vec![
+        BindingWorker::new_for_mirror_test(10, 0, 11, 0),
+        BindingWorker::new_for_mirror_test(20, 0, 22, 0),
+        BindingWorker::new_for_mirror_test(30, 0, 33, 0),
+    ];
+    bindings[1].umem = bindings[0].umem.clone();
+    bindings[2].umem = bindings[0].umem.clone();
+    let lookup = WorkerBindingLookup::from_bindings(&bindings);
+
+    let (left, rest) = bindings.split_at_mut(1);
+    let (mid, right) = rest.split_at_mut(1);
+    let current = &mut mid[0];
+
+    let mut shared_recycles = vec![
+        (10u32, 0x1000u64),
+        (10, 0x2000),
+        (10, 0x3000),
+        (30, 0x4000),
+        (30, 0x5000),
+        (20, 0x6000),
+        (99, 0x7000), // unknown -> rescued to current (index 1) via lazy single-region backstop
+        (10, 0x8000),
+    ];
+    apply_shared_recycles(left, 1, current, right, &lookup, &mut shared_recycles);
+    assert!(shared_recycles.is_empty());
+    assert_eq!(
+        left[0].tx_pipeline.pending_fill_frames,
+        VecDeque::from(vec![0x1000u64, 0x2000, 0x3000, 0x8000])
+    );
+    assert_eq!(
+        current.tx_pipeline.pending_fill_frames,
+        VecDeque::from(vec![0x6000u64, 0x7000])
+    );
+    assert_eq!(
+        right[0].tx_pipeline.pending_fill_frames,
+        VecDeque::from(vec![0x4000u64, 0x5000])
+    );
+    assert_eq!(
+        current
+            .live
+            .tx_shared_recycle_unknown_slot_rescued
+            .load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        current
+            .live
+            .tx_shared_recycle_unknown_slot_drops
+            .load(Ordering::Relaxed),
+        0
+    );
+}

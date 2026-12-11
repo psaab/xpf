@@ -316,6 +316,16 @@ impl PptpControlInbox {
         self.pending_forgets_count.load(Ordering::Acquire) != 0
             || self.pending_call_forgets_count.load(Ordering::Acquire) != 0
     }
+
+    /// Lock-free fast-path gate for `worker_loop`: returns `false` iff the
+    /// inbox holds zero buffered segments, zero pending call installs, zero
+    /// taught channels, zero pending call requests, and zero pending forget
+    /// retries. Avoids out-of-line drain calls and cross-core `last_drain_atomic`
+    /// cache-line bounces on non-PPTP traffic.
+    #[inline]
+    pub(crate) fn has_any_pending_work(&self) -> bool {
+        self.has_any_channel_state() || self.has_pending_forgets()
+    }
 }
 
 /// #19303: result of atomically closing a control channel in `PptpControlInbox`.
@@ -2528,5 +2538,66 @@ mod tests_19304 {
         );
         assert_eq!(inbox.pending_call_requests_len(), 0);
         assert!(!inbox.has_any_channel_state());
+    }
+
+    #[test]
+    fn has_any_pending_work_tracks_every_inbox_queue_and_resets_to_false() {
+        let pns = ip("198.51.100.10");
+        let pac = ip("203.0.113.9");
+        let ctl = crate::session::pptp::ControlChannelId::new(pns, 49_100, pac, 1723);
+        let call = crate::session::pptp::PptpCall::new(pns, 10, pac, 20);
+        let inbox = PptpControlInbox::default();
+
+        assert!(!inbox.has_any_pending_work());
+
+        // 1. Buffered control segment (`pending`)
+        assert!(inbox.push(PendingControlSegment {
+            epoch: 0,
+            src: pns,
+            dst: pac,
+            src_port: 49_100,
+            dst_port: 1723,
+            captured_ns: 10,
+            payload: outgoing_call_request(10),
+        }));
+        assert!(inbox.has_any_pending_work());
+        let _ = inbox.purge_pending();
+        assert!(!inbox.has_any_pending_work());
+
+        // 2. Pending call request (`pending_call_requests`)
+        assert!(inbox.record_call_request(ctl, CallKind::Outgoing, pns, 49_100, 10, 10, 0));
+        assert!(inbox.has_any_pending_work());
+        let _ = inbox.close_control_channel(ctl, 20);
+        assert!(!inbox.has_any_pending_work());
+
+        // 3. Pending call install (`pending_call_installs`)
+        inbox.record_call_install(call, ctl, 30, vec![1]);
+        assert!(inbox.has_any_pending_work());
+        inbox.drop_call_install(call, ctl, 30);
+        assert!(!inbox.has_any_pending_work());
+
+        // 4. Taught channel (`taught_channels`)
+        inbox.note_channel_taught(ctl, 40);
+        assert!(inbox.has_any_pending_work());
+        let _ = inbox.close_control_channel(ctl, 50);
+        assert!(!inbox.has_any_pending_work());
+
+        // 5. Pending channel forget (`pending_forgets`)
+        inbox.record_channel_forget(ctl, 60, vec![1]);
+        assert!(inbox.has_any_pending_work());
+        inbox.ack_channel_forgets(&[(ctl, 60, 1)]);
+        assert!(!inbox.has_any_pending_work());
+
+        // 6. Pending per-call forget (`pending_call_forgets`)
+        let disc = crate::session::pptp::PptpCallDisconnect {
+            allocator: pns,
+            call_id: 10,
+            control: ctl,
+            disconnected_ns: 70,
+        };
+        inbox.record_call_forget(disc, vec![2]);
+        assert!(inbox.has_any_pending_work());
+        inbox.ack_call_forgets(&[(ctl, pns, 10, 70, 2)]);
+        assert!(!inbox.has_any_pending_work());
     }
 }

@@ -91,6 +91,7 @@ pub(in crate::afxdp) fn lookup_heartbeat_slot(map_fd: c_int, slot: u32) -> io::R
     Ok(value)
 }
 
+#[inline]
 pub(in crate::afxdp) fn maybe_touch_heartbeat(binding: &mut BindingWorker, now_ns: u64) {
     // The fill ring is primed before bind, so the driver's initial NAPI
     // posts WQEs immediately. All queues should be ready to receive.
@@ -99,6 +100,12 @@ pub(in crate::afxdp) fn maybe_touch_heartbeat(binding: &mut BindingWorker, now_n
     if age_ns < HEARTBEAT_UPDATE_INTERVAL_NS {
         return;
     }
+    touch_heartbeat_slow(binding, now_ns, age_ns);
+}
+
+#[cold]
+#[inline(never)]
+fn touch_heartbeat_slow(binding: &mut BindingWorker, now_ns: u64, age_ns: u64) {
     match touch_heartbeat(
         binding.bpf_maps.heartbeat_map_fd,
         binding.slot,

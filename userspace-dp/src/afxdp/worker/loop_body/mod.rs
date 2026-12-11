@@ -54,6 +54,9 @@ mod debug_report;
 // return. Idle path only — it does not sit on the per-tick hot path the
 // no-call-boundary note above constrains.
 mod idle_poll;
+use idle_poll::{
+    has_active_tx_or_cos_queue, kick_outstanding_tx_before_idle_poll, should_yield_passive_tx_wait,
+};
 
 #[cfg(test)]
 #[path = "first_policy_purge_rotation_9526_tests.rs"]
@@ -639,7 +642,6 @@ pub(crate) fn worker_loop(
     let mut forwarding_active_rgs_secs: u64 = u64::MAX;
     let mut cached_wg_uncovered_queue = None;
     let mut cached_ipsec_queue = None;
-    let mut passive_tx_spins: u32 = 0;
     const HEARTBEAT_STORE_INTERVAL_NS: u64 = 1_000_000;
     let mut last_heartbeat_store_ns: u64 = wr_last_loop_ns;
     heartbeat.store(last_heartbeat_store_ns, Ordering::Relaxed);
@@ -648,8 +650,8 @@ pub(crate) fn worker_loop(
     while !stop.load(Ordering::Relaxed) {
         let reuse_clock = !force_fresh_clock
             && !prev_iter_real_work
-            && ((idle_iters > 0 && (idle_iters & 7) != 0)
-                || (passive_tx_spins > 0 && (passive_tx_spins & 7) != 0));
+            && idle_iters > 0
+            && (idle_iters & 7) != 0;
         if !reuse_clock {
             loop_now_ns = monotonic_nanos();
         }
@@ -1434,16 +1436,18 @@ pub(crate) fn worker_loop(
                 continue;
             }
         }
-        run_pptp_control_drain(
-            &pptp_control,
-            &mut sessions,
-            &commands,
-            &peer_worker_commands,
-            &worker_commands_by_id,
-            loop_now_ns,
-            forwarding.pptp_enabled(),
-            forwarding.pptp_epoch,
-        );
+        if pptp_control.has_any_pending_work() {
+            run_pptp_control_drain(
+                &pptp_control,
+                &mut sessions,
+                &commands,
+                &peer_worker_commands,
+                &worker_commands_by_id,
+                loop_now_ns,
+                forwarding.pptp_enabled(),
+                forwarding.pptp_epoch,
+            );
+        }
         if ct_slice_needed(
             ct_refresh_cursor, established_shared_cursor, &pending_stage_counts,
             ct_cycle_start_ns, last_ct_slice_ns, loop_now_ns,
@@ -1501,6 +1505,7 @@ pub(crate) fn worker_loop(
             || !session_import_repairs.is_empty()
             || pending_timer_fired
             || refresh_owner_rgs_sweep.is_running();
+        let control_work_pending = did_work;
         let mut did_real_work = false;
         let mut dbg_poll = DebugPollCounters::default();
         // #1620: read the cold-path sample mask from forwarding state once
@@ -1681,6 +1686,7 @@ pub(crate) fn worker_loop(
                 continue;
             }
         }
+        let mut export_did_work_tick = false;
         if worker_export.is_some() || !export_window_sequences.is_empty() || sessions.has_pending_deltas() {
             let (skip_export_tick, export_did_work) = run_export_slice(
                 &mut sessions,
@@ -1704,6 +1710,7 @@ pub(crate) fn worker_loop(
             );
             if export_did_work {
                 did_work = true;
+                export_did_work_tick = true;
             }
             if skip_export_tick {
                 force_fresh_clock = true;
@@ -1872,27 +1879,25 @@ pub(crate) fn worker_loop(
                 }
             }
         }
-        if did_work {
+        let has_active_tx_or_cos = did_work
+            && !did_real_work
+            && !control_work_pending
+            && !export_did_work_tick
+            && has_active_tx_or_cos_queue(&bindings);
+        let passive_tx_only = should_yield_passive_tx_wait(
+            did_work,
+            did_real_work,
+            control_work_pending,
+            has_active_tx_or_cos,
+            export_did_work_tick,
+        );
+        if did_work && !passive_tx_only {
             idle_iters = 0;
-            if did_real_work {
-                passive_tx_spins = 0;
-            } else {
-                passive_tx_spins = passive_tx_spins.saturating_add(1);
-                std::hint::spin_loop();
-                if passive_tx_spins >= 32
-                    && (passive_tx_spins & 31) == 0
-                    && bindings.iter().any(|b| b.tx_pipeline.outstanding_tx > 0)
-                {
-                    std::thread::yield_now();
-                    force_fresh_clock = true;
-                }
-            }
             // #869: classify this iteration for next-loop-top accounting.
             wr_state = WorkerRuntimeState::Active;
             wr_counters.work_loops = wr_counters.work_loops.wrapping_add(1);
             continue;
         }
-        passive_tx_spins = 0;
         idle_iters = idle_iters.saturating_add(1);
         wr_counters.idle_loops = wr_counters.idle_loops.wrapping_add(1);
         match poll_mode {
@@ -1914,6 +1919,7 @@ pub(crate) fn worker_loop(
                     wr_state = WorkerRuntimeState::IdleSpin;
                     std::hint::spin_loop();
                 } else if !interrupt_poll_fds.is_empty() {
+                    kick_outstanding_tx_before_idle_poll(&mut bindings, loop_now_ns);
                     wr_state = WorkerRuntimeState::IdleBlock;
                     force_fresh_clock = true;
                     for pfd in &mut interrupt_poll_fds {
