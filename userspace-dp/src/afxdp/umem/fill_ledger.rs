@@ -44,6 +44,10 @@ impl CosFillSlotEntry {
 /// atomics, zero locks, and zero per-packet heap allocations.
 pub(in crate::afxdp) struct CosFillFrameLedger {
     len: Cell<u8>,
+    /// 1-entry MRU index hint into `inline` so consecutive `ensure_slot_state`
+    /// -> `inc_pinned` -> `dec_pinned` for the same ingress slot hit in O(1)
+    /// without a second linear scan.
+    last_idx: Cell<u8>,
     inline: [CosFillSlotEntry; COS_FILL_LEDGER_INLINE_SLOTS],
     overflow: RefCell<Vec<CosFillSlotEntry>>,
 }
@@ -52,6 +56,7 @@ impl CosFillFrameLedger {
     pub(in crate::afxdp) fn new() -> Self {
         Self {
             len: Cell::new(0),
+            last_idx: Cell::new(0),
             inline: std::array::from_fn(|_| CosFillSlotEntry::empty()),
             overflow: RefCell::new(Vec::new()),
         }
@@ -89,26 +94,84 @@ impl CosFillFrameLedger {
         slot: u32,
         fallback_rx_fill_frames: u32,
     ) -> (u32, u32) {
+        let (cap, pinned, _) =
+            self.ensure_slot_state_with_handle(slot, fallback_rx_fill_frames);
+        (cap, pinned)
+    }
+
+    /// Fused lookup returning `(rx_fill_frames, pinned_frames, inline_handle)`
+    /// and priming `last_idx` so the immediately following `inc_pinned(slot)`
+    /// (or `inc_pinned_with_handle`) avoids a duplicate linear scan.
+    #[inline]
+    pub(in crate::afxdp) fn ensure_slot_state_with_handle(
+        &self,
+        slot: u32,
+        fallback_rx_fill_frames: u32,
+    ) -> (u32, u32, Option<u8>) {
         let n = usize::from(self.len.get());
-        for entry in &self.inline[..n] {
+        let hint = usize::from(self.last_idx.get());
+        if hint < n {
+            let entry = &self.inline[hint];
             if entry.slot.get() == slot {
                 let mut cap = entry.rx_fill_frames.get();
                 if cap == 0 {
                     cap = fallback_rx_fill_frames.max(1);
                     entry.rx_fill_frames.set(cap);
                 }
-                return (cap, entry.pinned_frames.get());
+                return (cap, entry.pinned_frames.get(), Some(hint as u8));
+            }
+        }
+        for (idx, entry) in self.inline[..n].iter().enumerate() {
+            if entry.slot.get() == slot {
+                self.last_idx.set(idx as u8);
+                let mut cap = entry.rx_fill_frames.get();
+                if cap == 0 {
+                    cap = fallback_rx_fill_frames.max(1);
+                    entry.rx_fill_frames.set(cap);
+                }
+                return (cap, entry.pinned_frames.get(), Some(idx as u8));
             }
         }
         self.ensure_slot_state_cold(slot, fallback_rx_fill_frames.max(1))
+    }
+
+    /// Record one `FillOnSlot(slot)` frame entering a CoS queue using an
+    /// optional inline handle returned by `ensure_slot_state_with_handle`.
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::afxdp) fn inc_pinned_with_handle(&self, slot: u32, handle: Option<u8>) {
+        if let Some(idx) = handle {
+            let idx_usize = usize::from(idx);
+            if idx_usize < usize::from(self.len.get()) {
+                let entry = &self.inline[idx_usize];
+                if entry.slot.get() == slot {
+                    entry
+                        .pinned_frames
+                        .set(entry.pinned_frames.get().saturating_add(1));
+                    return;
+                }
+            }
+        }
+        self.inc_pinned(slot);
     }
 
     /// Record one `FillOnSlot(slot)` frame entering a CoS queue.
     #[inline]
     pub(in crate::afxdp) fn inc_pinned(&self, slot: u32) {
         let n = usize::from(self.len.get());
-        for entry in &self.inline[..n] {
+        let hint = usize::from(self.last_idx.get());
+        if hint < n {
+            let entry = &self.inline[hint];
             if entry.slot.get() == slot {
+                entry
+                    .pinned_frames
+                    .set(entry.pinned_frames.get().saturating_add(1));
+                return;
+            }
+        }
+        for (idx, entry) in self.inline[..n].iter().enumerate() {
+            if entry.slot.get() == slot {
+                self.last_idx.set(idx as u8);
                 entry
                     .pinned_frames
                     .set(entry.pinned_frames.get().saturating_add(1));
@@ -123,8 +186,22 @@ impl CosFillFrameLedger {
     #[inline]
     pub(in crate::afxdp) fn dec_pinned(&self, slot: u32) {
         let n = usize::from(self.len.get());
-        for entry in &self.inline[..n] {
+        let hint = usize::from(self.last_idx.get());
+        if hint < n {
+            let entry = &self.inline[hint];
             if entry.slot.get() == slot {
+                let prev = entry.pinned_frames.get();
+                debug_assert!(
+                    prev > 0,
+                    "CosFillFrameLedger::dec_pinned underflow for slot {slot}"
+                );
+                entry.pinned_frames.set(prev.saturating_sub(1));
+                return;
+            }
+        }
+        for (idx, entry) in self.inline[..n].iter().enumerate() {
+            if entry.slot.get() == slot {
+                self.last_idx.set(idx as u8);
                 let prev = entry.pinned_frames.get();
                 debug_assert!(
                     prev > 0,
@@ -183,7 +260,11 @@ impl CosFillFrameLedger {
 
     #[cold]
     #[inline(never)]
-    fn ensure_slot_state_cold(&self, slot: u32, fallback_cap: u32) -> (u32, u32) {
+    fn ensure_slot_state_cold(
+        &self,
+        slot: u32,
+        fallback_cap: u32,
+    ) -> (u32, u32, Option<u8>) {
         let n = usize::from(self.len.get());
         if n < COS_FILL_LEDGER_INLINE_SLOTS {
             let entry = &self.inline[n];
@@ -191,7 +272,8 @@ impl CosFillFrameLedger {
             entry.rx_fill_frames.set(fallback_cap);
             entry.pinned_frames.set(0);
             self.len.set((n + 1) as u8);
-            return (fallback_cap, 0);
+            self.last_idx.set(n as u8);
+            return (fallback_cap, 0, Some(n as u8));
         }
         let mut overflow = self.overflow.borrow_mut();
         if let Some(entry) = overflow.iter().find(|entry| entry.slot.get() == slot) {
@@ -200,10 +282,10 @@ impl CosFillFrameLedger {
                 cap = fallback_cap;
                 entry.rx_fill_frames.set(cap);
             }
-            return (cap, entry.pinned_frames.get());
+            return (cap, entry.pinned_frames.get(), None);
         }
         overflow.push(CosFillSlotEntry::with_raw_values(slot, fallback_cap, 0));
-        (fallback_cap, 0)
+        (fallback_cap, 0, None)
     }
 
     #[cold]
@@ -259,5 +341,42 @@ impl CosFillFrameLedger {
             .find(|entry| entry.slot.get() == slot)
             .map(|entry| entry.pinned_frames.get())
             .unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_ledger_mru_handle_and_overflow_keep_inc_dec_balance_19311() {
+        let ledger = CosFillFrameLedger::new();
+        for slot in 0..20u32 {
+            ledger.register_slot(slot, 1024 + slot);
+        }
+        // Inline slots (0..16): ensure_slot_state_with_handle returns Some(idx).
+        for slot in [0u32, 7, 15, 7, 0] {
+            let (cap, pinned, handle) = ledger.ensure_slot_state_with_handle(slot, 512);
+            assert_eq!(cap, 1024 + slot);
+            assert!(handle.is_some());
+            ledger.inc_pinned_with_handle(slot, handle);
+            assert_eq!(ledger.pinned_frames(slot), pinned + 1);
+            ledger.inc_pinned(slot);
+            assert_eq!(ledger.pinned_frames(slot), pinned + 2);
+            ledger.dec_pinned(slot);
+            ledger.dec_pinned(slot);
+            assert_eq!(ledger.pinned_frames(slot), pinned);
+        }
+        // Overflow slots (16..20): handle is None, fallback preserves exact counts.
+        for slot in 16..20u32 {
+            let (cap, pinned, handle) = ledger.ensure_slot_state_with_handle(slot, 512);
+            assert_eq!(cap, 1024 + slot);
+            assert_eq!(pinned, 0);
+            assert!(handle.is_none());
+            ledger.inc_pinned_with_handle(slot, handle);
+            assert_eq!(ledger.pinned_frames(slot), 1);
+            ledger.dec_pinned(slot);
+            assert_eq!(ledger.pinned_frames(slot), 0);
+        }
     }
 }

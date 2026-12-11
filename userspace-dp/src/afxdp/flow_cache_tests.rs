@@ -4701,3 +4701,160 @@ fn flow_cache_deduped_ha_validator_never_caches_live_ha_activeness() {
         Some(crate::afxdp::forwarding::CachedDecisionInvalid::ForwardCandidateEgressDeparted)
     );
 }
+
+#[test]
+fn active_flow_debug_entries_selects_top_n_by_observed_bytes() {
+    let mut cache = FlowCache::new();
+    let rg_epochs = default_rg_epochs();
+    let stamp = FlowCacheStamp::capture(1, 1, 0, &BTreeMap::new(), &rg_epochs);
+    // Insert 20 small mice and 4 large elephants across distinct flow keys.
+    for i in 0u16..24 {
+        let mut key = make_key();
+        key.src_port = 10_000 + i;
+        key.dst_port = 443;
+        let mut entry = make_entry(key, stamp, 0);
+        entry.last_used_epoch = cache.current_epoch;
+        entry.descriptor.tx_selection.queue_id = Some(2);
+        entry.descriptor.egress_ifindex = 6;
+        entry.observed_bytes = match i {
+            19 => 50_000_000,
+            21 => 90_000_000,
+            22 => 30_000_000,
+            23 => 70_000_000,
+            n => 1_000 + u64::from(n) * 100,
+        };
+        cache.insert(entry);
+    }
+
+    let (active, rows, cos_counts, truncated) = cache.active_flow_debug_entries(5);
+    assert_eq!(active, 24, "total active count must include all entries");
+    assert!(truncated, "exceeding limit must preserve truncated = true");
+    assert_eq!(rows.len(), 5);
+    // Top 4 elephants MUST appear first in descending observed_bytes order.
+    let bytes: Vec<u64> = rows.iter().map(|r| r.observed_bytes).collect();
+    assert_eq!(
+        &bytes[..4],
+        &[90_000_000, 70_000_000, 50_000_000, 30_000_000],
+        "elephants must never be hidden behind mice when active > limit"
+    );
+    assert!(bytes[4] <= 30_000_000 && bytes[4] >= 1_000);
+    // CoS active-flow count still reflects all 24 active entries.
+    assert_eq!(cos_counts.len(), 1);
+    assert_eq!(cos_counts[0].active_flow_count, 24);
+
+    // limit == 0 still sets truncated = true and returns 0 rows.
+    let (active0, rows0, _, truncated0) = cache.active_flow_debug_entries(0);
+    assert_eq!(active0, 24);
+    assert!(rows0.is_empty());
+    assert!(truncated0);
+}
+
+#[test]
+fn flow_cache_set_index_wymix_matches_cached_state_and_reshuffles_across_seeds() {
+    use crate::session::TunnelDiscriminator;
+    use std::net::Ipv6Addr;
+
+    let cache = FlowCache::new();
+    let mut k_v4 = make_key();
+    k_v4.src_port = 40_001;
+    k_v4.dst_port = 5201;
+    let mut k_v4_gre = k_v4.clone();
+    k_v4_gre.discriminator = TunnelDiscriminator::Keyed(0x1234_5678);
+    let mut k_v6 = k_v4.clone();
+    k_v6.addr_family = libc::AF_INET6 as u8;
+    k_v6.src_ip = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+    k_v6.dst_ip = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2));
+
+    for key in [&k_v4, &k_v4_gre, &k_v6] {
+        assert_eq!(
+            cache.set_index_for_cache(key, 7),
+            FlowCache::set_index(key, 7),
+            "cached hash_state must match static set_index"
+        );
+        assert_eq!(
+            FlowCache::set_index_seeded(42, key, 7),
+            FlowCache::set_index_seeded(42, key, 7),
+            "intra-seed determinism must hold"
+        );
+    }
+
+    // Cross-seed reshuffling across 32 keys.
+    let changed = (0u16..32)
+        .filter(|&i| {
+            let mut k = make_key();
+            k.src_port = 20_000 + i;
+            k.dst_port = 5201;
+            FlowCache::set_index_seeded(1, &k, 7) != FlowCache::set_index_seeded(2, &k, 7)
+        })
+        .count();
+    assert!(
+        changed >= 28,
+        "distinct seeds must reshuffle set placement (only {changed}/32 moved)"
+    );
+}
+
+#[test]
+fn neighbor_learn_memo_invalidates_on_unpublished_snapshot_mac_refresh_and_shard_epoch() {
+    use crate::afxdp::sharded_neighbor::{
+        RX_LEARNED_NEIGHBOR_REFRESH_INTERVAL_NS, ShardedNeighborMap,
+    };
+
+    let rg_epochs = default_rg_epochs();
+    let stamp = FlowCacheStamp::capture(1, 1, 0, &BTreeMap::new(), &rg_epochs);
+    let entry = make_entry(make_key(), stamp, 0);
+    let neighbors = ShardedNeighborMap::new();
+    let mac_a = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01];
+    let mac_b = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02];
+
+    // 1. publish_epoch == 0 MUST NEVER memoize or hit.
+    let mut forwarding = ForwardingState::default();
+    forwarding.publish_epoch = 0;
+    entry.record_neighbor_learn_off_link(&forwarding, 100);
+    assert!(
+        !entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 100, mac_a, 1_000),
+        "publish_epoch == 0 must never hit off-link memo"
+    );
+
+    // 2. Negative (off-link) memo hits on same (publish_epoch, vlan) and invalidates on change.
+    forwarding.publish_epoch = 7;
+    entry.record_neighbor_learn_off_link(&forwarding, 100);
+    assert!(entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 100, mac_a, 1_000));
+    assert!(entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 100, mac_b, 999_000_000_000));
+    assert!(!entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 200, mac_a, 1_000));
+    forwarding.publish_epoch = 8;
+    assert!(!entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 100, mac_a, 1_000));
+
+    // 3. Positive (on-link) memo invalidates on MAC change (#18533), refresh interval,
+    //    shard_mac_epoch change, and publish_epoch advance.
+    neighbors.insert((7, entry.key.src_ip), NeighborEntry { mac: mac_a });
+    let shard_idx = ShardedNeighborMap::shard_index(&(7, entry.key.src_ip));
+    let initial_shard_epoch = neighbors.shard_mac_epoch(shard_idx);
+    let dedup = LearnedNeighborDedup {
+        key: Some(LearnedNeighborKey {
+            ingress_ifindex: 7,
+            ingress_vlan_id: 100,
+            src_ip: entry.key.src_ip,
+            src_mac: mac_a,
+        }),
+        logical_alias_ifindex: 0,
+        last_refresh_ns: 10_000,
+        epochs: [initial_shard_epoch, 0],
+        shard_indices: [shard_idx as u16, 0],
+        forwarding_epoch: 8,
+    };
+    entry.record_neighbor_learn_fresh(&forwarding, &dedup, 100, mac_a);
+    assert!(entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 100, mac_a, 10_001));
+    // MAC change (#18533) -> miss.
+    assert!(!entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 100, mac_b, 10_001));
+    // Refresh interval elapsed -> miss.
+    assert!(!entry.neighbor_learn_memo_hit(
+        &forwarding,
+        &neighbors,
+        100,
+        mac_a,
+        10_000 + RX_LEARNED_NEIGHBOR_REFRESH_INTERVAL_NS,
+    ));
+    // Advancing shard_mac_epoch (neighbor MAC updated/pruned) -> miss.
+    assert!(neighbors.insert_if_changed((7, entry.key.src_ip), NeighborEntry { mac: mac_b }));
+    assert!(!entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 100, mac_a, 10_001));
+}

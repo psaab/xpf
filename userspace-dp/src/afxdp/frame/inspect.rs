@@ -1710,7 +1710,13 @@ pub(in crate::afxdp) use super::addr_class::{
 /// `None` — which is the input the #4743 gate needs to fire and drop the
 /// packet. IPv4 is untouched: 0/43/44/51/60/... are ordinary IPv4 protocol
 /// numbers there, with no extension-header meaning.
+#[inline]
 pub(in crate::afxdp) fn metadata_tuple_complete(meta: UserspaceDpMeta, flow: &SessionFlow) -> bool {
+    metadata_tuple_complete_ref(&meta, flow)
+}
+
+#[inline]
+fn metadata_tuple_complete_ref(meta: &UserspaceDpMeta, flow: &SessionFlow) -> bool {
     if flow.src_ip.is_unspecified() || flow.dst_ip.is_unspecified() {
         return false;
     }
@@ -2284,14 +2290,17 @@ pub(in crate::afxdp) fn frame_is_non_first_fragment(frame: &[u8], meta: Userspac
 }
 
 /// Single-pass L3 geometry derived once during `parse_session_flow_and_l3_info_from_bytes`
-/// and threaded into `tcp_payload_len_with_l3_info` and `apply_rewrite_descriptor_with_l3_info`
-/// so established hits never re-parse L3 offset, `declared_l3_end`, or non-first-fragment status.
+/// and threaded into overlap-check, `tcp_payload_len_with_l3_info`, MTU short-circuit,
+/// and `apply_rewrite_descriptor_with_l3_info` so established hits never re-parse
+/// L3 offset, `declared_l3_end`, IP declared length, or fragment status.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::afxdp) struct ParsedPacketL3Info {
     pub(in crate::afxdp) l3_offset: u16,
     pub(in crate::afxdp) declared_l3_end: u16,
+    pub(in crate::afxdp) ip_declared_len: u16,
     pub(in crate::afxdp) stamp_trusted: bool,
     pub(in crate::afxdp) is_non_first_frag: bool,
+    pub(in crate::afxdp) is_any_frag: bool,
     pub(in crate::afxdp) valid: bool,
 }
 
@@ -2299,46 +2308,112 @@ pub(in crate::afxdp) fn parse_session_flow_from_bytes(
     frame: &[u8],
     meta: UserspaceDpMeta,
 ) -> Option<SessionFlow> {
-    parse_session_flow_and_l3_info_from_bytes(frame, meta).0
+    parse_session_flow_and_l3_info_from_bytes(frame, &meta).0
 }
 
 pub(in crate::afxdp) fn parse_session_flow_and_l3_info_from_bytes(
     frame: &[u8],
-    meta: UserspaceDpMeta,
+    meta: &UserspaceDpMeta,
 ) -> (Option<SessionFlow>, ParsedPacketL3Info) {
     // Single-pass L3 verification: derive (l3, stamp_trusted, is_non_first_frag,
-    // declared_l3_end) ONCE instead of repeating `nibble_checked_l3` /
-    // `declared_l3_end` across fragment gate, AH gate, meta port bound,
-    // `tcp_payload_len`, and `apply_rewrite_descriptor`.
+    // is_any_frag, declared_l3_end, ip_declared_len) ONCE instead of repeating
+    // `nibble_checked_l3` / `declared_l3_end` / `overlap_parse` / MTU length
+    // checks across downstream hot-path stages.
     let checked = nibble_checked_l3(frame, meta.l3_offset, meta.addr_family);
     let mut l3_info = ParsedPacketL3Info::default();
     if let Some(checked) = checked {
         let l3 = checked.l3;
-        let non_first = frame
-            .get(l3..)
-            .is_some_and(|slice| is_non_first_fragment(slice, meta.addr_family));
-        if non_first {
-            l3_info.is_non_first_frag = true;
-            return (None, l3_info);
-        }
-        if ipv6_ah_sighted(frame, meta.addr_family, l3) {
-            IPV6_AH_FLOWLESS_TOTAL.fetch_add(1, Ordering::Relaxed);
-            return (None, l3_info);
-        }
-        if let Some(end) = declared_l3_end(frame, l3, meta.addr_family)
-            && let (Ok(l3_u16), Ok(end_u16)) = (u16::try_from(l3), u16::try_from(end))
-        {
-            l3_info = ParsedPacketL3Info {
-                l3_offset: l3_u16,
-                declared_l3_end: end_u16,
-                stamp_trusted: checked.stamp_trusted,
-                is_non_first_frag: false,
-                valid: true,
-            };
+        match meta.addr_family as i32 {
+            libc::AF_INET => {
+                if let Some(hdr) = frame.get(l3..)
+                    && hdr.len() >= 20
+                {
+                    let flags_frag = u16::from_be_bytes([hdr[6], hdr[7]]);
+                    if (flags_frag & 0x1fff) != 0 {
+                        l3_info.is_non_first_frag = true;
+                        l3_info.is_any_frag = true;
+                        return (None, l3_info);
+                    }
+                    let ver_ihl = hdr[0];
+                    let ihl = usize::from(ver_ihl & 0x0f) * 4;
+                    if (ver_ihl >> 4) == 4 && ihl >= 20 && hdr.len() >= ihl {
+                        let total_len = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+                        let end = l3.saturating_add(total_len).clamp(l3 + ihl, frame.len());
+                        let ip_decl = total_len.min(hdr.len());
+                        if let (Ok(l3_u16), Ok(end_u16), Ok(decl_u16)) = (
+                            u16::try_from(l3),
+                            u16::try_from(end),
+                            u16::try_from(ip_decl),
+                        ) {
+                            l3_info = ParsedPacketL3Info {
+                                l3_offset: l3_u16,
+                                declared_l3_end: end_u16,
+                                ip_declared_len: decl_u16,
+                                stamp_trusted: checked.stamp_trusted,
+                                is_non_first_frag: false,
+                                is_any_frag: (flags_frag & 0x3fff) != 0,
+                                valid: true,
+                            };
+                        }
+                    }
+                }
+            }
+            libc::AF_INET6 => {
+                if let Some(hdr) = frame.get(l3..)
+                    && hdr.len() >= 40
+                    && (hdr[0] >> 4) == 6
+                {
+                    let first_nh = hdr[6];
+                    let (non_first, is_any_frag, ah_present) =
+                        if !matches!(first_nh, 0 | 43 | 44 | 51 | 60 | 135 | 139 | 140 | 253 | 254)
+                        {
+                            (false, false, false)
+                        } else {
+                            let walk = walk_ipv6_ext_chain(frame, l3);
+                            (
+                                walk.non_first_fragment_offset_seen,
+                                walk.fragment_truncated || walk.first_non_atomic_fragment.is_some(),
+                                walk.ah_present,
+                            )
+                        };
+                    if non_first {
+                        l3_info.is_non_first_frag = true;
+                        l3_info.is_any_frag = true;
+                        return (None, l3_info);
+                    }
+                    if ah_present {
+                        IPV6_AH_FLOWLESS_TOTAL.fetch_add(1, Ordering::Relaxed);
+                        return (None, l3_info);
+                    }
+                    let payload_len = u16::from_be_bytes([hdr[4], hdr[5]]) as usize;
+                    let end = l3
+                        .saturating_add(40)
+                        .saturating_add(payload_len)
+                        .clamp(l3 + 40, frame.len());
+                    let ip_decl = (40usize + payload_len).min(hdr.len());
+                    if let (Ok(l3_u16), Ok(end_u16), Ok(decl_u16)) = (
+                        u16::try_from(l3),
+                        u16::try_from(end),
+                        u16::try_from(ip_decl),
+                    ) {
+                        l3_info = ParsedPacketL3Info {
+                            l3_offset: l3_u16,
+                            declared_l3_end: end_u16,
+                            ip_declared_len: decl_u16,
+                            stamp_trusted: checked.stamp_trusted,
+                            is_non_first_frag: false,
+                            is_any_frag,
+                            valid: true,
+                        };
+                    }
+                }
+            }
+            _ => {}
         }
     } else {
-        if frame_is_non_first_fragment(frame, meta) {
+        if frame_is_non_first_fragment(frame, *meta) {
             l3_info.is_non_first_frag = true;
+            l3_info.is_any_frag = true;
             return (None, l3_info);
         }
         if ipv6_ah_sighted(
@@ -2350,9 +2425,9 @@ pub(in crate::afxdp) fn parse_session_flow_and_l3_info_from_bytes(
             return (None, l3_info);
         }
     }
-    let meta_flow = parse_session_flow_from_meta(meta);
+    let meta_flow = parse_session_flow_from_meta_ref(meta);
     let meta_flow = match meta.protocol {
-        PROTO_ICMP | PROTO_ICMPV6 if !meta_icmp_identifier_bearing(frame, meta) => None,
+        PROTO_ICMP | PROTO_ICMPV6 if !meta_icmp_identifier_bearing(frame, *meta) => None,
         _ => meta_flow,
     };
     let ports_in_declared_end = if l3_info.valid {
@@ -2360,17 +2435,46 @@ pub(in crate::afxdp) fn parse_session_flow_and_l3_info_from_bytes(
             .checked_add(4)
             .is_some_and(|end| end <= l3_info.declared_l3_end as usize)
     } else {
-        meta_l4_ports_in_declared_end(frame, meta)
+        meta_l4_ports_in_declared_end(frame, *meta)
     };
     // Fast path: for TCP/UDP with complete metadata tuple, use meta directly
-    // without parsing the frame.
+    // without parsing the frame or cloning `meta_flow`.
     if matches!(meta.protocol, PROTO_TCP | PROTO_UDP)
-        && let Some(meta_flow) = meta_flow.as_ref()
-        && metadata_tuple_complete(meta, meta_flow)
-        && ports_in_declared_end
+        && let Some(meta_flow) = meta_flow
     {
-        return (Some(meta_flow.clone()), l3_info);
+        if metadata_tuple_complete_ref(meta, &meta_flow) && ports_in_declared_end {
+            return (Some(meta_flow), l3_info);
+        }
+        return parse_session_flow_and_l3_info_slow(
+            frame,
+            meta,
+            checked,
+            Some(meta_flow),
+            ports_in_declared_end,
+            l3_info,
+        );
     }
+    parse_session_flow_and_l3_info_slow(
+        frame,
+        meta,
+        checked,
+        meta_flow,
+        ports_in_declared_end,
+        l3_info,
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn parse_session_flow_and_l3_info_slow(
+    frame: &[u8],
+    meta: &UserspaceDpMeta,
+    checked: Option<CheckedL3>,
+    meta_flow: Option<SessionFlow>,
+    ports_in_declared_end: bool,
+    l3_info: ParsedPacketL3Info,
+) -> (Option<SessionFlow>, ParsedPacketL3Info) {
+    let meta = *meta;
 
     let frame_flow = if matches!(meta.addr_family as i32, libc::AF_INET) {
         parse_ipv4_session_flow_from_frame(frame, meta)
@@ -2656,7 +2760,13 @@ pub(in crate::afxdp) fn parse_session_flow_from_frame(
     }
 }
 
+#[inline]
 pub(in crate::afxdp) fn parse_session_flow_from_meta(meta: UserspaceDpMeta) -> Option<SessionFlow> {
+    parse_session_flow_from_meta_ref(&meta)
+}
+
+#[inline]
+fn parse_session_flow_from_meta_ref(meta: &UserspaceDpMeta) -> Option<SessionFlow> {
     let (src_ip, dst_ip) = match meta.addr_family as i32 {
         libc::AF_INET => {
             let src = meta.flow_src_addr.get(..4)?;

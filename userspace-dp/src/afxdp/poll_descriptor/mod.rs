@@ -128,7 +128,7 @@ use transit_policy::{
     admission_zone_override, nat64_dest_only_v4, noroute_policy_protocol,
     post_translation_policy_dst, transit_policy_adjudication,
 };
-use rx_telemetry::record_rx_descriptor_telemetry;
+use rx_telemetry::{prefetch_rx_descriptor, record_rx_descriptor_telemetry};
 use session_admission::{
     AdmissionInput, TransitClassDrop, new_flow_session_limit_drop, session_miss_is_tunnel,
     should_validate_tcp_closing_seq, strict_syn_check_drops_new_flow_tunnel_with_payload,
@@ -1199,10 +1199,23 @@ pub(super) fn poll_binding_process_descriptor_in_view(
     // before the pass returns, so no ordinary pass ever runs with it set.
     binding.flow.flow_cache.held_compare_only = pass.held_pass;
     // Phase 5: batch-local stack memos (O(1) HA activeness/lease lookup,
-    // 1-entry ingress metadata memo, and non-TLS policy hit coalescer).
+    // 1-entry ingress metadata memo, non-TLS policy hit and zone coalescers).
     let batch_ha = BatchHaTable::from_map(worker_ctx.ha_state);
     let mut ingress_memo = BatchIngressMemo::default();
     let mut policy_hit_coalescer = crate::policy::PolicyHitCoalescer::default();
+    let mut zone_traffic_coalescer =
+        crate::afxdp::zone_counters::BatchZoneTrafficCoalescer::default();
+    // Batch-read peeked RX descriptors directly from `XskRingCons::ring` into
+    // a stack array (avoiding per-packet C FFI) and issue N+3 software
+    // prefetches for metadata + frame headers ahead of parsing.
+    const RX_DESC_PREFETCH_LEAD: usize = 3;
+    let mut rx_batch = [XdpDesc::default(); crate::afxdp::RX_BATCH_SIZE as usize];
+    let mut rx_batch_len = received.copy_remaining_into(&mut rx_batch);
+    let mut rx_batch_idx = 0usize;
+    let prime_end = rx_batch_len.min(RX_DESC_PREFETCH_LEAD);
+    for prefetched in &rx_batch[..prime_end] {
+        prefetch_rx_descriptor(*prefetched, area);
+    }
     loop {
         let mut deferred_syn_cookie_challenge: Option<crate::screen::SynCookieChallenge> = None;
         // #15243 (A60-01): a held packet that carries an owned inner frame
@@ -1220,21 +1233,37 @@ pub(super) fn poll_binding_process_descriptor_in_view(
             .then(|| binding.pending_pmech_replay.pop_front())
             .flatten()
         {
-                if held.is_injected {
-                    binding
-                        .scratch
-                        .pmech_injected_replay_addrs
-                        .push(held.desc.addr);
+            if held.is_injected {
+                binding
+                    .scratch
+                    .pmech_injected_replay_addrs
+                    .push(held.desc.addr);
+            }
+            replay_owned_frame = held.owned_frame;
+            (held.desc, Some(held.meta), held.is_injected, true)
+        } else if let Some((desc, meta)) = injected_desc.take() {
+            (desc, Some(meta), true, false)
+        } else if rx_batch_idx < rx_batch_len
+            || (rx_batch_len > 0 && {
+                received.consume(rx_batch_idx as u32);
+                rx_batch_len = received.copy_remaining_into(&mut rx_batch);
+                rx_batch_idx = 0;
+                let prime_end = rx_batch_len.min(RX_DESC_PREFETCH_LEAD);
+                for prefetched in &rx_batch[..prime_end] {
+                    prefetch_rx_descriptor(*prefetched, area);
                 }
-                replay_owned_frame = held.owned_frame;
-                (held.desc, Some(held.meta), held.is_injected, true)
-            } else if let Some((desc, meta)) = injected_desc.take() {
-                (desc, Some(meta), true, false)
-            } else if let Some(desc) = received.read() {
-                (desc, None, false, false)
-            } else {
-                break;
-            };
+                rx_batch_idx < rx_batch_len
+            })
+        {
+            let desc = rx_batch[rx_batch_idx];
+            if rx_batch_idx + RX_DESC_PREFETCH_LEAD < rx_batch_len {
+                prefetch_rx_descriptor(rx_batch[rx_batch_idx + RX_DESC_PREFETCH_LEAD], area);
+            }
+            rx_batch_idx += 1;
+            (desc, None, false, false)
+        } else {
+            break;
+        };
         let mut parsed_meta = injected_meta;
         // #19059 (NEWER in-batch reseed guard): if this ordinary batch has
         // already parked at least one native descriptor for a held pass, stop
@@ -1256,7 +1285,11 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         && disp == PacketDisposition::FibGenerationMismatch
                         && meta.fib_generation > validation.fib_generation)
                 {
-                    received.unread_last();
+                    // #19059: put back the most recently popped descriptor so
+                    // `received.consume(rx_batch_idx)` releases only the
+                    // consumed prefix and `Drop` cancels this descriptor and
+                    // all following peeked descriptors back onto the RX ring.
+                    rx_batch_idx -= 1;
                     break;
                 }
                 parsed_meta = Some(meta);
@@ -1630,13 +1663,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 }
                 // #946 Phase 1 stage 9: classify fabric ingress after tunnel
                 // decapsulation, but before stage 7+8 can learn a source
-                // neighbor. Invalid claims are terminal; an absent stamp on
-                // an RI node is also gated before that pre-policy side effect.
-                let known_is_fabric_overlay = if owned_packet_frame.is_none() {
-                    native_ingress_memo.map(|m| m.is_fabric_overlay)
-                } else {
-                    None
-                };
+                // neighbor. Short-circuit completely for native non-fabric
+                // ingress when `native_ingress_memo` already proved neither
+                // fabric link nor fabric overlay.
                 let FabricIngressOutcome {
                     ingress_zone_override,
                     ingress_nat_scope_ifindex,
@@ -1644,13 +1673,33 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     invalid_zone_stamp,
                     ambiguous_zone,
                     ambiguous_scope_ifindex,
-                } = stage_classify_fabric_ingress_with_overlay(
-                    packet_frame,
-                    &mut meta,
-                    now_secs,
-                    worker_ctx,
-                    known_is_fabric_overlay,
-                );
+                } = if owned_packet_frame.is_none()
+                    && native_ingress_memo
+                        .is_some_and(|m| !m.fabric_link_ingress && !m.is_fabric_overlay)
+                {
+                    meta.fabric_ingress_ifindex = 0;
+                    FabricIngressOutcome {
+                        ingress_zone_override: None,
+                        ingress_nat_scope_ifindex: None,
+                        packet_fabric_ingress: false,
+                        invalid_zone_stamp: false,
+                        ambiguous_zone: None,
+                        ambiguous_scope_ifindex: None,
+                    }
+                } else {
+                    let known_is_fabric_overlay = if owned_packet_frame.is_none() {
+                        native_ingress_memo.map(|m| m.is_fabric_overlay)
+                    } else {
+                        None
+                    };
+                    stage_classify_fabric_ingress_with_overlay(
+                        packet_frame,
+                        &mut meta,
+                        now_secs,
+                        worker_ctx,
+                        known_is_fabric_overlay,
+                    )
+                };
                 // #12865: the admission-resolved destination zone, captured
                 // at each gated zone-pair computation before any fabric
                 // redirect replaces the resolution. Zone counters credit
@@ -1960,76 +2009,81 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 let mut overlap_admission_9950: Option<
                     Box<crate::fragment_overlap::OverlapAdmissionTokens>,
                 > = None;
-                let (overlap_pre_9950, overlap_skip_cache_9950) = match packet_frame
-                    .get(verified_l3_or_stamp(packet_frame, meta.l3_offset, meta.addr_family)..)
-                    .map(|l3| crate::fragment_overlap::overlap_parse(l3, meta.addr_family as i32))
-                    .unwrap_or(crate::fragment_overlap::OverlapParse::Unreadable)
-                {
-                    crate::fragment_overlap::OverlapParse::NonFragment => (None, false),
-                    crate::fragment_overlap::OverlapParse::Unreadable => (None, true),
-                    crate::fragment_overlap::OverlapParse::Fragment(
-                        mut okey,
-                        fragment_next_header,
-                        start,
-                        end,
-                        is_last,
-                    ) => {
-                        // Routing domain from the same SSOT as session keys (the parsed
-                        // flow's stamped value when present, else the identical ingress
-                        // expression) so flow-backed and flowless agree by construction.
-                        okey.routing_domain = flow
-                            .as_ref()
-                            .map(|f| f.forward_key.routing_domain)
-                            .unwrap_or_else(|| {
-                                crate::afxdp::forwarding::ingress_routing_domain(
-                                    worker_ctx.forwarding,
-                                    meta.ingress_ifindex as i32,
-                                    meta.ingress_vlan_id,
-                                    if packet_fabric_ingress {
-                                        ingress_zone_override
-                                    } else {
-                                        None
-                                    },
-                                )
-                            });
-                        // #14321: stamp the ingress zone from the same
-                        // inputs enforcement uses, so overlap membership
-                        // and the per-zone quota partition by zone.
-                        okey.ingress_zone = frag_ingress_zone(
-                            worker_ctx.forwarding,
-                            meta,
-                            if packet_fabric_ingress {
-                                ingress_zone_override.or(ambiguous_zone)
-                            } else {
-                                None
-                            },
-                        );
-                        let overlap = worker_ctx
-                            .forwarding
-                            .nat64
-                            .frag_overlap
-                            .check_overlap_fragment_detailed(
-                                okey,
+                let (overlap_pre_9950, overlap_skip_cache_9950) =
+                    if parsed_l3_info.valid && !parsed_l3_info.is_any_frag {
+                        (None, false)
+                    } else {
+                        match packet_frame
+                            .get(verified_l3_or_stamp(
+                                packet_frame,
+                                meta.l3_offset,
+                                meta.addr_family,
+                            )..)
+                            .map(|l3| {
+                                crate::fragment_overlap::overlap_parse(l3, meta.addr_family as i32)
+                            })
+                            .unwrap_or(crate::fragment_overlap::OverlapParse::Unreadable)
+                        {
+                            crate::fragment_overlap::OverlapParse::NonFragment => (None, false),
+                            crate::fragment_overlap::OverlapParse::Unreadable => (None, true),
+                            crate::fragment_overlap::OverlapParse::Fragment(
+                                mut okey,
+                                fragment_next_header,
                                 start,
                                 end,
                                 is_last,
-                                now_ns,
-                                &crate::fragment_overlap::FRAG_OVERLAP_DROPPED,
-                            );
-                        let overlap_dropped = overlap.dropped;
-                        telemetry
-                            .counters
-                            .record_frag_overlap_result(overlap, false);
-                        if overlap_dropped {
-                            binding.scratch.scratch_recycle.push(desc.addr);
-                            continue;
+                            ) => {
+                                okey.routing_domain = flow
+                                    .as_ref()
+                                    .map(|f| f.forward_key.routing_domain)
+                                    .unwrap_or_else(|| {
+                                        crate::afxdp::forwarding::ingress_routing_domain(
+                                            worker_ctx.forwarding,
+                                            meta.ingress_ifindex as i32,
+                                            meta.ingress_vlan_id,
+                                            if packet_fabric_ingress {
+                                                ingress_zone_override
+                                            } else {
+                                                None
+                                            },
+                                        )
+                                    });
+                                okey.ingress_zone = frag_ingress_zone(
+                                    worker_ctx.forwarding,
+                                    meta,
+                                    if packet_fabric_ingress {
+                                        ingress_zone_override.or(ambiguous_zone)
+                                    } else {
+                                        None
+                                    },
+                                );
+                                let overlap = worker_ctx
+                                    .forwarding
+                                    .nat64
+                                    .frag_overlap
+                                    .check_overlap_fragment_detailed(
+                                        okey,
+                                        start,
+                                        end,
+                                        is_last,
+                                        now_ns,
+                                        &crate::fragment_overlap::FRAG_OVERLAP_DROPPED,
+                                    );
+                                let overlap_dropped = overlap.dropped;
+                                telemetry
+                                    .counters
+                                    .record_frag_overlap_result(overlap, false);
+                                if overlap_dropped {
+                                    binding.scratch.scratch_recycle.push(desc.addr);
+                                    continue;
+                                }
+                                (
+                                    Some((okey, fragment_next_header, start, end, is_last)),
+                                    true,
+                                )
+                            }
                         }
-                        (
-                            Some((okey, fragment_next_header, start, end, is_last)),
-                            true,
-                        )
-                    }
-                };
+                    };
                 // #946 Phase 1 stage 11: IPsec passthrough. ESP
                 // (proto 50), AH and the IPsec data plane reinject via
                 // the slow-path TUN; recycle the UMEM frame. #4323: a NEW
@@ -2822,6 +2876,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             stamped_routing_domain: Some(flow.forward_key.routing_domain),
                             batch_ha: Some(&batch_ha),
                             policy_hit_coalescer: Some(&mut policy_hit_coalescer),
+                            zone_traffic_coalescer: Some(&mut zone_traffic_coalescer),
                             parsed_l3_info,
                         },
                     ) {
@@ -14815,12 +14870,18 @@ pub(super) fn poll_binding_process_descriptor_in_view(
             binding.tx_pipeline.free_tx_frames.push_back(addr);
         }
     }
+    if rx_batch_idx > 0 {
+        received.consume(rx_batch_idx as u32);
+    }
     received.release();
     drop(received);
     binding.flow.flow_cache.held_compare_only = false;
     if held_len > 0 {
         binding.view_held.drain(..held_len);
     }
+    // Flush batch-coalesced zone traffic into TLS `ZONE_PENDING` BEFORE the
+    // held-pass `#19536` flush folds TLS deltas into that pass's `ZoneSlotCaches`.
+    zone_traffic_coalescer.flush();
     // #19536: fold any per-zone traffic or flood deltas recorded during a
     // held pass through THAT pass's own `ZoneSlotCaches` before returning to
     // ordinary passes (whose end-of-tick flush folds through the current

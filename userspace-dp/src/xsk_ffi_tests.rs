@@ -1579,3 +1579,55 @@ fn read_rx_unread_last_cancels_descriptor_back_to_ring_19059() {
         }
     }
 }
+
+#[test]
+fn read_rx_batch_copy_wraparound_and_partial_consume_preserves_unread_last_19059() {
+    let desc = |addr: u64, len: u32, options: u32| XdpDesc { addr, len, options };
+    // Start near the ring wrap boundary AND near u32::MAX wraparound.
+    for origin in [0u32, 6, u32::MAX - 2] {
+        let mut rx = RingRx::new_for_test(-1, 8);
+        seed_cons_at(&mut rx.ring, origin);
+        for i in 0u64..6 {
+            rx.push_for_test(desc(0x1000 + i * 0x100, 64 + i as u32, i as u32));
+        }
+
+        // Batch-read all 6 across the ring wrap boundary, simulate #19059
+        // stopping after consuming only 2 descriptors (putting index 2 back).
+        {
+            let mut r = rx.receive(8);
+            let mut batch = [XdpDesc::default(); 8];
+            let n = r.copy_remaining_into(&mut batch);
+            assert_eq!(n, 6);
+            for i in 0..6 {
+                assert_eq!(batch[i].addr, 0x1000 + (i as u64) * 0x100);
+                assert_eq!(batch[i].len, 64 + i as u32);
+                assert_eq!(batch[i].options, i as u32);
+            }
+            r.consume(2);
+            r.release();
+        }
+        assert_eq!(unsafe { *rx.ring.consumer }, origin.wrapping_add(2));
+        assert_eq!(rx.ring.cached_cons, origin.wrapping_add(2));
+        assert_eq!(rx.available(), 4);
+
+        // Next receive sees descriptors 2..6 in exact FIFO order; consume in
+        // two sub-batches of 2 (simulating batch-buffer refill).
+        {
+            let mut r = rx.receive(8);
+            let mut sub = [XdpDesc::default(); 2];
+            assert_eq!(r.copy_remaining_into(&mut sub), 2);
+            assert_eq!(sub[0].addr, 0x1200);
+            assert_eq!(sub[1].addr, 0x1300);
+            r.consume(2);
+            assert_eq!(r.copy_remaining_into(&mut sub), 2);
+            assert_eq!(sub[0].addr, 0x1400);
+            assert_eq!(sub[1].addr, 0x1500);
+            r.consume(2);
+            assert_eq!(r.copy_remaining_into(&mut sub), 0);
+            r.release();
+        }
+        assert_eq!(unsafe { *rx.ring.consumer }, origin.wrapping_add(6));
+        assert_eq!(rx.ring.cached_cons, origin.wrapping_add(6));
+        assert_eq!(rx.available(), 0);
+    }
+}

@@ -8,18 +8,21 @@
 // inter-burst drains while decaying cleanly to 0 after >= 4 ms idle, with a
 // single-read fast path per enqueue and zero heap allocations.
 
-use super::{COS_FLOW_FAIR_BUCKETS, COS_FLOW_FAIR_BUCKET_MASK, FlowFairState};
+use super::{
+    COS_FLOW_BUCKET_CACHE_SLOTS, COS_FLOW_FAIR_BUCKETS, COS_FLOW_FAIR_BUCKET_MASK,
+    CoSFlowBucketCacheSlot, FlowFairState,
+};
+use crate::session::{SessionKey, TunnelDiscriminator};
+use std::net::IpAddr;
 
 /// Half-window duration (2 ms) for the 2-generation sliding active-flow bitmap
 /// (effective window: 2-4 ms).
 pub(in crate::afxdp) const COS_RECENT_FLOW_HALF_WINDOW_NS: u64 = 2_000_000;
 
 impl FlowFairState {
-    #[inline]
-    pub(in crate::afxdp) fn rotate_recent_window_if_due(&mut self, now_ns: u64) {
-        if now_ns == 0 {
-            return;
-        }
+    #[cold]
+    #[inline(never)]
+    fn rotate_recent_window_slow(&mut self, now_ns: u64) {
         if self.recent_window_start_ns == 0 {
             self.recent_window_start_ns = now_ns;
             return;
@@ -40,6 +43,66 @@ impl FlowFairState {
             self.recent_active_flows = count as u16;
             self.recent_window_start_ns = now_ns;
         }
+    }
+
+    #[inline]
+    pub(in crate::afxdp) fn rotate_recent_window_if_due(&mut self, now_ns: u64) {
+        if now_ns == 0 {
+            return;
+        }
+        let start = self.recent_window_start_ns;
+        if start == 0 || now_ns.saturating_sub(start) >= COS_RECENT_FLOW_HALF_WINDOW_NS {
+            self.rotate_recent_window_slow(now_ns);
+        }
+    }
+
+    /// Direct-mapped per-queue flow-bucket cache for IPv4 default-domain
+    /// 5-tuples (`routing_domain == 0`, `TunnelDiscriminator::None`).
+    /// Always verifies `self.bucket_cache_seed == self.flow_hash_seed` and
+    /// exact 5-tuple equality, guaranteeing bit-exact parity with
+    /// `cos_flow_bucket_index` (#15099/#9645).
+    #[inline]
+    pub(in crate::afxdp) fn cached_flow_bucket_index_with(
+        &mut self,
+        flow_key: Option<&SessionKey>,
+        compute: impl FnOnce(u64, Option<&SessionKey>) -> usize,
+    ) -> usize {
+        if let Some(key) = flow_key
+            && key.routing_domain == 0
+            && matches!(key.discriminator, TunnelDiscriminator::None)
+            && let (IpAddr::V4(src), IpAddr::V4(dst)) = (key.src_ip, key.dst_ip)
+        {
+            let src_u32 = u32::from(src);
+            let dst_u32 = u32::from(dst);
+            let w0 = (src_u32 as u64) | ((dst_u32 as u64) << 32);
+            let w1 = (key.src_port as u64)
+                | ((key.dst_port as u64) << 16)
+                | ((key.addr_family as u64) << 32)
+                | ((key.protocol as u64) << 40)
+                | (1u64 << 48);
+            let slot_idx = ((key.src_port as usize)
+                ^ (key.dst_port as usize)
+                ^ ((src_u32 >> 16) as usize)
+                ^ (dst_u32 as usize))
+                & (COS_FLOW_BUCKET_CACHE_SLOTS - 1);
+            if self.bucket_cache_seed == self.flow_hash_seed {
+                let slot = self.bucket_cache[slot_idx];
+                if slot.w0 == w0 && slot.w1 == w1 {
+                    return usize::from(slot.bucket);
+                }
+            } else {
+                self.bucket_cache = [CoSFlowBucketCacheSlot::default(); COS_FLOW_BUCKET_CACHE_SLOTS];
+                self.bucket_cache_seed = self.flow_hash_seed;
+            }
+            let bucket = compute(self.flow_hash_seed, Some(key));
+            self.bucket_cache[slot_idx] = CoSFlowBucketCacheSlot {
+                w0,
+                w1,
+                bucket: bucket as u16,
+            };
+            return bucket;
+        }
+        compute(self.flow_hash_seed, flow_key)
     }
 
     #[inline]

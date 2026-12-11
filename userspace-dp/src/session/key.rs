@@ -257,30 +257,7 @@ impl std::hash::Hash for SessionKey {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         #[cfg(test)]
         SESSION_KEY_HASHES_FOR_TEST.with(|count| count.set(count.get() + 1));
-        // Fixed image, no heap: [af, proto, src(1+16), dst(1+16),
-        // sport LE, dport LE, routing_domain LE, disc_tag, disc_val LE]
-        // = 2 + 17 + 17 + 2 + 2 + 4 + 1 + 4 = 49 bytes for both families
-        // (v4 addrs zero-padded into the 16-byte slot after a v4 tag, so
-        // a v4 addr can never alias the same bytes as a v6 addr).
-        let mut img = [0u8; 49];
-        img[0] = self.addr_family;
-        img[1] = self.protocol;
-        let put_ip = |slot: &mut [u8], ip: &IpAddr| match ip {
-            IpAddr::V4(v4) => {
-                slot[0] = 4;
-                slot[1..5].copy_from_slice(&v4.octets());
-            }
-            IpAddr::V6(v6) => {
-                slot[0] = 6;
-                slot[1..17].copy_from_slice(&v6.octets());
-            }
-        };
-        put_ip(&mut img[2..19], &self.src_ip);
-        put_ip(&mut img[19..36], &self.dst_ip);
-        img[36..38].copy_from_slice(&self.src_port.to_le_bytes());
-        img[38..40].copy_from_slice(&self.dst_port.to_le_bytes());
-        img[40..44].copy_from_slice(&self.routing_domain.to_le_bytes());
-        let (tag, val) = match self.discriminator {
+        let (disc_tag, disc_val) = match self.discriminator {
             TunnelDiscriminator::None => (0u8, 0u32),
             TunnelDiscriminator::Unkeyed => (1, 0),
             TunnelDiscriminator::Keyed(k) => (2, k),
@@ -288,9 +265,57 @@ impl std::hash::Hash for SessionKey {
             TunnelDiscriminator::Ipsec(id) => (4, id),
             TunnelDiscriminator::Unparseable => (5, 0),
         };
-        img[44] = tag;
-        img[45..49].copy_from_slice(&val.to_le_bytes());
-        state.write(&img);
+        let ports_domain = (self.src_port as u64)
+            | ((self.dst_port as u64) << 16)
+            | ((self.routing_domain as u64) << 32);
+        let meta_base = (self.addr_family as u64)
+            | ((self.protocol as u64) << 8)
+            | ((disc_tag as u64) << 16)
+            | ((disc_val as u64) << 32);
+        match (self.src_ip, self.dst_ip) {
+            (IpAddr::V4(src), IpAddr::V4(dst)) => {
+                // Compact 3-word IPv4 hash (no 49-byte zeroed stack buffer).
+                let w0 = (u32::from_ne_bytes(src.octets()) as u64)
+                    | ((u32::from_ne_bytes(dst.octets()) as u64) << 32);
+                state.write_u64(w0);
+                state.write_u64(ports_domain);
+                state.write_u64(meta_base | (0x44u64 << 24));
+            }
+            (IpAddr::V6(src), IpAddr::V6(dst)) => {
+                let s = src.octets();
+                let d = dst.octets();
+                state.write_u64(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]));
+                state.write_u64(u64::from_le_bytes([
+                    s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15],
+                ]));
+                state.write_u64(u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]));
+                state.write_u64(u64::from_le_bytes([
+                    d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15],
+                ]));
+                state.write_u64(ports_domain);
+                state.write_u64(meta_base | (0x66u64 << 24));
+            }
+            (IpAddr::V4(src), IpAddr::V6(dst)) => {
+                let d = dst.octets();
+                state.write_u64(u32::from_ne_bytes(src.octets()) as u64);
+                state.write_u64(u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]));
+                state.write_u64(u64::from_le_bytes([
+                    d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15],
+                ]));
+                state.write_u64(ports_domain);
+                state.write_u64(meta_base | (0x46u64 << 24));
+            }
+            (IpAddr::V6(src), IpAddr::V4(dst)) => {
+                let s = src.octets();
+                state.write_u64(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]));
+                state.write_u64(u64::from_le_bytes([
+                    s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15],
+                ]));
+                state.write_u64(u32::from_ne_bytes(dst.octets()) as u64);
+                state.write_u64(ports_domain);
+                state.write_u64(meta_base | (0x64u64 << 24));
+            }
+        }
     }
 }
 

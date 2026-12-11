@@ -112,6 +112,12 @@ const _: () = {
 
     assert_xsk_ring_layout!(XskRingProd);
     assert_xsk_ring_layout!(XskRingCons);
+    // Kernel `struct xdp_desc` ABI contract for direct Rust RX ring batch reads.
+    assert!(core::mem::size_of::<XdpDesc>() == 16, "XdpDesc size drift");
+    assert!(core::mem::align_of::<XdpDesc>() == 8, "XdpDesc align drift");
+    assert!(core::mem::offset_of!(XdpDesc, addr) == 0, "XdpDesc.addr offset drift");
+    assert!(core::mem::offset_of!(XdpDesc, len) == 8, "XdpDesc.len offset drift");
+    assert!(core::mem::offset_of!(XdpDesc, options) == 12, "XdpDesc.options offset drift");
 };
 
 unsafe extern "C" {
@@ -199,6 +205,7 @@ unsafe extern "C" {
     fn bridge_xsk_ring_cons_release(ring: *mut XskRingCons, nb: u32);
     #[allow(dead_code)]
     fn bridge_xsk_ring_cons_cancel(ring: *mut XskRingCons, nb: u32);
+    #[allow(dead_code)]
     fn bridge_xsk_rx_desc_get(
         rx: *const XskRingCons,
         idx: u32,
@@ -1019,19 +1026,79 @@ pub struct ReadRx<'a> {
 }
 
 impl ReadRx<'_> {
+    /// Copy up to `out.len()` remaining peeked descriptors directly from the
+    /// mmap'd `XskRingCons::ring` into `out` without per-descriptor C FFI calls.
+    ///
+    /// Does NOT advance `read_count`; the caller must call [`ReadRx::consume`]
+    /// for the exact prefix actually consumed so [`ReadRx::release`] and
+    /// `Drop` release only consumed descriptors and cancel any unconsumed tail
+    /// (preserving `#19059` `unread_last()` semantics).
+    #[inline]
+    pub fn copy_remaining_into(&self, out: &mut [XdpDesc]) -> usize {
+        let avail = (self.peeked - self.read_count) as usize;
+        let count = avail.min(out.len());
+        if count == 0 {
+            return 0;
+        }
+        let ring_ptr = self.ring.ring as *const XdpDesc;
+        debug_assert!(!ring_ptr.is_null(), "XskRingCons::ring must be non-null");
+        let mask = self.ring.mask;
+        let start = self.base_idx.wrapping_add(self.read_count);
+        // SAFETY: `bridge_xsk_ring_cons_peek` already synchronized with the
+        // kernel producer and reserved `self.peeked` readable slots starting at
+        // `self.base_idx`. `XskRingCons` (`mask`, `ring`) and `XdpDesc` layouts
+        // are const-asserted against the libxdp/kernel ABI (#4976). `count <= out.len()`
+        // and every masked slot is in `0..=mask < size`.
+        unsafe {
+            if self.ring.size.is_power_of_two() && mask == self.ring.size - 1 {
+                let ring_cap = self.ring.size as usize;
+                let first_idx = (start & mask) as usize;
+                let first = count.min(ring_cap - first_idx);
+                core::ptr::copy_nonoverlapping(ring_ptr.add(first_idx), out.as_mut_ptr(), first);
+                let second = count - first;
+                if second > 0 {
+                    core::ptr::copy_nonoverlapping(
+                        ring_ptr,
+                        out.as_mut_ptr().add(first),
+                        second,
+                    );
+                }
+            } else {
+                let mut i = 0usize;
+                while i < count {
+                    let slot = start.wrapping_add(i as u32) & mask;
+                    *out.get_unchecked_mut(i) = *ring_ptr.add(slot as usize);
+                    i += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// Mark `n` additional peeked descriptors as consumed so `release()` /
+    /// `Drop` releases only the consumed prefix and cancels any unconsumed tail.
+    #[inline]
+    pub fn consume(&mut self, n: u32) {
+        let remaining = self.peeked - self.read_count;
+        debug_assert!(
+            n <= remaining,
+            "consume({n}) exceeds remaining peeked descriptors ({remaining})"
+        );
+        self.read_count += n.min(remaining);
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "single-descriptor reader retained for unit tests")
+    )]
+    #[inline]
     pub fn read(&mut self) -> Option<XdpDesc> {
-        if self.read_count >= self.peeked {
+        let mut one = [XdpDesc::default(); 1];
+        if self.copy_remaining_into(&mut one) == 0 {
             return None;
         }
-        let idx = self.base_idx.wrapping_add(self.read_count);
-        let mut addr: u64 = 0;
-        let mut len: u32 = 0;
-        let mut options: u32 = 0;
-        unsafe {
-            bridge_xsk_rx_desc_get(self.ring, idx, &mut addr, &mut len, &mut options);
-        }
         self.read_count += 1;
-        Some(XdpDesc { addr, len, options })
+        Some(one[0])
     }
 
     /// #19059: put back the most recently read descriptor so `release()` does
@@ -1042,6 +1109,10 @@ impl ReadRx<'_> {
     /// `release()`. Used by the straddling-batch guard so a current-view
     /// packet read right after parked older-view packets waits until the held
     /// pass finishes draining those parked packets.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "single-descriptor unread retained for unit tests")
+    )]
     #[inline]
     pub fn unread_last(&mut self) {
         debug_assert!(

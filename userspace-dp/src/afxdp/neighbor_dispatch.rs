@@ -1431,9 +1431,21 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
+/// Outcome of `learn_dynamic_neighbor_after_admission_ref`, used by
+/// `FlowCacheEntry` to memoize off-link negative verdicts and positive fresh
+/// learns per published forwarding epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::afxdp) enum PostAdmissionNeighborLearnOutcome {
+    Fresh,
+    OffLink,
+    Learned,
+    Skipped,
+}
+
 /// Learn only after policy admission, and only for an address in the directly
 /// connected ingress prefix. Transit packets pair remote source IPs with the
 /// upstream router MAC, poisoning neighbors and consuming bounded capacity.
+#[inline]
 pub(super) fn learn_dynamic_neighbor_after_admission(
     meta: UserspaceDpMeta,
     src_ip: IpAddr,
@@ -1443,6 +1455,27 @@ pub(super) fn learn_dynamic_neighbor_after_admission(
     forwarding: &ForwardingState,
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
 ) {
+    let _ = learn_dynamic_neighbor_after_admission_ref(
+        &meta,
+        src_ip,
+        src_mac,
+        now_ns,
+        last_learned_neighbor,
+        forwarding,
+        dynamic_neighbors,
+    );
+}
+
+#[inline]
+pub(in crate::afxdp) fn learn_dynamic_neighbor_after_admission_ref(
+    meta: &UserspaceDpMeta,
+    src_ip: IpAddr,
+    src_mac: [u8; 6],
+    now_ns: u64,
+    last_learned_neighbor: &mut LearnedNeighborDedup,
+    forwarding: &ForwardingState,
+    dynamic_neighbors: &Arc<ShardedNeighborMap>,
+) -> PostAdmissionNeighborLearnOutcome {
     // #18533 round 2: every admitted cache hit reaches here. A fresh
     // duplicate of the last learn under the same published snapshot is the
     // coalesced no-op the dedup leg below would reach anyway; confirm it
@@ -1456,7 +1489,7 @@ pub(super) fn learn_dynamic_neighbor_after_admission(
         forwarding,
         dynamic_neighbors,
     ) {
-        return;
+        return PostAdmissionNeighborLearnOutcome::Fresh;
     }
     #[cfg(test)]
     POST_ADMISSION_FULL_LEARNS_FOR_TEST.with(|count| count.set(count.get() + 1));
@@ -1465,9 +1498,9 @@ pub(super) fn learn_dynamic_neighbor_after_admission(
         meta.ingress_vlan_id,
         src_ip,
     ) {
-        return;
+        return PostAdmissionNeighborLearnOutcome::OffLink;
     }
-    learn_dynamic_neighbor_with_mac(
+    if learn_dynamic_neighbor_with_mac(
         meta,
         src_ip,
         src_mac,
@@ -1476,7 +1509,11 @@ pub(super) fn learn_dynamic_neighbor_after_admission(
         dynamic_neighbors,
         false,
         now_ns,
-    );
+    ) {
+        PostAdmissionNeighborLearnOutcome::Learned
+    } else {
+        PostAdmissionNeighborLearnOutcome::Skipped
+    }
 }
 
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
@@ -1511,8 +1548,8 @@ fn learn_dynamic_neighbor_from_frame(
     {
         return;
     }
-    learn_dynamic_neighbor_with_mac(
-        meta,
+    let _ = learn_dynamic_neighbor_with_mac(
+        &meta,
         src_ip,
         src_mac,
         last_learned_neighbor,
@@ -1525,7 +1562,7 @@ fn learn_dynamic_neighbor_from_frame(
 
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 fn learn_dynamic_neighbor_with_mac(
-    meta: UserspaceDpMeta,
+    meta: &UserspaceDpMeta,
     src_ip: IpAddr,
     src_mac: [u8; 6],
     last_learned_neighbor: &mut LearnedNeighborDedup,
@@ -1533,17 +1570,17 @@ fn learn_dynamic_neighbor_with_mac(
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
     allow_mac_change: bool,
     now_ns: u64,
-) {
+) -> bool {
     // #3075/#11337: skip xpf's own synthetic fabric-zone (V1) or
     // interface-scope (V2) source MAC (#12051 shares the predicate but keeps
     // this skip's original ingress-agnostic semantics: a forwarded admitted
     // fabric frame reaches this leg too, so the guard stays in the shared MAC
     // path).
     if crate::afxdp::forwarding::is_synthetic_fabric_source_mac(&src_mac) {
-        return;
+        return false;
     }
     if !crate::afxdp::frame::neighbor_mac_is_learnable(src_mac) {
-        return;
+        return false;
     }
     let learned = LearnedNeighborKey {
         ingress_ifindex: meta.ingress_ifindex as i32,
@@ -1569,19 +1606,9 @@ fn learn_dynamic_neighbor_with_mac(
                 < super::sharded_neighbor::RX_LEARNED_NEIGHBOR_REFRESH_INTERVAL_NS
             && epochs[..n] == last_learned_neighbor.epochs[..n]
         {
-            // This local, allocation-free leg is bounded by the coalescing
-            // interval. Epoch or effective-key changes bypass it immediately.
-            // #18533 round 2: every derivation behind the stored state was
-            // just re-confirmed under THIS snapshot (the caller's on-link
-            // test, the learnable/owned gates, the alias keys), so name it:
-            // the post-admission fast path trusts the state only for the
-            // snapshot it was confirmed under.
             last_learned_neighbor.forwarding_epoch = forwarding.publish_epoch;
-            return;
+            return true;
         }
-        // Keep the pre-lock epochs. A concurrent prune/replacement after this
-        // snapshot makes the next packet retry rather than caching a newer
-        // epoch for a missing row.
         if dynamic_neighbors.refresh_rx_learned_pair(&keys[..n], src_mac, now_ns) {
             *last_learned_neighbor = rx_learn_dedup_state(
                 meta.ingress_ifindex as i32,
@@ -1594,7 +1621,7 @@ fn learn_dynamic_neighbor_with_mac(
                 epochs,
                 forwarding.publish_epoch,
             );
-            return;
+            return true;
         }
     }
     if let Some(refreshed) = learn_dynamic_neighbor_with_mode(
@@ -1608,7 +1635,9 @@ fn learn_dynamic_neighbor_with_mac(
         now_ns,
     ) {
         *last_learned_neighbor = refreshed;
+        return true;
     }
+    false
 }
 
 pub(super) fn learn_dynamic_neighbor(
@@ -1721,7 +1750,7 @@ fn rx_learn_dedup_state(
 #[inline]
 fn learned_neighbor_is_fresh(
     dedup: &LearnedNeighborDedup,
-    meta: UserspaceDpMeta,
+    meta: &UserspaceDpMeta,
     src_ip: IpAddr,
     src_mac: [u8; 6],
     now_ns: u64,

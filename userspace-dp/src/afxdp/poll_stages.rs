@@ -445,7 +445,13 @@ pub(super) fn stage_native_gre_decap(
     // host-inbound) AND the pool's per-source sub-quota has room; a tail
     // consults the pool only (never creates). The index probe remains the
     // tail discriminator so a transit tail still falls through.
-    if crate::afxdp::gre_reassembly::frame_is_fragment(raw_frame, meta)
+    if forwarding.gre_decap_index.is_empty() {
+        return GreDecapStage::NotGre(meta);
+    }
+    if matches!(
+        meta.protocol,
+        crate::ip_proto::PROTO_GRE | crate::session::SHIM_PROTO_FRAGMENT_NO_L4 | 44
+    ) && crate::afxdp::gre_reassembly::frame_is_fragment(raw_frame, meta)
         && crate::afxdp::frame::flowless_effective_protocol(raw_frame, meta)
             == crate::ip_proto::PROTO_GRE
         && crate::afxdp::gre::outer_frame_targets_gre_endpoint(raw_frame, meta, forwarding)
@@ -578,9 +584,11 @@ pub(super) fn stage_wg_decap(
     // `classify_wg_fragment`, plus per-protocol and per-source pool quotas;
     // unauthenticated WG data heads are consumed-and-counted with zero state;
     // tails consult only via the buffered-head check.
-    if forwarding.has_wg_tunnels
-        && crate::afxdp::frame::flowless_effective_protocol(raw_frame, meta)
-            == crate::ip_proto::PROTO_UDP
+    if !forwarding.has_wg_tunnels {
+        return WgDecapStage::NotWg(meta);
+    }
+    if crate::afxdp::frame::flowless_effective_protocol(raw_frame, meta)
+        == crate::ip_proto::PROTO_UDP
         && crate::afxdp::gre_reassembly::frame_is_fragment_for_protocol(
             raw_frame,
             meta,
@@ -711,7 +719,7 @@ pub(super) fn stage_parse_flow_and_learn(
     worker_ctx: &WorkerContext,
     out_l3_info: Option<&mut crate::afxdp::frame::ParsedPacketL3Info>,
 ) -> Option<SessionFlow> {
-    let (flow, l3_info) = parse_session_flow_and_l3_info_from_bytes(packet_frame, meta);
+    let (flow, l3_info) = parse_session_flow_and_l3_info_from_bytes(packet_frame, &meta);
     if let Some(slot) = out_l3_info {
         *slot = l3_info;
     }

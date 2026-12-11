@@ -183,6 +183,8 @@ pub(super) struct FlowCacheHitHints<'a> {
     pub(super) stamped_routing_domain: Option<u32>,
     pub(super) batch_ha: Option<&'a super::BatchHaTable<'a>>,
     pub(super) policy_hit_coalescer: Option<&'a mut crate::policy::PolicyHitCoalescer>,
+    pub(super) zone_traffic_coalescer:
+        Option<&'a mut crate::afxdp::zone_counters::BatchZoneTrafficCoalescer>,
     pub(super) parsed_l3_info: crate::afxdp::frame::ParsedPacketL3Info,
 }
 
@@ -197,6 +199,26 @@ impl<'a> FlowCacheHitHints<'a> {
             coalescer.record(counter, packet_bytes);
         } else {
             crate::policy::record_policy_hit_counter(counter, packet_bytes);
+        }
+    }
+
+    #[inline]
+    fn record_zone_traffic(
+        &mut self,
+        slot_map: &crate::afxdp::zone_slot_counters::ZoneSlotMap,
+        ingress_zone_id: u32,
+        egress_zone_id: u32,
+        packet_bytes: u64,
+    ) {
+        if let Some(coalescer) = self.zone_traffic_coalescer.as_deref_mut() {
+            coalescer.record(slot_map, ingress_zone_id, egress_zone_id, packet_bytes);
+        } else {
+            crate::afxdp::zone_counters::record_zone_traffic(
+                slot_map,
+                ingress_zone_id,
+                egress_zone_id,
+                packet_bytes,
+            );
         }
     }
 }
@@ -541,148 +563,27 @@ pub(super) fn stage_flow_cache_hit(
             cached_decision.resolution.disposition,
             ForwardingDisposition::PolicyDenied | ForwardingDisposition::DiscardRoute
         ) {
-            // #13635: a deny can be cached before its opposite-direction
-            // session exists. Once that session is installed, the deny slot
-            // must no longer shadow the live flow (or synthesize a stale RST).
-            // Use alias-aware session resolution: reverse NAT companions can
-            // be found by their translated wire tuple rather than their
-            // canonical table key.
-            // #16217 (FZDiag28): next-hop version of the #13635 guard.
-            // A cached deny for this tuple was seeded while the FIB
-            // answered MissingNeighbor for `(egress_ifindex, next_hop)`;
-            // once the node neighbor map holds that hop (the warm pass at
-            // RG activation populates the node-wide dynamic map, and the
-            // FIB recompute reads that same map), the deny is
-            // stale-by-evidence: drop it and let the session-hit path
-            // recompute the adopted ForwardCandidate. No live neighbor
-            // entry, or a MAC contradicting the cached resolution, keeps
-            // the deny (fail-closed).
-            if let Some(next_hop) = cached_decision.resolution.next_hop {
-                let neigh_if = super::super::forwarding::outer_neighbor_ifindex(
-                    worker_ctx.forwarding,
-                    Some(worker_ctx.dynamic_neighbors),
-                    &cached_decision.resolution,
-                );
-                let neighbor_landed = super::super::forwarding::lookup_neighbor_entry(
-                    worker_ctx.forwarding,
-                    Some(worker_ctx.dynamic_neighbors),
-                    neigh_if,
-                    next_hop,
-                )
-                .is_some_and(|live| {
-                    cached_decision
-                        .resolution
-                        .neighbor_mac
-                        .is_none_or(|cached_mac| cached_mac == live.mac)
-                });
-                if neighbor_landed {
-                    flow_state
-                        .flow_cache
-                        .invalidate_slot(&flow.forward_key, meta.ingress_ifindex as i32);
-                    flow_state.flow_cache.reclassify_hit_as_miss_arm(
-                        crate::afxdp::flow_cache::FlowCacheEvictionArm::PostHitDenySuperseded,
-                    );
-                    return FlowCacheOutcome::FallThrough;
-                }
-            }
-            if sessions.has_session_hit_at(&flow.forward_key, now_ns) {
-                flow_state
-                    .flow_cache
-                    .invalidate_slot(&flow.forward_key, meta.ingress_ifindex as i32);
-                flow_state.flow_cache.reclassify_hit_as_miss_arm(
-                    crate::afxdp::flow_cache::FlowCacheEvictionArm::PostHitDenySuperseded,
-                );
-                return FlowCacheOutcome::FallThrough;
-            }
-            if cached_decision.resolution.disposition == ForwardingDisposition::PolicyDenied
-                && cached.policy_deny.is_none()
-            {
-                // A policy-deny entry without replay metadata cannot preserve
-                // its event/reject contract. Refuse it rather than silently
-                // serving an incomplete cached verdict.
-                flow_state
-                    .flow_cache
-                    .invalidate_slot(&flow.forward_key, meta.ingress_ifindex as i32);
-                flow_state.flow_cache.reclassify_hit_as_miss_arm(
-                    crate::afxdp::flow_cache::FlowCacheEvictionArm::PostHitDenySuperseded,
-                );
-                return FlowCacheOutcome::FallThrough;
-            }
-            cached_descriptor.input_filter_counters.for_each(|counter| {
-                crate::filter::record_filter_counter(counter, meta.pkt_len as u64);
-            });
-            emit_cached_input_filter_log(
-                worker_ctx.forwarding,
-                worker_ctx.event_stream,
+            let deny_info = cached.policy_deny;
+            let cached_descriptor_clone = cached_descriptor.clone();
+            let cached_meta_clone = cached_metadata.clone();
+            return handle_cached_terminal_deny(
+                flow_state,
+                tx,
+                scratch,
+                desc,
+                packet_frame,
+                &meta,
                 flow,
-                meta,
-                cached_descriptor,
+                cached_decision,
+                deny_info,
+                &cached_descriptor_clone,
+                &cached_meta_clone,
+                sessions,
                 now_ns,
+                worker_ctx,
+                telemetry,
+                &mut hints,
             );
-            if let Some(deny) = cached.policy_deny {
-                if deny.reply_allowed {
-                    super::reject_reply::deny_reply_and_emit(
-                        tx.ingress.tx_pipeline,
-                        worker_ctx.forwarding,
-                        worker_ctx.event_stream,
-                        worker_ctx.ident.ifindex,
-                        packet_frame,
-                        meta,
-                        flow,
-                        telemetry.counters,
-                        &cached_decision.nat,
-                        cached_metadata.ingress_zone,
-                        cached_metadata.egress_zone,
-                        cached_metadata.owner_rg_id,
-                        deny.policy_id,
-                        deny.action,
-                        deny.application_id,
-                        now_ns,
-                    );
-                } else {
-                    super::emit_policy_deny_event(
-                        worker_ctx.event_stream,
-                        flow,
-                        &cached_decision.nat,
-                        meta,
-                        cached_metadata.ingress_zone,
-                        cached_metadata.egress_zone,
-                        cached_metadata.owner_rg_id,
-                        deny.policy_id,
-                        deny.action,
-                        deny.application_id,
-                        false,
-                        now_ns,
-                    );
-                }
-                if let Some(counter) = worker_ctx.forwarding.policy.resolve_session_hit_counter(
-                    cached_metadata.policy_counter.as_ref(),
-                    cached_metadata.policy_counter_idx,
-                ) {
-                    hints.record_policy_hit(counter, meta.pkt_len as u64);
-                }
-            }
-            let resolution_debug = ResolutionDebug::from_flow(meta.ingress_ifindex as i32, flow);
-            record_forwarding_disposition(
-                &worker_ctx.ident,
-                DispositionCounters::Hot(telemetry.counters),
-                cached_decision.resolution,
-                meta.pkt_len as u32,
-                Some(meta),
-                Some(&resolution_debug),
-                worker_ctx.recent_exceptions,
-                worker_ctx.last_resolution,
-                worker_ctx.forwarding,
-            );
-            match cached_decision.resolution.disposition {
-                ForwardingDisposition::PolicyDenied => dbg_count!(telemetry.dbg.policy_deny += 1),
-                ForwardingDisposition::DiscardRoute => {
-                    dbg_count!(telemetry.dbg.disposition_other += 1)
-                }
-                _ => unreachable!("only cached terminal denies reach this branch"),
-            }
-            scratch.scratch_recycle.push(desc.addr);
-            return FlowCacheOutcome::Consumed;
         }
         // #11413 + #18533 round 2 + Phase 4: both address-class gates judge in
         // one routing domain. Production poll loop passes the already-stamped
@@ -911,35 +812,16 @@ pub(super) fn stage_flow_cache_hit(
         // charge session byte/packet counters or refresh the idle timer —
         // matching the slow path, which also drops before accounting.
         if ttl_would_expire {
-            // #5140: the TTL/hop-limit test + the embedded original in the
-            // generated Time Exceeded read the INNER packet via `packet_frame`
-            // (decapped frame post native-GRE, else `raw_frame`); `meta.l3_offset`
-            // is inner-relative after `stage_native_gre_decap`, so the outer
-            // `raw_frame` would test the wrong TTL byte. `desc` is still passed to
-            // recycle the outer UMEM slot (the reply is a freshly built frame).
-            if let Some(request) = build_local_time_exceeded_request(
+            return handle_cache_hit_ttl_expired(
                 packet_frame,
                 desc,
-                meta,
-                &worker_ctx.ident,
+                &meta,
                 flow,
-                worker_ctx.forwarding,
-                worker_ctx.event_stream,
-                worker_ctx.dynamic_neighbors,
-                worker_ctx.ha_state,
+                worker_ctx,
                 now_secs,
-                telemetry.counters,
-            ) {
-                scratch.scratch_forwards.push(request);
-                // Don't recycle — enqueue_pending_forwards returns the frame via
-                // pending_fill_frames when processing the prebuilt TE response.
-                return FlowCacheOutcome::Consumed;
-            }
-            // TTL expired but Time Exceeded suppressed: the packet cannot be
-            // forwarded (the rewrite path rejects TTL<=1) and must NOT charge
-            // egress counters/policers/logs — drop it here.
-            scratch.scratch_recycle.push(desc.addr);
-            return FlowCacheOutcome::Consumed;
+                telemetry,
+                scratch,
+            );
         }
         // (The fused `probe_hit` above already performed the #9991
         // keepalive + accounting for this hit.)
@@ -1034,132 +916,30 @@ pub(super) fn stage_flow_cache_hit(
             now_ns,
         );
         if cached_descriptor.tx_selection.drop || policer_action.drop {
-            // #18533 round 2: the probe recorded an undo for this packet only
-            // because one of these could fire.
-            debug_assert!(
-                cached_descriptor.tx_selection.drop
-                    || !cached_descriptor.tx_selection.three_color_policers.is_empty(),
-                "a policer drop requires a policer"
-            );
-            // #15947 (H29-04 arm 2): the deferring probe above already
-            // charged this packet and may have completed the handshake
-            // locally. A dropped packet must leave neither behind, and
-            // its withheld HA Update is discarded, never published.
-            sessions.rollback_dropped_probe_hit(
+            return handle_cache_hit_output_drop(
+                cached_descriptor,
                 probe_session_key,
-                meta.pkt_len as u64,
-                meta.tcp_flags,
+                desc,
+                &meta,
+                sessions,
+                worker_ctx,
+                telemetry,
+                scratch,
             );
-            telemetry.counters.record_transit_output_filter_drop();
-            if cached_descriptor.tx_selection.drop {
-                // #15958 (F1): a cached `then discard`/`then reject` verdict
-                // is the cache-served form of the slow path's builder-None
-                // exit, which records `forward_build_failures` + a
-                // `transit_output_filter_drop` ring entry (see the twin in
-                // `poll_descriptor/mod.rs`). Mirror it here so the cached
-                // drop is never silent. (The cache-fallback builder below
-                // cannot return `None` for a dropping selection: the
-                // cached drop already returned above, so its precomputed
-                // selection is never a drop.) Policer-only drops keep
-                // their existing attribution and are not build failures.
-                telemetry.counters.record_forward_build_failure();
-                dbg_count!(telemetry.dbg.build_fail += 1);
-                record_exception(
-                    worker_ctx.recent_exceptions,
-                    &worker_ctx.ident,
-                    "transit_output_filter_drop",
-                    desc.len,
-                    Some(meta),
-                    None,
-                    worker_ctx.forwarding,
-                );
-            }
-            scratch.scratch_recycle.push(desc.addr);
-            return FlowCacheOutcome::Consumed;
         }
         // The packet survived the cached output-filter/policer verdicts;
         // only now may a completing ACK's HA transition be published.
         sessions.emit_probe_hit_state_update(probe_session_key);
-        // #16217 (GLM B1, completed): ALL cache-hit shared restamps run
-        // ONLY behind the handshake stage transition into Established
-        // (`take_probe_stage_transition`, consumed exactly once on the
-        // completing packet) — never per-packet on steady-state hits.
-        // Pre-fold the packet-count restamps were gated but the
-        // Established canonical + forward-wire alias restamps below
-        // ran on EVERY established cache hit (an
-        // `handshake_state_wire_for == Established` read), taking the
-        // shared-map locks per packet. The ct-slice (10 s cadence) is the
-        // backstop for completions that never take a completing cache hit.
-        // For conntrack timeout mirroring, it only refreshes an existing row
-        // after successful lookup and tuple-gate acquisition.
-        // #18520: restamp the FORWARD pair the transition completed — a
-        // reverse cache hit (the #16223 companion arm, a SYN-ACK-first
-        // reverse ACK) completes it too, and keying these restamps on the
-        // reverse tuple cloned the reverse shared row into a forward-wire
-        // alias.
         if let Some((stage_forward_key, stage_forward_nat)) =
             sessions.take_probe_stage_transition_forward(probe_session_key)
         {
-            // #16217: snapshot the serving pair's ACTUAL forward +
-            // reverse packet counts onto the shared rows — the
-            // adoption gate's completed-handshake evidence for a
-            // HandshakePending canonical row. Only admitted traffic
-            // raises these counts; synthesized companions carry 0.
-            let (fwd, rev, packet_seen_ns) =
-                sessions.packet_counts_and_last_packet_seen_for(&stage_forward_key);
-            crate::afxdp::shared_ops::restamp_shared_packet_counts(
-                worker_ctx.shared_sessions,
-                worker_ctx.shared_forward_wire_sessions,
-                &stage_forward_key,
-                stage_forward_nat,
-                sessions.session_id_namespace(),
-                sessions.session_id_for(&stage_forward_key),
-                packet_seen_ns,
-                fwd,
-                rev,
-            );
-            // Legacy reverse-count snapshot (same transition bound).
-            let rev = sessions.rev_packets_for(&stage_forward_key);
-            if rev > 0 {
-                crate::afxdp::shared_ops::restamp_shared_rev_packets(
-                    worker_ctx.shared_sessions,
-                    &stage_forward_key,
-                    stage_forward_nat,
-                    rev,
-                );
-            }
-            // #16223: restamp the shared synced entries so sibling
-            // replica tables and the peer's expiry probe consult
-            // node-level proof instead of the replica's own stale
-            // Opening/syn_ack_first flags.
-            crate::afxdp::shared_ops::restamp_shared_handshake_established(
-                worker_ctx.shared_sessions,
-                &stage_forward_key,
-                stage_forward_nat,
-            );
-            // #16217 / #19473 (wire-cadence residual): the ct-slice restamp
-            // only runs on the 10 s conntrack-refresh cadence, so advance
-            // the existing forward-wire KEY ALIAS slot in place on the
-            // completing packet too — same bounded work — so the
-            // fabric-ingress adoption gate sees Established under the NAT'd
-            // tuple without waiting for the ct-slice backstop.
-            crate::afxdp::shared_ops::restamp_shared_forward_wire_established(
-                worker_ctx.shared_forward_wire_sessions,
-                &[(stage_forward_key.clone(), stage_forward_nat)],
-            );
-            // #18530 / #19372: refresh the forward conntrack timeout and state
-            // only at this one-shot Established transition. The row RMW
-            // preserves live counters/NAT/timestamps. The periodic ct-slice can
-            // converge an existing row when it sees a missed transition, but
-            // cannot recreate a missing row or bypass the tuple gate.
-            let timeout_secs = sessions.timeout_secs_for(&stage_forward_key);
-            let state = sessions.conntrack_state_for(&stage_forward_key);
-            crate::afxdp::bpf_map::restamp_bpf_conntrack_timeout_and_state(
+            handle_cache_hit_stage_transition(
+                sessions,
+                worker_ctx,
                 conntrack_v4_fd,
                 conntrack_v6_fd,
-                &stage_forward_key,
-                timeout_secs,
-                state,
+                stage_forward_key,
+                stage_forward_nat,
             );
         }
         // #3778/#11430/#11679: BA queue and LP inputs are packet-dependent,
@@ -1258,7 +1038,7 @@ pub(super) fn stage_flow_cache_hit(
             // identifies the physical ingress and is ambiguous on VLAN trunks
             // and unzoned fabric parents; FabricRedirect's egress_ifindex is
             // the fabric transport, not the policy-resolved destination.
-            crate::afxdp::zone_counters::record_zone_traffic(
+            hints.record_zone_traffic(
                 &worker_ctx.forwarding.zone_counter_slot_map,
                 cached_metadata.ingress_zone,
                 if cached_decision.resolution.disposition == ForwardingDisposition::FabricRedirect
@@ -1341,14 +1121,35 @@ pub(super) fn stage_flow_cache_hit(
             let egress_mtu = cached_egress_mtu.unwrap_or_else(|| {
                 crate::afxdp::tx::forwarded_egress_mtu(&cached_decision, worker_ctx.forwarding)
             });
-            if inline_target.is_some()
-                && owned_packet_frame.is_none()
-                && !crate::afxdp::tx::flow_cache_hit_requires_pending_forward_with_mtu(
+            let requires_pending_forward = if hints.parsed_l3_info.valid {
+                if cached_decision.nat.nat64
+                    || cached_decision.resolution.tunnel_endpoint_id != 0
+                    || cached_decision.resolution.fabric_redirect_peer_nat64()
+                {
+                    true
+                } else if egress_mtu == 0
+                    || usize::from(hints.parsed_l3_info.ip_declared_len) <= egress_mtu
+                {
+                    false
+                } else {
+                    crate::afxdp::tx::flow_cache_hit_requires_pending_forward_with_mtu(
+                        packet_frame,
+                        meta,
+                        &cached_decision,
+                        egress_mtu,
+                    )
+                }
+            } else {
+                crate::afxdp::tx::flow_cache_hit_requires_pending_forward_with_mtu(
                     packet_frame,
                     meta,
                     &cached_decision,
                     egress_mtu,
                 )
+            };
+            if inline_target.is_some()
+                && owned_packet_frame.is_none()
+                && !requires_pending_forward
             {
                 let ingress_slot = binding_slot;
                 let flow_key = flow.forward_key.clone();
@@ -1358,110 +1159,49 @@ pub(super) fn stage_flow_cache_hit(
                     meta.ingress_vlan_id,
                     logical_ingress_ifindex,
                 );
-                let mut mirror_next_counter = None;
-                let mut mirror_admission = mirror_config.and_then(|config| {
-                    // #6114: sample BEFORE reserving the contended cross-worker
-                    // clone queue on this established-flow HOT path. Reserving
-                    // first (`admit_mirror_clone_to_live`, a true-shared AcqRel
-                    // CAS on the target's `pending_tx_admitted`, #4096) made
-                    // every established-flow packet hit the shared cacheline
-                    // even when it would not be sampled — O(PPS) cross-core
-                    // true-sharing instead of the sample rate O(PPS/R). A LOCAL
-                    // counter copy defers the commit: `mirror_next_counter` is
-                    // applied to `*mirror_sample_counter` only if the in-place
-                    // rewrite below succeeds (the fallback path re-runs mirror
-                    // selection), preserving today's "no fast-path advance on
-                    // rewrite miss" behavior.
-                    let mut next_counter = *mirror_sample_counter;
-                    let admission = sample_then_admit_mirror_clone(
-                        config.rate,
-                        &mut next_counter,
-                        worker_ctx.mirror_targets,
-                        resolve_tx_binding_ifindex(worker_ctx.forwarding, config.output_ifindex),
-                        worker_ctx.ident.queue_id,
-                        packet_frame.len(),
-                    );
-                    mirror_next_counter = Some(next_counter);
-                    match admission {
-                        MirrorSampleAdmission::NotSampled => None,
-                        MirrorSampleAdmission::Sampled(result) => Some((config, result)),
-                    }
-                });
-                let mirror_frame_len = packet_frame.len();
-                let mut mirror_frame = mirror_admission
-                    .as_ref()
-                    .and_then(|(_, admission)| admission.as_ref().ok())
-                    .map(|_| packet_frame.to_vec());
+                let mut mirror_state = if let Some(config) = mirror_config {
+                    Some(admit_cache_hit_mirror_clone(
+                        config,
+                        *mirror_sample_counter,
+                        worker_ctx,
+                        packet_frame,
+                    ))
+                } else {
+                    None
+                };
                 // Try descriptor-based straight-line rewrite first (no branches
                 // for AF, NAT type, or checksum recomputation). Falls back to
                 // generic rewrite on port mismatch, NAT64, or NPTv6.
                 let rewrite_result = crate::afxdp::frame::apply_rewrite_descriptor_with_l3_info(
                     area.area(),
                     desc,
-                    meta,
+                    &meta,
                     &cached_descriptor,
                     expected_ports,
                     Some(hints.parsed_l3_info),
                 )
                 .or_else(|| {
-                    // Flow-cache eligibility currently admits ACK-only
-                    // TCP/UDP, so SYNs do not reach this fallback today.
-                    // Keep selection here: the fallback is cold and remains
-                    // correct if eligibility broadens in the future.
-                    let selected_tcp_mss =
-                        select_tcp_mss(worker_ctx.forwarding, &cached_decision, &meta.into());
-                    rewrite_forwarded_frame_in_place(
+                    fallback_cache_hit_in_place_rewrite(
                         area.area(),
                         desc,
-                        meta,
+                        &meta,
                         &cached_decision,
                         cached_descriptor.apply_nat_on_fabric,
                         expected_ports,
-                        selected_tcp_mss,
+                        worker_ctx.forwarding,
                     )
                 });
                 if let Some(rewrite_result) = rewrite_result {
-                    if let Some(next_counter) = mirror_next_counter {
-                        *mirror_sample_counter = next_counter;
-                    }
-                    if let Some((mirror_config, admission)) = mirror_admission.take() {
-                        let result = match admission {
-                            Ok(admission) => {
-                                if let Some(mirror_frame) = mirror_frame.take() {
-                                    let cos_queue_id = mirror_cos_queue_id(
-                                        worker_ctx.forwarding,
-                                        mirror_config.output_ifindex,
-                                        meta.into(),
-                                        Some(&flow_key),
-                                    );
-                                    if mirror_output_filter_drops(
-                                        worker_ctx.forwarding,
-                                        mirror_config.output_ifindex,
-                                        &mirror_frame,
-                                        meta.into(),
-                                        Some(&flow_key),
-                                        now_ns,
-                                    ) {
-                                        MirrorCloneResult::OutputFiltered
-                                    } else {
-                                        enqueue_admitted_mirror_clone_to_live(
-                                            admission,
-                                            worker_ctx.forwarding,
-                                            mirror_config,
-                                            mirror_frame,
-                                            meta.into(),
-                                            Some(&flow_key),
-                                            cos_queue_id,
-                                            now_ns,
-                                        )
-                                    }
-                                } else {
-                                    MirrorCloneResult::NoFrame
-                                }
-                            }
-                            Err(result) => result,
-                        };
-                        record_mirror_clone_result(live, result, mirror_frame_len);
+                    if let Some(state) = mirror_state.take() {
+                        finish_cache_hit_mirror_clone(
+                            state,
+                            mirror_sample_counter,
+                            live,
+                            worker_ctx.forwarding,
+                            &meta,
+                            &flow_key,
+                            now_ns,
+                        );
                     }
                     // #14945 (3): hand the prepared request to the TARGET
                     // binding (the ingress binding itself on the hairpin
@@ -1530,74 +1270,65 @@ pub(super) fn stage_flow_cache_hit(
             // Fallback: PendingForwardRequest path for a foreign-UMEM
             // target, an unresolved target, or a failed inline rewrite.
             if recycle_now {
-                let cached_precomputed_tx_selection = CachedTxSelectionDescriptor {
-                    queue_id: cached_queue_id,
-                    dscp_rewrite: cached_dscp_rewrite,
-                    drop: cached_descriptor.tx_selection.drop,
-                    ..CachedTxSelectionDescriptor::default()
-                };
-                if let Some(mut request) = build_live_forward_request_from_frame_with_dynamic(
-                    worker_ctx.binding_lookup,
+                recycle_now = !build_cache_hit_pending_forward(
                     binding_index,
-                    worker_ctx.ident,
                     desc,
-                    packet_frame,
-                    meta,
+                    raw_frame,
+                    owned_packet_frame,
+                    &meta,
                     &cached_decision,
-                    worker_ctx.forwarding,
-                    Some(flow),
-                    Some(cached_metadata.ingress_zone),
-                    cached_descriptor.apply_nat_on_fabric,
+                    cached_descriptor,
+                    cached_metadata,
+                    flow,
+                    cached_queue_id,
+                    cached_dscp_rewrite,
+                    expected_ports,
+                    target_bi,
                     now_ns,
-                    worker_ctx.event_stream,
-                    Some(PendingForwardHints {
-                        expected_ports,
-                        target_binding_index: target_bi,
-                    }),
-                    Some(&cached_precomputed_tx_selection),
-                    // #3608: no reject reply here — this fallback runs only for a
-                    // NON-dropped cached flow (the `then reject`/`then discard`
-                    // drop already returned above at the cached-drop check), so
-                    // the precomputed selection is never a reject.
-                    None,
-                    // #5606: mirror the cached session's NAT64 reverse info onto
-                    // the request. Always `None` here — NAT64 flows are excluded
-                    // from the flow cache by `FlowCacheEntry::should_cache` (a
-                    // version-changing translation cannot use the in-place
-                    // byte-rewrite fast path), so a NAT64 reply never reaches
-                    // this fast path — but threading it keeps the invariant
-                    // "request.nat64_reverse mirrors its driving session
-                    // metadata" holding uniformly across every builder call.
-                    cached_metadata.nat64_reverse,
-                    Some(worker_ctx.dynamic_neighbors),
-                ) {
-                    request.frame = owned_packet_frame
-                        .take()
-                        .map(PendingForwardFrame::Owned)
-                        .unwrap_or(PendingForwardFrame::Live);
-                    dbg_count! {
-                        telemetry.dbg.forward += 1;
-                        telemetry.dbg.tx += 1;
-                    }
-                    scratch.scratch_forwards.push(request);
-                    recycle_now = false;
-                }
+                    worker_ctx,
+                    telemetry,
+                    scratch,
+                );
             }
         }
         if !recycle_now && let Some(src_mac) = live_source_mac {
-            // The request was built only after the cached flow's admission and
-            // output-filter checks passed. Learn the original Ethernet source
-            // captured before an in-place rewrite; the pre-policy RX learn above
-            // is create-only.
-            learn_dynamic_neighbor_after_admission(
-                meta,
-                flow.src_ip,
-                src_mac,
-                now_ns,
-                last_learned_neighbor,
+            // Per-flow neighbor-learn memo: skip post-admission neighbor
+            // learning when this flow is known off-link or freshly learned
+            // with unchanged MAC, refresh window, and shard_mac_epoch (#18533).
+            if !cached.neighbor_learn_memo_hit(
                 worker_ctx.forwarding,
                 worker_ctx.dynamic_neighbors,
-            );
+                meta.ingress_vlan_id,
+                src_mac,
+                now_ns,
+            ) {
+                match crate::afxdp::neighbor_dispatch::learn_dynamic_neighbor_after_admission_ref(
+                    &meta,
+                    flow.src_ip,
+                    src_mac,
+                    now_ns,
+                    last_learned_neighbor,
+                    worker_ctx.forwarding,
+                    worker_ctx.dynamic_neighbors,
+                ) {
+                    crate::afxdp::neighbor_dispatch::PostAdmissionNeighborLearnOutcome::OffLink => {
+                        cached.record_neighbor_learn_off_link(
+                            worker_ctx.forwarding,
+                            meta.ingress_vlan_id,
+                        );
+                    }
+                    crate::afxdp::neighbor_dispatch::PostAdmissionNeighborLearnOutcome::Fresh
+                    | crate::afxdp::neighbor_dispatch::PostAdmissionNeighborLearnOutcome::Learned => {
+                        cached.record_neighbor_learn_fresh(
+                            worker_ctx.forwarding,
+                            last_learned_neighbor,
+                            meta.ingress_vlan_id,
+                            src_mac,
+                        );
+                    }
+                    crate::afxdp::neighbor_dispatch::PostAdmissionNeighborLearnOutcome::Skipped => {}
+                }
+            }
         }
         if recycle_now {
             scratch.scratch_recycle.push(desc.addr);
@@ -1652,4 +1383,467 @@ fn evict_refused_cache_hit(
     };
     flow_state.flow_cache.invalidate_slot(key, ingress_ifindex);
     flow_state.flow_cache.reclassify_hit_as_miss_arm(arm);
+}
+
+struct CachedMirrorState {
+    next_counter: u64,
+    admission: Option<(
+        MirrorRuntimeConfig,
+        Result<PendingTxAdmission, MirrorCloneResult>,
+    )>,
+    frame_len: usize,
+    frame: Option<Vec<u8>>,
+}
+
+#[cold]
+#[inline(never)]
+#[expect(clippy::too_many_arguments, reason = "outlined cold arm of stage_flow_cache_hit")]
+fn handle_cached_terminal_deny(
+    flow_state: &mut WorkerFlowCacheState,
+    tx: &mut InlineTxBindings<'_>,
+    scratch: &mut WorkerScratch,
+    desc: XdpDesc,
+    packet_frame: &[u8],
+    meta: &UserspaceDpMeta,
+    flow: &SessionFlow,
+    cached_decision: SessionDecision,
+    policy_deny: Option<crate::afxdp::flow_cache::CachedPolicyDeny>,
+    cached_descriptor: &RewriteDescriptor,
+    cached_metadata: &SessionMetadata,
+    sessions: &mut SessionTable,
+    now_ns: u64,
+    worker_ctx: &WorkerContext,
+    telemetry: &mut TelemetryContext,
+    hints: &mut FlowCacheHitHints<'_>,
+) -> FlowCacheOutcome {
+    if let Some(next_hop) = cached_decision.resolution.next_hop {
+        let neigh_if = super::super::forwarding::outer_neighbor_ifindex(
+            worker_ctx.forwarding,
+            Some(worker_ctx.dynamic_neighbors),
+            &cached_decision.resolution,
+        );
+        let neighbor_landed = super::super::forwarding::lookup_neighbor_entry(
+            worker_ctx.forwarding,
+            Some(worker_ctx.dynamic_neighbors),
+            neigh_if,
+            next_hop,
+        )
+        .is_some_and(|live| {
+            cached_decision
+                .resolution
+                .neighbor_mac
+                .is_none_or(|cached_mac| cached_mac == live.mac)
+        });
+        if neighbor_landed {
+            flow_state
+                .flow_cache
+                .invalidate_slot(&flow.forward_key, meta.ingress_ifindex as i32);
+            flow_state.flow_cache.reclassify_hit_as_miss_arm(
+                crate::afxdp::flow_cache::FlowCacheEvictionArm::PostHitDenySuperseded,
+            );
+            return FlowCacheOutcome::FallThrough;
+        }
+    }
+    if sessions.has_session_hit_at(&flow.forward_key, now_ns) {
+        flow_state
+            .flow_cache
+            .invalidate_slot(&flow.forward_key, meta.ingress_ifindex as i32);
+        flow_state.flow_cache.reclassify_hit_as_miss_arm(
+            crate::afxdp::flow_cache::FlowCacheEvictionArm::PostHitDenySuperseded,
+        );
+        return FlowCacheOutcome::FallThrough;
+    }
+    if cached_decision.resolution.disposition == ForwardingDisposition::PolicyDenied
+        && policy_deny.is_none()
+    {
+        flow_state
+            .flow_cache
+            .invalidate_slot(&flow.forward_key, meta.ingress_ifindex as i32);
+        flow_state.flow_cache.reclassify_hit_as_miss_arm(
+            crate::afxdp::flow_cache::FlowCacheEvictionArm::PostHitDenySuperseded,
+        );
+        return FlowCacheOutcome::FallThrough;
+    }
+    cached_descriptor.input_filter_counters.for_each(|counter| {
+        crate::filter::record_filter_counter(counter, meta.pkt_len as u64);
+    });
+    emit_cached_input_filter_log(
+        worker_ctx.forwarding,
+        worker_ctx.event_stream,
+        flow,
+        *meta,
+        cached_descriptor,
+        now_ns,
+    );
+    if let Some(deny) = policy_deny {
+        if deny.reply_allowed {
+            super::reject_reply::deny_reply_and_emit(
+                tx.ingress.tx_pipeline,
+                worker_ctx.forwarding,
+                worker_ctx.event_stream,
+                worker_ctx.ident.ifindex,
+                packet_frame,
+                *meta,
+                flow,
+                telemetry.counters,
+                &cached_decision.nat,
+                cached_metadata.ingress_zone,
+                cached_metadata.egress_zone,
+                cached_metadata.owner_rg_id,
+                deny.policy_id,
+                deny.action,
+                deny.application_id,
+                now_ns,
+            );
+        } else {
+            super::emit_policy_deny_event(
+                worker_ctx.event_stream,
+                flow,
+                &cached_decision.nat,
+                *meta,
+                cached_metadata.ingress_zone,
+                cached_metadata.egress_zone,
+                cached_metadata.owner_rg_id,
+                deny.policy_id,
+                deny.action,
+                deny.application_id,
+                false,
+                now_ns,
+            );
+        }
+        if let Some(counter) = worker_ctx.forwarding.policy.resolve_session_hit_counter(
+            cached_metadata.policy_counter.as_ref(),
+            cached_metadata.policy_counter_idx,
+        ) {
+            hints.record_policy_hit(counter, meta.pkt_len as u64);
+        }
+    }
+    let resolution_debug = ResolutionDebug::from_flow(meta.ingress_ifindex as i32, flow);
+    record_forwarding_disposition(
+        &worker_ctx.ident,
+        DispositionCounters::Hot(telemetry.counters),
+        cached_decision.resolution,
+        meta.pkt_len as u32,
+        Some(*meta),
+        Some(&resolution_debug),
+        worker_ctx.recent_exceptions,
+        worker_ctx.last_resolution,
+        worker_ctx.forwarding,
+    );
+    match cached_decision.resolution.disposition {
+        ForwardingDisposition::PolicyDenied => dbg_count!(telemetry.dbg.policy_deny += 1),
+        ForwardingDisposition::DiscardRoute => {
+            dbg_count!(telemetry.dbg.disposition_other += 1)
+        }
+        _ => unreachable!("only cached terminal denies reach this branch"),
+    }
+    scratch.scratch_recycle.push(desc.addr);
+    FlowCacheOutcome::Consumed
+}
+
+#[cold]
+#[inline(never)]
+#[expect(clippy::too_many_arguments, reason = "outlined cold arm of stage_flow_cache_hit")]
+fn handle_cache_hit_ttl_expired(
+    packet_frame: &[u8],
+    desc: XdpDesc,
+    meta: &UserspaceDpMeta,
+    flow: &SessionFlow,
+    worker_ctx: &WorkerContext,
+    now_secs: u64,
+    telemetry: &mut TelemetryContext,
+    scratch: &mut WorkerScratch,
+) -> FlowCacheOutcome {
+    if let Some(request) = build_local_time_exceeded_request(
+        packet_frame,
+        desc,
+        *meta,
+        &worker_ctx.ident,
+        flow,
+        worker_ctx.forwarding,
+        worker_ctx.event_stream,
+        worker_ctx.dynamic_neighbors,
+        worker_ctx.ha_state,
+        now_secs,
+        telemetry.counters,
+    ) {
+        scratch.scratch_forwards.push(request);
+        return FlowCacheOutcome::Consumed;
+    }
+    scratch.scratch_recycle.push(desc.addr);
+    FlowCacheOutcome::Consumed
+}
+
+#[cold]
+#[inline(never)]
+#[expect(clippy::too_many_arguments, reason = "outlined cold arm of stage_flow_cache_hit")]
+fn handle_cache_hit_output_drop(
+    cached_descriptor: &RewriteDescriptor,
+    probe_session_key: &crate::session::SessionKey,
+    desc: XdpDesc,
+    meta: &UserspaceDpMeta,
+    sessions: &mut SessionTable,
+    worker_ctx: &WorkerContext,
+    #[cfg_attr(not(any(test, feature = "debug-log")), allow(unused_variables))]
+    telemetry: &mut TelemetryContext,
+    scratch: &mut WorkerScratch,
+) -> FlowCacheOutcome {
+    debug_assert!(
+        cached_descriptor.tx_selection.drop
+            || !cached_descriptor.tx_selection.three_color_policers.is_empty(),
+        "a policer drop requires a policer"
+    );
+    sessions.rollback_dropped_probe_hit(
+        probe_session_key,
+        meta.pkt_len as u64,
+        meta.tcp_flags,
+    );
+    telemetry.counters.record_transit_output_filter_drop();
+    if cached_descriptor.tx_selection.drop {
+        telemetry.counters.record_forward_build_failure();
+        dbg_count!(telemetry.dbg.build_fail += 1);
+        record_exception(
+            worker_ctx.recent_exceptions,
+            &worker_ctx.ident,
+            "transit_output_filter_drop",
+            desc.len,
+            Some(*meta),
+            None,
+            worker_ctx.forwarding,
+        );
+    }
+    scratch.scratch_recycle.push(desc.addr);
+    FlowCacheOutcome::Consumed
+}
+
+#[cold]
+#[inline(never)]
+fn handle_cache_hit_stage_transition(
+    sessions: &SessionTable,
+    worker_ctx: &WorkerContext,
+    conntrack_v4_fd: libc::c_int,
+    conntrack_v6_fd: libc::c_int,
+    stage_forward_key: crate::session::SessionKey,
+    stage_forward_nat: NatDecision,
+) {
+    let (fwd, rev, packet_seen_ns) =
+        sessions.packet_counts_and_last_packet_seen_for(&stage_forward_key);
+    crate::afxdp::shared_ops::restamp_shared_packet_counts(
+        worker_ctx.shared_sessions,
+        worker_ctx.shared_forward_wire_sessions,
+        &stage_forward_key,
+        stage_forward_nat,
+        sessions.session_id_namespace(),
+        sessions.session_id_for(&stage_forward_key),
+        packet_seen_ns,
+        fwd,
+        rev,
+    );
+    let rev = sessions.rev_packets_for(&stage_forward_key);
+    if rev > 0 {
+        crate::afxdp::shared_ops::restamp_shared_rev_packets(
+            worker_ctx.shared_sessions,
+            &stage_forward_key,
+            stage_forward_nat,
+            rev,
+        );
+    }
+    crate::afxdp::shared_ops::restamp_shared_handshake_established(
+        worker_ctx.shared_sessions,
+        &stage_forward_key,
+        stage_forward_nat,
+    );
+    crate::afxdp::shared_ops::restamp_shared_forward_wire_established(
+        worker_ctx.shared_forward_wire_sessions,
+        &[(stage_forward_key.clone(), stage_forward_nat)],
+    );
+    let timeout_secs = sessions.timeout_secs_for(&stage_forward_key);
+    let state = sessions.conntrack_state_for(&stage_forward_key);
+    crate::afxdp::bpf_map::restamp_bpf_conntrack_timeout_and_state(
+        conntrack_v4_fd,
+        conntrack_v6_fd,
+        &stage_forward_key,
+        timeout_secs,
+        state,
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn admit_cache_hit_mirror_clone(
+    config: MirrorRuntimeConfig,
+    cur_counter: u64,
+    worker_ctx: &WorkerContext,
+    packet_frame: &[u8],
+) -> CachedMirrorState {
+    let mut next_counter = cur_counter;
+    let admission = sample_then_admit_mirror_clone(
+        config.rate,
+        &mut next_counter,
+        worker_ctx.mirror_targets,
+        resolve_tx_binding_ifindex(worker_ctx.forwarding, config.output_ifindex),
+        worker_ctx.ident.queue_id,
+        packet_frame.len(),
+    );
+    let admission = match admission {
+        MirrorSampleAdmission::NotSampled => None,
+        MirrorSampleAdmission::Sampled(result) => Some((config, result)),
+    };
+    let frame_len = packet_frame.len();
+    let frame = admission
+        .as_ref()
+        .and_then(|(_, admission)| admission.as_ref().ok())
+        .map(|_| packet_frame.to_vec());
+    CachedMirrorState {
+        next_counter,
+        admission,
+        frame_len,
+        frame,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn finish_cache_hit_mirror_clone(
+    mut state: CachedMirrorState,
+    mirror_sample_counter: &mut u64,
+    live: &Arc<BindingLiveState>,
+    forwarding: &ForwardingState,
+    meta: &UserspaceDpMeta,
+    flow_key: &crate::session::SessionKey,
+    now_ns: u64,
+) {
+    *mirror_sample_counter = state.next_counter;
+    if let Some((mirror_config, admission)) = state.admission.take() {
+        let result = match admission {
+            Ok(admission) => {
+                if let Some(mirror_frame) = state.frame.take() {
+                    let cos_queue_id = mirror_cos_queue_id(
+                        forwarding,
+                        mirror_config.output_ifindex,
+                        (*meta).into(),
+                        Some(flow_key),
+                    );
+                    if mirror_output_filter_drops(
+                        forwarding,
+                        mirror_config.output_ifindex,
+                        &mirror_frame,
+                        (*meta).into(),
+                        Some(flow_key),
+                        now_ns,
+                    ) {
+                        MirrorCloneResult::OutputFiltered
+                    } else {
+                        enqueue_admitted_mirror_clone_to_live(
+                            admission,
+                            forwarding,
+                            mirror_config,
+                            mirror_frame,
+                            (*meta).into(),
+                            Some(flow_key),
+                            cos_queue_id,
+                            now_ns,
+                        )
+                    }
+                } else {
+                    MirrorCloneResult::NoFrame
+                }
+            }
+            Err(result) => result,
+        };
+        record_mirror_clone_result(live, result, state.frame_len);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn fallback_cache_hit_in_place_rewrite(
+    area: &MmapArea,
+    desc: XdpDesc,
+    meta: &UserspaceDpMeta,
+    cached_decision: &SessionDecision,
+    apply_nat_on_fabric: bool,
+    expected_ports: Option<(u16, u16)>,
+    forwarding: &ForwardingState,
+) -> Option<crate::afxdp::types::InPlaceRewriteResult> {
+    let selected_tcp_mss = select_tcp_mss(forwarding, cached_decision, &(*meta).into());
+    rewrite_forwarded_frame_in_place(
+        area,
+        desc,
+        *meta,
+        cached_decision,
+        apply_nat_on_fabric,
+        expected_ports,
+        selected_tcp_mss,
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[expect(clippy::too_many_arguments, reason = "outlined cold arm of stage_flow_cache_hit")]
+fn build_cache_hit_pending_forward(
+    binding_index: usize,
+    desc: XdpDesc,
+    raw_frame: &[u8],
+    owned_packet_frame: &mut Option<Vec<u8>>,
+    meta: &UserspaceDpMeta,
+    cached_decision: &SessionDecision,
+    cached_descriptor: &RewriteDescriptor,
+    cached_metadata: &SessionMetadata,
+    flow: &SessionFlow,
+    cached_queue_id: Option<u8>,
+    cached_dscp_rewrite: Option<u8>,
+    expected_ports: Option<(u16, u16)>,
+    target_bi: Option<usize>,
+    now_ns: u64,
+    worker_ctx: &WorkerContext,
+    #[cfg_attr(not(any(test, feature = "debug-log")), allow(unused_variables))]
+    telemetry: &mut TelemetryContext,
+    scratch: &mut WorkerScratch,
+) -> bool {
+    let cached_precomputed_tx_selection = CachedTxSelectionDescriptor {
+        queue_id: cached_queue_id,
+        dscp_rewrite: cached_dscp_rewrite,
+        drop: cached_descriptor.tx_selection.drop,
+        ..CachedTxSelectionDescriptor::default()
+    };
+    let built = {
+        let packet_frame = owned_packet_frame.as_deref().unwrap_or(raw_frame);
+        build_live_forward_request_from_frame_with_dynamic(
+            worker_ctx.binding_lookup,
+            binding_index,
+            worker_ctx.ident,
+            desc,
+            packet_frame,
+            *meta,
+            cached_decision,
+            worker_ctx.forwarding,
+            Some(flow),
+            Some(cached_metadata.ingress_zone),
+            cached_descriptor.apply_nat_on_fabric,
+            now_ns,
+            worker_ctx.event_stream,
+            Some(PendingForwardHints {
+                expected_ports,
+                target_binding_index: target_bi,
+            }),
+            Some(&cached_precomputed_tx_selection),
+            None,
+            cached_metadata.nat64_reverse,
+            Some(worker_ctx.dynamic_neighbors),
+        )
+    };
+    if let Some(mut request) = built {
+        request.frame = owned_packet_frame
+            .take()
+            .map(PendingForwardFrame::Owned)
+            .unwrap_or(PendingForwardFrame::Live);
+        dbg_count! {
+            telemetry.dbg.forward += 1;
+            telemetry.dbg.tx += 1;
+        }
+        scratch.scratch_forwards.push(request);
+        return true;
+    }
+    false
 }

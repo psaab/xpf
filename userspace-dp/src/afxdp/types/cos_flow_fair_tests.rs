@@ -39,6 +39,12 @@ fn new_boxed_matches_new_field_for_field() {
     assert_eq!(boxed.recent_prev_bits, owned.recent_prev_bits);
     assert_eq!(boxed.recent_window_start_ns, owned.recent_window_start_ns);
     assert_eq!(boxed.recent_active_flows, owned.recent_active_flows);
+    assert_eq!(
+        boxed.admission_limits_cache.get(),
+        owned.admission_limits_cache.get()
+    );
+    assert_eq!(boxed.bucket_cache_seed, owned.bucket_cache_seed);
+    assert_eq!(boxed.bucket_cache, owned.bucket_cache);
 
     // Collection fields: every bucket queue is a real, empty VecDeque;
     // the pop-snapshot stack is empty with the preallocated capacity.
@@ -119,4 +125,69 @@ fn flow_fair_recent_active_flows_persists_across_low_sojourn_drain_and_decays_wh
     // Synthetic now_ns == 0 always returns exact `active_flow_buckets`.
     ff.note_recent_flow_bucket(9, t0 + 6 * COS_RECENT_FLOW_HALF_WINDOW_NS);
     assert_eq!(ff.recent_active_flows_at(0), 0);
+}
+
+#[test]
+fn flow_fair_bucket_cache_matches_exact_hash_and_invalidates_on_seed_change() {
+    use crate::afxdp::cos::cos_flow_bucket_index;
+    use crate::session::{SessionKey, TunnelDiscriminator};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let mut ff = FlowFairState::new_boxed(0x1111_2222_3333_4444);
+    let compute_calls = std::cell::Cell::new(0usize);
+    let run = |ff: &mut FlowFairState, key: Option<&SessionKey>| {
+        ff.cached_flow_bucket_index_with(key, |seed, k| {
+            compute_calls.set(compute_calls.get() + 1);
+            cos_flow_bucket_index(seed, k)
+        })
+    };
+
+    let k_v4 = SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: 6,
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 10)),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(172, 16, 80, 100)),
+        src_port: 40001,
+        dst_port: 5201,
+        discriminator: TunnelDiscriminator::None,
+        routing_domain: 0,
+    };
+    let expected = cos_flow_bucket_index(ff.flow_hash_seed, Some(&k_v4));
+    assert_eq!(run(&mut ff, Some(&k_v4)), expected);
+    assert_eq!(compute_calls.get(), 1);
+    // Second lookup MUST hit cache (0 recomputations).
+    assert_eq!(run(&mut ff, Some(&k_v4)), expected);
+    assert_eq!(compute_calls.get(), 1);
+
+    // #9645: non-zero routing_domain or discriminator bypasses IPv4 default cache.
+    let mut k_domain = k_v4.clone();
+    k_domain.routing_domain = 42;
+    assert_eq!(
+        run(&mut ff, Some(&k_domain)),
+        cos_flow_bucket_index(ff.flow_hash_seed, Some(&k_domain))
+    );
+    assert_eq!(compute_calls.get(), 2);
+
+    // IPv6 also matches exact hash.
+    let k_v6 = SessionKey {
+        addr_family: libc::AF_INET6 as u8,
+        protocol: 6,
+        src_ip: IpAddr::V6(Ipv6Addr::LOCALHOST),
+        dst_ip: IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+        src_port: 40001,
+        dst_port: 5201,
+        discriminator: TunnelDiscriminator::None,
+        routing_domain: 0,
+    };
+    assert_eq!(
+        run(&mut ff, Some(&k_v6)),
+        cos_flow_bucket_index(ff.flow_hash_seed, Some(&k_v6))
+    );
+
+    // Changing flow_hash_seed MUST invalidate the cache (#15099).
+    ff.flow_hash_seed = 0x9999_8888_7777_6666;
+    let new_expected = cos_flow_bucket_index(ff.flow_hash_seed, Some(&k_v4));
+    let before = compute_calls.get();
+    assert_eq!(run(&mut ff, Some(&k_v4)), new_expected);
+    assert_eq!(compute_calls.get(), before + 1);
 }

@@ -128,14 +128,26 @@ pub(crate) fn os_random_seed_u64() -> u64 {
 
 static HOT_PATH_SEED: OnceLock<u64> = OnceLock::new();
 
+/// Portable 64x64 -> 128-bit multiply-xor mixer (`MULX` + `XOR` on x86_64,
+/// ~4 cycles) used by `KeyedFxHasher` and `FlowCache::set_index`.
+#[inline(always)]
+pub(crate) const fn wymix(a: u64, b: u64) -> u64 {
+    let p = (a as u128) * (b as u128);
+    (p as u64) ^ ((p >> 64) as u64)
+}
+
 /// Per-process seeded keyed-hash builder for attacker-keyed table placement.
 /// FxHasher's seed is additive and therefore cannot prevent key-pair
 /// cancellations in its polynomial hash.
+///
+/// Layout contract (#19405): stays a single 8-byte word (`initial_state: u64`).
+/// The odd 64-bit `wymix` secret multiplier is derived in 1 cycle from
+/// `initial_state` via `(initial_state ^ 0xe703_7ed1_a0b4_28db) | 1`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HotPathSeededState {
     /// Pre-mixed initial state `splitmix64(seed ^ 0xa076_1d64_78bd_642f)` so
     /// every `build_hasher()` avoids repeating the key-schedule mix on the
-    /// hot path (#19405). Identical hash output bit-for-bit.
+    /// hot path (#19405).
     initial_state: u64,
 }
 
@@ -145,6 +157,16 @@ impl HotPathSeededState {
         Self {
             initial_state: splitmix64(seed ^ 0xa076_1d64_78bd_642f),
         }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn initial_state(&self) -> u64 {
+        self.initial_state
+    }
+
+    #[inline(always)]
+    pub(crate) const fn secret(&self) -> u64 {
+        (self.initial_state ^ 0xe703_7ed1_a0b4_28db) | 1
     }
 }
 
@@ -157,13 +179,13 @@ impl Default for HotPathSeededState {
 
 /// Keyed multiply-mix hasher (#12989): replaces SipHash-2-4, which cost
 /// ~13% of RX CPU in production profiles (fresh SipHasher per placement).
-/// The seed enters through a splitmix64 key schedule and every chunk is
-/// folded through splitmix64, so no constant XOR/additive difference
-/// survives a chunk — the key-pair cancellation families that broke
-/// seed-additive FxHasher, and the multiply-fold bit-63 differential,
-/// do not exist here.
+/// The seed enters through a splitmix64 key schedule producing both an initial
+/// state and a per-seed odd 64-bit secret multiplier, and every chunk is folded
+/// through 128-bit `wymix(state ^ chunk, secret)`, so no constant XOR/additive
+/// difference (including the bit-63 differential) survives a chunk.
 pub(crate) struct KeyedFxHasher {
     state: u64,
+    secret: u64,
 }
 
 #[inline]
@@ -173,24 +195,19 @@ const fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-const KEYED_FX_K: u64 = 0x9e37_79b9_7f4a_7c15;
+const KEYED_FX_FINISH_SALT: u64 = 0x8ebc_6af0_9c88_c6e3;
 
 impl KeyedFxHasher {
-    #[inline]
+    #[inline(always)]
     fn fold(&mut self, chunk: u64) {
-        // splitmix64 per chunk: a pure odd-K multiply fold keeps an
-        // XOR-difference differential (bit63 -> rotated constant cancels
-        // in the next fold), giving seed-independent collision families
-        // for v6 u128 writes. The xor-shift/multiply cascade destroys
-        // constant differences every chunk.
-        self.state = splitmix64(self.state ^ chunk ^ KEYED_FX_K);
+        self.state = wymix(self.state ^ chunk, self.secret);
     }
 }
 
 impl std::hash::Hasher for KeyedFxHasher {
-    #[inline]
+    #[inline(always)]
     fn finish(&self) -> u64 {
-        splitmix64(self.state)
+        wymix(self.state, self.secret ^ KEYED_FX_FINISH_SALT)
     }
 
     #[inline]
@@ -240,6 +257,7 @@ impl std::hash::BuildHasher for HotPathSeededState {
     fn build_hasher(&self) -> Self::Hasher {
         KeyedFxHasher {
             state: self.initial_state,
+            secret: self.secret(),
         }
     }
 }
@@ -317,5 +335,15 @@ mod keyed_fx_adversarial_tests {
         assert!(collisions < seeds.len(), "differential pair collides for every seed");
         assert_ne!(hash_bytes(42, &a), hash_bytes(43, &a), "hash must depend on seed");
         assert_eq!(hash_bytes(42, &a), hash_bytes(42, &a), "hash must be deterministic per seed");
+
+        // Stronger multi-seed check for keyed wymix: zero collisions across 64 seeds.
+        let multi_collisions = (1u64..=64)
+            .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .filter(|&s| hash_bytes(s, &a) == hash_bytes(s, &b))
+            .count();
+        assert_eq!(
+            multi_collisions, 0,
+            "wymix v6 bit-63 differential pair must not collide across seeds"
+        );
     }
 }

@@ -2008,3 +2008,124 @@ proptest::proptest! {
         }
     }
 }
+
+#[test]
+fn cos_flow_fair_delay_cap_matches_u128_formula() {
+    let ref_delay_cap = |rate: u64| -> u64 {
+        let delay_rate = if rate == 0 {
+            COS_FLOW_FAIR_UNSHAPED_DRAIN_RATE_BYTES
+        } else {
+            rate
+        };
+        ((delay_rate as u128) * (COS_FLOW_FAIR_MAX_QUEUE_DELAY_NS as u128) / 1_000_000_000u128)
+            as u64
+    };
+    for rate in [
+        0u64,
+        1,
+        199,
+        200,
+        201,
+        125_000,
+        125_000_000,
+        1_250_000_000,
+        3_125_000_000,
+        12_500_000_000,
+        u64::MAX - 1,
+        u64::MAX,
+    ] {
+        assert_eq!(
+            cos_flow_fair_delay_cap_bytes(rate),
+            ref_delay_cap(rate),
+            "delay_cap mismatch for rate={rate}"
+        );
+    }
+}
+
+#[test]
+fn cos_admission_limits_memo_is_bit_exact_and_invalidates_on_every_input() {
+    let mut root = test_cos_runtime_with_queues(
+        25_000_000_000 / 8,
+        vec![CoSQueueConfig {
+            queue_id: 2,
+            forwarding_class: "memo-check".into(),
+            priority: 2,
+            transmit_rate_bytes: 1_000_000_000 / 8,
+            guarantee_enabled: true,
+            exact: true,
+            surplus_sharing: false,
+            equal_flow_enforcement: false,
+            equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
+            surplus_weight: 1,
+            buffer_bytes: 4_000_000,
+            codel_target_ns: 0,
+        }],
+    );
+    let queue = &mut root.queues[0];
+    enable_test_flow_fair(queue);
+    queue.config.shared_exact = true;
+    test_flow_fair_state_mut(queue).active_flow_buckets = 2;
+    test_flow_fair_state_mut(queue).flow_bucket_bytes[0] = 1_500;
+    test_flow_fair_state_mut(queue).flow_bucket_bytes[1] = 1_500;
+
+    // Warm memo on active bucket 0 (prospective = 2), then confirm memo hit.
+    let first = cos_admission_limits_fused(queue, 0, 4);
+    assert!(test_flow_fair_state(queue).admission_limits_cache.get().valid);
+    let second = cos_admission_limits_fused(queue, 0, 4);
+    assert_eq!(first, second);
+    assert_eq!(
+        second.1,
+        cos_queue_flow_share_limit_with_active_shards(queue, second.0, 0, 4)
+    );
+
+    // #704: switching to empty bucket 5 changes prospective (2 -> 3); memo MUST miss.
+    let empty_bucket = cos_admission_limits_fused(queue, 5, 4);
+    assert_eq!(
+        test_flow_fair_state(queue)
+            .admission_limits_cache
+            .get()
+            .prospective,
+        3
+    );
+    assert_eq!(
+        empty_bucket.1,
+        cos_queue_flow_share_limit_with_active_shards(queue, empty_bucket.0, 5, 4)
+    );
+
+    // Changing active_shards (4 -> 2) MUST invalidate memo.
+    let shards2 = cos_admission_limits_fused(queue, 0, 2);
+    assert_eq!(
+        shards2.1,
+        cos_queue_flow_share_limit_with_active_shards(queue, shards2.0, 0, 2)
+    );
+    assert_ne!(shards2, first);
+
+    queue.config.buffer_bytes = 8_000_000;
+    for b in 0..16 {
+        test_flow_fair_state_mut(queue).flow_bucket_bytes[b] = 1_500;
+    }
+    test_flow_fair_state_mut(queue).active_flow_buckets = 16;
+    queue.config.transmit_rate_bytes = 1_000_000_000 / 8;
+    let rate1g = cos_admission_limits_fused(queue, 0, 2);
+    assert_eq!(
+        rate1g.1,
+        cos_queue_flow_share_limit_with_active_shards(queue, rate1g.0, 0, 2)
+    );
+
+    queue.config.transmit_rate_bytes = 25_000_000_000 / 8;
+    let rate25g = cos_admission_limits_fused(queue, 0, 2);
+    assert_eq!(
+        rate25g.1,
+        cos_queue_flow_share_limit_with_active_shards(queue, rate25g.0, 0, 2)
+    );
+    assert_ne!(rate25g, rate1g);
+
+    // Toggling shared_exact MUST invalidate memo.
+    queue.config.shared_exact = false;
+    let owner_local = cos_admission_limits_fused(queue, 0, 2);
+    assert_eq!(owner_local.0, cos_flow_aware_buffer_limit(queue, 0));
+    assert_eq!(
+        owner_local.1,
+        cos_queue_flow_share_limit_with_active_shards(queue, owner_local.0, 0, 2)
+    );
+}

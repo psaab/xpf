@@ -17,7 +17,7 @@ use super::super::checksum::{
     adjust_zero_checksum_illegal, l4_checksum_field_delta_v4, l4_udp_checksum_optional,
     ChecksumFamily,
 };
-use crate::afxdp::{RewriteDescriptor, UserspaceDpMeta, PROTO_TCP, PROTO_UDP};
+use crate::afxdp::{RewriteDescriptor, PROTO_TCP, PROTO_UDP};
 use crate::ip_proto::has_l4_ports;
 use std::net::IpAddr;
 
@@ -35,7 +35,7 @@ use std::net::IpAddr;
 pub(in crate::afxdp::frame) fn validate_rewrite_descriptor_ipv4(
     l3_payload: &[u8],
     skip_ttl: bool,
-    meta: UserspaceDpMeta,
+    protocol: u8,
     expected_ports: Option<(u16, u16)>,
     fold_l4_csum: bool,
 ) -> Option<(usize, Option<usize>)> {
@@ -54,7 +54,7 @@ pub(in crate::afxdp::frame) fn validate_rewrite_descriptor_ipv4(
     // checksum field before the eth commit so a short packet cannot half-apply
     // its address/port and IPv4-header rewrites.
     let l4_checksum_field_offset = if fold_l4_csum {
-        if let Some(delta) = l4_checksum_field_delta_v4(meta.protocol) {
+        if let Some(delta) = l4_checksum_field_delta_v4(protocol) {
             let field_offset = ihl + delta;
             if l3_payload.len() < field_offset + 2 {
                 return None;
@@ -70,7 +70,7 @@ pub(in crate::afxdp::frame) fn validate_rewrite_descriptor_ipv4(
     // Port validation (DMA race guard).
     // If ports don't match, fall back to generic path for repair.
     if let Some((exp_src, exp_dst)) = expected_ports {
-        if matches!(meta.protocol, PROTO_TCP | PROTO_UDP) && l3_payload.len() >= ihl + 4 {
+        if matches!(protocol, PROTO_TCP | PROTO_UDP) && l3_payload.len() >= ihl + 4 {
             let cur_src = u16::from_be_bytes([l3_payload[ihl], l3_payload[ihl + 1]]);
             let cur_dst = u16::from_be_bytes([l3_payload[ihl + 2], l3_payload[ihl + 3]]);
             if cur_src != exp_src || cur_dst != exp_dst {
@@ -94,9 +94,23 @@ pub(in crate::afxdp::frame) fn apply_rewrite_descriptor_ipv4(
     l4_checksum_field_offset: Option<usize>,
     skip_ttl: bool,
     apply_nat: bool,
-    meta: UserspaceDpMeta,
+    protocol: u8,
     rd: &RewriteDescriptor,
 ) {
+    // Fast no-NAT routed branch: TTL-1 + 1-step IPv4 header checksum update
+    // (proven byte-exact across all 65,536 old_csum values vs the 2-step fold,
+    // preserving #1838/#1839/#1840 P-N3 parity).
+    if !apply_nat || !rd.has_nat() {
+        if !skip_ttl {
+            packet[ip + 8] -= 1;
+            let old_csum = u16::from_be_bytes([packet[ip + 10], packet[ip + 11]]);
+            let sum = ((!old_csum as u32) & 0xffff) + 0xFEFF;
+            let new_csum = !(((sum & 0xffff) + (sum >> 16)) as u16);
+            packet[ip + 10..ip + 12].copy_from_slice(&new_csum.to_be_bytes());
+        }
+        return;
+    }
+
     let l4 = ip + rel_l4;
 
     // NAT: direct byte writes for IP addresses (#963 PR-B
@@ -104,13 +118,11 @@ pub(in crate::afxdp::frame) fn apply_rewrite_descriptor_ipv4(
     // matching keeps conditional logic visible at the call
     // site and lets the `#[inline(always)]` helpers fold
     // into a single MOV/MOVB instruction.
-    if apply_nat {
-        if let Some(IpAddr::V4(new_src)) = rd.rewrite_src_ip {
-            write_ipv4_src(packet, ip, new_src);
-        }
-        if let Some(IpAddr::V4(new_dst)) = rd.rewrite_dst_ip {
-            write_ipv4_dst(packet, ip, new_dst);
-        }
+    if let Some(IpAddr::V4(new_src)) = rd.rewrite_src_ip {
+        write_ipv4_src(packet, ip, new_src);
+    }
+    if let Some(IpAddr::V4(new_dst)) = rd.rewrite_dst_ip {
+        write_ipv4_dst(packet, ip, new_dst);
     }
 
     // NAT: direct byte writes for L4 ports.
@@ -122,7 +134,7 @@ pub(in crate::afxdp::frame) fn apply_rewrite_descriptor_ipv4(
     // leaves `rewrite_src_port` unset for these, but this guard mirrors
     // the generic rewriter's TCP|UDP gate so neither path can corrupt a
     // tunnel header even if a stale descriptor still carries a port.
-    if apply_nat && has_l4_ports(meta.protocol) {
+    if has_l4_ports(protocol) {
         if let Some(new_sport) = rd.rewrite_src_port {
             write_l4_src_port(packet, l4, new_sport);
         }
@@ -139,9 +151,7 @@ pub(in crate::afxdp::frame) fn apply_rewrite_descriptor_ipv4(
     // IP header checksum: precomputed NAT delta + TTL-1 delta.
     let old_csum = u16::from_be_bytes([packet[ip + 10], packet[ip + 11]]);
     let mut sum = (!old_csum as u32) & 0xffff;
-    if apply_nat {
-        sum += rd.ip_csum_delta as u32;
-    }
+    sum += rd.ip_csum_delta as u32;
     if !skip_ttl {
         // TTL-1 delta is always 0xFEFF in one's complement arithmetic
         sum += 0xFEFF;
@@ -154,14 +164,14 @@ pub(in crate::afxdp::frame) fn apply_rewrite_descriptor_ipv4(
     packet[ip + 10..ip + 12].copy_from_slice(&new_csum.to_be_bytes());
 
     // L4 checksum: precomputed delta covers IP + port changes.
-    if apply_nat && rd.l4_csum_delta != 0 {
+    if rd.l4_csum_delta != 0 {
         if let Some(field_offset) = l4_checksum_field_offset {
             let l4_csum_off = ip + field_offset;
             debug_assert!(packet.len() >= l4_csum_off + 2);
             let old_l4_csum =
                 u16::from_be_bytes([packet[l4_csum_off], packet[l4_csum_off + 1]]);
             // Skip IPv4 UDP checksum update if zero (no checksum, RFC 768).
-            if !l4_udp_checksum_optional(meta.protocol, ChecksumFamily::V4) || old_l4_csum != 0 {
+            if !l4_udp_checksum_optional(protocol, ChecksumFamily::V4) || old_l4_csum != 0 {
                 let mut l4sum = (!old_l4_csum as u32) & 0xffff;
                 l4sum += rd.l4_csum_delta as u32;
                 // Branchless 2-step fold: `l4sum <= 0x1fffe`, so two steps are exact.
@@ -169,7 +179,7 @@ pub(in crate::afxdp::frame) fn apply_rewrite_descriptor_ipv4(
                 l4sum = (l4sum & 0xffff) + (l4sum >> 16);
                 let new_l4 = !(l4sum as u16);
                 let final_csum =
-                    if new_l4 == 0 && adjust_zero_checksum_illegal(meta.protocol, ChecksumFamily::V4) {
+                    if new_l4 == 0 && adjust_zero_checksum_illegal(protocol, ChecksumFamily::V4) {
                         0xFFFFu16
                     } else {
                         new_l4

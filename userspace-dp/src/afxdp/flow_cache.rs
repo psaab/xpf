@@ -183,6 +183,17 @@ pub(super) struct RewriteDescriptor {
 }
 
 impl RewriteDescriptor {
+    /// True when this descriptor carries any NAT address/port/checksum mutation.
+    #[inline(always)]
+    pub(super) fn has_nat(&self) -> bool {
+        self.rewrite_src_ip.is_some()
+            || self.rewrite_dst_ip.is_some()
+            || self.rewrite_src_port.is_some()
+            || self.rewrite_dst_port.is_some()
+            || self.ip_csum_delta != 0
+            || self.l4_csum_delta != 0
+    }
+
     /// Pre-encode the constant Ethernet (+ optional 802.1Q VLAN) header once at
     /// flow-cache seed time so per-packet descriptor commit writes all 14 or 18
     /// bytes with one `copy_nonoverlapping`.
@@ -456,6 +467,21 @@ pub(super) struct FlowCacheEntry {
     pub(super) backing_fwd_handle_hint: std::cell::Cell<u32>,
 }
 
+/// Per-flow post-admission neighbor-learn memo stored inside `DestOwnerMemo`.
+/// Tracks both negative (off-link) verdicts and positive (on-link fresh learn)
+/// snapshots keyed on `ForwardingState::publish_epoch != 0`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct FlowNeighborLearnMemo {
+    pub(super) forwarding_epoch: u64,
+    pub(super) last_refresh_ns: u64,
+    pub(super) epochs: [u32; 2],
+    pub(super) shard_indices: [u16; 2],
+    pub(super) ingress_vlan_id: u16,
+    pub(super) src_mac: [u8; 6],
+    pub(super) has_alias: bool,
+    pub(super) is_off_link: bool,
+}
+
 /// #18534 + Phase 4: per-snapshot (`ForwardingState::publish_epoch`) memos on
 /// a cached flow entry. `publish_epoch == 0` (unpublished test fixtures mutated
 /// in place) is NEVER memoized; live HA activeness is NEVER memoized.
@@ -465,6 +491,7 @@ pub(super) struct DestOwnerMemo {
     dest_owner: std::cell::Cell<(u64, std::net::IpAddr, i32)>,
     egress_meta: std::cell::Cell<(u64, i32, u32)>,
     transit_class_ok: std::cell::Cell<(u64, u32)>,
+    neighbor_learn: std::cell::Cell<FlowNeighborLearnMemo>,
 }
 
 impl Default for DestOwnerMemo {
@@ -477,6 +504,7 @@ impl Default for DestOwnerMemo {
             )),
             egress_meta: std::cell::Cell::new((0, 0, 0)),
             transit_class_ok: std::cell::Cell::new((0, 0)),
+            neighbor_learn: std::cell::Cell::new(FlowNeighborLearnMemo::default()),
         }
     }
 }
@@ -576,6 +604,85 @@ impl FlowCacheEntry {
             self.dest_owner_memo
                 .transit_class_ok
                 .set((epoch, transit_domain));
+        }
+    }
+
+    /// True when post-admission neighbor learning for this flow's `(ingress_ifindex,
+    /// ingress_vlan_id, src_ip, src_mac)` can be safely skipped under the current
+    /// published forwarding snapshot and neighbor shard epochs:
+    /// - Negative memo: `src_ip` is off-link under `forwarding.publish_epoch != 0`.
+    /// - Positive memo: same `src_mac`, within `RX_LEARNED_NEIGHBOR_REFRESH_INTERVAL_NS`,
+    ///   and unchanged `shard_mac_epoch` on all learned neighbor shards (#18533).
+    /// Unpublished snapshots (`publish_epoch == 0`) NEVER hit.
+    #[inline]
+    pub(super) fn neighbor_learn_memo_hit(
+        &self,
+        forwarding: &ForwardingState,
+        dynamic_neighbors: &super::ShardedNeighborMap,
+        ingress_vlan_id: u16,
+        src_mac: [u8; 6],
+        now_ns: u64,
+    ) -> bool {
+        let epoch = forwarding.publish_epoch;
+        if epoch == 0 {
+            return false;
+        }
+        let memo = self.dest_owner_memo.neighbor_learn.get();
+        if memo.forwarding_epoch != epoch || memo.ingress_vlan_id != ingress_vlan_id {
+            return false;
+        }
+        if memo.is_off_link {
+            return true;
+        }
+        if memo.src_mac != src_mac
+            || now_ns.saturating_sub(memo.last_refresh_ns)
+                >= super::sharded_neighbor::RX_LEARNED_NEIGHBOR_REFRESH_INTERVAL_NS
+        {
+            return false;
+        }
+        dynamic_neighbors.shard_mac_epoch(memo.shard_indices[0] as usize) == memo.epochs[0]
+            && (!memo.has_alias
+                || dynamic_neighbors.shard_mac_epoch(memo.shard_indices[1] as usize)
+                    == memo.epochs[1])
+    }
+
+    #[inline]
+    pub(super) fn record_neighbor_learn_off_link(
+        &self,
+        forwarding: &ForwardingState,
+        ingress_vlan_id: u16,
+    ) {
+        let epoch = forwarding.publish_epoch;
+        if epoch != 0 {
+            self.dest_owner_memo.neighbor_learn.set(FlowNeighborLearnMemo {
+                forwarding_epoch: epoch,
+                ingress_vlan_id,
+                is_off_link: true,
+                ..FlowNeighborLearnMemo::default()
+            });
+        }
+    }
+
+    #[inline]
+    pub(super) fn record_neighbor_learn_fresh(
+        &self,
+        forwarding: &ForwardingState,
+        dedup: &super::LearnedNeighborDedup,
+        ingress_vlan_id: u16,
+        src_mac: [u8; 6],
+    ) {
+        let epoch = forwarding.publish_epoch;
+        if epoch != 0 && dedup.forwarding_epoch == epoch {
+            self.dest_owner_memo.neighbor_learn.set(FlowNeighborLearnMemo {
+                forwarding_epoch: epoch,
+                last_refresh_ns: dedup.last_refresh_ns,
+                epochs: dedup.epochs,
+                shard_indices: dedup.shard_indices,
+                ingress_vlan_id,
+                src_mac,
+                has_alias: dedup.logical_alias_ifindex != 0,
+                is_off_link: false,
+            });
         }
     }
 
@@ -1380,6 +1487,9 @@ pub(super) struct FlowCache {
     /// miss without evicting it, so a held packet never costs the next
     /// current packet a slow-path trip (seat W).
     pub(super) held_compare_only: bool,
+    /// Pre-mixed per-process keyed hash state cached inside the worker-owned
+    /// `FlowCache` to eliminate per-packet `OnceLock` + key-schedule overhead.
+    hash_state: crate::hot_hash_seed::HotPathSeededState,
 }
 
 impl FlowCache {
@@ -1400,6 +1510,7 @@ impl FlowCache {
             current_epoch: 1,
             scheduler_expired: false,
             held_compare_only: false,
+            hash_state: crate::hot_hash_seed::HotPathSeededState::default(),
         }
     }
 
@@ -1488,13 +1599,18 @@ impl FlowCache {
         let limit = limit.min(FLOW_CACHE_SIZE);
         let mut active = 0u32;
         let mut truncated = false;
-        let mut rows = Vec::with_capacity(limit.min(64));
         let mut cos_counts = BTreeMap::<(i32, u8), u32>::new();
+        // Lightweight candidate list so when `active > limit` we select the
+        // top-`limit` flows by `observed_bytes` (so elephant flows are never
+        // hidden behind mice in `flow_worker_map`) and only build
+        // `FlowCacheDebugEntry` for the winning `<= limit` rows.
+        let mut candidates: Vec<(usize, u64, u16, Option<u8>)> =
+            Vec::with_capacity(limit.min(64));
         // Copy the epoch to a local: the age math must run inside the
         // `iter_mut` borrow below, where `self.active_entry_age` (a
         // `&self` method) is not callable.
         let current_epoch = self.current_epoch;
-        for slot in self.entries.iter_mut() {
+        for (slot_idx, slot) in self.entries.iter_mut().enumerate() {
             let Some(entry) = slot else {
                 continue;
             };
@@ -1525,10 +1641,25 @@ impl FlowCache {
                 let count = cos_counts.entry(key).or_insert(0);
                 *count = count.saturating_add(1);
             }
-            if rows.len() >= limit {
+            if limit == 0 {
                 truncated = true;
                 continue;
             }
+            candidates.push((slot_idx, entry.observed_bytes, age_epochs, effective_queue_id));
+        }
+        if limit > 0 && candidates.len() > limit {
+            truncated = true;
+            candidates.select_nth_unstable_by(limit - 1, |a, b| {
+                b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+            });
+            candidates.truncate(limit);
+            candidates.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        }
+        let mut rows = Vec::with_capacity(candidates.len());
+        for (slot_idx, _observed_bytes, age_epochs, effective_queue_id) in candidates {
+            let Some(entry) = self.entries[slot_idx].as_ref() else {
+                continue;
+            };
             let forward_wire = forward_wire_key(&entry.key, entry.decision.nat);
             let reverse_canonical = reverse_canonical_key(&entry.key, entry.decision.nat);
             rows.push(FlowCacheDebugEntry {
@@ -1560,16 +1691,6 @@ impl FlowCache {
     }
 
     /// Set index = low bits of a per-process keyed multiply-mix hash over the flow key.
-    ///
-    /// #2364/#12603: the set index is keyed by the attacker-controllable
-    /// 5-tuple + ingress ifindex; an unkeyed or seed-additive FxHasher lets
-    /// an off-box sender precompute a fixed collision family and force
-    /// steady 4-way eviction churn. Use `HotPathSeededState` so the secret
-    /// participates nonlinearly in the keyed hash. The seed is WORKER/PROCESS-LOCAL:
-    /// The flow cache is never synced or part of a wire protocol, and the
-    /// seed remains stable for the process lifetime, so each flow maps to one
-    /// set. Masking and the 4-way layout are
-    /// unchanged; the per-packet hash remains allocation-free.
     #[inline]
     pub(super) fn set_index(key: &crate::session::SessionKey, ingress_ifindex: i32) -> usize {
         Self::set_index_seeded(
@@ -1579,21 +1700,83 @@ impl FlowCache {
         )
     }
 
+    #[inline(always)]
+    fn set_index_for_cache(
+        &self,
+        key: &crate::session::SessionKey,
+        ingress_ifindex: i32,
+    ) -> usize {
+        Self::set_index_with_state(self.hash_state, key, ingress_ifindex)
+    }
+
     /// Seed-parameterized core of `set_index`. Split out so adversarial
     /// tests can pin the seed and assert (a) intra-seed stability and
     /// (b) cross-seed reshuffling of the set distribution. Production
-    /// always calls through `set_index`, which supplies the per-boot
-    /// process seed.
+    /// always calls through `set_index_for_cache` / `set_index`, which
+    /// supply the per-boot process seed.
     #[inline]
     pub(super) fn set_index_seeded(
         seed: u64,
         key: &crate::session::SessionKey,
         ingress_ifindex: i32,
     ) -> usize {
+        Self::set_index_with_state(
+            crate::hot_hash_seed::HotPathSeededState::new(seed),
+            key,
+            ingress_ifindex,
+        )
+    }
+
+    #[inline(always)]
+    fn set_index_with_state(
+        state: crate::hot_hash_seed::HotPathSeededState,
+        key: &crate::session::SessionKey,
+        ingress_ifindex: i32,
+    ) -> usize {
+        use crate::hot_hash_seed::wymix;
+        use crate::session::TunnelDiscriminator;
+        use std::net::IpAddr;
+        if let (IpAddr::V4(src), IpAddr::V4(dst)) = (key.src_ip, key.dst_ip) {
+            #[cfg(test)]
+            crate::session::SESSION_KEY_HASHES_FOR_TEST
+                .with(|count| count.set(count.get() + 1));
+            let secret = state.secret();
+            let w0 = (u32::from_ne_bytes(src.octets()) as u64)
+                | ((u32::from_ne_bytes(dst.octets()) as u64) << 32);
+            let w1 = (key.src_port as u64)
+                | ((key.dst_port as u64) << 16)
+                | ((key.routing_domain as u64) << 32);
+            let h = wymix(state.initial_state() ^ w0, secret);
+            let h = wymix(h ^ w1, secret);
+            let h = if matches!(key.discriminator, TunnelDiscriminator::None) {
+                let w2 = (key.addr_family as u64)
+                    | ((key.protocol as u64) << 8)
+                    | (0x44u64 << 24)
+                    | ((ingress_ifindex as u32 as u64) << 32);
+                wymix(h ^ w2, secret)
+            } else {
+                let (disc_tag, disc_val) = match key.discriminator {
+                    TunnelDiscriminator::None => (0u8, 0u32),
+                    TunnelDiscriminator::Unkeyed => (1, 0),
+                    TunnelDiscriminator::Keyed(k) => (2, k),
+                    TunnelDiscriminator::Pptp(p) => (3, p),
+                    TunnelDiscriminator::Ipsec(id) => (4, id),
+                    TunnelDiscriminator::Unparseable => (5, 0),
+                };
+                let w2 = (key.addr_family as u64)
+                    | ((key.protocol as u64) << 8)
+                    | ((disc_tag as u64) << 16)
+                    | (0x44u64 << 24)
+                    | ((disc_val as u64) << 32);
+                let h = wymix(h ^ w2, secret);
+                wymix(h ^ (ingress_ifindex as u32 as u64), secret)
+            };
+            return h as usize & FLOW_CACHE_SET_MASK;
+        }
         use std::hash::{BuildHasher, Hash, Hasher};
-        let mut hasher = crate::hot_hash_seed::HotPathSeededState::new(seed).build_hasher();
+        let mut hasher = state.build_hasher();
         key.hash(&mut hasher);
-        (ingress_ifindex as u32).hash(&mut hasher);
+        hasher.write_u32(ingress_ifindex as u32);
         hasher.finish() as usize & FLOW_CACHE_SET_MASK
     }
 
@@ -1837,7 +2020,7 @@ impl FlowCache {
         } else {
             lookup.ingress_ifindex
         };
-        let set = Self::set_index(key, ingress_ifindex);
+        let set = self.set_index_for_cache(key, ingress_ifindex);
         let base = set * FLOW_CACHE_WAYS;
         // Key-first, generation-second: scan the set for a key match.
         // A key-match with stale generation is a guaranteed-bad cache
@@ -2024,7 +2207,7 @@ impl FlowCache {
         // its first cache hit refreshes it. A re-inserted (re-resolved)
         // entry carries no stale served stamp from the previous decision.
         entry.descriptor.last_queue_id = entry.descriptor.tx_selection.queue_id;
-        let set = Self::set_index(&entry.key, entry.ingress_ifindex);
+        let set = self.set_index_for_cache(&entry.key, entry.ingress_ifindex);
         let base = set * FLOW_CACHE_WAYS;
         // Dedup-on-insert: if this set already holds the same key
         // (e.g. a stale entry that the caller is about to overwrite
@@ -2127,7 +2310,7 @@ impl FlowCache {
         } else {
             ingress_ifindex
         };
-        let set = Self::set_index(key, ingress_ifindex);
+        let set = self.set_index_for_cache(key, ingress_ifindex);
         let base = set * FLOW_CACHE_WAYS;
         for way in 0..FLOW_CACHE_WAYS {
             let entry_idx = base + way;

@@ -226,6 +226,132 @@ pub(in crate::afxdp) fn record_zone_traffic(
     });
 }
 
+const BATCH_ZONE_COALESCER_SLOTS: usize = 8;
+
+#[derive(Clone, Copy, Default)]
+struct BatchZoneSlotAccum {
+    slot: u8,
+    ingress_packets: u32,
+    egress_packets: u32,
+    ingress_bytes: u64,
+    egress_bytes: u64,
+}
+
+/// Stack-local per-RX-batch zone traffic coalescer mirroring
+/// `PolicyHitCoalescer`. Eliminates per-packet TLS + `RefCell::borrow_mut`
+/// overhead on the established forwarding hot path by accumulating per-slot
+/// packet/byte deltas in a small inline array and folding into `ZONE_PENDING`
+/// once per batch (and on `Drop` as a safety net).
+#[derive(Default)]
+pub(in crate::afxdp) struct BatchZoneTrafficCoalescer {
+    len: usize,
+    entries: [BatchZoneSlotAccum; BATCH_ZONE_COALESCER_SLOTS],
+}
+
+impl BatchZoneTrafficCoalescer {
+    #[inline]
+    pub(in crate::afxdp) fn record(
+        &mut self,
+        slot_map: &ZoneSlotMap,
+        ingress_zone_id: u32,
+        egress_zone_id: u32,
+        packet_bytes: u64,
+    ) {
+        let ingress_slot = slot_map.slot_of(ingress_zone_id);
+        let egress_slot = slot_map.slot_of(egress_zone_id);
+        if ingress_slot == 0 && egress_slot == 0 {
+            return;
+        }
+        if ingress_slot != 0 {
+            self.add_slot(ingress_slot, false, packet_bytes);
+        }
+        if egress_slot != 0 {
+            self.add_slot(egress_slot, true, packet_bytes);
+        }
+    }
+
+    #[inline]
+    fn add_slot(&mut self, slot: u8, is_egress: bool, packet_bytes: u64) {
+        for entry in &mut self.entries[..self.len] {
+            if entry.slot == slot {
+                if is_egress {
+                    entry.egress_packets = entry.egress_packets.saturating_add(1);
+                    entry.egress_bytes = entry.egress_bytes.saturating_add(packet_bytes);
+                } else {
+                    entry.ingress_packets = entry.ingress_packets.saturating_add(1);
+                    entry.ingress_bytes = entry.ingress_bytes.saturating_add(packet_bytes);
+                }
+                return;
+            }
+        }
+        if self.len == BATCH_ZONE_COALESCER_SLOTS {
+            self.flush();
+        }
+        let idx = self.len;
+        self.len = idx + 1;
+        self.entries[idx] = if is_egress {
+            BatchZoneSlotAccum {
+                slot,
+                ingress_packets: 0,
+                egress_packets: 1,
+                ingress_bytes: 0,
+                egress_bytes: packet_bytes,
+            }
+        } else {
+            BatchZoneSlotAccum {
+                slot,
+                ingress_packets: 1,
+                egress_packets: 0,
+                ingress_bytes: packet_bytes,
+                egress_bytes: 0,
+            }
+        };
+    }
+
+    #[inline]
+    pub(in crate::afxdp) fn flush(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        self.flush_nonempty();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_nonempty(&mut self) {
+        let count = self.len;
+        self.len = 0;
+        ZONE_PENDING.with(|pending| {
+            let mut p = pending.borrow_mut();
+            for entry in &self.entries[..count] {
+                let s = entry.slot as usize;
+                if entry.ingress_packets != 0 {
+                    p.deltas[s].ingress_packets = p.deltas[s]
+                        .ingress_packets
+                        .saturating_add(u64::from(entry.ingress_packets));
+                    p.deltas[s].ingress_bytes =
+                        p.deltas[s].ingress_bytes.saturating_add(entry.ingress_bytes);
+                    p.touched_slots |= 1u64 << s;
+                }
+                if entry.egress_packets != 0 {
+                    p.deltas[s].egress_packets = p.deltas[s]
+                        .egress_packets
+                        .saturating_add(u64::from(entry.egress_packets));
+                    p.deltas[s].egress_bytes =
+                        p.deltas[s].egress_bytes.saturating_add(entry.egress_bytes);
+                    p.touched_slots |= 1u64 << s;
+                }
+            }
+        });
+    }
+}
+
+impl Drop for BatchZoneTrafficCoalescer {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 /// Fold this worker's coalesced traffic deltas (lock-free, #5163; see
 /// [`crate::afxdp::zone_slot_counters::ZoneSlotStore::fold_pending`]).
 pub(in crate::afxdp) fn flush_recorded_zone_counters(
@@ -786,6 +912,45 @@ mod tests {
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].ingress_packets, 1);
         assert_eq!(snap[0].egress_packets, 1);
+    }
+
+    #[test]
+    fn batch_zone_traffic_coalescer_coalesces_and_flushes_overflow_slots() {
+        let zone_ids: Vec<u32> = (1..=12).collect();
+        // Drain any leftover TLS deltas on this thread into a throwaway store.
+        {
+            let scratch_store = ZoneCounterStore::default();
+            let scratch_flood = FloodCounterStore::default();
+            let (smap, scaches) = build_map(&zone_ids, &scratch_store, &scratch_flood);
+            flush(&scratch_store, &smap, &scaches);
+        }
+        let store = ZoneCounterStore::default();
+        let flood_store = FloodCounterStore::default();
+        let (map, caches) = build_map(&zone_ids, &store, &flood_store);
+
+        {
+            let mut coalescer = BatchZoneTrafficCoalescer::default();
+            // 10 packets on the same (1 -> 2) pair coalesce in place without touching TLS.
+            for _ in 0..10 {
+                coalescer.record(&map, 1, 2, 1500);
+            }
+            // Touch > BATCH_ZONE_COALESCER_SLOTS (8) distinct zones to force inline overflow flush.
+            for z in 3..=11u32 {
+                coalescer.record(&map, z, z + 1, 100);
+            }
+            // Drop safety net flushes the remaining inline slots into TLS ZONE_PENDING.
+        }
+        flush(&store, &map, &caches);
+        let rows = snap(&store);
+        let find = |z: u32| rows.iter().find(|r| r.zone_id == z).unwrap();
+        assert_eq!(find(1).ingress_packets, 10);
+        assert_eq!(find(1).ingress_bytes, 15_000);
+        assert_eq!(find(2).egress_packets, 10);
+        assert_eq!(find(2).egress_bytes, 15_000);
+        assert_eq!(find(3).ingress_packets, 1);
+        assert_eq!(find(12).egress_packets, 1);
+        assert_eq!(find(6).ingress_packets, 1);
+        assert_eq!(find(6).egress_packets, 1);
     }
 }
 

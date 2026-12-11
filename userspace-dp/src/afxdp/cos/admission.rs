@@ -6,7 +6,8 @@
 
 use crate::afxdp::tx_frame_capacity;
 use crate::afxdp::types::{
-    CoSInterfaceRuntime, CoSPendingTxItem, CoSQueueRuntime, FlowFairState, WorkerCoSQueueFastPath,
+    CoSAdmissionLimitsCache, CoSInterfaceRuntime, CoSPendingTxItem, CoSQueueRuntime,
+    FlowFairState, WorkerCoSQueueFastPath,
 };
 use crate::afxdp::umem::MmapArea;
 
@@ -49,6 +50,22 @@ pub(in crate::afxdp) const COS_FLOW_FAIR_MAX_QUEUE_DELAY_NS: u64 = 5_000_000;
 // Compile-time sanity: must be at least 1 ms. Below that TCP has
 // no room to grow cwnd past a handful of packets.
 const _: () = assert!(COS_FLOW_FAIR_MAX_QUEUE_DELAY_NS >= 1_000_000);
+const _: () = assert!(1_000_000_000 % COS_FLOW_FAIR_MAX_QUEUE_DELAY_NS == 0);
+const COS_FLOW_FAIR_DELAY_CAP_DIVISOR: u64 = 1_000_000_000 / COS_FLOW_FAIR_MAX_QUEUE_DELAY_NS;
+
+/// Exact latency-envelope buffer ceiling for `transmit_rate_bytes` without
+/// `u128` division (`__udivti3`). Because `COS_FLOW_FAIR_MAX_QUEUE_DELAY_NS`
+/// divides `1_000_000_000` evenly (`200`), `floor(delay_rate * 5_000_000 / 1e9)`
+/// equals `delay_rate / 200` identically for every `u64`.
+#[inline]
+pub(in crate::afxdp) const fn cos_flow_fair_delay_cap_bytes(transmit_rate_bytes: u64) -> u64 {
+    let delay_rate = if transmit_rate_bytes == 0 {
+        COS_FLOW_FAIR_UNSHAPED_DRAIN_RATE_BYTES
+    } else {
+        transmit_rate_bytes
+    };
+    delay_rate / COS_FLOW_FAIR_DELAY_CAP_DIVISOR
+}
 
 /// #717 hb166 T-5: assumed drain rate for the delay cap on an UNSHAPED
 /// (transparent) flow-fair queue. `transmit_rate_bytes == 0` means
@@ -315,22 +332,24 @@ pub(in crate::afxdp) fn mul_div_u64(base: u64, num: u64, den: u64) -> u64 {
 }
 
 #[inline]
+fn cos_flow_aware_buffer_from_prospective_with_delay_cap(
+    prospective: u64,
+    base: u64,
+    delay_cap: u64,
+) -> u64 {
+    base.max(prospective.saturating_mul(COS_FLOW_FAIR_MIN_SHARE_BYTES))
+        .min(delay_cap.max(base))
+}
+
+#[cfg(test)]
+#[inline]
 fn cos_flow_aware_buffer_from_prospective(
     queue: &CoSQueueRuntime,
     prospective: u64,
     base: u64,
 ) -> u64 {
-    // #717 hb166 T-5: rate 0 means "unshaped", not "zero drain rate". Anchor
-    // the delay cap to the link-rate floor when unshaped; the shaped (rate > 0)
-    // path is bit-identical.
-    let delay_rate = match queue.transmit_rate_bytes() {
-        0 => COS_FLOW_FAIR_UNSHAPED_DRAIN_RATE_BYTES,
-        rate => rate,
-    };
-    let delay_cap = ((delay_rate as u128) * (COS_FLOW_FAIR_MAX_QUEUE_DELAY_NS as u128)
-        / 1_000_000_000u128) as u64;
-    base.max(prospective.saturating_mul(COS_FLOW_FAIR_MIN_SHARE_BYTES))
-        .min(delay_cap.max(base))
+    let delay_cap = cos_flow_fair_delay_cap_bytes(queue.transmit_rate_bytes());
+    cos_flow_aware_buffer_from_prospective_with_delay_cap(prospective, base, delay_cap)
 }
 
 #[inline]
@@ -369,16 +388,19 @@ fn cos_flow_share_limit_with_stats(
 }
 
 /// Fused admission cap derivation: computes `(prospective_active, global_flows)`
-/// once per packet instead of twice across `cos_shared_exact_buffer_limit` and
-/// `cos_queue_flow_share_limit_with_active_shards`.
+/// once per packet and memoizes `(buffer_limit, flow_share_limit)` on
+/// `FlowFairState::admission_limits_cache` keyed on every dynamic and config
+/// input (`shared_exact`, `prospective`, `global_flows`, `active_shards`,
+/// `buffer_bytes`, `rate_bytes`) so steady-state packets avoid all 5 hardware
+/// divisions with 100% bit-exact parity.
 #[inline]
 pub(in crate::afxdp) fn cos_admission_limits_fused(
     queue: &CoSQueueRuntime,
     flow_bucket: usize,
     active_shards: usize,
 ) -> (u64, u64) {
-    let base = cos_effective_burst_bytes(queue.config.buffer_bytes);
-    if !queue.flow_fair() {
+    let Some(ff) = queue.flow_fair_state.as_deref() else {
+        let base = cos_effective_burst_bytes(queue.config.buffer_bytes);
         let buffer_limit = if queue.shared_exact() {
             let global_flows = queue
                 .queue_lease_v8
@@ -396,25 +418,51 @@ pub(in crate::afxdp) fn cos_admission_limits_fused(
             base
         };
         return (buffer_limit, buffer_limit);
-    }
+    };
     let prospective = cos_queue_prospective_active_flows(queue, flow_bucket);
-    let (shard_limit, global_flows) = if queue.shared_exact() {
-        let global_flows = queue
+    let shared_exact = queue.shared_exact();
+    let global_flows = if shared_exact {
+        queue
             .queue_lease_v8
             .as_ref()
             .map(|lease| u64::from(lease.v8_global_active_flows()))
-            .unwrap_or(0);
-        let limit = if global_flows > 0 {
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let buffer_bytes = queue.config.buffer_bytes;
+    let rate_bytes = queue.transmit_rate_bytes();
+    let cached = ff.admission_limits_cache.get();
+    if cached.valid
+        && cached.shared_exact == shared_exact
+        && cached.prospective == prospective
+        && cached.global_flows == global_flows
+        && cached.active_shards == active_shards
+        && cached.buffer_bytes == buffer_bytes
+        && cached.rate_bytes == rate_bytes
+    {
+        #[cfg(test)]
+        FLOW_SHARE_LIMIT_CALLS.with(|calls| calls.set(calls.get() + 1));
+        return (cached.buffer_limit, cached.flow_share_limit);
+    }
+    let delay_cap = if cached.valid && cached.rate_bytes == rate_bytes {
+        cached.delay_cap
+    } else {
+        cos_flow_fair_delay_cap_bytes(rate_bytes)
+    };
+    let base = cos_effective_burst_bytes(buffer_bytes);
+    let shard_limit = if shared_exact {
+        if global_flows > 0 {
             let denom = global_flows.max(prospective);
             mul_div_u64(base, prospective, denom).max(tx_frame_capacity() as u64)
         } else {
             cos_shared_exact_buffer_shard_limit(base, active_shards)
-        };
-        (limit, global_flows)
+        }
     } else {
-        (base, 0)
+        base
     };
-    let buffer_limit = cos_flow_aware_buffer_from_prospective(queue, prospective, shard_limit);
+    let buffer_limit =
+        cos_flow_aware_buffer_from_prospective_with_delay_cap(prospective, shard_limit, delay_cap);
     let flow_share_limit = cos_flow_share_limit_with_stats(
         queue,
         buffer_limit,
@@ -422,6 +470,18 @@ pub(in crate::afxdp) fn cos_admission_limits_fused(
         global_flows,
         active_shards,
     );
+    ff.admission_limits_cache.set(CoSAdmissionLimitsCache {
+        valid: true,
+        shared_exact,
+        prospective,
+        global_flows,
+        active_shards,
+        buffer_bytes,
+        rate_bytes,
+        delay_cap,
+        buffer_limit,
+        flow_share_limit,
+    });
     (buffer_limit, flow_share_limit)
 }
 

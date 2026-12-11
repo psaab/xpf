@@ -1277,6 +1277,35 @@ pub(in crate::afxdp) struct FlowFairState {
     pub(in crate::afxdp) recent_prev_bits: [u64; COS_FLOW_FAIR_BUCKETS / 64],
     pub(in crate::afxdp) recent_window_start_ns: u64,
     pub(in crate::afxdp) recent_active_flows: u16,
+    pub(in crate::afxdp) admission_limits_cache: std::cell::Cell<CoSAdmissionLimitsCache>,
+    pub(in crate::afxdp) bucket_cache_seed: u64,
+    pub(in crate::afxdp) bucket_cache: [CoSFlowBucketCacheSlot; COS_FLOW_BUCKET_CACHE_SLOTS],
+}
+
+/// Single-entry admission-limits memo on `FlowFairState` eliminating 5 hardware
+/// divisions per steady-state packet in `cos_admission_limits_fused`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::afxdp) struct CoSAdmissionLimitsCache {
+    pub(in crate::afxdp) valid: bool,
+    pub(in crate::afxdp) shared_exact: bool,
+    pub(in crate::afxdp) prospective: u64,
+    pub(in crate::afxdp) global_flows: u64,
+    pub(in crate::afxdp) active_shards: usize,
+    pub(in crate::afxdp) buffer_bytes: u64,
+    pub(in crate::afxdp) rate_bytes: u64,
+    pub(in crate::afxdp) delay_cap: u64,
+    pub(in crate::afxdp) buffer_limit: u64,
+    pub(in crate::afxdp) flow_share_limit: u64,
+}
+
+pub(in crate::afxdp) const COS_FLOW_BUCKET_CACHE_SLOTS: usize = 32;
+
+/// Direct-mapped IPv4 default-domain flow-bucket cache slot inside `FlowFairState`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::afxdp) struct CoSFlowBucketCacheSlot {
+    pub(in crate::afxdp) w0: u64,
+    pub(in crate::afxdp) w1: u64,
+    pub(in crate::afxdp) bucket: u16,
 }
 
 impl FlowFairState {
@@ -1309,6 +1338,9 @@ impl FlowFairState {
             recent_prev_bits: [0; COS_FLOW_FAIR_BUCKETS / 64],
             recent_window_start_ns: 0,
             recent_active_flows: 0,
+            admission_limits_cache: std::cell::Cell::new(CoSAdmissionLimitsCache::default()),
+            bucket_cache_seed: flow_hash_seed,
+            bucket_cache: [CoSFlowBucketCacheSlot::default(); COS_FLOW_BUCKET_CACHE_SLOTS],
         }
     }
 
@@ -1378,6 +1410,10 @@ impl FlowFairState {
             addr_of_mut!((*ptr).recent_prev_bits).write_bytes(0, 1);
             addr_of_mut!((*ptr).recent_window_start_ns).write(0);
             addr_of_mut!((*ptr).recent_active_flows).write(0);
+            addr_of_mut!((*ptr).admission_limits_cache)
+                .write(std::cell::Cell::new(CoSAdmissionLimitsCache::default()));
+            addr_of_mut!((*ptr).bucket_cache_seed).write(flow_hash_seed);
+            addr_of_mut!((*ptr).bucket_cache).write_bytes(0, 1);
 
             // POD ring (`[u16; N]` + two `u16`); `Default` == all-zero, so
             // zero in place to avoid an 8 KB stack temporary.

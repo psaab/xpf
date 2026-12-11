@@ -43,34 +43,13 @@ use super::*;
 // production builds and correctly declines on the bulky debug
 // path. The goal is *source-level* separation of housekeeping
 // noise from forwarding logic, per the modularity discipline in #1128.
+/// Software-prefetch the userspace-dp metadata header (`addr - 96`, `addr - 32`)
+/// and first 64 bytes of frame data (`addr`) into L1 at lead distance N+3 from
+/// the batched RX descriptor array so DRAM latency is hidden before parsing.
 #[inline]
-pub(super) fn record_rx_descriptor_telemetry(
-    desc: XdpDesc,
-    area: &UmemAreaHandle,
-    telemetry: &mut TelemetryContext,
-    worker_ctx: &WorkerContext,
-) {
-    // Prefetch the userspace-dp metadata header (96 bytes) at
-    // desc.addr - meta_len. try_parse_metadata reads this
-    // first, on the magic/version/length compare; before this
-    // prefetch landed, that compare consumed ~33 % of
-    // poll_binding_process_descriptor self-time on a perf
-    // profile under iperf3 -P 128 / 25 Gb/s shaper (#909).
-    //
-    // The metadata is exactly 96 bytes (UserspaceDpMeta has a
-    // const-asserted size; first field is `magic`) and starts
-    // 96 bytes before the frame. UMEM frames are 4096-byte
-    // aligned with a 256-byte headroom, so desc.addr is
-    // 64-byte aligned by construction; the 96 bytes therefore
-    // straddle exactly two cache lines and we issue two
-    // prefetches.
+pub(super) fn prefetch_rx_descriptor(desc: XdpDesc, area: &UmemAreaHandle) {
     #[cfg(target_arch = "x86_64")]
     {
-        debug_assert!(
-            desc.addr.is_multiple_of(64),
-            "UMEM frame at desc.addr={} should be 64-byte aligned",
-            desc.addr,
-        );
         let meta_len = std::mem::size_of::<UserspaceDpMeta>();
         if (desc.addr as usize) >= meta_len {
             let meta_offset = (desc.addr as usize) - meta_len;
@@ -87,27 +66,31 @@ pub(super) fn record_rx_descriptor_telemetry(
                 }
             }
         }
-    }
-
-    // Prefetch frame data into L1 while processing telemetry.counters.
-    // UMEM frames are cold (last touched by NIC DMA); this hides
-    // ~100ns DRAM latency before metadata parse.
-    #[cfg(target_arch = "x86_64")]
-    if let Some(pf) = area.area().slice(desc.addr as usize, 64.min(desc.len as usize)) {
-        unsafe {
-            core::arch::x86_64::_mm_prefetch(
-                pf.as_ptr() as *const i8,
-                core::arch::x86_64::_MM_HINT_T0,
-            );
+        if let Some(pf) = area.area().slice(desc.addr as usize, 64.min(desc.len as usize)) {
+            unsafe {
+                core::arch::x86_64::_mm_prefetch(
+                    pf.as_ptr() as *const i8,
+                    core::arch::x86_64::_MM_HINT_T0,
+                );
+            }
         }
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (desc, area);
+}
+
+#[inline]
+pub(super) fn record_rx_descriptor_telemetry(
+    desc: XdpDesc,
+    area: &UmemAreaHandle,
+    telemetry: &mut TelemetryContext,
+    worker_ctx: &WorkerContext,
+) {
     telemetry.counters.touched = true;
     telemetry.counters.rx_packets += 1;
     telemetry.counters.rx_bytes += desc.len as u64;
-    #[cfg(not(any(target_arch = "x86_64", feature = "debug-log")))]
-    let _ = area;
     #[cfg(not(feature = "debug-log"))]
-    let _ = worker_ctx;
+    let _ = (area, worker_ctx);
     dbg_count! {
         telemetry.dbg.rx += 1;
         telemetry.dbg.rx_bytes_total += desc.len as u64;

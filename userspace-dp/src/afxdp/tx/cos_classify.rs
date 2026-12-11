@@ -2529,12 +2529,8 @@ fn enqueue_cos_item_on_resolved_queue(
     if queue.fill_ledger.is_none() {
         queue.fill_ledger = Some(umem_ref.fill_ledger());
     }
-    let flow_bucket = if queue.flow_fair() {
-        let ff = queue
-            .flow_fair_state
-            .as_ref()
-            .expect("flow_fair queue missing FlowFairState");
-        cos_flow_bucket_index(ff.flow_hash_seed, cos_item_flow_key(&item))
+    let flow_bucket = if let Some(ff) = queue.flow_fair_state.as_deref_mut() {
+        ff.cached_flow_bucket_index_with(cos_item_flow_key(&item), cos_flow_bucket_index)
     } else {
         0
     };
@@ -2698,6 +2694,13 @@ pub(super) fn enqueue_prepared_local_run_ensured(
             pending.push_back(first_req);
             return;
         };
+        // Hoist the 2 ms sliding-window rotation once per run instead of
+        // risking a 1 KB bitmap clear + popcount mid-run.
+        if now_ns > 0
+            && let Some(ff) = root.queues[queue_idx].flow_fair_state.as_deref_mut()
+        {
+            ff.rotate_recent_window_if_due(now_ns);
+        }
 
         let mut current = Some(first_req);
         while let Some(mut req) = current.take() {
