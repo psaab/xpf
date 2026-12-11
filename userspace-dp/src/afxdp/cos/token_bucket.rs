@@ -12,6 +12,7 @@
 // most once per drain loop or once per RG-transition / shutdown,
 // so they stay un-attributed.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use crate::afxdp::types::{
@@ -29,6 +30,23 @@ use crate::afxdp::{tx_frame_capacity, COS_EXACT_QUEUE_LEASE_BANK_BYTES};
 /// treated as unset). Explicit operator values are NOT raised to this
 /// floor — see `cos_effective_burst_bytes`.
 pub(in crate::afxdp) const COS_MIN_BURST_BYTES: u64 = 64 * 1500;
+
+thread_local! {
+    /// 1-byte L1 thread-local CPU-saturation flag updated once per 1 ms in
+    /// `worker_loop` when the worker's active duty cycle reaches >= 90%.
+    /// Defaults to `false` so unit tests and simulators are unchanged.
+    static WORKER_CPU_SATURATED: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+pub(in crate::afxdp) fn set_worker_cpu_saturated(saturated: bool) {
+    WORKER_CPU_SATURATED.with(|flag| flag.set(saturated));
+}
+
+#[inline]
+pub(in crate::afxdp) fn is_worker_cpu_saturated() -> bool {
+    WORKER_CPU_SATURATED.with(Cell::get)
+}
 
 /// Effective burst/buffer cap for a configured value (#16545).
 ///
@@ -195,8 +213,15 @@ fn acquire_via_lease(
             .as_mut()
             .map(|ff| u32::from(ff.recent_active_flows_at(now_ns)))
             .unwrap_or(0);
+        let cpu_saturated = is_worker_cpu_saturated();
         let (mut granted, mut cause, mut room, mut epoch_end_ns) = lease
-            .acquire_v8_with_room_epoch_and_flows(worker_id, now_ns, requested, recent_flows);
+            .acquire_v8_with_room_epoch_flows_and_cpu_sat(
+                worker_id,
+                now_ns,
+                requested,
+                recent_flows,
+                cpu_saturated,
+            );
         // Prevent small-lease (`max_total_leased == 4096`) multi-worker
         // OutstandingCap deadlock: if this worker holds sub-frame tokens
         // (`< 1500 B`) and its full top-up ask exceeded remaining outstanding
@@ -207,11 +232,12 @@ fn acquire_via_lease(
         {
             let min_frame_need = (1_500 - queue.hot.tokens).min(requested);
             if min_frame_need > 0 && min_frame_need < requested {
-                let retry = lease.acquire_v8_with_room_epoch_and_flows(
+                let retry = lease.acquire_v8_with_room_epoch_flows_and_cpu_sat(
                     worker_id,
                     now_ns,
                     min_frame_need,
                     recent_flows,
+                    cpu_saturated,
                 );
                 granted = retry.0;
                 cause = retry.1;

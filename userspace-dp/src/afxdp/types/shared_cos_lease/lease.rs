@@ -788,12 +788,30 @@ impl SharedCoSQueueLease {
         self.acquire_v8_with_room_epoch_and_flows(worker_id, now_ns, requested, 0)
     }
 
+    #[cfg(test)]
     pub(in crate::afxdp) fn acquire_v8_with_room_epoch_and_flows(
         &self,
         worker_id: usize,
         now_ns: u64,
         requested: u64,
         recent_flows: u32,
+    ) -> (u64, AcquireV8ShortfallCause, u64, u64) {
+        self.acquire_v8_with_room_epoch_flows_and_cpu_sat(
+            worker_id,
+            now_ns,
+            requested,
+            recent_flows,
+            false,
+        )
+    }
+
+    pub(in crate::afxdp) fn acquire_v8_with_room_epoch_flows_and_cpu_sat(
+        &self,
+        worker_id: usize,
+        now_ns: u64,
+        requested: u64,
+        recent_flows: u32,
+        cpu_saturated: bool,
     ) -> (u64, AcquireV8ShortfallCause, u64, u64) {
         let Some(v8) = self.v8.as_ref() else {
             debug_assert!(false, "acquire_v8 called on legacy lease");
@@ -849,10 +867,10 @@ impl SharedCoSQueueLease {
         let effective_flows = active_flows.max(recent_flows);
         let active = effective_flows > 0;
         if active {
-            record_equal_flow_active_sample(
-                &v8.worker_demand_events[worker_id],
+            v8.worker_demand_events[worker_id].record_demand_sample(
                 my_tag,
                 effective_flows,
+                cpu_saturated,
             );
             if v8.rate_mode == V8RateMode::EqualFlowSuppress {
                 record_equal_flow_active_sample(

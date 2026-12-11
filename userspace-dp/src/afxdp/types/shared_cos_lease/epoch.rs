@@ -180,6 +180,14 @@ pub(super) const MAX_SEQ_SPINS: u32 = 64;
 // pub(super): read by `lease.rs` (tag_checked_rollback retry budget).
 pub(super) const MAX_ROLLBACK_RETRIES: u32 = 16;
 
+/// High bit of `worker_demand_events[id]` value field: sticky per-epoch flag
+/// set when the worker's 1 ms loop duty cycle is >= 90% active (CPU-saturated).
+/// Piggybacks onto the existing per-worker cache-line-isolated `PackedEpochGrant`
+/// slot so rotation distinguishes a CPU-saturated peer whose queue drains empty
+/// from a genuinely source-limited peer with 0 new atomics and 0 new cache lines.
+pub(super) const DEMAND_CPU_SATURATED_BIT: u32 = 1 << 31;
+pub(super) const DEMAND_FLOW_MASK: u32 = !DEMAND_CPU_SATURATED_BIT;
+
 /// Packed (epoch_tag << 32 | granted_bytes). Used for both class-wide
 /// `epoch_total_granted` and per-worker `worker_grants[id]`. Cross-
 /// epoch CAS naturally rejected because rotation bumps the tag.
@@ -245,6 +253,39 @@ impl PackedEpochGrant {
 
     fn store_for_new_epoch(&self, new_tag: u32) {
         self.0.store(Self::pack(new_tag, 0), Ordering::Release);
+    }
+
+    /// Tag-checked sticky-max active-flow demand sample + sticky bit-31
+    /// CPU-saturation flag on `worker_demand_events[id]`. Skips CAS when
+    /// `new_val == curr_val` so steady-state acquires perform 0 extra CAS.
+    #[inline]
+    pub(super) fn record_demand_sample(&self, my_tag: u32, active_flows: u32, cpu_saturated: bool) {
+        let flows = active_flows.min(DEMAND_FLOW_MASK);
+        let sat_bit = if cpu_saturated {
+            DEMAND_CPU_SATURATED_BIT
+        } else {
+            0
+        };
+        loop {
+            let curr = self.0.load(Ordering::Acquire);
+            let (curr_tag, curr_val) = Self::unpack(curr);
+            if curr_tag != my_tag {
+                return;
+            }
+            let new_flows = (curr_val & DEMAND_FLOW_MASK).max(flows);
+            let new_val = new_flows | (curr_val & DEMAND_CPU_SATURATED_BIT) | sat_bit;
+            if new_val == curr_val {
+                return;
+            }
+            let new = Self::pack(my_tag, new_val);
+            if self
+                .0
+                .compare_exchange_weak(curr, new, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
+        }
     }
 }
 
@@ -539,6 +580,7 @@ pub(super) struct V8State {
 pub(super) struct V8RotationScratch {
     pub(super) signaled_by_worker: Box<[bool]>,
     pub(super) demanded_by_worker: Box<[bool]>,
+    pub(super) cpu_saturated_by_worker: Box<[bool]>,
     pub(super) active_by_worker: Box<[bool]>,
     pub(super) prev_grants: Box<[u32]>,
     pub(super) sampled_active_flows_by_worker: Box<[u32]>,
@@ -551,6 +593,7 @@ impl V8RotationScratch {
         Self {
             signaled_by_worker: vec![false; len].into_boxed_slice(),
             demanded_by_worker: vec![false; len].into_boxed_slice(),
+            cpu_saturated_by_worker: vec![false; len].into_boxed_slice(),
             active_by_worker: vec![false; len].into_boxed_slice(),
             prev_grants: vec![0u32; len].into_boxed_slice(),
             sampled_active_flows_by_worker: vec![0u32; len].into_boxed_slice(),

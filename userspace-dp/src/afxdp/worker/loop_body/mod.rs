@@ -603,6 +603,20 @@ pub(crate) fn worker_loop(
     let mut wr_state = WorkerRuntimeState::IdleBlock;
     let mut wr_last_loop_ns = monotonic_nanos();
     let mut wr_last_publish_ns = wr_last_loop_ns;
+    // 1 ms L1 duty-cycle saturation window for v8 CoS CPU-bound peer
+    // discrimination (0 new atomics, 0 syscalls; TLS written only on edge).
+    struct WorkerCpuSatGuard;
+    impl Drop for WorkerCpuSatGuard {
+        fn drop(&mut self) {
+            crate::afxdp::cos::token_bucket::set_worker_cpu_saturated(false);
+        }
+    }
+    crate::afxdp::cos::token_bucket::set_worker_cpu_saturated(false);
+    let _worker_cpu_sat_guard = WorkerCpuSatGuard;
+    let mut sat_win_wall_ns: u64 = 0;
+    let mut sat_win_active_ns: u64 = 0;
+    let mut prev_cpu_sat = false;
+    const CPU_SAT_WINDOW_NS: u64 = 1_000_000;
     // #11075: last route-change alarm emission (rate-limit state) and the last
     // FIB generation checked for that alarm (kept separate from `validation`
     // because #19059 may eagerly advance `validation.fib_generation` mid-tick).
@@ -671,6 +685,17 @@ pub(crate) fn worker_loop(
                 }
             }
             wr_last_loop_ns = loop_now_ns;
+            let d_wall = wr_counters.wall_ns.wrapping_sub(sat_win_wall_ns);
+            if d_wall >= CPU_SAT_WINDOW_NS {
+                let d_active = wr_counters.active_ns.wrapping_sub(sat_win_active_ns);
+                let cpu_sat = d_active.saturating_mul(10) >= d_wall.saturating_mul(9);
+                if cpu_sat != prev_cpu_sat {
+                    crate::afxdp::cos::token_bucket::set_worker_cpu_saturated(cpu_sat);
+                    prev_cpu_sat = cpu_sat;
+                }
+                sat_win_wall_ns = wr_counters.wall_ns;
+                sat_win_active_ns = wr_counters.active_ns;
+            }
             if loop_now_ns.saturating_sub(wr_last_publish_ns) >= WR_PUBLISH_INTERVAL_NS {
                 // Skip on transient clock_gettime failure (sample == 0):
                 // overwriting a previously-published nonzero value with 0

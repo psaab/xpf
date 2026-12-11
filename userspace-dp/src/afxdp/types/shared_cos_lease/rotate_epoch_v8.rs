@@ -24,6 +24,7 @@
 use super::*;
 use std::sync::atomic::Ordering;
 
+use super::epoch::{DEMAND_CPU_SATURATED_BIT, DEMAND_FLOW_MASK};
 use super::publish_equal_flow_epoch_v8::publish_equal_flow_epoch_v8;
 
 impl SharedCoSQueueLease {
@@ -128,6 +129,7 @@ impl SharedCoSQueueLease {
         debug_assert_eq!(v8.worker_active_flow_buckets.len(), n_workers);
         let signaled_by_worker = &mut scratch.signaled_by_worker;
         let demanded_by_worker = &mut scratch.demanded_by_worker;
+        let cpu_saturated_by_worker = &mut scratch.cpu_saturated_by_worker;
         let prev_grants = &mut scratch.prev_grants;
         let active_by_worker = &mut scratch.active_by_worker;
         let prior_demand_max_flows = &mut scratch.prior_demand_max_flows;
@@ -157,20 +159,23 @@ impl SharedCoSQueueLease {
             let old_demand = v8.worker_demand_events[id]
                 .0
                 .swap(new_packed_zero, Ordering::AcqRel);
-            let (old_demand_tag, old_demand_count) = PackedEpochGrant::unpack(old_demand);
+            let (old_demand_tag, old_demand_raw) = PackedEpochGrant::unpack(old_demand);
+            let old_demand_flows = old_demand_raw & DEMAND_FLOW_MASK;
             let live = v8
                 .worker_active_flow_buckets
                 .get(id)
                 .map(|c| c.0.load(Ordering::Relaxed))
                 .unwrap_or(0);
             let prior_demand = if !clear_prior_sticky && old_demand_tag == just_ended_tag {
-                old_demand_count
+                old_demand_flows
             } else {
                 0
             };
             let sticky = live.max(prior_demand);
             active_by_worker[id] = sticky > 0;
-            demanded_by_worker[id] = old_demand_count > 0;
+            demanded_by_worker[id] = old_demand_flows > 0;
+            cpu_saturated_by_worker[id] = old_demand_tag == just_ended_tag
+                && (old_demand_raw & DEMAND_CPU_SATURATED_BIT) != 0;
             prior_demand_max_flows[id] = sticky;
             if sticky > 0 {
                 active_workers_count = active_workers_count.saturating_add(1);
@@ -222,11 +227,13 @@ impl SharedCoSQueueLease {
                     .get(id)
                     .map(|c| c.0.load(Ordering::Relaxed))
                     .unwrap_or(0);
-                // Distinguish a genuinely source-limited peer (consumes < 33.3%
-                // of share AND queue drains empty / < half of recent flows)
-                // from a CPU-bound backlogged peer (`live == sticky`, typically
-                // 44-55% utilization on `loss` Q9/Q10).
-                if (prev_grants[id] as u64).saturating_mul(3) < share
+                // Distinguish a genuinely source-limited peer (NOT CPU-saturated,
+                // consumes < 33.3% of share, AND queue drains empty / < half of
+                // recent flows) from a CPU-bound peer (either backlogged `live * 2
+                // >= sticky` OR running flat-out at core ceiling with `cpu_saturated`
+                // while its queue drains empty because `core_cap << share`).
+                if !cpu_saturated_by_worker[id]
+                    && (prev_grants[id] as u64).saturating_mul(3) < share
                     && live.saturating_mul(2) < prior_demand_max_flows[id]
                 {
                     any_peer_source_limited = true;
@@ -239,6 +246,7 @@ impl SharedCoSQueueLease {
                 claiming_workers = claiming_workers.saturating_add(1);
             }
         }
+        let purely_source_limited = any_peer_source_limited && !any_backlogged_peer_under_util;
 
         // #1746 (Codex r1 F1): the carry/elapsed/new_cap computation moved
         // ABOVE the equal-flow publish (pure reordering inside the same
@@ -350,10 +358,7 @@ impl SharedCoSQueueLease {
             0
         } else {
             let mut epoch_unclaimed = prev_cap.saturating_sub(prev_granted);
-            if active_workers_count > 1
-                && any_peer_cpu_bound_under_util
-                && !any_peer_source_limited
-            {
+            if active_workers_count > 1 && any_peer_cpu_bound_under_util && !purely_source_limited {
                 epoch_unclaimed = epoch_unclaimed.saturating_sub(stranded_peer_bytes);
             }
             epoch_unclaimed.saturating_add(cross_epoch_returned)
@@ -485,7 +490,7 @@ impl SharedCoSQueueLease {
         // every under-utilized peer is strictly source-limited (`< 33.3%` and
         // unbacklogged) does a speculative bank top-up bumping into the exact
         // class cap keep the sustained source-limited streak (`#18748`/`#19031`).
-        if robbed_primary && (!any_peer_source_limited || any_backlogged_peer_under_util) {
+        if robbed_primary && !purely_source_limited {
             v8.epoch
                 .bypass_grace_rotations_remaining
                 .store(0, Ordering::Release);
@@ -509,7 +514,7 @@ impl SharedCoSQueueLease {
             v8.epoch
                 .bypass_grace_rotations_remaining
                 .store(2, Ordering::Release);
-            let streak = if any_peer_source_limited {
+            let streak = if purely_source_limited {
                 v8.epoch
                     .bypass_sustained_streak
                     .load(Ordering::Relaxed)
@@ -548,7 +553,7 @@ impl SharedCoSQueueLease {
             let next = prev_bypass_rem - 1;
             let surplus_budget = stranded_peer_bytes.min(new_cap);
             if next > 0 && surplus_budget > 0 {
-                let streak = if any_peer_source_limited {
+                let streak = if purely_source_limited {
                     v8.epoch
                         .bypass_sustained_streak
                         .load(Ordering::Relaxed)

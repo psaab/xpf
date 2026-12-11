@@ -1193,3 +1193,356 @@ fn root_nonexact_fair_early_disarm_resets_sustained_bypass_streak() {
         "re-armed epoch 7 must enforce 1.20x transient ceiling (got {w0_e7})"
     );
 }
+
+#[test]
+fn v8_cpu_saturated_empty_queue_peer_stays_bounded_q10_1_2_3_6() {
+    // Reproduces `loss` Q10 24 Gbps exact with 12 flows hashed [1, 2, 3, 6, 0, 0]
+    // across 6 Xeon-D cores (~4.0 Gbps/core ceiling):
+    //   - W0: 1 flow  (2.0G share =  50,000 B) — greedy
+    //   - W1: 2 flows (4.0G share = 100,000 B) — full share
+    //   - W2: 3 flows (6.0G share = 150,000 B) — CPU-saturated ~3.86G (96,500 B, live == 0)
+    //   - W3: 6 flows (12.0G share = 300,000 B) — CPU-saturated ~3.86G (96,500 B = 32.1% < 33.3%, live == 0)
+    // Because W3 runs flat-out at core ceiling (`cpu_saturated == true`), its
+    // CoS queue drains empty every tick (`live == 0`). Rotation must classify
+    // W3 as CPU-bound, keep `bypass_sustained_streak == 0`, keep W0 strictly
+    // <= 1.20x primary share, and NOT double-bank W3's stranded bytes into carry.
+    const RATE_24G: u64 = 24_000_000_000 / 8; // 600,000 B / 200 us epoch
+    let base_cap = 600_000u64;
+    let lease = SharedCoSQueueLease::new_v8(RATE_24G, 8 * 1024 * 1024, 6, 5);
+    lease.rehydrate_worker_active_count(0, 1);
+    lease.rehydrate_worker_active_count(1, 2);
+    lease.rehydrate_worker_active_count(2, 3);
+    lease.rehydrate_worker_active_count(3, 6);
+    let v8 = lease.v8.as_ref().expect("v8");
+
+    let t0 = 1_000_000_000u64;
+    for ep in 0..8u64 {
+        let now = t0 + ep * EPOCH_DURATION_NS;
+        let (g3, _, _, _) =
+            lease.acquire_v8_with_room_epoch_flows_and_cpu_sat(3, now, 96_500, 6, true);
+        assert_eq!(g3, 96_500);
+        let (g2, _, _, _) =
+            lease.acquire_v8_with_room_epoch_flows_and_cpu_sat(2, now, 96_500, 3, true);
+        assert_eq!(g2, 96_500);
+        if ep == 0 {
+            // Both CPU-saturated workers drain their CoS queues empty every tick
+            // because core_ceiling (3.86G) << share (6G / 12G).
+            v8.worker_active_flow_buckets[2]
+                .0
+                .store(0, Ordering::Relaxed);
+            v8.worker_active_flow_buckets[3]
+                .0
+                .store(0, Ordering::Relaxed);
+        }
+        let (g1, _, _, _) =
+            lease.acquire_v8_with_room_epoch_flows_and_cpu_sat(1, now, 100_000, 2, false);
+        let (g0, _, _, _) =
+            lease.acquire_v8_with_room_epoch_flows_and_cpu_sat(0, now, u64::MAX, 1, false);
+        lease.consume(g3);
+        lease.consume(g2);
+        lease.consume(g1);
+        lease.consume(g0);
+
+        assert_eq!(
+            lease.v8_global_active_flows(),
+            12,
+            "epoch {ep}: bit 31 CPU-saturation flag must never corrupt active flow count"
+        );
+        if ep >= 1 {
+            assert!(
+                lease.v8_bypass_grace_active(),
+                "epoch {ep}: bypass must arm when CPU-saturated peer uses < 60% of share"
+            );
+            assert_eq!(
+                v8.epoch.bypass_sustained_streak.load(Ordering::Relaxed),
+                0,
+                "epoch {ep}: CPU-saturated peer with live == 0 must NEVER ramp bypass_sustained_streak"
+            );
+            let w0_share = v8.worker_fair_share[0].load(Ordering::Relaxed);
+            let max_allowed = w0_share + (w0_share / 5).max(FRAME_BYTES);
+            assert!(
+                g0 <= max_allowed,
+                "epoch {ep}: 1-flow W0 must stay <= 1.20x primary share when 6-flow peer is CPU-saturated \
+                 (g0={g0}, max_allowed={max_allowed}, share={w0_share})"
+            );
+            let cap = v8.epoch.epoch_total_grant_cap.load(Ordering::Relaxed);
+            assert!(
+                cap <= base_cap + base_cap / 10,
+                "epoch {ep}: CPU-saturated stranded bytes must not inflate cap past 1.10x (cap={cap})"
+            );
+            let carry = super::tests::published_carry(&lease);
+            assert!(
+                carry < 120_000,
+                "epoch {ep}: stranded_peer_bytes (~203.5 KB/epoch) must NOT double-bank into carry (carry={carry})"
+            );
+        }
+    }
+
+    // Positive control: identical 6-flow peer with `cpu_saturated == false`
+    // (genuinely source-limited, < 33.3% and live == 0) ramps streak >= 3 and
+    // unlocks full peer-protected surplus.
+    let lease_src = SharedCoSQueueLease::new_v8(RATE_24G, 8 * 1024 * 1024, 6, 5);
+    lease_src.rehydrate_worker_active_count(0, 1);
+    lease_src.rehydrate_worker_active_count(1, 2);
+    lease_src.rehydrate_worker_active_count(2, 3);
+    lease_src.rehydrate_worker_active_count(3, 6);
+    let v8_src = lease_src.v8.as_ref().expect("v8");
+    let mut g0_last = 0u64;
+    let mut share0_last = 0u64;
+    for ep in 0..6u64 {
+        let now = t0 + ep * EPOCH_DURATION_NS;
+        let (g3, _, _, _) =
+            lease_src.acquire_v8_with_room_epoch_flows_and_cpu_sat(3, now, 96_500, 6, false);
+        if ep == 0 {
+            v8_src.worker_active_flow_buckets[3]
+                .0
+                .store(0, Ordering::Relaxed);
+        }
+        let (g2, _, _, _) =
+            lease_src.acquire_v8_with_room_epoch_flows_and_cpu_sat(2, now, 150_000, 3, false);
+        let (g1, _, _, _) =
+            lease_src.acquire_v8_with_room_epoch_flows_and_cpu_sat(1, now, 100_000, 2, false);
+        let (g0, _, _, _) =
+            lease_src.acquire_v8_with_room_epoch_flows_and_cpu_sat(0, now, u64::MAX, 1, false);
+        lease_src.consume(g3);
+        lease_src.consume(g2);
+        lease_src.consume(g1);
+        lease_src.consume(g0);
+        g0_last = g0;
+        share0_last = v8_src.worker_fair_share[0].load(Ordering::Relaxed);
+    }
+    assert!(
+        v8_src.epoch.bypass_sustained_streak.load(Ordering::Relaxed) >= 3,
+        "positive control: genuinely source-limited peer (cpu_saturated=false) must reach streak >= 3"
+    );
+    assert!(
+        g0_last > share0_last * 3,
+        "positive control: sustained source-limited peer must unlock surplus (g0={g0_last}, share={share0_last})"
+    );
+}
+
+#[test]
+fn v8_mixed_peer_cpu_saturated_and_source_limited_never_ramps_streak() {
+    // Mixed-peer case on 24 Gbps exact (600,000 B / 200 us epoch):
+    //   - W0: 1 flow  ( 50,000 B) — greedy claiming worker
+    //   - W1: 5 flows (250,000 B) — genuinely source-limited (20,000 B = 8%, live == 0, cpu_sat=false)
+    //   - W2: 6 flows (300,000 B) — CPU-saturated peer (96,500 B = 32.1%, live == 0, cpu_sat=true)
+    // Even though W1 sets `any_peer_source_limited == true`, W2 sets
+    // `any_backlogged_peer_under_util == true`, so `purely_source_limited == false`:
+    // streak must stay 0, W0 must stay <= 1.20x, and stranded bytes must NOT
+    // double-bank into carry.
+    const RATE_24G: u64 = 24_000_000_000 / 8;
+    let t0 = 1_000_000_000u64;
+
+    // Part A: source-limited W1 + CPU-saturated empty-queue W2.
+    let lease_mixed = SharedCoSQueueLease::new_v8(RATE_24G, 8 * 1024 * 1024, 3, 2);
+    lease_mixed.rehydrate_worker_active_count(0, 1);
+    lease_mixed.rehydrate_worker_active_count(1, 5);
+    lease_mixed.rehydrate_worker_active_count(2, 6);
+    let v8_m = lease_mixed.v8.as_ref().expect("v8");
+
+    for ep in 0..6u64 {
+        let now = t0 + ep * EPOCH_DURATION_NS;
+        let (g1, _, _, _) =
+            lease_mixed.acquire_v8_with_room_epoch_flows_and_cpu_sat(1, now, 20_000, 5, false);
+        let (g2, _, _, _) =
+            lease_mixed.acquire_v8_with_room_epoch_flows_and_cpu_sat(2, now, 96_500, 6, true);
+        if ep == 0 {
+            v8_m.worker_active_flow_buckets[1]
+                .0
+                .store(0, Ordering::Relaxed);
+            v8_m.worker_active_flow_buckets[2]
+                .0
+                .store(0, Ordering::Relaxed);
+        }
+        let (g0, _, _, _) =
+            lease_mixed.acquire_v8_with_room_epoch_flows_and_cpu_sat(0, now, u64::MAX, 1, false);
+        lease_mixed.consume(g1);
+        lease_mixed.consume(g2);
+        lease_mixed.consume(g0);
+        if ep >= 1 {
+            assert_eq!(
+                v8_m.epoch.bypass_sustained_streak.load(Ordering::Relaxed),
+                0,
+                "epoch {ep}: mixed CPU-saturated + source-limited peers must keep streak == 0"
+            );
+            let w0_share = v8_m.worker_fair_share[0].load(Ordering::Relaxed);
+            let max_allowed = w0_share + (w0_share / 5).max(FRAME_BYTES);
+            assert!(
+                g0 <= max_allowed,
+                "epoch {ep}: mixed peers must keep W0 <= 1.20x (g0={g0}, max={max_allowed})"
+            );
+            let carry = super::tests::published_carry(&lease_mixed);
+            assert!(
+                carry < 20_000,
+                "epoch {ep}: mixed peers must subtract stranded_peer_bytes instead of double-banking (carry={carry})"
+            );
+        }
+    }
+
+    // Part B: source-limited W1 + backlogged under-util W2 (`live == 6`, 45% util, cpu_sat=false).
+    let lease_bl = SharedCoSQueueLease::new_v8(RATE_24G, 8 * 1024 * 1024, 3, 2);
+    lease_bl.rehydrate_worker_active_count(0, 1);
+    lease_bl.rehydrate_worker_active_count(1, 5);
+    lease_bl.rehydrate_worker_active_count(2, 6);
+    let v8_bl = lease_bl.v8.as_ref().expect("v8");
+
+    for ep in 0..6u64 {
+        let now = t0 + ep * EPOCH_DURATION_NS;
+        let (g1, _, _, _) =
+            lease_bl.acquire_v8_with_room_epoch_flows_and_cpu_sat(1, now, 20_000, 5, false);
+        let (g2, _, _, _) =
+            lease_bl.acquire_v8_with_room_epoch_flows_and_cpu_sat(2, now, 135_000, 6, false);
+        if ep == 0 {
+            v8_bl.worker_active_flow_buckets[1]
+                .0
+                .store(0, Ordering::Relaxed);
+        }
+        let (g0, _, _, _) =
+            lease_bl.acquire_v8_with_room_epoch_flows_and_cpu_sat(0, now, u64::MAX, 1, false);
+        lease_bl.consume(g1);
+        lease_bl.consume(g2);
+        lease_bl.consume(g0);
+        if ep >= 1 {
+            assert_eq!(
+                v8_bl.epoch.bypass_sustained_streak.load(Ordering::Relaxed),
+                0,
+                "epoch {ep}: backlogged + source-limited mixed peers must keep streak == 0"
+            );
+            let w0_share = v8_bl.worker_fair_share[0].load(Ordering::Relaxed);
+            let max_allowed = w0_share + (w0_share / 5).max(FRAME_BYTES);
+            assert!(
+                g0 <= max_allowed,
+                "epoch {ep}: backlogged + source-limited mixed peers must keep W0 <= 1.20x (g0={g0}, max={max_allowed})"
+            );
+        }
+    }
+
+    // Part C (decay site): a sustained pure-source-limited streak >= 3 must
+    // drop immediately to 0 (not decrement by 1) when a CPU-saturated peer
+    // becomes under-utilized on a decay epoch (`!any_active_worker_signaled`).
+    let lease_decay = SharedCoSQueueLease::new_v8(RATE_24G, 8 * 1024 * 1024, 3, 2);
+    lease_decay.rehydrate_worker_active_count(0, 1);
+    lease_decay.rehydrate_worker_active_count(1, 5);
+    lease_decay.rehydrate_worker_active_count(2, 6);
+    let v8_d = lease_decay.v8.as_ref().expect("v8");
+
+    // Epochs 0..=4: W1 source-limited, W2 healthy (takes full 300 KB), W0 starves -> streak hits 4.
+    for ep in 0..=4u64 {
+        let now = t0 + ep * EPOCH_DURATION_NS;
+        let (g1, _, _, _) =
+            lease_decay.acquire_v8_with_room_epoch_flows_and_cpu_sat(1, now, 20_000, 5, false);
+        if ep == 0 {
+            v8_d.worker_active_flow_buckets[1]
+                .0
+                .store(0, Ordering::Relaxed);
+        }
+        let (g2, _, _, _) =
+            lease_decay.acquire_v8_with_room_epoch_flows_and_cpu_sat(2, now, 300_000, 6, false);
+        let (g0, _, _, _) =
+            lease_decay.acquire_v8_with_room_epoch_flows_and_cpu_sat(0, now, u64::MAX, 1, false);
+        lease_decay.consume(g1);
+        lease_decay.consume(g2);
+        lease_decay.consume(g0);
+    }
+    assert!(
+        v8_d.epoch.bypass_sustained_streak.load(Ordering::Relaxed) >= 3,
+        "premise: pure source-limited epochs must reach streak >= 3"
+    );
+
+    // Epoch 5: W0 does NOT starve (triggers decay branch on epoch 6 rotation),
+    // W1 stays source-limited, AND W2 becomes CPU-saturated (< 33.3%, live == 0, cpu_sat=true).
+    let t5 = t0 + 5 * EPOCH_DURATION_NS;
+    let (g1_e5, _, _, _) =
+        lease_decay.acquire_v8_with_room_epoch_flows_and_cpu_sat(1, t5, 20_000, 5, false);
+    let (g2_e5, _, _, _) =
+        lease_decay.acquire_v8_with_room_epoch_flows_and_cpu_sat(2, t5, 96_500, 6, true);
+    v8_d.worker_active_flow_buckets[2]
+        .0
+        .store(0, Ordering::Relaxed);
+    let (g0_e5, _, _, _) =
+        lease_decay.acquire_v8_with_room_epoch_flows_and_cpu_sat(0, t5, 10_000, 1, false);
+    lease_decay.consume(g1_e5);
+    lease_decay.consume(g2_e5);
+    lease_decay.consume(g0_e5);
+
+    // Epoch 6 rotation enters decay branch (`prev_bypass_rem == 2 -> next == 1`)
+    // and MUST zero `bypass_sustained_streak` because `!purely_source_limited`.
+    let t6 = t0 + 6 * EPOCH_DURATION_NS;
+    let _ = lease_decay.acquire_v8_with_room_epoch_flows_and_cpu_sat(0, t6, 10_000, 1, false);
+    assert_eq!(
+        v8_d.epoch.bypass_sustained_streak.load(Ordering::Relaxed),
+        0,
+        "decay branch must reset bypass_sustained_streak to 0 whenever any CPU-saturated peer is present"
+    );
+}
+
+#[test]
+fn v8_demand_cpu_saturated_bit_sticky_and_isolated_from_equal_flow_samples() {
+    use super::epoch::{DEMAND_CPU_SATURATED_BIT, DEMAND_FLOW_MASK};
+
+    // Direct slot semantics: flow mask clamps u32::MAX without touching bit 31,
+    // bit 31 is sticky within an epoch, and flow sticky-max continues updating.
+    let slot = PackedEpochGrant::new();
+    slot.0
+        .store(PackedEpochGrant::pack(7, 0), Ordering::Release);
+    slot.record_demand_sample(7, u32::MAX, false);
+    let (tag, val) = PackedEpochGrant::unpack(slot.0.load(Ordering::Acquire));
+    assert_eq!(tag, 7);
+    assert_eq!(
+        val, DEMAND_FLOW_MASK,
+        "u32::MAX flows must clamp to 31-bit mask"
+    );
+    assert_eq!(val & DEMAND_CPU_SATURATED_BIT, 0);
+
+    slot.0
+        .store(PackedEpochGrant::pack(8, 0), Ordering::Release);
+    slot.record_demand_sample(8, 4, true);
+    slot.record_demand_sample(8, 6, false);
+    let (tag, val) = PackedEpochGrant::unpack(slot.0.load(Ordering::Acquire));
+    assert_eq!(tag, 8);
+    assert_eq!(
+        val & DEMAND_FLOW_MASK,
+        6,
+        "sticky-max flow count must update to 6"
+    );
+    assert_ne!(
+        val & DEMAND_CPU_SATURATED_BIT,
+        0,
+        "bit 31 must remain sticky within the epoch after cpu_saturated=true"
+    );
+
+    // EqualFlowSuppress isolation: bit 31 MUST NOT leak into
+    // `worker_equal_flow_active_samples`.
+    let lease = SharedCoSQueueLease::new_v8_with_rate_mode(
+        10_000_000_000 / 8,
+        4 * 1024 * 1024,
+        2,
+        1,
+        V8RateMode::EqualFlowSuppress,
+    );
+    lease.rehydrate_worker_active_count(0, 6);
+    let _ =
+        lease.acquire_v8_with_room_epoch_flows_and_cpu_sat(0, EPOCH_DURATION_NS, 16_000, 6, true);
+    let v8 = lease.v8.as_ref().expect("v8");
+    let (_, demand_val) =
+        PackedEpochGrant::unpack(v8.worker_demand_events[0].0.load(Ordering::Acquire));
+    let (_, eq_sample_val) = PackedEpochGrant::unpack(
+        v8.worker_equal_flow_active_samples[0]
+            .0
+            .load(Ordering::Acquire),
+    );
+    assert_eq!(demand_val & DEMAND_FLOW_MASK, 6);
+    assert_ne!(demand_val & DEMAND_CPU_SATURATED_BIT, 0);
+    assert_eq!(
+        eq_sample_val, 6,
+        "worker_equal_flow_active_samples must NEVER receive DEMAND_CPU_SATURATED_BIT"
+    );
+
+    // Worker TLS default & round-trip check.
+    assert!(!crate::afxdp::cos::token_bucket::is_worker_cpu_saturated());
+    crate::afxdp::cos::token_bucket::set_worker_cpu_saturated(true);
+    assert!(crate::afxdp::cos::token_bucket::is_worker_cpu_saturated());
+    crate::afxdp::cos::token_bucket::set_worker_cpu_saturated(false);
+    assert!(!crate::afxdp::cos::token_bucket::is_worker_cpu_saturated());
+}
