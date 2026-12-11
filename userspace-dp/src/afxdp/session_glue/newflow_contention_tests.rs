@@ -488,8 +488,8 @@ fn replicate_session_upsert_counts_fanout_and_queue_depth() {
     // #4800: exclude every mover of the process-global counters for the
     // length of this test (#6819 flake class).
     let _g = counter_reader_guard();
-    let queues: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = (0..3)
-        .map(|_| Arc::new(Mutex::new(VecDeque::new())))
+    let queues: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = (0..3)
+        .map(|_| Arc::new(crate::afxdp::WorkerCommandQueue::new()))
         .collect();
 
     let before = replication_counters();
@@ -534,8 +534,8 @@ fn replicate_session_upsert_counts_a_blocked_enqueue() {
     // #4800: exclude every mover of the process-global counters for the
     // length of this test (#6819 flake class).
     let _g = counter_reader_guard();
-    let queues: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = (0..2)
-        .map(|_| Arc::new(Mutex::new(VecDeque::new())))
+    let queues: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = (0..2)
+        .map(|_| Arc::new(crate::afxdp::WorkerCommandQueue::new()))
         .collect();
     let before = replication_counters();
     let entered = Arc::new(AtomicBool::new(false));
@@ -599,8 +599,8 @@ fn replicate_session_upsert_depth_sum_accumulates_per_call_backlog() {
     // #4800: exclude every mover of the process-global counters for the
     // length of this test (#6819 flake class).
     let _g = counter_reader_guard();
-    let queues: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = (0..3)
-        .map(|_| Arc::new(Mutex::new(VecDeque::new())))
+    let queues: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = (0..3)
+        .map(|_| Arc::new(crate::afxdp::WorkerCommandQueue::new()))
         .collect();
 
     // Seed an uneven backlog: the SUM must take the per-call MAX across
@@ -659,8 +659,8 @@ fn depth_sum_accumulates_while_depth_max_stays_a_high_water() {
     // #4800: exclude every mover of the process-global counters for the
     // length of this test (#6819 flake class).
     let _g = counter_reader_guard();
-    let queues: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> =
-        vec![Arc::new(Mutex::new(VecDeque::new()))];
+    let queues: Vec<Arc<crate::afxdp::WorkerCommandQueue>> =
+        vec![Arc::new(crate::afxdp::WorkerCommandQueue::new())];
 
     // Deep call first: seeds a high high-water.
     {
@@ -703,8 +703,8 @@ fn replicate_session_upsert_depth_high_water_tracks_backlog() {
     // #4800: exclude every mover of the process-global counters for the
     // length of this test (#6819 flake class).
     let _g = counter_reader_guard();
-    let queues: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = (0..1)
-        .map(|_| Arc::new(Mutex::new(VecDeque::new())))
+    let queues: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = (0..1)
+        .map(|_| Arc::new(crate::afxdp::WorkerCommandQueue::new()))
         .collect();
 
     // Simulate a worker that has not drained: seed a deep backlog. The value
@@ -746,8 +746,8 @@ fn replicate_session_delete_is_not_counted_as_an_upsert() {
     // #4800: exclude every mover of the process-global counters for the
     // length of this test (#6819 flake class).
     let _g = counter_reader_guard();
-    let queues: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = (0..3)
-        .map(|_| Arc::new(Mutex::new(VecDeque::new())))
+    let queues: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = (0..3)
+        .map(|_| Arc::new(crate::afxdp::WorkerCommandQueue::new()))
         .collect();
 
     let before = replication_counters();
@@ -886,8 +886,8 @@ fn a_non_exempt_mover_blocks_until_the_reader_guard_is_released() {
 #[test]
 fn replication_contention_denominator_counts_only_attempted_acquisitions() {
     let _g = counter_reader_guard();
-    let queues: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = (0..3)
-        .map(|_| Arc::new(Mutex::new(VecDeque::new())))
+    let queues: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = (0..3)
+        .map(|_| Arc::new(crate::afxdp::WorkerCommandQueue::new()))
         .collect();
     let before = replication_counters();
 

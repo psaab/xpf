@@ -209,7 +209,7 @@ impl crate::afxdp::Coordinator {
             u32,
             std::sync::Arc<crate::afxdp::coordinator::WorkerRuntimeRecord>,
         >,
-    ) -> Vec<std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<WorkerCommand>>>> {
+    ) -> Vec<std::sync::Arc<crate::afxdp::WorkerCommandQueue>> {
         records
             .values()
             .filter(|rec| !rec.shed_if_dead(2))

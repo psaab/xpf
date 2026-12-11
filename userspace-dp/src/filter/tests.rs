@@ -61,34 +61,39 @@ fn assert_changed_input_ifindexes(
 fn filter_coalescer_buffers_until_flush_and_switch_14656() {
     let a = Arc::new(FilterTermCounter::default());
     let b = Arc::new(FilterTermCounter::default());
+    let c = Arc::new(FilterTermCounter::default());
+    let d = Arc::new(FilterTermCounter::default());
+    let e = Arc::new(FilterTermCounter::default());
     let mut coalescer = FilterCounterCoalescer::default();
     for _ in 0..10 {
         coalescer.record(&a, 100);
     }
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(a.packets.load(Ordering::Relaxed), 0, "hits must stay buffered pre-flush");
-    crate::filter::flush_recorded_filter_counters();
-    crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(a.bytes.load(Ordering::Relaxed), 0);
+    assert_eq!(a.packets(), 0, "hits must stay buffered pre-flush");
+    assert_eq!(a.bytes(), 0);
+    // Up to 4 distinct counters stay buffered without evicting each other.
     coalescer.record(&b, 50);
-    crate::filter::flush_recorded_filter_counters();
-    crate::policy::flush_recorded_policy_hit_counters();
+    coalescer.record(&c, 60);
+    coalescer.record(&d, 70);
     assert_eq!(
-        (a.packets.load(Ordering::Relaxed), a.bytes.load(Ordering::Relaxed)),
+        a.packets(),
+        0,
+        "4-slot coalescer must not evict slot 0 when <=4 terms are active"
+    );
+    // Recording a 5th distinct counter evicts and flushes slot 0 (`a`).
+    coalescer.record(&e, 80);
+    assert_eq!(
+        (a.packets(), a.bytes()),
         (10, 1000),
-        "recording a different counter must flush the pending batch"
+        "5th distinct counter must evict and flush the oldest pending batch"
     );
-    crate::filter::flush_recorded_filter_counters();
-    crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(b.packets.load(Ordering::Relaxed), 0, "b's hit is buffered");
+    assert_eq!(b.packets(), 0, "b's hit stays buffered");
     coalescer.flush();
-    crate::filter::flush_recorded_filter_counters();
-    crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(
-        (b.packets.load(Ordering::Relaxed), b.bytes.load(Ordering::Relaxed)),
-        (1, 50)
-    );
+    assert_eq!((b.packets(), b.bytes()), (1, 50));
+    assert_eq!((c.packets(), c.bytes()), (1, 60));
+    assert_eq!((d.packets(), d.bytes()), (1, 70));
+    assert_eq!((e.packets(), e.bytes()), (1, 80));
 }
 
 #[test]
@@ -101,7 +106,7 @@ fn filter_coalescer_threshold_flushes_at_64_14656() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        counter.packets.load(Ordering::Relaxed),
+        counter.packets(),
         0,
         "63 hits must still be buffered below the threshold"
     );
@@ -109,7 +114,7 @@ fn filter_coalescer_threshold_flushes_at_64_14656() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        (counter.packets.load(Ordering::Relaxed), counter.bytes.load(Ordering::Relaxed)),
+        (counter.packets(), counter.bytes()),
         (64, 640),
         "the 64th hit must flush the batch without an explicit flush"
     );
@@ -123,13 +128,13 @@ fn filter_thread_local_wrapper_buffers_until_flush_14656() {
         record_filter_counter(&counter, 200);
     }
     assert_eq!(
-        counter.packets.load(Ordering::Relaxed),
+        counter.packets(),
         0,
         "wrapper hits must be coalesced, not written through (#14656)"
     );
     flush_recorded_filter_counters();
     assert_eq!(
-        (counter.packets.load(Ordering::Relaxed), counter.bytes.load(Ordering::Relaxed)),
+        (counter.packets(), counter.bytes()),
         (3, 600)
     );
 }
@@ -148,7 +153,7 @@ fn filter_coalescer_discards_pre_clear_pending_batch_15107() {
     // flush must DROP it, not fold 5 packets onto the freshly-zeroed counter.
     coalescer.flush();
     assert_eq!(
-        (counter.packets.load(Ordering::Relaxed), counter.bytes.load(Ordering::Relaxed)),
+        (counter.packets(), counter.bytes()),
         (0, 0),
         "a pre-clear pending batch resurrected the cleared totals (#15107)"
     );
@@ -156,7 +161,7 @@ fn filter_coalescer_discards_pre_clear_pending_batch_15107() {
     coalescer.record(&counter, 50);
     coalescer.flush();
     assert_eq!(
-        (counter.packets.load(Ordering::Relaxed), counter.bytes.load(Ordering::Relaxed)),
+        (counter.packets(), counter.bytes()),
         (1, 50),
         "post-clear hits must count fresh from zero (#15107)"
     );
@@ -169,16 +174,62 @@ fn filter_counter_reset_preserves_post_clear_increments_15107() {
     counter.record(100);
     counter.reset();
     assert_eq!(
-        (counter.packets.load(Ordering::Relaxed), counter.bytes.load(Ordering::Relaxed)),
+        (counter.packets(), counter.bytes()),
         (0, 0),
         "reset must zero the observed pre-clear totals (#15107)"
     );
     counter.record(200);
     assert_eq!(
-        (counter.packets.load(Ordering::Relaxed), counter.bytes.load(Ordering::Relaxed)),
+        (counter.packets(), counter.bytes()),
         (1, 200),
         "a post-clear increment must survive (#15107)"
     );
+}
+
+#[test]
+fn sharded_filter_counter_multi_worker_and_interleaved_input_output_coalescer() {
+    let input_term = Arc::new(FilterTermCounter::default());
+    let output_term = Arc::new(FilterTermCounter::default());
+    assert_eq!(std::mem::align_of::<FilterTermCounter>(), 64);
+
+    // Interleaved input+output `then count` terms must stay buffered in the
+    // 4-slot coalescer without evicting each other on every packet.
+    let mut coalescer = FilterCounterCoalescer::default();
+    for _ in 0..32 {
+        coalescer.record(&input_term, 1500);
+        coalescer.record(&output_term, 1500);
+    }
+    assert_eq!(input_term.packets(), 0);
+    assert_eq!(output_term.packets(), 0);
+    coalescer.flush();
+    assert_eq!((input_term.packets(), input_term.bytes()), (32, 48_000));
+    assert_eq!((output_term.packets(), output_term.bytes()), (32, 48_000));
+
+    // Multi-worker dedicated shard aggregation + operator clear.
+    let shared = Arc::new(FilterTermCounter::default());
+    let mut handles = Vec::new();
+    for wid in 0..4u32 {
+        let c = Arc::clone(&shared);
+        handles.push(std::thread::spawn(move || {
+            let _guard = crate::afxdp::WorkerCounterSlotGuard::enter(wid);
+            let mut local = FilterCounterCoalescer::default();
+            for _ in 0..25 {
+                local.record(&c, 128);
+            }
+            local.flush();
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!((shared.packets(), shared.bytes()), (100, 12_800));
+    shared.reset();
+    assert_eq!((shared.packets(), shared.bytes()), (0, 0));
+    {
+        let _guard = crate::afxdp::WorkerCounterSlotGuard::enter(0);
+        shared.add_batch(3, 300);
+    }
+    assert_eq!((shared.packets(), shared.bytes()), (3, 300));
 }
 
 #[test]
@@ -510,10 +561,10 @@ fn input_filter_counters_cached_includes_pbr_term_14121() {
     let filter = state.iface_filter_v4_fast.get(&7).expect("input filter");
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(filter.terms[0].counter.packets.load(Ordering::Relaxed), 1);
+    assert_eq!(filter.terms[0].counter.packets(), 1);
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(filter.terms[1].counter.packets.load(Ordering::Relaxed), 1);
+    assert_eq!(filter.terms[1].counter.packets(), 1);
     // #14656: counters are coalesced per-thread in every build; flush before asserting.
 }
 // #14659 (D3-01): a PBR (`then routing-instance`) input term's three-color
@@ -2635,8 +2686,8 @@ fn hit_web_15108(state: &FilterState, hits: usize) {
 fn web_counter_15108(state: &FilterState) -> (u64, u64) {
     let term = &state.filters["inet:edge"].terms[0];
     (
-        term.counter.packets.load(Ordering::Relaxed),
-        term.counter.bytes.load(Ordering::Relaxed),
+        term.counter.packets(),
+        term.counter.bytes(),
     )
 }
 
@@ -2804,20 +2855,10 @@ fn dup_name_terms_carry_own_counter_unchanged_refresh_16460() {
     // under test is Arc identity across the refresh, not matching.
     state.filters["inet:edge"].terms[0]
         .counter
-        .packets
-        .store(3, Ordering::Relaxed);
-    state.filters["inet:edge"].terms[0]
-        .counter
-        .bytes
-        .store(300, Ordering::Relaxed);
+        .add_batch(3, 300);
     state.filters["inet:edge"].terms[1]
         .counter
-        .packets
-        .store(5, Ordering::Relaxed);
-    state.filters["inet:edge"].terms[1]
-        .counter
-        .bytes
-        .store(500, Ordering::Relaxed);
+        .add_batch(5, 500);
 
     let refreshed = parse_filter_state_with_three_color_preserving(
         &filters,
@@ -2845,16 +2886,16 @@ fn dup_name_terms_carry_own_counter_unchanged_refresh_16460() {
     );
     assert_eq!(
         (
-            after[1].counter.packets.load(Ordering::Relaxed),
-            after[1].counter.bytes.load(Ordering::Relaxed)
+            after[1].counter.packets(),
+            after[1].counter.bytes()
         ),
         (5, 500),
         "instance 2 keeps 5 after an unchanged refresh (#16460)"
     );
     assert_eq!(
         (
-            after[0].counter.packets.load(Ordering::Relaxed),
-            after[0].counter.bytes.load(Ordering::Relaxed)
+            after[0].counter.packets(),
+            after[0].counter.bytes()
         ),
         (3, 300),
         "instance 1 keeps 3 after an unchanged refresh (#16460)"
@@ -2872,8 +2913,7 @@ fn dup_name_same_shape_terms_do_not_alias_counter_16460() {
     let state = make_filter_state(&filters, &[]);
     state.filters["inet:edge"].terms[1]
         .counter
-        .packets
-        .store(5, Ordering::Relaxed);
+        .add_batch(5, 0);
     let refreshed = parse_filter_state_with_three_color_preserving(
         &filters,
         &[],
@@ -2890,12 +2930,12 @@ fn dup_name_same_shape_terms_do_not_alias_counter_16460() {
         "identical same-named instances must keep distinct counters (#16460)"
     );
     assert_eq!(
-        after[1].counter.packets.load(Ordering::Relaxed),
+        after[1].counter.packets(),
         5,
         "instance 2 keeps its own 5 (#16460)"
     );
     assert_eq!(
-        after[0].counter.packets.load(Ordering::Relaxed),
+        after[0].counter.packets(),
         0,
         "instance 1 must not absorb instance 2's hits (#16460)"
     );
@@ -5179,10 +5219,10 @@ fn interface_filter_routing_instance_counted_returns_matching_override() {
     let filter = state.iface_filter_v6_fast.get(&11).expect("input filter");
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(filter.terms[0].counter.packets.load(Ordering::Relaxed), 1);
+    assert_eq!(filter.terms[0].counter.packets(), 1);
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(filter.terms[0].counter.bytes.load(Ordering::Relaxed), 1500);
+    assert_eq!(filter.terms[0].counter.bytes(), 1500);
     // #14656: counters are coalesced per-thread in every build; flush before asserting.
 }
 
@@ -5418,10 +5458,10 @@ fn interface_output_filter_counted_records_term_hits() {
     let term = filter.terms.first().expect("first term");
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(term.counter.packets.load(Ordering::Relaxed), 1);
+    assert_eq!(term.counter.packets(), 1);
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(term.counter.bytes.load(Ordering::Relaxed), 1514);
+    assert_eq!(term.counter.bytes(), 1514);
     // #14656: counters are coalesced per-thread in every build; flush before asserting.
 }
 
@@ -5472,8 +5512,8 @@ fn interface_output_filter_without_count_does_not_record_term_hits() {
         .get("inet6:bandwidth-output")
         .expect("inet6 output filter");
     let term = filter.terms.first().expect("first term");
-    assert_eq!(term.counter.packets.load(Ordering::Relaxed), 0);
-    assert_eq!(term.counter.bytes.load(Ordering::Relaxed), 0);
+    assert_eq!(term.counter.packets(), 0);
+    assert_eq!(term.counter.bytes(), 0);
 }
 
 #[test]
@@ -6573,10 +6613,10 @@ fn evaluate_filter_counted_increments_term_counter() {
     let term = filter.terms.first().expect("first term");
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(term.counter.packets.load(Ordering::Relaxed), 1);
+    assert_eq!(term.counter.packets(), 1);
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(term.counter.bytes.load(Ordering::Relaxed), 1400);
+    assert_eq!(term.counter.bytes(), 1400);
 
     // A non-matching packet (wrong port) must not bump the counter.
     let miss = evaluate_filter_counted(
@@ -6594,10 +6634,10 @@ fn evaluate_filter_counted_increments_term_counter() {
     assert_eq!(miss.action, FilterAction::Accept);
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(term.counter.packets.load(Ordering::Relaxed), 1);
+    assert_eq!(term.counter.packets(), 1);
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(term.counter.bytes.load(Ordering::Relaxed), 1400);
+    assert_eq!(term.counter.bytes(), 1400);
     // #14656: counters are coalesced per-thread in every build; flush before asserting.
 }
 
@@ -6636,10 +6676,10 @@ fn evaluate_filter_counted_increments_term_counter_ipv6() {
     let term = filter.terms.first().expect("first term");
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(term.counter.packets.load(Ordering::Relaxed), 1);
+    assert_eq!(term.counter.packets(), 1);
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(term.counter.bytes.load(Ordering::Relaxed), 1500);
+    assert_eq!(term.counter.bytes(), 1500);
     // #14656: counters are coalesced per-thread in every build; flush before asserting.
 }
 
@@ -6709,7 +6749,7 @@ fn interface_filter_non_routing_counted_defers_pbr_term() {
     let filter = state.iface_filter_v4_fast.get(&12).expect("input filter");
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(filter.terms[0].counter.packets.load(Ordering::Relaxed), 0);
+    assert_eq!(filter.terms[0].counter.packets(), 0);
 
     // A packet matching the plain (non-routing) term gets its action and a
     // counter bump as normal.
@@ -6731,10 +6771,10 @@ fn interface_filter_non_routing_counted_defers_pbr_term() {
     assert_eq!(plain.action, FilterAction::Discard);
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(filter.terms[1].counter.packets.load(Ordering::Relaxed), 1);
+    assert_eq!(filter.terms[1].counter.packets(), 1);
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(filter.terms[1].counter.bytes.load(Ordering::Relaxed), 500);
+    assert_eq!(filter.terms[1].counter.bytes(), 500);
     // #14656: counters are coalesced per-thread in every build; flush before asserting.
 }
 
@@ -7620,10 +7660,10 @@ fn per_packet_match_action_applies_with_count() {
     let filter = state.filters.get("inet:c").expect("filter");
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(filter.terms[0].counter.packets.load(Ordering::Relaxed), 1);
+    assert_eq!(filter.terms[0].counter.packets(), 1);
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(filter.terms[0].counter.bytes.load(Ordering::Relaxed), 1500);
+    assert_eq!(filter.terms[0].counter.bytes(), 1500);
     // A non-matching ACK must NOT bump the counter.
     let _ = evaluate_filter_counted(
         &state,
@@ -7639,7 +7679,7 @@ fn per_packet_match_action_applies_with_count() {
     );
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(filter.terms[0].counter.packets.load(Ordering::Relaxed), 1);
+    assert_eq!(filter.terms[0].counter.packets(), 1);
     // #14656: counters are coalesced per-thread in every build; flush before asserting.
 }
 
@@ -10824,10 +10864,10 @@ fn fallthrough_explicit_next_term_reaches_later_discard() {
     let filter = state.filters.get("inet:ft").expect("filter");
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(filter.terms[0].counter.packets.load(Ordering::Relaxed), 1);
+    assert_eq!(filter.terms[0].counter.packets(), 1);
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(filter.terms[0].counter.bytes.load(Ordering::Relaxed), 1400);
+    assert_eq!(filter.terms[0].counter.bytes(), 1400);
     // #14656: counters are coalesced per-thread in every build; flush before asserting.
 }
 
@@ -10889,10 +10929,10 @@ fn modifier_only_term_implicit_accept_14632() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     // The count modifier still fired before terminating.
-    assert_eq!(filter.terms[0].counter.packets.load(Ordering::Relaxed), 1);
+    assert_eq!(filter.terms[0].counter.packets(), 1);
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(filter.terms[0].counter.bytes.load(Ordering::Relaxed), 1400);
+    assert_eq!(filter.terms[0].counter.bytes(), 1400);
     // #14656: counters are coalesced per-thread in every build; flush before asserting.
 }
 
@@ -10985,7 +11025,7 @@ fn fallthrough_no_later_match_uses_default_accept_with_modifiers() {
     let filter = state.filters.get("inet:ftd").expect("filter");
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(filter.terms[0].counter.packets.load(Ordering::Relaxed), 1);
+    assert_eq!(filter.terms[0].counter.packets(), 1);
     // #14656: counters are coalesced per-thread in every build; flush before asserting.
 }
 
@@ -11049,7 +11089,7 @@ fn fallthrough_tx_selection_applies_forwarding_class_then_discards() {
     let filter = state.filters.get("inet:tx-ft").expect("filter");
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(filter.terms[0].counter.packets.load(Ordering::Relaxed), 1);
+    assert_eq!(filter.terms[0].counter.packets(), 1);
     // #14656: counters are coalesced per-thread in every build; flush before asserting.
 }
 
@@ -11345,17 +11385,17 @@ fn cached_tx_selection_records_all_fallthrough_count_terms() {
     // BOTH fall-through count terms must have incremented on the cached replay.
     // Revert to last-only and terms[0] stays 0 -> this assert fails RED.
     assert_eq!(
-        filter.terms[0].counter.packets.load(Ordering::Relaxed),
+        filter.terms[0].counter.packets(),
         1,
         "first fall-through count term must increment on the cached path"
     );
-    assert_eq!(filter.terms[0].counter.bytes.load(Ordering::Relaxed), 1500);
+    assert_eq!(filter.terms[0].counter.bytes(), 1500);
     assert_eq!(
-        filter.terms[1].counter.packets.load(Ordering::Relaxed),
+        filter.terms[1].counter.packets(),
         1,
         "second fall-through count term must increment on the cached path"
     );
-    assert_eq!(filter.terms[1].counter.bytes.load(Ordering::Relaxed), 1500);
+    assert_eq!(filter.terms[1].counter.bytes(), 1500);
 }
 
 // ---------------------------------------------------------------------------
@@ -11851,14 +11891,14 @@ fn pbr_miss_path_counts_fallthrough_term_exactly_once() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        filter.terms[0].counter.packets.load(Ordering::Relaxed),
+        filter.terms[0].counter.packets(),
         1,
         "pre-PBR fall-through count must increment exactly once on the Accept miss path (#2620)"
     );
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        filter.terms[0].counter.bytes.load(Ordering::Relaxed),
+        filter.terms[0].counter.bytes(),
         1400,
         "byte counter must reflect a single packet"
     );
@@ -11950,14 +11990,14 @@ fn pbr_miss_path_terminal_discard_before_routing_instance_counts_once() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        filter.terms[0].counter.packets.load(Ordering::Relaxed),
+        filter.terms[0].counter.packets(),
         1,
         "pre-discard fall-through count must increment once on the terminal-discard exit (#2620 finding 1)"
     );
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        filter.terms[0].counter.bytes.load(Ordering::Relaxed),
+        filter.terms[0].counter.bytes(),
         1400,
         "byte counter must reflect a single packet"
     );
@@ -12031,7 +12071,7 @@ fn non_pbr_miss_path_counts_fallthrough_term_once() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        filter.terms[0].counter.packets.load(Ordering::Relaxed),
+        filter.terms[0].counter.packets(),
         1,
         "plain non-PBR fall-through count must increment once (precheck Always, #2620)"
     );
@@ -12112,7 +12152,7 @@ fn pbr_session_hit_path_counts_fallthrough_term_per_packet() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        filter.terms[0].counter.packets.load(Ordering::Relaxed),
+        filter.terms[0].counter.packets(),
         2,
         "session-hit re-eval counts the fall-through term per packet (#2620 finding 3)"
     );
@@ -13755,7 +13795,7 @@ fn family_differential_empty_except_port_except_16128() {
         let filter = state.filters.get(key).expect("filter compiled");
         crate::filter::flush_recorded_filter_counters();
         crate::policy::flush_recorded_policy_hit_counters();
-        let bumped = filter.terms[0].counter.packets.load(Ordering::Relaxed);
+        let bumped = filter.terms[0].counter.packets();
         (r.action, lm, bumped)
     }
 
@@ -14191,15 +14231,14 @@ fn live_tx_selection_walks_do_not_clone_handles_16496() {
         metered.three_color_policers.is_empty(),
         "#16496: metered live walk must collect no policer handles"
     );
-    // The result holds no clone; the coalescer holds its one pending
-    // handle on the LAST charged counter (counters[0], via the terminal
-    // term) until flushed.
+    // The result holds no clone; the 4-slot coalescer holds one pending
+    // handle per distinct charged counter (all 3 fit without eviction)
+    // until flushed.
     for (i, counter) in counters.iter().enumerate() {
-        let pending = if i == 0 { 1 } else { 0 };
         assert_eq!(
             StdArc::strong_count(counter),
-            counter_counts_before[i] + pending,
-            "#16496: metered walk result must not clone counter {i} (strong count changed while result alive)"
+            counter_counts_before[i] + 1,
+            "#16496: metered walk result must not clone counter {i} beyond its 1 coalescer slot"
         );
     }
     for (i, pol) in pols.iter().enumerate() {
@@ -14218,7 +14257,7 @@ fn live_tx_selection_walks_do_not_clone_handles_16496() {
         // terminal term that re-uses it. Counters 1/2 charge once.
         let expected = if i == 0 { 2 } else { 1 };
         assert_eq!(
-            counter.packets.load(Ordering::Relaxed),
+            counter.packets(),
             expected,
             "#16496 control: metered counted walk must charge counter {i} inline"
         );
@@ -14241,15 +14280,22 @@ fn live_tx_selection_walks_do_not_clone_handles_16496() {
         counted.counters.is_empty() && counted.three_color_policers.is_empty(),
         "#16496: unmetered counted walk must collect no handles"
     );
-    // Same accounting as (a): the result holds nothing; the coalescer's
-    // one pending handle sits on counters[0] (last charged, via the
-    // terminal term) until the drop+flush path runs.
+    // Same accounting as (a): the result holds nothing; the 4-slot
+    // coalescer holds one pending handle per distinct charged counter
+    // until flushed.
     for (i, counter) in counters.iter().enumerate() {
-        let pending = if i == 0 { 1 } else { 0 };
         assert_eq!(
             StdArc::strong_count(counter),
-            counter_counts_before[i] + pending,
-            "#16496: unmetered counted walk result must not clone counter {i}"
+            counter_counts_before[i] + 1,
+            "#16496: unmetered counted walk result must not clone counter {i} beyond its 1 coalescer slot"
+        );
+    }
+    crate::filter::flush_recorded_filter_counters();
+    for (i, counter) in counters.iter().enumerate() {
+        assert_eq!(
+            StdArc::strong_count(counter),
+            counter_counts_before[i],
+            "#16496: after coalescer flush while result still alive, result holds no counter {i} clone"
         );
     }
     drop(counted);
@@ -14286,7 +14332,7 @@ fn live_tx_selection_walks_do_not_clone_handles_16496() {
     crate::filter::flush_recorded_filter_counters();
     let packets_before: Vec<u64> = counters
         .iter()
-        .map(|c| c.packets.load(Ordering::Relaxed))
+        .map(|c| c.packets())
         .collect();
     let deferred = evaluate_filter_ref_tx_selection_deferred(
         &filter,
@@ -14316,7 +14362,7 @@ fn live_tx_selection_walks_do_not_clone_handles_16496() {
             "#16496: deferred walk must hold counter {i} alive (+1 while result alive)"
         );
         assert_eq!(
-            counter.packets.load(Ordering::Relaxed),
+            counter.packets(),
             packets_before[i],
             "#16496: deferred walk must not charge counter {i} inline"
         );
@@ -14335,7 +14381,7 @@ fn live_tx_selection_walks_do_not_clone_handles_16496() {
     crate::filter::flush_recorded_filter_counters();
     for (i, counter) in counters.iter().enumerate() {
         assert_eq!(
-            counter.packets.load(Ordering::Relaxed),
+            counter.packets(),
             packets_before[i] + 1,
             "#16496: deferred replay must charge counter {i} exactly once"
         );

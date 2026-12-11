@@ -531,14 +531,14 @@ fn record_queued_embedded_icmp_refusal_forward_candidate_not_policy_deny_17303()
         ExceptionEventRing, FastMap, ForwardingDisposition, ForwardingResolution, ForwardingState,
         HAGroupRuntime, LocalTunnelDelivery, MAX_RG_EPOCHS, MirrorTargetMap, ResolutionEvent,
         ShardedNeighborMap, SharedSessionOwnerRgIndexes, TelemetryContext, UserspaceDpMeta,
-        WorkerBindingLookup, WorkerCommand, WorkerContext, empty_worker_commands_by_id,
+        WorkerBindingLookup, WorkerContext, empty_worker_commands_by_id,
     };
     use super::{
         QueuedEmbeddedIcmpPolicyVerdict, enforce_queued_embedded_icmp_policy_verdict,
         record_queued_embedded_icmp_refusal,
     };
     use arc_swap::ArcSwap;
-    use std::collections::{BTreeMap, VecDeque};
+    use std::collections::BTreeMap;
     use std::sync::atomic::AtomicU32;
     use std::sync::{Arc, Mutex};
 
@@ -564,7 +564,7 @@ fn record_queued_embedded_icmp_refusal_forward_candidate_not_policy_deny_17303()
     ));
     let recent_exceptions = Arc::new(Mutex::new(ExceptionEventRing::default()));
     let last_resolution = Arc::new(Mutex::new(Option::<ResolutionEvent>::None));
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let rg_epochs: [AtomicU32; MAX_RG_EPOCHS] = std::array::from_fn(|_| AtomicU32::new(0));
     let pptp_control = Arc::new(crate::session::pptp_control::PptpControlInbox::default());
     let worker_ctx = WorkerContext {

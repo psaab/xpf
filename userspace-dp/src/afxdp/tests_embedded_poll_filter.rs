@@ -10298,7 +10298,7 @@ fn input_filter_count_term_advances_for_the_embedded_icmp_reversal_7359() {
     // the shared counter -- a zero after the flush is a real zero.
     crate::filter::flush_recorded_filter_counters();
     assert_eq!(
-        filter.terms[0].counter.packets.load(Ordering::Relaxed),
+        filter.terms[0].counter.packets(),
         1,
         "an interface `filter input` count term must advance for a \
          reverse-translated embedded-ICMP error. Before #7359 the reversal \
@@ -10311,7 +10311,7 @@ fn input_filter_count_term_advances_for_the_embedded_icmp_reversal_7359() {
     // 70 bytes here is the full frame; asserting frame.len() rather than a
     // literal keeps it true if the fixture frame is ever rebuilt.
     assert_eq!(
-        filter.terms[0].counter.bytes.load(Ordering::Relaxed),
+        filter.terms[0].counter.bytes(),
         frame.len() as u64,
         "the count term recorded a packet but the wrong byte total"
     );
@@ -12285,7 +12285,7 @@ fn g9528_packets(forwarding: &ForwardingState) -> u64 {
         .filters
         .get(&format!("inet:{G9528_FILTER}"))
         .expect("the input filter compiled");
-    filter.terms[0].counter.packets.load(Ordering::Relaxed)
+    filter.terms[0].counter.packets()
 }
 
 fn g9528_v4(ip: Ipv4Addr) -> [u8; 16] {
@@ -16450,8 +16450,7 @@ fn stage11_local_ike_passthrough_honors_ingress_input_filter_13637() {
     assert_eq!(
         pbr_filter.terms[0]
             .counter
-            .packets
-            .load(std::sync::atomic::Ordering::Relaxed),
+            .packets(),
         1,
         "the real Stage 11 local-IKE path must count and enforce a routing-instance discard"
     );

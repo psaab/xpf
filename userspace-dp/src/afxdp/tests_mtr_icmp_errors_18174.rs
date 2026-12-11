@@ -857,7 +857,7 @@ fn split_rg_after_establishment_synced_import_reaches_lan_host_18174() {
             123,
         )
         .expect("production reverse synthesis must produce the companion");
-        let queue = Arc::new(Mutex::new(VecDeque::from(vec![
+        let queue = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from(vec![
             WorkerCommand::UpsertSynced(exported),
             WorkerCommand::UpsertSynced(reverse),
         ])));

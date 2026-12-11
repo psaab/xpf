@@ -3073,7 +3073,7 @@ fn gre_outer_input_filter_discard_counts_and_drops_pre_decap_12041() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        outer_counter.packets.load(Ordering::Relaxed),
+        outer_counter.packets(),
         0,
         "precondition: the outer counter starts at zero"
     );
@@ -3101,7 +3101,7 @@ fn gre_outer_input_filter_discard_counts_and_drops_pre_decap_12041() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        outer_counter.packets.load(Ordering::Relaxed),
+        outer_counter.packets(),
         1,
         "#12041: the underlay input filter's count term must see the GRE outer"
     );
@@ -3243,7 +3243,7 @@ fn gre_outer_ce_over_not_ect_counts_underlay_once_12289() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        outer_counter.packets.load(Ordering::Relaxed),
+        outer_counter.packets(),
         0,
         "precondition: the outer counter starts at zero"
     );
@@ -3305,7 +3305,7 @@ fn gre_outer_ce_over_not_ect_counts_underlay_once_12289() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        outer_counter.packets.load(Ordering::Relaxed),
+        outer_counter.packets(),
         1,
         "#12289: the gate-accepted outer must be counted exactly once, not re-counted by the fallback replay"
     );

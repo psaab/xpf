@@ -4068,7 +4068,7 @@ fn rate_limited_generated_reply_leaves_no_counter_or_log_15268() {
     assert_eq!(counters.policy_reject_output_filter_drops, 0);
     crate::filter::flush_recorded_filter_counters();
     assert_eq!(
-        counter.packets.load(std::sync::atomic::Ordering::Relaxed),
+        counter.packets(),
         0,
         "#15268: a limiter-discarded reply must not record `then count`"
     );
@@ -4113,7 +4113,7 @@ fn admitted_generated_reply_counts_and_logs_once_15268() {
     assert_eq!(counters.policy_reject_output_filter_drops, 1);
     crate::filter::flush_recorded_filter_counters();
     assert_eq!(
-        counter.packets.load(std::sync::atomic::Ordering::Relaxed),
+        counter.packets(),
         0,
         "#15268: an output-filter-dropped reply is never settled, so no count"
     );

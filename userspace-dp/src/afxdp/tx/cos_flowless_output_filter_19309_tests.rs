@@ -1053,7 +1053,7 @@ fn flowless_output_port_bearing_terms_fail_closed_19309() {
             .get(&EGRESS_IF)
             .expect("output filter");
         assert_eq!(
-            filter.terms[0].counter.packets.load(Ordering::Relaxed),
+            filter.terms[0].counter.packets(),
             0,
             "{label}: port term counter must stay 0 on flowless packets"
         );
@@ -1154,7 +1154,7 @@ fn flowless_defer_side_effects_preserves_output_fc_dscp_and_handles_19309() {
         .get(&EGRESS_IF)
         .expect("output filter");
     assert_eq!(
-        filter.terms[0].counter.packets.load(Ordering::Relaxed),
+        filter.terms[0].counter.packets(),
         0,
         "defer_side_effects must not charge counter inline"
     );
@@ -1187,7 +1187,7 @@ fn flowless_defer_side_effects_preserves_output_fc_dscp_and_handles_19309() {
     );
     crate::filter::flush_recorded_filter_counters();
     assert_eq!(
-        filter.terms[0].counter.packets.load(Ordering::Relaxed),
+        filter.terms[0].counter.packets(),
         1,
         "deferred settlement must record counter exactly once"
     );

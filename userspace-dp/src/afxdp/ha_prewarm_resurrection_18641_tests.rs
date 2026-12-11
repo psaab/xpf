@@ -37,7 +37,7 @@ const WORKER_ID: u32 = 0;
 
 struct Activation {
     coordinator: Coordinator,
-    commands: Arc<Mutex<VecDeque<WorkerCommand>>>,
+    commands: Arc<crate::afxdp::WorkerCommandQueue>,
     forward: SessionKey,
     reverse: SessionKey,
 }
@@ -78,7 +78,7 @@ fn seeded_for(shape: Shape) -> Activation {
             }),
             ..Default::default()
         }));
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         WORKER_ID,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -418,7 +418,7 @@ fn prewarm_synced_preserves_incarnation_and_split_rg_redirect_carry_19145() {
             }),
             ..Default::default()
         }));
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         WORKER_ID,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -611,7 +611,7 @@ fn reverse_prewarm_skips_when_scoped_delete_removed_forward_before_companion_191
             }),
             ..Default::default()
         }));
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         WORKER_ID,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -772,7 +772,7 @@ fn prewarm_incarnation_rejects_zero_id_wildcard_and_changed_nat_or_generation_19
                 }),
                 ..Default::default()
             }));
-        let commands = Arc::new(Mutex::new(VecDeque::new()));
+        let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
         coordinator.workers.register(
             WORKER_ID,
             WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),

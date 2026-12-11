@@ -190,8 +190,8 @@ fn flush_session_deltas_loop(
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     recent_session_deltas: &Arc<Mutex<VecDeque<crate::protocol::SessionDeltaInfo>>>,
-    peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
-    worker_commands_by_id: &std::collections::BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>>,
+    peer_worker_commands: &[Arc<WorkerCommandQueue>],
+    worker_commands_by_id: &std::collections::BTreeMap<u32, Arc<WorkerCommandQueue>>,
     event_stream: &Option<crate::event_stream::EventStreamWorkerHandle>,
     forwarding: &ForwardingState,
     shared_runtime: &RuntimeViewReader,
@@ -599,6 +599,7 @@ pub(crate) fn worker_loop(
     // 400 us real-work duty-cycle + per-queue TX dominance monitor for v8 CoS
     // CPU-bound peer discrimination (0 new atomics, 0 syscalls).
     let _worker_cpu_sat_guard = cpu_sat::WorkerCpuSatGuard::enter();
+    let _worker_counter_slot_guard = crate::afxdp::WorkerCounterSlotGuard::enter(worker_id);
     let mut cpu_sat_monitor = cpu_sat::WorkerCpuSatMonitor::new();
     let mut sat_real_work_ns: u64 = 0;
     let mut prev_iter_real_work = false;
@@ -639,8 +640,20 @@ pub(crate) fn worker_loop(
     let mut cached_wg_uncovered_queue = None;
     let mut cached_ipsec_queue = None;
     let mut passive_tx_spins: u32 = 0;
+    const HEARTBEAT_STORE_INTERVAL_NS: u64 = 1_000_000;
+    let mut last_heartbeat_store_ns: u64 = wr_last_loop_ns;
+    heartbeat.store(last_heartbeat_store_ns, Ordering::Relaxed);
+    let mut loop_now_ns: u64 = wr_last_loop_ns;
+    let mut force_fresh_clock = true;
     while !stop.load(Ordering::Relaxed) {
-        let loop_now_ns = monotonic_nanos();
+        let reuse_clock = !force_fresh_clock
+            && !prev_iter_real_work
+            && ((idle_iters > 0 && (idle_iters & 7) != 0)
+                || (passive_tx_spins > 0 && (passive_tx_spins & 7) != 0));
+        if !reuse_clock {
+            loop_now_ns = monotonic_nanos();
+        }
+        force_fresh_clock = false;
         // #5468: reset the per-drain-cycle aggregate lossless-wedge latch. It is
         // threaded through every `flush_session_deltas` call this iteration (the
         // steady-state drain, the #2442 resync, and the #2653 export) so the
@@ -1141,14 +1154,11 @@ pub(crate) fn worker_loop(
             ha_runtime = new_ha;
             forwarding_active_rgs_secs = u64::MAX;
         }
-        // Only apply commands when pending — avoids lock overhead on
-        // every loop iteration in the common (empty-queue) case.
-        // #1807: a poisoned mutex is recovered (and the poison cleared)
-        // instead of reading as "no commands" — that turned one worker
-        // panic into permanent deafness to coordinator commands.
-        let has_commands = crate::afxdp::worker_queue::try_lock_recover(&commands)
-            .map(|q| !q.is_empty())
-            .unwrap_or(false);
+        // Lock-free steady-state emptiness peek (one Acquire load, zero
+        // LOCK CMPXCHG/XCHG). Poisoning during a producer unwind sets
+        // `non_empty = true` in `WorkerCommandQueueGuard::drop`, preserving
+        // #1807 poison recovery on the apply path.
+        let has_commands = !commands.is_empty_fast();
         // #9720/#11360: sample both positional-debt epochs EVERY pass. A
         // record that lands after a queue drain still schedules the out-of-band
         // repair even when no later command arrives.
@@ -1356,7 +1366,10 @@ pub(crate) fn worker_loop(
                 crate::afxdp::session_glue::flag_install_table_purge(worker_id);
             }
         }
-        heartbeat.store(loop_now_ns, Ordering::Relaxed);
+        if loop_now_ns.saturating_sub(last_heartbeat_store_ns) >= HEARTBEAT_STORE_INTERVAL_NS {
+            heartbeat.store(loop_now_ns, Ordering::Relaxed);
+            last_heartbeat_store_ns = loop_now_ns;
+        }
         // Zero-clone borrow: `forwarding_ref` is passed at each flush call so
         // `run_ct_slice(&mut forwarding)` stays disjoint without an Arc::clone.
         let mut flush_deltas = |forwarding_ref: &ForwardingState,
@@ -1417,6 +1430,7 @@ pub(crate) fn worker_loop(
                 &mut close_permit_barrier,
                 &mut |s, b, w, d| flush_deltas(forwarding.as_ref(), s, b, w, d),
             ) {
+                force_fresh_clock = true;
                 continue;
             }
         }
@@ -1663,6 +1677,7 @@ pub(crate) fn worker_loop(
                 &mut worker_lossless_wedged,
                 &mut |s, b, w, d| flush_deltas(forwarding.as_ref(), s, b, w, d),
             ) {
+                force_fresh_clock = true;
                 continue;
             }
         }
@@ -1691,6 +1706,7 @@ pub(crate) fn worker_loop(
                 did_work = true;
             }
             if skip_export_tick {
+                force_fresh_clock = true;
                 continue;
             }
         }
@@ -1868,6 +1884,7 @@ pub(crate) fn worker_loop(
                     && bindings.iter().any(|b| b.tx_pipeline.outstanding_tx > 0)
                 {
                     std::thread::yield_now();
+                    force_fresh_clock = true;
                 }
             }
             // #869: classify this iteration for next-loop-top accounting.
@@ -1886,6 +1903,7 @@ pub(crate) fn worker_loop(
                 } else {
                     wr_state = WorkerRuntimeState::IdleBlock;
                     thread::sleep(Duration::from_micros(IDLE_SLEEP_US));
+                    force_fresh_clock = true;
                 }
             }
             crate::PollMode::Interrupt => {
@@ -1897,6 +1915,7 @@ pub(crate) fn worker_loop(
                     std::hint::spin_loop();
                 } else if !interrupt_poll_fds.is_empty() {
                     wr_state = WorkerRuntimeState::IdleBlock;
+                    force_fresh_clock = true;
                     for pfd in &mut interrupt_poll_fds {
                         pfd.revents = 0;
                     }
@@ -1945,6 +1964,7 @@ pass). Logged once per worker.",
                 } else {
                     wr_state = WorkerRuntimeState::IdleBlock;
                     thread::sleep(Duration::from_millis(INTERRUPT_POLL_TIMEOUT_MS as u64));
+                    force_fresh_clock = true;
                 }
             }
         }

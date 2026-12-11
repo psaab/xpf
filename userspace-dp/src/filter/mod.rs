@@ -646,21 +646,33 @@ impl Filter {
     }
 }
 
-#[derive(Debug, Default)]
+#[repr(C, align(64))]
+#[derive(Debug)]
 pub(crate) struct FilterTermCounter {
-    pub(crate) packets: AtomicU64,
-    pub(crate) bytes: AtomicU64,
-    /// #15107: clear epoch, the filter twin of
-    /// `policy::PolicyRuleCounter`'s generation (#3448). `clear firewall all`
-    /// resets the shared atomics but cannot reach the per-thread pending
-    /// batches buffered by `record_filter_counter` (up to
-    /// `FILTER_COUNTER_FLUSH_PACKETS`). Without an epoch, a pending batch
-    /// recorded before the clear would fold its stale pre-clear counts onto
-    /// the freshly-zeroed counter at the next flush, so the clear appeared
-    /// to fail. `reset()` bumps this generation; each pending batch records
-    /// the generation it was captured under and is DISCARDED (not flushed)
-    /// if the generation has advanced.
-    generation: AtomicU64,
+    /// #15107: clear epoch isolated onto its own 64-byte read-mostly cache line
+    /// so steady-state reads never false-share with counter writes.
+    generation: crate::afxdp::CachePaddedAtomicU64,
+    /// Operator-clear baseline totals. `reset()` advances these instead of
+    /// mutating worker shards so dedicated worker shards remain strictly
+    /// single-writer and concurrent post-clear increments survive.
+    baseline_packets: AtomicU64,
+    baseline_bytes: AtomicU64,
+    /// Per-worker cache-line-isolated monotonic `(packets, bytes)` shards.
+    shards: Box<[crate::afxdp::CachePaddedPacketsBytes; crate::afxdp::MAX_COUNTER_SHARDS]>,
+}
+
+const _: () = assert!(std::mem::align_of::<FilterTermCounter>() == 64);
+const _: () = assert!(std::mem::offset_of!(FilterTermCounter, baseline_packets) >= 64);
+
+impl Default for FilterTermCounter {
+    fn default() -> Self {
+        Self {
+            generation: crate::afxdp::CachePaddedAtomicU64::new(0),
+            baseline_packets: AtomicU64::new(0),
+            baseline_bytes: AtomicU64::new(0),
+            shards: crate::afxdp::alloc_sharded_array(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -963,37 +975,69 @@ impl ThreeColorPolicerRuntime {
 }
 
 impl FilterTermCounter {
+    #[inline]
+    pub(crate) fn add_batch(&self, packets: u64, bytes: u64) {
+        let (slot_idx, single_writer) = crate::afxdp::current_worker_counter_slot();
+        let shard = &self.shards[slot_idx];
+        if packets != 0 {
+            crate::afxdp::add_shard_counter_relaxed(&shard.packets, packets, single_writer);
+        }
+        if bytes != 0 {
+            crate::afxdp::add_shard_counter_relaxed(&shard.bytes, bytes, single_writer);
+        }
+    }
+
+    #[inline]
     pub(crate) fn record(&self, packet_bytes: u64) {
-        self.packets.fetch_add(1, Ordering::Relaxed);
-        self.bytes.fetch_add(packet_bytes, Ordering::Relaxed);
+        self.add_batch(1, packet_bytes);
+    }
+
+    /// Total packets summed across all worker shards minus operator-clear baseline.
+    #[inline]
+    pub(crate) fn packets(&self) -> u64 {
+        let mut sum = 0u64;
+        for shard in self.shards.iter() {
+            sum = sum.wrapping_add(shard.packets.load(Ordering::Relaxed));
+        }
+        sum.saturating_sub(self.baseline_packets.load(Ordering::Relaxed))
+    }
+
+    /// Total bytes summed across all worker shards minus operator-clear baseline.
+    #[inline]
+    pub(crate) fn bytes(&self) -> u64 {
+        let mut sum = 0u64;
+        for shard in self.shards.iter() {
+            sum = sum.wrapping_add(shard.bytes.load(Ordering::Relaxed));
+        }
+        sum.saturating_sub(self.baseline_bytes.load(Ordering::Relaxed))
     }
 
     /// #15107: operator clear of this term counter. Bumps the clear epoch
     /// FIRST so any per-thread pending batch still holding pre-clear counts
     /// (recorded under the previous generation) is discarded at its next
-    /// flush instead of replaying onto the counter, then removes EXACTLY the
-    /// observed pre-clear totals with `fetch_sub` rather than `store(0)` —
-    /// the `PolicyRuleCounter::reset` #3448/#3782 discipline — so a
-    /// legitimate post-clear increment landing in the window survives. The
-    /// only residual is a bounded ns-scale attribution skew for a count that
-    /// lands exactly at the clear instant.
+    /// flush instead of replaying onto the counter, then advances the baseline
+    /// by EXACTLY the observed pre-clear totals so a legitimate post-clear
+    /// increment landing in the window survives and worker shards are untouched.
     pub(crate) fn reset(&self) {
-        self.generation.fetch_add(1, Ordering::Relaxed);
-        let observed_packets = self.packets.load(Ordering::Relaxed);
-        let observed_bytes = self.bytes.load(Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::Release);
+        let observed_packets = self.packets();
+        let observed_bytes = self.bytes();
         if observed_packets != 0 {
-            self.packets.fetch_sub(observed_packets, Ordering::Relaxed);
+            self.baseline_packets
+                .fetch_add(observed_packets, Ordering::Relaxed);
         }
         if observed_bytes != 0 {
-            self.bytes.fetch_sub(observed_bytes, Ordering::Relaxed);
+            self.baseline_bytes
+                .fetch_add(observed_bytes, Ordering::Relaxed);
         }
     }
 
     /// #15107: current clear epoch. Stamped onto a per-thread pending batch
     /// when it is captured and re-checked at flush time to drop stale
     /// pre-clear counts.
+    #[inline(always)]
     fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Relaxed)
+        self.generation.load(Ordering::Acquire)
     }
 }
 
@@ -1023,15 +1067,19 @@ const FILTER_COUNTER_FLUSH_PACKETS: u64 = 64;
 /// clear-generation guard (#15107) mirrors `policy::PolicyHitCoalescer`:
 /// filter term counters now have an operator clear that resets them in
 /// place, so a pending batch captured before it must be discarded.
+const FILTER_COUNTER_COALESCER_SLOTS: usize = 4;
+
 pub(crate) struct FilterCounterCoalescer {
-    pending: PendingFilterCounterRecord,
+    pending: [PendingFilterCounterRecord; FILTER_COUNTER_COALESCER_SLOTS],
+    next_evict: usize,
     flush_packets: u64,
 }
 
 impl Default for FilterCounterCoalescer {
     fn default() -> Self {
         Self {
-            pending: PendingFilterCounterRecord::default(),
+            pending: std::array::from_fn(|_| PendingFilterCounterRecord::default()),
+            next_evict: 0,
             flush_packets: FILTER_COUNTER_FLUSH_PACKETS,
         }
     }
@@ -1040,51 +1088,71 @@ impl Default for FilterCounterCoalescer {
 impl FilterCounterCoalescer {
     pub(crate) fn new(flush_packets: u64) -> Self {
         Self {
-            pending: PendingFilterCounterRecord::default(),
+            pending: std::array::from_fn(|_| PendingFilterCounterRecord::default()),
+            next_evict: 0,
             flush_packets,
         }
     }
 
-    /// Record one packet against `counter`, coalesced. A different
-    /// counter (or a changed clear generation) flushes — and, via the
-    /// generation guard in `flush`, possibly discards — the pending batch
-    /// first; reaching `flush_packets` flushes immediately.
+    /// Record one packet against `counter`, coalesced into a 4-slot inline
+    /// buffer so interleaved input+output `then count` terms do not evict each
+    /// other on every packet. A changed clear generation flushes (and discards)
+    /// the stale slot first; reaching `flush_packets` flushes that slot
+    /// immediately.
     #[inline(always)]
     pub(crate) fn record(&mut self, counter: &Arc<FilterTermCounter>, packet_bytes: u64) {
         let generation = counter.generation();
-        // #15107: continue the current batch only when it is the SAME
-        // counter AND the SAME clear epoch. A clear mid-batch advances the
-        // generation; the else branch then flushes (and discards, via the
-        // generation guard) the stale pre-clear tally and re-captures the
-        // counter under the new generation, so post-clear packets are
-        // counted fresh from zero instead of being dropped with the
-        // pre-clear batch.
-        if self
-            .pending
-            .counter
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, counter))
-            && self.pending.generation == generation
-        {
-            self.pending.packets = self.pending.packets.saturating_add(1);
-            self.pending.bytes = self.pending.bytes.saturating_add(packet_bytes);
-        } else {
-            flush_pending_filter_counter_record(&mut self.pending);
-            self.pending.counter = Some(counter.clone());
-            self.pending.generation = generation;
-            self.pending.packets = 1;
-            self.pending.bytes = packet_bytes;
+        let mut free_idx = None;
+        for (idx, slot) in self.pending.iter_mut().enumerate() {
+            if let Some(current) = slot.counter.as_ref() {
+                if Arc::ptr_eq(current, counter) {
+                    if slot.generation == generation {
+                        slot.packets = slot.packets.saturating_add(1);
+                        slot.bytes = slot.bytes.saturating_add(packet_bytes);
+                    } else {
+                        flush_pending_filter_counter_record(slot);
+                        slot.counter = Some(counter.clone());
+                        slot.generation = generation;
+                        slot.packets = 1;
+                        slot.bytes = packet_bytes;
+                    }
+                    if slot.packets >= self.flush_packets {
+                        flush_pending_filter_counter_record(slot);
+                    }
+                    return;
+                }
+            } else if free_idx.is_none() {
+                free_idx = Some(idx);
+            }
         }
-        if self.pending.packets >= self.flush_packets {
-            flush_pending_filter_counter_record(&mut self.pending);
+        let idx = match free_idx {
+            Some(i) => i,
+            None => {
+                let e = self.next_evict;
+                self.next_evict = (e + 1) % FILTER_COUNTER_COALESCER_SLOTS;
+                flush_pending_filter_counter_record(&mut self.pending[e]);
+                e
+            }
+        };
+        let slot = &mut self.pending[idx];
+        slot.counter = Some(counter.clone());
+        slot.generation = generation;
+        slot.packets = 1;
+        slot.bytes = packet_bytes;
+        if slot.packets >= self.flush_packets {
+            flush_pending_filter_counter_record(slot);
         }
     }
 
-    /// Fold the pending batch into its shared counter (discarding it if
-    /// its clear generation is stale — #15107).
+    /// Fold all pending batches into their shared counters (discarding any
+    /// whose clear generation is stale — #15107).
     #[inline(always)]
     pub(crate) fn flush(&mut self) {
-        flush_pending_filter_counter_record(&mut self.pending);
+        for slot in &mut self.pending {
+            if slot.counter.is_some() {
+                flush_pending_filter_counter_record(slot);
+            }
+        }
     }
 }
 
@@ -1104,8 +1172,7 @@ fn flush_pending_filter_counter_record(record: &mut PendingFilterCounterRecord) 
     // pre-clear hits — discard them so the clear is durable and the
     // freshly-zeroed counter does not snap back.
     if record.generation == counter.generation() {
-        counter.packets.fetch_add(record.packets, Ordering::Relaxed);
-        counter.bytes.fetch_add(record.bytes, Ordering::Relaxed);
+        counter.add_batch(record.packets, record.bytes);
     }
     record.packets = 0;
     record.bytes = 0;

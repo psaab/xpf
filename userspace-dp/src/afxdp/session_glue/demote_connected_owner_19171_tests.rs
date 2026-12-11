@@ -423,7 +423,7 @@ fn a_wan_stored_row_and_the_replies_that_follow_19171() {
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let neighbors = neighbors();
     let hit = |sessions: &mut SessionTable, step: &str| {
         let resolved = resolve_flow_session_decision(

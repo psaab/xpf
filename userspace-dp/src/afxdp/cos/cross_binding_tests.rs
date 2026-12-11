@@ -7,7 +7,10 @@ use super::*;
 use crate::afxdp::PROTO_TCP;
 use crate::afxdp::cos::token_bucket::COS_MIN_BURST_BYTES;
 use crate::afxdp::tx::test_support::*;
-use crate::afxdp::types::{PreparedTxRecycle, PreparedTxRequest, SharedCoSQueueLease};
+use crate::afxdp::types::{
+    PreparedTxRecycle, PreparedTxRequest, SharedCoSQueueLease, WorkerCommand,
+};
+use std::collections::VecDeque;
 
 fn test_prepared_mirror_request(offset: u64, len: u32) -> PreparedTxRequest {
     PreparedTxRequest {
@@ -36,7 +39,7 @@ fn test_prepared_request(offset: u64, len: u32) -> PreparedTxRequest {
 
 #[test]
 fn redirect_local_cos_request_to_owner_pushes_worker_command() {
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let worker_commands_by_id = BTreeMap::from([(7, commands.clone())]);
     let cos_fast_interfaces = test_cos_fast_interfaces(
         80,
@@ -77,7 +80,7 @@ fn redirect_local_cos_request_to_owner_pushes_worker_command() {
 
 #[test]
 fn redirect_local_cos_request_to_owner_uses_interface_default_queue_owner_when_unset() {
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let worker_commands_by_id = BTreeMap::from([(7, commands.clone())]);
     let cos_fast_interfaces = test_cos_fast_interfaces(
         80,
@@ -111,7 +114,7 @@ fn redirect_local_cos_request_to_owner_uses_interface_default_queue_owner_when_u
 
 #[test]
 fn redirect_local_cos_request_to_owner_rejects_explicit_queue_miss() {
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let worker_commands_by_id = BTreeMap::from([(7, commands.clone())]);
     let cos_fast_interfaces = test_cos_fast_interfaces(
         80,
@@ -144,7 +147,7 @@ fn redirect_local_cos_request_to_owner_rejects_explicit_queue_miss() {
 
 #[test]
 fn redirect_local_cos_request_to_owner_keeps_exact_queue_on_eligible_worker() {
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let worker_commands_by_id = BTreeMap::from([(7, commands.clone())]);
     let tx_owner_live = Arc::new(BindingLiveState::new());
     let cos_fast_interfaces = test_cos_fast_interfaces(
@@ -210,10 +213,10 @@ fn resolve_local_routing_decision_step1_routes_via_arc() {
     );
     let decision = resolve_local_routing_decision(ifaces.get(&80), Some(4), 3, &current_live);
     match decision.step1 {
-        Some(Step1Action::Arc(ref arc)) => {
-            assert!(Arc::ptr_eq(arc, &owner_live));
+        Some(Step1Action::Live(live)) => {
+            assert!(std::ptr::eq(live, owner_live.as_ref()));
         }
-        _ => panic!("expected Step1 Arc"),
+        _ => panic!("expected Step1 Live"),
     }
     assert!(decision.step2.is_none());
 }
@@ -261,7 +264,7 @@ fn resolve_local_routing_decision_step1_command_with_iface_tx_owner_live_populat
     }
     // Step 2 must also be populated — cascade fallthrough.
     match decision.step2 {
-        Some(ref arc) => assert!(Arc::ptr_eq(arc, &iface_owner_live)),
+        Some(live) => assert!(std::ptr::eq(live, iface_owner_live.as_ref())),
         None => panic!("expected Step2 populated for cascade fallthrough"),
     }
 }
@@ -285,8 +288,8 @@ fn resolve_local_routing_decision_step2_routes_when_owner_worker_is_current() {
     // Step 1 bails (owner == current), Step 2 routes.
     assert!(decision.step1.is_none());
     match decision.step2 {
-        Some(ref arc) => assert!(Arc::ptr_eq(arc, &owner_live)),
-        None => panic!("expected Step2 Arc"),
+        Some(live) => assert!(std::ptr::eq(live, owner_live.as_ref())),
+        None => panic!("expected Step2 Live"),
     }
 }
 
@@ -317,8 +320,8 @@ fn resolve_local_routing_decision_step2_routes_when_shared_exact_bails_step1() {
     let decision = resolve_local_routing_decision(ifaces.get(&80), Some(4), 3, &current_live);
     assert!(decision.step1.is_none());
     match decision.step2 {
-        Some(ref arc) => assert!(Arc::ptr_eq(arc, &owner_live)),
-        None => panic!("expected Step2 Arc"),
+        Some(live) => assert!(std::ptr::eq(live, owner_live.as_ref())),
+        None => panic!("expected Step2 Live"),
     }
 }
 
@@ -356,8 +359,8 @@ fn resolve_local_routing_decision_step2_routes_when_queue_absent() {
     let decision = resolve_local_routing_decision(ifaces.get(&80), Some(99), 3, &current_live);
     assert!(decision.step1.is_none());
     match decision.step2 {
-        Some(ref arc) => assert!(Arc::ptr_eq(arc, &owner_live)),
-        None => panic!("expected Step2 Arc"),
+        Some(live) => assert!(std::ptr::eq(live, owner_live.as_ref())),
+        None => panic!("expected Step2 Live"),
     }
 }
 
@@ -462,7 +465,7 @@ fn prepared_cos_request_stays_on_current_tx_binding_only_for_exact_queue() {
 
 #[test]
 fn redirect_local_cos_request_to_owner_uses_owner_live_queue_when_available() {
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let worker_commands_by_id = BTreeMap::from([(7, commands.clone())]);
     let owner_live = Arc::new(BindingLiveState::new());
     let cos_fast_interfaces = test_cos_fast_interfaces(
@@ -504,7 +507,7 @@ fn redirect_local_cos_request_to_owner_uses_owner_live_queue_when_available() {
 
 #[test]
 fn redirect_local_cos_request_to_owner_redirects_low_rate_exact_queue() {
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let worker_commands_by_id = BTreeMap::from([(7, commands.clone())]);
     let cos_fast_interfaces = test_cos_fast_interfaces(
         80,
@@ -608,7 +611,7 @@ fn redirect_local_exact_cos_request_to_owner_binding_pushes_owner_live_queue() {
 
 #[test]
 fn redirect_prepared_cos_request_to_owner_preserves_mirror_clone_on_worker_command() {
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let worker_commands_by_id = BTreeMap::from([(7, commands.clone())]);
     let fast_path = test_cos_fast_interfaces(
         80,
@@ -793,7 +796,7 @@ fn cos_cross_worker_redirect_to_owner_is_allocation_free_6310() {
 
     // owner_live path: the queue's own owner_live routes via
     // `enqueue_tx_owned` (no worker-command channel needed).
-    let worker_commands_by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> = BTreeMap::new();
+    let worker_commands_by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> = BTreeMap::new();
     let owner_live = Arc::new(BindingLiveState::new());
     let fast_path = test_cos_fast_interfaces(
         80,
@@ -891,7 +894,7 @@ fn redirect_local_cos_request_to_owner_refused_at_capacity_returns_err_10310() {
     use std::sync::atomic::Ordering;
 
     // Owner worker 7's command queue is exactly at capacity.
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     {
         let mut pending = commands.lock().unwrap();
         for _ in 0..MAX_PENDING_WORKER_COMMANDS {
@@ -1063,7 +1066,7 @@ fn redirect_prepared_cos_request_to_owner_err_recycles_pool_buffer_13072() {
 
     // Queue owner_live is None on the queue fast path, so the redirect
     // falls through to the worker-command arm (`push_shaped_local_bounded`).
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let worker_commands_by_id = BTreeMap::from([(7, commands.clone())]);
     let fast_path = test_cos_fast_interfaces(
         80,

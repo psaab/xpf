@@ -9004,7 +9004,7 @@ fn worker_local_import_backlog_flap_fenced_10507() {
     );
     // Backlog: 768 no-op demotes (3 slices) + the activation Refresh last
     // (769th). Drain exactly one 256-slice; Refresh stays 513 deep.
-    let commands = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    let commands = std::sync::Arc::new(crate::afxdp::WorkerCommandQueue::new());
     {
         let mut q = commands.lock().expect("commands lock");
         for _ in 0..768 {

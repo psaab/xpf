@@ -119,7 +119,7 @@ pub(super) fn poll_binding(
     recent_exceptions: &Arc<Mutex<ExceptionEventRing>>,
     _recent_session_deltas: &Arc<Mutex<VecDeque<SessionDeltaInfo>>>,
     last_resolution: &Arc<Mutex<Option<ResolutionEvent>>>,
-    peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
     worker_id: u32,
     worker_commands_by_id: &WorkerCommandQueues,
     shared_recycles: &mut Vec<(u32, u64)>,
@@ -169,7 +169,6 @@ pub(super) fn poll_binding(
     }
     let ha_state: &BTreeMap<i32, HAGroupRuntime> = ha_runtime.as_ref();
     let forwarding_active_rgs: &ForwardingActiveRgs = &*cached_forwarding_active_rgs;
-    let area = UmemAreaHandle::from_umem(&binding.umem);
     maybe_touch_heartbeat(binding, now_ns);
     let tx_outcome = crate::afxdp::tx::drain::drain_pending_tx_with_work(
         binding,
@@ -191,6 +190,53 @@ pub(super) fn poll_binding(
     let mut did_work = tx_outcome.keep_polling || fill_work;
     let mut local_real_work = tx_outcome.did_real_work || fill_work;
     binding.telemetry.dbg_poll_cycles += 1;
+    // Zero-cost empty-RX fast path: avoid zeroing 816 B `BatchCounters` and
+    // cloning/dropping `UmemAreaHandle` (`Rc<WorkerUmemInner>`) on empty RX
+    // polls. Only allocate/mint them if `pending_neigh` is non-empty or when
+    // entering the non-empty RX/backpressure path below.
+    if rx_backpressure_backlog(binding) < binding.tx_pipeline.max_pending_tx
+        && binding.xsk.rx.available() == 0
+        && binding.view_held.is_empty()
+        && injected_packet.is_none()
+        && binding.pending_pmech_reverse.is_empty()
+    {
+        if cfg!(feature = "debug-log") {
+            binding.telemetry.dbg_fill_pending = binding.xsk.device.pending();
+            binding.telemetry.dbg_device_avail = binding.xsk.device.available();
+        }
+        binding.telemetry.dbg_rx_empty += 1;
+        maybe_wake_rx(binding, false, now_ns);
+        if !binding.pending_neigh.is_empty() {
+            let area = UmemAreaHandle::from_umem(&binding.umem);
+            let mut counters = BatchCounters::default();
+            retry_pending_neigh(
+                binding,
+                left,
+                binding_index,
+                right,
+                binding_lookup,
+                mirror_targets,
+                forwarding,
+                dynamic_neighbors,
+                neighbor_resolver,
+                now_ns,
+                area.area(),
+                shared_recycles,
+                event_stream,
+                &mut counters,
+                recent_exceptions,
+                dbg,
+            );
+            counters.flush(&binding.live);
+        }
+        binding
+            .neigh_probe_budget
+            .flush_drops_to(neighbor_resolver.map(Arc::as_ref));
+        update_binding_idle_debug_state(binding, now_ns);
+        *did_real_work |= local_real_work;
+        return did_work;
+    }
+    let area = UmemAreaHandle::from_umem(&binding.umem);
     let mut counters = BatchCounters::default();
     let mut injected_packet = injected_packet;
     let mut ident: Option<BindingIdentity> = None;
@@ -601,7 +647,7 @@ pub(super) fn drain_rst_teardowns(
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
-    peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
     pending_forwards: &mut Vec<PendingForwardRequest>,
     shared_recycles: &mut Vec<(u32, u64)>,
     forwarding: &ForwardingState,

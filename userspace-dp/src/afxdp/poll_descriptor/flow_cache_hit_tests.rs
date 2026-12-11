@@ -642,7 +642,7 @@ struct LiveCallSiteFixture {
     local_tunnel_deliveries: Arc<ArcSwap<BTreeMap<i32, LocalTunnelDelivery>>>,
     recent_exceptions: Arc<Mutex<ExceptionEventRing>>,
     last_resolution: Arc<Mutex<Option<ResolutionEvent>>>,
-    peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>>,
+    peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>>,
     /// #7699: the PPTP control inbox `worker_ctx()` hands the stages. Owned by
     /// the fixture because `worker_ctx` RETURNS the context — a local would be
     /// borrowed out of the method.
@@ -3186,8 +3186,8 @@ fn live_flow_cache_callsite_replays_every_filter_count_term_6304() {
         crate::policy::flush_recorded_policy_hit_counters();
         assert_eq!(
             (
-                counter.packets.load(Ordering::Relaxed),
-                counter.bytes.load(Ordering::Relaxed)
+                counter.packets(),
+                counter.bytes()
             ),
             (1, frame.len() as u64),
             "#6304/#2573: the {label} matched output-filter `then count` term must \
@@ -3199,8 +3199,8 @@ fn live_flow_cache_callsite_replays_every_filter_count_term_6304() {
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
         (
-            input.packets.load(Ordering::Relaxed),
-            input.bytes.load(Ordering::Relaxed)
+            input.packets(),
+            input.bytes()
         ),
         (1, frame.len() as u64),
         "#6304/#3777: ...and the interface INPUT filter's `then count` handle too. \
@@ -5200,11 +5200,11 @@ fn policy_deny_cache_hit_replays_counts_logs_and_exception_without_session_11073
     assert_eq!(run.dbg_disposition_other, 0);
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(input_counter.packets.load(Ordering::Relaxed), 1);
+    assert_eq!(input_counter.packets(), 1);
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        input_counter.bytes.load(Ordering::Relaxed),
+        input_counter.bytes(),
         frame.len() as u64
     );
     crate::filter::flush_recorded_filter_counters();
@@ -7141,7 +7141,7 @@ fn adopted_flow_survives_subsequent_packet_revalidation_16217() {
     };
     let dynamic_neighbors = Arc::new(crate::afxdp::sharded_neighbor::ShardedNeighborMap::new());
     let peer_worker_commands: Vec<
-        Arc<std::sync::Mutex<std::collections::VecDeque<WorkerCommand>>>,
+        Arc<crate::afxdp::WorkerCommandQueue>,
     > = Vec::new();
     let resolve = |sessions: &mut crate::session::SessionTable, adopted: bool| {
         crate::afxdp::session_glue::resolve_flow_session_decision_with_conntrack_and_payload_and_ack(

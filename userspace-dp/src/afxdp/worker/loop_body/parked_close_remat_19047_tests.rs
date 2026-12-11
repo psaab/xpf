@@ -64,8 +64,8 @@ fn ha_at_19047(now_ns: u64) -> BTreeMap<i32, HAGroupRuntime> {
 /// queue so sibling replication and local retirement can be observed together.
 struct RematWorker19047 {
     table: SessionTable,
-    own_queue: Arc<Mutex<VecDeque<WorkerCommand>>>,
-    peer_queue: Arc<Mutex<VecDeque<WorkerCommand>>>,
+    own_queue: Arc<crate::afxdp::WorkerCommandQueue>,
+    peer_queue: Arc<crate::afxdp::WorkerCommandQueue>,
     barrier: super::close_barrier::ClosePermitBarrier,
     overflow: Vec<SessionDelta>,
     recycles: Vec<(u32, u64)>,
@@ -101,8 +101,8 @@ impl RematWorker19047 {
         );
         Self {
             table,
-            own_queue: Arc::new(Mutex::new(VecDeque::new())),
-            peer_queue: Arc::new(Mutex::new(VecDeque::new())),
+            own_queue: Arc::new(crate::afxdp::WorkerCommandQueue::new()),
+            peer_queue: Arc::new(crate::afxdp::WorkerCommandQueue::new()),
             barrier: Default::default(),
             overflow: Vec::new(),
             recycles: Vec::new(),
@@ -220,7 +220,7 @@ impl RematWorker19047 {
 
     fn export_ring(&mut self) {
         let deltas = self.table.drain_deltas(256);
-        let by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> = [
+        let by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> = [
             (0u32, self.own_queue.clone()),
             (1u32, self.peer_queue.clone()),
         ]
@@ -275,7 +275,7 @@ impl RematWorker19047 {
             ..
         } = self;
         let ha = ha_at_19047(now_ns);
-        let by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> =
+        let by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> =
             [(0u32, own_queue.clone()), (1u32, peer_queue.clone())]
                 .into_iter()
                 .collect();
@@ -1057,7 +1057,7 @@ fn local_close_retirement_records_forward_wire_and_reverse_invalidations_19047()
         interface: Arc::<str>::from(""),
         ifindex: -1,
     };
-    let by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> =
+    let by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> =
         [(0u32, w.own_queue.clone()), (1u32, w.peer_queue.clone())]
             .into_iter()
             .collect();
@@ -1268,7 +1268,7 @@ fn overflow_chunk_requeue_accounts_for_cancelled_ring_open_19047() {
     let mut bindings: Vec<BindingWorker> = Vec::new();
     let binding_lookup = WorkerBindingLookup::default();
     let shared_runtime = w.runtime.reader();
-    let by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> =
+    let by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> =
         [(0u32, w.own_queue.clone()), (1u32, w.peer_queue.clone())]
             .into_iter()
             .collect();
@@ -1418,7 +1418,7 @@ fn mid_batch_permit_race_requeue_cancels_trailing_same_id_open_19047() {
     let hold_b = crate::afxdp::bpf_map::global_tuple_gate()
         .try_acquire_installs([fwd_b.clone()])
         .expect("hold B's permit to force mid-batch requeue");
-    let by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> =
+    let by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> =
         [(0u32, w.own_queue.clone()), (1u32, w.peer_queue.clone())]
             .into_iter()
             .collect();
@@ -1819,7 +1819,7 @@ fn flush_session_deltas_loop_evicts_rematerialized_flow_cache_slots_and_preserve
         producer.drain_deltas(1).pop().expect("FIXTURE: close")
     };
 
-    let by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> =
+    let by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> =
         [(0u32, w.own_queue.clone()), (1u32, w.peer_queue.clone())]
             .into_iter()
             .collect();

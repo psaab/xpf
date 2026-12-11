@@ -17,7 +17,7 @@ pub(super) use admission::{
 };
 pub(super) use builders::{ensure_cos_interface_runtime, refresh_cos_runtime_shared_root_leases};
 pub(super) use cross_binding::{
-    LocalRoutingDecision, PreparedRoutingDecision, Step1Action,
+    PreparedRoutingDecision, Step1Action,
     redirect_prepared_cos_request_to_owner, redirect_prepared_cos_request_to_owner_binding,
     resolve_local_routing_decision, resolve_prepared_routing_decision,
 };

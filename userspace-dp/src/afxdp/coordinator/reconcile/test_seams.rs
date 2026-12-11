@@ -84,8 +84,8 @@ pub(super) struct TestSpawnCtx<'a> {
     planned_slots: &'a std::collections::BTreeSet<u32>,
     stub_lives: BTreeMap<u32, Arc<BindingLiveState>>,
     startup_gate: &'a Arc<std::sync::Barrier>,
-    stop: &'a Arc<AtomicBool>,
-    heartbeat: &'a Arc<AtomicU64>,
+    stop: &'a Arc<CachePaddedAtomicBool>,
+    heartbeat: &'a Arc<CachePaddedAtomicU64>,
     startup_report_tx: &'a mpsc::Sender<WorkerStartupReport>,
 }
 
@@ -103,8 +103,8 @@ pub(super) fn test_spawn_ctx<'a>(
     spawn_slots: &[(u32, u32, Arc<str>, i32, Arc<BindingLiveState>)],
     planned_slots: &'a std::collections::BTreeSet<u32>,
     startup_gate: &'a Arc<std::sync::Barrier>,
-    stop: &'a Arc<AtomicBool>,
-    heartbeat: &'a Arc<AtomicU64>,
+    stop: &'a Arc<CachePaddedAtomicBool>,
+    heartbeat: &'a Arc<CachePaddedAtomicU64>,
     startup_report_tx: &'a mpsc::Sender<WorkerStartupReport>,
 ) -> TestSpawnCtx<'a> {
     #[cfg(test)]

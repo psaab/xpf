@@ -143,9 +143,9 @@ fn dead_worker_sweep_retires_ipsec_inner_worker_15149() {
     // Local copy of the tests.rs fake handle (that helper is private to the
     // sibling tests module).
     let fake_handle = || WorkerHandle {
-        stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        heartbeat: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        commands: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+        stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+        heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
+        commands: Arc::new(crate::afxdp::WorkerCommandQueue::new()),
         session_export_ack: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
         runtime_atomics: Arc::new(crate::afxdp::worker_runtime::WorkerRuntimeAtomics::new()),
@@ -278,9 +278,9 @@ fn stop_inner_delivers_reaped_ipsec_inner_verdicts_16497() {
     let pool = transport.pool().clone();
 
     let fake_handle = || WorkerHandle {
-        stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        heartbeat: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        commands: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+        stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+        heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
+        commands: Arc::new(crate::afxdp::WorkerCommandQueue::new()),
         session_export_ack: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
         runtime_atomics: Arc::new(crate::afxdp::worker_runtime::WorkerRuntimeAtomics::new()),

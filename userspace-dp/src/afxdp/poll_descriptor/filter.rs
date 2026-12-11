@@ -2734,7 +2734,6 @@ mod lo0_gate_tests {
     use crate::ip_proto::PROTO_TCP;
     use crate::session::SessionKey;
     use std::net::{IpAddr, Ipv4Addr};
-    use std::sync::atomic::Ordering;
 
     // A configured host-inbound zone with an empty admit set denies TCP/443.
     const DENY_ZONE: u32 = 1;
@@ -2785,8 +2784,7 @@ mod lo0_gate_tests {
             .expect("lo0 v4 filter present")
             .terms[0]
             .counter
-            .packets
-            .load(Ordering::Relaxed)
+            .packets()
     }
 
     /// #13637: Stage 11's early IPsec/IKE claim must run the counted

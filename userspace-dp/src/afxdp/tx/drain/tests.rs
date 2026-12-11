@@ -284,7 +284,7 @@ fn ingest_cos_pending_tx_step1_refusal_falls_through_to_step2_10310() {
     use crate::afxdp::worker_queue::{MAX_PENDING_WORKER_COMMANDS, push_bounded};
 
     // Owner worker 7's command queue is exactly at capacity.
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     {
         let mut pending = commands.lock().unwrap();
         for _ in 0..MAX_PENDING_WORKER_COMMANDS {
@@ -508,7 +508,7 @@ fn forwarding_with_cos_17151() -> ForwardingState {
 fn drain_pending_tx_counts_initial_noop_and_idle_guard_17151() {
     let mut binding = token_starved_binding_17151();
     let forwarding = forwarding_with_cos_17151();
-    let worker_commands_by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> =
+    let worker_commands_by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> =
         BTreeMap::new();
     let mut shared = Vec::new();
     assert!(drain_pending_tx(
@@ -603,7 +603,7 @@ fn service_shaped_until_noop_attributes_and_guards_17151() {
     .expect("fast path");
     let mut binding = BindingWorker::new_for_cos_drain_test(0, 0, 42, root, fast_path);
     let forwarding = forwarding_with_cos_17151();
-    let worker_commands_by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> =
+    let worker_commands_by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> =
         BTreeMap::new();
     let ctx = DrainCtx {
         forwarding: &forwarding,
@@ -754,7 +754,7 @@ fn drain_pending_tx_counts_reingest_noop_17151() {
         }));
     });
     let forwarding = forwarding_with_cos_17151();
-    let worker_commands_by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> =
+    let worker_commands_by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> =
         BTreeMap::new();
     let mut shared = Vec::new();
     assert!(drain_pending_tx(
@@ -889,7 +889,7 @@ fn drain_pending_tx_coalesces_multiple_tx_batches_into_single_kick() {
         .bind_mode
         .store(XskBindMode::Copy.as_u8(), Ordering::Relaxed);
     let forwarding = forwarding_with_cos_17151();
-    let worker_commands_by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> =
+    let worker_commands_by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> =
         BTreeMap::new();
     let now_ns = monotonic_nanos().max(1_000_000_000u64);
     for _ in 0..4 {
@@ -1001,7 +1001,7 @@ fn ingest_cos_pending_tx_coalesces_exact_backlog_publish_per_batch() {
         .expect("cos iface")
         .queues[0]
         .exact = true;
-    let worker_commands_by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> =
+    let worker_commands_by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> =
         BTreeMap::new();
     let now_ns = 1_000_000_000u64;
     for _ in 0..4 {
@@ -1117,7 +1117,7 @@ fn ingest_cos_pending_tx_coalesces_exact_backlog_publish_per_batch() {
 #[test]
 fn drain_pending_tx_with_work_separates_keep_polling_from_real_work() {
     let forwarding = forwarding_with_cos_17151();
-    let worker_commands_by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> =
+    let worker_commands_by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> =
         BTreeMap::new();
     let now_ns = 1_000_000_000u64;
     let mut shared = Vec::new();

@@ -380,7 +380,7 @@ fn segment_forwarded_tcp_frames_into_prepared_honors_sub_1280_ipv4_egress_mtu_51
 
     let mut target_binding = BindingWorker::new_for_mirror_test(0, 0, 11, 0);
     let mut post_recycles: Vec<(u32, u64)> = Vec::new();
-    let worker_commands_by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> = BTreeMap::new();
+    let worker_commands_by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> = BTreeMap::new();
 
     let (segments, _bytes, max_frame) = segment_forwarded_tcp_frames_into_prepared(
         &mut target_binding,
@@ -557,7 +557,7 @@ fn prepared_tx_segments_a_fin_bearing_oversized_frame_9116() {
 
     let mut target_binding = BindingWorker::new_for_mirror_test(0, 0, 11, 0);
     let mut post_recycles: Vec<(u32, u64)> = Vec::new();
-    let worker_commands_by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> = BTreeMap::new();
+    let worker_commands_by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> = BTreeMap::new();
 
     let (segments, _bytes, max_frame) = segment_forwarded_tcp_frames_into_prepared(
         &mut target_binding,
@@ -664,7 +664,7 @@ fn prepared_tx_declines_ipv6_ah_authenticated_packet_13634() {
         };
         let mut target_binding = BindingWorker::new_for_mirror_test(0, 0, 11, 0);
         let mut post_recycles: Vec<(u32, u64)> = Vec::new();
-        let worker_commands_by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> =
+        let worker_commands_by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> =
             BTreeMap::new();
         let result = segment_forwarded_tcp_frames_into_prepared(
             &mut target_binding,
@@ -790,7 +790,7 @@ fn segmentation_pat_translation_survives_expected_ports_9782() {
     let local_tunnel_deliveries: Arc<ArcSwap<BTreeMap<i32, LocalTunnelDelivery>>> =
         Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
     let recent_exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
-    let worker_commands_by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> = BTreeMap::new();
+    let worker_commands_by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> = BTreeMap::new();
     let mut dbg = DebugPollCounters::default();
 
     let (left, rest) = bindings.split_at_mut(0);
@@ -962,7 +962,7 @@ fn tcp_auth_options_decline_segmentation_and_reach_ptb_15119() {
         // Prepared-TX builder declines and queues nothing.
         let mut target_binding = BindingWorker::new_for_mirror_test(0, 0, 11, 0);
         let mut post_recycles: Vec<(u32, u64)> = Vec::new();
-        let worker_commands_by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> =
+        let worker_commands_by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> =
             BTreeMap::new();
         let prepared = segment_forwarded_tcp_frames_into_prepared(
             &mut target_binding,

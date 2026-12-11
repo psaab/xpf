@@ -14,7 +14,7 @@ pub(in crate::afxdp) struct ShedTeardownCtx<'a> {
     pub(in crate::afxdp) conntrack_v4_fd: c_int,
     pub(in crate::afxdp) conntrack_v6_fd: c_int,
     pub(in crate::afxdp) worker_id: u32,
-    pub(in crate::afxdp) peer_worker_commands: &'a [Arc<Mutex<VecDeque<WorkerCommand>>>],
+    pub(in crate::afxdp) peer_worker_commands: &'a [Arc<crate::afxdp::WorkerCommandQueue>],
     pub(in crate::afxdp) worker_commands_by_id: &'a crate::afxdp::types::WorkerCommandQueues,
     pub(in crate::afxdp) shared_sessions: &'a Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     pub(in crate::afxdp) shared_nat_sessions:

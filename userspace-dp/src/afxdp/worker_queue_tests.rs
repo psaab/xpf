@@ -29,7 +29,7 @@ fn export_sequence(command: &WorkerCommand) -> u64 {
 /// Poison `m` deterministically: a thread panics while holding the lock
 /// and join() observes the panic, so the mutex is poisoned on return.
 /// Same shape as the #1790 ha_tests regression.
-fn poison(m: &Arc<Mutex<VecDeque<WorkerCommand>>>) {
+fn poison(m: &Arc<crate::afxdp::WorkerCommandQueue>) {
     let to_poison = m.clone();
     let poisoner = std::thread::spawn(move || {
         let _guard = to_poison.lock().expect("lock before poisoning");
@@ -42,7 +42,7 @@ fn poison(m: &Arc<Mutex<VecDeque<WorkerCommand>>>) {
 
 #[test]
 fn lock_recover_returns_committed_queue_and_clears_poison() {
-    let m = Arc::new(Mutex::new(VecDeque::from([
+    let m = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from([
         export_command(1),
         export_command(2),
     ])));
@@ -74,7 +74,7 @@ fn lock_recover_returns_committed_queue_and_clears_poison() {
 
 #[test]
 fn try_lock_recover_preserves_wouldblock_skip_semantics() {
-    let m = Mutex::new(VecDeque::from([export_command(7)]));
+    let m = crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from([export_command(7)]));
     let held = m.lock().expect("hold the lock");
     assert!(
         try_lock_recover(&m).is_none(),
@@ -87,7 +87,7 @@ fn try_lock_recover_preserves_wouldblock_skip_semantics() {
 
 #[test]
 fn try_lock_recover_recovers_and_clears_poison() {
-    let m = Arc::new(Mutex::new(VecDeque::from([export_command(9)])));
+    let m = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from([export_command(9)])));
     poison(&m);
     let before = WORKER_COMMAND_QUEUE_POISON_RECOVERIES.load(Ordering::Relaxed);
 
@@ -109,7 +109,7 @@ fn try_lock_recover_recovers_and_clears_poison() {
 #[test]
 fn concurrent_recovery_processes_each_command_exactly_once() {
     const COMMANDS: u64 = 1000;
-    let m = Arc::new(Mutex::new(
+    let m = Arc::new(WorkerCommandQueue::from_deque(
         (0..COMMANDS).map(export_command).collect::<VecDeque<_>>(),
     ));
     poison(&m);
@@ -119,7 +119,7 @@ fn concurrent_recovery_processes_each_command_exactly_once() {
     // everything before the other starts, proving only the final
     // no-loss/no-dup property, not contention-time behavior).
     let barrier = Arc::new(std::sync::Barrier::new(2));
-    let drain = |queue: Arc<Mutex<VecDeque<WorkerCommand>>>,
+    let drain = |queue: Arc<crate::afxdp::WorkerCommandQueue>,
                  barrier: Arc<std::sync::Barrier>| {
         std::thread::spawn(move || {
             barrier.wait();
@@ -875,8 +875,8 @@ use super::pptp_broadcast::retry_pending_pptp_call_installs_for_test as retry_pe
 
 use crate::session::pptp::PptpCall;
 
-fn queues(n: usize) -> Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> {
-    (0..n).map(|_| Arc::new(Mutex::new(VecDeque::new()))).collect()
+fn queues(n: usize) -> Vec<Arc<crate::afxdp::WorkerCommandQueue>> {
+    (0..n).map(|_| Arc::new(crate::afxdp::WorkerCommandQueue::new())).collect()
 }
 
 fn a_ctl() -> crate::session::pptp::ControlChannelId {
@@ -1180,7 +1180,7 @@ fn own_retry_retains_allocator_collision_until_cdn_frees_alias_12133() {
     );
 }
 
-fn drain_queue_bounded(queue: &Arc<Mutex<VecDeque<WorkerCommand>>>) {
+fn drain_queue_bounded(queue: &Arc<crate::afxdp::WorkerCommandQueue>) {
     let mut scratch = VecDeque::new();
     for _ in 0..MAX_PENDING_WORKER_COMMANDS.div_ceil(WORKER_COMMAND_DRAIN_BUDGET) {
         let backlogged = {
@@ -1592,7 +1592,7 @@ fn repair_target_survives_recording_after_its_queue_prefix_drains_11360() {
     const WORKER_ID: u32 = crate::nat::MAX_NAT_HOLDER_WORKERS - 1;
     clear_session_import_repairs(WORKER_ID);
     let key = key(5000);
-    let queue = Mutex::new(VecDeque::new());
+    let queue = crate::afxdp::WorkerCommandQueue::new();
     let pending = lock_recover(&queue);
     let target = session_import_repair_position(WORKER_ID, 4).expect("valid worker");
     note_worker_commands_drained(WORKER_ID, 4);
@@ -3456,4 +3456,58 @@ fn same_batch_cdn_and_stop_control_cancel_peer_refused_install_retry_19304() {
             "peer Q must not resurrect call torn down by same-batch StopControl (#19304)"
         );
     }
+}
+
+#[test]
+fn worker_command_queue_is_empty_fast_tracks_push_drain_and_poison() {
+    let q = Arc::new(WorkerCommandQueue::new());
+    assert!(q.is_empty_fast(), "fresh queue starts empty");
+
+    // Push 2 commands -> non-empty immediately after guard drops.
+    {
+        let mut g = q.lock().unwrap();
+        g.push_back(export_command(1));
+        g.push_back(export_command(2));
+    }
+    assert!(!q.is_empty_fast(), "push must flip is_empty_fast to false");
+
+    // Partial drain (1 of 2) -> stays non-empty.
+    {
+        let mut g = q.lock().unwrap();
+        assert!(g.pop_front().is_some());
+    }
+    assert!(
+        !q.is_empty_fast(),
+        "partial drain must keep is_empty_fast false"
+    );
+
+    // Full drain -> back to empty.
+    {
+        let mut g = q.lock().unwrap();
+        assert!(g.pop_front().is_some());
+        assert!(g.is_empty());
+    }
+    assert!(
+        q.is_empty_fast(),
+        "full drain must restore is_empty_fast true"
+    );
+
+    // Panic while holding the lock on an empty queue -> Drop sees
+    // panicking() and forces is_empty_fast() == false so the worker still
+    // visits the queue and recovers/clears poison (#1807).
+    poison(&q);
+    assert!(q.is_poisoned(), "queue must be poisoned after panic");
+    assert!(
+        !q.is_empty_fast(),
+        "poisoned queue must stay non-empty-fast until recovered"
+    );
+    {
+        let guard = try_lock_recover(&q).expect("must recover poisoned queue");
+        assert!(guard.is_empty());
+    }
+    assert!(!q.is_poisoned(), "recovery must clear poison");
+    assert!(
+        q.is_empty_fast(),
+        "recovered empty queue must return to is_empty_fast true"
+    );
 }

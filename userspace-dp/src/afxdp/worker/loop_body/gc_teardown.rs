@@ -345,7 +345,7 @@ pub(in crate::afxdp) fn production_rotation_purge_for_test(
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let purged = purge_sessions_with_removed_zone_ids(
         sessions,
         binding.bpf_maps.session_map.handle(),
@@ -488,7 +488,7 @@ pub(in crate::afxdp) fn retry_deferred_pressure_sheds(
     conntrack_v4_fd: c_int,
     conntrack_v6_fd: c_int,
     worker_id: u32,
-    peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
     worker_commands_by_id: &crate::afxdp::types::WorkerCommandQueues,
     shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,

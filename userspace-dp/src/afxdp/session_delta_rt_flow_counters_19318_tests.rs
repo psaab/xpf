@@ -127,7 +127,7 @@ fn flush_deltas_for_close_test(
         interface: Arc::from("ge-0/0/0"),
         ifindex: 10,
     };
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let recent_session_deltas = Arc::new(Mutex::new(VecDeque::new()));
     let runtime_channel = crate::afxdp::types::RuntimeViewChannel::default();
     let runtime_reader = runtime_channel.reader();
@@ -1667,7 +1667,7 @@ fn revalidation_and_purge_close_of_serving_peer_synced_forward_no_double_count_1
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_indexes = SharedSessionOwnerRgIndexes::default();
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let worker_commands_by_id = crate::afxdp::empty_worker_commands_by_id();
 
     // --- Part A: revalidation `delete_terminal_half` on a serving `SyncImport`

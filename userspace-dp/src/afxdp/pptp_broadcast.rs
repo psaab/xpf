@@ -10,9 +10,7 @@
 // every existing `crate::afxdp::worker_queue::{broadcast_pptp_*,
 // drain_pptp_control_inbox*}` call site resolves unchanged.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::Mutex;
 
 use super::super::types::{WorkerCommand, WorkerCommandQueues};
 use super::super::worker_queue::{lock_recover, push_bounded, try_lock_recover};
@@ -31,7 +29,7 @@ use super::super::worker_queue::{lock_recover, push_bounded, try_lock_recover};
 /// drop.
 #[cfg(test)]
 pub(in crate::afxdp) fn broadcast_pptp_install(
-    queues: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    queues: &[Arc<crate::afxdp::WorkerCommandQueue>],
     call: crate::session::pptp::PptpCall,
     control: crate::session::pptp::ControlChannelId,
     learned_ns: u64,
@@ -40,7 +38,7 @@ pub(in crate::afxdp) fn broadcast_pptp_install(
 }
 
 pub(in crate::afxdp) fn broadcast_pptp_install_with_liveness(
-    queues: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    queues: &[Arc<crate::afxdp::WorkerCommandQueue>],
     worker_command_queues: Option<&WorkerCommandQueues>,
     call: crate::session::pptp::PptpCall,
     control: crate::session::pptp::ControlChannelId,
@@ -87,8 +85,8 @@ fn install_collision_is_transient(
     sessions: &crate::session::SessionTable,
     inbox: &crate::session::pptp_control::PptpControlInbox,
     retry: &crate::session::pptp_control::PendingCallInstall,
-    self_worker_commands: Option<&Arc<Mutex<VecDeque<WorkerCommand>>>>,
-    peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    self_worker_commands: Option<&Arc<crate::afxdp::WorkerCommandQueue>>,
+    peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
 ) -> bool {
     use crate::session::pptp::PptpInstallError;
     let err = match sessions
@@ -159,7 +157,7 @@ fn install_collision_is_transient(
     if owner_learned_before_retry {
         return true;
     }
-    let mut queues: Vec<&Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let mut queues: Vec<&Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     if let Some(q) = self_worker_commands {
         queues.push(q);
     }
@@ -192,8 +190,8 @@ fn install_collision_is_transient(
 fn retry_pending_pptp_call_installs(
     inbox: &crate::session::pptp_control::PptpControlInbox,
     sessions: &mut crate::session::SessionTable,
-    self_worker_commands: Option<&Arc<Mutex<VecDeque<WorkerCommand>>>>,
-    peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    self_worker_commands: Option<&Arc<crate::afxdp::WorkerCommandQueue>>,
+    peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
     worker_command_queues: Option<&WorkerCommandQueues>,
     now_ns: u64,
     current_epoch: u64,
@@ -345,8 +343,8 @@ fn retry_pending_pptp_call_installs(
 pub(in crate::afxdp) fn retry_pending_pptp_control_forgets_only(
     inbox: &crate::session::pptp_control::PptpControlInbox,
     sessions: &mut crate::session::SessionTable,
-    self_worker_commands: Option<&Arc<Mutex<VecDeque<WorkerCommand>>>>,
-    peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    self_worker_commands: Option<&Arc<crate::afxdp::WorkerCommandQueue>>,
+    peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
     worker_command_queues: Option<&WorkerCommandQueues>,
     now_ns: u64,
 ) {
@@ -363,8 +361,8 @@ pub(in crate::afxdp) fn retry_pending_pptp_control_forgets_only(
 fn retry_pending_pptp_control_forgets(
     inbox: &crate::session::pptp_control::PptpControlInbox,
     sessions: &mut crate::session::SessionTable,
-    self_worker_commands: Option<&Arc<Mutex<VecDeque<WorkerCommand>>>>,
-    peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    self_worker_commands: Option<&Arc<crate::afxdp::WorkerCommandQueue>>,
+    peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
     worker_command_queues: Option<&WorkerCommandQueues>,
     now_ns: u64,
 ) {
@@ -602,7 +600,7 @@ fn retry_pending_pptp_control_forgets(
 pub(in crate::afxdp) fn drain_pptp_control_inbox(
     inbox: &crate::session::pptp_control::PptpControlInbox,
     sessions: &mut crate::session::SessionTable,
-    peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
     now_ns: u64,
 ) -> usize {
     drain_pptp_control_inbox_for_worker(inbox, sessions, None, peer_worker_commands, now_ns)
@@ -640,8 +638,8 @@ pub(in crate::afxdp) fn drain_pptp_control_inbox(
 pub(in crate::afxdp) fn drain_pptp_control_inbox_for_worker(
     inbox: &crate::session::pptp_control::PptpControlInbox,
     sessions: &mut crate::session::SessionTable,
-    self_worker_commands: Option<&Arc<Mutex<VecDeque<WorkerCommand>>>>,
-    peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    self_worker_commands: Option<&Arc<crate::afxdp::WorkerCommandQueue>>,
+    peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
     now_ns: u64,
 ) -> usize {
     drain_pptp_control_inbox_at_epoch(
@@ -657,8 +655,8 @@ pub(in crate::afxdp) fn drain_pptp_control_inbox_for_worker(
 pub(in crate::afxdp) fn drain_pptp_control_inbox_at_epoch(
     inbox: &crate::session::pptp_control::PptpControlInbox,
     sessions: &mut crate::session::SessionTable,
-    self_worker_commands: Option<&Arc<Mutex<VecDeque<WorkerCommand>>>>,
-    peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    self_worker_commands: Option<&Arc<crate::afxdp::WorkerCommandQueue>>,
+    peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
     worker_command_queues: Option<&WorkerCommandQueues>,
     now_ns: u64,
     current_epoch: u64,
@@ -969,7 +967,7 @@ pub(in crate::afxdp) fn drain_pptp_control_inbox_at_epoch(
 /// handle. That is a mis-attribution, not a leak, which is why the association
 /// must also expire on its own rather than relying on this reaching everyone.
 pub(in crate::afxdp) fn broadcast_pptp_forget(
-    queues: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    queues: &[Arc<crate::afxdp::WorkerCommandQueue>],
     handle: u32,
 ) -> usize {
     let mut accepted = 0;
@@ -986,7 +984,7 @@ pub(in crate::afxdp) fn broadcast_pptp_forget(
 /// shared inbox can retry those recipients without duplicating accepted
 /// commands or targeting dead workers.
 pub(in crate::afxdp) fn broadcast_pptp_call_forget_with_liveness(
-    queues: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    queues: &[Arc<crate::afxdp::WorkerCommandQueue>],
     worker_command_queues: Option<&WorkerCommandQueues>,
     disconnect: crate::session::pptp::PptpCallDisconnect,
 ) -> Vec<usize> {
@@ -1011,8 +1009,8 @@ pub(in crate::afxdp) fn broadcast_pptp_call_forget_with_liveness(
 pub(in crate::afxdp) fn retry_pending_pptp_call_installs_for_test(
     inbox: &crate::session::pptp_control::PptpControlInbox,
     sessions: &mut crate::session::SessionTable,
-    self_worker_commands: Option<&Arc<Mutex<VecDeque<WorkerCommand>>>>,
-    peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    self_worker_commands: Option<&Arc<crate::afxdp::WorkerCommandQueue>>,
+    peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
     now_ns: u64,
 ) {
     retry_pending_pptp_call_installs(

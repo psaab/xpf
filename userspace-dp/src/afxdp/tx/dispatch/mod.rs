@@ -1255,7 +1255,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards(
     dbg: &mut DebugPollCounters,
     counters: &mut BatchCounters,
     worker_id: u32,
-    worker_commands_by_id: &BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>>,
+    worker_commands_by_id: &BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>>,
 ) {
     enqueue_pending_forwards_with_dynamic(
         left,
@@ -1303,7 +1303,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
     dbg: &mut DebugPollCounters,
     counters: &mut BatchCounters,
     worker_id: u32,
-    worker_commands_by_id: &BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>>,
+    worker_commands_by_id: &BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>>,
     dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
 ) {
     if pending_forwards.is_empty() {

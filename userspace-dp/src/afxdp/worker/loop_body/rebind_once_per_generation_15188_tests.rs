@@ -32,7 +32,7 @@ use crate::afxdp::bpf_map::clear_restamp_attempts;
 use crate::policy::{PolicyCounterStore, PolicyState, parse_policy_state_with_counters};
 use rustc_hash::FxHashMap;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 fn rule(name: &str, policy_id: u32, from_zone: &str, to_zone: &str) -> crate::PolicyRuleSnapshot {
@@ -229,8 +229,8 @@ fn wait_for_iterations(heartbeat: &AtomicU64, n: usize) {
 struct Harness {
     channel: RuntimeViewChannel,
     synced: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
-    stop: Arc<AtomicBool>,
-    heartbeat: Arc<AtomicU64>,
+    stop: Arc<crate::afxdp::CachePaddedAtomicBool>,
+    heartbeat: Arc<crate::afxdp::CachePaddedAtomicU64>,
     worker: Option<std::thread::JoinHandle<()>>,
     fwd: SessionKey,
     rev: SessionKey,
@@ -257,9 +257,9 @@ impl Harness {
         let mut shared = WorkerSharedDataplane::from_coord(&coord);
         shared.runtime = channel.reader();
         let synced = shared.sessions.synced.clone();
-        let commands: Arc<Mutex<VecDeque<WorkerCommand>>> = Arc::new(Mutex::new(VecDeque::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let heartbeat = Arc::new(AtomicU64::new(0));
+        let commands: Arc<crate::afxdp::WorkerCommandQueue> = Arc::new(crate::afxdp::WorkerCommandQueue::new());
+        let stop = Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false));
+        let heartbeat = Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0));
         let (startup_tx, _startup_rx) = std::sync::mpsc::channel();
         let control = WorkerControlChannels::new(
             commands.clone(),

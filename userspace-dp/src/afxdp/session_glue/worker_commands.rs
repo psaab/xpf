@@ -131,7 +131,7 @@ has_multiple_zones: bool,) -> bool { allow_replace_local
 #[cfg(test)]
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(in crate::afxdp) fn apply_worker_commands(
-    commands: &Arc<Mutex<VecDeque<WorkerCommand>>>,
+    commands: &Arc<crate::afxdp::WorkerCommandQueue>,
     sessions: &mut SessionTable,
     session_map: SteeringMap<'_>,
     conntrack_v4_fd: c_int,
@@ -264,7 +264,7 @@ fn dispatch_transition_debt_op(
 /// cursor instead of running an O(table) scan inside one command pass (#19027).
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(in crate::afxdp) fn apply_worker_commands_with_refresh_sweep(
-    commands: &Arc<Mutex<VecDeque<WorkerCommand>>>,
+    commands: &Arc<crate::afxdp::WorkerCommandQueue>,
     sessions: &mut SessionTable,
     session_map: SteeringMap<'_>,
     conntrack_v4_fd: c_int,
@@ -509,7 +509,7 @@ const _: () = assert!(
 /// recipient queue per pass, counted in the `HANDSHAKE_RELAY_LOCK_*` pair.
 pub(in crate::afxdp) fn fan_out_handshake_relays(
     sessions: &mut SessionTable,
-    worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
     worker_command_queues: &WorkerCommandQueues,
     scratch: &mut Vec<crate::session::HandshakeRelay>,
 ) {
@@ -550,7 +550,7 @@ pub(in crate::afxdp) fn fan_out_handshake_relays(
     scratch.clear();
 }
 
-pub(in crate::afxdp) fn replicate_session_upsert(worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+pub(in crate::afxdp) fn replicate_session_upsert(worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
 worker_command_queues: &WorkerCommandQueues,
 entry: &SyncedSessionEntry,) {
     // #4800: in test builds only, hold the shared side of the counter lock for
@@ -789,13 +789,13 @@ pub(in crate::afxdp) struct DeleteReplicationOutcome {
 /// `None` when the caller passed a map that does not contain the queue, which is
 /// the case for fixtures that do not exercise the repair. That is a no-op, not a
 /// wrong repair.
-pub(super) fn worker_id_for_command_queue(worker_commands_by_id: &BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>>,
-queue: &Arc<Mutex<VecDeque<WorkerCommand>>>,) -> Option<u32> { worker_commands_by_id
+pub(super) fn worker_id_for_command_queue(worker_commands_by_id: &BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>>,
+queue: &Arc<crate::afxdp::WorkerCommandQueue>,) -> Option<u32> { worker_commands_by_id
     .iter()
     .find(|(_, candidate)| Arc::ptr_eq(candidate, queue))
     .map(|(id, _)| *id) }
 
-pub(in crate::afxdp) fn replicate_session_delete(worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+pub(in crate::afxdp) fn replicate_session_delete(worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
 key: &SessionKey,) {
     for commands in worker_commands {
         // #1807: recover-and-push — `if let Ok` silently DROPPED the
@@ -819,7 +819,7 @@ key: &SessionKey,) {
 /// terminal observations, or idle age-out), and had it held a valid one
 /// the repair would have freed a LIVE port (Codex-r4-F4). Drops still bump
 /// the shared counter so they are never silent.
-pub(in crate::afxdp) fn replicate_purge_delete(worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+pub(in crate::afxdp) fn replicate_purge_delete(worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
 key: &SessionKey,
 domain: u32,
 check: u32,) {
@@ -875,8 +875,8 @@ check: u32,) {
 /// binary, which the globals cannot offer (they are shared across the parallel
 /// test threads, so `before + 1` is a flake waiting for a busy run).
 pub(in crate::afxdp) fn replicate_session_delete_repairing(
-    peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
-    worker_commands_by_id: &BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>>,
+    peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
+    worker_commands_by_id: &BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>>,
     forwarding: &ForwardingState,
     key: &SessionKey,
     nat: NatDecision,
@@ -954,8 +954,8 @@ pub(in crate::afxdp) fn replicate_session_delete_repairing(
 /// unconditional cross-worker release. `repaired` therefore stays 0
 /// for conditional drops; `dropped` still counts them.
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
-pub(in crate::afxdp) fn replicate_session_delete_conditional(peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
-worker_commands_by_id: &BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>>,
+pub(in crate::afxdp) fn replicate_session_delete_conditional(peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
+worker_commands_by_id: &BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>>,
 forwarding: &ForwardingState,
 key: &SessionKey,
 nat: NatDecision,

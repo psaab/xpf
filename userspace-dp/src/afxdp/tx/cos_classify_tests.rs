@@ -1593,8 +1593,7 @@ fn resolve_cos_queue_id_prefers_egress_output_filter_forwarding_class() {
 
 #[test]
 fn filter_forwarding_class_miss_pins_default_over_lower_precedence() {
-    let counter_before =
-        FILTER_FORWARDING_CLASS_FALLBACKS_TOTAL.load(std::sync::atomic::Ordering::Relaxed);
+    let counter_before = filter_forwarding_class_fallbacks_total();
     for (name, ba_fallback) in [("ingress filter", false), ("BA classifier", true)] {
         let mut snapshot = hb166_t3_middle_case_snapshot();
         snapshot
@@ -1658,8 +1657,7 @@ fn filter_forwarding_class_miss_pins_default_over_lower_precedence() {
         );
     }
     assert_eq!(
-        FILTER_FORWARDING_CLASS_FALLBACKS_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
-            - counter_before,
+        filter_forwarding_class_fallbacks_total() - counter_before,
         4,
         "one fallback counter increment per live or cached seed resolution"
     );
@@ -3056,10 +3054,10 @@ fn resolve_cos_tx_selection_counts_counter_only_output_filter_hits() {
     let term = filter.terms.first().expect("first term");
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(term.counter.packets.load(Ordering::Relaxed), 1);
+    assert_eq!(term.counter.packets(), 1);
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(term.counter.bytes.load(Ordering::Relaxed), 1514);
+    assert_eq!(term.counter.bytes(), 1514);
     // #14656: counters are coalesced per-thread in every build; flush before asserting.
 }
 
@@ -4167,14 +4165,14 @@ fn resolve_cos_tx_selection_flowless_counts_counter_only_output_filter() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        term.counter.packets.load(Ordering::Relaxed),
+        term.counter.packets(),
         1,
         "#6360: the flowless runtime arm must fire the output filter's `then count`",
     );
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        term.counter.bytes.load(Ordering::Relaxed),
+        term.counter.bytes(),
         1514,
         "#6360: the counted flowless packet's pkt_len must be recorded as bytes",
     );
@@ -4415,8 +4413,7 @@ fn resolve_cos_tx_selection_skips_ingress_filter_without_tx_selection_effects() 
     assert_eq!(
         filter.terms[0]
             .counter
-            .packets
-            .load(std::sync::atomic::Ordering::Relaxed),
+            .packets(),
         0
     );
 }
@@ -4485,8 +4482,7 @@ fn resolve_cos_tx_selection_returns_none_when_no_cos_or_tx_selection_filters_exi
     assert_eq!(
         filter.terms[0]
             .counter
-            .packets
-            .load(std::sync::atomic::Ordering::Relaxed),
+            .packets(),
         0
     );
 }
@@ -6742,7 +6738,7 @@ fn count4085_counts_once_per_miss(is_v6: bool) {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        counter.packets.load(std::sync::atomic::Ordering::Relaxed),
+        counter.packets(),
         1,
         "input-filter action-eval records the `then count` exactly once"
     );
@@ -6763,7 +6759,7 @@ fn count4085_counts_once_per_miss(is_v6: bool) {
         "forwarding-class -> EF queue must still be selected"
     );
     assert_eq!(
-        counter.packets.load(std::sync::atomic::Ordering::Relaxed),
+        counter.packets(),
         1,
         "#4085: the TX-selection ingress leg must NOT re-record the input-filter \
          count (RED == 2 on revert)"
@@ -6798,7 +6794,7 @@ fn input_filter_count_plus_fc_counts_once_none_now_ns_branch_v4() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        counter.packets.load(std::sync::atomic::Ordering::Relaxed),
+        counter.packets(),
         1
     );
 
@@ -6813,7 +6809,7 @@ fn input_filter_count_plus_fc_counts_once_none_now_ns_branch_v4() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        counter.packets.load(std::sync::atomic::Ordering::Relaxed),
+        counter.packets(),
         1,
         "#4085: the None-now_ns TX-selection ingress leg must NOT re-count \
          (RED == 2 on revert)"
@@ -6836,7 +6832,7 @@ fn input_filter_count_plus_policer_counts_once_and_still_meters_v4() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        counter.packets.load(std::sync::atomic::Ordering::Relaxed),
+        counter.packets(),
         1
     );
 
@@ -6856,7 +6852,7 @@ fn input_filter_count_plus_policer_counts_once_and_still_meters_v4() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        counter.packets.load(std::sync::atomic::Ordering::Relaxed),
+        counter.packets(),
         1,
         "#4085: count+policer input term must count once, not twice \
          (RED == 2 on revert)"
@@ -6886,7 +6882,7 @@ fn plain_count_only_input_filter_unchanged_v4() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        counter.packets.load(std::sync::atomic::Ordering::Relaxed),
+        counter.packets(),
         1,
         "a plain count-only input filter is counted once and untouched by \
          TX-selection"
@@ -6920,7 +6916,7 @@ fn non_cacheable_flow_counts_once_per_packet_v4() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        counter.packets.load(std::sync::atomic::Ordering::Relaxed),
+        counter.packets(),
         3,
         "#4085: a non-cacheable flow counts once per packet (RED == 6 on revert)"
     );
@@ -6952,7 +6948,7 @@ fn cache_hit_replays_input_count_exactly_once_v4() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        counter.packets.load(std::sync::atomic::Ordering::Relaxed),
+        counter.packets(),
         1,
         "seed packet counts once"
     );
@@ -6984,7 +6980,7 @@ fn cache_hit_replays_input_count_exactly_once_v4() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        counter.packets.load(std::sync::atomic::Ordering::Relaxed),
+        counter.packets(),
         3,
         "#4085: seed (1) + 2 cache hits (1 each) == 3 — hits must count once, \
          not zero or two"
@@ -8900,7 +8896,7 @@ fn generated_reply_deferred_classify_defers_count_and_policer_15268() {
     // Deferred classify: no count, no meter, no policer drop yet.
     let mut verdict = classify_generated_reply_deferred(&forwarding, 202, &frame);
     crate::filter::flush_recorded_filter_counters();
-    assert_eq!(counter.packets.load(Ordering::Relaxed), 0, "#15268: deferred classify must not record `then count`");
+    assert_eq!(counter.packets(), 0, "#15268: deferred classify must not record `then count`");
     let st = forwarding.filter_state.three_color_policer_statuses();
     assert_eq!(st.iter().map(|s| s.green_packets).sum::<u64>(), green_before, "#15268: deferred classify must not meter (green)");
     assert_eq!(st.iter().map(|s| s.red_packets).sum::<u64>(), red_before, "#15268: deferred classify must not meter (red)");
@@ -8910,8 +8906,8 @@ fn generated_reply_deferred_classify_defers_count_and_policer_15268() {
     let red_drop = verdict.settle_deferred_side_effects(1_000_000_000);
     crate::filter::flush_recorded_filter_counters();
     assert!(red_drop, "#15268: settlement must surface the red policer drop");
-    assert_eq!(counter.packets.load(Ordering::Relaxed), 1, "#15268: settlement must record the count exactly once");
-    assert_eq!(counter.bytes.load(Ordering::Relaxed), verdict.packet_bytes, "#15268: settlement must charge the reply bytes");
+    assert_eq!(counter.packets(), 1, "#15268: settlement must record the count exactly once");
+    assert_eq!(counter.bytes(), verdict.packet_bytes, "#15268: settlement must charge the reply bytes");
     let st = forwarding.filter_state.three_color_policer_statuses();
     assert!(st.iter().map(|s| s.red_packets).sum::<u64>() > red_before, "#15268: settlement must meter the policer");
 }
@@ -8935,7 +8931,7 @@ fn generated_reply_metered_classify_still_charges_inline_15268_control() {
     let verdict = classify_generated_reply(&forwarding, 202, &frame, 0);
     assert!(!verdict.drop);
     crate::filter::flush_recorded_filter_counters();
-    assert_eq!(counter.packets.load(Ordering::Relaxed), 1, "control: metered classify charges inline");
+    assert_eq!(counter.packets(), 1, "control: metered classify charges inline");
 }
 
 /// #15949 H34-01: cross-family NAT64 must not bypass ingress TX selection.

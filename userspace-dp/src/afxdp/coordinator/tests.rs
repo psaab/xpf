@@ -357,12 +357,12 @@ impl Coordinator {
         &mut self,
         worker_id: u32,
     ) -> Box<dyn Fn() -> usize> {
-        let commands = Arc::new(Mutex::new(VecDeque::new()));
+        let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
         self.workers.register(
             worker_id,
             WorkerRuntimeRecord::for_test(WorkerHandle {
-                stop: Arc::new(AtomicBool::new(false)),
-                heartbeat: Arc::new(AtomicU64::new(0)),
+                stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+                heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
                 commands: commands.clone(),
                 session_export_ack: Arc::new(AtomicU64::new(0)),
                 cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
@@ -406,9 +406,9 @@ impl Coordinator {
         self.workers.register(
             worker_id,
             WorkerRuntimeRecord::for_test(WorkerHandle {
-                stop: Arc::new(AtomicBool::new(false)),
-                heartbeat: Arc::new(AtomicU64::new(0)),
-                commands: Arc::new(Mutex::new(VecDeque::new())),
+                stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+                heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
+                commands: Arc::new(crate::afxdp::WorkerCommandQueue::new()),
                 session_export_ack: Arc::new(AtomicU64::new(0)),
                 cos_status: slot.clone(),
                 runtime_atomics: Arc::new(
@@ -4970,9 +4970,9 @@ fn cos_statuses_retains_sojourn_window_peak_across_worker_publishes_until_read_1
         coord.workers.register(
             worker_id,
             WorkerRuntimeRecord::for_test(WorkerHandle {
-                stop: Arc::new(AtomicBool::new(false)),
-                heartbeat: Arc::new(AtomicU64::new(0)),
-                commands: Arc::new(Mutex::new(VecDeque::new())),
+                stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+                heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
+                commands: Arc::new(crate::afxdp::WorkerCommandQueue::new()),
                 session_export_ack: Arc::new(AtomicU64::new(0)),
                 cos_status: slot,
                 runtime_atomics: rt,
@@ -6626,9 +6626,9 @@ fn gre1881_snapshot(id: u16, ifindex: i32, name: &str, dst: &str) -> ConfigSnaps
 /// that want spawns install one fake handle.
 fn gre1881_fake_worker_handle() -> WorkerHandle {
     WorkerHandle {
-        stop: Arc::new(AtomicBool::new(false)),
-        heartbeat: Arc::new(AtomicU64::new(0)),
-        commands: Arc::new(Mutex::new(VecDeque::new())),
+        stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+        heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
+        commands: Arc::new(crate::afxdp::WorkerCommandQueue::new()),
         session_export_ack: Arc::new(AtomicU64::new(0)),
         cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
         runtime_atomics: Arc::new(crate::afxdp::worker_runtime::WorkerRuntimeAtomics::new()),
@@ -12987,7 +12987,7 @@ fn late_replay_over_cap_records_import_repair_debt_15105() {
         );
     }
 
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     // Retain one non-upsert command, as a live late worker's queue would
     // hold; the snapshot tail refusal must be positioned after it.
     {
@@ -13118,7 +13118,7 @@ fn late_reconciler_maps_shared_promote_for_worker_reserve_9718() {
         conntrack: ConntrackFds { v4: -1, v6: -1 },
         tick: Tick::from_ns(2_000_000),
 };
-    let _peer_worker_commands: Vec<Arc<Mutex<VecDeque<crate::afxdp::WorkerCommand>>>> = Vec::new();
+    let _peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let promoted_metadata = crate::afxdp::session_glue::maybe_promote_synced_session(
         &mut local_sessions,
         SteeringMap::unshared_for_test(-1),
@@ -13150,7 +13150,7 @@ fn late_reconciler_maps_shared_promote_for_worker_reserve_9718() {
     assert_eq!(promoted_entry.session_id, LIVE_SESSION_ID);
     assert_eq!(promoted_entry.tcp_close_class, LIVE_CLOSE_CLASS);
 
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let mut handle = gre1881_fake_worker_handle();
     handle.commands = commands.clone();
     coordinator
@@ -15696,7 +15696,7 @@ fn v42_b11_01_refused_pptp_push_records_repair_debt_15153() {
     };
 
     let mut coordinator = Coordinator::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         WORKER_ID,
         WorkerRuntimeRecord::for_test({

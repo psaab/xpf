@@ -101,7 +101,7 @@ struct Harness19026 {
     flush_requeues_remaining: Option<u64>,
     flush_calls: u64,
     /// This worker's own command queue (`worker_commands_by_id`).
-    own_queue: Arc<Mutex<VecDeque<WorkerCommand>>>,
+    own_queue: Arc<crate::afxdp::WorkerCommandQueue>,
 }
 
 impl Harness19026 {
@@ -125,7 +125,7 @@ impl Harness19026 {
             flushed: Vec::new(),
             flush_requeues_remaining: None,
             flush_calls: 0,
-            own_queue: Arc::new(Mutex::new(VecDeque::new())),
+            own_queue: Arc::new(crate::afxdp::WorkerCommandQueue::new()),
         }
     }
 
@@ -163,7 +163,7 @@ impl Harness19026 {
         let forwarding = ForwardingState::default();
         let ha_runtime: BTreeMap<i32, HAGroupRuntime> = BTreeMap::new();
         let shared_runtime = self.runtime.reader();
-        let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+        let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
         run_session_housekeeping(
             &mut self.sessions,
             &mut bindings,
@@ -209,7 +209,7 @@ impl Harness19026 {
         let forwarding = ForwardingState::default();
         let ha_runtime: BTreeMap<i32, HAGroupRuntime> = BTreeMap::new();
         let shared_runtime = self.runtime.reader();
-        let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+        let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
         run_session_housekeeping(
             &mut self.sessions,
             &mut bindings,

@@ -59,7 +59,7 @@ fn run_final_live_tx_destination_11413(destination: Ipv4Addr) {
     let local_tunnel_deliveries: Arc<ArcSwap<BTreeMap<i32, LocalTunnelDelivery>>> =
         Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
     let recent_exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
-    let worker_commands_by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> = BTreeMap::new();
+    let worker_commands_by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> = BTreeMap::new();
     let mut dbg = DebugPollCounters::default();
     let mut counters = BatchCounters::default();
     let (left, rest) = bindings.split_at_mut(0);

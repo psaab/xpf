@@ -278,7 +278,7 @@ struct SharedMaps {
     nat_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     forward_wire_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     owner_rg_indexes: SharedSessionOwnerRgIndexes,
-    peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>>,
+    peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>>,
 }
 
 fn shared_maps() -> SharedMaps {
@@ -777,7 +777,7 @@ fn native_ri_reverse_session_stays_in_client_instance_10312() {
 /// C6: demote preserves the stamp (failover does not lose the table).
 #[test]
 fn demote_preserves_installing_table() {
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let mut sessions = SessionTable::new();
     let key = pbr_key();
     assert!(sessions.install_with_protocol_with_origin(
@@ -1110,7 +1110,7 @@ fn refused_replication_counts_drop_keeps_valid_entry() {
         0x18,
     ));
     // Fill a recipient queue to the bound so the conditional replicate refuses.
-    let recipient = Arc::new(Mutex::new(VecDeque::new()));
+    let recipient = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     {
         let mut queue = recipient.lock().expect("recipient lock");
         for _ in 0..MAX_PENDING_WORKER_COMMANDS {
@@ -1574,7 +1574,7 @@ fn synced_entry_for(
 fn flush_deltas_for_test(
     deltas: &[SessionDelta],
     shared: &SharedMaps,
-    peer_queue: &Arc<Mutex<VecDeque<WorkerCommand>>>,
+    peer_queue: &Arc<crate::afxdp::WorkerCommandQueue>,
     forwarding: &ForwardingState,
     shared_runtime: &RuntimeViewReader,
     event_stream: &Option<crate::event_stream::EventStreamWorkerHandle>,
@@ -1645,7 +1645,7 @@ fn purge_table_readd_skips_all_through_flush() {
     // Latest re-adds blue while the step still scans the rotated view.
     publish_pbr_view(&channel, 8, forwarding.clone());
     let rotated = rotated_blue_gone_state();
-    let peer_queue: Arc<Mutex<VecDeque<WorkerCommand>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let peer_queue: Arc<crate::afxdp::WorkerCommandQueue> = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let peer_cmds = vec![peer_queue.clone()];
     let mut purge = super::install_table_purge::InstallTablePurge::default();
     purge.arm(8);
@@ -1722,7 +1722,7 @@ fn purge_fence_decline_emits_no_close_through_flush() {
     );
     let rotated = Arc::new(rotated_blue_gone_state());
     publish_pbr_view(&channel, 8, rotated.clone());
-    let peer_queue: Arc<Mutex<VecDeque<WorkerCommand>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let peer_queue: Arc<crate::afxdp::WorkerCommandQueue> = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let peer_cmds = vec![peer_queue.clone()];
     let mut purge = super::install_table_purge::InstallTablePurge::default();
     purge.arm(8);
@@ -1824,7 +1824,7 @@ fn purge_rejected_companion_survives_close_flush() {
     );
     let rotated = Arc::new(rotated_blue_gone_state());
     publish_pbr_view(&channel, 8, rotated.clone());
-    let peer_queue: Arc<Mutex<VecDeque<WorkerCommand>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let peer_queue: Arc<crate::afxdp::WorkerCommandQueue> = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let peer_cmds = vec![peer_queue.clone()];
     // Clear install-time deltas (F2's Open) so the ring holds exactly what
     // the walk emits.
@@ -1944,7 +1944,7 @@ fn purge_close_after_table_readd_preserves_new_authority_through_flush() {
     publish(&shared);
     let rotated = Arc::new(rotated_blue_gone_state());
     publish_pbr_view(&channel, 8, rotated.clone());
-    let peer_queue: Arc<Mutex<VecDeque<WorkerCommand>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let peer_queue: Arc<crate::afxdp::WorkerCommandQueue> = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let peer_cmds = vec![peer_queue.clone()];
     let mut purge = super::install_table_purge::InstallTablePurge::default();
     purge.arm(8);
@@ -2144,7 +2144,7 @@ fn purge_close_after_reinstall_without_readd_drops_through_flush() {
     publish(&shared);
     let rotated = Arc::new(rotated_blue_gone_state());
     publish_pbr_view(&channel, 8, rotated.clone());
-    let peer_queue: Arc<Mutex<VecDeque<WorkerCommand>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let peer_queue: Arc<crate::afxdp::WorkerCommandQueue> = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let peer_cmds = vec![peer_queue.clone()];
     let mut purge = super::install_table_purge::InstallTablePurge::default();
     purge.arm(8);
@@ -2254,7 +2254,7 @@ fn purge_close_reinstall_scoped_survivor_skips_flush_10512() {
     );
     let rotated = Arc::new(rotated_blue_gone_state());
     publish_pbr_view(&channel, 8, rotated.clone());
-    let peer_queue: Arc<Mutex<VecDeque<WorkerCommand>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let peer_queue: Arc<crate::afxdp::WorkerCommandQueue> = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let peer_cmds = vec![peer_queue.clone()];
     let mut purge = super::install_table_purge::InstallTablePurge::default();
     purge.arm(8);
@@ -2468,7 +2468,7 @@ fn purge_close_without_reinstall_flushes_through_flush() {
     );
     let rotated = Arc::new(rotated_blue_gone_state());
     publish_pbr_view(&channel, 8, rotated.clone());
-    let peer_queue: Arc<Mutex<VecDeque<WorkerCommand>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let peer_queue: Arc<crate::afxdp::WorkerCommandQueue> = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let peer_cmds = vec![peer_queue.clone()];
     let mut purge = super::install_table_purge::InstallTablePurge::default();
     purge.arm(8);
@@ -2624,7 +2624,7 @@ fn purge_close_after_readd_without_reinstall_drops_through_flush() {
     );
     let rotated = Arc::new(rotated_blue_gone_state());
     publish_pbr_view(&channel, 8, rotated.clone());
-    let peer_queue: Arc<Mutex<VecDeque<WorkerCommand>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let peer_queue: Arc<crate::afxdp::WorkerCommandQueue> = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let peer_cmds = vec![peer_queue.clone()];
     let mut purge = super::install_table_purge::InstallTablePurge::default();
     purge.arm(8);
@@ -2747,7 +2747,7 @@ fn ordinary_close_bypasses_the_stale_check_through_flush() {
         },
     );
     let handle = Some(handle);
-    let peer_queue: Arc<Mutex<VecDeque<WorkerCommand>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let peer_queue: Arc<crate::afxdp::WorkerCommandQueue> = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     flush_deltas_for_test(
         &deltas,
         &shared,
@@ -2971,7 +2971,7 @@ fn colliding_ordinary_close_retires_a_keeps_b10512() {
         deltas[0].session_id, fx.id_a,
         "explicit close must carry the captured id"
     );
-    let peer_queue: Arc<Mutex<VecDeque<WorkerCommand>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let peer_queue: Arc<crate::afxdp::WorkerCommandQueue> = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     flush_deltas_for_test(
         &deltas,
         &fx.shared,
@@ -3076,7 +3076,7 @@ fn colliding_ordinary_close_without_identity_drops10512() {
         0,
     );
     let deltas = fx.sessions.drain_deltas(64);
-    let peer_queue: Arc<Mutex<VecDeque<WorkerCommand>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let peer_queue: Arc<crate::afxdp::WorkerCommandQueue> = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     flush_deltas_for_test(
         &deltas,
         &fx.shared,
@@ -3335,7 +3335,7 @@ fn transition_debt_terminal_observation_arms_purge_13673() {
         } else {
             crate::afxdp::worker_queue::record_transition_debt(worker_id, &[], &[RG1], false, 0);
         }
-        let commands = Arc::new(Mutex::new(VecDeque::new()));
+        let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
         apply_worker_commands(
             &commands,
             &mut sessions,

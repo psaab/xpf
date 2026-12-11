@@ -23,7 +23,7 @@ use crate::policy::{
 };
 use rustc_hash::FxHashMap;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 fn rule(name: &str, policy_id: u32) -> crate::PolicyRuleSnapshot {
@@ -277,9 +277,9 @@ fn rotate(new_rules: &[crate::PolicyRuleSnapshot]) -> Presence {
 struct RotationHarness {
     channel: RuntimeViewChannel,
     synced: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
-    commands: Arc<Mutex<VecDeque<WorkerCommand>>>,
-    stop: Arc<AtomicBool>,
-    heartbeat: Arc<AtomicU64>,
+    commands: Arc<crate::afxdp::WorkerCommandQueue>,
+    stop: Arc<crate::afxdp::CachePaddedAtomicBool>,
+    heartbeat: Arc<crate::afxdp::CachePaddedAtomicU64>,
     runtime_atomics: Arc<crate::afxdp::worker_runtime::WorkerRuntimeAtomics>,
     worker: Option<std::thread::JoinHandle<()>>,
     first_forward: SessionKey,
@@ -359,9 +359,9 @@ impl RotationHarness {
         let mut shared = WorkerSharedDataplane::from_coord(&coord);
         shared.runtime = channel.reader();
         let synced = shared.sessions.synced.clone();
-        let commands: Arc<Mutex<VecDeque<WorkerCommand>>> = Arc::new(Mutex::new(VecDeque::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let heartbeat = Arc::new(AtomicU64::new(0));
+        let commands: Arc<crate::afxdp::WorkerCommandQueue> = Arc::new(crate::afxdp::WorkerCommandQueue::new());
+        let stop = Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false));
+        let heartbeat = Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0));
         let (startup_tx, _startup_rx) = std::sync::mpsc::channel();
         let control = WorkerControlChannels::new(
             commands.clone(),
@@ -2307,9 +2307,9 @@ fn worker_loop_wires_its_table_to_the_node_punt_seed_directory_18562() {
     shared.runtime = channel.reader();
     let directory = Arc::clone(&shared.sessions.owner_rg_indexes.punt_seeds);
     let baseline = Arc::strong_count(&directory);
-    let commands: Arc<Mutex<VecDeque<WorkerCommand>>> = Arc::new(Mutex::new(VecDeque::new()));
-    let stop = Arc::new(AtomicBool::new(false));
-    let heartbeat = Arc::new(AtomicU64::new(0));
+    let commands: Arc<crate::afxdp::WorkerCommandQueue> = Arc::new(crate::afxdp::WorkerCommandQueue::new());
+    let stop = Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false));
+    let heartbeat = Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0));
     let (startup_tx, _startup_rx) = std::sync::mpsc::channel();
     let control = WorkerControlChannels::new(
         commands,

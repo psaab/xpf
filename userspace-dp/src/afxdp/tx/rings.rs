@@ -92,6 +92,12 @@ fn fill_offset_submittable(offset: u64, region_len: u64) -> bool {
 /// completions are actively flowing, zerocopy mode skips redundant kicks.
 pub(in crate::afxdp) const ZEROCOPY_TX_STALL_WAKE_NS: u64 = 500_000;
 
+/// Safety-net RX wake interval (10 ms) in zerocopy mode when the fill ring does
+/// not signal `needs_wakeup()`. Prevents 300k/s spurious `poll(POLLIN)` +
+/// `sendto()` syscalls on idle or healthy zerocopy queues while retaining a
+/// periodic wake backstop.
+pub(in crate::afxdp) const ZEROCOPY_RX_IDLE_WAKE_NS: u64 = 10_000_000;
+
 #[inline]
 fn account_tx_completions(outstanding_tx: u32, reaped: u32) -> (u32, u64) {
     match outstanding_tx.checked_sub(reaped) {
@@ -223,8 +229,7 @@ pub(in crate::afxdp) fn reap_tx_completions_fields(
         );
     }
     telemetry.dbg_completions_reaped += reaped as u64;
-    live.tx_completions
-        .fetch_add(reaped as u64, Ordering::Relaxed);
+    crate::afxdp::add_single_writer_relaxed(&live.tx_completions, reaped as u64);
     crate::afxdp::binding_state::publish_binding_debug_state_fields(
         timers,
         live,
@@ -385,8 +390,15 @@ pub(in crate::afxdp) fn maybe_wake_rx(binding: &mut BindingWorker, force: bool, 
     // sendto() only triggers XDP_WAKEUP_TX (TX kick), NOT RX fill ring
     // processing — using sendto() for RX wake was the root cause of
     // fill ring starvation on idle interfaces with zero-copy mlx5.
+    let bind_mode = XskBindMode::from_u8(binding.live.bind_mode.load(Ordering::Relaxed));
     if !force {
         binding.timers.empty_rx_polls = binding.timers.empty_rx_polls.saturating_add(1);
+        if bind_mode.is_zerocopy()
+            && !binding.xsk.device.needs_wakeup()
+            && now_ns.saturating_sub(binding.timers.last_rx_wake_ns) < ZEROCOPY_RX_IDLE_WAKE_NS
+        {
+            return;
+        }
         if !rx_wake_due(
             binding.timers.empty_rx_polls,
             binding.timers.last_rx_wake_ns,
@@ -409,19 +421,24 @@ pub(in crate::afxdp) fn maybe_wake_rx(binding: &mut BindingWorker, force: bool, 
         binding.telemetry.dbg_rx_wake_sendto_err += 1;
         binding.telemetry.dbg_rx_wake_sendto_errno = unsafe { *libc::__errno_location() };
     }
-    // Also sendto for TX completions (needed for copy mode and TX kick).
-    unsafe {
-        libc::sendto(
-            fd,
-            core::ptr::null_mut(),
-            0,
-            libc::MSG_DONTWAIT,
-            core::ptr::null_mut(),
-            0,
-        );
+    // Also sendto for TX completions (needed for copy mode, or in zerocopy
+    // mode only when TX is actually outstanding and the kernel requests a wake).
+    if !bind_mode.is_zerocopy()
+        || (binding.tx_pipeline.outstanding_tx > 0 && binding.xsk.tx.needs_wakeup())
+    {
+        unsafe {
+            libc::sendto(
+                fd,
+                core::ptr::null_mut(),
+                0,
+                libc::MSG_DONTWAIT,
+                core::ptr::null_mut(),
+                0,
+            );
+        }
     }
     binding.telemetry.dbg_rx_wakeups += 1;
-    binding.live.rx_wakeups.fetch_add(1, Ordering::Relaxed);
+    crate::afxdp::add_single_writer_relaxed(&binding.live.rx_wakeups, 1);
     binding.timers.last_rx_wake_ns = now_ns;
     binding.timers.empty_rx_polls = 0;
 }
@@ -656,9 +673,10 @@ pub(in crate::afxdp) fn maybe_wake_tx_fields(
                 // off. `dbg_sendto_eagain` stays in place: the
                 // worker-local debug-tick log at
                 // `worker.rs:~1051` continues to work.
-                live.owner_profile_owner
-                    .tx_kick_retry_count
-                    .fetch_add(1, Ordering::Relaxed);
+                crate::afxdp::add_single_writer_relaxed(
+                    &live.owner_profile_owner.tx_kick_retry_count,
+                    1,
+                );
             } else if errno == libc::ENOBUFS {
                 telemetry.dbg_sendto_enobufs += 1;
                 if telemetry.dbg_sendto_enobufs <= 10 {
@@ -1089,6 +1107,55 @@ mod tests {
         assert_eq!(
             binding.telemetry.dbg_sendto_calls, 1,
             "zerocopy with outstanding_tx == 0 must not issue periodic stall kick"
+        );
+    }
+
+    #[test]
+    fn zerocopy_maybe_wake_rx_suppresses_spurious_polls_and_falls_back_at_10ms() {
+        let mut binding = BindingWorker::new_for_mirror_test(7, 1, 11, 0);
+        binding
+            .live
+            .bind_mode
+            .store(XskBindMode::ZeroCopy.as_u8(), Ordering::Relaxed);
+        let t0 = 50_000_000u64;
+        binding.timers.last_rx_wake_ns = t0;
+
+        // Past RX_WAKE_MIN_INTERVAL_NS (200 us) and RX_WAKE_IDLE_POLLS, but
+        // under ZEROCOPY_RX_IDLE_WAKE_NS (10 ms) with !needs_wakeup(): must
+        // suppress spurious poll(POLLIN) + sendto() syscalls.
+        let t_short = t0 + RX_WAKE_MIN_INTERVAL_NS * 10;
+        for _ in 0..(RX_WAKE_IDLE_POLLS + 8) {
+            maybe_wake_rx(&mut binding, false, t_short);
+        }
+        assert_eq!(
+            binding.telemetry.dbg_rx_wakeups, 0,
+            "zerocopy with !needs_wakeup() must suppress wakes below 10 ms"
+        );
+        assert_eq!(
+            binding.live.rx_wakeups.load(Ordering::Relaxed),
+            0,
+            "single-writer rx_wakeups counter must stay 0 while suppressed"
+        );
+
+        // At >= ZEROCOPY_RX_IDLE_WAKE_NS (10 ms), safety-net wake fires once.
+        let t_fallback = t0 + ZEROCOPY_RX_IDLE_WAKE_NS;
+        maybe_wake_rx(&mut binding, false, t_fallback);
+        assert_eq!(
+            binding.telemetry.dbg_rx_wakeups, 1,
+            "zerocopy safety-net RX wake must fire at ZEROCOPY_RX_IDLE_WAKE_NS"
+        );
+        assert_eq!(binding.live.rx_wakeups.load(Ordering::Relaxed), 1);
+        assert_eq!(binding.timers.last_rx_wake_ns, t_fallback);
+        assert_eq!(binding.timers.empty_rx_polls, 0);
+
+        // Immediately after fallback wake, subsequent empty polls are suppressed again.
+        let t_after = t_fallback + RX_WAKE_MIN_INTERVAL_NS * 2;
+        for _ in 0..(RX_WAKE_IDLE_POLLS + 4) {
+            maybe_wake_rx(&mut binding, false, t_after);
+        }
+        assert_eq!(
+            binding.telemetry.dbg_rx_wakeups, 1,
+            "suppression must resume after safety-net wake updates last_rx_wake_ns"
         );
     }
 }

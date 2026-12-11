@@ -11,7 +11,6 @@ use crate::session::{HandshakeRelay, SessionDeltaKind, TcpCloseClass, TcpHandsha
 use crate::{
     FirewallFilterSnapshot, FirewallTermSnapshot, InterfaceAddressSnapshot, NeighborSnapshot,
 };
-use std::collections::VecDeque;
 
 const TCP_RST_TIMEOUT_NS_19226: u64 = 2_000_000_000;
 
@@ -126,7 +125,7 @@ struct Harness19226 {
     shared_nat_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: SharedSessionOwnerRgIndexes,
-    peer_queue: Arc<Mutex<VecDeque<WorkerCommand>>>,
+    peer_queue: Arc<crate::afxdp::WorkerCommandQueue>,
     forward_key: SessionKey,
     reverse_key: SessionKey,
     nat_ip: Ipv4Addr,
@@ -165,7 +164,7 @@ impl Harness19226 {
             shared_nat_sessions: Arc::new(Mutex::new(FastMap::default())),
             shared_forward_wire_sessions: Arc::new(Mutex::new(FastMap::default())),
             shared_owner_rg_indexes: SharedSessionOwnerRgIndexes::default(),
-            peer_queue: Arc::new(Mutex::new(VecDeque::new())),
+            peer_queue: Arc::new(crate::afxdp::WorkerCommandQueue::new()),
             forward_key: forward_key.clone(),
             reverse_key: forward_key,
             nat_ip: CLIENT_IP_19226,

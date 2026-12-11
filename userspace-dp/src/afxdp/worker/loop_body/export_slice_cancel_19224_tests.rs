@@ -8,12 +8,12 @@ use crate::afxdp::coordinator::WorkerRuntimeRecord;
 use crate::afxdp::worker_runtime::WorkerRuntimeAtomics;
 use crate::nat::NatDecision;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-fn test_worker_handle_19224(commands: Arc<Mutex<VecDeque<WorkerCommand>>>) -> WorkerHandle {
+fn test_worker_handle_19224(commands: Arc<crate::afxdp::WorkerCommandQueue>) -> WorkerHandle {
     WorkerHandle {
-        stop: Arc::new(AtomicBool::new(false)),
-        heartbeat: Arc::new(AtomicU64::new(0)),
+        stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+        heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
         commands,
         session_export_ack: Arc::new(AtomicU64::new(0)),
         cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
@@ -232,7 +232,7 @@ impl WorkerSliceFixture {
 #[test]
 fn abandon_owner_rg_export_cancels_worker_frees_buffer_and_unblocks_loss_resync_19224() {
     let mut coordinator = Coordinator::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let handle = test_worker_handle_19224(commands.clone());
     let session_export_ack = handle.session_export_ack.clone();
     coordinator
@@ -418,7 +418,7 @@ fn abandon_owner_rg_export_cancels_worker_frees_buffer_and_unblocks_loss_resync_
 #[test]
 fn abandon_by_client_window_and_sequential_window_isolation_19224() {
     let mut coordinator = Coordinator::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let handle = test_worker_handle_19224(commands.clone());
     let session_export_ack = handle.session_export_ack.clone();
     coordinator
@@ -575,8 +575,8 @@ fn coordinator_failure_paths_cancel_worker_export_19224() {
     // --- Sub-case A: partial-worker command-queue refusal cancels already-queued worker ---
     {
         let mut coordinator = Coordinator::new();
-        let cmds0 = Arc::new(Mutex::new(VecDeque::new()));
-        let cmds1 = Arc::new(Mutex::new(VecDeque::new()));
+        let cmds0 = Arc::new(crate::afxdp::WorkerCommandQueue::new());
+        let cmds1 = Arc::new(crate::afxdp::WorkerCommandQueue::new());
         // Fill worker 1's queue to cap so kick fails after queueing worker 0.
         {
             let mut q1 = cmds1.lock().expect("q1");
@@ -655,7 +655,7 @@ fn coordinator_failure_paths_cancel_worker_export_19224() {
     // --- Sub-case B: wait_and_collect tombstone-drop abort cancels worker buffer ---
     {
         let mut coordinator = Coordinator::new();
-        let cmds = Arc::new(Mutex::new(VecDeque::new()));
+        let cmds = Arc::new(crate::afxdp::WorkerCommandQueue::new());
         let handle = test_worker_handle_19224(cmds.clone());
         let ack = handle.session_export_ack.clone();
         coordinator
@@ -692,7 +692,7 @@ fn coordinator_failure_paths_cancel_worker_export_19224() {
     // --- Sub-case C: wait_and_collect aborts promptly when abandoned concurrently ---
     {
         let mut coordinator = Coordinator::new();
-        let cmds = Arc::new(Mutex::new(VecDeque::new()));
+        let cmds = Arc::new(crate::afxdp::WorkerCommandQueue::new());
         let handle = test_worker_handle_19224(cmds);
         coordinator
             .workers
@@ -735,8 +735,8 @@ fn coordinator_failure_paths_cancel_worker_export_19224() {
     // --- Sub-case D: shed > 0 cancels surviving workers' export buffers ---
     {
         let mut coordinator = Coordinator::new();
-        let cmds0 = Arc::new(Mutex::new(VecDeque::new()));
-        let cmds1 = Arc::new(Mutex::new(VecDeque::new()));
+        let cmds0 = Arc::new(crate::afxdp::WorkerCommandQueue::new());
+        let cmds1 = Arc::new(crate::afxdp::WorkerCommandQueue::new());
         let h0 = test_worker_handle_19224(cmds0);
         let h1 = test_worker_handle_19224(cmds1);
         let rec0 = WorkerRuntimeRecord::for_test(h0);
@@ -782,7 +782,7 @@ fn coordinator_failure_paths_cancel_worker_export_19224() {
 #[test]
 fn idle_expired_export_window_self_cancels_on_worker_without_new_kick_19224() {
     let mut coordinator = Coordinator::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let handle = test_worker_handle_19224(commands.clone());
     let session_export_ack = handle.session_export_ack.clone();
     coordinator
@@ -942,7 +942,7 @@ fn idle_expired_export_window_self_cancels_on_worker_without_new_kick_19224() {
 #[test]
 fn full_export_buffer_skips_tombstone_probe_and_budgets_tombstone_drain_19224() {
     let mut coordinator = Coordinator::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let handle = test_worker_handle_19224(commands.clone());
     let session_export_ack = handle.session_export_ack.clone();
     coordinator
@@ -1122,8 +1122,8 @@ fn full_export_buffer_skips_tombstone_probe_and_budgets_tombstone_drain_19224() 
 #[test]
 fn terminal_probe_fails_closed_on_concurrent_cancel_when_done_19224() {
     let mut coordinator = Coordinator::new();
-    let cmds0 = Arc::new(Mutex::new(VecDeque::new()));
-    let cmds1 = Arc::new(Mutex::new(VecDeque::new()));
+    let cmds0 = Arc::new(crate::afxdp::WorkerCommandQueue::new());
+    let cmds1 = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let h0 = test_worker_handle_19224(cmds0);
     let h1 = test_worker_handle_19224(cmds1);
     let ack0 = h0.session_export_ack.clone();

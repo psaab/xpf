@@ -362,7 +362,7 @@ fn purge_sessions_for_changed_filter_falls_back_for_unknown_ingress_16889() {
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
 
     let changed_v4 = [20].into_iter().collect();
     let changed_v6 = rustc_hash::FxHashSet::default();
@@ -451,7 +451,7 @@ fn purge_sessions_for_input_filter_rotation_keeps_unchanged_ingress_16889() {
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
 
     let changed_iface = crate::InterfaceSnapshot {
         name: "reth1.0".into(),
@@ -580,7 +580,7 @@ fn purge_sessions_for_changed_input_filter_resolves_vlan_unit_16889() {
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let changed_v4 = [20].into_iter().collect();
 
     assert_eq!(
@@ -654,7 +654,7 @@ fn purge_sessions_for_changed_input_filter_keeps_configured_vlan_child_16889() {
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let refs = || SharedSessionRefs {
         sessions: &shared_sessions,
         nat_sessions: &shared_nat_sessions,
@@ -803,7 +803,7 @@ fn maybe_promote_synced_session_sets_fabric_ingress_on_fabric_hit() {
         &shared_forward_wire_sessions,
         &shared_owner_rg_indexes,
     );
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let forwarding = test_forwarding_state_with_fabric();
     // #1346: wrap the four shared-map refs in `SharedSessionRefs`
     // (Copy struct) to match the post-refactor signature.
@@ -896,7 +896,7 @@ fn promote_republishes_the_live_close_class_9412() {
             &shared_forward_wire_sessions,
             &shared_owner_rg_indexes,
         );
-        let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+        let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
         let forwarding = test_forwarding_state_with_fabric();
         let shared = super::SharedSessionRefs {
             sessions: &shared_sessions,
@@ -995,8 +995,8 @@ fn promote_republishes_the_session_id_for_replicas_to_adopt_9582() {
         &shared_forward_wire_sessions,
         &shared_owner_rg_indexes,
     );
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> =
-        vec![Arc::new(Mutex::new(VecDeque::new()))];
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> =
+        vec![Arc::new(crate::afxdp::WorkerCommandQueue::new())];
     let forwarding = test_forwarding_state_with_fabric();
     let shared = super::SharedSessionRefs {
         sessions: &shared_sessions,
@@ -1080,7 +1080,7 @@ fn maybe_promote_synced_session_skips_worker_local_import() {
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let forwarding = test_forwarding_state_with_fabric();
     // #1346: wrap the four shared-map refs in `SharedSessionRefs`
     // (Copy struct) to match the post-refactor signature.
@@ -1140,7 +1140,7 @@ fn resolve_flow_session_decision_promotes_stale_fabric_shared_hit_to_local_owner
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
     let mut ha_state = BTreeMap::new();
     ha_state.insert(1, active_ha_runtime(1));
@@ -1323,7 +1323,7 @@ fn quarantined_reply_domain_not_synthesized_from_main_forward_11061() {
         let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-        let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+        let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
         let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
         let mut ha_state = BTreeMap::new();
         ha_state.insert(1, active_ha_runtime(1));
@@ -6946,7 +6946,7 @@ fn resolve_flow_session_decision_keeps_local_synced_translated_hit_transient_on_
 
 #[test]
 fn apply_worker_commands_replaces_stale_local_session_for_inactive_owner_rg() {
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let mut sessions = SessionTable::new();
     let key = test_key();
     let live_metadata = test_metadata();
@@ -7019,7 +7019,7 @@ fn apply_worker_commands_replaces_stale_local_session_for_inactive_owner_rg() {
 
 #[test]
 fn apply_worker_commands_preserves_local_session_for_active_owner_rg() {
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let mut sessions = SessionTable::new();
     let key = test_key();
     let live_decision = test_decision();
@@ -7103,7 +7103,7 @@ fn drive_delete_synced_9048(
     key: &SessionKey,
     ha_state: &BTreeMap<i32, HAGroupRuntime>,
 ) {
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     commands
         .lock()
         .expect("commands lock")
@@ -7316,7 +7316,7 @@ fn worker_synced_local_delivery_keeps_default_publish_on_active_owner() {
 
 #[test]
 fn apply_worker_commands_demotes_local_owner_rg_sessions_to_sync_import() {
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let mut sessions = SessionTable::new();
     let key = test_key();
     assert!(sessions.install_with_protocol(
@@ -7360,7 +7360,7 @@ fn apply_worker_commands_demotes_local_owner_rg_sessions_to_sync_import() {
 /// peer-origin stamp.
 #[test]
 fn apply_worker_commands_demotes_worker_replica_before_refresh_10366() {
-    let commands = Arc::new(Mutex::new(VecDeque::from([
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from([
         WorkerCommand::DemoteOwnerRGS { owner_rgs: vec![1] },
         WorkerCommand::RefreshOwnerRGS { owner_rgs: vec![1] },
     ])));
@@ -7416,7 +7416,7 @@ fn apply_worker_commands_demotes_worker_replica_before_refresh_10366() {
 
 #[test]
 fn demoted_local_session_promotes_as_synced_on_failback_lookup() {
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let mut sessions = SessionTable::new();
     let key = test_key();
     let decision = test_decision();
@@ -7484,7 +7484,7 @@ fn demoted_local_session_promotes_as_synced_on_failback_lookup() {
         &shared_forward_wire_sessions,
         &shared_owner_rg_indexes,
     );
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let active_state = BTreeMap::from([(1, active_ha_runtime(1))]);
 
     let resolved = resolve_flow_session_decision(
@@ -7742,7 +7742,7 @@ fn export_owner_rg_command_does_not_overflow_ring_unbounded() {
     const RESYNC_EXPORT_CHUNK: usize = 2048; // mirror the worker loop
     let n: usize = RING_CAP + 1000; // 5096 > cap to exercise the overflow hole
 
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let mut sessions = SessionTable::new();
     let mut keys: Vec<SessionKey> = Vec::with_capacity(n);
     for i in 0..n {
@@ -7924,7 +7924,7 @@ fn owner_rg_export_bulk_response_keeps_every_session_past_binding_cap_9856() {
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
     let recent_session_deltas = Arc::new(Mutex::new(VecDeque::new()));
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let forwarding = ForwardingState::default();
     let mut worker_lossless_wedged = false;
     let __r3_channel = crate::afxdp::types::RuntimeViewChannel::default();
@@ -8220,7 +8220,7 @@ fn owner_rg_export_echo_still_emits_every_visit_9856() {
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
     let recent_session_deltas = Arc::new(Mutex::new(VecDeque::new()));
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let forwarding = ForwardingState::default();
     let mut worker_lossless_wedged = false;
     let __r3_channel = crate::afxdp::types::RuntimeViewChannel::default();
@@ -8326,7 +8326,7 @@ fn owner_rg_export_echo_still_emits_every_visit_9856() {
 
 #[test]
 fn apply_worker_commands_exports_owner_rg_forward_sessions_without_teardown() {
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let mut sessions = SessionTable::new();
     let key = test_key();
     let decision = SessionDecision {
@@ -8404,7 +8404,7 @@ fn apply_worker_commands_exports_owner_rg_forward_sessions_without_teardown() {
 
 #[test]
 fn apply_worker_commands_does_not_export_missing_neighbor_seed_sessions() {
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let mut sessions = SessionTable::new();
     let key = test_key();
     let metadata = SessionMetadata { forward_wire_alias_origin: false, ingress_ifindex: 0,
@@ -8463,7 +8463,7 @@ fn apply_worker_commands_does_not_export_missing_neighbor_seed_sessions() {
 
 #[test]
 fn apply_worker_commands_demote_owner_rg_returns_cancelled_keys() {
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let mut sessions = SessionTable::new();
     let key = test_key();
     assert!(sessions.install_with_protocol_with_origin(
@@ -8859,7 +8859,7 @@ fn demote_reactivate_preserves_tun_origin_across_shared_aliases_10405() {
     // Failback: RG 1 reactivates through the production prewarm path
     // (`Coordinator::handle_activated_rgs` shared-map leg). fd -1 skips
     // the BPF publish; the shared maps and worker fan-out are real.
-    let worker_commands = vec![Arc::new(Mutex::new(VecDeque::new()))];
+    let worker_commands = vec![Arc::new(crate::afxdp::WorkerCommandQueue::new())];
     let mut ha_state = BTreeMap::new();
     ha_state.insert(1, active_ha_runtime(1));
     prewarm_reverse_synced_sessions_for_owner_rgs(
@@ -9034,7 +9034,7 @@ fn prewarm_reverse_synced_sessions_after_demotion_recomputes_split_owner_reverse
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let worker_commands = vec![Arc::new(Mutex::new(VecDeque::new()))];
+    let worker_commands = vec![Arc::new(crate::afxdp::WorkerCommandQueue::new())];
     let forwarding = test_forwarding_state_split_rgs();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
     let mut ha_state = BTreeMap::new();
@@ -9111,7 +9111,7 @@ fn prewarm_reverse_synced_sessions_after_demotion_recomputes_split_owner_reverse
 
 #[test]
 fn apply_worker_commands_demotes_local_owner_rg_sessions_and_cancels_keys() {
-    let commands = Arc::new(Mutex::new(VecDeque::from([
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from([
         WorkerCommand::DemoteOwnerRGS { owner_rgs: vec![1] },
     ])));
     let mut sessions = SessionTable::new();
@@ -9152,7 +9152,7 @@ fn apply_worker_commands_demotes_local_owner_rg_sessions_and_cancels_keys() {
 
 #[test]
 fn apply_worker_commands_demote_owner_rg_rewrites_resolution_to_fabric_redirect() {
-    let commands = Arc::new(Mutex::new(VecDeque::from([
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from([
         WorkerCommand::DemoteOwnerRGS { owner_rgs: vec![1] },
     ])));
     let mut sessions = SessionTable::new();
@@ -9220,7 +9220,7 @@ fn apply_worker_commands_demote_owner_rg_rewrites_resolution_to_fabric_redirect(
 
 #[test]
 fn apply_worker_commands_demote_split_reverse_owner_rg_rewrites_to_fabric_redirect() {
-    let commands = Arc::new(Mutex::new(VecDeque::from([
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from([
         WorkerCommand::DemoteOwnerRGS { owner_rgs: vec![2] },
     ])));
     let mut sessions = SessionTable::new();
@@ -9311,7 +9311,7 @@ fn apply_worker_commands_demote_split_reverse_owner_rg_rewrites_to_fabric_redire
 
 #[test]
 fn apply_worker_commands_refresh_split_reverse_owner_rg_rewrites_to_forward_candidate() {
-    let commands = Arc::new(Mutex::new(VecDeque::from([
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from([
         WorkerCommand::RefreshOwnerRGS { owner_rgs: vec![2] },
     ])));
     let mut sessions = SessionTable::new();
@@ -9407,7 +9407,7 @@ fn apply_worker_commands_refresh_split_reverse_owner_rg_rewrites_to_forward_cand
 
 #[test]
 fn apply_worker_commands_refresh_split_reverse_owner_rg_updates_stale_indexed_session() {
-    let commands = Arc::new(Mutex::new(VecDeque::from([
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from([
         WorkerCommand::RefreshOwnerRGS { owner_rgs: vec![2] },
     ])));
     let mut sessions = SessionTable::new();
@@ -9506,7 +9506,7 @@ fn apply_worker_commands_refresh_split_reverse_owner_rg_updates_stale_indexed_se
 
 #[test]
 fn apply_worker_commands_refresh_owner_rg_updates_reverse_session_owned_by_other_rg() {
-    let commands = Arc::new(Mutex::new(VecDeque::from([
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from([
         WorkerCommand::RefreshOwnerRGS { owner_rgs: vec![1] },
     ])));
     let mut sessions = SessionTable::new();
@@ -9605,7 +9605,7 @@ fn apply_worker_commands_refresh_owner_rg_updates_reverse_session_owned_by_other
 
 #[test]
 fn apply_worker_commands_refresh_owner_rg_rewrites_remote_reverse_session_on_peer_move() {
-    let commands = Arc::new(Mutex::new(VecDeque::from([
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from([
         WorkerCommand::RefreshOwnerRGS { owner_rgs: vec![1] },
     ])));
     let mut sessions = SessionTable::new();
@@ -9699,7 +9699,7 @@ fn apply_worker_commands_refresh_owner_rg_rewrites_remote_reverse_session_on_pee
 
 #[test]
 fn apply_worker_commands_refresh_owner_rg_rewrites_shared_promote_reverse_on_peer_move() {
-    let commands = Arc::new(Mutex::new(VecDeque::from([
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from([
         WorkerCommand::RefreshOwnerRGS { owner_rgs: vec![1] },
     ])));
     let mut sessions = SessionTable::new();
@@ -9793,7 +9793,7 @@ fn apply_worker_commands_refresh_owner_rg_rewrites_shared_promote_reverse_on_pee
 
 #[test]
 fn export_owner_rg_sessions_skips_locally_demoted_entries() {
-    let commands = Arc::new(Mutex::new(VecDeque::from([
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from([
         WorkerCommand::DemoteOwnerRGS { owner_rgs: vec![1] },
         WorkerCommand::ExportOwnerRGSessions {
             sequence: 11,
@@ -9854,14 +9854,14 @@ fn sync_liveness_refresh_renews_both_session_halves_until_refreshes_stop_16880()
     let forwarding = test_forwarding_state();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
     let ha_state = BTreeMap::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let mut coordinator = super::super::Coordinator::new();
     coordinator.set_forwarding_for_test(forwarding.clone());
     coordinator.workers.register(
         0,
         super::super::WorkerRuntimeRecord::for_test(super::super::WorkerHandle {
-            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            heartbeat: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+            heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
             commands: commands.clone(),
             session_export_ack: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
@@ -9884,7 +9884,7 @@ fn sync_liveness_refresh_renews_both_session_halves_until_refreshes_stop_16880()
     // commands, then dispatch each through the same handler as the worker
     // loop with an explicit clock so ten T intervals need no sleeping.
     let import_pair = |coordinator: &super::super::Coordinator,
-                       commands: &Arc<Mutex<VecDeque<WorkerCommand>>>,
+                       commands: &Arc<crate::afxdp::WorkerCommandQueue>,
                        table: &mut SessionTable,
                        entry: &SyncedSessionEntry,
                        now_ns: u64| {
@@ -10714,7 +10714,7 @@ fn prewarm_reverse_synced_sessions_for_owner_rgs_adds_reverse_companion() {
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let worker_commands = vec![Arc::new(Mutex::new(VecDeque::new()))];
+    let worker_commands = vec![Arc::new(crate::afxdp::WorkerCommandQueue::new())];
     let forwarding = test_forwarding_state();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
     let mut ha_state = BTreeMap::new();
@@ -10791,7 +10791,7 @@ fn prewarm_reverse_synced_sessions_for_owner_rgs_restores_shared_promote_forward
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let worker_commands = vec![Arc::new(Mutex::new(VecDeque::new()))];
+    let worker_commands = vec![Arc::new(crate::afxdp::WorkerCommandQueue::new())];
     let forwarding = test_forwarding_state_split_rgs();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
     let mut ha_state = BTreeMap::new();
@@ -10883,7 +10883,7 @@ fn prewarm_reverse_synced_sessions_recomputes_when_reverse_owner_rg_activates() 
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let worker_commands = vec![Arc::new(Mutex::new(VecDeque::new()))];
+    let worker_commands = vec![Arc::new(crate::afxdp::WorkerCommandQueue::new())];
     let forwarding = test_forwarding_state_split_rgs();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
     let mut ha_state = BTreeMap::new();
@@ -11454,7 +11454,7 @@ fn reverse_materialized_shared_hit_adopts_replica_session_id_6313() {
 
 #[test]
 fn apply_worker_commands_dispatch_order_pin_with_demote_dedup() {
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let mut sessions = SessionTable::new();
 
     // Install two sessions on distinct owner RGs (5 and 7) so that
@@ -11662,7 +11662,7 @@ fn apply_worker_commands_demote_dedup_is_linear_not_quadratic() {
     const N: usize = 48_000;
     const OWNER_RG: i32 = 5;
 
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let mut sessions = SessionTable::new();
 
     // Install N unique sessions all owned by OWNER_RG. Uniqueness comes
@@ -11744,7 +11744,7 @@ fn apply_worker_commands_demote_dedup_is_linear_not_quadratic() {
 // ha_tests regression: a thread panics while holding the lock.
 // ---------------------------------------------------------------------------
 
-fn poison_command_queue(queue: &Arc<Mutex<VecDeque<WorkerCommand>>>) {
+fn poison_command_queue(queue: &Arc<crate::afxdp::WorkerCommandQueue>) {
     let to_poison = queue.clone();
     let poisoner = std::thread::spawn(move || {
         let _guard = to_poison.lock().expect("lock before poisoning");
@@ -11773,7 +11773,7 @@ fn test_synced_entry() -> SyncedSessionEntry {
 
 #[test]
 fn apply_worker_commands_recovers_poisoned_queue_and_processes_commands() {
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     commands
         .lock()
         .expect("commands lock")
@@ -11822,8 +11822,8 @@ fn replicate_session_upsert_delivers_to_poisoned_queue() {
     // `#[cfg(test)]`, so the mover set is derived rather than inventoried
     // (see `afxdp::counter_test_lock`). The hand-written inventory this
     // replaces had already missed two other real movers.
-    let queues: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = (0..2)
-        .map(|_| Arc::new(Mutex::new(VecDeque::new())))
+    let queues: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = (0..2)
+        .map(|_| Arc::new(crate::afxdp::WorkerCommandQueue::new()))
         .collect();
     poison_command_queue(&queues[1]);
 
@@ -11849,8 +11849,8 @@ fn replicate_session_delete_delivers_to_poisoned_queue() {
     // the uncounted `lock_recover`), so this test is not a mover at all and
     // needs no guard. The counted sibling above takes its guard inside
     // `replicate_session_upsert` itself.
-    let queues: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = (0..2)
-        .map(|_| Arc::new(Mutex::new(VecDeque::new())))
+    let queues: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = (0..2)
+        .map(|_| Arc::new(crate::afxdp::WorkerCommandQueue::new()))
         .collect();
     poison_command_queue(&queues[0]);
 
@@ -13231,7 +13231,7 @@ fn apply_upsert_local_pair(
     forward: &SyncedSessionEntry,
     reverse: &SyncedSessionEntry,
 ) -> WorkerCommandResults {
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     {
         let mut pending = commands.lock().expect("commands lock");
         pending.push_back(WorkerCommand::UpsertLocal(forward.clone()));
@@ -13468,7 +13468,7 @@ fn flush_session_deltas_without_binding_reaches_global_consumers() {
     );
 
     // One peer-worker command queue — the HA delete-replication sink.
-    let peer_queue: Arc<Mutex<VecDeque<WorkerCommand>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let peer_queue: Arc<crate::afxdp::WorkerCommandQueue> = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let peer_worker_commands = vec![peer_queue.clone()];
     let recent_session_deltas = Arc::new(Mutex::new(VecDeque::new()));
     let forwarding = ForwardingState::default();
@@ -13655,7 +13655,7 @@ fn over_capacity_expiry_close_overflow_reaches_all_consumers_10309() {
         "precondition: every expiring forward session is shared"
     );
 
-    let peer_queue = Arc::new(Mutex::new(VecDeque::new()));
+    let peer_queue = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let peer_worker_commands = vec![peer_queue.clone()];
     let recent_session_deltas = Arc::new(Mutex::new(VecDeque::new()));
     let forwarding = ForwardingState::default();
@@ -13927,7 +13927,7 @@ fn flush_session_deltas_rt_flow_app_id_tracks_redefinition_by_session_id_12191()
             let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
             let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
             let recent_session_deltas = Arc::new(Mutex::new(VecDeque::new()));
-            let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+            let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
             let ident = BindingIdentity {
                 slot: 0,
                 queue_id: 0,
@@ -14110,7 +14110,7 @@ fn flush_session_deltas_session_close_reresolves_policy_id_after_reorder() {
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
     let recent_session_deltas = Arc::new(Mutex::new(VecDeque::new()));
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let ident = BindingIdentity {
         slot: 0,
         queue_id: 0,
@@ -14185,7 +14185,7 @@ fn flush_session_deltas_event_stream_drop_latches_out_of_sync() {
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let recent_session_deltas = Arc::new(Mutex::new(VecDeque::new()));
     let forwarding = ForwardingState::default();
 
@@ -14319,7 +14319,7 @@ mod flush_tuple_gate_contention_13654 {
         let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
         let recent_session_deltas = Arc::new(Mutex::new(VecDeque::new()));
-        let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+        let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
         let forwarding = ForwardingState::default();
         let ident = BindingIdentity {
             slot: 0,
@@ -14600,7 +14600,7 @@ fn flush_session_deltas_bulk_resync_event_stream_loss_does_not_rearm_14646() {
         let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
         let recent_session_deltas = Arc::new(Mutex::new(VecDeque::new()));
-        let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+        let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
         let forwarding = ForwardingState::default();
         let ident = BindingIdentity {
             slot: 0,
@@ -14706,7 +14706,7 @@ fn flush_session_deltas_suppresses_command_export_event_stream_echo_9630() {
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
     let recent_session_deltas = Arc::new(Mutex::new(VecDeque::new()));
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let forwarding = ForwardingState::default();
     let ident = BindingIdentity {
         slot: 0,
@@ -14857,7 +14857,7 @@ fn flush_session_deltas_full_queue_send_is_bounded_and_latches_out_of_sync() {
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let recent_session_deltas = Arc::new(Mutex::new(VecDeque::new()));
     let forwarding = ForwardingState::default();
 
@@ -14993,7 +14993,7 @@ fn resync_export_aggregate_lossless_wait_is_bounded_below_heartbeat() {
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let recent_session_deltas = Arc::new(Mutex::new(VecDeque::new()));
     let forwarding = ForwardingState::default();
 
@@ -15474,7 +15474,7 @@ fn delete_terminal_filtered_session_releases_companion_and_allocator_5622() {
         let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-        let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+        let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
 
         // Drive the terminal hit on the requested direction. Either half may be
         // the packet that re-evaluates the (now-deny) terminal gate.
@@ -16023,7 +16023,7 @@ fn purge_translated_synced_hit_full_teardown_13674() {
         tcp_flags: TCP_FLAG_ACK,
         generation: 0, },
     );
-    let peer_queue = Arc::new(Mutex::new(VecDeque::new()));
+    let peer_queue = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let peer_worker_commands = vec![peer_queue.clone()];
     let shared = SharedSessionRefs {
         sessions: &shared_sessions,
@@ -16166,7 +16166,7 @@ fn local_hit_purge_removes_shared_and_replicates_14666() {
         dst_ip: wire_key.dst_ip,
         forward_key: wire_key.clone(),
     };
-    let peer_queue = Arc::new(Mutex::new(VecDeque::new()));
+    let peer_queue = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let peer_worker_commands = vec![peer_queue.clone()];
     let by_id = {
         let mut m = BTreeMap::new();
@@ -16306,7 +16306,7 @@ fn local_hit_purge_preserves_replacement_shared_entry_14666() {
         dst_ip: wire_key.dst_ip,
         forward_key: wire_key.clone(),
     };
-    let peer_queue = Arc::new(Mutex::new(VecDeque::new()));
+    let peer_queue = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let peer_worker_commands = vec![peer_queue.clone()];
     let by_id = {
         let mut m = BTreeMap::new();
@@ -16482,7 +16482,7 @@ fn conditional_delete_preserves_replaced_companion_14666() {
     ));
     let live_comp_id = sessions.session_id_for(&companion);
     assert_ne!(live_comp_id, stale_comp_id, "fixture: companion replaced");
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     commands
         .lock()
         .unwrap()
@@ -16548,7 +16548,7 @@ fn conditional_delete_removes_matched_companion_14666() {
     ));
     let fwd_id = sessions.session_id_for(&key);
     let comp_id = sessions.session_id_for(&companion);
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     commands
         .lock()
         .unwrap()
@@ -16601,7 +16601,7 @@ fn conditional_delete_absent_companion_is_noop_14666() {
     ));
     let companion = crate::session::reverse_session_key(&key, NatDecision::default());
     let fwd_id = sessions.session_id_for(&key);
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     commands
         .lock()
         .unwrap()
@@ -16669,7 +16669,7 @@ fn conditional_delete_zero_companion_id_preserves_live_companion_15784() {
     let live_comp_id = sessions.session_id_for(&companion);
     assert_ne!(fwd_id, 0);
     assert_ne!(live_comp_id, 0);
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     commands
         .lock()
         .unwrap()
@@ -16735,7 +16735,7 @@ fn unscoped_conditional_delete_still_removes_companion_15784() {
         PROTO_TCP,
         TCP_FLAG_ACK
     ));
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     commands
         .lock()
         .unwrap()
@@ -17593,7 +17593,7 @@ fn the_main_path_passes_a_resolved_arrival_zone_7169() {
 /// traversal order directly observable — which is what acceptance criterion 2
 /// needs, and what a `cancelled_keys` set (deduped) or a bool flag could not
 /// show.
-fn queue_exports(commands: &Arc<Mutex<VecDeque<WorkerCommand>>>, n: usize) {
+fn queue_exports(commands: &Arc<crate::afxdp::WorkerCommandQueue>, n: usize) {
     let mut pending = commands.lock().expect("commands lock");
     for sequence in 0..n as u64 {
         pending.push_back(WorkerCommand::ExportOwnerRGSessions {
@@ -17604,7 +17604,7 @@ fn queue_exports(commands: &Arc<Mutex<VecDeque<WorkerCommand>>>, n: usize) {
 }
 
 fn apply_once(
-    commands: &Arc<Mutex<VecDeque<WorkerCommand>>>,
+    commands: &Arc<crate::afxdp::WorkerCommandQueue>,
     sessions: &mut SessionTable,
     scratch: &mut VecDeque<WorkerCommand>,
 ) -> WorkerCommandResults {
@@ -17624,7 +17624,7 @@ fn apply_once(
 
 #[test]
 fn apply_worker_commands_7201_stops_at_the_budget_and_leaves_the_rest_queued() {
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let mut sessions = SessionTable::new();
     let mut scratch = VecDeque::new();
     let over = WORKER_COMMAND_DRAIN_BUDGET + 44;
@@ -17664,7 +17664,7 @@ fn apply_worker_commands_7201_preserves_dispatch_order_across_a_budget_split() {
     // back, or filled its quota by skipping, would satisfy the cell above and
     // still invert the UpsertSynced-then-DeleteSynced transitions the queue
     // carries for one key.
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let mut sessions = SessionTable::new();
     let mut scratch = VecDeque::new();
     // Three passes, and a final partial one, so the assertion covers a boundary
@@ -17721,7 +17721,7 @@ fn apply_worker_commands_7201_does_not_zero_the_shared_queue_capacity() {
     // helper: the old `core::mem::take(&mut *pending)` moved the producers'
     // buffer out and left the shared deque at capacity zero, so the producers
     // regrew it from nothing while holding the lock.
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let mut sessions = SessionTable::new();
     let mut scratch = VecDeque::new();
     // Under the budget: the queue ends EMPTY either way, so capacity is the only
@@ -17749,7 +17749,7 @@ fn apply_worker_commands_7201_does_not_zero_the_shared_queue_capacity() {
 fn apply_worker_commands_7201_empty_and_contended_passes_report_no_backlog() {
     // The backlog flag drives `did_work`, so a spurious `true` pins a worker to
     // a hot loop on a core it should have yielded.
-    let commands: Arc<Mutex<VecDeque<WorkerCommand>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let commands: Arc<crate::afxdp::WorkerCommandQueue> = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let mut sessions = SessionTable::new();
     let mut scratch = VecDeque::new();
 
@@ -17988,7 +17988,7 @@ fn worker_commands_install_and_forget_pptp_associations_7699() {
     let handle = call.handle();
 
     let mut sessions = SessionTable::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let ha_state = BTreeMap::new();
     let forwarding = test_forwarding_state();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
@@ -18075,7 +18075,7 @@ fn forgetting_a_control_channel_forgets_every_association_11053() {
             0,
         )
         .expect("second call");
-    let commands = Arc::new(Mutex::new(VecDeque::from([
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from([
         WorkerCommand::ForgetPptpControlChannel {
             control,
             closed_ns: 1,
@@ -18120,7 +18120,7 @@ fn a_cdn_forgets_both_aliases_everywhere_and_allows_reuse_11601() {
     );
     let _control = ControlChannelId::new(pac, 1723, pns, 49152);
     let queues: Vec<_> = (0..2)
-        .map(|_| Arc::new(Mutex::new(VecDeque::new())))
+        .map(|_| Arc::new(crate::afxdp::WorkerCommandQueue::new()))
         .collect();
     let inbox = PptpControlInbox::default();
     let mut local = SessionTable::new();
@@ -18129,7 +18129,7 @@ fn a_cdn_forgets_both_aliases_everywhere_and_allows_reuse_11601() {
     let forwarding = test_forwarding_state();
     let ha_state = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
-    let apply = |commands: &Arc<Mutex<VecDeque<WorkerCommand>>>, sessions: &mut SessionTable| {
+    let apply = |commands: &Arc<crate::afxdp::WorkerCommandQueue>, sessions: &mut SessionTable| {
         let _ = apply_worker_commands(
             commands,
             sessions,
@@ -18312,7 +18312,7 @@ fn a_refused_pptp_install_reaches_the_worker_on_retry_12133() {
         "203.0.113.9".parse().unwrap(),
     );
     let queues: Vec<_> = (0..2)
-        .map(|_| Arc::new(Mutex::new(VecDeque::new())))
+        .map(|_| Arc::new(crate::afxdp::WorkerCommandQueue::new()))
         .collect();
     let inbox = PptpControlInbox::default();
     let mut local = SessionTable::new();
@@ -18321,7 +18321,7 @@ fn a_refused_pptp_install_reaches_the_worker_on_retry_12133() {
     let forwarding = test_forwarding_state();
     let ha_state = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
-    let apply = |commands: &Arc<Mutex<VecDeque<WorkerCommand>>>, sessions: &mut SessionTable| {
+    let apply = |commands: &Arc<crate::afxdp::WorkerCommandQueue>, sessions: &mut SessionTable| {
         let _ = apply_worker_commands(
             commands,
             sessions,
@@ -18432,7 +18432,7 @@ fn run_own_pptp_retry_behind_queued_cdn_12133(own_retry: bool) -> (Option<u32>, 
     let new_call = PptpCall::new(pac, 0x1111, pns, 0x3333);
     let new_handle = new_call.handle();
     let queues: Vec<_> = (0..2)
-        .map(|_| Arc::new(Mutex::new(VecDeque::new())))
+        .map(|_| Arc::new(crate::afxdp::WorkerCommandQueue::new()))
         .collect();
     let q_id = Arc::as_ptr(&queues[0]) as usize;
     let mut q_sessions = SessionTable::new();
@@ -18673,7 +18673,7 @@ fn a_control_segment_becomes_a_resolvable_association_7699() {
 
     // 2. published to every worker
     let queues: Vec<_> = (0..2)
-        .map(|_| Arc::new(Mutex::new(VecDeque::new())))
+        .map(|_| Arc::new(crate::afxdp::WorkerCommandQueue::new()))
         .collect();
     assert_eq!(
         crate::afxdp::worker_queue::broadcast_pptp_install(
@@ -18853,10 +18853,10 @@ fn drop8114_queues(
     worker_id: u32,
     fill: bool,
 ) -> (
-    Vec<Arc<Mutex<VecDeque<WorkerCommand>>>>,
-    BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>>,
+    Vec<Arc<crate::afxdp::WorkerCommandQueue>>,
+    BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>>,
 ) {
-    let queue: Arc<Mutex<VecDeque<WorkerCommand>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let queue: Arc<crate::afxdp::WorkerCommandQueue> = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     if fill {
         let mut pending = queue.lock().expect("fresh mutex");
         for i in 0..crate::afxdp::worker_queue::MAX_PENDING_WORKER_COMMANDS {
@@ -19003,7 +19003,7 @@ fn an_unattributable_refused_delete_is_counted_but_not_repaired_8114() {
     let forwarding = drop8114_forwarding();
     let nat = drop8114_reserve(&forwarding, 3);
     let (peers, _by_id) = drop8114_queues(3, true);
-    let empty: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> = BTreeMap::new();
+    let empty: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> = BTreeMap::new();
 
     let outcome = replicate_session_delete_repairing(
         &peers,
@@ -19147,7 +19147,7 @@ fn flush_one_and_report_armed_8593(bulk_resync: bool) -> (bool, (u64, u64, u64))
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
     let recent_session_deltas = Arc::new(Mutex::new(VecDeque::new()));
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let forwarding = ForwardingState::default();
     let mut worker_lossless_wedged = false;
     let dropped_before = live.session_delta_dropped.load(Ordering::Relaxed);
@@ -19841,7 +19841,7 @@ fn delete_drop_sweep_releases_nat_before_a_still_queued_delete_synced_10288() {
     // The real worker queue accepts the DeleteSynced before the sweep runs.
     // It is intentionally left undrained until after the table entry is
     // evicted, which is the ordering that strands the old implementation.
-    let queued_commands = Arc::new(Mutex::new(VecDeque::new()));
+    let queued_commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     {
         let mut pending = queued_commands.lock().expect("worker queue");
         assert!(
@@ -20065,7 +20065,7 @@ fn delete_drop_sweep_releases_nat64_before_a_still_queued_delete_synced_14961() 
     );
 
     // The DeleteSynced is QUEUED (accepted, undrained) before the sweep.
-    let queued_commands = Arc::new(Mutex::new(VecDeque::new()));
+    let queued_commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     {
         let mut pending = queued_commands.lock().expect("worker queue");
         assert!(crate::afxdp::worker_queue::push_bounded(
@@ -20162,7 +20162,7 @@ fn delete_drop_sweep_then_late_delete_preserves_replacement_nat64_port_14961() {
         1_000_000,
         WORKER,
     ));
-    let queued_commands = Arc::new(Mutex::new(VecDeque::new()));
+    let queued_commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     {
         let mut pending = queued_commands.lock().expect("worker queue");
         assert!(crate::afxdp::worker_queue::push_bounded(
@@ -20678,7 +20678,7 @@ fn flush_session_deltas_update_syncs_without_an_rt_flow_create_9412() {
         let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
         let recent_session_deltas = Arc::new(Mutex::new(VecDeque::new()));
-        let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+        let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
         let ident = BindingIdentity {
             slot: 0,
             queue_id: 0,
@@ -21477,7 +21477,7 @@ fn synthesized_reverse_companion_converges_session_id_across_workers_14667() {
         let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-        let sibling_queue = Arc::new(Mutex::new(VecDeque::new()));
+        let sibling_queue = Arc::new(crate::afxdp::WorkerCommandQueue::new());
         let peer_queues = vec![Arc::clone(&sibling_queue)];
 
         let forward_key = test_key();
@@ -21744,7 +21744,7 @@ fn policy_delete_batch_arm_stashes_intents_without_bpf_10512() {
         refused: vec![false],
     }));
     let intents = Arc::new(Mutex::new(Vec::new()));
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     commands.lock().expect("commands lock").push_back(
         crate::afxdp::WorkerCommand::DeletePolicyBatch {
             items: vec![crate::afxdp::PolicyDeleteItem {
@@ -21867,7 +21867,7 @@ fn scoped_worker_delete_mismatched_keeps_both_halves_10512() {
         live_forward_id, stale_forward_id,
         "reinstall must re-identify"
     );
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     commands.lock().expect("commands lock").push_back(
         crate::afxdp::WorkerCommand::DeleteSyncedConditional {
             key: key.clone(),
@@ -21942,7 +21942,7 @@ fn scoped_worker_delete_matched_removes_both_halves_10512() {
     );
     // #15784/#18718: the scoped delete captures the identity published for
     // this local reverse companion and must remove that exact incarnation.
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     commands.lock().expect("commands lock").push_back(
         crate::afxdp::WorkerCommand::DeleteSyncedConditional {
             key: key.clone(),
@@ -22028,7 +22028,7 @@ fn run_list_scan10512(
     let overflow = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let errors = Arc::new(Mutex::new(Vec::new()));
     let pending = Arc::new(std::sync::atomic::AtomicUsize::new(1));
-    let commands = Arc::new(Mutex::new(VecDeque::from([
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from([
         crate::afxdp::WorkerCommand::ListSessionsByPolicy {
             request: req,
             collected: Arc::clone(&collected),
@@ -22804,7 +22804,7 @@ fn prewarm_skips_stale_zone_entries_10612() {
         );
     }
 
-    let worker_commands = vec![Arc::new(Mutex::new(VecDeque::new()))];
+    let worker_commands = vec![Arc::new(crate::afxdp::WorkerCommandQueue::new())];
     let mut ha_state = BTreeMap::new();
     ha_state.insert(1, active_ha_runtime(1));
     let drops_before = crate::afxdp::session_glue::STALE_REPLAY_FENCE_DROPS
@@ -22900,7 +22900,7 @@ fn promote_skips_republish_for_stale_zone_rows_10612() {
         conntrack: ConntrackFds { v4: -1, v6: -1 },
         tick: Tick::from_ns(1_000_000),
 };
-    let _peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let _peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let drops_before = crate::afxdp::session_glue::STALE_REPLAY_FENCE_DROPS
         .load(std::sync::atomic::Ordering::Relaxed);
     let promoted = crate::afxdp::session_glue::maybe_promote_synced_session(
@@ -23415,7 +23415,7 @@ fn session_hit_reresolves_after_manager_replace_removes_snapshot_neighbor_12255(
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let mut ha_state = BTreeMap::new();
     ha_state.insert(1, active_ha_runtime(1));
     let resolved = resolve_flow_session_decision(
@@ -24006,7 +24006,7 @@ fn run_both_refused_pptp_retry_resolves_replacement_12133(
     let control = ControlChannelId::new(pac, 1723, pns, 49152);
     let old_call = PptpCall::new(pac, 0x1111, pns, 0x2222);
     let queues: Vec<_> = (0..2)
-        .map(|_| Arc::new(Mutex::new(VecDeque::new())))
+        .map(|_| Arc::new(crate::afxdp::WorkerCommandQueue::new()))
         .collect();
     let q_id = Arc::as_ptr(&queues[0]) as usize;
     let mut q_sessions = SessionTable::new();
@@ -24081,7 +24081,7 @@ fn run_both_refused_pptp_retry_resolves_replacement_12133(
     let ha_state = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
     let mut scratch = VecDeque::new();
-    let mut apply_queue = |queue: &Arc<Mutex<VecDeque<WorkerCommand>>>,
+    let mut apply_queue = |queue: &Arc<crate::afxdp::WorkerCommandQueue>,
                            sessions: &mut SessionTable| {
         apply_worker_commands(
             queue,
@@ -24243,7 +24243,7 @@ fn run_same_pass_cdn_does_not_resurrect_queued_install_12133(
     );
     let new_handle = PptpCall::new(pac, 0x1111, pns, 0x3333).handle();
     let queues: Vec<_> = (0..2)
-        .map(|_| Arc::new(Mutex::new(VecDeque::new())))
+        .map(|_| Arc::new(crate::afxdp::WorkerCommandQueue::new()))
         .collect();
     let q_id = Arc::as_ptr(&queues[0]) as usize;
     let mut q_sessions = SessionTable::new();
@@ -24296,7 +24296,7 @@ fn run_same_pass_cdn_does_not_resurrect_queued_install_12133(
     let ha_state = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
     let mut scratch = VecDeque::new();
-    let mut apply_queue = |queue: &Arc<Mutex<VecDeque<WorkerCommand>>>,
+    let mut apply_queue = |queue: &Arc<crate::afxdp::WorkerCommandQueue>,
                            sessions: &mut SessionTable| {
         apply_worker_commands(
             queue,
@@ -24416,7 +24416,7 @@ fn run_list_scan_with_forwarding12072(
     let overflow = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let errors = Arc::new(Mutex::new(Vec::new()));
     let pending = Arc::new(std::sync::atomic::AtomicUsize::new(1));
-    let commands = Arc::new(Mutex::new(VecDeque::from([
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from([
         crate::afxdp::WorkerCommand::ListSessionsByPolicy {
             request: req,
             collected: Arc::clone(&collected),
@@ -24662,7 +24662,7 @@ fn worker_list_excludes_promoted_unbound_row_from_positional_matching_12072() {
         &shared_forward_wire_sessions,
         &shared_owner_rg_indexes,
     );
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let shared = super::SharedSessionRefs {
         sessions: &shared_sessions,
         nat_sessions: &shared_nat_sessions,
@@ -24738,8 +24738,8 @@ fn session_upsert_fan_out_sheds_dead_sibling_12192() {
         .expect("shed test lock");
     let enqueued_before = SESSION_REPLICATION_ENQUEUED.load(Ordering::Relaxed);
 
-    let live_commands: Arc<Mutex<VecDeque<WorkerCommand>>> = Arc::new(Mutex::new(VecDeque::new()));
-    let dead_commands: Arc<Mutex<VecDeque<WorkerCommand>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let live_commands: Arc<crate::afxdp::WorkerCommandQueue> = Arc::new(crate::afxdp::WorkerCommandQueue::new());
+    let dead_commands: Arc<crate::afxdp::WorkerCommandQueue> = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     dead_commands
         .lock()
         .expect("dead queue writable")
@@ -25186,7 +25186,7 @@ fn wrapper_drives_fabric_ingress_without_fabric_link_17063() {
         &shared_forward_wire_sessions,
         &shared_owner_rg_indexes,
     );
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let mut ha_state = BTreeMap::new();
     ha_state.insert(1, active_ha_runtime(1));
     let flow = SessionFlow {
@@ -25636,7 +25636,7 @@ fn resync_and_promote_do_not_reemit_session_create_15126() {
         let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
         let recent_session_deltas = Arc::new(Mutex::new(VecDeque::new()));
-        let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+        let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
         let forwarding = ForwardingState::default();
         let ident = BindingIdentity {
             slot: 0,
@@ -25823,7 +25823,7 @@ fn run_first_learn_collision_backlog_15251() -> (Option<u32>, Option<u32>, usize
     let replacement = PptpCall::new(pac, 0x1111, pns, 0x3333);
     let replacement_handle = replacement.handle();
     let queues: Vec<_> = (0..2)
-        .map(|_| Arc::new(Mutex::new(VecDeque::new())))
+        .map(|_| Arc::new(crate::afxdp::WorkerCommandQueue::new()))
         .collect();
     let q_id = Arc::as_ptr(&queues[0]) as usize;
     let x_id = Arc::as_ptr(&queues[1]) as usize;
@@ -25952,7 +25952,7 @@ fn run_first_learn_collision_backlog_15251() -> (Option<u32>, Option<u32>, usize
     let ha_state = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
     let mut scratch = VecDeque::new();
-    let mut apply_queue = |queue: &Arc<Mutex<VecDeque<WorkerCommand>>>,
+    let mut apply_queue = |queue: &Arc<crate::afxdp::WorkerCommandQueue>,
                            sessions: &mut SessionTable| {
         apply_worker_commands(
             queue,
@@ -26049,7 +26049,7 @@ fn policy_batch_pptp_forget_fences_incarnation_15966r() {
         let pending = Arc::new(std::sync::atomic::AtomicUsize::new(1));
         let report = Arc::new(Mutex::new(crate::afxdp::PolicyDeleteBatchReport { cancelled: false, partial: vec![false], refused: vec![false] }));
         let intents = Arc::new(Mutex::new(Vec::new()));
-        let commands = Arc::new(Mutex::new(VecDeque::new()));
+        let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
         commands.lock().unwrap().push_back(crate::afxdp::WorkerCommand::DeletePolicyBatch { items: vec![crate::afxdp::PolicyDeleteItem { key: ctl_key.clone(), session_id: captured_id, forward_only: true, companion_session_id: 0, captured_companion: None }], applied: Arc::clone(&applied), pending, report, intents });
         let forwarding = test_forwarding_state();
         let ha_state = BTreeMap::new();
@@ -26120,13 +26120,13 @@ fn install_pptp_call_blocked_when_disabled_15966r() {
     forwarding.alg_disable_flags = 0x10;
     assert!(!forwarding.pptp_enabled());
     let mut sessions = SessionTable::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     commands.lock().unwrap().push_back(WorkerCommand::InstallPptpCall { call, control: crate::session::pptp::ControlChannelId::new(a, 49152, b, 1723), learned_ns: 0, reply_sender: None });
     apply_worker_commands(&commands, &mut sessions, SteeringMap::unshared_for_test(-1), -1, -1, &forwarding, &BTreeMap::new(), &Arc::new(ShardedNeighborMap::new()), 0, &mut VecDeque::new());
     assert_eq!(sessions.pptp().resolve(b, 0x2222), None, "queued InstallPptpCall must not install while disabled");
     // control: enabled installs
     forwarding.alg_disable_flags = 0;
-    let commands2 = Arc::new(Mutex::new(VecDeque::new()));
+    let commands2 = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     commands2.lock().unwrap().push_back(WorkerCommand::InstallPptpCall { call, control: crate::session::pptp::ControlChannelId::new(a, 49152, b, 1723), learned_ns: 0, reply_sender: None });
     apply_worker_commands(&commands2, &mut sessions, SteeringMap::unshared_for_test(-1), -1, -1, &forwarding, &BTreeMap::new(), &Arc::new(ShardedNeighborMap::new()), 0, &mut VecDeque::new());
     assert!(sessions.pptp().resolve(b, 0x2222).is_some());
@@ -26138,7 +26138,7 @@ fn stop_control_refusal_recorded_and_retried_15966r() {
     use crate::session::pptp_control::{PendingControlSegment, PptpControlInbox, fixtures_7699::outgoing_call_reply};
     let (pac, pns): (IpAddr, IpAddr) = ("198.51.100.7".parse().unwrap(), "203.0.113.9".parse().unwrap());
     let control = ControlChannelId::new(pac, 1723, pns, 49152);
-    let queues: Vec<_> = (0..1).map(|_| Arc::new(Mutex::new(VecDeque::new()))).collect();
+    let queues: Vec<_> = (0..1).map(|_| Arc::new(crate::afxdp::WorkerCommandQueue::new())).collect();
     let inbox = PptpControlInbox::default();
     let mut local = SessionTable::new();
     let mut remote = SessionTable::new();
@@ -26308,7 +26308,7 @@ fn rst_teardown_releases_nat_and_emits_close_15947() {
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let worker_commands_by_id = crate::afxdp::empty_worker_commands_by_id();
     let mut left: Vec<BindingWorker> = Vec::new();
     let mut current = BindingWorker::new_for_mirror_test(0, 0, 11, 0);
@@ -26447,7 +26447,7 @@ fn rst_teardown_reverse_only_survivor_15947() {
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let worker_commands_by_id = crate::afxdp::empty_worker_commands_by_id();
     let mut left: Vec<BindingWorker> = Vec::new();
     let mut current = BindingWorker::new_for_mirror_test(0, 0, 11, 0);
@@ -26878,7 +26878,7 @@ fn flush_open_fallback_depth_16627(
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
     let recent_session_deltas = Arc::new(Mutex::new(VecDeque::new()));
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let forwarding = ForwardingState::default();
     let mut worker_lossless_wedged = false;
     let __r3_channel = crate::afxdp::types::RuntimeViewChannel::default();
@@ -26940,7 +26940,7 @@ fn flush_open_with_provenance_16627(
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
     let recent_session_deltas = Arc::new(Mutex::new(VecDeque::new()));
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let forwarding = ForwardingState::default();
     let mut worker_lossless_wedged = false;
     let channel = crate::afxdp::types::RuntimeViewChannel::default();
@@ -27136,7 +27136,7 @@ fn command_export_echo_does_not_replay_after_streamed_close_17751() {
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
     let recent_session_deltas = Arc::new(Mutex::new(VecDeque::new()));
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let channel = crate::afxdp::types::RuntimeViewChannel::default();
     let reader = channel.reader();
     let open_echo = sessions.drain_deltas(1);
@@ -27249,7 +27249,7 @@ fn local_finder_reverse_install_preserves_snat_provenance_17080() {
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let peer_queues: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_queues: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
 
     let forward_key = test_key();
     let nat = NatDecision {
@@ -27342,7 +27342,7 @@ fn delete_synced_also_names_the_forward_wire_slot_18656() {
     };
     let wire = crate::session::forward_wire_key(&key, nat);
     assert_ne!(wire, key, "fixture: SNAT moves the forward wire tuple");
-    let queued_commands = Arc::new(Mutex::new(VecDeque::new()));
+    let queued_commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     {
         let mut pending = queued_commands.lock().expect("worker queue");
         assert!(crate::afxdp::worker_queue::push_bounded(

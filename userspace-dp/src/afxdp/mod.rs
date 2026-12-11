@@ -295,6 +295,12 @@ use self::tunnel::*;
 use self::tx::dispatch::*;
 use self::tx::*;
 use self::types::*;
+pub(crate) use self::types::{
+    CachePaddedAtomicBool, CachePaddedAtomicU64, CachePaddedPacketsBytes, MAX_COUNTER_SHARDS,
+    WorkerCounterSlotGuard, add_shard_counter_relaxed, alloc_sharded_array,
+    current_worker_counter_slot,
+};
+pub(in crate::afxdp) use self::worker_queue::WorkerCommandQueue;
 pub(crate) use self::types::forwarding::{ForwardingDisposition, ForwardingResolution, NeighborEntry};
 // #2844: expose the SSOT in-place Ethernet-header writer to the
 // top-level `crate::nat64` module. NAT64 lives outside `crate::afxdp`
@@ -1119,10 +1125,9 @@ pub(crate) use self::worker::{
 // (#678 poll_binding split). #1187 adds 8 disposition-path counters.
 /// Single-writer relaxed atomic add: compiles to a plain load + add + store on
 /// x86_64 with zero `LOCK XADD` bus-lock / atomic-RMW overhead. Valid ONLY for
-/// `BindingLiveState` fields written exclusively by the owning worker thread's
-/// `BatchCounters::flush`.
+/// counters written exclusively by a single owning worker thread.
 #[inline(always)]
-fn add_single_writer_relaxed(atom: &AtomicU64, delta: u64) {
+pub(crate) fn add_single_writer_relaxed(atom: &AtomicU64, delta: u64) {
     let cur = atom.load(Ordering::Relaxed);
     atom.store(cur.wrapping_add(delta), Ordering::Relaxed);
 }
@@ -1418,11 +1423,16 @@ impl BatchCounters {
         self.cold().nat64_ineligible_protocol += 1;
     }
 
-    #[inline]
+    #[inline(always)]
     fn flush(&mut self, live: &BindingLiveState) {
         if !self.touched {
             return;
         }
+        self.flush_touched(live);
+    }
+
+    #[inline(never)]
+    fn flush_touched(&mut self, live: &BindingLiveState) {
         // Single-writer hot counters: plain relaxed load + add + store
         // (zero LOCK XADD overhead). The 4 counters also touched by RPC inject
         // write into dedicated `inject_*` atomics summed in `snapshot()`.

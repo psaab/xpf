@@ -469,7 +469,7 @@ pub(super) fn apply_commands(
     ha: &BTreeMap<i32, HAGroupRuntime>,
     commands: Vec<WorkerCommand>,
 ) {
-    let queue = Arc::new(Mutex::new(VecDeque::from(commands)));
+    let queue = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from(commands)));
     crate::afxdp::session_glue::apply_worker_commands(
         &queue,
         sessions,
@@ -1761,13 +1761,13 @@ fn bare_coordinator(forwarding: &ForwardingState) -> crate::afxdp::Coordinator {
 /// Register one worker and return its command queue.
 fn register_worker(
     coordinator: &mut crate::afxdp::Coordinator,
-) -> Arc<Mutex<VecDeque<WorkerCommand>>> {
-    let worker_commands = Arc::new(Mutex::new(VecDeque::new()));
+) -> Arc<crate::afxdp::WorkerCommandQueue> {
+    let worker_commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         3,
         crate::afxdp::WorkerRuntimeRecord::for_test(crate::afxdp::WorkerHandle {
-            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            heartbeat: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+            heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
             commands: worker_commands.clone(),
             session_export_ack: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),

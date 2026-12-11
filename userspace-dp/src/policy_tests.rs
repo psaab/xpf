@@ -10101,6 +10101,9 @@ fn app_term_icmp_constrained_before_all_icmp_wins() {
 fn coalescer_buffers_until_flush_and_switch_14656() {
     let a = Arc::new(PolicyRuleCounter::default());
     let b = Arc::new(PolicyRuleCounter::default());
+    let c = Arc::new(PolicyRuleCounter::default());
+    let d = Arc::new(PolicyRuleCounter::default());
+    let e = Arc::new(PolicyRuleCounter::default());
     let mut coalescer = PolicyHitCoalescer::default();
     for _ in 0..10 {
         coalescer.record(&a, 100);
@@ -10108,22 +10111,29 @@ fn coalescer_buffers_until_flush_and_switch_14656() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(a.snapshot("a").packets, 0, "hits must stay buffered pre-flush");
-    crate::filter::flush_recorded_filter_counters();
-    crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(a.snapshot("a").bytes, 0);
+    // Up to 4 distinct counters stay buffered without evicting each other.
     coalescer.record(&b, 50);
+    coalescer.record(&c, 60);
+    coalescer.record(&d, 70);
+    assert_eq!(
+        a.snapshot("a").packets,
+        0,
+        "4-slot coalescer must not evict slot 0 when <=4 rules are active"
+    );
+    // Recording a 5th distinct counter evicts and flushes slot 0 (`a`).
+    coalescer.record(&e, 80);
     assert_eq!(
         (a.snapshot("a").packets, a.snapshot("a").bytes),
         (10, 1000),
-        "recording a different counter must flush the pending batch"
+        "5th distinct counter must evict and flush the oldest pending batch"
     );
-    crate::filter::flush_recorded_filter_counters();
-    crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(b.snapshot("b").packets, 0, "b's hit is now the buffered one");
+    assert_eq!(b.snapshot("b").packets, 0, "b's hit stays buffered");
     coalescer.flush();
-    crate::filter::flush_recorded_filter_counters();
-    crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!((b.snapshot("b").packets, b.snapshot("b").bytes), (1, 50));
+    assert_eq!((c.snapshot("c").packets, c.snapshot("c").bytes), (1, 60));
+    assert_eq!((d.snapshot("d").packets, d.snapshot("d").bytes), (1, 70));
+    assert_eq!((e.snapshot("e").packets, e.snapshot("e").bytes), (1, 80));
 }
 
 #[test]
@@ -10186,6 +10196,51 @@ fn thread_local_wrapper_buffers_until_flush_14656() {
         (counter.snapshot("x").packets, counter.snapshot("x").bytes),
         (3, 600)
     );
+}
+
+#[test]
+fn sharded_policy_counter_multi_worker_and_interleaved_4slot_coalescer() {
+    let r1 = Arc::new(PolicyRuleCounter::with_rule_id("lan->wan/r1"));
+    let r2 = Arc::new(PolicyRuleCounter::with_rule_id("wan->lan/r2"));
+    assert_eq!(std::mem::align_of::<PolicyRuleCounter>(), 64);
+
+    // Interleaving two rules must NOT evict or flush until explicit flush.
+    let mut coalescer = PolicyHitCoalescer::default();
+    for _ in 0..20 {
+        coalescer.record(&r1, 100);
+        coalescer.record(&r2, 200);
+    }
+    assert_eq!(r1.snapshot("r1").packets, 0);
+    assert_eq!(r2.snapshot("r2").packets, 0);
+    coalescer.flush();
+    assert_eq!((r1.snapshot("r1").packets, r1.snapshot("r1").bytes), (20, 2000));
+    assert_eq!((r2.snapshot("r2").packets, r2.snapshot("r2").bytes), (20, 4000));
+
+    // Multi-worker dedicated single-writer shard aggregation + reset.
+    let shared = Arc::new(PolicyRuleCounter::with_rule_id("lan->wan/shared"));
+    let mut handles = Vec::new();
+    for wid in 0..4u32 {
+        let c = Arc::clone(&shared);
+        handles.push(std::thread::spawn(move || {
+            let _guard = crate::afxdp::WorkerCounterSlotGuard::enter(wid);
+            let mut local = PolicyHitCoalescer::default();
+            for _ in 0..15 {
+                local.record(&c, 64);
+            }
+            local.flush();
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!((shared.snapshot("s").packets, shared.snapshot("s").bytes), (60, 3840));
+    shared.reset();
+    assert_eq!((shared.snapshot("s").packets, shared.snapshot("s").bytes), (0, 0));
+    {
+        let _guard = crate::afxdp::WorkerCounterSlotGuard::enter(3);
+        shared.add_batch(2, 128);
+    }
+    assert_eq!((shared.snapshot("s").packets, shared.snapshot("s").bytes), (2, 128));
 }
 
 #[test]
@@ -10317,9 +10372,9 @@ fn clear_preserves_concurrent_post_clear_hit_3782() {
 
     // === reset() stage 1: bump the clear epoch, then OBSERVE the pre-clear
     // totals — exactly what reset() does before its subtraction. ===
-    counter.generation.fetch_add(1, Ordering::Relaxed);
-    let observed_packets = counter.packets.load(Ordering::Relaxed);
-    let observed_bytes = counter.bytes.load(Ordering::Relaxed);
+    counter.generation.fetch_add(1, Ordering::Release);
+    let observed_packets = counter.load_packets();
+    let observed_bytes = counter.load_bytes();
     assert_eq!(observed_packets, 100, "observed pre-clear packet total");
     assert_eq!(observed_bytes, 100 * 64, "observed pre-clear byte total");
     assert!(counter.generation() > g0, "clear must advance the epoch");

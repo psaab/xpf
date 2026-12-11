@@ -1,8 +1,7 @@
 // Single-writer (owner worker thread): per-frame counters use
 // `Ordering::Relaxed` and the sidecar `&mut [u64]` is non-atomic.
 
-use std::sync::atomic::Ordering;
-
+use crate::afxdp::add_single_writer_relaxed;
 use crate::afxdp::binding_state::{
     bucket_index_for_ns, tx_batch_bucket, OwnerProfileOwnerWrites, TX_SIDECAR_UNSTAMPED,
     TX_SUBMIT_LAT_BUCKETS,
@@ -113,11 +112,9 @@ where
 #[inline]
 pub(in crate::afxdp) fn record_kick_latency(owner: &OwnerProfileOwnerWrites, delta_ns: u64) {
     let bucket = bucket_index_for_ns(delta_ns);
-    owner.tx_kick_latency_hist[bucket].fetch_add(1, Ordering::Relaxed);
-    owner.tx_kick_latency_count.fetch_add(1, Ordering::Relaxed);
-    owner
-        .tx_kick_latency_sum_ns
-        .fetch_add(delta_ns, Ordering::Relaxed);
+    add_single_writer_relaxed(&owner.tx_kick_latency_hist[bucket], 1);
+    add_single_writer_relaxed(&owner.tx_kick_latency_count, 1);
+    add_single_writer_relaxed(&owner.tx_kick_latency_sum_ns, delta_ns);
 }
 
 /// #16242: record one TX-ring commit of `inserted` descriptors into
@@ -142,11 +139,9 @@ pub(in crate::afxdp) fn record_tx_commit_fields(
         return;
     }
     let owner = &live.owner_profile_owner;
-    owner.tx_batch_hist[tx_batch_bucket(inserted)].fetch_add(1, Ordering::Relaxed);
-    owner.tx_batch_commits.fetch_add(1, Ordering::Relaxed);
-    owner
-        .tx_batch_descriptors
-        .fetch_add(u64::from(inserted), Ordering::Relaxed);
+    add_single_writer_relaxed(&owner.tx_batch_hist[tx_batch_bucket(inserted)], 1);
+    add_single_writer_relaxed(&owner.tx_batch_commits, 1);
+    add_single_writer_relaxed(&owner.tx_batch_descriptors, u64::from(inserted));
     tx_pipeline.tx_pending_kick_descriptors = tx_pipeline
         .tx_pending_kick_descriptors
         .saturating_add(inserted);
@@ -174,11 +169,9 @@ pub(in crate::afxdp) fn record_tx_kick_batch_fields(
         return;
     }
     let owner = &live.owner_profile_owner;
-    owner.tx_kick_batch_hist[tx_batch_bucket(pending)].fetch_add(1, Ordering::Relaxed);
-    owner.tx_kick_batch_kicks.fetch_add(1, Ordering::Relaxed);
-    owner
-        .tx_kick_batch_descriptors
-        .fetch_add(u64::from(pending), Ordering::Relaxed);
+    add_single_writer_relaxed(&owner.tx_kick_batch_hist[tx_batch_bucket(pending)], 1);
+    add_single_writer_relaxed(&owner.tx_kick_batch_kicks, 1);
+    add_single_writer_relaxed(&owner.tx_kick_batch_descriptors, u64::from(pending));
 }
 
 /// #812 test hook / decomposition aid: the pure per-offset fold from
@@ -241,15 +234,11 @@ pub(in crate::afxdp) fn flush_tx_submit_latency_hist(
 ) {
     for (b, add) in hist_fire_per_bucket.iter().enumerate() {
         if *add != 0 {
-            owner.tx_submit_latency_hist[b].fetch_add(*add, Ordering::Relaxed);
+            add_single_writer_relaxed(&owner.tx_submit_latency_hist[b], *add);
         }
     }
     if hist_fire_count != 0 {
-        owner
-            .tx_submit_latency_count
-            .fetch_add(hist_fire_count, Ordering::Relaxed);
-        owner
-            .tx_submit_latency_sum_ns
-            .fetch_add(hist_fire_sum_ns, Ordering::Relaxed);
+        add_single_writer_relaxed(&owner.tx_submit_latency_count, hist_fire_count);
+        add_single_writer_relaxed(&owner.tx_submit_latency_sum_ns, hist_fire_sum_ns);
     }
 }

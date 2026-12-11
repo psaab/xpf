@@ -57,8 +57,8 @@ fn counters(state: &FilterState, key: &str) -> Vec<(u64, u64)> {
         .iter()
         .map(|t| {
             (
-                t.counter.packets.load(Ordering::Relaxed),
-                t.counter.bytes.load(Ordering::Relaxed),
+                t.counter.packets(),
+                t.counter.bytes(),
             )
         })
         .collect()

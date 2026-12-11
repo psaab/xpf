@@ -14,9 +14,9 @@ use std::sync::atomic::Ordering as AtomicOrdering;
 fn register_worker_9654(coord: &mut Coordinator, worker_id: u32) -> Arc<WorkerRuntimeAtomics> {
     let atomics = Arc::new(WorkerRuntimeAtomics::new());
     let handle = WorkerHandle {
-        stop: Arc::new(AtomicBool::new(false)),
-        heartbeat: Arc::new(AtomicU64::new(0)),
-        commands: Arc::new(Mutex::new(VecDeque::new())),
+        stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+        heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
+        commands: Arc::new(crate::afxdp::WorkerCommandQueue::new()),
         session_export_ack: Arc::new(AtomicU64::new(0)),
         cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
         runtime_atomics: Arc::clone(&atomics),

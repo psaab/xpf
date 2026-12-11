@@ -356,7 +356,7 @@ impl Fixture {
 
     /// Apply worker commands through the production dispatcher.
     pub(super) fn apply(&mut self, commands: Vec<WorkerCommand>) -> Vec<SessionKey> {
-        let queue = Arc::new(Mutex::new(VecDeque::from(commands)));
+        let queue = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from(commands)));
         crate::afxdp::session_glue::apply_worker_commands(
             &queue,
             &mut self.sessions,

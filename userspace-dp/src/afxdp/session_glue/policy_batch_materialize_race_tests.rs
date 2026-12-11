@@ -134,12 +134,12 @@ fn a_materialize_after_a_policy_batch_worker_delete_does_not_outlive_the_batch()
             &entry,
         );
     }
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(WorkerHandle {
-            stop: Arc::new(AtomicBool::new(false)),
-            heartbeat: Arc::new(AtomicU64::new(0)),
+            stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+            heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
             commands: Arc::clone(&commands),
             session_export_ack: Arc::new(AtomicU64::new(0)),
             cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),

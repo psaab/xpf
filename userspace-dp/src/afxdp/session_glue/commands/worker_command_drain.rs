@@ -3,7 +3,7 @@ use super::super::*;
 /// Take the worker's bounded command prefix while preserving repair position
 /// fences and queue-lock observations used by the post-dispatch debt step.
 pub(in crate::afxdp::session_glue) fn take_worker_command_slice(
-    commands: &Arc<Mutex<VecDeque<WorkerCommand>>>,
+    commands: &Arc<crate::afxdp::WorkerCommandQueue>,
     worker_id: u32,
     scratch: &mut VecDeque<WorkerCommand>,
 ) -> (

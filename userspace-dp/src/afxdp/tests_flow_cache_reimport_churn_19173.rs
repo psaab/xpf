@@ -269,7 +269,7 @@ fn local_send(
 }
 
 fn local_apply(sessions: &mut SessionTable, forwarding: &ForwardingState, commands: Vec<WorkerCommand>) {
-    let queue = Arc::new(Mutex::new(VecDeque::from(commands)));
+    let queue = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from(commands)));
     crate::afxdp::session_glue::apply_worker_commands(
         &queue,
         sessions,

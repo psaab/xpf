@@ -1989,8 +1989,8 @@ fn replay_synced_sessions_requeues_preserved_entries_for_new_workers() {
             persistent_lease_hold: None,
     source_nat_static: None, };
     let worker_command_queues = WorkerCommandQueues::new(BTreeMap::from([
-        (0u32, Arc::new(Mutex::new(VecDeque::new()))),
-        (1u32, Arc::new(Mutex::new(VecDeque::new()))),
+        (0u32, Arc::new(crate::afxdp::WorkerCommandQueue::new())),
+        (1u32, Arc::new(crate::afxdp::WorkerCommandQueue::new())),
     ]));
 
     let replayed = coordinator.replay_synced_sessions(
@@ -2094,7 +2094,7 @@ fn replay_synced_sessions_publishes_kernel_local_for_local_delivery_13675() {
     source_nat_static: None, };
     let queues = WorkerCommandQueues::new(BTreeMap::from([(
         0u32,
-        Arc::new(Mutex::new(VecDeque::new())),
+        Arc::new(crate::afxdp::WorkerCommandQueue::new()),
     )]));
     clear_session_map_writes();
     let replayed = coordinator.replay_synced_sessions(

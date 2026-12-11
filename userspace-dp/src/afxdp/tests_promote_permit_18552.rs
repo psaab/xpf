@@ -179,11 +179,11 @@ fn peer_row(v6: bool, snat_port: u16, generation: u64, session_id: u64) -> Synce
 struct Fixture {
     v6: bool,
     coordinator: Coordinator,
-    commands: Arc<Mutex<VecDeque<WorkerCommand>>>,
+    commands: Arc<crate::afxdp::WorkerCommandQueue>,
     /// A sibling worker's command queue, handed to the promotion as its
     /// fan-out target (review F4b): `replicate_session_upsert` pushes the
     /// promoted row here, so a cell can observe whether and when it did.
-    sibling: Arc<Mutex<VecDeque<WorkerCommand>>>,
+    sibling: Arc<crate::afxdp::WorkerCommandQueue>,
     worker_sessions: crate::session::SessionTable,
     ha_state: BTreeMap<i32, HAGroupRuntime>,
     /// The incarnation this node holds (T1 = LOCAL_PORT).
@@ -543,12 +543,12 @@ fn fixture_shell(
     clear_conntrack_rows_for_test();
     let mut coordinator = Coordinator::new();
     coordinator.set_forwarding_for_test(forwarding);
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         crate::afxdp::coordinator::WorkerRuntimeRecord::for_test(WorkerHandle {
-            stop: Arc::new(AtomicBool::new(false)),
-            heartbeat: Arc::new(AtomicU64::new(0)),
+            stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+            heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
             commands: commands.clone(),
             session_export_ack: Arc::new(AtomicU64::new(0)),
             cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
@@ -571,7 +571,7 @@ fn fixture_shell(
         v6,
         coordinator,
         commands,
-        sibling: Arc::new(Mutex::new(VecDeque::new())),
+        sibling: Arc::new(crate::afxdp::WorkerCommandQueue::new()),
         worker_sessions: crate::session::SessionTable::new(),
         ha_state,
         original,
@@ -2536,7 +2536,7 @@ fn policy_ids(fx: &Fixture) -> (Option<u32>, Option<u32>) {
 }
 
 /// Whether `commands` holds an `UpsertSynced` for `key`.
-fn queued_upsert_for(commands: &Arc<Mutex<VecDeque<WorkerCommand>>>, key: &SessionKey) -> bool {
+fn queued_upsert_for(commands: &Arc<crate::afxdp::WorkerCommandQueue>, key: &SessionKey) -> bool {
     commands
         .lock()
         .expect("worker queue")

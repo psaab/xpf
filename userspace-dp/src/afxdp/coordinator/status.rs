@@ -1408,8 +1408,8 @@ impl super::Coordinator {
                     // distinct (family, filter, ordinal) rows instead of
                     // an unresolvable name collision.
                     term_ordinal: term.id,
-                    packets: term.counter.packets.load(Ordering::Relaxed),
-                    bytes: term.counter.bytes.load(Ordering::Relaxed),
+                    packets: term.counter.packets(),
+                    bytes: term.counter.bytes(),
                 });
             }
         }

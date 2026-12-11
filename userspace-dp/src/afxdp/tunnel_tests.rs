@@ -1925,9 +1925,9 @@ fn local_origin_gre_output_filter_matches_flowless_ospf_v4_and_v6_addrs_and_dscp
         .iface_filter_out_v4_fast
         .get(&GRE_LOGICAL_IFINDEX_19327)
         .expect("v4 GRE output filter");
-    assert_eq!(f4.terms[0].counter.packets.load(Ordering::Relaxed), 1);
+    assert_eq!(f4.terms[0].counter.packets(), 1);
     assert_eq!(
-        f4.terms[0].counter.bytes.load(Ordering::Relaxed),
+        f4.terms[0].counter.bytes(),
         (14 + ospf_hello_v4.len()) as u64,
         "#8581: local-origin GRE pkt_len must include the 14-byte synthetic Ethernet header"
     );
@@ -2003,9 +2003,9 @@ fn local_origin_gre_output_filter_matches_flowless_ospf_v4_and_v6_addrs_and_dscp
         .iface_filter_out_v6_fast
         .get(&GRE_LOGICAL_IFINDEX_19327)
         .expect("v6 GRE output filter");
-    assert_eq!(f6.terms[0].counter.packets.load(Ordering::Relaxed), 1);
+    assert_eq!(f6.terms[0].counter.packets(), 1);
     assert_eq!(
-        f6.terms[0].counter.bytes.load(Ordering::Relaxed),
+        f6.terms[0].counter.bytes(),
         (14 + ospf_hello_v6.len()) as u64,
         "#8581: v6 local-origin GRE pkt_len must include the 14-byte synthetic Ethernet header"
     );
@@ -2114,9 +2114,9 @@ fn local_origin_gre_output_filter_matches_tcp_flags_syn_and_dscp_v4_and_v6_19327
         .iface_filter_out_v4_fast
         .get(&GRE_LOGICAL_IFINDEX_19327)
         .expect("v4 filter");
-    assert_eq!(f4.terms[0].counter.packets.load(Ordering::Relaxed), 1);
+    assert_eq!(f4.terms[0].counter.packets(), 1);
     assert_eq!(
-        f4.terms[0].counter.bytes.load(Ordering::Relaxed),
+        f4.terms[0].counter.bytes(),
         (14 + bgp_syn_v4.len()) as u64
     );
 

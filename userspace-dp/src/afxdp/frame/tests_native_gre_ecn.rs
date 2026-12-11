@@ -1045,7 +1045,7 @@ fn local_origin_tunnel_rejects_nonlocal_before_shared_publication_13179() {
     let state = build_forwarding_state(&native_gre_snapshot(true));
     let ha_state = BTreeMap::from([(1, active_ha_runtime(monotonic_nanos() / 1_000_000_000))]);
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
-    let worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let indexes = SharedSessionOwnerRgIndexes::default();
     let packet = build_icmp_echo_frame_v4(
         Ipv4Addr::new(10, 123, 0, 5),

@@ -58,7 +58,7 @@ pub(super) fn run_delta_recovery(
     loop_now_ns: u64,
     conntrack_v4_fd: c_int,
     conntrack_v6_fd: c_int,
-    peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
     worker_export_is_none: bool,
     session_map: crate::afxdp::bpf_map::SteeringMap<'_>,
     shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,

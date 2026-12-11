@@ -29,9 +29,9 @@ pub(in crate::afxdp) struct XdpOptions {
 /// breaks that. If you need per-worker mutable state, put it behind its own
 /// `Arc<Mutex<..>>` / atomic like the four slots above.
 pub(in crate::afxdp) struct WorkerHandle {
-    pub(in crate::afxdp) stop: Arc<AtomicBool>,
-    pub(in crate::afxdp) heartbeat: Arc<AtomicU64>,
-    pub(in crate::afxdp) commands: Arc<Mutex<VecDeque<WorkerCommand>>>,
+    pub(in crate::afxdp) stop: Arc<CachePaddedAtomicBool>,
+    pub(in crate::afxdp) heartbeat: Arc<CachePaddedAtomicU64>,
+    pub(in crate::afxdp) commands: Arc<WorkerCommandQueue>,
     pub(in crate::afxdp) session_export_ack: Arc<AtomicU64>,
     pub(in crate::afxdp) cos_status: Arc<WorkerCoSStatusSlot>,
     // #869: per-worker busy/idle runtime telemetry publish slot.
@@ -1512,14 +1512,14 @@ pub(in crate::afxdp) enum WorkerCommand {
 /// a new projection with new queues and atomics; worker-ID reuse therefore
 /// cannot inherit the previous worker's dead flag.
 pub(in crate::afxdp) struct WorkerCommandQueues {
-    commands_by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>>,
+    commands_by_id: BTreeMap<u32, Arc<WorkerCommandQueue>>,
     runtime_atomics_by_queue:
         BTreeMap<usize, Arc<crate::afxdp::worker_runtime::WorkerRuntimeAtomics>>,
 }
 
 impl WorkerCommandQueues {
     pub(in crate::afxdp) fn new(
-        commands_by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>>,
+        commands_by_id: BTreeMap<u32, Arc<WorkerCommandQueue>>,
     ) -> Self {
         let runtime_atomics_by_queue = commands_by_id
             .values()
@@ -1541,7 +1541,7 @@ impl WorkerCommandQueues {
     /// `None` for a queue outside this generation's map.
     pub(in crate::afxdp) fn worker_id_for_queue(
         &self,
-        commands: &Arc<Mutex<VecDeque<WorkerCommand>>>,
+        commands: &Arc<WorkerCommandQueue>,
     ) -> Option<u32> {
         self.commands_by_id
             .iter()
@@ -1551,7 +1551,7 @@ impl WorkerCommandQueues {
 
     pub(in crate::afxdp) fn runtime_atomics_for_queue(
         &self,
-        commands: &Arc<Mutex<VecDeque<WorkerCommand>>>,
+        commands: &Arc<WorkerCommandQueue>,
     ) -> Option<&Arc<crate::afxdp::worker_runtime::WorkerRuntimeAtomics>> {
         self.runtime_atomics_by_queue
             .get(&(Arc::as_ptr(commands) as *const () as usize))
@@ -1562,7 +1562,7 @@ impl WorkerCommandQueues {
     #[inline]
     pub(in crate::afxdp) fn shed_if_dead(
         &self,
-        commands: &Arc<Mutex<VecDeque<WorkerCommand>>>,
+        commands: &Arc<WorkerCommandQueue>,
     ) -> bool {
         let Some(runtime_atomics) = self.runtime_atomics_for_queue(commands) else {
             return false;
@@ -1614,7 +1614,7 @@ impl WorkerCommandQueues {
 }
 
 impl std::ops::Deref for WorkerCommandQueues {
-    type Target = BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>>;
+    type Target = BTreeMap<u32, Arc<WorkerCommandQueue>>;
 
     fn deref(&self) -> &Self::Target {
         &self.commands_by_id
@@ -1825,7 +1825,7 @@ pub(in crate::afxdp) struct WorkerContext<'a> {
         &'a Arc<ArcSwap<BTreeMap<i32, LocalTunnelDelivery>>>,
     pub(in crate::afxdp) recent_exceptions: &'a Arc<Mutex<ExceptionEventRing>>,
     pub(in crate::afxdp) last_resolution: &'a Arc<Mutex<Option<ResolutionEvent>>>,
-    pub(in crate::afxdp) peer_worker_commands: &'a [Arc<Mutex<VecDeque<WorkerCommand>>>],
+    pub(in crate::afxdp) peer_worker_commands: &'a [Arc<crate::afxdp::WorkerCommandQueue>],
     /// #8114 item 4: the SAME queues as `peer_worker_commands` plus this
     /// worker's own, but KEYED BY WORKER ID.
     ///

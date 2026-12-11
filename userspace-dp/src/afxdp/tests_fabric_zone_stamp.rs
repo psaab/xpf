@@ -4506,8 +4506,7 @@ fn pbr_discard_of_quarantined_flow_counts_ambiguous_drop_11061() {
         .map(|f| {
             f.terms[0]
                 .counter
-                .packets
-                .load(std::sync::atomic::Ordering::Relaxed)
+                .packets()
         })
         .unwrap_or(9999);
     assert_eq!(dbg.rx, 1);
@@ -4580,8 +4579,7 @@ fn pbr_discard_of_domain_zero_flow_does_not_count_ambiguous_drop_11061() {
         .map(|f| {
             f.terms[0]
                 .counter
-                .packets
-                .load(std::sync::atomic::Ordering::Relaxed)
+                .packets()
         })
         .unwrap_or(9999);
     assert_eq!(dbg.rx, 1);
@@ -4770,8 +4768,7 @@ fn flowless_icmp_error_pbr_discard_on_quarantine_counts_11061() {
         .map(|f| {
             f.terms[0]
                 .counter
-                .packets
-                .load(std::sync::atomic::Ordering::Relaxed)
+                .packets()
         })
         .unwrap_or(9999);
     assert_eq!(dbg.rx, 1);

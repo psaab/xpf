@@ -21,13 +21,14 @@
 //! next poll once the Release bump becomes visible).
 
 use arc_swap::ArcSwap;
+use std::ops::Deref;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Single `AtomicU64` isolated to its own 64-byte cache line to eliminate
 /// false sharing across worker cores.
 #[repr(align(64))]
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct CachePaddedAtomicU64(pub(crate) AtomicU64);
 
 impl CachePaddedAtomicU64 {
@@ -42,15 +43,72 @@ impl CachePaddedAtomicU64 {
     }
 
     #[inline(always)]
+    pub(crate) fn store(&self, val: u64, order: Ordering) {
+        self.0.store(val, order);
+    }
+
+    #[inline(always)]
     pub(crate) fn fetch_add(&self, val: u64, order: Ordering) -> u64 {
         self.0.fetch_add(val, order)
+    }
+}
+
+impl Deref for CachePaddedAtomicU64 {
+    type Target = AtomicU64;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Single `AtomicUsize` isolated to its own 64-byte cache line to eliminate
+/// false sharing across worker cores.
+#[repr(align(64))]
+#[derive(Debug, Default)]
+pub(crate) struct CachePaddedAtomicUsize(pub(crate) AtomicUsize);
+
+impl CachePaddedAtomicUsize {
+    #[inline]
+    pub(crate) const fn new(val: usize) -> Self {
+        Self(AtomicUsize::new(val))
+    }
+
+    #[inline(always)]
+    pub(crate) fn load(&self, order: Ordering) -> usize {
+        self.0.load(order)
+    }
+
+    #[inline(always)]
+    pub(crate) fn fetch_sub(&self, val: usize, order: Ordering) -> usize {
+        self.0.fetch_sub(val, order)
+    }
+
+    #[inline(always)]
+    pub(crate) fn compare_exchange_weak(
+        &self,
+        current: usize,
+        new: usize,
+        success: Ordering,
+        failure: Ordering,
+    ) -> Result<usize, usize> {
+        self.0.compare_exchange_weak(current, new, success, failure)
+    }
+}
+
+impl Deref for CachePaddedAtomicUsize {
+    type Target = AtomicUsize;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
 /// Single `AtomicBool` isolated to its own 64-byte cache line to eliminate
 /// false sharing across worker cores.
 #[repr(align(64))]
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct CachePaddedAtomicBool(pub(crate) AtomicBool);
 
 impl CachePaddedAtomicBool {
@@ -75,6 +133,15 @@ impl CachePaddedAtomicBool {
     }
 }
 
+impl Deref for CachePaddedAtomicBool {
+    type Target = AtomicBool;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// Cache-line-padded `ArcSwap<T>` paired with a Release/Acquire epoch counter
 /// on its own 64-byte cache line so hot-path readers check one L1-shared `u64`
 /// load instead of touching `ArcSwap` hazard pointers on every tick.
@@ -86,6 +153,8 @@ pub(crate) struct EpochArcSwap<T> {
 
 const _: () = assert!(std::mem::align_of::<CachePaddedAtomicU64>() == 64);
 const _: () = assert!(std::mem::size_of::<CachePaddedAtomicU64>() == 64);
+const _: () = assert!(std::mem::align_of::<CachePaddedAtomicUsize>() == 64);
+const _: () = assert!(std::mem::size_of::<CachePaddedAtomicUsize>() == 64);
 const _: () = assert!(std::mem::align_of::<CachePaddedAtomicBool>() == 64);
 const _: () = assert!(std::mem::size_of::<CachePaddedAtomicBool>() == 64);
 const _: () = assert!(std::mem::align_of::<EpochArcSwap<u64>>() == 64);

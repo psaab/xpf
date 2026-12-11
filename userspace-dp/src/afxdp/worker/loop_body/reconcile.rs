@@ -165,7 +165,7 @@ pub(super) fn rematch_bound_first_policy_sessions(
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
-    peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
     worker_commands_by_id: &WorkerCommandQueues,
     worker_id: u32,
     now_ns: u64,
@@ -532,7 +532,7 @@ pub(super) fn rebind_policy_sessions_from_snapshot(
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
-    peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
     worker_commands_by_id: &WorkerCommandQueues,
     worker_id: u32,
     now_ns: u64,
@@ -845,7 +845,7 @@ pub(super) fn adopt_rotated_forwarding(
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
-    peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
     worker_commands_by_id: &WorkerCommandQueues,
 ) -> bool {
     let (mut purge_input_filter_v4, mut purge_input_filter_v6) =

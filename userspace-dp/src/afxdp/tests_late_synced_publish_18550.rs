@@ -115,7 +115,7 @@ fn forward_entry(v6: bool, snat_port: u16, origin: SessionOrigin) -> SyncedSessi
 
 struct Fixture {
     coordinator: Coordinator,
-    commands: Arc<Mutex<VecDeque<WorkerCommand>>>,
+    commands: Arc<crate::afxdp::WorkerCommandQueue>,
     worker_sessions: crate::session::SessionTable,
     ha_state: BTreeMap<i32, HAGroupRuntime>,
 }
@@ -126,12 +126,12 @@ struct Fixture {
 fn fixture() -> Fixture {
     let mut coordinator = Coordinator::new();
     coordinator.set_forwarding_for_test(forwarding());
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         crate::afxdp::coordinator::WorkerRuntimeRecord::for_test(WorkerHandle {
-            stop: Arc::new(AtomicBool::new(false)),
-            heartbeat: Arc::new(AtomicU64::new(0)),
+            stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+            heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
             commands: commands.clone(),
             session_export_ack: Arc::new(AtomicU64::new(0)),
             cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),

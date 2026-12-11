@@ -45,7 +45,7 @@ const TCP_FLAG_SYN: u8 = crate::tcp_flags::TCP_SYN;
 struct Worker {
     id: u32,
     table: SessionTable,
-    queue: Arc<Mutex<VecDeque<WorkerCommand>>>,
+    queue: Arc<crate::afxdp::WorkerCommandQueue>,
 }
 
 impl Worker {
@@ -55,7 +55,7 @@ impl Worker {
         Self {
             id,
             table,
-            queue: Arc::new(Mutex::new(VecDeque::new())),
+            queue: Arc::new(crate::afxdp::WorkerCommandQueue::new()),
         }
     }
 }
@@ -1208,7 +1208,7 @@ fn promoted_relay_targets_the_author_and_outbox_overflow_counts_18520() {
     let mut node = syn_on_a();
     let (fwd, rev) = (node.forward_key.clone(), node.reverse_key.clone());
     let t0 = node.t0;
-    let queue_c = Arc::new(Mutex::new(VecDeque::new()));
+    let queue_c = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let mut by_id = BTreeMap::new();
     by_id.insert(0u32, Arc::clone(&node.a.queue));
     by_id.insert(1u32, Arc::clone(&node.b.queue));
@@ -1222,7 +1222,7 @@ fn promoted_relay_targets_the_author_and_outbox_overflow_counts_18520() {
         &queues,
         &mut scratch,
     );
-    let relays_in = |queue: &Arc<Mutex<VecDeque<WorkerCommand>>>| {
+    let relays_in = |queue: &Arc<crate::afxdp::WorkerCommandQueue>| {
         queue
             .lock()
             .expect("queue")
@@ -1634,9 +1634,9 @@ fn promoted_relay_for_a_peer_node_id_reaches_every_sibling_18520() {
     );
     slow_hit(&mut b, &rev, t0 + MS, TCP_FLAG_SYN | TCP_FLAG_ACK, 0, SERVER_ISN, CLIENT_ISN + 1);
     let (qa, qb, qc) = (
-        Arc::new(Mutex::new(VecDeque::new())),
-        Arc::new(Mutex::new(VecDeque::new())),
-        Arc::new(Mutex::new(VecDeque::new())),
+        Arc::new(crate::afxdp::WorkerCommandQueue::new()),
+        Arc::new(crate::afxdp::WorkerCommandQueue::new()),
+        Arc::new(crate::afxdp::WorkerCommandQueue::new()),
     );
     let mut by_id = BTreeMap::new();
     by_id.insert(0u32, Arc::clone(&qa));

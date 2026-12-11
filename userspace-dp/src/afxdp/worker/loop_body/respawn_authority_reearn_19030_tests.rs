@@ -18,7 +18,7 @@ const WORKERS: usize = 3;
 
 struct Worker {
     table: SessionTable,
-    queue: Arc<Mutex<VecDeque<WorkerCommand>>>,
+    queue: Arc<crate::afxdp::WorkerCommandQueue>,
     barrier: super::housekeeping::ClosePermitBarrier,
     overflow: Vec<SessionDelta>,
     recycles: Vec<(u32, u64)>,
@@ -274,7 +274,7 @@ impl ReearnFixture {
                 table.set_session_id_namespace(0, w as u32);
                 Worker {
                     table,
-                    queue: Arc::new(Mutex::new(VecDeque::new())),
+                    queue: Arc::new(crate::afxdp::WorkerCommandQueue::new()),
                     barrier: Default::default(),
                     overflow: Vec::new(),
                     recycles: Vec::new(),
@@ -314,7 +314,7 @@ impl ReearnFixture {
         }
     }
 
-    fn queues_by_id(&self) -> BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> {
+    fn queues_by_id(&self) -> BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> {
         self.workers
             .iter()
             .enumerate()
@@ -322,7 +322,7 @@ impl ReearnFixture {
             .collect()
     }
 
-    fn peer_queues(&self, w: usize) -> Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> {
+    fn peer_queues(&self, w: usize) -> Vec<Arc<crate::afxdp::WorkerCommandQueue>> {
         self.workers
             .iter()
             .enumerate()
@@ -948,7 +948,7 @@ fn respawn_concurrent_two_worker_race_and_steady_state_no_steal_19030() {
         let neighbors = Arc::clone(&fx.neighbors);
         let q0 = Arc::clone(&fx.workers[0].queue);
         let q1 = Arc::clone(&fx.workers[1].queue);
-        let by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> =
+        let by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> =
             BTreeMap::from([(0, Arc::clone(&q0)), (1, Arc::clone(&q1))]);
         let command_queues = Arc::new(crate::afxdp::types::WorkerCommandQueues::new(by_id));
         let mut t0_table = std::mem::replace(&mut fx.workers[0].table, SessionTable::new());

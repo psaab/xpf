@@ -327,7 +327,7 @@ pub(in crate::afxdp) struct PrewarmInRequestOutcome {
 /// #18641 (B1): one live worker target handed to the deferred prewarm pusher.
 #[derive(Clone)]
 pub(in crate::afxdp) struct DeferredPrewarmWorker {
-    pub(in crate::afxdp) commands: Arc<Mutex<VecDeque<WorkerCommand>>>,
+    pub(in crate::afxdp) commands: Arc<crate::afxdp::WorkerCommandQueue>,
     pub(in crate::afxdp) runtime_atomics:
         Option<Arc<crate::afxdp::worker_runtime::WorkerRuntimeAtomics>>,
 }
@@ -770,7 +770,7 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_for_owner_rgs(
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
-    worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
     session_map: SteeringMap<'_>,
     forwarding: &ForwardingState,
     ha_state: &BTreeMap<i32, HAGroupRuntime>,

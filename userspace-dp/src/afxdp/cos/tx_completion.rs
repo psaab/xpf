@@ -6,7 +6,6 @@
 // called by queue_service before each service pass).
 
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering;
 
 use std::sync::Arc;
 
@@ -915,25 +914,23 @@ fn account_queue_drain_sent_bytes(
         return;
     }
     let profile = &queue.telemetry.owner_profile;
-    profile
-        .drain_sent_bytes
-        .fetch_add(sent_bytes, Ordering::Relaxed);
+    crate::afxdp::add_single_writer_relaxed(&profile.drain_sent_bytes, sent_bytes);
     match phase {
         CoSServicePhase::Guarantee => {
-            profile
-                .drain_guarantee_sent_bytes
-                .fetch_add(sent_bytes, Ordering::Relaxed);
+            crate::afxdp::add_single_writer_relaxed(
+                &profile.drain_guarantee_sent_bytes,
+                sent_bytes,
+            );
         }
         CoSServicePhase::Surplus => {
-            profile
-                .drain_surplus_sent_bytes
-                .fetch_add(sent_bytes, Ordering::Relaxed);
+            crate::afxdp::add_single_writer_relaxed(&profile.drain_surplus_sent_bytes, sent_bytes);
         }
     }
     if exact_backlogged && !queue.config.exact {
-        profile
-            .drain_nonexact_sent_bytes_while_exact_backlogged
-            .fetch_add(sent_bytes, Ordering::Relaxed);
+        crate::afxdp::add_single_writer_relaxed(
+            &profile.drain_nonexact_sent_bytes_while_exact_backlogged,
+            sent_bytes,
+        );
     }
 }
 
@@ -1015,15 +1012,18 @@ pub(in crate::afxdp) fn apply_direct_exact_send_result_fields(
     }
     refresh_cos_interface_activity_on_cos(cos, root_ifindex, Some(slot), now_ns);
     if sent_packets > 0 {
-        live.tx_packets.fetch_add(sent_packets, Ordering::Relaxed);
-        live.tx_bytes.fetch_add(sent_bytes, Ordering::Relaxed);
+        crate::afxdp::add_single_writer_relaxed(&live.tx_packets, sent_packets);
+        crate::afxdp::add_single_writer_relaxed(&live.tx_bytes, sent_bytes);
         // #760 instrumentation, exact-owner-local path. Paired with
         // tx_bytes unconditionally — if the per-queue drain_sent_bytes
         // above (guarded by `if let Some(queue)`) ever undercounts
         // this, the gap is an `apply_*` early-return / queue-miss.
-        live.owner_profile_owner
-            .drain_sent_bytes_shaped_unconditional
-            .fetch_add(sent_bytes, Ordering::Relaxed);
+        crate::afxdp::add_single_writer_relaxed(
+            &live
+                .owner_profile_owner
+                .drain_sent_bytes_shaped_unconditional,
+            sent_bytes,
+        );
     }
 }
 

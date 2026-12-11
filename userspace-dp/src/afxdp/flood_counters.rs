@@ -67,57 +67,90 @@ pub(in crate::afxdp) fn flood_reason_index(reason: &str) -> Option<usize> {
 /// Number of per-zone flood families (syn / icmp / udp).
 pub(in crate::afxdp) const FLOOD_KINDS: usize = 3;
 
-/// Shared cumulative per-zone flood-event totals as three `Relaxed` atomics.
-/// One block per configured zone id; the per-batch worker fold `fetch_add`s into
-/// it lock-free and the ≤ 1 s status/clear path reads/zeroes it under the store
-/// mutex.
+/// Single 64-byte cache line holding one worker shard's monotonic flood totals.
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct CachePaddedFloodSlot {
+    drops: [AtomicU64; FLOOD_KINDS],
+    alarms: [AtomicU64; FLOOD_KINDS],
+}
+
+const _: () = assert!(std::mem::align_of::<CachePaddedFloodSlot>() == 64);
+const _: () = assert!(std::mem::size_of::<CachePaddedFloodSlot>() == 64);
+
+/// Operator-clear baseline totals isolated on a separate cache line from worker
+/// write shards.
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct FloodBaseline {
+    drops: [AtomicU64; FLOOD_KINDS],
+    alarms: [AtomicU64; FLOOD_KINDS],
+}
+
+const _: () = assert!(std::mem::align_of::<FloodBaseline>() == 64);
+const _: () = assert!(std::mem::size_of::<FloodBaseline>() == 64);
+
+/// Shared cumulative per-zone flood-event totals sharded per worker onto
+/// 64-byte cache-line-isolated slots so per-batch worker folds incur zero
+/// `LOCK XADD` and zero cross-core RFOs.
 #[derive(Debug)]
 pub(in crate::afxdp) struct FloodTotalsAtomic {
-    drops: [AtomicU64; FLOOD_KINDS],
-    /// #7086: the ALARM arm — a flood check tripped, `alarm-without-drop`
-    /// suppressed the drop, the packet was PERMITTED. Separate from `drops`:
-    /// a DROP-named counter must never report permitted packets.
-    alarms: [AtomicU64; FLOOD_KINDS],
+    shards: Box<[CachePaddedFloodSlot; crate::afxdp::MAX_COUNTER_SHARDS]>,
+    /// #7086: baseline covers BOTH drop and alarm triples so operator clear
+    /// resets both without mutating any worker's shard cache line.
+    baseline: FloodBaseline,
 }
 
 impl Default for FloodTotalsAtomic {
     fn default() -> Self {
         Self {
-            drops: std::array::from_fn(|_| AtomicU64::new(0)),
-            alarms: std::array::from_fn(|_| AtomicU64::new(0)),
+            shards: crate::afxdp::alloc_sharded_array(),
+            baseline: FloodBaseline::default(),
         }
     }
 }
 
 impl FloodTotalsAtomic {
-    #[inline]
-    fn add(&self, kind: usize, count: u64) {
-        if count != 0 {
-            self.drops[kind].fetch_add(count, Ordering::Relaxed);
+    fn load_raw_drops(&self) -> (u64, u64, u64) {
+        let mut s0 = 0u64;
+        let mut s1 = 0u64;
+        let mut s2 = 0u64;
+        for shard in self.shards.iter() {
+            s0 = s0.wrapping_add(shard.drops[0].load(Ordering::Relaxed));
+            s1 = s1.wrapping_add(shard.drops[1].load(Ordering::Relaxed));
+            s2 = s2.wrapping_add(shard.drops[2].load(Ordering::Relaxed));
         }
+        (s0, s1, s2)
     }
 
-    #[inline]
-    fn add_alarm(&self, kind: usize, count: u64) {
-        if count != 0 {
-            self.alarms[kind].fetch_add(count, Ordering::Relaxed);
+    fn load_raw_alarms(&self) -> (u64, u64, u64) {
+        let mut s0 = 0u64;
+        let mut s1 = 0u64;
+        let mut s2 = 0u64;
+        for shard in self.shards.iter() {
+            s0 = s0.wrapping_add(shard.alarms[0].load(Ordering::Relaxed));
+            s1 = s1.wrapping_add(shard.alarms[1].load(Ordering::Relaxed));
+            s2 = s2.wrapping_add(shard.alarms[2].load(Ordering::Relaxed));
         }
+        (s0, s1, s2)
     }
 
     #[cfg(test)]
     fn load_alarms(&self) -> (u64, u64, u64) {
+        let (a0, a1, a2) = self.load_raw_alarms();
         (
-            self.alarms[0].load(Ordering::Relaxed),
-            self.alarms[1].load(Ordering::Relaxed),
-            self.alarms[2].load(Ordering::Relaxed),
+            a0.saturating_sub(self.baseline.alarms[0].load(Ordering::Relaxed)),
+            a1.saturating_sub(self.baseline.alarms[1].load(Ordering::Relaxed)),
+            a2.saturating_sub(self.baseline.alarms[2].load(Ordering::Relaxed)),
         )
     }
 
     fn load(&self) -> (u64, u64, u64) {
+        let (d0, d1, d2) = self.load_raw_drops();
         (
-            self.drops[0].load(Ordering::Relaxed),
-            self.drops[1].load(Ordering::Relaxed),
-            self.drops[2].load(Ordering::Relaxed),
+            d0.saturating_sub(self.baseline.drops[0].load(Ordering::Relaxed)),
+            d1.saturating_sub(self.baseline.drops[1].load(Ordering::Relaxed)),
+            d2.saturating_sub(self.baseline.drops[2].load(Ordering::Relaxed)),
         )
     }
 }
@@ -126,23 +159,41 @@ impl SlotBlock for FloodTotalsAtomic {
     type Delta = FloodDelta;
 
     fn fold_delta(&self, delta: &FloodDelta) {
+        let (slot_idx, single_writer) = crate::afxdp::current_worker_counter_slot();
+        let shard = &self.shards[slot_idx];
         for (kind, counts) in delta.counts.iter().enumerate() {
-            self.add(kind, *counts);
+            if *counts != 0 {
+                crate::afxdp::add_shard_counter_relaxed(
+                    &shard.drops[kind],
+                    *counts,
+                    single_writer,
+                );
+            }
         }
         for (kind, alarms) in delta.alarms.iter().enumerate() {
-            self.add_alarm(kind, *alarms);
+            if *alarms != 0 {
+                crate::afxdp::add_shard_counter_relaxed(
+                    &shard.alarms[kind],
+                    *alarms,
+                    single_writer,
+                );
+            }
         }
     }
 
-    /// Zero all three fields in place (operator clear). In place — never dropped
-    /// from the store map — so a live slot map's cached `Arc` keeps counting
-    /// from zero instead of folding into an orphaned block.
+    /// Zero all fields in place (operator clear) by advancing the baseline
+    /// triples to the observed monotonic sums without dirtying worker shards.
     fn reset(&self) {
         // #7086: clear BOTH triples — zeroing only drops would leave a
         // cleared zone reporting pre-clear alarm totals.
-        for a in self.drops.iter().chain(self.alarms.iter()) {
-            a.store(0, Ordering::Relaxed);
-        }
+        let (d0, d1, d2) = self.load_raw_drops();
+        self.baseline.drops[0].fetch_max(d0, Ordering::Relaxed);
+        self.baseline.drops[1].fetch_max(d1, Ordering::Relaxed);
+        self.baseline.drops[2].fetch_max(d2, Ordering::Relaxed);
+        let (a0, a1, a2) = self.load_raw_alarms();
+        self.baseline.alarms[0].fetch_max(a0, Ordering::Relaxed);
+        self.baseline.alarms[1].fetch_max(a1, Ordering::Relaxed);
+        self.baseline.alarms[2].fetch_max(a2, Ordering::Relaxed);
     }
 
     /// DROPS-only, deliberately (#7086): the alarm triple is not on the
@@ -851,5 +902,50 @@ mod tests {
             flood_alarm_zones_for_test(&store),
             vec![(MAPPED, (1, 0, 0))]
         );
+    }
+
+    #[test]
+    fn sharded_flood_totals_aggregate_across_workers_and_reset_cleanly() {
+        let store = Arc::new(FloodCounterStore::default());
+        let traffic_store = Arc::new(ZoneCounterStore::default());
+        let (map, caches) = build_map(&[77], &store, &traffic_store);
+        let map = Arc::new(map);
+        let caches = Arc::new(caches);
+
+        let mut handles = Vec::new();
+        for worker_id in 0..4u32 {
+            let store = Arc::clone(&store);
+            let map = Arc::clone(&map);
+            let caches = Arc::clone(&caches);
+            handles.push(thread::spawn(move || {
+                let _guard = crate::afxdp::WorkerCounterSlotGuard::enter(worker_id);
+                record_zone_flood_drop(&map, 77, "syn-flood");
+                record_zone_flood_drop(&map, 77, "udp-flood");
+                record_zone_flood_alarm(&map, 77, "icmp-flood");
+                flush(&store, &map, &caches);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let rows = snap(&store);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].syn_flood_events, 4);
+        assert_eq!(rows[0].icmp_flood_events, 0);
+        assert_eq!(rows[0].udp_flood_events, 4);
+        assert_eq!(flood_alarm_zones_for_test(&store), vec![(77, (0, 4, 0))]);
+
+        store.clear();
+        assert!(snap(&store).is_empty());
+        assert!(flood_alarm_zones_for_test(&store).is_empty());
+
+        {
+            let _guard = crate::afxdp::WorkerCounterSlotGuard::enter(1);
+            record_zone_flood_drop(&map, 77, "icmp-flood");
+            flush(&store, &map, &caches);
+        }
+        let after = snap(&store);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].icmp_flood_events, 1);
     }
 }

@@ -14,8 +14,8 @@ use super::*;
 pub(super) fn run_pptp_control_drain(
     pptp_control: &crate::session::pptp_control::PptpControlInbox,
     mut sessions: &mut crate::session::SessionTable,
-    commands: &Arc<Mutex<VecDeque<WorkerCommand>>>,
-    peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    commands: &Arc<crate::afxdp::WorkerCommandQueue>,
+    peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
     worker_command_queues: &crate::afxdp::types::WorkerCommandQueues,
     loop_now_ns: u64,
     pptp_enabled: bool,
@@ -66,9 +66,9 @@ mod tests_19303 {
 
         let pac: IpAddr = "198.51.100.7".parse().unwrap();
         let pns: IpAddr = "203.0.113.9".parse().unwrap();
-        let self_q = Arc::new(Mutex::new(VecDeque::new()));
-        let live_peer_q = Arc::new(Mutex::new(VecDeque::new()));
-        let full_peer_q = Arc::new(Mutex::new(VecDeque::new()));
+        let self_q = Arc::new(crate::afxdp::WorkerCommandQueue::new());
+        let live_peer_q = Arc::new(crate::afxdp::WorkerCommandQueue::new());
+        let full_peer_q = Arc::new(crate::afxdp::WorkerCommandQueue::new());
         {
             let mut full = full_peer_q.lock().expect("full peer queue");
             for _ in 0..crate::afxdp::worker_queue::MAX_PENDING_WORKER_COMMANDS {

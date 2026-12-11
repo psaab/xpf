@@ -6118,9 +6118,9 @@ mod pptp_dispatch_join_tests_7699 {
         }
     }
 
-    fn peer_queues(n: usize) -> Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> {
+    fn peer_queues(n: usize) -> Vec<Arc<crate::afxdp::WorkerCommandQueue>> {
         (0..n)
-            .map(|_| Arc::new(Mutex::new(VecDeque::new())))
+            .map(|_| Arc::new(crate::afxdp::WorkerCommandQueue::new()))
             .collect()
     }
 
@@ -7648,7 +7648,7 @@ fn screen_test_ctx<'a>(
     local_tunnel_deliveries: &'a Arc<ArcSwap<BTreeMap<i32, LocalTunnelDelivery>>>,
     recent_exceptions: &'a Arc<Mutex<ExceptionEventRing>>,
     last_resolution: &'a Arc<Mutex<Option<ResolutionEvent>>>,
-    peer_worker_commands: &'a [Arc<Mutex<VecDeque<WorkerCommand>>>],
+    peer_worker_commands: &'a [Arc<crate::afxdp::WorkerCommandQueue>],
     rg_epochs: &'a [AtomicU32; MAX_RG_EPOCHS],
     pptp_control: &'a Arc<crate::session::pptp_control::PptpControlInbox>,
     event_handle: &'a crate::event_stream::EventStreamWorkerHandle,
@@ -7695,7 +7695,7 @@ struct ScreenTestRig {
     local_tunnel_deliveries: Arc<ArcSwap<BTreeMap<i32, LocalTunnelDelivery>>>,
     recent_exceptions: Arc<Mutex<ExceptionEventRing>>,
     last_resolution: Arc<Mutex<Option<ResolutionEvent>>>,
-    peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>>,
+    peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>>,
     rg_epochs: [AtomicU32; MAX_RG_EPOCHS],
     pptp_control: Arc<crate::session::pptp_control::PptpControlInbox>,
     event_handle: crate::event_stream::EventStreamWorkerHandle,

@@ -660,7 +660,7 @@ pub(in crate::afxdp) fn replay_preserved_sessions(
         workers
             .keys()
             .copied()
-            .map(|worker_id| (worker_id, Arc::new(Mutex::new(VecDeque::new()))))
+            .map(|worker_id| (worker_id, Arc::new(WorkerCommandQueue::new())))
             .collect(),
     ));
     let mut replay_entries = coord.snapshot_shared_session_entries();
@@ -703,7 +703,7 @@ pub(in crate::afxdp) fn replay_preserved_sessions(
 pub(in crate::afxdp) fn replay_late_synced_sessions(
     coord: &Coordinator,
     worker_id: u32,
-    commands: &Arc<Mutex<VecDeque<WorkerCommand>>>,
+    commands: &Arc<WorkerCommandQueue>,
     tunnel_purge_ids: &[u16],
 ) {
     // Hold the queue guard while taking the shared snapshot. A delete that
@@ -963,8 +963,8 @@ fn spawn_workers(
         // surface is IDENTICAL whether the fail-close stopped the healthy
         // siblings or not, and any cell over that surface is
         // mutation-insensitive by construction.
-        let stop = Arc::new(AtomicBool::new(false));
-        let heartbeat = Arc::new(AtomicU64::new(monotonic_nanos()));
+        let stop = Arc::new(CachePaddedAtomicBool::new(false));
+        let heartbeat = Arc::new(CachePaddedAtomicU64::new(monotonic_nanos()));
         let session_export_ack = Arc::new(AtomicU64::new(0));
         let export_buffer = Arc::new(crate::afxdp::binding_state::ExportBufferState::new());
         let cos_status = Arc::new(WorkerCoSStatusSlot::new());

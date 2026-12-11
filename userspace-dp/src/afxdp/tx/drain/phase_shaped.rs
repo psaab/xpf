@@ -103,24 +103,24 @@ pub(super) fn service_shaped_until_noop(
             if let Some(root) = binding.cos.cos_interfaces.get(&serviced.root_ifindex) {
                 if let Some(queue) = root.queues.get(serviced.queue_idx) {
                     if queue.queue_id() == serviced.queue_id {
-                        queue.telemetry.owner_profile.drain_latency_hist[bucket]
-                            .fetch_add(1, Ordering::Relaxed);
-                        queue
-                            .telemetry
-                            .owner_profile
-                            .drain_invocations
-                            .fetch_add(1, Ordering::Relaxed);
+                        crate::afxdp::add_single_writer_relaxed(
+                            &queue.telemetry.owner_profile.drain_latency_hist[bucket],
+                            1,
+                        );
+                        crate::afxdp::add_single_writer_relaxed(
+                            &queue.telemetry.owner_profile.drain_invocations,
+                            1,
+                        );
                     }
                 }
             }
             *did_work = true;
             serviced_any = true;
         } else {
-            binding
-                .live
-                .owner_profile_owner
-                .drain_noop_invocations
-                .fetch_add(1, Ordering::Relaxed);
+            crate::afxdp::add_single_writer_relaxed(
+                &binding.live.owner_profile_owner.drain_noop_invocations,
+                1,
+            );
             break;
         }
     }

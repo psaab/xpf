@@ -113,7 +113,7 @@ fn install(sessions: &mut SessionTable, key: SessionKey, owner_rg_id: i32) {
 fn drain_batched_exports(
     sessions: &mut SessionTable,
 ) -> crate::afxdp::session_glue::WorkerCommandResults {
-    let commands: Arc<Mutex<VecDeque<WorkerCommand>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let commands: Arc<crate::afxdp::WorkerCommandQueue> = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     {
         let mut pending = commands.lock().expect("commands lock");
         pending.push_back(WorkerCommand::ExportOwnerRGSessions {
@@ -176,7 +176,7 @@ fn batched_export_commands_last_window_wins_at_accept() {
     // Single-command control: the pre-existing behaviour is unchanged.
     let mut solo = SessionTable::new();
     install(&mut solo, batched_key(15_953), 1);
-    let commands: Arc<Mutex<VecDeque<WorkerCommand>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let commands: Arc<crate::afxdp::WorkerCommandQueue> = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     commands
         .lock()
         .expect("commands lock")

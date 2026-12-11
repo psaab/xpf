@@ -163,7 +163,7 @@ fn synced_promotion_handshake_completion_refreshes_conntrack_timeout_18530() {
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let peer_queue = Arc::new(Mutex::new(VecDeque::new()));
+    let peer_queue = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let peer_worker_commands = vec![peer_queue];
     let shared = SharedSessionRefs {
         sessions: &shared_sessions,

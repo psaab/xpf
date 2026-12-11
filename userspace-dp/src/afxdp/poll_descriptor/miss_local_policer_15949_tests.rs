@@ -228,7 +228,7 @@ fn miss_local_red_policer_leaves_no_permit_log_or_gate_counters_15949() {
             .filters
             .values()
             .find(|filter| filter.name.as_str() == "protect-re")
-            .map(|filter| filter.terms[0].counter.packets.load(Ordering::Relaxed))
+            .map(|filter| filter.terms[0].counter.packets())
             .unwrap_or(0)
     };
     let junos_count = |f: &ForwardingState| -> u64 {

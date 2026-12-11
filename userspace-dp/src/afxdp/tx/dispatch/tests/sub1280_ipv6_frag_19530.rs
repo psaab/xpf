@@ -654,7 +654,7 @@ fn sub1280_enqueue_pending_forwards_delivers_only_outer_fragments_19530() {
         let local_tunnel_deliveries: Arc<ArcSwap<BTreeMap<i32, LocalTunnelDelivery>>> =
             Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
         let recent_exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
-        let worker_commands_by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> =
+        let worker_commands_by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> =
             BTreeMap::new();
         let mut dbg = DebugPollCounters::default();
         let mut counters = BatchCounters::default();

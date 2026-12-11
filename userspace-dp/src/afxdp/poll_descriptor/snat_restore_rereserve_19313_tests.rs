@@ -12,7 +12,6 @@ use crate::nat::{
 };
 use crate::nat64::{Nat64State, release_nat64_allocation_for_worker};
 use crate::protocol::{NAT64RuleSnapshot, SourceNATRuleSnapshot};
-use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 const NOW_GEN1: u64 = 10_000_000_000;
@@ -1814,7 +1813,7 @@ fn snat_revalidation_does_not_displace_newer_same_flow_incumbent_19313() {
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = crate::afxdp::SharedSessionOwnerRgIndexes::default();
-    let peer_queue = Arc::new(Mutex::new(VecDeque::new()));
+    let peer_queue = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let peer_worker_commands = vec![Arc::clone(&peer_queue)];
     {
         let mut shared = shared_sessions.lock().unwrap();
@@ -2052,7 +2051,7 @@ fn snat_allocation_conflict_teardown_preserves_colliding_flow_b_19313() {
             ),
         );
     }
-    let peer_queue = Arc::new(Mutex::new(VecDeque::new()));
+    let peer_queue = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let peer_worker_commands = vec![Arc::clone(&peer_queue)];
 
     let revocation = source_nat_revocation_on_session_hit_with_demotion_window(

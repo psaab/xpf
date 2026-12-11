@@ -33,7 +33,7 @@ const WORKERS: usize = 3;
 
 struct Worker {
     table: SessionTable,
-    queue: Arc<Mutex<VecDeque<WorkerCommand>>>,
+    queue: Arc<crate::afxdp::WorkerCommandQueue>,
     barrier: super::housekeeping::ClosePermitBarrier,
     overflow: Vec<SessionDelta>,
     recycles: Vec<(u32, u64)>,
@@ -153,7 +153,7 @@ impl Fixture {
                 table.set_live_served_registry(Arc::clone(&indexes.live_served_clocks));
                 Worker {
                     table,
-                    queue: Arc::new(Mutex::new(VecDeque::new())),
+                    queue: Arc::new(crate::afxdp::WorkerCommandQueue::new()),
                     barrier: Default::default(),
                     overflow: Vec::new(),
                     recycles: Vec::new(),
@@ -204,7 +204,7 @@ impl Fixture {
         fixture
     }
 
-    fn queues(&self) -> Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> {
+    fn queues(&self) -> Vec<Arc<crate::afxdp::WorkerCommandQueue>> {
         self.workers.iter().map(|w| w.queue.clone()).collect()
     }
 
@@ -301,7 +301,7 @@ impl Fixture {
     fn round(&mut self, now_ns: u64) {
         let ha = ha_at(now_ns);
         let queues = self.queues();
-        let by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> = queues
+        let by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> = queues
             .iter()
             .enumerate()
             .map(|(w, q)| (w as u32, q.clone()))
@@ -558,7 +558,7 @@ impl Fixture {
     fn standby_round(&mut self, now_ns: u64) {
         let ha = ha_inactive(now_ns);
         let queues = self.queues();
-        let by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> = queues
+        let by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> = queues
             .iter()
             .enumerate()
             .map(|(w, q)| (w as u32, q.clone()))
@@ -1894,7 +1894,7 @@ impl Fixture {
     /// Close emitted by a non-forwarding worker lands on the event stream.
     fn round_with_ha(&mut self, now_ns: u64, ha: &BTreeMap<i32, HAGroupRuntime>) {
         let queues = self.queues();
-        let by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> = queues
+        let by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> = queues
             .iter()
             .enumerate()
             .map(|(w, q)| (w as u32, q.clone()))
@@ -2027,7 +2027,7 @@ impl Fixture {
         );
         let queues = self.queues();
         let peers: Vec<_> = queues[1..].to_vec();
-        let by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> = queues
+        let by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> = queues
             .iter()
             .enumerate()
             .map(|(w, q)| (w as u32, q.clone()))
@@ -2398,7 +2398,7 @@ impl Fixture {
 
     fn flush_worker_deltas_19321(&mut self, w: usize, deltas: &[SessionDelta]) {
         let queues = self.queues();
-        let by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> = queues
+        let by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> = queues
             .iter()
             .enumerate()
             .map(|(idx, q)| (idx as u32, q.clone()))
@@ -2742,7 +2742,7 @@ fn delete_synced_if_table_unknown_purges_active_shared_promote_19321() {
         sessions.entry_with_origin(&fwd_key).map(|(_, _, o)| o),
         Some(SessionOrigin::SharedPromote)
     );
-    let queue = Arc::new(Mutex::new(VecDeque::new()));
+    let queue = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     queue
         .lock()
         .expect("queue")

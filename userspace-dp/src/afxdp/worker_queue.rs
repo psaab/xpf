@@ -21,11 +21,138 @@
 //   `xpf_userspace_worker_command_queue_poison_recoveries_total`.
 
 use std::collections::VecDeque;
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard, TryLockError};
+use std::sync::{LazyLock, LockResult, Mutex, MutexGuard, PoisonError, TryLockError, TryLockResult};
 
 use super::types::{FastMap, TxRequest, WorkerCommand};
 use crate::session::SessionKey;
+
+/// Lock-free-peek worker command queue wrapping `Mutex<VecDeque<WorkerCommand>>`
+/// with a cache-line-isolated `non_empty` flag.
+///
+/// The worker loop calls [`is_empty_fast`](Self::is_empty_fast) (one L1 Acquire
+/// load, zero `LOCK CMPXCHG`/`XCHG`) on every tick. Any holder of
+/// [`WorkerCommandQueueGuard`] publishes `!guard.is_empty()` with Release
+/// ordering BEFORE unlocking the mutex; if the holder is unwinding (poisoning
+/// the mutex), `Drop` forces `non_empty = true` so the worker loop still visits
+/// the queue and recovers/clears poison (#1807).
+#[repr(C, align(64))]
+#[derive(Debug)]
+pub(in crate::afxdp) struct WorkerCommandQueue {
+    inner: Mutex<VecDeque<WorkerCommand>>,
+    non_empty: crate::afxdp::CachePaddedAtomicBool,
+}
+
+const _: () = assert!(std::mem::align_of::<WorkerCommandQueue>() == 64);
+const _: () = assert!(std::mem::offset_of!(WorkerCommandQueue, non_empty) >= 64);
+
+impl Default for WorkerCommandQueue {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WorkerCommandQueue {
+    #[inline]
+    pub(in crate::afxdp) fn new() -> Self {
+        Self {
+            inner: Mutex::new(VecDeque::new()),
+            non_empty: crate::afxdp::CachePaddedAtomicBool::new(false),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::afxdp) fn from_deque(deque: VecDeque<WorkerCommand>) -> Self {
+        let non_empty = !deque.is_empty();
+        Self {
+            inner: Mutex::new(deque),
+            non_empty: crate::afxdp::CachePaddedAtomicBool::new(non_empty),
+        }
+    }
+
+    /// Lock-free steady-state emptiness check (one Acquire load, zero atomic RMW).
+    #[inline(always)]
+    pub(in crate::afxdp) fn is_empty_fast(&self) -> bool {
+        !self.non_empty.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(in crate::afxdp) fn lock(&self) -> LockResult<WorkerCommandQueueGuard<'_>> {
+        match self.inner.lock() {
+            Ok(guard) => Ok(WorkerCommandQueueGuard {
+                guard,
+                non_empty: &self.non_empty,
+            }),
+            Err(poisoned) => Err(PoisonError::new(WorkerCommandQueueGuard {
+                guard: poisoned.into_inner(),
+                non_empty: &self.non_empty,
+            })),
+        }
+    }
+
+    #[inline]
+    pub(in crate::afxdp) fn try_lock(&self) -> TryLockResult<WorkerCommandQueueGuard<'_>> {
+        match self.inner.try_lock() {
+            Ok(guard) => Ok(WorkerCommandQueueGuard {
+                guard,
+                non_empty: &self.non_empty,
+            }),
+            Err(TryLockError::WouldBlock) => Err(TryLockError::WouldBlock),
+            Err(TryLockError::Poisoned(poisoned)) => Err(TryLockError::Poisoned(PoisonError::new(
+                WorkerCommandQueueGuard {
+                    guard: poisoned.into_inner(),
+                    non_empty: &self.non_empty,
+                },
+            ))),
+        }
+    }
+
+    #[inline]
+    pub(in crate::afxdp) fn clear_poison(&self) {
+        self.inner.clear_poison();
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::afxdp) fn is_poisoned(&self) -> bool {
+        self.inner.is_poisoned()
+    }
+}
+
+#[derive(Debug)]
+pub(in crate::afxdp) struct WorkerCommandQueueGuard<'a> {
+    guard: MutexGuard<'a, VecDeque<WorkerCommand>>,
+    non_empty: &'a crate::afxdp::CachePaddedAtomicBool,
+}
+
+impl Deref for WorkerCommandQueueGuard<'_> {
+    type Target = VecDeque<WorkerCommand>;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for WorkerCommandQueueGuard<'_> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for WorkerCommandQueueGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        // Store BEFORE `self.guard` drops and releases the mutex so concurrent
+        // producers cannot interleave a push before this Release store.
+        let has_work = !self.guard.is_empty() || std::thread::panicking();
+        self.non_empty.store(has_work, Ordering::Release);
+    }
+}
 
 /// #1807: total worker-command-queue poison recoveries across every
 /// producer/consumer site (worker poll peek + apply, HA enqueues,
@@ -547,10 +674,17 @@ impl SessionImportRepairDebt {
 
 /// Total commands removed from this worker's queue. Import repair targets are
 /// captured and recorded under the same queue lock, so each debt slot identifies
-/// its exact FIFO boundary without an unlock gap.
-static SESSION_IMPORT_REPAIR_DRAINED: [AtomicU64;
+/// its exact FIFO boundary without an unlock gap. Cache-line padded per worker
+/// to eliminate false sharing across workers.
+static SESSION_IMPORT_REPAIR_DRAINED: [crate::afxdp::CachePaddedAtomicU64;
     crate::nat::MAX_NAT_HOLDER_WORKERS as usize] =
-    [const { AtomicU64::new(0) }; crate::nat::MAX_NAT_HOLDER_WORKERS as usize];
+    [const { crate::afxdp::CachePaddedAtomicU64::new(0) };
+        crate::nat::MAX_NAT_HOLDER_WORKERS as usize];
+
+const _: () = assert!(
+    std::mem::size_of::<[crate::afxdp::CachePaddedAtomicU64; 2]>() == 128
+        && std::mem::align_of::<crate::afxdp::CachePaddedAtomicU64>() == 64
+);
 
 /// Capture the position after the current queue prefix. The caller MUST hold
 /// that worker's queue lock so no drain can cross the boundary concurrently.
@@ -953,8 +1087,8 @@ pub(in crate::afxdp) fn drain_bounded_into_with_limit(
 /// the fast unpoisoned path for subsequent accesses.
 #[inline]
 pub(in crate::afxdp) fn lock_recover(
-    m: &Mutex<VecDeque<WorkerCommand>>,
-) -> MutexGuard<'_, VecDeque<WorkerCommand>> {
+    m: &WorkerCommandQueue,
+) -> WorkerCommandQueueGuard<'_> {
     match m.lock() {
         Ok(guard) => guard,
         Err(poisoned) => {
@@ -979,9 +1113,9 @@ pub(in crate::afxdp) fn lock_recover(
 /// counting all of them would blur the very attribution this exists for.
 #[inline]
 pub(in crate::afxdp) fn lock_recover_counting<'a>(
-    m: &'a Mutex<VecDeque<WorkerCommand>>,
+    m: &'a WorkerCommandQueue,
     contended: &AtomicU64,
-) -> MutexGuard<'a, VecDeque<WorkerCommand>> {
+) -> WorkerCommandQueueGuard<'a> {
     if let Some(guard) = try_lock_recover(m) {
         return guard;
     }
@@ -995,8 +1129,8 @@ pub(in crate::afxdp) fn lock_recover_counting<'a>(
 /// same committed-prefix policy as [`lock_recover`].
 #[inline]
 pub(in crate::afxdp) fn try_lock_recover(
-    m: &Mutex<VecDeque<WorkerCommand>>,
-) -> Option<MutexGuard<'_, VecDeque<WorkerCommand>>> {
+    m: &WorkerCommandQueue,
+) -> Option<WorkerCommandQueueGuard<'_>> {
     match m.try_lock() {
         Ok(guard) => Some(guard),
         Err(TryLockError::WouldBlock) => None,

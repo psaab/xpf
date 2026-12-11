@@ -3182,12 +3182,12 @@ impl crate::afxdp::ha::SessionDomain {
 mod rejected_mirror_reservation_10790_tests {
     #![allow(unused_must_use)] // #17144: fixture setup discards; dedicated cells assert outcomes.
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::atomic::AtomicU64;
 
-    fn worker_handle(commands: Arc<Mutex<VecDeque<WorkerCommand>>>) -> WorkerHandle {
+    fn worker_handle(commands: Arc<crate::afxdp::WorkerCommandQueue>) -> WorkerHandle {
         WorkerHandle {
-            stop: Arc::new(AtomicBool::new(false)),
-            heartbeat: Arc::new(AtomicU64::new(0)),
+            stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+            heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
             commands,
             session_export_ack: Arc::new(AtomicU64::new(0)),
             cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
@@ -3222,10 +3222,10 @@ mod rejected_mirror_reservation_10790_tests {
 
     fn worker_registered_coordinator(
         forwarding: ForwardingState,
-    ) -> (Coordinator, Arc<Mutex<VecDeque<WorkerCommand>>>) {
+    ) -> (Coordinator, Arc<crate::afxdp::WorkerCommandQueue>) {
         let mut coordinator = Coordinator::new();
         coordinator.set_forwarding_for_test(forwarding);
-        let commands = Arc::new(Mutex::new(VecDeque::new()));
+        let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
         coordinator.workers.register(
             0,
             WorkerRuntimeRecord::for_test(worker_handle(commands.clone())),
@@ -3400,7 +3400,7 @@ mod rejected_mirror_reservation_10790_tests {
             }]);
         coordinator.set_forwarding_for_test(forwarding);
 
-        let commands = Arc::new(Mutex::new(VecDeque::new()));
+        let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
         coordinator.workers.register(
             0,
             WorkerRuntimeRecord::for_test(worker_handle(commands.clone())),
@@ -5389,7 +5389,7 @@ mod rejected_mirror_reservation_10790_tests {
     // before the repair boundary must still release that reservation.
     // -------------------------------------------------------------------
 
-    fn fill_worker_queue(commands: &Arc<Mutex<VecDeque<WorkerCommand>>>) {
+    fn fill_worker_queue(commands: &Arc<crate::afxdp::WorkerCommandQueue>) {
         let mut pending = commands.lock().expect("worker commands");
         for i in 0..crate::afxdp::worker_queue::MAX_PENDING_WORKER_COMMANDS {
             let mut filler = v4_key();
@@ -5405,7 +5405,7 @@ mod rejected_mirror_reservation_10790_tests {
 
     fn drain_worker_once(
         coordinator: &Coordinator,
-        commands: &Arc<Mutex<VecDeque<WorkerCommand>>>,
+        commands: &Arc<crate::afxdp::WorkerCommandQueue>,
         worker_sessions: &mut crate::session::SessionTable,
         scratch: &mut VecDeque<WorkerCommand>,
         worker_id: u32,
@@ -5685,7 +5685,7 @@ mod rejected_mirror_reservation_10790_tests {
     #[test]
     fn adopted_two_workers_delete_frees_exactly_once_16575() {
         let (mut coordinator, _commands0) = worker_registered_coordinator(nat64_forwarding());
-        let commands1 = Arc::new(Mutex::new(VecDeque::new()));
+        let commands1 = Arc::new(crate::afxdp::WorkerCommandQueue::new());
         coordinator.workers.register(
             1,
             crate::afxdp::coordinator::WorkerRuntimeRecord::for_test(worker_handle(commands1)),

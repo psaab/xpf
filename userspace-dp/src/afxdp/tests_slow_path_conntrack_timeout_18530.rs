@@ -123,7 +123,7 @@ fn run_one_poll_with_conntrack_18530(
     meta: UserspaceDpMeta,
     now_ns: u64,
 ) -> (BatchCounters, DebugPollCounters) {
-    let empty_peers: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let empty_peers: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     run_one_poll_with_conntrack_and_peers_18530(
         binding,
         sessions,
@@ -152,7 +152,7 @@ fn run_one_poll_with_conntrack_and_peers_18530(
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
-    peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
     worker_commands_by_id: &WorkerCommandQueues,
     worker_id: u32,
     frame: &[u8],
@@ -1117,7 +1117,7 @@ fn reverse_only_snat_companion_progress_completes_once_without_clobber_18530() {
 
 fn drain_worker_commands_18530(
     sessions: &mut SessionTable,
-    queue: &Arc<Mutex<VecDeque<WorkerCommand>>>,
+    queue: &Arc<crate::afxdp::WorkerCommandQueue>,
     forwarding: &ForwardingState,
     ha_state: &BTreeMap<i32, HAGroupRuntime>,
     worker_id: u32,
@@ -1189,9 +1189,9 @@ fn split_rss_synack_materializes_before_upsert_drain_completes_handshake_18530()
     let mut sessions_b = SessionTable::new();
     sessions_b.set_session_id_namespace(0, 1);
 
-    let queue_a = Arc::new(Mutex::new(VecDeque::new()));
-    let queue_b = Arc::new(Mutex::new(VecDeque::new()));
-    let queue_c = Arc::new(Mutex::new(VecDeque::new()));
+    let queue_a = Arc::new(crate::afxdp::WorkerCommandQueue::new());
+    let queue_b = Arc::new(crate::afxdp::WorkerCommandQueue::new());
+    let queue_c = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let worker_queues = WorkerCommandQueues::new(BTreeMap::from([
         (0u32, Arc::clone(&queue_a)),
         (1u32, Arc::clone(&queue_b)),

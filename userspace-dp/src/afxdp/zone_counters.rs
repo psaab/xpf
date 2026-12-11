@@ -26,25 +26,75 @@ use crate::protocol::ZoneTrafficCounterStatus;
 /// for a pre-#3651 helper that never sets the field.
 pub(in crate::afxdp) const ZONE_COUNTER_LAYOUT_VERSION: u32 = 1;
 
-/// #5163: shared cumulative per-zone traffic totals as four `Relaxed`
-/// atomics, one block per slot-assigned zone id (see
-/// [`crate::afxdp::zone_slot_counters`] for the store contract).
+/// Single 64-byte cache line holding one worker shard's monotonic per-zone totals.
+#[repr(align(64))]
 #[derive(Debug, Default)]
-pub(in crate::afxdp) struct ZoneTotalsAtomic {
+struct CachePaddedZoneSlot {
     ingress_packets: AtomicU64,
     ingress_bytes: AtomicU64,
     egress_packets: AtomicU64,
     egress_bytes: AtomicU64,
 }
 
+const _: () = assert!(std::mem::align_of::<CachePaddedZoneSlot>() == 64);
+const _: () = assert!(std::mem::size_of::<CachePaddedZoneSlot>() == 64);
+
+/// Operator-clear baseline totals isolated on a separate cache line from worker
+/// write shards so `reset()` never dirties any worker's L1 cache line and never
+/// races with single-writer stores.
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct ZoneBaseline {
+    ingress_packets: AtomicU64,
+    ingress_bytes: AtomicU64,
+    egress_packets: AtomicU64,
+    egress_bytes: AtomicU64,
+}
+
+const _: () = assert!(std::mem::align_of::<ZoneBaseline>() == 64);
+const _: () = assert!(std::mem::size_of::<ZoneBaseline>() == 64);
+
+/// #5163: shared cumulative per-zone traffic totals sharded per worker onto
+/// 64-byte cache-line-isolated slots so per-batch worker folds incur zero
+/// `LOCK XADD` and zero cross-core RFOs.
+#[derive(Debug)]
+pub(in crate::afxdp) struct ZoneTotalsAtomic {
+    shards: Box<[CachePaddedZoneSlot; crate::afxdp::MAX_COUNTER_SHARDS]>,
+    baseline: ZoneBaseline,
+}
+
+impl Default for ZoneTotalsAtomic {
+    fn default() -> Self {
+        Self {
+            shards: crate::afxdp::alloc_sharded_array(),
+            baseline: ZoneBaseline::default(),
+        }
+    }
+}
+
 impl ZoneTotalsAtomic {
-    /// Independent relaxed loads; the quad is eventual-consistent.
+    fn load_raw(&self) -> (u64, u64, u64, u64) {
+        let mut ip = 0u64;
+        let mut ib = 0u64;
+        let mut ep = 0u64;
+        let mut eb = 0u64;
+        for shard in self.shards.iter() {
+            ip = ip.wrapping_add(shard.ingress_packets.load(Ordering::Relaxed));
+            ib = ib.wrapping_add(shard.ingress_bytes.load(Ordering::Relaxed));
+            ep = ep.wrapping_add(shard.egress_packets.load(Ordering::Relaxed));
+            eb = eb.wrapping_add(shard.egress_bytes.load(Ordering::Relaxed));
+        }
+        (ip, ib, ep, eb)
+    }
+
+    /// Independent relaxed loads summed across worker shards; eventual-consistent.
     fn load(&self) -> (u64, u64, u64, u64) {
+        let (ip, ib, ep, eb) = self.load_raw();
         (
-            self.ingress_packets.load(Ordering::Relaxed),
-            self.ingress_bytes.load(Ordering::Relaxed),
-            self.egress_packets.load(Ordering::Relaxed),
-            self.egress_bytes.load(Ordering::Relaxed),
+            ip.saturating_sub(self.baseline.ingress_packets.load(Ordering::Relaxed)),
+            ib.saturating_sub(self.baseline.ingress_bytes.load(Ordering::Relaxed)),
+            ep.saturating_sub(self.baseline.egress_packets.load(Ordering::Relaxed)),
+            eb.saturating_sub(self.baseline.egress_bytes.load(Ordering::Relaxed)),
         )
     }
 }
@@ -53,32 +103,51 @@ impl SlotBlock for ZoneTotalsAtomic {
     type Delta = ZoneTrafficDelta;
 
     fn fold_delta(&self, d: &ZoneTrafficDelta) {
+        let (slot_idx, single_writer) = crate::afxdp::current_worker_counter_slot();
+        let shard = &self.shards[slot_idx];
         if d.ingress_packets != 0 {
-            self.ingress_packets
-                .fetch_add(d.ingress_packets, Ordering::Relaxed);
+            crate::afxdp::add_shard_counter_relaxed(
+                &shard.ingress_packets,
+                d.ingress_packets,
+                single_writer,
+            );
         }
         if d.ingress_bytes != 0 {
-            self.ingress_bytes
-                .fetch_add(d.ingress_bytes, Ordering::Relaxed);
+            crate::afxdp::add_shard_counter_relaxed(
+                &shard.ingress_bytes,
+                d.ingress_bytes,
+                single_writer,
+            );
         }
         if d.egress_packets != 0 {
-            self.egress_packets
-                .fetch_add(d.egress_packets, Ordering::Relaxed);
+            crate::afxdp::add_shard_counter_relaxed(
+                &shard.egress_packets,
+                d.egress_packets,
+                single_writer,
+            );
         }
         if d.egress_bytes != 0 {
-            self.egress_bytes
-                .fetch_add(d.egress_bytes, Ordering::Relaxed);
+            crate::afxdp::add_shard_counter_relaxed(
+                &shard.egress_bytes,
+                d.egress_bytes,
+                single_writer,
+            );
         }
     }
 
-    /// Zero all four fields in place (operator clear). In place — never dropped
-    /// from the store map — so a live slot map's cached `Arc` keeps counting
-    /// from zero instead of folding into an orphaned block.
+    /// Zero all four fields in place (operator clear) by advancing the baseline
+    /// to the observed monotonic sum. In place — never dropped from the store
+    /// map — and never writes to any worker's hot shard cache line.
     fn reset(&self) {
-        self.ingress_packets.store(0, Ordering::Relaxed);
-        self.ingress_bytes.store(0, Ordering::Relaxed);
-        self.egress_packets.store(0, Ordering::Relaxed);
-        self.egress_bytes.store(0, Ordering::Relaxed);
+        let (ip, ib, ep, eb) = self.load_raw();
+        self.baseline
+            .ingress_packets
+            .fetch_max(ip, Ordering::Relaxed);
+        self.baseline.ingress_bytes.fetch_max(ib, Ordering::Relaxed);
+        self.baseline
+            .egress_packets
+            .fetch_max(ep, Ordering::Relaxed);
+        self.baseline.egress_bytes.fetch_max(eb, Ordering::Relaxed);
     }
 
     fn is_zero(&self) -> bool {
@@ -995,5 +1064,63 @@ mod counter_egress_zone_tests {
             9,
             "unresolved computed zone falls back to the resolution zone"
         );
+    }
+
+    #[test]
+    fn sharded_zone_totals_aggregate_across_workers_and_reset_cleanly() {
+        use crate::afxdp::WorkerCounterSlotGuard;
+        use crate::afxdp::flood_counters::FloodCounterStore;
+        use crate::afxdp::zone_counters::{
+            ZoneCounterStore, flush_recorded_zone_counters, record_zone_traffic,
+            zone_counter_snapshot,
+        };
+        use crate::afxdp::zone_slot_counters::ZoneSlotMap;
+        use std::sync::Arc;
+
+        let store = Arc::new(ZoneCounterStore::default());
+        let flood_store = Arc::new(FloodCounterStore::default());
+        let (map, caches) = ZoneSlotMap::build(&[42], &store, &flood_store);
+        let map = Arc::new(map);
+        let caches = Arc::new(caches);
+
+        let mut handles = Vec::new();
+        for worker_id in 0..4u32 {
+            let store = Arc::clone(&store);
+            let map = Arc::clone(&map);
+            let caches = Arc::clone(&caches);
+            handles.push(std::thread::spawn(move || {
+                let _guard = WorkerCounterSlotGuard::enter(worker_id);
+                for _ in 0..10 {
+                    record_zone_traffic(&map, 42, 42, 100 + u64::from(worker_id));
+                }
+                flush_recorded_zone_counters(&store, &map, &caches);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let rows = zone_counter_snapshot(&store);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].ingress_packets, 40);
+        assert_eq!(rows[0].egress_packets, 40);
+        // 10 * (100 + 101 + 102 + 103) = 4060
+        assert_eq!(rows[0].ingress_bytes, 4060);
+        assert_eq!(rows[0].egress_bytes, 4060);
+
+        // Reset via baseline leaves worker shards untouched and reports zero.
+        store.clear();
+        assert!(zone_counter_snapshot(&store).is_empty());
+
+        // Subsequent worker increment survives reset cleanly.
+        {
+            let _guard = WorkerCounterSlotGuard::enter(2);
+            record_zone_traffic(&map, 42, 0, 256);
+            flush_recorded_zone_counters(&store, &map, &caches);
+        }
+        let after = zone_counter_snapshot(&store);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].ingress_packets, 1);
+        assert_eq!(after[0].ingress_bytes, 256);
+        assert_eq!(after[0].egress_packets, 0);
     }
 }

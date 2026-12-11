@@ -6,25 +6,25 @@
 // redirects copy the frame into the owner binding and then release
 // the source UMEM frame on this binding.
 
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::afxdp::FastMap;
 use crate::afxdp::tx::recycle_prepared_immediately_with_shared;
 use crate::afxdp::types::{
-    PreparedTxRequest, TxRequest, WorkerCoSInterfaceFastPath, WorkerCoSQueueFastPath, WorkerCommand,
+    PreparedTxRequest, TxRequest, WorkerCoSInterfaceFastPath, WorkerCoSQueueFastPath,
 };
 use crate::afxdp::binding_state::BindingLiveState;
 use crate::afxdp::worker::BindingWorker;
 
 /// #780: Step 1 action variants. Mirrors the action taken inside
 /// `redirect_local_cos_request_to_owner` after the bail checks
-/// have been passed.
-#[derive(Clone)]
-pub(in crate::afxdp) enum Step1Action {
-    /// The owner worker's owner_live arc is directly addressable
-    /// (fast path).
-    Arc(Arc<BindingLiveState>),
+/// have been passed. Borrows `&'a BindingLiveState` directly to eliminate
+/// per-drain `Arc::clone`/`drop` atomic refcount traffic on the target owner.
+#[derive(Clone, Copy)]
+pub(in crate::afxdp) enum Step1Action<'a> {
+    /// The owner worker's owner_live is directly addressable (fast path).
+    Live(&'a BindingLiveState),
     /// Fall back to the per-worker command channel (slow path).
     Command(u32),
 }
@@ -33,36 +33,30 @@ pub(in crate::afxdp) enum Step1Action {
 /// Step 2 options so the dispatch in `ingest_cos_pending_tx_with_provenance`
 /// can fall through Step 1 → Step 2 → Step 3 (EnqueueLocal) on
 /// Err at each boundary — exact cascade semantics of the
-/// pre-#780 three-function chain. Codex review round 2 flagged
-/// the previous revision's lack of fallthrough as a HIGH
-/// semantic regression.
-#[derive(Clone)]
-pub(in crate::afxdp) struct LocalRoutingDecision {
+/// pre-#780 three-function chain.
+#[derive(Clone, Copy)]
+pub(in crate::afxdp) struct LocalRoutingDecision<'a> {
     /// `None` when Step 1 bails (queue absent, shared_exact-with-
     /// owner, or owner_worker_id == current_worker_id). Present
     /// when Step 1 would route.
-    pub(in crate::afxdp) step1: Option<Step1Action>,
+    pub(in crate::afxdp) step1: Option<Step1Action<'a>>,
     /// `None` when Step 2 bails (iface absent, no tx_owner_live,
     /// or ptr_eq(tx_owner_live, current_live)). Present when
     /// Step 2 would route.
-    pub(in crate::afxdp) step2: Option<Arc<BindingLiveState>>,
+    pub(in crate::afxdp) step2: Option<&'a BindingLiveState>,
 }
 
 /// #780: resolve the routing decision for a (iface, queue) pair.
-/// Preserves the exact pre-#780 cascade semantics. Moved out of
-/// the closure so it can be unit-tested independently. Carries
-/// BOTH step options in the returned decision so dispatch can
-/// walk the same fallthrough as the original cascade when an
-/// earlier step's enqueue returns Err.
+/// Preserves the exact pre-#780 cascade semantics without cloning `Arc<BindingLiveState>`.
 #[inline]
-pub(in crate::afxdp) fn resolve_local_routing_decision(
-    iface_fast_opt: Option<&WorkerCoSInterfaceFastPath>,
+pub(in crate::afxdp) fn resolve_local_routing_decision<'a>(
+    iface_fast_opt: Option<&'a WorkerCoSInterfaceFastPath>,
     cos_queue_id: Option<u8>,
     current_worker_id: u32,
     current_live: &Arc<BindingLiveState>,
-) -> LocalRoutingDecision {
-    let mut step1: Option<Step1Action> = None;
-    let mut step2: Option<Arc<BindingLiveState>> = None;
+) -> LocalRoutingDecision<'a> {
+    let mut step1: Option<Step1Action<'a>> = None;
+    let mut step2: Option<&'a BindingLiveState> = None;
     if let Some(iface_fast) = iface_fast_opt {
         // Step 1 (mirrors redirect_local_cos_request_to_owner):
         if let Some(queue_fast) = iface_fast.queue_fast_path(cos_queue_id) {
@@ -70,19 +64,15 @@ pub(in crate::afxdp) fn resolve_local_routing_decision(
                 || queue_fast.owner_worker_id == current_worker_id;
             if !step1_bail {
                 step1 = Some(match queue_fast.owner_live.as_ref() {
-                    Some(arc) => Step1Action::Arc(arc.clone()),
+                    Some(arc) => Step1Action::Live(arc.as_ref()),
                     None => Step1Action::Command(queue_fast.owner_worker_id),
                 });
             }
         }
         // Step 2 (mirrors redirect_local_cos_request_to_owner_binding):
-        // ALWAYS evaluated — the old cascade ran Step 2 after Step 1
-        // returned Err, so Step 2 is reachable whether or not Step 1
-        // also routes. We cache both here; the dispatch loop walks
-        // Step 1 first, falling through to Step 2 on Err.
         if let Some(owner_live) = iface_fast.tx_owner_live.as_ref() {
             if !Arc::ptr_eq(owner_live, current_live) {
-                step2 = Some(owner_live.clone());
+                step2 = Some(owner_live.as_ref());
             }
         }
     }
@@ -113,7 +103,7 @@ pub(in crate::afxdp) fn redirect_local_cos_request_to_owner(
     cos_fast_interfaces: &FastMap<i32, WorkerCoSInterfaceFastPath>,
     req: TxRequest,
     current_worker_id: u32,
-    worker_commands_by_id: &BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>>,
+    worker_commands_by_id: &BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>>,
 ) -> Result<(), TxRequest> {
     let Some((iface_fast, queue_fast)) =
         cos_fast_queue(cos_fast_interfaces, req.egress_ifindex, req.cos_queue_id)
@@ -232,7 +222,7 @@ pub(in crate::afxdp) fn redirect_prepared_cos_request_to_owner(
     binding: &mut BindingWorker,
     mut req: PreparedTxRequest,
     current_worker_id: u32,
-    worker_commands_by_id: &BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>>,
+    worker_commands_by_id: &BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>>,
     shared_recycles: Option<&mut Vec<(u32, u64)>>,
 ) -> Result<(), PreparedTxRequest> {
     let Some((iface_fast, queue_fast)) = cos_fast_queue(

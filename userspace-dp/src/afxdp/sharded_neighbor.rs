@@ -279,7 +279,9 @@ pub(crate) struct ShardedNeighborMap {
     /// advances on an existing neighbor's MAC replacement or actual removal.
     /// This is the wrong signal here: a pending key is waiting for its
     /// neighbor to APPEAR, and a first insert changes no existing mapping.
-    insert_generation: AtomicU64,
+    /// Cache-line isolated so neighbor-insert bumps never false-share with
+    /// `shard_mac_epochs`.
+    insert_generation: crate::afxdp::CachePaddedAtomicU64,
     /// #5147: PER-SHARD neighbor-resolution epochs. Bumped only when an
     /// existing neighbor's MAC changes or an existing key is removed, and
     /// only on the epoch of the shard holding that key. The worker flow cache
@@ -314,7 +316,8 @@ pub(crate) struct ShardedNeighborMap {
     /// bounding a spoofed-source pre-policy flood (source learning runs on
     /// RX before screen/policy admission). Relaxed — observability only, and
     /// off the fast path except on an actual refusal.
-    learn_cap_drops: AtomicU64,
+    /// Cache-line isolated from `shard_mac_epochs`.
+    learn_cap_drops: crate::afxdp::CachePaddedAtomicU64,
     /// #10704: bounded evidence that this router recently probed an ARP key.
     /// Entries are keyed/sharded exactly like `shards`; no allocation or
     /// extra work occurs for non-ARP packets.
@@ -348,6 +351,14 @@ pub(crate) struct ShardedNeighborMap {
     refused_probe_verifications: Mutex<FastMap<(i32, IpAddr), HeldMacVerification>>,
 }
 
+const _: () = assert!(std::mem::align_of::<ShardedNeighborMap>() >= 64);
+const _: () = assert!(std::mem::offset_of!(ShardedNeighborMap, insert_generation) % 64 == 0);
+const _: () = assert!(std::mem::offset_of!(ShardedNeighborMap, learn_cap_drops) % 64 == 0);
+const _: () = assert!(
+    std::mem::offset_of!(ShardedNeighborMap, insert_generation) / 64
+        != std::mem::offset_of!(ShardedNeighborMap, shard_mac_epochs) / 64
+);
+
 /// Seeded keyed-hash shard selection prevents offline targeting of the
 /// per-shard learn cap (#7752/#12794). The process seed is node-local and stable
 /// for this process.
@@ -369,8 +380,8 @@ impl ShardedNeighborMap {
             arp_solicited_at: ShardedMap::new(),
             shard_probe_counts: std::array::from_fn(|_| AtomicU32::new(0)),
             shard_mac_epochs: std::array::from_fn(|_| AtomicU32::new(0)),
-            learn_cap_drops: AtomicU64::new(0),
-            insert_generation: AtomicU64::new(0),
+            learn_cap_drops: crate::afxdp::CachePaddedAtomicU64::new(0),
+            insert_generation: crate::afxdp::CachePaddedAtomicU64::new(0),
             arp_overwrite_refusals: AtomicU64::new(0),
             na_unsolicited_override_refusals: AtomicU64::new(0),
             rx_learn_overwrite_refusals: AtomicU64::new(0),

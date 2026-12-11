@@ -2625,7 +2625,7 @@ pub(super) struct LiveTunnelAllocHarness {
     pptp_control: Arc<crate::session::pptp_control::PptpControlInbox>,
     rg_epochs: [AtomicU32; MAX_RG_EPOCHS],
     screen: ScreenState,
-    worker_commands_by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>>,
+    worker_commands_by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>>,
 }
 
 /// Counters and first sibling egress frame from one harness pass.
@@ -2755,7 +2755,7 @@ impl LiveTunnelAllocHarness {
         measure_enqueue: bool,
         pending_request: Option<PendingForwardRequest>,
     ) -> (LiveTunnelPass, u64) {
-        let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+        let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
         let (left, rest) = bindings.split_at_mut(ingress_index);
         let (binding, right) = rest.split_first_mut().expect("ingress binding");
         let ident = binding.identity();
@@ -4854,7 +4854,7 @@ pub(super) fn txn_run_multi_binding_with_rg_epochs(
     let ike_exchanges = Arc::new(crate::afxdp::forwarding::IkeExchangeTable::new());
     let recent_exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
     let last_resolution = Arc::new(Mutex::new(None));
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
 
     let fresh_rg_epochs: [AtomicU32; MAX_RG_EPOCHS] = std::array::from_fn(|_| AtomicU32::new(0));
     let rg_epochs = caller_rg_epochs.unwrap_or(&fresh_rg_epochs);
@@ -4929,7 +4929,7 @@ pub(super) fn txn_run_multi_binding_with_rg_epochs(
     let mut post_recycles = core::mem::take(&mut binding.scratch.scratch_post_recycles);
     let mut enqueue_dbg = DebugPollCounters::default();
     let mut enqueue_counters = BatchCounters::default();
-    let worker_commands_by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> = BTreeMap::new();
+    let worker_commands_by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> = BTreeMap::new();
     super::tx::dispatch::enqueue_pending_forwards_with_dynamic(
         left,
         ingress_index,

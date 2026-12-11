@@ -168,6 +168,9 @@ pub(in crate::afxdp) struct IpsecSaSnapshot {
 /// lookups even if a racing in-flight dump publishes fresh state.
 pub(in crate::afxdp) struct IpsecSaStore {
     snapshot: arc_swap::ArcSwap<IpsecSaSnapshot>,
+    /// Cache-line-isolated non-empty flag so RX batches skip `ArcSwap::load_full()`
+    /// completely when 0 IPsec SAs are installed (one L1 Acquire load).
+    has_sas: crate::afxdp::CachePaddedAtomicBool,
     insertion_order: AtomicU64,
     incarnation: AtomicU64,
     stale_epoch: AtomicU64,
@@ -176,6 +179,8 @@ pub(in crate::afxdp) struct IpsecSaStore {
     writer: Mutex<()>,
     pub(in crate::afxdp) counters: IpsecSaCounters,
 }
+
+const _: () = assert!(std::mem::align_of::<IpsecSaStore>() == 64);
 impl std::fmt::Debug for IpsecSaStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let snapshot = self.snapshot.load();
@@ -204,6 +209,7 @@ impl IpsecSaStore {
                 stale_epoch: 0,
                 removal_epoch: 0,
             }),
+            has_sas: crate::afxdp::CachePaddedAtomicBool::new(false),
             insertion_order: AtomicU64::new(0),
             incarnation: AtomicU64::new(0),
             stale_epoch: AtomicU64::new(0),
@@ -219,6 +225,11 @@ impl IpsecSaStore {
         self.writer
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[inline(always)]
+    pub(in crate::afxdp) fn has_sas(&self) -> bool {
+        self.has_sas.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -243,9 +254,11 @@ impl IpsecSaStore {
         stale_epoch: u64,
         removal_epoch: u64,
     ) {
+        let non_empty = !snapshot.entries.is_empty();
         snapshot.stale_epoch = stale_epoch;
         snapshot.removal_epoch = removal_epoch;
         self.snapshot.store(Arc::new(snapshot));
+        self.has_sas.store(non_empty, Ordering::Release);
     }
 
     #[inline]
@@ -2179,5 +2192,26 @@ mod tests {
         );
         assert_eq!(XFRMA_ADDRESS_FILTER, 26);
         assert!(request[20..56].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn ipsec_sa_has_sas_tracks_empty_vs_populated_snapshots() {
+        let store = IpsecSaStore::new();
+        assert!(!store.has_sas(), "fresh store must have has_sas == false");
+
+        store.publish_empty_dump_for_test();
+        assert!(!store.has_sas(), "empty dump must keep has_sas == false");
+
+        let sa = key(42);
+        store.upsert(sa);
+        assert!(store.has_sas(), "upsert must set has_sas == true");
+        let snap = store.load_snapshot();
+        assert_eq!(store.lookup_loaded(&snap, sa), IpsecSaLookup::Hit);
+
+        assert!(store.remove(sa));
+        assert!(
+            !store.has_sas(),
+            "removing the last SA must restore has_sas == false"
+        );
     }
 }

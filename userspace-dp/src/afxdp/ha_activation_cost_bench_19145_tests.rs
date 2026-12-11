@@ -56,7 +56,7 @@ fn activation_cost_bench_19145() {
             ..Default::default()
         }));
     let queues: Vec<_> = (0..WORKERS)
-        .map(|_| Arc::new(Mutex::new(VecDeque::new())))
+        .map(|_| Arc::new(crate::afxdp::WorkerCommandQueue::new()))
         .collect();
     for (id, queue) in queues.iter().enumerate() {
         coordinator.workers.register(
@@ -65,7 +65,7 @@ fn activation_cost_bench_19145() {
             None,
         );
     }
-    let clear = |queues: &[Arc<Mutex<VecDeque<WorkerCommand>>>]| {
+    let clear = |queues: &[Arc<crate::afxdp::WorkerCommandQueue>]| {
         for queue in queues {
             queue.lock().expect("queue").clear();
         }

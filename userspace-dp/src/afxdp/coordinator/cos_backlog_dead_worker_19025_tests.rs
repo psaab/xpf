@@ -13,9 +13,9 @@ use std::sync::atomic::Ordering;
 
 fn handle_19025() -> WorkerHandle {
     WorkerHandle {
-        stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        heartbeat: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        commands: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+        stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+        heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
+        commands: Arc::new(crate::afxdp::WorkerCommandQueue::new()),
         session_export_ack: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
         runtime_atomics: Arc::new(crate::afxdp::worker_runtime::WorkerRuntimeAtomics::new()),

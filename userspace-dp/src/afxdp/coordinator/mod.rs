@@ -2968,9 +2968,9 @@ impl Coordinator {
     pub(crate) fn test_install_export_worker(&mut self, worker_id: u32) -> Arc<AtomicU64> {
         let ack = Arc::new(AtomicU64::new(0));
         let handle = WorkerHandle {
-            stop: Arc::new(AtomicBool::new(false)),
-            heartbeat: Arc::new(AtomicU64::new(0)),
-            commands: Arc::new(Mutex::new(VecDeque::new())),
+            stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+            heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
+            commands: Arc::new(crate::afxdp::WorkerCommandQueue::new()),
             session_export_ack: ack.clone(),
             cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
             runtime_atomics: Arc::new(super::worker_runtime::WorkerRuntimeAtomics::new()),
@@ -3060,17 +3060,17 @@ mod tests;
 #[cfg(test)]
 pub(crate) struct ListTestWorker {
     queue:
-        std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<crate::afxdp::WorkerCommand>>>,
+        std::sync::Arc<crate::afxdp::WorkerCommandQueue>,
     table: crate::session::SessionTable,
 }
 
 /// Registers worker `id` with an empty command queue; returns its bundle.
 #[cfg(test)]
 pub(crate) fn register_list_test_worker(coordinator: &mut Coordinator, id: u32) -> ListTestWorker {
-    let queue = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    let queue = std::sync::Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let handle = super::types::WorkerHandle {
-        stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        heartbeat: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        stop: std::sync::Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+        heartbeat: std::sync::Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
         commands: queue.clone(),
         session_export_ack: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),

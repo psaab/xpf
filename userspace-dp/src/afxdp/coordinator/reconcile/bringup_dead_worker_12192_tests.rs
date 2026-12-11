@@ -72,7 +72,7 @@ fn session_entry() -> SyncedSessionEntry {
 fn launch(coord: &mut Coordinator, ids: &[u32]) -> Arc<WorkerCommandQueues> {
     let queues = Arc::new(WorkerCommandQueues::new(
         ids.iter()
-            .map(|&id| (id, Arc::new(Mutex::new(VecDeque::new()))))
+            .map(|&id| (id, Arc::new(crate::afxdp::WorkerCommandQueue::new())))
             .collect(),
     ));
     let workers: BTreeMap<u32, Vec<BindingPlan>> = ids.iter().map(|&id| (id, Vec::new())).collect();
@@ -89,7 +89,7 @@ fn launch(coord: &mut Coordinator, ids: &[u32]) -> Arc<WorkerCommandQueues> {
 fn peer_queues(
     queues: &WorkerCommandQueues,
     worker_id: u32,
-) -> Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> {
+) -> Vec<Arc<crate::afxdp::WorkerCommandQueue>> {
     queues
         .iter()
         .filter(|(id, _)| **id != worker_id)

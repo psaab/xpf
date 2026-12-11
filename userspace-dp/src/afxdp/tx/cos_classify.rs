@@ -12,11 +12,36 @@ use ba::{
     resolve_cos_class_lp_rewrite, resolve_cos_priority_class_lp_rewrite,
     resolve_trusted_ba_class_queue_id, resolve_trusted_ba_queue_id,
 };
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 /// #11787: packets whose filter-selected forwarding-class has no materialized
-/// queue and therefore use the pinned interface default queue.
-pub(in crate::afxdp) static FILTER_FORWARDING_CLASS_FALLBACKS_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// queue and therefore use the pinned interface default queue. Sharded per
+/// worker onto 64-byte cache-line-isolated slots to eliminate global RFOs.
+static FILTER_FORWARDING_CLASS_FALLBACKS_SHARDS: [crate::afxdp::CachePaddedAtomicU64;
+    crate::afxdp::MAX_COUNTER_SHARDS] =
+    [const { crate::afxdp::CachePaddedAtomicU64::new(0) }; crate::afxdp::MAX_COUNTER_SHARDS];
+
+const _: () = assert!(
+    std::mem::align_of::<crate::afxdp::CachePaddedAtomicU64>() == 64
+        && std::mem::size_of::<[crate::afxdp::CachePaddedAtomicU64; 2]>() == 128
+);
+
+#[inline]
+pub(in crate::afxdp) fn record_filter_forwarding_class_fallback() {
+    let (slot, single_writer) = crate::afxdp::current_worker_counter_slot();
+    crate::afxdp::add_shard_counter_relaxed(
+        &FILTER_FORWARDING_CLASS_FALLBACKS_SHARDS[slot].0,
+        1,
+        single_writer,
+    );
+}
+
+#[cfg(test)]
+pub(in crate::afxdp) fn filter_forwarding_class_fallbacks_total() -> u64 {
+    FILTER_FORWARDING_CLASS_FALLBACKS_SHARDS
+        .iter()
+        .fold(0u64, |acc, shard| acc.wrapping_add(shard.load(Ordering::Relaxed)))
+}
 
 #[derive(Clone, Debug, Default)]
 pub(in crate::afxdp) struct CoSTxSelection {
@@ -626,7 +651,7 @@ fn cached_cos_tx_selection_flowless(
         let (filter_queue, fallback_pinned) =
             map_filter_forwarding_class_queue(iface, Some(forwarding_class));
         if fallback_pinned {
-            FILTER_FORWARDING_CLASS_FALLBACKS_TOTAL.fetch_add(1, Ordering::Relaxed);
+            record_filter_forwarding_class_fallback();
         }
         filter_forwarding_class_fallback_pinned = fallback_pinned;
         if filter_queue.is_some() {
@@ -824,7 +849,7 @@ fn resolve_cached_cos_tx_selection_impl(
         .map(|iface| map_filter_forwarding_class_queue(iface, forwarding_class.as_deref()))
         .unwrap_or((None, false));
     if filter_forwarding_class_fallback_pinned {
-        FILTER_FORWARDING_CLASS_FALLBACKS_TOTAL.fetch_add(1, Ordering::Relaxed);
+        record_filter_forwarding_class_fallback();
     }
     let queue_id = fc_queue.or_else(|| {
         iface.and_then(|iface| {
@@ -1536,7 +1561,7 @@ fn resolve_cos_tx_selection_internal(
             let (filter_queue, filter_fc_fallback_pinned) =
                 map_filter_forwarding_class_queue(iface, Some(forwarding_class));
             if filter_fc_fallback_pinned {
-                FILTER_FORWARDING_CLASS_FALLBACKS_TOTAL.fetch_add(1, Ordering::Relaxed);
+                record_filter_forwarding_class_fallback();
             }
             if filter_queue.is_some() {
                 queue_id = filter_queue;
@@ -1823,7 +1848,7 @@ fn resolve_cos_tx_selection_internal(
     let (filter_fc_queue, filter_fc_fallback_pinned) =
         map_filter_forwarding_class_queue(iface, forwarding_class);
     if filter_fc_fallback_pinned {
-        FILTER_FORWARDING_CLASS_FALLBACKS_TOTAL.fetch_add(1, Ordering::Relaxed);
+        record_filter_forwarding_class_fallback();
     }
     let queue_id = filter_fc_queue
         .or_else(|| {

@@ -2712,7 +2712,7 @@ fn nat64_frag_assoc_hit_counts_route_lookup_affecting_input_filter_5798() {
         .clone();
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(counter.packets.load(Ordering::Relaxed), 0);
+    assert_eq!(counter.packets(), 0);
 
     let ha_state = txn_ha_state();
     let mut binding = BindingWorker::new_for_mirror_test(0, 0, 24, 0);
@@ -2740,7 +2740,7 @@ fn nat64_frag_assoc_hit_counts_route_lookup_affecting_input_filter_5798() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        counter.packets.load(Ordering::Relaxed),
+        counter.packets(),
         1,
         "the first fragment counts once (the routing evaluator owns its Accept-exit count)"
     );
@@ -2780,7 +2780,7 @@ fn nat64_frag_assoc_hit_counts_route_lookup_affecting_input_filter_5798() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        counter.packets.load(Ordering::Relaxed),
+        counter.packets(),
         2,
         "#5798/#6835: the hit fragment must be counted exactly ONCE. Shipped value is \
          `routing_eval_follows = true`, which defers the Accept-exit count to the routing \
@@ -2890,7 +2890,7 @@ fn nat64_frag_assoc_hit_applies_matching_pbr_discard_6927() {
         .clone();
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(counter.packets.load(Ordering::Relaxed), 0);
+    assert_eq!(counter.packets(), 0);
 
     let ha_state = txn_ha_state();
     let mut binding = BindingWorker::new_for_mirror_test(0, 0, 24, 0);
@@ -2948,7 +2948,7 @@ fn nat64_frag_assoc_hit_applies_matching_pbr_discard_6927() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        counter.packets.load(Ordering::Relaxed),
+        counter.packets(),
         1,
         "#6835: the PBR term's `then count` must record the fragment it dropped — without it an \
          operator cannot even see that the guard fired"

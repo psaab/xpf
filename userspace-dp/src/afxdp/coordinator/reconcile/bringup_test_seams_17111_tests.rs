@@ -52,8 +52,8 @@ fn test_seams_fall_through_when_no_force_flag_set_17111() {
     let planned_slots = std::collections::BTreeSet::new();
     let spawn_slots: Vec<(u32, u32, Arc<str>, i32, Arc<BindingLiveState>)> = Vec::new();
     let startup_gate = Arc::new(std::sync::Barrier::new(2));
-    let stop = Arc::new(AtomicBool::new(false));
-    let heartbeat = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false));
+    let heartbeat = Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0));
     let (tx, _rx) = mpsc::channel::<WorkerStartupReport>();
     let runtime_atomics = Arc::new(crate::afxdp::worker_runtime::WorkerRuntimeAtomics::new());
     let panic_slot = Arc::new(Mutex::new(None::<String>));

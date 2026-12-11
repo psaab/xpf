@@ -80,21 +80,17 @@ fn backup_drain_prepared(
                     break;
                 }
                 *did_work = true;
-                binding
-                    .live
-                    .tx_packets
-                    .fetch_add(packets, Ordering::Relaxed);
-                binding.live.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+                crate::afxdp::add_single_writer_relaxed(&binding.live.tx_packets, packets);
+                crate::afxdp::add_single_writer_relaxed(&binding.live.tx_bytes, bytes);
                 // #760 instrumentation: these bytes went out via
                 // the post-CoS backup path in drain_pending_tx —
                 // they did NOT pass through any queue's token gate.
                 // Non-zero here is the direct fingerprint of the
                 // cap bypass we're hunting.
-                binding
-                    .live
-                    .owner_profile_owner
-                    .post_drain_backup_bytes
-                    .fetch_add(bytes, Ordering::Relaxed);
+                crate::afxdp::add_single_writer_relaxed(
+                    &binding.live.owner_profile_owner.post_drain_backup_bytes,
+                    bytes,
+                );
             }
             Err(TxError::Retry(reason)) => {
                 // #4971: expected TX backpressure — record the reason
@@ -175,21 +171,17 @@ fn backup_drain_local(
                 Ok((packets, bytes)) => {
                     if packets > 0 {
                         *did_work = true;
-                        binding
-                            .live
-                            .tx_packets
-                            .fetch_add(packets, Ordering::Relaxed);
-                        binding.live.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+                        crate::afxdp::add_single_writer_relaxed(&binding.live.tx_packets, packets);
+                        crate::afxdp::add_single_writer_relaxed(&binding.live.tx_bytes, bytes);
                         // #760 instrumentation: bytes that left via
                         // the fallback transmit_batch WITHOUT going
                         // through any CoS queue's token gate. See
                         // the post_drain_backup_bytes field comment
                         // for why this is the #760 smoking gun.
-                        binding
-                            .live
-                            .owner_profile_owner
-                            .post_drain_backup_bytes
-                            .fetch_add(bytes, Ordering::Relaxed);
+                        crate::afxdp::add_single_writer_relaxed(
+                            &binding.live.owner_profile_owner.post_drain_backup_bytes,
+                            bytes,
+                        );
                     }
                 }
                 Err(TxError::Retry(reason)) => {
@@ -201,10 +193,7 @@ fn backup_drain_local(
                 }
                 Err(TxError::Drop(reason)) => {
                     binding.live.tx_errors.fetch_add(1, Ordering::Relaxed);
-                    binding
-                        .live
-                        .tx_submit_error_drops
-                        .fetch_add(1, Ordering::Relaxed);
+                    crate::afxdp::add_single_writer_relaxed(&binding.live.tx_submit_error_drops, 1);
                     // #4971: exceptional drop path may still set_error.
                     binding.live.set_error(reason.message());
                 }

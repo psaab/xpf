@@ -27,7 +27,6 @@ use crate::{
 };
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 const WAN_IFINDEX: u32 = 11; // parent physical bind port for reth0.80 (logical 12, vlan 80)
 const WAN_VLAN_ID: u16 = 80;
@@ -660,7 +659,7 @@ fn host_reply_skips_userspace_lo0_preserving_3485_and_no_double_eval_19214() {
             .filters
             .values()
             .find(|f| f.name.as_str() == "protect-re")
-            .map(|f| f.terms[0].counter.packets.load(Ordering::Relaxed))
+            .map(|f| f.terms[0].counter.packets())
             .unwrap_or(0)
     };
 

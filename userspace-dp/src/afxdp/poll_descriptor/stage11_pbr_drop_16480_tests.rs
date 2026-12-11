@@ -27,7 +27,6 @@ use super::*;
 use crate::event_stream::codec::DataplaneEventKind;
 use crate::{FirewallFilterSnapshot, FirewallTermSnapshot};
 use std::net::Ipv4Addr;
-use std::sync::atomic::Ordering;
 
 const INGRESS_IFINDEX: u32 = 24;
 const SRC: Ipv4Addr = Ipv4Addr::new(10, 0, 61, 102);
@@ -71,7 +70,7 @@ fn pbr_term_hits(forwarding: &ForwardingState) -> u64 {
         .filters
         .values()
         .find(|filter| filter.name.as_str() == "edge-pbr")
-        .map(|filter| filter.terms[0].counter.packets.load(Ordering::Relaxed))
+        .map(|filter| filter.terms[0].counter.packets())
         .unwrap_or(0)
 }
 

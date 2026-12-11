@@ -42,9 +42,9 @@ fn imported(rg1_active: bool, rg2_active: bool) -> (Coordinator, SessionKey) {
         }));
     coordinator.workers.register(
         0,
-        WorkerRuntimeRecord::for_test(test_worker_handle(Arc::new(Mutex::new(
-            VecDeque::new(),
-        )))),
+        WorkerRuntimeRecord::for_test(test_worker_handle(Arc::new(
+            crate::afxdp::WorkerCommandQueue::new(),
+        ))),
         None,
     );
     coordinator

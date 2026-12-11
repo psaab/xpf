@@ -465,14 +465,12 @@ impl WorkerRecordsReader {
 #[cfg(test)]
 mod records_authority_tests_7209 {
     use super::*;
-    use crate::afxdp::WorkerCommand;
-    use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::atomic::AtomicU64;
 
-    fn handle(commands: Arc<Mutex<VecDeque<WorkerCommand>>>) -> WorkerHandle {
+    fn handle(commands: Arc<crate::afxdp::WorkerCommandQueue>) -> WorkerHandle {
         WorkerHandle {
-            stop: Arc::new(AtomicBool::new(false)),
-            heartbeat: Arc::new(AtomicU64::new(0)),
+            stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+            heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
             commands,
             session_export_ack: Arc::new(AtomicU64::new(0)),
             cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
@@ -481,7 +479,7 @@ mod records_authority_tests_7209 {
         }
     }
 
-    fn record(commands: Arc<Mutex<VecDeque<WorkerCommand>>>) -> WorkerRuntimeRecord {
+    fn record(commands: Arc<crate::afxdp::WorkerCommandQueue>) -> WorkerRuntimeRecord {
         WorkerRuntimeRecord::for_test(handle(commands))
     }
 
@@ -508,7 +506,7 @@ mod records_authority_tests_7209 {
             "handle must start empty or the assertions below prove nothing"
         );
 
-        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let queue = Arc::new(crate::afxdp::WorkerCommandQueue::new());
         workers.register(7, record(Arc::clone(&queue)), None);
 
         assert_eq!(
@@ -550,7 +548,7 @@ mod records_authority_tests_7209 {
         let mut left = WorkerManager::new();
         let right = WorkerManager::new();
         let right_handle = right.records_reader();
-        left.register(1, record(Arc::new(Mutex::new(VecDeque::new()))), None);
+        left.register(1, record(Arc::new(crate::afxdp::WorkerCommandQueue::new())), None);
         assert_eq!(
             left.records().len(),
             1,
@@ -576,7 +574,7 @@ mod records_authority_tests_7209 {
         for worker_id in 0..4u32 {
             workers.register(
                 worker_id,
-                record(Arc::new(Mutex::new(VecDeque::new()))),
+                record(Arc::new(crate::afxdp::WorkerCommandQueue::new())),
                 None,
             );
         }
@@ -606,13 +604,15 @@ mod records_authority_tests_7209 {
         /// observation.
         const NEVER_SIGNALLED: usize = usize::MAX;
         let mut workers = WorkerManager::new();
-        let stops: Vec<Arc<AtomicBool>> =
-            (0..3).map(|_| Arc::new(AtomicBool::new(false))).collect();
+        let stops: Vec<Arc<crate::afxdp::CachePaddedAtomicBool>> = (0..3)
+            .map(|_| Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)))
+            .collect();
         let observed: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
         for (worker_id, stop) in stops.iter().enumerate() {
-            let mut rec = record(Arc::new(Mutex::new(VecDeque::new())));
+            let mut rec = record(Arc::new(crate::afxdp::WorkerCommandQueue::new()));
             rec.handle.stop = Arc::clone(stop);
-            let peers: Vec<Arc<AtomicBool>> = stops.iter().map(Arc::clone).collect();
+            let peers: Vec<Arc<crate::afxdp::CachePaddedAtomicBool>> =
+                stops.iter().map(Arc::clone).collect();
             let observed = Arc::clone(&observed);
             let join = std::thread::spawn(move || {
                 // Wait for EVERY peer's stop flag, not just this worker's own.
@@ -717,8 +717,8 @@ mod records_authority_tests_7209 {
     #[test]
     fn f_a_real_join_handle_never_outlives_its_record_7209() {
         let mut workers = WorkerManager::new();
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut rec = record(Arc::new(Mutex::new(VecDeque::new())));
+        let stop = Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false));
+        let mut rec = record(Arc::new(crate::afxdp::WorkerCommandQueue::new()));
         rec.handle.stop = Arc::clone(&stop);
         let spun = Arc::clone(&stop);
         let join = std::thread::spawn(move || {
@@ -764,8 +764,8 @@ mod records_authority_tests_7209 {
     #[should_panic(expected = "un-joined worker thread")]
     fn g_clearing_records_while_a_thread_is_un_joined_fails_loudly_7209() {
         let mut workers = WorkerManager::new();
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut rec = record(Arc::new(Mutex::new(VecDeque::new())));
+        let stop = Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false));
+        let mut rec = record(Arc::new(crate::afxdp::WorkerCommandQueue::new()));
         rec.handle.stop = Arc::clone(&stop);
         let spun = Arc::clone(&stop);
         let join = std::thread::spawn(move || {
@@ -799,19 +799,17 @@ mod records_authority_tests_7209 {
 #[cfg(test)]
 mod heartbeat_teardown_19469_tests {
     use super::*;
-    use crate::afxdp::WorkerCommand;
     use crate::afxdp::bpf_map::{
         OwnedFd, create_heartbeat_array_map_for_test, heartbeat_fresh_mono, lookup_heartbeat_slot,
         require_heartbeat_array_root, update_heartbeat_slot,
     };
-    use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::atomic::AtomicU64;
 
-    fn test_record(stop: Arc<AtomicBool>) -> WorkerRuntimeRecord {
+    fn test_record(stop: Arc<crate::afxdp::CachePaddedAtomicBool>) -> WorkerRuntimeRecord {
         let handle = WorkerHandle {
             stop,
-            heartbeat: Arc::new(AtomicU64::new(0)),
-            commands: Arc::new(Mutex::new(VecDeque::<WorkerCommand>::new())),
+            heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
+            commands: Arc::new(crate::afxdp::WorkerCommandQueue::new()),
             session_export_ack: Arc::new(AtomicU64::new(0)),
             cos_status: Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
             runtime_atomics: Arc::new(crate::afxdp::worker_runtime::WorkerRuntimeAtomics::new()),
@@ -823,7 +821,7 @@ mod heartbeat_teardown_19469_tests {
     #[test]
     fn stop_and_clear_clears_live_state_even_when_heartbeat_fd_errors_19469() {
         let mut workers = WorkerManager::new();
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         workers.register(0, test_record(stop), None);
         workers.live.insert(1, Arc::new(BindingLiveState::new()));
@@ -858,7 +856,7 @@ mod heartbeat_teardown_19469_tests {
         ) {
             return;
         }
-        struct StopOnDrop(Arc<AtomicBool>);
+        struct StopOnDrop(Arc<crate::afxdp::CachePaddedAtomicBool>);
         impl Drop for StopOnDrop {
             fn drop(&mut self) {
                 self.0.store(true, Ordering::Release);
@@ -871,7 +869,7 @@ mod heartbeat_teardown_19469_tests {
         update_heartbeat_slot(hb_fd.fd, unrelated_slot, unrelated_ts).expect("seed unrelated slot");
 
         let mut workers = WorkerManager::new();
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false));
         let _stop_guard = StopOnDrop(Arc::clone(&stop));
         let stamped = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);

@@ -853,7 +853,9 @@ pub(in crate::afxdp) struct BindingLiveState {
     /// Atomic admission count for `pending_tx`: queued requests plus
     /// producer-held reservations that have not committed yet. This is the
     /// linearizable capacity gate; `pending_tx.len()` remains observational.
-    pub(super) pending_tx_admitted: AtomicUsize,
+    /// Cache-line padded so cross-worker producer CAS traffic never false-shares
+    /// with owner-only `BindingLiveState` fields.
+    pub(super) pending_tx_admitted: crate::afxdp::types::CachePaddedAtomicUsize,
     pub(super) last_error: Mutex<String>,
     /// #4971: lock-free last expected-TX-backpressure retry reason.
     /// Stores a `crate::afxdp::tx::TxRetryReason` ordinal (0 = none).
@@ -1124,9 +1126,15 @@ const _: [(); 64] = [(); std::mem::align_of::<BindingLiveState>()];
 // Single-writer hot-counter split adds 4 unconditional `inject_*` u64 fields
 // ahead of both sentinels (+32 bytes: 2960 -> 2992 and 3089 -> 3121) while
 // size stays 3136 (tail slack absorbed all 32 bytes in both prod & test builds).
-const _: [(); 3136] = [(); std::mem::size_of::<BindingLiveState>()];
-const _: [(); 2992] = [(); std::mem::offset_of!(BindingLiveState, pending_tx_admitted)];
-const _: [(); 3121] = [(); std::mem::offset_of!(BindingLiveState, delta_loss_pending)];
+// Cache-line padding `pending_tx_admitted` (`CachePaddedAtomicUsize`, align 64,
+// size 64) eliminates false sharing with owner-only counters: size grows by one
+// 64B cache line (3136 -> 3200), `pending_tx_admitted` aligns to offset 1088
+// (1088 % 64 == 0), and `delta_loss_pending` moves 3121 -> 3177 in both prod &
+// test builds.
+const _: [(); 3200] = [(); std::mem::size_of::<BindingLiveState>()];
+const _: [(); 1088] = [(); std::mem::offset_of!(BindingLiveState, pending_tx_admitted)];
+const _: [(); 3177] = [(); std::mem::offset_of!(BindingLiveState, delta_loss_pending)];
+const _: () = assert!(std::mem::offset_of!(BindingLiveState, pending_tx_admitted) % 64 == 0);
 
 impl BindingLiveState {
     pub(super) fn new() -> Self {
@@ -1365,7 +1373,7 @@ impl BindingLiveState {
             rx_fill_ring_empty_descs: AtomicU64::new(0),
             last_heartbeat: AtomicU64::new(0),
             max_pending_tx: AtomicU32::new(0),
-            pending_tx_admitted: AtomicUsize::new(0),
+            pending_tx_admitted: crate::afxdp::types::CachePaddedAtomicUsize::new(0),
             last_error: Mutex::new(String::new()),
             // #4971: 0 = no TX-retry backpressure reason recorded yet.
             last_tx_retry_status: AtomicU8::new(0),

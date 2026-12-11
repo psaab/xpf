@@ -32,7 +32,7 @@ pub(in crate::afxdp) struct DrainTxOutcome {
 pub(in crate::afxdp) struct DrainCtx<'a> {
     pub forwarding: &'a ForwardingState,
     pub worker_id: u32,
-    pub worker_commands_by_id: &'a BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>>,
+    pub worker_commands_by_id: &'a BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>>,
     pub now_ns: u64,
 }
 
@@ -52,10 +52,10 @@ pub(in crate::afxdp) fn bound_pending_tx_local(binding: &mut BindingWorker) {
             binding.telemetry.dbg_bound_pending_overflow += 1;
             binding.live.tx_errors.fetch_add(1, Ordering::Relaxed);
             // #710: dedicated drop-reason counter. Subset of tx_errors.
-            binding
-                .live
-                .pending_tx_local_overflow_drops
-                .fetch_add(1, Ordering::Relaxed);
+            crate::afxdp::add_single_writer_relaxed(
+                &binding.live.pending_tx_local_overflow_drops,
+                1,
+            );
             // #hb166 T-6(g): no per-drop `set_error(format!())` here — this
             // is a `while overflow` loop, so the String alloc fired once per
             // evicted packet under backpressure (hot-path-allocation-rule
@@ -88,10 +88,10 @@ pub(in crate::afxdp) fn bound_pending_tx_prepared(
             binding.live.tx_errors.fetch_add(1, Ordering::Relaxed);
             // #710: same drop category — prepared vs local FIFO is an
             // internal distinction irrelevant to the operator.
-            binding
-                .live
-                .pending_tx_local_overflow_drops
-                .fetch_add(1, Ordering::Relaxed);
+            crate::afxdp::add_single_writer_relaxed(
+                &binding.live.pending_tx_local_overflow_drops,
+                1,
+            );
             // #hb166 T-6(g): no per-drop `set_error(format!())` — same
             // hot-path String alloc removal as the local overflow loop above.
         }
@@ -104,7 +104,7 @@ pub(in crate::afxdp) fn drain_pending_tx(
     shared_recycles: &mut Vec<(u32, u64)>,
     forwarding: &ForwardingState,
     worker_id: u32,
-    worker_commands_by_id: &BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>>,
+    worker_commands_by_id: &BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>>,
 ) -> bool {
     drain_pending_tx_with_work(
         binding,
@@ -123,7 +123,7 @@ pub(in crate::afxdp) fn drain_pending_tx_with_work(
     shared_recycles: &mut Vec<(u32, u64)>,
     forwarding: &ForwardingState,
     worker_id: u32,
-    worker_commands_by_id: &BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>>,
+    worker_commands_by_id: &BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>>,
 ) -> DrainTxOutcome {
     if !binding_has_pending_tx_work(binding) {
         return DrainTxOutcome::default();
@@ -226,16 +226,17 @@ pub(super) fn drop_cos_bound_prepared_leftovers(
     }
     if dropped > 0 {
         binding.live.tx_errors.fetch_add(dropped, Ordering::Relaxed);
-        binding
-            .live
-            .owner_profile_owner
-            .post_drain_backup_cos_drops
-            .fetch_add(dropped, Ordering::Relaxed);
-        binding
-            .live
-            .owner_profile_owner
-            .post_drain_backup_cos_drop_bytes
-            .fetch_add(dropped_bytes, Ordering::Relaxed);
+        crate::afxdp::add_single_writer_relaxed(
+            &binding.live.owner_profile_owner.post_drain_backup_cos_drops,
+            dropped,
+        );
+        crate::afxdp::add_single_writer_relaxed(
+            &binding
+                .live
+                .owner_profile_owner
+                .post_drain_backup_cos_drop_bytes,
+            dropped_bytes,
+        );
     }
 }
 
@@ -345,16 +346,17 @@ pub(super) fn drop_cos_bound_local_leftovers(
     );
     if dropped > 0 {
         binding.live.tx_errors.fetch_add(dropped, Ordering::Relaxed);
-        binding
-            .live
-            .owner_profile_owner
-            .post_drain_backup_cos_drops
-            .fetch_add(dropped, Ordering::Relaxed);
-        binding
-            .live
-            .owner_profile_owner
-            .post_drain_backup_cos_drop_bytes
-            .fetch_add(dropped_bytes, Ordering::Relaxed);
+        crate::afxdp::add_single_writer_relaxed(
+            &binding.live.owner_profile_owner.post_drain_backup_cos_drops,
+            dropped,
+        );
+        crate::afxdp::add_single_writer_relaxed(
+            &binding
+                .live
+                .owner_profile_owner
+                .post_drain_backup_cos_drop_bytes,
+            dropped_bytes,
+        );
     }
 }
 
@@ -384,7 +386,7 @@ pub(super) fn ingest_cos_pending_tx(
     forwarding: &ForwardingState,
     now_ns: u64,
     worker_id: u32,
-    worker_commands_by_id: &BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>>,
+    worker_commands_by_id: &BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>>,
     shared_recycles: &mut Vec<(u32, u64)>,
 ) {
     ingest_cos_pending_tx_with_provenance(
@@ -416,7 +418,7 @@ pub(super) fn ingest_cos_pending_tx_with_provenance(
     forwarding: &ForwardingState,
     now_ns: u64,
     worker_id: u32,
-    worker_commands_by_id: &BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>>,
+    worker_commands_by_id: &BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>>,
     count_pps: bool,
     shared_recycles: &mut Vec<(u32, u64)>,
 ) {
@@ -539,18 +541,16 @@ pub(super) fn ingest_cos_pending_tx_with_provenance(
     unsafe { binding.live.take_pending_tx_into(&mut pending) };
     let peer_count = (pending.len() as u64).saturating_sub(owner_local_count);
     if count_pps && owner_local_count > 0 {
-        binding
-            .live
-            .owner_profile_owner
-            .owner_pps
-            .fetch_add(owner_local_count, Ordering::Relaxed);
+        crate::afxdp::add_single_writer_relaxed(
+            &binding.live.owner_profile_owner.owner_pps,
+            owner_local_count,
+        );
     }
     if count_pps && peer_count > 0 {
-        binding
-            .live
-            .owner_profile_peer
-            .peer_pps
-            .fetch_add(peer_count, Ordering::Relaxed);
+        crate::afxdp::add_single_writer_relaxed(
+            &binding.live.owner_profile_peer.peer_pps,
+            peer_count,
+        );
     }
     // #780 fast path: memoize the routing decision per
     // (egress_ifindex, cos_queue_id) across the batch. iperf-style
@@ -585,33 +585,52 @@ pub(super) fn ingest_cos_pending_tx_with_provenance(
     // caching BOTH Step 1 and Step 2 options on the decision, then
     // dispatching Step 1 → Step 2 → Step 3 with failure fallthrough
     // at each boundary.
+    #[derive(Clone, Copy)]
+    enum CachedStep1 {
+        Live(*const BindingLiveState),
+        Command(u32),
+    }
+    #[derive(Clone, Copy)]
+    struct CachedDecision {
+        step1: Option<CachedStep1>,
+        step2: Option<*const BindingLiveState>,
+    }
     let mut cached_key: Option<(i32, Option<u8>)> = None;
-    let mut cached_decision: Option<LocalRoutingDecision> = None;
+    let mut cached_decision: Option<CachedDecision> = None;
     process_pending_queue_in_place(&mut pending, |req| {
         let key = (req.egress_ifindex, req.cos_queue_id);
         if cached_key != Some(key) {
             cached_key = Some(key);
             let iface_fast_opt = binding.cos.cos_fast_interfaces.get(&req.egress_ifindex);
-            cached_decision = Some(resolve_local_routing_decision(
+            let resolved = resolve_local_routing_decision(
                 iface_fast_opt,
                 req.cos_queue_id,
                 worker_id,
                 &binding.live,
-            ));
+            );
+            cached_decision = Some(CachedDecision {
+                step1: resolved.step1.map(|s| match s {
+                    Step1Action::Live(live) => CachedStep1::Live(live as *const BindingLiveState),
+                    Step1Action::Command(id) => CachedStep1::Command(id),
+                }),
+                step2: resolved.step2.map(|live| live as *const BindingLiveState),
+            });
         }
-        let decision = cached_decision.as_ref().expect("decision cached above");
-        // Try Step 1 first (if present). `enqueue_tx_owned` does
-        // not currently return Err in any observed path (see
-        // umem.rs #710/#706 tests — drop-newest returns Ok), but
-        // the Result signature MUST be honored for
-        // cascade-equivalence.
-        let req = match &decision.step1 {
-            Some(Step1Action::Arc(arc)) => match arc.enqueue_tx_owned(req) {
-                Ok(()) => return Ok(()),
-                Err(req) => req,
-            },
-            Some(Step1Action::Command(owner_worker_id)) => {
-                if let Some(commands) = worker_commands_by_id.get(owner_worker_id) {
+        let decision = cached_decision.expect("decision cached above");
+        // Try Step 1 first (if present).
+        // SAFETY: Every `*const BindingLiveState` points into a heap-allocated
+        // `Arc<BindingLiveState>` held inside `binding.cos.cos_fast_interfaces`,
+        // which is never mutated or dropped during this drain loop, and is only
+        // ever shared-borrowed (`&BindingLiveState`), never aliased by `&mut`.
+        let req = match decision.step1 {
+            Some(CachedStep1::Live(live_ptr)) => {
+                match unsafe { &*live_ptr }.enqueue_tx_owned(req) {
+                    Ok(()) => return Ok(()),
+                    Err(req) => req,
+                }
+            }
+            Some(CachedStep1::Command(owner_worker_id)) => {
+                if let Some(commands) = worker_commands_by_id.get(&owner_worker_id) {
                     // #1807: a poisoned mutex is RECOVERED (committed-
                     // prefix + clear_poison policy, worker_queue.rs).
                     let mut pending = crate::afxdp::worker_queue::lock_recover(commands);
@@ -629,8 +648,8 @@ pub(super) fn ingest_cos_pending_tx_with_provenance(
             None => req,
         };
         // Fallthrough to Step 2 (if present).
-        let req = match &decision.step2 {
-            Some(arc) => match arc.enqueue_tx_owned(req) {
+        let req = match decision.step2 {
+            Some(live_ptr) => match unsafe { &*live_ptr }.enqueue_tx_owned(req) {
                 Ok(()) => return Ok(()),
                 Err(req) => req,
             },

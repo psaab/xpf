@@ -32,7 +32,7 @@ pub(super) use drain::{
 pub(super) mod cos_classify;
 pub(super) mod dispatch;
 pub(super) mod tcp_segmentation;
-pub(in crate::afxdp) use cos_classify::FILTER_FORWARDING_CLASS_FALLBACKS_TOTAL;
+pub(in crate::afxdp) use cos_classify::record_filter_forwarding_class_fallback;
 pub(super) use cos_classify::{
     CoSTxSelection, classify_generated_reply_deferred, enqueue_local_into_cos,
     reclassify_cached_ba_queue_and_lp_rewrite_with_logical,
@@ -58,7 +58,7 @@ pub(in crate::afxdp) mod test_support;
 #[cfg(test)]
 use super::cos::COS_MIN_BURST_BYTES;
 use super::cos::{
-    LocalRoutingDecision, PreparedRoutingDecision, Step1Action,
+    PreparedRoutingDecision, Step1Action,
     apply_cos_admission_ecn_policy_with_fill_pressure, cos_admission_limits_fused,
     cos_fill_frame_admission_exceeded, cos_fill_frame_ecn_pressure, cos_flow_bucket_index,
     cos_item_fill_slot, cos_item_flow_key, cos_queue_drain_all, cos_queue_is_empty,

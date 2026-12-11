@@ -83,7 +83,7 @@ struct DrainFixture {
     shared_nat_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: SharedSessionOwnerRgIndexes,
-    peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>>,
+    peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>>,
     worker_commands_by_id: &'static WorkerCommandQueues,
     pending_forwards: Vec<PendingForwardRequest>,
     shared_recycles: Vec<(u32, u64)>,

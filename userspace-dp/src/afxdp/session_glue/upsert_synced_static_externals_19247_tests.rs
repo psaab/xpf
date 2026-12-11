@@ -629,10 +629,10 @@ fn ha_session_import_scales_o1_with_1000_static_rules_19247() {
         coordinator.set_forwarding_for_test(build_state_with_static_rules(static_rules));
         // Register a live worker so `upsert_synced_session` exercises
         // `reserve_synced_translation` on the real HA import path.
-        let commands = Arc::new(Mutex::new(VecDeque::new()));
+        let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
         let handle = WorkerHandle {
-            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            heartbeat: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+            heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
             commands,
             session_export_ack: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
@@ -765,9 +765,9 @@ fn ha_session_import_scales_o1_with_1000_static_rules_19247() {
     let mut p_coord = Coordinator::new();
     p_coord.set_forwarding_for_test(p_state);
     let p_handle = WorkerHandle {
-        stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        heartbeat: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        commands: Arc::new(Mutex::new(VecDeque::new())),
+        stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+        heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
+        commands: Arc::new(crate::afxdp::WorkerCommandQueue::new()),
         session_export_ack: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
         runtime_atomics: Arc::new(crate::afxdp::worker_runtime::WorkerRuntimeAtomics::new()),

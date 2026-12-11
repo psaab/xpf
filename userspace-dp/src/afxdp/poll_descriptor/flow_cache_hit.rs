@@ -835,8 +835,7 @@ pub(super) fn stage_flow_cache_hit(
             .tx_selection
             .filter_forwarding_class_fallback_pinned
         {
-            crate::afxdp::tx::FILTER_FORWARDING_CLASS_FALLBACKS_TOTAL
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::afxdp::tx::record_filter_forwarding_class_fallback();
         }
         // #2573: replay ALL matched `then count` term counters, not just the
         // last. A #2544 fall-through flow can match multiple count terms.

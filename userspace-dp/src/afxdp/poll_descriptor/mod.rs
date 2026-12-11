@@ -224,8 +224,8 @@ pub(super) fn pptp_resolve_routing_domain(
 pub(in crate::afxdp) fn forget_pptp_control_channel(
     sessions: &mut SessionTable,
     inbox: &crate::session::pptp_control::PptpControlInbox,
-    self_worker_commands: Option<&Arc<Mutex<VecDeque<WorkerCommand>>>>,
-    peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    self_worker_commands: Option<&Arc<crate::afxdp::WorkerCommandQueue>>,
+    peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
     control_key: &SessionKey,
     closed_ns: u64,
 ) -> (usize, usize) {
@@ -244,8 +244,8 @@ pub(in crate::afxdp) fn forget_pptp_control_channel(
 pub(in crate::afxdp) fn forget_pptp_control_channel_with_liveness(
     sessions: &mut SessionTable,
     inbox: &crate::session::pptp_control::PptpControlInbox,
-    self_worker_commands: Option<&Arc<Mutex<VecDeque<WorkerCommand>>>>,
-    peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    self_worker_commands: Option<&Arc<crate::afxdp::WorkerCommandQueue>>,
+    peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
     worker_command_queues: Option<&WorkerCommandQueues>,
     control_key: &SessionKey,
     closed_ns: u64,
@@ -1128,9 +1128,15 @@ pub(super) fn poll_binding_process_descriptor_in_view(
         );
         sessions.set_app_id_catalog_epoch(worker_ctx.forwarding.app_catalog.epoch());
     }
-    // Load the immutable SA payload once for this RX batch. Stage 11 performs
-    // only plain map lookups against this guard, never another ArcSwap load.
-    let ipsec_sa_snapshot = worker_ctx.forwarding.ipsec_sa.load_snapshot();
+    // Skip `ArcSwap::load_full()` completely when 0 IPsec SAs are installed
+    // (one L1 Acquire load on `has_sas`). When SAs are installed, load the
+    // immutable SA payload once for this RX batch; if a Stage 11 ESP/NAT-T
+    // packet arrives while empty, lazily load once so Stale vs Miss stays exact.
+    let mut ipsec_sa_snapshot = if worker_ctx.forwarding.ipsec_sa.has_sas() {
+        Some(worker_ctx.forwarding.ipsec_sa.load_snapshot())
+    } else {
+        None
+    };
     let mut injected_desc = injected_packet.and_then(|(frame, meta)| {
         if frame.len() > crate::afxdp::UMEM_FRAME_SIZE as usize {
             crate::afxdp::wg_uncovered_forward::WG_UNCOVERED_QUEUE_SHED_TOTAL
@@ -2425,10 +2431,13 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     binding.scratch.scratch_recycle.push(desc.addr);
                                     continue;
                                 };
+                                let snapshot = ipsec_sa_snapshot.get_or_insert_with(|| {
+                                    worker_ctx.forwarding.ipsec_sa.load_snapshot()
+                                });
                                 match worker_ctx
                                     .forwarding
                                     .ipsec_sa
-                                    .lookup_loaded(&ipsec_sa_snapshot, key)
+                                    .lookup_loaded(snapshot, key)
                                 {
                                     crate::afxdp::forwarding::IpsecSaLookup::Hit => {
                                         SlowPathOutlet::Delegated
@@ -15512,7 +15521,7 @@ mod pptp_control_teardown_tests_11053 {
             .expect("second call");
         let inbox = crate::session::pptp_control::PptpControlInbox::default();
         let peer_queues: Vec<_> = (0..3)
-            .map(|_| Arc::new(Mutex::new(VecDeque::new())))
+            .map(|_| Arc::new(crate::afxdp::WorkerCommandQueue::new()))
             .collect();
 
         assert_eq!(
@@ -15542,7 +15551,7 @@ mod pptp_control_teardown_tests_11053 {
         // channel (while local worker holds 0 calls) so close must fan out.
         inbox.note_channel_taught(channel, 1);
         let mut sessions = SessionTable::new();
-        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let queue = Arc::new(crate::afxdp::WorkerCommandQueue::new());
         {
             let mut pending = queue.lock().expect("worker queue");
             for _ in 0..crate::afxdp::worker_queue::MAX_PENDING_WORKER_COMMANDS {
@@ -15630,7 +15639,7 @@ mod pptp_control_teardown_tests_11053 {
         let (a, b, key) = control_key();
         let control = crate::session::pptp::ControlChannelId::new(a, 49152, b, 1723);
         let call = PptpCall::new(a, 0x1111, b, 0x2222);
-        let own_queue = Arc::new(Mutex::new(VecDeque::from([
+        let own_queue = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from([
             WorkerCommand::InstallPptpCall {
                 call,
                 control,
@@ -15638,7 +15647,7 @@ mod pptp_control_teardown_tests_11053 {
                 reply_sender: None,
             },
         ])));
-        let peer_queue = Arc::new(Mutex::new(VecDeque::new()));
+        let peer_queue = Arc::new(crate::afxdp::WorkerCommandQueue::new());
         let inbox = crate::session::pptp_control::PptpControlInbox::default();
         // #19303: in production `InstallPptpCall` enters `own_queue` only after
         // draining `inbox`, which records `control` as taught.

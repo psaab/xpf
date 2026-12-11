@@ -200,7 +200,7 @@ fn run_one_poll_19372(
     let last_resolution = Arc::new(Mutex::new(None));
     let rg_epochs = std::array::from_fn(|_| AtomicU32::new(0));
     let pptp_control = Arc::new(crate::session::pptp_control::PptpControlInbox::default());
-    let empty_peers: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let empty_peers: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let worker_ctx = WorkerContext {
         pptp_control: &pptp_control,
         ident: &ident,

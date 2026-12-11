@@ -149,9 +149,9 @@ const DELIBERATELY_OFF_WIRE: &[&str] = &[
 
 fn seeded_worker(coord: &mut Coordinator, worker_id: u32) -> Arc<WorkerRuntimeAtomics> {
     let handle = WorkerHandle {
-        stop: Arc::new(AtomicBool::new(false)),
-        heartbeat: Arc::new(AtomicU64::new(0)),
-        commands: Arc::new(Mutex::new(VecDeque::new())),
+        stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+        heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
+        commands: Arc::new(crate::afxdp::WorkerCommandQueue::new()),
         session_export_ack: Arc::new(AtomicU64::new(0)),
         cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
         runtime_atomics: Arc::new(WorkerRuntimeAtomics::new()),
@@ -477,9 +477,9 @@ fn worker_runtime_status_binds_the_cold_path_scalars_6961() {
 
     let mut coord = Coordinator::new();
     let handle = WorkerHandle {
-        stop: Arc::new(AtomicBool::new(false)),
-        heartbeat: Arc::new(AtomicU64::new(0)),
-        commands: Arc::new(Mutex::new(VecDeque::new())),
+        stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+        heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
+        commands: Arc::new(crate::afxdp::WorkerCommandQueue::new()),
         session_export_ack: Arc::new(AtomicU64::new(0)),
         cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
         runtime_atomics: Arc::new(WorkerRuntimeAtomics::new()),

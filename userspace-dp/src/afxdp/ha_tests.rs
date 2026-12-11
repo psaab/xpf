@@ -51,7 +51,7 @@ fn activated_owner_rgs_detects_inactive_to_active_transitions() {
 fn update_ha_state_orders_demote_before_refresh_10366() {
     let mut coordinator = Coordinator::new();
     coordinator.set_forwarding_for_test(test_forwarding_state_with_fabric());
-    let worker_commands = Arc::new(Mutex::new(VecDeque::new()));
+    let worker_commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(worker_commands.clone())),
@@ -294,10 +294,10 @@ fn test_decision() -> SessionDecision {
     }
 }
 
-fn test_worker_handle(commands: Arc<Mutex<VecDeque<WorkerCommand>>>) -> WorkerHandle {
+fn test_worker_handle(commands: Arc<crate::afxdp::WorkerCommandQueue>) -> WorkerHandle {
     WorkerHandle {
-        stop: Arc::new(AtomicBool::new(false)),
-        heartbeat: Arc::new(AtomicU64::new(0)),
+        stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+        heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
         commands,
         session_export_ack: Arc::new(AtomicU64::new(0)),
         cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
@@ -320,7 +320,7 @@ fn update_ha_state_prewarms_split_rg_reverse_sessions_on_activation() {
             }),
             ..Default::default()
         }));
-    let worker_commands = Arc::new(Mutex::new(VecDeque::new()));
+    let worker_commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(worker_commands.clone())),
@@ -485,8 +485,8 @@ fn update_ha_state_demotion_recovers_from_poisoned_worker_command_mutex() {
     // call still completes ALL propagation and returns Ok.
     let mut coordinator = Coordinator::new();
     coordinator.set_forwarding_for_test(test_forwarding_state_with_fabric());
-    let worker_queues: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = (0..3u32)
-        .map(|_| Arc::new(Mutex::new(VecDeque::new())))
+    let worker_queues: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = (0..3u32)
+        .map(|_| Arc::new(crate::afxdp::WorkerCommandQueue::new()))
         .collect();
     for (worker_id, queue) in worker_queues.iter().enumerate() {
         coordinator.workers.register(
@@ -627,7 +627,7 @@ fn prewarm_recovers_from_poisoned_shared_session_mutex() {
     // synthesized + published (with the old code it would be absent).
     let mut coordinator = Coordinator::new();
     coordinator.set_forwarding_for_test(test_forwarding_state_split_rgs());
-    let worker_commands = Arc::new(Mutex::new(VecDeque::new()));
+    let worker_commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
 
     let entry = SyncedSessionEntry {
         sibling_last_seen_ns: 0, last_served_ns: 0,
@@ -889,7 +889,7 @@ fn refusal_counters_are_per_coordinator_not_process_global() {
     // Entry cap = 3 (one local row plus the imported forward/reverse pair).
     busy.synced_import_cap_override
         .store(1, std::sync::atomic::Ordering::Relaxed);
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     busy.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -1140,7 +1140,7 @@ fn synced_import_cap_rejects_over_ceiling_import_and_does_not_fan_out_18687() {
         LOGICAL_CEILING as usize,
         std::sync::atomic::Ordering::Relaxed,
     );
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     const WORKERS: usize = 3;
     for worker in 0..WORKERS {
         coordinator.workers.register(
@@ -1266,7 +1266,7 @@ fn over_ceiling_import_rejected_on_poisoned_shared_mutex() {
         LOGICAL_CEILING as usize,
         std::sync::atomic::Ordering::Relaxed,
     );
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -1361,7 +1361,7 @@ fn synced_import_cap_production_formula_is_three_times_replicated_node_ceiling()
     );
 
     const WORKERS: usize = 3;
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     for worker in 0..WORKERS {
         coordinator.workers.register(
             worker as u32,
@@ -1422,7 +1422,7 @@ fn synced_import_cap_applies_without_workers_and_preserves_shared_authority_1868
         "early-boot capacity refusal must be counted"
     );
 
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands)),
@@ -1510,7 +1510,7 @@ fn synced_import_cap_refuses_pair_past_odd_boundary_18687() {
         PER_TABLE_CEILING as usize,
         std::sync::atomic::Ordering::Relaxed,
     );
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands)),
@@ -1910,7 +1910,7 @@ fn kick_owner_rg_export_empty_set_is_noop_and_consumes_no_sequence() {
 #[test]
 fn kick_owner_rg_export_enqueues_command_then_wait_completes_on_ack() {
     let mut coordinator = Coordinator::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let handle = test_worker_handle(commands.clone());
     let ack = handle.session_export_ack.clone();
     coordinator
@@ -3257,7 +3257,7 @@ fn reserve6600_forwarding() -> ForwardingState {
 /// executing anything. That is how the first draft of this test failed, and it
 /// failed in the right direction: leg A red because the counter stayed 0.
 fn register_test_worker_7209(coordinator: &mut Coordinator) {
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands)),
@@ -3423,7 +3423,7 @@ fn reserve6600_entry(src_port: u16, pool_port: u16) -> SyncedSessionEntry {
 fn upsert_synced_session_refuses_import_whose_nat_port_is_locally_owned_6600() {
     let mut coordinator = Coordinator::new();
     coordinator.set_forwarding_for_test(reserve6600_forwarding());
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -3586,7 +3586,7 @@ fn upsert_synced_session_rolls_back_source_nat_when_nat64_refuses_6600() {
             no_v6_frag_header: false,
             ..Default::default()
         }]);
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -3830,7 +3830,7 @@ fn coordinator_pre_publish_reserve_uses_the_workers_zone_pair_6600() {
         .zone_id_to_name
         .insert(TEST_WAN_ZONE_ID, "wan".to_string());
     coordinator.set_forwarding_for_test(forwarding);
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -3944,7 +3944,7 @@ fn upsert_synced_session_reports_capacity_refusal_6785() {
         LOGICAL_CEILING as usize,
         std::sync::atomic::Ordering::Relaxed,
     );
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -3987,7 +3987,7 @@ fn upsert_synced_session_reports_capacity_refusal_6785() {
 fn full_worker_queue_import_reports_repair_and_applies_latest_intent_11360() {
     const WORKER_ID: u32 = 120;
     let mut coordinator = Coordinator::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         WORKER_ID,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -4109,7 +4109,7 @@ fn full_worker_queue_import_reports_repair_and_applies_latest_intent_11360() {
 fn missing_shared_import_repair_deletes_older_queued_upsert_11360() {
     const WORKER_ID: u32 = 122;
     let mut coordinator = Coordinator::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         WORKER_ID,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -4214,7 +4214,7 @@ fn repair_boundary_precedes_later_upsert_within_drain_budget_11718() {
     const WORKER_ID: u32 = 126;
     crate::afxdp::worker_queue::clear_session_import_repairs(WORKER_ID);
     let mut coordinator = Coordinator::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         WORKER_ID,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -4359,7 +4359,7 @@ fn refused_import_records_repair_before_queue_unlock_11718() {
     const WORKER_ID: u32 = 125;
     crate::afxdp::worker_queue::clear_session_import_repairs(WORKER_ID);
     let mut coordinator = Coordinator::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         WORKER_ID,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -4426,7 +4426,7 @@ fn refused_import_records_repair_before_queue_unlock_11718() {
 fn full_worker_repair_latch_reports_overflow_instead_of_applied_11360() {
     const WORKER_ID: u32 = 121;
     let mut coordinator = Coordinator::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         WORKER_ID,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -4575,7 +4575,7 @@ fn f1_overlapping_forwarding() -> ForwardingState {
 fn a_pass1_refused_import_is_counted_and_not_published_6979_f1() {
     let mut coordinator = Coordinator::new();
     coordinator.set_forwarding_for_test(f1_overlapping_forwarding());
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -5848,7 +5848,7 @@ fn the_reconcile_replay_rederives_a_dead_reverse_companion_7209() {
     );
     let queues = WorkerCommandQueues::new(BTreeMap::from([(
         0u32,
-        Arc::new(Mutex::new(VecDeque::new())),
+        Arc::new(crate::afxdp::WorkerCommandQueue::new()),
     )]));
     let before = coordinator.synced_reverse_rederived_total();
     let replayed = coordinator.replay_synced_sessions(
@@ -6497,7 +6497,7 @@ fn tunnel_remap_purge_preserves_adopted_nat64_reservation_14961() {
 fn upsert_synced_session_refuses_standalone_reverse_8015() {
     let mut coordinator = Coordinator::new();
     coordinator.set_forwarding_for_test(test_forwarding_state_with_fabric());
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -6627,7 +6627,7 @@ fn cap_rejected_forward_leaves_no_orphan_reverse_8015() {
         LOGICAL_CEILING as usize,
         std::sync::atomic::Ordering::Relaxed,
     );
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -6744,7 +6744,7 @@ fn cap_rejected_forward_leaves_no_orphan_reverse_8015() {
 #[test]
 fn owner_rg_export_pages_a_capped_window_without_rekicking_the_workers() {
     let mut coordinator = Coordinator::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let handle = test_worker_handle(commands.clone());
     let ack = handle.session_export_ack.clone();
     coordinator
@@ -6851,7 +6851,7 @@ fn owner_rg_export_pages_a_capped_window_without_rekicking_the_workers() {
 #[test]
 fn owner_rg_export_uncapped_drains_everything_and_reports_no_more() {
     let mut coordinator = Coordinator::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let handle = test_worker_handle(commands.clone());
     let ack = handle.session_export_ack.clone();
     coordinator
@@ -6901,7 +6901,7 @@ fn owner_rg_export_uncapped_drains_everything_and_reports_no_more() {
 #[test]
 fn owner_rg_export_exact_fit_reports_no_more() {
     let mut coordinator = Coordinator::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let handle = test_worker_handle(commands.clone());
     let ack = handle.session_export_ack.clone();
     coordinator
@@ -6944,7 +6944,7 @@ fn owner_rg_export_exact_fit_reports_no_more() {
 #[test]
 fn owner_rg_export_exact_cap_with_lagging_ack_reports_more() {
     let mut coordinator = Coordinator::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let handle = test_worker_handle(commands);
     let ack = handle.session_export_ack.clone();
     coordinator
@@ -7015,7 +7015,7 @@ fn owner_rg_export_exact_cap_with_lagging_ack_reports_more() {
 /// export buffer holding the remainder.
 fn open_capped_window_17127(
     coordinator: &Coordinator,
-    commands: &Arc<Mutex<VecDeque<WorkerCommand>>>,
+    commands: &Arc<crate::afxdp::WorkerCommandQueue>,
 ) -> (
     crate::afxdp::OwnerRgExportWait,
     Arc<crate::afxdp::binding_state::ExportBufferState>,
@@ -7102,7 +7102,7 @@ fn assert_window_untouched_17127(
 #[test]
 fn owner_rg_export_v2_refuses_unsupported_protocol_version_17127() {
     let mut coordinator = Coordinator::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let handle = test_worker_handle(commands.clone());
     coordinator
         .workers
@@ -7128,7 +7128,7 @@ fn owner_rg_export_v2_refuses_unsupported_protocol_version_17127() {
 #[test]
 fn owner_rg_export_v2_refuses_zero_token_continuation_17127() {
     let mut coordinator = Coordinator::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let handle = test_worker_handle(commands.clone());
     coordinator
         .workers
@@ -7156,7 +7156,7 @@ fn owner_rg_export_v2_refuses_zero_token_continuation_17127() {
 #[test]
 fn owner_rg_export_v2_refuses_page1_with_token_17127() {
     let mut coordinator = Coordinator::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let handle = test_worker_handle(commands.clone());
     coordinator
         .workers
@@ -7216,7 +7216,7 @@ fn owner_rg_export_v2_refuses_continuation_with_no_open_window_17127() {
 #[test]
 fn owner_rg_export_v2_refuses_token_mismatch_17127() {
     let mut coordinator = Coordinator::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let handle = test_worker_handle(commands.clone());
     coordinator
         .workers
@@ -7394,10 +7394,10 @@ fn peer_entry_9678() -> SyncedSessionEntry {
 fn coordinator_9678(
     rg_active: bool,
     local_flow: bool,
-) -> (Coordinator, Arc<Mutex<VecDeque<WorkerCommand>>>, SessionKey) {
+) -> (Coordinator, Arc<crate::afxdp::WorkerCommandQueue>, SessionKey) {
     let mut coordinator = Coordinator::new();
     coordinator.set_forwarding_for_test(reserve6600_forwarding());
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -7455,7 +7455,7 @@ fn shared_origin_9678(
         .map(|entry| (entry.origin, entry.decision.nat))
 }
 
-fn queued_upsert_9678(commands: &Arc<Mutex<VecDeque<WorkerCommand>>>, key: &SessionKey) -> bool {
+fn queued_upsert_9678(commands: &Arc<crate::afxdp::WorkerCommandQueue>, key: &SessionKey) -> bool {
     commands
         .lock()
         .expect("commands")
@@ -7560,8 +7560,8 @@ const RG_9714: i32 = 1;
 
 struct Fixture9714 {
     coordinator: Coordinator,
-    worker_a: Arc<Mutex<VecDeque<WorkerCommand>>>,
-    worker_b: Arc<Mutex<VecDeque<WorkerCommand>>>,
+    worker_a: Arc<crate::afxdp::WorkerCommandQueue>,
+    worker_b: Arc<crate::afxdp::WorkerCommandQueue>,
     forward: SyncedSessionEntry,
     reverse_key: SessionKey,
 }
@@ -7591,8 +7591,8 @@ fn fixture_9714_with_owner_rg(
 ) -> Fixture9714 {
     let mut coordinator = Coordinator::new();
     coordinator.set_forwarding_for_test(reserve6600_forwarding());
-    let worker_a = Arc::new(Mutex::new(VecDeque::new()));
-    let worker_b = Arc::new(Mutex::new(VecDeque::new()));
+    let worker_a = Arc::new(crate::afxdp::WorkerCommandQueue::new());
+    let worker_b = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(worker_a.clone())),
@@ -8364,7 +8364,7 @@ fn a_dropped_delete_half_raises_the_workers_delete_drop_epoch_9560() {
             }),
             ..Default::default()
         }));
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -8462,17 +8462,17 @@ fn an_ha_import_claims_its_steering_row_as_the_coordinator_9560() {
 #[test]
 fn activation_fan_out_collects_live_queues_only_9900() {
     use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
     let _shed_lock = crate::afxdp::worker_queue::SHED_TEST_LOCK
         .lock()
         .expect("shed test lock");
 
     fn fake_handle() -> crate::afxdp::types::WorkerHandle {
         crate::afxdp::types::WorkerHandle {
-            stop: Arc::new(AtomicBool::new(false)),
-            heartbeat: Arc::new(AtomicU64::new(0)),
-            commands: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+            heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
+            commands: Arc::new(crate::afxdp::WorkerCommandQueue::new()),
             session_export_ack: Arc::new(AtomicU64::new(0)),
             cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
             runtime_atomics: Arc::new(crate::afxdp::worker_runtime::WorkerRuntimeAtomics::new()),
@@ -8689,7 +8689,7 @@ fn debt_shape_9720(
 /// positional boundary (the final non-empty apply also runs the debt whose
 /// countdown completes with the last slice, so no extra pass is needed).
 fn drain_worker_commands_9720(
-    commands: &Arc<Mutex<VecDeque<WorkerCommand>>>,
+    commands: &Arc<crate::afxdp::WorkerCommandQueue>,
     sessions: &mut SessionTable,
     forwarding: &ForwardingState,
     ha_state: &BTreeMap<i32, HAGroupRuntime>,
@@ -8732,7 +8732,7 @@ fn drain_worker_commands_9720(
 /// drain without touching sessions, origins or the vacate flag, so any
 /// demote/vacate effect observed after the drain came from the transition
 /// commands, not the filler.
-fn fill_worker_queue_9720(commands: &Arc<Mutex<VecDeque<WorkerCommand>>>) {
+fn fill_worker_queue_9720(commands: &Arc<crate::afxdp::WorkerCommandQueue>) {
     let mut pending = commands.lock().expect("commands");
     pending.clear();
     for _ in 0..crate::afxdp::worker_queue::MAX_PENDING_WORKER_COMMANDS {
@@ -8755,7 +8755,7 @@ fn rg_demotion_at_full_queue_flips_origin_and_vacates_9720() {
     const W: u32 = 101;
     let mut coordinator = Coordinator::new();
     coordinator.set_forwarding_for_test(test_forwarding_state_with_fabric());
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         W,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -8891,7 +8891,7 @@ fn rg_activation_at_full_queue_refreshes_worker_9720() {
     const W: u32 = 102;
     let mut coordinator = Coordinator::new();
     coordinator.set_forwarding_for_test(test_forwarding_state_split_rgs());
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         W,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -9037,7 +9037,7 @@ fn rg_transition_with_room_is_unchanged_9720() {
     const W: u32 = 103;
     let mut coordinator = Coordinator::new();
     coordinator.set_forwarding_for_test(test_forwarding_state_with_fabric());
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         W,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -9130,7 +9130,7 @@ fn rg_demotion_with_one_slot_free_splits_and_redrives_9720() {
     const W: u32 = 104;
     let mut coordinator = Coordinator::new();
     coordinator.set_forwarding_for_test(test_forwarding_state_with_fabric());
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         W,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -9283,7 +9283,7 @@ fn empty_queue_with_debt_dispatches_positionally_9720() {
         0x10,
     ));
 
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let epoch_before = crate::afxdp::worker_queue::transition_debt_epoch(W);
     crate::afxdp::worker_queue::record_transition_debt(W, &[1], &[], true, 0);
     assert!(
@@ -9346,7 +9346,7 @@ fn queued_stale_reverse_upsert_healed_by_positioned_refresh_9720() {
     const W: u32 = 106;
     let mut coordinator = Coordinator::new();
     coordinator.set_forwarding_for_test(test_forwarding_state_split_rgs());
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         W,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -9505,7 +9505,7 @@ fn queued_forward_upsert_demoted_by_positioned_demote_9720() {
         },
     );
     coordinator.set_forwarding_for_test(forwarding);
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         W,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -9657,7 +9657,7 @@ fn stranded_demote_debt_skipped_after_failback_9720() {
     let skipped_before =
         crate::afxdp::worker_queue::HA_TRANSITION_DEMOTE_STALE_SKIPPED.load(Ordering::Relaxed);
     crate::afxdp::worker_queue::record_transition_debt(W, &[1], &[], false, 0);
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let ha_state = BTreeMap::from([(1, active_ha_runtime(now_ns / 1_000_000_000))]);
     let results = apply_worker_commands(
         &commands,
@@ -9710,7 +9710,7 @@ fn overstated_countdown_dispatched_on_empty_queue_9720() {
     crate::afxdp::worker_queue::clear_transition_debt(W);
 
     let mut sessions = SessionTable::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     crate::afxdp::worker_queue::record_transition_debt(
         W,
         &[],
@@ -9853,7 +9853,7 @@ fn split_debt_supersedes_and_dispatches_per_rg_9720() {
         "recording Demote[1] must strip RG1 from the older Refresh (#9720 R5a)"
     );
 
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let ha_state = BTreeMap::from([
         (1, inactive_ha_runtime(now_ns / 1_000_000_000)),
         (2, active_ha_runtime(now_ns / 1_000_000_000)),
@@ -9941,7 +9941,7 @@ fn triple_flap_debt_collapses_to_net_demote_9720() {
         "the flap must collapse to a single net Demote[1] (#9720 R5b)"
     );
 
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let ha_state = BTreeMap::from([(1, inactive_ha_runtime(now_ns / 1_000_000_000))]);
     let results = apply_worker_commands(
         &commands,
@@ -10715,7 +10715,7 @@ fn policy_shared_absent_companion_is_applied_not_partial_10512() {
 #[test]
 fn policy_batch_remove_abort_quiesces_shared_then_fails_loud_10512() {
     let mut fixture = fixture_10512_lease(225, 42593, 52593, 0xF80512, 0xC80512);
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     {
         let mut queue = commands.lock().expect("queue");
         for _ in 0..crate::afxdp::worker_queue::MAX_PENDING_WORKER_COMMANDS {
@@ -10754,7 +10754,7 @@ fn policy_batch_remove_abort_quiesces_shared_then_fails_loud_10512() {
 #[test]
 fn policy_batch_dead_abort_quiesces_shared_then_fails_loud_10512() {
     let mut fixture = fixture_10512_lease(226, 42693, 52693, 0xF90512, 0xC90512);
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let handle = test_worker_handle(commands);
     handle
         .runtime_atomics
@@ -10792,7 +10792,7 @@ fn policy_batch_dead_abort_quiesces_shared_then_fails_loud_10512() {
 #[test]
 fn policy_batch_abort_probe_retries_once_then_fails_loud_10512() {
     let mut fixture = fixture_10512_lease(227, 42793, 52793, 0xFA0512, 0xCA0512);
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     fixture.coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -10981,7 +10981,7 @@ fn policy_batch_covered_intent_executes_then_reports_mirror_10512() {
             }),
             ..Default::default()
         }));
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     fixture.coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -11076,7 +11076,7 @@ fn policy_batch_uncovered_intent_fails_loud_then_quiesces_shared_10512() {
             }),
             ..Default::default()
         }));
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     fixture.coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -11176,7 +11176,7 @@ fn policy_batch_uncovered_intent_fails_loud_then_quiesces_shared_10512() {
 fn policy_batch_mapless_intent_still_retires_registry_10512() {
     let mut fixture = fixture_10512_lease(231, 43193, 53193, 0xFF0512, 0xCF0512);
     // NOTE: no bpf_maps.store — the session map is unbound (fd -1 path).
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     fixture.coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -11282,7 +11282,7 @@ fn policy_batch_mapless_intent_still_retires_registry_10512() {
 fn scoped_peer_delete_matched_removes_and_fans_out_conditional_10512() {
     use super::session_import::SyncedDeleteOutcome;
     let mut fixture = fixture_10512_lease(232, 43293, 53293, 0xF10512, 0xC10512);
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     fixture.coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -11349,7 +11349,7 @@ fn scoped_peer_delete_captures_companion_id_before_reverse_removal_15784() {
     use super::session_import::SyncedDeleteOutcome;
     let mut fixture = fixture_10512_lease(235, 43593, 53593, 0xF15784, 0xC15784);
     assert_ne!(fixture.reverse.session_id, 0, "fixture companion id");
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     fixture.coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -11401,7 +11401,7 @@ fn scoped_peer_delete_captures_companion_id_before_reverse_removal_15784() {
 fn scoped_peer_delete_replaced_companion_survives_queue_delay_15784() {
     use super::session_import::SyncedDeleteOutcome;
     let mut fixture = fixture_10512_lease(236, 43693, 53693, 0xF25784, 0xC25784);
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     fixture.coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -11469,7 +11469,7 @@ fn scoped_peer_delete_replaced_companion_survives_queue_delay_15784() {
 fn scoped_peer_delete_mismatched_survives_and_counts_10512() {
     use super::session_import::SyncedDeleteOutcome;
     let mut fixture = fixture_10512_lease(233, 43393, 53393, 0xF20512, 0xC20512);
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     fixture.coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -11506,7 +11506,7 @@ fn scoped_peer_delete_mismatched_survives_and_counts_10512() {
 fn scoped_peer_delete_absent_is_stale_without_side_effects_10512() {
     use super::session_import::SyncedDeleteOutcome;
     let mut fixture = fixture_10512_lease(234, 43493, 53493, 0xF30512, 0xC30512);
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     fixture.coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -11541,7 +11541,7 @@ fn scoped_peer_delete_absent_is_stale_without_side_effects_10512() {
 fn scoped_peer_delete_zero_identity_refuses_without_side_effects_10512() {
     use super::session_import::SyncedDeleteOutcome;
     let mut fixture = fixture_10512_lease(235, 43593, 53593, 0xF40512, 0xC40512);
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     fixture.coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -11574,7 +11574,7 @@ fn scoped_peer_delete_zero_identity_refuses_without_side_effects_10512() {
 
 /// Pump every listed worker queue once through the real dispatch loop.
 fn pump_list_queues10512(
-    queues: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    queues: &[Arc<crate::afxdp::WorkerCommandQueue>],
     tables: &mut [SessionTable],
 ) {
     let forwarding = ForwardingState::default();
@@ -11582,7 +11582,7 @@ fn pump_list_queues10512(
 }
 
 fn pump_list_queues_with_forwarding10512(
-    queues: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    queues: &[Arc<crate::afxdp::WorkerCommandQueue>],
     tables: &mut [SessionTable],
     forwarding: &ForwardingState,
 ) {
@@ -11614,7 +11614,7 @@ fn pump_list_queues_with_forwarding10512(
 fn call_list_with_pump10512(
     domain: &super::ha::SessionDomain,
     req: &crate::protocol::SessionPolicyListRequest,
-    queues: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    queues: &[Arc<crate::afxdp::WorkerCommandQueue>],
     tables: &mut [SessionTable],
 ) -> (
     Vec<crate::protocol::SessionPolicyMatch>,
@@ -11630,7 +11630,7 @@ fn call_list_with_pump10512(
 fn call_list_with_forwarding_pump10512(
     domain: &super::ha::SessionDomain,
     req: &crate::protocol::SessionPolicyListRequest,
-    queues: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    queues: &[Arc<crate::afxdp::WorkerCommandQueue>],
     tables: &mut [SessionTable],
     forwarding: &ForwardingState,
 ) -> (
@@ -11729,7 +11729,7 @@ fn coord_list_bound_shared_only_row_reports_incomplete_12072() {
     let forwarding = prepublish_list_forwarding12072();
     let mut coordinator = Coordinator::new();
     coordinator.set_forwarding_for_test(forwarding.clone());
-    let q0 = Arc::new(Mutex::new(VecDeque::new()));
+    let q0 = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(q0.clone())),
@@ -11806,7 +11806,7 @@ fn coord_list_bound_sync_import_resolves_current_policy_id_12072() {
     let forwarding = prepublish_list_forwarding12072();
     let mut coordinator = Coordinator::new();
     coordinator.set_forwarding_for_test(forwarding.clone());
-    let q0 = Arc::new(Mutex::new(VecDeque::new()));
+    let q0 = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(q0.clone())),
@@ -11901,8 +11901,8 @@ fn coord_list_bound_sync_import_resolves_current_policy_id_12072() {
 fn coord_list_fans_out_merges_and_dedups_10512() {
     let now_ns = 1_000_000_000u64;
     let mut coordinator = Coordinator::new();
-    let q0 = Arc::new(Mutex::new(VecDeque::new()));
-    let q1 = Arc::new(Mutex::new(VecDeque::new()));
+    let q0 = Arc::new(crate::afxdp::WorkerCommandQueue::new());
+    let q1 = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(q0.clone())),
@@ -11949,7 +11949,7 @@ fn coord_list_fans_out_merges_and_dedups_10512() {
 fn coord_list_unbound_peer_row_excluded_from_prepublish_12072() {
     let now_ns = 1_000_000_000u64;
     let mut coordinator = Coordinator::new();
-    let q0 = Arc::new(Mutex::new(VecDeque::new()));
+    let q0 = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(q0.clone())),
@@ -12095,7 +12095,7 @@ fn coord_list_unbound_peer_row_excluded_from_prepublish_12072() {
 fn coord_list_pages_beyond_4096_10512() {
     let now_ns = 1_000_000_000u64;
     let mut coordinator = Coordinator::new();
-    let q0 = Arc::new(Mutex::new(VecDeque::new()));
+    let q0 = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(q0.clone())),
@@ -12143,7 +12143,7 @@ fn coord_list_rotates_continuation_tokens_across_3plus_pages_19420() {
     let now_ns = 1_000_000_000u64;
     let total_rows = 12_500u32; // 4 pages: 4096 + 4096 + 4096 + 212
     let mut coordinator = Coordinator::new();
-    let q0 = Arc::new(Mutex::new(VecDeque::new()));
+    let q0 = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(q0.clone())),
@@ -12239,7 +12239,7 @@ fn coord_list_exact_page_boundaries_19420() {
         (12288u32, vec![4096, 4096, 4096]),
     ] {
         let mut coordinator = Coordinator::new();
-        let q0 = Arc::new(Mutex::new(VecDeque::new()));
+        let q0 = Arc::new(crate::afxdp::WorkerCommandQueue::new());
         coordinator.workers.register(
             0,
             WorkerRuntimeRecord::for_test(test_worker_handle(q0.clone())),
@@ -12529,7 +12529,7 @@ fn coord_list_capture_ttl_lru_and_clear_19420() {
 #[test]
 fn coord_list_unacked_worker_times_out_incomplete_10512() {
     let mut coordinator = Coordinator::new();
-    let q0 = Arc::new(Mutex::new(VecDeque::new()));
+    let q0 = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(q0.clone())),
@@ -12909,7 +12909,7 @@ fn upsert_synced_session_refuses_stale_zone_replay_10612() {
         .insert(TEST_WAN_ZONE_ID, "wan".to_string());
     forwarding.zone_set_validated = true;
     coordinator.set_forwarding_for_test(forwarding);
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
@@ -13108,7 +13108,7 @@ fn pbr_stamped_split_rg_reverse_prewarm_uses_native_table_12086() {
         },
     );
     coordinator.set_forwarding_for_test(forwarding);
-    let worker_commands = Arc::new(Mutex::new(VecDeque::new()));
+    let worker_commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(worker_commands.clone())),
@@ -13350,8 +13350,8 @@ fn reverse_prewarm_unresolvable_domain_keeps_default_reply_rg_12086() {
 fn synced_delete_refuses_when_nat_lands_after_candidate_read_13712() {
     let mut coordinator = Coordinator::new();
     coordinator.set_forwarding_for_test(reserve6600_forwarding());
-    let worker_a = Arc::new(Mutex::new(VecDeque::new()));
-    let worker_b = Arc::new(Mutex::new(VecDeque::new()));
+    let worker_a = Arc::new(crate::afxdp::WorkerCommandQueue::new());
+    let worker_b = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         0,
         WorkerRuntimeRecord::for_test(test_worker_handle(worker_a.clone())),
@@ -13531,7 +13531,7 @@ fn zero_worker_import_refuses_interface_control_tuple_14084() {
     );
     let queues = WorkerCommandQueues::new(BTreeMap::from([(
         0u32,
-        Arc::new(Mutex::new(VecDeque::new())),
+        Arc::new(crate::afxdp::WorkerCommandQueue::new()),
     )]));
     assert_eq!(
         coordinator.replay_synced_sessions(
@@ -13817,7 +13817,7 @@ fn policy_deferred_redirects_release_coordinator_claim_14840() {
 #[test]
 fn kick_export_refused_worker_fails_fast_15950() {
     let mut coordinator = Coordinator::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     {
         let mut q = commands.lock().unwrap();
         for _ in 0..crate::afxdp::worker_queue::MAX_PENDING_WORKER_COMMANDS {
@@ -13924,7 +13924,7 @@ fn synced_delete_outcome_contract_table_17138() {
 #[test]
 fn owner_rg_export_abandon_unblocks_the_next_fresh_kick_18752() {
     let mut coordinator = Coordinator::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let handle = test_worker_handle(commands.clone());
     coordinator
         .workers
@@ -13957,7 +13957,7 @@ fn owner_rg_export_abandon_unblocks_the_next_fresh_kick_18752() {
 #[test]
 fn owner_rg_export_abandon_with_a_stale_token_leaves_the_window_open_18752() {
     let mut coordinator = Coordinator::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let handle = test_worker_handle(commands.clone());
     coordinator
         .workers
@@ -14028,7 +14028,7 @@ fn owner_rg_export_abandon_with_a_stale_token_leaves_the_window_open_18752() {
 #[test]
 fn owner_rg_export_abandon_by_client_window_when_page1_was_lost_18752() {
     let mut coordinator = Coordinator::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let handle = test_worker_handle(commands.clone());
     coordinator
         .workers

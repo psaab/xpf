@@ -889,12 +889,12 @@ fn ha_imported_transient_dynamic_snat_keeps_canonical_worker_entry_12187() {
     let forwarding = imported_snat_worker_forwarding(false);
     let mut coordinator = crate::afxdp::Coordinator::new();
     coordinator.set_forwarding_for_test(forwarding.clone());
-    let worker_commands = Arc::new(Mutex::new(VecDeque::new()));
+    let worker_commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         3,
         crate::afxdp::WorkerRuntimeRecord::for_test(crate::afxdp::WorkerHandle {
-            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            heartbeat: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+            heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
             commands: worker_commands.clone(),
             session_export_ack: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
@@ -1077,12 +1077,12 @@ fn ha_imported_transient_dynamic_snat_local_alias_keeps_shared_canonical_12187()
     let forwarding = imported_snat_worker_forwarding(false);
     let mut coordinator = crate::afxdp::Coordinator::new();
     coordinator.set_forwarding_for_test(forwarding.clone());
-    let worker_commands = Arc::new(Mutex::new(VecDeque::new()));
+    let worker_commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     coordinator.workers.register(
         3,
         crate::afxdp::WorkerRuntimeRecord::for_test(crate::afxdp::WorkerHandle {
-            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            heartbeat: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+            heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
             commands: worker_commands.clone(),
             session_export_ack: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
@@ -5446,7 +5446,7 @@ fn reverse_hit_revalidation_preserves_pair_zones_14941() {
     let shared_nat = Arc::new(Mutex::new(FastMap::default()));
     let shared_wire = Arc::new(Mutex::new(FastMap::default()));
     let owner_indexes = crate::afxdp::SharedSessionOwnerRgIndexes::default();
-    let peer_commands: Vec<Arc<Mutex<std::collections::VecDeque<crate::afxdp::WorkerCommand>>>> =
+    let peer_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> =
         Vec::new();
     let flow = SessionFlow {
         src_ip: reverse.src_ip,
@@ -5576,7 +5576,7 @@ fn forward_hit_revalidation_still_rebinds_pair_14941() {
     let shared_nat = Arc::new(Mutex::new(FastMap::default()));
     let shared_wire = Arc::new(Mutex::new(FastMap::default()));
     let owner_indexes = crate::afxdp::SharedSessionOwnerRgIndexes::default();
-    let peer_commands: Vec<Arc<Mutex<std::collections::VecDeque<crate::afxdp::WorkerCommand>>>> =
+    let peer_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> =
         Vec::new();
     let flow = SessionFlow {
         src_ip: forward.src_ip,

@@ -35,7 +35,7 @@ fn steering_row_present(key: &SessionKey) -> bool {
 
 fn make_split_rg_coordinator(
     worker_count: u32,
-) -> (Coordinator, Vec<Arc<Mutex<VecDeque<WorkerCommand>>>>) {
+) -> (Coordinator, Vec<Arc<crate::afxdp::WorkerCommandQueue>>) {
     let mut coordinator = Coordinator::new();
     coordinator.set_forwarding_for_test(test_forwarding_state_split_rgs());
     coordinator
@@ -48,7 +48,7 @@ fn make_split_rg_coordinator(
         }));
     let mut queues = Vec::with_capacity(worker_count as usize);
     for id in 0..worker_count {
-        let q = Arc::new(Mutex::new(VecDeque::new()));
+        let q = Arc::new(crate::afxdp::WorkerCommandQueue::new());
         coordinator.workers.register(
             id,
             WorkerRuntimeRecord::for_test(test_worker_handle(Arc::clone(&q))),
@@ -78,7 +78,7 @@ fn set_ha(coordinator: &Coordinator, rg1_active: bool, rg2_active: bool) {
 
 fn drain_worker(
     coordinator: &Coordinator,
-    queue: &Arc<Mutex<VecDeque<WorkerCommand>>>,
+    queue: &Arc<crate::afxdp::WorkerCommandQueue>,
     worker_id: u32,
     sessions: &mut SessionTable,
 ) {
@@ -557,7 +557,7 @@ fn b1_install_parity_shared_promote_peer_synced_stale_zone_and_materialized_firs
     let replica_first = synced_replica_entry(&promote);
     assert_eq!(replica_first.origin, SessionOrigin::WorkerLocalImport);
     for table in [&mut worker_a, &mut worker_b] {
-        let q = Arc::new(Mutex::new(VecDeque::from([WorkerCommand::UpsertSynced(
+        let q = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from([WorkerCommand::UpsertSynced(
             replica_first.clone(),
         )])));
         let _ = apply_worker_commands(
@@ -595,7 +595,7 @@ fn b1_install_parity_shared_promote_peer_synced_stale_zone_and_materialized_firs
 
     // Apply reference today's UpsertSynced(SharedPromote) + UpsertSynced(peer)
     // on worker_b.
-    let ref_q = Arc::new(Mutex::new(VecDeque::from([
+    let ref_q = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from([
         WorkerCommand::UpsertSynced(promote.clone()),
         WorkerCommand::UpsertSynced(synced_replica_entry(&peer)),
     ])));
@@ -886,7 +886,7 @@ fn b1_split_rg_cross_rg_demotion_never_clobbers_demoted_forward_18641() {
     // Seed W0 with the live SharedPromote copy before RG2 activates.
     let mut w0_table = SessionTable::new();
     let ha_before = coordinator.ha.rg_runtime.load_full();
-    let seed_q = Arc::new(Mutex::new(VecDeque::from([WorkerCommand::UpsertSynced(
+    let seed_q = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from([WorkerCommand::UpsertSynced(
         fwd.clone(),
     )])));
     let _ = apply_worker_commands(
@@ -989,7 +989,7 @@ fn b1_live_traffic_promotion_during_deferred_window_installs_replica_on_siblings
         );
         let mut w0_table = SessionTable::new();
         let ha_now = coordinator.ha.rg_runtime.load_full();
-        let w0_promote_q = Arc::new(Mutex::new(VecDeque::from([WorkerCommand::UpsertSynced(
+        let w0_promote_q = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from([WorkerCommand::UpsertSynced(
             promoted,
         )])));
         let _ = apply_worker_commands(
@@ -1071,7 +1071,7 @@ fn b1_live_traffic_promotion_during_deferred_window_installs_replica_on_siblings
         );
         let mut w0_table = SessionTable::new();
         let ha_now = coordinator.ha.rg_runtime.load_full();
-        let w0_promote_q = Arc::new(Mutex::new(VecDeque::from([WorkerCommand::UpsertSynced(
+        let w0_promote_q = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from([WorkerCommand::UpsertSynced(
             inc_b,
         )])));
         let _ = apply_worker_commands(

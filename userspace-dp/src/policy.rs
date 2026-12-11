@@ -685,42 +685,32 @@ impl Default for PolicyRule {
 /// interval the two fields reconcile (each total is exact). Do not assert an
 /// exact `bytes == packets * frame_len` relationship on one instantaneous
 /// snapshot.
-#[derive(Debug, Default)]
+#[repr(C, align(64))]
+#[derive(Debug)]
 pub(crate) struct PolicyRuleCounter {
-    packets: AtomicU64,
-    bytes: AtomicU64,
+    /// #3448: clear epoch isolated onto its own 64-byte read-mostly cache line
+    /// so steady-state reads never false-share with counter writes.
+    generation: crate::afxdp::CachePaddedAtomicU64,
+    /// #3782: monotonic operator-clear baseline totals. `reset()` advances
+    /// these rather than mutating worker shards, keeping dedicated worker
+    /// shards strictly single-writer while preserving concurrent post-clear hits.
+    baseline_packets: AtomicU64,
+    baseline_bytes: AtomicU64,
     /// #3395: the stable rule identity (`stable_policy_rule_id`, the
     /// `from->to/name` string, or `DEFAULT_POLICY_COUNTER_RULE_ID` for the
-    /// implicit default-policy counter) this counter belongs to. Set once at
-    /// creation in `PolicyCounterStore::rule_hit_counter` and never mutated, so
-    /// a session that BOUND this `Arc` at install (`SessionMetadata::
-    /// policy_counter`, #3322) can recover the stable identity of its admitting
-    /// rule from the bound handle alone — without a new per-session field. Used
-    /// by `PolicyState::reresolve_session_policy_id` to re-resolve the CURRENT
-    /// positional `policy_id` (#3056) of an established session at the local
-    /// publish surfaces (live-row refresh + RT_FLOW SESSION_CLOSE), so a live
-    /// mid-list policy insert/delete no longer mis-attributes the session
-    /// (#3395). The placeholder `Default` counters (`PolicyRule::default()` /
-    /// `PolicyState::default()`) carry an empty id; production counters always
-    /// flow through `rule_hit_counter` and carry the real id.
+    /// implicit default-policy counter) this counter belongs to.
     rule_id: Box<str>,
-    /// #3448: clear epoch. `clear security policies hit-count` resets the
-    /// shared `packets`/`bytes` atomics but cannot reach the per-worker
-    /// pending hit-count batches buffered by `record_policy_hit_counter`
-    /// (up to `POLICY_HIT_FLUSH_PACKETS`). Without an epoch, a pending batch
-    /// recorded before the clear would `add_batch` its stale pre-clear counts
-    /// onto the freshly-zeroed counter at the next RX-batch flush, so the
-    /// clear appeared to fail or to invent traffic. `reset()` bumps this
-    /// generation; each pending batch records the generation it was captured
-    /// under and is DISCARDED (not flushed) if the generation has advanced.
-    ///
-    /// #3782: bumping the generation BEFORE zeroing opened the inverse race —
-    /// a POST-clear batch (captured under the new generation, admitted by the
-    /// guard) could be clobbered by a `store(0)` running after the bump. So
-    /// `reset()` no longer stores zero; it `fetch_sub`s the observed pre-clear
-    /// total (see [`PolicyRuleCounter::reset`]), which cannot overwrite a
-    /// concurrent post-clear increment.
-    generation: AtomicU64,
+    /// Per-worker cache-line-isolated monotonic `(packets, bytes)` shards.
+    shards: Box<[crate::afxdp::CachePaddedPacketsBytes; crate::afxdp::MAX_COUNTER_SHARDS]>,
+}
+
+const _: () = assert!(std::mem::align_of::<PolicyRuleCounter>() == 64);
+const _: () = assert!(std::mem::offset_of!(PolicyRuleCounter, baseline_packets) >= 64);
+
+impl Default for PolicyRuleCounter {
+    fn default() -> Self {
+        Self::with_rule_id("")
+    }
 }
 
 impl PolicyRuleCounter {
@@ -731,11 +721,30 @@ impl PolicyRuleCounter {
     /// that bound the handle.
     pub(crate) fn with_rule_id(rule_id: &str) -> Self {
         Self {
-            packets: AtomicU64::new(0),
-            bytes: AtomicU64::new(0),
+            generation: crate::afxdp::CachePaddedAtomicU64::new(0),
+            baseline_packets: AtomicU64::new(0),
+            baseline_bytes: AtomicU64::new(0),
             rule_id: Box::from(rule_id),
-            generation: AtomicU64::new(0),
+            shards: crate::afxdp::alloc_sharded_array(),
         }
+    }
+
+    #[inline]
+    fn load_packets(&self) -> u64 {
+        let mut sum = 0u64;
+        for shard in self.shards.iter() {
+            sum = sum.wrapping_add(shard.packets.load(Ordering::Relaxed));
+        }
+        sum.saturating_sub(self.baseline_packets.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    fn load_bytes(&self) -> u64 {
+        let mut sum = 0u64;
+        for shard in self.shards.iter() {
+            sum = sum.wrapping_add(shard.bytes.load(Ordering::Relaxed));
+        }
+        sum.saturating_sub(self.baseline_bytes.load(Ordering::Relaxed))
     }
 
     /// #5445 (test-only): the shared packet total, for asserting that the
@@ -744,23 +753,16 @@ impl PolicyRuleCounter {
     /// after the per-packet `SessionLookup` stopped cloning the counter `Arc`.
     #[cfg(test)]
     pub(crate) fn test_packet_count(&self) -> u64 {
-        self.packets.load(Ordering::Relaxed)
+        self.load_packets()
     }
 
     /// #6304 (test-only): the shared byte total. Needed to bind the `packet_bytes`
     /// ARGUMENT at a call site, not merely that some packet was counted — the
     /// flow-cache-hit replay passes `meta.pkt_len`, and a call site that passed a
     /// stripped or zero length would still advance `test_packet_count`.
-    ///
-    /// The struct doc's "do not assert an exact `bytes == packets * frame_len`
-    /// relationship on one instantaneous snapshot" is a CONCURRENT-reader
-    /// caveat: the two fields are separate atomics, so a monitor sampling a live
-    /// counter can catch the pair mid-update. A single-threaded test that
-    /// records a known number of packets and reads afterwards observes both
-    /// increments, so the exact relationship holds there.
     #[cfg(test)]
     pub(crate) fn test_byte_count(&self) -> u64 {
-        self.bytes.load(Ordering::Relaxed)
+        self.load_bytes()
     }
 
     /// #3395: the stable rule identity this counter belongs to (empty for a
@@ -770,10 +772,7 @@ impl PolicyRuleCounter {
     }
 
     fn add(&self, packet_len: u64) {
-        self.packets.fetch_add(1, Ordering::Relaxed);
-        if packet_len != 0 {
-            self.bytes.fetch_add(packet_len, Ordering::Relaxed);
-        }
+        self.add_batch(1, packet_len);
     }
 
     /// #9385: `add` with the count POLICY applied. Note the zero-length gate in
@@ -789,16 +788,18 @@ impl PolicyRuleCounter {
         }
     }
 
-    /// #3073: coalesced multi-packet add used by the per-worker hit-count
-    /// established-session fast-path packets into ONE pair of relaxed
-    /// `fetch_add`s on the shared counter, so the hot path never hammers the
-    /// shared cacheline per packet (mirrors `filter::FilterTermCounter`).
+    /// #3073: coalesced multi-packet add folded into this worker's own
+    /// cache-line-isolated shard (plain single-writer load+add+store on
+    /// dedicated worker slots; `fetch_add` on fallback slot 0).
+    #[inline]
     fn add_batch(&self, packets: u64, bytes: u64) {
+        let (slot_idx, single_writer) = crate::afxdp::current_worker_counter_slot();
+        let shard = &self.shards[slot_idx];
         if packets != 0 {
-            self.packets.fetch_add(packets, Ordering::Relaxed);
+            crate::afxdp::add_shard_counter_relaxed(&shard.packets, packets, single_writer);
         }
         if bytes != 0 {
-            self.bytes.fetch_add(bytes, Ordering::Relaxed);
+            crate::afxdp::add_shard_counter_relaxed(&shard.bytes, bytes, single_writer);
         }
     }
 
@@ -807,74 +808,46 @@ impl PolicyRuleCounter {
         // still holding pre-clear counts (recorded under the previous
         // generation) is discarded at its next flush instead of replaying
         // onto the counter. The generation only ever increases.
-        self.generation.fetch_add(1, Ordering::Relaxed);
-        // #3782: observe the current (pre-clear) totals, then remove EXACTLY
-        // that amount with an atomic `fetch_sub` rather than `store(0)`.
-        //
-        // A `store(0)` unconditionally overwrites the field, so a legitimate
-        // POST-clear hit recorded by a worker in the tiny window between the
-        // epoch bump above and the zero below (the worker captures the NEW
-        // generation, reaches a flush boundary, and `add_batch`es — the
-        // generation guard correctly admits it) would be clobbered by the
-        // store: the clear silently ate a real post-clear packet. #3448 closed
-        // the inverse race (a pre-clear batch replaying post-clear) but opened
-        // this one, because it bumps the generation before zeroing.
-        //
-        // `fetch_sub(observed)` subtracts only the pre-clear amount we read:
-        // whatever a concurrent worker `fetch_add`s survives, because both are
-        // atomic RMWs on the same location and serialize in the modification
-        // order (no lost update). Every pre-clear direct count is in `observed`
-        // and is removed; any concurrent post-clear increment is preserved. The
-        // only residual is a bounded ns-scale attribution skew for a count that
-        // lands exactly at the clear instant (a legitimately pre/post-ambiguous
-        // packet) — the same eventual-consistency contract the
-        // `PolicyRuleCounter` type doc already accepts, NOT a destructive wipe
-        // of a durably-recorded hit.
-        let observed_packets = self.packets.load(Ordering::Relaxed);
-        let observed_bytes = self.bytes.load(Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::Release);
+        // #3782: observe the current (pre-clear) totals, then advance the
+        // monotonic baseline by EXACTLY that amount so concurrent post-clear
+        // increments survive and worker shard cache lines are never dirtied.
+        let observed_packets = self.load_packets();
+        let observed_bytes = self.load_bytes();
         self.subtract_observed(observed_packets, observed_bytes);
     }
 
-    /// #3782: remove exactly `observed_*` from the shared totals with atomic
-    /// `fetch_sub`s (see [`reset`](Self::reset) for why this is not a
-    /// `store(0)`). Split out as the clear's subtraction step so the
-    /// reset/record interleaving can be driven deterministically in tests: the
-    /// invariant is that a concurrent post-clear increment applied between the
-    /// observation in `reset` and this call is preserved, not wiped.
-    ///
-    /// `observed_*` is always `<=` the current total — increments are monotonic
-    /// (`add`/`add_batch` only `fetch_add`) and resets are serialized per
-    /// counter by the `PolicyCounterStore` mutex — so neither `fetch_sub`
-    /// underflows.
+    /// #3782: advance the baseline by `observed_*` so only the observed
+    /// pre-clear totals are removed while any concurrent post-clear increment
+    /// survives intact.
     #[inline]
     fn subtract_observed(&self, observed_packets: u64, observed_bytes: u64) {
         if observed_packets != 0 {
-            self.packets.fetch_sub(observed_packets, Ordering::Relaxed);
+            self.baseline_packets
+                .fetch_add(observed_packets, Ordering::Relaxed);
         }
         if observed_bytes != 0 {
-            self.bytes.fetch_sub(observed_bytes, Ordering::Relaxed);
+            self.baseline_bytes
+                .fetch_add(observed_bytes, Ordering::Relaxed);
         }
     }
 
     /// #3448: current clear epoch. Stamped onto a per-worker pending batch
     /// when it is captured and re-checked at flush time to drop stale
     /// pre-clear counts.
+    #[inline(always)]
     fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Relaxed)
+        self.generation.load(Ordering::Acquire)
     }
 
-    /// #3451: loads the two fields with INDEPENDENT relaxed loads — see the
-    /// `PolicyRuleCounter` type doc. Each field's total is exact; the pair is
-    /// eventual-consistent (the snapshot may straddle one in-flight update), so
-    /// the returned `bytes/packets` ratio is approximate at sub-poll
-    /// granularity. `packets` always maps to `packets` and `bytes` to `bytes`
-    /// (no swap) — pinned by `policy_rule_counter_snapshot_pairs_totals` in
-    /// `policy_tests.rs`.
+    /// #3451: loads the two fields by summing across worker shards and
+    /// subtracting the operator-clear baseline. Each field's total is exact;
+    /// the pair is eventual-consistent.
     fn snapshot(&self, rule_id: &str) -> PolicyRuleCounterStatus {
         PolicyRuleCounterStatus {
             rule_id: rule_id.to_string(),
-            packets: self.packets.load(Ordering::Relaxed),
-            bytes: self.bytes.load(Ordering::Relaxed),
+            packets: self.load_packets(),
+            bytes: self.load_bytes(),
         }
     }
 }
@@ -1089,15 +1062,19 @@ const POLICY_HIT_FLUSH_PACKETS: u64 = 64;
 /// thread-local wrapper below differs from a direct value in tests, and
 /// tests drive this type (via the wrapper or directly) exactly as
 /// production does.
+const POLICY_HIT_COALESCER_SLOTS: usize = 4;
+
 pub(crate) struct PolicyHitCoalescer {
-    pending: PendingPolicyHitRecord,
+    pending: [PendingPolicyHitRecord; POLICY_HIT_COALESCER_SLOTS],
+    next_evict: usize,
     flush_packets: u64,
 }
 
 impl Default for PolicyHitCoalescer {
     fn default() -> Self {
         Self {
-            pending: PendingPolicyHitRecord::default(),
+            pending: std::array::from_fn(|_| PendingPolicyHitRecord::default()),
+            next_evict: 0,
             flush_packets: POLICY_HIT_FLUSH_PACKETS,
         }
     }
@@ -1106,50 +1083,71 @@ impl Default for PolicyHitCoalescer {
 impl PolicyHitCoalescer {
     pub(crate) fn new(flush_packets: u64) -> Self {
         Self {
-            pending: PendingPolicyHitRecord::default(),
+            pending: std::array::from_fn(|_| PendingPolicyHitRecord::default()),
+            next_evict: 0,
             flush_packets,
         }
     }
 
-    /// Record one established-session packet against `counter`, coalesced.
-    /// A different counter (or a changed clear generation) flushes — and,
-    /// via the generation guard in `flush`, possibly discards — the
-    /// pending batch first. Reaching `flush_packets` flushes immediately.
+    /// Record one established-session packet against `counter`, coalesced into
+    /// a 4-slot inline buffer so interleaved rules (e.g. bidirectional flows)
+    /// do not ping-pong `Arc::clone`/`drop` on every packet. A changed clear
+    /// generation flushes (and discards) the stale slot first; reaching
+    /// `flush_packets` flushes that slot immediately.
     #[inline(always)]
     pub(crate) fn record(&mut self, counter: &Arc<PolicyRuleCounter>, packet_bytes: u64) {
         let generation = counter.generation();
-        // #3448: continue the current batch only when it is the SAME counter
-        // AND the SAME clear epoch. A `clear` mid-batch advances the
-        // generation; the else branch then flushes (and discards, via the
-        // generation guard) the stale pre-clear tally and re-captures the
-        // counter under the new generation, so post-clear packets are counted
-        // fresh from zero instead of being dropped with the pre-clear batch.
-        if self
-            .pending
-            .counter
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, counter))
-            && self.pending.generation == generation
-        {
-            self.pending.packets = self.pending.packets.saturating_add(1);
-            self.pending.bytes = self.pending.bytes.saturating_add(packet_bytes);
-        } else {
-            flush_pending_policy_hit_record(&mut self.pending);
-            self.pending.counter = Some(counter.clone());
-            self.pending.generation = generation;
-            self.pending.packets = 1;
-            self.pending.bytes = packet_bytes;
+        let mut free_idx = None;
+        for (idx, slot) in self.pending.iter_mut().enumerate() {
+            if let Some(current) = slot.counter.as_ref() {
+                if Arc::ptr_eq(current, counter) {
+                    if slot.generation == generation {
+                        slot.packets = slot.packets.saturating_add(1);
+                        slot.bytes = slot.bytes.saturating_add(packet_bytes);
+                    } else {
+                        flush_pending_policy_hit_record(slot);
+                        slot.counter = Some(counter.clone());
+                        slot.generation = generation;
+                        slot.packets = 1;
+                        slot.bytes = packet_bytes;
+                    }
+                    if slot.packets >= self.flush_packets {
+                        flush_pending_policy_hit_record(slot);
+                    }
+                    return;
+                }
+            } else if free_idx.is_none() {
+                free_idx = Some(idx);
+            }
         }
-        if self.pending.packets >= self.flush_packets {
-            flush_pending_policy_hit_record(&mut self.pending);
+        let idx = match free_idx {
+            Some(i) => i,
+            None => {
+                let e = self.next_evict;
+                self.next_evict = (e + 1) % POLICY_HIT_COALESCER_SLOTS;
+                flush_pending_policy_hit_record(&mut self.pending[e]);
+                e
+            }
+        };
+        let slot = &mut self.pending[idx];
+        slot.counter = Some(counter.clone());
+        slot.generation = generation;
+        slot.packets = 1;
+        slot.bytes = packet_bytes;
+        if slot.packets >= self.flush_packets {
+            flush_pending_policy_hit_record(slot);
         }
     }
 
-    /// Fold the pending batch into its shared counter (discarding it if
-    /// its clear generation is stale — #3448).
+    /// Fold all pending batches into their shared counters (discarding any
+    /// whose clear generation is stale — #3448).
     #[inline(always)]
     pub(crate) fn flush(&mut self) {
-        flush_pending_policy_hit_record(&mut self.pending);
+        for slot in &mut self.pending {
+            if slot.counter.is_some() {
+                flush_pending_policy_hit_record(slot);
+            }
+        }
     }
 }
 

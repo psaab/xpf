@@ -68,9 +68,9 @@ fn run_idle_worker_advances_rx_poll_epoch(poll_mode: crate::PollMode) {
     let mut shared = WorkerSharedDataplane::from_coord(&coord);
     shared.runtime = channel.reader();
 
-    let commands: Arc<Mutex<VecDeque<WorkerCommand>>> = Arc::new(Mutex::new(VecDeque::new()));
-    let stop = Arc::new(AtomicBool::new(false));
-    let heartbeat = Arc::new(AtomicU64::new(0));
+    let commands: Arc<crate::afxdp::WorkerCommandQueue> = Arc::new(crate::afxdp::WorkerCommandQueue::new());
+    let stop = Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false));
+    let heartbeat = Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0));
     let runtime_atomics = Arc::new(WorkerRuntimeAtomics::new());
     let (startup_tx, startup_rx) = std::sync::mpsc::channel();
 
@@ -149,8 +149,8 @@ fn pre_sweep_continue_stalls_rx_poll_epoch_while_heartbeat_advances_19032() {
         std::array::from_fn(|_| AtomicU32::new(0));
     let worker_command_queues = crate::afxdp::types::WorkerCommandQueues::new(BTreeMap::new());
     let pptp_control = crate::session::pptp_control::PptpControlInbox::default();
-    let own_queue = Arc::new(Mutex::new(VecDeque::new()));
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let own_queue = Arc::new(crate::afxdp::WorkerCommandQueue::new());
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let mut bindings: Vec<BindingWorker> = Vec::new();
     let binding_lookup = WorkerBindingLookup::default();
     let forwarding = ForwardingState::default();
@@ -353,9 +353,9 @@ fn status_projection_and_wire_carry_worker_rx_poll_epochs_backcompat_19032() {
         let atomics = Arc::new(WorkerRuntimeAtomics::new());
         atomics.store_rx_poll_epoch(epoch);
         WorkerHandle {
-            stop: Arc::new(AtomicBool::new(false)),
-            heartbeat: Arc::new(AtomicU64::new(monotonic_nanos())),
-            commands: Arc::new(Mutex::new(VecDeque::new())),
+            stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+            heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(monotonic_nanos())),
+            commands: Arc::new(crate::afxdp::WorkerCommandQueue::new()),
             session_export_ack: Arc::new(AtomicU64::new(0)),
             cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
             runtime_atomics: atomics,
@@ -416,9 +416,9 @@ fn project_status_publishes_worker_rx_poll_epochs_19032() {
         let atomics = Arc::new(WorkerRuntimeAtomics::new());
         atomics.store_rx_poll_epoch(epoch);
         WorkerHandle {
-            stop: Arc::new(AtomicBool::new(false)),
-            heartbeat: Arc::new(AtomicU64::new(monotonic_nanos())),
-            commands: Arc::new(Mutex::new(VecDeque::new())),
+            stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+            heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(monotonic_nanos())),
+            commands: Arc::new(crate::afxdp::WorkerCommandQueue::new()),
             session_export_ack: Arc::new(AtomicU64::new(0)),
             cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
             runtime_atomics: atomics,

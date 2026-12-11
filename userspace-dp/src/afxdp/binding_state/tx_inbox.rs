@@ -283,8 +283,13 @@ impl BindingLiveState {
 
     #[inline]
     fn release_pending_tx_admission(&self) {
-        let previous = self.pending_tx_admitted.fetch_sub(1, Ordering::AcqRel);
-        debug_assert!(previous > 0, "pending_tx_admitted underflow");
+        self.release_pending_tx_admission_batch(1);
+    }
+
+    #[inline]
+    fn release_pending_tx_admission_batch(&self, count: usize) {
+        let previous = self.pending_tx_admitted.fetch_sub(count, Ordering::AcqRel);
+        debug_assert!(previous >= count, "pending_tx_admitted underflow");
     }
 
     #[inline]
@@ -329,9 +334,13 @@ impl BindingLiveState {
         // in `afxdp::tx::drain` (`take_pending_tx_requests` and the #709
         // owner/peer split). BEFORE ADDING A THIRD, establish that it runs
         // on the binding's owner worker.
+        let mut popped = 0usize;
         while let Some(req) = unsafe { self.pending_tx.pop() } {
-            self.release_pending_tx_admission();
+            popped += 1;
             out.push_back(req);
+        }
+        if popped != 0 {
+            self.release_pending_tx_admission_batch(popped);
         }
     }
 

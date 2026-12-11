@@ -95,7 +95,7 @@ pub(in crate::afxdp) struct SharedSessionRefs<'a> {
     pub nat_sessions: &'a Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     pub forward_wire_sessions: &'a Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     pub owner_rg_indexes: &'a SharedSessionOwnerRgIndexes,
-    pub peer_worker_commands: &'a [Arc<Mutex<VecDeque<WorkerCommand>>>],
+    pub peer_worker_commands: &'a [Arc<crate::afxdp::WorkerCommandQueue>],
     pub worker_commands_by_id: &'a WorkerCommandQueues,
     pub conntrack: ConntrackFds,
     pub tick: Tick,
@@ -112,7 +112,7 @@ impl<'a> SharedSessionRefs<'a> {
         nat_sessions: &'a Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
         forward_wire_sessions: &'a Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
         owner_rg_indexes: &'a SharedSessionOwnerRgIndexes,
-        peer_worker_commands: &'a [Arc<Mutex<VecDeque<WorkerCommand>>>],
+        peer_worker_commands: &'a [Arc<crate::afxdp::WorkerCommandQueue>],
         worker_commands_by_id: &'a WorkerCommandQueues,
     ) -> Self {
         Self {

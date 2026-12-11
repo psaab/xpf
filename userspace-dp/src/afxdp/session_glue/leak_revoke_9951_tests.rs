@@ -204,7 +204,7 @@ fn resolve_cached_hit(
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let resolved = resolve_flow_session_decision(
         sessions,
         SteeringMap::unshared_for_test(-1),
@@ -514,7 +514,7 @@ fn promoted_shared_hit_rechecks_removed_leak_9951() {
         conntrack: ConntrackFds { v4: -1, v6: -1 },
         tick: Tick::from_ns(1_500_000),
 };
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     maybe_promote_synced_session(
         &mut sessions,
         SteeringMap::unshared_for_test(-1),
@@ -640,7 +640,7 @@ fn peer_shared_materialize_promote_rechecks_removed_leak_9951() {
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let peer_entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: flow.forward_key.clone(),
     decision,
     metadata: leak_metadata(),
@@ -813,7 +813,7 @@ fn demoted_shared_leak_rematerialization_rechecks_removed_leak_9951() {
     let mut removed = original;
     removed.routes.remove(0);
     let without_leak = rebuild_with_previous(&removed, &with_leak);
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let mut sessions = SessionTable::new();
     let first = resolve_flow_session_decision(
         &mut sessions,
@@ -914,7 +914,7 @@ fn reverse_synthesis_stamps_and_revokes_leak_riding_session_9951() {
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let mut sessions = SessionTable::new();
     let (_, installed) = install_reverse_session_from_forward_match(
         &mut sessions,
@@ -1241,7 +1241,7 @@ fn ri_reverse_synthesis_stamps_client_leak_and_revokes_on_removal_10312() {
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let mut sessions = SessionTable::new();
     let (lookup, installed) = install_reverse_session_from_forward_match(
         &mut sessions,
@@ -1333,7 +1333,7 @@ fn unrelated_main_leak_removal_leaves_ri_reverse_pinned_10312() {
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let mut sessions = SessionTable::new();
     let (_, installed) = install_reverse_session_from_forward_match(
         &mut sessions,
@@ -1458,7 +1458,7 @@ fn shared_materialize_recomputes_ri_reverse_leak_stamp_10312() {
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let peer_entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: reverse_key.clone(),
     decision: reverse.decision,
     metadata: reverse.metadata,
@@ -1644,7 +1644,7 @@ fn materialize_leak_capture_19153(b_stamp: Option<fn(u64, u64) -> u64>) -> LeakC
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let a = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: flow.forward_key.clone(),
     decision,
     metadata: leak_metadata(),

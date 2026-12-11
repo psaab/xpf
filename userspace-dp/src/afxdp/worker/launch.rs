@@ -189,11 +189,11 @@ impl WorkerSharedDataplane {
 /// `from_coord`); the `Arc::ptr_eq` wiring test pins each to the
 /// intended slot.
 pub(crate) struct WorkerControlChannels {
-    pub(in crate::afxdp) commands: Arc<Mutex<VecDeque<WorkerCommand>>>,
-    pub(in crate::afxdp) peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>>,
+    pub(in crate::afxdp) commands: Arc<WorkerCommandQueue>,
+    pub(in crate::afxdp) peer_worker_commands: Vec<Arc<WorkerCommandQueue>>,
     pub(in crate::afxdp) worker_commands_by_id: Arc<WorkerCommandQueues>,
-    pub(in crate::afxdp) stop: Arc<AtomicBool>,
-    pub(in crate::afxdp) heartbeat: Arc<AtomicU64>,
+    pub(in crate::afxdp) stop: Arc<CachePaddedAtomicBool>,
+    pub(in crate::afxdp) heartbeat: Arc<CachePaddedAtomicU64>,
     pub(in crate::afxdp) session_export_ack: Arc<AtomicU64>,
     pub(in crate::afxdp) export_buffer: Arc<crate::afxdp::binding_state::ExportBufferState>,
     pub(in crate::afxdp) event_stream: Option<crate::event_stream::EventStreamWorkerHandle>,
@@ -208,11 +208,11 @@ impl WorkerControlChannels {
     /// `Arc::ptr_eq` heartbeat/export-ack wiring test share.
     #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
     pub(in crate::afxdp) fn new(
-        commands: Arc<Mutex<VecDeque<WorkerCommand>>>,
-        peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>>,
+        commands: Arc<WorkerCommandQueue>,
+        peer_worker_commands: Vec<Arc<WorkerCommandQueue>>,
         worker_commands_by_id: Arc<WorkerCommandQueues>,
-        stop: Arc<AtomicBool>,
-        heartbeat: Arc<AtomicU64>,
+        stop: Arc<CachePaddedAtomicBool>,
+        heartbeat: Arc<CachePaddedAtomicU64>,
         session_export_ack: Arc<AtomicU64>,
         export_buffer: Arc<crate::afxdp::binding_state::ExportBufferState>,
         event_stream: Option<crate::event_stream::EventStreamWorkerHandle>,
@@ -539,11 +539,11 @@ mod tests {
         // bundle via the production `new` with two DISTINCT Arcs and
         // assert each landed in its intended slot — a swap in `new` fails
         // these ptr_eq checks.
-        let heartbeat = Arc::new(AtomicU64::new(0xA));
+        let heartbeat = Arc::new(CachePaddedAtomicU64::new(0xA));
         let session_export_ack = Arc::new(AtomicU64::new(0xB));
-        let commands = Arc::new(Mutex::new(VecDeque::new()));
+        let commands = Arc::new(WorkerCommandQueue::new());
         let worker_commands_by_id = Arc::new(WorkerCommandQueues::new(BTreeMap::new()));
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(CachePaddedAtomicBool::new(false));
         let (tx, _rx) = std::sync::mpsc::channel::<WorkerStartupReport>();
 
         let bundle = WorkerControlChannels::new(
@@ -566,8 +566,13 @@ mod tests {
             Arc::ptr_eq(&bundle.session_export_ack, &session_export_ack),
             "session_export_ack must wire to the export-ack slot"
         );
-        // The two atomics are distinct allocations — a swap cannot alias.
-        assert!(!Arc::ptr_eq(&bundle.heartbeat, &session_export_ack));
+        assert_eq!(bundle.heartbeat.load(std::sync::atomic::Ordering::Relaxed), 0xA);
+        assert_eq!(
+            bundle
+                .session_export_ack
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0xB
+        );
         assert!(Arc::ptr_eq(&bundle.commands, &commands));
         assert!(Arc::ptr_eq(
             &bundle.worker_commands_by_id,

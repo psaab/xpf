@@ -1357,7 +1357,7 @@ fn txn_flow_cache_hit_replays_input_filter_then_count_3777() {
         .clone();
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
-    assert_eq!(input_counter.packets.load(Ordering::Relaxed), 0);
+    assert_eq!(input_counter.packets(), 0);
 
     // Packet 1 (SYN): the #10270 fail-closed gate admits only SYN on a session
     // miss. Cold path counts the input filter and installs the session; the SYN
@@ -1383,7 +1383,7 @@ fn txn_flow_cache_hit_replays_input_filter_then_count_3777() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        input_counter.packets.load(Ordering::Relaxed),
+        input_counter.packets(),
         1,
         "the SYN session-miss must count on the cold path"
     );
@@ -1416,7 +1416,7 @@ fn txn_flow_cache_hit_replays_input_filter_then_count_3777() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        input_counter.packets.load(Ordering::Relaxed),
+        input_counter.packets(),
         2,
         "the ACK seed must count on the session-hit path"
     );
@@ -1453,7 +1453,7 @@ fn txn_flow_cache_hit_replays_input_filter_then_count_3777() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        input_counter.packets.load(Ordering::Relaxed),
+        input_counter.packets(),
         3,
         "the flow-cache hit MUST replay the interface input `then count` (#3777)"
     );
@@ -1519,14 +1519,14 @@ fn txn_flow_cache_seed_charges_static_input_then_count_10566() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        input_counter.packets.load(Ordering::Relaxed),
+        input_counter.packets(),
         1,
         "SYN session-miss count must establish the one-packet base"
     );
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        input_counter.bytes.load(Ordering::Relaxed),
+        input_counter.bytes(),
         syn_meta.pkt_len as u64,
         "SYN seed must charge its metadata packet length"
     );
@@ -1557,14 +1557,14 @@ fn txn_flow_cache_seed_charges_static_input_then_count_10566() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        input_counter.packets.load(Ordering::Relaxed),
+        input_counter.packets(),
         2,
         "ACK seed must charge the captured static INPUT then-count exactly once"
     );
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        input_counter.bytes.load(Ordering::Relaxed),
+        input_counter.bytes(),
         (syn_meta.pkt_len as u64) + (ack_meta.pkt_len as u64),
         "ACK seed must extend the byte total by its metadata packet length"
     );
@@ -1590,14 +1590,14 @@ fn txn_flow_cache_seed_charges_static_input_then_count_10566() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        input_counter.packets.load(Ordering::Relaxed),
+        input_counter.packets(),
         3,
         "cache hit must replay the INPUT then-count from the corrected seed base"
     );
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        input_counter.bytes.load(Ordering::Relaxed),
+        input_counter.bytes(),
         (syn_meta.pkt_len as u64) + (2 * ack_meta.pkt_len as u64),
         "cache hit must replay the ACK metadata packet length"
     );
@@ -1665,7 +1665,7 @@ fn txn_flow_cache_per_packet_input_declines_cache_10566() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        input_counter.packets.load(Ordering::Relaxed),
+        input_counter.packets(),
         1,
         "DSCP-sensitive SYN count establishes the base"
     );
@@ -1696,7 +1696,7 @@ fn txn_flow_cache_per_packet_input_declines_cache_10566() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        input_counter.packets.load(Ordering::Relaxed),
+        input_counter.packets(),
         2,
         "per-packet ACK evaluation must count once"
     );
@@ -1718,7 +1718,7 @@ fn txn_flow_cache_per_packet_input_declines_cache_10566() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        input_counter.packets.load(Ordering::Relaxed),
+        input_counter.packets(),
         3,
         "the third per-packet session hit must add exactly one count"
     );
@@ -1793,7 +1793,7 @@ fn txn_flow_cache_udp_miss_seed_suppresses_duplicate_input_count_10566() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        input_counter.packets.load(Ordering::Relaxed),
+        input_counter.packets(),
         1,
         "UDP miss evaluator must count P1 exactly once before seeding"
     );
@@ -1816,7 +1816,7 @@ fn txn_flow_cache_udp_miss_seed_suppresses_duplicate_input_count_10566() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        input_counter.packets.load(Ordering::Relaxed),
+        input_counter.packets(),
         2,
         "UDP cache hit must replay the INPUT count once (1 -> 2)"
     );
@@ -1923,7 +1923,7 @@ fn txn_flow_cache_seed_charges_folded_input_count_once_10566() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        input_counter.packets.load(Ordering::Relaxed),
+        input_counter.packets(),
         1,
         "SYN miss must count the folded INPUT term once"
     );
@@ -1950,7 +1950,7 @@ fn txn_flow_cache_seed_charges_folded_input_count_once_10566() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        input_counter.packets.load(Ordering::Relaxed),
+        input_counter.packets(),
         2,
         "folded INPUT count must charge the original capture on the ACK seed"
     );
@@ -1981,7 +1981,7 @@ fn txn_flow_cache_seed_charges_folded_input_count_once_10566() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        input_counter.packets.load(Ordering::Relaxed),
+        input_counter.packets(),
         3,
         "the folded counter must replay exactly once on the cache hit"
     );
@@ -2508,7 +2508,7 @@ fn txn_flow_cache_hit_ttl_check_precedes_egress_accounting_3779() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        out_counter.packets.load(Ordering::Relaxed),
+        out_counter.packets(),
         1,
         "the forwarded SYN charges the output `then count` once"
     );
@@ -2541,7 +2541,7 @@ fn txn_flow_cache_hit_ttl_check_precedes_egress_accounting_3779() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        out_counter.packets.load(Ordering::Relaxed),
+        out_counter.packets(),
         2,
         "the ACK seed charges the output `then count` a second time"
     );
@@ -2577,7 +2577,7 @@ fn txn_flow_cache_hit_ttl_check_precedes_egress_accounting_3779() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        out_counter.packets.load(Ordering::Relaxed),
+        out_counter.packets(),
         2,
         "a TTL=1 cache-hit packet MUST NOT charge egress counters — the TTL \
          check runs before egress accounting (#3779)"
@@ -5977,7 +5977,7 @@ fn txn_static_input_count_charged_on_non_cacheable_session_hit_13641() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        input_counter.packets.load(Ordering::Relaxed),
+        input_counter.packets(),
         1,
         "SYN session-miss count must establish the one-packet base"
     );
@@ -5987,7 +5987,7 @@ fn txn_static_input_count_charged_on_non_cacheable_session_hit_13641() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        input_counter.packets.load(Ordering::Relaxed),
+        input_counter.packets(),
         2,
         "cacheable ACK seed must charge the static INPUT then-count once"
     );
@@ -6008,7 +6008,7 @@ fn txn_static_input_count_charged_on_non_cacheable_session_hit_13641() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        input_counter.packets.load(Ordering::Relaxed),
+        input_counter.packets(),
         3,
         "#13641: non-cacheable FIN session hit must charge the static \
          INPUT then-count exactly once"

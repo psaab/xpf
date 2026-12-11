@@ -152,7 +152,7 @@ fn shared_refs_maps_and_peer_queue_reach_promote_16185() {
         &shared_forward_wire_sessions,
         &shared_owner_rg_indexes,
     );
-    let peer_queue = Arc::new(Mutex::new(VecDeque::new()));
+    let peer_queue = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let peer_worker_commands = vec![peer_queue.clone()];
     let by_id = WorkerCommandQueues::new(BTreeMap::from([(7u32, peer_queue.clone())]));
 
@@ -292,7 +292,7 @@ fn shared_refs_conntrack_v4_reaches_purge_16185() {
             fwd_packets: 0,
         },
     );
-    let peer_queue = Arc::new(Mutex::new(VecDeque::new()));
+    let peer_queue = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let peer_worker_commands = vec![peer_queue.clone()];
     let shared = SharedSessionRefs {
         sessions: &shared_sessions,
@@ -380,7 +380,7 @@ fn shared_refs_detached_is_no_conntrack_no_clock_16185() {
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let shared = SharedSessionRefs::detached(
         &shared_sessions,
         &shared_nat_sessions,
@@ -544,7 +544,7 @@ fn shared_refs_conntrack_v4_reaches_deferred_promotion_16185() {
         &shared_forward_wire_sessions,
         &shared_owner_rg_indexes,
     );
-    let peer_queue = Arc::new(Mutex::new(VecDeque::new()));
+    let peer_queue = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let peer_worker_commands = vec![peer_queue.clone()];
     let shared = SharedSessionRefs {
         sessions: &shared_sessions,

@@ -913,7 +913,7 @@ fn poll_loop_wg_outer_input_filter_discard_counts_and_drops_pre_decap_12041() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        counter.packets.load(std::sync::atomic::Ordering::Relaxed),
+        counter.packets(),
         0,
         "precondition: the outer counter starts at zero"
     );
@@ -935,7 +935,7 @@ fn poll_loop_wg_outer_input_filter_discard_counts_and_drops_pre_decap_12041() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        counter.packets.load(std::sync::atomic::Ordering::Relaxed),
+        counter.packets(),
         1,
         "#12041: the underlay input filter's count term must see the WG outer"
     );
@@ -985,7 +985,7 @@ fn poll_loop_wg_outer_input_filter_permit_still_decaps_12041() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        counter.packets.load(std::sync::atomic::Ordering::Relaxed),
+        counter.packets(),
         1,
         "#12041: permitted WG outers must still be evaluated and counted"
     );
@@ -1044,7 +1044,7 @@ fn poll_loop_wg_outer_ce_over_not_ect_counts_underlay_once_12289() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        counter.packets.load(std::sync::atomic::Ordering::Relaxed),
+        counter.packets(),
         0,
         "precondition: the outer counter starts at zero"
     );
@@ -1087,7 +1087,7 @@ fn poll_loop_wg_outer_ce_over_not_ect_counts_underlay_once_12289() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        counter.packets.load(std::sync::atomic::Ordering::Relaxed),
+        counter.packets(),
         1,
         "#12289: the gate-accepted outer must be counted exactly once, not re-counted by the fallback replay"
     );
@@ -1315,7 +1315,7 @@ fn poll_loop_wg_secondary_named_vrf_local_fallback_charges_once_18820() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        counter.packets.load(std::sync::atomic::Ordering::Relaxed),
+        counter.packets(),
         1,
         "#18820: the accepted secondary listener outer is counted once"
     );

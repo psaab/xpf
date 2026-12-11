@@ -83,7 +83,7 @@ fn ha_at(now_ns: u64) -> BTreeMap<i32, HAGroupRuntime> {
 /// One worker with the loop's real flush and a connected event stream.
 struct F1Worker {
     table: SessionTable,
-    queue: Arc<Mutex<VecDeque<WorkerCommand>>>,
+    queue: Arc<crate::afxdp::WorkerCommandQueue>,
     barrier: super::close_barrier::ClosePermitBarrier,
     overflow: Vec<SessionDelta>,
     recycles: Vec<(u32, u64)>,
@@ -119,7 +119,7 @@ impl F1Worker {
         );
         Self {
             table,
-            queue: Arc::new(Mutex::new(VecDeque::new())),
+            queue: Arc::new(crate::afxdp::WorkerCommandQueue::new()),
             barrier: Default::default(),
             overflow: Vec::new(),
             recycles: Vec::new(),
@@ -174,7 +174,7 @@ impl F1Worker {
 
     /// The loop's real flush of `deltas` (the closure `worker_loop` builds).
     fn flush(&mut self, deltas: &[SessionDelta]) {
-        let by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> =
+        let by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> =
             [(0u32, self.queue.clone())].into_iter().collect();
         let runtime = self.runtime.reader();
         super::flush_session_deltas_loop(
@@ -234,11 +234,11 @@ impl F1Worker {
             ..
         } = self;
         let ha = ha_at(now_ns);
-        let by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> =
+        let by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> =
             [(0u32, queue.clone())].into_iter().collect();
         let command_queues = crate::afxdp::types::WorkerCommandQueues::new(by_id.clone());
         let shared_runtime = runtime.reader();
-        let peers: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+        let peers: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
         let mut flush_deltas = |sessions: &mut SessionTable,
                                 bindings: &mut [BindingWorker],
                                 wedged: &mut bool,
@@ -641,7 +641,7 @@ fn rpc_fallback_closes(src_port: u16, superseded: bool) -> usize {
         interface: Arc::<str>::from(""),
         ifindex: -1,
     };
-    let by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> =
+    let by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> =
         [(0u32, w.queue.clone())].into_iter().collect();
     let runtime = w.runtime.reader();
     let _ = crate::afxdp::session_delta::flush_session_deltas(
@@ -722,11 +722,11 @@ impl F1Worker {
             ..
         } = self;
         let ha = ha_at(now_ns);
-        let by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> =
+        let by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> =
             [(0u32, queue.clone())].into_iter().collect();
         let command_queues = crate::afxdp::types::WorkerCommandQueues::new(by_id.clone());
         let shared_runtime = runtime.reader();
-        let peers: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+        let peers: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
         let mut race_once = true;
         let mut flush_deltas = |sessions: &mut SessionTable,
                                 bindings: &mut [BindingWorker],

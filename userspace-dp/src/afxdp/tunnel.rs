@@ -329,7 +329,7 @@ pub(super) fn local_tunnel_source_loop(
     // INITIATES IKE through this tunnel so the peer's replies are recognized
     // as established at Stage 11 (see `build_local_origin_tunnel_tx_request`).
     ike_exchanges: crate::afxdp::forwarding::SharedIkeExchangeTable,
-    worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>>,
+    worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>>,
     delivery_rx: Receiver<Vec<u8>>,
     // #2412: the eventfd this thread blocks on in poll(2) alongside the
     // TUN fd. Producers (worker slow path) and the stop path signal it
@@ -1044,7 +1044,7 @@ pub(super) fn maybe_enqueue_local_tunnel_session(
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
-    worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
     local_sessions: &mut FastMap<SessionKey, u64>,
     local_sessions_last_prune_ns: &mut u64,
     plan: &LocalTunnelTxPlan,
@@ -1120,7 +1120,7 @@ pub(super) fn prune_local_tunnel_sessions(
 }
 
 pub(super) fn wait_for_local_tunnel_session_install(
-    worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
     deadline_ns: u64,
 ) {
     while monotonic_nanos() < deadline_ns {

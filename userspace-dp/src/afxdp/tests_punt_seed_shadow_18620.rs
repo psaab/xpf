@@ -616,7 +616,7 @@ fn bench_resolve_non_seed_hit_18620() {
     let nat = Arc::new(Mutex::new(FastMap::default()));
     let wire = Arc::new(Mutex::new(FastMap::default()));
     let indexes = SharedSessionOwnerRgIndexes::default();
-    let peers: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peers: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let neighbors = Arc::new(ShardedNeighborMap::default());
     let flow = SessionFlow {
         src_ip: entry.key.src_ip,
@@ -834,7 +834,7 @@ fn resolve_non_seed_hit_stays_bounded_without_state_growth_19180() {
     let nat = Arc::new(Mutex::new(FastMap::default()));
     let wire = Arc::new(Mutex::new(FastMap::default()));
     let indexes = SharedSessionOwnerRgIndexes::default();
-    let peers: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peers: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let neighbors = Arc::new(ShardedNeighborMap::default());
     let flow = SessionFlow {
         src_ip: entry.key.src_ip,

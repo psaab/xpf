@@ -24,12 +24,12 @@ use crate::afxdp::coordinator::WorkerRuntimeRecord;
 use crate::afxdp::worker_runtime::WorkerRuntimeAtomics;
 use crate::nat::NatDecision;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-fn test_worker_handle(commands: Arc<Mutex<VecDeque<WorkerCommand>>>) -> WorkerHandle {
+fn test_worker_handle(commands: Arc<crate::afxdp::WorkerCommandQueue>) -> WorkerHandle {
     WorkerHandle {
-        stop: Arc::new(AtomicBool::new(false)),
-        heartbeat: Arc::new(AtomicU64::new(0)),
+        stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+        heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
         commands,
         session_export_ack: Arc::new(AtomicU64::new(0)),
         cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
@@ -126,7 +126,7 @@ fn install_session(sessions: &mut SessionTable, key: SessionKey, owner_rg_id: i3
 #[test]
 fn full_export_buffer_retains_tombstones_and_converges_without_false_drop_19223() {
     let mut coordinator = Coordinator::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let handle = test_worker_handle(commands.clone());
     let session_export_ack = handle.session_export_ack.clone();
     coordinator
@@ -338,7 +338,7 @@ fn full_export_buffer_retains_tombstones_and_converges_without_false_drop_19223(
 #[test]
 fn tombstone_harvest_overflow_still_aborts_export_window_19223() {
     let mut coordinator = Coordinator::new();
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let handle = test_worker_handle(commands.clone());
     let session_export_ack = handle.session_export_ack.clone();
     coordinator

@@ -146,7 +146,7 @@ fn purge(sessions: &mut SessionTable, rule_id: &str) -> usize {
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     purge_sessions_bound_to_deleted_first_policy(
         sessions,
         SteeringMap::unshared_for_test(-1),

@@ -1876,7 +1876,7 @@ fn accepting_analyzer_counter_packets(forwarding: &ForwardingState) -> u64 {
         .filters
         .get("inet:analyzer-accept")
         .and_then(|filter| filter.terms.first())
-        .map(|term| term.counter.packets.load(Ordering::Relaxed))
+        .map(|term| term.counter.packets())
         .expect("analyzer-accept term counter")
 }
 

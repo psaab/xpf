@@ -10,7 +10,6 @@
 
 use super::super::shared_ops::{SharedRemoval, remove_shared_session_if};
 use super::*;
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 /// The most table entries one purge pass may examine. SAME UNIT AND SAME
@@ -66,7 +65,7 @@ impl InstallTablePurge {
         shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
         shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
         shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
-        peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+        peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
         forwarding: &ForwardingState,
         shared_runtime: &RuntimeViewReader,
         fib_generation: u32,
@@ -210,7 +209,7 @@ fn purge_one_install_table_key(
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
-    peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
     forwarding: &ForwardingState,
     shared_runtime: &RuntimeViewReader,
     key: &SessionKey,

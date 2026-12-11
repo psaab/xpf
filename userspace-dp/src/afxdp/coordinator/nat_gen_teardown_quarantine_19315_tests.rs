@@ -24,8 +24,7 @@ use crate::afxdp::SessionFlow;
 use crate::session::{SessionDecision, SessionKey, SessionOrigin, SessionTable};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 const SEC: u64 = 1_000_000_000;
 const QUARANTINE_NS: u64 = PAT_PORT_QUARANTINE_NS_FOR_TEST;
@@ -35,9 +34,9 @@ const NAT64_PREFIX_BYTES: [u8; 12] = [0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 
 
 fn fake_worker_handle_19315() -> WorkerHandle {
     WorkerHandle {
-        stop: Arc::new(AtomicBool::new(false)),
-        heartbeat: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        commands: Arc::new(Mutex::new(VecDeque::new())),
+        stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+        heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
+        commands: Arc::new(crate::afxdp::WorkerCommandQueue::new()),
         session_export_ack: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         cos_status: Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
         runtime_atomics: Arc::new(crate::afxdp::worker_runtime::WorkerRuntimeAtomics::new()),
@@ -289,7 +288,7 @@ fn small_pat_pool_survives_stop_inner_and_replay_without_post_60s_collision_1931
 
     // Bring-up: reinstall reused forwarding, replay preserved sessions, drain worker queue.
     coord.forwarding = forwarding.clone();
-    let worker_queue = Arc::new(Mutex::new(VecDeque::new()));
+    let worker_queue = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let command_queues =
         crate::afxdp::types::WorkerCommandQueues::new(BTreeMap::from([(0u32, worker_queue.clone())]));
     let entries = coord.snapshot_shared_session_entries();
@@ -462,7 +461,7 @@ fn small_nat64_pool_survives_stop_inner_and_replay_without_post_60s_collision_19
     );
 
     coord.forwarding = forwarding.clone();
-    let worker_queue = Arc::new(Mutex::new(VecDeque::new()));
+    let worker_queue = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let command_queues =
         crate::afxdp::types::WorkerCommandQueues::new(BTreeMap::from([(0u32, worker_queue.clone())]));
     let entries = coord.snapshot_shared_session_entries();
@@ -576,7 +575,7 @@ fn small_nat64_pool_survives_stop_inner_and_replay_without_post_60s_collision_19
         bib_after_stop.expires_at_ns
     );
     coord_bib.forwarding = fwd_bib.clone();
-    let q_bib = Arc::new(Mutex::new(VecDeque::new()));
+    let q_bib = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let cqs_bib =
         crate::afxdp::types::WorkerCommandQueues::new(BTreeMap::from([(0u32, q_bib.clone())]));
     let entries_bib = coord_bib.snapshot_shared_session_entries();
@@ -663,7 +662,7 @@ fn small_pat_pool_pre_drain_reearn_promote_preserves_allocator_ownership_19315()
     assert!(!pool_alloc.debug_is_port_occupied(0, port_a));
 
     coord.forwarding = forwarding.clone();
-    let worker_queue = Arc::new(Mutex::new(VecDeque::new()));
+    let worker_queue = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let command_queues =
         crate::afxdp::types::WorkerCommandQueues::new(BTreeMap::from([(0u32, worker_queue.clone())]));
     let entries = coord.snapshot_shared_session_entries();
@@ -814,7 +813,7 @@ fn small_persistent_pool_survives_stop_inner_and_reearn_19315() {
     assert!(pool_alloc.debug_is_port_occupied(0, port_a));
 
     coord.forwarding = forwarding.clone();
-    let worker_queue = Arc::new(Mutex::new(VecDeque::new()));
+    let worker_queue = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let command_queues =
         crate::afxdp::types::WorkerCommandQueues::new(BTreeMap::from([(0u32, worker_queue.clone())]));
     let entries = coord.snapshot_shared_session_entries();
@@ -1021,7 +1020,7 @@ fn quarantined_small_pool_upsert_refuses_and_counts_19315() {
         (1u64 << 48) | 500,
     );
     let coord = Coordinator::new();
-    let worker_queue = Arc::new(Mutex::new(VecDeque::from([
+    let worker_queue = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from([
         crate::afxdp::WorkerCommand::UpsertSynced(entry_b.clone()),
     ])));
     let mut table = SessionTable::new();
@@ -1075,7 +1074,7 @@ fn quarantined_small_pool_upsert_refuses_and_counts_19315() {
     assert!(!pool_alloc.debug_is_port_occupied(0, port_a));
     let thread_before_q =
         crate::afxdp::session_glue::worker_commands::current_thread_worker_synced_nat_reserve_refused_for_test();
-    let worker_queue_q = Arc::new(Mutex::new(VecDeque::from([
+    let worker_queue_q = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from([
         crate::afxdp::WorkerCommand::UpsertSynced(entry_b),
     ])));
     crate::afxdp::session_glue::apply_worker_commands(

@@ -44,7 +44,7 @@ use crate::session::{
 use crate::test_zone_ids::*;
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 fn active_ha(now_secs: u64) -> HAGroupRuntime {
     HAGroupRuntime {
@@ -272,7 +272,7 @@ fn refresh_owner_rgs_budgeted_1000_rows_across_bounded_slices_19027() {
     assert_eq!(sessions.first_held_ns_for(&rg2_keys[0]), Some(armed_ns));
 
     let ha_state = BTreeMap::from([(1, active_ha(act_secs)), (2, inactive_ha(act_secs))]);
-    let commands = Arc::new(Mutex::new(VecDeque::from([WorkerCommand::RefreshOwnerRGS {
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from([WorkerCommand::RefreshOwnerRGS {
         owner_rgs: vec![1],
     }])));
     let mut scratch = VecDeque::new();
@@ -563,7 +563,7 @@ fn refresh_owner_rgs_mid_sweep_demote_and_ha_inactive_flip_19027() {
         );
         assert!(sweep.is_running());
 
-        let commands = Arc::new(Mutex::new(VecDeque::from([WorkerCommand::DemoteOwnerRGS {
+        let commands = Arc::new(crate::afxdp::WorkerCommandQueue::from_deque(VecDeque::from([WorkerCommand::DemoteOwnerRGS {
             owner_rgs: vec![1],
         }])));
         let _ = apply_worker_commands_with_refresh_sweep(
@@ -1150,7 +1150,7 @@ fn refresh_owner_rgs_transition_debt_arms_budgeted_sweep_19027() {
     crate::afxdp::worker_queue::clear_transition_debt(W);
     crate::afxdp::worker_queue::record_transition_debt(W, &[], &[1], false, 0);
 
-    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let ha_active = BTreeMap::from([(1, active_ha(now_secs))]);
     let mut sweep = RefreshOwnerRgsSweep::default();
     let _ = apply_worker_commands_with_refresh_sweep(

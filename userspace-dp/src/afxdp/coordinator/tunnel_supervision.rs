@@ -141,13 +141,11 @@ impl super::Coordinator {
     /// clears any record registered beforehand.
     #[cfg(test)]
     pub(crate) fn test_seed_worker_record_for_14131(&mut self) {
-        use std::collections::VecDeque;
-        use std::sync::atomic::{AtomicBool, AtomicU64};
-        use std::sync::Mutex;
+        use std::sync::atomic::AtomicU64;
         let handle = crate::afxdp::types::WorkerHandle {
-            stop: std::sync::Arc::new(AtomicBool::new(false)),
-            heartbeat: std::sync::Arc::new(AtomicU64::new(0)),
-            commands: std::sync::Arc::new(Mutex::new(VecDeque::new())),
+            stop: std::sync::Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+            heartbeat: std::sync::Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
+            commands: std::sync::Arc::new(crate::afxdp::WorkerCommandQueue::new()),
             session_export_ack: std::sync::Arc::new(AtomicU64::new(0)),
             cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
             runtime_atomics: std::sync::Arc::new(

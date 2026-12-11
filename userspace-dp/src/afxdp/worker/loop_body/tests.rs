@@ -5974,9 +5974,9 @@ mod expiry_resync_lossless_wait_18780_tests {
         let recent = Arc::new(Mutex::new(VecDeque::new()));
         let channel = crate::afxdp::types::RuntimeViewChannel::default();
         let reader = channel.reader();
-        let peer_q = Arc::new(Mutex::new(VecDeque::new()));
+        let peer_q = Arc::new(crate::afxdp::WorkerCommandQueue::new());
         let peer_queues = vec![peer_q.clone()];
-        let commands_by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> =
+        let commands_by_id: BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>> =
             [(WORKER + 1, peer_q.clone())].into_iter().collect();
 
         // Populate both forward and reverse entries in shared_sessions with

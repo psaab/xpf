@@ -397,9 +397,9 @@ mod exception_ring_merge_6101 {
     /// handle, so the handle is inert.
     fn dummy_handle() -> WorkerHandle {
         WorkerHandle {
-            stop: Arc::new(AtomicBool::new(false)),
-            heartbeat: Arc::new(AtomicU64::new(0)),
-            commands: Arc::new(Mutex::new(VecDeque::new())),
+            stop: Arc::new(crate::afxdp::CachePaddedAtomicBool::new(false)),
+            heartbeat: Arc::new(crate::afxdp::CachePaddedAtomicU64::new(0)),
+            commands: Arc::new(crate::afxdp::WorkerCommandQueue::new()),
             session_export_ack: Arc::new(AtomicU64::new(0)),
             cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
             runtime_atomics: Arc::new(crate::afxdp::worker_runtime::WorkerRuntimeAtomics::new()),

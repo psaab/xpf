@@ -131,7 +131,7 @@ fn run_flush_with_invalidations(
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
     let recent_session_deltas = Arc::new(Mutex::new(VecDeque::new()));
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let runtime_channel = crate::afxdp::types::RuntimeViewChannel::default();
     let runtime_reader = runtime_channel.reader();
     let mut worker_lossless_wedged = false;
@@ -176,7 +176,7 @@ fn run_flush(
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
     let recent_session_deltas = Arc::new(Mutex::new(VecDeque::new()));
-    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
     let runtime_channel = crate::afxdp::types::RuntimeViewChannel::default();
     let runtime_reader = runtime_channel.reader();
     let mut worker_lossless_wedged = false;

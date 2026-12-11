@@ -212,7 +212,7 @@ fn enqueue_tx_owned_below_cap_does_not_touch_overflow_counter() {
 // offsets advance by 8 bytes (2952 -> 2960, 3081 -> 3089), size remains 3136
 // in both production and test builds.
 fn admission_attempt_instrument_leaves_four_pinned_layout_values_unchanged_6304() {
-    assert_eq!(std::mem::size_of::<BindingLiveState>(), 3136,);
+    assert_eq!(std::mem::size_of::<BindingLiveState>(), 3200,);
     assert_eq!(
         std::mem::align_of::<BindingLiveState>(),
         64,
@@ -220,12 +220,37 @@ fn admission_attempt_instrument_leaves_four_pinned_layout_values_unchanged_6304(
     );
     assert_eq!(
         std::mem::offset_of!(BindingLiveState, pending_tx_admitted),
-        2992,
-        "compiler-measured admission-counter offset after 4 inject_* u64 split counters"
+        1088,
+        "compiler-measured cache-line-aligned admission-counter offset"
     );
     assert_eq!(
         std::mem::offset_of!(BindingLiveState, delta_loss_pending),
-        3121,
-        "compiler-measured final-field offset after 4 inject_* u64 split counters"
+        3177,
+        "compiler-measured final-field offset after cache-padding pending_tx_admitted"
     );
+}
+
+#[test]
+fn take_pending_tx_into_batches_pending_tx_admitted_release() {
+    let live = BindingLiveState::new();
+    live.max_pending_tx.store(64, Ordering::Relaxed);
+    for i in 0..12u8 {
+        live.enqueue_tx_owned(test_tx_request_for_inbox(i))
+            .expect("enqueue within cap");
+    }
+    assert_eq!(live.pending_tx_admitted.load(Ordering::Relaxed), 12);
+
+    let mut out = std::collections::VecDeque::new();
+    // SAFETY: single-consumer drain in unit test.
+    unsafe { live.take_pending_tx_into(&mut out) };
+    assert_eq!(out.len(), 12);
+    assert_eq!(
+        live.pending_tx_admitted.load(Ordering::Relaxed),
+        0,
+        "batched release must decrement pending_tx_admitted by exact popped count"
+    );
+
+    // Draining an empty inbox is a no-op and must not underflow.
+    unsafe { live.take_pending_tx_into(&mut out) };
+    assert_eq!(live.pending_tx_admitted.load(Ordering::Relaxed), 0);
 }

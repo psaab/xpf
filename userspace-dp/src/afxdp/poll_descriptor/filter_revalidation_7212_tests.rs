@@ -1666,7 +1666,6 @@ fn pbr_term(name: &str, dport: &str, action: &str) -> FirewallTermSnapshot {
 /// the `.expect` reds.
 #[test]
 fn a_pbr_term_that_discards_revokes_the_session_8114() {
-    use std::sync::atomic::Ordering;
 
     let forwarding = forwarding_with_input_filter(
         LAN_IFINDEX,
@@ -1731,7 +1730,7 @@ fn a_pbr_term_that_discards_revokes_the_session_8114() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        filter.terms[0].counter.packets.load(Ordering::Relaxed),
+        filter.terms[0].counter.packets(),
         1,
         "charged EXACTLY once: the verdict walk is side-effect free and the \
          counted replay runs only on the DENY arm. Two means the verdict walk \
@@ -1751,7 +1750,6 @@ fn a_pbr_term_that_discards_revokes_the_session_8114() {
 /// newly appearing/different steer, where the hit must not keep MAIN.
 #[test]
 fn a_plain_pbr_term_does_not_revoke_the_session_8114() {
-    use std::sync::atomic::Ordering;
 
     let forwarding = forwarding_with_input_filter(
         LAN_IFINDEX,
@@ -1784,7 +1782,7 @@ fn a_plain_pbr_term_does_not_revoke_the_session_8114() {
          here tears down every deliberately VRF-routed session"
     );
     assert_eq!(
-        filter.terms[0].counter.packets.load(Ordering::Relaxed),
+        filter.terms[0].counter.packets(),
         0,
         "and the verdict walk must be side-effect free — a permitted \
          revalidation charges nothing, exactly as the non-PBR path does"
@@ -3823,8 +3821,7 @@ fn per_packet_shape_preserves_pbr_discard_on_hit_13648() {
         assert_eq!(
             filter.terms[2]
                 .counter
-                .packets
-                .load(std::sync::atomic::Ordering::Relaxed),
+                .packets(),
             1,
             "the PBR deny counter must be charged once"
         );
@@ -3835,8 +3832,7 @@ fn per_packet_shape_preserves_pbr_discard_on_hit_13648() {
         assert_eq!(
             filter.terms[1]
                 .counter
-                .packets
-                .load(std::sync::atomic::Ordering::Relaxed),
+                .packets(),
             1,
             "a preceding fall-through counter must be charged exactly once"
         );
@@ -3844,16 +3840,14 @@ fn per_packet_shape_preserves_pbr_discard_on_hit_13648() {
         assert_eq!(
             filter.terms[1]
                 .counter
-                .bytes
-                .load(std::sync::atomic::Ordering::Relaxed),
+                .bytes(),
             expected_bytes,
             "a preceding fall-through counter bytes must be charged exactly once"
         );
         assert_eq!(
             filter.terms[2]
                 .counter
-                .bytes
-                .load(std::sync::atomic::Ordering::Relaxed),
+                .bytes(),
             expected_bytes,
             "the PBR deny counter bytes must be charged exactly once"
         );
@@ -4243,7 +4237,6 @@ fn no_local_entry_local_delivery_meters_input_policer_inline_14317() {
 /// does not run the counted walk on these arms).
 #[test]
 fn no_local_entry_local_delivery_count_increments_with_policer_15794() {
-    use std::sync::atomic::Ordering;
     let mut snapshot = policy_deny_snapshot();
     snapshot.filters = vec![FirewallFilterSnapshot {
         name: "edge-in".into(),
@@ -4316,7 +4309,7 @@ fn no_local_entry_local_delivery_count_increments_with_policer_15794() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        filter.terms[0].counter.packets.load(Ordering::Relaxed),
+        filter.terms[0].counter.packets(),
         1,
         "then count must increment once for the conforming packet (#15794)"
     );
@@ -4347,7 +4340,7 @@ fn no_local_entry_local_delivery_count_increments_with_policer_15794() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        filter.terms[0].counter.packets.load(Ordering::Relaxed),
+        filter.terms[0].counter.packets(),
         2,
         "then count must increment once for the red-policed packet (#15794)"
     );
@@ -4358,7 +4351,6 @@ fn no_local_entry_local_delivery_count_increments_with_policer_15794() {
 /// the caller skipped the term counter for the dropped packet).
 #[test]
 fn fresh_local_delivery_red_policer_reports_uncounted_15794() {
-    use std::sync::atomic::Ordering;
     let mut snapshot = policy_deny_snapshot();
     snapshot.filters = vec![FirewallFilterSnapshot {
         name: "edge-in".into(),
@@ -4454,7 +4446,7 @@ fn fresh_local_delivery_red_policer_reports_uncounted_15794() {
     crate::filter::flush_recorded_filter_counters();
     crate::policy::flush_recorded_policy_hit_counters();
     assert_eq!(
-        filter.terms[0].counter.packets.load(Ordering::Relaxed),
+        filter.terms[0].counter.packets(),
         1,
         "then count must increment for the red-policed Fresh packet (#15794)"
     );

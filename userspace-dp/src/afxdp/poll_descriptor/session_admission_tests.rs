@@ -1569,7 +1569,7 @@ mod persistent_pressure_shed_17683_tests {
             false,
         ));
 
-        let queue = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let queue = std::sync::Arc::new(crate::afxdp::WorkerCommandQueue::new());
         {
             let mut pending = queue.lock().unwrap();
             for _ in 0..crate::afxdp::worker_queue::MAX_PENDING_WORKER_COMMANDS {

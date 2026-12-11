@@ -396,7 +396,7 @@ fn gre_v4_outer_fragment_is_fragment_discard_and_count_19528() {
     );
     crate::filter::flush_recorded_filter_counters();
     assert_eq!(
-        frag_counter.packets.load(Ordering::Relaxed),
+        frag_counter.packets(),
         1,
         "#19528: stray IPv4 GRE tail must hit underlay is-fragment counter"
     );
@@ -428,17 +428,17 @@ fn gre_v4_outer_fragment_is_fragment_discard_and_count_19528() {
     );
     crate::filter::flush_recorded_filter_counters();
     assert_eq!(
-        allow_counter.packets.load(Ordering::Relaxed),
+        allow_counter.packets(),
         1,
         "#19528: first fragment (offset 0) faces non-fragment terms (#14631)"
     );
     assert_eq!(
-        frag_counter.packets.load(Ordering::Relaxed),
+        frag_counter.packets(),
         2,
         "#19528: second IPv4 GRE tail must be counted and discarded by is-fragment"
     );
     assert_eq!(
-        frag_counter.bytes.load(Ordering::Relaxed),
+        frag_counter.bytes(),
         (tail.len() as u64) * 2,
         "#19528: counter bytes must match wire tail lengths"
     );
@@ -528,14 +528,14 @@ fn gre_v6_outer_fragment_is_fragment_discard_and_count_19528() {
         &deliveries,
     );
     crate::filter::flush_recorded_filter_counters();
-    assert_eq!(allow_counter.packets.load(Ordering::Relaxed), 1);
+    assert_eq!(allow_counter.packets(), 1);
     assert_eq!(
-        frag_counter.packets.load(Ordering::Relaxed),
+        frag_counter.packets(),
         1,
         "#19528: IPv6 GRE trailing fragment (Fragment header offset > 0) must hit is-fragment"
     );
     assert_eq!(
-        frag_counter.bytes.load(Ordering::Relaxed),
+        frag_counter.bytes(),
         tail.len() as u64
     );
     assert!(
@@ -654,21 +654,21 @@ fn gre_v4_and_v6_outer_fragment_accept_counts_and_polices_once_per_fragment_1952
         assert_eq!(delivered, inner);
         assert_eq!(binding.gre_reassembler.buffered_len(), 0);
         assert_eq!(
-            gre_counter.packets.load(Ordering::Relaxed),
+            gre_counter.packets(),
             1,
             "#19528: head must be counted ONCE (no re-eval on synthetic reassembled datagram)"
         );
         assert_eq!(
-            gre_counter.bytes.load(Ordering::Relaxed),
+            gre_counter.bytes(),
             head.len() as u64
         );
         assert_eq!(
-            frag_counter.packets.load(Ordering::Relaxed),
+            frag_counter.packets(),
             1,
             "#19528: tail must be counted ONCE by is-fragment"
         );
         assert_eq!(
-            frag_counter.bytes.load(Ordering::Relaxed),
+            frag_counter.bytes(),
             tail.len() as u64
         );
         let policer_pkts: u64 = forwarding
@@ -771,8 +771,8 @@ fn gre_v4_and_v6_outer_fragment_accept_counts_and_polices_once_per_fragment_1952
             .try_recv()
             .expect("#19528: is-fragment-accepted IPv6 GRE must reassemble and decap");
         assert_eq!(delivered, inner);
-        assert_eq!(gre_counter.packets.load(Ordering::Relaxed), 1);
-        assert_eq!(frag_counter.packets.load(Ordering::Relaxed), 1);
+        assert_eq!(gre_counter.packets(), 1);
+        assert_eq!(frag_counter.packets(), 1);
     }
 }
 
@@ -861,12 +861,12 @@ fn wg_v4_outer_fragment_is_fragment_discard_and_accept_19528() {
         crate::filter::flush_recorded_filter_counters();
 
         assert_eq!(
-            wg_counter.packets.load(Ordering::Relaxed),
+            wg_counter.packets(),
             1,
             "#19528: WG head must match destination-port 51820 once"
         );
         assert_eq!(
-            frag_counter.packets.load(Ordering::Relaxed),
+            frag_counter.packets(),
             1,
             "#19528: WG tail must hit is-fragment discard counter"
         );
@@ -956,12 +956,12 @@ fn wg_v4_outer_fragment_is_fragment_discard_and_accept_19528() {
         crate::filter::flush_recorded_filter_counters();
 
         assert_eq!(
-            wg_counter.packets.load(Ordering::Relaxed),
+            wg_counter.packets(),
             1,
             "#19528: WG head counted ONCE by destination-port 51820 (no reassembled double-count)"
         );
         assert_eq!(
-            frag_counter.packets.load(Ordering::Relaxed),
+            frag_counter.packets(),
             1,
             "#19528: WG tail counted ONCE by is-fragment"
         );
@@ -1038,7 +1038,7 @@ fn wg_v4_outer_fragment_is_fragment_discard_and_accept_19528() {
             true,
         );
         crate::filter::flush_recorded_filter_counters();
-        assert_eq!(drop_counter.packets.load(Ordering::Relaxed), 1);
+        assert_eq!(drop_counter.packets(), 1);
         assert_eq!(binding.gre_reassembler.buffered_len(), 0);
         assert_eq!(count_wg_tunnel_sessions(&sessions), 0);
     }
@@ -1137,9 +1137,9 @@ fn wg_v6_outer_fragment_is_fragment_discard_and_accept_19528() {
         );
         crate::filter::flush_recorded_filter_counters();
 
-        assert_eq!(wg_counter.packets.load(Ordering::Relaxed), 1);
+        assert_eq!(wg_counter.packets(), 1);
         assert_eq!(
-            frag_counter.packets.load(Ordering::Relaxed),
+            frag_counter.packets(),
             1,
             "#19528: IPv6 WG tail must hit is-fragment discard counter"
         );
@@ -1217,8 +1217,8 @@ fn wg_v6_outer_fragment_is_fragment_discard_and_accept_19528() {
         );
         crate::filter::flush_recorded_filter_counters();
 
-        assert_eq!(wg_counter.packets.load(Ordering::Relaxed), 1);
-        assert_eq!(frag_counter.packets.load(Ordering::Relaxed), 1);
+        assert_eq!(wg_counter.packets(), 1);
+        assert_eq!(frag_counter.packets(), 1);
         assert_eq!(binding.gre_reassembler.buffered_len(), 0);
         assert!(
             count_wg_tunnel_sessions(&sessions) > 0,
@@ -1329,7 +1329,7 @@ fn source_prefix_discard_stops_incomplete_gre_and_wg_fragment_floods_pre_pool_19
         }
         crate::filter::flush_recorded_filter_counters();
         assert_eq!(
-            block_counter.packets.load(Ordering::Relaxed),
+            block_counter.packets(),
             8,
             "#19528: all 8 blocked incomplete GRE heads (4 wrong-key + 4 valid-key) must hit source-prefix counter"
         );
@@ -1443,7 +1443,7 @@ fn source_prefix_discard_stops_incomplete_gre_and_wg_fragment_floods_pre_pool_19
         crate::filter::flush_recorded_filter_counters();
 
         assert_eq!(
-            block_counter.packets.load(Ordering::Relaxed),
+            block_counter.packets(),
             12,
             "#19528: all 12 blocked WG heads (6 Admit + 4 unknown-session RejectHead + 2 truncated RejectHead) must hit source-prefix counter"
         );
@@ -1534,8 +1534,8 @@ fn non_fragmented_gre_and_wg_unaffected_by_is_fragment_term_19528() {
             &deliveries,
         );
         crate::filter::flush_recorded_filter_counters();
-        assert_eq!(frag_counter.packets.load(Ordering::Relaxed), 0);
-        assert_eq!(gre_counter.packets.load(Ordering::Relaxed), 1);
+        assert_eq!(frag_counter.packets(), 0);
+        assert_eq!(gre_counter.packets(), 1);
         assert_eq!(rx.try_recv().expect("whole GRE must decap"), inner);
     }
 
@@ -1599,8 +1599,8 @@ fn non_fragmented_gre_and_wg_unaffected_by_is_fragment_term_19528() {
             true,
         );
         crate::filter::flush_recorded_filter_counters();
-        assert_eq!(frag_counter.packets.load(Ordering::Relaxed), 0);
-        assert_eq!(wg_counter.packets.load(Ordering::Relaxed), 1);
+        assert_eq!(frag_counter.packets(), 0);
+        assert_eq!(wg_counter.packets(), 1);
         assert!(count_wg_tunnel_sessions(&sessions) > 0);
     }
 }
@@ -1865,12 +1865,12 @@ fn ipv6_ah_wrapped_wg_fragment_and_whole_refused_and_benign_ext_admitted_19528()
             "#19528: neither fragmented nor unfragmented IPv6->AH->UDP->WG may decap"
         );
         assert_eq!(
-            udp_counter.packets.load(Ordering::Relaxed),
+            udp_counter.packets(),
             0,
             "#19528: AH-wrapped packets must classify as AH, never UDP"
         );
         assert_eq!(
-            ah_counter.packets.load(Ordering::Relaxed),
+            ah_counter.packets(),
             3,
             "#19528: all 3 AH-wrapped packets (head, tail, whole) must hit downstream AH filter once each"
         );
@@ -1961,8 +1961,8 @@ fn ipv6_ah_wrapped_wg_fragment_and_whole_refused_and_benign_ext_admitted_19528()
         );
         crate::filter::flush_recorded_filter_counters();
 
-        assert_eq!(wg_counter.packets.load(Ordering::Relaxed), 1);
-        assert_eq!(frag_counter.packets.load(Ordering::Relaxed), 1);
+        assert_eq!(wg_counter.packets(), 1);
+        assert_eq!(frag_counter.packets(), 1);
         assert_eq!(binding.gre_reassembler.buffered_len(), 0);
         assert!(
             count_wg_tunnel_sessions(&sessions) > 0,
@@ -2064,14 +2064,14 @@ fn flowless_wg_tail_and_truncated_head_fail_port_range_closed_19528() {
         true,
     );
     crate::filter::flush_recorded_filter_counters();
-    assert_eq!(wg_counter.packets.load(Ordering::Relaxed), 1);
+    assert_eq!(wg_counter.packets(), 1);
     assert_eq!(
-        low_counter.packets.load(Ordering::Relaxed),
+        low_counter.packets(),
         0,
         "#19528: flowless WG tail must never match destination-port 0-1023 on synthetic port 0"
     );
     assert_eq!(
-        deny_counter.packets.load(Ordering::Relaxed),
+        deny_counter.packets(),
         1,
         "#19528: flowless WG tail must fail port terms closed and hit deny-rest"
     );
@@ -2110,11 +2110,11 @@ fn flowless_wg_tail_and_truncated_head_fail_port_range_closed_19528() {
         "#19528: flowless truncated UDP packet must fail destination-port 0-1023 closed -> Rejected"
     );
     assert_eq!(
-        low_counter.packets.load(Ordering::Relaxed),
+        low_counter.packets(),
         0,
         "#19528: flowless truncated UDP packet must NOT match destination-port 0-1023"
     );
-    assert_eq!(deny_counter.packets.load(Ordering::Relaxed), 2);
+    assert_eq!(deny_counter.packets(), 2);
 
     // (c) Attached filter + unparseable flow context (`addr_family = 0`):
     //     MUST fail closed (`Rejected`), NOT `NotEvaluated`.
@@ -2213,7 +2213,7 @@ fn zeroed_meta_flow_addrs_recover_wire_outer_v4_and_v6_19528() {
         );
         crate::filter::flush_recorded_filter_counters();
         assert_eq!(
-            pair_counter.packets.load(Ordering::Relaxed),
+            pair_counter.packets(),
             1,
             "#19528: IPv4 GRE head with zeroed meta addrs must recover wire L3 src/dst"
         );
@@ -2284,7 +2284,7 @@ fn zeroed_meta_flow_addrs_recover_wire_outer_v4_and_v6_19528() {
         );
         crate::filter::flush_recorded_filter_counters();
         assert_eq!(
-            pair_counter.packets.load(Ordering::Relaxed),
+            pair_counter.packets(),
             1,
             "#19528: IPv6 GRE head with zeroed meta addrs must recover wire L3 src/dst"
         );
@@ -2538,7 +2538,7 @@ fn out_of_order_transit_and_not_candidate_fragments_evaluate_once_19528() {
             &deliveries,
         );
         crate::filter::flush_recorded_filter_counters();
-        assert_eq!(frag_counter.packets.load(Ordering::Relaxed), 1);
+        assert_eq!(frag_counter.packets(), 1);
         assert_eq!(binding.gre_reassembler.buffered_len(), 0);
 
         // Transit (non-configured endpoint) GRE tail: falls through NotGre to
@@ -2564,7 +2564,7 @@ fn out_of_order_transit_and_not_candidate_fragments_evaluate_once_19528() {
         );
         crate::filter::flush_recorded_filter_counters();
         assert_eq!(
-            frag_counter.packets.load(Ordering::Relaxed),
+            frag_counter.packets(),
             2,
             "#19528: transit GRE tail must fall through NotGre and count exactly once downstream"
         );
@@ -2590,8 +2590,8 @@ fn out_of_order_transit_and_not_candidate_fragments_evaluate_once_19528() {
             &deliveries,
         );
         crate::filter::flush_recorded_filter_counters();
-        assert_eq!(head_counter.packets.load(Ordering::Relaxed), 1);
-        assert_eq!(frag_counter.packets.load(Ordering::Relaxed), 3);
+        assert_eq!(head_counter.packets(), 1);
+        assert_eq!(frag_counter.packets(), 3);
         assert_eq!(rx.try_recv().expect("GRE head+tail must decap"), inner);
     }
 
@@ -2686,12 +2686,12 @@ fn out_of_order_transit_and_not_candidate_fragments_evaluate_once_19528() {
         crate::filter::flush_recorded_filter_counters();
 
         assert_eq!(
-            frag_counter.packets.load(Ordering::Relaxed),
+            frag_counter.packets(),
             2,
             "#19528: stray WG tail + non-listener UDP tail must each hit downstream is-fragment once"
         );
         assert_eq!(
-            udp_counter.packets.load(Ordering::Relaxed),
+            udp_counter.packets(),
             1,
             "#19528: non-listener UDP head must hit downstream udp filter exactly once"
         );
@@ -2880,7 +2880,7 @@ fn outer_fragment_then_reject_and_then_log_semantics_19528() {
         );
         crate::filter::flush_recorded_filter_counters();
 
-        assert_eq!(rej_counter.packets.load(Ordering::Relaxed), 1);
+        assert_eq!(rej_counter.packets(), 1);
         assert_eq!(
             tail_batch.filter_reject_sent, 0,
             "#19528: RFC 1812 suppresses ICMP reject reply for trailing fragment"
@@ -2964,7 +2964,7 @@ fn outer_fragment_then_reject_and_then_log_semantics_19528() {
         );
         crate::filter::flush_recorded_filter_counters();
 
-        assert_eq!(rej_counter.packets.load(Ordering::Relaxed), 1);
+        assert_eq!(rej_counter.packets(), 1);
         assert_eq!(
             head_batch.filter_reject_sent, 1,
             "#19528: rejected first fragment (offset 0) must enqueue ICMP reject reply"
