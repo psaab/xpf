@@ -640,6 +640,7 @@ pub(crate) fn worker_loop(
     // one Relaxed store only after the binding sweep (`poll_binding`) runs,
     // never before a pre-sweep `continue` such as `run_session_housekeeping`.
     let mut rx_poll_epoch: u64 = 0;
+    let mut last_debug_state_check_ns: u64 = wr_last_loop_ns;
     while !stop.load(Ordering::Relaxed) {
         let loop_now_ns = monotonic_nanos();
         // #5468: reset the per-drain-cycle aggregate lossless-wedge latch. It is
@@ -682,6 +683,11 @@ pub(crate) fn worker_loop(
             }
             wr_last_loop_ns = loop_now_ns;
             cpu_sat_monitor.maybe_update(wr_counters.wall_ns, sat_real_work_ns, &bindings);
+            crate::afxdp::binding_state::maybe_publish_periodic_binding_debug_states(
+                &mut bindings,
+                &mut last_debug_state_check_ns,
+                loop_now_ns,
+            );
             if loop_now_ns.saturating_sub(wr_last_publish_ns) >= WR_PUBLISH_INTERVAL_NS {
                 // Skip on transient clock_gettime failure (sample == 0):
                 // overwriting a previously-published nonzero value with 0

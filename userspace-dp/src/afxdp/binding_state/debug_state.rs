@@ -192,6 +192,27 @@ pub(in crate::afxdp) fn update_binding_idle_debug_state(binding: &mut BindingWor
     publish_binding_debug_state(binding);
 }
 
+/// Ensure busy high-batch bindings (where 65536 poll calls can take 4–11 s
+/// at 64-packet RX batches) still publish fresh `flow_worker_map` and TX/CoS
+/// debug state on the canonical ~65 ms wall-clock cadence without double-
+/// publishing bindings already refreshed by `update_binding_idle_debug_state`.
+#[inline]
+pub(in crate::afxdp) fn maybe_publish_periodic_binding_debug_states(
+    bindings: &mut [BindingWorker],
+    last_check_ns: &mut u64,
+    now_ns: u64,
+) {
+    if now_ns.saturating_sub(*last_check_ns) < IDLE_DEBUG_STATE_PUBLISH_INTERVAL_NS {
+        return;
+    }
+    *last_check_ns = now_ns;
+    for binding in bindings {
+        if idle_debug_state_publish_due(&mut binding.timers, now_ns) {
+            publish_binding_debug_state(binding);
+        }
+    }
+}
+
 pub(in crate::afxdp) fn publish_binding_debug_state(binding: &mut BindingWorker) {
     // #1771 §2.6: gauge snapshots of the per-binding neighbor maps.
     // `pending_neigh` is keyed per (egress_ifindex, next_hop) since

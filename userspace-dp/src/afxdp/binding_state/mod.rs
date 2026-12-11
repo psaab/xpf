@@ -57,8 +57,8 @@ pub(in crate::afxdp) use debug_state::{
     publish_binding_debug_state,
 };
 pub(in crate::afxdp) use debug_state::{
-    publish_binding_debug_state_fields, update_binding_debug_state,
-    update_binding_idle_debug_state,
+    maybe_publish_periodic_binding_debug_states, publish_binding_debug_state_fields,
+    update_binding_debug_state, update_binding_idle_debug_state,
 };
 pub(in crate::afxdp) use latency::{
     DRAIN_HIST_BUCKETS, TX_BATCH_BUCKETS, TX_SIDECAR_UNSTAMPED, TX_SUBMIT_LAT_BUCKETS,

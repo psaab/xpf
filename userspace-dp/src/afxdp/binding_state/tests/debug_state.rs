@@ -664,3 +664,37 @@ fn every_worker_tx_counter_field_drains_into_live_state_and_snapshot_19537() {
     assert_eq!(legacy.neighbor_retry_cross_umem_copies, 0);
     assert_eq!(legacy.copy_tx_packets, 3);
 }
+
+#[test]
+fn periodic_binding_debug_state_publishes_busy_binding_on_65ms_wall_clock() {
+    let mut binding = active_flow_debug_test_binding();
+    binding.tx_counters.pending_direct_tx_packets = 42;
+    let mut bindings = [binding];
+    let mut last_check_ns: u64 = 1_000_000_000;
+    bindings[0].timers.last_idle_debug_publish_ns = last_check_ns;
+
+    // Below 65 ms interval: no publish even when binding has pending counters.
+    maybe_publish_periodic_binding_debug_states(
+        &mut bindings,
+        &mut last_check_ns,
+        1_000_000_000 + IDLE_DEBUG_STATE_PUBLISH_INTERVAL_NS - 1,
+    );
+    assert_eq!(bindings[0].live.direct_tx_packets.load(Ordering::Relaxed), 0);
+
+    // At 65 ms interval: busy binding publishes even though debug_state_counter == 0.
+    let t_due = 1_000_000_000 + IDLE_DEBUG_STATE_PUBLISH_INTERVAL_NS;
+    maybe_publish_periodic_binding_debug_states(&mut bindings, &mut last_check_ns, t_due);
+    assert_eq!(
+        bindings[0].live.direct_tx_packets.load(Ordering::Relaxed),
+        42
+    );
+    assert_eq!(last_check_ns, t_due);
+
+    // Immediately re-calling at same timestamp does not double-publish.
+    bindings[0].tx_counters.pending_direct_tx_packets = 7;
+    maybe_publish_periodic_binding_debug_states(&mut bindings, &mut last_check_ns, t_due + 1);
+    assert_eq!(
+        bindings[0].live.direct_tx_packets.load(Ordering::Relaxed),
+        42
+    );
+}
