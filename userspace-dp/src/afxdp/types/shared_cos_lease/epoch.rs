@@ -261,6 +261,9 @@ impl PackedEpochGrant {
     #[inline]
     pub(super) fn record_demand_sample(&self, my_tag: u32, active_flows: u32, cpu_saturated: bool) {
         let flows = active_flows.min(DEMAND_FLOW_MASK);
+        if flows == 0 {
+            return;
+        }
         let sat_bit = if cpu_saturated {
             DEMAND_CPU_SATURATED_BIT
         } else {

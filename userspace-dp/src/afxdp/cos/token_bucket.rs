@@ -32,20 +32,24 @@ use crate::afxdp::{tx_frame_capacity, COS_EXACT_QUEUE_LEASE_BANK_BYTES};
 pub(in crate::afxdp) const COS_MIN_BURST_BYTES: u64 = 64 * 1500;
 
 thread_local! {
-    /// 1-byte L1 thread-local CPU-saturation flag updated once per 1 ms in
-    /// `worker_loop` when the worker's active duty cycle reaches >= 90%.
-    /// Defaults to `false` so unit tests and simulators are unchanged.
-    static WORKER_CPU_SATURATED: Cell<bool> = const { Cell::new(false) };
+    /// 2-byte L1 thread-local per-queue CPU-saturation bitmask (bit `q` for
+    /// `queue_id` in `0..16`), updated once per 400 us window in `worker_loop`
+    /// only on edge transitions. Defaults to `0` so unit tests and simulators
+    /// are unchanged.
+    static WORKER_SATURATED_QUEUE_MASK: Cell<u16> = const { Cell::new(0) };
 }
 
 #[inline]
-pub(in crate::afxdp) fn set_worker_cpu_saturated(saturated: bool) {
-    WORKER_CPU_SATURATED.with(|flag| flag.set(saturated));
+pub(in crate::afxdp) fn set_worker_saturated_queue_mask(mask: u16) {
+    WORKER_SATURATED_QUEUE_MASK.with(|bits| bits.set(mask));
 }
 
 #[inline]
-pub(in crate::afxdp) fn is_worker_cpu_saturated() -> bool {
-    WORKER_CPU_SATURATED.with(Cell::get)
+pub(in crate::afxdp) fn is_worker_queue_cpu_saturated(queue_id: u8) -> bool {
+    if queue_id >= 16 {
+        return false;
+    }
+    (WORKER_SATURATED_QUEUE_MASK.with(Cell::get) & (1u16 << queue_id)) != 0
 }
 
 /// Effective burst/buffer cap for a configured value (#16545).
@@ -213,7 +217,7 @@ fn acquire_via_lease(
             .as_mut()
             .map(|ff| u32::from(ff.recent_active_flows_at(now_ns)))
             .unwrap_or(0);
-        let cpu_saturated = is_worker_cpu_saturated();
+        let cpu_saturated = is_worker_queue_cpu_saturated(queue.config.queue_id);
         let (mut granted, mut cause, mut room, mut epoch_end_ns) = lease
             .acquire_v8_with_room_epoch_flows_and_cpu_sat(
                 worker_id,

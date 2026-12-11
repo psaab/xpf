@@ -16,6 +16,16 @@ use phase_trivial::{
     drain_phase_maybe_rekick, drain_phase_reap_completions,
 };
 
+/// Per-tick drain outcome separating loop wakefulness (`keep_polling`, which
+/// includes `binding_has_pending_tx_work` to preserve `#869` / idle-backoff
+/// semantics) from actual packet-processing work (`did_real_work`, excluding
+/// passive waiting on parked CoS queues or in-flight TX completions).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::afxdp) struct DrainTxOutcome {
+    pub(in crate::afxdp) keep_polling: bool,
+    pub(in crate::afxdp) did_real_work: bool,
+}
+
 /// Per-tick drain context — references-only, stack-built once
 /// per drain call; passed to phase helpers by `&DrainCtx<'_>`.
 /// Hot-path allocation contract: zero new allocations.
@@ -96,8 +106,27 @@ pub(in crate::afxdp) fn drain_pending_tx(
     worker_id: u32,
     worker_commands_by_id: &BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>>,
 ) -> bool {
+    drain_pending_tx_with_work(
+        binding,
+        now_ns,
+        shared_recycles,
+        forwarding,
+        worker_id,
+        worker_commands_by_id,
+    )
+    .keep_polling
+}
+
+pub(in crate::afxdp) fn drain_pending_tx_with_work(
+    binding: &mut BindingWorker,
+    now_ns: u64,
+    shared_recycles: &mut Vec<(u32, u64)>,
+    forwarding: &ForwardingState,
+    worker_id: u32,
+    worker_commands_by_id: &BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>>,
+) -> DrainTxOutcome {
     if !binding_has_pending_tx_work(binding) {
-        return false;
+        return DrainTxOutcome::default();
     }
     let ctx = DrainCtx {
         forwarding,
@@ -127,14 +156,21 @@ pub(in crate::afxdp) fn drain_pending_tx(
     // the cadence counter ticks once extra on those paths.
     match drain_phase_drain_local_backup(binding, &ctx, shared_recycles, &mut did_work) {
         BackupOutcome::Continue => {}
-        BackupOutcome::Return(result) => {
+        BackupOutcome::Return(keep_polling) => {
             drain_phase_flush_tx_kick(binding, ctx.now_ns);
             update_binding_debug_state(binding);
-            return result;
+            return DrainTxOutcome {
+                keep_polling,
+                did_real_work: did_work,
+            };
         }
     }
     drain_phase_flush_tx_kick(binding, ctx.now_ns);
-    drain_phase_finish(binding, did_work)
+    let keep_polling = drain_phase_finish(binding, did_work);
+    DrainTxOutcome {
+        keep_polling,
+        did_real_work: did_work,
+    }
 }
 
 /// #760: drop any prepared TX requests whose `cos_queue_id` is

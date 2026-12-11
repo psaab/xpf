@@ -38,6 +38,7 @@ use crate::slowpath_reinject_9506::SUBMIT_FLAG_FORWARD;
 // #1776: the one-shot setup phase (thread pin, TSC calibration,
 // initial ArcSwap load_fulls, binding construction, BPF-map-FD
 // cache, initial cos_status publish) lives in loop_body/setup.rs.
+mod cpu_sat;
 mod screen_status;
 mod setup;
 mod umem_accounting;
@@ -603,20 +604,12 @@ pub(crate) fn worker_loop(
     let mut wr_state = WorkerRuntimeState::IdleBlock;
     let mut wr_last_loop_ns = monotonic_nanos();
     let mut wr_last_publish_ns = wr_last_loop_ns;
-    // 1 ms L1 duty-cycle saturation window for v8 CoS CPU-bound peer
-    // discrimination (0 new atomics, 0 syscalls; TLS written only on edge).
-    struct WorkerCpuSatGuard;
-    impl Drop for WorkerCpuSatGuard {
-        fn drop(&mut self) {
-            crate::afxdp::cos::token_bucket::set_worker_cpu_saturated(false);
-        }
-    }
-    crate::afxdp::cos::token_bucket::set_worker_cpu_saturated(false);
-    let _worker_cpu_sat_guard = WorkerCpuSatGuard;
-    let mut sat_win_wall_ns: u64 = 0;
-    let mut sat_win_active_ns: u64 = 0;
-    let mut prev_cpu_sat = false;
-    const CPU_SAT_WINDOW_NS: u64 = 1_000_000;
+    // 400 us real-work duty-cycle + per-queue TX dominance monitor for v8 CoS
+    // CPU-bound peer discrimination (0 new atomics, 0 syscalls).
+    let _worker_cpu_sat_guard = cpu_sat::WorkerCpuSatGuard::enter();
+    let mut cpu_sat_monitor = cpu_sat::WorkerCpuSatMonitor::new();
+    let mut sat_real_work_ns: u64 = 0;
+    let mut prev_iter_real_work = false;
     // #11075: last route-change alarm emission (rate-limit state) and the last
     // FIB generation checked for that alarm (kept separate from `validation`
     // because #19059 may eagerly advance `validation.fib_generation` mid-tick).
@@ -673,6 +666,9 @@ pub(crate) fn worker_loop(
         {
             let delta = loop_now_ns.saturating_sub(wr_last_loop_ns);
             wr_counters.wall_ns = wr_counters.wall_ns.wrapping_add(delta);
+            if prev_iter_real_work {
+                sat_real_work_ns = sat_real_work_ns.wrapping_add(delta);
+            }
             match wr_state {
                 WorkerRuntimeState::Active => {
                     wr_counters.active_ns = wr_counters.active_ns.wrapping_add(delta);
@@ -685,17 +681,7 @@ pub(crate) fn worker_loop(
                 }
             }
             wr_last_loop_ns = loop_now_ns;
-            let d_wall = wr_counters.wall_ns.wrapping_sub(sat_win_wall_ns);
-            if d_wall >= CPU_SAT_WINDOW_NS {
-                let d_active = wr_counters.active_ns.wrapping_sub(sat_win_active_ns);
-                let cpu_sat = d_active.saturating_mul(10) >= d_wall.saturating_mul(9);
-                if cpu_sat != prev_cpu_sat {
-                    crate::afxdp::cos::token_bucket::set_worker_cpu_saturated(cpu_sat);
-                    prev_cpu_sat = cpu_sat;
-                }
-                sat_win_wall_ns = wr_counters.wall_ns;
-                sat_win_active_ns = wr_counters.active_ns;
-            }
+            cpu_sat_monitor.maybe_update(wr_counters.wall_ns, sat_real_work_ns, &bindings);
             if loop_now_ns.saturating_sub(wr_last_publish_ns) >= WR_PUBLISH_INTERVAL_NS {
                 // Skip on transient clock_gettime failure (sample == 0):
                 // overwriting a previously-published nonzero value with 0
@@ -1513,6 +1499,7 @@ pub(crate) fn worker_loop(
             || !session_import_repairs.is_empty()
             || pending_timer_fired
             || refresh_owner_rgs_sweep.is_running();
+        let mut did_real_work = false;
         let mut dbg_poll = DebugPollCounters::default();
         // #1620: read the cold-path sample mask from forwarding state once
         // per poll cycle (rather than per-binding) — it's a daemon-wide
@@ -1588,10 +1575,12 @@ pub(crate) fn worker_loop(
                 injected_packet,
                 &mut prev_views,
                 &shared_runtime,
+                &mut did_real_work,
             ) {
                 did_work = true;
             }
         }
+        prev_iter_real_work = did_real_work;
         // #19032: publish RX-poll progress after the binding sweep runs (even
         // when 0 packets arrived). Any tick that `continue`d before the sweep
         // (e.g. housekeeping barrier) skips this store while heartbeat still

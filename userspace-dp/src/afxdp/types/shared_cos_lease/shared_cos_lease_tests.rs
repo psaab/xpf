@@ -4201,3 +4201,82 @@ fn shared_cos_root_lease_acquire_per_batch_edge_cases_19073() {
     assert_eq!(out, frame_cap);
     assert_eq!(avail + out, frame_cap);
 }
+
+#[cfg(test)]
+impl SharedCoSQueueLease {
+    /// #1229 Phase 6 v8: test-only wrapper around `acquire_v8_with_room_epoch_flows_and_cpu_sat`.
+    pub(in crate::afxdp) fn acquire_v8(
+        &self,
+        worker_id: usize,
+        now_ns: u64,
+        requested: u64,
+    ) -> u64 {
+        self.acquire_v8_with_room(worker_id, now_ns, requested).0
+    }
+
+    /// #1782 Step-1: test-only 2-tuple wrapper returning `(granted, cause)`.
+    pub(in crate::afxdp) fn acquire_v8_with_cause(
+        &self,
+        worker_id: usize,
+        now_ns: u64,
+        requested: u64,
+    ) -> (u64, AcquireV8ShortfallCause) {
+        let (granted, cause, _) = self.acquire_v8_with_room(worker_id, now_ns, requested);
+        (granted, cause)
+    }
+
+    /// #19031: test-only 3-tuple wrapper returning `(granted, cause, room)`.
+    pub(in crate::afxdp) fn acquire_v8_with_room(
+        &self,
+        worker_id: usize,
+        now_ns: u64,
+        requested: u64,
+    ) -> (u64, AcquireV8ShortfallCause, u64) {
+        let (granted, cause, room, _) =
+            self.acquire_v8_with_room_and_epoch_end(worker_id, now_ns, requested);
+        (granted, cause, room)
+    }
+
+    /// Test-only 4-tuple wrapper passing `recent_flows = 0`, `cpu_saturated = false`.
+    pub(in crate::afxdp) fn acquire_v8_with_room_and_epoch_end(
+        &self,
+        worker_id: usize,
+        now_ns: u64,
+        requested: u64,
+    ) -> (u64, AcquireV8ShortfallCause, u64, u64) {
+        self.acquire_v8_with_room_epoch_and_flows(worker_id, now_ns, requested, 0)
+    }
+
+    /// Test-only wrapper delegating with `cpu_saturated = false`.
+    pub(in crate::afxdp) fn acquire_v8_with_room_epoch_and_flows(
+        &self,
+        worker_id: usize,
+        now_ns: u64,
+        requested: u64,
+        recent_flows: u32,
+    ) -> (u64, AcquireV8ShortfallCause, u64, u64) {
+        self.acquire_v8_with_room_epoch_flows_and_cpu_sat(
+            worker_id,
+            now_ns,
+            requested,
+            recent_flows,
+            false,
+        )
+    }
+
+    /// Test-only accessor for the sticky bit-31 CPU-saturation flag recorded
+    /// in `worker_demand_events[worker_id]`.
+    pub(in crate::afxdp) fn v8_worker_demand_cpu_saturated_for_test(
+        &self,
+        worker_id: usize,
+    ) -> bool {
+        let Some(v8) = self.v8.as_ref() else {
+            return false;
+        };
+        let Some(slot) = v8.worker_demand_events.get(worker_id) else {
+            return false;
+        };
+        let (_tag, val) = PackedEpochGrant::unpack(slot.0.load(Ordering::Acquire));
+        (val & super::epoch::DEMAND_CPU_SATURATED_BIT) != 0
+    }
+}

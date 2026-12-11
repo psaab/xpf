@@ -1113,3 +1113,116 @@ fn ingest_cos_pending_tx_coalesces_exact_backlog_publish_per_batch() {
         "standalone enqueue must publish exact backlog immediately"
     );
 }
+
+#[test]
+fn drain_pending_tx_with_work_separates_keep_polling_from_real_work() {
+    let forwarding = forwarding_with_cos_17151();
+    let worker_commands_by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> =
+        BTreeMap::new();
+    let now_ns = 1_000_000_000u64;
+    let mut shared = Vec::new();
+
+    // 1. Empty idle binding -> neither keep_polling nor did_real_work.
+    let root_idle = test_cos_interface_runtime(1_000_000_000);
+    let fast_idle = test_cos_fast_interfaces(
+        42,
+        42,
+        0,
+        vec![(0, test_queue_fast_path(false, 0, None, None))],
+        None,
+        None,
+    )
+    .remove(&42)
+    .unwrap();
+    let mut binding = BindingWorker::new_for_cos_drain_test(0, 0, 42, root_idle, fast_idle);
+    let empty_out = drain_pending_tx_with_work(
+        &mut binding,
+        now_ns,
+        &mut shared,
+        &forwarding,
+        0,
+        &worker_commands_by_id,
+    );
+    assert_eq!(
+        empty_out,
+        DrainTxOutcome {
+            keep_polling: false,
+            did_real_work: false,
+        }
+    );
+
+    // 2. In-flight TX completions (`outstanding_tx > 0`) with 0 completions ready
+    //    must keep polling (`keep_polling == true`) while reporting `did_real_work == false`.
+    binding.tx_pipeline.outstanding_tx = 4;
+    let inflight_out = drain_pending_tx_with_work(
+        &mut binding,
+        now_ns,
+        &mut shared,
+        &forwarding,
+        0,
+        &worker_commands_by_id,
+    );
+    assert_eq!(
+        inflight_out,
+        DrainTxOutcome {
+            keep_polling: true,
+            did_real_work: false,
+        },
+        "passive wait for in-flight TX completions must keep polling without reporting real CPU work"
+    );
+    binding.tx_pipeline.outstanding_tx = 0;
+
+    // 3. Parked CoS queue (`cos_nonempty_interfaces > 0`, 0 tokens so 0 frames
+    //    serviced) must keep polling while reporting `did_real_work == false`.
+    let mut root_parked = test_cos_interface_runtime(1_250_000); // 10 Mbps
+    root_parked.tokens = 0;
+    root_parked.queues[0].hot.tokens = 0;
+    root_parked.queues[0].hot.last_refill_ns = now_ns;
+    let fast_parked = test_cos_fast_interfaces(
+        42,
+        42,
+        0,
+        vec![(0, test_queue_fast_path(false, 0, None, None))],
+        None,
+        None,
+    )
+    .remove(&42)
+    .unwrap();
+    let mut binding_parked =
+        BindingWorker::new_for_cos_drain_test(0, 0, 42, root_parked, fast_parked);
+    assert!(
+        crate::afxdp::tx::cos_classify::enqueue_cos_item_for_test(
+            &mut binding_parked,
+            42,
+            0,
+            test_cos_item(1500),
+            now_ns,
+        )
+        .is_ok()
+    );
+    assert!(binding_parked.cos.cos_nonempty_interfaces > 0);
+    // Keep next_root_retry_ns in the future (or tokens == 0 with fresh last_refill_ns)
+    // so 0 frames transmit this tick.
+    binding_parked
+        .cos
+        .cos_interfaces
+        .get_mut(&42)
+        .expect("root")
+        .next_root_retry_ns = now_ns + 1_000_000;
+    let parked_out = drain_pending_tx_with_work(
+        &mut binding_parked,
+        now_ns,
+        &mut shared,
+        &forwarding,
+        0,
+        &worker_commands_by_id,
+    );
+    assert_eq!(
+        parked_out,
+        DrainTxOutcome {
+            keep_polling: true,
+            did_real_work: false,
+        },
+        "parked CoS queue with 0 frames serviced must keep polling without reporting real CPU work"
+    );
+}

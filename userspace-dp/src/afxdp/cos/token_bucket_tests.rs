@@ -1083,3 +1083,104 @@ fn v8_share_exhausted_wakeup_aligns_to_epoch_end() {
         "v8 ShareExhausted/ClassCap park must align to epoch_end_ns tick ({min_epoch_tick}) instead of waking 50 us mid-epoch"
     );
 }
+
+#[test]
+fn maybe_top_up_cos_queue_lease_forwards_per_queue_cpu_sat_mask_on_primary_and_retry() {
+    use crate::afxdp::cos::builders::build_cos_interface_runtime;
+    use crate::afxdp::{CoSInterfaceConfig, CoSOversubscriptionPolicy, FastMap};
+
+    struct TlsMaskGuard;
+    impl Drop for TlsMaskGuard {
+        fn drop(&mut self) {
+            set_worker_saturated_queue_mask(0);
+        }
+    }
+    set_worker_saturated_queue_mask(0);
+    let _guard = TlsMaskGuard;
+
+    const NOW_NS: u64 = 1_000_000_000;
+    const RATE_10G: u64 = 10_000_000_000 / 8;
+
+    let cfg = CoSInterfaceConfig {
+        queue_id_bitmap: [1u64 << 10, 0, 0, 0],
+        shaping_rate_bytes: 25_000_000_000 / 8,
+        burst_bytes: 4 * 1024 * 1024,
+        default_queue: 0,
+        dscp_classifier: String::new(),
+        ieee8021_classifier: String::new(),
+        inet_precedence_classifier: String::new(),
+        dscp_queue_by_dscp: [u8::MAX; 64],
+        ieee8021_queue_by_pcp: [u8::MAX; 8],
+        inet_precedence_queue_by_prec: [u8::MAX; 8],
+        queue_by_forwarding_class: FastMap::default(),
+        queues: vec![CoSQueueConfig {
+            queue_id: 10,
+            forwarding_class: "exact-10g".into(),
+            priority: 5,
+            transmit_rate_bytes: RATE_10G,
+            guarantee_enabled: true,
+            exact: true,
+            surplus_sharing: false,
+            equal_flow_enforcement: false,
+            equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
+            surplus_weight: 1,
+            buffer_bytes: 4 * 1024 * 1024,
+            codel_target_ns: 0,
+        }],
+        oversubscription_policy: CoSOversubscriptionPolicy::GuaranteeRate,
+        oversubscription_guarantee_fraction: 0.7,
+        priority_low_min_share_bytes: 0,
+    };
+
+    // Case 1: Only bit 9 is set (different queue) -> queue 10 must NOT set bit 31.
+    let lease_other = Arc::new(SharedCoSQueueLease::new_v8(RATE_10G, 4 * 1024 * 1024, 2, 1));
+    lease_other.rehydrate_worker_active_count(0, 1);
+    lease_other.rehydrate_worker_active_count(1, 1);
+    let mut root = build_cos_interface_runtime(&cfg, NOW_NS);
+    root.queues[0].hot.tokens = 0;
+    root.queues[0].hot.queued_bytes = 16_000;
+    root.queues[0].v_min.worker_id = 0;
+    set_worker_saturated_queue_mask(1u16 << 9);
+    let tel = maybe_top_up_cos_queue_lease(&mut root.queues[0], Some(&lease_other), NOW_NS);
+    assert!(tel.v8_granted_bytes > 0);
+    assert!(
+        !lease_other.v8_worker_demand_cpu_saturated_for_test(0),
+        "setting mask bit for queue 9 must NOT mark queue 10 CPU-saturated"
+    );
+
+    // Case 2: Bit 10 is set -> primary acquire on queue 10 MUST set bit 31.
+    set_worker_saturated_queue_mask(1u16 << 10);
+    root.queues[0].hot.tokens = 0;
+    let tel2 =
+        maybe_top_up_cos_queue_lease(&mut root.queues[0], Some(&lease_other), NOW_NS + 250_000);
+    assert!(tel2.v8_granted_bytes > 0);
+    assert!(
+        lease_other.v8_worker_demand_cpu_saturated_for_test(0),
+        "setting mask bit 10 must forward cpu_saturated=true into worker_demand_events"
+    );
+
+    // Case 3: Small-burst OutstandingCap 1-MTU retry path (`max_total_leased == 4096`):
+    // worker 1 holds 3000 B leaving 1096 B headroom; worker 0 holds 500 B (< 1500 B)
+    // and requests full top-up (hits OutstandingCap) then retries for 1000 B.
+    let lease_small = Arc::new(SharedCoSQueueLease::new_v8(RATE_10G, 4_096, 2, 1));
+    lease_small.rehydrate_worker_active_count(0, 1);
+    lease_small.rehydrate_worker_active_count(1, 1);
+    assert_eq!(lease_small.acquire_v8(1, NOW_NS, 3_000), 3_000);
+    let mut root_small = build_cos_interface_runtime(&cfg, NOW_NS);
+    root_small.queues[0].config.buffer_bytes = 4_096;
+    root_small.queues[0].hot.tokens = 500;
+    root_small.queues[0].hot.queued_bytes = 4_096;
+    root_small.queues[0].v_min.worker_id = 0;
+    set_worker_saturated_queue_mask(1u16 << 10);
+    let tel_retry =
+        maybe_top_up_cos_queue_lease(&mut root_small.queues[0], Some(&lease_small), NOW_NS);
+    assert_eq!(
+        tel_retry.v8_granted_bytes, 1_000,
+        "OutstandingCap retry must grant exact 1-MTU deficit (1500 - 500 = 1000 B)"
+    );
+    assert_eq!(tel_retry.v8_shortfall_cause, AcquireV8ShortfallCause::None);
+    assert!(
+        lease_small.v8_worker_demand_cpu_saturated_for_test(0),
+        "OutstandingCap retry path must preserve bit-31 CPU-saturation flag for queue 10"
+    );
+}

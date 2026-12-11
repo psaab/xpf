@@ -130,6 +130,10 @@ pub(super) fn poll_binding(
     prev_views: &mut crate::afxdp::PrevViews,
     // #19059: read-only view handle for eager validation-only FIB adoption.
     shared_runtime: &RuntimeViewReader,
+    // Actual packet-processing work flag (excludes passive waiting on
+    // `binding_has_pending_tx_work` so parked CoS queues / in-flight TX
+    // completions do not inflate the CPU-saturation duty cycle).
+    did_real_work: &mut bool,
 ) -> bool {
     let (left, rest) = bindings.split_at_mut(binding_index);
     let Some((binding, right)) = rest.split_first_mut() else {
@@ -155,7 +159,7 @@ pub(super) fn poll_binding(
         .collect();
     let area = UmemAreaHandle::from_umem(&binding.umem);
     maybe_touch_heartbeat(binding, now_ns);
-    let tx_work = drain_pending_tx(
+    let tx_outcome = crate::afxdp::tx::drain::drain_pending_tx_with_work(
         binding,
         now_ns,
         shared_recycles,
@@ -172,7 +176,8 @@ pub(super) fn poll_binding(
         shared_recycles,
     );
     let fill_work = drain_pending_fill(binding, now_ns);
-    let mut did_work = tx_work || fill_work;
+    let mut did_work = tx_outcome.keep_polling || fill_work;
+    let mut local_real_work = tx_outcome.did_real_work || fill_work;
     binding.telemetry.dbg_poll_cycles += 1;
     let mut counters = BatchCounters::default();
     let mut injected_packet = injected_packet;
@@ -188,7 +193,7 @@ pub(super) fn poll_binding(
         if tx_backlog >= binding.tx_pipeline.max_pending_tx && injected_packet.is_none() {
             binding.telemetry.dbg_backpressure += 1;
             // Try to drain TX first — completions free frames for both TX and fill.
-            let _ = drain_pending_tx(
+            let bp_tx = crate::afxdp::tx::drain::drain_pending_tx_with_work(
                 binding,
                 now_ns,
                 shared_recycles,
@@ -209,9 +214,11 @@ pub(super) fn poll_binding(
             // post RX WQEs: it counts `rx_xsk_buff_alloc_err` and drops the
             // incoming packets (see `maybe_wake_rx` in `tx/rings.rs`). There is
             // no fallback to the regular RQ in upstream v6.18 (#9695).
-            let _ = drain_pending_fill(binding, now_ns);
+            let bp_fill = drain_pending_fill(binding, now_ns);
+            local_real_work |= bp_tx.did_real_work || bp_fill;
             counters.flush(&binding.live);
             update_binding_debug_state(binding);
+            *did_real_work |= local_real_work;
             return did_work;
         }
 
@@ -271,6 +278,7 @@ pub(super) fn poll_binding(
                 .flush_drops_to(neighbor_resolver.map(Arc::as_ref));
             counters.flush(&binding.live);
             update_binding_idle_debug_state(binding, now_ns);
+            *did_real_work |= local_real_work;
             return did_work;
         }
         binding.timers.empty_rx_polls = 0;
@@ -418,7 +426,9 @@ pub(super) fn poll_binding(
             );
         }
         if available == 0 {
-            did_work |= binding.pending_pmech_reverse.len() < pending_pmech_before;
+            let pmech_drained = binding.pending_pmech_reverse.len() < pending_pmech_before;
+            did_work |= pmech_drained;
+            local_real_work |= pmech_drained;
         }
         let mut pending_forwards = core::mem::take(&mut binding.scratch.scratch_forwards);
         drain_rst_teardowns(
@@ -499,10 +509,10 @@ pub(super) fn poll_binding(
         // enqueueing forwards so they can be recycled to fill ring within
         // the same poll cycle. Without this, completions wait until next
         // poll entry, starving the fill ring during sustained forwarding.
-        reap_tx_completions(binding, shared_recycles);
+        let mut reaped = reap_tx_completions(binding, shared_recycles) > 0;
         // Also reap completions on the egress bindings that just transmitted.
         for other in left.iter_mut().chain(right.iter_mut()) {
-            reap_tx_completions(other, shared_recycles);
+            reaped |= reap_tx_completions(other, shared_recycles) > 0;
         }
         apply_shared_recycles(
             left,
@@ -518,15 +528,17 @@ pub(super) fn poll_binding(
                 .pending_fill_frames
                 .extend(binding.scratch.scratch_recycle.drain(..));
         }
-        let _ = drain_pending_fill(binding, now_ns);
+        let post_fill = drain_pending_fill(binding, now_ns);
         rx_budget.record_pass(held_pass);
         if !held_pass {
             counters.rx_batches += 1;
         }
-        did_work |= available > 0
+        let rx_real_work = available > 0
             || held_pass
             || had_injected_packet
             || binding.pending_pmech_reverse.len() < pending_pmech_before;
+        did_work |= rx_real_work;
+        local_real_work |= rx_real_work || reaped || post_fill;
         if !shape.loop_continues() {
             break;
         }
@@ -554,6 +566,7 @@ pub(super) fn poll_binding(
         .flush_drops_to(neighbor_resolver.map(Arc::as_ref));
     counters.flush(&binding.live);
     update_binding_debug_state(binding);
+    *did_real_work |= local_real_work;
     did_work
 }
 /// #16504: drain one batch's queued RST teardowns and return both

@@ -173,8 +173,9 @@ impl SharedCoSQueueLease {
             };
             let sticky = live.max(prior_demand);
             active_by_worker[id] = sticky > 0;
-            demanded_by_worker[id] = old_demand_flows > 0;
-            cpu_saturated_by_worker[id] = old_demand_tag == just_ended_tag
+            demanded_by_worker[id] = old_demand_tag == just_ended_tag && old_demand_flows > 0;
+            cpu_saturated_by_worker[id] = !clear_prior_sticky
+                && old_demand_tag == just_ended_tag
                 && (old_demand_raw & DEMAND_CPU_SATURATED_BIT) != 0;
             prior_demand_max_flows[id] = sticky;
             if sticky > 0 {

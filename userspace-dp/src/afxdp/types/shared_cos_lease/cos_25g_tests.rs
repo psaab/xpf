@@ -1221,15 +1221,13 @@ fn v8_cpu_saturated_empty_queue_peer_stays_bounded_q10_1_2_3_6() {
         let (g3, _, _, _) =
             lease.acquire_v8_with_room_epoch_flows_and_cpu_sat(3, now, 96_500, 6, true);
         assert_eq!(g3, 96_500);
+        // W2 takes its full 3/12 share so W3 is the sole under-utilized peer
+        // (making carry tightness directly test W3's stranded subtraction).
         let (g2, _, _, _) =
-            lease.acquire_v8_with_room_epoch_flows_and_cpu_sat(2, now, 96_500, 3, true);
-        assert_eq!(g2, 96_500);
+            lease.acquire_v8_with_room_epoch_flows_and_cpu_sat(2, now, 150_000, 3, false);
         if ep == 0 {
-            // Both CPU-saturated workers drain their CoS queues empty every tick
-            // because core_ceiling (3.86G) << share (6G / 12G).
-            v8.worker_active_flow_buckets[2]
-                .0
-                .store(0, Ordering::Relaxed);
+            // CPU-saturated W3 drains its CoS queue empty every tick because
+            // core_ceiling (3.86G) << share (12G).
             v8.worker_active_flow_buckets[3]
                 .0
                 .store(0, Ordering::Relaxed);
@@ -1267,12 +1265,12 @@ fn v8_cpu_saturated_empty_queue_peer_stays_bounded_q10_1_2_3_6() {
             );
             let cap = v8.epoch.epoch_total_grant_cap.load(Ordering::Relaxed);
             assert!(
-                cap <= base_cap + base_cap / 10,
-                "epoch {ep}: CPU-saturated stranded bytes must not inflate cap past 1.10x (cap={cap})"
+                cap <= base_cap + 20_000,
+                "epoch {ep}: subtracting W3 stranded_peer_bytes must keep cap near nominal (cap={cap}, base={base_cap})"
             );
             let carry = super::tests::published_carry(&lease);
             assert!(
-                carry < 120_000,
+                carry < 20_000,
                 "epoch {ep}: stranded_peer_bytes (~203.5 KB/epoch) must NOT double-bank into carry (carry={carry})"
             );
         }
@@ -1512,6 +1510,41 @@ fn v8_demand_cpu_saturated_bit_sticky_and_isolated_from_equal_flow_samples() {
         "bit 31 must remain sticky within the epoch after cpu_saturated=true"
     );
 
+    // Reverse CAS order: (6, false) followed by (4, true) must preserve flows == 6
+    // AND OR in bit 31.
+    slot.0
+        .store(PackedEpochGrant::pack(9, 0), Ordering::Release);
+    slot.record_demand_sample(9, 6, false);
+    slot.record_demand_sample(9, 4, true);
+    let (tag, val) = PackedEpochGrant::unpack(slot.0.load(Ordering::Acquire));
+    assert_eq!(tag, 9);
+    assert_eq!(
+        val & DEMAND_FLOW_MASK,
+        6,
+        "reverse CAS order must preserve higher sticky-max flow count 6"
+    );
+    assert_ne!(
+        val & DEMAND_CPU_SATURATED_BIT,
+        0,
+        "reverse CAS order must OR in bit 31 when cpu_saturated=true arrives later"
+    );
+
+    // Zero-flow guard and stale-tag rejection: neither may mutate the slot.
+    slot.0
+        .store(PackedEpochGrant::pack(10, 0), Ordering::Release);
+    slot.record_demand_sample(10, 0, true);
+    assert_eq!(
+        PackedEpochGrant::unpack(slot.0.load(Ordering::Acquire)),
+        (10, 0),
+        "active_flows == 0 must not write bit 31"
+    );
+    slot.record_demand_sample(9, 5, true);
+    assert_eq!(
+        PackedEpochGrant::unpack(slot.0.load(Ordering::Acquire)),
+        (10, 0),
+        "stale epoch tag must be rejected without mutating slot"
+    );
+
     // EqualFlowSuppress isolation: bit 31 MUST NOT leak into
     // `worker_equal_flow_active_samples`.
     let lease = SharedCoSQueueLease::new_v8_with_rate_mode(
@@ -1539,10 +1572,17 @@ fn v8_demand_cpu_saturated_bit_sticky_and_isolated_from_equal_flow_samples() {
         "worker_equal_flow_active_samples must NEVER receive DEMAND_CPU_SATURATED_BIT"
     );
 
-    // Worker TLS default & round-trip check.
-    assert!(!crate::afxdp::cos::token_bucket::is_worker_cpu_saturated());
-    crate::afxdp::cos::token_bucket::set_worker_cpu_saturated(true);
-    assert!(crate::afxdp::cos::token_bucket::is_worker_cpu_saturated());
-    crate::afxdp::cos::token_bucket::set_worker_cpu_saturated(false);
-    assert!(!crate::afxdp::cos::token_bucket::is_worker_cpu_saturated());
+    // Worker per-queue TLS mask default & RAII-guarded round-trip check.
+    struct TlsMaskResetGuard;
+    impl Drop for TlsMaskResetGuard {
+        fn drop(&mut self) {
+            crate::afxdp::cos::token_bucket::set_worker_saturated_queue_mask(0);
+        }
+    }
+    let _tls_guard = TlsMaskResetGuard;
+    assert!(!crate::afxdp::cos::token_bucket::is_worker_queue_cpu_saturated(10));
+    crate::afxdp::cos::token_bucket::set_worker_saturated_queue_mask(1u16 << 10);
+    assert!(crate::afxdp::cos::token_bucket::is_worker_queue_cpu_saturated(10));
+    assert!(!crate::afxdp::cos::token_bucket::is_worker_queue_cpu_saturated(2));
+    assert!(!crate::afxdp::cos::token_bucket::is_worker_queue_cpu_saturated(16));
 }
