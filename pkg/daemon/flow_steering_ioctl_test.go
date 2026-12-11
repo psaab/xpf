@@ -24,10 +24,11 @@ type fakeEthtoolKernel struct {
 	sfeatRet     uintptr
 	sfeatKeepOff bool
 
-	specialLoc    bool
-	nextKernelLoc uint32
-	tableSize     uint64
-	rules         map[uint32][]byte // location -> 192-byte SRXCLSRLINS copy
+	specialLoc      bool
+	strictMlx5Count bool
+	nextKernelLoc   uint32
+	tableSize       uint64
+	rules           map[uint32][]byte // location -> 192-byte SRXCLSRLINS copy
 
 	cmds      []uint32
 	failNext  map[uint32][]error // cmd -> queued errors consumed FIFO
@@ -42,14 +43,15 @@ func newMlx5FakeKernel(ntupleActive bool) *fakeEthtoolKernel {
 	names[0] = "rx-checksum"
 	names[38] = ntupleFeatureName
 	return &fakeEthtoolKernel{
-		featureNames:  names,
-		avail:         map[uint32]bool{38: true},
-		active:        map[uint32]bool{38: ntupleActive},
-		neverChanged:  map[uint32]bool{},
-		tableSize:     1024,
-		nextKernelLoc: 42,
-		rules:         make(map[uint32][]byte),
-		failNext:      make(map[uint32][]error),
+		featureNames:    names,
+		avail:           map[uint32]bool{38: true},
+		active:          map[uint32]bool{38: ntupleActive},
+		neverChanged:    map[uint32]bool{},
+		strictMlx5Count: true,
+		tableSize:       1024,
+		nextKernelLoc:   42,
+		rules:           make(map[uint32][]byte),
+		failNext:        make(map[uint32][]error),
 	}
 }
 
@@ -163,6 +165,12 @@ func (k *fakeEthtoolKernel) handle(iface string, payload []byte) (uintptr, error
 
 	case ethtoolGRxClsRlAll:
 		capSlots := binary.NativeEndian.Uint32(payload[ethtoolRxNFCRuleCntOff : ethtoolRxNFCRuleCntOff+4])
+		// Mirror real ConnectX-6 mlx5_core: mlx5e_ethtool_get_all_flows scans
+		// past MAX_NUM_OF_ETHTOOL_RULES and returns -EINVAL whenever the caller
+		// requests more slots than currently installed rules.
+		if k.strictMlx5Count && capSlots > uint32(len(k.rules)) {
+			return 0, unix.EINVAL
+		}
 		locs := make([]uint32, 0, len(k.rules))
 		for loc := range k.rules {
 			locs = append(locs, loc)
@@ -721,10 +729,63 @@ func TestIoctlFlowSteer_AddRuleEdgeCasesAndDeleteENOENT(t *testing.T) {
 		}
 	})
 
+	t.Run("mlx5_exact_rule_cnt_zero_rules_and_concurrent_shrink_einval_retry", func(t *testing.T) {
+		// FAIL-ON-REVERT (live ConnectX-6 mlx5_core): passing rule_cnt > installed
+		// rules (e.g. padding capSlots to 16 when 0 rules exist) returns -EINVAL
+		// on mlx5_core. Verify probe + addRule pass exact rule_cnt=0 when empty,
+		// and verify concurrent delete shrink (-EINVAL) retries with fresh count.
+		k := newMlx5FakeKernel(false)
+		var seenRuleCnts []uint32
+		k.onIoctl = func(cmd uint32, _ string, payload []byte) error {
+			if cmd == ethtoolGRxClsRlAll {
+				seenRuleCnts = append(seenRuleCnts, binary.NativeEndian.Uint32(payload[ethtoolRxNFCRuleCntOff:ethtoolRxNFCRuleCntOff+4]))
+			}
+			return nil
+		}
+		nic := &ioctlFlowSteerNIC{ioctlFn: k.handle}
+
+		status, err := nic.probeAndEnableNtuple(context.Background(), "ge-0-0-1", nil)
+		if err != nil || status != flowSteerProbeSupported {
+			t.Fatalf("empty-table mlx5 probe got (%v, %v), want (Supported, nil)", status, err)
+		}
+		loc, err := nic.addRule(context.Background(), "ge-0-0-1", tup, 3)
+		if err != nil || loc != 1023 {
+			t.Fatalf("empty-table mlx5 addRule got (%d, %v), want (1023, nil)", loc, err)
+		}
+		if !slices.Equal(seenRuleCnts, []uint32{0, 0}) {
+			t.Fatalf("GRXCLSRLALL rule_cnts on empty mlx5 table = %v, want [0 0]", seenRuleCnts)
+		}
+
+		// Simulate concurrent delete shrinking installed rules from 3 -> 2
+		// between GRXCLSRLCNT and GRXCLSRLALL: mlx5_core returns EINVAL on
+		// rule_cnt=3, and getRxRuleAll must re-query count=2 and succeed.
+		k2 := newMlx5FakeKernel(true)
+		k2.rules[1023] = make([]byte, ethtoolRxNFCHdrSize)
+		k2.rules[1022] = make([]byte, ethtoolRxNFCHdrSize)
+		nic2 := &ioctlFlowSteerNIC{ioctlFn: k2.handle}
+		tableSize, locs, err := nic2.getRxRuleAll(context.Background(), "ge-0-0-1", 3)
+		if err != nil {
+			t.Fatalf("concurrent shrink EINVAL retry failed: %v", err)
+		}
+		if tableSize != 1024 || !slices.Equal(locs, []uint32{1022, 1023}) {
+			t.Fatalf("concurrent shrink got (tableSize=%d, locs=%v), want (1024, [1022 1023])", tableSize, locs)
+		}
+
+		// Genuine EINVAL when count did NOT change must return EINVAL without
+		// falsely masking the error.
+		k3 := newMlx5FakeKernel(true)
+		k3.rules[1023] = make([]byte, ethtoolRxNFCHdrSize)
+		k3.failNext[ethtoolGRxClsRlAll] = []error{unix.EINVAL}
+		nic3 := &ioctlFlowSteerNIC{ioctlFn: k3.handle}
+		if _, _, err := nic3.getRxRuleAll(context.Background(), "ge-0-0-1", 1); !errors.Is(err, unix.EINVAL) {
+			t.Fatalf("unchanged-count EINVAL err = %v, want EINVAL", err)
+		}
+	})
+
 	t.Run("grxclsrlall_grows_buffer_when_outcnt_exceeds_cap", func(t *testing.T) {
 		k := newMlx5FakeKernel(true)
 		k.tableSize = 64
-		// Populate 20 rules at slots 44..63 so initial cap=16 (if hintCnt==0) is too small!
+		// Populate 20 rules at slots 44..63 so hintCnt==0 is smaller than outCnt.
 		for i := uint32(44); i < 64; i++ {
 			k.rules[i] = make([]byte, ethtoolRxNFCHdrSize)
 		}

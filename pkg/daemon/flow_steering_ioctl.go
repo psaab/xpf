@@ -530,29 +530,34 @@ func (n *ioctlFlowSteerNIC) getRxRuleAll(
 	iface string,
 	hintCnt uint32,
 ) (uint64, []uint32, error) {
-	capSlots := uint64(hintCnt) + 16
-	if capSlots < 16 {
-		capSlots = 16
-	}
+	capSlots := uint64(hintCnt)
 	if capSlots > ethtoolMaxRuleCap {
-		capSlots = ethtoolMaxRuleCap
+		return 0, nil, unix.EMSGSIZE
 	}
 
-	for attempt := 0; attempt < 2; attempt++ {
+	const maxAttempts = 2
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		// Pass the exact rule_cnt from ETHTOOL_GRXCLSRLCNT (matching upstream
+		// ethtool): ConnectX-6 mlx5_core returns -EINVAL when rule_cnt exceeds
+		// the currently installed rule count (e.g. rule_cnt=16 with 0 rules).
 		buf := make([]byte, ethtoolRxNFCHdrSize+int(capSlots)*4)
 		binary.NativeEndian.PutUint32(buf[0:4], ethtoolGRxClsRlAll)
 		binary.NativeEndian.PutUint32(buf[ethtoolRxNFCRuleCntOff:ethtoolRxNFCRuleCntOff+4], uint32(capSlots))
 		_, err := n.doIoctl(ctx, iface, buf)
 		if err != nil {
-			if errors.Is(err, unix.EMSGSIZE) && attempt == 0 && capSlots < ethtoolMaxRuleCap {
-				nextCap := capSlots * 2
-				if _, freshCnt, cntErr := n.getRxRuleCount(ctx, iface); cntErr == nil && uint64(freshCnt)+16 > nextCap {
-					nextCap = uint64(freshCnt) + 16
+			if attempt+1 < maxAttempts && (errors.Is(err, unix.EMSGSIZE) || (errors.Is(err, unix.EINVAL) && capSlots > 0)) {
+				_, freshCnt, cntErr := n.getRxRuleCount(ctx, iface)
+				if cntErr != nil {
+					return 0, nil, cntErr
 				}
-				if nextCap > ethtoolMaxRuleCap {
-					nextCap = ethtoolMaxRuleCap
+				if uint64(freshCnt) > ethtoolMaxRuleCap {
+					return 0, nil, unix.EMSGSIZE
 				}
-				capSlots = nextCap
+				if errors.Is(err, unix.EINVAL) && uint64(freshCnt) == capSlots {
+					// Rule count did not change; EINVAL is a genuine driver error.
+					return 0, nil, err
+				}
+				capSlots = uint64(freshCnt)
 				continue
 			}
 			return 0, nil, err
@@ -566,12 +571,8 @@ func (n *ioctlFlowSteerNIC) getRxRuleAll(
 			return 0, nil, unix.EMSGSIZE
 		}
 		if outCnt > capSlots {
-			if attempt == 0 && capSlots < ethtoolMaxRuleCap {
-				nextCap := outCnt + 16
-				if nextCap > ethtoolMaxRuleCap {
-					nextCap = ethtoolMaxRuleCap
-				}
-				capSlots = nextCap
+			if attempt+1 < maxAttempts {
+				capSlots = outCnt
 				continue
 			}
 			// Fail closed after retry exhaustion.
