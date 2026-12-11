@@ -204,6 +204,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	defer d.stopIPsecRebindLoop()
 	defer d.stopIPsecPeerFailoverLoop() // #19368
 	defer d.stopFlowExportRetryLoop()   // #9166
+	defer d.stopFlowSteering()
 	defer d.stopAggregator()
 	defer d.clearClusterNull0Verifier19081() // #19081
 	d.startPolicySchedulerLoopLocked()

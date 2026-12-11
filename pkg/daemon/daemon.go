@@ -225,6 +225,12 @@ type Daemon struct {
 	// rssKeyReapplier() so zero-value Daemon structs in unit tests work safely.
 	rssKeyReapplierOnce sync.Once
 	rssKeyReapplierInst *dataplane.RSSKeyReapplier
+	// flowSteering owns the hardware ethtool -N / ntuple elephant-flow RX-ring
+	// balancer for multi-worker userspace-dp interfaces. Lazily initialized on
+	// first reconcileFlowSteering and torn down on daemon shutdown.
+	flowSteeringMu      sync.Mutex
+	flowSteering        *flowSteeringBalancer
+	flowSteeringStopped bool
 	// ipsecTopologyLinkSubscribe is the IPsec topology owner's seam;
 	// nil uses defaultIpsecTopologyLinkSubscribe (#17064).
 	ipsecTopologyLinkSubscribe func(ch chan<- netlink.LinkUpdate, done <-chan struct{}, onErr func(error)) error

@@ -592,6 +592,7 @@ func (d *Daemon) applyTailReconcilesWithContext(ctx context.Context, cfg *config
 			coalesceTX = cfg.System.UserspaceDataplane.CoalescenceTXUsecs
 		}
 		reapplyRSSIndirection(rssEnabled, workers, rssAllowed)
+		d.reconcileFlowSteering(rssEnabled && userspaceDP, workers, rssAllowed)
 		// #801 B1 + B2: opt-in gate + restore-on-disable.
 		d.applyStep0Tunables(userspaceDP, claimHostTunables, governor, netdevBudget,
 			coalesceExplicit, coalesceEnable, coalesceRX, coalesceTX, rssAllowed)

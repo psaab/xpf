@@ -108,19 +108,20 @@ const (
 
 	// Tier 3: Best-effort background worker joins, telemetry exporters,
 	// host-tunable / RSS restore, and final syslog drain.
-	shutdownFlowRetryStopCap   = 400 * time.Millisecond
-	shutdownAggregatorStopCap  = 400 * time.Millisecond
-	shutdownIPsecRebindStopCap = 400 * time.Millisecond
-	shutdownSNMPStopCap        = 400 * time.Millisecond
-	shutdownFlowExportStopCap  = 500 * time.Millisecond
-	shutdownIPFIXExportStopCap = 500 * time.Millisecond
-	shutdownFeedsStopCap       = 300 * time.Millisecond
-	shutdownRPMStopCap         = 300 * time.Millisecond
-	shutdownArchiveStopCap     = 200 * time.Millisecond
-	shutdownEventEngineStopCap = 400 * time.Millisecond
-	shutdownAlarmStopCap       = 200 * time.Millisecond
-	shutdownLLDPStopCap        = 300 * time.Millisecond
-	shutdownTunablesRestoreCap = 1200 * time.Millisecond
+	shutdownFlowRetryStopCap    = 400 * time.Millisecond
+	shutdownAggregatorStopCap   = 400 * time.Millisecond
+	shutdownIPsecRebindStopCap  = 400 * time.Millisecond
+	shutdownSNMPStopCap         = 400 * time.Millisecond
+	shutdownFlowExportStopCap   = 500 * time.Millisecond
+	shutdownIPFIXExportStopCap  = 500 * time.Millisecond
+	shutdownFeedsStopCap        = 300 * time.Millisecond
+	shutdownRPMStopCap          = 300 * time.Millisecond
+	shutdownArchiveStopCap      = 200 * time.Millisecond
+	shutdownEventEngineStopCap  = 400 * time.Millisecond
+	shutdownAlarmStopCap        = 200 * time.Millisecond
+	shutdownLLDPStopCap         = 300 * time.Millisecond
+	shutdownFlowSteeringStopCap = 800 * time.Millisecond
+	shutdownTunablesRestoreCap  = 1200 * time.Millisecond
 )
 
 // clampBudget returns the duration a shutdown step may spend: at most stepCap
@@ -403,6 +404,7 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	d.cancelIPsecPeerFailoverLoop()
 	d.cancelNATPoolAlarm()
 	d.cancelInFlightArchives()
+	d.cancelFlowSteering()
 
 	if d.applyCancel != nil {
 		d.applyCancel()
@@ -776,6 +778,11 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 			d.lldpMgr.Stop()
 		})
 	}
+
+	// Stop hardware flow-steering balancer and remove daemon-managed ntuple rules.
+	budget.runStep("flow-steering-stop", shutdownFlowSteeringStopCap, 0, func() {
+		d.stopFlowSteering()
+	})
 
 	// #801 B2 / #7619 / #17014: restore host-scope tunables and RSS tables
 	// within the remaining budget so a hung ethtool cannot trigger SIGKILL.
