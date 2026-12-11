@@ -483,3 +483,26 @@
   - Slice 3 VM Go `-race` tests: 19/19 `TestFlowSteering*` / `TestDaemonFlowSteering*` + `TestRunShutdownSequenceDeferredLoopStopsDoNotReWaitAfterTimeout19108` + `Shutdown|ApplyTail|RSSIndirection|BootstrapExit` passed, 0 failed.
 - **Risk:**
   - Low. All 3 slices have zero fast-path locks/allocations, clean modularity headroom (`< 2000` LOC on all audited files), and strict fail-closed teardown/kill-switch behavior.
+
+## Phase 6 Follow-up — Native Linux `SIOCETHTOOL` Hardware Flow-Steering Refactor
+
+- **Timestamp:** 2026-12-11T17:01:30Z
+- **Action:**
+  - Replaced `pkg/daemon/flow_steering_ethtool.go` (`os/exec` `ethtool` subprocess forks + stdout/stderr text parsing) with native Linux `SIOCETHTOOL` ioctl transport in `pkg/daemon/flow_steering_ioctl.go` via `golang.org/x/sys/unix` (`SOCK_DGRAM|SOCK_CLOEXEC` sockets, `EINTR` retry with `ctx.Err()` checks, `runtime.KeepAlive` around `ifreqEthtool`, explicit `encoding/binary` byte-buffer UAPI layouts).
+  - Implemented capability probe & enable (`ETHTOOL_GSSET_INFO` -> `ETHTOOL_GSTRINGS` `"rx-ntuple-filter"` -> `ETHTOOL_GFEATURES` -> Seat 1 TOCTOU `preEnableCheck()` -> `ETHTOOL_SFEATURES` + `ETHTOOL_GFEATURES` active confirmation -> `ETHTOOL_GRXCLSRLCNT` + `ETHTOOL_GRXCLSRLALL` table-size check), `rmgr`-compatible rule allocation (`RX_CLS_LOC_ANY` for `RX_CLS_LOC_SPECIAL` drivers; top-down scan from `min(tableSize, MaxUint32)-1` down to `0` with `EEXIST`/`EBUSY` 3x slot-race retry and `EMSGSIZE`/oversize buffer growth for fixed-table drivers such as `mlx5_core` `table_size=1024`), exact 5-tuple binary encoding (`TCP_V4_FLOW`/`UDP_V4_FLOW`/`TCP_V6_FLOW`/`UDP_V6_FLOW`, big-endian IPs/ports, kernel `1=match` UAPI masks, `tos`/`tclass` wildcarded, zero `FLOW_EXT`/`vlan_tci`), and `ETHTOOL_SRXCLSRLDEL` deletion with direct kernel errno classification (`EOPNOTSUPP`/`ENOTSUP`/`ENOSYS`, `ENOENT`/`ENODEV`, `ENOSPC`).
+  - Migrated `pkg/daemon/flow_steering.go` from `flowSteerExecutor` to typed `flowSteerNIC` while preserving all concurrency, `#19108` bounded shutdown, 1 Hz snapshot dedup, grace pinning, `cpuSkew`, shrink/unbind purge, backoff/retry-debt, and lifecycle invariants.
+  - Applied Seat 1/3 review polish: matched `"RETH MAC link cycle in flight"` (`strings.Contains(strings.ToLower(reason), "link cycle")`) alongside `"link_cycle"` in `statusControlReady`, and routed `!committed` rollback deletes through `executeDeletesOffLock` so transient rollback errors keep retry debt.
+  - Added `pkg/daemon/flow_steering_ioctl_test.go` (6 top-level tests / 22 subtests pinning ABI sizes/offsets, wire encodings for all 4 flow types, `mlx5_core` probe/enable/top-down slot sequence, `RX_CLS_LOC_SPECIAL`, failure/TOCTOU modes, `ENOSPC`/`EEXIST`/`EMSGSIZE`/`ENOENT` edge cases) and updated `pkg/daemon/flow_steering_test.go` to `fakeFlowSteerNIC` (preserving all 19 balancer/lifecycle tests + adding `EOPNOTSUPP`, `"RETH MAC link cycle in flight"`, and rollback retry-debt assertions).
+- **File(s):**
+  - `pkg/daemon/flow_steering_ioctl.go` (added; replaced `pkg/daemon/flow_steering_ethtool.go` deleted)
+  - `pkg/daemon/flow_steering_ioctl_test.go` (added)
+  - `pkg/daemon/flow_steering.go`
+  - `pkg/daemon/flow_steering_test.go`
+  - `docs/log/cos-25g-fairness.md`
+- **Validation:**
+  - `./scripts/vm-test-run.sh --name hw-flow-steering -- ./scripts/testguard-run.sh go test -v -race -count=1 -run '^(TestFlowSteering|TestDaemonFlowSteering|TestIoctlFlowSteer)' ./pkg/daemon` -> **25 passed, 0 failed** (`1.117s`).
+  - `./scripts/vm-test-run.sh --name hw-flow-steering -- ./scripts/testguard-run.sh go test -race -count=1 -run 'TestRunShutdownSequenceDeferredLoopStopsDoNotReWaitAfterTimeout19108|Shutdown|ApplyTail|RSSIndirection|BootstrapExit|LegacyDataPlane' ./pkg/daemon` -> **PASS** (`11.544s`).
+  - `go vet ./pkg/daemon/... ./cmd/xpfd/...` and `go build -o /dev/null ./cmd/xpfd` -> pass.
+  - `gofmt -l pkg/daemon/flow_steering*.go`, `git diff --check`, and `git grep -n 'os/exec\|runCommandTimeout\|"ethtool"' pkg/daemon/flow_steering*` -> clean (0 matches).
+- **Risk:**
+  - Low. Zero subprocess forks or text parsing remain in `flow_steering*.go`; all UAPI byte offsets were verified via `gcc` against `<linux/ethtool.h>` and live `mlx5_core`, and pinned by `TestIoctlFlowSteer_ABILayoutPins`.

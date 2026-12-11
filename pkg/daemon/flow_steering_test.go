@@ -2,146 +2,185 @@ package daemon
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
-	"fmt"
-	"os/exec"
 	"reflect"
 	"slices"
-	"strconv"
-	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/psaab/xpf/pkg/dataplane"
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
+	"golang.org/x/sys/unix"
 )
 
-// fakeFlowSteerExecutor deterministically emulates ethtool -k/-K/-n/-N and
-// sysfs queue counts for unit testing without invoking the real binary.
-type fakeFlowSteerExecutor struct {
-	mu          sync.Mutex
-	queues      map[string]int
-	queueErrs   map[string]error
-	ethtoolK    map[string][]byte
-	ethtoolKErr map[string]error
-	setNtuple   map[string]error
-	ethtoolN    map[string][]byte
-	ethtoolNErr map[string]error
-	addOut      []byte // optional override for -N add stdout
-	addErr      error
-	delOut      []byte // optional override for -N delete stdout
-	delErr      error
-	onRun       func(ctx context.Context, args []string) // optional hook (called unlocked)
-	nextRuleID  uint32
-	calls       [][]string
-	activeRules map[string]map[uint32][]string // iface -> ruleID -> args
+type fakeSteerRule struct {
+	iface string
+	tuple flowSteerTuple
+	queue uint32
 }
 
-func newFakeFlowSteerExecutor() *fakeFlowSteerExecutor {
-	return &fakeFlowSteerExecutor{
-		queues:      make(map[string]int),
-		queueErrs:   make(map[string]error),
-		ethtoolK:    make(map[string][]byte),
-		ethtoolKErr: make(map[string]error),
-		setNtuple:   make(map[string]error),
-		ethtoolN:    make(map[string][]byte),
-		ethtoolNErr: make(map[string]error),
-		nextRuleID:  100,
-		activeRules: make(map[string]map[uint32][]string),
+type fakeNICCall struct {
+	op     string // "probe", "enable", "add", "delete"
+	iface  string
+	ruleID uint32
+	tuple  flowSteerTuple
+	queue  uint32
+}
+
+// fakeFlowSteerNIC deterministically emulates native SIOCETHTOOL hardware
+// ntuple operations and sysfs queue counts for balancer unit testing without
+// root privileges or real NICs.
+type fakeFlowSteerNIC struct {
+	mu               sync.Mutex
+	queues           map[string]int
+	queueErrs        map[string]error
+	probeStatus      map[string]flowSteerProbeStatus
+	probeErr         map[string]error
+	probeNeedsEnable map[string]bool
+	addErr           error
+	delErr           error
+	onCall           func(ctx context.Context, call fakeNICCall) // optional hook (called unlocked)
+	nextRuleID       uint32
+	calls            []fakeNICCall
+	activeRules      map[string]map[uint32]fakeSteerRule // iface -> ruleID -> rule
+}
+
+func newFakeFlowSteerNIC() *fakeFlowSteerNIC {
+	return &fakeFlowSteerNIC{
+		queues:           make(map[string]int),
+		queueErrs:        make(map[string]error),
+		probeStatus:      make(map[string]flowSteerProbeStatus),
+		probeErr:         make(map[string]error),
+		probeNeedsEnable: make(map[string]bool),
+		nextRuleID:       100,
+		activeRules:      make(map[string]map[uint32]fakeSteerRule),
 	}
 }
 
-func (f *fakeFlowSteerExecutor) runEthtool(ctx context.Context, args ...string) ([]byte, error) {
+func (f *fakeFlowSteerNIC) setSupported(iface string, queues int, needsEnable bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.queues[iface] = queues
+	f.probeStatus[iface] = flowSteerProbeSupported
+	f.probeNeedsEnable[iface] = needsEnable
+}
+
+func (f *fakeFlowSteerNIC) probeAndEnableNtuple(
+	ctx context.Context,
+	iface string,
+	preEnableCheck func() bool,
+) (flowSteerProbeStatus, error) {
 	if ctx != nil && ctx.Err() != nil {
-		return nil, ctx.Err()
+		return flowSteerProbeTransientFail, ctx.Err()
+	}
+
+	call := fakeNICCall{op: "probe", iface: iface}
+	f.mu.Lock()
+	hook := f.onCall
+	f.mu.Unlock()
+	if hook != nil {
+		hook(ctx, call)
+		if ctx != nil && ctx.Err() != nil {
+			return flowSteerProbeTransientFail, ctx.Err()
+		}
 	}
 
 	f.mu.Lock()
-	hook := f.onRun
+	f.calls = append(f.calls, call)
+	needsEnable := f.probeNeedsEnable[iface]
+	status, ok := f.probeStatus[iface]
+	err := f.probeErr[iface]
+	f.mu.Unlock()
+
+	if !ok {
+		if err != nil {
+			if isEthtoolPermanentUnsupportedErr(err) {
+				return flowSteerProbeUnsupportedPermanent, err
+			}
+			return flowSteerProbeTransientFail, err
+		}
+		return flowSteerProbeUnsupportedPermanent, unix.EOPNOTSUPP
+	}
+
+	if needsEnable {
+		if preEnableCheck != nil && !preEnableCheck() {
+			return flowSteerProbeTransientFail, context.Canceled
+		}
+		f.mu.Lock()
+		f.calls = append(f.calls, fakeNICCall{op: "enable", iface: iface})
+		f.probeNeedsEnable[iface] = false
+		f.mu.Unlock()
+	}
+	return status, err
+}
+
+func (f *fakeFlowSteerNIC) addRule(
+	ctx context.Context,
+	iface string,
+	tuple flowSteerTuple,
+	queue uint32,
+) (uint32, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+
+	call := fakeNICCall{op: "add", iface: iface, tuple: tuple, queue: queue}
+	f.mu.Lock()
+	hook := f.onCall
 	f.mu.Unlock()
 	if hook != nil {
-		hook(ctx, args)
+		hook(ctx, call)
 		if ctx != nil && ctx.Err() != nil {
-			return nil, ctx.Err()
+			return 0, ctx.Err()
 		}
 	}
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
-
-	cp := append([]string(nil), args...)
-	f.calls = append(f.calls, cp)
-
-	if len(args) < 2 {
-		return nil, fmt.Errorf("short ethtool argv: %v", args)
+	f.calls = append(f.calls, call)
+	if f.addErr != nil {
+		return 0, f.addErr
 	}
-	flag, iface := args[0], args[1]
-	switch flag {
-	case "-k":
-		if err := f.ethtoolKErr[iface]; err != nil {
-			return nil, err
-		}
-		if out, ok := f.ethtoolK[iface]; ok {
-			return out, nil
-		}
-		return nil, &exec.Error{Name: "ethtool", Err: exec.ErrNotFound}
-	case "-K":
-		if err := f.setNtuple[iface]; err != nil {
-			return []byte("Cannot change ntuple-filters"), err
-		}
-		f.ethtoolK[iface] = []byte("Features for " + iface + ":\nntuple-filters: on\n")
-		return nil, nil
-	case "-n":
-		if err := f.ethtoolNErr[iface]; err != nil {
-			return []byte("Cannot get RX classification rules: Operation not supported"), err
-		}
-		if out, ok := f.ethtoolN[iface]; ok {
-			return out, nil
-		}
-		return []byte("6 RX rings available\nTotal 0 rules\n"), nil
-	case "-N":
-		if len(args) >= 4 && args[2] == "delete" {
-			if f.delErr != nil {
-				out := f.delOut
-				if len(out) == 0 {
-					out = []byte("delete failed")
-				}
-				return out, f.delErr
-			}
-			id64, err := strconv.ParseUint(args[3], 10, 32)
-			if err != nil {
-				return nil, err
-			}
-			if m := f.activeRules[iface]; m != nil {
-				delete(m, uint32(id64))
-			}
-			return nil, nil
-		}
-		if f.addErr != nil {
-			out := f.addOut
-			if len(out) == 0 {
-				out = []byte("rmgr: Cannot insert RX class rule: Invalid argument")
-			}
-			return out, f.addErr
-		}
-		id := f.nextRuleID
-		f.nextRuleID++
-		if f.activeRules[iface] == nil {
-			f.activeRules[iface] = make(map[uint32][]string)
-		}
-		f.activeRules[iface][id] = cp
-		if f.addOut != nil {
-			return f.addOut, nil
-		}
-		return []byte(fmt.Sprintf("Added rule with ID %d\n", id)), nil
-	default:
-		return nil, fmt.Errorf("unexpected ethtool flag %q", flag)
+	id := f.nextRuleID
+	f.nextRuleID++
+	if f.activeRules[iface] == nil {
+		f.activeRules[iface] = make(map[uint32]fakeSteerRule)
 	}
+	f.activeRules[iface][id] = fakeSteerRule{iface: iface, tuple: tuple, queue: queue}
+	return id, nil
 }
 
-func (f *fakeFlowSteerExecutor) readQueueCount(iface string) (int, error) {
+func (f *fakeFlowSteerNIC) deleteRule(ctx context.Context, iface string, ruleID uint32) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	call := fakeNICCall{op: "delete", iface: iface, ruleID: ruleID}
+	f.mu.Lock()
+	hook := f.onCall
+	f.mu.Unlock()
+	if hook != nil {
+		hook(ctx, call)
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, call)
+	if f.delErr != nil {
+		return f.delErr
+	}
+	if m := f.activeRules[iface]; m != nil {
+		delete(m, ruleID)
+	}
+	return nil
+}
+
+func (f *fakeFlowSteerNIC) readQueueCount(iface string) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.queueErrs[iface]; err != nil {
@@ -150,17 +189,13 @@ func (f *fakeFlowSteerExecutor) readQueueCount(iface string) (int, error) {
 	return f.queues[iface], nil
 }
 
-func (f *fakeFlowSteerExecutor) snapshotCalls() [][]string {
+func (f *fakeFlowSteerNIC) snapshotCalls() []fakeNICCall {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	out := make([][]string, len(f.calls))
-	for i, c := range f.calls {
-		out[i] = append([]string(nil), c...)
-	}
-	return out
+	return append([]fakeNICCall(nil), f.calls...)
 }
 
-func (f *fakeFlowSteerExecutor) activeRuleIDs(iface string) []uint32 {
+func (f *fakeFlowSteerNIC) activeRuleIDs(iface string) []uint32 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var ids []uint32
@@ -195,8 +230,8 @@ func makeTCP4Row(iface string, queueID uint32, srcPort, dstPort uint16, bytes ui
 		EgressIfindex: 5,
 		TxIfindex:     5,
 		SessionKey: dpuserspace.FlowTupleStatus{
-			AddrFamily: syscall.AF_INET,
-			Protocol:   syscall.IPPROTO_TCP,
+			AddrFamily: unix.AF_INET,
+			Protocol:   unix.IPPROTO_TCP,
 			SrcIP:      "10.0.1.10",
 			DstIP:      "10.0.2.20",
 			SrcPort:    srcPort,
@@ -222,26 +257,24 @@ func uint64Ptr(v uint64) *uint64 { return &v }
 var _ userspaceStatusProvider = (*dpuserspace.LegacyDataPlaneAdapter)(nil)
 
 func TestFlowSteering_CapabilityProbe_OffEnablesAndCaches(t *testing.T) {
-	execer := newFakeFlowSteerExecutor()
-	execer.queues["ge-0-0-1"] = 6
-	execer.ethtoolK["ge-0-0-1"] = []byte("Features for ge-0-0-1:\nrx-checksumming: on\nntuple-filters: off\nreceive-hashing: on\n")
+	nic := newFakeFlowSteerNIC()
+	nic.setSupported("ge-0-0-1", 6, true)
 
 	statusPolls := 0
-	b := newFlowSteeringBalancer(execer, func() (dpuserspace.ProcessStatus, error) {
+	b := newFlowSteeringBalancer(nic, func() (dpuserspace.ProcessStatus, error) {
 		statusPolls++
 		return healthyStatus(makeBoundBindings("ge-0-0-1", 6), nil), nil
 	})
 	b.Reconcile(true, 6, []string{"ge-0-0-1"})
 
 	b.tick(context.Background())
-	calls := execer.snapshotCalls()
-	wantCalls := [][]string{
-		{"-k", "ge-0-0-1"},
-		{"-K", "ge-0-0-1", "ntuple", "on"},
-		{"-n", "ge-0-0-1"},
+	calls := nic.snapshotCalls()
+	wantCalls := []fakeNICCall{
+		{op: "probe", iface: "ge-0-0-1"},
+		{op: "enable", iface: "ge-0-0-1"},
 	}
 	if !reflect.DeepEqual(calls, wantCalls) {
-		t.Fatalf("probe calls = %v, want %v", calls, wantCalls)
+		t.Fatalf("probe calls = %+v, want %+v", calls, wantCalls)
 	}
 	if statusPolls != 1 {
 		t.Fatalf("statusPolls = %d, want 1", statusPolls)
@@ -249,8 +282,8 @@ func TestFlowSteering_CapabilityProbe_OffEnablesAndCaches(t *testing.T) {
 
 	// Second tick must reuse cached capability with zero additional probe calls.
 	b.tick(context.Background())
-	if got := len(execer.snapshotCalls()); got != len(wantCalls) {
-		t.Fatalf("second tick issued unexpected ethtool calls: %v", execer.snapshotCalls())
+	if got := len(nic.snapshotCalls()); got != len(wantCalls) {
+		t.Fatalf("second tick issued unexpected NIC calls: %+v", nic.snapshotCalls())
 	}
 	if statusPolls != 2 {
 		t.Fatalf("statusPolls = %d, want 2", statusPolls)
@@ -258,39 +291,35 @@ func TestFlowSteering_CapabilityProbe_OffEnablesAndCaches(t *testing.T) {
 }
 
 func TestFlowSteering_CapabilityProbe_AlreadyOnSkipsEnable(t *testing.T) {
-	execer := newFakeFlowSteerExecutor()
-	execer.queues["ge-0-0-1"] = 6
-	execer.ethtoolK["ge-0-0-1"] = []byte("Features for ge-0-0-1:\nntuple-filters: on\n")
+	nic := newFakeFlowSteerNIC()
+	nic.setSupported("ge-0-0-1", 6, false)
 
-	b := newFlowSteeringBalancer(execer, func() (dpuserspace.ProcessStatus, error) {
+	b := newFlowSteeringBalancer(nic, func() (dpuserspace.ProcessStatus, error) {
 		return healthyStatus(makeBoundBindings("ge-0-0-1", 6), nil), nil
 	})
 	b.Reconcile(true, 6, []string{"ge-0-0-1"})
 	b.tick(context.Background())
 
-	want := [][]string{
-		{"-k", "ge-0-0-1"},
-		{"-n", "ge-0-0-1"},
-	}
-	if got := execer.snapshotCalls(); !reflect.DeepEqual(got, want) {
-		t.Fatalf("calls = %v, want %v", got, want)
+	want := []fakeNICCall{{op: "probe", iface: "ge-0-0-1"}}
+	if got := nic.snapshotCalls(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("calls = %+v, want %+v", got, want)
 	}
 }
 
 func TestFlowSteering_CapabilityProbe_PermanentUnsupportedAndTransientRetryBackoff(t *testing.T) {
-	execer := newFakeFlowSteerExecutor()
-	execer.queues["virt0"] = 4
-	execer.queues["broken0"] = 4
-	execer.queues["missing0"] = 4
-	execer.queues["flaky0"] = 4
-	execer.ethtoolK["virt0"] = []byte("Features for virt0:\nntuple-filters: off [fixed]\n")
-	execer.ethtoolK["broken0"] = []byte("Features for broken0:\nntuple-filters: on\n")
-	execer.ethtoolNErr["broken0"] = syscall.EOPNOTSUPP
-	execer.ethtoolKErr["flaky0"] = syscall.EBUSY // transient!
+	nic := newFakeFlowSteerNIC()
+	nic.queues["virt0"] = 4
+	nic.queues["broken0"] = 4
+	nic.queues["missing0"] = 4
+	nic.queues["flaky0"] = 4
+	nic.probeStatus["virt0"] = flowSteerProbeUnsupportedPermanent
+	nic.probeStatus["broken0"] = flowSteerProbeUnsupportedPermanent
+	nic.probeErr["broken0"] = unix.EOPNOTSUPP
+	nic.probeErr["flaky0"] = unix.EBUSY // transient!
 
 	now := time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC)
 	statusPolls := 0
-	b := newFlowSteeringBalancer(execer, func() (dpuserspace.ProcessStatus, error) {
+	b := newFlowSteeringBalancer(nic, func() (dpuserspace.ProcessStatus, error) {
 		statusPolls++
 		return healthyStatus(makeBoundBindings("flaky0", 4), nil), nil
 	})
@@ -301,32 +330,32 @@ func TestFlowSteering_CapabilityProbe_PermanentUnsupportedAndTransientRetryBacko
 	if statusPolls != 0 {
 		t.Fatalf("expected 0 status polls before any interface is supported, got %d", statusPolls)
 	}
-	for _, c := range execer.snapshotCalls() {
-		if c[0] == "-K" || c[0] == "-N" {
-			t.Fatalf("failed/unsupported interfaces must never run -K or -N: %v", c)
+	for _, c := range nic.snapshotCalls() {
+		if c.op == "enable" || c.op == "add" {
+			t.Fatalf("failed/unsupported interfaces must never enable or add rules: %+v", c)
 		}
 	}
 
 	// Within 2s backoff, flaky0 must NOT retry and permanent-unsupported interfaces must NOT retry.
-	callsAfterFirst := len(execer.snapshotCalls())
+	callsAfterFirst := len(nic.snapshotCalls())
 	now = now.Add(1 * time.Second)
 	b.tick(context.Background())
-	if got := len(execer.snapshotCalls()); got != callsAfterFirst {
-		t.Fatalf("probe retried before backoff elapsed: %v", execer.snapshotCalls()[callsAfterFirst:])
+	if got := len(nic.snapshotCalls()); got != callsAfterFirst {
+		t.Fatalf("probe retried before backoff elapsed: %+v", nic.snapshotCalls()[callsAfterFirst:])
 	}
 
 	// After 2s backoff, flaky0 recovers and probes cleanly; virt0/broken0/missing0 stay permanently skipped.
-	execer.mu.Lock()
-	delete(execer.ethtoolKErr, "flaky0")
-	execer.ethtoolK["flaky0"] = []byte("Features for flaky0:\nntuple-filters: on\n")
-	execer.mu.Unlock()
+	nic.mu.Lock()
+	delete(nic.probeErr, "flaky0")
+	nic.probeStatus["flaky0"] = flowSteerProbeSupported
+	nic.mu.Unlock()
 
 	now = now.Add(2 * time.Second)
 	b.tick(context.Background())
-	newCalls := execer.snapshotCalls()[callsAfterFirst:]
-	wantRetry := [][]string{{"-k", "flaky0"}, {"-n", "flaky0"}}
+	newCalls := nic.snapshotCalls()[callsAfterFirst:]
+	wantRetry := []fakeNICCall{{op: "probe", iface: "flaky0"}}
 	if !reflect.DeepEqual(newCalls, wantRetry) {
-		t.Fatalf("post-backoff retry calls = %v, want %v", newCalls, wantRetry)
+		t.Fatalf("post-backoff retry calls = %+v, want %+v", newCalls, wantRetry)
 	}
 	if statusPolls != 1 {
 		t.Fatalf("statusPolls after flaky0 recovery = %d, want 1", statusPolls)
@@ -339,9 +368,8 @@ func TestFlowSteering_CapabilityProbe_PermanentUnsupportedAndTransientRetryBacko
 // with brand-new target-queue rows to prove migration grace pins the flow to
 // targetQueue with ZERO overshoot.
 func TestFlowSteering_Skew123600_ConvergesInOneTickWithOldQueueTailDeltaNoOvershoot(t *testing.T) {
-	execer := newFakeFlowSteerExecutor()
-	execer.queues["ge-0-0-1"] = 6
-	execer.ethtoolK["ge-0-0-1"] = []byte("Features for ge-0-0-1:\nntuple-filters: on\n")
+	nic := newFakeFlowSteerNIC()
+	nic.setSupported("ge-0-0-1", 6, false)
 
 	now := time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC)
 	initialQueue := []uint32{0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3, 3}
@@ -349,7 +377,7 @@ func TestFlowSteering_Skew123600_ConvergesInOneTickWithOldQueueTailDeltaNoOversh
 	const bytesPerTick = uint64(25_000_000) // 800 Mbps over 250ms
 
 	var currentStatus dpuserspace.ProcessStatus
-	b := newFlowSteeringBalancer(execer, func() (dpuserspace.ProcessStatus, error) {
+	b := newFlowSteeringBalancer(nic, func() (dpuserspace.ProcessStatus, error) {
 		return currentStatus, nil
 	})
 	b.nowFn = func() time.Time { return now }
@@ -367,7 +395,7 @@ func TestFlowSteering_Skew123600_ConvergesInOneTickWithOldQueueTailDeltaNoOversh
 	currentStatus = healthyStatus(makeBoundBindings("ge-0-0-1", 6), buildRows(initialQueue, 1))
 	currentStatus.HelperStatusObservationSequence = 1
 	b.tick(context.Background())
-	if ids := execer.activeRuleIDs("ge-0-0-1"); len(ids) != 0 {
+	if ids := nic.activeRuleIDs("ge-0-0-1"); len(ids) != 0 {
 		t.Fatalf("tick 1 (baseline) must install 0 rules, got %v", ids)
 	}
 
@@ -377,10 +405,10 @@ func TestFlowSteering_Skew123600_ConvergesInOneTickWithOldQueueTailDeltaNoOversh
 	currentStatus.HelperStatusObservationSequence = 2
 	b.tick(context.Background())
 
-	idsAfterTick2 := execer.activeRuleIDs("ge-0-0-1")
+	idsAfterTick2 := nic.activeRuleIDs("ge-0-0-1")
 	if len(idsAfterTick2) != 5 {
-		t.Fatalf("want exactly 5 rules in 1 tick for [1,2,3,6,0,0]->[2,2,2,2,2,2], got %d: %v",
-			len(idsAfterTick2), execer.snapshotCalls())
+		t.Fatalf("want exactly 5 rules in 1 tick for [1,2,3,6,0,0]->[2,2,2,2,2,2], got %d: %+v",
+			len(idsAfterTick2), nic.snapshotCalls())
 	}
 
 	postSteerQueue := append([]uint32(nil), initialQueue...)
@@ -399,18 +427,15 @@ func TestFlowSteering_Skew123600_ConvergesInOneTickWithOldQueueTailDeltaNoOversh
 	}
 
 	// Tick 3 (+250ms): steered flows STILL show a +5 MB tail delta (160 Mbps > 50 Mbps!)
-	// on their OLD queue (stale 65ms flow-cache publish + ethtool latency) alongside
-	// brand-new rows (first baseline) on their TARGET queues. Grace pinning must
-	// attribute them strictly to targetQueue -> ZERO overshoot!
+	// on their OLD queue alongside brand-new rows on their TARGET queues. Grace
+	// pinning must attribute them strictly to targetQueue -> ZERO overshoot!
 	now = now.Add(250 * time.Millisecond)
 	var tick3Rows []dpuserspace.FlowWorkerStatus
 	for i := range postSteerQueue {
 		if postSteerQueue[i] == initialQueue[i] {
 			tick3Rows = append(tick3Rows, makeTCP4Row("ge-0-0-1", postSteerQueue[i], basePort+uint16(i), 5201, bytesPerTick*3))
 		} else {
-			// +5 MB tail delta on old queue!
 			tick3Rows = append(tick3Rows, makeTCP4Row("ge-0-0-1", initialQueue[i], basePort+uint16(i), 5201, bytesPerTick*2+5_000_000))
-			// Brand-new row on steered target queue (no prior baseline yet).
 			tick3Rows = append(tick3Rows, makeTCP4Row("ge-0-0-1", postSteerQueue[i], basePort+uint16(i), 5201, bytesPerTick))
 		}
 	}
@@ -418,9 +443,9 @@ func TestFlowSteering_Skew123600_ConvergesInOneTickWithOldQueueTailDeltaNoOversh
 	currentStatus.HelperStatusObservationSequence = 3
 	b.tick(context.Background())
 
-	if ids := execer.activeRuleIDs("ge-0-0-1"); len(ids) != 5 {
-		t.Fatalf("tick 3 old-queue tail delta caused overshoot: got %d rules, want 5; calls=%v",
-			len(ids), execer.snapshotCalls())
+	if ids := nic.activeRuleIDs("ge-0-0-1"); len(ids) != 5 {
+		t.Fatalf("tick 3 old-queue tail delta caused overshoot: got %d rules, want 5; calls=%+v",
+			len(ids), nic.snapshotCalls())
 	}
 
 	// Tick 4 (+250ms): old rows aged out, all 12 flows growing on balanced queues.
@@ -437,7 +462,7 @@ func TestFlowSteering_Skew123600_ConvergesInOneTickWithOldQueueTailDeltaNoOversh
 	currentStatus.HelperStatusObservationSequence = 4
 	b.tick(context.Background())
 
-	if ids := execer.activeRuleIDs("ge-0-0-1"); len(ids) != 5 {
+	if ids := nic.activeRuleIDs("ge-0-0-1"); len(ids) != 5 {
 		t.Fatalf("tick 4 steady balanced changed rule count: got %d, want 5", len(ids))
 	}
 }
@@ -448,13 +473,12 @@ func TestFlowSteering_Skew123600_ConvergesInOneTickWithOldQueueTailDeltaNoOversh
 // 80 Mbps, (b) absent rules are NOT GC'd after 1 cached snapshot, and (c)
 // migration grace is measured in distinct snapshots (>=3) / 3.5s.
 func TestFlowSteering_Cached1HzStatusDedup_NoRateInflationNoPrematureGC(t *testing.T) {
-	execer := newFakeFlowSteerExecutor()
-	execer.queues["ge-0-0-1"] = 2
-	execer.ethtoolK["ge-0-0-1"] = []byte("ntuple-filters: on\n")
+	nic := newFakeFlowSteerNIC()
+	nic.setSupported("ge-0-0-1", 2, false)
 
 	now := time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC)
 	var status dpuserspace.ProcessStatus
-	b := newFlowSteeringBalancer(execer, func() (dpuserspace.ProcessStatus, error) {
+	b := newFlowSteeringBalancer(nic, func() (dpuserspace.ProcessStatus, error) {
 		return status, nil
 	})
 	b.nowFn = func() time.Time { return now }
@@ -468,9 +492,7 @@ func TestFlowSteering_Cached1HzStatusDedup_NoRateInflationNoPrematureGC(t *testi
 	status.HelperStatusMeasurementSequence = uint64Ptr(1)
 	b.tick(context.Background())
 
-	// Three more 250ms ticks see the EXACT SAME cached snapshot seq=1 (t=0.25, 0.50, 0.75).
-	// Without dedup, b.prevBytes.at would advance to t=0.75 and seq=2 at t=1.00 would
-	// divide 1s of bytes (2.5 MB) by 0.25s = 80 Mbps (false elephant!).
+	// Three more 250ms ticks see the EXACT SAME cached snapshot seq=1.
 	for i := 0; i < 3; i++ {
 		now = now.Add(250 * time.Millisecond)
 		b.tick(context.Background())
@@ -485,12 +507,12 @@ func TestFlowSteering_Cached1HzStatusDedup_NoRateInflationNoPrematureGC(t *testi
 	status.HelperStatusMeasurementSequence = uint64Ptr(2)
 	b.tick(context.Background())
 
-	if ids := execer.activeRuleIDs("ge-0-0-1"); len(ids) != 0 {
+	if ids := nic.activeRuleIDs("ge-0-0-1"); len(ids) != 0 {
 		t.Fatalf("1 Hz cached status dedup failed: 20 Mbps mice falsely inflated to elephant: rules=%v", ids)
 	}
 
-	// Now install a managed rule (using two 100 Mbps elephants at seq=3,4) and verify
-	// 4 ticks of the SAME empty snapshot seq=5 count as only 1 missed snapshot, NOT 4!
+	// Install a managed rule (two 100 Mbps elephants at seq=3,4) and verify 6
+	// ticks of the SAME empty snapshot seq=5 count as only 1 missed snapshot!
 	now = now.Add(time.Second)
 	status = healthyStatus(makeBoundBindings("ge-0-0-1", 2), []dpuserspace.FlowWorkerStatus{
 		makeTCP4Row("ge-0-0-1", 0, 41101, 5201, 20_000_000),
@@ -506,19 +528,17 @@ func TestFlowSteering_Cached1HzStatusDedup_NoRateInflationNoPrematureGC(t *testi
 	})
 	status.HelperStatusMeasurementSequence = uint64Ptr(4)
 	b.tick(context.Background())
-	if ids := execer.activeRuleIDs("ge-0-0-1"); len(ids) != 1 {
+	if ids := nic.activeRuleIDs("ge-0-0-1"); len(ids) != 1 {
 		t.Fatalf("expected 1 elephant rule installed, got %v", ids)
 	}
 
-	// Single empty snapshot seq=5 observed across 6 consecutive 250ms ticks -> must
-	// count as ONLY 1 missed snapshot (rule MUST survive!).
 	status = healthyStatus(makeBoundBindings("ge-0-0-1", 2), nil)
 	status.HelperStatusMeasurementSequence = uint64Ptr(5)
 	for i := 0; i < 6; i++ {
 		now = now.Add(250 * time.Millisecond)
 		b.tick(context.Background())
 	}
-	if ids := execer.activeRuleIDs("ge-0-0-1"); len(ids) != 1 {
+	if ids := nic.activeRuleIDs("ge-0-0-1"); len(ids) != 1 {
 		t.Fatalf("duplicate cached snapshot seq=5 prematurely GC'd rule: active=%v", ids)
 	}
 
@@ -529,28 +549,27 @@ func TestFlowSteering_Cached1HzStatusDedup_NoRateInflationNoPrematureGC(t *testi
 		status.HelperStatusMeasurementSequence = uint64Ptr(seq)
 		b.tick(context.Background())
 	}
-	if ids := execer.activeRuleIDs("ge-0-0-1"); len(ids) != 0 {
+	if ids := nic.activeRuleIDs("ge-0-0-1"); len(ids) != 0 {
 		t.Fatalf("after 4 distinct missed snapshots rule must be GC'd, still active: %v", ids)
 	}
 }
 
-// FAIL-ON-REVERT (Seats 1 & 3 Finding 1 + Finding 8): stale, unarmed, link_cycle,
+// FAIL-ON-REVERT (Seats 1 & 3 Finding 1 + Finding 8): stale, unarmed, link_cycle
+// (both "link_cycle" and manager_status.go's "RETH MAC link cycle in flight"),
 // and truncated snapshots must skip GC and rebalancing; truncated snapshots must
 // preserve b.prevBytes for omitted flows; cached deny rows must be skipped.
 func TestFlowSteering_StaleUnarmedLinkCycleTruncatedAndDenyGuards(t *testing.T) {
-	execer := newFakeFlowSteerExecutor()
-	execer.queues["ge-0-0-1"] = 2
-	execer.ethtoolK["ge-0-0-1"] = []byte("ntuple-filters: on\n")
+	nic := newFakeFlowSteerNIC()
+	nic.setSupported("ge-0-0-1", 2, false)
 
 	now := time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC)
 	var status dpuserspace.ProcessStatus
-	b := newFlowSteeringBalancer(execer, func() (dpuserspace.ProcessStatus, error) {
+	b := newFlowSteeringBalancer(nic, func() (dpuserspace.ProcessStatus, error) {
 		return status, nil
 	})
 	b.nowFn = func() time.Time { return now }
 	b.Reconcile(true, 2, []string{"ge-0-0-1"})
 
-	// Seed 1 managed rule so we can verify GC is suppressed across guarded states.
 	const stepBytes = uint64(20_000_000)
 	status = healthyStatus(makeBoundBindings("ge-0-0-1", 2), []dpuserspace.FlowWorkerStatus{
 		makeTCP4Row("ge-0-0-1", 0, 42001, 5201, stepBytes),
@@ -566,7 +585,7 @@ func TestFlowSteering_StaleUnarmedLinkCycleTruncatedAndDenyGuards(t *testing.T) 
 	})
 	status.HelperStatusObservationSequence = 2
 	b.tick(context.Background())
-	if ids := execer.activeRuleIDs("ge-0-0-1"); len(ids) != 1 {
+	if ids := nic.activeRuleIDs("ge-0-0-1"); len(ids) != 1 {
 		t.Fatalf("expected 1 rule installed, got %v", ids)
 	}
 
@@ -578,11 +597,12 @@ func TestFlowSteering_StaleUnarmedLinkCycleTruncatedAndDenyGuards(t *testing.T) 
 		status.HelperStatusObservationSequence = i
 		b.tick(context.Background())
 	}
-	if ids := execer.activeRuleIDs("ge-0-0-1"); len(ids) != 1 {
+	if ids := nic.activeRuleIDs("ge-0-0-1"); len(ids) != 1 {
 		t.Fatalf("stale snapshots must not GC rules: active=%v", ids)
 	}
 
-	// 2. Unarmed (!CtrlEnabled) and link_cycle snapshots (5 distinct each) must NOT GC.
+	// 2. Unarmed (!CtrlEnabled), "link_cycle", and "RETH MAC link cycle in flight"
+	// (even with CtrlEnabled=true) must NOT GC.
 	for i := uint64(8); i <= 12; i++ {
 		now = now.Add(time.Second)
 		status = healthyStatus(makeBoundBindings("ge-0-0-1", 2), nil)
@@ -591,8 +611,16 @@ func TestFlowSteering_StaleUnarmedLinkCycleTruncatedAndDenyGuards(t *testing.T) 
 		status.HelperStatusObservationSequence = i
 		b.tick(context.Background())
 	}
-	if ids := execer.activeRuleIDs("ge-0-0-1"); len(ids) != 1 {
-		t.Fatalf("link_cycle/unarmed snapshots must not GC rules: active=%v", ids)
+	for i := uint64(13); i <= 17; i++ {
+		now = now.Add(time.Second)
+		status = healthyStatus(makeBoundBindings("ge-0-0-1", 2), nil)
+		status.CtrlEnabled = true
+		status.CtrlHoldReasons = []string{"RETH MAC link cycle in flight"}
+		status.HelperStatusObservationSequence = i
+		b.tick(context.Background())
+	}
+	if ids := nic.activeRuleIDs("ge-0-0-1"); len(ids) != 1 {
+		t.Fatalf("link_cycle/RETH link cycle/unarmed snapshots must not GC rules: active=%v", ids)
 	}
 
 	// 3. Truncated snapshots (5 distinct empty snapshots) must NOT GC and must NOT wipe prevBytes.
@@ -602,14 +630,14 @@ func TestFlowSteering_StaleUnarmedLinkCycleTruncatedAndDenyGuards(t *testing.T) 
 	if prevBeforeTrunc == 0 {
 		t.Fatal("expected non-empty prevBytes before truncation test")
 	}
-	for i := uint64(13); i <= 17; i++ {
+	for i := uint64(18); i <= 22; i++ {
 		now = now.Add(time.Second)
 		status = healthyStatus(makeBoundBindings("ge-0-0-1", 2), nil)
 		status.FlowWorkerMapTruncated = true
 		status.HelperStatusObservationSequence = i
 		b.tick(context.Background())
 	}
-	if ids := execer.activeRuleIDs("ge-0-0-1"); len(ids) != 1 {
+	if ids := nic.activeRuleIDs("ge-0-0-1"); len(ids) != 1 {
 		t.Fatalf("truncated snapshots must not GC rules: active=%v", ids)
 	}
 	b.stateMu.Lock()
@@ -644,7 +672,7 @@ func TestFlowSteering_StaleUnarmedLinkCycleTruncatedAndDenyGuards(t *testing.T) 
 		denyRow(49902, stepBytes),
 		denyRow(49903, stepBytes),
 	})
-	status.HelperStatusObservationSequence = 18
+	status.HelperStatusObservationSequence = 23
 	b.tick(context.Background())
 	now = now.Add(time.Second)
 	status = healthyStatus(makeBoundBindings("ge-0-0-1", 2), []dpuserspace.FlowWorkerStatus{
@@ -654,9 +682,9 @@ func TestFlowSteering_StaleUnarmedLinkCycleTruncatedAndDenyGuards(t *testing.T) 
 		denyRow(49902, stepBytes*2),
 		denyRow(49903, stepBytes*2),
 	})
-	status.HelperStatusObservationSequence = 19
+	status.HelperStatusObservationSequence = 24
 	b.tick(context.Background())
-	if ids := execer.activeRuleIDs("ge-0-0-1"); len(ids) != 1 {
+	if ids := nic.activeRuleIDs("ge-0-0-1"); len(ids) != 1 {
 		t.Fatalf("cached deny rows (egress==0, tx==0) must not trigger steer rules, got %v", ids)
 	}
 }
@@ -668,20 +696,17 @@ func TestFlowSteering_StaleUnarmedLinkCycleTruncatedAndDenyGuards(t *testing.T) 
 // those queues.
 func TestFlowSteering_CPUSkew_HomogeneousNoPingPong_HeterogeneousBestFit_AndEpochGuard(t *testing.T) {
 	t.Run("homogeneous_2_1_zero_ping_pong", func(t *testing.T) {
-		execer := newFakeFlowSteerExecutor()
-		execer.queues["ge-0-0-1"] = 2
-		execer.ethtoolK["ge-0-0-1"] = []byte("ntuple-filters: on\n")
+		nic := newFakeFlowSteerNIC()
+		nic.setSupported("ge-0-0-1", 2, false)
 
 		now := time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC)
 		var status dpuserspace.ProcessStatus
-		b := newFlowSteeringBalancer(execer, func() (dpuserspace.ProcessStatus, error) {
+		b := newFlowSteeringBalancer(nic, func() (dpuserspace.ProcessStatus, error) {
 			return status, nil
 		})
 		b.nowFn = func() time.Time { return now }
 		b.Reconcile(true, 2, []string{"ge-0-0-1"})
 
-		// All 3 flows are equal 1 Gbps (125 MB/s): Q0=[1G, 1G] (sum=2G, 90% CPU),
-		// Q1=[1G] (sum=1G, 40% CPU). Moving 1G -> Q1 gives 2G >= 0.85*2G -> NO move!
 		const oneGbpsBytes = uint64(125_000_000)
 		rows := func(mult uint64) []dpuserspace.FlowWorkerStatus {
 			return []dpuserspace.FlowWorkerStatus{
@@ -707,30 +732,23 @@ func TestFlowSteering_CPUSkew_HomogeneousNoPingPong_HeterogeneousBestFit_AndEpoc
 		status.HelperStatusObservationSequence = 2
 		b.tick(context.Background())
 
-		if ids := execer.activeRuleIDs("ge-0-0-1"); len(ids) != 0 {
+		if ids := nic.activeRuleIDs("ge-0-0-1"); len(ids) != 0 {
 			t.Fatalf("homogeneous [2,1] must not ping-pong under cpuSkew, got rules=%v", ids)
 		}
 	})
 
 	t.Run("heterogeneous_2_1_picks_best_fit_and_respects_cpu_epoch", func(t *testing.T) {
-		execer := newFakeFlowSteerExecutor()
-		execer.queues["ge-0-0-1"] = 3
-		execer.ethtoolK["ge-0-0-1"] = []byte("ntuple-filters: on\n")
+		nic := newFakeFlowSteerNIC()
+		nic.setSupported("ge-0-0-1", 3, false)
 
 		now := time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC)
 		var status dpuserspace.ProcessStatus
-		b := newFlowSteeringBalancer(execer, func() (dpuserspace.ProcessStatus, error) {
+		b := newFlowSteeringBalancer(nic, func() (dpuserspace.ProcessStatus, error) {
 			return status, nil
 		})
 		b.nowFn = func() time.Time { return now }
 		b.Reconcile(true, 3, []string{"ge-0-0-1"})
 
-		// Q0: port 41001 = 1.8 Gbps (225 MB/s), port 41002 = 0.6 Gbps (75 MB/s) -> sum 2.4G, 90% CPU.
-		// Q1: port 41003 = 0.4 Gbps (50 MB/s) -> 55% CPU.
-		// Q2: port 41004 = 0.4 Gbps (50 MB/s) -> 30% CPU (lowest CPU tie-break!).
-		// Hysteresis 0.85 * 2.4G = 2.04G:
-		//   - moving 1.8G -> Q2 gives 2.2G >= 2.04G (REJECTED)
-		//   - moving 0.6G -> Q2 gives 1.0G < 2.04G (BEST-FIT! peak 1.8G < 2.4G)
 		rows := func(mult uint64) []dpuserspace.FlowWorkerStatus {
 			return []dpuserspace.FlowWorkerStatus{
 				makeTCP4Row("ge-0-0-1", 0, 41001, 5201, 225_000_000*mult),
@@ -759,20 +777,19 @@ func TestFlowSteering_CPUSkew_HomogeneousNoPingPong_HeterogeneousBestFit_AndEpoc
 		status.HelperStatusObservationSequence = 2
 		b.tick(context.Background())
 
-		ids := execer.activeRuleIDs("ge-0-0-1")
+		ids := nic.activeRuleIDs("ge-0-0-1")
 		if len(ids) != 1 {
-			t.Fatalf("expected 1 best-fit cpuSkew rule, got %d (%v)", len(ids), execer.snapshotCalls())
+			t.Fatalf("expected 1 best-fit cpuSkew rule, got %d (%+v)", len(ids), nic.snapshotCalls())
 		}
-		argv := execer.activeRules["ge-0-0-1"][ids[0]]
-		if !slices.Contains(argv, "41002") {
-			t.Fatalf("expected best-fit smaller flow port 41002 (0.6G), got argv=%v", argv)
+		rule := nic.activeRules["ge-0-0-1"][ids[0]]
+		if rule.tuple.srcPort != 41002 {
+			t.Fatalf("expected best-fit smaller flow port 41002 (0.6G), got rule=%+v", rule)
 		}
-		if argv[len(argv)-1] != "2" {
-			t.Fatalf("expected CPU tie-break to steer to queue 2 (30%% < 55%%), got argv=%v", argv)
+		if rule.queue != 2 {
+			t.Fatalf("expected CPU tie-break to steer to queue 2 (30%% < 55%%), got rule=%+v", rule)
 		}
 
-		// Without advancing WorkerRuntime.WallNS (same workerCPUEpoch), even if
-		// another [2,1] CPU imbalance appears on Q0 -> Q1, epoch guard blocks it!
+		// Without advancing WorkerRuntime.WallNS (same workerCPUEpoch), epoch guard blocks another move!
 		now = now.Add(250 * time.Millisecond)
 		status = healthyStatus(makeBoundBindings("ge-0-0-1", 3), []dpuserspace.FlowWorkerStatus{
 			makeTCP4Row("ge-0-0-1", 0, 41001, 5201, 225_000_000*3),
@@ -782,7 +799,7 @@ func TestFlowSteering_CPUSkew_HomogeneousNoPingPong_HeterogeneousBestFit_AndEpoc
 			makeTCP4Row("ge-0-0-1", 2, 41002, 5201, 75_000_000*2),
 		})
 		status.WorkerRuntime = []dpuserspace.WorkerRuntimeStatus{
-			{WorkerID: 0, WallNS: 2_000_000_000, ActiveNS: 1_000_000_000}, // unchanged WallNS!
+			{WorkerID: 0, WallNS: 2_000_000_000, ActiveNS: 1_000_000_000},
 			{WorkerID: 1, WallNS: 2_000_000_000, ActiveNS: 650_000_000},
 			{WorkerID: 2, WallNS: 2_000_000_000, ActiveNS: 400_000_000},
 		}
@@ -798,14 +815,14 @@ func TestFlowSteering_CPUSkew_HomogeneousNoPingPong_HeterogeneousBestFit_AndEpoc
 			makeTCP4Row("ge-0-0-1", 2, 41002, 5201, 75_000_000*3),
 		})
 		status.WorkerRuntime = []dpuserspace.WorkerRuntimeStatus{
-			{WorkerID: 0, WallNS: 2_000_000_000, ActiveNS: 1_000_000_000}, // STILL unchanged!
+			{WorkerID: 0, WallNS: 2_000_000_000, ActiveNS: 1_000_000_000},
 			{WorkerID: 1, WallNS: 2_000_000_000, ActiveNS: 650_000_000},
 			{WorkerID: 2, WallNS: 2_000_000_000, ActiveNS: 400_000_000},
 		}
 		status.HelperStatusObservationSequence = 4
 		b.tick(context.Background())
 
-		if got := execer.activeRuleIDs("ge-0-0-1"); len(got) != 1 {
+		if got := nic.activeRuleIDs("ge-0-0-1"); len(got) != 1 {
 			t.Fatalf("workerCPUEpoch guard must prevent second cpuSkew move on Q0 before WallNS advances, got %v", got)
 		}
 	})
@@ -816,20 +833,18 @@ func TestFlowSteering_CPUSkew_HomogeneousNoPingPong_HeterogeneousBestFit_AndEpoc
 // queues, and !sawAnyBinding fails closed (zero rules installed).
 func TestFlowSteering_WorkerShrink_RuntimeUnbindPurge_AndFailClosedMissingBindings(t *testing.T) {
 	t.Run("missing_bindings_fails_closed", func(t *testing.T) {
-		execer := newFakeFlowSteerExecutor()
-		execer.queues["ge-0-0-1"] = 4
-		execer.ethtoolK["ge-0-0-1"] = []byte("ntuple-filters: on\n")
+		nic := newFakeFlowSteerNIC()
+		nic.setSupported("ge-0-0-1", 4, false)
 
 		now := time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC)
 		const stepBytes = uint64(20_000_000)
 		var status dpuserspace.ProcessStatus
-		b := newFlowSteeringBalancer(execer, func() (dpuserspace.ProcessStatus, error) {
+		b := newFlowSteeringBalancer(nic, func() (dpuserspace.ProcessStatus, error) {
 			return status, nil
 		})
 		b.nowFn = func() time.Time { return now }
 		b.Reconcile(true, 4, []string{"ge-0-0-1"})
 
-		// Bindings present for a DIFFERENT iface (or empty): ge-0-0-1 has !sawAnyBinding -> fail closed!
 		status = healthyStatus(makeBoundBindings("ge-0-0-2", 4), []dpuserspace.FlowWorkerStatus{
 			makeTCP4Row("ge-0-0-1", 0, 49001, 5201, stepBytes),
 			makeTCP4Row("ge-0-0-1", 0, 49002, 5201, stepBytes),
@@ -845,25 +860,24 @@ func TestFlowSteering_WorkerShrink_RuntimeUnbindPurge_AndFailClosedMissingBindin
 		status.HelperStatusObservationSequence = 2
 		b.tick(context.Background())
 
-		if ids := execer.activeRuleIDs("ge-0-0-1"); len(ids) != 0 {
+		if ids := nic.activeRuleIDs("ge-0-0-1"); len(ids) != 0 {
 			t.Fatalf("!sawAnyBinding must fail closed and install 0 rules, got %v", ids)
 		}
 	})
 
 	t.Run("worker_shrink_6_to_2_and_runtime_unbind_purge", func(t *testing.T) {
-		execer := newFakeFlowSteerExecutor()
-		execer.queues["ge-0-0-1"] = 6
-		execer.ethtoolK["ge-0-0-1"] = []byte("ntuple-filters: on\n")
-		execer.activeRules["ge-0-0-1"] = map[uint32][]string{
-			101: {"q1"},
-			104: {"q4"},
-			105: {"q5"},
-			999: {"external"},
+		nic := newFakeFlowSteerNIC()
+		nic.setSupported("ge-0-0-1", 6, false)
+		nic.activeRules["ge-0-0-1"] = map[uint32]fakeSteerRule{
+			101: {iface: "ge-0-0-1", queue: 1},
+			104: {iface: "ge-0-0-1", queue: 4},
+			105: {iface: "ge-0-0-1", queue: 5},
+			999: {iface: "ge-0-0-1", queue: 0}, // external
 		}
 
 		now := time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC)
 		var status dpuserspace.ProcessStatus
-		b := newFlowSteeringBalancer(execer, func() (dpuserspace.ProcessStatus, error) {
+		b := newFlowSteeringBalancer(nic, func() (dpuserspace.ProcessStatus, error) {
 			return status, nil
 		})
 		b.nowFn = func() time.Time { return now }
@@ -885,11 +899,11 @@ func TestFlowSteering_WorkerShrink_RuntimeUnbindPurge_AndFailClosedMissingBindin
 		status.HelperStatusObservationSequence = 1
 		b.tick(context.Background())
 
-		if got := execer.activeRuleIDs("ge-0-0-1"); !reflect.DeepEqual(got, []uint32{101, 999}) {
+		if got := nic.activeRuleIDs("ge-0-0-1"); !reflect.DeepEqual(got, []uint32{101, 999}) {
 			t.Fatalf("after worker shrink 6->2 active rules = %v, want [101 999]", got)
 		}
 
-		// Runtime unbind: queue 1 flips Bound=false -> rule 101 MUST be purged even though <2 queues remain!
+		// Runtime unbind: queue 1 flips Bound=false -> rule 101 MUST be purged!
 		now = now.Add(time.Second)
 		status = healthyStatus([]dpuserspace.BindingStatus{
 			{Slot: 0, QueueID: 0, WorkerID: 0, Interface: "ge-0-0-1", Bound: true},
@@ -900,27 +914,27 @@ func TestFlowSteering_WorkerShrink_RuntimeUnbindPurge_AndFailClosedMissingBindin
 		status.HelperStatusObservationSequence = 2
 		b.tick(context.Background())
 
-		if got := execer.activeRuleIDs("ge-0-0-1"); !reflect.DeepEqual(got, []uint32{999}) {
+		if got := nic.activeRuleIDs("ge-0-0-1"); !reflect.DeepEqual(got, []uint32{999}) {
 			t.Fatalf("after runtime Bound=false on Q1 active rules = %v, want only external [999]", got)
 		}
 	})
 }
 
-// FAIL-ON-REVERT (Seats 1, 2 & 3 Finding 7): ENOSPC breaks move loop & backs
-// off interface, unparseable Added rule ID disables interface to prevent leaks,
-// ENOENT on replace proceeds cleanly, and transient delete errors retry up to 5x.
+// FAIL-ON-REVERT (Seats 1, 2 & 3 Finding 7 + rollback retry debt):
+// ENOSPC breaks move loop & backs off interface, EOPNOTSUPP on addRule disables
+// interface permanently, ENOENT on replace proceeds cleanly, transient delete
+// errors retry up to 5x, and transient rollback delete failure on !committed
+// retains retry debt via executeDeletesOffLock.
 func TestFlowSteering_ErrorBackoff_UnparseableID_ENOENTReplace_AndDeleteRetryDebt(t *testing.T) {
 	t.Run("enospc_breaks_loop_and_backs_off", func(t *testing.T) {
-		execer := newFakeFlowSteerExecutor()
-		execer.queues["ge-0-0-1"] = 4
-		execer.ethtoolK["ge-0-0-1"] = []byte("ntuple-filters: on\n")
-		execer.addErr = syscall.ENOSPC
-		execer.addOut = []byte("rmgr: Cannot insert RX class rule: No space left on device")
+		nic := newFakeFlowSteerNIC()
+		nic.setSupported("ge-0-0-1", 4, false)
+		nic.addErr = unix.ENOSPC
 
 		now := time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC)
 		const stepBytes = uint64(20_000_000)
 		var status dpuserspace.ProcessStatus
-		b := newFlowSteeringBalancer(execer, func() (dpuserspace.ProcessStatus, error) {
+		b := newFlowSteeringBalancer(nic, func() (dpuserspace.ProcessStatus, error) {
 			return status, nil
 		})
 		b.nowFn = func() time.Time { return now }
@@ -943,10 +957,9 @@ func TestFlowSteering_ErrorBackoff_UnparseableID_ENOENTReplace_AndDeleteRetryDeb
 		status.HelperStatusObservationSequence = 2
 		b.tick(context.Background())
 
-		// Must have stopped after the FIRST ENOSPC failure (not attempted all 3 moves!).
 		addCalls := 0
-		for _, c := range execer.snapshotCalls() {
-			if c[0] == "-N" && c[2] == "flow-type" {
+		for _, c := range nic.snapshotCalls() {
+			if c.op == "add" {
 				addCalls++
 			}
 		}
@@ -961,8 +974,8 @@ func TestFlowSteering_ErrorBackoff_UnparseableID_ENOENTReplace_AndDeleteRetryDeb
 		b.tick(context.Background())
 
 		addCallsAfter := 0
-		for _, c := range execer.snapshotCalls() {
-			if c[0] == "-N" && c[2] == "flow-type" {
+		for _, c := range nic.snapshotCalls() {
+			if c.op == "add" {
 				addCallsAfter++
 			}
 		}
@@ -971,16 +984,15 @@ func TestFlowSteering_ErrorBackoff_UnparseableID_ENOENTReplace_AndDeleteRetryDeb
 		}
 	})
 
-	t.Run("unparseable_rule_id_disables_interface", func(t *testing.T) {
-		execer := newFakeFlowSteerExecutor()
-		execer.queues["ge-0-0-1"] = 2
-		execer.ethtoolK["ge-0-0-1"] = []byte("ntuple-filters: on\n")
-		execer.addOut = []byte("ok\n") // rc=0 but no "Added rule with ID <N>"!
+	t.Run("eopnotsupp_on_add_disables_interface", func(t *testing.T) {
+		nic := newFakeFlowSteerNIC()
+		nic.setSupported("ge-0-0-1", 2, false)
+		nic.addErr = unix.EOPNOTSUPP
 
 		now := time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC)
 		const stepBytes = uint64(20_000_000)
 		var status dpuserspace.ProcessStatus
-		b := newFlowSteeringBalancer(execer, func() (dpuserspace.ProcessStatus, error) {
+		b := newFlowSteeringBalancer(nic, func() (dpuserspace.ProcessStatus, error) {
 			return status, nil
 		})
 		b.nowFn = func() time.Time { return now }
@@ -1001,8 +1013,8 @@ func TestFlowSteering_ErrorBackoff_UnparseableID_ENOENTReplace_AndDeleteRetryDeb
 		status.HelperStatusObservationSequence = 2
 		b.tick(context.Background())
 
-		// Interface must now be marked permanently unsupported so tick 3 leaks zero rules!
-		callsAfter := len(execer.snapshotCalls())
+		// Interface must now be marked permanently unsupported so tick 3 makes 0 NIC calls.
+		callsAfter := len(nic.snapshotCalls())
 		now = now.Add(time.Second)
 		status = healthyStatus(makeBoundBindings("ge-0-0-1", 2), []dpuserspace.FlowWorkerStatus{
 			makeTCP4Row("ge-0-0-1", 0, 40001, 5201, stepBytes*3),
@@ -1010,27 +1022,25 @@ func TestFlowSteering_ErrorBackoff_UnparseableID_ENOENTReplace_AndDeleteRetryDeb
 		})
 		status.HelperStatusObservationSequence = 3
 		b.tick(context.Background())
-		if got := len(execer.snapshotCalls()); got != callsAfter {
-			t.Fatalf("unparseable rule ID must disable interface to prevent leaks, got extra calls: %v",
-				execer.snapshotCalls()[callsAfter:])
+		if got := len(nic.snapshotCalls()); got != callsAfter {
+			t.Fatalf("EOPNOTSUPP on addRule must disable interface permanently, got extra calls: %+v",
+				nic.snapshotCalls()[callsAfter:])
 		}
 	})
 
 	t.Run("enoent_replace_proceeds_and_transient_delete_retries", func(t *testing.T) {
-		execer := newFakeFlowSteerExecutor()
-		execer.queues["ge-0-0-1"] = 2
-		execer.ethtoolK["ge-0-0-1"] = []byte("ntuple-filters: on\n")
+		nic := newFakeFlowSteerNIC()
+		nic.setSupported("ge-0-0-1", 2, false)
 
 		now := time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC)
 		const stepBytes = uint64(20_000_000)
 		var status dpuserspace.ProcessStatus
-		b := newFlowSteeringBalancer(execer, func() (dpuserspace.ProcessStatus, error) {
+		b := newFlowSteeringBalancer(nic, func() (dpuserspace.ProcessStatus, error) {
 			return status, nil
 		})
 		b.nowFn = func() time.Time { return now }
 		b.Reconcile(true, 2, []string{"ge-0-0-1"})
 
-		// Pre-seed two expired-cooldown rules on Q1 (rule 500 already gone -> ENOENT on delete).
 		oldTime := now.Add(-10 * time.Second)
 		b.stateMu.Lock()
 		b.ifaceProbe["ge-0-0-1"] = flowSteerProbeEntry{status: flowSteerProbeSupported}
@@ -1040,8 +1050,7 @@ func TestFlowSteering_ErrorBackoff_UnparseableID_ENOENTReplace_AndDeleteRetryDeb
 		}
 		b.stateMu.Unlock()
 
-		execer.delErr = syscall.ENOENT
-		execer.delOut = []byte("rmgr: Cannot delete RX class rule: No such file or directory")
+		nic.delErr = unix.ENOENT
 
 		status = healthyStatus(makeBoundBindings("ge-0-0-1", 2), []dpuserspace.FlowWorkerStatus{
 			makeTCP4Row("ge-0-0-1", 1, 40001, 5201, stepBytes),
@@ -1058,18 +1067,15 @@ func TestFlowSteering_ErrorBackoff_UnparseableID_ENOENTReplace_AndDeleteRetryDeb
 		status.HelperStatusObservationSequence = 2
 		b.tick(context.Background())
 
-		// ENOENT on delete must be treated as already-absent and allow inserting replacement rule!
-		if ids := execer.activeRuleIDs("ge-0-0-1"); len(ids) != 1 {
-			t.Fatalf("ENOENT on old-rule delete must allow replacement insert, active=%v calls=%v",
-				ids, execer.snapshotCalls())
+		if ids := nic.activeRuleIDs("ge-0-0-1"); len(ids) != 1 {
+			t.Fatalf("ENOENT on old-rule delete must allow replacement insert, active=%v calls=%+v",
+				ids, nic.snapshotCalls())
 		}
 
-		// Now test transient delete retry debt (EBUSY): disable queues deletes,
-		// fails with EBUSY once, retains retry debt, succeeds after EBUSY clears!
-		execer.mu.Lock()
-		execer.delErr = syscall.EBUSY
-		execer.delOut = []byte("Device or resource busy")
-		execer.mu.Unlock()
+		// Transient delete retry debt (EBUSY).
+		nic.mu.Lock()
+		nic.delErr = unix.EBUSY
+		nic.mu.Unlock()
 
 		b.Reconcile(false, 2, []string{"ge-0-0-1"})
 		b.tick(context.Background())
@@ -1081,11 +1087,9 @@ func TestFlowSteering_ErrorBackoff_UnparseableID_ENOENTReplace_AndDeleteRetryDeb
 			t.Fatal("transient EBUSY delete failure must retain retry debt in pendingDeletes")
 		}
 
-		// Clear EBUSY and advance past delete retry backoff -> drains cleanly!
-		execer.mu.Lock()
-		execer.delErr = nil
-		execer.delOut = nil
-		execer.mu.Unlock()
+		nic.mu.Lock()
+		nic.delErr = nil
+		nic.mu.Unlock()
 		now = now.Add(time.Second)
 		b.tick(context.Background())
 
@@ -1095,8 +1099,67 @@ func TestFlowSteering_ErrorBackoff_UnparseableID_ENOENTReplace_AndDeleteRetryDeb
 		if pendingAfter != 0 {
 			t.Fatalf("pendingDeletes did not drain after transient EBUSY cleared: %d", pendingAfter)
 		}
-		if ids := execer.activeRuleIDs("ge-0-0-1"); len(ids) != 0 {
+		if ids := nic.activeRuleIDs("ge-0-0-1"); len(ids) != 0 {
 			t.Fatalf("expected all managed rules deleted after retry succeeded, active=%v", ids)
+		}
+	})
+
+	t.Run("rollback_transient_delete_error_retains_retry_debt", func(t *testing.T) {
+		nic := newFakeFlowSteerNIC()
+		nic.setSupported("ge-0-0-1", 2, false)
+
+		now := time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC)
+		const stepBytes = uint64(20_000_000)
+		var status dpuserspace.ProcessStatus
+		var b *flowSteeringBalancer
+		nic.onCall = func(_ context.Context, call fakeNICCall) {
+			if call.op == "add" {
+				// Mutate config while addRule is in flight so commitInstalledRule
+				// returns false and triggers rollback; inject EBUSY on rollback delete!
+				nic.mu.Lock()
+				nic.delErr = unix.EBUSY
+				nic.mu.Unlock()
+				b.Reconcile(false, 2, []string{"ge-0-0-1"})
+			}
+		}
+		b = newFlowSteeringBalancer(nic, func() (dpuserspace.ProcessStatus, error) {
+			return status, nil
+		})
+		b.nowFn = func() time.Time { return now }
+		b.Reconcile(true, 2, []string{"ge-0-0-1"})
+
+		status = healthyStatus(makeBoundBindings("ge-0-0-1", 2), []dpuserspace.FlowWorkerStatus{
+			makeTCP4Row("ge-0-0-1", 0, 40001, 5201, stepBytes),
+			makeTCP4Row("ge-0-0-1", 0, 40002, 5201, stepBytes),
+		})
+		status.HelperStatusObservationSequence = 1
+		b.tick(context.Background())
+
+		now = now.Add(time.Second)
+		status = healthyStatus(makeBoundBindings("ge-0-0-1", 2), []dpuserspace.FlowWorkerStatus{
+			makeTCP4Row("ge-0-0-1", 0, 40001, 5201, stepBytes*2),
+			makeTCP4Row("ge-0-0-1", 0, 40002, 5201, stepBytes*2),
+		})
+		status.HelperStatusObservationSequence = 2
+		b.tick(context.Background())
+
+		// Rollback hit EBUSY -> rule must be retained in pendingDeletes, NOT leaked!
+		b.stateMu.Lock()
+		pending := len(b.pendingDeletes)
+		b.stateMu.Unlock()
+		if pending != 1 {
+			t.Fatalf("transient rollback delete error must keep retry debt in pendingDeletes, got %d", pending)
+		}
+
+		// Clear EBUSY and advance past delete retry backoff -> rollback rule drains cleanly!
+		nic.mu.Lock()
+		nic.delErr = nil
+		nic.mu.Unlock()
+		now = now.Add(time.Second)
+		b.tick(context.Background())
+
+		if ids := nic.activeRuleIDs("ge-0-0-1"); len(ids) != 0 {
+			t.Fatalf("expected rolled-back rule deleted after EBUSY cleared, active=%v", ids)
 		}
 	})
 }
@@ -1106,21 +1169,17 @@ func TestFlowSteering_ErrorBackoff_UnparseableID_ENOENTReplace_AndDeleteRetryDeb
 // arriving exclusively on queueID != targetQueue) are evicted and backed off.
 func TestFlowSteering_MultiVRFBaselineSummingAndPostGraceIneffectiveRuleEviction(t *testing.T) {
 	t.Run("multi_vrf_duplicate_basekey_sums_before_diff", func(t *testing.T) {
-		execer := newFakeFlowSteerExecutor()
-		execer.queues["ge-0-0-2"] = 2
-		execer.ethtoolK["ge-0-0-2"] = []byte("ntuple-filters: on\n")
+		nic := newFakeFlowSteerNIC()
+		nic.setSupported("ge-0-0-2", 2, false)
 
 		now := time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC)
 		var status dpuserspace.ProcessStatus
-		b := newFlowSteeringBalancer(execer, func() (dpuserspace.ProcessStatus, error) {
+		b := newFlowSteeringBalancer(nic, func() (dpuserspace.ProcessStatus, error) {
 			return status, nil
 		})
 		b.nowFn = func() time.Time { return now }
 		b.Reconcile(true, 2, []string{"ge-0-0-2"})
 
-		// Two co-parented VLAN rows with identical (ge-0-0-2, q=0, slot=0, tuple):
-		// VLAN 80 grows 10 MB/s (80 Mbps), VLAN 90 stays static at 1 MB.
-		// Without summing, VLAN 90 would overwrite VLAN 80's baseline and mask its rate!
 		makeRows := func(v80Bytes uint64) []dpuserspace.FlowWorkerStatus {
 			return []dpuserspace.FlowWorkerStatus{
 				makeTCP4Row("ge-0-0-2.80", 0, 44001, 5201, v80Bytes),
@@ -1138,26 +1197,24 @@ func TestFlowSteering_MultiVRFBaselineSummingAndPostGraceIneffectiveRuleEviction
 		status.HelperStatusObservationSequence = 2
 		b.tick(context.Background())
 
-		if ids := execer.activeRuleIDs("ge-0-0-2"); len(ids) != 1 {
+		if ids := nic.activeRuleIDs("ge-0-0-2"); len(ids) != 1 {
 			t.Fatalf("multi-VRF duplicate baseKey summing failed: want 1 steer rule, got %v", ids)
 		}
 	})
 
 	t.Run("post_grace_ineffective_rule_evicted_and_backed_off", func(t *testing.T) {
-		execer := newFakeFlowSteerExecutor()
-		execer.queues["ge-0-0-1"] = 2
-		execer.ethtoolK["ge-0-0-1"] = []byte("ntuple-filters: on\n")
+		nic := newFakeFlowSteerNIC()
+		nic.setSupported("ge-0-0-1", 2, false)
 
 		now := time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC)
 		const stepBytes = uint64(20_000_000)
 		var status dpuserspace.ProcessStatus
-		b := newFlowSteeringBalancer(execer, func() (dpuserspace.ProcessStatus, error) {
+		b := newFlowSteeringBalancer(nic, func() (dpuserspace.ProcessStatus, error) {
 			return status, nil
 		})
 		b.nowFn = func() time.Time { return now }
 		b.Reconcile(true, 2, []string{"ge-0-0-1"})
 
-		// Install rule steering 44001 or 44002 from Q0 -> Q1.
 		for seq := uint64(1); seq <= 2; seq++ {
 			if seq > 1 {
 				now = now.Add(time.Second)
@@ -1169,7 +1226,7 @@ func TestFlowSteering_MultiVRFBaselineSummingAndPostGraceIneffectiveRuleEviction
 			status.HelperStatusObservationSequence = seq
 			b.tick(context.Background())
 		}
-		if ids := execer.activeRuleIDs("ge-0-0-1"); len(ids) != 1 {
+		if ids := nic.activeRuleIDs("ge-0-0-1"); len(ids) != 1 {
 			t.Fatalf("expected 1 rule installed, got %v", ids)
 		}
 		var steeredPort uint16
@@ -1179,8 +1236,6 @@ func TestFlowSteering_MultiVRFBaselineSummingAndPostGraceIneffectiveRuleEviction
 		}
 		b.stateMu.Unlock()
 
-		// Advance past 3.5s / 3 distinct snapshots while BOTH flows stubbornly stay on Q0
-		// (simulating decapped GRE/WG inner tuple that outer-header ntuple cannot match!).
 		for seq := uint64(3); seq <= 6; seq++ {
 			now = now.Add(time.Second)
 			status = healthyStatus(makeBoundBindings("ge-0-0-1", 2), []dpuserspace.FlowWorkerStatus{
@@ -1191,9 +1246,6 @@ func TestFlowSteering_MultiVRFBaselineSummingAndPostGraceIneffectiveRuleEviction
 			b.tick(context.Background())
 		}
 
-		// The ineffective rule for steeredPort must have been evicted and put on backoff
-		// (it may have tried steering the OTHER port 44002/44001, which is fine — steeredPort
-		// itself MUST be in ineffectiveUntil and NOT currently managed!).
 		b.stateMu.Lock()
 		steeredTuple := flowSteerTuple{flowType: "tcp4", srcIP: "10.0.1.10", dstIP: "10.0.2.20", srcPort: steeredPort, dstPort: 5201}
 		_, stillManaged := b.managedRules["ge-0-0-1"][steeredTuple]
@@ -1210,14 +1262,13 @@ func TestFlowSteering_MultiVRFBaselineSummingAndPostGraceIneffectiveRuleEviction
 }
 
 func TestFlowSteering_CooldownPreventsOscillationAndReplacesOldRuleAfterExpiry(t *testing.T) {
-	execer := newFakeFlowSteerExecutor()
-	execer.queues["ge-0-0-1"] = 3
-	execer.ethtoolK["ge-0-0-1"] = []byte("ntuple-filters: on\n")
+	nic := newFakeFlowSteerNIC()
+	nic.setSupported("ge-0-0-1", 3, false)
 
 	now := time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC)
 	const stepBytes = uint64(20_000_000)
 	var status dpuserspace.ProcessStatus
-	b := newFlowSteeringBalancer(execer, func() (dpuserspace.ProcessStatus, error) {
+	b := newFlowSteeringBalancer(nic, func() (dpuserspace.ProcessStatus, error) {
 		return status, nil
 	})
 	b.nowFn = func() time.Time { return now }
@@ -1240,7 +1291,7 @@ func TestFlowSteering_CooldownPreventsOscillationAndReplacesOldRuleAfterExpiry(t
 	status.HelperStatusObservationSequence = 2
 	b.tick(context.Background())
 
-	ids := execer.activeRuleIDs("ge-0-0-1")
+	ids := nic.activeRuleIDs("ge-0-0-1")
 	if len(ids) != 1 {
 		t.Fatalf("expected 1 initial steer rule, got %v", ids)
 	}
@@ -1258,7 +1309,7 @@ func TestFlowSteering_CooldownPreventsOscillationAndReplacesOldRuleAfterExpiry(t
 		flowType: "tcp4", srcIP: "10.0.1.10", dstIP: "10.0.2.20", srcPort: 42099, dstPort: 5201,
 	}] = &managedFlowRule{ruleID: 900, targetQueue: 1, steeredAt: now, steeredSnap: 2}
 	b.stateMu.Unlock()
-	execer.activeRules["ge-0-0-1"][900] = []string{"-N", "ge-0-0-1", "synthetic"}
+	nic.activeRules["ge-0-0-1"][900] = fakeSteerRule{iface: "ge-0-0-1", queue: 1}
 
 	status = healthyStatus(makeBoundBindings("ge-0-0-1", 3), []dpuserspace.FlowWorkerStatus{
 		makeTCP4Row("ge-0-0-1", 1, steeredPort, 5201, stepBytes),
@@ -1275,11 +1326,11 @@ func TestFlowSteering_CooldownPreventsOscillationAndReplacesOldRuleAfterExpiry(t
 	status.HelperStatusObservationSequence = 4
 	b.tick(context.Background())
 
-	if got := execer.activeRuleIDs("ge-0-0-1"); !reflect.DeepEqual(got, []uint32{firstRuleID, 900}) {
+	if got := nic.activeRuleIDs("ge-0-0-1"); !reflect.DeepEqual(got, []uint32{firstRuleID, 900}) {
 		t.Fatalf("cooldown violated! active rules = %v, want [%d 900]", got, firstRuleID)
 	}
 
-	callsBefore := len(execer.snapshotCalls())
+	callsBefore := len(nic.snapshotCalls())
 	now = now.Add(5 * time.Second)
 	status = healthyStatus(makeBoundBindings("ge-0-0-1", 3), []dpuserspace.FlowWorkerStatus{
 		makeTCP4Row("ge-0-0-1", 1, steeredPort, 5201, stepBytes*40),
@@ -1288,26 +1339,25 @@ func TestFlowSteering_CooldownPreventsOscillationAndReplacesOldRuleAfterExpiry(t
 	status.HelperStatusObservationSequence = 5
 	b.tick(context.Background())
 
-	newCalls := execer.snapshotCalls()[callsBefore:]
+	newCalls := nic.snapshotCalls()[callsBefore:]
 	if len(newCalls) != 2 {
-		t.Fatalf("post-cooldown re-steer want 2 ethtool calls (delete old + add new), got %v", newCalls)
+		t.Fatalf("post-cooldown re-steer want 2 NIC calls (delete old + add new), got %+v", newCalls)
 	}
-	if !reflect.DeepEqual(newCalls[0], []string{"-N", "ge-0-0-1", "delete", strconv.FormatUint(uint64(firstRuleID), 10)}) {
-		t.Fatalf("first call must delete old rule %d, got %v", firstRuleID, newCalls[0])
+	if newCalls[0].op != "delete" || newCalls[0].iface != "ge-0-0-1" || newCalls[0].ruleID != firstRuleID {
+		t.Fatalf("first call must delete old rule %d, got %+v", firstRuleID, newCalls[0])
 	}
-	if newCalls[1][0] != "-N" || newCalls[1][2] != "flow-type" {
-		t.Fatalf("second call must insert replacement rule, got %v", newCalls[1])
+	if newCalls[1].op != "add" || newCalls[1].iface != "ge-0-0-1" {
+		t.Fatalf("second call must insert replacement rule, got %+v", newCalls[1])
 	}
 }
 
 func TestFlowSteering_MaxRuleCap128Enforced(t *testing.T) {
-	execer := newFakeFlowSteerExecutor()
-	execer.queues["ge-0-0-1"] = 4
-	execer.ethtoolK["ge-0-0-1"] = []byte("ntuple-filters: on\n")
+	nic := newFakeFlowSteerNIC()
+	nic.setSupported("ge-0-0-1", 4, false)
 
 	now := time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC)
 	var status dpuserspace.ProcessStatus
-	b := newFlowSteeringBalancer(execer, func() (dpuserspace.ProcessStatus, error) {
+	b := newFlowSteeringBalancer(nic, func() (dpuserspace.ProcessStatus, error) {
 		return status, nil
 	})
 	b.nowFn = func() time.Time { return now }
@@ -1348,19 +1398,18 @@ func TestFlowSteering_MaxRuleCap128Enforced(t *testing.T) {
 	if ruleCount != flowSteerMaxRulesPerIface {
 		t.Fatalf("managed rule count = %d, want capped at %d", ruleCount, flowSteerMaxRulesPerIface)
 	}
-	if added := len(execer.activeRuleIDs("ge-0-0-1")); added != 1 {
+	if added := len(nic.activeRuleIDs("ge-0-0-1")); added != 1 {
 		t.Fatalf("expected exactly 1 newly installed rule to reach cap 128, got %d", added)
 	}
 }
 
 func TestFlowSteering_VLANSubinterfaceMapsToParentWithoutVLANArg(t *testing.T) {
-	execer := newFakeFlowSteerExecutor()
-	execer.queues["ge-0-0-2"] = 2
-	execer.ethtoolK["ge-0-0-2"] = []byte("ntuple-filters: on\n")
+	nic := newFakeFlowSteerNIC()
+	nic.setSupported("ge-0-0-2", 2, false)
 
 	now := time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC)
 	var status dpuserspace.ProcessStatus
-	b := newFlowSteeringBalancer(execer, func() (dpuserspace.ProcessStatus, error) {
+	b := newFlowSteeringBalancer(nic, func() (dpuserspace.ProcessStatus, error) {
 		return status, nil
 	})
 	b.nowFn = func() time.Time { return now }
@@ -1382,84 +1431,73 @@ func TestFlowSteering_VLANSubinterfaceMapsToParentWithoutVLANArg(t *testing.T) {
 	status.HelperStatusObservationSequence = 2
 	b.tick(context.Background())
 
-	ids := execer.activeRuleIDs("ge-0-0-2")
+	ids := nic.activeRuleIDs("ge-0-0-2")
 	if len(ids) != 1 {
 		t.Fatalf("expected 1 rule on parent physical netdev ge-0-0-2, got %v", ids)
 	}
-	argv := execer.activeRules["ge-0-0-2"][ids[0]]
-	if argv[1] != "ge-0-0-2" {
-		t.Fatalf("rule must target physical parent ge-0-0-2, got %v", argv)
+	rule := nic.activeRules["ge-0-0-2"][ids[0]]
+	if rule.iface != "ge-0-0-2" {
+		t.Fatalf("rule must target physical parent ge-0-0-2, got %+v", rule)
 	}
-	for _, tok := range argv {
-		if strings.EqualFold(tok, "vlan") {
-			t.Fatalf("mlx5_core rejects vlan arg in ethtool -N; argv must never include vlan: %v", argv)
-		}
+	// Verify binary encoding sets zero FLOW_EXT / vlan_tci bytes.
+	buf, err := encodeRxNFCInsert(rule.tuple, rule.queue, ids[0])
+	if err != nil {
+		t.Fatalf("encodeRxNFCInsert error: %v", err)
+	}
+	if ft := binary.NativeEndian.Uint32(buf[ethtoolFSFlowTypeOff : ethtoolFSFlowTypeOff+4]); ft != ethtoolTCPV4Flow {
+		t.Fatalf("encoded flow_type = 0x%x, want TCP_V4_FLOW without FLOW_EXT", ft)
 	}
 }
 
 func TestFlowSteering_AllFourFlowTypesAndTupleValidation(t *testing.T) {
 	cases := []struct {
-		name     string
-		input    dpuserspace.FlowTupleStatus
-		wantOK   bool
-		wantArgs []string
+		name         string
+		input        dpuserspace.FlowTupleStatus
+		wantOK       bool
+		wantFlowType uint32
+		wantSrcIP    string
+		wantDstIP    string
 	}{
 		{
 			name: "tcp4",
 			input: dpuserspace.FlowTupleStatus{
-				AddrFamily: syscall.AF_INET, Protocol: syscall.IPPROTO_TCP,
+				AddrFamily: unix.AF_INET, Protocol: unix.IPPROTO_TCP,
 				SrcIP: "10.0.61.102", DstIP: "172.16.80.200", SrcPort: 45120, DstPort: 5201,
 			},
-			wantOK: true,
-			wantArgs: []string{
-				"-N", "ge-0-0-1", "flow-type", "tcp4",
-				"src-ip", "10.0.61.102", "dst-ip", "172.16.80.200",
-				"src-port", "45120", "dst-port", "5201", "action", "3",
-			},
+			wantOK: true, wantFlowType: ethtoolTCPV4Flow,
+			wantSrcIP: "10.0.61.102", wantDstIP: "172.16.80.200",
 		},
 		{
 			name: "udp4",
 			input: dpuserspace.FlowTupleStatus{
-				AddrFamily: syscall.AF_INET, Protocol: syscall.IPPROTO_UDP,
+				AddrFamily: unix.AF_INET, Protocol: unix.IPPROTO_UDP,
 				SrcIP: "192.0.2.1", DstIP: "198.51.100.2", SrcPort: 50000, DstPort: 5201,
 			},
-			wantOK: true,
-			wantArgs: []string{
-				"-N", "ge-0-0-1", "flow-type", "udp4",
-				"src-ip", "192.0.2.1", "dst-ip", "198.51.100.2",
-				"src-port", "50000", "dst-port", "5201", "action", "3",
-			},
+			wantOK: true, wantFlowType: ethtoolUDPV4Flow,
+			wantSrcIP: "192.0.2.1", wantDstIP: "198.51.100.2",
 		},
 		{
 			name: "tcp6",
 			input: dpuserspace.FlowTupleStatus{
-				AddrFamily: syscall.AF_INET6, Protocol: syscall.IPPROTO_TCP,
+				AddrFamily: unix.AF_INET6, Protocol: unix.IPPROTO_TCP,
 				SrcIP: "2001:db8:0:0::1", DstIP: "2001:db8:1::2", SrcPort: 55000, DstPort: 5201,
 			},
-			wantOK: true,
-			wantArgs: []string{
-				"-N", "ge-0-0-1", "flow-type", "tcp6",
-				"src-ip", "2001:db8::1", "dst-ip", "2001:db8:1::2",
-				"src-port", "55000", "dst-port", "5201", "action", "3",
-			},
+			wantOK: true, wantFlowType: ethtoolTCPV6Flow,
+			wantSrcIP: "2001:db8::1", wantDstIP: "2001:db8:1::2",
 		},
 		{
 			name: "udp6",
 			input: dpuserspace.FlowTupleStatus{
-				AddrFamily: syscall.AF_INET6, Protocol: syscall.IPPROTO_UDP,
+				AddrFamily: unix.AF_INET6, Protocol: unix.IPPROTO_UDP,
 				SrcIP: "fd00::10", DstIP: "fd00::20", SrcPort: 60000, DstPort: 5201,
 			},
-			wantOK: true,
-			wantArgs: []string{
-				"-N", "ge-0-0-1", "flow-type", "udp6",
-				"src-ip", "fd00::10", "dst-ip", "fd00::20",
-				"src-port", "60000", "dst-port", "5201", "action", "3",
-			},
+			wantOK: true, wantFlowType: ethtoolUDPV6Flow,
+			wantSrcIP: "fd00::10", wantDstIP: "fd00::20",
 		},
 		{
 			name: "reject_icmp",
 			input: dpuserspace.FlowTupleStatus{
-				AddrFamily: syscall.AF_INET, Protocol: syscall.IPPROTO_ICMP,
+				AddrFamily: unix.AF_INET, Protocol: unix.IPPROTO_ICMP,
 				SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 1, DstPort: 1,
 			},
 			wantOK: false,
@@ -1467,7 +1505,7 @@ func TestFlowSteering_AllFourFlowTypesAndTupleValidation(t *testing.T) {
 		{
 			name: "reject_zero_port",
 			input: dpuserspace.FlowTupleStatus{
-				AddrFamily: syscall.AF_INET, Protocol: syscall.IPPROTO_TCP,
+				AddrFamily: unix.AF_INET, Protocol: unix.IPPROTO_TCP,
 				SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 0, DstPort: 5201,
 			},
 			wantOK: false,
@@ -1475,7 +1513,7 @@ func TestFlowSteering_AllFourFlowTypesAndTupleValidation(t *testing.T) {
 		{
 			name: "reject_unspecified_v4",
 			input: dpuserspace.FlowTupleStatus{
-				AddrFamily: syscall.AF_INET, Protocol: syscall.IPPROTO_TCP,
+				AddrFamily: unix.AF_INET, Protocol: unix.IPPROTO_TCP,
 				SrcIP: "0.0.0.0", DstIP: "10.0.0.2", SrcPort: 1234, DstPort: 5201,
 			},
 			wantOK: false,
@@ -1483,7 +1521,7 @@ func TestFlowSteering_AllFourFlowTypesAndTupleValidation(t *testing.T) {
 		{
 			name: "reject_unspecified_v6",
 			input: dpuserspace.FlowTupleStatus{
-				AddrFamily: syscall.AF_INET6, Protocol: syscall.IPPROTO_UDP,
+				AddrFamily: unix.AF_INET6, Protocol: unix.IPPROTO_UDP,
 				SrcIP: "::", DstIP: "2001:db8::2", SrcPort: 1234, DstPort: 5201,
 			},
 			wantOK: false,
@@ -1491,7 +1529,7 @@ func TestFlowSteering_AllFourFlowTypesAndTupleValidation(t *testing.T) {
 		{
 			name: "reject_family_mismatch",
 			input: dpuserspace.FlowTupleStatus{
-				AddrFamily: syscall.AF_INET6, Protocol: syscall.IPPROTO_TCP,
+				AddrFamily: unix.AF_INET6, Protocol: unix.IPPROTO_TCP,
 				SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 1234, DstPort: 5201,
 			},
 			wantOK: false,
@@ -1499,7 +1537,7 @@ func TestFlowSteering_AllFourFlowTypesAndTupleValidation(t *testing.T) {
 		{
 			name: "reject_v4_mapped_v6",
 			input: dpuserspace.FlowTupleStatus{
-				AddrFamily: syscall.AF_INET6, Protocol: syscall.IPPROTO_TCP,
+				AddrFamily: unix.AF_INET6, Protocol: unix.IPPROTO_TCP,
 				SrcIP: "::ffff:10.0.0.1", DstIP: "::ffff:10.0.0.2", SrcPort: 1234, DstPort: 5201,
 			},
 			wantOK: false,
@@ -1515,29 +1553,36 @@ func TestFlowSteering_AllFourFlowTypesAndTupleValidation(t *testing.T) {
 			if !ok {
 				return
 			}
-			gotArgs := buildEthtoolSteerArgs("ge-0-0-1", tup, 3)
-			if !reflect.DeepEqual(gotArgs, tc.wantArgs) {
-				t.Fatalf("argv = %v, want %v", gotArgs, tc.wantArgs)
+			if tup.srcIP != tc.wantSrcIP || tup.dstIP != tc.wantDstIP {
+				t.Fatalf("canonical IPs = (%s, %s), want (%s, %s)", tup.srcIP, tup.dstIP, tc.wantSrcIP, tc.wantDstIP)
+			}
+			buf, err := encodeRxNFCInsert(tup, 3, 100)
+			if err != nil {
+				t.Fatalf("encodeRxNFCInsert error: %v", err)
+			}
+			if got := binary.NativeEndian.Uint32(buf[ethtoolFSFlowTypeOff : ethtoolFSFlowTypeOff+4]); got != tc.wantFlowType {
+				t.Fatalf("encoded flow_type = 0x%x, want 0x%x", got, tc.wantFlowType)
+			}
+			if got := binary.NativeEndian.Uint64(buf[ethtoolFSRingCookieOff : ethtoolFSRingCookieOff+8]); got != 3 {
+				t.Fatalf("encoded ring_cookie = %d, want 3", got)
 			}
 		})
 	}
 }
 
 func TestFlowSteering_KillSwitchInterfaceRemovalAndStopDeleteOnlyOwnedRules(t *testing.T) {
-	setup := func(t *testing.T) (*fakeFlowSteerExecutor, *flowSteeringBalancer, uint32, uint32) {
+	setup := func(t *testing.T) (*fakeFlowSteerNIC, *flowSteeringBalancer, uint32, uint32) {
 		t.Helper()
-		execer := newFakeFlowSteerExecutor()
-		execer.queues["ge-0-0-1"] = 2
-		execer.queues["ge-0-0-2"] = 2
-		execer.ethtoolK["ge-0-0-1"] = []byte("ntuple-filters: on\n")
-		execer.ethtoolK["ge-0-0-2"] = []byte("ntuple-filters: on\n")
-		execer.activeRules["ge-0-0-1"] = map[uint32][]string{999: {"external"}}
-		execer.activeRules["ge-0-0-2"] = map[uint32][]string{998: {"external"}}
+		nic := newFakeFlowSteerNIC()
+		nic.setSupported("ge-0-0-1", 2, false)
+		nic.setSupported("ge-0-0-2", 2, false)
+		nic.activeRules["ge-0-0-1"] = map[uint32]fakeSteerRule{999: {iface: "ge-0-0-1"}}
+		nic.activeRules["ge-0-0-2"] = map[uint32]fakeSteerRule{998: {iface: "ge-0-0-2"}}
 
 		now := time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC)
 		const stepBytes = uint64(20_000_000)
 		var status dpuserspace.ProcessStatus
-		b := newFlowSteeringBalancer(execer, func() (dpuserspace.ProcessStatus, error) {
+		b := newFlowSteeringBalancer(nic, func() (dpuserspace.ProcessStatus, error) {
 			return status, nil
 		})
 		b.nowFn = func() time.Time { return now }
@@ -1560,52 +1605,52 @@ func TestFlowSteering_KillSwitchInterfaceRemovalAndStopDeleteOnlyOwnedRules(t *t
 		status = makeStatus(2)
 		b.tick(context.Background())
 
-		ids1 := execer.activeRuleIDs("ge-0-0-1")
-		ids2 := execer.activeRuleIDs("ge-0-0-2")
+		ids1 := nic.activeRuleIDs("ge-0-0-1")
+		ids2 := nic.activeRuleIDs("ge-0-0-2")
 		if len(ids1) != 2 || len(ids2) != 2 {
 			t.Fatalf("setup failed: active rules ge-0-0-1=%v ge-0-0-2=%v", ids1, ids2)
 		}
-		return execer, b, ids1[0], ids2[0]
+		return nic, b, ids1[0], ids2[0]
 	}
 
 	t.Run("rss_disabled_kill_switch", func(t *testing.T) {
-		execer, b, _, _ := setup(t)
+		nic, b, _, _ := setup(t)
 		b.Reconcile(false, 2, []string{"ge-0-0-1", "ge-0-0-2"})
-		b.tick(context.Background()) // drain pendingDeletes off-lock
-		if got := execer.activeRuleIDs("ge-0-0-1"); !reflect.DeepEqual(got, []uint32{999}) {
+		b.tick(context.Background())
+		if got := nic.activeRuleIDs("ge-0-0-1"); !reflect.DeepEqual(got, []uint32{999}) {
 			t.Fatalf("ge-0-0-1 active rules = %v, want only external [999]", got)
 		}
-		if got := execer.activeRuleIDs("ge-0-0-2"); !reflect.DeepEqual(got, []uint32{998}) {
+		if got := nic.activeRuleIDs("ge-0-0-2"); !reflect.DeepEqual(got, []uint32{998}) {
 			t.Fatalf("ge-0-0-2 active rules = %v, want only external [998]", got)
 		}
 	})
 
 	t.Run("workers_reduced_to_1", func(t *testing.T) {
-		execer, b, _, _ := setup(t)
+		nic, b, _, _ := setup(t)
 		b.Reconcile(true, 1, []string{"ge-0-0-1", "ge-0-0-2"})
 		b.tick(context.Background())
-		if got := execer.activeRuleIDs("ge-0-0-1"); !reflect.DeepEqual(got, []uint32{999}) {
+		if got := nic.activeRuleIDs("ge-0-0-1"); !reflect.DeepEqual(got, []uint32{999}) {
 			t.Fatalf("workers=1 ge-0-0-1 active rules = %v, want [999]", got)
 		}
-		if got := execer.activeRuleIDs("ge-0-0-2"); !reflect.DeepEqual(got, []uint32{998}) {
+		if got := nic.activeRuleIDs("ge-0-0-2"); !reflect.DeepEqual(got, []uint32{998}) {
 			t.Fatalf("workers=1 ge-0-0-2 active rules = %v, want [998]", got)
 		}
 	})
 
 	t.Run("interface_removed_from_allowlist", func(t *testing.T) {
-		execer, b, owned1, _ := setup(t)
+		nic, b, owned1, _ := setup(t)
 		b.Reconcile(true, 2, []string{"ge-0-0-1"})
 		b.tick(context.Background())
-		if got := execer.activeRuleIDs("ge-0-0-1"); !reflect.DeepEqual(got, []uint32{owned1, 999}) {
+		if got := nic.activeRuleIDs("ge-0-0-1"); !reflect.DeepEqual(got, []uint32{owned1, 999}) {
 			t.Fatalf("retained ge-0-0-1 active rules = %v, want [%d 999]", got, owned1)
 		}
-		if got := execer.activeRuleIDs("ge-0-0-2"); !reflect.DeepEqual(got, []uint32{998}) {
+		if got := nic.activeRuleIDs("ge-0-0-2"); !reflect.DeepEqual(got, []uint32{998}) {
 			t.Fatalf("removed ge-0-0-2 active rules = %v, want only external [998]", got)
 		}
 	})
 
 	t.Run("stop_cleans_up_and_joins_goroutine", func(t *testing.T) {
-		execer, b, _, _ := setup(t)
+		nic, b, _, _ := setup(t)
 		b.tickInterval = 5 * time.Millisecond
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -1615,47 +1660,46 @@ func TestFlowSteering_KillSwitchInterfaceRemovalAndStopDeleteOnlyOwnedRules(t *t
 		b.Stop()
 		b.Stop() // idempotent
 
-		if got := execer.activeRuleIDs("ge-0-0-1"); !reflect.DeepEqual(got, []uint32{999}) {
+		if got := nic.activeRuleIDs("ge-0-0-1"); !reflect.DeepEqual(got, []uint32{999}) {
 			t.Fatalf("after Stop ge-0-0-1 active rules = %v, want [999]", got)
 		}
-		if got := execer.activeRuleIDs("ge-0-0-2"); !reflect.DeepEqual(got, []uint32{998}) {
+		if got := nic.activeRuleIDs("ge-0-0-2"); !reflect.DeepEqual(got, []uint32{998}) {
 			t.Fatalf("after Stop ge-0-0-2 active rules = %v, want [998]", got)
 		}
 		b.Reconcile(true, 2, []string{"ge-0-0-1"})
 		b.tick(context.Background())
-		if got := execer.activeRuleIDs("ge-0-0-1"); !reflect.DeepEqual(got, []uint32{999}) {
+		if got := nic.activeRuleIDs("ge-0-0-1"); !reflect.DeepEqual(got, []uint32{999}) {
 			t.Fatalf("late Reconcile/tick after Stop modified rules: %v", got)
 		}
 	})
 }
 
 // FAIL-ON-REVERT (Seats 1 & 3 Findings 2 & 3):
-//  1. Reconcile() MUST NOT block when tick() is stuck inside an ethtool call
-//     (proving stateMu is never held across subprocesses so applySem cannot wedge).
+//  1. Reconcile() MUST NOT block when tick() is stuck inside an ioctl call
+//     (proving stateMu is never held across I/O so applySem cannot wedge).
 //  2. stopFlowSteeringWithBudget(0) MUST return false immediately and latch
 //     shutdown so Run()'s subsequent defer d.stopFlowSteering() is a 0 ns no-op (#19108).
 func TestFlowSteering_NonBlockingReconcileAndBoundedShutdown19108(t *testing.T) {
-	inEthtool := make(chan struct{}, 1)
-	releaseEthtool := make(chan struct{})
+	inIoctl := make(chan struct{}, 1)
+	releaseIoctl := make(chan struct{})
 	var releaseOnce sync.Once
-	unblock := func() { releaseOnce.Do(func() { close(releaseEthtool) }) }
+	unblock := func() { releaseOnce.Do(func() { close(releaseIoctl) }) }
 	t.Cleanup(unblock)
 
-	execer := newFakeFlowSteerExecutor()
-	execer.queues["ge-0-0-1"] = 2
-	execer.ethtoolK["ge-0-0-1"] = []byte("ntuple-filters: on\n")
-	execer.onRun = func(ctx context.Context, args []string) {
+	nic := newFakeFlowSteerNIC()
+	nic.setSupported("ge-0-0-1", 2, false)
+	nic.onCall = func(ctx context.Context, _ fakeNICCall) {
 		select {
-		case inEthtool <- struct{}{}:
+		case inIoctl <- struct{}{}:
 		default:
 		}
 		select {
-		case <-releaseEthtool:
+		case <-releaseIoctl:
 		case <-ctx.Done():
 		}
 	}
 
-	b := newFlowSteeringBalancer(execer, func() (dpuserspace.ProcessStatus, error) {
+	b := newFlowSteeringBalancer(nic, func() (dpuserspace.ProcessStatus, error) {
 		return healthyStatus(makeBoundBindings("ge-0-0-1", 2), nil), nil
 	})
 	b.tickInterval = 5 * time.Millisecond
@@ -1669,27 +1713,23 @@ func TestFlowSteering_NonBlockingReconcileAndBoundedShutdown19108(t *testing.T) 
 	}
 	d.reconcileFlowSteering(true, 2, []string{"ge-0-0-1"})
 
-	// Wait for the background goroutine to block inside runEthtool.
 	select {
-	case <-inEthtool:
+	case <-inIoctl:
 	case <-time.After(time.Second):
-		t.Fatal("background goroutine never entered runEthtool")
+		t.Fatal("background goroutine never entered NIC ioctl")
 	}
 
-	// 1. Reconcile() under applySem must return immediately without blocking on ethtool!
 	reconcileStart := time.Now()
 	d.reconcileFlowSteering(false, 2, []string{"ge-0-0-1"})
 	if elapsed := time.Since(reconcileStart); elapsed > 50*time.Millisecond {
-		t.Fatalf("Reconcile() blocked for %v while ethtool was in flight (stateMu held across I/O!)", elapsed)
+		t.Fatalf("Reconcile() blocked for %v while ioctl was in flight (stateMu held across I/O!)", elapsed)
 	}
 
-	// 2. Budget==0 stopFlowSteeringWithBudget must return false in ~0ns and latch
-	// so Run()'s defensive defer d.stopFlowSteering() does not re-wait (#19108).
 	stopStart := time.Now()
 	if ok := d.stopFlowSteeringWithBudget(0); ok {
 		t.Fatal("stopFlowSteeringWithBudget(0) returned true with exhausted budget")
 	}
-	d.stopFlowSteering() // simulates Run()'s defer after runShutdownSequence timed out!
+	d.stopFlowSteering()
 	if elapsed := time.Since(stopStart); elapsed > 50*time.Millisecond {
 		t.Fatalf("stopFlowSteeringWithBudget(0) + deferred stopFlowSteering took %v (#19108)", elapsed)
 	}
@@ -1722,7 +1762,6 @@ func TestDaemonFlowSteeringLifecycle_UnwrapAndBootstrapSafety(t *testing.T) {
 	nilDaemon.cancelFlowSteering()
 	nilDaemon.stopFlowSteering()
 
-	// Wrapped RuntimeDataPlane implementing dataplane.LiveUnwrapper must resolve!
 	d := &Daemon{}
 	wantStatus := dpuserspace.ProcessStatus{PID: 4242, CtrlEnabled: true}
 	d.dpCell.Store(&dpSlot{v: fakeLiveUnwrapperDP{inner: fakeUserspaceStatusOnly{status: wantStatus}}})
@@ -1734,13 +1773,14 @@ func TestDaemonFlowSteeringLifecycle_UnwrapAndBootstrapSafety(t *testing.T) {
 		t.Fatalf("userspaceDataplaneStatus = %+v, want PID=4242 CtrlEnabled=true", gotStatus)
 	}
 
-	// Inject fake balancer and verify cancelFlowSteering + stopFlowSteering clean up.
-	execer := newFakeFlowSteerExecutor()
-	execer.queues["ge-0-0-1"] = 2
-	execer.ethtoolK["ge-0-0-1"] = []byte("ntuple-filters: on\n")
-	execer.activeRules["ge-0-0-1"] = map[uint32][]string{101: {"managed"}, 999: {"external"}}
+	nic := newFakeFlowSteerNIC()
+	nic.setSupported("ge-0-0-1", 2, false)
+	nic.activeRules["ge-0-0-1"] = map[uint32]fakeSteerRule{
+		101: {iface: "ge-0-0-1", queue: 1},
+		999: {iface: "ge-0-0-1", queue: 0},
+	}
 
-	b := newFlowSteeringBalancer(execer, func() (dpuserspace.ProcessStatus, error) {
+	b := newFlowSteeringBalancer(nic, func() (dpuserspace.ProcessStatus, error) {
 		return dpuserspace.ProcessStatus{}, errFlowSteerNoUserspaceDP
 	})
 	b.tickInterval = 5 * time.Millisecond
@@ -1758,7 +1798,7 @@ func TestDaemonFlowSteeringLifecycle_UnwrapAndBootstrapSafety(t *testing.T) {
 	d.cancelFlowSteering()
 	d.stopFlowSteering()
 
-	if got := execer.activeRuleIDs("ge-0-0-1"); !reflect.DeepEqual(got, []uint32{999}) {
+	if got := nic.activeRuleIDs("ge-0-0-1"); !reflect.DeepEqual(got, []uint32{999}) {
 		t.Fatalf("stopFlowSteering active rules = %v, want only external [999]", got)
 	}
 	d.reconcileFlowSteering(true, 2, []string{"ge-0-0-1"})
@@ -1768,47 +1808,51 @@ func TestDaemonFlowSteeringLifecycle_UnwrapAndBootstrapSafety(t *testing.T) {
 }
 
 func TestFlowSteering_MidProbeDisablePreventsEthtoolKAndConcurrentStopJoins(t *testing.T) {
-	t.Run("mid_probe_disable_prevents_ethtool_K", func(t *testing.T) {
-		execer := newFakeFlowSteerExecutor()
-		execer.queues["ge-0-0-1"] = 2
-		execer.ethtoolK["ge-0-0-1"] = []byte("Features for ge-0-0-1:\nntuple-filters: off\n")
-
+	t.Run("mid_probe_disable_prevents_sfeatures", func(t *testing.T) {
+		// Use the real ioctlFlowSteerNIC wired to fakeEthtoolKernel to verify
+		// end-to-end that Reconcile(false) landing during GFEATURES aborts
+		// BEFORE ETHTOOL_SFEATURES!
+		k := newMlx5FakeKernel(false)
 		var b *flowSteeringBalancer
-		execer.onRun = func(ctx context.Context, args []string) {
-			if len(args) >= 2 && args[0] == "-k" {
-				// Simulate Reconcile(false) landing while `ethtool -k` is in flight!
+		k.onIoctl = func(cmd uint32, _ string, _ []byte) error {
+			if cmd == ethtoolGFeatures {
 				b.Reconcile(false, 2, []string{"ge-0-0-1"})
 			}
+			return nil
+		}
+		nic := &ioctlFlowSteerNIC{
+			ioctlFn:      k.handle,
+			queueCountFn: func(string) (int, error) { return 2, nil },
 		}
 
-		b = newFlowSteeringBalancer(execer, func() (dpuserspace.ProcessStatus, error) {
+		b = newFlowSteeringBalancer(nic, func() (dpuserspace.ProcessStatus, error) {
 			return healthyStatus(makeBoundBindings("ge-0-0-1", 2), nil), nil
 		})
 		b.Reconcile(true, 2, []string{"ge-0-0-1"})
 		b.tick(context.Background())
 
-		for _, c := range execer.snapshotCalls() {
-			if c[0] == "-K" {
-				t.Fatalf("ethtool -K ntuple on must not run after Reconcile(false) mid-probe: %v", execer.snapshotCalls())
-			}
+		if slices.Contains(k.cmds, uint32(ethtoolSFeatures)) {
+			t.Fatalf("ETHTOOL_SFEATURES must not run after Reconcile(false) mid-probe: cmds=%#x", k.cmds)
+		}
+		if k.active[38] {
+			t.Fatal("rx-ntuple-filter must stay off after mid-probe Reconcile(false)")
 		}
 	})
 
 	t.Run("concurrent_stop_both_wait_for_goroutine_exit", func(t *testing.T) {
-		inEthtool := make(chan struct{}, 1)
+		inIoctl := make(chan struct{}, 1)
 		release := make(chan struct{})
-		execer := newFakeFlowSteerExecutor()
-		execer.queues["ge-0-0-1"] = 2
-		execer.ethtoolK["ge-0-0-1"] = []byte("ntuple-filters: on\n")
-		execer.onRun = func(ctx context.Context, args []string) {
+		nic := newFakeFlowSteerNIC()
+		nic.setSupported("ge-0-0-1", 2, false)
+		nic.onCall = func(_ context.Context, _ fakeNICCall) {
 			select {
-			case inEthtool <- struct{}{}:
+			case inIoctl <- struct{}{}:
 			default:
 			}
 			<-release // deliberately ignores ctx so goroutine stays alive until release!
 		}
 
-		b := newFlowSteeringBalancer(execer, func() (dpuserspace.ProcessStatus, error) {
+		b := newFlowSteeringBalancer(nic, func() (dpuserspace.ProcessStatus, error) {
 			return healthyStatus(makeBoundBindings("ge-0-0-1", 2), nil), nil
 		})
 		b.tickInterval = 5 * time.Millisecond
@@ -1818,9 +1862,9 @@ func TestFlowSteering_MidProbeDisablePreventsEthtoolKAndConcurrentStopJoins(t *t
 		b.Start(ctx)
 
 		select {
-		case <-inEthtool:
+		case <-inIoctl:
 		case <-time.After(time.Second):
-			t.Fatal("goroutine did not enter runEthtool")
+			t.Fatal("goroutine did not enter NIC ioctl")
 		}
 
 		done1 := make(chan bool, 1)
@@ -1828,7 +1872,6 @@ func TestFlowSteering_MidProbeDisablePreventsEthtoolKAndConcurrentStopJoins(t *t
 		go func() { done1 <- b.StopWithBudget(time.Second) }()
 		go func() { done2 <- b.StopWithBudget(time.Second) }()
 
-		// Neither StopWithBudget caller may return before the goroutine actually exits!
 		select {
 		case <-done1:
 			t.Fatal("caller 1 returned before goroutine exited")
@@ -1845,15 +1888,11 @@ func TestFlowSteering_MidProbeDisablePreventsEthtoolKAndConcurrentStopJoins(t *t
 }
 
 func TestDaemonFlowSteering_BootstrapDisarmAndApplyTailNilDataplaneGate(t *testing.T) {
-	// Verify bootstrap.go calls reconcileFlowSteering(false, 0, nil) cleanly
-	// without panicking or latching flowSteeringStopped (so re-enable works after
-	// exiting bootstrap).
-	execer := newFakeFlowSteerExecutor()
-	execer.queues["ge-0-0-1"] = 2
-	execer.ethtoolK["ge-0-0-1"] = []byte("ntuple-filters: on\n")
-	execer.activeRules["ge-0-0-1"] = map[uint32][]string{101: {"managed"}}
+	nic := newFakeFlowSteerNIC()
+	nic.setSupported("ge-0-0-1", 2, false)
+	nic.activeRules["ge-0-0-1"] = map[uint32]fakeSteerRule{101: {iface: "ge-0-0-1", queue: 1}}
 
-	b := newFlowSteeringBalancer(execer, func() (dpuserspace.ProcessStatus, error) {
+	b := newFlowSteeringBalancer(nic, func() (dpuserspace.ProcessStatus, error) {
 		return dpuserspace.ProcessStatus{}, errFlowSteerNoUserspaceDP
 	})
 	b.Reconcile(true, 2, []string{"ge-0-0-1"})
@@ -1866,20 +1905,16 @@ func TestDaemonFlowSteering_BootstrapDisarmAndApplyTailNilDataplaneGate(t *testi
 	b.stateMu.Unlock()
 
 	d := &Daemon{flowSteering: b}
-	// Disarm as enterBootstrapModeWithLifeline does:
 	d.reconcileFlowSteering(false, 0, nil)
 	b.tick(context.Background())
 
-	if got := execer.activeRuleIDs("ge-0-0-1"); len(got) != 0 {
+	if got := nic.activeRuleIDs("ge-0-0-1"); len(got) != 0 {
 		t.Fatalf("bootstrap disarm did not delete managed rules: %v", got)
 	}
 	if d.flowSteeringStopped {
 		t.Fatal("bootstrap disarm must NOT permanently latch flowSteeringStopped")
 	}
 
-	// Verify daemon_apply_tail.go nil-dataplane gate: calling reconcileFlowSteering
-	// with enabled=(true && d.dataplane()!=nil) when d.dataplane()==nil keeps
-	// flowSteering nil on a fresh Daemon.
 	d2 := &Daemon{}
 	d2.reconcileFlowSteering(true && d2.dataplane() != nil, 6, []string{"ge-0-0-1"})
 	if d2.flowSteering != nil {

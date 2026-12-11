@@ -1,6 +1,6 @@
 // Package daemon implements the xpf daemon lifecycle.
 //
-// This file implements hardware ethtool -N / ntuple elephant-flow RX-ring
+// This file implements hardware SIOCETHTOOL ntuple elephant-flow RX-ring
 // balancing for the userspace AF_XDP dataplane.
 //
 // On multi-queue NICs with AF_XDP zero-copy (e.g. mlx5_core ConnectX-6 with
@@ -10,23 +10,25 @@
 // core. Because userspace-dp replicates sessions as WorkerLocalImport across
 // all workers, merges sibling counters lock-free, keeps sessions alive across
 // worker moves, and relays FIN/RST cleanly, steering an active elephant flow
-// to a less-loaded RX ring via hardware ntuple filtering (`ethtool -N`) is
-// mid-flow safe and incurs zero dataplane hot-path cost.
+// to a less-loaded RX ring via native Linux SIOCETHTOOL ntuple ioctls is
+// mid-flow safe and incurs zero dataplane hot-path cost or subprocess forks.
 //
 // Design invariants:
-//   - Capability-probed per interface via `ethtool -k` / `-K` / `-n` — never
-//     gated on driver name (#9040). Permanent unsupported interfaces cache
-//     unsupported and incur zero further ethtool or status-socket work;
-//     transient probe failures retry with exponential backoff.
+//   - Capability-probed per interface via SIOCETHTOOL (GSSET_INFO / GSTRINGS /
+//     GFEATURES / SFEATURES / GRXCLSRLCNT / GRXCLSRLALL) — never gated on
+//     driver name (#9040). Permanent unsupported interfaces cache unsupported
+//     and incur zero further ioctl or status-socket work; transient probe
+//     failures retry with exponential backoff.
 //   - Scoped strictly to the userspace-dp binding allowlist (`rssAllowed`),
 //     matching `reapplyRSSIndirection`.
-//   - Never holds stateMu across `ethtool` subprocesses or `Status()` calls;
+//   - Never holds stateMu across SIOCETHTOOL ioctls or `Status()` calls;
 //     `Reconcile()` is strictly O(1)/in-memory so `d.applySem` can never wedge.
 //   - Deduplicates 1 Hz cached `Manager.Status()` snapshots via measurement /
 //     observation sequence + helper PID, and skips GC/rebalancing on stale,
 //     unarmed, link-cycle, or truncated snapshots.
-//   - Never passes `vlan <id>` to `ethtool -N` (mlx5_core rejects `vlan` with
-//     EINVAL and parses inner L3/L4 automatically on the parent physical netdev).
+//   - Never sets FLOW_EXT / vlan_tci in RX flow specs (mlx5_core rejects VLAN
+//     matching with EINVAL and parses inner L3/L4 automatically on the parent
+//     physical netdev).
 //   - Tracks only rule IDs installed by this balancer (capped at 128 per
 //     interface) and deletes ONLY daemon-owned rules on flow GC, unbound/shrink
 //     purge, ineffective-rule eviction, interface removal, kill switch, or
@@ -39,7 +41,6 @@ import (
 	"log/slog"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -132,10 +133,10 @@ type ifaceMoveBatch struct {
 }
 
 // flowSteeringBalancer periodically inspects userspace-dp FlowWorkerMap and
-// WorkerRuntime snapshots and installs/GCs hardware `ethtool -N` ntuple rules
+// WorkerRuntime snapshots and installs/GCs hardware SIOCETHTOOL ntuple rules
 // to spread active elephant flows evenly across bound RX queues.
 type flowSteeringBalancer struct {
-	execer       flowSteerExecutor
+	nic          flowSteerNIC
 	statusFn     flowSteerStatusFn
 	nowFn        func() time.Time
 	tickInterval time.Duration
@@ -157,8 +158,8 @@ type flowSteeringBalancer struct {
 	done        chan struct{}
 
 	// stateMu guards configuration, capability cache, rate baselines, pending
-	// deletions, and managed hardware rules. NEVER held across `ethtool`
-	// subprocesses, `statusFn()`, or goroutine joins.
+	// deletions, and managed hardware rules. NEVER held across SIOCETHTOOL
+	// ioctls, `statusFn()`, or goroutine joins.
 	stateMu           sync.Mutex
 	configGen         uint64
 	enabled           bool
@@ -181,12 +182,12 @@ type flowSteeringBalancer struct {
 	pendingDeletes    []pendingRuleDelete
 }
 
-func newFlowSteeringBalancer(execer flowSteerExecutor, statusFn flowSteerStatusFn) *flowSteeringBalancer {
-	if execer == nil {
-		execer = realFlowSteerExecutor{}
+func newFlowSteeringBalancer(nic flowSteerNIC, statusFn flowSteerStatusFn) *flowSteeringBalancer {
+	if nic == nil {
+		nic = newIoctlFlowSteerNIC()
 	}
 	return &flowSteeringBalancer{
-		execer:            execer,
+		nic:               nic,
 		statusFn:          statusFn,
 		nowFn:             time.Now,
 		tickInterval:      flowSteerTickInterval,
@@ -283,7 +284,7 @@ func (b *flowSteeringBalancer) Stop() {
 }
 
 // StopWithBudget cancels the background goroutine, joins it, and deletes all
-// daemon-managed `ethtool -N` rules strictly within budget (#19108). Returns
+// daemon-managed hardware ntuple rules strictly within budget (#19108). Returns
 // true iff both goroutine join and rule cleanup finished before the deadline.
 // Keeps b.done intact so concurrent Stop callers never return before exit.
 func (b *flowSteeringBalancer) StopWithBudget(budget time.Duration) bool {
@@ -325,7 +326,7 @@ func (b *flowSteeringBalancer) StopWithBudget(budget time.Duration) bool {
 	}
 
 	// Snapshot and clear all managed + pending rules under stateMu, then run
-	// ethtool deletions off-lock under the remaining shutdown budget.
+	// rule deletions off-lock under the remaining shutdown budget.
 	b.stateMu.Lock()
 	toDelete := b.collectAllDeletesLocked()
 	b.enabled = false
@@ -347,16 +348,10 @@ func (b *flowSteeringBalancer) StopWithBudget(budget time.Duration) bool {
 		if cleanupCtx.Err() != nil {
 			return false
 		}
-		out, err := b.execer.runEthtool(cleanupCtx, "-N", del.iface, "delete", strconv.FormatUint(uint64(del.ruleID), 10))
-		if err != nil {
-			if isExecNotFound(err) {
-				slog.Warn("flow-steering: ethtool binary not found during shutdown cleanup", "iface", del.iface)
-				return true
-			}
-			if !isEthtoolRuleAbsent(err, out) {
+		if err := b.nic.deleteRule(cleanupCtx, del.iface, del.ruleID); err != nil {
+			if !isEthtoolRuleAbsentErr(err) {
 				slog.Warn("flow-steering: failed to delete ntuple rule during shutdown cleanup",
-					"iface", del.iface, "rule_id", del.ruleID, "err", err,
-					"output", strings.TrimSpace(string(out)))
+					"iface", del.iface, "rule_id", del.ruleID, "err", err)
 			}
 		}
 	}
@@ -364,7 +359,7 @@ func (b *flowSteeringBalancer) StopWithBudget(budget time.Duration) bool {
 }
 
 // Reconcile updates desired balancer config strictly in-memory under stateMu
-// (O(1), zero ethtool subprocess I/O so d.applySem can never wedge) and wakes
+// (O(1), zero ioctl I/O so d.applySem can never wedge) and wakes
 // the background goroutine via reconcileCh to perform any rule teardown or
 // interface probing asynchronously.
 func (b *flowSteeringBalancer) Reconcile(enabled bool, workers int, allowed []string) {
@@ -583,7 +578,7 @@ func (b *flowSteeringBalancer) tick(ctx context.Context) {
 	}
 
 	// Phase 4: inspect status, plan deletes and moves strictly under stateMu
-	// (ZERO ethtool calls while holding stateMu!).
+	// (ZERO ioctl calls while holding stateMu!).
 	deletesToRun, moveBatches, planGen, planSnap := b.computeTickPlan(status)
 	if ctx.Err() != nil || b.stopped.Load() {
 		return
@@ -871,7 +866,7 @@ func (b *flowSteeringBalancer) computeTickPlan(
 			continue
 		}
 
-		// Respect per-interface install backoff after prior ethtool -N errors.
+		// Respect per-interface install backoff after prior ntuple rule install errors.
 		if bo, ok := b.installBackoff[iface]; ok && now.Before(bo.nextAttempt) {
 			continue
 		}
@@ -973,7 +968,7 @@ func statusControlReady(status dpuserspace.ProcessStatus) bool {
 		return false
 	}
 	for _, reason := range status.CtrlHoldReasons {
-		if reason == "link_cycle" {
+		if strings.Contains(strings.ToLower(reason), "link cycle") || strings.EqualFold(reason, "link_cycle") {
 			return false
 		}
 	}
@@ -1035,7 +1030,7 @@ func (b *flowSteeringBalancer) validQueuesForInterface(
 	if !sawAnyBinding || len(boundQueues) == 0 {
 		return nil, nil
 	}
-	ifaceQueues, err := b.execer.readQueueCount(iface)
+	ifaceQueues, err := b.nic.readQueueCount(iface)
 	if err != nil || ifaceQueues <= 0 {
 		return nil, nil
 	}
@@ -1204,19 +1199,24 @@ func (b *flowSteeringBalancer) executeDeletesOffLock(ctx context.Context, delete
 			requeue = append(requeue, deletes[i:]...)
 			break
 		}
-		out, err := b.execer.runEthtool(ctx, "-N", del.iface, "delete", strconv.FormatUint(uint64(del.ruleID), 10))
+		err := b.nic.deleteRule(ctx, del.iface, del.ruleID)
 		if err == nil {
 			slog.Debug("flow-steering: deleted ntuple rule", "iface", del.iface, "rule_id", del.ruleID)
 			continue
 		}
-		if isEthtoolRuleAbsent(err, out) {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			requeue = append(requeue, deletes[i:]...)
+			break
+		}
+		if isEthtoolRuleAbsentErr(err) {
 			slog.Debug("flow-steering: ntuple rule already absent on delete",
 				"iface", del.iface, "rule_id", del.ruleID)
 			continue
 		}
-		if isExecNotFound(err) {
-			slog.Warn("flow-steering: ethtool binary not found during rule delete", "iface", del.iface)
-			break
+		if isEthtoolPermanentUnsupportedErr(err) {
+			slog.Warn("flow-steering: ntuple rule delete unsupported on interface, dropping delete",
+				"iface", del.iface, "rule_id", del.ruleID, "err", err)
+			continue
 		}
 		del.retries++
 		if del.retries < flowSteerMaxDeleteRetries {
@@ -1224,12 +1224,10 @@ func (b *flowSteeringBalancer) executeDeletesOffLock(ctx context.Context, delete
 			del.nextAttempt = b.now().Add(delay)
 			requeue = append(requeue, del)
 			slog.Warn("flow-steering: transient ntuple rule delete failure, scheduling retry",
-				"iface", del.iface, "rule_id", del.ruleID, "retry", del.retries,
-				"err", err, "output", strings.TrimSpace(string(out)))
+				"iface", del.iface, "rule_id", del.ruleID, "retry", del.retries, "err", err)
 		} else {
 			slog.Warn("flow-steering: dropping ntuple rule delete after max retries",
-				"iface", del.iface, "rule_id", del.ruleID, "retries", del.retries,
-				"err", err, "output", strings.TrimSpace(string(out)))
+				"iface", del.iface, "rule_id", del.ruleID, "retries", del.retries, "err", err)
 		}
 	}
 
@@ -1259,14 +1257,17 @@ func (b *flowSteeringBalancer) executeMoveBatchesOffLock(
 
 			// Re-steer replacement: delete old rule FIRST.
 			if mv.hasOldRule {
-				out, err := b.execer.runEthtool(ctx, "-N", iface, "delete", strconv.FormatUint(uint64(mv.oldRuleID), 10))
-				if err != nil {
-					if isExecNotFound(err) {
-						slog.Warn("flow-steering: ethtool binary not found during rule replace", "iface", iface)
-						b.markInterfacePermanentUnsupported(iface, planGen)
+				if err := b.nic.deleteRule(ctx, iface, mv.oldRuleID); err != nil {
+					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 						return
 					}
-					if isEthtoolRuleAbsent(err, out) {
+					if isEthtoolPermanentUnsupportedErr(err) {
+						slog.Warn("flow-steering: ntuple rule delete unsupported during replace, disabling interface",
+							"iface", iface, "rule_id", mv.oldRuleID, "err", err)
+						b.markInterfacePermanentUnsupported(iface, planGen)
+						break
+					}
+					if isEthtoolRuleAbsentErr(err) {
 						// Rule already gone from NIC: drop stale entry and proceed to install.
 						b.removeManagedRuleIfID(iface, mv.tuple, mv.oldRuleID)
 					} else {
@@ -1279,8 +1280,7 @@ func (b *flowSteeringBalancer) executeMoveBatchesOffLock(
 							nextAttempt: b.now().Add(flowSteerDeleteRetryInit),
 						})
 						slog.Warn("flow-steering: transient delete failure before re-steer; deferring replace",
-							"iface", iface, "rule_id", mv.oldRuleID, "err", err,
-							"output", strings.TrimSpace(string(out)))
+							"iface", iface, "rule_id", mv.oldRuleID, "err", err)
 						continue
 					}
 				} else {
@@ -1292,46 +1292,38 @@ func (b *flowSteeringBalancer) executeMoveBatchesOffLock(
 				return
 			}
 
-			args := buildEthtoolSteerArgs(iface, mv.tuple, mv.toQueue)
-			out, err := b.execer.runEthtool(ctx, args...)
+			ruleID, err := b.nic.addRule(ctx, iface, mv.tuple, mv.toQueue)
 			if err != nil {
-				if isEthtoolPermanentUnsupported(err, out) {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return
+				}
+				if isEthtoolPermanentUnsupportedErr(err) {
 					slog.Warn("flow-steering: ntuple rule install unsupported, disabling interface",
-						"iface", iface, "err", err, "output", strings.TrimSpace(string(out)))
+						"iface", iface, "err", err)
 					b.markInterfacePermanentUnsupported(iface, planGen)
 					break
 				}
-				if isEthtoolNoSpace(err, out) {
+				if isEthtoolNoSpaceErr(err) {
 					b.recordInstallBackoff(iface, flowSteerNoSpaceBackoffInit, flowSteerNoSpaceBackoffMax)
 					slog.Warn("flow-steering: ntuple table full (ENOSPC), backing off interface",
-						"iface", iface, "err", err, "output", strings.TrimSpace(string(out)))
+						"iface", iface, "err", err)
 					break
 				}
 				b.recordInstallBackoff(iface, flowSteerInstallBackoffInit, flowSteerInstallBackoffMax)
-				slog.Warn("flow-steering: ethtool -N rule install failed, backing off interface",
+				slog.Warn("flow-steering: ntuple rule install failed, backing off interface",
 					"iface", iface, "flow_type", mv.tuple.flowType,
-					"from_queue", mv.fromQueue, "to_queue", mv.toQueue,
-					"err", err, "output", strings.TrimSpace(string(out)))
-				break
-			}
-
-			ruleID, ok := parseAddedRuleID(out)
-			if !ok {
-				// Rule may have been installed on the NIC with an unparseable ID;
-				// disable steering on this interface so we never leak duplicate rules.
-				slog.Warn("flow-steering: unparseable rule ID from ethtool -N, disabling interface to prevent leaks",
-					"iface", iface, "output", strings.TrimSpace(string(out)))
-				b.markInterfacePermanentUnsupported(iface, planGen)
+					"from_queue", mv.fromQueue, "to_queue", mv.toQueue, "err", err)
 				break
 			}
 
 			// Commit the new managed rule under stateMu. If config changed or
-			// shutdown began while ethtool -N was in flight, roll back the
-			// just-inserted rule immediately so it cannot be orphaned.
+			// shutdown began while addRule was in flight, roll back the
+			// just-inserted rule immediately via executeDeletesOffLock so any
+			// transient rollback error keeps retry debt instead of leaking.
 			committed := b.commitInstalledRule(iface, planGen, mv, ruleID, planSnap, b.now())
 			if !committed {
 				if ctx.Err() == nil {
-					_, _ = b.execer.runEthtool(ctx, "-N", iface, "delete", strconv.FormatUint(uint64(ruleID), 10))
+					b.executeDeletesOffLock(ctx, []pendingRuleDelete{{iface: iface, ruleID: ruleID}})
 				} else {
 					b.enqueuePendingDelete(pendingRuleDelete{iface: iface, ruleID: ruleID})
 				}
@@ -1435,70 +1427,26 @@ func (b *flowSteeringBalancer) commitInstalledRule(
 	return true
 }
 
-// probeInterface checks whether iface supports hardware ntuple rules using
-// capability probing (`ethtool -k`, optional `ethtool -K ntuple on`, and
-// `ethtool -n`) without gating on driver name (#9040).
+// probeInterface checks whether iface supports hardware ntuple rules via
+// native SIOCETHTOOL capability probing without gating on driver name (#9040).
 func (b *flowSteeringBalancer) probeInterface(ctx context.Context, iface string, gen uint64) flowSteerProbeStatus {
 	if ctx.Err() != nil || b.stopped.Load() {
 		return flowSteerProbeTransientFail
 	}
-	out, err := b.execer.runEthtool(ctx, "-k", iface)
-	if err != nil {
-		if isEthtoolPermanentUnsupported(err, out) {
-			slog.Debug("flow-steering: ethtool -k permanently unsupported, skipping interface",
-				"iface", iface, "err", err)
-			return flowSteerProbeUnsupportedPermanent
-		}
-		slog.Debug("flow-steering: transient ethtool -k probe error, will retry with backoff",
-			"iface", iface, "err", err, "output", strings.TrimSpace(string(out)))
-		return flowSteerProbeTransientFail
+	outcome, err := b.nic.probeAndEnableNtuple(ctx, iface, func() bool {
+		return ctx.Err() == nil && !b.stopped.Load() && b.configCurrent(gen, iface)
+	})
+	switch outcome {
+	case flowSteerProbeSupported:
+		slog.Info("flow-steering: hardware ntuple flow steering enabled", "iface", iface)
+	case flowSteerProbeUnsupportedPermanent:
+		slog.Debug("flow-steering: hardware ntuple unsupported, skipping interface",
+			"iface", iface, "err", err)
+	default:
+		slog.Debug("flow-steering: transient hardware ntuple probe error, will retry with backoff",
+			"iface", iface, "err", err)
 	}
-
-	switch parseNtupleFilterFeature(out) {
-	case ntupleFeatureOn:
-		// Already enabled; confirm rule table readability below.
-	case ntupleFeatureOff:
-		// Re-verify config generation + allowlist right before mutating NIC
-		// features with `ethtool -K ntuple on`.
-		if ctx.Err() != nil || b.stopped.Load() || !b.configCurrent(gen, iface) {
-			return flowSteerProbeTransientFail
-		}
-		kOut, kErr := b.execer.runEthtool(ctx, "-K", iface, "ntuple", "on")
-		if kErr != nil {
-			if isEthtoolPermanentUnsupported(kErr, kOut) {
-				slog.Debug("flow-steering: enabling ntuple-filters unsupported, skipping interface",
-					"iface", iface, "err", kErr, "output", strings.TrimSpace(string(kOut)))
-				return flowSteerProbeUnsupportedPermanent
-			}
-			slog.Debug("flow-steering: transient error enabling ntuple-filters, will retry",
-				"iface", iface, "err", kErr, "output", strings.TrimSpace(string(kOut)))
-			return flowSteerProbeTransientFail
-		}
-	case ntupleFeatureFixedOff:
-		slog.Debug("flow-steering: ntuple-filters fixed-off, skipping interface", "iface", iface)
-		return flowSteerProbeUnsupportedPermanent
-	case ntupleFeatureUnknown:
-		slog.Debug("flow-steering: ntuple-filters absent from ethtool -k, skipping interface", "iface", iface)
-		return flowSteerProbeUnsupportedPermanent
-	}
-
-	if ctx.Err() != nil || b.stopped.Load() {
-		return flowSteerProbeTransientFail
-	}
-	nOut, nErr := b.execer.runEthtool(ctx, "-n", iface)
-	if nErr != nil {
-		if isEthtoolPermanentUnsupported(nErr, nOut) {
-			slog.Debug("flow-steering: ethtool -n unsupported, skipping interface",
-				"iface", iface, "err", nErr, "output", strings.TrimSpace(string(nOut)))
-			return flowSteerProbeUnsupportedPermanent
-		}
-		slog.Debug("flow-steering: transient ethtool -n probe error, will retry",
-			"iface", iface, "err", nErr, "output", strings.TrimSpace(string(nOut)))
-		return flowSteerProbeTransientFail
-	}
-
-	slog.Info("flow-steering: hardware ntuple flow steering enabled", "iface", iface)
-	return flowSteerProbeSupported
+	return outcome
 }
 
 func (b *flowSteeringBalancer) commitProbeOutcome(iface string, gen uint64, outcome flowSteerProbeStatus, now time.Time) {
@@ -1558,7 +1506,7 @@ func (d *Daemon) userspaceDataplaneStatus() (dpuserspace.ProcessStatus, error) {
 // reconcileFlowSteering synchronizes the daemon-owned hardware flow-steering
 // balancer with the active userspace-dp config (called beside
 // reapplyRSSIndirection in daemon_apply_tail.go and on bootstrap entry).
-// Runs in O(1) with zero subprocess I/O under d.applySem.
+// Runs in O(1) with zero ioctl I/O under d.applySem.
 func (d *Daemon) reconcileFlowSteering(enabled bool, workers int, allowed []string) {
 	if d == nil {
 		return
@@ -1574,7 +1522,7 @@ func (d *Daemon) reconcileFlowSteering(enabled bool, workers int, allowed []stri
 			d.flowSteeringMu.Unlock()
 			return
 		}
-		b = newFlowSteeringBalancer(realFlowSteerExecutor{}, d.userspaceDataplaneStatus)
+		b = newFlowSteeringBalancer(newIoctlFlowSteerNIC(), d.userspaceDataplaneStatus)
 		d.flowSteering = b
 	}
 	parentCtx := d.daemonCtx
