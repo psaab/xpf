@@ -66,11 +66,12 @@ pub(super) fn should_yield_passive_tx_wait(
 
 /// Shortened `Interrupt`-mode idle-spin threshold used when the worker is
 /// purely waiting on passive TX completions (`passive_tx_only`) and no CoS
-/// interfaces are configured (`tcp`/`udp` clusters). At ~6-10 us (matching
-/// `rx-usecs=8`), this eliminates the `pause` spin storm while kicking any
-/// unkicked TX rings and entering `libc::poll(POLLIN, 1)` (KVM `HLT`) so
-/// physical host P-cores stay free for NIC softirqs.
-pub(super) const PASSIVE_TX_INTERRUPT_SPIN_ITERS: u32 = 32;
+/// interfaces are configured (`tcp`/`udp` clusters). At ~20-25 us (comfortably
+/// above `rx-usecs=8` coalescing gaps so active 50-100G streams do not thrash
+/// `libc::poll(2)`/`__pollwait`/`fput`/`mlx5e_xsk_wakeup` on every coalesced
+/// burst, yet 2x shorter than `IDLE_SPIN_ITERS = 256` so genuine idle gaps
+/// quickly enter KVM `HLT` and free physical P-cores for NIC softirqs).
+pub(super) const PASSIVE_TX_INTERRUPT_SPIN_ITERS: u32 = 128;
 
 /// Select the `Interrupt`-mode pre-`poll(2)` spin limit.
 ///
@@ -310,11 +311,11 @@ mod tests {
 
     #[test]
     fn interrupt_spin_limit_shortens_only_non_cos_passive_tx_wait() {
-        assert_eq!(PASSIVE_TX_INTERRUPT_SPIN_ITERS, 32);
+        assert_eq!(PASSIVE_TX_INTERRUPT_SPIN_ITERS, 128);
         assert_eq!(
             interrupt_spin_limit(true, false),
             PASSIVE_TX_INTERRUPT_SPIN_ITERS,
-            "passive TX wait without CoS interfaces must use shortened 32-iter spin"
+            "passive TX wait without CoS interfaces must use shortened 128-iter spin"
         );
         assert_eq!(
             interrupt_spin_limit(true, true),
