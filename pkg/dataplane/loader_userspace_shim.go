@@ -110,6 +110,10 @@ const (
 	userspaceWGIngressZonesMapName = "userspace_wg_ingress_zones"
 	userspaceWGAdmissionMapName    = "userspace_wg_zone_admission"
 	userspaceLandScreenMapName     = "userspace_land_screen"
+	// Fast-path L1-hot accelerator maps rebuilt from current configuration on
+	// every classifier sync; safe to reconcile across hitless upgrades.
+	userspaceIngressIfacesFastMapName = "userspace_ingress_ifaces_fast"
+	userspaceLocalBloomMapName        = "userspace_local_bloom"
 )
 
 // These pins contain counters or configuration-derived classifier rows that
@@ -122,6 +126,8 @@ var userspaceRebuiltCollectionPinMapNames = [...]string{
 	userspaceWGIngressZonesMapName,
 	userspaceWGAdmissionMapName,
 	userspaceLandScreenMapName,
+	userspaceIngressIfacesFastMapName,
+	userspaceLocalBloomMapName,
 }
 
 // pinnedMaps lists maps that survive daemon restarts via BPF
@@ -574,6 +580,8 @@ func userspacePinnedShimMaps() []string {
 		"userspace_ctrl",
 		"userspace_bindings",
 		"userspace_ingress_ifaces",
+		"userspace_ingress_ifaces_fast",
+		"userspace_local_bloom",
 		"userspace_ingress_domains_vlan",
 		"userspace_heartbeat",
 		"userspace_xsk_map",

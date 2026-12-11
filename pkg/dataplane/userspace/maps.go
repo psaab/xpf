@@ -43,8 +43,10 @@ const (
 	mapNameUserspaceSessions  = "userspace_sessions"
 
 	// Per-interface address, ingress-zone, and NAT maps consumed at snapshot apply.
-	mapNameUserspaceIngressIfaces  = "userspace_ingress_ifaces"
-	mapNameUserspaceIngressDomains = "userspace_ingress_domains_vlan"
+	mapNameUserspaceIngressIfaces     = "userspace_ingress_ifaces"
+	mapNameUserspaceIngressIfacesFast = "userspace_ingress_ifaces_fast"
+	mapNameUserspaceLocalBloom        = "userspace_local_bloom"
+	mapNameUserspaceIngressDomains    = "userspace_ingress_domains_vlan"
 	mapNameUserspaceLocalV4        = "userspace_local_v4_domain"
 	mapNameUserspaceLocalV6        = "userspace_local_v6_domain"
 	mapNameUserspaceInterfaceNATv4 = "userspace_interface_nat_v4_domain"
@@ -58,6 +60,10 @@ const (
 	// ingress, bit 1 marks VID 0 as unowned on a tagged-only bind.
 	userspaceIngressIfaceFlagAdjudicated uint8 = 1
 	userspaceIngressIfaceFlagTaggedOnly  uint8 = 2
+	// Bit 7 in userspace_ingress_ifaces_fast marks an entry populated by Go
+	// (0x00 = uninitialized, fall back to the sparse HashMap).
+	userspaceIngressIfaceFastValid      uint8  = 0x80
+	userspaceIngressIfaceFastMaxEntries uint32 = 4096
 	// Pinned BPF map name retained as a documented mixed-version
 	// compatibility exception per PR #1514 (Refs #1509). Operator-
 	// facing terminology is "degraded path" but the pinned map name

@@ -41,6 +41,9 @@ func (m *Manager) helperCtrlFlagsLocked() (uint32, uint32, [config.MaxSteeredWir
 	if m.lastSnapshot != nil && m.lastSnapshot.NoIPv6RejectZeroHopLimit {
 		ctrlFlags |= userspaceCtrlFlagNoIPv6RejectZeroHopLimit
 	}
+	if m.localBloomSynced && snapshotNoPassToKernel(m.lastSnapshot) {
+		ctrlFlags |= userspaceCtrlFlagNoPassToKernel
+	}
 	wgPortCount, wgPorts := encodeSteeredPortSet(snapshotWgListenPorts(m.lastSnapshot))
 	if wgPortCount != 0 {
 		ctrlFlags |= userspaceCtrlFlagWgRx

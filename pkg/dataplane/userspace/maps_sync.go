@@ -60,6 +60,12 @@ const userspaceCtrlFlagWgRx = 16
 // When clear (the Junos default) the shim drops hop-limit-0 IPv6 to a
 // firewall-local destination instead of passing it to the kernel.
 const userspaceCtrlFlagNoIPv6RejectZeroHopLimit = 32
+
+// userspaceCtrlFlagNoPassToKernel is set iff the snapshot is multi-zone or
+// uses routing domains (so userspace-dp never publishes PASS_TO_KERNEL session
+// map entries) AND userspace_local_bloom has been populated. Mirrors
+// USERSPACE_CTRL_FLAG_NO_PASS_TO_KERNEL in userspace-xdp/src/lib.rs.
+const userspaceCtrlFlagNoPassToKernel = 64
 const bindingQueuesPerIface = 16 // must match BINDING_QUEUES_PER_IFACE in BPF
 
 const userspaceBindingReady = 1
@@ -926,6 +932,15 @@ func (m *Manager) applyHelperStatusAtLocked(status *ProcessStatus, observedAt ti
 	// even for packets that bypassed the BPF pipeline (#332).
 	m.syncBPFCountersLocked(status)
 
+	// Re-evaluate NO_PASS_TO_KERNEL after syncUserspaceClassifierMapsLocked so
+	// the very first ctrl.Enabled=1 publish activates the fast-transit bypass
+	// immediately once userspace_local_bloom has been populated.
+	if m.localBloomSynced && snapshotNoPassToKernel(m.lastSnapshot) {
+		ctrl.Flags |= userspaceCtrlFlagNoPassToKernel
+	} else {
+		ctrl.Flags &^= userspaceCtrlFlagNoPassToKernel
+	}
+
 	if ctrl.Enabled == 1 {
 		if err := ctrlMap.Update(zero, ctrl, ebpf.UpdateAny); err != nil {
 			return m.failClosedUserspaceCtrlLocked(ctrlMap, ctrl, fmt.Errorf("enable userspace_ctrl from helper status: %w", err))
@@ -1291,7 +1306,71 @@ func (m *Manager) syncIngressIfaceMapLocked(snapshot *ConfigSnapshot) error {
 		retainDebt()
 		return err
 	}
+	if err := m.syncIngressIfaceFastMapLocked(prior, newIngress, newIngressSet, taggedOnly); err != nil {
+		retainDebt()
+		return err
+	}
 	m.lastIngressIfaces = newIngress
+	return nil
+}
+
+// syncIngressIfaceFastMapLocked mirrors low-ifindex rows into the L1-hot
+// userspace_ingress_ifaces_fast Array map (bit 7 = populated valid bit).
+// When the map is absent (e.g. minimal unit-test fixtures), it no-ops cleanly
+// and the shim falls back to the sparse userspace_ingress_ifaces HashMap.
+func (m *Manager) syncIngressIfaceFastMapLocked(
+	prior []uint32,
+	newIngress []uint32,
+	newIngressSet map[uint32]struct{},
+	taggedOnly map[uint32]struct{},
+) error {
+	fastMap := m.bpfShim.Map(mapNameUserspaceIngressIfacesFast)
+	if fastMap == nil {
+		return nil
+	}
+	maxEntries := fastMap.MaxEntries()
+	if maxEntries > userspaceIngressIfaceFastMaxEntries {
+		maxEntries = userspaceIngressIfaceFastMaxEntries
+	}
+	if !m.ingressFastInitialized {
+		for idx := uint32(0); idx < maxEntries; idx++ {
+			val := userspaceIngressIfaceFastValid
+			if _, ok := newIngressSet[idx]; ok {
+				val |= userspaceIngressIfaceFlagAdjudicated
+				if _, tagged := taggedOnly[idx]; tagged {
+					val |= userspaceIngressIfaceFlagTaggedOnly
+				}
+			}
+			if err := fastMap.Update(idx, val, ebpf.UpdateAny); err != nil {
+				return fmt.Errorf("init userspace_ingress_ifaces_fast %d: %w", idx, err)
+			}
+		}
+		m.ingressFastInitialized = true
+		return nil
+	}
+	for _, k := range prior {
+		if k >= maxEntries {
+			continue
+		}
+		if _, keep := newIngressSet[k]; keep {
+			continue
+		}
+		if err := fastMap.Update(k, userspaceIngressIfaceFastValid, ebpf.UpdateAny); err != nil {
+			return fmt.Errorf("clear userspace_ingress_ifaces_fast %d: %w", k, err)
+		}
+	}
+	for _, ifindex := range newIngress {
+		if ifindex >= maxEntries {
+			continue
+		}
+		val := userspaceIngressIfaceFastValid | userspaceIngressIfaceFlagAdjudicated
+		if _, tagged := taggedOnly[ifindex]; tagged {
+			val |= userspaceIngressIfaceFlagTaggedOnly
+		}
+		if err := fastMap.Update(ifindex, val, ebpf.UpdateAny); err != nil {
+			return fmt.Errorf("update userspace_ingress_ifaces_fast %d: %w", ifindex, err)
+		}
+	}
 	return nil
 }
 
@@ -1417,6 +1496,12 @@ func (m *Manager) syncLocalAddressMapsWithSetsLocked(
 
 	// A transient netlink AddrList failure (or interrupted dump) makes the
 	// desired set non-authoritative: retain existing keys and only add.
+	bloomMap := m.bpfShim.Map(mapNameUserspaceLocalBloom)
+	desiredBloom := buildUserspaceLocalBloom(desiredV4, desiredV6)
+	var oldBloom userspaceLocalBloomValue
+	if bloomMap != nil {
+		_ = bloomMap.Lookup(uint32(0), &oldBloom)
+	}
 	if !enumComplete {
 		for key := range desiredV4 {
 			if err := localV4Map.Update(key, uint8(1), ebpf.UpdateAny); err != nil {
@@ -1428,15 +1513,49 @@ func (m *Manager) syncLocalAddressMapsWithSetsLocked(
 				return fmt.Errorf("update userspace_local_v6 %+v: %w", key, err)
 			}
 		}
+		// On an incomplete enumeration, union new bits into an already-populated
+		// bloom so retained kernel VIPs never false-negative; if the bloom has
+		// never been populated from a complete enumeration, keep Populated=0 so
+		// the XDP bypass stays disarmed until a full sync completes.
+		if bloomMap != nil && oldBloom.Populated != 0 {
+			unionBloom := desiredBloom
+			for i := range unionBloom.Words {
+				unionBloom.Words[i] |= oldBloom.Words[i]
+			}
+			if err := bloomMap.Update(uint32(0), unionBloom, ebpf.UpdateAny); err != nil {
+				return fmt.Errorf("update userspace_local_bloom (union): %w", err)
+			}
+		}
 		m.mapsSyncTelemetry.localAddrPruneSkipped.Add(1)
 		slog.Warn("userspace local-address sync: netlink AddrList enumeration incomplete; " +
 			"skipping stale-key prune to avoid removing VRRP VIP/local keys from " +
 			"userspace_local_v4/v6 (will reconcile on the next complete enumeration)")
 		return nil
 	}
+	// Publish the union of old and new bloom bits BEFORE mutating
+	// userspace_local_v4/v6 so newly added local IPs are already covered while
+	// stale rows are being pruned, then tighten to the exact desired bloom.
+	if bloomMap != nil && oldBloom.Populated != 0 {
+		unionBloom := desiredBloom
+		for i := range unionBloom.Words {
+			unionBloom.Words[i] |= oldBloom.Words[i]
+		}
+		if err := bloomMap.Update(uint32(0), unionBloom, ebpf.UpdateAny); err != nil {
+			return fmt.Errorf("update userspace_local_bloom (pre-prune union): %w", err)
+		}
+	}
 	// On a complete enumeration the desired set is authoritative. Prune stale
 	// keys before adding replacements so map occupancy never exceeds max_entries.
-	return pruneLocalAddressKeys(localV4Map, localV6Map, desiredV4, desiredV6)
+	if err := pruneLocalAddressKeys(localV4Map, localV6Map, desiredV4, desiredV6); err != nil {
+		return err
+	}
+	if bloomMap != nil {
+		if err := bloomMap.Update(uint32(0), desiredBloom, ebpf.UpdateAny); err != nil {
+			return fmt.Errorf("update userspace_local_bloom: %w", err)
+		}
+		m.localBloomSynced = true
+	}
+	return nil
 }
 
 func pruneLocalAddressKeys(

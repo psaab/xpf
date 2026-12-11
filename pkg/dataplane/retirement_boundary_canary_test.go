@@ -152,6 +152,8 @@ var userspaceShimAllowedMapTypes = map[string]ebpf.MapType{
 
 	"userspace_heartbeat":               ebpf.Array,
 	"userspace_ingress_ifaces":          ebpf.Hash,
+	"userspace_ingress_ifaces_fast":     ebpf.Array,
+	"userspace_local_bloom":             ebpf.Array,
 	"userspace_ingress_domains_vlan":    ebpf.Hash,
 	"userspace_interface_nat_v4_domain": ebpf.Hash,
 	"userspace_interface_nat_v6_domain": ebpf.Hash,

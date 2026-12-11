@@ -141,6 +141,12 @@ const USERSPACE_BRANCH_ARM_MAX: u32 = 28;
 const USERSPACE_INGRESS_IFACE_FLAG_ADJUDICATED: u8 =
     degraded_ctrl_disabled::INGRESS_IFACE_FLAG_ADJUDICATED;
 const USERSPACE_INGRESS_IFACE_FLAG_TAGGED_ONLY: u8 = 2;
+/// Bit 7 in `userspace_ingress_ifaces_fast` marks an entry populated by Go
+/// (0x00 = uninitialized, fall back to the `userspace_ingress_ifaces` HashMap).
+const USERSPACE_INGRESS_IFACE_FAST_VALID: u8 = 0x80;
+/// Fast O(1) array coverage for low ifindexes (4 KiB, L1d-hot). Higher
+/// ifindexes fall back seamlessly to the sparse `userspace_ingress_ifaces` HashMap.
+const USERSPACE_INGRESS_IFACES_FAST_MAX: u32 = 4096;
 const USERSPACE_CTRL_FLAG_CPUMAP: u32 = 1;
 const USERSPACE_CTRL_FLAG_TRACE: u32 = 2;
 const USERSPACE_CTRL_FLAG_NATIVE_GRE: u32 = 4;
@@ -162,6 +168,13 @@ const USERSPACE_CTRL_FLAG_WG_RX: u32 = 16;
 /// is firewall-local instead of passing it to the kernel; when set the
 /// packet is admitted. Transit destinations never read this bit.
 const USERSPACE_CTRL_FLAG_NO_IPV6_REJECT_ZERO_HOP_LIMIT: u32 = 32;
+/// Set by Go when `userspace-dp` never publishes `PASS_TO_KERNEL` rows into
+/// `userspace_sessions` (multi-zone or routing-domain configs, matching
+/// `uses_kernel_local_session_map_entry` in userspace-dp) AND
+/// `userspace_local_bloom` has been populated. Enables the fast-transit bypass
+/// around the 40-byte-key `userspace_sessions` hash lookup for non-local
+/// TCP/UDP traffic when tracing is off.
+const USERSPACE_CTRL_FLAG_NO_PASS_TO_KERNEL: u32 = 64;
 mod binding_index;
 mod degraded_ctrl_disabled;
 mod degraded_ndp;
@@ -173,6 +186,7 @@ mod ipv6_ext_walk;
 mod ipv6_len_gate;
 mod kernel_pass;
 mod land;
+mod local_bloom;
 mod tunnel_frag;
 mod wg_classify;
 use binding_index::{
@@ -397,6 +411,14 @@ const _: [(); 28] = [(); mem::size_of::<UserspaceWgAdmissionKey>()];
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct UserspaceLocalBloom {
+    words: [u64; local_bloom::LOCAL_BLOOM_WORDS],
+    populated: u64,
+}
+const _: [(); 40] = [(); mem::size_of::<UserspaceLocalBloom>()];
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct UserspaceSessionKey {
     addr_family: u8,
     protocol: u8,
@@ -500,6 +522,11 @@ static USERSPACE_BINDINGS: Array<UserspaceBindingValue> =
 // the kernel host-inbound path.
 #[map(name = "userspace_ingress_ifaces")]
 static USERSPACE_INGRESS_IFACES: HashMap<u32, u8> = HashMap::with_max_entries(MAX_INTERFACES, 0);
+#[map(name = "userspace_ingress_ifaces_fast")]
+static USERSPACE_INGRESS_IFACES_FAST: Array<u8> =
+    Array::with_max_entries(USERSPACE_INGRESS_IFACES_FAST_MAX, 0);
+#[map(name = "userspace_local_bloom")]
+static USERSPACE_LOCAL_BLOOM: Array<UserspaceLocalBloom> = Array::with_max_entries(1, 0);
 #[map(name = "userspace_ingress_domains_vlan")]
 static USERSPACE_INGRESS_DOMAINS: HashMap<UserspaceIngressDomainKey, u32> =
     HashMap::with_max_entries(8192, 0);
@@ -756,16 +783,18 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
         incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_L3_PARSE_FAIL);
         return drop_degraded_transit(ctrl, USERSPACE_FALLBACK_REASON_PARSE_FAIL);
     };
-    let ingress_domain = ingress_domain_for(ingress_ifindex, &parsed);
+    let get_ingress_domain = || ingress_domain_for(ingress_ifindex, &parsed);
 
     // #12055/#13932: the worker's VID-0 guard runs after this shim has
     // already returned firewall-owned traffic to the kernel. Carry the
     // tagged-only ingress classification in userspace_ingress_ifaces and
     // reject VID-0 frames to local or interface-NAT addresses before any
     // local PASS path (including session hits and degraded/control fallbacks).
-    if is_tagged_only_vid0_firewall_owned_destination(ingress_iface_flags, &parsed, ingress_domain) {
-        incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_TAGGED_ONLY_LOCAL_DROP);
-        return drop_degraded_transit(ctrl, USERSPACE_FALLBACK_REASON_TAGGED_ONLY_LOCAL_DROP);
+    if ingress_iface_flags & USERSPACE_INGRESS_IFACE_FLAG_TAGGED_ONLY != 0 && parsed.vlan_id == 0 {
+        if is_firewall_owned_destination(&parsed, get_ingress_domain()) {
+            incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_TAGGED_ONLY_LOCAL_DROP);
+            return drop_degraded_transit(ctrl, USERSPACE_FALLBACK_REASON_TAGGED_ONLY_LOCAL_DROP);
+        }
     }
     // #13953/#15789: every kernel-pass arm below this point is terminal —
     // the worker's screen stage 10 never sees the packet, and no other
@@ -870,7 +899,7 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
             reason,
             &parsed,
         );
-        if is_degraded_local_or_control(ctrl, data, data_end, &parsed, ingress_domain, ingress_ifindex) {
+        if is_degraded_local_or_control(ctrl, data, data_end, &parsed, get_ingress_domain(), ingress_ifindex) {
             return pass_local_control(ctrl, reason);
         }
         return drop_degraded_transit(ctrl, reason);
@@ -914,7 +943,7 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
     // SNAT replies on a WG listen port must reach the worker for reverse NAT
     // rather than being stolen by the listener owner-map control steer.
     let wg_steer_candidate = (ctrl.flags & USERSPACE_CTRL_FLAG_WG_RX) != 0
-        && wg_steer_to_kernel(ctrl, &parsed, ingress_ifindex, ingress_domain);
+        && wg_steer_to_kernel_lazy(ctrl, &parsed, ingress_ifindex);
     // Only packets that would be stolen by the WG steer need an early session
     // lookup. All other packets retain the existing later lookup and avoid extra
     // map work on the early-fallback path.
@@ -987,126 +1016,40 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
     // is the "no origin claimed" sentinel.
     let mut redirect_origin = USERSPACE_BRANCH_ARM_MAX;
     if !native_gre && !native_gre_fragment && !wg_fragment {
-        let session_action = if wg_steer_candidate {
-            wg_steer_session_action
-        } else {
-            live_userspace_session_action(&parsed)
-        };
-        match session_action {
-            USERSPACE_SESSION_ACTION_REDIRECT => {
-                // #16241: the origin is carried, not counted, here. The
-                // session_hit_redirect SUCCESS counter fires only in the
-                // Ok arm of the XSK redirect below, so an attempt that
-                // dies in the metadata checks or the redirect error arm
-                // is never reported as a forward.
-                redirect_origin = USERSPACE_BRANCH_ARM_SESSION_HIT_REDIRECT;
-                // Session exists and stays on the userspace dataplane.
-            }
-            USERSPACE_SESSION_ACTION_PASS_TO_KERNEL => {
-                // LOCAL DELIVERY: this is for packets destined to the firewall
-                // itself (management SSH, control plane, etc.). NOT transit.
-                // Safe in strict mode — local delivery must always work.
-                // #15789: no LAND gate here — the profile-gated gate above
-                // (after the tagged-only VID-0 drop) already decided this
-                // packet's LAND disposition for every arm below it,
-                // including this one. A second check here was the dead
-                // code the unconditional shim drop left behind.
-                // #16841: a cached PASS_TO_KERNEL row must not resurrect
-                // a hop-limit-0 local packet the knob rejects.
-                if zero_hop_limit_local_drop_shim(&parsed, ctrl.flags) {
-                    return Ok(xdp_action::XDP_DROP);
+        // Fast-transit bypass: when NO_PASS_TO_KERNEL is set (multi-zone or
+        // routing-domain configs where userspace-dp never publishes
+        // PASS_TO_KERNEL rows) and tracing is off, a non-WG-steer TCP/UDP
+        // packet whose destination misses the L1-hot local-address bloom
+        // filter has identical fate on session hit or miss (XSK redirect).
+        // Skip the 40-byte-key USERSPACE_SESSIONS hash lookup entirely.
+        if !fast_transit_bypass_applies(ctrl.flags, &parsed, wg_steer_candidate) {
+            let session_action = if wg_steer_candidate {
+                wg_steer_session_action
+            } else {
+                live_userspace_session_action(&parsed)
+            };
+            match session_action {
+                USERSPACE_SESSION_ACTION_REDIRECT => {
+                    // #16241: the origin is carried, not counted, here. The
+                    // session_hit_redirect SUCCESS counter fires only in the
+                    // Ok arm of the XSK redirect below, so an attempt that
+                    // dies in the metadata checks or the redirect error arm
+                    // is never reported as a forward.
+                    redirect_origin = USERSPACE_BRANCH_ARM_SESSION_HIT_REDIRECT;
+                    // Session exists and stays on the userspace dataplane.
                 }
-                record_trace(
-                    ctrl.flags,
-                    ingress_ifindex,
-                    rx_queue_index,
-                    selected_queue,
-                    binding_slot_ready,
-                    USERSPACE_TRACE_STAGE_LOCAL_DESTINATION,
-                    0,
-                    &parsed,
-                );
-                incr_fallback_stat(USERSPACE_FALLBACK_REASON_PASS_TO_KERNEL);
-                incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_SESSION_HIT_PASS_KERNEL);
-                return Ok(cpumap_or_pass(ctrl));
-            }
-            _ => {
-                // Session miss — run full checks for new connections.
-                // #15117: on-link NDP (133-137, hop 255) to a NAT external
-                // belongs to the kernel proxy-NDP, not the worker's
-                // destination translation.
-                if parsed.protocol == PROTO_ICMPV6
-                    && degraded_ndp::is_nat_external_ndp_control(
-                        parsed.icmp_type,
-                        parsed.hop_limit,
-                        is_interface_nat_destination(&parsed, ingress_domain),
-                    )
-                {
-                    incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_SESSION_MISS_NAT_NDP);
-                    return Ok(cpumap_or_pass(ctrl));
-                }
-                // #16660: on-link NDP (133-137, hop 255) to a v6 proxy-NDP
-                // target (not an interface address) belongs to the kernel
-                // proxy-NDP on THIS ingress netdev; the worker would
-                // LocalDeliver it into the xpf-usp0 TUN, whose per-device
-                // pneigh lookup misses the WAN entry.
-                if parsed.protocol == PROTO_ICMPV6
-                    && degraded_ndp::is_proxy_ndp_ndp_control(
-                        parsed.icmp_type,
-                        parsed.hop_limit,
-                        is_proxy_ndp_destination(&parsed, ingress_domain),
-                    )
-                {
-                    incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_SESSION_MISS_PROXY_NDP);
-                    return Ok(cpumap_or_pass(ctrl));
-                }
-                if is_icmp_to_interface_nat_local(&parsed, ingress_domain) {
-                    record_trace(
-                        ctrl.flags,
-                        ingress_ifindex,
-                        rx_queue_index,
-                        selected_queue,
-                        binding_slot_ready,
-                        USERSPACE_TRACE_STAGE_INTERFACE_NAT_LOCAL,
-                        0,
-                        &parsed,
-                    );
-                    incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_SESSION_MISS_ICMP_NAT_LOCAL);
-                    return Ok(cpumap_or_pass(ctrl));
-                }
-                // #8274 step 3: a WireGuard TRANSPORT-DATA record for a
-                // configured local listener is NOT local delivery any more —
-                // the worker decaps it and adjudicates the inner packet under
-                // the tunnel's logical ingress zone. Everything else that is
-                // locally destined still goes to the kernel exactly as before.
-                //
-                // This is the arm that made step 2 inert: the WireGuard arm
-                // above had already stopped claiming type-4 records, and this
-                // predicate caught them and returned the same
-                // `cpumap_or_pass`. Declining here is what actually moves them
-                // onto the AF_XDP redirect.
-                let local_destination = is_local_destination(&parsed, ingress_domain);
-                let wg_rx_enabled = (ctrl.flags & USERSPACE_CTRL_FLAG_WG_RX) != 0;
-                // #12119: the WG owner map records configured interface
-                // addresses independently of local-delivery NAT exclusions.
-                // A validated exact listener tuple therefore authorizes its
-                // worker claim even when the primary WAN address is routed
-                // through interface_nat_v* instead of userspace_local_v*.
-                let wg_port_admitted = wg_rx_enabled
-                    && parsed.protocol == PROTO_UDP
-                    && wg_port_is_steered(parsed.flow_dst_port, &ctrl.wg_ports, ctrl.wg_port_count)
-                    && wg_zone_admits_packet(&parsed, ingress_ifindex, false);
-                let wg_worker_claim = wg_worker_claims_record(
-                    wg_rx_enabled,
-                    wg_port_admitted,
-                    parsed.udp_wg_transport_data,
-                );
-                if local_destination && !wg_worker_claim {
-                    // #16841: hop-limit-0 IPv6 to a local address is
-                    // rejected by default (Junos); the knob admits it.
-                    // Drop here instead of passing to the kernel.
+                USERSPACE_SESSION_ACTION_PASS_TO_KERNEL => {
+                    // LOCAL DELIVERY: this is for packets destined to the firewall
+                    // itself (management SSH, control plane, etc.). NOT transit.
+                    // Safe in strict mode — local delivery must always work.
+                    // #15789: no LAND gate here — the profile-gated gate above
+                    // (after the tagged-only VID-0 drop) already decided this
+                    // packet's LAND disposition for every arm below it,
+                    // including this one. A second check here was the dead
+                    // code the unconditional shim drop left behind.
+                    // #16841: a cached PASS_TO_KERNEL row must not resurrect
+                    // a hop-limit-0 local packet the knob rejects.
                     if zero_hop_limit_local_drop_shim(&parsed, ctrl.flags) {
-                        incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_SESSION_MISS_LOCAL);
                         return Ok(xdp_action::XDP_DROP);
                     }
                     record_trace(
@@ -1119,35 +1062,130 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
                         0,
                         &parsed,
                     );
-                    incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_SESSION_MISS_LOCAL);
+                    incr_fallback_stat(USERSPACE_FALLBACK_REASON_PASS_TO_KERNEL);
+                    incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_SESSION_HIT_PASS_KERNEL);
                     return Ok(cpumap_or_pass(ctrl));
                 }
-                // Interface-NAT session miss: redirect to helper (XSK)
-                // so the helper's reverse-NAT repair path can handle
-                // reply packets for SNATed flows (#290).
-                if is_interface_nat_destination(&parsed, ingress_domain) {
-                    // #304 kernel arm is keyed by the parsed upper-layer
-                    // protocol. #7494 substitutes 255 on non-first fragments,
-                    // so retain the wire protocol solely for this disposition
-                    // and make ESP / non-native GRE tails follow their
-                    // kernel-bound heads. Native GRE is userspace-owned; its
-                    // tails and every non-tunnel miss stay on the helper path.
-                    if interface_nat_tunnel_passes_to_kernel(
-                        parsed.protocol,
-                        parsed.wire_protocol,
-                        (ctrl.flags & USERSPACE_CTRL_FLAG_NATIVE_GRE) != 0,
-                    ) {
-                        incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_SESSION_MISS_IFNAT_KERNEL_TUNNEL);
+                _ => {
+                    // Session miss — run full checks for new connections.
+                    let ingress_domain = get_ingress_domain();
+                    // #15117: on-link NDP (133-137, hop 255) to a NAT external
+                    // belongs to the kernel proxy-NDP, not the worker's
+                    // destination translation.
+                    if parsed.protocol == PROTO_ICMPV6
+                        && degraded_ndp::is_nat_external_ndp_control(
+                            parsed.icmp_type,
+                            parsed.hop_limit,
+                            is_interface_nat_destination(&parsed, ingress_domain),
+                        )
+                    {
+                        incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_SESSION_MISS_NAT_NDP);
                         return Ok(cpumap_or_pass(ctrl));
                     }
-                    incr_fallback_stat(USERSPACE_FALLBACK_REASON_INTERFACE_NAT_NO_SESSION);
-                    redirect_origin = USERSPACE_BRANCH_ARM_SESSION_MISS_IFNAT_REDIRECT;
-                } else {
-                    redirect_origin = USERSPACE_BRANCH_ARM_SESSION_MISS_REDIRECT;
+                    // #16660: on-link NDP (133-137, hop 255) to a v6 proxy-NDP
+                    // target (not an interface address) belongs to the kernel
+                    // proxy-NDP on THIS ingress netdev; the worker would
+                    // LocalDeliver it into the xpf-usp0 TUN, whose per-device
+                    // pneigh lookup misses the WAN entry.
+                    if parsed.protocol == PROTO_ICMPV6
+                        && degraded_ndp::is_proxy_ndp_ndp_control(
+                            parsed.icmp_type,
+                            parsed.hop_limit,
+                            is_proxy_ndp_destination(&parsed, ingress_domain),
+                        )
+                    {
+                        incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_SESSION_MISS_PROXY_NDP);
+                        return Ok(cpumap_or_pass(ctrl));
+                    }
+                    if is_icmp_to_interface_nat_local(&parsed, ingress_domain) {
+                        record_trace(
+                            ctrl.flags,
+                            ingress_ifindex,
+                            rx_queue_index,
+                            selected_queue,
+                            binding_slot_ready,
+                            USERSPACE_TRACE_STAGE_INTERFACE_NAT_LOCAL,
+                            0,
+                            &parsed,
+                        );
+                        incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_SESSION_MISS_ICMP_NAT_LOCAL);
+                        return Ok(cpumap_or_pass(ctrl));
+                    }
+                    // #8274 step 3: a WireGuard TRANSPORT-DATA record for a
+                    // configured local listener is NOT local delivery any more —
+                    // the worker decaps it and adjudicates the inner packet under
+                    // the tunnel's logical ingress zone. Everything else that is
+                    // locally destined still goes to the kernel exactly as before.
+                    //
+                    // This is the arm that made step 2 inert: the WireGuard arm
+                    // above had already stopped claiming type-4 records, and this
+                    // predicate caught them and returned the same
+                    // `cpumap_or_pass`. Declining here is what actually moves them
+                    // onto the AF_XDP redirect.
+                    let local_destination = is_local_destination(&parsed, ingress_domain);
+                    let wg_rx_enabled = (ctrl.flags & USERSPACE_CTRL_FLAG_WG_RX) != 0;
+                    // #12119: the WG owner map records configured interface
+                    // addresses independently of local-delivery NAT exclusions.
+                    // A validated exact listener tuple therefore authorizes its
+                    // worker claim even when the primary WAN address is routed
+                    // through interface_nat_v* instead of userspace_local_v*.
+                    let wg_port_admitted = wg_rx_enabled
+                        && parsed.protocol == PROTO_UDP
+                        && wg_port_is_steered(parsed.flow_dst_port, &ctrl.wg_ports, ctrl.wg_port_count)
+                        && wg_zone_admits_packet(&parsed, ingress_ifindex, false);
+                    let wg_worker_claim = wg_worker_claims_record(
+                        wg_rx_enabled,
+                        wg_port_admitted,
+                        parsed.udp_wg_transport_data,
+                    );
+                    if local_destination && !wg_worker_claim {
+                        // #16841: hop-limit-0 IPv6 to a local address is
+                        // rejected by default (Junos); the knob admits it.
+                        // Drop here instead of passing to the kernel.
+                        if zero_hop_limit_local_drop_shim(&parsed, ctrl.flags) {
+                            incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_SESSION_MISS_LOCAL);
+                            return Ok(xdp_action::XDP_DROP);
+                        }
+                        record_trace(
+                            ctrl.flags,
+                            ingress_ifindex,
+                            rx_queue_index,
+                            selected_queue,
+                            binding_slot_ready,
+                            USERSPACE_TRACE_STAGE_LOCAL_DESTINATION,
+                            0,
+                            &parsed,
+                        );
+                        incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_SESSION_MISS_LOCAL);
+                        return Ok(cpumap_or_pass(ctrl));
+                    }
+                    // Interface-NAT session miss: redirect to helper (XSK)
+                    // so the helper's reverse-NAT repair path can handle
+                    // reply packets for SNATed flows (#290).
+                    if is_interface_nat_destination(&parsed, ingress_domain) {
+                        // #304 kernel arm is keyed by the parsed upper-layer
+                        // protocol. #7494 substitutes 255 on non-first fragments,
+                        // so retain the wire protocol solely for this disposition
+                        // and make ESP / non-native GRE tails follow their
+                        // kernel-bound heads. Native GRE is userspace-owned; its
+                        // tails and every non-tunnel miss stay on the helper path.
+                        if interface_nat_tunnel_passes_to_kernel(
+                            parsed.protocol,
+                            parsed.wire_protocol,
+                            (ctrl.flags & USERSPACE_CTRL_FLAG_NATIVE_GRE) != 0,
+                        ) {
+                            incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_SESSION_MISS_IFNAT_KERNEL_TUNNEL);
+                            return Ok(cpumap_or_pass(ctrl));
+                        }
+                        incr_fallback_stat(USERSPACE_FALLBACK_REASON_INTERFACE_NAT_NO_SESSION);
+                        redirect_origin = USERSPACE_BRANCH_ARM_SESSION_MISS_IFNAT_REDIRECT;
+                    } else {
+                        redirect_origin = USERSPACE_BRANCH_ARM_SESSION_MISS_REDIRECT;
+                    }
+                    // Let all session misses through to the userspace dataplane.
+                    // The userspace DP will evaluate policy and either create a
+                    // session (new flow) or drop (stale non-SYN TCP / policy deny).
                 }
-                // Let all session misses through to the userspace dataplane.
-                // The userspace DP will evaluate policy and either create a
-                // session (new flow) or drop (stale non-SYN TCP / policy deny).
             }
         }
     } else if native_gre_fragment || wg_fragment {
@@ -1158,7 +1196,7 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
         let inner_action = classify_native_gre_inner(data, data_end, &parsed);
         if inner_action == USERSPACE_SESSION_ACTION_PASS_TO_KERNEL
             && native_gre_inner_pass_steers_to_kernel_typed(
-                OuterDestinationLocal::from_is_local_destination(is_local_destination(&parsed, ingress_domain)),
+                OuterDestinationLocal::from_is_local_destination(is_local_destination(&parsed, get_ingress_domain())),
                 InnerSessionAction::from_classifier_action(inner_action),
             )
         {
@@ -1259,38 +1297,42 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
             .write((if data_end > data { data_end - data } else { 0 }).min(u16::MAX as usize) as u16);
     }
 
-    record_trace(
-        ctrl.flags,
-        ingress_ifindex,
-        rx_queue_index,
-        selected_queue,
-        binding_slot_ready,
-        USERSPACE_TRACE_STAGE_REDIRECT,
-        0,
-        &parsed,
-    );
+    if (ctrl.flags & USERSPACE_CTRL_FLAG_TRACE) != 0 {
+        record_trace(
+            ctrl.flags,
+            ingress_ifindex,
+            rx_queue_index,
+            selected_queue,
+            binding_slot_ready,
+            USERSPACE_TRACE_STAGE_REDIRECT,
+            0,
+            &parsed,
+        );
+    }
     match USERSPACE_XSK_MAP.redirect(binding_slot_ready, 0) {
         Ok(action) => {
-            // #16241: SUCCESS counting lives exactly here. Every arm
-            // that falls through to this redirect either stamped its
-            // origin above (session hit, plain miss, interface-NAT
-            // miss) or claimed none (WG worker claim, GRE-inner
-            // REDIRECT/miss, fragment); the four counters
-            // session_hit_redirect / session_miss_redirect /
-            // session_miss_ifnat_redirect / redirect therefore
-            // partition successful XSK redirects — attempts that died
-            // in the metadata checks or the redirect itself are
-            // counted only by adjust_meta_fail / meta_bounds_fail /
-            // redirect_err, never as a forward. Note the boundary:
-            // "successful" means the redirect helper returned
-            // XDP_REDIRECT; AF_XDP delivery can still fail after this
-            // point, and no counter here claims completed forwarding.
-            let origin = if redirect_origin == USERSPACE_BRANCH_ARM_MAX {
-                USERSPACE_BRANCH_ARM_REDIRECT
-            } else {
-                redirect_origin
-            };
-            incr_branch_stat(ctrl.flags, origin);
+            if (ctrl.flags & USERSPACE_CTRL_FLAG_TRACE) != 0 {
+                // #16241: SUCCESS counting lives exactly here. Every arm
+                // that falls through to this redirect either stamped its
+                // origin above (session hit, plain miss, interface-NAT
+                // miss) or claimed none (WG worker claim, GRE-inner
+                // REDIRECT/miss, fragment); the four counters
+                // session_hit_redirect / session_miss_redirect /
+                // session_miss_ifnat_redirect / redirect therefore
+                // partition successful XSK redirects — attempts that died
+                // in the metadata checks or the redirect itself are
+                // counted only by adjust_meta_fail / meta_bounds_fail /
+                // redirect_err, never as a forward. Note the boundary:
+                // "successful" means the redirect helper returned
+                // XDP_REDIRECT; AF_XDP delivery can still fail after this
+                // point, and no counter here claims completed forwarding.
+                let origin = if redirect_origin == USERSPACE_BRANCH_ARM_MAX {
+                    USERSPACE_BRANCH_ARM_REDIRECT
+                } else {
+                    redirect_origin
+                };
+                incr_branch_stat(ctrl.flags, origin);
+            }
             Ok(action)
         }
         Err(_) => {
@@ -1305,7 +1347,7 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
                 USERSPACE_FALLBACK_REASON_REDIRECT_ERR,
                 &parsed,
             );
-            if is_interface_nat_destination(&parsed, ingress_domain) {
+            if is_interface_nat_destination(&parsed, get_ingress_domain()) {
                 incr_fallback_stat(USERSPACE_FALLBACK_REASON_REDIRECT_ERR);
                 return Ok(xdp_action::XDP_DROP);
             }
@@ -1740,10 +1782,42 @@ fn degraded_ctrl_disabled_action(ctx: &XdpContext, ctrl: &UserspaceCtrl) -> Resu
 #[inline(always)]
 fn userspace_ingress_metadata(ctx: &XdpContext) -> (u32, u8) {
     let ingress_ifindex = unsafe { (*ctx.ctx).ingress_ifindex };
-    let ingress_iface_flags = unsafe { USERSPACE_INGRESS_IFACES.get(&ingress_ifindex) }
-        .copied()
-        .unwrap_or(0);
+    let ingress_iface_flags = lookup_ingress_iface_flags(ingress_ifindex);
     (ingress_ifindex, ingress_iface_flags)
+}
+
+#[inline(never)]
+fn lookup_ingress_iface_flags(ifindex: u32) -> u8 {
+    if let Some(&v) = USERSPACE_INGRESS_IFACES_FAST.get(ifindex) {
+        if v != 0 {
+            return v & !USERSPACE_INGRESS_IFACE_FAST_VALID;
+        }
+    }
+    unsafe { USERSPACE_INGRESS_IFACES.get(&ifindex) }
+        .copied()
+        .unwrap_or(0)
+}
+
+#[inline(never)]
+fn fast_transit_bypass_applies(ctrl_flags: u32, pkt: &ParsedPacket, wg_steer_candidate: bool) -> bool {
+    if (ctrl_flags & (USERSPACE_CTRL_FLAG_NO_PASS_TO_KERNEL | USERSPACE_CTRL_FLAG_TRACE))
+        != USERSPACE_CTRL_FLAG_NO_PASS_TO_KERNEL
+    {
+        return false;
+    }
+    if wg_steer_candidate {
+        return false;
+    }
+    if pkt.protocol != PROTO_TCP && pkt.protocol != PROTO_UDP {
+        return false;
+    }
+    let Some(bloom) = USERSPACE_LOCAL_BLOOM.get(0) else {
+        return false;
+    };
+    if bloom.populated == 0 {
+        return false;
+    }
+    !local_bloom::local_bloom_may_contain(&bloom.words, pkt.addr_family, &pkt.dst_addr)
 }
 
 // #14842: resolve the routing domain per (ifindex, wire VLAN). Untagged
@@ -2087,13 +2161,8 @@ fn record_trace_packed(
     stage_reason: u64,
     parsed: &ParsedPacket,
 ) {
-    let trace_ifindex = (ifindex_rx >> 32) as u32;
-    let trace_rx_queue = ifindex_rx as u32;
-    let trace_selected_queue = (selected_slot >> 32) as u32;
-    let trace_slot = selected_slot as u32;
-    let trace_stage = (stage_reason >> 32) as u32;
-    let trace_reason = stage_reason as u32;
-    // #4113 (F7): gate the BPF map insert on the TRACE flag UNCONDITIONALLY.
+    // #4113 (F7): gate the BPF map insert on the TRACE flag UNCONDITIONALLY,
+    // before unpacking any trace coordinates so non-traced calls return in 2 insns.
     // The previous `forced` bypass ran a per-packet bpf_ktime_get_ns + avalanche
     // key compute + bpf_map_update_elem (per-bucket lock) for the EARLY_FILTER /
     // BINDING_MISSING stages even when tracing was OFF. That was reachable by
@@ -2109,6 +2178,12 @@ fn record_trace_packed(
     if matches!(parsed.protocol, PROTO_ICMP | PROTO_ICMPV6) {
         return;
     }
+    let trace_ifindex = (ifindex_rx >> 32) as u32;
+    let trace_rx_queue = ifindex_rx as u32;
+    let trace_selected_queue = (selected_slot >> 32) as u32;
+    let trace_slot = selected_slot as u32;
+    let trace_stage = (stage_reason >> 32) as u32;
+    let trace_reason = stage_reason as u32;
     let value = UserspaceTraceValue {
         seq: unsafe { bpf_ktime_get_ns() },
         stage: trace_stage,
@@ -2531,6 +2606,22 @@ fn parse_ipv6(
 /// excluded local address, the exact configured WG listener owner-map tuple
 /// is the additional authority; a port-only match would shunt transit/DNAT UDP
 /// to the kernel and bypass the userspace policy engine.
+#[inline(never)]
+fn wg_steer_to_kernel_lazy(ctrl: &UserspaceCtrl, pkt: &ParsedPacket, ifindex: u32) -> bool {
+    if pkt.protocol != PROTO_UDP
+        || !wg_port_is_steered(pkt.flow_dst_port, &ctrl.wg_ports, ctrl.wg_port_count)
+    {
+        return false;
+    }
+    if pkt.udp_wg_transport_data {
+        return false;
+    }
+    let domain = ingress_domain_for(ifindex, pkt);
+    let local_destination =
+        is_local_destination(pkt, domain) || wg_zone_admits_packet(pkt, ifindex, false);
+    wg_steer_to_kernel_on_port_match(local_destination, pkt.udp_wg_transport_data)
+}
+
 fn wg_steer_to_kernel(ctrl: &UserspaceCtrl, pkt: &ParsedPacket, ingress_ifindex: u32, ingress_domain: u32) -> bool {
     // Order is load-bearing (#1432, #9587): the UDP test first, then the
     // bounded set scan (register compares), and the destination checks last.

@@ -661,6 +661,14 @@ type Manager struct {
 	// per Manager, after a successful enumeration; within a process the
 	// inventory is then maintained exactly as #6537 established.
 	ingressInventoryAdopted bool
+	// ingressFastInitialized records whether this Manager has performed its
+	// initial full sweep of the L1-hot userspace_ingress_ifaces_fast Array map.
+	ingressFastInitialized bool
+	// localBloomSynced records whether userspace_local_bloom has been populated
+	// from a complete local-address enumeration; gates
+	// userspaceCtrlFlagNoPassToKernel so the fast-transit bypass never arms
+	// against an empty/unpopulated bloom filter.
+	localBloomSynced bool
 	lastRSTv4               []netip.Addr
 	lastRSTv6               []netip.Addr
 	lastRSTAttempt          time.Time
