@@ -2695,11 +2695,27 @@ pub(super) fn enqueue_prepared_local_run_ensured(
             return;
         };
         // Hoist the 2 ms sliding-window rotation once per run instead of
-        // risking a 1 KB bitmap clear + popcount mid-run.
-        if now_ns > 0
-            && let Some(ff) = root.queues[queue_idx].flow_fair_state.as_deref_mut()
-        {
-            ff.rotate_recent_window_if_due(now_ns);
+        // risking a 1 KB bitmap clear + popcount mid-run. If rotation decays
+        // the recent-flow count on a non-exact shared-root queue, publish the
+        // updated active-flow count immediately so the per-item change check
+        // below never misses a rotation-driven drop.
+        if now_ns > 0 {
+            let rotated_changed =
+                if let Some(ff) = root.queues[queue_idx].flow_fair_state.as_deref_mut() {
+                    let pre_rotate = ff.active_flow_buckets.max(ff.recent_active_flows);
+                    ff.rotate_recent_window_if_due(now_ns);
+                    ff.active_flow_buckets.max(ff.recent_active_flows) != pre_rotate
+                } else {
+                    false
+                };
+            if rotated_changed
+                && !root.queues[queue_idx].config.exact
+                && root.shared_root_lease.is_some()
+            {
+                crate::afxdp::cos::queue_service::publish_cos_nonexact_root_active_flows_at(
+                    root, now_ns,
+                );
+            }
         }
 
         let mut current = Some(first_req);

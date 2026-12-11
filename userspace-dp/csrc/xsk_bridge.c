@@ -70,6 +70,12 @@ int bridge_xsk_libxdp_inhibit_prog_load_flag(void)
 XSK_RING_ABI_ASSERT(xsk_ring_prod);
 XSK_RING_ABI_ASSERT(xsk_ring_cons);
 
+_Static_assert(sizeof(struct xdp_desc) == 16, "xdp_desc size drift vs Rust mirror");
+_Static_assert(_Alignof(struct xdp_desc) == 8, "xdp_desc align drift vs Rust mirror");
+_Static_assert(offsetof(struct xdp_desc, addr) == 0, "xdp_desc addr offset drift");
+_Static_assert(offsetof(struct xdp_desc, len) == 8, "xdp_desc len offset drift");
+_Static_assert(offsetof(struct xdp_desc, options) == 12, "xdp_desc options offset drift");
+
 /* ── UMEM creation / destruction ──────────────────────────────────── */
 
 int bridge_xsk_umem_create(

@@ -564,10 +564,7 @@ pub(super) fn stage_flow_cache_hit(
             ForwardingDisposition::PolicyDenied | ForwardingDisposition::DiscardRoute
         ) {
             let deny_info = cached.policy_deny;
-            let cached_descriptor_clone = cached_descriptor.clone();
-            let cached_meta_clone = cached_metadata.clone();
-            return handle_cached_terminal_deny(
-                flow_state,
+            let outcome = handle_cached_terminal_deny(
                 tx,
                 scratch,
                 desc,
@@ -576,14 +573,23 @@ pub(super) fn stage_flow_cache_hit(
                 flow,
                 cached_decision,
                 deny_info,
-                &cached_descriptor_clone,
-                &cached_meta_clone,
+                cached_descriptor,
+                cached_metadata,
                 sessions,
                 now_ns,
                 worker_ctx,
                 telemetry,
                 &mut hints,
             );
+            if matches!(outcome, FlowCacheOutcome::FallThrough) {
+                flow_state
+                    .flow_cache
+                    .invalidate_slot(&flow.forward_key, meta.ingress_ifindex as i32);
+                flow_state.flow_cache.reclassify_hit_as_miss_arm(
+                    crate::afxdp::flow_cache::FlowCacheEvictionArm::PostHitDenySuperseded,
+                );
+            }
+            return outcome;
         }
         // #11413 + #18533 round 2 + Phase 4: both address-class gates judge in
         // one routing domain. Production poll loop passes the already-stamped
@@ -1294,10 +1300,13 @@ pub(super) fn stage_flow_cache_hit(
         if !recycle_now && let Some(src_mac) = live_source_mac {
             // Per-flow neighbor-learn memo: skip post-admission neighbor
             // learning when this flow is known off-link or freshly learned
-            // with unchanged MAC, refresh window, and shard_mac_epoch (#18533).
+            // with unchanged ingress ifindex, VLAN, MAC, refresh window, and
+            // shard_mac_epoch (#18533).
+            let ingress_ifindex = meta.ingress_ifindex as i32;
             if !cached.neighbor_learn_memo_hit(
                 worker_ctx.forwarding,
                 worker_ctx.dynamic_neighbors,
+                ingress_ifindex,
                 meta.ingress_vlan_id,
                 src_mac,
                 now_ns,
@@ -1314,6 +1323,7 @@ pub(super) fn stage_flow_cache_hit(
                     crate::afxdp::neighbor_dispatch::PostAdmissionNeighborLearnOutcome::OffLink => {
                         cached.record_neighbor_learn_off_link(
                             worker_ctx.forwarding,
+                            ingress_ifindex,
                             meta.ingress_vlan_id,
                         );
                     }
@@ -1322,6 +1332,7 @@ pub(super) fn stage_flow_cache_hit(
                         cached.record_neighbor_learn_fresh(
                             worker_ctx.forwarding,
                             last_learned_neighbor,
+                            ingress_ifindex,
                             meta.ingress_vlan_id,
                             src_mac,
                         );
@@ -1399,7 +1410,6 @@ struct CachedMirrorState {
 #[inline(never)]
 #[expect(clippy::too_many_arguments, reason = "outlined cold arm of stage_flow_cache_hit")]
 fn handle_cached_terminal_deny(
-    flow_state: &mut WorkerFlowCacheState,
     tx: &mut InlineTxBindings<'_>,
     scratch: &mut WorkerScratch,
     desc: XdpDesc,
@@ -1435,33 +1445,15 @@ fn handle_cached_terminal_deny(
                 .is_none_or(|cached_mac| cached_mac == live.mac)
         });
         if neighbor_landed {
-            flow_state
-                .flow_cache
-                .invalidate_slot(&flow.forward_key, meta.ingress_ifindex as i32);
-            flow_state.flow_cache.reclassify_hit_as_miss_arm(
-                crate::afxdp::flow_cache::FlowCacheEvictionArm::PostHitDenySuperseded,
-            );
             return FlowCacheOutcome::FallThrough;
         }
     }
     if sessions.has_session_hit_at(&flow.forward_key, now_ns) {
-        flow_state
-            .flow_cache
-            .invalidate_slot(&flow.forward_key, meta.ingress_ifindex as i32);
-        flow_state.flow_cache.reclassify_hit_as_miss_arm(
-            crate::afxdp::flow_cache::FlowCacheEvictionArm::PostHitDenySuperseded,
-        );
         return FlowCacheOutcome::FallThrough;
     }
     if cached_decision.resolution.disposition == ForwardingDisposition::PolicyDenied
         && policy_deny.is_none()
     {
-        flow_state
-            .flow_cache
-            .invalidate_slot(&flow.forward_key, meta.ingress_ifindex as i32);
-        flow_state.flow_cache.reclassify_hit_as_miss_arm(
-            crate::afxdp::flow_cache::FlowCacheEvictionArm::PostHitDenySuperseded,
-        );
         return FlowCacheOutcome::FallThrough;
     }
     cached_descriptor.input_filter_counters.for_each(|counter| {

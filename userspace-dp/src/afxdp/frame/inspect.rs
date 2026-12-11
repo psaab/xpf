@@ -2325,43 +2325,48 @@ pub(in crate::afxdp) fn parse_session_flow_and_l3_info_from_bytes(
         let l3 = checked.l3;
         match meta.addr_family as i32 {
             libc::AF_INET => {
-                if let Some(hdr) = frame.get(l3..)
-                    && hdr.len() >= 20
-                {
-                    let flags_frag = u16::from_be_bytes([hdr[6], hdr[7]]);
-                    if (flags_frag & 0x1fff) != 0 {
+                if let Some(hdr) = frame.get(l3..) {
+                    if hdr.len() >= 20 {
+                        let flags_frag = u16::from_be_bytes([hdr[6], hdr[7]]);
+                        if (flags_frag & 0x1fff) != 0 {
+                            l3_info.is_non_first_frag = true;
+                            l3_info.is_any_frag = true;
+                            return (None, l3_info);
+                        }
+                        let ver_ihl = hdr[0];
+                        let ihl = usize::from(ver_ihl & 0x0f) * 4;
+                        if (ver_ihl >> 4) == 4 && ihl >= 20 && hdr.len() >= ihl {
+                            let total_len = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+                            let end = l3.saturating_add(total_len).clamp(l3 + ihl, frame.len());
+                            let ip_decl = total_len.min(hdr.len());
+                            if let (Ok(l3_u16), Ok(end_u16), Ok(decl_u16)) = (
+                                u16::try_from(l3),
+                                u16::try_from(end),
+                                u16::try_from(ip_decl),
+                            ) {
+                                l3_info = ParsedPacketL3Info {
+                                    l3_offset: l3_u16,
+                                    declared_l3_end: end_u16,
+                                    ip_declared_len: decl_u16,
+                                    stamp_trusted: checked.stamp_trusted,
+                                    is_non_first_frag: false,
+                                    is_any_frag: (flags_frag & 0x3fff) != 0,
+                                    valid: true,
+                                };
+                            }
+                        }
+                    } else if hdr.len() >= 8
+                        && (u16::from_be_bytes([hdr[6], hdr[7]]) & 0x1fff) != 0
+                    {
                         l3_info.is_non_first_frag = true;
                         l3_info.is_any_frag = true;
                         return (None, l3_info);
-                    }
-                    let ver_ihl = hdr[0];
-                    let ihl = usize::from(ver_ihl & 0x0f) * 4;
-                    if (ver_ihl >> 4) == 4 && ihl >= 20 && hdr.len() >= ihl {
-                        let total_len = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
-                        let end = l3.saturating_add(total_len).clamp(l3 + ihl, frame.len());
-                        let ip_decl = total_len.min(hdr.len());
-                        if let (Ok(l3_u16), Ok(end_u16), Ok(decl_u16)) = (
-                            u16::try_from(l3),
-                            u16::try_from(end),
-                            u16::try_from(ip_decl),
-                        ) {
-                            l3_info = ParsedPacketL3Info {
-                                l3_offset: l3_u16,
-                                declared_l3_end: end_u16,
-                                ip_declared_len: decl_u16,
-                                stamp_trusted: checked.stamp_trusted,
-                                is_non_first_frag: false,
-                                is_any_frag: (flags_frag & 0x3fff) != 0,
-                                valid: true,
-                            };
-                        }
                     }
                 }
             }
             libc::AF_INET6 => {
                 if let Some(hdr) = frame.get(l3..)
                     && hdr.len() >= 40
-                    && (hdr[0] >> 4) == 6
                 {
                     let first_nh = hdr[6];
                     let (non_first, is_any_frag, ah_present) =
@@ -2385,26 +2390,28 @@ pub(in crate::afxdp) fn parse_session_flow_and_l3_info_from_bytes(
                         IPV6_AH_FLOWLESS_TOTAL.fetch_add(1, Ordering::Relaxed);
                         return (None, l3_info);
                     }
-                    let payload_len = u16::from_be_bytes([hdr[4], hdr[5]]) as usize;
-                    let end = l3
-                        .saturating_add(40)
-                        .saturating_add(payload_len)
-                        .clamp(l3 + 40, frame.len());
-                    let ip_decl = (40usize + payload_len).min(hdr.len());
-                    if let (Ok(l3_u16), Ok(end_u16), Ok(decl_u16)) = (
-                        u16::try_from(l3),
-                        u16::try_from(end),
-                        u16::try_from(ip_decl),
-                    ) {
-                        l3_info = ParsedPacketL3Info {
-                            l3_offset: l3_u16,
-                            declared_l3_end: end_u16,
-                            ip_declared_len: decl_u16,
-                            stamp_trusted: checked.stamp_trusted,
-                            is_non_first_frag: false,
-                            is_any_frag,
-                            valid: true,
-                        };
+                    if (hdr[0] >> 4) == 6 {
+                        let payload_len = u16::from_be_bytes([hdr[4], hdr[5]]) as usize;
+                        let end = l3
+                            .saturating_add(40)
+                            .saturating_add(payload_len)
+                            .clamp(l3 + 40, frame.len());
+                        let ip_decl = (40usize + payload_len).min(hdr.len());
+                        if let (Ok(l3_u16), Ok(end_u16), Ok(decl_u16)) = (
+                            u16::try_from(l3),
+                            u16::try_from(end),
+                            u16::try_from(ip_decl),
+                        ) {
+                            l3_info = ParsedPacketL3Info {
+                                l3_offset: l3_u16,
+                                declared_l3_end: end_u16,
+                                ip_declared_len: decl_u16,
+                                stamp_trusted: checked.stamp_trusted,
+                                is_non_first_frag: false,
+                                is_any_frag,
+                                valid: true,
+                            };
+                        }
                     }
                 }
             }

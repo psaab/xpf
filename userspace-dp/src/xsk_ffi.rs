@@ -1050,7 +1050,10 @@ impl ReadRx<'_> {
         // are const-asserted against the libxdp/kernel ABI (#4976). `count <= out.len()`
         // and every masked slot is in `0..=mask < size`.
         unsafe {
-            if self.ring.size.is_power_of_two() && mask == self.ring.size - 1 {
+            if self.ring.size.is_power_of_two()
+                && mask == self.ring.size - 1
+                && count <= self.ring.size as usize
+            {
                 let ring_cap = self.ring.size as usize;
                 let first_idx = (start & mask) as usize;
                 let first = count.min(ring_cap - first_idx);

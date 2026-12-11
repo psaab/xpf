@@ -195,7 +195,10 @@ const fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-const KEYED_FX_FINISH_SALT: u64 = 0x8ebc_6af0_9c88_c6e3;
+const KEYED_FX_FINISH_SALT: u64 = 0x8ebc_6af0_9c88_c6e2;
+// `self.secret` is always odd, so an even salt guarantees `self.secret ^ salt`
+// is always odd (never even, never zero) for every possible 64-bit seed.
+const _: () = assert!(KEYED_FX_FINISH_SALT & 1 == 0);
 
 impl KeyedFxHasher {
     #[inline(always)]
@@ -345,5 +348,34 @@ mod keyed_fx_adversarial_tests {
             multi_collisions, 0,
             "wymix v6 bit-63 differential pair must not collide across seeds"
         );
+    }
+
+    #[test]
+    fn finish_multiplier_stays_odd_and_nonzero_at_former_collapse_seed() {
+        // Invert splitmix64(seed ^ 0xa076_1d64_78bd_642f) to hit the exact seed
+        // whose `state.secret() == 0x8ebc_6af0_9c88_c6e3` (which collapsed
+        // `secret ^ salt` to 0 when the finish salt was odd).
+        let mut x = 0x8ebc_6af0_9c88_c6e3u64 ^ 0xe703_7ed1_a0b4_28dbu64;
+        x ^= x >> 31;
+        x ^= x >> 62;
+        x = x.wrapping_mul(0x3196_42b2_d24d_8ec3u64);
+        x ^= x >> 27;
+        x ^= x >> 54;
+        x = x.wrapping_mul(0x96de_1b17_3f11_9089u64);
+        x ^= x >> 30;
+        x ^= x >> 60;
+        let collapse_seed = x ^ 0xa076_1d64_78bd_642fu64;
+        let state = HotPathSeededState::new(collapse_seed);
+        assert_eq!(state.secret(), 0x8ebc_6af0_9c88_c6e3);
+        assert_ne!(
+            (state.secret() ^ KEYED_FX_FINISH_SALT) & 1,
+            0,
+            "finish multiplier must stay odd"
+        );
+        let h1 = hash_bytes(collapse_seed, b"flow-key-alpha-1");
+        let h2 = hash_bytes(collapse_seed, b"flow-key-beta-2");
+        assert_ne!(h1, 0);
+        assert_ne!(h2, 0);
+        assert_ne!(h1, h2, "distinct keys must not collapse at former-zero seed");
     }
 }

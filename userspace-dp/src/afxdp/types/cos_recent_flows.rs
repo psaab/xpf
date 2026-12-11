@@ -72,14 +72,18 @@ impl FlowFairState {
             && matches!(key.discriminator, TunnelDiscriminator::None)
             && let (IpAddr::V4(src), IpAddr::V4(dst)) = (key.src_ip, key.dst_ip)
         {
+            const _: () = assert!(COS_FLOW_FAIR_BUCKETS <= (1 << 12));
+            // Mask covering key bits (0..48) + valid bit (63), excluding the
+            // 12-bit bucket payload stored in bits 48..60.
+            const W1_KEY_MASK: u64 = 0x8000_ffff_ffff_ffff;
             let src_u32 = u32::from(src);
             let dst_u32 = u32::from(dst);
             let w0 = (src_u32 as u64) | ((dst_u32 as u64) << 32);
-            let w1 = (key.src_port as u64)
+            let w1_key = (key.src_port as u64)
                 | ((key.dst_port as u64) << 16)
                 | ((key.addr_family as u64) << 32)
                 | ((key.protocol as u64) << 40)
-                | (1u64 << 48);
+                | (1u64 << 63);
             let slot_idx = ((key.src_port as usize)
                 ^ (key.dst_port as usize)
                 ^ ((src_u32 >> 16) as usize)
@@ -87,8 +91,8 @@ impl FlowFairState {
                 & (COS_FLOW_BUCKET_CACHE_SLOTS - 1);
             if self.bucket_cache_seed == self.flow_hash_seed {
                 let slot = self.bucket_cache[slot_idx];
-                if slot.w0 == w0 && slot.w1 == w1 {
-                    return usize::from(slot.bucket);
+                if slot.w0 == w0 && (slot.w1 & W1_KEY_MASK) == w1_key {
+                    return ((slot.w1 >> 48) as usize) & COS_FLOW_FAIR_BUCKET_MASK;
                 }
             } else {
                 self.bucket_cache = [CoSFlowBucketCacheSlot::default(); COS_FLOW_BUCKET_CACHE_SLOTS];
@@ -97,8 +101,7 @@ impl FlowFairState {
             let bucket = compute(self.flow_hash_seed, Some(key));
             self.bucket_cache[slot_idx] = CoSFlowBucketCacheSlot {
                 w0,
-                w1,
-                bucket: bucket as u16,
+                w1: w1_key | (((bucket & COS_FLOW_FAIR_BUCKET_MASK) as u64) << 48),
             };
             return bucket;
         }

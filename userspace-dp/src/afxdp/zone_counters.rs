@@ -934,6 +934,18 @@ mod tests {
             for _ in 0..10 {
                 coalescer.record(&map, 1, 2, 1500);
             }
+            // Intra-zone (ingress == egress == 1) and #7173 one-sided unzoned (zone 999 absent).
+            coalescer.record(&map, 1, 1, 500);
+            coalescer.record(&map, 1, 999, 250);
+            coalescer.record(&map, 999, 2, 350);
+            // Before overflow or explicit flush, TLS ZONE_PENDING MUST remain untouched.
+            ZONE_PENDING.with(|pending| {
+                assert_eq!(
+                    pending.borrow().touched_slots,
+                    0,
+                    "batch coalescer must not touch TLS ZONE_PENDING before flush/overflow"
+                );
+            });
             // Touch > BATCH_ZONE_COALESCER_SLOTS (8) distinct zones to force inline overflow flush.
             for z in 3..=11u32 {
                 coalescer.record(&map, z, z + 1, 100);
@@ -943,10 +955,12 @@ mod tests {
         flush(&store, &map, &caches);
         let rows = snap(&store);
         let find = |z: u32| rows.iter().find(|r| r.zone_id == z).unwrap();
-        assert_eq!(find(1).ingress_packets, 10);
-        assert_eq!(find(1).ingress_bytes, 15_000);
-        assert_eq!(find(2).egress_packets, 10);
-        assert_eq!(find(2).egress_bytes, 15_000);
+        assert_eq!(find(1).ingress_packets, 12);
+        assert_eq!(find(1).ingress_bytes, 15_750);
+        assert_eq!(find(1).egress_packets, 1);
+        assert_eq!(find(1).egress_bytes, 500);
+        assert_eq!(find(2).egress_packets, 11);
+        assert_eq!(find(2).egress_bytes, 15_350);
         assert_eq!(find(3).ingress_packets, 1);
         assert_eq!(find(12).egress_packets, 1);
         assert_eq!(find(6).ingress_packets, 1);

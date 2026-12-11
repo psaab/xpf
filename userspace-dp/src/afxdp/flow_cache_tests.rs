@@ -4806,30 +4806,15 @@ fn neighbor_learn_memo_invalidates_on_unpublished_snapshot_mac_refresh_and_shard
     let mac_a = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01];
     let mac_b = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02];
 
-    // 1. publish_epoch == 0 MUST NEVER memoize or hit.
+    // 1. publish_epoch == 0 MUST NEVER memoize or hit (neither off-link nor fresh).
     let mut forwarding = ForwardingState::default();
     forwarding.publish_epoch = 0;
-    entry.record_neighbor_learn_off_link(&forwarding, 100);
+    entry.record_neighbor_learn_off_link(&forwarding, 7, 100);
     assert!(
-        !entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 100, mac_a, 1_000),
+        !entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 7, 100, mac_a, 1_000),
         "publish_epoch == 0 must never hit off-link memo"
     );
-
-    // 2. Negative (off-link) memo hits on same (publish_epoch, vlan) and invalidates on change.
-    forwarding.publish_epoch = 7;
-    entry.record_neighbor_learn_off_link(&forwarding, 100);
-    assert!(entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 100, mac_a, 1_000));
-    assert!(entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 100, mac_b, 999_000_000_000));
-    assert!(!entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 200, mac_a, 1_000));
-    forwarding.publish_epoch = 8;
-    assert!(!entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 100, mac_a, 1_000));
-
-    // 3. Positive (on-link) memo invalidates on MAC change (#18533), refresh interval,
-    //    shard_mac_epoch change, and publish_epoch advance.
-    neighbors.insert((7, entry.key.src_ip), NeighborEntry { mac: mac_a });
-    let shard_idx = ShardedNeighborMap::shard_index(&(7, entry.key.src_ip));
-    let initial_shard_epoch = neighbors.shard_mac_epoch(shard_idx);
-    let dedup = LearnedNeighborDedup {
+    let zero_epoch_dedup = LearnedNeighborDedup {
         key: Some(LearnedNeighborKey {
             ingress_ifindex: 7,
             ingress_vlan_id: 100,
@@ -4837,24 +4822,96 @@ fn neighbor_learn_memo_invalidates_on_unpublished_snapshot_mac_refresh_and_shard
             src_mac: mac_a,
         }),
         logical_alias_ifindex: 0,
+        last_refresh_ns: 1_000,
+        epochs: [0, 0],
+        shard_indices: [0, 0],
+        forwarding_epoch: 0,
+    };
+    entry.record_neighbor_learn_fresh(&forwarding, &zero_epoch_dedup, 7, 100, mac_a);
+    assert!(
+        !entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 7, 100, mac_a, 1_001),
+        "publish_epoch == 0 must never hit positive fresh memo"
+    );
+
+    // 2. Negative (off-link) memo hits on same (publish_epoch, ingress_ifindex, vlan)
+    //    and invalidates on ingress_ifindex, vlan, or publish_epoch change.
+    forwarding.publish_epoch = 7;
+    entry.record_neighbor_learn_off_link(&forwarding, 7, 100);
+    assert!(entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 7, 100, mac_a, 1_000));
+    assert!(entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 7, 100, mac_b, 999_000_000_000));
+    assert!(!entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 8, 100, mac_a, 1_000));
+    assert!(!entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 7, 200, mac_a, 1_000));
+    forwarding.publish_epoch = 8;
+    assert!(!entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 7, 100, mac_a, 1_000));
+
+    // 3. Positive (on-link) memo invalidates on MAC change (#18533), ingress_ifindex
+    //    change, backwards clock, refresh interval, and primary/alias shard_mac_epoch.
+    neighbors.insert((7, entry.key.src_ip), NeighborEntry { mac: mac_a });
+    neighbors.insert((70, entry.key.src_ip), NeighborEntry { mac: mac_a });
+    let shard_idx = ShardedNeighborMap::shard_index(&(7, entry.key.src_ip));
+    let alias_shard_idx = ShardedNeighborMap::shard_index(&(70, entry.key.src_ip));
+    let initial_shard_epoch = neighbors.shard_mac_epoch(shard_idx);
+    let initial_alias_epoch = neighbors.shard_mac_epoch(alias_shard_idx);
+    let dedup = LearnedNeighborDedup {
+        key: Some(LearnedNeighborKey {
+            ingress_ifindex: 7,
+            ingress_vlan_id: 100,
+            src_ip: entry.key.src_ip,
+            src_mac: mac_a,
+        }),
+        logical_alias_ifindex: 70,
         last_refresh_ns: 10_000,
-        epochs: [initial_shard_epoch, 0],
-        shard_indices: [shard_idx as u16, 0],
+        epochs: [initial_shard_epoch, initial_alias_epoch],
+        shard_indices: [shard_idx as u16, alias_shard_idx as u16],
         forwarding_epoch: 8,
     };
-    entry.record_neighbor_learn_fresh(&forwarding, &dedup, 100, mac_a);
-    assert!(entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 100, mac_a, 10_001));
+    entry.record_neighbor_learn_fresh(&forwarding, &dedup, 7, 100, mac_a);
+    assert!(entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 7, 100, mac_a, 10_001));
+    // ingress_ifindex change -> miss.
+    assert!(!entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 9, 100, mac_a, 10_001));
     // MAC change (#18533) -> miss.
-    assert!(!entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 100, mac_b, 10_001));
+    assert!(!entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 7, 100, mac_b, 10_001));
+    // Backwards clock (now_ns < last_refresh_ns) -> miss.
+    assert!(!entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 7, 100, mac_a, 9_999));
     // Refresh interval elapsed -> miss.
     assert!(!entry.neighbor_learn_memo_hit(
         &forwarding,
         &neighbors,
+        7,
         100,
         mac_a,
         10_000 + RX_LEARNED_NEIGHBOR_REFRESH_INTERVAL_NS,
     ));
-    // Advancing shard_mac_epoch (neighbor MAC updated/pruned) -> miss.
+    // Advancing alias shard_mac_epoch (has_alias == true) -> miss.
+    assert!(neighbors.insert_if_changed((70, entry.key.src_ip), NeighborEntry { mac: mac_b }));
+    assert!(
+        !entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 7, 100, mac_a, 10_001),
+        "alias shard_mac_epoch advance must invalidate memo"
+    );
+    // Re-record with current alias epoch, then advance primary shard_mac_epoch -> miss.
+    let updated_alias_epoch = neighbors.shard_mac_epoch(alias_shard_idx);
+    let dedup_primary = LearnedNeighborDedup {
+        epochs: [initial_shard_epoch, updated_alias_epoch],
+        ..dedup
+    };
+    entry.record_neighbor_learn_fresh(&forwarding, &dedup_primary, 7, 100, mac_a);
+    assert!(entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 7, 100, mac_a, 10_001));
     assert!(neighbors.insert_if_changed((7, entry.key.src_ip), NeighborEntry { mac: mac_b }));
-    assert!(!entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 100, mac_a, 10_001));
+    assert!(!entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 7, 100, mac_a, 10_001));
+
+    // 4. FlowCache::insert resets dest_owner_memo so re-inserted entries carry no stale memo.
+    let mut cache = FlowCache::new();
+    let stale_entry = make_entry(make_key(), stamp, 0);
+    stale_entry.record_neighbor_learn_off_link(&forwarding, 7, 100);
+    assert!(stale_entry.neighbor_learn_memo_hit(&forwarding, &neighbors, 7, 100, mac_a, 10_001));
+    let key = stale_entry.key.clone();
+    cache.insert(stale_entry);
+    let set = cache.set_index_for_cache(&key, 7);
+    let inserted = cache.entries[set * FLOW_CACHE_WAYS]
+        .as_ref()
+        .expect("inserted entry present");
+    assert!(
+        !inserted.neighbor_learn_memo_hit(&forwarding, &neighbors, 7, 100, mac_a, 10_001),
+        "FlowCache::insert must reset dest_owner_memo"
+    );
 }

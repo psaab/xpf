@@ -275,8 +275,8 @@ impl std::hash::Hash for SessionKey {
         match (self.src_ip, self.dst_ip) {
             (IpAddr::V4(src), IpAddr::V4(dst)) => {
                 // Compact 3-word IPv4 hash (no 49-byte zeroed stack buffer).
-                let w0 = (u32::from_ne_bytes(src.octets()) as u64)
-                    | ((u32::from_ne_bytes(dst.octets()) as u64) << 32);
+                let w0 = (u32::from_le_bytes(src.octets()) as u64)
+                    | ((u32::from_le_bytes(dst.octets()) as u64) << 32);
                 state.write_u64(w0);
                 state.write_u64(ports_domain);
                 state.write_u64(meta_base | (0x44u64 << 24));
@@ -297,7 +297,7 @@ impl std::hash::Hash for SessionKey {
             }
             (IpAddr::V4(src), IpAddr::V6(dst)) => {
                 let d = dst.octets();
-                state.write_u64(u32::from_ne_bytes(src.octets()) as u64);
+                state.write_u64(u32::from_le_bytes(src.octets()) as u64);
                 state.write_u64(u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]));
                 state.write_u64(u64::from_le_bytes([
                     d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15],
@@ -311,7 +311,7 @@ impl std::hash::Hash for SessionKey {
                 state.write_u64(u64::from_le_bytes([
                     s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15],
                 ]));
-                state.write_u64(u32::from_ne_bytes(dst.octets()) as u64);
+                state.write_u64(u32::from_le_bytes(dst.octets()) as u64);
                 state.write_u64(ports_domain);
                 state.write_u64(meta_base | (0x64u64 << 24));
             }

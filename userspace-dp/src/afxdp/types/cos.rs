@@ -1301,12 +1301,16 @@ pub(in crate::afxdp) struct CoSAdmissionLimitsCache {
 pub(in crate::afxdp) const COS_FLOW_BUCKET_CACHE_SLOTS: usize = 32;
 
 /// Direct-mapped IPv4 default-domain flow-bucket cache slot inside `FlowFairState`.
+/// Layout: `w0 = src_ip | (dst_ip << 32)`; `w1 = src_port | (dst_port << 16) |
+/// (addr_family << 32) | (protocol << 40) | (bucket_12bit << 48) | (1 << 63)`.
+/// Exactly 16 bytes (4 slots per 64-byte cache line; 32 slots = 512 bytes).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::afxdp) struct CoSFlowBucketCacheSlot {
     pub(in crate::afxdp) w0: u64,
     pub(in crate::afxdp) w1: u64,
-    pub(in crate::afxdp) bucket: u16,
 }
+
+const _: () = assert!(core::mem::size_of::<CoSFlowBucketCacheSlot>() == 16);
 
 impl FlowFairState {
     /// Owned-value constructor. Retained for tests that genuinely need an
@@ -1357,7 +1361,7 @@ impl FlowFairState {
     ///
     /// SAFETY contract (verified by the `flow_fair_state_tests` field-
     /// equivalence test and `cargo +nightly miri`):
-    ///   * Every one of the 18 fields is written exactly once below — keep
+    ///   * Every one of the 21 fields is written exactly once below — keep
     ///     this in lockstep with the struct definition and with `new()`.
     ///   * `flow_bucket_items` (`[VecDeque; N]`) and `pop_snapshot_stack`
     ///     (`Vec`) are NON-trivial types: a zeroed `Vec`/`VecDeque` is NOT a

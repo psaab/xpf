@@ -1839,3 +1839,78 @@ fn v6_ah_sighting_covers_chained_and_esp_controls_10729() {
         "ESP is terminal, never AH-sighted"
     );
 }
+
+#[test]
+fn parse_session_flow_malformed_v6_non6_nibble_still_gates_ah_and_non_first_frag() {
+    // Malformed IPv6 frame (EtherType 0x86dd so frame_l3_offset resolves l3=14,
+    // but version nibble corrupted to 0x40 instead of 0x60) carrying an AH
+    // extension header and a complete metadata tuple. Even with a bad version
+    // nibble, the AH fail-closed gate MUST still fire and return None (and
+    // l3_info.valid must stay false).
+    let mut ah_payload = vec![PROTO_TCP, 1u8];
+    ah_payload.extend_from_slice(&[0u8; 10]); // 12B AH header
+    ah_payload.extend_from_slice(&[0x12, 0x34, 0x00, 0x50]); // TCP ports
+    ah_payload.extend_from_slice(&[0u8; 16]);
+    let mut ah_frame = v6_frame(51, ah_payload.len() as u16, &ah_payload);
+    ah_frame[14] = 0x40; // corrupt version nibble from 6 -> 4
+    let mut meta = UserspaceDpMeta {
+        addr_family: libc::AF_INET6 as u8,
+        protocol: PROTO_TCP,
+        l3_offset: 14,
+        l4_offset: (14 + 40 + 12) as u16,
+        flow_src_port: 0x1234,
+        flow_dst_port: 80,
+        ..UserspaceDpMeta::default()
+    };
+    meta.flow_src_addr = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    meta.flow_dst_addr = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+
+    let before_ah = IPV6_AH_FLOWLESS_TOTAL.load(Ordering::Relaxed);
+    let (flow_ah, info_ah) = parse_session_flow_and_l3_info_from_bytes(&ah_frame, &meta);
+    assert_eq!(flow_ah, None, "malformed non-6-nibble IPv6 with AH must fail closed");
+    assert!(!info_ah.valid, "malformed non-6-nibble IPv6 must not set l3_info.valid");
+    assert!(
+        IPV6_AH_FLOWLESS_TOTAL.load(Ordering::Relaxed) > before_ah,
+        "AH fail-closed counter must advance even when version nibble != 6"
+    );
+
+    // Same malformed non-6-nibble IPv6 frame carrying a non-first Fragment header
+    // (next_hdr=44, frag offset = 1 unit = 0x0008). Must fail closed with
+    // is_non_first_frag == true and is_any_frag == true.
+    let mut frag_payload = vec![PROTO_TCP, 0u8, 0x00, 0x08, 0xde, 0xad, 0xbe, 0xef];
+    frag_payload.extend_from_slice(&[0u8; 20]);
+    let mut frag_frame = v6_frame(44, frag_payload.len() as u16, &frag_payload);
+    frag_frame[14] = 0x40;
+    let (flow_frag, info_frag) = parse_session_flow_and_l3_info_from_bytes(&frag_frame, &meta);
+    assert_eq!(flow_frag, None, "malformed non-6-nibble IPv6 non-first frag must fail closed");
+    assert!(info_frag.is_non_first_frag);
+    assert!(info_frag.is_any_frag);
+    assert!(!info_frag.valid);
+}
+
+#[test]
+fn parse_session_flow_truncated_v4_non_first_frag_marks_frag_flags_and_returns_none() {
+    // Truncated 12-byte IPv4 header (14B Ethernet + 12B IPv4 = 26B total, < 20B IPv4)
+    // with non-zero fragment offset (bytes 6..8 = 0x0001) and complete meta tuple.
+    let mut frame = vec![0u8; 14 + 12];
+    frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    frame[14] = 0x45;
+    frame[14 + 6..14 + 8].copy_from_slice(&0x0001u16.to_be_bytes());
+    let mut meta = UserspaceDpMeta {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_TCP,
+        l3_offset: 14,
+        l4_offset: 34,
+        flow_src_port: 12345,
+        flow_dst_port: 80,
+        ..UserspaceDpMeta::default()
+    };
+    meta.flow_src_addr[..4].copy_from_slice(&[10, 0, 1, 1]);
+    meta.flow_dst_addr[..4].copy_from_slice(&[10, 0, 2, 2]);
+
+    let (flow, info) = parse_session_flow_and_l3_info_from_bytes(&frame, &meta);
+    assert_eq!(flow, None, "truncated IPv4 non-first fragment must fail closed");
+    assert!(info.is_non_first_frag);
+    assert!(info.is_any_frag);
+    assert!(!info.valid);
+}

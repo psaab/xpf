@@ -474,6 +474,7 @@ pub(super) struct FlowCacheEntry {
 pub(super) struct FlowNeighborLearnMemo {
     pub(super) forwarding_epoch: u64,
     pub(super) last_refresh_ns: u64,
+    pub(super) ingress_ifindex: i32,
     pub(super) epochs: [u32; 2],
     pub(super) shard_indices: [u16; 2],
     pub(super) ingress_vlan_id: u16,
@@ -619,6 +620,7 @@ impl FlowCacheEntry {
         &self,
         forwarding: &ForwardingState,
         dynamic_neighbors: &super::ShardedNeighborMap,
+        ingress_ifindex: i32,
         ingress_vlan_id: u16,
         src_mac: [u8; 6],
         now_ns: u64,
@@ -628,14 +630,18 @@ impl FlowCacheEntry {
             return false;
         }
         let memo = self.dest_owner_memo.neighbor_learn.get();
-        if memo.forwarding_epoch != epoch || memo.ingress_vlan_id != ingress_vlan_id {
+        if memo.forwarding_epoch != epoch
+            || memo.ingress_ifindex != ingress_ifindex
+            || memo.ingress_vlan_id != ingress_vlan_id
+        {
             return false;
         }
         if memo.is_off_link {
             return true;
         }
         if memo.src_mac != src_mac
-            || now_ns.saturating_sub(memo.last_refresh_ns)
+            || now_ns < memo.last_refresh_ns
+            || now_ns - memo.last_refresh_ns
                 >= super::sharded_neighbor::RX_LEARNED_NEIGHBOR_REFRESH_INTERVAL_NS
         {
             return false;
@@ -650,12 +656,14 @@ impl FlowCacheEntry {
     pub(super) fn record_neighbor_learn_off_link(
         &self,
         forwarding: &ForwardingState,
+        ingress_ifindex: i32,
         ingress_vlan_id: u16,
     ) {
         let epoch = forwarding.publish_epoch;
         if epoch != 0 {
             self.dest_owner_memo.neighbor_learn.set(FlowNeighborLearnMemo {
                 forwarding_epoch: epoch,
+                ingress_ifindex,
                 ingress_vlan_id,
                 is_off_link: true,
                 ..FlowNeighborLearnMemo::default()
@@ -668,6 +676,7 @@ impl FlowCacheEntry {
         &self,
         forwarding: &ForwardingState,
         dedup: &super::LearnedNeighborDedup,
+        ingress_ifindex: i32,
         ingress_vlan_id: u16,
         src_mac: [u8; 6],
     ) {
@@ -676,6 +685,7 @@ impl FlowCacheEntry {
             self.dest_owner_memo.neighbor_learn.set(FlowNeighborLearnMemo {
                 forwarding_epoch: epoch,
                 last_refresh_ns: dedup.last_refresh_ns,
+                ingress_ifindex,
                 epochs: dedup.epochs,
                 shard_indices: dedup.shard_indices,
                 ingress_vlan_id,
@@ -1741,8 +1751,8 @@ impl FlowCache {
             crate::session::SESSION_KEY_HASHES_FOR_TEST
                 .with(|count| count.set(count.get() + 1));
             let secret = state.secret();
-            let w0 = (u32::from_ne_bytes(src.octets()) as u64)
-                | ((u32::from_ne_bytes(dst.octets()) as u64) << 32);
+            let w0 = (u32::from_le_bytes(src.octets()) as u64)
+                | ((u32::from_le_bytes(dst.octets()) as u64) << 32);
             let w1 = (key.src_port as u64)
                 | ((key.dst_port as u64) << 16)
                 | ((key.routing_domain as u64) << 32);
@@ -2207,6 +2217,16 @@ impl FlowCache {
         // its first cache hit refreshes it. A re-inserted (re-resolved)
         // entry carries no stale served stamp from the previous decision.
         entry.descriptor.last_queue_id = entry.descriptor.tx_selection.queue_id;
+        // Clear neighbor-learn / egress / transit-class memos on (re-)insert so
+        // a recycled/cloned entry never carries stale per-flow state, while
+        // preserving `dest_owner` (keyed on `(publish_epoch, target)`, which
+        // #18534 fixtures explicitly seed before calling `insert`).
+        entry.dest_owner_memo.egress_meta.set((0, 0, 0));
+        entry.dest_owner_memo.transit_class_ok.set((0, 0));
+        entry
+            .dest_owner_memo
+            .neighbor_learn
+            .set(FlowNeighborLearnMemo::default());
         let set = self.set_index_for_cache(&entry.key, entry.ingress_ifindex);
         let base = set * FLOW_CACHE_WAYS;
         // Dedup-on-insert: if this set already holds the same key
