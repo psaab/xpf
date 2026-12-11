@@ -309,6 +309,13 @@ pub(crate) struct ShardedNeighborMap {
     /// (the shard is precomputed at cache-miss time) — allocation-free per
     /// docs/engineering-style.md hot-path rules.
     shard_mac_epochs: [AtomicU32; NUM_SHARDS],
+    /// Monotonic version bumped with Release on every `bump_shard_epoch` call,
+    /// cache-line isolated from `shard_mac_epochs` and `insert_generation`.
+    /// Lets `worker_loop` skip 64 per-shard Acquire loads and 256 B x N
+    /// `tick_neighbor_epochs` copies on steady-state ticks with zero neighbor
+    /// MAC changes or removals while preserving `#19034` Release/Acquire
+    /// ordering against `RuntimeView` refreshes.
+    epoch_version: crate::afxdp::CachePaddedAtomicU64,
 
     /// #5673: cumulative count of data-path neighbor LEARNS refused because
     /// the target shard was already at `MAX_DYNAMIC_NEIGHBORS_PER_SHARD`. A
@@ -353,9 +360,14 @@ pub(crate) struct ShardedNeighborMap {
 
 const _: () = assert!(std::mem::align_of::<ShardedNeighborMap>() >= 64);
 const _: () = assert!(std::mem::offset_of!(ShardedNeighborMap, insert_generation) % 64 == 0);
+const _: () = assert!(std::mem::offset_of!(ShardedNeighborMap, epoch_version) % 64 == 0);
 const _: () = assert!(std::mem::offset_of!(ShardedNeighborMap, learn_cap_drops) % 64 == 0);
 const _: () = assert!(
     std::mem::offset_of!(ShardedNeighborMap, insert_generation) / 64
+        != std::mem::offset_of!(ShardedNeighborMap, shard_mac_epochs) / 64
+);
+const _: () = assert!(
+    std::mem::offset_of!(ShardedNeighborMap, epoch_version) / 64
         != std::mem::offset_of!(ShardedNeighborMap, shard_mac_epochs) / 64
 );
 
@@ -380,6 +392,7 @@ impl ShardedNeighborMap {
             arp_solicited_at: ShardedMap::new(),
             shard_probe_counts: std::array::from_fn(|_| AtomicU32::new(0)),
             shard_mac_epochs: std::array::from_fn(|_| AtomicU32::new(0)),
+            epoch_version: crate::afxdp::CachePaddedAtomicU64::new(1),
             learn_cap_drops: crate::afxdp::CachePaddedAtomicU64::new(0),
             insert_generation: crate::afxdp::CachePaddedAtomicU64::new(0),
             arp_overwrite_refusals: AtomicU64::new(0),
@@ -698,15 +711,25 @@ impl ShardedNeighborMap {
         }))
     }
 
+    /// Monotonic version of `shard_mac_epochs` (starts at 1). Acquire pairs
+    /// with `bump_shard_epoch`'s Release store so a worker that skips
+    /// `snapshot_shard_epochs()` when unchanged preserves `#19034` ordering.
+    #[inline]
+    pub(in crate::afxdp) fn epoch_version(&self) -> u64 {
+        self.epoch_version.load(Ordering::Acquire)
+    }
+
     /// #5147: advance the neighbor-resolution epoch of the shard that holds
     /// `key`. Called under the shard lock on a MAC replacement or actual
     /// removal so a concurrent fast-path hit cannot retain a stale decision.
     /// Release: pairs with the Acquire tick snapshot
-    /// (`snapshot_shard_epochs`), so everything the writer published before
-    /// the bump is visible to a worker whose snapshot saw it (#19034).
+    /// (`snapshot_shard_epochs` and `epoch_version`), so everything the writer
+    /// published before the bump is visible to a worker whose snapshot saw it
+    /// (#19034).
     #[inline]
     fn bump_shard_epoch(&self, shard: usize) {
         self.shard_mac_epochs[shard].fetch_add(1, Ordering::Release);
+        self.epoch_version.fetch_add(1, Ordering::Release);
     }
 
     fn lock_shard(&self, idx: usize) -> MutexGuard<'_, FastMap<(i32, IpAddr), NeighborRecord>> {

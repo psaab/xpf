@@ -552,8 +552,9 @@ fn established_cache_hit_skips_handshake_evidence_scan_18520() {
 }
 
 /// Measurement twin of the stuck pre-fix shape: a pure Opening pair taking
-/// cached data hits (what A looked like before #18520) still pays the #16223
-/// evidence scan — once per packet now that the dead second call is gone.
+/// cached data hits (what A looked like before #18520) runs the #16223
+/// evidence scan once on the first payload hit, then skips repeat scans while
+/// `handshake_evidence_epoch` is unchanged.
 #[test]
 fn opening_cache_hit_pays_one_evidence_scan_18520() {
     let mut node = syn_on_a();
@@ -571,8 +572,13 @@ fn opening_cache_hit_pays_one_evidence_scan_18520() {
         hashes as f64 / HITS as f64,
         probes as f64 / HITS as f64
     );
-    // One `cache_hit_handshake_progress` + its `node_served_evidence`.
-    assert_eq!(probes, 2 * HITS, "exactly one evidence scan per non-established payload hit");
+    // One `cache_hit_handshake_progress` + its `node_served_evidence` on the
+    // first refused payload hit; subsequent hits skip while evidence epoch is
+    // unchanged.
+    assert_eq!(
+        probes, 2,
+        "only the first refused payload hit runs the evidence scan while handshake_evidence_epoch is unchanged"
+    );
 }
 
 /// Coordinator follow-up (tcp-cluster failover, #18503 shape): the new owner

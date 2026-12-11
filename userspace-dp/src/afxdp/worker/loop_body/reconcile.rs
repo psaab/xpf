@@ -1174,6 +1174,48 @@ pub(super) fn adopt_rotated_forwarding(
     cos_changed
 }
 
+/// #1621: merge each binding's cold-path worker-local counters into a single
+/// `WorkerColdPathCounters` and publish via `cold_path_atomics`. Runs on the
+/// cold ~1 Hz runtime-publish cadence; kept out-of-line so it stays out of
+/// `worker_loop`'s hot I-cache and keeps `loop_body/mod.rs` below the #13075
+/// refactor ceiling.
+#[cold]
+#[inline(never)]
+pub(super) fn publish_worker_cold_path_counters(
+    bindings: &[BindingWorker],
+    cold_path_atomics: &crate::afxdp::cold_path_hist::WorkerColdPathAtomics,
+) {
+    use crate::afxdp::cold_path_hist as cph;
+    let mut merged = cph::WorkerColdPathCounters::default();
+    for binding in bindings.iter() {
+        let src = &binding.cold_path;
+        merged.sample_phase = merged.sample_phase.saturating_add(src.sample_phase);
+        merged.wrapper_underflow_count = merged
+            .wrapper_underflow_count
+            .saturating_add(src.wrapper_underflow_count);
+        for slot in 0..cph::POLICY_COLD_PATH_ZONE_PAIR_SLOTS {
+            merged.sum_ns[slot] = merged.sum_ns[slot].saturating_add(src.sum_ns[slot]);
+            merged.samples[slot] = merged.samples[slot].saturating_add(src.samples[slot]);
+            for b in 0..cph::POLICY_COLD_PATH_HIST_BUCKETS {
+                merged.buckets[slot][b] =
+                    merged.buckets[slot][b].saturating_add(src.buckets[slot][b]);
+            }
+            if merged.first_key[slot] == 0 {
+                merged.first_key[slot] = src.first_key[slot];
+            } else if src.first_key[slot] != 0 && src.first_key[slot] != merged.first_key[slot] {
+                merged.builder_collision[slot] = true;
+            }
+            merged.builder_collision[slot] |= src.builder_collision[slot];
+        }
+    }
+    if let Some(first) = bindings.first() {
+        merged.ns_per_tsc_q32 = first.cold_path.ns_per_tsc_q32;
+        merged.wrapper_ns_baseline = first.cold_path.wrapper_ns_baseline;
+        merged.clock_source = first.cold_path.clock_source;
+    }
+    cold_path_atomics.publish_from_local(&merged);
+}
+
 /// #9856: one worker's resumable owner-RG export. Lives in the worker-loop
 /// locals (persists across passes); `None` = idle. Adopted from
 /// `WorkerCommandResults` when Export commands arrive; cleared on completion

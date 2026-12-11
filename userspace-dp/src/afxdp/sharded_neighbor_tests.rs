@@ -1998,3 +1998,30 @@ fn neighbor_record_and_probed_neighbor_size_invariants_19230() {
         std::mem::size_of::<NeighborRecord>()
     );
 }
+
+#[test]
+fn epoch_version_tracks_mac_changes_and_removals_without_bumping_on_same_mac() {
+    let map = ShardedNeighborMap::new();
+    let k = key_v4(7, 55);
+    assert_eq!(map.epoch_version(), 1, "epoch_version must start at 1");
+
+    // First insert does not bump shard epoch or epoch_version.
+    map.insert(k, entry(0x11));
+    assert_eq!(map.epoch_version(), 1);
+
+    // Same-MAC refresh keeps epoch_version constant.
+    assert!(!map.insert_if_changed(k, entry(0x11)));
+    assert_eq!(map.epoch_version(), 1);
+
+    // Differing-MAC replacement bumps shard epoch and epoch_version.
+    assert!(map.insert_if_changed(k, entry(0x22)));
+    assert_eq!(map.epoch_version(), 2);
+
+    // Removing an existing key bumps epoch_version.
+    map.remove(&k);
+    assert_eq!(map.epoch_version(), 3);
+
+    // Removing an already-absent key keeps epoch_version constant.
+    map.remove(&k);
+    assert_eq!(map.epoch_version(), 3);
+}

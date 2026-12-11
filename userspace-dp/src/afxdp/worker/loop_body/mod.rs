@@ -476,6 +476,7 @@ pub(crate) fn worker_loop(
     // prevent.
     let mut idle_poll_degraded = false;
     let mut poll_start = 0usize;
+    let mut last_neighbor_epoch_version: u64 = 0;
     // #7201: the recycled landing buffer for `apply_worker_commands`'s bounded
     // prefix drain. Owned here, outside the loop, because the point is that it
     // is REUSED: the drain it replaces did `core::mem::take(&mut *pending)`,
@@ -795,74 +796,35 @@ pub(crate) fn worker_loop(
                     }
                 }
                 runtime_atomics.publish(&wr_counters, loop_now_ns);
-                // #1621: alongside the runtime publish, merge each
-                // binding's cold-path worker-local counters into a
-                // single WorkerColdPathCounters and publish via the
-                // sibling atomics' own cold_window_gen seqlock.
-                //
-                // Per plan v1 §4.2: saturating_add buckets / sum_ns /
-                // samples / sample_phase / wrapper_underflow_count;
-                // OR alias_seen; first-non-zero first_key (cross-
-                // binding aliasing detected when bindings disagree).
-                {
-                    use crate::afxdp::cold_path_hist as cph;
-                    let mut merged = cph::WorkerColdPathCounters::default();
-                    for binding in bindings.iter() {
-                        let src = &binding.cold_path;
-                        merged.sample_phase = merged.sample_phase.saturating_add(src.sample_phase);
-                        merged.wrapper_underflow_count = merged
-                            .wrapper_underflow_count
-                            .saturating_add(src.wrapper_underflow_count);
-                        for slot in 0..cph::POLICY_COLD_PATH_ZONE_PAIR_SLOTS {
-                            merged.sum_ns[slot] =
-                                merged.sum_ns[slot].saturating_add(src.sum_ns[slot]);
-                            merged.samples[slot] =
-                                merged.samples[slot].saturating_add(src.samples[slot]);
-                            for b in 0..cph::POLICY_COLD_PATH_HIST_BUCKETS {
-                                merged.buckets[slot][b] =
-                                    merged.buckets[slot][b].saturating_add(src.buckets[slot][b]);
-                            }
-                            // first_key + builder_collision cross-binding merge.
-                            if merged.first_key[slot] == 0 {
-                                merged.first_key[slot] = src.first_key[slot];
-                            } else if src.first_key[slot] != 0
-                                && src.first_key[slot] != merged.first_key[slot]
-                            {
-                                merged.builder_collision[slot] = true;
-                            }
-                            merged.builder_collision[slot] |= src.builder_collision[slot];
-                        }
-                    }
-                    // All bindings on this worker share the same pinned
-                    // core ⇒ same TSC calibration. Take any binding's
-                    // value (default = 0 if no bindings — calibration
-                    // not yet installed).
-                    if let Some(first) = bindings.first() {
-                        merged.ns_per_tsc_q32 = first.cold_path.ns_per_tsc_q32;
-                        merged.wrapper_ns_baseline = first.cold_path.wrapper_ns_baseline;
-                        merged.clock_source = first.cold_path.clock_source;
-                    }
-                    cold_path_atomics.publish_from_local(&merged);
-                }
+                reconcile::publish_worker_cold_path_counters(&bindings, &cold_path_atomics);
                 wr_last_publish_ns = loop_now_ns;
             }
         }
         let loop_now_secs = loop_now_ns / 1_000_000_000;
         let mut rebuild_cos_fast_interfaces = false;
-        // #19034: snapshot neighbor epochs BEFORE checking the runtime-view
-        // epoch. If a publish-then-bump writer's neighbor bump is observed in
-        // `fast_epochs`, Release/Acquire transitivity guarantees
-        // `shared_runtime.epoch()` observes the new epoch and enters the full
-        // `snapshot_epochs_then_refresh_view` refresh below.
-        let (tick_neighbor_epochs, new_forwarding_opt, live_validation) = {
-            let fast_epochs = dynamic_neighbors.snapshot_shard_epochs();
+        // #19034: check `epoch_version` (and snapshot all 64 shard epochs when
+        // it changed) BEFORE checking the runtime-view epoch. On steady-state
+        // ticks where `epoch_version == last_neighbor_epoch_version` and the
+        // runtime view has not rotated, this avoids 64 Acquire shard loads and
+        // 256 B x N `tick_neighbor_epochs` copies per tick while preserving
+        // Release/Acquire transitivity: if any publish-then-bump writer's bump
+        // is observed here, `shared_runtime.epoch()` must observe the new view
+        // epoch and enter `snapshot_epochs_then_refresh_view` below.
+        let (tick_neighbor_epochs_update, new_forwarding_opt, live_validation) = {
+            let cur_neigh_ver = dynamic_neighbors.epoch_version();
+            let snapped_epochs = if cur_neigh_ver != last_neighbor_epoch_version {
+                Some(dynamic_neighbors.snapshot_shard_epochs())
+            } else {
+                None
+            };
             let cur_runtime_epoch = shared_runtime.epoch();
             let ipsec_pending = ipsec_inner_transport.as_ref().is_some_and(|t| {
                 t.has_pending_work_cached(worker_id, &mut cached_ipsec_queue, &mut epochs.ipsec_queues)
             });
             if cur_runtime_epoch != epochs.runtime_view || ipsec_pending {
                 epochs.runtime_view = cur_runtime_epoch;
-                snapshot_epochs_then_refresh_view(&dynamic_neighbors, &forwarding, &shared_runtime, || {}, |view| {
+                last_neighbor_epoch_version = cur_neigh_ver;
+                let (snapped, new_forwarding, live_val) = snapshot_epochs_then_refresh_view(&dynamic_neighbors, &forwarding, &shared_runtime, || {}, |view| {
                 let Some(transport) = ipsec_inner_transport.as_ref() else {
                     return;
                 };
@@ -992,13 +954,19 @@ pub(crate) fn worker_loop(
                 } else {
                     ipsec_inner_completions.clear();
                 }
-                })
+                });
+                (Some(snapped), new_forwarding, live_val)
+            } else if let Some(snapped) = snapped_epochs {
+                last_neighbor_epoch_version = cur_neigh_ver;
+                (Some(snapped), None, validation)
             } else {
-                (fast_epochs, None, validation)
+                (None, None, validation)
             }
         };
-        for binding in bindings.iter_mut() {
-            binding.tick_neighbor_epochs = Some(tick_neighbor_epochs);
+        if let Some(tick_neighbor_epochs) = tick_neighbor_epochs_update {
+            for binding in bindings.iter_mut() {
+                binding.tick_neighbor_epochs = Some(tick_neighbor_epochs);
+            }
         }
         // #11075/#12074: FIB generation advanced. #11373 re-resolves stale
         // sessions on their next hit; #12074 re-judges zone policy if that
@@ -1513,12 +1481,13 @@ pub(crate) fn worker_loop(
         // setting and rarely changes. Workers load the ArcSwap-protected
         // forwarding state above so this is L1-hot.
         let cold_path_sample_mask = forwarding.cold_path_sample_mask;
-        for offset in 0..bindings.len() {
-            let idx = if bindings.is_empty() {
-                0
-            } else {
-                (poll_start + offset) % bindings.len()
-            };
+        let num_bindings = bindings.len();
+        let mut idx = if num_bindings == 0 || poll_start >= num_bindings {
+            0
+        } else {
+            poll_start
+        };
+        for _ in 0..num_bindings {
             // #18560: a binding with parked packets runs a held pass first,
             // which takes no injected packet; leave it for the next binding.
             let held_pending = bindings.get(idx).is_some_and(|binding| !binding.view_held.is_empty());
@@ -1589,6 +1558,10 @@ pub(crate) fn worker_loop(
             ) {
                 did_work = true;
             }
+            idx += 1;
+            if idx == num_bindings {
+                idx = 0;
+            }
         }
         prev_iter_real_work = did_real_work;
         // #19032: publish RX-poll progress after the binding sweep runs (even
@@ -1644,7 +1617,10 @@ pub(crate) fn worker_loop(
             dbg.accumulate(&dbg_poll);
         }
         if !bindings.is_empty() {
-            poll_start = (poll_start + 1) % bindings.len();
+            poll_start += 1;
+            if poll_start == bindings.len() {
+                poll_start = 0;
+            }
         }
         if loop_now_ns.saturating_sub(last_cos_status_ns) >= COS_STATUS_INTERVAL_NS {
             publish_worker_cos_statuses(
@@ -1915,7 +1891,11 @@ pub(crate) fn worker_loop(
                 // Interrupt mode still needs a short local spin before blocking.
                 // Firewall-local TCP flows are ACK-latency-sensitive; blocking
                 // immediately on the first empty poll collapses cwnd badly.
-                if idle_iters <= IDLE_SPIN_ITERS {
+                let spin_limit = idle_poll::interrupt_spin_limit(
+                    passive_tx_only,
+                    !forwarding.cos.interfaces.is_empty(),
+                );
+                if idle_iters <= spin_limit {
                     wr_state = WorkerRuntimeState::IdleSpin;
                     std::hint::spin_loop();
                 } else if !interrupt_poll_fds.is_empty() {

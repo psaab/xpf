@@ -1823,3 +1823,134 @@ fn ct_slice_emit_counts_first_and_fail_closed_arms_16217() {
     assert_eq!(ups.len(), 1);
     assert_eq!(ups[0].tcp_handshake_state, established, "carve-out Update must carry wire=4");
 }
+
+#[test]
+fn split_opening_unpending_skips_repeat_progress_probes_until_evidence_epoch_advances() {
+    let (mut table, forward, _reverse, now) = opening_pair();
+    // Unrelated established flow on the same worker table: steady-state
+    // reverse packets on it must NOT bust the evidence epoch for other flows.
+    let other_fwd = SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_TCP,
+        src_ip: IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 61, 200)),
+        dst_ip: IpAddr::V4(std::net::Ipv4Addr::new(172, 16, 80, 201)),
+        src_port: 54321,
+        dst_port: 443,
+        routing_domain: 0,
+        discriminator: TunnelDiscriminator::None,
+    };
+    let other_rev = reverse_session_key(&other_fwd, crate::nat::NatDecision::default());
+    assert!(table.install_with_protocol_with_origin(
+        other_fwd.clone(),
+        decision(),
+        metadata(),
+        SessionOrigin::ForwardFlow,
+        now,
+        PROTO_TCP,
+        crate::tcp_flags::TCP_ACK,
+    ));
+    let mut other_rev_meta = metadata();
+    other_rev_meta.is_reverse = true;
+    assert!(table.install_with_protocol_with_origin(
+        other_rev.clone(),
+        decision(),
+        other_rev_meta,
+        SessionOrigin::ReverseFlow,
+        now,
+        PROTO_TCP,
+        crate::tcp_flags::TCP_ACK,
+    ));
+    // Prime the unrelated flow's first reverse packet so its node_served_stamps
+    // entry is already (Established, rev > 0).
+    assert!(table.probe_hit_with_ack(
+        &other_rev,
+        now + 1,
+        100,
+        crate::tcp_flags::TCP_ACK,
+        50,
+        0,
+        None,
+    ));
+
+    // Confirm `forward` is Opening (`!established && !handshake_pending`).
+    assert_eq!(
+        table.entry_by_key(&forward).map(|e| (e.established, e.handshake_pending)),
+        Some((false, false))
+    );
+
+    // First payload hit on `forward` runs cache_hit_handshake_progress +
+    // node_served_evidence once, observes absent evidence, and stamps
+    // progress_refused_epochs[handle].
+    let probes_before = table.handshake_progress_probe_count_for_test();
+    assert!(table.probe_hit_with_ack(
+        &forward,
+        now + 10,
+        1400,
+        crate::tcp_flags::TCP_ACK,
+        1340,
+        0,
+        None,
+    ));
+    let probes_after_first = table.handshake_progress_probe_count_for_test();
+    assert!(
+        probes_after_first > probes_before,
+        "first payload hit must probe node_served_evidence"
+    );
+    assert_eq!(
+        table.entry_by_key(&forward).map(|e| (e.established, e.handshake_pending)),
+        Some((false, false)),
+        "without evidence, Opening row stays Opening"
+    );
+
+    // Subsequent steady-state payload hits — even interleaved with reverse
+    // traffic on an unrelated established flow — must NOT re-run
+    // cache_hit_handshake_progress / node_served_evidence.
+    for i in 1..=20u64 {
+        assert!(table.probe_hit_with_ack(
+            &other_rev,
+            now + 10 + i * 2,
+            100,
+            crate::tcp_flags::TCP_ACK,
+            50,
+            0,
+            None,
+        ));
+        assert!(table.probe_hit_with_ack(
+            &forward,
+            now + 11 + i * 2,
+            1400,
+            crate::tcp_flags::TCP_ACK,
+            1340,
+            0,
+            None,
+        ));
+    }
+    assert_eq!(
+        table.handshake_progress_probe_count_for_test(),
+        probes_after_first,
+        "steady-state payload hits on refused Opening row must skip repeat node_served_evidence scans"
+    );
+
+    // As soon as node_served_evidence arrives via note_node_served_handshake,
+    // handshake_evidence_epoch advances and the very next payload hit completes
+    // the row immediately.
+    table.note_node_served_handshake(&forward, TcpHandshakeState::Established.to_wire(), 1);
+    assert!(table.probe_hit_with_ack(
+        &forward,
+        now + 100,
+        1400,
+        crate::tcp_flags::TCP_ACK,
+        1340,
+        0,
+        None,
+    ));
+    assert_eq!(
+        table.entry_by_key(&forward).map(|e| (e.established, e.handshake_pending)),
+        Some((true, false)),
+        "once evidence epoch advances, the next payload hit must complete the row"
+    );
+    assert!(
+        table.handshake_progress_probe_count_for_test() > probes_after_first,
+        "epoch bump must re-enable cache_hit_handshake_progress"
+    );
+}

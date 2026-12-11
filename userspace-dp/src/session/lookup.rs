@@ -1379,6 +1379,9 @@ impl SessionTable {
         let state_transition = !defer_all
             && (propagate.close || propagate.established || propagate.handshake_completed);
         if state_transition {
+            if propagate.established || propagate.handshake_completed {
+                self.bump_handshake_evidence_epoch();
+            }
             let is_reverse_matched = self
                 .entry_by_key(&actual_key)
                 .is_some_and(|e| e.metadata.is_reverse);
@@ -1462,6 +1465,7 @@ impl SessionTable {
                         false
                     };
                     if matched_present {
+                        self.bump_handshake_evidence_epoch();
                         self.propagate_tcp_state_to_companion(
                             &matched_key,
                             now_ns,
@@ -1506,6 +1510,7 @@ impl SessionTable {
                             entry.metadata.inactivity_timeout_ns,
                             opening_override_ns,
                         );
+                        self.bump_handshake_evidence_epoch();
                     }
                     let fwd_key2 = if self
                         .entry_by_key(&matched_key)

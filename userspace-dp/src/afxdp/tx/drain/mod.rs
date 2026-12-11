@@ -585,88 +585,125 @@ pub(super) fn ingest_cos_pending_tx_with_provenance(
     // caching BOTH Step 1 and Step 2 options on the decision, then
     // dispatching Step 1 → Step 2 → Step 3 with failure fallthrough
     // at each boundary.
-    #[derive(Clone, Copy)]
-    enum CachedStep1 {
-        Live(*const BindingLiveState),
-        Command(u32),
-    }
-    #[derive(Clone, Copy)]
-    struct CachedDecision {
-        step1: Option<CachedStep1>,
-        step2: Option<*const BindingLiveState>,
-    }
-    let mut cached_key: Option<(i32, Option<u8>)> = None;
-    let mut cached_decision: Option<CachedDecision> = None;
-    process_pending_queue_in_place(&mut pending, |req| {
+    // #780 fast path (safe, zero-unsafe, zero-Arc::clone):
+    // Process consecutive runs sharing `(egress_ifindex, cos_queue_id)`.
+    // - Local-only runs (both Step 1 and Step 2 bail) cache `cached_local_only_key`
+    //   and call `enqueue_local_into_cos` directly with zero `FastMap` lookups.
+    // - Redirect runs (Step 1 or Step 2 present) hold `&BindingLiveState` inside
+    //   a scoped immutable borrow of `binding.cos.cos_fast_interfaces` for the
+    //   entire consecutive same-key run, exiting the borrow scope only when both
+    //   Step 1 and Step 2 fail and fall through to Step 3 (`enqueue_local_into_cos`).
+    // Preserves exact Step 1 -> Step 2 -> Step 3 cascade and failure-fallthrough
+    // semantics without raw pointers or `Arc::clone` atomic refcount traffic.
+    let mut cached_local_only_key: Option<(i32, Option<u8>)> = None;
+    let mut remaining = pending.len();
+    while remaining > 0 {
+        let Some(req) = pending.pop_front() else {
+            break;
+        };
+        remaining -= 1;
         let key = (req.egress_ifindex, req.cos_queue_id);
-        if cached_key != Some(key) {
-            cached_key = Some(key);
-            let iface_fast_opt = binding.cos.cos_fast_interfaces.get(&req.egress_ifindex);
-            let resolved = resolve_local_routing_decision(
+        if cached_local_only_key == Some(key) {
+            if let Err(req) = enqueue_local_into_cos(
+                binding,
+                forwarding,
+                req,
+                now_ns,
+                Some(&mut *shared_recycles),
+            ) {
+                pending.push_back(req);
+            }
+            continue;
+        }
+        let mut fallback_req: Option<TxRequest> = None;
+        let is_local_only;
+        {
+            let iface_fast_opt = binding.cos.cos_fast_interfaces.get(&key.0);
+            let decision = resolve_local_routing_decision(
                 iface_fast_opt,
-                req.cos_queue_id,
+                key.1,
                 worker_id,
                 &binding.live,
             );
-            cached_decision = Some(CachedDecision {
-                step1: resolved.step1.map(|s| match s {
-                    Step1Action::Live(live) => CachedStep1::Live(live as *const BindingLiveState),
-                    Step1Action::Command(id) => CachedStep1::Command(id),
-                }),
-                step2: resolved.step2.map(|live| live as *const BindingLiveState),
-            });
-        }
-        let decision = cached_decision.expect("decision cached above");
-        // Try Step 1 first (if present).
-        // SAFETY: Every `*const BindingLiveState` points into a heap-allocated
-        // `Arc<BindingLiveState>` held inside `binding.cos.cos_fast_interfaces`,
-        // which is never mutated or dropped during this drain loop, and is only
-        // ever shared-borrowed (`&BindingLiveState`), never aliased by `&mut`.
-        let req = match decision.step1 {
-            Some(CachedStep1::Live(live_ptr)) => {
-                match unsafe { &*live_ptr }.enqueue_tx_owned(req) {
-                    Ok(()) => return Ok(()),
-                    Err(req) => req,
-                }
-            }
-            Some(CachedStep1::Command(owner_worker_id)) => {
-                if let Some(commands) = worker_commands_by_id.get(&owner_worker_id) {
-                    // #1807: a poisoned mutex is RECOVERED (committed-
-                    // prefix + clear_poison policy, worker_queue.rs).
-                    let mut pending = crate::afxdp::worker_queue::lock_recover(commands);
-                    match worker_queue::push_shaped_local_bounded(
-                        &mut pending,
-                        req,
-                    ) {
-                        Ok(()) => return Ok(()),
-                        Err(req) => req,
+            is_local_only = decision.step1.is_none() && decision.step2.is_none();
+            if is_local_only {
+                fallback_req = Some(req);
+            } else {
+                let mut cur_req = req;
+                loop {
+                    // Try Step 1 first (if present).
+                    let after_step1 = match decision.step1 {
+                        Some(Step1Action::Live(live)) => match live.enqueue_tx_owned(cur_req) {
+                            Ok(()) => None,
+                            Err(req) => Some(req),
+                        },
+                        Some(Step1Action::Command(owner_worker_id)) => {
+                            if let Some(commands) = worker_commands_by_id.get(&owner_worker_id) {
+                                // #1807: a poisoned mutex is RECOVERED (committed-
+                                // prefix + clear_poison policy, worker_queue.rs).
+                                let mut cmd_pending =
+                                    crate::afxdp::worker_queue::lock_recover(commands);
+                                match worker_queue::push_shaped_local_bounded(
+                                    &mut cmd_pending,
+                                    cur_req,
+                                ) {
+                                    Ok(()) => None,
+                                    Err(req) => Some(req),
+                                }
+                            } else {
+                                Some(cur_req)
+                            }
+                        }
+                        None => Some(cur_req),
+                    };
+                    // Fallthrough to Step 2 (if present).
+                    if let Some(req) = after_step1 {
+                        let after_step2 = match decision.step2 {
+                            Some(live) => match live.enqueue_tx_owned(req) {
+                                Ok(()) => None,
+                                Err(req) => Some(req),
+                            },
+                            None => Some(req),
+                        };
+                        if let Some(req) = after_step2 {
+                            // Both Step 1 and Step 2 failed; drop the immutable
+                            // borrow and fall through to Step 3 (EnqueueLocal).
+                            fallback_req = Some(req);
+                            break;
+                        }
                     }
-                } else {
-                    req
+                    if remaining == 0 {
+                        break;
+                    }
+                    let next_matches = pending.front().is_some_and(|next| {
+                        (next.egress_ifindex, next.cos_queue_id) == key
+                    });
+                    if !next_matches {
+                        break;
+                    }
+                    let Some(next_req) = pending.pop_front() else {
+                        break;
+                    };
+                    remaining -= 1;
+                    cur_req = next_req;
                 }
             }
-            None => req,
-        };
-        // Fallthrough to Step 2 (if present).
-        let req = match decision.step2 {
-            Some(live_ptr) => match unsafe { &*live_ptr }.enqueue_tx_owned(req) {
-                Ok(()) => return Ok(()),
-                Err(req) => req,
-            },
-            None => req,
-        };
-        // Fallthrough to Step 3 (EnqueueLocal).
-        match enqueue_local_into_cos(
-            binding,
-            forwarding,
-            req,
-            now_ns,
-            Some(&mut *shared_recycles),
-        ) {
-            Ok(()) => Ok(()),
-            Err(req) => Err(req),
         }
-    });
+        if is_local_only {
+            cached_local_only_key = Some(key);
+        }
+        if let Some(req) = fallback_req {
+            if let Err(req) = enqueue_local_into_cos(
+                binding,
+                forwarding,
+                req,
+                now_ns,
+                Some(&mut *shared_recycles),
+            ) {
+                pending.push_back(req);
+            }
+        }
+    }
     binding.tx_pipeline.pending_tx_local = pending;
     bound_pending_tx_local(binding);
     flush_deferred_exact_backlog_publishes(binding);
@@ -683,6 +720,7 @@ fn flush_deferred_exact_backlog_publishes(binding: &mut BindingWorker) {
     binding.cos.dirty_exact_backlog_ifindexes = dirty;
 }
 
+#[cfg(test)]
 fn process_pending_queue_in_place<T, F>(pending: &mut VecDeque<T>, mut f: F)
 where
     F: FnMut(T) -> Result<(), T>,

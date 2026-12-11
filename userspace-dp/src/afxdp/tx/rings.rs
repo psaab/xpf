@@ -105,6 +105,23 @@ pub(in crate::afxdp) const ZEROCOPY_TX_STALL_WAKE_NS: u64 = 500_000;
 /// periodic wake backstop.
 pub(in crate::afxdp) const ZEROCOPY_RX_IDLE_WAKE_NS: u64 = 10_000_000;
 
+/// Low-watermark on posted kernel fill-ring frames (`device.pending()`).
+/// When the kernel signals `needs_wakeup()` and posted fill depth is at or
+/// below 512 frames, `drain_pending_fill` wakes NAPI immediately to prevent RX
+/// starvation (`rx_xsk_buff_alloc_err`). When more than 512 frames are already
+/// posted to the NIC, `needs_wakeup()` is rate-limited to at most once per
+/// `TX_WAKE_MIN_INTERVAL_NS` (50 us) to kill redundant `poll(POLLIN)` syscalls
+/// while mlx5 NAPI (`rx-usecs=8`) has not yet cleared `XDP_RING_NEED_WAKEUP`.
+pub(in crate::afxdp) const FILL_WAKE_LOW_WATERMARK: u32 = 512;
+
+#[inline]
+fn fill_wake_due(needs_wakeup: bool, fill_pending: u32, last_rx_wake_ns: u64, now_ns: u64) -> bool {
+    let since_rx_wake = now_ns.saturating_sub(last_rx_wake_ns);
+    (needs_wakeup
+        && (fill_pending <= FILL_WAKE_LOW_WATERMARK || since_rx_wake >= TX_WAKE_MIN_INTERVAL_NS))
+        || since_rx_wake >= FILL_WAKE_SAFETY_INTERVAL_NS
+}
+
 #[inline]
 fn account_tx_completions(outstanding_tx: u32, reaped: u32) -> (u32, u64) {
     match outstanding_tx.checked_sub(reaped) {
@@ -353,14 +370,17 @@ pub(in crate::afxdp) fn drain_pending_fill(binding: &mut BindingWorker, now_ns: 
             hook(binding);
         }
     }
-    // Only wake NAPI when the kernel signals it needs fill ring entries,
-    // or as a safety net every FILL_WAKE_SAFETY_INTERVAL_NS to prevent
-    // lost-wakeup stalls from the race between commit() and needs_wakeup.
-    // Without the needs_wakeup gate, every drain triggers a sendto() syscall
-    // (142K/sec at line rate), spending ~20% CPU in syscall entry/exit.
-    if binding.xsk.device.needs_wakeup()
-        || now_ns.saturating_sub(binding.timers.last_rx_wake_ns) >= FILL_WAKE_SAFETY_INTERVAL_NS
-    {
+    // Only wake NAPI when the kernel signals it needs fill ring entries (with
+    // immediate wake at or below FILL_WAKE_LOW_WATERMARK and 50 us rate-limit
+    // when >512 frames are already posted to the NIC), or as a safety net every
+    // FILL_WAKE_SAFETY_INTERVAL_NS to prevent lost-wakeup stalls from the race
+    // between commit() and needs_wakeup.
+    if fill_wake_due(
+        binding.xsk.device.needs_wakeup(),
+        binding.xsk.device.pending(),
+        binding.timers.last_rx_wake_ns,
+        now_ns,
+    ) {
         maybe_wake_rx(binding, true, now_ns);
     }
     update_binding_debug_state(binding);
@@ -1304,5 +1324,57 @@ mod tests {
             binding.telemetry.dbg_sendto_calls, 2,
             "backlog wake must fire again after TX_WAKE_MIN_INTERVAL_NS"
         );
+    }
+
+    #[test]
+    fn fill_wake_due_wakes_immediately_at_low_watermark_and_rate_limits_above() {
+        assert_eq!(FILL_WAKE_LOW_WATERMARK, 512);
+        let t0 = 10_000_000u64;
+
+        // Low watermark (<= 512 posted frames): needs_wakeup() wakes immediately
+        // even 1 ns after the prior wake (zero starvation risk).
+        assert!(fill_wake_due(true, 0, t0, t0 + 1));
+        assert!(fill_wake_due(true, FILL_WAKE_LOW_WATERMARK, t0, t0 + 1));
+
+        // Above low watermark (> 512 posted frames): needs_wakeup() is
+        // rate-limited until TX_WAKE_MIN_INTERVAL_NS (50 us) elapses.
+        assert!(
+            !fill_wake_due(true, FILL_WAKE_LOW_WATERMARK + 1, t0, t0 + 1),
+            "needs_wakeup above low watermark must be rate-limited within 50 us"
+        );
+        assert!(
+            !fill_wake_due(
+                true,
+                FILL_WAKE_LOW_WATERMARK + 1,
+                t0,
+                t0 + TX_WAKE_MIN_INTERVAL_NS - 1
+            ),
+            "needs_wakeup above low watermark must stay suppressed before TX_WAKE_MIN_INTERVAL_NS"
+        );
+        assert!(
+            fill_wake_due(
+                true,
+                FILL_WAKE_LOW_WATERMARK + 1,
+                t0,
+                t0 + TX_WAKE_MIN_INTERVAL_NS
+            ),
+            "needs_wakeup above low watermark must fire once TX_WAKE_MIN_INTERVAL_NS elapses"
+        );
+
+        // When !needs_wakeup(), stays suppressed regardless of watermark until
+        // FILL_WAKE_SAFETY_INTERVAL_NS backstop elapses.
+        assert!(!fill_wake_due(false, 0, t0, t0 + TX_WAKE_MIN_INTERVAL_NS));
+        assert!(!fill_wake_due(
+            false,
+            0,
+            t0,
+            t0 + FILL_WAKE_SAFETY_INTERVAL_NS - 1
+        ));
+        assert!(fill_wake_due(
+            false,
+            0,
+            t0,
+            t0 + FILL_WAKE_SAFETY_INTERVAL_NS
+        ));
     }
 }

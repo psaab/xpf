@@ -540,6 +540,7 @@ impl SessionTable {
                         opening_override_ns,
                     );
                 }
+                self.bump_handshake_evidence_epoch();
                 self.propagate_tcp_state_to_companion(
                     forward_key,
                     now_ns,
@@ -583,6 +584,7 @@ impl SessionTable {
                     entry.last_seen_ns = entry.last_seen_ns.max(now_ns);
                     entry.expires_after_ns = promoted_timeout_ns;
                 }
+                self.bump_handshake_evidence_epoch();
                 self.propagate_tcp_state_to_companion(
                     forward_key,
                     now_ns,

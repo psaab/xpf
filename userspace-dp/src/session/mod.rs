@@ -3285,6 +3285,19 @@ pub(crate) struct SessionTable {
     /// #19318: slab-handle-indexed sidecar tracking attached sibling counter
     /// slots without growing `SessionEntry` (pinned at 648 B by `#18722`).
     sibling_counter_slots: Vec<Option<sibling_counters::LocalCounterSlot>>,
+    /// Monotonic table-local epoch bumped whenever any mutation could change
+    /// `node_served_evidence(key).promoted_and_served()` from `false` to `true`
+    /// (new/replaced entry, handshake completion/promotion, first reverse
+    /// packet, or `node_served_stamps` transition into Established / rev>0).
+    /// Starts at 1 so 0 means "never refused". Plain u64 (worker-owned, zero
+    /// atomics).
+    handshake_evidence_epoch: u64,
+    /// Slab-handle-indexed sidecar storing `handshake_evidence_epoch` at which
+    /// a split-worker Opening row (`!established && !handshake_pending`) last
+    /// ran `cache_hit_handshake_progress` and found `node_served_evidence`
+    /// absent. Skips redundant per-packet `node_served_evidence` scans while
+    /// unchanged without growing `SessionEntry` (pinned at 648 B by `#18722`).
+    progress_refused_epochs: Vec<u64>,
     /// #19063 cell seam: shared-row reads made by the restore fence.
     #[cfg(test)]
     promote_fence_shared_reads: u64,
@@ -3527,6 +3540,8 @@ impl SessionTable {
             shared_counters: None,
             worker_counter_pages: sibling_counters::WorkerCounterPages::default(),
             sibling_counter_slots: Vec::new(),
+            handshake_evidence_epoch: 1,
+            progress_refused_epochs: Vec::new(),
             #[cfg(test)]
             promote_fence_shared_reads: 0,
             // #4915: monotonic session-id counter starts at 1 (0 = "unknown"
@@ -5404,7 +5419,34 @@ impl SessionTable {
             );
             *slot = None;
         }
+        self.clear_progress_refused_epoch(raw);
+        self.bump_handshake_evidence_epoch();
         raw
+    }
+
+    #[inline]
+    pub(in crate::session) fn bump_handshake_evidence_epoch(&mut self) {
+        self.handshake_evidence_epoch = self.handshake_evidence_epoch.wrapping_add(1).max(1);
+    }
+
+    #[inline]
+    fn progress_refused_epoch(&self, handle: usize) -> u64 {
+        self.progress_refused_epochs.get(handle).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    fn set_progress_refused_epoch(&mut self, handle: usize, epoch: u64) {
+        if handle >= self.progress_refused_epochs.len() {
+            self.progress_refused_epochs.resize(handle + 1, 0);
+        }
+        self.progress_refused_epochs[handle] = epoch;
+    }
+
+    #[inline]
+    fn clear_progress_refused_epoch(&mut self, handle: usize) {
+        if let Some(slot) = self.progress_refused_epochs.get_mut(handle) {
+            *slot = 0;
+        }
     }
 
     fn remove_bare_tuple_handle(&mut self, key: BareSessionTuple, handle: u32) {
@@ -6635,10 +6677,12 @@ impl SessionTable {
         // completing ACK still advanced node-level evidence.
         self.pending_probe_stage_transitions
             .retain(|(k, _, _)| k != &undo.canonical_key);
+        let mut restored_stamp = false;
         for slot in &undo.stamp_snapshots {
             let Some((stamp_key, prior)) = slot else {
                 continue;
             };
+            restored_stamp = true;
             match prior {
                 Some(v) => {
                     self.node_served_stamps.insert(stamp_key.clone(), *v);
@@ -6647,6 +6691,9 @@ impl SessionTable {
                     self.node_served_stamps.remove(stamp_key);
                 }
             }
+        }
+        if restored_stamp {
+            self.bump_handshake_evidence_epoch();
         }
         had_deferred
     }
@@ -6769,7 +6816,7 @@ impl SessionTable {
         let mut probed_reverse_live: Option<(usize, u64)> = None;
         let mut sibling_counter_target: Option<(usize, bool)> = None;
         let packet_is_rst = matches!(key.protocol, PROTO_TCP) && has_rst(tcp_flags);
-        let ((probed_is_reverse, probed_nat), ack_validation_candidate) =
+        let ((probed_is_reverse, probed_nat), ack_validation_candidate, probed_handle, probed_opening_unpending) =
             match self.record_by_key_mut_with_handle_and_hint(
                 key,
                 expected_install_epoch,
@@ -6791,6 +6838,7 @@ impl SessionTable {
                 }
                 let entry = &mut record.entry;
                 let probed = (entry.metadata.is_reverse, entry.decision.nat);
+                let probed_opening_unpending = !entry.established && !entry.handshake_pending;
                 let ack_validation_candidate = !entry.closing
                     && matches!(key.protocol, PROTO_TCP)
                     && (!entry.established || entry.handshake_pending)
@@ -6932,7 +6980,7 @@ impl SessionTable {
                     );
                 }
                 }
-                (probed, ack_validation_candidate)
+                (probed, ack_validation_candidate, probed_handle, probed_opening_unpending)
             }
             None => {
                 // #18656: no direct/alias record. A post-NAT forward tuple
@@ -6991,7 +7039,11 @@ impl SessionTable {
                 completing = Some((candidate_key, candidate_nat));
             }
         }
-        if completing.is_none() && progress_shape {
+        if completing.is_none()
+            && progress_shape
+            && (!probed_opening_unpending
+                || self.progress_refused_epoch(probed_handle) != self.handshake_evidence_epoch)
+        {
             companion_progress = true;
         }
         // #16223: this half idle-crossed before the hit. Only a live,
@@ -7025,8 +7077,9 @@ impl SessionTable {
             } else {
                 None
             };
+            let mut evidence_absent = false;
             if let Some((matched_key, nat)) =
-                self.cache_hit_handshake_progress(key, tcp_flags, ack)
+                self.cache_hit_handshake_progress_checked(key, tcp_flags, ack, &mut evidence_absent)
             {
                 if let Some(entry) = self.entry_by_key(&matched_key) {
                     handshake_state_before =
@@ -7034,6 +7087,8 @@ impl SessionTable {
                     close_class_before = entry.tcp_close_class_wire();
                 }
                 completing = Some((matched_key, nat));
+            } else if evidence_absent && probed_opening_unpending && !companion_crossed {
+                self.set_progress_refused_epoch(probed_handle, self.handshake_evidence_epoch);
             }
         }
         // #18520: the former #16223 "second failure conjunct" arm here
@@ -7083,6 +7138,7 @@ impl SessionTable {
                     opening_override_ns,
                 );
             }
+            self.bump_handshake_evidence_epoch();
             // #19211: a completing flow-cache hit has passed ACK validation
             // above; record its seq/ack/window onto the probed direction now.
             if !tcp_seq_applied
@@ -7250,6 +7306,7 @@ impl SessionTable {
                 }
                 found
             };
+            let mut first_rev_pkt = false;
             if let Some((fwd_handle, record)) = fwd_resolved {
                 // #18533: the forward companion's pre-charge state, from the
                 // borrow that charges it (no extra lookup). Skipped when a
@@ -7263,6 +7320,7 @@ impl SessionTable {
                     undo.companion = Some((fwd_key.clone(), ProbeHalfUndo::of(&record.entry)));
                 }
                 let entry = &mut record.entry;
+                first_rev_pkt = entry.counters.rev_packets == 0;
                 entry.counters.account(true, len);
                 entry.observed_tcp_flags |= tcp_flags;
                 if entry.origin.is_peer_synced() || entry.origin == SessionOrigin::SharedPromote {
@@ -7305,6 +7363,9 @@ impl SessionTable {
                     sibling_counter_target = Some((rev_handle, true));
                 }
                 live_served_target = probed_reverse_live;
+            }
+            if first_rev_pkt {
+                self.bump_handshake_evidence_epoch();
             }
             if let Some((forward_key, wire, rev)) = stamped {
                 // #18533: one stamp lookup, returning its pre-write value
@@ -7557,6 +7618,7 @@ impl SessionTable {
                     opening_override_ns,
                 );
             }
+            self.bump_handshake_evidence_epoch();
             self.propagate_tcp_state_to_companion(
                 &matched_key,
                 now_ns,
@@ -7715,9 +7777,11 @@ impl SessionTable {
         let mut live_served_target: Option<(usize, u64)> = None;
         let mut sibling_counter_target: Option<usize> = None;
         let mut first_non_tcp_reply_forward_key: Option<SessionKey> = None;
+        let mut first_rev_pkt = false;
         if let Some((fwd_handle, record)) = self.record_by_key_mut_with_handle(&fwd_key) {
             let entry = &mut record.entry;
             let was_unreplied = entry.counters.rev_packets == 0;
+            first_rev_pkt = was_unreplied;
             entry.counters.account(true, len);
             if entry.origin.is_peer_synced() || entry.origin == SessionOrigin::SharedPromote {
                 sibling_counter_target = Some(fwd_handle);
@@ -7763,6 +7827,9 @@ impl SessionTable {
             }
             entry.observed_tcp_flags |= tcp_flags;
             live_served_target = rev_live;
+        }
+        if first_rev_pkt {
+            self.bump_handshake_evidence_epoch();
         }
         if let Some((handle, session_id)) = live_served_target {
             self.note_live_served_handle(handle, session_id, packet_seen_ns);
@@ -8209,11 +8276,17 @@ impl SessionTable {
         if let Some(stamp) = self.node_served_stamps.get_mut(forward_key) {
             let prior = *stamp;
             apply(stamp);
+            if (prior.0 != established && stamp.0 == established)
+                || (prior.1 == 0 && stamp.1 > 0)
+            {
+                self.bump_handshake_evidence_epoch();
+            }
             return Some(Some(prior));
         }
         let mut stamp = (0, 0);
         apply(&mut stamp);
         self.node_served_stamps.insert(forward_key.clone(), stamp);
+        self.bump_handshake_evidence_epoch();
         Some(None)
     }
 
@@ -8314,6 +8387,17 @@ impl SessionTable {
         tcp_flags: u8,
         ack: Option<u32>,
     ) -> Option<(SessionKey, crate::nat::NatDecision)> {
+        let mut evidence_absent = false;
+        self.cache_hit_handshake_progress_checked(hit_key, tcp_flags, ack, &mut evidence_absent)
+    }
+
+    fn cache_hit_handshake_progress_checked(
+        &self,
+        hit_key: &SessionKey,
+        tcp_flags: u8,
+        ack: Option<u32>,
+        evidence_absent: &mut bool,
+    ) -> Option<(SessionKey, crate::nat::NatDecision)> {
         #[cfg(test)]
         self.handshake_progress_probes
             .fetch_add(1, AtomicOrdering::Relaxed);
@@ -8389,6 +8473,7 @@ impl SessionTable {
         // Opening rows in the live capture are retained by the expire
         // companion arm while promotion lands; not completed here.
         if !hit.handshake_pending {
+            *evidence_absent = true;
             return None;
         }
         let Some(companion) = companion else {
@@ -8460,6 +8545,7 @@ impl SessionTable {
         // `SessionTimeouts` is `Copy`, so this is a register move, not a clone.
         let timeouts = self.timeouts;
         let mut rebucket = false;
+        let mut evidence_changed = false;
         if let Some(entry) = self.entry_by_key_mut(&companion_key) {
             // #14630: a closing companion is never (re-)pended or promoted
             // by a SYN-ACK — it stays on its close window. The matched half
@@ -8476,6 +8562,7 @@ impl SessionTable {
                 // cannot hold the pair on the full established window.
                 entry.established = true;
                 entry.handshake_pending = true;
+                evidence_changed = true;
             } else if established && !entry.closing {
                 // #10889/#19302: the reverse datagram is real activity for the whole
                 // bidirectional session. Start both halves' application idle
@@ -8492,6 +8579,7 @@ impl SessionTable {
                     None,
                 );
                 rebucket = true;
+                evidence_changed = true;
             }
             if handshake_completed && !entry.closing {
                 // #6752/#10891: clear the companion gap and give both halves
@@ -8514,6 +8602,7 @@ impl SessionTable {
                     None,
                 );
                 rebucket = true;
+                evidence_changed = true;
             }
             if close {
                 // F17: a FIN/RST on one half kills the whole flow. Stamp the
@@ -8537,6 +8626,9 @@ impl SessionTable {
                 entry.expires_after_ns = tcp_close_window_for_entry(entry, &timeouts);
                 rebucket = true;
             }
+        }
+        if evidence_changed {
+            self.bump_handshake_evidence_epoch();
         }
         if handshake_completed {
             // Completion can be observed from either direction (including the
@@ -8867,11 +8959,13 @@ impl SessionTable {
                 // refreshes skip the probe.
                 let ack_valid =
                     Self::handshake_ack_valid(self.handshake_expected_ack_range(key), ack);
+                let origin_changed;
                 {
                     let record = self
                         .entries
                         .get_mut(handle as usize)
                         .expect("handle validated above");
+                    origin_changed = record.entry.origin != origin;
                     record.entry.origin = origin;
                     // #10507 A1 (Main-approved deviation from §4.5 unconditional —
                     // Option A, Stale retains its fence): a peer-to-local promotion
@@ -9001,6 +9095,9 @@ impl SessionTable {
                 // and all earlier traffic do not read as post-close activity.
                 if update_became_closing {
                     self.seed_closing_counters_baseline(key, decision.nat);
+                }
+                if origin_changed || reverse_syn_ack || handshake_completed || non_tcp_reverse_promoted {
+                    self.bump_handshake_evidence_epoch();
                 }
                 if reverse_syn_ack || handshake_completed || non_tcp_reverse_promoted {
                     self.propagate_tcp_state_to_companion(
@@ -10320,6 +10417,7 @@ impl SessionTable {
         // Borrow on `record` ends here; subsequent calls take
         // &mut self (cleanup helpers) without conflict.
         let _ = record;
+        self.clear_progress_refused_epoch(handle as usize);
         // Clean every handle-valued internal index. The bare-tuple bucket
         // removes this exact handle; the remaining removals are value-guarded
         // so a stale handle cannot erase a reused slot's index entry.

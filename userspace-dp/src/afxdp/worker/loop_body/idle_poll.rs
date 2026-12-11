@@ -64,6 +64,28 @@ pub(super) fn should_yield_passive_tx_wait(
         && !export_did_work
 }
 
+/// Shortened `Interrupt`-mode idle-spin threshold used when the worker is
+/// purely waiting on passive TX completions (`passive_tx_only`) and no CoS
+/// interfaces are configured (`tcp`/`udp` clusters). At ~6-10 us (matching
+/// `rx-usecs=8`), this eliminates the `pause` spin storm while kicking any
+/// unkicked TX rings and entering `libc::poll(POLLIN, 1)` (KVM `HLT`) so
+/// physical host P-cores stay free for NIC softirqs.
+pub(super) const PASSIVE_TX_INTERRUPT_SPIN_ITERS: u32 = 32;
+
+/// Select the `Interrupt`-mode pre-`poll(2)` spin limit.
+///
+/// Preserves the full `IDLE_SPIN_ITERS` (256) whenever any CoS interface is
+/// configured (`loss` 25G CoS fairness/pacing untouched) or on normal idle
+/// polls.
+#[inline]
+pub(super) fn interrupt_spin_limit(passive_tx_only: bool, has_cos_interfaces: bool) -> u32 {
+    if passive_tx_only && !has_cos_interfaces {
+        PASSIVE_TX_INTERRUPT_SPIN_ITERS
+    } else {
+        crate::afxdp::IDLE_SPIN_ITERS
+    }
+}
+
 /// Before entering blocking `libc::poll(POLLIN, 1)` in Interrupt mode, kick
 /// any binding whose TX ring has outstanding descriptors needing a wakeup or
 /// at/above the zerocopy backlog threshold so the worker never sleeps with an
@@ -283,6 +305,31 @@ mod tests {
             fault_summary(&[pfd(libc::POLLIN), pfd(0)]).is_empty(),
             "no fault bits must render as empty, so the errno arm's log is not \
              padded with a meaningless revents dump"
+        );
+    }
+
+    #[test]
+    fn interrupt_spin_limit_shortens_only_non_cos_passive_tx_wait() {
+        assert_eq!(PASSIVE_TX_INTERRUPT_SPIN_ITERS, 32);
+        assert_eq!(
+            interrupt_spin_limit(true, false),
+            PASSIVE_TX_INTERRUPT_SPIN_ITERS,
+            "passive TX wait without CoS interfaces must use shortened 32-iter spin"
+        );
+        assert_eq!(
+            interrupt_spin_limit(true, true),
+            crate::afxdp::IDLE_SPIN_ITERS,
+            "CoS-configured clusters must preserve full 256-iter spin"
+        );
+        assert_eq!(
+            interrupt_spin_limit(false, false),
+            crate::afxdp::IDLE_SPIN_ITERS,
+            "normal idle poll without CoS must preserve full 256-iter spin"
+        );
+        assert_eq!(
+            interrupt_spin_limit(false, true),
+            crate::afxdp::IDLE_SPIN_ITERS,
+            "normal idle poll with CoS must preserve full 256-iter spin"
         );
     }
 }
