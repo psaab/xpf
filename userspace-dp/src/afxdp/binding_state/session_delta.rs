@@ -127,12 +127,25 @@ impl BindingLiveState {
         self.delta_loss_pending.store(true, Ordering::Relaxed);
     }
 
+    /// Read-only fast-path check for whether `delta_loss_pending` is armed
+    /// without issuing a `LOCK XCHG`.
+    #[inline]
+    pub(in crate::afxdp) fn has_delta_loss(&self) -> bool {
+        self.delta_loss_pending.load(Ordering::Relaxed)
+    }
+
     /// #5290: consume the per-binding loss-of-sync latch. Called once per drain
     /// cycle by the owning worker loop, which folds a true result into
     /// `SessionTable::set_delta_loss` to drive the existing owner-RG resync.
     /// Single bool swap, so a burst that armed it repeatedly before this read
     /// raises exactly one resync (debounce by construction).
+    ///
+    /// Fast-path read guard avoids unconditional `LOCK XCHG` when false.
+    #[inline]
     pub(in crate::afxdp) fn take_delta_loss(&self) -> bool {
+        if !self.delta_loss_pending.load(Ordering::Relaxed) {
+            return false;
+        }
         self.delta_loss_pending.swap(false, Ordering::Relaxed)
     }
 

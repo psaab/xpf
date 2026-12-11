@@ -650,6 +650,18 @@ impl ClosePermitBarrier {
     }
 
     #[inline]
+    pub(super) fn is_idle(&self) -> bool {
+        self.parked.is_empty()
+            && self.run_since_ns == 0
+            && !self.last_tick_held_rx
+            && self.hold_debt_ns == 0
+            && !self.rx_cooldown_active
+            && !self.budget_exhausted
+            && self.overflow_watermarks.is_empty()
+            && self.last_pass_parked_inspected == 0
+    }
+
+    #[inline]
     pub(super) fn is_budget_exhausted(&self) -> bool {
         self.budget_exhausted
     }

@@ -295,8 +295,7 @@ pub(super) fn enqueue_syn_cookie_reply(
     }
 
     if !syn_cookie_reply_budget_available(tx_pipeline) {
-        counters.touched = true;
-        counters.syn_cookie_reply_budget_drops += 1;
+        counters.cold().syn_cookie_reply_budget_drops += 1;
         return false;
     }
 
@@ -314,11 +313,11 @@ pub(super) fn enqueue_syn_cookie_reply(
                 challenge.peer_mss,
                 &mut reply_buf,
             ),
-            |counters| counters.syn_cookie_syn_ack_sent += 1,
+            |counters| counters.cold().syn_cookie_syn_ack_sent += 1,
         ),
         SynCookieReply::AckRst => (
             build_syn_cookie_ack_rst_frame_into(packet_frame, &mut reply_buf),
-            |counters| counters.syn_cookie_ack_rst_sent += 1,
+            |counters| counters.cold().syn_cookie_ack_rst_sent += 1,
         ),
     };
     let Some(reply_len) = reply_len else {
@@ -359,11 +358,10 @@ pub(super) fn enqueue_syn_cookie_reply(
         reply_bytes,
     );
     if verdict.drop {
-        counters.touched = true;
         if verdict.parse_error {
-            counters.generated_reply_classify_parse_errors += 1;
+            counters.cold().generated_reply_classify_parse_errors += 1;
         } else {
-            counters.syn_cookie_output_filter_drops += 1;
+            counters.cold().syn_cookie_output_filter_drops += 1;
             if let Some(log_match) = verdict.filter_log {
                 super::filter::emit_generated_reply_filter_log(
                     forwarding,
@@ -380,8 +378,7 @@ pub(super) fn enqueue_syn_cookie_reply(
         return false;
     }
     if verdict.settle_deferred_side_effects(now_ns) {
-        counters.touched = true;
-        counters.syn_cookie_output_filter_drops += 1;
+        counters.cold().syn_cookie_output_filter_drops += 1;
         if let Some(log_match) = verdict.filter_log {
             super::filter::emit_generated_reply_filter_log(
                 forwarding,

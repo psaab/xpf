@@ -835,7 +835,7 @@ pub(super) fn adopt_rotated_forwarding(
     binding_lookup: &WorkerBindingLookup,
     shared_recycles: &mut Vec<(u32, u64)>,
     last_rebind_generation: &mut u64,
-    ha_state: &Arc<ArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
+    ha_state: &Arc<EpochArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
     session_map: &crate::afxdp::bpf_map::SteeringMapRef,
     conntrack_v4_fd: c_int,
     conntrack_v6_fd: c_int,

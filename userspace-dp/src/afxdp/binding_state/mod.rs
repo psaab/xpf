@@ -122,6 +122,13 @@ pub(in crate::afxdp) struct BindingLiveState {
     pub(super) validated_bytes: AtomicU64,
     pub(super) local_delivery_packets: AtomicU64,
     pub(super) forward_candidate_packets: AtomicU64,
+    // Split RPC-inject counters (written only by `coordinator/inject.rs` /
+    // `DispositionCounters::Cold`, summed into `snapshot()`) so the 4 hot
+    // fields above remain strictly single-writer on the owning worker thread.
+    pub(super) inject_metadata_packets: AtomicU64,
+    pub(super) inject_validated_packets: AtomicU64,
+    pub(super) inject_validated_bytes: AtomicU64,
+    pub(super) inject_forward_candidate_packets: AtomicU64,
     /// #9956 F-051: cumulative flowless-forwarded packets/bytes (see
     /// `BatchCounters::flowless_forward_packets`). Surfaced as the `Flowless
     /// forwards` operator counter.
@@ -1114,9 +1121,12 @@ const _: [(); 64] = [(); std::mem::align_of::<BindingLiveState>()];
 // ordinal 19, `SCREEN_REASON_DROP_COUNT` 19 -> 20) ahead of both sentinels;
 // offsets advance by 8 bytes (2952 -> 2960 and 3081 -> 3089) while size stays
 // 3136 (verified in both production and test builds).
+// Single-writer hot-counter split adds 4 unconditional `inject_*` u64 fields
+// ahead of both sentinels (+32 bytes: 2960 -> 2992 and 3089 -> 3121) while
+// size stays 3136 (tail slack absorbed all 32 bytes in both prod & test builds).
 const _: [(); 3136] = [(); std::mem::size_of::<BindingLiveState>()];
-const _: [(); 2960] = [(); std::mem::offset_of!(BindingLiveState, pending_tx_admitted)];
-const _: [(); 3089] = [(); std::mem::offset_of!(BindingLiveState, delta_loss_pending)];
+const _: [(); 2992] = [(); std::mem::offset_of!(BindingLiveState, pending_tx_admitted)];
+const _: [(); 3121] = [(); std::mem::offset_of!(BindingLiveState, delta_loss_pending)];
 
 impl BindingLiveState {
     pub(super) fn new() -> Self {
@@ -1140,6 +1150,10 @@ impl BindingLiveState {
             validated_bytes: AtomicU64::new(0),
             local_delivery_packets: AtomicU64::new(0),
             forward_candidate_packets: AtomicU64::new(0),
+            inject_metadata_packets: AtomicU64::new(0),
+            inject_validated_packets: AtomicU64::new(0),
+            inject_validated_bytes: AtomicU64::new(0),
+            inject_forward_candidate_packets: AtomicU64::new(0),
             flowless_forward_packets: AtomicU64::new(0),
             flowless_forward_bytes: AtomicU64::new(0),
             route_miss_packets: AtomicU64::new(0),

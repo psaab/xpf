@@ -221,6 +221,9 @@ pub(super) fn service_exact_local_queue_direct(
         return ExactServiceOutcome::NoProgress;
     }
     binding.telemetry.dbg_tx_ring_submitted += inserted as u64;
+    if binding.tx_pipeline.outstanding_tx == 0 {
+        binding.timers.last_tx_completion_ns = now_ns;
+    }
     binding.tx_pipeline.outstanding_tx =
         binding.tx_pipeline.outstanding_tx.saturating_add(inserted);
 
@@ -501,6 +504,9 @@ fn service_exact_local_queue_direct_flow_fair(
         return ExactServiceOutcome::NoProgress;
     }
     binding.telemetry.dbg_tx_ring_submitted += inserted as u64;
+    if binding.tx_pipeline.outstanding_tx == 0 {
+        binding.timers.last_tx_completion_ns = now_ns;
+    }
     binding.tx_pipeline.outstanding_tx =
         binding.tx_pipeline.outstanding_tx.saturating_add(inserted);
 

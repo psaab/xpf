@@ -155,7 +155,7 @@ pub(in crate::afxdp) fn discard_route_cluster_terminal_now_local(
 
 pub(in crate::afxdp) fn enforce_ha_resolution(
     forwarding: &ForwardingState,
-    ha_state: &Arc<ArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
+    ha_state: &Arc<EpochArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
     resolution: ForwardingResolution,
 ) -> ForwardingResolution {
     enforce_ha_resolution_at(
@@ -168,7 +168,7 @@ pub(in crate::afxdp) fn enforce_ha_resolution(
 
 pub(in crate::afxdp) fn enforce_ha_resolution_at(
     forwarding: &ForwardingState,
-    ha_state: &Arc<ArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
+    ha_state: &Arc<EpochArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
     now_secs: u64,
     resolution: ForwardingResolution,
 ) -> ForwardingResolution {

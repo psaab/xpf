@@ -44,6 +44,10 @@ mod tx;
 pub(in crate::afxdp) use tx::*;
 
 // Phase 3: zero-alloc stack RG set + flat direct-indexed UMEM recycle table.
+mod epoch_arc_swap;
+pub(in crate::afxdp) use epoch_arc_swap::{
+    CachePaddedAtomicBool, CachePaddedAtomicU64, EpochArcSwap,
+};
 mod forwarding_active_rgs;
 pub(in crate::afxdp) use forwarding_active_rgs::ForwardingActiveRgs;
 mod prepared_recycle_table;

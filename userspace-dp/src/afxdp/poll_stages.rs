@@ -1591,8 +1591,7 @@ pub(super) fn stage_screen_check_with_roles(
     match verdict {
         ScreenVerdict::Pass => StageOutcome::Continue(ScreenCheckOutcome::Pass),
         ScreenVerdict::SynCookieBypass => {
-            counters.touched = true;
-            counters.syn_cookie_bypass += 1;
+            counters.cold().syn_cookie_bypass += 1;
             StageOutcome::Continue(ScreenCheckOutcome::Pass)
         }
         ScreenVerdict::Drop(reason) => {
@@ -1634,7 +1633,7 @@ pub(super) fn stage_screen_check_with_roles(
                     &worker_ctx.forwarding.flood_counter_slot_map,
                 );
                 if reason == "syn-cookie-unavailable" {
-                    counters.syn_cookie_secret_unavailable += 1;
+                    counters.cold().syn_cookie_secret_unavailable += 1;
                 }
                 StageOutcome::RecycleAndContinue
             }
@@ -1681,7 +1680,7 @@ pub(super) fn stage_screen_check_with_roles(
                     zone_id,
                     &worker_ctx.forwarding.flood_counter_slot_map,
                 );
-                counters.syn_cookie_challenges += 1;
+                counters.cold().syn_cookie_challenges += 1;
                 StageOutcome::Continue(ScreenCheckOutcome::SynCookieChallenge(challenge))
             }
         }
@@ -1871,8 +1870,7 @@ pub(super) fn stage_screen_syn_cookie_ack_on_session_miss_with_ambiguous(
     } {
         SynCookieAckVerdict::NotApplicable => StageOutcome::Continue(SynCookieAckOutcome::Pass),
         SynCookieAckVerdict::Validated => {
-            counters.touched = true;
-            counters.syn_cookie_ack_valid += 1;
+            counters.cold().syn_cookie_ack_valid += 1;
             StageOutcome::Continue(SynCookieAckOutcome::Validated)
         }
         SynCookieAckVerdict::Invalid => {
@@ -1889,7 +1887,7 @@ pub(super) fn stage_screen_syn_cookie_ack_on_session_miss_with_ambiguous(
                 zone_id,
                 &worker_ctx.forwarding.flood_counter_slot_map,
             );
-            counters.syn_cookie_ack_invalid += 1;
+            counters.cold().syn_cookie_ack_invalid += 1;
             StageOutcome::RecycleAndContinue
         }
         SynCookieAckVerdict::ActiveBudgetExceeded => {
@@ -1908,7 +1906,7 @@ pub(super) fn stage_screen_syn_cookie_ack_on_session_miss_with_ambiguous(
                 zone_id,
                 &worker_ctx.forwarding.flood_counter_slot_map,
             );
-            counters.syn_cookie_active_budget_drops += 1;
+            counters.cold().syn_cookie_active_budget_drops += 1;
             StageOutcome::RecycleAndContinue
         }
     }

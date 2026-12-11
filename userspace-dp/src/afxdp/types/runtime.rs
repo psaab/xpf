@@ -1211,7 +1211,7 @@ impl std::fmt::Debug for RgEpochsHandle {
 /// in depth before applying deferred keys.
 #[derive(Clone)]
 pub(in crate::afxdp) struct HaRuntimeHandle(
-    pub(in crate::afxdp) Arc<arc_swap::ArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
+    pub(in crate::afxdp) Arc<EpochArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
 );
 
 impl std::fmt::Debug for HaRuntimeHandle {

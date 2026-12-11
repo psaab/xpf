@@ -82,7 +82,7 @@ fn metadata_classification_rejects_unknown_address_family() {
 #[test]
 fn ha_resolution_blocks_inactive_owner_rg() {
     let state = build_forwarding_state(&nat_snapshot());
-    let ha_state = Arc::new(ArcSwap::from_pointee(BTreeMap::from([(
+    let ha_state = Arc::new(EpochArcSwap::from_pointee(BTreeMap::from([(
         1,
         inactive_ha_runtime(monotonic_nanos() / 1_000_000_000),
     )])));
@@ -97,7 +97,7 @@ fn ha_resolution_blocks_inactive_owner_rg() {
 #[test]
 fn ha_resolution_allows_fresh_active_owner_rg() {
     let state = build_forwarding_state(&nat_snapshot());
-    let ha_state = Arc::new(ArcSwap::from_pointee(BTreeMap::from([(
+    let ha_state = Arc::new(EpochArcSwap::from_pointee(BTreeMap::from([(
         1,
         active_ha_runtime(monotonic_nanos() / 1_000_000_000),
     )])));
@@ -1036,7 +1036,7 @@ fn cached_forward_candidate_egress_rg_departed_supersedes_16270() {
 #[test]
 fn inactive_owner_rg_redirects_established_session_to_fabric() {
     let state = build_forwarding_state(&nat_snapshot_with_fabric());
-    let ha_state = Arc::new(ArcSwap::from_pointee(BTreeMap::from([(
+    let ha_state = Arc::new(EpochArcSwap::from_pointee(BTreeMap::from([(
         1,
         inactive_ha_runtime(monotonic_nanos() / 1_000_000_000),
     )])));
@@ -1118,7 +1118,7 @@ fn split_rg_cluster_reject_does_not_shadow_forwarding_default_15742() {
 
     // RG1 (WAN egress owner) locally active: the forwarding default
     // wins for both families; the reject must not shadow it.
-    let active = Arc::new(ArcSwap::from_pointee(BTreeMap::from([(
+    let active = Arc::new(EpochArcSwap::from_pointee(BTreeMap::from([(
         1,
         active_ha_runtime(now_secs),
     )])));
@@ -1148,7 +1148,7 @@ fn split_rg_cluster_reject_does_not_shadow_forwarding_default_15742() {
 
     // RG1 peer-owned (the split): the same lookup is HA-demoted and
     // fabric-redirected to the peer that owns the WAN egress.
-    let inactive = Arc::new(ArcSwap::from_pointee(BTreeMap::from([(
+    let inactive = Arc::new(EpochArcSwap::from_pointee(BTreeMap::from([(
         1,
         inactive_ha_runtime(now_secs),
     )])));
@@ -1239,11 +1239,11 @@ fn split_rg_cluster_discard_demotes_to_fabric_redirect_15742() {
         build_forwarding_state(&snapshot)
     };
     let now_secs = monotonic_nanos() / 1_000_000_000;
-    let inactive = Arc::new(ArcSwap::from_pointee(BTreeMap::from([(
+    let inactive = Arc::new(EpochArcSwap::from_pointee(BTreeMap::from([(
         1,
         inactive_ha_runtime(now_secs),
     )])));
-    let active = Arc::new(ArcSwap::from_pointee(BTreeMap::from([(
+    let active = Arc::new(EpochArcSwap::from_pointee(BTreeMap::from([(
         1,
         active_ha_runtime(now_secs),
     )])));
@@ -1370,11 +1370,11 @@ fn static_via_peer_owned_gateway_binds_peer_owned_egress_18517() {
     ));
     let state = build_forwarding_state(&snapshot);
     let now_secs = monotonic_nanos() / 1_000_000_000;
-    let inactive = Arc::new(ArcSwap::from_pointee(BTreeMap::from([(
+    let inactive = Arc::new(EpochArcSwap::from_pointee(BTreeMap::from([(
         1,
         inactive_ha_runtime(now_secs),
     )])));
-    let active = Arc::new(ArcSwap::from_pointee(BTreeMap::from([(
+    let active = Arc::new(EpochArcSwap::from_pointee(BTreeMap::from([(
         1,
         active_ha_runtime(now_secs),
     )])));
@@ -1662,7 +1662,7 @@ fn split_rg_connected_wan_prefix_does_not_shadow_default_15742() {
     assert!(state.connected_v4_by_ifindex.contains_key(&12));
 
     let now_secs = monotonic_nanos() / 1_000_000_000;
-    let inactive = Arc::new(ArcSwap::from_pointee(BTreeMap::from([
+    let inactive = Arc::new(EpochArcSwap::from_pointee(BTreeMap::from([
         (1, inactive_ha_runtime(now_secs)),
         (2, active_ha_runtime(now_secs)),
     ])));
@@ -1698,7 +1698,7 @@ fn split_rg_connected_wan_prefix_does_not_shadow_default_15742() {
         }
     }
     let local_state = build_forwarding_state(&local_snapshot);
-    let active = Arc::new(ArcSwap::from_pointee(BTreeMap::from([
+    let active = Arc::new(EpochArcSwap::from_pointee(BTreeMap::from([
         (1, active_ha_runtime(now_secs)),
         (2, active_ha_runtime(now_secs)),
     ])));
@@ -1726,7 +1726,7 @@ fn inactive_owner_missing_neighbor_redirects_to_fabric() {
         .neighbors
         .retain(|neighbor| neighbor.ip != "172.16.80.1");
     let state = build_forwarding_state(&snapshot);
-    let ha_state = Arc::new(ArcSwap::from_pointee(BTreeMap::from([(
+    let ha_state = Arc::new(EpochArcSwap::from_pointee(BTreeMap::from([(
         1,
         inactive_ha_runtime(monotonic_nanos() / 1_000_000_000),
     )])));
@@ -3854,7 +3854,7 @@ fn session_hit_keeps_interface_snat_ipv4_local_delivery() {
 fn inactive_interface_snat_session_hit_redirects_to_fabric() {
     let state = build_forwarding_state(&nat_snapshot_with_fabric());
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
-    let ha_state = Arc::new(ArcSwap::from_pointee(BTreeMap::from([(
+    let ha_state = Arc::new(EpochArcSwap::from_pointee(BTreeMap::from([(
         1,
         inactive_ha_runtime(monotonic_nanos() / 1_000_000_000),
     )])));
@@ -12561,7 +12561,7 @@ fn split_rg_live_shape_no_forwarding_default_fabric_redirects_15742() {
         mtu: 0, next_table_route: false });
     let state = build_forwarding_state(&snapshot);
     let now_secs = monotonic_nanos() / 1_000_000_000;
-    let inactive = Arc::new(ArcSwap::from_pointee(BTreeMap::from([(
+    let inactive = Arc::new(EpochArcSwap::from_pointee(BTreeMap::from([(
         1,
         inactive_ha_runtime(now_secs),
     )])));
@@ -12685,7 +12685,7 @@ fn terminal_attribution_table_scoped_lpm_15917() {
     }
     let state = build_forwarding_state(&snapshot);
     let now_secs = monotonic_nanos() / 1_000_000_000;
-    let ha = Arc::new(ArcSwap::from_pointee(BTreeMap::from([
+    let ha = Arc::new(EpochArcSwap::from_pointee(BTreeMap::from([
         (1, inactive_ha_runtime(now_secs)),
         (2, active_ha_runtime(now_secs)),
         (3, inactive_ha_runtime(now_secs)),
@@ -12811,7 +12811,7 @@ fn terminal_attribution_same_table_lpm_15917() {
         mtu: 0, next_table_route: false });
     let state = build_forwarding_state(&snapshot);
     let now_secs = monotonic_nanos() / 1_000_000_000;
-    let ha = Arc::new(ArcSwap::from_pointee(BTreeMap::from([
+    let ha = Arc::new(EpochArcSwap::from_pointee(BTreeMap::from([
         (1, inactive_ha_runtime(now_secs)),
         (3, active_ha_runtime(now_secs)),
     ])));
@@ -12947,7 +12947,7 @@ fn terminal_gateway_owner_table_scoped_15917() {
         mtu: 0, next_table_route: false });
     let state = build_forwarding_state(&snapshot);
     let now_secs = monotonic_nanos() / 1_000_000_000;
-    let ha = Arc::new(ArcSwap::from_pointee(BTreeMap::from([
+    let ha = Arc::new(EpochArcSwap::from_pointee(BTreeMap::from([
         (1, inactive_ha_runtime(now_secs)),
         (3, inactive_ha_runtime(now_secs)),
     ])));
@@ -13072,7 +13072,7 @@ fn terminal_attribution_equal_prefix_tie_lowest_ifindex_15917() {
     let state = build_forwarding_state(&snapshot);
     let now_secs = monotonic_nanos() / 1_000_000_000;
     // Both candidate RGs peer-owned, mirroring the markings above.
-    let ha = Arc::new(ArcSwap::from_pointee(BTreeMap::from([
+    let ha = Arc::new(EpochArcSwap::from_pointee(BTreeMap::from([
         (1, inactive_ha_runtime(now_secs)),
         (3, inactive_ha_runtime(now_secs)),
     ])));
@@ -13137,7 +13137,7 @@ fn peer_owned_vip_local_delivery_gets_ifindex_15950() {
         "peer-owned VIP must attribute to its interface, not 0"
     );
     let now_secs = monotonic_nanos() / 1_000_000_000;
-    let ha = Arc::new(ArcSwap::from_pointee(BTreeMap::from([
+    let ha = Arc::new(EpochArcSwap::from_pointee(BTreeMap::from([
         (2, inactive_ha_runtime(now_secs)),
         (1, active_ha_runtime(now_secs)),
     ])));
@@ -13337,7 +13337,7 @@ fn republication_ordering_connected_wins_16270() {
         ..Default::default()
     });
     let state = build_forwarding_state(&snapshot);
-    let active = Arc::new(ArcSwap::from_pointee(BTreeMap::from([(
+    let active = Arc::new(EpochArcSwap::from_pointee(BTreeMap::from([(
         1,
         active_ha_runtime(now_secs),
     )])));

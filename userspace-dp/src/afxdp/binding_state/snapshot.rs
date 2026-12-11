@@ -49,12 +49,24 @@ impl BindingLiveState {
             rx_bytes: self.rx_bytes.load(Ordering::Relaxed),
             rx_batches: self.rx_batches.load(Ordering::Relaxed),
             rx_wakeups: self.rx_wakeups.load(Ordering::Relaxed),
-            metadata_packets: self.metadata_packets.load(Ordering::Relaxed),
+            metadata_packets: self
+                .metadata_packets
+                .load(Ordering::Relaxed)
+                .wrapping_add(self.inject_metadata_packets.load(Ordering::Relaxed)),
             metadata_errors: self.metadata_errors.load(Ordering::Relaxed),
-            validated_packets: self.validated_packets.load(Ordering::Relaxed),
-            validated_bytes: self.validated_bytes.load(Ordering::Relaxed),
+            validated_packets: self
+                .validated_packets
+                .load(Ordering::Relaxed)
+                .wrapping_add(self.inject_validated_packets.load(Ordering::Relaxed)),
+            validated_bytes: self
+                .validated_bytes
+                .load(Ordering::Relaxed)
+                .wrapping_add(self.inject_validated_bytes.load(Ordering::Relaxed)),
             local_delivery_packets: self.local_delivery_packets.load(Ordering::Relaxed),
-            forward_candidate_packets: self.forward_candidate_packets.load(Ordering::Relaxed),
+            forward_candidate_packets: self
+                .forward_candidate_packets
+                .load(Ordering::Relaxed)
+                .wrapping_add(self.inject_forward_candidate_packets.load(Ordering::Relaxed)),
             flowless_forward_packets: self.flowless_forward_packets.load(Ordering::Relaxed),
             flowless_forward_bytes: self.flowless_forward_bytes.load(Ordering::Relaxed),
             route_miss_packets: self.route_miss_packets.load(Ordering::Relaxed),

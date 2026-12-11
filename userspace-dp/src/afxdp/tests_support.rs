@@ -2881,8 +2881,12 @@ impl LiveTunnelAllocHarness {
         binding.scratch.scratch_post_recycles = post_recycles;
 
         batch.touched |= enqueue_counters.touched;
-        batch.forward_build_failures += enqueue_counters.forward_build_failures;
-        batch.no_egress_binding_drops += enqueue_counters.no_egress_binding_drops;
+        if enqueue_counters.forward_build_failures != 0 {
+            batch.cold().forward_build_failures += enqueue_counters.forward_build_failures;
+        }
+        if enqueue_counters.no_egress_binding_drops != 0 {
+            batch.cold().no_egress_binding_drops += enqueue_counters.no_egress_binding_drops;
+        }
         dbg.build_fail += enqueue_dbg.build_fail;
         dbg.no_egress_binding += enqueue_dbg.no_egress_binding;
         dbg.enqueue_ok += enqueue_dbg.enqueue_ok;
@@ -4950,8 +4954,12 @@ pub(super) fn txn_run_multi_binding_with_rg_epochs(
         Some(&dynamic_neighbors),
     );
     batch.touched |= enqueue_counters.touched;
-    batch.forward_build_failures += enqueue_counters.forward_build_failures;
-    batch.no_egress_binding_drops += enqueue_counters.no_egress_binding_drops;
+    if enqueue_counters.forward_build_failures != 0 {
+        batch.cold().forward_build_failures += enqueue_counters.forward_build_failures;
+    }
+    if enqueue_counters.no_egress_binding_drops != 0 {
+        batch.cold().no_egress_binding_drops += enqueue_counters.no_egress_binding_drops;
+    }
     dbg.build_fail += enqueue_dbg.build_fail;
 
     // Pre-drain capture (see egress_frame below): drain consumes queues.

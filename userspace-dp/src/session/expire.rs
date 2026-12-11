@@ -34,11 +34,21 @@ impl SessionTable {
 
     /// #18780: the last expiry call stopped at its per-call budget with due
     /// work left; the next call resumes the cursor without waiting for the
-    /// `SESSION_GC_INTERVAL_NS` gate. (Production needs no accessor: the
-    /// worker loop calls the pass every iteration and the table resumes.)
-    #[cfg(test)]
+    /// `SESSION_GC_INTERVAL_NS` gate.
+    #[inline]
     pub(crate) fn expiry_backlog(&self) -> bool {
         self.expiry_backlog
+    }
+
+    /// True when `expire_stale_entries_ha(now_ns, ..)` has work to do
+    /// (continuation backlog, uninitialized GC clock, or `SESSION_GC_INTERVAL_NS`
+    /// elapsed). Allows the worker loop to skip building `ExpireHaContext` and
+    /// walking the HA map on idle ticks.
+    #[inline]
+    pub(crate) fn expiry_due(&self, now_ns: u64) -> bool {
+        self.expiry_backlog
+            || self.last_gc_ns == 0
+            || now_ns.saturating_sub(self.last_gc_ns) >= SESSION_GC_INTERVAL_NS
     }
 
     /// #965: lazily initialize the wheel cursor to the first observed

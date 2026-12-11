@@ -789,11 +789,10 @@ pub(in crate::afxdp) fn enqueue_forwarded_ptb_reply(
     // successful settle below.
     let mut verdict = classify_generated_reply_deferred(forwarding, logical_ingress, &ptb_bytes);
     if verdict.drop {
-        counters.touched = true;
         if verdict.parse_error {
-            counters.generated_reply_classify_parse_errors += 1;
+            counters.cold().generated_reply_classify_parse_errors += 1;
         } else {
-            counters.ptb_output_filter_drops += 1;
+            counters.cold().ptb_output_filter_drops += 1;
             if let Some(log_match) = verdict.filter_log {
                 crate::afxdp::poll_descriptor::filter::emit_generated_reply_filter_log(
                     forwarding,
@@ -810,8 +809,7 @@ pub(in crate::afxdp) fn enqueue_forwarded_ptb_reply(
         return;
     }
     if verdict.settle_deferred_side_effects(now_ns) {
-        counters.touched = true;
-        counters.ptb_output_filter_drops += 1;
+        counters.cold().ptb_output_filter_drops += 1;
         if let Some(log_match) = verdict.filter_log {
             crate::afxdp::poll_descriptor::filter::emit_generated_reply_filter_log(
                 forwarding,

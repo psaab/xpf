@@ -24,6 +24,28 @@ use super::*;
 // `session_delta` (incremental flushes) share one definition.
 pub(super) use crate::afxdp::{LOSS_RESYNC_PROBE_HORIZON_NS, LOSS_RESYNC_RETRY_INTERVAL_NS};
 
+/// Fast-path idle predicate for `run_delta_recovery`: returns `false` with
+/// zero `LOCK XCHG` and zero allocations when no binding has delta loss, the
+/// session table has no delta loss pending, no delete-drop epoch changed or
+/// sweep is running, and no install-table purge is flagged or running.
+#[inline]
+pub(super) fn delta_recovery_needed(
+    sessions: &crate::session::SessionTable,
+    bindings: &[BindingWorker],
+    worker_id: u32,
+    last_delete_drop_epoch: u64,
+    delete_drop_sweep: &crate::afxdp::session_glue::DeleteDropSweep,
+    install_table_purge: &crate::afxdp::session_glue::InstallTablePurge,
+) -> bool {
+    bindings.iter().any(|b| b.live.has_delta_loss())
+        || sessions.delta_loss_pending()
+        || crate::afxdp::session_glue::session_delete_drop_epoch(worker_id)
+            != last_delete_drop_epoch
+        || delete_drop_sweep.is_running()
+        || crate::afxdp::session_glue::has_install_table_purge_flag(worker_id)
+        || install_table_purge.is_running()
+}
+
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 #[inline(never)]
 pub(super) fn run_delta_recovery(
@@ -56,6 +78,16 @@ pub(super) fn run_delta_recovery(
         &[SessionDelta],
     ),
 ) -> bool {
+    if !delta_recovery_needed(
+        sessions,
+        bindings,
+        worker_id,
+        *last_delete_drop_epoch,
+        delete_drop_sweep,
+        install_table_purge,
+    ) {
+        return false;
+    }
     // #2442: loss-of-sync resync. If `push_delta` dropped any delta since
     // the last drain, the in-worker session-delta ring overflowed and the
     // downstream session-sync consumer missed HA-relevant open/close

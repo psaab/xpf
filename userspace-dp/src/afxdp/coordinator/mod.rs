@@ -409,7 +409,9 @@ pub struct Coordinator {
     /// control threads and workers; reconcile publishes a fresh live set,
     /// while stop_inner stores an empty set before old workers are joined.
     pub(crate) wg_uncovered_queues: Arc<
-        ArcSwap<BTreeMap<u32, Arc<crate::afxdp::wg_uncovered_forward::WgUncoveredIngressQueue>>>,
+        EpochArcSwap<
+            BTreeMap<u32, Arc<crate::afxdp::wg_uncovered_forward::WgUncoveredIngressQueue>>,
+        >,
     >,
     /// #1881: GRE local-origin thread lifecycle entries keyed by
     /// tunnel_endpoint_id. Reconciled by the same three-pass shape as
@@ -471,7 +473,7 @@ pub struct Coordinator {
     pub(in crate::afxdp) pptp_control:
         std::sync::Arc<crate::session::pptp_control::PptpControlInbox>,
     pub(in crate::afxdp) workers: WorkerManager,
-    pub(crate) mirror_targets: Arc<ArcSwap<MirrorTargetMap>>,
+    pub(crate) mirror_targets: Arc<EpochArcSwap<MirrorTargetMap>>,
     pub(crate) forwarding: ForwardingState,
     /// #9803: `update_fabrics` may replace the helper's retained fabric rows
     /// before the next full snapshot arrives. If the replacement changes the
@@ -776,7 +778,7 @@ impl Coordinator {
             reinject_target,
             slow_path: None,
             local_tunnel_deliveries: Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
-            wg_uncovered_queues: Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
+            wg_uncovered_queues: Arc::new(EpochArcSwap::from_pointee(BTreeMap::new())),
             tunnel_sources: tunnel_registry::TunnelThreadRegistry::new(),
             wg_control_threads: tunnel_registry::TunnelThreadRegistry::new(),
             last_slow_path_status: SlowPathStatus::default(),
@@ -794,7 +796,7 @@ impl Coordinator {
             ike_exchanges: Arc::new(crate::afxdp::forwarding::IkeExchangeTable::new()),
             pptp_control: Arc::new(crate::session::pptp_control::PptpControlInbox::default()),
             workers,
-            mirror_targets: Arc::new(ArcSwap::from_pointee(MirrorTargetMap::default())),
+            mirror_targets: Arc::new(EpochArcSwap::from_pointee(MirrorTargetMap::default())),
             nat_counters: crate::nat::NatCounterStore::default(),
             recent_exceptions: Arc::new(Mutex::new(ExceptionEventRing::new())),
             recent_session_deltas: Arc::new(Mutex::new(VecDeque::with_capacity(

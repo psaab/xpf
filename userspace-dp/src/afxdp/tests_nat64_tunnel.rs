@@ -411,7 +411,7 @@ fn nat64_translations_flushes_to_live_and_snapshot() {
     // rx_telemetry sets `touched` for every RX packet before the
     // forward-candidate counting site; mirror that so flush runs.
     batch.touched = true;
-    batch.nat64_translations = 3;
+    batch.cold().nat64_translations = 3;
     batch.flush(&live);
     assert_eq!(
         batch.nat64_translations, 0,
@@ -434,7 +434,7 @@ fn nat64_no_source_pool_flushes_to_live_and_snapshot() {
     let live = BindingLiveState::new();
     let mut batch = BatchCounters::default();
     batch.touched = true;
-    batch.nat64_no_source_pool = 5;
+    batch.cold().nat64_no_source_pool = 5;
     batch.flush(&live);
     assert_eq!(
         batch.nat64_no_source_pool, 0,
@@ -458,7 +458,7 @@ fn nat64_pool_exhausted_flushes_to_live_and_snapshot() {
     let live = BindingLiveState::new();
     let mut batch = BatchCounters::default();
     batch.touched = true;
-    batch.nat64_pool_exhausted = 7;
+    batch.cold().nat64_pool_exhausted = 7;
     batch.flush(&live);
     assert_eq!(
         batch.nat64_pool_exhausted, 0,
@@ -529,7 +529,7 @@ fn nat64_frag_dropped_flushes_to_live_and_snapshot() {
     let live = BindingLiveState::new();
     let mut batch = BatchCounters::default();
     batch.touched = true;
-    batch.nat64_frag_dropped = 4;
+    batch.cold().nat64_frag_dropped = 4;
     batch.flush(&live);
     assert_eq!(
         batch.nat64_frag_dropped, 0,

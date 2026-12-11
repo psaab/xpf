@@ -317,7 +317,7 @@ pub(super) fn local_tunnel_source_loop(
     tunnel_endpoint_id: u16,
     spawned_logical_ifindex: i32,
     shared_runtime: RuntimeViewReader,
-    ha_state: Arc<ArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
+    ha_state: Arc<EpochArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
     dynamic_neighbors: Arc<ShardedNeighborMap>,
     live: BTreeMap<u32, Arc<BindingLiveState>>,
     identities: BTreeMap<u32, BindingIdentity>,

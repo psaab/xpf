@@ -65,8 +65,7 @@ pub(super) fn ipv6_ext_header_over_limit_drop(
     counters: &mut BatchCounters,
 ) -> bool {
     if crate::afxdp::frame::ipv6_ext_chain_over_limit(frame, addr_family) {
-        counters.touched = true;
-        counters.ipv6_ext_header_dropped += 1;
+        counters.cold().ipv6_ext_header_dropped += 1;
         return true;
     }
     false
@@ -225,8 +224,7 @@ pub(super) fn flowless_local_delivery_verdict(
         if !matches!(result.action, PolicyAction::Permit) {
             // #15951: a junos-host deny/reject credits the global policy-deny
             // counter exactly once per denied packet.
-            counters.touched = true;
-            counters.policy_denied_packets += 1;
+            counters.cold().policy_denied_packets += 1;
             emit_junos_host_deny_l4(
                 forwarding,
                 event_stream,

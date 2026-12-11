@@ -182,7 +182,7 @@ pub(super) fn wg_control_loop(
     // #10038: TUN-origin session-publish handles (the GRE local-origin spawn
     // template, minus worker_commands — shared-only by design). Appended last.
     spawned_logical_ifindex: i32,
-    ha_state: Arc<ArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
+    ha_state: Arc<EpochArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
     dynamic_neighbors: Arc<ShardedNeighborMap>,
     shared_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_nat_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
@@ -196,7 +196,7 @@ pub(super) fn wg_control_loop(
     // decaps. The control thread owns no worker queue snapshot; it loads
     // this ArcSwap on each authenticated record.
     wg_uncovered_queues: Arc<
-        ArcSwap<
+        EpochArcSwap<
             BTreeMap<
                 u32,
                 Arc<crate::afxdp::wg_uncovered_forward::WgUncoveredIngressQueue>,
@@ -352,7 +352,7 @@ fn run_wg_control_loop(
     tunnel_endpoint_id: u16,
     spawned_logical_ifindex: i32,
     shared_runtime: &crate::afxdp::types::RuntimeViewReader,
-    ha_state: &Arc<ArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
+    ha_state: &Arc<EpochArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
     shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
@@ -547,7 +547,7 @@ fn run_wg_control_loop_with_kernel_path_and_forward(
     tunnel_endpoint_id: u16,
     spawned_logical_ifindex: i32,
     shared_runtime: &crate::afxdp::types::RuntimeViewReader,
-    ha_state: &Arc<ArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
+    ha_state: &Arc<EpochArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
     shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
@@ -559,7 +559,7 @@ fn run_wg_control_loop_with_kernel_path_and_forward(
     // wrapper passes an explicitly empty table, selecting only G6a.
     forward_queues: Option<
         Arc<
-            ArcSwap<
+            EpochArcSwap<
                 BTreeMap<
                     u32,
                     Arc<crate::afxdp::wg_uncovered_forward::WgUncoveredIngressQueue>,
@@ -1122,7 +1122,7 @@ fn run_wg_control_loop_with_kernel_path(
     tunnel_endpoint_id: u16,
     spawned_logical_ifindex: i32,
     shared_runtime: &crate::afxdp::types::RuntimeViewReader,
-    ha_state: &Arc<ArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
+    ha_state: &Arc<EpochArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
     shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
@@ -1132,13 +1132,13 @@ fn run_wg_control_loop_with_kernel_path(
     delivery_wake: Option<Arc<TunnelWake>>,
 ) {
     let empty_worker_queues: Arc<
-        ArcSwap<
+        EpochArcSwap<
             BTreeMap<
                 u32,
                 Arc<crate::afxdp::wg_uncovered_forward::WgUncoveredIngressQueue>,
             >,
         >,
-    > = Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
+    > = Arc::new(EpochArcSwap::from_pointee(BTreeMap::new()));
     run_wg_control_loop_with_kernel_path_and_forward(
         tunnel_name,
         engine,

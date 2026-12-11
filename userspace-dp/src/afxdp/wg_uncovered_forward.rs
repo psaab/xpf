@@ -173,7 +173,7 @@ impl WgUncoveredIngressQueue {
         self.inbox.is_closed()
     }
 
-    #[cfg(test)]
+    #[inline]
     pub(in crate::afxdp) fn len(&self) -> usize {
         self.inbox.pending_len()
     }

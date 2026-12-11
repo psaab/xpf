@@ -97,8 +97,8 @@ fn run_slice_18655(
     now_ns: u64,
 ) {
     let mut forwarding = Arc::new(ForwardingState::default());
-    let shared_fabrics = Arc::new(ArcSwap::from_pointee(Vec::<FabricLink>::new()));
-    let wg_queues = Arc::new(ArcSwap::from_pointee(std::collections::BTreeMap::new()));
+    let shared_fabrics = Arc::new(EpochArcSwap::from_pointee(Vec::<FabricLink>::new()));
+    let wg_queues = Arc::new(EpochArcSwap::from_pointee(std::collections::BTreeMap::new()));
     let mut wg_batch = crate::afxdp::wg_uncovered_forward::WgUncoveredInjectedBatch::new();
     let (cursor, cycle_start, last_slice, high_water, est_cursor) = clocks;
     run_ct_slice(

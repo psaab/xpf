@@ -1039,12 +1039,14 @@ impl RuntimeView {
 /// mutation spellings" failure mode a textual canary cannot.
 pub(in crate::afxdp) struct RuntimeViewChannel {
     inner: Arc<ArcSwap<RuntimeView>>,
+    epoch: Arc<CachePaddedAtomicU64>,
 }
 
 impl Default for RuntimeViewChannel {
     fn default() -> Self {
         Self {
             inner: Arc::new(ArcSwap::from_pointee(RuntimeView::default())),
+            epoch: Arc::new(CachePaddedAtomicU64::new(1)),
         }
     }
 }
@@ -1055,6 +1057,7 @@ impl RuntimeViewChannel {
     pub(in crate::afxdp) fn reader(&self) -> RuntimeViewReader {
         RuntimeViewReader {
             inner: self.inner.clone(),
+            epoch: self.epoch.clone(),
         }
     }
 
@@ -1077,6 +1080,7 @@ impl RuntimeViewChannel {
     /// `self.validation` at the store.
     pub(in crate::afxdp) fn publish(&self, view: Arc<RuntimeView>) {
         self.inner.store(view);
+        self.epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Test-only helper to publish a coherent `(validation, forwarding)` pair
@@ -1105,9 +1109,18 @@ impl RuntimeViewChannel {
 #[derive(Clone)]
 pub(in crate::afxdp) struct RuntimeViewReader {
     inner: Arc<ArcSwap<RuntimeView>>,
+    epoch: Arc<CachePaddedAtomicU64>,
 }
 
 impl RuntimeViewReader {
+    /// Read the publish epoch with Acquire semantics (plain L1 `MOV` on x86_64)
+    /// so steady-state worker ticks can skip `ArcSwap::load()` when no publish
+    /// occurred since the last refresh.
+    #[inline(always)]
+    pub(in crate::afxdp) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
     /// THE single-load primitive. Both halves of the pair must come out of one
     /// call: two loads in a tick can observe two different views and pair
     /// halves across generations, which is the defect #6592 closed.

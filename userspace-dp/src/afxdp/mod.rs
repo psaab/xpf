@@ -1117,9 +1117,95 @@ pub(crate) use self::worker::{
 // (`poll_binding_process_descriptor`) can take `&mut BatchCounters`.
 // Originally byte-for-byte identical to the previous nested definition
 // (#678 poll_binding split). #1187 adds 8 disposition-path counters.
+/// Single-writer relaxed atomic add: compiles to a plain load + add + store on
+/// x86_64 with zero `LOCK XADD` bus-lock / atomic-RMW overhead. Valid ONLY for
+/// `BindingLiveState` fields written exclusively by the owning worker thread's
+/// `BatchCounters::flush`.
+#[inline(always)]
+fn add_single_writer_relaxed(atom: &AtomicU64, delta: u64) {
+    let cur = atom.load(Ordering::Relaxed);
+    atom.store(cur.wrapping_add(delta), Ordering::Relaxed);
+}
+
+/// Rare/drop/error/NAT64/screen/frag/exception batch counters isolated behind
+/// `BatchCounters::cold()` so `BatchCounters::flush` skips all ~50 branches in
+/// a single `if self.cold_touched` check on the fast path.
+#[derive(Default)]
+pub(in crate::afxdp) struct BatchColdCounters {
+    pub(in crate::afxdp) nat64_translations: u64,
+    pub(in crate::afxdp) nat64_no_source_pool: u64,
+    pub(in crate::afxdp) nat64_pool_exhausted: u64,
+    pub(in crate::afxdp) nat64_frag_dropped: u64,
+    pub(in crate::afxdp) nat64_frag_assoc_evicted: u64,
+    pub(in crate::afxdp) nat64_ineligible_source: u64,
+    pub(in crate::afxdp) nat64_ineligible_dest: u64,
+    pub(in crate::afxdp) nat64_exthdr_ineligible: u64,
+    pub(in crate::afxdp) nat64_tunnel_encap_unsupported: u64,
+    pub(in crate::afxdp) nat64_ineligible_protocol: u64,
+    pub(in crate::afxdp) nat_alloc_fail: u64,
+    pub(in crate::afxdp) nat_frag_untranslated_dropped: u64,
+    pub(in crate::afxdp) nat_flowless_untranslated_dropped: u64,
+    pub(in crate::afxdp) nat_flowbacked_no_route_untranslated_dropped: u64,
+    pub(in crate::afxdp) frag_overlap_dropped: u64,
+    pub(in crate::afxdp) frag_overlap_overflow_dropped: u64,
+    pub(in crate::afxdp) frag_overlap_shard_full_dropped: u64,
+    pub(in crate::afxdp) frag_overlap_post_nat_dropped: u64,
+    pub(in crate::afxdp) frag_overlap_max_lifetime_evictions: u64,
+    pub(in crate::afxdp) screen_drops: u64,
+    pub(in crate::afxdp) screen_reason_drops: [u64; crate::screen::SCREEN_REASON_DROP_COUNT],
+    pub(in crate::afxdp) syn_cookie_challenges: u64,
+    pub(in crate::afxdp) syn_cookie_secret_unavailable: u64,
+    pub(in crate::afxdp) syn_cookie_syn_ack_sent: u64,
+    pub(in crate::afxdp) syn_cookie_ack_rst_sent: u64,
+    pub(in crate::afxdp) syn_cookie_reply_budget_drops: u64,
+    pub(in crate::afxdp) syn_cookie_ack_valid: u64,
+    pub(in crate::afxdp) syn_cookie_ack_invalid: u64,
+    pub(in crate::afxdp) syn_cookie_active_budget_drops: u64,
+    pub(in crate::afxdp) syn_cookie_bypass: u64,
+    pub(in crate::afxdp) policy_reject_sent: u64,
+    pub(in crate::afxdp) filter_reject_sent: u64,
+    pub(in crate::afxdp) policy_reject_reply_budget_drops: u64,
+    pub(in crate::afxdp) filter_reject_reply_budget_drops: u64,
+    pub(in crate::afxdp) policy_reject_rate_limit_drops: u64,
+    pub(in crate::afxdp) filter_reject_rate_limit_drops: u64,
+    pub(in crate::afxdp) time_exceeded_output_filter_drops: u64,
+    pub(in crate::afxdp) policy_reject_output_filter_drops: u64,
+    pub(in crate::afxdp) filter_reject_output_filter_drops: u64,
+    pub(in crate::afxdp) syn_cookie_output_filter_drops: u64,
+    pub(in crate::afxdp) ptb_output_filter_drops: u64,
+    pub(in crate::afxdp) generated_reply_classify_parse_errors: u64,
+    pub(in crate::afxdp) policy_denied_packets: u64,
+    pub(in crate::afxdp) host_inbound_denied_packets: u64,
+    pub(in crate::afxdp) route_miss_packets: u64,
+    pub(in crate::afxdp) martian_dropped: u64,
+    pub(in crate::afxdp) dns_illegal_reply_dropped: u64,
+    pub(in crate::afxdp) ipv6_ext_header_dropped: u64,
+    pub(in crate::afxdp) v4_mapped_ipv6_dropped: u64,
+    pub(in crate::afxdp) invalid_fabric_stamp_drops: u64,
+    pub(in crate::afxdp) unstamped_fabric_ingress_drops: u64,
+    pub(in crate::afxdp) ambiguous_fabric_zone_drops: u64,
+    pub(in crate::afxdp) umem_slice_dropped: u64,
+    pub(in crate::afxdp) unknown_vlan_dropped: u64,
+    pub(in crate::afxdp) dst_mac_dropped: u64,
+    pub(in crate::afxdp) pmech_decap_hold_refused: u64,
+    pub(in crate::afxdp) transit_output_filter_drops: u64,
+    pub(in crate::afxdp) transit_source_martian_drops: u64,
+    pub(in crate::afxdp) transit_ipsec_fence_drops: u64,
+    pub(in crate::afxdp) transit_l2_group_drops: u64,
+    pub(in crate::afxdp) forward_build_failures: u64,
+    pub(in crate::afxdp) no_egress_binding_drops: u64,
+    pub(in crate::afxdp) neighbor_miss_packets: u64,
+    pub(in crate::afxdp) discard_route_packets: u64,
+    pub(in crate::afxdp) next_table_packets: u64,
+    pub(in crate::afxdp) table_unavailable_packets: u64,
+    pub(in crate::afxdp) local_delivery_packets: u64,
+    pub(in crate::afxdp) exception_packets: u64,
+}
+
 #[derive(Default)]
 pub(in crate::afxdp) struct BatchCounters {
     touched: bool,
+    cold_touched: bool,
     rx_packets: u64,
     rx_bytes: u64,
     rx_batches: u64,
@@ -1138,296 +1224,35 @@ pub(in crate::afxdp) struct BatchCounters {
     session_creates: u64,
     snat_packets: u64,
     dnat_packets: u64,
-    // #2161: per-translation NAT64 (v6<->v4) tally, batched like snat/dnat
-    // and flushed to BindingLiveState.nat64_translations.
-    nat64_translations: u64,
-    // #2291: fail-closed drop counter — a NAT64 prefix matched but no IPv4
-    // source could be allocated (empty/exhausted pool), so the synthetic
-    // IPv6 destination was DROPPED rather than route-looked-up as ordinary
-    // IPv6 (the pre-fix fail-open). Flushed to
-    // BindingLiveState.nat64_no_source_pool.
-    //
-    // #4520: this slot now covers ONLY the config/empty/missing pool case
-    // (the classify-time `MatchUnavailable`, and any non-exhaustion
-    // `allocate_source` error). Transient port exhaustion under load is
-    // split out into `nat64_pool_exhausted` below so a full pool (add
-    // capacity) is distinguishable from a misconfigured/empty pool (fix
-    // config) — mirroring source-NAT's `pool_empty`/`pool_exhausted` split.
-    nat64_no_source_pool: u64,
-    // #4520: transient NAT64 pool-exhaustion drops — a NAT64 prefix matched
-    // and its pool was non-empty, but `allocate_source` returned
-    // `AllocatorExhausted` (no free translated port). Flushed to
-    // BindingLiveState.nat64_pool_exhausted and surfaced as the
-    // `NAT64 pool-exhausted drops` operator counter, the transient sibling
-    // of `nat64_no_source_pool` (config/empty).
-    nat64_pool_exhausted: u64,
-    // #2562: fail-closed NAT64 FRAGMENT drops — a datagram was dropped because
-    // it is a fragment NAT64 cannot safely translate: a non-first fragment
-    // (offset > 0, any protocol — no L4 header to translate) or a real fragment
-    // (MF=1 or offset > 0) carrying ICMP/ICMPv6 (the ICMP checksum covers the
-    // whole datagram and cannot be recomputed from a single fragment). Bumped
-    // from the TX dispatcher when `build_nat64_forwarded_frame` returns `None`
-    // and `nat64::frame_is_nat64_fragment_drop` attributes it. Flushed to
-    // BindingLiveState.nat64_frag_dropped and surfaced as the `NAT64 fragment
-    // drops` operator counter. The stateful frag-association cache that would
-    // let real fragments traverse end-to-end (#3291 stage 4) is deferred, so
-    // this is the observable-drop half of #2562.
-    nat64_frag_dropped: u64,
-    // #7054: first-fragment installs that reach a source's live quota evict
-    // that source's oldest association. If a shard is full while an incoming
-    // source is below quota, its install is refused rather than evicting a
-    // foreign association. This count separates live source-quota eviction
-    // from ordinary reorder/orphan drops.
-    nat64_frag_assoc_evicted: u64,
-    // #5623: fail-closed NAT64 SOURCE-ineligibility drops — an incoming IPv6
-    // packet whose SOURCE lies within a configured Pref64 (a looping/synthesized
-    // "already-translated" source, the RFC 6146 §5 hairpin construction — plus
-    // the lower/upper Pref64 boundary and any embedded non-global v4) is dropped
-    // BEFORE route lookup, policy, or `allocate_source`, per RFC 6146 §3.5.
-    // Distinct from the pool counters above (those are a config/capacity issue on
-    // an ELIGIBLE flow; this is an input-validation reject). Flushed to
-    // BindingLiveState.nat64_ineligible_source and surfaced as the `NAT64
-    // ineligible-source drops` operator counter.
-    nat64_ineligible_source: u64,
-    // #6475: fail-closed NAT64 DESTINATION-ineligibility drops — an incoming
-    // IPv6 packet whose NAT64-prefix-matched destination embeds a non-global
-    // IPv4 per RFC 6052 §3.1 (0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16,
-    // 224.0.0.0/4, 240.0.0.0/4 — e.g. `64:ff9b::127.0.0.1`, which would
-    // otherwise resolve LocalDelivery to the localhost-only control plane once
-    // lo0 lands in `state.local_v4`) is dropped BEFORE route lookup, policy, or
-    // `allocate_source`. Distinct from the source gate above and from the pool
-    // counters (config/capacity on an ELIGIBLE flow) — this is a destination
-    // input-validation reject. Flushed to BindingLiveState.nat64_ineligible_dest
-    // and surfaced as the `NAT64 ineligible-destination drops` operator counter.
-    nat64_ineligible_dest: u64,
-    // #5625: fail-closed NAT64 EXTENSION-HEADER ineligibility drops — a v6→v4
-    // forward translation was rejected BEFORE it proceeded because the IPv6
-    // packet carried an Authentication Header (51), an ACTIVE Routing header
-    // (43, Segments Left > 0), or a Mobility (135) / HIP (139) / Shim6 (140)
-    // header, none of which a stateless NAT64 translation can carry to IPv4
-    // (RFC 7915 §5.1 / §5.1.1) — translating would strip the active extension
-    // semantics or break AH authentication. Bumped from the TX dispatcher when
-    // `build_nat64_forwarded_frame` returns `None` and
-    // `nat64::frame_is_nat64_exthdr_ineligible` attributes it. Flushed to
-    // BindingLiveState.nat64_exthdr_ineligible and surfaced as the `NAT64
-    // ext-header ineligible drops` operator counter. Distinct from the
-    // source/pool/fragment counters — this is an ext-header input reject.
-    nat64_exthdr_ineligible: u64,
-    // #8890: fail-closed NAT64 TUNNEL-ENCAPSULATION drops — a
-    // NAT64-translated packet whose decision carries a non-zero
-    // `resolution.tunnel_endpoint_id`. The NAT64 builder cannot
-    // encapsulate and the copy path picks it exclusively on `is_nat64`,
-    // so emitting would put the inner packet on the underlay in
-    // plaintext. Bumped from the TX dispatcher when
-    // `build_nat64_forwarded_frame` returns `None` and the decision is
-    // tunnel-marked — checked FIRST, mirroring the builder's own guard
-    // order. Flushed to BindingLiveState.nat64_tunnel_encap_unsupported.
-    nat64_tunnel_encap_unsupported: u64,
-    // #8670: fail-closed NAT64 PROTOCOL-ineligibility drops — an IPv6 packet
-    // addressed to a Pref64 destination whose IP protocol stateful NAT64 does
-    // not translate. RFC 6146 specifies stateful NAT64 for TCP, UDP and ICMP
-    // only; everything else (GRE 47, ESP 50, OSPF 89, SCTP 132, IPIP 4, PIM
-    // 103 — measured) has no L4 identity the shim can resolve, so it stays
-    // flowless and reaches the Pref64-destination gate on the flowless transit
-    // arm untranslated. A Pref64 is a translation namespace, not a forwardable
-    // destination, so refusing is correct; what was WRONG is that the refusal
-    // was attributed to `nat64_frag_dropped`. These packets are not fragments,
-    // and that counter is surfaced to operators as `NAT64 fragment drops`, so a
-    // broken IPsec (ESP) or GRE tunnel across a NAT64 prefix reported a
-    // FRAGMENTATION problem and sent the operator to PMTU. Flushed to
-    // BindingLiveState.nat64_ineligible_protocol and surfaced as the `NAT64
-    // ineligible-protocol drops` operator counter. Distinct from the
-    // fragment counter (that one is a real fragment) and from the ext-header
-    // counter (AH/Routing/Mobility, attributed first at both sites).
-    nat64_ineligible_protocol: u64,
-    // #4477: source-NAT allocation failures — a source-NAT rule matched but no
-    // translated mapping could be allocated (missing/empty/invalid pool,
-    // exhausted port allocator, wrong family, or a non-first fragment on a
-    // port-translating rule). The packet is dropped. Bumped at the cold
-    // `record_source_nat_failure` site and flushed to
-    // BindingLiveState.nat_alloc_fail; the Go control plane bridges it into the
-    // `GlobalCtrNATAllocFail` counter that `show security flow statistics`
-    // ("NAT allocation failures"), the REST/Prometheus surfaces, and the CLI
-    // read — dead-counter fix for the observability lie.
-    nat_alloc_fail: u64,
-    // #6122: fail-closed drops of an ordinary same-family NAT'd (SNAT /
-    // static-NAT / DNAT / NPTv6) NON-FIRST fragment that MISSED the
-    // fragment-association cache. Forwarding it untranslated would leak the
-    // internal source (SNAT / NPTv6) or the pre-NAT destination (DNAT); the
-    // flow WOULD be translated (a matching NAT rule exists on its L3 identity)
-    // but no association is present (reorder / eviction / TTL straddle /
-    // config-generation bump / a first fragment that never forwarded), so the
-    // fragment is DROPPED. The same-family sibling of `nat64_frag_dropped`.
-    // Bumped at the flowless miss path (`record_nat_frag_untranslated_dropped`)
-    // and flushed to BindingLiveState.nat_frag_untranslated_dropped.
-    nat_frag_untranslated_dropped: u64,
-    // #10679: fail-closed drops of an UNFRAGMENTED flowless packet (ESP/GRE/AH/
-    // sibling port-less protocols, or any other flowless shape that is not a
-    // non-first fragment) whose L3 identity matches an ordinary same-family NAT
-    // rule (SNAT / static-NAT / DNAT / NPTv6). The flowless arm applies no NAT
-    // (`NatDecision::default()`), so forwarding it would leak the internal
-    // source (SNAT / NPTv6) or the pre-NAT destination (DNAT) — the permitted-
-    // but-untranslatable packet is DROPPED instead. Split from
-    // `nat_frag_untranslated_dropped` (a REAL non-first fragment) per the #8670
-    // lesson: the two populations need opposite next actions, and counting a
-    // whole ESP datagram as a fragment drop would send the operator to PMTU.
-    // Bumped at the flowless fence (`record_nat_flowless_untranslated_dropped`)
-    // and flushed to BindingLiveState.nat_flowless_untranslated_dropped.
-    nat_flowless_untranslated_dropped: u64,
-    // #11066: permitted flow-backed NoRoute packets dropped because their
-    // recorded NAT decision was unavailable to the kernel FIB slow path.
-    nat_flowbacked_no_route_untranslated_dropped: u64,
-    // #10131: fragment-overlap drops, split by the same reasons as the global
-    // alerting atomics. These are owner-local batch slots; the global atomics
-    // remain authoritative for process-wide alerts.
-    frag_overlap_dropped: u64,
-    frag_overlap_overflow_dropped: u64,
-    frag_overlap_shard_full_dropped: u64,
-    frag_overlap_post_nat_dropped: u64,
-    frag_overlap_max_lifetime_evictions: u64,
-    // #1187: 8 disposition-path counters added to eliminate per-packet
-    // MESI thrash on BindingLiveState atomics during DDoS / config-
-    // reload windows. See docs/pr/1187-telemetry-double-buffer/plan.md
-    // (v7 PLAN-READY).
-    screen_drops: u64,
-    // #3343: per-screen-reason DROP tally, indexed by
-    // `screen::screen_reason_drop_index`. Batched alongside the aggregate
-    // `screen_drops` (same MESI-thrash rationale) and flushed element-wise into
-    // `BindingLiveState.screen_reason_drops`. Reasons without a published
-    // ordinal (e.g. "syn-cookie") bump only the aggregate above.
-    screen_reason_drops: [u64; crate::screen::SCREEN_REASON_DROP_COUNT],
-    syn_cookie_challenges: u64,
-    syn_cookie_secret_unavailable: u64,
-    syn_cookie_syn_ack_sent: u64,
-    syn_cookie_ack_rst_sent: u64,
-    syn_cookie_reply_budget_drops: u64,
-    syn_cookie_ack_valid: u64,
-    syn_cookie_ack_invalid: u64,
-    syn_cookie_active_budget_drops: u64,
-    syn_cookie_bypass: u64,
-    // #2089: policy `reject` reply synthesis. policy_reject_sent counts
-    // RST/ICMP-unreachable replies enqueued; policy_reject_reply_budget_drops
-    // counts replies suppressed because the TX-frame budget was exhausted
-    // (the packet is still dropped — fail-closed).
-    policy_reject_sent: u64,
-    // #2521: firewall-filter `then reject` reply synthesis. Counts the
-    // RST/ICMP-unreachable replies enqueued for a filter (not policy)
-    // reject; mirrors `policy_reject_sent`. The budget-exhaustion,
-    // output-filter, and parse-error drop legs are SHARED with policy
-    // reject (`policy_reject_reply_budget_drops`,
-    // `policy_reject_output_filter_drops`,
-    // `generated_reply_classify_parse_errors`) because both run the same
-    // synthesis + #2238 output-classification path.
-    filter_reject_sent: u64,
-    policy_reject_reply_budget_drops: u64,
-    // #3615 (L04): FILTER-`reject` reply TX-frame-budget suppression, split
-    // from `policy_reject_reply_budget_drops` so filter-reject troubleshooting
-    // is precise (both still share the same budget gate).
-    filter_reject_reply_budget_drops: u64,
-    // #3661: explicit policy-`reject` replies dropped because the shared
-    // per-reason rate-limit token bucket was empty. The aggregate
-    // `reject_rate_limited_total` is source-neutral and also includes zone
-    // `tcp-rst` session-miss resets. This source split contains only explicit
-    // policy/filter rejects, so its sum may be below the aggregate.
-    policy_reject_rate_limit_drops: u64,
-    // #3661: FILTER-`reject` reply rate-limit drop — the source-split sibling
-    // of `policy_reject_rate_limit_drops` (both share the one REJECT_BUCKET).
-    filter_reject_rate_limit_drops: u64,
-    // #2238: locally-generated reply output-classification drops. A reply
-    // (Time Exceeded, policy-reject RST/ICMP-unreachable, SYN-cookie
-    // SYN-ACK/ACK-RST) is now classified by its OWN egress 5-tuple +
-    // egress interface, so an output firewall filter terminal
-    // `discard`/`reject` (or a three-color policer) on the egress interface
-    // drops it. Counted per-leg so the (intended, operator-installed) drop
-    // is attributable. `generated_reply_classify_parse_errors` counts the
-    // fail-CLOSED drops when the generated bytes could not be re-parsed
-    // (§6.2) — a builder/parser logic bug, never silent.
-    time_exceeded_output_filter_drops: u64,
-    policy_reject_output_filter_drops: u64,
-    // #3615 (L05): FILTER-`reject` reply egress-output-filter suppression,
-    // split from `policy_reject_output_filter_drops`.
-    filter_reject_output_filter_drops: u64,
-    syn_cookie_output_filter_drops: u64,
-    // #2328: egress-MTU PTB / Frag-Needed (the #2301 PMTUD generator) is now
-    // classified by its OWN egress tuple like the siblings above, so an
-    // output firewall filter terminal `discard`/`reject` on the egress
-    // interface drops it. Counted per-leg.
-    ptb_output_filter_drops: u64,
-    generated_reply_classify_parse_errors: u64,
-    policy_denied_packets: u64,
-    // #3326: host-inbound admission denies on the LocalDelivery path. Bumped
-    // in the two `host_inbound_gated_lo0_action == None` branches in
-    // poll_descriptor and flushed into BindingLiveState below.
-    host_inbound_denied_packets: u64,
-    route_miss_packets: u64,
-    // #4743/#11413: martian-destination drops, including NoRoute
-    // classifications and post-FIB transit rejections. The latter do not
-    // increment `route_miss_packets`.
-    martian_dropped: u64,
-    // #14668: Junos-default drop of a first UDP packet to port 53 whose
-    // parseable DNS header has QR=1, when `allow-dns-reply` is unset.
-    // Batched like the sibling drop counters and flushed to
-    // BindingLiveState.dns_illegal_reply_dropped.
-    dns_illegal_reply_dropped: u64,
-    // #4743: fail-closed drops of an over-limit IPv6 extension-header chain
-    // (still on an ext header after MAX_IPV6_EXT_HEADERS iterations). Bumped at
-    // the flow-parse stage when the helper walkers fail closed.
-    ipv6_ext_header_dropped: u64,
-    // #10686: IPv6 ingress drops of v4-mapped or v4-compatible src/dst.
-    v4_mapped_ipv6_dropped: u64,
-    // #11061: fabric trust-boundary drops, batched to per-binding status.
-    // Observability contract (R3 reconcile): these are AGGREGATE batch
-    // counters only — flood-correct by construction (no per-packet log,
-    // no per-zone breakout). Per-zone attribution is deliberately absent:
-    // a quarantine event's zone is visible in the packet (the stamp) for
-    // capture-based triage, not in the counter plane. Do not claim
-    // per-zone logging for these counters.
-    invalid_fabric_stamp_drops: u64,
-    unstamped_fabric_ingress_drops: u64,
-    ambiguous_fabric_zone_drops: u64,
-    // #10498: named pre-L3 drops, kept distinct from downstream dispositions.
-    umem_slice_dropped: u64,
-    unknown_vlan_dropped: u64,
-    dst_mac_dropped: u64,
-    // #15243 (A60-01): native GRE/WG-decapsulated reverse packets refused
-    // at the PMech hold site (recycled, not held) because the held
-    // descriptor still references the outer UMEM frame while `meta`
-    // already describes the inner packet; replay would mis-parse it.
-    // Batched here like the sibling named drops; pending decapsulated
-    // packets are bounded (at most 4 per token, 512 per binding).
-    pmech_decap_hold_refused: u64,
-    // #15941: terminal transit drops that previously wrote only dbg.* or
-    // nothing. Each is batched here and flushed to the same-named
-    // BindingLiveState atomic, then exported through status/Prometheus.
-    transit_output_filter_drops: u64,
-    transit_source_martian_drops: u64,
-    transit_ipsec_fence_drops: u64,
-    transit_l2_group_drops: u64,
-    forward_build_failures: u64,
-    no_egress_binding_drops: u64,
-    neighbor_miss_packets: u64,
-    discard_route_packets: u64,
-    next_table_packets: u64,
-    table_unavailable_packets: u64,
-    local_delivery_packets: u64,
-    exception_packets: u64,
+    cold: BatchColdCounters,
+}
+
+impl std::ops::Deref for BatchCounters {
+    type Target = BatchColdCounters;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.cold
+    }
 }
 
 impl BatchCounters {
-    /// #3343: record one screen/IDS DROP. Bumps the aggregate `screen_drops`
-    /// and, when `reason` maps to a published per-reason ordinal, the matching
-    /// `screen_reason_drops` slot. Reasons without an ordinal (e.g.
-    /// "syn-cookie") are surfaced only through
-    /// the aggregate. Centralizing here keeps the aggregate and per-reason
-    /// tallies from drifting at the many drop sites.
-    ///
-    /// #3651: also feeds the PER-ZONE flood tally (`flood_counters`) for the
-    /// three flood checks, which is why `zone_id` and the flood slot map are
-    /// parameters. Routing it through this one method rather than a second call
-    /// at each drop site extends the same anti-drift property: a new screen drop
-    /// site cannot bump the aggregate while forgetting the per-zone counters.
-    /// `zone_id` is the packet's INGRESS zone (0 = unzoned, uncounted); a
-    /// non-flood reason or a zone with no hot-path slot contributes nothing.
+    /// Mutable accessor for all rare/drop/error/NAT64/screen/frag/exception
+    /// counters; unconditionally marks `touched` and `cold_touched` so no cold
+    /// mutation can bypass `flush_cold`.
+    #[inline]
+    pub(in crate::afxdp) fn cold(&mut self) -> &mut BatchColdCounters {
+        self.touched = true;
+        self.cold_touched = true;
+        &mut self.cold
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::afxdp) fn cold_ref(&self) -> &BatchColdCounters {
+        &self.cold
+    }
+
     #[inline]
     pub(in crate::afxdp) fn record_screen_drop(
         &mut self,
@@ -1435,720 +1260,591 @@ impl BatchCounters {
         zone_id: u32,
         flood_slots: &crate::afxdp::zone_slot_counters::ZoneSlotMap,
     ) {
-        self.touched = true;
-        self.screen_drops += 1;
+        let cold = self.cold();
+        cold.screen_drops += 1;
         if let Some(i) = crate::screen::screen_reason_drop_index(reason) {
-            self.screen_reason_drops[i] += 1;
+            cold.screen_reason_drops[i] += 1;
         }
         crate::afxdp::flood_counters::record_zone_flood_drop(flood_slots, zone_id, reason);
     }
 
-    /// #11413: record a post-FIB transit drop for a martian destination.
-    /// NoRoute martian destinations use the disposition recorder, which also
-    /// increments `route_miss_packets`.
     #[inline]
     pub(in crate::afxdp) fn record_martian_drop(&mut self) {
-        self.touched = true;
-        self.martian_dropped += 1;
+        self.cold().martian_dropped += 1;
     }
-    /// #15941: record a transit output-filter/policer drop (cos.drop at the
-    /// forward-request build or deferred neighbor retry).
+
     #[inline]
     pub(in crate::afxdp) fn record_transit_output_filter_drop(&mut self) {
-        self.touched = true;
-        self.transit_output_filter_drops += 1;
+        self.cold().transit_output_filter_drops += 1;
     }
 
-    /// #15941: record a #11074 transit source-martian refusal.
     #[inline]
     pub(in crate::afxdp) fn record_transit_source_martian_drop(&mut self) {
-        self.touched = true;
-        self.transit_source_martian_drops += 1;
+        self.cold().transit_source_martian_drops += 1;
     }
 
-    /// #15941: record a #10683 bindless IPsec selector-fence refusal.
     #[inline]
     pub(in crate::afxdp) fn record_transit_ipsec_fence_drop(&mut self) {
-        self.touched = true;
-        self.transit_ipsec_fence_drops += 1;
+        self.cold().transit_ipsec_fence_drops += 1;
     }
 
-    /// #15941: record a #10691 L2-group unicast-IP transit refusal.
     #[inline]
     pub(in crate::afxdp) fn record_transit_l2_group_drop(&mut self) {
-        self.touched = true;
-        self.transit_l2_group_drops += 1;
+        self.cold().transit_l2_group_drops += 1;
     }
 
-    /// #15941: record a forward build failure (release-visible mirror of
-    /// dbg.build_fail).
     #[inline]
     pub(in crate::afxdp) fn record_forward_build_failure(&mut self) {
-        self.touched = true;
-        self.forward_build_failures += 1;
+        self.cold().forward_build_failures += 1;
     }
 
-    /// #15941: record a missing-egress-binding drop (release-visible mirror
-    /// of dbg.no_egress_binding).
     #[inline]
     pub(in crate::afxdp) fn record_no_egress_binding_drop(&mut self) {
-        self.touched = true;
-        self.no_egress_binding_drops += 1;
+        self.cold().no_egress_binding_drops += 1;
     }
 
-    /// #14668: record one Junos-default illegal DNS-reply drop (first UDP
-    /// packet to port 53 with QR=1, `allow-dns-reply` unset).
     #[inline]
     pub(in crate::afxdp) fn record_dns_illegal_reply_drop(&mut self) {
-        self.touched = true;
-        self.dns_illegal_reply_dropped += 1;
+        self.cold().dns_illegal_reply_dropped += 1;
     }
 
     #[inline]
     pub(in crate::afxdp) fn record_invalid_fabric_stamp_drop(&mut self) {
-        self.touched = true;
-        self.invalid_fabric_stamp_drops += 1;
+        self.cold().invalid_fabric_stamp_drops += 1;
     }
 
     #[inline]
     pub(in crate::afxdp) fn record_unstamped_fabric_ingress_drop(&mut self) {
-        self.touched = true;
-        self.unstamped_fabric_ingress_drops += 1;
+        self.cold().unstamped_fabric_ingress_drops += 1;
     }
 
     #[inline]
     pub(in crate::afxdp) fn record_ambiguous_fabric_zone_drop(&mut self) {
-        self.touched = true;
-        self.ambiguous_fabric_zone_drops += 1;
+        self.cold().ambiguous_fabric_zone_drops += 1;
     }
 
-    /// #4520: attribute a NAT64 forward-flow source-allocation failure to the
-    /// right drop counter. Transient port exhaustion (`AllocatorExhausted` —
-    /// the pool is full, add capacity) bumps `nat64_pool_exhausted`; every
-    /// other reason (missing/empty/invalid pool, wrong family — fix config)
-    /// bumps `nat64_no_source_pool`. Mirrors source-NAT's
-    /// `pool_empty`/`pool_exhausted` split so a full pool under load is
-    /// distinguishable on the dashboard from a misconfigured one — opposite
-    /// remedies.
     #[inline]
     pub(in crate::afxdp) fn record_nat64_source_failure(
         &mut self,
         reason: crate::nat::SourceNatFailureReason,
     ) {
-        self.touched = true;
+        let cold = self.cold();
         match reason {
             crate::nat::SourceNatFailureReason::AllocatorExhausted => {
-                self.nat64_pool_exhausted += 1;
+                cold.nat64_pool_exhausted += 1;
             }
             _ => {
-                self.nat64_no_source_pool += 1;
+                cold.nat64_no_source_pool += 1;
             }
         }
     }
 
-    /// #2562: record a fail-closed NAT64 fragment drop (a non-first fragment or
-    /// a real ICMP/ICMPv6 fragment that cannot be safely translated). Bumped
-    /// from the TX dispatcher when `build_nat64_forwarded_frame` returns `None`
-    /// and `nat64::frame_is_nat64_fragment_drop` attributes the `None` to a
-    /// fragment. Batched like the sibling nat64 drop counters and flushed to
-    /// `BindingLiveState.nat64_frag_dropped`.
     #[inline]
     pub(in crate::afxdp) fn record_nat64_frag_dropped(&mut self) {
-        self.touched = true;
-        self.nat64_frag_dropped += 1;
+        self.cold().nat64_frag_dropped += 1;
     }
 
-    /// #7054: record one first-fragment install that evicted a still-LIVE
-    /// association. Flushed to `BindingLiveState.nat64_frag_assoc_evicted`.
     pub(in crate::afxdp) fn record_nat64_frag_assoc_evicted(&mut self) {
-        self.touched = true;
-        self.nat64_frag_assoc_evicted += 1;
+        self.cold().nat64_frag_assoc_evicted += 1;
     }
 
-    /// #6122: record a fail-closed drop of an ordinary same-family NAT'd
-    /// non-first fragment that missed the fragment-association cache. The
-    /// flowless miss path uses `flowless_requires_nat_translation` to confirm a
-    /// matching SNAT / static-NAT / DNAT / NPTv6 rule for the fragment's L3
-    /// identity but no association is present, so forwarding untranslated
-    /// would leak the internal source / pre-NAT destination. Batched like the
-    /// sibling NAT drop counters and flushed to
-    /// `BindingLiveState.nat_frag_untranslated_dropped`.
     #[inline]
     pub(in crate::afxdp) fn record_nat_frag_untranslated_dropped(&mut self) {
-        self.touched = true;
-        self.nat_frag_untranslated_dropped += 1;
+        self.cold().nat_frag_untranslated_dropped += 1;
     }
 
-    /// #10679: record a fail-closed drop of an UNFRAGMENTED flowless packet
-    /// (ESP/GRE/AH/sibling port-less protocols) whose L3 identity matches an
-    /// ordinary same-family NAT rule. Bumped on the flowless fence when
-    /// `flowless_requires_nat_translation` confirms a matching SNAT /
-    /// static-NAT / DNAT / NPTv6 rule but the flowless arm carries no
-    /// translation, so forwarding it untranslated would leak the internal
-    /// source / pre-NAT destination. Batched like the sibling NAT drop
-    /// counters and flushed to
-    /// `BindingLiveState.nat_flowless_untranslated_dropped`. Never bumped for
-    /// a real non-first fragment — that population keeps
-    /// `record_nat_frag_untranslated_dropped` (#6122).
     #[inline]
     pub(in crate::afxdp) fn record_nat_flowless_untranslated_dropped(&mut self) {
-        self.touched = true;
-        self.nat_flowless_untranslated_dropped += 1;
+        self.cold().nat_flowless_untranslated_dropped += 1;
     }
 
-    /// #11066: batch a flow-backed NoRoute drop when a matching NAT
-    /// translation cannot be applied before delegated kernel-FIB reinjection.
     #[inline]
     pub(in crate::afxdp) fn record_nat_flowbacked_no_route_untranslated_dropped(&mut self) {
-        self.touched = true;
-        self.nat_flowbacked_no_route_untranslated_dropped += 1;
+        self.cold().nat_flowbacked_no_route_untranslated_dropped += 1;
     }
 
-    /// #10131: batch one fragment-overlap result while preserving the global
-    /// atomic alert path maintained by `OverlapTracker`.
     #[inline]
     pub(in crate::afxdp) fn record_frag_overlap_result(
         &mut self,
         result: crate::fragment_overlap::OverlapCheckResult,
         post_nat: bool,
     ) {
-        self.touched |= result.dropped || result.lifetime_evictions != 0;
+        if !(result.dropped || result.lifetime_evictions != 0) {
+            return;
+        }
+        let cold = self.cold();
         if let Some(reason) = result.reason {
             match reason {
                 crate::fragment_overlap::OverlapDropReason::Overlap => {
                     if post_nat {
-                        self.frag_overlap_post_nat_dropped += 1;
+                        cold.frag_overlap_post_nat_dropped += 1;
                     } else {
-                        self.frag_overlap_dropped += 1;
+                        cold.frag_overlap_dropped += 1;
                     }
                 }
                 crate::fragment_overlap::OverlapDropReason::Overflow => {
-                    self.frag_overlap_overflow_dropped += 1;
+                    cold.frag_overlap_overflow_dropped += 1;
                 }
                 crate::fragment_overlap::OverlapDropReason::ShardFull => {
-                    self.frag_overlap_shard_full_dropped += 1;
+                    cold.frag_overlap_shard_full_dropped += 1;
                 }
             }
         }
-        self.frag_overlap_max_lifetime_evictions += result.lifetime_evictions;
+        cold.frag_overlap_max_lifetime_evictions += result.lifetime_evictions;
     }
 
-    /// #5623: record a fail-closed NAT64 SOURCE-ineligibility drop — an incoming
-    /// IPv6 packet whose source lies within a configured Pref64 (looping /
-    /// synthesized, the RFC 6146 §3.5 mandatory drop). Bumped at the pre-routing
-    /// NAT64 classification (`classify_ipv6_packet` → `Nat64Match::IneligibleSource`)
-    /// before any route lookup, policy, or `allocate_source`, so no session/BIB/
-    /// allocation state is minted. Batched like the sibling nat64 drop counters
-    /// and flushed to `BindingLiveState.nat64_ineligible_source`.
     #[inline]
     pub(in crate::afxdp) fn record_nat64_ineligible_source(&mut self) {
-        self.touched = true;
-        self.nat64_ineligible_source += 1;
+        self.cold().nat64_ineligible_source += 1;
     }
 
-    /// #6475: record a fail-closed NAT64 DESTINATION-ineligibility drop — an
-    /// incoming IPv6 packet whose NAT64-prefix-matched destination embeds a
-    /// non-global IPv4 per RFC 6052 §3.1 (e.g. `64:ff9b::127.0.0.1`, which
-    /// would otherwise LocalDeliver to the localhost-only control plane).
-    /// Bumped at the pre-routing NAT64 classification
-    /// (`classify_ipv6_packet`/`classify_ipv6_dest` →
-    /// `Nat64Match::IneligibleDestination`) before any route lookup, policy, or
-    /// `allocate_source`, so no session/BIB/allocation state is minted. Batched
-    /// like the sibling nat64 drop counters and flushed to
-    /// `BindingLiveState.nat64_ineligible_dest`.
     #[inline]
     pub(in crate::afxdp) fn record_nat64_ineligible_dest(&mut self) {
-        self.touched = true;
-        self.nat64_ineligible_dest += 1;
+        self.cold().nat64_ineligible_dest += 1;
     }
 
-    /// #5625: record a fail-closed NAT64 extension-header ineligibility drop —
-    /// a v6→v4 forward translation rejected because the IPv6 packet carried an
-    /// Authentication Header, an active Routing header (Segments Left > 0), or a
-    /// Mobility / HIP / Shim6 header (RFC 7915 §5.1 / §5.1.1). Bumped from the
-    /// TX dispatcher when `build_nat64_forwarded_frame` returns `None` and
-    /// `nat64::frame_is_nat64_exthdr_ineligible` attributes the `None`. Batched
-    /// like the sibling nat64 drop counters and flushed to
-    /// `BindingLiveState.nat64_exthdr_ineligible`.
     #[inline]
     pub(in crate::afxdp) fn record_nat64_exthdr_ineligible(&mut self) {
-        self.touched = true;
-        self.nat64_exthdr_ineligible += 1;
+        self.cold().nat64_exthdr_ineligible += 1;
     }
 
-    /// #8890: record one fail-closed NAT64 tunnel-encapsulation drop — a
-    /// NAT64-translated packet whose route resolved through a GRE or
-    /// WireGuard endpoint. The NAT64 builder has no encapsulation path and
-    /// the copy fallback selects it exclusively on `is_nat64`, so the
-    /// alternative to this drop is emitting the inner packet as plaintext
-    /// on the underlay. Batched like the sibling nat64 drop counters and
-    /// flushed to `BindingLiveState.nat64_tunnel_encap_unsupported`.
     #[inline]
     pub(in crate::afxdp) fn record_nat64_tunnel_encap_unsupported(&mut self) {
-        self.touched = true;
-        self.nat64_tunnel_encap_unsupported += 1;
+        self.cold().nat64_tunnel_encap_unsupported += 1;
     }
 
-    /// #8670: record one fail-closed NAT64 protocol-ineligibility drop — a
-    /// packet addressed to a Pref64 destination carrying an IP protocol
-    /// stateful NAT64 does not translate (RFC 6146 covers TCP, UDP and ICMP
-    /// only). Bumped from the Pref64-destination gate on the flowless transit
-    /// arm, which attributes by reason in the same order the TX dispatcher
-    /// does: ext-header first, then fragment, then protocol. Batched like the
-    /// sibling nat64 drop counters and flushed to
-    /// `BindingLiveState.nat64_ineligible_protocol`.
     #[inline]
     pub(in crate::afxdp) fn record_nat64_ineligible_protocol(&mut self) {
-        self.touched = true;
-        self.nat64_ineligible_protocol += 1;
+        self.cold().nat64_ineligible_protocol += 1;
     }
 
+    #[inline]
     fn flush(&mut self, live: &BindingLiveState) {
         if !self.touched {
             return;
         }
+        // Single-writer hot counters: plain relaxed load + add + store
+        // (zero LOCK XADD overhead). The 4 counters also touched by RPC inject
+        // write into dedicated `inject_*` atomics summed in `snapshot()`.
         if self.rx_packets != 0 {
-            live.rx_packets
-                .fetch_add(self.rx_packets, Ordering::Relaxed);
+            add_single_writer_relaxed(&live.rx_packets, self.rx_packets);
             self.rx_packets = 0;
         }
         if self.rx_bytes != 0 {
-            live.rx_bytes.fetch_add(self.rx_bytes, Ordering::Relaxed);
+            add_single_writer_relaxed(&live.rx_bytes, self.rx_bytes);
             self.rx_bytes = 0;
         }
         if self.rx_batches != 0 {
-            live.rx_batches
-                .fetch_add(self.rx_batches, Ordering::Relaxed);
+            add_single_writer_relaxed(&live.rx_batches, self.rx_batches);
             self.rx_batches = 0;
         }
         if self.metadata_packets != 0 {
-            live.metadata_packets
-                .fetch_add(self.metadata_packets, Ordering::Relaxed);
+            add_single_writer_relaxed(&live.metadata_packets, self.metadata_packets);
             self.metadata_packets = 0;
         }
         if self.validated_packets != 0 {
-            live.validated_packets
-                .fetch_add(self.validated_packets, Ordering::Relaxed);
+            add_single_writer_relaxed(&live.validated_packets, self.validated_packets);
             self.validated_packets = 0;
         }
         if self.validated_bytes != 0 {
-            live.validated_bytes
-                .fetch_add(self.validated_bytes, Ordering::Relaxed);
+            add_single_writer_relaxed(&live.validated_bytes, self.validated_bytes);
             self.validated_bytes = 0;
         }
         if self.forward_candidate_packets != 0 {
-            live.forward_candidate_packets
-                .fetch_add(self.forward_candidate_packets, Ordering::Relaxed);
+            add_single_writer_relaxed(
+                &live.forward_candidate_packets,
+                self.forward_candidate_packets,
+            );
             self.forward_candidate_packets = 0;
         }
         if self.flowless_forward_packets != 0 {
-            live.flowless_forward_packets
-                .fetch_add(self.flowless_forward_packets, Ordering::Relaxed);
+            add_single_writer_relaxed(
+                &live.flowless_forward_packets,
+                self.flowless_forward_packets,
+            );
             self.flowless_forward_packets = 0;
         }
         if self.flowless_forward_bytes != 0 {
-            live.flowless_forward_bytes
-                .fetch_add(self.flowless_forward_bytes, Ordering::Relaxed);
+            add_single_writer_relaxed(&live.flowless_forward_bytes, self.flowless_forward_bytes);
             self.flowless_forward_bytes = 0;
         }
         if self.session_hits != 0 {
-            live.session_hits
-                .fetch_add(self.session_hits, Ordering::Relaxed);
+            add_single_writer_relaxed(&live.session_hits, self.session_hits);
             self.session_hits = 0;
         }
         if self.session_misses != 0 {
-            live.session_misses
-                .fetch_add(self.session_misses, Ordering::Relaxed);
+            add_single_writer_relaxed(&live.session_misses, self.session_misses);
             self.session_misses = 0;
         }
         if self.session_creates != 0 {
-            live.session_creates
-                .fetch_add(self.session_creates, Ordering::Relaxed);
+            add_single_writer_relaxed(&live.session_creates, self.session_creates);
             self.session_creates = 0;
         }
         if self.snat_packets != 0 {
-            live.snat_packets
-                .fetch_add(self.snat_packets, Ordering::Relaxed);
+            add_single_writer_relaxed(&live.snat_packets, self.snat_packets);
             self.snat_packets = 0;
         }
         if self.dnat_packets != 0 {
-            live.dnat_packets
-                .fetch_add(self.dnat_packets, Ordering::Relaxed);
+            add_single_writer_relaxed(&live.dnat_packets, self.dnat_packets);
             self.dnat_packets = 0;
         }
-        if self.nat64_translations != 0 {
-            live.nat64_translations
-                .fetch_add(self.nat64_translations, Ordering::Relaxed);
-            self.nat64_translations = 0;
-        }
-        if self.nat64_no_source_pool != 0 {
-            live.nat64_no_source_pool
-                .fetch_add(self.nat64_no_source_pool, Ordering::Relaxed);
-            self.nat64_no_source_pool = 0;
-        }
-        // #4520: transient NAT64 pool-exhaustion tally, batched like its
-        // config/empty sibling above.
-        if self.nat64_pool_exhausted != 0 {
-            live.nat64_pool_exhausted
-                .fetch_add(self.nat64_pool_exhausted, Ordering::Relaxed);
-            self.nat64_pool_exhausted = 0;
-        }
-        // #2562: fail-closed NAT64 fragment-drop tally, batched like the sibling
-        // nat64 drop counters above.
-        if self.nat64_frag_assoc_evicted != 0 {
-            live.nat64_frag_assoc_evicted
-                .fetch_add(self.nat64_frag_assoc_evicted, Ordering::Relaxed);
-            self.nat64_frag_assoc_evicted = 0;
-        }
-        if self.nat64_frag_dropped != 0 {
-            live.nat64_frag_dropped
-                .fetch_add(self.nat64_frag_dropped, Ordering::Relaxed);
-            self.nat64_frag_dropped = 0;
-        }
-        // #5623: fail-closed NAT64 source-ineligibility tally, batched like the
-        // sibling nat64 drop counters above.
-        if self.nat64_ineligible_source != 0 {
-            live.nat64_ineligible_source
-                .fetch_add(self.nat64_ineligible_source, Ordering::Relaxed);
-            self.nat64_ineligible_source = 0;
-        }
-        // #6475: fail-closed NAT64 destination-ineligibility tally, batched
-        // like the sibling nat64 drop counters above.
-        if self.nat64_ineligible_dest != 0 {
-            live.nat64_ineligible_dest
-                .fetch_add(self.nat64_ineligible_dest, Ordering::Relaxed);
-            self.nat64_ineligible_dest = 0;
-        }
-        // #5625: fail-closed NAT64 ext-header-ineligibility tally, batched like
-        // the sibling nat64 drop counters above.
-        if self.nat64_exthdr_ineligible != 0 {
-            live.nat64_exthdr_ineligible
-                .fetch_add(self.nat64_exthdr_ineligible, Ordering::Relaxed);
-            self.nat64_exthdr_ineligible = 0;
-        }
-        // #8890: fail-closed NAT64 tunnel-encap tally, batched like the
-        // sibling nat64 drop counters above.
-        if self.nat64_tunnel_encap_unsupported != 0 {
-            live.nat64_tunnel_encap_unsupported
-                .fetch_add(self.nat64_tunnel_encap_unsupported, Ordering::Relaxed);
-            self.nat64_tunnel_encap_unsupported = 0;
-        }
-        // #8670: fail-closed NAT64 protocol-ineligibility tally, batched like
-        // the sibling nat64 drop counters above.
-        if self.nat64_ineligible_protocol != 0 {
-            live.nat64_ineligible_protocol
-                .fetch_add(self.nat64_ineligible_protocol, Ordering::Relaxed);
-            self.nat64_ineligible_protocol = 0;
-        }
-        if self.frag_overlap_dropped != 0 {
-            live.frag_overlap_dropped
-                .fetch_add(self.frag_overlap_dropped, Ordering::Relaxed);
-            self.frag_overlap_dropped = 0;
-        }
-        if self.frag_overlap_overflow_dropped != 0 {
-            live.frag_overlap_overflow_dropped
-                .fetch_add(self.frag_overlap_overflow_dropped, Ordering::Relaxed);
-            self.frag_overlap_overflow_dropped = 0;
-        }
-        if self.frag_overlap_shard_full_dropped != 0 {
-            live.frag_overlap_shard_full_dropped
-                .fetch_add(self.frag_overlap_shard_full_dropped, Ordering::Relaxed);
-            self.frag_overlap_shard_full_dropped = 0;
-        }
-        if self.frag_overlap_post_nat_dropped != 0 {
-            live.frag_overlap_post_nat_dropped
-                .fetch_add(self.frag_overlap_post_nat_dropped, Ordering::Relaxed);
-            self.frag_overlap_post_nat_dropped = 0;
-        }
-        if self.frag_overlap_max_lifetime_evictions != 0 {
-            live.frag_overlap_max_lifetime_evictions
-                .fetch_add(self.frag_overlap_max_lifetime_evictions, Ordering::Relaxed);
-            self.frag_overlap_max_lifetime_evictions = 0;
-        }
-        // #4477: source-NAT allocation-failure tally.
-        if self.nat_alloc_fail != 0 {
-            live.nat_alloc_fail
-                .fetch_add(self.nat_alloc_fail, Ordering::Relaxed);
-            self.nat_alloc_fail = 0;
-        }
-        // #6122: fail-closed NAT'd non-first-fragment miss-drop tally, batched
-        // like the sibling NAT drop counters above.
-        if self.nat_frag_untranslated_dropped != 0 {
-            live.nat_frag_untranslated_dropped
-                .fetch_add(self.nat_frag_untranslated_dropped, Ordering::Relaxed);
-            self.nat_frag_untranslated_dropped = 0;
-        }
-        // #10679: fail-closed unfragmented-flowless NAT-fence tally, batched
-        // like the sibling NAT drop counters above.
-        if self.nat_flowless_untranslated_dropped != 0 {
-            live.nat_flowless_untranslated_dropped
-                .fetch_add(self.nat_flowless_untranslated_dropped, Ordering::Relaxed);
-            self.nat_flowless_untranslated_dropped = 0;
-        }
-        // #11066: flow-backed NoRoute NAT-fence drops are distinct from
-        // flowless/fragment populations and are attributed per binding.
-        if self.nat_flowbacked_no_route_untranslated_dropped != 0 {
-            live.nat_flowbacked_no_route_untranslated_dropped.fetch_add(
-                self.nat_flowbacked_no_route_untranslated_dropped,
-                Ordering::Relaxed,
-            );
-            self.nat_flowbacked_no_route_untranslated_dropped = 0;
-        }
-        // #1187 disposition-path counters
-        if self.screen_drops != 0 {
-            live.screen_drops
-                .fetch_add(self.screen_drops, Ordering::Relaxed);
-            self.screen_drops = 0;
-        }
-        // #3343: flush each non-zero per-reason screen-drop slot.
-        for i in 0..crate::screen::SCREEN_REASON_DROP_COUNT {
-            if self.screen_reason_drops[i] != 0 {
-                live.screen_reason_drops[i]
-                    .fetch_add(self.screen_reason_drops[i], Ordering::Relaxed);
-                self.screen_reason_drops[i] = 0;
-            }
-        }
-        if self.syn_cookie_challenges != 0 {
-            live.syn_cookie_challenges
-                .fetch_add(self.syn_cookie_challenges, Ordering::Relaxed);
-            self.syn_cookie_challenges = 0;
-        }
-        if self.syn_cookie_secret_unavailable != 0 {
-            live.syn_cookie_secret_unavailable
-                .fetch_add(self.syn_cookie_secret_unavailable, Ordering::Relaxed);
-            self.syn_cookie_secret_unavailable = 0;
-        }
-        if self.syn_cookie_syn_ack_sent != 0 {
-            live.syn_cookie_syn_ack_sent
-                .fetch_add(self.syn_cookie_syn_ack_sent, Ordering::Relaxed);
-            self.syn_cookie_syn_ack_sent = 0;
-        }
-        if self.syn_cookie_ack_rst_sent != 0 {
-            live.syn_cookie_ack_rst_sent
-                .fetch_add(self.syn_cookie_ack_rst_sent, Ordering::Relaxed);
-            self.syn_cookie_ack_rst_sent = 0;
-        }
-        if self.syn_cookie_reply_budget_drops != 0 {
-            live.syn_cookie_reply_budget_drops
-                .fetch_add(self.syn_cookie_reply_budget_drops, Ordering::Relaxed);
-            self.syn_cookie_reply_budget_drops = 0;
-        }
-        if self.syn_cookie_ack_valid != 0 {
-            live.syn_cookie_ack_valid
-                .fetch_add(self.syn_cookie_ack_valid, Ordering::Relaxed);
-            self.syn_cookie_ack_valid = 0;
-        }
-        if self.syn_cookie_ack_invalid != 0 {
-            live.syn_cookie_ack_invalid
-                .fetch_add(self.syn_cookie_ack_invalid, Ordering::Relaxed);
-            self.syn_cookie_ack_invalid = 0;
-        }
-        if self.syn_cookie_active_budget_drops != 0 {
-            live.syn_cookie_active_budget_drops
-                .fetch_add(self.syn_cookie_active_budget_drops, Ordering::Relaxed);
-            self.syn_cookie_active_budget_drops = 0;
-        }
-        if self.syn_cookie_bypass != 0 {
-            live.syn_cookie_bypass
-                .fetch_add(self.syn_cookie_bypass, Ordering::Relaxed);
-            self.syn_cookie_bypass = 0;
-        }
-        if self.policy_reject_sent != 0 {
-            live.policy_reject_sent
-                .fetch_add(self.policy_reject_sent, Ordering::Relaxed);
-            self.policy_reject_sent = 0;
-        }
-        if self.filter_reject_sent != 0 {
-            live.filter_reject_sent
-                .fetch_add(self.filter_reject_sent, Ordering::Relaxed);
-            self.filter_reject_sent = 0;
-        }
-        if self.policy_reject_reply_budget_drops != 0 {
-            live.policy_reject_reply_budget_drops
-                .fetch_add(self.policy_reject_reply_budget_drops, Ordering::Relaxed);
-            self.policy_reject_reply_budget_drops = 0;
-        }
-        if self.filter_reject_reply_budget_drops != 0 {
-            live.filter_reject_reply_budget_drops
-                .fetch_add(self.filter_reject_reply_budget_drops, Ordering::Relaxed);
-            self.filter_reject_reply_budget_drops = 0;
-        }
-        if self.policy_reject_rate_limit_drops != 0 {
-            live.policy_reject_rate_limit_drops
-                .fetch_add(self.policy_reject_rate_limit_drops, Ordering::Relaxed);
-            self.policy_reject_rate_limit_drops = 0;
-        }
-        if self.filter_reject_rate_limit_drops != 0 {
-            live.filter_reject_rate_limit_drops
-                .fetch_add(self.filter_reject_rate_limit_drops, Ordering::Relaxed);
-            self.filter_reject_rate_limit_drops = 0;
-        }
-        if self.time_exceeded_output_filter_drops != 0 {
-            live.time_exceeded_output_filter_drops
-                .fetch_add(self.time_exceeded_output_filter_drops, Ordering::Relaxed);
-            self.time_exceeded_output_filter_drops = 0;
-        }
-        if self.policy_reject_output_filter_drops != 0 {
-            live.policy_reject_output_filter_drops
-                .fetch_add(self.policy_reject_output_filter_drops, Ordering::Relaxed);
-            self.policy_reject_output_filter_drops = 0;
-        }
-        if self.filter_reject_output_filter_drops != 0 {
-            live.filter_reject_output_filter_drops
-                .fetch_add(self.filter_reject_output_filter_drops, Ordering::Relaxed);
-            self.filter_reject_output_filter_drops = 0;
-        }
-        if self.syn_cookie_output_filter_drops != 0 {
-            live.syn_cookie_output_filter_drops
-                .fetch_add(self.syn_cookie_output_filter_drops, Ordering::Relaxed);
-            self.syn_cookie_output_filter_drops = 0;
-        }
-        if self.ptb_output_filter_drops != 0 {
-            live.ptb_output_filter_drops
-                .fetch_add(self.ptb_output_filter_drops, Ordering::Relaxed);
-            self.ptb_output_filter_drops = 0;
-        }
-        if self.generated_reply_classify_parse_errors != 0 {
-            live.generated_reply_classify_parse_errors.fetch_add(
-                self.generated_reply_classify_parse_errors,
-                Ordering::Relaxed,
-            );
-            self.generated_reply_classify_parse_errors = 0;
-        }
-        if self.policy_denied_packets != 0 {
-            live.policy_denied_packets
-                .fetch_add(self.policy_denied_packets, Ordering::Relaxed);
-            self.policy_denied_packets = 0;
-        }
-        if self.host_inbound_denied_packets != 0 {
-            live.host_inbound_denied_packets
-                .fetch_add(self.host_inbound_denied_packets, Ordering::Relaxed);
-            self.host_inbound_denied_packets = 0;
-        }
-        if self.route_miss_packets != 0 {
-            live.route_miss_packets
-                .fetch_add(self.route_miss_packets, Ordering::Relaxed);
-            self.route_miss_packets = 0;
-        }
-        // #4743/#11413: aggregate martian-destination drops.
-        if self.martian_dropped != 0 {
-            live.martian_dropped
-                .fetch_add(self.martian_dropped, Ordering::Relaxed);
-            self.martian_dropped = 0;
-        }
-        // #14668: Junos-default illegal DNS-reply drops.
-        if self.dns_illegal_reply_dropped != 0 {
-            live.dns_illegal_reply_dropped
-                .fetch_add(self.dns_illegal_reply_dropped, Ordering::Relaxed);
-            self.dns_illegal_reply_dropped = 0;
-        }
-        // #4743: over-limit IPv6 ext-header fail-closed-drop tally.
-        if self.ipv6_ext_header_dropped != 0 {
-            live.ipv6_ext_header_dropped
-                .fetch_add(self.ipv6_ext_header_dropped, Ordering::Relaxed);
-            self.ipv6_ext_header_dropped = 0;
-        }
-        if self.v4_mapped_ipv6_dropped != 0 {
-            live.v4_mapped_ipv6_dropped
-                .fetch_add(self.v4_mapped_ipv6_dropped, Ordering::Relaxed);
-            self.v4_mapped_ipv6_dropped = 0;
-        }
-        if self.umem_slice_dropped != 0 {
-            live.umem_slice_dropped
-                .fetch_add(self.umem_slice_dropped, Ordering::Relaxed);
-            self.umem_slice_dropped = 0;
-        }
-        if self.unknown_vlan_dropped != 0 {
-            live.unknown_vlan_dropped
-                .fetch_add(self.unknown_vlan_dropped, Ordering::Relaxed);
-            self.unknown_vlan_dropped = 0;
-        }
-        if self.dst_mac_dropped != 0 {
-            live.dst_mac_dropped
-                .fetch_add(self.dst_mac_dropped, Ordering::Relaxed);
-            self.dst_mac_dropped = 0;
-        }
-        if self.pmech_decap_hold_refused != 0 {
-            live.pmech_decap_hold_refused
-                .fetch_add(self.pmech_decap_hold_refused, Ordering::Relaxed);
-            self.pmech_decap_hold_refused = 0;
-        }
-        if self.transit_output_filter_drops != 0 {
-            live.transit_output_filter_drops
-                .fetch_add(self.transit_output_filter_drops, Ordering::Relaxed);
-            self.transit_output_filter_drops = 0;
-        }
-        if self.transit_source_martian_drops != 0 {
-            live.transit_source_martian_drops
-                .fetch_add(self.transit_source_martian_drops, Ordering::Relaxed);
-            self.transit_source_martian_drops = 0;
-        }
-        if self.transit_ipsec_fence_drops != 0 {
-            live.transit_ipsec_fence_drops
-                .fetch_add(self.transit_ipsec_fence_drops, Ordering::Relaxed);
-            self.transit_ipsec_fence_drops = 0;
-        }
-        if self.transit_l2_group_drops != 0 {
-            live.transit_l2_group_drops
-                .fetch_add(self.transit_l2_group_drops, Ordering::Relaxed);
-            self.transit_l2_group_drops = 0;
-        }
-        if self.forward_build_failures != 0 {
-            live.forward_build_failures
-                .fetch_add(self.forward_build_failures, Ordering::Relaxed);
-            self.forward_build_failures = 0;
-        }
-        if self.no_egress_binding_drops != 0 {
-            live.no_egress_binding_drops
-                .fetch_add(self.no_egress_binding_drops, Ordering::Relaxed);
-            self.no_egress_binding_drops = 0;
-        }
-        if self.neighbor_miss_packets != 0 {
-            live.neighbor_miss_packets
-                .fetch_add(self.neighbor_miss_packets, Ordering::Relaxed);
-            self.neighbor_miss_packets = 0;
-        }
-        if self.discard_route_packets != 0 {
-            live.discard_route_packets
-                .fetch_add(self.discard_route_packets, Ordering::Relaxed);
-            self.discard_route_packets = 0;
-        }
-        if self.next_table_packets != 0 {
-            live.next_table_packets
-                .fetch_add(self.next_table_packets, Ordering::Relaxed);
-            self.next_table_packets = 0;
-        }
-        if self.table_unavailable_packets != 0 {
-            live.table_unavailable_packets
-                .fetch_add(self.table_unavailable_packets, Ordering::Relaxed);
-            self.table_unavailable_packets = 0;
-        }
-        if self.invalid_fabric_stamp_drops != 0 {
-            live.invalid_fabric_stamp_drops
-                .fetch_add(self.invalid_fabric_stamp_drops, Ordering::Relaxed);
-            self.invalid_fabric_stamp_drops = 0;
-        }
-        if self.unstamped_fabric_ingress_drops != 0 {
-            live.unstamped_fabric_ingress_drops
-                .fetch_add(self.unstamped_fabric_ingress_drops, Ordering::Relaxed);
-            self.unstamped_fabric_ingress_drops = 0;
-        }
-        if self.ambiguous_fabric_zone_drops != 0 {
-            live.ambiguous_fabric_zone_drops
-                .fetch_add(self.ambiguous_fabric_zone_drops, Ordering::Relaxed);
-            self.ambiguous_fabric_zone_drops = 0;
-        }
-        if self.local_delivery_packets != 0 {
-            live.local_delivery_packets
-                .fetch_add(self.local_delivery_packets, Ordering::Relaxed);
-            self.local_delivery_packets = 0;
-        }
-        if self.exception_packets != 0 {
-            live.exception_packets
-                .fetch_add(self.exception_packets, Ordering::Relaxed);
-            self.exception_packets = 0;
+        if self.cold_touched {
+            self.flush_cold(live);
         }
         self.touched = false;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_cold(&mut self, live: &BindingLiveState) {
+        let cold = &mut self.cold;
+        if cold.nat64_translations != 0 {
+            live.nat64_translations
+                .fetch_add(cold.nat64_translations, Ordering::Relaxed);
+            cold.nat64_translations = 0;
+        }
+        if cold.nat64_no_source_pool != 0 {
+            live.nat64_no_source_pool
+                .fetch_add(cold.nat64_no_source_pool, Ordering::Relaxed);
+            cold.nat64_no_source_pool = 0;
+        }
+        if cold.nat64_pool_exhausted != 0 {
+            live.nat64_pool_exhausted
+                .fetch_add(cold.nat64_pool_exhausted, Ordering::Relaxed);
+            cold.nat64_pool_exhausted = 0;
+        }
+        if cold.nat64_frag_assoc_evicted != 0 {
+            live.nat64_frag_assoc_evicted
+                .fetch_add(cold.nat64_frag_assoc_evicted, Ordering::Relaxed);
+            cold.nat64_frag_assoc_evicted = 0;
+        }
+        if cold.nat64_frag_dropped != 0 {
+            live.nat64_frag_dropped
+                .fetch_add(cold.nat64_frag_dropped, Ordering::Relaxed);
+            cold.nat64_frag_dropped = 0;
+        }
+        if cold.nat64_ineligible_source != 0 {
+            live.nat64_ineligible_source
+                .fetch_add(cold.nat64_ineligible_source, Ordering::Relaxed);
+            cold.nat64_ineligible_source = 0;
+        }
+        if cold.nat64_ineligible_dest != 0 {
+            live.nat64_ineligible_dest
+                .fetch_add(cold.nat64_ineligible_dest, Ordering::Relaxed);
+            cold.nat64_ineligible_dest = 0;
+        }
+        if cold.nat64_exthdr_ineligible != 0 {
+            live.nat64_exthdr_ineligible
+                .fetch_add(cold.nat64_exthdr_ineligible, Ordering::Relaxed);
+            cold.nat64_exthdr_ineligible = 0;
+        }
+        if cold.nat64_tunnel_encap_unsupported != 0 {
+            live.nat64_tunnel_encap_unsupported
+                .fetch_add(cold.nat64_tunnel_encap_unsupported, Ordering::Relaxed);
+            cold.nat64_tunnel_encap_unsupported = 0;
+        }
+        if cold.nat64_ineligible_protocol != 0 {
+            live.nat64_ineligible_protocol
+                .fetch_add(cold.nat64_ineligible_protocol, Ordering::Relaxed);
+            cold.nat64_ineligible_protocol = 0;
+        }
+        if cold.frag_overlap_dropped != 0 {
+            live.frag_overlap_dropped
+                .fetch_add(cold.frag_overlap_dropped, Ordering::Relaxed);
+            cold.frag_overlap_dropped = 0;
+        }
+        if cold.frag_overlap_overflow_dropped != 0 {
+            live.frag_overlap_overflow_dropped
+                .fetch_add(cold.frag_overlap_overflow_dropped, Ordering::Relaxed);
+            cold.frag_overlap_overflow_dropped = 0;
+        }
+        if cold.frag_overlap_shard_full_dropped != 0 {
+            live.frag_overlap_shard_full_dropped
+                .fetch_add(cold.frag_overlap_shard_full_dropped, Ordering::Relaxed);
+            cold.frag_overlap_shard_full_dropped = 0;
+        }
+        if cold.frag_overlap_post_nat_dropped != 0 {
+            live.frag_overlap_post_nat_dropped
+                .fetch_add(cold.frag_overlap_post_nat_dropped, Ordering::Relaxed);
+            cold.frag_overlap_post_nat_dropped = 0;
+        }
+        if cold.frag_overlap_max_lifetime_evictions != 0 {
+            live.frag_overlap_max_lifetime_evictions
+                .fetch_add(cold.frag_overlap_max_lifetime_evictions, Ordering::Relaxed);
+            cold.frag_overlap_max_lifetime_evictions = 0;
+        }
+        if cold.nat_alloc_fail != 0 {
+            live.nat_alloc_fail
+                .fetch_add(cold.nat_alloc_fail, Ordering::Relaxed);
+            cold.nat_alloc_fail = 0;
+        }
+        if cold.nat_frag_untranslated_dropped != 0 {
+            live.nat_frag_untranslated_dropped
+                .fetch_add(cold.nat_frag_untranslated_dropped, Ordering::Relaxed);
+            cold.nat_frag_untranslated_dropped = 0;
+        }
+        if cold.nat_flowless_untranslated_dropped != 0 {
+            live.nat_flowless_untranslated_dropped
+                .fetch_add(cold.nat_flowless_untranslated_dropped, Ordering::Relaxed);
+            cold.nat_flowless_untranslated_dropped = 0;
+        }
+        if cold.nat_flowbacked_no_route_untranslated_dropped != 0 {
+            live.nat_flowbacked_no_route_untranslated_dropped.fetch_add(
+                cold.nat_flowbacked_no_route_untranslated_dropped,
+                Ordering::Relaxed,
+            );
+            cold.nat_flowbacked_no_route_untranslated_dropped = 0;
+        }
+        if cold.screen_drops != 0 {
+            live.screen_drops
+                .fetch_add(cold.screen_drops, Ordering::Relaxed);
+            cold.screen_drops = 0;
+        }
+        for i in 0..crate::screen::SCREEN_REASON_DROP_COUNT {
+            if cold.screen_reason_drops[i] != 0 {
+                live.screen_reason_drops[i]
+                    .fetch_add(cold.screen_reason_drops[i], Ordering::Relaxed);
+                cold.screen_reason_drops[i] = 0;
+            }
+        }
+        if cold.syn_cookie_challenges != 0 {
+            live.syn_cookie_challenges
+                .fetch_add(cold.syn_cookie_challenges, Ordering::Relaxed);
+            cold.syn_cookie_challenges = 0;
+        }
+        if cold.syn_cookie_secret_unavailable != 0 {
+            live.syn_cookie_secret_unavailable
+                .fetch_add(cold.syn_cookie_secret_unavailable, Ordering::Relaxed);
+            cold.syn_cookie_secret_unavailable = 0;
+        }
+        if cold.syn_cookie_syn_ack_sent != 0 {
+            live.syn_cookie_syn_ack_sent
+                .fetch_add(cold.syn_cookie_syn_ack_sent, Ordering::Relaxed);
+            cold.syn_cookie_syn_ack_sent = 0;
+        }
+        if cold.syn_cookie_ack_rst_sent != 0 {
+            live.syn_cookie_ack_rst_sent
+                .fetch_add(cold.syn_cookie_ack_rst_sent, Ordering::Relaxed);
+            cold.syn_cookie_ack_rst_sent = 0;
+        }
+        if cold.syn_cookie_reply_budget_drops != 0 {
+            live.syn_cookie_reply_budget_drops
+                .fetch_add(cold.syn_cookie_reply_budget_drops, Ordering::Relaxed);
+            cold.syn_cookie_reply_budget_drops = 0;
+        }
+        if cold.syn_cookie_ack_valid != 0 {
+            live.syn_cookie_ack_valid
+                .fetch_add(cold.syn_cookie_ack_valid, Ordering::Relaxed);
+            cold.syn_cookie_ack_valid = 0;
+        }
+        if cold.syn_cookie_ack_invalid != 0 {
+            live.syn_cookie_ack_invalid
+                .fetch_add(cold.syn_cookie_ack_invalid, Ordering::Relaxed);
+            cold.syn_cookie_ack_invalid = 0;
+        }
+        if cold.syn_cookie_active_budget_drops != 0 {
+            live.syn_cookie_active_budget_drops
+                .fetch_add(cold.syn_cookie_active_budget_drops, Ordering::Relaxed);
+            cold.syn_cookie_active_budget_drops = 0;
+        }
+        if cold.syn_cookie_bypass != 0 {
+            live.syn_cookie_bypass
+                .fetch_add(cold.syn_cookie_bypass, Ordering::Relaxed);
+            cold.syn_cookie_bypass = 0;
+        }
+        if cold.policy_reject_sent != 0 {
+            live.policy_reject_sent
+                .fetch_add(cold.policy_reject_sent, Ordering::Relaxed);
+            cold.policy_reject_sent = 0;
+        }
+        if cold.filter_reject_sent != 0 {
+            live.filter_reject_sent
+                .fetch_add(cold.filter_reject_sent, Ordering::Relaxed);
+            cold.filter_reject_sent = 0;
+        }
+        if cold.policy_reject_reply_budget_drops != 0 {
+            live.policy_reject_reply_budget_drops
+                .fetch_add(cold.policy_reject_reply_budget_drops, Ordering::Relaxed);
+            cold.policy_reject_reply_budget_drops = 0;
+        }
+        if cold.filter_reject_reply_budget_drops != 0 {
+            live.filter_reject_reply_budget_drops
+                .fetch_add(cold.filter_reject_reply_budget_drops, Ordering::Relaxed);
+            cold.filter_reject_reply_budget_drops = 0;
+        }
+        if cold.policy_reject_rate_limit_drops != 0 {
+            live.policy_reject_rate_limit_drops
+                .fetch_add(cold.policy_reject_rate_limit_drops, Ordering::Relaxed);
+            cold.policy_reject_rate_limit_drops = 0;
+        }
+        if cold.filter_reject_rate_limit_drops != 0 {
+            live.filter_reject_rate_limit_drops
+                .fetch_add(cold.filter_reject_rate_limit_drops, Ordering::Relaxed);
+            cold.filter_reject_rate_limit_drops = 0;
+        }
+        if cold.time_exceeded_output_filter_drops != 0 {
+            live.time_exceeded_output_filter_drops
+                .fetch_add(cold.time_exceeded_output_filter_drops, Ordering::Relaxed);
+            cold.time_exceeded_output_filter_drops = 0;
+        }
+        if cold.policy_reject_output_filter_drops != 0 {
+            live.policy_reject_output_filter_drops
+                .fetch_add(cold.policy_reject_output_filter_drops, Ordering::Relaxed);
+            cold.policy_reject_output_filter_drops = 0;
+        }
+        if cold.filter_reject_output_filter_drops != 0 {
+            live.filter_reject_output_filter_drops
+                .fetch_add(cold.filter_reject_output_filter_drops, Ordering::Relaxed);
+            cold.filter_reject_output_filter_drops = 0;
+        }
+        if cold.syn_cookie_output_filter_drops != 0 {
+            live.syn_cookie_output_filter_drops
+                .fetch_add(cold.syn_cookie_output_filter_drops, Ordering::Relaxed);
+            cold.syn_cookie_output_filter_drops = 0;
+        }
+        if cold.ptb_output_filter_drops != 0 {
+            live.ptb_output_filter_drops
+                .fetch_add(cold.ptb_output_filter_drops, Ordering::Relaxed);
+            cold.ptb_output_filter_drops = 0;
+        }
+        if cold.generated_reply_classify_parse_errors != 0 {
+            live.generated_reply_classify_parse_errors.fetch_add(
+                cold.generated_reply_classify_parse_errors,
+                Ordering::Relaxed,
+            );
+            cold.generated_reply_classify_parse_errors = 0;
+        }
+        if cold.policy_denied_packets != 0 {
+            live.policy_denied_packets
+                .fetch_add(cold.policy_denied_packets, Ordering::Relaxed);
+            cold.policy_denied_packets = 0;
+        }
+        if cold.host_inbound_denied_packets != 0 {
+            live.host_inbound_denied_packets
+                .fetch_add(cold.host_inbound_denied_packets, Ordering::Relaxed);
+            cold.host_inbound_denied_packets = 0;
+        }
+        if cold.route_miss_packets != 0 {
+            live.route_miss_packets
+                .fetch_add(cold.route_miss_packets, Ordering::Relaxed);
+            cold.route_miss_packets = 0;
+        }
+        if cold.martian_dropped != 0 {
+            live.martian_dropped
+                .fetch_add(cold.martian_dropped, Ordering::Relaxed);
+            cold.martian_dropped = 0;
+        }
+        if cold.dns_illegal_reply_dropped != 0 {
+            live.dns_illegal_reply_dropped
+                .fetch_add(cold.dns_illegal_reply_dropped, Ordering::Relaxed);
+            cold.dns_illegal_reply_dropped = 0;
+        }
+        if cold.ipv6_ext_header_dropped != 0 {
+            live.ipv6_ext_header_dropped
+                .fetch_add(cold.ipv6_ext_header_dropped, Ordering::Relaxed);
+            cold.ipv6_ext_header_dropped = 0;
+        }
+        if cold.v4_mapped_ipv6_dropped != 0 {
+            live.v4_mapped_ipv6_dropped
+                .fetch_add(cold.v4_mapped_ipv6_dropped, Ordering::Relaxed);
+            cold.v4_mapped_ipv6_dropped = 0;
+        }
+        if cold.umem_slice_dropped != 0 {
+            live.umem_slice_dropped
+                .fetch_add(cold.umem_slice_dropped, Ordering::Relaxed);
+            cold.umem_slice_dropped = 0;
+        }
+        if cold.unknown_vlan_dropped != 0 {
+            live.unknown_vlan_dropped
+                .fetch_add(cold.unknown_vlan_dropped, Ordering::Relaxed);
+            cold.unknown_vlan_dropped = 0;
+        }
+        if cold.dst_mac_dropped != 0 {
+            live.dst_mac_dropped
+                .fetch_add(cold.dst_mac_dropped, Ordering::Relaxed);
+            cold.dst_mac_dropped = 0;
+        }
+        if cold.pmech_decap_hold_refused != 0 {
+            live.pmech_decap_hold_refused
+                .fetch_add(cold.pmech_decap_hold_refused, Ordering::Relaxed);
+            cold.pmech_decap_hold_refused = 0;
+        }
+        if cold.transit_output_filter_drops != 0 {
+            live.transit_output_filter_drops
+                .fetch_add(cold.transit_output_filter_drops, Ordering::Relaxed);
+            cold.transit_output_filter_drops = 0;
+        }
+        if cold.transit_source_martian_drops != 0 {
+            live.transit_source_martian_drops
+                .fetch_add(cold.transit_source_martian_drops, Ordering::Relaxed);
+            cold.transit_source_martian_drops = 0;
+        }
+        if cold.transit_ipsec_fence_drops != 0 {
+            live.transit_ipsec_fence_drops
+                .fetch_add(cold.transit_ipsec_fence_drops, Ordering::Relaxed);
+            cold.transit_ipsec_fence_drops = 0;
+        }
+        if cold.transit_l2_group_drops != 0 {
+            live.transit_l2_group_drops
+                .fetch_add(cold.transit_l2_group_drops, Ordering::Relaxed);
+            cold.transit_l2_group_drops = 0;
+        }
+        if cold.forward_build_failures != 0 {
+            live.forward_build_failures
+                .fetch_add(cold.forward_build_failures, Ordering::Relaxed);
+            cold.forward_build_failures = 0;
+        }
+        if cold.no_egress_binding_drops != 0 {
+            live.no_egress_binding_drops
+                .fetch_add(cold.no_egress_binding_drops, Ordering::Relaxed);
+            cold.no_egress_binding_drops = 0;
+        }
+        if cold.neighbor_miss_packets != 0 {
+            live.neighbor_miss_packets
+                .fetch_add(cold.neighbor_miss_packets, Ordering::Relaxed);
+            cold.neighbor_miss_packets = 0;
+        }
+        if cold.discard_route_packets != 0 {
+            live.discard_route_packets
+                .fetch_add(cold.discard_route_packets, Ordering::Relaxed);
+            cold.discard_route_packets = 0;
+        }
+        if cold.next_table_packets != 0 {
+            live.next_table_packets
+                .fetch_add(cold.next_table_packets, Ordering::Relaxed);
+            cold.next_table_packets = 0;
+        }
+        if cold.table_unavailable_packets != 0 {
+            live.table_unavailable_packets
+                .fetch_add(cold.table_unavailable_packets, Ordering::Relaxed);
+            cold.table_unavailable_packets = 0;
+        }
+        if cold.invalid_fabric_stamp_drops != 0 {
+            live.invalid_fabric_stamp_drops
+                .fetch_add(cold.invalid_fabric_stamp_drops, Ordering::Relaxed);
+            cold.invalid_fabric_stamp_drops = 0;
+        }
+        if cold.unstamped_fabric_ingress_drops != 0 {
+            live.unstamped_fabric_ingress_drops
+                .fetch_add(cold.unstamped_fabric_ingress_drops, Ordering::Relaxed);
+            cold.unstamped_fabric_ingress_drops = 0;
+        }
+        if cold.ambiguous_fabric_zone_drops != 0 {
+            live.ambiguous_fabric_zone_drops
+                .fetch_add(cold.ambiguous_fabric_zone_drops, Ordering::Relaxed);
+            cold.ambiguous_fabric_zone_drops = 0;
+        }
+        if cold.local_delivery_packets != 0 {
+            live.local_delivery_packets
+                .fetch_add(cold.local_delivery_packets, Ordering::Relaxed);
+            cold.local_delivery_packets = 0;
+        }
+        if cold.exception_packets != 0 {
+            live.exception_packets
+                .fetch_add(cold.exception_packets, Ordering::Relaxed);
+            cold.exception_packets = 0;
+        }
+        self.cold_touched = false;
     }
 }
 

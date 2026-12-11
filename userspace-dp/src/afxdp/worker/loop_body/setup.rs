@@ -22,11 +22,28 @@ use super::*;
 
 use crate::afxdp::worker_runtime::current_tid;
 
+/// Epoch trackers for every `EpochArcSwap` / `RuntimeViewReader` polled in
+/// `worker_loop`, initialized alongside the initial snapshot loads in setup.
+pub(super) struct WorkerSharedEpochs {
+    pub(super) runtime_view: u64,
+    pub(super) cos_owner_worker: u64,
+    pub(super) cos_owner_live: u64,
+    pub(super) cos_root_leases: u64,
+    pub(super) cos_exact_backlogs: u64,
+    pub(super) cos_queue_leases: u64,
+    pub(super) cos_queue_vtime_floors: u64,
+    pub(super) mirror_targets: u64,
+    pub(super) fabrics: u64,
+    pub(super) wg_uncovered: u64,
+    pub(super) ipsec_queues: u64,
+}
+
 /// Initial mutable state for the worker loop, produced once by
 /// [`worker_loop_setup`]. Field order mirrors construction order in
 /// the original inline setup block.
 pub(super) struct WorkerLoopSetup {
     pub(super) ha_startup_grace_until_secs: u64,
+    pub(super) epochs: WorkerSharedEpochs,
     pub(super) validation: ValidationState,
     pub(super) forwarding: Arc<ForwardingState>,
     pub(super) cos_owner_worker_by_queue: Arc<BTreeMap<(i32, u8), u32>>,
@@ -71,13 +88,13 @@ pub(super) fn worker_loop_setup(
     node_id: u8,
     binding_plans: Vec<BindingPlan>,
     shared_runtime: &RuntimeViewReader,
-    shared_cos_owner_worker_by_queue: &ArcSwap<BTreeMap<(i32, u8), u32>>,
-    shared_cos_owner_live_by_queue: &ArcSwap<BTreeMap<(i32, u8), Arc<BindingLiveState>>>,
-    shared_cos_root_leases: &ArcSwap<BTreeMap<i32, Arc<SharedCoSRootLease>>>,
-    shared_cos_exact_backlogs: &ArcSwap<BTreeMap<i32, Arc<SharedCoSExactBacklog>>>,
-    shared_cos_queue_leases: &ArcSwap<BTreeMap<(i32, u8), Arc<SharedCoSQueueLease>>>,
-    shared_cos_queue_vtime_floors: &ArcSwap<BTreeMap<(i32, u8), Arc<SharedCoSQueueVtimeFloor>>>,
-    shared_mirror_targets: &ArcSwap<MirrorTargetMap>,
+    shared_cos_owner_worker_by_queue: &EpochArcSwap<BTreeMap<(i32, u8), u32>>,
+    shared_cos_owner_live_by_queue: &EpochArcSwap<BTreeMap<(i32, u8), Arc<BindingLiveState>>>,
+    shared_cos_root_leases: &EpochArcSwap<BTreeMap<i32, Arc<SharedCoSRootLease>>>,
+    shared_cos_exact_backlogs: &EpochArcSwap<BTreeMap<i32, Arc<SharedCoSExactBacklog>>>,
+    shared_cos_queue_leases: &EpochArcSwap<BTreeMap<(i32, u8), Arc<SharedCoSQueueLease>>>,
+    shared_cos_queue_vtime_floors: &EpochArcSwap<BTreeMap<(i32, u8), Arc<SharedCoSQueueVtimeFloor>>>,
+    shared_mirror_targets: &EpochArcSwap<MirrorTargetMap>,
     poll_mode: crate::PollMode,
     cos_status: &WorkerCoSStatusSlot,
     runtime_atomics: &crate::afxdp::worker_runtime::WorkerRuntimeAtomics,
@@ -134,17 +151,22 @@ pub(super) fn worker_loop_setup(
     // brand-new worker with a torn pair — in either orientation — before it
     // has processed a single packet. The CoS `load_full`s below still follow
     // this load per #5166.
-    let (validation, forwarding) = {
+    let (runtime_view_epoch, validation, forwarding) = {
+        let epoch = shared_runtime.epoch();
         let view = shared_runtime.load();
-        (view.validation(), view.forwarding().clone())
+        (epoch, view.validation(), view.forwarding().clone())
     };
-    let cos_owner_worker_by_queue = shared_cos_owner_worker_by_queue.load_full();
-    let cos_owner_live_by_queue = shared_cos_owner_live_by_queue.load_full();
-    let cos_shared_root_leases = shared_cos_root_leases.load_full();
-    let cos_shared_exact_backlogs = shared_cos_exact_backlogs.load_full();
-    let cos_shared_queue_leases = shared_cos_queue_leases.load_full();
-    let cos_shared_queue_vtime_floors = shared_cos_queue_vtime_floors.load_full();
-    let mirror_targets = shared_mirror_targets.load_full();
+    let (cos_owner_worker_by_queue, cos_owner_worker_epoch) =
+        shared_cos_owner_worker_by_queue.load_initial();
+    let (cos_owner_live_by_queue, cos_owner_live_epoch) =
+        shared_cos_owner_live_by_queue.load_initial();
+    let (cos_shared_root_leases, cos_root_leases_epoch) = shared_cos_root_leases.load_initial();
+    let (cos_shared_exact_backlogs, cos_exact_backlogs_epoch) =
+        shared_cos_exact_backlogs.load_initial();
+    let (cos_shared_queue_leases, cos_queue_leases_epoch) = shared_cos_queue_leases.load_initial();
+    let (cos_shared_queue_vtime_floors, cos_queue_vtime_floors_epoch) =
+        shared_cos_queue_vtime_floors.load_initial();
+    let (mirror_targets, mirror_targets_epoch) = shared_mirror_targets.load_initial();
     let mut sessions = SessionTable::new();
     // #4915 + #6311: namespace this worker's session ids so the STABLE session
     // id (`SessionEntry.session_id`, encoded on the RT_FLOW SESSION_CREATE/CLOSE
@@ -335,6 +357,19 @@ pub(super) fn worker_loop_setup(
     recovered_fallbacks.sort_by(|a, b| a.group.cmp(&b.group));
     WorkerLoopSetup {
         ha_startup_grace_until_secs,
+        epochs: WorkerSharedEpochs {
+            runtime_view: runtime_view_epoch,
+            cos_owner_worker: cos_owner_worker_epoch,
+            cos_owner_live: cos_owner_live_epoch,
+            cos_root_leases: cos_root_leases_epoch,
+            cos_exact_backlogs: cos_exact_backlogs_epoch,
+            cos_queue_leases: cos_queue_leases_epoch,
+            cos_queue_vtime_floors: cos_queue_vtime_floors_epoch,
+            mirror_targets: mirror_targets_epoch,
+            fabrics: 0,
+            wg_uncovered: 0,
+            ipsec_queues: 0,
+        },
         validation,
         forwarding,
         cos_owner_worker_by_queue,
@@ -478,13 +513,13 @@ mod worker_setup_harness {
             let runtime = RuntimeViewChannel::default();
             runtime.publish_for_test(ValidationState::default(), forwarding);
             let shared_runtime = runtime.reader();
-            let owner_worker_by_queue = ArcSwap::from_pointee(BTreeMap::new());
-            let owner_live_by_queue = ArcSwap::from_pointee(BTreeMap::new());
-            let root_leases = ArcSwap::from_pointee(BTreeMap::new());
-            let exact_backlogs = ArcSwap::from_pointee(BTreeMap::new());
-            let queue_leases = ArcSwap::from_pointee(BTreeMap::new());
-            let queue_vtime_floors = ArcSwap::from_pointee(BTreeMap::new());
-            let mirror_targets = ArcSwap::from_pointee(MirrorTargetMap::default());
+            let owner_worker_by_queue = EpochArcSwap::from_pointee(BTreeMap::new());
+            let owner_live_by_queue = EpochArcSwap::from_pointee(BTreeMap::new());
+            let root_leases = EpochArcSwap::from_pointee(BTreeMap::new());
+            let exact_backlogs = EpochArcSwap::from_pointee(BTreeMap::new());
+            let queue_leases = EpochArcSwap::from_pointee(BTreeMap::new());
+            let queue_vtime_floors = EpochArcSwap::from_pointee(BTreeMap::new());
+            let mirror_targets = EpochArcSwap::from_pointee(MirrorTargetMap::default());
             let cos_status = WorkerCoSStatusSlot::new();
             let runtime_atomics = crate::afxdp::worker_runtime::WorkerRuntimeAtomics::new();
             let cold_path_atomics = crate::afxdp::cold_path_hist::WorkerColdPathAtomics::new();

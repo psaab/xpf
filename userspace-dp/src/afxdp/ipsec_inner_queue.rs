@@ -1041,7 +1041,7 @@ impl IpsecInnerTombstones {
 /// closed; worker-ID reuse installs a fresh `Arc`).
 pub(crate) struct IpsecInnerWorkerTransport {
     pool: Arc<IpsecInnerSlabPool>,
-    queues: Arc<arc_swap::ArcSwap<BTreeMap<u32, Arc<IpsecInnerIngressQueue>>>>,
+    queues: Arc<crate::afxdp::EpochArcSwap<BTreeMap<u32, Arc<IpsecInnerIngressQueue>>>>,
     verdicts: Arc<IpsecInnerVerdictQueue>,
     /// Fallback verdicts retain E24 results when the primary bounded queue is
     /// contended/full. Capacity matches the slab cap, so an active descriptor
@@ -1096,7 +1096,7 @@ impl IpsecInnerWorkerTransport {
         authority.publish(live);
         Self {
             pool: Arc::new(IpsecInnerSlabPool::new()),
-            queues: Arc::new(arc_swap::ArcSwap::from_pointee(queues)),
+            queues: Arc::new(crate::afxdp::EpochArcSwap::from_pointee(queues)),
             verdicts: Arc::new(IpsecInnerVerdictQueue::new()),
             uncertain: Arc::new(arc_swap::ArcSwap::from_pointee(VecDeque::with_capacity(
                 IPSEC_INNER_SLAB_CAP,
@@ -1136,6 +1136,29 @@ impl IpsecInnerWorkerTransport {
     /// iteration takes zero shared locks.
     pub(crate) fn has_pending_work(&self, worker_id: u32) -> bool {
         self.worker_pending(worker_id).unwrap_or(0) != 0
+            || self.verdicts.has_pending()
+            || self.uncertain_count.load(Ordering::Acquire) != 0
+            || self.reaped_count.load(Ordering::Acquire) != 0
+    }
+
+    /// Epoch-gated hot-path check for the worker loop: caches this worker's
+    /// `Option<Arc<IpsecInnerIngressQueue>>` across ticks and reloads from
+    /// `self.queues` only when the publish epoch changes. Steady-state idle
+    /// cost is plain L1 atomic loads — zero `ArcSwap::load()`, zero
+    /// `BTreeMap::get()`, zero `Arc::clone()`.
+    #[inline]
+    pub(crate) fn has_pending_work_cached(
+        &self,
+        worker_id: u32,
+        cached_queue: &mut Option<Arc<IpsecInnerIngressQueue>>,
+        cached_epoch: &mut u64,
+    ) -> bool {
+        let cur_epoch = self.queues.epoch();
+        if cur_epoch != *cached_epoch {
+            *cached_epoch = cur_epoch;
+            *cached_queue = self.queues.load().get(&worker_id).cloned();
+        }
+        cached_queue.as_ref().is_some_and(|q| q.pending_len() != 0)
             || self.verdicts.has_pending()
             || self.uncertain_count.load(Ordering::Acquire) != 0
             || self.reaped_count.load(Ordering::Acquire) != 0

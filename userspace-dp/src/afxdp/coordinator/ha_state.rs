@@ -9,7 +9,7 @@ use super::*;
 /// further would create artificial cross-struct coupling on the
 /// reconcile call sites.
 pub(in crate::afxdp) struct HaState {
-    pub(in crate::afxdp) rg_runtime: Arc<ArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
+    pub(in crate::afxdp) rg_runtime: Arc<EpochArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
     /// #9629: leaf mutex serializing the HA load→diff→store section across
     /// the locked path (`Coordinator::update_ha_state`) and the session
     /// fast path (`SessionDomain::try_refresh_ha_leases`). Guards no data —
@@ -18,7 +18,7 @@ pub(in crate::afxdp) struct HaState {
     /// `ServerState → ha` (leaf, acyclic); hold is µs (no slow ops, no
     /// logging inside).
     pub(in crate::afxdp) ha_mutex: Arc<Mutex<()>>,
-    pub(in crate::afxdp) fabrics: Arc<ArcSwap<Vec<FabricLink>>>,
+    pub(in crate::afxdp) fabrics: Arc<EpochArcSwap<Vec<FabricLink>>>,
     /// #6592: the single worker-visible runtime gate — validation AND
     /// forwarding in ONE `Arc`, so a reader can never pair them across
     /// generations. Replaces the former `forwarding: Arc<ArcSwap<
@@ -44,9 +44,9 @@ pub(in crate::afxdp) struct HaState {
 impl HaState {
     pub(super) fn new() -> Self {
         Self {
-            rg_runtime: Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
+            rg_runtime: Arc::new(EpochArcSwap::from_pointee(BTreeMap::new())),
             ha_mutex: Arc::new(Mutex::new(())),
-            fabrics: Arc::new(ArcSwap::from_pointee(Vec::new())),
+            fabrics: Arc::new(EpochArcSwap::from_pointee(Vec::new())),
             runtime: RuntimeViewChannel::default(),
         }
     }

@@ -106,7 +106,7 @@ pub(super) fn dispatch_inbound(
     // this handle; an empty table selects the explicit G6a fallback.
     forward_queues: Option<
         &Arc<
-            ArcSwap<
+            EpochArcSwap<
                 BTreeMap<u32, Arc<crate::afxdp::wg_uncovered_forward::WgUncoveredIngressQueue>>,
             >,
         >,

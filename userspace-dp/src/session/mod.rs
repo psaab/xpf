@@ -9625,6 +9625,13 @@ impl SessionTable {
 
     /// #19026: cancellations `cancel_pending_close` could not apply to the
     /// ring (see there), taken by the worker's parked-Close retry.
+    /// #19026: true when any parked-close cancellation records await
+    /// consumption by housekeeping.
+    #[inline]
+    pub(crate) fn has_parked_close_cancellations(&self) -> bool {
+        !self.parked_close_cancellations.is_empty()
+    }
+
     pub(crate) fn take_parked_close_cancellations(&mut self) -> Vec<(SessionKey, u64)> {
         std::mem::take(&mut self.parked_close_cancellations)
     }
@@ -10171,8 +10178,8 @@ impl SessionTable {
         self.resync_export_refused
     }
 
-    /// #18780: peek the loss-of-sync latch without clearing it (tests).
-    #[cfg(test)]
+    /// #18780: peek the loss-of-sync latch without clearing it.
+    #[inline]
     pub fn delta_loss_pending(&self) -> bool {
         self.delta_loss_pending
     }

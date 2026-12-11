@@ -193,9 +193,9 @@ fn nat_fence_counters_round_trip_to_status_11066() {
 fn named_pre_l3_counters_round_trip_and_reset_10498() {
     let mut batch = crate::afxdp::BatchCounters::default();
     batch.touched = true;
-    batch.umem_slice_dropped = 7;
-    batch.unknown_vlan_dropped = 11;
-    batch.dst_mac_dropped = 13;
+    batch.cold().umem_slice_dropped = 7;
+    batch.cold().unknown_vlan_dropped = 11;
+    batch.cold().dst_mac_dropped = 13;
     let live = crate::afxdp::binding_state::BindingLiveState::new();
     batch.flush(&live);
     assert_eq!(

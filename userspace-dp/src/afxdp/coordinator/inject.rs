@@ -184,7 +184,7 @@ impl super::Coordinator {
                 fib_generation: req.fib_generation,
                 ..UserspaceDpMeta::default()
             };
-            live.metadata_packets.fetch_add(1, Ordering::Relaxed);
+            live.inject_metadata_packets.fetch_add(1, Ordering::Relaxed);
             let disposition = classify_metadata(meta, self.validation);
             record_disposition(
                 &ident,

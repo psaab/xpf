@@ -1726,7 +1726,7 @@ pub(super) fn neighbor_warmer_loop(
     last_probed: Arc<Mutex<FastMap<(i32, IpAddr), u64>>>,
     dynamic_neighbors: Arc<super::sharded_neighbor::ShardedNeighborMap>,
     warm_generation: Arc<AtomicU64>,
-    rg_runtime: Arc<ArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
+    rg_runtime: Arc<EpochArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
     stop: Arc<AtomicBool>,
 ) {
     let mut last_gc_ns = monotonic_nanos();
@@ -3776,9 +3776,9 @@ mod warmer_tests {
     use super::*;
     use std::time::Duration;
 
-    fn active_rg(rg_id: i32) -> Arc<ArcSwap<BTreeMap<i32, HAGroupRuntime>>> {
+    fn active_rg(rg_id: i32) -> Arc<EpochArcSwap<BTreeMap<i32, HAGroupRuntime>>> {
         let now_secs = monotonic_nanos() / 1_000_000_000;
-        Arc::new(ArcSwap::from_pointee(BTreeMap::from([(
+        Arc::new(EpochArcSwap::from_pointee(BTreeMap::from([(
             rg_id,
             HAGroupRuntime {
                 active: true,
@@ -3806,7 +3806,7 @@ mod warmer_tests {
         rx: Receiver<WarmItem>,
         last_probed: Arc<Mutex<FastMap<(i32, IpAddr), u64>>>,
         warm_generation: Arc<AtomicU64>,
-        rg_runtime: Arc<ArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
+        rg_runtime: Arc<EpochArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
         stop: Arc<AtomicBool>,
     ) -> std::thread::JoinHandle<()> {
         let dynamic_neighbors = Arc::new(super::sharded_neighbor::ShardedNeighborMap::default());

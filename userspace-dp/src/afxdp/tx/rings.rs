@@ -87,6 +87,11 @@ fn fill_offset_submittable(offset: u64, region_len: u64) -> bool {
 /// #9900 F-092: fold a reap batch into the gauge, counting over-delivery
 /// instead of hiding it. Returns `(new_gauge, skew_delta)`; the caller adds
 /// the delta to `TX_COMPLETION_SKEW_TOTAL`.
+/// Minimum completion stall duration (500 us) before zerocopy mode issues a
+/// periodic safety-net `sendto()` when `!xsk.tx.needs_wakeup()`. While NIC
+/// completions are actively flowing, zerocopy mode skips redundant kicks.
+pub(in crate::afxdp) const ZEROCOPY_TX_STALL_WAKE_NS: u64 = 500_000;
+
 #[inline]
 fn account_tx_completions(outstanding_tx: u32, reaped: u32) -> (u32, u64) {
     match outstanding_tx.checked_sub(reaped) {
@@ -165,6 +170,9 @@ pub(in crate::afxdp) fn reap_tx_completions_fields(
     let stale_drain = tx_pipeline.outstanding_tx == 0;
     if !stale_drain {
         let ts_completion = monotonic_nanos();
+        if reaped > 0 {
+            timers.last_tx_completion_ns = ts_completion;
+        }
         // #812 + Phase 4: fused single-pass completion fold. Each completed
         // offset reads+clears BOTH `tx_submit_ns` AND any packed recycle entry
         // from the same 16 B cache-line slot before recycling the frame.
@@ -578,10 +586,13 @@ pub(in crate::afxdp) fn maybe_wake_tx_fields(
     now_ns: u64,
 ) {
     let bind_mode = XskBindMode::from_u8(live.bind_mode.load(Ordering::Relaxed));
+    let periodic_stall_wake = tx_pipeline.outstanding_tx > 0
+        && now_ns.saturating_sub(timers.last_tx_wake_ns) >= TX_WAKE_MIN_INTERVAL_NS
+        && now_ns.saturating_sub(timers.last_tx_completion_ns) >= ZEROCOPY_TX_STALL_WAKE_NS;
     if !bind_mode.is_zerocopy()
         || xsk.tx.needs_wakeup()
         || force
-        || now_ns.saturating_sub(timers.last_tx_wake_ns) >= TX_WAKE_MIN_INTERVAL_NS
+        || periodic_stall_wake
     {
         // Use a direct sendto() syscall (not any wrapper) so we can
         // observe errno and feed the #825 kick-latency telemetry.
@@ -1037,5 +1048,47 @@ mod tests {
             "fields reap must publish debug state at cadence, not skip it"
         );
         assert_eq!(binding.tx_counters.pending_direct_tx_packets, 0);
+    }
+
+    #[test]
+    fn zerocopy_maybe_wake_tx_suppresses_spurious_kicks_while_completions_active() {
+        let mut binding = BindingWorker::new_for_mirror_test(7, 1, 11, 0);
+        binding
+            .live
+            .bind_mode
+            .store(XskBindMode::ZeroCopy.as_u8(), Ordering::Relaxed);
+        binding.tx_pipeline.outstanding_tx = 8;
+
+        let t0 = 10_000_000u64;
+        binding.timers.last_tx_wake_ns = t0;
+        binding.timers.last_tx_completion_ns = t0 + 50_000;
+
+        // Even past TX_WAKE_MIN_INTERVAL_NS (50 us), recent completions
+        // (< ZEROCOPY_TX_STALL_WAKE_NS = 500 us) with !needs_wakeup() must
+        // suppress spurious sendto() kicks.
+        let t_active = t0 + 150_000;
+        maybe_wake_tx(&mut binding, false, t_active);
+        assert_eq!(
+            binding.telemetry.dbg_sendto_calls, 0,
+            "zerocopy with active completions and !needs_wakeup() must skip sendto()"
+        );
+
+        // Once completions stall >= ZEROCOPY_TX_STALL_WAKE_NS (500 us) with
+        // outstanding_tx > 0, the safety-net wake fires.
+        let t_stalled = binding.timers.last_tx_completion_ns + ZEROCOPY_TX_STALL_WAKE_NS;
+        maybe_wake_tx(&mut binding, false, t_stalled);
+        assert_eq!(
+            binding.telemetry.dbg_sendto_calls, 1,
+            "zerocopy stalled >= ZEROCOPY_TX_STALL_WAKE_NS must fire safety-net sendto()"
+        );
+
+        // With outstanding_tx == 0, even an old completion stamp does not kick.
+        binding.tx_pipeline.outstanding_tx = 0;
+        let t_idle = t_stalled + ZEROCOPY_TX_STALL_WAKE_NS * 2;
+        maybe_wake_tx(&mut binding, false, t_idle);
+        assert_eq!(
+            binding.telemetry.dbg_sendto_calls, 1,
+            "zerocopy with outstanding_tx == 0 must not issue periodic stall kick"
+        );
     }
 }

@@ -424,6 +424,56 @@ fn run_shared_evidence_leg(
     }
 }
 
+/// Fast-path idle predicate for `run_ct_slice`. Returns `false` in steady state
+/// with plain L1 atomic loads — zero `ArcSwap::load()`, zero `BTreeMap::get()`,
+/// and zero `#[inline(never)]` call overhead when no CT slice is due, fabric
+/// links have not rotated, and no uncovered WG ingress record is pending.
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+#[inline]
+pub(super) fn ct_slice_needed(
+    ct_refresh_cursor: usize,
+    established_cursor: usize,
+    stage_counts_pending: &Option<PendingStageCountsEmission>,
+    ct_cycle_start_ns: u64,
+    last_ct_slice_ns: u64,
+    loop_now_ns: u64,
+    shared_fabrics: &EpochArcSwap<Vec<FabricLink>>,
+    last_fabrics_epoch: &mut u64,
+    wg_uncovered_queues: &EpochArcSwap<
+        std::collections::BTreeMap<
+            u32,
+            Arc<crate::afxdp::wg_uncovered_forward::WgUncoveredIngressQueue>,
+        >,
+    >,
+    last_wg_uncovered_epoch: &mut u64,
+    cached_wg_uncovered_queue: &mut Option<
+        Arc<crate::afxdp::wg_uncovered_forward::WgUncoveredIngressQueue>,
+    >,
+    wg_uncovered_batch: &crate::afxdp::wg_uncovered_forward::WgUncoveredInjectedBatch,
+    worker_id: u32,
+) -> bool {
+    let ct_due = (ct_refresh_cursor != 0
+        || established_cursor != 0
+        || stage_counts_pending.is_some()
+        || loop_now_ns.saturating_sub(ct_cycle_start_ns) >= CT_REFRESH_WINDOW_NS)
+        && loop_now_ns.saturating_sub(last_ct_slice_ns) >= CT_SLICE_INTERVAL_NS;
+    let cur_fabrics_epoch = shared_fabrics.epoch();
+    let fabrics_changed = cur_fabrics_epoch != *last_fabrics_epoch;
+    if fabrics_changed {
+        *last_fabrics_epoch = cur_fabrics_epoch;
+    }
+    let cur_wg_epoch = wg_uncovered_queues.epoch();
+    if cur_wg_epoch != *last_wg_uncovered_epoch {
+        *last_wg_uncovered_epoch = cur_wg_epoch;
+        *cached_wg_uncovered_queue = wg_uncovered_queues.load().get(&worker_id).cloned();
+    }
+    let wg_pending = wg_uncovered_batch.is_empty()
+        && cached_wg_uncovered_queue
+            .as_ref()
+            .is_some_and(|q| q.len() > 0);
+    ct_due || fabrics_changed || wg_pending
+}
+
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 #[inline(never)]
 pub(super) fn run_ct_slice(
@@ -436,9 +486,9 @@ pub(super) fn run_ct_slice(
     ct_cycle_start_ns: &mut u64,
     last_ct_slice_ns: &mut u64,
     session_volume_high_water: &mut u64,
-    shared_fabrics: &Arc<ArcSwap<Vec<FabricLink>>>,
+    shared_fabrics: &Arc<EpochArcSwap<Vec<FabricLink>>>,
     wg_uncovered_queues: &Arc<
-        ArcSwap<
+        EpochArcSwap<
             std::collections::BTreeMap<
                 u32,
                 Arc<crate::afxdp::wg_uncovered_forward::WgUncoveredIngressQueue>,

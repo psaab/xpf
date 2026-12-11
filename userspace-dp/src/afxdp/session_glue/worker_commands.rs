@@ -743,9 +743,12 @@ pub(crate) static SESSION_DELETE_REPLICA_DROP_REPAIRED: AtomicU64 = AtomicU64::n
 /// worker to name. Those are the `SESSION_DELETE_REPLICA_DROPPED -
 /// SESSION_DELETE_REPLICA_DROP_REPAIRED` remainder, measured at 0 across 30,786
 /// refusals.
-pub(crate) static SESSION_DELETE_DROP_EPOCH: [AtomicU64;
+pub(crate) static SESSION_DELETE_DROP_EPOCH: [crate::afxdp::CachePaddedAtomicU64;
     crate::nat::MAX_NAT_HOLDER_WORKERS as usize] =
-    [const { AtomicU64::new(0) }; crate::nat::MAX_NAT_HOLDER_WORKERS as usize];
+    [const { crate::afxdp::CachePaddedAtomicU64::new(0) };
+        crate::nat::MAX_NAT_HOLDER_WORKERS as usize];
+
+const _: () = assert!(std::mem::align_of::<crate::afxdp::CachePaddedAtomicU64>() == 64);
 
 /// #8586: read a worker's delete-drop epoch. Out of range reads 0 (an id past
 /// the planner's own ceiling cannot have been bumped either, so the pair is

@@ -354,9 +354,12 @@ pub(in crate::afxdp) static HA_TRANSITION_DEBT: [Mutex<HaTransitionDebt>;
 /// `SESSION_DELETE_DROP_EPOCH`; the mutex carries the payload, this atomic
 /// carries the hint. Bumped AFTER the slot write leaves the critical section
 /// (shorter hold; same-atomic coherence orders the hint).
-pub(in crate::afxdp) static HA_TRANSITION_DEBT_EPOCH: [AtomicU64;
+pub(in crate::afxdp) static HA_TRANSITION_DEBT_EPOCH: [crate::afxdp::CachePaddedAtomicU64;
     crate::nat::MAX_NAT_HOLDER_WORKERS as usize] =
-    [const { AtomicU64::new(0) }; crate::nat::MAX_NAT_HOLDER_WORKERS as usize];
+    [const { crate::afxdp::CachePaddedAtomicU64::new(0) };
+        crate::nat::MAX_NAT_HOLDER_WORKERS as usize];
+
+const _: () = assert!(std::mem::align_of::<crate::afxdp::CachePaddedAtomicU64>() == 64);
 
 /// Read one worker's transition-debt epoch. Out of range reads 0 (an id past
 /// the planner's ceiling can neither be recorded nor dispatched, so the pair
@@ -683,9 +686,10 @@ static SESSION_IMPORT_REPAIR_DEBT: LazyLock<
 > = LazyLock::new(|| {
     std::array::from_fn(|_| Mutex::new(SessionImportRepairDebt::default()))
 });
-pub(in crate::afxdp) static SESSION_IMPORT_REPAIR_EPOCH: [AtomicU64;
+pub(in crate::afxdp) static SESSION_IMPORT_REPAIR_EPOCH: [crate::afxdp::CachePaddedAtomicU64;
     crate::nat::MAX_NAT_HOLDER_WORKERS as usize] =
-    [const { AtomicU64::new(0) }; crate::nat::MAX_NAT_HOLDER_WORKERS as usize];
+    [const { crate::afxdp::CachePaddedAtomicU64::new(0) };
+        crate::nat::MAX_NAT_HOLDER_WORKERS as usize];
 #[cfg(test)]
 static SESSION_IMPORT_REPAIR_RECORD_ATTEMPTS: [AtomicU64;
     crate::nat::MAX_NAT_HOLDER_WORKERS as usize] =

@@ -100,8 +100,11 @@ pub(super) fn poll_binding(
     now_secs: u64,
     ha_startup_grace_until_secs: u64,
     forwarding: &Arc<ForwardingState>,
-    ha_state: &BTreeMap<i32, HAGroupRuntime>,
-    ha_state_fresh: &Arc<ArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
+    ha_runtime: &mut Arc<BTreeMap<i32, HAGroupRuntime>>,
+    cached_ha_epoch: &mut u64,
+    cached_forwarding_active_rgs: &mut ForwardingActiveRgs,
+    cached_forwarding_active_secs: &mut u64,
+    ha_state_fresh: &Arc<EpochArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
     pptp_control: &Arc<crate::session::pptp_control::PptpControlInbox>,
     neighbor_resolver: Option<&Arc<NeighborResolver>>,
@@ -148,15 +151,24 @@ pub(super) fn poll_binding(
     // borrow — #15730) runs solely at bind time, never while
     // polling, so those shared reborrows cannot alias it.
     // #16217 (ownership lag): authoritative RG forwarding-active set
-    // freshly loaded from the coordinator snapshot for THIS poll --
-    // the adoption gate reads this, not the cached `ha_state`.
-    // Stack-backed `ForwardingActiveRgs` eliminates the per-poll heap alloc.
-    let forwarding_active_rgs: ForwardingActiveRgs = ha_state_fresh
-        .load()
-        .iter()
-        .filter(|(_, g)| g.is_forwarding_active(now_secs))
-        .map(|(rg, _)| *rg)
-        .collect();
+    // epoch-gated from the coordinator snapshot for THIS poll -- any
+    // coordinator update between bindings bumps the epoch and refreshes
+    // immediately (zero lag), while steady-state polls execute one L1 load
+    // with zero ArcSwap::load() and zero BTreeMap walk.
+    if let Some(new_ha) = ha_state_fresh.load_if_epoch_changed(cached_ha_epoch) {
+        *ha_runtime = new_ha;
+        *cached_forwarding_active_secs = u64::MAX;
+    }
+    if *cached_forwarding_active_secs != now_secs {
+        *cached_forwarding_active_rgs = ha_runtime
+            .iter()
+            .filter(|(_, g)| g.is_forwarding_active(now_secs))
+            .map(|(rg, _)| *rg)
+            .collect();
+        *cached_forwarding_active_secs = now_secs;
+    }
+    let ha_state: &BTreeMap<i32, HAGroupRuntime> = ha_runtime.as_ref();
+    let forwarding_active_rgs: &ForwardingActiveRgs = &*cached_forwarding_active_rgs;
     let area = UmemAreaHandle::from_umem(&binding.umem);
     maybe_touch_heartbeat(binding, now_ns);
     let tx_outcome = crate::afxdp::tx::drain::drain_pending_tx_with_work(
@@ -323,7 +335,7 @@ pub(super) fn poll_binding(
                 mirror_targets,
                 forwarding: pass_forwarding,
                 ha_state,
-                forwarding_active_rgs: &forwarding_active_rgs,
+                forwarding_active_rgs,
                 dynamic_neighbors,
                 pptp_control,
                 neighbor_resolver,
@@ -383,7 +395,7 @@ pub(super) fn poll_binding(
                 mirror_targets,
                 forwarding: forwarding.as_ref(),
                 ha_state,
-                forwarding_active_rgs: &forwarding_active_rgs,
+                forwarding_active_rgs,
                 dynamic_neighbors,
                 pptp_control,
                 neighbor_resolver,

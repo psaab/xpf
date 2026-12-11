@@ -32,9 +32,9 @@ fn inactive_ha_runtime(watchdog_timestamp: u64) -> HAGroupRuntime {
     }
 }
 
-fn ha_map(groups: &[(i32, bool)]) -> Arc<ArcSwap<BTreeMap<i32, HAGroupRuntime>>> {
+fn ha_map(groups: &[(i32, bool)]) -> Arc<EpochArcSwap<BTreeMap<i32, HAGroupRuntime>>> {
     let now_secs = monotonic_nanos() / 1_000_000_000;
-    Arc::new(ArcSwap::from_pointee(
+    Arc::new(EpochArcSwap::from_pointee(
         groups
             .iter()
             .map(|&(rg, active)| {

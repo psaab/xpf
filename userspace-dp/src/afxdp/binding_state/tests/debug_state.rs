@@ -183,6 +183,7 @@ fn debug_state_test_timers() -> WorkerTimers {
         last_idle_debug_publish_ns: 0,
         last_rx_wake_ns: 0,
         last_tx_wake_ns: 0,
+        last_tx_completion_ns: 0,
         empty_rx_polls: 0,
     }
 }

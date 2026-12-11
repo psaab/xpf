@@ -114,14 +114,16 @@ pub(crate) struct WorkerSharedDataplane {
     /// direction. One `Arc` means one load and no pair to tear — see
     /// `types/runtime_view.rs`.
     pub(in crate::afxdp) runtime: RuntimeViewReader,
-    pub(in crate::afxdp) ha_state: Arc<ArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
+    pub(in crate::afxdp) ha_state: Arc<EpochArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
     pub(in crate::afxdp) local_tunnel_deliveries: Arc<ArcSwap<BTreeMap<i32, LocalTunnelDelivery>>>,
     /// #10597: live control→worker WG uncovered forward queues.
     pub(in crate::afxdp) wg_uncovered_queues: Arc<
-        ArcSwap<BTreeMap<u32, Arc<crate::afxdp::wg_uncovered_forward::WgUncoveredIngressQueue>>>,
+        EpochArcSwap<
+            BTreeMap<u32, Arc<crate::afxdp::wg_uncovered_forward::WgUncoveredIngressQueue>>,
+        >,
     >,
-    pub(in crate::afxdp) fabrics: Arc<ArcSwap<Vec<FabricLink>>>,
-    pub(in crate::afxdp) mirror_targets: Arc<ArcSwap<MirrorTargetMap>>,
+    pub(in crate::afxdp) fabrics: Arc<EpochArcSwap<Vec<FabricLink>>>,
+    pub(in crate::afxdp) mirror_targets: Arc<EpochArcSwap<MirrorTargetMap>>,
     pub(in crate::afxdp) rg_epochs: Arc<[AtomicU32; MAX_RG_EPOCHS]>,
     pub(in crate::afxdp) slow_path: Option<Arc<SlowPathReinjector>>,
     pub(in crate::afxdp) neighbors: WorkerNeighbors,
@@ -238,16 +240,16 @@ impl WorkerControlChannels {
 /// swap-safety. Every field is a `coord.cos.*.clone()`, so
 /// [`WorkerCoSState::from_coord`] is the single wiring site.
 pub(crate) struct WorkerCoSState {
-    pub(in crate::afxdp) cos_owner_worker_by_queue: Arc<ArcSwap<BTreeMap<(i32, u8), u32>>>,
+    pub(in crate::afxdp) cos_owner_worker_by_queue: Arc<EpochArcSwap<BTreeMap<(i32, u8), u32>>>,
     pub(in crate::afxdp) cos_owner_live_by_queue:
-        Arc<ArcSwap<BTreeMap<(i32, u8), Arc<BindingLiveState>>>>,
-    pub(in crate::afxdp) cos_root_leases: Arc<ArcSwap<BTreeMap<i32, Arc<SharedCoSRootLease>>>>,
+        Arc<EpochArcSwap<BTreeMap<(i32, u8), Arc<BindingLiveState>>>>,
+    pub(in crate::afxdp) cos_root_leases: Arc<EpochArcSwap<BTreeMap<i32, Arc<SharedCoSRootLease>>>>,
     pub(in crate::afxdp) cos_exact_backlogs:
-        Arc<ArcSwap<BTreeMap<i32, Arc<SharedCoSExactBacklog>>>>,
+        Arc<EpochArcSwap<BTreeMap<i32, Arc<SharedCoSExactBacklog>>>>,
     pub(in crate::afxdp) cos_queue_leases:
-        Arc<ArcSwap<BTreeMap<(i32, u8), Arc<SharedCoSQueueLease>>>>,
+        Arc<EpochArcSwap<BTreeMap<(i32, u8), Arc<SharedCoSQueueLease>>>>,
     pub(in crate::afxdp) cos_queue_vtime_floors:
-        Arc<ArcSwap<BTreeMap<(i32, u8), Arc<SharedCoSQueueVtimeFloor>>>>,
+        Arc<EpochArcSwap<BTreeMap<(i32, u8), Arc<SharedCoSQueueVtimeFloor>>>>,
 }
 
 impl WorkerCoSState {

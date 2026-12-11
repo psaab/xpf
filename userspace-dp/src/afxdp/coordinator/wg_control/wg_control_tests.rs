@@ -228,7 +228,7 @@ fn poll_loop_fixture() -> (
 /// thread's closure; the loop borrows them.
 struct TunOriginLoopTestHandles {
     reader: crate::afxdp::types::RuntimeViewReader,
-    ha: Arc<ArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
+    ha: Arc<EpochArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
     neighbors: Arc<ShardedNeighborMap>,
     shared: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     nat: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
@@ -240,7 +240,7 @@ impl TunOriginLoopTestHandles {
     fn detached() -> Self {
         Self {
             reader: crate::afxdp::types::RuntimeViewChannel::default().reader(),
-            ha: Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
+            ha: Arc::new(EpochArcSwap::from_pointee(BTreeMap::new())),
             neighbors: Arc::new(ShardedNeighborMap::new()),
             shared: Arc::new(Mutex::new(FastMap::default())),
             nat: Arc::new(Mutex::new(FastMap::default())),
@@ -1715,7 +1715,7 @@ fn observe_one_record_forwarded_10597(
     );
     let mut queue_map = std::collections::BTreeMap::new();
     queue_map.insert(0u32, worker_queue.clone());
-    let forward_queues = std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(queue_map));
+    let forward_queues = std::sync::Arc::new(EpochArcSwap::from_pointee(queue_map));
     let loopback = if outer_v6 { "[::1]:0" } else { "127.0.0.1:0" };
     let socket = UdpSocket::bind(loopback).expect("bind the control socket");
     socket.set_nonblocking(true).unwrap();
@@ -2189,7 +2189,7 @@ fn wg_tun_burst_publishes_pair_on_sent_10038() {
             },
         );
     }
-    let ha_state = Arc::new(ArcSwap::from_pointee(ha_map));
+    let ha_state = Arc::new(EpochArcSwap::from_pointee(ha_map));
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
     let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
@@ -2374,7 +2374,7 @@ fn wg_tun_burst_skips_publish_without_session_10038() {
             },
         );
     }
-    let ha_state = Arc::new(ArcSwap::from_pointee(ha_map));
+    let ha_state = Arc::new(EpochArcSwap::from_pointee(ha_map));
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
     let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
@@ -2507,7 +2507,7 @@ fn wg_tun_burst_nonlocal_src_encaps_without_publish_10038() {
             },
         );
     }
-    let ha_state = Arc::new(ArcSwap::from_pointee(ha_map));
+    let ha_state = Arc::new(EpochArcSwap::from_pointee(ha_map));
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
     let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
@@ -2628,7 +2628,7 @@ fn wg_tun_burst_response_shaped_skips_create_10038() {
             },
         );
     }
-    let ha_state = Arc::new(ArcSwap::from_pointee(ha_map));
+    let ha_state = Arc::new(EpochArcSwap::from_pointee(ha_map));
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
     let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
@@ -3018,7 +3018,7 @@ fn dispatch_inbound_counts_busy_as_shed_and_full_as_full_17291() {
     let worker_queue = Arc::new(WgUncoveredIngressQueue::new());
     let mut queue_map = std::collections::BTreeMap::new();
     queue_map.insert(0u32, worker_queue.clone());
-    let forward_queues = Arc::new(arc_swap::ArcSwap::from_pointee(queue_map));
+    let forward_queues = Arc::new(EpochArcSwap::from_pointee(queue_map));
 
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let from: SocketAddr = "127.0.0.1:51820".parse().unwrap();

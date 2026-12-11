@@ -29,8 +29,8 @@ fn live_fabric_18534(peer_last_octet: u8) -> FabricLink {
 /// coordinator-published fabric set.
 fn run_fabric_swap_18534(forwarding: &mut Arc<ForwardingState>, live: Vec<FabricLink>) {
     let mut sessions = crate::session::SessionTable::new();
-    let shared_fabrics = Arc::new(ArcSwap::from_pointee(live));
-    let wg_queues = Arc::new(ArcSwap::from_pointee(std::collections::BTreeMap::new()));
+    let shared_fabrics = Arc::new(EpochArcSwap::from_pointee(live));
+    let wg_queues = Arc::new(EpochArcSwap::from_pointee(std::collections::BTreeMap::new()));
     let mut wg_batch = crate::afxdp::wg_uncovered_forward::WgUncoveredInjectedBatch::new();
     let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));

@@ -436,8 +436,7 @@ pub(super) fn junos_host_local_policy(
             // session-miss) funnels through, so each denied packet counts
             // exactly once. The per-rule hit counter is already credited by
             // the policy evaluation itself and is not touched.
-            counters.touched = true;
-            counters.policy_denied_packets += 1;
+            counters.cold().policy_denied_packets += 1;
             // #3615: enqueue an explicit reject reply FIRST, then emit the
             // junos-host deny with the ACTUAL reply outcome so a suppressed
             // reject logs the truthful DENY; plain `deny` stays silent.

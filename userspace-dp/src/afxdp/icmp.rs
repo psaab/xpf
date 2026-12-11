@@ -392,11 +392,10 @@ pub(super) fn build_local_time_exceeded_request(
         &prebuilt_frame,
     );
     if verdict.drop {
-        counters.touched = true;
         if verdict.parse_error {
-            counters.generated_reply_classify_parse_errors += 1;
+            counters.cold().generated_reply_classify_parse_errors += 1;
         } else {
-            counters.time_exceeded_output_filter_drops += 1;
+            counters.cold().time_exceeded_output_filter_drops += 1;
             if let Some(log_match) = verdict.filter_log {
                 crate::afxdp::poll_descriptor::filter::emit_generated_reply_filter_log(
                     forwarding,
@@ -442,8 +441,7 @@ pub(super) fn build_local_time_exceeded_request(
     // #15268: token admitted — settle the deferred charges; a red meter
     // suppresses the reply (token stays spent).
     if verdict.settle_deferred_side_effects(now_ns) {
-        counters.touched = true;
-        counters.time_exceeded_output_filter_drops += 1;
+        counters.cold().time_exceeded_output_filter_drops += 1;
         if let Some(log_match) = verdict.filter_log {
             crate::afxdp::poll_descriptor::filter::emit_generated_reply_filter_log(
                 forwarding,

@@ -627,8 +627,9 @@ impl DispositionCounters<'_> {
                 c.validated_bytes += packet_length as u64;
             }
             Self::Cold(live) => {
-                live.validated_packets.fetch_add(1, Ordering::Relaxed);
-                live.validated_bytes
+                live.inject_validated_packets
+                    .fetch_add(1, Ordering::Relaxed);
+                live.inject_validated_bytes
                     .fetch_add(packet_length as u64, Ordering::Relaxed);
             }
         }
@@ -637,8 +638,7 @@ impl DispositionCounters<'_> {
     fn bump_exception(&mut self) {
         match self {
             Self::Hot(c) => {
-                c.touched = true;
-                c.exception_packets += 1;
+                c.cold().exception_packets += 1;
             }
             Self::Cold(live) => {
                 live.exception_packets.fetch_add(1, Ordering::Relaxed);
@@ -649,8 +649,7 @@ impl DispositionCounters<'_> {
     fn bump_local_delivery(&mut self) {
         match self {
             Self::Hot(c) => {
-                c.touched = true;
-                c.local_delivery_packets += 1;
+                c.cold().local_delivery_packets += 1;
             }
             Self::Cold(live) => {
                 live.local_delivery_packets.fetch_add(1, Ordering::Relaxed);
@@ -670,7 +669,7 @@ impl DispositionCounters<'_> {
             // never flowless-attributed. Reconciliation scope is
             // userspace-forwarded wire transit only, by design.
             Self::Cold(live) => {
-                live.forward_candidate_packets
+                live.inject_forward_candidate_packets
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -679,8 +678,7 @@ impl DispositionCounters<'_> {
     fn bump_policy_denied(&mut self) {
         match self {
             Self::Hot(c) => {
-                c.touched = true;
-                c.policy_denied_packets += 1;
+                c.cold().policy_denied_packets += 1;
             }
             Self::Cold(live) => {
                 live.policy_denied_packets.fetch_add(1, Ordering::Relaxed);
@@ -691,8 +689,7 @@ impl DispositionCounters<'_> {
     fn bump_route_miss(&mut self) {
         match self {
             Self::Hot(c) => {
-                c.touched = true;
-                c.route_miss_packets += 1;
+                c.cold().route_miss_packets += 1;
             }
             Self::Cold(live) => {
                 live.route_miss_packets.fetch_add(1, Ordering::Relaxed);
@@ -705,8 +702,7 @@ impl DispositionCounters<'_> {
     fn bump_martian(&mut self) {
         match self {
             Self::Hot(c) => {
-                c.touched = true;
-                c.martian_dropped += 1;
+                c.cold().martian_dropped += 1;
             }
             Self::Cold(live) => {
                 live.martian_dropped.fetch_add(1, Ordering::Relaxed);
@@ -717,8 +713,7 @@ impl DispositionCounters<'_> {
     fn bump_neighbor_miss(&mut self) {
         match self {
             Self::Hot(c) => {
-                c.touched = true;
-                c.neighbor_miss_packets += 1;
+                c.cold().neighbor_miss_packets += 1;
             }
             Self::Cold(live) => {
                 live.neighbor_miss_packets.fetch_add(1, Ordering::Relaxed);
@@ -729,8 +724,7 @@ impl DispositionCounters<'_> {
     fn bump_discard_route(&mut self) {
         match self {
             Self::Hot(c) => {
-                c.touched = true;
-                c.discard_route_packets += 1;
+                c.cold().discard_route_packets += 1;
             }
             Self::Cold(live) => {
                 live.discard_route_packets.fetch_add(1, Ordering::Relaxed);
@@ -741,8 +735,7 @@ impl DispositionCounters<'_> {
     fn bump_next_table(&mut self) {
         match self {
             Self::Hot(c) => {
-                c.touched = true;
-                c.next_table_packets += 1;
+                c.cold().next_table_packets += 1;
             }
             Self::Cold(live) => {
                 live.next_table_packets.fetch_add(1, Ordering::Relaxed);
@@ -753,8 +746,7 @@ impl DispositionCounters<'_> {
     fn bump_table_unavailable(&mut self) {
         match self {
             Self::Hot(c) => {
-                c.touched = true;
-                c.table_unavailable_packets += 1;
+                c.cold().table_unavailable_packets += 1;
             }
             Self::Cold(live) => {
                 live.table_unavailable_packets.fetch_add(1, Ordering::Relaxed);

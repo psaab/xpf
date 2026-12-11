@@ -1371,8 +1371,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 {
                     slice
                 } else {
-                    telemetry.counters.touched = true;
-                    telemetry.counters.umem_slice_dropped += 1;
+                    telemetry.counters.cold().umem_slice_dropped += 1;
                     binding.scratch.scratch_recycle.push(desc.addr);
                     continue;
                 };
@@ -1387,8 +1386,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         worker_ctx.forwarding,
                     );
                     if !wg_underlay {
-                        telemetry.counters.touched = true;
-                        telemetry.counters.v4_mapped_ipv6_dropped += 1;
+                        telemetry.counters.cold().v4_mapped_ipv6_dropped += 1;
                         binding.scratch.scratch_recycle.push(desc.addr);
                         continue;
                     }
@@ -1421,8 +1419,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 if let Some(memo) = native_ingress_memo
                     && memo.unknown_vlan
                 {
-                    telemetry.counters.touched = true;
-                    telemetry.counters.unknown_vlan_dropped += 1;
+                    telemetry.counters.cold().unknown_vlan_dropped += 1;
                     binding.scratch.scratch_recycle.push(desc.addr);
                     continue;
                 }
@@ -1439,8 +1436,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 if let Some(memo) = native_ingress_memo
                     && !memo.dst_mac_accepted(raw_frame)
                 {
-                    telemetry.counters.touched = true;
-                    telemetry.counters.dst_mac_dropped += 1;
+                    telemetry.counters.cold().dst_mac_dropped += 1;
                     binding.scratch.scratch_recycle.push(desc.addr);
                     continue;
                 }
@@ -1656,8 +1652,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 if (is_injected || owned_packet_frame.is_some())
                     && ipv6_frame_has_v4_mapped_or_compat(packet_frame, meta.addr_family)
                 {
-                    telemetry.counters.touched = true;
-                    telemetry.counters.v4_mapped_ipv6_dropped += 1;
+                    telemetry.counters.cold().v4_mapped_ipv6_dropped += 1;
                     binding.scratch.scratch_recycle.push(desc.addr);
                     continue;
                 }
@@ -2721,7 +2716,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 now_ns,
                             );
                         }
-                        telemetry.counters.host_inbound_denied_packets += 1;
+                        telemetry.counters.cold().host_inbound_denied_packets += 1;
                         binding.scratch.scratch_recycle.push(desc.addr);
                         continue;
                     }
@@ -2757,8 +2752,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 is_injected,
                                 owned_packet_frame.is_some(),
                             ) {
-                                telemetry.counters.touched = true;
-                                telemetry.counters.pmech_decap_hold_refused += 1;
+                                telemetry.counters.cold().pmech_decap_hold_refused += 1;
                                 binding.scratch.scratch_recycle.push(desc.addr);
                                 continue;
                             }
@@ -2917,8 +2911,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         .live
                         .generation_held_misses
                         .fetch_add(1, Ordering::Relaxed);
-                    telemetry.counters.touched = true;
-                    telemetry.counters.exception_packets += 1;
+                    telemetry.counters.cold().exception_packets += 1;
                     record_exception(
                         worker_ctx.recent_exceptions,
                         &worker_ctx.ident,
@@ -4649,7 +4642,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     // drop. `touched` must be set so the batch is
                                     // flushed into BindingLiveState.
                                     telemetry.counters.touched = true;
-                                    telemetry.counters.host_inbound_denied_packets += 1;
+                                    telemetry.counters.cold().host_inbound_denied_packets += 1;
                                     // #3610: emit the tuple-rich host-inbound deny
                                     // event so an operator can see WHICH host-bound
                                     // flow was dropped (src/dst/proto/port + zone +
@@ -5519,7 +5512,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             // but the source pool is empty/exhausted.
                                             // Drop rather than route the synthetic
                                             // IPv6 destination as ordinary IPv6.
-                                            telemetry.counters.nat64_no_source_pool += 1;
+                                            telemetry.counters.cold().nat64_no_source_pool += 1;
                                             binding.scratch.scratch_recycle.push(desc.addr);
                                             continue;
                                         }
@@ -6864,7 +6857,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     // `GlobalCtrHostInboundDeny` reflects the drop
                                     // (REST/Prometheus/`show security flow
                                     // statistics`).
-                                    telemetry.counters.host_inbound_denied_packets += 1;
+                                    telemetry.counters.cold().host_inbound_denied_packets += 1;
                                     // #3610: emit the tuple-rich host-inbound deny
                                     // event so an operator can see WHICH host-bound
                                     // flow was dropped, not just an aggregate
@@ -10898,7 +10891,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 telemetry.counters.touched = true;
                                 // #3326: account the host-inbound deny so
                                 // `GlobalCtrHostInboundDeny` reflects the drop.
-                                telemetry.counters.host_inbound_denied_packets += 1;
+                                telemetry.counters.cold().host_inbound_denied_packets += 1;
                                 binding.scratch.scratch_recycle.push(desc.addr);
                                 continue;
                             }
@@ -11633,7 +11626,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     // as SNAT+DNAT above — the NAT64 counter is a distinct,
                     // additive translation tally, not a replacement.
                     if decision.nat.nat64 {
-                        telemetry.counters.nat64_translations += 1;
+                        telemetry.counters.cold().nat64_translations += 1;
                     }
                     let packet_source_mac: Option<[u8; 6]> = packet_frame
                         .get(6..12)
@@ -14958,7 +14951,7 @@ fn record_lladdrless_admitted_accounting(
         telemetry.counters.dnat_packets += 1;
     }
     if decision.nat.nat64 {
-        telemetry.counters.nat64_translations += 1;
+        telemetry.counters.cold().nat64_translations += 1;
     }
     first_non_tcp_reply
 }

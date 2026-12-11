@@ -1102,8 +1102,8 @@ impl Fixture {
     /// own cadence and publishes the evidence), instead of `Fixture::restamp`.
     fn ct_slice(&mut self, w: usize, now_ns: u64) {
         let mut forwarding = Arc::new(self.forwarding.clone());
-        let fabrics = Arc::new(arc_swap::ArcSwap::from_pointee(Vec::<FabricLink>::new()));
-        let wg_queues = Arc::new(arc_swap::ArcSwap::from_pointee(std::collections::BTreeMap::new()));
+        let fabrics = Arc::new(EpochArcSwap::from_pointee(Vec::<FabricLink>::new()));
+        let wg_queues = Arc::new(EpochArcSwap::from_pointee(std::collections::BTreeMap::new()));
         let mut wg_batch = crate::afxdp::wg_uncovered_forward::WgUncoveredInjectedBatch::new();
         let worker = &mut self.workers[w];
         let (cursor, cycle_start, last_slice, high_water, est_cursor) = &mut worker.ct;

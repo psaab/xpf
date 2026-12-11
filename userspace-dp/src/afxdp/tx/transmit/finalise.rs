@@ -34,6 +34,9 @@ pub(super) fn finalise_prepared(
         return Err(TxError::Retry(TxRetryReason::PreparedTxRingInsertFailed));
     }
     binding.telemetry.dbg_tx_ring_submitted += inserted as u64;
+    if binding.tx_pipeline.outstanding_tx == 0 {
+        binding.timers.last_tx_completion_ns = now_ns;
+    }
     binding.tx_pipeline.outstanding_tx =
         binding.tx_pipeline.outstanding_tx.saturating_add(inserted);
 

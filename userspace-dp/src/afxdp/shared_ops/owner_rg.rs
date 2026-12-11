@@ -805,9 +805,9 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_for_owner_rgs(
         activated_rgs: owner_rgs.to_vec(),
         activated_epochs,
         rg_epochs: crate::afxdp::types::RgEpochsHandle(rg_epochs),
-        rg_runtime: crate::afxdp::types::HaRuntimeHandle(Arc::new(arc_swap::ArcSwap::from_pointee(
-            ha_state.clone(),
-        ))),
+        rg_runtime: crate::afxdp::types::HaRuntimeHandle(Arc::new(
+            crate::afxdp::EpochArcSwap::from_pointee(ha_state.clone()),
+        )),
         shared: SharedSessionsHandle(Arc::clone(shared_sessions)),
         unowned_local_authority: crate::afxdp::types::UnownedLocalAuthorityHandle(Arc::clone(
             &shared_owner_rg_indexes.unowned_local_authority,

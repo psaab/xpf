@@ -81,9 +81,12 @@ pub(in crate::afxdp) fn local_resolution_without_install_table(
 /// cold-path single store; one relaxed store per terminal outcome plus one
 /// load per loop pass. Same shape and ceiling as
 /// `SESSION_DELETE_DROP_EPOCH` below.
-pub(crate) static INSTALL_TABLE_PURGE_NEEDED: [std::sync::atomic::AtomicBool;
-    crate::nat::MAX_NAT_HOLDER_WORKERS as usize] = [const { std::sync::atomic::AtomicBool::new(false) };
-    crate::nat::MAX_NAT_HOLDER_WORKERS as usize];
+pub(crate) static INSTALL_TABLE_PURGE_NEEDED: [crate::afxdp::CachePaddedAtomicBool;
+    crate::nat::MAX_NAT_HOLDER_WORKERS as usize] =
+    [const { crate::afxdp::CachePaddedAtomicBool::new(false) };
+        crate::nat::MAX_NAT_HOLDER_WORKERS as usize];
+
+const _: () = assert!(std::mem::align_of::<crate::afxdp::CachePaddedAtomicBool>() == 64);
 
 pub(in crate::afxdp) fn flag_install_table_purge(worker_id: u32) {
     if let Some(slot) = INSTALL_TABLE_PURGE_NEEDED.get(worker_id as usize) {
@@ -91,10 +94,25 @@ pub(in crate::afxdp) fn flag_install_table_purge(worker_id: u32) {
     }
 }
 
+#[inline]
+pub(in crate::afxdp) fn has_install_table_purge_flag(worker_id: u32) -> bool {
+    INSTALL_TABLE_PURGE_NEEDED
+        .get(worker_id as usize)
+        .map(|slot| slot.load(Ordering::Relaxed))
+        .unwrap_or(false)
+}
+
+#[inline]
 pub(in crate::afxdp) fn take_install_table_purge_flag(worker_id: u32) -> bool {
     INSTALL_TABLE_PURGE_NEEDED
         .get(worker_id as usize)
-        .map(|slot| slot.swap(false, Ordering::Relaxed))
+        .map(|slot| {
+            if !slot.load(Ordering::Relaxed) {
+                false
+            } else {
+                slot.swap(false, Ordering::Relaxed)
+            }
+        })
         .unwrap_or(false)
 }
 

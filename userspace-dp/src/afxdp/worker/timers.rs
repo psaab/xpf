@@ -29,5 +29,9 @@ pub(crate) struct WorkerTimers {
     pub(crate) last_idle_debug_publish_ns: u64,
     pub(crate) last_rx_wake_ns: u64,
     pub(crate) last_tx_wake_ns: u64,
+    /// Monotonic timestamp (ns) of the last non-empty TX completion reap (or
+    /// `0 -> >0` `outstanding_tx` transition) so zerocopy periodic fallback
+    /// kicks fire only on a real completion stall (`>= ZEROCOPY_TX_STALL_WAKE_NS`).
+    pub(crate) last_tx_completion_ns: u64,
     pub(crate) empty_rx_polls: u32,
 }

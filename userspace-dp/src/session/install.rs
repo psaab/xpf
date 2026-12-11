@@ -339,6 +339,12 @@ impl SessionTable {
             shed = true;
         }
     }
+    /// True when any tuple-gated pressure-shed teardown intents await retry.
+    #[inline]
+    pub(crate) fn has_deferred_pressure_sheds(&self) -> bool {
+        !self.deferred_pressure_shed.is_empty()
+    }
+
     /// Move tuple-gated cleanup intents out for an admission retry.
     pub(crate) fn take_deferred_pressure_shed(&mut self) -> PressureShedSessions {
         std::mem::take(&mut self.deferred_pressure_shed)
@@ -349,6 +355,13 @@ impl SessionTable {
     pub(crate) fn defer_pressure_shed(&mut self, mut shed: PressureShedSessions) {
         self.deferred_pressure_shed.append(&mut shed);
     }
+
+    /// True when any deferred conntrack deletes await retry.
+    #[inline]
+    pub(crate) fn has_deferred_conntrack_deletes(&self) -> bool {
+        !self.deferred_conntrack_deletes.is_empty()
+    }
+
     pub(crate) fn take_deferred_conntrack_deletes(&mut self) -> DeferredConntrackDeletes {
         std::mem::take(&mut self.deferred_conntrack_deletes)
     }

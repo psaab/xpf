@@ -1133,11 +1133,10 @@ fn disposition_counters_hot_screen_drops_accumulate_in_batch() {
 
     // Simulate the screen-check fast path directly (3 drops).
     for _ in 0..3 {
-        counters.touched = true;
-        counters.screen_drops += 1;
+        counters.cold().screen_drops += 1;
     }
 
-    assert_eq!(counters.screen_drops, 3);
+    assert_eq!(counters.cold_ref().screen_drops, 3);
     assert_eq!(
         live.screen_drops.load(Ordering::Relaxed),
         0,
@@ -1145,7 +1144,7 @@ fn disposition_counters_hot_screen_drops_accumulate_in_batch() {
     );
 
     counters.flush(&live);
-    assert_eq!(counters.screen_drops, 0, "batch must clear after flush");
+    assert_eq!(counters.cold_ref().screen_drops, 0, "batch must clear after flush");
     assert_eq!(
         live.screen_drops.load(Ordering::Relaxed),
         3,
@@ -1164,10 +1163,9 @@ fn nat_alloc_fail_flushes_and_snapshots() {
     let mut counters = BatchCounters::default();
 
     for _ in 0..4 {
-        counters.touched = true;
-        counters.nat_alloc_fail += 1;
+        counters.cold().nat_alloc_fail += 1;
     }
-    assert_eq!(counters.nat_alloc_fail, 4);
+    assert_eq!(counters.cold_ref().nat_alloc_fail, 4);
     assert_eq!(
         live.nat_alloc_fail.load(Ordering::Relaxed),
         0,
@@ -1175,7 +1173,7 @@ fn nat_alloc_fail_flushes_and_snapshots() {
     );
 
     counters.flush(&live);
-    assert_eq!(counters.nat_alloc_fail, 0, "batch must clear after flush");
+    assert_eq!(counters.cold_ref().nat_alloc_fail, 0, "batch must clear after flush");
     assert_eq!(
         live.nat_alloc_fail.load(Ordering::Relaxed),
         4,
@@ -1189,6 +1187,117 @@ fn nat_alloc_fail_flushes_and_snapshots() {
         4,
         "snapshot must surface nat_alloc_fail for the wire bridge"
     );
+}
+
+#[test]
+fn batch_counters_hot_single_writer_and_cold_touched_gating() {
+    let live = BindingLiveState::new();
+    let mut counters = BatchCounters::default();
+
+    // Hot-only batch: all 14 hot counters flush via single-writer relaxed adds
+    // without touching cold_touched.
+    counters.touched = true;
+    counters.rx_packets = 64;
+    counters.rx_bytes = 64 * 1500;
+    counters.rx_batches = 1;
+    counters.metadata_packets = 64;
+    counters.validated_packets = 64;
+    counters.validated_bytes = 64 * 1500;
+    counters.forward_candidate_packets = 60;
+    counters.flowless_forward_packets = 4;
+    counters.flowless_forward_bytes = 4 * 1500;
+    counters.session_hits = 58;
+    counters.session_misses = 2;
+    counters.session_creates = 2;
+    counters.snat_packets = 10;
+    counters.dnat_packets = 5;
+    assert!(!counters.cold_touched);
+
+    counters.flush(&live);
+    let snap = live.snapshot();
+    assert_eq!(snap.rx_packets, 64);
+    assert_eq!(snap.rx_bytes, 64 * 1500);
+    assert_eq!(snap.rx_batches, 1);
+    assert_eq!(snap.metadata_packets, 64);
+    assert_eq!(snap.validated_packets, 64);
+    assert_eq!(snap.validated_bytes, 64 * 1500);
+    assert_eq!(snap.forward_candidate_packets, 60);
+    assert_eq!(snap.flowless_forward_packets, 4);
+    assert_eq!(snap.flowless_forward_bytes, 4 * 1500);
+    assert_eq!(snap.session_hits, 58);
+    assert_eq!(snap.session_misses, 2);
+    assert_eq!(snap.session_creates, 2);
+    assert_eq!(snap.snat_packets, 10);
+    assert_eq!(snap.dnat_packets, 5);
+
+    // Split RPC-inject counters sum cleanly into snapshot() without racing
+    // worker-owned single-writer counters.
+    live.inject_metadata_packets.fetch_add(3, Ordering::Relaxed);
+    live.inject_validated_packets.fetch_add(2, Ordering::Relaxed);
+    live.inject_validated_bytes.fetch_add(200, Ordering::Relaxed);
+    live.inject_forward_candidate_packets
+        .fetch_add(1, Ordering::Relaxed);
+    let snap2 = live.snapshot();
+    assert_eq!(snap2.metadata_packets, 67);
+    assert_eq!(snap2.validated_packets, 66);
+    assert_eq!(snap2.validated_bytes, 64 * 1500 + 200);
+    assert_eq!(snap2.forward_candidate_packets, 61);
+
+    // Cold mutation via `cold()` sets `cold_touched` and flushes cleanly.
+    counters.cold().policy_denied_packets += 7;
+    assert!(counters.cold_touched);
+    counters.flush(&live);
+    assert!(!counters.cold_touched);
+    assert_eq!(live.policy_denied_packets.load(Ordering::Relaxed), 7);
+}
+
+#[test]
+fn per_worker_purge_and_epoch_arrays_are_cache_line_padded_and_read_guarded() {
+    assert_eq!(
+        std::mem::size_of_val(&crate::afxdp::session_glue::INSTALL_TABLE_PURGE_NEEDED[0]),
+        64
+    );
+    assert_eq!(
+        std::mem::size_of_val(&crate::afxdp::session_glue::SESSION_DELETE_DROP_EPOCH[0]),
+        64
+    );
+    assert_eq!(
+        std::mem::size_of_val(&crate::afxdp::worker_queue::HA_TRANSITION_DEBT_EPOCH[0]),
+        64
+    );
+    assert_eq!(
+        std::mem::size_of_val(&crate::afxdp::worker_queue::SESSION_IMPORT_REPAIR_EPOCH[0]),
+        64
+    );
+
+    // Use a high worker index to avoid clashing with parallel tests on worker 0.
+    const TEST_WID: u32 = 61;
+    let _ = crate::afxdp::session_glue::take_install_table_purge_flag(TEST_WID);
+    assert!(!crate::afxdp::session_glue::has_install_table_purge_flag(
+        TEST_WID
+    ));
+    assert!(!crate::afxdp::session_glue::take_install_table_purge_flag(
+        TEST_WID
+    ));
+    crate::afxdp::session_glue::flag_install_table_purge(TEST_WID);
+    assert!(crate::afxdp::session_glue::has_install_table_purge_flag(
+        TEST_WID
+    ));
+    assert!(crate::afxdp::session_glue::take_install_table_purge_flag(
+        TEST_WID
+    ));
+    assert!(!crate::afxdp::session_glue::take_install_table_purge_flag(
+        TEST_WID
+    ));
+
+    let live = BindingLiveState::new();
+    assert!(!live.has_delta_loss());
+    assert!(!live.take_delta_loss());
+    live.set_delta_loss();
+    assert!(live.has_delta_loss());
+    assert!(live.take_delta_loss());
+    assert!(!live.has_delta_loss());
+    assert!(!live.take_delta_loss());
 }
 
 // #3343: record_screen_drop bumps BOTH the aggregate and the matching
@@ -1318,14 +1427,14 @@ fn syn_cookie_counters_hot_path_accumulate_in_batch() {
     let mut counters = BatchCounters::default();
 
     counters.touched = true;
-    counters.syn_cookie_challenges = 2;
-    counters.syn_cookie_secret_unavailable = 3;
-    counters.syn_cookie_syn_ack_sent = 5;
-    counters.syn_cookie_ack_rst_sent = 7;
-    counters.syn_cookie_reply_budget_drops = 11;
-    counters.syn_cookie_ack_valid = 13;
-    counters.syn_cookie_ack_invalid = 17;
-    counters.syn_cookie_bypass = 19;
+    counters.cold().syn_cookie_challenges = 2;
+    counters.cold().syn_cookie_secret_unavailable = 3;
+    counters.cold().syn_cookie_syn_ack_sent = 5;
+    counters.cold().syn_cookie_ack_rst_sent = 7;
+    counters.cold().syn_cookie_reply_budget_drops = 11;
+    counters.cold().syn_cookie_ack_valid = 13;
+    counters.cold().syn_cookie_ack_invalid = 17;
+    counters.cold().syn_cookie_bypass = 19;
 
     counters.flush(&live);
 

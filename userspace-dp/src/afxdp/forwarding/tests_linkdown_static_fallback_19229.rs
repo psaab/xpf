@@ -1282,7 +1282,7 @@ fn ha_peer_owned_reth_with_local_link_down_still_fabric_redirects_19229() {
     );
 
     let now_secs = monotonic_nanos() / 1_000_000_000;
-    let ha = Arc::new(ArcSwap::from_pointee(BTreeMap::from([(
+    let ha = Arc::new(EpochArcSwap::from_pointee(BTreeMap::from([(
         1,
         HAGroupRuntime {
             active: false,

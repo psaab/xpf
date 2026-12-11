@@ -86,7 +86,7 @@ pub(crate) struct SessionDomain {
     /// #9560: the coordinator's steering-row owner registry, the instance its workers claim
     /// rows in, so an HA delete racing a teardown or bringup sees their claims.
     pub(in crate::afxdp) steering_owners: Arc<crate::afxdp::bpf_map::SteeringRowOwners>,
-    pub(in crate::afxdp) rg_runtime: Arc<ArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
+    pub(in crate::afxdp) rg_runtime: Arc<EpochArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
     pub(in crate::afxdp) dynamic_neighbors: Arc<ShardedNeighborMap>,
     /// #9629: the HA leaf mutex (`HaState::ha_mutex`), shared — not copied —
     /// so the session fast path serializes against the locked path across the

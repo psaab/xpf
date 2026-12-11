@@ -35,6 +35,26 @@ use super::close_barrier::{
 // close_barrier.rs split (and run unchanged against older heads) name it.
 pub(super) use super::close_barrier::ClosePermitBarrier;
 
+/// Fast-path idle predicate for `run_session_housekeeping`. Returns `false`
+/// when no GC/expiry tick is due, no deferred sheds/conntrack deletes/overflows
+/// are pending, the close-permit barrier is idle, and the delta ring is empty.
+#[inline]
+pub(super) fn session_housekeeping_needed(
+    sessions: &crate::session::SessionTable,
+    deferred_expiry_overflow_deltas: &[SessionDelta],
+    close_barrier: &ClosePermitBarrier,
+    loop_now_ns: u64,
+) -> bool {
+    sessions.expiry_due(loop_now_ns)
+        || sessions.has_deferred_pressure_sheds()
+        || sessions.has_deferred_conntrack_deletes()
+        || !close_barrier.is_idle()
+        || !deferred_expiry_overflow_deltas.is_empty()
+        || sessions.has_pending_deltas()
+        || sessions.close_head_blocked()
+        || sessions.has_parked_close_cancellations()
+}
+
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 #[inline(never)]
 pub(super) fn run_session_housekeeping(
@@ -70,6 +90,14 @@ pub(super) fn run_session_housekeeping(
         &[SessionDelta],
     ),
 ) -> bool {
+    if !session_housekeeping_needed(
+        sessions,
+        deferred_expiry_overflow_deltas,
+        close_barrier,
+        loop_now_ns,
+    ) {
+        return false;
+    }
     // #2120: build the standby retention context so the wheel HOLDS
     // peer-synced sessions this node does not forward (restoring the
     // dead Go-GC `IsLocalPrimary` contract), self-heals them on RG
@@ -255,7 +283,9 @@ pub(super) fn run_session_housekeeping(
         shared_sessions,
         shared_owner_rg_indexes,
     );
-    sessions.defer_conntrack_deletes(deferred_conntrack_deletes);
+    if !deferred_conntrack_deletes.is_empty() {
+        sessions.defer_conntrack_deletes(deferred_conntrack_deletes);
+    }
     if local_expired > 0 {
         if let Some(binding) = bindings.first() {
             binding

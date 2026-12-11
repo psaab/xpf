@@ -220,12 +220,12 @@ fn admission_attempt_instrument_leaves_four_pinned_layout_values_unchanged_6304(
     );
     assert_eq!(
         std::mem::offset_of!(BindingLiveState, pending_tx_admitted),
-        2960,
-        "#19317: compiler-measured admission-counter offset"
+        2992,
+        "compiler-measured admission-counter offset after 4 inject_* u64 split counters"
     );
     assert_eq!(
         std::mem::offset_of!(BindingLiveState, delta_loss_pending),
-        3089,
-        "#19317: compiler-measured final-field offset"
+        3121,
+        "compiler-measured final-field offset after 4 inject_* u64 split counters"
     );
 }

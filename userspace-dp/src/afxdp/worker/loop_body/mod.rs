@@ -158,16 +158,7 @@ use pptp_drain::run_pptp_control_drain;
 // #13075 (D4-12): conntrack-refresh slice + fabric/WG drains extracted
 // from `worker_loop` (ct_slice.rs). Loop-local.
 mod ct_slice;
-use ct_slice::{PendingNeighTimer, run_ct_slice, run_pending_neigh_timer};
-
-// #13075 (D4-12): delta-loss resync + stale-session sweeps extracted
-// from `worker_loop` (delta_recovery.rs). Loop-local.
-
-// #13075 (D4-12): PPTP control-inbox drain extracted from `worker_loop`
-// (pptp_drain.rs). Loop-local.
-
-// #13075 (D4-12): conntrack-refresh slice + fabric/WG drains extracted
-// from `worker_loop` (ct_slice.rs). Loop-local.
+use ct_slice::{PendingNeighTimer, ct_slice_needed, run_ct_slice, run_pending_neigh_timer};
 
 // #13075 (D4-12): the 1,243 LOC of inline #[cfg(test)] modules that used
 // to trail this file live in tests.rs (excluded from the audit LOC count
@@ -382,6 +373,7 @@ pub(crate) fn worker_loop(
     // the loop body below is textually unchanged.
     let setup::WorkerLoopSetup {
         ha_startup_grace_until_secs,
+        mut epochs,
         mut validation,
         mut forwarding,
         mut cos_owner_worker_by_queue,
@@ -641,6 +633,12 @@ pub(crate) fn worker_loop(
     // never before a pre-sweep `continue` such as `run_session_housekeeping`.
     let mut rx_poll_epoch: u64 = 0;
     let mut last_debug_state_check_ns: u64 = wr_last_loop_ns;
+    let (mut ha_runtime, mut ha_epoch) = ha_state.load_initial();
+    let mut forwarding_active_rgs = ForwardingActiveRgs::default();
+    let mut forwarding_active_rgs_secs: u64 = u64::MAX;
+    let mut cached_wg_uncovered_queue = None;
+    let mut cached_ipsec_queue = None;
+    let mut passive_tx_spins: u32 = 0;
     while !stop.load(Ordering::Relaxed) {
         let loop_now_ns = monotonic_nanos();
         // #5468: reset the per-drain-cycle aggregate lossless-wedge latch. It is
@@ -836,26 +834,24 @@ pub(crate) fn worker_loop(
         }
         let loop_now_secs = loop_now_ns / 1_000_000_000;
         let mut rebuild_cos_fast_interfaces = false;
-        // #19034 (R4 review of b5a55949e3): the tick's neighbor-epoch
-        // snapshot is taken BEFORE the view load, inside
-        // `snapshot_epochs_then_refresh_view` (see there), and every
-        // descriptor of the tick stamps from it.
-        // #6592: ONE load for both halves. The coordinator publishes
-        // validation and forwarding in a single `RuntimeView`, so whichever
-        // view this observes gives a coherent pair — neither torn orientation
-        // is reachable. Still read BEFORE the CoS map Arcs below (#5166), and
-        // still #1188-short-circuited on the forwarding Arc — see
-        // `refresh_runtime_view`.
-        let (tick_neighbor_epochs, new_forwarding_opt, live_validation) =
-            snapshot_epochs_then_refresh_view(&dynamic_neighbors, &forwarding, &shared_runtime, || {}, |view| {
+        // #19034: snapshot neighbor epochs BEFORE checking the runtime-view
+        // epoch. If a publish-then-bump writer's neighbor bump is observed in
+        // `fast_epochs`, Release/Acquire transitivity guarantees
+        // `shared_runtime.epoch()` observes the new epoch and enters the full
+        // `snapshot_epochs_then_refresh_view` refresh below.
+        let (tick_neighbor_epochs, new_forwarding_opt, live_validation) = {
+            let fast_epochs = dynamic_neighbors.snapshot_shard_epochs();
+            let cur_runtime_epoch = shared_runtime.epoch();
+            let ipsec_pending = ipsec_inner_transport.as_ref().is_some_and(|t| {
+                t.has_pending_work_cached(worker_id, &mut cached_ipsec_queue, &mut epochs.ipsec_queues)
+            });
+            if cur_runtime_epoch != epochs.runtime_view || ipsec_pending {
+                epochs.runtime_view = cur_runtime_epoch;
+                snapshot_epochs_then_refresh_view(&dynamic_neighbors, &forwarding, &shared_runtime, || {}, |view| {
                 let Some(transport) = ipsec_inner_transport.as_ref() else {
                     return;
                 };
-                // #15151 (B12-03): skip the whole D11 block on an idle
-                // iteration — atomic pending counters only, zero shared
-                // locks (the drains also gate internally, this avoids
-                // even their call/branch cost and documents the gate).
-                if !transport.has_pending_work(worker_id) {
+                if !ipsec_pending {
                     return;
                 }
                 let taken = transport.drain_worker(worker_id, &mut ipsec_inner_batch);
@@ -981,7 +977,11 @@ pub(crate) fn worker_loop(
                 } else {
                     ipsec_inner_completions.clear();
                 }
-            });
+                })
+            } else {
+                (fast_epochs, None, validation)
+            }
+        };
         for binding in bindings.iter_mut() {
             binding.tick_neighbor_epochs = Some(tick_neighbor_epochs);
         }
@@ -1065,24 +1065,20 @@ pub(crate) fn worker_loop(
                 cos_sojourn_peaks.clear_unacked_peaks();
                 rebuild_cos_fast_interfaces = true;
             }
+            epochs.fabrics = 0;
         }
-        if let Some(new_x) = load_arc_if_changed(&mirror_targets, &shared_mirror_targets) {
+        if let Some(new_x) = shared_mirror_targets.load_if_epoch_changed(&mut epochs.mirror_targets) {
             mirror_targets = new_x;
         }
-        if let Some(new_x) = load_arc_if_changed(
-            &cos_owner_worker_by_queue,
-            &shared_cos_owner_worker_by_queue,
-        ) {
+        if let Some(new_x) = shared_cos_owner_worker_by_queue.load_if_epoch_changed(&mut epochs.cos_owner_worker) {
             cos_owner_worker_by_queue = new_x;
             rebuild_cos_fast_interfaces = true;
         }
-        if let Some(new_x) =
-            load_arc_if_changed(&cos_owner_live_by_queue, &shared_cos_owner_live_by_queue)
-        {
+        if let Some(new_x) = shared_cos_owner_live_by_queue.load_if_epoch_changed(&mut epochs.cos_owner_live) {
             cos_owner_live_by_queue = new_x;
             rebuild_cos_fast_interfaces = true;
         }
-        if let Some(new_x) = load_arc_if_changed(&cos_shared_root_leases, &shared_cos_root_leases) {
+        if let Some(new_x) = shared_cos_root_leases.load_if_epoch_changed(&mut epochs.cos_root_leases) {
             for binding in bindings.iter_mut() {
                 release_all_cos_root_leases(binding);
                 release_all_cos_queue_leases(binding);
@@ -1090,32 +1086,18 @@ pub(crate) fn worker_loop(
             cos_shared_root_leases = new_x;
             rebuild_cos_fast_interfaces = true;
         }
-        if let Some(new_x) =
-            load_arc_if_changed(&cos_shared_exact_backlogs, &shared_cos_exact_backlogs)
-        {
+        if let Some(new_x) = shared_cos_exact_backlogs.load_if_epoch_changed(&mut epochs.cos_exact_backlogs) {
             cos_shared_exact_backlogs = new_x;
             rebuild_cos_fast_interfaces = true;
         }
-        if let Some(new_x) = load_arc_if_changed(&cos_shared_queue_leases, &shared_cos_queue_leases)
-        {
+        if let Some(new_x) = shared_cos_queue_leases.load_if_epoch_changed(&mut epochs.cos_queue_leases) {
             for binding in bindings.iter_mut() {
                 release_all_cos_queue_leases(binding);
             }
             cos_shared_queue_leases = new_x;
             rebuild_cos_fast_interfaces = true;
         }
-        if let Some(new_x) = load_arc_if_changed(
-            &cos_shared_queue_vtime_floors,
-            &shared_cos_queue_vtime_floors,
-        ) {
-            // #917: Arc-replacement of the V_min floors map.
-            // Each shared_exact queue's per-worker slots default
-            // to NOT_PARTICIPATING in the new Arc. Workers will
-            // re-publish their committed vtime on the next
-            // commit-boundary publish; until then peers reading
-            // this slot see "not participating" and skip it in
-            // V_min reduction (per plan §3.4 / §3.7 lifecycle
-            // rules).
+        if let Some(new_x) = shared_cos_queue_vtime_floors.load_if_epoch_changed(&mut epochs.cos_queue_vtime_floors) {
             cos_shared_queue_vtime_floors = new_x;
             rebuild_cos_fast_interfaces = true;
         }
@@ -1155,7 +1137,10 @@ pub(crate) fn worker_loop(
                 }
             }
         }
-        let ha_runtime = ha_state.load();
+        if let Some(new_ha) = ha_state.load_if_epoch_changed(&mut ha_epoch) {
+            ha_runtime = new_ha;
+            forwarding_active_rgs_secs = u64::MAX;
+        }
         // Only apply commands when pending — avoids lock overhead on
         // every loop iteration in the common (empty-queue) case.
         // #1807: a poisoned mutex is recovered (and the poison cleared)
@@ -1372,13 +1357,10 @@ pub(crate) fn worker_loop(
             }
         }
         heartbeat.store(loop_now_ns, Ordering::Relaxed);
-        // #13075: the housekeeping fn cannot see the loop-local flush
-        // macro, so it flushes through this closure over
-        // flush_session_deltas_loop (the macro as a fn). Sessions/bindings
-        // arrive per call from the housekeeping fn — capturing them here
-        // would conflict with passing them to that same call.
-        let forwarding_for_flush = forwarding.clone();
-        let mut flush_deltas = |sessions: &mut crate::session::SessionTable,
+        // Zero-clone borrow: `forwarding_ref` is passed at each flush call so
+        // `run_ct_slice(&mut forwarding)` stays disjoint without an Arc::clone.
+        let mut flush_deltas = |forwarding_ref: &ForwardingState,
+                                sessions: &mut crate::session::SessionTable,
                                 bindings: &mut [BindingWorker],
                                 wedged: &mut bool,
                                 deltas: &[SessionDelta]| {
@@ -1396,7 +1378,7 @@ pub(crate) fn worker_loop(
                 &peer_worker_commands,
                 &worker_commands_by_id,
                 &event_stream,
-                forwarding_for_flush.as_ref(),
+                forwarding_ref,
                 &shared_runtime,
                 wedged,
                 &mut worker_bulk_lossless_wedged,
@@ -1406,45 +1388,38 @@ pub(crate) fn worker_loop(
                 deltas,
             );
         };
-        // #13075: expiry/GC housekeeping (HA retention ctx, expiry walk,
-        // PPTP forget, seed retirement, reap, close-delta drain) lives in
-        // housekeeping.rs. `true` = deferred cleanup: skip the rest of
-        // this tick (the old in-block `continue` sites). #19026: `true` is
-        // returned only inside the bounded close-permit barrier; past it the
-        // tick falls through to RX while the close keeps retrying here.
-        if run_session_housekeeping(
-            &mut sessions,
-            &mut bindings,
-            &binding_lookup,
-            forwarding.as_ref(),
-            &ha_runtime,
-            loop_now_ns,
-            loop_now_secs,
-            &rg_epochs,
-            session_map.handle(),
-            conntrack_v4_fd,
-            conntrack_v6_fd,
-            worker_id,
-            &worker_commands_by_id,
-            &pptp_control,
-            worker_commands_by_id.get(&worker_id),
-            &peer_worker_commands,
-            &shared_sessions,
-            &shared_nat_sessions,
-            &shared_forward_wire_sessions,
-            &shared_owner_rg_indexes,
-            &shared_runtime,
-            &mut worker_lossless_wedged,
-            &mut shared_recycles,
-            &mut deferred_expiry_overflow_deltas,
-            &mut close_permit_barrier,
-            &mut flush_deltas,
-        ) {
-            continue;
+        if housekeeping::session_housekeeping_needed(&sessions, &deferred_expiry_overflow_deltas, &close_permit_barrier, loop_now_ns) {
+            if run_session_housekeeping(
+                &mut sessions,
+                &mut bindings,
+                &binding_lookup,
+                forwarding.as_ref(),
+                &ha_runtime,
+                loop_now_ns,
+                loop_now_secs,
+                &rg_epochs,
+                session_map.handle(),
+                conntrack_v4_fd,
+                conntrack_v6_fd,
+                worker_id,
+                &worker_commands_by_id,
+                &pptp_control,
+                worker_commands_by_id.get(&worker_id),
+                &peer_worker_commands,
+                &shared_sessions,
+                &shared_nat_sessions,
+                &shared_forward_wire_sessions,
+                &shared_owner_rg_indexes,
+                &shared_runtime,
+                &mut worker_lossless_wedged,
+                &mut shared_recycles,
+                &mut deferred_expiry_overflow_deltas,
+                &mut close_permit_barrier,
+                &mut |s, b, w, d| flush_deltas(forwarding.as_ref(), s, b, w, d),
+            ) {
+                continue;
+            }
         }
-        // #13075: PPTP control-inbox drain (pptp_drain.rs), immediately
-        // after the expiry housekeeping above — see that file for the
-        // #7699 placement contract.
         run_pptp_control_drain(
             &pptp_control,
             &mut sessions,
@@ -1455,27 +1430,34 @@ pub(crate) fn worker_loop(
             forwarding.pptp_enabled(),
             forwarding.pptp_epoch,
         );
-        // #13075: conntrack-refresh slice + fabric/WG drains (ct_slice.rs).
-        run_ct_slice(
-            &mut sessions,
-            &mut forwarding,
-            loop_now_ns,
-            conntrack_v4_fd,
-            conntrack_v6_fd,
-            &mut ct_refresh_cursor,
-            &mut ct_cycle_start_ns,
-            &mut last_ct_slice_ns,
-            &mut wr_counters.session_volume_high_water,
-            &shared_fabrics,
-            &wg_uncovered_queues,
-            &mut wg_uncovered_batch,
-            worker_id,
-            &shared_sessions,
-            &shared_forward_wire_sessions,
-            &shared_owner_rg_indexes,
-            &mut established_shared_cursor,
-            &mut pending_stage_counts,
-        );
+        if ct_slice_needed(
+            ct_refresh_cursor, established_shared_cursor, &pending_stage_counts,
+            ct_cycle_start_ns, last_ct_slice_ns, loop_now_ns,
+            &shared_fabrics, &mut epochs.fabrics, &wg_uncovered_queues,
+            &mut epochs.wg_uncovered, &mut cached_wg_uncovered_queue,
+            &wg_uncovered_batch, worker_id,
+        ) {
+            run_ct_slice(
+                &mut sessions,
+                &mut forwarding,
+                loop_now_ns,
+                conntrack_v4_fd,
+                conntrack_v6_fd,
+                &mut ct_refresh_cursor,
+                &mut ct_cycle_start_ns,
+                &mut last_ct_slice_ns,
+                &mut wr_counters.session_volume_high_water,
+                &shared_fabrics,
+                &wg_uncovered_queues,
+                &mut wg_uncovered_batch,
+                worker_id,
+                &shared_sessions,
+                &shared_forward_wire_sessions,
+                &shared_owner_rg_indexes,
+                &mut established_shared_cursor,
+                &mut pending_stage_counts,
+            );
+        }
         // #16217 (FZDiag28, part b): timer-driven pending-neighbor retry
         // at the same 100 ms cadence, packet-independent: a parked
         // representative dispatches within one cadence of its hop
@@ -1553,7 +1535,10 @@ pub(crate) fn worker_loop(
                 loop_now_secs,
                 ha_startup_grace_until_secs,
                 &forwarding,
-                ha_runtime.as_ref(),
+                &mut ha_runtime,
+                &mut ha_epoch,
+                &mut forwarding_active_rgs,
+                &mut forwarding_active_rgs_secs,
                 &ha_state,
                 &dynamic_neighbors,
                 &pptp_control,
@@ -1652,73 +1637,62 @@ pub(crate) fn worker_loop(
             );
             last_cos_status_ns = loop_now_ns;
         }
-        // #13075: delta-loss resync + delete-drop/install-table sweeps
-        // in delta_recovery.rs. `true` = deferred cleanup: skip tick.
-        if run_delta_recovery(
-            &mut sessions,
-            &mut bindings,
-            &binding_lookup,
-            forwarding.as_ref(),
-            validation.fib_generation,
-            worker_id,
-            loop_now_ns,
-            conntrack_v4_fd,
-            conntrack_v6_fd,
-            &peer_worker_commands,
-            worker_export.is_none(),
-            session_map.handle(),
-            &shared_sessions,
-            &shared_nat_sessions,
-            &shared_forward_wire_sessions,
-            &shared_owner_rg_indexes,
-            &mut last_delete_drop_epoch,
-            &mut delete_drop_sweep,
-            &mut install_table_purge,
-            &mut shared_recycles,
-            &shared_runtime,
-            &mut worker_lossless_wedged,
-            &mut flush_deltas,
-        ) {
-            continue;
+        if delta_recovery::delta_recovery_needed(&sessions, &bindings, worker_id, last_delete_drop_epoch, &delete_drop_sweep, &install_table_purge) {
+            if run_delta_recovery(
+                &mut sessions,
+                &mut bindings,
+                &binding_lookup,
+                forwarding.as_ref(),
+                validation.fib_generation,
+                worker_id,
+                loop_now_ns,
+                conntrack_v4_fd,
+                conntrack_v6_fd,
+                &peer_worker_commands,
+                worker_export.is_none(),
+                session_map.handle(),
+                &shared_sessions,
+                &shared_nat_sessions,
+                &shared_forward_wire_sessions,
+                &shared_owner_rg_indexes,
+                &mut last_delete_drop_epoch,
+                &mut delete_drop_sweep,
+                &mut install_table_purge,
+                &mut shared_recycles,
+                &shared_runtime,
+                &mut worker_lossless_wedged,
+                &mut |s, b, w, d| flush_deltas(forwarding.as_ref(), s, b, w, d),
+            ) {
+                continue;
+            }
         }
-        // #9856 M2c: multi-pass resumable CommandExport. New commands adopt
-        // (overwrite: single-window invariant — concurrent kicks never reach
-        // here, coordinator BUSY); an in-progress window resumes. Every active
-        // pass drains first so the ring starts empty, then runs ONE budgeted
-        // slice: direct conversion into the worker's export buffer (the
-        // control leg) + paced ring+flush echo (binding/recent consumers still
-        // run; the event-stream HA/RT_FLOW echo is suppressed for CommandExport
-        // provenance per #9630). Backpressure (Full), emit cap, slice
-        // budget, or deadline pauses WITHOUT advancing past the failed slot;
-        // completion acks and clears.
-        // #13075: #9856 CommandExport slice + steady-state delta drain
-        // in export_slice.rs. (skip_tick, did_work_delta): skip_tick is
-        // the old in-block `continue`; did_work_delta marks export work.
-        let (skip_export_tick, export_did_work) = run_export_slice(
-            &mut sessions,
-            &mut bindings,
-            &binding_lookup,
-            forwarding.as_ref(),
-            &mut worker_export,
-            export_window_sequences,
-            export_owner_rgs,
-            export_kick_epoch,
-            &export_buffer,
-            &mut export_echo_scratch,
-            &mut shared_recycles,
-            &shared_runtime,
-            &shared_sessions,
-            &shared_owner_rg_indexes,
-            &session_export_ack,
-            worker_id,
-            &mut flush_deltas,
-            &mut worker_lossless_wedged,
-        );
-        if export_did_work {
-            did_work = true;
-        }
-        if skip_export_tick {
-            continue;
+        if worker_export.is_some() || !export_window_sequences.is_empty() || sessions.has_pending_deltas() {
+            let (skip_export_tick, export_did_work) = run_export_slice(
+                &mut sessions,
+                &mut bindings,
+                &binding_lookup,
+                forwarding.as_ref(),
+                &mut worker_export,
+                export_window_sequences,
+                export_owner_rgs,
+                export_kick_epoch,
+                &export_buffer,
+                &mut export_echo_scratch,
+                &mut shared_recycles,
+                &shared_runtime,
+                &shared_sessions,
+                &shared_owner_rg_indexes,
+                &session_export_ack,
+                worker_id,
+                &mut |s, b, w, d| flush_deltas(forwarding.as_ref(), s, b, w, d),
+                &mut worker_lossless_wedged,
+            );
+            if export_did_work {
+                did_work = true;
+            }
+            if skip_export_tick {
+                continue;
+            }
         }
         // #9856: tombstones are useful only while an export window is active.
         // Drop idle removals every tick so terminal-session churn cannot retain
@@ -1884,11 +1858,24 @@ pub(crate) fn worker_loop(
         }
         if did_work {
             idle_iters = 0;
+            if did_real_work {
+                passive_tx_spins = 0;
+            } else {
+                passive_tx_spins = passive_tx_spins.saturating_add(1);
+                std::hint::spin_loop();
+                if passive_tx_spins >= 32
+                    && (passive_tx_spins & 31) == 0
+                    && bindings.iter().any(|b| b.tx_pipeline.outstanding_tx > 0)
+                {
+                    std::thread::yield_now();
+                }
+            }
             // #869: classify this iteration for next-loop-top accounting.
             wr_state = WorkerRuntimeState::Active;
             wr_counters.work_loops = wr_counters.work_loops.wrapping_add(1);
             continue;
         }
+        passive_tx_spins = 0;
         idle_iters = idle_iters.saturating_add(1);
         wr_counters.idle_loops = wr_counters.idle_loops.wrapping_add(1);
         match poll_mode {
