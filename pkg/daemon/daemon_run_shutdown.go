@@ -779,10 +779,9 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 		})
 	}
 
-	// Stop hardware flow-steering balancer and remove daemon-managed ntuple rules.
-	budget.runStep("flow-steering-stop", shutdownFlowSteeringStopCap, 0, func() {
-		d.stopFlowSteering()
-	})
+	// Stop hardware flow-steering balancer and remove daemon-managed ntuple rules (#19108).
+	flowSteerOK := d.stopFlowSteeringWithBudget(budget.stepBudget(shutdownFlowSteeringStopCap, 0))
+	budget.observe("flow-steering-stop", flowSteerOK)
 
 	// #801 B2 / #7619 / #17014: restore host-scope tunables and RSS tables
 	// within the remaining budget so a hung ethtool cannot trigger SIGKILL.

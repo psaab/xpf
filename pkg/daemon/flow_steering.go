@@ -15,28 +15,34 @@
 //
 // Design invariants:
 //   - Capability-probed per interface via `ethtool -k` / `-K` / `-n` — never
-//     gated on driver name (#9040). Unsupported / fixed-off interfaces cache
-//     unsupported and incur zero further ethtool or status-socket work.
+//     gated on driver name (#9040). Permanent unsupported interfaces cache
+//     unsupported and incur zero further ethtool or status-socket work;
+//     transient probe failures retry with exponential backoff.
 //   - Scoped strictly to the userspace-dp binding allowlist (`rssAllowed`),
 //     matching `reapplyRSSIndirection`.
+//   - Never holds stateMu across `ethtool` subprocesses or `Status()` calls;
+//     `Reconcile()` is strictly O(1)/in-memory so `d.applySem` can never wedge.
+//   - Deduplicates 1 Hz cached `Manager.Status()` snapshots via measurement /
+//     observation sequence + helper PID, and skips GC/rebalancing on stale,
+//     unarmed, link-cycle, or truncated snapshots.
 //   - Never passes `vlan <id>` to `ethtool -N` (mlx5_core rejects `vlan` with
 //     EINVAL and parses inner L3/L4 automatically on the parent physical netdev).
 //   - Tracks only rule IDs installed by this balancer (capped at 128 per
-//     interface) and deletes ONLY daemon-owned rules on flow GC, interface
-//     removal, kill switch, or daemon shutdown.
+//     interface) and deletes ONLY daemon-owned rules on flow GC, unbound/shrink
+//     purge, ineffective-rule eviction, interface removal, kill switch, or
+//     bounded daemon shutdown (#19108).
 package daemon
 
 import (
 	"context"
 	"errors"
 	"log/slog"
-	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/psaab/xpf/pkg/dataplane"
@@ -44,36 +50,26 @@ import (
 )
 
 const (
-	flowSteerTickInterval     = 250 * time.Millisecond
-	flowSteerElephantBPS      = 50_000_000.0 // 50 Mbps
-	flowSteerCooldown         = 5 * time.Second
-	flowSteerMigrationGrace   = 3 * flowSteerTickInterval
-	flowSteerMissedTicksGC    = 4 // ~1s absent from FlowWorkerMap
-	flowSteerMaxRulesPerIface = 128
-	flowSteerCPUSatHigh       = 0.80
-	flowSteerCPUSatLow        = 0.65
+	flowSteerTickInterval          = 250 * time.Millisecond
+	flowSteerElephantBPS           = 50_000_000.0 // 50 Mbps
+	flowSteerCooldown              = 5 * time.Second
+	flowSteerMigrationGraceSnaps   = 3                       // survives first target appearance + first target delta
+	flowSteerMigrationGraceMaxWall = 3500 * time.Millisecond // wall-clock upper bound (~3.5s)
+	flowSteerMissedTicksGC         = 4                       // 4 distinct snapshots absent from FlowWorkerMap
+	flowSteerMaxRulesPerIface      = 128
+	flowSteerMaxDeleteRetries      = 5
+	flowSteerProbeBackoffInit      = 2 * time.Second
+	flowSteerProbeBackoffMax       = 30 * time.Second
+	flowSteerInstallBackoffInit    = 2 * time.Second
+	flowSteerInstallBackoffMax     = 30 * time.Second
+	flowSteerNoSpaceBackoffInit    = 10 * time.Second
+	flowSteerNoSpaceBackoffMax     = 60 * time.Second
+	flowSteerDeleteRetryInit       = 250 * time.Millisecond
+	flowSteerDeleteRetryMax        = 4 * time.Second
+	flowSteerIneffectiveBackoff    = 60 * time.Second
 )
 
 var errFlowSteerNoUserspaceDP = errors.New("userspace dataplane unavailable")
-
-// flowSteerExecutor abstracts ethtool invocation and sysfs RX-queue
-// enumeration so unit tests can inject a deterministic fake without touching
-// the real ethtool binary or sysfs (mirroring rssExecutor in rss_indirection.go).
-type flowSteerExecutor interface {
-	runEthtool(args ...string) ([]byte, error)
-	readQueueCount(iface string) (int, error)
-}
-
-// realFlowSteerExecutor is the production implementation of flowSteerExecutor.
-type realFlowSteerExecutor struct{}
-
-func (realFlowSteerExecutor) runEthtool(args ...string) ([]byte, error) {
-	return runCommandTimeout("ethtool", args...)
-}
-
-func (realFlowSteerExecutor) readQueueCount(iface string) (int, error) {
-	return (realRSSExecutor{}).readQueueCount(iface)
-}
 
 // userspaceStatusProvider matches the userspace dataplane adapter's live
 // Status() method without pulling concrete adapter types into daemon internals.
@@ -85,32 +81,6 @@ type userspaceStatusProvider interface {
 // Returning errFlowSteerNoUserspaceDP indicates no userspace dataplane is
 // currently active (silent no-op).
 type flowSteerStatusFn func() (dpuserspace.ProcessStatus, error)
-
-// flowSteerTuple is a validated, canonical pre-NAT ingress 5-tuple suitable
-// for an `ethtool -N` hardware ntuple rule.
-type flowSteerTuple struct {
-	flowType string // "tcp4", "udp4", "tcp6", "udp6"
-	srcIP    string
-	dstIP    string
-	srcPort  uint16
-	dstPort  uint16
-}
-
-func flowSteerTupleLess(a, b flowSteerTuple) bool {
-	if a.flowType != b.flowType {
-		return a.flowType < b.flowType
-	}
-	if a.srcIP != b.srcIP {
-		return a.srcIP < b.srcIP
-	}
-	if a.dstIP != b.dstIP {
-		return a.dstIP < b.dstIP
-	}
-	if a.srcPort != b.srcPort {
-		return a.srcPort < b.srcPort
-	}
-	return a.dstPort < b.dstPort
-}
 
 type flowSteerBaselineKey struct {
 	iface   string
@@ -129,34 +99,37 @@ type flowSteerWorkerSample struct {
 	activeNS uint64
 }
 
-type managedFlowRule struct {
-	ruleID      uint32
-	targetQueue uint32
-	steeredAt   time.Time
-	missedTicks int
-}
-
-type activeElephant struct {
-	tuple         flowSteerTuple
-	queueID       uint32
-	rateBPS       float64
-	observedBytes uint64
-}
-
-type plannedSteerMove struct {
-	fromQueue uint32
-	toQueue   uint32
-	tuple     flowSteerTuple
-}
-
-type ntupleFeatureState uint8
+type flowSteerProbeStatus uint8
 
 const (
-	ntupleFeatureUnknown ntupleFeatureState = iota
-	ntupleFeatureOn
-	ntupleFeatureOff
-	ntupleFeatureFixedOff
+	flowSteerProbeUnknown flowSteerProbeStatus = iota
+	flowSteerProbeSupported
+	flowSteerProbeUnsupportedPermanent
+	flowSteerProbeTransientFail
 )
+
+type flowSteerProbeEntry struct {
+	status      flowSteerProbeStatus
+	failures    int
+	nextAttempt time.Time
+}
+
+type flowSteerBackoffEntry struct {
+	failures    int
+	nextAttempt time.Time
+}
+
+type pendingRuleDelete struct {
+	iface       string
+	ruleID      uint32
+	retries     int
+	nextAttempt time.Time
+}
+
+type ifaceMoveBatch struct {
+	iface string
+	moves []plannedSteerMove
+}
 
 // flowSteeringBalancer periodically inspects userspace-dp FlowWorkerMap and
 // WorkerRuntime snapshots and installs/GCs hardware `ethtool -N` ntuple rules
@@ -171,24 +144,41 @@ type flowSteeringBalancer struct {
 	// shutdown immediately without contending on stateMu.
 	stopped atomic.Bool
 
+	// reconcileCh wakes the background goroutine immediately when Reconcile
+	// updates desired config or queues rule deletions (buffered depth 1).
+	reconcileCh chan struct{}
+
 	// lifecycleMu guards goroutine start/cancel/join state only. Never nested
-	// with stateMu.
+	// with stateMu. `done` is intentionally retained after Cancel/Stop so any
+	// concurrent Stop caller still waits on the same goroutine exit channel.
 	lifecycleMu sync.Mutex
 	started     bool
 	cancel      context.CancelFunc
 	done        chan struct{}
 
-	// stateMu guards configuration, capability cache, rate baselines, and
-	// managed hardware rules. Never held across statusFn() or goroutine joins.
+	// stateMu guards configuration, capability cache, rate baselines, pending
+	// deletions, and managed hardware rules. NEVER held across `ethtool`
+	// subprocesses, `statusFn()`, or goroutine joins.
 	stateMu           sync.Mutex
+	configGen         uint64
 	enabled           bool
 	workers           int
 	allowed           []string
-	ifaceCap          map[string]bool
+	ifaceProbe        map[string]flowSteerProbeEntry
+	installBackoff    map[string]flowSteerBackoffEntry
+	ineffectiveUntil  map[string]map[flowSteerTuple]time.Time
 	prevBytes         map[flowSteerBaselineKey]flowSteerBaseline
 	prevWorkerRuntime map[uint32]flowSteerWorkerSample
 	lastWorkerCPU     map[uint32]float64
+	workerCPUEpoch    uint64
+	lastCPUMoveEpoch  map[string]map[uint32]uint64
+	lastStatusPID     int
+	lastStatusHasMeas bool
+	lastStatusMeasSeq uint64
+	lastStatusObsSeq  uint64
+	statusSnapCount   uint64
 	managedRules      map[string]map[flowSteerTuple]*managedFlowRule
+	pendingDeletes    []pendingRuleDelete
 }
 
 func newFlowSteeringBalancer(execer flowSteerExecutor, statusFn flowSteerStatusFn) *flowSteeringBalancer {
@@ -200,10 +190,14 @@ func newFlowSteeringBalancer(execer flowSteerExecutor, statusFn flowSteerStatusF
 		statusFn:          statusFn,
 		nowFn:             time.Now,
 		tickInterval:      flowSteerTickInterval,
-		ifaceCap:          make(map[string]bool),
+		reconcileCh:       make(chan struct{}, 1),
+		ifaceProbe:        make(map[string]flowSteerProbeEntry),
+		installBackoff:    make(map[string]flowSteerBackoffEntry),
+		ineffectiveUntil:  make(map[string]map[flowSteerTuple]time.Time),
 		prevBytes:         make(map[flowSteerBaselineKey]flowSteerBaseline),
 		prevWorkerRuntime: make(map[uint32]flowSteerWorkerSample),
 		lastWorkerCPU:     make(map[uint32]float64),
+		lastCPUMoveEpoch:  make(map[string]map[uint32]uint64),
 		managedRules:      make(map[string]map[flowSteerTuple]*managedFlowRule),
 	}
 }
@@ -213,6 +207,16 @@ func (b *flowSteeringBalancer) now() time.Time {
 		return b.nowFn()
 	}
 	return time.Now()
+}
+
+func (b *flowSteeringBalancer) signalReconcile() {
+	if b == nil || b.reconcileCh == nil {
+		return
+	}
+	select {
+	case b.reconcileCh <- struct{}{}:
+	default:
+	}
 }
 
 // Start launches the periodic rebalancing loop bound to parentCtx if it is not
@@ -244,8 +248,10 @@ func (b *flowSteeringBalancer) Start(parentCtx context.Context) {
 			select {
 			case <-ctx.Done():
 				return
+			case <-b.reconcileCh:
+				b.tick(ctx)
 			case <-ticker.C:
-				b.tick()
+				b.tick(ctx)
 			}
 		}
 	}()
@@ -260,69 +266,137 @@ func (b *flowSteeringBalancer) Cancel() {
 	b.stopped.Store(true)
 	b.lifecycleMu.Lock()
 	cancel := b.cancel
+	b.cancel = nil
 	b.lifecycleMu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
 }
 
-// Stop cancels and joins the background goroutine and deletes all
-// daemon-managed `ethtool -N` rules across all interfaces. Idempotent.
+// Stop cancels, joins, and cleans up all daemon-managed hardware rules within
+// shutdownFlowSteeringStopCap. Idempotent.
 func (b *flowSteeringBalancer) Stop() {
 	if b == nil {
 		return
+	}
+	b.StopWithBudget(shutdownFlowSteeringStopCap)
+}
+
+// StopWithBudget cancels the background goroutine, joins it, and deletes all
+// daemon-managed `ethtool -N` rules strictly within budget (#19108). Returns
+// true iff both goroutine join and rule cleanup finished before the deadline.
+// Keeps b.done intact so concurrent Stop callers never return before exit.
+func (b *flowSteeringBalancer) StopWithBudget(budget time.Duration) bool {
+	if b == nil {
+		return true
 	}
 	b.stopped.Store(true)
 	b.lifecycleMu.Lock()
 	cancel := b.cancel
 	done := b.done
 	b.cancel = nil
-	b.done = nil
-	b.started = false
 	b.lifecycleMu.Unlock()
 
 	if cancel != nil {
 		cancel()
 	}
-	if done != nil {
-		<-done
+	if budget <= 0 {
+		return false
 	}
 
+	deadline := time.Now().Add(budget)
+	if done != nil {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return false
+		}
+		timer := time.NewTimer(rem)
+		select {
+		case <-done:
+			timer.Stop()
+		case <-timer.C:
+			return false
+		}
+	}
+
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return false
+	}
+
+	// Snapshot and clear all managed + pending rules under stateMu, then run
+	// ethtool deletions off-lock under the remaining shutdown budget.
 	b.stateMu.Lock()
-	defer b.stateMu.Unlock()
-	b.deleteAllManagedRulesLocked()
+	toDelete := b.collectAllDeletesLocked()
 	b.enabled = false
 	b.workers = 0
 	b.allowed = nil
 	clear(b.prevBytes)
 	clear(b.prevWorkerRuntime)
 	clear(b.lastWorkerCPU)
+	clear(b.lastCPUMoveEpoch)
+	b.stateMu.Unlock()
+
+	if len(toDelete) == 0 {
+		return true
+	}
+
+	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), rem)
+	defer cleanupCancel()
+	for _, del := range toDelete {
+		if cleanupCtx.Err() != nil {
+			return false
+		}
+		out, err := b.execer.runEthtool(cleanupCtx, "-N", del.iface, "delete", strconv.FormatUint(uint64(del.ruleID), 10))
+		if err != nil {
+			if isExecNotFound(err) {
+				slog.Warn("flow-steering: ethtool binary not found during shutdown cleanup", "iface", del.iface)
+				return true
+			}
+			if !isEthtoolRuleAbsent(err, out) {
+				slog.Warn("flow-steering: failed to delete ntuple rule during shutdown cleanup",
+					"iface", del.iface, "rule_id", del.ruleID, "err", err,
+					"output", strings.TrimSpace(string(out)))
+			}
+		}
+	}
+	return cleanupCtx.Err() == nil
 }
 
-// Reconcile updates the balancer's active configuration from the daemon's
-// apply path (beside reapplyRSSIndirection). When disabled, workers <= 1, or
-// allowed is empty, all daemon-managed rules are deleted immediately. When an
-// interface leaves allowed, its managed rules and cached capability are
-// cleared immediately.
+// Reconcile updates desired balancer config strictly in-memory under stateMu
+// (O(1), zero ethtool subprocess I/O so d.applySem can never wedge) and wakes
+// the background goroutine via reconcileCh to perform any rule teardown or
+// interface probing asynchronously.
 func (b *flowSteeringBalancer) Reconcile(enabled bool, workers int, allowed []string) {
 	if b == nil || b.stopped.Load() {
 		return
 	}
 	b.stateMu.Lock()
-	defer b.stateMu.Unlock()
 	if b.stopped.Load() {
+		b.stateMu.Unlock()
 		return
 	}
 
 	cleanAllowed := normalizeSteeringAllowlist(allowed)
+	oldWorkers := b.workers
+
 	if !enabled || workers <= 1 || len(cleanAllowed) == 0 {
-		b.deleteAllManagedRulesLocked()
+		b.configGen++
+		b.enqueueAllManagedRulesLocked()
 		b.enabled = false
 		b.workers = workers
 		b.allowed = nil
+		// Clear probe & backoff caches on disable so a subsequent re-enable
+		// probes NIC capabilities fresh.
+		clear(b.ifaceProbe)
+		clear(b.installBackoff)
+		clear(b.ineffectiveUntil)
 		clear(b.prevBytes)
 		clear(b.prevWorkerRuntime)
 		clear(b.lastWorkerCPU)
+		clear(b.lastCPUMoveEpoch)
+		b.stateMu.Unlock()
+		b.signalReconcile()
 		return
 	}
 
@@ -331,15 +405,35 @@ func (b *flowSteeringBalancer) Reconcile(enabled bool, workers int, allowed []st
 		allowedSet[iface] = true
 	}
 
-	// Clean up any interface that left the allowlist.
+	changed := !b.enabled || b.workers != workers || !slices.Equal(b.allowed, cleanAllowed)
+	if changed {
+		b.configGen++
+	}
+
+	// Queue teardown for any interface that left the allowlist.
 	for iface := range b.managedRules {
 		if !allowedSet[iface] {
-			b.deleteInterfaceRulesLocked(iface)
+			b.enqueueInterfaceManagedRulesLocked(iface)
 		}
 	}
-	for iface := range b.ifaceCap {
+	for iface := range b.ifaceProbe {
 		if !allowedSet[iface] {
-			delete(b.ifaceCap, iface)
+			delete(b.ifaceProbe, iface)
+		}
+	}
+	for iface := range b.installBackoff {
+		if !allowedSet[iface] {
+			delete(b.installBackoff, iface)
+		}
+	}
+	for iface := range b.ineffectiveUntil {
+		if !allowedSet[iface] {
+			delete(b.ineffectiveUntil, iface)
+		}
+	}
+	for iface := range b.lastCPUMoveEpoch {
+		if !allowedSet[iface] {
+			delete(b.lastCPUMoveEpoch, iface)
 		}
 	}
 	for key := range b.prevBytes {
@@ -348,9 +442,36 @@ func (b *flowSteeringBalancer) Reconcile(enabled bool, workers int, allowed []st
 		}
 	}
 
+	// Worker shrink: immediately purge any managed rule targeting a queue now
+	// out of range [0, workers-1].
+	if workers < oldWorkers {
+		for iface, rules := range b.managedRules {
+			var toPurge []flowSteerTuple
+			for tuple, rule := range rules {
+				if int(rule.targetQueue) >= workers {
+					toPurge = append(toPurge, tuple)
+				}
+			}
+			sort.Slice(toPurge, func(i, j int) bool { return flowSteerTupleLess(toPurge[i], toPurge[j]) })
+			for _, tuple := range toPurge {
+				rule := rules[tuple]
+				b.pendingDeletes = append(b.pendingDeletes, pendingRuleDelete{
+					iface:  iface,
+					ruleID: rule.ruleID,
+				})
+				delete(rules, tuple)
+			}
+			if len(rules) == 0 {
+				delete(b.managedRules, iface)
+			}
+		}
+	}
+
 	b.enabled = true
 	b.workers = workers
 	b.allowed = cleanAllowed
+	b.stateMu.Unlock()
+	b.signalReconcile()
 }
 
 func normalizeSteeringAllowlist(allowed []string) []string {
@@ -374,63 +495,78 @@ func normalizeSteeringAllowlist(allowed []string) []string {
 	return out
 }
 
-// tick executes one probe + status poll + GC + rebalance pass.
-func (b *flowSteeringBalancer) tick() {
+// tick executes one off-lock pending-delete drain, capability probe, status
+// poll, rule GC/purge, and rebalance pass.
+func (b *flowSteeringBalancer) tick(ctx context.Context) {
 	if b == nil || b.stopped.Load() {
 		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
 
-	// Phase 1: snapshot config and identify unprobed allowlisted interfaces.
+	// Phase 0: drain any queued rule deletions (from Reconcile kill-switch,
+	// interface removal, worker shrink, or prior transient delete retry debt)
+	// off-lock BEFORE checking b.enabled so disables flush immediately.
+	b.drainPendingDeletes(ctx)
+	if ctx.Err() != nil || b.stopped.Load() {
+		return
+	}
+
+	// Phase 1: snapshot config and identify unprobed or backoff-ready interfaces.
+	now := b.now()
 	b.stateMu.Lock()
 	if !b.enabled || b.workers <= 1 || len(b.allowed) == 0 {
 		b.stateMu.Unlock()
 		return
 	}
-	var unprobed []string
+	gen := b.configGen
+	var toProbe []string
 	supportedCount := 0
 	for _, iface := range b.allowed {
-		sup, probed := b.ifaceCap[iface]
-		if !probed {
-			unprobed = append(unprobed, iface)
-		} else if sup {
+		entry := b.ifaceProbe[iface]
+		switch entry.status {
+		case flowSteerProbeSupported:
 			supportedCount++
+		case flowSteerProbeUnknown:
+			toProbe = append(toProbe, iface)
+		case flowSteerProbeTransientFail:
+			if !now.Before(entry.nextAttempt) {
+				toProbe = append(toProbe, iface)
+			}
+		case flowSteerProbeUnsupportedPermanent:
+			// Permanent unsupported: skip forever until cache reset.
 		}
 	}
 	b.stateMu.Unlock()
 
-	// Phase 2: probe any newly added interfaces outside stateMu.
-	if len(unprobed) > 0 {
-		probedResults := make(map[string]bool, len(unprobed))
-		for _, iface := range unprobed {
-			if b.stopped.Load() {
+	// Phase 2: probe interfaces outside stateMu.
+	if len(toProbe) > 0 {
+		for _, iface := range toProbe {
+			if ctx.Err() != nil || b.stopped.Load() {
 				return
 			}
-			probedResults[iface] = b.probeInterface(iface)
+			outcome := b.probeInterface(ctx, iface, gen)
+			b.commitProbeOutcome(iface, gen, outcome, b.now())
 		}
 		b.stateMu.Lock()
 		if b.stopped.Load() || !b.enabled || b.workers <= 1 {
 			b.stateMu.Unlock()
 			return
 		}
-		allowedSet := make(map[string]bool, len(b.allowed))
-		for _, iface := range b.allowed {
-			allowedSet[iface] = true
-		}
-		for iface, sup := range probedResults {
-			if allowedSet[iface] {
-				b.ifaceCap[iface] = sup
-			}
-		}
 		supportedCount = 0
 		for _, iface := range b.allowed {
-			if b.ifaceCap[iface] {
+			if b.ifaceProbe[iface].status == flowSteerProbeSupported {
 				supportedCount++
 			}
 		}
 		b.stateMu.Unlock()
 	}
 
-	if supportedCount == 0 || b.statusFn == nil || b.stopped.Load() {
+	if supportedCount == 0 || b.statusFn == nil || ctx.Err() != nil || b.stopped.Load() {
 		return
 	}
 
@@ -442,30 +578,97 @@ func (b *flowSteeringBalancer) tick() {
 		}
 		return
 	}
-	if b.stopped.Load() {
+	if ctx.Err() != nil || b.stopped.Load() {
 		return
 	}
 
-	// Phase 4: compute deltas, run rule GC, and rebalance under stateMu.
+	// Phase 4: inspect status, plan deletes and moves strictly under stateMu
+	// (ZERO ethtool calls while holding stateMu!).
+	deletesToRun, moveBatches, planGen, planSnap := b.computeTickPlan(status)
+	if ctx.Err() != nil || b.stopped.Load() {
+		return
+	}
+
+	// Phase 5: execute planned deletes and moves off-lock with ctx checks.
+	if len(deletesToRun) > 0 {
+		b.executeDeletesOffLock(ctx, deletesToRun)
+	}
+	if len(moveBatches) > 0 && ctx.Err() == nil && !b.stopped.Load() {
+		b.executeMoveBatchesOffLock(ctx, moveBatches, planGen, planSnap)
+	}
+}
+
+func (b *flowSteeringBalancer) computeTickPlan(
+	status dpuserspace.ProcessStatus,
+) ([]pendingRuleDelete, []ifaceMoveBatch, uint64, uint64) {
 	b.stateMu.Lock()
 	defer b.stateMu.Unlock()
+
 	if b.stopped.Load() || !b.enabled || b.workers <= 1 || len(b.allowed) == 0 {
-		return
+		return nil, nil, 0, 0
+	}
+
+	// Detect helper restart via PID change and reset delta baselines.
+	if status.PID != 0 && b.lastStatusPID != 0 && status.PID != b.lastStatusPID {
+		clear(b.prevBytes)
+		clear(b.prevWorkerRuntime)
+		clear(b.lastWorkerCPU)
+		clear(b.lastCPUMoveEpoch)
+		b.lastStatusHasMeas = false
+		b.lastStatusMeasSeq = 0
+		b.lastStatusObsSeq = 0
+	}
+	if status.PID != 0 {
+		b.lastStatusPID = status.PID
+	}
+
+	// Deduplicate 1 Hz cached Manager.Status() snapshots so identical snapshots
+	// never inflate bitrates, consume missedTicks, or advance migration grace.
+	seq, hasMeas := statusSnapshotSequence(status)
+	if seq != 0 {
+		if hasMeas {
+			if b.lastStatusHasMeas && seq == b.lastStatusMeasSeq {
+				return nil, nil, 0, 0
+			}
+		} else if !b.lastStatusHasMeas && seq == b.lastStatusObsSeq {
+			return nil, nil, 0, 0
+		}
+	}
+
+	// Update sequence watermark before checking readiness so we don't re-process
+	// the exact same stale/held snapshot on subsequent 250ms ticks.
+	if seq != 0 {
+		if hasMeas {
+			b.lastStatusHasMeas = true
+			b.lastStatusMeasSeq = seq
+		} else if !b.lastStatusHasMeas {
+			b.lastStatusObsSeq = seq
+		}
+	}
+
+	// Guard stale, unarmed, or link-cycle-held snapshots: skip GC, baseline
+	// updates, and rebalancing so transient control holds never churn rules.
+	if !statusControlReady(status) {
+		return nil, nil, 0, 0
 	}
 
 	now := b.now()
+	b.statusSnapCount++
+	curSnap := b.statusSnapCount
+	planGen := b.configGen
+
 	b.updateWorkerCPULocked(status.WorkerRuntime)
 
 	supportedSet := make(map[string]bool, len(b.allowed))
 	supportedList := make([]string, 0, len(b.allowed))
 	for _, iface := range b.allowed {
-		if b.ifaceCap[iface] {
+		if b.ifaceProbe[iface].status == flowSteerProbeSupported {
 			supportedSet[iface] = true
 			supportedList = append(supportedList, iface)
 		}
 	}
 	if len(supportedList) == 0 {
-		return
+		return nil, nil, 0, 0
 	}
 
 	// Build per-interface binding tables (queue_id -> worker_id) from status.Bindings.
@@ -488,12 +691,47 @@ func (b *flowSteeringBalancer) tick() {
 		qMap[bind.QueueID] = bind.WorkerID
 	}
 
-	// Scan FlowWorkerMap to compute byte-rate deltas and seen-tuple sets.
-	nextPrevBytes := make(map[flowSteerBaselineKey]flowSteerBaseline, len(status.FlowWorkerMap))
+	// Compute valid queues per interface and purge any managed rule targeting
+	// an unbound or out-of-range queue FIRST (even if FlowWorkerMap is truncated
+	// or fewer than 2 valid queues remain).
+	var deletesToRun []pendingRuleDelete
+	validQueuesByIface := make(map[string][]uint32, len(supportedList))
+	validQueueSetByIface := make(map[string]map[uint32]bool, len(supportedList))
+	queueToWorkerByIface := make(map[string]map[uint32]uint32, len(supportedList))
+	for _, iface := range supportedList {
+		validQueues, qToW := b.validQueuesForInterface(iface, bindingsByIface[iface], ifaceSawAnyBinding[iface])
+		validQueuesByIface[iface] = validQueues
+		queueToWorkerByIface[iface] = qToW
+		qSet := make(map[uint32]bool, len(validQueues))
+		for _, q := range validQueues {
+			qSet[q] = true
+		}
+		validQueueSetByIface[iface] = qSet
+
+		// Only purge on unbound queues when Bindings explicitly reported this
+		// interface (so a missing/empty Bindings slice doesn't blindly wipe).
+		if ifaceSawAnyBinding[iface] {
+			deletesToRun = append(deletesToRun, b.collectInvalidQueueRuleDeletesLocked(iface, qSet)...)
+		}
+	}
+
+	// Guard truncated FlowWorkerMap: do NOT run GC, do NOT rebalance, and do
+	// NOT wipe b.prevBytes for omitted flows!
+	if status.FlowWorkerMapTruncated {
+		return deletesToRun, nil, planGen, curSnap
+	}
+
+	// Aggregate ObservedBytes per (iface, queueID, slot, tuple) across all
+	// forwarding rows first so co-parented VLAN / multi-VRF duplicate tuples on
+	// the same physical binding sum cleanly instead of colliding.
+	aggBytes := make(map[flowSteerBaselineKey]uint64, len(status.FlowWorkerMap))
 	seenTuples := make(map[string]map[flowSteerTuple]struct{}, len(supportedList))
-	bestElephant := make(map[string]map[flowSteerTuple]activeElephant, len(supportedList))
 
 	for _, row := range status.FlowWorkerMap {
+		// Skip cached deny/discard rows (not forwarded transit traffic).
+		if row.EgressIfindex == 0 && row.TxIfindex == 0 {
+			continue
+		}
 		phys, ok := resolveSteeringInterface(row.Interface, supportedSet)
 		if !ok {
 			continue
@@ -513,56 +751,171 @@ func (b *flowSteeringBalancer) tick() {
 			slot:    row.Slot,
 			tuple:   tuple,
 		}
+		aggBytes[baseKey] += row.ObservedBytes
+	}
+
+	nextPrevBytes := make(map[flowSteerBaselineKey]flowSteerBaseline, len(aggBytes))
+	bestElephant := make(map[string]map[flowSteerTuple]activeElephant, len(supportedList))
+	observedRateByQueue := make(map[string]map[uint32]map[flowSteerTuple]float64, len(supportedList))
+
+	for baseKey, totalBytes := range aggBytes {
 		nextPrevBytes[baseKey] = flowSteerBaseline{
-			bytes: row.ObservedBytes,
+			bytes: totalBytes,
 			at:    now,
 		}
-
 		prev, hadPrev := b.prevBytes[baseKey]
-		if !hadPrev || row.ObservedBytes <= prev.bytes {
+		if !hadPrev || totalBytes <= prev.bytes {
 			continue
 		}
 		dt := now.Sub(prev.at).Seconds()
 		if dt <= 0 {
 			continue
 		}
-		rateBPS := float64(row.ObservedBytes-prev.bytes) * 8.0 / dt
+		rateBPS := float64(totalBytes-prev.bytes) * 8.0 / dt
 		if rateBPS < flowSteerElephantBPS {
 			continue
 		}
 
+		phys := baseKey.iface
+		if observedRateByQueue[phys] == nil {
+			observedRateByQueue[phys] = make(map[uint32]map[flowSteerTuple]float64)
+		}
+		if observedRateByQueue[phys][baseKey.queueID] == nil {
+			observedRateByQueue[phys][baseKey.queueID] = make(map[flowSteerTuple]float64)
+		}
+		if rateBPS > observedRateByQueue[phys][baseKey.queueID][baseKey.tuple] {
+			observedRateByQueue[phys][baseKey.queueID][baseKey.tuple] = rateBPS
+		}
+
 		cand := activeElephant{
-			tuple:         tuple,
-			queueID:       row.QueueID,
+			tuple:         baseKey.tuple,
+			queueID:       baseKey.queueID,
 			rateBPS:       rateBPS,
-			observedBytes: row.ObservedBytes,
+			observedBytes: totalBytes,
 		}
 		if bestElephant[phys] == nil {
 			bestElephant[phys] = make(map[flowSteerTuple]activeElephant)
 		}
-		existing, dup := bestElephant[phys][tuple]
-		if !dup || betterElephantObservation(cand, existing, b.managedRules[phys][tuple]) {
-			bestElephant[phys][tuple] = cand
+		existing, dup := bestElephant[phys][baseKey.tuple]
+		if !dup || betterElephantObservation(cand, existing, b.managedRules[phys][baseKey.tuple]) {
+			bestElephant[phys][baseKey.tuple] = cand
 		}
 	}
 	b.prevBytes = nextPrevBytes
 
-	// Per-interface GC and rebalancing.
+	var moveBatches []ifaceMoveBatch
 	for _, iface := range supportedList {
-		b.gcInterfaceRulesLocked(iface, seenTuples[iface])
+		// Garbage-collect absent flows after flowSteerMissedTicksGC distinct snapshots.
+		deletesToRun = append(deletesToRun, b.collectGCRuleDeletesLocked(iface, seenTuples[iface])...)
 
-		validQueues, queueToWorker := b.validQueuesForInterface(iface, bindingsByIface[iface], ifaceSawAnyBinding[iface])
+		// Prune expired ineffective-rule backoff entries.
+		if ineff := b.ineffectiveUntil[iface]; len(ineff) > 0 {
+			for tup, until := range ineff {
+				if !now.Before(until) {
+					delete(ineff, tup)
+				}
+			}
+			if len(ineff) == 0 {
+				delete(b.ineffectiveUntil, iface)
+			}
+		}
+
+		validQueues := validQueuesByIface[iface]
+		validQueueSet := validQueueSetByIface[iface]
+
+		// Post-grace effectiveness guard: if a managed rule is past migration
+		// grace and its active elephant traffic still arrives exclusively on a
+		// queue other than targetQueue (e.g. decapped GRE/WG inner tuple),
+		// delete the ineffective rule and back off re-steering that tuple.
+		if rules := b.managedRules[iface]; len(rules) > 0 {
+			var ineffectiveTuples []flowSteerTuple
+			for tuple, rule := range rules {
+				if b.inMigrationGrace(rule, curSnap, now) {
+					continue
+				}
+				el, active := bestElephant[iface][tuple]
+				if !active || el.queueID == rule.targetQueue {
+					continue
+				}
+				// Verify targetQueue did NOT also see elephant traffic for this tuple.
+				if observedRateByQueue[iface][rule.targetQueue][tuple] >= flowSteerElephantBPS {
+					continue
+				}
+				ineffectiveTuples = append(ineffectiveTuples, tuple)
+			}
+			if len(ineffectiveTuples) > 0 {
+				sort.Slice(ineffectiveTuples, func(i, j int) bool {
+					return flowSteerTupleLess(ineffectiveTuples[i], ineffectiveTuples[j])
+				})
+				if b.ineffectiveUntil[iface] == nil {
+					b.ineffectiveUntil[iface] = make(map[flowSteerTuple]time.Time)
+				}
+				for _, tuple := range ineffectiveTuples {
+					rule := rules[tuple]
+					deletesToRun = append(deletesToRun, pendingRuleDelete{
+						iface:  iface,
+						ruleID: rule.ruleID,
+					})
+					delete(rules, tuple)
+					b.ineffectiveUntil[iface][tuple] = now.Add(flowSteerIneffectiveBackoff)
+					slog.Debug("flow-steering: evicting ineffective ntuple rule after migration grace",
+						"iface", iface, "rule_id", rule.ruleID, "target_queue", rule.targetQueue)
+				}
+				if len(rules) == 0 {
+					delete(b.managedRules, iface)
+				}
+			}
+		}
+
 		if len(validQueues) < 2 {
 			continue
 		}
-		validQueueSet := make(map[uint32]bool, len(validQueues))
-		for _, q := range validQueues {
-			validQueueSet[q] = true
+
+		// Respect per-interface install backoff after prior ethtool -N errors.
+		if bo, ok := b.installBackoff[iface]; ok && now.Before(bo.nextAttempt) {
+			continue
 		}
 
 		elephantsByQueue := make(map[uint32][]activeElephant, len(validQueues))
 		countedTuple := make(map[flowSteerTuple]bool, len(bestElephant[iface]))
+
+		// Migration-grace pinning FIRST: while a managed rule is within
+		// migration grace and active on this interface, attribute the flow to
+		// rule.targetQueue and ignore old-queue tail deltas so stale bytes on
+		// Q_old cannot re-charge Q_old and trigger overshoot.
+		if rules := b.managedRules[iface]; len(rules) > 0 {
+			seenOnIface := seenTuples[iface]
+			for tuple, rule := range rules {
+				if !validQueueSet[rule.targetQueue] {
+					continue
+				}
+				if !b.inMigrationGrace(rule, curSnap, now) {
+					continue
+				}
+				if _, seen := seenOnIface[tuple]; !seen {
+					continue
+				}
+				rate := observedRateByQueue[iface][rule.targetQueue][tuple]
+				if rate < flowSteerElephantBPS {
+					if el, ok := bestElephant[iface][tuple]; ok && el.rateBPS >= flowSteerElephantBPS {
+						rate = el.rateBPS
+					} else {
+						rate = flowSteerElephantBPS
+					}
+				}
+				elephantsByQueue[rule.targetQueue] = append(elephantsByQueue[rule.targetQueue], activeElephant{
+					tuple:   tuple,
+					queueID: rule.targetQueue,
+					rateBPS: rate,
+				})
+				countedTuple[tuple] = true
+			}
+		}
+
 		for _, el := range bestElephant[iface] {
+			if countedTuple[el.tuple] {
+				continue
+			}
 			if !validQueueSet[el.queueID] {
 				continue
 			}
@@ -570,63 +923,61 @@ func (b *flowSteeringBalancer) tick() {
 			countedTuple[el.tuple] = true
 		}
 
-		// Credit recently-steered flows that are still active on this interface
-		// during their first baseline ticks on targetQueue so the next tick
-		// after steering does not perceive targetQueue as empty and overshoot.
-		if rules := b.managedRules[iface]; len(rules) > 0 {
-			seenOnIface := seenTuples[iface]
-			for tuple, rule := range rules {
-				if countedTuple[tuple] {
-					continue
-				}
-				if !validQueueSet[rule.targetQueue] {
-					continue
-				}
-				if now.Sub(rule.steeredAt) > flowSteerMigrationGrace {
-					continue
-				}
-				if _, seen := seenOnIface[tuple]; !seen {
-					continue
-				}
-				elephantsByQueue[rule.targetQueue] = append(elephantsByQueue[rule.targetQueue], activeElephant{
-					tuple:   tuple,
-					queueID: rule.targetQueue,
-					rateBPS: flowSteerElephantBPS,
-				})
-				countedTuple[tuple] = true
-			}
-		}
-
 		moves := planRebalanceMoves(
 			validQueues,
-			queueToWorker,
+			queueToWorkerByIface[iface],
 			b.lastWorkerCPU,
+			b.workerCPUEpoch,
+			b.lastCPUMoveEpoch[iface],
 			elephantsByQueue,
 			b.managedRules[iface],
+			b.ineffectiveUntil[iface],
 			now,
 		)
-		if len(moves) == 0 {
-			continue
+		if len(moves) > 0 {
+			moveBatches = append(moveBatches, ifaceMoveBatch{
+				iface: iface,
+				moves: moves,
+			})
 		}
-		b.applyPlannedMovesLocked(iface, moves, now)
 	}
+
+	return deletesToRun, moveBatches, planGen, curSnap
 }
 
-func betterElephantObservation(cand, existing activeElephant, rule *managedFlowRule) bool {
-	if cand.rateBPS != existing.rateBPS {
-		return cand.rateBPS > existing.rateBPS
+func (b *flowSteeringBalancer) inMigrationGrace(rule *managedFlowRule, curSnap uint64, now time.Time) bool {
+	if rule == nil {
+		return false
 	}
-	if rule != nil {
-		candMatches := cand.queueID == rule.targetQueue
-		existingMatches := existing.queueID == rule.targetQueue
-		if candMatches != existingMatches {
-			return candMatches
+	if curSnap >= rule.steeredSnap && (curSnap-rule.steeredSnap) <= flowSteerMigrationGraceSnaps {
+		return now.Sub(rule.steeredAt) < flowSteerMigrationGraceMaxWall
+	}
+	return false
+}
+
+func statusSnapshotSequence(status dpuserspace.ProcessStatus) (uint64, bool) {
+	if status.HelperStatusMeasurementSequence != nil && *status.HelperStatusMeasurementSequence != 0 {
+		return *status.HelperStatusMeasurementSequence, true
+	}
+	if status.HelperStatusObservationSequence != 0 {
+		return status.HelperStatusObservationSequence, false
+	}
+	return 0, false
+}
+
+func statusControlReady(status dpuserspace.ProcessStatus) bool {
+	if status.HelperStatusStale {
+		return false
+	}
+	if !status.CtrlEnabled {
+		return false
+	}
+	for _, reason := range status.CtrlHoldReasons {
+		if reason == "link_cycle" {
+			return false
 		}
 	}
-	if cand.observedBytes != existing.observedBytes {
-		return cand.observedBytes > existing.observedBytes
-	}
-	return cand.queueID < existing.queueID
+	return true
 }
 
 func (b *flowSteeringBalancer) updateWorkerCPULocked(runtime []dpuserspace.WorkerRuntimeStatus) {
@@ -636,6 +987,7 @@ func (b *flowSteeringBalancer) updateWorkerCPULocked(runtime []dpuserspace.Worke
 		return
 	}
 	seenWorkers := make(map[uint32]struct{}, len(runtime))
+	advanced := false
 	for _, w := range runtime {
 		seenWorkers[w.WorkerID] = struct{}{}
 		prev, ok := b.prevWorkerRuntime[w.WorkerID]
@@ -647,13 +999,10 @@ func (b *flowSteeringBalancer) updateWorkerCPULocked(runtime []dpuserspace.Worke
 			continue
 		}
 		if w.WallNS < prev.wallNS || w.ActiveNS < prev.activeNS {
-			// Counter reset (helper restart): discard stale utilization.
 			delete(b.lastWorkerCPU, w.WorkerID)
 			continue
 		}
 		if w.WallNS == prev.wallNS {
-			// WorkerRuntime publishes at ~1Hz; keep last computed utilization
-			// across intermediate 250ms ticks.
 			continue
 		}
 		util := float64(w.ActiveNS-prev.activeNS) / float64(w.WallNS-prev.wallNS)
@@ -663,6 +1012,10 @@ func (b *flowSteeringBalancer) updateWorkerCPULocked(runtime []dpuserspace.Worke
 			util = 1
 		}
 		b.lastWorkerCPU[w.WorkerID] = util
+		advanced = true
+	}
+	if advanced {
+		b.workerCPUEpoch++
 	}
 	for wid := range b.prevWorkerRuntime {
 		if _, ok := seenWorkers[wid]; !ok {
@@ -677,8 +1030,13 @@ func (b *flowSteeringBalancer) validQueuesForInterface(
 	boundQueues map[uint32]uint32,
 	sawAnyBinding bool,
 ) ([]uint32, map[uint32]uint32) {
+	// Fail closed: live userspace-dp always reports Bindings; never fabricate
+	// target queues when no binding rows were observed for this interface.
+	if !sawAnyBinding || len(boundQueues) == 0 {
+		return nil, nil
+	}
 	ifaceQueues, err := b.execer.readQueueCount(iface)
-	if err != nil || ifaceQueues <= 1 {
+	if err != nil || ifaceQueues <= 0 {
 		return nil, nil
 	}
 	numQueues := b.workers
@@ -688,266 +1046,59 @@ func (b *flowSteeringBalancer) validQueuesForInterface(
 	if stride := int(dataplane.BindingQueuesPerIface); stride > 0 && numQueues > stride {
 		numQueues = stride
 	}
-	if numQueues <= 1 {
+	if numQueues <= 0 {
 		return nil, nil
 	}
 
-	if sawAnyBinding {
-		if len(boundQueues) < 2 {
-			return nil, nil
+	valid := make([]uint32, 0, len(boundQueues))
+	qToW := make(map[uint32]uint32, len(boundQueues))
+	for q, wid := range boundQueues {
+		if int(q) < numQueues {
+			valid = append(valid, q)
+			qToW[q] = wid
 		}
-		valid := make([]uint32, 0, len(boundQueues))
-		qToW := make(map[uint32]uint32, len(boundQueues))
-		for q, wid := range boundQueues {
-			if int(q) < numQueues {
-				valid = append(valid, q)
-				qToW[q] = wid
-			}
-		}
-		sort.Slice(valid, func(i, j int) bool { return valid[i] < valid[j] })
-		return valid, qToW
 	}
-
-	// Fallback when status.Bindings omits this interface (e.g. legacy/minimal status).
-	valid := make([]uint32, 0, numQueues)
-	qToW := make(map[uint32]uint32, numQueues)
-	for q := 0; q < numQueues; q++ {
-		uq := uint32(q)
-		valid = append(valid, uq)
-		qToW[uq] = uq
-	}
+	sort.Slice(valid, func(i, j int) bool { return valid[i] < valid[j] })
 	return valid, qToW
 }
 
-// planRebalanceMoves computes up to len(validQueues) greedy elephant-flow
-// moves for one physical interface in a single tick.
-func planRebalanceMoves(
-	validQueues []uint32,
-	queueToWorker map[uint32]uint32,
-	workerCPU map[uint32]float64,
-	elephantsByQueue map[uint32][]activeElephant,
-	managed map[flowSteerTuple]*managedFlowRule,
-	now time.Time,
-) []plannedSteerMove {
-	if len(validQueues) < 2 {
-		return nil
-	}
-
-	simCounts := make(map[uint32]int, len(validQueues))
-	candidates := make(map[uint32][]activeElephant, len(validQueues))
-	for _, q := range validQueues {
-		list := append([]activeElephant(nil), elephantsByQueue[q]...)
-		simCounts[q] = len(list)
-		sortQueueMoveCandidates(list, q, managed)
-		candidates[q] = list
-	}
-
-	activeRuleCount := len(managed)
-	movedTuples := make(map[flowSteerTuple]bool)
-	cpuShedDone := make(map[uint32]bool)
-	moves := make([]plannedSteerMove, 0, len(validQueues))
-
-	cpuOf := func(q uint32) (float64, bool) {
-		wid, ok := queueToWorker[q]
-		if !ok {
-			return 0, false
-		}
-		util, ok := workerCPU[wid]
-		return util, ok
-	}
-
-	pickMovable := func(q uint32) (activeElephant, bool) {
-		for _, el := range candidates[q] {
-			if movedTuples[el.tuple] {
-				continue
-			}
-			rule := managed[el.tuple]
-			if rule != nil {
-				if now.Sub(rule.steeredAt) < flowSteerCooldown {
-					continue
-				}
-				// Replacing an existing rule keeps activeRuleCount unchanged.
-				return el, true
-			}
-			if activeRuleCount >= flowSteerMaxRulesPerIface {
-				continue
-			}
-			return el, true
-		}
-		return activeElephant{}, false
-	}
-
-	for step := 0; step < len(validQueues); step++ {
-		// Find minQ: fewest elephants, tie-break by lowest worker CPU, then lowest queueID.
-		minQ := validQueues[0]
-		minCount := simCounts[minQ]
-		minCPU, minCPUKnown := cpuOf(minQ)
-		for _, q := range validQueues[1:] {
-			c := simCounts[q]
-			u, uKnown := cpuOf(q)
-			if c < minCount ||
-				(c == minCount && uKnown && minCPUKnown && u < minCPU) {
-				minQ = q
-				minCount = c
-				minCPU = u
-				minCPUKnown = uKnown
-			}
-		}
-
-		// Find maxQ among queues with a movable elephant: most elephants,
-		// tie-break by highest worker CPU, then lowest queueID.
-		var (
-			maxQ        uint32
-			maxCount    int
-			maxCPU      float64
-			maxCPUKnown bool
-			maxEl       activeElephant
-			foundMax    bool
-		)
-		for _, q := range validQueues {
-			if q == minQ {
-				continue
-			}
-			el, ok := pickMovable(q)
-			if !ok {
-				continue
-			}
-			c := simCounts[q]
-			u, uKnown := cpuOf(q)
-			if !foundMax || c > maxCount ||
-				(c == maxCount && uKnown && maxCPUKnown && u > maxCPU) {
-				maxQ = q
-				maxCount = c
-				maxCPU = u
-				maxCPUKnown = uKnown
-				maxEl = el
-				foundMax = true
-			}
-		}
-		if !foundMax {
-			break
-		}
-
-		countSkew := maxCount-minCount >= 2 || (maxCount >= 2 && minCount == 0)
-		cpuSkew := !countSkew &&
-			!cpuShedDone[maxQ] &&
-			maxCount >= 2 &&
-			minCount < maxCount &&
-			maxCPUKnown && minCPUKnown &&
-			maxCPU >= flowSteerCPUSatHigh &&
-			minCPU <= flowSteerCPUSatLow
-		if !countSkew && !cpuSkew {
-			break
-		}
-
-		moves = append(moves, plannedSteerMove{
-			fromQueue: maxQ,
-			toQueue:   minQ,
-			tuple:     maxEl.tuple,
-		})
-		simCounts[maxQ]--
-		simCounts[minQ]++
-		movedTuples[maxEl.tuple] = true
-		if managed[maxEl.tuple] == nil {
-			activeRuleCount++
-		}
-		if cpuSkew {
-			cpuShedDone[maxQ] = true
-		}
-	}
-
-	return moves
-}
-
-// sortQueueMoveCandidates orders eligible flows on queue q deterministically:
-// unmanaged (RSS-hashed) flows before flows already steered to q, then higher
-// observed rate first, then canonical tuple order.
-func sortQueueMoveCandidates(list []activeElephant, q uint32, managed map[flowSteerTuple]*managedFlowRule) {
-	sort.Slice(list, func(i, j int) bool {
-		ri := managed[list[i].tuple]
-		rj := managed[list[j].tuple]
-		iPinnedHere := ri != nil && ri.targetQueue == q
-		jPinnedHere := rj != nil && rj.targetQueue == q
-		if iPinnedHere != jPinnedHere {
-			return !iPinnedHere
-		}
-		if list[i].rateBPS != list[j].rateBPS {
-			return list[i].rateBPS > list[j].rateBPS
-		}
-		return flowSteerTupleLess(list[i].tuple, list[j].tuple)
-	})
-}
-
-func (b *flowSteeringBalancer) applyPlannedMovesLocked(iface string, moves []plannedSteerMove, now time.Time) {
-	rules := b.managedRules[iface]
-	if rules == nil {
-		rules = make(map[flowSteerTuple]*managedFlowRule)
-		b.managedRules[iface] = rules
-	}
-
-	for _, mv := range moves {
-		if oldRule, exists := rules[mv.tuple]; exists {
-			if oldRule.targetQueue == mv.toQueue {
-				continue
-			}
-			out, err := b.execer.runEthtool("-N", iface, "delete", strconv.FormatUint(uint64(oldRule.ruleID), 10))
-			if err != nil {
-				if isExecNotFound(err) {
-					slog.Warn("flow-steering: ethtool binary not found during rule replace", "iface", iface)
-					return
-				}
-				slog.Warn("flow-steering: failed to delete previous ntuple rule before re-steer",
-					"iface", iface, "rule_id", oldRule.ruleID, "err", err,
-					"output", strings.TrimSpace(string(out)))
-				continue
-			}
-			delete(rules, mv.tuple)
-		}
-
-		if len(rules) >= flowSteerMaxRulesPerIface {
-			slog.Debug("flow-steering: active rule cap reached",
-				"iface", iface, "cap", flowSteerMaxRulesPerIface)
-			return
-		}
-
-		args := buildEthtoolSteerArgs(iface, mv.tuple, mv.toQueue)
-		out, err := b.execer.runEthtool(args...)
-		if err != nil {
-			if isExecNotFound(err) {
-				slog.Warn("flow-steering: ethtool binary not found", "iface", iface)
-				return
-			}
-			slog.Warn("flow-steering: ethtool -N rule install failed",
-				"iface", iface, "flow_type", mv.tuple.flowType,
-				"from_queue", mv.fromQueue, "to_queue", mv.toQueue,
-				"err", err, "output", strings.TrimSpace(string(out)))
-			continue
-		}
-		ruleID, ok := parseAddedRuleID(out)
-		if !ok {
-			slog.Warn("flow-steering: could not parse rule ID from ethtool -N output",
-				"iface", iface, "output", strings.TrimSpace(string(out)))
-			continue
-		}
-		rules[mv.tuple] = &managedFlowRule{
-			ruleID:      ruleID,
-			targetQueue: mv.toQueue,
-			steeredAt:   now,
-			missedTicks: 0,
-		}
-		slog.Debug("flow-steering: steered elephant flow",
-			"iface", iface, "rule_id", ruleID,
-			"flow_type", mv.tuple.flowType,
-			"src", mv.tuple.srcIP, "src_port", mv.tuple.srcPort,
-			"dst", mv.tuple.dstIP, "dst_port", mv.tuple.dstPort,
-			"from_queue", mv.fromQueue, "to_queue", mv.toQueue)
-	}
-}
-
-func (b *flowSteeringBalancer) gcInterfaceRulesLocked(iface string, seen map[flowSteerTuple]struct{}) {
+func (b *flowSteeringBalancer) collectInvalidQueueRuleDeletesLocked(
+	iface string,
+	validQueueSet map[uint32]bool,
+) []pendingRuleDelete {
 	rules := b.managedRules[iface]
 	if len(rules) == 0 {
-		return
+		return nil
+	}
+	var toDelete []flowSteerTuple
+	for tuple, rule := range rules {
+		if !validQueueSet[rule.targetQueue] {
+			toDelete = append(toDelete, tuple)
+		}
+	}
+	if len(toDelete) == 0 {
+		return nil
+	}
+	sort.Slice(toDelete, func(i, j int) bool { return flowSteerTupleLess(toDelete[i], toDelete[j]) })
+	out := make([]pendingRuleDelete, 0, len(toDelete))
+	for _, tuple := range toDelete {
+		rule := rules[tuple]
+		out = append(out, pendingRuleDelete{iface: iface, ruleID: rule.ruleID})
+		delete(rules, tuple)
+	}
+	if len(rules) == 0 {
+		delete(b.managedRules, iface)
+	}
+	return out
+}
+
+func (b *flowSteeringBalancer) collectGCRuleDeletesLocked(
+	iface string,
+	seen map[flowSteerTuple]struct{},
+) []pendingRuleDelete {
+	rules := b.managedRules[iface]
+	if len(rules) == 0 {
+		return nil
 	}
 	var toDelete []flowSteerTuple
 	for tuple, rule := range rules {
@@ -961,30 +1112,22 @@ func (b *flowSteeringBalancer) gcInterfaceRulesLocked(iface string, seen map[flo
 		}
 	}
 	if len(toDelete) == 0 {
-		return
+		return nil
 	}
-	sort.Slice(toDelete, func(i, j int) bool {
-		return flowSteerTupleLess(toDelete[i], toDelete[j])
-	})
+	sort.Slice(toDelete, func(i, j int) bool { return flowSteerTupleLess(toDelete[i], toDelete[j]) })
+	out := make([]pendingRuleDelete, 0, len(toDelete))
 	for _, tuple := range toDelete {
 		rule := rules[tuple]
-		out, err := b.execer.runEthtool("-N", iface, "delete", strconv.FormatUint(uint64(rule.ruleID), 10))
-		if err != nil {
-			slog.Warn("flow-steering: failed to delete expired ntuple rule",
-				"iface", iface, "rule_id", rule.ruleID, "err", err,
-				"output", strings.TrimSpace(string(out)))
-		} else {
-			slog.Debug("flow-steering: garbage-collected expired ntuple rule",
-				"iface", iface, "rule_id", rule.ruleID)
-		}
+		out = append(out, pendingRuleDelete{iface: iface, ruleID: rule.ruleID})
 		delete(rules, tuple)
 	}
 	if len(rules) == 0 {
 		delete(b.managedRules, iface)
 	}
+	return out
 }
 
-func (b *flowSteeringBalancer) deleteAllManagedRulesLocked() {
+func (b *flowSteeringBalancer) enqueueAllManagedRulesLocked() {
 	if len(b.managedRules) == 0 {
 		return
 	}
@@ -994,11 +1137,11 @@ func (b *flowSteeringBalancer) deleteAllManagedRulesLocked() {
 	}
 	sort.Strings(ifaces)
 	for _, iface := range ifaces {
-		b.deleteInterfaceRulesLocked(iface)
+		b.enqueueInterfaceManagedRulesLocked(iface)
 	}
 }
 
-func (b *flowSteeringBalancer) deleteInterfaceRulesLocked(iface string) {
+func (b *flowSteeringBalancer) enqueueInterfaceManagedRulesLocked(iface string) {
 	rules := b.managedRules[iface]
 	if len(rules) == 0 {
 		delete(b.managedRules, iface)
@@ -1008,203 +1151,391 @@ func (b *flowSteeringBalancer) deleteInterfaceRulesLocked(iface string) {
 	for tuple := range rules {
 		tuples = append(tuples, tuple)
 	}
-	sort.Slice(tuples, func(i, j int) bool {
-		return flowSteerTupleLess(tuples[i], tuples[j])
-	})
+	sort.Slice(tuples, func(i, j int) bool { return flowSteerTupleLess(tuples[i], tuples[j]) })
 	for _, tuple := range tuples {
 		rule := rules[tuple]
-		out, err := b.execer.runEthtool("-N", iface, "delete", strconv.FormatUint(uint64(rule.ruleID), 10))
-		if err != nil {
-			if isExecNotFound(err) {
-				slog.Warn("flow-steering: ethtool binary not found during cleanup", "iface", iface)
-				break
-			}
-			slog.Warn("flow-steering: failed to delete ntuple rule during cleanup",
-				"iface", iface, "rule_id", rule.ruleID, "err", err,
-				"output", strings.TrimSpace(string(out)))
-		}
+		b.pendingDeletes = append(b.pendingDeletes, pendingRuleDelete{
+			iface:  iface,
+			ruleID: rule.ruleID,
+		})
 	}
 	delete(b.managedRules, iface)
+}
+
+func (b *flowSteeringBalancer) collectAllDeletesLocked() []pendingRuleDelete {
+	b.enqueueAllManagedRulesLocked()
+	if len(b.pendingDeletes) == 0 {
+		return nil
+	}
+	out := b.pendingDeletes
+	b.pendingDeletes = nil
+	return out
+}
+
+func (b *flowSteeringBalancer) drainPendingDeletes(ctx context.Context) {
+	now := b.now()
+	b.stateMu.Lock()
+	if len(b.pendingDeletes) == 0 {
+		b.stateMu.Unlock()
+		return
+	}
+	var ready, deferred []pendingRuleDelete
+	for _, del := range b.pendingDeletes {
+		if del.nextAttempt.IsZero() || !now.Before(del.nextAttempt) {
+			ready = append(ready, del)
+		} else {
+			deferred = append(deferred, del)
+		}
+	}
+	b.pendingDeletes = deferred
+	b.stateMu.Unlock()
+
+	if len(ready) == 0 {
+		return
+	}
+	b.executeDeletesOffLock(ctx, ready)
+}
+
+func (b *flowSteeringBalancer) executeDeletesOffLock(ctx context.Context, deletes []pendingRuleDelete) {
+	var requeue []pendingRuleDelete
+	for i, del := range deletes {
+		if ctx.Err() != nil || b.stopped.Load() {
+			// Preserve remaining unattempted deletes for shutdown cleanup.
+			requeue = append(requeue, deletes[i:]...)
+			break
+		}
+		out, err := b.execer.runEthtool(ctx, "-N", del.iface, "delete", strconv.FormatUint(uint64(del.ruleID), 10))
+		if err == nil {
+			slog.Debug("flow-steering: deleted ntuple rule", "iface", del.iface, "rule_id", del.ruleID)
+			continue
+		}
+		if isEthtoolRuleAbsent(err, out) {
+			slog.Debug("flow-steering: ntuple rule already absent on delete",
+				"iface", del.iface, "rule_id", del.ruleID)
+			continue
+		}
+		if isExecNotFound(err) {
+			slog.Warn("flow-steering: ethtool binary not found during rule delete", "iface", del.iface)
+			break
+		}
+		del.retries++
+		if del.retries < flowSteerMaxDeleteRetries {
+			delay := expBackoff(flowSteerDeleteRetryInit, flowSteerDeleteRetryMax, del.retries)
+			del.nextAttempt = b.now().Add(delay)
+			requeue = append(requeue, del)
+			slog.Warn("flow-steering: transient ntuple rule delete failure, scheduling retry",
+				"iface", del.iface, "rule_id", del.ruleID, "retry", del.retries,
+				"err", err, "output", strings.TrimSpace(string(out)))
+		} else {
+			slog.Warn("flow-steering: dropping ntuple rule delete after max retries",
+				"iface", del.iface, "rule_id", del.ruleID, "retries", del.retries,
+				"err", err, "output", strings.TrimSpace(string(out)))
+		}
+	}
+
+	if len(requeue) > 0 {
+		b.stateMu.Lock()
+		b.pendingDeletes = append(b.pendingDeletes, requeue...)
+		b.stateMu.Unlock()
+	}
+}
+
+func (b *flowSteeringBalancer) executeMoveBatchesOffLock(
+	ctx context.Context,
+	batches []ifaceMoveBatch,
+	planGen uint64,
+	planSnap uint64,
+) {
+	for _, batch := range batches {
+		iface := batch.iface
+		for _, mv := range batch.moves {
+			if ctx.Err() != nil || b.stopped.Load() {
+				return
+			}
+			// Verify config generation is still current before mutating NIC state.
+			if !b.configCurrent(planGen, iface) {
+				return
+			}
+
+			// Re-steer replacement: delete old rule FIRST.
+			if mv.hasOldRule {
+				out, err := b.execer.runEthtool(ctx, "-N", iface, "delete", strconv.FormatUint(uint64(mv.oldRuleID), 10))
+				if err != nil {
+					if isExecNotFound(err) {
+						slog.Warn("flow-steering: ethtool binary not found during rule replace", "iface", iface)
+						b.markInterfacePermanentUnsupported(iface, planGen)
+						return
+					}
+					if isEthtoolRuleAbsent(err, out) {
+						// Rule already gone from NIC: drop stale entry and proceed to install.
+						b.removeManagedRuleIfID(iface, mv.tuple, mv.oldRuleID)
+					} else {
+						// Transient delete failure: keep retry debt and skip inserting duplicate.
+						b.removeManagedRuleIfID(iface, mv.tuple, mv.oldRuleID)
+						b.enqueuePendingDelete(pendingRuleDelete{
+							iface:       iface,
+							ruleID:      mv.oldRuleID,
+							retries:     1,
+							nextAttempt: b.now().Add(flowSteerDeleteRetryInit),
+						})
+						slog.Warn("flow-steering: transient delete failure before re-steer; deferring replace",
+							"iface", iface, "rule_id", mv.oldRuleID, "err", err,
+							"output", strings.TrimSpace(string(out)))
+						continue
+					}
+				} else {
+					b.removeManagedRuleIfID(iface, mv.tuple, mv.oldRuleID)
+				}
+			}
+
+			if ctx.Err() != nil || b.stopped.Load() || !b.configCurrent(planGen, iface) {
+				return
+			}
+
+			args := buildEthtoolSteerArgs(iface, mv.tuple, mv.toQueue)
+			out, err := b.execer.runEthtool(ctx, args...)
+			if err != nil {
+				if isEthtoolPermanentUnsupported(err, out) {
+					slog.Warn("flow-steering: ntuple rule install unsupported, disabling interface",
+						"iface", iface, "err", err, "output", strings.TrimSpace(string(out)))
+					b.markInterfacePermanentUnsupported(iface, planGen)
+					break
+				}
+				if isEthtoolNoSpace(err, out) {
+					b.recordInstallBackoff(iface, flowSteerNoSpaceBackoffInit, flowSteerNoSpaceBackoffMax)
+					slog.Warn("flow-steering: ntuple table full (ENOSPC), backing off interface",
+						"iface", iface, "err", err, "output", strings.TrimSpace(string(out)))
+					break
+				}
+				b.recordInstallBackoff(iface, flowSteerInstallBackoffInit, flowSteerInstallBackoffMax)
+				slog.Warn("flow-steering: ethtool -N rule install failed, backing off interface",
+					"iface", iface, "flow_type", mv.tuple.flowType,
+					"from_queue", mv.fromQueue, "to_queue", mv.toQueue,
+					"err", err, "output", strings.TrimSpace(string(out)))
+				break
+			}
+
+			ruleID, ok := parseAddedRuleID(out)
+			if !ok {
+				// Rule may have been installed on the NIC with an unparseable ID;
+				// disable steering on this interface so we never leak duplicate rules.
+				slog.Warn("flow-steering: unparseable rule ID from ethtool -N, disabling interface to prevent leaks",
+					"iface", iface, "output", strings.TrimSpace(string(out)))
+				b.markInterfacePermanentUnsupported(iface, planGen)
+				break
+			}
+
+			// Commit the new managed rule under stateMu. If config changed or
+			// shutdown began while ethtool -N was in flight, roll back the
+			// just-inserted rule immediately so it cannot be orphaned.
+			committed := b.commitInstalledRule(iface, planGen, mv, ruleID, planSnap, b.now())
+			if !committed {
+				if ctx.Err() == nil {
+					_, _ = b.execer.runEthtool(ctx, "-N", iface, "delete", strconv.FormatUint(uint64(ruleID), 10))
+				} else {
+					b.enqueuePendingDelete(pendingRuleDelete{iface: iface, ruleID: ruleID})
+				}
+				return
+			}
+			slog.Debug("flow-steering: steered elephant flow",
+				"iface", iface, "rule_id", ruleID,
+				"flow_type", mv.tuple.flowType,
+				"src", mv.tuple.srcIP, "src_port", mv.tuple.srcPort,
+				"dst", mv.tuple.dstIP, "dst_port", mv.tuple.dstPort,
+				"from_queue", mv.fromQueue, "to_queue", mv.toQueue)
+		}
+	}
+}
+
+func (b *flowSteeringBalancer) configCurrent(gen uint64, iface string) bool {
+	b.stateMu.Lock()
+	defer b.stateMu.Unlock()
+	if b.stopped.Load() || !b.enabled || b.workers <= 1 || b.configGen != gen {
+		return false
+	}
+	return slices.Contains(b.allowed, iface)
+}
+
+func (b *flowSteeringBalancer) removeManagedRuleIfID(iface string, tuple flowSteerTuple, ruleID uint32) {
+	b.stateMu.Lock()
+	defer b.stateMu.Unlock()
+	if rules := b.managedRules[iface]; rules != nil {
+		if cur, ok := rules[tuple]; ok && cur.ruleID == ruleID {
+			delete(rules, tuple)
+			if len(rules) == 0 {
+				delete(b.managedRules, iface)
+			}
+		}
+	}
+}
+
+func (b *flowSteeringBalancer) enqueuePendingDelete(del pendingRuleDelete) {
+	b.stateMu.Lock()
+	b.pendingDeletes = append(b.pendingDeletes, del)
+	b.stateMu.Unlock()
+}
+
+func (b *flowSteeringBalancer) markInterfacePermanentUnsupported(iface string, gen uint64) {
+	b.stateMu.Lock()
+	defer b.stateMu.Unlock()
+	if b.configGen != gen {
+		return
+	}
+	b.ifaceProbe[iface] = flowSteerProbeEntry{status: flowSteerProbeUnsupportedPermanent}
+}
+
+func (b *flowSteeringBalancer) recordInstallBackoff(iface string, initDelay, maxDelay time.Duration) {
+	b.stateMu.Lock()
+	defer b.stateMu.Unlock()
+	entry := b.installBackoff[iface]
+	entry.failures++
+	entry.nextAttempt = b.now().Add(expBackoff(initDelay, maxDelay, entry.failures))
+	b.installBackoff[iface] = entry
+}
+
+func (b *flowSteeringBalancer) commitInstalledRule(
+	iface string,
+	gen uint64,
+	mv plannedSteerMove,
+	ruleID uint32,
+	snap uint64,
+	now time.Time,
+) bool {
+	b.stateMu.Lock()
+	defer b.stateMu.Unlock()
+	if b.stopped.Load() || !b.enabled || b.workers <= 1 || b.configGen != gen || !slices.Contains(b.allowed, iface) {
+		return false
+	}
+	if int(mv.toQueue) >= b.workers {
+		return false
+	}
+	rules := b.managedRules[iface]
+	if rules == nil {
+		rules = make(map[flowSteerTuple]*managedFlowRule)
+		b.managedRules[iface] = rules
+	}
+	if _, exists := rules[mv.tuple]; !exists && len(rules) >= flowSteerMaxRulesPerIface {
+		return false
+	}
+	rules[mv.tuple] = &managedFlowRule{
+		ruleID:      ruleID,
+		targetQueue: mv.toQueue,
+		steeredAt:   now,
+		steeredSnap: snap,
+		missedTicks: 0,
+	}
+	delete(b.installBackoff, iface)
+	if b.workerCPUEpoch > 0 {
+		if b.lastCPUMoveEpoch[iface] == nil {
+			b.lastCPUMoveEpoch[iface] = make(map[uint32]uint64)
+		}
+		b.lastCPUMoveEpoch[iface][mv.fromQueue] = b.workerCPUEpoch
+		b.lastCPUMoveEpoch[iface][mv.toQueue] = b.workerCPUEpoch
+	}
+	return true
 }
 
 // probeInterface checks whether iface supports hardware ntuple rules using
 // capability probing (`ethtool -k`, optional `ethtool -K ntuple on`, and
 // `ethtool -n`) without gating on driver name (#9040).
-func (b *flowSteeringBalancer) probeInterface(iface string) bool {
-	out, err := b.execer.runEthtool("-k", iface)
+func (b *flowSteeringBalancer) probeInterface(ctx context.Context, iface string, gen uint64) flowSteerProbeStatus {
+	if ctx.Err() != nil || b.stopped.Load() {
+		return flowSteerProbeTransientFail
+	}
+	out, err := b.execer.runEthtool(ctx, "-k", iface)
 	if err != nil {
-		if isExecNotFound(err) {
-			slog.Debug("flow-steering: ethtool binary not found, skipping interface", "iface", iface)
-			return false
+		if isEthtoolPermanentUnsupported(err, out) {
+			slog.Debug("flow-steering: ethtool -k permanently unsupported, skipping interface",
+				"iface", iface, "err", err)
+			return flowSteerProbeUnsupportedPermanent
 		}
-		slog.Debug("flow-steering: ethtool -k probe failed, skipping interface",
+		slog.Debug("flow-steering: transient ethtool -k probe error, will retry with backoff",
 			"iface", iface, "err", err, "output", strings.TrimSpace(string(out)))
-		return false
+		return flowSteerProbeTransientFail
 	}
 
 	switch parseNtupleFilterFeature(out) {
 	case ntupleFeatureOn:
 		// Already enabled; confirm rule table readability below.
 	case ntupleFeatureOff:
-		kOut, kErr := b.execer.runEthtool("-K", iface, "ntuple", "on")
-		if kErr != nil {
-			slog.Debug("flow-steering: failed to enable ntuple-filters, skipping interface",
-				"iface", iface, "err", kErr, "output", strings.TrimSpace(string(kOut)))
-			return false
+		// Re-verify config generation + allowlist right before mutating NIC
+		// features with `ethtool -K ntuple on`.
+		if ctx.Err() != nil || b.stopped.Load() || !b.configCurrent(gen, iface) {
+			return flowSteerProbeTransientFail
 		}
-	case ntupleFeatureFixedOff, ntupleFeatureUnknown:
-		slog.Debug("flow-steering: ntuple-filters unsupported or fixed-off, skipping interface",
-			"iface", iface)
-		return false
+		kOut, kErr := b.execer.runEthtool(ctx, "-K", iface, "ntuple", "on")
+		if kErr != nil {
+			if isEthtoolPermanentUnsupported(kErr, kOut) {
+				slog.Debug("flow-steering: enabling ntuple-filters unsupported, skipping interface",
+					"iface", iface, "err", kErr, "output", strings.TrimSpace(string(kOut)))
+				return flowSteerProbeUnsupportedPermanent
+			}
+			slog.Debug("flow-steering: transient error enabling ntuple-filters, will retry",
+				"iface", iface, "err", kErr, "output", strings.TrimSpace(string(kOut)))
+			return flowSteerProbeTransientFail
+		}
+	case ntupleFeatureFixedOff:
+		slog.Debug("flow-steering: ntuple-filters fixed-off, skipping interface", "iface", iface)
+		return flowSteerProbeUnsupportedPermanent
+	case ntupleFeatureUnknown:
+		slog.Debug("flow-steering: ntuple-filters absent from ethtool -k, skipping interface", "iface", iface)
+		return flowSteerProbeUnsupportedPermanent
 	}
 
-	nOut, nErr := b.execer.runEthtool("-n", iface)
+	if ctx.Err() != nil || b.stopped.Load() {
+		return flowSteerProbeTransientFail
+	}
+	nOut, nErr := b.execer.runEthtool(ctx, "-n", iface)
 	if nErr != nil {
-		slog.Debug("flow-steering: ethtool -n probe failed, skipping interface",
+		if isEthtoolPermanentUnsupported(nErr, nOut) {
+			slog.Debug("flow-steering: ethtool -n unsupported, skipping interface",
+				"iface", iface, "err", nErr, "output", strings.TrimSpace(string(nOut)))
+			return flowSteerProbeUnsupportedPermanent
+		}
+		slog.Debug("flow-steering: transient ethtool -n probe error, will retry",
 			"iface", iface, "err", nErr, "output", strings.TrimSpace(string(nOut)))
-		return false
+		return flowSteerProbeTransientFail
 	}
 
 	slog.Info("flow-steering: hardware ntuple flow steering enabled", "iface", iface)
-	return true
+	return flowSteerProbeSupported
 }
 
-func parseNtupleFilterFeature(out []byte) ntupleFeatureState {
-	for _, line := range strings.Split(string(out), "\n") {
-		trimmed := strings.TrimSpace(line)
-		lower := strings.ToLower(trimmed)
-		val, ok := strings.CutPrefix(lower, "ntuple-filters:")
-		if !ok {
-			continue
-		}
-		fields := strings.Fields(val)
-		if len(fields) == 0 {
-			return ntupleFeatureUnknown
-		}
-		fixed := strings.Contains(val, "[fixed]")
-		switch fields[0] {
-		case "on":
-			return ntupleFeatureOn
-		case "off":
-			if fixed {
-				return ntupleFeatureFixedOff
-			}
-			return ntupleFeatureOff
-		default:
-			return ntupleFeatureUnknown
-		}
+func (b *flowSteeringBalancer) commitProbeOutcome(iface string, gen uint64, outcome flowSteerProbeStatus, now time.Time) {
+	b.stateMu.Lock()
+	defer b.stateMu.Unlock()
+	if b.stopped.Load() || !b.enabled || b.configGen != gen || !slices.Contains(b.allowed, iface) {
+		return
 	}
-	return ntupleFeatureUnknown
-}
-
-func resolveSteeringInterface(rawIface string, allowedSet map[string]bool) (string, bool) {
-	rawIface = strings.TrimSpace(rawIface)
-	if rawIface == "" {
-		return "", false
-	}
-	if allowedSet[rawIface] {
-		return rawIface, true
-	}
-	if dot := strings.IndexByte(rawIface, '.'); dot > 0 {
-		parent := rawIface[:dot]
-		if allowedSet[parent] {
-			return parent, true
-		}
-	}
-	return "", false
-}
-
-func parseFlowSteerTuple(t dpuserspace.FlowTupleStatus) (flowSteerTuple, bool) {
-	if t.SrcPort == 0 || t.DstPort == 0 {
-		return flowSteerTuple{}, false
-	}
-	src, err := netip.ParseAddr(strings.TrimSpace(t.SrcIP))
-	if err != nil || !src.IsValid() || src.IsUnspecified() || src.Zone() != "" || src.Is4In6() {
-		return flowSteerTuple{}, false
-	}
-	dst, err := netip.ParseAddr(strings.TrimSpace(t.DstIP))
-	if err != nil || !dst.IsValid() || dst.IsUnspecified() || dst.Zone() != "" || dst.Is4In6() {
-		return flowSteerTuple{}, false
-	}
-	if src.Is4() != dst.Is4() {
-		return flowSteerTuple{}, false
-	}
-
-	isV4 := src.Is4()
-	if t.AddrFamily != 0 {
-		switch t.AddrFamily {
-		case syscall.AF_INET:
-			if !isV4 {
-				return flowSteerTuple{}, false
-			}
-		case syscall.AF_INET6:
-			if isV4 {
-				return flowSteerTuple{}, false
-			}
-		default:
-			return flowSteerTuple{}, false
-		}
-	}
-
-	var flowType string
-	switch t.Protocol {
-	case syscall.IPPROTO_TCP:
-		if isV4 {
-			flowType = "tcp4"
-		} else {
-			flowType = "tcp6"
-		}
-	case syscall.IPPROTO_UDP:
-		if isV4 {
-			flowType = "udp4"
-		} else {
-			flowType = "udp6"
-		}
-	default:
-		return flowSteerTuple{}, false
-	}
-
-	return flowSteerTuple{
-		flowType: flowType,
-		srcIP:    src.String(),
-		dstIP:    dst.String(),
-		srcPort:  t.SrcPort,
-		dstPort:  t.DstPort,
-	}, true
-}
-
-func buildEthtoolSteerArgs(iface string, tuple flowSteerTuple, queue uint32) []string {
-	return []string{
-		"-N", iface,
-		"flow-type", tuple.flowType,
-		"src-ip", tuple.srcIP,
-		"dst-ip", tuple.dstIP,
-		"src-port", strconv.FormatUint(uint64(tuple.srcPort), 10),
-		"dst-port", strconv.FormatUint(uint64(tuple.dstPort), 10),
-		"action", strconv.FormatUint(uint64(queue), 10),
+	switch outcome {
+	case flowSteerProbeSupported:
+		b.ifaceProbe[iface] = flowSteerProbeEntry{status: flowSteerProbeSupported}
+	case flowSteerProbeUnsupportedPermanent:
+		b.ifaceProbe[iface] = flowSteerProbeEntry{status: flowSteerProbeUnsupportedPermanent}
+	case flowSteerProbeTransientFail:
+		prev := b.ifaceProbe[iface]
+		prev.status = flowSteerProbeTransientFail
+		prev.failures++
+		prev.nextAttempt = now.Add(expBackoff(flowSteerProbeBackoffInit, flowSteerProbeBackoffMax, prev.failures))
+		b.ifaceProbe[iface] = prev
 	}
 }
 
-func parseAddedRuleID(out []byte) (uint32, bool) {
-	const prefix = "added rule with id "
-	for _, line := range strings.Split(string(out), "\n") {
-		trimmed := strings.TrimSpace(line)
-		lower := strings.ToLower(trimmed)
-		idx := strings.Index(lower, prefix)
-		if idx < 0 {
-			continue
-		}
-		rest := strings.Fields(trimmed[idx+len(prefix):])
-		if len(rest) == 0 {
-			continue
-		}
-		id, err := strconv.ParseUint(rest[0], 10, 32)
-		if err != nil {
-			continue
-		}
-		return uint32(id), true
+func expBackoff(initial, maxDelay time.Duration, failures int) time.Duration {
+	if failures <= 1 {
+		return initial
 	}
-	return 0, false
+	d := initial
+	for i := 1; i < failures; i++ {
+		if d >= maxDelay/2 {
+			return maxDelay
+		}
+		d *= 2
+	}
+	if d > maxDelay {
+		return maxDelay
+	}
+	return d
 }
 
 // ─── Daemon lifecycle integration ────────────────────────────────────────────
@@ -1217,7 +1548,7 @@ func (d *Daemon) userspaceDataplaneStatus() (dpuserspace.ProcessStatus, error) {
 	if rt == nil {
 		return dpuserspace.ProcessStatus{}, errFlowSteerNoUserspaceDP
 	}
-	provider, ok := rt.(userspaceStatusProvider)
+	provider, ok := dataplane.Unwrap(rt).(userspaceStatusProvider)
 	if !ok {
 		return dpuserspace.ProcessStatus{}, errFlowSteerNoUserspaceDP
 	}
@@ -1226,7 +1557,8 @@ func (d *Daemon) userspaceDataplaneStatus() (dpuserspace.ProcessStatus, error) {
 
 // reconcileFlowSteering synchronizes the daemon-owned hardware flow-steering
 // balancer with the active userspace-dp config (called beside
-// reapplyRSSIndirection in daemon_apply_tail.go).
+// reapplyRSSIndirection in daemon_apply_tail.go and on bootstrap entry).
+// Runs in O(1) with zero subprocess I/O under d.applySem.
 func (d *Daemon) reconcileFlowSteering(enabled bool, workers int, allowed []string) {
 	if d == nil {
 		return
@@ -1270,18 +1602,41 @@ func (d *Daemon) cancelFlowSteering() {
 }
 
 // stopFlowSteering cancels, joins, and removes all daemon-managed hardware
-// ntuple flow-steering rules. Safe to call repeatedly and on nil/uninitialized
-// daemons.
+// ntuple flow-steering rules within shutdownFlowSteeringStopCap. Safe to call
+// repeatedly and guaranteed a 0 ns no-op after stopFlowSteeringWithBudget has
+// already latched shutdown (#19108).
 func (d *Daemon) stopFlowSteering() {
+	d.stopFlowSteeringWithBudget(shutdownFlowSteeringStopCap)
+}
+
+// stopFlowSteeringWithBudget latches shutdown, detaches the balancer, cancels
+// its loop, and bounds join + rule cleanup to min(budget, shutdownFlowSteeringStopCap)
+// (#19108). A non-positive budget still latches and detaches immediately so
+// Run()'s defensive defer returns in 0 ns without re-waiting.
+func (d *Daemon) stopFlowSteeringWithBudget(budget time.Duration) bool {
 	if d == nil {
-		return
+		return true
 	}
 	d.flowSteeringMu.Lock()
+	if d.flowSteeringStopped && d.flowSteering == nil {
+		d.flowSteeringMu.Unlock()
+		return true
+	}
 	d.flowSteeringStopped = true
 	b := d.flowSteering
 	d.flowSteering = nil
 	d.flowSteeringMu.Unlock()
-	if b != nil {
-		b.Stop()
+
+	if b == nil {
+		return true
 	}
+	b.Cancel()
+
+	wait := clampBudget(budget, shutdownFlowSteeringStopCap)
+	if wait <= 0 {
+		slog.Warn("shutdown: skipping flow-steering stop join because shutdown budget is exhausted",
+			"issue", "#19108")
+		return false
+	}
+	return b.StopWithBudget(wait)
 }

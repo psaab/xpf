@@ -510,6 +510,7 @@ func (d *Daemon) enterBootstrapModeWithLifeline(restoreLifeline bool) error {
 	// so the lifecycle is exercised by the rollback unit tests too (it is a
 	// no-op when no monitor is running). Runs under the caller's d.applySem.
 	d.stopAndDiscardNATPoolAlarm()
+	d.reconcileFlowSteering(false, 0, nil)
 	d.disarmIPsecPeerFailoverLoop()
 
 	// #6742: relinquish cluster mastership and stop cluster comms BEFORE the
