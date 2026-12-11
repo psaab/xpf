@@ -11,7 +11,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"math"
 	"net/netip"
 	"runtime"
 	"strings"
@@ -142,6 +141,17 @@ type ifreqEthtool struct {
 	_    [16]byte
 }
 
+// Compile-time 64-bit Linux ABI pins for struct ifreq.
+var (
+	_ [ethtoolIfreqSize]byte    = [unsafe.Sizeof(ifreqEthtool{})]byte{}
+	_ [ethtoolIfreqDataOff]byte = [unsafe.Offsetof(ifreqEthtool{}.data)]byte{}
+	_ [8]byte                   = [unsafe.Sizeof(uintptr(0))]byte{}
+)
+
+func validEthtoolIfaceName(iface string) bool {
+	return len(iface) > 0 && len(iface) < unix.IFNAMSIZ && strings.IndexByte(iface, 0) < 0
+}
+
 // ioctlFlowSteerNIC is the production flowSteerNIC backed directly by Linux
 // SIOCETHTOOL ioctls via golang.org/x/sys/unix (zero subprocess forks).
 type ioctlFlowSteerNIC struct {
@@ -157,7 +167,7 @@ func newIoctlFlowSteerNIC() *ioctlFlowSteerNIC {
 }
 
 func siocEthtool(iface string, payload []byte) (uintptr, error) {
-	if len(iface) == 0 || len(iface) >= unix.IFNAMSIZ || len(payload) < 4 {
+	if !validEthtoolIfaceName(iface) || len(payload) < 4 {
 		return 0, unix.EINVAL
 	}
 	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
@@ -183,7 +193,7 @@ func (n *ioctlFlowSteerNIC) doIoctl(ctx context.Context, iface string, payload [
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if len(iface) == 0 || len(iface) >= unix.IFNAMSIZ || len(payload) < 4 {
+	if !validEthtoolIfaceName(iface) || len(payload) < 4 {
 		return 0, unix.EINVAL
 	}
 	fn := n.ioctlFn
@@ -223,7 +233,7 @@ func (n *ioctlFlowSteerNIC) probeAndEnableNtuple(
 	if err := ctx.Err(); err != nil {
 		return flowSteerProbeTransientFail, err
 	}
-	if len(iface) == 0 || len(iface) >= unix.IFNAMSIZ {
+	if !validEthtoolIfaceName(iface) {
 		return flowSteerProbeUnsupportedPermanent, unix.EINVAL
 	}
 
@@ -334,7 +344,7 @@ func (n *ioctlFlowSteerNIC) addRule(
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if len(iface) == 0 || len(iface) >= unix.IFNAMSIZ {
+	if !validEthtoolIfaceName(iface) {
 		return 0, unix.EINVAL
 	}
 	// Validate and pre-encode the tuple before issuing any ioctls.
@@ -355,7 +365,11 @@ func (n *ioctlFlowSteerNIC) addRule(
 		if _, err := n.doIoctl(ctx, iface, buf); err != nil {
 			return 0, err
 		}
-		return binary.NativeEndian.Uint32(buf[ethtoolFSLocationOff : ethtoolFSLocationOff+4]), nil
+		gotLoc := binary.NativeEndian.Uint32(buf[ethtoolFSLocationOff : ethtoolFSLocationOff+4])
+		if gotLoc&rxClsLocSpecial != 0 {
+			return 0, fmt.Errorf("ethtool SRXCLSRLINS returned unresolved special location 0x%x", gotLoc)
+		}
+		return gotLoc, nil
 	}
 
 	var lastErr error
@@ -402,7 +416,7 @@ func (n *ioctlFlowSteerNIC) deleteRule(ctx context.Context, iface string, ruleID
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if len(iface) == 0 || len(iface) >= unix.IFNAMSIZ {
+	if !validEthtoolIfaceName(iface) {
 		return unix.EINVAL
 	}
 	buf := encodeRxNFCDelete(ruleID)
@@ -485,10 +499,13 @@ func (n *ioctlFlowSteerNIC) enableFeatureBit(
 	blocks uint32,
 	featIdx uint32,
 ) (uintptr, error) {
+	b := featIdx / 32
+	if b >= blocks {
+		return 0, unix.EINVAL
+	}
 	buf := make([]byte, ethtoolSFeaturesHdrSize+int(blocks)*ethtoolSFeaturesBlockSize)
 	binary.NativeEndian.PutUint32(buf[0:4], ethtoolSFeatures)
 	binary.NativeEndian.PutUint32(buf[ethtoolSFeaturesSizeOff:ethtoolSFeaturesSizeOff+4], blocks)
-	b := featIdx / 32
 	mask := uint32(1) << (featIdx % 32)
 	base := ethtoolSFeaturesHdrSize + int(b)*ethtoolSFeaturesBlockSize
 	binary.NativeEndian.PutUint32(buf[base+ethtoolSFeatValidOff:base+ethtoolSFeatValidOff+4], mask)
@@ -543,20 +560,25 @@ func (n *ioctlFlowSteerNIC) getRxRuleAll(
 		data := binary.NativeEndian.Uint64(buf[ethtoolRxNFCDataOff : ethtoolRxNFCDataOff+8])
 		tableSize := data & ^uint64(rxClsLocSpecial)
 		outCnt := uint64(binary.NativeEndian.Uint32(buf[ethtoolRxNFCRuleCntOff : ethtoolRxNFCRuleCntOff+4]))
-		if outCnt > capSlots && attempt == 0 && capSlots < ethtoolMaxRuleCap {
-			nextCap := outCnt + 16
-			if nextCap > ethtoolMaxRuleCap {
-				nextCap = ethtoolMaxRuleCap
+		if outCnt > ethtoolMaxRuleCap {
+			// Fail closed: never return a truncated occupied-slot list that
+			// could cause SRXCLSRLINS to overwrite an existing rule.
+			return 0, nil, unix.EMSGSIZE
+		}
+		if outCnt > capSlots {
+			if attempt == 0 && capSlots < ethtoolMaxRuleCap {
+				nextCap := outCnt + 16
+				if nextCap > ethtoolMaxRuleCap {
+					nextCap = ethtoolMaxRuleCap
+				}
+				capSlots = nextCap
+				continue
 			}
-			capSlots = nextCap
-			continue
+			// Fail closed after retry exhaustion.
+			return 0, nil, unix.EMSGSIZE
 		}
-		readCnt := outCnt
-		if readCnt > capSlots {
-			readCnt = capSlots
-		}
-		locs := make([]uint32, readCnt)
-		for i := uint64(0); i < readCnt; i++ {
+		locs := make([]uint32, outCnt)
+		for i := uint64(0); i < outCnt; i++ {
 			off := ethtoolRxNFCRuleLocsOff + int(i)*4
 			locs[i] = binary.NativeEndian.Uint32(buf[off : off+4])
 		}
@@ -570,8 +592,10 @@ func findFreeRxRuleLocation(tableSize uint64, occupied []uint32) (uint32, bool) 
 		return 0, false
 	}
 	maxSlots := tableSize
-	if maxSlots > math.MaxUint32 {
-		maxSlots = math.MaxUint32
+	// Clamp below RX_CLS_LOC_SPECIAL (bit 31) so candidate slots never collide
+	// with special kernel location flags.
+	if maxSlots > uint64(rxClsLocSpecial) {
+		maxSlots = uint64(rxClsLocSpecial)
 	}
 	used := make(map[uint32]struct{}, len(occupied))
 	for _, loc := range occupied {

@@ -1,7 +1,7 @@
 // Package daemon implements the xpf daemon lifecycle.
 //
 // This file implements the pure elephant-flow rebalance planning logic for
-// hardware `ethtool -N` RX-ring steering (flow_steering.go).
+// hardware SIOCETHTOOL ntuple RX-ring steering (flow_steering.go).
 package daemon
 
 import (

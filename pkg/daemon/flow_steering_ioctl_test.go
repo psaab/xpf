@@ -393,6 +393,17 @@ func TestIoctlFlowSteer_WireEncodingAllFourFlowTypes(t *testing.T) {
 				if buf[128] != 0x00 {
 					t.Fatalf("m_u.tclass = 0x%x, want 0x00 (wildcard)", buf[128])
 				}
+				// h_ext (@72..92) and m_ext (@144..168) must be all zero (no VLAN/ext).
+				for i := 72; i < 92; i++ {
+					if buf[i] != 0 {
+						t.Fatalf("non-zero h_ext byte at offset %d: 0x%x", i, buf[i])
+					}
+				}
+				for i := 144; i < 168; i++ {
+					if buf[i] != 0 {
+						t.Fatalf("non-zero m_ext byte at offset %d: 0x%x", i, buf[i])
+					}
+				}
 				if got := binary.NativeEndian.Uint64(buf[168:176]); got != 5 {
 					t.Fatalf("fs.ring_cookie = %d, want 5", got)
 				}
@@ -750,7 +761,103 @@ func TestIoctlFlowSteer_AddRuleEdgeCasesAndDeleteENOENT(t *testing.T) {
 		}
 	})
 
-	t.Run("delete_enoent_and_invalid_ifname", func(t *testing.T) {
+	t.Run("grxclsrlall_fails_closed_on_persistent_truncation_without_installing_rule", func(t *testing.T) {
+		// FAIL-ON-REVERT (Seats 1 & 2 HIGH): if GRXCLSRLALL keeps reporting
+		// outCnt > capSlots after retry exhaustion (concurrent rule storm),
+		// getRxRuleAll MUST fail closed with EMSGSIZE and addRule MUST NOT
+		// issue SRXCLSRLINS (which could overwrite an omitted occupied slot!).
+		k := newMlx5FakeKernel(true)
+		k.tableSize = 1024
+		calls := 0
+		nic := &ioctlFlowSteerNIC{
+			ioctlFn: func(iface string, payload []byte) (uintptr, error) {
+				cmd := binary.NativeEndian.Uint32(payload[0:4])
+				if cmd == ethtoolGRxClsRlAll {
+					calls++
+					capSlots := binary.NativeEndian.Uint32(payload[ethtoolRxNFCRuleCntOff : ethtoolRxNFCRuleCntOff+4])
+					binary.NativeEndian.PutUint64(payload[ethtoolRxNFCDataOff:ethtoolRxNFCDataOff+8], k.tableSize)
+					// Always report more occupied rules than fit in the caller's buffer.
+					binary.NativeEndian.PutUint32(payload[ethtoolRxNFCRuleCntOff:ethtoolRxNFCRuleCntOff+4], capSlots+32)
+					k.cmds = append(k.cmds, cmd)
+					return 0, nil
+				}
+				return k.handle(iface, payload)
+			},
+		}
+
+		_, err := nic.addRule(context.Background(), "ge-0-0-1", tup, 2)
+		if !errors.Is(err, unix.EMSGSIZE) {
+			t.Fatalf("persistent GRXCLSRLALL truncation err = %v, want EMSGSIZE", err)
+		}
+		if calls != 2 {
+			t.Fatalf("expected 2 GRXCLSRLALL attempts before failing closed, got %d", calls)
+		}
+		if slices.Contains(k.cmds, uint32(ethtoolSRxClsRlIns)) {
+			t.Fatal("truncated GRXCLSRLALL must fail closed without issuing SRXCLSRLINS")
+		}
+	})
+
+	t.Run("grxclsrlall_fails_closed_when_outcnt_exceeds_max_rule_cap", func(t *testing.T) {
+		k := newMlx5FakeKernel(true)
+		k.tableSize = 100000
+		calls := 0
+		nic := &ioctlFlowSteerNIC{
+			ioctlFn: func(iface string, payload []byte) (uintptr, error) {
+				cmd := binary.NativeEndian.Uint32(payload[0:4])
+				if cmd == ethtoolGRxClsRlAll {
+					calls++
+					binary.NativeEndian.PutUint64(payload[ethtoolRxNFCDataOff:ethtoolRxNFCDataOff+8], k.tableSize)
+					binary.NativeEndian.PutUint32(payload[ethtoolRxNFCRuleCntOff:ethtoolRxNFCRuleCntOff+4], ethtoolMaxRuleCap+1)
+					k.cmds = append(k.cmds, cmd)
+					return 0, nil
+				}
+				return k.handle(iface, payload)
+			},
+		}
+
+		_, err := nic.addRule(context.Background(), "ge-0-0-1", tup, 2)
+		if !errors.Is(err, unix.EMSGSIZE) {
+			t.Fatalf("outCnt > ethtoolMaxRuleCap err = %v, want EMSGSIZE", err)
+		}
+		if calls != 1 {
+			t.Fatalf("expected immediate fail-closed on attempt 1 when outCnt > max cap, got %d calls", calls)
+		}
+		if slices.Contains(k.cmds, uint32(ethtoolSRxClsRlIns)) {
+			t.Fatal("outCnt > ethtoolMaxRuleCap must never issue SRXCLSRLINS")
+		}
+	})
+
+	t.Run("find_free_location_clamps_below_rx_cls_loc_special", func(t *testing.T) {
+		loc, ok := findFreeRxRuleLocation(uint64(rxClsLocAny), nil)
+		if !ok {
+			t.Fatal("expected free location for oversized tableSize")
+		}
+		if loc&rxClsLocSpecial != 0 || loc != rxClsLocSpecial-1 {
+			t.Fatalf("findFreeRxRuleLocation = 0x%x, want 0x%x (bit 31 clear)", loc, rxClsLocSpecial-1)
+		}
+	})
+
+	t.Run("special_driver_unresolved_location_rejected", func(t *testing.T) {
+		k := newMlx5FakeKernel(true)
+		k.specialLoc = true
+		nic := &ioctlFlowSteerNIC{
+			ioctlFn: func(iface string, payload []byte) (uintptr, error) {
+				cmd := binary.NativeEndian.Uint32(payload[0:4])
+				if cmd == ethtoolSRxClsRlIns {
+					// Simulate buggy driver returning 0 without rewriting RX_CLS_LOC_ANY.
+					k.cmds = append(k.cmds, cmd)
+					return 0, nil
+				}
+				return k.handle(iface, payload)
+			},
+		}
+
+		if _, err := nic.addRule(context.Background(), "ge-0-0-1", tup, 1); err == nil {
+			t.Fatal("expected error when RX_CLS_LOC_SPECIAL driver returns unresolved RX_CLS_LOC_ANY")
+		}
+	})
+
+	t.Run("delete_enoent_invalid_ifname_and_oob_enable_feature", func(t *testing.T) {
 		k := newMlx5FakeKernel(true)
 		nic := &ioctlFlowSteerNIC{ioctlFn: k.handle}
 
@@ -759,11 +866,17 @@ func TestIoctlFlowSteer_AddRuleEdgeCasesAndDeleteENOENT(t *testing.T) {
 			t.Fatalf("deleteRule missing rule err = %v, want ENOENT (absent)", err)
 		}
 
-		if err := nic.deleteRule(context.Background(), "", 1); !errors.Is(err, unix.EINVAL) {
-			t.Fatalf("empty iface err = %v, want EINVAL", err)
+		for _, bad := range []string{"", "interface-name-16", "ge-0\x00-1"} {
+			if err := nic.deleteRule(context.Background(), bad, 1); !errors.Is(err, unix.EINVAL) {
+				t.Fatalf("deleteRule(%q) err = %v, want EINVAL", bad, err)
+			}
+			if _, err := siocEthtool(bad, make([]byte, 4)); !errors.Is(err, unix.EINVAL) {
+				t.Fatalf("siocEthtool(%q) err = %v, want EINVAL", bad, err)
+			}
 		}
-		if err := nic.deleteRule(context.Background(), "interface-name-16", 1); !errors.Is(err, unix.EINVAL) {
-			t.Fatalf("oversize iface err = %v, want EINVAL", err)
+
+		if _, err := nic.enableFeatureBit(context.Background(), "ge-0-0-1", 1, 32); !errors.Is(err, unix.EINVAL) {
+			t.Fatalf("enableFeatureBit out-of-bounds err = %v, want EINVAL", err)
 		}
 	})
 }
