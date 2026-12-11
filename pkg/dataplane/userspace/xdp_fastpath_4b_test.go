@@ -434,3 +434,206 @@ func xdpFastPathIPv6TCPPacket4B(src, dst [16]byte, sport, dport uint16) []byte {
 	pkt[67] = 0x10 // ACK
 	return pkt
 }
+
+func TestSyncLocalBloomIncompleteEnumOrderingAndLookupError4B(t *testing.T) {
+	newBloomMap := func(t *testing.T) *ebpf.Map {
+		t.Helper()
+		bm, err := ebpf.NewMap(&ebpf.MapSpec{
+			Type:       ebpf.Array,
+			KeySize:    4,
+			ValueSize:  uint32(unsafe.Sizeof(userspaceLocalBloomValue{})),
+			MaxEntries: 1,
+		})
+		if err != nil {
+			skipIfBPFMapUnavailable(t, "new userspace_local_bloom map", err)
+		}
+		t.Cleanup(func() { bm.Close() })
+		return bm
+	}
+
+	t.Run("incomplete enum publishes union bloom BEFORE mutating localV4/localV6", func(t *testing.T) {
+		m := New()
+		// MaxEntries=1 pre-filled with oldIP so adding newIP fails with E2BIG.
+		localV4Map, err := ebpf.NewMap(&ebpf.MapSpec{
+			Type:       ebpf.Hash,
+			KeySize:    uint32(unsafe.Sizeof(userspaceLocalV4Key{})),
+			ValueSize:  1,
+			MaxEntries: 1,
+		})
+		if err != nil {
+			skipIfBPFMapUnavailable(t, "new userspace_local_v4 map", err)
+		}
+		t.Cleanup(func() { localV4Map.Close() })
+		localV6Map, err := ebpf.NewMap(&ebpf.MapSpec{
+			Type:       ebpf.Hash,
+			KeySize:    uint32(unsafe.Sizeof(userspaceShimLocalV6Key{})),
+			ValueSize:  1,
+			MaxEntries: 4,
+		})
+		if err != nil {
+			skipIfBPFMapUnavailable(t, "new userspace_local_v6 map", err)
+		}
+		t.Cleanup(func() { localV6Map.Close() })
+		bloomMap := newBloomMap(t)
+
+		injectShimMap(t, m.bpfShim, mapNameUserspaceLocalV4, localV4Map)
+		injectShimMap(t, m.bpfShim, mapNameUserspaceLocalV6, localV6Map)
+		injectShimMap(t, m.bpfShim, mapNameUserspaceLocalBloom, bloomMap)
+
+		oldIP := [4]byte{192, 0, 2, 10}
+		newIP := [4]byte{198, 51, 100, 20}
+		oldKey := userspaceLocalV4Key{Domain: 0, Addr: binary.BigEndian.Uint32(oldIP[:])}
+		newKey := userspaceLocalV4Key{Domain: 0, Addr: binary.BigEndian.Uint32(newIP[:])}
+
+		if err := localV4Map.Update(oldKey, uint8(1), ebpf.UpdateAny); err != nil {
+			t.Fatalf("seed old localV4: %v", err)
+		}
+		oldBloom := buildUserspaceLocalBloom(map[userspaceLocalV4Key]struct{}{oldKey: {}}, nil)
+		if err := bloomMap.Update(uint32(0), oldBloom, ebpf.UpdateAny); err != nil {
+			t.Fatalf("seed old bloom: %v", err)
+		}
+
+		// Incomplete enum with newKey: localV4Map.Update(newKey) MUST fail (full),
+		// proving that unionBloom was written BEFORE localV4Map mutation.
+		err = m.syncLocalAddressMapsWithSetsLocked(
+			map[userspaceLocalV4Key]struct{}{newKey: {}},
+			nil,
+			false,
+		)
+		if err == nil {
+			t.Fatal("expected E2BIG error when inserting newKey into 1-entry localV4Map")
+		}
+
+		var gotBloom userspaceLocalBloomValue
+		if err := bloomMap.Lookup(uint32(0), &gotBloom); err != nil {
+			t.Fatalf("lookup bloom after failed incomplete-enum update: %v", err)
+		}
+		if gotBloom.Populated != 1 {
+			t.Fatalf("gotBloom.Populated = %d, want 1", gotBloom.Populated)
+		}
+		var oldAddr, newAddr [16]byte
+		copy(oldAddr[:4], oldIP[:])
+		copy(newAddr[:4], newIP[:])
+		if !localBloomMayContain(gotBloom.Words, localBloomAFInet, oldAddr) {
+			t.Fatalf("union bloom dropped oldIP bits before localV4Map mutation")
+		}
+		if !localBloomMayContain(gotBloom.Words, localBloomAFInet, newAddr) {
+			t.Fatalf("union bloom did not publish newIP bits BEFORE localV4Map mutation on !enumComplete")
+		}
+	})
+
+	t.Run("bloom lookup error is propagated and aborts before localV4/localV6 mutation", func(t *testing.T) {
+		for _, enumComplete := range []bool{false, true} {
+			m := New()
+			localV4Map, err := ebpf.NewMap(&ebpf.MapSpec{
+				Type:       ebpf.Hash,
+				KeySize:    uint32(unsafe.Sizeof(userspaceLocalV4Key{})),
+				ValueSize:  1,
+				MaxEntries: 4,
+			})
+			if err != nil {
+				skipIfBPFMapUnavailable(t, "new userspace_local_v4 map", err)
+			}
+			t.Cleanup(func() { localV4Map.Close() })
+			localV6Map, err := ebpf.NewMap(&ebpf.MapSpec{
+				Type:       ebpf.Hash,
+				KeySize:    uint32(unsafe.Sizeof(userspaceShimLocalV6Key{})),
+				ValueSize:  1,
+				MaxEntries: 4,
+			})
+			if err != nil {
+				skipIfBPFMapUnavailable(t, "new userspace_local_v6 map", err)
+			}
+			t.Cleanup(func() { localV6Map.Close() })
+			bloomMap := newBloomMap(t)
+
+			injectShimMap(t, m.bpfShim, mapNameUserspaceLocalV4, localV4Map)
+			injectShimMap(t, m.bpfShim, mapNameUserspaceLocalV6, localV6Map)
+			injectShimMap(t, m.bpfShim, mapNameUserspaceLocalBloom, bloomMap)
+
+			// Force bloomMap.Lookup to fail.
+			if err := bloomMap.Close(); err != nil {
+				t.Fatalf("close bloomMap: %v", err)
+			}
+
+			key := userspaceLocalV4Key{Domain: 0, Addr: binary.BigEndian.Uint32([]byte{198, 51, 100, 99})}
+			err = m.syncLocalAddressMapsWithSetsLocked(
+				map[userspaceLocalV4Key]struct{}{key: {}},
+				nil,
+				enumComplete,
+			)
+			if err == nil {
+				t.Fatalf("enumComplete=%v: expected bloomMap.Lookup error, got nil", enumComplete)
+			}
+			if !strings.Contains(err.Error(), "lookup userspace_local_bloom") {
+				t.Fatalf("enumComplete=%v: err = %v, want substring %q", enumComplete, err, "lookup userspace_local_bloom")
+			}
+			var got uint8
+			if lookupErr := localV4Map.Lookup(key, &got); lookupErr == nil {
+				t.Fatalf("enumComplete=%v: localV4Map was mutated despite bloomMap.Lookup failure", enumComplete)
+			}
+		}
+	})
+}
+
+func TestSyncIngressFastMapOrderingAndLifecycleResets4B(t *testing.T) {
+	t.Run("fast map is synced before syncIngressDomainMapLocked failure", func(t *testing.T) {
+		m, ifaceMap := newIngressManager(t, ebpf.Hash, 16)
+		fastMap, err := ebpf.NewMap(&ebpf.MapSpec{
+			Type:       ebpf.Array,
+			KeySize:    4,
+			ValueSize:  1,
+			MaxEntries: 64,
+		})
+		if err != nil {
+			skipIfBPFMapUnavailable(t, "new userspace_ingress_ifaces_fast map", err)
+		}
+		t.Cleanup(func() { fastMap.Close() })
+		injectShimMap(t, m.bpfShim, mapNameUserspaceIngressIfacesFast, fastMap)
+
+		domainMap := m.bpfShim.Map(mapNameUserspaceIngressDomains)
+		if err := domainMap.Close(); err != nil {
+			t.Fatalf("close domainMap to force domain sync error: %v", err)
+		}
+
+		if err := m.syncIngressIfaceMapLocked(ingressSnapshot(10)); err == nil {
+			t.Fatal("expected domain map sync error, got nil")
+		}
+		var ifaceVal, fastVal uint8
+		if err := ifaceMap.Lookup(uint32(10), &ifaceVal); err != nil {
+			t.Fatalf("ifaceMap missing ifindex 10: %v", err)
+		}
+		if err := fastMap.Lookup(uint32(10), &fastVal); err != nil {
+			t.Fatalf("fastMap lookup 10: %v", err)
+		}
+		wantFast := userspaceIngressIfaceFastValid | userspaceIngressIfaceFlagAdjudicated
+		if fastVal != wantFast {
+			t.Fatalf("fastMap[10] = %#x, want %#x (must sync BEFORE syncIngressDomainMapLocked)", fastVal, wantFast)
+		}
+	})
+
+	t.Run("Close Teardown and Load reset ingressFastInitialized and localBloomSynced", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			fn   func(*Manager) error
+		}{
+			{name: "Close", fn: (*Manager).Close},
+			{name: "Teardown", fn: (*Manager).Teardown},
+			{name: "Load", fn: (*Manager).Load},
+		} {
+			m := &Manager{
+				ingressFastInitialized: true,
+				localBloomSynced:       true,
+			}
+			if err := tc.fn(m); err != nil {
+				t.Fatalf("%s() returned unexpected error with nil bpfShim: %v", tc.name, err)
+			}
+			if m.ingressFastInitialized {
+				t.Fatalf("%s() did not reset ingressFastInitialized", tc.name)
+			}
+			if m.localBloomSynced {
+				t.Fatalf("%s() did not reset localBloomSynced", tc.name)
+			}
+		}
+	})
+}

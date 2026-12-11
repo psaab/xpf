@@ -187,6 +187,27 @@ fn filter_counter_reset_preserves_post_clear_increments_15107() {
 }
 
 #[test]
+fn filter_counter_concurrent_resets_do_not_over_advance_baseline() {
+    let counter = FilterTermCounter::default();
+    counter.add_batch(100, 6400);
+
+    // Simulate two concurrent resets observing the same raw shard sum before
+    // either updates the baselines; fetch_max must keep baseline at 100/6400
+    // rather than double-advancing to 200/12800.
+    let raw_packets = counter.raw_packets();
+    let raw_bytes = counter.raw_bytes();
+    counter.advance_baseline(raw_packets, raw_bytes);
+    counter.advance_baseline(raw_packets, raw_bytes);
+
+    counter.add_batch(3, 192);
+    assert_eq!(
+        (counter.packets(), counter.bytes()),
+        (3, 192),
+        "concurrent filter resets must not over-advance baseline and swallow post-clear hits"
+    );
+}
+
+#[test]
 fn sharded_filter_counter_multi_worker_and_interleaved_input_output_coalescer() {
     let input_term = Arc::new(FilterTermCounter::default());
     let output_term = Arc::new(FilterTermCounter::default());

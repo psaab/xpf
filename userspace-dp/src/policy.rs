@@ -730,21 +730,33 @@ impl PolicyRuleCounter {
     }
 
     #[inline]
-    fn load_packets(&self) -> u64 {
+    fn load_raw_packets(&self) -> u64 {
         let mut sum = 0u64;
         for shard in self.shards.iter() {
             sum = sum.wrapping_add(shard.packets.load(Ordering::Relaxed));
         }
-        sum.saturating_sub(self.baseline_packets.load(Ordering::Relaxed))
+        sum
     }
 
     #[inline]
-    fn load_bytes(&self) -> u64 {
+    fn load_raw_bytes(&self) -> u64 {
         let mut sum = 0u64;
         for shard in self.shards.iter() {
             sum = sum.wrapping_add(shard.bytes.load(Ordering::Relaxed));
         }
-        sum.saturating_sub(self.baseline_bytes.load(Ordering::Relaxed))
+        sum
+    }
+
+    #[inline]
+    fn load_packets(&self) -> u64 {
+        self.load_raw_packets()
+            .saturating_sub(self.baseline_packets.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    fn load_bytes(&self) -> u64 {
+        self.load_raw_bytes()
+            .saturating_sub(self.baseline_bytes.load(Ordering::Relaxed))
     }
 
     /// #5445 (test-only): the shared packet total, for asserting that the
@@ -809,27 +821,25 @@ impl PolicyRuleCounter {
         // generation) is discarded at its next flush instead of replaying
         // onto the counter. The generation only ever increases.
         self.generation.fetch_add(1, Ordering::Release);
-        // #3782: observe the current (pre-clear) totals, then advance the
-        // monotonic baseline by EXACTLY that amount so concurrent post-clear
-        // increments survive and worker shard cache lines are never dirtied.
-        let observed_packets = self.load_packets();
-        let observed_bytes = self.load_bytes();
-        self.subtract_observed(observed_packets, observed_bytes);
+        // #3782: observe the current raw monotonic shard sums and advance the
+        // monotonic baselines via `fetch_max` (idempotent under concurrent
+        // resets, matching `ZoneTotalsAtomic` / `FloodTotalsAtomic`) so
+        // concurrent post-clear increments survive and worker shard cache lines
+        // are never dirtied.
+        let raw_packets = self.load_raw_packets();
+        let raw_bytes = self.load_raw_bytes();
+        self.subtract_observed(raw_packets, raw_bytes);
     }
 
-    /// #3782: advance the baseline by `observed_*` so only the observed
-    /// pre-clear totals are removed while any concurrent post-clear increment
-    /// survives intact.
+    /// #3782: advance the monotonic baselines to at least the observed raw
+    /// pre-clear sums (`fetch_max`), so only the observed pre-clear totals are
+    /// removed while concurrent post-clear increments survive intact and
+    /// concurrent resets cannot double-subtract.
     #[inline]
-    fn subtract_observed(&self, observed_packets: u64, observed_bytes: u64) {
-        if observed_packets != 0 {
-            self.baseline_packets
-                .fetch_add(observed_packets, Ordering::Relaxed);
-        }
-        if observed_bytes != 0 {
-            self.baseline_bytes
-                .fetch_add(observed_bytes, Ordering::Relaxed);
-        }
+    fn subtract_observed(&self, raw_packets: u64, raw_bytes: u64) {
+        self.baseline_packets
+            .fetch_max(raw_packets, Ordering::Relaxed);
+        self.baseline_bytes.fetch_max(raw_bytes, Ordering::Relaxed);
     }
 
     /// #3448: current clear epoch. Stamped onto a per-worker pending batch

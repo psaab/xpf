@@ -130,6 +130,19 @@ var userspaceRebuiltCollectionPinMapNames = [...]string{
 	userspaceLocalBloomMapName,
 }
 
+// userspaceAlwaysResetPinMapNames lists disposable fast-path accelerator pins
+// that must be unconditionally unlinked before NewCollectionWithOptions even
+// when their on-disk ABI already matches the new spec. Unlinking drops only
+// the bpffs dentry (leaving any currently attached XDP program's kernel map
+// refcount intact), so the new collection creates fresh zeroed arrays that
+// transparently fall back to authoritative pinned userspace_ingress_ifaces
+// (valid bit 0) and Populated=0 across Old->New, New->New, and New->Old->New
+// transitions until Go repopulates them from the current snapshot.
+var userspaceAlwaysResetPinMapNames = [...]string{
+	userspaceIngressIfacesFastMapName,
+	userspaceLocalBloomMapName,
+}
+
 // pinnedMaps lists maps that survive daemon restarts via BPF
 // filesystem pins. Config-derived maps are repopulated from config
 // on every Compile(). Infrastructure maps (per-CPU scratch,
@@ -186,6 +199,16 @@ func (m *Manager) loadUserspaceShimObjectsOnce() (err error) {
 		if ms, ok := userspaceSpec.Maps[name]; ok {
 			ms.Pinning = ebpf.PinByName
 		}
+	}
+
+	// Unconditionally unlink disposable fast-path accelerator pins even when
+	// their on-disk ABI matches so the new collection creates fresh zeroed
+	// arrays (valid=0 / Populated=0) instead of inheriting stale accelerator
+	// state across Old->New, New->New, or New->Old->New restarts. Unlinking
+	// drops only the bpffs dentry; any running XDP program keeps its kernel
+	// map refcount intact.
+	if err := resetUserspaceAlwaysResetPins(bpfPinPath, userspaceSpec); err != nil {
+		return err
 	}
 
 	// These maps contain counters or configuration-derived classifier rows,
@@ -761,6 +784,32 @@ func perCPUArrayMapSpec(name string, valueSize, maxEntries uint32) *ebpf.MapSpec
 func sizeOf[T any]() uint32 {
 	var zero T
 	return uint32(unsafe.Sizeof(zero))
+}
+
+// resetUserspaceAlwaysResetPins unconditionally unlinks every pin in
+// userspaceAlwaysResetPinMapNames that the collection spec declares so
+// NewCollectionWithOptions always allocates fresh zeroed accelerator arrays
+// instead of reusing potentially stale same-ABI pinned data. Unlinking removes
+// only the bpffs dentry; any already-attached XDP program keeps its kernel map
+// refcount intact.
+func resetUserspaceAlwaysResetPins(pinDir string, spec *ebpf.CollectionSpec) error {
+	for _, name := range userspaceAlwaysResetPinMapNames {
+		if spec != nil {
+			if _, ok := spec.Maps[name]; !ok {
+				continue
+			}
+		}
+		pinPath := filepath.Join(pinDir, name)
+		if err := os.Remove(pinPath); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return fmt.Errorf("reset always-reset shim map pin %s: %w", pinPath, err)
+		}
+		slog.Info("unlinked disposable fast-path shim map pin before collection load",
+			"map", name, "path", pinPath)
+	}
+	return nil
 }
 
 // reconcileRebuiltCollectionPin removes a stale pinned map whose on-disk shape

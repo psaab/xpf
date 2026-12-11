@@ -10409,6 +10409,25 @@ fn clear_preserves_concurrent_post_clear_hit_3782() {
     );
 }
 
+#[test]
+fn concurrent_policy_counter_resets_do_not_over_advance_baseline() {
+    let counter = PolicyRuleCounter::default();
+    counter.add_batch(100, 6400);
+
+    // Simulate two concurrent resets observing the same raw shard sum before
+    // either writes the baseline. With fetch_max, applying both is idempotent;
+    // with fetch_add, baseline would jump to 200 and swallow the next 100 hits.
+    let raw_packets = counter.load_raw_packets();
+    let raw_bytes = counter.load_raw_bytes();
+    counter.subtract_observed(raw_packets, raw_bytes);
+    counter.subtract_observed(raw_packets, raw_bytes);
+
+    counter.add_batch(3, 192);
+    let snap = counter.snapshot("trust->untrust/allow-web");
+    assert_eq!(snap.packets, 3, "second concurrent reset must not swallow post-clear packets");
+    assert_eq!(snap.bytes, 192, "second concurrent reset must not swallow post-clear bytes");
+}
+
 // #3451: lock the per-rule counter VALUE contract that the snapshot path
 // exposes to `show security policies hit-count` / REST / Prometheus: `add` and
 // `add_batch` accumulate into the right field, `snapshot` reports packets as

@@ -1493,6 +1493,13 @@ func (m *Manager) SessionSyncSweepProfile() (bool, time.Duration, time.Duration)
 }
 
 func (m *Manager) Load() error {
+	m.mu.Lock()
+	m.ingressFastInitialized = false
+	m.localBloomSynced = false
+	m.mu.Unlock()
+	if m.bpfShim == nil {
+		return nil
+	}
 	return m.bpfShim.LoadUserspaceShim()
 }
 
@@ -1514,6 +1521,8 @@ func (m *Manager) Close() error {
 	defer m.mu.Unlock()
 	m.stopLocked()
 	m.clearBindingIfindexViewLocked()
+	m.ingressFastInitialized = false
+	m.localBloomSynced = false
 	if m.bpfShim == nil {
 		return nil
 	}
@@ -1525,6 +1534,8 @@ func (m *Manager) Teardown() error {
 	defer m.mu.Unlock()
 	m.stopLocked()
 	m.clearBindingIfindexViewLocked()
+	m.ingressFastInitialized = false
+	m.localBloomSynced = false
 	if m.bpfShim == nil {
 		return nil
 	}

@@ -88,18 +88,21 @@ pub(super) fn interrupt_spin_limit(passive_tx_only: bool, has_cos_interfaces: bo
 }
 
 /// Before entering blocking `libc::poll(POLLIN, 1)` in Interrupt mode, kick
-/// any binding whose TX ring has outstanding descriptors needing a wakeup or
-/// at/above the zerocopy backlog threshold so the worker never sleeps with an
-/// unkicked TX ring.
+/// any binding whose TX ring has outstanding descriptors needing a wakeup,
+/// uncommitted kick descriptors (`tx_pending_kick_descriptors > 0`), or
+/// backlog at/above the zerocopy threshold so the worker never sleeps with an
+/// unkicked TX ring. Uses `force = true` so the pre-sleep kick is not
+/// suppressed by `TX_WAKE_MIN_INTERVAL_NS`.
 #[inline]
 pub(super) fn kick_outstanding_tx_before_idle_poll(bindings: &mut [BindingWorker], now_ns: u64) {
     for b in bindings.iter_mut() {
         if b.tx_pipeline.outstanding_tx > 0
             && (b.xsk.tx.needs_wakeup()
+                || b.tx_pipeline.tx_pending_kick_descriptors > 0
                 || b.tx_pipeline.outstanding_tx
                     >= crate::afxdp::tx::rings::ZEROCOPY_TX_BACKLOG_WAKE_THRESHOLD)
         {
-            crate::afxdp::tx::maybe_wake_tx(b, false, now_ns);
+            crate::afxdp::tx::maybe_wake_tx(b, true, now_ns);
         }
     }
 }
@@ -331,6 +334,77 @@ mod tests {
             interrupt_spin_limit(false, true),
             crate::afxdp::IDLE_SPIN_ITERS,
             "normal idle poll with CoS must preserve full 256-iter spin"
+        );
+    }
+
+    #[test]
+    fn kick_outstanding_tx_before_idle_poll_forces_backlog_and_pending_kicks() {
+        use crate::afxdp::tx::rings::ZEROCOPY_TX_BACKLOG_WAKE_THRESHOLD;
+        use crate::afxdp::{TX_WAKE_MIN_INTERVAL_NS, XskBindMode};
+        use std::sync::atomic::Ordering;
+
+        let mut binding = BindingWorker::new_for_mirror_test(7, 1, 11, 0);
+        binding
+            .live
+            .bind_mode
+            .store(XskBindMode::ZeroCopy.as_u8(), Ordering::Relaxed);
+        // Silence expected EBADF stderr from test fd = -1.
+        binding.telemetry.dbg_sendto_err = 5;
+
+        let t0 = 50_000_000u64;
+        binding.timers.last_tx_wake_ns = t0;
+        binding.timers.last_tx_completion_ns = t0;
+
+        // 1) outstanding_tx >= 256 within TX_WAKE_MIN_INTERVAL_NS must still
+        // fire sendto() (force = true bypasses the 50 us rate limit before sleep).
+        binding.tx_pipeline.outstanding_tx = ZEROCOPY_TX_BACKLOG_WAKE_THRESHOLD;
+        binding.tx_pipeline.tx_pending_kick_descriptors = 0;
+        let t1 = t0 + 1;
+        assert!(t1 - t0 < TX_WAKE_MIN_INTERVAL_NS);
+        kick_outstanding_tx_before_idle_poll(std::slice::from_mut(&mut binding), t1);
+        assert_eq!(
+            binding.telemetry.dbg_sendto_calls, 1,
+            "pre-idle-poll backlog >= 256 within TX_WAKE_MIN_INTERVAL_NS must force sendto()"
+        );
+
+        // 2) tx_pending_kick_descriptors > 0 with outstanding_tx < 256 and
+        // !needs_wakeup() must fire sendto() once and clear pending descriptors
+        // so a second call does not spam.
+        binding.tx_pipeline.outstanding_tx = 4;
+        binding.tx_pipeline.tx_pending_kick_descriptors = 4;
+        let t2 = t1 + 1;
+        kick_outstanding_tx_before_idle_poll(std::slice::from_mut(&mut binding), t2);
+        assert_eq!(
+            binding.telemetry.dbg_sendto_calls, 2,
+            "pre-idle-poll with tx_pending_kick_descriptors > 0 must kick TX"
+        );
+        assert_eq!(
+            binding.tx_pipeline.tx_pending_kick_descriptors, 0,
+            "actual sendto() must clear tx_pending_kick_descriptors"
+        );
+        kick_outstanding_tx_before_idle_poll(std::slice::from_mut(&mut binding), t2 + 1);
+        assert_eq!(
+            binding.telemetry.dbg_sendto_calls, 2,
+            "second pre-idle-poll call after descriptors cleared must not spam sendto()"
+        );
+
+        // 3) outstanding_tx == 0 must NOT kick even if pending descriptors is non-zero.
+        binding.tx_pipeline.outstanding_tx = 0;
+        binding.tx_pipeline.tx_pending_kick_descriptors = 2;
+        kick_outstanding_tx_before_idle_poll(std::slice::from_mut(&mut binding), t2 + 2);
+        assert_eq!(
+            binding.telemetry.dbg_sendto_calls, 2,
+            "outstanding_tx == 0 must not kick"
+        );
+
+        // 4) outstanding_tx < 256 with !needs_wakeup() and tx_pending_kick_descriptors == 0
+        // must NOT kick.
+        binding.tx_pipeline.outstanding_tx = ZEROCOPY_TX_BACKLOG_WAKE_THRESHOLD - 1;
+        binding.tx_pipeline.tx_pending_kick_descriptors = 0;
+        kick_outstanding_tx_before_idle_poll(std::slice::from_mut(&mut binding), t2 + 3);
+        assert_eq!(
+            binding.telemetry.dbg_sendto_calls, 2,
+            "below-threshold outstanding_tx with !needs_wakeup() and 0 pending kick descriptors must not kick"
         );
     }
 }

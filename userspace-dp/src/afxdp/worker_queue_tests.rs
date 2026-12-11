@@ -3501,6 +3501,21 @@ fn worker_command_queue_is_empty_fast_tracks_push_drain_and_poison() {
         !q.is_empty_fast(),
         "poisoned queue must stay non-empty-fast until recovered"
     );
+    // Acquiring the poisoned empty queue via Err(e).into_inner() WITHOUT
+    // calling clear_poison() must keep is_empty_fast() == false on Drop so the
+    // worker still visits the queue to recover and clear poison.
+    {
+        let guard = q.lock().unwrap_err().into_inner();
+        assert!(guard.is_empty());
+    }
+    assert!(
+        q.is_poisoned(),
+        "queue must still be poisoned when clear_poison was not called"
+    );
+    assert!(
+        !q.is_empty_fast(),
+        "dropping a guard on an empty-but-still-poisoned queue must NOT clear non_empty"
+    );
     {
         let guard = try_lock_recover(&q).expect("must recover poisoned queue");
         assert!(guard.is_empty());

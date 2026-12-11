@@ -1302,11 +1302,11 @@ func (m *Manager) syncIngressIfaceMapLocked(snapshot *ConfigSnapshot) error {
 			return fmt.Errorf("update userspace_ingress_ifaces %d: %w", ifindex, err)
 		}
 	}
-	if err := m.syncIngressDomainMapLocked(domainMap, buildUserspaceIngressDomainEntries(snapshot)); err != nil {
+	if err := m.syncIngressIfaceFastMapLocked(prior, newIngress, newIngressSet, taggedOnly); err != nil {
 		retainDebt()
 		return err
 	}
-	if err := m.syncIngressIfaceFastMapLocked(prior, newIngress, newIngressSet, taggedOnly); err != nil {
+	if err := m.syncIngressDomainMapLocked(domainMap, buildUserspaceIngressDomainEntries(snapshot)); err != nil {
 		retainDebt()
 		return err
 	}
@@ -1500,7 +1500,24 @@ func (m *Manager) syncLocalAddressMapsWithSetsLocked(
 	desiredBloom := buildUserspaceLocalBloom(desiredV4, desiredV6)
 	var oldBloom userspaceLocalBloomValue
 	if bloomMap != nil {
-		_ = bloomMap.Lookup(uint32(0), &oldBloom)
+		if err := bloomMap.Lookup(uint32(0), &oldBloom); err != nil {
+			return fmt.Errorf("lookup userspace_local_bloom: %w", err)
+		}
+		// Publish the union of old and new bloom bits BEFORE mutating
+		// userspace_local_v4/v6 on BOTH incomplete-enum and complete-enum
+		// paths so newly added local IPs are already covered while existing
+		// rows are retained or pruned. If the bloom has never been populated
+		// from a complete enumeration (Populated == 0), keep it unpopulated
+		// until a complete enumeration finishes below.
+		if oldBloom.Populated != 0 {
+			unionBloom := desiredBloom
+			for i := range unionBloom.Words {
+				unionBloom.Words[i] |= oldBloom.Words[i]
+			}
+			if err := bloomMap.Update(uint32(0), unionBloom, ebpf.UpdateAny); err != nil {
+				return fmt.Errorf("update userspace_local_bloom (union): %w", err)
+			}
+		}
 	}
 	if !enumComplete {
 		for key := range desiredV4 {
@@ -1513,36 +1530,11 @@ func (m *Manager) syncLocalAddressMapsWithSetsLocked(
 				return fmt.Errorf("update userspace_local_v6 %+v: %w", key, err)
 			}
 		}
-		// On an incomplete enumeration, union new bits into an already-populated
-		// bloom so retained kernel VIPs never false-negative; if the bloom has
-		// never been populated from a complete enumeration, keep Populated=0 so
-		// the XDP bypass stays disarmed until a full sync completes.
-		if bloomMap != nil && oldBloom.Populated != 0 {
-			unionBloom := desiredBloom
-			for i := range unionBloom.Words {
-				unionBloom.Words[i] |= oldBloom.Words[i]
-			}
-			if err := bloomMap.Update(uint32(0), unionBloom, ebpf.UpdateAny); err != nil {
-				return fmt.Errorf("update userspace_local_bloom (union): %w", err)
-			}
-		}
 		m.mapsSyncTelemetry.localAddrPruneSkipped.Add(1)
 		slog.Warn("userspace local-address sync: netlink AddrList enumeration incomplete; " +
 			"skipping stale-key prune to avoid removing VRRP VIP/local keys from " +
 			"userspace_local_v4/v6 (will reconcile on the next complete enumeration)")
 		return nil
-	}
-	// Publish the union of old and new bloom bits BEFORE mutating
-	// userspace_local_v4/v6 so newly added local IPs are already covered while
-	// stale rows are being pruned, then tighten to the exact desired bloom.
-	if bloomMap != nil && oldBloom.Populated != 0 {
-		unionBloom := desiredBloom
-		for i := range unionBloom.Words {
-			unionBloom.Words[i] |= oldBloom.Words[i]
-		}
-		if err := bloomMap.Update(uint32(0), unionBloom, ebpf.UpdateAny); err != nil {
-			return fmt.Errorf("update userspace_local_bloom (pre-prune union): %w", err)
-		}
 	}
 	// On a complete enumeration the desired set is authoritative. Prune stale
 	// keys before adding replacements so map occupancy never exceeds max_entries.

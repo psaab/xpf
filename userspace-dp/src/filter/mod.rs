@@ -992,44 +992,58 @@ impl FilterTermCounter {
         self.add_batch(1, packet_bytes);
     }
 
-    /// Total packets summed across all worker shards minus operator-clear baseline.
     #[inline]
-    pub(crate) fn packets(&self) -> u64 {
+    fn raw_packets(&self) -> u64 {
         let mut sum = 0u64;
         for shard in self.shards.iter() {
             sum = sum.wrapping_add(shard.packets.load(Ordering::Relaxed));
         }
-        sum.saturating_sub(self.baseline_packets.load(Ordering::Relaxed))
+        sum
+    }
+
+    #[inline]
+    fn raw_bytes(&self) -> u64 {
+        let mut sum = 0u64;
+        for shard in self.shards.iter() {
+            sum = sum.wrapping_add(shard.bytes.load(Ordering::Relaxed));
+        }
+        sum
+    }
+
+    /// Total packets summed across all worker shards minus operator-clear baseline.
+    #[inline]
+    pub(crate) fn packets(&self) -> u64 {
+        self.raw_packets()
+            .saturating_sub(self.baseline_packets.load(Ordering::Relaxed))
     }
 
     /// Total bytes summed across all worker shards minus operator-clear baseline.
     #[inline]
     pub(crate) fn bytes(&self) -> u64 {
-        let mut sum = 0u64;
-        for shard in self.shards.iter() {
-            sum = sum.wrapping_add(shard.bytes.load(Ordering::Relaxed));
-        }
-        sum.saturating_sub(self.baseline_bytes.load(Ordering::Relaxed))
+        self.raw_bytes()
+            .saturating_sub(self.baseline_bytes.load(Ordering::Relaxed))
     }
 
     /// #15107: operator clear of this term counter. Bumps the clear epoch
     /// FIRST so any per-thread pending batch still holding pre-clear counts
     /// (recorded under the previous generation) is discarded at its next
-    /// flush instead of replaying onto the counter, then advances the baseline
-    /// by EXACTLY the observed pre-clear totals so a legitimate post-clear
-    /// increment landing in the window survives and worker shards are untouched.
+    /// flush instead of replaying onto the counter, then advances the
+    /// monotonic baselines to the observed raw shard sums via `fetch_max`
+    /// (idempotent under concurrent resets, matching `ZoneTotalsAtomic` /
+    /// `FloodTotalsAtomic`) so a legitimate post-clear increment landing in
+    /// the window survives and worker shards are untouched.
     pub(crate) fn reset(&self) {
         self.generation.fetch_add(1, Ordering::Release);
-        let observed_packets = self.packets();
-        let observed_bytes = self.bytes();
-        if observed_packets != 0 {
-            self.baseline_packets
-                .fetch_add(observed_packets, Ordering::Relaxed);
-        }
-        if observed_bytes != 0 {
-            self.baseline_bytes
-                .fetch_add(observed_bytes, Ordering::Relaxed);
-        }
+        let raw_packets = self.raw_packets();
+        let raw_bytes = self.raw_bytes();
+        self.advance_baseline(raw_packets, raw_bytes);
+    }
+
+    #[inline]
+    fn advance_baseline(&self, raw_packets: u64, raw_bytes: u64) {
+        self.baseline_packets
+            .fetch_max(raw_packets, Ordering::Relaxed);
+        self.baseline_bytes.fetch_max(raw_bytes, Ordering::Relaxed);
     }
 
     /// #15107: current clear epoch. Stamped onto a per-thread pending batch

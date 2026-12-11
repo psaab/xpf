@@ -84,10 +84,12 @@ impl WorkerCommandQueue {
         match self.inner.lock() {
             Ok(guard) => Ok(WorkerCommandQueueGuard {
                 guard,
+                inner: &self.inner,
                 non_empty: &self.non_empty,
             }),
             Err(poisoned) => Err(PoisonError::new(WorkerCommandQueueGuard {
                 guard: poisoned.into_inner(),
+                inner: &self.inner,
                 non_empty: &self.non_empty,
             })),
         }
@@ -98,12 +100,14 @@ impl WorkerCommandQueue {
         match self.inner.try_lock() {
             Ok(guard) => Ok(WorkerCommandQueueGuard {
                 guard,
+                inner: &self.inner,
                 non_empty: &self.non_empty,
             }),
             Err(TryLockError::WouldBlock) => Err(TryLockError::WouldBlock),
             Err(TryLockError::Poisoned(poisoned)) => Err(TryLockError::Poisoned(PoisonError::new(
                 WorkerCommandQueueGuard {
                     guard: poisoned.into_inner(),
+                    inner: &self.inner,
                     non_empty: &self.non_empty,
                 },
             ))),
@@ -125,6 +129,7 @@ impl WorkerCommandQueue {
 #[derive(Debug)]
 pub(in crate::afxdp) struct WorkerCommandQueueGuard<'a> {
     guard: MutexGuard<'a, VecDeque<WorkerCommand>>,
+    inner: &'a Mutex<VecDeque<WorkerCommand>>,
     non_empty: &'a crate::afxdp::CachePaddedAtomicBool,
 }
 
@@ -148,8 +153,12 @@ impl Drop for WorkerCommandQueueGuard<'_> {
     #[inline]
     fn drop(&mut self) {
         // Store BEFORE `self.guard` drops and releases the mutex so concurrent
-        // producers cannot interleave a push before this Release store.
-        let has_work = !self.guard.is_empty() || std::thread::panicking();
+        // producers cannot interleave a push before this Release store. Keep
+        // `non_empty = true` while unwinding or while the mutex remains
+        // poisoned so the worker loop still visits the queue and clears poison
+        // (#1807).
+        let has_work =
+            !self.guard.is_empty() || std::thread::panicking() || self.inner.is_poisoned();
         self.non_empty.store(has_work, Ordering::Release);
     }
 }

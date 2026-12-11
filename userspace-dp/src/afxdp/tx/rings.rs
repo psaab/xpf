@@ -371,13 +371,15 @@ pub(in crate::afxdp) fn drain_pending_fill(binding: &mut BindingWorker, now_ns: 
         }
     }
     // Only wake NAPI when the kernel signals it needs fill ring entries (with
-    // immediate wake at or below FILL_WAKE_LOW_WATERMARK and 50 us rate-limit
-    // when >512 frames are already posted to the NIC), or as a safety net every
+    // immediate wake when the pre-commit posted fill depth was at or below
+    // FILL_WAKE_LOW_WATERMARK and 50 us rate-limit when >512 frames were
+    // already posted to the NIC), or as a safety net every
     // FILL_WAKE_SAFETY_INTERVAL_NS to prevent lost-wakeup stalls from the race
     // between commit() and needs_wakeup.
+    let fill_pending_before = binding.xsk.device.pending().saturating_sub(inserted);
     if fill_wake_due(
         binding.xsk.device.needs_wakeup(),
-        binding.xsk.device.pending(),
+        fill_pending_before,
         binding.timers.last_rx_wake_ns,
         now_ns,
     ) {
@@ -1376,5 +1378,64 @@ mod tests {
             t0,
             t0 + FILL_WAKE_SAFETY_INTERVAL_NS
         ));
+    }
+
+    #[test]
+    fn drain_pending_fill_crossing_low_watermark_still_wakes_rx() {
+        let mut binding = BindingWorker::new_for_mirror_test(7, 1, 11, 0);
+        binding
+            .live
+            .bind_mode
+            .store(XskBindMode::ZeroCopy.as_u8(), Ordering::Relaxed);
+        // Use a 1024-entry fill ring so we can cross FILL_WAKE_LOW_WATERMARK (512).
+        binding.xsk.device = crate::xsk_ffi::DeviceQueue::new_for_test(-1, 1024);
+
+        // Pre-fill 500 frames: pending_before = 500 <= FILL_WAKE_LOW_WATERMARK (512).
+        let prefill = FILL_WAKE_LOW_WATERMARK - 12;
+        {
+            let mut fill = binding.xsk.device.fill(prefill);
+            let inserted = fill.insert((0..prefill).map(|i| ((i % 256) as u64) * 4096));
+            fill.commit();
+            assert_eq!(inserted, prefill);
+        }
+        assert_eq!(binding.xsk.device.pending(), prefill);
+        binding.xsk.device.set_fill_needs_wakeup_for_test(true);
+        assert!(binding.xsk.device.needs_wakeup());
+
+        let t0 = 30_000_000u64;
+        binding.timers.last_rx_wake_ns = t0;
+
+        // Queue 32 frames so post-commit pending() = 532 > FILL_WAKE_LOW_WATERMARK (512),
+        // while pre-commit pending_before = 500 <= 512. Within TX_WAKE_MIN_INTERVAL_NS,
+        // drain_pending_fill MUST still wake RX immediately.
+        for i in 0..32u64 {
+            binding
+                .tx_pipeline
+                .pending_fill_frames
+                .push_back((i % 256) * 4096);
+        }
+        assert!(drain_pending_fill(&mut binding, t0 + 1));
+        assert_eq!(binding.xsk.device.pending(), prefill + 32);
+        assert!(binding.xsk.device.pending() > FILL_WAKE_LOW_WATERMARK);
+        assert_eq!(
+            binding.telemetry.dbg_rx_wakeups, 1,
+            "crossing FILL_WAKE_LOW_WATERMARK from pending_before <= 512 to pending_after > 512 \
+             within TX_WAKE_MIN_INTERVAL_NS must still wake RX when needs_wakeup() is set"
+        );
+
+        // Next batch starts with pending_before = 532 > 512 within TX_WAKE_MIN_INTERVAL_NS:
+        // must be rate-limited.
+        for i in 0..32u64 {
+            binding
+                .tx_pipeline
+                .pending_fill_frames
+                .push_back((i % 256) * 4096);
+        }
+        assert!(drain_pending_fill(&mut binding, t0 + 2));
+        assert_eq!(binding.xsk.device.pending(), prefill + 64);
+        assert_eq!(
+            binding.telemetry.dbg_rx_wakeups, 1,
+            "drain starting above FILL_WAKE_LOW_WATERMARK within TX_WAKE_MIN_INTERVAL_NS must stay rate-limited"
+        );
     }
 }

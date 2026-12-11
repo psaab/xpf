@@ -827,6 +827,21 @@ impl DeviceQueue {
         unsafe { bridge_xsk_ring_prod_needs_wakeup(self.rings.fill()) != 0 }
     }
 
+    /// Set or clear `XDP_RING_NEED_WAKEUP` on the fill ring flags word for
+    /// hermetic wakeup-threshold unit tests.
+    #[cfg(test)]
+    pub(crate) fn set_fill_needs_wakeup_for_test(&mut self, needed: bool) {
+        let flags_ptr = self.rings.fill_mut().flags;
+        assert!(!flags_ptr.is_null(), "test fill ring missing flags word");
+        unsafe {
+            if needed {
+                *flags_ptr |= 1;
+            } else {
+                *flags_ptr &= !1;
+            }
+        }
+    }
+
     /// Get XDP statistics (v2).
     pub fn statistics_v2(&self) -> Result<XdpStatisticsV2, Errno> {
         let mut stats = XdpStatisticsV2::default();
