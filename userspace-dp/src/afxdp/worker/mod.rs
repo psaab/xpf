@@ -101,7 +101,7 @@ pub(in crate::afxdp) use loop_body::{
 };
 #[cfg(test)]
 pub(in crate::afxdp) use loop_body::{
-    retry_deferred_conntrack_deletes, retry_deferred_pressure_sheds,
+    reap_expired_sessions, retry_deferred_conntrack_deletes, retry_deferred_pressure_sheds,
 };
 
 // #9412: the synced session entry and its install mapping live in their own file.

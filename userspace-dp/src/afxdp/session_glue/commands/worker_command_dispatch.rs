@@ -19,6 +19,7 @@ pub(in crate::afxdp::session_glue) struct WorkerCommandDispatchContext<'a> {
     pub(in crate::afxdp::session_glue) export_kick_epoch: &'a mut Option<u64>,
     pub(in crate::afxdp::session_glue) stale_replay_dropped_keys: &'a mut Vec<SessionKey>,
     pub(in crate::afxdp::session_glue) deleted_synced_keys: &'a mut Vec<SessionKey>,
+    pub(in crate::afxdp::session_glue) upserted_synced_keys: &'a mut Vec<SessionKey>,
     pub(in crate::afxdp::session_glue) deleted_pptp_control_channels:
         &'a mut Vec<crate::session::pptp::ControlChannelId>,
     pub(in crate::afxdp::session_glue) shaped_tx_requests: &'a mut Vec<TxRequest>,
@@ -77,7 +78,11 @@ pub(in crate::afxdp::session_glue) fn dispatch_worker_commands(
                 super::handle_prewarm_keys_command(ctx, &keys, &context);
             }
             WorkerCommand::UpsertLocal(entry) => {
+                let key = entry.key.clone();
                 super::handle_upsert_local(ctx.sessions, entry, ctx.now_ns);
+                if ctx.sessions.probe_with_origin(&key).is_some() {
+                    ctx.upserted_synced_keys.push(key);
+                }
             }
             WorkerCommand::DeleteSynced(key) => {
                 super::handle_delete_synced(

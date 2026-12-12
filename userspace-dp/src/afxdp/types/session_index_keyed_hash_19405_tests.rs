@@ -250,7 +250,7 @@ fn fx_colliding_session_keys_disperse_and_lookup_fast_19405() {
                 "{label}: expected bounded max bucket occupancy (<=16), got {max_occ}"
             );
         };
-        check_dispersion("SessionManager.synced", manager.synced.lock_shard(0).hasher());
+        check_dispersion("SessionManager.synced", synced.hasher());
         check_dispersion("OwnerRgSessionIndex inner FastSet", rg_bucket.hasher());
         check_dispersion("SharedNatAmbiguityIndex.aliases", nat_amb.aliases.hasher());
 

@@ -1221,17 +1221,21 @@ fn retire_shared_tcp_pair_for_syn(
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
+    forwarding: &ForwardingState,
+    now_ns: u64,
     forward_key: &SessionKey,
     reverse_key: &SessionKey,
 ) {
-    let _ = remove_shared_session_if(
+    if let SharedRemoval::Removed(removed) = remove_shared_session_if(
         shared_sessions,
         shared_nat_sessions,
         shared_forward_wire_sessions,
         shared_owner_rg_indexes,
         forward_key,
         |entry| entry.tcp_close_class != 0,
-    );
+    ) {
+        release_removed_shared_forward_authority(forwarding, &removed, now_ns);
+    }
     if reverse_key != forward_key {
         let _ = remove_shared_session_if(
             shared_sessions,
@@ -1400,12 +1404,15 @@ pub(in crate::afxdp) fn probe_closing_syn_candidate(
 /// applicable capacity/tuple admission gates accept its SYN. A foreign SYN
 /// never calls this; ordinary lookups remain read/refresh-only and cannot
 /// evict either local or shared copies.
+#[expect(clippy::too_many_arguments, reason = "#18792: threads forwarding + now_ns for SharedAuthority release")]
 pub(in crate::afxdp) fn evict_owner_closing_tcp_pair_for_syn(
     sessions: &mut SessionTable,
     shared_sessions: &Arc<ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
+    forwarding: &ForwardingState,
+    now_ns: u64,
     key: &SessionKey,
     tcp_flags: u8,
 ) -> bool {
@@ -1428,6 +1435,8 @@ pub(in crate::afxdp) fn evict_owner_closing_tcp_pair_for_syn(
         shared_nat_sessions,
         shared_forward_wire_sessions,
         shared_owner_rg_indexes,
+        forwarding,
+        now_ns,
         &forward_key,
         &reverse_key,
     );

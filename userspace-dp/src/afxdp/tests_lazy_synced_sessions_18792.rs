@@ -1479,3 +1479,512 @@ fn t5_first_packet_hitless_takeover_and_zero_bpf_under_shard_lock_18792() {
     assert!(r_nat64.decision.nat.nat64);
     assert_eq!(r_nat64.decision.nat.rewrite_src_port, Some(20_099));
 }
+
+// ---------------------------------------------------------------------------
+// T6: Hostile-Review Regression Suite (P1 targeted failback fan-out, sweeper
+//     reverse-materialized protection + #16043 + #19065 + fabric_ingress,
+//     export standby exclusion + #16584 shared_tail attribution, policy-delete
+//     RT_FLOW gating, replica_fenced Worker(w) release, rollback vs release)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn t6_hostile_review_invariants_18792() {
+    let forwarding = snat_and_nat64_forwarding();
+    let snat_alloc = forwarding.source_nat_rules[0].pool_allocator.clone();
+    let (coordinator, queues, event_rx) = make_coordinator(2, forwarding);
+    let t0 = crate::afxdp::neighbor::monotonic_nanos();
+    let timeout_ns = 60 * SEC;
+
+    // Put both RGs on standby initially.
+    coordinator
+        .update_ha_state(&[
+            HAGroupStatus {
+                rg_id: 1,
+                active: false,
+                ..HAGroupStatus::default()
+            },
+            HAGroupStatus {
+                rg_id: 2,
+                active: false,
+                ..HAGroupStatus::default()
+            },
+        ])
+        .expect("standby rg1+rg2");
+
+    // --- 1. P1 targeted fan-out for materialized failback replacement ---
+    let port_old = 25_001u16;
+    let port_new = 25_002u16;
+    let orig = synced_tcp_entry(46_001, 443, 1, Some(port_old), 0x18792_E1);
+    let key_fb = orig.key.clone();
+    assert_eq!(
+        coordinator.upsert_synced_session(orig),
+        SyncedImportOutcome::Applied
+    );
+    // Pure standby import (`materialized_workers == 0`): ZERO UpsertSynced on both workers!
+    assert!(queues[0].lock().unwrap().iter().all(|c| c.synced_upsert().is_none()));
+    assert!(queues[1].lock().unwrap().iter().all(|c| c.synced_upsert().is_none()));
+    // Verify #16043/#2120: standby SyncImport leaves `seen_rg_epoch == 0`.
+    let snap_init = coordinator.sessions.synced.get_cloned(&key_fb).unwrap();
+    assert_eq!(
+        snap_init.seen_rg_epoch, 0,
+        "T6 #2120: standby SyncImport must leave seen_rg_epoch == 0"
+    );
+
+    // --- 2. #16043 same-incarnation SyncImport preserves last_activity_ns & first_held_ns ---
+    coordinator.sessions.synced.with_entry_mut(&key_fb, |e| {
+        if let Some(e) = e {
+            e.created_ns = t0;
+            e.last_activity_ns = t0;
+            e.first_held_ns = t0 + 70 * SEC;
+            e.expires_after_ns = timeout_ns;
+        }
+    });
+    let reimport = synced_tcp_entry(46_001, 443, 1, Some(port_old), 0x18792_E1);
+    assert_eq!(
+        coordinator.upsert_synced_session(reimport),
+        SyncedImportOutcome::Applied
+    );
+    let snap_reimport = coordinator.sessions.synced.get_cloned(&key_fb).unwrap();
+    assert_eq!(
+        snap_reimport.last_activity_ns, t0,
+        "T6 #16043: same-incarnation SyncImport re-import must preserve last_activity_ns"
+    );
+    assert_eq!(
+        snap_reimport.first_held_ns,
+        t0 + 70 * SEC,
+        "T6 #16043: same-incarnation SyncImport re-import must preserve first_held_ns"
+    );
+    assert_eq!(snap_reimport.seen_rg_epoch, 0);
+
+    // SyncLiveness DOES refresh last_activity_ns and clears first_held_ns!
+    let mut liveness = synced_tcp_entry(46_001, 443, 1, Some(port_old), 0x18792_E1);
+    liveness.origin = SessionOrigin::SyncLiveness;
+    assert_eq!(
+        coordinator.upsert_synced_session(liveness),
+        SyncedImportOutcome::Applied
+    );
+    let snap_live = coordinator.sessions.synced.get_cloned(&key_fb).unwrap();
+    assert!(
+        snap_live.last_activity_ns >= t0,
+        "T6 #16880: SyncLiveness must refresh last_activity_ns"
+    );
+    assert_eq!(
+        snap_live.first_held_ns, 0,
+        "T6 #16880: SyncLiveness must clear first_held_ns"
+    );
+
+    // Now mark worker 0 (ONLY worker 0) as materialized, then import a failback replacement
+    // carrying a new SNAT port & session_id: ONLY worker 0 gets targeted UpsertSynced!
+    coordinator.sessions.synced.mark_materialized_worker(&key_fb, 0);
+    let mut repl = synced_tcp_entry(46_001, 443, 1, Some(port_new), 0x18792_E2);
+    repl.generation = 2;
+    assert_eq!(
+        coordinator.upsert_synced_session(repl),
+        SyncedImportOutcome::Applied
+    );
+    assert!(
+        queues[0]
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(c, WorkerCommand::UpsertSynced(e) if e.key == key_fb && e.session_id == 0x18792_E2)),
+        "T6 P1 failback: materialized worker 0 must receive targeted UpsertSynced replacement"
+    );
+    assert!(
+        queues[1]
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|c| c.synced_upsert().is_none()),
+        "T6 P1 failback: un-materialized worker 1 must receive ZERO UpsertSynced"
+    );
+    // Clean up queues & key_fb.
+    queues[0].lock().unwrap().clear();
+    assert_eq!(
+        coordinator.delete_synced_session(key_fb, false),
+        crate::afxdp::SyncedDeleteOutcome::Applied
+    );
+    assert!(
+        !snat_alloc.debug_is_port_occupied(0, port_old)
+            && !snat_alloc.debug_is_port_occupied(0, port_new),
+        "T6 P1 failback: both replaced and final SNAT ports must be free"
+    );
+
+    // --- 3. Sweeper: reverse-materialized protection + fabric_ingress skip HOLD ---
+    let port_rev_mat = 25_003u16;
+    let mut rev_mat_entry = synced_tcp_entry(46_003, 53, 1, Some(port_rev_mat), 0x18792_E3);
+    rev_mat_entry.key.protocol = PROTO_UDP;
+    rev_mat_entry.protocol = PROTO_UDP;
+    let rev_mat_fwd = rev_mat_entry.key.clone();
+    let rev_mat_rev = reverse_session_key(&rev_mat_fwd, rev_mat_entry.decision.nat);
+    assert_eq!(
+        coordinator.upsert_synced_session(rev_mat_entry),
+        SyncedImportOutcome::Applied
+    );
+    coordinator.sessions.synced.with_entry_mut(&rev_mat_fwd, |e| {
+        if let Some(e) = e {
+            e.created_ns = t0;
+            e.last_activity_ns = t0;
+            e.first_held_ns = t0 + 10 * SEC;
+            e.expires_after_ns = timeout_ns;
+            e.materialized_workers = 0;
+        }
+    });
+    // Mark ONLY the reverse companion materialized on worker 1!
+    coordinator
+        .sessions
+        .synced
+        .mark_materialized_worker(&rev_mat_rev, 1);
+    let rep_rev_mat = coordinator.sweep_shared_sessions_once_at(t0 + 400 * SEC);
+    assert_eq!(
+        rep_rev_mat.skipped_materialized, 1,
+        "T6 sweeper: pair with materialized reverse companion must be skipped"
+    );
+    assert!(
+        coordinator.synced_session_contains(&rev_mat_fwd)
+            && coordinator.synced_session_contains(&rev_mat_rev),
+        "T6 sweeper: both forward and materialized reverse must survive"
+    );
+    assert_eq!(
+        coordinator.delete_synced_session(rev_mat_fwd, false),
+        crate::afxdp::SyncedDeleteOutcome::Applied
+    );
+
+    // Peer-synced fabric_ingress skips HOLD and reaps silently in 1 window.
+    let port_fab = 25_004u16;
+    let mut fab_entry = synced_tcp_entry(46_004, 53, 1, Some(port_fab), 0x18792_E4);
+    fab_entry.key.protocol = PROTO_UDP;
+    fab_entry.protocol = PROTO_UDP;
+    fab_entry.metadata.fabric_ingress = true;
+    let fab_key = fab_entry.key.clone();
+    assert_eq!(
+        coordinator.upsert_synced_session(fab_entry),
+        SyncedImportOutcome::Applied
+    );
+    coordinator.sessions.synced.with_entry_mut(&fab_key, |e| {
+        if let Some(e) = e {
+            e.created_ns = t0;
+            e.last_activity_ns = t0;
+            e.expires_after_ns = timeout_ns;
+        }
+    });
+    let rep_fab = coordinator.sweep_shared_sessions_once_at(t0 + 70 * SEC);
+    assert_eq!(
+        rep_fab.reaped_stale_synced, 1,
+        "T6 sweeper: peer-synced fabric_ingress must skip HOLD and reap silently"
+    );
+    assert!(!coordinator.synced_session_contains(&fab_key));
+    assert_eq!(count_event_frames(&event_rx), (0, 0, vec![]));
+
+    // --- 4. Policy delete on STANDBY emits 0 RT_FLOW closes ---
+    let port_pol_sb = 25_005u16;
+    let mut pol_sb = synced_tcp_entry(46_005, 443, 1, Some(port_pol_sb), 0x18792_E5);
+    pol_sb.metadata.policy_id = 88;
+    let pol_sb_key = pol_sb.key.clone();
+    let pol_sb_rev = reverse_session_key(&pol_sb_key, pol_sb.decision.nat);
+    assert_eq!(
+        coordinator.upsert_synced_session(pol_sb),
+        SyncedImportOutcome::Applied
+    );
+    assert_eq!(
+        coordinator.session_domain().remove_shared_policy_item_with_worker_applied(
+            &pol_sb_key,
+            0x18792_E5,
+            0x18792_E5,
+            Some(&pol_sb_rev),
+            false,
+            false,
+        ),
+        crate::afxdp::SyncedDeleteOutcome::Applied
+    );
+    assert!(
+        !snat_alloc.debug_is_port_occupied(0, port_pol_sb),
+        "T6 policy-delete standby: must release SharedAuthority NAT"
+    );
+    assert_eq!(
+        count_event_frames(&event_rx),
+        (0, 0, vec![]),
+        "T6 policy-delete standby: must emit ZERO RT_FLOW closes while RG is inactive"
+    );
+
+    // --- 5. Activate RG1 ONLY (keep RG2 standby!) ---
+    coordinator
+        .update_ha_state(&[
+            HAGroupStatus {
+                rg_id: 1,
+                active: true,
+                watchdog_timestamp: t0 / SEC + 10_000,
+                ..HAGroupStatus::default()
+            },
+            HAGroupStatus {
+                rg_id: 2,
+                active: false,
+                ..HAGroupStatus::default()
+            },
+        ])
+        .expect("activate rg1 only");
+
+    // Policy delete with worker_applied == true emits 0 coordinator RT_FLOW closes (no double-emit!).
+    let port_pol_wa = 25_006u16;
+    let mut pol_wa = synced_tcp_entry(46_006, 443, 1, Some(port_pol_wa), 0x18792_E6);
+    pol_wa.metadata.policy_id = 88;
+    let pol_wa_key = pol_wa.key.clone();
+    let pol_wa_rev = reverse_session_key(&pol_wa_key, pol_wa.decision.nat);
+    assert_eq!(
+        coordinator.upsert_synced_session(pol_wa),
+        SyncedImportOutcome::Applied
+    );
+    assert_eq!(
+        coordinator.session_domain().remove_shared_policy_item_with_worker_applied(
+            &pol_wa_key,
+            0x18792_E6,
+            0x18792_E6,
+            Some(&pol_wa_rev),
+            false,
+            true,
+        ),
+        crate::afxdp::SyncedDeleteOutcome::Applied
+    );
+    assert!(!snat_alloc.debug_is_port_occupied(0, port_pol_wa));
+    assert_eq!(
+        count_event_frames(&event_rx),
+        (0, 0, vec![]),
+        "T6 policy-delete worker_applied=true: must NOT double-emit RT_FLOW close"
+    );
+
+    // #19065: unowned_local_authority (`ForwardFlow`, `first_held_ns == 0`, `seen_rg_epoch == 0`)
+    // on active RG1 MUST AGE in 1 timeout window (NOT SELF-HEAL to 2x!).
+    let port_unowned_19065 = 25_007u16;
+    let mut unowned_19065 =
+        synced_tcp_entry(46_007, 53, 1, Some(port_unowned_19065), 0x18792_E7);
+    unowned_19065.key.protocol = PROTO_UDP;
+    unowned_19065.protocol = PROTO_UDP;
+    unowned_19065.origin = SessionOrigin::ForwardFlow;
+    unowned_19065.created_ns = t0;
+    unowned_19065.last_activity_ns = t0;
+    unowned_19065.first_held_ns = 0;
+    unowned_19065.expires_after_ns = timeout_ns;
+    unowned_19065.seen_rg_epoch = 0; // Deliberately stale vs rg_epochs[1]!
+    let unowned_19065_key = unowned_19065.key.clone();
+    publish_shared_session(
+        &coordinator.sessions.synced,
+        &coordinator.sessions.nat,
+        &coordinator.sessions.forward_wire,
+        &coordinator.sessions.owner_rg_indexes,
+        &unowned_19065,
+    );
+    {
+        let _shard = coordinator.sessions.synced.lock_shard_for(&unowned_19065_key);
+        coordinator
+            .sessions
+            .owner_rg_indexes
+            .unowned_local_authority
+            .mark_key_under_shared_lock(&unowned_19065_key);
+    }
+    let rep_19065 = coordinator.sweep_shared_sessions_once_at(t0 + 70 * SEC);
+    assert_eq!(
+        (rep_19065.self_healed, rep_19065.aged),
+        (0, 1),
+        "T6 #19065: unowned ForwardFlow row must AGE in 1 window without SELF-HEAL"
+    );
+    let _ = count_event_frames(&event_rx);
+
+    // --- 6. export_owner_rg_sessions: standby RG2 excluded + shared_tail-only #16584 attribution ---
+    let exp_rg1 = synced_tcp_entry(46_011, 443, 1, Some(25_011), 0x18792_E8);
+    let exp_rg2 = synced_tcp_entry(46_012, 443, 2, Some(25_012), 0x18792_E9);
+    let exp_rg1_key = exp_rg1.key.clone();
+    let exp_rg2_key = exp_rg2.key.clone();
+    assert_eq!(
+        coordinator.upsert_synced_session(exp_rg1),
+        SyncedImportOutcome::Applied
+    );
+    assert_eq!(
+        coordinator.upsert_synced_session(exp_rg2),
+        SyncedImportOutcome::Applied
+    );
+    let wait = coordinator
+        .kick_owner_rg_export_unpaged(&[1, 2], 100)
+        .expect("T6 export kick");
+    for rec in coordinator.workers.records().values() {
+        let mut q = rec.handle.commands.lock().unwrap();
+        while let Some(cmd) = q.pop_front() {
+            if let WorkerCommand::ExportOwnerRGSessions { sequence, .. } = cmd {
+                rec.handle
+                    .session_export_ack
+                    .store(sequence, Ordering::Release);
+            }
+        }
+    }
+    let (exported, _more, contributed) = wait
+        .wait_and_collect_attributed()
+        .expect("T6 export collect_attributed");
+    assert!(
+        exported.iter().any(|d| d.src_port == exp_rg1_key.src_port),
+        "T6 export: active RG1 un-materialized row must be exported"
+    );
+    assert!(
+        !exported.iter().any(|d| d.src_port == exp_rg2_key.src_port),
+        "T6 export: inactive/standby RG2 row must NOT be leaked via shared_tail"
+    );
+    assert!(
+        !contributed.is_empty(),
+        "T6 #16584: shared_tail-only export page must attribute to export_worker_ids so LossResync arms on write failure"
+    );
+    assert_eq!(
+        coordinator.delete_synced_session(exp_rg1_key, false),
+        crate::afxdp::SyncedDeleteOutcome::Applied
+    );
+    assert_eq!(
+        coordinator.delete_synced_session(exp_rg2_key, false),
+        crate::afxdp::SyncedDeleteOutcome::Applied
+    );
+
+    // --- 7. replica_fenced expiry releases NatHolder::Worker(0) ---
+    let port_rf = 25_013u16;
+    let rf_old = synced_tcp_entry(46_013, 443, 1, Some(port_rf), 0x18792_EA);
+    let rf_key = rf_old.key.clone();
+    let rf_nat = rf_old.decision.nat;
+    assert_eq!(
+        coordinator.upsert_synced_session(rf_old.clone()),
+        SyncedImportOutcome::Applied
+    );
+    assert!(
+        crate::nat::reserve_synced_source_nat_allocation_for_worker_preserving_persistent_hold(
+            &coordinator.forwarding.iface_nat_allocators,
+            &coordinator.forwarding.source_nat_rules,
+            &rf_key,
+            rf_nat,
+            false,
+            crate::afxdp::session_glue::synced_source_nat_zone_pair(
+                &coordinator.forwarding,
+                &rf_old.metadata,
+            ),
+            t0,
+            0,
+            crate::nat::SyncedSourceNatDomains::default(),
+        )
+    );
+    // Publish a newer incarnation under the same key in shared_sessions so
+    // worker 0's expired row (session_id 0x18792_EA) is replica_fenced!
+    let mut rf_new = synced_tcp_entry(46_013, 443, 1, Some(port_rf), 0x18792_EB);
+    rf_new.generation = 2;
+    publish_shared_session(
+        &coordinator.sessions.synced,
+        &coordinator.sessions.nat,
+        &coordinator.sessions.forward_wire,
+        &coordinator.sessions.owner_rg_indexes,
+        &rf_new,
+    );
+    let expired = crate::session::ExpiredSession {
+        key: rf_key.clone(),
+        decision: rf_old.decision,
+        metadata: rf_old.metadata.clone(),
+        origin: SessionOrigin::SyncImport,
+        session_id: 0x18792_EA,
+        close_class: 0,
+        install_epoch: 0,
+        overflow_close: None,
+        persistent_lease_hold: None,
+    };
+    let mut empty_bindings = Vec::new();
+    let _ = crate::afxdp::worker::reap_expired_sessions(
+        &mut empty_bindings,
+        &[expired],
+        &coordinator.forwarding,
+        SteeringMap::unshared_for_test(-1),
+        -1,
+        -1,
+        t0 + 100 * SEC,
+        0,
+        &coordinator.sessions.synced,
+        &coordinator.sessions.owner_rg_indexes,
+    );
+    let rf_flow = SourceNatFlowKey {
+        protocol: PROTO_TCP,
+        src_ip: rf_key.src_ip,
+        dst_ip: rf_key.dst_ip,
+        src_port: rf_key.src_port,
+        dst_port: rf_key.dst_port,
+        routing_scope: 0,
+    };
+    assert_eq!(
+        snat_alloc.holder_mask_for_flow(&rf_flow),
+        Some(0),
+        "T6 replica_fenced: Worker(0) holder bit must be cleared instead of leaking"
+    );
+    assert_eq!(
+        snat_alloc.shared_held_for_flow(&rf_flow),
+        Some(true),
+        "T6 replica_fenced: SharedAuthority must remain held until shared row retires"
+    );
+    assert_eq!(
+        coordinator.delete_synced_session(rf_key, false),
+        crate::afxdp::SyncedDeleteOutcome::Applied
+    );
+    assert!(
+        !snat_alloc.debug_is_port_occupied(0, port_rf),
+        "T6 replica_fenced: once SharedAuthority drops, port must free cleanly (zero worker-bit leak)"
+    );
+
+    // --- 8. Rollback (not release) on SharedAuthority leaves port unquarantined ---
+    let port_rb = 25_014u16;
+    let rb_entry = synced_tcp_entry(46_014, 443, 1, Some(port_rb), 0x18792_EC);
+    let rb_key = rb_entry.key.clone();
+    let rb_nat = rb_entry.decision.nat;
+    let zones = crate::afxdp::session_glue::synced_source_nat_zone_pair(
+        &coordinator.forwarding,
+        &rb_entry.metadata,
+    );
+    assert!(
+        crate::nat::reserve_synced_source_nat_allocation_shared_authority_preserving_persistent_hold(
+            &coordinator.forwarding.iface_nat_allocators,
+            &coordinator.forwarding.source_nat_rules,
+            &rb_key,
+            rb_nat,
+            false,
+            zones,
+            t0,
+            crate::nat::SyncedSourceNatDomains::default(),
+        )
+    );
+    assert!(
+        crate::nat::rollback_synced_source_nat_allocation_shared_authority_preserving_persistent_hold(
+            &coordinator.forwarding.iface_nat_allocators,
+            &coordinator.forwarding.source_nat_rules,
+            &rb_key,
+            rb_nat,
+            false,
+            t0,
+        )
+    );
+    assert!(
+        !snat_alloc.debug_is_port_occupied(0, port_rb),
+        "T6 rollback: rolled-back SharedAuthority port must be immediately free"
+    );
+    // An unrelated flow at the SAME `t0` can immediately claim the rolled-back port (no quarantine!).
+    let mut rb_other = rb_key.clone();
+    rb_other.src_port = 46_015;
+    assert!(
+        crate::nat::reserve_synced_source_nat_allocation_shared_authority_preserving_persistent_hold(
+            &coordinator.forwarding.iface_nat_allocators,
+            &coordinator.forwarding.source_nat_rules,
+            &rb_other,
+            rb_nat,
+            false,
+            zones,
+            t0,
+            crate::nat::SyncedSourceNatDomains::default(),
+        ),
+        "T6 rollback: rolled-back port must be immediately reusable at same now_ns (unquarantined)"
+    );
+    assert!(
+        crate::nat::rollback_synced_source_nat_allocation_shared_authority_preserving_persistent_hold(
+            &coordinator.forwarding.iface_nat_allocators,
+            &coordinator.forwarding.source_nat_rules,
+            &rb_other,
+            rb_nat,
+            false,
+            t0,
+        )
+    );
+}

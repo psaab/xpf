@@ -820,7 +820,7 @@ pub(in crate::afxdp) fn materialize_current_shared_under_permit(
         sessions.attach_live_served_from_registry(&companion_key);
     } else {
         if reserved_snat_worker {
-            crate::nat::release_source_nat_allocation_for_worker_preserving_persistent_hold(
+            crate::nat::rollback_source_nat_allocation_for_worker_preserving_persistent_hold(
                 &forwarding.iface_nat_allocators,
                 &forwarding.source_nat_rules,
                 &replica_key,
@@ -831,7 +831,7 @@ pub(in crate::afxdp) fn materialize_current_shared_under_permit(
             );
         }
         if reserved_nat64_worker {
-            crate::nat64::release_nat64_allocation_for_worker(
+            crate::nat64::rollback_nat64_allocation_for_worker(
                 &forwarding.nat64,
                 &replica_key,
                 replica_decision.nat,

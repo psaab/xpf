@@ -77,6 +77,7 @@ pub(super) use counters::*;
 pub(super) use lookup::*;
 pub(super) use owner_rg::*;
 pub(super) use restamp::*;
+pub(super) use retire::release_removed_shared_forward_authority;
 use retire::*;
 pub(super) use reverse_synth::*;
 pub(crate) use sharded_sessions::{SHARED_SESSION_SHARDS, ShardedSharedSessions};

@@ -494,7 +494,11 @@ fn publish_shared_session_inner(
                 entry.created_ns
             };
             let merged_last_activity_ns = if same {
-                entry.last_activity_ns.max(previous.last_activity_ns)
+                if entry.origin == SessionOrigin::SyncImport && previous.last_activity_ns != 0 {
+                    previous.last_activity_ns
+                } else {
+                    entry.last_activity_ns.max(previous.last_activity_ns)
+                }
             } else {
                 entry.last_activity_ns
             };
@@ -508,16 +512,15 @@ fn publish_shared_session_inner(
             } else {
                 entry.seen_rg_epoch
             };
-            let merged_first_held_ns = if !entry.origin.is_peer_synced() {
+            let merged_first_held_ns = if entry.origin == SessionOrigin::SyncLiveness {
+                0
+            } else if !entry.origin.is_peer_synced() && entry.origin != SessionOrigin::SharedPromote {
                 0
             } else if same {
-                if entry.origin == SessionOrigin::SyncLiveness
-                    || (entry.last_activity_ns != 0
-                        && entry.last_activity_ns > previous.last_activity_ns)
-                {
-                    entry.first_held_ns
-                } else if entry.first_held_ns == 0 {
+                if entry.first_held_ns == 0 {
                     previous.first_held_ns
+                } else if previous.first_held_ns == 0 {
+                    entry.first_held_ns
                 } else {
                     entry.first_held_ns.min(previous.first_held_ns)
                 }

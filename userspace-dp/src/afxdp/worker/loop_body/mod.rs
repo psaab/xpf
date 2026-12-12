@@ -132,6 +132,8 @@ pub(in crate::afxdp) use reconcile::*;
 // #13075 (D4-12): session expiry / GC teardown helpers and the #10591
 // production test seams live in gc_teardown.rs, re-exported the same way.
 mod gc_teardown;
+#[cfg(test)]
+pub(in crate::afxdp) use gc_teardown::reap_expired_sessions;
 pub(in crate::afxdp) use gc_teardown::*;
 
 // #13075 (D4-12): per-tick session expiry/GC housekeeping extracted from
@@ -1169,6 +1171,7 @@ pub(crate) fn worker_loop(
         let WorkerCommandResults {
             cancelled_keys,
             mut deleted_synced_keys,
+            upserted_synced_keys,
             mut stale_replay_dropped_keys,
             session_import_repairs,
             exported_sequences: _exported_sequences_dispatch_log,
@@ -1226,7 +1229,19 @@ pub(crate) fn worker_loop(
         // `BindingWorker` access, so — exactly like the vacate dispatch
         // above — it records the keys and the loop applies the eviction
         // here where `&mut bindings` is held.
+        if !upserted_synced_keys.is_empty() {
+            for key in &upserted_synced_keys {
+                if sessions.probe_with_origin(key).is_some() {
+                    shared_sessions.mark_materialized_worker(key, worker_id);
+                }
+            }
+        }
         if !deleted_synced_keys.is_empty() {
+            for key in &deleted_synced_keys {
+                if sessions.probe_with_origin(key).is_none() {
+                    shared_sessions.clear_materialized_worker(key, worker_id);
+                }
+            }
             invalidate_flow_cache_slots_for_deleted_sessions(&mut bindings, &deleted_synced_keys);
         }
         // #10612: a stale replay can be queued after the rotation purge and
@@ -1245,20 +1260,28 @@ pub(crate) fn worker_loop(
                         crate::session::reverse_session_key(&entry.key, entry.decision.nat)
                     })
             });
-            let _ = crate::afxdp::shared_ops::remove_shared_session_if(
-                &shared_sessions,
-                &shared_nat_sessions,
-                &shared_forward_wire_sessions,
-                &shared_owner_rg_indexes,
-                key,
-                |entry| {
-                    crate::afxdp::session_glue::synced_entry_is_stale_replay(
-                        entry.origin,
-                        &entry.metadata,
-                        forwarding.as_ref(),
-                    )
-                },
-            );
+            if let crate::afxdp::shared_ops::SharedRemoval::Removed(removed) =
+                crate::afxdp::shared_ops::remove_shared_session_if(
+                    &shared_sessions,
+                    &shared_nat_sessions,
+                    &shared_forward_wire_sessions,
+                    &shared_owner_rg_indexes,
+                    key,
+                    |entry| {
+                        crate::afxdp::session_glue::synced_entry_is_stale_replay(
+                            entry.origin,
+                            &entry.metadata,
+                            forwarding.as_ref(),
+                        )
+                    },
+                )
+            {
+                crate::afxdp::shared_ops::release_removed_shared_forward_authority(
+                    forwarding.as_ref(),
+                    &removed,
+                    loop_now_ns,
+                );
+            }
             // #10612 (N2 companion): evict the derived reverse companion too
             // (mirrors the coordinator purge) so an unqueued stale reverse half
             // does not linger shared-side until next bringup.

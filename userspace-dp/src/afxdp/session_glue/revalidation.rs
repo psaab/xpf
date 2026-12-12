@@ -744,6 +744,13 @@ pub(in crate::afxdp) fn delete_terminal_half_with_options(
                 && (closed_id == 0 || entry.session_id == 0 || entry.session_id == closed_id)
         },
     );
+    if let SharedRemoval::Removed(ref removed) = shared_removal {
+        crate::afxdp::shared_ops::release_removed_shared_forward_authority(
+            forwarding,
+            removed,
+            shared.tick.ns,
+        );
+    }
     let delete_result = if matches!(shared_removal, SharedRemoval::Declined) {
         // A newer/colliding live incarnation owns `key` in `shared_sessions`;
         // never drop its BPF steering row. Only run incarnation-gated conntrack
@@ -793,6 +800,9 @@ pub(in crate::afxdp) fn delete_terminal_half_with_options(
         sessions.delete_retiring_sibling_counters(key);
     } else {
         sessions.delete(key);
+    }
+    if matches!(shared_removal, SharedRemoval::Declined) {
+        shared.sessions.clear_materialized_worker(key, worker_id);
     }
     // #19147 (review, seat r23 P3-1): no explicit coordinator release here.
     // The removal primitive released the coordinator's held rows for this
@@ -983,6 +993,9 @@ pub(in crate::afxdp) fn apply_session_import_repairs(
                     now_secs,
                     worker_id,
                 );
+                if sessions.probe_with_origin(&repair.key).is_some() {
+                    shared_sessions.mark_materialized_worker(&repair.key, worker_id);
+                }
             }
         } else {
             commands::handle_delete_synced(
@@ -996,6 +1009,7 @@ pub(in crate::afxdp) fn apply_session_import_repairs(
                 deleted_synced_keys,
                 worker_id,
             );
+            shared_sessions.clear_materialized_worker(&repair.key, worker_id);
         }
         worker_queue::complete_session_import_repair(worker_id, &repair);
     }

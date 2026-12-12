@@ -271,7 +271,7 @@ pub(in crate::afxdp) fn purge_stale_replayed_synced_sessions(
         // live-replacement (nothing dropped) must not count. (Filter+purge may
         // still count one row twice — once per site — which is honest: two
         // distinct fence decisions. See the counter doc.)
-        if matches!(
+        if let crate::afxdp::shared_ops::SharedRemoval::Removed(removed) =
             crate::afxdp::shared_ops::remove_shared_session_if(
                 &coord.sessions.synced,
                 &coord.sessions.nat,
@@ -279,9 +279,13 @@ pub(in crate::afxdp) fn purge_stale_replayed_synced_sessions(
                 &coord.sessions.owner_rg_indexes,
                 &entry.key,
                 remove_if_stale,
-            ),
-            crate::afxdp::shared_ops::SharedRemoval::Removed(_)
-        ) {
+            )
+        {
+            crate::afxdp::shared_ops::release_removed_shared_forward_authority(
+                &coord.forwarding,
+                &removed,
+                crate::afxdp::wg::counters::monotonic_now_ns(),
+            );
             crate::afxdp::session_glue::note_stale_replay_fence_drop();
         }
         if !entry.metadata.is_reverse {

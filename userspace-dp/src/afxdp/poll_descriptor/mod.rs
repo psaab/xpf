@@ -7259,6 +7259,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     worker_ctx.shared_nat_sessions,
                                     worker_ctx.shared_forward_wire_sessions,
                                     &worker_ctx.shared_owner_rg_indexes,
+                                    worker_ctx.forwarding,
+                                    now_ns,
                                     owner_syn_reuse_key
                                         .as_ref()
                                         .expect("owner SYN reuse has a closing candidate"),
@@ -8289,6 +8291,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             worker_ctx.shared_nat_sessions,
                                             worker_ctx.shared_forward_wire_sessions,
                                             &worker_ctx.shared_owner_rg_indexes,
+                                            worker_ctx.forwarding,
+                                            now_ns,
                                             owner_syn_reuse_key
                                                 .as_ref()
                                                 .expect("owner SYN reuse has a closing candidate"),
@@ -9186,6 +9190,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                     worker_ctx.shared_nat_sessions,
                                                     worker_ctx.shared_forward_wire_sessions,
                                                     &worker_ctx.shared_owner_rg_indexes,
+                                                    worker_ctx.forwarding,
+                                                    now_ns,
                                                     owner_syn_reuse_key
                                                         .as_ref()
                                                         .expect(
@@ -9394,6 +9400,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                 worker_ctx.shared_nat_sessions,
                                                 worker_ctx.shared_forward_wire_sessions,
                                                 &worker_ctx.shared_owner_rg_indexes,
+                                                worker_ctx.forwarding,
+                                                now_ns,
                                                 owner_syn_reuse_key
                                                     .as_ref()
                                                     .expect("owner SYN reuse has a closing candidate"),
@@ -13924,6 +13932,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             worker_ctx.shared_nat_sessions,
                                             worker_ctx.shared_forward_wire_sessions,
                                             &worker_ctx.shared_owner_rg_indexes,
+                                            worker_ctx.forwarding,
+                                            now_ns,
                                             owner_syn_reuse_key
                                                 .as_ref()
                                                 .expect("owner SYN reuse has a closing candidate"),

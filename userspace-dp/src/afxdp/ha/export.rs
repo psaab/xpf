@@ -27,6 +27,17 @@ fn collect_shared_export_deltas(
                 if !owner_rgs.contains(&entry.metadata.owner_rg_id) {
                     continue;
                 }
+                // #18792: when HA state is populated, never leak inactive /
+                // demoted / standby RG rows through `shared_tail` even if the
+                // caller requested that RG id.
+                if entry.metadata.owner_rg_id > 0
+                    && !ha_state.is_empty()
+                    && !ha_state
+                        .get(&entry.metadata.owner_rg_id)
+                        .is_some_and(|r| r.active)
+                {
+                    continue;
+                }
             } else {
                 let rg_active = entry.metadata.owner_rg_id > 0
                     && ha_state
@@ -699,8 +710,8 @@ impl OwnerRgExportWait {
             .iter()
             .map(|b| b.export_drained())
             .collect();
-        let (deltas, more) = self.wait_and_collect_inner()?;
-        let contributed: Vec<u32> = self
+        let (deltas, more, shared_contributed) = self.wait_and_collect_inner()?;
+        let mut contributed: Vec<u32> = self
             .export_buffers
             .iter()
             .zip(drained_before.iter())
@@ -708,12 +719,23 @@ impl OwnerRgExportWait {
             .filter(|((buf, before), _)| buf.export_drained() > **before)
             .map(|(_, wid)| *wid)
             .collect();
+        // #16584 / #18792: if `shared_tail` contributed un-materialized shared
+        // rows to this page, attribute the page to `self.export_worker_ids` so
+        // a socket write failure on a `shared_tail`-only page still arms
+        // `LossResync` instead of silently dropping the resync window.
+        if shared_contributed {
+            for &wid in &self.export_worker_ids {
+                if !contributed.contains(&wid) {
+                    contributed.push(wid);
+                }
+            }
+        }
         Ok((deltas, more, contributed))
     }
 
-    fn wait_and_collect_inner(&self) -> Result<(Vec<SessionDeltaInfo>, bool), String> {
+    fn wait_and_collect_inner(&self) -> Result<(Vec<SessionDeltaInfo>, bool, bool), String> {
         if self.skip {
-            return Ok((Vec::new(), false));
+            return Ok((Vec::new(), false, false));
         }
         // #9900 F-093 (GPT-3): shed workers' sessions are missing from the
         // drain. Fail promptly — without the 15 s wait — instead of
@@ -757,7 +779,7 @@ impl OwnerRgExportWait {
                     ));
                 }
                 self.refresh_window();
-                return Ok((out, true));
+                return Ok((out, true, false));
             }
             let (round, next_cursor) = drain_export_deltas_from_workers(
                 &self.export_buffers,
@@ -827,7 +849,7 @@ impl OwnerRgExportWait {
                 if !any_pending {
                     // #18792: append deduped un-materialized active-RG forward
                     // rows from `shared_tail` once all worker buffers are empty.
-                    let has_more_shared = {
+                    let (has_more_shared, shared_contributed) = {
                         let emitted = self
                             .worker_emitted
                             .lock()
@@ -836,6 +858,7 @@ impl OwnerRgExportWait {
                             .shared_tail
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let before_shared_len = out.len();
                         while out.len() < target {
                             let Some((tuple_key, info)) = tail.pop_front() else {
                                 break;
@@ -854,19 +877,19 @@ impl OwnerRgExportWait {
                                 break;
                             }
                         }
-                        !tail.is_empty()
+                        (!tail.is_empty(), out.len() > before_shared_len)
                     };
                     if has_more_shared {
                         self.refresh_window();
-                        return Ok((out, true));
+                        return Ok((out, true, shared_contributed));
                     }
                     self.clear_window_if_ours();
-                    return Ok((out, false));
+                    return Ok((out, false, shared_contributed));
                 }
             }
             if out.len() >= target {
                 self.refresh_window();
-                return Ok((out, true));
+                return Ok((out, true, false));
             }
             if std::time::Instant::now() >= deadline {
                 self.cancel_window_if_ours();

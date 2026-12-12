@@ -179,6 +179,7 @@ fn shared_sweeper_loop(shared: Arc<SharedSweeperState>, domain: SessionDomain) {
             now_ns,
             &shared.shard_cursor,
             SHARED_SWEEP_REAP_BUDGET,
+            Some(&shared.stop_flag),
         );
     }
 }
@@ -218,7 +219,7 @@ pub(crate) fn sweep_shared_sessions_once_at(
     now_ns: u64,
 ) -> SharedSweepReport {
     let cursor = AtomicUsize::new(0);
-    sweep_shared_sessions_slice(domain, now_ns, &cursor, usize::MAX)
+    sweep_shared_sessions_slice(domain, now_ns, &cursor, usize::MAX, None)
 }
 
 /// Walk `ShardedSharedSessions` shard-by-shard starting from `cursor`, taking
@@ -233,6 +234,7 @@ pub(crate) fn sweep_shared_sessions_slice(
     now_ns: u64,
     cursor: &AtomicUsize,
     reap_budget: usize,
+    stop_flag: Option<&AtomicBool>,
 ) -> SharedSweepReport {
     let mut report = SharedSweepReport::default();
     if domain.sessions.synced.is_empty() || reap_budget == 0 {
@@ -243,7 +245,7 @@ pub(crate) fn sweep_shared_sessions_slice(
     let mut shards_visited = 0usize;
 
     for offset in 0..SHARED_SESSION_SHARDS {
-        if actions >= reap_budget {
+        if actions >= reap_budget || stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
             break;
         }
         let shard_idx = (start_shard + offset) % SHARED_SESSION_SHARDS;
@@ -275,7 +277,7 @@ pub(crate) fn sweep_shared_sessions_slice(
                 }
                 let timeout_ns = effective_expires_after_ns(entry);
                 let last_act = effective_last_activity_ns(entry, 0);
-                if now_ns.saturating_sub(last_act) < timeout_ns {
+                if now_ns.saturating_sub(last_act) <= timeout_ns {
                     continue;
                 }
                 let rev_key = reverse_session_key(&entry.key, entry.decision.nat);
@@ -294,7 +296,7 @@ pub(crate) fn sweep_shared_sessions_slice(
         let now_secs = now_ns / 1_000_000_000;
 
         for (fwd_key, rev_key, snap_session_id) in candidates {
-            if actions >= reap_budget {
+            if actions >= reap_budget || stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
                 break;
             }
             // Fast pre-gate check against live-served clocks so active traffic
@@ -306,7 +308,7 @@ pub(crate) fn sweep_shared_sessions_slice(
                         (e.session_id == snap_session_id).then(|| effective_expires_after_ns(e))
                     })
                 }) {
-                    if now_ns.saturating_sub(pre_live_served) < cur_timeout {
+                    if now_ns.saturating_sub(pre_live_served) <= cur_timeout {
                         report.skipped_live_served += 1;
                         continue;
                     }
@@ -357,31 +359,85 @@ pub(crate) fn sweep_shared_sessions_slice(
                 report.skipped_gate_busy += 1;
                 continue;
             }
+            // #18792 (reverse-companion protection): if a worker materialized
+            // or locally owns the reverse companion (e.g. reply-first hit on
+            // split-RG or zero-id skip), skip the entire pair so we never rip
+            // the forward row out from under a live reverse worker!
+            if current_rev_key != fwd_key
+                && let Some(rev_entry) = domain.sessions.synced.get_cloned(&current_rev_key)
+                && rev_entry.metadata.is_reverse
+                && rev_entry.session_id == entry.session_id
+            {
+                if rev_entry.materialized_workers != 0 {
+                    report.skipped_materialized += 1;
+                    continue;
+                }
+                if !rev_entry.origin.is_peer_synced()
+                    && !domain
+                        .sessions
+                        .owner_rg_indexes
+                        .unowned_local_authority
+                        .contains_fast(&current_rev_key)
+                {
+                    report.skipped_local_owned += 1;
+                    continue;
+                }
+            }
 
             let timeout_ns = effective_expires_after_ns(&entry);
             let live_served_ns =
                 read_pair_live_served(domain, &fwd_key, &current_rev_key, entry.session_id);
             let last_act = effective_last_activity_ns(&entry, live_served_ns);
-            if now_ns.saturating_sub(last_act) < timeout_ns {
+            if now_ns.saturating_sub(last_act) <= timeout_ns {
                 if live_served_ns > entry.last_activity_ns.max(entry.last_served_ns) {
                     report.skipped_live_served += 1;
                 }
                 continue;
             }
 
-            // #2120 3-way classification:
+            // #2120 / #19065 3-way classification matching
+            // `SessionTable::standby_gate_decision` verbatim:
+            let peer_synced = entry.origin.is_peer_synced();
+            let is_shared_promote = entry.origin == SessionOrigin::SharedPromote;
+            if entry.metadata.fabric_ingress && peer_synced {
+                // Peer-synced fabric-ingress rows skip HOLD and age silently
+                // (no HA Close, no RT_FLOW Close; matches `session/expire.rs`).
+                if remove_and_teardown_shared_pair(
+                    domain,
+                    forwarding,
+                    &fwd_key,
+                    &current_rev_key,
+                    snap_session_id,
+                )
+                .is_some()
+                {
+                    report.reaped_stale_synced += 1;
+                    actions += 1;
+                }
+                continue;
+            }
+
             let ha_state = domain.rg_runtime.load();
             let locally_forwarding = crate::afxdp::session_glue::node_forwards_session_rg(
                 ha_state.as_ref(),
                 entry.metadata.owner_rg_id,
                 now_secs,
             );
+            let node_active = ha_state
+                .values()
+                .any(|group| group.is_forwarding_active(now_secs));
 
             if locally_forwarding {
                 let current_rg_epoch = domain.rg_epochs
                     [crate::afxdp::flow_cache::rg_epoch_index(entry.metadata.owner_rg_id)]
                 .load(Ordering::Acquire);
-                if current_rg_epoch != entry.seen_rg_epoch {
+                // Only peer-synced (or a `SharedPromote` row that was actually
+                // held off-RG, #19065) self-heals on an epoch edge; unheld
+                // local / respawned `unowned_local_authority` rows age in one
+                // timeout window without doubling their lifetime.
+                if (peer_synced || (is_shared_promote && entry.first_held_ns != 0))
+                    && current_rg_epoch != entry.seen_rg_epoch
+                {
                     // Case 2a: SELF-HEAL on RG activation epoch edge — refresh
                     // `seen_rg_epoch` and `last_activity_ns = now_ns`, preserving
                     // `first_held_ns` for future demotion accountability.
@@ -417,7 +473,7 @@ pub(crate) fn sweep_shared_sessions_slice(
                     report.aged += 1;
                     actions += 1;
                 }
-            } else {
+            } else if peer_synced || is_shared_promote || node_active {
                 // Case 3: Off-RG (Standby / Demoted) — HOLD until
                 // STALE_SYNCED_CEILING (`min(3 * timeout, 7d)`), then
                 // `ReapStaleSynced` silently (no HA Close, no RT_FLOW Close).
@@ -443,7 +499,7 @@ pub(crate) fn sweep_shared_sessions_slice(
                 let ceiling = timeout_ns
                     .saturating_mul(STALE_SYNCED_CEILING_MULT)
                     .min(STALE_SYNCED_CEILING_ABS_NS);
-                if now_ns.saturating_sub(entry.first_held_ns) < ceiling {
+                if now_ns.saturating_sub(entry.first_held_ns) <= ceiling {
                     report.held += 1;
                     continue;
                 }
@@ -457,6 +513,20 @@ pub(crate) fn sweep_shared_sessions_slice(
                 .is_some()
                 {
                     report.reaped_stale_synced += 1;
+                    actions += 1;
+                }
+            } else {
+                // Standalone node (`!node_active`) aging an unowned local row:
+                // age cleanly with Close emission.
+                if let Some(removed_fwd) = remove_and_teardown_shared_pair(
+                    domain,
+                    forwarding,
+                    &fwd_key,
+                    &current_rev_key,
+                    snap_session_id,
+                ) {
+                    domain.emit_shared_sweeper_close(forwarding, &removed_fwd);
+                    report.aged += 1;
                     actions += 1;
                 }
             }
@@ -496,6 +566,20 @@ fn remove_and_teardown_shared_pair(
     rev_key: &SessionKey,
     expected_session_id: u64,
 ) -> Option<SyncedSessionEntry> {
+    // Re-verify reverse companion is still un-materialized BEFORE removing the
+    // forward row (under TupleGate lease, no concurrent materialization can race).
+    if rev_key != fwd_key {
+        let rev_materialized = domain.sessions.synced.with_entry(rev_key, |opt| {
+            opt.is_some_and(|cur| {
+                cur.metadata.is_reverse
+                    && cur.session_id == expected_session_id
+                    && cur.materialized_workers != 0
+            })
+        });
+        if rev_materialized {
+            return None;
+        }
+    }
     let removed_fwd = match remove_shared_session_if(
         &domain.sessions.synced,
         &domain.sessions.nat,
@@ -519,7 +603,11 @@ fn remove_and_teardown_shared_pair(
             &domain.sessions.forward_wire,
             &domain.sessions.owner_rg_indexes,
             rev_key,
-            |cur| cur.metadata.is_reverse && cur.session_id == removed_fwd.session_id,
+            |cur| {
+                cur.metadata.is_reverse
+                    && cur.session_id == removed_fwd.session_id
+                    && cur.materialized_workers == 0
+            },
         ) {
             SharedRemoval::Removed(entry) => Some(*entry),
             SharedRemoval::Absent | SharedRemoval::Declined => None,

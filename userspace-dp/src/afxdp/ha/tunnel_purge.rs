@@ -91,7 +91,7 @@ impl crate::afxdp::Coordinator {
         for cand in candidates {
             let outcome = self
                 .session_domain
-                .delete_synced_session(cand.key.clone(), false);
+                .delete_synced_session_for_tunnel_purge(cand.key.clone(), false);
             if matches!(
                 outcome,
                 crate::afxdp::SyncedDeleteOutcome::Applied

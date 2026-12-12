@@ -195,7 +195,7 @@ thread_local! {
 /// (bounded by the ~1/s GC sweep), so it adds no per-packet cost and does not
 /// regress the #2220 keepalive fast path.
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
-pub(super) fn reap_expired_sessions(
+pub(in crate::afxdp) fn reap_expired_sessions(
     bindings: &mut [BindingWorker],
     expired_entries: &[crate::session::ExpiredSession],
     forwarding: &ForwardingState,
@@ -224,13 +224,29 @@ pub(super) fn reap_expired_sessions(
         shared_sessions.clear_materialized_worker(&expired_entry.key, worker_id);
         let replica_fenced = fenced.get(idx).copied().unwrap_or(false);
         if replica_fenced {
-            if let Some(hold) = expired_entry.persistent_lease_hold {
-                crate::nat::release_recorded_persistent_inbound_hold(
-                    &forwarding.source_nat_rules,
-                    hold,
-                    now_ns,
-                );
-            }
+            // #18792: this worker is dropping its local row while another
+            // live incarnation owns the shared tuple (#16223 keeps BPF/conntrack/
+            // flow-cache untouched). Release THIS worker's `NatHolder::Worker`
+            // bit + recorded persistent hold so the retired replica never leaks
+            // its NAT holder bit.
+            crate::nat::release_source_nat_allocation_for_worker_with_hold(
+                &forwarding.iface_nat_allocators,
+                &forwarding.source_nat_rules,
+                &expired_entry.key,
+                expired_entry.decision.nat,
+                expired_entry.metadata.is_reverse,
+                now_ns,
+                worker_id,
+                expired_entry.persistent_lease_hold,
+            );
+            crate::nat64::release_nat64_allocation_for_worker(
+                &forwarding.nat64,
+                &expired_entry.key,
+                expired_entry.decision.nat,
+                expired_entry.metadata.is_reverse,
+                now_ns,
+                worker_id,
+            );
             continue;
         }
         crate::nat::release_source_nat_allocation_for_worker_with_hold(

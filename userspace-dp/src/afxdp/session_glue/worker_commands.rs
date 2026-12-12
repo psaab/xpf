@@ -16,6 +16,10 @@ pub(in crate::afxdp) struct WorkerCommandResults {
     /// operator `clear security flow session`, cluster-stale sweep, and HA
     /// DeleteSynced paths all funnel through this command).
     pub deleted_synced_keys: Vec<SessionKey>,
+    /// #18792: every session key installed/retained locally via `UpsertSynced`
+    /// (or `UpsertLocal`) this tick so the worker loop sets `materialized_workers`
+    /// on `shared_sessions` accurately while P2 `UpsertSynced` remains active.
+    pub upserted_synced_keys: Vec<SessionKey>,
     /// #10612: every session key refused by the stale-replay fence this tick
     /// (an `UpsertSynced` whose recorded zones are absent from the current
     /// validated set — see `synced_entry_is_stale_replay`). `apply_worker_commands`
@@ -103,6 +107,7 @@ impl WorkerCommandResults {
         WorkerCommandResults {
             cancelled_keys: Vec::new(),
             deleted_synced_keys: Vec::new(),
+            upserted_synced_keys: Vec::new(),
             stale_replay_dropped_keys: Vec::new(),
             session_import_repairs: Vec::new(),
             exported_sequences: Vec::new(),
@@ -297,6 +302,7 @@ pub(in crate::afxdp) fn apply_worker_commands_with_refresh_sweep(
     // bursts are control-plane paced and the common no-delete tick pays
     // no allocation (same policy as `cancelled_keys`).
     let mut deleted_synced_keys: Vec<SessionKey> = Vec::new();
+    let mut upserted_synced_keys: Vec<SessionKey> = Vec::new();
     let mut deleted_pptp_control_channels: Vec<crate::session::pptp::ControlChannelId> = Vec::new();
     // #10612: keys refused by the stale-replay fence this tick (see the
     // `UpsertSynced` arm); drained by the worker loop into shared-map
@@ -346,6 +352,7 @@ pub(in crate::afxdp) fn apply_worker_commands_with_refresh_sweep(
             export_kick_epoch: &mut export_kick_epoch,
             stale_replay_dropped_keys: &mut stale_replay_dropped_keys,
             deleted_synced_keys: &mut deleted_synced_keys,
+            upserted_synced_keys: &mut upserted_synced_keys,
             deleted_pptp_control_channels: &mut deleted_pptp_control_channels,
             shaped_tx_requests: &mut shaped_tx_requests,
             vacate_all_shared_exact_slots: &mut vacate_all_shared_exact_slots,
@@ -392,6 +399,7 @@ pub(in crate::afxdp) fn apply_worker_commands_with_refresh_sweep(
     WorkerCommandResults {
         cancelled_keys,
         deleted_synced_keys,
+        upserted_synced_keys,
         stale_replay_dropped_keys,
         session_import_repairs,
         exported_sequences,

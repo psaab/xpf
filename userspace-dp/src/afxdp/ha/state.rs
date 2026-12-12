@@ -204,11 +204,10 @@ impl crate::afxdp::Coordinator {
         Ok(())
     }
 
-    /// #9900 F-093 (GPT-7): the command queues of LIVE workers only, for fan-outs
-    /// that push to every queue they are given (RG-activation Refresh + reverse
-    /// prewarm). Dead workers are shed + counted (2 per worker: one per fan-out,
-    /// operation-level) and their queues excluded, so neither fan-out feeds a
-    /// queue no thread will ever drain.
+    /// #9900 F-093 (GPT-7) / #18792 (P3): the command queues of LIVE workers
+    /// only, for RG-activation Refresh fan-out (1 per dead worker since P3
+    /// removed eager reverse-prewarm fan-out).
+    #[cfg(test)]
     pub(super) fn collect_live_worker_commands(
         records: &std::collections::BTreeMap<
             u32,
@@ -217,7 +216,7 @@ impl crate::afxdp::Coordinator {
     ) -> Vec<std::sync::Arc<crate::afxdp::WorkerCommandQueue>> {
         records
             .values()
-            .filter(|rec| !rec.shed_if_dead(2))
+            .filter(|rec| !rec.shed_if_dead(1))
             .map(|rec| rec.handle.commands.clone())
             .collect()
     }
@@ -248,20 +247,12 @@ impl crate::afxdp::Coordinator {
         // increment would still invalidate correctly but is avoided for
         // clarity and to keep each transition a single epoch step.
 
-        // #9900 F-093 (GPT-7): shed dead workers up front and hand the
-        // prewarm ONLY live queues — it pushes to every queue it is given
-        // with no shed check of its own, so a full list would feed dead
-        // queues (bounded, then overflow-misattributed as DROPS).
-        // #9720 (review A3): ONE records snapshot feeds BOTH the live-queue
-        // collect and the id-keyed Refresh loop below — two snapshots could
-        // straddle a death or an id reuse and leave a worker refreshed but
-        // not prewarmed (or shed-counted but pushed).
+        // #9900 F-093 (GPT-7) / #18792 (P3): shed dead workers inline (1
+        // RefreshOwnerRGS fan-out per dead worker; eager prewarm fan-out was
+        // removed in P3).
         let records = self.workers.records();
-        let _live_commands = Self::collect_live_worker_commands(&records);
         for (worker_id, rec) in records.iter() {
-            // Dead workers were already shed (and counted, Refresh share
-            // included) by the collect above — skip without counting again.
-            if rec.is_dead() {
+            if rec.shed_if_dead(1) {
                 continue;
             }
             // #1790/#1807: uniform poison recovery (worker_queue.rs).

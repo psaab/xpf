@@ -729,13 +729,31 @@ impl SessionDomain {
     /// #18792: emit `RT_FLOW SESSION_CLOSE` for an un-materialized shared
     /// forward row (`materialized_workers == 0`) closed by `ClearSessions`
     /// (`close_class = 7`) or `delete_policy_batch` (`close_class = 8`).
+    ///
+    /// Gated on active forwarding RG (`node_forwards_session_rg`) and
+    /// non-`LocalTun`/non-`FabricPuntSeed` origin to match
+    /// `SessionTable::delete_with_control_close` exactly (standby nodes never
+    /// emit live `RT_FLOW SESSION_CLOSE` on ClearSessions / policy delete).
     pub(in crate::afxdp::ha) fn emit_unmaterialized_rt_flow_close(
         &self,
         forwarding: &ForwardingState,
         entry: &SyncedSessionEntry,
         close_class: u8,
     ) {
-        if entry.metadata.is_reverse || entry.materialized_workers != 0 {
+        if entry.metadata.is_reverse
+            || entry.materialized_workers != 0
+            || entry.origin.is_local_tun_origin()
+            || entry.origin.is_transient_local_seed()
+        {
+            return;
+        }
+        let now_secs = crate::afxdp::monotonic_nanos() / 1_000_000_000;
+        let ha_state = self.rg_runtime.load();
+        if !crate::afxdp::session_glue::node_forwards_session_rg(
+            ha_state.as_ref(),
+            entry.metadata.owner_rg_id,
+            now_secs,
+        ) {
             return;
         }
         let Some(es) = self.event_stream.load_full() else {
@@ -808,7 +826,13 @@ impl SessionDomain {
             info,
         );
         if let Some(es) = self.event_stream.load_full() {
-            let _ = es.push_delta_lossless(&delta, &forwarding.zone_name_to_id);
+            // Bounded wait so `Coordinator::stop_inner` can never block for
+            // minutes if the event stream consumer is stalled/disconnected.
+            let _ = es.push_delta_lossless_within(
+                &delta,
+                &forwarding.zone_name_to_id,
+                std::time::Duration::from_millis(50),
+            );
             let app_id = forwarding.app_catalog.lookup_admitted(
                 delta.key.protocol,
                 delta.key.src_port,
@@ -1195,7 +1219,16 @@ impl SessionDomain {
             // still fenced) so the abort leaves no zombie authority behind —
             // shared converges with the partial worker state instead of
             // contradicting it. Outcomes discarded: the batch fails regardless.
-            let _ = self.run_shared_policy_loop(items);
+            let mut abort_worker_applied = vec![false; items.len()];
+            for slot in &applied_slots {
+                let applied = slot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for (index, did) in applied.iter().enumerate() {
+                    abort_worker_applied[index] |= did;
+                }
+            }
+            let _ = self.run_shared_policy_loop(items, Some(&abort_worker_applied));
             // Best-effort final repair while still fenced: removals may have
             // landed pre-cancel, and the mirror must not misrepresent live
             // survivors as ghost rows. Always attempted: dead workers are
@@ -1261,7 +1294,7 @@ impl SessionDomain {
         // Shared conditional removes, under the lease (same helper the abort
         // path uses to quiesce): no SessionTable mutation precedes
         // acquisition. Cannot fail (outcomes only, no transport).
-        let shared_outcome = self.run_shared_policy_loop(items);
+        let shared_outcome = self.run_shared_policy_loop(items, Some(&worker_applied));
 
         // Probe + repair every tuple anything removed (shared or worker),
         // deduplicated: the lease above serializes same-tuple installs, so
@@ -1437,16 +1470,22 @@ impl SessionDomain {
     fn run_shared_policy_loop(
         &self,
         items: &[crate::afxdp::PolicyDeleteItem],
+        worker_applied: Option<&[bool]>,
     ) -> Vec<crate::afxdp::SyncedDeleteOutcome> {
         items
             .iter()
-            .map(|item| {
-                self.remove_shared_policy_item(
+            .enumerate()
+            .map(|(index, item)| {
+                let applied_on_worker = worker_applied
+                    .and_then(|slice| slice.get(index).copied())
+                    .unwrap_or(false);
+                self.remove_shared_policy_item_with_worker_applied(
                     &item.key,
                     item.session_id,
                     item.companion_session_id,
                     item.captured_companion.as_ref(),
                     item.forward_only,
+                    applied_on_worker,
                 )
             })
             .collect()

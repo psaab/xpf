@@ -537,6 +537,10 @@ impl<'a> ShardedTestGuard<'a> {
         self.guards.iter().map(|g| g.len()).sum()
     }
 
+    pub(crate) fn hasher(&self) -> &crate::hot_hash_seed::HotPathSeededState {
+        self.guards[0].hasher()
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.guards.iter().all(|g| g.is_empty())
     }

@@ -53,6 +53,7 @@ pub(in crate::afxdp::session_glue) fn handle_upsert_synced_command(
         note_stale_replay_fence_drop();
         ctx.stale_replay_dropped_keys.push(entry.key);
     } else {
+        let key = entry.key.clone();
         handle_upsert_synced(
             ctx.sessions,
             ctx.session_map,
@@ -64,6 +65,9 @@ pub(in crate::afxdp::session_glue) fn handle_upsert_synced_command(
             ctx.now_secs,
             ctx.worker_id,
         );
+        if ctx.sessions.probe_with_origin(&key).is_some() {
+            ctx.upserted_synced_keys.push(key);
+        }
     }
 }
 

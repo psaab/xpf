@@ -466,3 +466,53 @@ pub(super) fn retire_replaced_forward_aliases_locked(
         WireAliasRetireFollowup::Done
     }
 }
+
+/// #18792: release the coordinator's `NatHolder::SharedAuthority` hold (plus
+/// `CoordinatorImported` persistent hold, if owned) for a shared forward row
+/// that was actually removed from `shared_sessions` (`SharedRemoval::Removed`).
+///
+/// Self-gated on `!entry.metadata.is_reverse` and non-alias
+/// (`!crate::session::is_forward_wire_alias(&entry.key, entry.decision.nat)`).
+/// Over-release-safe: if any `NatHolder::Worker(w)` bit remains set, clearing
+/// `shared_held` preserves the port until the last worker releases its hold.
+/// Returns whether either SNAT or NAT64 actually freed the underlying port.
+pub(in crate::afxdp) fn release_removed_shared_forward_authority(
+    forwarding: &ForwardingState,
+    entry: &SyncedSessionEntry,
+    now_ns: u64,
+) -> bool {
+    if entry.metadata.is_reverse
+        || crate::session::is_forward_wire_alias(&entry.key, entry.decision.nat)
+    {
+        return false;
+    }
+    let snat_freed = match entry.persistent_lease_hold {
+        Some(hold) if hold.owner == crate::nat::PersistentLeaseOwner::CoordinatorImported => {
+            crate::nat::release_synced_source_nat_allocation_shared_authority_with_hold(
+                &forwarding.iface_nat_allocators,
+                &forwarding.source_nat_rules,
+                &entry.key,
+                entry.decision.nat,
+                false,
+                now_ns,
+                Some(hold),
+            )
+        }
+        _ => crate::nat::release_synced_source_nat_allocation_shared_authority_preserving_persistent_hold(
+            &forwarding.iface_nat_allocators,
+            &forwarding.source_nat_rules,
+            &entry.key,
+            entry.decision.nat,
+            false,
+            now_ns,
+        ),
+    };
+    let nat64_freed = crate::nat64::release_synced_nat64_allocation_shared_authority(
+        &forwarding.nat64,
+        &entry.key,
+        entry.decision.nat,
+        false,
+        now_ns,
+    );
+    snat_freed || nat64_freed
+}

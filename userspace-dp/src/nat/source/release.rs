@@ -306,6 +306,29 @@ pub(crate) fn release_source_nat_allocation_for_worker_preserving_persistent_hol
     );
 }
 
+/// #18792: rollback twin of `release_source_nat_allocation_for_worker_preserving_persistent_hold`
+/// for install-refusal unwind (unstamped, no quarantine, preserves any recorded persistent hold).
+pub(crate) fn rollback_source_nat_allocation_for_worker_preserving_persistent_hold(
+    iface_allocs: &InterfaceNatAllocators,
+    rules: &[SourceNatRule],
+    key: &crate::session::SessionKey,
+    nat: NatDecision,
+    is_reverse: bool,
+    now_ns: u64,
+    worker_id: u32,
+) {
+    release_source_nat_allocation_with_mode(
+        iface_allocs,
+        rules,
+        key,
+        nat,
+        is_reverse,
+        now_ns,
+        true,
+        NatHolder::Worker(worker_id),
+    );
+}
+
 pub(crate) fn release_synced_source_nat_allocation_untracked_with_hold(
     iface_allocs: &InterfaceNatAllocators,
     rules: &[SourceNatRule],

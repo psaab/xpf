@@ -60,6 +60,10 @@ pub(in crate::afxdp) fn teardown_pressure_shed_victims(
                 ))
         {
             sessions.cancel_pending_close(&shed.key, shed.session_id);
+            if sessions.probe_with_origin(&shed.key).is_none() {
+                ctx.shared_sessions
+                    .clear_materialized_worker(&shed.key, ctx.worker_id);
+            }
             continue;
         }
         let shared_removal = crate::afxdp::shared_ops::remove_shared_session_if(
@@ -80,6 +84,8 @@ pub(in crate::afxdp) fn teardown_pressure_shed_victims(
             // MissingNeighbor copy omitted it, but analysis found that difference
             // behaviorally equivalent because shedding removes both local rows.
             if sessions.probe_with_origin(&shed.key).is_none() {
+                ctx.shared_sessions
+                    .clear_materialized_worker(&shed.key, ctx.worker_id);
                 crate::nat::release_source_nat_allocation_for_worker_with_hold(
                     &ctx.forwarding.iface_nat_allocators,
                     &ctx.forwarding.source_nat_rules,
@@ -100,6 +106,13 @@ pub(in crate::afxdp) fn teardown_pressure_shed_victims(
                 );
             }
             continue;
+        }
+        if let crate::afxdp::shared_ops::SharedRemoval::Removed(ref removed) = shared_removal {
+            crate::afxdp::shared_ops::release_removed_shared_forward_authority(
+                ctx.forwarding,
+                removed,
+                ctx.now_ns,
+            );
         }
         crate::afxdp::bpf_map::release_coordinator_session_rows(ctx.session_map, &shed.key);
         let _ = crate::afxdp::bpf_map::delete_bpf_conntrack_entry_under_gate(
