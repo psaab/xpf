@@ -552,12 +552,27 @@ mod.rs for further file-level breakdown.
       - The floor itself is a net gain for best-effort while an exact class
         is active at 16 KB and above. Without it exact root-parks a few
         hundred times a run, and each park publishes demand that cuts
-        surplus to the residual. The floor's net cost is confined to roots
-        where `F` plus a head reaches `C` (with 1,500-byte heads and four
-        workers, `C` of 3,000 or less, the 12 KB-class root): 4.8-5.1 Gb/s
-        without it, 3.6 with it. #19074 tracks that case.
+        surplus to the residual. At 10–14 KB roots (the 12 KB-class root,
+        where `#19051` floors `C = 4,096 B` and `F = 2,048 B`, leaving
+        `burst - F < 12,000 B`), gating sub-tick `PoolShort` yield strictly
+        on `pool_floor == 0` forced every non-exact worker onto the 50 us
+        timer wheel for a ~176–480 ns shortfall during the 1 ms hold,
+        capping steady BE to 3.32–3.98 Gb/s (and on/off BE to 6.76–7.79
+        Gb/s). `#19074` splits `RootGrantLimit::nonexact` (live exact work,
+        `has_work == true`: keeps 50 us wheel backoff so actively demanding
+        exact classes are never skimmed) from
+        `RootGrantLimit::nonexact_in_hold` (`!has_work`, inside the 1 ms
+        hold: keeps `pool_floor = F` enforced in `acquire_per_batch` while
+        enabling sub-tick `next_root_retry_ns` yield for genuine pool-short
+        misses with `0 < refill_ns < 50 us` and `burst - F >= head_len`).
+        That lifts 10/12/14 KB steady BE to 16.51/16.91/16.99 Gb/s, wake-up
+        BE to 16.51–16.99 Gb/s (1 us first exact send), and on/off BE to
+        20.92–21.00 Gb/s with 0 exact root parks and 0 drops
+        (`root_reservation_18748.rs`, `docs/log/19074.md`).
       - The hold costs 12 and 16 KB best-effort what it buys at 24 and
-        32 KB (above). It is kept deliberately.
+        32 KB (above). It is kept deliberately; with `#19074`'s floor-hold
+        sub-tick yield, 16 KB and 24 KB steady BE also rise to 17.00 Gb/s
+        with 0 exact root parks.
       - The rest of the gap below the 17 Gb/s an 8-of-25 exact load leaves
         at 16-32 KB is not the floor. While the class is backlogged, the
         residual budget reserves its configured 24 Gb/s, not its 8 Gb/s:

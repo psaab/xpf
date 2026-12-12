@@ -567,18 +567,23 @@ fn build_nonexact_cos_batch_with_demand(
         // one frame of the root lease's available pool while an exact class
         // has work and for a hold after it); roots without an exact class
         // skip the queue walk and take `RootGrantLimit::FULL`.
-        let floor_on = cos_root_credit_per_batch(root)
+        let (floor_on, exact_has_work) = if cos_root_credit_per_batch(root)
             && !root.exact_queues_by_rate_ascending.is_empty()
-            && {
-                let has_work = cos_exact_class_has_work(
-                    root,
-                    shared_exact_backlog.map(|backlog| &**backlog),
-                    binding.slot,
-                );
-                cos_exact_floor_on(root, has_work, now_ns)
-            };
+        {
+            let has_work = cos_exact_class_has_work(
+                root,
+                shared_exact_backlog.map(|backlog| &**backlog),
+                binding.slot,
+            );
+            (cos_exact_floor_on(root, has_work, now_ns), has_work)
+        } else {
+            (false, false)
+        };
         let root_limit = match root.shared_root_lease.as_ref() {
-            Some(lease) if floor_on => RootGrantLimit::nonexact(lease.max_total_leased()),
+            Some(lease) if floor_on && exact_has_work => {
+                RootGrantLimit::nonexact(lease.max_total_leased())
+            }
+            Some(lease) if floor_on => RootGrantLimit::nonexact_in_hold(lease.max_total_leased()),
             _ => RootGrantLimit::FULL,
         };
         match select_nonexact_cos_guarantee_batch_into(

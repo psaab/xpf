@@ -1005,3 +1005,337 @@ fn best_effort_over_half_a_small_cap_progresses_beside_exact_18748() {
         assert!(exact > 0, "{label}: the exact class sent nothing");
     }
 }
+
+/// #19074: 10 KB, 12 KB, and 14 KB roots (where `burst - F` falls below the
+/// per-worker burst window) must keep best-effort near full remaining link rate
+/// while keeping the exact pool floor `F` intact and exact root parks at zero
+/// across steady below-rate, wake-up beside saturating BE, and on/off shapes.
+///
+/// Before #19074, `handle_nonexact_root_shortfall` gated sub-tick root yield
+/// on `limit.pool_floor == 0`, so every non-exact worker hitting `PoolShort`
+/// during the 1 ms floor hold parked on the 50 us timer wheel for a ~176-480 ns
+/// deficit (3.32/3.57/3.95 Gb/s steady BE at 10/12/14 KB; 6.76-7.79 Gb/s
+/// on/off). Yielding via `next_root_retry_ns` during the floor hold
+/// (`RootGrantLimit::nonexact_in_hold`, `!has_work`) lifts steady BE to
+/// 16.51/16.91/16.99 Gb/s and on/off BE to 20.92-21.00 Gb/s with 0 exact root
+/// parks and 1 us wake-up latency.
+///
+/// Mutant: disable sub-tick yield during floor hold (reverts 10/12/14 KB
+/// steady BE to 3.32/3.57/3.95 Gb/s, wake-up to 3.16/3.40/3.73, on/off to
+/// 6.76-7.79); or drop the floor `F` (exact root-parks at 10/12/14 KB and
+/// starves to 1.37 Gb/s with 49.7 MB drops at 10 KB).
+#[test]
+fn twelve_kb_class_root_keeps_best_effort_near_link_rate_during_exact_hold_19074() {
+    let mut failures = Vec::new();
+    for (root_burst, label, min_steady_be, min_wakeup_be, min_onoff_be) in [
+        (10_000u64, "10k", 14.0, 14.0, 18.0),
+        (12_000, "12k", 15.0, 15.0, 18.0),
+        (14_000, "14k", 15.0, 15.0, 18.0),
+    ] {
+        // (a) Steady exact 8 of 24 Gb/s.
+        let mut steady = Arm::new(4, 10, 24, &[8]);
+        steady.root_burst_bytes = root_burst;
+        if let Err(err) = check_every_seed(
+            &format!("#19074 steady 8 of 24, root burst {label}"),
+            &steady,
+            |o| {
+                if o.nonexact_total_gbps() < min_steady_be {
+                    return Err(format!(
+                        "best-effort carried {:.2} Gb/s, under {min_steady_be}",
+                        o.nonexact_total_gbps()
+                    ));
+                }
+                if o.exact_class_gbps(0) < 0.95 * 8.0 {
+                    return Err(format!(
+                        "exact carried {:.2} of 8 Gb/s",
+                        o.exact_class_gbps(0)
+                    ));
+                }
+                if o.exact_root_parks > 0 {
+                    return Err(format!("exact root-parked {} times", o.exact_root_parks));
+                }
+                Ok(())
+            },
+        ) {
+            failures.push(err);
+        }
+
+        // (b) Exact waking beside saturating best-effort.
+        let mut wakeup = Arm::new(4, 10, 24, &[8]);
+        wakeup.root_burst_bytes = root_burst;
+        wakeup.exact_arrivals = Arrivals::FromWindowStart;
+        wakeup.window_ns = 10_000_000;
+        if let Err(err) = check_every_seed(
+            &format!("#19074 wake-up 8 of 24, root burst {label}"),
+            &wakeup,
+            |o| {
+                if o.nonexact_total_gbps() < min_wakeup_be {
+                    return Err(format!(
+                        "best-effort carried {:.2} Gb/s, under {min_wakeup_be}",
+                        o.nonexact_total_gbps()
+                    ));
+                }
+                match o.first_exact_send_ns[0] {
+                    Some(ns) if ns <= 1_000 => {}
+                    first => {
+                        return Err(format!(
+                            "first exact frame sent at {first:?} ns (want <= 1000)"
+                        ));
+                    }
+                }
+                let first_ms = o.exact_class_bytes_by_mark[0][0] as f64 * 8.0 / 1e6;
+                if first_ms < 0.95 * 8.0 {
+                    return Err(format!(
+                        "waking exact carried {first_ms:.2} Gb/s in first ms"
+                    ));
+                }
+                if o.exact_root_parks > 0 {
+                    return Err(format!("exact root-parked {} times", o.exact_root_parks));
+                }
+                Ok(())
+            },
+        ) {
+            failures.push(err);
+        }
+
+        // (c) Exact on/off (5/5 us, 100/100 us, 1/1 ms).
+        for (on_ns, off_ns) in [
+            (5_000u64, 5_000u64),
+            (100_000, 100_000),
+            (1_000_000, 1_000_000),
+        ] {
+            let mut onoff = Arm::new(4, 10, 24, &[8]);
+            onoff.root_burst_bytes = root_burst;
+            onoff.exact_arrivals = Arrivals::OnOff { on_ns, off_ns };
+            if let Err(err) = check_every_seed(
+                &format!("#19074 on {on_ns}/off {off_ns} ns, root burst {label}"),
+                &onoff,
+                |o| {
+                    if o.nonexact_total_gbps() < min_onoff_be {
+                        return Err(format!(
+                            "best-effort carried {:.2} Gb/s, under {min_onoff_be}",
+                            o.nonexact_total_gbps()
+                        ));
+                    }
+                    if o.exact_dropped_bytes[0] > 0 {
+                        return Err(format!("{} exact bytes dropped", o.exact_dropped_bytes[0]));
+                    }
+                    if (o.exact_class_bytes[0] as f64) < 0.95 * o.exact_arrived_bytes[0] as f64 {
+                        return Err(format!(
+                            "exact sent {} of {} arrived bytes",
+                            o.exact_class_bytes[0], o.exact_arrived_bytes[0]
+                        ));
+                    }
+                    if o.exact_root_parks > 0 {
+                        return Err(format!("exact root-parked {} times", o.exact_root_parks));
+                    }
+                    if let Some(w) =
+                        (0..onoff.workers).find(|&w| o.longest_unserved_ns[w] > MAX_UNSERVED_NS)
+                    {
+                        return Err(format!(
+                            "best-effort on worker {w} unserved for {} ms",
+                            o.longest_unserved_ns[w] / 1_000_000
+                        ));
+                    }
+                    Ok(())
+                },
+            ) {
+                failures.push(err);
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// #19074: pins all four state-machine branches of `handle_nonexact_root_shortfall`
+/// when the exact pool floor `F` is active:
+/// 1. Floor hold (`!has_work`) + sub-tick pool miss (`0 < refill_ns < 50 us`):
+///    records `next_root_retry_ns`, does NOT park on the 50 us wheel, leaves
+///    `available >= F`, and performs zero lease CASes on refusal.
+/// 2. Live exact work (`has_work == true`) + sub-tick pool miss: uses
+///    `RootGrantLimit::nonexact` (`sub_tick_pool_yield == false`) and parks the
+///    non-exact queue on the wheel so competing non-exact workers back off.
+/// 3. Floor hold + `2 * C` concurrent `out_headroom` cap (`avail_above_floor >=
+///    head_len`, so `retry_ns == 0`): parks on the wheel rather than busy-retrying
+///    at `now + 1 ns`.
+/// 4. Floor hold + micro-burst where `burst - F < head_len` (3,000 B head on a
+///    4,096 B root with `F = 2,048`): parks on the wheel rather than spinning on
+///    an unreachable refill target.
+#[test]
+fn pool_floor_hold_sub_tick_yield_respects_live_exact_work_and_burst_bounds_19074() {
+    use crate::afxdp::cos::tx_completion::COS_TIMER_WHEEL_TICK_NS;
+
+    let build_binding = |burst: u64, now: u64| {
+        let (mut bindings, root_lease) = exact_root_bindings(2, 24 * GBIT, burst);
+        let mut binding = bindings.remove(0);
+        // Put the root inside the 1 ms exact pool-floor hold.
+        binding
+            .cos
+            .cos_interfaces
+            .get_mut(&IFX)
+            .expect("root")
+            .exact_work_seen_ns = now;
+        (binding, root_lease)
+    };
+    let drain_pool_to = |lease: &SharedCoSRootLease, now: u64, target: u64| {
+        while lease.available_for_test(now) > target {
+            let take = lease.available_for_test(now) - target;
+            let g = lease.acquire(now, take);
+            assert!(g > 0, "premise: drain pool");
+            lease.consume(g);
+        }
+        assert_eq!(lease.available_for_test(now), target);
+    };
+
+    let now = 2_000_000_000u64;
+
+    // 1. Floor hold (!has_work) + sub-tick pool miss -> sub-tick yield, 0 parks, pool >= F.
+    {
+        let (mut binding, lease) = build_binding(12_000, now);
+        let floor = RootGrantLimit::nonexact_in_hold(lease.max_total_leased()).pool_floor;
+        assert!(floor > 0, "premise: pool floor active");
+        drain_pool_to(&lease, now, floor + 500);
+        assert!(sim_enqueue(
+            &mut binding,
+            NONEXACT_QUEUE,
+            sim_item(NONEXACT_QUEUE, 40_001, now)
+        ));
+        let _ = lease_cas_probe::take();
+        assert!(drain_shaped_tx(&mut binding, now, &mut Vec::new()).is_none());
+        let root = &binding.cos.cos_interfaces[&IFX];
+        assert!(
+            root.next_root_retry_ns > now
+                && root.next_root_retry_ns < now + COS_TIMER_WHEEL_TICK_NS,
+            "floor hold sub-tick miss must set next_root_retry_ns within 1 wheel tick (got {})",
+            root.next_root_retry_ns.saturating_sub(now)
+        );
+        assert!(
+            !root.queues[NONEXACT_IDX].hot.parked,
+            "floor hold sub-tick miss must not park non-exact on the 50 us wheel"
+        );
+        assert_eq!(
+            root.queues[NONEXACT_IDX]
+                .telemetry
+                .drop_counters
+                .root_token_starvation_parks,
+            0
+        );
+        assert!(
+            lease.available_for_test(now) >= floor,
+            "pool floor must remain intact"
+        );
+        assert_eq!(
+            lease_cas_probe::take(),
+            0,
+            "sub-head refusal must perform zero lease CASes"
+        );
+    }
+
+    // 2. Live exact work (has_work == true via peer backlog) -> parks on wheel.
+    {
+        let (mut binding, lease) = build_binding(12_000, now);
+        let floor = RootGrantLimit::nonexact(lease.max_total_leased()).pool_floor;
+        drain_pool_to(&lease, now, floor + 500);
+        // Publish live peer exact backlog (non-zero bytes, empty demand mask so
+        // residual budget does not pre-empt the root shortfall check).
+        binding
+            .cos
+            .cos_fast_interfaces
+            .get(&IFX)
+            .and_then(|f| f.shared_exact_backlog.as_ref())
+            .expect("backlog")
+            .publish_demand(1, FRAME as u64, ExactDemandQueueMask::EMPTY);
+        assert!(sim_enqueue(
+            &mut binding,
+            NONEXACT_QUEUE,
+            sim_item(NONEXACT_QUEUE, 40_001, now)
+        ));
+        assert!(drain_shaped_tx(&mut binding, now, &mut Vec::new()).is_none());
+        let root = &binding.cos.cos_interfaces[&IFX];
+        assert!(
+            root.queues[NONEXACT_IDX].hot.parked,
+            "live exact backlog must keep wheel backoff on non-exact PoolShort"
+        );
+        assert_eq!(
+            root.queues[NONEXACT_IDX]
+                .telemetry
+                .drop_counters
+                .root_token_starvation_parks,
+            1
+        );
+        assert_eq!(root.next_root_retry_ns, 0);
+    }
+
+    // 3. Floor hold + 2 * C concurrent out_headroom cap (avail_above_floor >= head_len,
+    //    retry_ns == 0) -> parks on wheel rather than busy-retrying at now + 1 ns.
+    {
+        let (mut binding, lease) = build_binding(24_000, now);
+        let cap = lease.max_total_leased();
+        // Hold 2 * C outstanding while leaving plenty of pool available above F.
+        assert_eq!(lease.acquire_per_batch(now, cap, cap, 0), Ok(cap));
+        assert_eq!(lease.acquire_per_batch(now, cap, cap, 0), Ok(cap));
+        let floor = RootGrantLimit::nonexact_in_hold(cap).pool_floor;
+        assert!(
+            lease.available_for_test(now).saturating_sub(floor) >= FRAME as u64,
+            "premise: pool has >= 1 frame above floor; only 2*C headroom blocks"
+        );
+        assert!(sim_enqueue(
+            &mut binding,
+            NONEXACT_QUEUE,
+            sim_item(NONEXACT_QUEUE, 40_001, now)
+        ));
+        assert!(drain_shaped_tx(&mut binding, now, &mut Vec::new()).is_none());
+        let root = &binding.cos.cos_interfaces[&IFX];
+        assert!(
+            root.queues[NONEXACT_IDX].hot.parked,
+            "2*C headroom cap (retry_ns == 0) must park on wheel instead of busy-retrying"
+        );
+        assert_eq!(
+            root.queues[NONEXACT_IDX]
+                .telemetry
+                .drop_counters
+                .root_token_starvation_parks,
+            1
+        );
+        assert_eq!(root.next_root_retry_ns, 0);
+    }
+
+    // 4. Floor hold + micro-burst where burst - F < head_len -> parks on wheel.
+    {
+        let (mut binding, lease) = build_binding(4_096, now);
+        let floor = RootGrantLimit::nonexact_in_hold(lease.max_total_leased()).pool_floor;
+        assert!(
+            lease.burst_bytes().saturating_sub(floor) < 3_000,
+            "premise: 3,000 B frame cannot fit above F={floor} on a 4,096 B root"
+        );
+        // Seed DRR deficit to cover the 3,000 B head so the first drain
+        // reaches root acquisition rather than banking a 1,500 B quantum.
+        binding
+            .cos
+            .cos_interfaces
+            .get_mut(&IFX)
+            .expect("root")
+            .queues[NONEXACT_IDX]
+            .hot
+            .surplus_deficit = 3_000;
+        assert!(sim_enqueue(
+            &mut binding,
+            NONEXACT_QUEUE,
+            sim_item_len(NONEXACT_QUEUE, 40_001, now, 3_000)
+        ));
+        assert!(drain_shaped_tx(&mut binding, now, &mut Vec::new()).is_none());
+        let root = &binding.cos.cos_interfaces[&IFX];
+        assert!(
+            root.queues[NONEXACT_IDX].hot.parked,
+            "impossible head (burst - F < head_len) must park on wheel instead of spinning"
+        );
+        assert_eq!(
+            root.queues[NONEXACT_IDX]
+                .telemetry
+                .drop_counters
+                .root_token_starvation_parks,
+            1
+        );
+        assert_eq!(root.next_root_retry_ns, 0);
+    }
+}

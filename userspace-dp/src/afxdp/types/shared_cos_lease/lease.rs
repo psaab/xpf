@@ -1893,8 +1893,15 @@ impl SharedCoSRootLease {
     }
 
     /// The aggregate outstanding-credit cap (`C` in docs/log/18748.md).
+    #[inline]
     pub(in crate::afxdp) fn max_total_leased(&self) -> u64 {
         self.config.max_total_leased
+    }
+
+    /// Configured burst ceiling for this root lease (`available + outstanding <= burst_bytes`).
+    #[inline]
+    pub(in crate::afxdp) fn burst_bytes(&self) -> u64 {
+        self.config.burst_bytes
     }
 
     /// Credit currently held by workers (granted and neither consumed nor

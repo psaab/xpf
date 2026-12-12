@@ -513,29 +513,50 @@ pub(in crate::afxdp) fn exact_root_frame_bytes(cap: u64) -> u64 {
 /// throttles every non-exact instance to the residual while it catches up.
 /// Gating the floor on exact work keeps a root whose exact classes are idle
 /// at full best-effort rate (an always-on floor cost 12 KB roots 10x, 1.68
-/// against master's 11.63 Gb/s). While an exact class is active the floor
-/// is a net gain for best-effort from 16 KB up; its net cost is confined to
-/// roots where `F` plus a head reaches `C`, the 12 KB class (CoS README;
-/// #19074). #19073 replaced cycle 3's rejected Rule 1 (`C - R` reserve) with
-/// `SharedCoSRootLease::acquire_per_batch`: exact (`pool_floor == 0`) is never
-/// blocked by concurrent peers' `outstanding_leased_tokens`, while non-exact
-/// (`pool_floor > 0`) bounds aggregate outstanding credit at `2 * C`.
+/// against master's 11.63 Gb/s). #19073 replaced cycle 3's rejected Rule 1
+/// (`C - R` reserve) with `SharedCoSRootLease::acquire_per_batch`: exact
+/// (`pool_floor == 0`) is never blocked by concurrent peers'
+/// `outstanding_leased_tokens`, while non-exact (`pool_floor > 0`) bounds
+/// aggregate outstanding credit at `2 * C`. #19074 eliminates the 12 KB-class
+/// root cost during the 1 ms floor hold (`!has_work`) by setting
+/// `sub_tick_pool_yield = true` via `RootGrantLimit::nonexact_in_hold`, so
+/// sub-tick `PoolShort` shortfalls (`0 < refill_ns < 50 us`) yield via
+/// `next_root_retry_ns` instead of parking on the 50 us timer wheel while
+/// keeping `pool_floor = F` intact in the lease and keeping wheel backoff
+/// when exact has live backlog (`RootGrantLimit::nonexact`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::afxdp) struct RootGrantLimit {
     pub(in crate::afxdp) pool_floor: u64,
+    pub(in crate::afxdp) sub_tick_pool_yield: bool,
 }
 
 impl RootGrantLimit {
     /// The whole pool (exact service, and non-exact service without an active
     /// exact pool floor).
-    pub(in crate::afxdp) const FULL: Self = Self { pool_floor: 0 };
+    pub(in crate::afxdp) const FULL: Self = Self {
+        pool_floor: 0,
+        sub_tick_pool_yield: true,
+    };
 
     /// Non-exact service on a root with an exact class, whose lease's
-    /// outstanding cap is `cap`.
+    /// outstanding cap is `cap` (with live exact work).
     #[inline]
     pub(in crate::afxdp) fn nonexact(cap: u64) -> Self {
         Self {
             pool_floor: exact_root_frame_bytes(cap),
+            sub_tick_pool_yield: false,
+        }
+    }
+
+    /// Non-exact service during the pool-floor hold (`!has_work`): keeps the
+    /// exact pool floor `F` intact in the shared lease while allowing sub-tick
+    /// `PoolShort` misses to yield via `next_root_retry_ns` instead of parking
+    /// on the 50 us timer wheel (#19074).
+    #[inline]
+    pub(in crate::afxdp) fn nonexact_in_hold(cap: u64) -> Self {
+        Self {
+            pool_floor: exact_root_frame_bytes(cap),
+            sub_tick_pool_yield: true,
         }
     }
 }

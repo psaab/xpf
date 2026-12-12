@@ -224,11 +224,20 @@ pub(super) fn cos_root_sub_tick_retry_ns(
 /// Handle a non-exact per-batch root acquisition shortfall:
 /// - `ShareExhausted`: park on `RootTokenStarvation` aligned to `epoch_end_ns`
 ///   (wakes once at the 200 us rotation boundary instead of 50 us mid-epoch).
-/// - `PoolShort` with exact pool floor OFF (`limit.pool_floor == 0`) and
-///   sub-tick refill wait (`< 50 us`): record worker-local `next_root_retry_ns`
-///   and yield WITHOUT parking on the 50 us timer wheel (eliminates >99% of
-///   650k+ 25G root parks while preserving exact-class floor backoff when
-///   `limit.pool_floor > 0`).
+/// - `PoolShort` with sub-tick refill wait (`< 50 us`): record worker-local
+///   `next_root_retry_ns` and yield WITHOUT parking on the 50 us timer wheel
+///   when `limit.sub_tick_pool_yield` is set (pool floor off, OR #19074 pool
+///   floor in its 1 ms inter-frame hold with `!has_work`), provided that:
+///   - `limit.pool_floor == 0 || retry_ns > 0` (a non-exact batch blocked
+///     purely by the `2 * C` concurrent `out_headroom` cap while
+///     `avail_above_floor >= head_len` has `retry_ns == 0` and still backs off
+///     on the wheel rather than busy-retrying at `now + 1 ns`); and
+///   - `burst_bytes - pool_floor >= head_len` (when a micro-burst cannot fit
+///     `head_len` above the active floor, fall back to the wheel until the hold
+///     expires rather than spinning on an unreachable refill target).
+///   While an exact class has live backlog (`has_work == true`),
+///   `RootGrantLimit::nonexact` sets `sub_tick_pool_yield = false` so
+///   competing non-exact workers back off cleanly on the wheel.
 #[inline]
 pub(super) fn handle_nonexact_root_shortfall(
     root: &mut CoSInterfaceRuntime,
@@ -266,12 +275,15 @@ pub(super) fn handle_nonexact_root_shortfall(
             park_cos_queue(root, queue_idx, wake_tick);
         }
         NonExactRootOutcome::PoolShort { avail_above_floor } => {
-            if limit.pool_floor == 0
-                && let Some(retry_ns) = cos_root_sub_tick_retry_ns(
-                    avail_above_floor,
-                    head_len,
-                    root.shaping_rate_bytes,
-                )
+            let head_fits_above_floor = limit.pool_floor == 0
+                || root.shared_root_lease.as_ref().is_none_or(|lease| {
+                    lease.burst_bytes().saturating_sub(limit.pool_floor) >= head_len
+                });
+            if limit.sub_tick_pool_yield
+                && head_fits_above_floor
+                && let Some(retry_ns) =
+                    cos_root_sub_tick_retry_ns(avail_above_floor, head_len, root.shaping_rate_bytes)
+                && (limit.pool_floor == 0 || retry_ns > 0)
             {
                 let deadline = now_ns.saturating_add(retry_ns.max(1));
                 let q_priority = root.queues[queue_idx].config.priority;
