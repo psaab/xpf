@@ -3527,6 +3527,261 @@ assert_helper_value 500 ha_nondecreasing_delta 100 600
 assert_helper_status 0 ha_nondecreasing_delta 100 612
 assert_helper_status 1 ha_counter_at_most_verdict 513 512 'new-owner kernel RX dropped'
 
+printf 'RG1 Group 8b copy-path fallback scores COST while Group 8a loss still hard-FAILs (#19069)\n'
+G8B_WIRING="${TMP_DIR}/group8b-wiring.sh"
+python3 - "${ROOT}/test/incus/test-failover.sh" "$G8B_WIRING" <<'PY'
+import pathlib
+import re
+import sys
+
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+blocks = []
+for name in (
+    "ha_emit_verdict",
+    "ha_emit_cost_verdict",
+    "ha_emit_diagnostic_verdict",
+    "ha_rg1_mark_groups_void",
+    "ha_rg1_validate_samples",
+    "ha_rg1_sampled_counter_delta",
+    "ha_rg1_sampled_interface_delta",
+    "ha_rg1_report_sample_max",
+    "ha_rg1_evaluate",
+):
+    match = re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", text, re.M | re.S)
+    if not match:
+        raise SystemExit(f"cannot extract {name} for #19069 Group 8b coverage")
+    blocks.append(match.group(0))
+pathlib.Path(sys.argv[2]).write_text("".join(blocks), encoding="utf-8")
+PY
+
+run_g8b_case() {
+	# Args: <n0-krx-delta> <n1-noframe-delta> <noframe-limit> <rewind-n1-noframe:0|1>
+	local krx_delta="$1" noframe_delta="$2" noframe_limit="$3" rewind_noframe="${4:-0}"
+	local case_dir="${TMP_DIR}/g8b-${krx_delta}-${noframe_delta}-${noframe_limit}-${rewind_noframe}"
+	mkdir -p "$case_dir"
+	local pre0="${case_dir}/pre-node0.stats" pre1="${case_dir}/pre-node1.stats"
+	local post0="${case_dir}/post-node0.stats" post1="${case_dir}/post-node1.stats"
+	local ipre0="${case_dir}/pre-node0.if" ipre1="${case_dir}/pre-node1.if"
+	write_ha_status_snapshot "$pre0" phase-pre node0 1 0 0 0 0 100 100 0 0
+	write_ha_status_snapshot "$pre1" phase-pre node1 1 0 0 0 0 100 100 0 0
+	write_ha_status_snapshot "$post0" phase-post node0 1 0 0 0 0 $((100 + krx_delta)) 100 0 0
+	write_ha_status_snapshot "$post1" phase-post node1 1 0 0 0 0 100 $((100 + noframe_delta)) 0 0
+	write_ha_interface_snapshot "$ipre0" phase-pre node0 1 ge-0-0-1 100 100
+	write_ha_interface_snapshot "$ipre1" phase-pre node1 1 ge-0-0-1 100 100
+	local idx phase s0 s1 i0 i1 k_val nf_val
+	for idx in $(seq -w 1 10); do
+		phase="sample-${idx}"
+		s0="${case_dir}/${phase}-node0.stats"
+		s1="${case_dir}/${phase}-node1.stats"
+		i0="${case_dir}/${phase}-node0.if"
+		i1="${case_dir}/${phase}-node1.if"
+		if [[ "$idx" == "10" ]]; then
+			k_val=$((100 + krx_delta))
+			nf_val=$((100 + noframe_delta))
+		elif [[ "$rewind_noframe" == 1 && "$idx" == "05" ]]; then
+			k_val=100
+			nf_val=50
+		else
+			k_val=100
+			nf_val=$((100 + (noframe_delta > 0 ? 1 : 0)))
+		fi
+		write_ha_status_snapshot "$s0" "$phase" node0 1 0 0 0 0 "$k_val" 100 0 0
+		write_ha_status_snapshot "$s1" "$phase" node1 1 0 0 0 0 100 "$nf_val" 0 0
+		write_ha_interface_snapshot "$i0" "$phase" node0 1 ge-0-0-1 100 100
+		write_ha_interface_snapshot "$i1" "$phase" node1 1 ge-0-0-1 100 100
+	done
+	(
+		set -euo pipefail
+		# shellcheck disable=SC1090
+		source "$G8B_WIRING"
+		PASS=0 COST=0 FAIL=0 VOID=0
+		info() { :; }
+		pass() { PASS=$((PASS + 1)); printf 'PASS %s\n' "$*"; }
+		cost() { PASS=$((PASS + 1)); COST=$((COST + 1)); printf 'COST %s\n' "$*"; }
+		fail() { FAIL=$((FAIL + 1)); printf 'FAIL %s\n' "$*"; }
+		void() { VOID=$((VOID + 1)); printf 'VOID %s\n' "$*"; }
+		# Stub Groups 1-7 so only Group 8a/8b/8c and maxima evaluate real snapshots.
+		ha_pair_counter_budget_verdict() { return 0; }
+		ha_pair_xpfd_counter_budget_verdict() { return 0; }
+		ha_udp_probe_survival_verdict() { return 0; }
+		ha_snapshot_interface_budget_verdict() { return 0; }
+		ha_snapshot_fabric_tx_delta() { printf '100\n'; }
+		ha_fabric_activity_verdict() { return 0; }
+		ha_rg_standby_status_verdict() { return 0; }
+		# Variables consumed by sourced ha_rg1_evaluate from test-failover.sh.
+		# shellcheck disable=SC2034
+		{
+			HA_CAPTURE_DIR="$case_dir"
+			RG1_UDP_READY=true
+			RG1_UDP_BEFORE="" RG1_UDP_AFTER_LANDING="" RG1_UDP_AFTER=""
+			RG1_UDP_SESSION_BEFORE="" RG1_UDP_SESSION_AFTER=""
+			MAX_FAILOVER_SESSION_MISS_DROP_DELTA=4
+			MAX_FAILOVER_RAW_SESSION_MISS_FLOOR=256
+			MAX_FAILOVER_HOST_INBOUND_DENIED_DELTA=16
+			MAX_FAILOVER_NEIGHBOR_MISS_DELTA=60
+			MAX_FAILOVER_ROUTE_MISS_DELTA=32
+			MAX_FAILOVER_POLICY_DENIED_DELTA=0
+			MAX_STANDBY_WAN_TX_DELTA=0
+			STANDBY_WAN_IFACE_REGEX='ge-[0-9]+-0-2'
+			MIN_FABRIC_TX_DELTA=1
+			FABRIC_ACTIVITY_TRIGGER_DELTA=8
+			REQUIRE_FABRIC_ACTIVITY=1
+			MAX_TRANSITION_KERNEL_RX_DROPPED_DELTA=512
+			MAX_TRANSITION_DIRECT_TX_NOFRAME_DELTA="$noframe_limit"
+			TRANSITION_PATH_TRIGGER_PKTS=1000
+			MIN_TRANSITION_FABRIC_RX_DELTA=32
+			MIN_TRANSITION_WAN_TX_DELTA=32
+			declare -A RG1_STATS=(
+				[phase-pre:node0]="$pre0"
+				[phase-pre:node1]="$pre1"
+				[phase-post:node0]="$post0"
+				[phase-post:node1]="$post1"
+				[mid:node1]="$post1"
+			)
+			declare -A RG1_INTERFACES=(
+				[phase-pre:node0]="$ipre0"
+				[phase-pre:node1]="$ipre1"
+				[mid:node1]="$ipre1"
+				[phase-post:node1]="$ipre1"
+			)
+			declare -A RG1_FLOWSTATS=()
+			declare -A RG1_SAMPLE_STATS=()
+			declare -A RG1_SAMPLE_INTERFACES=()
+			for idx in $(seq -w 1 10); do
+				phase="sample-${idx}"
+				RG1_SAMPLE_STATS["${phase}:node0"]="${case_dir}/${phase}-node0.stats"
+				RG1_SAMPLE_STATS["${phase}:node1"]="${case_dir}/${phase}-node1.stats"
+				RG1_SAMPLE_INTERFACES["${phase}:node0"]="${case_dir}/${phase}-node0.if"
+				RG1_SAMPLE_INTERFACES["${phase}:node1"]="${case_dir}/${phase}-node1.if"
+			done
+		}
+		ha_rg1_evaluate true ""
+		printf 'COUNTS PASS=%s COST=%s FAIL=%s VOID=%s\n' "$PASS" "$COST" "$FAIL" "$VOID"
+	)
+}
+
+# Direct ha_emit_cost_verdict status contract (0->PASS, 1->COST, 2/other->VOID).
+g8b_direct=$(
+	(
+		set -euo pipefail
+		# shellcheck disable=SC1090
+		source "$G8B_WIRING"
+		PASS=0 COST=0 FAIL=0 VOID=0
+		pass() { PASS=$((PASS + 1)); printf 'PASS %s\n' "$*"; }
+		cost() { PASS=$((PASS + 1)); COST=$((COST + 1)); printf 'COST %s\n' "$*"; }
+		fail() { FAIL=$((FAIL + 1)); printf 'FAIL %s\n' "$*"; }
+		void() { VOID=$((VOID + 1)); printf 'VOID %s\n' "$*"; }
+		ret3() { printf 'boom' >&2; return 3; }
+		ha_emit_cost_verdict "at-limit" ha_counter_at_most_verdict 512 512 "Direct TX no-frame fb"
+		ha_emit_cost_verdict "over-limit" ha_counter_at_most_verdict 513 512 "Direct TX no-frame fb"
+		ha_emit_cost_verdict "bad-limit" ha_counter_at_most_verdict 10 bad "Direct TX no-frame fb"
+		ha_emit_cost_verdict "unexpected-rc" ret3
+		printf 'COUNTS PASS=%s COST=%s FAIL=%s VOID=%s\n' "$PASS" "$COST" "$FAIL" "$VOID"
+	)
+)
+assert_contains "$g8b_direct" 'PASS at-limit' 'ha_emit_cost_verdict passes at ceiling'
+assert_contains "$g8b_direct" 'COST over-limit: Direct TX no-frame fb delta 513 exceeds limit 512' \
+	'ha_emit_cost_verdict scores COST above ceiling'
+assert_contains "$g8b_direct" 'VOID bad-limit:' 'ha_emit_cost_verdict voids on malformed limit'
+assert_contains "$g8b_direct" 'VOID unexpected-rc: helper returned unexpected status 3: boom' \
+	'ha_emit_cost_verdict voids on unexpected status'
+assert_contains "$g8b_direct" 'COUNTS PASS=2 COST=1 FAIL=0 VOID=2' \
+	'ha_emit_cost_verdict increments PASS+COST on status 1 and never FAIL'
+
+# Case 1: Group 8a=512 and Group 8b=512 -> both PASS, metric emitted, COST=0 FAIL=0.
+g8b_pass="$(run_g8b_case 512 512 512 0)"
+assert_contains "$g8b_pass" 'PASS RG1 Group 8a new-owner Kernel RX dropped delta 512 (limit 512)' \
+	'Group 8a passes at limit 512'
+assert_contains "$g8b_pass" 'HARNESS_METRIC: rg1_direct_tx_noframe_fb_delta=512' \
+	'Group 8b emits HARNESS_METRIC at limit 512'
+assert_contains "$g8b_pass" 'PASS RG1 Group 8b former-owner Direct TX no-frame fb delta 512 (cost limit 512;' \
+	'Group 8b passes at cost limit 512'
+assert_contains "$g8b_pass" 'COST=0 FAIL=0 VOID=0' 'Group 8a/8b at-limit run has zero COST/FAIL/VOID'
+
+# Case 2: Group 8b=956 (>512) -> COST (never FAIL), metric emitted, Group 8a PASS.
+g8b_cost="$(run_g8b_case 0 956 512 0)"
+assert_contains "$g8b_cost" 'PASS RG1 Group 8a new-owner Kernel RX dropped delta 0 (limit 512)' \
+	'Group 8a passes when only Group 8b exceeds ceiling'
+assert_contains "$g8b_cost" 'HARNESS_METRIC: rg1_direct_tx_noframe_fb_delta=956' \
+	'Group 8b records delta=956 in HARNESS_METRIC'
+assert_contains "$g8b_cost" 'COST RG1 Group 8b former-owner Direct TX no-frame fb delta 956 (cost limit 512;' \
+	'Group 8b scores COST when copy-path fallback exceeds 512'
+assert_not_contains "$g8b_cost" 'FAIL RG1 Group 8b' 'Group 8b copy-path fallback must never hard-FAIL'
+assert_contains "$g8b_cost" 'COST=1 FAIL=0 VOID=0' 'Group 8b over-ceiling scores COST=1 FAIL=0 VOID=0'
+
+# Case 3: Group 8a=513 (>512) -> real loss counter STILL hard-FAILs, Group 8b PASS.
+g8a_fail="$(run_g8b_case 513 0 512 0)"
+assert_contains "$g8a_fail" 'FAIL RG1 Group 8a new-owner Kernel RX dropped delta 513 (limit 512)' \
+	'Group 8a real loss counter still hard-FAILs above 512'
+assert_contains "$g8a_fail" 'HARNESS_METRIC: rg1_direct_tx_noframe_fb_delta=0' \
+	'Group 8b records delta=0 in HARNESS_METRIC'
+assert_contains "$g8a_fail" 'PASS RG1 Group 8b former-owner Direct TX no-frame fb delta 0 (cost limit 512;' \
+	'Group 8b passes at 0 while Group 8a fails'
+assert_contains "$g8a_fail" 'COST=0 FAIL=1 VOID=0' 'Group 8a over-ceiling scores COST=0 FAIL=1 VOID=0'
+
+# Case 4: Malformed MAX_TRANSITION_DIRECT_TX_NOFRAME_DELTA -> VOID (fail-closed).
+g8b_bad_limit="$(run_g8b_case 0 10 bad 0)"
+assert_contains "$g8b_bad_limit" 'VOID RG1 Group 8b former-owner Direct TX no-frame fb delta 10 (cost limit bad;' \
+	'Group 8b voids on malformed cost ceiling'
+assert_contains "$g8b_bad_limit" 'COST=0 FAIL=0 VOID=1' 'Group 8b malformed ceiling scores VOID=1'
+
+# Case 5: Rewound Direct TX no-frame fb sample -> VOID (fail-closed, no bogus metric).
+g8b_rewind="$(run_g8b_case 0 10 512 1)"
+assert_contains "$g8b_rewind" 'VOID RG1 Group 8b former-owner Direct TX no-frame fb:' \
+	'Group 8b voids on rewound counter sample'
+assert_not_contains "$g8b_rewind" 'HARNESS_METRIC: rg1_direct_tx_noframe_fb_delta=' \
+	'Group 8b does not emit HARNESS_METRIC when counter evidence is blind'
+assert_contains "$g8b_rewind" 'COST=0 FAIL=0 VOID=1' 'Group 8b rewind scores VOID=1'
+
+# Source-level pin + mutation check: Group 8b uses ha_emit_cost_verdict +
+# HARNESS_METRIC while Group 8a stays on hard ha_emit_verdict.
+group8b_wiring_pin() {
+	python3 - "$1" <<'PY'
+import pathlib
+import re
+import sys
+
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+body_m = re.search(r"^ha_rg1_evaluate\(\) \{\n.*?^\}\n", text, re.M | re.S)
+if not body_m:
+    raise SystemExit("ha_rg1_evaluate missing")
+body = body_m.group(0)
+g8a = re.findall(
+    r'ha_emit_verdict "RG1 Group 8a new-owner Kernel RX dropped delta \$\{delta\} \(limit \$\{MAX_TRANSITION_KERNEL_RX_DROPPED_DELTA\}\)"\s*\\\n'
+    r'\s*ha_counter_at_most_verdict "\$delta" "\$MAX_TRANSITION_KERNEL_RX_DROPPED_DELTA" "Kernel RX dropped"',
+    body,
+)
+g8b = re.findall(
+    r'echo "HARNESS_METRIC: rg1_direct_tx_noframe_fb_delta=\$\{delta\}"\n'
+    r'\s*ha_emit_cost_verdict "RG1 Group 8b former-owner Direct TX no-frame fb delta \$\{delta\} \(cost limit \$\{MAX_TRANSITION_DIRECT_TX_NOFRAME_DELTA\};[^"]*\)"\s*\\\n'
+    r'\s*ha_counter_at_most_verdict "\$delta" "\$MAX_TRANSITION_DIRECT_TX_NOFRAME_DELTA" "Direct TX no-frame fb"',
+    body,
+)
+if len(g8a) != 1 or len(g8b) != 1:
+    raise SystemExit(f"Group 8a/8b wiring mismatch: g8a={len(g8a)} g8b={len(g8b)}")
+PY
+}
+group8b_wiring_pin "${ROOT}/test/incus/test-failover.sh" ||
+	fail_test 'Group 8b must emit HARNESS_METRIC and use ha_emit_cost_verdict while Group 8a stays on ha_emit_verdict'
+G8B_REVERTED="${TMP_DIR}/test-failover-g8b-reverted.sh"
+python3 - "${ROOT}/test/incus/test-failover.sh" "$G8B_REVERTED" <<'PY' ||
+import pathlib
+import sys
+
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+old = 'ha_emit_cost_verdict "RG1 Group 8b former-owner Direct TX no-frame fb delta ${delta}'
+if text.count(old) != 1:
+    raise SystemExit(1)
+pathlib.Path(sys.argv[2]).write_text(
+    text.replace(old, 'ha_emit_verdict "RG1 Group 8b former-owner Direct TX no-frame fb delta ${delta}'),
+    encoding="utf-8",
+)
+PY
+	fail_test 'Group 8b revert mutant: anchor matched nothing in test-failover.sh'
+if group8b_wiring_pin "$G8B_REVERTED" 2>/dev/null; then
+	fail_test 'Group 8b wiring pin ESCAPED: it accepts ha_emit_verdict (hard FAIL) for Group 8b'
+fi
+
 printf 'RG1 pre-max transition path trigger is exact\n'
 assert_helper_status 0 ha_transition_path_verdict 999 0 0 0 1000 1 32 32
 assert_helper_status 0 ha_transition_path_verdict 1000 1 32 32 1000 1 32 32

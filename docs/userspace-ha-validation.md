@@ -585,9 +585,10 @@ interval clock. Every stream that carried data in the 5 s before the crash
   telemetry is missing.
 - **COST**: it resumed, but **after 3 s** (a straggler). The cell names it
   with its latency. A COST counts as passed and is recorded as `cells_cost`,
-  judged master-relative like H11's COST. `cells_cost` also counts the
-  planned-move COSTs, so the ledger's `crash_resume_straggler_streams` is
-  what tells a straggler COST from a planned-move one.
+  judged master-relative like H11's COST. `cells_cost` also counts
+  planned-move COSTs and RG1 Group 8b copy-path fallback COSTs (#19069), so
+  `crash_resume_straggler_streams` and `rg1_direct_tx_noframe_fb_delta` on
+  the ledger row tell a straggler or Group 8b COST from a planned-move one.
 - **PASS**: every stream resumed within 3 s.
 
 **Why the 3 s line is a COST, not a FAIL** (the coordinator's decision on

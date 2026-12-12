@@ -511,6 +511,21 @@ if ((hm_ok)); then
 else
 	bad "#18617: HARNESS_METRIC recording or ha-smoke cells_cost is wrong"
 fi
+# #19069: Group 8b copy-path fallback COST keeps the ha-smoke row PASS while
+# recording both cells_cost and rg1_direct_tx_noframe_fb_delta for
+# master-relative judging.
+printf '%s\n' \
+	'HARNESS_METRIC: rg1_direct_tx_noframe_fb_delta=956' \
+	'  COST  RG1 Group 8b former-owner Direct TX no-frame fb delta 956 (cost limit 512; copy-path fallback, judged master-relative): Direct TX no-frame fb delta 956 exceeds limit 512' \
+	'  PASS  iperf3 throughput 10.5 Gbps' \
+	'  Failover test: 72 passed, 0 failed, 1 cost' >"$LOG"
+g8b_verdict="$(adapt_field ha-smoke 0 1)"
+g8b_metrics=" $(adapt_field ha-smoke 0 5) "
+if [[ "$g8b_verdict" == "PASS" && "$g8b_metrics" == *" cells_cost=1 "* && "$g8b_metrics" == *" rg1_direct_tx_noframe_fb_delta=956 "* ]]; then
+	ok "#19069: ha-smoke records Group 8b copy-path fallback COST as PASS with cells_cost=1 and rg1_direct_tx_noframe_fb_delta=956"
+else
+	bad "#19069: ha-smoke Group 8b COST row wrong: verdict=${g8b_verdict} metrics=${g8b_metrics}"
+fi
 printf 'Results: 7 passed, 0 failed, 2 skipped\n' >"$LOG"
 if [[ "$(adapt_field smoke-cells 0 5)" == *"cells_skipped=2"* && "$(adapt_field smoke-cells 0 5)" != *"cells_cost"* ]]; then
 	ok "#18583: the skipped slot still parses with no cost field (no shift)"

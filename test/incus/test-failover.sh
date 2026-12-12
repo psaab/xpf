@@ -178,6 +178,12 @@ MAX_PREFLIGHT_STREAM_ZERO_INTERVALS="${MAX_PREFLIGHT_STREAM_ZERO_INTERVALS:-0}"
 MAX_RETRANSMITS="${MAX_RETRANSMITS:-}"
 MAX_RETRANSMITS_PER_GBPS="${MAX_RETRANSMITS_PER_GBPS:-}"
 MAX_TRANSITION_KERNEL_RX_DROPPED_DELTA="${MAX_TRANSITION_KERNEL_RX_DROPPED_DELTA:-512}"
+# #19069: Group 8b (`Direct TX no-frame fb`) counts lossless copy-path fallback
+# when a target binding's TX frame pool is temporarily empty, not packet loss
+# (real drops are hard-gated by Groups 2, 3, and 8a). Deltas at/below this
+# ceiling PASS; deltas above it score COST (counted as passed, recorded in
+# cells_cost and HARNESS_METRIC: rg1_direct_tx_noframe_fb_delta=<n>, judged
+# master-relative), while blind/malformed evidence remains VOID.
 MAX_TRANSITION_DIRECT_TX_NOFRAME_DELTA="${MAX_TRANSITION_DIRECT_TX_NOFRAME_DELTA:-512}"
 TRANSITION_PATH_TRIGGER_PKTS="${TRANSITION_PATH_TRIGGER_PKTS:-1000}"
 MIN_TRANSITION_FABRIC_RX_DELTA="${MIN_TRANSITION_FABRIC_RX_DELTA:-32}"
@@ -218,8 +224,10 @@ ERRORS=()
 
 info()  { echo "==> $*"; }
 pass()  { echo "  PASS  $*"; PASS=$((PASS + 1)); }
-# #18617: a correct planned move whose transition cost exceeded H10's budget
-# (H11's COST): counted as passed, recorded as cells_cost, judged master-relative.
+# #18617/#18692/#19069: a transition-cost cell that exceeded its budget
+# (planned-move single-stream stall, crash-resume straggler, or Group 8b
+# lossless copy-path fallback): counted as passed, recorded as cells_cost,
+# judged master-relative.
 cost()  { echo "  COST  $*"; PASS=$((PASS + 1)); COST=$((COST + 1)); }
 fail()  { echo "  FAIL  $*"; FAIL=$((FAIL + 1)); ERRORS+=("$*"); }
 
@@ -760,6 +768,25 @@ ha_emit_verdict() {
 	fi
 }
 
+# #19069: emit a COST-capped verdict for lossless transition-cost counters
+# (e.g. Group 8b Direct TX no-frame copy-path fallback). Status 0 -> PASS,
+# status 1 -> COST (counted as passed, recorded as cells_cost, judged
+# master-relative), status 2/other -> VOID (fail-closed on blind evidence).
+ha_emit_cost_verdict() {
+	local label="$1" result
+	shift
+	if result=$("$@" 2>&1); then
+		pass "$label"
+	else
+		local status=$?
+		case "$status" in
+		1) cost "$label${result:+: ${result}}" ;;
+		2) void "$label${result:+: ${result}}" ;;
+		*) void "$label: helper returned unexpected status ${status}${result:+: ${result}}" ;;
+		esac
+	fi
+}
+
 ha_target_reachability_cell() {
 	local label="$1" ping_output ping_rc tcp_output="" tcp_rc=125 rc
 	if ping_output=$(incus exec "$CLUSTER_LAN_HOST" -- ping -c 3 -W 1 "$IPERF_TARGET" 2>&1); then
@@ -1280,7 +1307,8 @@ ha_rg1_evaluate() {
 	fi
 	if delta=$(ha_rg1_sampled_counter_delta node1 "Direct TX no-frame fb" \
 		"${RG1_STATS[phase-pre:node1]}" "${node1_stats[@]}" 2>"$sample_error"); then
-		ha_emit_verdict "RG1 Group 8b former-owner Direct TX no-frame fb delta ${delta} (limit ${MAX_TRANSITION_DIRECT_TX_NOFRAME_DELTA})" \
+		echo "HARNESS_METRIC: rg1_direct_tx_noframe_fb_delta=${delta}"
+		ha_emit_cost_verdict "RG1 Group 8b former-owner Direct TX no-frame fb delta ${delta} (cost limit ${MAX_TRANSITION_DIRECT_TX_NOFRAME_DELTA}; copy-path fallback, judged master-relative)" \
 			ha_counter_at_most_verdict "$delta" "$MAX_TRANSITION_DIRECT_TX_NOFRAME_DELTA" "Direct TX no-frame fb"
 	else
 		reason=$(<"$sample_error")
