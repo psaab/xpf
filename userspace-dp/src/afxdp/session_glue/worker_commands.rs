@@ -891,8 +891,47 @@ pub(in crate::afxdp) fn replicate_session_delete_repairing(
     is_reverse: bool,
     now_ns: u64,
 ) -> DeleteReplicationOutcome {
+    replicate_session_delete_repairing_for_mask(
+        peer_worker_commands,
+        worker_commands_by_id,
+        forwarding,
+        key,
+        nat,
+        is_reverse,
+        now_ns,
+        None,
+    )
+}
+
+/// #18792 Phase 2: targeted variant of [`replicate_session_delete_repairing`].
+/// When `target_worker_mask` is `Some(mask)`, pushes `DeleteLocalSibling` only
+/// to sibling queues whose worker id has its bit set in `mask` (queues not
+/// mapped in `worker_commands_by_id` still receive the delete for anonymous
+/// test fixtures). When `None`, fans out to every sibling queue.
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+pub(in crate::afxdp) fn replicate_session_delete_repairing_for_mask(
+    peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
+    worker_commands_by_id: &BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>>,
+    forwarding: &ForwardingState,
+    key: &SessionKey,
+    nat: NatDecision,
+    is_reverse: bool,
+    now_ns: u64,
+    target_worker_mask: Option<u128>,
+) -> DeleteReplicationOutcome {
     let mut outcome = DeleteReplicationOutcome::default();
+    if target_worker_mask == Some(0) {
+        return outcome;
+    }
     for commands in peer_worker_commands {
+        if let Some(mask) = target_worker_mask
+            && let Some(worker_id) = worker_id_for_command_queue(worker_commands_by_id, commands)
+        {
+            let bit = 1u128.checked_shl(worker_id).unwrap_or(0);
+            if bit == 0 || (mask & bit) == 0 {
+                continue;
+            }
+        }
         let mut pending = worker_queue::lock_recover(commands);
         let queued = worker_queue::push_bounded(
             &mut pending,

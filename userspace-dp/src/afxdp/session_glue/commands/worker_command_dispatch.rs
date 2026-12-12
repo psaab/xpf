@@ -177,36 +177,9 @@ pub(in crate::afxdp::session_glue) fn dispatch_worker_commands(
             WorkerCommand::VacateAllSharedExactSlots => {
                 *ctx.vacate_all_shared_exact_slots = true;
             }
-            // #18520/#18530/#19372: apply a sibling's cross-worker handshake or
-            // close transition. A relay that does not match this table's
-            // incarnation/stage is a no-op. When a relay advances this table,
-            // refresh the forward conntrack mirror state (and timeout on
-            // Completed/Closed) as defense-in-depth (lookup-only no-op if
-            // already updated by the sending worker).
+            // #18520/#18530/#19372/#18792: delegated to keep dispatch concise.
             WorkerCommand::HandshakeRelay(relay) => {
-                if ctx.sessions.apply_handshake_relay(&relay, ctx.now_ns) {
-                    let timeout_secs = match relay.stage {
-                        crate::session::HandshakeRelayStage::Promoted => 0,
-                        crate::session::HandshakeRelayStage::Completed
-                        | crate::session::HandshakeRelayStage::Closed
-                        | crate::session::HandshakeRelayStage::NonTcpPromoted => {
-                            ctx.sessions.timeout_secs_for(&relay.forward_key)
-                        }
-                    };
-                    let state = match relay.stage {
-                        crate::session::HandshakeRelayStage::NonTcpPromoted => {
-                            crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED
-                        }
-                        _ => ctx.sessions.conntrack_state_for(&relay.forward_key),
-                    };
-                    crate::afxdp::bpf_map::restamp_bpf_conntrack_timeout_and_state(
-                        ctx.conntrack_v4_fd,
-                        ctx.conntrack_v6_fd,
-                        &relay.forward_key,
-                        timeout_secs,
-                        state,
-                    );
-                }
+                super::handle_handshake_relay_command(ctx, relay);
             }
         }
     }

@@ -220,8 +220,12 @@ pub(in crate::afxdp) fn reap_expired_sessions(
     // #19045: the replica fence for the whole call, via keyed session_id lookup.
     let fenced = replica_fence_marks(expired_entries, shared_sessions, shared_owner_rg_indexes);
     for (idx, expired_entry) in expired_entries.iter().enumerate() {
-        // #18792: this worker no longer holds a live materialized row for this key.
-        shared_sessions.clear_materialized_worker(&expired_entry.key, worker_id);
+        // #18792 Phase 2: ABA-safe bit clear gated on `expired_entry.session_id`.
+        shared_sessions.clear_materialized_worker_for_incarnation(
+            &expired_entry.key,
+            worker_id,
+            expired_entry.session_id,
+        );
         let replica_fenced = fenced.get(idx).copied().unwrap_or(false);
         if replica_fenced {
             // #18792: this worker is dropping its local row while another

@@ -62,7 +62,11 @@ pub(in crate::afxdp) fn teardown_pressure_shed_victims(
             sessions.cancel_pending_close(&shed.key, shed.session_id);
             if sessions.probe_with_origin(&shed.key).is_none() {
                 ctx.shared_sessions
-                    .clear_materialized_worker(&shed.key, ctx.worker_id);
+                    .clear_materialized_worker_for_incarnation(
+                        &shed.key,
+                        ctx.worker_id,
+                        shed.session_id,
+                    );
             }
             continue;
         }
@@ -85,7 +89,11 @@ pub(in crate::afxdp) fn teardown_pressure_shed_victims(
             // behaviorally equivalent because shedding removes both local rows.
             if sessions.probe_with_origin(&shed.key).is_none() {
                 ctx.shared_sessions
-                    .clear_materialized_worker(&shed.key, ctx.worker_id);
+                    .clear_materialized_worker_for_incarnation(
+                        &shed.key,
+                        ctx.worker_id,
+                        shed.session_id,
+                    );
                 crate::nat::release_source_nat_allocation_for_worker_with_hold(
                     &ctx.forwarding.iface_nat_allocators,
                     &ctx.forwarding.source_nat_rules,

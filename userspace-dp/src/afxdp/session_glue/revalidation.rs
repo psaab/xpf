@@ -802,7 +802,9 @@ pub(in crate::afxdp) fn delete_terminal_half_with_options(
         sessions.delete(key);
     }
     if matches!(shared_removal, SharedRemoval::Declined) {
-        shared.sessions.clear_materialized_worker(key, worker_id);
+        shared
+            .sessions
+            .clear_materialized_worker_for_incarnation(key, worker_id, closed_id);
     }
     // #19147 (review, seat r23 P3-1): no explicit coordinator release here.
     // The removal primitive released the coordinator's held rows for this
@@ -998,6 +1000,7 @@ pub(in crate::afxdp) fn apply_session_import_repairs(
                 }
             }
         } else {
+            let old_id = sessions.session_id_for(&repair.key);
             commands::handle_delete_synced(
                 sessions,
                 session_map,
@@ -1009,7 +1012,11 @@ pub(in crate::afxdp) fn apply_session_import_repairs(
                 deleted_synced_keys,
                 worker_id,
             );
-            shared_sessions.clear_materialized_worker(&repair.key, worker_id);
+            shared_sessions.clear_materialized_worker_for_incarnation(
+                &repair.key,
+                worker_id,
+                old_id,
+            );
         }
         worker_queue::complete_session_import_repair(worker_id, &repair);
     }

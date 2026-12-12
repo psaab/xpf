@@ -908,6 +908,7 @@ fn non_tcp_promotion_relay_rejects_wrong_incarnation_idle_replica_and_tcp_19302(
     );
 
     let mk_relay = |forward_key: SessionKey, sid: u64, stage: HandshakeRelayStage| HandshakeRelay {
+        reverse_key: reverse_session_key(&forward_key, NatDecision::default()),
         forward_key,
         session_id: sid,
         stage,
@@ -915,6 +916,7 @@ fn non_tcp_promotion_relay_rejects_wrong_incarnation_idle_replica_and_tcp_19302(
         synack_ack: None,
         server_ack_end: None,
         close_bits: 0,
+        emit_ha_update: false,
     };
 
     // 1. Wrong session_id and session_id == 0 must be rejected.

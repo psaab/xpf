@@ -801,8 +801,8 @@ pub(in crate::afxdp) fn install_reverse_session_from_forward_match(
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
-    peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
-    worker_commands_by_id: &WorkerCommandQueues,
+    _peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
+    _worker_commands_by_id: &WorkerCommandQueues,
     forwarding: &ForwardingState,
     ha_state: &BTreeMap<i32, HAGroupRuntime>,
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
@@ -917,16 +917,23 @@ pub(in crate::afxdp) fn install_reverse_session_from_forward_match(
         {
             SESSION_PUBLISH_ERRORS_SHARED.fetch_add(1, Ordering::Relaxed);
         }
+        let (
+            rev_created_ns,
+            rev_last_activity_ns,
+            rev_first_held_ns,
+            rev_expires_after_ns,
+            rev_seen_rg_epoch,
+            rev_materialized_workers,
+        ) = sessions.synced_lifecycle_for(reverse_key);
         let reverse_entry = SyncedSessionEntry {
             sibling_last_seen_ns: 0,
             last_served_ns: 0,
-            created_ns: now_ns,
-            last_activity_ns: now_ns,
-            first_held_ns: 0,
-            expires_after_ns: u64::from(sessions.timeout_secs_for(reverse_key))
-                .saturating_mul(1_000_000_000),
-            seen_rg_epoch: 0,
-            materialized_workers: 0,
+            created_ns: rev_created_ns,
+            last_activity_ns: rev_last_activity_ns,
+            first_held_ns: rev_first_held_ns,
+            expires_after_ns: rev_expires_after_ns,
+            seen_rg_epoch: rev_seen_rg_epoch,
+            materialized_workers: rev_materialized_workers,
             key: reverse_key.clone(),
         decision: reverse.decision,
         metadata: reverse.metadata.clone(),
@@ -950,7 +957,8 @@ pub(in crate::afxdp) fn install_reverse_session_from_forward_match(
             shared_owner_rg_indexes,
             &reverse_entry,
         );
-        replicate_session_upsert(peer_worker_commands, worker_commands_by_id, &reverse_entry);
+        // #18792 Phase 2: no eager sibling `UpsertSynced` fan-out for
+        // lazily synthesized reverse rows.
     }
     (reverse, installed)
 }

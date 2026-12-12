@@ -117,8 +117,12 @@ pub(crate) const RELAY_CLOSE_FIN_REVERSE: u8 = 4;
 pub(crate) struct HandshakeRelay {
     /// Canonical forward key of the pair.
     pub(crate) forward_key: SessionKey,
+    /// #18792 Phase 2: canonical reverse companion key of the pair, so a
+    /// reverse-only split-RSS worker can apply `Completed`/`Closed`/
+    /// `NonTcpPromoted` relays without holding the forward row locally.
+    pub(crate) reverse_key: SessionKey,
     /// The forward row's session id: the incarnation fence. A relay whose id
-    /// does not match the receiver's forward row is dropped.
+    /// does not match the receiver's row is dropped.
     pub(crate) session_id: u64,
     pub(crate) stage: HandshakeRelayStage,
     /// The worker that should receive it, when known: for `Promoted`, the
@@ -132,6 +136,9 @@ pub(crate) struct HandshakeRelay {
     pub(crate) server_ack_end: Option<u32>,
     /// `Closed` only: `RELAY_CLOSE_*` bits of the sender's pair.
     pub(crate) close_bits: u8,
+    /// #18792 Phase 2: `true` ONLY when a reverse-only sender had no local
+    /// `forward` row to emit an HA `SessionDeltaKind::Update` itself.
+    pub(crate) emit_ha_update: bool,
 }
 
 impl SessionEntry {
@@ -167,6 +174,7 @@ impl SessionTable {
         {
             // Close progress accumulates within one pass (FIN then RST).
             queued.close_bits |= relay.close_bits;
+            queued.emit_ha_update |= relay.emit_ha_update;
             return;
         }
         if self.handshake_relay_outbox.len() >= HANDSHAKE_RELAY_OUTBOX_CAP {
@@ -205,10 +213,11 @@ impl SessionTable {
         {
             return;
         }
-        let forward_key = reverse_session_key(&record.key, reverse.decision.nat);
+        let reverse_key = record.key.clone();
+        let forward_key = reverse_session_key(&reverse_key, reverse.decision.nat);
         let reverse_split = reverse.handshake_split_across_workers();
         let reverse_session_id = reverse.session_id;
-        let same_key = forward_key == record.key;
+        let same_key = forward_key == reverse_key;
         let session_id = match self.entry_by_key_quiet(&forward_key) {
             Some(forward) => {
                 if forward.metadata.is_reverse
@@ -235,12 +244,14 @@ impl SessionTable {
         let target_worker = self.same_node_author_worker(session_id);
         self.push_handshake_relay(HandshakeRelay {
             forward_key,
+            reverse_key,
             session_id,
             stage: HandshakeRelayStage::Promoted,
             target_worker,
             synack_ack: Some(ack),
             server_ack_end: Some(seq.wrapping_add(1).wrapping_add(payload_len)),
             close_bits: 0,
+            emit_ha_update: false,
         });
     }
 
@@ -266,10 +277,11 @@ impl SessionTable {
         {
             return;
         }
-        let forward_key = reverse_session_key(&record.key, reverse.decision.nat);
+        let reverse_key = record.key.clone();
+        let forward_key = reverse_session_key(&reverse_key, reverse.decision.nat);
         let reverse_split = reverse.handshake_split_across_workers();
         let reverse_session_id = reverse.session_id;
-        let same_key = forward_key == record.key;
+        let same_key = forward_key == reverse_key;
         let session_id = match self.entry_by_key_quiet(&forward_key) {
             Some(forward) => {
                 if forward.metadata.is_reverse
@@ -294,12 +306,14 @@ impl SessionTable {
         };
         self.push_handshake_relay(HandshakeRelay {
             forward_key,
+            reverse_key,
             session_id,
             stage: HandshakeRelayStage::NonTcpPromoted,
             target_worker: None,
             synack_ack: None,
             server_ack_end: None,
             close_bits: 0,
+            emit_ha_update: false,
         });
     }
 
@@ -307,36 +321,69 @@ impl SessionTable {
     /// (`emit_session_state_update_inner`) on a transition INTO Established,
     /// so a deferred cache-hit completion relays only once its packet is
     /// admitted for TX, exactly like its HA Update.
-    pub(in crate::session) fn queue_completion_relay(&mut self, forward_key: &SessionKey) {
-        let Some(forward) = self.entry_by_key_quiet(forward_key) else {
+    pub(in crate::session) fn queue_completion_relay(
+        &mut self,
+        forward_key: &SessionKey,
+        matched_key: &SessionKey,
+    ) {
+        if let Some(forward) = self.entry_by_key_quiet(forward_key) {
+            if forward.metadata.is_reverse
+                || forward.closing
+                || forward.session_id == 0
+                || !(forward.established && !forward.handshake_pending)
+            {
+                return;
+            }
+            let session_id = forward.session_id;
+            let reverse_key = reverse_session_key(forward_key, forward.decision.nat);
+            let mut split = forward.handshake_split_across_workers();
+            if !split {
+                split = self
+                    .entry_by_key_quiet(&reverse_key)
+                    .is_some_and(SessionEntry::handshake_split_across_workers);
+            }
+            if !split {
+                return;
+            }
+            self.push_handshake_relay(HandshakeRelay {
+                forward_key: forward_key.clone(),
+                reverse_key,
+                session_id,
+                stage: HandshakeRelayStage::Completed,
+                target_worker: None,
+                synack_ack: None,
+                server_ack_end: None,
+                close_bits: 0,
+                emit_ha_update: false,
+            });
+            return;
+        }
+        // #18792 Phase 2: reverse-only split-RSS worker has no local `forward`
+        // row, so derive the `Completed` relay from `matched_key` and ask the
+        // author worker holding `forward` to emit the HA `Update`.
+        let Some(reverse) = self.entry_by_key_quiet(matched_key) else {
             return;
         };
-        if forward.metadata.is_reverse
-            || forward.closing
-            || forward.session_id == 0
-            || !(forward.established && !forward.handshake_pending)
+        if !reverse.metadata.is_reverse
+            || reverse.closing
+            || reverse.session_id == 0
+            || !reverse.handshake_split_across_workers()
+            || !(reverse.established && !reverse.handshake_pending)
+            || matched_key == forward_key
         {
             return;
         }
-        let session_id = forward.session_id;
-        let mut split = forward.handshake_split_across_workers();
-        if !split {
-            let reverse_key = reverse_session_key(forward_key, forward.decision.nat);
-            split = self
-                .entry_by_key_quiet(&reverse_key)
-                .is_some_and(SessionEntry::handshake_split_across_workers);
-        }
-        if !split {
-            return;
-        }
+        let session_id = reverse.session_id;
         self.push_handshake_relay(HandshakeRelay {
             forward_key: forward_key.clone(),
+            reverse_key: matched_key.clone(),
             session_id,
             stage: HandshakeRelayStage::Completed,
             target_worker: None,
             synack_ack: None,
             server_ack_end: None,
             close_bits: 0,
+            emit_ha_update: true,
         });
     }
 
@@ -346,52 +393,96 @@ impl SessionTable {
     /// close announces only to the HA peer, #9582, and replica expiry sends
     /// no Close), so a relay-established authoritative row would sit
     /// Established on the 1800 s window after the server reset the flow.
-    pub(in crate::session) fn queue_close_relay(&mut self, forward_key: &SessionKey) {
-        let Some(forward) = self.entry_by_key_quiet(forward_key) else {
-            return;
-        };
-        if forward.metadata.is_reverse || forward.session_id == 0 {
-            return;
-        }
-        let session_id = forward.session_id;
-        let mut split = forward.handshake_split_across_workers();
-        let mut close_bits = 0u8;
-        if forward.reset {
-            close_bits |= RELAY_CLOSE_RESET;
-        }
-        // A direction's FIN is recorded as `fin_own` on its own half and
-        // `fin_peer` on the companion (`propagate_tcp_state_to_companion`).
-        // The forward half is always present here and carries every
-        // forward FIN as `fin_own` (local or relayed). Only the reverse
-        // FIN can lack its own half (reaped, or never installed here), so
-        // it is also read from `forward.fin_peer`.
-        if forward.fin_own {
-            close_bits |= RELAY_CLOSE_FIN_FORWARD;
-        }
-        if forward.fin_peer {
-            close_bits |= RELAY_CLOSE_FIN_REVERSE;
-        }
-        let reverse_key = reverse_session_key(forward_key, forward.decision.nat);
-        if let Some(reverse) = self.entry_by_key_quiet(&reverse_key) {
-            split |= reverse.handshake_split_across_workers();
-            if reverse.reset {
+    pub(in crate::session) fn queue_close_relay(
+        &mut self,
+        forward_key: &SessionKey,
+        matched_key: &SessionKey,
+    ) {
+        if let Some(forward) = self.entry_by_key_quiet(forward_key) {
+            if forward.metadata.is_reverse || forward.session_id == 0 {
+                return;
+            }
+            let session_id = forward.session_id;
+            let mut split = forward.handshake_split_across_workers();
+            let mut close_bits = 0u8;
+            if forward.reset {
                 close_bits |= RELAY_CLOSE_RESET;
             }
-            if reverse.fin_own {
+            // A direction's FIN is recorded as `fin_own` on its own half and
+            // `fin_peer` on the companion (`propagate_tcp_state_to_companion`).
+            // The forward half is always present here and carries every
+            // forward FIN as `fin_own` (local or relayed). Only the reverse
+            // FIN can lack its own half (reaped, or never installed here), so
+            // it is also read from `forward.fin_peer`.
+            if forward.fin_own {
+                close_bits |= RELAY_CLOSE_FIN_FORWARD;
+            }
+            if forward.fin_peer {
                 close_bits |= RELAY_CLOSE_FIN_REVERSE;
             }
+            let reverse_key = reverse_session_key(forward_key, forward.decision.nat);
+            if let Some(reverse) = self.entry_by_key_quiet(&reverse_key) {
+                split |= reverse.handshake_split_across_workers();
+                if reverse.reset {
+                    close_bits |= RELAY_CLOSE_RESET;
+                }
+                if reverse.fin_own {
+                    close_bits |= RELAY_CLOSE_FIN_REVERSE;
+                }
+            }
+            if !split || close_bits == 0 {
+                return;
+            }
+            self.push_handshake_relay(HandshakeRelay {
+                forward_key: forward_key.clone(),
+                reverse_key,
+                session_id,
+                stage: HandshakeRelayStage::Closed,
+                target_worker: None,
+                synack_ack: None,
+                server_ack_end: None,
+                close_bits,
+                emit_ha_update: false,
+            });
+            return;
         }
-        if !split || close_bits == 0 {
+        // #18792 Phase 2: reverse-only split-RSS worker saw a server RST/FIN
+        // with no local `forward` row. Derive close bits from `matched_key` and
+        // set `emit_ha_update = true` so the author worker emits the HA Update.
+        let Some(reverse) = self.entry_by_key_quiet(matched_key) else {
+            return;
+        };
+        if !reverse.metadata.is_reverse
+            || reverse.session_id == 0
+            || !reverse.handshake_split_across_workers()
+            || matched_key == forward_key
+        {
+            return;
+        }
+        let session_id = reverse.session_id;
+        let mut close_bits = 0u8;
+        if reverse.reset {
+            close_bits |= RELAY_CLOSE_RESET;
+        }
+        if reverse.fin_own {
+            close_bits |= RELAY_CLOSE_FIN_REVERSE;
+        }
+        if reverse.fin_peer {
+            close_bits |= RELAY_CLOSE_FIN_FORWARD;
+        }
+        if close_bits == 0 {
             return;
         }
         self.push_handshake_relay(HandshakeRelay {
             forward_key: forward_key.clone(),
+            reverse_key: matched_key.clone(),
             session_id,
             stage: HandshakeRelayStage::Closed,
             target_worker: None,
             synack_ack: None,
             server_ack_end: None,
             close_bits,
+            emit_ha_update: true,
         });
     }
 
@@ -455,13 +546,14 @@ impl SessionTable {
             return false;
         }
         let Some(forward) = self.entry_by_key_quiet(forward_key) else {
-            return false;
+            return self.apply_handshake_relay_reverse_only(relay, now_ns);
         };
         if forward.metadata.is_reverse || forward.session_id != relay.session_id {
             return false;
         }
         let nat = forward.decision.nat;
         let forward_serves = forward.serves_handshake_relay();
+        let forward_is_peer_synced = forward.origin.is_peer_synced();
         let reverse_key = reverse_session_key(forward_key, nat);
         let reverse = self.entry_by_key_quiet(&reverse_key);
         // A relay never establishes (or re-pends) a closing pair (#14630);
@@ -478,7 +570,21 @@ impl SessionTable {
         }
         match relay.stage {
             HandshakeRelayStage::Closed => {
-                return self.apply_close_relay(forward_key, &reverse_key, nat, relay.close_bits, now_ns);
+                let changed = self.apply_close_relay(
+                    forward_key,
+                    &reverse_key,
+                    nat,
+                    relay.close_bits,
+                    now_ns,
+                );
+                // #18792 Phase 2: a reverse-only sender had no local forward row
+                // to emit an HA Update itself. Emit directly on the author worker
+                // (without re-calling `queue_*_relay`, preserving #18537 because
+                // `apply_close_relay` sets Closing/TimeWait, never Reset).
+                if changed && relay.emit_ha_update && !forward_is_peer_synced {
+                    self.emit_forward_state_update_delta(forward_key, false, None);
+                }
+                return changed;
             }
             HandshakeRelayStage::Promoted => {
                 // Only a pure Opening SYN-first pair: anything further along
@@ -605,9 +711,104 @@ impl SessionTable {
                 self.push_to_wheel(forward_key, now_ns);
             }
         }
-        // No HA Update here: the sender published this transition for the
-        // same session id from its own row (see the module header).
+        // #18792 Phase 2: when a reverse-only sender queued `Completed` with
+        // `emit_ha_update = true` because it had no local forward row, emit the
+        // HA Update directly here on the worker holding `forward` (no re-relay).
+        if relay.emit_ha_update && relay.stage == HandshakeRelayStage::Completed {
+            self.emit_forward_state_update_delta(forward_key, true, None);
+        }
         true
+    }
+
+    /// #18792 Phase 2: apply a sibling's handshake/close/non-TCP promotion
+    /// relay on a reverse-only split-RSS worker that holds `relay.reverse_key`
+    /// without a local `forward_key` row.
+    fn apply_handshake_relay_reverse_only(
+        &mut self,
+        relay: &HandshakeRelay,
+        now_ns: u64,
+    ) -> bool {
+        if relay.stage == HandshakeRelayStage::Promoted {
+            return false;
+        }
+        let forward_key = &relay.forward_key;
+        let reverse_key = &relay.reverse_key;
+        let Some(reverse) = self.entry_by_key_quiet(reverse_key) else {
+            return false;
+        };
+        if !reverse.metadata.is_reverse
+            || reverse.session_id != relay.session_id
+            || reverse_session_key(reverse_key, reverse.decision.nat) != *forward_key
+            || !reverse.serves_handshake_relay()
+        {
+            return false;
+        }
+        let nat = reverse.decision.nat;
+        if reverse.closing && relay.stage != HandshakeRelayStage::Closed {
+            return false;
+        }
+        match relay.stage {
+            HandshakeRelayStage::Promoted => false,
+            HandshakeRelayStage::Closed => {
+                self.apply_close_relay(forward_key, reverse_key, nat, relay.close_bits, now_ns)
+            }
+            HandshakeRelayStage::Completed => {
+                if !reverse.handshake_pending {
+                    return false;
+                }
+                let timeouts = self.timeouts;
+                let opening_override_ns = self.opening_override_for(reverse.metadata.ingress_zone);
+                let rev = reverse.counters.rev_packets;
+                if let Some(entry) = self.entry_by_key_mut(reverse_key) {
+                    entry.established = true;
+                    entry.handshake_pending = false;
+                    entry.syn_ack_first = false;
+                    entry.handshake_relayed = true;
+                    entry.last_seen_ns = entry.last_seen_ns.max(now_ns);
+                    entry.expires_after_ns = session_timeout_ns(
+                        PROTO_TCP,
+                        0,
+                        true,
+                        &timeouts,
+                        entry.metadata.inactivity_timeout_ns,
+                        opening_override_ns,
+                    );
+                }
+                self.bump_handshake_evidence_epoch();
+                self.push_to_wheel(reverse_key, now_ns);
+                self.note_node_served_handshake(
+                    forward_key,
+                    TcpHandshakeState::Established.to_wire(),
+                    rev.max(1),
+                );
+                true
+            }
+            HandshakeRelayStage::NonTcpPromoted => {
+                if reverse.established || reverse.metadata.inactivity_timeout_ns.is_none() {
+                    return false;
+                }
+                let timeouts = self.timeouts;
+                let promoted_timeout_ns = session_timeout_ns(
+                    reverse_key.protocol,
+                    0,
+                    true,
+                    &timeouts,
+                    reverse.metadata.inactivity_timeout_ns,
+                    None,
+                );
+                if let Some(entry) = self.entry_by_key_mut(reverse_key) {
+                    entry.established = true;
+                    entry.handshake_relayed = true;
+                    entry.last_seen_ns = entry.last_seen_ns.max(now_ns);
+                    entry.expires_after_ns = promoted_timeout_ns;
+                }
+                self.bump_handshake_evidence_epoch();
+                self.pressure_shed_unreplied.remove(forward_key);
+                self.pressure_shed_unreplied.remove(reverse_key);
+                self.push_to_wheel(reverse_key, now_ns);
+                true
+            }
+        }
     }
 
     /// Apply a sibling's close progress to this table's pair: the FIN bits a
@@ -648,9 +849,13 @@ impl SessionTable {
         if !reset && !fin_forward && !fin_reverse {
             return false;
         }
-        let became_closing = self
-            .entry_by_key_quiet(forward_key)
-            .is_some_and(|forward| !forward.closing);
+        let became_closing = self.entry_by_key_quiet(forward_key).map_or_else(
+            || {
+                self.entry_by_key_quiet(reverse_key)
+                    .is_some_and(|reverse| !reverse.closing)
+            },
+            |forward| !forward.closing,
+        );
         let timeouts = self.timeouts;
         let mut changed = false;
         for (key, fin_own, fin_peer) in [

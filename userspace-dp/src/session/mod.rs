@@ -8166,12 +8166,32 @@ impl SessionTable {
         if handshake_state_after == TcpHandshakeState::Established.to_wire()
             && handshake_state_before != handshake_state_after
         {
-            self.queue_completion_relay(&forward_key);
+            self.queue_completion_relay(&forward_key, matched_key);
         }
         if class_after != class_before && class_after != 0 {
-            self.queue_close_relay(&forward_key);
+            self.queue_close_relay(&forward_key, matched_key);
         }
-        let Some(forward) = self.entry_by_key(&forward_key) else {
+        let stage_advancement_only = class_after == class_before
+            && handshake_state_after == TcpHandshakeState::Established.to_wire()
+            && handshake_state_before != handshake_state_after;
+        self.emit_forward_state_update_delta(
+            &forward_key,
+            stage_advancement_only,
+            shared_evidence,
+        );
+    }
+
+    /// Emit the HA `SessionDeltaKind::Update` for a forward session without
+    /// queueing any cross-worker handshake relay. Shared by
+    /// `emit_session_state_update_inner` and the #18792 Phase 2 author-worker
+    /// `HandshakeRelay::emit_ha_update` path (zero relay loops).
+    pub(in crate::session) fn emit_forward_state_update_delta(
+        &mut self,
+        forward_key: &SessionKey,
+        stage_advancement_only: bool,
+        shared_evidence: Option<NodeServedEvidence>,
+    ) {
+        let Some(forward) = self.entry_by_key(forward_key) else {
             return;
         };
         if forward.metadata.is_reverse {
@@ -8193,9 +8213,6 @@ impl SessionTable {
         // gate (`lookup_shared_established_for_wire`) stays at
         // HandshakePending forever. Close-class transitions on
         // peer-synced rows stay silent (no echo of the owner's close).
-        let stage_advancement_only = class_after == class_before
-            && handshake_state_after == TcpHandshakeState::Established.to_wire()
-            && handshake_state_before != handshake_state_after;
         if forward.origin.is_local_tun_origin()
             || (forward.origin.is_peer_synced()
                 && !stage_advancement_only
@@ -8207,7 +8224,7 @@ impl SessionTable {
         // The metadata clone bumps the bound policy-counter Arc (#5445). That is
         // acceptable here only because this runs on a class transition, never
         // on the per-packet path.
-        let pptp_call_ids = self.pptp_call_ids_wire_for(&forward_key);
+        let pptp_call_ids = self.pptp_call_ids_wire_for(forward_key);
         let local_close_class_wire = forward.tcp_close_class_wire();
         let announced_close_class_wire =
             if forward.origin == SessionOrigin::WorkerLocalImport
@@ -8251,9 +8268,9 @@ impl SessionTable {
             tcp_handshake_state: {
                 let completed = match shared_evidence {
                     Some(shared) => {
-                        self.completion_evidence_with_shared(&forward_key, shared)
+                        self.completion_evidence_with_shared(forward_key, shared)
                     }
-                    None => self.completion_evidence_for(&forward_key),
+                    None => self.completion_evidence_for(forward_key),
                 };
                 if completed {
                     TcpHandshakeState::Established.to_wire()

@@ -421,8 +421,8 @@ fn fenced_and_permitted_missing_neighbor_probe_gate_14661() {
         1,
         "permitted seed must publish exactly one entry"
     );
-    assert!(
-        ups_after > ups_before,
-        "#14661: permitted seed must replicate to peer workers (upserts {ups_before} -> {ups_after})"
+    assert_eq!(
+        ups_after, ups_before,
+        "#18792 Phase 2: permitted seed publishes to shared_sessions without eager sibling UpsertSynced fan-out (upserts {ups_before} -> {ups_after})"
     );
 }

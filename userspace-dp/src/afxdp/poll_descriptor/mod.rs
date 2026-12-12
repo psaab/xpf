@@ -8586,11 +8586,10 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             &worker_ctx.shared_owner_rg_indexes,
                                             &forward_entry,
                                         );
-                                        replicate_session_upsert(
-                                            worker_ctx.peer_worker_commands,
-                                            worker_ctx.worker_commands_by_id,
-                                            &forward_entry,
-                                        );
+                                        // #18792 Phase 2: no eager sibling `UpsertSynced`
+                                        // fan-out for locally-originated forward installs —
+                                        // sibling workers lazily materialize from
+                                        // `ShardedSharedSessions` on packet hit.
                                         // #2617: the input-filter `then log`
                                         // emit moved to the single early site at
                                         // the accept fall-through (~L876), so it
@@ -8900,11 +8899,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             &worker_ctx.shared_owner_rg_indexes,
                                             &reverse_entry,
                                         );
-                                        replicate_session_upsert(
-                                            worker_ctx.peer_worker_commands,
-                                            worker_ctx.worker_commands_by_id,
-                                            &reverse_entry,
-                                        );
+                                        // #18792 Phase 2: no eager sibling `UpsertSynced`
+                                        // fan-out for locally-originated reverse installs.
                                     }
                                     if created > 0 {
                                         telemetry.counters.session_creates += created;
@@ -14146,16 +14142,10 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             entry.source_nat_static,
                                             install_info.conntrack_state,
                                         );
-                                        // #14661: replicate the committed seed
-                                        // to peer workers (ForwardCandidate
-                                        // parity) so a reply hashed to another
-                                        // queue finds the session before
-                                        // neighbor resolution completes.
-                                        replicate_session_upsert(
-                                            worker_ctx.peer_worker_commands,
-                                            worker_ctx.worker_commands_by_id,
-                                            &entry,
-                                        );
+                                        // #18792 Phase 2: committed seed is already
+                                        // published to `ShardedSharedSessions` above;
+                                        // sibling workers lazily materialize it on reply
+                                        // without eager 6x `UpsertSynced` fan-out.
                                         drop(seed_install_permit_14661);
                                         telemetry.counters.session_creates += 1;
                                         if egress_is_lladdrless {

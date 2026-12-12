@@ -2737,6 +2737,28 @@ impl SessionTable {
                         // bind its serving evidence to this session id.
                         record.entry.session_id,
                     ));
+                } else if record.entry.metadata.is_reverse
+                    && !record.entry.closing
+                    && (record.entry.counters.rev_packets > 0
+                        || record.entry.last_packet_seen_ns != 0)
+                {
+                    // #18792 Phase 2: on split-RSS flows without eager worker
+                    // fan-out, a worker serving replies holds only the reverse
+                    // row. Export its reverse counter & packet timestamp keyed
+                    // by the canonical forward tuple so `restamp_shared_packet_counts_batch`
+                    // updates `rev_packets` and `sibling_last_seen_ns` on shared rows.
+                    let forward_key = reverse_session_key(&record.key, record.entry.decision.nat);
+                    if forward_key != record.key && self.entry_by_key_quiet(&forward_key).is_none()
+                    {
+                        out.push((
+                            forward_key,
+                            record.entry.decision.nat,
+                            0,
+                            record.entry.counters.rev_packets,
+                            record.entry.last_packet_seen_ns,
+                            record.entry.session_id,
+                        ));
+                    }
                 }
             }
         }

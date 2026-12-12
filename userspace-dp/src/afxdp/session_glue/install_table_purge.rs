@@ -361,7 +361,7 @@ pub(in crate::afxdp) fn teardown_purge_forward(
     // No Close delta is emitted here, so retire any local sibling counters.
     if matches!(removed, SharedRemoval::Declined) {
         sessions.delete_retiring_sibling_counters(key);
-        shared_sessions.clear_materialized_worker(key, worker_id);
+        shared_sessions.clear_materialized_worker_for_incarnation(key, worker_id, closed_id);
         return false;
     }
     if let SharedRemoval::Removed(removed_entry) = &removed
@@ -386,7 +386,7 @@ pub(in crate::afxdp) fn teardown_purge_forward(
         );
     }
     sessions.delete(key);
-    shared_sessions.clear_materialized_worker(key, worker_id);
+    shared_sessions.clear_materialized_worker_for_incarnation(key, worker_id, closed_id);
     crate::nat::release_source_nat_allocation_for_worker_with_hold(
         &forwarding.iface_nat_allocators,
         &forwarding.source_nat_rules,

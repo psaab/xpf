@@ -1039,12 +1039,14 @@ fn syn_with_payload_handshake_relay_interval_and_retransmit_19228() {
         for bad_ack in [isn, end.wrapping_add(1)] {
             let bad_relay = HandshakeRelay {
                 forward_key: forward.clone(),
+                reverse_key: reverse.clone(),
                 session_id,
                 stage: HandshakeRelayStage::Promoted,
                 target_worker: None,
                 synack_ack: Some(bad_ack),
                 server_ack_end: Some(SERVER_ISN + 1),
                 close_bits: 0,
+                emit_ha_update: false,
             };
             assert!(
                 !table.apply_handshake_relay(&bad_relay, now + SEC),
@@ -1055,12 +1057,14 @@ fn syn_with_payload_handshake_relay_interval_and_retransmit_19228() {
 
         let good_relay = HandshakeRelay {
             forward_key: forward.clone(),
+            reverse_key: reverse.clone(),
             session_id,
             stage: HandshakeRelayStage::Promoted,
             target_worker: None,
             synack_ack: Some(valid_ack),
             server_ack_end: Some(SERVER_ISN + 1),
             close_bits: 0,
+            emit_ha_update: false,
         };
         assert!(
             table.apply_handshake_relay(&good_relay, now + 2 * SEC),

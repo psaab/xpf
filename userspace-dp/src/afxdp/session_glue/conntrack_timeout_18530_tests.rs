@@ -359,21 +359,25 @@ fn cross_worker_completed_handshake_relay_refreshes_conntrack_timeout_18530() {
     // relay on an already-pending pair must both be no-ops on the mirror row.
     scratch.push_back(WorkerCommand::HandshakeRelay(HandshakeRelay {
         forward_key: forward.clone(),
+        reverse_key: reverse.clone(),
         session_id: session_id.wrapping_add(1),
         stage: HandshakeRelayStage::Completed,
         target_worker: None,
         synack_ack: None,
         server_ack_end: None,
         close_bits: 0,
+        emit_ha_update: false,
     }));
     scratch.push_back(WorkerCommand::HandshakeRelay(HandshakeRelay {
         forward_key: forward.clone(),
+        reverse_key: reverse.clone(),
         session_id,
         stage: HandshakeRelayStage::Promoted,
         target_worker: None,
         synack_ack: None,
         server_ack_end: None,
         close_bits: 0,
+        emit_ha_update: false,
     }));
     {
         let mut refresh_sweep = RefreshOwnerRgsSweep::default();
@@ -416,12 +420,14 @@ fn cross_worker_completed_handshake_relay_refreshes_conntrack_timeout_18530() {
     // refreshes the forward conntrack mirror timeout to 1800s.
     scratch.push_back(WorkerCommand::HandshakeRelay(HandshakeRelay {
         forward_key: forward.clone(),
+        reverse_key: reverse.clone(),
         session_id,
         stage: HandshakeRelayStage::Completed,
         target_worker: None,
         synack_ack: None,
         server_ack_end: None,
         close_bits: 0,
+        emit_ha_update: false,
     }));
     {
         let mut refresh_sweep = RefreshOwnerRgsSweep::default();
@@ -580,12 +586,14 @@ fn cross_worker_non_tcp_promoted_handshake_relay_refreshes_conntrack_19302() {
     // Negative control: wrong session_id must leave mirror row untouched.
     scratch.push_back(WorkerCommand::HandshakeRelay(HandshakeRelay {
         forward_key: forward.clone(),
+        reverse_key: reverse.clone(),
         session_id: session_id.wrapping_add(1),
         stage: HandshakeRelayStage::NonTcpPromoted,
         target_worker: None,
         synack_ack: None,
         server_ack_end: None,
         close_bits: 0,
+        emit_ha_update: false,
     }));
     {
         let mut refresh_sweep = RefreshOwnerRgsSweep::default();
@@ -626,12 +634,14 @@ fn cross_worker_non_tcp_promoted_handshake_relay_refreshes_conntrack_19302() {
     // Positive leg: matching NonTcpPromoted relay advances mirror row to 3600s / ESTABLISHED.
     scratch.push_back(WorkerCommand::HandshakeRelay(HandshakeRelay {
         forward_key: forward.clone(),
+        reverse_key: reverse.clone(),
         session_id,
         stage: HandshakeRelayStage::NonTcpPromoted,
         target_worker: None,
         synack_ack: None,
         server_ack_end: None,
         close_bits: 0,
+        emit_ha_update: false,
     }));
     {
         let mut refresh_sweep = RefreshOwnerRgsSweep::default();

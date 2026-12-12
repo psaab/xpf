@@ -1347,15 +1347,9 @@ fn promote_synced_session_with_conntrack(
     sessions.attach_live_served_from_registry(&companion_key);
     #[cfg(test)]
     run_promote_before_fanout_hook();
-    replicate_session_upsert(shared.peer_worker_commands, shared.worker_commands_by_id, &promoted_entry);
-    if let Some((_, _, forward_entry, _)) = forward_partner.as_ref() {
-        replicate_session_upsert(
-            shared.peer_worker_commands,
-            shared.worker_commands_by_id,
-            forward_entry,
-        );
-    }
-    // #18552: released only after the shared publish and the fan-out.
+    // #18792 Phase 2: promoted rows (and optional forward partner) are published
+    // to `ShardedSharedSessions` above; no eager sibling `UpsertSynced` fan-out.
+    // #18552: released only after the shared publish completes.
     drop(install_permits);
     (promoted, SyncedPromotion::Promoted)
 }
@@ -1632,7 +1626,7 @@ pub(in crate::afxdp::session_glue) fn purge_translated_synced_hit_with_context(
     }
     let persistent_hold_16615 = sessions.take_persistent_lease_hold(key);
     sessions.delete(key);
-    shared.sessions.clear_materialized_worker(key, worker_id);
+    shared.sessions.clear_materialized_worker_for_incarnation(key, worker_id, session_id);
     evicted_keys.push(key.clone());
     if let (SharedRemoval::Removed(removed_entry), Some((session_id, _))) =
         (removed, shared_identity)

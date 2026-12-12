@@ -462,12 +462,14 @@ fn relay_consumer_refuses_pure_opening_completion_and_foreign_incarnation_18520(
     let session_id = node.a.table.session_id_for(&fwd);
     let completed = HandshakeRelay {
         forward_key: fwd.clone(),
+        reverse_key: rev.clone(),
         session_id,
         stage: HandshakeRelayStage::Completed,
         target_worker: None,
         synack_ack: None,
         server_ack_end: None,
         close_bits: 0,
+        emit_ha_update: false,
     };
     assert!(
         !node.a.table.apply_handshake_relay(&completed, t0 + MS),
@@ -475,12 +477,14 @@ fn relay_consumer_refuses_pure_opening_completion_and_foreign_incarnation_18520(
     );
     let promoted = HandshakeRelay {
         forward_key: fwd.clone(),
+        reverse_key: rev.clone(),
         session_id,
         stage: HandshakeRelayStage::Promoted,
         target_worker: None,
         synack_ack: Some(CLIENT_ISN + 1),
         server_ack_end: Some(SERVER_ISN + 1),
         close_bits: 0,
+        emit_ha_update: false,
     };
     let foreign = HandshakeRelay {
         session_id: session_id.wrapping_add(1),
@@ -1073,12 +1077,14 @@ fn relay_consumer_refuses_closing_pairs_18520() {
         slow_hit(&mut node.a.table, key, t0 + MS, crate::tcp_flags::TCP_RST | TCP_FLAG_ACK, 0, seq, ack);
         let promoted = HandshakeRelay {
             forward_key: fwd.clone(),
+            reverse_key: rev.clone(),
             session_id,
             stage: HandshakeRelayStage::Promoted,
             target_worker: None,
             synack_ack: Some(CLIENT_ISN + 1),
             server_ack_end: Some(SERVER_ISN + 1),
             close_bits: 0,
+            emit_ha_update: false,
         };
         assert!(
             !node.a.table.apply_handshake_relay(&promoted, t0 + 2 * MS),
@@ -1090,17 +1096,20 @@ fn relay_consumer_refuses_closing_pairs_18520() {
     // FIN/RST closes both halves, which the reverse refusal already covers).
     let mut node = syn_on_a();
     let fwd = node.forward_key.clone();
+    let rev = node.reverse_key.clone();
     let t0 = node.t0;
     let session_id = node.a.table.session_id_for(&fwd);
     node.a.table.mark_closing_for_test(&fwd);
     let promoted = HandshakeRelay {
         forward_key: fwd.clone(),
+        reverse_key: rev,
         session_id,
         stage: HandshakeRelayStage::Promoted,
         target_worker: None,
         synack_ack: Some(CLIENT_ISN + 1),
         server_ack_end: Some(SERVER_ISN + 1),
         close_bits: 0,
+        emit_ha_update: false,
     };
     assert!(
         !node.a.table.apply_handshake_relay(&promoted, t0 + MS),
@@ -1114,12 +1123,14 @@ fn relay_consumer_refuses_closing_pairs_18520() {
     let session_id = node.a.table.session_id_for(&fwd);
     let promoted = HandshakeRelay {
         forward_key: fwd.clone(),
+        reverse_key: rev.clone(),
         session_id,
         stage: HandshakeRelayStage::Promoted,
         target_worker: None,
         synack_ack: Some(CLIENT_ISN + 1),
         server_ack_end: Some(SERVER_ISN + 1),
         close_bits: 0,
+        emit_ha_update: false,
     };
     assert!(node.a.table.apply_handshake_relay(&promoted, t0 + MS), "premise: promoted");
     node.a.table.mark_closing_for_test(&rev);
@@ -1254,6 +1265,7 @@ fn promoted_relay_targets_the_author_and_outbox_overflow_counts_18520() {
         let mut key = fwd.clone();
         key.src_port = 10_000 + i as u16;
         table.push_handshake_relay_for_test(HandshakeRelay {
+            reverse_key: rev.clone(),
             forward_key: key,
             session_id: 1,
             stage: HandshakeRelayStage::Completed,
@@ -1261,6 +1273,7 @@ fn promoted_relay_targets_the_author_and_outbox_overflow_counts_18520() {
             synack_ack: None,
             server_ack_end: None,
             close_bits: 0,
+            emit_ha_update: false,
         });
     }
     let mut drained = Vec::new();

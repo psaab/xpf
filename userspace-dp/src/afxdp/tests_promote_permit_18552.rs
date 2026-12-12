@@ -1207,24 +1207,19 @@ fn assert_permit_spans_sibling_fanout(v6: bool) {
         "v6={v6}: at the fan-out the install claim must still hold the forward and \
          the reply tuple (installs per key, then sibling queue depth)"
     );
-    // `replicate_session_upsert` queues the sibling's replica origin of the
-    // promoted row (`SharedPromote` replicates as `WorkerLocalImport`).
-    let replica_origin = SessionOrigin::SharedPromote.worker_replica_origin();
+    // #18792 Phase 2: promoted rows publish to `ShardedSharedSessions` without
+    // eager sibling `UpsertSynced` fan-out; the permit still spans the full
+    // publish + live-served attach and is released cleanly after.
     let queued = fx.sibling.lock().expect("sibling queue").clone();
     assert!(
-        queued.len() == 1
-            && queued.iter().all(|command| matches!(
-                command,
-                WorkerCommand::UpsertSynced(entry) | WorkerCommand::UpsertLocal(entry)
-                    if entry.key == key && entry.origin == replica_origin
-            )),
-        "v6={v6}: the fan-out must queue the promoted row's replica for the sibling, \
+        queued.is_empty(),
+        "v6={v6}: #18792 Phase 2 promote must queue ZERO eager sibling UpsertSynced commands, \
          got {queued:?}"
     );
     assert_eq!(
         (gate.probe(&key).state, gate.probe(&reply).state),
         ("absent", "absent"),
-        "v6={v6}: the permit is released once the fan-out is queued"
+        "v6={v6}: the permit is released once the shared publish completes"
     );
 }
 

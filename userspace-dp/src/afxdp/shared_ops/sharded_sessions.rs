@@ -278,11 +278,27 @@ impl ShardedSharedSessions {
     /// remove/reap). No-op if the entry is absent or `worker_id >= 128`.
     #[inline]
     pub(crate) fn clear_materialized_worker(&self, key: &SessionKey, worker_id: u32) {
+        self.clear_materialized_worker_for_incarnation(key, worker_id, 0);
+    }
+
+    /// #18792 Phase 2: ABA-safe variant of [`Self::clear_materialized_worker`].
+    /// Clears `worker_id`'s bit ONLY when `expected_session_id == 0` or the
+    /// current shared row still carries `expected_session_id`, closing the ABA
+    /// window where a delayed local reap clears a replacement incarnation's bit.
+    #[inline]
+    pub(crate) fn clear_materialized_worker_for_incarnation(
+        &self,
+        key: &SessionKey,
+        worker_id: u32,
+        expected_session_id: u64,
+    ) {
         let Some(bit) = 1u128.checked_shl(worker_id) else {
             return;
         };
         let mut shard = self.lock_shard_for(key);
-        if let Some(entry) = shard.get_mut(key) {
+        if let Some(entry) = shard.get_mut(key)
+            && (expected_session_id == 0 || entry.session_id == expected_session_id)
+        {
             entry.materialized_workers &= !bit;
         }
     }

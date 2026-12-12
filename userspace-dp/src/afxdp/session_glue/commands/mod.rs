@@ -30,6 +30,7 @@ mod delete_synced;
 mod delete_synced_if_table_unknown;
 mod demote_owner_rgs;
 mod export_owner_rg_sessions;
+mod handshake_relay;
 mod list_sessions_by_policy;
 mod prewarm_synced;
 mod query_session_counters;
@@ -54,6 +55,7 @@ pub(in crate::afxdp::session_glue) use delete_synced::{
 };
 pub(in crate::afxdp::session_glue) use delete_synced_if_table_unknown::handle_delete_synced_if_table_unknown;
 pub(in crate::afxdp::session_glue) use export_owner_rg_sessions::handle_export_owner_rg_sessions;
+pub(in crate::afxdp::session_glue) use handshake_relay::handle_handshake_relay_command;
 pub(in crate::afxdp::session_glue) use list_sessions_by_policy::handle_list_sessions_by_policy;
 pub(in crate::afxdp::session_glue) use query_session_counters::handle_query_session_counters;
 pub(in crate::afxdp) use refresh_owner_rgs::RefreshOwnerRgsSweep;

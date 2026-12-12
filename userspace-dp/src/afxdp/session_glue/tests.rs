@@ -1044,19 +1044,12 @@ fn promote_republishes_the_session_id_for_replicas_to_adopt_9582() {
          materialization would mint its own",
         published.session_id
     );
-    let replica_ids: Vec<u64> = peer_worker_commands[0]
-        .lock()
-        .expect("commands")
-        .iter()
-        .filter_map(|cmd| match cmd {
-            WorkerCommand::UpsertSynced(entry) if entry.key == key => Some(entry.session_id),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        replica_ids,
-        vec![PEER_ID],
-        "#9582: the replica queued for the other worker must carry the promoted session's id"
+    // #18792 Phase 2: promote republishes the preserved session id into
+    // `shared_sessions` (for lazy sibling materialization) with zero eager
+    // sibling `UpsertSynced` fan-out.
+    assert!(
+        peer_worker_commands[0].lock().expect("commands").is_empty(),
+        "#18792 Phase 2: promote must enqueue zero eager sibling UpsertSynced commands"
     );
 }
 
@@ -21560,8 +21553,21 @@ fn synthesized_reverse_companion_converges_session_id_across_workers_14667() {
             "#14667: shared companion must carry the synthesizing worker's id"
         );
 
-        // Worker 1: install the same forward (as its replica would), then
-        // apply the fanned-out companion replica.
+        // #18792 Phase 2: reverse synthesis publishes to shared authority with
+        // zero eager sibling `UpsertSynced` fan-out; sibling workers adopt the
+        // companion id when lazily materializing from `shared_sessions`.
+        assert!(
+            sibling_queue.lock().expect("sibling queue").is_empty(),
+            "#18792 Phase 2: reverse synthesis must not eagerly enqueue UpsertSynced to sibling"
+        );
+        let shared_rev = shared_sessions
+            .get_cloned(&reverse_key)
+            .expect("shared reverse companion published");
+        assert_ne!(
+            shared_rev.materialized_workers & (1u128 << 0),
+            0,
+            "#18792 Phase 2: reverse synthesis must populate worker 0 in materialized_workers"
+        );
         let mut worker1 = SessionTable::new();
         worker1.set_session_id_namespace(0, 1);
         assert!(worker1.install_with_protocol_with_origin(
@@ -21573,17 +21579,16 @@ fn synthesized_reverse_companion_converges_session_id_across_workers_14667() {
             PROTO_TCP,
             TCP_FLAG_ACK,
         ));
-        apply_worker_commands(
-            &sibling_queue,
+        commands::handle_upsert_synced(
             &mut worker1,
             SteeringMap::unshared_for_test(RECORDER_ONLY_MAP_FD),
-            -1,
-            -1,
             &forwarding,
             &BTreeMap::new(),
             &dynamic_neighbors,
+            crate::afxdp::shared_ops::synced_replica_entry(&shared_rev),
+            now_ns,
+            now_secs,
             1,
-            &mut VecDeque::new(),
         );
         assert_eq!(
             worker1.session_id_for(&reverse_key),

@@ -1278,8 +1278,8 @@ fn split_rss_synack_materializes_before_upsert_drain_completes_handshake_18530()
         "premise: SYN published reverse companion to shared_sessions"
     );
     assert!(
-        queue_b.lock().unwrap().len() >= 2,
-        "premise: Worker A enqueued Opening UpsertSynced(forward + reverse) to Worker B"
+        queue_b.lock().unwrap().is_empty(),
+        "#18792 Phase 2: Worker A SYN must enqueue ZERO eager UpsertSynced to Worker B"
     );
     assert!(
         sessions_b.probe_with_origin(&forward).is_none()
@@ -1393,9 +1393,28 @@ fn split_rss_synack_materializes_before_upsert_drain_completes_handshake_18530()
         "#18530 part 2: targeted Promoted relay must go only to author Worker A, not Worker C"
     );
 
-    // Step 3: Worker B now drains Worker A's queued Opening UpsertSynced
-    // (forward + reverse). Companion monotonicity must install forward at
-    // HandshakePending and keep reverse at HandshakePending.
+    // Step 3: simulate a late Opening UpsertSynced(forward + reverse) arriving
+    // on Worker B (e.g. P1 targeted failback / #11360 repair). Companion
+    // monotonicity must install forward at HandshakePending and keep reverse at
+    // HandshakePending.
+    {
+        let shared_fwd = shared_sessions
+            .get_cloned(&forward)
+            .expect("premise: forward published to shared_sessions");
+        let shared_rev = shared_sessions
+            .get_cloned(&reverse)
+            .expect("premise: reverse published to shared_sessions");
+        crate::afxdp::session_glue::replicate_session_upsert(
+            &[Arc::clone(&queue_b)],
+            &worker_queues,
+            &shared_fwd,
+        );
+        crate::afxdp::session_glue::replicate_session_upsert(
+            &[Arc::clone(&queue_b)],
+            &worker_queues,
+            &shared_rev,
+        );
+    }
     drain_worker_commands_18530(
         &mut sessions_b,
         &queue_b,

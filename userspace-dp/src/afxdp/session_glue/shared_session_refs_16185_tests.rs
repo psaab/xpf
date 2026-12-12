@@ -193,15 +193,13 @@ fn shared_refs_maps_and_peer_queue_reach_promote_16185() {
         Some(SessionOrigin::SharedPromote),
         "#16185: promoted entry must land in SharedSessionRefs.sessions",
     );
-    // The bundle's peer queue received the upsert replica.
+    // #18792 Phase 2: promote publishes to SharedSessionRefs.sessions without
+    // eager sibling UpsertSynced fan-out onto peer_worker_commands.
     {
         let pending = peer_queue.lock().unwrap();
         assert!(
-            pending.iter().any(|cmd| matches!(
-                cmd,
-                WorkerCommand::UpsertSynced(entry) if entry.key == key
-            )),
-            "#16185: upsert replica must reach SharedSessionRefs.peer_worker_commands, got {pending:?}",
+            pending.is_empty(),
+            "#18792 Phase 2: promote must not eagerly fan out UpsertSynced to peer_worker_commands, got {pending:?}",
         );
     }
 }
