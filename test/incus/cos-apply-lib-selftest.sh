@@ -584,6 +584,11 @@ if cos_ifindex_is_auto "" && cos_ifindex_is_auto "auto" && cos_ifindex_is_auto "
 else
 	bad "#11769 cos_ifindex_is_auto misclassified input"
 fi
+if (set -u; cos_ifindex_is_auto) 2>/dev/null; then
+	ok "#11769 cos_ifindex_is_auto handles 0 args safely under set -u"
+else
+	bad "#11769 cos_ifindex_is_auto failed with 0 args under set -u"
+fi
 if cos_ifindex_validate "1" && cos_ifindex_validate "14" && ! cos_ifindex_validate "0" &&
 	! cos_ifindex_validate "-5" && ! cos_ifindex_validate "05" && ! cos_ifindex_validate "auto" &&
 	! cos_ifindex_validate ""; then
@@ -648,7 +653,7 @@ else
 	bad "#11769 cos_resolve_ifindex --require-cos ge-0-0-1 failed: rc=$rc got='$got'"
 fi
 
-# Status-only fallback (no .snapshot object).
+# Status-only fallback (no .snapshot object, or empty snapshot.interfaces []).
 MOCK_DP_JSON='{"status":{"cos_interfaces":[{"interface_name":"reth0.80","ifindex":22}]}}'
 got=$(cos_resolve_ifindex --require-cos "loss:xpf-userspace-fw0" "reth0.80"); rc=$?
 if [[ "$rc" -eq 0 && "$got" == "22" ]]; then
@@ -656,13 +661,24 @@ if [[ "$rc" -eq 0 && "$got" == "22" ]]; then
 else
 	bad "#11769 cos_resolve_ifindex status fallback failed: rc=$rc got='$got'"
 fi
+MOCK_DP_JSON='{"snapshot":{"interfaces":[]},"status":{"cos_interfaces":[{"interface_name":"reth0.80","ifindex":22}]}}'
+got=$(cos_resolve_ifindex --require-cos "loss:xpf-userspace-fw0" "reth0.80"); rc=$?
+if [[ "$rc" -eq 0 && "$got" == "22" ]]; then
+	ok "#11769 cos_resolve_ifindex falls back to status.cos_interfaces when snapshot.interfaces is empty"
+else
+	bad "#11769 cos_resolve_ifindex empty snapshot.interfaces fallback failed: rc=$rc got='$got'"
+fi
 
 # Fail-closed cells: missing iface, zero ifindex, ambiguous ifindex, bad JSON,
-# incus error.
+# incus error, non-empty snapshot.interfaces refusing stale status.cos_interfaces,
+# and ambiguous status.cos_interfaces.
 for bad_case in \
 	"missing-iface|0|{\"snapshot\":{\"interfaces\":[{\"name\":\"reth0.50\",\"ifindex\":13}]}}|reth0.80" \
 	"zero-ifindex|0|{\"snapshot\":{\"interfaces\":[{\"name\":\"reth0.80\",\"ifindex\":0}]}}|reth0.80" \
 	"ambiguous-ifindex|0|{\"snapshot\":{\"interfaces\":[{\"name\":\"reth0.80\",\"ifindex\":14},{\"name\":\"reth0.80\",\"ifindex\":15}]}}|reth0.80" \
+	"snapshot-missing-refuses-stale-status|0|{\"snapshot\":{\"interfaces\":[{\"name\":\"reth0.50\",\"ifindex\":13}]},\"status\":{\"cos_interfaces\":[{\"interface_name\":\"reth0.80\",\"ifindex\":22}]}}|reth0.80" \
+	"snapshot-zero-refuses-stale-status|0|{\"snapshot\":{\"interfaces\":[{\"name\":\"reth0.80\",\"ifindex\":0}]},\"status\":{\"cos_interfaces\":[{\"interface_name\":\"reth0.80\",\"ifindex\":22}]}}|reth0.80" \
+	"ambiguous-status-cos-interfaces|0|{\"status\":{\"cos_interfaces\":[{\"interface_name\":\"reth0.80\",\"ifindex\":22},{\"interface_name\":\"reth0.80\",\"ifindex\":23}]}}|reth0.80" \
 	"invalid-json|0|{bad-json|reth0.80" \
 	"incus-exec-error|1|{\"snapshot\":{\"interfaces\":[{\"name\":\"reth0.80\",\"ifindex\":14}]}}|reth0.80"; do
 	IFS='|' read -r label mock_rc mock_json want_if <<<"$bad_case"

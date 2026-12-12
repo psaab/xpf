@@ -90,8 +90,8 @@ DATAPLANE_STATS_CMD=${DATAPLANE_STATS_CMD:-"cli -c 'show chassis cluster data-pl
 DATAPLANE_CAPTURE_TIMEOUT_SEC=${DATAPLANE_CAPTURE_TIMEOUT_SEC:-20}
 readonly INFRA_EXIT_STATUS=2
 
-resolved_cos_iface="${COS_IFACE:-$(cos_default_iface "$REVERSE")}"
 if cos_ifindex_is_auto "$COS_IFINDEX"; then
+    resolved_cos_iface="${COS_IFACE:-$(cos_default_iface "$REVERSE")}"
     resolve_vm="$DATAPLANE_VM"
     if [[ -z "$resolve_vm" ]]; then
         if ! resolve_vm="$(active_fw_detect "${DATAPLANE_VM_CANDIDATES[@]}")"; then
@@ -119,6 +119,8 @@ elif ! cos_ifindex_validate "$COS_IFINDEX"; then
     echo "fairness-cos-class-sweep: invalid COS_IFINDEX: $COS_IFINDEX (expected positive integer or 'auto')" >&2
     cos_gate_void cos-ifindex-invalid
     exit 2
+else
+    resolved_cos_iface="${COS_IFACE:-explicit}"
 fi
 if [[ ! -x "$HARNESS" ]]; then
     echo "fairness-cos-class-sweep: harness is not executable: $HARNESS" >&2

@@ -495,7 +495,8 @@ cos_default_iface() {
 # True (rc 0) when COS_IFINDEX requests dynamic resolution (unset/empty or
 # "auto", case-insensitive).
 cos_ifindex_is_auto() {
-	case "${1,,}" in
+	local val="${1:-}"
+	case "${val,,}" in
 		""|auto) return 0 ;;
 		*) return 1 ;;
 	esac
@@ -576,7 +577,7 @@ def row_has_cos(row):
     return False
 
 snapshot = doc.get("snapshot")
-if isinstance(snapshot, dict) and isinstance(snapshot.get("interfaces"), list):
+if isinstance(snapshot, dict) and isinstance(snapshot.get("interfaces"), list) and snapshot["interfaces"]:
     ifaces = snapshot["interfaces"]
     by_name = set()
     by_linux = set()
@@ -600,8 +601,7 @@ if isinstance(snapshot, dict) and isinstance(snapshot.get("interfaces"), list):
             raise SystemExit(3)
         print(got)
         raise SystemExit(0)
-    if len(matches) > 1:
-        raise SystemExit(1)
+    raise SystemExit(1)
 
 status = doc.get("status")
 if not isinstance(status, dict):

@@ -837,6 +837,154 @@ class FairnessCosActiveFwTests(unittest.TestCase):
                 "apply-cos-config ran despite unresolvable COS_IFINDEX",
             )
 
+    def test_headroom_rejects_invalid_explicit_cos_ifindex_11769(self):
+        for bad_val in ("0", "-1", "bogus"):
+            with self.subTest(cos_ifindex=bad_val), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = pathlib.Path(tmp)
+                fakes = self._make_headroom_fakes(tmp_path)
+                env = {
+                    **os.environ,
+                    "APPLY_COS_CONFIG": str(fakes["fake_apply"]),
+                    "APPLY_LOG": str(fakes["apply_log"]),
+                    "ARTIFACT_ROOT": str(fakes["artifact_root"]),
+                    "COS_IFINDEX": bad_val,
+                    "METRICS_URL": "http://127.0.0.1:8080/metrics",
+                    "SWEEP": str(fakes["fake_sweep"]),
+                    "TARGET_VM": "loss:xpf-userspace-fw9",
+                }
+                env.pop("BPFRX_CLUSTER_ENV", None)
+                result = subprocess.run(
+                    [str(HEADROOM)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=5,
+                )
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(
+                    "COS_GATE fairness-cos-throughput-headroom VOID reason=cos-ifindex-invalid",
+                    result.stdout,
+                )
+                self.assertFalse(
+                    fakes["apply_log"].exists(),
+                    "apply-cos-config ran despite invalid COS_IFINDEX",
+                )
+
+    def test_headroom_apply_config_zero_fails_closed_when_cos_not_configured_11769(self):
+        snapshot_json = (
+            '{"status":{"cos_interfaces":[]},"snapshot":{"interfaces":['
+            '{"name":"reth1.0","linux_name":"ge-7-0-1","ifindex":17,"cos_scheduler_map":""},'
+            '{"name":"reth0.80","linux_name":"ge-7-0-2.80","ifindex":14,"cos_scheduler_map":"bandwidth-limit"}'
+            "]}}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            fakes = self._make_headroom_fakes(tmp_path)
+            sweep_ran = tmp_path / "sweep-ran"
+            _write_exec(
+                fakes["fake_sweep"],
+                f'#!/usr/bin/env bash\ntouch "{sweep_ran}"\nexit 0\n',
+            )
+            _, incus_log = self._make_fake_incus_with_snapshot(
+                tmp_path, snapshot_json
+            )
+            env = {
+                **os.environ,
+                "PATH": f"{tmp_path}:{os.environ['PATH']}",
+                "APPLY_CONFIG": "0",
+                "APPLY_COS_CONFIG": str(fakes["fake_apply"]),
+                "APPLY_LOG": str(fakes["apply_log"]),
+                "ARTIFACT_ROOT": str(fakes["artifact_root"]),
+                "COS_IFINDEX": "auto",
+                "METRICS_URL": "http://127.0.0.1:8080/metrics",
+                "SWEEP": str(fakes["fake_sweep"]),
+                "INCUS_LOG": str(incus_log),
+            }
+            env.pop("BPFRX_CLUSTER_ENV", None)
+            env.pop("TARGET_VM", None)
+            result = subprocess.run(
+                [str(HEADROOM)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn(
+                "COS_GATE fairness-cos-throughput-headroom VOID reason=cos-not-configured",
+                result.stdout,
+            )
+            self.assertFalse(
+                sweep_ran.exists(),
+                "sweep ran despite unconfigured CoS with APPLY_CONFIG=0",
+            )
+
+    def test_sweep_auto_resolve_fails_closed_when_ifindex_unresolvable_11769(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            fakes = self._make_sweep_fakes(tmp_path)
+            # Active primary answers, but userspace-dp.json is empty {}.
+            _, incus_log = self._make_fake_incus_detecting_fw1(tmp_path)
+            env = self._sweep_env(
+                tmp_path,
+                fakes,
+                CAPTURE_DATAPLANE="0",
+                COS_IFINDEX="auto",
+                INCUS_LOG=str(incus_log),
+            )
+            result = subprocess.run(
+                [str(CLASS_SWEEP)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn(
+                "COS_GATE fairness-cos-class-sweep VOID reason=cos-ifindex-unresolved",
+                result.stdout,
+            )
+            self.assertEqual(list(fakes["out_root"].glob("q*")), [])
+
+    def test_sweep_explicit_cos_ifindex_skips_incus_and_records_explicit_provenance_11769(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            fakes = self._make_sweep_fakes(tmp_path)
+            _, incus_log = self._make_fake_incus_detecting_fw1(tmp_path)
+            env = self._sweep_env(
+                tmp_path,
+                fakes,
+                CAPTURE_DATAPLANE="0",
+                COS_IFINDEX="14",
+                INCUS_LOG=str(incus_log),
+            )
+            env.pop("COS_IFACE", None)
+            result = subprocess.run(
+                [str(CLASS_SWEEP)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(
+                "COS_GATE fairness-cos-class-sweep PASS reason=--", result.stdout
+            )
+            self.assertFalse(
+                incus_log.exists(),
+                "explicit COS_IFINDEX with CAPTURE_DATAPLANE=0 must not invoke incus",
+            )
+            meas_env = (
+                fakes["out_root"] / "measurement-environment.txt"
+            ).read_text(encoding="utf-8")
+            self.assertIn("cos_ifindex=14\ncos_iface=explicit\n", meas_env)
+
 
 if __name__ == "__main__":
     unittest.main()
