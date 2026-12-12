@@ -258,8 +258,13 @@ pub(in crate::afxdp::session_glue) fn handle_upsert_synced(
             entry.decision.resolution = re_resolved;
         }
         // #19187: on promoted/replicated local rows, clear `peer_egress_ifindex`
-        // once local re-resolution converges onto that egress.
+        // only when active-owner local FIB resolution (`raw_resolved`, not a
+        // standby peer-candidate fallback or `HAInactive` skip) converged onto
+        // that egress.
         if !entry.origin.is_cluster_synced_origin()
+            && is_active
+            && re_resolved.disposition != ForwardingDisposition::HAInactive
+            && entry.decision.resolution == raw_resolved
             && entry
                 .metadata
                 .peer_egress_ifindex

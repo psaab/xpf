@@ -454,9 +454,12 @@ fn evaluate_refresh_owner_rgs_row(
     // owner-active entry gets `false` (kernel-local publish).
     let allow_replace_local =
         synced_entry_allows_local_replace(ha_state, refreshed_metadata.owner_rg_id, now_secs);
-    // #19187: once this node is forwarding-active for the row's RG and FIB has
-    // converged onto the peer-reported egress, clear `peer_egress_ifindex`.
-    if !allow_replace_local
+    // #19187: once a promoted/replicated local row's RG is forwarding-active
+    // here and FIB has converged onto `peer_egress_ifindex`, clear it. Keep
+    // `peer_egress_ifindex` intact on still-cluster-synced (`SyncImport`) rows
+    // so repeated `SyncLiveness` re-imports preserve `#19173` incarnation carry.
+    if !origin.is_cluster_synced_origin()
+        && !allow_replace_local
         && refreshed_metadata
             .peer_egress_ifindex
             .is_some_and(|peer| peer.get() == refreshed_decision.resolution.egress_ifindex)

@@ -291,7 +291,10 @@ pub(crate) struct SessionMetadata {
     /// revalidation when this node's FIB diverges from the peer's egress due
     /// to per-node FRR/kernel-learned route asymmetry (Arm 1: non-owner
     /// decline; Arm 2: post-activation pre-FRR-relearn reverse validation).
-    /// Cleared on promotion to `SharedPromote`. Excluded from `PartialEq`
+    /// Retained across `SharedPromote` (and `WorkerLocalImport` replicas) while
+    /// the forward resolution diverges from `peer_egress_ifindex` or local FIB
+    /// has not yet converged, and cleared once local FIB converges onto
+    /// `peer_egress_ifindex`. Excluded from `PartialEq`
     /// (derived enforcement state, #10620 pattern); 4-byte niche-optimized
     /// `Option<NonZeroI32>` fits inside existing padding so `SessionEntry`
     /// stays 648 B (`SESSION_ENTRY_SIZE_18722`).

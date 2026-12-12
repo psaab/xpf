@@ -252,6 +252,46 @@ decision: SessionDecision,) -> ForwardingLookupResult {
         false,
     )
 }
+
+/// #19187: verify whether THIS node's live FIB (pure route lookup in the
+/// session's validated installing table, with no dynamic-neighbor or cached-
+/// resolution shortcuts) resolves the forward row `(key, decision)` onto
+/// `peer_egress`. Distinguishes true local FIB convergence from an
+/// un-reresolved peer resolution carried by a freshly materialized
+/// `shared_sessions` row.
+pub(in crate::afxdp::session_glue) fn live_fib_converged_to_peer_egress(
+    forwarding: &ForwardingState,
+    key: &SessionKey,
+    decision: SessionDecision,
+    peer_egress: i32,
+) -> bool {
+    if decision.resolution.tunnel_endpoint_id != 0 {
+        return false;
+    }
+    let flow = SessionFlow {
+        src_ip: key.src_ip,
+        dst_ip: key.dst_ip,
+        forward_key: key.clone(),
+    };
+    let target = resolution_target_for_session(&flow, decision);
+    let table = match resolve_install_table_for_session(forwarding, decision, target) {
+        InstallTable::Default => None,
+        InstallTable::Table(table) => Some(table),
+        InstallTable::Unresolvable => return false,
+    };
+    let live = crate::afxdp::forwarding::lookup_forwarding_resolution_inner_ecmp(
+        forwarding,
+        None,
+        target,
+        table,
+        Some(crate::afxdp::forwarding::ecmp_hash_flow(key)),
+    )
+    .resolution;
+    matches!(
+        live.disposition,
+        ForwardingDisposition::ForwardCandidate | ForwardingDisposition::MissingNeighbor
+    ) && live.egress_ifindex == peer_egress
+}
 /// #9752: the `prefer_local` / validation table argument for a session: the
 /// validated installing table, or `None` for default (correct) and for
 /// unresolvable (unreached — the input there is always `LocalDelivery` or

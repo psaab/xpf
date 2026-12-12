@@ -1567,3 +1567,358 @@ fn cross_zone_peer_egress_rejected_at_import_and_revalidation_19187() {
         "cross-zone colliding raw ifindex must never mask invalid SNAT revocation"
     );
 }
+
+/// #19187 Seat 2 Major #1 + Minor #3:
+/// - A cold worker receiving Reply #1 post-activation pre-FRR with forward row
+///   `F` ONLY in `shared_sessions` (carrying the peer's raw un-reresolved
+///   `egress_ifindex = 14`) materializes `F` inside `reverse_hit_forward_partner`
+///   and promotes `R`+`F` to `SharedPromote`. Live FIB still diverges (`13 != 14`),
+///   so `promoted_peer_egress_ifindex` MUST preserve `peer_egress_ifindex = Some(14)`
+///   on the worker row, shared row, and sibling fan-out.
+/// - Companion trap (`policy_revalidation.rs`): a reply hitting that un-reresolved
+///   materialized `F` (`forwarding_generation.valid == false`) BEFORE `RefreshOwnerRGS`
+///   must NOT wipe `peer_egress_ifindex` on `mark_source_nat_revalidated`.
+/// - Subsequent pre-FRR `RefreshOwnerRGS` rewrites `F` to fallback `13` and resets
+///   `source_nat_revalidated = None` while keeping `peer_egress_ifindex = Some(14)`,
+///   so Reply #2 survives on BOTH the promoting worker and a sibling `WorkerLocalImport`
+///   worker.
+/// - Minor #3 control: a standby (`!is_active`) `UpsertSynced` of `WorkerLocalImport`
+///   must NOT clear `peer_egress_ifindex` even when its stored resolution names `14`.
+#[test]
+fn cold_worker_materialized_forward_partner_pre_frr_survives_refresh_and_reply2_19187() {
+    let split_fwd = rg_taking_node_forwarding();
+    let pre_frr_valid = activated_pre_frr_forwarding(false, false);
+    let now_ns = monotonic_nanos();
+    let now_secs = now_ns / 1_000_000_000;
+    let split = split_ha(now_secs);
+    let active = owner_ha(now_secs);
+    let (lan, _, snat) = addrs(Family::V4);
+    let dst = learned_dst(Family::V4);
+
+    let mut forward = build_learned_forward(
+        &split_fwd,
+        Family::V4,
+        lan,
+        dst,
+        snat,
+        None,
+        WAN_UNIT_IFINDEX,
+    );
+    // `shared_sessions[F]` carries the peer's raw egress 14 + validated peer_egress_ifindex 14.
+    forward.metadata.peer_egress_ifindex = NonZeroI32::new(WAN_UNIT_IFINDEX);
+    let reverse = crate::afxdp::shared_ops::synthesized_synced_reverse_entry(
+        &pre_frr_valid,
+        &active,
+        &Arc::new(ShardedNeighborMap::default()),
+        &forward,
+        now_secs,
+    )
+    .expect("reverse synthesis");
+
+    // Cold promoting worker holds ONLY R locally; F exists ONLY in shared_sessions!
+    let mut sessions = SessionTable::new();
+    sessions.set_forwarding_revalidation_gen(7, 9);
+    apply_commands(
+        &mut sessions,
+        &pre_frr_valid,
+        &active,
+        vec![WorkerCommand::UpsertSynced(reverse.clone())],
+    );
+    assert!(
+        sessions.entry_with_origin(&forward.key).is_none(),
+        "premise: cold worker does not hold F locally yet"
+    );
+
+    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_nat = Arc::new(Mutex::new(FastMap::default()));
+    let shared_wire = Arc::new(Mutex::new(FastMap::default()));
+    let owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
+    let worker_commands_by_id = WorkerCommandQueues::new(BTreeMap::new());
+    publish_shared_session(
+        &shared_sessions,
+        &shared_nat,
+        &shared_wire,
+        &owner_rg_indexes,
+        &forward,
+    );
+    publish_shared_session(
+        &shared_sessions,
+        &shared_nat,
+        &shared_wire,
+        &owner_rg_indexes,
+        &reverse,
+    );
+    let shared_refs = session_glue::SharedSessionRefs::detached(
+        &shared_sessions,
+        &shared_nat,
+        &shared_wire,
+        &owner_rg_indexes,
+        &[],
+        &worker_commands_by_id,
+    )
+    .with_conntrack_tick(
+        session_glue::ConntrackFds { v4: -1, v6: -1 },
+        session_glue::Tick::from_ns(now_ns),
+    );
+    let (rev_dec, rev_md, rev_origin) = sessions.entry_with_origin(&reverse.key).expect("R");
+
+    // Reply #1 promotion path: materializes F via `reverse_hit_forward_partner`
+    // (`promote.rs:655`) and promotes R+F to SharedPromote under pre-FRR forwarding.
+    let _ = session_glue::apply_deferred_synced_promotion(
+        &mut sessions,
+        SteeringMap::unshared_for_test(-1),
+        shared_refs,
+        &pre_frr_valid,
+        &active,
+        0,
+        crate::afxdp::shared_ops::DeferredSyncedPromotion {
+            key: reverse.key.clone(),
+            decision: rev_dec,
+            metadata: rev_md,
+            origin: rev_origin,
+            fabric_ingress: false,
+            now_ns,
+            protocol: PROTO_TCP,
+            tcp_flags: TCP_ACK,
+            ack: None,
+        },
+    );
+    let (fwd_dec, fwd_md, fwd_origin) = sessions
+        .entry_with_origin(&forward.key)
+        .expect("materialized & promoted F");
+    assert_eq!(fwd_origin, SessionOrigin::SharedPromote);
+    assert_eq!(
+        fwd_dec.resolution.egress_ifindex, WAN_UNIT_IFINDEX,
+        "premise: freshly materialized F still carries raw peer egress 14"
+    );
+    assert_eq!(
+        fwd_md.peer_egress_ifindex,
+        NonZeroI32::new(WAN_UNIT_IFINDEX),
+        "Seat 2 Major #1: cold-materialized F must keep peer_egress_ifindex while live FIB diverges"
+    );
+    assert_eq!(
+        shared_sessions
+            .lock()
+            .unwrap()
+            .get(&forward.key)
+            .expect("shared promoted F")
+            .metadata
+            .peer_egress_ifindex,
+        NonZeroI32::new(WAN_UNIT_IFINDEX),
+        "Seat 2 Major #1: shared promoted F must also retain peer_egress_ifindex"
+    );
+
+    // Companion trap (`policy_revalidation.rs`): a reply hitting an un-reresolved
+    // materialized F (where `egress_ifindex == 14 == peer_egress` and
+    // `forwarding_generation.valid == false`) must NOT clear `peer_egress_ifindex`
+    // when stamping `source_nat_revalidated`.
+    let mut unreresolved_sessions = SessionTable::new();
+    unreresolved_sessions.set_forwarding_revalidation_gen(7, 9);
+    let mut mat_fwd = forward.clone();
+    mat_fwd.origin = SessionOrigin::SharedPromote;
+    assert!(unreresolved_sessions.upsert_synced_with_origin(
+        mat_fwd.into_session_install(now_ns),
+        true,
+    ));
+    assert!(unreresolved_sessions.upsert_synced_with_origin(
+        reverse.clone().into_session_install(now_ns),
+        true,
+    ));
+    let (f_pre, m_pre) = wan_reply_for(dst, snat, SPORT, WAN_PARENT_IFINDEX, 80);
+    let o_pre = drive_at_with_shared(
+        &mut unreresolved_sessions,
+        &pre_frr_valid,
+        &active,
+        WAN,
+        &f_pre,
+        m_pre,
+        7,
+        1,
+        &shared_sessions,
+    );
+    assert_eq!((o_pre.snat_revoked, unreresolved_sessions.len()), (0, 2));
+    assert_eq!(
+        unreresolved_sessions
+            .entry_with_origin(&forward.key)
+            .expect("unreresolved F")
+            .1
+            .peer_egress_ifindex,
+        NonZeroI32::new(WAN_UNIT_IFINDEX),
+        "Seat 2 Major #1 companion trap: un-reresolved materialized F must not lose peer_egress_ifindex on stamp"
+    );
+
+    // Pre-FRR RefreshOwnerRGS rewrites F onto fallback 13 and resets
+    // `source_nat_revalidated = None`, preserving `peer_egress_ifindex = Some(14)`.
+    apply_commands(
+        &mut sessions,
+        &pre_frr_valid,
+        &active,
+        vec![WorkerCommand::RefreshOwnerRGS { owner_rgs: vec![1] }],
+    );
+    let (ref_dec, ref_md, _) = sessions.entry_with_origin(&forward.key).expect("refreshed F");
+    assert_eq!(ref_dec.resolution.egress_ifindex, WAN_GATEWAY_UNIT_IFINDEX);
+    assert_eq!(ref_md.peer_egress_ifindex, NonZeroI32::new(WAN_UNIT_IFINDEX));
+    assert_eq!(
+        sessions.source_nat_revalidated_config_generation(&forward.key),
+        None
+    );
+
+    // Reply #2 on promoting worker survives!
+    let (frame2, meta2) = wan_reply_for(dst, snat, SPORT, WAN_PARENT_IFINDEX, 80);
+    let out2 = drive_at_with_shared(
+        &mut sessions,
+        &pre_frr_valid,
+        &active,
+        WAN,
+        &frame2,
+        meta2,
+        7,
+        2,
+        &shared_sessions,
+    );
+    assert_eq!(out2.session_hit, 1);
+    assert_eq!(
+        (out2.snat_revoked, out2.closes, sessions.len(), out2.tx),
+        (0, 0, 2, [0, 0, 1]),
+        "Reply #2 on promoting worker after pre-FRR RefreshOwnerRGS must survive"
+    );
+
+    // Sibling worker receiving replicated WorkerLocalImport of shared promoted F + R:
+    let sib_fwd = crate::afxdp::shared_ops::synced_replica_entry(
+        shared_sessions
+            .lock()
+            .unwrap()
+            .get(&forward.key)
+            .expect("shared F"),
+    );
+    let sib_rev = crate::afxdp::shared_ops::synced_replica_entry(
+        shared_sessions
+            .lock()
+            .unwrap()
+            .get(&reverse.key)
+            .expect("shared R"),
+    );
+    let mut sibling = SessionTable::new();
+    sibling.set_forwarding_revalidation_gen(7, 9);
+    apply_commands(
+        &mut sibling,
+        &pre_frr_valid,
+        &active,
+        vec![
+            WorkerCommand::UpsertSynced(sib_fwd.clone()),
+            WorkerCommand::UpsertSynced(sib_rev),
+        ],
+    );
+    let (sib_dec, sib_md, sib_origin) = sibling.entry_with_origin(&forward.key).expect("sib F");
+    assert_eq!(sib_origin, SessionOrigin::WorkerLocalImport);
+    assert_eq!(sib_dec.resolution.egress_ifindex, WAN_GATEWAY_UNIT_IFINDEX);
+    assert_eq!(sib_md.peer_egress_ifindex, NonZeroI32::new(WAN_UNIT_IFINDEX));
+    let (frame_sib, meta_sib) = wan_reply_for(dst, snat, SPORT, WAN_PARENT_IFINDEX, 80);
+    let out_sib = drive_at_with_shared(
+        &mut sibling,
+        &pre_frr_valid,
+        &active,
+        WAN,
+        &frame_sib,
+        meta_sib,
+        7,
+        1,
+        &shared_sessions,
+    );
+    assert_eq!(out_sib.session_hit, 1);
+    assert_eq!(
+        (out_sib.snat_revoked, out_sib.closes, sibling.len(), out_sib.tx),
+        (0, 0, 2, [0, 0, 1]),
+        "Reply #2 on sibling WorkerLocalImport worker must survive"
+    );
+
+    // Seat 2 Minor #3 control: standby (`!is_active`) UpsertSynced of a
+    // WorkerLocalImport row must NOT clear `peer_egress_ifindex` even if its
+    // stored resolution stays on 14 (e.g. standby peer-candidate fallback or
+    // converged route while inactive).
+    let mut standby_sib = SessionTable::new();
+    standby_sib.set_forwarding_revalidation_gen(7, 9);
+    let converged_fwd = activated_converged_forwarding();
+    apply_commands(
+        &mut standby_sib,
+        &converged_fwd,
+        &split,
+        vec![WorkerCommand::UpsertSynced(sib_fwd)],
+    );
+    assert_eq!(
+        standby_sib
+            .entry_with_origin(&forward.key)
+            .expect("standby sib F")
+            .1
+            .peer_egress_ifindex,
+        NonZeroI32::new(WAN_UNIT_IFINDEX),
+        "Seat 2 Minor #3: standby (!is_active) UpsertSynced must not clear peer_egress_ifindex"
+    );
+}
+
+/// #19187 Seat 2 Major #2: `RefreshOwnerRGS` must NOT strip `peer_egress_ifindex`
+/// on still-cluster-synced (`SyncImport`) rows, so repeated `SyncLiveness`
+/// re-imports preserve `#19173` incarnation carry (zero flow-cache eviction flap).
+#[test]
+fn refresh_owner_rgs_preserves_sync_import_peer_egress_and_liveness_epoch_19187() {
+    let converged_fwd = activated_converged_forwarding();
+    let now_secs = monotonic_nanos() / 1_000_000_000;
+    let active = owner_ha(now_secs);
+    let (lan, _, snat) = addrs(Family::V4);
+    let dst = learned_dst(Family::V4);
+
+    let forward = build_learned_forward(
+        &converged_fwd,
+        Family::V4,
+        lan,
+        dst,
+        snat,
+        None,
+        WAN_UNIT_IFINDEX,
+    );
+    let (mut sessions, key) = import_learned_pair(&converged_fwd, &active, forward.clone(), now_secs);
+    let (dec0, md0, origin0) = sessions.entry_with_origin(&key).expect("imported F");
+    assert_eq!(origin0, SessionOrigin::SyncImport);
+    assert_eq!(dec0.resolution.egress_ifindex, WAN_UNIT_IFINDEX);
+    assert_eq!(md0.peer_egress_ifindex, NonZeroI32::new(WAN_UNIT_IFINDEX));
+
+    // RefreshOwnerRGS on converged active owner while row is still SyncImport:
+    // must keep peer_egress_ifindex = Some(14).
+    apply_commands(
+        &mut sessions,
+        &converged_fwd,
+        &active,
+        vec![WorkerCommand::RefreshOwnerRGS { owner_rgs: vec![1] }],
+    );
+    let (_, md_after_refresh, origin_after_refresh) =
+        sessions.entry_with_origin(&key).expect("refreshed F");
+    assert_eq!(origin_after_refresh, SessionOrigin::SyncImport);
+    assert_eq!(
+        md_after_refresh.peer_egress_ifindex,
+        NonZeroI32::new(WAN_UNIT_IFINDEX),
+        "Seat 2 Major #2: RefreshOwnerRGS must keep peer_egress_ifindex on SyncImport rows"
+    );
+
+    // Repeated SyncLiveness re-import must keep the install epoch (#19173).
+    let now_ns = monotonic_nanos();
+    let epoch_before = sessions
+        .backing_install_epoch_for_cache_hit(&key, now_ns)
+        .expect("epoch before");
+    let mut liveness = forward;
+    liveness.origin = SessionOrigin::SyncLiveness;
+    liveness.fwd_packets = 10;
+    liveness.rev_packets = 10;
+    apply_commands(
+        &mut sessions,
+        &converged_fwd,
+        &active,
+        vec![WorkerCommand::UpsertSynced(liveness)],
+    );
+    let epoch_after = sessions
+        .backing_install_epoch_for_cache_hit(&key, monotonic_nanos())
+        .expect("epoch after");
+    assert_eq!(
+        epoch_after, epoch_before,
+        "Seat 2 Major #2: SyncLiveness re-import after RefreshOwnerRGS must keep #19173 install epoch"
+    );
+}

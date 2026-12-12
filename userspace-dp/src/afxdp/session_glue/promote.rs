@@ -539,7 +539,7 @@ fn reverse_hit_forward_partner(
     if !metadata.is_reverse {
         return ForwardPartner::Alone;
     }
-    let forward_is_reearn = match sessions.entry_with_origin(forward_key) {
+    let (forward_is_reearn, forward_was_materialized) = match sessions.entry_with_origin(forward_key) {
         Some((forward_decision, forward_metadata, forward_origin)) => {
             let reearn = forward_origin == SessionOrigin::WorkerLocalImport;
             if (!forward_origin.is_promotable_synced() && !reearn)
@@ -593,7 +593,7 @@ fn reverse_hit_forward_partner(
                     _ => return ForwardPartner::Alone,
                 }
             }
-            reearn
+            (reearn, false)
         }
         None => {
             // Codex P1: F absent here. Only a current, peer-synced (or #19030
@@ -692,12 +692,13 @@ fn reverse_hit_forward_partner(
                     return ForwardPartner::Skip(SyncedPromotion::PartnerRefused);
                 }
             }
-            shared_reearn
+            (shared_reearn, true)
         }
     };
     // Judge the row that will flip, which a materialize above may have just
     // installed: still the forward half of this pair, still owned here.
-    let Some((forward_decision, mut forward_metadata, _)) = sessions.entry_with_origin(forward_key)
+    let Some((forward_decision, mut forward_metadata, _, forward_gen)) =
+        sessions.entry_with_origin_and_forwarding_generation(forward_key)
     else {
         return ForwardPartner::Alone;
     };
@@ -720,14 +721,18 @@ fn reverse_hit_forward_partner(
     let Some(mut forward_entry) = sessions.synced_entry_for(forward_key) else {
         return ForwardPartner::Alone;
     };
-    // #19187: clear `peer_egress_ifindex` on `SharedPromote` once the forward
-    // row's resolution has converged onto that egress; preserve it while the
-    // forward row still carries a diverging pre-FRR fallback egress so
-    // subsequent replies (including on sibling workers) survive until FRR
-    // reconvergence.
+    // #19187: clear `peer_egress_ifindex` on `SharedPromote` ONLY once local
+    // FIB has converged onto that egress; preserve it when the stored row
+    // diverges OR was freshly materialized / lacks a current local FIB stamp
+    // while live FIB still diverges (post-activation pre-FRR-relearn window).
     let kept_peer_egress = promoted_peer_egress_ifindex(
-        forward_metadata.peer_egress_ifindex,
+        sessions,
+        forwarding,
+        forward_key,
         forward_decision,
+        forward_metadata.peer_egress_ifindex,
+        forward_was_materialized,
+        forward_gen,
     );
     forward_metadata.peer_egress_ifindex = kept_peer_egress;
     forward_entry.metadata.peer_egress_ifindex = kept_peer_egress;
@@ -937,14 +942,34 @@ pub(in crate::afxdp) enum SessionHitVerdict {
 /// The compatibility wrapper keeps the pre-#1346 13-argument shape for tests;
 /// the production variant adds the two conntrack fds to invalidate only origin.
 /// #19187: retain `peer_egress_ifindex` across promotion to `SharedPromote`
-/// only while the promoted row's stored resolution still diverges from it
-/// (post-activation pre-FRR-relearn window); clear it once converged.
-#[inline]
+/// while the promoted row's stored resolution still diverges from it OR while
+/// a materialized / un-reresolved row's live FIB lookup has not yet converged
+/// onto `peer_egress_ifindex` (post-activation pre-FRR-relearn window); clear
+/// it only once local FIB convergence is proven.
 fn promoted_peer_egress_ifindex(
-    current: Option<std::num::NonZeroI32>,
+    sessions: &SessionTable,
+    forwarding: &ForwardingState,
+    key: &SessionKey,
     decision: SessionDecision,
+    current: Option<std::num::NonZeroI32>,
+    was_materialized: bool,
+    forwarding_gen: ForwardingGenerationStamp,
 ) -> Option<std::num::NonZeroI32> {
-    current.filter(|peer| peer.get() != decision.resolution.egress_ifindex)
+    let peer = current?;
+    if peer.get() != decision.resolution.egress_ifindex {
+        return Some(peer);
+    }
+    if !was_materialized
+        && forwarding_gen.valid
+        && !sessions.forwarding_resolution_is_stale(forwarding_gen)
+    {
+        return None;
+    }
+    if super::live_fib_converged_to_peer_egress(forwarding, key, decision, peer.get()) {
+        None
+    } else {
+        Some(peer)
+    }
 }
 
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
@@ -1113,11 +1138,22 @@ fn promote_synced_session_with_conntrack(
     // stamped the close itself and nothing replayed it, so the strip here was
     // moot and the close never reached the companion or the HA peer.
     let orig_peer_egress_ifindex = promoted.peer_egress_ifindex;
+    let hit_forwarding_gen = sessions
+        .entry_with_origin_and_forwarding_generation(key)
+        .map(|(_, _, _, gen_stamp)| gen_stamp)
+        .unwrap_or_default();
     // #19187: clear peer-reported egress provenance on promotion to
-    // `SharedPromote` once converged; preserve while diverging from
-    // `decision.resolution.egress_ifindex`, and restore on `FlipDeclined`.
-    promoted.peer_egress_ifindex =
-        promoted_peer_egress_ifindex(orig_peer_egress_ifindex, decision);
+    // `SharedPromote` only once local FIB convergence is proven; preserve
+    // while diverging or un-converged, and restore on `FlipDeclined`.
+    promoted.peer_egress_ifindex = promoted_peer_egress_ifindex(
+        sessions,
+        forwarding,
+        key,
+        decision,
+        orig_peer_egress_ifindex,
+        false,
+        hit_forwarding_gen,
+    );
     if !sessions.promote_synced_with_origin(SessionUpdate {
         key,
         decision,

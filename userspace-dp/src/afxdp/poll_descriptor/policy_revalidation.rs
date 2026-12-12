@@ -2055,7 +2055,7 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
     //   (`judged_line_is_non_owner_gateway_fallback`), whatever the arrival.
     // Both are pinned by the #12187 cell. A live FabricRedirect names the
     // fabric parent, not an egress, so it never stands in.
-    let forward_decision = if !metadata.is_reverse
+    let used_live_forward_resolution = !metadata.is_reverse
         && decision.resolution.egress_ifindex > 0
         && (matches!(
             decision.resolution.disposition,
@@ -2065,8 +2065,8 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
         && !matches!(
             forward_decision.resolution.disposition,
             ForwardingDisposition::DiscardRoute | ForwardingDisposition::ClusterTerminalHAInactive
-        )
-    {
+        );
+    let forward_decision = if used_live_forward_resolution {
         let mut judged = forward_decision;
         judged.resolution = decision.resolution;
         judged
@@ -2208,10 +2208,24 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
             && let Some(canonical_key) = canonical_key.as_ref()
         {
             sessions.mark_source_nat_revalidated(canonical_key, static_nat);
+            // #19187: clear `peer_egress_ifindex` on promoted/replicated local
+            // rows only when the judged line matched `peer_egress_ifindex` AND
+            // was locally FIB-resolved (never on a freshly materialized shared
+            // row whose default `forwarding_generation` is un-reresolved).
             if !forward_origin.is_cluster_synced_origin()
-                && forward_metadata.peer_egress_ifindex.is_some()
+                && forward_metadata
+                    .peer_egress_ifindex
+                    .is_some_and(|peer| peer.get() == forward_decision.resolution.egress_ifindex)
             {
-                sessions.set_peer_egress_ifindex(canonical_key, None);
+                let locally_fib_resolved = used_live_forward_resolution
+                    || sessions
+                        .entry_with_origin_and_forwarding_generation(canonical_key)
+                        .is_some_and(|(_, _, _, fwd_gen)| {
+                            fwd_gen.valid && !sessions.forwarding_resolution_is_stale(fwd_gen)
+                        });
+                if locally_fib_resolved {
+                    sessions.set_peer_egress_ifindex(canonical_key, None);
+                }
             }
         }
         return None;
