@@ -247,15 +247,16 @@ func (d *Daemon) nudgeStandaloneRARenew() {
 // the gated-rebind snapshot, so the ordering is immaterial there.
 // Callers MUST hold no applySem.
 func (d *Daemon) managementOnlyLeaseRefresh() {
-	if d.applySem == nil {
+	if !d.hasApplyLock() {
 		return
 	}
-	if err := d.acquireBackgroundApplySem(); err != nil {
-		slog.Warn("mgmt VRF routes: failed to acquire apply lock for DHCP lease refresh", "err", err)
+	permit, ok := d.acquireBackgroundApplyLock("managementOnlyLeaseRefresh")
+	if !ok {
+		slog.Warn("mgmt VRF routes: failed to acquire apply lock for DHCP lease refresh")
 		return
 	}
 	func() {
-		defer d.applySem.Release(1)
+		defer permit.Release()
 		// #5867: no commit to fail on this DHCP-callback path (it is a
 		// lease-change refresh, not a config commit). #11450 latches a
 		// failure into management-route debt for the 30s retry owner.

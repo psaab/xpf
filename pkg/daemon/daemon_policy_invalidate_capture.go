@@ -1520,13 +1520,14 @@ func removeReauthorizedPolicyCandidates(
 // An unknown or mismatched authority is returned to the Manager's prepare hook
 // so it holds the deferred publication and can retry after status catch-up.
 func (d *Daemon) capturePolicyInvalidationBeforeDeferredPublish(generation uint64) error {
-	if d == nil || d.applySem == nil {
+	if !d.hasApplyLock() {
 		return nil
 	}
-	if err := d.applySem.Acquire(d.applyCancelCtx(), 1); err != nil {
+	permit, err := d.acquireApplyForRequest(d.applyCancelCtx(), false)
+	if err != nil {
 		return err
 	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 
 	debt := d.policyInvalidationDebt
 	if debt == nil || debt.publishGeneration == 0 || generation < debt.publishGeneration {
@@ -1579,12 +1580,12 @@ func (d *Daemon) capturePolicyInvalidationBeforeDeferredPublish(generation uint6
 // that same mutex. The worker waits for applySem and therefore runs after any
 // synchronous commit-site discharge has completed.
 func (d *Daemon) policyInvalidationSnapshotPublished(generation uint64) {
-	if d == nil || d.applySem == nil {
+	if !d.hasApplyLock() {
 		return
 	}
-	if d.applySem.TryAcquire(1) {
+	if permit, ok := d.tryAcquireApplyLock(); ok {
 		owed := d.policyInvalidationDebt != nil
-		d.applySem.Release(1)
+		permit.Release()
 		if !owed && d.deferredSnapshotCompletion(generation) == nil {
 			return
 		}
@@ -1603,13 +1604,16 @@ func (d *Daemon) rejectDeferredSnapshotPublish(generation uint64, err error) {
 }
 
 func (d *Daemon) dischargePolicyInvalidationAfterPublish(generation uint64) {
-	if d == nil || d.applySem == nil {
+	if !d.hasApplyLock() {
 		return
 	}
-	if err := d.applySem.Acquire(d.applyCancelCtx(), 1); err != nil {
+	permit, ok := d.acquireApplyForBackground(d.applyCancelCtx(), applyBgOpts{
+		who: "dischargePolicyInvalidationAfterPublish",
+	})
+	if !ok {
 		return
 	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 
 	debt := d.policyInvalidationDebt
 	if debt != nil {

@@ -167,7 +167,8 @@ func TestShutdownApplySemAcquiresSerializeConcurrentWork_17014(t *testing.T) {
 			defer finished.Done()
 			ready <- struct{}{}
 			<-start
-			if acquired, _ := d.acquireApplySemForShutdown(); !acquired {
+			permit, _ := d.acquireApplyForShutdownDefault()
+			if !permit.Held() {
 				results <- false
 				return
 			}
@@ -181,7 +182,7 @@ func TestShutdownApplySemAcquiresSerializeConcurrentWork_17014(t *testing.T) {
 			mu.Lock()
 			active--
 			mu.Unlock()
-			d.applySem.Release(1)
+			permit.Release()
 			results <- true
 		}()
 	}
@@ -225,22 +226,22 @@ func TestShutdownApplySemAcquisitionsShareWaitDeadline_17014(t *testing.T) {
 		close(released)
 	})
 
-	acquired, err := d.acquireApplySemForShutdownContext(ctx)
-	if err != nil || !acquired {
-		t.Fatalf("first acquire = (%v, %v), want success", acquired, err)
+	permit, err := d.acquireApplyForShutdown(ctx)
+	if err != nil || !permit.Held() {
+		t.Fatalf("first acquire = (%v, %v), want success", permit.Held(), err)
 	}
 	<-released
-	d.applySem.Release(1)
+	permit.Release()
 
 	if err := d.applySem.Acquire(context.Background(), 1); err != nil {
 		t.Fatalf("second precondition acquire: %v", err)
 	}
 	remainingAtStart := time.Until(deadline)
 	started := time.Now()
-	acquired, err = d.acquireApplySemForShutdownContext(ctx)
+	permit, err = d.acquireApplyForShutdown(ctx)
 	secondWait := time.Since(started)
-	if acquired {
-		d.applySem.Release(1)
+	if permit.Held() {
+		permit.Release()
 		t.Fatal("second acquire unexpectedly took a held permit")
 	}
 	if err == nil {
@@ -257,11 +258,11 @@ func TestShutdownApplySemAcquisitionsShareWaitDeadline_17014(t *testing.T) {
 
 	// An expired shared deadline still permits immediate progress when the
 	// permit is already free.
-	acquired, err = d.acquireApplySemForShutdownContext(ctx)
-	if err != nil || !acquired {
-		t.Fatalf("nonblocking acquire after deadline = (%v, %v), want success", acquired, err)
+	permit, err = d.acquireApplyForShutdown(ctx)
+	if err != nil || !permit.Held() {
+		t.Fatalf("nonblocking acquire after deadline = (%v, %v), want success", permit.Held(), err)
 	}
-	d.applySem.Release(1)
+	permit.Release()
 }
 
 func TestStopPolicySchedulerLoopDoesNotWaitAgainAfterShutdown_17014(t *testing.T) {
@@ -398,8 +399,8 @@ func shutdownApplySemAcquireCounts(t *testing.T, files ...string) map[string]int
 // call graph's entry points so a new raw applySem.Acquire cannot hide outside
 // the bounded context helper.
 func TestShutdownApplySemAcquisitionsUseSharedContext_17014(t *testing.T) {
-	helperSignature := "func (d *Daemon) acquireApplySemForShutdownContext("
-	helper := shutdownFunctionSource(t, "daemon_run_shutdown.go", helperSignature)
+	helperSignature := "func (d *Daemon) acquireApplyForShutdown("
+	helper := shutdownFunctionSource(t, "apply_lock.go", helperSignature)
 	if got := strings.Count(helper, "d.applySem.Acquire("); got != 1 {
 		t.Errorf("shared context helper has %d direct applySem.Acquire calls, want 1", got)
 	}
@@ -418,7 +419,7 @@ func TestShutdownApplySemAcquisitionsUseSharedContext_17014(t *testing.T) {
 	sequence := shutdownFunctionSource(t, "daemon_run_shutdown.go",
 		"func (d *Daemon) runShutdownSequence(")
 	for _, call := range []string{
-		"d.acquireApplySemForShutdownContext(shutdownApplyCtx)",
+		"d.acquireApplyForShutdown(shutdownApplyCtx)",
 		"d.stopPolicySchedulerLoopWithContext(shutdownApplyCtx)",
 		"d.restoreStep0TunablesOnShutdownWithContext(shutdownApplyCtx)",
 	} {
@@ -436,7 +437,7 @@ func TestShutdownApplySemAcquisitionsUseSharedContext_17014(t *testing.T) {
 	stop := shutdownFunctionSource(t, "daemon_scheduler.go",
 		"func (d *Daemon) stopPolicySchedulerLoopWithContext(")
 	latch := strings.Index(stop, "d.schedulerStopped.Load()")
-	acquire := strings.Index(stop, "d.acquireApplySemForShutdownContext(ctx)")
+	acquire := strings.Index(stop, "d.acquireApplyForShutdown(ctx)")
 	if latch < 0 || acquire < 0 || latch > acquire {
 		t.Error("scheduler stop must fast-path its stopped latch before acquiring applySem")
 	}
@@ -447,8 +448,8 @@ func TestShutdownApplySemAcquisitionsUseSharedContext_17014(t *testing.T) {
 		file, signature string
 		wantAcquire     int
 	}{
-		{"daemon_run_shutdown.go", helperSignature, 1},
-		{"daemon_run_shutdown.go", "func (d *Daemon) acquireApplySemForShutdown(", 0},
+		{"apply_lock.go", helperSignature, 1},
+		{"apply_lock.go", "func (d *Daemon) acquireApplyForShutdownDefault(", 0},
 		{"daemon_run_shutdown.go", "func (d *Daemon) runShutdownSequence(", 0},
 		{"daemon_scheduler.go", "func (d *Daemon) stopPolicySchedulerLoop(", 0},
 		{"daemon_scheduler.go", "func (d *Daemon) stopPolicySchedulerLoopWithContext(", 0},
@@ -463,27 +464,17 @@ func TestShutdownApplySemAcquisitionsUseSharedContext_17014(t *testing.T) {
 		}
 	}
 
-	// Scan every relevant source file, not only the currently known three
-	// shutdown methods. The two direct acquisitions in scheduler tick callbacks
-	// are live-runtime operations, not shutdown acquisitions; every other direct
-	// applySem.Acquire in these files must be the bounded shutdown helper.
+	// Scan every relevant shutdown source file: after #17022, zero direct
+	// applySem.Acquire calls may exist outside apply_lock.go, and the bounded
+	// shutdown helper in apply_lock.go owns the sole shutdown acquire.
 	acquireCounts := shutdownApplySemAcquireCounts(t,
 		"daemon_run_shutdown.go", "daemon_scheduler.go", "host_tunables_daemon.go", "daemon_run.go")
-	allowedAcquires := map[string]int{
-		"acquireApplySemForShutdownContext":   1,
-		"publishPolicyScheduleStateWithLatch": 1,
-		"heartbeatPolicySchedule":             1,
-	}
 	for name, count := range acquireCounts {
-		if want := allowedAcquires[name]; count != want {
-			t.Errorf("%s has %d direct applySem.Acquire calls in the shutdown source files, want %d",
-				name, count, want)
-		}
+		t.Errorf("%s has %d direct applySem.Acquire calls in the shutdown source files, want 0",
+			name, count)
 	}
-	for name, want := range allowedAcquires {
-		if got := acquireCounts[name]; got != want {
-			t.Errorf("%s has %d direct applySem.Acquire calls, want %d", name, got, want)
-		}
+	if got := shutdownApplySemAcquireCounts(t, "apply_lock.go")["acquireApplyForShutdown"]; got != 1 {
+		t.Errorf("acquireApplyForShutdown has %d direct applySem.Acquire calls in apply_lock.go, want 1", got)
 	}
 
 	readme, err := os.ReadFile("README.md")

@@ -779,9 +779,12 @@ func (d *Daemon) setupDataplaneAndInitialConfig() error {
 	// Set under applySem so reconcileDNSLocked (which reads it) never
 	// races: applyConfig has released the lock by now, and every later
 	// reader re-acquires it.
-	_ = d.applySem.Acquire(context.Background(), 1)
+	permit, _ := d.acquireApplyForTransaction(applyTxOpts{
+		who:        "dnsBootDone",
+		nilProceed: true,
+	})
 	d.dnsBootDone = true
-	d.applySem.Release(1)
+	permit.Release()
 
 	// Remove stale blackhole routes from previous daemon runs before
 	// cluster comms start (which may inject new ones).

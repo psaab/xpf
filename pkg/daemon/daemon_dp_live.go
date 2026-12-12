@@ -438,20 +438,21 @@ func (a liveDataPlane) SessionCountContext(ctx context.Context) (int, int, error
 // It resolves the backend only after acquiring applySem.
 func (a liveDataPlane) ClearAllSessions() (v4 int, v6 int, err error) {
 	d := a.daemon
-	locked := false
-	if d != nil && d.applySem != nil {
-		if err := d.applySem.Acquire(d.applyCancelCtx(), 1); err != nil {
-			return 0, 0, err
+	var permit applyPermit
+	if d != nil {
+		var acqErr error
+		permit, acqErr = d.acquireApplyForRequest(d.applyCancelCtx(), true)
+		if acqErr != nil {
+			return 0, 0, acqErr
 		}
-		locked = true
-		defer d.applySem.Release(1)
+		defer permit.Release()
 	}
 	s, err := a.resolve()
 	if err != nil {
 		return 0, 0, err
 	}
 	v4, v6, err = s.ClearAllSessions()
-	if err == nil && locked {
+	if err == nil && permit.Held() {
 		retired, reason := d.retirePolicyInvalidationScanDebtAfterFullClearLocked()
 		if retired {
 			slog.Info("full session clear retired published policy invalidation scan debt",

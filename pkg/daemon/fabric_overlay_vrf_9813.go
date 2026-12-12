@@ -103,22 +103,21 @@ func (d *Daemon) rebindFabricOverlaysToMgmtVRF(cfg *config.Config) {
 // reconciled overlay into vrf-mgmt itself (#9813). Any ensure or bind failure
 // is left to the #6791 re-assert loop, which retries it.
 func (d *Daemon) reconcileFabricOverlaysAfterXSKBind() {
-	if d == nil || d.store == nil || d.isResetting() || d.applyFencedForBackground() {
+	if d == nil || d.store == nil {
 		return
 	}
 	ctx := d.backgroundApplyCtx()
-	if ctx.Err() != nil {
-		return
+	permit, ok := d.acquireApplyForBackground(ctx, applyBgOpts{
+		who:         "reconcileFabricOverlaysAfterXSKBind",
+		retestFence: true,
+		retestReset: true,
+		retestCtx:   true,
+		nilProceed:  true,
+	})
+	if !ok {
+		return // background applies fenced (shutdown/abort) or resetting — do not reconcile.
 	}
-	if d.applySem != nil {
-		if err := d.applySem.Acquire(ctx, 1); err != nil {
-			return // background applies fenced (shutdown/abort) — do not reconcile.
-		}
-		defer d.applySem.Release(1)
-	}
-	if d.isResetting() || d.applyFencedForBackground() || ctx.Err() != nil {
-		return
-	}
+	defer permit.Release()
 	cfg := d.store.ActiveConfig()
 	if cfg == nil {
 		return

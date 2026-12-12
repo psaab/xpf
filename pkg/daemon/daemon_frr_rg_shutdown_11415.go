@@ -876,7 +876,7 @@ func (d *Daemon) scheduleFRRHAReconcile(reason string) {
 
 // runFRRHAReconcile is the reconcile body scheduleFRRHAReconcile coalesces.
 func (d *Daemon) runFRRHAReconcile(reason string) {
-	if d == nil || d.cluster == nil || d.frr == nil || d.store == nil || d.applySem == nil || d.isResetting() {
+	if d == nil || d.cluster == nil || d.frr == nil || d.store == nil || !d.hasApplyLock() || d.isResetting() {
 		return
 	}
 	ctx := d.applyCancelCtx()
@@ -889,13 +889,14 @@ func (d *Daemon) runFRRHAReconcile(reason string) {
 	// right after the reload released the semaphore. frrApplySeq keeps the
 	// out-of-lock apply from overwriting a newer render.
 	fc, seq, writeGen, ok := func() (*frr.FullConfig, uint64, uint64, bool) {
-		if err := d.applySem.Acquire(ctx, 1); err != nil {
+		permit, ok := d.acquireApplyForBackground(ctx, applyBgOpts{
+			who:         "runFRRHAReconcile",
+			retestReset: true,
+		})
+		if !ok {
 			return nil, 0, 0, false
 		}
-		defer d.applySem.Release(1)
-		if d.isResetting() {
-			return nil, 0, 0, false
-		}
+		defer permit.Release()
 		cfg := d.store.ActiveConfig()
 		if cfg == nil {
 			return nil, 0, 0, false

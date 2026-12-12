@@ -302,14 +302,21 @@ func (d *Daemon) reassertRoutingReconcileOnce(ctx context.Context) {
 	if d.store == nil || ctx.Err() != nil {
 		return
 	}
+	var permit applyPermit
 	if d.routingReconcileOwed() {
-		if err := d.applySem.Acquire(ctx, 1); err != nil {
+		var ok bool
+		permit, ok = d.acquireApplyForBackground(ctx, applyBgOpts{who: "reassertRoutingReconcileOnce"})
+		if !ok {
 			return // ctx cancelled (daemon shutdown)
 		}
-	} else if !d.applySem.TryAcquire(1) {
-		return // an active commit owns the semaphore; the next tick retries
+	} else {
+		var ok bool
+		permit, ok = d.tryAcquireApplyLock()
+		if !ok {
+			return // an active commit owns the semaphore; the next tick retries
+		}
 	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 
 	cfg := d.store.ActiveConfig()
 	if cfg == nil {

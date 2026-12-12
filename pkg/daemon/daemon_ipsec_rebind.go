@@ -260,21 +260,17 @@ func (d *Daemon) ipsecRebindRetryLoop(ctx context.Context) {
 // atomic with the lease callback's own apply+record, so the final pending
 // state always reflects the last completed apply (no lost-failure race).
 func (d *Daemon) tryIPsecRebindRetry(ctx context.Context) (stop bool) {
-	if d.applyFencedForBackground() {
+	permit, ok := d.acquireApplyForBackground(ctx, applyBgOpts{
+		who:         "tryIPsecRebindRetry",
+		retestFence: true,
+	})
+	if !ok {
+		// Context cancelled or shutdown fence latched. Disarm and stop; the
+		// loop's ctx.Done branch would otherwise never run because we return here.
 		d.disarmIPsecRebindOnShutdown()
 		return true
 	}
-	if err := d.applySem.Acquire(ctx, 1); err != nil {
-		// Context cancelled (shutdown). Disarm and stop; the loop's ctx.Done
-		// branch would otherwise never run because we return here.
-		d.disarmIPsecRebindOnShutdown()
-		return true
-	}
-	defer d.applySem.Release(1)
-	if d.applyFencedForBackground() {
-		d.disarmIPsecRebindOnShutdown()
-		return true
-	}
+	defer permit.Release()
 
 	// Re-check convergence under applySem: a concurrent lease-change apply may
 	// have already reconverged while this tick waited for the lock.

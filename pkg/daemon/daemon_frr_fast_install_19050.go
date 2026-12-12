@@ -180,7 +180,7 @@ func (d *Daemon) fastInstallPrecheck19050(in fastInstallInputs19050) bool {
 // frrFastInstall19050 renders and fast-installs; it returns the outcome
 // (FastSkipped when it gave up before reaching the FRR manager).
 func (d *Daemon) frrFastInstall19050(rgID int, epoch uint64) frr.FastInstallOutcome {
-	if d.frr == nil || d.store == nil || d.cluster == nil || d.applySem == nil || d.isResetting() {
+	if d.frr == nil || d.store == nil || d.cluster == nil || !d.hasApplyLock() || d.isResetting() {
 		return frr.FastSkipped
 	}
 	in := fastInstallInputs19050{rgID: rgID, epoch: epoch}
@@ -198,12 +198,13 @@ func (d *Daemon) frrFastInstall19050(rgID int, epoch uint64) frr.FastInstallOutc
 	// BEFORE the FRR manager's reloadMu (commit takes applySem then reloadMu).
 	ctx, cancel := context.WithTimeout(d.applyCancelCtx(), fastRenderSemTimeout19050)
 	defer cancel()
-	if err := d.applySem.Acquire(ctx, 1); err != nil {
+	permit, err := d.acquireApplyForRequest(ctx, false)
+	if err != nil {
 		slog.Debug("frr fast install skipped: applySem busy (#19050)", "rg", rgID, "err", err)
 		return frr.FastSkipped
 	}
 	fc := d.assembleFRRConfigForActiveConfigOwned(in.cfg, d.commitOverlayForConfig(in.cfg), in.owners)
-	d.applySem.Release(1)
+	permit.Release()
 	want := d.frr.RenderStaticLines(fc)
 	d.fastInstallTestHook19050("rendered")
 	outcome, lines := d.frr.FastInstallStatics(want, func() bool { return d.fastInstallPrecheck19050(in) })

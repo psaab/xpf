@@ -908,10 +908,11 @@ func (d *Daemon) nudgeProxyARPReassert() {
 // no self-deadlock. On shutdown the loop ctx is cancelled and Acquire returns an
 // error, so a blocked tick unwinds promptly without reconciling.
 func (d *Daemon) reassertProxyARPOnce(ctx context.Context) {
-	if err := d.applySem.Acquire(ctx, 1); err != nil {
+	permit, ok := d.acquireApplyForBackground(ctx, applyBgOpts{who: "reassertProxyARPOnce"})
+	if !ok {
 		return // ctx cancelled (daemon shutdown) — do not reconcile.
 	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 	if cfg := d.store.ActiveConfig(); cfg != nil {
 		proxyARPReconcileFn(d, cfg)
 	}

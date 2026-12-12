@@ -54,7 +54,7 @@ func (d *Daemon) reassertSyslogOnce(ctx context.Context) {
 	if !d.syslogRetryOwed() && !d.systemSyslogRetryOwed() {
 		return
 	}
-	if d.applySem == nil || d.store == nil {
+	if !d.hasApplyLock() || d.store == nil {
 		return
 	}
 	if d.syslogRetryOwed() && d.eventReader == nil {
@@ -63,10 +63,11 @@ func (d *Daemon) reassertSyslogOnce(ctx context.Context) {
 			return
 		}
 	}
-	if err := d.applySem.Acquire(ctx, 1); err != nil {
+	permit, ok := d.acquireApplyForBackground(ctx, applyBgOpts{who: "reassertSyslogOnce"})
+	if !ok {
 		return
 	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 	d.reassertSyslogLocked()
 }
 

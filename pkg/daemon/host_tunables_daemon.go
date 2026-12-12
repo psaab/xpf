@@ -284,7 +284,7 @@ func (d *Daemon) restoreStep0TunablesOnShutdownWithContext(ctx context.Context) 
 	// scheduler stop, this path cannot safely proceed without the permit: it
 	// iterates and mutates the apply-owned snapshot maps. If the lock remains
 	// unavailable, preserve the snapshot and skip restore rather than race.
-	if d.applySem != nil {
+	if d.hasApplyLock() {
 		waitBudget := time.Duration(0)
 		if deadline, ok := ctx.Deadline(); ok {
 			waitBudget = time.Until(deadline)
@@ -292,14 +292,14 @@ func (d *Daemon) restoreStep0TunablesOnShutdownWithContext(ctx context.Context) 
 				waitBudget = 0
 			}
 		}
-		if acquired, err := d.acquireApplySemForShutdownContext(ctx); acquired {
-			defer d.applySem.Release(1)
-		} else {
+		permit, err := d.acquireApplyForShutdown(ctx)
+		if !permit.Held() {
 			slog.Warn("shutdown: host tunables restore skipped because the apply lock "+
 				"was unavailable; captured state preserved without an unsafe restore",
 				"err", err, "wait_budget", waitBudget, "issue", "#17014")
 			return
 		}
+		defer permit.Release()
 	}
 
 	d.priorTunablesMu.Lock()

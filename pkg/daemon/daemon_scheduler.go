@@ -259,17 +259,15 @@ func (d *Daemon) stopPolicySchedulerLoopWithContext(ctx context.Context) {
 			waitBudget = 0
 		}
 	}
-	acquired, acquireErr := d.acquireApplySemForShutdownContext(ctx)
-	if d.applySem != nil && !acquired {
+	permit, acquireErr := d.acquireApplyForShutdown(ctx)
+	if d.hasApplyLock() && !permit.Held() {
 		slog.Warn("shutdown: timed out acquiring the apply semaphore to stop the "+
 			"policy scheduler; cancelling it anyway", "err", acquireErr,
 			"wait_budget", waitBudget, "issue", "#8597")
 	}
 	cancel := d.schedulerCancel
 	d.schedulerCancel = nil
-	if acquired {
-		d.applySem.Release(1)
-	}
+	permit.Release()
 	if cancel != nil {
 		cancel()
 	}
@@ -316,13 +314,14 @@ func (d *Daemon) publishPolicyScheduleStateWithLatch(ctx context.Context, epoch 
 		// has no lifecycle to inherit. Kept total rather than panicking.
 		ctx = context.Background()
 	}
-	if err := d.applySem.Acquire(ctx, 1); err != nil {
+	permit, ok := d.acquireApplyForBackground(ctx, applyBgOpts{who: "publishPolicyScheduleState"})
+	if !ok {
 		// Daemon context cancelled — the daemon is shutting down and the
 		// scheduler loop is stopping too. Nothing to retry.
-		slog.Warn("scheduler: failed to acquire apply semaphore", "err", err)
+		slog.Warn("scheduler: failed to acquire apply semaphore", "err", ctx.Err())
 		return nil
 	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 
 	if epoch != d.policySchedulerEpoch.Load() {
 		// A reconcile replaced this scheduler instance; the new instance
@@ -346,10 +345,11 @@ func (d *Daemon) heartbeatPolicySchedule(ctx context.Context, epoch uint64) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := d.applySem.Acquire(ctx, 1); err != nil {
+	permit, ok := d.acquireApplyForBackground(ctx, applyBgOpts{who: "heartbeatPolicySchedule"})
+	if !ok {
 		return
 	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 
 	if epoch != d.policySchedulerEpoch.Load() || ctx.Err() != nil {
 		return

@@ -523,10 +523,11 @@ func markResetHandoffDirtyQuiet(reason string) {
 //     applySem is released on return, but the resetting flag keeps every
 //     later writer from re-rendering during the stop window.
 func (d *Daemon) factoryReset(ctx context.Context, wipe func() error) error {
-	if err := d.applySem.Acquire(ctx, 1); err != nil {
+	permit, err := d.acquireApplyForRequest(ctx, false)
+	if err != nil {
 		return err
 	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 	d.enterResetGeneration()
 	// #18561: the HA FRR reconcile writes frr.conf after releasing applySem.
 	// It re-checks the reset flag under the FRR manager's build lock, so once

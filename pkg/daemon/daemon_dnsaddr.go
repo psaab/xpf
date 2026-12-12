@@ -206,22 +206,22 @@ func cloneDNSAnswers(in map[string]config.DNSAnswerState) map[string]config.DNSA
 // re-apply of the same generation reconciles it and a flap-back is
 // detected next tick.
 func (d *Daemon) refreshDNSOnce() {
-	if d.store == nil || d.applySem == nil {
+	if d.store == nil || !d.hasApplyLock() {
 		return
 	}
 	cfg := d.store.ActiveConfig()
 	if cfg == nil {
 		return
 	}
-	if !d.beginBackgroundApply(d.backgroundApplyCtx(), "dnsAddressRefreshSnapshot") {
+	permit, ok := d.beginBackgroundApplyLock(d.backgroundApplyCtx(), "dnsAddressRefreshSnapshot")
+	if !ok {
 		return
 	}
+	defer permit.Release()
 	if d.store.ActiveConfig() != cfg {
-		d.applySem.Release(1)
 		return
 	}
 	if !dnsBookHasNames(cfg) {
-		d.applySem.Release(1)
 		return
 	}
 	baseGeneration := d.store.ActiveConfigGeneration()
@@ -230,7 +230,7 @@ func (d *Daemon) refreshDNSOnce() {
 		before = baseline
 	}
 	refreshed := cfg.CloneForDNSRefresh()
-	d.applySem.Release(1)
+	permit.Release()
 
 	config.RefreshDNSAddressBooks(refreshed)
 	d.markDNSResolved(refreshed, cfg)
@@ -463,7 +463,8 @@ func (d *Daemon) applyDNSRefreshedConfig(base, refreshed *config.Config, baseGen
 		d.consumeDNSResolved(refreshed)
 		return false, nil
 	}
-	if !d.beginBackgroundApply(d.backgroundApplyCtx(), "dnsAddressRefresh") {
+	permit, ok := d.beginBackgroundApplyLock(d.backgroundApplyCtx(), "dnsAddressRefresh")
+	if !ok {
 		// The refresh clone is marked before this call; admission refusal
 		// must not retain that marker.
 		d.consumeDNSResolved(refreshed)
@@ -473,7 +474,7 @@ func (d *Daemon) applyDNSRefreshedConfig(base, refreshed *config.Config, baseGen
 		// Consume before releasing applySem so a superseded clone cannot
 		// remain marked for the next serialized apply.
 		d.consumeDNSResolved(refreshed)
-		d.applySem.Release(1)
+		permit.Release()
 	}()
 	// #17744: publication is gated on the authored-generation match
 	// below rather than the base pointer, because a same-generation

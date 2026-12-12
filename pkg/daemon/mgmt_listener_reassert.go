@@ -318,13 +318,11 @@ func (d *Daemon) reassertMgmtListenersOnce(ctx context.Context) {
 	if !d.mgmtListenerDown() {
 		return
 	}
-	if d.applySem == nil {
+	permit, ok := d.acquireApplyForBackground(ctx, applyBgOpts{who: "reassertMgmtListenersOnce"})
+	if !ok {
 		return
 	}
-	if err := d.applySem.Acquire(ctx, 1); err != nil {
-		return
-	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 	if !d.mgmtListenerDown() {
 		return
 	}

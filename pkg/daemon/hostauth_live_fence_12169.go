@@ -2,7 +2,6 @@
 package daemon
 
 import (
-	"context"
 	"errors"
 	"log/slog"
 
@@ -116,12 +115,11 @@ func (d *Daemon) repairStalePasswordLock12169(name string) (bool, error) {
 // closeout repair while serialized with config commits. The caller is an
 // abandoned owner, not a normal apply already holding applySem.
 func (d *Daemon) settleStaleRootPassword12169() error {
-	if d != nil && d.applySem != nil {
-		if err := d.applySem.Acquire(context.Background(), 1); err != nil {
-			return err
-		}
-		defer d.applySem.Release(1)
-	}
+	permit, _ := d.acquireApplyForTransaction(applyTxOpts{
+		who:        "settleStaleRootPassword12169",
+		nilProceed: true,
+	})
+	defer permit.Release()
 
 	live, desired := d.liveDesiredPasswordUser12169("root")
 	if !desired {

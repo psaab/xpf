@@ -191,10 +191,11 @@ func (d *Daemon) reassertFabricIPVLANOnce(ctx context.Context) {
 			len(d.fabricOverlaysOutsideMgmtVRF(cfg)) == 0) {
 		return // cheap path: nothing configured, nothing extra, nothing unbound
 	}
-	if err := d.applySem.Acquire(ctx, 1); err != nil {
+	permit, ok := d.acquireApplyForBackground(ctx, applyBgOpts{who: "reassertFabricIPVLANOnce"})
+	if !ok {
 		return // ctx cancelled (daemon shutdown) — do not reconcile.
 	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 
 	cfg := d.store.ActiveConfig()
 	if cfg == nil {

@@ -297,13 +297,14 @@ func (d *Daemon) actuateLearnedRouteRefresh(ctx context.Context) bool {
 		}
 	}
 
-	if err := d.applySem.Acquire(ctx, 1); err != nil {
+	permit, ok := d.acquireApplyForBackground(ctx, applyBgOpts{who: "republishRoutesOnce"})
+	if !ok {
 		if carveoutDirty {
 			d.routeListenerCarveoutDirty.Store(true)
 		}
 		return false
 	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 
 	cfg := d.store.ActiveConfig()
 	if cfg == nil {
@@ -487,15 +488,16 @@ type routeOverlayOutcomePublisher interface {
 // activation path additionally runs republishConnectedRG synchronously
 // (#16270) so forwarding-active is never reported ahead of the FIB.
 func (d *Daemon) scheduleConnectedRGRepublish(reason string) {
-	if d == nil || d.store == nil || d.applySem == nil || d.isResetting() {
+	if d == nil || d.store == nil || !d.hasApplyLock() || d.isResetting() {
 		return
 	}
 	ctx := d.applyCancelCtx()
 	go func() {
-		if err := d.applySem.Acquire(ctx, 1); err != nil {
+		permit, ok := d.acquireApplyForBackground(ctx, applyBgOpts{who: "scheduleConnectedRGRepublish"})
+		if !ok {
 			return
 		}
-		defer d.applySem.Release(1)
+		defer permit.Release()
 		d.republishConnectedRG(reason)
 	}()
 }
@@ -535,18 +537,19 @@ func (d *Daemon) onHelperReleasedRGs(rgIDs []int) {
 // no-attempt shapes keep their existing skip behavior and return
 // true, so they do not newly block activation (#18927).
 func (d *Daemon) republishConnectedRGSync(ctx context.Context, reason string) bool {
-	if d == nil || d.store == nil || d.applySem == nil || d.isResetting() {
+	if d == nil || d.store == nil || !d.hasApplyLock() || d.isResetting() {
 		return true
 	}
 	if _, ok := d.dataplane().(routeOverlayPublisher); !ok {
 		return true
 	}
-	if err := d.applySem.Acquire(ctx, 1); err != nil {
+	permit, err := d.acquireApplyForRequest(ctx, false)
+	if err != nil {
 		slog.Warn("HA connected-route sync republish skipped; apply semaphore unavailable",
 			"reason", reason, "err", err)
 		return false
 	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 	return d.republishConnectedRG(reason)
 }
 

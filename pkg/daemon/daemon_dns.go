@@ -583,11 +583,12 @@ func (d *Daemon) dnsInputLocked(cfg *config.Config) system.ResolvedDropinInput {
 // if it ever produces an empty merge (last lease expired, no static
 // name-server) that is a real "clear DNS".
 func (d *Daemon) reconcileDNSFromDHCP() {
-	if err := d.acquireBackgroundApplySem(); err != nil {
-		slog.Warn("DNS: failed to acquire apply lock for DHCP reconcile", "err", err)
+	permit, ok := d.acquireBackgroundApplyLock("reconcileDNSFromDHCP")
+	if !ok {
+		slog.Warn("DNS: failed to acquire apply lock for DHCP reconcile")
 		return
 	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 	// The wipe clears /etc/resolv.conf; a lease change racing the
 	// wipe-then-stop window must not re-render prior nameservers after it.
 	if d.isResetting() {

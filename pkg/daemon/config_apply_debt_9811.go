@@ -188,10 +188,11 @@ func (d *Daemon) reassertConfigApplyOnce(ctx context.Context) {
 	if d.store == nil || (!d.configApplyOwed() && !d.applyRearmReady()) {
 		return
 	}
-	if !d.beginBackgroundApply(ctx, "configApplyReassert") {
+	permit, ok := d.beginBackgroundApplyLock(ctx, "configApplyReassert")
+	if !ok {
 		return
 	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 	if !d.configApplyOwed() && !d.applyRearmReady() {
 		return
 	}

@@ -108,7 +108,7 @@ func (d *Daemon) beginTransferPreActivation(rgIDs []int) error {
 	// with no log line).
 	var epoch uint64
 	if err := func() error {
-		if d.applySem == nil {
+		if !d.hasApplyLock() {
 			if d.transferPreActivationHeld(ids) {
 				return errTransferPreActivationElectionHold
 			}
@@ -119,14 +119,14 @@ func (d *Daemon) beginTransferPreActivation(rgIDs []int) error {
 			d.testBeforeTransferPreActivateAcquire()
 		}
 		ctx, cancel := context.WithTimeout(d.applyCancelCtx(), transferPreActivateLockWait)
-		err := d.applySem.Acquire(ctx, 1)
+		permit, err := d.acquireApplyForRequest(ctx, false)
 		cancel()
 		if err != nil {
 			slog.Warn("cluster: transfer pre-activation skipped, apply semaphore busy; the transfer runs break-before-make",
 				"rgs", ids, "wait", transferPreActivateLockWait, "err", err)
 			return errTransferPreActivationLockBusy
 		}
-		defer d.applySem.Release(1)
+		defer permit.Release()
 		if d.transferPreActivationHeld(ids) {
 			return errTransferPreActivationElectionHold
 		}

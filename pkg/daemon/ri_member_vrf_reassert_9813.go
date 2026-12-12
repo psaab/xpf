@@ -73,10 +73,11 @@ func (d *Daemon) reassertRIMemberVRFOnce(ctx context.Context) {
 	if cfg := d.store.ActiveConfig(); cfg == nil || (len(d.riMembersOutsideTheirVRF(cfg)) == 0 && len(d.webMgmtStaleTenantVRFDevices()) == 0) {
 		return // cheap path: nothing configured, or every member and listener is where it belongs
 	}
-	if err := d.applySem.Acquire(ctx, 1); err != nil {
+	permit, ok := d.acquireApplyForBackground(ctx, applyBgOpts{who: "reassertRIMemberVRFOnce"})
+	if !ok {
 		return // ctx cancelled (daemon shutdown) — do not reconcile.
 	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 
 	cfg := d.store.ActiveConfig()
 	if cfg == nil {

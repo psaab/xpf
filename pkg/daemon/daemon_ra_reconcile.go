@@ -310,13 +310,11 @@ func (d *Daemon) reassertDeadRASendersOnce(ctx context.Context) {
 	if !d.raHasDeadSenders() {
 		return
 	}
-	if d.applySem == nil {
+	permit, ok := d.acquireApplyForBackground(ctx, applyBgOpts{who: "reassertDeadRASendersOnce"})
+	if !ok {
 		return
 	}
-	if err := d.applySem.Acquire(ctx, 1); err != nil {
-		return
-	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 	if !d.raHasDeadSenders() {
 		return
 	}
@@ -411,13 +409,14 @@ func (d *Daemon) standaloneRARenewLoopWithRetryInterval(ctx context.Context, ret
 // matching digest is settled here, not an assertion that an asynchronous
 // sender remains alive (#6793's dead-sender loop owns that independent retry).
 func (d *Daemon) reconcileStandaloneRAOnce(ctx context.Context) bool {
-	if d.applySem == nil {
+	if !d.hasApplyLock() {
 		return false
 	}
-	if err := d.applySem.Acquire(ctx, 1); err != nil {
+	permit, ok := d.acquireApplyForBackground(ctx, applyBgOpts{who: "reconcileStandaloneRAOnce"})
+	if !ok {
 		return ctx.Err() != nil
 	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 	return d.reconcileStandaloneRAServices("pd-renewal")
 }
 

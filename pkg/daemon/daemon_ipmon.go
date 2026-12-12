@@ -608,10 +608,11 @@ func fibPriorOnFirstAssert17068(d *Daemon) string {
 // on the next sweep if the daemon is still up, and shutdown proceeds
 // otherwise.
 func (d *Daemon) actuateRouteOverlay(ctx context.Context) bool {
-	if err := d.applySem.Acquire(ctx, 1); err != nil {
+	permit, ok := d.acquireApplyForBackground(ctx, applyBgOpts{who: "actuateRouteOverlay"})
+	if !ok {
 		return false
 	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 
 	if d.store == nil {
 		return true // nothing to actuate — converged
@@ -847,7 +848,7 @@ func (d *Daemon) reconcileIPMonGating() {
 // on daemons without ip-monitoring wiring (nil applySem/store are
 // no-ops inside reconcileIPMonGating / the semaphore guard).
 func (d *Daemon) scheduleIPMonGating(reason string) {
-	if d == nil || d.store == nil || d.applySem == nil || d.isResetting() {
+	if d == nil || d.store == nil || !d.hasApplyLock() || d.isResetting() {
 		return
 	}
 	ctx := d.applyCancelCtx()
@@ -859,13 +860,14 @@ func (d *Daemon) scheduleIPMonGating(reason string) {
 	// (0.0.26110). One reconcile after the burst reads the gate predicate at
 	// run time, so it covers every joined edge.
 	d.ipmonGateHA.schedule(frrHAReconcileDebounce, func() {
-		if err := d.applySem.Acquire(ctx, 1); err != nil {
+		permit, ok := d.acquireApplyForBackground(ctx, applyBgOpts{
+			who:         "scheduleIPMonGating",
+			retestReset: true,
+		})
+		if !ok {
 			return
 		}
-		defer d.applySem.Release(1)
-		if d.isResetting() {
-			return
-		}
+		defer permit.Release()
 		d.reconcileIPMonGating()
 		_ = reason
 	})

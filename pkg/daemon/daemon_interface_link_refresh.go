@@ -208,10 +208,11 @@ func (d *Daemon) refreshIngressFoldClosures(cfg *config.Config, resolver func(*c
 }
 
 func (d *Daemon) refreshInterfaceRowsForLink(ctx context.Context, linuxName string) (bool, error) {
-	if !d.beginBackgroundApply(ctx, "interface-link-snapshot-refresh") {
+	permit, ok := d.beginBackgroundApplyLock(ctx, "interface-link-snapshot-refresh")
+	if !ok {
 		return false, nil
 	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 	if ctx != nil && ctx.Err() != nil {
 		return false, nil
 	}

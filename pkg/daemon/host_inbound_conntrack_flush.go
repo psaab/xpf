@@ -779,20 +779,18 @@ func (d *Daemon) retryHostInboundConntrackFlushOnce(ctx context.Context) {
 	if d.hostInboundConntrackDebt.Load() == nil {
 		return
 	}
-	if d.applySem == nil {
+	permit, ok := d.acquireApplyForBackground(ctx, applyBgOpts{who: "retryHostInboundConntrackFlushOnce"})
+	if !ok {
 		return
 	}
-	if err := d.applySem.Acquire(ctx, 1); err != nil {
-		return
-	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 	req := d.hostInboundConntrackDebt.Load()
 	if req == nil {
 		return
 	}
 	slog.Info("host-inbound conntrack revocation: re-driving a failed flush (#6802)")
-	ok := d.flushDeniedHostInboundConntrack(req.views, req.unzonedV4, req.unzonedV6, req.wgListenPorts)
-	d.noteHostInboundConntrackFlush(*req, ok)
+	flushed := d.flushDeniedHostInboundConntrack(req.views, req.unzonedV4, req.unzonedV6, req.wgListenPorts)
+	d.noteHostInboundConntrackFlush(*req, flushed)
 }
 
 // HostInboundConntrackFlushFailures reports the #6802 revocation failure count

@@ -1,8 +1,6 @@
 package daemon
 
 import (
-	"context"
-	"log/slog"
 	"slices"
 
 	"github.com/psaab/xpf/pkg/cluster"
@@ -16,13 +14,11 @@ func (d *Daemon) installActiveSessionSyncZoneOwnership(ss *cluster.SessionSync) 
 	if ss == nil || d.store == nil || ss.ZoneOwnershipInstalled() {
 		return
 	}
-	if d.applySem != nil {
-		if err := d.applySem.Acquire(context.Background(), 1); err != nil {
-			slog.Warn("cluster: failed to serialize zone ownership install with config apply", "err", err)
-			return
-		}
-		defer d.applySem.Release(1)
-	}
+	permit, _ := d.acquireApplyForTransaction(applyTxOpts{
+		who:        "installActiveSessionSyncZoneOwnership",
+		nilProceed: true,
+	})
+	defer permit.Release()
 	if ss.ZoneOwnershipInstalled() {
 		return
 	}

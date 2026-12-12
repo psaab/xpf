@@ -420,12 +420,12 @@ func TestReassertTakesApplySemBeforeReadingConfig_6791(t *testing.T) {
 	if !ok {
 		t.Fatal("could not locate reassertFabricIPVLANOnce")
 	}
-	acq := strings.Index(body, "d.applySem.Acquire(")
+	acq := strings.Index(body, "d.acquireApplyForBackground(")
 	if acq < 0 {
-		t.Fatalf("reassertFabricIPVLANOnce does not acquire applySem; a tick can " +
+		t.Fatalf("reassertFabricIPVLANOnce does not acquire applySem via acquireApplyForBackground; a tick can " +
 			"then re-create an overlay a concurrent commit just removed (#4001)")
 	}
-	if !strings.Contains(body, "defer d.applySem.Release(1)") {
+	if !strings.Contains(body, "defer permit.Release()") {
 		t.Errorf("reassertFabricIPVLANOnce acquires applySem without releasing it")
 	}
 	// The config read that drives the re-creation loop must come AFTER the

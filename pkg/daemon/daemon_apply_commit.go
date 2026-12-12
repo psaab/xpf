@@ -293,17 +293,11 @@ func (d *Daemon) commitAndApply(ctx context.Context, authority configstore.Commi
 	// candidate generation is checked again by the preflight below so a
 	// concurrent edit cannot promote DNS names this pass did not refresh.
 	dnsRefreshGen := d.resolveCandidateDNSBeforeApply()
-	if err := d.applySem.Acquire(ctx, 1); err != nil {
+	permit, err := d.acquireApplyForRequest(ctx, false)
+	if err != nil {
 		return nil, err
 	}
-	semHeld := true
-	releaseSem := func() {
-		if semHeld {
-			semHeld = false
-			d.applySem.Release(1)
-		}
-	}
-	defer releaseSem()
+	defer permit.Release()
 
 	// #15055 (A32-02): re-test the bootstrap gate under applySem. The
 	// pre-Acquire check above is a TOCTOU: a commit that passed it while a
@@ -457,7 +451,7 @@ func (d *Daemon) commitAndApply(ctx context.Context, authority configstore.Commi
 	// host-inbound generation-race re-drive so a queued HA transfer
 	// pre-activation acquires applySem FIFO in between. applied already
 	// carries any #9841/#10752 response warning projection from hold #1.
-	releaseSem()
+	permit.Release()
 	if redriveCfg != nil && publishLanded && applyErr != nil &&
 		!errors.Is(applyErr, configstore.ErrCommittedNotApplied) &&
 		hasHostInboundTailGenRaceErr(applyErr) {
@@ -723,17 +717,11 @@ func (d *Daemon) syncAndApplyWithAncestry(
 	if d.testBeforeSyncApplySemAcquire != nil {
 		d.testBeforeSyncApplySemAcquire()
 	}
-	if err := d.applySem.Acquire(ctx, 1); err != nil {
+	permit, err := d.acquireApplyForRequest(ctx, true)
+	if err != nil {
 		return nil, err
 	}
-	semHeld := true
-	releaseSem := func() {
-		if semHeld {
-			semHeld = false
-			d.applySem.Release(1)
-		}
-	}
-	defer releaseSem()
+	defer permit.Release()
 
 	// #5281: reject a peer-driven sync-apply while a factory reset is in
 	// progress. SyncApply persists the peer config as active before the
@@ -1062,7 +1050,7 @@ func (d *Daemon) syncAndApplyWithAncestry(
 	applySeq := d.applyConfigSeq
 	// #18758: release hold #1 before any one-shot host-inbound generation-race
 	// re-drive so queued HA transfer pre-activation acquires applySem FIFO.
-	releaseSem()
+	permit.Release()
 	if compiled != nil && publishLanded && retErr != nil && hasHostInboundTailGenRaceErr(retErr) {
 		retErr = d.redriveHostInboundAfterGenRace(compiled, promotedGen, applySeq, appliedDigest, publishLanded, otherLocalErrs, retErr, false)
 	}
@@ -1117,17 +1105,11 @@ func (d *Daemon) commitConfirmedAndApply(ctx context.Context, authority configst
 	// #17782: resolve before applySem, preserving the rollback-discard
 	// sample above so a rollback during DNS work still fences this commit.
 	dnsRefreshGen := d.resolveCandidateDNSBeforeApply()
-	if err := d.applySem.Acquire(ctx, 1); err != nil {
+	permit, err := d.acquireApplyForRequest(ctx, false)
+	if err != nil {
 		return nil, err
 	}
-	semHeld := true
-	releaseSem := func() {
-		if semHeld {
-			semHeld = false
-			d.applySem.Release(1)
-		}
-	}
-	defer releaseSem()
+	defer permit.Release()
 
 	// #5281: reject a commit-confirmed while a factory reset is in progress
 	// (same rationale as commitAndApply — CommitConfirmed persists the candidate
@@ -1340,7 +1322,7 @@ func (d *Daemon) commitConfirmedAndApply(ctx context.Context, authority configst
 	// host-inbound generation-race re-drive so a queued HA transfer
 	// pre-activation acquires applySem FIFO in between. applied already
 	// carries any #9841/#10752 response warning projection from hold #1.
-	releaseSem()
+	permit.Release()
 	if redriveCfg != nil && publishLanded && applyErr != nil &&
 		!errors.Is(applyErr, configstore.ErrCommittedNotApplied) &&
 		hasHostInboundTailGenRaceErr(applyErr) {
@@ -1401,35 +1383,19 @@ func (d *Daemon) executeConfirmedRollback(gen uint64) {
 	if pending && config.HasDNSNames(sampledTarget) {
 		refreshedTarget = config.RefreshDNSForPreflight(sampledTarget)
 	}
-	_ = d.applySem.Acquire(context.Background(), 1)
-	semHeld := true
-	releaseSem := func() {
-		if semHeld {
-			semHeld = false
-			d.applySem.Release(1)
-		}
-	}
-	defer releaseSem()
-
-	// #15054/#6788: a shutdown-fenced daemon must not run this transaction's
-	// unconditional apply. This callback previously acquired applySem with
-	// context.Background() and applied with context.Background() below,
-	// escaping the fence entirely — an uncancellable full apply into a
-	// half-torn-down daemon that shutdown had to join. The store has not
-	// been promoted yet at this point, so refusing leaves no divergence;
-	// the next boot re-derives the confirm window and re-applies in full.
-	if d.applyFencedForBackground() {
-		slog.Info("shutdown: refusing commit-confirmed rollback apply; the daemon is stopping",
-			"issue", "#15054")
+	// #15054/#6788 and #5281: acquireApplyForTransaction re-tests the shutdown
+	// fence before/after Acquire and checks isResetting under the permit before
+	// PromoteRollback can persist or re-apply.
+	permit, ok := d.acquireApplyForTransaction(applyTxOpts{
+		who:         "executeConfirmedRollback",
+		retestFence: true,
+		retestReset: true,
+		nilProceed:  false,
+	})
+	if !ok {
 		return
 	}
-
-	// #5281: a confirm-timeout rollback that fires after a factory reset wipe
-	// would PromoteRollback (re-persisting the SSOT) and re-apply the rolled-back
-	// config, re-rendering secrets. Skip it — the daemon is being wiped/stopped.
-	if d.isResetting() {
-		return
-	}
+	defer permit.Release()
 	// Pre-rollback active config (the abandoned unconfirmed config, C2) for the
 	// #4234 deletion-clear: a rollback that removes a policy the abandoned commit
 	// added must drop that policy's sessions, same as any commit.
@@ -1667,7 +1633,7 @@ func (d *Daemon) executeConfirmedRollback(gen uint64) {
 	}
 	// #18758: release the rollback's applySem hold BEFORE any one-shot
 	// host-inbound generation-race re-drive.
-	releaseSem()
+	permit.Release()
 	if !out.fatal && publishLanded && redriveCfg != nil && hasHostInboundTailGenRaceErr(out.localErr) {
 		_ = d.redriveHostInboundAfterGenRace(redriveCfg, promotedGen, applySeq, appliedDigest, publishLanded, otherLocalErrs, out.localErr, true)
 	}

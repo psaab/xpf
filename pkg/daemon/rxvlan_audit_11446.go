@@ -393,16 +393,14 @@ func isAuditableRxVlanParent(
 }
 
 func (d *Daemon) rxVlanAuditParents(ctx context.Context) ([]string, error) {
-	if d == nil || d.store == nil || d.applySem == nil {
+	if d == nil || d.store == nil || !d.hasApplyLock() {
 		return nil, nil
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := d.applySem.Acquire(ctx, 1); err != nil {
+	permit, err := d.acquireApplyForRequest(ctx, false)
+	if err != nil {
 		return nil, err
 	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 
 	parents := d.rxVlanAuditParentsLocked()
 	out := make([]string, 0, len(parents))
@@ -414,7 +412,7 @@ func (d *Daemon) rxVlanAuditParents(ctx context.Context) ([]string, error) {
 }
 
 func (d *Daemon) rxVlanAuditOnce(ctx context.Context, onlyName string, state *rxVlanAuditState) error {
-	if d == nil || d.store == nil || d.applySem == nil {
+	if d == nil || d.store == nil || !d.hasApplyLock() {
 		return nil
 	}
 	if ctx == nil {
@@ -538,19 +536,17 @@ func (d *Daemon) rxVlanAuditOnce(ctx context.Context, onlyName string, state *rx
 }
 
 func (d *Daemon) quarantineRxVlanBinding(ctx context.Context, parent string, state *rxVlanAuditState) (bool, error) {
-	if d == nil || d.applySem == nil {
+	if !d.hasApplyLock() {
 		return false, errors.New("rxvlan quarantine: apply semaphore unavailable")
 	}
 	if state == nil {
 		state = newRxVlanAuditState()
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := d.applySem.Acquire(ctx, 1); err != nil {
+	permit, err := d.acquireApplyForRequest(ctx, false)
+	if err != nil {
 		return false, fmt.Errorf("rxvlan quarantine: acquire apply semaphore: %w", err)
 	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 	markQuarantined := func() {
 		if state.quarantined == nil {
 			state.quarantined = make(map[string]bool)

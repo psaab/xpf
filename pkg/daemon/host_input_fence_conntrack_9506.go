@@ -243,13 +243,14 @@ func (d *Daemon) noteHostInputFenceConntrack(req hostInputFenceConntrackRequest,
 }
 
 func (d *Daemon) retryHostInputFenceConntrackFlushOnce(ctx context.Context) {
-	if d == nil || d.hostInputFenceConntrackDebt.Load() == nil || d.applySem == nil {
+	if d == nil || d.hostInputFenceConntrackDebt.Load() == nil {
 		return
 	}
-	if err := d.applySem.Acquire(ctx, 1); err != nil {
+	permit, ok := d.acquireApplyForBackground(ctx, applyBgOpts{who: "retryHostInputFenceConntrackFlushOnce"})
+	if !ok {
 		return
 	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 	req := d.hostInputFenceConntrackDebt.Load()
 	if req == nil {
 		return

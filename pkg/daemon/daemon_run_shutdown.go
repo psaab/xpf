@@ -259,31 +259,6 @@ func newShutdownApplyContext() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), applyCloseoutDrainTimeout)
 }
 
-// acquireApplySemForShutdown provides a one-shot bounded acquire for callers
-// outside the ordered shutdown sequence.
-func (d *Daemon) acquireApplySemForShutdown() (bool, error) {
-	ctx, cancel := newShutdownApplyContext()
-	defer cancel()
-	return d.acquireApplySemForShutdownContext(ctx)
-}
-
-// acquireApplySemForShutdownContext uses the same shutdown deadline at every
-// ordered call site. After it expires, only a nonblocking acquire is attempted
-// so a later teardown step can still proceed if the permit has become free.
-func (d *Daemon) acquireApplySemForShutdownContext(ctx context.Context) (bool, error) {
-	if d.applySem == nil {
-		return false, nil
-	}
-	if err := ctx.Err(); err != nil {
-		if d.applySem.TryAcquire(1) {
-			return true, nil
-		}
-		return false, err
-	}
-	err := d.applySem.Acquire(ctx, 1)
-	return err == nil, err
-}
-
 // slogShutdownDrainTimeout bounds the orderly drain of the async syslog
 // writer at daemon exit (#16083 fold): queued records get at most this budget
 // (further clamped to the remaining shutdownTotalBudget, #19108) to reach a
@@ -427,9 +402,9 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	if d.applyCancel != nil {
 		// #5643 (M35): drain applySem so an in-flight promoted apply completes
 		// its bounded nft/login host-authorization closeout before teardown.
-		if d.applySem != nil {
-			if acquired, err := d.acquireApplySemForShutdownContext(shutdownApplyCtx); acquired {
-				d.applySem.Release(1)
+		if d.hasApplyLock() {
+			if permit, err := d.acquireApplyForShutdown(shutdownApplyCtx); permit.Held() {
+				permit.Release()
 				budget.observe("apply-sem-drain", true)
 			} else {
 				slog.Warn("shutdown: timed out draining in-flight apply before teardown; "+

@@ -96,10 +96,11 @@ func (d *Daemon) recheckHostKernelTruth15264(now time.Time) {
 	if d == nil || nftInst() == nil {
 		return
 	}
-	if err := d.applySem.Acquire(d.applyCancelCtx(), 1); err != nil {
+	permit, ok := d.acquireApplyForBackground(d.applyCancelCtx(), applyBgOpts{who: "recheckHostKernelTruth15264"})
+	if !ok {
 		return
 	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 	drift := false
 	var unreadable []error
 

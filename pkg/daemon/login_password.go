@@ -2,7 +2,6 @@
 package daemon
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -670,23 +669,23 @@ func (d *Daemon) deprovisionLoginUser(name string) (retErr error) {
 			releaseApply()
 		}
 	}()
-	acquireApply := func() error {
-		if releaseApply != nil || d == nil || d.applySem == nil {
-			return nil
+	acquireApply := func() {
+		if releaseApply != nil {
+			return
 		}
 		// A normal applier already holds applySem and never deprovisions a
 		// user its active config desires. Only a stale owner can reach this
 		// restore branch, so this acquisition cannot re-enter the semaphore.
-		if err := d.applySem.Acquire(context.Background(), 1); err != nil {
-			return err
+		permit, _ := d.acquireApplyForTransaction(applyTxOpts{
+			who:        "restoreLiveLogin",
+			nilProceed: true,
+		})
+		if permit.Held() {
+			releaseApply = permit.Release
 		}
-		releaseApply = func() { d.applySem.Release(1) }
-		return nil
 	}
 	restoreLiveLogin := func() error {
-		if err := acquireApply(); err != nil {
-			return err
-		}
+		acquireApply()
 		live := d.liveConfig12169()
 		if live == nil || live.System.Login == nil {
 			return nil
@@ -1020,12 +1019,13 @@ func (d *Daemon) deprovisionLoginUser(name string) (retErr error) {
 // appliers holding applySem cannot deprovision a user their active config
 // desires. The caller retains the returned permit through provenance cleanup.
 func (d *Daemon) settleStaleLoginPassword12169(name string, uid int, repairedHash string, preRepair string, preOK bool) (config.LoginUser, bool, func(), error) {
+	permit, _ := d.acquireApplyForTransaction(applyTxOpts{
+		who:        "settleStaleLoginPassword12169",
+		nilProceed: true,
+	})
 	var release func()
-	if d != nil && d.applySem != nil {
-		if err := d.applySem.Acquire(context.Background(), 1); err != nil {
-			return config.LoginUser{}, false, nil, err
-		}
-		release = func() { d.applySem.Release(1) }
+	if permit.Held() {
+		release = permit.Release
 	}
 
 	live, desired := d.liveDesiredLoginUser12169(name)

@@ -1,7 +1,6 @@
 package daemon
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -149,29 +148,22 @@ func (d *Daemon) applySystemLogin(cfg *config.Config) (err error) {
 		return seamErr
 	}
 	fail := func(e error) { err = errors.Join(err, e) }
-	var releaseApply func()
-	defer func() {
-		if releaseApply != nil {
-			releaseApply()
-		}
-	}()
-	acquireApply := func() error {
-		if releaseApply != nil || d == nil || d.applySem == nil {
-			return nil
+	var permit applyPermit
+	defer permit.Release()
+	acquireApply := func() {
+		if permit.Held() {
+			return
 		}
 		// A normal apply holds applySem and runs cfg == live, so a keyed user
 		// takes the write path and cannot reach this restore. Only a stale
 		// owner blocks here; it cannot re-enter the permit.
-		if err := d.applySem.Acquire(context.Background(), 1); err != nil {
-			return err
-		}
-		releaseApply = func() { d.applySem.Release(1) }
-		return nil
+		permit, _ = d.acquireApplyForTransaction(applyTxOpts{
+			who:        "restoreLiveLoginKeys",
+			nilProceed: true,
+		})
 	}
 	restoreLiveLoginKeys := func(name string) error {
-		if err := acquireApply(); err != nil {
-			return err
-		}
+		acquireApply()
 		live, ok := d.liveDesiredLoginUser12169(name)
 		if !ok || len(live.SSHKeys) == 0 {
 			return nil
@@ -645,29 +637,22 @@ func (d *Daemon) reconcileSudoers(cfg *config.Config) (err error) {
 		return seamErr
 	}
 	fail := func(e error) { err = errors.Join(err, e) }
-	var releaseApply func()
-	defer func() {
-		if releaseApply != nil {
-			releaseApply()
-		}
-	}()
-	acquireApply := func() error {
-		if releaseApply != nil || d == nil || d.applySem == nil {
-			return nil
+	var permit applyPermit
+	defer permit.Release()
+	acquireApply := func() {
+		if permit.Held() {
+			return
 		}
 		// A normal apply holds applySem and runs cfg == live, so a desired
 		// grant is in this call's desired set and cannot reach this restore.
 		// Only a stale owner blocks here; it cannot re-enter the permit.
-		if err := d.applySem.Acquire(context.Background(), 1); err != nil {
-			return err
-		}
-		releaseApply = func() { d.applySem.Release(1) }
-		return nil
+		permit, _ = d.acquireApplyForTransaction(applyTxOpts{
+			who:        "restoreLiveSudoersGrant",
+			nilProceed: true,
+		})
 	}
 	restoreLiveSudoersGrant := func(user string) error {
-		if err := acquireApply(); err != nil {
-			return err
-		}
+		acquireApply()
 		live := d.liveConfig12169()
 		if live == nil || !d.liveDesiredSudoersGrant12169(user) {
 			return nil
@@ -1479,29 +1464,22 @@ func (d *Daemon) applyRootAuth(cfg *config.Config) (retErr error) {
 	if seamErr := checkHostAuthSeam14969(); seamErr != nil {
 		return seamErr
 	}
-	var releaseApply func()
-	defer func() {
-		if releaseApply != nil {
-			releaseApply()
-		}
-	}()
-	acquireApply := func() error {
-		if releaseApply != nil || d == nil || d.applySem == nil {
-			return nil
+	var permit applyPermit
+	defer permit.Release()
+	acquireApply := func() {
+		if permit.Held() {
+			return
 		}
 		// A normal apply holds applySem and runs cfg == live, so configured
 		// root keys take the write path above this restore. Only a stale
 		// owner reaches this branch with live keys desired.
-		if err := d.applySem.Acquire(context.Background(), 1); err != nil {
-			return err
-		}
-		releaseApply = func() { d.applySem.Release(1) }
-		return nil
+		permit, _ = d.acquireApplyForTransaction(applyTxOpts{
+			who:        "restoreLiveRootAuth",
+			nilProceed: true,
+		})
 	}
 	restoreLiveRootAuth := func() error {
-		if err := acquireApply(); err != nil {
-			return err
-		}
+		acquireApply()
 		live := d.liveConfig12169()
 		if live == nil || live.System.RootAuthentication == nil ||
 			len(live.System.RootAuthentication.SSHKeys) == 0 {

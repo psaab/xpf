@@ -664,12 +664,12 @@ func TestRIMemberReassertTakesApplySemBeforeActing_9813(t *testing.T) {
 	if !ok {
 		t.Fatal("could not locate reassertRIMemberVRFOnce")
 	}
-	acq := strings.Index(body, "d.applySem.Acquire(")
+	acq := strings.Index(body, "d.acquireApplyForBackground(")
 	if acq < 0 {
-		t.Fatalf("reassertRIMemberVRFOnce does not acquire applySem; a tick can then bind a member a " +
+		t.Fatalf("reassertRIMemberVRFOnce does not acquire applySem via acquireApplyForBackground; a tick can then bind a member a " +
 			"concurrent commit just removed from its instance (#4001)")
 	}
-	if !strings.Contains(body, "defer d.applySem.Release(1)") {
+	if !strings.Contains(body, "defer permit.Release()") {
 		t.Errorf("reassertRIMemberVRFOnce acquires applySem without releasing it")
 	}
 	act := strings.Index(body, "d.rebindRIMembersOutsideTheirVRF(")

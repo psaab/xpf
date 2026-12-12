@@ -102,10 +102,11 @@ func (d *Daemon) stampDigestIfConvergedUnderSem(err error, digest string) bool {
 func (d *Daemon) applyConfig(cfg *config.Config) {
 	cfg = d.resolveDNSBeforeApply(cfg)
 	defer d.consumeDNSResolved(cfg)
-	if !d.beginBackgroundApply(d.backgroundApplyCtx(), "applyConfig") {
+	permit, ok := d.beginBackgroundApplyLock(d.backgroundApplyCtx(), "applyConfig")
+	if !ok {
 		return
 	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 	d.applyConfigUnderSem(cfg)
 }
 
@@ -132,103 +133,6 @@ func (d *Daemon) backgroundApplyCtx() context.Context {
 		return d.backgroundApplyContext
 	}
 	return context.Background()
-}
-
-// acquireBackgroundApplySem serializes non-full-config background work that
-// runs from a DHCP lease callback. It uses the same cancellable admission and
-// fence re-test as beginBackgroundApply, returning context.Canceled when
-// shutdown won before the work acquired the semaphore.
-func (d *Daemon) acquireBackgroundApplySem() error {
-	if d.applyFencedForBackground() {
-		return context.Canceled
-	}
-	ctx := d.backgroundApplyCtx()
-	if err := d.applySem.Acquire(ctx, 1); err != nil {
-		return err
-	}
-	if ctx.Err() != nil || d.applyFencedForBackground() {
-		d.applySem.Release(1)
-		return context.Canceled
-	}
-	return nil
-}
-
-// beginBackgroundApply is the single gate every BACKGROUND full-config apply
-// passes through (#6788): the DHCP lease-change callback, the dynamic-feed
-// publication path, the config-poll / boot / rollback appliers. It reports
-// whether the caller may proceed; when it returns true the caller holds
-// d.applySem and MUST release it. The supplied context bounds the semaphore
-// wait; the daemon background context is used for shutdown-sensitive callers.
-//
-// One helper rather than three copies of the check. The three background entry
-// points (applyConfig, applyActiveConfig, applyActiveConfigResult) are a family
-// that must agree — a background applier that skips the fence is exactly the
-// defect this closes — and a shared predicate cannot drift the way three
-// hand-written guards can.
-//
-// The fence is tested TWICE, and the second test is the load-bearing one. A
-// background applier can already be BLOCKED on applySem behind an in-flight
-// apply when shutdown fences; checking only before the acquire lets it through
-// the instant that apply releases, which is precisely the moment the shutdown
-// drain is waiting for. Re-testing after the acquire closes that window, so a
-// waiter cannot inherit the semaphore the drain just freed.
-//
-// #9884: the same gate also refuses while in bootstrap mode. A compile-failed
-// Load can heal ActiveConfig to a non-nil rollback target while still
-// reporting ErrConfigCompile, so "an active compiled config exists" no longer
-// implies "safe to reconcile": a feed refresh, DHCP lease change, or
-// config-poll apply would otherwise reach the bootstrap-exit block in
-// applyConfigLocked and take over interfaces/dataplane with no commit or sync.
-// The AUTHORIZED bootstrap exits (commit, commitConfirmed, syncAndApply,
-// executeConfirmedRollback) acquire applySem directly and never pass through
-// this gate, so they are unaffected. Both predicates are tested twice: a
-// waiter parked on applySem while the holder rolls the daemon back to
-// bootstrap must not apply behind it.
-func (d *Daemon) beginBackgroundApply(ctx context.Context, who string) bool {
-	if ctx == nil {
-		ctx = d.backgroundApplyCtx()
-	}
-	if d.applyFencedForBackground() {
-		slog.Info("shutdown: refusing background config apply; the daemon is stopping",
-			"caller", who, "issue", "#6788")
-		return false
-	}
-	if d.inBootstrap() {
-		slog.Info("bootstrap: refusing background config apply; takeover stays suppressed until an authorized recovery transition (commit, sync, rollback)",
-			"caller", who, "issue", "#9884")
-		return false
-	}
-	if err := d.applySem.Acquire(ctx, 1); err != nil {
-		slog.Info("shutdown: background config apply acquire cancelled; the daemon is stopping",
-			"caller", who, "issue", "#17018")
-		return false
-	}
-	if ctx.Err() != nil {
-		d.applySem.Release(1)
-		return false
-	}
-	if d.applyFencedForBackground() {
-		// Fenced while we waited: the apply we queued behind was the last one,
-		// and the shutdown drain is what freed this semaphore. Hand it straight
-		// back rather than becoming the apply that runs after the drain.
-		d.applySem.Release(1)
-		slog.Info("shutdown: refusing background config apply; the daemon began stopping "+
-			"while this applier waited for the apply lock",
-			"caller", who, "issue", "#6788")
-		return false
-	}
-	if d.inBootstrap() {
-		// Entered bootstrap while we waited: the transition that flipped it
-		// (a rollback to the safe state) already determined this generation
-		// must not take over. Hand the semaphore straight back rather than
-		// applying behind it.
-		d.applySem.Release(1)
-		slog.Info("bootstrap: refusing background config apply; the daemon entered bootstrap "+
-			"while this applier waited for the apply lock",
-			"caller", who, "issue", "#9884")
-		return false
-	}
-	return true
 }
 
 // applyActiveConfig applies whatever config is ACTIVE at the moment the apply
@@ -271,10 +175,11 @@ func (d *Daemon) applyActiveConfig() {
 	// Resolve outside applySem on a clone if pre is published (#16601).
 	resolved := d.resolveDNSBeforeApply(pre)
 	defer d.consumeDNSResolved(resolved)
-	if !d.beginBackgroundApply(d.backgroundApplyCtx(), "applyActiveConfig") {
+	permit, ok := d.beginBackgroundApplyLock(d.backgroundApplyCtx(), "applyActiveConfig")
+	if !ok {
 		return
 	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 	cfg := d.store.ActiveConfig()
 	if cfg == nil {
 		return
@@ -322,10 +227,11 @@ func (d *Daemon) applyActiveConfigResultWithFeedCallbackGuard(feedCallback bool)
 	}
 	resolved := d.resolveDNSBeforeApply(pre)
 	defer d.consumeDNSResolved(resolved)
-	if !d.beginBackgroundApply(d.backgroundApplyCtx(), "applyActiveConfigResult") {
+	permit, ok := d.beginBackgroundApplyLock(d.backgroundApplyCtx(), "applyActiveConfigResult")
+	if !ok {
 		return nil
 	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 	if feedCallback {
 		// #17741: a feed callback can pass its fast-path check before rollback
 		// preflight marks the target install, then wait here for applySem.

@@ -339,7 +339,7 @@ func (d *Daemon) holdIpsecHostInputFenceForDivertTransition(extraMasters []strin
 // transitions into the kernel overlay. It is called by the joined S4
 // supervisor loop and serializes nft install/retire through applySem.
 func (d *Daemon) reconcileIpsecHostInputFence(ctx context.Context) {
-	if d == nil || d.ipsecS4 == nil || d.store == nil || d.applySem == nil {
+	if d == nil || d.ipsecS4 == nil || d.store == nil || !d.hasApplyLock() {
 		return
 	}
 	permit := d.ipsecS4.loadPermit()
@@ -360,10 +360,11 @@ func (d *Daemon) reconcileIpsecHostInputFence(ctx context.Context) {
 	if permit.state == ipsecPermitOpen && d.ipsecOverlay.Load() == nil {
 		return
 	}
-	if err := d.applySem.Acquire(ctx, 1); err != nil {
+	lockPermit, ok := d.acquireApplyForBackground(ctx, applyBgOpts{who: "reconcileIpsecHostInputFence"})
+	if !ok {
 		return
 	}
-	defer d.applySem.Release(1)
+	defer lockPermit.Release()
 
 	permit = d.ipsecS4.loadPermit()
 	if permit == nil {

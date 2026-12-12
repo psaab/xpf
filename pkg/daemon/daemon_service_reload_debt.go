@@ -456,18 +456,18 @@ func (d *Daemon) reassertServiceReloadDebtOnce(ctx context.Context) {
 	if !d.serviceReloadDebtOutstanding() {
 		return // cheap path: nothing owed
 	}
-	if d.applySem == nil {
-		return
+	// Re-check resetting and shutdown fence under applySem: factoryReset and
+	// shutdown fence release applySem after marking resetting/fenced while
+	// ActiveConfig() may still be in RAM.
+	permit, ok := d.acquireApplyForBackground(ctx, applyBgOpts{
+		who:         "reassertServiceReloadDebtOnce",
+		retestFence: true,
+		retestReset: true,
+	})
+	if !ok {
+		return // ctx cancelled, resetting, or fenced — do not reload.
 	}
-	if err := d.applySem.Acquire(ctx, 1); err != nil {
-		return // ctx cancelled (daemon shutdown) — do not reload.
-	}
-	defer d.applySem.Release(1)
-	// Re-check under applySem: factoryReset and shutdown fence release applySem
-	// after marking resetting/fenced while ActiveConfig() may still be in RAM.
-	if d.isResetting() || d.applyFencedForBackground() {
-		return
-	}
+	defer permit.Release()
 
 	// #19524: re-drive SSH known-hosts convergence (revocation/rotation/fsync)
 	// before any other debt so remote config archival unblocks as soon as trust

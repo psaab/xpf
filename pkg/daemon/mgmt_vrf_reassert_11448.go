@@ -63,10 +63,11 @@ func (d *Daemon) reassertMgmtVRFOnce(ctx context.Context) {
 	if !missing && len(drifted) == 0 && !bindingChanged && !fab1Ready && !snmpNeedsIndexReconcile && !webMgmtNeedsVRFRebind && !hbOwed {
 		return
 	}
-	if err := d.applySem.Acquire(ctx, 1); err != nil {
+	permit, ok := d.acquireApplyForBackground(ctx, applyBgOpts{who: "reassertMgmtVRFOnce"})
+	if !ok {
 		return
 	}
-	defer d.applySem.Release(1)
+	defer permit.Release()
 
 	// #15223: re-create a deleted vrf-mgmt before deriving drift, so the
 	// bind pass below runs against the new device index in the same tick.

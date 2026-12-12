@@ -137,15 +137,18 @@ func (d *Daemon) redriveHostInboundAfterGenRace(
 	if d.testBeforeHostInboundGenRaceRedrive != nil {
 		d.testBeforeHostInboundGenRaceRedrive()
 	}
-	if d.applySem != nil {
-		if err := d.applySem.Acquire(d.applyCancelCtx(), 1); err != nil {
-			return origErr
-		}
-		defer d.applySem.Release(1)
-	}
-	if d.isResetting() || d.applyFencedForBackground() || d.inBootstrap() || d.applyCancelCtx().Err() != nil {
+	permit, ok := d.acquireApplyForBackground(d.applyCancelCtx(), applyBgOpts{
+		who:             "redriveHostInboundOnGenRace18758",
+		retestFence:     true,
+		retestBootstrap: true,
+		retestReset:     true,
+		retestCtx:       true,
+		nilProceed:      true,
+	})
+	if !ok {
 		return origErr
 	}
+	defer permit.Release()
 	if d.applyConfigSeq != capturedApplySeq {
 		slog.Info("host-inbound generation-race re-drive skipped: interleaved config apply ran",
 			"promoted_gen", promotedGen, "captured_seq", capturedApplySeq, "current_seq", d.applyConfigSeq, "issue", "#18758")
