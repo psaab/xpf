@@ -282,6 +282,7 @@ fn live_routed_snat_pair(forwarding: &ForwardingState, now_ns: u64) -> SessionTa
         install_table_check: 0,
     };
     let fwd_metadata = SessionMetadata {
+        peer_egress_ifindex: None,
         forward_wire_alias_origin: false,
         ingress_zone: forwarding.zone_name_to_id["lan"],
         egress_zone: forwarding.zone_name_to_id["wan"],
@@ -1205,6 +1206,7 @@ fn demotion_window_type_constrained_icmp_owner_hit_judges_stored_egress_18637() 
         install_table_check: 0,
     };
     let fwd_metadata = SessionMetadata {
+        peer_egress_ifindex: None,
         forward_wire_alias_origin: false,
         ingress_zone: owner_fwd.zone_name_to_id["lan"],
         egress_zone: owner_fwd.zone_name_to_id["wan"],
@@ -1420,6 +1422,7 @@ fn demotion_window_ipv6_snat_parity_and_withdrawal_18637() {
             install_table_check: 0,
         };
         let fwd_metadata = SessionMetadata {
+            peer_egress_ifindex: None,
             forward_wire_alias_origin: false,
             ingress_zone: owner_fwd.zone_name_to_id["lan"],
             egress_zone: owner_fwd.zone_name_to_id["wan"],

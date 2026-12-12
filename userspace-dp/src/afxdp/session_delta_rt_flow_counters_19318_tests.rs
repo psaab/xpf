@@ -54,6 +54,7 @@ fn snat_decision(nat_src_port: u16) -> SessionDecision {
 
 fn base_metadata(is_reverse: bool) -> SessionMetadata {
     SessionMetadata {
+        peer_egress_ifindex: None,
         ingress_zone: if is_reverse { 2 } else { 1 },
         egress_zone: if is_reverse { 1 } else { 2 },
         ingress_zone_check: 0,

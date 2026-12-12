@@ -65,7 +65,7 @@ fn decision(nat: NatDecision) -> SessionDecision {
 }
 
 fn metadata(is_reverse: bool) -> SessionMetadata {
-    SessionMetadata { forward_wire_alias_origin: false, ingress_zone: if is_reverse { 2 } else { 1 },
+    SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: if is_reverse { 2 } else { 1 },
     egress_zone: if is_reverse { 1 } else { 2 },
     ingress_zone_check: 0,
     egress_zone_check: 0,

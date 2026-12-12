@@ -72,7 +72,7 @@ fn golden_decision() -> SessionDecision {
 }
 
 fn golden_metadata() -> SessionMetadata {
-    SessionMetadata { forward_wire_alias_origin: false, ingress_zone: 301,
+    SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: 301,
     egress_zone: 1001,
     ingress_zone_check: 0,
     egress_zone_check: 0,

@@ -96,6 +96,7 @@ fn session_meta(is_reverse: bool) -> SessionMetadata {
         (TEST_WAN_ZONE_ID, TEST_LAN_ZONE_ID)
     };
     SessionMetadata {
+        peer_egress_ifindex: None,
         forward_wire_alias_origin: false,
         ingress_zone,
         egress_zone,

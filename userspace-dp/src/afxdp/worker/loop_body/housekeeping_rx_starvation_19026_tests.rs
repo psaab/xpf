@@ -55,6 +55,7 @@ fn decision_19026() -> SessionDecision {
 
 fn metadata_19026() -> SessionMetadata {
     SessionMetadata {
+        peer_egress_ifindex: None,
         forward_wire_alias_origin: false,
         ingress_zone: 1,
         egress_zone: 2,

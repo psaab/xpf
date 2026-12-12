@@ -71,7 +71,7 @@ fn forwarding(lan_a_moved_to_dmz: bool) -> ForwardingState {
 }
 
 fn session(zone: u32, ingress_ifindex: i32, vlan: u16, is_reverse: bool) -> SessionMetadata {
-    SessionMetadata { forward_wire_alias_origin: false, ingress_zone: zone,
+    SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: zone,
     egress_zone: if is_reverse {
         TEST_LAN_ZONE_ID
     } else {

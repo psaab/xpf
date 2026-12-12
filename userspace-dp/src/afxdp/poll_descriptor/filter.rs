@@ -4330,7 +4330,7 @@ mod filter_log_egress_zone_tests {
                 install_table_domain: 0,
                 install_table_check: 0,
             };
-            let metadata = SessionMetadata { forward_wire_alias_origin: false, ingress_zone: TEST_LAN_ZONE_ID,
+            let metadata = SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: TEST_LAN_ZONE_ID,
             // #4983: mirror the frame's own ingress binding (`meta`
             // above), which is what the production install sites stamp.
             // Untagged, hence vlan id 0.

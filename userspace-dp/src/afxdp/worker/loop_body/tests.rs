@@ -57,7 +57,7 @@ mod flow_cache_invalidation_tests {
     }
 
     fn reap_metadata() -> SessionMetadata {
-        SessionMetadata { forward_wire_alias_origin: false, ingress_zone: 1,
+        SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: 1,
         egress_zone: 2,
         ingress_zone_check: 0,
         egress_zone_check: 0,
@@ -3008,7 +3008,7 @@ mod gc_reap_source_nat_release_tests_6901 {
     }
 
     fn metadata() -> SessionMetadata {
-        SessionMetadata { forward_wire_alias_origin: false, ingress_zone: 1,
+        SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: 1,
         egress_zone: 2,
         ingress_zone_check: 0,
         egress_zone_check: 0,
@@ -3227,7 +3227,7 @@ mod gc_reap_nat64_release_tests_7740 {
     }
 
     fn metadata() -> crate::session::SessionMetadata {
-        crate::session::SessionMetadata { forward_wire_alias_origin: false,
+        crate::session::SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false,
             ingress_zone: 1,
             egress_zone: 2,
             ingress_zone_check: 0,
@@ -3586,6 +3586,7 @@ mod expiry_resync_lossless_wait_18780_tests {
 
     fn metadata_in_rg(is_reverse: bool, owner_rg_id: i32) -> SessionMetadata {
         SessionMetadata {
+            peer_egress_ifindex: None,
             forward_wire_alias_origin: false,
             ingress_zone: 1,
             egress_zone: 2,

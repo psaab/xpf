@@ -1753,6 +1753,7 @@ mod reply_reverse_guards_19164 {
                 install_table_check: 0,
             },
             SessionMetadata {
+                peer_egress_ifindex: None,
                 forward_wire_alias_origin: false,
                 ingress_zone: 2,
                 egress_zone: 1,
@@ -1859,6 +1860,7 @@ mod reply_reverse_guards_19164 {
                 install_table_check: 0,
             },
             SessionMetadata {
+                peer_egress_ifindex: None,
                 forward_wire_alias_origin: false,
                 ingress_zone: 1,
                 egress_zone: 2,
@@ -1967,6 +1969,7 @@ mod reply_reverse_guards_19164 {
             install_table_check: 0,
         };
         let fwd_meta = SessionMetadata {
+            peer_egress_ifindex: None,
             forward_wire_alias_origin: false,
             ingress_zone: 1,
             egress_zone: 2,

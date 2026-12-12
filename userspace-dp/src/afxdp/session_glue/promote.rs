@@ -697,7 +697,7 @@ fn reverse_hit_forward_partner(
     };
     // Judge the row that will flip, which a materialize above may have just
     // installed: still the forward half of this pair, still owned here.
-    let Some((forward_decision, forward_metadata, _)) = sessions.entry_with_origin(forward_key)
+    let Some((forward_decision, mut forward_metadata, _)) = sessions.entry_with_origin(forward_key)
     else {
         return ForwardPartner::Alone;
     };
@@ -720,6 +720,11 @@ fn reverse_hit_forward_partner(
     let Some(mut forward_entry) = sessions.synced_entry_for(forward_key) else {
         return ForwardPartner::Alone;
     };
+    // #19187: promotion to `SharedPromote` transitions ownership locally;
+    // clear peer-reported egress provenance on both the worker row and
+    // published/replicated shared entry.
+    forward_metadata.peer_egress_ifindex = None;
+    forward_entry.metadata.peer_egress_ifindex = None;
     forward_entry.origin = SessionOrigin::SharedPromote;
     ForwardPartner::Pair(
         forward_decision,
@@ -1090,6 +1095,11 @@ fn promote_synced_session_with_conntrack(
     // (`apply_deferred_shared_materialization`). Before #19175 the install
     // stamped the close itself and nothing replayed it, so the strip here was
     // moot and the close never reached the companion or the HA peer.
+    let orig_peer_egress_ifindex = promoted.peer_egress_ifindex;
+    // #19187: clear peer-reported egress provenance on promotion to
+    // `SharedPromote`; restore on `FlipDeclined` so an unpromoted row keeps
+    // its metadata untouched.
+    promoted.peer_egress_ifindex = None;
     if !sessions.promote_synced_with_origin(SessionUpdate {
         key,
         decision,
@@ -1100,6 +1110,7 @@ fn promote_synced_session_with_conntrack(
         tcp_flags,
         ack,
     }) {
+        promoted.peer_egress_ifindex = orig_peer_egress_ifindex;
         return (promoted, SyncedPromotion::FlipDeclined);
     }
     // #17058: build from the live row via the one shared construction,

@@ -136,6 +136,7 @@ fn sessions_with_blue_reverse() -> SessionTable {
     };
     let reverse_key = crate::session::reverse_session_key(&forward_key, NatDecision::default());
     let metadata = |is_reverse: bool| SessionMetadata {
+        peer_egress_ifindex: None,
         forward_wire_alias_origin: false,
         ingress_zone: if is_reverse { TEST_WAN_ZONE_ID } else { TEST_LAN_ZONE_ID },
         egress_zone: if is_reverse { TEST_LAN_ZONE_ID } else { TEST_WAN_ZONE_ID },

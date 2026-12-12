@@ -298,6 +298,7 @@ pub(in crate::afxdp) fn materialize_divergence(
         ingress_vlan_id,
         forward_ingress_vlan_id,
         nat_scope_ifindex,
+        peer_egress_ifindex,
         owner_rg_id,
         fabric_ingress,
         is_reverse,
@@ -320,6 +321,7 @@ pub(in crate::afxdp) fn materialize_divergence(
         || *ingress_vlan_id != was.ingress_vlan_id
         || *forward_ingress_vlan_id != was.forward_ingress_vlan_id
         || *nat_scope_ifindex != was.nat_scope_ifindex
+        || *peer_egress_ifindex != was.peer_egress_ifindex
         || *owner_rg_id != was.owner_rg_id
         || *fabric_ingress != was.fabric_ingress
         || *is_reverse != was.is_reverse

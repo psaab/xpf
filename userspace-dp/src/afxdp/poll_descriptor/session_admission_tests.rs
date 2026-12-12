@@ -34,7 +34,7 @@ mod new_flow_session_limit_tests {
     }
 
     fn meta(ingress_zone: u32) -> SessionMetadata {
-        SessionMetadata { forward_wire_alias_origin: false, ingress_zone,
+        SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone,
         egress_zone: 2,
         ingress_zone_check: 0,
         egress_zone_check: 0,
@@ -632,7 +632,7 @@ mod tcp_syn_check_tests {
     }
 
     fn fwd_meta() -> SessionMetadata {
-        SessionMetadata { forward_wire_alias_origin: false, ingress_zone: 1,
+        SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: 1,
         egress_zone: 2,
         ingress_zone_check: 0,
         egress_zone_check: 0,
@@ -1462,7 +1462,7 @@ mod persistent_pressure_shed_17683_tests {
     }
 
     fn session_metadata() -> SessionMetadata {
-        SessionMetadata { forward_wire_alias_origin: false, ingress_zone: 1,
+        SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: 1,
         egress_zone: 2,
         ingress_zone_check: 0,
         egress_zone_check: 0,

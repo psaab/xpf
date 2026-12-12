@@ -60,6 +60,7 @@ fn decision_19224() -> SessionDecision {
 
 fn metadata_19224(owner_rg_id: i32) -> SessionMetadata {
     SessionMetadata {
+        peer_egress_ifindex: None,
         forward_wire_alias_origin: false,
         ingress_zone: 1,
         egress_zone: 2,

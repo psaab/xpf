@@ -192,6 +192,7 @@ fn pre_sweep_continue_stalls_rx_poll_epoch_while_heartbeat_advances_19032() {
         install_table_check: 0,
     };
     let metadata = SessionMetadata {
+        peer_egress_ifindex: None,
         forward_wire_alias_origin: false,
         ingress_zone: 1,
         egress_zone: 2,

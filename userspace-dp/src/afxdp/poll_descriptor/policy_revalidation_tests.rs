@@ -55,7 +55,7 @@ fn marker_forward_10038() -> (SessionDecision, SessionMetadata, SessionOrigin) {
             install_table_domain: 0,
             install_table_check: 0,
         },
-        SessionMetadata { forward_wire_alias_origin: false, ingress_zone: 5,
+        SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: 5,
         egress_zone: 5,
         ingress_zone_check: 0,
         egress_zone_check: 0,
@@ -1307,7 +1307,7 @@ fn permitted_stale_hit_restamps_conntrack_app_id_12191() {
         install_table_domain: 0,
         install_table_check: 0,
     };
-    let metadata = SessionMetadata { forward_wire_alias_origin: false, ingress_zone: crate::test_zone_ids::TEST_LAN_ZONE_ID,
+    let metadata = SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: crate::test_zone_ids::TEST_LAN_ZONE_ID,
     egress_zone: crate::test_zone_ids::TEST_WAN_ZONE_ID,
     ingress_zone_check: 0,
     egress_zone_check: 0,
@@ -1538,7 +1538,7 @@ fn reverse_stale_hit_restamps_forward_ipv6_conntrack_row_12191() {
         install_table_domain: 0,
         install_table_check: 0,
     };
-    let metadata = SessionMetadata { forward_wire_alias_origin: false, ingress_zone: crate::test_zone_ids::TEST_LAN_ZONE_ID,
+    let metadata = SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: crate::test_zone_ids::TEST_LAN_ZONE_ID,
     egress_zone: crate::test_zone_ids::TEST_WAN_ZONE_ID,
     ingress_zone_check: 0,
     egress_zone_check: 0,
@@ -1701,7 +1701,7 @@ fn app_id_revalidation_decision(nat: NatDecision) -> SessionDecision {
 }
 
 fn app_id_revalidation_metadata(is_reverse: bool) -> SessionMetadata {
-    SessionMetadata { forward_wire_alias_origin: false, ingress_zone: crate::test_zone_ids::TEST_LAN_ZONE_ID,
+    SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: crate::test_zone_ids::TEST_LAN_ZONE_ID,
     egress_zone: crate::test_zone_ids::TEST_WAN_ZONE_ID,
     ingress_zone_check: 0,
     egress_zone_check: 0,
@@ -2264,7 +2264,7 @@ fn snat_vlan_trunk_case_12861(
         install_table_domain: 0,
         install_table_check: 0,
     };
-    let metadata = SessionMetadata { forward_wire_alias_origin: false, ingress_zone: 1,
+    let metadata = SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: 1,
     egress_zone: 2,
     ingress_zone_check: 0,
     egress_zone_check: 0,
@@ -4143,7 +4143,7 @@ fn reverse_only_icmp_pat_survives_revalidation_14128() {
         install_table_domain: 0,
         install_table_check: 0,
     };
-    let forward_metadata = SessionMetadata { forward_wire_alias_origin: false, ingress_zone: 1,
+    let forward_metadata = SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: 1,
     egress_zone: 2,
     ingress_zone_check: 0,
     egress_zone_check: 0,
@@ -4522,7 +4522,7 @@ fn source_nat_translation_matches_no_translation_to_pat_revokes_14128() {
 const NOW_14315: u64 = 1_000_000_000;
 
 fn meta_14315(ingress_zone: u32, egress_zone: u32) -> SessionMetadata {
-    SessionMetadata { forward_wire_alias_origin: false, ingress_zone,
+    SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone,
     egress_zone,
     ingress_zone_check: 0,
     egress_zone_check: 0,
@@ -5327,7 +5327,7 @@ fn pair_14941(
 ) -> (SessionKey, SessionKey, SessionMetadata, SessionMetadata) {
     let forward = key_14941("10.0.0.1", "8.8.8.8", 12345, 443);
     let reverse = crate::session::reverse_session_key(&forward, NatDecision::default());
-    let fwd_meta = SessionMetadata { forward_wire_alias_origin: false, ingress_zone: crate::test_zone_ids::TEST_LAN_ZONE_ID,
+    let fwd_meta = SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: crate::test_zone_ids::TEST_LAN_ZONE_ID,
     egress_zone: crate::test_zone_ids::TEST_WAN_ZONE_ID,
     ingress_zone_check: 0,
     egress_zone_check: 0,
@@ -6864,7 +6864,7 @@ fn nat64_deterministic_stale_geometry_revokes_15178() {
         install_table_domain: 0,
         install_table_check: 0,
     };
-    let metadata = SessionMetadata { forward_wire_alias_origin: false, ingress_zone: 1,
+    let metadata = SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: 1,
     egress_zone: 2,
     ingress_zone_check: 0,
     egress_zone_check: 0,
@@ -7053,7 +7053,7 @@ fn nat64_scoped_cross_generation_revalidation_15932() {
         install_table_domain: 0,
         install_table_check: 0,
     };
-    let mut metadata = SessionMetadata { forward_wire_alias_origin: false, ingress_zone: 1,
+    let mut metadata = SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: 1,
     egress_zone: 2,
     ingress_zone_check: 0,
     egress_zone_check: 0,
@@ -8208,7 +8208,7 @@ fn fabric_nat64_scopeless_revoked_when_geometry_withdrawn_15948() {
         install_table_domain: 0,
         install_table_check: 0,
     };
-    let metadata = SessionMetadata { forward_wire_alias_origin: false, ingress_zone: 1,
+    let metadata = SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: 1,
     egress_zone: 2,
     ingress_zone_check: 0,
     egress_zone_check: 0,

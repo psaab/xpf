@@ -345,6 +345,7 @@ pub(super) fn upsert_local_churn(flows: u16, rounds_n: usize) -> (Round, Vec<Rou
             "premise: the main table forwards flow {i}"
         );
         let metadata = crate::session::SessionMetadata {
+            peer_egress_ifindex: None,
             forward_wire_alias_origin: false,
             ingress_zone: TEST_LAN_ZONE_ID,
             egress_zone: TEST_WAN_ZONE_ID,

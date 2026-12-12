@@ -623,6 +623,7 @@ fn ct_slice_idle_worker_replica_does_not_clobber_established_timeout_18530() {
         install_table_check: 0,
     };
     let metadata = SessionMetadata {
+        peer_egress_ifindex: None,
         forward_wire_alias_origin: false,
         ingress_zone: TEST_LAN_ZONE_ID,
         egress_zone: TEST_WAN_ZONE_ID,
@@ -1801,6 +1802,7 @@ fn ct_slice_served_non_closing_worker_replica_never_regresses_conntrack_timeout_
         install_table_check: 0,
     };
     let metadata = SessionMetadata {
+        peer_egress_ifindex: None,
         forward_wire_alias_origin: false,
         ingress_zone: TEST_LAN_ZONE_ID,
         egress_zone: TEST_WAN_ZONE_ID,

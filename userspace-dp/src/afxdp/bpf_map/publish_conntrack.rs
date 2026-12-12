@@ -762,7 +762,7 @@ mod routing_domain_row_9546_tests {
     }
 
     fn metadata(is_reverse: bool) -> SessionMetadata {
-        SessionMetadata { forward_wire_alias_origin: false, ingress_zone: 1,
+        SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: 1,
         egress_zone: 2,
         ingress_zone_check: 0,
         egress_zone_check: 0,

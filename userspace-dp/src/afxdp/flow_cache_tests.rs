@@ -80,7 +80,7 @@ fn make_decision(disposition: ForwardingDisposition) -> SessionDecision {
 }
 
 fn make_metadata(owner_rg_id: i32) -> SessionMetadata {
-    SessionMetadata { forward_wire_alias_origin: false, ingress_zone: TEST_TRUST_ZONE_ID,
+    SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: TEST_TRUST_ZONE_ID,
     egress_zone: TEST_UNTRUST_ZONE_ID,
     ingress_zone_check: 0,
     egress_zone_check: 0,

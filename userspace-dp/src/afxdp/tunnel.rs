@@ -133,7 +133,7 @@ pub(super) fn tun_origin_session_entry(
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key,
         decision,
-        metadata: SessionMetadata { forward_wire_alias_origin: false, ingress_zone: zone_id,
+        metadata: SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: zone_id,
         egress_zone: zone_id,
         ingress_zone_check: crate::session::zone_vintage_check_for_id(
             &forwarding.zone_id_to_name,

@@ -32,6 +32,29 @@ pub(in crate::afxdp) fn synced_source_nat_zone_pair<'a>(
     (!from.is_empty() && !to.is_empty()).then_some((from.as_str(), to.as_str()))
 }
 
+/// #19187: validate and extract the peer-reported local logical egress ifindex
+/// for a cluster-synced forward non-tunnel row. Returns `Some(ifindex)` iff
+/// `origin.is_cluster_synced_origin()`, `!is_reverse`,
+/// `resolution.tunnel_endpoint_id == 0`, `resolution.egress_ifindex > 0`, and
+/// `forwarding.egress` contains that logical ifindex on THIS node (excluding
+/// legacy peers whose wire records carry foreign ifindex numbers).
+pub(in crate::afxdp) fn validated_peer_egress_ifindex(
+    forwarding: &ForwardingState,
+    origin: SessionOrigin,
+    is_reverse: bool,
+    resolution: ForwardingResolution,
+) -> Option<std::num::NonZeroI32> {
+    if !origin.is_cluster_synced_origin()
+        || is_reverse
+        || resolution.tunnel_endpoint_id != 0
+        || resolution.egress_ifindex <= 0
+        || !forwarding.egress.contains_key(&resolution.egress_ifindex)
+    {
+        return None;
+    }
+    std::num::NonZeroI32::new(resolution.egress_ifindex)
+}
+
 #[cfg(test)]
 thread_local! {
     static HA_RESOLUTION_CARRY_DISABLED_19191: std::cell::Cell<bool> =
@@ -125,6 +148,27 @@ pub(in crate::afxdp::session_glue) fn handle_upsert_synced(
             forward_key: key.clone(),
         };
         let peer_resolution = entry.decision.resolution;
+        // #19187: capture the validated peer-reported logical egress ifindex
+        // BEFORE local re-resolution overwrites `entry.decision.resolution`
+        // with a split-FIB fallback. Preserves any already-stamped value on a
+        // cluster-synced row (e.g. replayed/replicated after local fallback
+        // re-resolution) while clearing non-cluster-synced rows.
+        if entry.origin.is_cluster_synced_origin() {
+            entry.metadata.peer_egress_ifindex = entry
+                .metadata
+                .peer_egress_ifindex
+                .filter(|ifindex| forwarding.egress.contains_key(&ifindex.get()))
+                .or_else(|| {
+                    validated_peer_egress_ifindex(
+                        forwarding,
+                        entry.origin,
+                        entry.metadata.is_reverse,
+                        peer_resolution,
+                    )
+                });
+        } else {
+            entry.metadata.peer_egress_ifindex = None;
+        }
         let raw_resolved = lookup_forwarding_resolution_for_session_without_cache(
             forwarding,
             dynamic_neighbors,

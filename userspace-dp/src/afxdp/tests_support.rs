@@ -580,7 +580,7 @@ pub(super) fn icmp_err_resolution_v4(next_hop: Ipv4Addr) -> ForwardingResolution
 }
 
 pub(super) fn icmp_err_metadata() -> SessionMetadata {
-    SessionMetadata { forward_wire_alias_origin: false, ingress_zone: TEST_UNTRUST_ZONE_ID,
+    SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: TEST_UNTRUST_ZONE_ID,
     egress_zone: TEST_TRUST_ZONE_ID,
     ingress_zone_check: 0,
     egress_zone_check: 0,
@@ -798,7 +798,7 @@ pub(super) fn icmpv6_te_match_fixture(
             transport_route_mtu: 0,
             outer_egress_ifindex: 0,
         },
-        metadata: SessionMetadata { forward_wire_alias_origin: false, ingress_zone: TEST_UNTRUST_ZONE_ID,
+        metadata: SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: TEST_UNTRUST_ZONE_ID,
         egress_zone: TEST_TRUST_ZONE_ID,
         ingress_zone_check: 0,
         egress_zone_check: 0,

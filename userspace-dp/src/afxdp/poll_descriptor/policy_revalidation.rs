@@ -1084,6 +1084,149 @@ fn judged_line_is_non_owner_gateway_fallback(
     connected > 0 && connected != resolution.egress_ifindex
 }
 
+/// #19187 Arm 1: does the JUDGED forward line diverge from the peer-reported
+/// egress `peer_egress_ifindex` on a node that does NOT own the peer egress's
+/// RG (per-node FRR/kernel-learned route asymmetry)?
+///
+/// Returns `true` (decline SNAT revocation, leaving `source_nat_revalidated`
+/// unstamped) iff ALL six hold:
+/// 1. `ha` is `Some((ha_state, now_secs))`;
+/// 2. `forward_origin.is_cluster_synced_origin()`;
+/// 3. `judged.resolution.disposition` is `ForwardCandidate | MissingNeighbor`
+///    (with a positive `egress_ifindex`);
+/// 4. `forward_metadata.peer_egress_ifindex == Some(p)` with
+///    `p.get() != judged.resolution.egress_ifindex`;
+/// 5. `peer_egress_rg = owner_rg_for_flow(forwarding, p.get()) > 0` and
+///    INACTIVE locally;
+/// 6. `is_reverse_hit` OR `judged_egress_rg` is a positive RG that is NOT
+///    active locally (so a forward hit attempting to exit locally on an active
+///    fallback RG still judges/revokes invalid SNAT).
+pub(in crate::afxdp) fn judged_line_is_peer_egress_divergence_non_owner(
+    forwarding: &ForwardingState,
+    ha: Option<(&BTreeMap<i32, HAGroupRuntime>, u64)>,
+    is_reverse_hit: bool,
+    forward_origin: SessionOrigin,
+    forward_metadata: &SessionMetadata,
+    judged: &SessionDecision,
+) -> bool {
+    let Some((ha_state, now_secs)) = ha else {
+        return false;
+    };
+    if !forward_origin.is_cluster_synced_origin() {
+        return false;
+    }
+    let resolution = judged.resolution;
+    if !matches!(
+        resolution.disposition,
+        ForwardingDisposition::ForwardCandidate | ForwardingDisposition::MissingNeighbor
+    ) || resolution.egress_ifindex <= 0
+    {
+        return false;
+    }
+    let Some(peer_egress) = forward_metadata.peer_egress_ifindex else {
+        return false;
+    };
+    if peer_egress.get() == resolution.egress_ifindex {
+        return false;
+    }
+    let peer_egress_rg =
+        crate::afxdp::forwarding::owner_rg_for_flow(forwarding, peer_egress.get());
+    if peer_egress_rg <= 0
+        || ha_state
+            .get(&peer_egress_rg)
+            .is_some_and(|group| group.is_forwarding_active(now_secs))
+    {
+        return false;
+    }
+    if is_reverse_hit {
+        return true;
+    }
+    let judged_egress_rg =
+        crate::afxdp::forwarding::owner_rg_for_flow(forwarding, resolution.egress_ifindex);
+    judged_egress_rg > 0
+        && !ha_state
+            .get(&judged_egress_rg)
+            .is_some_and(|group| group.is_forwarding_active(now_secs))
+}
+
+/// #19187 Arm 2: post-activation pre-FRR-relearn window on a reverse hit whose
+/// stored forward line still names a fallback egress while the peer-reported
+/// egress RG is NOW ACTIVE locally.
+///
+/// Returns `Some(p)` iff ALL six hold:
+/// 1. `ha` is `Some((ha_state, now_secs))` AND `is_reverse_hit`;
+/// 2. `forward_origin.is_cluster_synced_origin()`;
+/// 3. `judged.resolution.disposition` is `ForwardCandidate | MissingNeighbor`
+///    (with a positive `egress_ifindex`);
+/// 4. `forward_metadata.peer_egress_ifindex == Some(p)` with
+///    `p.get() != judged.resolution.egress_ifindex`;
+/// 5. `peer_egress_rg = owner_rg_for_flow(forwarding, p.get()) > 0` and NOW
+///    ACTIVE locally;
+/// 6. `fabric_link_ingress` OR the reply arrived on `p` (matching either
+///    `resolve_ingress_logical_ifindex(forwarding, arrival_ingress_ifindex,
+///    arrival_ingress_vlan_id) == Some(p)` or direct child delivery
+///    `arrival_ingress_ifindex == p && forwarding.egress[&p].vlan_id ==
+///    arrival_ingress_vlan_id`).
+///
+/// When `Some(p)` is returned, the caller substitutes `egress_ifindex = p`
+/// ONLY on the local copy passed to `source_nat_translation_still_valid_with_mode`
+/// and suppresses `mark_source_nat_revalidated` on `Valid`, so invalid or
+/// readdressed SNAT revokes immediately while valid SNAT survives FRR
+/// reconvergence and remains unstamped until FIB converges to `p`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#19187: pure predicate over hit arrival, HA view, and peer egress provenance"
+)]
+pub(in crate::afxdp) fn post_activation_reverse_peer_egress_override(
+    forwarding: &ForwardingState,
+    ha: Option<(&BTreeMap<i32, HAGroupRuntime>, u64)>,
+    is_reverse_hit: bool,
+    forward_origin: SessionOrigin,
+    forward_metadata: &SessionMetadata,
+    judged: &SessionDecision,
+    fabric_link_ingress: bool,
+    arrival_ingress_ifindex: u32,
+    arrival_ingress_vlan_id: u16,
+) -> Option<std::num::NonZeroI32> {
+    let (ha_state, now_secs) = ha?;
+    if !is_reverse_hit || !forward_origin.is_cluster_synced_origin() {
+        return None;
+    }
+    let resolution = judged.resolution;
+    if !matches!(
+        resolution.disposition,
+        ForwardingDisposition::ForwardCandidate | ForwardingDisposition::MissingNeighbor
+    ) || resolution.egress_ifindex <= 0
+    {
+        return None;
+    }
+    let peer_egress = forward_metadata.peer_egress_ifindex?;
+    let p = peer_egress.get();
+    if p == resolution.egress_ifindex {
+        return None;
+    }
+    let peer_egress_rg = crate::afxdp::forwarding::owner_rg_for_flow(forwarding, p);
+    if peer_egress_rg <= 0
+        || !ha_state
+            .get(&peer_egress_rg)
+            .is_some_and(|group| group.is_forwarding_active(now_secs))
+    {
+        return None;
+    }
+    let reply_on_peer_egress = fabric_link_ingress
+        || crate::afxdp::forwarding::resolve_ingress_logical_ifindex(
+            forwarding,
+            arrival_ingress_ifindex as i32,
+            arrival_ingress_vlan_id,
+        ) == Some(p)
+        || (arrival_ingress_ifindex as i32 == p
+            && forwarding
+                .egress
+                .get(&p)
+                .is_some_and(|egress| egress.vlan_id == arrival_ingress_vlan_id));
+    reply_on_peer_egress.then_some(peer_egress)
+}
+
 /// Revalidate source NAT before any policy-generation, ICMP, host-delivery, or
 /// foreign-hit early exit. A reverse hit is judged through its forward
 /// companion; a forward hit with no local entry is checked sessionlessly and
@@ -1342,6 +1485,47 @@ pub(super) fn source_nat_revocation_on_session_hit_with_ingress(
     )
 }
 
+#[cfg(test)]
+#[expect(clippy::too_many_arguments, reason = "#19187: bool wrapper keeping PolicyRevocation private")]
+pub(in crate::afxdp) fn source_nat_revokes_on_session_hit_for_test(
+    forwarding: &ForwardingState,
+    sessions: &mut SessionTable,
+    session_key: &SessionKey,
+    metadata: &SessionMetadata,
+    arrival_ingress_ifindex: u32,
+    arrival_ingress_vlan_id: u16,
+    decision: SessionDecision,
+    flow: &SessionFlow,
+    origin: SessionOrigin,
+    source_nat_static: Option<bool>,
+    source_nat_validation_key: Option<&SessionKey>,
+    now_ns: u64,
+    packet_icmp: Option<(u8, u8)>,
+    fabric_link_ingress: bool,
+    ha: Option<(&BTreeMap<i32, HAGroupRuntime>, u64)>,
+    shared_sessions: Option<&Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>>,
+) -> bool {
+    source_nat_revocation_on_session_hit_with_ingress(
+        forwarding,
+        sessions,
+        session_key,
+        metadata,
+        arrival_ingress_ifindex,
+        arrival_ingress_vlan_id,
+        decision,
+        flow,
+        origin,
+        source_nat_static,
+        source_nat_validation_key,
+        now_ns,
+        packet_icmp,
+        fabric_link_ingress,
+        ha,
+        shared_sessions,
+    )
+    .is_some()
+}
+
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
     forwarding: &ForwardingState,
@@ -1349,7 +1533,7 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
     session_key: &SessionKey,
     metadata: &SessionMetadata,
     arrival_ingress_ifindex: u32,
-    _arrival_ingress_vlan_id: u16,
+    arrival_ingress_vlan_id: u16,
     decision: SessionDecision,
     flow: &SessionFlow,
     origin: SessionOrigin,
@@ -1921,6 +2105,42 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
     if judged_line_is_non_owner_gateway_fallback(forwarding, ha, &forward_key, &forward_decision) {
         return None;
     }
+    // #19187 Arm 1: per-node FRR/kernel-learned route asymmetry on a non-owner
+    // split node whose FIB fell back to another egress while the peer owns
+    // `peer_egress_ifindex`.
+    if judged_line_is_peer_egress_divergence_non_owner(
+        forwarding,
+        ha,
+        metadata.is_reverse,
+        forward_origin,
+        &forward_metadata,
+        &forward_decision,
+    ) {
+        return None;
+    }
+    // #19187 Arm 2: post-activation pre-FRR-relearn window on a reverse hit
+    // arriving on `peer_egress_ifindex` (or over fabric) after its RG became
+    // active locally. Validate SNAT against `peer_egress_ifindex` on a local
+    // copy only, and withhold stamping on `Valid` until FIB converges.
+    let peer_egress_override = post_activation_reverse_peer_egress_override(
+        forwarding,
+        ha,
+        metadata.is_reverse,
+        forward_origin,
+        &forward_metadata,
+        &forward_decision,
+        fabric_link_ingress,
+        arrival_ingress_ifindex,
+        arrival_ingress_vlan_id,
+    );
+    let peer_egress_fallback_judged = peer_egress_override.is_some();
+    let snat_validation_decision = if let Some(peer_egress) = peer_egress_override {
+        let mut judged = forward_decision;
+        judged.resolution.egress_ifindex = peer_egress.get();
+        judged
+    } else {
+        forward_decision
+    };
     // #15934: selector priority follows HIT DIRECTION (see
     // forward_selector_for_hit), not session-branch shape: a reverse hit
     // that reaches this arm because its forward companion IS materialized
@@ -1941,7 +2161,7 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
     };
     let (valid, static_nat, invalid_reason) = source_nat_translation_still_valid_with_mode(
         forwarding,
-        &forward_decision,
+        &snat_validation_decision,
         &forward_metadata,
         &forward_key,
         stored_static,
@@ -1956,6 +2176,7 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
     );
     if valid {
         let skip_stamp = demotion_window_stored_pair_only
+            || peer_egress_fallback_judged
             || (metadata.is_reverse
                 && reverse_companion_in_demotion_window_skew(
                     forwarding,

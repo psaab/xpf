@@ -1431,7 +1431,7 @@ pub(in crate::afxdp) fn fabric_punt_seed_metadata(
     if !matches!(policy_result.action, crate::policy::PolicyAction::Permit) {
         return None;
     }
-    Some(SessionMetadata { forward_wire_alias_origin: false, ingress_zone: from_zone_id,
+    Some(SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: from_zone_id,
     egress_zone: to_zone_id,
     ingress_zone_check: crate::session::zone_vintage_check_for_id(
         &forwarding.zone_id_to_name,

@@ -118,6 +118,7 @@ pub(in crate::afxdp) fn build_reverse_session_from_forward_match_in_table(
         Some(&reverse_key),
     );
     let metadata = SessionMetadata {
+    peer_egress_ifindex: None,
     // from where the ORIGINAL flow went — not from where this packet
     // arrived. That is safe only because the caller now revalidates the
     // arrival zone against `metadata.egress_zone` before a match is

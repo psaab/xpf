@@ -46,6 +46,7 @@ fn forwarding(withheld: bool) -> ForwardingState {
 
 fn metadata(state: &ForwardingState, is_reverse: bool, owner_rg_id: i32) -> SessionMetadata {
     SessionMetadata {
+        peer_egress_ifindex: None,
         forward_wire_alias_origin: false,
         ingress_zone: state.egress_zone_id(12),
         egress_zone: state.egress_zone_id(24),

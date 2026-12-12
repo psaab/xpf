@@ -77,7 +77,7 @@ fn decision(egress_ifindex: i32, nat: NatDecision) -> SessionDecision {
 }
 
 fn metadata(ingress_zone: u32, egress_zone: u32, is_reverse: bool) -> SessionMetadata {
-    SessionMetadata { forward_wire_alias_origin: false, ingress_zone,
+    SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone,
     egress_zone,
     ingress_zone_check: 0,
     egress_zone_check: 0,
@@ -403,7 +403,7 @@ fn fabric_recorded_zone_verdict_level_17027() {
         "the typed guard must arm the owner ICMP verdict"
     );
 
-    let metadata = |ingress_zone, egress_zone, is_reverse| SessionMetadata { forward_wire_alias_origin: false, ingress_zone,
+    let metadata = |ingress_zone, egress_zone, is_reverse| SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone,
     egress_zone,
     ingress_zone_check: 0,
     egress_zone_check: 0,

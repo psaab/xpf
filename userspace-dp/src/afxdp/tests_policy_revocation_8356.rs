@@ -270,7 +270,7 @@ fn metadata(is_reverse: bool) -> SessionMetadata {
     } else {
         (TEST_LAN_ZONE_ID, TEST_WAN_ZONE_ID)
     };
-    SessionMetadata { forward_wire_alias_origin: false, ingress_zone,
+    SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone,
     egress_zone,
     ingress_zone_check: 0,
     egress_zone_check: 0,
@@ -2616,7 +2616,7 @@ fn descriptor_path_stale_dnat_hit_restamps_conntrack_app_id_12191() {
         install_table_domain: 0,
         install_table_check: 0,
     };
-    let metadata = SessionMetadata { forward_wire_alias_origin: false, ingress_zone: TEST_WAN_ZONE_ID,
+    let metadata = SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: TEST_WAN_ZONE_ID,
     egress_zone: TEST_LAN_ZONE_ID,
     ingress_zone_check: 0,
     egress_zone_check: 0,
@@ -4068,7 +4068,7 @@ const DST6_9604: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0x80, 0, 0, 0, 0x200
 /// flow, and NO ingress identity of its own — the reply's ingress has not been
 /// observed at install (#4983).
 fn reverse_metadata_for_9604(fwd_ingress_zone: u32, fwd_egress_zone: u32) -> SessionMetadata {
-    SessionMetadata { forward_wire_alias_origin: false, ingress_zone: fwd_egress_zone,
+    SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: fwd_egress_zone,
     egress_zone: fwd_ingress_zone,
     ingress_zone_check: 0,
     egress_zone_check: 0,

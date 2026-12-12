@@ -320,7 +320,7 @@ fn active_flow_debug_test_entry(
             install_table_domain: 0,
             install_table_check: 0,
         },
-        metadata: SessionMetadata { forward_wire_alias_origin: false, ingress_zone: TEST_TRUST_ZONE_ID,
+        metadata: SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: TEST_TRUST_ZONE_ID,
         egress_zone: TEST_UNTRUST_ZONE_ID,
         ingress_zone_check: 0,
         egress_zone_check: 0,

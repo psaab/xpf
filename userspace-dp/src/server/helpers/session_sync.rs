@@ -479,6 +479,7 @@ pub(crate) fn build_synced_session_entry(
         },
     },
     metadata: crate::session::SessionMetadata {
+        peer_egress_ifindex: None,
         // #4983/#7095: a peer-imported session now carries an ingress
         // identity again -- but a LOCALLY RESOLVED one.
         //

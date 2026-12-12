@@ -178,6 +178,9 @@ pub(super) fn forwarding_input_changes() -> Vec<(&'static str, Change)> {
         ("metadata.ingress_vlan_id", |i: &mut SessionInstall| i.metadata.ingress_vlan_id = 50),
         ("metadata.forward_ingress_vlan_id", |i: &mut SessionInstall| i.metadata.forward_ingress_vlan_id = Some(50)),
         ("metadata.nat_scope_ifindex", |i: &mut SessionInstall| i.metadata.nat_scope_ifindex = Some(24)),
+        ("metadata.peer_egress_ifindex", |i: &mut SessionInstall| {
+            i.metadata.peer_egress_ifindex = std::num::NonZeroI32::new(14)
+        }),
         ("metadata.owner_rg_id", |i: &mut SessionInstall| i.metadata.owner_rg_id = 2),
         ("metadata.fabric_ingress", |i: &mut SessionInstall| i.metadata.fabric_ingress = true),
         ("metadata.is_reverse", |i: &mut SessionInstall| i.metadata.is_reverse = true),
@@ -273,9 +276,10 @@ fn any_forwarding_input_change_mints_a_new_epoch_19173() {
         "#19173: these forwarding-input changes kept the replaced row's install \
          epoch, so a cache entry seeded from the old row would keep hitting: {kept:?}"
     );
-    // Anti-vacuity: every case above ran (34 table rows, nat64_reverse, the
-    // second counter Arc, three leak cases, the adoption mark, the stage).
-    assert_eq!((rows.len(), checked), (34, 41));
+    // Anti-vacuity: every case above ran (35 table rows incl. #19187
+    // peer_egress_ifindex, nat64_reverse, the second counter Arc, three leak
+    // cases, the adoption mark, the stage).
+    assert_eq!((rows.len(), checked), (35, 42));
 }
 
 /// The local install path never carries: a local re-install over a synced

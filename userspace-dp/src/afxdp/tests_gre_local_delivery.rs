@@ -1078,7 +1078,7 @@ fn poll_descriptor_junos_host_deny_drops_local_delivery_session_hit() {
         install_table_domain: 0,
         install_table_check: 0,
     };
-    let local_metadata = SessionMetadata { forward_wire_alias_origin: false, ingress_zone: TEST_LAN_ZONE_ID,
+    let local_metadata = SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: TEST_LAN_ZONE_ID,
     egress_zone: TEST_LAN_ZONE_ID,
     ingress_zone_check: 0,
     egress_zone_check: 0,

@@ -53,10 +53,26 @@ pub(in crate::afxdp::session_glue) fn handle_demote_owner_rgs(
             continue;
         }
         for demoted_key in sessions.demote_owner_rg(owner_rg_id) {
-            let Some((decision, metadata, origin)) = sessions.entry_with_origin(&demoted_key)
+            let Some((decision, mut metadata, origin)) = sessions.entry_with_origin(&demoted_key)
             else {
                 continue;
             };
+            // #19187: preserve the pre-demotion local forwarding egress as
+            // `peer_egress_ifindex` before `reresolve_stored_session` can
+            // rewrite the demoted row onto a split-FIB fallback line.
+            if metadata.peer_egress_ifindex.is_none()
+                && matches!(
+                    decision.resolution.disposition,
+                    ForwardingDisposition::ForwardCandidate | ForwardingDisposition::MissingNeighbor
+                )
+            {
+                metadata.peer_egress_ifindex = super::upsert_synced::validated_peer_egress_ifindex(
+                    forwarding,
+                    origin,
+                    metadata.is_reverse,
+                    decision.resolution,
+                );
+            }
             // Keep the kernel receiver-origin bit aligned with the resulting
             // provenance. Ordinary local demotions become SyncImport, while
             // preserved TunOrigin rows and transient local seeds must remain

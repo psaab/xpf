@@ -481,7 +481,7 @@ fn reverse_entry_alias_index_resolves_independent_tuple_17088() {
         install_table_domain: 0,
         install_table_check: 0,
     };
-    let md = SessionMetadata { forward_wire_alias_origin: false, ingress_zone: 2,
+    let md = SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: 2,
     egress_zone: 1,
     ingress_zone_check: 0,
     egress_zone_check: 0,

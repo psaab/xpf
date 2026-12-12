@@ -82,6 +82,7 @@ fn install_nat64_session_pair(
             install_table_check: 0,
         },
         SessionMetadata {
+            peer_egress_ifindex: None,
             forward_wire_alias_origin: false,
             ingress_zone: TEST_LAN_ZONE_ID,
             egress_zone: TEST_WAN_ZONE_ID,
@@ -143,6 +144,7 @@ fn install_nat64_session_pair(
             install_table_check: 0,
         },
         SessionMetadata {
+            peer_egress_ifindex: None,
             forward_wire_alias_origin: false,
             ingress_zone: TEST_WAN_ZONE_ID,
             egress_zone: TEST_LAN_ZONE_ID,

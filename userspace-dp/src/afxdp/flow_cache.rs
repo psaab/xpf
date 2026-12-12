@@ -1078,7 +1078,7 @@ impl FlowCacheEntry {
             deny_expires_at_secs: 0,
             cluster_terminal_source_ifindex: 0,
             cluster_terminal_stamp_owner_rg: 0,
-            metadata: SessionMetadata { forward_wire_alias_origin: false, ingress_zone: ingress_zone.unwrap_or(0),
+            metadata: SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: ingress_zone.unwrap_or(0),
             egress_zone: 0,
             ingress_zone_check: crate::session::zone_vintage_check_for_id(
                 &forwarding.zone_id_to_name,
@@ -1227,7 +1227,7 @@ impl FlowCacheEntry {
                 ..RewriteDescriptor::default()
             },
             decision,
-            metadata: SessionMetadata { forward_wire_alias_origin: false, ingress_zone,
+            metadata: SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone,
             egress_zone,
             ingress_zone_check: crate::session::zone_vintage_check_for_id(
                 &forwarding.zone_id_to_name,

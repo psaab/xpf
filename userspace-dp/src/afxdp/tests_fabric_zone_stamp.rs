@@ -461,7 +461,7 @@ fn established_ri_snat_forward_11061(
         install_table_domain: tenant_domain,
         install_table_check: tenant_check,
     };
-    let metadata = SessionMetadata { forward_wire_alias_origin: false, ingress_zone: TEST_LAN_ZONE_ID,
+    let metadata = SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: TEST_LAN_ZONE_ID,
     egress_zone: TEST_WAN_ZONE_ID,
     ingress_zone_check: 0,
     egress_zone_check: 0,
@@ -3436,7 +3436,7 @@ fn a_fabric_punted_packet_keeps_the_entrys_ingress_zone_9384() {
         discriminator: Default::default(),
         routing_domain: 0,
     };
-    let metadata = SessionMetadata { forward_wire_alias_origin: false, ingress_zone: TEST_LAN_ZONE_ID,
+    let metadata = SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: TEST_LAN_ZONE_ID,
     egress_zone: TEST_WAN_ZONE_ID,
     ingress_zone_check: 0,
     egress_zone_check: 0,
@@ -3866,7 +3866,7 @@ fn foreign_fabric_stamp_cannot_serve_reverse_cache_10670() {
         discriminator: Default::default(),
         routing_domain: 0,
     };
-    let metadata = SessionMetadata { forward_wire_alias_origin: false, ingress_zone: TEST_WAN_ZONE_ID,
+    let metadata = SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: TEST_WAN_ZONE_ID,
     egress_zone: TEST_LAN_ZONE_ID,
     ingress_zone_check: 0,
     egress_zone_check: 0,
@@ -4328,7 +4328,7 @@ fn unstamped_parent_session_hit_not_redirected_10314() {
         discriminator: Default::default(),
         routing_domain: 0,
     };
-    let metadata = SessionMetadata { forward_wire_alias_origin: false, // Parent 21 is explicitly in LAN above; matching the arrival zone
+    let metadata = SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, // Parent 21 is explicitly in LAN above; matching the arrival zone
     // keeps the session-hit authority path on the HA resolution arm.
     ingress_zone: TEST_LAN_ZONE_ID,
     egress_zone: TEST_WAN_ZONE_ID,
@@ -4684,7 +4684,7 @@ fn flowless_icmp_error_pbr_discard_on_quarantine_counts_11061() {
             install_table_domain: 0,
             install_table_check: 0,
         },
-        SessionMetadata { forward_wire_alias_origin: false,
+        SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false,
             ingress_zone: TEST_LAN_ZONE_ID,
             egress_zone: TEST_WAN_ZONE_ID,
             ingress_zone_check: 0,
@@ -5215,7 +5215,7 @@ fn fabric_stamped_icmp_error_resolves_tenant_session_13647() {
             install_table_domain: tenant_domain,
             install_table_check: 0,
         },
-        SessionMetadata { forward_wire_alias_origin: false,
+        SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false,
             ingress_zone: TEST_LAN_ZONE_ID,
             egress_zone: TEST_WAN_ZONE_ID,
             ingress_zone_check: 0,
@@ -5384,7 +5384,7 @@ fn fabric_stamped_icmpv6_error_gates_nptv6_on_stamped_zone_13647() {
         install_table_domain: 0,
         install_table_check: 0,
     };
-    let metadata = SessionMetadata { forward_wire_alias_origin: false, ingress_zone: ZONE_B_ID,
+    let metadata = SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: ZONE_B_ID,
     egress_zone: TEST_WAN_ZONE_ID,
     ingress_zone_check: 0,
     egress_zone_check: 0,
@@ -6158,7 +6158,7 @@ fn ha_synced_reverse_sessions_impl_15958(
             install_table_domain: 0,
             install_table_check: 0,
         },
-        metadata: SessionMetadata { forward_wire_alias_origin: false, ingress_zone: 21230,
+        metadata: SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: 21230,
         egress_zone: 13098,
         ingress_zone_check: 0,
         egress_zone_check: 0,
@@ -6477,7 +6477,7 @@ fn fw0_both_halves_sessions_15958b(forwarding: &ForwardingState, now_ns: u64) ->
             install_table_domain: 0,
             install_table_check: 0,
         },
-        metadata: SessionMetadata { forward_wire_alias_origin: false, ingress_zone: 21230,
+        metadata: SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: 21230,
         egress_zone: 13098,
         ingress_zone_check: 0,
         egress_zone_check: 0,
@@ -7368,7 +7368,7 @@ fn fw0_both_halves_sessions_v6_15958b(forwarding: &ForwardingState, now_ns: u64)
             install_table_domain: 0,
             install_table_check: 0,
         },
-        metadata: SessionMetadata { forward_wire_alias_origin: false, ingress_zone: 21230,
+        metadata: SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: 21230,
         egress_zone: 13098,
         ingress_zone_check: 0,
         egress_zone_check: 0,
@@ -7978,7 +7978,7 @@ fn fw0_both_halves_sessions_15958b_allow_unresolved_15958b(
             install_table_domain: 0,
             install_table_check: 0,
         },
-        metadata: SessionMetadata { forward_wire_alias_origin: false, ingress_zone: 21230,
+        metadata: SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: 21230,
         egress_zone: 13098,
         ingress_zone_check: 0,
         egress_zone_check: 0,
@@ -9176,7 +9176,7 @@ fn reresolve_destination_owner_fabric_table_17047() {
         install_table_domain: 0,
         install_table_check: 0,
     };
-    let metadata = SessionMetadata { forward_wire_alias_origin: false, ingress_zone: 21230,
+    let metadata = SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: 21230,
     egress_zone: 21230,
     ingress_zone_check: 0,
     egress_zone_check: 0,

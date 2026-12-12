@@ -57,7 +57,10 @@ mod prerouting_scope;
 mod policy_revalidation;
 // #19171: the caller matrix drives the forward-companion revalidation directly.
 #[cfg(test)]
-pub(in crate::afxdp) use self::policy_revalidation::resolve_current_forward_companion;
+pub(in crate::afxdp) use self::policy_revalidation::{
+    judged_line_is_peer_egress_divergence_non_owner, post_activation_reverse_peer_egress_override,
+    resolve_current_forward_companion, source_nat_revokes_on_session_hit_for_test,
+};
 pub(in crate::afxdp) use policy_revalidation::{
     ROUTE_CHANGE_UNREJUDGED_SESSIONS_TOTAL,
     should_alarm_route_change,
@@ -7075,7 +7078,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 .policy
                                 .hit_counter_by_idx(host_policy_counter_idx)
                                 .cloned();
-                            let local_metadata = SessionMetadata { forward_wire_alias_origin: false, ingress_zone: from_zone_id,
+                            let local_metadata = SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: from_zone_id,
                             egress_zone: to_zone_id,
                             ingress_zone_check: crate::session::zone_vintage_check_for_id(
                                 &worker_ctx.forwarding.zone_id_to_name,
@@ -8634,7 +8637,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             reverse_key.dst_ip,
                                             reverse_context.install_table.as_deref(),
                                         );
-                                    let reverse_metadata = SessionMetadata { forward_wire_alias_origin: false, ingress_zone: to_zone_id,
+                                    let reverse_metadata = SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: to_zone_id,
                                     egress_zone: from_zone_id,
                                     ingress_zone_check:
                                         crate::session::zone_vintage_check_for_id(

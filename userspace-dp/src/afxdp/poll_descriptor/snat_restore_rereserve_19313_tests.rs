@@ -93,6 +93,7 @@ fn forward_decision_for(nat: NatDecision) -> SessionDecision {
 
 fn forward_metadata_for(is_reverse: bool, nat_scope_ifindex: Option<i32>) -> SessionMetadata {
     SessionMetadata {
+        peer_egress_ifindex: None,
         forward_wire_alias_origin: false,
         ingress_zone: if is_reverse { 2 } else { 1 },
         egress_zone: if is_reverse { 1 } else { 2 },

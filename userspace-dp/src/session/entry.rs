@@ -285,6 +285,17 @@ pub(crate) struct SessionMetadata {
     /// `PartialEq` (derived enforcement state, #10620 pattern) and from the
     /// per-packet clone cost concern — it is `Copy`.
     pub(crate) nat_scope_ifindex: Option<i32>,
+    /// #19187: validated local logical egress ifindex reported by the HA peer
+    /// (or recorded from the pre-demotion local resolution when demoting a
+    /// locally-owned forward row to `SyncImport`). Consulted ONLY by SNAT
+    /// revalidation when this node's FIB diverges from the peer's egress due
+    /// to per-node FRR/kernel-learned route asymmetry (Arm 1: non-owner
+    /// decline; Arm 2: post-activation pre-FRR-relearn reverse validation).
+    /// Cleared on promotion to `SharedPromote`. Excluded from `PartialEq`
+    /// (derived enforcement state, #10620 pattern); 4-byte niche-optimized
+    /// `Option<NonZeroI32>` fits inside existing padding so `SessionEntry`
+    /// stays 648 B (`SESSION_ENTRY_SIZE_18722`).
+    pub(crate) peer_egress_ifindex: Option<std::num::NonZeroI32>,
     pub(crate) owner_rg_id: i32,
     pub(crate) fabric_ingress: bool,
     pub(crate) is_reverse: bool,
@@ -400,8 +411,9 @@ pub(crate) struct SessionMetadata {
 // #10620: equality likewise ignores the zone vintage checks. They are derived
 // enforcement state (a pure function of the ambient zone map at stamp time),
 // not flow identity: stale-vintage and current-vintage copies of one row
-// are the same flow. The imported alias-origin marker likewise controls
-// handling without changing session identity, so it is excluded too.
+// are the same flow. The imported alias-origin marker and #19187
+// `peer_egress_ifindex` likewise control handling without changing session
+// identity, so both are excluded too.
 // `#[derive(PartialEq, Eq)]`.
 impl PartialEq for SessionMetadata {
     fn eq(&self, other: &Self) -> bool {
@@ -453,6 +465,7 @@ impl SessionMetadata {
             ingress_vlan_id: self.ingress_vlan_id,
             forward_ingress_vlan_id: self.forward_ingress_vlan_id,
             nat_scope_ifindex: self.nat_scope_ifindex,
+            peer_egress_ifindex: self.peer_egress_ifindex,
             owner_rg_id: self.owner_rg_id,
             fabric_ingress: self.fabric_ingress,
             is_reverse: self.is_reverse,

@@ -1869,6 +1869,17 @@ impl crate::afxdp::ha::SessionDomain {
                 }
             }
         }
+        // #19187: capture the validated local logical egress ifindex reported
+        // by the HA peer before publishing to shared authority (and before
+        // worker-side local re-resolution can overwrite `decision.resolution`
+        // with a split-FIB fallback line).
+        entry.metadata.peer_egress_ifindex =
+            crate::afxdp::session_glue::validated_peer_egress_ifindex(
+                forwarding,
+                entry.origin,
+                entry.metadata.is_reverse,
+                entry.decision.resolution,
+            );
         // #16223: the shared publish itself preserves the monotonic
         // handshake stage at its choke point (`publish_shared_session`),
         // so no import-side twin is needed here.
@@ -3133,7 +3144,7 @@ impl crate::afxdp::ha::SessionDomain {
             transport_route_mtu: 0,
             outer_egress_ifindex: 0,
         };
-        let metadata = SessionMetadata { forward_wire_alias_origin: false, ingress_zone: 1,
+        let metadata = SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: 1,
         egress_zone: 3,
         ingress_zone_check: 0,
         egress_zone_check: 0,
@@ -3305,7 +3316,7 @@ mod rejected_mirror_reservation_10790_tests {
             install_table_domain: 0,
             install_table_check: 0,
         },
-        metadata: SessionMetadata { forward_wire_alias_origin: false, ingress_zone: 1,
+        metadata: SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: 1,
         egress_zone: 2,
         ingress_zone_check: 0,
         egress_zone_check: 0,
@@ -3445,7 +3456,7 @@ mod rejected_mirror_reservation_10790_tests {
             install_table_domain: 0,
             install_table_check: 0,
         },
-        metadata: SessionMetadata { forward_wire_alias_origin: false, ingress_zone: 1,
+        metadata: SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: 1,
         egress_zone: 2,
         ingress_zone_check: 0,
         egress_zone_check: 0,

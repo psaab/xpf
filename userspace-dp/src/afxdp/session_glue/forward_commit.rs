@@ -62,7 +62,7 @@ pub(in crate::afxdp) fn forward_session_metadata(input: ForwardMetaInput<'_>) ->
     };
     let (stamped_ifindex, stamped_vlan) =
         crate::session::stamped_ingress_identity(ingress_ifindex, ingress_vlan_id, fabric_ingress);
-    SessionMetadata { forward_wire_alias_origin: false, ingress_ifindex: stamped_ifindex,
+    SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_ifindex: stamped_ifindex,
     ingress_vlan_id: stamped_vlan,
     forward_ingress_vlan_id: None,
     ingress_zone,

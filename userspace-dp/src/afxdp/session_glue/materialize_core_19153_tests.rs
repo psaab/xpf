@@ -557,6 +557,10 @@ fn the_classification_compares_authority_not_refresh_state_19153() {
         ("ingress vlan", Box::new(|row| row.metadata.ingress_vlan_id = 80)),
         ("forward ingress vlan", Box::new(|row| row.metadata.forward_ingress_vlan_id = Some(80))),
         ("nat scope", Box::new(|row| row.metadata.nat_scope_ifindex = Some(12))),
+        (
+            "peer egress ifindex",
+            Box::new(|row| row.metadata.peer_egress_ifindex = std::num::NonZeroI32::new(14)),
+        ),
         ("owner rg", Box::new(|row| row.metadata.owner_rg_id = 2)),
         ("fabric ingress", Box::new(|row| row.metadata.fabric_ingress = true)),
         ("direction", Box::new(|row| row.metadata.is_reverse = true)),

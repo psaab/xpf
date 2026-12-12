@@ -303,5 +303,5 @@ fn any_non_resolution_change_mints_under_the_carry_19191() {
         0,
     );
     assert!(wrong.is_empty(), "#19191: the carry kept these changed imports: {wrong:#?}");
-    assert_eq!((rows.len(), checked), (25, 27), "anti-vacuity");
+    assert_eq!((rows.len(), checked), (26, 28), "anti-vacuity");
 }

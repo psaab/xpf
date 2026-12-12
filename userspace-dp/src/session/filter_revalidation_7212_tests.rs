@@ -35,7 +35,7 @@ fn key(src_port: u16) -> SessionKey {
 /// report "stale" for the wrong reason and stay green against an install that
 /// DOES stamp.
 fn metadata(is_reverse: bool) -> SessionMetadata {
-    SessionMetadata { forward_wire_alias_origin: false, ingress_zone: TEST_LAN_ZONE_ID,
+    SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: TEST_LAN_ZONE_ID,
     egress_zone: TEST_WAN_ZONE_ID,
     ingress_zone_check: 0,
     egress_zone_check: 0,

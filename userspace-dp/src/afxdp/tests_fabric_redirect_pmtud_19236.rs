@@ -1630,6 +1630,7 @@ fn test_session_metadata(
     ingress_ifindex: u32,
 ) -> SessionMetadata {
     SessionMetadata {
+        peer_egress_ifindex: None,
         ingress_zone,
         egress_zone,
         ingress_zone_check: 0,

@@ -74,6 +74,7 @@ fn flow_cache_hit_lookup_and_probe_ns_19173() {
         "premise: the main table forwards the flow"
     );
     let metadata = SessionMetadata {
+        peer_egress_ifindex: None,
         forward_wire_alias_origin: false,
         ingress_zone: TEST_LAN_ZONE_ID,
         egress_zone: TEST_WAN_ZONE_ID,

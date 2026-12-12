@@ -94,6 +94,7 @@ fn reverse_key(src_port: u16) -> SessionKey {
 
 fn reverse_metadata(state: &ForwardingState) -> SessionMetadata {
     SessionMetadata {
+        peer_egress_ifindex: None,
         forward_wire_alias_origin: false,
         ingress_zone: state.egress_zone_id(WAN),
         egress_zone: state.egress_zone_id(LAN),

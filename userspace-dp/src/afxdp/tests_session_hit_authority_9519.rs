@@ -876,7 +876,7 @@ fn established_icmp_hit(
     };
     // `icmp_hit_forwarding` puts WAN in RG 1 and LAN in RG 2.
     let live_owner_rg_id = if egress_ifindex == WAN_IFINDEX { 1 } else { 2 };
-    let metadata = SessionMetadata { forward_wire_alias_origin: false, ingress_zone,
+    let metadata = SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone,
     egress_zone,
     ingress_zone_check: 0,
     egress_zone_check: 0,
@@ -3291,6 +3291,7 @@ fn fabric_adopted_rst_authority_19476() {
         routing_domain: 0,
     };
     let adopted_meta = SessionMetadata {
+        peer_egress_ifindex: None,
         forward_wire_alias_origin: false,
         ingress_zone: TEST_WAN_ZONE_ID,
         egress_zone: TEST_LAN_ZONE_ID,

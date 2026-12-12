@@ -137,6 +137,7 @@ fn keys(v6: bool) -> (crate::session::SessionKey, crate::session::SessionKey) {
 
 fn metadata(is_reverse: bool) -> SessionMetadata {
     SessionMetadata {
+        peer_egress_ifindex: None,
         forward_wire_alias_origin: false,
         ingress_zone: if is_reverse { TEST_LAN_ZONE_ID } else { TEST_WAN_ZONE_ID },
         egress_zone: if is_reverse { TEST_WAN_ZONE_ID } else { TEST_LAN_ZONE_ID },

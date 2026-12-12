@@ -274,7 +274,7 @@ fn meta(ingress_ifindex: u32, vlan: u16, v6: bool) -> UserspaceDpMeta {
 /// stamped LIVE would write. Probing a DIFFERENT interface would report stale
 /// for the wrong reason and stay green against such an install.
 fn metadata() -> SessionMetadata {
-    SessionMetadata { forward_wire_alias_origin: false, ingress_zone: TEST_LAN_ZONE_ID,
+    SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: TEST_LAN_ZONE_ID,
     egress_zone: TEST_WAN_ZONE_ID,
     ingress_zone_check: 0,
     egress_zone_check: 0,

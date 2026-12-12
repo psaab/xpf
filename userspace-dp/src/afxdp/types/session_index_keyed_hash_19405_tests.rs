@@ -91,6 +91,7 @@ fn dummy_synced_entry(key: SessionKey, session_id: u64) -> SyncedSessionEntry {
             install_table_check: 0,
         },
         metadata: SessionMetadata {
+            peer_egress_ifindex: None,
             forward_wire_alias_origin: false,
             ingress_zone: 1,
             egress_zone: 2,

@@ -48,6 +48,7 @@ fn decision_19372() -> SessionDecision {
 
 fn metadata_19372(is_reverse: bool, app_timeout_ns: Option<u64>) -> SessionMetadata {
     SessionMetadata {
+        peer_egress_ifindex: None,
         forward_wire_alias_origin: false,
         ingress_zone: if is_reverse { 2 } else { 1 },
         egress_zone: if is_reverse { 1 } else { 2 },

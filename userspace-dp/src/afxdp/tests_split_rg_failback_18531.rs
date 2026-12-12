@@ -161,7 +161,7 @@ pub(super) fn imported_pair_entry(
             install_table_domain: 0,
             install_table_check: 0,
         },
-        metadata: SessionMetadata { forward_wire_alias_origin: false, ingress_zone: forwarding.zone_name_to_id["lan"],
+        metadata: SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false, ingress_zone: forwarding.zone_name_to_id["lan"],
         egress_zone: forwarding.zone_name_to_id["wan"],
         ingress_zone_check: 0,
         egress_zone_check: 0,

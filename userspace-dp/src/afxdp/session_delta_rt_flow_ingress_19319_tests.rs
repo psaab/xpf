@@ -50,6 +50,7 @@ fn base_metadata(
     fabric_ingress: bool,
 ) -> SessionMetadata {
     SessionMetadata {
+        peer_egress_ifindex: None,
         ingress_zone: 1,
         egress_zone: 2,
         ingress_zone_check: 0,
