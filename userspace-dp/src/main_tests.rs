@@ -4190,7 +4190,15 @@ fn shim_index_path_has_one_construction_and_one_lookup() {
         // That commit's census was 41 -> 45. dc989cd4c7 (#17251)
         // later removed one explanatory prose mention from lib.rs, so
         // this current-tree pin is 44, not 45.
-        ("lib.rs",               44,              5,               20),
+        // #18324 added +2 ingress_ifindex in the `#[inline(always)]`
+        // `ingress_domain_for`/`land_gate` wrappers (44 -> 46 on master).
+        // #16009: 46 -> 57 ingress_ifindex, 20 -> 32 ctx, deliberately.
+        // `host_screen_gate(ctx, &parsed, ingress_ifindex)` is called at
+        // all 11 terminal kernel-PASS arms (+11 ingress_ifindex, +11 ctx),
+        // and the `#[inline(always)]` wrapper reads `xdp.ctx` (+1 ctx)
+        // while keeping callee params named `(md, pkt, ifindex)`. Zero
+        // new `let` bindings or arithmetic on either coordinate.
+        ("lib.rs",               57,              5,               32),
     ];
 
     // ---- …and `ctx` may not be rebound AT ALL. ---------------------------

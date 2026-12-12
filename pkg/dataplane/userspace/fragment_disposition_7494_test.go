@@ -222,6 +222,10 @@ func ipv4Frame(fragOff uint16) []byte {
 	// this byte is PAYLOAD, which is what
 	// TestNonFirstFragmentDispositionDependsOnPayloadBytes_7494 exploits.
 	l4[12] = 0x50
+	// #16009: set ACK so the non-fragment PASS_TO_KERNEL control is a valid
+	// established TCP segment rather than a TCP null-scan (flags=0x00) dropped
+	// by the host malformed screen gate on unresolved zones.
+	l4[13] = 0x10
 	return p
 }
 

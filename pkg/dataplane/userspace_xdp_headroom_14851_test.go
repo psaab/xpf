@@ -126,6 +126,7 @@ func TestShimHeadroomOutlinesStayOutlined14851(t *testing.T) {
 		"live_userspace_session_action",
 		"record_trace_packed",
 		"land_gate",
+		"host_screen_gate",
 		"wg_zone_admits_packet",
 		"incr_branch_stat",
 	} {

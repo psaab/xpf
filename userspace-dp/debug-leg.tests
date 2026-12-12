@@ -892,6 +892,11 @@ xpf-userspace-dp	afxdp::frame::tests_shim_gre_inner_14954::gre_inner_land_reject
 xpf-userspace-dp	afxdp::frame::tests_shim_gre_inner_14954::gre_inner_v4_declared_length_enforced_14954
 xpf-userspace-dp	afxdp::frame::tests_shim_gre_inner_14954::gre_inner_v4_fragment_rejected_14954
 xpf-userspace-dp	afxdp::frame::tests_shim_gre_inner_14954::gre_inner_v6_declared_length_and_fragment_14954
+xpf-userspace-dp	afxdp::frame::tests_shim_host_screen_16009::conservative_default_matches_worker_screen_profile_16009
+xpf-userspace-dp	afxdp::frame::tests_shim_host_screen_16009::ipv4_options_tlv_and_malformed_ordering_match_worker_16009
+xpf-userspace-dp	afxdp::frame::tests_shim_host_screen_16009::ipv6_ext_chain_atomic_duplicate_rh_and_ah_match_worker_16009
+xpf-userspace-dp	afxdp::frame::tests_shim_host_screen_16009::pod_teardrop_tiny_and_disposition_boundaries_16009
+xpf-userspace-dp	afxdp::frame::tests_shim_host_screen_16009::tcp_flag_128_matrix_and_ecn_controls_match_worker_oracle_16009
 xpf-userspace-dp	afxdp::frame::tests_shim_ipv4_key_14323::byte_reversed_transit_is_not_the_local_key_14323
 xpf-userspace-dp	afxdp::frame::tests_shim_ipv4_key_14323::ipv4_map_key_matches_go_writer_and_shim_v4_key_14323
 xpf-userspace-dp	afxdp::frame::tests_shim_ipv4_key_14323::ipv4_map_key_palindromic_controls_14323

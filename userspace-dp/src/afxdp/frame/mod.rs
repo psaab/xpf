@@ -2945,6 +2945,10 @@ mod tests_shim_tunnel_frag_10677;
 #[cfg(test)]
 #[path = "tests_shim_land_13953.rs"]
 mod tests_shim_land_13953;
+
+#[cfg(test)]
+#[path = "tests_shim_host_screen_16009.rs"]
+mod tests_shim_host_screen_16009;
 // #17223: the shim's shared kernel-pass predicates, degraded composition
 // and DEGRADED_TWIN agreement, executed rather than modelled.
 #[cfg(test)]

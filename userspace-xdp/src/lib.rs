@@ -62,7 +62,9 @@ const USERSPACE_FALLBACK_REASON_STAG_DROP: u32 = 17;
 const USERSPACE_FALLBACK_REASON_TAGGED_ONLY_LOCAL_DROP: u32 = 18;
 const USERSPACE_FALLBACK_REASON_LAND_DROP: u32 = 19;
 const USERSPACE_FALLBACK_REASON_LAND_ALARM: u32 = 20;
-const USERSPACE_FALLBACK_REASON_MAX: u32 = 21;
+const USERSPACE_FALLBACK_REASON_HOST_SCREEN_DROP: u32 = 21;
+const USERSPACE_FALLBACK_REASON_HOST_SCREEN_ALARM: u32 = 22;
+const USERSPACE_FALLBACK_REASON_MAX: u32 = 23;
 // #16241: per-arm hit counters for the healthy XDP dispatch, in a
 // SEPARATE per-CPU map from the degraded-path reasons above. The
 // degraded map's indices are a pinned operator ABI (Go
@@ -180,6 +182,7 @@ mod degraded_ctrl_disabled;
 mod degraded_ndp;
 mod early_filter;
 mod gre_classify;
+mod host_screen;
 mod ipv4_key;
 mod ipv4_len_gate;
 mod ipv6_ext_walk;
@@ -571,6 +574,14 @@ static USERSPACE_WG_INGRESS_ZONES: HashMap<UserspaceWgIngressZoneKey, u32> =
 #[map(name = "userspace_land_screen")]
 static USERSPACE_LAND_SCREEN: HashMap<u32, u8> = HashMap::with_max_entries(65536, 0);
 
+// #16009: per-ingress-zone host malformed-packet screen bitmask (see
+// `host_screen`). Keyed by the same StableZoneID as `userspace_land_screen`.
+// A present row (even 0) marks worker screen state active for fail-closed
+// extractor errors; bits 0..=8 independently enable the 9 stateless malformed
+// checks and bit 9 enables profile-wide alarm-without-drop.
+#[map(name = "userspace_host_screen")]
+static USERSPACE_HOST_SCREEN: HashMap<u32, u16> = HashMap::with_max_entries(65536, 0);
+
 // Entries exist only for unique local-address owners and WG ports served by
 // that same zone. Zone 0 and missing keys both fail closed.
 #[map(name = "userspace_wg_zone_admission")]
@@ -926,6 +937,9 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
             &parsed,
         );
         if is_degraded_local_or_control(ctrl, data, data_end, &parsed, get_ingress_domain(), ingress_ifindex) {
+            if host_screen_gate(ctx, &parsed, ingress_ifindex) {
+                return drop_degraded_transit(ctrl, USERSPACE_FALLBACK_REASON_HOST_SCREEN_DROP);
+            }
             return pass_local_control(ctrl, reason);
         }
         return drop_degraded_transit(ctrl, reason);
@@ -983,6 +997,9 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
         wg_steer_session_action == USERSPACE_SESSION_ACTION_REDIRECT,
         wg_steer_session_action == USERSPACE_SESSION_ACTION_PASS_TO_KERNEL,
     ) {
+        if host_screen_gate(ctx, &parsed, ingress_ifindex) {
+            return drop_degraded_transit(ctrl, USERSPACE_FALLBACK_REASON_HOST_SCREEN_DROP);
+        }
         incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_WG_STEER);
         return Ok(cpumap_or_pass(ctrl));
     }
@@ -1008,6 +1025,9 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
             wg_zone_admits_packet(&parsed, ingress_ifindex, true),
         );
     if !native_gre_fragment && !wg_fragment && should_fallback_early(&parsed) {
+        if host_screen_gate(ctx, &parsed, ingress_ifindex) {
+            return drop_degraded_transit(ctrl, USERSPACE_FALLBACK_REASON_HOST_SCREEN_DROP);
+        }
         incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_EARLY_FILTER);
         record_trace(
             ctrl.flags,
@@ -1078,6 +1098,12 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
                     if zero_hop_limit_local_drop_shim(&parsed, ctrl.flags) {
                         return Ok(xdp_action::XDP_DROP);
                     }
+                    if host_screen_gate(ctx, &parsed, ingress_ifindex) {
+                        return drop_degraded_transit(
+                            ctrl,
+                            USERSPACE_FALLBACK_REASON_HOST_SCREEN_DROP,
+                        );
+                    }
                     record_trace(
                         ctrl.flags,
                         ingress_ifindex,
@@ -1105,6 +1131,12 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
                             is_interface_nat_destination(&parsed, ingress_domain),
                         )
                     {
+                        if host_screen_gate(ctx, &parsed, ingress_ifindex) {
+                            return drop_degraded_transit(
+                                ctrl,
+                                USERSPACE_FALLBACK_REASON_HOST_SCREEN_DROP,
+                            );
+                        }
                         incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_SESSION_MISS_NAT_NDP);
                         return Ok(cpumap_or_pass(ctrl));
                     }
@@ -1120,12 +1152,24 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
                             is_proxy_ndp_destination(&parsed, ingress_domain),
                         )
                     {
+                        if host_screen_gate(ctx, &parsed, ingress_ifindex) {
+                            return drop_degraded_transit(
+                                ctrl,
+                                USERSPACE_FALLBACK_REASON_HOST_SCREEN_DROP,
+                            );
+                        }
                         incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_SESSION_MISS_PROXY_NDP);
                         return Ok(cpumap_or_pass(ctrl));
                     }
                     if (parsed.protocol == PROTO_ICMP || parsed.protocol == PROTO_ICMPV6)
                         && is_icmp_to_interface_nat_local(&parsed, ingress_domain)
                     {
+                        if host_screen_gate(ctx, &parsed, ingress_ifindex) {
+                            return drop_degraded_transit(
+                                ctrl,
+                                USERSPACE_FALLBACK_REASON_HOST_SCREEN_DROP,
+                            );
+                        }
                         record_trace(
                             ctrl.flags,
                             ingress_ifindex,
@@ -1174,6 +1218,12 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
                             incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_SESSION_MISS_LOCAL);
                             return Ok(xdp_action::XDP_DROP);
                         }
+                        if host_screen_gate(ctx, &parsed, ingress_ifindex) {
+                            return drop_degraded_transit(
+                                ctrl,
+                                USERSPACE_FALLBACK_REASON_HOST_SCREEN_DROP,
+                            );
+                        }
                         record_trace(
                             ctrl.flags,
                             ingress_ifindex,
@@ -1202,6 +1252,12 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
                             parsed.wire_protocol,
                             (ctrl.flags & USERSPACE_CTRL_FLAG_NATIVE_GRE) != 0,
                         ) {
+                            if host_screen_gate(ctx, &parsed, ingress_ifindex) {
+                                return drop_degraded_transit(
+                                    ctrl,
+                                    USERSPACE_FALLBACK_REASON_HOST_SCREEN_DROP,
+                                );
+                            }
                             incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_SESSION_MISS_IFNAT_KERNEL_TUNNEL);
                             return Ok(cpumap_or_pass(ctrl));
                         }
@@ -1228,6 +1284,9 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
                 InnerSessionAction::from_classifier_action(inner_action),
             )
         {
+            if host_screen_gate(ctx, &parsed, ingress_ifindex) {
+                return drop_degraded_transit(ctrl, USERSPACE_FALLBACK_REASON_HOST_SCREEN_DROP);
+            }
             record_trace(
                 ctrl.flags,
                 ingress_ifindex,
@@ -1814,6 +1873,9 @@ fn degraded_ctrl_disabled_action(ctx: &XdpContext, ctrl: &UserspaceCtrl) -> Resu
     let local_or_control = is_degraded_local_or_control(ctrl, data, data_end, &parsed, ingress_domain, ingress_ifindex);
     match degraded_ctrl_disabled::local_control_or_drop(local_or_control) {
         degraded_ctrl_disabled::DegradedCtrlDisabledDisposition::PassLocalControl => {
+            if host_screen_gate(ctx, &parsed, ingress_ifindex) {
+                return drop_degraded_transit(ctrl, USERSPACE_FALLBACK_REASON_HOST_SCREEN_DROP);
+            }
             incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_CTRL_DISABLED_LOCAL);
             pass_local_control(ctrl, USERSPACE_FALLBACK_REASON_CTRL_DISABLED)
         }
@@ -2939,6 +3001,223 @@ pub extern "C" fn xpf_global_land_gate(pkt: *const ParsedPacket, ifindex: u32) -
         LandDisposition::Drop => 1,
         LandDisposition::AlarmPass => {
             let _ = xpf_global_incr_fallback_stat(USERSPACE_FALLBACK_REASON_LAND_ALARM);
+            0
+        }
+    }
+}
+
+// #16009: post-#18324 BTF_FUNC_GLOBAL host-bound malformed-packet screen gate.
+//
+// Invoked ONLY on the 11 terminal kernel-PASS arms (0 ns / 0 insns / 0 map
+// reads on redirected transit packets). Clean host-bound packets evaluate only
+// raw L3 header bytes plus `ParsedPacket` scalars and return 0 before touching
+// any BPF map. Isolated `BTF_FUNC_GLOBAL` scanners keep IPv4 options (ihl > 20)
+// and IPv6 extension-header chains out of the clean fast path and out of the
+// caller's verifier state space.
+#[inline(always)]
+fn host_screen_gate(xdp: &XdpContext, pkt: &ParsedPacket, ifindex: u32) -> bool {
+    xpf_global_host_screen_gate(xdp.ctx as *mut xdp_md, pkt as *const ParsedPacket, ifindex) != 0
+}
+
+#[allow(private_interfaces)]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn xpf_global_scan_ipv4_opts(md: *mut xdp_md, l3_offset: u64, ihl: u64) -> u32 {
+    if l3_offset > 64 || ihl <= 20 || ihl > 60 {
+        return 0;
+    }
+    let data = unsafe { (*md).data as usize };
+    let data_end = unsafe { (*md).data_end as usize };
+    unsafe {
+        host_screen::scan_ipv4_options_raw(
+            data,
+            data_end,
+            (l3_offset as usize) + 20,
+            (ihl as usize) - 20,
+        )
+    }
+}
+
+#[allow(private_interfaces)]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn xpf_global_scan_ipv6_step(
+    md: *mut xdp_md,
+    st: *mut host_screen::V6ScanState,
+) -> u32 {
+    if st.is_null() {
+        return 0;
+    }
+    let data = unsafe { (*md).data as usize };
+    let data_end = unsafe { (*md).data_end as usize };
+    unsafe { host_screen::scan_ipv6_ext_step_raw(data, data_end, &mut *st) }
+}
+
+#[allow(private_interfaces)]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn xpf_global_host_screen_v4(md: *mut xdp_md, pkt: *const ParsedPacket) -> u32 {
+    if pkt.is_null() {
+        return 0;
+    }
+    let pkt = unsafe { &*pkt };
+    let l3_off = pkt.l3_offset as usize;
+    if l3_off > 64 {
+        return 0;
+    }
+    let ihl = {
+        let data = unsafe { (*md).data as usize };
+        let data_end = unsafe { (*md).data_end as usize };
+        let Some(b0) = (unsafe { read_bytes(data, data_end, l3_off, 1) }) else {
+            return 0;
+        };
+        ((b0[0] & 0x0f) as u32) * 4
+    };
+    if ihl < 20 || ihl > 60 {
+        return 0;
+    }
+    let opt_scan = if ihl > 20 {
+        xpf_global_scan_ipv4_opts(md, l3_off as u64, ihl as u64)
+    } else {
+        0
+    };
+    let data = unsafe { (*md).data as usize };
+    let data_end = unsafe { (*md).data_end as usize };
+    let Some(iph) = (unsafe { read_bytes(data, data_end, l3_off, 10) }) else {
+        return 0;
+    };
+    let total_len = u16::from_be_bytes([iph[2], iph[3]]) as u32;
+    let frag_field = u16::from_be_bytes([iph[6], iph[7]]);
+    let wire_proto = iph[9];
+    let pkt_cap_len = if data_end > data { data_end - data } else { 0 };
+    let v4_flags_in_capture = pkt_cap_len >= l3_off + (ihl as usize) + 14;
+    let facts = host_screen::ipv4_facts_from_hdr(
+        ihl,
+        total_len,
+        frag_field,
+        wire_proto,
+        opt_scan,
+        pkt.protocol,
+        pkt.tcp_flags,
+        pkt.tcp_flags_unknown,
+        v4_flags_in_capture,
+        pkt.flow_dst_port,
+    );
+    let trips = host_screen::host_malformed_verdict(&facts) as u32;
+    let parse_err = (facts.has_parse_error() as u32) << 16;
+    trips | parse_err
+}
+
+#[allow(private_interfaces)]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn xpf_global_scan_ipv6_screen(md: *mut xdp_md, pkt: *const ParsedPacket) -> u32 {
+    if pkt.is_null() {
+        return 0;
+    }
+    let pkt = unsafe { &*pkt };
+    let l3_off = pkt.l3_offset as usize;
+    if l3_off > 64 {
+        return 0;
+    }
+    let (payload_len, first_nh) = {
+        let data = unsafe { (*md).data as usize };
+        let data_end = unsafe { (*md).data_end as usize };
+        let Some(ip6) = (unsafe { read_bytes(data, data_end, l3_off, 7) }) else {
+            return 0;
+        };
+        (u16::from_be_bytes([ip6[4], ip6[5]]), ip6[6])
+    };
+    if eh_class(first_nh) == EH_CLASS_TERMINAL {
+        let facts = host_screen::ipv6_facts_from_scan(
+            0,
+            first_nh,
+            false,
+            pkt.protocol,
+            pkt.tcp_flags,
+            pkt.tcp_flags_unknown,
+            pkt.flow_dst_port,
+        );
+        return host_screen::host_malformed_verdict(&facts) as u32;
+    }
+    // Keep only `(md, pkt, &mut st, i)` live across the step loop (<= 4
+    // callee-saved regs) so this frame stays <= 32 B on 6.8/6.12 32B rounding.
+    let mut st = host_screen::V6ScanState::new(l3_off as u16, payload_len, first_nh);
+    for _ in 0..MAX_EXT_HDRS {
+        if xpf_global_scan_ipv6_step(md, &mut st as *mut host_screen::V6ScanState) == 0 {
+            break;
+        }
+    }
+    let scan = st.finalize();
+    let facts = host_screen::ipv6_facts_from_scan(
+        scan,
+        0,
+        true,
+        pkt.protocol,
+        pkt.tcp_flags,
+        pkt.tcp_flags_unknown,
+        pkt.flow_dst_port,
+    );
+    let trips = host_screen::host_malformed_verdict(&facts) as u32;
+    let parse_err = (facts.has_parse_error() as u32) << 16;
+    trips | parse_err
+}
+
+#[allow(private_interfaces)]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn xpf_global_host_screen_gate(
+    md: *mut xdp_md,
+    pkt: *const ParsedPacket,
+    ifindex: u32,
+) -> u32 {
+    if pkt.is_null() {
+        return 0;
+    }
+    let pkt_ref = unsafe { &*pkt };
+    let packed_verdict = match pkt_ref.addr_family {
+        AF_INET => xpf_global_host_screen_v4(md, pkt),
+        AF_INET6 => xpf_global_scan_ipv6_screen(md, pkt),
+        _ => return 0,
+    };
+    if packed_verdict == 0 {
+        return 0;
+    }
+    let trips = (packed_verdict & 0xffff) as u16;
+    let parse_err = (packed_verdict >> 16) != 0;
+
+    let ingress_key = UserspaceWgIngressZoneKey {
+        ifindex,
+        vlan_id: if pkt_ref.vlan_present {
+            pkt_ref.vlan_id
+        } else {
+            u16::MAX
+        },
+        reserved: 0,
+    };
+    let zone_id = (unsafe { USERSPACE_WG_INGRESS_ZONES.get(&ingress_key) })
+        .copied()
+        .unwrap_or(0);
+    let mut row_present = false;
+    let mut zone_mask = 0u16;
+    if zone_id != 0 {
+        if let Some(&m) = unsafe { USERSPACE_HOST_SCREEN.get(&zone_id) } {
+            row_present = true;
+            zone_mask = m;
+        }
+    }
+
+    match host_screen::host_malformed_disposition(
+        zone_id != 0,
+        row_present,
+        zone_mask,
+        trips,
+        parse_err,
+    ) {
+        host_screen::HostScreenDisposition::Pass => 0,
+        host_screen::HostScreenDisposition::Drop => 1,
+        host_screen::HostScreenDisposition::Alarm => {
+            let _ = xpf_global_incr_fallback_stat(USERSPACE_FALLBACK_REASON_HOST_SCREEN_ALARM);
             0
         }
     }

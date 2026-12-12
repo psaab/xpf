@@ -865,6 +865,7 @@ func isExactRegistryMapName(s string) bool {
 		mapNameUserspaceInterfaceNATv4,
 		mapNameUserspaceInterfaceNATv6,
 		mapNameUserspaceProxyNDPv6,
+		mapNameUserspaceHostScreen,
 		mapNameUserspaceShimDegradedStats:
 		return true
 	}

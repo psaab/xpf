@@ -201,6 +201,9 @@ func injectClassifierManager16689(t *testing.T, domainCap uint32) (*Manager, *eb
 	injectShimMapSpec(t, m.bpfShim, mapNameUserspaceLandScreen, &ebpf.MapSpec{
 		Type: ebpf.Hash, KeySize: 4, ValueSize: 1, MaxEntries: userspaceLandScreenMapCapacity,
 	})
+	injectShimMapSpec(t, m.bpfShim, mapNameUserspaceHostScreen, &ebpf.MapSpec{
+		Type: ebpf.Hash, KeySize: 4, ValueSize: 2, MaxEntries: userspaceHostScreenMapCapacity,
+	})
 	// #17849: classifier sync unconditionally syncs the proxy-NDP map
 	// (maps_sync.go syncProxyNDPAddressMapsWithSetsLocked); the fixture
 	// predates that requirement (#17493) and failed with "map not
