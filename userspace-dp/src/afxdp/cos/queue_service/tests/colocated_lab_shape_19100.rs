@@ -436,20 +436,81 @@ fn class_eleven_stays_within_the_residual_while_the_exact_class_demands_19100() 
 
 /// #19119 (filed from #19100 design v2 §3(b)): with spare capacity on the
 /// colocated worker (exact 8 + 8 on 11 Gb/s workers) the colocated instance
-/// gets about 0.6 of each peer at weight 16 (CoV 0.52-0.57 on #18748 v3 and
-/// #19025 v3; the twin and weight-1 arms are fair). Attributed to the
-/// first-come root lease plus TX debt from large surplus batches on the
-/// colocated worker, which publishes exact demand on 25% of steps; outside
-/// the turn and the claims. Class 11 owns the root less the exact 16 Gb/s,
-/// so its floor is 0.9 of 9 Gb/s.
+/// previously got about 0.6 of each peer at weight 16 (CoV 0.52-0.57 on
+/// #18748 v3 and #19025 v3) because non-exact surplus drew FCFS from the
+/// shared root lease while TX debt on w9 intermittently flipped exact demand
+/// on. Resolved by `RootNonExactFairState` per-worker epoch fair-share and
+/// sub-tick root yield (`types/shared_cos_lease/root_fair.rs`,
+/// `queue_service/root_fair_acquire.rs`) plus `#19144` reserve-before-submit
+/// residual metering (w9/w1/w3 ~3.00/3.00/3.00 Gb/s, CoV 0.333-0.335 <=
+/// 0.383). Class 11 owns the root less the exact 16 Gb/s, so its floor is
+/// 0.9 of 9 Gb/s.
 #[test]
-#[ignore = "#19119: colocated non-exact instance at ~0.6x its peers with spare capacity"]
 fn with_spare_capacity_a_colocated_instance_meets_gate_2_19119() {
     check_arms(&[(
         "spare capacity w16, v6 8+8 on w9+w2",
         lab_arm(&LAB_V6_WORKERS, 8, LAB_Q11_WEIGHT, false),
         0.9 * (SHAPING_GBIT - 16.0),
     )]);
+}
+
+/// #19119 acceptance controls: the twin (exact on w2+w4, no colocation) and
+/// weight-1 colocated arms in the capacity-sufficient 8+8 Gb/s regime must
+/// both remain Gate-2 green across every seed.
+#[test]
+fn with_spare_capacity_controls_meet_gate_2_19119() {
+    let floor = 0.9 * (SHAPING_GBIT - 16.0);
+    check_arms(&[
+        ("spare capacity twin w16, v6 8+8 on w2+w4", lab_arm(&[2, 4], 8, LAB_Q11_WEIGHT, false), floor),
+        ("spare capacity w1, v6 8+8 on w9+w2", lab_arm(&LAB_V6_WORKERS, 8, 1, false), floor),
+    ]);
+}
+
+/// #19119 equal-flow regression guard: with equal non-exact flow counts
+/// `[2, 2, 2]` across w9/w1/w3 (`Cstruct = 0.0`, Gate 2 ceiling `0.05`) at
+/// surplus weight 16, the colocated instance must still match its peers
+/// without relying on a flow-count advantage, while exact keeps >= 99.5% of
+/// its offered 16 Gb/s.
+#[test]
+fn with_spare_capacity_equal_flows_meet_gate_2_19119() {
+    let mut arm = lab_arm(&LAB_V6_WORKERS, 8, LAB_Q11_WEIGHT, false);
+    for &w in &LAB_V4_WORKERS {
+        arm.nonexact_flows[w] = 2;
+    }
+    let floor = 0.9 * (SHAPING_GBIT - 16.0);
+    assert_every_seed("spare capacity w16 equal flows [2,2,2]", &arm, |o| {
+        let exact = o.exact_gbps();
+        if exact < 0.995 * 16.0 {
+            return Err(format!("exact {exact:.3} Gb/s < 99.5% of 16 Gb/s offered"));
+        }
+        let total = o.nonexact_total_gbps();
+        if total < floor {
+            return Err(format!("class 11 {total:.3} Gb/s < floor {floor:.3} Gb/s"));
+        }
+        let flows = lab_flow_gbps(o);
+        let observed = cov(&flows);
+        if observed > 0.05 {
+            let instances: Vec<String> = LAB_V4_WORKERS
+                .iter()
+                .map(|w| format!("w{w} {:.3}", o.nonexact_gbps(*w)))
+                .collect();
+            return Err(format!(
+                "Gate 2 (equal flows, Cstruct=0.0): per-flow CoV {observed:.3} > 0.05 \
+                 (class 11 {total:.3} Gb/s; instances {})",
+                instances.join(", ")
+            ));
+        }
+        for &w in &LAB_V4_WORKERS {
+            if o.longest_unserved_ns[w] > MAX_UNSERVED_NS {
+                return Err(format!(
+                    "worker {w}: unserved {} ms > {} ms",
+                    o.longest_unserved_ns[w] / 1_000_000,
+                    MAX_UNSERVED_NS / 1_000_000
+                ));
+            }
+        }
+        Ok(())
+    });
 }
 
 /// Report-only attribution for the capacity-sufficient regime (#19100 v2
