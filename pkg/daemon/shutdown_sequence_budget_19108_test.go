@@ -1074,3 +1074,86 @@ func TestRunShutdownSequenceResetMarksHandoffDirtyWhenSweepSkippedOrTimedOut1910
 		t.Fatalf("CheckResetHandoff() = %v, want ErrResetHandoffDirty", err)
 	}
 }
+
+// TestRunShutdownSequenceHungFRRWithdrawBoundedByFRRStopCap19108 pins that a
+// hung #19109/#19122 graceful FRR withdrawal batch is strictly bounded by
+// shutdownFRRStopCap (zero budget increase) and never starves subsequent Tier 2
+// HA-critical steps (such as dataplane-stop).
+func TestRunShutdownSequenceHungFRRWithdrawBoundedByFRRStopCap19108(t *testing.T) {
+	seamTransitClose9686(t)
+	store := commitShutdownFixture9686(t, haWithdrawConfigBody19109(false))
+	cfg := store.ActiveConfig()
+
+	cm := cluster.NewManager(0, 1)
+	cm.UpdateConfig(cfg.Chassis.Cluster)
+	t.Cleanup(cm.Stop)
+	alivePeer18540(cm)
+	cm.SetGroupStateForTesting(0, cluster.StatePrimary)
+	cm.SetGroupStateForTesting(1, cluster.StatePrimary)
+
+	gate := make(chan struct{})
+	t.Cleanup(func() { close(gate) })
+	frrRec := &frr.RecordingExecutor{
+		ShutdownBatchGate: gate,
+	}
+	frrMgr := frr.NewForTest(filepath.Join(t.TempDir(), "frr.conf"), frrRec)
+	t.Cleanup(frrMgr.Stop)
+
+	dp := &budgetTestDP19108{ha: &budgetTestHA19108{}}
+	daemonCtx, daemonCancel := context.WithCancel(context.Background())
+	t.Cleanup(daemonCancel)
+
+	var frrObserved, frrCompleted, dpCompleted atomic.Bool
+	const injectedBudget = 340 * time.Millisecond // frr-stop scales to ~50ms
+	d := &Daemon{
+		store:                  store,
+		applySem:               semaphore.NewWeighted(1),
+		daemonCtx:              daemonCtx,
+		cluster:                cm,
+		frr:                    frrMgr,
+		shutdownBudgetOverride: injectedBudget,
+		shutdownStepObserver: func(step string, completed bool) {
+			switch step {
+			case "frr-stop":
+				frrObserved.Store(true)
+				frrCompleted.Store(completed)
+			case "dataplane-stop":
+				dpCompleted.Store(completed)
+			}
+		},
+	}
+	d.setDataplane(dp)
+	if err := frrMgr.ApplyFull(d.assembleFRRConfig(cfg, nil)); err != nil {
+		t.Fatalf("precondition ApplyFull: %v", err)
+	}
+
+	start := time.Now()
+	var runWg sync.WaitGroup
+	if err := d.runShutdownSequence(context.Background(), &runWg, func() {}, nil); err != nil {
+		t.Fatalf("runShutdownSequence: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed > 2*time.Second {
+		t.Fatalf("runShutdownSequence took %v with hung FRR withdrawal, expected prompt bound within %v", elapsed, injectedBudget)
+	}
+	if !frrObserved.Load() {
+		t.Fatal("frr-stop step was never observed")
+	}
+	if got := frrRec.ShutdownBatchesSnapshot(); len(got) != 1 {
+		t.Fatalf("ShutdownBatches = %d, want 1", len(got))
+	}
+	if len(frrRec.ShutdownBatchCtxCanceled) != 1 || frrRec.ShutdownBatchCtxCanceled[0] {
+		t.Errorf("ShutdownBatchCtxCanceled = %v, want [false]", frrRec.ShutdownBatchCtxCanceled)
+	}
+	if len(frrRec.ShutdownBatchHasDeadline) != 1 || !frrRec.ShutdownBatchHasDeadline[0] {
+		t.Errorf("ShutdownBatchHasDeadline = %v, want [true]", frrRec.ShutdownBatchHasDeadline)
+	}
+	if !dpCompleted.Load() {
+		t.Error("hung FRR withdrawal starved dataplane-stop")
+	}
+	// Because ShutdownBatchGate selects on ctx.Done(), the withdrawal batch
+	// cancels right at frrBudget (so frr-stop may report either timed-out or
+	// just-returned on cancellation); the crucial invariant is bounded wall time
+	// and dataplane-stop completion.
+	_ = frrCompleted.Load()
+}

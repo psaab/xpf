@@ -397,28 +397,7 @@ func (m *Manager) noteQuarantined(name string) {
 // shutdown sequence; safe to call multiple times and on managers that
 // never went degraded.
 func (m *Manager) Stop() {
-	// Disable BEFORE waiting (Codex code-r1 M1): an in-flight commit
-	// reaching its degraded handling after Stop() starts must not
-	// retryWG.Add a new episode behind the Wait (WaitGroup Add/Wait
-	// misuse + a leaked goroutine). retryEnabled is read and Add(1)
-	// happens under the same retryMu, so any ensure either completed
-	// its Add before this disable or observes it and spawns nothing.
-	m.retryMu.Lock()
-	m.retryEnabled = false
-	m.fastStopped = true // #19050: no fast install starts behind the Wait below
-	m.retryMu.Unlock()
-	if m.mgrCancel != nil {
-		m.mgrCancel()
-	}
-	m.retryWG.Wait()
-	// The cancel above kills an in-flight fast vtysh at once, so this join is
-	// bounded by process teardown, not by reloadTimeout.
-	m.fastWG.Wait()
-	// #19083: a requested static-NHT rebind no drain completed is settled
-	// here, after the workers above exited, with its own bounded context. It
-	// runs AFTER the fast-install join, so a line a just-finished batch
-	// registered is covered.
-	m.settleOwedStaticNHTRebind19083()
+	m.stopInternal(context.Background(), nil, true)
 }
 
 // lifetimeCtx returns the manager lifetime context, tolerating

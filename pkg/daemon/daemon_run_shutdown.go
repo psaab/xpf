@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/configstore"
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
+	"github.com/psaab/xpf/pkg/frr"
 )
 
 // applyCloseoutDrainTimeout bounds the shared apply-semaphore acquisition
@@ -549,9 +551,24 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	// #18540: HAND EVERY REDUNDANCY GROUP TO THE PEER NOW (after Kea stop and
 	// before VIP removal, VRRP stop, and d.cluster.Stop which closes the
 	// heartbeat sender). Non-blocking; no-op with no live peer.
+	// #19109/#19122: snapshot pre-resign global and any-RG ownership
+	// synchronously before resigning, and record whether resign handed groups
+	// away so frr-stop withdraws RG0-following peerings and IFNAME-class
+	// statics only on a peered HA stop (never on a lone-node or standalone stop).
+	var (
+		preResignGlobalOwned bool
+		preResignAnyRGOwned  bool
+		clusterResigned      atomic.Int64
+	)
 	if haMode && d.cluster != nil {
+		preResignAnyRGOwned = d.cluster.IsLocalPrimaryAny()
+		if primary, known := d.cluster.LocalGroupPrimary(0); known {
+			preResignGlobalOwned = primary
+		} else {
+			preResignGlobalOwned = preResignAnyRGOwned
+		}
 		budget.runStep("cluster-resign", shutdownResignCap, 0, func() {
-			d.cluster.ResignForPlannedShutdown()
+			clusterResigned.Store(int64(d.cluster.ResignForPlannedShutdown()))
 		})
 	}
 
@@ -635,7 +652,20 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	}
 	if d.frr != nil {
 		d.clearClusterNull0Verifier19081()
-		budget.runStep("frr-stop", shutdownFRRStopCap, 0, func() {
+		frrBudget := budget.stepBudget(shutdownFRRStopCap, 0)
+		var withdrawIn *frr.GracefulShutdownWithdrawInput
+		if frrBudget > 0 && haMode && clusterResigned.Load() > 0 {
+			withdrawIn = d.buildFRRGracefulShutdownWithdrawInput(cfg, preResignGlobalOwned, preResignAnyRGOwned)
+		}
+		budget.runStepWithDuration("frr-stop", frrBudget, func() {
+			if withdrawIn != nil {
+				// Use a fresh context bounded by frrBudget (never d.applyCancelCtx(),
+				// which was cancelled in Tier 0).
+				frrCtx, frrCancel := context.WithTimeout(context.Background(), frrBudget)
+				defer frrCancel()
+				d.frr.StopWithGracefulWithdraw(frrCtx, withdrawIn)
+				return
+			}
 			d.frr.Stop()
 		})
 	}

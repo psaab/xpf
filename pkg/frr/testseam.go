@@ -57,6 +57,16 @@ type RecordingExecutor struct {
 	// FastInstallErr fails them.
 	FastInstalls   [][]string
 	FastInstallErr error
+	// ShutdownBatches records every graceful-shutdown withdrawal batch
+	// (#19109/#19122: non-NHT batches containing at least one `no ` line);
+	// ShutdownBatchErr fails them. When ShutdownBatchGate is non-nil, the
+	// batch waits on it (or ctx.Done()) before returning. Guarded by mu;
+	// read batches with ShutdownBatchesSnapshot.
+	ShutdownBatches          [][]string
+	ShutdownBatchErr         error
+	ShutdownBatchGate        chan struct{}
+	ShutdownBatchCtxCanceled []bool
+	ShutdownBatchHasDeadline []bool
 	// VtyshResp overrides Vtysh output by exact command string for cross-package
 	// tests (#19081). VtyshErrByCmd overrides Vtysh errors by exact command
 	// string. VtyshCalls records every Vtysh command executed (read via
@@ -78,18 +88,47 @@ func (r *RecordingExecutor) applyNHTBindingLocked(line string) {
 }
 
 // VtyshConfigLines records a configuration batch: an NHT-binding batch in
-// ConfigBatches, any other in FastInstalls.
-func (r *RecordingExecutor) VtyshConfigLines(_ context.Context, lines []string) ([]byte, error) {
+// ConfigBatches, a shutdown withdrawal batch (non-NHT with at least one `no `
+// line) in ShutdownBatches, and any other batch in FastInstalls.
+func (r *RecordingExecutor) VtyshConfigLines(ctx context.Context, lines []string) ([]byte, error) {
 	if len(lines) == 0 {
 		return nil, nil
 	}
 	nht := true
+	hasWithdraw := false
 	for _, l := range lines {
 		if !strings.HasPrefix(l, "ip nht ") && !strings.HasPrefix(l, "ipv6 nht ") {
 			nht = false
 		}
+		if strings.HasPrefix(strings.TrimSpace(l), "no ") {
+			hasWithdraw = true
+		}
 	}
 	r.mu.Lock()
+	if !nht && hasWithdraw {
+		r.ShutdownBatches = append(r.ShutdownBatches, append([]string(nil), lines...))
+		canceled := ctx != nil && ctx.Err() != nil
+		hasDeadline := false
+		if ctx != nil {
+			_, hasDeadline = ctx.Deadline()
+		}
+		r.ShutdownBatchCtxCanceled = append(r.ShutdownBatchCtxCanceled, canceled)
+		r.ShutdownBatchHasDeadline = append(r.ShutdownBatchHasDeadline, hasDeadline)
+		err, gate := r.ShutdownBatchErr, r.ShutdownBatchGate
+		r.mu.Unlock()
+		if gate != nil {
+			if ctx != nil {
+				select {
+				case <-gate:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			} else {
+				<-gate
+			}
+		}
+		return nil, err
+	}
 	if !nht {
 		r.FastInstalls = append(r.FastInstalls, append([]string(nil), lines...))
 		err := r.FastInstallErr
@@ -115,6 +154,18 @@ func (r *RecordingExecutor) ConfigBatchesSnapshot() [][]string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([][]string(nil), r.ConfigBatches...)
+}
+
+// ShutdownBatchesSnapshot returns a race-safe copy of recorded shutdown
+// withdrawal batches (#19109, #19122).
+func (r *RecordingExecutor) ShutdownBatchesSnapshot() [][]string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([][]string, len(r.ShutdownBatches))
+	for i, b := range r.ShutdownBatches {
+		out[i] = append([]string(nil), b...)
+	}
+	return out
 }
 
 // VtyshCallsSnapshot returns a race-safe copy of recorded Vtysh commands.

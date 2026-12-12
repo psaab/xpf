@@ -308,3 +308,66 @@ func isAllDigits19083(s string) bool {
 	}
 	return true
 }
+
+// TestStaticIFNAMEClassBoundary19122 pins IsStaticIFNAMEClass19122 across
+// every static-route next-hop shape, VRF/table/distance modifier, and negative
+// route so the #19122 graceful-shutdown withdrawal targets strictly the
+// IFNAME-class statics that #19083 NHT and zebra's global-v6 connected check
+// do not withdraw on their own.
+func TestStaticIFNAMEClassBoundary19122(t *testing.T) {
+	cases := []struct {
+		name string
+		line string
+		want bool
+	}{
+		// Covered by #19083 static NHT (plain gateways) -> false.
+		{"plain v4 gateway", "ip route 198.51.100.0/24 172.16.50.1 5", false},
+		{"plain v4 gateway no distance", "ip route 198.51.100.0/24 172.16.50.1", false},
+		{"plain v4 gateway vrf", "ip route 198.51.100.0/24 172.16.50.1 5 vrf vrf-BLUE", false},
+		{"plain v4 gateway table", "ip route 198.51.100.0/24 172.16.50.1 5 table 10", false},
+		{"plain global v6 gateway", "ipv6 route 2001:db8:1::/64 2001:db8:50::1 5", false},
+
+		// Covered by zebra connected-on-interface check (global v6 gw+ifname) -> false.
+		{"global v6 gw+ifname", "ipv6 route 2001:db8:1::/64 2001:db8:50::1 ge-0-0-2.50 5", false},
+		{"global v6 gw+ifname vrf", "ipv6 route 2001:db8:1::/64 2001:db8:50::1 ge-0-0-2.50 5 vrf vrf-BLUE", false},
+		{"global v6 gw+ifname table", "ipv6 route 2001:db8:1::/64 2001:db8:50::1 ge-0-0-2.50 5 table 10", false},
+
+		// Negative / blackhole routes -> false.
+		{"v4 Null0", "ip route 10.0.0.0/8 Null0 5", false},
+		{"v4 Null0 cluster default", "ip route 0.0.0.0/0 Null0 250", false},
+		{"v6 Null0", "ipv6 route 2001:db8::/32 Null0 5", false},
+		{"v4 reject", "ip route 10.0.0.0/8 reject 5", false},
+		{"v6 reject", "ipv6 route 2001:db8::/32 reject 5", false},
+		{"v4 blackhole", "ip route 10.0.0.0/8 blackhole 5", false},
+		{"v4 blackhole vrf", "ip route 10.0.0.0/8 blackhole 5 vrf vrf-BLUE", false},
+
+		// #19122 class (1): v4 gateway + ifname -> true.
+		{"v4 gw+ifname", "ip route 198.51.100.64/26 172.16.50.1 ge-0-0-2.50 5", true},
+		{"v4 gw+ifname no distance", "ip route 198.51.100.64/26 172.16.50.1 ge-0-0-2.50", true},
+		{"v4 gw+ifname vrf", "ip route 198.51.100.64/26 172.16.50.1 ge-0-0-2.50 5 vrf vrf-BLUE", true},
+		{"v4 gw+ifname table", "ip route 198.51.100.64/26 172.16.50.1 ge-0-0-2.50 5 table 10", true},
+
+		// #19122 class (2): interface-only v4 and v6 -> true.
+		{"v4 ifname-only", "ip route 198.51.100.128/26 ge-0-0-2.50 5", true},
+		{"v4 ifname-only vrf", "ip route 198.51.100.128/26 ge-0-0-2.50 5 vrf vrf-BLUE", true},
+		{"v4 ifname-only table", "ip route 198.51.100.128/26 ge-0-0-2.50 5 table 10", true},
+		{"v6 ifname-only", "ipv6 route 2001:db8:3::/64 ge-0-0-2.50 5", true},
+		{"v6 ifname-only vrf", "ipv6 route 2001:db8:3::/64 ge-0-0-2.50 5 vrf vrf-BLUE", true},
+
+		// #19122 class (3): v6 link-local with or without ifname -> true.
+		{"v6 link-local+ifname", "ipv6 route 2001:db8:2::/64 fe80::1 ge-0-0-2.50 5", true},
+		{"v6 link-local+ifname vrf", "ipv6 route 2001:db8:2::/64 fe80::1 ge-0-0-2.50 5 vrf vrf-BLUE", true},
+		{"v6 link-local+ifname table", "ipv6 route 2001:db8:2::/64 fe80::1 ge-0-0-2.50 5 table 10", true},
+		{"v6 link-local bare", "ipv6 route 2001:db8:2::/64 fe80::1 5", true},
+
+		// Non-static / malformed lines -> false.
+		{"empty", "", false},
+		{"non-route", "router bgp 65000", false},
+		{"short route", "ip route 10.0.0.0/8", false},
+	}
+	for _, tc := range cases {
+		if got := IsStaticIFNAMEClass19122(tc.line); got != tc.want {
+			t.Errorf("%s (%q): IsStaticIFNAMEClass19122 = %v, want %v", tc.name, tc.line, got, tc.want)
+		}
+	}
+}
