@@ -1249,6 +1249,26 @@ impl ShardedNeighborMap {
         }
         removed
     }
+
+    /// #18621: single-lock remove that leaves `PEER_SYNCED` entries untouched
+    /// with zero epoch bump (returning `None`). Used when Linux emits a
+    /// transient `RTM_NEWNEIGH(NUD_INCOMPLETE)` during an in-flight takeover
+    /// warm-pass ARP/ND solicitation so the peer-synced hint continues
+    /// forwarding until local confirmation arrives or `NUD_FAILED`/`NUD_NOARP`/
+    /// `RTM_DELNEIGH` fires. Non-`PEER_SYNCED` entries are removed and bump
+    /// their shard epoch.
+    pub(crate) fn remove_if_not_peer_synced(&self, key: &(i32, IpAddr)) -> Option<NeighborEntry> {
+        let idx = shard_idx(key);
+        let mut shard = self.lock_shard(idx);
+        if shard.get(key).is_some_and(|r| r.is_peer_synced()) {
+            return None;
+        }
+        let removed = shard.remove(key).map(|r| r.entry);
+        if removed.is_some() {
+            self.bump_shard_epoch(idx);
+        }
+        removed
+    }
     /// #16505: remove `key` only if it still maps to `expected_mac`.
     /// Used when a held-MAC verification probe went unanswered: the
     /// binding must be dropped so fresh resolution can adopt the new

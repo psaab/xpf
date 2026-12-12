@@ -826,3 +826,131 @@ fn standby_neighbors_reject_owned_ip_skip_static_and_purge_on_standalone_18621()
     assert!(coord.neighbors.dynamic.mac_change_epoch_for(&key) > ep_before);
     assert!(coord.neighbors.dynamic.epoch_version() > ver_before);
 }
+
+#[test]
+fn nud_incomplete_preserves_peer_synced_while_failed_and_noarp_remove_18621() {
+    let (coord, _rx) = standby_test_coordinator();
+    coord
+        .update_ha_state(&[HAGroupStatus {
+            rg_id: 1,
+            active: false,
+            ..HAGroupStatus::default()
+        }])
+        .expect("seed RG1 standby");
+
+    let ip_inc = Ipv4Addr::new(10, 0, 61, 120);
+    let ip_fail = Ipv4Addr::new(10, 0, 61, 121);
+    let ip_noarp = Ipv4Addr::new(10, 0, 61, 122);
+    let ip_local = Ipv4Addr::new(10, 0, 61, 123);
+    let k_inc = (IFINDEX_RG1, IpAddr::V4(ip_inc));
+    let k_fail = (IFINDEX_RG1, IpAddr::V4(ip_fail));
+    let k_noarp = (IFINDEX_RG1, IpAddr::V4(ip_noarp));
+    let k_local = (IFINDEX_RG1, IpAddr::V4(ip_local));
+    let t0 = 6_000_000_000_000u64;
+
+    assert_eq!(
+        coord.apply_standby_neighbors_at(
+            &[1],
+            &[
+                (IFINDEX_RG1, IpAddr::V4(ip_inc), NeighborEntry { mac: PEER_MAC }),
+                (IFINDEX_RG1, IpAddr::V4(ip_fail), NeighborEntry { mac: PEER_MAC }),
+                (IFINDEX_RG1, IpAddr::V4(ip_noarp), NeighborEntry { mac: PEER_MAC }),
+            ],
+            t0,
+        ),
+        3
+    );
+    coord
+        .neighbors
+        .dynamic
+        .insert_if_changed(k_local, NeighborEntry { mac: LOCAL_MAC });
+
+    let monitored: FastSet<i32> = [IFINDEX_RG1].into_iter().collect();
+    let no_verify = |_: &ShardedNeighborMap, _: (i32, IpAddr), _: [u8; 6], _: u64| {
+        panic!("PEER_SYNCED must never trigger #19231/#19232 verification");
+    };
+
+    // 1. Pure RTM_NEWNEIGH(NUD_INCOMPLETE) during warm-pass solicitation MUST
+    //    preserve PEER_SYNCED with zero epoch bump so lookup still succeeds.
+    let ep_inc = coord.neighbors.dynamic.mac_change_epoch_for(&k_inc);
+    let ver_inc = coord.neighbors.dynamic.epoch_version();
+    let body_inc = build_ndmsg_v4(IFINDEX_RG1, ip_inc, None, libc::NUD_INCOMPLETE);
+    let eff_inc = parse_neighbor_msg_with_verify_at(
+        libc::RTM_NEWNEIGH,
+        &body_inc,
+        &monitored,
+        &coord.neighbors.dynamic,
+        &no_verify,
+        t0 + 1_000_000_000,
+    );
+    assert_eq!(eff_inc, NeighborMsgEffect::None);
+    assert!(coord.neighbors.dynamic.is_peer_synced(&k_inc));
+    assert_eq!(
+        lookup_neighbor_entry(
+            &coord.forwarding,
+            Some(&coord.neighbors.dynamic),
+            IFINDEX_RG1,
+            IpAddr::V4(ip_inc),
+        )
+        .map(|e| e.mac),
+        Some(PEER_MAC),
+        "PEER_SYNCED must remain resolvable while kernel warm-pass probe is NUD_INCOMPLETE"
+    );
+    assert_eq!(
+        coord.neighbors.dynamic.mac_change_epoch_for(&k_inc),
+        ep_inc,
+        "preserving PEER_SYNCED on NUD_INCOMPLETE must not bump shard_mac_epoch"
+    );
+    assert_eq!(
+        coord.neighbors.dynamic.epoch_version(),
+        ver_inc,
+        "preserving PEER_SYNCED on NUD_INCOMPLETE must not bump epoch_version"
+    );
+
+    // Locally confirmed non-diverged entry still removes on NUD_INCOMPLETE.
+    let body_local = build_ndmsg_v4(IFINDEX_RG1, ip_local, None, libc::NUD_INCOMPLETE);
+    let eff_local = parse_neighbor_msg_with_verify_at(
+        libc::RTM_NEWNEIGH,
+        &body_local,
+        &monitored,
+        &coord.neighbors.dynamic,
+        &no_verify,
+        t0 + 1_500_000_000,
+    );
+    assert_eq!(eff_local, NeighborMsgEffect::Removed);
+    assert!(coord.neighbors.dynamic.get(&k_local).is_none());
+
+    // 2. RTM_NEWNEIGH(NUD_FAILED) removes PEER_SYNCED immediately and bumps epochs.
+    let ep_fail = coord.neighbors.dynamic.mac_change_epoch_for(&k_fail);
+    let ver_fail = coord.neighbors.dynamic.epoch_version();
+    let body_fail = build_ndmsg_v4(IFINDEX_RG1, ip_fail, None, libc::NUD_FAILED);
+    let eff_fail = parse_neighbor_msg_with_verify_at(
+        libc::RTM_NEWNEIGH,
+        &body_fail,
+        &monitored,
+        &coord.neighbors.dynamic,
+        &no_verify,
+        t0 + 2_000_000_000,
+    );
+    assert_eq!(eff_fail, NeighborMsgEffect::Removed);
+    assert!(coord.neighbors.dynamic.get(&k_fail).is_none());
+    assert!(coord.neighbors.dynamic.mac_change_epoch_for(&k_fail) > ep_fail);
+    assert!(coord.neighbors.dynamic.epoch_version() > ver_fail);
+
+    // 3. RTM_NEWNEIGH(NUD_NOARP) removes PEER_SYNCED immediately and bumps epochs.
+    let ep_noarp = coord.neighbors.dynamic.mac_change_epoch_for(&k_noarp);
+    let ver_noarp = coord.neighbors.dynamic.epoch_version();
+    let body_noarp = build_ndmsg_v4(IFINDEX_RG1, ip_noarp, None, libc::NUD_NOARP);
+    let eff_noarp = parse_neighbor_msg_with_verify_at(
+        libc::RTM_NEWNEIGH,
+        &body_noarp,
+        &monitored,
+        &coord.neighbors.dynamic,
+        &no_verify,
+        t0 + 3_000_000_000,
+    );
+    assert_eq!(eff_noarp, NeighborMsgEffect::Removed);
+    assert!(coord.neighbors.dynamic.get(&k_noarp).is_none());
+    assert!(coord.neighbors.dynamic.mac_change_epoch_for(&k_noarp) > ep_noarp);
+    assert!(coord.neighbors.dynamic.epoch_version() > ver_noarp);
+}

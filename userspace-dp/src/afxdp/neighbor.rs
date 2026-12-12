@@ -2176,6 +2176,19 @@ pub(super) fn parse_neighbor_msg_with_verify_at(
                         }
                     }
                     clear_refused_probe_verification(dynamic_neighbors.as_ref(), &key);
+                    // #18621: during takeover warm-pass solicitation, Linux
+                    // emits a transient RTM_NEWNEIGH(NUD_INCOMPLETE) while the
+                    // ARP/ND probe is in flight. Preserve PEER_SYNCED hints
+                    // across pure NUD_INCOMPLETE so first packets keep hitting
+                    // with 0 misses until ARP Reply / NDP NA confirms or
+                    // NUD_FAILED / NUD_NOARP / RTM_DELNEIGH fires.
+                    let in_flight_incomplete = (state & libc::NUD_INCOMPLETE) != 0
+                        && (state & (libc::NUD_FAILED | libc::NUD_NOARP)) == 0;
+                    if in_flight_incomplete {
+                        return removal(
+                            dynamic_neighbors.remove_if_not_peer_synced(&key).is_some(),
+                        );
+                    }
                     return removal(remove_dynamic_neighbor(dynamic_neighbors, ifindex, ip));
                 }
                 NudClass::Unknown => {
