@@ -109,34 +109,29 @@ func TestShimHeadroomOutlinesStayOutlined14851(t *testing.T) {
 	}
 	src := string(raw)
 	for _, fn := range []string{
-		"incr_fallback_stat",
 		"try_xdp_userspace",
-		"is_interface_nat_destination",
-		"live_userspace_session_action",
-		// #15645: the packed trace callee. It carries the whole trace
-		// value construction + map insert; if it re-inlines into the
-		// trace call sites the object returns to the 1M reject.
-		"record_trace_packed",
-		// #15854: the three outlines that restored PASS headroom
-		// (815623 processed insns, 18.44%) after the #15843 LAND gate
-		// pushed the object to 963340 / guest-kernel reject. The
-		// merged readiness trace is what makes binding_ready_slot
-		// pay; re-inlining any of these re-spends the per-calling-
-		// state walk (docs/log/15854.md).
-		"land_gate",
-		"wg_zone_admits_packet",
 		"binding_ready_slot",
-		// #16241: the branch-hit counter callee. It is reached from
-		// every dispatch arm; re-inlining it re-spends the map-update
-		// walk per arm (measured: the whole instrumentation costs
-		// (historical figure from the pre-fold object: +47273; this
-		// object's measured delta is +41023 at 856646). Inlined it is
-		// strictly worse).
-		"incr_branch_stat",
 	} {
 		want := "#[inline(never)]\nfn " + fn + "("
 		if !strings.Contains(src, want) {
 			t.Errorf("#14851/#15645: %s lost its #[inline(never)] outline; re-inlining it re-spends verifier states at every call site (see the #14851/#15645 notes in lib.rs)", fn)
+		}
+	}
+	// #18324: these helpers are now BTF_FUNC_GLOBAL subprograms verified once
+	// independently (called directly via #[inline(always)] Rust wrappers, with
+	// zero redundant trampoline frames).
+	for _, fn := range []string{
+		"incr_fallback_stat",
+		"is_interface_nat_destination",
+		"live_userspace_session_action",
+		"record_trace_packed",
+		"land_gate",
+		"wg_zone_admits_packet",
+		"incr_branch_stat",
+	} {
+		want := "#[inline(never)]\npub extern \"C\" fn xpf_global_" + fn + "("
+		if !strings.Contains(src, want) {
+			t.Errorf("#14851/#15645/#18324: xpf_global_%s lost its #[inline(never)] BTF_FUNC_GLOBAL outline; re-inlining it re-spends verifier states at every call site", fn)
 		}
 	}
 }

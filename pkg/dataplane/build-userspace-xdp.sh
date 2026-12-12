@@ -183,9 +183,18 @@ SCRUBBED_CARGO_HOME_BIN="${SCRUBBED_CARGO_HOME}/bin"
 CARGO_ENV=(env -i "PATH=${SCRUBBED_CARGO_HOME_BIN}:${HOME}/.cargo/bin:/usr/local/bin:/usr/bin:/bin" "HOME=${HOME}" "CARGO_HOME=${SCRUBBED_CARGO_HOME}" "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" "MAX_INTERFACES=${MAX_INTERFACES}" "RUSTUP_HOME=${HOME}/.rustup" "RUSTUP_TOOLCHAIN=${TOOLCHAIN}" "TERM=${TERM:-dumb}")
 (
     cd "${CARGO_BUILD_CWD}"
-    "${CARGO_ENV[@]}" "${CARGO_BIN}" "+${TOOLCHAIN}" build --release --manifest-path "${CRATE_DIR}/Cargo.toml" --config 'build.target="bpfel-unknown-none"' --config 'unstable.build-std=["core"]' --config 'profile.release.codegen-units=1' --config 'profile.release.debug=2' --config 'profile.release.debug-assertions=false' --config 'profile.release.incremental=false' --config 'profile.release.lto=false' --config 'profile.release.opt-level=3' --config 'profile.release.overflow-checks=false' --config 'profile.release.panic="unwind"' --config 'profile.release.strip=false' --config 'target.bpfel-unknown-none.linker="bpf-linker"' --config 'target.bpfel-unknown-none.rustflags=["-C","link-arg=--btf","-C","link-arg=--disable-memory-builtins","-C","link-arg=--disable-expand-memcpy-in-order"]'
+    "${CARGO_ENV[@]}" "${CARGO_BIN}" "+${TOOLCHAIN}" build --release -Z trim-paths --manifest-path "${CRATE_DIR}/Cargo.toml" --config 'build.target="bpfel-unknown-none"' --config 'unstable.build-std=["core"]' --config 'profile.release.codegen-units=1' --config 'profile.release.debug=2' --config 'profile.release.debug-assertions=false' --config 'profile.release.incremental=false' --config 'profile.release.lto=false' --config 'profile.release.opt-level=3' --config 'profile.release.overflow-checks=false' --config 'profile.release.panic="unwind"' --config 'profile.release.strip=false' --config 'profile.release.trim-paths="all"' --config 'target.bpfel-unknown-none.linker="bpf-linker"' --config 'target.bpfel-unknown-none.rustflags=["-C","link-arg=--btf","-C","link-arg=--disable-memory-builtins","-C","link-arg=--disable-expand-memcpy-in-order"]'
 )
 [[ -f "${CANDIDATE}" ]] || fail "cargo build did not produce ${CANDIDATE}"
+# #18324: strip unused .debug_* / .rel.debug_* DWARF sections before verifier
+# hashing while keeping .BTF / .BTF.ext intact. Guarded on ELF magic so stub
+# non-ELF candidates in build-recipe unit tests still exercise run_verifier.
+if [[ "$(head -c 4 "${CANDIDATE}" | od -An -tx1 | tr -d ' \n')" == "7f454c46" ]]; then
+    OBJCOPY_BIN="$(command -v llvm-objcopy || command -v objcopy || true)"
+    [[ -n "${OBJCOPY_BIN}" ]] || fail "llvm-objcopy (or objcopy) not found on PATH; required to strip unused .debug_* sections"
+    "${OBJCOPY_BIN}" --remove-section='.debug_*' --remove-section='.rel.debug_*' "${CANDIDATE}" || \
+        fail "failed to strip .debug_* DWARF sections from ${CANDIDATE}"
+fi
 
 # --- VERIFY-THEN-INSTALL: the kernel verifier gates the install. ---
 # Static checks cannot substitute: the 2026-06-10 incident objects

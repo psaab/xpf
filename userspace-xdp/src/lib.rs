@@ -1097,7 +1097,9 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
                         incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_SESSION_MISS_PROXY_NDP);
                         return Ok(cpumap_or_pass(ctrl));
                     }
-                    if is_icmp_to_interface_nat_local(&parsed, ingress_domain) {
+                    if (parsed.protocol == PROTO_ICMP || parsed.protocol == PROTO_ICMPV6)
+                        && is_icmp_to_interface_nat_local(&parsed, ingress_domain)
+                    {
                         record_trace(
                             ctrl.flags,
                             ingress_ifindex,
@@ -1708,15 +1710,6 @@ fn binding_ready_slot(
     if (b.flags & USERSPACE_BINDING_READY) == 0 {
         return ((2u64) << 32) | (slot as u64);
     }
-    xpf_global_heartbeat_ready_for_slot(slot, heartbeat_timeout_ms)
-}
-
-#[unsafe(no_mangle)]
-#[inline(never)]
-pub extern "C" fn xpf_global_heartbeat_ready_for_slot(
-    slot: u32,
-    heartbeat_timeout_ms: u32,
-) -> u64 {
     let Some(last_heartbeat) = USERSPACE_HEARTBEAT.get(slot) else {
         return ((3u64) << 32) | (slot as u64);
     };
@@ -1966,8 +1959,8 @@ fn pass_local_control(ctrl: &UserspaceCtrl, reason: u32) -> Result<u32, i64> {
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn xpf_global_pass_local_control_action(ctrl_flags: u32, reason: u32) -> u32 {
-    xpf_global_incr_fallback_stat(reason);
-    xpf_global_incr_fallback_stat(USERSPACE_FALLBACK_REASON_PASS_TO_KERNEL);
+    let _ = xpf_global_incr_fallback_stat(reason);
+    let _ = xpf_global_incr_fallback_stat(USERSPACE_FALLBACK_REASON_PASS_TO_KERNEL);
     xpf_global_cpumap_or_pass(ctrl_flags)
 }
 
@@ -2139,12 +2132,6 @@ fn is_degraded_local_or_control(
     gre_inner_pass
 }
 
-#[allow(dead_code)]
-#[inline(always)]
-fn is_strict_mode(ctrl: &UserspaceCtrl) -> bool {
-    (ctrl.flags & USERSPACE_CTRL_FLAG_STRICT) != 0
-}
-
 #[inline(always)]
 fn drop_degraded_transit(ctrl: &UserspaceCtrl, reason: u32) -> Result<u32, i64> {
     Ok(xpf_global_drop_degraded_transit_action(ctrl.flags, reason))
@@ -2153,10 +2140,10 @@ fn drop_degraded_transit(ctrl: &UserspaceCtrl, reason: u32) -> Result<u32, i64> 
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn xpf_global_drop_degraded_transit_action(ctrl_flags: u32, reason: u32) -> u32 {
-    xpf_global_incr_fallback_stat(reason);
-    xpf_global_incr_fallback_stat(USERSPACE_FALLBACK_REASON_TRANSIT_DROP);
+    let _ = xpf_global_incr_fallback_stat(reason);
+    let _ = xpf_global_incr_fallback_stat(USERSPACE_FALLBACK_REASON_TRANSIT_DROP);
     if (ctrl_flags & USERSPACE_CTRL_FLAG_STRICT) != 0 {
-        xpf_global_incr_fallback_stat(USERSPACE_FALLBACK_REASON_STRICT_DROP);
+        let _ = xpf_global_incr_fallback_stat(USERSPACE_FALLBACK_REASON_STRICT_DROP);
     }
     xdp_action::XDP_DROP
 }
@@ -2169,22 +2156,23 @@ pub extern "C" fn xpf_global_drop_degraded_transit_action(ctrl_flags: u32, reaso
 // below) was measured to bring the object back under the #4555 floor
 // instead of installing it OVERRIDDEN. Do not re-inline without
 // re-measuring through cmd/shimverify.
-#[inline(never)]
+#[inline(always)]
 fn incr_fallback_stat(reason: u32) {
-    xpf_global_incr_fallback_stat(reason);
+    let _ = xpf_global_incr_fallback_stat(reason);
 }
 
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub extern "C" fn xpf_global_incr_fallback_stat(reason: u32) {
+pub extern "C" fn xpf_global_incr_fallback_stat(reason: u32) -> u32 {
     if reason >= USERSPACE_FALLBACK_REASON_MAX {
-        return;
+        return 0;
     }
     if let Some(ptr) = USERSPACE_FALLBACK_STATS.get_ptr_mut(reason) {
         unsafe {
             *ptr = (*ptr).saturating_add(1);
         }
     }
+    0
 }
 
 // #16241: the branch-hit twin of `incr_fallback_stat`, outlined for
@@ -2195,22 +2183,23 @@ pub extern "C" fn xpf_global_incr_fallback_stat(reason: u32) {
 // outlined callee, not a map touch per arm. Gating at each call site
 // instead would re-walk the flag test under every calling state. Do
 // not re-inline without re-measuring through cmd/shimverify.
-#[inline(never)]
+#[inline(always)]
 fn incr_branch_stat(ctrl_flags: u32, arm: u32) {
-    xpf_global_incr_branch_stat(ctrl_flags, arm);
+    let _ = xpf_global_incr_branch_stat(ctrl_flags, arm);
 }
 
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub extern "C" fn xpf_global_incr_branch_stat(ctrl_flags: u32, arm: u32) {
+pub extern "C" fn xpf_global_incr_branch_stat(ctrl_flags: u32, arm: u32) -> u32 {
     if (ctrl_flags & USERSPACE_CTRL_FLAG_TRACE) == 0 || arm >= USERSPACE_BRANCH_ARM_MAX {
-        return;
+        return 0;
     }
     if let Some(ptr) = USERSPACE_BRANCH_STATS.get_ptr_mut(arm) {
         unsafe {
             *ptr = (*ptr).saturating_add(1);
         }
     }
+    0
 }
 
 // #15645: the trace recorder is outlined behind a 5-argument packed
@@ -2252,7 +2241,7 @@ fn record_trace(
     );
 }
 
-#[inline(never)]
+#[inline(always)]
 fn record_trace_packed(
     ctrl_flags: u32,
     ifindex_rx: u64,
@@ -2260,7 +2249,7 @@ fn record_trace_packed(
     stage_reason: u64,
     parsed: &ParsedPacket,
 ) {
-    xpf_global_record_trace_packed(
+    let _ = xpf_global_record_trace_packed(
         ctrl_flags,
         ifindex_rx,
         selected_slot,
@@ -2278,7 +2267,7 @@ pub extern "C" fn xpf_global_record_trace_packed(
     selected_slot: u64,
     stage_reason: u64,
     parsed: *const ParsedPacket,
-) {
+) -> u32 {
     // #4113 (F7): gate the BPF map insert on the TRACE flag UNCONDITIONALLY,
     // before unpacking any trace coordinates so non-traced calls return in 2 insns.
     // The previous `forced` bypass ran a per-packet bpf_ktime_get_ns + avalanche
@@ -2291,11 +2280,11 @@ pub extern "C" fn xpf_global_record_trace_packed(
     // the (F13 per-CPU) USERSPACE_FALLBACK_STATS counter, which the call sites
     // bump via incr_fallback_stat independently of this trace insert.
     if (ctrl_flags & USERSPACE_CTRL_FLAG_TRACE) == 0 || parsed.is_null() {
-        return;
+        return 0;
     }
     let parsed = unsafe { &*parsed };
     if matches!(parsed.protocol, PROTO_ICMP | PROTO_ICMPV6) {
-        return;
+        return 0;
     }
     let seq = unsafe { bpf_ktime_get_ns() };
     let trace_ifindex = (ifindex_rx >> 32) as u32;
@@ -2328,6 +2317,7 @@ pub extern "C" fn xpf_global_record_trace_packed(
             .wrapping_mul(0x85eb_ca6b))
         ^ ((parsed.flow_dst_port as u32).wrapping_mul(0xc2b2_ae35));
     let _ = USERSPACE_TRACE.insert(&trace_key, &value, 0);
+    0
 }
 
 /// Deliver IP packets to the kernel via cpumap redirect when available on
@@ -2878,7 +2868,7 @@ fn should_fallback_early(pkt: &ParsedPacket) -> bool {
 // Regenerate with `make generate-userspace-xdp` (which runs cmd/shimverify).
 // docs/log/15854.md holds the dated history only. Do not re-inline without
 // re-measuring through cmd/shimverify.
-#[inline(never)]
+#[inline(always)]
 fn land_gate(pkt: &ParsedPacket, ingress_ifindex: u32) -> bool {
     xpf_global_land_gate(pkt as *const ParsedPacket, ingress_ifindex) != 0
 }
@@ -2916,7 +2906,7 @@ pub extern "C" fn xpf_global_land_gate(pkt: *const ParsedPacket, ifindex: u32) -
         LandDisposition::Pass => 0,
         LandDisposition::Drop => 1,
         LandDisposition::AlarmPass => {
-            xpf_global_incr_fallback_stat(USERSPACE_FALLBACK_REASON_LAND_ALARM);
+            let _ = xpf_global_incr_fallback_stat(USERSPACE_FALLBACK_REASON_LAND_ALARM);
             0
         }
     }
@@ -2931,7 +2921,7 @@ pub extern "C" fn xpf_global_land_gate(pkt: *const ParsedPacket, ifindex: u32) -
 // pkg/dataplane/userspace_xdp_manifest.json); regenerate with
 // `make generate-userspace-xdp` (which runs cmd/shimverify). Do not re-inline
 // without re-measuring through cmd/shimverify.
-#[inline(never)]
+#[inline(always)]
 fn wg_zone_admits_packet(pkt: &ParsedPacket, ingress_ifindex: u32, listener_only: bool) -> bool {
     xpf_global_wg_zone_admits_packet(
         pkt as *const ParsedPacket,
@@ -3083,7 +3073,7 @@ pub extern "C" fn xpf_global_is_icmp_to_interface_nat_local(
 // #14851: outlined (the `incr_fallback_stat` rationale above): the
 // interface-NAT key construction and map reads are explored once
 // instead of at every caller. Largest single saving of the set.
-#[inline(never)]
+#[inline(always)]
 fn is_interface_nat_destination(pkt: &ParsedPacket, domain: u32) -> bool {
     xpf_global_is_interface_nat_destination(pkt as *const ParsedPacket, domain) != 0
 }
@@ -3163,7 +3153,7 @@ pub extern "C" fn xpf_global_is_proxy_ndp_destination(
 
 // #14851: outlined (the `incr_fallback_stat` rationale above), the
 // `session_action_for_key` shape for the live session map.
-#[inline(never)]
+#[inline(always)]
 fn live_userspace_session_action(pkt: &ParsedPacket) -> u8 {
     xpf_global_live_userspace_session_action(pkt as *const ParsedPacket) as u8
 }
