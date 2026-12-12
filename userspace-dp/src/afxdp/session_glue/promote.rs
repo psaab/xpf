@@ -720,11 +720,17 @@ fn reverse_hit_forward_partner(
     let Some(mut forward_entry) = sessions.synced_entry_for(forward_key) else {
         return ForwardPartner::Alone;
     };
-    // #19187: promotion to `SharedPromote` transitions ownership locally;
-    // clear peer-reported egress provenance on both the worker row and
-    // published/replicated shared entry.
-    forward_metadata.peer_egress_ifindex = None;
-    forward_entry.metadata.peer_egress_ifindex = None;
+    // #19187: clear `peer_egress_ifindex` on `SharedPromote` once the forward
+    // row's resolution has converged onto that egress; preserve it while the
+    // forward row still carries a diverging pre-FRR fallback egress so
+    // subsequent replies (including on sibling workers) survive until FRR
+    // reconvergence.
+    let kept_peer_egress = promoted_peer_egress_ifindex(
+        forward_metadata.peer_egress_ifindex,
+        forward_decision,
+    );
+    forward_metadata.peer_egress_ifindex = kept_peer_egress;
+    forward_entry.metadata.peer_egress_ifindex = kept_peer_egress;
     forward_entry.origin = SessionOrigin::SharedPromote;
     ForwardPartner::Pair(
         forward_decision,
@@ -930,6 +936,17 @@ pub(in crate::afxdp) enum SessionHitVerdict {
 ///
 /// The compatibility wrapper keeps the pre-#1346 13-argument shape for tests;
 /// the production variant adds the two conntrack fds to invalidate only origin.
+/// #19187: retain `peer_egress_ifindex` across promotion to `SharedPromote`
+/// only while the promoted row's stored resolution still diverges from it
+/// (post-activation pre-FRR-relearn window); clear it once converged.
+#[inline]
+fn promoted_peer_egress_ifindex(
+    current: Option<std::num::NonZeroI32>,
+    decision: SessionDecision,
+) -> Option<std::num::NonZeroI32> {
+    current.filter(|peer| peer.get() != decision.resolution.egress_ifindex)
+}
+
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 fn promote_synced_session_with_conntrack(
     sessions: &mut SessionTable,
@@ -1097,9 +1114,10 @@ fn promote_synced_session_with_conntrack(
     // moot and the close never reached the companion or the HA peer.
     let orig_peer_egress_ifindex = promoted.peer_egress_ifindex;
     // #19187: clear peer-reported egress provenance on promotion to
-    // `SharedPromote`; restore on `FlipDeclined` so an unpromoted row keeps
-    // its metadata untouched.
-    promoted.peer_egress_ifindex = None;
+    // `SharedPromote` once converged; preserve while diverging from
+    // `decision.resolution.egress_ifindex`, and restore on `FlipDeclined`.
+    promoted.peer_egress_ifindex =
+        promoted_peer_egress_ifindex(orig_peer_egress_ifindex, decision);
     if !sessions.promote_synced_with_origin(SessionUpdate {
         key,
         decision,

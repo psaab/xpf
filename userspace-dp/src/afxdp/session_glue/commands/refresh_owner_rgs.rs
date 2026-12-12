@@ -454,6 +454,15 @@ fn evaluate_refresh_owner_rgs_row(
     // owner-active entry gets `false` (kernel-local publish).
     let allow_replace_local =
         synced_entry_allows_local_replace(ha_state, refreshed_metadata.owner_rg_id, now_secs);
+    // #19187: once this node is forwarding-active for the row's RG and FIB has
+    // converged onto the peer-reported egress, clear `peer_egress_ifindex`.
+    if !allow_replace_local
+        && refreshed_metadata
+            .peer_egress_ifindex
+            .is_some_and(|peer| peer.get() == refreshed_decision.resolution.egress_ifindex)
+    {
+        refreshed_metadata.peer_egress_ifindex = None;
+    }
     Some((
         key.clone(),
         refreshed_decision,

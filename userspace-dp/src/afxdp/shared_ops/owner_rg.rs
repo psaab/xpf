@@ -128,6 +128,30 @@ fn publish_steering_while_shared(
     Some(published)
 }
 
+/// #19187: stamp `peer_egress_ifindex` from a demoted forward row's pre-demotion
+/// local resolution so any subsequent materialization or split-FIB fallback on
+/// this node remembers the authoritative egress.
+fn stamp_demoted_peer_egress_ifindex(
+    forwarding: &ForwardingState,
+    entry: &mut SyncedSessionEntry,
+) {
+    if entry.metadata.peer_egress_ifindex.is_none()
+        && matches!(
+            entry.decision.resolution.disposition,
+            ForwardingDisposition::ForwardCandidate | ForwardingDisposition::MissingNeighbor
+        )
+    {
+        entry.metadata.peer_egress_ifindex =
+            crate::afxdp::session_glue::validated_peer_egress_ifindex(
+                forwarding,
+                entry.origin,
+                entry.metadata.is_reverse,
+                entry.metadata.egress_zone,
+                entry.decision.resolution,
+            );
+    }
+}
+
 pub(in crate::afxdp) fn demote_shared_owner_rgs(
     shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
@@ -152,6 +176,7 @@ pub(in crate::afxdp) fn demote_shared_owner_rgs(
                 }
                 let previous = entry.clone();
                 entry.origin = SessionOrigin::SyncImport;
+                stamp_demoted_peer_egress_ifindex(forwarding, entry);
                 // #19030: demoted to peer-synced `SyncImport`, no longer a
                 // locally-owned unowned row.
                 shared_owner_rg_indexes
@@ -184,6 +209,7 @@ pub(in crate::afxdp) fn demote_shared_owner_rgs(
                     continue;
                 }
                 entry.origin = SessionOrigin::SyncImport;
+                stamp_demoted_peer_egress_ifindex(forwarding, entry);
             }
         }
     }
@@ -196,6 +222,7 @@ pub(in crate::afxdp) fn demote_shared_owner_rgs(
                     continue;
                 }
                 entry.origin = SessionOrigin::SyncImport;
+                stamp_demoted_peer_egress_ifindex(forwarding, entry);
             }
         }
     }

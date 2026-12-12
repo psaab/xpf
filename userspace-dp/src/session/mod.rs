@@ -5010,6 +5010,21 @@ impl SessionTable {
         }
     }
 
+    /// #19187: update only `metadata.peer_egress_ifindex` in place without
+    /// touching `decision`, `first_held_ns`, timestamps, or secondary indexes.
+    pub(crate) fn set_peer_egress_ifindex(
+        &mut self,
+        key: &SessionKey,
+        peer_egress_ifindex: Option<std::num::NonZeroI32>,
+    ) {
+        if let Some(handle) = self.key_to_handle.get(key).copied()
+            && let Some(record) = self.entries.get_mut(handle as usize)
+            && record.key == *key
+        {
+            record.entry.metadata.peer_egress_ifindex = peer_egress_ifindex;
+        }
+    }
+
     /// #3527: install the per-screened-zone half-open (`tcp_opening_ns`)
     /// timeout overrides (zone id → ns), driven from each zone's `syn-flood
     /// timeout`. Called at worker startup and on every runtime

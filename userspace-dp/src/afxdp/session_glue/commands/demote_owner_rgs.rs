@@ -70,6 +70,7 @@ pub(in crate::afxdp::session_glue) fn handle_demote_owner_rgs(
                     forwarding,
                     origin,
                     metadata.is_reverse,
+                    metadata.egress_zone,
                     decision.resolution,
                 );
             }
@@ -130,6 +131,13 @@ pub(in crate::afxdp::session_glue) fn handle_demote_owner_rgs(
                     metadata.clone(),
                     now_ns,
                 );
+            // #19187: even when `refresh_for_ha_transition` is skipped on
+            // `HAInactive | TableUnavailable` (preserving `first_held_ns`),
+            // persist the pre-demotion `peer_egress_ifindex` onto the stored
+            // row so a subsequent pre-FRR refresh/re-resolve still sees it.
+            if !rewrote_session && metadata.peer_egress_ifindex.is_some() {
+                sessions.set_peer_egress_ifindex(&demoted_key, metadata.peer_egress_ifindex);
+            }
             let Some((decision, metadata, origin)) = sessions.entry_with_origin(&demoted_key)
             else {
                 continue;

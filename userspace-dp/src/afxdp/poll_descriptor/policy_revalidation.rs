@@ -1126,7 +1126,13 @@ pub(in crate::afxdp) fn judged_line_is_peer_egress_divergence_non_owner(
     let Some(peer_egress) = forward_metadata.peer_egress_ifindex else {
         return false;
     };
-    if peer_egress.get() == resolution.egress_ifindex {
+    if peer_egress.get() == resolution.egress_ifindex
+        || !crate::afxdp::session_glue::peer_egress_matches_forwarding_zone(
+            forwarding,
+            peer_egress.get(),
+            forward_metadata.egress_zone,
+        )
+    {
         return false;
     }
     let peer_egress_rg =
@@ -1155,11 +1161,13 @@ pub(in crate::afxdp) fn judged_line_is_peer_egress_divergence_non_owner(
 ///
 /// Returns `Some(p)` iff ALL six hold:
 /// 1. `ha` is `Some((ha_state, now_secs))` AND `is_reverse_hit`;
-/// 2. `forward_origin.is_cluster_synced_origin()`;
+/// 2. `forward_origin` is cluster-synced OR promoted/replicated from a
+///    pre-FRR synced row (`SharedPromote | WorkerLocalImport`, still excluding
+///    locally-created `ForwardFlow`, which never stamps `peer_egress_ifindex`);
 /// 3. `judged.resolution.disposition` is `ForwardCandidate | MissingNeighbor`
 ///    (with a positive `egress_ifindex`);
 /// 4. `forward_metadata.peer_egress_ifindex == Some(p)` with
-///    `p.get() != judged.resolution.egress_ifindex`;
+///    `p.get() != judged.resolution.egress_ifindex` and matching `egress_zone`;
 /// 5. `peer_egress_rg = owner_rg_for_flow(forwarding, p.get()) > 0` and NOW
 ///    ACTIVE locally;
 /// 6. `fabric_link_ingress` OR the reply arrived on `p` (matching either
@@ -1189,7 +1197,12 @@ pub(in crate::afxdp) fn post_activation_reverse_peer_egress_override(
     arrival_ingress_vlan_id: u16,
 ) -> Option<std::num::NonZeroI32> {
     let (ha_state, now_secs) = ha?;
-    if !is_reverse_hit || !forward_origin.is_cluster_synced_origin() {
+    let eligible_origin = forward_origin.is_cluster_synced_origin()
+        || matches!(
+            forward_origin,
+            SessionOrigin::SharedPromote | SessionOrigin::WorkerLocalImport
+        );
+    if !is_reverse_hit || !eligible_origin {
         return None;
     }
     let resolution = judged.resolution;
@@ -1202,7 +1215,13 @@ pub(in crate::afxdp) fn post_activation_reverse_peer_egress_override(
     }
     let peer_egress = forward_metadata.peer_egress_ifindex?;
     let p = peer_egress.get();
-    if p == resolution.egress_ifindex {
+    if p == resolution.egress_ifindex
+        || !crate::afxdp::session_glue::peer_egress_matches_forwarding_zone(
+            forwarding,
+            p,
+            forward_metadata.egress_zone,
+        )
+    {
         return None;
     }
     let peer_egress_rg = crate::afxdp::forwarding::owner_rg_for_flow(forwarding, p);
@@ -2189,6 +2208,11 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
             && let Some(canonical_key) = canonical_key.as_ref()
         {
             sessions.mark_source_nat_revalidated(canonical_key, static_nat);
+            if !forward_origin.is_cluster_synced_origin()
+                && forward_metadata.peer_egress_ifindex.is_some()
+            {
+                sessions.set_peer_egress_ifindex(canonical_key, None);
+            }
         }
         return None;
     }

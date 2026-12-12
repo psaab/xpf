@@ -324,7 +324,7 @@ fn drive_at(
 
 /// As `drive_at`, against the caller's shared `synced` map.
 #[expect(clippy::too_many_arguments, reason = "test harness")]
-fn drive_at_with_shared(
+pub(super) fn drive_at_with_shared(
     sessions: &mut SessionTable,
     forwarding: &ForwardingState,
     ha: &BTreeMap<i32, HAGroupRuntime>,

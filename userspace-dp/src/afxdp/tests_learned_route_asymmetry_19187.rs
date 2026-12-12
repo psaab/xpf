@@ -1015,7 +1015,7 @@ fn arm1_peer_egress_divergence_non_owner_predicate_table_19187() {
     // em0 (ifindex 3) has redundancy_group = 0 in snap-split-fw1.json.
     const RG_LESS_IFINDEX: i32 = 3;
 
-    let rows: [(&str, &ForwardingState, Option<&BTreeMap<i32, HAGroupRuntime>>, bool, SessionOrigin, Option<i32>, ForwardingDisposition, i32, bool); 19] = [
+    let rows: [(&str, &ForwardingState, Option<&BTreeMap<i32, HAGroupRuntime>>, bool, SessionOrigin, Option<i32>, ForwardingDisposition, i32, bool); 20] = [
         ("reverse SyncImport FC 14!=13 RG1 inactive", &split_fwd, Some(&split), true, SyncImport, Some(WAN_UNIT_IFINDEX), ForwardCandidate, WAN_GATEWAY_UNIT_IFINDEX, true),
         ("reverse SyncLiveness MissingNeighbor 14!=13 RG1 inactive", &split_fwd, Some(&split), true, SyncLiveness, Some(WAN_UNIT_IFINDEX), MissingNeighbor, WAN_GATEWAY_UNIT_IFINDEX, true),
         ("reverse SharedMaterialize FC 14!=13 RG1 inactive", &split_fwd, Some(&split), true, SharedMaterialize, Some(WAN_UNIT_IFINDEX), ForwardCandidate, WAN_GATEWAY_UNIT_IFINDEX, true),
@@ -1033,6 +1033,7 @@ fn arm1_peer_egress_divergence_non_owner_predicate_table_19187() {
         ("same egress (13 == 13)", &split_fwd, Some(&split), true, SyncImport, Some(WAN_GATEWAY_UNIT_IFINDEX), ForwardCandidate, WAN_GATEWAY_UNIT_IFINDEX, false),
         ("peer egress RG1 active locally", &split_fwd, Some(&owner), true, SyncImport, Some(WAN_UNIT_IFINDEX), ForwardCandidate, WAN_GATEWAY_UNIT_IFINDEX, false),
         ("peer egress has no RG (rg=0)", &split_fwd, Some(&split), true, SyncImport, Some(RG_LESS_IFINDEX), ForwardCandidate, WAN_GATEWAY_UNIT_IFINDEX, false),
+        ("peer egress zone mismatch (LAN ifindex 5 vs WAN egress_zone)", &split_fwd, Some(&split), true, SyncImport, Some(LAN_IFINDEX), ForwardCandidate, WAN_GATEWAY_UNIT_IFINDEX, false),
         ("zero judged egress on reverse hit", &split_fwd, Some(&split), true, SyncImport, Some(WAN_UNIT_IFINDEX), ForwardCandidate, 0, false),
         ("forward hit on RG-less judged egress", &split_fwd, Some(&split), false, SyncImport, Some(WAN_UNIT_IFINDEX), ForwardCandidate, RG_LESS_IFINDEX, false),
     ];
@@ -1077,21 +1078,23 @@ fn arm2_post_activation_reverse_peer_egress_override_predicate_table_19187() {
     const RG_LESS_IFINDEX: i32 = 3;
     let p14 = NonZeroI32::new(WAN_UNIT_IFINDEX);
 
-    let rows: [(&str, Option<&BTreeMap<i32, HAGroupRuntime>>, bool, SessionOrigin, Option<i32>, ForwardingDisposition, i32, bool, u32, u16, Option<NonZeroI32>); 17] = [
+    let rows: [(&str, Option<&BTreeMap<i32, HAGroupRuntime>>, bool, SessionOrigin, Option<i32>, ForwardingDisposition, i32, bool, u32, u16, Option<NonZeroI32>); 19] = [
         ("parent+vlan (6, 80) resolves to 14", Some(&owner), true, SyncImport, Some(WAN_UNIT_IFINDEX), ForwardCandidate, WAN_GATEWAY_UNIT_IFINDEX, false, WAN_PARENT_IFINDEX as u32, 80, p14),
         ("logical+vlan (14, 80) direct match, MissingNeighbor", Some(&owner), true, SyncImport, Some(WAN_UNIT_IFINDEX), MissingNeighbor, WAN_GATEWAY_UNIT_IFINDEX, false, WAN_UNIT_IFINDEX as u32, 80, p14),
         ("fabric_link_ingress on SharedMaterialize", Some(&owner), true, SharedMaterialize, Some(WAN_UNIT_IFINDEX), ForwardCandidate, WAN_GATEWAY_UNIT_IFINDEX, true, FABRIC_IFINDEX as u32, 0, p14),
+        ("SharedPromote pre-FRR carrying peer_egress_ifindex", Some(&owner), true, SharedPromote, Some(WAN_UNIT_IFINDEX), ForwardCandidate, WAN_GATEWAY_UNIT_IFINDEX, false, WAN_PARENT_IFINDEX as u32, 80, p14),
+        ("WorkerLocalImport pre-FRR carrying peer_egress_ifindex", Some(&owner), true, WorkerLocalImport, Some(WAN_UNIT_IFINDEX), ForwardCandidate, WAN_GATEWAY_UNIT_IFINDEX, false, WAN_PARENT_IFINDEX as u32, 80, p14),
+        ("SharedPromote converged (peer_egress_ifindex None)", Some(&owner), true, SharedPromote, None, ForwardCandidate, WAN_GATEWAY_UNIT_IFINDEX, false, WAN_PARENT_IFINDEX as u32, 80, None),
         ("standalone (ha == None)", None, true, SyncImport, Some(WAN_UNIT_IFINDEX), ForwardCandidate, WAN_GATEWAY_UNIT_IFINDEX, false, WAN_PARENT_IFINDEX as u32, 80, None),
         ("forward hit (not reverse)", Some(&owner), false, SyncImport, Some(WAN_UNIT_IFINDEX), ForwardCandidate, WAN_GATEWAY_UNIT_IFINDEX, false, WAN_PARENT_IFINDEX as u32, 80, None),
         ("local ForwardFlow origin", Some(&owner), true, ForwardFlow, Some(WAN_UNIT_IFINDEX), ForwardCandidate, WAN_GATEWAY_UNIT_IFINDEX, false, WAN_PARENT_IFINDEX as u32, 80, None),
-        ("local SharedPromote origin", Some(&owner), true, SharedPromote, Some(WAN_UNIT_IFINDEX), ForwardCandidate, WAN_GATEWAY_UNIT_IFINDEX, false, WAN_PARENT_IFINDEX as u32, 80, None),
-        ("WorkerLocalImport origin", Some(&owner), true, WorkerLocalImport, Some(WAN_UNIT_IFINDEX), ForwardCandidate, WAN_GATEWAY_UNIT_IFINDEX, false, WAN_PARENT_IFINDEX as u32, 80, None),
         ("FabricRedirect disposition", Some(&owner), true, SyncImport, Some(WAN_UNIT_IFINDEX), FabricRedirect, WAN_GATEWAY_UNIT_IFINDEX, false, WAN_PARENT_IFINDEX as u32, 80, None),
         ("HAInactive disposition", Some(&owner), true, SyncImport, Some(WAN_UNIT_IFINDEX), HAInactive, WAN_GATEWAY_UNIT_IFINDEX, false, WAN_PARENT_IFINDEX as u32, 80, None),
         ("peer_egress_ifindex None", Some(&owner), true, SyncImport, None, ForwardCandidate, WAN_GATEWAY_UNIT_IFINDEX, false, WAN_PARENT_IFINDEX as u32, 80, None),
         ("same egress (14 == 14, already converged)", Some(&owner), true, SyncImport, Some(WAN_UNIT_IFINDEX), ForwardCandidate, WAN_UNIT_IFINDEX, false, WAN_PARENT_IFINDEX as u32, 80, None),
         ("peer egress RG1 INACTIVE (split_ha)", Some(&split), true, SyncImport, Some(WAN_UNIT_IFINDEX), ForwardCandidate, WAN_GATEWAY_UNIT_IFINDEX, false, WAN_PARENT_IFINDEX as u32, 80, None),
         ("peer egress has no RG (rg=0)", Some(&owner), true, SyncImport, Some(RG_LESS_IFINDEX), ForwardCandidate, WAN_GATEWAY_UNIT_IFINDEX, true, FABRIC_IFINDEX as u32, 0, None),
+        ("peer egress zone mismatch (LAN ifindex 5 vs WAN egress_zone)", Some(&owner), true, SyncImport, Some(LAN_IFINDEX), ForwardCandidate, WAN_GATEWAY_UNIT_IFINDEX, true, FABRIC_IFINDEX as u32, 0, None),
         ("reply arrived on wrong VLAN (6, 50 -> 13 != 14)", Some(&owner), true, SyncImport, Some(WAN_UNIT_IFINDEX), ForwardCandidate, WAN_GATEWAY_UNIT_IFINDEX, false, WAN_PARENT_IFINDEX as u32, 50, None),
         ("direct child 14 with wrong VLAN (50 != 80)", Some(&owner), true, SyncImport, Some(WAN_UNIT_IFINDEX), ForwardCandidate, WAN_GATEWAY_UNIT_IFINDEX, false, WAN_UNIT_IFINDEX as u32, 50, None),
         ("zero judged egress", Some(&owner), true, SyncImport, Some(WAN_UNIT_IFINDEX), ForwardCandidate, 0, true, FABRIC_IFINDEX as u32, 0, None),
@@ -1125,4 +1128,442 @@ fn arm2_post_activation_reverse_peer_egress_override_predicate_table_19187() {
 fn session_decision_size_unchanged_19187() {
     assert_eq!(std::mem::size_of::<Option<NonZeroI32>>(), 4);
     assert_eq!(std::mem::size_of::<SessionDecision>(), 120);
+}
+
+/// #19187 Seat 1 Major #1: multi-reply post-activation pre-FRR test backed by a
+/// populated `shared_sessions` map.
+/// - Reply #1 triggers Arm 2 (`skip_stamp = true`, `source_nat_revalidated = None`)
+///   AND promotes R+F to `SharedPromote` while preserving `peer_egress_ifindex = Some(14)`
+///   because F still carries fallback egress 13.
+/// - Reply #2 (forced slow-path on the promoting worker AND on a sibling worker
+///   holding the replicated `WorkerLocalImport` copy) STILL survives pre-FRR.
+/// - Readdressing `reth0.80` or withdrawing SNAT rules during that promoted
+///   pre-FRR window STILL revokes immediately.
+/// - FIB convergence (`RefreshOwnerRGS` onto `reth0.80` = 14) clears
+///   `peer_egress_ifindex = None` and Reply #3 stamps `source_nat_revalidated = Some(7)`.
+#[test]
+fn post_activation_promoted_multi_reply_and_sibling_worker_19187() {
+    let split_fwd = rg_taking_node_forwarding();
+    let pre_frr_valid = activated_pre_frr_forwarding(false, false);
+    let pre_frr_readdressed = activated_pre_frr_forwarding(true, false);
+    let pre_frr_withdrawn = activated_pre_frr_forwarding(false, true);
+    let converged_fwd = activated_converged_forwarding();
+    let now_secs = monotonic_nanos() / 1_000_000_000;
+    let split = split_ha(now_secs);
+    let active = owner_ha(now_secs);
+    let (lan, _, snat) = addrs(Family::V4);
+    let dst = learned_dst(Family::V4);
+
+    let forward = build_learned_forward(
+        &split_fwd,
+        Family::V4,
+        lan,
+        dst,
+        snat,
+        None,
+        WAN_UNIT_IFINDEX,
+    );
+    let reverse = crate::afxdp::shared_ops::synthesized_synced_reverse_entry(
+        &split_fwd,
+        &split,
+        &Arc::new(ShardedNeighborMap::default()),
+        &forward,
+        now_secs,
+    )
+    .expect("reverse synthesis");
+    let (mut sessions, key) = import_learned_pair(&split_fwd, &split, forward.clone(), now_secs);
+    let shared = Arc::new(Mutex::new(FastMap::default()));
+    {
+        let mut guard = shared.lock().unwrap();
+        let mut shared_fwd = forward.clone();
+        shared_fwd.metadata.peer_egress_ifindex = NonZeroI32::new(WAN_UNIT_IFINDEX);
+        guard.insert(shared_fwd.key.clone(), shared_fwd);
+        guard.insert(reverse.key.clone(), reverse.clone());
+    }
+
+    // Reply #1 post-activation pre-FRR: survives via Arm 2 AND promotes R+F to
+    // SharedPromote while keeping peer_egress_ifindex = Some(14).
+    let (frame, meta) = wan_reply_for(dst, snat, SPORT, WAN_PARENT_IFINDEX, 80);
+    let out1 = drive_at_with_shared(
+        &mut sessions,
+        &pre_frr_valid,
+        &active,
+        WAN,
+        &frame,
+        meta,
+        7,
+        1,
+        &shared,
+    );
+    assert_eq!(out1.session_hit, 1);
+    assert_eq!(
+        (out1.snat_revoked, out1.closes, sessions.len(), out1.tx),
+        (0, 0, 2, [0, 0, 1]),
+        "Reply #1 must survive pre-FRR"
+    );
+    let (fwd_dec1, fwd_md1, fwd_origin1) = sessions.entry_with_origin(&key).expect("promoted fwd");
+    assert_eq!(
+        fwd_origin1,
+        SessionOrigin::SharedPromote,
+        "premise: populated shared map promotes forward partner F on Reply #1"
+    );
+    assert_eq!(fwd_dec1.resolution.egress_ifindex, WAN_GATEWAY_UNIT_IFINDEX);
+    assert_eq!(
+        fwd_md1.peer_egress_ifindex,
+        NonZeroI32::new(WAN_UNIT_IFINDEX),
+        "SharedPromote must preserve peer_egress_ifindex while resolution still diverges (13 != 14)"
+    );
+    assert_eq!(
+        sessions.source_nat_revalidated_config_generation(&key),
+        None,
+        "Reply #1 must leave source_nat_revalidated unstamped"
+    );
+
+    // Reply #2 on the SAME worker (forced slow-path via fresh flow cache in
+    // drive_at_with_shared): must STILL survive even though F is now SharedPromote!
+    let (frame2, meta2) = wan_reply_for(dst, snat, SPORT, WAN_PARENT_IFINDEX, 80);
+    let out2 = drive_at_with_shared(
+        &mut sessions,
+        &pre_frr_valid,
+        &active,
+        WAN,
+        &frame2,
+        meta2,
+        7,
+        2,
+        &shared,
+    );
+    assert_eq!(out2.session_hit, 1);
+    assert_eq!(
+        (out2.snat_revoked, out2.closes, sessions.len(), out2.tx),
+        (0, 0, 2, [0, 0, 1]),
+        "Reply #2 after SharedPromote must still survive pre-FRR"
+    );
+    assert_eq!(
+        sessions.source_nat_revalidated_config_generation(&key),
+        None,
+        "Reply #2 must remain unstamped pre-FRR"
+    );
+
+    // Sibling worker receiving replicated WorkerLocalImport of the promoted row:
+    let sibling_fwd_replica = crate::afxdp::shared_ops::synced_replica_entry(
+        shared.lock().unwrap().get(&key).expect("shared promoted fwd"),
+    );
+    assert_eq!(sibling_fwd_replica.origin, SessionOrigin::WorkerLocalImport);
+    assert_eq!(
+        sibling_fwd_replica.metadata.peer_egress_ifindex,
+        NonZeroI32::new(WAN_UNIT_IFINDEX)
+    );
+    let sibling_rev_replica = crate::afxdp::shared_ops::synced_replica_entry(
+        shared
+            .lock()
+            .unwrap()
+            .get(&reverse.key)
+            .expect("shared promoted rev"),
+    );
+    let mut sibling_sessions = SessionTable::new();
+    sibling_sessions.set_forwarding_revalidation_gen(7, 9);
+    apply_commands(
+        &mut sibling_sessions,
+        &pre_frr_valid,
+        &active,
+        vec![
+            WorkerCommand::UpsertSynced(sibling_fwd_replica),
+            WorkerCommand::UpsertSynced(sibling_rev_replica),
+        ],
+    );
+    let (sib_dec, sib_md, sib_origin) = sibling_sessions.entry_with_origin(&key).expect("sib fwd");
+    assert_eq!(sib_origin, SessionOrigin::WorkerLocalImport);
+    assert_eq!(sib_dec.resolution.egress_ifindex, WAN_GATEWAY_UNIT_IFINDEX);
+    assert_eq!(
+        sib_md.peer_egress_ifindex,
+        NonZeroI32::new(WAN_UNIT_IFINDEX),
+        "WorkerLocalImport replica must preserve peer_egress_ifindex while pre-FRR"
+    );
+    let (frame_sib, meta_sib) = wan_reply_for(dst, snat, SPORT, WAN_PARENT_IFINDEX, 80);
+    let out_sib = drive_at_with_shared(
+        &mut sibling_sessions,
+        &pre_frr_valid,
+        &active,
+        WAN,
+        &frame_sib,
+        meta_sib,
+        7,
+        1,
+        &shared,
+    );
+    assert_eq!(out_sib.session_hit, 1);
+    assert_eq!(
+        (out_sib.snat_revoked, out_sib.closes, sibling_sessions.len(), out_sib.tx),
+        (0, 0, 2, [0, 0, 1]),
+        "Reply on sibling WorkerLocalImport worker must survive pre-FRR"
+    );
+
+    // Readdressed / withdrawn SNAT on promoted pre-FRR row must still revoke immediately!
+    for (label, bad_fwd) in [
+        ("promoted-readdressed", &pre_frr_readdressed),
+        ("promoted-withdrawn", &pre_frr_withdrawn),
+    ] {
+        let mut bad_sessions = SessionTable::new();
+        bad_sessions.set_forwarding_revalidation_gen(7, 9);
+        let shared_bad = Arc::new(Mutex::new(FastMap::default()));
+        {
+            let mut guard = shared_bad.lock().unwrap();
+            let mut sf = forward.clone();
+            sf.metadata.peer_egress_ifindex = NonZeroI32::new(WAN_UNIT_IFINDEX);
+            guard.insert(sf.key.clone(), sf);
+            guard.insert(reverse.key.clone(), reverse.clone());
+        }
+        apply_commands(
+            &mut bad_sessions,
+            &split_fwd,
+            &split,
+            vec![
+                WorkerCommand::UpsertSynced(forward.clone()),
+                WorkerCommand::UpsertSynced(reverse.clone()),
+            ],
+        );
+        // Reply #1 under valid pre-FRR promotes to SharedPromote.
+        let (f1, m1) = wan_reply_for(dst, snat, SPORT, WAN_PARENT_IFINDEX, 80);
+        let o1 = drive_at_with_shared(&mut bad_sessions, &pre_frr_valid, &active, WAN, &f1, m1, 7, 1, &shared_bad);
+        assert_eq!((o1.snat_revoked, bad_sessions.len()), (0, 2), "{label} premise");
+        assert_eq!(bad_sessions.entry_with_origin(&key).unwrap().2, SessionOrigin::SharedPromote);
+        // Reply #2 under readdressed/withdrawn SNAT revokes immediately.
+        let (f2, m2) = wan_reply_for(dst, snat, SPORT, WAN_PARENT_IFINDEX, 80);
+        let o2 = drive_at_with_shared(&mut bad_sessions, bad_fwd, &active, WAN, &f2, m2, 7, 2, &shared_bad);
+        assert_eq!(
+            (o2.snat_revoked, bad_sessions.len()),
+            (1, 0),
+            "{label}: promoted pre-FRR row must revoke immediately when SNAT is invalid on peer egress"
+        );
+    }
+
+    // FIB convergence: RefreshOwnerRGS heals egress to 14 and clears peer_egress_ifindex;
+    // Reply #3 validates directly and stamps source_nat_revalidated = Some(7).
+    apply_commands(
+        &mut sessions,
+        &converged_fwd,
+        &active,
+        vec![WorkerCommand::RefreshOwnerRGS { owner_rgs: vec![1] }],
+    );
+    let (conv_dec, conv_md, _) = sessions.entry_with_origin(&key).expect("converged fwd");
+    assert_eq!(conv_dec.resolution.egress_ifindex, WAN_UNIT_IFINDEX);
+    assert_eq!(
+        conv_md.peer_egress_ifindex, None,
+        "RefreshOwnerRGS must clear peer_egress_ifindex once active owner FIB converges to 14"
+    );
+    let (frame3, meta3) = wan_reply_for(dst, snat, SPORT, WAN_PARENT_IFINDEX, 80);
+    let out3 = drive_at_with_shared(
+        &mut sessions,
+        &converged_fwd,
+        &active,
+        WAN,
+        &frame3,
+        meta3,
+        7,
+        3,
+        &shared,
+    );
+    assert_eq!(out3.session_hit, 1);
+    assert_eq!((out3.snat_revoked, out3.closes, sessions.len(), out3.tx), (0, 0, 2, [0, 0, 1]));
+    assert_eq!(
+        sessions.source_nat_revalidated_config_generation(&key),
+        Some(7),
+        "Reply #3 after convergence must stamp source_nat_revalidated"
+    );
+}
+
+/// #19187 Seat 1 Major #2:
+/// - `demote_shared_owner_rgs` stamps `peer_egress_ifindex` across all 3 shared
+///   maps (`shared_sessions`, `shared_nat_sessions`, `shared_forward_wire_sessions`).
+/// - `handle_demote_owner_rgs` persists `peer_egress_ifindex` even when
+///   `reresolve_stored_session` yields `HAInactive` (skipping
+///   `refresh_for_ha_transition` to preserve `first_held_ns`).
+#[test]
+fn demote_shared_maps_and_ha_inactive_worker_stamp_peer_egress_19187() {
+    let converged_fwd = activated_converged_forwarding();
+    let now_ns = monotonic_nanos();
+    let now_secs = now_ns / 1_000_000_000;
+    let split = split_ha(now_secs);
+    let (lan, _, snat) = addrs(Family::V4);
+    let dst = learned_dst(Family::V4);
+
+    // 1. Shared-authority demotion across all 3 maps.
+    let mut local_fwd = build_learned_forward(
+        &converged_fwd,
+        Family::V4,
+        lan,
+        dst,
+        snat,
+        None,
+        WAN_UNIT_IFINDEX,
+    );
+    local_fwd.origin = SessionOrigin::ForwardFlow;
+    local_fwd.metadata.peer_egress_ifindex = None;
+    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_nat = Arc::new(Mutex::new(FastMap::default()));
+    let shared_wire = Arc::new(Mutex::new(FastMap::default()));
+    let owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
+    publish_shared_session(
+        &shared_sessions,
+        &shared_nat,
+        &shared_wire,
+        &owner_rg_indexes,
+        &local_fwd,
+    );
+    let wire_key = crate::session::forward_wire_key(&local_fwd.key, local_fwd.decision.nat);
+    assert!(shared_sessions.lock().unwrap().contains_key(&local_fwd.key));
+    assert!(shared_wire.lock().unwrap().contains_key(&wire_key));
+    assert!(!shared_nat.lock().unwrap().is_empty());
+
+    crate::afxdp::shared_ops::demote_shared_owner_rgs(
+        &shared_sessions,
+        &shared_nat,
+        &shared_wire,
+        &owner_rg_indexes,
+        &converged_fwd,
+        &Arc::new(ShardedNeighborMap::default()),
+        &[1],
+    );
+    assert_eq!(
+        shared_sessions
+            .lock()
+            .unwrap()
+            .get(&local_fwd.key)
+            .expect("shared_sessions")
+            .metadata
+            .peer_egress_ifindex,
+        NonZeroI32::new(WAN_UNIT_IFINDEX),
+        "demote_shared_owner_rgs must stamp peer_egress_ifindex in shared_sessions"
+    );
+    assert_eq!(
+        shared_wire
+            .lock()
+            .unwrap()
+            .get(&wire_key)
+            .expect("shared_forward_wire_sessions")
+            .metadata
+            .peer_egress_ifindex,
+        NonZeroI32::new(WAN_UNIT_IFINDEX),
+        "demote_shared_owner_rgs must stamp peer_egress_ifindex in shared_forward_wire_sessions"
+    );
+    for entry in shared_nat.lock().unwrap().values() {
+        assert_eq!(
+            entry.metadata.peer_egress_ifindex,
+            NonZeroI32::new(WAN_UNIT_IFINDEX),
+            "demote_shared_owner_rgs must stamp peer_egress_ifindex in shared_nat_sessions"
+        );
+    }
+
+    // 2. Worker demotion when `reresolve_stored_session` yields `HAInactive`
+    //    (no fabric link configured -> `refresh_for_ha_transition` skipped).
+    let mut no_fabric_fwd = rg_taking_node_forwarding();
+    no_fabric_fwd.fabrics.clear();
+    let mut sessions = SessionTable::new();
+    sessions.set_forwarding_revalidation_gen(7, 9);
+    assert!(sessions.install_with_protocol(
+        local_fwd.key.clone(),
+        local_fwd.decision,
+        local_fwd.metadata.clone(),
+        now_ns,
+        PROTO_TCP,
+        TCP_ACK,
+    ));
+    let mut cancelled = Vec::new();
+    let mut cancelled_seen = FastSet::default();
+    session_glue::handle_demote_owner_rgs_for_test(
+        &mut sessions,
+        SteeringMap::unshared_for_test(-1),
+        -1,
+        -1,
+        &no_fabric_fwd,
+        &split,
+        &Arc::new(ShardedNeighborMap::default()),
+        vec![1],
+        now_ns,
+        now_secs,
+        &mut cancelled,
+        &mut cancelled_seen,
+    );
+    let (demoted_dec, demoted_md, demoted_origin) =
+        sessions.entry_with_origin(&local_fwd.key).expect("demoted row");
+    assert_eq!(demoted_origin, SessionOrigin::SyncImport);
+    assert_eq!(
+        demoted_dec.resolution.egress_ifindex, WAN_UNIT_IFINDEX,
+        "premise: HAInactive skipped refresh_for_ha_transition so decision stayed on 14"
+    );
+    assert_eq!(
+        demoted_md.peer_egress_ifindex,
+        NonZeroI32::new(WAN_UNIT_IFINDEX),
+        "handle_demote_owner_rgs must persist peer_egress_ifindex even on HAInactive skip"
+    );
+}
+
+/// #19187 Seat 1 Minor #3: cross-zone peer egress ifindex (e.g. a legacy raw
+/// ifindex colliding with LAN `reth1.0` = 5 while `egress_zone = wan`) must be
+/// rejected at BOTH import capture (`session_import` + `handle_upsert_synced`)
+/// and Arm 1 / Arm 2 revalidation.
+#[test]
+fn cross_zone_peer_egress_rejected_at_import_and_revalidation_19187() {
+    let forwarding = rg_taking_node_forwarding();
+    let now_secs = monotonic_nanos() / 1_000_000_000;
+    let ha = split_ha(now_secs);
+    let (lan, _, _) = addrs(Family::V4);
+    let dst = learned_dst(Family::V4);
+    let invalid_snat = IpAddr::V4(Ipv4Addr::new(172, 16, 80, 99));
+
+    // Import carrying LAN_IFINDEX (5, zone=lan) on a lan->wan session (egress_zone=wan).
+    let cross_zone_entry = build_learned_forward(
+        &forwarding,
+        Family::V4,
+        lan,
+        dst,
+        invalid_snat,
+        None,
+        LAN_IFINDEX,
+    );
+    assert_ne!(
+        forwarding.egress[&LAN_IFINDEX].zone_id,
+        cross_zone_entry.metadata.egress_zone,
+        "premise: LAN_IFINDEX belongs to lan zone, not wan"
+    );
+
+    // 1. Coordinator session_import rejects cross-zone peer_egress_ifindex.
+    let mut coord = Coordinator::new();
+    coord.set_forwarding_for_test(forwarding.clone());
+    assert_eq!(
+        coord.upsert_synced_session(cross_zone_entry.clone()),
+        SyncedImportOutcome::Applied
+    );
+    assert_eq!(
+        coord
+            .sessions
+            .synced
+            .lock()
+            .unwrap()
+            .get(&cross_zone_entry.key)
+            .expect("published")
+            .metadata
+            .peer_egress_ifindex,
+        None,
+        "session_import must reject cross-zone peer_egress_ifindex"
+    );
+
+    // 2. Worker handle_upsert_synced rejects cross-zone peer_egress_ifindex and
+    //    invalid SNAT still revokes on the reply.
+    let (mut sessions, key) =
+        import_learned_pair(&forwarding, &ha, cross_zone_entry, now_secs);
+    assert_eq!(
+        sessions.entry_with_origin(&key).expect("fwd").1.peer_egress_ifindex,
+        None,
+        "handle_upsert_synced must reject cross-zone peer_egress_ifindex"
+    );
+    let (frame, meta) = fabric_reply_for(&forwarding, Family::V4, dst, invalid_snat, SPORT);
+    let out = drive(&mut sessions, &forwarding, &ha, FABRIC, &frame, meta, 1);
+    assert_eq!(out.session_hit, 1);
+    assert_eq!(
+        (out.snat_revoked, sessions.len()),
+        (1, 0),
+        "cross-zone colliding raw ifindex must never mask invalid SNAT revocation"
+    );
 }

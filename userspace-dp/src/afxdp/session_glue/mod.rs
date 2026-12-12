@@ -197,7 +197,8 @@ mod upsert_synced_static_externals_19247_tests;
 // pair through the SAME helper the worker-side upsert uses, so the two cannot
 // land on different allocators.
 pub(in crate::afxdp) use commands::upsert_synced::{
-    synced_source_nat_zone_pair, validated_peer_egress_ifindex,
+    peer_egress_matches_forwarding_zone, synced_source_nat_zone_pair,
+    validated_peer_egress_ifindex,
 };
 
 /// #7919: one worker's answer to a `QuerySessionCounters` request.

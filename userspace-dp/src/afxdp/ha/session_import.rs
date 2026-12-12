@@ -1878,6 +1878,7 @@ impl crate::afxdp::ha::SessionDomain {
                 forwarding,
                 entry.origin,
                 entry.metadata.is_reverse,
+                entry.metadata.egress_zone,
                 entry.decision.resolution,
             );
         // #16223: the shared publish itself preserves the monotonic

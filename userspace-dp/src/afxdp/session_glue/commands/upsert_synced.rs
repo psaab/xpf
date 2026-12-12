@@ -32,23 +32,40 @@ pub(in crate::afxdp) fn synced_source_nat_zone_pair<'a>(
     (!from.is_empty() && !to.is_empty()).then_some((from.as_str(), to.as_str()))
 }
 
+/// #19187: verify that `peer_egress_ifindex` names a real local egress on this
+/// node whose zone matches the session's `egress_zone` (when `egress_zone != 0`),
+/// rejecting cross-zone stale aliasing or legacy raw-ifindex collisions.
+#[inline]
+pub(in crate::afxdp) fn peer_egress_matches_forwarding_zone(
+    forwarding: &ForwardingState,
+    peer_egress_ifindex: i32,
+    egress_zone: u32,
+) -> bool {
+    forwarding
+        .egress
+        .get(&peer_egress_ifindex)
+        .is_some_and(|egress| egress_zone == 0 || egress.zone_id == egress_zone)
+}
+
 /// #19187: validate and extract the peer-reported local logical egress ifindex
 /// for a cluster-synced forward non-tunnel row. Returns `Some(ifindex)` iff
 /// `origin.is_cluster_synced_origin()`, `!is_reverse`,
 /// `resolution.tunnel_endpoint_id == 0`, `resolution.egress_ifindex > 0`, and
-/// `forwarding.egress` contains that logical ifindex on THIS node (excluding
-/// legacy peers whose wire records carry foreign ifindex numbers).
+/// `forwarding.egress` contains that logical ifindex on THIS node with a
+/// matching `egress_zone` (excluding legacy peers whose wire records carry
+/// foreign or cross-zone colliding ifindex numbers).
 pub(in crate::afxdp) fn validated_peer_egress_ifindex(
     forwarding: &ForwardingState,
     origin: SessionOrigin,
     is_reverse: bool,
+    egress_zone: u32,
     resolution: ForwardingResolution,
 ) -> Option<std::num::NonZeroI32> {
     if !origin.is_cluster_synced_origin()
         || is_reverse
         || resolution.tunnel_endpoint_id != 0
         || resolution.egress_ifindex <= 0
-        || !forwarding.egress.contains_key(&resolution.egress_ifindex)
+        || !peer_egress_matches_forwarding_zone(forwarding, resolution.egress_ifindex, egress_zone)
     {
         return None;
     }
@@ -150,22 +167,43 @@ pub(in crate::afxdp::session_glue) fn handle_upsert_synced(
         let peer_resolution = entry.decision.resolution;
         // #19187: capture the validated peer-reported logical egress ifindex
         // BEFORE local re-resolution overwrites `entry.decision.resolution`
-        // with a split-FIB fallback. Preserves any already-stamped value on a
-        // cluster-synced row (e.g. replayed/replicated after local fallback
-        // re-resolution) while clearing non-cluster-synced rows.
+        // with a split-FIB fallback. Preserves any already-stamped validated
+        // value on cluster-synced rows AND on `SharedPromote`/`WorkerLocalImport`
+        // replicas replicated from a pre-FRR promoted row (locally created
+        // `ForwardFlow` rows carry `None` and stay `None`).
         if entry.origin.is_cluster_synced_origin() {
             entry.metadata.peer_egress_ifindex = entry
                 .metadata
                 .peer_egress_ifindex
-                .filter(|ifindex| forwarding.egress.contains_key(&ifindex.get()))
+                .filter(|ifindex| {
+                    peer_egress_matches_forwarding_zone(
+                        forwarding,
+                        ifindex.get(),
+                        entry.metadata.egress_zone,
+                    )
+                })
                 .or_else(|| {
                     validated_peer_egress_ifindex(
                         forwarding,
                         entry.origin,
                         entry.metadata.is_reverse,
+                        entry.metadata.egress_zone,
                         peer_resolution,
                     )
                 });
+        } else if matches!(
+            entry.origin,
+            SessionOrigin::SharedPromote | SessionOrigin::WorkerLocalImport
+        ) {
+            entry.metadata.peer_egress_ifindex = entry.metadata.peer_egress_ifindex.filter(
+                |ifindex| {
+                    peer_egress_matches_forwarding_zone(
+                        forwarding,
+                        ifindex.get(),
+                        entry.metadata.egress_zone,
+                    )
+                },
+            );
         } else {
             entry.metadata.peer_egress_ifindex = None;
         }
@@ -218,6 +256,16 @@ pub(in crate::afxdp::session_glue) fn handle_upsert_synced(
         }
         if re_resolved.disposition != ForwardingDisposition::HAInactive {
             entry.decision.resolution = re_resolved;
+        }
+        // #19187: on promoted/replicated local rows, clear `peer_egress_ifindex`
+        // once local re-resolution converges onto that egress.
+        if !entry.origin.is_cluster_synced_origin()
+            && entry
+                .metadata
+                .peer_egress_ifindex
+                .is_some_and(|peer| peer.get() == entry.decision.resolution.egress_ifindex)
+        {
+            entry.metadata.peer_egress_ifindex = None;
         }
         // #19191: on a node where the owner RG is not forwarding-active, the
         // import stores the raw local candidate unenforced (above), while the
