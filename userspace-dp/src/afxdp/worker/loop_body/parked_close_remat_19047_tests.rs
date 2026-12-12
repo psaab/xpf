@@ -486,6 +486,9 @@ fn parked_close_retires_rematerialized_same_id_forward_and_reverse_19047() {
     );
     assert_eq!(w.table.session_id_for(&fwd), old_id);
     assert_eq!(w.table.session_id_for(&rev), old_id);
+    // #18792 Phase 2: model sibling worker 1 as having materialized the session
+    // so targeted `DeleteLocalSibling` fan-out reaches `peer_queue`.
+    w.shared_sessions.mark_materialized_worker(&fwd, 1);
 
     drop(held);
     assert!(

@@ -1263,50 +1263,46 @@ fn flush_session_deltas_inner(
                         companion_expected_id,
                     );
                 } else {
-                    // #18792 Phase 2: filter `DeleteLocalSibling` fan-out to only
-                    // sibling workers present in `(fwd | rev).materialized_workers`
-                    // (excluding self), falling back to all siblings when
-                    // `removed_shared_forward` is `None` or the combined mask is 0.
-                    // Single-worker flows pay 0 sibling queue locks on close.
-                    let target_sibling_mask = removed_shared_forward.as_ref().and_then(|fwd| {
+                    // #18792 Phase 2: when `removed_shared_forward` is `Some(fwd)`,
+                    // filter `DeleteLocalSibling` fan-out to only sibling workers
+                    // present in `(fwd | rev).materialized_workers & !(1 << self)`.
+                    // Treating `combined == 0` as `Some(0)` keeps single-worker
+                    // normal expiries & pressure sheds at 0 sibling queue locks even
+                    // after `reap_expired_sessions` cleared `self`'s own bit.
+                    // Broadcast (`None`) is reserved strictly for `removed_shared_forward.is_none()`.
+                    let target_sibling_mask = removed_shared_forward.as_ref().map(|fwd| {
                         let combined = fwd.materialized_workers | rev_materialized_workers;
-                        if combined == 0 {
-                            None
-                        } else {
-                            let self_bit = 1u128.checked_shl(ident.worker_id).unwrap_or(0);
-                            Some(combined & !self_bit)
-                        }
+                        let self_bit = 1u128.checked_shl(ident.worker_id).unwrap_or(0);
+                        combined & !self_bit
                     });
-                    if target_sibling_mask != Some(0) {
-                        let delete_now_ns = crate::afxdp::wg::counters::monotonic_now_ns();
-                        // #8114 item 4: repair the sibling NAT holder bit a refused
-                        // `DeleteSynced` would otherwise strand. The forward key carries
-                        // the reservation; the reverse call self-gates on `is_reverse` and
-                        // is a no-op for it, exactly as `handle_delete_synced` is.
-                        super::session_glue::replicate_session_delete_repairing_for_mask(
-                            peer_worker_commands,
-                            worker_commands_by_id,
-                            forwarding,
-                            &delta.key,
-                            delta.decision.nat,
-                            delta.metadata.is_reverse,
-                            delete_now_ns,
-                            target_sibling_mask,
-                        );
-                        // #1069: reuse the reverse_key already computed above instead of
-                        // recomputing it. reverse_session_key is pure on its inputs and
-                        // delta + nat are not modified between the two replicate calls.
-                        super::session_glue::replicate_session_delete_repairing_for_mask(
-                            peer_worker_commands,
-                            worker_commands_by_id,
-                            forwarding,
-                            &reverse_key,
-                            delta.decision.nat,
-                            true,
-                            delete_now_ns,
-                            target_sibling_mask,
-                        );
-                    }
+                    let delete_now_ns = crate::afxdp::wg::counters::monotonic_now_ns();
+                    // #8114 item 4: repair the sibling NAT holder bit a refused
+                    // `DeleteSynced` would otherwise strand. The forward key carries
+                    // the reservation; the reverse call self-gates on `is_reverse` and
+                    // is a no-op for it, exactly as `handle_delete_synced` is.
+                    super::session_glue::replicate_session_delete_repairing_for_mask(
+                        peer_worker_commands,
+                        worker_commands_by_id,
+                        forwarding,
+                        &delta.key,
+                        delta.decision.nat,
+                        delta.metadata.is_reverse,
+                        delete_now_ns,
+                        target_sibling_mask,
+                    );
+                    // #1069: reuse the reverse_key already computed above instead of
+                    // recomputing it. reverse_session_key is pure on its inputs and
+                    // delta + nat are not modified between the two replicate calls.
+                    super::session_glue::replicate_session_delete_repairing_for_mask(
+                        peer_worker_commands,
+                        worker_commands_by_id,
+                        forwarding,
+                        &reverse_key,
+                        delta.decision.nat,
+                        true,
+                        delete_now_ns,
+                        target_sibling_mask,
+                    );
                 }
             }
             if cfg!(feature = "debug-log") {

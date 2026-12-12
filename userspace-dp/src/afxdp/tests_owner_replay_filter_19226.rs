@@ -1292,7 +1292,8 @@ fn sync_import_dropped_ack_synack_rst_never_promotes_or_mutates_session_19226() 
     // (d) Positive control: admitted completing ACK on HandshakePending
     // SyncImport promotes to SharedPromote, completes to Established (1800s),
     // clears cluster_synced, restamps conntrack to 1800s, emits HA deltas,
-    // publishes SharedPromote to shared maps, and fans out UpsertSynced.
+    // and publishes SharedPromote to shared maps (#18792 Phase 2: without eager
+    // sibling UpsertSynced fan-out).
     crate::afxdp::bpf_map::clear_conntrack_rows_for_test();
     let mut fx_ok = Harness19226::new(base_snapshot_19226());
     seed_sync_import_pair_19226(
@@ -1335,8 +1336,9 @@ fn sync_import_dropped_ack_synack_rst_never_promotes_or_mutates_session_19226() 
         "control: admitted SyncImport promotion/completion emits HA deltas"
     );
     assert!(
-        !ok_ack.peer_cmds.is_empty(),
-        "control: admitted SyncImport promotion replicates UpsertSynced to siblings"
+        ok_ack.peer_cmds.is_empty(),
+        "#18792 Phase 2: admitted SyncImport promotion publishes SharedPromote without eager sibling UpsertSynced fan-out, got {:?}",
+        ok_ack.peer_cmds
     );
     let shared_ok_origin = (fx_ok.shared_sessions).lock_recover_for_test()
         .get(&fx_ok.forward_key)

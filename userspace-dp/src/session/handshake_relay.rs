@@ -166,6 +166,19 @@ impl SessionEntry {
 }
 
 impl SessionTable {
+    /// #18792 Phase 2: whether a reverse-only entry (with no local `forward`
+    /// row on this table) belongs to a pair split across workers — either via
+    /// `handshake_split_across_workers()` (relayed, peer-synced, or
+    /// `SharedPromote`) OR because it is a cross-worker synthesized `ReverseFlow`
+    /// carrying another worker's `session_id` namespace.
+    #[inline]
+    fn reverse_only_split_across_workers(&self, entry: &SessionEntry) -> bool {
+        entry.handshake_split_across_workers()
+            || (entry.origin == SessionOrigin::ReverseFlow
+                && entry.metadata.is_reverse
+                && self.session_id_carried_from_another_worker(entry.session_id))
+    }
+
     fn push_handshake_relay(&mut self, relay: HandshakeRelay) {
         if let Some(queued) = self
             .handshake_relay_outbox
@@ -216,6 +229,7 @@ impl SessionTable {
         let reverse_key = record.key.clone();
         let forward_key = reverse_session_key(&reverse_key, reverse.decision.nat);
         let reverse_split = reverse.handshake_split_across_workers();
+        let reverse_only_split = self.reverse_only_split_across_workers(reverse);
         let reverse_session_id = reverse.session_id;
         let same_key = forward_key == reverse_key;
         let session_id = match self.entry_by_key_quiet(&forward_key) {
@@ -235,7 +249,7 @@ impl SessionTable {
                 // Reverse companions carry the forward incarnation's full
                 // session id (#18718), so fall back to `reverse.session_id`
                 // and route `HandshakeRelay::Promoted` directly to Worker A.
-                if !reverse_split || reverse_session_id == 0 || same_key {
+                if !reverse_only_split || reverse_session_id == 0 || same_key {
                     return;
                 }
                 reverse_session_id
@@ -280,6 +294,7 @@ impl SessionTable {
         let reverse_key = record.key.clone();
         let forward_key = reverse_session_key(&reverse_key, reverse.decision.nat);
         let reverse_split = reverse.handshake_split_across_workers();
+        let reverse_only_split = self.reverse_only_split_across_workers(reverse);
         let reverse_session_id = reverse.session_id;
         let same_key = forward_key == reverse_key;
         let session_id = match self.entry_by_key_quiet(&forward_key) {
@@ -298,7 +313,7 @@ impl SessionTable {
                 // Worker A's queued `UpsertSynced(forward)` command. Reverse
                 // companions carry the forward incarnation's full session id
                 // (#18718), so propagate via `reverse.session_id`.
-                if !reverse_split || reverse_session_id == 0 || same_key {
+                if !reverse_only_split || reverse_session_id == 0 || same_key {
                     return;
                 }
                 reverse_session_id
@@ -367,7 +382,7 @@ impl SessionTable {
         if !reverse.metadata.is_reverse
             || reverse.closing
             || reverse.session_id == 0
-            || !reverse.handshake_split_across_workers()
+            || !self.reverse_only_split_across_workers(reverse)
             || !(reverse.established && !reverse.handshake_pending)
             || matched_key == forward_key
         {
@@ -403,6 +418,7 @@ impl SessionTable {
                 return;
             }
             let session_id = forward.session_id;
+            let forward_is_cluster_synced = forward.origin.is_cluster_synced_origin();
             let mut split = forward.handshake_split_across_workers();
             let mut close_bits = 0u8;
             if forward.reset {
@@ -442,7 +458,10 @@ impl SessionTable {
                 synack_ack: None,
                 server_ack_end: None,
                 close_bits,
-                emit_ha_update: false,
+                // #18792 Phase 2: defense-in-depth when a sibling still holds an
+                // unconverted cluster-synced row whose local close suppresses
+                // HA Update emission; the author holding `SharedPromote` emits it.
+                emit_ha_update: forward_is_cluster_synced,
             });
             return;
         }
@@ -454,7 +473,7 @@ impl SessionTable {
         };
         if !reverse.metadata.is_reverse
             || reverse.session_id == 0
-            || !reverse.handshake_split_across_workers()
+            || !self.reverse_only_split_across_workers(reverse)
             || matched_key == forward_key
         {
             return;
@@ -553,7 +572,8 @@ impl SessionTable {
         }
         let nat = forward.decision.nat;
         let forward_serves = forward.serves_handshake_relay();
-        let forward_is_peer_synced = forward.origin.is_peer_synced();
+        let forward_origin = forward.origin;
+        let forward_is_peer_synced = forward_origin.is_peer_synced();
         let reverse_key = reverse_session_key(forward_key, nat);
         let reverse = self.entry_by_key_quiet(&reverse_key);
         // A relay never establishes (or re-pends) a closing pair (#14630);
@@ -713,8 +733,13 @@ impl SessionTable {
         }
         // #18792 Phase 2: when a reverse-only sender queued `Completed` with
         // `emit_ha_update = true` because it had no local forward row, emit the
-        // HA Update directly here on the worker holding `forward` (no re-relay).
-        if relay.emit_ha_update && relay.stage == HandshakeRelayStage::Completed {
+        // HA Update directly here on the author worker (never from a
+        // `WorkerLocalImport` replica, preventing duplicates if two workers
+        // hold `forward_key`, and with zero relay loops).
+        if relay.emit_ha_update
+            && relay.stage == HandshakeRelayStage::Completed
+            && forward_origin != SessionOrigin::WorkerLocalImport
+        {
             self.emit_forward_state_update_delta(forward_key, true, None);
         }
         true
@@ -775,6 +800,8 @@ impl SessionTable {
                     );
                 }
                 self.bump_handshake_evidence_epoch();
+                self.pressure_shed_unreplied.remove(forward_key);
+                self.pressure_shed_unreplied.remove(reverse_key);
                 self.push_to_wheel(reverse_key, now_ns);
                 self.note_node_served_handshake(
                     forward_key,

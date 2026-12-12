@@ -549,9 +549,17 @@ pub(in crate::afxdp) fn restamp_shared_packet_counts(
     if fwd_packets == 0 && rev_packets == 0 {
         return;
     }
+    let mut stale_incarnation = false;
     let mut canonical_nat = nat;
     shared_sessions.with_entry_mut(forward_key, |entry| {
         if let Some(entry) = entry {
+            if source_session_id != 0
+                && entry.session_id != 0
+                && entry.session_id != source_session_id
+            {
+                stale_incarnation = true;
+                return;
+            }
             if !entry.metadata.is_reverse
                 && source_session_id != 0
                 && entry.session_id == source_session_id
@@ -570,10 +578,19 @@ pub(in crate::afxdp) fn restamp_shared_packet_counts(
             }
         }
     });
+    if stale_incarnation {
+        return;
+    }
     let reverse_key = crate::session::reverse_session_key(forward_key, canonical_nat);
     if reverse_key != *forward_key {
         shared_sessions.with_entry_mut(&reverse_key, |entry| {
             if let Some(entry) = entry {
+                if source_session_id != 0
+                    && entry.session_id != 0
+                    && entry.session_id != source_session_id
+                {
+                    return;
+                }
                 entry.fwd_packets = entry.fwd_packets.max(fwd_packets);
                 entry.rev_packets = entry.rev_packets.max(rev_packets);
                 if source_packet_seen_ns != 0 {
@@ -593,8 +610,13 @@ pub(in crate::afxdp) fn restamp_shared_packet_counts(
     if wire_key != *forward_key {
         let mut wires = lock_shared_recover(shared_forward_wire_sessions);
         if let Some(entry) = wires.get_mut(&wire_key) {
-            entry.fwd_packets = entry.fwd_packets.max(fwd_packets);
-            entry.rev_packets = entry.rev_packets.max(rev_packets);
+            if source_session_id == 0
+                || entry.session_id == 0
+                || entry.session_id == source_session_id
+            {
+                entry.fwd_packets = entry.fwd_packets.max(fwd_packets);
+                entry.rev_packets = entry.rev_packets.max(rev_packets);
+            }
         }
     }
 }
@@ -608,20 +630,28 @@ pub(in crate::afxdp) fn restamp_shared_packet_counts_batch(
     if pairs.iter().all(|(_, _, fwd, rev, _, _)| *fwd == 0 && *rev == 0) {
         return;
     }
-    let mut wire_updates: Vec<(SessionKey, u64, u64)> = Vec::new();
+    let mut wire_updates: Vec<(SessionKey, u64, u64, u64)> = Vec::new();
     for (forward_key, nat, fwd_packets, rev_packets, source_packet_seen_ns, source_session_id) in
         pairs
     {
         if *fwd_packets == 0 && *rev_packets == 0 {
             continue;
         }
-        // #18792 Phase 2: stamp `forward_key` first and read canonical forward
-        // `entry.decision.nat` (incarnation-gated on `source_session_id`) so
-        // reverse-only callers whose tuple carries reverse NAT derive the exact
-        // `reverse_key` and `forward_wire_key`.
+        // #18792 Phase 2: stamp `forward_key` first, gating on incarnation when
+        // both source and shared carry nonzero session IDs so a stale delayed
+        // restamp never pollutes a replacement incarnation. Read canonical
+        // forward `entry.decision.nat` when matching.
+        let mut stale_incarnation = false;
         let mut canonical_nat = *nat;
         shared_sessions.with_entry_mut(forward_key, |entry| {
             if let Some(entry) = entry {
+                if *source_session_id != 0
+                    && entry.session_id != 0
+                    && entry.session_id != *source_session_id
+                {
+                    stale_incarnation = true;
+                    return;
+                }
                 if !entry.metadata.is_reverse
                     && *source_session_id != 0
                     && entry.session_id == *source_session_id
@@ -642,10 +672,19 @@ pub(in crate::afxdp) fn restamp_shared_packet_counts_batch(
                 }
             }
         });
+        if stale_incarnation {
+            continue;
+        }
         let reverse_key = crate::session::reverse_session_key(forward_key, canonical_nat);
         if reverse_key != *forward_key {
             shared_sessions.with_entry_mut(&reverse_key, |entry| {
                 if let Some(entry) = entry {
+                    if *source_session_id != 0
+                        && entry.session_id != 0
+                        && entry.session_id != *source_session_id
+                    {
+                        return;
+                    }
                     entry.fwd_packets = entry.fwd_packets.max(*fwd_packets);
                     entry.rev_packets = entry.rev_packets.max(*rev_packets);
                     if *source_packet_seen_ns != 0 {
@@ -664,13 +703,19 @@ pub(in crate::afxdp) fn restamp_shared_packet_counts_batch(
         }
         let wire_key = crate::session::forward_wire_key(forward_key, canonical_nat);
         if wire_key != *forward_key {
-            wire_updates.push((wire_key, *fwd_packets, *rev_packets));
+            wire_updates.push((wire_key, *source_session_id, *fwd_packets, *rev_packets));
         }
     }
     if !wire_updates.is_empty() {
         let mut wires = lock_shared_recover(shared_forward_wire_sessions);
-        for (wire_key, fwd_packets, rev_packets) in wire_updates {
+        for (wire_key, source_session_id, fwd_packets, rev_packets) in wire_updates {
             if let Some(entry) = wires.get_mut(&wire_key) {
+                if source_session_id != 0
+                    && entry.session_id != 0
+                    && entry.session_id != source_session_id
+                {
+                    continue;
+                }
                 entry.fwd_packets = entry.fwd_packets.max(fwd_packets);
                 entry.rev_packets = entry.rev_packets.max(rev_packets);
             }

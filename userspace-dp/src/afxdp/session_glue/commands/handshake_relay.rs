@@ -9,6 +9,21 @@ pub(in crate::afxdp::session_glue) fn handle_handshake_relay_command(
     relay: crate::session::HandshakeRelay,
 ) {
     if ctx.sessions.apply_handshake_relay(&relay, ctx.now_ns) {
+        // #18792 Phase 2 (Seat 1 B2 / #19175): publish the relayed TCP close
+        // class (forward + companion when present locally, or reverse-only
+        // fallback) so `shared_sessions`, `shared_nat_sessions`, and
+        // `shared_forward_wire_sessions` reflect the close even when the
+        // originating worker held only the reverse half.
+        if relay.stage == crate::session::HandshakeRelayStage::Closed {
+            let matched = if ctx.sessions.probe_with_origin(&relay.forward_key).is_some() {
+                &relay.forward_key
+            } else {
+                &relay.reverse_key
+            };
+            for pub_item in ctx.sessions.shared_close_publications(matched).into_iter().flatten() {
+                ctx.handshake_relay_close_publications.push(pub_item);
+            }
+        }
         let timeout_secs = match relay.stage {
             crate::session::HandshakeRelayStage::Promoted => 0,
             crate::session::HandshakeRelayStage::Completed

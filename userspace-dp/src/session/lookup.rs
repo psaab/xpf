@@ -2739,20 +2739,40 @@ impl SessionTable {
                     ));
                 } else if record.entry.metadata.is_reverse
                     && !record.entry.closing
-                    && (record.entry.counters.rev_packets > 0
-                        || record.entry.last_packet_seen_ns != 0)
+                    && record.entry.counters.rev_packets > 0
                 {
                     // #18792 Phase 2: on split-RSS flows without eager worker
                     // fan-out, a worker serving replies holds only the reverse
                     // row. Export its reverse counter & packet timestamp keyed
-                    // by the canonical forward tuple so `restamp_shared_packet_counts_batch`
-                    // updates `rev_packets` and `sibling_last_seen_ns` on shared rows.
+                    // by the canonical forward tuple, reconstructing the
+                    // canonical forward `NatDecision` (incl. ICMP/SNAT/DNAT/NAT64)
+                    // directly from `(reverse_key, reverse_nat)`.
                     let forward_key = reverse_session_key(&record.key, record.entry.decision.nat);
                     if forward_key != record.key && self.entry_by_key_quiet(&forward_key).is_none()
                     {
+                        let mut forward_nat = record.entry.decision.nat.reverse(
+                            record.key.src_ip,
+                            record.key.dst_ip,
+                            record.key.src_port,
+                            record.key.dst_port,
+                        );
+                        if matches!(record.key.protocol, PROTO_ICMP | PROTO_ICMPV6) {
+                            forward_nat.rewrite_src_port = record
+                                .entry
+                                .decision
+                                .nat
+                                .rewrite_dst_port
+                                .map(|_| record.key.src_port);
+                            forward_nat.rewrite_dst_port = record
+                                .entry
+                                .decision
+                                .nat
+                                .rewrite_src_port
+                                .map(|_| record.key.dst_port);
+                        }
                         out.push((
                             forward_key,
-                            record.entry.decision.nat,
+                            forward_nat,
                             0,
                             record.entry.counters.rev_packets,
                             record.entry.last_packet_seen_ns,

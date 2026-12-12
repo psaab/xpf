@@ -96,6 +96,11 @@ pub(in crate::afxdp) struct WorkerCommandResults {
     /// #15950: PPTP control channels whose sessions were deleted this tick;
     /// the worker loop purges their buffered inbox segments.
     pub deleted_pptp_control_channels: Vec<crate::session::pptp::ControlChannelId>,
+    /// #18792 Phase 2 (#19175): close-class publications generated when this
+    /// worker applied a `HandshakeRelayStage::Closed` command; the worker loop
+    /// restamps them onto `shared_sessions`, `shared_nat_sessions`, and
+    /// `shared_forward_wire_sessions`.
+    pub handshake_relay_close_publications: Vec<crate::session::SharedClosePublication>,
 }
 
 impl WorkerCommandResults {
@@ -120,6 +125,7 @@ impl WorkerCommandResults {
             transition_debt_pending: false,
             session_import_repair_pending: false,
             deleted_pptp_control_channels: Vec::new(),
+            handshake_relay_close_publications: Vec::new(),
         }
     }
 }
@@ -303,6 +309,8 @@ pub(in crate::afxdp) fn apply_worker_commands_with_refresh_sweep(
     // no allocation (same policy as `cancelled_keys`).
     let mut deleted_synced_keys: Vec<SessionKey> = Vec::new();
     let mut upserted_synced_keys: Vec<SessionKey> = Vec::new();
+    let mut handshake_relay_close_publications: Vec<crate::session::SharedClosePublication> =
+        Vec::new();
     let mut deleted_pptp_control_channels: Vec<crate::session::pptp::ControlChannelId> = Vec::new();
     // #10612: keys refused by the stale-replay fence this tick (see the
     // `UpsertSynced` arm); drained by the worker loop into shared-map
@@ -353,6 +361,7 @@ pub(in crate::afxdp) fn apply_worker_commands_with_refresh_sweep(
             stale_replay_dropped_keys: &mut stale_replay_dropped_keys,
             deleted_synced_keys: &mut deleted_synced_keys,
             upserted_synced_keys: &mut upserted_synced_keys,
+            handshake_relay_close_publications: &mut handshake_relay_close_publications,
             deleted_pptp_control_channels: &mut deleted_pptp_control_channels,
             shaped_tx_requests: &mut shaped_tx_requests,
             vacate_all_shared_exact_slots: &mut vacate_all_shared_exact_slots,
@@ -412,6 +421,7 @@ pub(in crate::afxdp) fn apply_worker_commands_with_refresh_sweep(
         transition_debt_pending,
         session_import_repair_pending,
         deleted_pptp_control_channels,
+        handshake_relay_close_publications,
     }
 }
 
@@ -904,10 +914,10 @@ pub(in crate::afxdp) fn replicate_session_delete_repairing(
 }
 
 /// #18792 Phase 2: targeted variant of [`replicate_session_delete_repairing`].
-/// When `target_worker_mask` is `Some(mask)`, pushes `DeleteLocalSibling` only
-/// to sibling queues whose worker id has its bit set in `mask` (queues not
-/// mapped in `worker_commands_by_id` still receive the delete for anonymous
-/// test fixtures). When `None`, fans out to every sibling queue.
+/// When `target_worker_mask` is `Some(mask)`, skips only sibling queues mapped
+/// in `worker_commands_by_id` to a `worker_id < 128` whose bit is 0 in `mask`
+/// (failing closed for `worker_id >= 128` and anonymous queues not present in
+/// `worker_commands_by_id`). When `None`, fans out to every sibling queue.
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(in crate::afxdp) fn replicate_session_delete_repairing_for_mask(
     peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
@@ -920,15 +930,12 @@ pub(in crate::afxdp) fn replicate_session_delete_repairing_for_mask(
     target_worker_mask: Option<u128>,
 ) -> DeleteReplicationOutcome {
     let mut outcome = DeleteReplicationOutcome::default();
-    if target_worker_mask == Some(0) {
-        return outcome;
-    }
     for commands in peer_worker_commands {
         if let Some(mask) = target_worker_mask
             && let Some(worker_id) = worker_id_for_command_queue(worker_commands_by_id, commands)
         {
             let bit = 1u128.checked_shl(worker_id).unwrap_or(0);
-            if bit == 0 || (mask & bit) == 0 {
+            if bit != 0 && (mask & bit) == 0 {
                 continue;
             }
         }

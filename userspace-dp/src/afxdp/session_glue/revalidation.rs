@@ -1012,11 +1012,13 @@ pub(in crate::afxdp) fn apply_session_import_repairs(
                 deleted_synced_keys,
                 worker_id,
             );
-            shared_sessions.clear_materialized_worker_for_incarnation(
-                &repair.key,
-                worker_id,
-                old_id,
-            );
+            if sessions.probe_with_origin(&repair.key).is_none() {
+                shared_sessions.clear_materialized_worker_for_incarnation(
+                    &repair.key,
+                    worker_id,
+                    old_id,
+                );
+            }
         }
         worker_queue::complete_session_import_repair(worker_id, &repair);
     }

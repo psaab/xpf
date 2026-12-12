@@ -2029,6 +2029,30 @@ impl crate::afxdp::ha::SessionDomain {
             }
         }
         let target_workers_mask: u128 = prev_fwd_materialized | prev_rev_materialized;
+        // #18792 Phase 2 (Seat 2 B2): pre-stamp live targeted sibling bits onto
+        // the incoming forward + reverse entries BEFORE `publish_shared_session`
+        // so that if another worker promotes and closes this replacement before
+        // those targeted `UpsertSynced` commands drain, Close still queues
+        // `DeleteLocalSibling` behind `UpsertSynced` in FIFO order (no zombie
+        // closed sessions) without stranding dead-worker bits for the sweeper.
+        if target_workers_mask != 0 {
+            let mut live_target_workers_mask: u128 = 0;
+            let worker_records = self.workers.load();
+            for (&worker_id, rec) in worker_records.iter() {
+                if let Some(bit) = 1u128.checked_shl(worker_id)
+                    && (target_workers_mask & bit) != 0
+                    && !rec.shed_if_dead(1)
+                {
+                    live_target_workers_mask |= bit;
+                }
+            }
+            if live_target_workers_mask != 0 {
+                entry.materialized_workers |= live_target_workers_mask;
+                if let Some(reverse) = reverse_entry.as_mut() {
+                    reverse.materialized_workers |= live_target_workers_mask;
+                }
+            }
+        }
         // #16223: the shared publish itself preserves the monotonic
         // handshake stage at its choke point (`publish_shared_session`),
         // so no import-side twin is needed here.

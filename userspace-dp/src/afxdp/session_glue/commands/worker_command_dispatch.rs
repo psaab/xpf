@@ -20,6 +20,8 @@ pub(in crate::afxdp::session_glue) struct WorkerCommandDispatchContext<'a> {
     pub(in crate::afxdp::session_glue) stale_replay_dropped_keys: &'a mut Vec<SessionKey>,
     pub(in crate::afxdp::session_glue) deleted_synced_keys: &'a mut Vec<SessionKey>,
     pub(in crate::afxdp::session_glue) upserted_synced_keys: &'a mut Vec<SessionKey>,
+    pub(in crate::afxdp::session_glue) handshake_relay_close_publications:
+        &'a mut Vec<crate::session::SharedClosePublication>,
     pub(in crate::afxdp::session_glue) deleted_pptp_control_channels:
         &'a mut Vec<crate::session::pptp::ControlChannelId>,
     pub(in crate::afxdp::session_glue) shaped_tx_requests: &'a mut Vec<TxRequest>,

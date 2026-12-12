@@ -2156,6 +2156,137 @@ fn t7_phase2_primary_lazy_split_rss_and_aba_18792() {
             "T7 Part A: single-worker Close must enqueue ZERO DeleteLocalSibling on worker {w}"
         );
     }
+    assert!(
+        coordinator.sessions.synced.get_cloned(&key_a).is_none(),
+        "T7 Part A: single-worker Close must remove shared forward row"
+    );
+
+    // Seat 2 B1: end-to-end single-worker expiry (`reap_expired_sessions` clears W0's own bit
+    // -> `combined == 0` BEFORE `flush_session_deltas`) MUST STILL enqueue ZERO DeleteLocalSibling!
+    let mut exp_fwd = synced_tcp_entry(47_105, 443, 1, Some(26_105), 0x18792_7005);
+    exp_fwd.origin = SessionOrigin::ForwardFlow;
+    exp_fwd.materialized_workers = 1u128 << 0;
+    let exp_key = exp_fwd.key.clone();
+    let exp_rev_key = reverse_session_key(&exp_key, exp_fwd.decision.nat);
+    let mut exp_rev = exp_fwd.clone();
+    exp_rev.key = exp_rev_key.clone();
+    exp_rev.metadata.is_reverse = true;
+    exp_rev.decision.nat = exp_fwd.decision.nat.reverse(
+        exp_key.src_ip,
+        exp_key.dst_ip,
+        exp_key.src_port,
+        exp_key.dst_port,
+    );
+    exp_rev.materialized_workers = 1u128 << 0;
+    publish_shared_session(
+        &coordinator.sessions.synced,
+        &coordinator.sessions.nat,
+        &coordinator.sessions.forward_wire,
+        &coordinator.sessions.owner_rg_indexes,
+        &exp_fwd,
+    );
+    publish_shared_session(
+        &coordinator.sessions.synced,
+        &coordinator.sessions.nat,
+        &coordinator.sessions.forward_wire,
+        &coordinator.sessions.owner_rg_indexes,
+        &exp_rev,
+    );
+    let mut empty_bindings_t7 = Vec::new();
+    let _ = crate::afxdp::worker::reap_expired_sessions(
+        &mut empty_bindings_t7,
+        &[
+            crate::session::ExpiredSession {
+                key: exp_key.clone(),
+                decision: exp_fwd.decision,
+                metadata: exp_fwd.metadata.clone(),
+                origin: SessionOrigin::ForwardFlow,
+                session_id: exp_fwd.session_id,
+                close_class: 0,
+                install_epoch: 0,
+                overflow_close: None,
+                persistent_lease_hold: None,
+            },
+            crate::session::ExpiredSession {
+                key: exp_rev_key.clone(),
+                decision: exp_rev.decision,
+                metadata: exp_rev.metadata.clone(),
+                origin: SessionOrigin::ReverseFlow,
+                session_id: exp_rev.session_id,
+                close_class: 0,
+                install_epoch: 0,
+                overflow_close: None,
+                persistent_lease_hold: None,
+            },
+        ],
+        &coordinator.forwarding,
+        SteeringMap::unshared_for_test(-1),
+        -1,
+        -1,
+        t0 + 200 * SEC,
+        0,
+        &coordinator.sessions.synced,
+        &coordinator.sessions.owner_rg_indexes,
+    );
+    assert_eq!(
+        coordinator
+            .sessions
+            .synced
+            .with_entry(&exp_key, |e| e.map(|e| e.materialized_workers)),
+        Some(0),
+        "premise (Seat 2 B1): reap_expired_sessions cleared W0's bit before Close flush"
+    );
+    let exp_close_delta = crate::session::SessionDelta {
+        provenance: crate::session::ExportProvenance::Incremental,
+        kind: crate::session::SessionDeltaKind::Close,
+        key: exp_key.clone(),
+        decision: exp_fwd.decision,
+        metadata: exp_fwd.metadata.clone(),
+        policy_generation: 0,
+        origin: SessionOrigin::ForwardFlow,
+        fabric_redirect_sync: false,
+        created_ns: t0,
+        last_seen_ns: t0 + SEC,
+        counters: crate::session::SessionCounters::default(),
+        observed_tos: 0,
+        observed_tcp_flags: 0,
+        session_id: exp_fwd.session_id,
+        bulk_resync: false,
+        is_admission: false,
+        tcp_close_class: 0,
+        tcp_handshake_state: TcpHandshakeState::Established.to_wire(),
+        pptp_call_ids: 0,
+        purge_retirement: false,
+        source_nat_static: None,
+    };
+    let _ = crate::afxdp::session_delta::flush_session_deltas(
+        &ident_w0,
+        None,
+        SteeringMap::unshared_for_test(-1),
+        -1,
+        -1,
+        &[exp_close_delta],
+        &coordinator.sessions.synced,
+        &coordinator.sessions.nat,
+        &coordinator.sessions.forward_wire,
+        &coordinator.sessions.owner_rg_indexes,
+        &recent_deltas,
+        &peer_queues_of_0,
+        &by_id_map,
+        &None,
+        &coordinator.forwarding,
+        &runtime_view,
+        &mut wedged,
+        &mut bulk_wedged,
+        None,
+    );
+    assert!(coordinator.sessions.synced.get_cloned(&exp_key).is_none());
+    for (w, q) in queues.iter().enumerate() {
+        assert!(
+            q.lock().expect("q").is_empty(),
+            "T7 Part A (Seat 2 B1): single-worker reap->flush Close must enqueue ZERO DeleteLocalSibling on worker {w}"
+        );
+    }
 
     // Split-RSS flow materialized on W0 + W2: Close on W0 must target ONLY W2!
     let mut split_close_fwd = synced_tcp_entry(47_101, 443, 1, Some(26_101), 0x18792_7002);
@@ -2495,7 +2626,7 @@ fn t7_phase2_primary_lazy_split_rss_and_aba_18792() {
         "T7 Part B: author-worker HA Update emission must NOT re-queue a relay (zero loops)"
     );
 
-    // Reverse-only NonTcpPromoted relay upgrades W1 reverse-only UDP row onto app timeout.
+    // Reverse-only NonTcpPromoted relay + reverse-only Closed receiver & negative controls.
     const APP_TIMEOUT_SECS: u32 = 3_600;
     const APP_TIMEOUT_NS: u64 = (APP_TIMEOUT_SECS as u64) * SEC;
     let mut udp_fwd = test_key();
@@ -2503,31 +2634,7 @@ fn t7_phase2_primary_lazy_split_rss_and_aba_18792() {
     udp_fwd.src_port = 47_250;
     udp_fwd.dst_port = 5353;
     let udp_rev = reverse_session_key(&udp_fwd, NatDecision::default());
-    let mut udp_rev_meta = tcp_rev_meta.clone();
-    udp_rev_meta.inactivity_timeout_ns = Some(APP_TIMEOUT_NS);
     let udp_sid = (0u64 << 48) | 0x7250;
-    assert!(table_w1.upsert_synced_with_origin(
-        crate::session::SessionInstall {
-            key: udp_rev.clone(),
-            decision: test_decision(),
-            metadata: udp_rev_meta,
-            source_nat_static: None,
-            origin: SessionOrigin::WorkerLocalImport,
-            now_ns: t0,
-            protocol: PROTO_UDP,
-            tcp_flags: 0,
-            generation: 0,
-            session_id: udp_sid,
-            tcp_close_class: 0,
-            tcp_handshake_state: 0,
-            persistent_lease_hold: None,
-            fwd_packets: 0,
-            rev_packets: 0,
-        },
-        false,
-    ));
-    // Mark reverse row as served_here via a reverse packet lookup (not yet promoted via app window
-    // by testing direct NonTcpPromoted relay on a reverse-only entry whose served_here is true).
     let mut table_w2 = SessionTable::new();
     table_w2.set_session_id_namespace(0, 2);
     let mut udp_rev_meta_w2 = tcp_rev_meta.clone();
@@ -2565,6 +2672,488 @@ fn t7_phase2_primary_lazy_split_rss_and_aba_18792() {
         APP_TIMEOUT_SECS,
         "T7 Part B: reverse-only NonTcpPromoted relay must promote onto app timeout"
     );
+
+    // Seat 3 NB3: reverse-only Closed receiver + negative controls (Promoted refusal,
+    // wrong session_id, mismatched reverse_key, !serves_handshake_relay idle replica).
+    let mut rev_rx_fwd = test_key();
+    rev_rx_fwd.protocol = PROTO_TCP;
+    rev_rx_fwd.src_port = 47_260;
+    rev_rx_fwd.dst_port = 443;
+    let rev_rx_rev = reverse_session_key(&rev_rx_fwd, NatDecision::default());
+    let rev_rx_sid = (0u64 << 48) | 0x7260;
+    let mut table_rev_rx = SessionTable::new();
+    table_rev_rx.set_session_id_namespace(0, 3);
+    assert!(table_rev_rx.upsert_synced_with_origin(
+        crate::session::SessionInstall {
+            key: rev_rx_rev.clone(),
+            decision: test_decision(),
+            metadata: tcp_rev_meta.clone(),
+            source_nat_static: None,
+            origin: SessionOrigin::WorkerLocalImport,
+            now_ns: t0,
+            protocol: PROTO_TCP,
+            tcp_flags: crate::tcp_flags::TCP_SYN,
+            generation: 0,
+            session_id: rev_rx_sid,
+            tcp_close_class: 0,
+            tcp_handshake_state: TcpHandshakeState::HandshakePending.to_wire(),
+            persistent_lease_hold: None,
+            fwd_packets: 0,
+            rev_packets: 0,
+        },
+        false,
+    ));
+    // Idle replica (`!serves_handshake_relay()`): Closed & Completed must be refused.
+    assert!(
+        !table_rev_rx.apply_handshake_relay(
+            &crate::session::HandshakeRelay {
+                forward_key: rev_rx_fwd.clone(),
+                reverse_key: rev_rx_rev.clone(),
+                session_id: rev_rx_sid,
+                stage: crate::session::HandshakeRelayStage::Closed,
+                target_worker: None,
+                synack_ack: None,
+                server_ack_end: None,
+                close_bits: crate::session::RELAY_CLOSE_FIN_FORWARD,
+                emit_ha_update: false,
+            },
+            t0 + SEC,
+        ),
+        "T7 Part B: idle reverse-only replica (!serves_handshake_relay) must refuse Closed relay"
+    );
+    // Mark `served_here = true` via reverse packet hit.
+    assert!(
+        table_rev_rx
+            .lookup_with_origin_with_ack(
+                &rev_rx_rev,
+                t0 + 2 * SEC,
+                crate::tcp_flags::TCP_ACK,
+                0,
+                None
+            )
+            .is_some()
+    );
+    // Negative controls on serving reverse-only row:
+    assert!(
+        !table_rev_rx.apply_handshake_relay(
+            &crate::session::HandshakeRelay {
+                forward_key: rev_rx_fwd.clone(),
+                reverse_key: rev_rx_rev.clone(),
+                session_id: rev_rx_sid,
+                stage: crate::session::HandshakeRelayStage::Promoted,
+                target_worker: None,
+                synack_ack: Some(100),
+                server_ack_end: Some(200),
+                close_bits: 0,
+                emit_ha_update: false,
+            },
+            t0 + 3 * SEC,
+        ),
+        "T7 Part B: reverse-only must refuse Promoted relay"
+    );
+    assert!(
+        !table_rev_rx.apply_handshake_relay(
+            &crate::session::HandshakeRelay {
+                forward_key: rev_rx_fwd.clone(),
+                reverse_key: rev_rx_rev.clone(),
+                session_id: rev_rx_sid.wrapping_add(1),
+                stage: crate::session::HandshakeRelayStage::Closed,
+                target_worker: None,
+                synack_ack: None,
+                server_ack_end: None,
+                close_bits: crate::session::RELAY_CLOSE_FIN_FORWARD,
+                emit_ha_update: false,
+            },
+            t0 + 3 * SEC,
+        ),
+        "T7 Part B: reverse-only must refuse wrong session_id"
+    );
+    let mut wrong_fwd = rev_rx_fwd.clone();
+    wrong_fwd.src_port += 1;
+    assert!(
+        !table_rev_rx.apply_handshake_relay(
+            &crate::session::HandshakeRelay {
+                forward_key: wrong_fwd,
+                reverse_key: rev_rx_rev.clone(),
+                session_id: rev_rx_sid,
+                stage: crate::session::HandshakeRelayStage::Closed,
+                target_worker: None,
+                synack_ack: None,
+                server_ack_end: None,
+                close_bits: crate::session::RELAY_CLOSE_FIN_FORWARD,
+                emit_ha_update: false,
+            },
+            t0 + 3 * SEC,
+        ),
+        "T7 Part B: reverse-only must refuse mismatched forward_key/reverse_key"
+    );
+    // Positive reverse-only Closed receiver: advances to Closing!
+    assert!(
+        table_rev_rx.apply_handshake_relay(
+            &crate::session::HandshakeRelay {
+                forward_key: rev_rx_fwd.clone(),
+                reverse_key: rev_rx_rev.clone(),
+                session_id: rev_rx_sid,
+                stage: crate::session::HandshakeRelayStage::Closed,
+                target_worker: None,
+                synack_ack: None,
+                server_ack_end: None,
+                close_bits: crate::session::RELAY_CLOSE_FIN_FORWARD,
+                emit_ha_update: false,
+            },
+            t0 + 4 * SEC,
+        ),
+        "T7 Part B: serving reverse-only row must accept matching Closed relay"
+    );
+    assert_eq!(
+        table_rev_rx.close_class_wire_for(&rev_rx_rev),
+        crate::session::TcpCloseClass::Closing.to_wire()
+    );
+
+    // Seat 1 B1 + B2: cross-worker synthesized `ReverseFlow` (`install_reverse_session_from_forward_match`
+    // on W1 carrying W0's session_id) emits Promoted + Closed relays, downgrades Reset -> Closing
+    // in `shared_close_publications`, AND W0 handling the Closed relay via `apply_worker_commands`
+    // restamps `shared_sessions[F]`, `shared_nat_sessions`, and `shared_forward_wire_sessions`!
+    let mut b1_fwd = test_key();
+    b1_fwd.protocol = PROTO_TCP;
+    b1_fwd.src_port = 47_270;
+    b1_fwd.dst_port = 443;
+    let mut b1_dec = test_decision();
+    b1_dec.nat.rewrite_src = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)));
+    b1_dec.nat.rewrite_src_port = Some(26_270);
+    let b1_rev = reverse_session_key(&b1_fwd, b1_dec.nat);
+    let b1_wire = crate::session::forward_wire_key(&b1_fwd, b1_dec.nat);
+    let mut table_b1_w0 = SessionTable::new();
+    table_b1_w0.set_session_id_namespace(0, 0);
+    assert!(table_b1_w0.install_with_protocol_with_origin(
+        b1_fwd.clone(),
+        b1_dec,
+        tcp_fwd_meta.clone(),
+        SessionOrigin::ForwardFlow,
+        t0,
+        PROTO_TCP,
+        crate::tcp_flags::TCP_SYN,
+    ));
+    let b1_sid = table_b1_w0.session_id_for(&b1_fwd);
+    table_b1_w0.seed_tcp_isn(&b1_fwd, CLIENT_ISN, 0, crate::tcp_flags::TCP_SYN);
+    let b1_shared_fwd = table_b1_w0.synced_entry_for(&b1_fwd).expect("b1 shared fwd");
+    publish_shared_session(
+        &coordinator.sessions.synced,
+        &coordinator.sessions.nat,
+        &coordinator.sessions.forward_wire,
+        &coordinator.sessions.owner_rg_indexes,
+        &b1_shared_fwd,
+    );
+    let mut table_b1_w1 = SessionTable::new();
+    table_b1_w1.set_session_id_namespace(0, 1);
+    let b1_fwd_match = crate::session::ForwardSessionMatch {
+        key: b1_fwd.clone(),
+        decision: b1_dec,
+        metadata: tcp_fwd_meta.clone(),
+        forwarding_generation: crate::session::ForwardingGenerationStamp::default(),
+        aux: crate::session::SessionLookupAux {
+            session_id: b1_sid,
+            ..crate::session::SessionLookupAux::unknown()
+        },
+        synced_synthesis: false,
+    };
+    let (_, b1_rev_installed) = crate::afxdp::shared_ops::install_reverse_session_from_forward_match(
+        &mut table_b1_w1,
+        SteeringMap::unshared_for_test(-1),
+        &coordinator.sessions.synced,
+        &coordinator.sessions.nat,
+        &coordinator.sessions.forward_wire,
+        &coordinator.sessions.owner_rg_indexes,
+        &peer_queues_of_0,
+        &by_id,
+        &coordinator.forwarding,
+        ha_state.as_ref(),
+        coordinator.dynamic_neighbors_ref(),
+        &b1_rev,
+        b1_fwd_match,
+        t0 + 1_000_000,
+        (t0 + 1_000_000) / SEC,
+        0,
+        PROTO_TCP,
+        crate::tcp_flags::TCP_SYN,
+    );
+    assert!(b1_rev_installed);
+    assert!(
+        table_b1_w1
+            .lookup_with_origin_with_ack(&b1_rev, t0 + 2_000_000, syn_ack_flags, 0, Some(CLIENT_ISN + 1))
+            .is_some()
+    );
+    table_b1_w1.note_tcp_seq_scaled(&b1_rev, SERVER_ISN, CLIENT_ISN + 1, 65535, None, 0, syn_ack_flags, 0);
+    relays.clear();
+    table_b1_w1.drain_handshake_relays_into(&mut relays);
+    assert_eq!(
+        relays.len(),
+        1,
+        "Seat 1 B1: cross-worker ReverseFlow SYN-ACK must emit Promoted relay"
+    );
+    assert_eq!(relays[0].stage, crate::session::HandshakeRelayStage::Promoted);
+    assert!(table_b1_w0.apply_handshake_relay(&relays[0], t0 + 3_000_000));
+    assert!(
+        table_b1_w0
+            .lookup_with_origin_with_ack(&b1_fwd, t0 + 4_000_000, crate::tcp_flags::TCP_ACK, 0, Some(SERVER_ISN + 1))
+            .is_some()
+    );
+    relays.clear();
+    table_b1_w0.drain_handshake_relays_into(&mut relays);
+    assert_eq!(relays.len(), 1);
+    assert!(table_b1_w1.apply_handshake_relay(&relays[0], t0 + 5_000_000));
+    assert_eq!(
+        table_b1_w1.handshake_state_wire_for(&b1_rev),
+        TcpHandshakeState::Established.to_wire()
+    );
+    // Server RST hits W1's cross-worker ReverseFlow:
+    assert!(
+        table_b1_w1
+            .lookup_with_origin_with_ack(&b1_rev, t0 + 6_000_000, crate::tcp_flags::TCP_RST, 0, None)
+            .is_some()
+    );
+    let b1_w1_pubs = table_b1_w1.shared_close_publications(&b1_rev);
+    assert_eq!(
+        b1_w1_pubs[0].as_ref().map(|p| p.close_class),
+        Some(crate::session::TcpCloseClass::Closing.to_wire()),
+        "Seat 1 B1 (#18537): cross-worker ReverseFlow RST must downgrade Reset -> Closing in shared_close_publications"
+    );
+    relays.clear();
+    table_b1_w1.drain_handshake_relays_into(&mut relays);
+    assert_eq!(relays.len(), 1, "Seat 1 B1: cross-worker ReverseFlow RST must emit Closed relay");
+    assert_eq!(relays[0].stage, crate::session::HandshakeRelayStage::Closed);
+    assert!(relays[0].emit_ha_update);
+    // Seat 1 B2: W0 dispatches Closed relay through `apply_worker_commands` -> returns
+    // `handshake_relay_close_publications` and restamps shared_sessions[F], shared_nat_sessions,
+    // and shared_forward_wire_sessions!
+    let w0_cmd_q = Arc::new(crate::afxdp::WorkerCommandQueue::new());
+    w0_cmd_q
+        .lock()
+        .expect("w0_cmd_q")
+        .push_back(WorkerCommand::HandshakeRelay(relays[0].clone()));
+    let mut w0_scratch = VecDeque::new();
+    let w0_cmd_res = crate::afxdp::session_glue::apply_worker_commands(
+        &w0_cmd_q,
+        &mut table_b1_w0,
+        SteeringMap::unshared_for_test(-1),
+        -1,
+        -1,
+        &coordinator.forwarding,
+        ha_state.as_ref(),
+        coordinator.dynamic_neighbors_ref(),
+        0,
+        &mut w0_scratch,
+    );
+    assert!(
+        !w0_cmd_res.handshake_relay_close_publications.is_empty(),
+        "Seat 1 B2: Closed relay dispatch must collect shared_close_publications"
+    );
+    let raised = crate::afxdp::shared_ops::restamp_shared_close_classes(
+        &coordinator.sessions.synced,
+        &coordinator.sessions.nat,
+        &coordinator.sessions.forward_wire,
+        &w0_cmd_res.handshake_relay_close_publications,
+    );
+    assert!(raised >= 3, "Seat 1 B2: expected forward + nat + wire close classes raised, got {raised}");
+    assert_eq!(
+        coordinator.sessions.synced.get_cloned(&b1_fwd).map(|e| e.tcp_close_class),
+        Some(crate::session::TcpCloseClass::Closing.to_wire())
+    );
+    assert_eq!(
+        coordinator.sessions.nat.lock().expect("nat").get(&b1_rev).map(|e| e.tcp_close_class),
+        Some(crate::session::TcpCloseClass::Closing.to_wire())
+    );
+    assert_eq!(
+        coordinator.sessions.forward_wire.lock().expect("wire").get(&b1_wire).map(|e| e.tcp_close_class),
+        Some(crate::session::TcpCloseClass::Closing.to_wire())
+    );
+
+    // Seat 1 B3: when both W0 and W1 hold local SyncImport of F and W0 promotes F to SharedPromote
+    // (no eager UpsertSynced), W1 hitting NotCurrent(SharedLocal) converts its local row in place
+    // to WorkerLocalImport so subsequent closes emit HA Update & shared_close_publications.
+    let b3_entry = synced_tcp_entry(47_280, 443, 1, None, 0x18792_B300);
+    let b3_key = b3_entry.key.clone();
+    assert_eq!(
+        coordinator.upsert_synced_session(b3_entry.clone()),
+        SyncedImportOutcome::Applied
+    );
+    let mut table_b3_w0 = SessionTable::new();
+    table_b3_w0.set_session_id_namespace(0, 0);
+    let mut table_b3_w1 = SessionTable::new();
+    table_b3_w1.set_session_id_namespace(0, 1);
+    for t in [&mut table_b3_w0, &mut table_b3_w1] {
+        assert!(t.upsert_synced_with_origin(
+            crate::session::SessionInstall {
+                key: b3_key.clone(),
+                decision: b3_entry.decision,
+                metadata: b3_entry.metadata.clone(),
+                source_nat_static: None,
+                origin: SessionOrigin::SyncImport,
+                now_ns: t0,
+                protocol: PROTO_TCP,
+                tcp_flags: crate::tcp_flags::TCP_ACK,
+                generation: 1,
+                session_id: b3_entry.session_id,
+                tcp_close_class: 0,
+                tcp_handshake_state: TcpHandshakeState::Established.to_wire(),
+                persistent_lease_hold: None,
+                fwd_packets: 1,
+                rev_packets: 1,
+            },
+            false,
+        ));
+    }
+    let shared_refs_b3 = crate::afxdp::session_glue::SharedSessionRefs {
+        sessions: &coordinator.sessions.synced,
+        nat_sessions: &coordinator.sessions.nat,
+        forward_wire_sessions: &coordinator.sessions.forward_wire,
+        owner_rg_indexes: &coordinator.sessions.owner_rg_indexes,
+        peer_worker_commands: &peer_queues_of_0,
+        worker_commands_by_id: &by_id,
+        conntrack: crate::afxdp::session_glue::ConntrackFds { v4: -1, v6: -1 },
+        tick: crate::afxdp::session_glue::Tick::from_ns(t0 + SEC),
+    };
+    // W0 promotes to SharedPromote in shared_sessions.
+    let _ = crate::afxdp::session_glue::maybe_promote_synced_session(
+        &mut table_b3_w0,
+        SteeringMap::unshared_for_test(-1),
+        shared_refs_b3,
+        &coordinator.forwarding,
+        &b3_key,
+        b3_entry.decision,
+        b3_entry.metadata.clone(),
+        SessionOrigin::SyncImport,
+        false,
+        PROTO_TCP,
+        crate::tcp_flags::TCP_ACK,
+        crate::afxdp::session_glue::SessionHitVerdict::Owner,
+    );
+    // W1 attempts promote -> hits NotCurrent(SharedLocal) -> converts local SyncImport -> WorkerLocalImport!
+    let _ = crate::afxdp::session_glue::maybe_promote_synced_session(
+        &mut table_b3_w1,
+        SteeringMap::unshared_for_test(-1),
+        shared_refs_b3,
+        &coordinator.forwarding,
+        &b3_key,
+        b3_entry.decision,
+        b3_entry.metadata.clone(),
+        SessionOrigin::SyncImport,
+        false,
+        PROTO_TCP,
+        crate::tcp_flags::TCP_ACK,
+        crate::afxdp::session_glue::SessionHitVerdict::Owner,
+    );
+    assert_eq!(
+        table_b3_w1.entry_with_origin(&b3_key).map(|(_, _, o)| o),
+        Some(SessionOrigin::WorkerLocalImport),
+        "Seat 1 B3: NotCurrent(SharedLocal) must convert sibling SyncImport to WorkerLocalImport"
+    );
+    let _ = table_b3_w1.drain_deltas(64);
+    assert!(
+        table_b3_w1
+            .lookup_with_origin_with_ack(&b3_key, t0 + 2 * SEC, crate::tcp_flags::TCP_FIN, 0, None)
+            .is_some()
+    );
+    assert!(
+        !table_b3_w1.drain_deltas(64).is_empty(),
+        "Seat 1 B3: converted WorkerLocalImport sibling must emit HA Update on close"
+    );
+    assert!(
+        table_b3_w1.shared_close_publications(&b3_key)[0].is_some(),
+        "Seat 1 B3: converted WorkerLocalImport sibling must publish shared close class"
+    );
+
+    // Seat 2 B2: in-flight targeted UpsertSynced race — replacing materialized incarnation A (on W1)
+    // with incarnation B pre-stamps W1's bit on B BEFORE publish, so W0 closing B before W1 drains
+    // UpsertSynced(B) enqueues DeleteLocalSibling behind UpsertSynced(B) in FIFO order!
+    for q in &queues {
+        q.lock().expect("q").clear();
+    }
+    let mut b2_inc_a = synced_tcp_entry(47_290, 443, 1, None, 0x18792_B201);
+    b2_inc_a.generation = 1;
+    let b2_key = b2_inc_a.key.clone();
+    assert_eq!(
+        coordinator.upsert_synced_session(b2_inc_a.clone()),
+        SyncedImportOutcome::Applied
+    );
+    coordinator.sessions.synced.mark_materialized_worker(&b2_key, 1);
+    let mut b2_inc_b = synced_tcp_entry(47_290, 443, 1, None, 0x18792_B202);
+    b2_inc_b.generation = 2;
+    assert_eq!(
+        coordinator.upsert_synced_session(b2_inc_b.clone()),
+        SyncedImportOutcome::Applied
+    );
+    let b2_mask = coordinator
+        .sessions
+        .synced
+        .with_entry(&b2_key, |e| e.map(|e| e.materialized_workers))
+        .unwrap_or(0);
+    assert_ne!(
+        b2_mask & (1u128 << 1),
+        0,
+        "Seat 2 B2: replacement import targeting W1 must pre-stamp W1 bit on new incarnation"
+    );
+    // W0 closes B BEFORE W1 drains UpsertSynced(B):
+    let b2_close = crate::session::SessionDelta {
+        provenance: crate::session::ExportProvenance::Incremental,
+        kind: crate::session::SessionDeltaKind::Close,
+        key: b2_key.clone(),
+        decision: b2_inc_b.decision,
+        metadata: b2_inc_b.metadata.clone(),
+        policy_generation: 0,
+        origin: SessionOrigin::SharedPromote,
+        fabric_redirect_sync: false,
+        created_ns: t0,
+        last_seen_ns: t0 + SEC,
+        counters: crate::session::SessionCounters::default(),
+        observed_tos: 0,
+        observed_tcp_flags: crate::tcp_flags::TCP_FIN,
+        session_id: b2_inc_b.session_id,
+        bulk_resync: false,
+        is_admission: false,
+        tcp_close_class: crate::session::TcpCloseClass::Closing.to_wire(),
+        tcp_handshake_state: TcpHandshakeState::Established.to_wire(),
+        pptp_call_ids: 0,
+        purge_retirement: false,
+        source_nat_static: None,
+    };
+    let _ = crate::afxdp::session_delta::flush_session_deltas(
+        &ident_w0,
+        None,
+        SteeringMap::unshared_for_test(-1),
+        -1,
+        -1,
+        &[b2_close],
+        &coordinator.sessions.synced,
+        &coordinator.sessions.nat,
+        &coordinator.sessions.forward_wire,
+        &coordinator.sessions.owner_rg_indexes,
+        &recent_deltas,
+        &peer_queues_of_0,
+        &by_id_map,
+        &None,
+        &coordinator.forwarding,
+        &runtime_view,
+        &mut wedged,
+        &mut bulk_wedged,
+        None,
+    );
+    {
+        let w1_cmds = queues[1].lock().expect("w1 queue");
+        let upsert_pos = w1_cmds
+            .iter()
+            .position(|c| matches!(c, WorkerCommand::UpsertSynced(e) if e.key == b2_key && e.session_id == b2_inc_b.session_id))
+            .expect("Seat 2 B2: targeted UpsertSynced(B) queued on W1");
+        let delete_pos = w1_cmds
+            .iter()
+            .position(|c| matches!(c, WorkerCommand::DeleteLocalSibling(k) if *k == b2_key))
+            .expect("Seat 2 B2: DeleteLocalSibling(B) must be queued behind UpsertSynced(B) on W1");
+        assert!(
+            upsert_pos < delete_pos,
+            "Seat 2 B2: DeleteLocalSibling must trail targeted UpsertSynced in FIFO order"
+        );
+    }
+    queues[1].lock().expect("w1 queue").clear();
 
     // --- Part C: Split-RSS non-TCP reverse-only keep-alive via ct_slice_forward_pairs ---
     let mut ka_fwd = test_key();
@@ -2677,6 +3266,146 @@ fn t7_phase2_primary_lazy_split_rss_and_aba_18792() {
     assert_eq!(
         wire_after.rev_packets, 3,
         "T7 Part C: canonical forward NAT lookup must restamp exact forward_wire_key"
+    );
+    // Seat 2 B4: verify `ct_slice_forward_pairs` reconstructed exact canonical forward `NatDecision`
+    // (not reverse NAT) AND stale-incarnation rejection leaves replacement incarnation untouched!
+    assert_eq!(
+        counted[0].1, ka_dec.nat,
+        "T7 Part C (Seat 2 B4): ct_slice_forward_pairs must emit canonical forward NatDecision"
+    );
+    let ka_sid_new = (0u64 << 48) | 0x7301;
+    let mut ka_new_fwd = ka_shared_fwd.clone();
+    ka_new_fwd.session_id = ka_sid_new;
+    ka_new_fwd.rev_packets = 0;
+    ka_new_fwd.sibling_last_seen_ns = 0;
+    let mut ka_new_rev = ka_shared_rev.clone();
+    ka_new_rev.session_id = ka_sid_new;
+    ka_new_rev.rev_packets = 0;
+    publish_shared_session(
+        &coordinator.sessions.synced,
+        &coordinator.sessions.nat,
+        &coordinator.sessions.forward_wire,
+        &coordinator.sessions.owner_rg_indexes,
+        &ka_new_fwd,
+    );
+    publish_shared_session(
+        &coordinator.sessions.synced,
+        &coordinator.sessions.nat,
+        &coordinator.sessions.forward_wire,
+        &coordinator.sessions.owner_rg_indexes,
+        &ka_new_rev,
+    );
+    // Delayed restamp from old incarnation `ka_sid` must NOT pollute replacement `ka_sid_new`!
+    crate::afxdp::shared_ops::restamp_shared_packet_counts_batch(
+        &coordinator.sessions.synced,
+        &coordinator.sessions.forward_wire,
+        table_ka_w1.session_id_namespace(),
+        &counted,
+    );
+    let ka_new_fwd_after = coordinator.sessions.synced.get_cloned(&ka_fwd).expect("new fwd");
+    assert_eq!(ka_new_fwd_after.rev_packets, 0, "Seat 2 B4: stale restamp must not pollute new fwd rev_packets");
+    assert_eq!(ka_new_fwd_after.sibling_last_seen_ns, 0, "Seat 2 B4: stale restamp must not pollute new fwd sibling_last_seen_ns");
+    let ka_new_rev_after = coordinator.sessions.synced.get_cloned(&ka_rev).expect("new rev");
+    assert_eq!(ka_new_rev_after.rev_packets, 0, "Seat 2 B4: stale restamp must not pollute new rev rev_packets");
+
+    // Seat 2 B4 + Seat 3 NB3: NAT64 reverse-only `ct_slice_forward_pairs` reconstructs exact NAT64
+    // forward NAT and restamps both IPv6 forward and IPv4 reverse rows!
+    let nat64_fwd = SessionKey {
+        addr_family: libc::AF_INET6 as u8,
+        protocol: PROTO_UDP,
+        src_ip: IpAddr::V6("2001:db8:61::100".parse().unwrap()),
+        dst_ip: IpAddr::V6("64:ff9b::198.51.100.20".parse().unwrap()),
+        src_port: 47_350,
+        dst_port: 53,
+        discriminator: Default::default(),
+        routing_domain: 0,
+    };
+    let mut nat64_dec = test_decision();
+    nat64_dec.nat = NatDecision {
+        rewrite_src: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 20))),
+        rewrite_dst: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20))),
+        rewrite_src_port: Some(20_350),
+        rewrite_dst_port: None,
+        source_nat_icmp: None,
+        nat64: true,
+        nptv6: false,
+    };
+    let nat64_rev = reverse_session_key(&nat64_fwd, nat64_dec.nat);
+    let mut nat64_rev_dec = nat64_dec;
+    nat64_rev_dec.nat = nat64_dec.nat.reverse(
+        nat64_fwd.src_ip,
+        nat64_fwd.dst_ip,
+        nat64_fwd.src_port,
+        nat64_fwd.dst_port,
+    );
+    let nat64_sid = (0u64 << 48) | 0x7350;
+    let mut nat64_shared_fwd = ka_shared_fwd.clone();
+    nat64_shared_fwd.key = nat64_fwd.clone();
+    nat64_shared_fwd.decision = nat64_dec;
+    nat64_shared_fwd.session_id = nat64_sid;
+    nat64_shared_fwd.rev_packets = 0;
+    let mut nat64_shared_rev = nat64_shared_fwd.clone();
+    nat64_shared_rev.key = nat64_rev.clone();
+    nat64_shared_rev.decision = nat64_rev_dec;
+    nat64_shared_rev.metadata.is_reverse = true;
+    publish_shared_session(
+        &coordinator.sessions.synced,
+        &coordinator.sessions.nat,
+        &coordinator.sessions.forward_wire,
+        &coordinator.sessions.owner_rg_indexes,
+        &nat64_shared_fwd,
+    );
+    publish_shared_session(
+        &coordinator.sessions.synced,
+        &coordinator.sessions.nat,
+        &coordinator.sessions.forward_wire,
+        &coordinator.sessions.owner_rg_indexes,
+        &nat64_shared_rev,
+    );
+    let mut table_n64_w1 = SessionTable::new();
+    table_n64_w1.set_session_id_namespace(0, 1);
+    assert!(table_n64_w1.upsert_synced_with_origin(
+        crate::session::SessionInstall {
+            key: nat64_rev.clone(),
+            decision: nat64_rev_dec,
+            metadata: nat64_shared_rev.metadata.clone(),
+            source_nat_static: None,
+            origin: SessionOrigin::WorkerLocalImport,
+            now_ns: t0,
+            protocol: PROTO_UDP,
+            tcp_flags: 0,
+            generation: 0,
+            session_id: nat64_sid,
+            tcp_close_class: 0,
+            tcp_handshake_state: 0,
+            persistent_lease_hold: None,
+            fwd_packets: 0,
+            rev_packets: 0,
+        },
+        false,
+    ));
+    let _ = table_n64_w1.account_packet_at(&nat64_rev, 96, 0, 0, t_reply + 50);
+    let mut n64_counted = Vec::new();
+    let _ = table_n64_w1.ct_slice_forward_pairs(0, 128, &mut n64_counted);
+    assert_eq!(n64_counted.len(), 1);
+    assert_eq!(n64_counted[0].0, nat64_fwd);
+    assert_eq!(
+        n64_counted[0].1, nat64_dec.nat,
+        "Seat 2 B4: NAT64 reverse-only ct_slice_forward_pairs must reconstruct exact forward NAT64 decision"
+    );
+    crate::afxdp::shared_ops::restamp_shared_packet_counts_batch(
+        &coordinator.sessions.synced,
+        &coordinator.sessions.forward_wire,
+        table_n64_w1.session_id_namespace(),
+        &n64_counted,
+    );
+    assert_eq!(
+        coordinator.sessions.synced.get_cloned(&nat64_fwd).map(|e| e.rev_packets),
+        Some(1)
+    );
+    assert_eq!(
+        coordinator.sessions.synced.get_cloned(&nat64_rev).map(|e| e.rev_packets),
+        Some(1)
     );
 
     // --- Part D: ABA-safe clear_materialized_worker_for_incarnation ---

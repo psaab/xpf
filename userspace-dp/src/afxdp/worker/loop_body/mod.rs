@@ -1184,6 +1184,7 @@ pub(crate) fn worker_loop(
             transition_debt_pending: transition_debt_pending_now,
             session_import_repair_pending: session_import_repair_pending_now,
             deleted_pptp_control_channels,
+            handshake_relay_close_publications,
         } = command_results;
         transition_debt_pending = transition_debt_pending_now;
         session_import_repair_pending = session_import_repair_pending_now;
@@ -1235,6 +1236,14 @@ pub(crate) fn worker_loop(
                     shared_sessions.mark_materialized_worker(key, worker_id);
                 }
             }
+        }
+        if !handshake_relay_close_publications.is_empty() {
+            crate::afxdp::shared_ops::restamp_shared_close_classes(
+                &shared_sessions,
+                &shared_nat_sessions,
+                &shared_forward_wire_sessions,
+                &handshake_relay_close_publications,
+            );
         }
         if !deleted_synced_keys.is_empty() {
             for key in &deleted_synced_keys {

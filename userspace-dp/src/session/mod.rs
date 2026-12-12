@@ -5921,8 +5921,16 @@ impl SessionTable {
         if matched_entry.origin.is_cluster_synced_origin() {
             return [None, None];
         }
-        let matched_is_worker_replica =
-            matched_entry.origin == SessionOrigin::WorkerLocalImport;
+        let is_cross_worker_replica = |key: &SessionKey, entry: &SessionEntry| {
+            entry.origin == SessionOrigin::WorkerLocalImport
+                || (entry.origin == SessionOrigin::ReverseFlow
+                    && entry.metadata.is_reverse
+                    && self.session_id_carried_from_another_worker(entry.session_id)
+                    && self
+                        .entry_by_key_quiet(&reverse_session_key(key, entry.decision.nat))
+                        .is_none())
+        };
+        let matched_is_worker_replica = is_cross_worker_replica(matched, matched_entry);
         let publication = |key: &SessionKey, allow_unpromoted_companion: bool| {
             self.entry_by_key(key).and_then(|entry| {
                 if !entry.closing || entry.session_id == 0 {
@@ -5933,7 +5941,7 @@ impl SessionTable {
                 }
                 let local_close_class = entry.tcp_close_class_wire();
                 let close_class = if (matched_is_worker_replica
-                    || entry.origin == SessionOrigin::WorkerLocalImport)
+                    || is_cross_worker_replica(key, entry))
                     && local_close_class == TcpCloseClass::Reset.to_wire()
                 {
                     TcpCloseClass::Closing.to_wire()
@@ -9675,6 +9683,25 @@ impl SessionTable {
             req.tcp_flags = 0;
         }
         self.update_session(req, false)
+    }
+
+    /// #18792 Phase 2: convert a cluster-synced (`SyncImport`/`SyncLiveness`/
+    /// `SharedMaterialize`) local row in place to `WorkerLocalImport` when a
+    /// sibling worker already promoted this incarnation in `shared_sessions`
+    /// (`SyncedRowIncarnation::SharedLocal`). Preserves HA Update & shared
+    /// close publication eligibility without requiring eager `UpsertSynced`.
+    pub(crate) fn convert_cluster_synced_to_worker_local_import(
+        &mut self,
+        key: &SessionKey,
+    ) -> bool {
+        let Some(entry) = self.entry_by_key_mut(key) else {
+            return false;
+        };
+        if !entry.origin.is_cluster_synced_origin() {
+            return false;
+        }
+        entry.origin = SessionOrigin::WorkerLocalImport;
+        true
     }
 
     pub fn drain_deltas(&mut self, max: usize) -> Vec<SessionDelta> {

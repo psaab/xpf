@@ -1175,12 +1175,11 @@ fn import_rereads_ha_view_after_lease_v6_18552() {
     assert_import_rereads_ha_after_lease(true);
 }
 
-/// F4b: the permit spans the sibling fan-out, not only the shared publish.
-/// The promotion's before-fan-out hook probes the gate: both permit keys must
-/// still carry the install claim while `replicate_session_upsert` is queued,
-/// and the claim must be gone after. (A schedule that turns a release here
-/// into damage needs an import or delete that #9678/#9714 would not already
-/// stop on the published row, so the cell pins the lifetime directly.)
+/// F4b: the permit spans the full shared publish and live-served attach.
+/// The promotion's post-publish hook probes the gate: both permit keys must
+/// still carry the install claim until the permit drops, and the claim must
+/// be gone after (with zero eager sibling `UpsertSynced` fan-out since #18792
+/// Phase 2).
 fn assert_permit_spans_sibling_fanout(v6: bool) {
     let mut fx = seeded_fixture(v6);
     let key = fx.key();

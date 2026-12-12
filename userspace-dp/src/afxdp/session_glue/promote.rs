@@ -795,8 +795,10 @@ impl SyncedPromotion {
     ///   the key's cache entries itself (#6457). If no delete were queued,
     ///   suppression would cost a slow-path trip per packet with no end.
     /// - `NotCurrent(SharedLocal)` does not: shared already records local
-    ///   ownership, so the #9678 and #9714 gates hold, and the sibling's queued
-    ///   upsert makes this row non-promotable; the incarnation is the same.
+    ///   ownership, so the #9678 and #9714 gates hold, and this worker converts
+    ///   its local cluster-synced copy in place to `WorkerLocalImport` so it
+    ///   stops retrying promotion and remains eligible for HA close Updates;
+    ///   the incarnation is the same.
     /// - `StaleReplayFenced` does not: the fence is permanent until a purge
     ///   removes the row, so suppression would be unbounded.
     /// - `NotCurrent(Unproven)` suppresses (#18552 fold 4, codex-c P2), for a
@@ -1074,11 +1076,19 @@ fn promote_synced_session_with_conntrack(
         synced_row_incarnation(sessions, shared.sessions, key)
     };
     if incarnation != SyncedRowIncarnation::Current {
-        // #19046: a sibling already promoted this incarnation to `SharedPromote`
-        // while our replicated `UpsertLocal` is still in flight; attach to its
-        // live-served clock immediately so traffic served here is visible to the
-        // restore fence without waiting for ct-slice publication.
+        // #19046 / #18792 Phase 2: a sibling already promoted this incarnation
+        // to `SharedPromote` in `shared_sessions` (no eager `UpsertSynced` fan-out).
+        // Convert this worker's local cluster-synced copy in place to
+        // `WorkerLocalImport` under the held `install_permits` so subsequent
+        // closes here remain eligible for HA Update & shared close publication,
+        // and attach to the shared live-served clock immediately.
         if incarnation == SyncedRowIncarnation::SharedLocal {
+            sessions.convert_cluster_synced_to_worker_local_import(key);
+            if synced_row_incarnation(sessions, shared.sessions, &companion_key)
+                == SyncedRowIncarnation::SharedLocal
+            {
+                sessions.convert_cluster_synced_to_worker_local_import(&companion_key);
+            }
             sessions.ensure_live_served_registry(Arc::clone(
                 &shared.owner_rg_indexes.live_served_clocks,
             ));
