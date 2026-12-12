@@ -673,16 +673,22 @@ impl SessionTable {
         // proceed to insert the new record — the guard already
         // restored the prior mapping; the subsequent
         // self.key_to_handle.insert(...) overwrites it cleanly.
-        // #19068 (G1-lite): read whether the incumbent at `&key` holds an
-        // active #19063 restore-fence hold BEFORE `remove_entry` clears
-        // `promote_fence_holds`.
+        // #19068 (G1-lite): read the incumbent's #19063 restore-fence hold
+        // BEFORE `remove_entry` clears `promote_fence_holds`. Gate on the
+        // exact same peer-reachability rules as `replacement_reaches_the_peer`
+        // (`!MissingNeighborSeed && !LocalDelivery`) so `Close(prev)` always
+        // flushes with `ha_superseded == true` (zero HA delete authority impact).
         let replace_is_local_forward = !metadata.is_reverse
             && !origin.is_peer_synced()
             && !origin.is_local_tun_origin()
-            && origin != crate::session::SessionOrigin::FabricPuntSeed;
-        let was_held = replace_is_local_forward
-            && !self.promote_fence_holds.is_empty()
-            && self.promote_fence_holds.contains_key(&key);
+            && origin != crate::session::SessionOrigin::FabricPuntSeed
+            && origin != crate::session::SessionOrigin::MissingNeighborSeed
+            && decision.resolution.disposition != ForwardingDisposition::LocalDelivery;
+        let prev_hold = if replace_is_local_forward && !self.promote_fence_holds.is_empty() {
+            self.promote_fence_holds.get(&key).copied()
+        } else {
+            None
+        };
         let previous = self.remove_entry_with_handle_and_counter_disposition(
             &key,
             RemovalKind::Replace,
@@ -697,23 +703,30 @@ impl SessionTable {
         let session_id = session_id
             .filter(|id| *id != 0)
             .unwrap_or_else(|| self.alloc_session_id());
-        // #19068 (G1-lite): when a forward resume installs a new incarnation
-        // over a restore-fence-held or idle-crossed forward `SharedPromote`
-        // incumbent, emit the incumbent's Close delta BEFORE pushing the
-        // replacement's Open so its RT_FLOW SESSION_CLOSE record is not lost
-        // if no other copy survives. On flush, the replacement is already
-        // installed on `&key`, so `Close(prev)` sees `stale && ha_superseded`:
-        // it skips HA Close, leaves the replacement's shared/NAT/BPF state
-        // untouched, conditionally cleans any sibling copy of `prev`, and
-        // claims `rt_flow_close_claims` to emit RT_FLOW SESSION_CLOSE once.
+        // #19068 (G1-lite): when an active-RG forward resume installs a new
+        // peer-reaching incarnation over a restore-fence-held or idle-crossed
+        // forward `SharedPromote` incumbent, emit the incumbent's Close delta
+        // BEFORE pushing the replacement's Open so its RT_FLOW SESSION_CLOSE
+        // record is not lost if no other copy survives. Excludes standby-held
+        // (`prev.first_held_ns != 0`) and demoted-RG (`demoted_owner_rgs`)
+        // rows (#19065), validates the hold anchor (`armed_last_seen_ns`), and
+        // uses strict `is_idle_crossed(now_ns)`. On flush, the replacement is
+        // already installed on `&key`, so `Close(prev)` sees
+        // `stale && ha_superseded`: it skips HA Close, leaves the
+        // replacement's shared/NAT/BPF state untouched, conditionally cleans
+        // any sibling copy of `prev`, and claims `rt_flow_close_claims` to
+        // emit RT_FLOW SESSION_CLOSE once.
         if replace_is_local_forward
             && let Some((prev_handle, prev)) = previous
             && !prev.metadata.is_reverse
             && prev.origin == SessionOrigin::SharedPromote
+            && prev.first_held_ns == 0
+            && !self.demoted_owner_rgs.contains(&prev.metadata.owner_rg_id)
             && prev.session_id != 0
             && prev.session_id != session_id
-            && (was_held
-                || now_ns.saturating_sub(prev.effective_last_seen_ns()) >= prev.expires_after_ns)
+            && (prev_hold
+                .is_some_and(|hold| hold.armed_last_seen_ns == prev.effective_last_seen_ns())
+                || prev.is_idle_crossed(now_ns))
         {
             let prev_last_seen_ns = prev.effective_last_seen_ns();
             let prev_close_class = prev.tcp_close_class_wire();

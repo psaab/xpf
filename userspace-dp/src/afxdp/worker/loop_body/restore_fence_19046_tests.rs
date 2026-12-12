@@ -323,9 +323,9 @@ fn throttled_burst_then_idle_still_closes_cleanly_19046() {
         (1..=WORKERS).contains(&ha),
         "HA Close emitted once idle: {ha}"
     );
-    assert!(
-        (1..=WORKERS).contains(&rt),
-        "RT_FLOW Close emitted once idle: {rt}"
+    assert_eq!(
+        rt, 1,
+        "#19068: RT_FLOW Close emitted once idle: {rt}"
     );
     assert!(!f.shared_present(), "shared row retired");
     for w in 0..WORKERS {

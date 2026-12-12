@@ -1137,15 +1137,22 @@ fn flush_session_deltas_inner(
             // outward leg (event-stream HA close, RT_FLOW, RPC, recent-deltas)
             // still run — only the shared teardowns (authorized up front) and
             if let Some(reverse_key) = reverse_key {
-                // #15784: capture the companion incarnation BEFORE the
-                // reverse shared entry is removed below — the stale-close
-                // replicate further down must name the incarnation that
-                // was live at capture time, not a post-delete re-read
-                // (which normally finds nothing and yields 0 = uncaptured).
+                // #15784 / #19068: capture the companion incarnation BEFORE
+                // the reverse shared entry is removed below ONLY when this
+                // stale Close actually owned shared teardown (`teardown_ok`).
+                // When `stale && !teardown_ok` (e.g., G1-lite forward-resume
+                // where replacement `B` already owns `shared_sessions[&reverse_key]`),
+                // reading `shared_sessions` would capture `B`'s `session_id`
+                // and delete live `B_rev` on sibling workers; bind the
+                // conditional sibling delete to `scoped_id` instead.
                 let companion_expected_id = if stale {
-                    super::shared_ops::lookup_shared_session(shared_sessions, &reverse_key)
-                        .map(|e| e.session_id)
-                        .unwrap_or(0)
+                    if teardown_ok {
+                        super::shared_ops::lookup_shared_session(shared_sessions, &reverse_key)
+                            .map(|e| e.session_id)
+                            .unwrap_or(0)
+                    } else {
+                        scoped_id
+                    }
                 } else {
                     0
                 };

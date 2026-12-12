@@ -1766,15 +1766,23 @@ mod rt_flow_close_claims_19068_tests {
         const IDS: usize = 256;
         let claims = Arc::new(RtFlowCloseClaims::default());
         let barrier = Arc::new(Barrier::new(THREADS));
+        let per_id_wins: Arc<Vec<std::sync::atomic::AtomicUsize>> = Arc::new(
+            (0..IDS)
+                .map(|_| std::sync::atomic::AtomicUsize::new(0))
+                .collect(),
+        );
         let mut handles = Vec::with_capacity(THREADS);
         for _ in 0..THREADS {
             let claims = Arc::clone(&claims);
             let barrier = Arc::clone(&barrier);
+            let per_id_wins = Arc::clone(&per_id_wins);
             handles.push(std::thread::spawn(move || {
                 let mut wins = 0usize;
                 barrier.wait();
-                for i in 1..=(IDS as u64) {
-                    if claims.try_claim((i << 32) | 0x19068) {
+                for i in 0..IDS {
+                    let id = (((i as u64) + 1) << 32) | 0x19068;
+                    if claims.try_claim(id) {
+                        per_id_wins[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         wins += 1;
                     }
                 }
@@ -1786,5 +1794,12 @@ mod rt_flow_close_claims_19068_tests {
             total_wins, IDS,
             "every session_id must have exactly one winning RT_FLOW close claim across {THREADS} racing threads"
         );
+        for (i, wins) in per_id_wins.iter().enumerate() {
+            assert_eq!(
+                wins.load(std::sync::atomic::Ordering::Relaxed),
+                1,
+                "session_id index {i} must have exactly 1 winning claim across {THREADS} racing threads"
+            );
+        }
     }
 }

@@ -179,12 +179,21 @@ fn multi_worker_concurrent_shared_promote_expiry_emits_single_rt_flow_close_1906
 
 /// #19068 (G1-lite): forward resume over an expired (unheld) forward
 /// `SharedPromote` copy emits `Close(A)` before `Open(B)`, harvests `#19318`
-/// sibling counters into `Close(A)`'s RT_FLOW payload, sends 0 HA Close for
-/// superseded `A`, and leaves `B` live. Conversely, replacing a LIVE (neither
-/// held nor idle-crossed) `SharedPromote` copy emits 0 premature `Close(A)`.
+/// sibling counters into `Close(A)`'s RT_FLOW payload (exact fwd/rev packets
+/// and bytes), sends 0 HA Close for superseded `A`, and leaves `B` live.
 #[test]
 fn forward_resume_over_expired_unheld_shared_promote_harvests_counters_and_closes_once_19068() {
     let mut f = Fixture::with_key(0, udp_v4_key());
+    // Zero pre-seeded packet counts BEFORE activation so harvested counts
+    // strictly prove W0's forward packet + W2's sibling reverse packet.
+    f.row.fwd_packets = 0;
+    f.row.rev_packets = 0;
+    f.shared_sessions.with_entry_mut(&f.row.key, |opt| {
+        if let Some(entry) = opt {
+            entry.fwd_packets = 0;
+            entry.rev_packets = 0;
+        }
+    });
     for w in 0..WORKERS {
         f.workers[w]
             .table
@@ -196,60 +205,14 @@ fn forward_resume_over_expired_unheld_shared_promote_harvests_counters_and_close
     let id_a = f.row.session_id;
     let window = f.window_ns();
 
-    // Serve packets on W0 (forward) and W2 (reverse) so W2 registers sibling
-    // counters in `#19318` `SessionCounterRegistry`, then delete W1 and W2 so
-    // W0 holds the sole surviving copy.
+    // Serve 1 forward packet (64 B) on W0 and 1 reverse packet (64 B) on W2 so
+    // W2 registers a live sibling counter slot in `#19318` `SessionCounterRegistry`.
+    // Keep W2's live sibling slot attached when W0 replaces A with B so G1-lite
+    // `harvest_sibling_counters_excluding_handle` must harvest W2's live counters.
     f.serve(0, t0 + 1 * SEC, false);
     f.serve_reverse(2, t0 + 2 * SEC, false);
-    f.workers[1].table.delete_retiring_sibling_counters(&key);
-    f.workers[2].table.delete_retiring_sibling_counters(&key);
-    let rev_key = crate::session::reverse_session_key(&key, f.row.decision.nat);
-    f.workers[1].table.delete_retiring_sibling_counters(&rev_key);
-    f.workers[2].table.delete_retiring_sibling_counters(&rev_key);
 
-    // Negative control: replacing while A is still LIVE (not held, not
-    // idle-crossed) must NOT emit a G1-lite Close(A).
-    let mut live_table = SessionTable::new();
-    live_table.set_session_id_namespace(0, 9);
-    assert!(live_table.upsert_synced_with_origin(
-        crate::session::SessionInstall {
-            key: key.clone(),
-            decision: f.row.decision,
-            metadata: f.row.metadata.clone(),
-            origin: SessionOrigin::SharedPromote,
-            now_ns: t0,
-            protocol: PROTO_UDP,
-            tcp_flags: 0,
-            generation: 0,
-            session_id: id_a,
-            source_nat_static: None,
-            tcp_close_class: 0,
-            tcp_handshake_state: 0,
-            fwd_packets: 0,
-            rev_packets: 0,
-            persistent_lease_hold: None,
-        },
-        true,
-    ));
-    let _ = live_table.drain_deltas(64);
-    assert!(live_table.install_with_protocol_with_origin(
-        key.clone(),
-        f.row.decision,
-        f.row.metadata.clone(),
-        SessionOrigin::ForwardFlow,
-        t0 + 5 * SEC,
-        PROTO_UDP,
-        0,
-    ));
-    let live_deltas = live_table.drain_deltas(64);
-    assert!(
-        live_deltas
-            .iter()
-            .all(|d| d.kind != SessionDeltaKind::Close),
-        "live (unheld, non-idle-crossed) SharedPromote replacement must not emit spurious Close"
-    );
-
-    // Now advance past A's idle window WITHOUT arming any restore-fence hold.
+    // Advance strictly past A's idle window on W0 WITHOUT arming any restore-fence hold.
     assert!(
         f.workers[0].table.promote_fence_hold_for(&key).is_none(),
         "FIXTURE: W0 is unheld"
@@ -291,24 +254,338 @@ fn forward_resume_over_expired_unheld_shared_promote_harvests_counters_and_close
         "B must remain live on W0"
     );
 
-    // Verify `#19318` sibling reverse packet counter from W2 was harvested onto
-    // A's RT_FLOW SESSION_CLOSE frame (fwd_packets is LE u64 at payload [56:64],
-    // rev_packets is LE u64 at payload [112:120]).
+    // Verify exact harvested local forward + `#19318` sibling reverse volume
+    // on A's RT_FLOW SESSION_CLOSE wire frame:
+    //   [56:64] fwd_packets, [64:72] fwd_bytes,
+    //   [112:120] rev_packets, [120:128] rev_bytes.
     let payloads = rt_flow_close_payloads_for_id(&f.frames, id_a);
     assert_eq!(payloads.len(), 1);
     let hdr = crate::event_stream::codec::FRAME_HEADER_SIZE;
     let fwd_pkts = u64::from_le_bytes(payloads[0][hdr + 56..hdr + 64].try_into().unwrap());
+    let fwd_bytes = u64::from_le_bytes(payloads[0][hdr + 64..hdr + 72].try_into().unwrap());
     let rev_pkts = u64::from_le_bytes(payloads[0][hdr + 112..hdr + 120].try_into().unwrap());
+    let rev_bytes = u64::from_le_bytes(payloads[0][hdr + 120..hdr + 128].try_into().unwrap());
+    assert_eq!(
+        (fwd_pkts, fwd_bytes, rev_pkts, rev_bytes),
+        (1, 64, 1, 64),
+        "#19068/#19318: harvested Close(A) must carry exact W0 forward (1 pkt, 64 B) and W2 sibling reverse (1 pkt, 64 B)"
+    );
+}
+
+/// #19068 (G1-lite negative controls — B1/B2/B3):
+/// Verify G1-lite NEVER emits a replacement `Close(A)` when:
+/// 1. Incumbent is LIVE (neither held nor idle-crossed),
+/// 2. Replacement is at exact idle boundary `now_ns == last_seen + expires_after` (`!is_idle_crossed`),
+/// 3. `promote_fence_holds` contains a STALE entry (`armed_last_seen_ns != effective_last_seen_ns()`),
+/// 4. Incumbent is standby-held (`first_held_ns != 0`) or in a demoted RG (`demoted_owner_rgs`),
+/// 5. Replacement is `MissingNeighborSeed` or `LocalDelivery` (`!replacement_reaches_the_peer`).
+#[test]
+fn g1_lite_guard_rejects_boundary_stale_hold_standby_and_non_ha_replacements_19068() {
+    let f = Fixture::with_key(0, udp_v4_key());
+    let t0 = f.t0;
+    let key = f.row.key.clone();
+    let id_a = f.row.session_id;
+    let window = f.row.metadata.inactivity_timeout_ns.expect("60s window");
+
+    let seed_shared_promote = |table: &mut SessionTable, now_ns: u64| {
+        assert!(table.upsert_synced_with_origin(
+            crate::session::SessionInstall {
+                key: key.clone(),
+                decision: f.row.decision,
+                metadata: f.row.metadata.clone(),
+                origin: SessionOrigin::SharedPromote,
+                now_ns,
+                protocol: PROTO_UDP,
+                tcp_flags: 0,
+                generation: 0,
+                session_id: id_a,
+                source_nat_static: None,
+                tcp_close_class: 0,
+                tcp_handshake_state: 0,
+                fwd_packets: 0,
+                rev_packets: 0,
+                persistent_lease_hold: None,
+            },
+            true,
+        ));
+        let _ = table.drain_deltas(64);
+    };
+
+    // Case 1 & 2: live and exact-boundary (`now == last_seen + expires_after`).
+    for (label, replace_at) in [
+        ("live", t0 + 5 * SEC),
+        ("exact_boundary", t0 + window),
+    ] {
+        let mut table = SessionTable::new();
+        table.set_session_id_namespace(0, 9);
+        seed_shared_promote(&mut table, t0);
+        assert!(table.install_with_protocol_with_origin(
+            key.clone(),
+            f.row.decision,
+            f.row.metadata.clone(),
+            SessionOrigin::ForwardFlow,
+            replace_at,
+            PROTO_UDP,
+            0,
+        ));
+        let deltas = table.drain_deltas(64);
+        assert!(
+            deltas.iter().all(|d| d.kind != SessionDeltaKind::Close),
+            "#19068 negative control ({label}): must NOT emit G1-lite Close"
+        );
+    }
+
+    // Case 3: stale `promote_fence_holds` entry after incumbent refreshed live.
+    {
+        let mut f_stale = Fixture::with_key(0, udp_v4_key());
+        let st0 = f_stale.t0;
+        f_stale.activate(st0);
+        let swin = f_stale.window_ns();
+        f_stale.rounds(st0, st0 + swin + 3 * SEC);
+        assert!(
+            f_stale.workers[0].table.promote_fence_hold_for(&key).is_some(),
+            "FIXTURE: restore-fence hold armed on W0"
+        );
+        // Refresh the incumbent back to LIVE via `refresh_for_ha_transition_ref`
+        // while the stale `promote_fence_holds` map entry still carries the older anchor.
+        let refresh_at = st0 + swin + 4 * SEC;
+        assert!(f_stale.workers[0].table.refresh_for_ha_transition_ref(
+            &key,
+            f_stale.row.decision,
+            &f_stale.row.metadata,
+            refresh_at,
+        ));
+        assert!(
+            f_stale.workers[0].table.promote_fence_hold_for(&key).is_some(),
+            "FIXTURE: stale hold entry still present in promote_fence_holds"
+        );
+        let _ = f_stale.workers[0].table.drain_deltas(64);
+        assert!(f_stale.workers[0].table.install_with_protocol_with_origin(
+            key.clone(),
+            f_stale.row.decision,
+            f_stale.row.metadata.clone(),
+            SessionOrigin::ForwardFlow,
+            refresh_at + 1 * SEC,
+            PROTO_UDP,
+            0,
+        ));
+        let deltas = f_stale.workers[0].table.drain_deltas(64);
+        assert!(
+            deltas.iter().all(|d| d.kind != SessionDeltaKind::Close),
+            "#19068 negative control (stale hold anchor): must NOT emit G1-lite Close"
+        );
+    }
+
+    // Case 4a: standby-held `SharedPromote` row (`first_held_ns != 0`).
+    {
+        let mut f_standby = Fixture::with_key(0, udp_v4_key());
+        let st0 = f_standby.t0;
+        f_standby.activate(st0);
+        let swin = f_standby.window_ns();
+        let hold_at = st0 + swin + 5 * SEC;
+        let mut now = st0;
+        while now < hold_at {
+            now += SEC;
+            let ha = ha_inactive(now);
+            f_standby.round_with_ha(now, &ha);
+        }
+        assert!(
+            f_standby.workers[0]
+                .table
+                .first_held_ns_for(&key)
+                .is_some_and(|ns| ns != 0),
+            "FIXTURE: W0 SharedPromote row stamped first_held_ns != 0 on standby"
+        );
+        let _ = f_standby.workers[0].table.drain_deltas(64);
+        assert!(f_standby.workers[0].table.install_with_protocol_with_origin(
+            key.clone(),
+            f_standby.row.decision,
+            f_standby.row.metadata.clone(),
+            SessionOrigin::ForwardFlow,
+            hold_at + 5 * SEC,
+            PROTO_UDP,
+            0,
+        ));
+        let deltas = f_standby.workers[0].table.drain_deltas(64);
+        assert!(
+            deltas.iter().all(|d| d.kind != SessionDeltaKind::Close),
+            "#19068 negative control (standby first_held_ns != 0): must NOT emit G1-lite Close"
+        );
+    }
+
+    // Case 4b: demoted RG (`owner_rg_id` in `demoted_owner_rgs`) with a
+    // `SharedPromote` row installed before activation clears demotion.
+    {
+        let mut table = SessionTable::new();
+        table.set_session_id_namespace(0, 9);
+        let _ = table.demote_owner_rg(1);
+        seed_shared_promote(&mut table, t0);
+        assert!(table.install_with_protocol_with_origin(
+            key.clone(),
+            f.row.decision,
+            f.row.metadata.clone(),
+            SessionOrigin::ForwardFlow,
+            t0 + window + 5 * SEC,
+            PROTO_UDP,
+            0,
+        ));
+        let deltas = table.drain_deltas(64);
+        assert!(
+            deltas.iter().all(|d| d.kind != SessionDeltaKind::Close),
+            "#19068 negative control (demoted_owner_rgs): must NOT emit G1-lite Close"
+        );
+    }
+
+    // Case 5a & 5b: `MissingNeighborSeed` and `LocalDelivery` replacements
+    // (`!replacement_reaches_the_peer`) over an idle-crossed `SharedPromote`.
+    let mut local_delivery_decision = f.row.decision;
+    local_delivery_decision.resolution.disposition = ForwardingDisposition::LocalDelivery;
+    for (label, origin, decision) in [
+        ("MissingNeighborSeed", SessionOrigin::MissingNeighborSeed, f.row.decision),
+        ("LocalDelivery", SessionOrigin::ForwardFlow, local_delivery_decision),
+    ] {
+        let mut table = SessionTable::new();
+        table.set_session_id_namespace(0, 9);
+        seed_shared_promote(&mut table, t0);
+        assert!(table.install_with_protocol_with_origin(
+            key.clone(),
+            decision,
+            f.row.metadata.clone(),
+            origin,
+            t0 + window + 5 * SEC,
+            PROTO_UDP,
+            0,
+        ));
+        let deltas = table.drain_deltas(64);
+        assert!(
+            deltas.iter().all(|d| d.kind != SessionDeltaKind::Close),
+            "#19068 negative control ({label}): non-peer-reaching replacement must NOT emit G1-lite Close"
+        );
+    }
+}
+
+/// #19068 (Seat 1 B2 / Seat 2 B1): when W0 performs a G1-lite forward-resume
+/// replacement (`B_fwd + B_rev`) over held `SharedPromote A`, flushing stale
+/// `Close(A)` (`!teardown_ok`) MUST retire sibling `A_fwd` (`id_A`) on W1 while
+/// PRESERVING live replacement `B_rev` (`id_B`) on W1 (must never capture `id_B`
+/// from `shared_sessions[&reverse_key]` as `companion_expected_id`).
+#[test]
+fn g1_lite_replacement_close_preserves_replacement_reverse_on_sibling_19068() {
+    let mut f = Fixture::with_key(0, udp_v4_key());
+    let t0 = f.t0;
+    f.activate(t0);
+    let key = f.row.key.clone();
+    let rev_key = crate::session::reverse_session_key(&key, f.row.decision.nat);
+    let id_a = f.row.session_id;
+    let window = f.window_ns();
+
+    // Advance until W0 arms a restore-fence hold on A.
+    f.rounds(t0, t0 + window + 3 * SEC);
     assert!(
-        fwd_pkts >= 1 && rev_pkts >= 1,
-        "#19068/#19318: harvested Close(A) must carry both local forward ({fwd_pkts}) and sibling reverse ({rev_pkts}) packets"
+        f.workers[0].table.promote_fence_hold_for(&key).is_some(),
+        "FIXTURE: W0 holds restore-fence on A"
+    );
+    assert_eq!(
+        f.workers[1].table.session_id_for(&key),
+        id_a,
+        "FIXTURE: W1 holds SharedPromote A_fwd"
+    );
+
+    // W0 installs replacement B_fwd + B_rev and publishes both to shared_sessions.
+    let now = t0 + window + 4 * SEC;
+    assert!(f.workers[0].table.install_with_protocol_with_origin(
+        key.clone(),
+        f.row.decision,
+        f.row.metadata.clone(),
+        SessionOrigin::ForwardFlow,
+        now,
+        PROTO_UDP,
+        0,
+    ));
+    let fresh_b_fwd = f.workers[0].table.synced_entry_for(&key).expect("B_fwd");
+    let id_b = fresh_b_fwd.session_id;
+    assert_ne!(id_b, id_a);
+    let mut rev_meta = f.row.metadata.clone();
+    rev_meta.is_reverse = true;
+    assert!(f.workers[0]
+        .table
+        .install_with_protocol_with_origin_and_source_nat_with_session_id(
+            rev_key.clone(),
+            f.row.decision,
+            rev_meta.clone(),
+            SessionOrigin::ReverseFlow,
+            now,
+            PROTO_UDP,
+            0,
+            None,
+            id_b,
+        ));
+    let fresh_b_rev = f.workers[0].table.synced_entry_for(&rev_key).expect("B_rev");
+    assert_eq!(fresh_b_rev.session_id, id_b);
+    crate::afxdp::shared_ops::publish_shared_session(
+        &f.shared_sessions,
+        &f.shared_nat,
+        &f.shared_wire,
+        &f.indexes,
+        &fresh_b_fwd,
+    );
+    crate::afxdp::shared_ops::publish_shared_session(
+        &f.shared_sessions,
+        &f.shared_nat,
+        &f.shared_wire,
+        &f.indexes,
+        &fresh_b_rev,
+    );
+
+    // W1 materializes B_rev (`WorkerLocalImport`, id_b) while still holding A_fwd (id_a).
+    assert!(f.workers[1].table.upsert_synced_with_origin(
+        crate::session::SessionInstall {
+            key: rev_key.clone(),
+            decision: f.row.decision,
+            metadata: rev_meta,
+            origin: SessionOrigin::WorkerLocalImport,
+            now_ns: now,
+            protocol: PROTO_UDP,
+            tcp_flags: 0,
+            generation: 0,
+            session_id: id_b,
+            source_nat_static: None,
+            tcp_close_class: 0,
+            tcp_handshake_state: 0,
+            fwd_packets: 0,
+            rev_packets: 0,
+            persistent_lease_hold: None,
+        },
+        true,
+    ));
+    assert_eq!(f.workers[1].table.session_id_for(&rev_key), id_b);
+
+    // Flush W0's G1-lite Close(A) + Open(B) and apply sibling commands on W1.
+    f.round(now + SEC);
+    assert_eq!(f.rt_flow_closes(id_a), 1, "Close(A) emits exactly 1 RT_FLOW Close");
+    assert_eq!(f.ha_closes(), 0, "superseded Close(A) emits 0 HA Close");
+    assert_eq!(
+        f.workers[1].table.session_id_for(&key),
+        0,
+        "sibling conditional delete must retire A_fwd (id_a) on W1"
+    );
+    assert_eq!(
+        f.workers[1].table.session_id_for(&rev_key),
+        id_b,
+        "#19068 B1/B2: stale Close(A) with !teardown_ok MUST preserve live replacement B_rev (id_b) on W1"
+    );
+    assert_eq!(
+        f.workers[0].table.session_id_for(&key),
+        id_b,
+        "B_fwd stays live on W0"
     );
 }
 
 /// #19068: worker expiry Close racing `clear_mirror` (`close_class = 7`),
 /// `delete_policy_batch` (`close_class = 8`), and `SharedSessionSweeper` AGE
-/// emits strictly 1 `RT_FLOW SESSION_CLOSE` per `session_id` in both orderings,
-/// including across `SharedSessionOwnerRgIndexes::clear()`.
+/// emits strictly 1 `RT_FLOW SESSION_CLOSE` per `session_id` across both
+/// worker-first and coordinator-first orderings, including across
+/// `SharedSessionOwnerRgIndexes::clear()`.
 #[test]
 fn worker_expiry_and_clear_mirror_or_policy_delete_race_emits_single_rt_flow_close_19068() {
     let now_ns = crate::afxdp::neighbor::monotonic_nanos().max(1_000 * SEC);
@@ -372,6 +649,52 @@ fn worker_expiry_and_clear_mirror_or_policy_delete_race_emits_single_rt_flow_clo
         count_rt_flow_closes_for_id(&event_rx, &mut frames, id_clear),
         1,
         "#19068: late worker expiry flush after clear_mirror + clear() must NOT emit a 2nd RT_FLOW Close"
+    );
+
+    // Reverse order for Subcase A: worker flushes first, then clear_mirror runs.
+    let id_clear_rev: u64 = (1u64 << 48) | 0x19068_11;
+    let row_clear_rev = make_unmaterialized_shared_udp_row(41_011, id_clear_rev, now_ns);
+    let worker_clear_rev = SessionDelta::from_shared(&row_clear_rev, SessionDeltaKind::Close);
+    super::flush_session_deltas_loop(
+        &mut worker_table,
+        &mut [],
+        SteeringMap::unshared_for_test(-1),
+        -1,
+        -1,
+        &coord.sessions.synced,
+        &coord.sessions.nat,
+        &coord.sessions.forward_wire,
+        &coord.sessions.owner_rg_indexes,
+        &domain.recent_session_deltas,
+        &[],
+        &by_id,
+        &Some(event_handle.clone()),
+        &forwarding,
+        &shared_runtime,
+        &mut false,
+        &mut false,
+        &mut None,
+        now_ns,
+        0,
+        &[worker_clear_rev],
+    );
+    assert_eq!(
+        count_rt_flow_closes_for_id(&event_rx, &mut frames, id_clear_rev),
+        1,
+        "FIXTURE: worker Close claimed id_clear_rev first"
+    );
+    crate::afxdp::shared_ops::publish_shared_session(
+        &coord.sessions.synced,
+        &coord.sessions.nat,
+        &coord.sessions.forward_wire,
+        &coord.sessions.owner_rg_indexes,
+        &row_clear_rev,
+    );
+    let _ = domain.clear_mirror().expect("clear_mirror reverse order");
+    assert_eq!(
+        count_rt_flow_closes_for_id(&event_rx, &mut frames, id_clear_rev),
+        1,
+        "#19068: clear_mirror after worker Close must NOT emit a 2nd RT_FLOW Close"
     );
 
     // --- Subcase B: worker expiry Close flushes FIRST, then delete_policy_batch
@@ -458,6 +781,83 @@ fn worker_expiry_and_clear_mirror_or_policy_delete_race_emits_single_rt_flow_clo
         count_rt_flow_closes_for_id(&event_rx, &mut frames, id_policy),
         1,
         "#19068: delete_policy_batch after worker expiry Close must NOT emit a 2nd RT_FLOW Close"
+    );
+
+    // Reverse order for Subcase B: delete_policy_batch runs first, then a late
+    // worker expiry Close flushes for the same id.
+    let id_policy_rev: u64 = (1u64 << 48) | 0x19068_12;
+    let row_policy_rev = make_unmaterialized_shared_udp_row(41_012, id_policy_rev, now_ns);
+    crate::afxdp::shared_ops::publish_shared_session(
+        &coord.sessions.synced,
+        &coord.sessions.nat,
+        &coord.sessions.forward_wire,
+        &coord.sessions.owner_rg_indexes,
+        &row_policy_rev,
+    );
+    let policy_match_rev = crate::protocol::SessionPolicyMatch {
+        addr_family: 4,
+        routing_domain: row_policy_rev.key.routing_domain,
+        tuple: crate::protocol::SessionPolicyTuple {
+            addr_family: 4,
+            routing_domain: row_policy_rev.key.routing_domain,
+            protocol: row_policy_rev.key.protocol,
+            src_ip: row_policy_rev.key.src_ip.to_string(),
+            dst_ip: row_policy_rev.key.dst_ip.to_string(),
+            src_port: row_policy_rev.key.src_port,
+            dst_port: row_policy_rev.key.dst_port,
+            tunnel_discriminator: 0,
+        },
+        reverse_key: None,
+        policy_id: row_policy_rev.metadata.policy_id,
+        created_secs: row_policy_rev.created_ns / SEC,
+        created_ns: row_policy_rev.created_ns,
+        expected_rt_flow_session_id: id_policy_rev,
+        expected_companion_rt_flow_session_id: 0,
+        ingress_zone_id: row_policy_rev.metadata.ingress_zone,
+        egress_zone_id: row_policy_rev.metadata.egress_zone,
+        dnat: false,
+        nat_dst_ip: String::new(),
+        nat_dst_port: 0,
+    };
+    let _ = domain.delete_policy_batch_matches(&[policy_match_rev], true);
+    assert!(
+        !coord.sessions.synced.contains_key(&row_policy_rev.key),
+        "FIXTURE: delete_policy_batch_matches removed shared row_policy_rev"
+    );
+    assert_eq!(
+        count_rt_flow_closes_for_id(&event_rx, &mut frames, id_policy_rev),
+        1,
+        "FIXTURE: delete_policy_batch claimed id_policy_rev first"
+    );
+    let late_worker_policy =
+        SessionDelta::from_shared(&row_policy_rev, SessionDeltaKind::Close);
+    super::flush_session_deltas_loop(
+        &mut worker_table,
+        &mut [],
+        SteeringMap::unshared_for_test(-1),
+        -1,
+        -1,
+        &coord.sessions.synced,
+        &coord.sessions.nat,
+        &coord.sessions.forward_wire,
+        &coord.sessions.owner_rg_indexes,
+        &domain.recent_session_deltas,
+        &[],
+        &by_id,
+        &Some(event_handle.clone()),
+        &forwarding,
+        &shared_runtime,
+        &mut false,
+        &mut false,
+        &mut None,
+        now_ns,
+        0,
+        &[late_worker_policy],
+    );
+    assert_eq!(
+        count_rt_flow_closes_for_id(&event_rx, &mut frames, id_policy_rev),
+        1,
+        "#19068: late worker Close after delete_policy_batch must NOT emit a 2nd RT_FLOW Close"
     );
 
     // --- Subcase C: worker expiry Close racing SharedSessionSweeper AGE
@@ -574,8 +974,9 @@ fn worker_expiry_and_clear_mirror_or_policy_delete_race_emits_single_rt_flow_clo
 }
 
 /// #19068: TCP RST observed on worker 1 while worker 2 (and worker 0) still
-/// hold `SharedPromote` copies emits strictly 1 `RT_FLOW SESSION_CLOSE`, even
-/// when sibling copies also race to expire before delete fan-out lands.
+/// hold `SharedPromote` copies emits strictly 1 `RT_FLOW SESSION_CLOSE` even
+/// when W1's actual RST expiry and W2's racing sibling Close flush in the
+/// exact same round (before `apply_commands` delivers `DeleteLocalSibling`).
 #[test]
 fn rst_on_worker_with_sibling_shared_promote_copy_emits_single_rt_flow_close_19068() {
     let mut f = Fixture::new(0);
@@ -583,10 +984,9 @@ fn rst_on_worker_with_sibling_shared_promote_copy_emits_single_rt_flow_close_190
     f.activate(t0);
     let key = f.row.key.clone();
     let id = f.row.session_id;
-    let window = f.window_ns();
 
-    // Advance W2/W0 close to their idle window, then deliver TCP RST on W1
-    // so W1's RST expiry and W2's idle expiry overlap.
+    // Deliver TCP RST on W1 (shortens W1's timeout to TCP_RST_TIMEOUT_NS = 2s
+    // and bypasses the #19063 restore fence).
     let rst_at = t0 + 10 * SEC;
     assert!(
         f.workers[1]
@@ -599,23 +999,33 @@ fn rst_on_worker_with_sibling_shared_promote_copy_emits_single_rt_flow_close_190
         .table
         .account_packet(&key, 64, crate::tcp_flags::TCP_RST, 0);
 
-    // Queue a racing sibling Close from W2 into W2's pending_flush before
-    // running rounds so BOTH W1 (RST) and W2 (sibling SharedPromote copy) flush
-    // in the same instant.
+    // Queue a racing sibling Close from W2 into W2's pending_flush and advance
+    // in ONE round past TCP_RST_TIMEOUT_NS so W1's real RST Close AND W2's
+    // racing sibling Close BOTH flush in the exact same round before
+    // `apply_commands` delivers `DeleteLocalSibling`.
     let sibling_close = SessionDelta::from_shared(&f.row, SessionDeltaKind::Close);
     f.workers[2].pending_flush.push(sibling_close);
 
-    // W1's RST shortens the closing fuse (skips the restore fence); run past
-    // the closing timeout + horizon to ensure full convergence.
-    f.rounds(rst_at, rst_at + window + 30 * SEC);
+    let expire_at = rst_at + crate::session::TCP_RST_TIMEOUT_NS_FOR_TEST + 2 * SEC;
+    f.round(expire_at);
     assert!(
-        f.ha_closes() >= 1,
-        "RST + sibling close must still deliver HA Close"
+        f.ha_closes() >= 2,
+        "FIXTURE: BOTH W1's real RST Close and W2's racing sibling Close must flush HA Close in the same round (got {})",
+        f.ha_closes()
     );
     assert_eq!(
         f.rt_flow_closes(id),
         1,
         "#19068: RST on W1 racing W2 SharedPromote copy must emit exactly 1 RT_FLOW Close"
+    );
+    // Worker 1 flushes before worker 2, so the sole RT_FLOW Close carries TCP RST.
+    let payloads = rt_flow_close_payloads_for_id(&f.frames, id);
+    assert_eq!(payloads.len(), 1);
+    let hdr = crate::event_stream::codec::FRAME_HEADER_SIZE;
+    assert_eq!(
+        payloads[0][hdr + 134],
+        crate::event_stream::codec::RT_FLOW_CLOSE_REASON_TCP_RST,
+        "sole RT_FLOW Close must carry W1's TCP RST close reason"
     );
     assert!(!f.shared_present(), "shared row retired");
     for w in 0..WORKERS {
@@ -624,7 +1034,8 @@ fn rst_on_worker_with_sibling_shared_promote_copy_emits_single_rt_flow_close_190
 }
 
 /// #19068: failback `fw0 -> fw1 -> fw0` — demoting RG 1 and letting standby
-/// `ReapStaleSynced` silently reclaim the held copies on `fw0` MUST NEVER claim
+/// `ReapStaleSynced` silently reclaim the held copies on `fw0` (driving the
+/// real `round_with_ha` flush path onto `event_stream`) MUST NEVER claim
 /// `rt_flow_close_claims`, so when RG 1 fails back to `fw0` with the same
 /// `session_id` and finally closes, `fw0` emits `rt_flow_closes == 1`.
 #[test]
@@ -640,20 +1051,22 @@ fn failback_demote_and_standby_reap_never_claims_rt_flow_close_19068() {
         let _ = f.workers[w].table.demote_owner_rg(1);
     }
 
-    // Step 2: Run fw0 as standby past STALE_SYNCED_CEILING so ReapStaleSynced
-    // silently reclaims every local copy on fw0.
+    // Step 2: Run fw0 as standby past STALE_SYNCED_CEILING using the full
+    // `round_with_ha` flush path (never discarding deltas) so ReapStaleSynced
+    // genuinely runs and proves 0 Close deltas are produced or claimed.
     let first_hold = t0 + window + 5 * SEC;
     let mut now = t0;
     while now < first_hold {
         now += SEC;
-        f.standby_round(now);
+        let ha = ha_inactive(now);
+        f.round_with_ha(now, &ha);
     }
     let ceiling = window
         .saturating_mul(crate::session::STALE_SYNCED_CEILING_MULT)
         .min(crate::session::STALE_SYNCED_CEILING_ABS_NS);
     let reap_at = first_hold + ceiling + 300 * SEC;
-    f.standby_round(reap_at);
-    f.standby_round(reap_at + 2 * SEC);
+    f.round_with_ha(reap_at, &ha_inactive(reap_at));
+    f.round_with_ha(reap_at + 2 * SEC, &ha_inactive(reap_at + 2 * SEC));
     assert_eq!(
         (f.ha_closes(), f.rt_flow_closes(id)),
         (0, 0),
@@ -663,6 +1076,11 @@ fn failback_demote_and_standby_reap_never_claims_rt_flow_close_19068() {
         assert!(
             !f.has_row(w),
             "FIXTURE: worker {w} reaped silently on standby via ReapStaleSynced"
+        );
+        assert!(
+            f.workers[w].table.cumulative_pop_stats().reaped_stale_synced >= 1,
+            "FIXTURE: worker {w} must have reaped via ReapStaleSynced (got {})",
+            f.workers[w].table.cumulative_pop_stats().reaped_stale_synced
         );
     }
 

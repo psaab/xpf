@@ -1369,7 +1369,11 @@ fn an_idle_cohort_reads_the_shared_row_only_at_crossing_and_hold_end_19063() {
         .map(|w| f.workers[w].table.promote_fence_shared_reads_for_test())
         .sum();
     eprintln!("#19063 cohort shared-row reads: {reads} for {WORKERS} copies, closed at t0+{}s", (now - t0) / SEC);
-    assert!(f.rt_flow_closes(id) >= 1, "FIXTURE: the idle cohort closed");
+    assert_eq!(
+        f.rt_flow_closes(id),
+        1,
+        "FIXTURE/#19068: the idle cohort closed with exactly 1 RT_FLOW Close"
+    );
     assert!(
         reads <= 2 * WORKERS as u64,
         "Codex P3: {reads} shared-row reads for {WORKERS} copies; at most one at the crossing and one at hold end each"
