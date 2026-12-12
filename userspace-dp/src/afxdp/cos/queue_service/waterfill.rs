@@ -268,7 +268,26 @@ fn waterfill_phase1_select(
     oversub_plan: &ExactOversubPlan,
 ) -> Option<ExactCoSQueueSelection> {
     let per_batch = cos_root_credit_per_batch(root);
-    for i in 0..ascending_len {
+    let oversub_active = oversub_plan.is_active();
+    // Under #19091 active oversubscription WFQ, rotate across colocated
+    // Phase-1 queues via `exact_guarantee_rr` so two Phase-1 classes sharing a
+    // TX-capped worker (e.g. 10G + 6G on a 10G worker) split fairly instead of
+    // ordinal 0 starving ordinal 1.
+    let start_ord = if oversub_active {
+        root.exact_queues_by_rate_ascending
+            .iter()
+            .position(|&qi| qi == root.exact_guarantee_rr)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let mut saw_phase2_overflow = false;
+    for step in 0..ascending_len {
+        let i = if oversub_active {
+            (start_ord + step) % ascending_len
+        } else {
+            step
+        };
         let queue_idx = root.exact_queues_by_rate_ascending[i];
         // #1732: at-most-once Phase-1 honor per epoch. Skip a queue already
         // honored this epoch (by ORDINAL `i`) so the ascending walk advances
@@ -295,11 +314,12 @@ fn waterfill_phase1_select(
         // Phase-1 class is metered by its own exact token bucket/v8 ClassCap,
         // so do not cap it to a single per-batch `C` visit per 200 us epoch
         // when colocated with a Phase-2 class.
-        let oversub_active = oversub_plan.is_active();
         let quantum = cos_guarantee_quantum_bytes(queue);
-        if oversub_plan.is_phase2_overflow(queue_idx)
-            || (!oversub_active && quantum > root.waterfill_pass1_remaining_bytes)
-        {
+        if oversub_plan.is_phase2_overflow(queue_idx) {
+            saw_phase2_overflow = true;
+            continue;
+        }
+        if !oversub_active && quantum > root.waterfill_pass1_remaining_bytes {
             root.waterfill_phase1_budget_breaks =
                 root.waterfill_phase1_budget_breaks.wrapping_add(1);
             break;
@@ -346,7 +366,6 @@ fn waterfill_phase1_select(
             head_len,
             now_ns,
         );
-        oversub_plan.clear_spare_if_congested(root.shared_root_lease.as_deref(), now_ns);
         if let Some(wake_root_tokens) = wake_root_tokens
             && root.tokens < head_len
         {
@@ -433,7 +452,11 @@ fn waterfill_phase1_select(
                 bit_ordinal: i,
             })
         };
-        root.exact_guarantee_rr = (queue_idx + 1) % queue_count;
+        root.exact_guarantee_rr = if oversub_active {
+            root.exact_queues_by_rate_ascending[(i + 1) % ascending_len]
+        } else {
+            (queue_idx + 1) % queue_count
+        };
         // #1628 site 4: Phase-1 honor admission. `head` already dropped
         // (kind hoisted above), so this `&mut queue` write compiles.
         if let Some(queue) = root.queues.get_mut(queue_idx) {
@@ -448,9 +471,13 @@ fn waterfill_phase1_select(
             secondary_budget: send_budget,
             kind,
             phase1_honor,
+            is_phase1: true,
             wfq_spare: false,
             wfq_rebase_floor_ns: 0,
         });
+    }
+    if saw_phase2_overflow {
+        root.waterfill_phase1_budget_breaks = root.waterfill_phase1_budget_breaks.wrapping_add(1);
     }
     None
 }
@@ -581,7 +608,6 @@ fn waterfill_phase2_select(
             head_len,
             now_ns,
         );
-        oversub_plan.clear_spare_if_congested(root.shared_root_lease.as_deref(), now_ns);
         if let Some(wake_root_tokens) = wake_root_tokens
             && root.tokens < head_len
         {
@@ -691,6 +717,7 @@ fn waterfill_phase2_select(
             // Phase 2 debits no Phase-1 budget and sets no honored bit, so
             // a zero-byte TX here loses nothing — nothing to refund.
             phase1_honor: None,
+            is_phase1: false,
             wfq_spare: false,
             wfq_rebase_floor_ns: 0,
         });

@@ -1838,7 +1838,9 @@ configured `transmit_rate_bytes` ($R_i$) sum past $S$:
    whose cumulative configured rate fits within `fraction × S` are honored at
    $\min(R_i, \text{offered}_i, \text{worker\_tx\_cap}_i)$ (for example, `3G`
    keeps `3.00 Gb/s` under a `25G` root at `fraction = 0.7`, even when colocated
-   with a large Phase-2 class on the same worker).
+   with a large Phase-2 class on the same worker; multiple colocated Phase-1
+   classes on a capped worker share via per-root round-robin rotation rather
+   than ascending-index starvation).
 2. **Phase 2 — Rate-proportional, placement-invariant, work-conserving sharing:**
    Remaining active exact classes share
    $S_{\text{rem}} = \max(0, S - \text{nonexact\_guarantees} - \sum_{k \in P_1} \text{actual}_k)$
@@ -1849,16 +1851,30 @@ configured `transmit_rate_bytes` ($R_i$) sum past $S$:
    guarantees ($S_{\text{rem}} = 18\text{ Gb/s}$), Phase-2 classes split
    $18\text{ Gb/s}$ as `6.86 / 6.00 / 5.14 Gb/s` (rather than `~6 / 6 / 6` per
    worker); when `24G` is capped at `4 Gb/s`, `21G` and `18G` work-conserve the
-   remaining `14 Gb/s` proportionally (`7.54 : 6.46 Gb/s`).
-3. **Placement invariance:** Virtual-time weights are per exact class ($R_i$,
-   indexed by `queue_idx` in `SharedCoSRootLease`'s `ExactOversubFairState`),
-   never per worker. Splitting one class across multiple workers (e.g., `24G` on
-   `w0 + w1` vs `18G` on `w2`) or colocating multiple classes on one uncapped
-   worker yields the same class-weighted split.
-4. **Non-oversubscribed and `proportional` modes unchanged:** The two-tier WFQ
-   arbiter (`exact_oversub.rs` / `exact_fair.rs`) is inactive (zero atomic
-   overhead) whenever $\sum R_i \le S$, fewer than 2 contending Phase-2 classes
-   exist, `shaping_rate_bytes == 0`, or `shared_root_lease.is_none()`.
+   remaining `14 Gb/s` proportionally (`7.54 : 6.46 Gb/s`); when two or more
+   Phase-2 classes are TX-capped, a Tier-2 overflow-spare stage unlocks
+   remaining uncapped peers and preserves `#19023` non-exact BE surplus
+   reclamation whenever root headroom remains genuinely idle. Phase-2
+   `surplus_sharing` exact queues cannot bypass WFQ through the non-exact
+   surplus selector while oversubscription is active.
+3. **Placement invariance and 64-slot bound:** Virtual-time weights are per
+   exact class ($R_i$, indexed by `queue_idx < 64` in `SharedCoSRootLease`'s
+   64-slot `ExactOversubFairState`), never per worker. Splitting one class
+   across multiple workers (e.g., `24G` on `w0 + w1` vs `18G` on `w2`) or
+   colocating multiple classes on one uncapped worker yields the same
+   class-weighted split. Any exact queue with `queue_idx >= 64` is outside the
+   64-bit WFQ tracking table and is demoted behind WFQ-tracked Phase-2 classes
+   so it cannot starve `0..64` classes.
+4. **Non-oversubscribed and `proportional` modes unchanged:** The arbiter
+   (`exact_oversub.rs` / `exact_fair.rs`) takes a static L1 fast exit (zero
+   cross-core reads, zero atomic writes) whenever `proportional` mode is
+   configured, `fraction <= 0`, `shaping_rate_bytes == 0`, `< 2` exact queues
+   exist, `shared_root_lease.is_none()`, or the static sum of configured exact
+   rates on the interface satisfies $\sum_{\text{cfg}} R_i \le S$. When
+   configured exact rates sum past $S$ statically but the dynamically active
+   subset satisfies $\sum_{\text{active}} R_i \le S$ or has `< 2` contending
+   Phase-2 classes, the arbiter performs the single-pass peer-mask check and
+   remains inactive with zero WFQ slot writes (`wfq_rebase_floor_ns == 0`).
    `proportional` mode is bit-for-bit unchanged.
 
 ### Aggregate push ceiling `C_phys` is the per-class denominator (#1578/#1614 §3.A)

@@ -54,7 +54,11 @@ pub(super) fn defer_v_min_skipped_waterfill_queue(
         let counters = &mut root.queues[selection.queue_idx]
             .telemetry
             .waterfill_counters;
-        counters.phase2_admissions = counters.phase2_admissions.saturating_sub(1);
+        if selection.is_phase1 {
+            counters.phase1_admissions = counters.phase1_admissions.saturating_sub(1);
+        } else {
+            counters.phase2_admissions = counters.phase2_admissions.saturating_sub(1);
+        }
     }
 }
 

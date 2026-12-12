@@ -61,7 +61,7 @@ pub(in crate::afxdp) use drain::{
 };
 use drain::pop_committed_flow_bucket;
 mod exact_oversub;
-use exact_oversub::record_exact_oversub_commit;
+use exact_oversub::{exact_oversub_surplus_excluded_mask, record_exact_oversub_commit};
 
 // #1035 P3 / #18803: service stage of the queue service pipeline (the four
 // service_exact_*_queue_direct fns) split into local (`service.rs`) and
@@ -250,11 +250,11 @@ pub(in crate::afxdp) struct ExactCoSQueueSelection {
     /// `None` for fast-path, Phase-2, and legacy-RR selections (which set
     /// no honor bit and debit no budget), so they refund nothing.
     phase1_honor: Option<Phase1HonorRefund>,
-    /// #19091: true when selected in waiting-tier spare-root mode (commits
-    /// advance `spare_vtime_ns` only, leaving primary `vtime_ns` untouched).
+    /// True when selected by `waterfill_phase1_select` (for `VMinSkipped` telemetry).
+    pub(in crate::afxdp) is_phase1: bool,
+    /// #19091: true in spare-root mode (`spare_vtime_ns` only).
     pub(in crate::afxdp) wfq_spare: bool,
-    /// #19091: rebase floor (`global_v_min` or `waiting_spare_v_min`, >= 1)
-    /// when oversubscription WFQ is active for this selection; 0 when inactive.
+    /// #19091: rebase floor (`>= 1`) when oversub WFQ active; `0` when inactive.
     pub(in crate::afxdp) wfq_rebase_floor_ns: u64,
 }
 
@@ -626,22 +626,27 @@ fn build_nonexact_cos_batch_with_demand(
                 Some(batch)
             }
             None => {
-                // Strict priority applies to surplus service only. Non-exact
-                // queues with explicit transmit-rate guarantees keep their
-                // guarantee pass. Residual/best-effort surplus remains
-                // work-conserving, but while exact queues are backlogged it may
-                // consume only the residual root rate after backlogged exact
-                // guarantee rates are reserved.
                 let nonexact_budget = nonexact_surplus_budget_under_exact_demand(
                     root,
                     now_ns,
                     exact_demand_rate,
                     shared_exact_backlog.map(|backlog| &**backlog),
                 );
+                let surplus_excluded = exact_oversub_surplus_excluded_mask(
+                    root,
+                    shared_exact_backlog.map(|backlog| &**backlog),
+                    binding_slot,
+                    now_ns,
+                );
+                let surplus_pass = if surplus_excluded.is_empty() {
+                    SurplusPass::Ordinary
+                } else {
+                    SurplusPass::OrdinaryExcluding(surplus_excluded)
+                };
                 let batch = select_cos_surplus_batch_filtered(
                     root,
                     now_ns,
-                    SurplusPass::Ordinary,
+                    surplus_pass,
                     nonexact_budget,
                     root_limit,
                     local_scratch,

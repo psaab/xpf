@@ -393,6 +393,7 @@ pub(super) fn select_exact_cos_guarantee_queue_with_context(
             // Legacy Proportional RR selector: no Phase-1 waterfill honor
             // to refund (it debits no budget and sets no honored bit).
             phase1_honor: None,
+            is_phase1: false,
             wfq_spare: false,
             wfq_rebase_floor_ns: 0,
         });
@@ -458,24 +459,25 @@ pub(super) enum SurplusPass {
     /// The ordinary surplus pass: every eligible queue, and a root shortfall
     /// parks the queue until the root can cover its head.
     Ordinary,
+    /// #19091: ordinary surplus excluding oversubscribed Phase-2 exact queues
+    /// so `surplus_sharing` exact classes cannot bypass Phase-2 WFQ.
+    OrdinaryExcluding(ExactDemandQueueMask),
     /// A colocated turn (`residual::build_colocated_nonexact_turn_batch`):
-    /// non-exact queues only; a root shortfall skips the queue WITHOUT
-    /// parking it (an attempt that cannot be built leaves the queue as it
-    /// found it); treats the visit's deficit as `max(surplus_deficit, turn_budget)`
-    /// without mutating or banking DRR `surplus_deficit` (#19143); and takes
-    /// at most `max_packets` packets from the queue THIS selection serves, as
-    /// a true packet limit in the builder (`build_cos_batch_from_queue_capped`;
-    /// Codex v6.2 P2-2: the former head-length byte estimate let mixed sizes
-    /// exceed it). Codex v6.1 P2-4: no budget from another queue's head. A
-    /// turn spends at most the whole packets its opportunity credit holds (the
-    /// minimum: one).
+    /// non-exact queues only; a root shortfall skips without parking; uses
+    /// `max(surplus_deficit, turn_budget)` without mutating DRR deficit
+    /// (#19143); and enforces `max_packets` in `build_cos_batch_from_queue_capped`.
     Colocated { max_packets: u64 },
 }
 
 impl SurplusPass {
     #[inline]
     pub(super) fn colocated(self) -> bool {
-        !matches!(self, SurplusPass::Ordinary)
+        matches!(self, SurplusPass::Colocated { .. })
+    }
+
+    #[inline]
+    pub(super) fn excludes_exact_queue(self, queue_idx: usize) -> bool {
+        matches!(self, SurplusPass::OrdinaryExcluding(mask) if mask.counts(queue_idx))
     }
 }
 
@@ -562,7 +564,9 @@ pub(super) fn select_cos_surplus_batch_filtered(
                 // root.tokens + surplus_deficit + shared_root_lease only;
                 // its per-queue rate cap stays a Guarantee-phase concept
                 // (see tx_completion::apply_cos_*_result phase gate).
-                if queue.config.exact && !queue.config.surplus_sharing {
+                if queue.config.exact
+                    && (!queue.config.surplus_sharing || pass.excludes_exact_queue(queue_idx))
+                {
                     continue;
                 }
                 let Some(head) = nonexact_builder_head(queue) else {
@@ -767,7 +771,7 @@ pub(super) fn select_cos_surplus_batch_filtered(
             };
             let max_packets = match pass {
                 SurplusPass::Colocated { max_packets } => usize::try_from(max_packets).unwrap_or(usize::MAX),
-                SurplusPass::Ordinary => TX_BATCH_SIZE,
+                SurplusPass::Ordinary | SurplusPass::OrdinaryExcluding(_) => TX_BATCH_SIZE,
             };
             if let Some(mut batch) = build_cos_batch_from_queue_capped(
                 queue,

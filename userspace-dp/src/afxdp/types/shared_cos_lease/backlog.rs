@@ -658,7 +658,7 @@ impl SharedCoSExactBacklog {
                 {
                     if let Some(qid) = activity.single_queue_idx {
                         recent = recent.with_queue(qid);
-                    } else if activity.multi_mask_lo16 != 0 {
+                    } else if activity.multi_mask_lo16 != 0 && activity.multi_mask_lo16 != u16::MAX {
                         recent = recent | ExactDemandQueueMask::from_low16(activity.multi_mask_lo16);
                     }
                 }

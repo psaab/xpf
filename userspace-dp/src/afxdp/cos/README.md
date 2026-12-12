@@ -746,46 +746,70 @@ mod.rs for further file-level breakdown.
       oversubscribed, under-grant, and skewed T-6(b) shapes.
     - **Oversubscribed exact-class root sharing (#19091).** Under
       `oversubscription-policy guarantee-rate <fraction>` (`fraction > 0`,
-      `shaping_rate_bytes = S > 0`) with a shared root lease, when active exact
-      classes (demanding plus fresh recent activity via
-      `SharedCoSExactBacklog::peer_exact_demand_and_recent_masks`, keeping
-      `ClassCap`-cycling small classes counted in the global Phase-1 budget)
-      sum past `S` and `>= 2` Phase-2 classes contend, `queue_service/exact_oversub.rs`
-      and `types/shared_cos_lease/exact_fair.rs` activate a lock-free two-tier
-      per-class WFQ arbiter (zero overhead when inactive; `Proportional` mode
-      bit-for-bit untouched):
-      - **Global Phase-1 / Phase-2 split:** Phase-1 classes fitting within
-        `fraction * S` ascending by configured rate stay honored at their own
-        token bucket / v8 `ClassCap` (never capped to one per-batch `C` visit
-        per 200 us epoch when colocated with a Phase-2 class); Phase-2 overflow
-        classes break out of Phase 1 into WFQ Phase 2.
+      `shaping_rate_bytes = S > 0`) with a shared root lease, `ExactOversubPlan`
+      takes a static L1 fast exit (zero C2C reads, zero writes) whenever
+      `Proportional` mode is configured, `< 2` exact classes exist, or the
+      static sum of configured exact rates on the interface is `<= S`. Only when
+      configured exact rates statically exceed `S` does it read peer demand and
+      fresh recent activity via
+      `SharedCoSExactBacklog::peer_exact_demand_and_recent_masks` (filtering out
+      the `u16::MAX` overflow sentinel so `>= 16` activity never fabricates bits
+      `0..15`, while keeping `ClassCap`-cycling small classes counted in the
+      global Phase-1 budget); if the active subset sums past `S` and `>= 2`
+      Phase-2 classes contend, `queue_service/exact_oversub.rs` and
+      `types/shared_cos_lease/exact_fair.rs` activate a lock-free two-tier
+      per-class WFQ arbiter (zero WFQ writes when dynamically inactive;
+      `Proportional` mode bit-for-bit untouched):
+      - **Global Phase-1 / Phase-2 split & non-bypass:** Phase-1 classes fitting
+        within `fraction * S` ascending by configured rate stay honored at their
+        own token bucket / v8 `ClassCap` (rotating across colocated Phase-1
+        queues via `exact_guarantee_rr` instead of index-0 starvation, and never
+        capped to one per-batch `C` visit per 200 us epoch when colocated with a
+        Phase-2 class); Phase-2 overflow classes break out of Phase 1 into WFQ
+        Phase 2, cannot be re-entered in Phase 2 when unparked in Phase 1, and
+        are excluded from `select_cos_surplus_batch_filtered`
+        (`SurplusPass::OrdinaryExcluding`) so `surplus_sharing` Phase-2 exact
+        queues cannot bypass WFQ.
       - **Two-tier per-class virtual time (`ExactOversubFairState`):** One
         64-byte cache-line-isolated `PaddedExactClassVtime` slot per
         `queue_idx` (`0..64`, allocated once per shaped `SharedCoSRootLease`,
-        zero hot-path allocs) tracks `vtime_ns`, isolated `spare_vtime_ns`, and
-        50 us-debounced `last_active_ns` / `last_spare_ns` (2 ms stale exclusion
-        `EXACT_WFQ_STALE_NS`). Local Phase-2 candidates sort on the stack by
-        `(tier, vtime, Reverse(ordinal))` for intra-worker proportionality;
-        cross-worker progress gates on `global_v_min + EXACT_WFQ_LAG_NS` (20 us).
-        Batch commits update via lock-free `fetch_max` rebase + `fetch_add` at
-        all 4 direct-service commit sites (`service.rs` × 2,
-        `service_prepared.rs` × 2).
-      - **Work-conserving Schmitt-trigger spare-root mode:** A dedicated
-        64-byte `PaddedSpareRootState` line observes read-only
-        `SharedCoSRootLease::projected_available_tokens(now_ns)` (2 plain
-        Acquire loads, zero CASes). It arms above `high_water`, requires
-        `100 us` sustained hold (`EXACT_WFQ_SPARE_HOLD_NS`, immune to 50 us
-        poll refills), and clears after `30 us` sustained `< low_water`
-        (`EXACT_WFQ_CONGESTED_CLEAR_NS`, avoiding 100 us re-arm dead zones on
-        brief synchronous 200 us Phase-1/guarantee bursts). Waiting-tier classes
-        compete via `spare_vtime_ns <= waiting_spare_v_min + 20 us` strictly
-        above `spare_floor`, leaving `vtime_ns` untouched for `< 40 us`
-        cap-lift recovery. Deferred or root-starved Phase-2 workers reset
-        `consumable_rate_bytes` to `CONSUMABLE_RATE_COLD_START` so `#19023`
-        does not open non-exact surplus against WFQ-throttled exact demand.
-      - Pinned by `queue_service/tests/exact_oversub_fairness_19091.rs` (6
-        multi-worker drain-sim shapes + `Proportional` invariance +
-        `service_prepared.rs` parity) and `exact_fair.rs` unit tests.
+        zero hot-path allocs; `queue_idx >= 64` is demoted behind WFQ tiers so
+        it cannot starve tracked classes) tracks `vtime_ns`, isolated
+        `spare_vtime_ns`, and 50 us-debounced `last_active_ns` / `last_spare_ns`
+        (2 ms stale exclusion `EXACT_WFQ_STALE_NS`). Readers always load
+        `last_*_ns` (`Acquire`) before `vtime_ns` / `spare_vtime_ns`; commits at
+        all 4 direct-service settle sites (`service.rs` × 2,
+        `service_prepared.rs` × 2) use CAS-claimed stale-high down-reset,
+        lock-free `fetch_max` rebase, saturating CAS add (never wrapping
+        `u64::MAX`), and `fetch_max(..., Release)` timestamps. Local Phase-2
+        candidates sort on the stack by `(tier, vtime, Reverse(ordinal))` for
+        intra-worker proportionality; cross-worker progress gates on
+        `global_v_min + EXACT_WFQ_LAG_NS` (20 us).
+      - **Work-conserving 2-stage Schmitt-trigger spare-root mode:** A dedicated
+        64-byte `PaddedSpareRootState` line (`spare_since_ns`,
+        `congested_since_ns`, `overflow_since_ns`, `last_obs_ns`) observes
+        read-only `SharedCoSRootLease::projected_available_tokens(now_ns)`
+        (loads `last_refill_ns` before `credits`, saturating `u128` clamp, zero
+        CASes). Tier-1 spare arms above `high_water` after `100 us` sustained
+        hold (`EXACT_WFQ_SPARE_HOLD_NS`, immune to 50 us poll refills) and
+        clears via CAS after `30 us` sustained `< low_water`
+        (`EXACT_WFQ_CONGESTED_CLEAR_NS`) or after a `> 2 ms` idle gap; waiting
+        classes compete via `spare_vtime_ns <= waiting_spare_v_min + 20 us`
+        strictly above `spare_floor`, leaving `vtime_ns` untouched for `< 40 us`
+        cap-lift recovery. When `>= 2` Phase-2 classes are TX-capped and
+        `proj_avail` remains above `overflow_water` for another `100 us`, Tier-2
+        overflow-spare unlocks remaining uncapped peers via `tier2_spare_v_min`
+        and preserves `#19023` non-exact BE surplus reclamation (resetting
+        `consumable_rate_bytes` to `CONSUMABLE_RATE_COLD_START` only when
+        Phase-2 WFQ defers/starves under congested root, not under sustained
+        Tier-2 idle headroom).
+      - Pinned by `queue_service/tests/exact_oversub_fairness_19091.rs` (all 6
+        multi-worker drain-sim shapes with explicit pairwise ratio, total
+        work-conservation, and non-exact leak bounds, plus `>= 2` capped
+        Phase-2, all-capped BE surplus, colocated Phase-1, `surplus_sharing`
+        non-bypass, `sum == S` boundary, `queue_idx >= 16 / >= 64`, dynamic
+        join/leave, `Proportional` invariance, and `service_prepared.rs` parity)
+        and `exact_fair.rs` unit tests.
   - Small root caps. A root with an explicit burst below four frames previously
     left its outstanding cap (`burst / 4`) below one frame and sent nothing;
     #19051 floors `max_total_leased` at `min(tx_frame_capacity, burst)` so a
