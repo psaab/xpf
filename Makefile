@@ -2284,7 +2284,8 @@ test-restart-connectivity:
 COS_FAIRNESS_CARGO_TARGET := /var/worktrees/.cache/cargo-11769
 FAIRNESS_EVAL ?= $(COS_FAIRNESS_CARGO_TARGET)/release/fairness-eval
 METRICS_URL ?=
-COS_IFINDEX ?= 5
+COS_IFINDEX ?= auto
+COS_IFACE ?=
 
 .PHONY: test-cos-simul-load test-cos-gate1 test-cos-be-contention \
 	test-fairness-cos-class-sweep test-fairness-cos-throughput-headroom cos-fairness-eval
@@ -2325,7 +2326,7 @@ test-fairness-cos-class-sweep: cos-fairness-eval
 	@test -n "$(METRICS_URL)" || { echo "set METRICS_URL to a reachable active-primary metrics proxy" >&2; exit 2; }
 	BPFRX_CLUSTER_ENV=$(CLUSTER_ENV) ./test/incus/with-cluster.sh "test-fairness-cos-class-sweep #11769" -- \
 		bash -c 'set -e; source ./test/incus/cluster-env.sh; art=$$(mkdir -p "$$TMPDIR" && mktemp -d "$$TMPDIR/fairness-cos-sweep.XXXXXX"); exec env \
-		COS_IFINDEX="$(COS_IFINDEX)" METRICS_URL="$(METRICS_URL)" FAIRNESS_EVAL="$(FAIRNESS_EVAL)" ARTIFACT_ROOT="$$art" \
+		COS_IFINDEX="$(COS_IFINDEX)" COS_IFACE="$(COS_IFACE)" METRICS_URL="$(METRICS_URL)" FAIRNESS_EVAL="$(FAIRNESS_EVAL)" ARTIFACT_ROOT="$$art" \
 		IPERF_LAUNCH_ARG_0=/usr/bin/incus IPERF_LAUNCH_ARG_1=exec \
 		IPERF_LAUNCH_ARG_2="$$CLUSTER_LAN_HOST" IPERF_LAUNCH_ARG_3=-- \
 		./test/incus/harness-result.sh run \
@@ -2337,7 +2338,7 @@ test-fairness-cos-throughput-headroom: cos-fairness-eval
 	@test -n "$(METRICS_URL)" || { echo "set METRICS_URL to a reachable active-primary metrics proxy" >&2; exit 2; }
 	BPFRX_CLUSTER_ENV=$(CLUSTER_ENV) ./test/incus/with-cluster.sh "test-fairness-cos-throughput-headroom #11769" -- \
 		bash -c 'set -e; source ./test/incus/cluster-env.sh; art=$$(mkdir -p "$$TMPDIR" && mktemp -d "$$TMPDIR/fairness-cos-headroom.XXXXXX"); exec env \
-		COS_IFINDEX="$(COS_IFINDEX)" METRICS_URL="$(METRICS_URL)" FAIRNESS_EVAL="$(FAIRNESS_EVAL)" ARTIFACT_ROOT="$$art" \
+		COS_IFINDEX="$(COS_IFINDEX)" COS_IFACE="$(COS_IFACE)" METRICS_URL="$(METRICS_URL)" FAIRNESS_EVAL="$(FAIRNESS_EVAL)" ARTIFACT_ROOT="$$art" \
 		IPERF_LAUNCH_ARG_0=/usr/bin/incus IPERF_LAUNCH_ARG_1=exec \
 		IPERF_LAUNCH_ARG_2="$$CLUSTER_LAN_HOST" IPERF_LAUNCH_ARG_3=-- \
 		./test/incus/harness-result.sh run \

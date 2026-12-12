@@ -5,6 +5,8 @@
 set -uo pipefail
 
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+# shellcheck source=cos-apply-lib.sh
+source "$ROOT_DIR/test/incus/cos-apply-lib.sh"
 # shellcheck source=active-fw.sh
 source "$ROOT_DIR/test/incus/active-fw.sh"
 # shellcheck source=cluster-env.sh
@@ -19,8 +21,10 @@ APPLY_CONFIG=${APPLY_CONFIG:-1}
 # the script fails closed instead of configuring the standby.
 TARGET_VM=${TARGET_VM:-}
 read -r -a TARGET_VM_CANDIDATES <<< "${TARGET_VM_CANDIDATES:-loss:xpf-userspace-fw0 loss:xpf-userspace-fw1}"
+DATAPLANE_STATUS_PATH=${DATAPLANE_STATUS_PATH:-/run/xpf/userspace-dp.json}
 METRICS_URL=${METRICS_URL:-}
 COS_IFINDEX=${COS_IFINDEX:-}
+COS_IFACE=${COS_IFACE:-}
 
 COMPARE_SURPLUS_SHARING=${COMPARE_SURPLUS_SHARING:-1}
 CLASS_FILTER=${CLASS_FILTER:-q8,q9,q10}
@@ -44,8 +48,13 @@ if [[ "${COS_GATE_SELFTEST:-0}" == "1" ]]; then
     COS_GATE_EMITTED=1
     exit 0
 fi
-if [[ -z "$METRICS_URL" || -z "$COS_IFINDEX" ]]; then
+if [[ -z "$METRICS_URL" ]]; then
     cos_gate_fallback metrics-config-missing
+    exit 2
+fi
+if ! cos_ifindex_is_auto "$COS_IFINDEX" && ! cos_ifindex_validate "$COS_IFINDEX"; then
+    echo "fairness-cos-throughput-headroom: invalid COS_IFINDEX: $COS_IFINDEX (expected positive integer or 'auto')" >&2
+    cos_gate_fallback cos-ifindex-invalid
     exit 2
 fi
 
@@ -80,6 +89,28 @@ if [[ -z "$TARGET_VM" ]]; then
     if ! TARGET_VM="$(active_fw_detect "${TARGET_VM_CANDIDATES[@]}")"; then
         echo "fairness-cos-throughput-headroom: unable to detect the active primary firewall (tried: ${TARGET_VM_CANDIDATES[*]}); set TARGET_VM explicitly" >&2
         cos_gate_fallback active-primary-unavailable
+        exit 2
+    fi
+fi
+
+resolved_cos_iface="${COS_IFACE:-$(cos_default_iface "$SWEEP_REVERSE")}"
+if cos_ifindex_is_auto "$COS_IFINDEX"; then
+    resolve_args=()
+    if ! enabled "$APPLY_CONFIG"; then
+        resolve_args+=(--require-cos)
+    fi
+    resolved_ifindex="$(cos_resolve_ifindex "${resolve_args[@]}" "$TARGET_VM" "$resolved_cos_iface" "$DATAPLANE_STATUS_PATH")"
+    resolve_rc=$?
+    if [[ "$resolve_rc" -eq 0 ]] && cos_ifindex_validate "$resolved_ifindex"; then
+        COS_IFINDEX="$resolved_ifindex"
+        echo "fairness-cos-throughput-headroom: resolved COS_IFINDEX=$COS_IFINDEX for $resolved_cos_iface on $TARGET_VM" >&2
+    elif [[ "$resolve_rc" -eq 3 ]]; then
+        echo "fairness-cos-throughput-headroom: interface $resolved_cos_iface on $TARGET_VM has no CoS scheduler-map/shaping-rate configured in $DATAPLANE_STATUS_PATH (with APPLY_CONFIG=0)" >&2
+        cos_gate_fallback cos-not-configured
+        exit 2
+    else
+        echo "fairness-cos-throughput-headroom: unable to resolve COS_IFINDEX for $resolved_cos_iface from $TARGET_VM:$DATAPLANE_STATUS_PATH; set COS_IFINDEX explicitly" >&2
+        cos_gate_fallback cos-ifindex-unresolved
         exit 2
     fi
 fi

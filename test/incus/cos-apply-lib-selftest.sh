@@ -204,6 +204,12 @@ incus() {
 		printf '%s\n' "$MOCK_CLUSTER_STATUS"
 		return 0
 	fi
+	# cos_resolve_ifindex cells (#11769): replay a canned userspace-dp.json.
+	if [[ "$*" == *"-- cat "* ]]; then
+		[[ "${MOCK_DP_RC:-0}" -eq 0 ]] || return "${MOCK_DP_RC}"
+		printf '%s\n' "${MOCK_DP_JSON:-}"
+		return 0
+	fi
 	# Only `incus exec <inst> -- /usr/local/sbin/cli ...` is used by the lib.
 	if [[ "$*" == *"-c show system uptime"* ]]; then
 		MOCK_READY_CALLS=$((MOCK_READY_CALLS + 1))
@@ -560,6 +566,126 @@ if [[ -n "$guard_line" && -n "$commit_line" && "$guard_line" -lt "$commit_line" 
 	ok "#18730 apply-cos-config.sh runs the catch-all guard before the phase-2 commit"
 else
 	bad "#18730 apply-cos-config.sh runs the catch-all guard before the phase-2 commit (guard=${guard_line:-none} commit=${commit_line:-none})"
+fi
+
+# ── #11769: dynamic CoS egress ifindex resolution ─────────────────────
+if [[ "$(cos_default_iface -R)" == "reth1.0" ]]; then
+	ok "#11769 cos_default_iface selects reth1.0 for reverse (-R) traffic"
+else
+	bad "#11769 cos_default_iface wrong for -R: $(cos_default_iface -R)"
+fi
+if [[ "$(cos_default_iface "")" == "reth0.80" ]]; then
+	ok "#11769 cos_default_iface selects reth0.80 for forward traffic"
+else
+	bad "#11769 cos_default_iface wrong for forward: $(cos_default_iface "")"
+fi
+if cos_ifindex_is_auto "" && cos_ifindex_is_auto "auto" && cos_ifindex_is_auto "AUTO" && ! cos_ifindex_is_auto "14"; then
+	ok "#11769 cos_ifindex_is_auto accepts empty/auto and rejects explicit numbers"
+else
+	bad "#11769 cos_ifindex_is_auto misclassified input"
+fi
+if cos_ifindex_validate "1" && cos_ifindex_validate "14" && ! cos_ifindex_validate "0" &&
+	! cos_ifindex_validate "-5" && ! cos_ifindex_validate "05" && ! cos_ifindex_validate "auto" &&
+	! cos_ifindex_validate ""; then
+	ok "#11769 cos_ifindex_validate enforces canonical positive integers"
+else
+	bad "#11769 cos_ifindex_validate accepted/rejected unexpected value"
+fi
+
+# Idle 0-packet cluster: status.cos_interfaces is empty [], snapshot.interfaces
+# carries both reth0.80 (ifindex 14, CoS attached) and reth1.0 (ifindex 9,
+# non-5, CoS NOT attached on forward-only fixture).
+MOCK_DP_RC=0
+MOCK_DP_JSON='{"status":{"cos_interfaces":[]},"snapshot":{"interfaces":[
+  {"name":"ge-0/0/1","linux_name":"ge-0-0-1","ifindex":9,"cos_scheduler_map":""},
+  {"name":"reth1","linux_name":"ge-0-0-1","ifindex":9,"cos_scheduler_map":""},
+  {"name":"reth1.0","linux_name":"ge-0-0-1","ifindex":9,"cos_scheduler_map":""},
+  {"name":"reth0.80","linux_name":"ge-0-0-2.80","ifindex":14,"cos_scheduler_map":"bandwidth-limit","cos_shaping_rate_bytes_per_sec":3125000000}
+]}}'
+
+got=$(cos_resolve_ifindex "loss:xpf-userspace-fw0" "reth0.80"); rc=$?
+if [[ "$rc" -eq 0 && "$got" == "14" ]]; then
+	ok "#11769 cos_resolve_ifindex resolves reth0.80 from idle snapshot.interfaces"
+else
+	bad "#11769 cos_resolve_ifindex reth0.80 failed: rc=$rc got='$got'"
+fi
+got=$(cos_resolve_ifindex "loss:xpf-userspace-fw0" "ge-0-0-2.80"); rc=$?
+if [[ "$rc" -eq 0 && "$got" == "14" ]]; then
+	ok "#11769 cos_resolve_ifindex resolves Linux netdev ge-0-0-2.80"
+else
+	bad "#11769 cos_resolve_ifindex ge-0-0-2.80 failed: rc=$rc got='$got'"
+fi
+got=$(cos_resolve_ifindex "loss:xpf-userspace-fw0" "reth1.0"); rc=$?
+if [[ "$rc" -eq 0 && "$got" == "9" ]]; then
+	ok "#11769 cos_resolve_ifindex resolves non-5 reth1.0 ifindex without --require-cos"
+else
+	bad "#11769 cos_resolve_ifindex reth1.0 failed: rc=$rc got='$got'"
+fi
+got=$(cos_resolve_ifindex --require-cos "loss:xpf-userspace-fw0" "reth0.80"); rc=$?
+if [[ "$rc" -eq 0 && "$got" == "14" ]]; then
+	ok "#11769 cos_resolve_ifindex --require-cos accepts configured reth0.80"
+else
+	bad "#11769 cos_resolve_ifindex --require-cos reth0.80 failed: rc=$rc got='$got'"
+fi
+got=$(cos_resolve_ifindex --require-cos "loss:xpf-userspace-fw0" "reth1.0"); rc=$?
+if [[ "$rc" -eq 3 && -z "$got" ]]; then
+	ok "#11769 cos_resolve_ifindex --require-cos fails closed (rc=3) on unconfigured reth1.0"
+else
+	bad "#11769 cos_resolve_ifindex --require-cos reth1.0 unexpected: rc=$rc got='$got'"
+fi
+
+# Symmetric fixture: ge-0-0-1 shared across ge-0/0/1, reth1, reth1.0; only
+# reth1.0 carries cos_scheduler_map, and --require-cos must accept ge-0-0-1.
+MOCK_DP_JSON='{"status":{"cos_interfaces":[]},"snapshot":{"interfaces":[
+  {"name":"ge-0/0/1","linux_name":"ge-0-0-1","ifindex":9,"cos_scheduler_map":""},
+  {"name":"reth1","linux_name":"ge-0-0-1","ifindex":9,"cos_scheduler_map":""},
+  {"name":"reth1.0","linux_name":"ge-0-0-1","ifindex":9,"cos_scheduler_map":"bandwidth-limit"}
+]}}'
+got=$(cos_resolve_ifindex --require-cos "loss:xpf-userspace-fw0" "ge-0-0-1"); rc=$?
+if [[ "$rc" -eq 0 && "$got" == "9" ]]; then
+	ok "#11769 cos_resolve_ifindex --require-cos resolves shared linux_name ge-0-0-1"
+else
+	bad "#11769 cos_resolve_ifindex --require-cos ge-0-0-1 failed: rc=$rc got='$got'"
+fi
+
+# Status-only fallback (no .snapshot object).
+MOCK_DP_JSON='{"status":{"cos_interfaces":[{"interface_name":"reth0.80","ifindex":22}]}}'
+got=$(cos_resolve_ifindex --require-cos "loss:xpf-userspace-fw0" "reth0.80"); rc=$?
+if [[ "$rc" -eq 0 && "$got" == "22" ]]; then
+	ok "#11769 cos_resolve_ifindex falls back to status.cos_interfaces when snapshot absent"
+else
+	bad "#11769 cos_resolve_ifindex status fallback failed: rc=$rc got='$got'"
+fi
+
+# Fail-closed cells: missing iface, zero ifindex, ambiguous ifindex, bad JSON,
+# incus error.
+for bad_case in \
+	"missing-iface|0|{\"snapshot\":{\"interfaces\":[{\"name\":\"reth0.50\",\"ifindex\":13}]}}|reth0.80" \
+	"zero-ifindex|0|{\"snapshot\":{\"interfaces\":[{\"name\":\"reth0.80\",\"ifindex\":0}]}}|reth0.80" \
+	"ambiguous-ifindex|0|{\"snapshot\":{\"interfaces\":[{\"name\":\"reth0.80\",\"ifindex\":14},{\"name\":\"reth0.80\",\"ifindex\":15}]}}|reth0.80" \
+	"invalid-json|0|{bad-json|reth0.80" \
+	"incus-exec-error|1|{\"snapshot\":{\"interfaces\":[{\"name\":\"reth0.80\",\"ifindex\":14}]}}|reth0.80"; do
+	IFS='|' read -r label mock_rc mock_json want_if <<<"$bad_case"
+	MOCK_DP_RC="$mock_rc"
+	MOCK_DP_JSON="$mock_json"
+	got=$(cos_resolve_ifindex "loss:xpf-userspace-fw0" "$want_if"); rc=$?
+	if [[ "$rc" -eq 1 && -z "$got" ]]; then
+		ok "#11769 cos_resolve_ifindex fails closed on ${label}"
+	else
+		bad "#11769 cos_resolve_ifindex did not fail closed on ${label}: rc=$rc got='$got'"
+	fi
+done
+MOCK_DP_RC=0
+
+# Makefile must default COS_IFINDEX to auto (never stale 5) and forward both
+# COS_IFINDEX and COS_IFACE into the two fairness gates.
+MAKEFILE_PATH="${SCRIPT_DIR}/../../Makefile"
+if grep -Eq '^COS_IFINDEX[[:space:]]*\?=[[:space:]]*auto$' "$MAKEFILE_PATH" &&
+	! grep -Eq '^COS_IFINDEX[[:space:]]*\?=[[:space:]]*5$' "$MAKEFILE_PATH" &&
+	[[ $(grep -Fc 'COS_IFINDEX="$(COS_IFINDEX)" COS_IFACE="$(COS_IFACE)"' "$MAKEFILE_PATH") -eq 2 ]]; then
+	ok "#11769 Makefile defaults COS_IFINDEX ?= auto and forwards COS_IFACE to both fairness gates"
+else
+	bad "#11769 Makefile COS_IFINDEX/COS_IFACE wiring drifted"
 fi
 
 echo

@@ -234,6 +234,7 @@ class ConsumerWiringTests(unittest.TestCase):
         consumers = {
             "fairness-harness.sh": "cos_port_to_rate_bps",
             "fairness-cos-class-sweep.sh": "COS_SCHEDULE_PORTS",
+            "fairness-cos-throughput-headroom.sh": "cos_resolve_ifindex",
             "cos-simul-load-smoke.sh": "COS_SCHEDULE_PORTS",
             "cos-gate1-small-four-alone.sh": "COS_SCHEDULE_PORTS",
             "step1-capture.sh": "cos_port_to_term",

@@ -590,6 +590,253 @@ class FairnessCosActiveFwTests(unittest.TestCase):
         returncode = self._run_interrupted_sweep("int-group")
         self.assertEqual(returncode, 130)
 
+    # ---- #11769: dynamic COS_IFINDEX auto-resolution & fail-closed ----
+
+    def _make_fake_incus_with_snapshot(
+        self, tmp_path: pathlib.Path, snapshot_json: str
+    ) -> tuple[pathlib.Path, pathlib.Path]:
+        incus_log = tmp_path / "incus-args.txt"
+        dp_file = tmp_path / "userspace-dp.json"
+        dp_file.write_text(snapshot_json, encoding="utf-8")
+        fake_incus = tmp_path / "incus"
+        _write_exec(
+            fake_incus,
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env bash
+                printf '%s\\n' "$*" >> "$INCUS_LOG"
+                case "$*" in
+                    *"show chassis cluster data-plane statistics"*)
+                        case "$2" in
+                            *fw1) printf '%s\\n' '{_ACTIVE_STATS}' ;;
+                            *) printf '%s\\n' '{_STANDBY_STATS}' ;;
+                        esac
+                        ;;
+                    *"-- cat "*|*"cat "*)
+                        cat "{dp_file}"
+                        ;;
+                esac
+                """
+            ),
+        )
+        return fake_incus, incus_log
+
+    def test_sweep_auto_resolves_cos_ifindex_from_active_primary_11769(self):
+        # Active primary is fw1; reth1.0 (reverse default) has non-5 ifindex 17
+        # and reth0.80 (forward) has ifindex 14. Both unset and "auto" must
+        # resolve dynamically without relying on stale COS_IFINDEX=5.
+        snapshot_json = (
+            '{"status":{"cos_interfaces":[]},"snapshot":{"interfaces":['
+            '{"name":"reth1.0","linux_name":"ge-7-0-1","ifindex":17,"cos_scheduler_map":"bandwidth-limit"},'
+            '{"name":"reth0.80","linux_name":"ge-7-0-2.80","ifindex":14,"cos_scheduler_map":"bandwidth-limit"}'
+            "]}}\n"
+        )
+        for label, cos_ifindex_val, reverse_val, want_idx in (
+            ("auto-reverse", "auto", "-R", "17"),
+            ("unset-forward", "", "", "14"),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = pathlib.Path(tmp)
+                fakes = self._make_sweep_fakes(tmp_path)
+                _write_exec(
+                    fakes["fake_curl"],
+                    _FAKE_CURL.replace('ifindex="14"', f'ifindex="{want_idx}"'),
+                )
+                _, incus_log = self._make_fake_incus_with_snapshot(
+                    tmp_path, snapshot_json
+                )
+                env = self._sweep_env(
+                    tmp_path,
+                    fakes,
+                    CAPTURE_DATAPLANE="0",
+                    COS_IFINDEX=cos_ifindex_val,
+                    REVERSE=reverse_val,
+                    INCUS_LOG=str(incus_log),
+                )
+                result = subprocess.run(
+                    [str(CLASS_SWEEP)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=15,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(
+                    "COS_GATE fairness-cos-class-sweep PASS reason=--", result.stdout
+                )
+                meas_env = (
+                    fakes["out_root"] / "measurement-environment.txt"
+                ).read_text(encoding="utf-8")
+                self.assertIn(f"cos_ifindex={want_idx}\n", meas_env)
+
+    def test_sweep_auto_resolve_fails_closed_when_cos_not_configured_11769(self):
+        # Forward-only fixture: CoS attached ONLY to reth0.80, while sweep
+        # defaults to reverse (reth1.0). Must VOID cos-not-configured before
+        # running any traffic.
+        snapshot_json = (
+            '{"status":{"cos_interfaces":[]},"snapshot":{"interfaces":['
+            '{"name":"reth1.0","linux_name":"ge-7-0-1","ifindex":17,"cos_scheduler_map":""},'
+            '{"name":"reth0.80","linux_name":"ge-7-0-2.80","ifindex":14,"cos_scheduler_map":"bandwidth-limit"}'
+            "]}}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            fakes = self._make_sweep_fakes(tmp_path)
+            _, incus_log = self._make_fake_incus_with_snapshot(
+                tmp_path, snapshot_json
+            )
+            env = self._sweep_env(
+                tmp_path,
+                fakes,
+                CAPTURE_DATAPLANE="0",
+                COS_IFINDEX="auto",
+                INCUS_LOG=str(incus_log),
+            )
+            result = subprocess.run(
+                [str(CLASS_SWEEP)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn(
+                "COS_GATE fairness-cos-class-sweep VOID reason=cos-not-configured",
+                result.stdout,
+            )
+            self.assertEqual(list(fakes["out_root"].glob("q*")), [])
+
+    def test_sweep_rejects_invalid_explicit_cos_ifindex_11769(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            fakes = self._make_sweep_fakes(tmp_path)
+            env = self._sweep_env(
+                tmp_path,
+                fakes,
+                CAPTURE_DATAPLANE="0",
+                COS_IFINDEX="0",
+            )
+            result = subprocess.run(
+                [str(CLASS_SWEEP)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn(
+                "COS_GATE fairness-cos-class-sweep VOID reason=cos-ifindex-invalid",
+                result.stdout,
+            )
+
+    def test_headroom_auto_resolves_cos_ifindex_and_forwards_to_sweep_11769(self):
+        # Before apply-cos-config.sh runs, snapshot.interfaces has reth1.0 and
+        # reth0.80 with empty cos_scheduler_map; headroom must resolve the
+        # live ifindex and hand the concrete numeric COS_IFINDEX to sweep.
+        snapshot_json = (
+            '{"status":{"cos_interfaces":[]},"snapshot":{"interfaces":['
+            '{"name":"reth1.0","linux_name":"ge-7-0-1","ifindex":17,"cos_scheduler_map":""},'
+            '{"name":"reth0.80","linux_name":"ge-7-0-2.80","ifindex":14,"cos_scheduler_map":""}'
+            "]}}\n"
+        )
+        for label, extra, want_idx in (
+            ("auto-reverse", {"COS_IFINDEX": "auto"}, "17"),
+            ("unset-forward", {"COS_IFINDEX": "", "REVERSE": ""}, "14"),
+            ("explicit-cos-iface", {"COS_IFINDEX": "auto", "COS_IFACE": "ge-7-0-2.80"}, "14"),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = pathlib.Path(tmp)
+                fakes = self._make_headroom_fakes(tmp_path)
+                sweep_idx_log = tmp_path / "sweep-ifindex.txt"
+                _write_exec(
+                    fakes["fake_sweep"],
+                    textwrap.dedent(
+                        f"""\
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        printf '%s\\n' "$COS_IFINDEX" >> "{sweep_idx_log}"
+                        mkdir -p "$ARTIFACT_ROOT"
+                        cat > "$ARTIFACT_ROOT/summary.tsv" <<'TSV'
+                        class\tport\tqueue_id\trate_bps\texit_status\tverdict\tmean_observed_cov\tmax_observed_cov\tstdev_observed_cov\tavg_mbps\tavg_rate_utilization\tavg_cstruct\tmean_gap\tmax_gap\tstarved_flows\tper_run_verdicts
+                        q8-iperf-18g\t5208\t8\t18000000000\t0\tPASS\t0.1\t0.1\t0\t1000\t0.1\t0.1\t0\t0\t0\tPASS
+                        TSV
+                        """
+                    ),
+                )
+                _, incus_log = self._make_fake_incus_with_snapshot(
+                    tmp_path, snapshot_json
+                )
+                env = {
+                    **os.environ,
+                    "PATH": f"{tmp_path}:{os.environ['PATH']}",
+                    "APPLY_COS_CONFIG": str(fakes["fake_apply"]),
+                    "APPLY_LOG": str(fakes["apply_log"]),
+                    "ARTIFACT_ROOT": str(fakes["artifact_root"]),
+                    "METRICS_URL": "http://127.0.0.1:8080/metrics",
+                    "SWEEP": str(fakes["fake_sweep"]),
+                    "INCUS_LOG": str(incus_log),
+                    **extra,
+                }
+                env.pop("BPFRX_CLUSTER_ENV", None)
+                env.pop("TARGET_VM", None)
+                result = subprocess.run(
+                    [str(HEADROOM)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(
+                    sweep_idx_log.read_text(encoding="utf-8").splitlines(),
+                    [want_idx, want_idx],
+                )
+                summary_md = (fakes["artifact_root"] / "summary.md").read_text(
+                    encoding="utf-8"
+                )
+                self.assertIn(f"CoS ifindex: `{want_idx}`", summary_md)
+
+    def test_headroom_fails_closed_before_apply_when_ifindex_unresolvable_11769(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            fakes = self._make_headroom_fakes(tmp_path)
+            # Active primary answers, but userspace-dp.json is empty {}.
+            _, incus_log = self._make_fake_incus_detecting_fw1(tmp_path)
+            env = {
+                **os.environ,
+                "PATH": f"{tmp_path}:{os.environ['PATH']}",
+                "APPLY_COS_CONFIG": str(fakes["fake_apply"]),
+                "APPLY_LOG": str(fakes["apply_log"]),
+                "ARTIFACT_ROOT": str(fakes["artifact_root"]),
+                "COS_IFINDEX": "auto",
+                "METRICS_URL": "http://127.0.0.1:8080/metrics",
+                "SWEEP": str(fakes["fake_sweep"]),
+                "INCUS_LOG": str(incus_log),
+            }
+            env.pop("BPFRX_CLUSTER_ENV", None)
+            env.pop("TARGET_VM", None)
+            result = subprocess.run(
+                [str(HEADROOM)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn(
+                "COS_GATE fairness-cos-throughput-headroom VOID reason=cos-ifindex-unresolved",
+                result.stdout,
+            )
+            self.assertFalse(
+                fakes["apply_log"].exists(),
+                "apply-cos-config ran despite unresolvable COS_IFINDEX",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

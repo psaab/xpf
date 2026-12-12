@@ -464,3 +464,169 @@ for rg, n, st in parse_cluster_status(sys.stdin.read()):
 	fi
 	printf '%s\n' "$node"
 }
+
+# ===========================================================================
+# #11769: dynamic CoS egress ifindex resolution for fairness harnesses.
+#
+# Hardcoding COS_IFINDEX=5 in the Makefile broke live loss-cluster runs
+# whenever the active primary's Linux/synthetic ifindex differed or forward
+# traffic exited reth0.80 instead of reverse reth1.0. These helpers resolve
+# the live egress ifindex from the active primary's /run/xpf/userspace-dp.json
+# (which always carries snapshot.interfaces even on a 0-packet idle cluster
+# before status.cos_interfaces lazily materializes, and preserves synthetic
+# logical ifindexes for bondless RETH VLAN units) and fail closed on any
+# missing, unconfigured, unreadable, or ambiguous state.
+
+# cos_default_iface [reverse_flag]
+#
+# Return the canonical CoS egress interface for the iperf3 direction:
+#   non-empty reverse flag (e.g. -R, WAN -> LAN) -> reth1.0
+#   empty reverse flag (forward, LAN -> WAN)     -> reth0.80
+cos_default_iface() {
+	if [[ -n "${1:-}" ]]; then
+		printf 'reth1.0\n'
+	else
+		printf 'reth0.80\n'
+	fi
+}
+
+# cos_ifindex_is_auto <value>
+#
+# True (rc 0) when COS_IFINDEX requests dynamic resolution (unset/empty or
+# "auto", case-insensitive).
+cos_ifindex_is_auto() {
+	case "${1,,}" in
+		""|auto) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+# cos_ifindex_validate <value>
+#
+# True (rc 0) when <value> is a canonical positive decimal ifindex (>= 1).
+cos_ifindex_validate() {
+	[[ "${1:-}" =~ ^[1-9][0-9]*$ ]]
+}
+
+# cos_resolve_ifindex [--require-cos] <vm> <iface> [status_path]
+#
+# Resolve <iface> (Junos name such as reth0.80/reth1.0 or Linux netdev name
+# such as ge-0-0-2.80/ge-0-0-1) to its unique positive integer ifindex on <vm>
+# by reading <status_path> (default: $DATAPLANE_STATUS_PATH or
+# /run/xpf/userspace-dp.json) via `incus exec`.
+#
+# Exit codes (stdout is empty on any non-zero exit so callers cannot consume a
+# partial value):
+#   0  prints the resolved positive integer ifindex
+#   1  incus/python3 unavailable, status unreadable/invalid, interface absent,
+#      or ambiguous conflicting ifindexes
+#   3  --require-cos was requested and <iface> resolved uniquely in
+#      snapshot.interfaces, but no row on that ifindex has a CoS scheduler-map
+#      or shaping rate configured
+cos_resolve_ifindex() {
+	local require_cos=0
+	if [[ "${1:-}" == "--require-cos" ]]; then
+		require_cos=1
+		shift
+	fi
+	local vm="${1:-}"
+	local iface="${2:-}"
+	local status_path="${3:-${DATAPLANE_STATUS_PATH:-/run/xpf/userspace-dp.json}}"
+
+	[[ -n "$vm" && -n "$iface" && -n "$status_path" ]] || return 1
+	command -v incus >/dev/null 2>&1 || return 1
+	command -v python3 >/dev/null 2>&1 || return 1
+
+	local json
+	if ! json="$(incus exec "$vm" -- cat "$status_path" 2>/dev/null)" || [[ -z "$json" ]]; then
+		return 1
+	fi
+
+	local resolved rc=0
+	resolved="$(printf '%s' "$json" | python3 -c '
+import json
+import sys
+
+want = sys.argv[1].strip()
+require_cos = sys.argv[2] == "1"
+if not want:
+    raise SystemExit(1)
+
+try:
+    doc = json.load(sys.stdin)
+except (ValueError, OSError):
+    raise SystemExit(1)
+
+if not isinstance(doc, dict):
+    raise SystemExit(1)
+
+def valid_ifindex(val):
+    return isinstance(val, int) and not isinstance(val, bool) and val > 0
+
+def row_has_cos(row):
+    sched = row.get("cos_scheduler_map")
+    if isinstance(sched, str) and sched.strip():
+        return True
+    rate = row.get("cos_shaping_rate_bytes_per_sec")
+    if isinstance(rate, int) and not isinstance(rate, bool) and rate > 0:
+        return True
+    rate_alt = row.get("cos_shaping_rate_bps")
+    if isinstance(rate_alt, int) and not isinstance(rate_alt, bool) and rate_alt > 0:
+        return True
+    return False
+
+snapshot = doc.get("snapshot")
+if isinstance(snapshot, dict) and isinstance(snapshot.get("interfaces"), list):
+    ifaces = snapshot["interfaces"]
+    by_name = set()
+    by_linux = set()
+    cos_ifindexes = set()
+    for row in ifaces:
+        if not isinstance(row, dict):
+            continue
+        idx = row.get("ifindex")
+        if not valid_ifindex(idx):
+            continue
+        if row_has_cos(row):
+            cos_ifindexes.add(idx)
+        if row.get("name") == want:
+            by_name.add(idx)
+        if row.get("linux_name") == want:
+            by_linux.add(idx)
+    matches = by_name if by_name else by_linux
+    if len(matches) == 1:
+        got = next(iter(matches))
+        if require_cos and got not in cos_ifindexes:
+            raise SystemExit(3)
+        print(got)
+        raise SystemExit(0)
+    if len(matches) > 1:
+        raise SystemExit(1)
+
+status = doc.get("status")
+if not isinstance(status, dict):
+    status = doc
+cos_ifaces = status.get("cos_interfaces")
+if isinstance(cos_ifaces, list):
+    by_cos = set()
+    for row in cos_ifaces:
+        if not isinstance(row, dict):
+            continue
+        idx = row.get("ifindex")
+        if not valid_ifindex(idx):
+            continue
+        if row.get("interface_name") == want:
+            by_cos.add(idx)
+    if len(by_cos) == 1:
+        print(next(iter(by_cos)))
+        raise SystemExit(0)
+
+raise SystemExit(1)
+' "$iface" "$require_cos")" || rc=$?
+
+	if [[ "$rc" -ne 0 ]]; then
+		return "$rc"
+	fi
+	cos_ifindex_validate "$resolved" || return 1
+	printf '%s\n' "$resolved"
+}

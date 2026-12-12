@@ -33,6 +33,7 @@ REVERSE=${REVERSE--R}
 METRICS_URL=${METRICS_URL:-http://127.0.0.1:8080/metrics}
 IFACE=${IFACE:-ge-0-0-2}
 COS_IFINDEX=${COS_IFINDEX:-}
+COS_IFACE=${COS_IFACE:-}
 CLASS_FILTER=${CLASS_FILTER:-}
 SAMPLES=${SAMPLES:-3}
 SAMPLE_COOLDOWN_SEC=${SAMPLE_COOLDOWN_SEC:-10}
@@ -89,8 +90,34 @@ DATAPLANE_STATS_CMD=${DATAPLANE_STATS_CMD:-"cli -c 'show chassis cluster data-pl
 DATAPLANE_CAPTURE_TIMEOUT_SEC=${DATAPLANE_CAPTURE_TIMEOUT_SEC:-20}
 readonly INFRA_EXIT_STATUS=2
 
-if [[ -z "$COS_IFINDEX" ]]; then
-    echo "fairness-cos-class-sweep: COS_IFINDEX is required for the shaped egress interface" >&2
+resolved_cos_iface="${COS_IFACE:-$(cos_default_iface "$REVERSE")}"
+if cos_ifindex_is_auto "$COS_IFINDEX"; then
+    resolve_vm="$DATAPLANE_VM"
+    if [[ -z "$resolve_vm" ]]; then
+        if ! resolve_vm="$(active_fw_detect "${DATAPLANE_VM_CANDIDATES[@]}")"; then
+            echo "fairness-cos-class-sweep: unable to detect the active primary firewall to resolve COS_IFINDEX for $resolved_cos_iface (tried: ${DATAPLANE_VM_CANDIDATES[*]}); set COS_IFINDEX explicitly" >&2
+            cos_gate_void cos-ifindex-unresolved
+            exit 2
+        fi
+        DATAPLANE_VM="$resolve_vm"
+    fi
+    resolved_ifindex="$(cos_resolve_ifindex --require-cos "$resolve_vm" "$resolved_cos_iface" "$DATAPLANE_STATUS_PATH")"
+    resolve_rc=$?
+    if [[ "$resolve_rc" -eq 0 ]] && cos_ifindex_validate "$resolved_ifindex"; then
+        COS_IFINDEX="$resolved_ifindex"
+        echo "fairness-cos-class-sweep: resolved COS_IFINDEX=$COS_IFINDEX for $resolved_cos_iface on $resolve_vm" >&2
+    elif [[ "$resolve_rc" -eq 3 ]]; then
+        echo "fairness-cos-class-sweep: interface $resolved_cos_iface on $resolve_vm has no CoS scheduler-map/shaping-rate configured in $DATAPLANE_STATUS_PATH (apply --symmetric for reverse sweeps, or set REVERSE= / COS_IFACE=reth0.80 for forward sweeps)" >&2
+        cos_gate_void cos-not-configured
+        exit 2
+    else
+        echo "fairness-cos-class-sweep: unable to resolve COS_IFINDEX for $resolved_cos_iface from $resolve_vm:$DATAPLANE_STATUS_PATH; set COS_IFINDEX explicitly" >&2
+        cos_gate_void cos-ifindex-unresolved
+        exit 2
+    fi
+elif ! cos_ifindex_validate "$COS_IFINDEX"; then
+    echo "fairness-cos-class-sweep: invalid COS_IFINDEX: $COS_IFINDEX (expected positive integer or 'auto')" >&2
+    cos_gate_void cos-ifindex-invalid
     exit 2
 fi
 if [[ ! -x "$HARNESS" ]]; then
@@ -221,7 +248,7 @@ else
 fi
 {
     printf 'target_v4=%s\n' "$TARGET"
-    printf 'metrics_url=%s\ncos_ifindex=%s\n' "$METRICS_URL" "$COS_IFINDEX"
+    printf 'metrics_url=%s\ncos_ifindex=%s\ncos_iface=%s\n' "$METRICS_URL" "$COS_IFINDEX" "$resolved_cos_iface"
     printf 'lan_generator=%s\n' "$CLUSTER_LAN_HOST"
     printf 'iperf_launch_args=%s %s %s %s\n' \
         "${IPERF_LAUNCH_ARG_0:-}" "${IPERF_LAUNCH_ARG_1:-}" \
