@@ -1186,6 +1186,166 @@ run_gate
 assert_judged VOID 'negative retransmit count fails closed to VOID' 'invalid/no-flow single-v4-reverse'
 ok 'negative retransmit count emits VOID'
 
+# 10. #19043 review hardening cases:
+# (a) Median/Q3 tie is NOT WORSE (strictly greater required on both):
+setup_window retr-tie-median-not-worse valid full
+write_custom_summary "$PR/throughput/summary.tsv" "0,0,0,0" "1000,2000,3000,5000,6000" "1000,2000,4000,4000,5000"
+write_custom_summary "$CONTROL/throughput/summary.tsv" "0,0,0,0" "1000,2000,3000,4000,5000" "1000,2000,3000,4000,5000"
+run_gate
+assert_judged PASS 'median tie (higher Q3) and Q3 tie (higher median) are both NOT WORSE' 'per_run_worse=false'
+ok 'median/Q3 ties are NOT WORSE under strict > inequality'
+
+# (b) Missing family in pair 2 -> VOID:
+setup_window retr-repeat-missing-family valid full
+setup_repeat_dirs
+grep -v '^multi-v6-' "$PR2/throughput/summary.tsv" >"$PR2/throughput/summary.tsv.tmp"
+mv "$PR2/throughput/summary.tsv.tmp" "$PR2/throughput/summary.tsv"
+run_gate_repeat
+assert_judged VOID 'missing multi-v6 family in pair 2 fails closed to VOID' 'repeat PR: missing iperf cells'
+ok 'missing family in pair-2 summary emits VOID'
+
+# (c) Aliased / duplicate cell directories rejected pre-verdict (exit 77, no shard):
+setup_window retr-alias-repeat-pr-eq-pr valid full
+setup_repeat_dirs
+if XPF_LEDGER="$LEDGER" XPF_GATE_ID="xpf-compare-gate-selftest" \
+	bash "$COMPARE_GATE_SCRIPT" "$PR_ROOT" "$T/fixture.deb" "$VERSION" "$BUILD_SHA" \
+	"$RUNTIME_VERSION" "$BASE" "$PR" "$CONTROL" "$OUT" "$PR" "$CONTROL2" >"$RUN/stdout" 2>"$RUN/stderr"; then
+	GATE_RC=0
+else
+	GATE_RC=$?
+fi
+assert_rejected_before_verdict 'aliased pair-2 dir (repeat_pr == pr)'
+
+setup_window retr-alias-repeat-ctrl-eq-pr valid full
+setup_repeat_dirs
+if XPF_LEDGER="$LEDGER" XPF_GATE_ID="xpf-compare-gate-selftest" \
+	bash "$COMPARE_GATE_SCRIPT" "$PR_ROOT" "$T/fixture.deb" "$VERSION" "$BUILD_SHA" \
+	"$RUNTIME_VERSION" "$BASE" "$PR" "$CONTROL" "$OUT" "$PR2" "$PR" >"$RUN/stdout" 2>"$RUN/stderr"; then
+	GATE_RC=0
+else
+	GATE_RC=$?
+fi
+assert_rejected_before_verdict 'aliased pair-2 dir (repeat_control == pr)'
+
+setup_window retr-alias-repeat-ctrl-symlink valid full
+setup_repeat_dirs
+ln -s "$CONTROL" "$RUN/control2-link"
+if XPF_LEDGER="$LEDGER" XPF_GATE_ID="xpf-compare-gate-selftest" \
+	bash "$COMPARE_GATE_SCRIPT" "$PR_ROOT" "$T/fixture.deb" "$VERSION" "$BUILD_SHA" \
+	"$RUNTIME_VERSION" "$BASE" "$PR" "$CONTROL" "$OUT" "$PR2" "$RUN/control2-link" >"$RUN/stdout" 2>"$RUN/stderr"; then
+	GATE_RC=0
+else
+	GATE_RC=$?
+fi
+assert_rejected_before_verdict 'aliased pair-2 dir (symlink repeat_control -> control)'
+
+# (d) Control deployed-identity.txt validation:
+MASTER_SHA_A=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+MASTER_SHA_B=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+CTRL_RUN_SHA=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+CTRL_HELPER_SHA=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+write_control_identity() {
+	local out="$1" sha="$2" ver="${3:-9.9.0+gmaster}"
+	{
+		printf 'node0=%s source_sha=%s manifest_sha=%s running_sha=%s cli_sha=%s helper_sha=%s deb_version=%s xpfd_version=working-%s\n' \
+			"$NODE0_REF" "$sha" "$CTRL_RUN_SHA" "$CTRL_RUN_SHA" "$CLI_SHA" "$CTRL_HELPER_SHA" "$ver" "$ver"
+		printf 'node1=%s source_sha=%s manifest_sha=%s running_sha=%s cli_sha=%s helper_sha=%s deb_version=%s xpfd_version=working-%s\n' \
+			"$NODE1_REF" "$sha" "$CTRL_RUN_SHA" "$CTRL_RUN_SHA" "$CLI_SHA" "$CTRL_HELPER_SHA" "$ver" "$ver"
+	} >"$out"
+}
+
+setup_window retr-ctrl-id-valid valid full
+setup_repeat_dirs
+write_control_identity "$CONTROL/deployed-identity.txt" "$MASTER_SHA_A" "9.9.0+gctrl1"
+write_control_identity "$CONTROL2/deployed-identity.txt" "$MASTER_SHA_A" "9.9.1+gctrl2"
+run_gate_repeat
+assert_judged PASS 'matching non-PR master control identities across both pairs PASS'
+ok 'valid matching master control identities across both pairs PASS'
+
+setup_window retr-ctrl-id-matches-pr valid full
+write_control_identity "$CONTROL/deployed-identity.txt" "$BUILD_SHA"
+run_gate
+assert_rejected_before_verdict 'control deployed-identity source_sha == PR_SHA'
+
+setup_window retr-ctrl-id-mismatch-across-pairs valid full
+setup_repeat_dirs
+write_control_identity "$CONTROL/deployed-identity.txt" "$MASTER_SHA_A"
+write_control_identity "$CONTROL2/deployed-identity.txt" "$MASTER_SHA_B"
+run_gate_repeat
+assert_rejected_before_verdict 'control2 source_sha != control1 source_sha'
+
+setup_window retr-ctrl-id-asymmetric valid full
+setup_repeat_dirs
+write_control_identity "$CONTROL/deployed-identity.txt" "$MASTER_SHA_A"
+run_gate_repeat
+assert_rejected_before_verdict 'control deployed-identity present on pair 1 only in 2-arm mode'
+
+# (e) Collapsed pair-2 PR throughput median FAILs even when pair-2 retransmits clear pair 1:
+setup_window retr-repeat-collapsed-throughput valid full
+setup_repeat_dirs
+write_custom_summary "$PR/throughput/summary.tsv" "0,0,0,0" "8000,9000,10000,11000,12000" "1000,1000,1000,1000,1000"
+write_custom_summary "$CONTROL/throughput/summary.tsv" "0,0,0,0" "1000,1500,2000,2500,3000" "1000,1000,1000,1000,1000"
+write_custom_summary "$PR2/throughput/summary.tsv" "0,0,0,0" "1000,1200,1400,1600,1800" "1000,1000,1000,1000,1000"
+write_custom_summary "$CONTROL2/throughput/summary.tsv" "0,0,0,0" "1000,1500,2000,2500,3000" "1000,1000,1000,1000,1000"
+python3 - "$PR2/throughput/summary.tsv" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+lines = []
+for line in p.read_text().splitlines():
+    if line.startswith("multi-v4-"):
+        cols = line.split("\t")
+        cols[2] = "500"
+        line = "\t".join(cols)
+    lines.append(line)
+p.write_text("\n".join(lines) + "\n")
+PY
+run_gate_repeat
+assert_judged FAIL 'collapsed pair-2 PR throughput median FAILs despite cleared retransmits' 'multi-v4: repeat PR median 500 is more than 10% below baseline 1000'
+grep -qF 'multi-v4: retransmits PASS (variance cleared by 2-arm pooled check;' "$OUT/gate-decision.txt" || fail 'retransmits PASS log wording missing'
+ok 'collapsed pair-2 PR throughput median FAILs and logs non-misleading retransmits PASS wording'
+
+# (f) Empty retransmits field, duplicate cell names, stray repeat deb env, and repeat control post-health VOID:
+setup_window retr-empty-field-void valid full
+python3 - "$PR/throughput/summary.tsv" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+lines = []
+for line in p.read_text().splitlines():
+    if line.startswith("multi-v4-r1\t"):
+        cols = line.split("\t")
+        cols[4] = ""
+        line = "\t".join(cols)
+    lines.append(line)
+p.write_text("\n".join(lines) + "\n")
+PY
+run_gate
+assert_judged VOID 'empty retransmits field fails closed to VOID' 'missing/empty retransmits for multi-v4-r1'
+ok 'empty retransmits field emits VOID'
+
+setup_window retr-duplicate-cell-void valid full
+printf 'multi-v4-r1\t0\t1000\t1000\t1\n' >>"$PR/throughput/summary.tsv"
+run_gate
+assert_judged VOID 'duplicate cell row in summary.tsv fails closed to VOID' "duplicate iperf cells ['multi-v4-r1']"
+ok 'duplicate cell row in summary.tsv emits VOID'
+
+setup_window retr-stray-repeat-deb-env valid full
+if XPF_LEDGER="$LEDGER" XPF_GATE_ID="xpf-compare-gate-selftest" \
+	XPF_REPEAT_PR_DEB="$T/fixture-repeat.deb" XPF_REPEAT_PR_DEB_VERSION="$VERSION2" \
+	bash "$COMPARE_GATE_SCRIPT" "$PR_ROOT" "$T/fixture.deb" "$VERSION" "$BUILD_SHA" \
+	"$RUNTIME_VERSION" "$BASE" "$PR" "$CONTROL" "$OUT" >"$RUN/stdout" 2>"$RUN/stderr"; then
+	GATE_RC=0
+else
+	GATE_RC=$?
+fi
+assert_rejected_before_verdict 'XPF_REPEAT_PR_DEB/VERSION set without pair-2 repeat dirs'
+
+setup_window retr-repeat-ctrl-post-health-void valid full
+setup_repeat_dirs
+printf 'post_health_rc=1\n' >"$CONTROL2/post-health-result.txt"
+run_gate_repeat
+assert_judged VOID 'repeat control non-zero post-health fails closed to VOID' 'repeat fresh master control post-throughput forwarding health did not pass'
+ok 'repeat control non-zero post-health emits VOID'
+
 # Prove case 3 is RED against the pre-fix ephemeral comparator when it is
 # available: the old implementation computes/prints verdict=FAIL from this
 # same incident-shaped identity, then aborts when it indexes empty ids[0].

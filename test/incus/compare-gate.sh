@@ -78,6 +78,10 @@ if [[ -n "$REPEAT_PR_DEB" && -z "$REPEAT_PR_DEB_VERSION" ]] || [[ -z "$REPEAT_PR
 	echo "XPF_REPEAT_PR_DEB and XPF_REPEAT_PR_DEB_VERSION must be set together" >&2
 	exit 77
 fi
+if [[ -z "$REPEAT_PR_OUT" ]] && [[ -n "$REPEAT_PR_DEB" || -n "$REPEAT_PR_DEB_VERSION" ]]; then
+	echo "XPF_REPEAT_PR_DEB and XPF_REPEAT_PR_DEB_VERSION require repeat_pr_out and repeat_control_out" >&2
+	exit 77
+fi
 if [[ -n "$REPEAT_PR_OUT" && -z "$REPEAT_PR_DEB" ]]; then
 	REPEAT_PR_DEB="$PR_DEB"
 	REPEAT_PR_DEB_VERSION="$PR_DEB_VERSION"
@@ -88,6 +92,34 @@ if [[ -z "$GATE_ID" ]]; then
 	exit 2
 fi
 mkdir -p "$OUT"
+
+# Reject aliased or duplicate cell directories pre-verdict so a caller cannot
+# reuse pair 1 or PR artifacts as pair 2 or control evidence.
+if ! python3 -I - "$BASELINE_OUT" "$PR_OUT" "$CONTROL_OUT" "$REPEAT_PR_OUT" "$REPEAT_CONTROL_OUT" <<'PY'
+import pathlib, sys
+
+labeled = [
+    ("baseline", sys.argv[1]),
+    ("pr", sys.argv[2]),
+    ("control", sys.argv[3]),
+]
+if sys.argv[4] or sys.argv[5]:
+    labeled.extend([
+        ("repeat_pr", sys.argv[4]),
+        ("repeat_control", sys.argv[5]),
+    ])
+seen = {}
+for label, raw in labeled:
+    resolved = pathlib.Path(raw).resolve()
+    if resolved in seen:
+        raise SystemExit(
+            f"aliased cell directories: {label} and {seen[resolved]} both resolve to {resolved}"
+        )
+    seen[resolved] = label
+PY
+then
+	exit 77
+fi
 
 export BPFRX_CLUSTER_ENV=test/incus/loss-userspace-cluster.env
 source "$PR_ROOT/test/incus/cluster-env.sh"
@@ -104,9 +136,8 @@ fi
 # binaries here. Every failure below exits before the verdict section
 # runs, so no `verdict=` line and no ledger shard can escape ahead of
 # the attestation they would claim.
-validate_pr_identity() {
-	local label="$1" cell_out="$2" deb="$3" deb_version="$4" expected_sha="$5"
-	local identity="$cell_out/deployed-identity.txt"
+parse_deployed_identity() {
+	local label="$1" identity="$2"
 	if [[ ! -s "$identity" ]]; then
 		echo "missing $label deployed identity evidence: $identity" >&2
 		exit 77
@@ -168,10 +199,17 @@ PY
 		echo "$label deployed identity evidence must yield exactly two node records" >&2
 		exit 77
 	fi
-	local run_sha0 run_helper0 running_version0 runtime_sha0
-	local run_sha1 run_helper1 running_version1 runtime_sha1
-	IFS=$'\t' read -r run_sha0 run_helper0 running_version0 runtime_sha0 <<<"${ids[0]}"
-	IFS=$'\t' read -r run_sha1 run_helper1 running_version1 runtime_sha1 <<<"${ids[1]}"
+	IFS=$'\t' read -r PARSED_RUN_SHA0 PARSED_RUN_HELPER0 PARSED_DEB_VERSION0 PARSED_SOURCE_SHA0 <<<"${ids[0]}"
+	IFS=$'\t' read -r PARSED_RUN_SHA1 PARSED_RUN_HELPER1 PARSED_DEB_VERSION1 PARSED_SOURCE_SHA1 <<<"${ids[1]}"
+}
+
+validate_pr_identity() {
+	local label="$1" cell_out="$2" deb="$3" deb_version="$4" expected_sha="$5"
+	parse_deployed_identity "$label" "$cell_out/deployed-identity.txt"
+	local run_sha0="$PARSED_RUN_SHA0" run_helper0="$PARSED_RUN_HELPER0"
+	local running_version0="$PARSED_DEB_VERSION0" runtime_sha0="$PARSED_SOURCE_SHA0"
+	local run_sha1="$PARSED_RUN_SHA1" run_helper1="$PARSED_RUN_HELPER1"
+	local running_version1="$PARSED_DEB_VERSION1" runtime_sha1="$PARSED_SOURCE_SHA1"
 
 	# The pinned deb is the ground truth for what should be running: both
 	# nodes' running and helper SHAs must equal the staged bytes inside it,
@@ -201,6 +239,23 @@ PY
 	VALIDATED_RUN_HELPER1="$run_helper1"
 }
 
+validate_control_identity() {
+	local label="$1" cell_out="$2" forbidden_sha="$3"
+	parse_deployed_identity "$label" "$cell_out/deployed-identity.txt"
+	if [[ "$PARSED_RUN_SHA0" != "$PARSED_RUN_SHA1" ||
+		"$PARSED_RUN_HELPER0" != "$PARSED_RUN_HELPER1" ||
+		"$PARSED_DEB_VERSION0" != "$PARSED_DEB_VERSION1" ||
+		"$PARSED_SOURCE_SHA0" != "$PARSED_SOURCE_SHA1" ]]; then
+		echo "$label identity evidence disagrees between node0 and node1" >&2
+		exit 77
+	fi
+	if [[ "$PARSED_SOURCE_SHA0" == "$forbidden_sha" ]]; then
+		echo "$label identity source_sha matches PR_SHA ($forbidden_sha): control cannot be the PR build" >&2
+		exit 77
+	fi
+	VALIDATED_CONTROL_SOURCE_SHA="$PARSED_SOURCE_SHA0"
+}
+
 validate_pr_identity "PR" "$PR_OUT" "$PR_DEB" "$PR_DEB_VERSION" "$PR_SHA"
 pr_xpfd_sha="$VALIDATED_XPFD_SHA"
 pr_helper_sha="$VALIDATED_HELPER_SHA"
@@ -210,6 +265,28 @@ pr_run_helper0="$VALIDATED_RUN_HELPER0"
 pr_run_helper1="$VALIDATED_RUN_HELPER1"
 if [[ -n "$REPEAT_PR_OUT" ]]; then
 	validate_pr_identity "repeat PR" "$REPEAT_PR_OUT" "$REPEAT_PR_DEB" "$REPEAT_PR_DEB_VERSION" "$PR_SHA"
+fi
+
+ctrl1_has_id=0
+[[ -e "$CONTROL_OUT/deployed-identity.txt" ]] && ctrl1_has_id=1
+ctrl2_has_id=0
+if [[ -n "$REPEAT_CONTROL_OUT" && -e "$REPEAT_CONTROL_OUT/deployed-identity.txt" ]]; then
+	ctrl2_has_id=1
+fi
+if [[ -n "$REPEAT_CONTROL_OUT" && "$ctrl1_has_id" -ne "$ctrl2_has_id" ]]; then
+	echo "control deployed-identity.txt must be present on both control dirs or neither in 2-arm mode" >&2
+	exit 77
+fi
+if [[ "$ctrl1_has_id" -eq 1 ]]; then
+	validate_control_identity "fresh master control" "$CONTROL_OUT" "$PR_SHA"
+	ctrl1_source_sha="$VALIDATED_CONTROL_SOURCE_SHA"
+	if [[ "$ctrl2_has_id" -eq 1 ]]; then
+		validate_control_identity "repeat fresh master control" "$REPEAT_CONTROL_OUT" "$PR_SHA"
+		if [[ "$VALIDATED_CONTROL_SOURCE_SHA" != "$ctrl1_source_sha" ]]; then
+			echo "repeat fresh master control source_sha ($VALIDATED_CONTROL_SOURCE_SHA) differs from pair-1 control ($ctrl1_source_sha)" >&2
+			exit 77
+		fi
+	fi
 fi
 
 # ── Verdict ───────────────────────────────────────────────────────────
@@ -270,14 +347,30 @@ def read_summary(cell,name):
         return {}
     try:
         rows=list(csv.DictReader(path.open(),delimiter='\t'))
-        d={r['cell']:r for r in rows}
+        d={}
+        dups=[]
+        for r in rows:
+            cell_name=r.get('cell')
+            if not cell_name:
+                voids.append(f'{name}: empty cell name in {path}')
+                continue
+            if cell_name in d:
+                dups.append(cell_name)
+            else:
+                d[cell_name]=r
+        if dups:
+            voids.append(f'{name}: duplicate iperf cells {sorted(set(dups))}')
         missing=expected-d.keys()
         if missing:
             voids.append(f'{name}: missing iperf cells {sorted(missing)}')
         for n in expected & d.keys():
             r=d[n]
-            if int(r['command_rc'])!=0 or int(r['receiver_bps'])<=0 or int(r['receiver_bytes'])<=0 or int(r['retransmits'])<0:
-                voids.append(f'{name}: invalid/no-flow {n} rc={r["command_rc"]} receiver_bps={r["receiver_bps"]} bytes={r["receiver_bytes"]} retransmits={r["retransmits"]}')
+            raw_retr=r.get('retransmits')
+            if raw_retr is None or raw_retr.strip()=='':
+                voids.append(f'{name}: missing/empty retransmits for {n}')
+                continue
+            if int(r['command_rc'])!=0 or int(r['receiver_bps'])<=0 or int(r['receiver_bytes'])<=0 or int(raw_retr)<0:
+                voids.append(f'{name}: invalid/no-flow {n} rc={r["command_rc"]} receiver_bps={r["receiver_bps"]} bytes={r["receiver_bytes"]} retransmits={raw_retr}')
         return d
     except Exception as e:
         voids.append(f'{name}: cannot parse {path}: {e}')
@@ -618,6 +711,9 @@ if not voids:
         repeat_pr_post_health=rc_file(repeat_pr,'post-health-result.txt')
         if not voids and repeat_pr_post_health!=0:
             issues.append('repeat PR post-throughput forwarding health failed')
+    if not voids and has_repeat and (repeat_control/'post-health-result.txt').exists():
+        if rc_file(repeat_control,'post-health-result.txt')!=0:
+            voids.append('repeat fresh master control post-throughput forwarding health did not pass')
 
 lines=[]
 if not voids:
@@ -682,6 +778,10 @@ if not voids:
             c2_vals=[int(c2[n]['retransmits']) for n in names]
             p2med=int(statistics.median(int(p2[n]['receiver_bps']) for n in names))
             c2med=int(statistics.median(int(c2[n]['receiver_bps']) for n in names))
+            if p2med*100 < bmed*90:
+                issues.append(f'multi-v{v}: repeat PR median {p2med} is more than 10% below baseline {bmed}')
+            elif p2med*100 < c2med*90:
+                issues.append(f'multi-v{v}: repeat PR median {p2med} is more than 10% below repeat fresh master control {c2med}')
             m_pooled=c1_vals+c2_vals
             worse1_pool,(_,_,pool_m,pool_q)=is_worse(p1_vals,m_pooled)
             worse2_pool,(pm2,pq2,_,_)=is_worse(p2_vals,m_pooled)
@@ -704,7 +804,7 @@ if not voids:
                 )
             elif worse_p1 or worse1_pool or worse2_pool:
                 lines.append(
-                    f'multi-v{v}: PASS (variance cleared by 2-arm pooled check; '
+                    f'multi-v{v}: retransmits PASS (variance cleared by 2-arm pooled check; '
                     f'M_pooled N=10 med/Q3 {fmt_num(pool_m)}/{fmt_num(pool_q)}, '
                     f'P1 worse={str(worse1_pool).lower()}, P2 worse={str(worse2_pool).lower()})'
                 )

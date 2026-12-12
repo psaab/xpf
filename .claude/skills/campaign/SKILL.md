@@ -1109,19 +1109,16 @@ For each PR an agent opens:
    measurement always follows a config reset so prior-PR state cannot
    leak in.
    - Connectivity + single-stream cells (4: v4/v6 × push/reverse):
-     PASS iff traffic flows and single-stream retransmits clear
-     `docs/close-all-issues-plan.md` §6.4 (a single exceedance is not an
-     unconditional blocker; it must reproduce on the same leg in the
-     paired same-window repeat against fresh master control to FAIL).
-     Single-stream throughput is not rate-gated (per-CPU caps make it a
-     connectivity check, not a perf check).
+     PASS iff traffic flows and single-stream retransmits pass
+     `docs/close-all-issues-plan.md` §6.4. Single-stream throughput is
+     not rate-gated (per-CPU caps make it a connectivity check, not a
+     perf check).
    - Multi-stream throughput cell (`-P 12 -t 10 -R`, v4 and v6):
      run 5× per head per family. For each family, BLOCK if the PR
      five-run median is more than 10% below the same-cluster master's
      five-run median, regardless of how many individual runs are
-     below that median; retransmit judging follows the per-run + 2-arm
-     pooled rule in `docs/close-all-issues-plan.md` §6.4 (do not fail on
-     a single N=5 sum exceedance).
+     below that median; retransmit judging follows
+     `docs/close-all-issues-plan.md` §6.4.
      Do not waive a median regression because of run consistency or
      a 10–15% noise/retry clause. The accepted tradeoff is possible
      false-blocking on a degraded-lab day; the 10% median tolerance

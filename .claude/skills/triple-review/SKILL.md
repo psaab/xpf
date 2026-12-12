@@ -423,16 +423,18 @@ done
 **Required pass criteria:**
 - Pass A (CoS disabled):
   - **Single-stream baselines** (4 cells, v4/v6 × push/rev): connectivity
-    confirmed and **0 retrans**. *Single-stream throughput is NOT held to
-    line rate — on this lab it caps at ~6-7 Gbps per flow due to per-CPU
-    AF_XDP processing limits, which is normal.*
+    confirmed; retransmits judged per `docs/close-all-issues-plan.md`
+    §6.4. *Single-stream throughput is NOT held to line rate — on this lab
+    it caps at ~6-7 Gbps per flow due to per-CPU AF_XDP processing limits,
+    which is normal.*
   - **Multi-stream `-P 12 -R` reproducers** (2 cells, v4 + v6): **line
-    rate with 0 retrans.** This is where the line-rate gate lives.
-    *A reverse cap here with healthy push is a TX-path regression —
-    block on this.*
-- Pass B (CoS enabled): all 24 per-class measurements pass with 0 retrans
-  *for unshaped classes*. Shaped classes (e.g. iperf-a at 1 Gb/s) should
-  hit their shape rate cleanly with ECN marks but no buffer drops.
+    rate** and retransmits per `docs/close-all-issues-plan.md` §6.4.
+    This is where the line-rate gate lives. *A reverse cap here with
+    healthy push is a TX-path regression — block on this.*
+- Pass B (CoS enabled): all 24 per-class measurements pass with
+  unshaped-class retransmits per `docs/close-all-issues-plan.md` §6.4.
+  Shaped classes (e.g. iperf-a at 1 Gb/s) should hit their shape rate
+  cleanly with ECN marks but no buffer drops.
 
 ## Step 7: Push the branch (no PR)
 
@@ -474,8 +476,8 @@ Plan doc: docs/pr/<ISSUE>-<SLUG>/plan.md
   - [x] v4 reverse (`-R`): <Mbps>, <retrans> retrans
   - [x] v6 push: <Mbps>, <retrans> retrans against `$IPERF_TARGET6` (<address>)
   - [x] v6 reverse (`-R`): <Mbps>, <retrans> retrans
-  - [x] v4 multi-stream reverse: `iperf3 -P 12 -t 10 -R` — line rate, 0 retrans
-  - [x] v6 multi-stream reverse: `iperf3 -P 12 -t 10 -R` — line rate, 0 retrans
+  - [x] v4 multi-stream reverse: `iperf3 -P 12 -t 10 -R` — line rate, retrans per `docs/close-all-issues-plan.md` §6.4
+  - [x] v6 multi-stream reverse: `iperf3 -P 12 -t 10 -R` — line rate, retrans per `docs/close-all-issues-plan.md` §6.4
 - [x] **Pass B — CoS enabled** (per-class shaper + classifier)
   - [x] Per-class CoS smoke (5201-5206) v4+v6 push+reverse — all 24 measurements pass
   - [x] Shaped classes hit configured rate cleanly with ECN marks but no buffer drops
