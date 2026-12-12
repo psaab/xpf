@@ -873,19 +873,23 @@ func (m *Manager) applyCompiledSnapshot(
 				err:        fmt.Errorf("publish userspace HA state: %w", err),
 			}
 		}
-	} else if err := m.clearHelperHAStateWithDebtEnsureRetryLocked(); err != nil {
-		// Non-cluster node: ensure neither the manager nor the helper retains
-		// HA groups. seedHAGroupInventoryLocked already cleared m.haGroups
-		// above; this also clears any groups a prior clustered apply pushed to
-		// the helper (cluster->standalone live reconfig), which would otherwise
-		// keep the HAInactive transit-drop gate armed (Codex review #1928 Q3).
-		// On failure a retry debt is recorded (#5487); the status loop was
-		// started immediately after this snapshot was accepted, so it can
-		// reconcile the helper's HA state.
-		return result, &PublishedSnapshotTailError{
-			generation: snap.Generation,
-			stage:      "standalone HA clear",
-			err:        fmt.Errorf("clear userspace HA state: %w", err),
+		m.replayStandbyNeighborsLocked()
+	} else {
+		m.clearStandbyNeighborsCacheLocked()
+		if err := m.clearHelperHAStateWithDebtEnsureRetryLocked(); err != nil {
+			// Non-cluster node: ensure neither the manager nor the helper retains
+			// HA groups. seedHAGroupInventoryLocked already cleared m.haGroups
+			// above; this also clears any groups a prior clustered apply pushed to
+			// the helper (cluster->standalone live reconfig), which would otherwise
+			// keep the HAInactive transit-drop gate armed (Codex review #1928 Q3).
+			// On failure a retry debt is recorded (#5487); the status loop was
+			// started immediately after this snapshot was accepted, so it can
+			// reconcile the helper's HA state.
+			return result, &PublishedSnapshotTailError{
+				generation: snap.Generation,
+				stage:      "standalone HA clear",
+				err:        fmt.Errorf("clear userspace HA state: %w", err),
+			}
 		}
 	}
 	if err := m.syncDesiredForwardingStateLocked(); err != nil {

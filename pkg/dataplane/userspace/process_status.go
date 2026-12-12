@@ -407,10 +407,14 @@ func (m *Manager) syncSnapshotLocked() error {
 			}
 		} else {
 			m.pendingHAStateReplay = false
+			m.clearStandbyNeighborsCacheLocked()
 			if err := m.clearHelperHAStateWithDebtEnsureRetryLocked(); err != nil {
 				return fmt.Errorf("clear userspace HA state: %w", err)
 			}
 		}
+	}
+	if m.clusterHA && !m.pendingHAStateReplay {
+		m.replayStandbyNeighborsLocked()
 	}
 
 	return nil

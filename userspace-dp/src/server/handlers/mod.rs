@@ -690,6 +690,11 @@ pub(crate) fn handle_stream(
                 neighbor_replace,
                 &mut persist_state,
             ),
+            "sync_standby_neighbors" => neighbors::sync_standby(
+                &mut guard,
+                &request.standby_neighbor_rg_ids,
+                &request.standby_neighbors,
+            ),
             "bump_fib_generation" => {
                 // #18560: same grant as apply_snapshot above; a route-only
                 // bump carries no map pins, so the ctrl pin comes from the

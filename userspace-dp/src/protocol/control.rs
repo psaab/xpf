@@ -577,6 +577,24 @@ pub(crate) struct ControlRequest {
     pub neighbor_generation: u64,
     #[serde(rename = "neighbor_replace", default)]
     pub neighbor_replace: bool,
+    /// #18621: peer-synced unicast neighbors for standby RETH prefixes, carried
+    /// by the `sync_standby_neighbors` verb. Additive omitempty so all other
+    /// requests stay byte-identical.
+    #[serde(
+        rename = "standby_neighbors",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub standby_neighbors: Vec<NeighborSnapshot>,
+    /// #18621: authoritative list of standby RG IDs covered by
+    /// `standby_neighbors` (allowing an empty set to clear stale peer hints on
+    /// those RGs without touching other RGs).
+    #[serde(
+        rename = "standby_neighbor_rg_ids",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub standby_neighbor_rg_ids: Vec<i32>,
     #[serde(default)]
     pub fabrics: Option<Vec<FabricSnapshot>>,
 }

@@ -139,3 +139,117 @@ pub(super) fn update(
     }
     project_status(guard);
 }
+
+/// #18621: install peer-synced unicast neighbors for standby RETH prefixes into
+/// `dynamic_neighbors` as bounded `PEER_SYNCED` hints. Deliberately does NOT
+/// mutate `guard.snapshot.neighbors` and does NOT set `persist_state = true`.
+pub(super) fn sync_standby(
+    guard: &mut ServerState,
+    rg_ids: &[i32],
+    neighbors: &[NeighborSnapshot],
+) {
+    let mut resolved = Vec::with_capacity(neighbors.len());
+    for neigh in neighbors {
+        if neigh.ifindex <= 0 || neigh.mac.is_empty() {
+            continue;
+        }
+        let Ok(ip) = neigh.ip.parse::<std::net::IpAddr>() else {
+            continue;
+        };
+        if afxdp::neighbor_family_mismatch(&neigh.family, &ip) {
+            continue;
+        }
+        let Some(mac) = afxdp::parse_mac_str(&neigh.mac) else {
+            continue;
+        };
+        if !neigh.state.is_empty() && !afxdp::neighbor_state_usable_str(&neigh.state) {
+            continue;
+        }
+        resolved.push((neigh.ifindex, ip, afxdp::NeighborEntry { mac }));
+    }
+    let _ = guard.afxdp.apply_standby_neighbors(rg_ids, &resolved);
+}
+
+#[cfg(test)]
+mod standby_18621_tests {
+    use super::*;
+    use crate::protocol::{
+        ConfigSnapshot, HAGroupStatus, InterfaceAddressSnapshot, InterfaceSnapshot, ProcessStatus,
+        ZoneSnapshot,
+    };
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
+
+    #[test]
+    fn sync_standby_handler_installs_peer_hint_without_mutating_snapshot_18621() {
+        let mut snap = ConfigSnapshot::default();
+        snap.zones.push(ZoneSnapshot {
+            name: "trust".into(),
+            id: 1,
+            ..Default::default()
+        });
+        snap.interfaces.push(InterfaceSnapshot {
+            name: "reth0.0".into(),
+            zone: "trust".into(),
+            egress_zone: "trust".into(),
+            linux_name: "ge-7-0-1".into(),
+            ifindex: 81,
+            redundancy_group: 1,
+            is_unit: Some(true),
+            hardware_addr: "02:00:00:00:00:01".into(),
+            mtu: 1500,
+            addresses: vec![InterfaceAddressSnapshot {
+                family: "inet".into(),
+                address: "10.0.61.1/24".into(),
+                scope: 0,
+                primary: true,
+            }],
+            ..Default::default()
+        });
+        let mut state = ServerState {
+            status: ProcessStatus::default(),
+            snapshot: Some(snap.clone()),
+            afxdp: afxdp::Coordinator::new(),
+            state_writer: Arc::new(crate::state_writer::StateWriter::new()),
+            snapshot_policy_mismatch_total: 0,
+            quarantined_after_panic: false,
+        };
+        state
+            .afxdp
+            .refresh_runtime_snapshot(&snap)
+            .expect("refresh_runtime_snapshot");
+        state
+            .afxdp
+            .update_ha_state(&[HAGroupStatus {
+                rg_id: 1,
+                active: false,
+                ..Default::default()
+            }])
+            .expect("seed RG1 standby");
+
+        let incoming = vec![NeighborSnapshot {
+            interface: "ge-7-0-1".into(),
+            ifindex: 81,
+            family: "inet".into(),
+            ip: "10.0.61.102".into(),
+            mac: "02:aa:bb:cc:dd:ee".into(),
+            state: "reachable".into(),
+            router: false,
+            link_local: false,
+        }];
+        sync_standby(&mut state, &[1], &incoming);
+
+        // Must NOT mutate stored snapshot.neighbors.
+        assert!(
+            state.snapshot.as_ref().unwrap().neighbors.is_empty(),
+            "sync_standby_neighbors must not mutate snapshot.neighbors"
+        );
+        // Must have installed into dynamic_neighbors as PEER_SYNCED.
+        let key = (81, IpAddr::V4(Ipv4Addr::new(10, 0, 61, 102)));
+        assert!(state.afxdp.dynamic_neighbors_ref().is_peer_synced(&key));
+        assert_eq!(
+            state.afxdp.dynamic_neighbors_ref().get(&key).map(|e| e.mac),
+            Some([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee])
+        );
+    }
+}

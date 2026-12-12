@@ -1639,6 +1639,7 @@ func (s *SessionSync) fullSetGuardsLocked() []*fullSetSeqGuard {
 		&s.dhcpV4RecvSeq,
 		&s.dhcpV6RecvSeq,
 		&s.persistentNatLeaseRecvSeq,
+		&s.rethNeighRecvSeq,
 	}
 }
 

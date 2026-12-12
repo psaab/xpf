@@ -1,0 +1,627 @@
+package daemon
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"hash/fnv"
+	"log/slog"
+	"net"
+	"net/netip"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/vishvananda/netlink"
+
+	"github.com/psaab/xpf/pkg/cluster"
+	"github.com/psaab/xpf/pkg/config"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
+)
+
+// #18621: Peer RETH neighbor sync over SessionSync.
+//
+// Primary nodes collect publishable unicast neighbors on locally-primary RETH
+// logical units and push them to the standby peer over syncMsgRethNeighbors
+// (type 54). The standby resolves (RethName, Unit, VlanID) against its own
+// ActiveConfig() to its local Linux ifindex and installs them into the
+// userspace helper as bounded PEER_SYNCED hints via sync_standby_neighbors.
+//
+// Cadence: 30s periodic reconcile (3x faster than the Rust 90s peer-synced
+// TTL) plus a debounced event-driven nudge (1s debounce / 2s minimum push
+// interval, content-equal deduplicated) and immediate nudges on peer connect,
+// peer capability learn, bulk-ack, and RG ownership transitions.
+const (
+	rethNeighborSyncInterval    = 30 * time.Second
+	rethNeighborSyncDebounce    = 1 * time.Second
+	rethNeighborSyncMinInterval = 2 * time.Second
+)
+
+type rethNeighborSyncState struct {
+	nudgeCh     chan struct{}
+	immediateCh chan struct{}
+
+	mu         sync.Mutex
+	lastSentFP uint64
+	hasSent    bool
+	lastSentAt time.Time
+
+	// Test seams (nil in production).
+	syncStandbyNeighborsFn func(rgIDs []int, neighbors []dpuserspace.NeighborSnapshot) error
+	rgPrimaryFn            func(rg int) bool
+}
+
+func (d *Daemon) rethNeighborRGPrimary(rg int) bool {
+	if d == nil {
+		return false
+	}
+	if d.rethNeighSync.rgPrimaryFn != nil {
+		return d.rethNeighSync.rgPrimaryFn(rg)
+	}
+	return d.cluster != nil && d.cluster.IsLocalPrimary(rg)
+}
+
+func (d *Daemon) rethNeighborLinkByName(name string) (netlink.Link, error) {
+	if d != nil && d.linkByNameFn != nil {
+		return d.linkByNameFn(name)
+	}
+	return netlink.LinkByName(name)
+}
+
+func (d *Daemon) rethNeighborList(ifindex, family int) ([]netlink.Neigh, error) {
+	if d != nil && d.neighListFn != nil {
+		return d.neighListFn(ifindex, family)
+	}
+	return netlink.NeighList(ifindex, family)
+}
+
+// directedBroadcastV4 returns the directed broadcast IPv4 address for a
+// prefix with prefix length < 31, or (invalid, false) for /31, /32, or IPv6.
+func directedBroadcastV4(pfx netip.Prefix) (netip.Addr, bool) {
+	addr := pfx.Addr().Unmap()
+	if !addr.Is4() {
+		return netip.Addr{}, false
+	}
+	bits := pfx.Bits()
+	if bits < 0 || bits >= 31 {
+		return netip.Addr{}, false
+	}
+	b := addr.As4()
+	u := binary.BigEndian.Uint32(b[:])
+	hostMask := uint32(0xffffffff) >> uint(bits)
+	bcast := u | hostMask
+	var out [4]byte
+	binary.BigEndian.PutUint32(out[:], bcast)
+	return netip.AddrFrom4(out), true
+}
+
+func unitDirectedBroadcastsV4(unit *config.InterfaceUnit) map[netip.Addr]struct{} {
+	if unit == nil || len(unit.Addresses) == 0 {
+		return nil
+	}
+	var out map[netip.Addr]struct{}
+	for _, cidr := range unit.Addresses {
+		pfx, ok := netipPrefixFromCIDR(cidr)
+		if !ok {
+			continue
+		}
+		if bcast, ok := directedBroadcastV4(pfx); ok {
+			if out == nil {
+				out = make(map[netip.Addr]struct{})
+			}
+			out[bcast] = struct{}{}
+		}
+	}
+	return out
+}
+
+func isSyncableUnicastMAC(mac net.HardwareAddr) bool {
+	if len(mac) != 6 {
+		return false
+	}
+	if mac[0]&1 != 0 {
+		return false
+	}
+	return (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) != 0
+}
+
+func isSyncableUnicastIP(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if !addr.IsValid() || addr.IsUnspecified() || addr.IsLoopback() || addr.IsMulticast() {
+		return false
+	}
+	if addr.Is4() {
+		b := addr.As4()
+		if b == [4]byte{255, 255, 255, 255} {
+			return false
+		}
+	}
+	return true
+}
+
+// buildOwnedRethNeighborSnapshot collects all publishable unicast kernel
+// neighbors on locally-primary RETH units (IsLocalPrimary(rg)), excluding
+// cluster-owned VIPs, interface addresses, SNAT pools, proxy-ARP addresses,
+// directed/limited broadcasts, and multicast addresses. Output is sorted
+// deterministically and capped at cluster.MaxSyncedRethNeighbors (4096).
+func (d *Daemon) buildOwnedRethNeighborSnapshot(cfg *config.Config) cluster.RethNeighborSnapshot {
+	if cfg == nil {
+		return cluster.RethNeighborSnapshot{}
+	}
+	rgOwners := cfg.RethRGOwners()
+	if len(rgOwners) == 0 {
+		return cluster.RethNeighborSnapshot{}
+	}
+
+	// Deterministic RETH ordering and locally-primary RG discovery.
+	rethNames := make([]string, 0, len(rgOwners))
+	ownerRGSet := make(map[int]struct{})
+	for rethName, rg := range rgOwners {
+		if rg <= 0 || !d.rethNeighborRGPrimary(rg) {
+			continue
+		}
+		rethNames = append(rethNames, rethName)
+		ownerRGSet[rg] = struct{}{}
+	}
+	if len(ownerRGSet) == 0 {
+		return cluster.RethNeighborSnapshot{}
+	}
+	sort.Strings(rethNames)
+	ownerRGIDs := make([]int, 0, len(ownerRGSet))
+	for rg := range ownerRGSet {
+		ownerRGIDs = append(ownerRGIDs, rg)
+	}
+	sort.Ints(ownerRGIDs)
+
+	plan := d.neighborWarmPlan(cfg)
+
+	type dedupKey struct {
+		rethName string
+		unit     uint16
+		vlanID   uint16
+		family   uint8
+		addr     netip.Addr
+	}
+	seen := make(map[dedupKey]struct{})
+	entries := make([]cluster.SyncedRethNeighbor, 0)
+
+	for _, rethName := range rethNames {
+		rg := rgOwners[rethName]
+		if rg <= 0 || rg > 0xffff {
+			continue
+		}
+		ifc := cfg.Interfaces.Interfaces[rethName]
+		if ifc == nil {
+			continue
+		}
+		ifcName := ifc.Name
+		if ifcName == "" {
+			ifcName = rethName
+		}
+		unitNums := make([]int, 0, len(ifc.Units))
+		for uNum, unit := range ifc.Units {
+			if unit == nil || uNum < 0 || uNum > 0xffff {
+				continue
+			}
+			unitNums = append(unitNums, uNum)
+		}
+		sort.Ints(unitNums)
+
+		for _, uNum := range unitNums {
+			unit := ifc.Units[uNum]
+			if unit.VlanID < 0 || unit.VlanID > 4094 {
+				continue
+			}
+			ifname := unitLinuxName(cfg, ifcName, uNum, unit)
+			link, err := d.rethNeighborLinkByName(ifname)
+			if err != nil || link == nil || link.Attrs() == nil || link.Attrs().Index <= 0 {
+				continue
+			}
+			ifindex := link.Attrs().Index
+			bcasts := unitDirectedBroadcastsV4(unit)
+
+			for _, fam := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
+				neighs, err := d.rethNeighborList(ifindex, fam)
+				if err != nil {
+					continue
+				}
+				wireFam := uint8(4)
+				if fam == netlink.FAMILY_V6 {
+					wireFam = 6
+				}
+				for _, n := range neighs {
+					if n.State&usableNUD == 0 ||
+						n.State&(netlink.NUD_FAILED|netlink.NUD_INCOMPLETE|netlink.NUD_NOARP) != 0 {
+						continue
+					}
+					if !isSyncableUnicastMAC(n.HardwareAddr) {
+						continue
+					}
+					addr, ok := netip.AddrFromSlice(n.IP)
+					if !ok {
+						continue
+					}
+					addr = addr.Unmap()
+					if (wireFam == 4 && !addr.Is4()) || (wireFam == 6 && !addr.Is6()) {
+						continue
+					}
+					if !isSyncableUnicastIP(addr) {
+						continue
+					}
+					if _, isBcast := bcasts[addr]; isBcast {
+						continue
+					}
+					if plan.owns(addr) {
+						continue
+					}
+					dk := dedupKey{
+						rethName: rethName,
+						unit:     uint16(uNum),
+						vlanID:   uint16(unit.VlanID),
+						family:   wireFam,
+						addr:     addr,
+					}
+					if _, dup := seen[dk]; dup {
+						continue
+					}
+					seen[dk] = struct{}{}
+
+					var ipCopy net.IP
+					if wireFam == 4 {
+						a4 := addr.As4()
+						ipCopy = net.IP(append([]byte(nil), a4[:]...))
+					} else {
+						a16 := addr.As16()
+						ipCopy = net.IP(append([]byte(nil), a16[:]...))
+					}
+					macCopy := make(net.HardwareAddr, 6)
+					copy(macCopy, n.HardwareAddr[:6])
+					entries = append(entries, cluster.SyncedRethNeighbor{
+						RethName: rethName,
+						Unit:     uint16(uNum),
+						VlanID:   uint16(unit.VlanID),
+						RGID:     uint16(rg),
+						Family:   wireFam,
+						IP:       ipCopy,
+						MAC:      macCopy,
+					})
+				}
+			}
+		}
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].RGID != entries[j].RGID {
+			return entries[i].RGID < entries[j].RGID
+		}
+		if entries[i].RethName != entries[j].RethName {
+			return entries[i].RethName < entries[j].RethName
+		}
+		if entries[i].Unit != entries[j].Unit {
+			return entries[i].Unit < entries[j].Unit
+		}
+		if entries[i].VlanID != entries[j].VlanID {
+			return entries[i].VlanID < entries[j].VlanID
+		}
+		if entries[i].Family != entries[j].Family {
+			return entries[i].Family < entries[j].Family
+		}
+		return bytes.Compare(entries[i].IP, entries[j].IP) < 0
+	})
+	if len(entries) > cluster.MaxSyncedRethNeighbors {
+		entries = entries[:cluster.MaxSyncedRethNeighbors]
+	}
+
+	return cluster.RethNeighborSnapshot{
+		OwnerRGIDs: ownerRGIDs,
+		Entries:    entries,
+	}
+}
+
+// wireRethNeighborSyncCallbacks installs the SessionSync receive handler for
+// syncMsgRethNeighbors (#18621). Must be called before ss.Start.
+func (d *Daemon) wireRethNeighborSyncCallbacks(ss *cluster.SessionSync) {
+	if ss == nil {
+		return
+	}
+	ss.OnRethNeighborsReceived = func(snap cluster.RethNeighborSnapshot) {
+		d.applyReceivedRethNeighbors(snap)
+	}
+}
+
+// applyReceivedRethNeighbors validates a peer RETH neighbor snapshot against
+// the local ActiveConfig(), resolves each (RethName, Unit, VlanID) to its
+// local Linux ifindex, drops active-RG, invalid, VIP/self, broadcast, and
+// mismatched-VLAN rows, and forwards the resulting standby set to the
+// userspace helper manager.
+func (d *Daemon) applyReceivedRethNeighbors(snap cluster.RethNeighborSnapshot) {
+	if d == nil || d.store == nil {
+		return
+	}
+	cfg := d.store.ActiveConfig()
+	if cfg == nil {
+		return
+	}
+	syncFn := d.rethNeighSync.syncStandbyNeighborsFn
+	if syncFn == nil {
+		mgr := d.persistentNatLeaseManager()
+		if mgr == nil {
+			return
+		}
+		syncFn = mgr.SyncStandbyNeighbors
+	}
+
+	// Only accept RGs (> 0) for which this node is NOT locally primary.
+	standbyRGSet := make(map[int]struct{}, len(snap.OwnerRGIDs))
+	for _, rg := range snap.OwnerRGIDs {
+		if rg <= 0 || d.rethNeighborRGPrimary(rg) {
+			continue
+		}
+		standbyRGSet[rg] = struct{}{}
+	}
+
+	rgOwners := cfg.RethRGOwners()
+	plan := d.neighborWarmPlan(cfg)
+
+	type unitCacheKey struct {
+		rethName string
+		unit     uint16
+		vlanID   uint16
+		rgID     uint16
+	}
+	type resolvedUnit struct {
+		ok      bool
+		ifname  string
+		ifindex int
+		bcasts  map[netip.Addr]struct{}
+	}
+	unitCache := make(map[unitCacheKey]resolvedUnit)
+	resolveUnit := func(k unitCacheKey) resolvedUnit {
+		if cached, ok := unitCache[k]; ok {
+			return cached
+		}
+		res := resolvedUnit{}
+		if ownerRG, ok := rgOwners[k.rethName]; ok && ownerRG == int(k.rgID) {
+			if ifc := cfg.Interfaces.Interfaces[k.rethName]; ifc != nil {
+				if unit := ifc.Units[int(k.unit)]; unit != nil && unit.VlanID == int(k.vlanID) {
+					ifcName := ifc.Name
+					if ifcName == "" {
+						ifcName = k.rethName
+					}
+					ifname := unitLinuxName(cfg, ifcName, int(k.unit), unit)
+					if link, err := d.rethNeighborLinkByName(ifname); err == nil && link != nil && link.Attrs() != nil && link.Attrs().Index > 0 {
+						res = resolvedUnit{
+							ok:      true,
+							ifname:  ifname,
+							ifindex: link.Attrs().Index,
+							bcasts:  unitDirectedBroadcastsV4(unit),
+						}
+					}
+				}
+			}
+		}
+		unitCache[k] = res
+		return res
+	}
+
+	resolved := make([]dpuserspace.NeighborSnapshot, 0, len(snap.Entries))
+	for _, e := range snap.Entries {
+		if e.RGID == 0 || d.rethNeighborRGPrimary(int(e.RGID)) {
+			continue
+		}
+		if !isSyncableUnicastMAC(e.MAC) {
+			continue
+		}
+		addr, ok := netip.AddrFromSlice(e.IP)
+		if !ok {
+			continue
+		}
+		addr = addr.Unmap()
+		var familyStr string
+		switch e.Family {
+		case 4:
+			if !addr.Is4() {
+				continue
+			}
+			familyStr = "inet"
+		case 6:
+			if !addr.Is6() {
+				continue
+			}
+			familyStr = "inet6"
+		default:
+			continue
+		}
+		if !isSyncableUnicastIP(addr) || plan.owns(addr) {
+			continue
+		}
+		ru := resolveUnit(unitCacheKey{
+			rethName: e.RethName,
+			unit:     e.Unit,
+			vlanID:   e.VlanID,
+			rgID:     e.RGID,
+		})
+		if !ru.ok {
+			continue
+		}
+		if _, isBcast := ru.bcasts[addr]; isBcast {
+			continue
+		}
+		standbyRGSet[int(e.RGID)] = struct{}{}
+		resolved = append(resolved, dpuserspace.NeighborSnapshot{
+			Interface: ru.ifname,
+			Ifindex:   ru.ifindex,
+			Family:    familyStr,
+			IP:        addr.String(),
+			MAC:       e.MAC.String(),
+			State:     "reachable",
+			LinkLocal: addr.IsLinkLocalUnicast(),
+		})
+	}
+
+	if len(standbyRGSet) == 0 {
+		return
+	}
+	standbyRGs := make([]int, 0, len(standbyRGSet))
+	for rg := range standbyRGSet {
+		standbyRGs = append(standbyRGs, rg)
+	}
+	sort.Ints(standbyRGs)
+
+	if err := syncFn(standbyRGs, resolved); err != nil {
+		slog.Debug("cluster: standby RETH neighbor sync to helper failed",
+			"rgs", standbyRGs, "count", len(resolved), "err", err)
+	}
+}
+
+// nudgeRethNeighborSync schedules a debounced RETH neighbor sync push (1s
+// debounce, 2s minimum push interval, content-equal deduplicated).
+func (d *Daemon) nudgeRethNeighborSync() {
+	if d == nil || d.rethNeighSync.nudgeCh == nil {
+		return
+	}
+	select {
+	case d.rethNeighSync.nudgeCh <- struct{}{}:
+	default:
+	}
+}
+
+// nudgeRethNeighborSyncImmediate schedules an immediate forced RETH neighbor
+// sync push (peer connect, peer capability learn, bulk-ack, RG transition).
+func (d *Daemon) nudgeRethNeighborSyncImmediate() {
+	if d == nil || d.rethNeighSync.immediateCh == nil {
+		return
+	}
+	select {
+	case d.rethNeighSync.immediateCh <- struct{}{}:
+	default:
+	}
+}
+
+func fingerprintRethNeighborSnapshot(snap cluster.RethNeighborSnapshot) uint64 {
+	h := fnv.New64a()
+	var buf [8]byte
+	binary.LittleEndian.PutUint32(buf[:4], uint32(len(snap.OwnerRGIDs)))
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(len(snap.Entries)))
+	_, _ = h.Write(buf[:])
+	for _, rg := range snap.OwnerRGIDs {
+		binary.LittleEndian.PutUint32(buf[:4], uint32(rg))
+		_, _ = h.Write(buf[:4])
+	}
+	for _, e := range snap.Entries {
+		_, _ = h.Write([]byte(e.RethName))
+		_, _ = h.Write([]byte{0, e.Family})
+		binary.LittleEndian.PutUint16(buf[0:2], e.Unit)
+		binary.LittleEndian.PutUint16(buf[2:4], e.VlanID)
+		binary.LittleEndian.PutUint16(buf[4:6], e.RGID)
+		_, _ = h.Write(buf[:6])
+		_, _ = h.Write(e.IP)
+		_, _ = h.Write(e.MAC)
+	}
+	return h.Sum64()
+}
+
+func (d *Daemon) pushOwnedRethNeighborsOnce(force bool) bool {
+	if d == nil || d.store == nil {
+		return false
+	}
+	ss := d.getSessionSync()
+	if ss == nil || !ss.IsConnected() || !ss.RethNeighborSyncCapable() {
+		return false
+	}
+	cfg := d.store.ActiveConfig()
+	if cfg == nil {
+		return false
+	}
+	snap := d.buildOwnedRethNeighborSnapshot(cfg)
+	if len(snap.OwnerRGIDs) == 0 {
+		d.rethNeighSync.mu.Lock()
+		d.rethNeighSync.hasSent = false
+		d.rethNeighSync.lastSentFP = 0
+		d.rethNeighSync.mu.Unlock()
+		return false
+	}
+	fp := fingerprintRethNeighborSnapshot(snap)
+	d.rethNeighSync.mu.Lock()
+	if !force && d.rethNeighSync.hasSent && d.rethNeighSync.lastSentFP == fp {
+		d.rethNeighSync.mu.Unlock()
+		return false
+	}
+	d.rethNeighSync.mu.Unlock()
+
+	if !ss.QueueRethNeighbors(snap) {
+		return false
+	}
+	d.rethNeighSync.mu.Lock()
+	d.rethNeighSync.hasSent = true
+	d.rethNeighSync.lastSentFP = fp
+	d.rethNeighSync.lastSentAt = time.Now()
+	d.rethNeighSync.mu.Unlock()
+	return true
+}
+
+// runRethNeighborSyncLoop runs for the lifetime of a cluster-comms epoch,
+// periodically (30s) reconciling locally-primary RETH neighbors to the standby
+// peer and reacting to debounced neighbor-change nudges (1s debounce / 2s min
+// interval) and immediate lifecycle nudges (peer connect, bulk-ack, RG change).
+func (d *Daemon) runRethNeighborSyncLoop(ctx context.Context) {
+	ticker := time.NewTicker(rethNeighborSyncInterval)
+	defer ticker.Stop()
+
+	var debounceTimer *time.Timer
+	var debounceC <-chan time.Time
+	stopDebounce := func() {
+		if debounceTimer != nil {
+			if !debounceTimer.Stop() {
+				select {
+				case <-debounceTimer.C:
+				default:
+				}
+			}
+			debounceC = nil
+		}
+	}
+	defer stopDebounce()
+
+	armDebounce := func() {
+		delay := rethNeighborSyncDebounce
+		d.rethNeighSync.mu.Lock()
+		if !d.rethNeighSync.lastSentAt.IsZero() {
+			if since := time.Since(d.rethNeighSync.lastSentAt); since < rethNeighborSyncMinInterval {
+				if rem := rethNeighborSyncMinInterval - since; rem > delay {
+					delay = rem
+				}
+			}
+		}
+		d.rethNeighSync.mu.Unlock()
+		if debounceTimer == nil {
+			debounceTimer = time.NewTimer(delay)
+			debounceC = debounceTimer.C
+		} else {
+			stopDebounce()
+			debounceTimer.Reset(delay)
+			debounceC = debounceTimer.C
+		}
+	}
+
+	nudgeCh := d.rethNeighSync.nudgeCh
+	immediateCh := d.rethNeighSync.immediateCh
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			stopDebounce()
+			d.pushOwnedRethNeighborsOnce(true)
+		case <-immediateCh:
+			stopDebounce()
+			d.pushOwnedRethNeighborsOnce(true)
+		case <-nudgeCh:
+			armDebounce()
+		case <-debounceC:
+			debounceC = nil
+			d.pushOwnedRethNeighborsOnce(false)
+		}
+	}
+}

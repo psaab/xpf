@@ -1231,7 +1231,16 @@ pub(crate) fn fenced_neighbor_mac(
     if permanent {
         return candidate_mac;
     }
-    let dynamic_entry = dynamic.and_then(|map| map.get(&key));
+    // #18621: peer-synced standby neighbor hints are unpinned hints, never
+    // locally confirmed bindings; a local manager/snapshot neighbor always
+    // wins immediately without #13951/#19231 refusal.
+    let dynamic_entry = dynamic.and_then(|map| {
+        if map.is_peer_synced(&key) {
+            None
+        } else {
+            map.get(&key)
+        }
+    });
     if dynamic_entry.is_some_and(|entry| entry.mac == candidate_mac) {
         return candidate_mac;
     }

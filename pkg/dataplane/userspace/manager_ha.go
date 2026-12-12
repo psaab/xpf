@@ -191,6 +191,7 @@ func (m *Manager) retryPendingHAStateReplayLocked() error {
 	if err := m.syncHAStateLocked(); err != nil {
 		return err
 	}
+	m.replayStandbyNeighborsLocked()
 	// syncHAStateLocked clears the obligation immediately after that request
 	// ACK; later returned-status failures are deliberately not retried as a
 	// duplicate inventory publish.

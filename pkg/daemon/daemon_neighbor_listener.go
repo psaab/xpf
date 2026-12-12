@@ -178,6 +178,7 @@ func (d *Daemon) regenDebouncer(
 			if provider != nil {
 				provider.RegenerateNeighborSnapshot()
 			}
+			d.nudgeRethNeighborSync()
 			timerC = nil
 		}
 	}

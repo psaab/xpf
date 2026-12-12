@@ -296,6 +296,7 @@ func liveSyncMessageTypesExcept(under int) []syncMessageType {
 		{syncMsgBulkRequest, "BulkRequest"},
 		{syncMsgFailoverAbort, "FailoverAbort"}, {syncMsgFailoverBatchAbort, "FailoverBatchAbort"},
 		{syncMsgIPsecSAChunk, "IPsecSAChunk"},
+		{syncMsgRethNeighbors, "RethNeighbors"},
 	}
 	out := make([]syncMessageType, 0, len(all))
 	for _, m := range all {

@@ -242,6 +242,9 @@ var syncMsgDescriptors = []syncMsgDescriptor{
 	{id: syncMsgDHCPLeaseV6, name: "DHCPLeaseV6", encoderMax: maxSyncPayload, maxLen: maxSyncPayload},
 	{id: syncMsgDHCPLeaseV4Chunk, name: "DHCPLeaseV4Chunk", encoderMax: maxSyncPayload, maxLen: maxSyncPayload},
 	{id: syncMsgDHCPLeaseV6Chunk, name: "DHCPLeaseV6Chunk", encoderMax: maxSyncPayload, maxLen: maxSyncPayload},
+	// #18621: peer RETH neighbor snapshot (type 54). Bounded at 512 KiB plus
+	// syncExtensionReserve headroom for forward-compatible #2170 extensions.
+	growableCap(syncMsgRethNeighbors, "RethNeighbors", maxRethNeighborSyncPayload),
 }
 
 var syncPayloadCapsByType = func() map[uint8]int {

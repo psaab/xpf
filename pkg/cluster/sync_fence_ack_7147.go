@@ -224,6 +224,11 @@ const (
 	// primaryNonTCPLivenessTimeout so a pre-#19302 standby does not reap
 	// replied app-timeout flows at 4*receiverTimeout during a rolling upgrade.
 	capFlag2NonTCPAppReplyPromotion uint8 = 1 << 4
+	// capFlag2RethNeighborSync (#18621): the peer accepts syncMsgRethNeighbors
+	// (type 54) carrying publishable unicast neighbors from locally-primary
+	// RETH prefixes so standby takeovers start warm with zero cold ARP/ND
+	// misses. Senders withhold type 54 until this bit is advertised.
+	capFlag2RethNeighborSync uint8 = 1 << 5
 )
 
 // localCapabilityFlags is what this build advertises. It is a compile-time
@@ -237,7 +242,7 @@ const localCapabilityFlags = capFlagFenceAck | capFlagPeerDeleteOwnership | capF
 // appended after the wire-version field in syncMsgPeerCapabilities.
 // Compile-time for the same reason as localCapabilityFlags: a property of the
 // binary, not runtime state.
-const localCapabilityFlags2 = capFlag2ConfigApplyAck | capFlag2PersistentNatLeaseProvenance | capFlag2PrimaryLiveness | capFlag2PersistentNatLeaseTypedPool | capFlag2NonTCPAppReplyPromotion
+const localCapabilityFlags2 = capFlag2ConfigApplyAck | capFlag2PersistentNatLeaseProvenance | capFlag2PrimaryLiveness | capFlag2PersistentNatLeaseTypedPool | capFlag2NonTCPAppReplyPromotion | capFlag2RethNeighborSync
 
 // FenceResult is what the local fence handler reports about what it achieved.
 // It is the daemon's answer to "how many RGs did you just drive to
@@ -502,6 +507,13 @@ func (s *SessionSync) PrimaryLivenessCapable() bool {
 // pre-#19302 standby does not reap live flows during a rolling upgrade.
 func (s *SessionSync) NonTCPAppReplyPromotionCapable() bool {
 	return s != nil && uint8(s.peerIncarnationState().peerCapabilityFlags2.Load())&capFlag2NonTCPAppReplyPromotion != 0
+}
+
+// RethNeighborSyncCapable reports whether the current peer advertised support
+// for syncMsgRethNeighbors (type 54, #18621). Callers must pair this with
+// peerCapabilitiesLearned() and withhold RETH neighbor frames until learned.
+func (s *SessionSync) RethNeighborSyncCapable() bool {
+	return s != nil && uint8(s.peerIncarnationState().peerCapabilityFlags2.Load())&capFlag2RethNeighborSync != 0
 }
 
 func (s *SessionSync) storePeerCapabilityFlags2(flags uint32) {

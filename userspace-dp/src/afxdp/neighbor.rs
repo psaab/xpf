@@ -2153,7 +2153,9 @@ pub(super) fn parse_neighbor_msg_with_verify_at(
                     // #10690: NUD_NOARP is an authoritative kernel address/link
                     // property (broadcast/multicast/ptp), never an ARP/NDP
                     // probe failure of a refused MAC — always remove.
-                    if (state & libc::NUD_NOARP) == 0 {
+                    // #18621: peer-synced standby hints are unpinned and never
+                    // trigger #19231 divergence verification.
+                    if (state & libc::NUD_NOARP) == 0 && !dynamic_neighbors.is_peer_synced(&key) {
                         let held = dynamic_neighbors.get(&key).map(|e| e.mac);
                         let differs_from_held = match (held, mac) {
                             (Some(held_mac), Some(msg_mac)) => msg_mac != held_mac,
@@ -2343,44 +2345,48 @@ pub(super) fn parse_neighbor_msg_with_verify_at(
             }
         }
         libc::RTM_DELNEIGH => {
-            // #19231: if the kernel deleted a refused differing MAC (or GC'd
-            // a diverged failed entry with no lladdr), verify the held MAC
-            // instead of silently evicting it.
-            let held = dynamic_neighbors.get(&key).map(|e| e.mac);
-            let differs_from_held = match (held, mac) {
-                (Some(held_mac), Some(msg_mac)) => msg_mac != held_mac,
-                (Some(held_mac), None) => {
-                    dynamic_neighbors.is_kernel_diverged_for_held(&key, held_mac)
+            // #18621: peer-synced standby hints are unpinned — never defend
+            // them via #19231 divergence or #19232 GC-eviction grace.
+            if !dynamic_neighbors.is_peer_synced(&key) {
+                // #19231: if the kernel deleted a refused differing MAC (or GC'd
+                // a diverged failed entry with no lladdr), verify the held MAC
+                // instead of silently evicting it.
+                let held = dynamic_neighbors.get(&key).map(|e| e.mac);
+                let differs_from_held = match (held, mac) {
+                    (Some(held_mac), Some(msg_mac)) => msg_mac != held_mac,
+                    (Some(held_mac), None) => {
+                        dynamic_neighbors.is_kernel_diverged_for_held(&key, held_mac)
+                    }
+                    (None, _) => false,
+                };
+                if differs_from_held && let Some(held_mac) = held {
+                    dynamic_neighbors.note_kernel_neighbor_divergence(key, held_mac);
+                    dynamic_neighbors.clear_mac_bound_neighbor_probe(&key);
+                    verify(dynamic_neighbors.as_ref(), key, held_mac, now_ns);
+                    if dynamic_neighbors.get(&key).is_none() {
+                        return NeighborMsgEffect::Removed;
+                    }
+                    return NeighborMsgEffect::None;
                 }
-                (None, _) => false,
-            };
-            if differs_from_held && let Some(held_mac) = held {
-                dynamic_neighbors.note_kernel_neighbor_divergence(key, held_mac);
-                dynamic_neighbors.clear_mac_bound_neighbor_probe(&key);
-                verify(dynamic_neighbors.as_ref(), key, held_mac, now_ns);
-                if dynamic_neighbors.get(&key).is_none() {
-                    return NeighborMsgEffect::Removed;
+                // #19232: Linux kernel GC (`neigh_forced_gc` / `neigh_periodic_work`)
+                // evicts idle usable entries (`STALE`/`REACHABLE`/`DELAY`/`PROBE`/
+                // `PERMANENT`) carrying the held MAC because AF_XDP transit bypasses
+                // kernel TX timestamps. Retain under bounded active held-MAC
+                // verification instead of blindly mirroring GC eviction as an
+                // authoritative removal; explicit deletes (`NUD_FAILED`/`NUD_NONE`)
+                // and probe failures still remove immediately.
+                let gc_evicted_usable = matches!(
+                    classify_nud_bits(state),
+                    NudClass::Confirmed | NudClass::Unconfirmed
+                ) && matches!((held, mac), (Some(held_mac), Some(msg_mac)) if msg_mac == held_mac);
+                if gc_evicted_usable && let Some(held_mac) = held {
+                    dynamic_neighbors.note_kernel_gc_eviction(key, held_mac);
+                    verify(dynamic_neighbors.as_ref(), key, held_mac, now_ns);
+                    if dynamic_neighbors.get(&key).is_none() {
+                        return NeighborMsgEffect::Removed;
+                    }
+                    return NeighborMsgEffect::None;
                 }
-                return NeighborMsgEffect::None;
-            }
-            // #19232: Linux kernel GC (`neigh_forced_gc` / `neigh_periodic_work`)
-            // evicts idle usable entries (`STALE`/`REACHABLE`/`DELAY`/`PROBE`/
-            // `PERMANENT`) carrying the held MAC because AF_XDP transit bypasses
-            // kernel TX timestamps. Retain under bounded active held-MAC
-            // verification instead of blindly mirroring GC eviction as an
-            // authoritative removal; explicit deletes (`NUD_FAILED`/`NUD_NONE`)
-            // and probe failures still remove immediately.
-            let gc_evicted_usable = matches!(
-                classify_nud_bits(state),
-                NudClass::Confirmed | NudClass::Unconfirmed
-            ) && matches!((held, mac), (Some(held_mac), Some(msg_mac)) if msg_mac == held_mac);
-            if gc_evicted_usable && let Some(held_mac) = held {
-                dynamic_neighbors.note_kernel_gc_eviction(key, held_mac);
-                verify(dynamic_neighbors.as_ref(), key, held_mac, now_ns);
-                if dynamic_neighbors.get(&key).is_none() {
-                    return NeighborMsgEffect::Removed;
-                }
-                return NeighborMsgEffect::None;
             }
             clear_refused_probe_verification(dynamic_neighbors.as_ref(), &key);
             removal(remove_dynamic_neighbor(dynamic_neighbors, ifindex, ip))
@@ -2890,6 +2896,9 @@ fn neigh_monitor_steady_state(
             // #19232: expire GC-evicted entries that outlived the bounded grace
             // window without kernel re-confirmation or an active verification.
             dynamic_neighbors.age_expired_gc_evicted_neighbors(now);
+            // #18621: expire peer-synced standby neighbor hints past their
+            // 90 s TTL or 30 s post-promotion grace window.
+            dynamic_neighbors.age_expired_peer_synced_neighbors(now);
             last_rx_age_sweep_ns = now;
         }
         if dynamic_neighbors.has_refused_probe_verifications() {

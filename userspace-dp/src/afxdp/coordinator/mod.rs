@@ -1239,6 +1239,90 @@ impl Coordinator {
     /// synchronous single control socket does not itself reorder). A
     /// generation of 0 means an unversioned (pre-#6034) sender and is always
     /// applied without advancing the fence, for backward compatibility.
+    /// #18621: install peer-synced standby RETH neighbor hints into
+    /// `dynamic_neighbors` for standby RGs only. Refuses standalone mode
+    /// (`ha_state.is_empty()`), `rg <= 0`, any locally active RG, directed
+    /// broadcasts, non-unicast IPs/MACs, and ifindexes outside the accepted
+    /// standby RGs. Never touches `self.forwarding.neighbors` or locally
+    /// confirmed entries.
+    pub fn apply_standby_neighbors(
+        &self,
+        rg_ids: &[i32],
+        neighbors: &[(i32, IpAddr, NeighborEntry)],
+    ) -> usize {
+        self.apply_standby_neighbors_at(rg_ids, neighbors, monotonic_nanos())
+    }
+
+    pub(crate) fn apply_standby_neighbors_at(
+        &self,
+        rg_ids: &[i32],
+        neighbors: &[(i32, IpAddr, NeighborEntry)],
+        now_ns: u64,
+    ) -> usize {
+        let ha_state = self.ha.rg_runtime.load();
+        if ha_state.is_empty() {
+            return 0;
+        }
+        let now_secs = now_ns / 1_000_000_000;
+        let mut allowed_rgs: FastSet<i32> = FastSet::default();
+        for &rg_id in rg_ids {
+            if rg_id <= 0 {
+                continue;
+            }
+            let Some(group) = ha_state.get(&rg_id) else {
+                continue;
+            };
+            if group.active || group.is_forwarding_active(now_secs) {
+                continue;
+            }
+            allowed_rgs.insert(rg_id);
+        }
+        if allowed_rgs.is_empty() {
+            return 0;
+        }
+        let mut target_ifindexes: FastSet<i32> = FastSet::default();
+        for (&ifindex, iface) in &self.forwarding.egress {
+            if ifindex > 0 && allowed_rgs.contains(&iface.redundancy_group) {
+                target_ifindexes.insert(ifindex);
+            }
+        }
+        if target_ifindexes.is_empty() {
+            return 0;
+        }
+        let mut filtered: Vec<(i32, IpAddr, NeighborEntry)> = Vec::with_capacity(neighbors.len());
+        for &(ifindex, ip, entry) in neighbors {
+            if ifindex <= 0 || !target_ifindexes.contains(&ifindex) {
+                continue;
+            }
+            if entry.mac[0] & 1 != 0 || entry.mac == [0u8; 6] {
+                continue;
+            }
+            let valid_ip = match ip {
+                IpAddr::V4(v4) => {
+                    !v4.is_unspecified()
+                        && !v4.is_loopback()
+                        && !v4.is_multicast()
+                        && !v4.is_broadcast()
+                }
+                IpAddr::V6(v6) => !v6.is_unspecified() && !v6.is_loopback() && !v6.is_multicast(),
+            };
+            if !valid_ip {
+                continue;
+            }
+            if crate::afxdp::forwarding::is_connected_v4_directed_broadcast(
+                &self.forwarding,
+                ifindex,
+                ip,
+            ) {
+                continue;
+            }
+            filtered.push((ifindex, ip, entry));
+        }
+        self.neighbors
+            .dynamic
+            .bulk_sync_standby_neighbors(&target_ifindexes, &filtered, now_ns)
+    }
+
     pub fn apply_manager_neighbors(
         &mut self,
         replace: bool,
@@ -2162,8 +2246,14 @@ impl Coordinator {
             if !seen.insert(key) {
                 return;
             }
-            // Already resolved (static/manager neighbor or dynamic cache)?
-            if snapshot.neighbors.contains_key(&key) || self.neighbors.dynamic.contains_key(&key) {
+            // Already resolved (static/manager neighbor or locally confirmed
+            // dynamic cache)? #18621: peer-synced standby hints are NOT
+            // locally confirmed, so takeover still solicits local ARP/ND
+            // confirmation in the background while first packets hit the
+            // peer-synced hint with 0 misses.
+            if snapshot.neighbors.contains_key(&key)
+                || self.neighbors.dynamic.contains_locally_confirmed(&key)
+            {
                 return;
             }
             // Per-RG HA gate: only warm next-hops whose owning RG is

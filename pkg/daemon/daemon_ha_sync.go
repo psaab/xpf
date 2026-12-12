@@ -99,6 +99,8 @@ func (d *Daemon) onSessionSyncPeerConnected() {
 	// #19489: latch any newly learned peer incarnation onto pinned fabric slots
 	// and trigger a refresh if the reconnected peer proves a new incarnation.
 	d.observeFabricPeerIncarnation()
+	// #18621: push locally-primary RETH neighbors to the reconnected peer.
+	d.nudgeRethNeighborSyncImmediate()
 
 	if coldStart {
 		if d.cluster != nil {
@@ -145,6 +147,8 @@ func (d *Daemon) onSessionSyncBulkAckReceived() {
 	d.syncPeerBulkPrimed.Store(true)
 	slog.Info("cluster: session sync bulk ack received",
 		"retry_gen", d.syncPrimeRetryGen.Load())
+	// #18621: peer finished cold-prime bulk sync — push RETH neighbors now.
+	d.nudgeRethNeighborSyncImmediate()
 }
 
 func (d *Daemon) onSessionSyncPeerDisconnected() {

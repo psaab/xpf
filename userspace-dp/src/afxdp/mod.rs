@@ -2012,3 +2012,6 @@ mod tests_conntrack_state_19372;
 #[cfg(test)]
 #[path = "tests_dnat_embedded_icmp_19316.rs"]
 mod tests_dnat_embedded_icmp_19316;
+#[cfg(test)]
+#[path = "tests_standby_neighbors_18621.rs"]
+mod tests_standby_neighbors_18621;

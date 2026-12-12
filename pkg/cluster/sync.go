@@ -1304,6 +1304,10 @@ type SessionSync struct {
 	// lease batch. Its durable clear generation is interpreted by the daemon's
 	// userspace manager before any record reaches the helper.
 	OnPersistentNatLeasesReceived func(batch userspace.PersistentNatLeaseBatch)
+	// OnRethNeighborsReceived is called when a full-set RETH neighbor snapshot
+	// arrives from the peer (#18621). Serialized by rethNeighApplyMu so
+	// callback order matches fullSetSeqGuard commit order.
+	OnRethNeighborsReceived func(snap RethNeighborSnapshot)
 	// OnRemoteFailover is called when the peer requests a transfer-out for one RG.
 	// reqID is the request-scoped identifier carried on the wire; the demoted
 	// owner binds its auto-restore lease to it so a stale commit cannot clear a
@@ -2151,18 +2155,24 @@ type SessionSync struct {
 	// above, and draw from their OWN counter so a lease push never gates a
 	// DHCP one (or vice versa).
 	persistentNatLeaseSeqCounter atomic.Uint64
+	// #18621: peer RETH neighbor snapshot full-set sequence counter.
+	rethNeighSeqCounter atomic.Uint64
 
 	recvSeqMu                 sync.Mutex
 	ipsecRecvSeq              fullSetSeqGuard
 	dhcpV4RecvSeq             fullSetSeqGuard
 	dhcpV6RecvSeq             fullSetSeqGuard
 	persistentNatLeaseRecvSeq fullSetSeqGuard
+	rethNeighRecvSeq          fullSetSeqGuard
 	// #10018: lease full-set commit and callback order must match the
 	// high-water mark order across the two fabric receive loops. Decode is
 	// performed without this lock, then the commit advances the guard and
 	// invokes the callback while serialized so an older decoded frame cannot
 	// regress the imported lease set after a newer frame.
 	persistentNatLeaseApplyMu sync.Mutex
+	// #18621: serializes RETH neighbor snapshot sequence advance + callback
+	// across the two fabric receive loops.
+	rethNeighApplyMu sync.Mutex
 	// IPsec commits are serialized with the sequence advance and callback so
 	// the held set follows the same order as its last-applied high-water.
 	ipsecApplyMu sync.Mutex

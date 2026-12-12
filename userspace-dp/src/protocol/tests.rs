@@ -3444,6 +3444,17 @@ fn wire_invariant_default_specimens() {
                 dst_port: 443,
                 protocol: 6,
             }),
+            standby_neighbors: vec![NeighborSnapshot {
+                interface: "ge-0-0-1".into(),
+                ifindex: 5,
+                family: "inet".into(),
+                ip: "10.0.1.10".into(),
+                mac: "02:aa:bb:cc:dd:ee".into(),
+                state: "reachable".into(),
+                router: false,
+                link_local: false,
+            }],
+            standby_neighbor_rg_ids: vec![1],
             ..Default::default()
         }),
     );

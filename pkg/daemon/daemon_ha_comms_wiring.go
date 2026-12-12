@@ -342,6 +342,9 @@ func (d *Daemon) wireSessionSyncConfigCallbacks(ss *cluster.SessionSync) {
 	// the population session sync cannot carry, because a lease with no
 	// flows has no session to be derived from.
 	d.wirePersistentNatLeaseCallbacks(ss)
+	// #18621: the standby installs peer-synced RETH neighbors as bounded hints
+	// so failover starts warm without cold ARP/ND misses.
+	d.wireRethNeighborSyncCallbacks(ss)
 
 	// #18648: bind this SessionSync's initial CurrentConfigGen() to the
 	// currently published store activeGen before ss.Start() can stamp any
@@ -369,6 +372,7 @@ func (d *Daemon) wireSessionSyncConfigCallbacks(ss *cluster.SessionSync) {
 	ss.OnPeerCapabilitiesChanged = func() {
 		d.invalidateConfigSyncPushedKeepWireGen()
 		d.reconcileConfigSyncToPeer("peer capabilities learned")
+		d.nudgeRethNeighborSyncImmediate()
 	}
 	// #19452: when an established unauthenticated stream promotes in place to
 	// authenticated (#6628), re-push any unacknowledged config generation over
@@ -937,6 +941,10 @@ func (d *Daemon) startClusterSyncAuxLoops(commsCtx context.Context, cc *config.C
 	// master inside the loop, so a standby never echoes back what it
 	// imported. Scoped to the comms context like the loops above.
 	go d.runPersistentNatLeaseSyncLoop(commsCtx)
+
+	// #18621: push locally-primary RETH neighbors to the standby peer so
+	// takeover starts warm without cold ARP/ND misses.
+	go d.runRethNeighborSyncLoop(commsCtx)
 }
 
 // startFabricForwardingLoops starts the fabric peer population loops (fab0 and,

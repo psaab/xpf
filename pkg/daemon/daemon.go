@@ -469,6 +469,8 @@ type Daemon struct {
 	// of the #4407 Daemon god-struct decomposition — grouping only, no
 	// behavior change. The mirrored ddnsReconcile* fields above remain flat.
 	dhcpLeaseSync dhcpLeaseSyncState
+	// #18621: peer RETH neighbor sync state (30s reconcile + debounced nudges).
+	rethNeighSync rethNeighborSyncState
 	// #8967: lifecycle for the IPsec SA advertisement loop, so the knob can
 	// be toggled from the apply path like its three sibling loops.
 	ipsecSASync    ipsecSASyncState
@@ -2764,21 +2766,25 @@ func New(opts Options) (*Daemon, error) {
 
 	backgroundApplyContext, backgroundApplyCancel := context.WithCancel(context.Background())
 	d := &Daemon{
-		daemonLockLease:            lease,
-		opts:                       opts,
-		startTime:                  time.Now(),
-		store:                      store,
-		fabricSlots:                [2]fabricSlot{{name: "fabric"}, {name: "fabric1"}},
-		arpResponders:              newProxyARPResponders(),
-		rgStates:                   make(map[int]*rgStateMachine),
-		blackholeRoutes:            make(map[int][]netlink.Route),
-		reconcileNowCh:             make(chan struct{}, 1),
-		fatalCh:                    make(chan error, 1),
-		backgroundApplyContext:     backgroundApplyContext,
-		backgroundApplyCancel:      backgroundApplyCancel,
-		ddnsReconcileNowCh:         make(chan struct{}, 1),
-		surfaceA:                   surfaceAState{reconcileNowCh: make(chan struct{}, 1)},
-		dhcpLeaseSync:              dhcpLeaseSyncState{nowCh: make(chan struct{}, 1)},
+		daemonLockLease:        lease,
+		opts:                   opts,
+		startTime:              time.Now(),
+		store:                  store,
+		fabricSlots:            [2]fabricSlot{{name: "fabric"}, {name: "fabric1"}},
+		arpResponders:          newProxyARPResponders(),
+		rgStates:               make(map[int]*rgStateMachine),
+		blackholeRoutes:        make(map[int][]netlink.Route),
+		reconcileNowCh:         make(chan struct{}, 1),
+		fatalCh:                make(chan error, 1),
+		backgroundApplyContext: backgroundApplyContext,
+		backgroundApplyCancel:  backgroundApplyCancel,
+		ddnsReconcileNowCh:     make(chan struct{}, 1),
+		surfaceA:               surfaceAState{reconcileNowCh: make(chan struct{}, 1)},
+		dhcpLeaseSync:          dhcpLeaseSyncState{nowCh: make(chan struct{}, 1)},
+		rethNeighSync: rethNeighborSyncState{
+			nudgeCh:     make(chan struct{}, 1),
+			immediateCh: make(chan struct{}, 1),
+		},
 		ipsecSANudgeCh:             make(chan struct{}, 1),
 		proxyARPNudgeCh:            make(chan struct{}, 1),
 		hostInboundGapWakeCh:       make(chan struct{}, 1),

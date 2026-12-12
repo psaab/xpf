@@ -430,6 +430,24 @@ impl crate::afxdp::Coordinator {
                     });
             }
         }
+        // #18621: clamp remaining TTL of peer-synced standby neighbor hints on
+        // the newly-activated RGs' egress interfaces to the bounded 30 s
+        // post-promotion grace window. First packets hit them immediately with
+        // 0 misses while the warm pass below solicits local ARP/ND confirmation
+        // in the background; any unreachable peer hint expires cleanly at 30 s.
+        let mut activated_ifindexes: FastSet<i32> = FastSet::default();
+        for (&ifindex, iface) in &self.forwarding.egress {
+            if ifindex > 0 && activated_rgs.contains(&iface.redundancy_group) {
+                activated_ifindexes.insert(ifindex);
+            }
+        }
+        if !activated_ifindexes.is_empty() {
+            self.neighbors.dynamic.clamp_peer_synced_ttl_for_ifindexes(
+                &activated_ifindexes,
+                monotonic_nanos(),
+                crate::afxdp::sharded_neighbor::PEER_SYNCED_POST_PROMOTE_GRACE_NS,
+            );
+        }
         // #1636 option C: an RG just became forwarding-active on this
         // node. Repopulate the kernel neighbor cache for the now-active
         // next-hops (entries may have aged to NUD_FAILED while this node

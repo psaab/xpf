@@ -844,7 +844,12 @@ type ControlRequest struct {
 	Neighbors          []NeighborSnapshot `json:"neighbors"`
 	NeighborGeneration uint64             `json:"neighbor_generation,omitempty"`
 	NeighborReplace    bool               `json:"neighbor_replace,omitempty"`
-	Fabrics            []FabricSnapshot   `json:"fabrics,omitempty"`
+	// #18621: peer-synced unicast neighbors for standby RETH prefixes, carried
+	// by the `sync_standby_neighbors` verb. Additive omitempty so all other
+	// requests are byte-identical and pre-#18621 helpers ignore the fields.
+	StandbyNeighbors     []NeighborSnapshot `json:"standby_neighbors,omitempty"`
+	StandbyNeighborRGIDs []int              `json:"standby_neighbor_rg_ids,omitempty"`
+	Fabrics              []FabricSnapshot   `json:"fabrics,omitempty"`
 	// CtrlStampDeadlineMonoNS (#18560) is the absolute CLOCK_MONOTONIC
 	// deadline of the grant that lets the helper advance the userspace_ctrl
 	// generation stamp itself at its worker-visible publish. Stamped only by

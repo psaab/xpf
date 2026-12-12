@@ -208,9 +208,28 @@ pub(crate) const REFUSED_PROBE_VERIFY_MAX_AGE_NS: u64 = 60_000_000_000;
 /// cannot stay pinned forever if the kernel table never re-learns it.
 pub(crate) const KERNEL_GC_EVICTION_GRACE_NS: u64 = 30_000_000_000;
 
+/// #18621: maximum lifetime of a peer-synced standby neighbor hint without a
+/// fresh refresh from the peer (3x the daemon's 30 s reconcile interval).
+pub(crate) const PEER_SYNCED_NEIGHBOR_MAX_AGE_NS: u64 = 90_000_000_000;
+
+/// #18621: bounded post-promotion grace window for peer-synced neighbor hints
+/// after their owning RG activates locally. Local ARP/ND confirmation promotes
+/// live entries within milliseconds; unreachable peer hints expire cleanly.
+pub(crate) const PEER_SYNCED_POST_PROMOTE_GRACE_NS: u64 = 30_000_000_000;
+
+/// #18621: aggregate cap on peer-synced standby neighbor hints across all shards.
+pub(crate) const MAX_STANDBY_NEIGHBORS: usize = 4096;
+
+/// #19231 / #19232 / #18621: packed bitflags on `NeighborRecord::flags`.
+pub(crate) const NEIGH_FLAG_KERNEL_DIVERGED: u8 = 1 << 0;
+pub(crate) const NEIGH_FLAG_KERNEL_GC_EVICTED: u8 = 1 << 1;
+pub(crate) const NEIGH_FLAG_PEER_SYNCED: u8 = 1 << 2;
+
 /// Dynamic-neighbor metadata kept private to the sharded map. RX source
 /// learns and XSK ARP/NDP learns carry an age lease; kernel and
-/// control-plane updates clear it.
+/// control-plane updates clear it. Peer-synced standby hints (#18621) set
+/// `NEIGH_FLAG_PEER_SYNCED` and store their monotonic expiry deadline in
+/// `last_seen_ns`.
 #[derive(Clone, Copy)]
 pub(crate) struct NeighborRecord {
     entry: NeighborEntry,
@@ -220,30 +239,52 @@ pub(crate) struct NeighborRecord {
     /// observation, or kernel confirmation). Maintained independently of
     /// `last_rx_learned_ns` so kernel-backed entries still track liveness
     /// without re-arming RX aging.
+    ///
+    /// #18621: when `NEIGH_FLAG_PEER_SYNCED` is set, this field instead holds
+    /// the monotonic expiry deadline (`now_ns + TTL`) so `clamp_peer_synced_ttl_for_ifindexes`
+    /// and `age_expired_peer_synced_neighbors` operate in-place with zero
+    /// struct growth. Any local promotion clears `NEIGH_FLAG_PEER_SYNCED` and
+    /// resets `last_seen_ns` to a truthful local timestamp (never keeping a
+    /// future expiry deadline).
     last_seen_ns: u64,
-    /// #19231: true iff the Linux kernel neighbor table diverged to a
-    /// refused differing MAC while this record holds `entry.mac`. Stored
-    /// directly on the record so it never expires at 60 s and cannot be
-    /// evicted by a 4,096-key verification-table flood. Cleared only when the
-    /// kernel confirms `entry.mac` or `entry.mac` is legitimately replaced
-    /// or removed.
-    kernel_diverged: bool,
-    /// #19232: true iff Linux kernel GC evicted a usable-state matching-MAC
-    /// entry (`RTM_DELNEIGH` with `lladdr == Some(entry.mac)` and usable NUD
-    /// state). Fits in the 1-byte tail padding next to `kernel_diverged` so
-    /// `size_of::<NeighborRecord>()` remains 32 bytes (#19230). Cleared on any
-    /// usable `RTM_NEWNEIGH` matching `entry.mac` or on replacement/removal.
-    kernel_gc_evicted: bool,
+    /// Packed `NEIGH_FLAG_*` bits (`KERNEL_DIVERGED`, `KERNEL_GC_EVICTED`,
+    /// `PEER_SYNCED`). Keeps `size_of::<NeighborRecord>() == 32`.
+    flags: u8,
 }
 
+const _: () = assert!(std::mem::size_of::<NeighborRecord>() == 32);
+
 impl NeighborRecord {
+    #[inline]
+    fn is_kernel_diverged(self) -> bool {
+        (self.flags & NEIGH_FLAG_KERNEL_DIVERGED) != 0
+    }
+
+    #[inline]
+    fn is_kernel_gc_evicted(self) -> bool {
+        (self.flags & NEIGH_FLAG_KERNEL_GC_EVICTED) != 0
+    }
+
+    #[inline]
+    fn is_peer_synced(self) -> bool {
+        (self.flags & NEIGH_FLAG_PEER_SYNCED) != 0
+    }
+
+    #[inline]
+    fn set_flag(&mut self, bit: u8, value: bool) {
+        if value {
+            self.flags |= bit;
+        } else {
+            self.flags &= !bit;
+        }
+    }
+
     fn authoritative(entry: NeighborEntry) -> Self {
         Self {
             entry,
             last_rx_learned_ns: None,
             last_seen_ns: 0,
-            kernel_diverged: false,
-            kernel_gc_evicted: false,
+            flags: 0,
         }
     }
 
@@ -252,8 +293,16 @@ impl NeighborRecord {
             entry,
             last_rx_learned_ns: Some(now_ns),
             last_seen_ns: now_ns,
-            kernel_diverged: false,
-            kernel_gc_evicted: false,
+            flags: 0,
+        }
+    }
+
+    fn peer_synced(entry: NeighborEntry, expires_at_ns: u64) -> Self {
+        Self {
+            entry,
+            last_rx_learned_ns: None,
+            last_seen_ns: expires_at_ns,
+            flags: NEIGH_FLAG_PEER_SYNCED,
         }
     }
 }
@@ -640,7 +689,7 @@ impl ShardedNeighborMap {
     ) -> (Option<NeighborEntry>, bool) {
         let mut shard = self.lock_shard(shard_idx(key));
         let entry = shard.get_mut(key).map(|record| {
-            if record.entry.mac == mac {
+            if record.entry.mac == mac && !record.is_peer_synced() {
                 record.last_seen_ns = record.last_seen_ns.max(now_ns);
                 if record.last_rx_learned_ns.is_some() {
                     record.last_rx_learned_ns =
@@ -807,12 +856,17 @@ impl ShardedNeighborMap {
         // the SAME MAC does not bump.
         let now_ns = super::neighbor::monotonic_nanos();
         let prior = shard.get(&key).copied();
+        let prior_peer_synced = prior.is_some_and(NeighborRecord::is_peer_synced);
         let changed_mac = prior.is_some_and(|prior| prior.entry.mac != val.mac);
-        if changed_mac && !self.peek_arp_reply_solicited_for_mac(&key, Some(val.mac), now_ns) {
+        if changed_mac
+            && !prior_peer_synced
+            && !self.peek_arp_reply_solicited_for_mac(&key, Some(val.mac), now_ns)
+        {
             // A kernel GETNEIGH result is not evidence that an unsolicited
             // ARP/NA update was solicited. Only a matching MAC-bound or
             // key-only probe token may authorize the resolver's second write
-            // conduit (#15097/#19231).
+            // conduit (#15097/#19231). Peer-synced hints (#18621) are unpinned
+            // and always yield to a local kernel GETNEIGH answer.
             return false;
         }
         if changed_mac {
@@ -820,7 +874,7 @@ impl ShardedNeighborMap {
             self.bump_shard_epoch(idx);
         }
         let last_seen_ns = match prior {
-            Some(p) if p.entry.mac == val.mac => p.last_seen_ns.max(now_ns),
+            Some(p) if !p.is_peer_synced() && p.entry.mac == val.mac => p.last_seen_ns.max(now_ns),
             _ => now_ns,
         };
         shard.insert(
@@ -829,8 +883,7 @@ impl ShardedNeighborMap {
                 entry: val,
                 last_rx_learned_ns: None,
                 last_seen_ns,
-                kernel_diverged: false,
-                kernel_gc_evicted: false,
+                flags: 0,
             },
         );
         if changed_mac {
@@ -986,6 +1039,12 @@ impl ShardedNeighborMap {
         let mut shard = self.lock_shard(idx);
         if let Some(record) = shard.get_mut(&key) {
             if record.entry.mac == val.mac {
+                if record.is_peer_synced() {
+                    // #18621: local XSK NA confirms the peer-synced hint;
+                    // promote to a locally-observed XSK-learned binding.
+                    *record = NeighborRecord::xsk_learned(val, now_ns);
+                    return Some(false);
+                }
                 record.last_seen_ns = record.last_seen_ns.max(now_ns);
                 if record.last_rx_learned_ns.is_some() {
                     record.last_rx_learned_ns =
@@ -1061,11 +1120,15 @@ impl ShardedNeighborMap {
     ) -> Option<bool> {
         let idx = shard_idx(&key);
         let mut shard = self.lock_shard(idx);
-        let prior_mac = shard.get(&key).map(|existing| existing.entry.mac);
+        let prior = shard.get(&key).copied();
+        let prior_mac = prior.map(|existing| existing.entry.mac);
+        let prior_peer_synced = prior.is_some_and(NeighborRecord::is_peer_synced);
         // #11069: an UNSOLICITED Override=1 NA gets Override=0 semantics
         // (ARP #10704 parity): it may create or refresh, never replace a
         // live differing LLA — the unsolicited-NA next-hop hijack primitive.
-        let effective_override = override_flag && solicited;
+        // #18621: a peer-synced standby hint is unpinned, so local kernel/ARP
+        // writes unconditionally overwrite it without #10704/#19231 refusal.
+        let effective_override = (override_flag && solicited) || prior_peer_synced;
         // #9893 CAS: Override=0 creates or refreshes but never replaces a
         // live differing LLA. Under the same lock as the write below.
         if !effective_override && prior_mac.is_some_and(|old| old != val.mac) {
@@ -1077,6 +1140,16 @@ impl ShardedNeighborMap {
             return None;
         }
         if prior_mac == Some(val.mac) {
+            if prior_peer_synced {
+                // #18621: local confirmation matching a peer-synced hint
+                // promotes it immediately and clears NEIGH_FLAG_PEER_SYNCED.
+                let record = match learn_now_ns {
+                    Some(now_ns) => NeighborRecord::xsk_learned(val, now_ns),
+                    None => NeighborRecord::authoritative(val),
+                };
+                shard.insert(key, record);
+                return Some(false);
+            }
             // #15247: an XSK re-advert refreshes the lease so a live
             // neighbor is not aged out; kernel-monitor refreshes (None)
             // leave the record authoritative. #15769: refresh ONLY an
@@ -1220,14 +1293,15 @@ impl ShardedNeighborMap {
         let mut shard = self.lock_shard(shard_idx(&key));
         if let Some(record) = shard.get_mut(&key)
             && record.entry.mac == held_mac
+            && !record.is_peer_synced()
         {
-            record.kernel_diverged = true;
+            record.set_flag(NEIGH_FLAG_KERNEL_DIVERGED, true);
         }
     }
 
     /// #19231: true iff the held record for `key` currently has `entry.mac ==
-    /// held_mac` and `kernel_diverged == true` (never expires at 60 s and
-    /// immune to 4,096-key verification-table saturation).
+    /// held_mac` and `NEIGH_FLAG_KERNEL_DIVERGED` set (never expires at 60 s
+    /// and immune to 4,096-key verification-table saturation).
     pub(crate) fn is_kernel_diverged_for_held(
         &self,
         key: &(i32, IpAddr),
@@ -1235,7 +1309,7 @@ impl ShardedNeighborMap {
     ) -> bool {
         self.lock_shard(shard_idx(key))
             .get(key)
-            .is_some_and(|r| r.entry.mac == held_mac && r.kernel_diverged)
+            .is_some_and(|r| r.entry.mac == held_mac && r.is_kernel_diverged())
     }
 
     /// #19232: mark a held neighbor record as evicted by Linux kernel GC while
@@ -1248,8 +1322,9 @@ impl ShardedNeighborMap {
         let mut shard = self.lock_shard(shard_idx(&key));
         if let Some(record) = shard.get_mut(&key)
             && record.entry.mac == held_mac
+            && !record.is_peer_synced()
         {
-            record.kernel_gc_evicted = true;
+            record.set_flag(NEIGH_FLAG_KERNEL_GC_EVICTED, true);
         }
     }
 
@@ -1262,7 +1337,7 @@ impl ShardedNeighborMap {
     ) -> bool {
         self.lock_shard(shard_idx(key))
             .get(key)
-            .is_some_and(|r| r.entry.mac == held_mac && r.kernel_gc_evicted)
+            .is_some_and(|r| r.entry.mac == held_mac && r.is_kernel_gc_evicted())
     }
 
     /// #19232: true iff `key` holds `held_mac` under active kernel GC-eviction
@@ -1282,7 +1357,7 @@ impl ShardedNeighborMap {
         let Some(r) = record else {
             return false;
         };
-        if r.entry.mac != held_mac || !r.kernel_gc_evicted {
+        if r.entry.mac != held_mac || !r.is_kernel_gc_evicted() {
             return false;
         }
         if self.has_active_verification_for_held(key, held_mac) {
@@ -1315,7 +1390,7 @@ impl ShardedNeighborMap {
             let mut shard = self.lock_shard(idx);
             let before = shard.len();
             shard.retain(|key, record| {
-                if !record.kernel_gc_evicted {
+                if !record.is_kernel_gc_evicted() {
                     return true;
                 }
                 if active_verifications
@@ -1327,6 +1402,175 @@ impl ShardedNeighborMap {
                 record.last_seen_ns != 0
                     && now_ns.saturating_sub(record.last_seen_ns) < KERNEL_GC_EVICTION_GRACE_NS
             });
+            let shard_removed = before - shard.len();
+            if shard_removed != 0 {
+                self.bump_shard_epoch(idx);
+                removed += shard_removed;
+            }
+        }
+        removed
+    }
+
+    /// #18621: true iff `key` currently holds an unconfirmed peer-synced
+    /// standby neighbor hint.
+    pub(crate) fn is_peer_synced(&self, key: &(i32, IpAddr)) -> bool {
+        self.lock_shard(shard_idx(key))
+            .get(key)
+            .is_some_and(|r| r.is_peer_synced())
+    }
+
+    /// #18621: true iff `key` is present AND locally confirmed (not a
+    /// peer-synced standby hint). Used by `Coordinator::queue_warm_pass` so
+    /// RG takeover still solicits local ARP/ND confirmation in the background
+    /// while first packets hit the peer-synced hint with zero misses.
+    pub(crate) fn contains_locally_confirmed(&self, key: &(i32, IpAddr)) -> bool {
+        self.lock_shard(shard_idx(key))
+            .get(key)
+            .is_some_and(|r| !r.is_peer_synced())
+    }
+
+    /// #18621: atomically reconcile peer-synced standby neighbor hints for
+    /// `target_ifindexes` against `entries`.
+    ///
+    /// Invariants:
+    /// - NEVER overwrites or removes a locally confirmed entry
+    ///   (`!is_peer_synced()`).
+    /// - Removes stale `PEER_SYNCED` entries on `target_ifindexes` that are
+    ///   absent from `entries`, bumping only affected shard epochs.
+    /// - Inserts/refreshes `PEER_SYNCED` entries with deadline
+    ///   `now_ns + PEER_SYNCED_NEIGHBOR_MAX_AGE_NS` (90 s), enforcing the
+    ///   aggregate `MAX_STANDBY_NEIGHBORS` (4096) and per-shard caps.
+    /// - Bumps `insert_generation` when any new entry is installed or MAC
+    ///   changes.
+    pub(crate) fn bulk_sync_standby_neighbors(
+        &self,
+        target_ifindexes: &FastSet<i32>,
+        entries: &[(i32, IpAddr, NeighborEntry)],
+        now_ns: u64,
+    ) -> usize {
+        if target_ifindexes.is_empty() {
+            return 0;
+        }
+        let mut incoming: FastMap<(i32, IpAddr), NeighborEntry> = FastMap::default();
+        incoming.reserve(entries.len().min(MAX_STANDBY_NEIGHBORS));
+        for &(ifindex, ip, entry) in entries {
+            if !target_ifindexes.contains(&ifindex) {
+                continue;
+            }
+            if incoming.len() >= MAX_STANDBY_NEIGHBORS && !incoming.contains_key(&(ifindex, ip)) {
+                break;
+            }
+            incoming.insert((ifindex, ip), entry);
+        }
+        let expires_at_ns = now_ns.saturating_add(PEER_SYNCED_NEIGHBOR_MAX_AGE_NS);
+
+        let (applied, inserted_any) = self.with_all_shards(|bulk| {
+            let mut changed_shards = [false; NUM_SHARDS];
+            let mut total_peer_synced: usize = 0;
+
+            // Pass 1: prune stale PEER_SYNCED entries on target_ifindexes and
+            // count surviving PEER_SYNCED entries across all shards.
+            for (idx, shard) in bulk.guards.iter_mut().enumerate() {
+                let before = shard.len();
+                shard.retain(|key, record| {
+                    if !record.is_peer_synced() {
+                        return true;
+                    }
+                    if target_ifindexes.contains(&key.0) && !incoming.contains_key(key) {
+                        return false;
+                    }
+                    true
+                });
+                if shard.len() != before {
+                    changed_shards[idx] = true;
+                }
+                total_peer_synced += shard.values().filter(|r| r.is_peer_synced()).count();
+            }
+
+            // Pass 2: insert or refresh PEER_SYNCED entries without ever
+            // overwriting a locally confirmed record.
+            let mut applied = 0usize;
+            let mut inserted_any = false;
+            for (key, entry) in incoming {
+                let idx = shard_idx(&key);
+                let shard = &mut bulk.guards[idx];
+                if let Some(existing) = shard.get_mut(&key) {
+                    if !existing.is_peer_synced() {
+                        // Locally confirmed entry always wins.
+                        continue;
+                    }
+                    if existing.entry.mac != entry.mac {
+                        changed_shards[idx] = true;
+                        inserted_any = true;
+                    }
+                    existing.entry = entry;
+                    existing.last_rx_learned_ns = None;
+                    existing.last_seen_ns = expires_at_ns;
+                    existing.flags = NEIGH_FLAG_PEER_SYNCED;
+                    applied += 1;
+                } else {
+                    if total_peer_synced >= MAX_STANDBY_NEIGHBORS
+                        || shard.len() >= MAX_DYNAMIC_NEIGHBORS_PER_SHARD
+                    {
+                        continue;
+                    }
+                    shard.insert(key, NeighborRecord::peer_synced(entry, expires_at_ns));
+                    total_peer_synced += 1;
+                    applied += 1;
+                    inserted_any = true;
+                }
+            }
+
+            for (shard, &changed) in changed_shards.iter().enumerate() {
+                if changed {
+                    self.bump_shard_epoch(shard);
+                }
+            }
+            (applied, inserted_any)
+        });
+        self.bump_insert_generation_9071(inserted_any);
+        applied
+    }
+
+    /// #18621: clamp the remaining TTL of every `PEER_SYNCED` entry on
+    /// `ifindexes` to at most `now_ns + grace_ns` (typically
+    /// `PEER_SYNCED_POST_PROMOTE_GRACE_NS = 30 s`) when their owning RG
+    /// activates locally. Never extends an already-shorter deadline.
+    pub(crate) fn clamp_peer_synced_ttl_for_ifindexes(
+        &self,
+        ifindexes: &FastSet<i32>,
+        now_ns: u64,
+        grace_ns: u64,
+    ) -> usize {
+        if ifindexes.is_empty() {
+            return 0;
+        }
+        let max_deadline = now_ns.saturating_add(grace_ns);
+        let mut clamped = 0usize;
+        for idx in 0..NUM_SHARDS {
+            let mut shard = self.lock_shard(idx);
+            for (key, record) in shard.iter_mut() {
+                if record.is_peer_synced()
+                    && ifindexes.contains(&key.0)
+                    && record.last_seen_ns > max_deadline
+                {
+                    record.last_seen_ns = max_deadline;
+                    clamped += 1;
+                }
+            }
+        }
+        clamped
+    }
+
+    /// #18621: expire `PEER_SYNCED` standby neighbor hints whose monotonic
+    /// deadline has elapsed (`now_ns >= last_seen_ns`). Advances only affected
+    /// shard epochs so cached flows stop using expired hints.
+    pub(crate) fn age_expired_peer_synced_neighbors(&self, now_ns: u64) -> usize {
+        let mut removed = 0usize;
+        for idx in 0..NUM_SHARDS {
+            let mut shard = self.lock_shard(idx);
+            let before = shard.len();
+            shard.retain(|_, record| !record.is_peer_synced() || now_ns < record.last_seen_ns);
             let shard_removed = before - shard.len();
             if shard_removed != 0 {
                 self.bump_shard_epoch(idx);
@@ -1547,7 +1791,7 @@ impl ShardedNeighborMap {
     pub(crate) fn clear_kernel_neighbor_divergence(&self, key: &(i32, IpAddr)) {
         let mut shard = self.lock_shard(shard_idx(key));
         if let Some(record) = shard.get_mut(key) {
-            record.kernel_diverged = false;
+            record.set_flag(NEIGH_FLAG_KERNEL_DIVERGED, false);
         }
     }
 
@@ -1714,9 +1958,15 @@ impl ShardedNeighborMap {
         if let Some(record) = shard.get_mut(key)
             && record.entry.mac == mac
         {
-            record.last_seen_ns = record.last_seen_ns.max(now_ns);
-            record.kernel_diverged = false;
-            record.kernel_gc_evicted = false;
+            let was_peer_synced = record.is_peer_synced();
+            if was_peer_synced {
+                // #18621: clear the future expiry deadline stored in
+                // `last_seen_ns` before promoting to locally confirmed.
+                record.last_seen_ns = now_ns;
+            } else {
+                record.last_seen_ns = record.last_seen_ns.max(now_ns);
+            }
+            record.flags = 0;
             if confirmed || record.last_rx_learned_ns.is_none() {
                 record.last_rx_learned_ns = None;
             }
@@ -1741,9 +1991,12 @@ impl ShardedNeighborMap {
             if record.entry.mac != mac {
                 return false;
             }
-            record.last_seen_ns = record.last_seen_ns.max(now_ns);
-            if record.last_rx_learned_ns.is_some() {
-                record.last_rx_learned_ns = record.last_rx_learned_ns.map(|seen| seen.max(now_ns));
+            if !record.is_peer_synced() {
+                record.last_seen_ns = record.last_seen_ns.max(now_ns);
+                if record.last_rx_learned_ns.is_some() {
+                    record.last_rx_learned_ns =
+                        record.last_rx_learned_ns.map(|seen| seen.max(now_ns));
+                }
             }
         }
         !keys.is_empty()
@@ -2220,51 +2473,54 @@ impl<'a> BulkShardGuard<'a> {
         kernel_gc_evicted: bool,
     ) {
         let i = shard_idx(&key);
+        let mut flags = 0u8;
+        if kernel_diverged {
+            flags |= NEIGH_FLAG_KERNEL_DIVERGED;
+        }
+        if kernel_gc_evicted {
+            flags |= NEIGH_FLAG_KERNEL_GC_EVICTED;
+        }
         self.guards[i].insert(
             key,
             NeighborRecord {
                 entry: val,
                 last_rx_learned_ns: None,
                 last_seen_ns,
-                kernel_diverged,
-                kernel_gc_evicted,
+                flags,
             },
         );
     }
 
     /// Insert or refresh an RX source-learned entry monotonically. A same-MAC
     /// refresh of an entry already backed by the kernel preserves that status;
-    /// a new or changed MAC starts a userspace-only lease.
+    /// a new, peer-synced (#18621), or changed MAC starts a userspace-only lease.
     fn insert_rx_learned(&mut self, key: (i32, IpAddr), val: NeighborEntry, now_ns: u64) {
         let i = shard_idx(&key);
-        let (last_rx_learned_ns, last_seen_ns, kernel_diverged, kernel_gc_evicted) =
-            match self.guards[i].get(&key).copied() {
-                Some(prior) if prior.entry.mac == val.mac => (
-                    prior.last_rx_learned_ns.map(|seen| seen.max(now_ns)),
-                    prior.last_seen_ns.max(now_ns),
-                    prior.kernel_diverged,
-                    prior.kernel_gc_evicted,
+        let (last_rx_learned_ns, last_seen_ns, flags) = match self.guards[i].get(&key).copied() {
+            Some(prior) if prior.is_peer_synced() => (Some(now_ns), now_ns, 0u8),
+            Some(prior) if prior.entry.mac == val.mac => (
+                prior.last_rx_learned_ns.map(|seen| seen.max(now_ns)),
+                prior.last_seen_ns.max(now_ns),
+                prior.flags,
+            ),
+            Some(prior) => (
+                Some(
+                    prior
+                        .last_rx_learned_ns
+                        .map_or(now_ns, |seen| seen.max(now_ns)),
                 ),
-                Some(prior) => (
-                    Some(
-                        prior
-                            .last_rx_learned_ns
-                            .map_or(now_ns, |seen| seen.max(now_ns)),
-                    ),
-                    now_ns,
-                    false,
-                    false,
-                ),
-                None => (Some(now_ns), now_ns, false, false),
-            };
+                now_ns,
+                0u8,
+            ),
+            None => (Some(now_ns), now_ns, 0u8),
+        };
         self.guards[i].insert(
             key,
             NeighborRecord {
                 entry: val,
                 last_rx_learned_ns,
                 last_seen_ns,
-                kernel_diverged,
-                kernel_gc_evicted,
+                flags,
             },
         );
     }
@@ -2290,18 +2546,25 @@ impl<'a> BulkShardGuard<'a> {
 
     /// #19231: read `(entry, last_seen_ns, kernel_diverged)` under the bulk
     /// lock so same-MAC replaces preserve liveness and kernel-divergence flags.
+    /// #18621: a `PEER_SYNCED` record holds a future expiry deadline in
+    /// `last_seen_ns` and must never carry that deadline into a promoted
+    /// manager-backed row, so return `(entry, 0, false, false)` for it.
     pub(crate) fn get_with_liveness_and_divergence(
         &self,
         key: &(i32, IpAddr),
     ) -> Option<(NeighborEntry, u64, bool, bool)> {
         let i = shard_idx(key);
         self.guards[i].get(key).map(|record| {
-            (
-                record.entry,
-                record.last_seen_ns,
-                record.kernel_diverged,
-                record.kernel_gc_evicted,
-            )
+            if record.is_peer_synced() {
+                (record.entry, 0, false, false)
+            } else {
+                (
+                    record.entry,
+                    record.last_seen_ns,
+                    record.is_kernel_diverged(),
+                    record.is_kernel_gc_evicted(),
+                )
+            }
         })
     }
 

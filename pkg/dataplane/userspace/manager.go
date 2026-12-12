@@ -669,11 +669,11 @@ type Manager struct {
 	// userspaceCtrlFlagNoPassToKernel so the fast-transit bypass never arms
 	// against an empty/unpopulated bloom filter.
 	localBloomSynced bool
-	lastRSTv4               []netip.Addr
-	lastRSTv6               []netip.Addr
-	lastRSTAttempt          time.Time
-	lastRSTInstallOK        bool
-	lastSnapshotHash        [32]byte // content hash of last published snapshot (excludes volatile fields)
+	lastRSTv4        []netip.Addr
+	lastRSTv6        []netip.Addr
+	lastRSTAttempt   time.Time
+	lastRSTInstallOK bool
+	lastSnapshotHash [32]byte // content hash of last published snapshot (excludes volatile fields)
 	// applySnapshotOutcomeUnknown (#9520) is set while the helper may hold content
 	// this Manager never saw it accept, so lastSnapshot and lastSnapshotHash may
 	// not describe it. See recordApplySnapshotOutcomeLocked.
@@ -816,6 +816,17 @@ type Manager struct {
 	// reading as "already warned".
 	abandonUnsupportedWarned bool
 	abandonUnsupportedGen    uint64
+
+	// #18621: latest peer-synced standby RETH neighbor set cached for replay
+	// after helper apply_snapshot / restart, dedup, and sticky unknown-verb
+	// suppression per helper procGen. Guarded by mu.
+	standbyNeighbors               []NeighborSnapshot
+	standbyNeighborRGIDs           []int
+	standbyNeighborsValid          bool
+	standbyNeighborsSent           bool
+	standbyNeighborsSentGen        uint64
+	standbyNeighborsUnsupported    bool
+	standbyNeighborsUnsupportedGen uint64
 
 	// syncedImportRefusals counts HA synced-session imports the helper REFUSED
 	// on semantic grounds (#6785) — a stale install generation, the aggregate

@@ -971,6 +971,21 @@
     },
     "session_sync": null,
     "snapshot": null,
+    "standby_neighbor_rg_ids": [
+      1
+    ],
+    "standby_neighbors": [
+      {
+        "family": "inet",
+        "ifindex": 5,
+        "interface": "ge-0-0-1",
+        "ip": "10.0.1.10",
+        "link_local": false,
+        "mac": "02:aa:bb:cc:dd:ee",
+        "router": false,
+        "state": "reachable"
+      }
+    ],
     "suppress_status": false,
     "type": "",
     "version": 0
