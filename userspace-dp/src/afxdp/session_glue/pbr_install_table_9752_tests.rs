@@ -274,7 +274,7 @@ fn inactive_ha() -> BTreeMap<i32, HAGroupRuntime> {
 }
 
 struct SharedMaps {
-    sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    sessions: Arc<crate::afxdp::ShardedSharedSessions>,
     nat_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     forward_wire_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     owner_rg_indexes: SharedSessionOwnerRgIndexes,
@@ -283,7 +283,7 @@ struct SharedMaps {
 
 fn shared_maps() -> SharedMaps {
     SharedMaps {
-        sessions: Arc::new(Mutex::new(FastMap::default())),
+        sessions: std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
         nat_sessions: Arc::new(Mutex::new(FastMap::default())),
         forward_wire_sessions: Arc::new(Mutex::new(FastMap::default())),
         owner_rg_indexes: SharedSessionOwnerRgIndexes::default(),
@@ -1550,7 +1550,7 @@ fn synced_entry_for(
     decision: SessionDecision,
     metadata: SessionMetadata,
 ) -> SyncedSessionEntry {
-    SyncedSessionEntry {
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: key.clone(),
     decision,

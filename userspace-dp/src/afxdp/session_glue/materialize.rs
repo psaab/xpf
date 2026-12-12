@@ -11,12 +11,14 @@ use super::*;
 /// [`apply_deferred_shared_materialization`]; these wrappers serve the cells
 /// that drive one materialize of a capture directly.
 #[cfg(test)]
-pub(super) fn materialize_shared_session_hit(sessions: &mut SessionTable,
-shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
-resolved: &mut ResolvedSessionLookup,
-forwarding: &ForwardingState,
-now_ns: u64,
-tcp_flags: u8,) -> (SessionLookup, bool) {
+pub(super) fn materialize_shared_session_hit(
+    sessions: &mut SessionTable,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
+    resolved: &mut ResolvedSessionLookup,
+    forwarding: &ForwardingState,
+    now_ns: u64,
+    tcp_flags: u8,
+) -> (SessionLookup, bool) {
     materialize_shared_session_hit_adopted(
         sessions,
         shared_sessions,
@@ -56,43 +58,48 @@ tcp_flags: u8,) -> (SessionLookup, bool) {
 /// worker's delete, from the shared row the coordinator had not removed yet,
 /// and restore the revoked incarnation for the rest of the flow's life.
 #[cfg(test)]
-pub(super) fn materialize_shared_session_hit_adopted(sessions: &mut SessionTable,
-shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
-resolved: &mut ResolvedSessionLookup,
-forwarding: &ForwardingState,
-now_ns: u64,
-tcp_flags: u8,
-fabric_adopted: bool,) -> (SessionLookup, bool) { if let Some(captured) = resolved.shared_entry.take() {
-    return match materialize_capture(
-        sessions,
-        shared_sessions,
-        forwarding,
-        &captured,
-        MaterializeInstall {
-            now_ns,
-            tcp_flags,
-            fabric_adopted,
-        },
-    ) {
-        CaptureMaterialize::Core(
-            MaterializeOutcome::Installed(lookup) | MaterializeOutcome::SharedLocal(lookup),
-            _,
-        ) => (lookup, false),
-        // The #10612 miss shape: nothing installed, nothing failed.
-        CaptureMaterialize::CaptureFenced
-        | CaptureMaterialize::Core(MaterializeOutcome::StaleReplayFenced, _) => {
-            (resolved.lookup.clone(), false)
-        }
-        CaptureMaterialize::Refused
-        | CaptureMaterialize::Core(
-            MaterializeOutcome::SharedAbsent
-            | MaterializeOutcome::Superseded
-            | MaterializeOutcome::InstallRefused,
-            _,
-        ) => (resolved.lookup.clone(), true),
-    };
+pub(super) fn materialize_shared_session_hit_adopted(
+    sessions: &mut SessionTable,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
+    resolved: &mut ResolvedSessionLookup,
+    forwarding: &ForwardingState,
+    now_ns: u64,
+    tcp_flags: u8,
+    fabric_adopted: bool,
+) -> (SessionLookup, bool) {
+    if let Some(captured) = resolved.shared_entry.take() {
+        return match materialize_capture(
+            sessions,
+            shared_sessions,
+            forwarding,
+            &captured,
+            MaterializeInstall {
+                now_ns,
+                tcp_flags,
+                fabric_adopted,
+                worker_id: 0,
+            },
+        ) {
+            CaptureMaterialize::Core(
+                MaterializeOutcome::Installed(lookup) | MaterializeOutcome::SharedLocal(lookup),
+                _,
+            ) => (lookup, false),
+            // The #10612 miss shape: nothing installed, nothing failed.
+            CaptureMaterialize::CaptureFenced
+            | CaptureMaterialize::Core(MaterializeOutcome::StaleReplayFenced, _) => {
+                (resolved.lookup.clone(), false)
+            }
+            CaptureMaterialize::Refused
+            | CaptureMaterialize::Core(
+                MaterializeOutcome::SharedAbsent
+                | MaterializeOutcome::Superseded
+                | MaterializeOutcome::InstallRefused,
+                _,
+            ) => (resolved.lookup.clone(), true),
+        };
+    }
+    (resolved.lookup.clone(), false)
 }
-(resolved.lookup.clone(), false) }
 
 /// #19153: what one materialize of a resolve's capture did, before the caller
 /// decides what that means for the packet.
@@ -122,7 +129,7 @@ pub(in crate::afxdp::session_glue) enum CaptureMaterialize {
 /// (#19153 fold 1, r24 P3-1).
 pub(in crate::afxdp::session_glue) fn materialize_capture(
     sessions: &mut SessionTable,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     forwarding: &ForwardingState,
     captured: &SyncedSessionEntry,
     install_inputs: MaterializeInstall,
@@ -286,6 +293,12 @@ pub(in crate::afxdp) fn materialize_divergence(
         fwd_packets: _,
         sibling_last_seen_ns: _,
         last_served_ns: _,
+        created_ns: _,
+        last_activity_ns: _,
+        first_held_ns: _,
+        expires_after_ns: _,
+        seen_rg_epoch: _,
+        materialized_workers: _,
         pptp_call_ids: _,
         persistent_lease_hold: _,
     } = current;
@@ -439,6 +452,9 @@ pub(in crate::afxdp) struct MaterializeInstall {
     /// adoption gate judged this packet against the shared state it read, so
     /// a row that differs from the capture never gets it.
     pub(in crate::afxdp) fabric_adopted: bool,
+    /// #18792: worker id adopting `NatHolder::Worker(worker_id)` and setting
+    /// its bit in `SyncedSessionEntry::materialized_workers` on install.
+    pub(in crate::afxdp) worker_id: u32,
 }
 
 /// #19175: whether a packet's TCP close (FIN or RST) must be left out of the
@@ -552,7 +568,7 @@ pub(in crate::afxdp) enum MaterializeOutcome {
 #[expect(clippy::too_many_arguments, reason = "#19153 fold 2: the core's permit witness, identity, capture and install inputs; one caller per mode")]
 pub(in crate::afxdp) fn materialize_current_shared_under_permit(
     sessions: &mut SessionTable,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     forwarding: &ForwardingState,
     key: &SessionKey,
     expected: Option<CapturedIncarnation>,
@@ -572,6 +588,7 @@ pub(in crate::afxdp) fn materialize_current_shared_under_permit(
         now_ns,
         tcp_flags,
         fabric_adopted,
+        worker_id,
     } = install_inputs;
     // A capture whose incarnation is gone or replaced: the packet resolved
     // against state shared authority no longer names.
@@ -581,11 +598,10 @@ pub(in crate::afxdp) fn materialize_current_shared_under_permit(
         MaterializeDivergence::None
     };
     // Re-read under the permits, and copy out only an incarnation the caller
-    // may install. One clone, inside the lock.
-    let (mut replica, shared_origin) = {
-        let shared = lock_shared_recover(shared_sessions);
-        let Some(current) = shared.get(key) else {
-            return (MaterializeOutcome::SharedAbsent, gone);
+    // may install. One clone, inside the shard lock.
+    let (mut replica, shared_origin) = match shared_sessions.with_entry(key, |current| {
+        let Some(current) = current else {
+            return Err(MaterializeOutcome::SharedAbsent);
         };
         if let Some(expected) = expected
             && !super::promote::same_synced_incarnation(
@@ -594,9 +610,12 @@ pub(in crate::afxdp) fn materialize_current_shared_under_permit(
                 current,
             )
         {
-            return (MaterializeOutcome::Superseded, gone);
+            return Err(MaterializeOutcome::Superseded);
         }
-        (synced_replica_entry(current), current.origin)
+        Ok((synced_replica_entry(current), current.origin))
+    }) {
+        Ok(found) => found,
+        Err(outcome) => return (outcome, gone),
     };
     // A zero token carries no leak provenance and is recomputed locally
     // for peer-synced rows. A nonzero token was computed before this
@@ -696,11 +715,61 @@ pub(in crate::afxdp) fn materialize_current_shared_under_permit(
     // reconstructs close state from the shared class alone, which carries no
     // FIN direction for CLOSING, so a retransmitted FIN would otherwise read
     // as fresh progress and F17 would move the companion's close deadline.
+    let incumbent_entry = sessions.entry_with_origin(&replica_key);
+    let incumbent_same_nat = incumbent_entry
+        .as_ref()
+        .is_some_and(|(d, m, _)| !m.is_reverse && d.nat == replica_decision.nat);
+    // #18792: lazy materialization adopts `NatHolder::Worker(worker_id)` on
+    // forward NAT rows (preserving persistent holds) so this worker's eventual
+    // reap/remove releases its own bit cleanly while `NatHolder::SharedAuthority`
+    // pins the port across un-materialized workers. Rolled back on install refusal.
+    let alias_books_nothing = crate::session::is_forward_wire_alias(&replica_key, replica_decision.nat);
+    let mut reserved_snat_worker = false;
+    let mut reserved_nat64_worker = false;
+    if !replica_metadata.is_reverse && !alias_books_nothing {
+        if replica_decision.nat.rewrite_src.is_some() && !replica_decision.nat.nat64 {
+            let synced_domains = crate::nat::SyncedSourceNatDomains {
+                source_nat_static: replica_source_nat_static,
+                static_externals: forwarding.static_nat.external_identities(),
+                nptv6_externals: Some(forwarding.nptv6.externals_slice()),
+            };
+            if crate::nat::reserve_synced_source_nat_allocation_for_worker_preserving_persistent_hold(
+                &forwarding.iface_nat_allocators,
+                &forwarding.source_nat_rules,
+                &replica_key,
+                replica_decision.nat,
+                replica_metadata.is_reverse,
+                synced_source_nat_zone_pair(forwarding, &replica_metadata),
+                now_ns,
+                worker_id,
+                synced_domains,
+            ) {
+                if !incumbent_same_nat {
+                    reserved_snat_worker = true;
+                }
+            } else {
+                super::worker_commands::note_worker_synced_nat_reserve_refused();
+            }
+        }
+        if replica_decision.nat.nat64 {
+            if crate::nat64::reserve_synced_nat64_allocation_for_worker(
+                &forwarding.nat64,
+                &replica_key,
+                replica_decision.nat,
+                replica_metadata.is_reverse,
+                now_ns,
+                worker_id,
+            ) {
+                if !incumbent_same_nat {
+                    reserved_nat64_worker = true;
+                }
+            } else {
+                super::worker_commands::note_worker_synced_nat_reserve_refused();
+            }
+        }
+    }
     let carried_close =
         sessions.same_incarnation_close_progress(&replica_key, replica_session_id, replica_decision.nat);
-    // #19173: the install stamps the replica's leak incarnation itself, so
-    // its epoch carry compares it with the replaced row's. A refused install
-    // stamps nothing (the incumbent's provenance is untouched).
     let materialized = sessions.upsert_synced_with_origin_and_leak(
         install,
         allow_replace_local,
@@ -710,9 +779,33 @@ pub(in crate::afxdp) fn materialize_current_shared_under_permit(
         sessions.carry_close_progress(&replica_key, carried_close, now_ns);
     }
     if materialized {
-        // The install replaced and discarded the incumbent table entry. Its
-        // exact local reference is no longer owned, even when the new entry
-        // selected the same lease (the pre-install acquire made a second one).
+        if let Some((inc_decision, inc_metadata, _)) = incumbent_entry
+            && !inc_metadata.is_reverse
+            && inc_decision.nat != replica_decision.nat
+            && !crate::session::is_forward_wire_alias(&replica_key, inc_decision.nat)
+        {
+            if inc_decision.nat.rewrite_src.is_some() && !inc_decision.nat.nat64 {
+                crate::nat::release_source_nat_allocation_for_worker_preserving_persistent_hold(
+                    &forwarding.iface_nat_allocators,
+                    &forwarding.source_nat_rules,
+                    &replica_key,
+                    inc_decision.nat,
+                    inc_metadata.is_reverse,
+                    now_ns,
+                    worker_id,
+                );
+            }
+            if inc_decision.nat.nat64 {
+                crate::nat64::release_nat64_allocation_for_worker(
+                    &forwarding.nat64,
+                    &replica_key,
+                    inc_decision.nat,
+                    inc_metadata.is_reverse,
+                    now_ns,
+                    worker_id,
+                );
+            }
+        }
         if let Some(hold) = incumbent_persistent_hold {
             crate::nat::release_recorded_persistent_inbound_hold(
                 &forwarding.source_nat_rules,
@@ -720,13 +813,40 @@ pub(in crate::afxdp) fn materialize_current_shared_under_permit(
                 now_ns,
             );
         }
-    } else if let Some(hold) = acquired_persistent_hold {
-        // A refused materialization did not adopt the local reference.
-        crate::nat::release_recorded_persistent_inbound_hold(
-            &forwarding.source_nat_rules,
-            hold,
-            now_ns,
-        );
+        // #18792: record this worker's materialization bit while `permits` are
+        // still held, and attach `#19046/#19063` live-served clocks.
+        shared_sessions.mark_materialized_worker(&replica_key, worker_id);
+        sessions.attach_live_served_from_registry(&replica_key);
+        sessions.attach_live_served_from_registry(&companion_key);
+    } else {
+        if reserved_snat_worker {
+            crate::nat::release_source_nat_allocation_for_worker_preserving_persistent_hold(
+                &forwarding.iface_nat_allocators,
+                &forwarding.source_nat_rules,
+                &replica_key,
+                replica_decision.nat,
+                replica_metadata.is_reverse,
+                now_ns,
+                worker_id,
+            );
+        }
+        if reserved_nat64_worker {
+            crate::nat64::release_nat64_allocation_for_worker(
+                &forwarding.nat64,
+                &replica_key,
+                replica_decision.nat,
+                replica_metadata.is_reverse,
+                now_ns,
+                worker_id,
+            );
+        }
+        if let Some(hold) = acquired_persistent_hold {
+            crate::nat::release_recorded_persistent_inbound_hold(
+                &forwarding.source_nat_rules,
+                hold,
+                now_ns,
+            );
+        }
     }
     if !materialized {
         // A refused shared repair must not mutate the incumbent local row's
@@ -832,10 +952,11 @@ pub(in crate::afxdp::session_glue) fn apply_deferred_shared_materialization(
     sessions: &mut SessionTable,
     // #19153: the shared map the resolve captured the entry from, re-read
     // under the install permit before the install.
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     forwarding: &ForwardingState,
     now_ns: u64,
     tcp_flags: u8,
+    worker_id: u32,
     verdict: SessionHitVerdict,
     resolved: &mut ResolvedFlowSessionDecision,
 ) {
@@ -862,6 +983,7 @@ pub(in crate::afxdp::session_glue) fn apply_deferred_shared_materialization(
             now_ns,
             tcp_flags,
             fabric_adopted: resolved.fabric_adopted,
+            worker_id,
         },
     ) {
         // The #10612 miss shape: nothing installed, nothing failed.

@@ -26,6 +26,7 @@ use crate::session::{SessionOrigin, TcpHandshakeState};
 use std::net::{IpAddr, Ipv4Addr};
 
 type Map = Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>;
+type SharedMap = std::sync::Arc<crate::afxdp::ShardedSharedSessions>;
 const EXPECTED_STAGE_COUNTS_LOCK_CHUNK_18662: usize = 128;
 pub(crate) const EXPECTED_STAGE_COUNTS_INVOCATION_BUDGET_18662: usize = 16_384;
 
@@ -33,7 +34,7 @@ pub(crate) const EXPECTED_STAGE_COUNTS_INVOCATION_BUDGET_18662: usize = 16_384;
 /// The pre-#18655 per-key helper, verbatim apart from taking the guarded
 /// maps directly. It is the reference the batch must reproduce exactly.
 fn scan_reference(
-    holders: &FastMap<SessionKey, SyncedSessionEntry>,
+    holders: &ShardedTestGuard<'_>,
     wires: &FastMap<SessionKey, SyncedSessionEntry>,
     forward_key: &SessionKey,
     nat: crate::nat::NatDecision,
@@ -43,22 +44,28 @@ fn scan_reference(
     let mut stage = 0u8;
     let mut fwd = 0u64;
     let mut rev = 0u64;
-    for (map, is_wire) in [(holders, false), (wires, true)] {
-        for entry in map.values() {
-            let vouches = if is_wire {
-                entry.key == *forward_key || entry.key == reverse_key || entry.key == wire_key
-            } else {
-                entry.key == *forward_key || entry.key == reverse_key
-            };
-            if !vouches {
-                continue;
-            }
-            if !entry.metadata.is_reverse {
-                stage = stage.max(entry.tcp_handshake_state);
-            }
-            fwd = fwd.max(entry.fwd_packets);
-            rev = rev.max(entry.rev_packets);
+    for entry in holders.values() {
+        let vouches = entry.key == *forward_key || entry.key == reverse_key;
+        if !vouches {
+            continue;
         }
+        if !entry.metadata.is_reverse {
+            stage = stage.max(entry.tcp_handshake_state);
+        }
+        fwd = fwd.max(entry.fwd_packets);
+        rev = rev.max(entry.rev_packets);
+    }
+    for entry in wires.values() {
+        let vouches =
+            entry.key == *forward_key || entry.key == reverse_key || entry.key == wire_key;
+        if !vouches {
+            continue;
+        }
+        if !entry.metadata.is_reverse {
+            stage = stage.max(entry.tcp_handshake_state);
+        }
+        fwd = fwd.max(entry.fwd_packets);
+        rev = rev.max(entry.rev_packets);
     }
     (stage, fwd, rev)
 }
@@ -130,7 +137,7 @@ pub(in crate::afxdp) fn row(
         policy_counter: None,
         nat_scope_ifindex: None,
     };
-    SyncedSessionEntry {
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: key.clone(),
         decision: crate::session::SessionDecision {
@@ -170,9 +177,9 @@ pub(in crate::afxdp) fn row(
     }
 }
 
-fn maps() -> (Map, Map, Map, SharedSessionOwnerRgIndexes) {
+fn maps() -> (SharedMap, Map, Map, SharedSessionOwnerRgIndexes) {
     (
-        Arc::new(Mutex::new(FastMap::default())),
+        std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
         Arc::new(Mutex::new(FastMap::default())),
         Arc::new(Mutex::new(FastMap::default())),
         SharedSessionOwnerRgIndexes::default(),
@@ -196,7 +203,7 @@ impl Lcg {
 /// cannot reach. Returns the maps and the `(key, nat)` queries to compare
 /// (each flow under its own NAT, some under a foreign NAT, absent keys,
 /// duplicates).
-fn mixed_state() -> (Map, Map, SharedSessionOwnerRgIndexes, Vec<(SessionKey, crate::nat::NatDecision)>) {
+fn mixed_state() -> (SharedMap, Map, SharedSessionOwnerRgIndexes, Vec<(SessionKey, crate::nat::NatDecision)>) {
     let (shared, nat_map, wire_map, indexes) = maps();
     let mut rng = Lcg(18655);
     let stages = [
@@ -349,7 +356,7 @@ fn batched_stage_counts_equal_the_per_key_scan_18655() {
     let (shared, wire_map, indexes, queries) = mixed_state();
     let batched = shared_rows_stage_and_counts(&shared, &wire_map, &indexes, &queries);
     assert_eq!(batched.len(), queries.len());
-    let holders = lock_shared_recover(&shared);
+    let holders = shared.lock_recover_for_test();
     let wires = lock_shared_recover(&wire_map);
     let mut nonzero = 0usize;
     for ((key, nat), got) in queries.iter().zip(&batched) {
@@ -406,7 +413,7 @@ fn fixture_holds_wire_rows_keyed_get_cannot_reach_18655() {
 fn indexed_stage_counts_bound_each_hold_small_18662() {
     let (shared, wire_map, indexes, queries) = mixed_state();
     let rows = {
-        let h = lock_shared_recover(&shared);
+        let h = shared.lock_recover_for_test();
         let w = lock_shared_recover(&wire_map);
         (h.len() + w.len()) as u64
     };
@@ -437,14 +444,14 @@ fn indexed_stage_counts_bound_each_hold_small_18662() {
 #[test]
 fn indexed_stage_counts_bound_each_hold_at_64k_18662() {
     const ROWS: usize = 65_536;
-    let shared: Map = Arc::new(Mutex::new(FastMap::default()));
+    let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let wire_map: Map = Arc::new(Mutex::new(FastMap::default()));
     let indexes = SharedSessionOwnerRgIndexes::default();
     let server = v4(172, 16, 80, 200);
     let nat = |i: usize| snat(Some(30_000u16.wrapping_add(i as u16)));
     let mut queries = Vec::with_capacity(ROWS);
     {
-        let mut holders = lock_shared_recover(&shared);
+        let mut holders = (shared).lock_recover_for_test();
         let mut wires = lock_shared_recover(&wire_map);
         for i in 0..ROWS {
             let forward = key(
@@ -988,7 +995,7 @@ fn duplicate_query_fanout_is_charged_to_bounded_work_18662() {
         false,
         6_301,
     );
-    lock_shared_recover(&shared).insert(forward.clone(), row);
+    shared.lock_recover_for_test().insert(forward.clone(), row);
     let queries = vec![(forward, nat); DUPLICATES];
 
     let before = STAGE_COUNTS_WORK_18655.with(|work| work.get());
@@ -1094,6 +1101,16 @@ fn empty_batch_takes_no_lock_and_no_pass_18655() {
     assert_eq!(STAGE_COUNTS_WORK_18655.with(|w| w.get()), before);
 }
 
+fn snapshot_shared(map: &SharedMap) -> Vec<(SessionKey, u64, u64)> {
+    let mut rows: Vec<_> = map
+        .lock_recover_for_test()
+        .iter()
+        .map(|(k, e)| (k.clone(), e.fwd_packets, e.rev_packets))
+        .collect();
+    rows.sort_by(|a, b| format!("{:?}", a.0).cmp(&format!("{:?}", b.0)));
+    rows
+}
+
 fn snapshot(map: &Map) -> Vec<(SessionKey, u64, u64)> {
     let mut rows: Vec<_> = lock_shared_recover(map)
         .iter()
@@ -1121,9 +1138,9 @@ fn batched_count_restamp_equals_per_pair_restamp_18655() {
         restamp_shared_packet_counts(&shared_a, &wire_a, k, *n, 0, *session_id, *last_seen_ns, *f, *r);
     }
     restamp_shared_packet_counts_batch(&shared_b, &wire_b, 0, &pairs);
-    assert_eq!(snapshot(&shared_a), snapshot(&shared_b), "#18655: batched shared restamp diverged");
+    assert_eq!(snapshot_shared(&shared_a), snapshot_shared(&shared_b), "#18655: batched shared restamp diverged");
     assert_eq!(snapshot(&wire_a), snapshot(&wire_b), "#18655: batched wire restamp diverged");
-    assert_ne!(snapshot(&shared_a), snapshot(&mixed_state().0), "fixture: the restamp must change something");
+    assert_ne!(snapshot_shared(&shared_a), snapshot_shared(&mixed_state().0), "fixture: the restamp must change something");
 }
 
 /// #18655 / #19473: `restamp_shared_forward_wire_established` mutates existing
@@ -1259,7 +1276,7 @@ fn retained_alias_fanout_resumes_with_constant_invocation_budget_18662() {
         let requested = vec![(forward.clone(), query_nat)];
         assert_eq!(requested.len(), 1, "worker-row count stays fixed");
         let expected = {
-            let holders = lock_shared_recover(&shared);
+            let holders = shared.lock_recover_for_test();
             let wires = lock_shared_recover(&wire_map);
             scan_reference(&holders, &wires, &forward, query_nat)
         };

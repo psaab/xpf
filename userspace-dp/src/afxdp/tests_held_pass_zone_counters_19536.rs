@@ -142,7 +142,7 @@ fn run_descriptor_pass_19536(
     let ident = fx.binding.identity();
     let binding_lookup = WorkerBindingLookup::from_bindings(std::slice::from_ref(&fx.binding));
     let mirror_targets = MirrorTargetMap::default();
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();

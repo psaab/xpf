@@ -230,7 +230,7 @@ struct TunOriginLoopTestHandles {
     reader: crate::afxdp::types::RuntimeViewReader,
     ha: Arc<EpochArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
     neighbors: Arc<ShardedNeighborMap>,
-    shared: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared: Arc<crate::afxdp::ShardedSharedSessions>,
     nat: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     forward_wire: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     indexes: SharedSessionOwnerRgIndexes,
@@ -242,7 +242,7 @@ impl TunOriginLoopTestHandles {
             reader: crate::afxdp::types::RuntimeViewChannel::default().reader(),
             ha: Arc::new(EpochArcSwap::from_pointee(BTreeMap::new())),
             neighbors: Arc::new(ShardedNeighborMap::new()),
-            shared: Arc::new(Mutex::new(FastMap::default())),
+            shared: std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
             nat: Arc::new(Mutex::new(FastMap::default())),
             forward_wire: Arc::new(Mutex::new(FastMap::default())),
             indexes: SharedSessionOwnerRgIndexes::default(),
@@ -2132,7 +2132,7 @@ fn tun_origin_icmp_inner_10038(icmp_type: u8, src: [u8; 4], dst: [u8; 4], ident:
 /// Poll a shared map for `key` (the loop runs on another thread). `None` on
 /// timeout — the caller fails with a message naming the missing key.
 fn poll_shared_for_key_10038(
-    shared: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared: &Arc<crate::afxdp::ShardedSharedSessions>,
     key: &SessionKey,
 ) -> Option<SyncedSessionEntry> {
     for _ in 0..100 {
@@ -2191,7 +2191,7 @@ fn wg_tun_burst_publishes_pair_on_sent_10038() {
     }
     let ha_state = Arc::new(EpochArcSwap::from_pointee(ha_map));
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -2376,7 +2376,7 @@ fn wg_tun_burst_skips_publish_without_session_10038() {
     }
     let ha_state = Arc::new(EpochArcSwap::from_pointee(ha_map));
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -2509,7 +2509,7 @@ fn wg_tun_burst_nonlocal_src_encaps_without_publish_10038() {
     }
     let ha_state = Arc::new(EpochArcSwap::from_pointee(ha_map));
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -2630,7 +2630,7 @@ fn wg_tun_burst_response_shaped_skips_create_10038() {
     }
     let ha_state = Arc::new(EpochArcSwap::from_pointee(ha_map));
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();

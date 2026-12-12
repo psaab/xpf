@@ -228,7 +228,7 @@ fn nat64_flowbacked_no_route_reinjects_after_translation_11066() {
     no_route_snapshot.default_policy = "permit".to_string();
     let no_route_forwarding = build_forwarding_state(&no_route_snapshot);
     let local_tunnel_deliveries = Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let reinjector = Arc::new(crate::slowpath::SlowPathReinjector::new_without_worker(
         1500,
     ));

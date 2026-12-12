@@ -1513,7 +1513,7 @@ fn icmpv6_te_nptv6_reverse_lookup_restores_internal_client() {
     ));
 
     let neighbors = Arc::new(ShardedNeighborMap::new());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let icmp_match = try_embedded_icmp_nat_match_from_frame(
@@ -1717,7 +1717,7 @@ fn icmpv6_te_nptv6_reverse_lookup_uses_logical_vlan_unit_zone_not_physical_paren
     ));
 
     let neighbors = Arc::new(ShardedNeighborMap::new());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let icmp_match = try_embedded_icmp_nat_match_from_frame(
@@ -1900,7 +1900,7 @@ fn icmpv6_te_prefers_reverse_session_resolution_for_client_return_path() {
     ));
 
     let neighbors = Arc::new(ShardedNeighborMap::new());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let icmp_match = try_embedded_icmp_nat_match_from_frame(

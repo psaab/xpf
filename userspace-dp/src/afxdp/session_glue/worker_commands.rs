@@ -1045,7 +1045,7 @@ companion_expected_id: u64,) -> DeleteReplicationOutcome {
 /// asserting two things at once.
 pub(in crate::afxdp) fn reconcile_peer_synced_against_shared(
     sessions: &mut SessionTable,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     session_map: SteeringMap<'_>,
     evicted_keys: &mut Vec<SessionKey>,
 ) -> usize {

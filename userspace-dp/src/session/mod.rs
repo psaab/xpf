@@ -3219,6 +3219,9 @@ pub(crate) struct SessionTable {
     /// default and any single-table context) — harmless there because a lone
     /// table's monotonic counter is already unique.
     session_id_worker_hi: u64,
+    /// #18792: owning worker id set by `set_session_id_namespace` so local
+    /// `synced_entry_for` publications stamp `materialized_workers`.
+    worker_id: Option<u32>,
     /// #9901 (F-077): per-session ICMP-error TATs for matches with NO local
     /// entry — shared/peer sessions resolved through the HA import maps.
     /// Those have no `SessionEntry` to carry a TAT, so the budget lives here,
@@ -3549,6 +3552,7 @@ impl SessionTable {
             // until `set_session_id_namespace` is called at worker setup.
             next_session_id: 1,
             session_id_worker_hi: 0,
+            worker_id: None,
             tombstone_log: VecDeque::new(),
             tombstone_drops: 0,
             close_head_blocked: false,
@@ -4108,6 +4112,7 @@ impl SessionTable {
              same BPF conntrack mirror field"
         );
         self.session_id_worker_hi = namespace << 48;
+        self.worker_id = Some(worker_id);
     }
     /// Namespace of session ids minted by this worker. Shared restamp
     /// evidence uses it to distinguish the owning worker from siblings.
@@ -4871,7 +4876,17 @@ impl SessionTable {
         Some(crate::afxdp::SyncedSessionEntry {
             // This local snapshot has no sibling-owned packet timestamp;
             // publish_shared_session preserves the prior same-ID value.
-            sibling_last_seen_ns: 0, last_served_ns: 0,
+            sibling_last_seen_ns: 0,
+            last_served_ns: 0,
+            created_ns: entry.created_ns,
+            last_activity_ns: entry.last_seen_ns,
+            first_held_ns: entry.first_held_ns,
+            expires_after_ns: entry.expires_after_ns,
+            seen_rg_epoch: entry.seen_rg_epoch,
+            materialized_workers: self
+                .worker_id
+                .and_then(|w| 1u128.checked_shl(w))
+                .unwrap_or(0),
             key: key.clone(),
             decision: entry.decision,
             metadata: entry.metadata.clone(),
@@ -4889,6 +4904,29 @@ impl SessionTable {
             pptp_call_ids: self.pptp_call_ids_wire_for(key),
             persistent_lease_hold: entry.persistent_lease_hold,
         })
+    }
+
+    /// #18792: return `(created_ns, last_seen_ns, first_held_ns, expires_after_ns, seen_rg_epoch, materialized_workers)`
+    /// for a live entry (or zeros if absent, with this worker's bit when set).
+    pub(crate) fn synced_lifecycle_for(
+        &self,
+        key: &SessionKey,
+    ) -> (u64, u64, u64, u64, u32, u128) {
+        let worker_bit = self
+            .worker_id
+            .and_then(|w| 1u128.checked_shl(w))
+            .unwrap_or(0);
+        match self.entry_by_key(key) {
+            Some(entry) => (
+                entry.created_ns,
+                entry.last_seen_ns,
+                entry.first_held_ns,
+                entry.expires_after_ns,
+                entry.seen_rg_epoch,
+                worker_bit,
+            ),
+            None => (0, 0, 0, 0, 0, worker_bit),
+        }
     }
 
     /// #10507: the receiver-local provenance paired with the zone policy
@@ -11075,6 +11113,52 @@ fn session_timeout_ns(
                 OTHER_SESSION_TIMEOUT_NS
             }
         }
+    }
+}
+
+/// #18792: derive the idle timeout window (`expires_after_ns`) for a synced
+/// shared session entry from its wire protocol, close class, handshake state,
+/// reply-packet promotion evidence, and optional app override. Mirrors
+/// `SessionTable::upsert_synced_import` so un-materialized shared rows swept
+/// by `SharedSessionSweeper` age on the exact same timeout as worker-local
+/// replicas.
+pub(crate) fn synced_entry_timeout_ns(
+    protocol: u8,
+    tcp_flags: u8,
+    app_override_ns: Option<u64>,
+    tcp_close_class: u8,
+    tcp_handshake_state: u8,
+    rev_packets: u64,
+) -> u64 {
+    let timeouts = SessionTimeouts::default();
+    if matches!(protocol, PROTO_TCP) {
+        if let Some(class) = TcpCloseClass::from_wire(tcp_close_class) {
+            return tcp_close_window_ns_with_app(class, &timeouts, app_override_ns);
+        }
+        let established = match TcpHandshakeState::from_wire(tcp_handshake_state) {
+            Some(TcpHandshakeState::Opening)
+            | Some(TcpHandshakeState::HandshakePending)
+            | Some(TcpHandshakeState::SynAckFirstPending) => false,
+            Some(TcpHandshakeState::Established) | None => true,
+        };
+        session_timeout_ns(
+            protocol,
+            tcp_flags,
+            established,
+            &timeouts,
+            app_override_ns,
+            None,
+        )
+    } else {
+        let non_tcp_promoted = app_override_ns.is_none() || rev_packets > 0;
+        session_timeout_ns(
+            protocol,
+            0,
+            non_tcp_promoted,
+            &timeouts,
+            app_override_ns,
+            None,
+        )
     }
 }
 

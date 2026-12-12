@@ -47,37 +47,46 @@ fn drop_owned_forward_wire_alias(
     }
 }
 
-/// #19179: retire `owner_key`'s claim on forward-wire alias `wire_key`,
-/// restoring a sole surviving owner from `sessions` (already locked under
-/// `shared_sessions`) or dropping the alias and ambiguity record when no
-/// survivor remains.
+/// #18792: post-unlock continuation for `retire_forward_wire_alias_locked` when
+/// the sole surviving owner (or an untrusted-roster fallback scan) lives in a
+/// different `ShardedSharedSessions` shard than the retiring `owner_key`.
 ///
-/// Lock order: caller MUST hold `shared_sessions`. Acquires
-/// `shared_forward_wire_sessions`, then `wire_ambiguities` (#18658), then leaf
-/// indexes (`stage_counts_forward_wire_sessions`,
+/// Running the continuation AFTER releasing the retiring key's shard lock keeps
+/// every shard-to-wire-map lock chain strictly 1-shard-at-a-time in the single
+/// canonical order (`shared_sessions[s]` -> `shared_forward_wire_sessions` ->
+/// `wire_ambiguities`), with zero cross-shard lock nesting.
+pub(super) enum WireAliasRetireFollowup {
+    Done,
+    RestoreSurvivor {
+        wire_key: SessionKey,
+        owner_key: SessionKey,
+        survivor_key: SessionKey,
+    },
+    FallbackScan {
+        wire_key: SessionKey,
+        owner_key: SessionKey,
+    },
+}
+
+/// #19179 / #18792: retire `owner_key`'s claim on forward-wire alias `wire_key`,
+/// restoring a sole surviving owner from `owner_shard` when it shares the same
+/// shard, or returning a `WireAliasRetireFollowup` to run immediately after
+/// dropping `owner_shard`.
+///
+/// Lock order: caller MUST hold `shared_sessions` shard `owner_shard_idx`.
+/// Acquires `shared_forward_wire_sessions`, then `wire_ambiguities` (#18658),
+/// then leaf indexes (`stage_counts_forward_wire_sessions`,
 /// `owner_rg_indexes.forward_wire_sessions`).
 pub(super) fn retire_forward_wire_alias_locked(
-    sessions: &FastMap<SessionKey, SyncedSessionEntry>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
+    owner_shard_idx: usize,
+    owner_shard: &FastMap<SessionKey, SyncedSessionEntry>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     wire_key: &SessionKey,
     owner_key: &SessionKey,
     #[cfg(test)] fire_removal_hooks: bool,
-) {
-    // #14383: after this removal/replacement, re-resolve the wire key against
-    // the survivors. The wire map holds one entry per key, so an ambiguous key
-    // may currently name the retiring entry, the survivor, or nothing (the
-    // survivor was displaced at publish). Exactly one survivor: restore its
-    // alias and reset the ambiguity record to it, so the shared wire lookup
-    // resolves again. No survivor: drop the alias and the record. Two or more
-    // survivors: the key stays ambiguous and unresolvable.
-    //
-    // #15106/#16561: the per-wire-key owner multiset in
-    // `publish_shared_session` answers in O(1); the scan below is only the
-    // fail-closed fallback for unrecorded/at-ceiling state, reseeding the
-    // roster.
-    // #18658: the forward-wire map before `wire_ambiguities`, the one order
-    // every path takes them in (see `publish_shared_session`).
+) -> WireAliasRetireFollowup {
     #[cfg(test)]
     if fire_removal_hooks {
         super::wire_lock_order_18658_tests::removal_before_wire_locks(wire_key);
@@ -99,54 +108,45 @@ pub(super) fn retire_forward_wire_alias_locked(
     let roster_trusted = wire_ambiguities.wire_roster_trusted_for_removal()
         && roster_before > 0
         && remaining == roster_before - 1;
-    // Verdict: 0 = drop alias + forget, 1 = restore the sole survivor,
-    // 2+ = stay ambiguous (existing semantics).
-    let (survivor_key, survivor_count) = if roster_trusted {
-        let first = if remaining == 1 {
-            wire_ambiguities.wire_first_owner(wire_key)
-        } else {
-            None
+    if !roster_trusted {
+        // Drop the retiring owner's own alias now (#9679), then run the
+        // cross-shard fallback scan after releasing `owner_shard` (#18792).
+        drop_owned_forward_wire_alias(
+            &mut forward_wire_sessions,
+            shared_owner_rg_indexes,
+            wire_key,
+            owner_key,
+        );
+        return WireAliasRetireFollowup::FallbackScan {
+            wire_key: wire_key.clone(),
+            owner_key: owner_key.clone(),
         };
-        (first, remaining)
+    }
+    let survivor_key = if remaining == 1 {
+        wire_ambiguities.wire_first_owner(wire_key)
     } else {
-        // #16561: counted (operator-visible O(table) work).
-        SHARED_WIRE_FALLBACK_SCANS.fetch_add(1, Ordering::Relaxed);
-        // Legacy fallback: scan at most 2 survivors (same filter/take as
-        // pre-#15106), then reseed the roster so later removals take the O(1)
-        // path.
-        let mut survivors = sessions
-            .values()
-            .filter(|candidate| {
-                !candidate.metadata.is_reverse
-                    && candidate.key != *owner_key
-                    && forward_wire_key(&candidate.key, candidate.decision.nat) == *wire_key
-            })
-            .take(2);
-        let survivor = survivors.next().cloned();
-        let still_ambiguous = survivors.next().is_some();
-        let count = match (&survivor, still_ambiguous) {
-            (Some(_), true) => 2,
-            (Some(_), false) => 1,
-            (None, _) => 0,
-        };
-        // Reseed only when the scan could name every survivor (count < 2); an
-        // ambiguous pair leaves the roster as found so the next removal rescans
-        // rather than trusting a partial roster.
-        if count < 2 {
-            let owners: Vec<SessionKey> = match &survivor {
-                Some(s) => vec![s.key.clone()],
-                None => Vec::new(),
-            };
-            wire_ambiguities.reset_wire_owners(wire_key.clone(), &owners);
-        }
-        (survivor.map(|s| s.key), count)
+        None
     };
-    let still_ambiguous = survivor_count >= 2;
+    let still_ambiguous = remaining >= 2;
     match survivor_key {
         Some(survivor_key) if !still_ambiguous => {
-            // Fetch the full surviving entry by key from `shared_sessions`
-            // (still held) instead of scanning its values.
-            match sessions
+            if shared_sessions.shard_index(&survivor_key) != owner_shard_idx {
+                // Sole survivor lives in a different shard: drop retiring
+                // owner's alias now and restore the survivor after unlocking
+                // `owner_shard` so we never nest two shard locks with wire maps.
+                drop_owned_forward_wire_alias(
+                    &mut forward_wire_sessions,
+                    shared_owner_rg_indexes,
+                    wire_key,
+                    owner_key,
+                );
+                return WireAliasRetireFollowup::RestoreSurvivor {
+                    wire_key: wire_key.clone(),
+                    owner_key: owner_key.clone(),
+                    survivor_key,
+                };
+            }
+            match owner_shard
                 .get(&survivor_key)
                 .filter(|survivor| {
                     !survivor.metadata.is_reverse
@@ -174,10 +174,6 @@ pub(super) fn retire_forward_wire_alias_locked(
                     wire_ambiguities.reset_to_owner(wire_key.clone(), survivor.key.clone());
                 }
                 None => {
-                    // Roster named an owner no longer in `shared_sessions` (or
-                    // no longer mapping to `wire_key`): fail closed — drop only
-                    // the retiring entry's own alias and forget the wire record
-                    // (#9679).
                     drop_owned_forward_wire_alias(
                         &mut forward_wire_sessions,
                         shared_owner_rg_indexes,
@@ -190,8 +186,6 @@ pub(super) fn retire_forward_wire_alias_locked(
             }
         }
         _ => {
-            // No survivor, or still ambiguous: only the retiring entry's own
-            // alias may be deleted (#9679 ownership discipline).
             drop_owned_forward_wire_alias(
                 &mut forward_wire_sessions,
                 shared_owner_rg_indexes,
@@ -203,22 +197,195 @@ pub(super) fn retire_forward_wire_alias_locked(
             }
         }
     }
+    WireAliasRetireFollowup::Done
+}
+
+/// #18792: complete any cross-shard survivor restore or fallback scan returned
+/// by `retire_forward_wire_alias_locked` AFTER the caller has dropped its
+/// `shared_sessions` shard lock.
+pub(super) fn complete_retire_forward_wire_alias_followup(
+    shared_sessions: &Arc<ShardedSharedSessions>,
+    shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
+    followup: WireAliasRetireFollowup,
+) {
+    match followup {
+        WireAliasRetireFollowup::Done => {}
+        WireAliasRetireFollowup::RestoreSurvivor {
+            wire_key,
+            owner_key,
+            survivor_key,
+        } => {
+            // Canonical lock order: survivor shard -> forward_wire_sessions -> wire_ambiguities.
+            let survivor_shard = shared_sessions.lock_shard_for(&survivor_key);
+            let mut forward_wire_sessions = lock_shared_recover(shared_forward_wire_sessions);
+            let mut wire_ambiguities =
+                lock_shared_recover(&shared_owner_rg_indexes.wire_ambiguities);
+            // Re-verify under the wire locks that `survivor_key` is still the
+            // sole owner (a concurrent publish or removal may have changed it).
+            if wire_ambiguities.wire_owner_count(&wire_key) != 1
+                || wire_ambiguities.wire_first_owner(&wire_key).as_ref() != Some(&survivor_key)
+            {
+                return;
+            }
+            match survivor_shard
+                .get(&survivor_key)
+                .filter(|survivor| {
+                    !survivor.metadata.is_reverse
+                        && forward_wire_key(&survivor.key, survivor.decision.nat) == wire_key
+                })
+                .cloned()
+            {
+                Some(survivor) => {
+                    let previous = forward_wire_sessions.insert(wire_key.clone(), survivor.clone());
+                    let previous_owner_rg = previous
+                        .as_ref()
+                        .map(|existing| existing.metadata.owner_rg_id);
+                    super::update_stage_counts_entry_key_index(
+                        &shared_owner_rg_indexes.stage_counts_forward_wire_sessions,
+                        &wire_key,
+                        previous.as_ref(),
+                        Some(&survivor),
+                    );
+                    update_owner_rg_index(
+                        &shared_owner_rg_indexes.forward_wire_sessions,
+                        &wire_key,
+                        previous_owner_rg,
+                        survivor.metadata.owner_rg_id,
+                    );
+                    wire_ambiguities.reset_to_owner(wire_key, survivor.key);
+                }
+                None => {
+                    drop_owned_forward_wire_alias(
+                        &mut forward_wire_sessions,
+                        shared_owner_rg_indexes,
+                        &wire_key,
+                        &owner_key,
+                    );
+                    wire_ambiguities.reset_wire_owners(wire_key.clone(), &[]);
+                    wire_ambiguities.forget(&wire_key);
+                }
+            }
+        }
+        WireAliasRetireFollowup::FallbackScan {
+            wire_key,
+            owner_key,
+        } => {
+            // #16561: counted (operator-visible O(table) work).
+            SHARED_WIRE_FALLBACK_SCANS.fetch_add(1, Ordering::Relaxed);
+            // Scan shards one at a time collecting at most 2 survivors.
+            let mut found: Vec<SessionKey> = Vec::with_capacity(2);
+            for idx in 0..shared_sessions.shard_count() {
+                if found.len() >= 2 {
+                    break;
+                }
+                let shard = shared_sessions.lock_shard(idx);
+                for candidate in shard.values() {
+                    if !candidate.metadata.is_reverse
+                        && candidate.key != owner_key
+                        && forward_wire_key(&candidate.key, candidate.decision.nat) == wire_key
+                    {
+                        found.push(candidate.key.clone());
+                        if found.len() >= 2 {
+                            break;
+                        }
+                    }
+                }
+            }
+            match found.as_slice() {
+                [survivor_key] => {
+                    let survivor_shard = shared_sessions.lock_shard_for(survivor_key);
+                    let mut forward_wire_sessions =
+                        lock_shared_recover(shared_forward_wire_sessions);
+                    let mut wire_ambiguities =
+                        lock_shared_recover(&shared_owner_rg_indexes.wire_ambiguities);
+                    // Only reseed/restore if another concurrent publish hasn't
+                    // already made this key multi-owner.
+                    if wire_ambiguities.wire_owner_count(&wire_key) >= 2 {
+                        return;
+                    }
+                    if let Some(survivor) = survivor_shard
+                        .get(survivor_key)
+                        .filter(|s| {
+                            !s.metadata.is_reverse
+                                && forward_wire_key(&s.key, s.decision.nat) == wire_key
+                        })
+                        .cloned()
+                    {
+                        wire_ambiguities
+                            .reset_wire_owners(wire_key.clone(), std::slice::from_ref(&survivor.key));
+                        let previous =
+                            forward_wire_sessions.insert(wire_key.clone(), survivor.clone());
+                        let previous_owner_rg = previous
+                            .as_ref()
+                            .map(|existing| existing.metadata.owner_rg_id);
+                        super::update_stage_counts_entry_key_index(
+                            &shared_owner_rg_indexes.stage_counts_forward_wire_sessions,
+                            &wire_key,
+                            previous.as_ref(),
+                            Some(&survivor),
+                        );
+                        update_owner_rg_index(
+                            &shared_owner_rg_indexes.forward_wire_sessions,
+                            &wire_key,
+                            previous_owner_rg,
+                            survivor.metadata.owner_rg_id,
+                        );
+                        wire_ambiguities.reset_to_owner(wire_key, survivor.key);
+                    } else {
+                        wire_ambiguities.reset_wire_owners(wire_key.clone(), &[]);
+                        wire_ambiguities.forget(&wire_key);
+                    }
+                }
+                [] => {
+                    let mut forward_wire_sessions =
+                        lock_shared_recover(shared_forward_wire_sessions);
+                    let mut wire_ambiguities =
+                        lock_shared_recover(&shared_owner_rg_indexes.wire_ambiguities);
+                    if wire_ambiguities.wire_owner_count(&wire_key) == 0
+                        && !forward_wire_sessions.contains_key(&wire_key)
+                    {
+                        wire_ambiguities.reset_wire_owners(wire_key.clone(), &[]);
+                        wire_ambiguities.forget(&wire_key);
+                    } else if wire_ambiguities.wire_owner_count(&wire_key) == 0 {
+                        drop_owned_forward_wire_alias(
+                            &mut forward_wire_sessions,
+                            shared_owner_rg_indexes,
+                            &wire_key,
+                            &owner_key,
+                        );
+                        if !forward_wire_sessions.contains_key(&wire_key) {
+                            wire_ambiguities.reset_wire_owners(wire_key.clone(), &[]);
+                            wire_ambiguities.forget(&wire_key);
+                        }
+                    }
+                }
+                _ => {
+                    // 2+ survivors: stay ambiguous; leave roster untouched so
+                    // later removals rescan rather than trusting a partial roster.
+                }
+            }
+        }
+    }
 }
 
 /// #19179: retire obsolete reverse-NAT and forward-wire aliases left behind
 /// when `publish_shared_session` replaces a forward canonical row `previous`
 /// with `entry` under a different translation (or with a reverse/untranslated
-/// row). Caller holds `shared_sessions` with `entry` already installed.
+/// row). Caller holds `shared_sessions` shard `owner_shard_idx` with `entry`
+/// already installed.
 pub(super) fn retire_replaced_forward_aliases_locked(
-    sessions: &FastMap<SessionKey, SyncedSessionEntry>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
+    owner_shard_idx: usize,
+    owner_shard: &FastMap<SessionKey, SyncedSessionEntry>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     previous: &SyncedSessionEntry,
     entry: &SyncedSessionEntry,
-) {
+) -> WireAliasRetireFollowup {
     if !entry.metadata.is_reverse && previous.decision.nat == entry.decision.nat {
-        return;
+        return WireAliasRetireFollowup::Done;
     }
     let old_reverse_wire = reverse_session_key(&previous.key, previous.decision.nat);
     let old_reverse_canonical = reverse_canonical_key(&previous.key, previous.decision.nat);
@@ -285,13 +452,17 @@ pub(super) fn retire_replaced_forward_aliases_locked(
         .filter(|wire| *wire != entry.key);
     if old_wire_key != previous.key && new_wire_key.as_ref() != Some(&old_wire_key) {
         retire_forward_wire_alias_locked(
-            sessions,
+            shared_sessions,
+            owner_shard_idx,
+            owner_shard,
             shared_forward_wire_sessions,
             shared_owner_rg_indexes,
             &old_wire_key,
             &previous.key,
             #[cfg(test)]
             false,
-        );
+        )
+    } else {
+        WireAliasRetireFollowup::Done
     }
 }

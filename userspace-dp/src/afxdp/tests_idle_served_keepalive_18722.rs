@@ -39,7 +39,7 @@ fn decision() -> SessionDecision {
 /// The serving pair's canonical shared row: Established, counts as the
 /// ct-slice last restamped them (0 until the first restamp).
 fn serving_row(key: &SessionKey) -> SyncedSessionEntry {
-    SyncedSessionEntry {
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: key.clone(),
         decision: decision(),
@@ -92,8 +92,7 @@ fn shared_restamps_keep_an_opening_replica_only_while_they_advance_18722() {
         "premise: opening window"
     );
 
-    let shared_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
-        Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_forward_wire_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
         Arc::new(Mutex::new(FastMap::default()));
     shared_sessions
@@ -276,7 +275,7 @@ fn unique_served_key(index: u32) -> SessionKey {
 }
 
 struct SharedServedStore {
-    sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    sessions: Arc<crate::afxdp::ShardedSharedSessions>,
     nat_aliases: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     forward_wire_aliases: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     owner_indexes: SharedSessionOwnerRgIndexes,
@@ -285,7 +284,7 @@ struct SharedServedStore {
 impl SharedServedStore {
     fn new() -> Self {
         Self {
-            sessions: Arc::new(Mutex::new(FastMap::default())),
+            sessions: std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
             nat_aliases: Arc::new(Mutex::new(FastMap::default())),
             forward_wire_aliases: Arc::new(Mutex::new(FastMap::default())),
             owner_indexes: SharedSessionOwnerRgIndexes::default(),
@@ -417,6 +416,7 @@ fn shared_served_alias_is_visible_with_published_primary_18663() {
     let publish_store = Arc::clone(&store);
     let publish_entered = Arc::clone(&entered);
     let publish_release = Arc::clone(&release);
+    let query_key = row.key.clone();
     let publisher = std::thread::spawn(move || {
         crate::afxdp::shared_ops::SHARED_ALIAS_PRIMARY_LOCK_HOOK_18663.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || {
@@ -434,7 +434,7 @@ fn shared_served_alias_is_visible_with_published_primary_18663() {
     let query_alias = alias.clone();
     let query = std::thread::spawn(move || {
         let blocked = matches!(
-            query_store.sessions.try_lock(),
+            query_store.sessions.try_lock_shard_for_test(&query_key),
             Err(std::sync::TryLockError::WouldBlock)
         );
         blocked_tx.send(blocked).expect("send lock observation");

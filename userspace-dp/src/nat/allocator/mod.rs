@@ -892,14 +892,20 @@ impl RevalidationReserveResult {
 pub(crate) enum NatHolder {
     Untracked,
     Worker(u32),
+    /// #18792: node-wide shared-authority reservation held by `shared_sessions`
+    /// while a peer-synced (or respawn-preserved) forward entry exists without
+    /// eager per-worker `SessionTable` fan-out. Kept orthogonal to the 128-bit
+    /// `holders` worker mask so `MAX_NAT_HOLDER_WORKERS = 128` is unchanged.
+    SharedAuthority,
 }
 
 impl NatHolder {
-    /// The holder's bit in [`LiveAllocation::holders`]. `Untracked` — and any id
-    /// the mint-site check should have refused — contributes no bit.
-    fn bit(self) -> u128 {
+    /// The holder's bit in [`LiveAllocation::holders`]. `Untracked`,
+    /// `SharedAuthority`, and any id the mint-site check should have refused
+    /// contribute no worker bit.
+    pub(in crate::nat::allocator) fn bit(self) -> u128 {
         match self {
-            Self::Untracked => 0,
+            Self::Untracked | Self::SharedAuthority => 0,
             Self::Worker(id) => {
                 debug_assert!(
                     id < MAX_NAT_HOLDER_WORKERS,
@@ -910,6 +916,28 @@ impl NatHolder {
             }
         }
     }
+
+    #[inline]
+    pub(in crate::nat::allocator) fn is_shared_authority(self) -> bool {
+        matches!(self, Self::SharedAuthority)
+    }
+
+    #[inline]
+    pub(in crate::nat::allocator) fn is_tracked(self) -> bool {
+        match self {
+            Self::Untracked => false,
+            Self::Worker(_) => self.bit() != 0,
+            Self::SharedAuthority => true,
+        }
+    }
+}
+
+/// #18792: full holder snapshot for NAT64 strict-mirror rollback (`#10788`),
+/// carrying both the 128-bit worker mask and the orthogonal `shared_held` bit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Nat64HolderSnapshot {
+    pub(crate) workers: u128,
+    pub(crate) shared_held: bool,
 }
 
 /// #17046: persistent-NAT parameters for [`AllocRequest`]. `Some` on the
@@ -1009,6 +1037,48 @@ struct LiveAllocation {
     // per-flow record; only ordinary `release_flow` completion promotes.
     promotion_timeout_ns: Option<u64>,
     holders: u128,
+    /// #18792: orthogonal shared-authority hold bit (`NatHolder::SharedAuthority`).
+    /// Keeps the reservation live when zero workers have lazily materialized
+    /// the synced session yet (or after a worker reaps / dies while shared
+    /// authority still holds the row).
+    shared_held: bool,
+}
+
+impl LiveAllocation {
+    #[inline]
+    pub(in crate::nat::allocator) fn is_empty(&self) -> bool {
+        self.holders == 0 && !self.shared_held
+    }
+
+    #[inline]
+    pub(in crate::nat::allocator) fn has_holder(&self, holder: NatHolder) -> bool {
+        match holder {
+            NatHolder::Untracked => false,
+            NatHolder::Worker(_) => {
+                let bit = holder.bit();
+                bit != 0 && (self.holders & bit) != 0
+            }
+            NatHolder::SharedAuthority => self.shared_held,
+        }
+    }
+
+    #[inline]
+    pub(in crate::nat::allocator) fn add_holder(&mut self, holder: NatHolder) {
+        match holder {
+            NatHolder::Untracked => {}
+            NatHolder::Worker(_) => self.holders |= holder.bit(),
+            NatHolder::SharedAuthority => self.shared_held = true,
+        }
+    }
+
+    #[inline]
+    pub(in crate::nat::allocator) fn remove_holder(&mut self, holder: NatHolder) {
+        match holder {
+            NatHolder::Untracked => {}
+            NatHolder::Worker(_) => self.holders &= !holder.bit(),
+            NatHolder::SharedAuthority => self.shared_held = false,
+        }
+    }
 }
 
 // #15956: Phase-2 sharding lives in flows.rs (`LiveFlowMap`):
@@ -1296,6 +1366,7 @@ pub(crate) struct SourceNatReservationSnapshot {
     persistent_key: Option<PersistentSourceKey>,
     promotion_timeout_ns: Option<u64>,
     holders: u128,
+    shared_held: bool,
     persistent_lease: Option<PersistentLease>,
     // #15145: the complete incumbent record, captured so a post-reserve
     // refusal (peer/static/interface ownership) can restore it exactly
@@ -3202,6 +3273,7 @@ impl PortAllocator {
                     persistent_key: allocation.persistent_key,
                     promotion_timeout_ns: allocation.promotion_timeout_ns,
                     holders: allocation.holders,
+                    shared_held: allocation.shared_held,
                     persistent_lease,
                     allocation: Some(allocation),
                     addr_index: allocation.addr_index,
@@ -3476,6 +3548,7 @@ impl PortAllocator {
                 address_only: false,
                 promotion_timeout_ns: None,
                 holders: NatHolder::Untracked.bit(),
+                shared_held: false,
             },
             usize::MAX,
         );
@@ -4122,7 +4195,7 @@ impl PortAllocator {
         holder: NatHolder,
         count: ReuseCount,
     ) -> TranslatedTuple {
-        slot.holders |= holder.bit();
+        slot.add_holder(holder);
         if count == ReuseCount::Counted {
             self.shared.reuses_total.fetch_add(1, Ordering::Relaxed);
         }
@@ -4359,7 +4432,7 @@ impl PortAllocator {
                     if let Some(slot) = __shard.map.get_mut(&flow) {
                         // Record this worker as a holder before giving back
                         // the candidate it claimed (#17033 helper).
-                        let was_absent = holder.bit() != 0 && (slot.holders & holder.bit()) == 0;
+                        let was_absent = holder.is_tracked() && !slot.has_holder(holder);
                         let existing =
                             self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
                         let alloc_copy = *slot;
@@ -4393,6 +4466,7 @@ impl PortAllocator {
                         address_only: false,
                         promotion_timeout_ns: None,
                         holders: holder.bit(),
+                        shared_held: holder.is_shared_authority(),
                     };
                     if !live.carry_targets.is_empty() {
                         // #19314: during a live pool-edit carry window, reserve
@@ -4698,6 +4772,7 @@ impl PortAllocator {
                     // mask complete, so the port survives until the owner itself releases.
                     promotion_timeout_ns: None,
                     holders: holder.bit(),
+                    shared_held: holder.is_shared_authority(),
                 },
             );
             live.record_pat_owner(&flow, translated);
@@ -4713,7 +4788,7 @@ impl PortAllocator {
 
             let mut __shard = self.shared.flows.get_mut_shard(&flow);
             if let Some(slot) = __shard.map.get_mut(&flow) {
-                let was_absent = holder.bit() != 0 && (slot.holders & holder.bit()) == 0;
+                let was_absent = holder.is_tracked() && !slot.has_holder(holder);
                 let existing = self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
                 let alloc_copy = *slot;
                 drop(__shard);
@@ -4929,6 +5004,7 @@ impl PortAllocator {
                             address_only: false,
                             promotion_timeout_ns: None,
                             holders: holder.bit(),
+                            shared_held: holder.is_shared_authority(),
                         };
                         if let Err(kind) = self.try_propagate_carry_mint_locked(
                             &mut live,
@@ -4977,7 +5053,7 @@ impl PortAllocator {
 
             let mut __shard = self.shared.flows.get_mut_shard(&flow);
             if let Some(slot) = __shard.map.get_mut(&flow) {
-                let was_absent = holder.bit() != 0 && (slot.holders & holder.bit()) == 0;
+                let was_absent = holder.is_tracked() && !slot.has_holder(holder);
                 let existing = self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
                 let alloc_copy = *slot;
                 drop(__shard);
@@ -5190,7 +5266,7 @@ impl PortAllocator {
                 // Re-check idempotent re-entry if another worker installed `flow`
                 // while we probed unlocked.
                 if let Some(slot) = __shard.map.get_mut(&flow) {
-                    let was_absent = holder.bit() != 0 && (slot.holders & holder.bit()) == 0;
+                    let was_absent = holder.is_tracked() && !slot.has_holder(holder);
                     let existing = self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
                     let alloc_copy = *slot;
                     drop(__shard);
@@ -5395,6 +5471,7 @@ impl PortAllocator {
                         address_only: false,
                         promotion_timeout_ns: None,
                         holders: holder.bit(),
+                        shared_held: holder.is_shared_authority(),
                     };
                     if let Err(kind) = self.try_propagate_carry_mint_locked(
                         &mut live,
@@ -5545,6 +5622,7 @@ impl PortAllocator {
                         address_only: false,
                         promotion_timeout_ns,
                         holders: holder.bit(),
+                        shared_held: holder.is_shared_authority(),
                     },
                 );
                 live.record_pat_owner(&flow, translated);
@@ -5657,7 +5735,7 @@ impl PortAllocator {
         existing: LiveAllocation,
         holder: NatHolder,
     ) -> bool {
-        flows.drop_holder_in_shard(shard, flow, existing, holder.bit())
+        flows.drop_holder_in_shard(shard, flow, existing, holder)
     }
 
     /// #6528: unlink ONE flow's `live_by_flow` record, applying the teardown its
@@ -5869,6 +5947,15 @@ impl PortAllocator {
             .map(|allocation| allocation.holders)
     }
 
+    /// Test-only (#18792): whether a live flow carries `NatHolder::SharedAuthority`.
+    #[cfg(test)]
+    pub(crate) fn shared_held_for_flow(&self, flow: &SourceNatFlowKey) -> Option<bool> {
+        self.shared
+            .flows
+            .get(flow)
+            .map(|allocation| allocation.shared_held)
+    }
+
     pub(super) fn release_flow(
         &self,
         flow: SourceNatFlowKey,
@@ -5904,10 +5991,9 @@ impl PortAllocator {
         {
             return false;
         }
-        let holder_bit = holder.bit();
         if existing.persistent_key.is_none() {
             if Self::drop_holder_locked(&self.shared.flows, &mut __shard, &flow, existing, holder) {
-                let holder_was_present = holder_bit != 0 && (existing.holders & holder_bit) != 0;
+                let holder_was_present = existing.has_holder(holder);
                 drop(__shard);
                 if holder_was_present && !live.carry_targets.is_empty() {
                     self.propagate_carry_release_locked(
@@ -5944,7 +6030,7 @@ impl PortAllocator {
             return true;
         }
         if Self::drop_holder_locked(&self.shared.flows, &mut __shard, &flow, existing, holder) {
-            let holder_was_present = holder_bit != 0 && (existing.holders & holder_bit) != 0;
+            let holder_was_present = existing.has_holder(holder);
             drop(__shard);
             if holder_was_present && !live.carry_targets.is_empty() {
                 self.propagate_carry_release_locked(
@@ -6107,7 +6193,7 @@ impl PortAllocator {
         let mut freed = 0usize;
         for (flow, existing) in held {
             let remaining = existing.holders & !bit;
-            if remaining != 0 {
+            if remaining != 0 || existing.shared_held {
                 let mut __shard = self.shared.flows.get_mut_shard(&flow);
                 if let Some(slot) = __shard.map.get_mut(&flow) {
                     slot.holders = remaining;
@@ -6186,9 +6272,8 @@ impl PortAllocator {
         {
             return false;
         }
-        let holder_bit = holder.bit();
         if Self::drop_holder_locked(&self.shared.flows, &mut __shard, &flow, existing, holder) {
-            let holder_was_present = holder_bit != 0 && (existing.holders & holder_bit) != 0;
+            let holder_was_present = existing.has_holder(holder);
             drop(__shard);
             if propagate_carry && holder_was_present && !live.carry_targets.is_empty() {
                 self.propagate_carry_release_locked(
@@ -6367,7 +6452,7 @@ impl PortAllocator {
                 let mut live = self.lock_live();
                 let mut __shard = self.shared.flows.get_mut_shard(&flow);
                 if let Some(slot) = __shard.map.get_mut(&flow) {
-                    let was_absent = holder.bit() != 0 && (slot.holders & holder.bit()) == 0;
+                    let was_absent = holder.is_tracked() && !slot.has_holder(holder);
                     let existing = self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
                     let alloc_copy = *slot;
                     drop(__shard);
@@ -6400,7 +6485,7 @@ impl PortAllocator {
                 // recycling free (#14625, as on the v6 twin: the ring is
                 // bounded and `claim_in_block` ignores it; a later PAT
                 // phase on this allocator needs it).
-                let was_absent = holder.bit() != 0 && (slot.holders & holder.bit()) == 0;
+                let was_absent = holder.is_tracked() && !slot.has_holder(holder);
                 let existing = self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
                 let alloc_copy = *slot;
                 drop(__shard);
@@ -6443,6 +6528,7 @@ impl PortAllocator {
                 address_only: false,
                 promotion_timeout_ns: None,
                 holders: holder.bit(),
+                shared_held: holder.is_shared_authority(),
             };
             if !live.carry_targets.is_empty() {
                 drop(__shard);
@@ -6608,6 +6694,7 @@ impl PortAllocator {
                 address_only: false,
                 promotion_timeout_ns,
                 holders: holder.bit(),
+                shared_held: holder.is_shared_authority(),
             },
         );
         live.record_pat_owner(&flow, lease.translated);
@@ -6671,7 +6758,7 @@ impl PortAllocator {
                 let mut live = self.lock_live();
                 let mut __shard = self.shared.flows.get_mut_shard(&flow);
                 if let Some(slot) = __shard.map.get_mut(&flow) {
-                    let was_absent = holder.bit() != 0 && (slot.holders & holder.bit()) == 0;
+                    let was_absent = holder.is_tracked() && !slot.has_holder(holder);
                     let existing = self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
                     let alloc_copy = *slot;
                     drop(__shard);
@@ -6797,7 +6884,7 @@ impl PortAllocator {
                 // probe ran. Give the port back through the normal recycling
                 // free (#14625: the ring is bounded and `claim_in_block`
                 // ignores it; a later PAT phase on this allocator needs it).
-                let was_absent = holder.bit() != 0 && (slot.holders & holder.bit()) == 0;
+                let was_absent = holder.is_tracked() && !slot.has_holder(holder);
                 let existing = self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
                 let alloc_copy = *slot;
                 drop(__shard);
@@ -6928,6 +7015,7 @@ impl PortAllocator {
                 address_only: false,
                 promotion_timeout_ns: None,
                 holders: holder.bit(),
+                shared_held: holder.is_shared_authority(),
             };
             if !live.carry_targets.is_empty() {
                 drop(__shard);
@@ -7292,7 +7380,7 @@ impl PortAllocator {
                 .unwrap_or((DETERMINISTIC_NAT64_BIB_TIMEOUT_NS, false));
             let mut previous_snapshot = None;
             let mut reserved = false;
-            if alloc.holders == 0 {
+            if alloc.is_empty() {
                 reserved = self
                     .reserve_flow_maybe_persistent_with_carry(
                         flow,
@@ -7315,6 +7403,31 @@ impl PortAllocator {
                     )
                     .is_ok();
             } else {
+                if alloc.shared_held {
+                    reserved |= self
+                        .reserve_flow_maybe_persistent_with_carry(
+                            flow,
+                            alloc.translated,
+                            new_index,
+                            true,
+                            Some(
+                                super::idle_lease_sync_8121::DeterministicPortedIdentity::V6(
+                                    new_params,
+                                ),
+                            ),
+                            now_ns,
+                            NatHolder::SharedAuthority,
+                            Some((bib_key, timeout_ns)),
+                            false,
+                            false,
+                            lease_imported,
+                            ReserveQuarantinePolicy::ExemptSynced,
+                            &mut previous_snapshot,
+                            carry_link::CarryPropagation::BestEffort,
+                            None,
+                        )
+                        .is_ok();
+                }
                 for worker in 0..MAX_NAT_HOLDER_WORKERS {
                     if alloc.holders & (1u128 << worker) == 0 {
                         continue;
@@ -7460,7 +7573,7 @@ impl PortAllocator {
             if alloc.address_only {
                 let mut previous_snapshot = None;
                 let mut carried_ok = false;
-                if alloc.holders == 0 {
+                if alloc.is_empty() {
                     carried_ok = self
                         .reserve_address_only_maybe_persistent_with_carry(
                             flow,
@@ -7478,6 +7591,24 @@ impl PortAllocator {
                         )
                         .is_ok();
                 } else {
+                    if alloc.shared_held {
+                        carried_ok |= self
+                            .reserve_address_only_maybe_persistent_with_carry(
+                                flow,
+                                alloc.translated.ip,
+                                new_index,
+                                now_ns,
+                                NatHolder::SharedAuthority,
+                                persistent,
+                                false,
+                                false,
+                                lease_imported,
+                                &mut previous_snapshot,
+                                carry_link::CarryPropagation::BestEffort,
+                                None,
+                            )
+                            .is_ok();
+                    }
                     for worker in 0..MAX_NAT_HOLDER_WORKERS {
                         if alloc.holders & (1u128 << worker) == 0 {
                             continue;
@@ -7513,7 +7644,7 @@ impl PortAllocator {
             }
             let mut previous_snapshot = None;
             let mut reserved = false;
-            if alloc.holders == 0 {
+            if alloc.is_empty() {
                 reserved = self
                     .reserve_flow_maybe_persistent_with_carry(
                         flow,
@@ -7534,6 +7665,27 @@ impl PortAllocator {
                     )
                     .is_ok();
             } else {
+                if alloc.shared_held {
+                    reserved |= self
+                        .reserve_flow_maybe_persistent_with_carry(
+                            flow,
+                            alloc.translated,
+                            new_index,
+                            alloc.deterministic,
+                            None,
+                            now_ns,
+                            NatHolder::SharedAuthority,
+                            persistent,
+                            false,
+                            false,
+                            lease_imported,
+                            ReserveQuarantinePolicy::ExemptSynced,
+                            &mut previous_snapshot,
+                            carry_link::CarryPropagation::BestEffort,
+                            None,
+                        )
+                        .is_ok();
+                }
                 for worker in 0..MAX_NAT_HOLDER_WORKERS {
                     if alloc.holders & (1u128 << worker) == 0 {
                         continue;
@@ -7884,8 +8036,7 @@ impl PortAllocator {
         let existing = self.shared.flows.get_in_shard(&live.shard, &flow);
         if let Some(existing) = existing {
             if existing.translated == translated && (replace_incumbent || !existing.address_only) {
-                let holder_bit = holder.bit();
-                let already_held = holder_bit == 0 || (existing.holders & holder_bit) != 0;
+                let already_held = !holder.is_tracked() || existing.has_holder(holder);
                 // #17033: count a synced PAT refresh as a reuse, like the
                 // synced address-only twin below; the pre-fix copy here was
                 // the only one of the 13 that skipped `reuses_total`.
@@ -7923,7 +8074,7 @@ impl PortAllocator {
                                 ) {
                                     let mut shard = self.shared.flows.get_mut_shard(&flow);
                                     if let Some(slot) = shard.map.get_mut(&flow) {
-                                        slot.holders &= !holder_bit;
+                                        slot.remove_holder(holder);
                                     }
                                     if kind == carry_link::CarryContention::Terminal {
                                         if let Some(t) = out_terminal.as_deref_mut() {
@@ -8152,6 +8303,7 @@ impl PortAllocator {
                     address_only: false,
                     promotion_timeout_ns,
                     holders: holder.bit(),
+                    shared_held: holder.is_shared_authority(),
                 };
                 if !self.shared.flows.try_insert_in_shard(
                     &mut live.shard,
@@ -8361,6 +8513,7 @@ impl PortAllocator {
             // holders were holding that tuple, not this one.
             promotion_timeout_ns: None,
             holders: holder.bit(),
+            shared_held: holder.is_shared_authority(),
         };
         self.shared
             .flows
@@ -8669,8 +8822,7 @@ impl PortAllocator {
         let existing = self.shared.flows.get_in_shard(&live.shard, &flow);
         if let Some(existing) = existing {
             if existing.translated == translated && (replace_incumbent || existing.address_only) {
-                let holder_bit = holder.bit();
-                let already_held = holder_bit == 0 || (existing.holders & holder_bit) != 0;
+                let already_held = !holder.is_tracked() || existing.has_holder(holder);
                 let updated_alloc = if let Some(slot) = live.shard.map.get_mut(&flow) {
                     self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
                     Some(*slot)
@@ -8705,7 +8857,7 @@ impl PortAllocator {
                                 ) {
                                     let mut shard = self.shared.flows.get_mut_shard(&flow);
                                     if let Some(slot) = shard.map.get_mut(&flow) {
-                                        slot.holders &= !holder_bit;
+                                        slot.remove_holder(holder);
                                     }
                                     if kind == carry_link::CarryContention::Terminal {
                                         if let Some(t) = out_terminal.as_deref_mut() {
@@ -8951,6 +9103,7 @@ impl PortAllocator {
             // #6211 F2: the first holder of this synced/revalidated address-only token.
             promotion_timeout_ns,
             holders: holder.bit(),
+            shared_held: holder.is_shared_authority(),
         };
         self.shared
             .flows
@@ -9413,8 +9566,7 @@ impl PortAllocator {
             if existing.translated.ip == translated_ip
                 && existing.translated.port == translated_port
             {
-                let holder_bit = holder.bit();
-                let already_held = holder_bit == 0 || (existing.holders & holder_bit) != 0;
+                let already_held = !holder.is_tracked() || existing.has_holder(holder);
                 if let Some(slot) = live.shard.map.get_mut(&flow) {
                     self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
                 }
@@ -9564,6 +9716,7 @@ impl PortAllocator {
                 address_only: true,
                 promotion_timeout_ns: None,
                 holders: holder.bit(),
+                shared_held: holder.is_shared_authority(),
             },
         );
         self.shared
@@ -9631,7 +9784,7 @@ impl PortAllocator {
         // install) reuses its first decision rather than re-keying.
         let mut __shard = self.shared.flows.get_mut_shard(&flow);
         if let Some(slot) = __shard.map.get_mut(&flow) {
-            let was_absent = holder.bit() != 0 && (slot.holders & holder.bit()) == 0;
+            let was_absent = holder.is_tracked() && !slot.has_holder(holder);
             let existing = self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
             let alloc_copy = *slot;
             drop(__shard);
@@ -9695,6 +9848,7 @@ impl PortAllocator {
                 // #6522: the ALLOCATING worker's holder bit.
                 promotion_timeout_ns: None,
                 holders: holder.bit(),
+                shared_held: holder.is_shared_authority(),
             };
             if !live.carry_targets.is_empty() {
                 if !self.shared.flows.admit_one(self.shared.max_tracked_flows) {
@@ -9848,7 +10002,7 @@ impl PortAllocator {
         // decision rather than re-keying / double-counting the lease refcount.
         let mut __shard = self.shared.flows.get_mut_shard(&flow);
         if let Some(slot) = __shard.map.get_mut(&flow) {
-            let was_absent = holder.bit() != 0 && (slot.holders & holder.bit()) == 0;
+            let was_absent = holder.is_tracked() && !slot.has_holder(holder);
             let existing = self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
             let alloc_copy = *slot;
             drop(__shard);
@@ -10060,6 +10214,7 @@ impl PortAllocator {
                         address_only: true,
                         promotion_timeout_ns: None,
                         holders: holder.bit(),
+                        shared_held: holder.is_shared_authority(),
                     };
                     let pinfo = Some(carry_link::CarryPersistentInfo {
                         key,
@@ -10124,6 +10279,7 @@ impl PortAllocator {
                             address_only: true,
                             promotion_timeout_ns: None,
                             holders: holder.bit(),
+                            shared_held: holder.is_shared_authority(),
                         };
                         match self.try_propagate_carry_mint_locked(
                             &mut live,
@@ -10252,6 +10408,7 @@ impl PortAllocator {
             address_only: true,
             promotion_timeout_ns,
             holders: holder.bit(),
+            shared_held: holder.is_shared_authority(),
         };
         let mut __shard = self.shared.flows.get_mut_shard(&flow);
         self.shared
@@ -10659,6 +10816,11 @@ impl SourceNatReservationSnapshot {
         self.holders
     }
 
+    /// #18792: whether the displaced incumbent carried `NatHolder::SharedAuthority`.
+    pub(crate) fn shared_held(&self) -> bool {
+        self.shared_held
+    }
+
     /// Restore the incumbent's promotion marker and, when this transaction
     /// displaced exactly one live persistent flow, its complete lease snapshot.
     /// A concurrent allocator change is left untouched and reported to the
@@ -10842,7 +11004,7 @@ impl SourceNatReservationSnapshot {
             .flows
             .get_in_shard(&__shard, &self.flow)
         {
-            if current.translated != replacement || current.holders != 0 {
+            if current.translated != replacement || !current.is_empty() {
                 return false;
             }
         }
@@ -10867,6 +11029,7 @@ impl SourceNatReservationSnapshot {
             }
             let restored_alloc = if let Some(slot) = __shard.map.get_mut(&self.flow) {
                 slot.holders |= previous.holders;
+                slot.shared_held |= previous.shared_held;
                 Some(*slot)
             } else {
                 None
@@ -10879,6 +11042,7 @@ impl SourceNatReservationSnapshot {
                         self.flow,
                         alloc,
                         previous.holders,
+                        previous.shared_held,
                         now_ns,
                     );
                 }
@@ -10941,6 +11105,7 @@ impl SourceNatReservationSnapshot {
                 self.flow,
                 previous,
                 previous.holders,
+                previous.shared_held,
                 now_ns,
             );
         }

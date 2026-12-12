@@ -266,7 +266,7 @@ fn send(
     packet: (Vec<u8>, UserspaceDpMeta),
     neighbor_generation: u64,
 ) -> Seen {
-    let shared = Arc::new(Mutex::new(FastMap::default()));
+    let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     send_with_shared(sessions, forwarding, ha, arrival, packet, neighbor_generation, &shared)
 }
 
@@ -277,7 +277,7 @@ fn send_with_shared(
     arrival: Arrival,
     (frame, mut meta): (Vec<u8>, UserspaceDpMeta),
     neighbor_generation: u64,
-    shared: &Arc<Mutex<FastMap<crate::session::SessionKey, SyncedSessionEntry>>>,
+    shared: &std::sync::Arc<crate::afxdp::ShardedSharedSessions>,
 ) -> Seen {
     meta.config_generation = 7;
     let mut bindings = bindings();
@@ -744,7 +744,7 @@ fn icmp_error_takes_the_replys_lookup_variant_for_a_local_reverse_19164() {
             // shared authority under its permit. Seed `imported_shared` with
             // the imported pair as HA import does in production so the priming
             // reply promotes the reverse to `SharedPromote`.
-            let imported_shared = Arc::new(Mutex::new(FastMap::default()));
+            let imported_shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
             let forward_key = exported_forward(&before, family).key;
             let reverse_key = canonical_reverse_key(family, &before);
             for key in [forward_key, reverse_key] {

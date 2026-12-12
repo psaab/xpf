@@ -719,34 +719,51 @@ pub(in crate::afxdp) fn replay_late_synced_sessions(
         tunnel_purge_ids,
         &coord.forwarding,
     );
-    // The initial replay queue may contain an entry removed or replaced while
-    // workers were still spawning. Keep non-upsert commands in order, then
-    // append the authoritative current snapshot below.
+    // #18792 (P4): eager `UpsertSynced` / `PrewarmKeys` fan-out is removed;
+    // fresh workers materialize lazily from `ShardedSharedSessions` on packet
+    // hit. Retain non-upsert commands and replay PPTP control-channel
+    // associations (#15153 B11-01) so GRE call handles resolve immediately.
     pending.retain(|command| {
         !matches!(
             command,
             WorkerCommand::UpsertSynced(_) | WorkerCommand::PrewarmKeys { .. }
         )
     });
-    for entry in entries {
-        let replica = crate::afxdp::shared_ops::synced_replica_entry(&entry);
-        // #15105: a snapshot row refused at the queue cap must not vanish.
-        // Record it as #11360 import repair debt for this worker, positioned
-        // after the retained queue prefix, while still holding the queue
-        // lock; the worker re-reads the key from shared authority at that
-        // FIFO boundary. `worker_id` is the registration this queue belongs
-        // to (the spawn loop's current worker), so the debt lands in the
-        // slot that worker drains.
-        if !crate::afxdp::worker_queue::push_bounded(
-            &mut pending,
-            WorkerCommand::UpsertSynced(replica),
-        ) {
-            if let Some(position) =
-                crate::afxdp::worker_queue::session_import_repair_position(worker_id, pending.len())
-            {
-                let _ = crate::afxdp::worker_queue::record_session_import_repair(
-                    worker_id, &entry.key, position,
-                );
+    if coord.forwarding.pptp_enabled() {
+        for entry in entries {
+            if entry.metadata.is_reverse || entry.pptp_call_ids == 0 {
+                continue;
+            }
+            let crate::session::TunnelDiscriminator::Pptp(handle) = entry.key.discriminator else {
+                continue;
+            };
+            let Some(call) = crate::session::pptp::PptpCall::from_wire_call_ids_in_domain(
+                entry.key.routing_domain,
+                entry.pptp_call_ids,
+                entry.key.src_ip,
+                entry.key.dst_ip,
+            ) else {
+                continue;
+            };
+            if call.handle() != handle {
+                continue;
+            }
+            if !crate::afxdp::worker_queue::push_bounded(
+                &mut pending,
+                WorkerCommand::InstallPptpAssociation(call),
+            ) {
+                if let Some(position) =
+                    crate::afxdp::worker_queue::session_import_repair_position(
+                        worker_id,
+                        pending.len(),
+                    )
+                {
+                    let _ = crate::afxdp::worker_queue::record_session_import_repair(
+                        worker_id,
+                        &entry.key,
+                        position,
+                    );
+                }
             }
         }
     }
@@ -1218,6 +1235,10 @@ fn spawn_workers(
 /// the #1881 three-pass local tunnel-source reconcile + the WireGuard control
 /// threads. Verbatim move of the pre-#6240 inline block.
 fn start_post_readiness_neighbor_services(coord: &mut Coordinator) {
+    // #18792 (Component 4): start the budgeted 1 Hz `xpf-shared-gc` sweeper
+    // for un-materialized shared sessions (reused across re-reconciles; joined
+    // cleanly in `Coordinator::stop_inner`).
+    coord.shared_sweeper.start(coord.session_domain.clone());
     // Start the helper-owned neighbor sync path. It does an initial
     // RTM_GETNEIGH dump so startup sees the existing kernel table, then
     // subscribes to RTM_{NEW,DEL}NEIGH for incremental updates.

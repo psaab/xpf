@@ -554,7 +554,7 @@ fn record_queued_embedded_icmp_refusal_forward_candidate_not_policy_deny_17303()
     let forwarding = ForwardingState::default();
     let ha_state: BTreeMap<i32, HAGroupRuntime> = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();

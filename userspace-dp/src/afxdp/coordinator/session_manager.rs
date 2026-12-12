@@ -36,6 +36,35 @@ pub(in crate::afxdp) const EXPORT_WINDOW_IDLE_EXPIRY_NS: u64 = 60_000_000_000;
 /// buffer+ack Arcs ride here so every continuation of the window drains the
 /// EXACT worker set the kick saw (a reconcile between pages can neither drop
 /// torn-down workers' buffers nor add a new worker into this window).
+/// #18792: tuple identity key used to deduplicate worker-exported deltas
+/// against un-materialized shared forward rows within an `OpenExportWindow`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(in crate::afxdp) struct ExportTupleKey {
+    pub(in crate::afxdp) addr_family: u8,
+    pub(in crate::afxdp) protocol: u8,
+    pub(in crate::afxdp) src_ip: String,
+    pub(in crate::afxdp) dst_ip: String,
+    pub(in crate::afxdp) src_port: u16,
+    pub(in crate::afxdp) dst_port: u16,
+    pub(in crate::afxdp) tunnel_discriminator: u64,
+    pub(in crate::afxdp) routing_domain: u32,
+}
+
+impl ExportTupleKey {
+    pub(in crate::afxdp) fn from_delta_info(info: &SessionDeltaInfo) -> Self {
+        Self {
+            addr_family: info.addr_family,
+            protocol: info.protocol,
+            src_ip: info.src_ip.clone(),
+            dst_ip: info.dst_ip.clone(),
+            src_port: info.src_port,
+            dst_port: info.dst_port,
+            tunnel_discriminator: info.tunnel_discriminator,
+            routing_domain: info.routing_domain,
+        }
+    }
+}
+
 pub(in crate::afxdp) struct OpenExportWindow {
     sequence: u64,
     /// #18752: the client's own id for this window (0 = none supplied).
@@ -49,6 +78,13 @@ pub(in crate::afxdp) struct OpenExportWindow {
     acks: Vec<Arc<AtomicU64>>,
     dropped_at_begin: Vec<u64>,
     shed: u32,
+    /// #18792: un-materialized shared forward rows captured at kick time for
+    /// the requested owner RGs, drained after workers finish and deduplicated
+    /// against `worker_emitted`.
+    shared_tail: Arc<Mutex<VecDeque<(ExportTupleKey, SessionDeltaInfo)>>>,
+    /// #18792: tuple keys already emitted from worker export buffers during
+    /// this window (carried across continuation pages).
+    worker_emitted: Arc<Mutex<FastSet<ExportTupleKey>>>,
 }
 
 impl OpenExportWindow {
@@ -82,6 +118,8 @@ pub(in crate::afxdp) enum OpenExportAdoptResult {
         acks: Vec<Arc<AtomicU64>>,
         dropped_at_begin: Vec<u64>,
         shed: u32,
+        shared_tail: Arc<Mutex<VecDeque<(ExportTupleKey, SessionDeltaInfo)>>>,
+        worker_emitted: Arc<Mutex<FastSet<ExportTupleKey>>>,
     },
     NoOpenWindow,
     TokenMismatch {
@@ -91,7 +129,7 @@ pub(in crate::afxdp) enum OpenExportAdoptResult {
 }
 
 pub(in crate::afxdp) struct SessionManager {
-    pub(in crate::afxdp) synced: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    pub(in crate::afxdp) synced: Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     pub(in crate::afxdp) nat: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     pub(in crate::afxdp) forward_wire: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     /// Serializes capacity checks and shared publication of imported pairs.
@@ -307,7 +345,7 @@ pub(in crate::afxdp) struct SessionManager {
 impl SessionManager {
     pub(super) fn new() -> Self {
         Self {
-            synced: Arc::new(Mutex::new(FastMap::default())),
+            synced: Arc::new(crate::afxdp::shared_ops::ShardedSharedSessions::new()),
             nat: Arc::new(Mutex::new(FastMap::default())),
             forward_wire: Arc::new(Mutex::new(FastMap::default())),
             import_cap_gate: Mutex::new(()),
@@ -368,6 +406,7 @@ impl SessionManager {
     }
 
     /// #9856: record a fresh window after a `None` from `open_export_busy`.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::afxdp) fn open_export_begin(
         &self,
         sequence: u64,
@@ -377,6 +416,8 @@ impl SessionManager {
         acks: &[Arc<AtomicU64>],
         shed: u32,
         client_window: u64,
+        shared_tail: Arc<Mutex<VecDeque<(ExportTupleKey, SessionDeltaInfo)>>>,
+        worker_emitted: Arc<Mutex<FastSet<ExportTupleKey>>>,
     ) {
         for buffer in buffers {
             buffer.note_window_activity(now_ns);
@@ -392,6 +433,8 @@ impl SessionManager {
             acks: acks.to_vec(),
             dropped_at_begin,
             shed,
+            shared_tail,
+            worker_emitted,
         });
     }
 
@@ -443,6 +486,8 @@ impl SessionManager {
                         acks: w.acks.clone(),
                         dropped_at_begin: w.dropped_at_begin.clone(),
                         shed: w.shed,
+                        shared_tail: Arc::clone(&w.shared_tail),
+                        worker_emitted: Arc::clone(&w.worker_emitted),
                     }
                 }
             }

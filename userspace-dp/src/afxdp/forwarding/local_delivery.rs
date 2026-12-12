@@ -210,7 +210,7 @@ pub(in crate::afxdp) fn is_interface_nat_host_reply_delegation_candidate(
 pub(in crate::afxdp) fn install_helper_local_session_on_miss(
     sessions: &mut SessionTable,
     session_map: SteeringMap<'_>,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
@@ -254,7 +254,17 @@ pub(in crate::afxdp) fn install_helper_local_session_on_miss(
     ) {
         return false;
     }
-    let local_entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+    let local_entry = SyncedSessionEntry {
+        sibling_last_seen_ns: 0,
+        last_served_ns: 0,
+        created_ns: now_ns,
+        last_activity_ns: now_ns,
+        first_held_ns: 0,
+        expires_after_ns: u64::from(sessions.timeout_secs_for(key))
+            .saturating_mul(1_000_000_000),
+        seen_rg_epoch: 0,
+        materialized_workers: 0,
+        key: key.clone(),
     decision,
     metadata,
     leak_incarnation: 0,

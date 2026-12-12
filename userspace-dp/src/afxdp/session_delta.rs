@@ -162,7 +162,7 @@ pub(super) fn purge_close_table_leg_is_stale(
 pub(super) fn close_delta_is_stale_incarnation(
     delta: &SessionDelta,
     current_sessions: Option<&crate::session::SessionTable>,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
 ) -> bool {
     if delta.kind != SessionDeltaKind::Close {
@@ -182,7 +182,7 @@ pub(super) fn close_delta_is_stale_incarnation(
     // Every writer acquires the primary map before its companion index. Keep
     // both guards together so this check cannot combine different publish or
     // removal generations.
-    let sessions = super::shared_ops::lock_shared_recover(shared_sessions);
+    let sessions = shared_sessions.lock_shard_for(&delta.key);
     let bare_tuple_index =
         super::shared_ops::lock_shared_recover(&shared_owner_rg_indexes.bare_tuple_sessions);
     if bare_tuple_index.has_other_scope(&delta.key) {
@@ -207,7 +207,7 @@ pub(super) fn close_delta_is_stale_incarnation(
 pub(super) fn close_delta_is_superseded_on_exact_key(
     delta: &SessionDelta,
     current_sessions: Option<&crate::session::SessionTable>,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
 ) -> bool {
     let other = |id: u64| id != 0 && id != delta.session_id;
     if delta.session_id == 0 {
@@ -222,12 +222,12 @@ pub(super) fn close_delta_is_superseded_on_exact_key(
     }) {
         return true;
     }
-    super::shared_ops::lock_shared_recover(shared_sessions)
-        .get(&delta.key)
-        .is_some_and(|entry| {
+    shared_sessions.with_entry(&delta.key, |entry| {
+        entry.is_some_and(|entry| {
             other(entry.session_id)
                 && replacement_reaches_the_peer(entry.origin, entry.decision.resolution.disposition)
         })
+    })
 }
 
 /// #19026 (R13 review of bbe57884f2, F1-gap): whether a same-key replacement
@@ -253,13 +253,13 @@ pub(super) fn replacement_reaches_the_peer(
 
 pub(super) fn purge_retirement_close_is_stale(
     shared_runtime: &RuntimeViewReader,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     delta: &SessionDelta,
 ) -> bool {
     if purge_close_table_leg_is_stale(shared_runtime, delta) {
         return true;
     }
-    super::shared_ops::lock_shared_recover(shared_sessions).contains_key(&delta.key)
+    shared_sessions.contains_key(&delta.key)
 }
 
 /// #9752 round 3: the (forward, reverse) keys whose queued flows a close
@@ -306,7 +306,7 @@ pub(super) fn purge_queued_flows_for_closed_deltas(
     binding_lookup: &WorkerBindingLookup,
     shared_recycles: &mut Vec<(u32, u64)>,
     shared_runtime: &RuntimeViewReader,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     deltas: &[SessionDelta],
     current_sessions: Option<&mut crate::session::SessionTable>,
@@ -697,7 +697,7 @@ pub(super) fn flush_session_deltas(
     conntrack_v4_fd: c_int,
     conntrack_v6_fd: c_int,
     deltas: &[SessionDelta],
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
@@ -750,7 +750,7 @@ pub(super) fn flush_session_deltas_with_local_invalidations(
     conntrack_v4_fd: c_int,
     conntrack_v6_fd: c_int,
     deltas: &[SessionDelta],
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
@@ -801,7 +801,7 @@ fn flush_session_deltas_inner(
     conntrack_v4_fd: c_int,
     conntrack_v6_fd: c_int,
     deltas: &[SessionDelta],
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
@@ -1008,35 +1008,40 @@ fn flush_session_deltas_inner(
                 match sessions.session_id_for(rev_key) {
                     0 => 0,
                     id if id == scoped_id => scoped_id,
-                    local_rev_id => {
-                        let shared = super::shared_ops::lock_shared_recover(shared_sessions);
-                        let fwd_matches = shared
-                            .get(&delta.key)
-                            .is_some_and(|e| e.session_id == scoped_id);
-                        let rev_matches = fwd_matches
-                            && shared.get(rev_key).is_some_and(|e| {
-                                e.session_id == local_rev_id
-                                    && e.metadata.is_reverse
-                                    && reverse_session_key(rev_key, e.decision.nat) == delta.key
-                            });
-                        if rev_matches { local_rev_id } else { 0 }
-                    }
+                    local_rev_id => shared_sessions.with_two_keys(
+                        &delta.key,
+                        rev_key,
+                        |fwd_opt, rev_opt| {
+                            let fwd_matches = fwd_opt.is_some_and(|e| e.session_id == scoped_id);
+                            let rev_matches = fwd_matches
+                                && rev_opt.is_some_and(|e| {
+                                    e.session_id == local_rev_id
+                                        && e.metadata.is_reverse
+                                        && reverse_session_key(rev_key, e.decision.nat) == delta.key
+                                });
+                            if rev_matches { local_rev_id } else { 0 }
+                        },
+                    ),
                 }
             } else {
                 0
             };
+            let mut removed_shared_forward: Option<Box<SyncedSessionEntry>> = None;
             let teardown_ok = if stale {
-                matches!(
-                    super::shared_ops::remove_shared_session_if(
-                        shared_sessions,
-                        shared_nat_sessions,
-                        shared_forward_wire_sessions,
-                        shared_owner_rg_indexes,
-                        &delta.key,
-                        |current| current.session_id == scoped_id,
-                    ),
-                    super::shared_ops::SharedRemoval::Removed(_)
-                )
+                match super::shared_ops::remove_shared_session_if(
+                    shared_sessions,
+                    shared_nat_sessions,
+                    shared_forward_wire_sessions,
+                    shared_owner_rg_indexes,
+                    &delta.key,
+                    |current| current.session_id == scoped_id,
+                ) {
+                    super::shared_ops::SharedRemoval::Removed(entry) => {
+                        removed_shared_forward = Some(entry);
+                        true
+                    }
+                    _ => false,
+                }
             } else {
                 true
             };
@@ -1076,21 +1081,49 @@ fn flush_session_deltas_inner(
             // rows on accept, so nothing here is owed.
             if !delta.purge_retirement {
                 if !stale {
-                    remove_shared_session(
-                        shared_sessions,
-                        shared_nat_sessions,
-                        shared_forward_wire_sessions,
-                        &shared_owner_rg_indexes,
-                        &delta.key,
+                    if let super::shared_ops::SharedRemoval::Removed(entry) =
+                        super::shared_ops::remove_shared_session_if(
+                            shared_sessions,
+                            shared_nat_sessions,
+                            shared_forward_wire_sessions,
+                            &shared_owner_rg_indexes,
+                            &delta.key,
+                            |_| true,
+                        )
+                    {
+                        removed_shared_forward = Some(entry);
+                    }
+                }
+                // #18792: release `NatHolder::SharedAuthority` (+ imported
+                // persistent lease hold) whenever a Close delta authoritatively
+                // removes a shared forward row that held it. No-op when the row
+                // never held `SharedAuthority`.
+                if let Some(removed_entry) = removed_shared_forward.as_ref()
+                    && !removed_entry.metadata.is_reverse
+                    && !crate::session::is_forward_wire_alias(
+                        &removed_entry.key,
+                        removed_entry.decision.nat,
+                    )
+                {
+                    let release_now_ns = now_ns.unwrap_or_else(monotonic_nanos);
+                    crate::nat::release_synced_source_nat_allocation_shared_authority_with_hold(
+                        &forwarding.iface_nat_allocators,
+                        &forwarding.source_nat_rules,
+                        &removed_entry.key,
+                        removed_entry.decision.nat,
+                        removed_entry.metadata.is_reverse,
+                        release_now_ns,
+                        removed_entry.persistent_lease_hold,
+                    );
+                    crate::nat64::release_synced_nat64_allocation_shared_authority(
+                        &forwarding.nat64,
+                        &removed_entry.key,
+                        removed_entry.decision.nat,
+                        removed_entry.metadata.is_reverse,
+                        release_now_ns,
                     );
                 }
-                // (stale: forward already resolved above.)
                 if teardown_ok {
-                    // #9560 round 3: the coordinator claimed this key's rows when it published
-                    // them for shared authority (HA import, bringup replay, activation
-                    // prewarm). That authority is gone as of the line above, so the claim goes
-                    // with it — otherwise it outlives every worker's teardown and suppresses
-                    // the row's delete for good.
                     release_coordinator_session_rows(session_map, &delta.key);
                 }
             }

@@ -998,7 +998,7 @@ fn poll_descriptor_junos_host_deny_drops_local_delivery_session_hit() {
     let mirror_targets = MirrorTargetMap::default();
     let ha_state = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -1105,7 +1105,7 @@ fn poll_descriptor_junos_host_deny_drops_local_delivery_session_hit() {
         PROTO_TCP,
         TCP_FLAG_SYN,
     ));
-    let shared_entry = SyncedSessionEntry {
+    let shared_entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: flow_key.clone(),
     decision: local_decision,
@@ -2287,7 +2287,7 @@ fn gre_inner_ipsec_sa_hit_reaches_delegated_outlet_10516() {
     binding.interface = Arc::<str>::from("ge-0-0-0");
     let mut sessions = SessionTable::new();
     let local_tunnel_deliveries = Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     txn_run_descriptor_inner_with_slow_path(
         &mut binding,
         &mut sessions,

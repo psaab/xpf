@@ -140,7 +140,7 @@ fn idle_worker_loop_advances_rx_poll_epoch_with_zero_packets_19032() {
 #[test]
 fn pre_sweep_continue_stalls_rx_poll_epoch_while_heartbeat_advances_19032() {
     let mut table = SessionTable::new();
-    let shared_synced = Arc::new(Mutex::new(FastMap::default()));
+    let shared_synced = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_map = Arc::new(Mutex::new(FastMap::default()));
     let shared_fw = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rgs = SharedSessionOwnerRgIndexes::default();

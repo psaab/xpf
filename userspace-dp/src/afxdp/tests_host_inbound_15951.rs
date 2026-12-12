@@ -269,7 +269,7 @@ fn full_of_embryos_admits_host_udp_and_releases_shed_shared_row_16532() {
     assert_eq!(session_count(&sessions), 16);
     // Seed shared rows for every embryo forward so the shed's shared-row
     // removal (exactly one victim pair's forward row) is observable.
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     {
         let mut shared = shared_sessions.lock().expect("shared lock");
         for i in 0..8u16 {
@@ -279,7 +279,7 @@ fn full_of_embryos_admits_host_udp_and_releases_shed_shared_row_16532() {
                 .expect("embryo forward present");
             shared.insert(
                 k.clone(),
-                SyncedSessionEntry {
+                SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
                     sibling_last_seen_ns: 0, last_served_ns: 0,
                     key: k.clone(),
                     decision: entry.decision,

@@ -77,7 +77,7 @@ struct Fx {
     forwarding: ForwardingState,
     ha: BTreeMap<i32, HAGroupRuntime>,
     sessions: SessionTable,
-    shared: SharedMap,
+    shared: std::sync::Arc<crate::afxdp::ShardedSharedSessions>,
     shared_nat: SharedMap,
     shared_wire: SharedMap,
     shared_indexes: SharedSessionOwnerRgIndexes,
@@ -175,7 +175,7 @@ impl Fx {
             forwarding,
             ha,
             sessions,
-            shared: Arc::new(Mutex::new(FastMap::default())),
+            shared: std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
             shared_nat: Arc::new(Mutex::new(FastMap::default())),
             shared_wire: Arc::new(Mutex::new(FastMap::default())),
             shared_indexes: SharedSessionOwnerRgIndexes::default(),
@@ -272,7 +272,7 @@ impl Fx {
     }
 
     fn shared_close_classes(&self) -> (Option<u8>, Option<u8>) {
-        let shared = crate::afxdp::shared_ops::lock_shared_recover(&self.shared);
+        let shared = self.shared.lock_recover_for_test();
         (
             shared.get(&self.forward.key).map(|entry| entry.tcp_close_class),
             shared.get(&self.reverse.key).map(|entry| entry.tcp_close_class),
@@ -298,8 +298,8 @@ impl Fx {
                 .map(|entry| (entry.session_id, entry.tcp_close_class))
         };
         [
-            read(&self.shared, &self.forward.key),
-            read(&self.shared, &self.reverse.key),
+            self.shared.with_entry(&self.forward.key, |e| e.map(|e| (e.session_id, e.tcp_close_class))),
+            self.shared.with_entry(&self.reverse.key, |e| e.map(|e| (e.session_id, e.tcp_close_class))),
             read(&self.shared_nat, &reply_wire),
             read(&self.shared_nat, &reply_canonical),
             read(&self.shared_wire, &forward_wire),
@@ -363,7 +363,7 @@ impl Fx {
             forwarding,
             ha,
             sessions,
-            shared: Arc::new(Mutex::new(FastMap::default())),
+            shared: std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
             shared_nat: Arc::new(Mutex::new(FastMap::default())),
             shared_wire: Arc::new(Mutex::new(FastMap::default())),
             shared_indexes: SharedSessionOwnerRgIndexes::default(),
@@ -1551,7 +1551,7 @@ fn publish_shared_session_preserves_close_class_monotonically_19175() {
         Some(diff_nat.decision.nat.rewrite_src_port.unwrap_or(40000).wrapping_add(1));
     diff_nat.tcp_close_class = 0;
     fx.publish(&diff_nat);
-    let diff_nat_canonical = crate::afxdp::shared_ops::lock_shared_recover(&fx.shared)
+    let diff_nat_canonical = fx.shared.lock_recover_for_test()
         .get(&diff_nat.key)
         .map(|entry| entry.tcp_close_class);
 

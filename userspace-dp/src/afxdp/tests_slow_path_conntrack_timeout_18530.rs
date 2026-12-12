@@ -115,7 +115,7 @@ fn run_one_poll_with_conntrack_18530(
     sessions: &mut SessionTable,
     forwarding: &ForwardingState,
     ha_state: &BTreeMap<i32, HAGroupRuntime>,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
@@ -148,7 +148,7 @@ fn run_one_poll_with_conntrack_and_peers_18530(
     sessions: &mut SessionTable,
     forwarding: &ForwardingState,
     ha_state: &BTreeMap<i32, HAGroupRuntime>,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
@@ -278,7 +278,7 @@ fn slow_path_tcp_three_way_handshake_refreshes_conntrack_timeout_18530() {
     wan_binding.interface = Arc::<str>::from("reth0.80");
 
     let mut sessions = SessionTable::new();
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -851,7 +851,7 @@ fn reverse_only_snat_companion_progress_completes_once_without_clobber_18530() {
     wan_binding.interface = Arc::<str>::from("reth0.80");
 
     let mut sessions = SessionTable::new();
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -1201,7 +1201,7 @@ fn split_rss_synack_materializes_before_upsert_drain_completes_handshake_18530()
     let peers_of_a = vec![Arc::clone(&queue_b), Arc::clone(&queue_c)];
     let peers_of_b = vec![Arc::clone(&queue_a), Arc::clone(&queue_c)];
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -1559,7 +1559,7 @@ fn materialized_handshake_pending_forward_completes_on_ack_and_restamps_conntrac
     let mut sessions_b = SessionTable::new();
     sessions_b.set_session_id_namespace(0, 1);
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();

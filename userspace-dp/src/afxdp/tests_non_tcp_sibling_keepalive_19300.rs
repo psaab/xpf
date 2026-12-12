@@ -53,7 +53,7 @@ fn key_v6(proto: u8, src_port: u16, dst_port: u16) -> SessionKey {
 /// Drive sibling worker B's production ct-slice shared-evidence leg.
 fn run_sibling_ct_slice_restamp(
     worker_b: &SessionTable,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::ShardedSharedSessions>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
 ) {
     let mut counted = Vec::new();
@@ -238,8 +238,7 @@ fn two_worker_non_tcp_session_owner_retains_flow_while_sibling_serves_replies_19
 
         // 2. Publish A's pair to production shared maps and fan
         //    WorkerLocalImport replicas (B_f, B_r) to sibling worker B.
-        let shared_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
-            Arc::new(Mutex::new(FastMap::default()));
+        let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let shared_nat_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
             Arc::new(Mutex::new(FastMap::default()));
         let shared_forward_wire_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
@@ -405,8 +404,7 @@ fn two_worker_non_tcp_session_reverse_first_and_unanswered_lock_budget_19300() {
         const PAIRS: u16 = 32;
         let mut worker_a = SessionTable::new();
         worker_a.set_session_id_namespace(0, 1);
-        let shared_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
-            Arc::new(Mutex::new(FastMap::default()));
+        let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let shared_nat_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
             Arc::new(Mutex::new(FastMap::default()));
         let shared_forward_wire_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
@@ -559,8 +557,7 @@ fn two_worker_non_tcp_session_reverse_first_and_unanswered_lock_budget_19300() {
         // Advance A_f by 2 s so A_r crosses strictly before A_f at t0 + 63 s.
         assert!(worker_a.lookup_with_origin(&forward, t0 + 2 * SEC, 0).is_some());
 
-        let shared_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
-            Arc::new(Mutex::new(FastMap::default()));
+        let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let shared_nat_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
             Arc::new(Mutex::new(FastMap::default()));
         let shared_forward_wire_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =

@@ -14,12 +14,10 @@ pub(in crate::afxdp) struct SharedCompletionEvidence {
 }
 
 pub(in crate::afxdp) fn lookup_shared_session(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     key: &SessionKey,
 ) -> Option<SyncedSessionEntry> {
-    // #2402: recover poison so a prior worker panic does not turn every
-    // shared-session lookup into a spurious miss.
-    lock_shared_recover(shared_sessions).get(key).cloned()
+    shared_sessions.get_cloned(key)
 }
 
 #[cfg(test)]
@@ -52,25 +50,30 @@ pub(in crate::afxdp) fn bare_tuple_survivor_rows_visited_for_test() -> usize {
 /// former O(N) `.values().find(...)` full-table scan under the global
 /// `shared_sessions` mutex).
 pub(in crate::afxdp) fn find_shared_bare_tuple_survivor(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     target: &SessionKey,
     exclude: Option<&SessionKey>,
 ) -> Option<SyncedSessionEntry> {
-    let sessions = lock_shared_recover(shared_sessions);
-    let bare_tuple_index = lock_shared_recover(&shared_owner_rg_indexes.bare_tuple_sessions);
-    let mut survivor = None;
-    bare_tuple_index.for_each_key_for_bare_tuple_excluding(target, exclude, |candidate_key| {
+    // #18792: read candidate keys under `bare_tuple_sessions`, drop it before
+    // probing individual shards in `ShardedSharedSessions` so we never invert
+    // the `shared_sessions[s] -> bare_tuple_sessions` lock order.
+    let mut candidates: smallvec::SmallVec<[SessionKey; 2]> = smallvec::SmallVec::new();
+    {
+        let bare_tuple_index = lock_shared_recover(&shared_owner_rg_indexes.bare_tuple_sessions);
+        bare_tuple_index.for_each_key_for_bare_tuple_excluding(target, exclude, |candidate_key| {
+            candidates.push(candidate_key);
+            true
+        });
+    }
+    for candidate_key in candidates {
         #[cfg(test)]
         BARE_TUPLE_SURVIVOR_ROWS_VISITED_19217.with(|count| count.set(count.get() + 1));
-        if let Some(entry) = sessions.get(&candidate_key) {
-            survivor = Some(entry.clone());
-            false
-        } else {
-            true
+        if let Some(entry) = shared_sessions.get_cloned(&candidate_key) {
+            return Some(entry);
         }
-    });
-    survivor
+    }
+    None
 }
 /// #16019 fold: node-level reply evidence for the pressure-shed
 /// victim check. Reverse-row EXISTENCE is not reply proof — both
@@ -85,7 +88,7 @@ pub(in crate::afxdp) fn find_shared_bare_tuple_survivor(
 /// this helper covers the non-TCP arm keyed on the reverse tuple
 /// derived from the victim's own NAT decision.
 pub(in crate::afxdp) fn shared_session_replied(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     forward_key: &SessionKey,
     nat: crate::nat::NatDecision,
 ) -> bool {
@@ -132,7 +135,7 @@ pub(in crate::afxdp) fn shared_session_replied(
 /// the SYN-ACK crossed. Non-TCP entries carry wire 0 and never
 /// qualify. Any ambiguity in the wire index fails closed.
 pub(in crate::afxdp) fn lookup_shared_established_for_wire(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     wire_key: &SessionKey,
@@ -201,38 +204,31 @@ pub(in crate::afxdp) fn lookup_shared_established_for_wire(
 /// Lock order: `shared_sessions` THEN `shared_forward_wire_sessions`
 /// — the single node-wide order (see `shared_completion_evidence`).
 pub(in crate::afxdp) fn shared_scoped_completion_evidence(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     canonical_key: &SessionKey,
     nat: crate::nat::NatDecision,
 ) -> SharedCompletionEvidence {
     let reverse_key = crate::session::reverse_session_key(canonical_key, nat);
     let wire_key = crate::session::forward_wire_key(canonical_key, nat);
-    let holders = lock_shared_recover(shared_sessions);
-    let wires = lock_shared_recover(shared_forward_wire_sessions);
-    let mut ev = SharedCompletionEvidence::default();
-    // #16217 (folds B2+B5): O(1) keyed gets only — canonical,
-    // reverse-companion, and forward-wire alias keys. The pre-fold
-    // full-map `values()` scans were O(table) per gate call and
-    // (B2) scope-tied to `bare_tuple()` in the sibling
-    // `shared_completion_evidence`; keyed gets are scope-exact by
-    // construction (full `SessionKey` incl. routing domain +
-    // discriminator). The alias slot retains the canonical key on
-    // `entry.key`, so canonical/reverse gets cover every map; the
-    // wire-key get covers a row stored directly under the NAT'd
-    // tuple. A reverse-companion row stored under the wire key is
-    // found via the NAT'd reverse companion (`forward_wire_key` of
-    // the reverse key), so both NAT'd orientations stay covered.
     let rev_wire_key = crate::session::forward_wire_key(&reverse_key, nat);
-    for (map, keys) in [
-        (&*holders, [canonical_key, &reverse_key, &wire_key, &rev_wire_key]),
-        (&*wires, [canonical_key, &reverse_key, &wire_key, &rev_wire_key]),
-    ] {
-        for k in keys {
-            if let Some(entry) = map.get(k) {
+    let keys = [canonical_key, &reverse_key, &wire_key, &rev_wire_key];
+    let mut ev = SharedCompletionEvidence::default();
+    // #18792: probe each sharded primary key independently (1 shard lock at a
+    // time, released immediately), then probe `shared_forward_wire_sessions`.
+    for k in keys {
+        shared_sessions.with_entry(k, |entry| {
+            if let Some(entry) = entry {
                 ev.rev_packets = ev.rev_packets.max(entry.rev_packets);
                 ev.fwd_packets = ev.fwd_packets.max(entry.fwd_packets);
             }
+        });
+    }
+    let wires = lock_shared_recover(shared_forward_wire_sessions);
+    for k in keys {
+        if let Some(entry) = wires.get(k) {
+            ev.rev_packets = ev.rev_packets.max(entry.rev_packets);
+            ev.fwd_packets = ev.fwd_packets.max(entry.fwd_packets);
         }
     }
     ev
@@ -261,7 +257,7 @@ pub(in crate::afxdp) fn shared_scoped_completion_evidence(
 /// `true` iff either evidence source proves Established.
 pub(in crate::afxdp) fn fabric_adoption_established_for_wire(
     sessions: &crate::session::SessionTable,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     wire_key: &SessionKey,
@@ -332,7 +328,7 @@ pub(in crate::afxdp) fn fabric_adoption_gate_for_wire(
     forwarding_active_rgs: &crate::afxdp::ForwardingActiveRgs,
     _now_secs: u64,
     sessions: &crate::session::SessionTable,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     wire_key: &SessionKey,
@@ -461,7 +457,7 @@ pub(in crate::afxdp) fn fabric_adoption_recovery_for_wire(
     forwarding_active_rgs: &crate::afxdp::ForwardingActiveRgs,
     now_secs: u64,
     sessions: &crate::session::SessionTable,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     wire_key: &SessionKey,
@@ -521,7 +517,7 @@ pub(in crate::afxdp) fn fabric_adoption_recovery_for_wire(
 /// `None` fails closed (no evidence, ambiguity, idle-crossed).
 fn adoption_candidate_for_wire(
     sessions: &crate::session::SessionTable,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     wire_key: &SessionKey,
@@ -538,7 +534,14 @@ fn adoption_candidate_for_wire(
     let canonical = sessions.local_established_for_wire_at(wire_key, now_ns)?;
     let (decision, metadata, origin) = sessions.entry_with_origin(&canonical)?;
     Some(SyncedSessionEntry {
-        sibling_last_seen_ns: 0, last_served_ns: 0,
+        sibling_last_seen_ns: 0,
+        last_served_ns: 0,
+        created_ns: 0,
+        last_activity_ns: 0,
+        first_held_ns: 0,
+        expires_after_ns: 0,
+        seen_rg_epoch: 0,
+        materialized_workers: 0,
         key: canonical.clone(),
         decision,
         metadata,
@@ -809,7 +812,7 @@ pub(in crate::afxdp) fn lookup_shared_forward_wire_match(
 /// Cost: one more shared-map lock and one clone, on an alias hit only. The
 /// locks are taken one after another, never nested.
 fn lookup_shared_forward_wire_capture(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     wire_key: &SessionKey,
@@ -819,14 +822,15 @@ fn lookup_shared_forward_wire_capture(
         shared_owner_rg_indexes,
         wire_key,
     )?;
-    let canonical = lock_shared_recover(shared_sessions)
-        .get(&alias.key)
-        .filter(|canonical| {
-            !canonical.metadata.is_reverse
-                && crate::session::forward_wire_key(&canonical.key, canonical.decision.nat)
-                    == *wire_key
-        })
-        .cloned();
+    let canonical = shared_sessions.with_entry(&alias.key, |entry| {
+        entry
+            .filter(|canonical| {
+                !canonical.metadata.is_reverse
+                    && crate::session::forward_wire_key(&canonical.key, canonical.decision.nat)
+                        == *wire_key
+            })
+            .cloned()
+    });
     Some(canonical.unwrap_or(alias))
 }
 
@@ -1213,7 +1217,7 @@ fn probe_local_wire_at(
 }
 
 fn retire_shared_tcp_pair_for_syn(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
@@ -1241,7 +1245,7 @@ fn retire_shared_tcp_pair_for_syn(
 }
 
 fn shared_closing_tcp_entry_for_syn(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     key: &SessionKey,
@@ -1275,7 +1279,7 @@ fn shared_closing_tcp_entry_for_syn(
 /// established state.
 pub(in crate::afxdp) fn should_drop_tcp_session_hit_for_flags(
     sessions: &SessionTable,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     key: &SessionKey,
     now_ns: u64,
@@ -1290,7 +1294,7 @@ pub(in crate::afxdp) fn should_drop_tcp_session_hit_for_flags(
     }
 
     sessions.has_session_hit_at(key, now_ns)
-        || lock_shared_recover(shared_sessions).contains_key(key)
+        || shared_sessions.contains_key(key)
         || lock_shared_recover(shared_forward_wire_sessions).contains_key(key)
 }
 
@@ -1314,7 +1318,7 @@ pub(in crate::afxdp) fn should_drop_tcp_session_hit_for_flags(
 /// leaf also re-checks the cheap flag/payload arms).
 pub(in crate::afxdp) fn strict_pre_handshake_drop_state(
     sessions: &SessionTable,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     key: &SessionKey,
@@ -1357,7 +1361,7 @@ pub(in crate::afxdp) struct ClosingSynCandidate {
 
 pub(in crate::afxdp) fn probe_closing_syn_candidate(
     sessions: &SessionTable,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     key: &SessionKey,
@@ -1398,7 +1402,7 @@ pub(in crate::afxdp) fn probe_closing_syn_candidate(
 /// evict either local or shared copies.
 pub(in crate::afxdp) fn evict_owner_closing_tcp_pair_for_syn(
     sessions: &mut SessionTable,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
@@ -1433,7 +1437,7 @@ pub(in crate::afxdp) fn evict_owner_closing_tcp_pair_for_syn(
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(in crate::afxdp) fn lookup_session_across_scopes_with_shared_and_payload(
     sessions: &mut SessionTable,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     _shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
@@ -1500,7 +1504,7 @@ pub(in crate::afxdp) fn lookup_session_across_scopes_with_shared_and_payload(
 #[cfg(test)]
 pub(in crate::afxdp) fn lookup_session_across_scopes_for_test(
     sessions: &mut SessionTable,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     key: &SessionKey,
     now_ns: u64,
@@ -1529,7 +1533,7 @@ pub(in crate::afxdp) fn lookup_session_across_scopes_for_test(
 #[cfg(test)]
 pub(in crate::afxdp) fn lookup_session_across_scopes_for_test_with_indexes(
     sessions: &mut SessionTable,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     key: &SessionKey,
@@ -1562,7 +1566,7 @@ pub(in crate::afxdp) fn lookup_session_across_scopes_for_test_with_indexes(
 /// this worker-local check.
 pub(in crate::afxdp) fn probe_session_across_scopes(
     sessions: &SessionTable,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     key: &SessionKey,
@@ -1584,7 +1588,7 @@ pub(in crate::afxdp) fn probe_session_across_scopes(
 /// rather than resolving a possibly-displaced entry.
 pub(in crate::afxdp) fn probe_session_across_scopes_with_wire_indexes(
     sessions: &SessionTable,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: Option<&SharedSessionOwnerRgIndexes>,
     key: &SessionKey,

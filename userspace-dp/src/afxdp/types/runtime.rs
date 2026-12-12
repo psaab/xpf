@@ -1201,7 +1201,7 @@ impl SharedIncarnation {
 /// prints no contents: a command dump must not dump the shared map.
 #[derive(Clone)]
 pub(in crate::afxdp) struct SharedSessionsHandle(
-    pub(in crate::afxdp) Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    pub(in crate::afxdp) Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
 );
 
 impl std::fmt::Debug for SharedSessionsHandle {
@@ -1825,7 +1825,7 @@ pub(in crate::afxdp) struct WorkerContext<'a> {
     /// RTM_GETNEIGH/probe runs off the hot path.
     pub(in crate::afxdp) neighbor_resolver:
         Option<&'a Arc<super::neighbor_resolver::NeighborResolver>>,
-    pub(in crate::afxdp) shared_sessions: &'a Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    pub(in crate::afxdp) shared_sessions: &'a Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     pub(in crate::afxdp) shared_nat_sessions:
         &'a Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     pub(in crate::afxdp) shared_forward_wire_sessions:

@@ -101,7 +101,7 @@ fn install_19224(sessions: &mut SessionTable, key: SessionKey, owner_rg_id: i32)
 struct WorkerSliceFixture {
     forwarding: ForwardingState,
     channel: RuntimeViewChannel,
-    shared_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: Arc<crate::afxdp::ShardedSharedSessions>,
     shared_nat_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: SharedSessionOwnerRgIndexes,
@@ -121,7 +121,7 @@ impl WorkerSliceFixture {
         Self {
             forwarding: ForwardingState::default(),
             channel: RuntimeViewChannel::default(),
-            shared_sessions: Arc::new(Mutex::new(FastMap::default())),
+            shared_sessions: std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
             shared_nat_sessions: Arc::new(Mutex::new(FastMap::default())),
             shared_forward_wire_sessions: Arc::new(Mutex::new(FastMap::default())),
             shared_owner_rg_indexes: SharedSessionOwnerRgIndexes::default(),
@@ -1242,9 +1242,17 @@ fn session_manager_idle_expiry_and_worker_cancel_sync_deterministic_19224() {
         let inc = coord.sessions.export_incarnation();
         buf0.push_export_open(seq, SessionDeltaInfo::default())
             .expect("fits");
-        coord
-            .sessions
-            .open_export_begin(seq, t0, &[buf0.clone()], &[0], &[ack0], 0, 0x19224_a1);
+        coord.sessions.open_export_begin(
+            seq,
+            t0,
+            &[buf0.clone()],
+            &[0],
+            &[ack0],
+            0,
+            0x19224_a1,
+            Arc::new(Mutex::new(VecDeque::new())),
+            Arc::new(Mutex::new(FastSet::default())),
+        );
 
         // At t0 + 30 s, a mismatched token must return TokenMismatch WITHOUT
         // advancing since_ns.
@@ -1283,9 +1291,17 @@ fn session_manager_idle_expiry_and_worker_cancel_sync_deterministic_19224() {
         let inc = coord.sessions.export_incarnation();
         buf0.push_export_open(seq, SessionDeltaInfo::default())
             .expect("fits");
-        coord
-            .sessions
-            .open_export_begin(seq, t0, &[buf0.clone()], &[0], &[ack0], 0, 0);
+        coord.sessions.open_export_begin(
+            seq,
+            t0,
+            &[buf0.clone()],
+            &[0],
+            &[ack0],
+            0,
+            0,
+            Arc::new(Mutex::new(VecDeque::new())),
+            Arc::new(Mutex::new(FastSet::default())),
+        );
 
         assert!(matches!(
             coord
@@ -1322,6 +1338,8 @@ fn session_manager_idle_expiry_and_worker_cancel_sync_deterministic_19224() {
             &[ack0.clone(), ack1.clone()],
             0,
             0,
+            Arc::new(Mutex::new(VecDeque::new())),
+            Arc::new(Mutex::new(FastSet::default())),
         );
 
         // Worker 0 self-expires before coordinator's 60 s mark.
@@ -1351,6 +1369,8 @@ fn session_manager_idle_expiry_and_worker_cancel_sync_deterministic_19224() {
             &[ack0, ack1],
             0,
             0,
+            Arc::new(Mutex::new(VecDeque::new())),
+            Arc::new(Mutex::new(FastSet::default())),
         );
         buf0.cancel_window(seq2);
         assert!(matches!(

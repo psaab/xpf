@@ -139,7 +139,7 @@ pub(super) fn split_lan_ack(
     meta.flow_dst_addr[..4].copy_from_slice(&WAN_HOST.octets());
     meta.flow_src_port = sport;
     meta.flow_dst_port = DPORT;
-    let shared = Arc::new(Mutex::new(FastMap::default()));
+    let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let (_batch, dbg, _egress) = txn_run_multi_binding_at_generations(
         bindings, LAN, sessions, forwarding, ha, &frame, meta, &shared, 7, 0,
     );

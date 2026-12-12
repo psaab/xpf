@@ -137,7 +137,7 @@ fn synced_entry_for(
     source_nat_static: Option<bool>,
     session_id: u64,
 ) -> SyncedSessionEntry {
-    SyncedSessionEntry {
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         key: key.clone(),
         decision,
         metadata: metadata.clone(),
@@ -1413,7 +1413,7 @@ fn snat_remove_then_restore_multi_worker_holders_and_ha_release_parity_19313() {
     // Worker 2 has NO local forward row (only a reverse hit resolved via shared_sessions):
     // #19313: non-owning (`canonical_key == None`) paths MUST run in read-only CheckOnly mode
     // and NEVER mint an unowned `holders == 0` reservation that could leak across expiry.
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     {
         let mut shared = shared_sessions.lock().unwrap();
         shared.insert(
@@ -1810,7 +1810,7 @@ fn snat_revalidation_does_not_displace_newer_same_flow_incumbent_19313() {
     // Invoke real terminal teardown on the stale row while `shared_sessions` holds
     // the newer incarnation `nat_new_a` (id 702): both `shared_sessions` and the
     // live allocator incumbent at `new_a_port` must survive intact.
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = crate::afxdp::SharedSessionOwnerRgIndexes::default();
@@ -2026,7 +2026,7 @@ fn snat_allocation_conflict_teardown_preserves_colliding_flow_b_19313() {
         false,
     ));
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = crate::afxdp::SharedSessionOwnerRgIndexes::default();
@@ -2394,7 +2394,7 @@ fn snat_and_nat64_cross_domain_conflict_releases_carryover_and_mode_guards_19313
     .expect("carried-over SNAT session colliding with Gen 2 iface_allocs must revoke");
     assert!(rev.allocation_conflict);
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = crate::afxdp::SharedSessionOwnerRgIndexes::default();

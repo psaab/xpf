@@ -32,7 +32,7 @@ fn run_fabric_swap_18534(forwarding: &mut Arc<ForwardingState>, live: Vec<Fabric
     let shared_fabrics = Arc::new(EpochArcSwap::from_pointee(live));
     let wg_queues = Arc::new(EpochArcSwap::from_pointee(std::collections::BTreeMap::new()));
     let mut wg_batch = crate::afxdp::wg_uncovered_forward::WgUncoveredInjectedBatch::new();
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let indexes = SharedSessionOwnerRgIndexes::default();
     let (mut cursor, mut cycle_start, mut last_slice, mut high_water, mut est_cursor) =

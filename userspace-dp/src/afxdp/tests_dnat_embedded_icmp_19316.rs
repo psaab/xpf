@@ -125,7 +125,7 @@ fn make_synced_entry(
     metadata: SessionMetadata,
     protocol: u8,
 ) -> SyncedSessionEntry {
-    SyncedSessionEntry {
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         key,
         decision,
         metadata,
@@ -151,7 +151,7 @@ fn make_synced_entry(
 fn install_dnat_pair(
     mode: WorkerMode,
     sessions: &mut SessionTable,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &std::sync::Arc<crate::afxdp::ShardedSharedSessions>,
     addr_family: u8,
     protocol: u8,
     client_ip: IpAddr,
@@ -580,7 +580,7 @@ fn dnat_v4_reply_frag_needed_owner_and_non_owner_19316() {
         (WorkerMode::NonOwner, "v4 DNAT non-owner worker"),
     ] {
         let mut sessions = SessionTable::new();
-        let shared = Arc::new(Mutex::new(FastMap::default()));
+        let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         install_dnat_pair(
             mode,
             &mut sessions,
@@ -661,7 +661,7 @@ fn static_nat_v4_reply_frag_needed_owner_and_non_owner_19316() {
         (WorkerMode::NonOwner, "v4 static NAT non-owner worker"),
     ] {
         let mut sessions = SessionTable::new();
-        let shared = Arc::new(Mutex::new(FastMap::default()));
+        let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         install_dnat_pair(
             mode,
             &mut sessions,
@@ -744,7 +744,7 @@ fn dnat_v6_reply_ptb_owner_and_non_owner_19316() {
         (WorkerMode::NonOwner, "v6 DNAT non-owner worker"),
     ] {
         let mut sessions = SessionTable::new();
-        let shared = Arc::new(Mutex::new(FastMap::default()));
+        let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         install_dnat_pair(
             mode,
             &mut sessions,
@@ -832,7 +832,7 @@ fn static_nat_v6_reply_ptb_and_quoted_icmpv6_checksum_19316() {
         ] {
             let label = format!("v6 static NAT {p_name} {mode_name}");
             let mut sessions = SessionTable::new();
-            let shared = Arc::new(Mutex::new(FastMap::default()));
+            let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
             let (fwd_sport, fwd_dport) = if proto == PROTO_ICMPV6 {
                 (sport, 0)
             } else {
@@ -929,7 +929,7 @@ fn composed_snat_dnat_v4_reply_frag_needed_owner_and_non_owner_19316() {
         ] {
             let label = format!("v4 composed SNAT+DNAT {shape} {mode_name}");
             let mut sessions = SessionTable::new();
-            let shared = Arc::new(Mutex::new(FastMap::default()));
+            let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
             install_dnat_pair(
                 mode,
                 &mut sessions,
@@ -1016,7 +1016,7 @@ fn composed_snat_dnat_v6_reply_ptb_owner_and_non_owner_19316() {
         ] {
             let label = format!("v6 composed SNAT+DNAT {shape} {mode_name}");
             let mut sessions = SessionTable::new();
-            let shared = Arc::new(Mutex::new(FastMap::default()));
+            let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
             install_dnat_pair(
                 mode,
                 &mut sessions,
@@ -1110,7 +1110,7 @@ fn dnat_reply_security_boundaries_non_pmtud_and_wrong_zone_19316() {
     // (a) Non-PMTUD Time-Exceeded (11/0) from client zone must be policy-denied.
     for mode in [WorkerMode::Owner, WorkerMode::NonOwner] {
         let mut sessions = SessionTable::new();
-        let shared = Arc::new(Mutex::new(FastMap::default()));
+        let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         install_dnat_pair(
             mode,
             &mut sessions,
@@ -1157,7 +1157,7 @@ fn dnat_reply_security_boundaries_non_pmtud_and_wrong_zone_19316() {
     //     NOT bypass policy via RELATED.
     for mode in [WorkerMode::Owner, WorkerMode::NonOwner] {
         let mut sessions = SessionTable::new();
-        let shared = Arc::new(Mutex::new(FastMap::default()));
+        let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         install_dnat_pair(
             mode,
             &mut sessions,
@@ -1249,7 +1249,7 @@ fn inbound_nptv6_reply_ptb_owner_and_non_owner_19316() {
         ] {
             let label = format!("inbound NPTv6 ({npt_cfg_label}) {mode_name}");
             let mut sessions = SessionTable::new();
-            let shared = Arc::new(Mutex::new(FastMap::default()));
+            let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
             install_dnat_pair(
                 mode,
                 &mut sessions,
@@ -1369,7 +1369,7 @@ fn dnat_v4_split_rg_fabric_redirect_two_pass_owner_and_non_owner_19316() {
 
     // Pass 1: Node A owns WAN (RG1), peer Node B owns LAN/server (RG2).
     let mut sessions_a = SessionTable::new();
-    let shared_a = Arc::new(Mutex::new(FastMap::default()));
+    let shared_a = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     install_dnat_pair(
         WorkerMode::Owner,
         &mut sessions_a,
@@ -1466,7 +1466,7 @@ fn dnat_v4_split_rg_fabric_redirect_two_pass_owner_and_non_owner_19316() {
     ] {
         let label = format!("split-RG DNAT fabric-ingress {mode_name}");
         let mut sessions_b = SessionTable::new();
-        let shared_b = Arc::new(Mutex::new(FastMap::default()));
+        let shared_b = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         install_dnat_pair(
             mode,
             &mut sessions_b,

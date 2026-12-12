@@ -299,14 +299,14 @@ fn closing_pair_keys(
 
 fn shared_closing_copies(
     sessions: &SessionTable,
-) -> Arc<Mutex<crate::afxdp::FastMap<crate::session::SessionKey, crate::afxdp::SyncedSessionEntry>>>
+) -> std::sync::Arc<crate::afxdp::ShardedSharedSessions>
 {
-    let shared = Arc::new(Mutex::new(crate::afxdp::FastMap::default()));
+    let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let mut entries = shared.lock().expect("shared session lock");
     sessions.iter_with_origin(|key, decision, metadata, origin| {
         entries.insert(
             key.clone(),
-            crate::afxdp::SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+            crate::afxdp::SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
             decision,
             metadata: metadata.clone(),
             leak_incarnation: 0,
@@ -328,9 +328,7 @@ fn drive_with_shared(
     fw: &ForwardingState,
     sessions: &mut SessionTable,
     packet: (Vec<u8>, UserspaceDpMeta),
-    shared: &Arc<
-        Mutex<crate::afxdp::FastMap<crate::session::SessionKey, crate::afxdp::SyncedSessionEntry>>,
-    >,
+    shared: &std::sync::Arc<crate::afxdp::ShardedSharedSessions>,
 ) -> DebugPollCounters {
     let mut b = binding(packet.1.ingress_ifindex as i32);
     let (batch, dbg) = txn_run_descriptor_with_shared_sessions(
@@ -2828,7 +2826,7 @@ fn drain_rst_teardowns_for_test(
     fw: &ForwardingState,
     sessions: &mut SessionTable,
 ) {
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();

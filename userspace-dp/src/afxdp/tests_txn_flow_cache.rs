@@ -486,12 +486,12 @@ fn txn_pressure_sheds_openings_before_admitting_syn_10890() {
     // this worker processes another RX descriptor (the Close delta is only
     // flushed after the batch). Seed both opening rows as if their original
     // SYNs had already published them.
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     for key in [&opening_a, &opening_b] {
         let victim_id = sessions.session_id_for(key);
         shared_sessions.lock().expect("shared sessions").insert(
                 key.clone(),
-            SyncedSessionEntry {
+            SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
                 sibling_last_seen_ns: 0, last_served_ns: 0,
                 key: key.clone(),
                 decision: stored_decision,
@@ -852,10 +852,10 @@ fn txn_missing_neighbor_pressure_shed_gate_failure_retries_nat64_cleanup_13764()
     // the missing-neighbor seed must shed an opening to fit.
     sessions.set_max_sessions_for_test(8);
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     shared_sessions.lock().expect("shared sessions").insert(
         victim_key.clone(),
-        SyncedSessionEntry {
+        SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
             sibling_last_seen_ns: 0, last_served_ns: 0,
             key: victim_key.clone(),
         decision: victim_entry.decision,
@@ -1048,13 +1048,13 @@ fn txn_pressure_shed_nat_pool_hold_behavior(gate_blocks_cleanup: bool) {
         crate::afxdp::tests_support::TEST_LAN_MAC,
     );
     let admitted_meta = txn_meta_v4(24, TCP_FLAG_SYN, admitted_frame.len() as u16);
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let (victim_entry, _) = sessions
         .probe_with_origin(&victim_key)
         .expect("victim local session");
     shared_sessions.lock().expect("shared sessions").insert(
             victim_key.clone(),
-        SyncedSessionEntry {
+        SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
             sibling_last_seen_ns: 0, last_served_ns: 0,
             key: victim_key.clone(),
             decision: victim_entry.decision,
@@ -3988,7 +3988,7 @@ fn run_6837_descriptor(
     );
     let flow_backed = crate::afxdp::frame::parse_session_flow_from_bytes(&frame, meta).is_some();
     let local_tunnel_deliveries = Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let reinjector = Arc::new(crate::slowpath::SlowPathReinjector::new_without_worker(
         1500,
     ));
@@ -4179,7 +4179,7 @@ fn run_flowless_nat_frame(
     );
     let flow_backed = crate::afxdp::frame::parse_session_flow_from_bytes(frame, meta).is_some();
     let local_tunnel_deliveries = Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let reinjector = Arc::new(crate::slowpath::SlowPathReinjector::new_without_worker(
         1500,
     ));
@@ -4267,7 +4267,7 @@ fn run_flowless_nat_frame_cold(
         meta.ingress_ifindex,
     );
     let local_tunnel_deliveries = Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let reinjector = Arc::new(crate::slowpath::SlowPathReinjector::new_without_worker(
         1500,
     ));
@@ -5190,7 +5190,7 @@ fn run_10679_fragment_descriptor(
     );
     let flow_backed = crate::afxdp::frame::parse_session_flow_from_bytes(frame, meta).is_some();
     let local_tunnel_deliveries = Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let reinjector = Arc::new(crate::slowpath::SlowPathReinjector::new_without_worker(
         1500,
     ));
@@ -6039,9 +6039,7 @@ fn cross_worker_reply_evidence_retains_victim_16019() {
     };
     let nat = crate::nat::NatDecision::default();
     let reverse_key = crate::session::reverse_session_key(&forward_key, nat);
-    let shared_sessions = std::sync::Arc::new(std::sync::Mutex::new(
-        crate::afxdp::types::FastMap::default(),
-    ));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat = std::sync::Arc::new(std::sync::Mutex::new(
         crate::afxdp::types::FastMap::default(),
     ));
@@ -6095,7 +6093,7 @@ fn cross_worker_reply_evidence_retains_victim_16019() {
             install_table_check: 0,
         }
     };
-    let reverse_entry = |rev_packets: u64| SyncedSessionEntry {
+    let reverse_entry = |rev_packets: u64| SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: reverse_key.clone(),
         decision,

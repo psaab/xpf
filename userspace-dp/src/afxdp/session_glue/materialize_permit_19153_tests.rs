@@ -52,7 +52,7 @@ pub(super) fn snat(port: u16) -> NatDecision {
 
 /// A peer-synced forward row, as an HA import publishes it.
 pub(super) fn peer_row(key: SessionKey, session_id: u64, nat: NatDecision) -> SyncedSessionEntry {
-    SyncedSessionEntry {
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0,
         last_served_ns: 0,
         key,
@@ -80,7 +80,7 @@ pub(super) fn peer_row(key: SessionKey, session_id: u64, nat: NatDecision) -> Sy
 }
 
 pub(super) struct Shared {
-    pub(super) sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    pub(super) sessions: Arc<crate::afxdp::ShardedSharedSessions>,
     nat: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     wire: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     indexes: crate::afxdp::SharedSessionOwnerRgIndexes,
@@ -89,7 +89,7 @@ pub(super) struct Shared {
 impl Shared {
     pub(super) fn new() -> Self {
         Self {
-            sessions: Arc::new(Mutex::new(FastMap::default())),
+            sessions: std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
             nat: Arc::new(Mutex::new(FastMap::default())),
             wire: Arc::new(Mutex::new(FastMap::default())),
             indexes: crate::afxdp::SharedSessionOwnerRgIndexes::default(),

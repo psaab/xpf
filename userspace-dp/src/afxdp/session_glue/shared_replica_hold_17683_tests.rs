@@ -112,7 +112,7 @@ fn lease_fixture(now_ns: u64) -> LeaseFixture {
     let mut metadata = test_metadata();
     metadata.is_reverse = false;
     metadata.owner_rg_id = 1;
-    let shared_entry = crate::afxdp::SyncedSessionEntry {
+    let shared_entry = crate::afxdp::SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: inbound_key,
         decision: SessionDecision {
@@ -194,7 +194,7 @@ fn materialize(
     forwarding: &ForwardingState,
     now_ns: u64,
 ) -> bool {
-    let shared = Arc::new(std::sync::Mutex::new(crate::afxdp::FastMap::default()));
+    let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     shared
         .lock()
         .expect("shared map")
@@ -206,7 +206,7 @@ fn materialize(
 /// `entry` (#19153).
 fn materialize_against(
     sessions: &mut SessionTable,
-    shared: &Arc<std::sync::Mutex<crate::afxdp::FastMap<SessionKey, crate::afxdp::SyncedSessionEntry>>>,
+    shared: &std::sync::Arc<crate::afxdp::ShardedSharedSessions>,
     entry: crate::afxdp::SyncedSessionEntry,
     forwarding: &ForwardingState,
     now_ns: u64,
@@ -308,7 +308,7 @@ fn materialized_shared_wire_alias_releases_replaced_incumbent_hold_17683() {
     let wire_key = crate::session::forward_wire_key(&shared.key, shared.decision.nat);
     assert_ne!(wire_key, shared.key, "fixture must exercise a forward wire alias");
 
-    let shared_sessions = Arc::new(std::sync::Mutex::new(crate::afxdp::FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(std::sync::Mutex::new(crate::afxdp::FastMap::default()));
     let shared_forward_wire_sessions =
         Arc::new(std::sync::Mutex::new(crate::afxdp::FastMap::default()));
@@ -582,7 +582,7 @@ fn refused_materialize_acquires_no_persistent_hold_19153() {
     let fixture = lease_fixture(NOW_NS);
     let owner_hold = acquire_owner_hold(&fixture, NOW_NS + 2);
     let captured = shared_entry_with_owner_hold(&fixture, owner_hold);
-    let shared = Arc::new(std::sync::Mutex::new(crate::afxdp::FastMap::default()));
+    let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     shared
         .lock()
         .expect("shared map")

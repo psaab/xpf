@@ -92,6 +92,17 @@ pub(crate) struct SessionDomain {
     /// so the session fast path serializes against the locked path across the
     /// load→decisions→store section. Same `Arc`, same mutex, same µs hold.
     pub(in crate::afxdp) ha_mutex: Arc<Mutex<()>>,
+    /// #18792: per-RG epoch counters shared with workers and `SharedSessionSweeper`
+    /// so P1 imports stamp `seen_rg_epoch` and sweeper SELF-HEAL detects activation.
+    pub(in crate::afxdp) rg_epochs: Arc<[AtomicU32; MAX_RG_EPOCHS]>,
+    /// #18792: live event-stream worker handle mirror updated by `Coordinator`
+    /// (`start_event_stream` / `stop_with_event_stream`) so off-lock paths
+    /// (`ClearSessions`, `delete_policy_batch`, `SharedSessionSweeper`) can emit
+    /// HA Close deltas and `RT_FLOW SESSION_CLOSE` for un-materialized shared rows.
+    pub(in crate::afxdp) event_stream:
+        Arc<arc_swap::ArcSwapOption<crate::event_stream::EventStreamWorkerHandle>>,
+    /// #18792: shared recent session delta ring for `SharedSessionSweeper` AGE closes.
+    pub(in crate::afxdp) recent_session_deltas: Arc<Mutex<VecDeque<SessionDeltaInfo>>>,
     pub(in crate::afxdp) helper_epoch: Arc<std::sync::atomic::AtomicU64>,
     pub(in crate::afxdp) helper_mutations: Arc<Mutex<HelperMutationStore>>,
     /// #19320: single-flight guard for off-thread `mirror_clear_chunk`
@@ -568,6 +579,9 @@ impl SessionDomain {
         neighbors: &NeighborManager,
         bpf_maps: &Arc<ArcSwap<BpfMaps>>,
         steering_owners: &Arc<crate::afxdp::bpf_map::SteeringRowOwners>,
+        rg_epochs: &Arc<[AtomicU32; MAX_RG_EPOCHS]>,
+        event_stream: &Arc<arc_swap::ArcSwapOption<crate::event_stream::EventStreamWorkerHandle>>,
+        recent_session_deltas: &Arc<Mutex<VecDeque<SessionDeltaInfo>>>,
         #[cfg(test)] synced_import_cap_override: &Arc<std::sync::atomic::AtomicUsize>,
     ) -> Self {
         Self {
@@ -578,6 +592,9 @@ impl SessionDomain {
             steering_owners: Arc::clone(steering_owners),
             rg_runtime: Arc::clone(&ha.rg_runtime),
             ha_mutex: Arc::clone(&ha.ha_mutex),
+            rg_epochs: Arc::clone(rg_epochs),
+            event_stream: Arc::clone(event_stream),
+            recent_session_deltas: Arc::clone(recent_session_deltas),
             dynamic_neighbors: Arc::clone(&neighbors.dynamic),
             helper_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             helper_mutations: Arc::new(Mutex::new(HelperMutationStore::default())),
@@ -706,13 +723,121 @@ impl SessionDomain {
     /// asserting on the control response alone would pass for a handler that
     /// acked without publishing.
     pub(crate) fn synced_entry_count(&self) -> usize {
-        // `lock_shared_recover`, not a bare `lock`: every other shared-session
-        // path CLEARS the poison, so a bare lock here would fire or not fire
-        // purely on which thread locked first (#6652/#6653/#6654). The
-        // `every_shared_session_lock_in_production_recovers_from_poison_6653`
-        // scanner caught this one by CONTENT, from another module — the class of
-        // guard a package-scoped test run cannot see.
-        crate::afxdp::shared_ops::lock_shared_recover(&self.sessions.synced).len()
+        self.sessions.synced.len()
+    }
+
+    /// #18792: emit `RT_FLOW SESSION_CLOSE` for an un-materialized shared
+    /// forward row (`materialized_workers == 0`) closed by `ClearSessions`
+    /// (`close_class = 7`) or `delete_policy_batch` (`close_class = 8`).
+    pub(in crate::afxdp::ha) fn emit_unmaterialized_rt_flow_close(
+        &self,
+        forwarding: &ForwardingState,
+        entry: &SyncedSessionEntry,
+        close_class: u8,
+    ) {
+        if entry.metadata.is_reverse || entry.materialized_workers != 0 {
+            return;
+        }
+        let Some(es) = self.event_stream.load_full() else {
+            return;
+        };
+        let mut delta = crate::session::SessionDelta::from_shared(
+            entry,
+            crate::session::SessionDeltaKind::Close,
+        );
+        delta.tcp_close_class = close_class;
+        let app_id = forwarding.app_catalog.lookup_admitted(
+            delta.key.protocol,
+            delta.key.src_port,
+            delta.key.dst_port,
+            delta.metadata.is_reverse,
+            delta.decision.nat.rewrite_dst_port,
+        );
+        let reresolved_policy_id = forwarding.policy.reresolve_session_policy_id(
+            delta.metadata.policy_counter.as_ref(),
+            delta.metadata.policy_id,
+        );
+        let policy_generation = if delta.metadata.policy_counter.is_some() {
+            forwarding.config_generation
+        } else {
+            delta.policy_generation
+        };
+        let rt_flow_ingress_ifindex =
+            crate::afxdp::session_delta::resolve_rt_flow_ingress_ifindex(forwarding, &delta.metadata);
+        es.emit_session_close_rt_flow(
+            &delta,
+            app_id,
+            rt_flow_ingress_ifindex,
+            reresolved_policy_id,
+            policy_generation,
+        );
+    }
+
+    /// #18792: emit BOTH an HA Close delta (event stream + `recent_session_deltas`)
+    /// AND an `RT_FLOW SESSION_CLOSE` (`RT_FLOW_CLOSE_REASON_TIMEOUT`,
+    /// `tcp_close_class = 0`) when `SharedSessionSweeper` ages out an active-RG
+    /// un-materialized shared forward row.
+    pub(in crate::afxdp::ha) fn emit_shared_sweeper_close(
+        &self,
+        forwarding: &ForwardingState,
+        entry: &SyncedSessionEntry,
+    ) {
+        if entry.metadata.is_reverse {
+            return;
+        }
+        let delta = crate::session::SessionDelta::from_shared(
+            entry,
+            crate::session::SessionDeltaKind::Close,
+        );
+        // Idle-timeout AGE close carries reason TIMEOUT (0) unless a TCP close
+        // class (FIN/RST) was already recorded on the shared entry.
+        let ident = BindingIdentity {
+            slot: 0,
+            queue_id: 0,
+            worker_id: 0,
+            interface: Arc::from("shared-gc"),
+            ifindex: entry.metadata.ingress_ifindex as i32,
+        };
+        let info = crate::afxdp::session_delta::session_delta_info(
+            &ident,
+            &delta,
+            &forwarding.zone_id_to_name,
+        );
+        crate::afxdp::worker::push_recent_session_delta(
+            &mut crate::sync_util::lock_tolerant(&self.recent_session_deltas),
+            info,
+        );
+        if let Some(es) = self.event_stream.load_full() {
+            let _ = es.push_delta_lossless(&delta, &forwarding.zone_name_to_id);
+            let app_id = forwarding.app_catalog.lookup_admitted(
+                delta.key.protocol,
+                delta.key.src_port,
+                delta.key.dst_port,
+                delta.metadata.is_reverse,
+                delta.decision.nat.rewrite_dst_port,
+            );
+            let reresolved_policy_id = forwarding.policy.reresolve_session_policy_id(
+                delta.metadata.policy_counter.as_ref(),
+                delta.metadata.policy_id,
+            );
+            let policy_generation = if delta.metadata.policy_counter.is_some() {
+                forwarding.config_generation
+            } else {
+                delta.policy_generation
+            };
+            let rt_flow_ingress_ifindex =
+                crate::afxdp::session_delta::resolve_rt_flow_ingress_ifindex(
+                    forwarding,
+                    &delta.metadata,
+                );
+            es.emit_session_close_rt_flow(
+                &delta,
+                app_id,
+                rt_flow_ingress_ifindex,
+                reresolved_policy_id,
+                policy_generation,
+            );
+        }
     }
     /// Decode one READ tuple to a session key for an identity-conditional
     /// policy delete (Delete intent: an unstatable discriminator under-matches
@@ -1613,31 +1738,95 @@ impl SessionDomain {
         let mut collector = collected
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Worker-local tables provide the creation timestamp and live identity
-        // used for conditional delete. The shared-map walk is only a coverage
-        // check: an in-scope key/id pair missing from the collector means the
-        // scan cannot claim completeness. Shared entries lack created_ns, so
-        // even a legacy time fence cannot safely classify that gap.
-        let shared_uncovered = {
-            let shared = crate::afxdp::shared_ops::lock_shared_recover(&self.sessions.synced);
-            shared.values().any(|entry| {
-                if !family_allowed(policy_wire_family(entry.key.addr_family))
-                    || !class_allowed(entry.metadata.is_reverse)
-                {
-                    return false;
+        // #18792: under lazy synced-session materialization, peer-synced and
+        // respawn-preserved sessions live in `ShardedSharedSessions` with zero
+        // worker-local copies until a packet hits. After collecting worker rows,
+        // walk `self.sessions.synced` shard-by-shard to admit any uncovered
+        // matching rows using their `created_ns` and companion identity so
+        // policy revocation covers both materialized and un-materialized rows
+        // completely without returning `shared-synced-map-uncovered`.
+        let mut shared_candidates: Vec<(SyncedSessionEntry, u32)> = Vec::new();
+        let mut shared_errors: Vec<String> = Vec::new();
+        if !(request.mode == "legacy" && request.before_secs.is_none()) {
+            self.sessions.synced.for_each_shard(|_, shard| {
+                for entry in shard.values() {
+                    if !family_allowed(policy_wire_family(entry.key.addr_family))
+                        || !class_allowed(entry.metadata.is_reverse)
+                    {
+                        continue;
+                    }
+                    let Some(policy_id) = crate::afxdp::session_glue::policy_id_for_list_request(
+                        current_forwarding,
+                        &entry.metadata,
+                        entry.origin,
+                        &request.mode,
+                    ) else {
+                        continue;
+                    };
+                    if !wanted.contains(&policy_id) {
+                        continue;
+                    }
+                    if request.mode == "legacy"
+                        && request
+                            .before_secs
+                            .map(|before| {
+                                before != 0 && entry.created_ns / 1_000_000_000 > before
+                            })
+                            .unwrap_or(true)
+                    {
+                        continue;
+                    }
+                    if entry.session_id == 0 {
+                        if !collector.contains_identity(&entry.key, 0) {
+                            shared_errors.push(format!(
+                                "identity-missing:{}:{}",
+                                entry.key.src_ip, entry.key.dst_ip
+                            ));
+                        }
+                        continue;
+                    }
+                    if overflow.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if collector.reserve(overflow.as_ref(), entry.key.clone(), entry.session_id) {
+                        shared_candidates.push((entry.clone(), policy_id));
+                    }
                 }
-                crate::afxdp::session_glue::policy_id_for_list_request(
-                    current_forwarding,
+            });
+            for (entry, policy_id) in shared_candidates {
+                let Some(mut row) = policy_match_from_parts(
+                    &entry.key,
                     &entry.metadata,
-                    entry.origin,
-                    &request.mode,
-                )
-                .is_some_and(|policy_id| {
-                    wanted.contains(&policy_id)
-                        && !collector.contains_identity(&entry.key, entry.session_id)
-                })
-            })
-        };
+                    entry.decision.nat,
+                    entry.session_id,
+                    entry.created_ns,
+                ) else {
+                    shared_errors.push("unsupported-address-family".to_string());
+                    continue;
+                };
+                row.policy_id = policy_id;
+                if !entry.metadata.is_reverse {
+                    let companion_key =
+                        crate::session::reverse_session_key(&entry.key, entry.decision.nat);
+                    if let Some(companion) = self.sessions.synced.get_cloned(&companion_key) {
+                        if companion.session_id == 0 {
+                            shared_errors.push(format!(
+                                "companion-identity-missing:{}:{}",
+                                entry.key.src_ip, entry.key.dst_ip
+                            ));
+                            continue;
+                        }
+                        row.reverse_key = policy_tuple_from_key(&companion_key);
+                        if row.reverse_key.is_none() {
+                            shared_errors.push("unsupported-companion-family".to_string());
+                            continue;
+                        }
+                        row.expected_companion_rt_flow_session_id = companion.session_id;
+                    }
+                }
+                collector.push(row);
+            }
+        }
         let mut rows = collector.take_rows();
         let overflowed = collector.overflowed();
         drop(collector);
@@ -1645,8 +1834,8 @@ impl SessionDomain {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        if shared_uncovered {
-            all_errors.push("shared-synced-map-uncovered".to_string());
+        if !shared_errors.is_empty() {
+            all_errors.extend(shared_errors);
             complete = false;
         }
 

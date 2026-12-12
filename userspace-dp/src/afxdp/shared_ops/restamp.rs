@@ -33,31 +33,44 @@ use super::*;
 /// that needs both maps takes them in this order and never holds
 /// them in reverse (`restamp_shared_forward_wire_established` takes
 /// only `shared_forward_wire_sessions` for in-place updates, #19473).
-fn shared_completion_evidence_for_maps(
-    holders: &FastMap<SessionKey, SyncedSessionEntry>,
-    wires: &FastMap<SessionKey, SyncedSessionEntry>,
+fn collect_shared_completion_evidence_primary(
+    shared_sessions: &ShardedSharedSessions,
     key: &SessionKey,
-) -> crate::session::NodeServedEvidence {
-    let mut ev = crate::session::NodeServedEvidence::default();
-    let nat = holders
-        .get(key)
-        .or_else(|| wires.get(key))
-        .map(|e| e.decision.nat)
-        .unwrap_or_default();
+    nat: crate::nat::NatDecision,
+    ev: &mut crate::session::NodeServedEvidence,
+) {
     let reverse_key = crate::session::reverse_session_key(key, nat);
     let wire_key = crate::session::forward_wire_key(key, nat);
     let rev_wire_key = crate::session::forward_wire_key(&reverse_key, nat);
-    for map in [holders, wires] {
-        for k in [key, &reverse_key, &wire_key, &rev_wire_key] {
-            if let Some(entry) = map.get(k)
+    for k in [key, &reverse_key, &wire_key, &rev_wire_key] {
+        shared_sessions.with_entry(k, |entry| {
+            if let Some(entry) = entry
                 && entry.rev_packets > 0
                 && (entry.metadata.is_reverse || *k == *key || *k == wire_key)
             {
                 ev.rev_packets_any = ev.rev_packets_any.max(entry.rev_packets);
             }
+        });
+    }
+}
+
+fn collect_shared_completion_evidence_wires(
+    wires: &FastMap<SessionKey, SyncedSessionEntry>,
+    key: &SessionKey,
+    nat: crate::nat::NatDecision,
+    ev: &mut crate::session::NodeServedEvidence,
+) {
+    let reverse_key = crate::session::reverse_session_key(key, nat);
+    let wire_key = crate::session::forward_wire_key(key, nat);
+    let rev_wire_key = crate::session::forward_wire_key(&reverse_key, nat);
+    for k in [key, &reverse_key, &wire_key, &rev_wire_key] {
+        if let Some(entry) = wires.get(k)
+            && entry.rev_packets > 0
+            && (entry.metadata.is_reverse || *k == *key || *k == wire_key)
+        {
+            ev.rev_packets_any = ev.rev_packets_any.max(entry.rev_packets);
         }
     }
-    ev
 }
 
 /// Whether a live primary row still derives the exact, routing-scoped alias
@@ -89,42 +102,98 @@ fn shared_node_served_entry_claims_alias(
 
 #[cfg(test)]
 pub(in crate::afxdp) fn shared_completion_evidence(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     key: &SessionKey,
 ) -> crate::session::NodeServedEvidence {
-    // Both maps, canonical order (shared_sessions first), held
-    // together so the two halves of the evidence are one snapshot.
-    let holders = lock_shared_recover(shared_sessions);
-    let wires = lock_shared_recover(shared_forward_wire_sessions);
-    shared_completion_evidence_for_maps(&holders, &wires, key)
+    let mut ev = crate::session::NodeServedEvidence::default();
+    let primary_nat = shared_sessions.with_entry(key, |e| e.map(|e| e.decision.nat));
+    if let Some(nat) = primary_nat {
+        collect_shared_completion_evidence_primary(shared_sessions, key, nat, &mut ev);
+        let wires = lock_shared_recover(shared_forward_wire_sessions);
+        collect_shared_completion_evidence_wires(&wires, key, nat, &mut ev);
+    } else {
+        let nat = {
+            let wires = lock_shared_recover(shared_forward_wire_sessions);
+            let nat = wires.get(key).map(|e| e.decision.nat).unwrap_or_default();
+            collect_shared_completion_evidence_wires(&wires, key, nat, &mut ev);
+            nat
+        };
+        collect_shared_completion_evidence_primary(shared_sessions, key, nat, &mut ev);
+    }
+    ev
 }
 
-/// #18662: compute every pending worker row's evidence under one shared-map
-/// lock pair per worker slice. Strict local completions are left untouched.
+/// #18662 / #18792: compute every pending worker row's evidence using sharded
+/// primary probes plus ONE `shared_forward_wire_sessions` lock per worker slice
+/// (zero shard-to-wire lock nesting). Strict local completions are left untouched.
 pub(in crate::afxdp) fn shared_completion_evidence_batch(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     candidates: &mut [crate::session::NodeServedForwardCandidate],
 ) {
     if !candidates.iter().any(|candidate| candidate.needs_shared) {
         return;
     }
-    let holders = lock_shared_recover(shared_sessions);
-    let wires = lock_shared_recover(shared_forward_wire_sessions);
-    #[cfg(test)]
-    {
-        SHARED_COMPLETION_EVIDENCE_BATCH_LOCK_PAIRS_18662
-            .with(|count| count.set(count.get() + 1));
-        let pending_rows = candidates
-            .iter()
-            .filter(|candidate| candidate.needs_shared)
-            .count() as u64;
-        SHARED_COMPLETION_EVIDENCE_BATCH_PENDING_ROWS_18662
-            .with(|count| count.set(count.get() + pending_rows));
+    let mut primary_nats: Vec<Option<crate::nat::NatDecision>> = Vec::with_capacity(candidates.len());
+    for candidate in candidates.iter_mut() {
+        if !candidate.needs_shared {
+            primary_nats.push(None);
+            continue;
+        }
+        let mut ev = crate::session::NodeServedEvidence::default();
+        let primary_nat = shared_sessions.with_entry(&candidate.key, |e| e.map(|e| e.decision.nat));
+        if let Some(nat) = primary_nat {
+            collect_shared_completion_evidence_primary(shared_sessions, &candidate.key, nat, &mut ev);
+        }
+        candidate.shared = ev;
+        primary_nats.push(primary_nat);
     }
-    for candidate in candidates.iter_mut().filter(|candidate| candidate.needs_shared) {
-        candidate.shared = shared_completion_evidence_for_maps(&holders, &wires, &candidate.key);
+    let mut wire_only_fallbacks: Vec<(usize, crate::nat::NatDecision)> = Vec::new();
+    {
+        let wires = lock_shared_recover(shared_forward_wire_sessions);
+        #[cfg(test)]
+        {
+            SHARED_COMPLETION_EVIDENCE_BATCH_LOCK_PAIRS_18662
+                .with(|count| count.set(count.get() + 1));
+            let pending_rows = candidates
+                .iter()
+                .filter(|candidate| candidate.needs_shared)
+                .count() as u64;
+            SHARED_COMPLETION_EVIDENCE_BATCH_PENDING_ROWS_18662
+                .with(|count| count.set(count.get() + pending_rows));
+        }
+        for (idx, candidate) in candidates.iter_mut().enumerate() {
+            if !candidate.needs_shared {
+                continue;
+            }
+            let nat = match primary_nats[idx] {
+                Some(nat) => nat,
+                None => {
+                    let nat = wires
+                        .get(&candidate.key)
+                        .map(|e| e.decision.nat)
+                        .unwrap_or_default();
+                    wire_only_fallbacks.push((idx, nat));
+                    nat
+                }
+            };
+            collect_shared_completion_evidence_wires(
+                &wires,
+                &candidate.key,
+                nat,
+                &mut candidate.shared,
+            );
+        }
+    }
+    for (idx, nat) in wire_only_fallbacks {
+        let candidate = &mut candidates[idx];
+        collect_shared_completion_evidence_primary(
+            shared_sessions,
+            &candidate.key,
+            nat,
+            &mut candidate.shared,
+        );
     }
 }
 
@@ -144,7 +213,7 @@ thread_local! {
 /// lock. Alias collisions fail closed, and the resolved primary is checked
 /// again while that lock remains held.
 pub(in crate::afxdp) fn shared_node_served_evidence(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     key: &SessionKey,
 ) -> crate::session::NodeServedEvidence {
@@ -152,21 +221,23 @@ pub(in crate::afxdp) fn shared_node_served_evidence(
     let mut evidence = crate::session::NodeServedEvidence::default();
     #[cfg(test)]
     let work = std::cell::Cell::new(0u64);
-    let mut record = |sessions: &FastMap<SessionKey, SyncedSessionEntry>,
-                      entry: &SyncedSessionEntry| {
+    let mut record = |entry: &SyncedSessionEntry| {
         if entry.tcp_handshake_state != established {
             return false;
         }
-        // A pair publishes a distinct session id for its reverse row. Use
-        // its canonical forward row as the shared evidence identity so both
-        // replica halves compare against the same incarnation baseline.
+        let canonical_owned;
         let canonical = if entry.metadata.is_reverse {
             #[cfg(test)]
             {
                 work.set(work.get() + 1);
             }
             let forward = crate::session::reverse_session_key(&entry.key, entry.decision.nat);
-            sessions.get(&forward).unwrap_or(entry)
+            if let Some(fwd_entry) = shared_sessions.get_cloned(&forward) {
+                canonical_owned = fwd_entry;
+                &canonical_owned
+            } else {
+                entry
+            }
         } else {
             entry
         };
@@ -180,22 +251,13 @@ pub(in crate::afxdp) fn shared_node_served_evidence(
         true
     };
 
-    // Keep the primary-map lock for the complete lookup. Publishers and
-    // removers update `served_aliases` under this same lock, so a query cannot
-    // observe an alias before its primary row, a replacement without its new
-    // alias, or a removed primary through a stale alias owner.
-    let sessions = lock_shared_recover(shared_sessions);
     #[cfg(test)]
     {
         work.set(work.get() + 1);
     }
     let mut found = false;
-    if let Some(entry) = sessions.get(key) {
-        // A direct primary hit is authoritative for the probed key and
-        // deliberately does not consult alias ambiguity. For non-TCP (#19300),
-        // there is no Opening-wire-alias vouching; an unestablished primary
-        // hit is final and skips nested `served_aliases` mutex acquisitions.
-        found = record(&sessions, entry) || key.protocol != crate::ip_proto::PROTO_TCP;
+    if let Some(entry) = shared_sessions.get_cloned(key) {
+        found = record(&entry) || key.protocol != crate::ip_proto::PROTO_TCP;
     }
     if !found {
         let reverse =
@@ -204,22 +266,25 @@ pub(in crate::afxdp) fn shared_node_served_evidence(
         {
             work.set(work.get() + 1);
         }
-        if let Some(entry) = sessions.get(&reverse) {
-            // A plain-reverse primary hit is still an alias route: its tuple
-            // may also be claimed by a translated owner. Require the same
-            // unique-owner proof used by the indexed alias path.
-            #[cfg(test)]
-            {
-                work.set(work.get() + 1);
+        let verified = {
+            let shard = shared_sessions.lock_shard_for(&reverse);
+            if let Some(entry) = shard.get(&reverse) {
+                #[cfg(test)]
+                {
+                    work.set(work.get() + 1);
+                }
+                let owner = lock_shared_recover(&shared_owner_rg_indexes.served_aliases)
+                    .unique_owner(key)
+                    .cloned();
+                (owner.as_ref() == Some(&entry.key)
+                    && shared_node_served_entry_claims_alias(entry, key))
+                .then(|| entry.clone())
+            } else {
+                None
             }
-            let owner = lock_shared_recover(&shared_owner_rg_indexes.served_aliases)
-                .unique_owner(key)
-                .cloned();
-            if owner.as_ref() == Some(&entry.key)
-                && shared_node_served_entry_claims_alias(entry, key)
-            {
-                found = record(&sessions, entry);
-            }
+        };
+        if let Some(entry) = verified {
+            found = record(&entry);
         }
     }
     if !found {
@@ -227,6 +292,8 @@ pub(in crate::afxdp) fn shared_node_served_evidence(
         {
             work.set(work.get() + 1);
         }
+        // Read candidate owner from `served_aliases`, drop it, then re-verify
+        // under canonical `shard -> served_aliases` order (#18663/#18792).
         let owner = lock_shared_recover(&shared_owner_rg_indexes.served_aliases)
             .unique_owner(key)
             .cloned();
@@ -235,10 +302,22 @@ pub(in crate::afxdp) fn shared_node_served_evidence(
             {
                 work.set(work.get() + 1);
             }
-            if let Some(entry) = sessions.get(&owner)
-                && shared_node_served_entry_claims_alias(entry, key)
-            {
-                let _ = record(&sessions, entry);
+            let verified = {
+                let shard = shared_sessions.lock_shard_for(&owner);
+                let still_unique = lock_shared_recover(&shared_owner_rg_indexes.served_aliases)
+                    .unique_owner(key)
+                    == Some(&owner);
+                if still_unique {
+                    shard
+                        .get(&owner)
+                        .filter(|entry| shared_node_served_entry_claims_alias(entry, key))
+                        .cloned()
+                } else {
+                    None
+                }
+            };
+            if let Some(entry) = verified {
+                let _ = record(&entry);
             }
         }
     }
@@ -263,33 +342,25 @@ thread_local! {
 /// Only ever advances Opening/Pending wires to Established; never
 /// regresses a close or an already-established row.
 pub(in crate::afxdp) fn restamp_shared_handshake_established(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     forward_key: &SessionKey,
     nat: crate::nat::NatDecision,
 ) {
     let established = crate::session::TcpHandshakeState::Established.to_wire();
     let reverse_key = crate::session::reverse_session_key(forward_key, nat);
-    let mut sessions = lock_shared_recover(shared_sessions);
     for candidate in [forward_key, &reverse_key] {
-        if let Some(entry) = sessions.get_mut(candidate) {
-            if entry.tcp_handshake_state != established {
+        shared_sessions.with_entry_mut(candidate, |entry| {
+            if let Some(entry) = entry
+                && entry.tcp_handshake_state != established
+            {
                 entry.tcp_handshake_state = established;
             }
-        }
+        });
     }
 }
 
-/// #16217: snapshot a serving pair's ACTUAL reverse packet count
-/// onto its shared rows (canonical forward + derived reverse in
-/// `shared_sessions`). This is the write side of the fail-closed
-/// evidence: only admitted reverse traffic (the forward entry's
-/// `counters.rev_packets`, folded by the serving worker) ever raises
-/// a row's `rev_packets`; synthesized companions publish 0 and this
-/// restamp only ever takes the max, so existence alone never
-/// becomes evidence. `shared_sessions` only — no second map, so no
-/// lock-order question.
 pub(in crate::afxdp) fn restamp_shared_rev_packets(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     forward_key: &SessionKey,
     nat: crate::nat::NatDecision,
     rev_packets: u64,
@@ -298,11 +369,12 @@ pub(in crate::afxdp) fn restamp_shared_rev_packets(
         return;
     }
     let reverse_key = crate::session::reverse_session_key(forward_key, nat);
-    let mut sessions = lock_shared_recover(shared_sessions);
     for candidate in [forward_key, &reverse_key] {
-        if let Some(entry) = sessions.get_mut(candidate) {
-            entry.rev_packets = entry.rev_packets.max(rev_packets);
-        }
+        shared_sessions.with_entry_mut(candidate, |entry| {
+            if let Some(entry) = entry {
+                entry.rev_packets = entry.rev_packets.max(rev_packets);
+            }
+        });
     }
 }
 
@@ -341,19 +413,18 @@ pub(in crate::afxdp) fn restamp_shared_rev_packets(
 /// close transition, at most three lock acquisitions and six keyed gets.
 /// Returns how many rows it raised.
 pub(in crate::afxdp) fn restamp_shared_close_classes(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     publications: &[crate::session::SharedClosePublication],
 ) -> usize {
     let mut raised = 0;
-    {
-        let mut sessions = lock_shared_recover(shared_sessions);
-        for publication in publications {
-            if let Some(entry) = sessions.get_mut(&publication.key) {
+    for publication in publications {
+        shared_sessions.with_entry_mut(&publication.key, |entry| {
+            if let Some(entry) = entry {
                 raised += usize::from(raise_shared_close_class(entry, publication));
             }
-        }
+        });
     }
     if !publications.iter().any(|publication| !publication.is_reverse) {
         return raised;
@@ -425,43 +496,33 @@ fn raise_shared_close_class(
 fn stamp_last_served(entry: &mut SyncedSessionEntry, source_session_id: u64, packet_seen_ns: u64) {
     if source_session_id != 0 && entry.session_id == source_session_id {
         entry.last_served_ns = entry.last_served_ns.max(packet_seen_ns);
+        entry.last_activity_ns = entry.last_activity_ns.max(packet_seen_ns);
     }
 }
 
-/// #19063: `last_served_ns` alone, for the ct-slice service
-/// `SessionTable::ct_slice_last_served_extras` collects (a single-FIN
-/// half-close, or a reverse row without its forward half). One lock for the
-/// batch; only the shared FORWARD row is stamped, and only under the identity
-/// fence (`stamp_last_served`).
 pub(in crate::afxdp) fn restamp_shared_last_served_batch(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     items: &[(SessionKey, crate::nat::NatDecision, u64, u64)],
 ) {
     if items.is_empty() {
         return;
     }
-    let mut sessions = lock_shared_recover(shared_sessions);
     for (forward_key, _nat, packet_seen_ns, session_id) in items {
-        if let Some(entry) = sessions.get_mut(forward_key) {
-            stamp_last_served(entry, *session_id, *packet_seen_ns);
-        }
+        shared_sessions.with_entry_mut(forward_key, |entry| {
+            if let Some(entry) = entry {
+                stamp_last_served(entry, *session_id, *packet_seen_ns);
+            }
+        });
     }
 }
 
-/// #19063 / #19046: the restore fence's shared-row read: the primary row under
-/// exactly `key` (one keyed lookup, any protocol), as its session id,
-/// max-merged `fwd+rev` counters, and newest serving timestamp across both the
-/// ct-slice published `last_served_ns` and the `#19046` per-incarnation live
-/// packet-admission clock (`live_served_clocks`). Called only for an expiring
-/// forward `SharedPromote` copy (GC pass, cold).
 pub(in crate::afxdp) fn shared_row_identity(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     key: &SessionKey,
 ) -> Option<crate::session::SharedRowIdentity> {
-    lock_shared_recover(shared_sessions)
-        .get(key)
-        .map(|entry| {
+    shared_sessions.with_entry(key, |entry| {
+        entry.map(|entry| {
             let live_served_ns = shared_owner_rg_indexes
                 .live_served_clocks
                 .read_for_incarnation(key, entry.session_id);
@@ -471,25 +532,11 @@ pub(in crate::afxdp) fn shared_row_identity(
                 last_served_ns: entry.last_served_ns.max(live_served_ns),
             }
         })
+    })
 }
 
-/// #16217 (scoped arm): snapshot a serving pair's ACTUAL forward +
-/// reverse packet counts onto its shared rows (canonical forward +
-/// derived reverse in `shared_sessions`, plus the forward-wire
-/// alias slot when the wire map holds one for this tuple). This is
-/// the write side of the adoption gate's completed-handshake
-/// evidence: only admitted traffic (the forward entry's counters,
-/// folded by the serving worker) ever raises a row's counts;
-/// synthesized companions publish 0 and this restamp only ever
-/// takes the max. Called on the cache-hit packet path ONLY on a
-/// handshake stage transition (GLM B1: gate cache-hit restamps
-/// behind the transition, never per-packet), so the shared-map lock
-/// cost is bounded to one acquisition per completed handshake.
-/// Lock order when both maps are taken: `shared_sessions` THEN
-/// `shared_forward_wire_sessions` (taken sequentially here, never
-/// nested in reverse).
 pub(in crate::afxdp) fn restamp_shared_packet_counts(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     forward_key: &SessionKey,
     nat: crate::nat::NatDecision,
@@ -503,12 +550,14 @@ pub(in crate::afxdp) fn restamp_shared_packet_counts(
         return;
     }
     let reverse_key = crate::session::reverse_session_key(forward_key, nat);
-    {
-        let mut sessions = lock_shared_recover(shared_sessions);
-        for candidate in [forward_key, &reverse_key] {
-            if let Some(entry) = sessions.get_mut(candidate) {
+    for candidate in [forward_key, &reverse_key] {
+        shared_sessions.with_entry_mut(candidate, |entry| {
+            if let Some(entry) = entry {
                 entry.fwd_packets = entry.fwd_packets.max(fwd_packets);
                 entry.rev_packets = entry.rev_packets.max(rev_packets);
+                if source_packet_seen_ns != 0 {
+                    entry.last_activity_ns = entry.last_activity_ns.max(source_packet_seen_ns);
+                }
                 stamp_last_served(entry, source_session_id, source_packet_seen_ns);
                 if entry.session_id != 0
                     && source_namespace != (entry.session_id >> 48) as u16
@@ -517,7 +566,7 @@ pub(in crate::afxdp) fn restamp_shared_packet_counts(
                         entry.sibling_last_seen_ns.max(source_packet_seen_ns);
                 }
             }
-        }
+        });
     }
     let wire_key = crate::session::forward_wire_key(forward_key, nat);
     if wire_key != *forward_key {
@@ -528,16 +577,9 @@ pub(in crate::afxdp) fn restamp_shared_packet_counts(
         }
     }
 }
-/// #18655: one ct-slice batch of [`restamp_shared_packet_counts`]. It takes
-/// each map's mutex ONCE for the whole batch instead of once per pair, and
-/// keeps the same canonical order (`shared_sessions` first, then
-/// `shared_forward_wire_sessions`, taken one after the other and never
-/// nested). Every row is updated max-only, including its latest sibling
-/// packet timestamp; the final state matches calling the single-pair helper
-/// for each `(key, nat, fwd, rev, packet_seen_ns, session_id)` in turn.
-/// Pairs with zero counts are skipped, as before.
+
 pub(in crate::afxdp) fn restamp_shared_packet_counts_batch(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     source_namespace: u16,
     pairs: &[(SessionKey, crate::nat::NatDecision, u64, u64, u64, u64)],
@@ -545,19 +587,21 @@ pub(in crate::afxdp) fn restamp_shared_packet_counts_batch(
     if pairs.iter().all(|(_, _, fwd, rev, _, _)| *fwd == 0 && *rev == 0) {
         return;
     }
+    for (forward_key, nat, fwd_packets, rev_packets, source_packet_seen_ns, source_session_id) in
+        pairs
     {
-        let mut sessions = lock_shared_recover(shared_sessions);
-        for (forward_key, nat, fwd_packets, rev_packets, source_packet_seen_ns, source_session_id) in
-            pairs
-        {
-            if *fwd_packets == 0 && *rev_packets == 0 {
-                continue;
-            }
-            let reverse_key = crate::session::reverse_session_key(forward_key, *nat);
-            for candidate in [forward_key, &reverse_key] {
-                if let Some(entry) = sessions.get_mut(candidate) {
+        if *fwd_packets == 0 && *rev_packets == 0 {
+            continue;
+        }
+        let reverse_key = crate::session::reverse_session_key(forward_key, *nat);
+        for candidate in [forward_key, &reverse_key] {
+            shared_sessions.with_entry_mut(candidate, |entry| {
+                if let Some(entry) = entry {
                     entry.fwd_packets = entry.fwd_packets.max(*fwd_packets);
                     entry.rev_packets = entry.rev_packets.max(*rev_packets);
+                    if *source_packet_seen_ns != 0 {
+                        entry.last_activity_ns = entry.last_activity_ns.max(*source_packet_seen_ns);
+                    }
                     stamp_last_served(entry, *source_session_id, *source_packet_seen_ns);
                     if entry.session_id != 0
                         && source_namespace != (entry.session_id >> 48) as u16
@@ -566,7 +610,7 @@ pub(in crate::afxdp) fn restamp_shared_packet_counts_batch(
                             entry.sibling_last_seen_ns.max(*source_packet_seen_ns);
                     }
                 }
-            }
+            });
         }
     }
     let mut wires = lock_shared_recover(shared_forward_wire_sessions);
@@ -776,7 +820,7 @@ impl StageCountsTraversal {
     /// and work charged in this invocation.
     pub(in crate::afxdp) fn advance(
         &mut self,
-        shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+        shared_sessions: &Arc<ShardedSharedSessions>,
         shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
         wire_index: &Arc<Mutex<SharedEntryKeyIndex>>,
         work_budget: usize,
@@ -785,6 +829,7 @@ impl StageCountsTraversal {
         let mut work = 0usize;
         let mut total_visited = 0usize;
         let mut max_hold = 0usize;
+        let mut primary_probe_indices = [0usize; STAGE_COUNTS_LOCK_CHUNK_18662];
         while work < budget {
             if self.folds_cursor < self.folds_len {
                 let pending = self.folds[self.folds_cursor]
@@ -817,29 +862,21 @@ impl StageCountsTraversal {
             self.folds_len = 0;
             let hold_start_work = work;
             let mut hold_visited = 0usize;
+            let mut primary_probes_len = 0usize;
             {
-                let holders = lock_shared_recover(shared_sessions);
                 let wires = lock_shared_recover(shared_forward_wire_sessions);
                 let wire_index = lock_shared_recover(wire_index);
                 while self.key_cursor < self.requested.len() && work < budget {
-                    let key = &self.requested[self.key_cursor];
+                    let key_idx = self.key_cursor;
+                    let key = &self.requested[key_idx];
                     if self.alias_cursor == 0 {
                         if work + 2 > budget
                             || work - hold_start_work + 2 > STAGE_COUNTS_LOCK_CHUNK_18662
                         {
                             break;
                         }
-                        if let Some(entry) = holders.get(key) {
-                            hold_visited += 1;
-                            if entry.key == *key
-                                && let Some(row) =
-                                    stage_counts_evidence(entry, false, &self.wanted)
-                            {
-                                debug_assert!(self.folds_len < STAGE_COUNTS_LOCK_CHUNK_18662);
-                                self.folds[self.folds_len] = Some(row);
-                                self.folds_len += 1;
-                            }
-                        }
+                        primary_probe_indices[primary_probes_len] = key_idx;
+                        primary_probes_len += 1;
                         if let Some(entry) = wires.get(key) {
                             hold_visited += 1;
                             if let Some(row) = stage_counts_evidence(entry, true, &self.wanted) {
@@ -855,8 +892,6 @@ impl StageCountsTraversal {
                         self.alias_cursor = 0;
                         continue;
                     };
-                    // The index can shrink between lock chunks; do not leave
-                    // the cursor past the new bucket end and spin forever.
                     self.alias_cursor = self.alias_cursor.min(map_keys.len());
                     while self.alias_cursor < map_keys.len()
                         && work < budget
@@ -890,14 +925,28 @@ impl StageCountsTraversal {
                 }
                 drop(wire_index);
                 drop(wires);
-                drop(holders);
+            }
+            // #18792: probe `shared_sessions` shards AFTER dropping `wires` +
+            // `wire_index` so there is zero shard-to-wire lock nesting.
+            for &key_idx in &primary_probe_indices[..primary_probes_len] {
+                let key = &self.requested[key_idx];
+                shared_sessions.with_entry(key, |entry| {
+                    if let Some(entry) = entry {
+                        hold_visited += 1;
+                        if entry.key == *key
+                            && let Some(row) = stage_counts_evidence(entry, false, &self.wanted)
+                        {
+                            debug_assert!(self.folds_len < STAGE_COUNTS_LOCK_CHUNK_18662);
+                            self.folds[self.folds_len] = Some(row);
+                            self.folds_len += 1;
+                        }
+                    }
+                });
             }
             total_visited += hold_visited;
             max_hold = max_hold.max(hold_visited);
             self.folds_cursor = 0;
             if work == hold_start_work && self.folds_len == 0 {
-                // A new key needs two lookup units; if only one remains in
-                // this invocation, return the partial traversal unchanged.
                 break;
             }
         }
@@ -947,7 +996,7 @@ pub(in crate::afxdp) fn record_stage_counts_work(
 /// invocations.
 #[cfg(test)]
 pub(super) fn stage_and_counts_pass(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     wire_index: &Arc<Mutex<SharedEntryKeyIndex>>,
     wanted: &StageCountsWanted,
@@ -967,7 +1016,7 @@ pub(super) fn stage_and_counts_pass(
 
 #[cfg(test)]
 pub(super) fn stage_and_counts_pass_with_hook<F>(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     wire_index: &Arc<Mutex<SharedEntryKeyIndex>>,
     wanted: &StageCountsWanted,
@@ -1041,7 +1090,7 @@ thread_local! {
 /// synchronously for focused reference tests; production retains its cursor.
 #[cfg(test)]
 pub(in crate::afxdp) fn shared_rows_stage_and_counts(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     keys: &[(SessionKey, crate::nat::NatDecision)],
@@ -1081,30 +1130,26 @@ pub(in crate::afxdp) fn shared_rows_stage_and_counts(
 /// lock acquisition per slice; it only ever advances the wire, never
 /// regresses it.
 pub(in crate::afxdp) fn restamp_shared_handshakes_established(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     established_keys: &[(SessionKey, crate::nat::NatDecision)],
 ) -> Vec<(SessionKey, crate::nat::NatDecision)> {
-    // #16217 (ct-slice HA emit): return the subset whose shared
-    // stage TRANSITIONED to Established in this call — the restamp
-    // is the transition detector the HA emit keys on. Rows already
-    // at wire=4 are not re-reported, so steady-state slices stay
-    // silent without any extra bookkeeping here.
     let mut transitioned = Vec::new();
     if established_keys.is_empty() {
         return transitioned;
     }
     let established = crate::session::TcpHandshakeState::Established.to_wire();
-    let mut sessions = lock_shared_recover(shared_sessions);
     for (forward_key, nat) in established_keys {
         let reverse_key = crate::session::reverse_session_key(forward_key, *nat);
         let mut advanced = false;
         for candidate in [forward_key, &reverse_key] {
-            if let Some(entry) = sessions.get_mut(candidate) {
-                if entry.tcp_handshake_state != established {
+            shared_sessions.with_entry_mut(candidate, |entry| {
+                if let Some(entry) = entry
+                    && entry.tcp_handshake_state != established
+                {
                     entry.tcp_handshake_state = established;
                     advanced = true;
                 }
-            }
+            });
         }
         if advanced {
             transitioned.push((forward_key.clone(), *nat));

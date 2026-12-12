@@ -63,6 +63,7 @@ mod owner_rg;
 mod restamp;
 mod retire;
 mod reverse_synth;
+mod sharded_sessions;
 mod store;
 #[cfg(test)]
 pub(crate) mod restamp_wire_alias_19473_tests;
@@ -78,6 +79,9 @@ pub(super) use owner_rg::*;
 pub(super) use restamp::*;
 use retire::*;
 pub(super) use reverse_synth::*;
+pub(crate) use sharded_sessions::{SHARED_SESSION_SHARDS, ShardedSharedSessions};
+#[cfg(test)]
+pub(crate) use sharded_sessions::ShardedTestGuard;
 pub(super) use store::*;
 #[cfg(test)]
 pub(in crate::afxdp) use store::{nat_ambiguity_lock_stats, reset_nat_ambiguity_lock_stats};

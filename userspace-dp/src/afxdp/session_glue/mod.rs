@@ -23,7 +23,7 @@ pub(in crate::afxdp) use commands::{
 pub(in crate::afxdp) use promote::{
     ConntrackFds, SessionHitVerdict, SharedSessionRefs, Tick,
     apply_deferred_synced_pre_gate_effects, apply_deferred_synced_promotion,
-    synced_promotion_deferred_permit,
+    node_forwards_session_rg, synced_promotion_deferred_permit,
 };
 #[cfg(test)]
 pub(in crate::afxdp) use promote::maybe_promote_synced_session_with_conntrack;

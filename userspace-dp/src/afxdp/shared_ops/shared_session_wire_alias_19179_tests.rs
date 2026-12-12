@@ -10,7 +10,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 type Maps = (
-    Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    std::sync::Arc<crate::afxdp::ShardedSharedSessions>,
     Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     SharedSessionOwnerRgIndexes,
@@ -18,7 +18,7 @@ type Maps = (
 
 fn maps() -> Maps {
     (
-        Arc::new(Mutex::new(FastMap::default())),
+        std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
         Arc::new(Mutex::new(FastMap::default())),
         Arc::new(Mutex::new(FastMap::default())),
         SharedSessionOwnerRgIndexes::default(),
@@ -53,7 +53,7 @@ fn row(
     owner_rg_id: i32,
     is_reverse: bool,
 ) -> SyncedSessionEntry {
-    SyncedSessionEntry {
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0,
         last_served_ns: 0,
         key: key.clone(),
@@ -552,7 +552,7 @@ fn translation_changing_republish_and_removal_concurrent_lock_order_19179() {
         remove_shared_session(&shared, &nat_map, &wire_map, &indexes, k);
     }
     assert!(
-        lock_shared_recover(&shared).is_empty(),
+        shared.lock_recover_for_test().is_empty(),
         "canonical map must be empty after teardown"
     );
     assert!(

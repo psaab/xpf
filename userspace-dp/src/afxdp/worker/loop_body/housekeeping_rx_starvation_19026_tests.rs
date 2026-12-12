@@ -83,7 +83,7 @@ fn metadata_19026() -> SessionMetadata {
 /// delta the loop's flush closure is handed, in order.
 struct Harness19026 {
     sessions: SessionTable,
-    shared_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: Arc<crate::afxdp::ShardedSharedSessions>,
     shared_nat_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: SharedSessionOwnerRgIndexes,
@@ -109,7 +109,7 @@ impl Harness19026 {
     fn new() -> Self {
         Self {
             sessions: SessionTable::new(),
-            shared_sessions: Arc::new(Mutex::new(FastMap::default())),
+            shared_sessions: std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
             shared_nat_sessions: Arc::new(Mutex::new(FastMap::default())),
             shared_forward_wire_sessions: Arc::new(Mutex::new(FastMap::default())),
             shared_owner_rg_indexes: SharedSessionOwnerRgIndexes::default(),

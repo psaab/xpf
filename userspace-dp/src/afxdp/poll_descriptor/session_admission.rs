@@ -16,7 +16,7 @@ pub(in crate::afxdp) struct ShedTeardownCtx<'a> {
     pub(in crate::afxdp) worker_id: u32,
     pub(in crate::afxdp) peer_worker_commands: &'a [Arc<crate::afxdp::WorkerCommandQueue>],
     pub(in crate::afxdp) worker_commands_by_id: &'a crate::afxdp::types::WorkerCommandQueues,
-    pub(in crate::afxdp) shared_sessions: &'a Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    pub(in crate::afxdp) shared_sessions: &'a Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     pub(in crate::afxdp) shared_nat_sessions:
         &'a Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     pub(in crate::afxdp) shared_forward_wire_sessions:

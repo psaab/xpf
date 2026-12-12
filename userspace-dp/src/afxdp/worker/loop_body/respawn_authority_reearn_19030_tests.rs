@@ -130,7 +130,7 @@ fn make_entry(
         std::mem::swap(&mut metadata.ingress_zone, &mut metadata.egress_zone);
     }
     let protocol = key.protocol;
-    SyncedSessionEntry {
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         key,
         decision: SessionDecision {
             resolution,
@@ -355,6 +355,27 @@ impl ReearnFixture {
                 &worker.queue,
                 &[],
             );
+            // #18792 (P4): neither bring-up replay nor late replay eagerly
+            // enqueues per-session `UpsertSynced` commands onto worker queues.
+            assert!(
+                worker
+                    .queue
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|cmd| cmd.synced_upsert().is_none()),
+                "#18792 (P4): respawn replay must not eagerly enqueue UpsertSynced on worker {w}"
+            );
+            // Seed `WorkerCommand::UpsertSynced(synced_replica_entry(entry))`
+            // so the #19030 cells continue pinning both replica-present re-earn
+            // (`drain_queues = true`) and late-arriving P2 replica races
+            // (`drain_queues = false`).
+            let mut q = worker.queue.lock().unwrap();
+            for entry in &entries {
+                q.push_back(WorkerCommand::UpsertSynced(
+                    crate::afxdp::shared_ops::synced_replica_entry(entry),
+                ));
+            }
         }
         if drain_queues {
             self.apply_commands(now_ns, &ha_active_rgs(&[1, 2], now_ns));
@@ -1852,8 +1873,8 @@ fn respawn_standalone_and_pre_drain_snat_reearn_preserve_authority_and_nat_reser
     fx_nat.respawn_and_replay(fx_nat.t0, false); // queues NOT drained yet
     assert_eq!(
         crate::nat::source_nat_pool_statuses(&fx_nat.forwarding.source_nat_rules)[0].used_ports,
-        0,
-        "precondition: before any worker drains or hits, SNAT port has 0 worker holders"
+        1,
+        "#18792 (P4): NatHolder::SharedAuthority keeps SNAT port reserved across worker respawn before any worker drains or hits"
     );
     let t_nat = fx_nat.t0 + 2 * SEC;
     let ha_nat = ha_active_rgs(&[1, 2], t_nat);
@@ -1936,7 +1957,8 @@ fn respawn_standalone_and_pre_drain_snat_reearn_preserve_authority_and_nat_reser
     );
     assert_eq!(
         crate::nat::source_nat_pool_statuses(&fx_rev.forwarding.source_nat_rules)[0].used_ports,
-        0
+        1,
+        "#18792 (P4): NatHolder::SharedAuthority keeps SNAT port reserved across worker respawn"
     );
     let t_rev = fx_rev.t0 + 2 * SEC;
     let ha_rev = ha_active_rgs(&[1, 2], t_rev);
@@ -1989,7 +2011,8 @@ fn respawn_standalone_and_pre_drain_snat_reearn_preserve_authority_and_nat_reser
     assert_eq!(fx_rev.rt_flow_closes(), 1);
     assert_eq!(
         crate::nat::source_nat_pool_statuses(&fx_rev.forwarding.source_nat_rules)[0].used_ports,
-        0
+        0,
+        "SNAT pool port must be released when reverse-reearned authority worker expires"
     );
 }
 

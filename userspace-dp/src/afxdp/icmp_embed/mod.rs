@@ -157,7 +157,7 @@ pub(in crate::afxdp::icmp_embed) struct NatMatchCtx<'a> {
     pub sessions: &'a mut SessionTable,
     pub forwarding: &'a ForwardingState,
     pub dynamic_neighbors: &'a Arc<ShardedNeighborMap>,
-    pub shared_sessions: &'a Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    pub shared_sessions: &'a Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     pub shared_nat_sessions: &'a Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     pub shared_owner_rg_indexes: Option<&'a crate::afxdp::types::SharedSessionOwnerRgIndexes>,
     pub shared_forward_wire_sessions: &'a Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
@@ -401,7 +401,7 @@ pub(super) fn try_embedded_icmp_nat_match_from_frame_with_owner_indexes(
     sessions: &mut SessionTable,
     forwarding: &ForwardingState,
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &crate::afxdp::types::SharedSessionOwnerRgIndexes,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
@@ -431,7 +431,7 @@ pub(super) fn try_embedded_icmp_nat_match_from_frame_without_ingress_zone(
     sessions: &mut SessionTable,
     forwarding: &ForwardingState,
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &crate::afxdp::types::SharedSessionOwnerRgIndexes,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
@@ -460,7 +460,7 @@ pub(super) fn try_embedded_icmp_nat_match_from_frame(
     sessions: &mut SessionTable,
     forwarding: &ForwardingState,
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     _shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
@@ -488,7 +488,7 @@ pub(super) fn try_embedded_icmp_nat_match_from_frame_with_ingress_zone(
     sessions: &mut SessionTable,
     forwarding: &ForwardingState,
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     _shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
@@ -517,7 +517,7 @@ fn try_embedded_icmp_nat_match_from_frame_inner(
     sessions: &mut SessionTable,
     forwarding: &ForwardingState,
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: Option<&crate::afxdp::types::SharedSessionOwnerRgIndexes>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
@@ -565,7 +565,7 @@ pub(super) fn try_nat64_icmp_error_match_from_frame(
     sessions: &mut SessionTable,
     forwarding: &ForwardingState,
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
@@ -1401,7 +1401,7 @@ mod return_resolution_15771 {
         sessions: SessionTable,
         forwarding: ForwardingState,
         dynamic_neighbors: Arc<ShardedNeighborMap>,
-        shared_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+        shared_sessions: Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
         shared_nat_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
         shared_forward_wire_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
         owner_indexes: crate::afxdp::types::SharedSessionOwnerRgIndexes,
@@ -1413,7 +1413,7 @@ mod return_resolution_15771 {
                 sessions: SessionTable::new(),
                 forwarding: vrf_forwarding(),
                 dynamic_neighbors: neighbors(),
-                shared_sessions: Arc::new(Mutex::new(FastMap::default())),
+                shared_sessions: Arc::new(crate::afxdp::shared_ops::ShardedSharedSessions::new()),
                 shared_nat_sessions: Arc::new(Mutex::new(FastMap::default())),
                 shared_forward_wire_sessions: Arc::new(Mutex::new(FastMap::default())),
                 owner_indexes: crate::afxdp::types::SharedSessionOwnerRgIndexes::default(),
@@ -1707,7 +1707,7 @@ mod reply_reverse_guards_19164 {
     fn nat64_reverse_half_rejected_by_same_family_icmp_matcher_19164() {
         let forwarding = ForwardingState::default();
         let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
-        let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let shared_sessions = Arc::new(crate::afxdp::shared_ops::ShardedSharedSessions::new());
         let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
         let owner_indexes = crate::afxdp::types::SharedSessionOwnerRgIndexes::default();
@@ -1928,7 +1928,7 @@ mod reply_reverse_guards_19164 {
     fn untranslated_reply_quote_on_forward_only_leaves_reply_reverse_none_19164() {
         let forwarding = ForwardingState::default();
         let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
-        let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let shared_sessions = Arc::new(crate::afxdp::shared_ops::ShardedSharedSessions::new());
         let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
         let owner_indexes = crate::afxdp::types::SharedSessionOwnerRgIndexes::default();

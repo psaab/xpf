@@ -28,13 +28,7 @@ impl Coordinator {
     /// real control-socket delete cannot read the outcome directly.
     #[cfg(test)]
     pub(crate) fn synced_session_entry_count_for_test(&self) -> usize {
-        // #6653: a shared-session surface is locked through the recover helper,
-        // never bare, so a worker that panicked under this mutex cannot make
-        // the read silently report "empty" instead of recovering. The audit in
-        // `ha_tests.rs` enforces that on every non-test file under `afxdp/`,
-        // and this file is not one — the seam is `#[cfg(test)]`, the FILE is
-        // production.
-        crate::afxdp::shared_ops::lock_shared_recover(&self.sessions.synced).len()
+        self.sessions.synced.len()
     }
 
     /// Test seam: the shared synced-session id for one key (0 when absent).
@@ -42,9 +36,9 @@ impl Coordinator {
     /// discipline as its neighbor.
     #[cfg(test)]
     pub(crate) fn synced_session_id_for_test(&self, key: &crate::session::SessionKey) -> u64 {
-        crate::afxdp::shared_ops::lock_shared_recover(&self.sessions.synced)
-            .get(key)
-            .map_or(0, |entry| entry.session_id)
+        self.sessions
+            .synced
+            .with_entry(key, |opt| opt.map_or(0, |entry| entry.session_id))
     }
 
     /// Test seam: the routing domains of every entry in the shared synced map.
@@ -53,10 +47,10 @@ impl Coordinator {
     /// whole of #7239.
     #[cfg(test)]
     pub(crate) fn synced_session_routing_domains_for_test(&self) -> Vec<u32> {
-        let mut out: Vec<u32> = crate::afxdp::shared_ops::lock_shared_recover(&self.sessions.synced)
-            .keys()
-            .map(|k| k.routing_domain)
-            .collect();
+        let mut out: Vec<u32> = Vec::new();
+        self.sessions.synced.for_each_shard(|_, shard| {
+            out.extend(shard.keys().map(|k| k.routing_domain));
+        });
         out.sort_unstable();
         out.dedup();
         out

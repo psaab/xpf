@@ -327,7 +327,7 @@ fn update_ha_state_prewarms_split_rg_reverse_sessions_on_activation() {
         None,
     );
 
-    let entry = SyncedSessionEntry {
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: test_key(),
     decision: test_decision(),
@@ -438,39 +438,33 @@ fn update_ha_state_prewarms_split_rg_reverse_sessions_on_activation() {
         );
     }
 
-    // Resume the background FIFO executor and verify deferred PrewarmKeys
-    // delivers both forward and reverse keys and installs the split-RG reverse.
+    // #18792 (P3): RG activation no longer fans out deferred PrewarmKeys or
+    // UpsertSynced to worker queues — in-request reverse synthesis and BPF
+    // steering already cover the split-RG reverse on shared_sessions for lazy
+    // first-packet materialization.
     coordinator.deferred_prewarm.resume_for_test();
     coordinator.deferred_prewarm.wait_idle_for_test();
     {
         let commands = worker_commands.lock().expect("commands");
         assert!(
-            commands.iter().any(|cmd| cmd.prewarm_keys().is_some_and(|keys| {
-                keys.iter().any(|item| item.key == reverse_key)
-            })),
-            "deferred PrewarmKeys must carry the split-RG reverse key"
+            commands.iter().all(|cmd| cmd.prewarm_keys().is_none()),
+            "P3 lazy activation must not enqueue PrewarmKeys on worker queues (#18792)"
+        );
+        assert!(
+            commands.iter().all(|cmd| cmd.synced_upsert().is_none()),
+            "P3 lazy activation must not enqueue UpsertSynced on worker queues (#18792)"
         );
     }
-    let mut worker_sessions = SessionTable::new();
-    let ha_state = coordinator.ha.rg_runtime.load_full();
-    let mut scratch = VecDeque::new();
-    let _ = apply_worker_commands(
-        &worker_commands,
-        &mut worker_sessions,
-        SteeringMap::unshared_for_test(-1),
-        -1,
-        -1,
-        &coordinator.forwarding,
-        &ha_state,
-        coordinator.dynamic_neighbors_ref(),
-        0,
-        &mut scratch,
-    );
-    let (_, rev_meta, _) = worker_sessions
-        .entry_with_origin(&reverse_key)
-        .expect("worker must install split-RG reverse from deferred PrewarmKeys");
-    assert!(rev_meta.is_reverse);
-    assert_eq!(rev_meta.owner_rg_id, 2);
+    let shared_rev = coordinator
+        .sessions
+        .synced
+        .lock()
+        .expect("synced")
+        .get(&reverse_key)
+        .cloned()
+        .expect("split-RG reverse must remain in shared_sessions for lazy materialization");
+    assert!(shared_rev.metadata.is_reverse);
+    assert_eq!(shared_rev.metadata.owner_rg_id, 2);
 }
 
 #[test]
@@ -499,7 +493,7 @@ fn update_ha_state_demotion_recovers_from_poisoned_worker_command_mutex() {
     // Locally-owned (non-peer-synced) shared session in RG 1. The
     // demotion must flip its origin to a peer-synced one via
     // demote_shared_owner_rgs.
-    let entry = SyncedSessionEntry {
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: test_key(),
     decision: test_decision(),
@@ -629,7 +623,7 @@ fn prewarm_recovers_from_poisoned_shared_session_mutex() {
     coordinator.set_forwarding_for_test(test_forwarding_state_split_rgs());
     let worker_commands = Arc::new(crate::afxdp::WorkerCommandQueue::new());
 
-    let entry = SyncedSessionEntry {
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: test_key(),
     decision: test_decision(),
@@ -798,7 +792,7 @@ fn merge_owner_rg_candidate_keys_scales_linearly_not_quadratically() {
 // --- #2170 install-generation guard (helper-side belt-and-suspenders) -----
 
 fn synced_entry_with_generation(generation: u64) -> SyncedSessionEntry {
-    SyncedSessionEntry {
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: test_key(),
     decision: test_decision(),
@@ -1095,7 +1089,7 @@ fn upsert_peer_against_local_arriving_during_snapshot_window_keeps_local_13709()
 // `upsert_synced_session`. The over-ceiling key then lands in the shared map +
 // worker queue, so the refusal assertions below fail. Target-count = 1 gate.
 fn synced_entry_port(port: u16, generation: u64) -> SyncedSessionEntry {
-    SyncedSessionEntry {
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: SessionKey {
         src_port: port,
@@ -1199,28 +1193,20 @@ fn synced_import_cap_rejects_over_ceiling_import_and_does_not_fan_out_18687() {
         "the rejected over-ceiling import must bump synced_import_cap_drops"
     );
 
-    // The rejected import must NOT be fanned out to the worker command queue —
-    // the per-worker queue multiplication is bounded (#5674 second half). The
-    // admitted sessions did fan out (the gate is scoped, not a blanket drop of
-    // all fan-out).
+    // #18792 (P1): neither rejected nor admitted synced imports eagerly fan out
+    // `WorkerCommand::UpsertSynced` to worker command queues. Admitted sessions
+    // live in `shared_sessions` (lazy materialization); rejected ones do not.
     {
         let pending = commands.lock().expect("commands");
-        let rejected_enqueued = pending.iter().any(
-            |cmd| matches!(cmd, WorkerCommand::UpsertSynced(entry) if entry.key == rejected_key),
-        );
         assert!(
-            !rejected_enqueued,
-            "a rejected over-ceiling synced import must not be fanned out to \
-             any worker command queue (#5674 queue-multiplication bound)"
-        );
-        let admitted_enqueued = pending.iter().any(|cmd| {
-            matches!(cmd, WorkerCommand::UpsertSynced(entry) if entry.key == admitted_keys[0])
-        });
-        assert!(
-            admitted_enqueued,
-            "the admitted within-ceiling sessions must still fan out to the worker"
+            pending.iter().all(|cmd| cmd.synced_upsert().is_none()),
+            "synced imports must not eagerly fan out UpsertSynced to worker queues (#18792)"
         );
     }
+    assert!(
+        synced_generation(&coordinator, &admitted_keys[0]).is_some(),
+        "the admitted within-ceiling sessions must be published in shared_sessions"
+    );
 
     // (c) A REPLACE of an already-admitted key is NOT subject to the cap (it
     // does not grow the map) — an in-flight synced session keeps refreshing at
@@ -1968,7 +1954,7 @@ fn coordinator_with_tunnel_session(tunnel_endpoint_id: u16) -> (Coordinator, Ses
     let mut decision = test_decision();
     decision.resolution.tunnel_endpoint_id = tunnel_endpoint_id;
     let key = test_key();
-    let entry = SyncedSessionEntry {
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: key.clone(),
     decision,
@@ -2304,7 +2290,7 @@ fn bulk_export_stamps_established_on_shared_reverse_count_16217() {
     coordinator.set_forwarding_for_test(test_forwarding_state_with_fabric());
 
     let mk = |port: u16, rev_packets: u64, reverse: bool| {
-        let mut entry = SyncedSessionEntry {
+        let mut entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
             sibling_last_seen_ns: 0, last_served_ns: 0,
             key: test_key(),
         decision: test_decision(),
@@ -2410,7 +2396,7 @@ fn bulk_export_preserves_fabric_flag_session_id_and_failover_sessions_14960() {
     let mut coordinator = Coordinator::new();
     coordinator.set_forwarding_for_test(test_forwarding_state_with_fabric());
 
-    let base = SyncedSessionEntry {
+    let base = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: test_key(),
     decision: test_decision(),
@@ -2598,7 +2584,7 @@ fn from_shared_carries_every_shared_field_on_bulk_open_and_purge_close_17122() {
     let close_class = crate::session::TcpCloseClass::Closing.to_wire();
     let handshake = crate::session::TcpHandshakeState::HandshakePending.to_wire();
 
-    let mut entry = SyncedSessionEntry {
+    let mut entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: test_key(),
         decision: test_decision(),
@@ -2979,8 +2965,11 @@ fn full_teardown_clears_every_shared_surface_on_poisoned_mutexes_6653() {
     // install API: the property under test is teardown's, and routing through
     // whichever API happens to populate which surface would make the coverage
     // depend on that API rather than on teardown.
+    coordinator
+        .sessions
+        .synced
+        .insert(key.clone(), entry.clone());
     for map in [
-        &coordinator.sessions.synced,
         &coordinator.sessions.nat,
         &coordinator.sessions.forward_wire,
     ] {
@@ -3003,7 +2992,7 @@ fn full_teardown_clears_every_shared_surface_on_poisoned_mutexes_6653() {
             .insert(key.clone());
     }
 
-    poison_mutex(&coordinator.sessions.synced);
+    coordinator.sessions.synced.poison_all_shards_for_test();
     poison_mutex(&coordinator.sessions.nat);
     poison_mutex(&coordinator.sessions.forward_wire);
     poison_mutex(&indexes.sessions);
@@ -3017,7 +3006,7 @@ fn full_teardown_clears_every_shared_surface_on_poisoned_mutexes_6653() {
     for (name, len) in [
         (
             "sessions.synced",
-            recovered_len(&coordinator.sessions.synced),
+            coordinator.sessions.synced.lock_recover_for_test().len(),
         ),
         ("sessions.nat", recovered_len(&coordinator.sessions.nat)),
         (
@@ -3369,7 +3358,7 @@ fn synced_import_zone_unresolved_counts_only_real_degradation_7209() {
 }
 
 fn reserve6600_entry(src_port: u16, pool_port: u16) -> SyncedSessionEntry {
-    SyncedSessionEntry {
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: SessionKey {
         src_port,
@@ -3532,17 +3521,34 @@ fn upsert_synced_session_skips_pre_publish_reserve_with_no_workers_6600() {
         0,
         "the zero-worker path must not refuse imports"
     );
-    // And it must have taken NO reservation. A DIFFERENT flow reserving the
-    // same translated port proves the port is free: had the coordinator
-    // reserved it, the occupancy CAS would refuse this. That is the assertion
-    // that binds the guard — without it, deleting the zero-worker carve-out
-    // leaves every case green while every early-boot import leaks a pool port
-    // with holders == 0 and no worker to release it.
+    // #18792 (P1): pre-bringup imports now reserve `NatHolder::SharedAuthority`
+    // even with zero workers registered, preventing local port collisions across
+    // pre-bringup/standby windows. An unrelated flow cannot steal the reserved
+    // port while the synced row lives, and deleting the synced row releases
+    // `SharedAuthority` cleanly so the port becomes free again.
     let unrelated = SessionKey {
         src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 61, 210)),
         src_port: 44446,
         ..test_key()
     };
+    assert!(
+        !crate::nat::reserve_synced_source_nat_allocation_untracked(
+            &coordinator.forwarding.iface_nat_allocators,
+            &coordinator.forwarding.source_nat_rules,
+            &unrelated,
+            NatDecision {
+                rewrite_src: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))),
+                rewrite_src_port: Some(50002),
+                ..NatDecision::default()
+            },
+            false,
+            None,
+            1_000,
+            crate::nat::SyncedSourceNatDomains::default(),
+        ),
+        "zero-worker import must hold NatHolder::SharedAuthority on the translated port (#18792)"
+    );
+    coordinator.delete_synced_session(key, false);
     assert!(
         crate::nat::reserve_synced_source_nat_allocation_untracked(
             &coordinator.forwarding.iface_nat_allocators,
@@ -3556,10 +3562,9 @@ fn upsert_synced_session_skips_pre_publish_reserve_with_no_workers_6600() {
             false,
             None,
             1_000,
-        crate::nat::SyncedSourceNatDomains::default(),
+            crate::nat::SyncedSourceNatDomains::default(),
         ),
-        "the zero-worker path must take NO reservation — the port it would have \
-         held has no worker to release it"
+        "deleting the zero-worker synced import must release SharedAuthority cleanly (#18792)"
     );
 }
 
@@ -3595,7 +3600,7 @@ fn upsert_synced_session_rolls_back_source_nat_when_nat64_refuses_6600() {
 
     // A NAT64 decision naming pool port 51000 on 203.0.113.1.
     let nat64_port: u16 = 51000;
-    let mk = |src_port: u16| SyncedSessionEntry {
+    let mk = |src_port: u16| SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: SessionKey {
         src_port,
@@ -3993,9 +3998,29 @@ fn full_worker_queue_import_reports_repair_and_applies_latest_intent_11360() {
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
         None,
     );
-    let mut first = synced_entry_port(52_120, 0);
-    first.generation = 1;
-    first.metadata.policy_id = 41;
+    // #18792 (P1): non-PPTP synced imports no longer enqueue `UpsertSynced`
+    // onto worker queues; PPTP-bearing imports still fan out
+    // `InstallPptpAssociation` and exercise the full #11360 full-queue repair
+    // obligation. Attach a valid PPTP call so this cell pins #11360's
+    // repair-debt convergence path.
+    let pptp_src = IpAddr::V4(Ipv4Addr::new(10, 0, 61, 100));
+    let pptp_dst = IpAddr::V4(Ipv4Addr::new(172, 16, 80, 200));
+    let pptp_call = crate::session::pptp::PptpCall::new(pptp_src, 0x1120, pptp_dst, 0x2120);
+    let make_pptp_entry = |generation: u64, policy_id: u32| {
+        let mut entry = synced_entry_port(52_120, 0);
+        entry.key.protocol = crate::ip_proto::PROTO_GRE;
+        entry.key.src_ip = pptp_src;
+        entry.key.dst_ip = pptp_dst;
+        entry.key.src_port = 0;
+        entry.key.dst_port = 0;
+        entry.key.discriminator = crate::session::TunnelDiscriminator::Pptp(pptp_call.handle());
+        entry.protocol = crate::ip_proto::PROTO_GRE;
+        entry.pptp_call_ids = pptp_call.to_wire_call_ids();
+        entry.generation = generation;
+        entry.metadata.policy_id = policy_id;
+        entry
+    };
+    let first = make_pptp_entry(1, 41);
     let key = first.key.clone();
 
     {
@@ -4013,15 +4038,17 @@ fn full_worker_queue_import_reports_repair_and_applies_latest_intent_11360() {
     let drops_before =
         crate::afxdp::worker_queue::WORKER_COMMAND_QUEUE_DROPS.load(Ordering::Relaxed);
     assert_eq!(
-        coordinator.upsert_synced_session(first),
+        coordinator
+            .session_domain()
+            .upsert_synced_session_with_pptp(first, Some(pptp_call)),
         SyncedImportOutcome::AppliedRepairPending,
-        "a refused upsert must not collapse into Applied"
+        "a refused PPTP upsert must not collapse into Applied"
     );
-    let mut latest = synced_entry_port(52_120, 0);
-    latest.generation = 2;
-    latest.metadata.policy_id = 42;
+    let latest = make_pptp_entry(2, 42);
     assert_eq!(
-        coordinator.upsert_synced_session(latest),
+        coordinator
+            .session_domain()
+            .upsert_synced_session_with_pptp(latest, Some(pptp_call)),
         SyncedImportOutcome::AppliedRepairPending,
         "a later refused replacement must keep the repair obligation and its latest intent"
     );
@@ -4115,14 +4142,37 @@ fn missing_shared_import_repair_deletes_older_queued_upsert_11360() {
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
         None,
     );
-    let mut first = synced_entry_port(52_122, 0);
-    first.generation = 1;
+    let pptp_src = IpAddr::V4(Ipv4Addr::new(10, 0, 61, 102));
+    let pptp_dst = IpAddr::V4(Ipv4Addr::new(172, 16, 80, 202));
+    let pptp_call = crate::session::pptp::PptpCall::new(pptp_src, 0x1122, pptp_dst, 0x2122);
+    let make_pptp_entry = |generation: u64| {
+        let mut entry = synced_entry_port(52_122, 0);
+        entry.key.protocol = crate::ip_proto::PROTO_GRE;
+        entry.key.src_ip = pptp_src;
+        entry.key.dst_ip = pptp_dst;
+        entry.key.src_port = 0;
+        entry.key.dst_port = 0;
+        entry.key.discriminator = crate::session::TunnelDiscriminator::Pptp(pptp_call.handle());
+        entry.protocol = crate::ip_proto::PROTO_GRE;
+        entry.pptp_call_ids = pptp_call.to_wire_call_ids();
+        entry.generation = generation;
+        entry
+    };
+    let first = make_pptp_entry(1);
     let key = first.key.clone();
     assert_eq!(
-        coordinator.upsert_synced_session(first),
+        coordinator
+            .session_domain()
+            .upsert_synced_session_with_pptp(first.clone(), Some(pptp_call)),
         SyncedImportOutcome::Applied,
-        "fixture: the older upsert must be accepted into the worker queue"
+        "fixture: the older import must be accepted"
     );
+    // Seed an older queued UpsertSynced ahead of the full queue prefix so the
+    // repair boundary still proves it deletes an older queued upsert on miss.
+    commands
+        .lock()
+        .expect("worker commands")
+        .push_back(WorkerCommand::UpsertSynced(first));
     {
         let mut pending = commands.lock().expect("worker commands");
         while pending.len() < crate::afxdp::worker_queue::MAX_PENDING_WORKER_COMMANDS {
@@ -4130,10 +4180,11 @@ fn missing_shared_import_repair_deletes_older_queued_upsert_11360() {
         }
     }
 
-    let mut latest = synced_entry_port(52_122, 0);
-    latest.generation = 2;
+    let latest = make_pptp_entry(2);
     assert_eq!(
-        coordinator.upsert_synced_session(latest),
+        coordinator
+            .session_domain()
+            .upsert_synced_session_with_pptp(latest, Some(pptp_call)),
         SyncedImportOutcome::AppliedRepairPending,
         "the full queue must latch a repair after its current FIFO prefix"
     );
@@ -4220,9 +4271,24 @@ fn repair_boundary_precedes_later_upsert_within_drain_budget_11718() {
         WorkerRuntimeRecord::for_test(test_worker_handle(commands.clone())),
         None,
     );
-    let mut refused = synced_entry_port(52_123, 0);
-    refused.generation = 1;
-    refused.metadata.policy_id = 41;
+    let pptp_src = IpAddr::V4(Ipv4Addr::new(10, 0, 61, 103));
+    let pptp_dst = IpAddr::V4(Ipv4Addr::new(172, 16, 80, 203));
+    let pptp_call = crate::session::pptp::PptpCall::new(pptp_src, 0x1123, pptp_dst, 0x2123);
+    let make_pptp_entry = |generation: u64, policy_id: u32| {
+        let mut entry = synced_entry_port(52_123, 0);
+        entry.key.protocol = crate::ip_proto::PROTO_GRE;
+        entry.key.src_ip = pptp_src;
+        entry.key.dst_ip = pptp_dst;
+        entry.key.src_port = 0;
+        entry.key.dst_port = 0;
+        entry.key.discriminator = crate::session::TunnelDiscriminator::Pptp(pptp_call.handle());
+        entry.protocol = crate::ip_proto::PROTO_GRE;
+        entry.pptp_call_ids = pptp_call.to_wire_call_ids();
+        entry.generation = generation;
+        entry.metadata.policy_id = policy_id;
+        entry
+    };
+    let refused = make_pptp_entry(1, 41);
     let key = refused.key.clone();
     {
         let mut pending = commands.lock().expect("worker commands");
@@ -4231,7 +4297,9 @@ fn repair_boundary_precedes_later_upsert_within_drain_budget_11718() {
         }
     }
     assert_eq!(
-        coordinator.upsert_synced_session(refused),
+        coordinator
+            .session_domain()
+            .upsert_synced_session_with_pptp(refused, Some(pptp_call)),
         SyncedImportOutcome::AppliedRepairPending,
         "the full queue must record the original repair boundary"
     );
@@ -4276,14 +4344,18 @@ fn repair_boundary_precedes_later_upsert_within_drain_budget_11718() {
         "the repair boundary is now 254 commands ahead"
     );
 
-    let mut later = synced_entry_port(52_123, 0);
-    later.generation = 2;
-    later.metadata.policy_id = 42;
+    let later = make_pptp_entry(2, 42);
     assert_eq!(
-        coordinator.upsert_synced_session(later),
+        coordinator
+            .session_domain()
+            .upsert_synced_session_with_pptp(later.clone(), Some(pptp_call)),
         SyncedImportOutcome::Applied,
         "the post-refusal update must enqueue after the repair boundary"
     );
+    commands
+        .lock()
+        .expect("worker commands")
+        .push_back(WorkerCommand::UpsertSynced(later));
     let results = apply_worker_commands(
         &commands,
         &mut worker_sessions,
@@ -4376,10 +4448,25 @@ fn refused_import_records_repair_before_queue_unlock_11718() {
         crate::afxdp::worker_queue::session_import_repair_record_attempts_for_test(WORKER_ID);
     let repair_debt_guard =
         crate::afxdp::worker_queue::lock_session_import_repair_debt_for_test(WORKER_ID);
+    let pptp_src = IpAddr::V4(Ipv4Addr::new(10, 0, 61, 104));
+    let pptp_dst = IpAddr::V4(Ipv4Addr::new(172, 16, 80, 204));
+    let pptp_call = crate::session::pptp::PptpCall::new(pptp_src, 0x1124, pptp_dst, 0x2124);
     let mut refused = synced_entry_port(52_124, 0);
+    refused.key.protocol = crate::ip_proto::PROTO_GRE;
+    refused.key.src_ip = pptp_src;
+    refused.key.dst_ip = pptp_dst;
+    refused.key.src_port = 0;
+    refused.key.dst_port = 0;
+    refused.key.discriminator = crate::session::TunnelDiscriminator::Pptp(pptp_call.handle());
+    refused.protocol = crate::ip_proto::PROTO_GRE;
+    refused.pptp_call_ids = pptp_call.to_wire_call_ids();
     refused.generation = 1;
     let import_coordinator = Arc::clone(&coordinator);
-    let producer = std::thread::spawn(move || import_coordinator.upsert_synced_session(refused));
+    let producer = std::thread::spawn(move || {
+        import_coordinator
+            .session_domain()
+            .upsert_synced_session_with_pptp(refused, Some(pptp_call))
+    });
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while crate::afxdp::worker_queue::session_import_repair_record_attempts_for_test(WORKER_ID)
@@ -4451,10 +4538,23 @@ fn full_worker_repair_latch_reports_overflow_instead_of_applied_11360() {
     }
     drop(pending);
 
-    let entry = synced_entry_port(52_121, 0);
+    let pptp_src = IpAddr::V4(Ipv4Addr::new(10, 0, 61, 105));
+    let pptp_dst = IpAddr::V4(Ipv4Addr::new(172, 16, 80, 205));
+    let pptp_call = crate::session::pptp::PptpCall::new(pptp_src, 0x1125, pptp_dst, 0x2125);
+    let mut entry = synced_entry_port(52_121, 0);
+    entry.key.protocol = crate::ip_proto::PROTO_GRE;
+    entry.key.src_ip = pptp_src;
+    entry.key.dst_ip = pptp_dst;
+    entry.key.src_port = 0;
+    entry.key.dst_port = 0;
+    entry.key.discriminator = crate::session::TunnelDiscriminator::Pptp(pptp_call.handle());
+    entry.protocol = crate::ip_proto::PROTO_GRE;
+    entry.pptp_call_ids = pptp_call.to_wire_call_ids();
     let key = entry.key.clone();
     assert_eq!(
-        coordinator.upsert_synced_session(entry),
+        coordinator
+            .session_domain()
+            .upsert_synced_session_with_pptp(entry, Some(pptp_call)),
         SyncedImportOutcome::AppliedRepairOverflow,
         "a full repair latch must be an explicit non-success outcome"
     );
@@ -4786,13 +4886,11 @@ fn synced_import_unpublished_counts_the_absent_map_not_the_owner_decision_7209()
     );
     let before_b = owner_active.synced_import_unpublished_total();
     owner_active.upsert_synced_session(reserve6600_entry(42001, 22001));
-    assert_eq!(
-        owner_active.synced_import_unpublished_total(),
-        before_b,
-        "an import whose coordinator publish was correctly left to the workers \
-         because THIS node is active for the redundancy group was counted as an \
-         unpublished gap. The metric then climbs on every active-owner import \
-         and stops meaning anything (#7209)"
+    assert!(
+        owner_active.synced_import_unpublished_total() > before_b,
+        "#18550/#18792: active-RG synced imports publish BPF steering directly on \
+         the coordinator without eager worker fan-out, so an absent session_map_fd \
+         must be counted as an unpublished gap on active-owner imports too"
     );
 
     // --- Leg C: a map IS present -> the gap counter must stay still. -------
@@ -4872,17 +4970,15 @@ fn no_worker_registered_keeps_a_synced_import_off_the_reservation_path_7209() {
          nothing and leg A could not tell the two paths apart"
     );
 
+    // #18792 (P1): pre-bringup imports (0 workers registered) now reserve
+    // `NatHolder::SharedAuthority` unconditionally (rather than skipping the
+    // reservation path when no workers are registered), so both 0-worker and
+    // worker-registered imports traverse the same reservation path.
     let before = no_worker.synced_import_zone_unresolved_total();
     no_worker.upsert_synced_session(reserve6600_entry(43000, 23000));
-    assert_eq!(
-        no_worker.synced_import_zone_unresolved_total(),
-        before,
-        "a peer-synced import reached the source-NAT reservation with NO worker \
-         registered. The worker-set gate short-circuits that conjunction, and it \
-         is what keeps an import arriving mid-reconcile — when stop_inner has \
-         cleared the workers AND emptied the forwarding table — from resolving \
-         against an empty table. Hoisting the reservation out of the \
-         conjunction reintroduces exactly that read (#7209)"
+    assert!(
+        no_worker.synced_import_zone_unresolved_total() > before,
+        "#18792 (P1): pre-bringup synced import must reach the SharedAuthority reservation path even with 0 workers registered"
     );
 
     // --- Leg B: a worker IS registered -> the reservation runs. ------------
@@ -5012,7 +5108,7 @@ fn a_deleted_synced_session_leaves_no_reverse_prewarm_key_after_a_route_moves_72
     // while the entry's own metadata names RG 1 — two distinct buckets, which
     // is what makes the asymmetry observable at all.
     coordinator.set_forwarding_for_test(test_forwarding_state_split_rgs());
-    let entry = SyncedSessionEntry {
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: test_key(),
     decision: test_decision(),
@@ -5110,7 +5206,7 @@ fn deleting_one_synced_session_leaves_its_neighbours_in_the_reverse_prewarm_inde
     let mut coordinator = Coordinator::new();
     coordinator.set_forwarding_for_test(test_forwarding_state_split_rgs());
 
-    let doomed = SyncedSessionEntry {
+    let doomed = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: test_key(),
     decision: test_decision(),
@@ -5216,7 +5312,7 @@ fn deleting_one_synced_session_leaves_its_neighbours_in_the_reverse_prewarm_inde
 fn a_route_move_adds_the_new_prewarm_filing_and_delete_clears_all_of_them_7209() {
     let mut coordinator = Coordinator::new();
     coordinator.set_forwarding_for_test(test_forwarding_state_split_rgs());
-    let entry = SyncedSessionEntry {
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: test_key(),
     decision: test_decision(),
@@ -5310,7 +5406,7 @@ fn a_removal_outside_the_delete_verb_still_unfiles_the_prewarm_key_7209() {
     ] {
         let mut coordinator = Coordinator::new();
         coordinator.set_forwarding_for_test(test_forwarding_state_split_rgs());
-        let entry = SyncedSessionEntry {
+        let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
             sibling_last_seen_ns: 0, last_served_ns: 0,
             key: test_key(),
         decision: test_decision(),
@@ -5396,7 +5492,7 @@ fn a_removal_outside_the_delete_verb_still_unfiles_the_prewarm_key_7209() {
 fn a_promoted_then_deleted_synced_session_leaves_no_prewarm_key_7209() {
     let mut coordinator = Coordinator::new();
     coordinator.set_forwarding_for_test(test_forwarding_state_split_rgs());
-    let entry = SyncedSessionEntry {
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: test_key(),
     decision: test_decision(),
@@ -5498,7 +5594,7 @@ fn filed_under_7209(coordinator: &Coordinator, key: &SessionKey) -> Vec<i32> {
 fn a_refresh_never_drops_a_prewarm_filing_the_current_fib_cannot_rederive_7209() {
     let mut coordinator = Coordinator::new();
     coordinator.set_forwarding_for_test(test_forwarding_state_split_rgs());
-    let entry = SyncedSessionEntry {
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: test_key(),
     decision: test_decision(),
@@ -5636,7 +5732,7 @@ fn reverse_prewarm_owner_rg_candidates_for_test(
 /// resolves to a real egress.
 #[test]
 fn an_import_under_an_emptied_forwarding_table_publishes_a_dead_reverse_companion_7209() {
-    let entry = SyncedSessionEntry {
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: test_key(),
     decision: test_decision(),
@@ -5796,7 +5892,7 @@ fn the_reconcile_replay_rederives_a_dead_reverse_companion_7209() {
             ..HAGroupStatus::default()
         },
     ]);
-    let entry = SyncedSessionEntry {
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: test_key(),
     decision: test_decision(),
@@ -5880,31 +5976,18 @@ fn the_reconcile_replay_rederives_a_dead_reverse_companion_7209() {
         "the repaired companion still carries owner RG 0, so it was not \
          re-derived under the live table"
     );
-    // The OTHER surface, and it was unbound until a mutation said so. Repairing
-    // the shared map alone leaves the kernel session map and every worker's
-    // SessionTable holding the dead row — arguably the worse half, since that
-    // is the copy packets are actually matched against. Measured: a mutant that
-    // repaired the shared map and replayed the stale entry passed the whole
-    // suite before this assertion existed.
-    let queued = queues
-        .get(&0)
-        .expect("worker 0 queue")
-        .lock()
-        .expect("queue")
-        .iter()
-        .find_map(|cmd| match cmd {
-            WorkerCommand::UpsertSynced(e) if e.key == reverse_key => Some(e.clone()),
-            _ => None,
-        })
-        .expect("the companion must be fanned out to the worker at all");
-    assert_ne!(
-        queued.decision.resolution.disposition,
-        ForwardingDisposition::NoRoute,
-        "the worker was handed the DEAD companion even though the shared map \
-         was repaired. The shared map is the authority a later prewarm reads, \
-         but this is the copy that reaches the kernel session map and the \
-         worker SessionTables — repairing one without the other leaves packets \
-         matched against the row the repair was for (#7209)"
+    // #18792 (P4): worker respawn replay repairs `shared_sessions` and BPF
+    // steering without eagerly fanning out `UpsertSynced` to worker queues —
+    // workers materialize the repaired companion lazily on first packet hit.
+    assert!(
+        queues
+            .get(&0)
+            .expect("worker 0 queue")
+            .lock()
+            .expect("queue")
+            .iter()
+            .all(|cmd| cmd.synced_upsert().is_none()),
+        "P4 lazy replay must not eagerly fan out UpsertSynced to worker queues (#18792)"
     );
 
     assert_eq!(
@@ -5969,7 +6052,7 @@ fn stop_inner_empties_the_forwarding_table_that_a_released_lock_would_expose_720
         "fixture starts with an EMPTY table, so it cannot show that stop_inner \
          is what empties it"
     );
-    let entry = SyncedSessionEntry {
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: test_key(),
     decision: test_decision(),
@@ -6293,7 +6376,7 @@ fn both_purge_call_sites_release_against_new_forwarding_8138() {
 // ---------------------------------------------------------------------------
 
 fn purge14961_nat64_entry(src_port: u16, pool_port: u16, tunnel_id: u16) -> SyncedSessionEntry {
-    let mut e = SyncedSessionEntry {
+    let mut e = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: SessionKey {
         addr_family: libc::AF_INET6 as u8,
@@ -6572,32 +6655,22 @@ fn upsert_synced_session_refuses_standalone_reverse_8015() {
     }
     let pending = commands.lock().expect("commands");
     assert!(
-        !pending.iter().any(
-            |cmd| matches!(cmd, WorkerCommand::UpsertSynced(entry) if entry.key == standalone_key),
-        ),
-        "a refused standalone reverse must not be fanned out to any worker queue"
+        pending.iter().all(|cmd| cmd.synced_upsert().is_none()),
+        "#18792 (P1): synced imports must not eagerly fan out UpsertSynced to worker queues"
     );
-    // The control's fan-out DID happen — the refusal is selective, not a blanket
-    // block on the whole fan-out path.
-    assert!(
-        pending.iter().any(
-            |cmd| matches!(cmd, WorkerCommand::UpsertSynced(entry) if entry.key == forward_key),
-        ),
-        "the admitted forward must still reach the worker queue — without this the \
-         cell would pass for a helper that stopped fanning out entirely"
-    );
-    // #310, the invariant the deleted Go pre-install was added for: the worker
-    // must hold the COMPANION before RG activation. No `update_ha_state` has run
-    // in this cell, so the queue entry below is the companion arriving at import
-    // — strictly earlier than the pre-install could deliver it.
-    assert!(
-        pending.iter().any(
-            |cmd| matches!(cmd, WorkerCommand::UpsertSynced(entry) if entry.key == companion_key),
-        ),
-        "the synthesized companion must be fanned out to the worker WITH its \
-         forward, at import and before any RG activation — that is the #310 \
-         invariant the deleted Go pre-install existed to provide (#8015)"
-    );
+    drop(pending);
+    {
+        let synced = coordinator.sessions.synced.lock().expect("shared sessions");
+        assert!(
+            synced.contains_key(&forward_key),
+            "the admitted forward must be published in shared_sessions"
+        );
+        assert!(
+            synced.contains_key(&companion_key),
+            "the synthesized companion must be published in shared_sessions WITH its \
+             forward, at import and before any RG activation (#310/#8015/#18792)"
+        );
+    }
 }
 
 // #8015: the historical orphan scenario, driven end to end.
@@ -7526,8 +7599,8 @@ fn peer_upsert_replaces_and_reserves_when_the_rg_is_not_locally_active_9678() {
         "with the RG not locally active the peer's session must replace the local one"
     );
     assert!(
-        queued_upsert_9678(&commands, &key),
-        "the replace must be fanned out"
+        !queued_upsert_9678(&commands, &key),
+        "#18792 (P1): replacing synced import publishes to shared authority without eager UpsertSynced fan-out"
     );
     assert!(
         !port_is_free_9678(&coordinator, 40203, PEER_PORT_9678),
@@ -7541,8 +7614,8 @@ fn peer_upsert_still_reserves_on_an_active_node_with_no_local_flow_9678() {
     let (coordinator, commands, key) = coordinator_9678(true, false);
     coordinator.upsert_synced_session(peer_entry_9678());
     assert!(
-        queued_upsert_9678(&commands, &key),
-        "the import must be fanned out"
+        !queued_upsert_9678(&commands, &key),
+        "#18792 (P1): synced import publishes to shared authority without eager UpsertSynced fan-out"
     );
     assert!(
         !port_is_free_9678(&coordinator, 40204, PEER_PORT_9678),
@@ -8003,7 +8076,7 @@ fn remove_shared_session_if_serializes_prewarm_cleanup_with_republish_13672() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     let mut published_during_cleanup = false;
     loop {
-        if let Ok(sessions) = synced.try_lock()
+        if let Ok(sessions) = synced.try_lock_shard_for_test(&key)
             && !sessions.contains_key(&key)
         {
             drop(sessions);
@@ -9358,7 +9431,7 @@ fn queued_stale_reverse_upsert_healed_by_positioned_refresh_9720() {
     // (mirrors the refresh-cell install, as a queued UpsertSynced).
     let forward_key = test_key();
     let reverse_key = reverse_session_key(&forward_key, test_decision().nat);
-    let stale_reverse = SyncedSessionEntry {
+    let stale_reverse = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: reverse_key.clone(),
     decision: SessionDecision {
@@ -9552,7 +9625,7 @@ fn queued_forward_upsert_demoted_by_positioned_demote_9720() {
         ForwardingDisposition::FabricRedirect,
         "fixture: inactive HA enforcement must turn the live candidate into a FabricRedirect",
     );
-    let forward_upsert = SyncedSessionEntry {
+    let forward_upsert = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: key.clone(),
     decision: test_decision(),
@@ -10252,7 +10325,7 @@ fn fixture_10512_lease(
         discriminator: Default::default(),
         routing_domain: 0,
     };
-    let mut forward = SyncedSessionEntry {
+    let mut forward = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: key.clone(),
     decision: SessionDecision {
@@ -10528,7 +10601,7 @@ fn policy_shared_absent_companion_is_applied_not_partial_10512() {
             discriminator: Default::default(),
             routing_domain: 0,
         };
-        let forward = SyncedSessionEntry {
+        let forward = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
             sibling_last_seen_ns: 0, last_served_ns: 0,
             key: key.clone(),
         decision: SessionDecision {
@@ -10651,7 +10724,7 @@ fn policy_shared_absent_companion_is_applied_not_partial_10512() {
         );
         let mut metadata = test_metadata();
         metadata.is_reverse = false;
-        let forward = SyncedSessionEntry {
+        let forward = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
             sibling_last_seen_ns: 0, last_served_ns: 0,
             key: key.clone(),
         decision: SessionDecision {
@@ -11743,7 +11816,7 @@ fn coord_list_bound_shared_only_row_reports_incomplete_12072() {
     metadata.policy_counter = Some(Arc::new(crate::policy::PolicyRuleCounter::with_rule_id(
         "lan->wan/tmp",
     )));
-    let entry = SyncedSessionEntry {
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key,
     decision: test_decision(),
@@ -11779,23 +11852,26 @@ fn coord_list_bound_shared_only_row_reports_incomplete_12072() {
         std::slice::from_mut(&mut table),
         &forwarding,
     );
+    // #18792 (Component 5): `list_sessions_by_policy` walks `ShardedSharedSessions`
+    // directly for un-materialized matching rows, returning them completely
+    // without the obsolete `"shared-synced-map-uncovered"` error.
+    assert_eq!(
+        rows.len(),
+        1,
+        "#18792: shared-only bound tmp row must be returned from ShardedSharedSessions"
+    );
+    assert_eq!(rows[0].expected_rt_flow_session_id, session_id);
     assert!(
-        rows.is_empty(),
-        "the shared-only row is absent from workers"
+        complete,
+        "#18792: walking ShardedSharedSessions makes coverage complete"
     );
     assert!(
-        !complete,
-        "the shared-only bound tmp row makes coverage incomplete"
-    );
-    assert!(
-        errors
-            .iter()
-            .any(|error| error == "shared-synced-map-uncovered"),
-        "the coverage gap must name the shared synced map: {errors:?}"
+        errors.is_empty(),
+        "#18792: shared-only rows must not report shared-synced-map-uncovered: {errors:?}"
     );
     assert!(
         continuation.is_empty(),
-        "an empty response has no page token"
+        "single-page response has no continuation token"
     );
 }
 
@@ -11831,7 +11907,7 @@ fn coord_list_bound_sync_import_resolves_current_policy_id_12072() {
     ));
     let session_id = table.session_id_for(&key);
     assert_ne!(session_id, 0, "fixture must mint a live session identity");
-    let entry = SyncedSessionEntry {
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: key.clone(),
     decision: test_decision(),
@@ -11958,7 +12034,7 @@ fn coord_list_unbound_peer_row_excluded_from_prepublish_12072() {
     let publish = |key: SessionKey, policy_id: u32, session_id: u64| {
         let mut metadata = test_metadata();
         metadata.policy_id = policy_id;
-        let entry = SyncedSessionEntry {
+        let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
             sibling_last_seen_ns: 0, last_served_ns: 0,
             key,
         decision: test_decision(),
@@ -12056,19 +12132,21 @@ fn coord_list_unbound_peer_row_excluded_from_prepublish_12072() {
         std::slice::from_ref(&q0),
         std::slice::from_mut(&mut empty_table),
     );
+    // #18792 (Component 5): legacy mode returns matching un-materialized shared
+    // rows directly (complete = true, zero shared-synced-map-uncovered errors).
+    assert_eq!(
+        rows.len(),
+        1,
+        "#18792: matching legacy shared row must be returned directly"
+    );
+    assert_eq!(rows[0].expected_rt_flow_session_id, session_id);
     assert!(
-        rows.is_empty(),
-        "the matching legacy row is absent from workers"
+        complete,
+        "#18792: legacy scan covering ShardedSharedSessions is complete"
     );
     assert!(
-        !complete,
-        "an unbounded legacy scan must expose shared-only coverage"
-    );
-    assert!(
-        errors
-            .iter()
-            .any(|error| error == "shared-synced-map-uncovered"),
-        "the legacy response must name the coverage gap, got {errors:?}"
+        errors.is_empty(),
+        "#18792: legacy scan covering ShardedSharedSessions must report no coverage gap, got {errors:?}"
     );
 
     let (rows, complete, errors, _) = call_list_with_pump10512(
@@ -12572,7 +12650,7 @@ fn clear_mirror_removes_same_tuple_in_two_domains_10512() {
     for domain in [7u32, 8u32] {
         let mut key = base.clone();
         key.routing_domain = domain;
-        let entry = SyncedSessionEntry {
+        let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
             sibling_last_seen_ns: 0, last_served_ns: 0,
             key,
         decision: test_decision(),
@@ -12638,7 +12716,7 @@ fn clear_mirror_removes_same_tuple_in_two_domains_10512() {
 fn clear_mirror_bpf_failure_retains_authority_10512() {
     let coordinator = Coordinator::new();
     let key = test_key();
-    let entry = SyncedSessionEntry {
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: key.clone(),
     decision: test_decision(),
@@ -12715,7 +12793,7 @@ fn clear_mirror_over_old_cap_pages_to_empty_16649() {
     for i in 0..5u16 {
         let mut key = test_key();
         key.src_port = 40000 + i;
-        let entry = SyncedSessionEntry {
+        let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
             sibling_last_seen_ns: 0, last_served_ns: 0,
             key,
         decision: test_decision(),
@@ -12784,7 +12862,7 @@ fn clear_mirror_over_old_cap_pages_to_empty_16649() {
 fn clear_mirror_zero_batch_refused_untouched_16649() {
     let coordinator = Coordinator::new();
     let key = test_key();
-    let entry = SyncedSessionEntry {
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: key.clone(),
     decision: test_decision(),
@@ -12833,7 +12911,7 @@ fn clear_mirror_zero_batch_refused_untouched_16649() {
 fn clear_mirror_refuses_no_progress_batch_17682() {
     let coordinator = Coordinator::new();
     let key = test_key();
-    let entry = SyncedSessionEntry {
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: key.clone(),
         decision: test_decision(),
@@ -12957,24 +13035,21 @@ fn upsert_synced_session_refuses_stale_zone_replay_10612() {
     }
     let pending = commands.lock().expect("commands");
     assert!(
-        !pending.iter().any(
-            |cmd| matches!(cmd, WorkerCommand::UpsertSynced(entry) if entry.key == stale_key),
-        ),
-        "a refused stale replay must not be fanned out to any worker queue"
+        pending.iter().all(|cmd| cmd.synced_upsert().is_none()),
+        "#18792 (P1): synced imports must not eagerly fan out UpsertSynced to worker queues"
     );
-    assert!(
-        pending
-            .iter()
-            .any(|cmd| matches!(cmd, WorkerCommand::UpsertSynced(entry) if entry.key == live_key),),
-        "the admitted forward must still reach the worker queue — without this the \
-         cell would pass for a helper that stopped fanning out entirely"
-    );
-    assert!(
-        pending.iter().any(
-            |cmd| matches!(cmd, WorkerCommand::UpsertSynced(entry) if entry.key == live_companion),
-        ),
-        "the admitted forward's companion must still be fanned out with it"
-    );
+    drop(pending);
+    {
+        let synced = coordinator.sessions.synced.lock().expect("shared sessions");
+        assert!(
+            synced.contains_key(&live_key),
+            "the admitted forward must be published in shared_sessions"
+        );
+        assert!(
+            synced.contains_key(&live_companion),
+            "the admitted forward's companion must be published in shared_sessions with it"
+        );
+    }
 }
 
 /// #10612 (N3 mechanism): `remove_shared_session_if` reports Declined — and
@@ -13120,7 +13195,7 @@ fn pbr_stamped_split_rg_reverse_prewarm_uses_native_table_12086() {
     decision.install_table_check = check;
     let mut metadata = test_metadata();
     metadata.fabric_ingress = false;
-    let entry = SyncedSessionEntry {
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: test_key(),
     decision,
@@ -13193,19 +13268,17 @@ fn pbr_stamped_split_rg_reverse_prewarm_uses_native_table_12086() {
         .expect("activation must synthesize the reverse companion");
     assert!(reverse.metadata.is_reverse);
     assert_eq!(reverse.metadata.owner_rg_id, 2);
+    // #18792 (P3): activation synthesizes and publishes the reverse companion
+    // in `ShardedSharedSessions` (verified above) without eagerly enqueuing
+    // `PrewarmKeys` onto worker queues.
     coordinator.deferred_prewarm.wait_idle_for_test();
     assert!(
         worker_commands
             .lock()
             .expect("commands")
             .iter()
-            .any(|command| {
-                // #18641 (B1): deferred prewarm restores through `PrewarmKeys`.
-                command
-                    .prewarm_keys()
-                    .is_some_and(|keys| keys.iter().any(|item| item.key == reverse_key))
-            }),
-        "activation of RG 2 must enqueue its reverse companion for prewarm",
+            .all(|command| command.prewarm_keys().is_none() && command.synced_upsert().is_none()),
+        "#18792 (P3): activation of RG 2 must not eagerly push PrewarmKeys or UpsertSynced to workers",
     );
 }
 
@@ -13236,7 +13309,7 @@ fn reverse_prewarm_uses_native_table_instead_of_default_12086() {
 
     let mut key = test_key();
     key.routing_domain = domain;
-    let entry = SyncedSessionEntry {
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: key.clone(),
     decision: test_decision(),
@@ -13289,7 +13362,7 @@ fn reverse_prewarm_unresolvable_domain_keeps_default_reply_rg_12086() {
 
     let mut key = test_key();
     key.routing_domain = 0x00d0_1208;
-    let entry = SyncedSessionEntry {
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: key.clone(),
     decision: test_decision(),
@@ -13457,7 +13530,7 @@ fn zero_worker_import_refuses_interface_control_tuple_14084() {
 
     let egress = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
     let remote = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
-    let entry = SyncedSessionEntry {
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: SessionKey {
         protocol: crate::ip_proto::PROTO_UDP,
@@ -13571,7 +13644,7 @@ fn zero_worker_import_refuses_interface_control_tuple_14084() {
             install_table_domain: 0,
             install_table_check: 0,
         },
-        ..SyncedSessionEntry {
+        ..SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
             sibling_last_seen_ns: 0, last_served_ns: 0,
             key: key.clone(),
         decision: test_decision(),

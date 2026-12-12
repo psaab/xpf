@@ -56,6 +56,7 @@ fn core_outcome(
             now_ns: NOW_NS,
             tcp_flags: crate::tcp_flags::TCP_ACK,
             fabric_adopted: false,
+            worker_id: 0,
         },
         &permits,
     );
@@ -342,6 +343,7 @@ fn core_classified(
             now_ns: NOW_NS,
             tcp_flags,
             fabric_adopted,
+            worker_id: 0,
         },
         &permits,
     )

@@ -61,7 +61,7 @@ pub(super) fn run_delta_recovery(
     peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
     worker_export_is_none: bool,
     session_map: crate::afxdp::bpf_map::SteeringMap<'_>,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,

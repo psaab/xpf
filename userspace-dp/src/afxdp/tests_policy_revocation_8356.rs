@@ -724,10 +724,10 @@ fn drive_shared_hit_10582_t1_t2(
         TCP_ACK,
     ));
     let key = flow_key_to(DST);
-    let shared_sessions = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     shared_sessions.lock().expect("shared sessions").insert(
         key.clone(),
-        SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+        SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
         decision: decision(WAN_IFINDEX),
         metadata: metadata(false),
         leak_incarnation: 0,
@@ -3440,7 +3440,7 @@ fn reverse_sessionless_companion_uses_forward_provenance_10582() {
         PROTO_TCP,
         TCP_ACK,
     ));
-    let shared_sessions = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions =
         std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));

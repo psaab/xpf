@@ -1,5 +1,120 @@
-use crate::afxdp::coordinator::SessionManager;
+use crate::afxdp::coordinator::{ExportTupleKey, SessionManager};
 use crate::afxdp::*;
+
+/// #18792: collect qualifying shared forward rows as `Open` `SessionDelta`s
+/// with `bulk_resync = true` and `#16217` node-wide completion-evidence
+/// restamping. Locks at most one shard of `synced` at a time and never nests
+/// `synced` with `forward_wire` simultaneously.
+fn collect_shared_export_deltas(
+    synced: &crate::afxdp::shared_ops::ShardedSharedSessions,
+    forward_wire: &Mutex<FastMap<crate::session::SessionKey, SyncedSessionEntry>>,
+    ha_state: &BTreeMap<i32, HAGroupRuntime>,
+    owner_rgs_filter: Option<&[i32]>,
+) -> Vec<crate::session::SessionDelta> {
+    let mut candidates: Vec<SyncedSessionEntry> = Vec::new();
+    synced.for_each_shard(|_, shard| {
+        for entry in shard.values() {
+            if entry.metadata.is_reverse {
+                continue;
+            }
+            if entry.origin.is_local_tun_origin()
+                || entry.origin.is_transient_local_seed()
+                || entry.origin == crate::session::SessionOrigin::WorkerLocalImport
+            {
+                continue;
+            }
+            if let Some(owner_rgs) = owner_rgs_filter {
+                if !owner_rgs.contains(&entry.metadata.owner_rg_id) {
+                    continue;
+                }
+            } else {
+                let rg_active = entry.metadata.owner_rg_id > 0
+                    && ha_state
+                        .get(&entry.metadata.owner_rg_id)
+                        .map(|r| r.active)
+                        .unwrap_or(false);
+                if !rg_active && entry.metadata.owner_rg_id > 0 {
+                    continue;
+                }
+            }
+            if !matches!(
+                entry.decision.resolution.disposition,
+                ForwardingDisposition::ForwardCandidate
+                    | ForwardingDisposition::FabricRedirect
+                    | ForwardingDisposition::NoRoute
+                    | ForwardingDisposition::MissingNeighbor
+            ) {
+                continue;
+            }
+            candidates.push(entry.clone());
+        }
+    });
+
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    // Step 1: gather `#16217` completion evidence from `synced` (one single-key
+    // shard lock at a time — zero shard-to-shard or shard-to-wire nesting).
+    let mut evidences: Vec<crate::session::NodeServedEvidence> =
+        Vec::with_capacity(candidates.len());
+    for entry in &candidates {
+        let key = &entry.key;
+        let nat = entry.decision.nat;
+        let reverse_key = crate::session::reverse_session_key(key, nat);
+        let wire_key = crate::session::forward_wire_key(key, nat);
+        let rev_wire_key = crate::session::forward_wire_key(&reverse_key, nat);
+        let mut ev = crate::session::NodeServedEvidence::default();
+        if entry.rev_packets > 0 {
+            ev.rev_packets_any = ev.rev_packets_any.max(entry.rev_packets);
+        }
+        for k in [&reverse_key, &wire_key, &rev_wire_key] {
+            if let Some(rev_pkts) = synced.with_entry(k, |opt| {
+                opt.and_then(|e| {
+                    (e.rev_packets > 0 && (e.metadata.is_reverse || *k == *key || *k == wire_key))
+                        .then_some(e.rev_packets)
+                })
+            }) {
+                ev.rev_packets_any = ev.rev_packets_any.max(rev_pkts);
+            }
+        }
+        evidences.push(ev);
+    }
+
+    // Step 2: fold `forward_wire` completion evidence under one brief lock.
+    {
+        let wire_sessions = lock_shared_recover(forward_wire);
+        for (entry, ev) in candidates.iter().zip(evidences.iter_mut()) {
+            let key = &entry.key;
+            let nat = entry.decision.nat;
+            let reverse_key = crate::session::reverse_session_key(key, nat);
+            let wire_key = crate::session::forward_wire_key(key, nat);
+            let rev_wire_key = crate::session::forward_wire_key(&reverse_key, nat);
+            for k in [key, &reverse_key, &wire_key, &rev_wire_key] {
+                if let Some(e) = wire_sessions.get(k)
+                    && e.rev_packets > 0
+                    && (e.metadata.is_reverse || *k == *key || *k == wire_key)
+                {
+                    ev.rev_packets_any = ev.rev_packets_any.max(e.rev_packets);
+                }
+            }
+        }
+    }
+
+    let mut deltas = Vec::with_capacity(candidates.len());
+    for (entry, ev) in candidates.iter().zip(evidences.iter()) {
+        let mut delta = crate::session::SessionDelta::from_shared(
+            entry,
+            crate::session::SessionDeltaKind::Open,
+        );
+        delta.bulk_resync = true;
+        if ev.served_and_completed() {
+            delta.tcp_handshake_state = crate::session::TcpHandshakeState::Established.to_wire();
+        }
+        deltas.push(delta);
+    }
+    deltas
+}
 /// #17127: how a kick relates to an export window. Replaces the legacy
 /// bool-continuation + optional-token inner signature, which let a
 /// caller express a continuation WITHOUT a token and thereby skip the
@@ -233,6 +348,8 @@ impl crate::afxdp::Coordinator {
                     acks: ack_atomics,
                     dropped_at_begin,
                     shed,
+                    shared_tail,
+                    worker_emitted,
                 } => {
                     return Ok(OwnerRgExportWait {
                         sequence,
@@ -245,6 +362,8 @@ impl crate::afxdp::Coordinator {
                         export_buffers,
                         export_worker_ids,
                         sessions: self.sessions.clone(),
+                        shared_tail,
+                        worker_emitted,
                     });
                 }
             }
@@ -263,6 +382,8 @@ impl crate::afxdp::Coordinator {
                 export_buffers: Vec::new(),
                 export_worker_ids: Vec::new(),
                 sessions: self.sessions.clone(),
+                shared_tail: Arc::new(Mutex::new(VecDeque::new())),
+                worker_emitted: Arc::new(Mutex::new(FastSet::default())),
             });
         }
         // #9856: global-single-export. A second fresh kick while a non-idle
@@ -322,6 +443,38 @@ impl crate::afxdp::Coordinator {
         }
         let incarnation = self.sessions.export_incarnation();
         let dropped_at_begin = export_buffers.iter().map(|b| b.export_dropped()).collect();
+        // #18792: capture qualifying un-materialized shared forward rows for
+        // `owner_rgs` (with `bulk_resync = true` and `#16217` completion
+        // evidence restamping). `OwnerRgExportWait` appends them after worker
+        // export buffers drain, deduplicated against worker-emitted tuples so
+        // post-failover exports include every active-RG session even when zero
+        // workers have materialized it yet.
+        let ha_state = self.ha.rg_runtime.load();
+        let shared_deltas = collect_shared_export_deltas(
+            &self.sessions.synced,
+            &self.sessions.forward_wire,
+            ha_state.as_ref(),
+            Some(owner_rgs),
+        );
+        let shared_ident = BindingIdentity {
+            slot: 0,
+            queue_id: 0,
+            worker_id: 0,
+            interface: Arc::from("shared"),
+            ifindex: 0,
+        };
+        let mut shared_tail_queue = VecDeque::with_capacity(shared_deltas.len());
+        for delta in &shared_deltas {
+            let info = crate::afxdp::session_delta::session_delta_info(
+                &shared_ident,
+                delta,
+                &self.forwarding.zone_id_to_name,
+            );
+            let tuple_key = ExportTupleKey::from_delta_info(&info);
+            shared_tail_queue.push_back((tuple_key, info));
+        }
+        let shared_tail = Arc::new(Mutex::new(shared_tail_queue));
+        let worker_emitted = Arc::new(Mutex::new(FastSet::default()));
         self.sessions.open_export_begin(
             sequence,
             now_ns,
@@ -330,6 +483,8 @@ impl crate::afxdp::Coordinator {
             &ack_atomics,
             shed,
             client_window,
+            Arc::clone(&shared_tail),
+            Arc::clone(&worker_emitted),
         );
         Ok(OwnerRgExportWait {
             sequence,
@@ -342,6 +497,8 @@ impl crate::afxdp::Coordinator {
             export_buffers,
             export_worker_ids,
             sessions: self.sessions.clone(),
+            shared_tail,
+            worker_emitted,
         })
     }
 
@@ -382,126 +539,13 @@ impl crate::afxdp::Coordinator {
         // `push_delta_lossless` borrows it, and a borrow of `self.forwarding`
         // would otherwise pin coordinator state across the (blocking) push.
         let zone_name_to_id = self.forwarding.zone_name_to_id.clone();
-
-        // #6654: RECOVERING lock. This returned "shared sessions lock
-        // poisoned", so whether bulk export was REFUSED depended purely on
-        // which thread reached the mutex first: every other shared-session
-        // path (publish, lookup, remove, prewarm) CLEARS the poison, so the
-        // window closes the instant any of them runs. A guard that fires on
-        // thread interleaving is not a guard. End-to-end loss was bounded --
-        // pkg/daemon/daemon_ha_sync.go falls back to the authoritative
-        // BulkSync -- so the defect was the nondeterministic refusal itself.
-        let sessions = lock_shared_recover(&self.sessions.synced);
-        // #16217 (export stamp): the forward-wire alias map is the
-        // second half of the shared evidence. Lock order is
-        // `shared_sessions` THEN `shared_forward_wire_sessions` (the
-        // single node-wide order); both guards are held for the whole
-        // snapshot so each delta's stamp reads one consistent pair.
-        let wire_sessions = lock_shared_recover(&self.sessions.forward_wire);
-
-        // #16217 (export stamp; folds B2+B5): per-tuple completion
-        // evidence over BOTH shared maps (canonical lock order above).
-        // Computed once per exported tuple from the guards already
-        // held — an actual reverse packet count > 0 on a
-        // reverse/forward row for the tuple (fail-closed: a
-        // synthesized companion with `rev_packets = 0` never stamps).
-        // A row's own Established wire is NOT evidence here (it is
-        // this stamp's output). Scope: full `SessionKey` keyed gets
-        // (canonical / reverse companion / forward-wire alias / NAT'd
-        // reverse companion, derived from the exported row's OWN NAT
-        // via this closure's key+nat) — the pre-fold bare-tuple scan
-        // leaked identical 5-tuples from another routing domain into
-        // this tuple's stamp, and cost O(table) per exported row.
-        let evidence_for = |key: &crate::session::SessionKey,
-                            nat: crate::nat::NatDecision|
-         -> crate::session::NodeServedEvidence {
-            let reverse_key = crate::session::reverse_session_key(key, nat);
-            let wire_key = crate::session::forward_wire_key(key, nat);
-            let rev_wire_key = crate::session::forward_wire_key(&reverse_key, nat);
-            let mut ev = crate::session::NodeServedEvidence::default();
-            for map in [&*sessions, &*wire_sessions] {
-                for k in [key, &reverse_key, &wire_key, &rev_wire_key] {
-                    if let Some(e) = map.get(k)
-                        && e.rev_packets > 0
-                        && (e.metadata.is_reverse || *k == *key || *k == wire_key)
-                    {
-                        ev.rev_packets_any = ev.rev_packets_any.max(e.rev_packets);
-                    }
-                }
-            }
-            ev
-        };
         let ha_state = self.ha.rg_runtime.load();
-        let mut deltas = Vec::new();
-        for entry in sessions.values() {
-            // #14960 (D26-04): admission must mirror the owner-RG export
-            // walk (`SessionTable::iter_export_budgeted`): forward,
-            // non-seed, non-TUN-origin rows in an exportable disposition.
-            // The pre-fix filter was a narrower ad-hoc set that dropped
-            // the failover population this export exists to serve.
-            if entry.metadata.is_reverse {
-                continue;
-            }
-            // Node-local rows never cross HA (#10038 TunOrigin, #7770
-            // transient seeds): the pre-fix snapshot had no such gate, so
-            // a locally originated TUN forward on an active RG was leaked
-            // to the peer. A WorkerLocalImport row is only this worker's
-            // replica of a locally authored session, not its authority.
-            if entry.origin.is_local_tun_origin()
-                || entry.origin.is_transient_local_seed()
-                || entry.origin == crate::session::SessionOrigin::WorkerLocalImport
-            {
-                continue;
-            }
-            // Peer-synced rows are RETAINED, not skipped: after a demotion
-            // `demote_shared_owner_rgs` retags the surviving forward rows
-            // SyncImport, so excluding `is_peer_synced` dropped exactly
-            // the sessions a rejoining/new peer needs from this node.
-            // Fabric-ingress rows are likewise authoritative shared state
-            // (the owner-RG walk includes them), not an exclusion.
-            // Only export for active RGs. Missing HA state entry = inactive.
-            let rg_active = entry.metadata.owner_rg_id > 0
-                && ha_state
-                    .get(&entry.metadata.owner_rg_id)
-                    .map(|r| r.active)
-                    .unwrap_or(false);
-            if !rg_active && entry.metadata.owner_rg_id > 0 {
-                continue;
-            }
-            // Only exportable dispositions — the owner-RG set, including
-            // the unresolved NoRoute/MissingNeighbor rows retained by
-            // #10790 so a pending-resolution session survives BulkEnd.
-            if !matches!(
-                entry.decision.resolution.disposition,
-                ForwardingDisposition::ForwardCandidate
-                    | ForwardingDisposition::FabricRedirect
-                    | ForwardingDisposition::NoRoute
-                    | ForwardingDisposition::MissingNeighbor
-            ) {
-                continue;
-            }
-
-            // #17122: the entry->delta mapping lives once in
-            // `SessionDelta::from_shared`. Producer-local stamps below retain
-            // FullResync provenance and the #16217 handshake restamp.
-            let mut delta = crate::session::SessionDelta::from_shared(
-                entry,
-                crate::session::SessionDeltaKind::Open,
-            );
-            // This AllSessionsExport is a peer full-resync snapshot, not an incremental Open.
-            delta.bulk_resync = true;
-            // #16217 (export stamp): Established when node-wide
-            // completion evidence holds for this tuple over the
-            // shared maps; otherwise the row's own wire (already on
-            // the delta from `from_shared`).
-            if evidence_for(&entry.key, entry.decision.nat).served_and_completed() {
-                delta.tcp_handshake_state =
-                    crate::session::TcpHandshakeState::Established.to_wire();
-            }
-            deltas.push(delta);
-        }
-        drop(wire_sessions);
-        drop(sessions);
+        let deltas = collect_shared_export_deltas(
+            &self.sessions.synced,
+            &self.sessions.forward_wire,
+            ha_state.as_ref(),
+            None,
+        );
 
         Ok(AllSessionsExport {
             handle,
@@ -595,6 +639,11 @@ pub struct OwnerRgExportWait {
     /// Session state for the open-window guard: the wait refreshes activity
     /// per page and clears-if-ours on terminal pages and error paths.
     sessions: Arc<SessionManager>,
+    /// #18792: un-materialized shared forward rows for the exported owner RGs,
+    /// drained after worker export buffers complete and deduplicated against
+    /// `worker_emitted`.
+    shared_tail: Arc<Mutex<VecDeque<(ExportTupleKey, SessionDeltaInfo)>>>,
+    worker_emitted: Arc<Mutex<FastSet<ExportTupleKey>>>,
 }
 
 /// How long phase 2 of the owner-RG export waits for every worker to ack the
@@ -718,6 +767,15 @@ impl OwnerRgExportWait {
             );
             cursor = next_cursor;
             let round_n = round.len();
+            if round_n > 0 {
+                let mut emitted = self
+                    .worker_emitted
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for delta in &round {
+                    emitted.insert(ExportTupleKey::from_delta_info(delta));
+                }
+            }
             out.extend(round);
             let done = self
                 .ack_atomics
@@ -767,6 +825,41 @@ impl OwnerRgExportWait {
                     ));
                 }
                 if !any_pending {
+                    // #18792: append deduped un-materialized active-RG forward
+                    // rows from `shared_tail` once all worker buffers are empty.
+                    let has_more_shared = {
+                        let emitted = self
+                            .worker_emitted
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let mut tail = self
+                            .shared_tail
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        while out.len() < target {
+                            let Some((tuple_key, info)) = tail.pop_front() else {
+                                break;
+                            };
+                            if emitted.contains(&tuple_key) {
+                                continue;
+                            }
+                            out.push(info);
+                        }
+                        // Discard any leading duplicates so exact-fit pages report
+                        // `more = false` when only already-emitted tuples remain.
+                        while let Some((tuple_key, _)) = tail.front() {
+                            if emitted.contains(tuple_key) {
+                                tail.pop_front();
+                            } else {
+                                break;
+                            }
+                        }
+                        !tail.is_empty()
+                    };
+                    if has_more_shared {
+                        self.refresh_window();
+                        return Ok((out, true));
+                    }
                     self.clear_window_if_ours();
                     return Ok((out, false));
                 }

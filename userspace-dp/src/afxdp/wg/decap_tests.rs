@@ -2739,7 +2739,7 @@ fn wg_tun_origin_builder_to_shared_to_delivery_10038() {
         reverse.decision.resolution.disposition,
         ForwardingDisposition::LocalDelivery
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -3716,7 +3716,7 @@ fn wg_tun_origin_response_creates_no_exempting_state_10038() {
     let entries =
         build_wg_tun_origin_entries(&parsed, peer_ep, tun_id, &forwarding, &ha, &neighbors, 123)
             .expect("build must succeed");
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -3799,7 +3799,7 @@ fn wg_tun_origin_swept_pair_faces_gates_10038() {
         build_wg_tun_origin_entries(&parsed, peer_ep, tun_id, &forwarding, &ha, &neighbors, 123)
             .expect("build must succeed");
     let fwd_key = entries.forward.key.clone();
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -3952,7 +3952,7 @@ fn wg_tun_origin_shared_forward_hit_keeps_provenance_10038() {
     let entries =
         build_wg_tun_origin_entries(&parsed, peer_ep, tun_id, &forwarding, &ha, &neighbors, 123)
             .expect("build must succeed");
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -4074,7 +4074,7 @@ fn wg_tun_origin_domain_vrf_hit_delivers_10038() {
         crate::session::install_table_identity("cust"),
         "the shared VRF reverse must retain its validated table identity for stale re-resolve"
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();

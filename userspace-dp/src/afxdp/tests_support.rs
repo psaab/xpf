@@ -1021,7 +1021,7 @@ pub(super) fn run_input_filter_accept_log_poll(
     let mirror_targets = MirrorTargetMap::default();
     let ha_state = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -1413,7 +1413,7 @@ pub(super) fn txn_run_descriptor_with_neighbors(
     let ident = binding.identity();
     let binding_lookup = WorkerBindingLookup::from_bindings(std::slice::from_ref(binding));
     let mirror_targets = MirrorTargetMap::default();
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -1497,7 +1497,7 @@ pub(super) fn txn_run_descriptor_with_deliveries(
     meta: UserspaceDpMeta,
     local_tunnel_deliveries: &Arc<ArcSwap<BTreeMap<i32, LocalTunnelDelivery>>>,
 ) -> (BatchCounters, DebugPollCounters) {
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     txn_run_descriptor_inner(
         binding,
         sessions,
@@ -1520,7 +1520,7 @@ pub(super) fn txn_run_descriptor_with_shared_sessions(
     ha_state: &BTreeMap<i32, HAGroupRuntime>,
     frame: &[u8],
     meta: UserspaceDpMeta,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::ShardedSharedSessions>,
 ) -> (BatchCounters, DebugPollCounters) {
     let local_tunnel_deliveries = Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
     txn_run_descriptor_inner(
@@ -1632,7 +1632,7 @@ pub(super) fn txn_run_pass_19132(
     let binding_lookup = WorkerBindingLookup::from_bindings(std::slice::from_ref(binding));
     let mirror_targets = MirrorTargetMap::default();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -1727,7 +1727,7 @@ pub(super) fn txn_run_descriptor_with_desc_len(
     desc_len: u32,
 ) -> (BatchCounters, DebugPollCounters) {
     let local_tunnel_deliveries = Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     txn_run_descriptor_inner(
         binding,
         sessions,
@@ -1752,7 +1752,7 @@ pub(super) fn txn_run_descriptor_capturing_shared(
     meta: UserspaceDpMeta,
 ) -> (BatchCounters, DebugPollCounters, Vec<SyncedSessionEntry>) {
     let local_tunnel_deliveries = Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let (batch, dbg) = txn_run_descriptor_inner(
         binding,
         sessions,
@@ -1785,7 +1785,7 @@ pub(super) fn txn_run_descriptor_with_reinjector(
     slow_path: &Arc<crate::slowpath::SlowPathReinjector>,
 ) -> (BatchCounters, DebugPollCounters) {
     let local_tunnel_deliveries = Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     txn_run_descriptor_inner_with_slow_path(
         binding,
         sessions,
@@ -1814,7 +1814,7 @@ pub(super) fn txn_run_descriptor_with_reinjector_and_exceptions(
     exceptions_out: &Arc<Mutex<ExceptionEventRing>>,
 ) -> (BatchCounters, DebugPollCounters) {
     let local_tunnel_deliveries = Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     txn_run_descriptor_inner_with_slow_path_impl(
         binding,
         sessions,
@@ -1855,7 +1855,7 @@ pub(super) fn txn_run_descriptor_inner(
     frame: &[u8],
     meta: UserspaceDpMeta,
     local_tunnel_deliveries: &Arc<ArcSwap<BTreeMap<i32, LocalTunnelDelivery>>>,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::ShardedSharedSessions>,
     desc_len: Option<u32>,
 ) -> (BatchCounters, DebugPollCounters) {
     txn_run_descriptor_inner_with_slow_path(
@@ -1883,7 +1883,7 @@ pub(super) fn txn_run_descriptor_inner_with_slow_path(
     frame: &[u8],
     meta: UserspaceDpMeta,
     local_tunnel_deliveries: &Arc<ArcSwap<BTreeMap<i32, LocalTunnelDelivery>>>,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::ShardedSharedSessions>,
     desc_len: Option<u32>,
     slow_path: Option<&Arc<crate::slowpath::SlowPathReinjector>>,
 ) -> (BatchCounters, DebugPollCounters) {
@@ -1929,7 +1929,7 @@ pub(super) fn txn_run_descriptor_with_event_stream(
     local_tunnel_deliveries: &Arc<ArcSwap<BTreeMap<i32, LocalTunnelDelivery>>>,
     event_stream: &crate::event_stream::EventStreamWorkerHandle,
 ) -> (BatchCounters, DebugPollCounters) {
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     txn_run_descriptor_inner_with_slow_path_impl(
         binding,
         sessions,
@@ -1972,7 +1972,7 @@ pub(super) fn txn_run_descriptor_capturing_exceptions(
     meta: UserspaceDpMeta,
 ) -> (BatchCounters, DebugPollCounters, Vec<String>) {
     let local_tunnel_deliveries = Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let ring = Arc::new(Mutex::new(ExceptionEventRing::new()));
     let (batch, dbg) = txn_run_descriptor_inner_with_slow_path_impl(
         binding,
@@ -2018,7 +2018,7 @@ pub(super) fn txn_run_descriptor_with_shared_nat(
     ha_state: &BTreeMap<i32, HAGroupRuntime>,
     frame: &[u8],
     meta: UserspaceDpMeta,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
 ) -> (BatchCounters, DebugPollCounters) {
@@ -2068,7 +2068,7 @@ pub(super) fn txn_run_descriptor_at(
     now_ns: u64,
 ) -> (BatchCounters, DebugPollCounters) {
     let local_tunnel_deliveries = Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     txn_run_descriptor_inner_with_slow_path_impl(
         binding,
         sessions,
@@ -2112,7 +2112,7 @@ pub(super) fn txn_run_descriptor_with_validation(
     validation: ValidationState,
 ) -> (BatchCounters, DebugPollCounters) {
     let local_tunnel_deliveries = Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     txn_run_descriptor_inner_with_slow_path_impl(
         binding,
         sessions,
@@ -2152,7 +2152,7 @@ pub(super) fn txn_run_descriptor_with_conntrack_fds(
     conntrack_v6_fd: std::os::raw::c_int,
 ) -> (BatchCounters, DebugPollCounters) {
     let local_tunnel_deliveries = Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     txn_run_descriptor_inner_with_slow_path_impl(
         binding,
         sessions,
@@ -2190,7 +2190,7 @@ pub(super) fn txn_run_descriptor_with_screen_state(
     screen: &mut ScreenState,
 ) -> (BatchCounters, DebugPollCounters) {
     let local_tunnel_deliveries = Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     txn_run_descriptor_inner_with_slow_path_impl(
         binding,
         sessions,
@@ -2238,7 +2238,7 @@ pub(super) fn txn_run_descriptor_with_screen_state_capturing_events(
     std::sync::mpsc::Receiver<crate::event_stream::codec::EventFrame>,
 ) {
     let local_tunnel_deliveries = Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let (event_handle, event_rx) = crate::event_stream::test_worker_handle(
         40,
         crate::event_stream::DataplaneEventRateLimitConfig {
@@ -2289,7 +2289,7 @@ pub(super) fn txn_run_descriptor_inner_with_slow_path_and_ike(
     frame: &[u8],
     meta: UserspaceDpMeta,
     local_tunnel_deliveries: &Arc<ArcSwap<BTreeMap<i32, LocalTunnelDelivery>>>,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::ShardedSharedSessions>,
     desc_len: Option<u32>,
     slow_path: Option<&Arc<crate::slowpath::SlowPathReinjector>>,
     ike_exchanges: &Arc<crate::afxdp::forwarding::IkeExchangeTable>,
@@ -2332,7 +2332,7 @@ fn txn_run_descriptor_inner_with_slow_path_impl(
     frame: &[u8],
     meta: UserspaceDpMeta,
     local_tunnel_deliveries: &Arc<ArcSwap<BTreeMap<i32, LocalTunnelDelivery>>>,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::ShardedSharedSessions>,
     desc_len: Option<u32>,
     slow_path: Option<&Arc<crate::slowpath::SlowPathReinjector>>,
     ike_exchanges: Option<&Arc<crate::afxdp::forwarding::IkeExchangeTable>>,
@@ -2455,7 +2455,7 @@ pub(super) struct TxnHarness {
     binding_lookup: WorkerBindingLookup,
     mirror_targets: MirrorTargetMap,
     dynamic_neighbors: Arc<ShardedNeighborMap>,
-    shared_sessions: Arc<Mutex<FastMap<crate::session::SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: Arc<crate::afxdp::ShardedSharedSessions>,
     shared_nat_sessions: Arc<Mutex<FastMap<crate::session::SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions:
         Arc<Mutex<FastMap<crate::session::SessionKey, SyncedSessionEntry>>>,
@@ -2476,7 +2476,7 @@ impl TxnHarness {
             binding_lookup: WorkerBindingLookup::from_bindings(std::slice::from_ref(binding)),
             mirror_targets: MirrorTargetMap::default(),
             dynamic_neighbors: Arc::new(ShardedNeighborMap::default()),
-            shared_sessions: Arc::new(Mutex::new(FastMap::default())),
+            shared_sessions: std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
             shared_nat_sessions: Arc::new(Mutex::new(FastMap::default())),
             shared_forward_wire_sessions: Arc::new(Mutex::new(FastMap::default())),
             shared_owner_rg_indexes: SharedSessionOwnerRgIndexes::default(),
@@ -2614,7 +2614,7 @@ pub(super) struct LiveTunnelAllocHarness {
     binding_lookup: WorkerBindingLookup,
     mirror_targets: MirrorTargetMap,
     dynamic_neighbors: Arc<ShardedNeighborMap>,
-    shared_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: Arc<crate::afxdp::ShardedSharedSessions>,
     shared_nat_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: SharedSessionOwnerRgIndexes,
@@ -2641,7 +2641,7 @@ impl LiveTunnelAllocHarness {
             binding_lookup: WorkerBindingLookup::from_bindings(bindings),
             mirror_targets: MirrorTargetMap::default(),
             dynamic_neighbors: Arc::new(ShardedNeighborMap::default()),
-            shared_sessions: Arc::new(Mutex::new(FastMap::default())),
+            shared_sessions: std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
             shared_nat_sessions: Arc::new(Mutex::new(FastMap::default())),
             shared_forward_wire_sessions: Arc::new(Mutex::new(FastMap::default())),
             shared_owner_rg_indexes: SharedSessionOwnerRgIndexes::default(),
@@ -3060,7 +3060,7 @@ pub(super) fn txn_run_descriptor_capturing_events(
     let binding_lookup = WorkerBindingLookup::from_bindings(std::slice::from_ref(binding));
     let mirror_targets = MirrorTargetMap::default();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -4649,7 +4649,7 @@ pub(super) fn txn_run_multi_binding_15958(
     frame: &[u8],
     meta: UserspaceDpMeta,
 ) -> (BatchCounters, DebugPollCounters, Option<Vec<u8>>) {
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     txn_run_multi_binding_with_shared_sessions_17012(
         bindings,
         ingress_index,
@@ -4670,7 +4670,7 @@ pub(super) fn txn_run_multi_binding_with_shared_sessions_17012(
     ha_state: &BTreeMap<i32, HAGroupRuntime>,
     frame: &[u8],
     meta: UserspaceDpMeta,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::ShardedSharedSessions>,
 ) -> (BatchCounters, DebugPollCounters, Option<Vec<u8>>) {
     txn_run_multi_binding_at_neighbor_generation(
         bindings,
@@ -4699,7 +4699,7 @@ pub(super) fn txn_run_multi_binding_at_neighbor_generation(
     ha_state: &BTreeMap<i32, HAGroupRuntime>,
     frame: &[u8],
     meta: UserspaceDpMeta,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::ShardedSharedSessions>,
     neighbor_generation: u64,
 ) -> (BatchCounters, DebugPollCounters, Option<Vec<u8>>) {
     txn_run_multi_binding_at_generations(
@@ -4728,7 +4728,7 @@ pub(super) fn txn_run_multi_binding_at_generations(
     ha_state: &BTreeMap<i32, HAGroupRuntime>,
     frame: &[u8],
     meta: UserspaceDpMeta,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::ShardedSharedSessions>,
     config_generation: u64,
     neighbor_generation: u64,
 ) -> (BatchCounters, DebugPollCounters, Option<Vec<u8>>) {
@@ -4764,7 +4764,7 @@ pub(super) fn txn_run_multi_binding_with_shared_maps(
     ha_state: &BTreeMap<i32, HAGroupRuntime>,
     frame: &[u8],
     meta: UserspaceDpMeta,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
@@ -4803,7 +4803,7 @@ pub(super) fn txn_run_multi_binding_with_rg_epochs(
     ha_state: &BTreeMap<i32, HAGroupRuntime>,
     frame: &[u8],
     meta: UserspaceDpMeta,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,

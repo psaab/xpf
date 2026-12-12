@@ -188,7 +188,7 @@ fn flush_session_deltas_loop(
     session_map: crate::afxdp::bpf_map::SteeringMap<'_>,
     conntrack_v4_fd: c_int,
     conntrack_v6_fd: c_int,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
@@ -1238,17 +1238,13 @@ pub(crate) fn worker_loop(
         // reverse companion is always available — a separate second loop would
         // read-after-delete and never fire).
         for key in &stale_replay_dropped_keys {
-            // Snapshot the forward's NAT first (None if the key is already
-            // gone or reversed — both safe to skip). #2402: recover the lock
-            // (never skip on poison).
-            let companion_key = {
-                let map = crate::afxdp::shared_ops::lock_shared_recover(&shared_sessions);
-                map.get(key)
+            let companion_key = shared_sessions.with_entry(key, |entry| {
+                entry
                     .filter(|entry| !entry.metadata.is_reverse)
                     .map(|entry| {
                         crate::session::reverse_session_key(&entry.key, entry.decision.nat)
                     })
-            };
+            });
             let _ = crate::afxdp::shared_ops::remove_shared_session_if(
                 &shared_sessions,
                 &shared_nat_sessions,

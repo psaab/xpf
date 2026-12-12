@@ -112,73 +112,95 @@ pub(in crate::afxdp::session_glue) fn handle_prewarm_keys_command(
         .ensure_live_served_registry(Arc::clone(&context.live_served_clocks.0));
     let planned: Vec<PlannedPrewarmInstall> = {
         let live_runtime = context.rg_runtime.0.load();
-        let shared = crate::afxdp::shared_ops::lock_shared_recover(&context.shared.0);
         let unowned_has_any = context.unowned_local_authority.0.has_any();
         let mut entries = Vec::with_capacity(keys.len());
         for item in keys {
             if !prewarm_item_owner_fence_valid(context, item.owner_rg_id, item.owner_rg_epoch) {
                 continue;
             }
-            let Some(current) = shared.get(&item.key) else {
-                continue;
-            };
-            let current_owner_rg = current.metadata.owner_rg_id;
-            let current_owner_active = current_owner_rg <= 0
-                || live_runtime
-                    .get(&current_owner_rg)
-                    .is_some_and(|group| group.active);
-            if !current_owner_active && is_local_origin_forbidden_on_inactive_rg(current.origin) {
-                continue;
-            }
             if let Some(fwd_key) = item.forward_key.as_ref() {
-                if !current.metadata.is_reverse {
-                    continue;
-                }
-                let forward_matches = shared.get(fwd_key).is_some_and(|fwd| {
-                    !fwd.metadata.is_reverse
-                        && crate::session::reverse_session_key(&fwd.key, fwd.decision.nat)
-                            == item.key
-                        && current.session_id == fwd.session_id
-                        && (current.session_id != 0 || current.generation == fwd.generation)
-                });
-                if !forward_matches {
-                    continue;
-                }
-                entries.push(PlannedPrewarmInstall {
-                    entry: crate::afxdp::shared_ops::synced_replica_entry(current),
-                    clear_unowned_if_installed: false,
-                    owner_rg_id: item.owner_rg_id,
-                    owner_rg_epoch: item.owner_rg_epoch,
-                });
+                context
+                    .shared
+                    .0
+                    .with_two_keys(&item.key, fwd_key, |current, fwd| {
+                        let Some(current) = current else {
+                            return;
+                        };
+                        let current_owner_rg = current.metadata.owner_rg_id;
+                        let current_owner_active = current_owner_rg <= 0
+                            || live_runtime
+                                .get(&current_owner_rg)
+                                .is_some_and(|group| group.active);
+                        if !current_owner_active
+                            && is_local_origin_forbidden_on_inactive_rg(current.origin)
+                        {
+                            return;
+                        }
+                        if !current.metadata.is_reverse {
+                            return;
+                        }
+                        let forward_matches = fwd.is_some_and(|fwd| {
+                            !fwd.metadata.is_reverse
+                                && crate::session::reverse_session_key(&fwd.key, fwd.decision.nat)
+                                    == item.key
+                                && current.session_id == fwd.session_id
+                                && (current.session_id != 0 || current.generation == fwd.generation)
+                        });
+                        if !forward_matches {
+                            return;
+                        }
+                        entries.push(PlannedPrewarmInstall {
+                            entry: crate::afxdp::shared_ops::synced_replica_entry(current),
+                            clear_unowned_if_installed: false,
+                            owner_rg_id: item.owner_rg_id,
+                            owner_rg_epoch: item.owner_rg_epoch,
+                        });
+                    });
             } else {
-                if current.metadata.is_reverse {
-                    continue;
-                }
-                let preserve_shared_promote = item
-                    .restore_shared_promote_incarnation
-                    .is_some_and(|(id, generation)| {
-                        current.session_id == id && (id != 0 || current.generation == generation)
-                    })
-                    && current.origin == SessionOrigin::SharedPromote
-                    && current_owner_active
-                    && context.activated_rgs.contains(&current_owner_rg);
-                let install_entry = if preserve_shared_promote {
-                    current.clone()
-                } else {
-                    crate::afxdp::shared_ops::synced_replica_entry(current)
-                };
-                let clear_unowned_if_installed = preserve_shared_promote
-                    && unowned_has_any
-                    && !synced_entry_is_stale_replay(
-                        current.origin,
-                        &current.metadata,
-                        ctx.forwarding,
-                    );
-                entries.push(PlannedPrewarmInstall {
-                    entry: install_entry,
-                    clear_unowned_if_installed,
-                    owner_rg_id: item.owner_rg_id,
-                    owner_rg_epoch: item.owner_rg_epoch,
+                context.shared.0.with_entry(&item.key, |current| {
+                    let Some(current) = current else {
+                        return;
+                    };
+                    let current_owner_rg = current.metadata.owner_rg_id;
+                    let current_owner_active = current_owner_rg <= 0
+                        || live_runtime
+                            .get(&current_owner_rg)
+                            .is_some_and(|group| group.active);
+                    if !current_owner_active
+                        && is_local_origin_forbidden_on_inactive_rg(current.origin)
+                    {
+                        return;
+                    }
+                    if current.metadata.is_reverse {
+                        return;
+                    }
+                    let preserve_shared_promote = item
+                        .restore_shared_promote_incarnation
+                        .is_some_and(|(id, generation)| {
+                            current.session_id == id
+                                && (id != 0 || current.generation == generation)
+                        })
+                        && current.origin == SessionOrigin::SharedPromote
+                        && current_owner_active
+                        && context.activated_rgs.contains(&current_owner_rg);
+                    let install_entry = if preserve_shared_promote {
+                        current.clone()
+                    } else {
+                        crate::afxdp::shared_ops::synced_replica_entry(current)
+                    };
+                    let clear_unowned_if_installed = preserve_shared_promote
+                        && unowned_has_any
+                        && !synced_entry_is_stale_replay(
+                            current.origin,
+                            &current.metadata,
+                            ctx.forwarding,
+                        );
+                    entries.push(PlannedPrewarmInstall {
+                        entry: install_entry,
+                        clear_unowned_if_installed,
+                        owner_rg_id: item.owner_rg_id,
+                        owner_rg_epoch: item.owner_rg_epoch,
+                    });
                 });
             }
         }
@@ -208,11 +230,17 @@ pub(in crate::afxdp::session_glue) fn handle_prewarm_keys_command(
             && ctx.sessions.holds_local_row(&key)
             && context.unowned_local_authority.0.has_any()
         {
-            let _shared = crate::afxdp::shared_ops::lock_shared_recover(&context.shared.0);
+            let _shared = context.shared.0.lock_shard_for(&key);
             context
                 .unowned_local_authority
                 .0
                 .remove_under_shared_lock(&key);
+        }
+        if ctx.sessions.entry_with_origin(&key_for_live).is_some() {
+            context
+                .shared
+                .0
+                .mark_materialized_worker(&key_for_live, ctx.worker_id);
         }
     }
 }

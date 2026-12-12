@@ -5333,7 +5333,7 @@ fn dnat_dual_tunnel_ecmp_miss_and_hit_revalidation_agree_19215() {
     let binding_lookup = WorkerBindingLookup::from_bindings(std::slice::from_ref(&binding));
     let mirror_targets = MirrorTargetMap::default();
     let ha_state = crate::afxdp::tests_support::txn_ha_state();
-    let shared_sessions = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions =
         std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
@@ -6082,7 +6082,7 @@ fn reverse_dual_tunnel_ecmp_synthesis_and_pin_agree_19215() {
     );
 
     // Caller 3: synthesized_synced_reverse_entry (HA synced reverse prewarm).
-    let synced_fwd = SyncedSessionEntry {
+    let synced_fwd = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0,
         last_served_ns: 0,
         key: fwd_flow.forward_key.clone(),

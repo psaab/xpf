@@ -176,6 +176,7 @@ pub(crate) use session_glue::worker_commands::{
 #[cfg(test)]
 pub(crate) use session_glue::revalidation::export_forward_sessions_for_owner_rgs;
 mod shared_ops;
+pub(crate) use shared_ops::ShardedSharedSessions;
 #[path = "shared_umem.rs"]
 mod shared_umem;
 #[cfg(test)]
@@ -989,6 +990,11 @@ mod tests_late_synced_publish_18550;
 #[cfg(test)]
 #[path = "tests_promote_permit_18552.rs"]
 mod tests_promote_permit_18552;
+// #18792 Phase 1: lazy synced-session materialization, NatHolder::SharedAuthority,
+// 64-way ShardedSharedSessions, SharedSessionSweeper, and control-plane parity.
+#[cfg(test)]
+#[path = "tests_lazy_synced_sessions_18792.rs"]
+mod tests_lazy_synced_sessions_18792;
 // #19153 fold 3: a translated fabric packet resolved through a lagging shared
 // wire alias is captured as the current canonical row and never dropped.
 #[cfg(test)]

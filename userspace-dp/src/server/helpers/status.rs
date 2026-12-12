@@ -575,15 +575,17 @@ fn project_status_inner(state: &mut ServerState, consume_cos_sojourn_window: boo
     state.afxdp.retire_dead_worker_holders();
     // #869: per-worker busy/idle runtime telemetry.
     state.status.worker_runtime = state.afxdp.worker_runtime_snapshots();
-    // Worker tables are full replicas, so report one table's occupancy rather
-    // than multiplying the node's session count by the number of workers.
+    // #18687 / #18792: worker tables materialize lazily, so report the max of
+    // the largest worker table and the authoritative shared synced-session map
+    // (preserving per-worker `worker_runtime[i].session_table_entries` verbatim).
     state.status.session_table_entries = state
         .status
         .worker_runtime
         .iter()
         .map(|w| w.session_table_entries as usize)
         .max()
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .max(state.afxdp.shared_sessions_len());
     // #1760: aggregate the per-worker NAT reverse-key displacement
     // counters into the top-level status for operator visibility.
     state.status.nat_reverse_key_collisions = state
@@ -1311,10 +1313,10 @@ mod status_wiring_tests {
         let refresh = squeeze(&helper[..refresh_end]);
         assert!(
             refresh.contains(
-                "state.status.session_table_entries=state.status.worker_runtime.iter().map(|w|w.session_table_entriesasusize).max().unwrap_or_default();"
+                "state.status.session_table_entries=state.status.worker_runtime.iter().map(|w|w.session_table_entriesasusize).max().unwrap_or_default().max(state.afxdp.shared_sessions_len());"
             ),
-            "#18687: session_table_entries must describe the largest replicated \
-             worker table, not sum the same sessions across workers"
+            "#18687/#18792: session_table_entries must report the max of the largest \
+             worker table and shared_sessions_len(), not sum across workers"
         );
         assert!(
             refresh.contains(

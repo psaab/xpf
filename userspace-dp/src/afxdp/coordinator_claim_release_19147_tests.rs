@@ -560,7 +560,7 @@ fn a_coordinator_claim_racing_the_wholesale_retire_lands_whole_19147() {
     // after it.
     let indexes = &coordinator.sessions.owner_rg_indexes;
     let deferred = {
-        let _shared = crate::afxdp::shared_ops::lock_shared_recover(&coordinator.sessions.synced);
+        let _shared = (coordinator.sessions.synced).lock_recover_for_test();
         indexes
             .release_coordinator_claims_deferred(&entry.key)
             .expect("FIXTURE: the index set must carry the coordinator's steering registry")
@@ -778,7 +778,7 @@ fn coordinator_release_lock_hold_bench_19147() {
                     let mut waits = Vec::with_capacity(1 << 18);
                     while !stop.load(AtOrd::Relaxed) {
                         let started = std::time::Instant::now();
-                        let guard = crate::afxdp::shared_ops::lock_shared_recover(&shared);
+                        let guard = (shared).lock_recover_for_test();
                         waits.push(started.elapsed().as_nanos() as u64);
                         drop(guard);
                         std::hint::spin_loop();

@@ -493,7 +493,7 @@ fn conntrack_state_from_wire_matches_ha_sync_semantics_19372() {
             want,
             "proto={proto} close={close_class} hs={handshake} rev={rev_packets}"
         );
-        let synced = SyncedSessionEntry {
+        let synced = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
             key: key_v4_19372(proto, 50000, 443),
             decision: decision_19372(),
             metadata: metadata_19372(false, None),

@@ -79,7 +79,7 @@ impl DeleteDropSweep {
     pub(in crate::afxdp) fn step(
         &mut self,
         sessions: &mut SessionTable,
-        shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+        shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
         session_map: SteeringMap<'_>,
         evicted_keys: &mut Vec<SessionKey>,
     ) -> usize {
@@ -104,7 +104,7 @@ impl DeleteDropSweep {
     pub(in crate::afxdp) fn step_with_nat(
         &mut self,
         sessions: &mut SessionTable,
-        shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+        shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
         session_map: SteeringMap<'_>,
         forwarding: &ForwardingState,
         now_ns: u64,
@@ -123,7 +123,7 @@ impl DeleteDropSweep {
     fn step_inner(
         &mut self,
         sessions: &mut SessionTable,
-        shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+        shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
         session_map: SteeringMap<'_>,
         nat_context: Option<(&ForwardingState, u64, u32)>,
         evicted_keys: &mut Vec<SessionKey>,
@@ -133,16 +133,12 @@ impl DeleteDropSweep {
         }
         self.stale.clear();
         let next = {
-            // One lock acquisition per PASS rather than per sweep. The pass is
-            // bounded, so the hold time is bounded with it — which the whole-
-            // table version could not say.
-            let shared = lock_shared_recover(shared_sessions);
             let stale = &mut self.stale;
             sessions.iter_with_origin_budgeted(
                 self.cursor,
                 DELETE_DROP_SWEEP_BUDGET,
                 |key, origin| {
-                    if origin.is_peer_synced() && !shared.contains_key(key) {
+                    if origin.is_peer_synced() && !shared_sessions.contains_key(key) {
                         stale.push(key.clone());
                     }
                 },

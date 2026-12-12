@@ -197,7 +197,7 @@ impl crate::afxdp::Coordinator {
                 // a poisoned mutex reported shared_sessions=0 in the RG
                 // activation line, which is the single most misleading number
                 // to get wrong during a failover post-mortem.
-                lock_shared_recover(&self.sessions.synced).len(),
+                self.sessions.synced.len(),
             );
             self.handle_activated_rgs(&activated_rgs, activated_epochs, &state, now_secs);
         }
@@ -225,7 +225,7 @@ impl crate::afxdp::Coordinator {
     fn handle_activated_rgs(
         &self,
         activated_rgs: &[i32],
-        activated_epochs: BTreeMap<i32, u32>,
+        _activated_epochs: BTreeMap<i32, u32>,
         current: &BTreeMap<i32, HAGroupRuntime>,
         now_secs: u64,
     ) {
@@ -257,15 +257,7 @@ impl crate::afxdp::Coordinator {
         // straddle a death or an id reuse and leave a worker refreshed but
         // not prewarmed (or shed-counted but pushed).
         let records = self.workers.records();
-        let live_commands = Self::collect_live_worker_commands(&records);
-        let live_prewarm_workers: Vec<crate::afxdp::shared_ops::DeferredPrewarmWorker> = records
-            .values()
-            .filter(|rec| !rec.is_dead())
-            .map(|rec| crate::afxdp::shared_ops::DeferredPrewarmWorker {
-                commands: Arc::clone(&rec.handle.commands),
-                runtime_atomics: Some(Arc::clone(&rec.handle.runtime_atomics)),
-            })
-            .collect();
+        let _live_commands = Self::collect_live_worker_commands(&records);
         for (worker_id, rec) in records.iter() {
             // Dead workers were already shed (and counted, Refresh share
             // included) by the collect above — skip without counting again.
@@ -330,13 +322,19 @@ impl crate::afxdp::Coordinator {
         // echo to an interface-NAT address is passed to the kernel
         // (userspace-xdp/src/lib.rs). So these phases sit on the
         // crash-takeover path either way.
+        // #18792 Phase 1 (P3): pass `worker_count = 0` so all synchronous
+        // in-request activation work (reverse synthesis, shared publication,
+        // split-RG/reverse BPF steering) runs identically while skipping eager
+        // per-worker `PrewarmKeys` fan-out. Takeover workers materialize lazily
+        // on packet hit from `ShardedSharedSessions` without draining 100k+
+        // prewarm commands.
         let prewarm_started = std::time::Instant::now();
         let prewarm_outcome = prewarm_reverse_synced_sessions_in_request(
             &self.sessions.synced,
             &self.sessions.nat,
             &self.sessions.forward_wire,
             &self.sessions.owner_rg_indexes,
-            live_commands.len(),
+            0,
             session_map,
             &self.forwarding,
             current,
@@ -346,8 +344,7 @@ impl crate::afxdp::Coordinator {
             now_secs,
         );
         let prewarm = prewarm_outcome.timings;
-        let deferred_keys = prewarm_outcome.deferred_keys;
-        let deferred_key_count = deferred_keys.len();
+        let deferred_key_count = prewarm_outcome.deferred_keys.len();
         let prewarm_elapsed = prewarm_started.elapsed();
         let mut republished = 0;
         let mut republish_elapsed = std::time::Duration::ZERO;
@@ -387,54 +384,9 @@ impl crate::afxdp::Coordinator {
             republish_elapsed.as_micros(),
             republished,
         );
-        // #18641 (B1): enqueue deferred per-worker key installs onto the single
-        // FIFO background executor, partitioned ONE job per activated RG so
-        // demoting RG2 in a multi-RG `[RG1, RG2]` activation never aborts
-        // still-active RG1. `update_ha_state` returns to Go without waiting for
-        // the per-worker fan-out; the background thread checks each job's
-        // `activated_epochs` (`Ordering::Acquire`) under each worker's queue
-        // lock before pushing each bounded `PrewarmKeys` chunk.
-        if !deferred_keys.is_empty() && !live_prewarm_workers.is_empty() {
-            let mut per_rg_keys: BTreeMap<i32, Vec<crate::afxdp::types::PrewarmKeyItem>> =
-                BTreeMap::new();
-            for item in deferred_keys {
-                per_rg_keys.entry(item.batch_rg_id).or_default().push(item);
-            }
-            for &rg_id in activated_rgs {
-                let Some(rg_keys) = per_rg_keys.remove(&rg_id) else {
-                    continue;
-                };
-                if rg_keys.is_empty() {
-                    continue;
-                }
-                let expected_epoch = activated_epochs.get(&rg_id).copied().unwrap_or_else(|| {
-                    self.rg_epochs[crate::afxdp::flow_cache::rg_epoch_index(rg_id)]
-                        .load(Ordering::Acquire)
-                });
-                let context = Arc::new(crate::afxdp::types::PrewarmBatchContext {
-                    activated_rgs: vec![rg_id],
-                    activated_epochs: vec![(rg_id, expected_epoch)],
-                    rg_epochs: crate::afxdp::types::RgEpochsHandle(Arc::clone(&self.rg_epochs)),
-                    rg_runtime: crate::afxdp::types::HaRuntimeHandle(Arc::clone(
-                        &self.ha.rg_runtime,
-                    )),
-                    shared: SharedSessionsHandle(Arc::clone(&self.sessions.synced)),
-                    unowned_local_authority: crate::afxdp::types::UnownedLocalAuthorityHandle(
-                        Arc::clone(&self.sessions.owner_rg_indexes.unowned_local_authority),
-                    ),
-                    live_served_clocks: crate::afxdp::types::LiveServedRegistryHandle(Arc::clone(
-                        &self.sessions.owner_rg_indexes.live_served_clocks,
-                    )),
-                });
-                self.deferred_prewarm
-                    .enqueue(crate::afxdp::ha::DeferredPrewarmJob {
-                        activated_rgs: vec![rg_id],
-                        deferred_keys: rg_keys,
-                        workers: live_prewarm_workers.clone(),
-                        context,
-                    });
-            }
-        }
+        // #18792 Phase 1 (P3): eager `DeferredPrewarmExecutor` / `PrewarmKeys`
+        // worker fan-out is removed; packets hit `ShardedSharedSessions` and
+        // materialize on the receiving worker on first packet.
         // #18621: clamp remaining TTL of peer-synced standby neighbor hints on
         // the newly-activated RGs' egress interfaces to the bounded 30 s
         // post-promotion grace window. First packets hit them immediately with

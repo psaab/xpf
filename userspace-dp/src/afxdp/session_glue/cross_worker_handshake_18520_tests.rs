@@ -156,7 +156,7 @@ fn pump(node: &mut Node) {
 }
 
 fn reverse_synced_entry(node: &Node, origin: SessionOrigin, handshake: u8, session_id: u64) -> SyncedSessionEntry {
-    SyncedSessionEntry {
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: node.reverse_key.clone(),
         decision: node.reverse_decision,
@@ -593,7 +593,7 @@ fn imported_opening_session_served_mid_stream_survives_opening_window_18520() {
     let mut node = fresh_node();
     let (fwd, rev) = (node.forward_key.clone(), node.reverse_key.clone());
     let t0 = node.t0;
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -734,8 +734,7 @@ fn imported_opening_session_held_on_standby_survives_takeover_service_18520() {
     };
     import(&mut a, t0);
     import(&mut b, t0);
-    let shared_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
-        Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
     let forwarding_here = std::cell::Cell::new(false);
     let rg_epoch = std::cell::Cell::new(0u32);

@@ -1602,7 +1602,7 @@ mod persistent_pressure_shed_17683_tests {
 
         // The epoch-driven production sweep removes the actual peer-synced
         // worker-table entry and releases that entry's recorded hold once.
-        let shared_sessions = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+        let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let mut sweep = crate::afxdp::session_glue::DeleteDropSweep::default();
         sweep.arm();
         let mut evicted = Vec::new();
@@ -1715,7 +1715,7 @@ mod persistent_pressure_shed_17683_tests {
             .next()
             .and_then(|shed| shed.persistent_lease_hold);
 
-        let shared_sessions = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+        let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let shared_nat_sessions = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
         let shared_forward_wire_sessions =
             std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));

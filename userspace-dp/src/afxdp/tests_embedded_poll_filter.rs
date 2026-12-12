@@ -773,7 +773,7 @@ fn same_family_icmp_quote_uses_read_only_plain_probe_9990() {
         .expect("same-family quote entry installed");
     let forwarding = build_forwarding_state(&nat_snapshot());
     let neighbors = Arc::new(ShardedNeighborMap::new());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
 
@@ -840,10 +840,10 @@ fn embedded_icmp_nat_match_uses_shared_nat_session_for_ipv4() {
         IpAddr::V4(client_ip),
         [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
 
-    let entry = SyncedSessionEntry {
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: SessionKey {
         addr_family: libc::AF_INET as u8,
@@ -1018,7 +1018,7 @@ fn embedded_icmp_nat_match_translates_redirect_v4() {
         IpAddr::V4(client_ip),
         [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
 
@@ -1156,7 +1156,7 @@ fn embedded_icmp_nat_match_ignores_non_error_echo() {
     let mut sessions = SessionTable::new();
     let forwarding = ForwardingState::default();
     let neighbors = Arc::new(ShardedNeighborMap::new());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
 
@@ -1434,7 +1434,7 @@ fn poll_descriptor_embedded_icmp_reversal_reachable_on_flowless_path_5690_impl_w
         IpAddr::V4(client_ip),
         [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -3977,7 +3977,7 @@ fn nat64_embedded_icmp_error_uses_fabric_zone_routing_domain_13647() {
     );
 
     let neighbors = Arc::new(ShardedNeighborMap::new());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let owner_indexes = SharedSessionOwnerRgIndexes::default();
@@ -7350,7 +7350,7 @@ fn embedded_icmp_outbound_snat_marker_scoping_6474() {
     let meta = icmp_err_meta_v4();
     let forwarding = build_forwarding_state(&nat_snapshot());
     let neighbors = Arc::new(ShardedNeighborMap::new());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
 
@@ -7674,7 +7674,7 @@ fn embedded_icmp_outer_dst_mismatch_no_match_v4_14665() {
     let meta = icmp_err_meta_v4();
     let forwarding = build_forwarding_state(&nat_snapshot());
     let neighbors = Arc::new(ShardedNeighborMap::new());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
 
@@ -7802,7 +7802,7 @@ fn embedded_icmp_outer_dst_mismatch_no_match_inbound_v4_14665() {
     let meta = icmp_err_meta_v4();
     let forwarding = build_forwarding_state(&nat_snapshot());
     let neighbors = Arc::new(ShardedNeighborMap::new());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
 
@@ -7885,7 +7885,7 @@ fn embedded_icmp_outer_dst_mismatch_no_match_v6_14665() {
     let snat_v6: Ipv6Addr = "2001:559:8585:80::8".parse().expect("snat");
     let forwarding = build_forwarding_state(&nat_snapshot());
     let neighbors = Arc::new(ShardedNeighborMap::new());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
 
@@ -7997,7 +7997,7 @@ fn embedded_icmp_composed_snat_dnat_outbound_renat_v4_14665() {
     let meta = icmp_err_meta_v4();
     let forwarding = build_forwarding_state(&nat_snapshot());
     let neighbors = Arc::new(ShardedNeighborMap::new());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
 
@@ -8095,7 +8095,7 @@ fn embedded_icmp_composed_snat_dnat_outbound_renat_v6_14665() {
     let backend_v6: Ipv6Addr = "2001:db8:4::50".parse().expect("backend");
     let forwarding = build_forwarding_state(&nat_snapshot());
     let neighbors = Arc::new(ShardedNeighborMap::new());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
 
@@ -8291,7 +8291,7 @@ fn run_pptp_control_reply_policy_case(policy_denied: bool) {
     let mirror_targets = MirrorTargetMap::default();
     let ha_state = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -8612,7 +8612,7 @@ fn poll_descriptor_policy_deny_keys_logical_ingress_zone_3021() {
     let mirror_targets = MirrorTargetMap::default();
     let ha_state = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -8828,7 +8828,7 @@ fn poll_descriptor_input_filter_discard_drops_and_logs() {
     let mirror_targets = MirrorTargetMap::default();
     let ha_state = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -9012,7 +9012,7 @@ fn poll_descriptor_session_hit_rechecks_dscp_input_filter() {
     let mirror_targets = MirrorTargetMap::default();
     let ha_state = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -9263,7 +9263,7 @@ fn poll_descriptor_lo0_filter_discard_drops_without_reinject() {
     let mirror_targets = MirrorTargetMap::default();
     let ha_state = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -9462,7 +9462,7 @@ fn poll_descriptor_lo0_filter_drops_cached_local_delivery_session_hit() {
     let mirror_targets = MirrorTargetMap::default();
     let ha_state = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -9569,7 +9569,7 @@ fn poll_descriptor_lo0_filter_drops_cached_local_delivery_session_hit() {
         PROTO_TCP,
         TCP_FLAG_SYN,
     ));
-    let shared_entry = SyncedSessionEntry {
+    let shared_entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: flow_key.clone(),
     decision: local_decision,
@@ -9798,7 +9798,7 @@ fn input_filter_discard_drops_the_embedded_icmp_reversal_7359() {
         IpAddr::V4(client_ip),
         [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -10134,7 +10134,7 @@ fn input_filter_count_term_advances_for_the_embedded_icmp_reversal_7359() {
         IpAddr::V4(client_ip),
         [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -10533,7 +10533,7 @@ fn gre_decapped_embedded_icmp_reversal_reads_the_inner_frame_8271() {
         IpAddr::V4(client_ip),
         [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -10964,7 +10964,7 @@ fn poll_descriptor_embedded_icmp_reversal_reachable_for_pure_dnat_9030() {
         IpAddr::V4(client_ip),
         [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -11225,10 +11225,10 @@ fn embedded_icmp_resolves_a_translated_gre_tunnel_9031() {
         IpAddr::V4(client_ip),
         [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
 
-    let entry = SyncedSessionEntry {
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: SessionKey {
         addr_family: libc::AF_INET as u8,
@@ -11399,10 +11399,10 @@ fn embedded_icmp_does_not_resolve_a_different_gre_tunnel_9031() {
         IpAddr::V4(client_ip),
         [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
 
-    let mut entry = SyncedSessionEntry {
+    let mut entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: SessionKey {
         addr_family: libc::AF_INET as u8,
@@ -11797,7 +11797,7 @@ fn install_pptp_association_9298(
 
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 fn publish_pptp_gre_session_9298(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     client: IpAddr,
@@ -11806,7 +11806,7 @@ fn publish_pptp_gre_session_9298(
     handle: u32,
     egress_ifindex: i32,
 ) -> SharedSessionOwnerRgIndexes {
-    let entry = SyncedSessionEntry {
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: SessionKey {
         addr_family: if client.is_ipv4() {
@@ -11940,7 +11940,7 @@ fn embedded_icmp_resolves_a_pptp_call_v4_9298() {
         IpAddr::V4(client_ip),
         [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = publish_pptp_gre_session_9298(
@@ -12021,7 +12021,7 @@ fn embedded_icmp_resolves_a_pptp_call_v6_9298() {
         install_pptp_association_9298(&mut sessions, IpAddr::V6(client_v6), IpAddr::V6(server_v6));
     let forwarding = build_forwarding_state(&nat_snapshot());
     let neighbors = Arc::new(ShardedNeighborMap::new());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = publish_pptp_gre_session_9298(
@@ -12097,7 +12097,7 @@ fn embedded_icmp_does_not_cross_pptp_calls_9298() {
         install_pptp_association_9298(&mut sessions, IpAddr::V4(client_ip), IpAddr::V4(server_ip));
     let forwarding = build_forwarding_state(&nat_snapshot());
     let neighbors = Arc::new(ShardedNeighborMap::new());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = publish_pptp_gre_session_9298(
@@ -12652,7 +12652,7 @@ fn n9901_floor_fixture() -> (
     SessionTable,
     ForwardingState,
     Arc<ShardedNeighborMap>,
-    Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    Arc<crate::afxdp::ShardedSharedSessions>,
     Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
 ) {
@@ -12693,7 +12693,7 @@ fn n9901_floor_fixture() -> (
         IpAddr::V4(client_ip),
         [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     assert!(sessions.install_with_protocol(
@@ -13412,7 +13412,7 @@ fn poll_descriptor_untranslated_v4_error_admission_knob_impl(
         IpAddr::V4(client_ip),
         [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -13941,7 +13941,7 @@ fn poll_descriptor_untranslated_ptb_v6_admitted_10286_impl(
         IpAddr::V6(client_ip),
         [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -14307,7 +14307,7 @@ fn poll_descriptor_quoted_reply_frag_needed_reaches_server_10672_impl() {
         IpAddr::V4(server_ip),
         [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -14686,7 +14686,7 @@ fn poll_descriptor_quoted_reply_ptb_v6_reaches_server_10672() {
         IpAddr::V6(server_ip),
         [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -14994,7 +14994,7 @@ fn rx_and_post_admission_source_learns_cannot_overwrite_live_v6_neighbor_13644()
         let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
         let neighbor_key = (24, IpAddr::V6(source));
         dynamic_neighbors.insert(neighbor_key, NeighborEntry { mac: old_mac });
-        let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();

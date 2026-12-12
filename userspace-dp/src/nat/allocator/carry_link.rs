@@ -487,15 +487,16 @@ impl PortAllocator {
         }
     }
 
-    /// Best-effort carry propagation for a full `u128` holder mask (e.g.
-    /// `restore_displaced`). Must be called with `self.live` write guard held
-    /// and NO flow shard guard held.
+    /// Best-effort carry propagation for a full `(holders, shared_held)` holder
+    /// set (e.g. `restore_displaced`). Must be called with `self.live` write
+    /// guard held and NO flow shard guard held.
     pub(super) fn propagate_carry_reserve_mask_locked(
         &self,
         live: &mut PortAllocatorLiveState,
         flow: SourceNatFlowKey,
         alloc: LiveAllocation,
         holder_mask: u128,
+        shared_held: bool,
         now_ns: u64,
     ) {
         let persistent_info = resolve_carry_persistent_info(live, alloc);
@@ -504,7 +505,7 @@ impl PortAllocator {
             return;
         }
         for (target, index_map, mode) in targets {
-            if holder_mask == 0 {
+            if holder_mask == 0 && !shared_held {
                 let _ = apply_single_target_reserve(
                     &target,
                     &index_map,
@@ -518,6 +519,20 @@ impl PortAllocator {
                     ReserveQuarantinePolicy::ExemptSynced,
                 );
             } else {
+                if shared_held {
+                    let _ = apply_single_target_reserve(
+                        &target,
+                        &index_map,
+                        &mode,
+                        flow,
+                        alloc,
+                        NatHolder::SharedAuthority,
+                        persistent_info,
+                        now_ns,
+                        CarryPropagation::BestEffort,
+                        ReserveQuarantinePolicy::ExemptSynced,
+                    );
+                }
                 for worker in 0..MAX_NAT_HOLDER_WORKERS {
                     if holder_mask & (1u128 << worker) == 0 {
                         continue;
@@ -589,7 +604,7 @@ impl PortAllocator {
             return;
         }
         for (target, _, _) in targets {
-            if displaced.holders == 0 {
+            if displaced.is_empty() {
                 target.release_flow_matching_mode(
                     flow,
                     displaced.translated,
@@ -598,6 +613,15 @@ impl PortAllocator {
                     NatHolder::Untracked,
                 );
             } else {
+                if displaced.shared_held {
+                    target.release_flow_matching_mode(
+                        flow,
+                        displaced.translated,
+                        Some(displaced.address_only),
+                        now_ns,
+                        NatHolder::SharedAuthority,
+                    );
+                }
                 for worker in 0..MAX_NAT_HOLDER_WORKERS {
                     if displaced.holders & (1u128 << worker) == 0 {
                         continue;

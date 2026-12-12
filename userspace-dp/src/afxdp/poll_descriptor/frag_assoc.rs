@@ -1891,9 +1891,10 @@ pub(in crate::afxdp) fn retry_flowless_fragment_nat(
 /// Plain outbound traffic from a translated target therefore has no matching
 /// session and remains forwardable.
 #[inline]
-pub(super) fn session_gated_reverse_fragment_requires_nat_translation(
+pub(in crate::afxdp) fn session_gated_reverse_fragment_requires_nat_translation(
     forwarding: &crate::afxdp::ForwardingState,
     sessions: &crate::session::SessionTable,
+    shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     l3_flow: &SessionFlow,
     meta: UserspaceDpMeta,
     now_ns: u64,
@@ -1904,14 +1905,23 @@ pub(super) fn session_gated_reverse_fragment_requires_nat_translation(
         meta.protocol,
         meta.addr_family,
     );
-    sessions.reverse_nat_fragment_requires_translation(
+    if sessions.reverse_nat_fragment_requires_translation(
         &reply_key,
         l3_flow.forward_key.routing_domain,
         now_ns,
         |egress_ifindex| {
             crate::afxdp::forwarding::egress_routing_domain(forwarding, egress_ifindex)
         },
-    )
+    ) {
+        return true;
+    }
+    // #18792: split-RSS non-first reply fragments landing on a worker that has
+    // not lazily materialized the peer-synced NAT session fall back to the
+    // node-shared sharded L3 reverse-NAT count index so they fail closed instead
+    // of leaking untranslated.
+    shared_owner_rg_indexes
+        .l3_reverse_counts
+        .contains_reply(&reply_key)
 }
 
 #[cfg(test)]

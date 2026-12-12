@@ -109,7 +109,7 @@ fn peer_forward(v6: bool, origin: SessionOrigin) -> SyncedSessionEntry {
     };
     let mut metadata = crate::afxdp::testfx::test_metadata();
     metadata.owner_rg_id = RG;
-    SyncedSessionEntry {
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: SessionKey {
             addr_family: family,
@@ -151,7 +151,7 @@ fn peer_forward(v6: bool, origin: SessionOrigin) -> SyncedSessionEntry {
 struct Fixture {
     forwarding: ForwardingState,
     sessions: SessionTable,
-    shared: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared: Arc<crate::afxdp::ShardedSharedSessions>,
     shared_nat: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     indexes: SharedSessionOwnerRgIndexes,
@@ -196,7 +196,7 @@ fn fixture(v6: bool) -> Fixture {
     let mut fx = Fixture {
         forwarding,
         sessions: epoch_table(),
-        shared: Arc::new(Mutex::new(FastMap::default())),
+        shared: std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
         shared_nat: Arc::new(Mutex::new(FastMap::default())),
         shared_forward_wire: Arc::new(Mutex::new(FastMap::default())),
         indexes: SharedSessionOwnerRgIndexes::default(),
@@ -444,7 +444,7 @@ fn assert_local_row_not_revived(v6: bool) {
     let mut fx = Fixture {
         forwarding: forwarding(),
         sessions: SessionTable::new(),
-        shared: Arc::new(Mutex::new(FastMap::default())),
+        shared: std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
         shared_nat: Arc::new(Mutex::new(FastMap::default())),
         shared_forward_wire: Arc::new(Mutex::new(FastMap::default())),
         indexes: SharedSessionOwnerRgIndexes::default(),

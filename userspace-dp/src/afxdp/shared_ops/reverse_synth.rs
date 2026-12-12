@@ -363,7 +363,14 @@ pub(in crate::afxdp) fn synthesized_synced_reverse_entry_in_table(
     );
     let metadata = reverse.metadata;
     Some(SyncedSessionEntry {
-        sibling_last_seen_ns: 0, last_served_ns: 0,
+        sibling_last_seen_ns: 0,
+        last_served_ns: 0,
+        created_ns: entry.created_ns,
+        last_activity_ns: entry.last_activity_ns,
+        first_held_ns: entry.first_held_ns,
+        expires_after_ns: entry.expires_after_ns,
+        seen_rg_epoch: entry.seen_rg_epoch,
+        materialized_workers: 0,
         key: reverse_key,
         decision: reverse.decision,
         metadata,
@@ -790,7 +797,7 @@ pub(in crate::afxdp) fn reverse_resolution_for_session_in_table_gated(
 pub(in crate::afxdp) fn install_reverse_session_from_forward_match(
     sessions: &mut SessionTable,
     session_map: SteeringMap<'_>,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
@@ -860,8 +867,8 @@ pub(in crate::afxdp) fn install_reverse_session_from_forward_match(
                     forward_nat,
                 )
             } else {
-                let shared = lock_shared_recover(shared_sessions);
-                shared.get(&forward_key).and_then(|f| {
+                shared_sessions.with_entry(&forward_key, |entry| {
+                    let f = entry?;
                     if f.decision.nat != forward_nat {
                         return None;
                     }
@@ -910,7 +917,17 @@ pub(in crate::afxdp) fn install_reverse_session_from_forward_match(
         {
             SESSION_PUBLISH_ERRORS_SHARED.fetch_add(1, Ordering::Relaxed);
         }
-        let reverse_entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: reverse_key.clone(),
+        let reverse_entry = SyncedSessionEntry {
+            sibling_last_seen_ns: 0,
+            last_served_ns: 0,
+            created_ns: now_ns,
+            last_activity_ns: now_ns,
+            first_held_ns: 0,
+            expires_after_ns: u64::from(sessions.timeout_secs_for(reverse_key))
+                .saturating_mul(1_000_000_000),
+            seen_rg_epoch: 0,
+            materialized_workers: 0,
+            key: reverse_key.clone(),
         decision: reverse.decision,
         metadata: reverse.metadata.clone(),
         leak_incarnation: reverse_leak_incarnation,

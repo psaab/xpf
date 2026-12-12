@@ -131,7 +131,7 @@ fn make_forward_entry_19315(
     metadata.is_reverse = false;
     metadata.inactivity_timeout_ns = Some(60 * SEC);
     let protocol = key.protocol;
-    SyncedSessionEntry {
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         key,
         decision: SessionDecision {
             resolution: test_resolution(),
@@ -280,10 +280,14 @@ fn small_pat_pool_survives_stop_inner_and_replay_without_post_60s_collision_1931
     );
 
     // Worker-generation teardown (reused Arc<PortAllocator> retained in `forwarding`).
+    // #18792 (P4): `stop_inner(false)` stamps `NatHolder::SharedAuthority` on
+    // preserved forward rows BEFORE retiring outgoing worker bits, so Flow A's
+    // port stays continuously occupied across worker respawn with zero
+    // unreserved window.
     coord.stop_inner(false);
     assert!(
-        !pool_alloc.debug_is_port_occupied(0, port_a),
-        "fixture: stop_inner(false) must retire outgoing worker holder bits (#7092)"
+        pool_alloc.debug_is_port_occupied(0, port_a),
+        "#18792 (P4): stop_inner(false) preserves Flow A's port via NatHolder::SharedAuthority"
     );
 
     // Bring-up: reinstall reused forwarding, replay preserved sessions, drain worker queue.
@@ -456,8 +460,8 @@ fn small_nat64_pool_survives_stop_inner_and_replay_without_post_60s_collision_19
 
     coord.stop_inner(false);
     assert!(
-        !nat64_alloc.debug_is_port_occupied(0, port_a),
-        "fixture: stop_inner(false) must retire outgoing worker holder bit on plain-PAT NAT64"
+        nat64_alloc.debug_is_port_occupied(0, port_a),
+        "#18792 (P4): stop_inner(false) preserves plain-PAT NAT64 Flow A's port via NatHolder::SharedAuthority"
     );
 
     coord.forwarding = forwarding.clone();
@@ -563,17 +567,15 @@ fn small_nat64_pool_survives_stop_inner_and_replay_without_post_60s_collision_19
         &entry_bib,
     );
     coord_bib.stop_inner(false);
-    assert_eq!(bib_alloc.live_flow_count(), 0);
+    assert_eq!(
+        bib_alloc.live_flow_count(),
+        1,
+        "#18792 (P4): stop_inner(false) preserves NAT64 BIB Flow A via NatHolder::SharedAuthority"
+    );
     let bib_after_stop = bib_alloc
         .debug_persistent_lease_for_flow(&flow_a, crate::nat::PersistentNatPermit::AnyRemoteHost)
         .expect("NAT64 BIB lease survives generation teardown");
-    assert_eq!(bib_after_stop.active_flows, 0);
-    assert!(
-        bib_after_stop.expires_at_ns >= t0 + 300 * SEC,
-        "NAT64 BIB lease must complete with real monotonic expires_at_ns >= t0 + 300s \
-         (got {}, t0={t0})",
-        bib_after_stop.expires_at_ns
-    );
+    assert_eq!(bib_after_stop.active_flows, 1);
     coord_bib.forwarding = fwd_bib.clone();
     let q_bib = Arc::new(crate::afxdp::WorkerCommandQueue::new());
     let cqs_bib =
@@ -659,7 +661,10 @@ fn small_pat_pool_pre_drain_reearn_promote_preserves_allocator_ownership_19315()
     );
 
     coord.stop_inner(false);
-    assert!(!pool_alloc.debug_is_port_occupied(0, port_a));
+    assert!(
+        pool_alloc.debug_is_port_occupied(0, port_a),
+        "#18792 (P4): stop_inner(false) preserves Flow A's port via NatHolder::SharedAuthority"
+    );
 
     coord.forwarding = forwarding.clone();
     let worker_queue = Arc::new(crate::afxdp::WorkerCommandQueue::new());
@@ -803,12 +808,9 @@ fn small_persistent_pool_survives_stop_inner_and_reearn_19315() {
     let after_stop = pool_alloc
         .debug_persistent_lease_for_flow(&flow_key, crate::nat::PersistentNatPermit::AnyRemoteHost)
         .expect("persistent lease must survive generation teardown");
-    assert_eq!(after_stop.active_flows, 0);
-    assert!(
-        after_stop.expires_at_ns >= t0 + 60 * SEC,
-        "#19315: persistent lease completion during generation teardown must anchor \
-         expires_at_ns >= t0 + 60s (got {}, t0={t0})",
-        after_stop.expires_at_ns
+    assert_eq!(
+        after_stop.active_flows, 1,
+        "#18792 (P4): stop_inner(false) preserves persistent flow via NatHolder::SharedAuthority"
     );
     assert!(pool_alloc.debug_is_port_occupied(0, port_a));
 

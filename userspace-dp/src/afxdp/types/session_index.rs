@@ -1079,6 +1079,30 @@ impl UnownedLocalAuthorityIndex {
             .store(keys.len(), std::sync::atomic::Ordering::Release);
     }
 
+    /// #18792: clear and mark all re-earnable local-authority rows across all
+    /// 64 shards of `ShardedSharedSessions`, locking at most one shard at a
+    /// time in canonical `shared_sessions[s] -> unowned_local_authority` order.
+    pub(in crate::afxdp) fn mark_all_local_across_shards(
+        &self,
+        synced: &crate::afxdp::shared_ops::ShardedSharedSessions,
+    ) {
+        {
+            let mut keys = crate::afxdp::shared_ops::lock_shared_recover(&self.keys);
+            keys.clear();
+            self.count.store(0, std::sync::atomic::Ordering::Release);
+        }
+        synced.for_each_shard(|_, shard| {
+            let mut keys = crate::afxdp::shared_ops::lock_shared_recover(&self.keys);
+            for (key, entry) in shard {
+                if entry.origin.is_reearnable_local_authority() {
+                    keys.insert(key.clone());
+                }
+            }
+            self.count
+                .store(keys.len(), std::sync::atomic::Ordering::Release);
+        });
+    }
+
     pub(in crate::afxdp) fn mark_key_under_shared_lock(&self, key: &SessionKey) {
         let mut keys = crate::afxdp::shared_ops::lock_shared_recover(&self.keys);
         if keys.insert(key.clone()) {
@@ -1111,6 +1135,113 @@ impl UnownedLocalAuthorityIndex {
     #[cfg(test)]
     pub(in crate::afxdp) fn len(&self) -> usize {
         self.count.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// #18792: 16-way sharded node-wide count of live forward NAT sessions by
+/// normalized L3 reverse key (`protocol = 0` bucket -> per-real-protocol count).
+///
+/// Maintained in `publish_shared_session_inner` and `remove_shared_session_if`
+/// (and cleared in `SharedSessionOwnerRgIndexes::clear`) so a worker that has
+/// NOT eagerly materialized a peer-synced NAT session can still fail-closed on
+/// split-RSS non-first reply fragments in
+/// `session_gated_reverse_fragment_requires_nat_translation` without locking
+/// or scanning `shared_sessions`. Fast path is a single `AtomicUsize` load
+/// (`total == 0` -> zero locks).
+pub(in crate::afxdp) struct SharedL3ReverseCounts {
+    shards: crate::sharded::ShardedMap<
+        crate::session::L3ReverseKey,
+        Mutex<FastMap<crate::session::L3ReverseKey, FastMap<u8, u32>>>,
+        16,
+    >,
+    total: crate::sharded::PaddedShard<std::sync::atomic::AtomicUsize>,
+}
+
+impl Default for SharedL3ReverseCounts {
+    fn default() -> Self {
+        Self {
+            shards: crate::sharded::ShardedMap::new(),
+            total: crate::sharded::PaddedShard::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl SharedL3ReverseCounts {
+    pub(in crate::afxdp) fn insert(&self, key: crate::session::L3ReverseKey) {
+        let index_key = crate::session::l3_reverse_fragment_index_key(key);
+        let mut shard = crate::afxdp::shared_ops::lock_shared_recover(
+            self.shards.shard_for(&index_key).get(),
+        );
+        let count = shard
+            .entry(index_key)
+            .or_default()
+            .entry(key.protocol)
+            .or_insert(0);
+        *count = count.saturating_add(1);
+        self.total
+            .get()
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(in crate::afxdp) fn remove(&self, key: crate::session::L3ReverseKey) {
+        if self.total.get().load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return;
+        }
+        let index_key = crate::session::l3_reverse_fragment_index_key(key);
+        let mut shard = crate::afxdp::shared_ops::lock_shared_recover(
+            self.shards.shard_for(&index_key).get(),
+        );
+        let mut removed = false;
+        let mut empty_outer = false;
+        if let Some(protos) = shard.get_mut(&index_key) {
+            if let Some(count) = protos.get_mut(&key.protocol) {
+                removed = true;
+                if *count <= 1 {
+                    protos.remove(&key.protocol);
+                } else {
+                    *count -= 1;
+                }
+            }
+            empty_outer = protos.is_empty();
+        }
+        if empty_outer {
+            shard.remove(&index_key);
+        }
+        if removed {
+            self.total
+                .get()
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    /// True if any live shared forward NAT session matches `reply_key` (with
+    /// native-shim protocol `255` matching any real protocol in the bucket).
+    #[inline]
+    pub(in crate::afxdp) fn contains_reply(&self, reply_key: &crate::session::L3ReverseKey) -> bool {
+        if self.total.get().load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return false;
+        }
+        let index_key = crate::session::l3_reverse_fragment_index_key(*reply_key);
+        let shard = crate::afxdp::shared_ops::lock_shared_recover(
+            self.shards.shard_for(&index_key).get(),
+        );
+        let Some(protos) = shard.get(&index_key) else {
+            return false;
+        };
+        if reply_key.protocol == 255 {
+            !protos.is_empty()
+        } else {
+            protos.contains_key(&reply_key.protocol)
+        }
+    }
+
+    pub(in crate::afxdp) fn clear(&self) {
+        for shard in self.shards.shards() {
+            crate::afxdp::shared_ops::lock_shared_recover(shard.get()).clear();
+        }
+        self.total
+            .get()
+            .store(0, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1164,6 +1295,9 @@ pub(in crate::afxdp) struct SharedSessionOwnerRgIndexes {
     /// workers' single-writer atomic slots into the authoring worker's Close
     /// delta and RT_FLOW SESSION_CLOSE harvest.
     pub(in crate::afxdp) session_counters: Arc<crate::session::SessionCounterRegistry>,
+    /// #18792: sharded L3 reverse-NAT presence counts for split-RSS non-first
+    /// reply fragments when a worker has not lazily materialized the session.
+    pub(in crate::afxdp) l3_reverse_counts: Arc<SharedL3ReverseCounts>,
 }
 
 /// #19147: what the shared store needs to release coordinator steering claims.
@@ -1249,6 +1383,7 @@ impl Default for SharedSessionOwnerRgIndexes {
             unowned_local_authority: Arc::new(UnownedLocalAuthorityIndex::default()),
             live_served_clocks: Arc::new(crate::session::LiveServedRegistry::default()),
             session_counters: Arc::new(crate::session::SessionCounterRegistry::default()),
+            l3_reverse_counts: Arc::new(SharedL3ReverseCounts::default()),
         }
     }
 }
@@ -1261,33 +1396,34 @@ impl SharedSessionOwnerRgIndexes {
     /// teardown is precisely the divergence they cannot represent.
     pub(in crate::afxdp) fn clear(
         &self,
-        shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+        shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
         shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     ) {
-        // Keep the primary map and bare-tuple index paired under the same
-        // lock order used by publish, removal, and close validation.
-        let mut sessions = crate::afxdp::shared_ops::lock_shared_recover(shared_sessions);
-        let mut bare_tuple_sessions =
-            crate::afxdp::shared_ops::lock_shared_recover(&self.bare_tuple_sessions);
-        let mut served_aliases =
-            crate::afxdp::shared_ops::lock_shared_recover(&self.served_aliases);
-        sessions.clear();
-        bare_tuple_sessions.clear();
-        drop(bare_tuple_sessions);
-        served_aliases.clear();
-        drop(served_aliases);
-        crate::afxdp::shared_ops::lock_shared_recover(&self.session_id_keys).clear();
-        self.unowned_local_authority.clear_under_shared_lock();
-        self.live_served_clocks.clear();
-        self.session_counters.clear();
-        // #19147: every coordinator claim stood for a shared entry just
-        // cleared. Retire them all (no BPF delete; the rows linger unowned, as
-        // `retire_workers` leaves worker rows), still under the shared lock so
-        // a publisher waiting on it claims only after this.
-        if let Some(steering) = self.coordinator_steering.get() {
-            steering.owners.retire_coordinator();
-        }
-        drop(sessions);
+        // Keep the primary map (all 64 shards in ascending order) and
+        // secondary indexes paired under the same lock order used by publish,
+        // removal, and close validation.
+        shared_sessions.clear_all_locked_with(|| {
+            let mut bare_tuple_sessions =
+                crate::afxdp::shared_ops::lock_shared_recover(&self.bare_tuple_sessions);
+            let mut served_aliases =
+                crate::afxdp::shared_ops::lock_shared_recover(&self.served_aliases);
+            bare_tuple_sessions.clear();
+            drop(bare_tuple_sessions);
+            served_aliases.clear();
+            drop(served_aliases);
+            crate::afxdp::shared_ops::lock_shared_recover(&self.session_id_keys).clear();
+            self.unowned_local_authority.clear_under_shared_lock();
+            self.live_served_clocks.clear();
+            self.session_counters.clear();
+            self.l3_reverse_counts.clear();
+            // #19147: every coordinator claim stood for a shared entry just
+            // cleared. Retire them all (no BPF delete; the rows linger unowned, as
+            // `retire_workers` leaves worker rows), still under the shared locks so
+            // a publisher waiting on them claims only after this.
+            if let Some(steering) = self.coordinator_steering.get() {
+                steering.owners.retire_coordinator();
+            }
+        });
         let mut wire_sessions =
             crate::afxdp::shared_ops::lock_shared_recover(shared_forward_wire_sessions);
         let mut stage_counts_wire =

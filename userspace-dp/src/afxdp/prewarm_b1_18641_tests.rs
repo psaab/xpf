@@ -76,6 +76,78 @@ fn set_ha(coordinator: &Coordinator, rg1_active: bool, rg2_active: bool) {
         .expect("update_ha_state");
 }
 
+/// #18792 (P3): `update_ha_state` no longer eagerly enqueues `DeferredPrewarmJob`
+/// onto `coordinator.deferred_prewarm`. Unit cells in this file that explicitly
+/// pin `DeferredPrewarmExecutor` + `WorkerCommand::PrewarmKeys` invariants call
+/// this helper to collect the activated RG(s)' deferred keys and enqueue them
+/// onto `coordinator.deferred_prewarm` directly.
+fn enqueue_deferred_prewarm_for_test(coordinator: &Coordinator, activated_rgs: &[i32]) {
+    let worker_records = coordinator.workers.records();
+    let workers: Vec<crate::afxdp::shared_ops::DeferredPrewarmWorker> = worker_records
+        .values()
+        .map(|rec| crate::afxdp::shared_ops::DeferredPrewarmWorker {
+            commands: Arc::clone(&rec.handle.commands),
+            runtime_atomics: Some(Arc::clone(&rec.handle.runtime_atomics)),
+        })
+        .collect();
+    if workers.is_empty() {
+        return;
+    }
+    let current = coordinator.ha.rg_runtime.load_full();
+    let now_secs = monotonic_nanos() / 1_000_000_000;
+    for &rg_id in activated_rgs {
+        let single_rg = [rg_id];
+        let outcome = crate::afxdp::shared_ops::prewarm_reverse_synced_sessions_in_request(
+            &coordinator.sessions.synced,
+            &coordinator.sessions.nat,
+            &coordinator.sessions.forward_wire,
+            &coordinator.sessions.owner_rg_indexes,
+            workers.len(),
+            SteeringMap::unshared_for_test(-1),
+            &coordinator.forwarding,
+            current.as_ref(),
+            coordinator.dynamic_neighbors_ref(),
+            &coordinator.rg_epochs,
+            &single_rg,
+            now_secs,
+        );
+        if outcome.deferred_keys.is_empty() {
+            continue;
+        }
+        let slot = if rg_id > 0 && (rg_id as usize) < crate::afxdp::MAX_RG_EPOCHS {
+            rg_id as usize
+        } else {
+            0
+        };
+        let ep = coordinator.rg_epochs[slot].load(Ordering::Acquire);
+        let context = Arc::new(crate::afxdp::types::PrewarmBatchContext {
+            activated_rgs: vec![rg_id],
+            activated_epochs: vec![(rg_id, ep)],
+            rg_epochs: crate::afxdp::types::RgEpochsHandle(Arc::clone(&coordinator.rg_epochs)),
+            rg_runtime: crate::afxdp::types::HaRuntimeHandle(Arc::clone(
+                &coordinator.ha.rg_runtime,
+            )),
+            shared: crate::afxdp::types::SharedSessionsHandle(Arc::clone(
+                &coordinator.sessions.synced,
+            )),
+            unowned_local_authority: crate::afxdp::types::UnownedLocalAuthorityHandle(Arc::clone(
+                &coordinator.sessions.owner_rg_indexes.unowned_local_authority,
+            )),
+            live_served_clocks: crate::afxdp::types::LiveServedRegistryHandle(Arc::clone(
+                &coordinator.sessions.owner_rg_indexes.live_served_clocks,
+            )),
+        });
+        coordinator
+            .deferred_prewarm
+            .enqueue(crate::afxdp::ha::deferred_prewarm::DeferredPrewarmJob {
+                activated_rgs: vec![rg_id],
+                deferred_keys: outcome.deferred_keys,
+                workers: workers.clone(),
+                context,
+            });
+    }
+}
+
 fn drain_worker(
     coordinator: &Coordinator,
     queue: &Arc<crate::afxdp::WorkerCommandQueue>,
@@ -164,23 +236,24 @@ fn b1_at_reply_queues_zero_upserts_and_preserves_in_request_steering_and_reverse
             );
         }
 
-        // Resume background FIFO executor: PrewarmKeys arrives and installs both halves.
+        // #18792 (P3): activation queues ZERO PrewarmKeys and ZERO UpsertSynced
+        // even after `wait_idle_for_test()`; workers materialize lazily on packet hit.
         coordinator.deferred_prewarm.resume_for_test();
         coordinator.deferred_prewarm.wait_idle_for_test();
         for (idx, q) in queues.iter().enumerate() {
             assert!(
-                q.lock().expect("q").iter().all(|c| c.synced_upsert().is_none()),
-                "deferred prewarm must push PrewarmKeys, never per-entry UpsertSynced"
+                q.lock()
+                    .expect("q")
+                    .iter()
+                    .all(|c| c.synced_upsert().is_none() && c.prewarm_keys().is_none()),
+                "#18792 (P3): activation must push zero UpsertSynced and zero PrewarmKeys to worker {idx}"
             );
             let mut table = SessionTable::new();
             drain_worker(&coordinator, q, idx as u32, &mut table);
             assert!(
-                table.entry_with_origin(&forward).is_some(),
-                "worker {idx} must install forward from deferred PrewarmKeys"
-            );
-            assert!(
-                table.entry_with_origin(&reverse).is_some(),
-                "worker {idx} must install reverse from deferred PrewarmKeys"
+                table.entry_with_origin(&forward).is_none()
+                    && table.entry_with_origin(&reverse).is_none(),
+                "worker {idx} must remain empty until lazy first-packet materialization"
             );
         }
     }
@@ -260,6 +333,7 @@ fn b1_epoch_fence_demote_between_reply_and_job_prevents_install_after_demote_186
     // the deferred job starts.
     coordinator.deferred_prewarm.pause_for_test();
     set_ha(&coordinator, true, true);
+    enqueue_deferred_prewarm_for_test(&coordinator, &[1]);
     set_ha(&coordinator, false, true);
 
     coordinator.deferred_prewarm.resume_for_test();
@@ -327,6 +401,7 @@ fn b1_epoch_fence_checks_epoch_inside_worker_queue_lock_18641() {
 
     coordinator.deferred_prewarm.pause_for_test();
     set_ha(&coordinator, true, true);
+    enqueue_deferred_prewarm_for_test(&coordinator, &[1]);
 
     // Hold W0's command queue lock BEFORE resuming the executor so the
     // background thread parks at `lock_recover(&worker.commands)`.
@@ -373,6 +448,7 @@ fn b1_epoch_fence_checks_epoch_inside_worker_queue_lock_18641() {
     );
     queues2[0].lock().expect("q").clear();
     set_ha(&coord2, true, true);
+    enqueue_deferred_prewarm_for_test(&coord2, &[1]);
     coord2.deferred_prewarm.wait_idle_for_test();
     // PrewarmKeys is now queued on W0. Demote RG1 BEFORE W0 drains it, and
     // isolate ONLY the PrewarmKeys command so DemoteOwnerRGS cannot mask a
@@ -416,6 +492,7 @@ fn b1_resurrection_prevented_when_session_deleted_after_reply_before_worker_appl
 
         coordinator.deferred_prewarm.pause_for_test();
         set_ha(&coordinator, true, true);
+        enqueue_deferred_prewarm_for_test(&coordinator, &[1]);
         assert_eq!(
             coordinator
                 .session_domain()
@@ -453,12 +530,13 @@ fn b1_resurrection_prevented_when_session_deleted_after_reply_before_worker_appl
         queues[0].lock().expect("q").clear();
 
         set_ha(&coordinator, true, true);
+        enqueue_deferred_prewarm_for_test(&coordinator, &[1]);
         coordinator.deferred_prewarm.wait_idle_for_test();
 
         // Remove both halves from shared_sessions and keep ONLY PrewarmKeys in
         // the queue to pin the absent-key skip directly.
         {
-            let mut shared = lock_shared_recover(&coordinator.sessions.synced);
+            let mut shared = (coordinator.sessions.synced).lock_recover_for_test();
             shared.remove(&forward);
             shared.remove(&reverse);
         }
@@ -513,7 +591,7 @@ fn b1_install_parity_shared_promote_peer_synced_stale_zone_and_materialized_firs
         &promote,
     );
     {
-        let _shared = lock_shared_recover(&coordinator.sessions.synced);
+        let _shared = (coordinator.sessions.synced).lock_recover_for_test();
         coordinator
             .sessions
             .owner_rg_indexes
@@ -541,6 +619,7 @@ fn b1_install_parity_shared_promote_peer_synced_stale_zone_and_materialized_firs
 
     queues[0].lock().expect("q").clear();
     set_ha(&coordinator, true, true);
+    enqueue_deferred_prewarm_for_test(&coordinator, &[1]);
     coordinator.deferred_prewarm.wait_idle_for_test();
 
     // Clone the exact deferred PrewarmKeys for worker B (reference comparison
@@ -672,6 +751,7 @@ fn b1_install_parity_shared_promote_peer_synced_stale_zone_and_materialized_firs
     );
     queues[0].lock().expect("q").clear();
     set_ha(&coordinator, true, true);
+    enqueue_deferred_prewarm_for_test(&coordinator, &[1]);
     coordinator.deferred_prewarm.wait_idle_for_test();
 
     let mut rotated = coordinator.forwarding.clone();
@@ -759,7 +839,9 @@ fn b1_overlapping_fifo_activations_and_bounded_per_poll_drain_budget_18641() {
     // Job 1 is still pending in the single FIFO queue.
     coordinator.deferred_prewarm.pause_for_test();
     set_ha(&coordinator, true, false);
+    enqueue_deferred_prewarm_for_test(&coordinator, &[1]);
     set_ha(&coordinator, true, true);
+    enqueue_deferred_prewarm_for_test(&coordinator, &[2]);
     coordinator.deferred_prewarm.resume_for_test();
     coordinator.deferred_prewarm.wait_idle_for_test();
 
@@ -909,6 +991,7 @@ fn b1_split_rg_cross_rg_demotion_never_clobbers_demoted_forward_18641() {
     // Pause executor and activate RG2 -> RG2's job collects split-RG `F` (owner RG1).
     coordinator.deferred_prewarm.pause_for_test();
     set_ha(&coordinator, true, true);
+    enqueue_deferred_prewarm_for_test(&coordinator, &[2]);
     // Demote RG1 while RG2 stays active: `DemoteOwnerRGS([1])` is queued on W0,
     // `rg_epochs[1]` bumps, and `rg_runtime[1].active` becomes false.
     set_ha(&coordinator, false, true);
@@ -922,7 +1005,7 @@ fn b1_split_rg_cross_rg_demotion_never_clobbers_demoted_forward_18641() {
     // holds `SharedPromote` (before `demote_shared_owner_rgs` finishes) when W0
     // processes `PrewarmKeys` after `DemoteOwnerRGS([1])`.
     {
-        let mut shared = lock_shared_recover(&coordinator.sessions.synced);
+        let mut shared = (coordinator.sessions.synced).lock_recover_for_test();
         if let Some(row) = shared.get_mut(&fwd_key) {
             row.origin = SessionOrigin::SharedPromote;
         }
@@ -974,6 +1057,7 @@ fn b1_live_traffic_promotion_during_deferred_window_installs_replica_on_siblings
         // Activate RG1 with executor paused: `key` is collected while still `SyncImport`.
         coordinator.deferred_prewarm.pause_for_test();
         set_ha(&coordinator, true, true);
+        enqueue_deferred_prewarm_for_test(&coordinator, &[1]);
 
         // Live traffic on Worker 0 promotes `key` to `SharedPromote` in both W0's
         // table and `shared_sessions` during the deferred window.
@@ -1058,6 +1142,7 @@ fn b1_live_traffic_promotion_during_deferred_window_installs_replica_on_siblings
 
         coordinator.deferred_prewarm.pause_for_test();
         set_ha(&coordinator, true, true);
+        enqueue_deferred_prewarm_for_test(&coordinator, &[1]);
 
         let mut inc_b = inc_a;
         inc_b.session_id = new_id;
@@ -1131,12 +1216,13 @@ fn b1_reverse_prewarm_skips_stale_incarnation_when_replacement_forward_exists_18
         queues[0].lock().expect("q").clear();
 
         set_ha(&coordinator, true, true);
+        enqueue_deferred_prewarm_for_test(&coordinator, &[1]);
         coordinator.deferred_prewarm.wait_idle_for_test();
 
         // Replace `shared_sessions[fwd_key]` with incarnation 200 (same 5-tuple & NAT)
         // while `shared_sessions[rev_key]` still transiently holds incarnation 100.
         {
-            let mut shared = lock_shared_recover(&coordinator.sessions.synced);
+            let mut shared = (coordinator.sessions.synced).lock_recover_for_test();
             let mut new_fwd = old_fwd;
             new_fwd.session_id = 200;
             shared.insert(fwd_key.clone(), new_fwd);
@@ -1182,10 +1268,11 @@ fn b1_reverse_prewarm_skips_stale_incarnation_when_replacement_forward_exists_18
         queues[0].lock().expect("q").clear();
 
         set_ha(&coordinator, true, true);
+        enqueue_deferred_prewarm_for_test(&coordinator, &[1]);
         coordinator.deferred_prewarm.wait_idle_for_test();
 
         {
-            let mut shared = lock_shared_recover(&coordinator.sessions.synced);
+            let mut shared = (coordinator.sessions.synced).lock_recover_for_test();
             let mut new_fwd = old_fwd;
             new_fwd.generation = 2;
             shared.insert(fwd_key.clone(), new_fwd);
@@ -1246,6 +1333,7 @@ fn b1_multi_rg_partial_demote_out_of_range_rg16_and_unowned_clear_18641() {
         coordinator.deferred_prewarm.pause_for_test();
         // Activate BOTH RG1 and RG2 in ONE update_ha_state call.
         set_ha(&coordinator, true, true);
+        enqueue_deferred_prewarm_for_test(&coordinator, &[1, 2]);
         // Demote ONLY RG2 before background jobs run.
         set_ha(&coordinator, true, false);
         coordinator.deferred_prewarm.resume_for_test();
@@ -1305,6 +1393,7 @@ fn b1_multi_rg_partial_demote_out_of_range_rg16_and_unowned_clear_18641() {
                 ..HAGroupStatus::default()
             }])
             .expect("activate rg16");
+        enqueue_deferred_prewarm_for_test(&coordinator, &[16]);
         let ep0_after_activate = coordinator.rg_epochs[0].load(Ordering::Acquire);
         coordinator
             .update_ha_state(&[HAGroupStatus {
@@ -1360,6 +1449,7 @@ fn b1_multi_rg_partial_demote_out_of_range_rg16_and_unowned_clear_18641() {
                 ..HAGroupStatus::default()
             }])
             .expect("activate rg16");
+        enqueue_deferred_prewarm_for_test(&coord2, &[16]);
         coord2.deferred_prewarm.wait_idle_for_test();
         // Now demote RG 16 and keep ONLY PrewarmKeys on W0.
         coord2
@@ -1424,7 +1514,7 @@ fn b1_multi_rg_partial_demote_out_of_range_rg16_and_unowned_clear_18641() {
         );
         // Mark `unowned_local_authority` BEFORE `set_ha`!
         {
-            let _shared = lock_shared_recover(&coordinator.sessions.synced);
+            let _shared = (coordinator.sessions.synced).lock_recover_for_test();
             coordinator
                 .sessions
                 .owner_rg_indexes
@@ -1445,6 +1535,7 @@ fn b1_multi_rg_partial_demote_out_of_range_rg16_and_unowned_clear_18641() {
         //    at `set_ha` reply (kills synchronous speculative clear).
         coordinator.deferred_prewarm.pause_for_test();
         set_ha(&coordinator, true, true);
+        enqueue_deferred_prewarm_for_test(&coordinator, &[1]);
         assert_eq!(
             coordinator
                 .sessions
@@ -1512,7 +1603,7 @@ fn b1_multi_rg_partial_demote_out_of_range_rg16_and_unowned_clear_18641() {
         }
         set_ha(&coordinator, false, true);
         {
-            let mut shared = lock_shared_recover(&coordinator.sessions.synced);
+            let mut shared = (coordinator.sessions.synced).lock_recover_for_test();
             if let Some(row) = shared.get_mut(&key) {
                 row.origin = SessionOrigin::SharedPromote;
             }
@@ -1542,6 +1633,7 @@ fn b1_multi_rg_partial_demote_out_of_range_rg16_and_unowned_clear_18641() {
         //    -> installs SharedPromote and clears unowned_local_authority to 0.
         queues[0].lock().expect("q").clear();
         set_ha(&coordinator, true, true);
+        enqueue_deferred_prewarm_for_test(&coordinator, &[1]);
         coordinator.deferred_prewarm.wait_idle_for_test();
         let mut clean_table = SessionTable::new();
         drain_worker(&coordinator, &queues[0], 0, &mut clean_table);
@@ -1628,6 +1720,7 @@ fn b1_inactive_owner_rg_blocks_seed_and_worker_local_import_18641() {
 
     // Activate ONLY RG2 (RG1 remains inactive).
     set_ha(&coordinator, false, true);
+    enqueue_deferred_prewarm_for_test(&coordinator, &[2]);
     coordinator.deferred_prewarm.wait_idle_for_test();
 
     // Verify all 4 forward keys were collected into RG2's deferred PrewarmKeys batch.
@@ -1706,6 +1799,7 @@ fn b1_stop_and_join_cancels_in_flight_job_between_chunks_18641() {
         });
 
     set_ha(&coordinator, true, true);
+    enqueue_deferred_prewarm_for_test(&coordinator, &[1]);
     entered_rx
         .recv()
         .expect("background executor must enter chunk 0 hook");
@@ -1739,6 +1833,7 @@ fn b1_stop_and_join_cancels_in_flight_job_between_chunks_18641() {
     set_ha(&coordinator, false, true);
     queues[0].lock().expect("q").clear();
     set_ha(&coordinator, true, true);
+    enqueue_deferred_prewarm_for_test(&coordinator, &[1]);
     coordinator.deferred_prewarm.wait_idle_for_test();
     let after_restart_chunks = queues[0]
         .lock()

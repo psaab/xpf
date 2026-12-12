@@ -94,7 +94,36 @@ pub(crate) struct SyncedSessionEntry {
     pub(crate) pptp_call_ids: u64,
     /// #16615/#17683: exact persistent lease allocator/incarnation hold.
     pub(crate) persistent_lease_hold: Option<crate::nat::PersistentLeaseHold>,
+    /// #18792: monotonic nanosecond timestamp when this logical incarnation
+    /// was first created/imported on this node. Preserved across
+    /// same-incarnation re-imports/publishes; used by `list_sessions_by_policy`
+    /// (`before_secs`) and `SharedSessionSweeper`.
+    pub(crate) created_ns: u64,
+    /// #18792: monotonic nanosecond timestamp of the latest observed activity
+    /// (import, refresh, packet service, or `#2120` self-heal). Monotonic max
+    /// across same-incarnation re-imports/publishes.
+    pub(crate) last_activity_ns: u64,
+    /// #18792: monotonic nanosecond timestamp when this off-RG synced row
+    /// first crossed its inactivity deadline while held on standby (`#2120`
+    /// HOLD anchor). Zero until first held.
+    pub(crate) first_held_ns: u64,
+    /// #18792: idle expiry duration in nanoseconds for this shared row. Zero
+    /// falls back to the protocol/TCP-state default at sweep time.
+    pub(crate) expires_after_ns: u64,
+    /// #18792: RG epoch observed when this row was imported/published or last
+    /// self-healed (`#2120` activation self-heal edge).
+    pub(crate) seen_rg_epoch: u32,
+    /// #18792: bitmask of workers (`1u128 << worker_id`) currently holding a
+    /// materialized local `SessionTable` copy of this incarnation. Maintained
+    /// under the `shared_sessions` shard lock while holding `TupleGate`
+    /// `InstallPermit` (and cleared on worker-local remove/reap and worker
+    /// retirement). Non-zero causes `SharedSessionSweeper` to skip the row.
+    pub(crate) materialized_workers: u128,
 }
+
+// #18792: pin `SyncedSessionEntry` layout size ceiling at compile time so
+// unexpected growth in the 64-way sharded shared-session table is caught immediately.
+const _: () = assert!(std::mem::size_of::<SyncedSessionEntry>() <= 512);
 
 impl crate::session::SessionDelta {
     /// #17122 (R4-Q05-02): THE mapping from a shared `SyncedSessionEntry`
@@ -150,8 +179,8 @@ impl crate::session::SessionDelta {
             origin: entry.origin,
             fabric_redirect_sync: entry.decision.resolution.disposition
                 == crate::afxdp::ForwardingDisposition::FabricRedirect,
-            created_ns: 0,
-            last_seen_ns: 0,
+            created_ns: entry.created_ns,
+            last_seen_ns: entry.last_activity_ns,
             counters: crate::session::SessionCounters {
                 fwd_packets: entry.fwd_packets,
                 fwd_bytes: 0,

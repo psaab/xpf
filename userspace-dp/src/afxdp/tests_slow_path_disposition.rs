@@ -2314,7 +2314,7 @@ fn run_stage11_frame_poll_on_snapshot_with_options_and_park_witness_10516(
     });
     let mut sessions = SessionTable::new();
     let local_tunnel_deliveries = Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     // #10648: MAC-gate witness (#10504 pattern). The NotClaimed pins below
     // (q1==0, SA counters 0, recycled==1) are identical for a pre-L3 MAC
     // recycle and a genuine Stage-11 fall-through, so without this the cell
@@ -2412,7 +2412,7 @@ fn run_stage11_frame_poll_with_seeded_ike_10516(
     });
     let mut sessions = SessionTable::new();
     let local_tunnel_deliveries = Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     // #10648: MAC-gate witness (#10504 pattern). See the sibling funnel above:
     // without this, NotClaimed pins cannot distinguish a pre-L3 MAC recycle
     // from a genuine Stage-11 verdict and survive the always-reject mutant.
@@ -3908,7 +3908,7 @@ fn run_stage11_ike_poll_10525(
     });
     let mut sessions = SessionTable::new();
     let local_tunnel_deliveries = Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let (batch, dbg) = txn_run_descriptor_inner_with_slow_path_and_ike(
         &mut binding,
         &mut sessions,
@@ -3955,7 +3955,7 @@ fn run_stage11_ike_poll_with_binding_10585(
     binding.interface = Arc::<str>::from(interface);
     let mut sessions = SessionTable::new();
     let local_tunnel_deliveries = Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let (batch, dbg) = txn_run_descriptor_inner_with_slow_path_and_ike(
         &mut binding,
         &mut sessions,

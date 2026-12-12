@@ -196,7 +196,7 @@ impl Split {
         };
         let hits_before = self.bindings[LAN].flow.flow_cache.hits;
         let tx_before = tx(&self.bindings);
-        let shared = Arc::new(Mutex::new(FastMap::default()));
+        let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let (_batch, dbg, _egress) = txn_run_multi_binding_with_rg_epochs(
             &mut self.bindings,
             LAN,

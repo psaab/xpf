@@ -61,7 +61,7 @@ struct AliasFixture {
     ha: BTreeMap<i32, HAGroupRuntime>,
     family: Family,
     sessions: crate::session::SessionTable,
-    shared: SharedMap,
+    shared: std::sync::Arc<crate::afxdp::ShardedSharedSessions>,
     shared_nat: SharedMap,
     shared_wire: SharedMap,
     shared_indexes: SharedSessionOwnerRgIndexes,
@@ -110,7 +110,7 @@ impl AliasFixture {
             ha,
             family,
             sessions,
-            shared: Arc::new(Mutex::new(FastMap::default())),
+            shared: std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
             shared_nat: Arc::new(Mutex::new(FastMap::default())),
             shared_wire: Arc::new(Mutex::new(FastMap::default())),
             shared_indexes: SharedSessionOwnerRgIndexes::default(),
@@ -145,7 +145,7 @@ impl AliasFixture {
     }
 
     fn canonical(&self) -> SyncedSessionEntry {
-        crate::afxdp::shared_ops::lock_shared_recover(&self.shared)
+        self.shared.lock_recover_for_test()
             .get(&self.forward.key)
             .cloned()
             .expect("the canonical row is published")

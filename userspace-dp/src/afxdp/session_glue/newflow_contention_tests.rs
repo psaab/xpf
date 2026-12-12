@@ -112,7 +112,7 @@ fn resolution() -> ForwardingResolution {
 }
 
 fn entry(src_port: u16) -> SyncedSessionEntry {
-    SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key(src_port),
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key(src_port),
     decision: SessionDecision {
         resolution: resolution(),
         nat: NatDecision::default(),
@@ -134,16 +134,16 @@ fn entry(src_port: u16) -> SyncedSessionEntry {
 type SharedMap = Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>;
 
 struct SharedMaps {
-    sessions: SharedMap,
-    nat_sessions: SharedMap,
-    forward_wire_sessions: SharedMap,
+    sessions: std::sync::Arc<crate::afxdp::ShardedSharedSessions>,
+    nat_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    forward_wire_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     indexes: SharedSessionOwnerRgIndexes,
 }
 
 impl SharedMaps {
     fn new() -> Self {
         Self {
-            sessions: Arc::new(Mutex::new(FastMap::default())),
+            sessions: std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
             nat_sessions: Arc::new(Mutex::new(FastMap::default())),
             forward_wire_sessions: Arc::new(Mutex::new(FastMap::default())),
             indexes: SharedSessionOwnerRgIndexes::default(),

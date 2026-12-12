@@ -299,7 +299,7 @@ fn permitted_pref64_no_route_keeps_nat64_attribution_before_snat_fence_10679() {
     let meta = v6_plain_meta_8670(frame.len(), src, dst, GRE);
     let reinjector = Arc::new(crate::slowpath::SlowPathReinjector::new_without_worker(1500));
     let local_tunnel_deliveries = Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let (batch, dbg) = txn_run_descriptor_inner_with_slow_path(
         &mut binding,
         &mut sessions,
@@ -349,7 +349,7 @@ fn missing_neighbor_pref64_keeps_nat64_attribution_before_snat_fence_10679() {
     let meta = v6_plain_meta_8670(frame.len(), src, dst, GRE);
     let reinjector = Arc::new(crate::slowpath::SlowPathReinjector::new_without_worker(1500));
     let local_tunnel_deliveries = Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let (batch, dbg) = txn_run_descriptor_inner_with_slow_path(
         &mut binding,
         &mut sessions,

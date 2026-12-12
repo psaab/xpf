@@ -61,7 +61,7 @@ impl InstallTablePurge {
         session_map: SteeringMap<'_>,
         conntrack_v4_fd: c_int,
         conntrack_v6_fd: c_int,
-        shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+        shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
         shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
         shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
         shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
@@ -205,7 +205,7 @@ fn purge_one_install_table_key(
     session_map: SteeringMap<'_>,
     conntrack_v4_fd: c_int,
     conntrack_v6_fd: c_int,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
@@ -324,7 +324,7 @@ pub(in crate::afxdp) fn teardown_purge_forward(
     session_map: SteeringMap<'_>,
     conntrack_v4_fd: c_int,
     conntrack_v6_fd: c_int,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
@@ -361,13 +361,32 @@ pub(in crate::afxdp) fn teardown_purge_forward(
     // No Close delta is emitted here, so retire any local sibling counters.
     if matches!(removed, SharedRemoval::Declined) {
         sessions.delete_retiring_sibling_counters(key);
+        shared_sessions.clear_materialized_worker(key, worker_id);
         return false;
     }
-    // #19318: this path emits `emit_close_delta_with_snapshot` below using
-    // `close_snapshot`, so detach its own slot rather than folding it into
-    // `retired` (preventing 2x self-double-counting on serving peer-synced
-    // forward rows while still harvesting sibling workers).
+    if let SharedRemoval::Removed(removed_entry) = &removed
+        && !removed_entry.metadata.is_reverse
+        && !crate::session::is_forward_wire_alias(&removed_entry.key, removed_entry.decision.nat)
+    {
+        crate::nat::release_synced_source_nat_allocation_shared_authority_with_hold(
+            &forwarding.iface_nat_allocators,
+            &forwarding.source_nat_rules,
+            &removed_entry.key,
+            removed_entry.decision.nat,
+            removed_entry.metadata.is_reverse,
+            now_ns,
+            removed_entry.persistent_lease_hold,
+        );
+        crate::nat64::release_synced_nat64_allocation_shared_authority(
+            &forwarding.nat64,
+            &removed_entry.key,
+            removed_entry.decision.nat,
+            removed_entry.metadata.is_reverse,
+            now_ns,
+        );
+    }
     sessions.delete(key);
+    shared_sessions.clear_materialized_worker(key, worker_id);
     crate::nat::release_source_nat_allocation_for_worker_with_hold(
         &forwarding.iface_nat_allocators,
         &forwarding.source_nat_rules,
@@ -430,7 +449,7 @@ fn teardown_purge_companion(
     session_map: SteeringMap<'_>,
     conntrack_v4_fd: c_int,
     conntrack_v6_fd: c_int,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,

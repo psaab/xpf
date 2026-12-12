@@ -87,7 +87,7 @@ pub(in crate::afxdp) fn shared_holds_incarnation(
 /// `shared_sessions` → `coordinator_publication` → `holdings` → `row`.
 #[expect(clippy::too_many_arguments, reason = "#19145: activation steering fence parameters")]
 fn publish_steering_while_shared(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     session_map: SteeringMap<'_>,
     key: &SessionKey,
     decision: crate::session::SessionDecision,
@@ -104,17 +104,31 @@ fn publish_steering_while_shared(
         forwarding.has_routing_domains,
         forwarding.has_multiple_zones,
     );
-    let staged = {
-        let shared = lock_shared_recover(shared_sessions);
-        if !shared_holds_incarnation(&shared, key, expected) {
-            return None;
-        }
-        if let Some((fwd_key, fwd_inc)) = forward_guard
-            && !shared_holds_incarnation(&shared, fwd_key, fwd_inc)
-        {
-            return None;
-        }
-        crate::afxdp::bpf_map::stage_session_map_rows_deferred(session_map, key, &rows)
+    // #18792: lock 1 shard (or 2 shards in strict ascending shard-index order)
+    // for bookkeeping only; release before any BPF syscall.
+    let staged = match forward_guard {
+        Some((fwd_key, fwd_inc)) => shared_sessions.with_two_keys(key, fwd_key, |cur, cur_fwd| {
+            if !cur.is_some_and(|e| expected.matches(e))
+                || !cur_fwd.is_some_and(|e| fwd_inc.matches(e))
+            {
+                return None;
+            }
+            Some(crate::afxdp::bpf_map::stage_session_map_rows_deferred(
+                session_map,
+                key,
+                &rows,
+            ))
+        })?,
+        None => shared_sessions.with_entry(key, |cur| {
+            if !cur.is_some_and(|e| expected.matches(e)) {
+                return None;
+            }
+            Some(crate::afxdp::bpf_map::stage_session_map_rows_deferred(
+                session_map,
+                key,
+                &rows,
+            ))
+        })?,
     };
     #[cfg(test)]
     BETWEEN_STEERING_STAGE_AND_COMMIT_19145.with(|hook| {
@@ -153,7 +167,7 @@ fn stamp_demoted_peer_egress_ifindex(
 }
 
 pub(in crate::afxdp) fn demote_shared_owner_rgs(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
@@ -165,32 +179,25 @@ pub(in crate::afxdp) fn demote_shared_owner_rgs(
         return;
     }
     let mut demoted_entries = Vec::new();
-    {
-        let mut sessions = lock_shared_recover(shared_sessions);
-        for key in owner_rg_session_keys(&shared_owner_rg_indexes.sessions, owner_rgs) {
-            if let Some(entry) = sessions.get_mut(&key) {
-                // Preserve every transient-local provenance in each alias:
-                // later materialization must never make a local seed HA-exportable.
-                if entry.origin.is_local_tun_origin() || entry.origin.is_transient_local_seed() {
-                    continue;
-                }
-                let previous = entry.clone();
-                entry.origin = SessionOrigin::SyncImport;
-                stamp_demoted_peer_egress_ifindex(forwarding, entry);
-                // #19030: demoted to peer-synced `SyncImport`, no longer a
-                // locally-owned unowned row.
-                shared_owner_rg_indexes
-                    .unowned_local_authority
-                    .remove_under_shared_lock(&key);
-                // #19046: demoted to peer-synced `SyncImport`, detach any
-                // live-served clock so standby RGs release entries and restore
-                // `!has_any()`.
-                if !entry.metadata.is_reverse {
-                    shared_owner_rg_indexes.live_served_clocks.remove(&key);
-                }
-                demoted_entries.push((previous, entry.clone()));
+    for key in owner_rg_session_keys(&shared_owner_rg_indexes.sessions, owner_rgs) {
+        shared_sessions.with_entry_mut(&key, |entry| {
+            let Some(entry) = entry else {
+                return;
+            };
+            if entry.origin.is_local_tun_origin() || entry.origin.is_transient_local_seed() {
+                return;
             }
-        }
+            let previous = entry.clone();
+            entry.origin = SessionOrigin::SyncImport;
+            stamp_demoted_peer_egress_ifindex(forwarding, entry);
+            shared_owner_rg_indexes
+                .unowned_local_authority
+                .remove_under_shared_lock(&key);
+            if !entry.metadata.is_reverse {
+                shared_owner_rg_indexes.live_served_clocks.remove(&key);
+            }
+            demoted_entries.push((previous, entry.clone()));
+        });
     }
     for (previous, entry) in demoted_entries {
         refresh_reverse_prewarm_owner_rg_indexes(
@@ -518,7 +525,7 @@ pub(in crate::afxdp) fn enqueue_prewarm_keys_for_workers(
     reason = "#18641: in-request prewarm phase takes coordinator shared maps, forwarding, and HA state"
 )]
 pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_in_request(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
@@ -544,17 +551,7 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_in_request(
     let collect_started = std::time::Instant::now();
     let publish_session_map = session_map.fd >= 0;
     let owner_rg_set: std::collections::BTreeSet<i32> = owner_rgs.iter().copied().collect();
-    // #4069: dedup the forward and reverse-prewarm key sets in O(N+M) via a
-    // hash set (see merge_owner_rg_candidate_keys) instead of the former
-    // O(N·M) `Vec::contains` scan on this failover-critical prewarm path.
-    let owner_index_keys = owner_rg_session_keys_serialized(
-        shared_sessions,
-        &shared_owner_rg_indexes.sessions,
-        owner_rgs,
-    );
-    // #18641 step 1: the keys whose forward steering row the caller's
-    // republish rewrites (see the function doc). Empty when nothing is
-    // published, so the forward loop below never consults it.
+    let owner_index_keys = owner_rg_session_keys(&shared_owner_rg_indexes.sessions, owner_rgs);
     let republished_by_caller: FastSet<SessionKey> = if publish_session_map {
         owner_index_keys.iter().cloned().collect()
     } else {
@@ -562,34 +559,18 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_in_request(
     };
     let candidate_keys = merge_owner_rg_candidate_keys(
         owner_index_keys,
-        owner_rg_session_keys_serialized(
-            shared_sessions,
-            &shared_owner_rg_indexes.reverse_prewarm_sessions,
-            owner_rgs,
-        ),
+        owner_rg_session_keys(&shared_owner_rg_indexes.reverse_prewarm_sessions, owner_rgs),
     );
-    // #2402: acquire the shared-session guard with poison RECOVERY. The
-    // prior `.lock().map(..).unwrap_or_default()` swallowed a poisoned
-    // lock into EMPTY (forward_entries, reverse_entries) — so if a worker
-    // had panicked while holding this mutex, RG activation proceeded as if
-    // there were NO sessions to promote and silently dropped every active
-    // synced session at the exact moment of failover. Recover the existing
-    // map and compute from it instead.
     let (forward_entries, reverse_entries) = {
-        let sessions = lock_shared_recover(shared_sessions);
         let mut forward_entries: Vec<(SyncedSessionEntry, i32, u32)> = Vec::new();
         let mut reverse_entries = Vec::new();
         for key in candidate_keys {
-            let Some(entry) = sessions.get(&key) else {
+            let Some(entry) = shared_sessions.get_cloned(&key) else {
                 continue;
             };
             if entry.metadata.is_reverse {
                 continue;
             }
-            // #10612 (M4): fence stale replays at prewarm ingress. A pre-purge
-            // snapshot lingering in shared must not be BPF-published or fanned
-            // out after the purge deleted it. Checked here (before reverse
-            // synthesis) so a stale forward suppresses both halves.
             if crate::afxdp::session_glue::synced_entry_is_stale_replay(
                 entry.origin,
                 &entry.metadata,
@@ -607,14 +588,12 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_in_request(
                 forwarding,
                 ha_state,
                 dynamic_neighbors,
-                entry,
+                &entry,
                 now_secs,
             ) else {
-                // Collect forward entry even if reverse can't be synthesized,
-                // as long as the forward session belongs to an activated RG.
                 if owner_rg_set.contains(&entry.metadata.owner_rg_id) {
                     let batch_rg = entry.metadata.owner_rg_id;
-                    forward_entries.push((entry.clone(), batch_rg, fwd_owner_epoch));
+                    forward_entries.push((entry, batch_rg, fwd_owner_epoch));
                 }
                 continue;
             };
@@ -626,7 +605,6 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_in_request(
                 } else {
                     reverse.metadata.owner_rg_id
                 };
-                forward_entries.push((entry.clone(), fwd_batch_rg, fwd_owner_epoch));
                 if allow_reverse_prewarm {
                     let rev_batch_rg = if rev_in_activated {
                         reverse.metadata.owner_rg_id
@@ -636,17 +614,15 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_in_request(
                     let rev_owner_epoch = rg_epochs
                         [crate::afxdp::flow_cache::rg_epoch_index(reverse.metadata.owner_rg_id)]
                     .load(Ordering::Acquire);
-                    // #19145: with the forward incarnation it was synthesized
-                    // from, so its publish, steering write, and worker restore
-                    // can require that forward to still be present.
                     reverse_entries.push((
                         reverse,
                         entry.key.clone(),
-                        crate::afxdp::types::SharedIncarnation::of(entry),
+                        crate::afxdp::types::SharedIncarnation::of(&entry),
                         rev_batch_rg,
                         rev_owner_epoch,
                     ));
                 }
+                forward_entries.push((entry, fwd_batch_rg, fwd_owner_epoch));
             }
         }
         (forward_entries, reverse_entries)
@@ -667,8 +643,11 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_in_request(
             deferred_keys: Vec::new(),
         };
     }
-    let mut deferred_keys =
-        Vec::with_capacity(forward_entries.len().saturating_add(reverse_entries.len()));
+    let mut deferred_keys = if worker_count > 0 {
+        Vec::with_capacity(forward_entries.len().saturating_add(reverse_entries.len()))
+    } else {
+        Vec::new()
+    };
     let mut fwd_publish_errors = 0u32;
     for (forward, batch_rg_id, owner_rg_epoch) in &forward_entries {
         let steering_started = std::time::Instant::now();
@@ -705,17 +684,19 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_in_request(
         //    onto sibling workers (Seat 2);
         //  - split-RG forwards owned by another RG never restore `SharedPromote`
         //    under this RG's fence (Seat 1).
-        let restore_shared_promote_incarnation = (forward.origin == SessionOrigin::SharedPromote
-            && forward.metadata.owner_rg_id == *batch_rg_id)
-            .then_some((forward.session_id, forward.generation));
-        deferred_keys.push(crate::afxdp::types::PrewarmKeyItem {
-            key: forward.key.clone(),
-            forward_key: None,
-            restore_shared_promote_incarnation,
-            owner_rg_id: forward.metadata.owner_rg_id,
-            owner_rg_epoch: *owner_rg_epoch,
-            batch_rg_id: *batch_rg_id,
-        });
+        if worker_count > 0 {
+            let restore_shared_promote_incarnation = (forward.origin == SessionOrigin::SharedPromote
+                && forward.metadata.owner_rg_id == *batch_rg_id)
+                .then_some((forward.session_id, forward.generation));
+            deferred_keys.push(crate::afxdp::types::PrewarmKeyItem {
+                key: forward.key.clone(),
+                forward_key: None,
+                restore_shared_promote_incarnation,
+                owner_rg_id: forward.metadata.owner_rg_id,
+                owner_rg_epoch: *owner_rg_epoch,
+                batch_rg_id: *batch_rg_id,
+            });
+        }
     }
     if fwd_publish_errors > 0 {
         eprintln!(
@@ -735,8 +716,9 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_in_request(
             shared_nat_sessions,
             shared_forward_wire_sessions,
             shared_owner_rg_indexes,
+            &forward_key,
             &reverse,
-            |shared| shared_holds_incarnation(shared, &forward_key, forward_incarnation),
+            |fwd| fwd.is_some_and(|e| forward_incarnation.matches(e)),
         );
         let steering_started = std::time::Instant::now();
         timings.reverse_shared += steering_started - shared_started;
@@ -769,14 +751,16 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_in_request(
         }
         timings.reverse_steering += steering_started.elapsed();
         // #18641 (B1): defer ONLY the reverse key + forward companion key.
-        deferred_keys.push(crate::afxdp::types::PrewarmKeyItem {
-            key: reverse.key,
-            forward_key: Some(forward_key),
-            restore_shared_promote_incarnation: None,
-            owner_rg_id: reverse.metadata.owner_rg_id,
-            owner_rg_epoch,
-            batch_rg_id,
-        });
+        if worker_count > 0 {
+            deferred_keys.push(crate::afxdp::types::PrewarmKeyItem {
+                key: reverse.key,
+                forward_key: Some(forward_key),
+                restore_shared_promote_incarnation: None,
+                owner_rg_id: reverse.metadata.owner_rg_id,
+                owner_rg_epoch,
+                batch_rg_id,
+            });
+        }
     }
     PrewarmInRequestOutcome {
         timings,
@@ -793,7 +777,7 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_in_request(
     reason = "#18641: test wrapper mirroring direct prewarm fixture callers"
 )]
 pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_for_owner_rgs(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
@@ -858,7 +842,7 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_for_owner_rgs(
 /// there. This function uses the comprehensive `sessions` owner-RG index
 /// to ensure no session is missed.
 pub(in crate::afxdp) fn republish_bpf_session_entries_for_owner_rgs(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     session_map: SteeringMap<'_>,
     owner_rgs: &[i32],
@@ -871,20 +855,14 @@ pub(in crate::afxdp) fn republish_bpf_session_entries_for_owner_rgs(
     if owner_rgs.is_empty() {
         return 0;
     }
-    let keys = owner_rg_session_keys_serialized(
-        shared_sessions,
-        &shared_owner_rg_indexes.sessions,
-        owner_rgs,
-    );
-    // Collect entries under the lock, then release before BPF syscalls
-    // to avoid blocking concurrent session insert/remove/lookup.
-    let entries: Vec<_> = {
-        // #2402: recover a poisoned lock instead of returning 0 — a prior
-        // worker panic must not void the activation BPF-map republish.
-        let sessions = lock_shared_recover(shared_sessions);
-        keys.iter()
-            .filter_map(|key| {
-                sessions.get(key).map(|e| {
+    let keys = owner_rg_session_keys(&shared_owner_rg_indexes.sessions, owner_rgs);
+    // Collect entries one shard lookup at a time, releasing each shard lock
+    // before BPF syscalls.
+    let entries: Vec<_> = keys
+        .iter()
+        .filter_map(|key| {
+            shared_sessions.with_entry(key, |entry| {
+                entry.map(|e| {
                     (
                         e.key.clone(),
                         e.decision,
@@ -894,8 +872,8 @@ pub(in crate::afxdp) fn republish_bpf_session_entries_for_owner_rgs(
                     )
                 })
             })
-            .collect()
-    };
+        })
+        .collect();
     #[cfg(test)]
     REPUBLISH_AFTER_COLLECT_HOOK_19145.with(|hook| {
         let hook = hook.borrow_mut().take();
@@ -965,13 +943,10 @@ pub(in crate::afxdp) fn owner_rg_session_keys(
 }
 
 pub(in crate::afxdp) fn owner_rg_session_keys_serialized(
-    sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    _sessions: &Arc<ShardedSharedSessions>,
     index: &Arc<Mutex<OwnerRgSessionIndex>>,
     owner_rgs: &[i32],
 ) -> Vec<SessionKey> {
-    // #2402: hold the shared-session lock (recovering poison) to serialize
-    // against concurrent insert/remove while the index is read.
-    let _sessions = lock_shared_recover(sessions);
     owner_rg_session_keys(index, owner_rgs)
 }
 

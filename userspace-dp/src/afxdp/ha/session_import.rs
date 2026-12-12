@@ -504,7 +504,7 @@ fn strict_mirror_publish_failed(result: crate::afxdp::bpf_map::ConntrackPublishR
 #[derive(Default)]
 struct AllocatorHolderSnapshot {
     source_nat: Option<crate::nat::SourceNatReservationSnapshot>,
-    nat64: Option<u128>,
+    nat64: Option<crate::nat::Nat64HolderSnapshot>,
 }
 impl crate::afxdp::ha::SessionDomain {
     /// Install a one-shot #9960/#13712 test hook at the candidate-to-lease seam.
@@ -671,7 +671,7 @@ impl crate::afxdp::ha::SessionDomain {
                 }
                 if capture_holder_snapshot {
                     let (reserved, holders, selection) =
-                        crate::nat::reserve_synced_source_nat_allocation_untracked_with_holder_snapshot_and_hold(
+                        crate::nat::reserve_synced_source_nat_allocation_shared_authority_with_holder_snapshot_and_hold(
                             &forwarding.iface_nat_allocators,
                             &forwarding.source_nat_rules,
                             &entry.key,
@@ -685,7 +685,7 @@ impl crate::afxdp::ha::SessionDomain {
                     (reserved, holders, selection.hold, selection.displaced_hold)
                 } else {
                     let (reserved, selection) =
-                        crate::nat::reserve_synced_source_nat_allocation_untracked_with_hold(
+                        crate::nat::reserve_synced_source_nat_allocation_shared_authority_with_hold(
                             &forwarding.iface_nat_allocators,
                             &forwarding.source_nat_rules,
                             &entry.key,
@@ -708,7 +708,7 @@ impl crate::afxdp::ha::SessionDomain {
         let (nat64_reserved, nat64_holders) = if !needs_nat64_reserve {
             (true, None)
         } else if capture_holder_snapshot {
-            crate::nat64::reserve_synced_nat64_allocation_untracked_with_holder_snapshot(
+            crate::nat64::reserve_synced_nat64_allocation_shared_authority_with_holder_snapshot(
                 &forwarding.nat64,
                 &entry.key,
                 entry.decision.nat,
@@ -717,7 +717,7 @@ impl crate::afxdp::ha::SessionDomain {
             )
         } else {
             (
-                crate::nat64::reserve_synced_nat64_allocation(
+                crate::nat64::reserve_synced_nat64_allocation_shared_authority(
                     &forwarding.nat64,
                     &entry.key,
                     entry.decision.nat,
@@ -729,7 +729,7 @@ impl crate::afxdp::ha::SessionDomain {
         };
         if !nat64_reserved {
             let hold_changed = selected_hold != existing_hold;
-            crate::nat::release_synced_source_nat_allocation_untracked_preserving_persistent_hold(
+            crate::nat::release_synced_source_nat_allocation_shared_authority_preserving_persistent_hold(
                 &forwarding.iface_nat_allocators,
                 &forwarding.source_nat_rules,
                 &entry.key,
@@ -778,18 +778,19 @@ impl crate::afxdp::ha::SessionDomain {
         let now_ns = monotonic_nanos();
         // Reserve order is SNAT then NAT64; roll back in reverse order so an
         // unaccepted import's coordinator-only reservations unwind LIFO.
-        let _current_nat64_rolled_back = crate::nat64::rollback_synced_nat64_allocation_untracked(
-            &forwarding.nat64,
-            &entry.key,
-            entry.decision.nat,
-            entry.metadata.is_reverse,
-            now_ns,
-        );
+        let _current_nat64_rolled_back =
+            crate::nat64::rollback_synced_nat64_allocation_shared_authority(
+                &forwarding.nat64,
+                &entry.key,
+                entry.decision.nat,
+                entry.metadata.is_reverse,
+                now_ns,
+            );
         let incumbent_hold = previous_entry.and_then(|previous| previous.persistent_lease_hold);
         let candidate_hold = entry.persistent_lease_hold;
         let hold_changed = incumbent_hold != candidate_hold;
         let _current_snat_released =
-            crate::nat::release_synced_source_nat_allocation_untracked_preserving_persistent_hold(
+            crate::nat::release_synced_source_nat_allocation_shared_authority_preserving_persistent_hold(
                 &forwarding.iface_nat_allocators,
                 &forwarding.source_nat_rules,
                 &entry.key,
@@ -832,7 +833,22 @@ impl crate::afxdp::ha::SessionDomain {
                     static_externals: forwarding.static_nat.external_identities(),
                     nptv6_externals: Some(forwarding.nptv6.externals_slice()),
                 };
-                let mut restored =
+                let (restore_shared, mask) = match holder_snapshot.source_nat.as_ref() {
+                    Some(snapshot) => (snapshot.shared_held(), snapshot.holder_mask()),
+                    None => (previous.origin.is_peer_synced(), 0u128),
+                };
+                let mut restored = if restore_shared {
+                    crate::nat::reserve_synced_source_nat_allocation_shared_authority_preserving_persistent_hold(
+                        &forwarding.iface_nat_allocators,
+                        &forwarding.source_nat_rules,
+                        &previous.key,
+                        previous.decision.nat,
+                        false,
+                        zones,
+                        now_ns,
+                        prev_domains,
+                    )
+                } else if mask == 0 {
                     crate::nat::reserve_synced_source_nat_allocation_untracked_preserving_persistent_hold(
                         &forwarding.iface_nat_allocators,
                         &forwarding.source_nat_rules,
@@ -842,30 +858,33 @@ impl crate::afxdp::ha::SessionDomain {
                         zones,
                         now_ns,
                         prev_domains,
-                    );
+                    )
+                } else {
+                    true
+                };
                 if restored {
-                    if let Some(snapshot) = holder_snapshot.source_nat.as_ref() {
-                        let mask = snapshot.holder_mask();
-                        for worker_id in 0u32..128 {
-                            if mask & (1u128 << worker_id) != 0
-                                && !crate::nat::reserve_synced_source_nat_allocation_for_worker_preserving_persistent_hold(
-                                    &forwarding.iface_nat_allocators,
-                                    &forwarding.source_nat_rules,
-                                    &previous.key,
-                                    previous.decision.nat,
-                                    false,
-                                    zones,
-                                    now_ns,
-                                    worker_id,
-                                    prev_domains,
-                                )
-                            {
-                                restored = false;
-                            }
-                        }
-                        if restored && !snapshot.restore_metadata() {
+                    for worker_id in 0u32..128 {
+                        if mask & (1u128 << worker_id) != 0
+                            && !crate::nat::reserve_synced_source_nat_allocation_for_worker_preserving_persistent_hold(
+                                &forwarding.iface_nat_allocators,
+                                &forwarding.source_nat_rules,
+                                &previous.key,
+                                previous.decision.nat,
+                                false,
+                                zones,
+                                now_ns,
+                                worker_id,
+                                prev_domains,
+                            )
+                        {
                             restored = false;
                         }
+                    }
+                    if restored
+                        && let Some(snapshot) = holder_snapshot.source_nat.as_ref()
+                        && !snapshot.restore_metadata()
+                    {
+                        restored = false;
                     }
                 }
                 restored
@@ -875,28 +894,42 @@ impl crate::afxdp::ha::SessionDomain {
                 true
             };
             let nat64_restored = if previous.decision.nat.nat64 {
-                let mut restored = crate::nat64::reserve_synced_nat64_allocation(
-                    &forwarding.nat64,
-                    &previous.key,
-                    previous.decision.nat,
-                    false,
-                    now_ns,
-                );
+                let (restore_shared, mask) = match holder_snapshot.nat64 {
+                    Some(snap) => (snap.shared_held, snap.workers),
+                    None => (previous.origin.is_peer_synced(), 0u128),
+                };
+                let mut restored = if restore_shared {
+                    crate::nat64::reserve_synced_nat64_allocation_shared_authority(
+                        &forwarding.nat64,
+                        &previous.key,
+                        previous.decision.nat,
+                        false,
+                        now_ns,
+                    )
+                } else if mask == 0 {
+                    crate::nat64::reserve_synced_nat64_allocation(
+                        &forwarding.nat64,
+                        &previous.key,
+                        previous.decision.nat,
+                        false,
+                        now_ns,
+                    )
+                } else {
+                    true
+                };
                 if restored {
-                    if let Some(mask) = holder_snapshot.nat64 {
-                        for worker_id in 0u32..128 {
-                            if mask & (1u128 << worker_id) != 0
-                                && !crate::nat64::reserve_synced_nat64_allocation_for_worker(
-                                    &forwarding.nat64,
-                                    &previous.key,
-                                    previous.decision.nat,
-                                    false,
-                                    now_ns,
-                                    worker_id,
-                                )
-                            {
-                                restored = false;
-                            }
+                    for worker_id in 0u32..128 {
+                        if mask & (1u128 << worker_id) != 0
+                            && !crate::nat64::reserve_synced_nat64_allocation_for_worker(
+                                &forwarding.nat64,
+                                &previous.key,
+                                previous.decision.nat,
+                                false,
+                                now_ns,
+                                worker_id,
+                            )
+                        {
+                            restored = false;
                         }
                     }
                 }
@@ -1171,11 +1204,8 @@ impl crate::afxdp::ha::SessionDomain {
             }
         }
         loop {
-            let (keys, round_start_size): (Vec<SessionKey>, usize) = {
-                let synced = lock_shared_recover(&self.sessions.synced);
-                let keys = synced.keys().take(batch).cloned().collect();
-                (keys, synced.len())
-            };
+            let round_start_size = self.sessions.synced.len();
+            let keys = self.sessions.synced.take_keys(batch);
             if keys.is_empty() {
                 break;
             }
@@ -1194,7 +1224,7 @@ impl crate::afxdp::ha::SessionDomain {
                     None,
                 );
             }
-            let round_end_size = lock_shared_recover(&self.sessions.synced).len();
+            let round_end_size = self.sessions.synced.len();
             if round_end_size >= round_start_size {
                 return Err("clear-no-progress");
             }
@@ -1207,12 +1237,16 @@ impl crate::afxdp::ha::SessionDomain {
         Ok(counts)
     }
 
-    /// asserted from a reading of the lock graph.
+    /// Publish one synced session row to the kernel session map, or record that
+    /// there was no map to publish into (#7209 / #18550 / #18792).
     fn publish_synced_entry_or_note_unpublished(
         &self,
+        forwarding: &ForwardingState,
         key: &SessionKey,
-        nat: NatDecision,
-        is_reverse: bool,
+        decision: SessionDecision,
+        metadata: &SessionMetadata,
+        origin: SessionOrigin,
+        allow_replace_local: bool,
     ) {
         // #7209: the loaded set is bound to `maps` for the whole publish, so the
         // descriptor cannot be closed between this check and the write below.
@@ -1224,24 +1258,25 @@ impl crate::afxdp::ha::SessionDomain {
                 .fetch_add(1, Ordering::Relaxed);
             return;
         };
-        // #1789: a failed HA-upsert publish silently loses synced state (the
-        // shim takes the NO_SESSION degraded path). No binding context here, so
-        // bump the shared counter. Distinct from the absent-map arm above: this
-        // one HAD a map and the kernel refused the write.
-        if publish_live_session_entry(
+        // #13675 / #18550 / #18792: publish through `publish_worker_session_map_entry`
+        // under the Coordinator holder so BOTH standby (`allow_replace_local == true`)
+        // and late active-RG (`allow_replace_local == false`) imports publish exact
+        // BPF steering without eager worker `UpsertSynced` fan-out, while preserving
+        // `#13675` `LocalDelivery -> PASS_TO_KERNEL` on active RGs and `#1789`
+        // `SESSION_PUBLISH_ERRORS_SHARED` accounting.
+        publish_worker_session_map_entry(
             SteeringMap {
                 fd: session_map_fd.fd,
                 owners: &self.steering_owners,
                 holder: crate::afxdp::bpf_map::SteeringHolder::Coordinator,
             },
+            forwarding,
             key,
-            nat,
-            is_reverse,
-        )
-        .is_err()
-        {
-            SESSION_PUBLISH_ERRORS_SHARED.fetch_add(1, Ordering::Relaxed);
-        }
+            decision,
+            metadata,
+            origin,
+            allow_replace_local,
+        );
     }
 
     pub fn upsert_synced_session(&self, entry: SyncedSessionEntry) -> SyncedImportOutcome {
@@ -1328,13 +1363,13 @@ impl crate::afxdp::ha::SessionDomain {
             .then(|| crate::session::forward_wire_key(&entry.key, entry.decision.nat))
             .filter(|wire| *wire != entry.key)
             .filter(|wire| {
-                lock_shared_recover(&self.sessions.synced)
-                    .get(wire)
-                    .is_some_and(|alias| {
+                self.sessions.synced.with_entry(wire, |opt| {
+                    opt.is_some_and(|alias| {
                         alias.origin.is_cluster_synced_origin()
                             && !alias.metadata.is_reverse
                             && alias.decision.nat == entry.decision.nat
                     })
+                })
             });
         let canonical_key = entry.key.clone();
         let outcome = self.upsert_synced_session_with_policy_inner(
@@ -1345,7 +1380,7 @@ impl crate::afxdp::ha::SessionDomain {
         );
         if outcome == SyncedImportOutcome::Applied
             && let Some(alias_key) = superseded_alias
-            && lock_shared_recover(&self.sessions.synced).contains_key(&canonical_key)
+            && self.sessions.synced.contains_key(&canonical_key)
         {
             let _ = self.delete_synced_session_gen_marked(
                 alias_key, 0, true, true, None, false, 0, None, None,
@@ -1424,7 +1459,6 @@ impl crate::afxdp::ha::SessionDomain {
         // #9718: command fan-out deliberately reloads the set after shared
         // publication below. This covers registration-before-publication;
         // the late-bringup reconciler covers publication-before-registration.
-        let worker_records = Arc::clone(&self.workers.load());
         let now_secs = monotonic_nanos() / 1_000_000_000;
         let ha_state = self.rg_runtime.load();
         // #13709: a previous reverse-companion key is needed to prepare the
@@ -1432,17 +1466,19 @@ impl crate::afxdp::ha::SessionDomain {
         // key through the recovery policy (#5154) so poison cannot hide an
         // existing incarnation; every refusal decision uses the authoritative
         // post-lease re-read below.
-        let candidate_stale_reverse_key = {
-            let sessions = lock_shared_recover(&self.sessions.synced);
-            sessions.get(&entry.key).and_then(|previous| {
-                if previous.metadata.is_reverse {
-                    return None;
-                }
-                let old_key = reverse_session_key(&previous.key, previous.decision.nat);
-                let new_key = reverse_session_key(&entry.key, entry.decision.nat);
-                (old_key != new_key).then_some(old_key)
-            })
-        };
+        let candidate_stale_reverse_key = self
+            .sessions
+            .synced
+            .with_entry(&entry.key, |opt| {
+                opt.and_then(|previous| {
+                    if previous.metadata.is_reverse {
+                        return None;
+                    }
+                    let old_key = reverse_session_key(&previous.key, previous.decision.nat);
+                    let new_key = reverse_session_key(&entry.key, entry.decision.nat);
+                    (old_key != new_key).then_some(old_key)
+                })
+            });
         #[cfg(test)]
         self.run_synced_upsert_after_snapshot_hook(&entry.key);
         // #2170 install-side guard (SMR C3): the post-lease check below
@@ -1546,30 +1582,30 @@ impl crate::afxdp::ha::SessionDomain {
         // companion retirement so concurrent imports see one coherent count.
         let import_cap_gate = lock_shared_recover(&self.sessions.import_cap_gate);
         let (previous_entry, synced_len, reverse_present, stale_reverse_present) = {
-            let sessions = lock_shared_recover(&self.sessions.synced);
-            let previous_entry = sessions.get(&entry.key).cloned();
+            let previous_entry = self.sessions.synced.get_cloned(&entry.key);
             let stale_reverse_present = previous_entry.as_ref().is_some_and(|previous| {
-                let old_reverse_key =
-                    reverse_session_key(&previous.key, previous.decision.nat);
+                let old_reverse_key = reverse_session_key(&previous.key, previous.decision.nat);
                 let new_reverse_key = reverse_session_key(&entry.key, entry.decision.nat);
                 !previous.metadata.is_reverse
                     && old_reverse_key != new_reverse_key
                     // Subtract only the companion that stale cleanup will
                     // match by owner key, generation, and session ID.
-                    && sessions.get(&old_reverse_key).is_some_and(|reverse| {
-                        reverse.metadata.is_reverse
-                            && reverse.generation == previous.generation
-                            && reverse.session_id == previous.session_id
-                            && reverse_session_key(&reverse.key, reverse.decision.nat)
-                                == previous.key
+                    && self.sessions.synced.with_entry(&old_reverse_key, |opt| {
+                        opt.is_some_and(|reverse| {
+                            reverse.metadata.is_reverse
+                                && reverse.generation == previous.generation
+                                && reverse.session_id == previous.session_id
+                                && reverse_session_key(&reverse.key, reverse.decision.nat)
+                                    == previous.key
+                        })
                     })
             });
             (
                 previous_entry,
-                sessions.len(),
+                self.sessions.synced.len(),
                 reverse_entry
                     .as_ref()
-                    .is_some_and(|reverse| sessions.contains_key(&reverse.key)),
+                    .is_some_and(|reverse| self.sessions.synced.contains_key(&reverse.key)),
                 stale_reverse_present,
             )
         };
@@ -1726,10 +1762,12 @@ impl crate::afxdp::ha::SessionDomain {
         }
         // #18531: an alias never books the translation (see
         // `upsert_synced_session_with_policy`).
-        let translation_reserved = entry.origin.is_peer_synced()
-            && !entry.metadata.is_reverse
-            && !is_alias
-            && !worker_records.is_empty();
+        // #18792: reserve with `NatHolder::SharedAuthority` unconditionally
+        // (including pre-bringup imports when no workers are registered yet) so
+        // imported NAT translations are held by shared authority until
+        // removed/swept, independent of worker materialization.
+        let translation_reserved =
+            entry.origin.is_peer_synced() && !entry.metadata.is_reverse && !is_alias;
         let (holder_snapshot, displaced_persistent_hold) = if translation_reserved {
             match self.reserve_synced_translation(
                 &mut entry,
@@ -1881,6 +1919,36 @@ impl crate::afxdp::ha::SessionDomain {
                 entry.metadata.egress_zone,
                 entry.decision.resolution,
             );
+        // #18792: stamp authoritative shared lifecycle metadata before
+        // publishing so `list_sessions_by_policy` (`created_ns`) and
+        // `SharedSessionSweeper` (`last_activity_ns`, `expires_after_ns`,
+        // `seen_rg_epoch`) govern un-materialized shared rows identically to
+        // worker-local replicas.
+        let stamp_now_ns = monotonic_nanos();
+        let fwd_timeout_ns = crate::session::synced_entry_timeout_ns(
+            entry.protocol,
+            entry.tcp_flags,
+            entry.metadata.inactivity_timeout_ns,
+            entry.tcp_close_class,
+            entry.tcp_handshake_state,
+            entry.rev_packets,
+        );
+        if entry.created_ns == 0 {
+            entry.created_ns = stamp_now_ns;
+        }
+        entry.last_activity_ns = entry.last_activity_ns.max(stamp_now_ns);
+        entry.expires_after_ns = fwd_timeout_ns;
+        entry.seen_rg_epoch = self.rg_epochs
+            [crate::afxdp::flow_cache::rg_epoch_index(entry.metadata.owner_rg_id)]
+            .load(Ordering::Acquire);
+        if let Some(reverse) = reverse_entry.as_mut() {
+            reverse.created_ns = entry.created_ns;
+            reverse.last_activity_ns = entry.last_activity_ns;
+            reverse.expires_after_ns = fwd_timeout_ns;
+            reverse.seen_rg_epoch = self.rg_epochs
+                [crate::afxdp::flow_cache::rg_epoch_index(reverse.metadata.owner_rg_id)]
+                .load(Ordering::Acquire);
+        }
         // #16223: the shared publish itself preserves the monotonic
         // handshake stage at its choke point (`publish_shared_session`),
         // so no import-side twin is needed here.
@@ -1892,7 +1960,9 @@ impl crate::afxdp::ha::SessionDomain {
             &entry,
         );
         // The shared replacement is now authoritative. Only at this commit
-        // point may a displaced inbound reference be retired.
+        // point may a displaced inbound reference or superseded NAT
+        // SharedAuthority (when replacement switched allocators/families) be
+        // retired.
         if let Some(displaced_hold) = displaced_persistent_hold {
             crate::nat::release_recorded_persistent_inbound_hold(
                 &forwarding.source_nat_rules,
@@ -1900,30 +1970,49 @@ impl crate::afxdp::ha::SessionDomain {
                 monotonic_nanos(),
             );
         }
-        // Keep the immediate BPF publish aligned with the worker-side
-        // ownership guard so XSK redirect state cannot get ahead of what
-        // the local SessionTable would actually accept.
-        //
-        // #18550: skipping this publish when THIS node is forwarding-active
-        // for the owner RG (or the owner RG is 0 and any RG is active here),
-        // e.g. a late import drained after takeover, does NOT
-        // leave the session unsteered. The shared publish above is
-        // unconditional and the worker fan-out below always runs; each
-        // worker's `handle_upsert_synced` applies the same guard in
-        // `upsert_synced_with_origin` and, if it installed the entry,
-        // publishes the steering rows itself (`publish_worker_session_map_entry`).
-        // Pinned by `tests_late_synced_publish_18550.rs`.
-        if synced_entry_allows_local_replace(
+        if let Some(previous) = previous_entry.as_ref()
+            && !previous.metadata.is_reverse
+            && previous.decision.nat != entry.decision.nat
+            && !crate::session::is_forward_wire_alias(&previous.key, previous.decision.nat)
+        {
+            let rel_now_ns = monotonic_nanos();
+            crate::nat::release_synced_source_nat_allocation_shared_authority_preserving_persistent_hold(
+                &forwarding.iface_nat_allocators,
+                &forwarding.source_nat_rules,
+                &previous.key,
+                previous.decision.nat,
+                false,
+                rel_now_ns,
+            );
+            crate::nat64::release_synced_nat64_allocation_shared_authority(
+                &forwarding.nat64,
+                &previous.key,
+                previous.decision.nat,
+                false,
+                rel_now_ns,
+            );
+        }
+        // #18550 / #18792: ALWAYS publish BPF `USERSPACE_SESSIONS` steering for
+        // forward + reverse after `#9678` passes and `publish_shared_session`
+        // commits — including late synced imports landing while this node is
+        // already active (`allow_replace_local == false`). Because P1 no longer
+        // fans out `WorkerCommand::UpsertSynced`, the coordinator is the sole
+        // steering publisher for imported rows; `publish_worker_session_map_entry`
+        // preserves `#13675` (`LocalDelivery -> PASS_TO_KERNEL` when
+        // `allow_replace_local == false`).
+        let allow_replace_local = synced_entry_allows_local_replace(
             ha_state.as_ref(),
             entry.metadata.owner_rg_id,
             now_secs,
-        ) {
-            self.publish_synced_entry_or_note_unpublished(
-                &entry.key,
-                entry.decision.nat,
-                entry.metadata.is_reverse,
-            );
-        }
+        );
+        self.publish_synced_entry_or_note_unpublished(
+            forwarding,
+            &entry.key,
+            entry.decision,
+            &entry.metadata,
+            entry.origin,
+            allow_replace_local,
+        );
         if !strict_mirror {
             self.publish_mirror_only(&entry);
         }
@@ -1942,69 +2031,38 @@ impl crate::afxdp::ha::SessionDomain {
                 &self.sessions.owner_rg_indexes,
                 reverse,
             );
-            if synced_entry_allows_local_replace(
+            let reverse_allow_replace_local = synced_entry_allows_local_replace(
                 ha_state.as_ref(),
                 reverse.metadata.owner_rg_id,
                 now_secs,
-            ) {
-                // #1789: same accounting for the synthesized reverse entry
-                // (was `let _ =`); #7209 folds it into the same authority.
-                self.publish_synced_entry_or_note_unpublished(
-                    &reverse.key,
-                    reverse.decision.nat,
-                    true,
-                );
-            }
+            );
+            // #1789 / #18550 / #18792: always publish synthesized reverse steering.
+            self.publish_synced_entry_or_note_unpublished(
+                forwarding,
+                &reverse.key,
+                reverse.decision,
+                &reverse.metadata,
+                reverse.origin,
+                reverse_allow_replace_local,
+            );
             if !strict_mirror {
                 self.publish_mirror_only(reverse);
             }
         }
-        // #6242: fan out to each worker's command queue via its runtime record.
-        // #9718: reload the worker set AFTER publishing shared authority.
-        // This is the registration-before-publication half; the late-bringup
-        // reconciler handles publication-before-registration.
-        let worker_records_for_fanout = Arc::clone(&self.workers.load());
+        // #18792 Phase 1 (P1): eager per-worker `WorkerCommand::UpsertSynced`
+        // fan-out is removed; workers materialize lazily from `shared_sessions`
+        // on packet hit. KEEP `InstallPptpAssociation` fan-out so PPTP control
+        // channels remain associated across all workers (#15153 B11-01).
         let mut repair_pending = false;
         let mut repair_overflow = false;
-        for (&worker_id, rec) in worker_records_for_fanout.iter() {
-            // #9900 F-093: shed dead workers — no thread will ever drain this queue.
-            if rec.shed_if_dead(1 + reverse_entry.is_some() as u64) {
-                continue;
-            }
-            // #1790/#1807: recover-and-push instead of silently skipping a
-            // poisoned queue (same policy as update_ha_state).
-            let mut pending = worker_queue::lock_recover(&rec.handle.commands);
-            let mut forward_position = None;
-            if !worker_queue::push_bounded(&mut pending, WorkerCommand::UpsertSynced(entry.clone()))
-            {
-                forward_position = Some(worker_queue::session_import_repair_position(
-                    worker_id,
-                    pending.len(),
-                ));
-            }
-            let mut reverse_position = None;
-            if let Some(reverse) = &reverse_entry
-                && !worker_queue::push_bounded(
-                    &mut pending,
-                    WorkerCommand::UpsertSynced(reverse.clone()),
-                )
-            {
-                reverse_position = Some(worker_queue::session_import_repair_position(
-                    worker_id,
-                    pending.len(),
-                ));
-            }
-            let mut pptp_position = None;
-            // #15950: a disabled PPTP ALG must not install HA-imported calls.
-            if let Some(call) = pptp_call.filter(|_| forwarding.pptp_enabled()) {
-                // Queue after the session replica so the worker first has the
-                // discriminator-bearing session that this call resolves.
-                // #15153 (B11-01): a refused association push is repair debt
-                // on the forward key, exactly like a refused UpsertSynced.
-                // The debt re-reads the shared entry at its FIFO boundary
-                // and handle_upsert_synced re-derives the association from
-                // entry.pptp_call_ids, so the worker still resolves the
-                // call's GRE instead of falling to unassociated handling.
+        if let Some(call) = pptp_call.filter(|_| forwarding.pptp_enabled()) {
+            let worker_records_for_fanout = Arc::clone(&self.workers.load());
+            for (&worker_id, rec) in worker_records_for_fanout.iter() {
+                if rec.shed_if_dead(1) {
+                    continue;
+                }
+                let mut pending = worker_queue::lock_recover(&rec.handle.commands);
+                let mut pptp_position = None;
                 if !worker_queue::push_bounded(
                     &mut pending,
                     WorkerCommand::InstallPptpAssociation(call),
@@ -2014,40 +2072,21 @@ impl crate::afxdp::ha::SessionDomain {
                         pending.len(),
                     ));
                 }
-            }
-            // #11718: publish positional repair debt before releasing `pending`;
-            // otherwise repeated drains can cross the refused-import boundary
-            // while this producer is descheduled.
-            if let Some(position) = forward_position {
-                if position.is_none_or(|position| {
-                    !worker_queue::record_session_import_repair(worker_id, &entry.key, position)
-                }) {
-                    repair_overflow = true;
-                } else {
-                    repair_pending = true;
+                if let Some(position) = pptp_position {
+                    if position.is_none_or(|position| {
+                        !worker_queue::record_session_import_repair(
+                            worker_id,
+                            &entry.key,
+                            position,
+                        )
+                    }) {
+                        repair_overflow = true;
+                    } else {
+                        repair_pending = true;
+                    }
                 }
+                drop(pending);
             }
-            if let Some(position) = reverse_position
-                && let Some(reverse) = &reverse_entry
-            {
-                if position.is_none_or(|position| {
-                    !worker_queue::record_session_import_repair(worker_id, &reverse.key, position)
-                }) {
-                    repair_overflow = true;
-                } else {
-                    repair_pending = true;
-                }
-            }
-            if let Some(position) = pptp_position {
-                if position.is_none_or(|position| {
-                    !worker_queue::record_session_import_repair(worker_id, &entry.key, position)
-                }) {
-                    repair_overflow = true;
-                } else {
-                    repair_pending = true;
-                }
-            }
-            drop(pending);
         }
         let outcome = if repair_overflow {
             SyncedImportOutcome::AppliedRepairOverflow
@@ -2086,24 +2125,22 @@ impl crate::afxdp::ha::SessionDomain {
     /// matches" would resolve to "delete nothing" — quiet, and indistinguishable
     /// from a clean miss.
     pub fn synced_session_contains(&self, key: &SessionKey) -> bool {
-        lock_shared_recover(&self.sessions.synced).contains_key(key)
+        self.sessions.synced.contains_key(key)
     }
     /// #10509: a BPF-mirror GRE delete cannot name the discriminator because
     /// that value is outside the conntrack ABI. Match every discriminator
     /// variant for the exact tuple/domain, then use the ordinary full-pair
     /// delete so NAT, shared maps, and worker replicas are all torn down.
     pub fn synced_tunnel_variant_contains(&self, key: &SessionKey) -> bool {
-        lock_shared_recover(&self.sessions.synced)
-            .keys()
-            .any(|candidate| {
-                candidate.addr_family == key.addr_family
-                    && candidate.protocol == key.protocol
-                    && candidate.src_ip == key.src_ip
-                    && candidate.dst_ip == key.dst_ip
-                    && candidate.src_port == key.src_port
-                    && candidate.dst_port == key.dst_port
-                    && candidate.routing_domain == key.routing_domain
-            })
+        self.sessions.synced.any_entry(|candidate, _| {
+            candidate.addr_family == key.addr_family
+                && candidate.protocol == key.protocol
+                && candidate.src_ip == key.src_ip
+                && candidate.dst_ip == key.dst_ip
+                && candidate.src_port == key.src_port
+                && candidate.dst_port == key.dst_port
+                && candidate.routing_domain == key.routing_domain
+        })
     }
 
     /// #17133: purge every discriminator variant of the tuple under the
@@ -2116,19 +2153,15 @@ impl crate::afxdp::ha::SessionDomain {
         mode: SyncedDeleteMode,
         forward_only: bool,
     ) -> SyncedDeleteOutcome {
-        let variants: Vec<SessionKey> = lock_shared_recover(&self.sessions.synced)
-            .keys()
-            .filter(|candidate| {
-                candidate.addr_family == key.addr_family
-                    && candidate.protocol == key.protocol
-                    && candidate.src_ip == key.src_ip
-                    && candidate.dst_ip == key.dst_ip
-                    && candidate.src_port == key.src_port
-                    && candidate.dst_port == key.dst_port
-                    && candidate.routing_domain == key.routing_domain
-            })
-            .cloned()
-            .collect();
+        let variants: Vec<SessionKey> = self.sessions.synced.collect_keys_where(|candidate, _| {
+            candidate.addr_family == key.addr_family
+                && candidate.protocol == key.protocol
+                && candidate.src_ip == key.src_ip
+                && candidate.dst_ip == key.dst_ip
+                && candidate.src_port == key.src_port
+                && candidate.dst_port == key.dst_port
+                && candidate.routing_domain == key.routing_domain
+        });
         let mut outcome = SyncedDeleteOutcome::Applied;
         for variant in variants {
             // #12886: never discard a local outcome — a gate-busy /
@@ -2228,7 +2261,7 @@ impl crate::afxdp::ha::SessionDomain {
     /// forward-wire index holds only forward rows, keyed by their translated
     /// tuple, and an ambiguous index entry resolves to nothing.
     fn canonical_for_translated_peer_delete(&self, key: &SessionKey) -> Option<SessionKey> {
-        if lock_shared_recover(&self.sessions.synced).contains_key(key) {
+        if self.sessions.synced.contains_key(key) {
             return None;
         }
         crate::afxdp::shared_ops::lookup_shared_forward_wire_match(
@@ -2272,7 +2305,9 @@ impl crate::afxdp::ha::SessionDomain {
         if expected_forward == 0 {
             return SyncedDeleteOutcome::RefusedIdentity;
         }
-        let candidate = lock_shared_recover(&self.sessions.synced).get(key).cloned();
+        let view = self.runtime_view();
+        let forwarding = view.forwarding();
+        let candidate = self.sessions.synced.get_cloned(key);
         let Some(entry) = candidate.as_ref() else {
             return SyncedDeleteOutcome::StaleForward;
         };
@@ -2289,10 +2324,7 @@ impl crate::afxdp::ha::SessionDomain {
             let derived = reverse_session_key(key, entry.decision.nat);
             match (captured_companion, expected_companion) {
                 (None, 0) => {
-                    if lock_shared_recover(&self.sessions.synced)
-                        .get(&derived)
-                        .is_some()
-                    {
+                    if self.sessions.synced.contains_key(&derived) {
                         return SyncedDeleteOutcome::RefusedIdentity;
                     }
                 }
@@ -2302,13 +2334,17 @@ impl crate::afxdp::ha::SessionDomain {
                         // (partial), never remove by an uncertain key.
                         partial = true;
                     } else {
-                        match lock_shared_recover(&self.sessions.synced).get(&derived) {
+                        match self
+                            .sessions
+                            .synced
+                            .with_entry(&derived, |opt| opt.map(|reverse| reverse.session_id))
+                        {
                             // Idempotent absent (idle race won between READ and
                             // delete): converged, not partial. Only a LIVE
                             // different incarnation preserves and reports.
                             None => {}
-                            Some(reverse) => {
-                                if reverse.session_id != expected {
+                            Some(reverse_id) => {
+                                if reverse_id != expected {
                                     partial = true;
                                 } else {
                                     // Self-reversing (derived == forward key): the
@@ -2404,6 +2440,19 @@ impl crate::afxdp::ha::SessionDomain {
                     metadata.is_reverse = true;
                     steering(companion, removed_forward.decision, &metadata);
                 }
+            }
+        }
+        // #18792: release NatHolder::SharedAuthority (+ CoordinatorImported
+        // persistent hold) for the removed shared forward row, and emit
+        // RT_FLOW_CLOSE_REASON_POLICY_DELETE (8) if no worker materialized it.
+        if !removed_forward.metadata.is_reverse {
+            let _ = self.release_shared_authority_reservation(
+                forwarding,
+                &removed_forward,
+                &removed_forward.key,
+            );
+            if removed_forward.materialized_workers == 0 {
+                self.emit_unmaterialized_rt_flow_close(forwarding, &removed_forward, 8);
             }
         }
         if partial {
@@ -2511,9 +2560,7 @@ impl crate::afxdp::ha::SessionDomain {
         // That is a stale delete killing a NEWER same-key replacement the
         // helper had already mirrored: exactly the outcome this guard exists
         // to prevent, reachable via a contained worker panic.
-        let candidate_entry = lock_shared_recover(&self.sessions.synced)
-            .get(&key)
-            .cloned();
+        let candidate_entry = self.sessions.synced.get_cloned(&key);
         let _delete_reverse = !forward_only;
         if let Some(entry) = candidate_entry.as_ref()
             && entry.generation != 0
@@ -2904,9 +2951,9 @@ impl crate::afxdp::ha::SessionDomain {
                     None => reverse_key
                         .as_ref()
                         .and_then(|rk| {
-                            lock_shared_recover(&self.sessions.synced)
-                                .get(rk)
-                                .map(|e| e.session_id)
+                            self.sessions
+                                .synced
+                                .with_entry(rk, |opt| opt.map(|e| e.session_id))
                         })
                         .unwrap_or(0),
                 };
@@ -2972,25 +3019,34 @@ impl crate::afxdp::ha::SessionDomain {
                 }
             }
         }
-        // #16575: after a successful shared removal of a forward entry,
-        // release the coordinator's holder-less import reservation. The
-        // per-worker loop above covers only a REFUSED delete push for a
-        // worker that adopted the reservation; a worker whose import
-        // fan-out was refused (repair debt) but whose delete push was
-        // accepted never adopted it, so nobody else releases it. The
-        // untracked release frees only `holders == 0` records, so an
-        // adopted twin (any worker bit set) is untouched here and freed
-        // exactly once by the last worker's own teardown.
-        if let Some(entry) = removed_entry.as_ref()
-            && self.release_unadopted_import_reservation_untracked(forwarding, entry, &key)
-        {
-            // #16575: count an actual holder-less free here so the tunnel
-            // purge (which runs the same untracked sweep right after this
-            // delete) does not lose the #8138/#14961 count when its own
-            // attempt no-ops because the port is already freed.
-            self.sessions
-                .tunnel_purge_reservations_released
-                .fetch_add(1, Ordering::Relaxed);
+        // #16575 / #18792: release the coordinator's `NatHolder::SharedAuthority`
+        // reservation (plus `CoordinatorImported` persistent hold) for a forward
+        // entry whose shared authority this delete just removed. If any worker
+        // still holds its own `NatHolder::Worker(W)` bit, the port stays held
+        // until that worker's own teardown completes.
+        if let Some(entry) = removed_entry.as_ref() {
+            if self.release_shared_authority_reservation(forwarding, entry, &key) {
+                // #16575: count an actual free here so the tunnel purge
+                // (which runs the same sweep right after this delete) does not
+                // lose the #8138/#14961 count when its own attempt no-ops.
+                self.sessions
+                    .tunnel_purge_reservations_released
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            // #18792: ClearSessions on an active-RG un-materialized forward row
+            // (`materialized_workers == 0`) emits `RT_FLOW_CLOSE_REASON_CLEAR`
+            // (`tcp_close_class = 7`) since no worker will emit it on delete.
+            if clear_fence.is_some()
+                && !entry.metadata.is_reverse
+                && entry.materialized_workers == 0
+                && crate::afxdp::session_glue::node_forwards_session_rg(
+                    rg_runtime.as_ref(),
+                    entry.metadata.owner_rg_id,
+                    now_secs,
+                )
+            {
+                self.emit_unmaterialized_rt_flow_close(forwarding, entry, 7);
+            }
         }
         if strict_mirror && !mirror_delete_ok {
             SyncedDeleteOutcome::RefusedMirrorDelete
@@ -3067,7 +3123,13 @@ impl crate::afxdp::ha::SessionDomain {
     /// Each family is self-gated (SNAT on `rewrite_src`, NAT64 on
     /// `nat.nat64`), so calling both mirrors the reserve twin in
     /// `reserve_synced_translation`.
-    fn release_unadopted_import_reservation_untracked(
+    /// #16575 / #18792: release the coordinator's `NatHolder::SharedAuthority`
+    /// reservation (and `CoordinatorImported` persistent hold, if owned) for a
+    /// forward entry whose shared authority was removed. Returns whether either
+    /// family actually freed the underlying port. Over-release-safe: if any
+    /// worker bit (`holders != 0`) remains set, clearing `shared_held` keeps
+    /// the allocation alive until the last worker releases its bit.
+    pub(in crate::afxdp::ha) fn release_shared_authority_reservation(
         &self,
         forwarding: &ForwardingState,
         entry: &SyncedSessionEntry,
@@ -3081,7 +3143,7 @@ impl crate::afxdp::ha::SessionDomain {
             Some(hold)
                 if hold.owner == crate::nat::PersistentLeaseOwner::CoordinatorImported =>
             {
-                crate::nat::release_synced_source_nat_allocation_untracked_with_hold(
+                crate::nat::release_synced_source_nat_allocation_shared_authority_with_hold(
                     &forwarding.iface_nat_allocators,
                     &forwarding.source_nat_rules,
                     key,
@@ -3092,7 +3154,7 @@ impl crate::afxdp::ha::SessionDomain {
                 )
             }
             _ => {
-                crate::nat::release_synced_source_nat_allocation_untracked_preserving_persistent_hold(
+                crate::nat::release_synced_source_nat_allocation_shared_authority_preserving_persistent_hold(
                     &forwarding.iface_nat_allocators,
                     &forwarding.source_nat_rules,
                     key,
@@ -3102,7 +3164,7 @@ impl crate::afxdp::ha::SessionDomain {
                 )
             }
         };
-        let nat64_freed = crate::nat64::release_synced_nat64_allocation_untracked_for_purge(
+        let nat64_freed = crate::nat64::release_synced_nat64_allocation_shared_authority(
             &forwarding.nat64,
             key,
             entry.decision.nat,
@@ -3163,7 +3225,7 @@ impl crate::afxdp::ha::SessionDomain {
         policy_counter_idx: 0,
         policy_counter: None,
         nat_scope_ifindex: None, };
-        let _ = self.upsert_synced_session(SyncedSessionEntry {
+        let _ = self.upsert_synced_session(SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
             sibling_last_seen_ns: 0, last_served_ns: 0,
             key,
         decision: SessionDecision {
@@ -3294,7 +3356,7 @@ mod rejected_mirror_reservation_10790_tests {
         generation: u64,
         session_id: u64,
     ) -> SyncedSessionEntry {
-        SyncedSessionEntry {
+        SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
             sibling_last_seen_ns: 0, last_served_ns: 0,
             key,
         decision: SessionDecision {
@@ -3430,7 +3492,7 @@ mod rejected_mirror_reservation_10790_tests {
             routing_domain: 0,
         };
         let pool_port = 23_090;
-        let entry = SyncedSessionEntry {
+        let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
             sibling_last_seen_ns: 0, last_served_ns: 0,
             key: key.clone(),
         decision: SessionDecision {
@@ -3507,7 +3569,7 @@ mod rejected_mirror_reservation_10790_tests {
             "a refused NAT import must not strand its pool port"
         );
         assert!(
-            lock_shared_recover(&coordinator.session_domain.sessions.synced).is_empty(),
+            (coordinator.session_domain.sessions.synced).lock_recover_for_test().is_empty(),
             "strict refusal must leave no shared session authority"
         );
         assert!(
@@ -3541,7 +3603,7 @@ mod rejected_mirror_reservation_10790_tests {
             "a refused import must release the translated NAT64 port"
         );
         assert!(
-            lock_shared_recover(&coordinator.session_domain.sessions.synced).is_empty(),
+            (coordinator.session_domain.sessions.synced).lock_recover_for_test().is_empty(),
             "strict refusal must leave no shared session authority"
         );
         assert!(
@@ -3587,7 +3649,7 @@ mod rejected_mirror_reservation_10790_tests {
         );
         assert!(nat64_allocator.debug_is_port_occupied(0, 51_001));
         assert!(!nat64_allocator.debug_is_port_occupied(0, 51_002));
-        let stored = lock_shared_recover(&coordinator.session_domain.sessions.synced)
+        let stored = (coordinator.session_domain.sessions.synced).lock_recover_for_test()
             .get(&key)
             .cloned()
             .expect("the pre-existing authority must survive refusal");
@@ -3661,7 +3723,7 @@ mod rejected_mirror_reservation_10790_tests {
         );
         assert!(source_allocator.debug_is_port_occupied(0, 51_010));
         assert!(!source_allocator.debug_is_port_occupied(0, 51_011));
-        let stored = lock_shared_recover(&coordinator.session_domain.sessions.synced)
+        let stored = (coordinator.session_domain.sessions.synced).lock_recover_for_test()
             .get(&key)
             .cloned()
             .expect("the pre-existing authority must survive refusal");
@@ -3949,7 +4011,7 @@ mod rejected_mirror_reservation_10790_tests {
             SyncedImportOutcome::Applied
         );
         let stored_hold = |coordinator: &Coordinator| {
-            lock_shared_recover(&coordinator.session_domain.sessions.synced)
+            (coordinator.session_domain.sessions.synced).lock_recover_for_test()
                 .get(&inbound_key)
                 .and_then(|stored| stored.persistent_lease_hold)
         };
@@ -4188,7 +4250,7 @@ mod rejected_mirror_reservation_10790_tests {
             &coordinator.session_domain.dynamic_neighbors,
             &[1],
         );
-        let demoted = lock_shared_recover(&coordinator.session_domain.sessions.synced)
+        let demoted = (coordinator.session_domain.sessions.synced).lock_recover_for_test()
             .get(&inbound_key)
             .cloned()
             .expect("demotion preserves shared authority");
@@ -4209,7 +4271,7 @@ mod rejected_mirror_reservation_10790_tests {
                     .upsert_synced_session(peer_refresh),
                 SyncedImportOutcome::Applied
             );
-            let imported = lock_shared_recover(&coordinator.session_domain.sessions.synced)
+            let imported = (coordinator.session_domain.sessions.synced).lock_recover_for_test()
                 .get(&inbound_key)
                 .cloned()
                 .expect("peer refresh remains shared authority");
@@ -4335,7 +4397,7 @@ mod rejected_mirror_reservation_10790_tests {
                 .map(|lease| lease.inbound_flows)
         };
         assert_eq!(inbound_flows(), Some(1));
-        let incumbent_hold = lock_shared_recover(&coordinator.session_domain.sessions.synced)
+        let incumbent_hold = (coordinator.session_domain.sessions.synced).lock_recover_for_test()
             .get(&inbound_key)
             .and_then(|stored| stored.persistent_lease_hold)
             .expect("import records the incumbent's exact lease hold");
@@ -4359,7 +4421,7 @@ mod rejected_mirror_reservation_10790_tests {
                 SyncedImportOutcome::RejectedMirrorPublish
             );
         }
-        let stored = lock_shared_recover(&coordinator.session_domain.sessions.synced)
+        let stored = (coordinator.session_domain.sessions.synced).lock_recover_for_test()
             .get(&inbound_key)
             .cloned()
             .expect("rejected replacement leaves the incumbent authoritative");
@@ -4521,7 +4583,7 @@ mod rejected_mirror_reservation_10790_tests {
         if !address_only {
             assert!(source_allocator.debug_is_port_occupied(0, PEER_PORT));
         }
-        let stored = lock_shared_recover(&coordinator.session_domain.sessions.synced)
+        let stored = (coordinator.session_domain.sessions.synced).lock_recover_for_test()
             .get(&key)
             .cloned()
             .expect("the local authority survives mirror refusal");
@@ -4844,7 +4906,7 @@ mod rejected_mirror_reservation_10790_tests {
         assert_eq!(coordinator.mirror_restore_republished_total(), 1);
         assert_eq!(coordinator.mirror_restore_failed_total(), 0);
         assert!(
-            !lock_shared_recover(&coordinator.session_domain.sessions.synced).contains_key(&key_c),
+            !(coordinator.session_domain.sessions.synced).lock_recover_for_test().contains_key(&key_c),
             "strict refusal must not publish C as shared authority"
         );
     }
@@ -5356,7 +5418,7 @@ mod rejected_mirror_reservation_10790_tests {
         );
         {
             let sessions =
-                crate::afxdp::shared_ops::lock_shared_recover(&coordinator.sessions.synced);
+                (coordinator.sessions.synced).lock_recover_for_test();
             let stored = sessions.get(&key).expect("imported session");
             assert_eq!(
                 stored.metadata.policy_counter_idx, 2,
@@ -5386,7 +5448,7 @@ mod rejected_mirror_reservation_10790_tests {
             coordinator.upsert_synced_session(unresolved),
             SyncedImportOutcome::Applied
         );
-        let sessions = crate::afxdp::shared_ops::lock_shared_recover(&coordinator.sessions.synced);
+        let sessions = (coordinator.sessions.synced).lock_recover_for_test();
         let stored = sessions.get(&unresolved_key).expect("unresolved session");
         assert_eq!(
             stored.metadata.policy_counter_idx, 0,
@@ -5467,19 +5529,18 @@ mod rejected_mirror_reservation_10790_tests {
         };
         let entry = synced_entry(key.clone(), nat, 1, 7_575);
         fill_worker_queue(&commands);
+        // #18792 (P1): non-PPTP synced import reserves `NatHolder::SharedAuthority`
+        // without pushing `UpsertSynced` onto worker queues, so a full worker
+        // queue does not block import or strand the port on delete.
         assert_eq!(
             coordinator.session_domain.upsert_synced_session(entry),
-            SyncedImportOutcome::AppliedRepairPending,
-            "fixture: refused fan-out must latch repair debt"
-        );
-        assert!(
-            crate::afxdp::worker_queue::has_session_import_repair_debt(WORKER_ID),
-            "fixture: repair debt must be latched"
+            SyncedImportOutcome::Applied,
+            "#18792: non-PPTP import succeeds without worker queue push"
         );
         let alloc = &coordinator.forwarding.source_nat_rules[0].pool_allocator;
         assert!(
             alloc.debug_is_port_occupied(0, 51_075),
-            "fixture: coordinator Untracked reservation must hold the port"
+            "fixture: coordinator SharedAuthority reservation must hold the port"
         );
         {
             let mut pending = commands.lock().expect("worker commands");
@@ -5490,8 +5551,7 @@ mod rejected_mirror_reservation_10790_tests {
             .delete_synced_session(key.clone(), false);
         assert!(
             !alloc.debug_is_port_occupied(0, 51_075),
-            "#16575: accepted delete after refused import stranded the \
-             holder-less reservation (PORT_HELD=true)"
+            "#16575 / #18792: accepted delete must release SharedAuthority reservation when holders == 0"
         );
         let mut worker_sessions = crate::session::SessionTable::new();
         let mut scratch = VecDeque::new();
@@ -5528,7 +5588,7 @@ mod rejected_mirror_reservation_10790_tests {
         fill_worker_queue(&commands);
         assert_eq!(
             coordinator.session_domain.upsert_synced_session(entry),
-            SyncedImportOutcome::AppliedRepairPending
+            SyncedImportOutcome::Applied
         );
         let flow = crate::nat::SourceNatFlowKey {
             protocol: key.protocol,
@@ -5601,9 +5661,15 @@ mod rejected_mirror_reservation_10790_tests {
         };
         let entry = synced_entry(key.clone(), nat, 1, 7_577);
         assert_eq!(
-            coordinator.session_domain.upsert_synced_session(entry),
+            coordinator.session_domain.upsert_synced_session(entry.clone()),
             SyncedImportOutcome::Applied
         );
+        // #18792 (P1): adopt Worker(0) explicitly (modeling lazy materialization)
+        // before testing Control A's refused-delete dropped-repair release.
+        commands
+            .lock()
+            .expect("worker commands")
+            .push_back(WorkerCommand::UpsertSynced(entry));
         let mut worker_sessions = crate::session::SessionTable::new();
         let mut scratch = VecDeque::new();
         drain_worker_once(
@@ -5652,9 +5718,16 @@ mod rejected_mirror_reservation_10790_tests {
         };
         let entry = synced_entry(key.clone(), nat, 1, 7_578);
         assert_eq!(
-            coordinator.session_domain.upsert_synced_session(entry),
+            coordinator.session_domain.upsert_synced_session(entry.clone()),
             SyncedImportOutcome::Applied
         );
+        // #18792 (P1): adopt Worker(0) explicitly (modeling lazy materialization)
+        // so Control B verifies that dropping SharedAuthority on coordinator
+        // delete keeps the port held by Worker(0) until the worker drains DeleteSynced.
+        commands
+            .lock()
+            .expect("worker commands")
+            .push_back(WorkerCommand::UpsertSynced(entry));
         let mut worker_sessions = crate::session::SessionTable::new();
         let mut scratch = VecDeque::new();
         drain_worker_once(
@@ -5775,7 +5848,7 @@ mod rejected_mirror_reservation_10790_tests {
     }
 
     fn assert_bare_tuple_index_matches_synced_19217(coordinator: &Coordinator) {
-        let synced = lock_shared_recover(&coordinator.session_domain.sessions.synced);
+        let synced = (coordinator.session_domain.sessions.synced).lock_recover_for_test();
         let index = lock_shared_recover(
             &coordinator
                 .session_domain
@@ -5855,7 +5928,7 @@ mod rejected_mirror_reservation_10790_tests {
             conntrack_publishes().len()
         );
         assert_bare_tuple_index_matches_synced_19217(&coordinator);
-        assert!(lock_shared_recover(&coordinator.session_domain.sessions.synced).is_empty());
+        assert!((coordinator.session_domain.sessions.synced).lock_recover_for_test().is_empty());
         assert!(lock_shared_recover(&coordinator.session_domain.sessions.nat).is_empty());
         assert!(lock_shared_recover(&coordinator.session_domain.sessions.forward_wire).is_empty());
     }
@@ -5957,7 +6030,7 @@ mod rejected_mirror_reservation_10790_tests {
             "reverse mirror row must be deleted when no survivor exists"
         );
         assert_bare_tuple_index_matches_synced_19217(&coordinator);
-        assert!(lock_shared_recover(&coordinator.session_domain.sessions.synced).is_empty());
+        assert!((coordinator.session_domain.sessions.synced).lock_recover_for_test().is_empty());
         assert!(lock_shared_recover(&coordinator.session_domain.sessions.nat).is_empty());
         assert!(lock_shared_recover(&coordinator.session_domain.sessions.forward_wire).is_empty());
 
@@ -6095,7 +6168,7 @@ mod rejected_mirror_reservation_10790_tests {
             .clear_mirror_with_batch(2)
             .expect("clear must succeed");
         assert_bare_tuple_index_matches_synced_19217(&coordinator);
-        assert!(lock_shared_recover(&coordinator.session_domain.sessions.synced).is_empty());
+        assert!((coordinator.session_domain.sessions.synced).lock_recover_for_test().is_empty());
         assert!(lock_shared_recover(&coordinator.session_domain.sessions.nat).is_empty());
         assert!(lock_shared_recover(&coordinator.session_domain.sessions.forward_wire).is_empty());
         assert!(
@@ -6292,7 +6365,7 @@ mod rejected_mirror_reservation_10790_tests {
                 elapsed
             );
             assert_bare_tuple_index_matches_synced_19217(&coordinator);
-            assert!(lock_shared_recover(&coordinator.session_domain.sessions.synced).is_empty());
+            assert!((coordinator.session_domain.sessions.synced).lock_recover_for_test().is_empty());
         }
 
         // Part 3: clear_mirror_with_batch over N=4096 synced sessions.
@@ -6328,7 +6401,7 @@ mod rejected_mirror_reservation_10790_tests {
                 elapsed
             );
             assert_bare_tuple_index_matches_synced_19217(&coordinator);
-            assert!(lock_shared_recover(&coordinator.session_domain.sessions.synced).is_empty());
+            assert!((coordinator.session_domain.sessions.synced).lock_recover_for_test().is_empty());
         }
     }
 

@@ -1894,6 +1894,10 @@ impl super::Coordinator {
                 continue;
             }
             let id = *worker_id;
+            // #18792: clear the retired worker's materialization bit across
+            // `ShardedSharedSessions` so `SharedSessionSweeper` can reclaim any
+            // shared rows only this dead/retired worker had materialized.
+            self.sessions.synced.retire_materialized_worker(id);
             let worker_freed = self
                 .forwarding
                 .iface_nat_allocators

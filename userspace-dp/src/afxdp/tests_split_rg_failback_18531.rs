@@ -135,7 +135,7 @@ pub(super) fn imported_pair_entry(
     rewrite_src: IpAddr,
 ) -> SyncedSessionEntry {
     let next_hop = key.dst_ip;
-    SyncedSessionEntry {
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key,
         decision: SessionDecision {
@@ -308,7 +308,7 @@ fn drive_at(
     config_generation: u64,
     neighbor_generation: u64,
 ) -> Outcome {
-    let shared = Arc::new(Mutex::new(FastMap::default()));
+    let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     drive_at_with_shared(
         sessions,
         forwarding,
@@ -333,7 +333,7 @@ pub(super) fn drive_at_with_shared(
     mut meta: UserspaceDpMeta,
     config_generation: u64,
     neighbor_generation: u64,
-    shared: &Arc<Mutex<FastMap<crate::session::SessionKey, SyncedSessionEntry>>>,
+    shared: &Arc<crate::afxdp::ShardedSharedSessions>,
 ) -> Outcome {
     meta.config_generation = config_generation;
     let mut bindings = bindings();
@@ -497,7 +497,7 @@ fn promoted_on_owner(forwarding: &ForwardingState, now_ns: u64) -> SessionTable 
     // permit and promotes only the incarnation shared still names. The HA
     // import published the pair to shared before it fanned it out to the
     // workers, so the takeover packet runs against that shared row.
-    let imported_shared = Arc::new(Mutex::new(FastMap::default()));
+    let imported_shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     for key in [forward_key(), reverse_key()] {
         let entry = sessions
             .synced_entry_for(&key)
@@ -2388,7 +2388,7 @@ fn worker_alias_import_books_no_translation_18531() {
     };
     let canonical_key = crate::afxdp::testfx::test_key();
     let alias_key = crate::session::forward_wire_key(&canonical_key, nat);
-    let entry = |key: crate::session::SessionKey| SyncedSessionEntry {
+    let entry = |key: crate::session::SessionKey| SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key,
         decision: SessionDecision {
@@ -2472,7 +2472,7 @@ fn unmarked_alias_import_books_no_translation_18927() {
     };
     let canonical_key = crate::afxdp::testfx::test_key();
     let alias_key = crate::session::forward_wire_key(&canonical_key, nat);
-    let entry = |key: crate::session::SessionKey| SyncedSessionEntry {
+    let entry = |key: crate::session::SessionKey| SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key,
         decision: SessionDecision {
@@ -2790,7 +2790,7 @@ fn alias_reverse_reply_keeps_its_cached_redirect_18566() {
         // ONE set of bindings for every reply, so the flow cache persists
         // (the #18531 harness builds fresh bindings per packet).
         let mut bindings = bindings();
-        let shared = Arc::new(Mutex::new(FastMap::default()));
+        let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         for i in 0..4u64 {
             let (frame, mut meta) = wan_reply_frame_to(family, alias.key.src_port);
             meta.config_generation = 7;
@@ -3101,7 +3101,7 @@ fn synced_alias_origin_is_import_stamped_and_reverse_propagated_18927() {
         "the marked wire alias imports"
     );
     let alias_rows =
-        crate::afxdp::shared_ops::lock_shared_recover(&alias_coordinator.sessions.synced);
+        (alias_coordinator.sessions.synced).lock_recover_for_test();
     assert!(
         alias_rows
             .get(&alias.key)
@@ -3144,7 +3144,7 @@ fn synced_alias_origin_is_import_stamped_and_reverse_propagated_18927() {
         "the unmarked identity canonical imports"
     );
     let identity_rows =
-        crate::afxdp::shared_ops::lock_shared_recover(&identity_coordinator.sessions.synced);
+        (identity_coordinator.sessions.synced).lock_recover_for_test();
     assert!(
         !identity_rows
             .get(&identity.key)

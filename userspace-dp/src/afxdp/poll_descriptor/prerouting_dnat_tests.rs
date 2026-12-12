@@ -280,7 +280,7 @@ fn stage11_claim_17197(
     let mirror_targets = MirrorTargetMap::default();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
     let pptp_control = Arc::new(crate::session::pptp_control::PptpControlInbox::default());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();

@@ -352,6 +352,80 @@ pub(crate) fn release_synced_source_nat_allocation_untracked_preserving_persiste
     )
 }
 
+/// #18792: release the `NatHolder::SharedAuthority` hold (and a recorded
+/// coordinator-owned persistent inbound hold, if any) on forward shared-row
+/// removal. Preserves any surviving `NatHolder::Worker(_)` holders.
+pub(crate) fn release_synced_source_nat_allocation_shared_authority_with_hold(
+    iface_allocs: &InterfaceNatAllocators,
+    rules: &[SourceNatRule],
+    key: &crate::session::SessionKey,
+    nat: NatDecision,
+    is_reverse: bool,
+    now_ns: u64,
+    hold: Option<crate::nat::PersistentLeaseHold>,
+) -> bool {
+    if !is_reverse
+        && let Some(hold) = hold
+        && hold.owner == crate::nat::PersistentLeaseOwner::CoordinatorImported
+    {
+        release_recorded_persistent_inbound(rules, Some(hold), now_ns);
+    }
+    release_source_nat_allocation_with_mode(
+        iface_allocs,
+        rules,
+        key,
+        nat,
+        is_reverse,
+        now_ns,
+        false,
+        NatHolder::SharedAuthority,
+    )
+}
+
+/// #18792: release ONLY the `NatHolder::SharedAuthority` ordinary source-NAT
+/// hold without modifying any recorded persistent inbound hold.
+pub(crate) fn release_synced_source_nat_allocation_shared_authority_preserving_persistent_hold(
+    iface_allocs: &InterfaceNatAllocators,
+    rules: &[SourceNatRule],
+    key: &crate::session::SessionKey,
+    nat: NatDecision,
+    is_reverse: bool,
+    now_ns: u64,
+) -> bool {
+    release_source_nat_allocation_with_mode(
+        iface_allocs,
+        rules,
+        key,
+        nat,
+        is_reverse,
+        now_ns,
+        false,
+        NatHolder::SharedAuthority,
+    )
+}
+
+/// #18792: roll back ONLY the `NatHolder::SharedAuthority` ordinary source-NAT
+/// hold (unstamped, no quarantine) on strict-mirror refusal or NAT64-refusal.
+pub(crate) fn rollback_synced_source_nat_allocation_shared_authority_preserving_persistent_hold(
+    iface_allocs: &InterfaceNatAllocators,
+    rules: &[SourceNatRule],
+    key: &crate::session::SessionKey,
+    nat: NatDecision,
+    is_reverse: bool,
+    now_ns: u64,
+) -> bool {
+    release_source_nat_allocation_with_mode(
+        iface_allocs,
+        rules,
+        key,
+        nat,
+        is_reverse,
+        now_ns,
+        true,
+        NatHolder::SharedAuthority,
+    )
+}
+
 /// Roll back an UNTRACKED (single-holder) source-NAT allocation. See
 /// [`release_synced_source_nat_allocation_untracked`]; production paths use
 /// [`rollback_source_nat_allocation_for_worker`].

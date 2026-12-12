@@ -185,7 +185,7 @@ fn synced_entry(
     resolution: ForwardingResolution,
     nat: NatDecision,
 ) -> SyncedSessionEntry {
-    SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key,
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key,
     decision: SessionDecision {
         resolution,
         nat,

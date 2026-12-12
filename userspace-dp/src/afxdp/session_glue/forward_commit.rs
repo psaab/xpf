@@ -236,8 +236,17 @@ pub(in crate::afxdp) fn forward_synced_entry(
     session_id: u64,
     handshake_state_wire: u8,
 ) -> SyncedSessionEntry {
+    let (created_ns, last_activity_ns, first_held_ns, expires_after_ns, seen_rg_epoch, materialized_workers) =
+        sessions.synced_lifecycle_for(&key);
     SyncedSessionEntry {
-        sibling_last_seen_ns: 0, last_served_ns: 0,
+        sibling_last_seen_ns: 0,
+        last_served_ns: 0,
+        created_ns,
+        last_activity_ns,
+        first_held_ns,
+        expires_after_ns,
+        seen_rg_epoch,
+        materialized_workers,
         key: key.clone(),
         decision,
         metadata,

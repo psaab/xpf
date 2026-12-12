@@ -114,7 +114,7 @@ fn collect_rt_flow_close_counters(
 fn flush_deltas_for_close_test(
     deltas: &[SessionDelta],
     current_sessions: Option<&mut crate::session::SessionTable>,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
@@ -286,7 +286,7 @@ fn install_and_replicate_snat_pair(
 #[test]
 fn split_worker_expiry_b_before_a_carries_reply_volume_19318() {
     let t0 = 10_000_000_000u64;
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_indexes = SharedSessionOwnerRgIndexes::default();
@@ -361,7 +361,7 @@ fn split_worker_expiry_b_before_a_carries_reply_volume_19318() {
 #[test]
 fn split_worker_expiry_a_before_b_carries_reply_volume_19318() {
     let t0 = 20_000_000_000u64;
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_indexes = SharedSessionOwnerRgIndexes::default();
@@ -1664,7 +1664,7 @@ fn revalidation_and_purge_close_of_serving_peer_synced_forward_no_double_count_1
     let forwarding = ForwardingState::default();
     let runtime_channel = RuntimeViewChannel::default();
     let runtime_reader = runtime_channel.reader();
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_indexes = SharedSessionOwnerRgIndexes::default();
@@ -1897,7 +1897,7 @@ fn revalidation_and_purge_close_of_serving_peer_synced_forward_no_double_count_1
         newer_decision.install_table_domain = decision.install_table_domain.wrapping_add(1);
         shared_sessions.lock().unwrap().insert(
             fwd_key.clone(),
-            SyncedSessionEntry {
+            SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
                 key: fwd_key.clone(),
                 decision: newer_decision,
                 metadata: base_metadata(false),

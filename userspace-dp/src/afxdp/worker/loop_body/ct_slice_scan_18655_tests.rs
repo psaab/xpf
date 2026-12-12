@@ -21,15 +21,14 @@ const ROWS_18655: usize = 12;
 /// published, half with shared `rev > 0` and half with `rev == 0`.
 fn slice_fixture_18655(rows: usize) -> (
     crate::session::SessionTable,
-    Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    std::sync::Arc<crate::afxdp::ShardedSharedSessions>,
     Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     SharedSessionOwnerRgIndexes,
     Vec<SessionKey>,
 ) {
     let established = TcpHandshakeState::Established.to_wire();
     let mut sessions = crate::session::SessionTable::new();
-    let shared: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
-        Arc::new(Mutex::new(FastMap::default()));
+    let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let nat_map: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
         Arc::new(Mutex::new(FastMap::default()));
     let wire_map: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
@@ -89,7 +88,7 @@ fn slice_fixture_18655(rows: usize) -> (
 /// One production slice at `now_ns`. The BPF fds are -1, so the conntrack
 fn run_slice_18655(
     sessions: &mut crate::session::SessionTable,
-    shared: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared: &Arc<crate::afxdp::ShardedSharedSessions>,
     wire_map: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     indexes: &SharedSessionOwnerRgIndexes,
     clocks: &mut (usize, u64, u64, u64, usize),
@@ -302,8 +301,7 @@ fn ct_slice_shared_evidence_cursor_advances_in_bounded_chunks_18662() {
 fn ct_slice_batches_pending_shared_evidence_lock_pair_18662() {
     const PENDING: usize = 2048;
     let mut sessions = crate::session::SessionTable::new();
-    let shared: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
-        Arc::new(Mutex::new(FastMap::default()));
+    let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let nat_map: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
         Arc::new(Mutex::new(FastMap::default()));
     let wire_map: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
@@ -427,7 +425,7 @@ fn ct_slice_batches_pending_shared_evidence_lock_pair_18662() {
         "#18662: the first partial fold does not emit incomplete rows"
     );
     {
-        let rows = crate::afxdp::shared_ops::lock_shared_recover(&shared);
+        let rows = (shared).lock_recover_for_test();
         assert_eq!(rows.len(), PENDING);
         assert!(
             rows.values().all(|entry| {
@@ -487,8 +485,7 @@ fn ct_slice_batches_pending_shared_evidence_lock_pair_18662() {
 fn ct_slice_withholds_partial_alias_folds_until_resumed_pass_completes_18662() {
     const ALIASES: usize = 8_192;
     let mut sessions = crate::session::SessionTable::new();
-    let shared: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
-        Arc::new(Mutex::new(FastMap::default()));
+    let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let nat_map: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
         Arc::new(Mutex::new(FastMap::default()));
     let wire_map: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
@@ -611,8 +608,7 @@ fn ct_slice_withholds_partial_alias_folds_until_resumed_pass_completes_18662() {
 fn ct_slice_drops_stale_pending_update_after_same_key_reinstall_18662() {
     const ALIASES: usize = 8_192;
     let mut sessions = crate::session::SessionTable::new();
-    let shared: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
-        Arc::new(Mutex::new(FastMap::default()));
+    let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let nat_map: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
         Arc::new(Mutex::new(FastMap::default()));
     let wire_map: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =

@@ -1657,6 +1657,136 @@ pub(crate) fn reserve_synced_source_nat_allocation_untracked_with_holder_snapsho
     };
     (reserved, previous_holders, selection)
 }
+
+/// #18792: reserve a synced source-NAT allocation under `NatHolder::SharedAuthority`,
+/// preserving any existing persistent inbound hold without mutating it.
+/// Used for P4 respawn preservation (`stop_inner(false)` / replay) and
+/// `#10788` strict-mirror rollback restoration of a `shared_held` incumbent.
+#[expect(clippy::too_many_arguments, reason = "#18792: mirrors synced reserve helper signature")]
+pub(crate) fn reserve_synced_source_nat_allocation_shared_authority_preserving_persistent_hold(
+    iface_allocs: &InterfaceNatAllocators,
+    rules: &[SourceNatRule],
+    key: &crate::session::SessionKey,
+    nat: NatDecision,
+    is_reverse: bool,
+    synced_zones: SyncedNatZones<'_>,
+    now_ns: u64,
+    domains: SyncedSourceNatDomains<'_>,
+) -> bool {
+    let mut previous_holders = None;
+    reserve_synced_source_nat_allocation_with_holder(
+        iface_allocs,
+        rules,
+        key,
+        nat,
+        is_reverse,
+        synced_zones,
+        now_ns,
+        NatHolder::SharedAuthority,
+        false,
+        &mut previous_holders,
+        domains,
+    )
+}
+
+/// #18792: coordinator import reservation under `NatHolder::SharedAuthority`,
+/// reconciling any coordinator-owned persistent inbound hold.
+#[expect(clippy::too_many_arguments, reason = "#18792: mirrors synced reserve helper signature")]
+pub(crate) fn reserve_synced_source_nat_allocation_shared_authority_with_hold(
+    iface_allocs: &InterfaceNatAllocators,
+    rules: &[SourceNatRule],
+    key: &crate::session::SessionKey,
+    nat: NatDecision,
+    is_reverse: bool,
+    synced_zones: SyncedNatZones<'_>,
+    now_ns: u64,
+    domains: SyncedSourceNatDomains<'_>,
+    existing_hold: Option<crate::nat::PersistentLeaseHold>,
+) -> (bool, PersistentInboundSelection) {
+    let mut previous_holders = None;
+    let reserved = reserve_synced_source_nat_allocation_with_holder(
+        iface_allocs,
+        rules,
+        key,
+        nat,
+        is_reverse,
+        synced_zones,
+        now_ns,
+        NatHolder::SharedAuthority,
+        false,
+        &mut previous_holders,
+        domains,
+    );
+    let selection = if reserved {
+        reserve_persistent_inbound_for_synced_with_existing_hold(
+            rules,
+            key,
+            nat,
+            is_reverse,
+            now_ns,
+            existing_hold,
+            false,
+        )
+    } else {
+        PersistentInboundSelection {
+            hold: existing_hold,
+            displaced_hold: None,
+        }
+    };
+    (reserved, selection)
+}
+
+/// #18792: strict-mirror coordinator import reservation under
+/// `NatHolder::SharedAuthority`, capturing the incumbent holder snapshot
+/// (both worker bits and `shared_held`) and reconciling persistent inbound holds.
+#[expect(clippy::too_many_arguments, reason = "#18792: mirrors synced reserve helper signature")]
+pub(crate) fn reserve_synced_source_nat_allocation_shared_authority_with_holder_snapshot_and_hold(
+    iface_allocs: &InterfaceNatAllocators,
+    rules: &[SourceNatRule],
+    key: &crate::session::SessionKey,
+    nat: NatDecision,
+    is_reverse: bool,
+    synced_zones: SyncedNatZones<'_>,
+    now_ns: u64,
+    domains: SyncedSourceNatDomains<'_>,
+    existing_hold: Option<crate::nat::PersistentLeaseHold>,
+) -> (
+    bool,
+    Option<SourceNatReservationSnapshot>,
+    PersistentInboundSelection,
+) {
+    let mut previous_holders = None;
+    let reserved = reserve_synced_source_nat_allocation_with_holder(
+        iface_allocs,
+        rules,
+        key,
+        nat,
+        is_reverse,
+        synced_zones,
+        now_ns,
+        NatHolder::SharedAuthority,
+        true,
+        &mut previous_holders,
+        domains,
+    );
+    let selection = if reserved {
+        reserve_persistent_inbound_for_synced_with_existing_hold(
+            rules,
+            key,
+            nat,
+            is_reverse,
+            now_ns,
+            existing_hold,
+            false,
+        )
+    } else {
+        PersistentInboundSelection {
+            hold: existing_hold,
+            displaced_hold: None,
+        }
+    };
+    (reserved, previous_holders, selection)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -160,7 +160,7 @@ fn tun_origin_reverse_exempt_lookup_10038() {
                 "local forward must install"
             );
         };
-    let shared_entry = |origin: SessionOrigin| SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: fwd_key.clone(),
+    let shared_entry = |origin: SessionOrigin| SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: fwd_key.clone(),
     decision,
     metadata: metadata.clone(),
     leak_incarnation: 0,
@@ -172,7 +172,7 @@ fn tun_origin_reverse_exempt_lookup_10038() {
     tcp_close_class: 0, tcp_handshake_state: 0, rev_packets: 0u64, fwd_packets: 0, pptp_call_ids: 0,
             persistent_lease_hold: None,
     source_nat_static: None, };
-    let fresh_shared = || Arc::new(Mutex::new(FastMap::default()));
+    let fresh_shared = || std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
 
     // Local marker → exempt.
     let mut sessions = SessionTable::new();
@@ -276,7 +276,7 @@ fn tun_origin_reverse_exempt_gate_proof_selects_trusted_10522() {
         17,
         0,
     ));
-    let shared = Arc::new(Mutex::new(FastMap::default()));
+    let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let gate_proof = tun_origin_reverse_exempt(&sessions, &shared, &rev_key, nat);
     assert!(gate_proof, "owner-arrival TUN-origin reply must be exempt");
     assert!(
@@ -320,10 +320,10 @@ fn tun_origin_legacy_ha_transit_import_does_not_match_10038() {
     };
     let rev_key = crate::session::reverse_session_key(&fwd_key, nat);
     let sessions = SessionTable::new();
-    let shared = Arc::new(Mutex::new(FastMap::default()));
+    let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     shared.lock().expect("shared map").insert(
         fwd_key.clone(),
-        SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: fwd_key.clone(),
+        SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: fwd_key.clone(),
         decision,
         metadata,
         leak_incarnation: 0,
@@ -671,7 +671,7 @@ fn ha_imported_transient_dynamic_snat_uses_wire_provenance_12187() {
         forward_key: translated_key.clone(),
     };
     let mut sessions = SessionTable::new();
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = crate::afxdp::SharedSessionOwnerRgIndexes::default();
@@ -918,6 +918,19 @@ fn ha_imported_transient_dynamic_snat_keeps_canonical_worker_entry_12187() {
     let shared = &coordinator.sessions;
     let mut sessions = SessionTable::new();
     let dynamic_neighbors = Arc::new(crate::afxdp::ShardedNeighborMap::new());
+    // #18792 (P1): import publishes to shared authority without eager worker
+    // fan-out; enqueue the canonical shared row to exercise worker-local
+    // canonical preservation under translated lookup.
+    assert!(
+        worker_commands.lock().expect("worker commands").is_empty(),
+        "#18792: synced import must not eagerly fan out UpsertSynced"
+    );
+    if let Some(canonical_shared) = shared.synced.get_cloned(&key) {
+        worker_commands
+            .lock()
+            .expect("worker commands")
+            .push_back(crate::afxdp::WorkerCommand::UpsertSynced(canonical_shared));
+    }
     crate::afxdp::session_glue::apply_worker_commands(
         &worker_commands,
         &mut sessions,
@@ -1099,6 +1112,19 @@ fn ha_imported_transient_dynamic_snat_local_alias_keeps_shared_canonical_12187()
     let shared = &coordinator.sessions;
     let mut sessions = SessionTable::new();
     let dynamic_neighbors = Arc::new(crate::afxdp::ShardedNeighborMap::new());
+    // #18792 (P1): import publishes to shared authority without eager worker
+    // fan-out; enqueue the canonical shared row to exercise worker-local
+    // canonical preservation under translated lookup.
+    assert!(
+        worker_commands.lock().expect("worker commands").is_empty(),
+        "#18792: synced import must not eagerly fan out UpsertSynced"
+    );
+    if let Some(canonical_shared) = shared.synced.get_cloned(&key) {
+        worker_commands
+            .lock()
+            .expect("worker commands")
+            .push_back(crate::afxdp::WorkerCommand::UpsertSynced(canonical_shared));
+    }
     crate::afxdp::session_glue::apply_worker_commands(
         &worker_commands,
         &mut sessions,
@@ -5442,7 +5468,7 @@ fn reverse_hit_revalidation_preserves_pair_zones_14941() {
     let (forward, reverse, ..) = pair_14941(&mut sessions);
     sessions.set_forwarding_revalidation_gen(2, 2);
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat = Arc::new(Mutex::new(FastMap::default()));
     let shared_wire = Arc::new(Mutex::new(FastMap::default()));
     let owner_indexes = crate::afxdp::SharedSessionOwnerRgIndexes::default();
@@ -5572,7 +5598,7 @@ fn forward_hit_revalidation_still_rebinds_pair_14941() {
     let (forward, reverse, ..) = pair_14941(&mut sessions);
     sessions.set_forwarding_revalidation_gen(2, 2);
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat = Arc::new(Mutex::new(FastMap::default()));
     let shared_wire = Arc::new(Mutex::new(FastMap::default()));
     let owner_indexes = crate::afxdp::SharedSessionOwnerRgIndexes::default();
@@ -6882,7 +6908,7 @@ fn nat64_deterministic_stale_geometry_revokes_15178() {
     policy_counter: None,
     forward_ingress_vlan_id: None,
     nat_scope_ifindex: None, };
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
     decision,
     metadata: metadata.clone(),
     leak_incarnation: 0,
@@ -7086,7 +7112,7 @@ fn nat64_scoped_cross_generation_revalidation_15932() {
             .insert(21, "ge-0/0/0.0".to_string());
         forwarding
     };
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
     decision,
     metadata: metadata.clone(),
     leak_incarnation: 0,
@@ -7139,7 +7165,7 @@ fn nat64_scoped_cross_generation_revalidation_15932() {
     metadata.nat_scope_ifindex = None;
     metadata.ingress_ifindex = 0;
     metadata.ingress_zone = 0;
-    let legacy_entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, metadata: metadata.clone(),
+    let legacy_entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, metadata: metadata.clone(),
     key: entry.key.clone(),
     decision: entry.decision,
     leak_incarnation: entry.leak_incarnation,
@@ -8509,7 +8535,7 @@ fn imported_terminal_stored_resolution_judged_by_reresolved_16109() {
         "activation refresh must rewrite the stored terminal resolution to the fresh FIB resolution"
     );
     assert_eq!(row_decision.resolution.egress_ifindex, 12);
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = crate::afxdp::SharedSessionOwnerRgIndexes::default();

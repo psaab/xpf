@@ -86,8 +86,7 @@ fn queue_close(sessions: &mut crate::session::SessionTable, key: SessionKey) {
 fn steady_state_contention_flushes_prefix_and_requeues_suffix() {
     let channel = RuntimeViewChannel::default();
     let shared_runtime = channel.reader();
-    let shared_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
-        Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
     let export_buffer = ExportBufferState::new();
     let session_export_ack = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -188,8 +187,7 @@ fn steady_state_contention_flushes_prefix_and_requeues_suffix() {
 fn steady_state_partial_flush_requeue_preserves_fifo_and_delta_seqs_19064() {
     let channel = RuntimeViewChannel::default();
     let shared_runtime = channel.reader();
-    let shared_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
-        Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
     let export_buffer = ExportBufferState::new();
     let session_export_ack = Arc::new(std::sync::atomic::AtomicU64::new(0));

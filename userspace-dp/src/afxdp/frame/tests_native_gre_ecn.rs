@@ -1077,7 +1077,7 @@ fn local_origin_tunnel_rejects_nonlocal_before_shared_publication_13179() {
         &crate::afxdp::forwarding::IkeExchangeTable::new(),
     )
     .expect("owned source must produce a publishable plan");
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let mut local_sessions = FastMap::default();

@@ -3,7 +3,7 @@ use super::*;
 use std::sync::atomic::Ordering;
 
 fn session_entry() -> SyncedSessionEntry {
-    SyncedSessionEntry {
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: SessionKey {
         addr_family: libc::AF_INET as u8,

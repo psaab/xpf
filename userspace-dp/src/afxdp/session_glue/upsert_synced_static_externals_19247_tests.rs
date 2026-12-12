@@ -94,7 +94,7 @@ fn forward_synced_entry(
     metadata.egress_zone = TEST_WAN_ZONE_ID;
     metadata.is_reverse = false;
     metadata.owner_rg_id = 0;
-    SyncedSessionEntry {
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0,
         last_served_ns: 0,
         key,
@@ -802,7 +802,7 @@ fn ha_session_import_scales_o1_with_1000_static_rules_19247() {
         SyncedImportOutcome::Applied
     );
     let stored_hold = {
-        let sessions = crate::afxdp::shared_ops::lock_shared_recover(&p_coord.sessions.synced);
+        let sessions = (p_coord.sessions.synced).lock_recover_for_test();
         sessions
             .get(&inbound_key)
             .expect("coordinator stored DNAT-only persistent inbound session")

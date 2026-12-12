@@ -197,8 +197,7 @@ fn full_export_buffer_retains_tombstones_and_converges_without_false_drop_19223(
 
     let channel = RuntimeViewChannel::default();
     let shared_runtime = channel.reader();
-    let shared_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
-        Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
     let mut bindings: Vec<BindingWorker> = Vec::new();
     let binding_lookup = WorkerBindingLookup::default();
@@ -397,8 +396,7 @@ fn tombstone_harvest_overflow_still_aborts_export_window_19223() {
 
     let channel = RuntimeViewChannel::default();
     let shared_runtime = channel.reader();
-    let shared_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
-        Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
     let mut bindings: Vec<BindingWorker> = Vec::new();
     let binding_lookup = WorkerBindingLookup::default();

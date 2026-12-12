@@ -371,7 +371,7 @@ fn reverse_synthesis_keeps_a_more_specific_route_19171() {
         let redirect = crate::afxdp::forwarding::resolve_zone_encoded_fabric_redirect_by_id(&state, TEST_LAN_ZONE_ID)
             .expect("FIXTURE: a fabric redirect resolves");
         let (forward_key, _) = keys(v6);
-        let forward = SyncedSessionEntry {
+        let forward = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
             sibling_last_seen_ns: 0,
             last_served_ns: 0,
             key: forward_key,

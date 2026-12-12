@@ -22,7 +22,7 @@ const SYN: u8 = crate::tcp_flags::TCP_SYN;
 const SYN_ACK: u8 = crate::tcp_flags::TCP_SYN | crate::tcp_flags::TCP_ACK;
 
 struct Shared {
-    sessions: Arc<Mutex<FastMap<crate::session::SessionKey, SyncedSessionEntry>>>,
+    sessions: Arc<crate::afxdp::ShardedSharedSessions>,
     nat: Arc<Mutex<FastMap<crate::session::SessionKey, SyncedSessionEntry>>>,
     wire: Arc<Mutex<FastMap<crate::session::SessionKey, SyncedSessionEntry>>>,
     owner_rg: SharedSessionOwnerRgIndexes,
@@ -31,7 +31,7 @@ struct Shared {
 impl Shared {
     fn new() -> Self {
         Shared {
-            sessions: Arc::new(Mutex::new(FastMap::default())),
+            sessions: std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
             nat: Arc::new(Mutex::new(FastMap::default())),
             wire: Arc::new(Mutex::new(FastMap::default())),
             owner_rg: SharedSessionOwnerRgIndexes::default(),
@@ -166,7 +166,7 @@ fn first_reply_with(
     client: Ipv4Addr,
     reply_on_b: bool,
     tamper: impl FnOnce(
-        &mut FastMap<crate::session::SessionKey, SyncedSessionEntry>,
+        &mut crate::afxdp::shared_ops::ShardedTestGuard<'_>,
         &crate::session::SessionKey,
     ),
 ) -> (Poll, Poll, Ipv4Addr, u16) {

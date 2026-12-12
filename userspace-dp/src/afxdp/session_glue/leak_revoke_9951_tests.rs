@@ -160,7 +160,7 @@ fn reverse_worker_entry_fixture(
         dst_ip: reverse_key.dst_ip,
         forward_key: reverse_key.clone(),
     };
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: reverse_key,
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: reverse_key,
     decision: reverse.decision,
     metadata: reverse.metadata,
     leak_incarnation: incarnation,
@@ -200,7 +200,7 @@ fn resolve_cached_hit(
     neighbors: &Arc<ShardedNeighborMap>,
     flow: &SessionFlow,
 ) -> ForwardingResolution {
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -490,7 +490,7 @@ fn promoted_shared_hit_rechecks_removed_leak_9951() {
             .expect("9951 promotion fixture leak");
     sessions.stamp_leak_incarnation(&flow.forward_key, incarnation);
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -636,12 +636,12 @@ fn peer_shared_materialize_promote_rechecks_removed_leak_9951() {
     let incarnation =
         crate::afxdp::forwarding::leak_incarnation_for_resolution(&with_leak, flow.dst_ip, None)
             .expect("9951 peer fixture leak");
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
     let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
-    let peer_entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: flow.forward_key.clone(),
+    let peer_entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: flow.forward_key.clone(),
     decision,
     metadata: leak_metadata(),
     leak_incarnation: 0,
@@ -767,13 +767,13 @@ fn demoted_shared_leak_rematerialization_rechecks_removed_leak_9951() {
     let incarnation =
         crate::afxdp::forwarding::leak_incarnation_for_resolution(&with_leak, flow.dst_ip, None)
             .expect("9951 demotion fixture leak");
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
     let mut metadata = leak_metadata();
     metadata.owner_rg_id = 1;
-    let shared_entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: flow.forward_key.clone(),
+    let shared_entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: flow.forward_key.clone(),
     decision,
     metadata,
     leak_incarnation: incarnation,
@@ -910,7 +910,7 @@ fn reverse_synthesis_stamps_and_revokes_leak_riding_session_9951() {
         dst_ip: reverse_key.dst_ip,
         forward_key: reverse_key.clone(),
     };
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -1237,7 +1237,7 @@ fn ri_reverse_synthesis_stamps_client_leak_and_revokes_on_removal_10312() {
         dst_ip: reverse_key.dst_ip,
         forward_key: reverse_key.clone(),
     };
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -1329,7 +1329,7 @@ fn unrelated_main_leak_removal_leaves_ri_reverse_pinned_10312() {
         dst_ip: reverse_key.dst_ip,
         forward_key: reverse_key.clone(),
     };
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -1404,7 +1404,7 @@ fn peer_upsert_recomputes_ri_reverse_leak_stamp_10312() {
         reverse.metadata.is_reverse,
         "premise broken: the synthesized companion must be a reverse entry"
     );
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: reverse_key.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: reverse_key.clone(),
     decision: reverse.decision,
     metadata: reverse.metadata,
     leak_incarnation: 0,
@@ -1454,12 +1454,12 @@ fn shared_materialize_recomputes_ri_reverse_leak_stamp_10312() {
         dst_ip: reverse_key.dst_ip,
         forward_key: reverse_key.clone(),
     };
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
     let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
-    let peer_entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: reverse_key.clone(),
+    let peer_entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: reverse_key.clone(),
     decision: reverse.decision,
     metadata: reverse.metadata,
     leak_incarnation: 0,
@@ -1640,12 +1640,12 @@ fn materialize_leak_capture_19153(b_stamp: Option<fn(u64, u64) -> u64>) -> LeakC
         .expect("19153 fixture: the re-added leak");
     assert_ne!(old, live, "premise: a re-added leak is a new incarnation");
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
     let peer_worker_commands: Vec<Arc<crate::afxdp::WorkerCommandQueue>> = Vec::new();
-    let a = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: flow.forward_key.clone(),
+    let a = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: flow.forward_key.clone(),
     decision,
     metadata: leak_metadata(),
     leak_incarnation: 0,

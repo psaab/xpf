@@ -320,7 +320,7 @@ fn drive(
     conntrack_v6_fd: libc::c_int,
 ) -> usize {
     let session_map = crate::afxdp::bpf_map::SteeringMapRef::unbound();
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();

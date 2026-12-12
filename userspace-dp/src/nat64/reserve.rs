@@ -85,6 +85,46 @@ pub(super) fn release_nat64_allocation_with_mode(
     freed
 }
 
+/// #18792: release a `NatHolder::SharedAuthority` hold on a NAT64 allocation
+/// (preserving any surviving worker holders).
+pub(crate) fn release_synced_nat64_allocation_shared_authority(
+    nat64: &Nat64State,
+    key: &crate::session::SessionKey,
+    nat: NatDecision,
+    is_reverse: bool,
+    now_ns: u64,
+) -> bool {
+    release_nat64_allocation_with_mode(
+        nat64,
+        key,
+        nat,
+        is_reverse,
+        now_ns,
+        false,
+        crate::nat::NatHolder::SharedAuthority,
+    )
+}
+
+/// #18792: roll back a `NatHolder::SharedAuthority` hold on a NAT64 allocation
+/// (strict-mirror refusal; preserves any surviving worker holders).
+pub(crate) fn rollback_synced_nat64_allocation_shared_authority(
+    nat64: &Nat64State,
+    key: &crate::session::SessionKey,
+    nat: NatDecision,
+    is_reverse: bool,
+    now_ns: u64,
+) -> bool {
+    release_nat64_allocation_with_mode(
+        nat64,
+        key,
+        nat,
+        is_reverse,
+        now_ns,
+        true,
+        crate::nat::NatHolder::SharedAuthority,
+    )
+}
+
 /// Roll back a coordinator's import-time NAT64 reservation when strict mirror
 /// publication refuses the unaccepted entry. This uses `rollback_flow` so a
 /// newly created lease is removed rather than retained as an idle BIB mapping.
@@ -293,15 +333,16 @@ pub(crate) fn reserve_synced_nat64_allocation(
         &mut previous_holders,
     )
 }
-/// Coordinator twin that captures the incumbent worker-holder mask before a
-/// same-flow translated-tuple replacement can retire it.
+/// Coordinator twin that captures the incumbent holder snapshot (worker mask
+/// and `shared_held`) before a same-flow translated-tuple replacement can
+/// retire it.
 pub(crate) fn reserve_synced_nat64_allocation_untracked_with_holder_snapshot(
     nat64: &Nat64State,
     key: &crate::session::SessionKey,
     nat: NatDecision,
     is_reverse: bool,
     now_ns: u64,
-) -> (bool, Option<u128>) {
+) -> (bool, Option<crate::nat::Nat64HolderSnapshot>) {
     let mut previous_holders = None;
     let reserved = reserve_synced_nat64_allocation_with_holder(
         nat64,
@@ -310,6 +351,50 @@ pub(crate) fn reserve_synced_nat64_allocation_untracked_with_holder_snapshot(
         is_reverse,
         now_ns,
         crate::nat::NatHolder::Untracked,
+        true,
+        &mut previous_holders,
+    );
+    (reserved, previous_holders)
+}
+
+/// #18792: reserve a synced NAT64 translation under `NatHolder::SharedAuthority`.
+pub(crate) fn reserve_synced_nat64_allocation_shared_authority(
+    nat64: &Nat64State,
+    key: &crate::session::SessionKey,
+    nat: NatDecision,
+    is_reverse: bool,
+    now_ns: u64,
+) -> bool {
+    let mut previous_holders = None;
+    reserve_synced_nat64_allocation_with_holder(
+        nat64,
+        key,
+        nat,
+        is_reverse,
+        now_ns,
+        crate::nat::NatHolder::SharedAuthority,
+        false,
+        &mut previous_holders,
+    )
+}
+
+/// #18792: strict-mirror coordinator twin under `NatHolder::SharedAuthority`
+/// that captures the incumbent holder snapshot (worker mask + `shared_held`).
+pub(crate) fn reserve_synced_nat64_allocation_shared_authority_with_holder_snapshot(
+    nat64: &Nat64State,
+    key: &crate::session::SessionKey,
+    nat: NatDecision,
+    is_reverse: bool,
+    now_ns: u64,
+) -> (bool, Option<crate::nat::Nat64HolderSnapshot>) {
+    let mut previous_holders = None;
+    let reserved = reserve_synced_nat64_allocation_with_holder(
+        nat64,
+        key,
+        nat,
+        is_reverse,
+        now_ns,
+        crate::nat::NatHolder::SharedAuthority,
         true,
         &mut previous_holders,
     );
@@ -385,7 +470,7 @@ fn reserve_synced_nat64_port_unless_peer_owns(
     now_ns: u64,
     holder: crate::nat::NatHolder,
     capture_previous_holders: bool,
-    previous_holders: &mut Option<u128>,
+    previous_holders: &mut Option<crate::nat::Nat64HolderSnapshot>,
 ) -> bool {
     if let Some(params) = prefix.deterministic_v6 {
         let IpAddr::V6(source) = flow.src_ip else {
@@ -647,7 +732,7 @@ fn reserve_synced_nat64_allocation_with_holder(
     now_ns: u64,
     holder: crate::nat::NatHolder,
     capture_previous_holders: bool,
-    previous_holders: &mut Option<u128>,
+    previous_holders: &mut Option<crate::nat::Nat64HolderSnapshot>,
 ) -> bool {
     // #6600: returns whether the translation is RESERVED — true when a prefix
     // took it, and true when there was nothing to reserve. `false` means every

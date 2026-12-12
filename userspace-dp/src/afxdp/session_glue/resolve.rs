@@ -175,7 +175,7 @@ pub(in crate::afxdp) fn apply_deferred_forwarding_revalidation(
 #[expect(clippy::too_many_arguments, reason = "#19175: the replay's packet inputs plus the three shared maps the close is published to")]
 pub(in crate::afxdp) fn replay_owner_hit(
     sessions: &mut SessionTable,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     key: &SessionKey,
@@ -562,10 +562,11 @@ adopted_recovery: Option<AdoptedRecovery>,) -> Option<ResolvedFlowSessionDecisio
                     return None;
                 }
                 let key = hit.key.as_ref(&flow.forward_key);
-                lock_shared_recover(shared.sessions)
-                    .get(key)
-                    .filter(|entry| entry.session_id == local_id)
-                    .map(|entry| (entry.session_id, entry.generation))
+                shared.sessions.with_entry(key, |entry| {
+                    entry
+                        .filter(|entry| entry.session_id == local_id)
+                        .map(|entry| (entry.session_id, entry.generation))
+                })
             });
         let source_nat_static = match hit.shared_entry.as_ref() {
             Some(entry) => entry.source_nat_static,

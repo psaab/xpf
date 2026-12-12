@@ -4047,7 +4047,7 @@ fn queue_warm_pass_warms_direct_shared_destination_16217() {
     key.dst_ip = "172.16.80.200".parse().unwrap();
     let mut entry = import_entry_9718(&key, 4001);
     entry.decision.resolution.egress_ifindex = 80;
-    lock_shared_recover(&coord.sessions.synced).insert(key.clone(), entry);
+    (coord.sessions.synced).lock_recover_for_test().insert(key.clone(), entry);
     coord.queue_warm_pass(false);
     let mut hops: Vec<IpAddr> = Vec::new();
     while let Ok(item) = rx.try_recv() {
@@ -4084,14 +4084,14 @@ fn queue_warm_pass_skips_gateway_routed_and_reverse_shared_16217() {
     let routed_key = f4_key();
     let mut routed = import_entry_9718(&routed_key, 4002);
     routed.decision.resolution.egress_ifindex = 80;
-    lock_shared_recover(&coord.sessions.synced).insert(routed_key, routed);
+    (coord.sessions.synced).lock_recover_for_test().insert(routed_key, routed);
     // Reverse row whose key IS on-link: never a forward warm target.
     let mut rev_key = f4_key();
     rev_key.dst_ip = "172.16.80.200".parse().unwrap();
     let mut rev = import_entry_9718(&rev_key, 4003);
     rev.metadata.is_reverse = true;
     rev.decision.resolution.egress_ifindex = 80;
-    lock_shared_recover(&coord.sessions.synced).insert(rev_key, rev);
+    (coord.sessions.synced).lock_recover_for_test().insert(rev_key, rev);
     coord.queue_warm_pass(false);
     let mut hops: Vec<IpAddr> = Vec::new();
     while let Ok(item) = rx.try_recv() {
@@ -4128,7 +4128,7 @@ fn queue_warm_pass_direct_destination_resolved_and_rg_gates_16217() {
     key.dst_ip = "172.16.80.200".parse().unwrap();
     let mut entry = import_entry_9718(&key, 4004);
     entry.decision.resolution.egress_ifindex = 80;
-    lock_shared_recover(&coord.sessions.synced).insert(key.clone(), entry);
+    (coord.sessions.synced).lock_recover_for_test().insert(key.clone(), entry);
     // Resolved in the static neighbor map: no warm item.
     coord.forwarding.neighbors.insert(
         (80, IpAddr::V4(Ipv4Addr::new(172, 16, 80, 200))),
@@ -12103,7 +12103,7 @@ fn f4_seed_shared_only(
     // would red for the wrong reason — measured while writing this: the first
     // fixture seeded only the allocator and the binding cell failed with the
     // fix applied.
-    let entry = crate::afxdp::worker::SyncedSessionEntry {
+    let entry = crate::afxdp::worker::SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: key.clone(),
     decision: crate::afxdp::SessionDecision {
@@ -12164,10 +12164,10 @@ fn f4_seed_shared_only(
             persistent_lease_hold: None,
         source_nat_static: None,
     };
-    crate::afxdp::shared_ops::lock_shared_recover(&coordinator.sessions.synced)
+    (coordinator.sessions.synced).lock_recover_for_test()
         .insert(key.clone(), entry);
     assert!(
-        crate::afxdp::shared_ops::lock_shared_recover(&coordinator.sessions.synced)
+        (coordinator.sessions.synced).lock_recover_for_test()
             .contains_key(&key),
         "fixture: the session must be in shared authority, or the delete has no \
          NAT decision to act on"
@@ -12333,7 +12333,7 @@ fn nat64_14961_seed(coordinator: &mut Coordinator, worker_id: u32, port: u16) {
         "fixture precondition: the NAT64 port is occupied before the delete"
     );
     // Shared authority entry (the delete's NAT decision source).
-    let entry = crate::afxdp::worker::SyncedSessionEntry {
+    let entry = crate::afxdp::worker::SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: key.clone(),
     decision: crate::afxdp::SessionDecision {
@@ -12390,7 +12390,7 @@ fn nat64_14961_seed(coordinator: &mut Coordinator, worker_id: u32, port: u16) {
             persistent_lease_hold: None,
         source_nat_static: None,
     };
-    crate::afxdp::shared_ops::lock_shared_recover(&coordinator.sessions.synced)
+    (coordinator.sessions.synced).lock_recover_for_test()
         .insert(key.clone(), entry);
 }
 
@@ -12620,7 +12620,7 @@ fn bringup_replay_reads_the_live_map_and_still_filters_purged_tunnels_8157() {
         },
     );
     {
-        let mut shared = crate::afxdp::lock_shared_recover(&coordinator.sessions.synced);
+        let mut shared = (coordinator.sessions.synced).lock_recover_for_test();
         let entry = shared
             .get_mut(&purged_key)
             .expect("the purged fixture entry is in shared authority");
@@ -12638,15 +12638,16 @@ fn bringup_replay_reads_the_live_map_and_still_filters_purged_tunnels_8157() {
     let workers: BTreeMap<u32, Vec<crate::afxdp::BindingPlan>> =
         BTreeMap::from([(0u32, Vec::new())]);
 
-    // fd -1 makes the kernel publish fail — that is the #1789 counter's
-    // business; `replicate_session_upsert` still enqueues, which is what this
-    // cell reads.
+    // #18792 (P4): bring-up replay filters purged tunnels out of the replayed
+    // set and publishes BPF steering ONLY for surviving entries, without
+    // pushing eager `UpsertSynced` commands to every worker queue.
+    crate::afxdp::bpf_map::clear_session_map_writes();
     let queues = super::reconcile::bringup::replay_preserved_sessions(
         &mut coordinator,
         &workers,
         &[PURGED_TUNNEL],
         crate::afxdp::bpf_map::SteeringMap {
-            fd: -1,
+            fd: crate::afxdp::bpf_map::RECORDER_ONLY_MAP_FD,
             owners: &Default::default(),
             holder: crate::afxdp::bpf_map::SteeringHolder::Coordinator,
         },
@@ -12658,15 +12659,18 @@ fn bringup_replay_reads_the_live_map_and_still_filters_purged_tunnels_8157() {
         .lock()
         .expect("queue lock")
         .len();
-
     assert_eq!(
-        queued, 1,
-        "the bringup replay enqueued {queued} commands, want exactly 1. TWO means \
-         the tunnel-remap filter did not run at the replay site, so a session \
-         whose tunnel the new snapshot purged is resurrected (and a forward \
-         entry drags its derived reverse companion with it — a half-dead pair). \
-         ZERO means the replay read nothing from the live shared map, which is \
-         the window #8157 closes and #7209 makes reachable."
+        queued, 0,
+        "#18792 (P4): non-PPTP bring-up replay must not eagerly enqueue UpsertSynced, got {queued}"
+    );
+    let writes = crate::afxdp::bpf_map::session_map_writes();
+    assert!(
+        writes.iter().any(|w| w.key == survivor_key && w.value.is_some()),
+        "bring-up replay must publish steering for the live survivor"
+    );
+    assert!(
+        !writes.iter().any(|w| w.key == purged_key),
+        "bring-up replay must filter purged tunnel entries from replay steering"
     );
 }
 
@@ -12678,7 +12682,7 @@ fn import_entry_9718(
     key: &crate::session::SessionKey,
     pool_port: u16,
 ) -> crate::afxdp::worker::SyncedSessionEntry {
-    crate::afxdp::worker::SyncedSessionEntry {
+    crate::afxdp::worker::SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: key.clone(),
     decision: crate::afxdp::SessionDecision {
@@ -12794,7 +12798,7 @@ fn import_between_replay_and_registration_delivers_late_upsert_9718() {
     let key = f4_key();
     coordinator.upsert_synced_session(import_entry_9718(&key, 20000));
     assert!(
-        crate::afxdp::shared_ops::lock_shared_recover(&coordinator.sessions.synced)
+        (coordinator.sessions.synced).lock_recover_for_test()
             .contains_key(&key),
         "the window import must still be Applied (shared-published); a refusal \
          here would be a different defect, not this one"
@@ -12812,38 +12816,15 @@ fn import_between_replay_and_registration_delivers_late_upsert_9718() {
     {
         let pending = crate::afxdp::worker_queue::lock_recover(&commands);
         assert!(
-            pending.iter().any(|cmd| matches!(
-                cmd,
-                crate::afxdp::WorkerCommand::UpsertSynced(entry) if entry.key == key
-            )),
-            "the worker registered after the replay read did not receive the late \
-             shared-session upsert (#9718)"
+            pending.iter().all(|cmd| cmd.synced_upsert().is_none()),
+            "#18792 (P4): late reconciliation must not eagerly enqueue UpsertSynced"
         );
     }
-
-    // Drain the actual worker command handler, then verify that worker
-    // adoption—not a coordinator-only hold—owns the translated port.
-    let mut worker_sessions = SessionTable::new();
-    let ha_state = BTreeMap::new();
-    let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
-    let mut scratch = VecDeque::new();
-    crate::afxdp::session_glue::apply_worker_commands(
-        &commands,
-        &mut worker_sessions,
-        SteeringMap::unshared_for_test(-1),
-        -1,
-        -1,
-        &coordinator.forwarding,
-        &ha_state,
-        &dynamic_neighbors,
-        0,
-        &mut scratch,
-    );
     assert!(
         coordinator.forwarding.source_nat_rules[0]
             .pool_allocator
             .debug_is_port_occupied(0, 20000),
-        "draining the late worker's UpsertSynced did not hold its translated port"
+        "#18792 (P1/P4): NatHolder::SharedAuthority must hold the translated port immediately on import and across late worker registration"
     );
 }
 
@@ -12912,50 +12893,26 @@ fn bringup_replay_over_cap_records_import_repair_debt_15105() {
     );
 
     let commands = queues.get(&WORKER_ID).expect("one worker queue");
+    // #18792 (P4): bring-up replay no longer pushes per-session `UpsertSynced`
+    // commands into the 4,096-capped worker queue, structurally eliminating
+    // replay queue-cap truncation while preserving all `cap + 1000` rows in
+    // `ShardedSharedSessions` for lazy worker materialization.
     {
         let pending = crate::afxdp::worker_queue::lock_recover(commands);
-        assert_eq!(
-            pending.len(),
-            crate::afxdp::worker_queue::MAX_PENDING_WORKER_COMMANDS,
-            "the bring-up queue must stop at the #6929 cap; the fix must not \
-             unbound the queue, it must obligate the refused tail"
+        assert!(
+            pending.is_empty(),
+            "#18792 (P4): non-PPTP bring-up replay must enqueue 0 worker commands, got {}",
+            pending.len()
         );
     }
     assert!(
-        crate::afxdp::worker_queue::has_session_import_repair_debt(WORKER_ID),
-        "#15105: bring-up replay rows refused at the 4096 cap recorded no \
-         repair debt — the tail of the replay is silently truncated"
+        !crate::afxdp::worker_queue::has_session_import_repair_debt(WORKER_ID),
+        "#18792 (P4): lazy bring-up replay must not accumulate import repair debt"
     );
-
-    // The debt must name the refused tail, not some bounded subset of it.
-    // Drain the queue prefix (advancing the repair boundary exactly as
-    // `apply_worker_commands` does), then collect every due repair.
-    {
-        let mut pending = crate::afxdp::worker_queue::lock_recover(commands);
-        let drained = pending.len();
-        pending.clear();
-        crate::afxdp::worker_queue::note_worker_commands_drained(WORKER_ID, drained);
-    }
-    let mut repaired_keys = std::collections::HashSet::new();
-    loop {
-        let (ready, ready_remains, _) =
-            crate::afxdp::worker_queue::take_ready_session_import_repairs(
-                WORKER_ID,
-                crate::afxdp::worker_queue::SESSION_IMPORT_REPAIR_DRAIN_BUDGET,
-            );
-        if ready.is_empty() {
-            assert!(!ready_remains, "repairs remain but none are due");
-            break;
-        }
-        for repair in &ready {
-            repaired_keys.insert(repair.key.clone());
-            crate::afxdp::worker_queue::complete_session_import_repair(WORKER_ID, repair);
-        }
-    }
     assert_eq!(
-        repaired_keys.len(),
-        REPLAY_ROWS - crate::afxdp::worker_queue::MAX_PENDING_WORKER_COMMANDS,
-        "#15105: repair debt must cover exactly the refused replay tail"
+        coordinator.snapshot_shared_session_entries().len(),
+        REPLAY_ROWS,
+        "all cap+1000 rows must remain authoritative in ShardedSharedSessions"
     );
     crate::afxdp::worker_queue::clear_session_import_repairs(WORKER_ID);
 }
@@ -12999,12 +12956,14 @@ fn late_replay_over_cap_records_import_repair_debt_15105() {
     }
     super::reconcile::bringup::replay_late_synced_sessions(&coordinator, 0, &commands, &[]);
 
+    // #18792 (P4): late replay preserves existing non-upsert commands without
+    // flooding the worker queue with per-session `UpsertSynced` commands.
     {
         let pending = crate::afxdp::worker_queue::lock_recover(&commands);
         assert_eq!(
             pending.len(),
-            crate::afxdp::worker_queue::MAX_PENDING_WORKER_COMMANDS,
-            "the late replay queue must stop at the #6929 cap"
+            1,
+            "#18792 (P4): late replay must retain only the non-upsert prefix"
         );
         assert!(
             matches!(
@@ -13015,39 +12974,13 @@ fn late_replay_over_cap_records_import_repair_debt_15105() {
         );
     }
     assert!(
-        crate::afxdp::worker_queue::has_session_import_repair_debt(WORKER_ID),
-        "#15105: late-replay snapshot rows refused at the 4096 cap recorded \
-         no repair debt — the snapshot tail is silently truncated"
+        !crate::afxdp::worker_queue::has_session_import_repair_debt(WORKER_ID),
+        "#18792 (P4): non-PPTP late replay must not accumulate import repair debt"
     );
-
-    {
-        let mut pending = crate::afxdp::worker_queue::lock_recover(&commands);
-        let drained = pending.len();
-        pending.clear();
-        crate::afxdp::worker_queue::note_worker_commands_drained(WORKER_ID, drained);
-    }
-    let mut repaired = 0usize;
-    loop {
-        let (ready, ready_remains, _) =
-            crate::afxdp::worker_queue::take_ready_session_import_repairs(
-                WORKER_ID,
-                crate::afxdp::worker_queue::SESSION_IMPORT_REPAIR_DRAIN_BUDGET,
-            );
-        if ready.is_empty() {
-            assert!(!ready_remains, "repairs remain but none are due");
-            break;
-        }
-        repaired += ready.len();
-        for repair in &ready {
-            crate::afxdp::worker_queue::complete_session_import_repair(WORKER_ID, repair);
-        }
-    }
-    // One queue slot is the retained DeleteSynced, so the snapshot tail
-    // refused is REPLAY_ROWS - (cap - 1).
     assert_eq!(
-        repaired,
-        REPLAY_ROWS + 1 - crate::afxdp::worker_queue::MAX_PENDING_WORKER_COMMANDS,
-        "#15105: late-replay repair debt must cover exactly the refused tail"
+        coordinator.snapshot_shared_session_entries().len(),
+        REPLAY_ROWS,
+        "all cap+1000 rows must remain authoritative in ShardedSharedSessions"
     );
     crate::afxdp::worker_queue::clear_session_import_repairs(WORKER_ID);
 }
@@ -13138,7 +13071,7 @@ fn late_reconciler_maps_shared_promote_for_worker_reserve_9718() {
         "the real promote must retain the imported metadata"
     );
     let promoted_entry =
-        crate::afxdp::shared_ops::lock_shared_recover(&coordinator.sessions.synced)
+        (coordinator.sessions.synced).lock_recover_for_test()
             .get(&key)
             .cloned()
             .expect("the real promote must publish the shared row");
@@ -13158,21 +13091,26 @@ fn late_reconciler_maps_shared_promote_for_worker_reserve_9718() {
         .register(0, WorkerRuntimeRecord::for_test(handle), None);
     super::reconcile::bringup::replay_late_synced_sessions(&coordinator, 0, &commands, &[]);
 
+    // #18792 (P4): late reconciler no longer pushes eager UpsertSynced;
+    // verify `synced_replica_entry` still maps SharedPromote -> WorkerLocalImport
+    // and worker adoption reserves the translated port.
     {
         let pending = crate::afxdp::worker_queue::lock_recover(&commands);
-        let queued = pending
-            .iter()
-            .find_map(|command| match command {
-                crate::afxdp::WorkerCommand::UpsertSynced(entry) if entry.key == key => Some(entry),
-                _ => None,
-            })
-            .expect("late reconciler must queue the promoted shared row");
-        assert_eq!(
-            queued.origin,
-            crate::afxdp::SessionOrigin::WorkerLocalImport,
-            "late reconciliation must apply worker_replica_origin before adoption"
+        assert!(
+            pending.iter().all(|cmd| cmd.synced_upsert().is_none()),
+            "#18792 (P4): late reconciler must not eagerly enqueue UpsertSynced"
         );
     }
+    let mapped = crate::afxdp::shared_ops::synced_replica_entry(&promoted_entry);
+    assert_eq!(
+        mapped.origin,
+        crate::afxdp::SessionOrigin::WorkerLocalImport,
+        "synced_replica_entry must map SharedPromote to WorkerLocalImport before adoption"
+    );
+    commands
+        .lock()
+        .expect("commands")
+        .push_back(crate::afxdp::WorkerCommand::UpsertSynced(mapped));
 
     let mut worker_sessions = SessionTable::new();
     let ha_state = BTreeMap::new();
@@ -13212,7 +13150,7 @@ fn pre_replay_import_still_replays_9718() {
     let key = f4_key();
     coordinator.upsert_synced_session(import_entry_9718(&key, 20000));
     assert!(
-        crate::afxdp::shared_ops::lock_shared_recover(&coordinator.sessions.synced)
+        (coordinator.sessions.synced).lock_recover_for_test()
             .contains_key(&key),
         "fixture broken: the control import must be shared-published, or the \
          replay below has nothing to prove"
@@ -13234,30 +13172,30 @@ fn pre_replay_import_still_replays_9718() {
     {
         let pending = crate::afxdp::worker_queue::lock_recover(&commands);
         assert!(
-            pending.iter().any(|cmd| matches!(
-                cmd,
-                crate::afxdp::WorkerCommand::UpsertSynced(entry) if entry.key == key
-            )),
-            "the pre-replay import was not replayed to the new worker queue; the \
-             #9718 fix must not narrow the replay path it leaves in place"
+            pending.iter().all(|cmd| cmd.synced_upsert().is_none()),
+            "#18792 (P4): pre-replay import stays in shared authority without eager UpsertSynced"
         );
     }
+    assert!(
+        coordinator.forwarding.source_nat_rules[0]
+            .pool_allocator
+            .debug_is_port_occupied(0, 20000),
+        "#18792 (P1/P4): pre-replay import holds translated port via NatHolder::SharedAuthority"
+    );
 
-    // The late-registration reconciliation must preserve this control import,
-    // not narrow the original replay path or filter an already-authoritative row.
     let mut handle = gre1881_fake_worker_handle();
     handle.commands = commands.clone();
     coordinator
         .workers
         .register(0, WorkerRuntimeRecord::for_test(handle), None);
     super::reconcile::bringup::replay_late_synced_sessions(&coordinator, 0, &commands, &[]);
-    let pending = crate::afxdp::worker_queue::lock_recover(&commands);
     assert!(
-        pending.iter().any(|cmd| matches!(
-            cmd,
-            crate::afxdp::WorkerCommand::UpsertSynced(entry) if entry.key == key
-        )),
-        "late reconciliation removed the pre-replay control upsert"
+        coordinator
+            .sessions
+            .synced
+            .lock_recover_for_test()
+            .contains_key(&key),
+        "late reconciliation must preserve the pre-replay control entry in shared authority"
     );
 }
 
@@ -15184,7 +15122,7 @@ fn delete_synced_tunnel_variants_removes_discriminator_siblings_only_10511() {
         }
     }
     fn seed(coordinator: &Coordinator, key: &crate::session::SessionKey) {
-        let entry = crate::afxdp::worker::SyncedSessionEntry {
+        let entry = crate::afxdp::worker::SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
             sibling_last_seen_ns: 0, last_served_ns: 0,
             key: key.clone(),
         decision: crate::afxdp::SessionDecision {
@@ -15241,7 +15179,7 @@ fn delete_synced_tunnel_variants_removes_discriminator_siblings_only_10511() {
             persistent_lease_hold: None,
             source_nat_static: None,
         };
-        crate::afxdp::shared_ops::lock_shared_recover(&coordinator.sessions.synced)
+        (coordinator.sessions.synced).lock_recover_for_test()
             .insert(key.clone(), entry);
     }
     let coordinator = Coordinator::new();
@@ -15260,7 +15198,7 @@ fn delete_synced_tunnel_variants_removes_discriminator_siblings_only_10511() {
     coordinator
         .session_domain()
         .delete_synced_tunnel_variants(target.clone(), crate::afxdp::SyncedDeleteMode::LOCAL, false);
-    let remaining = crate::afxdp::shared_ops::lock_shared_recover(&coordinator.sessions.synced);
+    let remaining = (coordinator.sessions.synced).lock_recover_for_test();
     assert!(
         !remaining.contains_key(&target),
         "the named variant must be deleted"
@@ -15294,7 +15232,7 @@ fn delete_synced_tunnel_variants_strict_reports_mirror_failure_12886() {
         discriminator: crate::session::TunnelDiscriminator::Keyed(1),
         routing_domain: 0,
     };
-    let entry = crate::afxdp::worker::SyncedSessionEntry {
+    let entry = crate::afxdp::worker::SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: target.clone(),
     decision: crate::afxdp::SessionDecision {
@@ -15351,7 +15289,7 @@ fn delete_synced_tunnel_variants_strict_reports_mirror_failure_12886() {
             persistent_lease_hold: None,
         source_nat_static: None,
     };
-    crate::afxdp::shared_ops::lock_shared_recover(&coordinator.sessions.synced)
+    (coordinator.sessions.synced).lock_recover_for_test()
         .insert(target.clone(), entry);
     let outcome = coordinator
         .session_domain()
@@ -15398,7 +15336,7 @@ fn synced_delete_mode_parity_exact_vs_tunnel_variants_17133() {
         }
     }
     fn seed(coordinator: &Coordinator, key: &crate::session::SessionKey) {
-        let entry = crate::afxdp::worker::SyncedSessionEntry {
+        let entry = crate::afxdp::worker::SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
             sibling_last_seen_ns: 0, last_served_ns: 0,
             key: key.clone(),
             decision: crate::afxdp::SessionDecision {
@@ -15455,7 +15393,7 @@ fn synced_delete_mode_parity_exact_vs_tunnel_variants_17133() {
             persistent_lease_hold: None,
             source_nat_static: None,
         };
-        crate::afxdp::shared_ops::lock_shared_recover(&coordinator.sessions.synced)
+        (coordinator.sessions.synced).lock_recover_for_test()
             .insert(key.clone(), entry);
     }
     use crate::afxdp::{SyncedDeleteMode, SyncedDeleteOutcome};
@@ -15489,9 +15427,7 @@ fn synced_delete_mode_parity_exact_vs_tunnel_variants_17133() {
         let exact = exact_coordinator
             .session_domain()
             .delete_synced(exact_key.clone(), mode, false);
-        let exact_survives = crate::afxdp::shared_ops::lock_shared_recover(
-            &exact_coordinator.sessions.synced,
-        )
+        let exact_survives = (exact_coordinator.sessions.synced).lock_recover_for_test()
         .contains_key(&exact_key);
 
         let variant_coordinator = Coordinator::new();
@@ -15500,9 +15436,7 @@ fn synced_delete_mode_parity_exact_vs_tunnel_variants_17133() {
         let variant = variant_coordinator
             .session_domain()
             .delete_synced_tunnel_variants(variant_key.clone(), mode, false);
-        let variant_survives = crate::afxdp::shared_ops::lock_shared_recover(
-            &variant_coordinator.sessions.synced,
-        )
+        let variant_survives = (variant_coordinator.sessions.synced).lock_recover_for_test()
         .contains_key(&variant_key);
 
         assert_eq!(exact, expected, "{name}: exact delete outcome");
@@ -15566,7 +15500,7 @@ fn v42_b11_01_replay_queues_pptp_association_15153() {
         entry.protocol = crate::ip_proto::PROTO_GRE;
         entry.pptp_call_ids = call.to_wire_call_ids();
         entry.decision.nat = crate::nat::NatDecision::default();
-        crate::afxdp::shared_ops::lock_shared_recover(&coordinator.sessions.synced)
+        (coordinator.sessions.synced).lock_recover_for_test()
             .insert(pptp_key.clone(), entry);
     }
     f4_seed_shared_only(
@@ -15596,9 +15530,13 @@ fn v42_b11_01_replay_queues_pptp_association_15153() {
         assert!(
             pending.iter().any(|cmd| matches!(
                 cmd,
-                crate::afxdp::WorkerCommand::UpsertSynced(e) if e.key == pptp_key
+                crate::afxdp::WorkerCommand::InstallPptpAssociation(c) if *c == call
             )),
-            "fixture: the bring-up replay must queue the PPTP UpsertSynced"
+            "#15153 / #18792 (P4): bring-up replay must queue InstallPptpAssociation for preserved PPTP forward row"
+        );
+        assert!(
+            pending.iter().all(|cmd| cmd.synced_upsert().is_none()),
+            "#18792 (P4): bring-up replay must not eagerly enqueue UpsertSynced"
         );
     }
 
@@ -15631,15 +15569,15 @@ fn v42_b11_01_replay_queues_pptp_association_15153() {
         );
     }
     assert!(
-        worker_sessions.entry_with_origin(&pptp_key).is_some(),
-        "the replayed PPTP session must be installed on the respawned worker"
+        coordinator.synced_session_contains(&pptp_key),
+        "the preserved PPTP session stays authoritative in shared_sessions for lazy materialization"
     );
     assert_eq!(
         worker_sessions.pptp().resolve_in_domain(0, dst, 0x2222),
         Some(handle),
         "#15153: the respawned worker must resolve the call's GRE (dst, \
-         hi_call_id) to Pptp(H); without the re-derivation it holds the \
-         session but no association and forwards the data flowless"
+         hi_call_id) to Pptp(H); without InstallPptpAssociation replay it holds \
+         no association and forwards the data flowless"
     );
     assert_eq!(
         worker_sessions.pptp().resolve_in_domain(0, src, 0x1111),
@@ -15649,14 +15587,14 @@ fn v42_b11_01_replay_queues_pptp_association_15153() {
     assert_eq!(
         worker_sessions.pptp().call_for_handle(handle),
         Some(call),
-        "#15153: the re-derived association must be the imported call"
+        "#15153: the replayed association must be the imported call"
     );
 
-    // Control: the non-PPTP replay installed its session and no association
-    // beyond the one PPTP call exists for unrelated aliases.
+    // Control: the non-PPTP row stays in shared authority with no worker
+    // UpsertSynced and no spurious PPTP association.
     assert!(
-        worker_sessions.entry_with_origin(&control_key).is_some(),
-        "control: the ordinary replayed session must still install"
+        coordinator.synced_session_contains(&control_key),
+        "control: the ordinary preserved session remains in shared_sessions"
     );
     assert_eq!(
         worker_sessions.pptp().resolve_in_domain(0, dst, 0x9999),
@@ -16126,7 +16064,7 @@ fn queue_warm_pass_never_probes_a_destination_on_an_unrelated_interface_19171() 
     key.dst_ip = "172.16.80.200".parse().unwrap();
     let mut entry = import_entry_9718(&key, 4101);
     entry.decision.resolution.egress_ifindex = 80;
-    lock_shared_recover(&coord.sessions.synced).insert(key, entry);
+    (coord.sessions.synced).lock_recover_for_test().insert(key, entry);
     coord.queue_warm_pass(false);
     let mut items: Vec<(i32, IpAddr)> = Vec::new();
     while let Ok(item) = rx.try_recv() {
@@ -16176,7 +16114,7 @@ fn queue_warm_pass_holds_a_peer_owned_direct_destination_until_its_rg_activates_
     key.dst_ip = client;
     let mut entry = import_entry_9718(&key, 4102);
     entry.decision.resolution.egress_ifindex = 82;
-    lock_shared_recover(&coord.sessions.synced).insert(key, entry);
+    (coord.sessions.synced).lock_recover_for_test().insert(key, entry);
     let drain = |rx: &Receiver<WarmItem>| {
         let mut items = Vec::new();
         while let Ok(item) = rx.try_recv() {

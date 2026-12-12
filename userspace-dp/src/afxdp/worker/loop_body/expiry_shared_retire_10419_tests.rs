@@ -13,16 +13,16 @@ use std::sync::{Arc, Mutex};
 type SharedMap = Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>;
 
 struct SharedMaps {
-    sessions: SharedMap,
-    nat_sessions: SharedMap,
-    forward_wire_sessions: SharedMap,
+    sessions: std::sync::Arc<crate::afxdp::ShardedSharedSessions>,
+    nat_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    forward_wire_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     owner_rg_indexes: SharedSessionOwnerRgIndexes,
 }
 
 impl SharedMaps {
     fn new() -> Self {
         Self {
-            sessions: Arc::new(Mutex::new(FastMap::default())),
+            sessions: std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
             nat_sessions: Arc::new(Mutex::new(FastMap::default())),
             forward_wire_sessions: Arc::new(Mutex::new(FastMap::default())),
             owner_rg_indexes: SharedSessionOwnerRgIndexes::default(),
@@ -98,7 +98,7 @@ fn metadata() -> SessionMetadata {
 }
 
 fn entry(key: SessionKey, origin: SessionOrigin, session_id: u64) -> SyncedSessionEntry {
-    SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key,
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key,
     decision: decision(),
     metadata: metadata(),
     leak_incarnation: 0,
@@ -145,7 +145,7 @@ fn expired_missing_neighbor_seed_retires_shared_wire_state_10419() {
     retire(&maps, &[expired(&seed)]);
 
     assert!(
-        crate::afxdp::shared_ops::lock_shared_recover(&maps.sessions)
+        maps.sessions.lock_recover_for_test()
             .get(&seed.key)
             .is_none(),
         "the expired seed's primary shared row must be removed"
@@ -175,7 +175,7 @@ fn seed_retirement_preserves_same_key_replacement_10419() {
 
     retire(&maps, &[expired(&expired_seed)]);
 
-    let stored = crate::afxdp::shared_ops::lock_shared_recover(&maps.sessions)
+    let stored = maps.sessions.lock_recover_for_test()
         .get(&replacement.key)
         .cloned()
         .expect("same-key replacement must remain published");
@@ -196,7 +196,7 @@ fn seed_retirement_preserves_same_id_non_seed_replacement_10419() {
     );
     retire(&maps, &[expired(&expired_seed)]);
 
-    let stored = crate::afxdp::shared_ops::lock_shared_recover(&maps.sessions)
+    let stored = maps.sessions.lock_recover_for_test()
         .get(&replacement.key)
         .cloned()
         .expect("a non-seed same-id replacement must remain published");
@@ -332,7 +332,7 @@ fn seed_retirement_releases_the_coordinator_steering_claim_19147() {
     retire(&maps, &[expired(&seed)]);
 
     assert!(
-        crate::afxdp::shared_ops::lock_shared_recover(&maps.sessions)
+        maps.sessions.lock_recover_for_test()
             .get(&seed.key)
             .is_none(),
         "FIXTURE: the expired seed's shared row must be removed"

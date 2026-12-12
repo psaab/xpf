@@ -239,15 +239,13 @@
 //! per worker) and performs no routing evaluation itself, so #2620 holds.
 
 use super::*;
-use crate::afxdp::FastMap;
-use crate::afxdp::worker::SyncedSessionEntry;
 use crate::nat::NatDecision;
 use crate::session::{
     PolicyGateAnswer, PolicyGateCurrent, PolicyRevalidationKind, PolicyRevalidationTarget,
     SessionDecision, SessionKey, SessionMetadata, SessionOrigin, SessionTable,
     SourceNatRevalidationTarget,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// A zone-policy re-derivation that came back NON-PERMIT (`Deny` or `Reject`,
 /// #9381). Carries the CANONICAL key — the primary-index key, which on the NAT
@@ -1390,47 +1388,48 @@ type JudgedForward = (
 /// There is no local row to tear down, so a failed judgment drops only this
 /// packet (`canonical_key: None`).
 fn shared_forward_companion_for_reverse_hit(
-    shared_sessions: Option<&Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>>,
+    shared_sessions: Option<&Arc<crate::afxdp::shared_ops::ShardedSharedSessions>>,
     reverse_key: &SessionKey,
     local_reverse_session_id: Option<u64>,
     forward_query: &SessionKey,
 ) -> Option<JudgedForward> {
     let shared_sessions = shared_sessions?;
-    let shared = crate::afxdp::shared_ops::lock_shared_recover(shared_sessions);
-    let entry = shared.get(forward_query)?;
-    if entry.metadata.is_reverse
-        || !matches!(
+    shared_sessions.with_two_keys(forward_query, reverse_key, |fwd_opt, rev_opt| {
+        let entry = fwd_opt?;
+        if entry.metadata.is_reverse
+            || !matches!(
+                entry.origin,
+                SessionOrigin::ForwardFlow | SessionOrigin::MissingNeighborSeed
+            )
+        {
+            return None;
+        }
+        if crate::session::reverse_session_key(&entry.key, entry.decision.nat) != *reverse_key {
+            return None;
+        }
+        if entry.session_id == 0 {
+            return None;
+        }
+        let expected_reverse_id = entry.session_id;
+        if local_reverse_session_id.is_some_and(|id| id != expected_reverse_id) {
+            return None;
+        }
+        if let Some(shared_reverse) = rev_opt
+            && (!shared_reverse.metadata.is_reverse
+                || shared_reverse.key != *reverse_key
+                || shared_reverse.session_id != expected_reverse_id)
+        {
+            return None;
+        }
+        Some((
+            entry.key.clone(),
+            entry.decision,
+            entry.metadata.clone(),
             entry.origin,
-            SessionOrigin::ForwardFlow | SessionOrigin::MissingNeighborSeed
-        )
-    {
-        return None;
-    }
-    if crate::session::reverse_session_key(&entry.key, entry.decision.nat) != *reverse_key {
-        return None;
-    }
-    if entry.session_id == 0 {
-        return None;
-    }
-    let expected_reverse_id = entry.session_id;
-    if local_reverse_session_id.is_some_and(|id| id != expected_reverse_id) {
-        return None;
-    }
-    if let Some(shared_reverse) = shared.get(reverse_key)
-        && (!shared_reverse.metadata.is_reverse
-            || shared_reverse.key != *reverse_key
-            || shared_reverse.session_id != expected_reverse_id)
-    {
-        return None;
-    }
-    Some((
-        entry.key.clone(),
-        entry.decision,
-        entry.metadata.clone(),
-        entry.origin,
-        None,
-        entry.source_nat_static,
-    ))
+            None,
+            entry.source_nat_static,
+        ))
+    })
 }
 
 /// #18637: is a reverse hit's FIB-stale forward companion currently observing a
@@ -1480,7 +1479,7 @@ pub(super) fn source_nat_revocation_on_session_hit_with_ingress(
     packet_icmp: Option<(u8, u8)>,
     fabric_link_ingress: bool,
     ha: Option<(&BTreeMap<i32, HAGroupRuntime>, u64)>,
-    shared_sessions: Option<&Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>>,
+    shared_sessions: Option<&Arc<crate::afxdp::shared_ops::ShardedSharedSessions>>,
 ) -> Option<PolicyRevocation> {
     source_nat_revocation_on_session_hit_with_demotion_window(
         forwarding,
@@ -1522,7 +1521,7 @@ pub(in crate::afxdp) fn source_nat_revokes_on_session_hit_for_test(
     packet_icmp: Option<(u8, u8)>,
     fabric_link_ingress: bool,
     ha: Option<(&BTreeMap<i32, HAGroupRuntime>, u64)>,
-    shared_sessions: Option<&Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>>,
+    shared_sessions: Option<&Arc<crate::afxdp::shared_ops::ShardedSharedSessions>>,
 ) -> bool {
     source_nat_revocation_on_session_hit_with_ingress(
         forwarding,
@@ -1572,7 +1571,7 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
     // #18710: the worker's shared session map, consulted only when a reverse
     // hit finds no local forward companion. `None` keeps the sessionless
     // arm exactly as before.
-    shared_sessions: Option<&Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>>,
+    shared_sessions: Option<&Arc<crate::afxdp::shared_ops::ShardedSharedSessions>>,
     // #18637: true when this forward hit observed a proven demotion-window
     // FIB/HA skew and suppressed deferred route persistence. Full SNAT
     // validation still runs against the stored forward pair; only the
@@ -3016,7 +3015,7 @@ pub(super) fn tun_origin_reverse(metadata: &SessionMetadata, origin: SessionOrig
 /// always wins over a B-exempt (fail-closed on any divergence).
 pub(super) fn tun_origin_reverse_exempt(
     sessions: &SessionTable,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     rev_key: &SessionKey,
     rev_nat: NatDecision,
 ) -> bool {

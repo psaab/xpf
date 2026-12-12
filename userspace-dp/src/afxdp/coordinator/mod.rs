@@ -15,6 +15,7 @@ mod neighbor_manager;
 mod reconcile;
 mod refresh_bindings;
 mod session_manager;
+pub(in crate::afxdp) use session_manager::ExportTupleKey;
 mod snapshot_refresh;
 mod status;
 mod status_wg;
@@ -708,6 +709,11 @@ pub struct Coordinator {
     pub(crate) last_reconcile_stage: ReconcileStage,
     pub(crate) poll_mode: crate::PollMode,
     pub(crate) event_stream: Option<crate::event_stream::EventStreamSender>,
+    /// #18792: live mirror of `event_stream.worker_handle()` shared with
+    /// `SessionDomain` so off-lock paths (`ClearSessions`, `delete_policy_batch`,
+    /// `SharedSessionSweeper`) can emit HA Close / `RT_FLOW SESSION_CLOSE`.
+    pub(in crate::afxdp) event_stream_handle:
+        Arc<arc_swap::ArcSwapOption<crate::event_stream::EventStreamWorkerHandle>>,
     pub(crate) cos_owner_worker_by_queue: BTreeMap<(i32, u8), u32>,
     /// Monotonic timestamp (secs) of the last HA flow cache flush (#312).
     pub(crate) last_cache_flush_at: Arc<AtomicU64>,
@@ -717,6 +723,9 @@ pub struct Coordinator {
     /// #18641 (B1): single FIFO background executor for deferred RG-activation
     /// `WorkerCommand::PrewarmKeys` fan-out. Joined on `stop_inner` and `Drop`.
     pub(in crate::afxdp) deferred_prewarm: crate::afxdp::ha::DeferredPrewarmExecutor,
+    /// #18792 (Component 4): budgeted 1 Hz background sweeper (`xpf-shared-gc`)
+    /// for un-materialized shared sessions. Joined on `stop_inner` and `Drop`.
+    pub(in crate::afxdp) shared_sweeper: crate::afxdp::ha::SharedSessionSweeper,
     /// #19241: node-shared lock-free SYN-cookie validated-client whitelist.
     pub(crate) syn_cookie_validated: Arc<crate::screen::SynCookieValidatedCache>,
     /// #19241: authoritative per-zone SYN-cookie profile generation tracker.
@@ -750,6 +759,11 @@ impl Coordinator {
         #[cfg(test)]
         let synced_import_cap_override = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let steering_owners = Arc::new(crate::afxdp::bpf_map::SteeringRowOwners::default());
+        let rg_epochs = Arc::new(std::array::from_fn(|_| AtomicU32::new(0)));
+        let event_stream_handle = Arc::new(arc_swap::ArcSwapOption::new(None));
+        let recent_session_deltas = Arc::new(Mutex::new(VecDeque::with_capacity(
+            MAX_RECENT_SESSION_DELTAS,
+        )));
         // #19147: every removal of a shared entry, and every wholesale clear,
         // releases the coordinator's steering claims through the shared store.
         sessions
@@ -762,6 +776,9 @@ impl Coordinator {
             &neighbors,
             &bpf_maps,
             &steering_owners,
+            &rg_epochs,
+            &event_stream_handle,
+            &recent_session_deltas,
             #[cfg(test)]
             &synced_import_cap_override,
         );
@@ -796,9 +813,7 @@ impl Coordinator {
             mirror_targets: Arc::new(EpochArcSwap::from_pointee(MirrorTargetMap::default())),
             nat_counters: crate::nat::NatCounterStore::default(),
             recent_exceptions: Arc::new(Mutex::new(ExceptionEventRing::new())),
-            recent_session_deltas: Arc::new(Mutex::new(VecDeque::with_capacity(
-                MAX_RECENT_SESSION_DELTAS,
-            ))),
+            recent_session_deltas,
             last_resolution: Arc::new(Mutex::new(None)),
             validation: ValidationState::default(),
             ipsec_tunnel_rows: Arc::new(IpsecTunnelRows::default()),
@@ -846,10 +861,12 @@ impl Coordinator {
             last_reconcile_stage: ReconcileStage::Idle,
             poll_mode: crate::PollMode::BusyPoll,
             event_stream: None,
+            event_stream_handle,
             cos_owner_worker_by_queue: BTreeMap::new(),
             last_cache_flush_at: Arc::new(AtomicU64::new(0)),
-            rg_epochs: Arc::new(std::array::from_fn(|_| AtomicU32::new(0))),
+            rg_epochs,
             deferred_prewarm: crate::afxdp::ha::DeferredPrewarmExecutor::new(),
+            shared_sweeper: crate::afxdp::ha::SharedSessionSweeper::new(),
             syn_cookie_validated: Arc::new(crate::screen::SynCookieValidatedCache::default()),
             syn_cookie_profile_gens: crate::screen::SynCookieProfileGenTracker::default(),
             // #6242: per-worker panic / exception-ring / last-resolution slots
@@ -880,6 +897,7 @@ impl Coordinator {
         // #6244: explicit stop -> terminal lifecycle stage (see `stop`).
         self.last_reconcile_stage = ReconcileStage::Stopped;
         if let Some(mut es) = self.event_stream.take() {
+            self.event_stream_handle.store(None);
             es.stop();
         }
     }
@@ -965,7 +983,89 @@ impl Coordinator {
     /// Start the event stream sender. The I/O thread connects to the daemon
     /// listener at `socket_path` and pushes binary-framed session events.
     pub fn start_event_stream(&mut self, socket_path: &str) {
-        self.event_stream = Some(crate::event_stream::EventStreamSender::new(socket_path));
+        let sender = crate::event_stream::EventStreamSender::new(socket_path);
+        self.event_stream_handle
+            .store(Some(Arc::new(sender.worker_handle())));
+        self.event_stream = Some(sender);
+    }
+
+    /// #18792: O(1) entry count in `ShardedSharedSessions` for status reporting.
+    pub fn shared_sessions_len(&self) -> usize {
+        self.sessions.synced.len()
+    }
+
+    /// #18792: deterministic full-table `SharedSessionSweeper` pass at `now_ns`.
+    pub fn sweep_shared_sessions_once_at(
+        &self,
+        now_ns: u64,
+    ) -> crate::afxdp::ha::SharedSweepReport {
+        // Keep `event_stream_handle` synced if a test assigned `self.event_stream`
+        // directly without calling `start_event_stream`.
+        if self.event_stream_handle.load().is_none()
+            && let Some(es) = self.event_stream.as_ref()
+        {
+            self.event_stream_handle
+                .store(Some(Arc::new(es.worker_handle())));
+        }
+        crate::afxdp::ha::sweep_shared_sessions_once_at(&self.session_domain, now_ns)
+    }
+
+    /// #18792 (P4): stamp `NatHolder::SharedAuthority` (preserving persistent
+    /// holds) on every preserved forward NAT entry in `self.sessions.synced`
+    /// BEFORE retiring worker NAT holder bits across worker respawn, so
+    /// preserved local and synced NAT ports remain pinned while workers are
+    /// torn down and re-spawned.
+    fn stamp_shared_authority_on_preserved_forwards(&self) {
+        let mut forwards: Vec<SyncedSessionEntry> = Vec::new();
+        self.sessions.synced.for_each_shard(|_, shard| {
+            for entry in shard.values() {
+                if entry.metadata.is_reverse {
+                    continue;
+                }
+                if crate::session::is_forward_wire_alias(&entry.key, entry.decision.nat) {
+                    continue;
+                }
+                if entry.decision.nat.nat64 || entry.decision.nat.rewrite_src.is_some() {
+                    forwards.push(entry.clone());
+                }
+            }
+        });
+        if forwards.is_empty() {
+            return;
+        }
+        let now_ns = monotonic_nanos();
+        for entry in &forwards {
+            if !entry.decision.nat.nat64 && entry.decision.nat.rewrite_src.is_some() {
+                let zones = crate::afxdp::session_glue::synced_source_nat_zone_pair(
+                    &self.forwarding,
+                    &entry.metadata,
+                );
+                let domains = crate::nat::SyncedSourceNatDomains {
+                    source_nat_static: entry.source_nat_static,
+                    static_externals: self.forwarding.static_nat.external_identities(),
+                    nptv6_externals: Some(self.forwarding.nptv6.externals_slice()),
+                };
+                let _ = crate::nat::reserve_synced_source_nat_allocation_shared_authority_preserving_persistent_hold(
+                    &self.forwarding.iface_nat_allocators,
+                    &self.forwarding.source_nat_rules,
+                    &entry.key,
+                    entry.decision.nat,
+                    false,
+                    zones,
+                    now_ns,
+                    domains,
+                );
+            }
+            if entry.decision.nat.nat64 {
+                let _ = crate::nat64::reserve_synced_nat64_allocation_shared_authority(
+                    &self.forwarding.nat64,
+                    &entry.key,
+                    entry.decision.nat,
+                    false,
+                    now_ns,
+                );
+            }
+        }
     }
 
     /// Get a lightweight handle for worker threads to push events.
@@ -1646,10 +1746,11 @@ impl Coordinator {
         clear_synced_state: bool,
         preserve_slow_path: bool,
     ) {
-        // #18641 (B1): stop and join the deferred RG-activation prewarm
-        // executor BEFORE tearing down workers or clearing synced state so a
-        // retired activation job cannot push `PrewarmKeys` after stop.
+        // #18641 (B1) / #18792: stop and join the deferred RG-activation prewarm
+        // executor and the shared session sweeper BEFORE tearing down workers or
+        // clearing synced state.
         self.deferred_prewarm.stop_and_join(true);
+        self.shared_sweeper.stop_and_join(true);
         // #15966r7: worker-set rebuild resets the PPTP epoch tracker.
         // Advance the epoch so any view published before this stop (e.g. a
         // candidate that fails bring-up) can never share an epoch with the
@@ -1788,6 +1889,14 @@ impl Coordinator {
         // (`UpsertSynced`) and pre-drain `promote.rs` re-earn can re-reserve
         // surviving sessions cleanly. Full shutdown (`clear_synced_state ==
         // true`) retains normal quarantine stamping.
+        // #18792 (P4): when preserving `sessions.synced` across worker respawn
+        // (`clear_synced_state == false`), stamp `NatHolder::SharedAuthority`
+        // on every preserved forward NAT row BEFORE retiring outgoing workers'
+        // holder bits so neither local nor synced NAT ports are ever freed/leaked
+        // across worker generation teardown.
+        if !clear_synced_state {
+            self.stamp_shared_authority_on_preserved_forwards();
+        }
         let retire_port_quarantine = if clear_synced_state {
             crate::nat::RetirePortQuarantine::Quarantine
         } else {
@@ -1936,17 +2045,16 @@ impl Coordinator {
                 &self.sessions.forward_wire,
             );
         } else {
-            // #19030: all workers have been stopped and joined above while
-            // `sessions.synced` is preserved for bring-up replay (which fans
-            // locally-owned rows out as `WorkerLocalImport` replicas). Mark
-            // every preserved locally-owned shared row as having no live
-            // worker authority holder so the first post-respawn packet hit
-            // on a forwarding node can re-earn `SharedPromote`.
-            let sessions = lock_shared_recover(&self.sessions.synced);
+            // #19030 / #18792: all workers have been stopped and joined above
+            // while `sessions.synced` is preserved for bring-up replay. Mark
+            // every preserved locally-owned shared row as having no live worker
+            // authority holder so the first post-respawn packet hit on a
+            // forwarding node re-earns `SharedPromote` (and `SharedSessionSweeper`
+            // can age out idle respawned rows that never receive another packet).
             self.sessions
                 .owner_rg_indexes
                 .unowned_local_authority
-                .mark_all_local_under_shared_lock(&sessions);
+                .mark_all_local_across_shards(&self.sessions.synced);
         }
         crate::sync_util::lock_tolerant(&self.recent_exceptions).clear();
         // #6242: the pre-#6242 layout ALSO ran two per-worker content-clear
@@ -1988,10 +2096,7 @@ impl Coordinator {
     /// shared-session path CLEARS the poison; that nondeterminism is the
     /// defect, not merely the empty result.
     pub(crate) fn snapshot_shared_session_entries(&self) -> Vec<SyncedSessionEntry> {
-        lock_shared_recover(&self.sessions.synced)
-            .values()
-            .cloned()
-            .collect()
+        self.sessions.synced.snapshot_entries()
     }
 
     /// #7209 item 1 (shape ii): rebuild each replayed forward entry's reverse
@@ -2111,18 +2216,21 @@ impl Coordinator {
         // function unable to observe it. A guard that cannot see the mechanism
         // it names is not a guard on it.
         let rebuilt = self.rederived_reverse_companions(entries);
-        {
-            // #19030: replay runs before fresh workers launch and fans every
-            // preserved locally-owned row out via `replicate_session_upsert`
-            // as a `WorkerLocalImport` replica, so no worker holds local
-            // authority yet. Mark each replayed locally-owned key still
-            // present in `sessions.synced` (covering both direct replay
-            // callers and any reverse companion `rederived_reverse_companions`
-            // just republished).
-            let shared = lock_shared_recover(&self.sessions.synced);
-            for entry in entries {
-                let entry = rebuilt.get(&entry.key).unwrap_or(entry);
-                if shared
+        // #18792 (P4): ensure preserved forward NAT rows carry
+        // `NatHolder::SharedAuthority` against the newly built forwarding
+        // allocators before workers launch.
+        self.stamp_shared_authority_on_preserved_forwards();
+        for entry in entries {
+            let entry = rebuilt.get(&entry.key).unwrap_or(entry);
+            let is_reearnable = self
+                .sessions
+                .synced
+                .with_entry(&entry.key, |cur| {
+                    cur.is_some_and(|e| e.origin.is_reearnable_local_authority())
+                });
+            if is_reearnable {
+                let _shard = self.sessions.synced.lock_shard_for(&entry.key);
+                if _shard
                     .get(&entry.key)
                     .is_some_and(|cur| cur.origin.is_reearnable_local_authority())
                 {
@@ -2133,23 +2241,12 @@ impl Coordinator {
                 }
             }
         }
+        let pptp_enabled = self.forwarding.pptp_enabled();
         for entry in entries {
-            // A repaired companion is what gets published and fanned out; the
-            // stored one is also corrected in the shared map, which is the
-            // authority a later prewarm, export or replay reads. Repairing only
-            // one of the two would leave the stale value to be re-adopted.
+            // A repaired companion is what gets published; the stored one is
+            // also corrected in the shared map, which is the authority a later
+            // prewarm, export or replay reads.
             let entry = rebuilt.get(&entry.key).unwrap_or(entry);
-            // #13675 (D11-09): publish through the worker twin, not the
-            // unconditional live publisher. A peer-synced LocalDelivery
-            // entry whose owner RG is locally active must land as
-            // PASS_TO_KERNEL (plus only its SNAT reverse-wire REDIRECT);
-            // publish_live_session_entry wrote forward REDIRECT instead,
-            // steering host-bound packets at userspace and claiming the
-            // reverse NAT rows under the coordinator holder, orphaning
-            // that ownership from the workers that must tear it down.
-            // allow_replace_local mirrors upsert/refresh: standby-owned
-            // entries keep the live REDIRECT (force-live arm), active-owned
-            // entries take the kernel-local arm.
             let now_secs = monotonic_nanos() / 1_000_000_000;
             let allow_replace_local = synced_entry_allows_local_replace(
                 self.ha.rg_runtime.load().as_ref(),
@@ -2165,7 +2262,31 @@ impl Coordinator {
                 entry.origin,
                 allow_replace_local,
             );
-            replicate_session_upsert(&worker_queues, worker_command_queues, entry);
+            // #18792 (P4): eager `replicate_session_upsert` / `UpsertSynced`
+            // worker fan-out is removed; fresh workers materialize lazily from
+            // `ShardedSharedSessions` on packet hit. KEEP PPTP control-channel
+            // association replay (#15153 B11-01) so GRE call handles resolve
+            // across all workers immediately after respawn.
+            if !entry.metadata.is_reverse
+                && entry.pptp_call_ids != 0
+                && pptp_enabled
+                && let crate::session::TunnelDiscriminator::Pptp(handle) = entry.key.discriminator
+                && let Some(call) = crate::session::pptp::PptpCall::from_wire_call_ids_in_domain(
+                    entry.key.routing_domain,
+                    entry.pptp_call_ids,
+                    entry.key.src_ip,
+                    entry.key.dst_ip,
+                )
+                && call.handle() == handle
+            {
+                for queue in &worker_queues {
+                    let mut pending = worker_queue::lock_recover(queue);
+                    let _ = worker_queue::push_bounded(
+                        &mut pending,
+                        WorkerCommand::InstallPptpAssociation(call),
+                    );
+                }
+            }
         }
         entries.len()
     }
@@ -2373,8 +2494,7 @@ impl Coordinator {
         // this pass, so the re-drive fires at the takeover instant rather
         // than waiting for the next snapshot; steady-state snapshot passes
         // re-warm any destination whose entry later expires.
-        {
-            let shared = lock_shared_recover(&self.sessions.synced);
+        self.sessions.synced.for_each_shard(|_, shared| {
             for entry in shared.values() {
                 if entry.metadata.is_reverse || entry.decision.resolution.tunnel_endpoint_id != 0 {
                     continue;
@@ -2384,28 +2504,19 @@ impl Coordinator {
                     .nat
                     .rewrite_dst
                     .unwrap_or(entry.key.dst_ip);
-                // Only a destination the FIB serves DIRECTLY is its own
-                // next-hop; gateway-routed destinations are covered by the
-                // route walk above and must not be probed on-link.
-                // #19171 fold 1 (codex-e P3-1): judge that by the session's
-                // own answer, resolved in its installing table, and warm it
-                // on the egress THAT answer names. "Some connected row covers
-                // it" was not enough once peer-owned prefixes stay in transit:
-                // a host under one, served by a more specific route through
-                // another interface, was probed on the stored, unrelated
-                // egress. The enqueue's RG gate judges the answer's egress.
                 let table = crate::afxdp::session_glue::install_table_name_for_session(
                     snapshot,
                     entry.decision,
                     target,
                 );
-                let answer = crate::afxdp::forwarding::lookup_forwarding_resolution_in_table_with_dynamic(
-                    snapshot,
-                    &self.neighbors.dynamic,
-                    target,
-                    table,
-                )
-                .resolution;
+                let answer =
+                    crate::afxdp::forwarding::lookup_forwarding_resolution_in_table_with_dynamic(
+                        snapshot,
+                        &self.neighbors.dynamic,
+                        target,
+                        table,
+                    )
+                    .resolution;
                 let direct = matches!(
                     answer.disposition,
                     ForwardingDisposition::ForwardCandidate | ForwardingDisposition::MissingNeighbor
@@ -2417,7 +2528,7 @@ impl Coordinator {
                 }
                 enqueue(answer.egress_ifindex, target);
             }
-        }
+        });
     }
 
     /// #1636: called from the cluster RG-promote path when an RG

@@ -156,7 +156,7 @@ fn run_one_poll_19372(
     sessions: &mut SessionTable,
     forwarding: &ForwardingState,
     ha_state: &BTreeMap<i32, HAGroupRuntime>,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
@@ -277,7 +277,7 @@ fn poll_descriptor_tcp_lifecycle_updates_conntrack_state_end_to_end_19372() {
     wan.interface = Arc::<str>::from("reth0.80");
 
     let mut sessions = SessionTable::new();
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -565,7 +565,7 @@ fn poll_descriptor_udp_unreplied_to_replied_updates_conntrack_state_19372() {
     wan.interface = Arc::<str>::from("reth0.80");
 
     let mut sessions = SessionTable::new();
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -721,7 +721,7 @@ fn poll_descriptor_asymmetric_rss_reverse_only_restamps_forward_conntrack_19372(
     // Distinct per-worker session tables simulating asymmetric RSS.
     let mut sessions_a = SessionTable::new();
     let mut sessions_b = SessionTable::new();
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -1057,7 +1057,7 @@ fn ha_reimport_preserves_monotonic_state_and_resets_new_incarnation_19372() {
     let make_entry =
         |key: SessionKey, session_id: u64, handshake: u8, close_class: u8, rev_packets: u64| {
             let protocol = key.protocol;
-            SyncedSessionEntry {
+            SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
                 key,
                 decision: base_decision,
                 metadata: base_meta.clone(),

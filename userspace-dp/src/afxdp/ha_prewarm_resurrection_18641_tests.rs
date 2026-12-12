@@ -216,13 +216,15 @@ fn assert_activation_restores_both_halves(shape: Shape) {
     if !steering_row_present(&a.reverse) {
         missing.push("reverse steering row");
     }
+    // #18792 (P3): activation restores both halves in shared authority + BPF
+    // steering without eager worker `PrewarmKeys` fan-out; workers materialize
+    // lazily on first packet hit.
     let worker = drain(&a);
-    if worker.entry_with_origin(&a.forward).is_none() {
-        missing.push("worker forward");
-    }
-    if worker.entry_with_origin(&a.reverse).is_none() {
-        missing.push("worker reverse");
-    }
+    assert!(
+        worker.entry_with_origin(&a.forward).is_none()
+            && worker.entry_with_origin(&a.reverse).is_none(),
+        "#18792 (P3): activation must not eagerly fan out worker entries"
+    );
     assert!(
         missing.is_empty(),
         "CONTROL ({shape:?}): the activation did not produce {missing:?}; the defect \
@@ -456,6 +458,14 @@ fn prewarm_synced_preserves_incarnation_and_split_rg_redirect_carry_19145() {
 
     let mut worker_sessions = SessionTable::new();
     worker_sessions.set_forwarding_revalidation_gen(1, 1);
+    // #18792 (P1): seed worker 0 with the imported forward row directly since
+    // synced import no longer pushes eager `UpsertSynced`.
+    if let Some(shared_fwd) = a.coordinator.sessions.synced.get_cloned(&a.forward) {
+        a.commands
+            .lock()
+            .expect("commands")
+            .push_back(WorkerCommand::UpsertSynced(shared_fwd));
+    }
     drain_into(&a, &mut worker_sessions);
 
     let now_ns = crate::afxdp::neighbor::monotonic_nanos();
@@ -494,15 +504,57 @@ fn prewarm_synced_preserves_incarnation_and_split_rg_redirect_carry_19145() {
     );
 
     // Activate RG2 (the reverse's RG) while owner RG1 stays inactive.
+    // #18792 (P3): activation synthesizes shared reverse without eager
+    // `PrewarmKeys` fan-out; feed a direct `PrewarmKeys` batch to pin
+    // #19173/#19191 worker-side incarnation and FabricRedirect carry parity.
     activate(&a.coordinator, Shape::SplitReverseActivates);
     a.coordinator.deferred_prewarm.wait_idle_for_test();
     assert!(
-        a.commands.lock().expect("commands").iter().any(|cmd| {
-            cmd.prewarm_keys()
-                .is_some_and(|keys| keys.iter().any(|item| item.key == a.forward))
-        }),
-        "FIXTURE: split-RG activation must queue PrewarmKeys for the forward"
+        a.coordinator.synced_session_contains(&a.reverse),
+        "split-RG activation must publish shared reverse in-request"
     );
+    let ep1 = a.coordinator.rg_epochs[1].load(std::sync::atomic::Ordering::Acquire);
+    let ep2 = a.coordinator.rg_epochs[2].load(std::sync::atomic::Ordering::Acquire);
+    let ctx = Arc::new(crate::afxdp::types::PrewarmBatchContext {
+        activated_rgs: vec![2],
+        activated_epochs: vec![(2, ep2)],
+        rg_epochs: crate::afxdp::types::RgEpochsHandle(Arc::clone(&a.coordinator.rg_epochs)),
+        rg_runtime: crate::afxdp::types::HaRuntimeHandle(Arc::clone(&a.coordinator.ha.rg_runtime)),
+        shared: crate::afxdp::types::SharedSessionsHandle(Arc::clone(
+            &a.coordinator.sessions.synced,
+        )),
+        unowned_local_authority: crate::afxdp::types::UnownedLocalAuthorityHandle(Arc::clone(
+            &a.coordinator.sessions.owner_rg_indexes.unowned_local_authority,
+        )),
+        live_served_clocks: crate::afxdp::types::LiveServedRegistryHandle(Arc::clone(
+            &a.coordinator.sessions.owner_rg_indexes.live_served_clocks,
+        )),
+    });
+    a.commands
+        .lock()
+        .expect("commands")
+        .push_back(WorkerCommand::PrewarmKeys {
+            keys: vec![
+                crate::afxdp::types::PrewarmKeyItem {
+                    key: a.forward.clone(),
+                    forward_key: None,
+                    restore_shared_promote_incarnation: None,
+                    owner_rg_id: 1,
+                    owner_rg_epoch: ep1,
+                    batch_rg_id: 2,
+                },
+                crate::afxdp::types::PrewarmKeyItem {
+                    key: a.reverse.clone(),
+                    forward_key: Some(a.forward.clone()),
+                    restore_shared_promote_incarnation: None,
+                    owner_rg_id: 2,
+                    owner_rg_epoch: ep2,
+                    batch_rg_id: 2,
+                },
+            ]
+            .into(),
+            context: ctx,
+        });
 
     drain_into(&a, &mut worker_sessions);
     let (after_decision, _, _) = worker_sessions
@@ -545,8 +597,8 @@ fn activation_steering_never_holds_shared_lock_across_bpf_writes_and_skips_delet
         crate::afxdp::bpf_map::ON_STEERING_WRITE_HOOK_19145.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move |key| {
                 assert!(
-                    shared.try_lock().is_ok(),
-                    "#19145/#19147: shared_sessions mutex was HELD during write_steering_row({key:?}) ({shape:?})"
+                    shared.all_shards_unlocked_for_test(),
+                    "#19145/#19147: shared_sessions shard mutex was HELD during write_steering_row({key:?}) ({shape:?})"
                 );
                 observed_hook.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }));
@@ -571,7 +623,7 @@ fn activation_steering_never_holds_shared_lock_across_bpf_writes_and_skips_delet
     crate::afxdp::shared_ops::BETWEEN_STEERING_STAGE_AND_COMMIT_19145.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(move || {
             assert!(
-                shared_for_hook.try_lock().is_ok(),
+                shared_for_hook.all_shards_unlocked_for_test(),
                 "Phase 1 must have released shared_sessions before Phase 2"
             );
             assert!(
@@ -660,7 +712,7 @@ fn reverse_prewarm_skips_when_scoped_delete_removed_forward_before_companion_191
 
     // Simulate lock hold 1 of `peer_mirror_scoped`: remove `forward` from
     // `shared_sessions` while `reverse` is STILL present.
-    crate::afxdp::shared_ops::lock_shared_recover(&a.coordinator.sessions.synced).remove(&forward);
+    (a.coordinator.sessions.synced).lock_recover_for_test().remove(&forward);
     assert!(
         a.coordinator.synced_session_contains(&reverse),
         "FIXTURE: reverse is still present in the split-lock window"
@@ -673,7 +725,7 @@ fn reverse_prewarm_skips_when_scoped_delete_removed_forward_before_companion_191
 
     // Lock hold 2 of `peer_mirror_scoped`: remove `reverse` and deliver the
     // production `DeleteSyncedConditional` command.
-    crate::afxdp::shared_ops::lock_shared_recover(&a.coordinator.sessions.synced).remove(&reverse);
+    (a.coordinator.sessions.synced).lock_recover_for_test().remove(&reverse);
     a.commands.lock().expect("commands").push_back(
         WorkerCommand::DeleteSyncedConditional {
             key: forward.clone(),
@@ -847,7 +899,7 @@ fn prewarm_incarnation_rejects_zero_id_wildcard_and_changed_nat_or_generation_19
                 "{label}: stale prewarm must not admit a reverse for the deleted incarnation"
             );
         } else if let Some(rev) =
-            crate::afxdp::shared_ops::lock_shared_recover(&a.coordinator.sessions.synced)
+            (a.coordinator.sessions.synced).lock_recover_for_test()
                 .get(&old_reverse)
                 .cloned()
         {
@@ -857,26 +909,32 @@ fn prewarm_incarnation_rejects_zero_id_wildcard_and_changed_nat_or_generation_19
                 "{label}: stale prewarm overwrote the replacement's reverse in shared_sessions"
             );
         }
-        // Worker MUST hold ONLY the replacement's NAT & session_id (never clobbered by stale PrewarmSynced).
-        let (decision, _, _) = worker
-            .entry_with_origin(&forward)
-            .unwrap_or_else(|| panic!("{label}: replacement forward must be present on worker"));
+        // #18792 (P1/P3): shared authority must hold ONLY the replacement's
+        // NAT & session_id (never clobbered by stale activation snapshot).
+        let shared_fwd = a
+            .coordinator
+            .sessions
+            .synced
+            .get_cloned(&forward)
+            .unwrap_or_else(|| panic!("{label}: replacement forward must be present in shared_sessions"));
         assert_eq!(
-            decision.nat, expected_nat,
-            "{label}: stale PrewarmSynced clobbered the replacement's NAT"
+            shared_fwd.decision.nat, expected_nat,
+            "{label}: stale activation clobbered the replacement's NAT"
         );
         if new_id != 0 {
             assert_eq!(
-                worker.session_id_for(&forward),
-                new_id,
-                "{label}: stale PrewarmSynced clobbered the replacement's session_id"
+                shared_fwd.session_id, new_id,
+                "{label}: stale activation clobbered the replacement's session_id"
             );
         } else if old_id != 0 {
             assert_ne!(
-                worker.session_id_for(&forward),
-                old_id,
-                "{label}: stale PrewarmSynced restored the deleted nonzero session_id over the replacement"
+                shared_fwd.session_id, old_id,
+                "{label}: stale activation restored the deleted nonzero session_id over the replacement"
             );
         }
+        assert!(
+            worker.entry_with_origin(&forward).is_none(),
+            "{label}: #18792 lazy activation must not eagerly populate worker table"
+        );
     }
 }

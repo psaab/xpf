@@ -149,7 +149,7 @@ fn flow_key(v6: bool, client_host: u8, src_port: u16) -> SessionKey {
 fn peer_row(v6: bool, snat_port: u16, generation: u64, session_id: u64) -> SyncedSessionEntry {
     let mut metadata = test_metadata();
     metadata.owner_rg_id = RG;
-    SyncedSessionEntry {
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0,
         last_served_ns: 0,
         key: flow_key(v6, 102, 55_068),
@@ -208,7 +208,7 @@ impl Fixture {
     }
 
     fn shared(&self, key: &SessionKey) -> Option<SyncedSessionEntry> {
-        crate::afxdp::shared_ops::lock_shared_recover(&self.coordinator.sessions.synced)
+        (self.coordinator.sessions.synced).lock_recover_for_test()
             .get(key)
             .cloned()
     }
@@ -487,6 +487,23 @@ fn seeded_fixture_with(
         SyncedImportOutcome::Applied,
         "premise: the original incarnation imports"
     );
+    // #18792 (P1): synced import publishes to shared authority without eager
+    // worker `UpsertSynced` fan-out. Materialize the imported forward + reverse
+    // onto worker 0 so the #18552 promotion-permit cells exercise promotion of
+    // an already-materialized worker peer row.
+    {
+        let mut pending = fx.commands.lock().expect("worker commands");
+        assert!(
+            pending.iter().all(|cmd| cmd.synced_upsert().is_none()),
+            "#18792: synced import must not eagerly fan out UpsertSynced"
+        );
+        if let Some(fwd) = fx.shared(&fx.key()) {
+            pending.push_back(WorkerCommand::UpsertSynced(fwd));
+        }
+        if let Some(rev) = fx.shared(&fx.local_reply()) {
+            pending.push_back(WorkerCommand::UpsertSynced(rev));
+        }
+    }
     fx.drain_worker();
     let key = fx.key();
     assert_eq!(
@@ -913,7 +930,20 @@ fn assert_completed_import_supersedes_stale_promotion(v6: bool) {
     ));
     assert_legs(&format!("completed import (v6={v6})"), &legs);
 
-    // The queued repair lands, and the next hit promotes the CURRENT incarnation.
+    // #18792 (P1): the late import updates shared_sessions without eager worker
+    // fan-out. Seed the explicit UpsertSynced repair command (e.g. from repair
+    // or P2 replication) so draining proves T2 replaces the unpromoted T1 row
+    // and the next hit promotes the current incarnation.
+    assert!(
+        !queued_upsert_for(&fx.commands, &key),
+        "v6={v6}: P1 lazy import must not eagerly queue UpsertSynced (#18792)"
+    );
+    fx.commands
+        .lock()
+        .expect("worker commands")
+        .push_back(WorkerCommand::UpsertSynced(
+            fx.shared(&key).expect("shared T2"),
+        ));
     fx.drain_worker();
     assert_eq!(
         fx.worker_origin(&key),
@@ -1362,7 +1392,7 @@ struct PollFixture {
     ha: BTreeMap<i32, HAGroupRuntime>,
     sessions: crate::session::SessionTable,
     bindings: Vec<BindingWorker>,
-    shared: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared: Arc<crate::afxdp::ShardedSharedSessions>,
     shared_nat: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_wire: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_indexes: SharedSessionOwnerRgIndexes,
@@ -1443,7 +1473,7 @@ impl PollFixture {
             ha,
             sessions,
             bindings: rg::bindings(),
-            shared: Arc::new(Mutex::new(FastMap::default())),
+            shared: std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
             shared_nat: Arc::new(Mutex::new(FastMap::default())),
             shared_wire: Arc::new(Mutex::new(FastMap::default())),
             shared_indexes: SharedSessionOwnerRgIndexes::default(),
@@ -1538,7 +1568,7 @@ impl PollFixture {
     }
 
     fn shared_origin(&self) -> Option<SessionOrigin> {
-        crate::afxdp::shared_ops::lock_shared_recover(&self.shared)
+        (self.shared).lock_recover_for_test()
             .get(&rg::forward_key())
             .map(|entry| entry.origin)
     }
@@ -1621,7 +1651,7 @@ fn superseded_promotion_does_not_seed_flow_cache_18552() {
 
     let skipped = fx.lan_ack();
     let after_skip = (fx.worker_origin(), fx.shared_origin(), fx.cached());
-    let shared_id_after_skip = crate::afxdp::shared_ops::lock_shared_recover(&fx.shared)
+    let shared_id_after_skip = (fx.shared).lock_recover_for_test()
         .get(&rg::forward_key())
         .map(|entry| entry.session_id);
     // The queued repair lands at the worker's next command drain.
@@ -1674,7 +1704,7 @@ fn superseded_promotion_does_not_seed_flow_cache_18552() {
 #[test]
 fn zero_id_owner_hit_is_neither_promoted_nor_cached_18552() {
     let mut fx = PollFixture::imported_with_session_id(Some(0));
-    let shared_id = crate::afxdp::shared_ops::lock_shared_recover(&fx.shared)
+    let shared_id = (fx.shared).lock_recover_for_test()
         .get(&rg::forward_key())
         .map(|entry| entry.session_id);
     let first = fx.lan_ack();
@@ -2575,9 +2605,18 @@ fn assert_reply_first_materializes_queued_forward(v6: bool) {
     );
     assert_eq!(
         premise,
-        (true, Some(SessionOrigin::SyncImport), Some(SessionOrigin::SyncImport), true),
-        "premise (v6={v6}): worker holds neither row, shared holds the pair, F's upsert is queued"
+        (true, Some(SessionOrigin::SyncImport), Some(SessionOrigin::SyncImport), false),
+        "premise (v6={v6}): worker holds neither row, shared holds the pair, P1 lazy import queues no UpsertSynced (#18792)"
     );
+    // Explicitly queue F's UpsertSynced to test the #18552 drain-ordering
+    // invariant when an UpsertSynced (e.g. P2 replication or repair) is in flight
+    // while reply R hits first and promotes the pair.
+    fx.commands
+        .lock()
+        .expect("worker commands")
+        .push_back(WorkerCommand::UpsertSynced(
+            fx.shared(&key).expect("shared F"),
+        ));
     assert!(!fx.port_is_free(208, LOCAL_PORT), "premise (v6={v6}): the import holds T1");
 
     // The reply: a shared-R hit, materialized and then promoted.
@@ -3100,6 +3139,12 @@ fn assert_zero_id_hit_row_is_never_promoted(v6: bool, replacement: bool) {
     ]);
     let mut after_drain = None;
     if replacement {
+        fx.commands
+            .lock()
+            .expect("worker commands")
+            .push_back(WorkerCommand::UpsertSynced(
+                fx.shared(&key).expect("shared B"),
+            ));
         fx.drain_worker();
         let row = forward_packet_row(&fx);
         let third = fx.hit_with(&row, None, &forwarding);
@@ -3325,6 +3370,12 @@ fn assert_zero_id_absent_forward_is_left_to_its_upsert(v6: bool) {
     let hit = fx.hit_with(&shared_reply, Some(materialize), &forwarding);
     let after_hit = fx.pair_origins();
     let shared_after = (fx.shared_identity(&key), fx.shared_identity(&reply));
+    fx.commands
+        .lock()
+        .expect("worker commands")
+        .push_back(WorkerCommand::UpsertSynced(
+            fx.shared(&key).expect("shared F"),
+        ));
     fx.drain_worker();
     let forward_after_drain = fx.worker_origin(&key);
     assert_legs(

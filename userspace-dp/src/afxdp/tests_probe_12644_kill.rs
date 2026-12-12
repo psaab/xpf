@@ -94,7 +94,7 @@ fn probe_drive_shared(
     sessions: &mut SessionTable,
     flags: u8,
     arrival: i32,
-    shared: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared: &Arc<crate::afxdp::ShardedSharedSessions>,
 ) -> DebugPollCounters {
     let packet = probe_tcp(flags, arrival);
     let mut b = probe_binding(arrival);
@@ -149,7 +149,7 @@ fn admitted_forward_row(fw: &ForwardingState) -> (SessionKey, SessionDecision, S
 }
 
 type ProbeSharedMaps = (
-    Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    std::sync::Arc<crate::afxdp::ShardedSharedSessions>,
     Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     SharedSessionOwnerRgIndexes,
@@ -157,7 +157,7 @@ type ProbeSharedMaps = (
 
 fn probe_shared_maps() -> ProbeSharedMaps {
     (
-        Arc::new(Mutex::new(FastMap::default())),
+        std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
         Arc::new(Mutex::new(FastMap::default())),
         Arc::new(Mutex::new(FastMap::default())),
         SharedSessionOwnerRgIndexes::default(),
@@ -170,7 +170,7 @@ fn probe_publish(
     decision: SessionDecision,
     metadata: SessionMetadata,
 ) {
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
     decision,
     metadata,
     leak_incarnation: 0,

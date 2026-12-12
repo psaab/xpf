@@ -53,31 +53,12 @@ impl crate::afxdp::Coordinator {
             reservation: Option<crate::nat::NatDecision>,
         }
         let mut candidates: Vec<PurgeCandidate> = Vec::new();
-        {
-            // #6653 sweep: RECOVERING lock. `let Ok(..) else { return 0 }`
-            // made the #1873 R-D purge SILENTLY DO NOTHING on a poisoned
-            // mutex -- and this purge is what stops a live session
-            // re-resolving a remapped tunnel_endpoint_id into the WRONG
-            // tunnel (cross-tunnel encap) or dead-ending on the R-C gate.
-            // Not named by #6652/#6653/#6654; found by sweeping the predicate
-            // rather than the three cited sites.
-            let sessions = crate::afxdp::shared_ops::lock_shared_recover(&self.sessions.synced);
+        self.sessions.synced.for_each_shard(|_, sessions| {
             for entry in sessions.values() {
                 let id = entry.decision.resolution.tunnel_endpoint_id;
                 if id == 0 || !purge_ids.contains(&id) {
                     continue;
                 }
-                // Reverse entries are purged too: in an asymmetric
-                // topology the REVERSE resolution can be the
-                // tunnel-marked one while the forward entry is not in
-                // the purge set, so relying on the forward pass's
-                // companion removal alone would leave the reverse
-                // entry dangling on the remapped id (Claude SMR code
-                // review r1). delete_synced_session handles a reverse
-                // key as a standalone removal. Close deltas are
-                // emitted for FORWARD entries only (matching
-                // emit_close_delta_with_origin's is_reverse skip — the
-                // Go shadow keys off the forward delta).
                 let is_forward = !entry.metadata.is_reverse;
                 candidates.push(PurgeCandidate {
                     key: entry.key.clone(),
@@ -87,20 +68,6 @@ impl crate::afxdp::Coordinator {
                 if is_forward {
                     let cand = candidates.last_mut().expect("candidate just pushed");
                     cand.reservation = Some(entry.decision.nat);
-                    // #17122: the entry->delta mapping lives once in
-                    // `SessionDelta::from_shared`. The two overrides
-                    // below are the purge's deliberate divergences,
-                    // kept visible here: a Close for a session being
-                    // deleted must not re-advertise its source-NAT
-                    // provenance (G40-03). The fabric flag override is
-                    // struct-level only: `close_flags` also ORs
-                    // `disposition == FabricRedirect`, so a
-                    // FabricRedirect-disposition row still encodes
-                    // FLAG_FABRIC_REDIRECT on the Close frame.
-                    // Counters stay as `from_shared` carries them:
-                    // this path uses push_delta_lossless (NOT
-                    // emit_session_close_rt_flow), so the counts are
-                    // never rendered as RT_FLOW volume (#2501).
                     cand.delta = Some(crate::session::SessionDelta {
                         source_nat_static: None,
                         fabric_redirect_sync: false,
@@ -111,7 +78,7 @@ impl crate::afxdp::Coordinator {
                     });
                 }
             }
-        }
+        });
         // #17144: only Applied | PartialCompanion removed the shared entry.
         // Every other outcome is a refusal: keep the session, emit no Close,
         // release no reservation and do not count it as purged. It will be
@@ -175,15 +142,16 @@ impl crate::afxdp::Coordinator {
             // one family no-ops in the other. The counter increments once
             // per reservation actually freed in EITHER family — never per
             // attempt (#8124 honesty rule).
-            let snat_freed = crate::nat::release_synced_source_nat_allocation_untracked(
-                &release_against.iface_nat_allocators,
-                &release_against.source_nat_rules,
-                key,
-                *nat,
-                false,
-                now_ns,
-            );
-            let nat64_freed = crate::nat64::release_synced_nat64_allocation_untracked_for_purge(
+            let snat_freed =
+                crate::nat::release_synced_source_nat_allocation_shared_authority_preserving_persistent_hold(
+                    &release_against.iface_nat_allocators,
+                    &release_against.source_nat_rules,
+                    key,
+                    *nat,
+                    false,
+                    now_ns,
+                );
+            let nat64_freed = crate::nat64::release_synced_nat64_allocation_shared_authority(
                 &release_against.nat64,
                 key,
                 *nat,

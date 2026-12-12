@@ -8845,8 +8845,23 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         created += 1;
                                         let reverse_session_id =
                                             sessions.session_id_for(&reverse_key);
+                                        let (
+                                            rev_created_ns,
+                                            rev_last_activity_ns,
+                                            rev_first_held_ns,
+                                            rev_expires_after_ns,
+                                            rev_seen_rg_epoch,
+                                            rev_materialized_workers,
+                                        ) = sessions.synced_lifecycle_for(&reverse_key);
                                         let reverse_entry = SyncedSessionEntry {
-                                            sibling_last_seen_ns: 0, last_served_ns: 0,
+                                            sibling_last_seen_ns: 0,
+                                            last_served_ns: 0,
+                                            created_ns: rev_created_ns,
+                                            last_activity_ns: rev_last_activity_ns,
+                                            first_held_ns: rev_first_held_ns,
+                                            expires_after_ns: rev_expires_after_ns,
+                                            seen_rg_epoch: rev_seen_rg_epoch,
+                                            materialized_workers: rev_materialized_workers,
                                             key: reverse_key,
                                             decision: reverse_decision,
                                             metadata: reverse_metadata,
@@ -9469,11 +9484,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             |session_key, session_id| {
                                 (sessions.session_id_for(session_key) == session_id
                                     && sessions.has_session_hit_at(session_key, now_ns))
-                                    || crate::afxdp::shared_ops::lock_shared_recover(
-                                        worker_ctx.shared_sessions,
-                                    )
-                                    .get(session_key)
-                                    .is_some_and(|entry| entry.session_id == session_id)
+                                    || worker_ctx.shared_sessions.with_entry(session_key, |entry| {
+                                        entry.is_some_and(|entry| entry.session_id == session_id)
+                                    })
                             },
                             worker_ctx.ha_state,
                             now_secs,
@@ -9499,11 +9512,14 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 |session_key, session_id| {
                                     (sessions.session_id_for(session_key) == session_id
                                         && sessions.has_session_hit_at(session_key, now_ns))
-                                        || crate::afxdp::shared_ops::lock_shared_recover(
-                                            worker_ctx.shared_sessions,
+                                        || worker_ctx.shared_sessions.with_entry(
+                                            session_key,
+                                            |entry| {
+                                                entry.is_some_and(|entry| {
+                                                    entry.session_id == session_id
+                                                })
+                                            },
                                         )
-                                        .get(session_key)
-                                        .is_some_and(|entry| entry.session_id == session_id)
                                 },
                                 worker_ctx.ha_state,
                                 now_secs,
@@ -10930,6 +10946,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         && session_gated_reverse_fragment_requires_nat_translation(
                             worker_ctx.forwarding,
                             sessions,
+                            worker_ctx.shared_owner_rg_indexes,
                             l3_flow,
                             meta,
                             now_ns,
@@ -13075,6 +13092,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             session_gated_reverse_fragment_requires_nat_translation(
                                                 worker_ctx.forwarding,
                                                 &*sessions,
+                                                worker_ctx.shared_owner_rg_indexes,
                                                 &l3_flow,
                                                 meta,
                                                 now_ns,

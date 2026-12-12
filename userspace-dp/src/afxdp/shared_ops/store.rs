@@ -238,7 +238,7 @@ pub(in crate::afxdp) fn lock_shared_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T
 /// for the blocking arm, and reproduced for the try-lock Poisoned arm
 /// (which `try_lock` reports only when the mutex is FREE).
 #[inline]
-fn lock_shared_publish<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock_shared_publish<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // #19145/#19147 lock order (steering_owners.rs): shared-ops locks come
     // BEFORE `coordinator_publication` and the steering registry's shards,
     // never inside either.
@@ -409,7 +409,7 @@ fn max_close_class_wire(a: u8, b: u8) -> u8 {
 }
 
 pub(in crate::afxdp) fn publish_shared_session(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
@@ -421,32 +421,23 @@ pub(in crate::afxdp) fn publish_shared_session(
         shared_forward_wire_sessions,
         shared_owner_rg_indexes,
         entry,
-        |_| true,
+        None::<(&SessionKey, fn(Option<&SyncedSessionEntry>) -> bool)>,
     );
 }
 
 /// [`publish_shared_session`] for a synthesized REVERSE companion, gated by
-/// `admit`, which runs on `shared_sessions` under the SAME lock hold as the
-/// insert. Returns whether it published.
-///
-/// #19145: the RG-activation prewarm synthesizes reverse companions from a
-/// snapshot taken before it releases the shared lock. A delete in between
-/// removes the forward and its reverse, and an unconditional publish then
-/// re-inserted an orphaned reverse. The prewarm admits a reverse only while
-/// its forward incarnation is still present. That check cannot be made before
-/// calling this: a delete could land between the check and the insert.
-///
-/// Restricted to `entry.metadata.is_reverse`: forward entries also populate
-/// `shared_nat_sessions` and `shared_forward_wire_sessions` in separate lock
-/// holds after `shared_sessions` is released, so gating a forward insert on
-/// `shared_sessions` alone would not be atomic across its alias maps.
+/// `admit` evaluated on `guard_key` in `shared_sessions` under the SAME lock
+/// hold as the insert (locking `guard_key` and `entry.key` shards in strict
+/// ascending shard-index order, deduping same-shard, `#18792`). Returns whether
+/// it published.
 pub(in crate::afxdp) fn publish_shared_reverse_session_if(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
+    guard_key: &SessionKey,
     entry: &SyncedSessionEntry,
-    admit: impl FnOnce(&FastMap<SessionKey, SyncedSessionEntry>) -> bool,
+    admit: impl FnOnce(Option<&SyncedSessionEntry>) -> bool,
 ) -> bool {
     assert!(
         entry.metadata.is_reverse,
@@ -458,88 +449,99 @@ pub(in crate::afxdp) fn publish_shared_reverse_session_if(
         shared_forward_wire_sessions,
         shared_owner_rg_indexes,
         entry,
-        admit,
+        Some((guard_key, admit)),
     )
 }
 
 fn publish_shared_session_inner(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     entry: &SyncedSessionEntry,
-    admit: impl FnOnce(&FastMap<SessionKey, SyncedSessionEntry>) -> bool,
+    guard: Option<(&SessionKey, impl FnOnce(Option<&SyncedSessionEntry>) -> bool)>,
 ) -> bool {
-    // #4800: in test builds only, hold the shared side of the counter lock for
-    // the whole publish, so a reading test excludes this mover without the
-    // caller having to opt in — no caller can be forgotten the way a
-    // hand-maintained inventory was.
-    //
-    // NOT a closure proof: `SHARED_SESSION_PUBLISHES` and both lock counters
-    // are `pub(crate)` and a direct `fetch_add` from anywhere in the crate
-    // bypasses this entirely. See `afxdp::counter_test_lock`.
     #[cfg(test)]
     let _counter_guard = super::counter_test_lock::counter_mover_guard();
-    // #4800: every new transit flow passes through here, so this counter is
-    // the publish-leg new-flow rate AND the denominator for the lock
-    // contention counted by `lock_shared_publish` below.
     SHARED_SESSION_PUBLISHES.fetch_add(1, Ordering::Relaxed);
-    let effective_close_class = {
-        // #2402: recover poison so a peer-sync / promote publish is never
-        // silently dropped because a worker panicked under this lock.
-        let mut sessions = lock_shared_publish(shared_sessions);
-        if !admit(&*sessions) {
-            return false;
-        }
-        // #16223: monotonic handshake stage at the single publish
-        // choke point — a republication of the same incarnation
-        // (install-time publish, HA resend, barrier replay) must not
-        // regress a stage this node already advanced (the ct-slice
-        // maintenance restamps Established once a worker's pair
-        // completes). A different session_id is a new incarnation
-        // and takes the incoming stage as-is.
+    let target_shard_idx = shared_sessions.shard_index(&entry.key);
+    let mutate_shard = |sessions: &mut FastMap<SessionKey, SyncedSessionEntry>| {
         let mut entry_owned;
         let entry = if let Some(previous) = sessions.get(&entry.key) {
             let same = entry.session_id == 0
                 || previous.session_id == 0
                 || entry.session_id == previous.session_id;
             let rank = crate::session::TcpHandshakeState::stage_rank;
-            // #16217: reverse-packet evidence is monotonic per
-            // incarnation too — a republication carrying a smaller
-            // (or zero) count must not erase observed reverse service.
-            // The forward-wire alias slot below applies the SAME
-            // merge: the alias is a republication of this forward
-            // row under the NAT'd tuple, and an install-time
-            // (HandshakePending) republication must not regress an
-            // Established alias the cache-hit restamp advanced
-            // (Codex alias-republish regression).
             let keep_stage =
                 same && rank(entry.tcp_handshake_state) < rank(previous.tcp_handshake_state);
             let keep_rev = same && entry.rev_packets < previous.rev_packets;
             let keep_fwd = same && entry.fwd_packets < previous.fwd_packets;
-            // #18742: same-incarnation republication must not erase packet
-            // recency advanced by the serving sibling's ct-slice.
             let keep_sibling_last_seen =
                 same && entry.sibling_last_seen_ns < previous.sibling_last_seen_ns;
-            // #19063: the restore fence's serving evidence is monotonic per
-            // incarnation, and a new incarnation starts from its own value.
-            // Its own STRICT rule (Codex review of 9a599d0900, P2b): an
-            // unknown id (0) is not "the same", or two publications could
-            // carry A's service through an id-0 row into a different B.
             let keep_last_served = entry.session_id != 0
                 && entry.session_id == previous.session_id
                 && entry.last_served_ns < previous.last_served_ns;
-            // #19175 fold 2 (M1): close class is monotonic under strict
-            // same-incarnation matching (nonzero session_id + matching NAT)
-            // so a late open republication (HA resend / promote / barrier)
-            // cannot regress a close class already published for this flow.
             let keep_close_class = should_keep_previous_close_class(entry, previous);
+            // #18792: preserve lifecycle timestamps, timeout window, RG epoch,
+            // and worker-materialization bitmap across same-incarnation publishes.
+            let merged_created_ns = if same && previous.created_ns != 0 {
+                if entry.created_ns == 0 {
+                    previous.created_ns
+                } else {
+                    entry.created_ns.min(previous.created_ns)
+                }
+            } else {
+                entry.created_ns
+            };
+            let merged_last_activity_ns = if same {
+                entry.last_activity_ns.max(previous.last_activity_ns)
+            } else {
+                entry.last_activity_ns
+            };
+            let merged_expires_after_ns = if same && entry.expires_after_ns == 0 {
+                previous.expires_after_ns
+            } else {
+                entry.expires_after_ns
+            };
+            let merged_seen_rg_epoch = if same && entry.seen_rg_epoch == 0 {
+                previous.seen_rg_epoch
+            } else {
+                entry.seen_rg_epoch
+            };
+            let merged_first_held_ns = if !entry.origin.is_peer_synced() {
+                0
+            } else if same {
+                if entry.origin == SessionOrigin::SyncLiveness
+                    || (entry.last_activity_ns != 0
+                        && entry.last_activity_ns > previous.last_activity_ns)
+                {
+                    entry.first_held_ns
+                } else if entry.first_held_ns == 0 {
+                    previous.first_held_ns
+                } else {
+                    entry.first_held_ns.min(previous.first_held_ns)
+                }
+            } else {
+                entry.first_held_ns
+            };
+            let merged_materialized_workers = if same {
+                entry.materialized_workers | previous.materialized_workers
+            } else {
+                entry.materialized_workers
+            };
+            let lifecycle_differs = merged_created_ns != entry.created_ns
+                || merged_last_activity_ns != entry.last_activity_ns
+                || merged_expires_after_ns != entry.expires_after_ns
+                || merged_seen_rg_epoch != entry.seen_rg_epoch
+                || merged_first_held_ns != entry.first_held_ns
+                || merged_materialized_workers != entry.materialized_workers;
             if keep_stage
                 || keep_rev
                 || keep_fwd
                 || keep_sibling_last_seen
                 || keep_last_served
                 || keep_close_class
+                || lifecycle_differs
             {
                 entry_owned = entry.clone();
                 if keep_stage {
@@ -560,6 +562,12 @@ fn publish_shared_session_inner(
                 if keep_close_class {
                     entry_owned.tcp_close_class = previous.tcp_close_class;
                 }
+                entry_owned.created_ns = merged_created_ns;
+                entry_owned.last_activity_ns = merged_last_activity_ns;
+                entry_owned.expires_after_ns = merged_expires_after_ns;
+                entry_owned.seen_rg_epoch = merged_seen_rg_epoch;
+                entry_owned.first_held_ns = merged_first_held_ns;
+                entry_owned.materialized_workers = merged_materialized_workers;
                 &entry_owned
             } else {
                 entry
@@ -568,19 +576,10 @@ fn publish_shared_session_inner(
             entry
         };
         let merged_close_class = entry.tcp_close_class;
-        let previous = sessions.insert(entry.key.clone(), entry.clone());
-        // #19030: publishing a session into `shared_sessions` either installs
-        // a live worker's local authority (local create / promote / re-earn)
-        // or replaces the row with a non-re-earnable origin (`SyncImport` /
-        // TUN / seed). Clear any pending post-respawn unowned-authority mark
-        // under the same `shared_sessions` lock (single relaxed load in steady
-        // state when no unowned rows exist).
+        let previous = shared_sessions.insert_in_shard(sessions, entry.key.clone(), entry.clone());
         shared_owner_rg_indexes
             .unowned_local_authority
             .remove_under_shared_lock(&entry.key);
-        // #19046: maintain per-incarnation live packet-admission clocks under
-        // `shared_sessions` lock (leaf lock; skips fresh non-`SharedPromote`
-        // rows completely and detaches any replaced forward clock).
         if !entry.metadata.is_reverse {
             if entry.origin == SessionOrigin::SharedPromote || previous.is_some() {
                 shared_owner_rg_indexes.live_served_clocks.publish_forward(
@@ -596,14 +595,29 @@ fn publish_shared_session_inner(
         {
             shared_owner_rg_indexes.live_served_clocks.remove(&entry.key);
         }
+        // #18792: maintain shared L3 reverse-NAT counts for split-RSS
+        // non-first reply fragments on workers without a local copy.
+        let prev_l3 = previous
+            .as_ref()
+            .filter(|existing| !existing.metadata.is_reverse)
+            .and_then(|existing| {
+                crate::session::l3_reverse_key_for_forward(&existing.key, existing.decision.nat)
+            });
+        let next_l3 = (!entry.metadata.is_reverse)
+            .then(|| crate::session::l3_reverse_key_for_forward(&entry.key, entry.decision.nat))
+            .flatten();
+        if prev_l3 != next_l3 {
+            if let Some(old) = prev_l3 {
+                shared_owner_rg_indexes.l3_reverse_counts.remove(old);
+            }
+            if let Some(new) = next_l3 {
+                shared_owner_rg_indexes.l3_reverse_counts.insert(new);
+            }
+        }
         let previous_owner_rg = previous
             .as_ref()
             .map(|existing| existing.metadata.owner_rg_id);
         let previous_session_id = previous.as_ref().map_or(0, |existing| existing.session_id);
-        // #19045: maintain `session_id -> shared keys` under `shared_sessions`
-        // (same leaf-lock order as `served_aliases` / `bare_tuple_sessions`).
-        // Fast-path skips the index lock on same-id republications (including
-        // id-0 -> id-0).
         if previous_session_id != entry.session_id {
             let mut id_index = lock_shared_recover(&shared_owner_rg_indexes.session_id_keys);
             if previous_session_id != 0 {
@@ -614,17 +628,14 @@ fn publish_shared_session_inner(
             }
         }
         {
+            let mut served_aliases =
+                lock_shared_recover(&shared_owner_rg_indexes.served_aliases);
             #[cfg(test)]
             SHARED_ALIAS_PRIMARY_LOCK_HOOK_18663.with(|hook| {
                 if let Some(hook) = hook.borrow_mut().take() {
                     hook();
                 }
             });
-            // Lock order is shared primary -> served aliases. Evidence readers
-            // use the same order and keep the primary lock while resolving an
-            // alias, making replacement/displacement visible atomically.
-            let mut served_aliases =
-                lock_shared_recover(&shared_owner_rg_indexes.served_aliases);
             if let Some(previous) = previous.as_ref() {
                 update_shared_served_aliases(&mut served_aliases, previous, false);
             }
@@ -637,24 +648,48 @@ fn publish_shared_session_inner(
             previous_owner_rg,
             entry.metadata.owner_rg_id,
         );
-        // #19179: when replacing a forward canonical row with a different
-        // translation (or a row with no forward-wire / reverse-NAT alias),
-        // retire the previous translation's obsolete aliases while
-        // `shared_sessions` is still held, using the exact same lock order as
-        // `remove_shared_session_if`. Fast-paths out immediately on first
-        // publish or identical-NAT republish with zero extra locks.
-        if let Some(previous) = previous.as_ref().filter(|existing| !existing.metadata.is_reverse) {
+        let wire_followup = if let Some(previous) =
+            previous.as_ref().filter(|existing| !existing.metadata.is_reverse)
+        {
             retire_replaced_forward_aliases_locked(
-                &sessions,
+                shared_sessions,
+                target_shard_idx,
+                sessions,
                 shared_nat_sessions,
                 shared_forward_wire_sessions,
                 shared_owner_rg_indexes,
                 previous,
                 entry,
-            );
-        }
-        merged_close_class
+            )
+        } else {
+            WireAliasRetireFollowup::Done
+        };
+        (merged_close_class, wire_followup)
     };
+    let (effective_close_class, wire_followup) = match guard {
+        Some((guard_key, admit)) => {
+            let Some(res) = shared_sessions.with_guarded_target_shard(
+                guard_key,
+                &entry.key,
+                true,
+                admit,
+                mutate_shard,
+            ) else {
+                return false;
+            };
+            res
+        }
+        None => {
+            let mut sessions = shared_sessions.lock_shard_for_publish_idx(target_shard_idx);
+            mutate_shard(&mut sessions)
+        }
+    };
+    complete_retire_forward_wire_alias_followup(
+        shared_sessions,
+        shared_forward_wire_sessions,
+        shared_owner_rg_indexes,
+        wire_followup,
+    );
     if !entry.metadata.is_reverse {
         // Record the lookup identity before publishing aliases, then keep this
         // lock across the NAT-map writes so readers cannot see an unindexed
@@ -861,7 +896,7 @@ fn publish_shared_session_inner(
 /// Update policy identity in every shared alias without replacing the entry.
 /// A policy rename must not reset HA generation, counters, or liveness.
 pub(in crate::afxdp) fn restamp_shared_policy_entries(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     entries: &[crate::session::PolicyRebindEntry],
@@ -878,16 +913,12 @@ pub(in crate::afxdp) fn restamp_shared_policy_entries(
         stored.metadata.log_session_close = entry.metadata.log_session_close;
     }
 
-    // Hold each alias map lock once for the complete pair. This prevents a
-    // concurrent reader from observing one half restamped while the other
-    // still carries the old policy identity within any one map.
-    {
-        let mut sessions = lock_shared_recover(shared_sessions);
-        for entry in entries {
-            if let Some(stored) = sessions.get_mut(&entry.key) {
+    for entry in entries {
+        shared_sessions.with_entry_mut(&entry.key, |stored| {
+            if let Some(stored) = stored {
                 apply(stored, entry);
             }
-        }
+        });
     }
     {
         let mut sessions = lock_shared_recover(shared_nat_sessions);
@@ -960,7 +991,7 @@ pub(in crate::afxdp) enum SharedRemoval {
 }
 
 pub(in crate::afxdp) fn remove_shared_session(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
@@ -978,79 +1009,36 @@ pub(in crate::afxdp) fn remove_shared_session(
 
 /// `remove_shared_session` with the removal CONDITIONAL on a predicate evaluated
 /// under the SAME lock hold that performs it (#9714 review round 2, finding 3).
-///
-/// The delete path used to clone the entry, release the lock, decide, and only then
-/// call the unconditional remove — so a local replacement published in that window
-/// was destroyed on a decision taken about a DIFFERENT entry. Deciding inside the
-/// removal's own lock hold closes the window without needing an identity token: the
-/// entry the predicate sees IS the entry removed. A stamp would validate a token and
-/// then trust it, which leaves the same window one step further along.
-///
-/// The review prescribed "an incarnation/generation comparison". That identity does
-/// not exist: `generation` is 0 for local-origin entries and `session_id` is 0 for
-/// local-origin publishes, and local entries are exactly the population this guard
-/// protects. So the goal is reached by the route that exists rather than the one
-/// prescribed.
 pub(in crate::afxdp) fn remove_shared_session_if(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     key: &SessionKey,
     accept: impl FnOnce(&SyncedSessionEntry) -> bool,
 ) -> SharedRemoval {
-    // #7209: un-file this key from the reverse-prewarm index HERE, so that
-    // EVERY removal path is covered rather than only the coordinator's delete
-    // verb. `purge_translated_synced_hit` (session_glue/promote.rs) and the
-    // LocalDelivery replacement after `take_synced_local` (session/lookup.rs)
-    // both remove a peer-synced forward entry through this function and neither
-    // calls `refresh_reverse_prewarm_owner_rg_indexes`. A later coordinator
-    // delete then finds no stored entry and refreshes with `(None, None)`, so
-    // before this the filing survived for the life of the process with no
-    // session behind it — the same unbounded strand #7209 set out to close,
-    // reached by a different door.
-    //
-    // Unconditional, and BEFORE the `remove` below: correctness does not depend
-    // on the entry still being present. A key with no entry must not be filed
-    // either — the activation prewarm looks the key up and skips it, so such a
-    // filing is pure scan cost on the failover critical path.
-    //
-    // Needs no `forwarding`, which is what allows it to live here at all. While
-    // the un-file was derived from the FIB it could only be done where a
-    // `ForwardingState` was in scope, and it could not be authoritative anyway.
-    // #9714 r2 F3: the un-file MOVED to after the decision — see the block near the
-    // end of this function. It stays unconditional for the ABSENT and REMOVED cases,
-    // which is what #7209 above requires; it is skipped only on a DECLINE, where the
-    // entry remains LIVE and un-filing it would strand a session that still exists
-    // (the activation prewarm skips a key it cannot find).
-    //
-    // The removal takes `shared_sessions` then the prewarm index. Publish paths
-    // release `shared_sessions` before refreshing the prewarm index, and
-    // production callers hold neither lock across this call. This nested
-    // order makes removal atomic against the publish-then-file sequence;
-    // #13672's regression pins the interleaving.
-    //
-    // #2402: recover poison so a delete-sync removal is never silently
-    // skipped (leaving a stale entry that would mis-route after failover)
-    // because a worker panicked under the shared-session lock.
-    let mut sessions = lock_shared_recover(shared_sessions);
+    let owner_shard_idx = shared_sessions.shard_index(key);
+    let mut sessions = shared_sessions.lock_shard(owner_shard_idx);
     if let Some(candidate) = sessions.get(key)
         && !accept(candidate)
     {
         return SharedRemoval::Declined;
     }
-    let removed_entry = sessions.remove(key);
-    // #19030: a removed or absent shared row has no lingering unowned
-    // local-authority mark (single relaxed load no-op in steady state).
+    let removed_entry = shared_sessions.remove_in_shard(&mut sessions, key);
     shared_owner_rg_indexes
         .unowned_local_authority
         .remove_under_shared_lock(key);
-    // #19046: detach any per-incarnation live-served clock for a removed or
-    // absent forward row (reverse rows never own a clock under their own key).
     if removed_entry.as_ref().is_none_or(|e| !e.metadata.is_reverse) {
         shared_owner_rg_indexes.live_served_clocks.remove(key);
     }
+    let mut wire_followup = WireAliasRetireFollowup::Done;
     if let Some(entry) = removed_entry.as_ref() {
+        if !entry.metadata.is_reverse
+            && let Some(l3_key) =
+                crate::session::l3_reverse_key_for_forward(&entry.key, entry.decision.nat)
+        {
+            shared_owner_rg_indexes.l3_reverse_counts.remove(l3_key);
+        }
         {
             let mut served_aliases =
                 lock_shared_recover(&shared_owner_rg_indexes.served_aliases);
@@ -1069,10 +1057,6 @@ pub(in crate::afxdp) fn remove_shared_session_if(
         if !entry.metadata.is_reverse {
             let mut nat_sessions = lock_shared_recover(shared_nat_sessions);
             let reverse_wire = reverse_session_key(&entry.key, entry.decision.nat);
-            // #9679: each alias is deleted only while it still names this session.
-            // The reverse order, where this session displaced the survivor at
-            // publish, already lost the survivor's alias there (#1760); nothing at
-            // removal can bring it back.
             if let Some(removed) =
                 remove_shared_alias_owned_by(&mut nat_sessions, &reverse_wire, &entry.key)
             {
@@ -1094,12 +1078,6 @@ pub(in crate::afxdp) fn remove_shared_session_if(
                 );
             }
             drop(nat_sessions);
-            // #15104: forget this entry's NAT ambiguity claims. The owner
-            // multiset drops the alias record only when no surviving
-            // forward entry maps to it, so a displaced survivor keeps its
-            // (ambiguous) record and a sole survivor is restored to
-            // unique. This runs for every forward removal, NAT'd or not:
-            // publish observes the reverse alias unconditionally.
             {
                 let mut ambiguities =
                     lock_shared_recover(&shared_owner_rg_indexes.nat_ambiguities);
@@ -1117,7 +1095,9 @@ pub(in crate::afxdp) fn remove_shared_session_if(
             {
                 let wire_key = forward_wire_key(&entry.key, entry.decision.nat);
                 if wire_key != entry.key {
-                    retire_forward_wire_alias_locked(
+                    wire_followup = retire_forward_wire_alias_locked(
+                        shared_sessions,
+                        owner_shard_idx,
                         &sessions,
                         shared_forward_wire_sessions,
                         shared_owner_rg_indexes,
@@ -1136,29 +1116,10 @@ pub(in crate::afxdp) fn remove_shared_session_if(
             );
         }
     }
-    // Keep `shared_sessions` held through the prewarm un-file. If this lock is
-    // dropped first, a concurrent publisher can install a replacement and file
-    // it in `reverse_prewarm_sessions` before this unconditional cleanup runs;
-    // the cleanup would then erase the live replacement's only candidate filing
-    // (#13672 D11-06). Publishers serialize their shared-map write on this lock
-    // and file the prewarm index afterward, so this order leaves their filing
-    // intact.
     {
         let mut index = lock_shared_recover(&shared_owner_rg_indexes.reverse_prewarm_sessions);
         remove_owner_rg_index_key_from_every_bucket_locked(&mut index, key);
     }
-    // #19147: a coordinator steering claim stands for this shared entry
-    // (#9560 round 3), so its removal releases that claim HERE, for every
-    // removal path, as the #7209 un-file above does.
-    // - The BOOKKEEPING happens still under the shared lock, for the same
-    //   reason as the un-file: a publisher of a replacement under this key
-    //   publishes under that lock and claims after, so this release cannot
-    //   drop the replacement's claim.
-    // - The BPF syscalls it decided on are DEFERRED until after the lock
-    //   (#19147 review, seat r23 P3-2). A delete held in this global mutex
-    //   measured ~1 ms in its tail and raised contending lockers' p999 ~10x.
-    //   Each is re-checked under its row-shard lock when performed, so a
-    //   replacement that claimed and wrote the row in between keeps it.
     let deferred = if removed_entry.is_some() {
         #[cfg(test)]
         BEFORE_COORDINATOR_RELEASE_19147.with(|hook| {
@@ -1172,6 +1133,12 @@ pub(in crate::afxdp) fn remove_shared_session_if(
         None
     };
     drop(sessions);
+    complete_retire_forward_wire_alias_followup(
+        shared_sessions,
+        shared_forward_wire_sessions,
+        shared_owner_rg_indexes,
+        wire_followup,
+    );
     if let Some(deferred) = deferred {
         #[cfg(test)]
         BETWEEN_UNLOCK_AND_COMMIT_19147.with(|hook| {
@@ -1229,7 +1196,7 @@ mod handshake_monotonic_16223_tests {
             nat_scope_ifindex: None,
         };
         metadata.is_reverse = reverse;
-        SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+        SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0, key: key.clone(),
         decision: crate::session::SessionDecision {
             resolution: crate::afxdp::ForwardingResolution {
                 disposition: crate::afxdp::ForwardingDisposition::ForwardCandidate,
@@ -1266,13 +1233,13 @@ mod handshake_monotonic_16223_tests {
     }
 
     fn maps() -> (
-        Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+        Arc<ShardedSharedSessions>,
         Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
         Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
         SharedSessionOwnerRgIndexes,
     ) {
         (
-            Arc::new(Mutex::new(FastMap::default())),
+            Arc::new(ShardedSharedSessions::new()),
             Arc::new(Mutex::new(FastMap::default())),
             Arc::new(Mutex::new(FastMap::default())),
             SharedSessionOwnerRgIndexes::default(),
@@ -1286,11 +1253,17 @@ mod handshake_monotonic_16223_tests {
         }
     }
 
-    fn wire(
-        shared: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    fn wire(shared: &Arc<ShardedSharedSessions>, key: &SessionKey) -> u8 {
+        shared
+            .with_entry(key, |e| e.map(|e| e.tcp_handshake_state))
+            .unwrap_or(0)
+    }
+
+    fn wire_map_state(
+        map: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
         key: &SessionKey,
     ) -> u8 {
-        lock_shared_recover(shared)
+        lock_shared_recover(map)
             .get(key)
             .map(|e| e.tcp_handshake_state)
             .unwrap_or(0)
@@ -1342,7 +1315,7 @@ mod handshake_monotonic_16223_tests {
             &[(forward.clone(), nat)],
         );
         assert_eq!(wire(&shared, &forward), established, "canonical advanced");
-        assert_eq!(wire(&wire_map, &wire_key), established, "wire alias advanced");
+        assert_eq!(wire_map_state(&wire_map, &wire_key), established, "wire alias advanced");
         let aliased = lock_shared_recover(&wire_map)
             .get(&wire_key)
             .cloned()
@@ -1361,13 +1334,9 @@ mod handshake_monotonic_16223_tests {
         );
     }
 
-    fn rev_of(
-        shared: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
-        key: &SessionKey,
-    ) -> u64 {
-        lock_shared_recover(shared)
-            .get(key)
-            .map(|e| e.rev_packets)
+    fn rev_of(shared: &Arc<ShardedSharedSessions>, key: &SessionKey) -> u64 {
+        shared
+            .with_entry(key, |e| e.map(|e| e.rev_packets))
             .unwrap_or(0)
     }
 
@@ -1488,7 +1457,7 @@ mod handshake_monotonic_16223_tests {
         for f in &forwards {
             let wire_key = crate::session::forward_wire_key(f, nat);
             assert_eq!(
-                wire(&wire_map, &wire_key),
+                wire_map_state(&wire_map, &wire_key),
                 established,
                 "#16217: alias must be Established after concurrent restamps"
             );
@@ -1496,7 +1465,7 @@ mod handshake_monotonic_16223_tests {
     }
 
     fn lookup(
-        shared: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+        shared: &Arc<ShardedSharedSessions>,
         wire_map: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
         indexes: &SharedSessionOwnerRgIndexes,
         wire_key: &SessionKey,
@@ -1591,8 +1560,8 @@ mod handshake_monotonic_16223_tests {
             &[(forward.clone(), nat_decision())],
         );
         assert_eq!(wire(&shared, &forward), established, "canonical stage must advance");
-        assert_eq!(wire(&wire_map, &wire_key), established, "alias stage must advance");
-        let canonical = lock_shared_recover(&shared).get(&forward).cloned().expect("canonical row");
+        assert_eq!(wire_map_state(&wire_map, &wire_key), established, "alias stage must advance");
+        let canonical = shared.get_cloned(&forward).expect("canonical row");
         assert_eq!(canonical.fwd_packets, 12, "#16217: canonical fwd count must be stamped");
         assert_eq!(canonical.rev_packets, 5, "#16217: canonical rev count must be stamped");
         let aliased = lock_shared_recover(&wire_map).get(&wire_key).cloned().expect("alias row");
@@ -1674,10 +1643,10 @@ mod handshake_monotonic_16223_tests {
         crate::afxdp::shared_ops::restamp_shared_packet_counts(
             &shared, &wire_map, &forward, nat, 0, 0, 0, 8, 4,
         );
-        assert_eq!(wire(&wire_map, &wire_key), established, "premise: alias Established");
+        assert_eq!(wire_map_state(&wire_map, &wire_key), established, "premise: alias Established");
         // Stale republication of the same incarnation must not regress.
         publish_shared_session(&shared, &nat_map, &wire_map, &indexes, &entry(&forward, pending, 94, false));
-        assert_eq!(wire(&wire_map, &wire_key), established, "alias stage regressed on republication");
+        assert_eq!(wire_map_state(&wire_map, &wire_key), established, "alias stage regressed on republication");
         assert_eq!(wire(&shared, &forward), established, "canonical stage regressed on republication");
         let aliased = lock_shared_recover(&wire_map)
             .get(&wire_key)
@@ -1687,7 +1656,7 @@ mod handshake_monotonic_16223_tests {
         assert_eq!(aliased.fwd_packets, 8, "alias fwd count erased on republication");
         // A new incarnation takes the incoming stage as-is.
         publish_shared_session(&shared, &nat_map, &wire_map, &indexes, &entry(&forward, pending, 95, false));
-        assert_eq!(wire(&wire_map, &wire_key), pending, "new incarnation must not inherit alias stage");
+        assert_eq!(wire_map_state(&wire_map, &wire_key), pending, "new incarnation must not inherit alias stage");
     }
 
     /// #16217 (fold B2): `shared_completion_evidence` (ct-slice
@@ -1839,8 +1808,8 @@ mod handshake_monotonic_16223_tests {
             51,
             50,
         );
-        let stamped = lock_shared_recover(&shared)
-            .get(&key)
+        let stamped = shared
+            .get_cloned(&key)
             .expect("shared row")
             .sibling_last_seen_ns;
         assert_eq!(stamped, sibling_packet_seen, "premise: B's packet was stamped");
@@ -1849,8 +1818,8 @@ mod handshake_monotonic_16223_tests {
         // sibling_last_seen_ns=0. The same-ID publish must retain B's stamp.
         let republished = entry(&key, wire, session_id, false);
         publish_shared_session(&shared, &nat_map, &wire_map, &indexes, &republished);
-        let after_republication = lock_shared_recover(&shared)
-            .get(&key)
+        let after_republication = shared
+            .get_cloned(&key)
             .expect("republished shared row")
             .sibling_last_seen_ns;
         assert_eq!(
@@ -1859,8 +1828,7 @@ mod handshake_monotonic_16223_tests {
         );
 
         let node_served = |candidate: &SessionKey| {
-            let sessions = lock_shared_recover(&shared);
-            let Some(row) = sessions.get(candidate) else {
+            let Some(row) = shared.get_cloned(candidate) else {
                 return NodeServedEvidence::default();
             };
             NodeServedEvidence {

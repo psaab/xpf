@@ -121,7 +121,7 @@ struct Harness19226 {
     lan_binding: BindingWorker,
     wan_binding: BindingWorker,
     sessions: SessionTable,
-    shared_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: Arc<crate::afxdp::ShardedSharedSessions>,
     shared_nat_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: SharedSessionOwnerRgIndexes,
@@ -160,7 +160,7 @@ impl Harness19226 {
             lan_binding,
             wan_binding,
             sessions,
-            shared_sessions: Arc::new(Mutex::new(FastMap::default())),
+            shared_sessions: std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
             shared_nat_sessions: Arc::new(Mutex::new(FastMap::default())),
             shared_forward_wire_sessions: Arc::new(Mutex::new(FastMap::default())),
             shared_owner_rg_indexes: SharedSessionOwnerRgIndexes::default(),
@@ -438,7 +438,7 @@ impl Harness19226 {
     }
 
     fn shared_close_classes(&self) -> (Option<u8>, Option<u8>) {
-        let shared = crate::afxdp::shared_ops::lock_shared_recover(&self.shared_sessions);
+        let shared = (self.shared_sessions).lock_recover_for_test();
         (
             shared.get(&self.forward_key).map(|e| e.tcp_close_class),
             shared.get(&self.reverse_key).map(|e| e.tcp_close_class),
@@ -1246,7 +1246,7 @@ fn sync_import_dropped_ack_synack_rst_never_promotes_or_mutates_session_19226() 
             ct.cluster_synced && ct.timeout_secs == 20,
             "#19226 ({case}): conntrack must remain cluster_synced=true, timeout=20s"
         );
-        let shared_origin = crate::afxdp::shared_ops::lock_shared_recover(&fx.shared_sessions)
+        let shared_origin = (fx.shared_sessions).lock_recover_for_test()
             .get(&fx.forward_key)
             .map(|e| e.origin);
         assert_eq!(
@@ -1338,7 +1338,7 @@ fn sync_import_dropped_ack_synack_rst_never_promotes_or_mutates_session_19226() 
         !ok_ack.peer_cmds.is_empty(),
         "control: admitted SyncImport promotion replicates UpsertSynced to siblings"
     );
-    let shared_ok_origin = crate::afxdp::shared_ops::lock_shared_recover(&fx_ok.shared_sessions)
+    let shared_ok_origin = (fx_ok.shared_sessions).lock_recover_for_test()
         .get(&fx_ok.forward_key)
         .map(|e| e.origin);
     assert_eq!(shared_ok_origin, Some(SessionOrigin::SharedPromote));
@@ -1537,7 +1537,7 @@ fn reverse_synthesis_filter_drop_vs_admit_restamps_conntrack_session_19226() {
     // Remove reverse row locally and in shared_sessions so server RST takes
     // reverse synthesis (`install_reverse_session_from_forward_match`).
     fx_drop.sessions.delete(&fx_drop.reverse_key);
-    crate::afxdp::shared_ops::lock_shared_recover(&fx_drop.shared_sessions)
+    (fx_drop.shared_sessions).lock_recover_for_test()
         .remove(&fx_drop.reverse_key);
     fx_drop.set_forwarding(snapshot_with_wan_input_filter(vec![
         tcp_flags_term("wan-drop-rst", crate::tcp_flags::TCP_RST, "discard"),
@@ -1585,7 +1585,7 @@ fn reverse_synthesis_filter_drop_vs_admit_restamps_conntrack_session_19226() {
     let mut fx_ok = Harness19226::new(base_snapshot_19226());
     fx_ok.establish_tcp_session(base_ns);
     fx_ok.sessions.delete(&fx_ok.reverse_key);
-    crate::afxdp::shared_ops::lock_shared_recover(&fx_ok.shared_sessions)
+    (fx_ok.shared_sessions).lock_recover_for_test()
         .remove(&fx_ok.reverse_key);
     fx_ok.set_forwarding(snapshot_with_wan_input_filter(vec![
         tcp_flags_term("wan-permit-rst", crate::tcp_flags::TCP_RST, "accept"),
@@ -2079,7 +2079,7 @@ fn local_delivery_and_lladdrless_drop_gates_leave_session_open_19226() {
             .iter()
             .all(|d| d.kind != SessionDeltaKind::Update)
     );
-    let shared_ll_cls = crate::afxdp::shared_ops::lock_shared_recover(&fx_ll.shared_sessions)
+    let shared_ll_cls = (fx_ll.shared_sessions).lock_recover_for_test()
         .get(&ll_fwd)
         .map(|e| e.tcp_close_class);
     assert_eq!(shared_ll_cls, Some(0));
@@ -2099,7 +2099,7 @@ fn local_delivery_and_lladdrless_drop_gates_leave_session_open_19226() {
         Some((true, true, false, false, TCP_RST_TIMEOUT_NS_19226)),
         "control: admitted lladdrless RST closes session to Reset"
     );
-    let shared_ll_ok_cls = crate::afxdp::shared_ops::lock_shared_recover(&fx_ll.shared_sessions)
+    let shared_ll_ok_cls = (fx_ll.shared_sessions).lock_recover_for_test()
         .get(&ll_fwd)
         .map(|e| e.tcp_close_class);
     assert_eq!(shared_ll_ok_cls, Some(TcpCloseClass::Reset.to_wire()));

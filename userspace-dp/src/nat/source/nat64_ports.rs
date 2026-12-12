@@ -269,7 +269,7 @@ pub(crate) fn reserve_nat64_pool_port_capture_and_replace(
     deterministic: Option<DeterministicV6>,
     now_ns: u64,
     holder: NatHolder,
-) -> (bool, Option<u128>) {
+) -> (bool, Option<crate::nat::Nat64HolderSnapshot>) {
     let translated = TranslatedTuple {
         ip: IpAddr::V4(snat_v4),
         port,
@@ -292,7 +292,10 @@ pub(crate) fn reserve_nat64_pool_port_capture_and_replace(
     );
     (
         reserved,
-        previous_snapshot.map(|snapshot| snapshot.holder_mask()),
+        previous_snapshot.map(|snapshot| crate::nat::Nat64HolderSnapshot {
+            workers: snapshot.holder_mask(),
+            shared_held: snapshot.shared_held(),
+        }),
     )
 }
 

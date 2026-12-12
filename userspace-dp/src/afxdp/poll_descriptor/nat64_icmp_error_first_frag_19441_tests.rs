@@ -267,7 +267,7 @@ fn run_nat64_icmp_error_direct(
     let binding_lookup = WorkerBindingLookup::from_bindings(std::slice::from_ref(&binding));
     let mirror_targets = MirrorTargetMap::default();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();

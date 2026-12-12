@@ -947,7 +947,7 @@ pub(crate) fn export_forward_sessions_for_owner_rgs(
 /// path so an earlier queued upsert cannot leave stale local state behind.
 pub(in crate::afxdp) fn apply_session_import_repairs(
     repairs: &[worker_queue::SessionImportRepair],
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     sessions: &mut SessionTable,
     session_map: SteeringMap<'_>,
     forwarding: &ForwardingState,
@@ -959,13 +959,10 @@ pub(in crate::afxdp) fn apply_session_import_repairs(
 ) {
     let now_ns = monotonic_nanos();
     let now_secs = now_ns / 1_000_000_000;
-    let entries = {
-        let shared = crate::afxdp::shared_ops::lock_shared_recover(shared_sessions);
-        repairs
-            .iter()
-            .map(|repair| (repair.clone(), shared.get(&repair.key).cloned()))
-            .collect::<Vec<_>>()
-    };
+    let entries: Vec<_> = repairs
+        .iter()
+        .map(|repair| (repair.clone(), shared_sessions.get_cloned(&repair.key)))
+        .collect();
     for (repair, entry) in entries {
         if let Some(entry) = entry {
             if synced_entry_is_stale_replay(entry.origin, &entry.metadata, forwarding) {

@@ -795,7 +795,7 @@ fn shared_promote_clears_peer_egress_and_demote_stamps_it_19187() {
     assert_eq!(fwd_origin, SessionOrigin::SyncImport);
     assert_eq!(fwd_md.peer_egress_ifindex, NonZeroI32::new(WAN_UNIT_IFINDEX));
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat = Arc::new(Mutex::new(FastMap::default()));
     let shared_wire = Arc::new(Mutex::new(FastMap::default()));
     let owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -915,7 +915,7 @@ fn shared_promote_clears_peer_egress_and_demote_stamps_it_19187() {
             .peer_egress_ifindex,
         NonZeroI32::new(WAN_UNIT_IFINDEX)
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat = Arc::new(Mutex::new(FastMap::default()));
     let shared_wire = Arc::new(Mutex::new(FastMap::default()));
     let owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -1172,7 +1172,7 @@ fn post_activation_promoted_multi_reply_and_sibling_worker_19187() {
     )
     .expect("reverse synthesis");
     let (mut sessions, key) = import_learned_pair(&split_fwd, &split, forward.clone(), now_secs);
-    let shared = Arc::new(Mutex::new(FastMap::default()));
+    let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     {
         let mut guard = shared.lock().unwrap();
         let mut shared_fwd = forward.clone();
@@ -1306,7 +1306,7 @@ fn post_activation_promoted_multi_reply_and_sibling_worker_19187() {
     ] {
         let mut bad_sessions = SessionTable::new();
         bad_sessions.set_forwarding_revalidation_gen(7, 9);
-        let shared_bad = Arc::new(Mutex::new(FastMap::default()));
+        let shared_bad = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         {
             let mut guard = shared_bad.lock().unwrap();
             let mut sf = forward.clone();
@@ -1400,7 +1400,7 @@ fn demote_shared_maps_and_ha_inactive_worker_stamp_peer_egress_19187() {
     );
     local_fwd.origin = SessionOrigin::ForwardFlow;
     local_fwd.metadata.peer_egress_ifindex = None;
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat = Arc::new(Mutex::new(FastMap::default()));
     let shared_wire = Arc::new(Mutex::new(FastMap::default()));
     let owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -1629,7 +1629,7 @@ fn cold_worker_materialized_forward_partner_pre_frr_survives_refresh_and_reply2_
         "premise: cold worker does not hold F locally yet"
     );
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat = Arc::new(Mutex::new(FastMap::default()));
     let shared_wire = Arc::new(Mutex::new(FastMap::default()));
     let owner_rg_indexes = SharedSessionOwnerRgIndexes::default();

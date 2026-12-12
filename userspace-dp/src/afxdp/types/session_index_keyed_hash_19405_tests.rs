@@ -68,7 +68,7 @@ fn fx_colliding_session_keys_19405(count: usize) -> Vec<SessionKey> {
 }
 
 fn dummy_synced_entry(key: SessionKey, session_id: u64) -> SyncedSessionEntry {
-    SyncedSessionEntry {
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         key,
         decision: SessionDecision {
             resolution: ForwardingResolution {
@@ -140,7 +140,7 @@ fn shared_session_maps_pin_hot_path_seeded_hasher_19405() {
     fn assert_seeded_set<T>(_: &HashSet<T, HotPathSeededState>) {}
 
     let manager = SessionManager::new_for_test();
-    assert_seeded_map(&*manager.synced.lock().unwrap());
+    assert_seeded_map(&*manager.synced.lock_shard(0));
     assert_seeded_map(&*manager.nat.lock().unwrap());
     assert_seeded_map(&*manager.forward_wire.lock().unwrap());
 
@@ -250,7 +250,7 @@ fn fx_colliding_session_keys_disperse_and_lookup_fast_19405() {
                 "{label}: expected bounded max bucket occupancy (<=16), got {max_occ}"
             );
         };
-        check_dispersion("SessionManager.synced", synced.hasher());
+        check_dispersion("SessionManager.synced", manager.synced.lock_shard(0).hasher());
         check_dispersion("OwnerRgSessionIndex inner FastSet", rg_bucket.hasher());
         check_dispersion("SharedNatAmbiguityIndex.aliases", nat_amb.aliases.hasher());
 

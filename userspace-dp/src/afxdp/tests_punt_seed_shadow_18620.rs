@@ -29,7 +29,7 @@ fn lan_segment(
     sessions: &mut SessionTable,
     forwarding: &ForwardingState,
     ha: &BTreeMap<i32, HAGroupRuntime>,
-    shared: &Arc<Mutex<FastMap<crate::session::SessionKey, SyncedSessionEntry>>>,
+    shared: &Arc<crate::afxdp::ShardedSharedSessions>,
     tcp_flags: u8,
 ) -> ([u64; 3], Option<Vec<u8>>) {
     lan_segment_to(sessions, forwarding, ha, shared, WAN_HOST, tcp_flags)
@@ -40,7 +40,7 @@ fn lan_segment_to(
     sessions: &mut SessionTable,
     forwarding: &ForwardingState,
     ha: &BTreeMap<i32, HAGroupRuntime>,
-    shared: &Arc<Mutex<FastMap<crate::session::SessionKey, SyncedSessionEntry>>>,
+    shared: &Arc<crate::afxdp::ShardedSharedSessions>,
     dst: Ipv4Addr,
     tcp_flags: u8,
 ) -> ([u64; 3], Option<Vec<u8>>) {
@@ -52,7 +52,7 @@ fn lan_segment_between(
     sessions: &mut SessionTable,
     forwarding: &ForwardingState,
     ha: &BTreeMap<i32, HAGroupRuntime>,
-    shared: &Arc<Mutex<FastMap<crate::session::SessionKey, SyncedSessionEntry>>>,
+    shared: &Arc<crate::afxdp::ShardedSharedSessions>,
     src: Ipv4Addr,
     dst: Ipv4Addr,
     tcp_flags: u8,
@@ -67,7 +67,7 @@ fn lan_segment_counted(
     sessions: &mut SessionTable,
     forwarding: &ForwardingState,
     ha: &BTreeMap<i32, HAGroupRuntime>,
-    shared: &Arc<Mutex<FastMap<crate::session::SessionKey, SyncedSessionEntry>>>,
+    shared: &Arc<crate::afxdp::ShardedSharedSessions>,
     src: Ipv4Addr,
     dst: Ipv4Addr,
     tcp_flags: u8,
@@ -138,7 +138,7 @@ fn origin_of(sessions: &SessionTable) -> Option<SessionOrigin> {
 fn seeded_worker(forwarding: &ForwardingState, now_secs: u64) -> SessionTable {
     let mut worker = SessionTable::new();
     worker.set_forwarding_revalidation_gen(7, 9);
-    let empty = Arc::new(Mutex::new(FastMap::default()));
+    let empty = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let (tx, _) = lan_segment(
         &mut worker,
         forwarding,
@@ -180,11 +180,11 @@ fn seeded_worker(forwarding: &ForwardingState, now_secs: u64) -> SessionTable {
 /// it to this node's shared map and to every other worker.
 fn peer_session() -> (
     SyncedSessionEntry,
-    Arc<Mutex<FastMap<crate::session::SessionKey, SyncedSessionEntry>>>,
+    std::sync::Arc<crate::afxdp::ShardedSharedSessions>,
 ) {
     let forwarding = fw1_owner_forwarding();
     let entry = imported_pair_entry(&forwarding, forward_key(), IpAddr::V4(SNAT_IP));
-    let shared = Arc::new(Mutex::new(FastMap::default()));
+    let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     shared
         .lock()
         .expect("shared")
@@ -263,7 +263,7 @@ fn punt_seed_kept_while_peer_owns_egress_18620() {
     let now_secs = monotonic_nanos() / 1_000_000_000;
     let mut landing = seeded_worker(&forwarding, now_secs);
     let seed_id = landing.session_id_for(&forward_key());
-    let empty = Arc::new(Mutex::new(FastMap::default()));
+    let empty = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let (tx, _) = lan_segment(
         &mut landing,
         &forwarding,
@@ -319,7 +319,7 @@ fn stamped_punt_seed_kept_mid_split_retired_on_return_18620() {
     );
     let seed_id = landing.session_id_for(&forward_key());
 
-    let empty = Arc::new(Mutex::new(FastMap::default()));
+    let empty = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let (tx, _) = lan_segment(
         &mut landing,
         &forwarding,
@@ -390,7 +390,7 @@ fn punt_seed_hit_through_its_alias_retires_the_seed_row_18620() {
 
     // A segment on the alias (SNAT_IP:SPORT -> WAN_HOST:DPORT) with the WAN
     // RG back on this node.
-    let empty = Arc::new(Mutex::new(FastMap::default()));
+    let empty = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let (_, _, dbg) = lan_segment_counted(
         &mut landing,
         &forwarding,
@@ -430,7 +430,7 @@ fn missing_neighbor_seed_is_not_retired_18620() {
     };
     let mut owner = SessionTable::new();
     owner.set_forwarding_revalidation_gen(7, 9);
-    let empty = Arc::new(Mutex::new(FastMap::default()));
+    let empty = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let _ = lan_segment_to(
         &mut owner,
         &fw1_owner_forwarding(),
@@ -612,7 +612,7 @@ fn bench_resolve_non_seed_hit_18620() {
         PROTO_TCP,
         TCP_ACK,
     ));
-    let shared = Arc::new(Mutex::new(FastMap::default()));
+    let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let nat = Arc::new(Mutex::new(FastMap::default()));
     let wire = Arc::new(Mutex::new(FastMap::default()));
     let indexes = SharedSessionOwnerRgIndexes::default();
@@ -830,7 +830,7 @@ fn resolve_non_seed_hit_stays_bounded_without_state_growth_19180() {
         TCP_ACK,
     ));
     let _ = sessions.drain_deltas(usize::MAX);
-    let shared = Arc::new(Mutex::new(FastMap::default()));
+    let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let nat = Arc::new(Mutex::new(FastMap::default()));
     let wire = Arc::new(Mutex::new(FastMap::default()));
     let indexes = SharedSessionOwnerRgIndexes::default();

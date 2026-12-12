@@ -234,7 +234,7 @@ fn row(key: &SessionKey, nat: crate::nat::NatDecision, session_id: u64) -> Synce
         policy_counter: None,
         nat_scope_ifindex: None,
     };
-    SyncedSessionEntry {
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: key.clone(),
         decision: crate::session::SessionDecision {
@@ -275,7 +275,7 @@ fn row(key: &SessionKey, nat: crate::nat::NatDecision, session_id: u64) -> Synce
 }
 
 type Maps = (
-    Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    std::sync::Arc<crate::afxdp::ShardedSharedSessions>,
     Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     SharedSessionOwnerRgIndexes,
@@ -283,7 +283,7 @@ type Maps = (
 
 fn maps() -> Maps {
     (
-        Arc::new(Mutex::new(FastMap::default())),
+        std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
         Arc::new(Mutex::new(FastMap::default())),
         Arc::new(Mutex::new(FastMap::default())),
         SharedSessionOwnerRgIndexes::default(),

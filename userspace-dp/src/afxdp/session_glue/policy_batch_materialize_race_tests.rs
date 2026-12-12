@@ -33,7 +33,7 @@ const REVERSE_ID: u64 = 0xF1_0002;
 fn shared_entry(key: SessionKey, id: u64, reverse: bool) -> SyncedSessionEntry {
     let mut metadata = crate::afxdp::testfx::test_metadata();
     metadata.is_reverse = reverse;
-    SyncedSessionEntry {
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0,
         last_served_ns: 0,
         key,
@@ -68,7 +68,7 @@ fn shared_entry(key: SessionKey, id: u64, reverse: bool) -> SyncedSessionEntry {
 /// lookup and materialize the poll path runs. Returns whether it installed.
 fn materialize_next_packet(
     sessions: &mut SessionTable,
-    shared: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared: &Arc<crate::afxdp::ShardedSharedSessions>,
     key: &SessionKey,
     forwarding: &ForwardingState,
     now_ns: u64,

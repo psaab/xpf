@@ -91,7 +91,7 @@ impl Tick {
 /// iperf witness in the PR.
 #[derive(Clone, Copy)]
 pub(in crate::afxdp) struct SharedSessionRefs<'a> {
-    pub sessions: &'a Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    pub sessions: &'a Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     pub nat_sessions: &'a Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     pub forward_wire_sessions: &'a Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     pub owner_rg_indexes: &'a SharedSessionOwnerRgIndexes,
@@ -108,7 +108,7 @@ impl<'a> SharedSessionRefs<'a> {
     /// poll sites construct the full struct literally so every field
     /// is visible at the call site.
     pub(in crate::afxdp) fn detached(
-        sessions: &'a Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+        sessions: &'a Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
         nat_sessions: &'a Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
         forward_wire_sessions: &'a Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
         owner_rg_indexes: &'a SharedSessionOwnerRgIndexes,
@@ -301,14 +301,13 @@ pub(in crate::afxdp) enum SyncedRowIncarnation {
 
 pub(in crate::afxdp) fn synced_row_incarnation(
     sessions: &SessionTable,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     key: &SessionKey,
 ) -> SyncedRowIncarnation {
     let Some((session_id, nat)) = sessions.ct_slice_emit_identity_for(key) else {
         return SyncedRowIncarnation::WorkerAbsent;
     };
-    let shared = lock_shared_recover(shared_sessions);
-    match shared.get(key) {
+    shared_sessions.with_entry(key, |entry| match entry {
         None => SyncedRowIncarnation::SharedAbsent,
         Some(entry) if !same_synced_incarnation(nat, session_id, entry) => {
             SyncedRowIncarnation::Superseded
@@ -316,7 +315,7 @@ pub(in crate::afxdp) fn synced_row_incarnation(
         Some(entry) if !entry.origin.is_peer_synced() => SyncedRowIncarnation::SharedLocal,
         Some(entry) if entry.session_id == 0 => SyncedRowIncarnation::Unproven,
         Some(_) => SyncedRowIncarnation::Current,
-    }
+    })
 }
 
 /// #19030: whether this node currently forwards `owner_rg_id` under `ha_state`.
@@ -366,15 +365,14 @@ pub(in crate::afxdp) fn node_forwards_session_rg(
 /// suppresses flow-cache seeding until this worker finishes.
 fn verify_reearn_row_incarnation(
     sessions: &SessionTable,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     key: &SessionKey,
 ) -> SyncedRowIncarnation {
     let Some((session_id, nat)) = sessions.ct_slice_emit_identity_for(key) else {
         return SyncedRowIncarnation::WorkerAbsent;
     };
-    let shared = lock_shared_recover(shared_sessions);
-    match shared.get(key) {
+    shared_sessions.with_entry(key, |entry| match entry {
         None => SyncedRowIncarnation::SharedAbsent,
         Some(entry) if !same_synced_incarnation(nat, session_id, entry) => {
             SyncedRowIncarnation::Superseded
@@ -391,7 +389,7 @@ fn verify_reearn_row_incarnation(
             SyncedRowIncarnation::SharedLocal
         }
         Some(_) => SyncedRowIncarnation::Current,
-    }
+    })
 }
 
 /// #19030 (Seat 2 P1-2): ensure this worker holds its SNAT/NAT64 allocator
@@ -526,7 +524,7 @@ enum ForwardPartner {
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 fn reverse_hit_forward_partner(
     sessions: &mut SessionTable,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     forwarding: &ForwardingState,
     ha_state: &BTreeMap<i32, HAGroupRuntime>,
@@ -534,6 +532,7 @@ fn reverse_hit_forward_partner(
     key: &SessionKey,
     metadata: &SessionMetadata,
     forward_key: &SessionKey,
+    worker_id: u32,
     permits: &[crate::afxdp::bpf_map::InstallPermit],
 ) -> ForwardPartner {
     if !metadata.is_reverse {
@@ -600,57 +599,54 @@ fn reverse_hit_forward_partner(
             // unowned locally-owned) shared F with a non-zero session id that
             // pairs with R is materialized. F's flip then writes the content
             // this materialize installed (read back below).
-            let (expected, shared_reearn) = {
-                let shared = lock_shared_recover(shared_sessions);
-                let Some(shared_forward) = shared.get(forward_key) else {
-                    return ForwardPartner::Alone;
-                };
-                let shared_reearn = shared_forward.origin.is_reearnable_local_authority()
-                    && owner_rg_indexes
-                        .unowned_local_authority
-                        .contains_under_shared_lock(forward_key);
-                if (!shared_forward.origin.is_promotable_synced() && !shared_reearn)
-                    || shared_forward.metadata.is_reverse
-                    || reverse_session_key(forward_key, shared_forward.decision.nat) != *key
-                {
-                    return ForwardPartner::Alone;
-                }
-                // Fold 3: before the owner check, which reads the owner RG the
-                // import carried, not this worker's own derivation.
-                if shared_forward.session_id == 0 {
-                    return ForwardPartner::Skip(SyncedPromotion::NotCurrent(
-                        SyncedRowIncarnation::Unproven,
-                    ));
-                }
-                if shared_reearn {
-                    let eff_rg = if shared_forward.metadata.owner_rg_id > 0 {
-                        shared_forward.metadata.owner_rg_id
-                    } else {
-                        owner_rg_for_resolution(forwarding, shared_forward.decision.resolution)
+            let (expected, shared_reearn) = match shared_sessions.with_entry(
+                forward_key,
+                |shared_forward| {
+                    let Some(shared_forward) = shared_forward else {
+                        return Err(ForwardPartner::Alone);
                     };
-                    if !node_forwards_session_rg(ha_state, eff_rg, tick.secs) {
-                        return ForwardPartner::Alone;
+                    let shared_reearn = shared_forward.origin.is_reearnable_local_authority()
+                        && owner_rg_indexes
+                            .unowned_local_authority
+                            .contains_under_shared_lock(forward_key);
+                    if (!shared_forward.origin.is_promotable_synced() && !shared_reearn)
+                        || shared_forward.metadata.is_reverse
+                        || reverse_session_key(forward_key, shared_forward.decision.nat) != *key
+                    {
+                        return Err(ForwardPartner::Alone);
                     }
-                } else if !owner_rg_is_locally_active(
-                    ha_state,
-                    shared_forward.metadata.owner_rg_id,
-                    tick.secs,
-                ) {
-                    return ForwardPartner::Alone;
-                }
-                (CapturedIncarnation::of(shared_forward), shared_reearn)
+                    if shared_forward.session_id == 0 {
+                        return Err(ForwardPartner::Skip(SyncedPromotion::NotCurrent(
+                            SyncedRowIncarnation::Unproven,
+                        )));
+                    }
+                    if shared_reearn {
+                        let eff_rg = if shared_forward.metadata.owner_rg_id > 0 {
+                            shared_forward.metadata.owner_rg_id
+                        } else {
+                            owner_rg_for_resolution(forwarding, shared_forward.decision.resolution)
+                        };
+                        if !node_forwards_session_rg(ha_state, eff_rg, tick.secs) {
+                            return Err(ForwardPartner::Alone);
+                        }
+                    } else if !owner_rg_is_locally_active(
+                        ha_state,
+                        shared_forward.metadata.owner_rg_id,
+                        tick.secs,
+                    ) {
+                        return Err(ForwardPartner::Alone);
+                    }
+                    Ok((CapturedIncarnation::of(shared_forward), shared_reearn))
+                },
+            ) {
+                Ok(pair) => pair,
+                Err(partner) => return partner,
             };
-            // F carries no packet of its own here: the packet belongs to R.
-            // Nothing of it reaches F's install: no TCP flags (so no close,
-            // reset or close window) and no fabric adoption. F is the
-            // partner row, not the row this packet resolved against, so no
-            // capture is classified (`classify_against` `None`); the core
-            // then reports `MaterializeDivergence::None` on every path and
-            // installs current shared F with exactly these inputs.
             let install_inputs = MaterializeInstall {
                 now_ns: tick.ns,
                 tcp_flags: 0,
                 fabric_adopted: false,
+                worker_id,
             };
             let (outcome, _) = materialize_current_shared_under_permit(
                 sessions,
@@ -1110,6 +1106,7 @@ fn promote_synced_session_with_conntrack(
         key,
         &promoted,
         &companion_key,
+        worker_id,
         &install_permits,
     ) {
         ForwardPartner::Alone => None,
@@ -1186,6 +1183,8 @@ fn promote_synced_session_with_conntrack(
     promoted_entry.metadata = promoted.clone();
     promoted_entry.origin = SessionOrigin::SharedPromote;
     promoted_entry.protocol = protocol;
+    promoted_entry.last_activity_ns = promoted_entry.last_activity_ns.max(shared.tick.ns);
+    promoted_entry.materialized_workers |= 1u128.checked_shl(worker_id).unwrap_or(0);
     // #19175 fold 2 (M3): `promote_synced_with_origin` already stripped FIN/RST
     // from the local row (the Owner replay applies the close after promotion).
     // Strip them from the pre-replay published/replicated row too so sibling
@@ -1329,13 +1328,15 @@ fn promote_synced_session_with_conntrack(
         shared.owner_rg_indexes,
         &promoted_entry,
     );
-    if let Some((_, _, forward_entry, _)) = forward_partner.as_ref() {
+    if let Some((_, _, mut forward_entry, _)) = forward_partner.as_ref().cloned() {
+        forward_entry.last_activity_ns = forward_entry.last_activity_ns.max(shared.tick.ns);
+        forward_entry.materialized_workers |= 1u128.checked_shl(worker_id).unwrap_or(0);
         publish_shared_session(
             shared.sessions,
             shared.nat_sessions,
             shared.forward_wire_sessions,
             shared.owner_rg_indexes,
-            forward_entry,
+            &forward_entry,
         );
     }
     // #19046: `publish_shared_session` just registered the `SharedPromote`
@@ -1442,6 +1443,7 @@ pub(in crate::afxdp) fn apply_deferred_synced_pre_gate_effects(
         forwarding,
         shared.tick.ns,
         tcp_flags,
+        worker_id,
         verdict,
         resolved,
     );
@@ -1630,8 +1632,33 @@ pub(in crate::afxdp::session_glue) fn purge_translated_synced_hit_with_context(
     }
     let persistent_hold_16615 = sessions.take_persistent_lease_hold(key);
     sessions.delete(key);
+    shared.sessions.clear_materialized_worker(key, worker_id);
     evicted_keys.push(key.clone());
-    if let (SharedRemoval::Removed(_), Some((session_id, _))) = (removed, shared_identity) {
+    if let (SharedRemoval::Removed(removed_entry), Some((session_id, _))) =
+        (removed, shared_identity)
+    {
+        // #18792: release `NatHolder::SharedAuthority` (+ imported persistent hold)
+        // when this purge authoritatively removed the shared forward row.
+        if !removed_entry.metadata.is_reverse
+            && !crate::session::is_forward_wire_alias(&removed_entry.key, removed_entry.decision.nat)
+        {
+            crate::nat::release_synced_source_nat_allocation_shared_authority_with_hold(
+                &forwarding.iface_nat_allocators,
+                &forwarding.source_nat_rules,
+                &removed_entry.key,
+                removed_entry.decision.nat,
+                removed_entry.metadata.is_reverse,
+                shared.tick.ns,
+                removed_entry.persistent_lease_hold,
+            );
+            crate::nat64::release_synced_nat64_allocation_shared_authority(
+                &forwarding.nat64,
+                &removed_entry.key,
+                removed_entry.decision.nat,
+                removed_entry.metadata.is_reverse,
+                shared.tick.ns,
+            );
+        }
         replicate_session_delete_conditional(
             shared.peer_worker_commands,
             shared.worker_commands_by_id,

@@ -40,7 +40,7 @@
 //! RwLock read guard and can run concurrently with one another; PAT
 //! admission is no longer a read-only consumer.
 
-use super::LiveAllocation;
+use super::{LiveAllocation, NatHolder};
 use crate::nat::SourceNatFlowKey;
 use crate::sharded::ShardedMap;
 #[cfg(test)]
@@ -255,25 +255,28 @@ impl LiveFlowMap {
         shard.map.get(flow).copied()
     }
 
-    /// Holder-mask drop under a HELD shard guard (#6211 F2
-    /// semantics in `drop_holder_locked`): returns true when
-    /// other holders remain and the record must survive.
+    /// Holder-mask drop under a HELD shard guard (#6211 F2 + #18792
+    /// `SharedAuthority` semantics in `drop_holder_locked`): returns true when
+    /// other holders (worker bits or `shared_held`) remain and the record must
+    /// survive.
     pub(in crate::nat::allocator) fn drop_holder_in_shard(
         &self,
         shard: &mut LiveFlowShard,
         flow: &SourceNatFlowKey,
         existing: LiveAllocation,
-        holder_bit: u128,
+        holder: NatHolder,
     ) -> bool {
-        if existing.holders == 0 {
+        if existing.is_empty() {
             return false;
         }
-        let remaining = existing.holders & !holder_bit;
-        if remaining == 0 {
+        let remaining_holders = existing.holders & !holder.bit();
+        let remaining_shared = existing.shared_held && !holder.is_shared_authority();
+        if remaining_holders == 0 && !remaining_shared {
             return false;
         }
         if let Some(slot) = shard.map.get_mut(flow) {
-            slot.holders = remaining;
+            slot.holders = remaining_holders;
+            slot.shared_held = remaining_shared;
         }
         true
     }

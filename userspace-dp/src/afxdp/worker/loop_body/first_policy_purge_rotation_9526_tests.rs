@@ -179,7 +179,7 @@ fn entry(
     is_reverse: bool,
     counter: Option<Arc<PolicyRuleCounter>>,
 ) -> SyncedSessionEntry {
-    SyncedSessionEntry {
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key,
     decision: SessionDecision {
@@ -276,7 +276,7 @@ fn rotate(new_rules: &[crate::PolicyRuleSnapshot]) -> Presence {
 /// single-rotation specialization; its behavior is unchanged.
 struct RotationHarness {
     channel: RuntimeViewChannel,
-    synced: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    synced: Arc<crate::afxdp::ShardedSharedSessions>,
     commands: Arc<crate::afxdp::WorkerCommandQueue>,
     stop: Arc<crate::afxdp::CachePaddedAtomicBool>,
     heartbeat: Arc<crate::afxdp::CachePaddedAtomicU64>,

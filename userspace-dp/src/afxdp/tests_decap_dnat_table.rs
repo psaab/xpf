@@ -214,7 +214,7 @@ fn replay_filter_drops_purged_forward_and_derived_reverse_companion() {
         ..tunnel_resolution
     };
     let make =
-        |key: &SessionKey, resolution: ForwardingResolution, is_reverse: bool| SyncedSessionEntry {
+        |key: &SessionKey, resolution: ForwardingResolution, is_reverse: bool| SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
             sibling_last_seen_ns: 0, last_served_ns: 0,
             key: key.clone(),
         decision: SessionDecision {
@@ -349,7 +349,7 @@ fn replay_filter_preserves_order_and_survivors_across_many_drops() {
         outer_egress_ifindex: 0,
     };
     let make =
-        |key: &SessionKey, resolution: ForwardingResolution, is_reverse: bool| SyncedSessionEntry {
+        |key: &SessionKey, resolution: ForwardingResolution, is_reverse: bool| SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
             sibling_last_seen_ns: 0, last_served_ns: 0,
             key: key.clone(),
         decision: SessionDecision {
@@ -521,7 +521,7 @@ fn replay_filter_drops_stale_zone_pair_and_keeps_tunnel_semantics_10612() {
                 tunnel_endpoint_id: u16,
                 ingress_zone: u32,
                 egress_zone: u32,
-                is_reverse: bool| SyncedSessionEntry {
+                is_reverse: bool| SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: key.clone(),
                 decision: SessionDecision {

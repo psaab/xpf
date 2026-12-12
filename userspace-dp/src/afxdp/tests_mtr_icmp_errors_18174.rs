@@ -794,7 +794,7 @@ fn split_rg_live_shape_time_exceeded_reaches_lan_host_18174() {
 fn exported_forward_row(sessions: &SessionTable, key: &SessionKey) -> SyncedSessionEntry {
     let (decision, metadata, _origin) = sessions.entry_with_origin(key).expect("premise: forward row installed");
     assert!(!metadata.is_reverse, "premise: the forward row");
-    SyncedSessionEntry {
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: key.clone(),
         decision,
@@ -1030,7 +1030,7 @@ fn hop_one_time_exceeded_is_sourced_from_lan_address_not_reth_link_local_18174()
 
 /// One node's shared maps — what every worker of that node sees.
 struct NodeShared {
-    sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    sessions: Arc<crate::afxdp::ShardedSharedSessions>,
     nat: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     wire: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     owner_idx: SharedSessionOwnerRgIndexes,
@@ -1039,7 +1039,7 @@ struct NodeShared {
 impl NodeShared {
     fn new() -> Self {
         Self {
-            sessions: Arc::new(Mutex::new(FastMap::default())),
+            sessions: std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
             nat: Arc::new(Mutex::new(FastMap::default())),
             wire: Arc::new(Mutex::new(FastMap::default())),
             owner_idx: SharedSessionOwnerRgIndexes::default(),

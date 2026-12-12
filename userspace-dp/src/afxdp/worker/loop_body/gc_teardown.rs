@@ -21,7 +21,7 @@ use super::*;
 /// preserve a same-key replacement.
 pub(super) fn retire_expired_missing_neighbor_seeds(
     expired_entries: &[crate::session::ExpiredSession],
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
@@ -77,7 +77,7 @@ pub(super) fn retire_expired_missing_neighbor_seeds(
 /// poisoned shared-session map is recovered, never read as "no rows").
 fn replica_fence_marks(
     expired_entries: &[crate::session::ExpiredSession],
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
 ) -> Vec<bool> {
     let mut candidates: Vec<(u64, usize)> = expired_entries
@@ -93,40 +93,56 @@ fn replica_fence_marks(
     candidates.sort_unstable();
     fenced.resize(expired_entries.len(), false);
     let established = crate::session::TcpHandshakeState::Established.to_wire();
-    let sessions = crate::afxdp::shared_ops::lock_shared_recover(shared_sessions);
-    let id_index =
-        crate::afxdp::shared_ops::lock_shared_recover(&shared_owner_rg_indexes.session_id_keys);
-    for group in candidates.chunk_by(|a, b| a.0 == b.0) {
-        let session_id = group[0].0;
-        let Some(keys) = id_index.keys(session_id) else {
+    // #18792: collect candidate keys per session_id under `session_id_keys`,
+    // drop it, then probe each key's shard in `ShardedSharedSessions` (zero
+    // shard-to-index lock nesting).
+    let grouped_keys: Vec<(u64, Vec<SessionKey>)> = {
+        let id_index =
+            crate::afxdp::shared_ops::lock_shared_recover(&shared_owner_rg_indexes.session_id_keys);
+        candidates
+            .chunk_by(|a, b| a.0 == b.0)
+            .map(|group| {
+                let session_id = group[0].0;
+                let keys = id_index
+                    .keys(session_id)
+                    .map(|ks| ks.to_vec())
+                    .unwrap_or_default();
+                (session_id, keys)
+            })
+            .collect()
+    };
+    for (group, (session_id, keys)) in candidates.chunk_by(|a, b| a.0 == b.0).zip(grouped_keys) {
+        if keys.is_empty() {
             continue;
-        };
+        }
         let mut group_unresolved = group.len();
-        for key in keys {
-            let Some(entry) = sessions.get(key) else {
-                continue;
-            };
-            #[cfg(test)]
-            REPLICA_FENCE_ROWS_VISITED_18780.with(|c| c.set(c.get() + 1));
-            if entry.session_id != session_id || entry.tcp_handshake_state != established {
-                continue;
-            }
-            let mut reverse_bare = None;
-            for &(_, idx) in group {
-                if fenced[idx] {
-                    continue;
+        for key in &keys {
+            shared_sessions.with_entry(key, |entry| {
+                let Some(entry) = entry else {
+                    return;
+                };
+                #[cfg(test)]
+                REPLICA_FENCE_ROWS_VISITED_18780.with(|c| c.set(c.get() + 1));
+                if entry.session_id != session_id || entry.tcp_handshake_state != established {
+                    return;
                 }
-                let bare = expired_entries[idx].key.bare_tuple();
-                let matches = entry.key.bare_tuple() == bare
-                    || *reverse_bare.get_or_insert_with(|| {
-                        crate::session::reverse_session_key(&entry.key, entry.decision.nat)
-                            .bare_tuple()
-                    }) == bare;
-                if matches {
-                    fenced[idx] = true;
-                    group_unresolved -= 1;
+                let mut reverse_bare = None;
+                for &(_, idx) in group {
+                    if fenced[idx] {
+                        continue;
+                    }
+                    let bare = expired_entries[idx].key.bare_tuple();
+                    let matches = entry.key.bare_tuple() == bare
+                        || *reverse_bare.get_or_insert_with(|| {
+                            crate::session::reverse_session_key(&entry.key, entry.decision.nat)
+                                .bare_tuple()
+                        }) == bare;
+                    if matches {
+                        fenced[idx] = true;
+                        group_unresolved -= 1;
+                    }
                 }
-            }
+            });
             if group_unresolved == 0 {
                 break;
             }
@@ -197,28 +213,15 @@ pub(super) fn reap_expired_sessions(
     // with nothing refreshing them. Whichever expires first must NOT free a
     // `(pool_addr, port)` the still-forwarding worker is using.
     worker_id: u32,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
 ) -> crate::session::DeferredConntrackDeletes {
     let mut deferred = crate::session::DeferredConntrackDeletes::new();
     // #19045: the replica fence for the whole call, via keyed session_id lookup.
     let fenced = replica_fence_marks(expired_entries, shared_sessions, shared_owner_rg_indexes);
     for (idx, expired_entry) in expired_entries.iter().enumerate() {
-        // #16223 (replica fence): a WorkerLocalImport replica's expiry
-        // must NOT tear down the serving pair's state. The replica
-        // adopts the serving incarnation's session_id, so the
-        // incarnation-gated conntrack delete below would otherwise
-        // pass its gate and delete the serving pair's BPF mirror row,
-        // and the unconditional flow-cache invalidation would evict
-        // the serving descriptor. When the shared synced map still
-        // holds a promoted (Established) serving entry for this tuple
-        // under the same session_id, skip all serving map/cache/ordinary-NAT
-        // teardown for the replica. It still owns one independent persistent
-        // lease reference (#17683), which must be released by its exact handle;
-        // the serving entry's reference remains held.
-        // A replica with no promoted serving entry keeps the full teardown.
-        // The predicate is evaluated for every replica of this call at once
-        // by `replica_fence_marks` (#18780).
+        // #18792: this worker no longer holds a live materialized row for this key.
+        shared_sessions.clear_materialized_worker(&expired_entry.key, worker_id);
         let replica_fenced = fenced.get(idx).copied().unwrap_or(false);
         if replica_fenced {
             if let Some(hold) = expired_entry.persistent_lease_hold {
@@ -320,7 +323,7 @@ pub(in crate::afxdp) fn production_sweep_for_test(
         -1,
         now_ns,
         0,
-        &Arc::new(Mutex::new(FastMap::default())),
+        &std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
         &SharedSessionOwnerRgIndexes::default(),
     );
     sessions.defer_conntrack_deletes(deferred);
@@ -341,7 +344,7 @@ pub(in crate::afxdp) fn production_rotation_purge_for_test(
     now_ns: u64,
 ) -> (usize, usize) {
     let removed_zone_ids = removed_zone_ids_for_rotation(old_forwarding, new_forwarding);
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -490,7 +493,7 @@ pub(in crate::afxdp) fn retry_deferred_pressure_sheds(
     worker_id: u32,
     peer_worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
     worker_commands_by_id: &crate::afxdp::types::WorkerCommandQueues,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
@@ -539,7 +542,7 @@ pub(in crate::afxdp) fn retry_deferred_conntrack_deletes(
     sessions: &mut crate::session::SessionTable,
     conntrack_v4_fd: c_int,
     conntrack_v6_fd: c_int,
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
 ) {
     let mut pending = sessions.take_deferred_conntrack_deletes().into_iter();
@@ -574,7 +577,7 @@ pub(in crate::afxdp) fn retry_deferred_conntrack_deletes(
         // re-panicking on poison where every other site recovers via
         // lock_shared_recover (#2402).
         let shared_fences = {
-            let sessions_guard = crate::afxdp::shared_ops::lock_shared_recover(shared_sessions);
+            let sessions_guard = shared_sessions.lock_shard_for(&delete.key);
             let bare_tuple_index = crate::afxdp::shared_ops::lock_shared_recover(
                 &shared_owner_rg_indexes.bare_tuple_sessions,
             );

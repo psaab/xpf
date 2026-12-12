@@ -97,7 +97,7 @@ pub(crate) struct WorkerNeighbors {
 /// SyncedSessionEntry>>>`; a positional swap of any two is an HA-sync
 /// correctness bug with no compiler signal.
 pub(crate) struct WorkerSharedSessions {
-    pub(in crate::afxdp) synced: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    pub(in crate::afxdp) synced: Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     pub(in crate::afxdp) nat: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     pub(in crate::afxdp) forward_wire: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     pub(in crate::afxdp) owner_rg_indexes: SharedSessionOwnerRgIndexes,
@@ -350,9 +350,8 @@ mod tests {
             Arc::ptr_eq(&bundle.sessions.forward_wire, &coord.sessions.forward_wire),
             "forward_wire must wire to coord.sessions.forward_wire"
         );
-        // The three session maps are pairwise DISTINCT allocations, so a
-        // swap cannot masquerade as correct by aliasing.
-        assert!(!Arc::ptr_eq(&bundle.sessions.synced, &coord.sessions.nat));
+        // `synced` is a distinct type (`ShardedSharedSessions`) from `nat` and
+        // `forward_wire`, which are pairwise distinct allocations.
         assert!(!Arc::ptr_eq(
             &bundle.sessions.nat,
             &coord.sessions.forward_wire

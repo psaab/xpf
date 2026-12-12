@@ -276,7 +276,7 @@ fn session_miss_ack_stage_invokes_syn_cookie_runtime_validation() {
     let mirror_targets = MirrorTargetMap::default();
     let ha_state = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -536,7 +536,7 @@ fn unresolved_screen_profile_zone_continues_to_policy_5806() {
     let mirror_targets = MirrorTargetMap::default();
     let ha_state = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -740,7 +740,7 @@ fn screen_parse_fail_on_unscreened_zone_passes_12875() {
     let mirror_targets = MirrorTargetMap::default();
     let ha_state = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -942,7 +942,7 @@ fn syn_cookie_ack_stage_parse_fail_on_unscreened_zone_passes_12875() {
     let mirror_targets = MirrorTargetMap::default();
     let ha_state = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -1104,7 +1104,7 @@ fn priority_tagged_vlan0_screen_stage_parses_l3_at_offset_18() {
     let mirror_targets = MirrorTargetMap::default();
     let ha_state = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -1315,7 +1315,7 @@ fn neighbor_learn_ctx(
     let mirror_targets = Box::leak(Box::new(MirrorTargetMap::default()));
     let ha_state = Box::leak(Box::new(BTreeMap::new()));
     let dynamic_neighbors_ref = Box::leak(Box::new(dynamic_neighbors.clone())) as &'static Arc<_>;
-    let shared_sessions = Box::leak(Box::new(Arc::new(Mutex::new(FastMap::default()))));
+    let shared_sessions = Box::leak(Box::new(std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new())));
     let shared_nat_sessions = Box::leak(Box::new(Arc::new(Mutex::new(FastMap::default()))));
     let shared_forward_wire_sessions =
         Box::leak(Box::new(Arc::new(Mutex::new(FastMap::default()))));
@@ -1376,7 +1376,7 @@ fn with_neighbor_learn_ctx_ha<R>(
     let mirror_targets = MirrorTargetMap::default();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
     let pptp_control = Arc::new(crate::session::pptp_control::PptpControlInbox::default());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -1431,7 +1431,7 @@ fn with_neighbor_learn_ctx<R>(
     let ha_state = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
     let pptp_control = Arc::new(crate::session::pptp_control::PptpControlInbox::default());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -3081,7 +3081,7 @@ fn screen_zone_lookup_uses_logical_ingress_ifindex_3022() {
     let mirror_targets = MirrorTargetMap::default();
     let ha_state = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -3344,7 +3344,7 @@ fn run_stage_screen_capture_in(
     let mirror_targets = MirrorTargetMap::default();
     let ha_state = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -4058,7 +4058,7 @@ fn stage_ipsec_passthrough_exempts_all_classes_3616() {
     let mirror_targets = MirrorTargetMap::default();
     let ha_state = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -4378,7 +4378,7 @@ fn stage_ipsec_passthrough_gates_new_ike_4323() {
     let mirror_targets = MirrorTargetMap::default();
     let ha_state = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -4625,7 +4625,7 @@ fn stage_ipsec_passthrough_gates_forged_responder_spi_6471() {
     let mirror_targets = MirrorTargetMap::default();
     let ha_state = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -4882,7 +4882,7 @@ fn stage_ipsec_established_seed_does_not_cross_zone_or_vrf_14124() {
     let mirror_targets = MirrorTargetMap::default();
     let ha_state = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -5250,7 +5250,7 @@ fn run_stage11_on_ifindex(
     let mirror_targets = MirrorTargetMap::default();
     let ha_state = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -5781,7 +5781,7 @@ fn stage_ipsec_ambiguous_claim_does_not_grant_transit_dnat_16047() {
         let mirror_targets = MirrorTargetMap::default();
         let ha_state = BTreeMap::new();
         let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
-        let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -7640,7 +7640,7 @@ fn screen_test_ctx<'a>(
     mirror_targets: &'a MirrorTargetMap,
     ha_state: &'a BTreeMap<i32, HAGroupRuntime>,
     dynamic_neighbors: &'a Arc<ShardedNeighborMap>,
-    shared_sessions: &'a Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &'a Arc<crate::afxdp::ShardedSharedSessions>,
     shared_nat_sessions: &'a Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &'a Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &'a SharedSessionOwnerRgIndexes,
@@ -7687,7 +7687,7 @@ struct ScreenTestRig {
     mirror_targets: MirrorTargetMap,
     ha_state: BTreeMap<i32, HAGroupRuntime>,
     dynamic_neighbors: Arc<ShardedNeighborMap>,
-    shared_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: Arc<crate::afxdp::ShardedSharedSessions>,
     shared_nat_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: SharedSessionOwnerRgIndexes,
@@ -7728,7 +7728,7 @@ impl ScreenTestRig {
             mirror_targets: MirrorTargetMap::default(),
             ha_state: BTreeMap::new(),
             dynamic_neighbors: Arc::new(ShardedNeighborMap::default()),
-            shared_sessions: Arc::new(Mutex::new(FastMap::default())),
+            shared_sessions: std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
             shared_nat_sessions: Arc::new(Mutex::new(FastMap::default())),
             shared_forward_wire_sessions: Arc::new(Mutex::new(FastMap::default())),
             shared_owner_rg_indexes: SharedSessionOwnerRgIndexes::default(),

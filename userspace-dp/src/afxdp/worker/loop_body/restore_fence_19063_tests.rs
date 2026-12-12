@@ -53,7 +53,7 @@ struct Fixture {
     /// Workers that still run (a "dead" worker's queue is never applied
     /// and its loop never runs).
     alive: Vec<bool>,
-    shared_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: Arc<crate::afxdp::ShardedSharedSessions>,
     shared_nat: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_wire: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     indexes: SharedSessionOwnerRgIndexes,
@@ -179,7 +179,7 @@ impl Fixture {
             t0: crate::afxdp::neighbor::monotonic_nanos(),
             workers,
             alive: vec![true; WORKERS],
-            shared_sessions: Arc::new(Mutex::new(FastMap::default())),
+            shared_sessions: std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
             shared_nat: Arc::new(Mutex::new(FastMap::default())),
             shared_wire: Arc::new(Mutex::new(FastMap::default())),
             indexes,
@@ -440,7 +440,7 @@ impl Fixture {
     }
 
     fn shared_present(&self) -> bool {
-        crate::afxdp::shared_ops::lock_shared_recover(&self.shared_sessions).contains_key(&self.row.key)
+        (self.shared_sessions).lock_recover_for_test().contains_key(&self.row.key)
     }
 
     fn has_row(&self, w: usize) -> bool {
@@ -1015,7 +1015,7 @@ fn a_delayed_old_incarnation_restamp_never_stamps_the_replacement_19063() {
         &b_row,
     );
     let last_served = || {
-        crate::afxdp::shared_ops::lock_shared_recover(&f.shared_sessions)
+        (f.shared_sessions).lock_recover_for_test()
             .get(&key)
             .map(|row| (row.session_id, row.last_served_ns))
     };
@@ -1068,7 +1068,7 @@ fn republication_keeps_last_served_per_incarnation_19063() {
     let f = Fixture::with_key(0, udp_v4_key());
     let key = f.row.key.clone();
     let read = || {
-        crate::afxdp::shared_ops::lock_shared_recover(&f.shared_sessions)
+        (f.shared_sessions).lock_recover_for_test()
             .get(&key)
             .map(|row| row.last_served_ns)
     };
@@ -1286,7 +1286,7 @@ fn a_reply_at_the_forwards_derived_reverse_key_is_its_service_19063() {
         f.workers[0].table.session_id_namespace(),
         &pairs,
     );
-    let rows = crate::afxdp::shared_ops::lock_shared_recover(&f.shared_sessions);
+    let rows = (f.shared_sessions).lock_recover_for_test();
     let row = rows.get(&key).expect("B");
     assert_eq!(row.session_id, a + 1);
     assert_eq!(row.last_served_ns, reply, "B's evidence includes the reply on its tuple");
@@ -1300,7 +1300,7 @@ fn an_unknown_id_never_bridges_last_served_into_another_session_19063() {
     let f = Fixture::with_key(0, udp_v4_key());
     let key = f.row.key.clone();
     let read = || {
-        crate::afxdp::shared_ops::lock_shared_recover(&f.shared_sessions)
+        (f.shared_sessions).lock_recover_for_test()
             .get(&key)
             .map(|row| row.last_served_ns)
     };
@@ -1442,7 +1442,7 @@ fn a_replaced_forward_publishes_its_own_and_its_tuples_reply_service_19063() {
         "the later reply on B's tuple is its service too"
     );
     f.restamp(w);
-    let rows = crate::afxdp::shared_ops::lock_shared_recover(&f.shared_sessions);
+    let rows = (f.shared_sessions).lock_recover_for_test();
     let row = rows.get(&key).expect("B");
     assert_eq!(row.session_id, a + 1);
     assert_eq!(row.last_served_ns, reply, "B's newest service is published as its evidence");
@@ -1579,7 +1579,7 @@ fn a_terminal_reverse_only_row_publishes_no_service_19063() {
         let key = f.row.key.clone();
         let reverse = crate::session::reverse_session_key(&key, f.row.decision.nat);
         let served = |f: &Fixture| {
-            crate::afxdp::shared_ops::lock_shared_recover(&f.shared_sessions)
+            (f.shared_sessions).lock_recover_for_test()
                 .get(&key)
                 .map(|row| row.last_served_ns)
         };

@@ -157,7 +157,7 @@ fn synced_promotion_handshake_completion_refreshes_conntrack_timeout_18530() {
     );
     let _ = sessions.drain_deltas(16);
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     if let Some(entry) = sessions.synced_entry_for(&key) {
         shared_sessions.lock().unwrap().insert(key.clone(), entry);
     }

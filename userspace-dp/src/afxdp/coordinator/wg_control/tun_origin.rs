@@ -335,7 +335,7 @@ pub(in crate::afxdp) fn wg_tun_origin_packet_initiates(parsed: &WgTunOriginParse
 /// flow stays forgotten and every response re-decides the same way.
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(in crate::afxdp) fn publish_wg_tun_origin_entries(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
@@ -377,7 +377,7 @@ pub(in crate::afxdp) fn publish_wg_tun_origin_entries(
 /// forgets tombstones past `TOMBSTONE_IDLE`. Removal is idempotent, so a
 /// re-delete between the idle read and the next sweep is a no-op.
 pub(in crate::afxdp) fn sweep_wg_tun_origin_idle(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
@@ -1140,7 +1140,7 @@ mod tests {
     }
 
     type SharedMaps10038 = (
-        Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+        std::sync::Arc<crate::afxdp::ShardedSharedSessions>,
         Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
         Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
         SharedSessionOwnerRgIndexes,
@@ -1148,7 +1148,7 @@ mod tests {
 
     fn fresh_shared_10038() -> SharedMaps10038 {
         (
-            Arc::new(Mutex::new(FastMap::default())),
+            std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
             Arc::new(Mutex::new(FastMap::default())),
             Arc::new(Mutex::new(FastMap::default())),
             SharedSessionOwnerRgIndexes::default(),
@@ -1175,7 +1175,7 @@ mod tests {
         let (shared, nat, wire, indexes) = fresh_shared_10038();
         let mut dedup = FastMap::<SessionKey, u64>::default();
         let mut tombstones = FastMap::<SessionKey, u64>::default();
-        let publish = |shared: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+        let publish = |shared: &Arc<crate::afxdp::ShardedSharedSessions>,
                        nat: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
                        wire: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
                        indexes: &SharedSessionOwnerRgIndexes,

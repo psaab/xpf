@@ -358,7 +358,7 @@ fn purge_sessions_for_changed_filter_falls_back_for_unknown_ingress_16889() {
         TCP_FLAG_ACK,
     ));
     let _ = sessions.drain_deltas(16);
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -447,7 +447,7 @@ fn purge_sessions_for_input_filter_rotation_keeps_unchanged_ingress_16889() {
         TCP_FLAG_ACK,
     ));
     let _ = sessions.drain_deltas(16);
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -576,7 +576,7 @@ fn purge_sessions_for_changed_input_filter_resolves_vlan_unit_16889() {
         TCP_FLAG_ACK,
     ));
     let _ = sessions.drain_deltas(16);
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -650,7 +650,7 @@ fn purge_sessions_for_changed_input_filter_keeps_configured_vlan_child_16889() {
         TCP_FLAG_ACK,
     ));
     let _ = sessions.drain_deltas(16);
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -789,7 +789,7 @@ fn maybe_promote_synced_session_sets_fabric_ingress_on_fabric_hit() {
         0x10,
     ));
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -882,7 +882,7 @@ fn promote_republishes_the_live_close_class_9412() {
             "FIXTURE: the seeded import must carry close class {class} before the promote"
         );
 
-        let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -981,7 +981,7 @@ fn promote_republishes_the_session_id_for_replicas_to_adopt_9582() {
         "FIXTURE: the import must adopt the peer's id"
     );
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -1076,7 +1076,7 @@ fn maybe_promote_synced_session_skips_worker_local_import() {
         0x10,
     ));
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -1136,7 +1136,7 @@ fn resolve_flow_session_decision_promotes_stale_fabric_shared_hit_to_local_owner
             mac: [0xde, 0xad, 0xbe, 0xef, 0x80, 0x00],
         },
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -1145,7 +1145,7 @@ fn resolve_flow_session_decision_promotes_stale_fabric_shared_hit_to_local_owner
     let mut ha_state = BTreeMap::new();
     ha_state.insert(1, active_ha_runtime(1));
 
-    let shared_entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+    let shared_entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
     decision: SessionDecision {
         resolution: resolve_fabric_redirect(&forwarding).expect("fabric redirect"),
         nat: NatDecision {
@@ -1319,7 +1319,7 @@ fn quarantined_reply_domain_not_synthesized_from_main_forward_11061() {
                 mac: [0xde, 0xad, 0xbe, 0xef, 0x80, 0x00],
             },
         );
-        let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -1328,7 +1328,7 @@ fn quarantined_reply_domain_not_synthesized_from_main_forward_11061() {
         let mut ha_state = BTreeMap::new();
         ha_state.insert(1, active_ha_runtime(1));
 
-        let shared_entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+        let shared_entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
         decision: SessionDecision {
             resolution: resolve_fabric_redirect(&forwarding).expect("fabric redirect"),
             nat: NatDecision {
@@ -1428,7 +1428,7 @@ fn stale_local_nat_match_does_not_resurrect_shared_alias_9991() {
         .2;
     let now_ns = install_ns + timeout_ns + 1;
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -1437,7 +1437,7 @@ fn stale_local_nat_match_does_not_resurrect_shared_alias_9991() {
         &shared_nat_sessions,
         &shared_forward_wire_sessions,
         &shared_owner_rg_indexes,
-        &SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: forward_key.clone(),
+        &SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: forward_key.clone(),
         decision,
         metadata,
         leak_incarnation: 0,
@@ -1587,7 +1587,7 @@ fn cached_session_resolution_skips_fabric_redirect() {
 fn lookup_session_across_scopes_returns_shared_entry() {
     let mut sessions = SessionTable::new();
     let key = test_key();
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
     decision: test_decision(),
     metadata: SessionMetadata { forward_wire_alias_origin: false, forward_ingress_vlan_id: None,
     nat_scope_ifindex: None, ..test_metadata() },
@@ -1601,7 +1601,7 @@ fn lookup_session_across_scopes_returns_shared_entry() {
     tcp_close_class: 0, tcp_handshake_state: 0, rev_packets: 0u64, fwd_packets: 0, pptp_call_ids: 0,
             persistent_lease_hold: None,
     source_nat_static: None, };
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     shared_sessions
         .lock()
@@ -1637,7 +1637,7 @@ fn lookup_session_across_scopes_preserves_local_synced_origin() {
         PROTO_TCP,
         0,
     ));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
 
     let resolved = lookup_session_across_scopes_for_test(
@@ -1687,7 +1687,7 @@ fn syn_on_closing_tuple_lookup_preserves_pair_before_authority_10886() {
     // the read-only SYN lookup below has no prior event to confuse the check.
     assert!(sessions.lookup(&forward, now + 1_000, TCP_FIN).is_some());
     let _ = sessions.drain_deltas(8);
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let hit = lookup_session_across_scopes_for_test(
         &mut sessions,
@@ -1728,11 +1728,11 @@ fn syn_on_closing_tuple_preserves_shared_close_before_authority_10886() {
         TCP_ACK,
     ));
     assert!(sessions.lookup(&forward, now + 1_000, TCP_FIN).is_some());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     shared_sessions.lock().expect("shared lock").insert(
         forward.clone(),
-        SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: forward.clone(),
+        SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: forward.clone(),
         decision: test_decision(),
         metadata: test_metadata(),
         leak_incarnation: 0,
@@ -1809,7 +1809,7 @@ fn resolve_flow_syn_on_closing_tuple_preserves_pair_before_authority_10886() {
         TCP_ACK,
     ));
     assert!(sessions.lookup(&forward, 2_000_000, TCP_FIN).is_some());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -1876,7 +1876,7 @@ fn ack_on_closing_tuple_still_hits_10287() {
         TCP_ACK,
     ));
     assert!(sessions.lookup(&forward, now + 1_000, TCP_FIN).is_some());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     assert!(
         lookup_session_across_scopes_for_test(
@@ -1909,7 +1909,7 @@ fn syn_on_open_tuple_still_hits_10287() {
         PROTO_TCP,
         TCP_ACK,
     ));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     assert!(
         lookup_session_across_scopes_for_test(
@@ -1954,7 +1954,7 @@ fn synack_on_closing_tuple_still_hits_10287() {
         TCP_ACK,
     ));
     assert!(sessions.lookup(&forward, now + 1_000, TCP_FIN).is_some());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     assert!(
         lookup_session_across_scopes_for_test(
@@ -2000,7 +2000,7 @@ fn syn_with_close_bit_does_not_evict_closing_tuple_10287() {
             TCP_ACK,
         ));
         assert!(sessions.lookup(&forward, now + 1_000, TCP_FIN).is_some());
-        let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
         assert!(
             lookup_session_across_scopes_for_test(
@@ -2036,7 +2036,7 @@ fn lookup_session_across_scopes_returns_shared_forward_wire_entry() {
         install_table_domain: 0,
         install_table_check: 0,
     };
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
     decision,
     metadata: SessionMetadata { forward_wire_alias_origin: false, forward_ingress_vlan_id: None,
     nat_scope_ifindex: None, ..test_metadata() },
@@ -2051,7 +2051,7 @@ fn lookup_session_across_scopes_returns_shared_forward_wire_entry() {
             persistent_lease_hold: None,
     source_nat_static: None, };
     let translated_key = forward_wire_key(&key, decision.nat);
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -2106,7 +2106,7 @@ fn lookup_session_across_scopes_preserves_local_forward_wire_synced_origin() {
         0,
     ));
     let translated_key = forward_wire_key(&key, decision.nat);
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
 
     let resolved = lookup_session_across_scopes_for_test(
@@ -2153,7 +2153,7 @@ fn lookup_session_across_scopes_prefers_shared_entry_over_fabric_wire_placeholde
         PROTO_TCP,
         0,
     ));
-    let shared_entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+    let shared_entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
     decision,
     metadata: SessionMetadata { forward_wire_alias_origin: false, forward_ingress_vlan_id: None,
     nat_scope_ifindex: None, ..test_metadata() },
@@ -2167,7 +2167,7 @@ fn lookup_session_across_scopes_prefers_shared_entry_over_fabric_wire_placeholde
     tcp_close_class: 0, tcp_handshake_state: 0, rev_packets: 0u64, fwd_packets: 0, pptp_call_ids: 0,
             persistent_lease_hold: None,
     source_nat_static: None, };
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -2223,7 +2223,7 @@ fn lookup_forward_nat_across_scopes_returns_shared_nat_entry() {
         install_table_domain: 0,
         install_table_check: 0,
     };
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
     decision,
     metadata: test_metadata(),
     leak_incarnation: 0,
@@ -2237,7 +2237,7 @@ fn lookup_forward_nat_across_scopes_returns_shared_nat_entry() {
             persistent_lease_hold: None,
     source_nat_static: None, };
     let reply_key = reverse_session_key(&key, decision.nat);
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -2298,11 +2298,11 @@ fn ambiguous_local_reverse_lookup_blocks_shared_fallback_16014() {
             f.clone(), decision, test_metadata(), 1_000_000_000, PROTO_TCP, TCP_FLAG_ACK,
         ));
     }
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let owner_indexes = SharedSessionOwnerRgIndexes::default();
-    let entry = SyncedSessionEntry {
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: forward1.clone(),
         decision,
@@ -2471,7 +2471,7 @@ fn zone_matching_shared_reverse_reply_uses_forward_egress_domain_11298() {
     forward.routing_domain = DOMAIN_A;
     let decision = test_decision();
     let metadata = test_metadata();
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: forward.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: forward.clone(),
     decision,
     metadata,
     leak_incarnation: 0,
@@ -2483,7 +2483,7 @@ fn zone_matching_shared_reverse_reply_uses_forward_egress_domain_11298() {
     tcp_close_class: 0, tcp_handshake_state: 0, rev_packets: 0u64, fwd_packets: 0, pptp_call_ids: 0,
             persistent_lease_hold: None,
     source_nat_static: None, };
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -2536,7 +2536,7 @@ fn zone_matching_shared_reverse_reply_uses_forward_egress_domain_11298() {
     forward_zero.routing_domain = 0;
     let mut default_egress_decision = decision;
     default_egress_decision.resolution.egress_ifindex += 1;
-    let zero_entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: forward_zero.clone(),
+    let zero_entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: forward_zero.clone(),
     decision: default_egress_decision,
     metadata: test_metadata(),
     leak_incarnation: 0,
@@ -2549,7 +2549,7 @@ fn zone_matching_shared_reverse_reply_uses_forward_egress_domain_11298() {
             persistent_lease_hold: None,
     source_nat_static: None, };
     let shared_zero = Arc::new(Mutex::new(FastMap::default()));
-    let shared_sessions_zero = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions_zero = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_wire_zero = Arc::new(Mutex::new(FastMap::default()));
     let owner_indexes_zero = SharedSessionOwnerRgIndexes::default();
     publish_shared_session(
@@ -2641,11 +2641,11 @@ fn embedded_quote_reverse_lookup_allows_off_path_domain_11298() {
     .expect("off-path ICMP quote must recover the local forward NAT tuple");
     assert_eq!(local_hit.key, forward);
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let owner_indexes = SharedSessionOwnerRgIndexes::default();
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: forward.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: forward.clone(),
     decision,
     metadata: test_metadata(),
     leak_incarnation: 0,
@@ -2724,12 +2724,12 @@ fn embedded_quote_reverse_lookup_rejects_cross_domain_collision_11298() {
          own the same translated tuple"
     );
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let owner_indexes = SharedSessionOwnerRgIndexes::default();
     for forward in [&forward_a, &forward_b] {
-        let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: forward.clone(),
+        let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: forward.clone(),
         decision,
         metadata: test_metadata(),
         leak_incarnation: 0,
@@ -2772,11 +2772,11 @@ fn embedded_quote_reverse_lookup_rejects_cross_domain_collision_11298() {
         PROTO_TCP,
         TCP_FLAG_ACK,
     ));
-    let mixed_shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let mixed_shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let mixed_shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let mixed_shared_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let mixed_owner_indexes = SharedSessionOwnerRgIndexes::default();
-    let mixed_entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: forward_a.clone(),
+    let mixed_entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: forward_a.clone(),
     decision,
     metadata: test_metadata(),
     leak_incarnation: 0,
@@ -2859,7 +2859,7 @@ fn lookup_forward_nat_across_scopes_prefers_shared_entry_over_fabric_wire_placeh
         PROTO_TCP,
         0,
     ));
-    let shared_entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+    let shared_entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
     decision,
     metadata: SessionMetadata { forward_wire_alias_origin: false, forward_ingress_vlan_id: None,
     nat_scope_ifindex: None, ..test_metadata() },
@@ -2874,7 +2874,7 @@ fn lookup_forward_nat_across_scopes_prefers_shared_entry_over_fabric_wire_placeh
             persistent_lease_hold: None,
     source_nat_static: None, };
     let reply_key = reverse_session_key(&key, decision.nat);
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -2968,7 +2968,7 @@ fn lookup_forward_nat_across_scopes_returns_shared_canonical_reverse_entry() {
         install_table_domain: 0,
         install_table_check: 0,
     };
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
     decision,
     metadata: SessionMetadata { forward_wire_alias_origin: false, forward_ingress_vlan_id: None,
     nat_scope_ifindex: None, ..test_metadata() },
@@ -2983,7 +2983,7 @@ fn lookup_forward_nat_across_scopes_returns_shared_canonical_reverse_entry() {
             persistent_lease_hold: None,
     source_nat_static: None, };
     let canonical_reply = reverse_canonical_key(&key, decision.nat);
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -3030,7 +3030,7 @@ fn lookup_forward_nat_across_scopes_returns_nonzero_domain_canonical_reverse_ent
         install_table_domain: 0,
         install_table_check: 0,
     };
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
     decision,
     metadata: test_metadata(),
     leak_incarnation: 0,
@@ -3049,7 +3049,7 @@ fn lookup_forward_nat_across_scopes_returns_nonzero_domain_canonical_reverse_ent
     forwarding
         .ifindex_to_routing_domain
         .insert(decision.resolution.egress_ifindex, DOMAIN_A);
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -3095,7 +3095,7 @@ fn shared_nat_nonzero_canonical_alias_refuses_other_wire_owner() {
         rewrite_src_port: Some(key_a.src_port),
         ..NatDecision::default()
     };
-    let entry = |key, nat| SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key,
+    let entry = |key, nat| SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key,
     decision: SessionDecision {
         resolution: test_resolution(),
         nat,
@@ -3121,7 +3121,7 @@ fn shared_nat_nonzero_canonical_alias_refuses_other_wire_owner() {
     forwarding
         .ifindex_to_routing_domain
         .insert(test_resolution().egress_ifindex, DOMAIN_A);
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -3178,7 +3178,7 @@ fn shared_nat_fallback_does_not_borrow_main_for_quarantined_domain_11061() {
         install_table_domain: 0,
         install_table_check: 0,
     };
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
     decision,
     metadata: test_metadata(),
     leak_incarnation: 0,
@@ -3191,7 +3191,7 @@ fn shared_nat_fallback_does_not_borrow_main_for_quarantined_domain_11061() {
             persistent_lease_hold: None,
     source_nat_static: None, };
     let canonical_reply = reverse_canonical_key(&key, decision.nat);
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -3223,7 +3223,7 @@ fn shared_nat_fallback_does_not_borrow_main_for_quarantined_domain_11061() {
 
 #[test]
 fn publish_and_remove_shared_session_tracks_forward_wire_alias() {
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -3238,7 +3238,7 @@ fn publish_and_remove_shared_session_tracks_forward_wire_alias() {
         install_table_domain: 0,
         install_table_check: 0,
     };
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
     decision,
     metadata: test_metadata(),
     leak_incarnation: 0,
@@ -3294,7 +3294,7 @@ fn publish_and_remove_shared_session_tracks_forward_wire_alias() {
 // The wire lookup must fail closed while W is ambiguous, and must resolve
 // again to the survivor once the displacing owner is removed.
 fn wire_ambiguity_entry(vip: Ipv4Addr, backend: Ipv4Addr) -> SyncedSessionEntry {
-    SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: SessionKey {
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: SessionKey {
         addr_family: libc::AF_INET as u8,
         protocol: PROTO_TCP,
         src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 61, 50)),
@@ -3340,7 +3340,7 @@ fn shared_forward_wire_lookup_fails_closed_on_ambiguity_and_resolves_14383() {
     assert_ne!(wire_key, f1.key, "the wire alias must differ from F1's key");
     assert_ne!(wire_key, f2.key, "the wire alias must differ from F2's key");
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -3414,7 +3414,7 @@ fn shared_forward_wire_republish_same_session_stays_unique_14383() {
     let backend = Ipv4Addr::new(10, 0, 61, 200);
     let f1 = wire_ambiguity_entry(Ipv4Addr::new(172, 16, 80, 91), backend);
     let wire_key = forward_wire_key(&f1.key, f1.decision.nat);
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -3453,7 +3453,7 @@ fn remove_shared_session_if_resolves_wire_survivor_from_owner_index_15106() {
     let wire_key = forward_wire_key(&f1.key, f1.decision.nat);
     assert_eq!(wire_key, forward_wire_key(&f2.key, f2.decision.nat));
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -3475,7 +3475,7 @@ fn remove_shared_session_if_resolves_wire_survivor_from_owner_index_15106() {
             install_table_domain: 0,
             install_table_check: 0,
         };
-        let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key,
+        let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key,
         decision,
         metadata: test_metadata(),
         leak_incarnation: 0,
@@ -3655,7 +3655,7 @@ fn remove_shared_session_if_nat_removal_cost_15106() {
     use std::time::Instant;
     fn median_close_ns(rows: u32) -> u128 {
         let backend = Ipv4Addr::new(10, 0, 61, 200);
-        let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -3685,7 +3685,16 @@ fn remove_shared_session_if_nat_removal_cost_15106() {
                 &shared_nat_sessions,
                 &shared_forward_wire_sessions,
                 &shared_owner_rg_indexes,
-                &SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key,
+                &SyncedSessionEntry {
+                    created_ns: 0,
+                    last_activity_ns: 0,
+                    first_held_ns: 0,
+                    expires_after_ns: 0,
+                    seen_rg_epoch: 0,
+                    materialized_workers: 0,
+                    sibling_last_seen_ns: 0,
+                    last_served_ns: 0,
+                    key,
                 decision,
                 metadata: test_metadata(),
                 leak_incarnation: 0,
@@ -3739,7 +3748,7 @@ fn remove_shared_session_if_nat_removal_cost_15106() {
 
 #[test]
 fn publish_and_remove_shared_session_tracks_canonical_reverse_alias() {
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -3754,7 +3763,7 @@ fn publish_and_remove_shared_session_tracks_canonical_reverse_alias() {
         install_table_domain: 0,
         install_table_check: 0,
     };
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
     decision,
     metadata: test_metadata(),
     leak_incarnation: 0,
@@ -3853,7 +3862,7 @@ fn assert_shared_nat_mixed_zero_reverse_matches_worker_local_11361(
         key
     );
 
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
     decision,
     metadata: test_metadata(),
     leak_incarnation: 0,
@@ -3865,7 +3874,7 @@ fn assert_shared_nat_mixed_zero_reverse_matches_worker_local_11361(
     tcp_close_class: 0, tcp_handshake_state: 0, rev_packets: 0u64, fwd_packets: 0, pptp_call_ids: 0,
             persistent_lease_hold: None,
     source_nat_static: None, };
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -3916,7 +3925,7 @@ fn shared_nat_mixed_zero_refuses_ambiguous_tenant_alias_11361() {
     key_b.routing_domain = DOMAIN_B;
     key_b.src_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 61, 103));
 
-    let entry = |key: SessionKey| SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key,
+    let entry = |key: SessionKey| SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key,
     decision: SessionDecision {
         resolution: test_resolution(),
         nat,
@@ -3935,7 +3944,7 @@ fn shared_nat_mixed_zero_refuses_ambiguous_tenant_alias_11361() {
     source_nat_static: None, };
     let entry_a = entry(key_a.clone());
     let entry_b = entry(key_b.clone());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -4010,7 +4019,7 @@ fn shared_nat_exact_hit_refuses_ambiguous_same_domain_owner_14384() {
     key2.routing_domain = DOMAIN_D;
     key2.dst_ip = IpAddr::V4(Ipv4Addr::new(172, 16, 84, 2));
 
-    let entry = |key: SessionKey| SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key,
+    let entry = |key: SessionKey| SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key,
     decision: SessionDecision {
         resolution: test_resolution(),
         nat,
@@ -4036,7 +4045,7 @@ fn shared_nat_exact_hit_refuses_ambiguous_same_domain_owner_14384() {
 
     // Control: a single owner in domain D still resolves via the exact hit.
     {
-        let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -4062,7 +4071,7 @@ fn shared_nat_exact_hit_refuses_ambiguous_same_domain_owner_14384() {
     // Two same-key owners in domain D: the exact slot names the
     // last-published owner, but the domain-D reply must fail closed rather
     // than mint a reverse session under the wrong forward session (#14384).
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -4104,7 +4113,7 @@ fn shared_nat_exact_hit_refuses_ambiguous_same_domain_owner_14384() {
 
 #[test]
 fn publish_and_remove_shared_session_tracks_owner_rg_indexes() {
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -4119,7 +4128,7 @@ fn publish_and_remove_shared_session_tracks_owner_rg_indexes() {
         install_table_domain: 0,
         install_table_check: 0,
     };
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
     decision,
     metadata: test_metadata(),
     leak_incarnation: 0,
@@ -4210,11 +4219,11 @@ fn publish_and_remove_shared_session_tracks_owner_rg_indexes() {
 
 #[test]
 fn publish_shared_session_reindexes_owner_rg_on_replace() {
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let mut entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
+    let mut entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
     decision: test_decision(),
     metadata: test_metadata(),
     leak_incarnation: 0,
@@ -4265,11 +4274,11 @@ fn publish_shared_session_reindexes_owner_rg_on_replace() {
 
 #[test]
 fn publish_shared_session_heals_missing_owner_rg_index_on_same_owner_update() {
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
     decision: test_decision(),
     metadata: test_metadata(),
     leak_incarnation: 0,
@@ -4330,7 +4339,7 @@ fn resolve_flow_session_decision_uses_canonical_key_for_translated_forward_hit()
         install_table_check: 0,
     };
     let translated_key = forward_wire_key(&key, decision.nat);
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
     decision,
     metadata: SessionMetadata { forward_wire_alias_origin: false, forward_ingress_vlan_id: None,
     nat_scope_ifindex: None, ..test_metadata() },
@@ -4344,7 +4353,7 @@ fn resolve_flow_session_decision_uses_canonical_key_for_translated_forward_hit()
     tcp_close_class: 0, tcp_handshake_state: 0, rev_packets: 0u64, fwd_packets: 0, pptp_call_ids: 0,
             persistent_lease_hold: None,
     source_nat_static: None, };
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -4420,7 +4429,7 @@ fn resolve_flow_session_decision_promotes_translated_shared_hit_on_active_fabric
         install_table_check: 0,
     };
     let translated_key = forward_wire_key(&key, decision.nat);
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: translated_key.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: translated_key.clone(),
     decision,
     metadata: SessionMetadata { forward_wire_alias_origin: false, forward_ingress_vlan_id: None,
     nat_scope_ifindex: None, ..test_metadata() },
@@ -4448,7 +4457,7 @@ fn resolve_flow_session_decision_promotes_translated_shared_hit_on_active_fabric
             mac: [0xde, 0xad, 0xbe, 0xef, 0x80, 0x00],
         },
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -4543,7 +4552,7 @@ fn fabric_ingress_adopts_established_synced_wire_session_16217() {
     };
     let translated_key = forward_wire_key(&key, decision.nat);
     let established = crate::session::TcpHandshakeState::Established.to_wire();
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: translated_key.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: translated_key.clone(),
     decision,
     metadata: SessionMetadata { forward_wire_alias_origin: false, forward_ingress_vlan_id: None,
     nat_scope_ifindex: None, ..test_metadata() },
@@ -4570,7 +4579,7 @@ fn fabric_ingress_adopts_established_synced_wire_session_16217() {
             mac: [0xde, 0xad, 0xbe, 0xef, 0x80, 0x00],
         },
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -4729,7 +4738,7 @@ fn fabric_gate_adopts_on_local_established_when_shared_pending_16217() {
     let now = 1_000_000u64;
     // Shared maps: ONLY a w=2 forward SyncImport replica (the fw0-import
     // shape) — the pre-existing shared gate must decline on it alone.
-    let shared_entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+    let shared_entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
     decision,
     metadata: SessionMetadata { forward_wire_alias_origin: false, forward_ingress_vlan_id: None,
     nat_scope_ifindex: None, ..test_metadata() },
@@ -4742,7 +4751,7 @@ fn fabric_gate_adopts_on_local_established_when_shared_pending_16217() {
     tcp_close_class: 0, tcp_handshake_state: pending_wire, rev_packets: 0u64, fwd_packets: 0, pptp_call_ids: 0,
             persistent_lease_hold: None,
     source_nat_static: None, };
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -4969,7 +4978,7 @@ fn adopted_forward_candidate_bypasses_ha_inactive_terminal_16217() {
     };
     let translated_key = forward_wire_key(&key, decision.nat);
     let established = crate::session::TcpHandshakeState::Established.to_wire();
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: translated_key.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: translated_key.clone(),
     decision,
     metadata: SessionMetadata { forward_wire_alias_origin: false, forward_ingress_vlan_id: None,
     nat_scope_ifindex: None, ..test_metadata() },
@@ -4996,7 +5005,7 @@ fn adopted_forward_candidate_bypasses_ha_inactive_terminal_16217() {
             mac: [0xde, 0xad, 0xbe, 0xef, 0x80, 0x00],
         },
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -5242,7 +5251,7 @@ fn adopted_missing_neighbor_recomputes_forward_candidate_16217() {
     };
     let translated_key = forward_wire_key(&key, decision.nat);
     let established = crate::session::TcpHandshakeState::Established.to_wire();
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: translated_key.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: translated_key.clone(),
     decision,
     metadata: SessionMetadata { forward_wire_alias_origin: false, forward_ingress_vlan_id: None,
     nat_scope_ifindex: None, ..test_metadata() },
@@ -5267,7 +5276,7 @@ fn adopted_missing_neighbor_recomputes_forward_candidate_16217() {
         (12, IpAddr::V4(Ipv4Addr::new(172, 16, 80, 200))),
         NeighborEntry { mac: [0xde, 0xad, 0xbe, 0xef, 0x80, 0x00] },
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -5503,7 +5512,7 @@ fn adopted_cluster_terminal_recomputes_from_fib_16217() {
         };
         let translated_key = forward_wire_key(&key, decision.nat);
         let established = crate::session::TcpHandshakeState::Established.to_wire();
-        let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: translated_key.clone(),
+        let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: translated_key.clone(),
         decision,
         metadata: SessionMetadata { forward_wire_alias_origin: false, forward_ingress_vlan_id: None,
         nat_scope_ifindex: None, ..test_metadata() },
@@ -5530,7 +5539,7 @@ fn adopted_cluster_terminal_recomputes_from_fib_16217() {
                 NeighborEntry { mac: [0xde, 0xad, 0xbe, 0xef, 0x80, 0x00] },
             );
         }
-        let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -5891,7 +5900,7 @@ fn adopted_cluster_terminal_live_fib_shape_16217() {
         };
         let translated_key = forward_wire_key(&key, decision.nat);
         let established = crate::session::TcpHandshakeState::Established.to_wire();
-        let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: translated_key.clone(),
+        let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: translated_key.clone(),
         decision,
         metadata: SessionMetadata { forward_wire_alias_origin: false, forward_ingress_vlan_id: None,
         nat_scope_ifindex: None, ..test_metadata() },
@@ -5904,7 +5913,7 @@ fn adopted_cluster_terminal_live_fib_shape_16217() {
         tcp_close_class: 0, tcp_handshake_state: established, rev_packets: 1u64, fwd_packets: 1, pptp_call_ids: 0,
             persistent_lease_hold: None,
         source_nat_static: None, };
-        let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -6075,7 +6084,7 @@ fn gate_falls_back_to_stored_forward_candidate_on_standby_fib_16217() {
             install_table_check: 0,
         };
         let established = crate::session::TcpHandshakeState::Established.to_wire();
-        let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: wire_key.clone(),
+        let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: wire_key.clone(),
         decision,
         metadata: SessionMetadata { forward_wire_alias_origin: false, forward_ingress_vlan_id: None,
         nat_scope_ifindex: None, ..test_metadata() },
@@ -6088,7 +6097,7 @@ fn gate_falls_back_to_stored_forward_candidate_on_standby_fib_16217() {
         tcp_close_class: 0, tcp_handshake_state: established, rev_packets: 7u64, fwd_packets: 9, pptp_call_ids: 0,
             persistent_lease_hold: None,
         source_nat_static: None, };
-        let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -6103,7 +6112,7 @@ fn gate_falls_back_to_stored_forward_candidate_on_standby_fib_16217() {
     };
     let gate = |forwarding: &ForwardingState,
                 dyn_map: &Arc<ShardedNeighborMap>,
-                shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+                shared_sessions: &Arc<crate::afxdp::ShardedSharedSessions>,
                 shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
                 shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
                 active: &crate::afxdp::ForwardingActiveRgs| {
@@ -6536,7 +6545,7 @@ fn resolve_flow_session_decision_promotes_local_synced_translated_hit_on_active_
             mac: [0xde, 0xad, 0xbe, 0xef, 0x80, 0x00],
         },
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -6609,7 +6618,7 @@ fn resolve_flow_session_decision_keeps_translated_shared_hit_transient_on_inacti
         install_table_check: 0,
     };
     let translated_key = forward_wire_key(&key, decision.nat);
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: translated_key.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: translated_key.clone(),
     decision,
     metadata: SessionMetadata { forward_wire_alias_origin: false, forward_ingress_vlan_id: None,
     nat_scope_ifindex: None, ..test_metadata() },
@@ -6637,7 +6646,7 @@ fn resolve_flow_session_decision_keeps_translated_shared_hit_transient_on_inacti
             mac: [0xde, 0xad, 0xbe, 0xef, 0x80, 0x00],
         },
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -6725,7 +6734,7 @@ fn resolve_flow_session_decision_keeps_translated_shared_hit_transient_on_inacti
         install_table_check: 0,
     };
     let translated_key = forward_wire_key(&key, decision.nat);
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: translated_key.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: translated_key.clone(),
     decision,
     metadata: SessionMetadata { forward_wire_alias_origin: false, forward_ingress_vlan_id: None,
     nat_scope_ifindex: None, ..test_metadata() },
@@ -6757,7 +6766,7 @@ fn resolve_flow_session_decision_keeps_translated_shared_hit_transient_on_inacti
             mac: [0xde, 0xad, 0xbe, 0xef, 0x80, 0x00],
         },
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -6897,7 +6906,7 @@ fn resolve_flow_session_decision_keeps_local_synced_translated_hit_transient_on_
             mac: [0xde, 0xad, 0xbe, 0xef, 0x80, 0x00],
         },
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -6971,7 +6980,7 @@ fn apply_worker_commands_replaces_stale_local_session_for_inactive_owner_rg() {
     commands
         .lock()
         .expect("commands lock")
-        .push_back(WorkerCommand::UpsertSynced(SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+        .push_back(WorkerCommand::UpsertSynced(SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
         decision: synced_decision,
         metadata: synced_metadata.clone(),
         leak_incarnation: 0,
@@ -7043,7 +7052,7 @@ fn apply_worker_commands_preserves_local_session_for_active_owner_rg() {
     commands
         .lock()
         .expect("commands lock")
-        .push_back(WorkerCommand::UpsertSynced(SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+        .push_back(WorkerCommand::UpsertSynced(SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
         decision: synced_decision,
         metadata: SessionMetadata { forward_wire_alias_origin: false, forward_ingress_vlan_id: None,
         nat_scope_ifindex: None, ..test_metadata() },
@@ -7469,7 +7478,7 @@ fn demoted_local_session_promotes_as_synced_on_failback_lookup() {
         &mut VecDeque::new(),
     );
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -7919,7 +7928,7 @@ fn owner_rg_export_bulk_response_keeps_every_session_past_binding_cap_9856() {
         interface: Arc::<str>::from("x9856"),
         ifindex: 0,
     };
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -8215,7 +8224,7 @@ fn owner_rg_export_echo_still_emits_every_visit_9856() {
         interface: Arc::<str>::from("x9856e2"),
         ifindex: 0,
     };
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -8507,11 +8516,11 @@ fn apply_worker_commands_demote_owner_rg_returns_cancelled_keys() {
 
 #[test]
 fn demote_shared_owner_rgs_preserves_reverse_entries_and_marks_all_synced() {
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let forward = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
+    let forward = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
     decision: test_decision(),
     metadata: test_metadata(),
     leak_incarnation: 0,
@@ -8524,7 +8533,7 @@ fn demote_shared_owner_rgs_preserves_reverse_entries_and_marks_all_synced() {
     tcp_close_class: 0, tcp_handshake_state: 0, rev_packets: 0u64, fwd_packets: 0, pptp_call_ids: 0,
             persistent_lease_hold: None,
     source_nat_static: None, };
-    let reverse = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: reverse_session_key(&forward.key, forward.decision.nat),
+    let reverse = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: reverse_session_key(&forward.key, forward.decision.nat),
     decision: test_decision(),
     metadata: SessionMetadata { forward_wire_alias_origin: false, ingress_ifindex: 0,
     ingress_vlan_id: 0,
@@ -8589,7 +8598,7 @@ fn demote_shared_owner_rgs_preserves_reverse_entries_and_marks_all_synced() {
 
 #[test]
 fn demote_shared_owner_rgs_preserves_tun_origin_10402() {
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -8600,7 +8609,7 @@ fn demote_shared_owner_rgs_preserves_tun_origin_10402() {
         rewrite_src_port: Some(40_001),
         ..NatDecision::default()
     };
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
     decision,
     metadata: test_metadata(),
     leak_incarnation: 0,
@@ -8667,7 +8676,7 @@ fn demote_shared_owner_rgs_preserves_tun_origin_10402() {
 
 #[test]
 fn demote_shared_owner_rgs_preserves_transient_seed_aliases_10402() {
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -8679,7 +8688,7 @@ fn demote_shared_owner_rgs_preserves_transient_seed_aliases_10402() {
         rewrite_src_port: Some(40_001),
         ..NatDecision::default()
     };
-    let seed = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: seed_key.clone(),
+    let seed = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: seed_key.clone(),
     decision: seed_decision,
     metadata: test_metadata(),
     leak_incarnation: 0,
@@ -8699,7 +8708,7 @@ fn demote_shared_owner_rgs_preserves_transient_seed_aliases_10402() {
         rewrite_src_port: Some(40_002),
         ..NatDecision::default()
     };
-    let control = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: control_key.clone(),
+    let control = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: control_key.clone(),
     decision: control_decision,
     metadata: test_metadata(),
     leak_incarnation: 0,
@@ -8785,7 +8794,7 @@ fn demote_shared_owner_rgs_preserves_transient_seed_aliases_10402() {
 /// node-local session on failback and let it cross HA.
 #[test]
 fn demote_reactivate_preserves_tun_origin_across_shared_aliases_10405() {
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -8803,7 +8812,7 @@ fn demote_reactivate_preserves_tun_origin_across_shared_aliases_10405() {
         rewrite_src_port: Some(44_101),
         ..NatDecision::default()
     };
-    let tun = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: tun_key.clone(),
+    let tun = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: tun_key.clone(),
     decision: tun_decision,
     metadata: test_metadata(),
     leak_incarnation: 0,
@@ -8823,7 +8832,7 @@ fn demote_reactivate_preserves_tun_origin_across_shared_aliases_10405() {
         rewrite_src_port: Some(44_102),
         ..NatDecision::default()
     };
-    let control = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: control_key.clone(),
+    let control = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: control_key.clone(),
     decision: control_decision,
     metadata: test_metadata(),
     leak_incarnation: 0,
@@ -8889,7 +8898,7 @@ fn demote_reactivate_preserves_tun_origin_across_shared_aliases_10405() {
     let assert_aliases = |entry: &SyncedSessionEntry, expected: SessionOrigin, label: &str| {
         // Primary alias.
         assert_eq!(
-            origin_in(&shared_sessions, &entry.key),
+            shared_sessions.get_cloned(&entry.key).map(|e| e.origin),
             Some(expected),
             "{}: primary alias must stay {:?} across demote-reactivate",
             label,
@@ -8977,13 +8986,13 @@ fn demote_reactivate_preserves_tun_origin_across_shared_aliases_10405() {
 
 #[test]
 fn demoted_shared_local_forward_session_enters_reverse_prewarm_index() {
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
     let forwarding = test_forwarding_state_split_rgs();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
-    let mut entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
+    let mut entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
     decision: test_decision(),
     metadata: SessionMetadata { forward_wire_alias_origin: false, ingress_ifindex: 0,
     ingress_vlan_id: 0,
@@ -9030,7 +9039,7 @@ fn demoted_shared_local_forward_session_enters_reverse_prewarm_index() {
 
 #[test]
 fn prewarm_reverse_synced_sessions_after_demotion_recomputes_split_owner_reverse() {
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -9039,7 +9048,7 @@ fn prewarm_reverse_synced_sessions_after_demotion_recomputes_split_owner_reverse
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
     let mut ha_state = BTreeMap::new();
     ha_state.insert(2, active_ha_runtime(1));
-    let mut entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
+    let mut entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
     decision: test_decision(),
     metadata: SessionMetadata { forward_wire_alias_origin: false, ingress_ifindex: 0,
     ingress_vlan_id: 0,
@@ -9891,29 +9900,33 @@ fn sync_liveness_refresh_renews_both_session_halves_until_refreshes_stop_16880()
         assert_eq!(
             coordinator.upsert_synced_session(entry.clone()),
             super::super::SyncedImportOutcome::Applied,
-            "coordinator must accept and fan out each forward import"
+            "coordinator must accept each forward import"
         );
+        // #18792 (P1): synced import publishes forward + synthesized reverse
+        // to `shared_sessions` without eager `UpsertSynced` fan-out. Feed both
+        // published halves through `handle_upsert_synced` to verify #16880
+        // worker-side liveness renewal on both halves.
         let fanned_out: Vec<_> = commands
             .lock()
             .expect("worker command queue")
             .drain(..)
             .collect();
-        assert_eq!(
-            fanned_out.len(),
-            2,
-            "one forward import must fan out its forward and synthesized reverse"
+        assert!(
+            fanned_out.is_empty(),
+            "#18792: non-PPTP synced import must not eagerly fan out UpsertSynced"
         );
-        let mut reverse = None;
-        for command in fanned_out {
-            let WorkerCommand::UpsertSynced(half) = command else {
-                panic!("expected an UpsertSynced fan-out command, got {command:?}");
-            };
-            if half.metadata.is_reverse {
-                assert_eq!(half.key, reverse_key);
-                assert!(reverse.replace(half.clone()).is_none());
-            } else {
-                assert_eq!(half.key, entry.key);
-            }
+        let fwd_half = coordinator
+            .sessions
+            .synced
+            .get_cloned(&entry.key)
+            .expect("coordinator must publish forward half to shared_sessions");
+        let rev_half = coordinator
+            .sessions
+            .synced
+            .get_cloned(&reverse_key)
+            .expect("coordinator must publish synthesized reverse companion to shared_sessions");
+        assert!(rev_half.metadata.is_reverse);
+        for half in [fwd_half, rev_half.clone()] {
             super::commands::upsert_synced::handle_upsert_synced(
                 table,
                 SteeringMap::unshared_for_test(-1),
@@ -9926,7 +9939,7 @@ fn sync_liveness_refresh_renews_both_session_halves_until_refreshes_stop_16880()
                 0,
             );
         }
-        reverse.expect("coordinator must fan out a reverse companion")
+        rev_half
     };
     let expire_as_standby = |table: &mut SessionTable, now_ns: u64| {
         let forwards_rg = |_rg: i32| false;
@@ -10066,7 +10079,7 @@ fn synthesized_synced_reverse_entry_preserves_fabric_ingress_and_reverse_flag() 
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
     let mut metadata = test_metadata();
     metadata.fabric_ingress = true;
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
     decision: test_decision(),
     metadata,
     leak_incarnation: 0,
@@ -10130,7 +10143,7 @@ fn synthesized_synced_reverse_entry_carries_no_ingress_identity_7917() {
     let mut metadata = test_metadata();
     metadata.ingress_ifindex = 4242;
     metadata.ingress_vlan_id = 80;
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
     decision: test_decision(),
     metadata,
     leak_incarnation: 0,
@@ -10197,7 +10210,7 @@ fn synthesized_synced_reverse_entry_inherits_nat64_reverse_4565() {
 
     // NAT64 forward flow keyed on the original IPv6 5-tuple; the decision
     // rewrites to an IPv4 pool source + IPv4 destination (nat64 = true).
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: SessionKey {
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: SessionKey {
         addr_family: libc::AF_INET6 as u8,
         protocol: PROTO_TCP,
         src_ip: IpAddr::V6(orig_src_v6),
@@ -10285,7 +10298,7 @@ fn reverse_companion_inherits_forward_inactivity_timeout_5153() {
     let mut metadata = test_metadata();
     metadata.inactivity_timeout_ns = Some(APP_TIMEOUT_NS);
 
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
     decision: test_decision(),
     metadata,
     leak_incarnation: 0,
@@ -10329,7 +10342,7 @@ fn reverse_companion_inherits_forward_close_class_9412() {
     let forwarding = test_forwarding_state();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
     for class in [0u8, 1, 2, 3] {
-        let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
+        let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
         decision: test_decision(),
         metadata: test_metadata(),
         leak_incarnation: 0,
@@ -10425,7 +10438,7 @@ fn synthesized_synced_reverse_entry_tracks_local_client_when_owner_rg_active() {
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
     let mut metadata = test_metadata();
     metadata.fabric_ingress = true;
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
     decision: test_decision(),
     metadata,
     leak_incarnation: 0,
@@ -10460,7 +10473,7 @@ fn synthesized_synced_reverse_entry_uses_fabric_redirect_when_client_rg_inactive
     metadata.ingress_zone = TEST_LAN_ZONE_ID;
     metadata.egress_zone = TEST_WAN_ZONE_ID;
     metadata.fabric_ingress = false;
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
     decision: test_decision(),
     metadata,
     leak_incarnation: 0,
@@ -10710,7 +10723,7 @@ fn reverse_session_from_tunnel_forward_bypasses_unseeded_ha_during_startup_grace
 
 #[test]
 fn prewarm_reverse_synced_sessions_for_owner_rgs_adds_reverse_companion() {
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -10719,7 +10732,7 @@ fn prewarm_reverse_synced_sessions_for_owner_rgs_adds_reverse_companion() {
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
     let mut ha_state = BTreeMap::new();
     ha_state.insert(1, active_ha_runtime(1));
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
     decision: test_decision(),
     metadata: SessionMetadata { forward_wire_alias_origin: false, ingress_ifindex: 0,
     ingress_vlan_id: 0,
@@ -10787,7 +10800,7 @@ fn prewarm_reverse_synced_sessions_for_owner_rgs_adds_reverse_companion() {
 
 #[test]
 fn prewarm_reverse_synced_sessions_for_owner_rgs_restores_shared_promote_forward_entry() {
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -10802,7 +10815,7 @@ fn prewarm_reverse_synced_sessions_for_owner_rgs_restores_shared_promote_forward
     metadata.egress_zone = 2;
     metadata.fabric_ingress = false;
     metadata.owner_rg_id = 1;
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
     decision: test_decision(),
     metadata,
     leak_incarnation: 0,
@@ -10879,7 +10892,7 @@ fn prewarm_reverse_synced_sessions_for_owner_rgs_restores_shared_promote_forward
 
 #[test]
 fn prewarm_reverse_synced_sessions_recomputes_when_reverse_owner_rg_activates() {
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -10888,7 +10901,7 @@ fn prewarm_reverse_synced_sessions_recomputes_when_reverse_owner_rg_activates() 
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
     let mut ha_state = BTreeMap::new();
     ha_state.insert(2, active_ha_runtime(1));
-    let mut entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
+    let mut entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
     decision: test_decision(),
     metadata: SessionMetadata { forward_wire_alias_origin: false, ingress_ifindex: 0,
     ingress_vlan_id: 0,
@@ -10963,7 +10976,7 @@ fn reverse_prewarm_index_tracks_split_reverse_owner_rg_candidate() {
     let forwarding = test_forwarding_state_split_rgs();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let mut entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
+    let mut entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
     decision: test_decision(),
     metadata: SessionMetadata { forward_wire_alias_origin: false, ingress_ifindex: 0,
     ingress_vlan_id: 0,
@@ -11081,12 +11094,12 @@ fn republish_bpf_session_entries_covers_all_sessions_in_owner_rg_index() {
     // owner-RG index but NOT in the `reverse_prewarm_sessions` index
     // (e.g., locally originated then demoted). The comprehensive
     // republish function must find and attempt to publish it.
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
 
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
     decision: test_decision(),
     metadata: SessionMetadata { forward_wire_alias_origin: false, ingress_ifindex: 0,
     ingress_vlan_id: 0,
@@ -11193,7 +11206,7 @@ fn synced_session_hit_recomputes_local_resolution_after_failover() {
         install_table_domain: 0,
         install_table_check: 0,
     };
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -11202,7 +11215,7 @@ fn synced_session_hit_recomputes_local_resolution_after_failover() {
         &shared_nat_sessions,
         &shared_forward_wire_sessions,
         &shared_owner_rg_indexes,
-        &SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+        &SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
         decision: stale_fabric_decision,
         metadata: test_metadata(),
         leak_incarnation: 0,
@@ -11322,7 +11335,7 @@ fn reverse_materialized_shared_hit_adopts_replica_session_id_6313() {
     reverse_metadata.is_reverse = true;
 
     let forwarding = test_forwarding_state();
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -11336,7 +11349,7 @@ fn reverse_materialized_shared_hit_adopts_replica_session_id_6313() {
             &shared_nat_sessions,
             &shared_forward_wire_sessions,
             &shared_owner_rg_indexes,
-            &SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key,
+            &SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key,
             decision: test_decision(),
             metadata: reverse_metadata.clone(),
             leak_incarnation: 0,
@@ -11491,7 +11504,7 @@ fn apply_worker_commands_dispatch_order_pin_with_demote_dedup() {
     ));
 
     // Synced entry for the UpsertSynced step.
-    let synced_entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: SessionKey {
+    let synced_entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: SessionKey {
         src_port: 44444,
         ..test_key()
     },
@@ -11756,7 +11769,7 @@ fn poison_command_queue(queue: &Arc<crate::afxdp::WorkerCommandQueue>) {
 }
 
 fn test_synced_entry() -> SyncedSessionEntry {
-    SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
     decision: test_decision(),
     metadata: test_metadata(),
     leak_incarnation: 0,
@@ -11885,7 +11898,7 @@ fn replicate_session_delete_delivers_to_poisoned_queue() {
 fn w3_forward_entry(src_host: u8, src_port: u16, snat_ip: Ipv4Addr) -> SyncedSessionEntry {
     // Interface-mode SNAT shape: rewrite_src set, NO source-port rewrite —
     // the portless mode that makes the reverse key collide (#1760 §2.7).
-    SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: SessionKey {
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: SessionKey {
         addr_family: libc::AF_INET as u8,
         protocol: PROTO_TCP,
         src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 61, src_host)),
@@ -11923,7 +11936,7 @@ fn shared_nat_displacement_counter_counts_collisions_not_republishes() {
     use crate::afxdp::shared_ops::NAT_REVERSE_KEY_SHARED_DISPLACEMENTS;
     use std::sync::atomic::Ordering;
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -12072,7 +12085,7 @@ fn shared_nat_displacement_counter_counts_collisions_not_republishes() {
     // swallow it (their NatDecisions differ).
     let backend = IpAddr::V4(Ipv4Addr::new(172, 16, 80, 90));
     let client = IpAddr::V4(Ipv4Addr::new(10, 0, 61, 120));
-    let dnat = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: SessionKey {
+    let dnat = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: SessionKey {
         addr_family: libc::AF_INET as u8,
         protocol: PROTO_TCP,
         src_ip: client,
@@ -12244,7 +12257,7 @@ fn capped_shared_hit_fixture_10582(
         TCP_FLAG_ACK,
     ));
     let key = test_key();
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -12253,7 +12266,7 @@ fn capped_shared_hit_fixture_10582(
         &shared_nat_sessions,
         &shared_forward_wire_sessions,
         &shared_owner_rg_indexes,
-        &SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+        &SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
         decision: test_decision(),
         metadata: test_metadata(),
         leak_incarnation: 0,
@@ -12394,8 +12407,8 @@ fn scheduler_generation_bump_revalidates_at_cap_shared_hit_10582_t2() {
 /// so a cell that materializes a hand-built shared hit must also publish it.
 fn shared_naming_captured_19153(
     resolved: &ResolvedSessionLookup,
-) -> Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> {
-    let shared = Arc::new(Mutex::new(FastMap::default()));
+) -> std::sync::Arc<crate::afxdp::ShardedSharedSessions> {
+    let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     if let Some(entry) = resolved.shared_entry.as_ref() {
         shared
             .lock()
@@ -12436,7 +12449,7 @@ fn shared_hit_local_clobber_sets_install_failed_10582() {
             forwarding_generation: ForwardingGenerationStamp::default(),
             aux: SessionLookupAux::unknown(),
         },
-        shared_entry: Some(SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+        shared_entry: Some(SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
         decision: test_decision(),
         metadata: test_metadata(),
         leak_incarnation: 99,
@@ -12499,7 +12512,7 @@ fn adopted_materialize_replaces_local_incumbent_16217() {
             forwarding_generation: ForwardingGenerationStamp::default(),
             aux: SessionLookupAux::unknown(),
         },
-        shared_entry: Some(SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+        shared_entry: Some(SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
         decision: test_decision(),
         metadata: test_metadata(),
         leak_incarnation: 0,
@@ -12675,7 +12688,7 @@ fn resolve_shared_hit_clobber_fixture_with_paths(
         TCP_FLAG_ACK,
     ));
     sessions.stamp_leak_incarnation(&key, 41);
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -12687,7 +12700,7 @@ fn resolve_shared_hit_clobber_fixture_with_paths(
         .expect("shared forward-wire lock")
         .insert(
             wire_key.clone(),
-            SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+            SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
             decision: shared_decision,
             metadata: test_metadata(),
             leak_incarnation: 99,
@@ -12933,7 +12946,7 @@ fn resolve_shared_hit_no_incumbent_fixture_10613()
     };
     let wire_key = forward_wire_key(&key, decision.nat);
     let mut sessions = SessionTable::new();
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -12945,7 +12958,7 @@ fn resolve_shared_hit_no_incumbent_fixture_10613()
         .expect("shared forward-wire lock")
         .insert(
             wire_key.clone(),
-            SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+            SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
             decision: shared_decision,
             metadata: test_metadata(),
             leak_incarnation: 99,
@@ -12967,7 +12980,7 @@ fn resolve_shared_hit_no_incumbent_fixture_10613()
         .get(&wire_key)
         .cloned()
         .expect("fixture: the forward-wire alias row");
-    lock_shared_recover(&shared_sessions).insert(key.clone(), canonical);
+    (shared_sessions).lock_recover_for_test().insert(key.clone(), canonical);
     // #14383: record this fixture's wire ownership (the publish path's
     // observe step) so the fail-closed wire lookup can prove it unique.
     lock_shared_recover(&shared_owner_rg_indexes.wire_ambiguities)
@@ -13065,7 +13078,7 @@ fn sync_import_legitimate_promotion_remains_enabled_10613() {
         PROTO_TCP,
         TCP_FLAG_ACK,
     ));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -13127,7 +13140,7 @@ fn shared_hit_materialization_marks_stale_before_policy_revalidation_10582_t5() 
             forwarding_generation: ForwardingGenerationStamp::default(),
             aux: SessionLookupAux::unknown(),
         },
-        shared_entry: Some(SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+        shared_entry: Some(SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
         decision: test_decision(),
         metadata: test_metadata(),
         leak_incarnation: 0,
@@ -13175,7 +13188,7 @@ fn shared_hit_materialization_marks_stale_before_policy_revalidation_10582_t5() 
 fn local_tunnel_pair() -> (SyncedSessionEntry, SyncedSessionEntry) {
     let forwarding = test_forwarding_state();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
-    let forward = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
+    let forward = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
     decision: test_decision(),
     metadata: test_metadata(),
     leak_incarnation: 0,
@@ -13439,11 +13452,11 @@ fn flush_session_deltas_without_binding_reaches_global_consumers() {
 
     // Seed the shared session table so the Close delete has something to
     // remove (the binding-independent shared-table consumer).
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
-    let shared_entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+    let shared_entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
     decision,
     metadata: metadata.clone(),
     leak_incarnation: 0,
@@ -13621,7 +13634,7 @@ fn over_capacity_expiry_close_overflow_reaches_all_consumers_10309() {
         .collect();
     assert_eq!(ring_deltas.len() + overflow_deltas.len(), N);
     assert_eq!(overflow_deltas.len(), N - RING_CAP);
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -13635,7 +13648,7 @@ fn over_capacity_expiry_close_overflow_reaches_all_consumers_10309() {
             &shared_nat_sessions,
             &shared_forward_wire_sessions,
             &shared_owner_rg_indexes,
-            &SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: delta.key.clone(),
+            &SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: delta.key.clone(),
             decision: delta.decision,
             metadata: delta.metadata.clone(),
             leak_incarnation: 0,
@@ -13922,7 +13935,7 @@ fn flush_session_deltas_rt_flow_app_id_tracks_redefinition_by_session_id_12191()
                     session_create_burst: 0,
                 },
             );
-            let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+            let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
             let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
             let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
             let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -14105,7 +14118,7 @@ fn flush_session_deltas_session_close_reresolves_policy_id_after_reorder() {
             session_create_burst: 0,
         },
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -14181,7 +14194,7 @@ fn flush_session_deltas_event_stream_drop_latches_out_of_sync() {
     let decision = test_decision();
     let metadata = test_metadata();
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -14314,7 +14327,7 @@ mod flush_tuple_gate_contention_13654 {
         queued_slot_deltas: usize,
         worker_lossless_wedged: &mut bool,
     ) -> (bool, Option<SessionTable>) {
-        let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -14595,7 +14608,7 @@ fn flush_session_deltas_bulk_resync_event_stream_loss_does_not_rearm_14646() {
         source_nat_static: None,
     };
     let one_pass = |delta: SessionDelta| -> (bool, bool) {
-        let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -14701,7 +14714,7 @@ fn flush_session_deltas_suppresses_command_export_event_stream_echo_9630() {
         }
     };
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -14853,7 +14866,7 @@ fn flush_session_deltas_full_queue_send_is_bounded_and_latches_out_of_sync() {
     let decision = test_decision();
     let metadata = test_metadata();
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -14989,7 +15002,7 @@ fn resync_export_aggregate_lossless_wait_is_bounded_below_heartbeat() {
     let decision = test_decision();
     let metadata = test_metadata();
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -15470,7 +15483,7 @@ fn delete_terminal_filtered_session_releases_companion_and_allocator_5622() {
         sessions.account_packet(&fwd_key, 111, TCP_FLAG_ACK, 3);
         sessions.account_packet(&rev_key, 222, TCP_FLAG_ACK, 0);
 
-        let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -15640,7 +15653,7 @@ fn purge_translated_synced_hit_releases_source_nat_reservation_5295() {
     ));
     let _ = sessions.drain_deltas(16);
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -15742,7 +15755,7 @@ fn purge_translated_synced_hit_releases_nat64_reservation_5295() {
     ));
     let _ = sessions.drain_deltas(16);
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -15897,7 +15910,7 @@ fn purge_translated_synced_hit_reverse_entry_releases_nothing_5295() {
     ));
     let _ = sessions.drain_deltas(16);
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -16000,7 +16013,7 @@ fn purge_translated_synced_hit_full_teardown_13674() {
     ));
     let _ = sessions.drain_deltas(16);
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -16010,7 +16023,7 @@ fn purge_translated_synced_hit_full_teardown_13674() {
         &shared_nat_sessions,
         &shared_forward_wire_sessions,
         &shared_owner_rg_indexes,
-        &SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: wire_key.clone(),
+        &SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: wire_key.clone(),
         decision,
         metadata: metadata.clone(),
         origin: SessionOrigin::SyncImport,
@@ -16130,7 +16143,7 @@ fn local_hit_purge_removes_shared_and_replicates_14666() {
     let metadata = test_metadata();
     let mut sessions = SessionTable::new();
     // Materialize as UpsertSynced does (peer-synced local row, session_id 42).
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: wire_key.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: wire_key.clone(),
     decision,
     metadata: metadata.clone(),
     leak_incarnation: 0,
@@ -16148,7 +16161,7 @@ fn local_hit_purge_removes_shared_and_replicates_14666() {
     let _ = sessions.drain_deltas(16);
     let local_id = sessions.session_id_for(&wire_key);
     assert_ne!(local_id, 0, "fixture: local row must carry an id");
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -16236,7 +16249,7 @@ fn local_hit_purge_removes_shared_and_replicates_14666() {
         &mut evicted,
     );
     assert!(
-        lock_shared_recover(&shared_sessions)
+        (shared_sessions).lock_recover_for_test()
             .get(&wire_key)
             .is_none(),
         "local-hit purge must remove shared entry (leaked pre-fix)"
@@ -16270,7 +16283,7 @@ fn local_hit_purge_preserves_replacement_shared_entry_14666() {
     };
     let metadata = test_metadata();
     let mut sessions = SessionTable::new();
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: wire_key.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: wire_key.clone(),
     decision,
     metadata: metadata.clone(),
     leak_incarnation: 0,
@@ -16286,7 +16299,7 @@ fn local_hit_purge_preserves_replacement_shared_entry_14666() {
         sessions.upsert_synced_with_origin(entry.clone().into_session_install(1_000_000), false)
     );
     let _ = sessions.drain_deltas(16);
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -16368,7 +16381,7 @@ fn local_hit_purge_preserves_replacement_shared_entry_14666() {
         &mut resolved,
         &mut evicted,
     );
-    let live = lock_shared_recover(&shared_sessions)
+    let live = (shared_sessions).lock_recover_for_test()
         .get(&wire_key)
         .cloned()
         .expect("replacement shared entry must survive");
@@ -17076,7 +17089,7 @@ fn handle_upsert_synced_resolves_active_zone_pair_for_snat_reserve_6211() {
         rewrite_src_port: Some(20000),
         ..NatDecision::default()
     };
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
     decision,
     // ingress_zone 1 = "lan", egress_zone 2 = "wan" — the ACTIVE's pair,
     // as carried by SessionSyncRequest's ingress_zone_id/egress_zone_id.
@@ -17194,7 +17207,7 @@ fn delete_synced_frees_both_allocators_end_to_end_6211() {
         rewrite_src_port: Some(20000),
         ..NatDecision::default()
     };
-    let make_entry = || SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+    let make_entry = || SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
     decision,
     metadata: SessionMetadata { forward_wire_alias_origin: false, forward_ingress_vlan_id: None,
     ingress_zone: 1,
@@ -17314,7 +17327,7 @@ fn nat_reverse_fixture_7169() -> (
         install_table_domain: 0,
         install_table_check: 0,
     };
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
     decision,
     metadata: test_metadata(),
     leak_incarnation: 0,
@@ -17327,7 +17340,7 @@ fn nat_reverse_fixture_7169() -> (
             persistent_lease_hold: None,
     source_nat_static: None, };
     let reply_key = reverse_session_key(&key, decision.nat);
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -17830,7 +17843,7 @@ fn f3_key_6979() -> crate::session::SessionKey {
 fn f3_entry_6979(nat: NatDecision) -> SyncedSessionEntry {
     let mut decision = test_decision();
     decision.nat = nat;
-    SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: f3_key_6979(),
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: f3_key_6979(),
     decision,
     metadata: SessionMetadata { forward_wire_alias_origin: false, forward_ingress_vlan_id: None,
     ingress_zone: 1,
@@ -19142,7 +19155,7 @@ fn flush_one_and_report_armed_8593(bulk_resync: bool) -> (bool, (u64, u64, u64))
         interface: Arc::<str>::from(""),
         ifindex: -1,
     };
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -19245,10 +19258,10 @@ fn install8586(sessions: &mut SessionTable, key: &SessionKey, origin: SessionOri
     );
 }
 
-fn publish8586(shared: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>, key: &SessionKey) {
+fn publish8586(shared: &Arc<crate::afxdp::ShardedSharedSessions>, key: &SessionKey) {
     shared.lock().expect("shared sessions").insert(
         key.clone(),
-        SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+        SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
         decision: test_decision(),
         metadata: test_metadata(),
         leak_incarnation: 0,
@@ -19289,7 +19302,7 @@ fn publish8586(shared: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>, key
 /// origin test entirely — each reds a different line below.
 #[test]
 fn the_reconcile_sweeps_only_peer_synced_origins_8586() {
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let mut sessions = SessionTable::new();
 
     // Swept: shared authority arbitrates these and no longer holds them.
@@ -19353,7 +19366,7 @@ fn the_reconcile_sweeps_only_peer_synced_origins_8586() {
 /// delete the standby's whole synced table on the first refused delete.
 #[test]
 fn the_reconcile_keeps_a_peer_synced_entry_the_shared_map_still_holds_8586() {
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let mut sessions = SessionTable::new();
     let live = key8586(3001);
     let gone = key8586(3002);
@@ -19410,7 +19423,7 @@ fn only_a_refused_delete_moves_the_worker_epoch_8586() {
         let mut pending = worker_queue::lock_recover(&peers[0]);
         let queued = worker_queue::push_bounded(
             &mut pending,
-            WorkerCommand::UpsertSynced(SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key8586(4001),
+            WorkerCommand::UpsertSynced(SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key8586(4001),
             decision: test_decision(),
             metadata: test_metadata(),
             leak_incarnation: 0,
@@ -19485,7 +19498,7 @@ fn reconcile_cost_9327() {
         // FINDS NOTHING: every peer-synced session is still in the shared map,
         // so `stale` is empty and the sweep deletes nothing. This is the case
         // the dismissal called cheap.
-        let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let mut sessions = SessionTable::new();
         for i in 0..n {
             let k = key9327(i);
@@ -19505,7 +19518,7 @@ fn reconcile_cost_9327() {
     }
     for n in [16384usize, 60000] {
         // ALL-STALE: the shared map is empty, so every session is swept.
-        let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let mut sessions = SessionTable::new();
         for i in 0..n {
             install8586(&mut sessions, &key9327(i), SessionOrigin::SyncImport);
@@ -19544,7 +19557,7 @@ fn the_delete_drop_sweep_releases_the_swept_sessions_steering_claims_9560() {
         holder: SteeringHolder::Worker(0),
     };
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let mut sessions = SessionTable::new();
     let swept = key9327(1);
     let survivor = key9327(2);
@@ -19627,7 +19640,7 @@ fn key9327(i: usize) -> SessionKey {
 fn one_sweep_pass_is_bounded_by_the_budget_9327() {
     let n = super::DELETE_DROP_SWEEP_BUDGET * 40; // >> budget, so a whole-table
     // walk is plainly distinguishable
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let mut sessions = SessionTable::new();
     for i in 0..n {
         install8586(&mut sessions, &key9327(i), SessionOrigin::SyncImport);
@@ -19675,7 +19688,7 @@ fn one_sweep_pass_is_bounded_by_the_budget_9327() {
 #[test]
 fn the_budgeted_sweep_still_sweeps_everything_9327() {
     let n = super::DELETE_DROP_SWEEP_BUDGET * 7 + 13; // deliberately not a multiple
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let mut sessions = SessionTable::new();
     for i in 0..n {
         install8586(&mut sessions, &key9327(i), SessionOrigin::SyncImport);
@@ -19731,7 +19744,7 @@ fn the_budgeted_sweep_still_sweeps_everything_9327() {
 #[test]
 fn the_sweep_reuses_its_buffer_across_passes_9327() {
     let budget = super::DELETE_DROP_SWEEP_BUDGET;
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let mut sessions = SessionTable::new();
     // Slab slots are handed out in insert order, so the first window is all
     // STALE (absent from shared) and the later windows are all present.
@@ -19782,7 +19795,7 @@ fn the_sweep_reuses_its_buffer_across_passes_9327() {
 #[test]
 fn arming_restarts_an_in_flight_sweep_9327() {
     let n = super::DELETE_DROP_SWEEP_BUDGET * 4;
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let mut sessions = SessionTable::new();
     for i in 0..n {
         install8586(&mut sessions, &key9327(i), SessionOrigin::SyncImport);
@@ -19878,7 +19891,7 @@ fn delete_drop_sweep_releases_nat_before_a_still_queued_delete_synced_10288() {
     );
     // Shared authority has already dropped the session, so the sweep collects
     // this key — while its DeleteSynced sits QUEUED, accepted but undelivered.
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     assert!(
         shared_sessions.lock().expect("shared").is_empty(),
         "fixture: nothing in the shared map, so the entry is sweep-eligible"
@@ -20087,7 +20100,7 @@ fn delete_drop_sweep_releases_nat64_before_a_still_queued_delete_synced_14961() 
         0x10,
     ));
     // Shared authority has already dropped the session: sweep-eligible.
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
 
     let mut sweep = super::DeleteDropSweep::default();
     sweep.arm();
@@ -20182,7 +20195,7 @@ fn delete_drop_sweep_then_late_delete_preserves_replacement_nat64_port_14961() {
         PROTO_TCP,
         0x10,
     ));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let mut sweep = super::DeleteDropSweep::default();
     sweep.arm();
     let mut evicted = Vec::new();
@@ -20508,7 +20521,7 @@ fn drive_trunk_reply_9383(arrival_vlan: u16) -> (bool, usize) {
         dst_ip: reply_key.dst_ip,
         forward_key: reply_key.clone(),
     };
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -20673,7 +20686,7 @@ fn flush_session_deltas_update_syncs_without_an_rt_flow_create_9412() {
             8,
             crate::event_stream::DataplaneEventRateLimitConfig { events_per_second: 0, burst: 0, session_close_events_per_second: 0, session_close_burst: 0, session_create_events_per_second: 0, session_create_burst: 0 },
         );
-        let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -20832,7 +20845,7 @@ fn removing_a_displaced_session_keeps_the_survivors_shared_aliases_9679() {
             removed.key, survivor.key,
             "{label}: the pair must be two sessions"
         );
-        let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -21473,7 +21486,7 @@ fn synthesized_reverse_companion_converges_session_id_across_workers_14667() {
     {
         let forwarding = test_forwarding_state();
         let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
-        let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -21626,7 +21639,7 @@ fn synthesized_reverse_companion_converges_session_id_across_workers_14667() {
         let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
         // A peer forward import carrying the originating node's stable id.
         let forward_id: u64 = (7u64 << 48) | 0x14667;
-        let forward_entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
+        let forward_entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: test_key(),
         decision: test_decision(),
         metadata: test_metadata(),
         leak_incarnation: 0,
@@ -22748,7 +22761,7 @@ fn stale_replay_fence_drops_cross_generation_reuse_10620() {
 /// pins the R2 drop counter wiring (delta >= 1).
 #[test]
 fn prewarm_skips_stale_zone_entries_10612() {
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -22764,7 +22777,7 @@ fn prewarm_skips_stale_zone_entries_10612() {
     stale_metadata.ingress_zone = 9;
     stale_metadata.egress_zone = 10;
     stale_metadata.owner_rg_id = 1;
-    let stale = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: stale_key.clone(),
+    let stale = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: stale_key.clone(),
     decision: test_decision(),
     metadata: stale_metadata,
     leak_incarnation: 0,
@@ -22782,7 +22795,7 @@ fn prewarm_skips_stale_zone_entries_10612() {
     live_metadata.ingress_zone = 1;
     live_metadata.egress_zone = 2;
     live_metadata.owner_rg_id = 1;
-    let live = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: live_key.clone(),
+    let live = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: live_key.clone(),
     decision: test_decision(),
     metadata: live_metadata,
     leak_incarnation: 0,
@@ -22886,7 +22899,7 @@ fn promote_skips_republish_for_stale_zone_rows_10612() {
         },
         false,
     ));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -22942,7 +22955,7 @@ fn promote_skips_republish_for_stale_zone_rows_10612() {
 /// publish for purged rows) while counting the fence decision.
 #[test]
 fn republish_bpf_skips_stale_zone_rows_10612() {
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -22956,7 +22969,7 @@ fn republish_bpf_skips_stale_zone_rows_10612() {
     stale_metadata.ingress_zone = 9;
     stale_metadata.egress_zone = 10;
     stale_metadata.owner_rg_id = 1;
-    let stale = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: stale_key.clone(),
+    let stale = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: stale_key.clone(),
     decision: test_decision(),
     metadata: stale_metadata,
     leak_incarnation: 0,
@@ -23017,7 +23030,7 @@ fn materialize_stale_zone_shared_hit_returns_miss_10612() {
             forwarding_generation: ForwardingGenerationStamp::default(),
             aux: SessionLookupAux::unknown(),
         },
-        shared_entry: Some(SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+        shared_entry: Some(SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
         decision: test_decision(),
         metadata: stale_metadata,
         leak_incarnation: 0,
@@ -23411,7 +23424,7 @@ fn session_hit_reresolves_after_manager_replace_removes_snapshot_neighbor_12255(
         "#19034: the replace advances the shard of the snapshot-seeded key it withdrew"
     );
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -23512,7 +23525,7 @@ fn established_session_re_resolves_after_fib_generation_changes_11373() {
         PROTO_TCP,
         TCP_FLAG_ACK,
     ));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -23653,7 +23666,7 @@ fn established_session_re_resolves_discard_and_next_hop_changes_11373() {
         PROTO_TCP,
         TCP_FLAG_ACK,
     ));
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -24648,7 +24661,7 @@ fn worker_list_excludes_promoted_unbound_row_from_positional_matching_12072() {
 
     // Drive the production promotion transition: the origin flips to
     // SharedPromote while the unbound metadata is preserved.
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -24792,7 +24805,7 @@ fn session_upsert_fan_out_sheds_dead_sibling_12192() {
 #[test]
 fn across_scopes_absent_exact_key_uses_one_primary_index_probe_13078() {
     let mut sessions = SessionTable::new();
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let absent = test_key();
 
@@ -25172,7 +25185,7 @@ fn wrapper_drives_fabric_ingress_without_fabric_link_17063() {
             mac: [0xde, 0xad, 0xbe, 0xef, 0x80, 0x00],
         },
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -25631,7 +25644,7 @@ fn resync_and_promote_do_not_reemit_session_create_15126() {
                 session_create_burst: 0,
             },
         );
-        let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
         let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -26098,7 +26111,7 @@ fn prewarm_sharedpromote_nat_reservation_survives_15966r() {
     let wire_key = forward_wire_key(&orig_key, nat);
     let decision = SessionDecision { resolution: test_local_delivery_decision().resolution, nat, install_table_domain: 0, install_table_check: 0 };
     let metadata = test_metadata();
-    let mk = |origin: SessionOrigin| SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: wire_key.clone(), decision, metadata: metadata.clone(), leak_incarnation: 0, origin, protocol: PROTO_TCP, tcp_flags: 0x10, generation: 0, session_id: 4242, tcp_close_class: 0, tcp_handshake_state: 0, rev_packets: 0u64, fwd_packets: 0, pptp_call_ids: 0, source_nat_static: None, persistent_lease_hold: None
+    let mk = |origin: SessionOrigin| SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: wire_key.clone(), decision, metadata: metadata.clone(), leak_incarnation: 0, origin, protocol: PROTO_TCP, tcp_flags: 0x10, generation: 0, session_id: 4242, tcp_close_class: 0, tcp_handshake_state: 0, rev_packets: 0u64, fwd_packets: 0, pptp_call_ids: 0, source_nat_static: None, persistent_lease_hold: None
 };
     let mut sessions = SessionTable::new();
     let ha_state = BTreeMap::new();
@@ -26304,7 +26317,7 @@ fn rst_teardown_releases_nat_and_emits_close_15947() {
     let _ = sessions.drain_deltas(16);
     sessions.account_packet(&fwd_key, 111, TCP_FLAG_ACK, 3);
     sessions.account_packet(&rev_key, 222, TCP_FLAG_ACK, 0);
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -26443,7 +26456,7 @@ fn rst_teardown_reverse_only_survivor_15947() {
     sessions.delete(&fwd_key);
     assert!(sessions.entry_with_origin(&fwd_key).is_none());
     assert!(sessions.entry_with_origin(&rev_key).is_some());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -26873,7 +26886,7 @@ fn flush_open_fallback_depth_16627(
         interface: Arc::<str>::from(""),
         ifindex: -1,
     };
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -26935,7 +26948,7 @@ fn flush_open_with_provenance_16627(
         interface: Arc::<str>::from(""),
         ifindex: -1,
     };
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -27131,7 +27144,7 @@ fn command_export_echo_does_not_replay_after_streamed_close_17751() {
         crate::session::ExportProvenance::CommandExport(TOKEN),
     );
     let mut worker_lossless_wedged = false;
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -27245,7 +27258,7 @@ fn local_finder_reverse_install_preserves_snat_provenance_17080() {
     let now_secs = 1u64;
     let forwarding = test_forwarding_state();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();

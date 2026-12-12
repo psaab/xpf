@@ -306,7 +306,7 @@ fn split_redirected_frame(v6: bool, permit: Permit) -> Vec<u8> {
     meta.flow_dst_port = 443;
     let mut bindings = three_bindings();
     let mut sessions = SessionTable::new();
-    let shared = Arc::new(Mutex::new(FastMap::default()));
+    let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let (_batch, _dbg, egress) = txn_run_multi_binding_at_generations(
         &mut bindings, 0, &mut sessions, &forwarding, &ha_state, &frame, meta, &shared, 7, 1,
     );
@@ -355,7 +355,7 @@ fn owner_receives(frame: &[u8], v6: bool, permit: Permit, owner_active: bool) ->
     meta.flow_dst_port = 443;
     let mut bindings = three_bindings();
     let mut sessions = SessionTable::new();
-    let shared = Arc::new(Mutex::new(FastMap::default()));
+    let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let (_batch, dbg, _egress) = txn_run_multi_binding_at_generations(
         &mut bindings, 1, &mut sessions, &forwarding, &ha_state, frame, meta, &shared, 7, 1,
     );

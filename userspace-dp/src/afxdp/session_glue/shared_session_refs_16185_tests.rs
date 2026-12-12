@@ -138,7 +138,7 @@ fn shared_refs_maps_and_peer_queue_reach_promote_16185() {
     ));
     let _ = sessions.drain_deltas(16);
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -187,7 +187,7 @@ fn shared_refs_maps_and_peer_queue_reach_promote_16185() {
 
     // The shared maps in the bundle received the promoted entry.
     assert_eq!(
-        lock_shared_recover(&shared_sessions)
+        (shared_sessions).lock_recover_for_test()
             .get(&key)
             .map(|entry| entry.origin),
         Some(SessionOrigin::SharedPromote),
@@ -263,7 +263,7 @@ fn shared_refs_conntrack_v4_reaches_purge_16185() {
     ));
     let _ = sessions.drain_deltas(16);
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -272,7 +272,7 @@ fn shared_refs_conntrack_v4_reaches_purge_16185() {
         &shared_nat_sessions,
         &shared_forward_wire_sessions,
         &shared_owner_rg_indexes,
-        &SyncedSessionEntry {
+        &SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
             sibling_last_seen_ns: 0, last_served_ns: 0,
             key: wire_key.clone(),
             decision,
@@ -376,7 +376,7 @@ fn shared_refs_conntrack_v4_reaches_purge_16185() {
 /// cells 2 and 4.
 #[test]
 fn shared_refs_detached_is_no_conntrack_no_clock_16185() {
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -530,7 +530,7 @@ fn shared_refs_conntrack_v4_reaches_deferred_promotion_16185() {
     ));
     let _ = sessions.drain_deltas(16);
 
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -611,7 +611,7 @@ fn shared_refs_conntrack_v4_reaches_deferred_promotion_16185() {
          ConntrackFds.v4 (a v4/v6 transposition leaves it set)",
     );
     assert_eq!(
-        lock_shared_recover(&shared_sessions)
+        (shared_sessions).lock_recover_for_test()
             .get(&key)
             .map(|entry| entry.origin),
         Some(SessionOrigin::SharedPromote),

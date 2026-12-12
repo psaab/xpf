@@ -8,8 +8,15 @@
 use super::*;
 
 mod deferred_prewarm;
+mod shared_sweeper;
 mod state;
-pub(in crate::afxdp) use deferred_prewarm::{DeferredPrewarmExecutor, DeferredPrewarmJob};
+pub(in crate::afxdp) use deferred_prewarm::DeferredPrewarmExecutor;
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(in crate::afxdp) use deferred_prewarm::DeferredPrewarmJob;
+pub(in crate::afxdp) use shared_sweeper::{
+    SharedSessionSweeper, SharedSweepReport, sweep_shared_sessions_once_at,
+};
 mod counter_query;
 mod export;
 mod policy_capture;

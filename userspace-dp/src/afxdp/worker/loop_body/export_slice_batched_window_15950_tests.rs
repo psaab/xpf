@@ -217,8 +217,7 @@ fn batched_export_window_ships_only_last_rgs_under_last_token() {
     // Drive the REAL worker export slice with the drained window.
     let channel = RuntimeViewChannel::default();
     let shared_runtime = channel.reader();
-    let shared_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
-        Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
     let export_buffer = ExportBufferState::new();
     let session_export_ack = Arc::new(std::sync::atomic::AtomicU64::new(0));

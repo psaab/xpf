@@ -2476,15 +2476,7 @@ impl SessionTable {
     /// key, its reverse companion, or its NAT'd wire key — never `bare_tuple`.
     pub(crate) fn shared_established_for_wire_at(
         &self,
-        shared_sessions: &std::sync::Arc<
-            std::sync::Mutex<
-                std::collections::HashMap<
-                    SessionKey,
-                    crate::afxdp::SyncedSessionEntry,
-                    HotPathSeededState,
-                >,
-            >,
-        >,
+        shared_sessions: &std::sync::Arc<crate::afxdp::ShardedSharedSessions>,
         shared_forward_wire_sessions: &std::sync::Arc<
             std::sync::Mutex<
                 std::collections::HashMap<
@@ -2496,30 +2488,37 @@ impl SessionTable {
         >,
         wire_key: &SessionKey,
     ) -> bool {
-        // #16217 (fold B5): O(1) keyed gets only. A qualifying row is
-        // stored under `wire_key` itself, or under the canonical key
-        // whose forward-wire alias IS `wire_key`, or under the reverse
-        // companion whose wire form is `wire_key`. The pre-fold
-        // full-map scan derived companions from EVERY row's NAT to
-        // find those three shapes; keyed probing inverts it: a row
-        // under `wire_key` discloses its canonical key (`entry.key`,
-        // retained on alias slots) and its NAT, from which the
-        // canonical/reverse rows are fetched directly. FastMap
-        // iteration order never decides the answer.
         let established = crate::session::TcpHandshakeState::Established.to_wire();
-        for map in [shared_sessions, shared_forward_wire_sessions] {
-            let guard = crate::sync_util::lock_tolerant(map);
-            // Direct: a row stored under the wire tuple itself.
-            let direct = guard.get(wire_key);
-            if let Some(entry) = direct
-                && entry.tcp_handshake_state == established
+        // Probe `shared_sessions` one shard at a time (zero shard-to-shard nesting).
+        let shared_direct = shared_sessions.with_entry(wire_key, |entry| {
+            entry.map(|e| (e.tcp_handshake_state == established, e.key.clone(), e.decision.nat))
+        });
+        if let Some((is_est, canonical, nat)) = shared_direct {
+            if is_est {
+                return true;
+            }
+            if canonical != *wire_key
+                && shared_sessions
+                    .with_entry(&canonical, |e| e.is_some_and(|e| e.tcp_handshake_state == established))
             {
                 return true;
             }
-            // Alias: the row under the wire tuple retains the canonical
-            // key on `entry.key`; its canonical and reverse-companion
-            // rows may carry the Established wire.
-            let Some(probe) = direct else { continue };
+            let reverse_key = crate::session::reverse_session_key(&canonical, nat);
+            if shared_sessions
+                .with_entry(&reverse_key, |e| e.is_some_and(|e| e.tcp_handshake_state == established))
+            {
+                return true;
+            }
+        }
+        // Probe `shared_forward_wire_sessions` under its own brief lock.
+        let guard = crate::sync_util::lock_tolerant(shared_forward_wire_sessions);
+        let direct = guard.get(wire_key);
+        if let Some(entry) = direct
+            && entry.tcp_handshake_state == established
+        {
+            return true;
+        }
+        if let Some(probe) = direct {
             let canonical = probe.key.clone();
             let nat = probe.decision.nat;
             if let Some(entry) = guard.get(&canonical)
@@ -2533,8 +2532,6 @@ impl SessionTable {
             {
                 return true;
             }
-            // A reverse row stored under `wire_key` itself is the
-            // `direct` row above; nothing else can qualify.
         }
         false
     }

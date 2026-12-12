@@ -76,7 +76,7 @@ fn two_keyed_gre_tunnels_sharing_a_5_tuple_sync_as_two_sessions_7188() {
         .expect("shared synced sessions");
     let forward: Vec<_> = synced
         .iter()
-        .filter(|(key, _)| key.protocol == PROTO_GRE && !synced[key].metadata.is_reverse)
+        .filter(|(key, entry)| key.protocol == PROTO_GRE && !entry.metadata.is_reverse)
         .map(|(key, _)| key.discriminator)
         .collect();
     assert_eq!(
@@ -104,7 +104,7 @@ fn two_keyed_gre_tunnels_sharing_a_5_tuple_sync_as_two_sessions_7188() {
     // fail when the behaviour changes — in either direction.
     let reverse: Vec<_> = synced
         .iter()
-        .filter(|(key, _)| key.protocol == PROTO_GRE && synced[key].metadata.is_reverse)
+        .filter(|(key, entry)| key.protocol == PROTO_GRE && entry.metadata.is_reverse)
         .map(|(key, _)| key.discriminator)
         .collect();
     assert_eq!(

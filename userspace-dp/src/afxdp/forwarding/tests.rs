@@ -4995,7 +4995,7 @@ fn tcp_syn_session_miss_still_caches_ingress_local_delivery() {
 #[test]
 fn helper_local_session_on_miss_stays_out_of_shared_alias_maps() {
     let mut sessions = SessionTable::new();
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -5080,7 +5080,7 @@ fn helper_local_session_on_miss_stays_out_of_shared_alias_maps() {
 #[test]
 fn helper_local_session_on_miss_clears_stale_shared_aliases() {
     let mut sessions = SessionTable::new();
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -5122,7 +5122,7 @@ fn helper_local_session_on_miss_clears_stale_shared_aliases() {
     policy_counter_idx: 0,
     policy_counter: None,
     nat_scope_ifindex: None, };
-    let entry = SyncedSessionEntry { sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,  sibling_last_seen_ns: 0, last_served_ns: 0, key: key.clone(),
     decision,
     metadata: metadata.clone(),
     leak_incarnation: 0,
@@ -13166,7 +13166,7 @@ fn peer_owned_vip_local_delivery_gets_ifindex_15950() {
 fn local_miss_publishes_to_shared_15950() {
     // Reuse existing helper test shape via nat_snapshot state
     let mut sessions = SessionTable::new();
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -13205,7 +13205,7 @@ fn local_miss_publishes_to_shared_15950() {
 #[test]
 fn helper_fabric_punt_seed_stays_out_of_shared_15950() {
     let mut sessions = SessionTable::new();
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();

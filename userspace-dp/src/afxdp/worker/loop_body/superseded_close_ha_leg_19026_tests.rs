@@ -88,7 +88,7 @@ struct F1Worker {
     overflow: Vec<SessionDelta>,
     recycles: Vec<(u32, u64)>,
     wedged: bool,
-    shared_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: Arc<crate::afxdp::ShardedSharedSessions>,
     shared_nat: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_wire: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     indexes: SharedSessionOwnerRgIndexes,
@@ -124,7 +124,7 @@ impl F1Worker {
             overflow: Vec::new(),
             recycles: Vec::new(),
             wedged: false,
-            shared_sessions: Arc::new(Mutex::new(FastMap::default())),
+            shared_sessions: std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
             shared_nat: Arc::new(Mutex::new(FastMap::default())),
             shared_wire: Arc::new(Mutex::new(FastMap::default())),
             indexes: SharedSessionOwnerRgIndexes::default(),
@@ -340,7 +340,7 @@ impl F1Worker {
     }
 
     fn shared_id(&self, key: &SessionKey) -> Option<u64> {
-        crate::afxdp::shared_ops::lock_shared_recover(&self.shared_sessions)
+        (self.shared_sessions).lock_recover_for_test()
             .get(key)
             .map(|entry| entry.session_id)
     }

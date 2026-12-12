@@ -303,7 +303,7 @@ fn live_routed_snat_pair(forwarding: &ForwardingState, now_ns: u64) -> SessionTa
         policy_counter: None,
         nat_scope_ifindex: Some(LAN_IFINDEX),
     };
-    let synced_fwd = SyncedSessionEntry {
+    let synced_fwd = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0,
         last_served_ns: 0,
         key: fwd_key.clone(),
@@ -420,7 +420,7 @@ fn drive_packet_on_bindings(
     neighbor_generation: u64,
 ) -> PollOutcome {
     meta.config_generation = config_generation;
-    let shared = Arc::new(Mutex::new(FastMap::default()));
+    let shared = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let tx_before = [
         bindings[WAN]
             .live

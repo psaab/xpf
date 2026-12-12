@@ -420,7 +420,7 @@ fn a_wan_stored_row_and_the_replies_that_follow_19171() {
         "HEAL19171 step=demote stored=({:?}, egress {})",
         demoted.disposition, demoted.egress_ifindex
     );
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -1340,7 +1340,7 @@ fn forward_import(
         &forwarding,
         &ha,
         &matrix_neighbors(),
-        SyncedSessionEntry {
+        SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
             sibling_last_seen_ns: 0,
             last_served_ns: 0,
             key: key.clone(),
@@ -1729,7 +1729,7 @@ fn an_answer_on_the_withheld_rows_own_interface_is_adopted_19171() {
         &state,
         &wan_peer,
         &neighbors,
-        SyncedSessionEntry {
+        SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
             sibling_last_seen_ns: 0,
             last_served_ns: 0,
             key: key.clone(),

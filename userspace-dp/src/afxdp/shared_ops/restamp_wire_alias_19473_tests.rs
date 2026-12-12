@@ -106,7 +106,7 @@ pub(in crate::afxdp) fn before_wire_lock(
 }
 
 type Maps = (
-    Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    std::sync::Arc<crate::afxdp::ShardedSharedSessions>,
     Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     SharedSessionOwnerRgIndexes,
@@ -114,7 +114,7 @@ type Maps = (
 
 fn maps() -> Maps {
     (
-        Arc::new(Mutex::new(FastMap::default())),
+        std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
         Arc::new(Mutex::new(FastMap::default())),
         Arc::new(Mutex::new(FastMap::default())),
         SharedSessionOwnerRgIndexes::default(),
@@ -150,7 +150,7 @@ fn row(
     owner_rg_id: i32,
     is_reverse: bool,
 ) -> SyncedSessionEntry {
-    SyncedSessionEntry {
+    SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0,
         last_served_ns: 0,
         key: key.clone(),
@@ -264,7 +264,7 @@ fn restamp_concurrent_removal_never_resurrects_orphan_session_alias_19473() {
 
     // Concurrent removal tears down K1 while restamp is parked before the wire lock.
     remove_shared_session(&shared, &nat_map, &wire_map, &indexes, &k1);
-    assert!(!lock_shared_recover(&shared).contains_key(&k1));
+    assert!(!shared.lock_recover_for_test().contains_key(&k1));
     assert!(!lock_shared_recover(&wire_map).contains_key(&wire_key));
 
     // Release restamp thread and wait for completion.
@@ -340,7 +340,7 @@ fn restamp_concurrent_removal_never_resurrects_orphan_session_alias_19473() {
 
     // Final teardown leaves zero state behind.
     remove_shared_session(&shared, &nat_map, &wire_map, &indexes, &k2);
-    assert!(lock_shared_recover(&shared).is_empty());
+    assert!(shared.lock_recover_for_test().is_empty());
     assert!(lock_shared_recover(&wire_map).is_empty());
     assert_eq!(
         lock_shared_recover(&indexes.wire_ambiguities).wire_owner_entry_count(),

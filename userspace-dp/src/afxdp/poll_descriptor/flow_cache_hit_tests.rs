@@ -634,7 +634,7 @@ struct LiveCallSiteFixture {
     forwarding: ForwardingState,
     ha_state: BTreeMap<i32, HAGroupRuntime>,
     dynamic_neighbors: Arc<ShardedNeighborMap>,
-    shared_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_sessions: Arc<crate::afxdp::ShardedSharedSessions>,
     shared_nat_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: SharedSessionOwnerRgIndexes,
@@ -758,7 +758,7 @@ impl LiveCallSiteFixture {
             forwarding,
             ha_state: BTreeMap::new(),
             dynamic_neighbors: Arc::new(ShardedNeighborMap::default()),
-            shared_sessions: Arc::new(Mutex::new(FastMap::default())),
+            shared_sessions: std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
             shared_nat_sessions: Arc::new(Mutex::new(FastMap::default())),
             shared_forward_wire_sessions: Arc::new(Mutex::new(FastMap::default())),
             shared_owner_rg_indexes: SharedSessionOwnerRgIndexes::default(),
@@ -7075,7 +7075,7 @@ fn adopted_flow_survives_subsequent_packet_revalidation_16217() {
         install_table_domain: 0,
         install_table_check: 0,
     };
-    let entry = SyncedSessionEntry {
+    let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: wire_key.clone(),
         decision: synced_decision,
@@ -7111,7 +7111,7 @@ fn adopted_flow_survives_subsequent_packet_revalidation_16217() {
         persistent_lease_hold: None,
         source_nat_static: None,
     };
-    let shared_sessions = Arc::new(std::sync::Mutex::new(crate::afxdp::FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(std::sync::Mutex::new(crate::afxdp::FastMap::default()));
     let shared_forward_wire_sessions =
         Arc::new(std::sync::Mutex::new(crate::afxdp::FastMap::default()));
@@ -8075,7 +8075,7 @@ fn stage_hit_egress_rg_fence_and_nonowner_gate_16217() {
             PROTO_TCP,
             0x18,
         ));
-        let shared_sessions = Arc::new(std::sync::Mutex::new(crate::afxdp::FastMap::default()));
+        let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let shared_forward_wire_sessions =
             Arc::new(std::sync::Mutex::new(crate::afxdp::FastMap::default()));
         let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -8239,7 +8239,7 @@ fn gate_resolves_in_session_install_table_not_main_16217() {
         PROTO_TCP,
         0x18,
     ));
-    let shared_sessions = Arc::new(std::sync::Mutex::new(crate::afxdp::FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_forward_wire_sessions =
         Arc::new(std::sync::Mutex::new(crate::afxdp::FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();

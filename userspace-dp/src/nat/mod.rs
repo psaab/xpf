@@ -387,8 +387,8 @@ pub(crate) use allocator::allocator_capacity;
 pub(crate) use allocator::PAT_PORT_QUARANTINE_NS_FOR_TEST;
 pub(crate) use allocator::{
     DeterministicV4, DeterministicV6, MAX_NAT_HOLDER_WORKERS, MAX_PERSISTENT_NAT_LEASE_LIFETIME_NS,
-    MIN_PERSISTENT_NAT_LEASE_TIMEOUT_NS, NatHolder, PersistentInbound, PersistentLeaseHold,
-    PersistentLeaseOwner, PersistentSourceKey, PortAllocator, ReseedOutcome,
+    MIN_PERSISTENT_NAT_LEASE_TIMEOUT_NS, Nat64HolderSnapshot, NatHolder, PersistentInbound,
+    PersistentLeaseHold, PersistentLeaseOwner, PersistentSourceKey, PortAllocator, ReseedOutcome,
     SourceNatReservationSnapshot, DETERMINISTIC_NAT64_BIB_TIMEOUT_NS,
     deterministic_indices_v4,
 };
@@ -427,8 +427,8 @@ pub(crate) use source::{
     release_nat64_pool_port,
     acquire_recorded_persistent_inbound_hold, release_recorded_persistent_inbound_hold, release_source_nat_allocation_for_worker_with_hold,
     release_source_nat_allocation_for_worker_preserving_persistent_hold,
-    release_synced_source_nat_allocation_untracked_with_hold,
-    release_synced_source_nat_allocation_untracked_preserving_persistent_hold,
+    release_synced_source_nat_allocation_shared_authority_with_hold,
+    release_synced_source_nat_allocation_shared_authority_preserving_persistent_hold,
     rollback_recorded_persistent_inbound,
     release_synced_source_nat_allocation_untracked,
     check_nat64_pool_port_for_revalidation,
@@ -437,8 +437,9 @@ pub(crate) use source::{
     reserve_nat64_pool_port_for_revalidation,
     reserve_synced_source_nat_allocation_for_worker_preserving_persistent_hold,
     reserve_synced_source_nat_allocation_untracked_preserving_persistent_hold,
-    reserve_synced_source_nat_allocation_untracked_with_hold,
-    reserve_synced_source_nat_allocation_untracked_with_holder_snapshot_and_hold,
+    reserve_synced_source_nat_allocation_shared_authority_preserving_persistent_hold,
+    reserve_synced_source_nat_allocation_shared_authority_with_hold,
+    reserve_synced_source_nat_allocation_shared_authority_with_holder_snapshot_and_hold,
     persistent_inbound_hold_owner_for_synced,
     retained_pool_index_map_v4,
     rollback_source_nat_allocation_for_worker,

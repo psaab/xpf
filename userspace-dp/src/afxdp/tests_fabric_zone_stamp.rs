@@ -506,7 +506,7 @@ fn established_ri_snat_forward_11061(
     sessions.set_forwarding_revalidation_gen(7, 9);
     sessions.mark_source_nat_revalidated(&forward_key, Some(false));
 
-    let shared_entry = SyncedSessionEntry {
+    let shared_entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
         sibling_last_seen_ns: 0, last_served_ns: 0,
         key: forward_key,
     decision,
@@ -534,7 +534,7 @@ fn unique_established_ri_snat_reply_is_admitted_without_stamp_11061() {
     let now_secs = now_ns / 1_000_000_000;
     let (forwarding, mut sessions, shared_entry) = established_ri_snat_forward_11061(now_ns);
     let decision = shared_entry.decision;
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -694,7 +694,7 @@ fn unique_established_ri_snat_reply_is_admitted_without_stamp_11061() {
 /// #12257: the shared HA maps the session-miss resolver consults, empty
 /// until a cell publishes into them.
 struct SharedSessionMaps12257 {
-    sessions: Arc<Mutex<FastMap<crate::session::SessionKey, SyncedSessionEntry>>>,
+    sessions: Arc<crate::afxdp::ShardedSharedSessions>,
     nat_sessions: Arc<Mutex<FastMap<crate::session::SessionKey, SyncedSessionEntry>>>,
     forward_wire_sessions: Arc<Mutex<FastMap<crate::session::SessionKey, SyncedSessionEntry>>>,
     owner_rg_indexes: SharedSessionOwnerRgIndexes,
@@ -703,7 +703,7 @@ struct SharedSessionMaps12257 {
 impl SharedSessionMaps12257 {
     fn new() -> Self {
         Self {
-            sessions: Arc::new(Mutex::new(FastMap::default())),
+            sessions: std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new()),
             nat_sessions: Arc::new(Mutex::new(FastMap::default())),
             forward_wire_sessions: Arc::new(Mutex::new(FastMap::default())),
             owner_rg_indexes: SharedSessionOwnerRgIndexes::default(),
@@ -2993,13 +2993,13 @@ mod pressure_shed_matrix_17012 {
             PROTO_UDP,
             0,
         ));
-        let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let (victim_entry, victim_origin) = sessions
             .probe_with_origin(&victim_key)
             .expect("local victim session");
         shared_sessions.lock().expect("shared sessions").insert(
             victim_key.clone(),
-            crate::afxdp::SyncedSessionEntry {
+            crate::afxdp::SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
                 sibling_last_seen_ns: 0, last_served_ns: 0,
                 key: victim_key.clone(),
                 decision: victim_entry.decision,
@@ -3212,13 +3212,13 @@ mod pressure_shed_matrix_17012 {
             PROTO_TCP,
             TCP_FLAG_SYN,
         ));
-        let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
         let (victim_entry, victim_origin) = sessions
             .probe_with_origin(&victim_key)
             .expect("local opening victim");
         shared_sessions.lock().expect("shared sessions").insert(
             victim_key.clone(),
-            crate::afxdp::SyncedSessionEntry {
+            crate::afxdp::SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
                 sibling_last_seen_ns: 0, last_served_ns: 0,
                 key: victim_key.clone(),
                 decision: victim_entry.decision,
@@ -5282,7 +5282,7 @@ fn fabric_stamped_icmp_error_resolves_tenant_session_13647() {
     // through the matcher must select tenant-a; the physical fab0 ifindex
     // intentionally has no routing-domain mapping.
     let neighbors = Arc::new(ShardedNeighborMap::new());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let outcome = try_embedded_icmp_nat_match_from_frame_with_ingress_zone(
@@ -5422,7 +5422,7 @@ fn fabric_stamped_icmpv6_error_gates_nptv6_on_stamped_zone_13647() {
     ));
 
     let neighbors = Arc::new(ShardedNeighborMap::new());
-    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let icmp_match = try_embedded_icmp_nat_match_from_frame_with_ingress_zone(
@@ -6135,7 +6135,7 @@ fn ha_synced_reverse_sessions_impl_15958(
         (PROTO_TCP, 12345u16, 443u16, TCP_FLAG_ACK),
         (PROTO_ICMP, 0x1234u16, 0u16, 0u8),
     ] {
-        let entry = SyncedSessionEntry {
+        let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
             sibling_last_seen_ns: 0, last_served_ns: 0,
             key: crate::session::SessionKey {
             addr_family: libc::AF_INET as u8,
@@ -6454,7 +6454,7 @@ fn fw0_both_halves_sessions_15958b(forwarding: &ForwardingState, now_ns: u64) ->
         (PROTO_TCP, 12345u16, 443u16, TCP_FLAG_ACK),
         (PROTO_ICMP, 0x1234u16, 0u16, 0u8),
     ] {
-        let entry = SyncedSessionEntry {
+        let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
             sibling_last_seen_ns: 0, last_served_ns: 0,
             key: crate::session::SessionKey {
             addr_family: libc::AF_INET as u8,
@@ -7345,7 +7345,7 @@ fn fw0_both_halves_sessions_v6_15958b(forwarding: &ForwardingState, now_ns: u64)
         (PROTO_TCP, 12345u16, 443u16, TCP_FLAG_ACK),
         (PROTO_ICMPV6, 0x1234u16, 0u16, 0u8),
     ] {
-        let entry = SyncedSessionEntry {
+        let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
             sibling_last_seen_ns: 0, last_served_ns: 0,
             key: crate::session::SessionKey {
             addr_family: libc::AF_INET6 as u8,
@@ -7955,7 +7955,7 @@ fn fw0_both_halves_sessions_15958b_allow_unresolved_15958b(
         (PROTO_TCP, 12345u16, 443u16, TCP_FLAG_ACK),
         (PROTO_ICMP, 0x1234u16, 0u16, 0u8),
     ] {
-        let entry = SyncedSessionEntry {
+        let entry = SyncedSessionEntry { created_ns: 0, last_activity_ns: 0, first_held_ns: 0, expires_after_ns: 0, seen_rg_epoch: 0, materialized_workers: 0,
             sibling_last_seen_ns: 0, last_served_ns: 0,
             key: crate::session::SessionKey {
             addr_family: libc::AF_INET as u8,
