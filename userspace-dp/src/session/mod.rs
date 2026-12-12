@@ -4854,7 +4854,7 @@ impl SessionTable {
         if !self.forwarding_revalidation_gen.valid {
             return None;
         }
-        let entry = self.entry_by_key(key)?;
+        let entry = self.entry_by_key_quiet(key)?;
         (entry.source_nat_revalidated == Some(self.forwarding_revalidation_gen))
             .then_some((entry.decision.nat, entry.source_nat_static))
     }
@@ -4972,7 +4972,7 @@ impl SessionTable {
     /// `#10507 A1`'s fresh `Unvalidated` fail-closed fence (while leaving any
     /// `RecordedEgress -> Unvalidated` reset untouched).
     pub(crate) fn is_policy_revalidated_live_fresh(&self, key: &SessionKey) -> bool {
-        let Some(entry) = self.entry_by_key(key) else {
+        let Some(entry) = self.entry_by_key_quiet(key) else {
             return false;
         };
         matches!(
@@ -5649,6 +5649,31 @@ impl SessionTable {
         self.record_by_key_mut_with_handle(key).map(|(_, record)| record)
     }
 
+    /// #16223 / #18792: quiet mutable twin of `record_by_key_mut_with_handle`
+    /// for speculative companion lookups (e.g. folding a reverse packet onto a
+    /// local forward companion that may legitimately live only on another RSS
+    /// worker). A missing companion is not a lookup failure and must not
+    /// perturb the #7919 miss counters.
+    #[inline]
+    fn record_by_key_mut_with_handle_quiet(
+        &mut self,
+        key: &SessionKey,
+    ) -> Option<(usize, &mut SessionRecord)> {
+        let (handle, via_alias) = self.resolve_lookup_handle(key)?;
+        let handle = handle as usize;
+        let record = self.entries.get_mut(handle)?;
+        if !Self::lookup_record_matches_key(record, key, via_alias) {
+            return None;
+        }
+        Some((handle, record))
+    }
+
+    #[inline]
+    fn entry_by_key_mut_quiet(&mut self, key: &SessionKey) -> Option<&mut SessionEntry> {
+        self.record_by_key_mut_with_handle_quiet(key)
+            .map(|(_, record)| &mut record.entry)
+    }
+
     /// #7919 TEST SEAM: point `key` at `handle` in the key index, bypassing
     /// install.
     ///
@@ -5932,7 +5957,7 @@ impl SessionTable {
         };
         let matched_is_worker_replica = is_cross_worker_replica(matched, matched_entry);
         let publication = |key: &SessionKey, allow_unpromoted_companion: bool| {
-            self.entry_by_key(key).and_then(|entry| {
+            self.entry_by_key_quiet(key).and_then(|entry| {
                 if !entry.closing || entry.session_id == 0 {
                     return None;
                 }
@@ -7291,7 +7316,7 @@ impl SessionTable {
                         Some(entry) if entry.metadata.is_reverse => {
                             let forward_key = reverse_session_key(&matched_key, nat);
                             let forward_nat = self
-                                .entry_by_key(&forward_key)
+                                .entry_by_key_quiet(&forward_key)
                                 .map(|forward| forward.decision.nat)
                                 .unwrap_or(nat);
                             (forward_key, forward_nat)
@@ -7316,7 +7341,7 @@ impl SessionTable {
                     matched_key.clone()
                 };
                 let rev = self
-                    .entry_by_key(&fwd_key)
+                    .entry_by_key_quiet(&fwd_key)
                     .map(|fwd| fwd.counters.rev_packets)
                     .unwrap_or(0);
                 (fwd_key, rev.max(1))
@@ -7357,7 +7382,7 @@ impl SessionTable {
                 let handle = (fwd_hint_cell.unwrap().get() & 0x7fff_ffff) as usize;
                 self.entries.get_mut(handle).map(|r| (handle, r))
             } else {
-                let found = self.record_by_key_mut_with_handle(&fwd_key);
+                let found = self.record_by_key_mut_with_handle_quiet(&fwd_key);
                 if let (Some(cell), Some((fwd_handle, record))) = (fwd_hint_cell, found.as_ref())
                     && record.key == fwd_key
                     && !record.entry.metadata.is_reverse
@@ -7839,7 +7864,7 @@ impl SessionTable {
         let mut sibling_counter_target: Option<usize> = None;
         let mut first_non_tcp_reply_forward_key: Option<SessionKey> = None;
         let mut first_rev_pkt = false;
-        if let Some((fwd_handle, record)) = self.record_by_key_mut_with_handle(&fwd_key) {
+        if let Some((fwd_handle, record)) = self.record_by_key_mut_with_handle_quiet(&fwd_key) {
             let entry = &mut record.entry;
             let was_unreplied = entry.counters.rev_packets == 0;
             first_rev_pkt = was_unreplied;
@@ -8199,7 +8224,7 @@ impl SessionTable {
         stage_advancement_only: bool,
         shared_evidence: Option<NodeServedEvidence>,
     ) {
-        let Some(forward) = self.entry_by_key(forward_key) else {
+        let Some(forward) = self.entry_by_key_quiet(forward_key) else {
             return;
         };
         if forward.metadata.is_reverse {
@@ -8624,7 +8649,7 @@ impl SessionTable {
         let timeouts = self.timeouts;
         let mut rebucket = false;
         let mut evidence_changed = false;
-        if let Some(entry) = self.entry_by_key_mut(&companion_key) {
+        if let Some(entry) = self.entry_by_key_mut_quiet(&companion_key) {
             // #14630: a closing companion is never (re-)pended or promoted
             // by a SYN-ACK — it stays on its close window. The matched half
             // already refuses promotion once closing (lookup/update_session

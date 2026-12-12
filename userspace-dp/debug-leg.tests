@@ -2283,6 +2283,7 @@ xpf-userspace-dp	afxdp::tests_lazy_synced_sessions_18792::t4_control_plane_and_e
 xpf-userspace-dp	afxdp::tests_lazy_synced_sessions_18792::t5_first_packet_hitless_takeover_and_zero_bpf_under_shard_lock_18792
 xpf-userspace-dp	afxdp::tests_lazy_synced_sessions_18792::t6_hostile_review_invariants_18792
 xpf-userspace-dp	afxdp::tests_lazy_synced_sessions_18792::t7_phase2_primary_lazy_split_rss_and_aba_18792
+xpf-userspace-dp	afxdp::tests_lazy_synced_sessions_18792::t8_split_rss_failover_snat_shared_companion_and_zero_false_miss_18792
 xpf-userspace-dp	afxdp::tests_learned_route_asymmetry_19187::positive_controls_same_egress_standalone_and_session_import_19187
 xpf-userspace-dp	afxdp::tests_learned_route_asymmetry_19187::session_decision_size_unchanged_19187
 xpf-userspace-dp	afxdp::tests_martian_destination_11413::ordinary_unicast_destinations_still_transit_under_any_permit_11413
@@ -4747,6 +4748,7 @@ xpf-userspace-dp	session::tests::reverse_canonical_key_keeps_icmp_identifier_pos
 xpf-userspace-dp	session::tests::reverse_fragment_gate_requires_live_forward_nat_10130
 xpf-userspace-dp	session::tests::reverse_index_collision_is_not_attributed_6751
 xpf-userspace-dp	session::tests::reverse_match_key_zeroes_only_the_domain_7160
+xpf-userspace-dp	session::tests::reverse_only_worker_account_touch_and_probe_zero_false_lookup_miss_18792
 xpf-userspace-dp	session::tests::reverse_synack_after_established_does_not_repend_13677
 xpf-userspace-dp	session::tests::reverse_translated_1n_collision_preserves_displaced_alias
 xpf-userspace-dp	session::tests::reverse_translated_1n_delete_removes_specific_handle_not_the_key

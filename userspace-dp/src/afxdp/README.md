@@ -3111,31 +3111,41 @@ fails closed immediately. Pinned by `tests_demotion_window_fib_18637.rs`.
 
 A reverse hit whose forward companion this worker has not materialized
 (`SourceNatRevalidationTarget::NoLocalEntry`) can be judged on the forward row
-in the SHARED map (#18710, `shared_forward_companion_for_reverse_hit`). A
-fresh flow's first reply can reach a worker before it drains the creating
-worker's replica command. The sessionless arm, which fails closed without
-forward VLAN provenance, used to drop that reply; for TCP it is the SYN-ACK,
-so the connection waited a 1 s SYN retransmit.
+in the SHARED map (#18710 / #18792, `shared_forward_companion_for_reverse_hit`).
+Under #18710 (pre-fanout window for freshly created flows) and #18792 (lazy
+per-worker materialization for synced/promoted HA flows and local split-RSS
+flows), a reverse-only worker does not hold the forward row in its local
+`SessionTable`. The sessionless arm, which fails closed without
+`forward_ingress_vlan_id`, would otherwise drop that reply (for TCP SYN-ACK on
+fresh flows, and for every reverse packet on split-RSS HA-synced sessions after
+failover or RG move).
 
 The shared row is judged only when all four of these hold:
-- it is a forward row;
+- it is a forward row (`!metadata.is_reverse`);
 - its own translation maps back to this reply's reverse key. A shared row at
   the original tuple can belong to a newer flow with a different translation
   (the same client tuple reused), and a stale reverse row of the older flow
   must not be validated by it;
-- any shared reverse row and any local reverse row name this forward
-  incarnation by carrying its exact full session ID, including the worker
-  namespace. The owner and sibling replicas preserve that ID; equal counter
-  values from different workers cannot alias. A scoped delete uses the
-  reverse key plus that same identity. An initial reply with no reverse row
-  yet has no old incarnation to confuse with the shared forward row. This
-  prevents a new static-SNAT row from validating an old dynamic-SNAT reply;
-- this node created it. That means origin `ForwardFlow`, the slow-path
-  create, or `MissingNeighborSeed`, the same create committed before the
-  neighbor resolved and published to the shared map by #14661.
+- it carries a non-zero `session_id`, and any shared reverse row and any local
+  reverse row name this forward incarnation by carrying its exact full session
+  ID, including the worker namespace. The owner and sibling replicas preserve
+  that ID; equal counter values from different workers cannot alias. A scoped
+  delete uses the reverse key plus that same identity. An initial reply with no
+  reverse row yet has no old incarnation to confuse with the shared forward
+  row. This prevents a new static-SNAT row from validating an old dynamic-SNAT
+  reply;
+- it is an authoritative transit forward origin: local-create origins
+  (`ForwardFlow`, `MissingNeighborSeed`) or synced/promoted transit origins
+  (`SyncImport`, `SyncLiveness`, `SharedMaterialize`, `WorkerLocalImport`,
+  `SharedPromote`) whose authoritative forward row lives in `shared_sessions`
+  under #18792. For synced/promoted shared companions, `#16217`
+  `forward_established_with_traffic` parity is derived from the shared row's
+  lifecycle state (`tcp_close_class == 0`, established and not
+  handshake-pending, and `fwd_packets + rev_packets > 0 || last_served_ns > 0`),
+  while still revoking immediately on `InvalidNoLiveDynamicRules`,
+  `InvalidDynamicTranslationRebound`, `InvalidAllocationConflict`, or advanced
+  config generation.
 Every other origin keeps the sessionless arm:
-- the peer-synced set and `SharedPromote` carry a line imported from the
-  peer;
 - `FabricPuntSeed` is a local note of a flow whose authoritative session is
   the peer's;
 - `LocalMiss`, `ReverseFlow` and `TunOrigin` are not a transit flow this node

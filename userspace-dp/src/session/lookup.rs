@@ -2552,6 +2552,14 @@ impl SessionTable {
             .map(|entry| (entry.decision, entry.metadata.clone(), entry.origin))
     }
 
+    pub(crate) fn entry_with_origin_quiet(
+        &self,
+        key: &SessionKey,
+    ) -> Option<(SessionDecision, SessionMetadata, SessionOrigin)> {
+        self.entry_by_key_quiet(key)
+            .map(|entry| (entry.decision, entry.metadata.clone(), entry.origin))
+    }
+
     /// Zero-clone `(origin, closing, conntrack_state, session_id, handle)` query
     /// for conntrack refresh slices (#18530 / #19372 / #19318).
     #[inline]
@@ -2587,6 +2595,25 @@ impl SessionTable {
         ForwardingGenerationStamp,
     )> {
         self.entry_by_key(key).map(|entry| {
+            (
+                entry.decision,
+                entry.metadata.clone(),
+                entry.origin,
+                entry.forwarding_generation,
+            )
+        })
+    }
+
+    pub(crate) fn entry_with_origin_and_forwarding_generation_quiet(
+        &self,
+        key: &SessionKey,
+    ) -> Option<(
+        SessionDecision,
+        SessionMetadata,
+        SessionOrigin,
+        ForwardingGenerationStamp,
+    )> {
+        self.entry_by_key_quiet(key).map(|entry| {
             (
                 entry.decision,
                 entry.metadata.clone(),

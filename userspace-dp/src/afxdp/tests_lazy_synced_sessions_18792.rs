@@ -3447,3 +3447,578 @@ fn t7_phase2_primary_lazy_split_rss_and_aba_18792() {
         "T7 Part D: matching session_id must clear worker 1's materialized bit"
     );
 }
+
+// ---------------------------------------------------------------------------
+// T8: #18792 Split-RSS Hitless Failover SNAT Shared Companion & Zero False Miss
+// ---------------------------------------------------------------------------
+
+fn build_udp_v4_frame(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    dst_mac: [u8; 6],
+) -> Vec<u8> {
+    let mut frame = Vec::new();
+    super::write_eth_header(
+        &mut frame,
+        dst_mac,
+        [0xba, 0x86, 0xe9, 0xf6, 0x4b, 0xd5],
+        0,
+        0x0800,
+    );
+    let s = src.octets();
+    let d = dst.octets();
+    let payload = b"xpf-udp-probe!";
+    let udp_len = (8 + payload.len()) as u16;
+    let ip_len = 20u16 + udp_len;
+    frame.extend_from_slice(&[
+        0x45,
+        0x00,
+        (ip_len >> 8) as u8,
+        ip_len as u8,
+        0x00,
+        0x01,
+        0x00,
+        0x00,
+        64,
+        PROTO_UDP,
+        0x00,
+        0x00,
+        s[0],
+        s[1],
+        s[2],
+        s[3],
+        d[0],
+        d[1],
+        d[2],
+        d[3],
+    ]);
+    let ip_sum = crate::afxdp::checksum16(&frame[14..34]);
+    frame[24] = (ip_sum >> 8) as u8;
+    frame[25] = ip_sum as u8;
+    frame.extend_from_slice(&src_port.to_be_bytes());
+    frame.extend_from_slice(&dst_port.to_be_bytes());
+    frame.extend_from_slice(&udp_len.to_be_bytes());
+    frame.extend_from_slice(&0u16.to_be_bytes());
+    frame.extend_from_slice(payload);
+    frame
+}
+
+fn build_v4_packet_and_meta(
+    protocol: u8,
+    ingress_ifindex: i32,
+    ingress_vlan_id: u16,
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    sport: u16,
+    dport: u16,
+    dst_mac: [u8; 6],
+    config_generation: u64,
+) -> (Vec<u8>, crate::afxdp::UserspaceDpMeta) {
+    let (frame, tcp_flags, payload_offset) = if protocol == PROTO_TCP {
+        let f = crate::afxdp::tests_support::build_txn_tcp_syn_frame_v4(
+            src,
+            dst,
+            sport,
+            dport,
+            crate::tcp_flags::TCP_ACK,
+            dst_mac,
+        );
+        (f, crate::tcp_flags::TCP_ACK, 54u16)
+    } else {
+        let f = build_udp_v4_frame(src, dst, sport, dport, dst_mac);
+        (f, 0u8, 42u16)
+    };
+    let mut meta =
+        crate::afxdp::tests_support::txn_meta_v4(ingress_ifindex as u32, tcp_flags, frame.len() as u16);
+    meta.protocol = protocol;
+    meta.payload_offset = payload_offset;
+    meta.ingress_vlan_id = ingress_vlan_id;
+    meta.config_generation = config_generation;
+    crate::afxdp::tests_split_rg_failback_18531::set_flow(
+        &mut meta,
+        IpAddr::V4(src),
+        IpAddr::V4(dst),
+        sport,
+        dport,
+    );
+    (frame, meta)
+}
+
+#[test]
+fn t8_split_rss_failover_snat_shared_companion_and_zero_false_miss_18792() {
+    use crate::afxdp::tests_split_rg_failback_18531::{
+        LAN, LAN_HOST, LAN_IFINDEX, SNAT_IP, WAN, WAN_HOST, WAN_PARENT_IFINDEX, WAN_UNIT_IFINDEX,
+        bindings, fw1_owner_forwarding, owner_ha,
+    };
+    use crate::afxdp::tests_support::txn_run_multi_binding_with_shared_maps;
+
+    const POOL_CLIENT: Ipv4Addr = Ipv4Addr::new(10, 0, 61, 241);
+    const POOL_SNAT_IP: Ipv4Addr = Ipv4Addr::new(172, 16, 80, 7);
+    const LAN_DST_MAC: [u8; 6] = [0x02, 0xbf, 0x72, 0x16, 0x02, 0x03];
+    const WAN_DST_MAC: [u8; 6] = [0x02, 0xbf, 0x72, 0x16, 0x01, 0x01];
+
+    let mut base_forwarding = fw1_owner_forwarding();
+    for client in [LAN_HOST, POOL_CLIENT] {
+        base_forwarding
+            .neighbors
+            .entry((LAN_IFINDEX, IpAddr::V4(client)))
+            .or_insert(crate::afxdp::NeighborEntry {
+                mac: [0x10, 0x66, 0x6a, 0xfd, 0x4b, 0x5c],
+            });
+    }
+    let zones: rustc_hash::FxHashMap<String, u32> = base_forwarding
+        .zone_id_to_name
+        .iter()
+        .map(|(&id, name)| (name.clone(), id))
+        .collect();
+    let lan_zone_id = *zones.get("lan").expect("lan zone in fw1 snapshot");
+    let wan_zone_id = *zones.get("wan").expect("wan zone in fw1 snapshot");
+
+    let build_ha_request = |protocol: u8,
+                            client: Ipv4Addr,
+                            sport: u16,
+                            dport: u16,
+                            snat_ip: Ipv4Addr,
+                            snat_port: u16,
+                            session_id: u64,
+                            fwd_packets: u64,
+                            rev_packets: u64|
+     -> crate::protocol::SessionSyncRequest {
+        serde_json::from_value(serde_json::json!({
+            "operation": "upsert",
+            "addr_family": libc::AF_INET,
+            "protocol": protocol,
+            "src_ip": client.to_string(),
+            "dst_ip": WAN_HOST.to_string(),
+            "src_port": sport,
+            "dst_port": dport,
+            "ingress_zone_id": lan_zone_id,
+            "egress_zone_id": wan_zone_id,
+            "ingress_zone": "lan",
+            "egress_zone": "wan",
+            "ingress_ifindex": LAN_IFINDEX,
+            "ingress_vlan_id": 0,
+            "nat_scope_ifindex": LAN_IFINDEX,
+            "owner_rg_id": 1,
+            "egress_ifindex": WAN_UNIT_IFINDEX,
+            "tx_ifindex": WAN_PARENT_IFINDEX,
+            "tx_vlan_id": 80,
+            "next_hop": WAN_HOST.to_string(),
+            "neighbor_mac": "10:66:6a:8b:91:a4",
+            "src_mac": "02:bf:72:16:01:01",
+            "nat_src_ip": snat_ip.to_string(),
+            "nat_src_port": snat_port,
+            "source_nat_provenance": 1,
+            "session_id": session_id,
+            "generation": 1,
+            "tcp_handshake_state": if protocol == PROTO_TCP {
+                TcpHandshakeState::Established.to_wire()
+            } else {
+                0
+            },
+            "fwd_packets": fwd_packets,
+            "rev_packets": rev_packets,
+        }))
+        .expect("realistic HA SessionSyncRequest")
+    };
+
+    // --- Part A & Part B: Crash takeover split-RSS matrix ---
+    // Full matrix: (Interface SNAT, Pool SNAT) x (TCP, UDP) x
+    //   (W_rev hits BEFORE W_fwd [SyncImport, both zero & carried counters],
+    //    W_fwd promotes F to SharedPromote BEFORE W_rev hits).
+    let mut sid_counter = (1u64 << 63) | 0x18792_0000;
+    for (nat_label, client, snat_ip, snat_port_base) in [
+        ("interface", LAN_HOST, SNAT_IP, 42_000u16),
+        ("pool", POOL_CLIENT, POOL_SNAT_IP, 34_000u16),
+    ] {
+        for (proto_label, protocol) in [("tcp", PROTO_TCP), ("udp", PROTO_UDP)] {
+            for (phase_label, fwd_first, fwd_pkts, rev_pkts) in [
+                ("rev_before_fwd_zero_cnt", false, 0u64, 0u64),
+                ("rev_before_fwd_carried_cnt", false, 128u64, 64u64),
+                ("fwd_promotes_then_rev", true, 64u64, 32u64),
+            ] {
+                sid_counter += 1;
+                let sport = snat_port_base + (sid_counter as u16 & 0xff);
+                let snat_port = sport;
+                let dport = 5210u16;
+
+                let (coordinator, queues, _rx) = make_coordinator(6, base_forwarding.clone());
+                // Standby node imports synced session from peer (zero worker fan-out).
+                set_rgs(&coordinator, false, false);
+                let req = build_ha_request(
+                    protocol,
+                    client,
+                    sport,
+                    dport,
+                    snat_ip,
+                    snat_port,
+                    sid_counter,
+                    fwd_pkts,
+                    rev_pkts,
+                );
+                let entry = crate::server::helpers::build_synced_session_entry(&req, &zones, 0)
+                    .expect("build_synced_session_entry");
+                let fwd_key = entry.key.clone();
+                let rev_key = reverse_session_key(&fwd_key, entry.decision.nat);
+                assert_eq!(
+                    coordinator.upsert_synced_session(entry),
+                    SyncedImportOutcome::Applied,
+                    "{nat_label}/{proto_label}/{phase_label}: standby import applied"
+                );
+                assert!(
+                    queues.iter().all(|q| q.lock().unwrap().is_empty()),
+                    "{nat_label}/{proto_label}/{phase_label}: standby import has 0 worker fan-out"
+                );
+
+                // Crash takeover / planned RG1 move: activate RG1 + RG2 on fw1.
+                set_rgs(&coordinator, true, true);
+                let now_secs = crate::afxdp::monotonic_nanos() / 1_000_000_000;
+                let ha = owner_ha(now_secs);
+
+                let mut w_fwd = SessionTable::new();
+                w_fwd.set_session_id_namespace(1, 0);
+                w_fwd.set_forwarding_revalidation_gen(7, 9);
+                let mut w_rev = SessionTable::new();
+                w_rev.set_session_id_namespace(1, 4);
+                w_rev.set_forwarding_revalidation_gen(7, 9);
+
+                if fwd_first {
+                    let (fwd_frame, fwd_meta) = build_v4_packet_and_meta(
+                        protocol,
+                        LAN_IFINDEX,
+                        0,
+                        client,
+                        WAN_HOST,
+                        sport,
+                        dport,
+                        LAN_DST_MAC,
+                        7,
+                    );
+                    let mut b_fwd = bindings();
+                    let (_batch, dbg_fwd, _) = txn_run_multi_binding_with_shared_maps(
+                        &mut b_fwd,
+                        LAN,
+                        &mut w_fwd,
+                        &coordinator.forwarding,
+                        &ha,
+                        &fwd_frame,
+                        fwd_meta,
+                        &coordinator.sessions.synced,
+                        &coordinator.sessions.nat,
+                        &coordinator.sessions.forward_wire,
+                        &coordinator.sessions.owner_rg_indexes,
+                        7,
+                        0,
+                    );
+                    assert_eq!(
+                        dbg_fwd.snat_revoked_sessions, 0,
+                        "{nat_label}/{proto_label}/{phase_label}: W_fwd must not revoke"
+                    );
+                    assert_eq!(
+                        b_fwd[WAN].live.tx_packets.load(Ordering::Relaxed),
+                        1,
+                        "{nat_label}/{proto_label}/{phase_label}: W_fwd forwards to WAN"
+                    );
+                    assert_eq!(
+                        coordinator
+                            .sessions
+                            .synced
+                            .get_cloned(&fwd_key)
+                            .map(|e| e.origin),
+                        Some(SessionOrigin::SharedPromote),
+                        "{nat_label}/{proto_label}/{phase_label}: W_fwd promoted F to SharedPromote"
+                    );
+                } else {
+                    assert_eq!(
+                        coordinator
+                            .sessions
+                            .synced
+                            .get_cloned(&fwd_key)
+                            .map(|e| e.origin),
+                        Some(SessionOrigin::SyncImport),
+                        "{nat_label}/{proto_label}/{phase_label}: F is still SyncImport before W_fwd hits"
+                    );
+                }
+
+                // Now W_rev (which holds NO local forward row!) receives the WAN reply.
+                assert!(
+                    w_rev.entry_with_origin(&fwd_key).is_none(),
+                    "{nat_label}/{proto_label}/{phase_label}: W_rev has no local forward row"
+                );
+                let (rev_frame, rev_meta) = build_v4_packet_and_meta(
+                    protocol,
+                    WAN_UNIT_IFINDEX,
+                    80,
+                    WAN_HOST,
+                    snat_ip,
+                    dport,
+                    snat_port,
+                    WAN_DST_MAC,
+                    7,
+                );
+                let mut b_rev = bindings();
+                let (_batch, dbg_rev, _) = txn_run_multi_binding_with_shared_maps(
+                    &mut b_rev,
+                    WAN,
+                    &mut w_rev,
+                    &coordinator.forwarding,
+                    &ha,
+                    &rev_frame,
+                    rev_meta,
+                    &coordinator.sessions.synced,
+                    &coordinator.sessions.nat,
+                    &coordinator.sessions.forward_wire,
+                    &coordinator.sessions.owner_rg_indexes,
+                    7,
+                    4,
+                );
+                assert_eq!(
+                    dbg_rev.session_hit, 1,
+                    "{nat_label}/{proto_label}/{phase_label}: W_rev hits shared reverse"
+                );
+                assert_eq!(
+                    dbg_rev.snat_revoked_sessions, 0,
+                    "{nat_label}/{proto_label}/{phase_label}: P0 regression — W_rev MUST NOT StaleSourceNat-revoke split-RSS synced/promoted session"
+                );
+                assert_eq!(
+                    b_rev[LAN].live.tx_packets.load(Ordering::Relaxed),
+                    1,
+                    "{nat_label}/{proto_label}/{phase_label}: reply delivered to LAN"
+                );
+                assert!(
+                    w_rev.entry_with_origin(&rev_key).is_some(),
+                    "{nat_label}/{proto_label}/{phase_label}: W_rev lazily materialized reverse row"
+                );
+                if fwd_first {
+                    assert_eq!(
+                        w_rev.len(),
+                        1,
+                        "{nat_label}/{proto_label}/{phase_label}: when F was already SharedPromote on W_fwd, W_rev holds ONLY the reverse half"
+                    );
+                } else {
+                    assert_eq!(
+                        w_rev.len(),
+                        2,
+                        "{nat_label}/{proto_label}/{phase_label}: when F was still SyncImport, W_rev's post-gate promotion (#18552 B1) promotes both R and F"
+                    );
+                    assert_eq!(
+                        coordinator
+                            .sessions
+                            .synced
+                            .get_cloned(&fwd_key)
+                            .map(|e| e.origin),
+                        Some(SessionOrigin::SharedPromote),
+                        "{nat_label}/{proto_label}/{phase_label}: W_rev promoted F to SharedPromote in shared_sessions"
+                    );
+                }
+
+                // Second reply on W_rev (already materialized locally, still no local forward row)
+                // must also succeed with 0 snat_revoked and 0 false lookup_miss_no_handle!
+                let miss_before = w_rev.lookup_miss_counts().0;
+                let (rev_frame2, rev_meta2) = build_v4_packet_and_meta(
+                    protocol,
+                    WAN_UNIT_IFINDEX,
+                    80,
+                    WAN_HOST,
+                    snat_ip,
+                    dport,
+                    snat_port,
+                    WAN_DST_MAC,
+                    7,
+                );
+                let mut b_rev2 = bindings();
+                let (_batch2, dbg_rev2, _) = txn_run_multi_binding_with_shared_maps(
+                    &mut b_rev2,
+                    WAN,
+                    &mut w_rev,
+                    &coordinator.forwarding,
+                    &ha,
+                    &rev_frame2,
+                    rev_meta2,
+                    &coordinator.sessions.synced,
+                    &coordinator.sessions.nat,
+                    &coordinator.sessions.forward_wire,
+                    &coordinator.sessions.owner_rg_indexes,
+                    7,
+                    4,
+                );
+                assert_eq!(
+                    dbg_rev2.snat_revoked_sessions, 0,
+                    "{nat_label}/{proto_label}/{phase_label}: second reply on W_rev must not revoke"
+                );
+                assert_eq!(
+                    b_rev2[LAN].live.tx_packets.load(Ordering::Relaxed),
+                    1,
+                    "{nat_label}/{proto_label}/{phase_label}: second reply delivered to LAN"
+                );
+                assert_eq!(
+                    w_rev.lookup_miss_counts().0 - miss_before,
+                    0,
+                    "{nat_label}/{proto_label}/{phase_label}: reverse-only hit must produce 0 false lookup_miss_no_handle"
+                );
+            }
+        }
+    }
+
+    // --- Part C: #16217 established-with-traffic parity & Negative Controls ---
+    // 1. Withdrawn SNAT rules MUST STILL revoke on BOTH SyncImport and SharedPromote
+    //    (even when established with carried traffic!).
+    for (label, promote_first) in [("sync_import", false), ("shared_promote", true)] {
+        sid_counter += 1;
+        let sport = 43_100 + (sid_counter as u16 & 0xff);
+        let (coordinator, _queues, _rx) = make_coordinator(6, base_forwarding.clone());
+        set_rgs(&coordinator, false, false);
+        let req = build_ha_request(
+            PROTO_TCP,
+            LAN_HOST,
+            sport,
+            5210,
+            SNAT_IP,
+            sport,
+            sid_counter,
+            500,
+            400,
+        );
+        let entry = crate::server::helpers::build_synced_session_entry(&req, &zones, 0)
+            .expect("build_synced_session_entry");
+        let fwd_key = entry.key.clone();
+        assert_eq!(
+            coordinator.upsert_synced_session(entry),
+            SyncedImportOutcome::Applied
+        );
+        set_rgs(&coordinator, true, true);
+        if promote_first {
+            coordinator.sessions.synced.with_entry_mut(&fwd_key, |e| {
+                if let Some(row) = e {
+                    row.origin = SessionOrigin::SharedPromote;
+                }
+            });
+        }
+        let mut withdrawn = base_forwarding.clone();
+        withdrawn.source_nat_rules.clear();
+        let now_secs = crate::afxdp::monotonic_nanos() / 1_000_000_000;
+        let ha = owner_ha(now_secs);
+        let mut w_rev = SessionTable::new();
+        w_rev.set_session_id_namespace(1, 4);
+        w_rev.set_forwarding_revalidation_gen(8, 9);
+        let (rev_frame, rev_meta) = build_v4_packet_and_meta(
+            PROTO_TCP,
+            WAN_UNIT_IFINDEX,
+            80,
+            WAN_HOST,
+            SNAT_IP,
+            5210,
+            sport,
+            WAN_DST_MAC,
+            8,
+        );
+        let mut b_rev = bindings();
+        let (_batch, dbg_rev, _) = txn_run_multi_binding_with_shared_maps(
+            &mut b_rev,
+            WAN,
+            &mut w_rev,
+            &withdrawn,
+            &ha,
+            &rev_frame,
+            rev_meta,
+            &coordinator.sessions.synced,
+            &coordinator.sessions.nat,
+            &coordinator.sessions.forward_wire,
+            &coordinator.sessions.owner_rg_indexes,
+            8,
+            4,
+        );
+        assert_eq!(
+            dbg_rev.snat_revoked_sessions, 1,
+            "negative control ({label}): withdrawn SNAT rules MUST still revoke"
+        );
+        assert_eq!(
+            b_rev[LAN].live.tx_packets.load(Ordering::Relaxed),
+            0,
+            "negative control ({label}): withdrawn reply must be dropped"
+        );
+    }
+
+    // 2. #16217 parity: established SyncImport with carried counters vs zero counters
+    //    under a non-withdrawal FIB-only egress mismatch (unmapped egress_ifindex = 999).
+    for (label, fwd_pkts, rev_pkts, want_revoked, want_tx) in [
+        ("established_with_traffic_declines", 720_449u64, 61_823u64, 0u64, 1u64),
+        ("trafficless_revokes", 0u64, 0u64, 1u64, 0u64),
+    ] {
+        sid_counter += 1;
+        let sport = 43_500 + (sid_counter as u16 & 0xff);
+        let (coordinator, _queues, _rx) = make_coordinator(6, base_forwarding.clone());
+        set_rgs(&coordinator, false, false);
+        let req = build_ha_request(
+            PROTO_TCP,
+            LAN_HOST,
+            sport,
+            5210,
+            SNAT_IP,
+            sport,
+            sid_counter,
+            fwd_pkts,
+            rev_pkts,
+        );
+        let entry = crate::server::helpers::build_synced_session_entry(&req, &zones, 0)
+            .expect("build_synced_session_entry");
+        let fwd_key = entry.key.clone();
+        assert_eq!(
+            coordinator.upsert_synced_session(entry),
+            SyncedImportOutcome::Applied
+        );
+        // Simulate unmapped/stale FIB egress on the shared forward row (not rule withdrawal),
+        // with no #19187 peer_egress_ifindex fallback so #16217 alone decides.
+        coordinator.sessions.synced.with_entry_mut(&fwd_key, |e| {
+            if let Some(row) = e {
+                row.decision.resolution.egress_ifindex = 999;
+                row.decision.resolution.tx_ifindex = 999;
+                row.metadata.peer_egress_ifindex = None;
+            }
+        });
+        set_rgs(&coordinator, true, true);
+        let now_secs = crate::afxdp::monotonic_nanos() / 1_000_000_000;
+        let ha = owner_ha(now_secs);
+        let mut w_rev = SessionTable::new();
+        w_rev.set_session_id_namespace(1, 4);
+        w_rev.set_forwarding_revalidation_gen(7, 9);
+        let (rev_frame, rev_meta) = build_v4_packet_and_meta(
+            PROTO_TCP,
+            WAN_UNIT_IFINDEX,
+            80,
+            WAN_HOST,
+            SNAT_IP,
+            5210,
+            sport,
+            WAN_DST_MAC,
+            7,
+        );
+        let mut b_rev = bindings();
+        let (_batch, dbg_rev, _) = txn_run_multi_binding_with_shared_maps(
+            &mut b_rev,
+            WAN,
+            &mut w_rev,
+            &coordinator.forwarding,
+            &ha,
+            &rev_frame,
+            rev_meta,
+            &coordinator.sessions.synced,
+            &coordinator.sessions.nat,
+            &coordinator.sessions.forward_wire,
+            &coordinator.sessions.owner_rg_indexes,
+            7,
+            4,
+        );
+        assert_eq!(
+            dbg_rev.snat_revoked_sessions, want_revoked,
+            "#16217 shared parity ({label}): unexpected revocation outcome"
+        );
+        assert_eq!(
+            b_rev[LAN].live.tx_packets.load(Ordering::Relaxed),
+            want_tx,
+            "#16217 shared parity ({label}): unexpected LAN tx count"
+        );
+    }
+}

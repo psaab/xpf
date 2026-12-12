@@ -346,24 +346,85 @@ fn first_reply_with_no_companion_anywhere_still_revokes_18710() {
     }
 }
 
-/// Control: a PEER-SYNCED shared companion carries the peer's line, so the
-/// shared judgment does not apply to it and the sessionless arm decides, as
-/// before.
+/// #18710 / #18792: a synced/promoted shared forward companion IS the
+/// authoritative companion under lazy per-worker materialization, so a valid
+/// translation is judged from `shared_sessions` and delivered, while a
+/// withdrawn SNAT rule STILL revokes even on a `SyncImport`/`SharedPromote`
+/// shared companion.
 #[test]
 fn first_reply_with_a_peer_synced_shared_companion_keeps_the_old_arm_18710() {
-    let (_, reply, _, _) = first_reply_with(IFACE_CLIENT, true, |shared, key| {
-        if let Some(entry) = shared.get_mut(key) {
-            entry.origin = SessionOrigin::SyncImport;
+    for (label, origin) in [
+        ("sync_import", SessionOrigin::SyncImport),
+        ("sync_liveness", SessionOrigin::SyncLiveness),
+        ("shared_materialize", SessionOrigin::SharedMaterialize),
+        ("worker_local_import", SessionOrigin::WorkerLocalImport),
+        ("shared_promote", SessionOrigin::SharedPromote),
+    ] {
+        let (_, reply, _, _) = first_reply_with(IFACE_CLIENT, true, |shared, key| {
+            if let Some(entry) = shared.get_mut(key) {
+                entry.origin = origin;
+            }
+        });
+        assert_eq!(
+            reply.session_hit, 1,
+            "{label}: the reply hits the shared reverse row"
+        );
+        assert_eq!(
+            (reply.snat_revoked, reply.closes),
+            (0, 0),
+            "{label}: synced/promoted shared companion is judged from shared_sessions under #18792"
+        );
+        assert_eq!(reply.tx, [0, 0, 1], "{label}: reply is delivered to LAN");
+    }
+    // Negative control: withdrawing SNAT rules MUST STILL revoke even when the
+    // shared forward companion is `SyncImport` or `SharedPromote` (including
+    // established traffic-carrying rows).
+    for (label, origin) in [
+        ("sync_import_withdrawn", SessionOrigin::SyncImport),
+        ("shared_promote_withdrawn", SessionOrigin::SharedPromote),
+    ] {
+        let mut forwarding = fw1_owner_forwarding();
+        forwarding
+            .neighbors
+            .entry((LAN_IFINDEX, IpAddr::V4(IFACE_CLIENT)))
+            .or_insert(NeighborEntry {
+                mac: [0x10, 0x66, 0x6a, 0xfd, 0x4b, 0x5c],
+            });
+        let mut withdrawn = forwarding.clone();
+        withdrawn.source_nat_rules.clear();
+        let now_secs = monotonic_nanos() / 1_000_000_000;
+        let ha = owner_ha(now_secs);
+        let shared = Shared::new();
+        let mut a = SessionTable::new();
+        a.set_forwarding_revalidation_gen(7, 9);
+        let (frame, meta) = lan_syn(IFACE_CLIENT);
+        poll(&mut a, &shared, &forwarding, &ha, LAN, &frame, meta);
+        let mut key = forward_key();
+        key.src_ip = IpAddr::V4(IFACE_CLIENT);
+        key.dst_port = 5210;
+        let (decision, _, _) = a.entry_with_origin(&key).expect("fixture: forward row");
+        let IpAddr::V4(translated) = decision.nat.rewrite_src.expect("translated") else {
+            panic!("v4")
+        };
+        let port = decision.nat.rewrite_src_port.unwrap_or(SPORT);
+        {
+            let mut map = shared.sessions.lock().unwrap();
+            let entry = map.get_mut(&key).expect("shared forward row");
+            entry.origin = origin;
+            entry.tcp_handshake_state = crate::session::TcpHandshakeState::Established.to_wire();
+            entry.fwd_packets = 10;
+            entry.rev_packets = 10;
         }
-    });
-    assert_eq!(
-        reply.session_hit, 1,
-        "the reply hits the shared reverse row"
-    );
-    assert_eq!(
-        reply.snat_revoked, 1,
-        "the peer-synced companion is not judged from the shared map"
-    );
+        let mut b = SessionTable::new();
+        b.set_forwarding_revalidation_gen(8, 9);
+        let (frame, meta) = wan_syn_ack(translated, port);
+        let reply = poll_at(&mut b, &shared, &withdrawn, &ha, WAN, &frame, meta, 8);
+        assert_eq!(
+            reply.snat_revoked, 1,
+            "{label}: withdrawn SNAT rule MUST still revoke on {origin:?} shared companion"
+        );
+        assert_eq!(reply.tx, [0, 0, 0], "{label}: reply must be dropped");
+    }
 }
 
 /// Characterization (printed, not asserted): the outcome matrix the #18710
@@ -690,27 +751,94 @@ fn old_dynamic_reverse_does_not_borrow_same_tuple_static_forward_18710() {
     assert_eq!(reply.tx, [0, 0, 0], "B drops the stale reply");
 }
 
-/// Review fold (AC #2, predicate breadth): only a forward row this node
-/// CREATED is judged from the shared map — `ForwardFlow` or
-/// `MissingNeighborSeed`. Every other origin, and a reverse row, keeps the
-/// sessionless arm.
+/// Review fold (AC #2, predicate breadth) + #18792 lazy synced/promoted
+/// materialization: authoritative forward transit origins (`ForwardFlow`,
+/// `MissingNeighborSeed`, `SyncImport`, `SyncLiveness`, `SharedMaterialize`,
+/// `WorkerLocalImport`, `SharedPromote`) are judged from the shared map.
+/// Non-transit / peer-punt / reverse / zero-id rows (`FabricPuntSeed`,
+/// `LocalMiss`, `TunOrigin`, `ReverseFlow`, `is_reverse == true`,
+/// `session_id == 0`) strictly stay on the fail-closed sessionless arm.
 #[test]
 fn first_reply_judges_only_creating_flow_origins_18710() {
-    let cases: [(&str, SessionOrigin, bool, u64); 8] = [
-        ("forward_flow", SessionOrigin::ForwardFlow, false, 0),
-        ("missing_neighbor_seed", SessionOrigin::MissingNeighborSeed, false, 0),
-        ("shared_promote", SessionOrigin::SharedPromote, false, 1),
-        ("fabric_punt_seed", SessionOrigin::FabricPuntSeed, false, 1),
-        ("local_miss", SessionOrigin::LocalMiss, false, 1),
-        ("tun_origin", SessionOrigin::TunOrigin, false, 1),
-        ("reverse_flow", SessionOrigin::ReverseFlow, false, 1),
-        ("forward_flow marked reverse", SessionOrigin::ForwardFlow, true, 1),
+    let cases: [(&str, SessionOrigin, bool, bool, u64); 15] = [
+        ("forward_flow", SessionOrigin::ForwardFlow, false, false, 0),
+        (
+            "missing_neighbor_seed",
+            SessionOrigin::MissingNeighborSeed,
+            false,
+            false,
+            0,
+        ),
+        ("sync_import", SessionOrigin::SyncImport, false, false, 0),
+        ("sync_liveness", SessionOrigin::SyncLiveness, false, false, 0),
+        (
+            "shared_materialize",
+            SessionOrigin::SharedMaterialize,
+            false,
+            false,
+            0,
+        ),
+        (
+            "worker_local_import",
+            SessionOrigin::WorkerLocalImport,
+            false,
+            false,
+            0,
+        ),
+        (
+            "shared_promote",
+            SessionOrigin::SharedPromote,
+            false,
+            false,
+            0,
+        ),
+        (
+            "fabric_punt_seed",
+            SessionOrigin::FabricPuntSeed,
+            false,
+            false,
+            1,
+        ),
+        ("local_miss", SessionOrigin::LocalMiss, false, false, 1),
+        ("tun_origin", SessionOrigin::TunOrigin, false, false, 1),
+        ("reverse_flow", SessionOrigin::ReverseFlow, false, false, 1),
+        (
+            "forward_flow marked reverse",
+            SessionOrigin::ForwardFlow,
+            true,
+            false,
+            1,
+        ),
+        (
+            "sync_import marked reverse",
+            SessionOrigin::SyncImport,
+            true,
+            false,
+            1,
+        ),
+        (
+            "shared_promote marked reverse",
+            SessionOrigin::SharedPromote,
+            true,
+            false,
+            1,
+        ),
+        (
+            "sync_import zero session_id",
+            SessionOrigin::SyncImport,
+            false,
+            true,
+            1,
+        ),
     ];
-    for (label, origin, is_reverse, revoked) in cases {
+    for (label, origin, is_reverse, zero_session_id, revoked) in cases {
         let (_, reply, _, _) = first_reply_with(IFACE_CLIENT, true, |shared, key| {
             let entry = shared.get_mut(key).expect("fixture: shared forward row");
             entry.origin = origin;
             entry.metadata.is_reverse = is_reverse;
+            if zero_session_id {
+                entry.session_id = 0;
+            }
         });
         assert_eq!(reply.session_hit, 1, "{label}: the reply hits");
         assert_eq!(reply.snat_revoked, revoked, "{label}");

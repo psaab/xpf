@@ -1340,7 +1340,9 @@ fn selector_provenance_absent(
 
 /// The judged forward pair, as `source_nat_revocation_on_session_hit_with_ingress`
 /// builds it: key, decision, metadata, origin, the local canonical key to
-/// tear down (`None` when there is no local row), stored static provenance.
+/// tear down (`None` when there is no local row), stored static provenance,
+/// and whether the shared forward row itself satisfies `#16217`
+/// `forward_established_with_traffic` semantics.
 type JudgedForward = (
     SessionKey,
     SessionDecision,
@@ -1348,17 +1350,18 @@ type JudgedForward = (
     SessionOrigin,
     Option<SessionKey>,
     Option<bool>,
+    bool,
 );
 
-/// #18710: the forward companion of a reverse hit that this worker has not
-/// materialized yet, taken from the SHARED map.
+/// #18710 / #18792: the forward companion of a reverse hit that this worker has
+/// not materialized locally, taken from the SHARED map.
 ///
-/// A fresh flow's first reply can reach a worker before that worker has
-/// drained the creating worker's replica command: the forward row is in the
-/// shared map but not in this table, `source_nat_revalidation_target` answers
-/// `NoLocalEntry`, and the sessionless arm fails closed (a locally created
-/// reverse row carries no forward VLAN provenance) and drops the reply. For
-/// TCP that is the SYN-ACK, so the connection waits a 1 s SYN retransmit.
+/// Under #18710 (pre-fanout window for freshly created flows) and #18792 (lazy
+/// per-worker materialization for both synced/promoted HA flows and local
+/// split-RSS flows), a reverse-only worker holds no local forward row:
+/// `source_nat_revalidation_target` answers `NoLocalEntry`, and the sessionless
+/// arm would fail closed (locally created and HA-synced reverse rows carry no
+/// `forward_ingress_vlan_id`) and drop every reverse packet.
 /// Judge the shared forward row instead, exactly as a local companion is
 /// judged, only when ALL of these hold; otherwise the sessionless arm decides,
 /// as before:
@@ -1367,21 +1370,20 @@ type JudgedForward = (
 ///   reverse key. A shared row at the original tuple can belong to a newer
 ///   flow with a different translation (the same client tuple reused); a
 ///   stale reverse row of the older flow must not be validated by it;
-/// - it is THIS reverse row's incarnation: any shared reverse row at the reply
-///   key and any reverse row already held locally must carry the full session
-///   ID of this forward. The worker namespace is part of that ID, so distinct
-///   workers' same-counter flows cannot alias. A reply with no reverse row yet
-///   has no old incarnation to confuse with the shared forward row.
-///   Tuple equality alone would let a new static forward row validate an old
-///   dynamic reverse row at the same translated tuple, bypassing the
-///   stored-provenance guard in `source_nat_translation_still_valid`;
-/// - this node created it: origin `ForwardFlow` (the slow-path create) or
-///   `MissingNeighborSeed` (the same create committed before the neighbor
-///   resolved, published to the shared map by #14661 so a reply on another
-///   queue finds it). Both carry the flow's own translation and this node's
-///   line. Every other origin keeps the old arm: the peer-synced set
-///   (`SyncImport`/`SyncLiveness`/`SharedMaterialize`/`WorkerLocalImport`)
-///   and `SharedPromote` carry a line imported from the peer;
+/// - it is THIS reverse row's incarnation: `entry.session_id != 0`, and any
+///   shared reverse row at the reply key and any reverse row already held
+///   locally must carry the full session ID of this forward. The worker
+///   namespace is part of that ID, so distinct workers' same-counter flows
+///   cannot alias. A reply with no reverse row yet has no old incarnation to
+///   confuse with the shared forward row. Tuple equality alone would let a
+///   new static forward row validate an old dynamic reverse row at the same
+///   translated tuple, bypassing the stored-provenance guard in
+///   `source_nat_translation_still_valid`;
+/// - it is an authoritative transit forward origin: local-create origins
+///   (`ForwardFlow`, `MissingNeighborSeed`) or synced/promoted transit origins
+///   (`SyncImport`, `SyncLiveness`, `SharedMaterialize`, `WorkerLocalImport`,
+///   `SharedPromote`) whose authoritative forward row lives in `shared_sessions`
+///   under #18792. Every other origin keeps the sessionless arm:
 ///   `FabricPuntSeed` is a local note of a flow whose authoritative session
 ///   is the peer's; `LocalMiss`, `ReverseFlow` and `TunOrigin` are not a
 ///   transit flow this node translated.
@@ -1399,7 +1401,13 @@ fn shared_forward_companion_for_reverse_hit(
         if entry.metadata.is_reverse
             || !matches!(
                 entry.origin,
-                SessionOrigin::ForwardFlow | SessionOrigin::MissingNeighborSeed
+                SessionOrigin::ForwardFlow
+                    | SessionOrigin::MissingNeighborSeed
+                    | SessionOrigin::SyncImport
+                    | SessionOrigin::SyncLiveness
+                    | SessionOrigin::SharedMaterialize
+                    | SessionOrigin::WorkerLocalImport
+                    | SessionOrigin::SharedPromote
             )
         {
             return None;
@@ -1421,6 +1429,24 @@ fn shared_forward_companion_for_reverse_hit(
         {
             return None;
         }
+        // #18792 / #16217: mirror `SessionTable::forward_established_with_traffic`
+        // for lazily-materialized synced/promoted forward rows that live only in
+        // `shared_sessions` (never for fresh local creates, which carry a local
+        // creation epoch on the creating worker).
+        let shared_forward_established_with_traffic = !matches!(
+            entry.origin,
+            SessionOrigin::ForwardFlow | SessionOrigin::MissingNeighborSeed
+        ) && entry.tcp_close_class == 0
+            && if entry.protocol == crate::ip_proto::PROTO_TCP {
+                matches!(
+                    crate::session::TcpHandshakeState::from_wire(entry.tcp_handshake_state),
+                    Some(crate::session::TcpHandshakeState::Established) | None
+                )
+            } else {
+                entry.metadata.inactivity_timeout_ns.is_none() || entry.rev_packets > 0
+            }
+            && (entry.fwd_packets.saturating_add(entry.rev_packets) > 0
+                || entry.last_served_ns > 0);
         Some((
             entry.key.clone(),
             entry.decision,
@@ -1428,6 +1454,7 @@ fn shared_forward_companion_for_reverse_hit(
             entry.origin,
             None,
             entry.source_nat_static,
+            shared_forward_established_with_traffic,
         ))
     })
 }
@@ -1636,6 +1663,7 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
         forward_origin,
         canonical_key,
         stored_static,
+        shared_forward_established_with_traffic,
     ) = if let Some(companion) = shared_companion {
         companion
     } else if metadata.is_reverse {
@@ -1875,6 +1903,7 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
             forward_origin,
             Some(forward_key),
             static_nat,
+            false,
         )
     } else {
         match sessions.source_nat_revalidation_target(session_key) {
@@ -1892,6 +1921,7 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
                     forward_origin,
                     Some(canonical_key),
                     static_nat,
+                    false,
                 )
             }
             SourceNatRevalidationTarget::NoLocalEntry => {
@@ -1912,6 +1942,7 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
                     origin,
                     None,
                     source_nat_static,
+                    false,
                 )
             }
         }
@@ -2193,37 +2224,37 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
         revalidation_mode,
     );
     if valid {
-        let skip_stamp = demotion_window_stored_pair_only
-            || peer_egress_fallback_judged
-            || (metadata.is_reverse
-                && reverse_companion_in_demotion_window_skew(
-                    forwarding,
-                    sessions,
-                    ha,
-                    &forward_key,
-                    &forward_decision,
-                ));
-        if !skip_stamp
-            && let Some(canonical_key) = canonical_key.as_ref()
-        {
-            sessions.mark_source_nat_revalidated(canonical_key, static_nat);
-            // #19187: clear `peer_egress_ifindex` on promoted/replicated local
-            // rows only when the judged line matched `peer_egress_ifindex` AND
-            // was locally FIB-resolved (never on a freshly materialized shared
-            // row whose default `forwarding_generation` is un-reresolved).
-            if !forward_origin.is_cluster_synced_origin()
-                && forward_metadata
-                    .peer_egress_ifindex
-                    .is_some_and(|peer| peer.get() == forward_decision.resolution.egress_ifindex)
-            {
-                let locally_fib_resolved = used_live_forward_resolution
-                    || sessions
-                        .entry_with_origin_and_forwarding_generation(canonical_key)
-                        .is_some_and(|(_, _, _, fwd_gen)| {
-                            fwd_gen.valid && !sessions.forwarding_resolution_is_stale(fwd_gen)
-                        });
-                if locally_fib_resolved {
-                    sessions.set_peer_egress_ifindex(canonical_key, None);
+        if let Some(canonical_key) = canonical_key.as_ref() {
+            let skip_stamp = demotion_window_stored_pair_only
+                || peer_egress_fallback_judged
+                || (metadata.is_reverse
+                    && reverse_companion_in_demotion_window_skew(
+                        forwarding,
+                        sessions,
+                        ha,
+                        &forward_key,
+                        &forward_decision,
+                    ));
+            if !skip_stamp {
+                sessions.mark_source_nat_revalidated(canonical_key, static_nat);
+                // #19187: clear `peer_egress_ifindex` on promoted/replicated local
+                // rows only when the judged line matched `peer_egress_ifindex` AND
+                // was locally FIB-resolved (never on a freshly materialized shared
+                // row whose default `forwarding_generation` is un-reresolved).
+                if !forward_origin.is_cluster_synced_origin()
+                    && forward_metadata
+                        .peer_egress_ifindex
+                        .is_some_and(|peer| peer.get() == forward_decision.resolution.egress_ifindex)
+                {
+                    let locally_fib_resolved = used_live_forward_resolution
+                        || sessions
+                            .entry_with_origin_and_forwarding_generation(canonical_key)
+                            .is_some_and(|(_, _, _, fwd_gen)| {
+                                fwd_gen.valid && !sessions.forwarding_resolution_is_stale(fwd_gen)
+                            });
+                    if locally_fib_resolved {
+                        sessions.set_peer_egress_ifindex(canonical_key, None);
+                    }
                 }
             }
         }
@@ -2259,7 +2290,9 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
     )
         && metadata.is_reverse
         && forward_metadata.forward_ingress_vlan_id.is_none()
-        && sessions.forward_established_with_traffic(&forward_key)
+        && (shared_forward_established_with_traffic
+            || (canonical_key.is_some()
+                && sessions.forward_established_with_traffic(&forward_key)))
     {
         // GLM F2 epoch hole, closed by construction: a PEER-IMPORTED
         // row carries `source_nat_revalidated: None` at import
@@ -2273,7 +2306,9 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
         // epoch. Only a row judged under an epoch the live config
         // has ADVANCED PAST (binding actually changed) revokes.
         let live_epoch = sessions.forwarding_revalidation_config_generation();
-        let judged_epoch = sessions.source_nat_revalidated_config_generation(&forward_key);
+        let judged_epoch = canonical_key
+            .as_ref()
+            .and_then(|key| sessions.source_nat_revalidated_config_generation(key));
         if live_epoch == 0 || judged_epoch.is_none_or(|judged| judged >= live_epoch) {
             return None;
         }
@@ -3023,7 +3058,7 @@ pub(super) fn tun_origin_reverse_exempt(
     if fwd_key == *rev_key {
         return false;
     }
-    if let Some((decision, metadata, origin)) = sessions.entry_with_origin(&fwd_key) {
+    if let Some((decision, metadata, origin)) = sessions.entry_with_origin_quiet(&fwd_key) {
         return tun_origin_forward(&decision, &metadata, origin);
     }
     match crate::afxdp::shared_ops::lookup_shared_session(shared_sessions, &fwd_key) {
@@ -3268,7 +3303,7 @@ fn reverse_hit_zone_policy(
                 return None;
             }
             let Some((mut fwd_decision, fwd_metadata, fwd_origin, fwd_generation)) =
-                sessions.entry_with_origin_and_forwarding_generation(&fwd_key)
+                sessions.entry_with_origin_and_forwarding_generation_quiet(&fwd_key)
             else {
                 // Lone reverse: no forward egress/NAT/zone context exists.
                 // Keep this legitimate #9604 population alive; this accepted
@@ -3456,7 +3491,7 @@ fn reverse_hit_zone_policy(
     // stamp is stale: the reply must judge the current forward pair.
     // Preserve #10635's provenance fence: stale `Unvalidated` has no recorded
     // Permit and must not manufacture a DENY (#8618).
-    let fwd_companion = sessions.entry_with_origin_and_forwarding_generation(&fwd_key);
+    let fwd_companion = sessions.entry_with_origin_and_forwarding_generation_quiet(&fwd_key);
     let companion_forwarding_stale = reverse_has_intent
         && fwd_companion.as_ref().is_some_and(|(_, _, _, generation)| {
             sessions.forwarding_resolution_is_stale(*generation)

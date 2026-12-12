@@ -13375,8 +13375,8 @@ fn reverse_translated_alias_flow_cache_probes_resolve_13640() {
     let (no_handle, stale, mismatch) = table.lookup_miss_counts();
     assert_eq!(
         (no_handle, stale, mismatch),
-        (1, 0, 0),
-        "only the intentional pre-install miss may count (#13640)"
+        (0, 0, 0),
+        "reverse-only alias probes and account_packet must produce 0 #7919 misses (#13640/#18792)"
     );
 }
 
@@ -13445,4 +13445,164 @@ fn session_wrapper_query_equivalence_16129() {
         assert_eq!(seen_w, now, "deferring-authority wrapper must not refresh last_seen");
         assert_eq!(seen_q, now, "deferring-authority query must not refresh last_seen");
     }
+}
+
+/// #18792 / #7919 / #16223: a reverse-only RSS worker holding ONLY the reverse
+/// half of a session (forward lives on another worker) must never increment
+/// `lookup_miss_no_handle` during `account_packet_at`, `touch_if_stale_with_ack`,
+/// or `probe_hit` (including FlowCache steady-state reverse hits, handshake
+/// completion, and FIN/RST close propagation), while a genuine unknown-key miss
+/// still counts.
+#[test]
+fn reverse_only_worker_account_touch_and_probe_zero_false_lookup_miss_18792() {
+    let now = 10_000_000_000u64;
+    let fwd_key = SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_TCP,
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 61, 102)),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(172, 16, 80, 200)),
+        src_port: 41_000,
+        dst_port: 5211,
+        discriminator: Default::default(),
+        routing_domain: 0,
+    };
+    let fwd_nat = NatDecision {
+        rewrite_src: Some(IpAddr::V4(Ipv4Addr::new(172, 16, 80, 8))),
+        rewrite_src_port: Some(41_000),
+        ..NatDecision::default()
+    };
+    let rev_key = reverse_session_key(&fwd_key, fwd_nat);
+    let rev_decision = SessionDecision {
+        nat: fwd_nat.reverse(
+            fwd_key.src_ip,
+            fwd_key.dst_ip,
+            fwd_key.src_port,
+            fwd_key.dst_port,
+        ),
+        ..decision()
+    };
+    let mut rev_meta = metadata();
+    rev_meta.is_reverse = true;
+
+    let mut table = SessionTable::new();
+    table.set_session_id_namespace(0, 4);
+    assert!(table.upsert_synced_with_origin(
+        SessionInstall {
+            key: rev_key.clone(),
+            decision: rev_decision,
+            metadata: rev_meta,
+            source_nat_static: Some(false),
+            origin: SessionOrigin::SyncImport,
+            now_ns: now,
+            protocol: PROTO_TCP,
+            tcp_flags: 0x10,
+            generation: 1,
+            session_id: (1u64 << 63) | 1001,
+            tcp_close_class: 0,
+            tcp_handshake_state: TcpHandshakeState::Established.to_wire(),
+            persistent_lease_hold: None,
+            fwd_packets: 1,
+            rev_packets: 1,
+        },
+        false,
+    ));
+    assert_eq!(table.len(), 1, "fixture: reverse-only worker holds no forward row");
+    let before = table.lookup_miss_counts();
+
+    // 1. Repeated `account_packet_at` on the reverse-only row (slow-path / non-probed accounting).
+    for i in 1..=16u64 {
+        let _ = table.account_packet_at(&rev_key, 1500, 0x10, 0, now + i * 1_000);
+    }
+    assert_eq!(
+        table.lookup_miss_counts(),
+        before,
+        "reverse-only account_packet_at must not increment lookup_miss_no_handle"
+    );
+
+    // 2. Repeated `touch_if_stale_with_ack` (including past keepalive threshold).
+    for i in 1..=8u64 {
+        assert!(table.touch_if_stale_with_ack(
+            &rev_key,
+            now + i * 60_000_000_000,
+            0x10,
+            100,
+            Some(5000 + i as u32),
+        ));
+    }
+    assert_eq!(
+        table.lookup_miss_counts(),
+        before,
+        "reverse-only touch_if_stale_with_ack must not increment lookup_miss_no_handle"
+    );
+
+    // 3. Repeated FlowCache fast-path `probe_hit_inner` (via `probe_hit_for_flow_cache`
+    //    with persistent handle hints where `fwd_hint` stays `u32::MAX`!).
+    let probed_hint = std::cell::Cell::new(u32::MAX);
+    let fwd_hint = std::cell::Cell::new(u32::MAX);
+    let install_epoch = table
+        .backing_install_epoch_for_cache_hit(&rev_key, now + 500_000_000_000)
+        .expect("backing install epoch");
+    for i in 1..=32u64 {
+        let mut wire_canonical = None;
+        let verdict = table.probe_hit_deferring_state_update_with_seq_verdict_lazy_with_hints(
+            &rev_key,
+            install_epoch,
+            now + 500_000_000_000 + i * 1_000_000,
+            1500,
+            0x10,
+            1448,
+            0,
+            || None,
+            false,
+            None,
+            &mut wire_canonical,
+            (&probed_hint, &fwd_hint),
+        );
+        assert!(
+            matches!(verdict, ProbeHitVerdict::Live),
+            "reverse FlowCache probe must stay live"
+        );
+        assert_eq!(
+            fwd_hint.get(),
+            u32::MAX,
+            "fixture: forward companion remains absent on reverse-only worker"
+        );
+    }
+    assert_eq!(
+        table.lookup_miss_counts(),
+        before,
+        "reverse-only FlowCache probe_hit_inner must produce 0 false lookup_miss_no_handle"
+    );
+
+    // 4. Reverse-only FIN close propagation + close publication must stay quiet too.
+    let mut wire_canonical = None;
+    let _ = table.probe_hit_deferring_state_update_with_seq_verdict_lazy_with_hints(
+        &rev_key,
+        install_epoch,
+        now + 600_000_000_000,
+        64,
+        TCP_FIN | 0x10,
+        0,
+        0,
+        || None,
+        false,
+        None,
+        &mut wire_canonical,
+        (&probed_hint, &fwd_hint),
+    );
+    let _ = table.shared_close_publications(&rev_key);
+    assert_eq!(
+        table.lookup_miss_counts(),
+        before,
+        "reverse-only FIN propagation & shared_close_publications must not bump lookup_miss_no_handle"
+    );
+
+    // 5. Positive control: a genuine lookup miss on an absent key STILL increments `lookup_miss_no_handle`.
+    let missing_key = make_v4_key(99, 9999);
+    assert!(table.entry_by_key(&missing_key).is_none());
+    assert_eq!(
+        table.lookup_miss_counts(),
+        (before.0 + 1, before.1, before.2),
+        "positive control: genuine miss must still increment lookup_miss_no_handle"
+    );
 }
