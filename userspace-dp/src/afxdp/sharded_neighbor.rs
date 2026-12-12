@@ -689,11 +689,18 @@ impl ShardedNeighborMap {
     ) -> (Option<NeighborEntry>, bool) {
         let mut shard = self.lock_shard(shard_idx(key));
         let entry = shard.get_mut(key).map(|record| {
-            if record.entry.mac == mac && !record.is_peer_synced() {
-                record.last_seen_ns = record.last_seen_ns.max(now_ns);
-                if record.last_rx_learned_ns.is_some() {
-                    record.last_rx_learned_ns =
-                        record.last_rx_learned_ns.map(|seen| seen.max(now_ns));
+            if record.entry.mac == mac {
+                if record.is_peer_synced() {
+                    // #18621: active same-MAC RX traffic confirms the peer-synced
+                    // hint; promote to a locally-observed XSK-learned binding so
+                    // it survives past the 30 s post-promotion grace window.
+                    *record = NeighborRecord::xsk_learned(record.entry, now_ns);
+                } else {
+                    record.last_seen_ns = record.last_seen_ns.max(now_ns);
+                    if record.last_rx_learned_ns.is_some() {
+                        record.last_rx_learned_ns =
+                            record.last_rx_learned_ns.map(|seen| seen.max(now_ns));
+                    }
                 }
             }
             record.entry
@@ -1041,9 +1048,13 @@ impl ShardedNeighborMap {
             if record.entry.mac == val.mac {
                 if record.is_peer_synced() {
                     // #18621: local XSK NA confirms the peer-synced hint;
-                    // promote to a locally-observed XSK-learned binding.
+                    // promote to a locally-observed XSK-learned binding,
+                    // consume any matching probe token, and return Some(true)
+                    // (without bumping shard_mac_epochs since MAC is unchanged)
+                    // so add_kernel_neighbor programs the local kernel once.
+                    let _ = self.take_matching_neighbor_probe_at_idx(idx, &key, val.mac, now_ns);
                     *record = NeighborRecord::xsk_learned(val, now_ns);
-                    return Some(false);
+                    return Some(true);
                 }
                 record.last_seen_ns = record.last_seen_ns.max(now_ns);
                 if record.last_rx_learned_ns.is_some() {
@@ -1052,15 +1063,26 @@ impl ShardedNeighborMap {
                 }
                 return Some(false);
             }
-            // #9893/#11069/#19230: replacing a live differing LLA requires
-            // wire O=1, wire S=1, AND an atomic one-shot match against
-            // firewall-side probe evidence (`arp_solicited_at`).
-            if !(override_flag && wire_solicited)
-                || !self.take_matching_neighbor_probe_at_idx(idx, &key, val.mac, now_ns)
+            if record.is_peer_synced()
+                && !static_prior_mac.is_some_and(|static_mac| static_mac != val.mac)
             {
-                return None;
+                // #18621: peer-synced standby hint is unpinned (absent a
+                // conflicting static snapshot binding); bypass unsolicited-NA
+                // refusal, consume any matching probe token, bump the shard
+                // epoch, and fall through to insert the XSK-learned binding.
+                let _ = self.take_matching_neighbor_probe_at_idx(idx, &key, val.mac, now_ns);
+                self.bump_shard_epoch(idx);
+            } else {
+                // #9893/#11069/#19230: replacing a live differing LLA requires
+                // wire O=1, wire S=1, AND an atomic one-shot match against
+                // firewall-side probe evidence (`arp_solicited_at`).
+                if !(override_flag && wire_solicited)
+                    || !self.take_matching_neighbor_probe_at_idx(idx, &key, val.mac, now_ns)
+                {
+                    return None;
+                }
+                self.bump_shard_epoch(idx);
             }
-            self.bump_shard_epoch(idx);
         } else if let Some(static_mac) = static_prior_mac {
             if static_mac == val.mac {
                 // Static-only live binding already matches this NA: do not
@@ -1143,12 +1165,20 @@ impl ShardedNeighborMap {
             if prior_peer_synced {
                 // #18621: local confirmation matching a peer-synced hint
                 // promotes it immediately and clears NEIGH_FLAG_PEER_SYNCED.
-                let record = match learn_now_ns {
-                    Some(now_ns) => NeighborRecord::xsk_learned(val, now_ns),
-                    None => NeighborRecord::authoritative(val),
+                // XSK learns (learn_now_ns == Some) consume any matching probe
+                // token and return Some(true) (without bumping shard_mac_epochs
+                // since MAC is unchanged) so add_kernel_neighbor programs the
+                // local kernel once; kernel-monitor callers keep Some(false).
+                let (record, changed) = match learn_now_ns {
+                    Some(now_ns) => {
+                        let _ =
+                            self.take_matching_neighbor_probe_at_idx(idx, &key, val.mac, now_ns);
+                        (NeighborRecord::xsk_learned(val, now_ns), true)
+                    }
+                    None => (NeighborRecord::authoritative(val), false),
                 };
                 shard.insert(key, record);
-                return Some(false);
+                return Some(changed);
             }
             // #15247: an XSK re-advert refreshes the lease so a live
             // neighbor is not aged out; kernel-monitor refreshes (None)
@@ -1429,6 +1459,16 @@ impl ShardedNeighborMap {
             .is_some_and(|r| !r.is_peer_synced())
     }
 
+    /// #18621: single-lock read returning `Some(entry)` iff `key` is present
+    /// AND locally confirmed (`!is_peer_synced()`). Eliminates double-lock
+    /// `is_peer_synced` + `get` TOCTOU windows.
+    pub(crate) fn get_locally_confirmed(&self, key: &(i32, IpAddr)) -> Option<NeighborEntry> {
+        self.lock_shard(shard_idx(key))
+            .get(key)
+            .filter(|r| !r.is_peer_synced())
+            .map(|r| r.entry)
+    }
+
     /// #18621: atomically reconcile peer-synced standby neighbor hints for
     /// `target_ifindexes` against `entries`.
     ///
@@ -1571,6 +1611,24 @@ impl ShardedNeighborMap {
             let mut shard = self.lock_shard(idx);
             let before = shard.len();
             shard.retain(|_, record| !record.is_peer_synced() || now_ns < record.last_seen_ns);
+            let shard_removed = before - shard.len();
+            if shard_removed != 0 {
+                self.bump_shard_epoch(idx);
+                removed += shard_removed;
+            }
+        }
+        removed
+    }
+
+    /// #18621: remove every `PEER_SYNCED` standby neighbor hint across all
+    /// shards (used when transitioning HA -> standalone via `update_ha_state(&[])`),
+    /// bumping affected shard epochs and `epoch_version`.
+    pub(crate) fn purge_all_peer_synced_neighbors(&self) -> usize {
+        let mut removed = 0usize;
+        for idx in 0..NUM_SHARDS {
+            let mut shard = self.lock_shard(idx);
+            let before = shard.len();
+            shard.retain(|_, record| !record.is_peer_synced());
             let shard_removed = before - shard.len();
             if shard_removed != 0 {
                 self.bump_shard_epoch(idx);
@@ -1991,7 +2049,12 @@ impl ShardedNeighborMap {
             if record.entry.mac != mac {
                 return false;
             }
-            if !record.is_peer_synced() {
+            if record.is_peer_synced() {
+                // #18621: active same-MAC RX traffic confirms the peer-synced
+                // hint; promote to XSK-learned with current now_ns so live
+                // post-failover hosts survive past the 30 s grace clamp.
+                *record = NeighborRecord::xsk_learned(record.entry, now_ns);
+            } else {
                 record.last_seen_ns = record.last_seen_ns.max(now_ns);
                 if record.last_rx_learned_ns.is_some() {
                     record.last_rx_learned_ns =

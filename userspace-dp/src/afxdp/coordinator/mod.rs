@@ -1294,19 +1294,12 @@ impl Coordinator {
             if ifindex <= 0 || !target_ifindexes.contains(&ifindex) {
                 continue;
             }
-            if entry.mac[0] & 1 != 0 || entry.mac == [0u8; 6] {
+            if !crate::afxdp::frame::neighbor_mac_is_learnable(entry.mac)
+                || !crate::afxdp::frame::neighbor_ip_is_learnable(ip)
+            {
                 continue;
             }
-            let valid_ip = match ip {
-                IpAddr::V4(v4) => {
-                    !v4.is_unspecified()
-                        && !v4.is_loopback()
-                        && !v4.is_multicast()
-                        && !v4.is_broadcast()
-                }
-                IpAddr::V6(v6) => !v6.is_unspecified() && !v6.is_loopback() && !v6.is_multicast(),
-            };
-            if !valid_ip {
+            if self.forwarding.owns_configured_ip(ip) {
                 continue;
             }
             if crate::afxdp::forwarding::is_connected_v4_directed_broadcast(
@@ -1314,6 +1307,11 @@ impl Coordinator {
                 ifindex,
                 ip,
             ) {
+                continue;
+            }
+            // Skip keys already present in the static forwarding table so peer
+            // hints never shadow static entries or burn MAX_STANDBY_NEIGHBORS.
+            if self.forwarding.neighbors.contains_key(&(ifindex, ip)) {
                 continue;
             }
             filtered.push((ifindex, ip, entry));

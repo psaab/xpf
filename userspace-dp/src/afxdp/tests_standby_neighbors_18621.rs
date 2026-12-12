@@ -14,11 +14,11 @@ use super::forwarding::{enforce_ha_resolution_snapshot, lookup_neighbor_entry};
 use super::forwarding_build::fenced_neighbor_mac;
 use super::neighbor::{NeighborMsgEffect, parse_neighbor_msg_with_verify_at};
 use super::sharded_neighbor::{
-    NeighborRecord, PEER_SYNCED_NEIGHBOR_MAX_AGE_NS, PEER_SYNCED_POST_PROMOTE_GRACE_NS,
-    ShardedNeighborMap,
+    MAX_STANDBY_NEIGHBORS, NeighborRecord, PEER_SYNCED_NEIGHBOR_MAX_AGE_NS,
+    PEER_SYNCED_POST_PROMOTE_GRACE_NS, ShardedNeighborMap,
 };
 use super::*;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::sync::mpsc;
 
@@ -61,6 +61,10 @@ fn standby_test_coordinator() -> (Coordinator, mpsc::Receiver<WarmItem>) {
         .forwarding
         .connected_v4_directed_broadcast_neighbor_keys
         .insert((IFINDEX_RG1, Ipv4Addr::new(10, 0, 61, 255)));
+    coord
+        .forwarding
+        .configured_iface_v4
+        .insert(Ipv4Addr::new(10, 0, 61, 1));
     coord.forwarding.routes_v4.insert(
         "inet.0".to_string(),
         vec![RouteEntryV4::single(
@@ -440,4 +444,385 @@ fn peer_synced_90s_ttl_and_post_promote_30s_clamp_expire_cleanly_18621() {
         1
     );
     assert!(map.get(&k2).is_none());
+}
+
+#[test]
+fn peer_synced_cap_4096_and_epoch_bumps_on_update_and_delete_18621() {
+    let map = ShardedNeighborMap::new();
+    let ifaces: FastSet<i32> = [IFINDEX_RG1].into_iter().collect();
+    let t0 = 1_000_000_000_000u64;
+
+    // Exceed MAX_STANDBY_NEIGHBORS (4096): aggregate count must stop at 4096.
+    let mut over_cap = Vec::with_capacity(MAX_STANDBY_NEIGHBORS + 128);
+    for i in 0..(MAX_STANDBY_NEIGHBORS + 128) {
+        let ip = IpAddr::V4(Ipv4Addr::new(
+            10,
+            ((i >> 16) & 0xff) as u8,
+            ((i >> 8) & 0xff) as u8,
+            ((i & 0xff) as u8).max(1),
+        ));
+        // Guarantee distinct IPs across all 4224 iterations.
+        let ip = if matches!(ip, IpAddr::V4(v4) if v4.octets()[3] == 1 && (i & 0xff) == 0) {
+            IpAddr::V4(Ipv4Addr::new(
+                10,
+                128 + ((i >> 16) & 0x7f) as u8,
+                ((i >> 8) & 0xff) as u8,
+                1,
+            ))
+        } else {
+            ip
+        };
+        over_cap.push((IFINDEX_RG1, ip, NeighborEntry { mac: PEER_MAC }));
+    }
+    let applied = map.bulk_sync_standby_neighbors(&ifaces, &over_cap, t0);
+    assert!(
+        applied <= MAX_STANDBY_NEIGHBORS,
+        "applied {applied} exceeded MAX_STANDBY_NEIGHBORS ({MAX_STANDBY_NEIGHBORS})"
+    );
+    assert!(
+        map.len() <= MAX_STANDBY_NEIGHBORS,
+        "map len {} exceeded MAX_STANDBY_NEIGHBORS ({MAX_STANDBY_NEIGHBORS})",
+        map.len()
+    );
+    assert_eq!(applied, map.len());
+
+    // Now test M1 -> M2 update and stale deletion bumping shard_mac_epoch & epoch_version.
+    let map2 = ShardedNeighborMap::new();
+    let k = (IFINDEX_RG1, IpAddr::V4(Ipv4Addr::new(10, 0, 61, 42)));
+    assert_eq!(
+        map2.bulk_sync_standby_neighbors(&ifaces, &[(k.0, k.1, NeighborEntry { mac: PEER_MAC })], t0),
+        1
+    );
+    let shard_ep0 = map2.mac_change_epoch_for(&k);
+    let global_ver0 = map2.epoch_version();
+
+    // MAC update M1 -> M2 must bump BOTH shard_mac_epoch and epoch_version.
+    assert_eq!(
+        map2.bulk_sync_standby_neighbors(
+            &ifaces,
+            &[(k.0, k.1, NeighborEntry { mac: LOCAL_MAC })],
+            t0 + 1_000_000_000,
+        ),
+        1
+    );
+    let shard_ep1 = map2.mac_change_epoch_for(&k);
+    let global_ver1 = map2.epoch_version();
+    assert!(shard_ep1 > shard_ep0, "PEER_SYNCED M1->M2 must bump shard_mac_epoch");
+    assert!(global_ver1 > global_ver0, "PEER_SYNCED M1->M2 must bump epoch_version");
+
+    // Stale deletion (empty incoming set for target_ifindexes) must also bump both.
+    assert_eq!(
+        map2.bulk_sync_standby_neighbors(&ifaces, &[], t0 + 2_000_000_000),
+        0
+    );
+    assert!(map2.get(&k).is_none());
+    assert!(
+        map2.mac_change_epoch_for(&k) > shard_ep1,
+        "stale PEER_SYNCED deletion must bump shard_mac_epoch"
+    );
+    assert!(
+        map2.epoch_version() > global_ver1,
+        "stale PEER_SYNCED deletion must bump epoch_version"
+    );
+}
+
+#[test]
+fn active_rx_traffic_promotes_peer_synced_past_30s_post_promote_clamp_18621() {
+    let map = ShardedNeighborMap::new();
+    let k_single = (IFINDEX_RG1, IpAddr::V4(Ipv4Addr::new(10, 0, 61, 61)));
+    let k_pair_phys = (IFINDEX_RG1, IpAddr::V4(Ipv4Addr::new(10, 0, 61, 62)));
+    let k_pair_vlan = (IFINDEX_RG2, IpAddr::V4(Ipv4Addr::new(10, 0, 61, 62)));
+    let ifaces: FastSet<i32> = [IFINDEX_RG1, IFINDEX_RG2].into_iter().collect();
+    let t0 = 2_000_000_000_000u64;
+
+    assert_eq!(
+        map.bulk_sync_standby_neighbors(
+            &ifaces,
+            &[
+                (k_single.0, k_single.1, NeighborEntry { mac: PEER_MAC }),
+                (k_pair_phys.0, k_pair_phys.1, NeighborEntry { mac: PEER_MAC }),
+                (k_pair_vlan.0, k_pair_vlan.1, NeighborEntry { mac: PEER_MAC }),
+            ],
+            t0,
+        ),
+        3
+    );
+
+    // Simulate RG promotion clamping PEER_SYNCED TTLs to 30 s at t0 + 5 s (deadline = t0 + 35 s).
+    assert_eq!(
+        map.clamp_peer_synced_ttl_for_ifindexes(
+            &ifaces,
+            t0 + 5_000_000_000,
+            PEER_SYNCED_POST_PROMOTE_GRACE_NS,
+        ),
+        3
+    );
+
+    // Active same-MAC RX traffic at t0 + 10 s must promote PEER_SYNCED via BOTH
+    // get_with_capacity_for_rx_learn and refresh_rx_learned_pair.
+    let rx_now = t0 + 10_000_000_000;
+    let (entry, _at_cap) = map.get_with_capacity_for_rx_learn(&k_single, PEER_MAC, rx_now);
+    assert_eq!(entry.map(|e| e.mac), Some(PEER_MAC));
+    assert!(!map.is_peer_synced(&k_single), "single RX hit must clear PEER_SYNCED");
+    assert!(map.contains_locally_confirmed(&k_single));
+    assert_eq!(
+        map.get_with_last_seen(&k_single).map(|(_, ts)| ts),
+        Some(rx_now),
+        "promoted RX entry must carry current now_ns, not future expiry deadline"
+    );
+
+    assert!(map.refresh_rx_learned_pair(&[k_pair_phys, k_pair_vlan], PEER_MAC, rx_now));
+    for k in [k_pair_phys, k_pair_vlan] {
+        assert!(!map.is_peer_synced(&k), "VLAN pair RX hit must clear PEER_SYNCED");
+        assert!(map.contains_locally_confirmed(&k));
+        assert_eq!(map.get_with_last_seen(&k).map(|(_, ts)| ts), Some(rx_now));
+    }
+
+    // Past the 30 s post-promotion clamp (t0 + 60 s), all 3 promoted hosts survive!
+    assert_eq!(
+        map.age_expired_peer_synced_neighbors(t0 + 60_000_000_000),
+        0,
+        "RX-promoted hosts must NOT expire at t_promote + 30 s"
+    );
+    assert!(map.get(&k_single).is_some());
+    assert!(map.get(&k_pair_phys).is_some());
+    assert!(map.get(&k_pair_vlan).is_some());
+}
+
+#[test]
+fn xsk_ndp_na_and_arp_promote_or_overwrite_peer_synced_and_consume_probe_18621() {
+    let map = ShardedNeighborMap::new();
+    let ifaces: FastSet<i32> = [IFINDEX_RG1].into_iter().collect();
+    let t0 = 3_000_000_000_000u64;
+
+    // 1. IPv6 XSK NA differing MAC overwrites PEER_SYNCED without O=1/S=1,
+    //    consumes matching probe token, and bumps shard_mac_epoch & epoch_version.
+    let v6_diff = (IFINDEX_RG1, IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x10)));
+    assert_eq!(
+        map.bulk_sync_standby_neighbors(
+            &ifaces,
+            &[(v6_diff.0, v6_diff.1, NeighborEntry { mac: PEER_MAC })],
+            t0,
+        ),
+        1
+    );
+    map.record_neighbor_probe(v6_diff, t0 + 1_000_000_000);
+    assert_eq!(map.shard_probe_count(&v6_diff), 1);
+
+    // If a conflicting static_prior_mac is present, unsolicited NA is still refused.
+    assert_eq!(
+        map.insert_ndp_na_if_override_allows_at(
+            v6_diff,
+            NeighborEntry { mac: LOCAL_MAC },
+            false,
+            false,
+            Some(PEER_MAC),
+            t0 + 2_000_000_000,
+        ),
+        None,
+        "conflicting static_prior_mac must still block unsolicited NA"
+    );
+
+    let ep_before = map.mac_change_epoch_for(&v6_diff);
+    let ver_before = map.epoch_version();
+    assert_eq!(
+        map.insert_ndp_na_if_override_allows_at(
+            v6_diff,
+            NeighborEntry { mac: LOCAL_MAC },
+            false,
+            false,
+            None,
+            t0 + 2_000_000_000,
+        ),
+        Some(true),
+        "IPv6 XSK NA must overwrite stale differing-MAC PEER_SYNCED"
+    );
+    assert_eq!(map.get(&v6_diff).map(|e| e.mac), Some(LOCAL_MAC));
+    assert!(!map.is_peer_synced(&v6_diff));
+    assert_eq!(map.shard_probe_count(&v6_diff), 0, "probe token must be consumed");
+    assert!(map.mac_change_epoch_for(&v6_diff) > ep_before);
+    assert!(map.epoch_version() > ver_before);
+
+    // 2. IPv6 XSK NA same-MAC promotes PEER_SYNCED, consumes probe token,
+    //    returns Some(true) (for add_kernel_neighbor), without bumping shard epoch.
+    let v6_same = (IFINDEX_RG1, IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x11)));
+    assert_eq!(
+        map.bulk_sync_standby_neighbors(
+            &ifaces,
+            &[(v6_same.0, v6_same.1, NeighborEntry { mac: PEER_MAC })],
+            t0,
+        ),
+        1
+    );
+    map.record_neighbor_probe(v6_same, t0 + 1_000_000_000);
+    let ep_same = map.mac_change_epoch_for(&v6_same);
+    assert_eq!(
+        map.insert_ndp_na_if_override_allows_at(
+            v6_same,
+            NeighborEntry { mac: PEER_MAC },
+            false,
+            false,
+            None,
+            t0 + 2_000_000_000,
+        ),
+        Some(true),
+        "same-MAC XSK NA promotion of PEER_SYNCED must return Some(true) so kernel is programmed once"
+    );
+    assert!(!map.is_peer_synced(&v6_same));
+    assert_eq!(map.shard_probe_count(&v6_same), 0);
+    assert_eq!(
+        map.mac_change_epoch_for(&v6_same),
+        ep_same,
+        "same-MAC promotion must not bump shard_mac_epoch"
+    );
+
+    // 3. IPv4 XSK ARP same-MAC promotion returns Some(true) and consumes probe token,
+    //    whereas kernel-monitor same-MAC insert_if_changed returns false.
+    let v4_xsk = (IFINDEX_RG1, IpAddr::V4(Ipv4Addr::new(10, 0, 61, 71)));
+    let v4_kern = (IFINDEX_RG1, IpAddr::V4(Ipv4Addr::new(10, 0, 61, 72)));
+    assert_eq!(
+        map.bulk_sync_standby_neighbors(
+            &ifaces,
+            &[
+                (v4_xsk.0, v4_xsk.1, NeighborEntry { mac: PEER_MAC }),
+                (v4_kern.0, v4_kern.1, NeighborEntry { mac: PEER_MAC }),
+            ],
+            t0,
+        ),
+        2
+    );
+    map.record_neighbor_probe(v4_xsk, t0 + 1_000_000_000);
+    let ep_arp = map.mac_change_epoch_for(&v4_xsk);
+    assert_eq!(
+        map.insert_arp_reply_if_solicited_allows_at(
+            v4_xsk,
+            NeighborEntry { mac: PEER_MAC },
+            false,
+            t0 + 2_000_000_000,
+        ),
+        Some(true),
+        "same-MAC XSK ARP promotion of PEER_SYNCED must return Some(true)"
+    );
+    assert!(!map.is_peer_synced(&v4_xsk));
+    assert_eq!(map.shard_probe_count(&v4_xsk), 0);
+    assert_eq!(map.mac_change_epoch_for(&v4_xsk), ep_arp);
+
+    // Kernel-monitor same-MAC promotion keeps Some(false) / false.
+    assert!(
+        !map.insert_if_changed(v4_kern, NeighborEntry { mac: PEER_MAC }),
+        "kernel-monitor same-MAC promotion must keep false"
+    );
+    assert!(!map.is_peer_synced(&v4_kern));
+    assert!(map.contains_locally_confirmed(&v4_kern));
+}
+
+#[test]
+fn apply_manager_neighbors_replace_preserves_unrelated_peer_synced_and_clears_deadline_18621() {
+    let (mut coord, _rx) = standby_test_coordinator();
+    coord
+        .update_ha_state(&[HAGroupStatus {
+            rg_id: 1,
+            active: false,
+            ..HAGroupStatus::default()
+        }])
+        .expect("seed RG1 standby");
+
+    let k_promote = (IFINDEX_RG1, IpAddr::V4(Ipv4Addr::new(10, 0, 61, 80)));
+    let k_unrelated = (IFINDEX_RG1, IpAddr::V4(Ipv4Addr::new(10, 0, 61, 81)));
+    let t0 = 4_000_000_000_000u64;
+    let future_deadline = t0 + PEER_SYNCED_NEIGHBOR_MAX_AGE_NS;
+
+    assert_eq!(
+        coord.apply_standby_neighbors_at(
+            &[1],
+            &[
+                (k_promote.0, k_promote.1, NeighborEntry { mac: PEER_MAC }),
+                (k_unrelated.0, k_unrelated.1, NeighborEntry { mac: PEER_MAC }),
+            ],
+            t0,
+        ),
+        2
+    );
+    assert_eq!(
+        coord.neighbors.dynamic.get_with_last_seen(&k_promote).map(|(_, ts)| ts),
+        Some(future_deadline)
+    );
+
+    // apply_manager_neighbors(replace = true) for k_promote must preserve unrelated
+    // PEER_SYNCED k_unrelated AND promote k_promote without carrying future_deadline.
+    assert!(coord.apply_manager_neighbors(
+        true,
+        1,
+        &[(k_promote.0, k_promote.1, NeighborEntry { mac: PEER_MAC })],
+    ));
+    assert!(
+        coord.neighbors.dynamic.is_peer_synced(&k_unrelated),
+        "unrelated PEER_SYNCED entry must survive apply_manager_neighbors(replace=true)"
+    );
+    assert!(
+        !coord.neighbors.dynamic.is_peer_synced(&k_promote),
+        "matching manager key must be promoted out of PEER_SYNCED"
+    );
+    assert!(coord.neighbors.dynamic.contains_locally_confirmed(&k_promote));
+    let promoted_ts = coord
+        .neighbors
+        .dynamic
+        .get_with_last_seen(&k_promote)
+        .map(|(_, ts)| ts)
+        .expect("promoted key present");
+    assert_ne!(
+        promoted_ts, future_deadline,
+        "promoted manager entry must never inherit PEER_SYNCED's future expiry deadline"
+    );
+    assert_eq!(promoted_ts, 0);
+}
+
+#[test]
+fn standby_neighbors_reject_owned_ip_skip_static_and_purge_on_standalone_18621() {
+    let (mut coord, _rx) = standby_test_coordinator();
+    let owned_vip = IpAddr::V4(Ipv4Addr::new(10, 0, 61, 1));
+    let static_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 61, 90));
+    let standby_host = IpAddr::V4(Ipv4Addr::new(10, 0, 61, 91));
+
+    // Pre-populate a static neighbor on IFINDEX_RG1.
+    coord
+        .forwarding
+        .neighbors
+        .insert((IFINDEX_RG1, static_ip), NeighborEntry { mac: LOCAL_MAC });
+
+    coord
+        .update_ha_state(&[HAGroupStatus {
+            rg_id: 1,
+            active: false,
+            ..HAGroupStatus::default()
+        }])
+        .expect("seed RG1 standby");
+
+    let t0 = 5_000_000_000_000u64;
+    let applied = coord.apply_standby_neighbors_at(
+        &[1],
+        &[
+            (IFINDEX_RG1, owned_vip, NeighborEntry { mac: PEER_MAC }),
+            (IFINDEX_RG1, static_ip, NeighborEntry { mac: PEER_MAC }),
+            (IFINDEX_RG1, standby_host, NeighborEntry { mac: PEER_MAC }),
+        ],
+        t0,
+    );
+    assert_eq!(applied, 1, "owned IP and static-table key must be rejected/skipped");
+    assert!(coord.neighbors.dynamic.get(&(IFINDEX_RG1, owned_vip)).is_none());
+    assert!(coord.neighbors.dynamic.get(&(IFINDEX_RG1, static_ip)).is_none());
+    assert!(coord.neighbors.dynamic.is_peer_synced(&(IFINDEX_RG1, standby_host)));
+
+    // HA -> standalone transition (update_ha_state(&[])) must purge all PEER_SYNCED
+    // entries and bump shard_mac_epoch & epoch_version.
+    let key = (IFINDEX_RG1, standby_host);
+    let ep_before = coord.neighbors.dynamic.mac_change_epoch_for(&key);
+    let ver_before = coord.neighbors.dynamic.epoch_version();
+    coord.update_ha_state(&[]).expect("transition to standalone");
+    assert!(
+        coord.neighbors.dynamic.get(&key).is_none(),
+        "HA -> standalone transition must purge all PEER_SYNCED entries"
+    );
+    assert!(coord.neighbors.dynamic.mac_change_epoch_for(&key) > ep_before);
+    assert!(coord.neighbors.dynamic.epoch_version() > ver_before);
 }

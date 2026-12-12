@@ -2154,17 +2154,18 @@ pub(super) fn parse_neighbor_msg_with_verify_at(
                     // property (broadcast/multicast/ptp), never an ARP/NDP
                     // probe failure of a refused MAC — always remove.
                     // #18621: peer-synced standby hints are unpinned and never
-                    // trigger #19231 divergence verification.
-                    if (state & libc::NUD_NOARP) == 0 && !dynamic_neighbors.is_peer_synced(&key) {
-                        let held = dynamic_neighbors.get(&key).map(|e| e.mac);
-                        let differs_from_held = match (held, mac) {
-                            (Some(held_mac), Some(msg_mac)) => msg_mac != held_mac,
-                            (Some(held_mac), None) => {
-                                dynamic_neighbors.is_kernel_diverged_for_held(&key, held_mac)
-                            }
-                            (None, _) => false,
+                    // trigger #19231 divergence verification. Single-lock read
+                    // eliminates any is_peer_synced + get TOCTOU.
+                    if (state & libc::NUD_NOARP) == 0
+                        && let Some(held_mac) = dynamic_neighbors
+                            .get_locally_confirmed(&key)
+                            .map(|e| e.mac)
+                    {
+                        let differs_from_held = match mac {
+                            Some(msg_mac) => msg_mac != held_mac,
+                            None => dynamic_neighbors.is_kernel_diverged_for_held(&key, held_mac),
                         };
-                        if differs_from_held && let Some(held_mac) = held {
+                        if differs_from_held {
                             dynamic_neighbors.note_kernel_neighbor_divergence(key, held_mac);
                             dynamic_neighbors.clear_mac_bound_neighbor_probe(&key);
                             verify(dynamic_neighbors.as_ref(), key, held_mac, now_ns);
@@ -2347,19 +2348,19 @@ pub(super) fn parse_neighbor_msg_with_verify_at(
         libc::RTM_DELNEIGH => {
             // #18621: peer-synced standby hints are unpinned — never defend
             // them via #19231 divergence or #19232 GC-eviction grace.
-            if !dynamic_neighbors.is_peer_synced(&key) {
+            // Single-lock read eliminates any is_peer_synced + get TOCTOU.
+            if let Some(held_mac) = dynamic_neighbors
+                .get_locally_confirmed(&key)
+                .map(|e| e.mac)
+            {
                 // #19231: if the kernel deleted a refused differing MAC (or GC'd
                 // a diverged failed entry with no lladdr), verify the held MAC
                 // instead of silently evicting it.
-                let held = dynamic_neighbors.get(&key).map(|e| e.mac);
-                let differs_from_held = match (held, mac) {
-                    (Some(held_mac), Some(msg_mac)) => msg_mac != held_mac,
-                    (Some(held_mac), None) => {
-                        dynamic_neighbors.is_kernel_diverged_for_held(&key, held_mac)
-                    }
-                    (None, _) => false,
+                let differs_from_held = match mac {
+                    Some(msg_mac) => msg_mac != held_mac,
+                    None => dynamic_neighbors.is_kernel_diverged_for_held(&key, held_mac),
                 };
-                if differs_from_held && let Some(held_mac) = held {
+                if differs_from_held {
                     dynamic_neighbors.note_kernel_neighbor_divergence(key, held_mac);
                     dynamic_neighbors.clear_mac_bound_neighbor_probe(&key);
                     verify(dynamic_neighbors.as_ref(), key, held_mac, now_ns);
@@ -2378,8 +2379,8 @@ pub(super) fn parse_neighbor_msg_with_verify_at(
                 let gc_evicted_usable = matches!(
                     classify_nud_bits(state),
                     NudClass::Confirmed | NudClass::Unconfirmed
-                ) && matches!((held, mac), (Some(held_mac), Some(msg_mac)) if msg_mac == held_mac);
-                if gc_evicted_usable && let Some(held_mac) = held {
+                ) && mac == Some(held_mac);
+                if gc_evicted_usable {
                     dynamic_neighbors.note_kernel_gc_eviction(key, held_mac);
                     verify(dynamic_neighbors.as_ref(), key, held_mac, now_ns);
                     if dynamic_neighbors.get(&key).is_none() {

@@ -100,6 +100,11 @@ impl crate::afxdp::Coordinator {
         let state = Arc::new(state);
         self.ha.rg_runtime.store(Arc::clone(&state));
         drop(_held);
+        if state.is_empty() {
+            // #18621: HA -> standalone transition; purge all peer-synced
+            // standby neighbor hints so standalone forwarding never uses them.
+            let _ = self.neighbors.dynamic.purge_all_peer_synced_neighbors();
+        }
         for line in debug_lines {
             eprintln!("{line}");
         }
