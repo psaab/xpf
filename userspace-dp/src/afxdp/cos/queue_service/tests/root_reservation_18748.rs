@@ -1147,7 +1147,7 @@ fn twelve_kb_class_root_keeps_best_effort_near_link_rate_during_exact_hold_19074
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// #19074: pins all four state-machine branches of `handle_nonexact_root_shortfall`
+/// #19074: pins all state-machine branches of `handle_nonexact_root_shortfall`
 /// when the exact pool floor `F` is active:
 /// 1. Floor hold (`!has_work`) + sub-tick pool miss (`0 < refill_ns < 50 us`):
 ///    records `next_root_retry_ns`, does NOT park on the 50 us wheel, leaves
@@ -1158,9 +1158,14 @@ fn twelve_kb_class_root_keeps_best_effort_near_link_rate_during_exact_hold_19074
 /// 3. Floor hold + `2 * C` concurrent `out_headroom` cap (`avail_above_floor >=
 ///    head_len`, so `retry_ns == 0`): parks on the wheel rather than busy-retrying
 ///    at `now + 1 ns`.
-/// 4. Floor hold + micro-burst where `burst - F < head_len` (3,000 B head on a
-///    4,096 B root with `F = 2,048`): parks on the wheel rather than spinning on
-///    an unreachable refill target.
+/// 4. Floor hold + micro-burst where `min(burst - F, C) < head_len` (3,000 B
+///    head on a 4,096 B root with `F = 2,048`): parks on the wheel rather than
+///    spinning on an unreachable refill target.
+/// 5. Floor hold + sub-floor pool (`available_tokens == 0 < F`) + 64 B frame:
+///    (a) on a 25 Gb/s root, `next_root_retry_ns - now` reflects the full
+///        `F + 64` refill wait (~676 ns), not just `64` (~21 ns);
+///    (b) on a 100 Mb/s root, the true `F + 64` refill wait (~169 us >= 50 us)
+///        parks on the wheel instead of sub-tick yielding on `64` (~5.1 us).
 #[test]
 fn pool_floor_hold_sub_tick_yield_respects_live_exact_work_and_burst_bounds_19074() {
     use crate::afxdp::cos::tx_completion::COS_TIMER_WHEEL_TICK_NS;
@@ -1328,6 +1333,95 @@ fn pool_floor_hold_sub_tick_yield_respects_live_exact_work_and_burst_bounds_1907
         assert!(
             root.queues[NONEXACT_IDX].hot.parked,
             "impossible head (burst - F < head_len) must park on wheel instead of spinning"
+        );
+        assert_eq!(
+            root.queues[NONEXACT_IDX]
+                .telemetry
+                .drop_counters
+                .root_token_starvation_parks,
+            1
+        );
+        assert_eq!(root.next_root_retry_ns, 0);
+    }
+
+    // 5a. Floor hold + sub-floor pool (available == 0 < F) + 64 B frame on 25G
+    //     root: retry deadline must reflect full `F + 64` refill wait, not `64`.
+    {
+        let (mut binding, lease) = build_binding(12_000, now);
+        let floor = RootGrantLimit::nonexact_in_hold(lease.max_total_leased()).pool_floor;
+        assert!(floor >= 1_500, "premise: active pool floor");
+        drain_pool_to(&lease, now, 0);
+        assert!(sim_enqueue(
+            &mut binding,
+            NONEXACT_QUEUE,
+            sim_item_len(NONEXACT_QUEUE, 40_001, now, 64)
+        ));
+        let _ = lease_cas_probe::take();
+        assert!(drain_shaped_tx(&mut binding, now, &mut Vec::new()).is_none());
+        let root = &binding.cos.cos_interfaces[&IFX];
+        let expected_wait = cos_refill_ns_until(0, floor + 64, SHAPING_BYTES).expect("refill");
+        let short_wait = cos_refill_ns_until(0, 64, SHAPING_BYTES).expect("short refill");
+        assert!(
+            expected_wait > short_wait * 10,
+            "premise: F+64 wait ({expected_wait} ns) >> 64 B wait ({short_wait} ns)"
+        );
+        assert!(
+            !root.queues[NONEXACT_IDX].hot.parked,
+            "25G sub-floor 64 B miss ({expected_wait} ns < 50 us) must sub-tick yield"
+        );
+        assert_eq!(
+            root.next_root_retry_ns.saturating_sub(now),
+            expected_wait,
+            "sub-floor retry wait must include floor_deficit (F + 64), not just 64 B"
+        );
+        assert_eq!(lease_cas_probe::take(), 0);
+    }
+
+    // 5b. Floor hold + sub-floor pool (available == 0 < F) + 64 B frame on
+    //     100 Mb/s root: `64 B` alone would be ~5.12 us (< 50 us), but true
+    //     `F + 64` is ~169 us (>= 50 us), so it must park on the wheel.
+    {
+        const RATE_100M: u64 = 100_000_000 / 8;
+        let root_lease = Arc::new(SharedCoSRootLease::new(RATE_100M, 12_000, 2));
+        let floor = RootGrantLimit::nonexact_in_hold(root_lease.max_total_leased()).pool_floor;
+        drain_pool_to(&root_lease, now, 0);
+        let backlog = Arc::new(SharedCoSExactBacklog::new(1));
+        let mut fast = test_cos_fast_interfaces(
+            IFX,
+            IFX,
+            NONEXACT_QUEUE,
+            vec![
+                (EXACT_QUEUE, test_queue_fast_path(true, 0, None, None)),
+                (NONEXACT_QUEUE, test_queue_fast_path(true, 0, None, None)),
+            ],
+            None,
+            Some(root_lease.clone()),
+        );
+        fast.get_mut(&IFX).expect("fast path").shared_exact_backlog = Some(backlog);
+        let fast = fast.get(&IFX).expect("fast path").clone();
+        let mut root = lab_runtime(&[RATE_100M / 2], 12_000);
+        root.shaping_rate_bytes = RATE_100M;
+        root.queues[NONEXACT_IDX].config.transmit_rate_bytes = RATE_100M;
+        root.shared_root_lease = Some(root_lease.clone());
+        root.exact_work_seen_ns = now;
+        apply_cos_queue_flow_fair_promotion(&mut root, &fast.queue_fast_path, 0);
+        let mut binding = BindingWorker::new_for_cos_drain_test(0, 0, IFX, root, fast);
+        let short_wait = cos_refill_ns_until(0, 64, RATE_100M).expect("short");
+        let full_wait = cos_refill_ns_until(0, floor + 64, RATE_100M).expect("full");
+        assert!(
+            short_wait < COS_TIMER_WHEEL_TICK_NS && full_wait >= COS_TIMER_WHEEL_TICK_NS,
+            "premise: 64 B alone ({short_wait} ns) < 50 us while F+64 ({full_wait} ns) >= 50 us"
+        );
+        assert!(sim_enqueue(
+            &mut binding,
+            NONEXACT_QUEUE,
+            sim_item_len(NONEXACT_QUEUE, 40_001, now, 64)
+        ));
+        assert!(drain_shaped_tx(&mut binding, now, &mut Vec::new()).is_none());
+        let root = &binding.cos.cos_interfaces[&IFX];
+        assert!(
+            root.queues[NONEXACT_IDX].hot.parked,
+            "100 Mb/s sub-floor 64 B miss (F+64 = {full_wait} ns >= 50 us) must park on wheel"
         );
         assert_eq!(
             root.queues[NONEXACT_IDX]

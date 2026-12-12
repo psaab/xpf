@@ -329,16 +329,16 @@ fn shared_cos_lease_acquire_above_floor(
 ///   `avail_above_floor >= min_bytes`, `estimate_cos_queue_wakeup_tick` sees
 ///   zero refill deficit and wakes in a single 50 us wheel tick instead of a
 ///   full low-rate refill duration.
-fn shared_cos_lease_acquire_per_batch(
+fn shared_cos_lease_acquire_per_batch_inner(
     config: SharedCoSLeaseConfig,
     state: &SharedCoSLeaseState,
     now_ns: u64,
     requested: u64,
     min_bytes: u64,
     available_floor: u64,
-) -> Result<u64, u64> {
+) -> Result<u64, (u64, u64)> {
     if requested == 0 {
-        return Err(0);
+        return Err((0, 0));
     }
     refill_shared_cos_lease_state(config, state, now_ns);
     let per_grant_cap = config.max_total_leased;
@@ -358,7 +358,8 @@ fn shared_cos_lease_acquire_per_batch(
             .min(out_headroom)
             .min(avail_above_floor);
         if granted == 0 || granted < min_bytes {
-            return Err(avail_above_floor);
+            let floor_deficit = available_floor.saturating_sub(available_tokens);
+            return Err((avail_above_floor, floor_deficit));
         }
         let new_credits = pack_shared_cos_lease_credits(
             available_tokens.saturating_sub(granted),
@@ -374,6 +375,25 @@ fn shared_cos_lease_acquire_per_batch(
             return Ok(granted);
         }
     }
+}
+
+fn shared_cos_lease_acquire_per_batch(
+    config: SharedCoSLeaseConfig,
+    state: &SharedCoSLeaseState,
+    now_ns: u64,
+    requested: u64,
+    min_bytes: u64,
+    available_floor: u64,
+) -> Result<u64, u64> {
+    shared_cos_lease_acquire_per_batch_inner(
+        config,
+        state,
+        now_ns,
+        requested,
+        min_bytes,
+        available_floor,
+    )
+    .map_err(|(avail_above_floor, _)| avail_above_floor)
 }
 
 fn shared_cos_lease_consume(state: &SharedCoSLeaseState, bytes: u64) {
@@ -1853,6 +1873,30 @@ impl SharedCoSRootLease {
         #[cfg(test)]
         let _scope = lease_cas_probe::RootScope::enter();
         shared_cos_lease_acquire_per_batch(
+            self.config,
+            &self.state,
+            now_ns,
+            requested,
+            min_bytes,
+            pool_floor,
+        )
+    }
+
+    /// #19074: `acquire_per_batch` variant that returns `(avail_above_floor,
+    /// floor_deficit)` on shortfall, preserving the sub-floor byte deficit
+    /// (`pool_floor - available_tokens`) when `available_tokens < pool_floor`
+    /// so sub-tick retry timers compute the true refill wait to reach
+    /// `pool_floor + head_len`.
+    pub(in crate::afxdp) fn acquire_per_batch_with_deficit(
+        &self,
+        now_ns: u64,
+        requested: u64,
+        min_bytes: u64,
+        pool_floor: u64,
+    ) -> Result<u64, (u64, u64)> {
+        #[cfg(test)]
+        let _scope = lease_cas_probe::RootScope::enter();
+        shared_cos_lease_acquire_per_batch_inner(
             self.config,
             &self.state,
             now_ns,
