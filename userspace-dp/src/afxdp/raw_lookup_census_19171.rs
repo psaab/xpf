@@ -302,6 +302,7 @@ const RAW_LOOKUP_CALLERS: &[(&str, &str, &str, usize, Class)] = &[
     ("afxdp/session_glue/commands/demote_owner_rgs.rs", "handle_demote_owner_rgs", "lookup_forwarding_resolution_for_session_without_cache", 1, Class::Judged),
     ("afxdp/session_glue/commands/refresh_owner_rgs.rs", "evaluate_refresh_owner_rgs_row", "lookup_forwarding_resolution_for_session_without_cache", 1, Class::Judged),
     ("afxdp/session_glue/commands/upsert_synced.rs", "handle_upsert_synced", "lookup_forwarding_resolution_for_session_without_cache", 1, Class::StandbyReadiness),
+    ("afxdp/session_glue/resolution.rs", "live_fib_converged_to_peer_egress", "lookup_forwarding_resolution_inner_ecmp", 1, Class::ReadOnly),
     ("afxdp/session_glue/resolution.rs", "lookup_forwarding_resolution_for_session", "lookup_forwarding_resolution_for_session_with_cache", 1, Class::Implementation),
     ("afxdp/session_glue/resolution.rs", "lookup_forwarding_resolution_for_session_with_cache", "lookup_forwarding_resolution_with_dynamic_for_flow", 1, Class::Implementation),
     ("afxdp/session_glue/resolution.rs", "lookup_forwarding_resolution_for_session_with_cache", "lookup_forwarding_resolution_with_dynamic_for_flow_in_table", 1, Class::Implementation),
