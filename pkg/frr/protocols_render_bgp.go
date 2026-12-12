@@ -437,7 +437,8 @@ func (m *Manager) renderBGP16125(b *strings.Builder, bgp *config.BGPConfig, vali
 		// whose address determines their family. A global default export still
 		// reaches family-less IPv4 peers, which FRR default-activates under
 		// ipv4 unicast unless the renderer places them there explicitly.
-		var inet4Neighbors, inet4DisabledNeighbors, inet6Neighbors []*config.BGPNeighbor
+		var inet4Entries []renderedBGPNeighborAF
+		var inet4DisabledNeighbors, inet6Neighbors []*config.BGPNeighbor
 		// FRR auto-activates neighbors under IPv4 unicast by default. A peer
 		// intended only for IPv6 (explicit inet6 or a family-less IPv6 address)
 		// must be explicitly disabled here, or FRR claims the IPv4 AF too.
@@ -446,59 +447,38 @@ func (m *Manager) renderBGP16125(b *strings.Builder, bgp *config.BGPConfig, vali
 		// activated here — vtysh rejects `neighbor <ip> activate` for an
 		// undeclared neighbor, failing the whole managed section.
 		for _, n := range validNeighbors {
-			// A neighbor lands in the ipv4 (default) AF when it explicitly
-			// declares family inet, OR when a peer-level policy must reach it
-			// and it has not been pinned to inet6: a global export/import
-			// default, or its own per-neighbor export/import (FRR default-
-			// activates a family-less neighbor under ipv4 unicast). Per-
-			// neighbor import/export inclusion is #2490 (symmetric to the
-			// global-default inclusion #2473 added).
-			hasOwnPolicy := hasNonEmptyPolicy(n.Export) || hasNonEmptyPolicy(n.Import)
-			// The "default-activate a family-less policied neighbor under
-			// ipv4 unicast" fall-through (#2473/#2490) is correct ONLY for
-			// an IPv4 peer address. An IPv6 peer (e.g. 2001:db8::1) with a
-			// policy but no explicit `family inet6` also satisfies
-			// !n.FamilyInet6, so the pre-#2941 code activated it under
-			// `address-family ipv4 unicast` — the WRONG family. FRR cannot
-			// resolve an IPv4 next-hop over an IPv6 peer (no RFC 8950
-			// extended-next-hop) so the session drops prefixes / fails, and
-			// the neighbor never participates in ipv6 unicast. Gate the
-			// ipv4 fall-through on the peer address family, and route an
-			// IPv6-address family-less-but-policied neighbor into the ipv6
-			// set instead so it activates under ipv6 unicast (#2941). The
-			// same address-family classification applies with NO policy at
-			// all (#11564): a family-less IPv6 peer with neither a global
-			// default nor its own export/import otherwise lands in NEITHER
-			// set. Because FRR default-activates IPv4 peers, keep a family-
-			// less IPv6 peer explicitly disabled in IPv4 and activate it
-			// only under IPv6.
+			// The "default-activate a family-less IPv4 neighbor under ipv4
+			// unicast" fall-through (#2473/#2490) applies ONLY to an IPv4 peer
+			// address. An IPv6 peer (e.g. 2001:db8::1) with no explicit family
+			// routes into ipv6 unicast and is explicitly disabled in ipv4
+			// (#2941/#11564).
 			isIPv6Peer := strings.Contains(n.Address, ":")
-			policyDefault := len(globalExportChain) > 0 || len(globalImportChain) > 0 || hasOwnPolicy
-			hasAFNeighborAttributes := n.RouteReflectorClient || n.AllowASIn > 0 || n.RemovePrivateAS || n.DefaultOriginate
-			// Router-level emission of these controls configures IPv4 unicast
-			// by default in FRR. Keep family-less IPv4 neighbors in an explicit
-			// AF block so their existing IPv4 behavior is preserved when the
-			// controls are rendered in their actual address family below.
-			// DefaultOriginate belongs here too (#14381): without it a
-			// family-less IPv4 peer whose only AF attribute was
-			// default-originate landed in no set and the default route was
-			// never advertised.
-			// A cross-family per-neighbor inet declaration is equally
-			// unrenderable: fail closed instead of allowing FRR's default AF.
+			// SAFIs xpf cannot render (and cross-family per-neighbor inet
+			// declarations) must fail closed instead of falling through to
+			// FRR's default IPv4-unicast activation (#11815). Explicitly
+			// supported unicast remains independently valid.
 			hasUnrenderableFamily := n.UnsupportedInetSAFI || n.UnsupportedInet6SAFI || n.CrossFamilyInet
-			// SAFIs xpf cannot render must not fall through to FRR's default
-			// IPv4-unicast activation (the original labeled-unicast miscompile,
-			// #11815). Explicitly supported unicast remains independently valid.
-			// #16870: a neighbour that will attach the #15157 default-export
-			// map must also be classified into the AF that renders that
-			// attachment. A family-less, policy-less IPv4 peer otherwise
-			// lands in no set while FRR default-activates it in IPv4
-			// unicast with no out-map, leaking another peer's originated
-			// routes. Definition (bgpUsesDefaultExport15157) and attachment
-			// now share this one predicate.
-			needsDefaultExport := bgpNeighborNeedsDefaultExport15157(n, bgp, globalExportChain, policyOptions)
-			if (n.FamilyInet || ((policyDefault || hasAFNeighborAttributes || needsDefaultExport) && !n.FamilyInet6 && !hasUnrenderableFamily)) && !isIPv6Peer {
-				inet4Neighbors = append(inet4Neighbors, n)
+			// #17023: single-source IPv4 AF placement. Probe the canonical
+			// per-neighbor AF body renderer ONCE into a scratch buffer for
+			// eligible IPv4 candidates and cache the rendered bytes so the
+			// IPv4 AF block writes them verbatim without re-rendering (which
+			// would duplicate slog.Warn emissions on belt-omitted attributes).
+			// Explicit `family inet` always activates even when the body is
+			// empty; a family-less IPv4 peer enters ipv4 unicast iff
+			// renderBGPNeighborAFBody actually emits bytes (covering all AF
+			// attributes, maximum-prefix, own/global policies, #15157/#16870
+			// default-export, #10129 narrowed aliases, and #7625 emptied-chain
+			// deny while excluding belt-omitted no-ops and bare-token global
+			// redistributes).
+			if !isIPv6Peer && (n.FamilyInet || (!n.FamilyInet6 && !hasUnrenderableFamily)) {
+				var body strings.Builder
+				m.renderBGPNeighborAFBody(&body, bgpAFInet, n, bgp, globalExportChain, globalImportChain, policyOptions, carvedSingles, carvedComposed)
+				if n.FamilyInet || body.Len() > 0 {
+					inet4Entries = append(inet4Entries, renderedBGPNeighborAF{
+						addr: n.Address,
+						body: body.String(),
+					})
+				}
 			}
 			if !n.FamilyInet && (n.FamilyInet6 || isIPv6Peer || hasUnrenderableFamily) {
 				inet4DisabledNeighbors = append(inet4DisabledNeighbors, n)
@@ -516,72 +496,13 @@ func (m *Manager) renderBGP16125(b *strings.Builder, bgp *config.BGPConfig, vali
 		// reaches the IGP `maximum-paths` lines (OSPF/zebra) above via
 		// ecmpMaxPaths.
 		bgpMaxPaths := bgp.Multipath
-		if len(inet4Neighbors) > 0 || len(inet4DisabledNeighbors) > 0 || bgpMaxPaths > 1 || dampeningLine != "" {
-			b.WriteString(" !\n address-family ipv4 unicast\n")
-			b.WriteString(dampeningLine)
-			if bgpMaxPaths > 1 {
-				fmt.Fprintf(b, "  maximum-paths %d\n", bgpMaxPaths)
-				// FRR `maximum-paths N` enables eBGP multipath only; iBGP
-				// multipath requires the separate `maximum-paths ibgp N`
-				// command, gated on the explicit `protocols bgp multipath
-				// ibgp` knob (#2978).
-				if bgp.MultipathIBGP {
-					fmt.Fprintf(b, "  maximum-paths ibgp %d\n", bgpMaxPaths)
-				}
-			}
+		if len(inet4Entries) > 0 || len(inet4DisabledNeighbors) > 0 || bgpMaxPaths > 1 || dampeningLine != "" {
+			renderBGPAFPreamble(b, bgpAFInet, dampeningLine, bgpMaxPaths, bgp.MultipathIBGP)
 			for _, n := range inet4DisabledNeighbors {
 				fmt.Fprintf(b, "  no neighbor %s activate\n", n.Address)
 			}
-			for _, n := range inet4Neighbors {
-				fmt.Fprintf(b, "  neighbor %s activate\n", n.Address)
-				renderBGPRouteReflectorClient14585(b, bgp.LocalAS, n)
-				renderBGPAllowASIn(b, n)
-				renderBGPRemovePrivate14585(b, bgp.LocalAS, n)
-
-				if n.DefaultOriginate {
-					fmt.Fprintf(b, "  neighbor %s default-originate\n", n.Address)
-				}
-				writeBGPMaximumPrefix15010(b, n.Address, "inet", bgpPrefixLimitInet15010(n))
-				// Outbound filter. The effective export CHAIN (neighbor's own
-				// list, else the global default) is pre-filtered to DEFINED
-				// policy-statements (filterDefinedPolicies), so bare/undefined
-				// refs never render a dangling `route-map out` (#2473/#2539) —
-				// bare tokens stay on the redistribute path. (#6807: a dangling
-				// out-ref would DENY, not permit as this said; the definition
-				// side is what #6807 fixes.) A single-policy chain references the standalone
-				// route-map (byte-identical to pre-#5277); a chain of >= 2
-				// references the composed route-map that preserves the ordered
-				// Junos policy chain (#5277) instead of dropping all but the
-				// last.
-				rm := bgpNeighborExportRef(n, bgp, globalExportChain, policyOptions)
-				if alias := m.narrowedAliasRef10129(n, bgp, globalExportChain, policyOptions, true); alias != "" {
-					rm = alias
-				}
-				if rm != "" {
-					fmt.Fprintf(b, "  neighbor %s route-map %s out\n", n.Address, frrName(rm))
-				}
-				// Junos `then next-hop self` is lowered per-term INSIDE the
-				// export route-map as `set ip/ipv6 next-hop peer-address`
-				// (which resolves to self in the outbound direction), NOT the
-				// neighbor-wide `neighbor <peer> next-hop-self` knob. The knob
-				// ran after route selection and rewrote EVERY route advertised
-				// to the peer, widening a term-scoped action to all of the
-				// neighbor's routes (#5115). The route-map lowering still
-				// overrides iBGP next-hops (the #2977 fix), now scoped to
-				// the term, and route-reflector-reflected next-hops when
-				// the stanza renders `bgp route-reflector
-				// allow-outbound-policy` (#16800). See the `term.NextHop ==
-				//
-				// Inbound filter (#2490/#5277/#19329). Same chain composition as the
-				// outbound path, with direction-aware BGP import alias substitution
-				// when any member carries `from protocol` or the shared map is carved.
-				rm = bgpNeighborImportRefWithCarved19329(n, bgp, globalImportChain, policyOptions, carvedSingles, carvedComposed)
-				if alias := m.narrowedAliasRef10129(n, bgp, globalImportChain, policyOptions, false); alias != "" {
-					rm = alias
-				}
-				if rm != "" {
-					fmt.Fprintf(b, "  neighbor %s route-map %s in\n", n.Address, frrName(rm))
-				}
+			for _, entry := range inet4Entries {
+				writeBGPNeighborAF(b, entry)
 			}
 			b.WriteString(" exit-address-family\n")
 		}
@@ -589,53 +510,141 @@ func (m *Manager) renderBGP16125(b *strings.Builder, bgp *config.BGPConfig, vali
 		// accepts the block with no IPv6 neighbor, and a later IPv6 peer then
 		// sees the routes.
 		if len(inet6Neighbors) > 0 || bgpMaxPaths > 1 || bgpIPv6Redist.Len() > 0 || dampeningLine != "" {
-			b.WriteString(" !\n address-family ipv6 unicast\n")
-			// #19363: router-level `distance bgp` above applies only to
-			// IPv4 unicast in FRR bgpd. Pin IPv6 unicast to Junos BGP
-			// preference 170 inside the IPv6 AF block (global and per-VRF)
-			// so IPv6 eBGP/iBGP routes do not fall back to FRR's 20/200.
-			b.WriteString(junosBGPAFDistanceLine)
-			b.WriteString(dampeningLine)
-			if bgpMaxPaths > 1 {
-				fmt.Fprintf(b, "  maximum-paths %d\n", bgpMaxPaths)
-				// iBGP multipath (#2978) — see the ipv4 block above.
-				if bgp.MultipathIBGP {
-					fmt.Fprintf(b, "  maximum-paths ibgp %d\n", bgpMaxPaths)
-				}
-			}
+			renderBGPAFPreamble(b, bgpAFInet6, dampeningLine, bgpMaxPaths, bgp.MultipathIBGP)
 			b.WriteString(bgpIPv6Redist.String())
 			for _, n := range inet6Neighbors {
-				fmt.Fprintf(b, "  neighbor %s activate\n", n.Address)
-				renderBGPRouteReflectorClient14585(b, bgp.LocalAS, n)
-				renderBGPAllowASIn(b, n)
-				renderBGPRemovePrivate14585(b, bgp.LocalAS, n)
-				if n.DefaultOriginate {
-					fmt.Fprintf(b, "  neighbor %s default-originate\n", n.Address)
-				}
-				writeBGPMaximumPrefix15010(b, n.Address, "inet6", bgpPrefixLimitInet6_15010(n))
-				rm := bgpNeighborExportRef(n, bgp, globalExportChain, policyOptions)
-				if alias := m.narrowedAliasRef10129(n, bgp, globalExportChain, policyOptions, true); alias != "" {
-					rm = alias
-				}
-				if rm != "" {
-					fmt.Fprintf(b, "  neighbor %s route-map %s out\n", n.Address, frrName(rm))
-				}
-				// `then next-hop self` is lowered per-term in the export
-				// route-map as `set ip/ipv6 next-hop peer-address`, NOT a
-				// neighbor-wide `next-hop-self` knob (#5115) — see the ipv4
-				// block above.
-				// Inbound filter (#2490/#5277/#19329) — see the ipv4 block above.
-				rm = bgpNeighborImportRefWithCarved19329(n, bgp, globalImportChain, policyOptions, carvedSingles, carvedComposed)
-				if alias := m.narrowedAliasRef10129(n, bgp, globalImportChain, policyOptions, false); alias != "" {
-					rm = alias
-				}
-				if rm != "" {
-					fmt.Fprintf(b, "  neighbor %s route-map %s in\n", n.Address, frrName(rm))
-				}
+				var body strings.Builder
+				m.renderBGPNeighborAFBody(&body, bgpAFInet6, n, bgp, globalExportChain, globalImportChain, policyOptions, carvedSingles, carvedComposed)
+				writeBGPNeighborAF(b, renderedBGPNeighborAF{
+					addr: n.Address,
+					body: body.String(),
+				})
 			}
 			b.WriteString(" exit-address-family\n")
 		}
 
 		b.WriteString("exit\n!\n")
 	}
+}
+
+// bgpAFSpec parameterizes address-family rendering across IPv4 unicast
+// and IPv6 unicast (#17023) so preamble emission, per-neighbor AF body
+// rendering, and family-less IPv4 placement share one single source of
+// truth.
+type bgpAFSpec struct {
+	header       string
+	label        string
+	distanceLine string
+	prefixLimit  func(*config.BGPNeighbor) bgpPrefixLimitRender15010
+}
+
+var (
+	bgpAFInet = bgpAFSpec{
+		header:       " !\n address-family ipv4 unicast\n",
+		label:        "inet",
+		distanceLine: "",
+		prefixLimit:  bgpPrefixLimitInet15010,
+	}
+	bgpAFInet6 = bgpAFSpec{
+		header: " !\n address-family ipv6 unicast\n",
+		label:  "inet6",
+		// #19363: router-level `distance bgp` applies only to IPv4 unicast
+		// in FRR bgpd. Pin IPv6 unicast to Junos BGP preference 170 inside
+		// the IPv6 AF block (global and per-VRF) so IPv6 eBGP/iBGP routes
+		// do not fall back to FRR's 20/200.
+		distanceLine: junosBGPAFDistanceLine,
+		prefixLimit:  bgpPrefixLimitInet6_15010,
+	}
+)
+
+// renderedBGPNeighborAF caches a neighbor's already-rendered AF body so
+// IPv4 placement classification and block emission never call
+// renderBGPNeighborAFBody twice (#17023).
+type renderedBGPNeighborAF struct {
+	addr string
+	body string
+}
+
+// renderBGPAFPreamble emits the address-family header, optional AF-scoped
+// distance line (#19363), optional dampening line (#15185), and multipath
+// settings (#2791/#2978) in canonical order for both IPv4 and IPv6 unicast.
+func renderBGPAFPreamble(b *strings.Builder, af bgpAFSpec, dampeningLine string, bgpMaxPaths int, multipathIBGP bool) {
+	b.WriteString(af.header)
+	if af.distanceLine != "" {
+		b.WriteString(af.distanceLine)
+	}
+	b.WriteString(dampeningLine)
+	if bgpMaxPaths > 1 {
+		fmt.Fprintf(b, "  maximum-paths %d\n", bgpMaxPaths)
+		// FRR `maximum-paths N` enables eBGP multipath only; iBGP
+		// multipath requires the separate `maximum-paths ibgp N`
+		// command, gated on the explicit `protocols bgp multipath
+		// ibgp` knob (#2978).
+		if multipathIBGP {
+			fmt.Fprintf(b, "  maximum-paths ibgp %d\n", bgpMaxPaths)
+		}
+	}
+}
+
+// renderBGPNeighborAFBody is the single source of truth for every
+// per-neighbor line emitted after `neighbor <addr> activate` inside an
+// address-family block (#17023). Family-less IPv4 placement probes this
+// function directly — any new per-neighbor AF attribute added here
+// automatically participates in IPv4 placement without a parallel mirror.
+func (m *Manager) renderBGPNeighborAFBody(b *strings.Builder, af bgpAFSpec, n *config.BGPNeighbor, bgp *config.BGPConfig, globalExportChain, globalImportChain []string, policyOptions *config.PolicyOptionsConfig, carvedSingles, carvedComposed map[string]bool) {
+	renderBGPRouteReflectorClient14585(b, bgp.LocalAS, n)
+	renderBGPAllowASIn(b, n)
+	renderBGPRemovePrivate14585(b, bgp.LocalAS, n)
+	if n.DefaultOriginate {
+		fmt.Fprintf(b, "  neighbor %s default-originate\n", n.Address)
+	}
+	writeBGPMaximumPrefix15010(b, n.Address, af.label, af.prefixLimit(n))
+	// Outbound filter. The effective export CHAIN (neighbor's own
+	// list, else the global default) is pre-filtered to DEFINED
+	// policy-statements (filterDefinedPolicies), so bare/undefined
+	// refs never render a dangling `route-map out` (#2473/#2539) —
+	// bare tokens stay on the redistribute path. (#6807: a dangling
+	// out-ref would DENY, not permit as this said; the definition
+	// side is what #6807 fixes.) A single-policy chain references the standalone
+	// route-map (byte-identical to pre-#5277); a chain of >= 2
+	// references the composed route-map that preserves the ordered
+	// Junos policy chain (#5277) instead of dropping all but the
+	// last.
+	rm := bgpNeighborExportRef(n, bgp, globalExportChain, policyOptions)
+	if alias := m.narrowedAliasRef10129(n, bgp, globalExportChain, policyOptions, true); alias != "" {
+		rm = alias
+	}
+	if rm != "" {
+		fmt.Fprintf(b, "  neighbor %s route-map %s out\n", n.Address, frrName(rm))
+	}
+	// Junos `then next-hop self` is lowered per-term INSIDE the
+	// export route-map as `set ip/ipv6 next-hop peer-address`
+	// (which resolves to self in the outbound direction), NOT the
+	// neighbor-wide `neighbor <peer> next-hop-self` knob. The knob
+	// ran after route selection and rewrote EVERY route advertised
+	// to the peer, widening a term-scoped action to all of the
+	// neighbor's routes (#5115). The route-map lowering still
+	// overrides iBGP next-hops (the #2977 fix), now scoped to
+	// the term, and route-reflector-reflected next-hops when
+	// the stanza renders `bgp route-reflector
+	// allow-outbound-policy` (#16800).
+	//
+	// Inbound filter (#2490/#5277/#19329). Same chain composition as the
+	// outbound path, with direction-aware BGP import alias substitution
+	// when any member carries `from protocol` or the shared map is carved.
+	rm = bgpNeighborImportRefWithCarved19329(n, bgp, globalImportChain, policyOptions, carvedSingles, carvedComposed)
+	if alias := m.narrowedAliasRef10129(n, bgp, globalImportChain, policyOptions, false); alias != "" {
+		rm = alias
+	}
+	if rm != "" {
+		fmt.Fprintf(b, "  neighbor %s route-map %s in\n", n.Address, frrName(rm))
+	}
+}
+
+// writeBGPNeighborAF writes a neighbor's activation line followed by its
+// already-rendered AF body. It is the single emission site for
+// `neighbor %s activate` across both IPv4 and IPv6 unicast (#17023).
+func writeBGPNeighborAF(b *strings.Builder, entry renderedBGPNeighborAF) {
+	fmt.Fprintf(b, "  neighbor %s activate\n", entry.addr)
+	b.WriteString(entry.body)
 }

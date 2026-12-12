@@ -102,10 +102,15 @@ func TestGenerateProtocols_BGPDefaultOriginateFamilyLess14381(t *testing.T) {
 		}
 	})
 
-	t.Run("family-less ipv4 prefix limit alone stays no-block (scope guard)", func(t *testing.T) {
-		// Prefix limits are only set together with an explicit family by the
-		// compiler, so they are not an independent activation trigger for
-		// #14381; this pins that the fix does not widen beyond default-originate.
+	t.Run("family-less ipv4 prefix limit alone activates ipv4 (#17023)", func(t *testing.T) {
+		// #17023: IPv4 placement now probes the single-source AF body
+		// renderer directly (renderBGPNeighborAFBody) instead of a parallel
+		// hand-maintained attribute checklist, so a tolerant/direct
+		// family-less IPv4 peer carrying PrefixLimitInet > 0 fails closed
+		// by opening address-family ipv4 unicast and emitting maximum-prefix
+		// rather than silently dropping the limit. (The adjacent
+		// no-AF-attributes subtest above still pins the empty-body no-block
+		// control.)
 		bgp := &config.BGPConfig{
 			LocalAS: 65001,
 			Neighbors: []*config.BGPNeighbor{
@@ -113,8 +118,14 @@ func TestGenerateProtocols_BGPDefaultOriginateFamilyLess14381(t *testing.T) {
 			},
 		}
 		got := m.generateProtocols(nil, nil, bgp, nil, nil, "", 1, nil, nil)
-		if strings.Contains(got, "192.0.2.1 maximum-prefix") {
-			t.Errorf("family-less prefix-limit-only neighbor changed behaviour:\n%s", got)
+		if !strings.Contains(got, " address-family ipv4 unicast\n") {
+			t.Fatalf("missing ipv4 unicast block for family-less prefix-limit peer:\n%s", got)
+		}
+		if !strings.Contains(got, "  neighbor 192.0.2.1 activate\n") {
+			t.Errorf("missing activate under ipv4 unicast:\n%s", got)
+		}
+		if !strings.Contains(got, "  neighbor 192.0.2.1 maximum-prefix 100 warning-only\n") {
+			t.Errorf("missing maximum-prefix under ipv4 unicast:\n%s", got)
 		}
 	})
 }
