@@ -402,9 +402,9 @@ driveable work remains.
   additionally run
   `/security-matrix` directional cases on their proper topology.
   **Do not regress max throughput**: the decidable rule is Step 3
-  item 4 (run 5x per head per family; block if the PR median is >10%
-  below the same-cluster master median, or PR multi-stream retransmits
-  (summed) exceed master's, or any forwarding failure). Known-external
+  item 4 and `docs/close-all-issues-plan.md` §6.4 (run 5x per head per
+  family; block if the PR median is >10% below the same-cluster master
+  median, or retransmits fail §6.4, or any forwarding failure). Known-external
   failures (e.g. upstream lab IPv6 target dead from the firewall
   itself) are recorded as such, not chased.
 - **Don't bail**: no yielding at phase boundaries, todo flips, or partial
@@ -1109,15 +1109,19 @@ For each PR an agent opens:
    measurement always follows a config reset so prior-PR state cannot
    leak in.
    - Connectivity + single-stream cells (4: v4/v6 × push/reverse):
-     PASS iff traffic flows and PR retransmits ≤ master retransmits
-     for the same cell. Single-stream throughput is not rate-gated
-     (per-CPU caps make it a connectivity check, not a perf check).
+     PASS iff traffic flows and single-stream retransmits clear
+     `docs/close-all-issues-plan.md` §6.4 (a single exceedance is not an
+     unconditional blocker; it must reproduce on the same leg in the
+     paired same-window repeat against fresh master control to FAIL).
+     Single-stream throughput is not rate-gated (per-CPU caps make it a
+     connectivity check, not a perf check).
    - Multi-stream throughput cell (`-P 12 -t 10 -R`, v4 and v6):
      run 5× per head per family. For each family, BLOCK if the PR
      five-run median is more than 10% below the same-cluster master's
      five-run median, regardless of how many individual runs are
-     below that median; otherwise PASS this rate check only if the
-     PR's summed retransmits are ≤ the master's summed retransmits.
+     below that median; retransmit judging follows the per-run + 2-arm
+     pooled rule in `docs/close-all-issues-plan.md` §6.4 (do not fail on
+     a single N=5 sum exceedance).
      Do not waive a median regression because of run consistency or
      a 10–15% noise/retry clause. The accepted tradeoff is possible
      false-blocking on a degraded-lab day; the 10% median tolerance

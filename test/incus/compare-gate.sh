@@ -3,7 +3,26 @@
 # cells and emit exactly one ledger row for the judged window.
 #
 #   compare-gate.sh <pr_root> <pr_deb> <pr_deb_version> <pr_source_sha> \
-#       <pr_runtime_version> <baseline_out> <pr_out> <control_out> <out>
+#       <pr_runtime_version> <baseline_out> <pr_out> <control_out> <out> \
+#       [repeat_pr_out repeat_control_out]
+#
+# Retransmit judging (#19043, docs/close-all-issues-plan.md §6.4):
+# - Multi-stream (-P 12 -t 10 -R, N=5 runs/family): per-run criterion marks an
+#   arm WORSE iff median(PR) > median(M) AND Q3(PR) > Q3(M) using inclusive
+#   quartiles (statistics.quantiles(..., n=4, method='inclusive')). If pair 1
+#   is NOT WORSE in either family, PASS immediately. When pair 2
+#   (repeat_pr_out + repeat_control_out) is supplied, master runs are pooled
+#   (M_pooled = M_1 U M_2, N=10) and multi-stream FAILs iff BOTH PR_1 and PR_2
+#   are WORSE against M_pooled in the same family; otherwise PASS (variance
+#   cleared by 2-arm pooled check).
+# - Single-stream (1 run/leg): compared against fresh same-window master
+#   control (not stale baseline). Single exceedance in pair 1 blocks until a
+#   paired repeat is provided; in 2-arm mode, FAILs iff exceedance reproduces
+#   on the same leg in both pairs.
+# - When pair 2 used a bumped deb version (to satisfy apt non-downgrade after
+#   pair 1's control deploy), pass XPF_REPEAT_PR_DEB and
+#   XPF_REPEAT_PR_DEB_VERSION; pair 2's deployed-identity.txt is attested
+#   against that deb and the same PR_SHA before any verdict is computed.
 #
 # The PR identity evidence (<pr_out>/deployed-identity.txt) is validated
 # BEFORE any verdict is computed or printed, and before any ledger shard
@@ -47,6 +66,22 @@ BASELINE_OUT=${6:?fresh baseline artifacts required}
 PR_OUT=${7:?PR artifacts required}
 CONTROL_OUT=${8:?fresh control artifacts required}
 OUT=${9:?comparison artifacts required}
+REPEAT_PR_OUT=${10:-}
+REPEAT_CONTROL_OUT=${11:-}
+if [[ -n "$REPEAT_PR_OUT" && -z "$REPEAT_CONTROL_OUT" ]] || [[ -z "$REPEAT_PR_OUT" && -n "$REPEAT_CONTROL_OUT" ]]; then
+	echo "paired repeat requires both repeat_pr_out and repeat_control_out" >&2
+	exit 77
+fi
+REPEAT_PR_DEB=${XPF_REPEAT_PR_DEB:-}
+REPEAT_PR_DEB_VERSION=${XPF_REPEAT_PR_DEB_VERSION:-}
+if [[ -n "$REPEAT_PR_DEB" && -z "$REPEAT_PR_DEB_VERSION" ]] || [[ -z "$REPEAT_PR_DEB" && -n "$REPEAT_PR_DEB_VERSION" ]]; then
+	echo "XPF_REPEAT_PR_DEB and XPF_REPEAT_PR_DEB_VERSION must be set together" >&2
+	exit 77
+fi
+if [[ -n "$REPEAT_PR_OUT" && -z "$REPEAT_PR_DEB" ]]; then
+	REPEAT_PR_DEB="$PR_DEB"
+	REPEAT_PR_DEB_VERSION="$PR_DEB_VERSION"
+fi
 GATE_ID=${XPF_GATE_ID:-}
 if [[ -z "$GATE_ID" ]]; then
 	echo "XPF_GATE_ID is required" >&2
@@ -69,17 +104,19 @@ fi
 # binaries here. Every failure below exits before the verdict section
 # runs, so no `verdict=` line and no ledger shard can escape ahead of
 # the attestation they would claim.
-identity="$PR_OUT/deployed-identity.txt"
-if [[ ! -s "$identity" ]]; then
-	echo "missing PR deployed identity evidence: $identity" >&2
-	exit 77
-fi
+validate_pr_identity() {
+	local label="$1" cell_out="$2" deb="$3" deb_version="$4" expected_sha="$5"
+	local identity="$cell_out/deployed-identity.txt"
+	if [[ ! -s "$identity" ]]; then
+		echo "missing $label deployed identity evidence: $identity" >&2
+		exit 77
+	fi
 
-# Parse into a checked variable: a failing parser must abort the gate,
-# never dissolve into an empty array that set -u detonates later
-# (#18977: `readarray < <(...)` masked exactly that failure).
-parsed_identity=""
-if ! parsed_identity=$(python3 -I - "$identity" "$FW0" "$FW1" <<'PY'
+	# Parse into a checked variable: a failing parser must abort the gate,
+	# never dissolve into an empty array that set -u detonates later
+	# (#18977: `readarray < <(...)` masked exactly that failure).
+	local parsed_identity=""
+	if ! parsed_identity=$(python3 -I - "$identity" "$FW0" "$FW1" <<'PY'
 import pathlib, sys
 
 required = ("running_sha", "helper_sha", "deb_version", "source_sha")
@@ -121,36 +158,58 @@ if records[0]["node0"] == records[1]["node1"]:
 for node in (0, 1):
     print("\t".join(records[node][k] for k in required))
 PY
-); then
-	echo "unparsable PR deployed identity evidence: $identity" >&2
-	exit 77
-fi
-mapfile -t ids <<<"$parsed_identity"
-if [[ ${#ids[@]} -ne 2 ]]; then
-	echo "PR deployed identity evidence must yield exactly two node records" >&2
-	exit 77
-fi
-IFS=$'\t' read -r pr_run_sha0 pr_run_helper0 pr_running_version0 pr_runtime_sha0 <<<"${ids[0]}"
-IFS=$'\t' read -r pr_run_sha1 pr_run_helper1 pr_running_version1 pr_runtime_sha1 <<<"${ids[1]}"
+	); then
+		echo "unparsable $label deployed identity evidence: $identity" >&2
+		exit 77
+	fi
+	local -a ids=()
+	mapfile -t ids <<<"$parsed_identity"
+	if [[ ${#ids[@]} -ne 2 ]]; then
+		echo "$label deployed identity evidence must yield exactly two node records" >&2
+		exit 77
+	fi
+	local run_sha0 run_helper0 running_version0 runtime_sha0
+	local run_sha1 run_helper1 running_version1 runtime_sha1
+	IFS=$'\t' read -r run_sha0 run_helper0 running_version0 runtime_sha0 <<<"${ids[0]}"
+	IFS=$'\t' read -r run_sha1 run_helper1 running_version1 runtime_sha1 <<<"${ids[1]}"
 
-# The pinned deb is the ground truth for what should be running: both
-# nodes' running and helper SHAs must equal the staged bytes inside it,
-# not merely agree with each other (a pair of nodes running the same
-# wrong build attests nothing).
-if ! pr_xpfd_sha=$(deploy_manifest_sha_from_deb "$PR_DEB" xpfd); then
-	echo "cannot read xpfd manifest SHA from pinned deb: $PR_DEB" >&2
-	exit 77
-fi
-if ! pr_helper_sha=$(deploy_manifest_sha_from_deb "$PR_DEB" xpf-userspace-dp); then
-	echo "cannot read xpf-userspace-dp manifest SHA from pinned deb: $PR_DEB" >&2
-	exit 77
-fi
-if [[ "$pr_run_sha0" != "$pr_xpfd_sha" || "$pr_run_sha1" != "$pr_xpfd_sha" ||
-	"$pr_run_helper0" != "$pr_helper_sha" || "$pr_run_helper1" != "$pr_helper_sha" ||
-	"$pr_running_version0" != "$PR_DEB_VERSION" || "$pr_running_version1" != "$PR_DEB_VERSION" ||
-	"$pr_runtime_sha0" != "$PR_SHA" || "$pr_runtime_sha1" != "$PR_SHA" ]]; then
-	echo "PR identity evidence does not match the pinned deb" >&2
-	exit 77
+	# The pinned deb is the ground truth for what should be running: both
+	# nodes' running and helper SHAs must equal the staged bytes inside it,
+	# not merely agree with each other (a pair of nodes running the same
+	# wrong build attests nothing).
+	local xpfd_sha helper_sha
+	if ! xpfd_sha=$(deploy_manifest_sha_from_deb "$deb" xpfd); then
+		echo "cannot read xpfd manifest SHA from pinned deb: $deb" >&2
+		exit 77
+	fi
+	if ! helper_sha=$(deploy_manifest_sha_from_deb "$deb" xpf-userspace-dp); then
+		echo "cannot read xpf-userspace-dp manifest SHA from pinned deb: $deb" >&2
+		exit 77
+	fi
+	if [[ "$run_sha0" != "$xpfd_sha" || "$run_sha1" != "$xpfd_sha" ||
+		"$run_helper0" != "$helper_sha" || "$run_helper1" != "$helper_sha" ||
+		"$running_version0" != "$deb_version" || "$running_version1" != "$deb_version" ||
+		"$runtime_sha0" != "$expected_sha" || "$runtime_sha1" != "$expected_sha" ]]; then
+		echo "$label identity evidence does not match the pinned deb" >&2
+		exit 77
+	fi
+	VALIDATED_XPFD_SHA="$xpfd_sha"
+	VALIDATED_HELPER_SHA="$helper_sha"
+	VALIDATED_RUN_SHA0="$run_sha0"
+	VALIDATED_RUN_SHA1="$run_sha1"
+	VALIDATED_RUN_HELPER0="$run_helper0"
+	VALIDATED_RUN_HELPER1="$run_helper1"
+}
+
+validate_pr_identity "PR" "$PR_OUT" "$PR_DEB" "$PR_DEB_VERSION" "$PR_SHA"
+pr_xpfd_sha="$VALIDATED_XPFD_SHA"
+pr_helper_sha="$VALIDATED_HELPER_SHA"
+pr_run_sha0="$VALIDATED_RUN_SHA0"
+pr_run_sha1="$VALIDATED_RUN_SHA1"
+pr_run_helper0="$VALIDATED_RUN_HELPER0"
+pr_run_helper1="$VALIDATED_RUN_HELPER1"
+if [[ -n "$REPEAT_PR_OUT" ]]; then
+	validate_pr_identity "repeat PR" "$REPEAT_PR_OUT" "$REPEAT_PR_DEB" "$REPEAT_PR_DEB_VERSION" "$PR_SHA"
 fi
 
 # ── Verdict ───────────────────────────────────────────────────────────
@@ -158,9 +217,12 @@ fi
 # The decision file is not printed until harness_result_emit has committed
 # its shard; a refused or failed emit therefore cannot leave verdict output.
 rm -f "$OUT/gate-decision.txt"
-if python3 -I - "$BASELINE_OUT" "$PR_OUT" "$CONTROL_OUT" "$OUT/gate-decision.txt" <<'PY'
+if python3 -I - "$BASELINE_OUT" "$PR_OUT" "$CONTROL_OUT" "$OUT/gate-decision.txt" "$REPEAT_PR_OUT" "$REPEAT_CONTROL_OUT" <<'PY'
 import collections,csv,pathlib,re,statistics,sys
-baseline,pr,control,out=map(pathlib.Path,sys.argv[1:])
+baseline,pr,control,out=map(pathlib.Path,sys.argv[1:5])
+repeat_pr=pathlib.Path(sys.argv[5]) if sys.argv[5] else None
+repeat_control=pathlib.Path(sys.argv[6]) if sys.argv[6] else None
+has_repeat=(repeat_pr is not None and repeat_control is not None)
 issues=[]
 voids=[]
 notes=[]
@@ -214,8 +276,8 @@ def read_summary(cell,name):
             voids.append(f'{name}: missing iperf cells {sorted(missing)}')
         for n in expected & d.keys():
             r=d[n]
-            if int(r['command_rc'])!=0 or int(r['receiver_bps'])<=0 or int(r['receiver_bytes'])<=0:
-                voids.append(f'{name}: invalid/no-flow {n} rc={r["command_rc"]} receiver_bps={r["receiver_bps"]} bytes={r["receiver_bytes"]}')
+            if int(r['command_rc'])!=0 or int(r['receiver_bps'])<=0 or int(r['receiver_bytes'])<=0 or int(r['retransmits'])<0:
+                voids.append(f'{name}: invalid/no-flow {n} rc={r["command_rc"]} receiver_bps={r["receiver_bps"]} bytes={r["receiver_bytes"]} retransmits={r["retransmits"]}')
         return d
     except Exception as e:
         voids.append(f'{name}: cannot parse {path}: {e}')
@@ -408,9 +470,24 @@ def inspect_connectivity(cell,name):
         res['ordinary_voids'].append(f'{name}: connectivity transcript skipped required cluster check(s): {disallowed_skips[0]}')
     return res
 
+def fmt_num(x):
+    return str(int(x)) if float(x).is_integer() else f'{float(x):.2f}'.rstrip('0').rstrip('.')
+
+def median_q3(xs):
+    ordered=sorted(xs)
+    _,_,q3=statistics.quantiles(ordered,n=4,method='inclusive')
+    return statistics.median(ordered),q3
+
+def is_worse(pr_vals,master_vals):
+    pm,pq=median_q3(pr_vals)
+    mm,mq=median_q3(master_vals)
+    return (pm>mm and pq>mq),(pm,pq,mm,mq)
+
 b=read_summary(baseline,'baseline')
 p=read_summary(pr,'PR')
 c=read_summary(control,'fresh master control')
+p2=read_summary(repeat_pr,'repeat PR') if has_repeat else {}
+c2=read_summary(repeat_control,'repeat fresh master control') if has_repeat else {}
 
 base_conn=inspect_connectivity(baseline,'baseline')
 pr_conn=inspect_connectivity(pr,'PR')
@@ -527,11 +604,20 @@ if not voids:
             voids.append(f'{cell.name}: throughput runner did not complete successfully')
     if rc_file(control,'throughput-result.txt')!=0:
         voids.append('fresh master control throughput runner did not complete successfully')
+    if has_repeat:
+        if rc_file(repeat_pr,'throughput-result.txt')!=0:
+            voids.append('repeat PR throughput runner did not complete successfully')
+        if rc_file(repeat_control,'throughput-result.txt')!=0:
+            voids.append('repeat fresh master control throughput runner did not complete successfully')
     if rc_file(baseline,'post-health-result.txt')!=0:
         voids.append('baseline post-throughput forwarding health did not pass')
     pr_post_health=rc_file(pr,'post-health-result.txt')
     if not voids and pr_post_health!=0:
         issues.append('post-throughput PR forwarding health failed')
+    if not voids and has_repeat and (repeat_pr/'post-health-result.txt').exists():
+        repeat_pr_post_health=rc_file(repeat_pr,'post-health-result.txt')
+        if not voids and repeat_pr_post_health!=0:
+            issues.append('repeat PR post-throughput forwarding health failed')
 
 lines=[]
 if not voids:
@@ -539,25 +625,89 @@ if not voids:
                   f'connectivity_control_failures={sorted(cf.elements())}'))
     lines.extend(notes)
     for name in sorted(n for n in expected if n.startswith('single-')):
-        base_retr=int(b[name]['retransmits']); pr_retr=int(p[name]['retransmits'])
-        lines.append(f'{name}: baseline_retransmits={base_retr} pr_retransmits={pr_retr} fresh_control_retransmits={int(c[name]["retransmits"])}')
-        if pr_retr>base_retr:
-            issues.append(f'{name}: PR retransmits {pr_retr} exceed master baseline {base_retr}')
+        base_retr=int(b[name]['retransmits'])
+        pr_retr=int(p[name]['retransmits'])
+        ctrl_retr=int(c[name]['retransmits'])
+        if not has_repeat:
+            lines.append(f'{name}: baseline_retransmits={base_retr} pr_retransmits={pr_retr} fresh_control_retransmits={ctrl_retr}')
+            if pr_retr>ctrl_retr:
+                issues.append(f'{name}: PR retransmits {pr_retr} exceed fresh master control {ctrl_retr} (paired same-window repeat required to confirm or clear, §6.4)')
+        else:
+            pr2_retr=int(p2[name]['retransmits'])
+            ctrl2_retr=int(c2[name]['retransmits'])
+            lines.append(
+                f'{name}: baseline_retransmits={base_retr} pr1_retransmits={pr_retr} control1_retransmits={ctrl_retr} '
+                f'pr2_retransmits={pr2_retr} control2_retransmits={ctrl2_retr}'
+            )
+            if pr_retr>ctrl_retr and pr2_retr>ctrl2_retr:
+                issues.append(
+                    f'{name}: PR retransmits exceeded fresh master control on the same leg in both pairs '
+                    f'({pr_retr}>{ctrl_retr} and {pr2_retr}>{ctrl2_retr})'
+                )
+            elif pr_retr>ctrl_retr or pr2_retr>ctrl2_retr:
+                lines.append(f'{name}: single-stream exceedance did not reproduce on the same leg across both pairs (variance cleared, §6.4)')
     for v in (4,6):
         names=[f'multi-v{v}-r{i}' for i in range(1,6)]
         bm=[int(b[n]['receiver_bps']) for n in names]
         pm=[int(p[n]['receiver_bps']) for n in names]
         cm=[int(c[n]['receiver_bps']) for n in names]
         bmed,pmed,cmed=map(int,(statistics.median(bm),statistics.median(pm),statistics.median(cm)))
-        prr=sum(int(p[n]['retransmits']) for n in names)
-        crr=sum(int(c[n]['retransmits']) for n in names)
+        p1_vals=[int(p[n]['retransmits']) for n in names]
+        c1_vals=[int(c[n]['retransmits']) for n in names]
+        prr=sum(p1_vals)
+        crr=sum(c1_vals)
         pct=100*pmed/bmed
-        lines.append(f'multi-v{v}: baseline_receiver_median_bps={bmed} pr_receiver_median_bps={pmed} pr_percent_of_baseline={pct:.2f} fresh_control_receiver_median_bps={cmed} pr_retransmit_sum={prr} fresh_control_retransmit_sum={crr}')
+        worse_p1,(pm1,pq1,cm1,cq1)=is_worse(p1_vals,c1_vals)
         # Only the below-baseline side blocks. Higher PR throughput is not a failure.
         if pmed*100 < bmed*90:
             issues.append(f'multi-v{v}: PR median {pmed} is more than 10% below baseline {bmed}')
-        if prr>crr:
-            issues.append(f'multi-v{v}: PR retransmit sum {prr} exceeds fresh master control {crr}')
+        if not has_repeat:
+            lines.append(
+                f'multi-v{v}: baseline_receiver_median_bps={bmed} pr_receiver_median_bps={pmed} '
+                f'pr_percent_of_baseline={pct:.2f} fresh_control_receiver_median_bps={cmed} '
+                f'pr_retransmit_sum={prr} fresh_control_retransmit_sum={crr} '
+                f'pr_retransmits={p1_vals} fresh_control_retransmits={c1_vals} '
+                f'pr_retransmit_median={fmt_num(pm1)} pr_retransmit_q3={fmt_num(pq1)} '
+                f'fresh_control_retransmit_median={fmt_num(cm1)} fresh_control_retransmit_q3={fmt_num(cq1)} '
+                f'per_run_worse={str(worse_p1).lower()}'
+            )
+            if worse_p1:
+                issues.append(
+                    f'multi-v{v}: PR pair-1 retransmits WORSE than fresh master control '
+                    f'(med/Q3 {fmt_num(pm1)}/{fmt_num(pq1)} vs {fmt_num(cm1)}/{fmt_num(cq1)}; '
+                    f'paired same-window repeat required, §6.4)'
+                )
+        else:
+            p2_vals=[int(p2[n]['retransmits']) for n in names]
+            c2_vals=[int(c2[n]['retransmits']) for n in names]
+            p2med=int(statistics.median(int(p2[n]['receiver_bps']) for n in names))
+            c2med=int(statistics.median(int(c2[n]['receiver_bps']) for n in names))
+            m_pooled=c1_vals+c2_vals
+            worse1_pool,(_,_,pool_m,pool_q)=is_worse(p1_vals,m_pooled)
+            worse2_pool,(pm2,pq2,_,_)=is_worse(p2_vals,m_pooled)
+            lines.append(
+                f'multi-v{v}: baseline_receiver_median_bps={bmed} pr_receiver_median_bps={pmed} '
+                f'pr_percent_of_baseline={pct:.2f} fresh_control_receiver_median_bps={cmed} '
+                f'repeat_pr_receiver_median_bps={p2med} repeat_control_receiver_median_bps={c2med} '
+                f'pr1_retransmits={p1_vals} control1_retransmits={c1_vals} '
+                f'pr2_retransmits={p2_vals} control2_retransmits={c2_vals} '
+                f'pr1_retransmit_median={fmt_num(pm1)} pr1_retransmit_q3={fmt_num(pq1)} '
+                f'pr2_retransmit_median={fmt_num(pm2)} pr2_retransmit_q3={fmt_num(pq2)} '
+                f'pooled_control_retransmit_median={fmt_num(pool_m)} pooled_control_retransmit_q3={fmt_num(pool_q)} '
+                f'arm1_worse_vs_pooled={str(worse1_pool).lower()} arm2_worse_vs_pooled={str(worse2_pool).lower()}'
+            )
+            if worse1_pool and worse2_pool:
+                issues.append(
+                    f'multi-v{v}: both PR arms WORSE than pooled master control '
+                    f'(M_pooled N=10 med/Q3 {fmt_num(pool_m)}/{fmt_num(pool_q)}; '
+                    f'P1 {fmt_num(pm1)}/{fmt_num(pq1)}, P2 {fmt_num(pm2)}/{fmt_num(pq2)})'
+                )
+            elif worse_p1 or worse1_pool or worse2_pool:
+                lines.append(
+                    f'multi-v{v}: PASS (variance cleared by 2-arm pooled check; '
+                    f'M_pooled N=10 med/Q3 {fmt_num(pool_m)}/{fmt_num(pool_q)}, '
+                    f'P1 worse={str(worse1_pool).lower()}, P2 worse={str(worse2_pool).lower()})'
+                )
 verdict='VOID' if voids else ('FAIL' if issues else 'PASS')
 if verdict=='VOID':
     lines=[f'VOID: {e}' for e in voids]
@@ -610,18 +760,43 @@ if [[ "$verdict" == VOID ]]; then
 		--helper-exe-scope cluster --duration-s 120 --artifacts "$OUT" \
 		--measurement-scope cluster --deb-version "$PR_DEB_VERSION" --node "$FW0" --node-peer "$FW1" || exit $?
 else
-	metrics=$(python3 -I - "$BASELINE_OUT/throughput/summary.tsv" "$PR_OUT/throughput/summary.tsv" "$CONTROL_OUT/throughput/summary.tsv" <<'PY'
+	metrics=$(python3 -I - "$BASELINE_OUT/throughput/summary.tsv" "$PR_OUT/throughput/summary.tsv" "$CONTROL_OUT/throughput/summary.tsv" "${REPEAT_PR_OUT:+$REPEAT_PR_OUT/throughput/summary.tsv}" "${REPEAT_CONTROL_OUT:+$REPEAT_CONTROL_OUT/throughput/summary.tsv}" <<'PY'
 import csv,statistics,sys
 read=lambda p:{r['cell']:r for r in csv.DictReader(open(p),delimiter='\t')}
-b,p,c=map(read,sys.argv[1:])
+fmt=lambda x: str(int(x)) if float(x).is_integer() else f'{float(x):.2f}'.rstrip('0').rstrip('.')
+def mq3(xs):
+    o=sorted(xs)
+    _,_,q3=statistics.quantiles(o,n=4,method='inclusive')
+    return statistics.median(o),q3
+b,p,c=map(read,sys.argv[1:4])
+has_repeat=bool(sys.argv[4] and sys.argv[5])
+p2=read(sys.argv[4]) if has_repeat else None
+c2=read(sys.argv[5]) if has_repeat else None
 items=[]
 for v in (4,6):
- ns=[f'multi-v{v}-r{i}' for i in range(1,6)]
- items.extend(((f'multi_v{v}_baseline_receiver_median_bps',int(statistics.median(int(b[n]['receiver_bps']) for n in ns))),
-               (f'multi_v{v}_pr_receiver_median_bps',int(statistics.median(int(p[n]['receiver_bps']) for n in ns))),
-               (f'multi_v{v}_control_receiver_median_bps',int(statistics.median(int(c[n]['receiver_bps']) for n in ns))),
-               (f'multi_v{v}_pr_retransmits',sum(int(p[n]['retransmits']) for n in ns)),
-               (f'multi_v{v}_control_retransmits',sum(int(c[n]['retransmits']) for n in ns))))
+    ns=[f'multi-v{v}-r{i}' for i in range(1,6)]
+    p1r=[int(p[n]['retransmits']) for n in ns]
+    c1r=[int(c[n]['retransmits']) for n in ns]
+    pm1,pq1=mq3(p1r)
+    cm1,cq1=mq3(c1r)
+    items.extend(((f'multi_v{v}_baseline_receiver_median_bps',int(statistics.median(int(b[n]['receiver_bps']) for n in ns))),
+                  (f'multi_v{v}_pr_receiver_median_bps',int(statistics.median(int(p[n]['receiver_bps']) for n in ns))),
+                  (f'multi_v{v}_control_receiver_median_bps',int(statistics.median(int(c[n]['receiver_bps']) for n in ns))),
+                  (f'multi_v{v}_pr_retransmits',sum(p1r)),
+                  (f'multi_v{v}_control_retransmits',sum(c1r)),
+                  (f'multi_v{v}_pr_retransmits_median',fmt(pm1)),
+                  (f'multi_v{v}_pr_retransmits_q3',fmt(pq1)),
+                  (f'multi_v{v}_control_retransmits_median',fmt(cm1)),
+                  (f'multi_v{v}_control_retransmits_q3',fmt(cq1))))
+    if has_repeat:
+        p2r=[int(p2[n]['retransmits']) for n in ns]
+        c2r=[int(c2[n]['retransmits']) for n in ns]
+        pm2,pq2=mq3(p2r)
+        poolm,poolq=mq3(c1r+c2r)
+        items.extend(((f'multi_v{v}_pr2_retransmits_median',fmt(pm2)),
+                      (f'multi_v{v}_pr2_retransmits_q3',fmt(pq2)),
+                      (f'multi_v{v}_control_pooled_retransmits_median',fmt(poolm)),
+                      (f'multi_v{v}_control_pooled_retransmits_q3',fmt(poolq))))
 print(' '.join(f'{k}={v}' for k,v in items))
 PY
 )

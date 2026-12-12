@@ -431,18 +431,25 @@ the cadence gates (6.6), not per PR.
 | Cell | PASS | Blocks merge |
 |---|---|---|
 | Connectivity (F1) | no failures, except: a "Known product failures (tracked)" cell is judged against the machine's recorded master baseline by its constituent numbers (worsening blocks), and a "Known environment rows" cell is excused **only** when its same-run off-path control also fails. Active tracked cells live under "Known product failures (tracked)" in `docs/regression-test-matrix.md` (closed records such as #18212 under "Resolved product-failure records (historical)" do not extend active exceptions). | any other forwarding failure, or a tracked failure that worsened vs baseline |
-| Single-stream | flows; PR retrans ≤ master same cell | no flow |
+| Single-stream | flows (v4/v6 × push/reverse, 1 run per leg); retransmits judged under the Retransmits row below (a single exceedance is not an unconditional merge blocker) | no flow, or retransmit exceedance (`PR > fresh control`) reproduced on the **same leg** in the paired same-window repeat against fresh master control |
 | Multi-stream rate (screen) | PR 5-run median ≥ 90% of same-machine master median | median >10% **below** master (above-band never blocks) |
-| F2 perf-matrix (matrix-path PRs, 6.3) | every cell: PR best rep ≥ 90% of master best rep **and** every rep inside the cell band once master reached it (loss `-P8`: one sub-floor rep is a re-run, two are a regression) | any cell failing either leg |
-| Retransmits | PR sum ≤ **fresh same-window master control** sum (not the recorded baseline) | **PR sum > fresh control sum is FAIL**, unconditionally — the fresh control is the comparison, so a degraded lab cannot convert a PR exceedance into an env verdict. **INCONCLUSIVE (env)** applies only when the comparison itself cannot be made (control cell VOID, e.g. its deploy or precondition failed): it never clears a merge. Disposition: repeat once paired (PR + control same window); still inconclusive → env failure is filed and dispositioned (lab fix or escalation) before merge, max 2 consecutive INCONCLUSIVE-env gates per PR |
+| F2 perf-matrix (matrix-path PRs, 6.3) | every cell: PR best rep ≥ 90% of same-window master best rep **and** per-rep floor check: where the same-window master control reached the cell's static band (every master rep ≥ band floor), every PR rep stays inside the cell band (loss `-P8`: one sub-floor rep is a re-run, two are a regression); where the same-window master control itself is sub-floor in that cell (e.g. lab thermal/NIC variance), the static band floor does **not** fail the PR — judge against the same-window master control (`PR best rep ≥ 90% of master best rep` and PR worst rep not worse than master's worst rep beyond normal variance) | any cell failing best-of-reps (`PR best < 90% of master best`), failing the static band floor once master reached that band, or falling below master's worst rep beyond normal variance when master itself is sub-floor |
+| Retransmits | **Multi-stream (`-P 12 -t 10 -R`, N=5 runs/family; `end.sum_sent.retransmits` from raw iperf3 JSON):** an arm is `WORSE` iff `median(PR) > median(M)` **and** `Q3(PR) > Q3(M)` (inclusive quartiles, `statistics.quantiles(..., n=4, method='inclusive')`). Pair 1 NOT `WORSE` in both families → **PASS** immediately (no second pair needed). If a family is `WORSE` in pair 1 → run **one paired same-window repeat** (pair 2: PR + fresh master control on the same machine) and pool all 10 master runs (`M_pooled = M_1 ∪ M_2`, N=10): unless both `PR_1` and `PR_2` are `WORSE` against `M_pooled` in the same family → **PASS (variance cleared by 2-arm pooled check)**, recording both pairs' raw per-run arrays and pooled quantiles. **Single-stream (1 run/leg):** PR ≤ fresh same-window master control on every leg, or pair-1 exceedance does not reproduce on the same leg in the paired same-window repeat | **Multi-stream FAIL** iff **both** PR arms (`PR_1` and `PR_2`) are `WORSE` (`median > median(M_pooled)` **and** `Q3 > Q3(M_pooled)`) in the **same** family against `M_pooled` (N=10). **Single-stream FAIL** iff exceedance (`PR > fresh same-window master control`) reproduces on the **same leg** in the paired same-window repeat. A real FAIL is never converted into an env verdict. **INCONCLUSIVE (env)** applies **only** when the comparison itself cannot be made (control cell VOID, e.g. its deploy or precondition failed): it never clears a merge. Disposition: repeat once paired (PR + control same window); still inconclusive → env failure is filed and dispositioned (lab fix or escalation) before merge, max 2 consecutive INCONCLUSIVE-env gates per PR |
 | Failover (H1–H10) | all cells pass incl. crash + failback | 1 unexcused zero interval; a repeat + master control decide variance vs stall for the *stream* cells only |
 | H11 RG-move soak | **absolute:** no FAIL/VOID move, no stream death, outages within the matrix bounds | any violation — master-relative comparison never waives H11 correctness; only the narrow recovered single-stream stall is scored COST vs master |
 | Any | — | `VOID` (precondition failed: claim, clock, attestation, report-only harness rc=77) is never a pass; fix the precondition and re-run |
-Why the control rule exists: identical master code exceeded its own
-recorded multi-v6 retransmit sum (25,878 vs 16,306) and flipped a
-−10.4% median verdict to +0.36% on a paired same-window repeat.
-Single-baseline retransmit and median counts are variance until a
-same-window control says otherwise.
+Why the control and 2-arm pooled rules exist (#19043): identical master
+code exceeded its own recorded multi-v6 retransmit sum (25,878 vs 16,306),
+shifted +38% to +60% between same-day windows on the same build and
+machine (#19067 controls), and flipped a −10.4% median verdict to +0.36%
+on a paired repeat. Across #18559 (loss, tcp, udp) and #19067 (tcp and
+loss two-pair gates, non-dataplane diff), every two-pair cell flipped
+family or verdict under both the N=5 sum rule and the single-pair per-run
+rule, while the 2-arm pooled rule passed all four two-pair cells cleanly
+(`docs/log/19043.md`). Single-baseline counts and single-pair N=5 sums
+are variance until the 2-arm pooled control rule says otherwise, and a
+static F2 band floor applies only when the same-window master control
+reached that band.
 
 ### 6.5 Baselines
 

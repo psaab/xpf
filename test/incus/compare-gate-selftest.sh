@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Hermetic regression test for compare-gate identity ordering, attestation,
-# and fail-closed connectivity scoring (#18977, #19544).
+# fail-closed connectivity scoring, and §6.4 per-run / 2-arm pooled retransmit
+# judging (#18977, #19043, #19544).
 # Builds a tiny real .deb whose staged executable bytes provide the manifest
 # SHA source of truth; all cell data and ledger output live under a temp dir.
 # It never invokes Incus or mutates a cluster.
@@ -692,6 +693,87 @@ if [[ "$MODE" == incident-only ]]; then
 	exit 0
 fi
 
+# Build a second .deb fixture with a bumped version (same BUILD_SHA, distinct
+# xpfd bytes) to exercise pair-2 repeat attestation under apt non-downgrade.
+VERSION2="9.9.1+g${BUILD_SHA:0:12}"
+RUNTIME_VERSION2="working-${VERSION2}"
+mkdir -p "$T/pkg2/DEBIAN" "$T/pkg2/usr/local/share/xpf/staged"
+cat >"$T/pkg2/DEBIAN/control" <<EOF
+Package: xpf
+Version: $VERSION2
+Architecture: amd64
+Maintainer: selftest <noreply@example.invalid>
+Description: compare-gate hermetic repeat selftest fixture
+EOF
+printf 'selftest xpfd payload repeat v2\n' >"$T/pkg2/usr/local/share/xpf/staged/xpfd"
+printf 'selftest userspace helper payload\n' >"$T/pkg2/usr/local/share/xpf/staged/xpf-userspace-dp"
+XPFD_SHA2="$(sha256sum "$T/pkg2/usr/local/share/xpf/staged/xpfd" | cut -d' ' -f1)"
+dpkg-deb --build "$T/pkg2" "$T/fixture-repeat.deb" >/dev/null
+
+write_repeat_identity() {
+	local out="$1"
+	{
+		printf 'node0=%s source_sha=%s manifest_sha=%s running_sha=%s cli_sha=%s helper_sha=%s deb_version=%s xpfd_version=%s\n' \
+			"$NODE0_REF" "$BUILD_SHA" "$XPFD_SHA2" "$XPFD_SHA2" "$CLI_SHA" "$HELPER_SHA" "$VERSION2" "$RUNTIME_VERSION2"
+		printf 'node1=%s source_sha=%s manifest_sha=%s running_sha=%s cli_sha=%s helper_sha=%s deb_version=%s xpfd_version=%s\n' \
+			"$NODE1_REF" "$BUILD_SHA" "$XPFD_SHA2" "$XPFD_SHA2" "$CLI_SHA" "$HELPER_SHA" "$VERSION2" "$RUNTIME_VERSION2"
+	} >"$out"
+}
+
+write_custom_summary() {
+	local path="$1" single_csv="$2" v4_csv="$3" v6_csv="$4"
+	mkdir -p "$(dirname "$path")"
+	python3 - "$path" "$single_csv" "$v4_csv" "$v6_csv" <<'PY'
+import pathlib, sys
+out = pathlib.Path(sys.argv[1])
+singles = [x.strip() for x in sys.argv[2].split(",")]
+v4 = [x.strip() for x in sys.argv[3].split(",")]
+v6 = [x.strip() for x in sys.argv[4].split(",")]
+assert len(singles) == 4 and len(v4) == 5 and len(v6) == 5
+rows = ["cell\tcommand_rc\treceiver_bps\treceiver_bytes\tretransmits"]
+for name, val in zip(("single-v4-push", "single-v4-reverse", "single-v6-push", "single-v6-reverse"), singles):
+    rows.append(f"{name}\t0\t1000\t1000\t{val}")
+for i, val in enumerate(v4, 1):
+    rows.append(f"multi-v4-r{i}\t0\t1000\t1000\t{val}")
+for i, val in enumerate(v6, 1):
+    rows.append(f"multi-v6-r{i}\t0\t1000\t1000\t{val}")
+out.write_text("\n".join(rows) + "\n")
+PY
+}
+
+setup_repeat_dirs() {
+	PR2="$RUN/pr2"
+	CONTROL2="$RUN/control2"
+	mkdir -p "$PR2/throughput" "$CONTROL2/throughput"
+	write_summary "$PR2/throughput/summary.tsv" full
+	write_summary "$CONTROL2/throughput/summary.tsv" full
+	printf 'throughput_rc=0\n' >"$PR2/throughput-result.txt"
+	printf 'throughput_rc=0\n' >"$CONTROL2/throughput-result.txt"
+	write_valid_identity "$PR2/deployed-identity.txt"
+}
+
+run_gate_repeat() {
+	local deb2="${1:-}" ver2="${2:-}"
+	if [[ -n "$deb2" || -n "$ver2" ]]; then
+		if XPF_LEDGER="$LEDGER" XPF_GATE_ID="xpf-compare-gate-selftest" \
+			XPF_REPEAT_PR_DEB="$deb2" XPF_REPEAT_PR_DEB_VERSION="$ver2" \
+			bash "$COMPARE_GATE_SCRIPT" "$PR_ROOT" "$T/fixture.deb" "$VERSION" "$BUILD_SHA" \
+			"$RUNTIME_VERSION" "$BASE" "$PR" "$CONTROL" "$OUT" "$PR2" "$CONTROL2" >"$RUN/stdout" 2>"$RUN/stderr"; then
+			GATE_RC=0
+		else
+			GATE_RC=$?
+		fi
+	else
+		if XPF_LEDGER="$LEDGER" XPF_GATE_ID="xpf-compare-gate-selftest" \
+			bash "$COMPARE_GATE_SCRIPT" "$PR_ROOT" "$T/fixture.deb" "$VERSION" "$BUILD_SHA" \
+			"$RUNTIME_VERSION" "$BASE" "$PR" "$CONTROL" "$OUT" "$PR2" "$CONTROL2" >"$RUN/stdout" 2>"$RUN/stderr"; then
+			GATE_RC=0
+		else
+			GATE_RC=$?
+		fi
+	fi
+}
+
 setup_window valid-fail valid fail
 run_gate
 assert_judged FAIL 'valid identity plus FAIL summaries'
@@ -969,6 +1051,140 @@ write_connectivity_log "$CONTROL/connectivity/connectivity.log" new-fail
 run_gate
 assert_judged FAIL 'new control connectivity FAIL regression emits FAIL' 'fresh control has new connectivity failures vs baseline:'
 ok 'new control connectivity FAIL regression emits FAIL'
+
+# ── #19043 §6.4 per-run + 2-arm pooled retransmit scoring ─────────────
+# 1. Pair-1 multi-stream PASS when sum > control sum but NOT WORSE (med/Q3):
+#    exact #19034 tcp v6 empirical data (sum 22,906 vs 20,475, med 2176/7637 vs 3145/5304).
+setup_window retr-p1-sum-higher-not-worse valid full
+write_custom_summary "$PR/throughput/summary.tsv" "0,0,0,0" "1000,1000,1000,1000,1000" "7637,1628,10071,2176,1394"
+write_custom_summary "$CONTROL/throughput/summary.tsv" "0,0,0,0" "1000,1000,1000,1000,1000" "7728,5304,3145,3144,1154"
+run_gate
+assert_judged PASS 'multi-v6 sum>control but not per-run WORSE passes pair 1 (#19034 tcp v6)' 'per_run_worse=false'
+ok 'pair-1 multi-stream PASS when sum exceeds control but median/Q3 is not WORSE'
+
+# 2. Pair-1 multi-stream FAIL when sum <= control sum but WORSE (med/Q3):
+#    exact #19067 tcp v6 pair 1 empirical data (sum 27,680 vs 35,820, med 7920/8685 vs 5412/6868).
+setup_window retr-p1-sum-lower-but-worse valid full
+write_custom_summary "$PR/throughput/summary.tsv" "0,0,0,0" "1000,1000,1000,1000,1000" "681,9413,981,8685,7920"
+write_custom_summary "$CONTROL/throughput/summary.tsv" "0,0,0,0" "1000,1000,1000,1000,1000" "3039,20284,5412,217,6868"
+run_gate
+assert_judged FAIL 'multi-v6 sum<=control but per-run WORSE requires pair-2 repeat (#19067 tcp v6 p1)' 'paired same-window repeat required, §6.4'
+ok 'pair-1 multi-stream flags WORSE even when sum is below control'
+
+# 3. 2-arm pooled PASS on exact #19067 tcp (v4 + v6) with bumped pair-2 deb:
+setup_window retr-2arm-19067-tcp valid full
+setup_repeat_dirs
+write_repeat_identity "$PR2/deployed-identity.txt"
+write_custom_summary "$PR/throughput/summary.tsv" "0,449,0,0" "6624,8818,15493,6569,5443" "681,9413,981,8685,7920"
+write_custom_summary "$CONTROL/throughput/summary.tsv" "0,0,368,0" "1434,8421,1819,2803,1600" "3039,20284,5412,217,6868"
+write_custom_summary "$PR2/throughput/summary.tsv" "120,0,0,0" "1928,3969,4224,4198,5105" "4849,1282,5153,16560,6278"
+write_custom_summary "$CONTROL2/throughput/summary.tsv" "311,0,0,0" "6776,4594,7457,3539,3321" "8614,6301,6833,3191,672"
+run_gate_repeat "$T/fixture-repeat.deb" "$VERSION2"
+assert_judged PASS '2-arm pooled clears #19067 tcp v4, v6, and single-stream variance' 'variance cleared by 2-arm pooled check'
+grep -qF 'pooled_control_retransmit_median=3430 pooled_control_retransmit_q3=6230.5 arm1_worse_vs_pooled=true arm2_worse_vs_pooled=false' "$OUT/gate-decision.txt" || fail '#19067 tcp v4 pooled quantiles mismatch'
+grep -qF 'pooled_control_retransmit_median=5856.5 pooled_control_retransmit_q3=6859.25 arm1_worse_vs_pooled=true arm2_worse_vs_pooled=false' "$OUT/gate-decision.txt" || fail '#19067 tcp v6 pooled quantiles mismatch'
+grep -qF 'single-v4-reverse: single-stream exceedance did not reproduce on the same leg across both pairs' "$OUT/gate-decision.txt" || fail '#19067 tcp single-stream note missing'
+python3 - "$LEDGER" <<'PY'
+import json, pathlib, sys
+row = json.loads(next(pathlib.Path(sys.argv[1]).glob("*.json")).read_text())
+m = row["metrics"]
+assert m["multi_v4_control_pooled_retransmits_median"] == 3430, m
+assert m["multi_v4_control_pooled_retransmits_q3"] == 6230.5, m
+assert m["multi_v6_control_pooled_retransmits_median"] == 5856.5, m
+assert m["multi_v6_control_pooled_retransmits_q3"] == 6859.25, m
+PY
+ok '2-arm pooled PASS on exact #19067 tcp v4/v6 + single-stream with bumped pair-2 deb'
+
+# 4. 2-arm pooled PASS on exact #19067 loss (v4 + v6):
+setup_window retr-2arm-19067-loss valid full
+setup_repeat_dirs
+write_custom_summary "$PR/throughput/summary.tsv" "0,1381,0,94" "8316,6163,4386,2680,3774" "2559,2704,1099,1952,7008"
+write_custom_summary "$CONTROL/throughput/summary.tsv" "0,33,0,157" "3165,4054,1582,1106,2972" "2483,2542,8168,764,1123"
+write_custom_summary "$PR2/throughput/summary.tsv" "0,0,0,613" "2209,2889,2624,2720,2440" "5532,11410,795,1529,1386"
+write_custom_summary "$CONTROL2/throughput/summary.tsv" "713,1118,0,286" "1374,2245,5291,3395,5489" "1182,9621,2413,3218,7049"
+run_gate_repeat
+assert_judged PASS '2-arm pooled clears #19067 loss v4 and v6' 'variance cleared by 2-arm pooled check'
+grep -qF 'pooled_control_retransmit_median=3068.5 pooled_control_retransmit_q3=3889.25 arm1_worse_vs_pooled=true arm2_worse_vs_pooled=false' "$OUT/gate-decision.txt" || fail '#19067 loss v4 pooled quantiles mismatch'
+grep -qF 'pooled_control_retransmit_median=2512.5 pooled_control_retransmit_q3=6091.25 arm1_worse_vs_pooled=false arm2_worse_vs_pooled=false' "$OUT/gate-decision.txt" || fail '#19067 loss v6 pooled quantiles mismatch'
+ok '2-arm pooled PASS on exact #19067 loss v4/v6 + single-stream'
+
+# 5. 2-arm pooled PASS when WORSE flips family across pairs (v4 in p1, v6 in p2):
+setup_window retr-2arm-family-flip valid full
+setup_repeat_dirs
+write_custom_summary "$PR/throughput/summary.tsv" "0,0,0,0" "8000,9000,10000,11000,12000" "1000,1200,1400,1600,1800"
+write_custom_summary "$CONTROL/throughput/summary.tsv" "0,0,0,0" "1000,1500,2000,2500,3000" "2000,2500,3000,3500,4000"
+write_custom_summary "$PR2/throughput/summary.tsv" "0,0,0,0" "1000,1200,1400,1600,1800" "8000,9000,10000,11000,12000"
+write_custom_summary "$CONTROL2/throughput/summary.tsv" "0,0,0,0" "1000,1500,2000,2500,3000" "2000,2500,3000,3500,4000"
+run_gate_repeat
+assert_judged PASS '2-arm pooled PASS when WORSE flips family between pairs' 'variance cleared by 2-arm pooled check'
+ok '2-arm pooled PASS when WORSE flips family across pairs'
+
+# 6. 2-arm pooled FAIL when BOTH PR arms are WORSE in the same family:
+setup_window retr-2arm-both-worse-fail valid full
+setup_repeat_dirs
+write_custom_summary "$PR/throughput/summary.tsv" "0,0,0,0" "8000,9000,10000,11000,12000" "1000,1200,1400,1600,1800"
+write_custom_summary "$CONTROL/throughput/summary.tsv" "0,0,0,0" "1000,1500,2000,2500,3000" "2000,2500,3000,3500,4000"
+write_custom_summary "$PR2/throughput/summary.tsv" "0,0,0,0" "7500,8500,9500,10500,11500" "1000,1200,1400,1600,1800"
+write_custom_summary "$CONTROL2/throughput/summary.tsv" "0,0,0,0" "1200,1600,2200,2600,3200" "2000,2500,3000,3500,4000"
+run_gate_repeat
+assert_judged FAIL '2-arm pooled FAIL when both PR arms WORSE in same family' 'multi-v4: both PR arms WORSE than pooled master control'
+ok '2-arm pooled FAIL when both PR arms are WORSE in the same family'
+
+# 7. Single-stream compares against fresh control, not stale baseline:
+setup_window retr-single-vs-fresh-control valid full
+write_custom_summary "$BASE/throughput/summary.tsv" "0,0,0,0" "1000,1000,1000,1000,1000" "1000,1000,1000,1000,1000"
+write_custom_summary "$PR/throughput/summary.tsv" "0,50,0,0" "1000,1000,1000,1000,1000" "1000,1000,1000,1000,1000"
+write_custom_summary "$CONTROL/throughput/summary.tsv" "0,50,0,0" "1000,1000,1000,1000,1000" "1000,1000,1000,1000,1000"
+run_gate
+assert_judged PASS 'single-stream PR > stale baseline but <= fresh control PASSes'
+ok 'single-stream compares against fresh master control instead of stale baseline'
+
+# 8. Single-stream 2-arm FAIL when exceedance reproduces on the SAME leg:
+setup_window retr-single-reproduced-fail valid full
+setup_repeat_dirs
+write_custom_summary "$PR/throughput/summary.tsv" "0,449,0,0" "1000,1000,1000,1000,1000" "1000,1000,1000,1000,1000"
+write_custom_summary "$CONTROL/throughput/summary.tsv" "0,10,0,0" "1000,1000,1000,1000,1000" "1000,1000,1000,1000,1000"
+write_custom_summary "$PR2/throughput/summary.tsv" "0,200,0,0" "1000,1000,1000,1000,1000" "1000,1000,1000,1000,1000"
+write_custom_summary "$CONTROL2/throughput/summary.tsv" "0,20,0,0" "1000,1000,1000,1000,1000" "1000,1000,1000,1000,1000"
+run_gate_repeat
+assert_judged FAIL 'single-stream exceedance reproduced on same leg FAILs' 'single-v4-reverse: PR retransmits exceeded fresh master control on the same leg in both pairs'
+ok 'single-stream exceedance reproduced on same leg in both pairs FAILs'
+
+# 9. Pair-2 repeat fail-closed guards (partial args, bad identity, VOID control, negative retr):
+setup_window retr-repeat-partial-arg valid full
+setup_repeat_dirs
+if XPF_LEDGER="$LEDGER" XPF_GATE_ID="xpf-compare-gate-selftest" \
+	bash "$COMPARE_GATE_SCRIPT" "$PR_ROOT" "$T/fixture.deb" "$VERSION" "$BUILD_SHA" \
+	"$RUNTIME_VERSION" "$BASE" "$PR" "$CONTROL" "$OUT" "$PR2" >"$RUN/stdout" 2>"$RUN/stderr"; then
+	GATE_RC=0
+else
+	GATE_RC=$?
+fi
+assert_rejected_before_verdict 'partial pair-2 repeat args (missing repeat_control_out)'
+
+setup_window retr-repeat-partial-deb-env valid full
+setup_repeat_dirs
+run_gate_repeat "$T/fixture-repeat.deb" ""
+assert_rejected_before_verdict 'partial XPF_REPEAT_PR_DEB without XPF_REPEAT_PR_DEB_VERSION'
+
+setup_window retr-repeat-bad-identity valid full
+setup_repeat_dirs
+write_identity_variant "$PR2/deployed-identity.txt" bad-source-sha
+run_gate_repeat
+assert_rejected_before_verdict 'pair-2 repeat PR identity mismatch'
+
+setup_window retr-repeat-void-control valid full
+setup_repeat_dirs
+printf 'throughput_rc=1\n' >"$CONTROL2/throughput-result.txt"
+run_gate_repeat
+assert_judged VOID 'pair-2 repeat VOID control fails closed to VOID' 'repeat fresh master control throughput runner did not complete successfully'
+ok 'pair-2 VOID control emits VOID (never clears pair 1)'
+
+setup_window retr-negative-count-void valid full
+write_custom_summary "$PR/throughput/summary.tsv" "0,-1,0,0" "1000,1000,1000,1000,1000" "1000,1000,1000,1000,1000"
+run_gate
+assert_judged VOID 'negative retransmit count fails closed to VOID' 'invalid/no-flow single-v4-reverse'
+ok 'negative retransmit count emits VOID'
 
 # Prove case 3 is RED against the pre-fix ephemeral comparator when it is
 # available: the old implementation computes/prints verdict=FAIL from this
