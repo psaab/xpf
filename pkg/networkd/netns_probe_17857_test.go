@@ -250,16 +250,21 @@ fi
 
 // stuckConfiguringProbeScript18615 returns the exact script the #18615
 // stuck-configuring recovery netns probe executes. It boots real udevd and
-// real systemd-networkd inside an isolated PID+mount+net namespace, creates a
-// healthy link (fxp0), a carrier-less link (ge0), and a carrier-present link
-// whose static IPv6 address hits a real DAD conflict against its veth peer
-// (c3), then runs the compiled Go test helper against real networkctl.
+// real systemd-networkd inside an isolated PID+mount+net namespace, creates:
+//   - fxp0: healthy link (routable/configured) whose description changes on unrelated commits
+//   - ge0: carrier-less link (no-carrier/configuring; must never be retried)
+//   - c3: carrier-present link with persistent IPv6 DAD conflict (proves 30s dwell + 60s cooldown)
+//   - c4: carrier-present link with [Network] DHCP=yes and no server (proves DHCP suppression)
+//   - c5: carrier-present link with IPv6 DAD conflict + /run drop-in IPv6AcceptRA=yes that
+//     stays stuck in degraded/configuring after peer duplicate & stale dadfailed removal and
+//     genuinely transitions configuring -> configured strictly via Manager.Apply's
+//     `networkctl reconfigure -- c5` retry (zero manual link down/up).
 func stuckConfiguringProbeScript18615() string {
 	return netnsProbeScript17857(`
 mount -t sysfs sysfs /sys
 mount -t tmpfs tmpfs /run
 mount -t tmpfs tmpfs /etc/systemd/network
-mkdir -p /run/systemd/network
+mkdir -p /run/systemd/network/10-xpf-c5.network.d
 cat > /etc/systemd/network/50-c4-dhcp.network <<'EOF'
 [Match]
 Name=c4
@@ -269,6 +274,10 @@ RequiredForOnline=no
 
 [Network]
 DHCP=yes
+EOF
+cat > /run/systemd/network/10-xpf-c5.network.d/10-ra.conf <<'EOF'
+[Network]
+IPv6AcceptRA=yes
 EOF
 `+netnsProbeDaemons17857+`
 udevadm trigger --subsystem-match=net --action=add || true
@@ -288,10 +297,14 @@ ip -6 addr add 2001:db8:99::1/64 dev c3-p nodad
 ip link add c4 type veth peer name c4-p
 ip link set c4 up
 ip link set c4-p up
+ip link add c5 type veth peer name c5-p
+ip link set c5 up
+ip link set c5-p up
+ip -6 addr add 2001:db8:99::5/64 dev c5-p nodad
 fail=0
-if ! XPF_NETNS_18615_HELPER=1 "$XPF_NETNS_18615_TESTBIN" -test.v -test.run='^TestStuckConfiguringHelperNetns18615$'; then
+if ! XPF_NETNS_18615_HELPER=1 "$XPF_NETNS_18615_TESTBIN" -test.v -test.run='^TestStuckConfiguringRecoveryNetns18615$'; then
   networkctl --no-pager list || true
-  networkctl --no-pager status c3 || true
+  networkctl --no-pager status c3 c5 || true
   cat /probe-nets/networkd.log || true
   fail=1
 fi

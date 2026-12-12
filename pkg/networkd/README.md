@@ -184,23 +184,26 @@ Triggers `networkctl reload` only when files actually changed.
   list` parse reads both `OPERATIONAL` and `SETUP` (zero extra forks, zero
   private `/run/systemd/netif/links` parsing). An eligible managed link
   (`!Unmanaged && !Disable && BondMaster == ""`) observed in carrier-present
-  `SETUP=configuring` (`OPERATIONAL` not in `{off, no-carrier, dormant,
-  missing}`) is retried on an unrelated commit only when ALL of the following
-  hold: (1) it has been observed in carrier-present `configuring` across an
-  interval `>= configuringStuckMinAge` (`30s`, pure observation — `configuringSince`
-  is never speculatively seeded at reconfigure time and clears whenever the
-  link leaves carrier-present `configuring`, is removed from the managed set,
-  or is reconfigured, preventing stale-timestamp false positives across healthy
-  intervals and skipping ~1-2s IPv6 DAD setup); (2) at least
-  `configuringRetryCooldown` (`60s`) has elapsed since its last
-  stuck-`configuring` retry, preventing churn across rapid unrelated commits on
-  persistently failing links; and (3) its managed `.network` file on disk does
-  not enable systemd-networkd's own DHCP client (`[Network] DHCP=yes|ipv4|ipv6`,
-  checked defensively via `networkFileEnablesDHCP`, fail-safe on read error;
-  xpf's `generateNetwork` never emits `DHCP=yes` because xpfd runs daemon-side
-  `pkg/dhcp`). Unplugged carrier-less static/HA links (`no-carrier` +
-  `configuring`) are never retried. A successful stuck-`configuring` retry
-  leaves no `#4954` debt; a failed retry records `#4954` per-name debt as usual.
+  `SETUP=configuring` (`networkdOperationalHasCarrier` fail-closed whitelist:
+  `OPERATIONAL` in `{carrier, degraded-carrier, degraded, enslaved, routable}`;
+  all other values including `off`, `no-carrier`, `dormant`, `missing`, and
+  unrecognised states fail closed to `false`) is retried on an unrelated commit
+  only when ALL of the following hold: (1) it has been observed in
+  carrier-present `configuring` across an interval `>= configuringStuckMinAge`
+  (`30s`, pure observation — `configuringSince` is never speculatively seeded
+  at reconfigure time and clears whenever the link leaves carrier-present
+  `configuring`, is removed from the managed set, or is reconfigured,
+  preventing stale-timestamp false positives across healthy intervals and
+  skipping ~1-2s IPv6 DAD setup); (2) at least `configuringRetryCooldown`
+  (`60s`) has elapsed since its last stuck-`configuring` retry, preventing
+  churn across rapid unrelated commits on persistently failing links; and
+  (3) its managed `.network` file on disk does not enable systemd-networkd's
+  own DHCP client (`[Network] DHCP=yes|ipv4|ipv6`, checked defensively via
+  `networkFileEnablesDHCP`, fail-safe on read error; xpf's `generateNetwork`
+  never emits `DHCP=yes` because xpfd runs daemon-side `pkg/dhcp`). Unplugged
+  carrier-less static/HA links (`no-carrier` + `configuring`) are never
+  retried. A successful stuck-`configuring` retry leaves no `#4954` debt; a
+  failed retry records `#4954` per-name debt as usual.
   Cells: `keep_master_18597_test.go` (unrelated commit, failed link, query
   error, each of the three inherited-obligation terms) and
   `stuck_configuring_18615_test.go` (unit discriminator matrix + real

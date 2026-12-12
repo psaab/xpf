@@ -144,6 +144,8 @@ func TestNetworkFileEnablesDHCP18615(t *testing.T) {
 		{"dhcp 1", "[Network]\nDHCP=1\n", true},
 		{"dhcp unknown fail-safe", "[Network]\nDHCP=future-mode\n", true},
 		{"dhcp continuation", "[Network]\nDHCP=\\\n# comment\nyes\n", true},
+		{"dhcp trailing space after backslash does not continue", "[Network]\nDHCP=\\ \nyes\n", true}, // val is "\\", unknown -> fail-safe true
+		{"dhcp trailing space after backslash on unrelated key does not swallow DHCP", "[Network]\nDescription=foo\\ \nDHCP=no\n", false},
 		{"dhcp no", "[Network]\nDHCP=no\n", false},
 		{"dhcp false", "[Network]\nDHCP=false\n", false},
 		{"dhcp 0", "[Network]\nDHCP=0\n", false},
@@ -763,20 +765,386 @@ func TestConcurrentApplyStuckConfiguringRace18615(t *testing.T) {
 	wg.Wait()
 }
 
+func TestOperationalHasCarrierWhitelist18615(t *testing.T) {
+	for _, op := range []string{"carrier", "degraded-carrier", "degraded", "enslaved", "routable"} {
+		if !networkdOperationalHasCarrier(op) {
+			t.Errorf("networkdOperationalHasCarrier(%q) = false, want true", op)
+		}
+	}
+	for _, op := range []string{"", "off", "no-carrier", "dormant", "missing", "n/a", "-", "unknown", "routable ", "CARRIER"} {
+		if networkdOperationalHasCarrier(op) {
+			t.Errorf("networkdOperationalHasCarrier(%q) = true, want false (fail-closed whitelist)", op)
+		}
+	}
+
+	resetReloadDebtForTest(t)
+	rpFilterFixture(t)
+	rec := stubNetworkctl18597(t)
+
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	m := NewInDir(t.TempDir())
+	m.now = func() time.Time { return now }
+
+	ifaces := func(desc string) []InterfaceConfig {
+		return []InterfaceConfig{
+			{Name: "fxp0", MACAddress: "52:54:00:00:00:01", Addresses: []string{"192.0.2.10/24"}, Description: desc},
+			{Name: "u0", Addresses: []string{"198.51.100.10/24"}},
+			{Name: "u1", Addresses: []string{"198.51.100.11/24"}},
+			{Name: "u2", Addresses: []string{"198.51.100.12/24"}},
+			{Name: "u3", Addresses: []string{"198.51.100.13/24"}},
+		}
+	}
+	if err := m.Apply(ifaces("init")); err != nil {
+		t.Fatalf("init Apply: %v", err)
+	}
+	stubLinkStates18615(t, func() (map[string]networkdLinkState, error) {
+		return map[string]networkdLinkState{
+			"fxp0": {Operational: "routable", Setup: "configured"},
+			"u0":   {Operational: "unknown", Setup: "configuring"},
+			"u1":   {Operational: "", Setup: "configuring"},
+			"u2":   {Operational: "n/a", Setup: "configuring"},
+			"u3":   {Operational: "-", Setup: "configuring"},
+		}, nil
+	})
+	for i, step := range []time.Duration{0, 35 * time.Second, 15 * time.Minute} {
+		now = now.Add(step)
+		rec.reconfigure = nil
+		if err := m.Apply(ifaces("u-" + string(rune('a'+i)))); err != nil {
+			t.Fatalf("Apply %d: %v", i, err)
+		}
+		if want := []string{"fxp0"}; !slices.Equal(rec.reconfigure, want) {
+			t.Fatalf("step %d: reconfigured %v, want %v (unrecognised operational states must fail closed)", i, rec.reconfigure, want)
+		}
+	}
+}
+
+func TestManagerDefaultNowClock18615(t *testing.T) {
+	resetReloadDebtForTest(t)
+	rpFilterFixture(t)
+	rec := stubNetworkctl18597(t)
+
+	m := NewInDir(t.TempDir())
+	if m.now != nil {
+		t.Fatalf("NewInDir unexpectedly pre-populated m.now")
+	}
+	before := time.Now()
+	got := m.currentTime()
+	after := time.Now()
+	if got.Before(before) || got.After(after) {
+		t.Fatalf("default m.currentTime() = %v, outside [%v, %v]", got, before, after)
+	}
+
+	ifaces := func(desc string) []InterfaceConfig {
+		return []InterfaceConfig{
+			{Name: "fxp0", MACAddress: "52:54:00:00:00:01", Addresses: []string{"192.0.2.10/24"}, Description: desc},
+			{Name: "c3", Addresses: []string{"2001:db8:99::1/64"}},
+		}
+	}
+	if err := m.Apply(ifaces("init")); err != nil {
+		t.Fatalf("init Apply: %v", err)
+	}
+	stubLinkStates18615(t, func() (map[string]networkdLinkState, error) {
+		return map[string]networkdLinkState{
+			"fxp0": {Operational: "routable", Setup: "configured"},
+			"c3":   {Operational: "degraded", Setup: "configuring"},
+		}, nil
+	})
+	rec.reconfigure = nil
+	if err := m.Apply(ifaces("obs-default-clock")); err != nil {
+		t.Fatalf("obs Apply: %v", err)
+	}
+	if want := []string{"fxp0"}; !slices.Equal(rec.reconfigure, want) {
+		t.Fatalf("default clock first observation reconfigured %v, want %v", rec.reconfigure, want)
+	}
+}
+
+func TestUnreadableNetworkFileEISDIRThroughApply18615(t *testing.T) {
+	resetReloadDebtForTest(t)
+	rpFilterFixture(t)
+
+	dir := t.TempDir()
+	base := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	now := base
+	m := NewInDir(dir)
+	m.now = func() time.Time { return now }
+
+	c3NetPath := filepath.Join(dir, filePrefix+"c3.network")
+	var reconfigured []string
+	replaceWithDir := false
+	origRun := runNetworkctl
+	runNetworkctl = func(args ...string) error {
+		if len(args) == 1 && args[0] == "reload" && replaceWithDir {
+			// Simulate an unreadable .network path (EISDIR) when selectStuckConfiguring
+			// inspects disk after reload.
+			if err := os.Remove(c3NetPath); err != nil {
+				return err
+			}
+			if err := os.Mkdir(c3NetPath, 0o755); err != nil {
+				return err
+			}
+			replaceWithDir = false
+		}
+		if len(args) == 3 && args[0] == "reconfigure" && args[1] == "--" {
+			reconfigured = append(reconfigured, args[2])
+		}
+		return nil
+	}
+	t.Cleanup(func() { runNetworkctl = origRun })
+
+	ifaces := func(desc string) []InterfaceConfig {
+		return []InterfaceConfig{
+			{Name: "fxp0", MACAddress: "52:54:00:00:00:01", Addresses: []string{"192.0.2.10/24"}, Description: desc},
+			{Name: "c3", Addresses: []string{"2001:db8:99::1/64"}},
+		}
+	}
+	if err := m.Apply(ifaces("init")); err != nil {
+		t.Fatalf("init Apply: %v", err)
+	}
+	stubLinkStates18615(t, func() (map[string]networkdLinkState, error) {
+		return map[string]networkdLinkState{
+			"fxp0": {Operational: "routable", Setup: "configured"},
+			"c3":   {Operational: "degraded", Setup: "configuring"},
+		}, nil
+	})
+
+	// T0: observe c3 normally (file readable, no DHCP=).
+	reconfigured = nil
+	if err := m.Apply(ifaces("t0")); err != nil {
+		t.Fatalf("t0 Apply: %v", err)
+	}
+	if want := []string{"fxp0"}; !slices.Equal(reconfigured, want) {
+		t.Fatalf("T0: reconfigured %v, want %v", reconfigured, want)
+	}
+
+	// T0 + 35s: c3.network becomes a directory (EISDIR) right before link-state
+	// evaluation; Apply must fail safe and NOT retry c3.
+	now = base.Add(35 * time.Second)
+	replaceWithDir = true
+	reconfigured = nil
+	if err := m.Apply(ifaces("t35-eisdir")); err != nil {
+		t.Fatalf("t35-eisdir Apply: %v", err)
+	}
+	if want := []string{"fxp0"}; !slices.Equal(reconfigured, want) {
+		t.Fatalf("T0+35s with EISDIR .network: reconfigured %v, want %v (must fail safe)", reconfigured, want)
+	}
+}
+
+func TestBackwardClockStepResetsDwellAndCooldown18615(t *testing.T) {
+	resetReloadDebtForTest(t)
+	rpFilterFixture(t)
+	rec := stubNetworkctl18597(t)
+
+	base := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	now := base
+	m := NewInDir(t.TempDir())
+	m.now = func() time.Time { return now }
+
+	ifaces := func(desc string) []InterfaceConfig {
+		return []InterfaceConfig{
+			{Name: "fxp0", MACAddress: "52:54:00:00:00:01", Addresses: []string{"192.0.2.10/24"}, Description: desc},
+			{Name: "c3", Addresses: []string{"2001:db8:99::1/64"}},
+		}
+	}
+	if err := m.Apply(ifaces("init")); err != nil {
+		t.Fatalf("init Apply: %v", err)
+	}
+	stubLinkStates18615(t, func() (map[string]networkdLinkState, error) {
+		return map[string]networkdLinkState{
+			"fxp0": {Operational: "routable", Setup: "configured"},
+			"c3":   {Operational: "degraded", Setup: "configuring"},
+		}, nil
+	})
+
+	// Part 1: backward jump during dwell resets configuringSince instead of wedging.
+	if err := m.Apply(ifaces("obs-1")); err != nil {
+		t.Fatalf("obs-1: %v", err)
+	}
+	now = base.Add(-1 * time.Hour)
+	rec.reconfigure = nil
+	if err := m.Apply(ifaces("back-1")); err != nil {
+		t.Fatalf("back-1: %v", err)
+	}
+	if want := []string{"fxp0"}; !slices.Equal(rec.reconfigure, want) {
+		t.Fatalf("backward dwell step: reconfigured %v, want %v", rec.reconfigure, want)
+	}
+	now = base.Add(-1*time.Hour + 30*time.Second)
+	rec.reconfigure = nil
+	if err := m.Apply(ifaces("back-1-retry")); err != nil {
+		t.Fatalf("back-1-retry: %v", err)
+	}
+	if want := []string{"fxp0", "c3"}; !slices.Equal(rec.reconfigure, want) {
+		t.Fatalf("30s after backward dwell step: reconfigured %v, want %v", rec.reconfigure, want)
+	}
+
+	// Part 2: backward jump after retry clears future configuringLastRetry so cooldown
+	// does not wedge for an hour.
+	now = base.Add(-2 * time.Hour)
+	rec.reconfigure = nil
+	if err := m.Apply(ifaces("back-2-obs")); err != nil {
+		t.Fatalf("back-2-obs: %v", err)
+	}
+	if want := []string{"fxp0"}; !slices.Equal(rec.reconfigure, want) {
+		t.Fatalf("backward cooldown obs: reconfigured %v, want %v", rec.reconfigure, want)
+	}
+	now = base.Add(-2*time.Hour + 30*time.Second)
+	rec.reconfigure = nil
+	if err := m.Apply(ifaces("back-2-retry")); err != nil {
+		t.Fatalf("back-2-retry: %v", err)
+	}
+	if want := []string{"fxp0", "c3"}; !slices.Equal(rec.reconfigure, want) {
+		t.Fatalf("30s after backward cooldown step: reconfigured %v, want %v", rec.reconfigure, want)
+	}
+}
+
+func TestAbsentLinkDuringStuckConfiguringRetry18615(t *testing.T) {
+	resetReloadDebtForTest(t)
+	rpFilterFixture(t)
+	rec := stubNetworkctl18597(t)
+
+	base := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	now := base
+	m := NewInDir(t.TempDir())
+	m.now = func() time.Time { return now }
+
+	ifaces := func(desc string) []InterfaceConfig {
+		return []InterfaceConfig{
+			{Name: "fxp0", MACAddress: "52:54:00:00:00:01", Addresses: []string{"192.0.2.10/24"}, Description: desc},
+			{Name: "c3", Addresses: []string{"2001:db8:99::1/64"}},
+		}
+	}
+	if err := m.Apply(ifaces("init")); err != nil {
+		t.Fatalf("init Apply: %v", err)
+	}
+	stubLinkStates18615(t, func() (map[string]networkdLinkState, error) {
+		return map[string]networkdLinkState{
+			"fxp0": {Operational: "routable", Setup: "configured"},
+			"c3":   {Operational: "degraded", Setup: "configuring"},
+		}, nil
+	})
+
+	if err := m.Apply(ifaces("t0")); err != nil {
+		t.Fatalf("t0: %v", err)
+	}
+
+	// At T0 + 35s, c3 vanishes between networkctl list and linkExists.
+	origExists := linkExists
+	linkExists = func(name string) (bool, error) {
+		if name == "c3" {
+			return false, nil
+		}
+		return true, nil
+	}
+	t.Cleanup(func() { linkExists = origExists })
+
+	now = base.Add(35 * time.Second)
+	rec.reconfigure = nil
+	if err := m.Apply(ifaces("t35-absent")); err != nil {
+		t.Fatalf("t35-absent: %v", err)
+	}
+	if want := []string{"fxp0"}; !slices.Equal(rec.reconfigure, want) {
+		t.Fatalf("absent stuck link reconfigured %v, want %v", rec.reconfigure, want)
+	}
+	m.mu.Lock()
+	_, hasSince := m.configuringSince["c3"]
+	_, hasRetry := m.configuringLastRetry["c3"]
+	pendingLen := len(m.reconfigurePending)
+	m.mu.Unlock()
+	if hasSince || hasRetry || pendingLen != 0 {
+		t.Fatalf("absent link left stale state: hasSince=%v hasRetry=%v pending=%d, want all clear",
+			hasSince, hasRetry, pendingLen)
+	}
+}
+
+func TestChangedManagedLinkClearsConfiguringLastRetry18615(t *testing.T) {
+	resetReloadDebtForTest(t)
+	rpFilterFixture(t)
+	rec := stubNetworkctl18597(t)
+
+	base := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	now := base
+	m := NewInDir(t.TempDir())
+	m.now = func() time.Time { return now }
+
+	ifaces := func(fxp0Desc, c3Addr string) []InterfaceConfig {
+		return []InterfaceConfig{
+			{Name: "fxp0", MACAddress: "52:54:00:00:00:01", Addresses: []string{"192.0.2.10/24"}, Description: fxp0Desc},
+			{Name: "c3", Addresses: []string{c3Addr}},
+		}
+	}
+	if err := m.Apply(ifaces("init", "2001:db8:99::1/64")); err != nil {
+		t.Fatalf("init Apply: %v", err)
+	}
+	stubLinkStates18615(t, func() (map[string]networkdLinkState, error) {
+		return map[string]networkdLinkState{
+			"fxp0": {Operational: "routable", Setup: "configured"},
+			"c3":   {Operational: "degraded", Setup: "configuring"},
+		}, nil
+	})
+
+	// T0 -> T0+30s: trigger stuck-configuring retry (sets configuringLastRetry["c3"] = T0+30s).
+	if err := m.Apply(ifaces("t0", "2001:db8:99::1/64")); err != nil {
+		t.Fatalf("t0: %v", err)
+	}
+	now = base.Add(30 * time.Second)
+	rec.reconfigure = nil
+	if err := m.Apply(ifaces("t30", "2001:db8:99::1/64")); err != nil {
+		t.Fatalf("t30: %v", err)
+	}
+	if want := []string{"fxp0", "c3"}; !slices.Equal(rec.reconfigure, want) {
+		t.Fatalf("T0+30s: reconfigured %v, want %v", rec.reconfigure, want)
+	}
+
+	// T0+35s: c3's own config changes -> clears configuringLastRetry["c3"].
+	now = base.Add(35 * time.Second)
+	rec.reconfigure = nil
+	if err := m.Apply(ifaces("t30", "2001:db8:99::2/64")); err != nil {
+		t.Fatalf("t35 config change: %v", err)
+	}
+	if want := []string{"c3"}; !slices.Equal(rec.reconfigure, want) {
+		t.Fatalf("T0+35s c3 change: reconfigured %v, want %v", rec.reconfigure, want)
+	}
+
+	// T0+40s -> T0+70s: 30s fresh dwell, only 40s after the old T0+30s retry (<60s old cooldown),
+	// MUST retry because c3's config change cleared the old cooldown.
+	now = base.Add(40 * time.Second)
+	if err := m.Apply(ifaces("t40", "2001:db8:99::2/64")); err != nil {
+		t.Fatalf("t40: %v", err)
+	}
+	now = base.Add(70 * time.Second)
+	rec.reconfigure = nil
+	if err := m.Apply(ifaces("t70", "2001:db8:99::2/64")); err != nil {
+		t.Fatalf("t70: %v", err)
+	}
+	if want := []string{"fxp0", "c3"}; !slices.Equal(rec.reconfigure, want) {
+		t.Fatalf("T0+70s after config change: reconfigured %v, want %v (config change must clear old cooldown)", rec.reconfigure, want)
+	}
+}
+
 // TestStuckConfiguringRecoveryNetns18615 exercises the real Manager.Apply,
 // real `networkctl list --no-legend --no-pager`, real `networkctl reload`, and
 // real `networkctl reconfigure` against real systemd-networkd inside an
 // isolated PID+mount+net namespace (#17857 scaffolding).
 //
-// Proves end-to-end on real systemd:
-//  1. An IPv6 DAD conflict on c3 puts it into `degraded` + `configuring`, and
-//     removing the conflicting peer address leaves c3 stuck in `configuring`.
-//  2. Unrelated commits on fxp0 do NOT retry c3 before configuringStuckMinAge
-//     (30s) and NEVER retry carrier-less ge0 (`no-carrier` + `configuring`).
-//  3. Once >= 30s has elapsed, an unrelated fxp0 commit retries c3 via
-//     `networkctl reconfigure -- c3` and c3 genuinely recovers to
-//     `routable` + `configured` with 2001:db8:99::1/64 installed.
+// Proves end-to-end on real systemd 262:
+//  1. Carrier-less ge0 (`no-carrier` + `configuring`) is NEVER retried on
+//     unrelated commits (`networkd.log` delta `ge0=+0`).
+//  2. Networkd-DHCP c4 (`DHCP=yes`, `degraded` + `configuring`) is suppressed
+//     by networkFileEnablesDHCP + selectStuckConfiguring even after +15m.
+//  3. Stuck link c5 (IPv6 DAD conflict + `/run` drop-in `IPv6AcceptRA=yes`)
+//     stays stuck in `degraded` + `configuring` with no 2001:db8:99::5/64
+//     address after peer duplicate and stale dadfailed removal, is skipped
+//     before 30s dwell, and genuinely transitions `configuring -> configured`
+//     with 2001:db8:99::5/64 installed strictly via Manager.Apply's
+//     `networkctl reconfigure -- c5` retry (ZERO manual link down/up).
+//  4. Persistent IPv6 DAD conflict link c3 (pure generateNetwork output)
+//     respects 30s dwell, retries at T0+35s, is throttled by the 60s cooldown
+//     at T0+75s, and retries again at T0+95s (`networkd.log` delta `c3=+2`).
 func TestStuckConfiguringRecoveryNetns18615(t *testing.T) {
+	if os.Getenv("XPF_NETNS_18615_HELPER") == "1" {
+		runStuckConfiguringHelperNetns18615(t)
+		return
+	}
+
 	require := os.Getenv("XPF_REQUIRE_NETNS") != ""
 	if os.Geteuid() != 0 {
 		if require {
@@ -829,11 +1197,16 @@ func TestStuckConfiguringRecoveryNetns18615(t *testing.T) {
 	}
 }
 
-// TestStuckConfiguringHelperNetns18615 runs inside the isolated netns spawned
-// by TestStuckConfiguringRecoveryNetns18615. Skipped outside that subprocess.
-func TestStuckConfiguringHelperNetns18615(t *testing.T) {
-	if os.Getenv("XPF_NETNS_18615_HELPER") != "1" {
-		t.Skip("internal helper invoked by TestStuckConfiguringRecoveryNetns18615")
+// runStuckConfiguringHelperNetns18615 runs inside the isolated netns spawned
+// by TestStuckConfiguringRecoveryNetns18615. Defense-in-depth guards refuse
+// execution outside the isolated PID namespace / bind-mounted /probe-nets dir.
+func runStuckConfiguringHelperNetns18615(t *testing.T) {
+	t.Helper()
+	if os.Getppid() != 1 {
+		t.Fatalf("refusing to run netns helper outside isolated PID namespace (ppid=%d, want 1)", os.Getppid())
+	}
+	if _, err := os.Stat("/probe-nets/networkd.log"); err != nil {
+		t.Fatalf("refusing to run netns helper without isolated /probe-nets/networkd.log: %v", err)
 	}
 
 	resetReloadDebtForTest(t)
@@ -874,16 +1247,15 @@ func TestStuckConfiguringHelperNetns18615(t *testing.T) {
 			{Name: "fxp0", MACAddress: fxp0MAC, Addresses: []string{"192.0.2.10/24"}, Description: fxp0Desc},
 			{Name: "ge0", Addresses: []string{"198.51.100.1/24"}},
 			{Name: "c3", Addresses: []string{"2001:db8:99::1/64"}},
+			{Name: "c5", Addresses: []string{"2001:db8:99::5/64"}},
 		}
 	}
 
-	// 1. Initial Apply creates 10-xpf-{fxp0,ge0,c3}.network, reloads, and reconfigures.
+	// 1. Initial Apply creates 10-xpf-{fxp0,ge0,c3,c5}.network, reloads, and reconfigures.
 	if err := m.Apply(ifaces("init")); err != nil {
 		t.Fatalf("init Apply: %v", err)
 	}
 
-	// Wait for fxp0 to reach routable/configured, ge0 no-carrier/configuring,
-	// and c3 to fail IPv6 DAD and settle into degraded/configuring.
 	waitStates := func(desc string, cond func(map[string]networkdLinkState) bool) map[string]networkdLinkState {
 		t.Helper()
 		deadline := time.Now().Add(15 * time.Second)
@@ -894,37 +1266,31 @@ func TestStuckConfiguringHelperNetns18615(t *testing.T) {
 			if lastErr == nil && cond(last) {
 				return last
 			}
-			time.Sleep(250 * time.Millisecond)
+			time.Sleep(200 * time.Millisecond)
 		}
 		t.Fatalf("timed out waiting for %s: lastStates=%+v lastErr=%v", desc, last, lastErr)
 		return nil
 	}
 
-	states := waitStates("initial fxp0 configured + ge0 no-carrier + c3 DAD conflict + c4 DHCP configuring", func(s map[string]networkdLinkState) bool {
+	states := waitStates("initial fxp0 configured + ge0 no-carrier + c3/c5 DAD conflict + c4 DHCP configuring", func(s map[string]networkdLinkState) bool {
 		if s["fxp0"].Setup != "configured" || s["ge0"].Operational != "no-carrier" || s["ge0"].Setup != "configuring" {
 			return false
 		}
 		if s["c3"].Operational != "degraded" || s["c3"].Setup != "configuring" {
 			return false
 		}
+		if s["c5"].Operational != "degraded" || s["c5"].Setup != "configuring" {
+			return false
+		}
 		if s["c4"].Operational != "degraded" || s["c4"].Setup != "configuring" {
 			return false
 		}
-		out, _ := exec.Command("ip", "-6", "addr", "show", "dev", "c3").CombinedOutput()
-		return strings.Contains(string(out), "dadfailed")
+		c3Out, _ := exec.Command("ip", "-6", "addr", "show", "dev", "c3").CombinedOutput()
+		c5Out, _ := exec.Command("ip", "-6", "addr", "show", "dev", "c5").CombinedOutput()
+		return strings.Contains(string(c3Out), "dadfailed") && strings.Contains(string(c5Out), "dadfailed")
 	})
-	t.Logf("initial netns states: fxp0=%+v ge0=%+v c3=%+v c4=%+v", states["fxp0"], states["ge0"], states["c3"], states["c4"])
-
-	countLog := func(substr string) int {
-		t.Helper()
-		b, err := os.ReadFile("/probe-nets/networkd.log")
-		if err != nil {
-			t.Fatalf("read networkd.log: %v", err)
-		}
-		return strings.Count(string(b), substr)
-	}
-	c3ReconfBefore := countLog("c3: Reconfiguring with /etc/systemd/network/10-xpf-c3.network.")
-	ge0ReconfBefore := countLog("ge0: Reconfiguring with /etc/systemd/network/10-xpf-ge0.network.")
+	t.Logf("initial netns states: fxp0=%+v ge0=%+v c3=%+v c4=%+v c5=%+v",
+		states["fxp0"], states["ge0"], states["c3"], states["c4"], states["c5"])
 
 	// Verify real systemd 262 networkd-DHCP link c4 (degraded/configuring) is
 	// suppressed by networkFileEnablesDHCP + selectStuckConfiguring even after 15m.
@@ -945,7 +1311,41 @@ func TestStuckConfiguringHelperNetns18615(t *testing.T) {
 		}
 	}
 
-	// 2. T0: first unrelated commit observes c3 in degraded/configuring; must not retry yet.
+	// 2. Clear c5's DAD impediment (remove duplicate on c5-p and stale dadfailed
+	// entry on c5 — ZERO manual link down/up) and prove c5 remains stuck in
+	// degraded/configuring without 2001:db8:99::5/64 until Manager.Apply retries it.
+	if out, err := exec.Command("ip", "-6", "addr", "del", "2001:db8:99::5/64", "dev", "c5-p").CombinedOutput(); err != nil {
+		t.Fatalf("remove duplicate addr on c5-p: %v: %s", err, string(out))
+	}
+	if out, err := exec.Command("ip", "-6", "addr", "del", "2001:db8:99::5/64", "dev", "c5").CombinedOutput(); err != nil {
+		t.Fatalf("remove stale dadfailed addr on c5: %v: %s", err, string(out))
+	}
+	time.Sleep(1500 * time.Millisecond)
+	preRetryStates, err := prodNetworkdLinkStates()
+	if err != nil {
+		t.Fatalf("query states after c5 impediment cleared: %v", err)
+	}
+	if preRetryStates["c5"].Operational != "degraded" || preRetryStates["c5"].Setup != "configuring" {
+		t.Fatalf("precondition failed: c5 did not stay stuck in degraded/configuring: %+v", preRetryStates["c5"])
+	}
+	c5PreOut, _ := exec.Command("ip", "-6", "addr", "show", "dev", "c5").CombinedOutput()
+	if strings.Contains(string(c5PreOut), "2001:db8:99::5/64") {
+		t.Fatalf("precondition failed: c5 unexpectedly already has 2001:db8:99::5/64 before Apply retry:\n%s", string(c5PreOut))
+	}
+
+	countLog := func(substr string) int {
+		t.Helper()
+		b, err := os.ReadFile("/probe-nets/networkd.log")
+		if err != nil {
+			t.Fatalf("read networkd.log: %v", err)
+		}
+		return strings.Count(string(b), substr)
+	}
+	c3ReconfBefore := countLog("c3: Reconfiguring with /etc/systemd/network/10-xpf-c3.network.")
+	c5ReconfBefore := countLog("c5: Reconfiguring with /etc/systemd/network/10-xpf-c5.network")
+	ge0ReconfBefore := countLog("ge0: Reconfiguring with /etc/systemd/network/10-xpf-ge0.network.")
+
+	// 3. T0: first unrelated commit observes c3 and c5 in degraded/configuring; must not retry yet.
 	reconfigured = nil
 	if err := m.Apply(ifaces("obs-1")); err != nil {
 		t.Fatalf("obs-1 Apply: %v", err)
@@ -954,7 +1354,7 @@ func TestStuckConfiguringHelperNetns18615(t *testing.T) {
 		t.Fatalf("T0 unrelated commit reconfigured %v, want %v", reconfigured, want)
 	}
 
-	// 3. T0 + 15s (< 30s): still inside dwell window; must not retry c3 or ge0.
+	// 4. T0 + 15s (< 30s): still inside dwell window; must not retry c3, c5, or ge0.
 	now = base.Add(15 * time.Second)
 	reconfigured = nil
 	if err := m.Apply(ifaces("obs-2")); err != nil {
@@ -964,19 +1364,35 @@ func TestStuckConfiguringHelperNetns18615(t *testing.T) {
 		t.Fatalf("T0+15s unrelated commit reconfigured %v, want %v", reconfigured, want)
 	}
 
-	// 4. T0 + 35s (>= 30s): unrelated commit MUST retry c3 (and NOT ge0!).
+	// 5. T0 + 35s (>= 30s): unrelated commit MUST retry c3 and c5 (and NOT ge0!).
 	now = base.Add(35 * time.Second)
 	reconfigured = nil
 	if err := m.Apply(ifaces("retry-stuck-1")); err != nil {
 		t.Fatalf("retry-stuck-1 Apply: %v", err)
 	}
-	if want := []string{"fxp0", "c3"}; !slices.Equal(reconfigured, want) {
+	if want := []string{"fxp0", "c3", "c5"}; !slices.Equal(reconfigured, want) {
 		t.Fatalf("T0+35s unrelated commit reconfigured %v, want %v", reconfigured, want)
 	}
 
-	// 5. While c3's DAD conflict persists, T0+40s starts a fresh observation and
-	// T0+75s (dwell 35s >= 30s, but only 40s since last retry < 60s cooldown)
-	// must NOT churn c3.
+	// 6. Prove c5 genuinely transitions configuring -> configured strictly via
+	// Manager.Apply's `networkctl reconfigure -- c5` retry (ZERO link bounce),
+	// installing healthy 2001:db8:99::5/64.
+	recoveredC5 := waitStates("c5 Manager.Apply-driven recovery to routable/configured", func(s map[string]networkdLinkState) bool {
+		return s["c5"].Operational == "routable" && s["c5"].Setup == "configured"
+	})
+	t.Logf("c5 recovered via Manager.Apply retry: c5=%+v c3=%+v ge0=%+v",
+		recoveredC5["c5"], recoveredC5["c3"], recoveredC5["ge0"])
+	c5PostOut, err := exec.Command("ip", "-6", "addr", "show", "dev", "c5").CombinedOutput()
+	if err != nil {
+		t.Fatalf("ip -6 addr show dev c5: %v", err)
+	}
+	if !strings.Contains(string(c5PostOut), "2001:db8:99::5/64") || strings.Contains(string(c5PostOut), "dadfailed") {
+		t.Fatalf("c5 IPv6 address not healthy after Manager.Apply recovery:\n%s", string(c5PostOut))
+	}
+
+	// 7. While c3's persistent DAD conflict remains, T0+40s starts a fresh dwell
+	// and T0+75s (dwell 35s >= 30s, but 40s since last retry < 60s cooldown)
+	// must NOT churn c3; c5 is already configured and ge0 is carrier-less.
 	now = base.Add(40 * time.Second)
 	reconfigured = nil
 	if err := m.Apply(ifaces("obs-post-retry")); err != nil {
@@ -994,8 +1410,8 @@ func TestStuckConfiguringHelperNetns18615(t *testing.T) {
 		t.Fatalf("T0+75s (in cooldown) reconfigured %v, want %v", reconfigured, want)
 	}
 
-	// 6. T0 + 95s (>= 60s cooldown elapsed and dwell >= 30s): retries c3 again,
-	// still never touching carrier-less ge0.
+	// 8. T0 + 95s (>= 60s cooldown elapsed and dwell >= 30s): retries c3 again,
+	// never touching recovered c5 or carrier-less ge0.
 	now = base.Add(95 * time.Second)
 	reconfigured = nil
 	if err := m.Apply(ifaces("retry-stuck-2")); err != nil {
@@ -1005,54 +1421,24 @@ func TestStuckConfiguringHelperNetns18615(t *testing.T) {
 		t.Fatalf("T0+95s (post-cooldown) reconfigured %v, want %v", reconfigured, want)
 	}
 
-	// Confirm real systemd-networkd logged exactly 2 additional c3 reconfigures
-	// (the two stuck-configuring retries) and 0 additional ge0 reconfigures.
-	time.Sleep(500 * time.Millisecond)
-	c3ReconfDelta := countLog("c3: Reconfiguring with /etc/systemd/network/10-xpf-c3.network.") - c3ReconfBefore
-	ge0ReconfDelta := countLog("ge0: Reconfiguring with /etc/systemd/network/10-xpf-ge0.network.") - ge0ReconfBefore
-	t.Logf("networkd.log reconfigure deltas across unrelated commits: c3=+%d ge0=+%d", c3ReconfDelta, ge0ReconfDelta)
-	if c3ReconfDelta != 2 {
-		t.Fatalf("expected 2 c3 reconfigures in networkd.log across unrelated commits, got %d", c3ReconfDelta)
+	// Bounded poll confirming real systemd-networkd logged exact reconfigure
+	// deltas across the unrelated commits: c3=+2, c5=+1, ge0=+0.
+	logDeadline := time.Now().Add(5 * time.Second)
+	var c3Delta, c5Delta, ge0Delta int
+	for {
+		c3Delta = countLog("c3: Reconfiguring with /etc/systemd/network/10-xpf-c3.network.") - c3ReconfBefore
+		c5Delta = countLog("c5: Reconfiguring with /etc/systemd/network/10-xpf-c5.network") - c5ReconfBefore
+		ge0Delta = countLog("ge0: Reconfiguring with /etc/systemd/network/10-xpf-ge0.network.") - ge0ReconfBefore
+		if c3Delta == 2 && c5Delta == 1 && ge0Delta == 0 {
+			break
+		}
+		if time.Now().After(logDeadline) {
+			t.Fatalf("timed out waiting for networkd.log reconfigure deltas: got c3=+%d c5=+%d ge0=+%d, want +2/+1/+0",
+				c3Delta, c5Delta, ge0Delta)
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
-	if ge0ReconfDelta != 0 {
-		t.Fatalf("expected 0 ge0 reconfigures in networkd.log across unrelated commits, got %d", ge0ReconfDelta)
-	}
-
-	// 7. Clear the duplicate peer address and bounce c3 so Linux clears
-	// IFA_F_DADFAILED and c3 reaches routable/configured; subsequent unrelated
-	// commit at T0 + 200s must reconfigure ONLY fxp0.
-	if out, err := exec.Command("ip", "-6", "addr", "del", "2001:db8:99::1/64", "dev", "c3-p").CombinedOutput(); err != nil {
-		t.Fatalf("remove duplicate addr on c3-p: %v: %s", err, string(out))
-	}
-	if out, err := exec.Command("ip", "link", "set", "c3", "down").CombinedOutput(); err != nil {
-		t.Fatalf("c3 down: %v: %s", err, string(out))
-	}
-	if out, err := exec.Command("ip", "link", "set", "c3", "up").CombinedOutput(); err != nil {
-		t.Fatalf("c3 up: %v: %s", err, string(out))
-	}
-	recovered := waitStates("c3 recovery to routable/configured", func(s map[string]networkdLinkState) bool {
-		return s["c3"].Operational == "routable" && s["c3"].Setup == "configured"
-	})
-	t.Logf("recovered netns states: fxp0=%+v ge0=%+v c3=%+v", recovered["fxp0"], recovered["ge0"], recovered["c3"])
-	if recovered["ge0"].Operational != "no-carrier" || recovered["ge0"].Setup != "configuring" {
-		t.Fatalf("unexpected ge0 state: %+v", recovered["ge0"])
-	}
-	addrOut, err := exec.Command("ip", "-6", "addr", "show", "dev", "c3").CombinedOutput()
-	if err != nil {
-		t.Fatalf("ip -6 addr show dev c3: %v", err)
-	}
-	if !strings.Contains(string(addrOut), "2001:db8:99::1/64") || strings.Contains(string(addrOut), "dadfailed") {
-		t.Fatalf("c3 IPv6 address not healthy after recovery:\n%s", string(addrOut))
-	}
-
-	now = base.Add(200 * time.Second)
-	reconfigured = nil
-	if err := m.Apply(ifaces("post-recovery")); err != nil {
-		t.Fatalf("post-recovery Apply: %v", err)
-	}
-	if want := []string{"fxp0"}; !slices.Equal(reconfigured, want) {
-		t.Fatalf("post-recovery commit reconfigured %v, want %v", reconfigured, want)
-	}
+	t.Logf("networkd.log reconfigure deltas across unrelated commits: c3=+%d c5=+%d ge0=+%d", c3Delta, c5Delta, ge0Delta)
 
 	t.Log("PASS stuck-configuring netns recovery 18615")
 }

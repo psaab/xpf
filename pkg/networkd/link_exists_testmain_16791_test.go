@@ -32,15 +32,15 @@ func TestMain(m *testing.M) {
 	// "no links listed as failed/configuring" so tail tests exercise the
 	// narrowed set they assert; keep_master_18597_test.go and
 	// stuck_configuring_18615_test.go cover failed, stuck-configuring, and
-	// query-error arms explicitly. Leave networkdFailedLinks at its production
-	// default so tests that override networkdFailedLinks directly are detected
+	// query-error arms explicitly. Leave networkdFailedLinks nil (production
+	// default) so tests that override networkdFailedLinks directly are honoured
 	// cleanly by queryNetworkdLinkStatesForApply.
 	origLinkStates := networkdLinkStates
 	prodNetworkdLinkStates = origLinkStates
 	networkdLinkStates = func() (map[string]networkdLinkState, error) {
 		return map[string]networkdLinkState{}, nil
 	}
-	prodNetworkdFailedLinks = networkdFailedLinks
+	prodNetworkdFailedLinks = defaultNetworkdFailedLinks
 	code := m.Run()
 	networkdLinkStates = origLinkStates
 	linkExists = origLinkExists

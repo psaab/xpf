@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -62,15 +61,17 @@ const (
 )
 
 // networkdOperationalHasCarrier reports whether a link's OPERATIONAL column
-// indicates carrier is present. Carrier-less static and HA peer links sit in
-// `no-carrier` + `configuring` permanently on systemd 262 and must not be
-// retried (#18615).
+// indicates carrier is present (fail-closed whitelist of systemd's
+// carrier-present LinkOperationalState values). Carrier-less static and HA
+// peer links sit in `no-carrier` + `configuring` permanently on systemd 262,
+// and any unknown/unrecognised operational state fails closed so it is never
+// churned (#18615).
 func networkdOperationalHasCarrier(operational string) bool {
 	switch operational {
-	case "", "off", "no-carrier", "dormant", "missing", "n/a", "-":
-		return false
-	default:
+	case "carrier", "degraded-carrier", "degraded", "enslaved", "routable":
 		return true
+	default:
+		return false
 	}
 }
 
@@ -96,11 +97,11 @@ func queryNetworkdLinkStates() (map[string]networkdLinkState, error) {
 	return parseNetworkdLinkStates(out)
 }
 
-// networkdFailedLinks returns the links whose networkd setup state (the SETUP
-// column of `networkctl list`) is "failed" (#18597). Kept as a package var so
-// existing tests that stub it continue to work seamlessly; production callers
-// go through networkdLinkStates for a single `networkctl list` invocation.
-var networkdFailedLinks = defaultNetworkdFailedLinks
+// networkdFailedLinks is the legacy test seam from #18597, left nil in
+// production so queryNetworkdLinkStatesForApply calls networkdLinkStates
+// directly (one `networkctl list` invocation). Existing tests that override
+// networkdFailedLinks directly are honoured without modification.
+var networkdFailedLinks func() (map[string]bool, error)
 
 func defaultNetworkdFailedLinks() (map[string]bool, error) {
 	states, err := queryNetworkdLinkStates()
@@ -118,12 +119,11 @@ func defaultNetworkdFailedLinks() (map[string]bool, error) {
 
 // queryNetworkdLinkStatesForApply queries link states via a single
 // `networkctl list` invocation in production. When a test overrides the legacy
-// networkdFailedLinks seam directly, Apply honors that stub so pre-existing
-// #18597 unit tests keep full coverage without modification.
+// networkdFailedLinks seam directly (non-nil), Apply honors that stub so
+// pre-existing #18597 unit tests keep full coverage without modification.
 func queryNetworkdLinkStatesForApply() (map[string]networkdLinkState, error) {
-	if networkdFailedLinks != nil &&
-		reflect.ValueOf(networkdFailedLinks).Pointer() != reflect.ValueOf(defaultNetworkdFailedLinks).Pointer() {
-		failed, err := networkdFailedLinks()
+	if fn := networkdFailedLinks; fn != nil {
+		failed, err := fn()
 		if err != nil {
 			return nil, err
 		}
@@ -224,18 +224,24 @@ func networkFileEnablesDHCP(path string) bool {
 	enabled := false
 	rawLines := strings.Split(string(data), "\n")
 	for i := 0; i < len(rawLines); i++ {
-		line := strings.TrimSpace(strings.TrimSuffix(rawLines[i], "\r"))
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+		raw := strings.TrimSuffix(rawLines[i], "\r")
+		trimmedLeft := strings.TrimLeft(raw, " \t")
+		if trimmedLeft == "" || strings.HasPrefix(trimmedLeft, "#") || strings.HasPrefix(trimmedLeft, ";") {
 			continue
 		}
+		// Match systemd conf-parser.c: line continuation requires a literal
+		// trailing backslash before trimming right-side whitespace.
+		line := trimmedLeft
 		for strings.HasSuffix(line, "\\") && i+1 < len(rawLines) {
 			i++
-			next := strings.TrimSpace(strings.TrimSuffix(rawLines[i], "\r"))
-			if strings.HasPrefix(next, "#") || strings.HasPrefix(next, ";") {
+			nextRaw := strings.TrimSuffix(rawLines[i], "\r")
+			nextTrimmedLeft := strings.TrimLeft(nextRaw, " \t")
+			if strings.HasPrefix(nextTrimmedLeft, "#") || strings.HasPrefix(nextTrimmedLeft, ";") {
 				continue
 			}
-			line = strings.TrimSuffix(line, "\\") + " " + next
+			line = strings.TrimSuffix(line, "\\") + " " + nextTrimmedLeft
 		}
+		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
 			inNetwork = line == "[Network]"
 			continue
@@ -1029,7 +1035,6 @@ func (m *Manager) ApplyWithPreserved(interfaces []InterfaceConfig, preserved map
 			}
 			eligible[ifc.Name] = true
 		}
-		now := m.currentTime()
 		linkStates := map[string]networkdLinkState{}
 		var stuckConfiguring map[string]bool
 		if !reconfigureAll {
@@ -1039,7 +1044,7 @@ func (m *Manager) ApplyWithPreserved(interfaces []InterfaceConfig, preserved map
 				reconfigureAll = true
 			} else {
 				linkStates = states
-				stuckConfiguring = m.selectStuckConfiguring(eligible, linkStates, changedIfaces, reconfDebtNames, now)
+				stuckConfiguring = m.selectStuckConfiguring(eligible, linkStates, changedIfaces, reconfDebtNames, m.currentTime())
 			}
 		}
 		if reconfigureAll {
@@ -1113,7 +1118,7 @@ func (m *Manager) ApplyWithPreserved(interfaces []InterfaceConfig, preserved map
 						"interface", name, "err", err)
 				}
 			}
-			m.recordConfiguringReconfigured(attempted, absent, stuckConfiguring, now)
+			m.recordConfiguringReconfigured(attempted, absent, stuckConfiguring, m.currentTime())
 			if len(absent) > 0 {
 				slog.Warn("networkctl reconfigure skipped: managed interface has no live link",
 					"interfaces", absent)
