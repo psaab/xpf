@@ -127,6 +127,10 @@ func TestShimHeadroomOutlinesStayOutlined14851(t *testing.T) {
 		"record_trace_packed",
 		"land_gate",
 		"host_screen_gate",
+		"host_screen_v4",
+		"scan_ipv4_opts",
+		"scan_ipv6_screen",
+		"scan_ipv6_step",
 		"wg_zone_admits_packet",
 		"incr_branch_stat",
 	} {

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/cilium/ebpf"
 	"github.com/psaab/xpf/pkg/config"
@@ -50,7 +51,15 @@ const (
 )
 
 // userspaceHostScreenMapCapacity mirrors the shim map's max_entries.
-const userspaceHostScreenMapCapacity = 65536
+// One slot is permanently reserved for hostScreenPopulatedSentinelKey (key 0,
+// which config.StableZoneID never returns) so Go can publish the populated
+// sentinel after installing all zone rows without hitting E2BIG.
+const (
+	userspaceHostScreenMapCapacity    = 65536
+	hostScreenPopulatedSentinelKey    = uint32(0)
+	hostScreenPopulatedSentinelVal    = uint16(1)
+	userspaceHostScreenMaxZoneEntries = userspaceHostScreenMapCapacity - 1
+)
 
 func hostScreenMaskFor(snap ScreenProfileSnapshot) uint16 {
 	var mask uint16
@@ -109,6 +118,9 @@ func buildUserspaceHostScreenEntries(snapshot *ConfigSnapshot) map[uint32]uint16
 	}
 	put := func(zone string, mask uint16) {
 		id := config.StableZoneID(zone)
+		if id == hostScreenPopulatedSentinelKey {
+			return
+		}
 		if prior, exists := entries[id]; exists && prior != mask {
 			entries[id] = hostScreenAllChecks
 			return
@@ -142,16 +154,23 @@ func buildUserspaceHostScreenEntries(snapshot *ConfigSnapshot) map[uint32]uint16
 }
 
 func checkHostScreenCapacity(desired int) error {
-	if desired > userspaceHostScreenMapCapacity {
-		return fmt.Errorf("%d host screen entries exceed the %s map capacity of %d (#16009); the classifier maps and userspace_ctrl are left on the previous plan",
-			desired, mapNameUserspaceHostScreen, userspaceHostScreenMapCapacity)
+	if desired > userspaceHostScreenMaxZoneEntries {
+		return fmt.Errorf("%d host screen entries exceed the %s map zone capacity of %d (reserving 1 slot for populated sentinel, total %d, #16009); the classifier maps and userspace_ctrl are left on the previous plan",
+			desired, mapNameUserspaceHostScreen, userspaceHostScreenMaxZoneEntries, userspaceHostScreenMapCapacity)
 	}
 	return nil
 }
 
-// syncUserspaceHostScreenMapLocked reconciles userspace_host_screen to the
-// desired set by iterating the live map (mirroring syncUserspaceLandScreenMapLocked),
-// reaping any stale rows left by a previous apply or daemon.
+func isHostScreenCapacityError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "host screen entries exceed")
+}
+
+// syncUserspaceHostScreenMapLocked reconciles userspace_host_screen to
+// desired U {0: 1} by iterating the live map, pruning stale zone rows FIRST
+// (#16689, keeping peak occupancy <= max(current, desired) + 1 sentinel),
+// writing desired zone rows, and writing the populated sentinel key 0 -> 1
+// LAST (never deleting key 0) so there is zero fail-open window during
+// N-1 -> N or N -> N attach-to-first-sync.
 func (m *Manager) syncUserspaceHostScreenMapLocked(hostMap *ebpf.Map, desired map[uint32]uint16) error {
 	current := make(map[uint32]uint16)
 	var key uint32
@@ -161,12 +180,12 @@ func (m *Manager) syncUserspaceHostScreenMapLocked(hostMap *ebpf.Map, desired ma
 		current[key] = value
 	}
 	if err := iter.Err(); err != nil {
-		return fmt.Errorf("iterate userspace_host_screen: %w", err)
+		return fmt.Errorf("iterate %s: %w", mapNameUserspaceHostScreen, err)
 	}
-	same := len(current) == len(desired)
+	same := len(current) == len(desired)+1 && current[hostScreenPopulatedSentinelKey] == hostScreenPopulatedSentinelVal
 	if same {
-		for k, v := range current {
-			if got, ok := desired[k]; !ok || got != v {
+		for k, v := range desired {
+			if got, ok := current[k]; !ok || got != v {
 				same = false
 				break
 			}
@@ -175,30 +194,49 @@ func (m *Manager) syncUserspaceHostScreenMapLocked(hostMap *ebpf.Map, desired ma
 	if same {
 		return nil
 	}
-	for k, v := range desired {
-		if err := hostMap.Update(k, v, ebpf.UpdateAny); err != nil {
-			return fmt.Errorf("update userspace_host_screen zone=%d: %w", k, err)
-		}
-	}
+	// Prune stale zone keys BEFORE inserting new ones (#16689). Never delete
+	// the populated sentinel key 0 so an already-populated map does not
+	// transiently appear unpopulated during steady-state resync.
 	for k := range current {
+		if k == hostScreenPopulatedSentinelKey {
+			continue
+		}
 		if _, keep := desired[k]; keep {
 			continue
 		}
 		if err := hostMap.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			return fmt.Errorf("delete stale userspace_host_screen zone=%d: %w", k, err)
+			return fmt.Errorf("delete stale %s zone=%d: %w", mapNameUserspaceHostScreen, k, err)
+		}
+	}
+	for k, v := range desired {
+		if cur, ok := current[k]; ok && cur == v {
+			continue
+		}
+		if err := hostMap.Update(k, v, ebpf.UpdateAny); err != nil {
+			return fmt.Errorf("update %s zone=%d: %w", mapNameUserspaceHostScreen, k, err)
+		}
+	}
+	// Publish sentinel 0 -> 1 AFTER all desired zone rows are installed so
+	// unscreened zones only pass once the full screen table is live.
+	if cur, ok := current[hostScreenPopulatedSentinelKey]; !ok || cur != hostScreenPopulatedSentinelVal {
+		if err := hostMap.Update(hostScreenPopulatedSentinelKey, hostScreenPopulatedSentinelVal, ebpf.UpdateAny); err != nil {
+			return fmt.Errorf("update %s populated sentinel: %w", mapNameUserspaceHostScreen, err)
 		}
 	}
 	return nil
 }
 
-func (m *Manager) syncUserspaceHostScreenLocked(snapshot *ConfigSnapshot) error {
-	desired := buildUserspaceHostScreenEntries(snapshot)
+func (m *Manager) syncUserspaceHostScreenWithEntriesLocked(desired map[uint32]uint16) error {
 	if err := checkHostScreenCapacity(len(desired)); err != nil {
 		return err
 	}
 	hostMap := m.bpfShim.Map(mapNameUserspaceHostScreen)
 	if hostMap == nil {
-		return errors.New("userspace_host_screen map not loaded")
+		return fmt.Errorf("%s map not loaded", mapNameUserspaceHostScreen)
 	}
 	return m.syncUserspaceHostScreenMapLocked(hostMap, desired)
+}
+
+func (m *Manager) syncUserspaceHostScreenLocked(snapshot *ConfigSnapshot) error {
+	return m.syncUserspaceHostScreenWithEntriesLocked(buildUserspaceHostScreenEntries(snapshot))
 }

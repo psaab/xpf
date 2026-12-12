@@ -3200,15 +3200,22 @@ pub extern "C" fn xpf_global_host_screen_gate(
         .unwrap_or(0);
     let mut row_present = false;
     let mut zone_mask = 0u16;
+    let mut map_populated = false;
     if zone_id != 0 {
         if let Some(&m) = unsafe { USERSPACE_HOST_SCREEN.get(&zone_id) } {
             row_present = true;
             zone_mask = m;
+        } else {
+            let sentinel_key = host_screen::HOST_SCREEN_POPULATED_SENTINEL_KEY;
+            if let Some(&s) = unsafe { USERSPACE_HOST_SCREEN.get(&sentinel_key) } {
+                map_populated = s != 0;
+            }
         }
     }
 
     match host_screen::host_malformed_disposition(
         zone_id != 0,
+        map_populated,
         row_present,
         zone_mask,
         trips,

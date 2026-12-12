@@ -97,4 +97,8 @@ var Registry = []Site{
 	{File: "pkg/dataplane/userspace/wg_zone_admission_11574_test.go", Test: "TestSyncUserspaceWGZoneMapsRemovesStaleSnapshotAuthority11574"},
 	{File: "pkg/dataplane/userspace/wg_zone_admission_11574_test.go", Test: "TestUserspaceXDPWireGuardSNATControlSteering12119"},
 	{File: "pkg/dataplane/userspace/wg_zone_admission_11574_test.go", Test: "TestUserspaceXDPWireGuardSNATSessionRedirectsLANHandshakeReply12119"},
+	{File: "pkg/dataplane/userspace/host_screen_16009_test.go", Test: "newHostScreenMap16009"},
+	{File: "pkg/dataplane/userspace_ctrl_gen_18603_test.go", Test: "TestUserspaceCtrlGenIsRebuiltAndAlwaysReset18603"},
+	{File: "pkg/dataplane/userspace_host_screen_16009_test.go", Test: "TestUserspaceHostScreenPinUpgradeAndFallbackStatsResize16009"},
+	{File: "pkg/dataplane/userspace_shim_fastpath_4b_test.go", Test: "TestUserspaceShimAlwaysResetPinsUnlinkStaleSameABIPins4B"},
 }

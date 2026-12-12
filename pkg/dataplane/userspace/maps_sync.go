@@ -588,6 +588,10 @@ func (m *Manager) syncUserspaceClassifierMapsLocked(snapshot *ConfigSnapshot) er
 	if err := checkIngressDomainCapacity(len(buildUserspaceIngressDomainEntries(snapshot))); err != nil {
 		return err
 	}
+	desiredHostScreen := buildUserspaceHostScreenEntries(snapshot)
+	if err := checkHostScreenCapacity(len(desiredHostScreen)); err != nil {
+		return err
+	}
 	if err := m.syncIngressIfaceMapLocked(snapshot); err != nil {
 		return err
 	}
@@ -600,7 +604,7 @@ func (m *Manager) syncUserspaceClassifierMapsLocked(snapshot *ConfigSnapshot) er
 	if err := m.syncUserspaceLandScreenLocked(snapshot); err != nil {
 		return err
 	}
-	if err := m.syncUserspaceHostScreenLocked(snapshot); err != nil {
+	if err := m.syncUserspaceHostScreenWithEntriesLocked(desiredHostScreen); err != nil {
 		return err
 	}
 	if err := m.syncInterfaceNATAddressMapsWithSetsLocked(natV4, natV6, rstV4, rstV6); err != nil {
@@ -620,7 +624,7 @@ func (m *Manager) lookupUserspaceCtrlForFailClosed(ctrlMap ctrlMapUpdater, key u
 
 func (m *Manager) syncUserspaceClassifierMapsFailClosedLocked(snapshot *ConfigSnapshot) error {
 	if err := m.syncUserspaceClassifierMapsLocked(snapshot); err != nil {
-		if isLocalAddressCapacityError(err) || strings.Contains(err.Error(), "ingress (ifindex, VLAN) domain entries exceed") {
+		if isLocalAddressCapacityError(err) || strings.Contains(err.Error(), "ingress (ifindex, VLAN) domain entries exceed") || isHostScreenCapacityError(err) {
 			slog.Error("userspace: classifier maps not refreshed; a classifier set exceeds its shim map capacity",
 				"err", err, "issue", "#14842")
 			return err

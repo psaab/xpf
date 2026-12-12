@@ -38,12 +38,23 @@ pub const HOST_SCREEN_ALARM_ONLY: u16 = 1 << 9;
 /// Mask of all 9 independent malformed-packet check bits (bits 0..=8).
 pub const HOST_SCREEN_ALL_CHECKS: u16 = 0x01FF;
 
-/// Substituted default for missing/inert screen profiles, matching
+/// Substituted default for missing/inert screen profiles, unresolved zones,
+/// and unpopulated-map attach windows, matching
 /// `ScreenProfile::conservative_default()` in `userspace-dp/src/screen/packet.rs`:
 /// all threshold-free malformed checks enabled EXCEPT `icmp-fragment`.
-#[allow(dead_code)]
 pub const HOST_SCREEN_CONSERVATIVE_DEFAULT: u16 =
     HOST_SCREEN_ALL_CHECKS & !HOST_SCREEN_ICMP_FRAG;
+
+/// Populated-map sentinel key (`0`, never returned by `config.StableZoneID`)
+/// written by Go after publishing all desired zone rows into
+/// `userspace_host_screen`. When a resolved zone misses `userspace_host_screen`:
+/// - sentinel `0` absent (attach-to-first-sync window or aborted bootstrap):
+///   enforce `HOST_SCREEN_CONSERVATIVE_DEFAULT` + fail-closed `parse_err` drop;
+/// - sentinel `0` present (`!= 0`): map is populated, so the missing zone is
+///   genuinely unscreened (`Pass`).
+pub const HOST_SCREEN_POPULATED_SENTINEL_KEY: u32 = 0;
+#[allow(dead_code)]
+pub const HOST_SCREEN_POPULATED_SENTINEL_VAL: u16 = 1;
 
 /// Return bit flags for `scan_ipv4_options_raw` / `xpf_global_scan_ipv4_opts`.
 pub const IPV4_OPT_SCAN_SOURCE_ROUTE: u32 = 1 << 0;
@@ -180,53 +191,61 @@ pub fn host_malformed_verdict(facts: &HostScreenFacts) -> u16 {
     trips
 }
 
-/// Resolve the shim disposition for `(zone_known, row_present, zone_mask, trips, parse_err)`.
+/// Resolve the shim disposition for
+/// `(zone_known, map_populated, row_present, zone_mask, trips, parse_err)`.
 ///
-/// Semantics match worker stage 10 + LAND-style fail-closed on unresolved zones:
-/// 1. Fail-closed extractor errors (`parse_err`): when the ingress zone is
-///    resolved (`zone_known`) AND has a row in `userspace_host_screen`
-///    (`row_present`), Drop unconditionally (ignoring ordinary mask bits and
-///    `HOST_SCREEN_ALARM_ONLY`). Otherwise fall through to ordinary trips.
-/// 2. Ordinary trips (`trips & HOST_SCREEN_ALL_CHECKS != 0`):
-///    - unresolved zone (`!zone_known`): Drop (LAND-style fail-closed);
-///    - resolved zone, no row (`!row_present`): Pass (no screen configured);
-///    - resolved zone, row present (`row_present`):
-///      - `(trips & zone_mask & HOST_SCREEN_ALL_CHECKS) == 0`: Pass;
-///      - `(zone_mask & HOST_SCREEN_ALARM_ONLY) != 0`: Alarm (count + Pass);
-///      - otherwise: Drop.
+/// Semantics match worker stage 10 + fail-closed conservative default when the
+/// ingress zone is unresolved or `userspace_host_screen` has not yet been
+/// populated by Go (attach-to-first-sync / aborted bootstrap):
+/// 1. Resolved zone with an explicit row (`zone_known && row_present`):
+///    - fail-closed extractor errors (`parse_err`) Drop unconditionally
+///      (ignoring ordinary mask bits and `HOST_SCREEN_ALARM_ONLY`);
+///    - `(trips & zone_mask & HOST_SCREEN_ALL_CHECKS) == 0`: Pass;
+///    - `(zone_mask & HOST_SCREEN_ALARM_ONLY) != 0`: Alarm (count + Pass);
+///    - otherwise: Drop.
+/// 2. Unresolved zone (`!zone_known`, e.g., fabric parent, 802.1Q VID-0 on an
+///    untagged interface, or `!ZoneSetValidated`) OR unpopulated map
+///    (`zone_known && !row_present && !map_populated`):
+///    - `parse_err || (trips & HOST_SCREEN_CONSERVATIVE_DEFAULT) != 0`: Drop
+///      (closes fail-open on malformed IPv4 opts / duplicate IPv6 non-atomic
+///      frags / tiny TCP first frags while preserving legitimate fragmented
+///      ICMP excluded from `HOST_SCREEN_CONSERVATIVE_DEFAULT`);
+///    - otherwise: Pass.
+/// 3. Resolved zone with populated map and no row (`zone_known && map_populated && !row_present`):
+///    - Pass (genuinely unscreened zone).
 ///
-/// Takes `(row_present: bool, zone_mask: u16)` instead of `Option<u16>` so
-/// LLVM's BPF backend never lowers `None` with an `undef` payload register
-/// across a `bpf_map_lookup_elem` merge (`R1 !read_ok`).
+/// Takes explicit booleans + `u16` instead of `Option<u16>` so LLVM's BPF
+/// backend never lowers `None` with an `undef` payload register across a
+/// `bpf_map_lookup_elem` merge (`R1 !read_ok`).
 #[inline(always)]
 pub fn host_malformed_disposition(
     zone_known: bool,
+    map_populated: bool,
     row_present: bool,
     zone_mask: u16,
     trips: u16,
     parse_err: bool,
 ) -> HostScreenDisposition {
-    if parse_err && zone_known && row_present {
-        return HostScreenDisposition::Drop;
-    }
-
     let ordinary_trips = trips & HOST_SCREEN_ALL_CHECKS;
-    if ordinary_trips == 0 {
-        return HostScreenDisposition::Pass;
-    }
-    if !zone_known {
+    if zone_known && row_present {
+        if parse_err {
+            return HostScreenDisposition::Drop;
+        }
+        if (ordinary_trips & zone_mask & HOST_SCREEN_ALL_CHECKS) == 0 {
+            return HostScreenDisposition::Pass;
+        }
+        if (zone_mask & HOST_SCREEN_ALARM_ONLY) != 0 {
+            return HostScreenDisposition::Alarm;
+        }
         return HostScreenDisposition::Drop;
     }
-    if !row_present {
+    if !zone_known || !map_populated {
+        if parse_err || (ordinary_trips & HOST_SCREEN_CONSERVATIVE_DEFAULT) != 0 {
+            return HostScreenDisposition::Drop;
+        }
         return HostScreenDisposition::Pass;
     }
-    if (ordinary_trips & zone_mask & HOST_SCREEN_ALL_CHECKS) == 0 {
-        return HostScreenDisposition::Pass;
-    }
-    if (zone_mask & HOST_SCREEN_ALARM_ONLY) != 0 {
-        return HostScreenDisposition::Alarm;
-    }
-    HostScreenDisposition::Drop
+    HostScreenDisposition::Pass
 }
 
 #[inline(always)]

@@ -289,20 +289,31 @@
 # namespace) and +2 other (missing unshare/ip/networkctl tools or
 # /lib/systemd/systemd-{networkd,udevd} binaries). All three fail closed under
 # XPF_REQUIRE_NETNS=1; all unit tests in stuck_configuring_18615_test.go run
-# unconditionally without privilege. Only #18615's +3/+1/+2 delta is banked
-# here (unrelated pre-existing +6 priv-absent drift on origin/master 64a13a9add
-# is not banked). Net delta: +3 total (680 -> 683), +1 priv-absent (148 -> 149),
-# +2 other (513 -> 515).
-total        = 683
+# unconditionally without privilege. Net delta: +3 total (680 -> 683),
+# +1 priv-absent (148 -> 149), +2 other (513 -> 515).
+# #16009 recount against base 4382fc9241 + #16009 additions:
+#   - pre-existing master drift (6 priv-absent): +3 in
+#     pkg/dataplane/userspace_shim_fastpath_4b_test.go (Slice 4B, 4f59203510,
+#     bpffs root pin-reset cell) and +3 in
+#     pkg/dataplane/userspace_ctrl_gen_18603_test.go (#18603, a577d56514,
+#     bpffs root pin-reset cell);
+#   - #16009 additions (+3 priv-absent, +1 other): +3 priv-absent in
+#     pkg/dataplane/userspace_host_screen_16009_test.go (bpffs root pin-reset
+#     and 21->23 userspace_fallback_stats resize cell) and +1 other in
+#     pkg/dataplane/userspace/host_screen_16009_test.go (newHostScreenMap16009
+#     RemoveMemlock guard for kernel HASH map reconcile/prune-first cells).
+# Net delta on top of #18615: +10 total (683 -> 693), +9 priv-absent
+# (149 -> 158), +1 other (515 -> 516).
+total        = 693
 
 # Privilege-dependent, split by DIRECTION because that split is the finding:
 # no single run examines both groups. Running the suite as root does not close
 # the gap, it swaps which subjects go unexamined.
-priv-absent  = 149
+priv-absent  = 158
 priv-present = 18
 
 # Everything else: environment-, tool- and fixture-gated skips.
-other        = 515
+other        = 516
 
 # Skips this census counted but could NOT classify: `t.SkipNow()` (no message
 # by construction) and non-literal messages. Deliberately a REPORTED bucket

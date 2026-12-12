@@ -41,14 +41,14 @@ fn profile_from_mask(mask: u16) -> ScreenProfile {
     }
 }
 
-fn worker_stage10_drops(
+fn worker_stage10_verdict(
     frame: &[u8],
     addr_family: u8,
     parsed_proto: u8,
     tcp_flags: u8,
     dst_port: u16,
     mask: u16,
-) -> (bool, bool) {
+) -> (HostScreenDisposition, bool) {
     let src_ip = if addr_family == libc::AF_INET as u8 {
         IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))
     } else {
@@ -73,14 +73,39 @@ fn worker_stage10_drops(
     );
     let Ok(info) = extracted else {
         // Extractor error: worker fails closed whenever screen state is present.
-        return (true, true);
+        return (HostScreenDisposition::Drop, true);
     };
     let mut state = ScreenState::new();
     let mut profiles = rustc_hash::FxHashMap::default();
-    profiles.insert("trust".to_string(), profile_from_mask(mask & !HOST_SCREEN_ALARM_ONLY));
+    profiles.insert("trust".to_string(), profile_from_mask(mask));
     state.update_profiles(profiles);
-    let verdict = state.check_packet("trust", &info, 1000);
-    (matches!(verdict, ScreenVerdict::Drop(_)), false)
+    let disp = match state.check_packet("trust", &info, 1000) {
+        ScreenVerdict::Pass | ScreenVerdict::SynCookieBypass => HostScreenDisposition::Pass,
+        ScreenVerdict::Drop(_) if state.alarm_without_drop("trust") => HostScreenDisposition::Alarm,
+        ScreenVerdict::Drop(_) | ScreenVerdict::SynCookieChallenge(_) => {
+            HostScreenDisposition::Drop
+        }
+    };
+    (disp, false)
+}
+
+fn worker_stage10_drops(
+    frame: &[u8],
+    addr_family: u8,
+    parsed_proto: u8,
+    tcp_flags: u8,
+    dst_port: u16,
+    mask: u16,
+) -> (bool, bool) {
+    let (disp, err) = worker_stage10_verdict(
+        frame,
+        addr_family,
+        parsed_proto,
+        tcp_flags,
+        dst_port,
+        mask & !HOST_SCREEN_ALARM_ONLY,
+    );
+    (disp == HostScreenDisposition::Drop, err)
 }
 
 fn build_v4_frame(
@@ -230,7 +255,7 @@ fn tcp_flag_128_matrix_and_ecn_controls_match_worker_oracle_16009() {
                         mask |= *bit;
                     }
                 }
-                let disp = host_malformed_disposition(true, true, mask, trips, false);
+                let disp = host_malformed_disposition(true, true, true, mask, trips, false);
                 let shim_drop = disp == HostScreenDisposition::Drop;
                 let (worker_drop, _) =
                     worker_stage10_drops(&frame, family, PROTO_TCP, flags, dst_port, mask);
@@ -242,6 +267,15 @@ fn tcp_flag_128_matrix_and_ecn_controls_match_worker_oracle_16009() {
                     shim_drop,
                     (mask & expected_bit) != 0,
                     "family={family} shape={name} mask={mask:#06x} must depend solely on its own bit"
+                );
+                // Alarm-without-drop parity against live worker ScreenVerdict::Alarm.
+                let alarm_mask = mask | HOST_SCREEN_ALARM_ONLY;
+                let shim_alarm_disp = host_malformed_disposition(true, true, true, alarm_mask, trips, false);
+                let (worker_alarm_disp, _) =
+                    worker_stage10_verdict(&frame, family, PROTO_TCP, flags, dst_port, alarm_mask);
+                assert_eq!(
+                    shim_alarm_disp, worker_alarm_disp,
+                    "family={family} shape={name} alarm_mask={alarm_mask:#06x} diverged from worker Alarm oracle"
                 );
                 total_outcomes += 1;
             }
@@ -261,6 +295,31 @@ fn tcp_flag_128_matrix_and_ecn_controls_match_worker_oracle_16009() {
         let (w4, _) = worker_stage10_drops(&f4, libc::AF_INET as u8, PROTO_TCP, ecn_flags, 443, HOST_SCREEN_NO_FLAG);
         let (w6, _) = worker_stage10_drops(&f6, libc::AF_INET6 as u8, PROTO_TCP, ecn_flags, 443, HOST_SCREEN_NO_FLAG);
         assert!(w4 && w6);
+    }
+
+    // Normal ECN TCP combinations (SYN|ECE|CWR=0xC2, SYN|ACK|ECE=0x52, ACK|ECE=0x50)
+    // and normal FIN|ACK (0x11) must PASS both shim and worker oracle (#19471).
+    for (label, flags) in [
+        ("SYN|ECE|CWR", 0xC2u8),
+        ("SYN|ACK|ECE", 0x52u8),
+        ("ACK|ECE", 0x50u8),
+        ("FIN|ACK", 0x11u8),
+    ] {
+        let tcp = tcp_hdr(40000, 443, flags);
+        let f4 = build_v4_frame(&[], 40, 0, PROTO_TCP, &tcp);
+        let f6 = build_v6_frame(20, PROTO_TCP, &tcp);
+        assert_eq!(host_malformed_verdict(&eval_shim_v4(&f4, PROTO_TCP, flags, false, 443)), 0, "v4 {label} must pass");
+        assert_eq!(host_malformed_verdict(&eval_shim_v6(&f6, PROTO_TCP, flags, 443)), 0, "v6 {label} must pass");
+        assert_eq!(
+            worker_stage10_verdict(&f4, libc::AF_INET as u8, PROTO_TCP, flags, 443, HOST_SCREEN_ALL_CHECKS),
+            (HostScreenDisposition::Pass, false),
+            "v4 worker oracle {label} must pass"
+        );
+        assert_eq!(
+            worker_stage10_verdict(&f6, libc::AF_INET6 as u8, PROTO_TCP, flags, 443, HOST_SCREEN_ALL_CHECKS),
+            (HostScreenDisposition::Pass, false),
+            "v6 worker oracle {label} must pass"
+        );
     }
 
     // Negative controls: whole SYN, first-frag ACK, non-first-frag SYN payload, URG|ACK to 443.
@@ -374,6 +433,16 @@ fn ipv6_ext_chain_atomic_duplicate_rh_and_ah_match_worker_16009() {
     assert!(facts_ra.is_fragment && facts_ra.is_first_fragment);
     assert!(!facts_ra.multiple_ipv6_non_atomic);
     assert_eq!(host_malformed_verdict(&facts_ra), HOST_SCREEN_SYN_FRAG);
+    assert_eq!(
+        worker_stage10_verdict(&f_ra, libc::AF_INET6 as u8, PROTO_TCP, 0x02, 443, HOST_SCREEN_SYN_FRAG),
+        (HostScreenDisposition::Drop, false),
+        "worker oracle must agree on [Non-atomic][Atomic][TCP SYN] (#14954)"
+    );
+    assert_eq!(
+        worker_stage10_verdict(&f_ra, libc::AF_INET6 as u8, PROTO_TCP, 0x02, 443, HOST_SCREEN_SYN_FRAG | HOST_SCREEN_ALARM_ONLY),
+        (HostScreenDisposition::Alarm, false),
+        "worker oracle must Alarm on [Non-atomic][Atomic][TCP SYN] under ALARM_ONLY"
+    );
 
     // 4. #14325: Duplicate non-atomic [M=1, off=0][M=1, off=8, nh=17] -> multiple_ipv6_non_atomic BEFORE break!
     let mut dup_body = vec![44, 0, 0, 0x01, 0, 0, 0, 1];
@@ -424,27 +493,47 @@ fn pod_teardrop_tiny_and_disposition_boundaries_16009() {
     // offset_units=0x1FFC => 65504; total_len=31 => 65535 (pass, '>' not '>='); total_len=32 => 65536 (drop).
     let f_pod_exact = build_v4_frame(&[], 31, 0x1FFC, PROTO_UDP, &[0u8; 11]);
     assert_eq!(host_malformed_verdict(&eval_shim_v4(&f_pod_exact, SHIM_PROTO_FRAGMENT_NO_L4, 0, false, 0)), 0);
+    assert_eq!(
+        worker_stage10_drops(&f_pod_exact, libc::AF_INET as u8, SHIM_PROTO_FRAGMENT_NO_L4, 0, 0, HOST_SCREEN_PING_DEATH),
+        (false, false)
+    );
     let f_pod_over = build_v4_frame(&[], 32, 0x1FFC, PROTO_UDP, &[0u8; 12]);
     assert_eq!(
         host_malformed_verdict(&eval_shim_v4(&f_pod_over, SHIM_PROTO_FRAGMENT_NO_L4, 0, false, 0)),
         HOST_SCREEN_PING_DEATH
+    );
+    assert_eq!(
+        worker_stage10_drops(&f_pod_over, libc::AF_INET as u8, SHIM_PROTO_FRAGMENT_NO_L4, 0, 0, HOST_SCREEN_PING_DEATH),
+        (true, false)
     );
 
     // IPv4 teardrop boundaries:
     // - #9426 legal 4B last frag (MF=0, off>0): PASS
     let f_legal_last = build_v4_frame(&[], 24, 0x0001, PROTO_UDP, &[0u8; 4]);
     assert_eq!(host_malformed_verdict(&eval_shim_v4(&f_legal_last, SHIM_PROTO_FRAGMENT_NO_L4, 0, false, 0)), 0);
+    assert_eq!(
+        worker_stage10_drops(&f_legal_last, libc::AF_INET as u8, SHIM_PROTO_FRAGMENT_NO_L4, 0, 0, HOST_SCREEN_TEARDROP),
+        (false, false)
+    );
     // - #16030 offset-0 MF=1 with 4B payload: DROP teardrop
     let f_td_off0 = build_v4_frame(&[], 24, 0x2000, PROTO_UDP, &[0u8; 4]);
     assert_eq!(
         host_malformed_verdict(&eval_shim_v4(&f_td_off0, SHIM_PROTO_FRAGMENT_NO_L4, 0, false, 0)),
         HOST_SCREEN_TEARDROP
     );
+    assert_eq!(
+        worker_stage10_drops(&f_td_off0, libc::AF_INET as u8, SHIM_PROTO_FRAGMENT_NO_L4, 0, 0, HOST_SCREEN_TEARDROP),
+        (true, false)
+    );
     // - #3027 zero-payload last frag: DROP teardrop
     let f_td_zero = build_v4_frame(&[], 20, 0x0001, PROTO_UDP, &[]);
     assert_eq!(
         host_malformed_verdict(&eval_shim_v4(&f_td_zero, SHIM_PROTO_FRAGMENT_NO_L4, 0, false, 0)),
         HOST_SCREEN_TEARDROP
+    );
+    assert_eq!(
+        worker_stage10_drops(&f_td_zero, libc::AF_INET as u8, SHIM_PROTO_FRAGMENT_NO_L4, 0, 0, HOST_SCREEN_TEARDROP),
+        (true, false)
     );
 
     // #16007 IPv4 tiny declared first fragment (8B TCP L4, MF=1): parse_err = true, trips = 0.
@@ -453,14 +542,56 @@ fn pod_teardrop_tiny_and_disposition_boundaries_16009() {
     assert!(facts_tiny.tiny_declared_unknown);
     assert!(facts_tiny.has_parse_error());
     assert_eq!(host_malformed_verdict(&facts_tiny), 0);
-    // Row present (even zero-mask or conservative+alarm) -> Drop; absent or unresolved -> Pass.
-    assert_eq!(host_malformed_disposition(true, true, 0, 0, true), HostScreenDisposition::Drop);
     assert_eq!(
-        host_malformed_disposition(true, true, HOST_SCREEN_CONSERVATIVE_DEFAULT | HOST_SCREEN_ALARM_ONLY, 0, true),
+        worker_stage10_verdict(&f_tiny, libc::AF_INET as u8, PROTO_TCP, 0, 443, HOST_SCREEN_CONSERVATIVE_DEFAULT | HOST_SCREEN_ALARM_ONLY),
+        (HostScreenDisposition::Drop, true),
+        "worker oracle must fail-closed Drop on #16007 tiny TCP first fragment even under ALARM_ONLY"
+    );
+
+    // Disposition truth table for (zone_known, map_populated, row_present, zone_mask, trips, parse_err):
+    // 1. Resolved zone with explicit row: parse_err drops ignoring mask and ALARM_ONLY.
+    assert_eq!(host_malformed_disposition(true, true, true, 0, 0, true), HostScreenDisposition::Drop);
+    assert_eq!(
+        host_malformed_disposition(true, true, true, HOST_SCREEN_CONSERVATIVE_DEFAULT | HOST_SCREEN_ALARM_ONLY, 0, true),
         HostScreenDisposition::Drop
     );
-    assert_eq!(host_malformed_disposition(true, false, 0, 0, true), HostScreenDisposition::Pass);
-    assert_eq!(host_malformed_disposition(false, false, 0, 0, true), HostScreenDisposition::Pass);
+    // 2. Resolved zone, map populated, no row -> genuinely unscreened -> Pass (both parse_err & ordinary).
+    assert_eq!(host_malformed_disposition(true, true, false, 0, 0, true), HostScreenDisposition::Pass);
+    assert_eq!(host_malformed_disposition(true, true, false, 0, HOST_SCREEN_TEARDROP, false), HostScreenDisposition::Pass);
+    // 3. Unresolved zone (!zone_known, e.g. fabric parent / VID-0 / !ZoneSetValidated):
+    //    fail-closed on parse_err and HOST_SCREEN_CONSERVATIVE_DEFAULT, pass ICMP_FRAG.
+    assert_eq!(
+        host_malformed_disposition(false, true, false, 0, 0, true),
+        HostScreenDisposition::Drop,
+        "unresolved zone with parse_err must fail closed"
+    );
+    assert_eq!(
+        host_malformed_disposition(false, true, false, 0, HOST_SCREEN_TEARDROP, false),
+        HostScreenDisposition::Drop,
+        "unresolved zone with conservative-default trip must fail closed"
+    );
+    assert_eq!(
+        host_malformed_disposition(false, true, false, 0, HOST_SCREEN_ICMP_FRAG, false),
+        HostScreenDisposition::Pass,
+        "unresolved zone must not blackhole fragmented ICMP excluded from conservative default"
+    );
+    // 4. Resolved zone, map NOT yet populated (!map_populated, attach-to-first-sync window):
+    //    enforce HOST_SCREEN_CONSERVATIVE_DEFAULT + parse_err fail-closed, pass ICMP_FRAG.
+    assert_eq!(
+        host_malformed_disposition(true, false, false, 0, 0, true),
+        HostScreenDisposition::Drop,
+        "unpopulated map with parse_err must fail closed"
+    );
+    assert_eq!(
+        host_malformed_disposition(true, false, false, 0, HOST_SCREEN_TEARDROP, false),
+        HostScreenDisposition::Drop,
+        "unpopulated map with conservative-default trip must fail closed"
+    );
+    assert_eq!(
+        host_malformed_disposition(true, false, false, 0, HOST_SCREEN_ICMP_FRAG, false),
+        HostScreenDisposition::Pass,
+        "unpopulated map must not blackhole fragmented ICMP"
+    );
 
     // C22 disclosed short-capture lying-long total_len (60B declared, 8B captured L4):
     // shim suppresses ordinary TCP flag trips (no false NO_FLAG on placeholder 0).
@@ -470,29 +601,20 @@ fn pod_teardrop_tiny_and_disposition_boundaries_16009() {
     assert!(!facts_c22.tcp_flags_known);
     assert_eq!(host_malformed_verdict(&facts_c22), 0);
 
-    // Ordinary disposition truth table.
+    // Ordinary per-row disposition truth table.
     assert_eq!(
-        host_malformed_disposition(false, false, 0, HOST_SCREEN_TEARDROP, false),
-        HostScreenDisposition::Drop,
-        "unresolved zone with ordinary trip must fail closed"
-    );
-    assert_eq!(
-        host_malformed_disposition(true, false, 0, HOST_SCREEN_TEARDROP, false),
-        HostScreenDisposition::Pass,
-        "resolved unscreened zone (no row) passes"
-    );
-    assert_eq!(
-        host_malformed_disposition(true, true, HOST_SCREEN_PING_DEATH, HOST_SCREEN_TEARDROP, false),
+        host_malformed_disposition(true, true, true, HOST_SCREEN_PING_DEATH, HOST_SCREEN_TEARDROP, false),
         HostScreenDisposition::Pass,
         "unrelated enabled bit passes"
     );
     assert_eq!(
-        host_malformed_disposition(true, true, HOST_SCREEN_TEARDROP, HOST_SCREEN_TEARDROP, false),
+        host_malformed_disposition(true, true, true, HOST_SCREEN_TEARDROP, HOST_SCREEN_TEARDROP, false),
         HostScreenDisposition::Drop,
         "enabled bit without alarm drops"
     );
     assert_eq!(
         host_malformed_disposition(
+            true,
             true,
             true,
             HOST_SCREEN_TEARDROP | HOST_SCREEN_ALARM_ONLY,

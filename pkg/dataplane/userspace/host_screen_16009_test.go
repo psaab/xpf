@@ -136,11 +136,15 @@ func TestBuildUserspaceHostScreenCollisionPoisonsFailClosed16009(t *testing.T) {
 }
 
 func TestCheckHostScreenCapacity16009(t *testing.T) {
-	if err := checkHostScreenCapacity(userspaceHostScreenMapCapacity); err != nil {
-		t.Fatalf("at capacity returned error: %v", err)
+	if err := checkHostScreenCapacity(userspaceHostScreenMaxZoneEntries); err != nil {
+		t.Fatalf("at max zone capacity (%d) returned error: %v", userspaceHostScreenMaxZoneEntries, err)
 	}
-	if err := checkHostScreenCapacity(userspaceHostScreenMapCapacity + 1); err == nil {
-		t.Fatal("over capacity returned nil, want error")
+	err := checkHostScreenCapacity(userspaceHostScreenMaxZoneEntries + 1)
+	if err == nil {
+		t.Fatalf("over max zone capacity (%d) returned nil, want error", userspaceHostScreenMaxZoneEntries+1)
+	}
+	if !isHostScreenCapacityError(err) {
+		t.Fatalf("isHostScreenCapacityError(%v) = false, want true", err)
 	}
 }
 
@@ -149,9 +153,10 @@ func TestHostScreenConstantsMatchRustShim16009(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read host_screen.rs: %v", err)
 	}
+	src := string(raw)
 	re := regexp.MustCompile(`(?m)^pub const (HOST_SCREEN_[A-Z0-9_]+): u16 = 1 << (\d+);`)
 	rustBits := map[string]uint16{}
-	for _, m := range re.FindAllStringSubmatch(string(raw), -1) {
+	for _, m := range re.FindAllStringSubmatch(src, -1) {
 		shift, err := strconv.Atoi(m[2])
 		if err != nil {
 			t.Fatalf("parse shift %q: %v", m[2], err)
@@ -179,23 +184,35 @@ func TestHostScreenConstantsMatchRustShim16009(t *testing.T) {
 			t.Errorf("%s: Rust=%#04x (ok=%v), Go=%#04x", name, rustVal, ok, goVal)
 		}
 	}
+	if !regexp.MustCompile(`(?m)^pub const HOST_SCREEN_POPULATED_SENTINEL_KEY: u32 = 0;`).MatchString(src) {
+		t.Errorf("Rust HOST_SCREEN_POPULATED_SENTINEL_KEY drifted from Go hostScreenPopulatedSentinelKey=%d", hostScreenPopulatedSentinelKey)
+	}
+	if !regexp.MustCompile(`(?m)^pub const HOST_SCREEN_POPULATED_SENTINEL_VAL: u16 = 1;`).MatchString(src) {
+		t.Errorf("Rust HOST_SCREEN_POPULATED_SENTINEL_VAL drifted from Go hostScreenPopulatedSentinelVal=%d", hostScreenPopulatedSentinelVal)
+	}
 }
 
-func TestSyncUserspaceHostScreenMapReconcilesAndReapsStale16009(t *testing.T) {
+func newHostScreenMap16009(t *testing.T, maxEntries uint32) *ebpf.Map {
+	t.Helper()
 	if err := rlimit.RemoveMemlock(); err != nil {
 		t.Skipf("RemoveMemlock: %v", err)
 	}
-	m := New()
 	hostMap, err := ebpf.NewMap(&ebpf.MapSpec{
 		Type:       ebpf.Hash,
 		KeySize:    4,
 		ValueSize:  2,
-		MaxEntries: 64,
+		MaxEntries: maxEntries,
 	})
 	if err != nil {
 		skipIfBPFMapUnavailable(t, "new userspace_host_screen map", err)
 	}
-	defer hostMap.Close()
+	t.Cleanup(func() { hostMap.Close() })
+	return hostMap
+}
+
+func TestSyncUserspaceHostScreenMapReconcilesAndReapsStale16009(t *testing.T) {
+	m := New()
+	hostMap := newHostScreenMap16009(t, 64)
 
 	// Seed a stale row from a prior daemon/config.
 	staleID := uint32(99999)
@@ -216,6 +233,10 @@ func TestSyncUserspaceHostScreenMapReconcilesAndReapsStale16009(t *testing.T) {
 	if err := hostMap.Lookup(staleID, &gotVal); err == nil {
 		t.Fatalf("stale row %d still present with value %#04x", staleID, gotVal)
 	}
+	// Populated sentinel key 0 -> 1 must be present.
+	if err := hostMap.Lookup(hostScreenPopulatedSentinelKey, &gotVal); err != nil || gotVal != hostScreenPopulatedSentinelVal {
+		t.Fatalf("populated sentinel = (%#04x, %v), want (%#04x, nil)", gotVal, err, hostScreenPopulatedSentinelVal)
+	}
 	for k, wantVal := range desired {
 		if err := hostMap.Lookup(k, &gotVal); err != nil || gotVal != wantVal {
 			t.Fatalf("zone %d = (%#04x, %v), want (%#04x, nil)", k, gotVal, err, wantVal)
@@ -224,5 +245,84 @@ func TestSyncUserspaceHostScreenMapReconcilesAndReapsStale16009(t *testing.T) {
 	// Idempotent second sync.
 	if err := m.syncUserspaceHostScreenMapLocked(hostMap, desired); err != nil {
 		t.Fatalf("second syncUserspaceHostScreenMapLocked: %v", err)
+	}
+	// Empty desired set (all zones unscreened) still keeps sentinel key 0 -> 1
+	// and reaps every zone row.
+	if err := m.syncUserspaceHostScreenMapLocked(hostMap, map[uint32]uint16{}); err != nil {
+		t.Fatalf("empty-desired syncUserspaceHostScreenMapLocked: %v", err)
+	}
+	if err := hostMap.Lookup(hostScreenPopulatedSentinelKey, &gotVal); err != nil || gotVal != hostScreenPopulatedSentinelVal {
+		t.Fatalf("sentinel after empty sync = (%#04x, %v), want (%#04x, nil)", gotVal, err, hostScreenPopulatedSentinelVal)
+	}
+	for k := range desired {
+		if err := hostMap.Lookup(k, &gotVal); err == nil {
+			t.Fatalf("zone %d survived empty sync with val=%#04x", k, gotVal)
+		}
+	}
+}
+
+// #16689 / #16009: small-capacity prune-first proof. A 3-entry map holding
+// {0:1, trust, untrust} is full. Reconciling to {trust, dmz} has union size 4 > 3,
+// so stale zone rows MUST be pruned before inserting replacements, while
+// never deleting sentinel key 0.
+func TestSyncUserspaceHostScreenMapDeletesStaleBeforeAddingReplacement16009(t *testing.T) {
+	m := New()
+	hostMap := newHostScreenMap16009(t, 3)
+
+	trustID := config.StableZoneID("trust")
+	untrustID := config.StableZoneID("untrust")
+	dmzID := config.StableZoneID("dmz")
+
+	for k, v := range map[uint32]uint16{
+		hostScreenPopulatedSentinelKey: hostScreenPopulatedSentinelVal,
+		trustID:                        hostScreenSynFin,
+		untrustID:                      hostScreenTeardrop,
+	} {
+		if err := hostMap.Update(k, v, ebpf.UpdateAny); err != nil {
+			t.Fatalf("seed key=%d: %v", k, err)
+		}
+	}
+
+	desired := map[uint32]uint16{
+		trustID: hostScreenSynFin,
+		dmzID:   hostScreenPingDeath,
+	}
+	if err := m.syncUserspaceHostScreenMapLocked(hostMap, desired); err != nil {
+		t.Fatalf("syncUserspaceHostScreenMapLocked on full map failed: %v (stale zone rows must be pruned first, #16689)", err)
+	}
+	var gotVal uint16
+	if err := hostMap.Lookup(untrustID, &gotVal); err == nil {
+		t.Fatalf("stale untrust row %d survived prune-first sync", untrustID)
+	}
+	if err := hostMap.Lookup(hostScreenPopulatedSentinelKey, &gotVal); err != nil || gotVal != hostScreenPopulatedSentinelVal {
+		t.Fatalf("sentinel = (%#04x, %v), want (%#04x, nil)", gotVal, err, hostScreenPopulatedSentinelVal)
+	}
+	if err := hostMap.Lookup(dmzID, &gotVal); err != nil || gotVal != hostScreenPingDeath {
+		t.Fatalf("dmz = (%#04x, %v), want (%#04x, nil)", gotVal, err, hostScreenPingDeath)
+	}
+}
+
+// #16009: pre-mutation capacity preflight in syncUserspaceClassifierMapsLocked
+// rejects an over-capacity host-screen set BEFORE mutating any map, and
+// syncUserspaceClassifierMapsFailClosedLocked exempts that refusal so
+// userspace_ctrl stays enabled on the previous plan.
+func TestSyncUserspaceClassifierMapsFailClosedExemptsHostScreenCapacity16009(t *testing.T) {
+	m := New()
+	ctrl := &fakeCtrlMap{stored: userspaceCtrlValue{Enabled: 1}, haveStored: true}
+	m.failClosedCtrlMapHook = ctrl
+
+	screens := make([]ScreenProfileSnapshot, userspaceHostScreenMaxZoneEntries+1)
+	for i := range screens {
+		screens[i] = ScreenProfileSnapshot{
+			Zone:   "z" + strconv.Itoa(i),
+			SynFin: true,
+		}
+	}
+	err := m.syncUserspaceClassifierMapsFailClosedLocked(&ConfigSnapshot{Screens: screens})
+	if err == nil || !isHostScreenCapacityError(err) {
+		t.Fatalf("err = %v, want host screen capacity error", err)
+	}
+	if ctrl.updates != 0 {
+		t.Fatalf("userspace_ctrl was updated %d time(s) on preflight capacity refusal, want 0", ctrl.updates)
 	}
 }
