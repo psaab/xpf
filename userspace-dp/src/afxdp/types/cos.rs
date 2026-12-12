@@ -675,6 +675,8 @@ pub(in crate::afxdp) struct CoSInterfaceRuntime {
     /// live class headroom via `v8_epoch_has_class_room` for T-6(b) release).
     pub(in crate::afxdp) parked_exact_demand: ExactDemandQueueMask,
     pub(in crate::afxdp) parked_v8_undergrant_demand: ExactDemandQueueMask,
+    /// #19023: worker-local consumable exact drain-rate estimator.
+    pub(in crate::afxdp) exact_consumable: ExactConsumableEstimator,
     /// #18748 (the demand-gated pool floor): the last time a non-exact batch
     /// build on this root saw an exact class with work (0 = never). The pool
     /// floor stays on for `COS_EXACT_FLOOR_HOLD_NS` after it.

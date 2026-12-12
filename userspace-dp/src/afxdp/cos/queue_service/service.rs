@@ -277,6 +277,14 @@ pub(super) fn service_exact_local_queue_direct(
         sent_bytes,
         now_ns,
     );
+    record_exact_consumable_drain(
+        &mut binding.cos,
+        binding.slot,
+        root_ifindex,
+        queue_idx,
+        sent_bytes,
+        now_ns,
+    );
     maybe_wake_tx_or_defer_fields(
         &binding.live,
         &binding.xsk,
@@ -554,6 +562,14 @@ fn service_exact_local_queue_direct_flow_fair(
         root_ifindex,
         queue_idx,
         sent_packets,
+        sent_bytes,
+        now_ns,
+    );
+    record_exact_consumable_drain(
+        &mut binding.cos,
+        binding.slot,
+        root_ifindex,
+        queue_idx,
         sent_bytes,
         now_ns,
     );

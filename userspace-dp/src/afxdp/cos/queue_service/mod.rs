@@ -46,9 +46,9 @@ use super::{
 #[cfg(test)]
 use super::cos_queue_front;
 // #1229 v7 per-bucket TX accounting + threshold-gated EWMA.
-use super::exact_demand::exact_demand_rate_bytes_for_mask;
+use super::exact_demand::{exact_demand_rate_bytes_consumable, record_exact_consumable_drain};
 #[cfg(test)]
-use super::exact_demand::local_exact_demand_mask;
+use super::exact_demand::{exact_demand_rate_bytes_for_mask, local_exact_demand_mask};
 use super::fairness::account_flow_bucket_tx;
 use super::flow_hash::cos_flow_bucket_index;
 
@@ -525,9 +525,6 @@ fn build_nonexact_cos_batch_with_demand(
         .get(&root_ifindex)
         .and_then(|iface_fast| iface_fast.shared_exact_backlog.as_ref());
     let binding_slot = binding.slot;
-    let peer_exact_demand_mask = shared_exact_backlog
-        .map(|backlog| backlog.peer_exact_demand_queue_mask(binding_slot))
-        .unwrap_or(ExactDemandQueueMask::EMPTY);
     // #4265 (R-2): the non-exact guarantee refill now routes through the
     // shared queue lease (when the coordinator built one for a sharded
     // non-exact guaranteed queue) so admission is metered class-wide
@@ -557,10 +554,22 @@ fn build_nonexact_cos_batch_with_demand(
         let prepared_scratch = &mut binding.cos.cos_prepared_batch_scratch;
         let root = binding.cos.cos_interfaces.get_mut(&root_ifindex)?;
         publish_cos_nonexact_root_active_flows_at(root, now_ns);
-        // The local mask is the one the republish check just computed in
-        // this pass (no queue state changed in between).
-        let exact_demand_rate =
-            exact_demand_rate_bytes_for_mask(root, local_exact_demand | peer_exact_demand_mask);
+        // #19023: on private single-worker roots (`shared_exact_backlog == None`),
+        // clear the estimator whenever local exact demand empties so the next
+        // exact wake-up always starts in cold start at configured rate.
+        if shared_exact_backlog.is_none() && local_exact_demand.is_empty() {
+            root.exact_consumable.reset();
+        }
+        // #19023: reserve each demanding slot's consumable exact rate
+        // (`min(configured, measured * headroom)`, falling back to configured
+        // during cold start), clamped per-class and by union configured rate.
+        let exact_demand_rate = exact_demand_rate_bytes_consumable(
+            root,
+            local_exact_demand,
+            shared_exact_backlog.map(|backlog| &**backlog),
+            binding_slot,
+            now_ns,
+        );
         // #18748 (the demand-gated pool floor) + #19075: every shaped root
         // with a shared lease acquires root per batch (Rule 2). Only a root
         // with an exact class evaluates the exact-demand pool floor (leaving

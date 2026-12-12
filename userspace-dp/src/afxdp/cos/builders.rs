@@ -14,7 +14,7 @@ use crate::afxdp::types::{
     COS_PRIORITY_LEVELS, CoSInterfaceConfig, CoSInterfaceRuntime, CoSOversubscriptionPolicy,
     CoSQueueConfigState, CoSQueueDropCounters, CoSQueueHotState, CoSQueueOwnerProfile,
     CoSQueueRuntime, CoSQueueSojourn, CoSQueueTelemetry, CoSQueueWaterfillCounters,
-    CoSTimerWheelRuntime, ExactDemandQueueMask,
+    CoSTimerWheelRuntime, ExactConsumableEstimator, ExactDemandQueueMask,
     ForwardingState, VMinQueueState,
 };
 use crate::afxdp::worker::BindingWorker;
@@ -149,6 +149,7 @@ pub(in crate::afxdp) fn build_cos_interface_runtime(
         nonexact_surplus_under_exact_last_refill_ns: 0,
         parked_exact_demand: ExactDemandQueueMask::EMPTY,
         parked_v8_undergrant_demand: ExactDemandQueueMask::EMPTY,
+        exact_consumable: ExactConsumableEstimator::default(),
         exact_work_seen_ns: 0,
         next_root_retry_ns: 0,
         next_root_retry_priority: u8::MAX,

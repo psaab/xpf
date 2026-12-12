@@ -314,11 +314,15 @@ mod.rs for further file-level breakdown.
 - Residual-only / non-exact queues keep their explicit guarantee
   service, but their surplus service is bounded while exact queues
   have demand on the same shaped interface. The bound is the residual
-  root rate after reserving each backlogged exact queue's configured
-  guarantee rate once. Cross-binding demand is imported through
-  `SharedCoSExactBacklog` as an exact-queue mask, not a per-worker
-  rate, so one shared exact queue does not multiply its reservation by
-  the number of workers. Exact queues that explicitly enable
+  root rate after reserving each backlogged exact queue's consumable
+  guarantee rate — each demanding worker's measured drain rate with
+  headroom once warmed up, falling back to configured rate during cold
+  start and clamped per class so one shared exact queue never reserves
+  more than its configured guarantee rate once (#19023; see
+  "Consumable-rate exact reservation (#19023)" below). Cross-binding
+  demand is imported through `SharedCoSExactBacklog` as an exact-queue
+  mask plus per-slot consumable/recent rates inside the same 64-byte
+  cache line. Exact queues that explicitly enable
   `surplus-sharing` remain eligible for surplus service outside the
   non-exact residual budget.
 - **The colocated non-exact turn (#19025, #19023).** Shared interfaces
@@ -389,8 +393,9 @@ mod.rs for further file-level breakdown.
   - #19025's 2.1-2.4 Gb/s trade came from its claims and its floor-hold
     stamping, which #19100 removed. A turn now reads the floor without
     stamping it.
-  Not addressed: the reserved amount is still the configured rate, so a
-  TX-capped exact class still over-reserves (#19023's other half). A
+  (#19023's over-reservation half — reserving consumable rather than configured
+  rate on TX-capped or slow-polled exact workers — is now addressed via
+  `exact_demand::exact_demand_rate_bytes_consumable`, below.) A
   worker that dies by panic never runs its CoS teardown, so the
   coordinator's dead-worker sweep clears its bindings' backlog slots
   (`clear_worker_cos_backlog_slots`); otherwise their last published exact
@@ -674,27 +679,71 @@ mod.rs for further file-level breakdown.
       low-rate class whose credit was reclaimed on the pass that woke it, a
       waiter whose poll period missed every cooldown, a holder whose
       best-effort trickle kept resetting the timer).
-  - The reserved AMOUNT is still the configured rate. An exact class held
-    below it while backlogged over-reserves (#19023): by its worker's TX
-    capacity, or by a slow poll at a small explicit burst (R4 on
-    85bf4e2155: a 400 us poll at 12-16 KB keeps the residual at 1 of
-    25 Gb/s). Because a root-starved queue now keeps its demand, this also
-    applies at explicit bursts where master did not see the demand. Exact
-    classes whose demanding rates sum to the shaping rate or more leave a
-    zero residual, so best-effort surplus gets nothing while they all demand
-    (strict exact-over-surplus; `oversubscription-policy guarantee-rate`
-    splits the root between the exact classes, it reserves nothing for
-    best-effort). A non-exact transmit-rate guarantee is not surplus: it
-    keeps its rate beside such demand (`exact_starvation_18748.rs`, R4's
-    G1a/G2). An exact class whose v8 lease under-grants one of its workers
-    (`ShareExhausted` while the class still has aggregate configured-rate
-    headroom and is not actively `EqualFlowSuppress`-enforced) now retains its
-    reservation across that own-token park via `parked_v8_undergrant_demand`
-    and a lock-free O(1) live room check (`v8_epoch_has_class_room`, #19031),
-    while classes capped by their own aggregate rate (`ClassCap`, including
-    multi-worker floor-division rounding dust) still release immediately under
-    T-6(b). `exact_starvation_18748.rs` and `v8_undergrant_19031.rs` pin the
-    oversubscribed, under-grant, and skewed T-6(b) shapes.
+  - **Consumable-rate exact reservation (#19023).** Previously the reserved
+    amount was always the full configured rate of every demanding exact queue,
+    so an exact class held below its configured rate by its worker's TX cap
+    (R2: 10 Gb/s TX cap on a 24 Gb/s class idling 14 Gb/s of a 25 Gb/s root)
+    or by a slow poll period against a small explicit burst (R4 V3-2: 400 us
+    poll at 12–16 KB collapsing the link to ~0.93–1.30 Gb/s) starved peer
+    non-exact surplus. `exact_demand::exact_demand_rate_bytes_consumable` now
+    bounds each demanding binding slot to `min(configured_rate(slot_mask),
+    measured_exact_drain_rate * 19/16)` once warmed up, while falling back to
+    `configured_rate(slot_mask)` during cold start (first 1 ms continuous-demand
+    window, reset on empty <-> non-empty demand transitions and on inter-commit
+    gaps exceeding `EXACT_CONSUMABLE_MAX_GAP_NS = 4 ms`) so waking and bursting
+    exact classes are never starved, while a second `ClassCap`-cycling exact
+    queue on an already-demanding worker cannot permanently reset the 1 ms
+    measurement window.
+    - **Zero-C2C 64-byte slot layout.** `PaddedBacklogSlot` carries
+      `consumable_rate_bytes` (3-state: `0` cold-start, `1` warming, `>= 2`
+      headroom-adjusted rate) plus packed class-tagged recent-exact state
+      (`recent_exact_rate_and_qid` and `recent_exact_ts_and_mask`) inside the
+      existing 64-byte cache line (`size_of::<PaddedBacklogSlot>() == 64`
+      pinned by `const` assertion; zero extra cache lines, zero locks, zero
+      allocations). Worker-local `ExactConsumableEstimator`
+      (`types/shared_cos_lease/backlog.rs`) rolls an asymmetric EWMA (skip-ramp
+      on first window, immediate upward attack `inst_rate >= ewma => inst_rate`
+      so `+18.75%` headroom yields full `+18.75%/ms` recovery, smooth 1/4 decay
+      on drops, and 4 ms `EXACT_CONSUMABLE_MAX_GAP_NS` stale-gap reset so a
+      preemption pause never collapses EWMA) with shift-only `+18.75%` (`19/16`)
+      headroom on exact guarantee commits (`service.rs`, `service_prepared.rs`).
+      Private single-worker roots (`shared_exact_backlog == None`) reset
+      `exact_consumable` on empty demand and enforce the same 4 ms stale-gap
+      cold-start fallback.
+    - **Class-tagged non-demanding siblings & per-class clamping.** A
+      non-backlogged sibling worker actively draining exact traffic (e.g.,
+      worker 1 in `V8UNDER-20g` emptying between packets) publishes class-tagged
+      `RecentExactActivity` with a 2 ms freshness horizon
+      (`EXACT_RECENT_RATE_STALE_NS`), counted ONLY when at least one slot is
+      demanding AND the sibling's class overlaps `union_mask` (zero cross-class
+      pollution from unrelated `ClassCap`-parked or newly idle siblings).
+      Single-queue slots (demanding and matching recent) are clamped per-class
+      on the stack (`<= configured(q)`) so a small class active on multiple
+      workers never overflows into another TX-capped class's unused configured
+      headroom, with an outer `configured_rate(union_mask)` cap for multi-queue
+      slots. Idle demand (`demanding_slots == 0`) returns `0` immediately
+      without walking `root.queues`.
+    - Pinned by `queue_service/tests/consumable_exact_rate_19023.rs` (Shape A
+      R2 peers-only / colocated / explicit bursts, Shape B V3-2 400 us poll at
+      12–96 KB bursts, multi-exact-queue cycling & waking, cross-class
+      non-pollution & per-class clamping, stall-gap recovery, private-root
+      fallback, and direct `service_exact_prepared_queue_direct` tests) and
+      `coordinator/cos_backlog_dead_worker_19025_tests.rs`. Exact classes whose
+      consumable demanding rates sum to the shaping rate or more still leave a
+      zero residual, so best-effort surplus gets nothing while they all demand
+      (strict exact-over-surplus; `oversubscription-policy guarantee-rate`
+      splits the root between the exact classes, it reserves nothing for
+      best-effort). A non-exact transmit-rate guarantee is not surplus: it keeps
+      its rate beside such demand (`exact_starvation_18748.rs`, R4's G1a/G2).
+      An exact class whose v8 lease under-grants one of its workers
+      (`ShareExhausted` while the class still has aggregate configured-rate
+      headroom and is not actively `EqualFlowSuppress`-enforced) retains its
+      reservation across that own-token park via `parked_v8_undergrant_demand`
+      and a lock-free O(1) live room check (`v8_epoch_has_class_room`, #19031),
+      while classes capped by their own aggregate rate (`ClassCap`, including
+      multi-worker floor-division rounding dust) still release immediately under
+      T-6(b). `exact_starvation_18748.rs` and `v8_undergrant_19031.rs` pin the
+      oversubscribed, under-grant, and skewed T-6(b) shapes.
   - Small root caps. A root with an explicit burst below four frames previously
     left its outstanding cap (`burst / 4`) below one frame and sent nothing;
     #19051 floors `max_total_leased` at `min(tx_frame_capacity, burst)` so a

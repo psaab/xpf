@@ -6,9 +6,11 @@ use crate::session::PMechWaiterRef;
 // continues to find them as `super::types::SharedCoS*`.
 mod shared_cos_lease;
 pub(super) use shared_cos_lease::{
-    AcquireV8ShortfallCause, ExactDemandQueueMask, ResidualSurplusReservation,
-    SharedCoSExactBacklog, SharedCoSQueueLease, SharedCoSQueueVtimeFloor, SharedCoSRootLease,
-    V8RateMode,
+    AcquireV8ShortfallCause, CONSUMABLE_RATE_COLD_START, CONSUMABLE_RATE_WARMING,
+    EXACT_CONSUMABLE_MAX_GAP_NS, EXACT_RECENT_RATE_STALE_NS, ExactConsumableEstimator,
+    ExactDemandQueueMask, RECENT_QUEUE_MULTI, RECENT_QUEUE_NONE, RecentExactActivity,
+    ResidualSurplusReservation, SharedCoSExactBacklog, SharedCoSQueueLease,
+    SharedCoSQueueVtimeFloor, SharedCoSRootLease, V8RateMode,
 };
 #[cfg(test)]
 pub(super) use shared_cos_lease::lease_cas_probe;

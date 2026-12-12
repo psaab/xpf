@@ -40,7 +40,10 @@ mod vtime;
 // shared_cos_lease::{...}`) and the sibling submodules' `use super::*;`
 // continue to resolve every symbol exactly as before the split.
 pub(in crate::afxdp) use backlog::{
-    ExactDemandQueueMask, ResidualSurplusReservation, SharedCoSExactBacklog,
+    CONSUMABLE_RATE_COLD_START, CONSUMABLE_RATE_WARMING, EXACT_CONSUMABLE_MAX_GAP_NS,
+    EXACT_RECENT_RATE_STALE_NS, ExactConsumableEstimator, ExactDemandQueueMask,
+    RECENT_QUEUE_MULTI, RECENT_QUEUE_NONE, RecentExactActivity, ResidualSurplusReservation,
+    SharedCoSExactBacklog,
 };
 #[cfg(test)]
 pub(in crate::afxdp) use lease::lease_cas_probe;

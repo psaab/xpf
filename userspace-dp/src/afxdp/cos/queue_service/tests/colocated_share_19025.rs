@@ -133,17 +133,20 @@ fn tx_capped_exact_class_loses_at_most_the_residual_19025() {
 }
 
 /// The residual is divided only among the bindings that want it. The exact
-/// class is held by its worker's TX capacity (so its demand persists all
-/// window) and only workers 1 and 2 carry non-exact backlog: each must get
-/// about half of the 1 Gb/s residual, together the whole of it and no more.
+/// class is held just below its 24 Gb/s rate by worker 0's 22 Gb/s TX cap
+/// (so its demand persists all window AND its consumable reservation covers
+/// the full 24 Gb/s after #19023 headroom) and only workers 1 and 2 carry
+/// non-exact backlog: each must get about half of the 1 Gb/s residual,
+/// together the whole of it and no more.
 /// A divisor that counted every binding (option B) would idle half of it; one
 /// that let every binding draw the whole residual would double it.
 #[test]
 fn residual_is_divided_among_backlogged_bindings_only_19025() {
-    let mut arm = Arm::new(4, 10, 24, &[14]);
+    let mut arm = Arm::new(4, 10, 24, &[24]);
+    arm.worker_tx_cap_override[0] = Some(22 * GBIT);
     arm.nonexact_backlogged = vec![false, true, true, false];
     let residual = residual_gbit(&arm);
-    assert_every_seed("R2 two-instance share cfg24 off14 cap10", &arm, |o| {
+    assert_every_seed("R2 two-instance share cfg24 off24 cap22", &arm, |o| {
         let total = o.nonexact_total_gbps();
         if total < 0.9 * residual || total > 1.15 * residual {
             return Err(format!(
@@ -362,8 +365,10 @@ fn the_colocated_turn_leaves_the_pool_floor_19025() {
 
 /// #19025 review (Codex F1): the non-exact surplus stays within the residual
 /// while the SET of backlogged non-exact bindings changes. The 24 Gb/s exact
-/// class is held by its 10 Gb/s worker, so its demand persists all window
-/// and the non-exact class is held to the 1 Gb/s residual throughout.
+/// class is held just below its rate by worker 0's 22 Gb/s TX cap, so its
+/// demand persists all window and its consumable reservation (#19023) covers
+/// the full 24 Gb/s, holding the non-exact class to the 1 Gb/s residual
+/// throughout.
 /// Worker 1's non-exact load arrives open-loop below what it would get, so
 /// its queue keeps emptying and refilling; worker 2 is always backlogged.
 /// Varied over worker 1's offered load and the surplus weight. Private
@@ -374,7 +379,8 @@ fn the_colocated_turn_leaves_the_pool_floor_19025() {
 fn nonexact_surplus_stays_within_the_residual_as_membership_changes_19025() {
     for weight in [1u32, 8] {
         for offered_fraction in [0.25f64, 0.5, 0.75] {
-            let mut arm = Arm::new(4, 10, 24, &[14]);
+            let mut arm = Arm::new(4, 10, 24, &[24]);
+            arm.worker_tx_cap_override[0] = Some(22 * GBIT);
             arm.nonexact_backlogged = vec![false, true, true, false];
             arm.nonexact_surplus_weight = weight;
             let residual = residual_gbit(&arm);
@@ -387,9 +393,9 @@ fn nonexact_surplus_stays_within_the_residual_as_membership_changes_19025() {
                         "non-exact {nonexact:.3} Gb/s > 110% of the {residual:.1} Gb/s residual"
                     ));
                 }
-                if o.exact_gbps() < 0.95 * 10.0 {
+                if o.exact_gbps() < 0.95 * 22.0 {
                     return Err(format!(
-                        "exact class {:.2} Gb/s < 95% of its 10 Gb/s worker",
+                        "exact class {:.2} Gb/s < 95% of its 22 Gb/s worker",
                         o.exact_gbps()
                     ));
                 }

@@ -10,6 +10,168 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(in crate::afxdp) const EXACT_DEMAND_MASK_WORDS: usize = 4;
 
+/// #19023: published `consumable_rate_bytes` sentinel indicating cold start
+/// (demand just opened, cleared, or gained a newly demanding exact queue).
+/// Readers treat values `<= CONSUMABLE_RATE_WARMING` as cold start and fall
+/// back to configured rate for the slot's demand mask.
+pub(in crate::afxdp) const CONSUMABLE_RATE_COLD_START: u64 = 0;
+
+/// #19023: published `consumable_rate_bytes` sentinel indicating the worker
+/// has anchored its measurement window and is still collecting its first full
+/// sample. Readers still fall back to configured rate until an actual rate
+/// (`>= 2`) is published.
+pub(in crate::afxdp) const CONSUMABLE_RATE_WARMING: u64 = 1;
+
+/// #19023: freshness horizon (2 ms) for a non-demanding slot's
+/// `recent_exact_*` rate. While an active exact worker (such as a
+/// non-backlogged sibling in `V8UNDER-20g`) commits exact bytes without
+/// holding backlog across drains, its class-tagged live drain rate stays
+/// visible to peers for up to 2 ms after its last 1 ms EWMA roll so demanding
+/// siblings do not under-reserve that class's aggregate consumption while
+/// bounding any post-idle tail.
+pub(in crate::afxdp) const EXACT_RECENT_RATE_STALE_NS: u64 = 2_000_000;
+
+/// #19023: maximum inter-commit gap (4 ms) for a demanding slot's continuous
+/// measurement window. A scheduler preemption or stall longer than this
+/// re-anchors a fresh cold-start window instead of dividing one post-stall
+/// frame by a multi-millisecond pause (which would otherwise collapse the EWMA
+/// to near zero). Also used as the staleness bound on single-worker private
+/// roots (`shared_exact_backlog == None`).
+pub(in crate::afxdp) const EXACT_CONSUMABLE_MAX_GAP_NS: u64 = 4_000_000;
+
+/// #19023: queue-tag sentinel inside `recent_exact_rate_and_qid` indicating no
+/// recent exact queue activity.
+pub(in crate::afxdp) const RECENT_QUEUE_NONE: u16 = u16::MAX;
+
+/// #19023: queue-tag sentinel inside `recent_exact_rate_and_qid` indicating
+/// multiple distinct exact queues (or a queue index `>= ExactDemandQueueMask::BITS`)
+/// committed on this slot during the recent measurement window.
+pub(in crate::afxdp) const RECENT_QUEUE_MULTI: u16 = u16::MAX - 1;
+
+const RECENT_PACKED_VAL_MASK: u64 = (1u64 << 48) - 1;
+
+/// #19023: class-tagged continuous exact drain activity published by a slot
+/// across brief queue-empty gaps. Fits with its timestamp inside the existing
+/// 64-byte `PaddedBacklogSlot` cache line (zero extra cache lines).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::afxdp) struct RecentExactActivity {
+    pub(in crate::afxdp) rate_bytes: u64,
+    /// `Some(queue_idx)` when all commits in the recent window belonged to a
+    /// single exact queue `queue_idx < ExactDemandQueueMask::BITS`; `None`
+    /// when multiple distinct exact queues (or an overflow index) committed.
+    pub(in crate::afxdp) single_queue_idx: Option<usize>,
+    /// Valid when `single_queue_idx.is_none()`: low-16 queue bitmask
+    /// (`u16::MAX` if any queue index `>= 16` participated).
+    pub(in crate::afxdp) multi_mask_lo16: u16,
+}
+
+#[inline]
+const fn pack_recent_rate_and_qid(rate_bytes: u64, queue_tag: u16) -> u64 {
+    let clamped = if rate_bytes > RECENT_PACKED_VAL_MASK {
+        RECENT_PACKED_VAL_MASK
+    } else {
+        rate_bytes
+    };
+    ((queue_tag as u64) << 48) | clamped
+}
+
+#[inline]
+const fn unpack_recent_rate_and_qid(packed: u64) -> (u64, u16) {
+    (packed & RECENT_PACKED_VAL_MASK, (packed >> 48) as u16)
+}
+
+#[inline]
+const fn pack_recent_ts_and_mask(now_ns: u64, mask_lo16: u16) -> u64 {
+    if now_ns == 0 {
+        return 0;
+    }
+    let us = now_ns / 1_000;
+    let clamped_us = if us == 0 {
+        1
+    } else if us > RECENT_PACKED_VAL_MASK {
+        RECENT_PACKED_VAL_MASK
+    } else {
+        us
+    };
+    ((mask_lo16 as u64) << 48) | clamped_us
+}
+
+#[inline]
+const fn unpack_recent_ts_and_mask(packed: u64) -> (u64, u16) {
+    (packed & RECENT_PACKED_VAL_MASK, (packed >> 48) as u16)
+}
+
+#[inline]
+fn decode_recent_exact_activity(
+    ts_and_mask: u64,
+    rate_and_qid: u64,
+    now_ns: u64,
+) -> Option<RecentExactActivity> {
+    let (updated_us, multi_mask_lo16) = unpack_recent_ts_and_mask(ts_and_mask);
+    if updated_us == 0
+        || now_ns.saturating_sub(updated_us.saturating_mul(1_000)) > EXACT_RECENT_RATE_STALE_NS
+    {
+        return None;
+    }
+    let (rate_bytes, queue_tag) = unpack_recent_rate_and_qid(rate_and_qid);
+    if rate_bytes == 0 || queue_tag == RECENT_QUEUE_NONE {
+        return None;
+    }
+    let single_queue_idx = if queue_tag < ExactDemandQueueMask::BITS as u16 {
+        Some(usize::from(queue_tag))
+    } else {
+        None
+    };
+    Some(RecentExactActivity {
+        rate_bytes,
+        single_queue_idx,
+        multi_mask_lo16,
+    })
+}
+
+/// #19023: worker-local consumable exact drain-rate estimator (plain integers,
+/// zero atomics). Tracks:
+/// - `window_*` / `ewma_rate_bytes` / `last_commit_ns`: continuous-demand drain
+///   rate (reset on empty <-> non-empty demand transitions or gaps exceeding
+///   `EXACT_CONSUMABLE_MAX_GAP_NS`);
+/// - `recent_*`: class-tagged continuous exact drain rate across brief
+///   queue-empty gaps between packets (reset only after
+///   `EXACT_RECENT_RATE_STALE_NS` idle), so a non-backlogged sibling worker
+///   draining exact traffic still accounts for its share of that exact class
+///   without polluting unrelated classes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::afxdp) struct ExactConsumableEstimator {
+    pub(in crate::afxdp) window_start_ns: u64,
+    pub(in crate::afxdp) window_bytes: u64,
+    pub(in crate::afxdp) ewma_rate_bytes: u64,
+    pub(in crate::afxdp) last_commit_ns: u64,
+    pub(in crate::afxdp) recent_window_start_ns: u64,
+    pub(in crate::afxdp) recent_window_bytes: u64,
+    pub(in crate::afxdp) recent_ewma_rate_bytes: u64,
+    pub(in crate::afxdp) recent_window_qid: u16,
+    pub(in crate::afxdp) recent_last_qid: u16,
+    pub(in crate::afxdp) recent_window_mask_lo16: u16,
+    pub(in crate::afxdp) private_demanding: bool,
+}
+
+impl Default for ExactConsumableEstimator {
+    fn default() -> Self {
+        Self {
+            window_start_ns: 0,
+            window_bytes: 0,
+            ewma_rate_bytes: 0,
+            last_commit_ns: 0,
+            recent_window_start_ns: 0,
+            recent_window_bytes: 0,
+            recent_ewma_rate_bytes: 0,
+            recent_window_qid: RECENT_QUEUE_NONE,
+            recent_last_qid: RECENT_QUEUE_NONE,
+            recent_window_mask_lo16: 0,
+            private_demanding: false,
+        }
+    }
+}
+
 /// #9365: which exact guarantee queues on one CoS interface have demand, one
 /// bit per index into `CoSInterfaceRuntime::queues`.
 ///
@@ -74,6 +236,31 @@ impl ExactDemandQueueMask {
         self.0.iter().all(|word| *word == 0)
     }
 
+    /// #19023: if this mask has exactly one queue bit set, return its
+    /// `queue_idx` in O(1); returns `None` for empty or multi-queue masks
+    /// (including the `ExactDemandQueueMask::ALL` overflow mask).
+    #[inline]
+    pub(in crate::afxdp) fn single_queue_idx(self) -> Option<usize> {
+        let mut found: Option<usize> = None;
+        for (word_idx, &word) in self.0.iter().enumerate() {
+            if word == 0 {
+                continue;
+            }
+            if word.count_ones() != 1 || found.is_some() {
+                return None;
+            }
+            found = Some(word_idx * u64::BITS as usize + word.trailing_zeros() as usize);
+        }
+        found
+    }
+
+    /// #19023: lowest 16 queue bits (indices 0..16) for O(1) overlap matching
+    /// against a multi-queue sibling's `RecentExactActivity`.
+    #[inline]
+    pub(in crate::afxdp) fn low16(self) -> u16 {
+        self.0[0] as u16
+    }
+
     #[inline]
     fn from_words(words: [u64; EXACT_DEMAND_MASK_WORDS]) -> Self {
         Self(words)
@@ -96,13 +283,29 @@ impl std::ops::BitOr for ExactDemandQueueMask {
 #[repr(align(64))]
 struct PaddedBacklogSlot {
     queued_bytes: AtomicU64,
-    /// #9365: one `AtomicU64` per `ExactDemandQueueMask` word. The slot's
-    /// 40 bytes are padded to one 64-byte line by its alignment. (#18748
+    /// #9365: one `AtomicU64` per `ExactDemandQueueMask` word. (#18748
     /// dropped the write-only `serviceable_bytes` counter: its only reader
     /// was a test. #19100 dropped #19025's per-binding claim fields with the
     /// claims: the colocated turn is worker-local and never draws on the
     /// shared pool.)
     demand_queue_mask: [AtomicU64; EXACT_DEMAND_MASK_WORDS],
+    /// #19023: measured consumable exact drain rate (bytes/s, headroom already
+    /// applied) for this binding's currently demanding exact queues, or
+    /// `<= CONSUMABLE_RATE_WARMING` during cold start (readers fall back to
+    /// configured rate for this slot's mask).
+    consumable_rate_bytes: AtomicU64,
+    /// #19023: packed `(queue_tag: u16 << 48) | rate_bytes: u48` (headroom
+    /// already applied) for continuous exact commits on this binding even when
+    /// its queue empties between packets. Tagging the queue prevents a
+    /// non-demanding sibling on class `q1` from polluting reservation when
+    /// another worker demands unrelated class `q0`.
+    recent_exact_rate_and_qid: AtomicU64,
+    /// #19023: packed `(multi_mask_lo16: u16 << 48) | updated_us: u48` of the
+    /// last `recent_exact_rate_and_qid` update on this slot (0 = none/cleared;
+    /// 48-bit microseconds wraps after 8,925 years). Fits all 64 bytes of the
+    /// cache line (`8 + 32 + 8 + 8 + 8 = 64` B: zero extra cache lines, zero
+    /// false sharing).
+    recent_exact_ts_and_mask: AtomicU64,
 }
 
 const _: () = assert!(std::mem::size_of::<PaddedBacklogSlot>() == 64);
@@ -179,6 +382,9 @@ impl SharedCoSExactBacklog {
                 .map(|_| PaddedBacklogSlot {
                     queued_bytes: AtomicU64::new(0),
                     demand_queue_mask: std::array::from_fn(|_| AtomicU64::new(0)),
+                    consumable_rate_bytes: AtomicU64::new(CONSUMABLE_RATE_COLD_START),
+                    recent_exact_rate_and_qid: AtomicU64::new(0),
+                    recent_exact_ts_and_mask: AtomicU64::new(0),
                 })
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
@@ -195,6 +401,14 @@ impl SharedCoSExactBacklog {
 
     #[inline]
     pub(in crate::afxdp) fn publish(&self, binding_slot: u32, bytes: u64) {
+        if bytes == 0
+            && let Some(slot) = self.worker_bytes.get(binding_slot as usize)
+        {
+            slot.recent_exact_rate_and_qid.store(0, Ordering::Relaxed);
+            slot.recent_exact_ts_and_mask.store(0, Ordering::Release);
+            slot.consumable_rate_bytes
+                .store(CONSUMABLE_RATE_COLD_START, Ordering::Release);
+        }
         self.publish_demand(
             binding_slot,
             bytes,
@@ -214,7 +428,34 @@ impl SharedCoSExactBacklog {
         demand_queue_mask: ExactDemandQueueMask,
     ) {
         if let Some(slot) = self.worker_bytes.get(binding_slot as usize) {
-            slot.queued_bytes.store(queued_bytes, Ordering::Relaxed);
+            if slot.queued_bytes.load(Ordering::Relaxed) != queued_bytes {
+                slot.queued_bytes.store(queued_bytes, Ordering::Relaxed);
+            }
+            // #19023: single-writer check on this slot's own L1 line.
+            let mut old_empty = true;
+            for word in &slot.demand_queue_mask {
+                if word.load(Ordering::Relaxed) != 0 {
+                    old_empty = false;
+                    break;
+                }
+            }
+            let new_empty = demand_queue_mask.is_empty();
+            // Skip redundant Release stores when demand stays empty (zero
+            // unnecessary cache-line dirtying / ARM64 stlr barriers on idle).
+            if old_empty && new_empty {
+                return;
+            }
+            // Reset `consumable_rate_bytes` to cold-start BEFORE storing the
+            // new mask (Release) ONLY on empty <-> non-empty transitions.
+            // When the slot is already demanding and gains a second exact
+            // queue bit, keep the running 1 ms window intact so a ClassCap-
+            // cycling or pulsing second exact queue cannot permanently pin the
+            // worker in cold start; immediate upward EWMA attack handles
+            // genuine capacity increases on the next window roll.
+            if new_empty || old_empty {
+                slot.consumable_rate_bytes
+                    .store(CONSUMABLE_RATE_COLD_START, Ordering::Release);
+            }
             // #9365: the words are stored one at a time, so a reader racing
             // this publish can combine words from two publishes. Each word is
             // one a worker really published, so the result can only add or
@@ -225,7 +466,8 @@ impl SharedCoSExactBacklog {
         }
     }
 
-    /// The demand mask this binding last published (#18748): lets a drain
+    /// The demand mask this binding last published (#18748): single-writer
+    /// self-read on this binding's own slot (`Relaxed`), letting a drain
     /// republish only when its demand actually changed.
     #[inline]
     pub(in crate::afxdp) fn published_demand_queue_mask(
@@ -236,7 +478,7 @@ impl SharedCoSExactBacklog {
             .get(binding_slot as usize)
             .map(|slot| {
                 ExactDemandQueueMask::from_words(std::array::from_fn(|word| {
-                    slot.demand_queue_mask[word].load(Ordering::Acquire)
+                    slot.demand_queue_mask[word].load(Ordering::Relaxed)
                 }))
             })
             .unwrap_or(ExactDemandQueueMask::EMPTY)
@@ -253,7 +495,10 @@ impl SharedCoSExactBacklog {
             || slot
                 .demand_queue_mask
                 .iter()
-                .any(|word| word.load(Ordering::Acquire) != 0);
+                .any(|word| word.load(Ordering::Acquire) != 0)
+            || slot.consumable_rate_bytes.load(Ordering::Acquire) != CONSUMABLE_RATE_COLD_START
+            || slot.recent_exact_rate_and_qid.load(Ordering::Relaxed) != 0
+            || slot.recent_exact_ts_and_mask.load(Ordering::Acquire) != 0;
         self.publish(binding_slot, 0);
         held
     }
@@ -267,6 +512,112 @@ impl SharedCoSExactBacklog {
             .any(|(_, slot)| slot.queued_bytes.load(Ordering::Relaxed) > 0)
     }
 
+    /// #19023: publish this binding's measured consumable exact drain rate
+    /// (headroom included, or `CONSUMABLE_RATE_WARMING` while the first window
+    /// is still open). Single-writer Release store on the slot's existing
+    /// 64-byte cache line.
+    #[inline]
+    pub(in crate::afxdp) fn publish_consumable_rate(&self, binding_slot: u32, rate_bytes: u64) {
+        if let Some(slot) = self.worker_bytes.get(binding_slot as usize) {
+            slot.consumable_rate_bytes
+                .store(rate_bytes, Ordering::Release);
+        }
+    }
+
+    /// #19023: read this binding's own last-published consumable rate sentinel
+    /// or measured rate (single-writer local L1 read).
+    #[inline]
+    pub(in crate::afxdp) fn published_consumable_rate_bytes(&self, binding_slot: u32) -> u64 {
+        self.worker_bytes
+            .get(binding_slot as usize)
+            .map(|slot| slot.consumable_rate_bytes.load(Ordering::Relaxed))
+            .unwrap_or(CONSUMABLE_RATE_COLD_START)
+    }
+
+    /// #19023: publish this binding's class-tagged continuous exact drain rate
+    /// (with headroom) and update timestamp, used when a sibling worker demands
+    /// reservation for the same exact class while this binding drains below
+    /// its worker cap without building queue backlog.
+    #[inline]
+    pub(in crate::afxdp) fn publish_recent_exact_activity(
+        &self,
+        binding_slot: u32,
+        activity: RecentExactActivity,
+        now_ns: u64,
+    ) {
+        if let Some(slot) = self.worker_bytes.get(binding_slot as usize) {
+            let queue_tag = match activity.single_queue_idx {
+                Some(qid) if qid < ExactDemandQueueMask::BITS => qid as u16,
+                _ => RECENT_QUEUE_MULTI,
+            };
+            slot.recent_exact_rate_and_qid.store(
+                pack_recent_rate_and_qid(activity.rate_bytes, queue_tag),
+                Ordering::Relaxed,
+            );
+            slot.recent_exact_ts_and_mask.store(
+                pack_recent_ts_and_mask(now_ns, activity.multi_mask_lo16),
+                Ordering::Release,
+            );
+        }
+    }
+
+    /// #19023: read this binding's own recent exact drain activity if fresh at
+    /// `now_ns` (single-writer local L1 read).
+    #[inline]
+    pub(in crate::afxdp) fn published_recent_exact_activity(
+        &self,
+        binding_slot: u32,
+        now_ns: u64,
+    ) -> Option<RecentExactActivity> {
+        let slot = self.worker_bytes.get(binding_slot as usize)?;
+        let ts_and_mask = slot.recent_exact_ts_and_mask.load(Ordering::Relaxed);
+        let rate_and_qid = slot.recent_exact_rate_and_qid.load(Ordering::Relaxed);
+        decode_recent_exact_activity(ts_and_mask, rate_and_qid, now_ns)
+    }
+
+    /// #19023: visit every peer slot, invoking `on_demanding(mask, consumable_rate)`
+    /// for slots with a non-empty exact demand mask and `on_recent_active(activity)`
+    /// for non-demanding slots with fresh class-tagged recent exact activity at
+    /// `now_ns`.
+    ///
+    /// Every field read resides on the same 64-byte `PaddedBacklogSlot` cache
+    /// line already loaded for `demand_queue_mask` (zero extra cache misses).
+    #[inline]
+    pub(in crate::afxdp) fn for_each_peer_exact_demand<FD, FR>(
+        &self,
+        binding_slot: u32,
+        now_ns: u64,
+        mut on_demanding: FD,
+        mut on_recent_active: FR,
+    ) where
+        FD: FnMut(ExactDemandQueueMask, u64),
+        FR: FnMut(RecentExactActivity),
+    {
+        for (idx, slot) in self.worker_bytes.iter().enumerate() {
+            if idx == binding_slot as usize {
+                continue;
+            }
+            let mask = ExactDemandQueueMask::from_words(std::array::from_fn(|word| {
+                slot.demand_queue_mask[word].load(Ordering::Acquire)
+            }));
+            if !mask.is_empty() {
+                let rate = slot.consumable_rate_bytes.load(Ordering::Acquire);
+                on_demanding(mask, rate);
+            } else {
+                let ts_and_mask = slot.recent_exact_ts_and_mask.load(Ordering::Acquire);
+                if ts_and_mask != 0 {
+                    let rate_and_qid = slot.recent_exact_rate_and_qid.load(Ordering::Relaxed);
+                    if let Some(activity) =
+                        decode_recent_exact_activity(ts_and_mask, rate_and_qid, now_ns)
+                    {
+                        on_recent_active(activity);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
     #[inline]
     pub(in crate::afxdp) fn peer_exact_demand_queue_mask(
         &self,
