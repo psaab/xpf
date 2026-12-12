@@ -3,12 +3,14 @@
 
 use aya_ebpf::{
     bindings::{BPF_F_NO_PREALLOC, xdp_action, xdp_md},
-    helpers::r#gen::{bpf_get_smp_processor_id, bpf_ktime_get_ns, bpf_xdp_adjust_meta},
+    helpers::r#gen::{
+        bpf_get_smp_processor_id, bpf_ktime_get_ns, bpf_xdp_adjust_meta, bpf_xdp_load_bytes,
+    },
     macros::{map, xdp},
     maps::{Array, CpuMap, HashMap, PerCpuArray, XskMap},
     programs::XdpContext,
 };
-use core::mem;
+use core::{ffi::c_void, mem};
 
 const USERSPACE_META_MAGIC: u32 = 0x4250_5553;
 const USERSPACE_META_VERSION: u16 = 4;
@@ -3006,91 +3008,75 @@ pub extern "C" fn xpf_global_land_gate(pkt: *const ParsedPacket, ifindex: u32) -
     }
 }
 
-// #16009: post-#18324 BTF_FUNC_GLOBAL host-bound malformed-packet screen gate.
+// #16009: host-bound malformed-packet screen gate.
 //
 // Invoked ONLY on the 11 terminal kernel-PASS arms (0 ns / 0 insns / 0 map
 // reads on redirected transit packets). Clean host-bound packets evaluate only
-// raw L3 header bytes plus `ParsedPacket` scalars and return 0 before touching
-// any BPF map. Isolated `BTF_FUNC_GLOBAL` scanners keep IPv4 options (ihl > 20)
-// and IPv6 extension-header chains out of the clean fast path and out of the
-// caller's verifier state space.
-#[inline(always)]
-fn host_screen_gate(xdp: &XdpContext, pkt: &ParsedPacket, ifindex: u32) -> bool {
-    xpf_global_host_screen_gate(xdp.ctx as *mut xdp_md, pkt as *const ParsedPacket, ifindex) != 0
-}
-
+// raw L3 header bytes plus `ParsedPacket` scalars and return false before
+// touching any BPF map.
+//
+// Kernel compatibility invariant: ZERO `BTF_FUNC_GLOBAL` (`pub extern "C" fn`)
+// subprograms may take `md: *mut xdp_md` (`PTR_TO_CTX`), because verifying
+// `PTR_TO_CTX` across a global subprogram boundary requires
+// `/sys/kernel/btf/vmlinux` (absent on non-BTF kernels such as Linux 7.0
+// without `CONFIG_DEBUG_INFO_BTF`, which otherwise reject `PTR_TO_CTX`
+// passed as an expected `fp` stack pointer). Packet-reading scanners therefore
+// stay static (`#[inline(never)] fn`) while the buffer/verdict/policy helpers
+// (`xpf_global_scan_ipv4_opts_buf`, `xpf_global_scan_ipv6_step_buf`,
+// `xpf_global_host_screen_v4_verdict`, `xpf_global_host_screen_v6_verdict`,
+// `xpf_global_host_screen_policy`) are `BTF_FUNC_GLOBAL` taking only scalars
+// and stack pointers (identical to `xpf_global_land_gate`).
 #[allow(private_interfaces)]
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub extern "C" fn xpf_global_scan_ipv4_opts(md: *mut xdp_md, l3_offset: u64, ihl: u64) -> u32 {
-    if l3_offset > 64 || ihl <= 20 || ihl > 60 {
+pub extern "C" fn xpf_global_scan_ipv4_opts_buf(
+    opts: *const [u8; 40],
+    opt_avail: u32,
+    opt_total: u32,
+) -> u32 {
+    if opts.is_null() {
         return 0;
     }
-    let data = unsafe { (*md).data as usize };
-    let data_end = unsafe { (*md).data_end as usize };
-    unsafe {
-        host_screen::scan_ipv4_options_raw(
-            data,
-            data_end,
-            (l3_offset as usize) + 20,
-            (ihl as usize) - 20,
-        )
-    }
+    host_screen::scan_ipv4_options_buf(unsafe { &*opts }, opt_avail as usize, opt_total as usize)
 }
 
 #[allow(private_interfaces)]
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub extern "C" fn xpf_global_scan_ipv6_step(
-    md: *mut xdp_md,
+pub extern "C" fn xpf_global_scan_ipv6_step_buf(
+    hdr: *const [u8; 8],
+    avail: u32,
+    pkt_cap_len: u32,
     st: *mut host_screen::V6ScanState,
 ) -> u32 {
-    if st.is_null() {
+    if hdr.is_null() || st.is_null() {
         return 0;
     }
-    let data = unsafe { (*md).data as usize };
-    let data_end = unsafe { (*md).data_end as usize };
-    unsafe { host_screen::scan_ipv6_ext_step_raw(data, data_end, &mut *st) }
+    host_screen::scan_ipv6_ext_step_hdr(
+        unsafe { &*hdr },
+        avail as usize,
+        pkt_cap_len as usize,
+        unsafe { &mut *st },
+    )
 }
 
 #[allow(private_interfaces)]
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub extern "C" fn xpf_global_host_screen_v4(md: *mut xdp_md, pkt: *const ParsedPacket) -> u32 {
+pub extern "C" fn xpf_global_host_screen_v4_verdict(
+    pkt: *const ParsedPacket,
+    packed_hdr: u64,
+    opt_scan: u32,
+) -> u32 {
     if pkt.is_null() {
         return 0;
     }
     let pkt = unsafe { &*pkt };
-    let l3_off = pkt.l3_offset as usize;
-    if l3_off > 64 {
-        return 0;
-    }
-    let ihl = {
-        let data = unsafe { (*md).data as usize };
-        let data_end = unsafe { (*md).data_end as usize };
-        let Some(b0) = (unsafe { read_bytes(data, data_end, l3_off, 1) }) else {
-            return 0;
-        };
-        ((b0[0] & 0x0f) as u32) * 4
-    };
-    if ihl < 20 || ihl > 60 {
-        return 0;
-    }
-    let opt_scan = if ihl > 20 {
-        xpf_global_scan_ipv4_opts(md, l3_off as u64, ihl as u64)
-    } else {
-        0
-    };
-    let data = unsafe { (*md).data as usize };
-    let data_end = unsafe { (*md).data_end as usize };
-    let Some(iph) = (unsafe { read_bytes(data, data_end, l3_off, 10) }) else {
-        return 0;
-    };
-    let total_len = u16::from_be_bytes([iph[2], iph[3]]) as u32;
-    let frag_field = u16::from_be_bytes([iph[6], iph[7]]);
-    let wire_proto = iph[9];
-    let pkt_cap_len = if data_end > data { data_end - data } else { 0 };
-    let v4_flags_in_capture = pkt_cap_len >= l3_off + (ihl as usize) + 14;
+    let ihl = (packed_hdr & 0xff) as u32;
+    let total_len = ((packed_hdr >> 8) & 0xffff) as u32;
+    let frag_field = ((packed_hdr >> 24) & 0xffff) as u16;
+    let wire_proto = ((packed_hdr >> 40) & 0xff) as u8;
+    let v4_flags_in_capture = ((packed_hdr >> 48) & 1) != 0;
     let facts = host_screen::ipv4_facts_from_hdr(
         ihl,
         total_len,
@@ -3111,48 +3097,21 @@ pub extern "C" fn xpf_global_host_screen_v4(md: *mut xdp_md, pkt: *const ParsedP
 #[allow(private_interfaces)]
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub extern "C" fn xpf_global_scan_ipv6_screen(md: *mut xdp_md, pkt: *const ParsedPacket) -> u32 {
+pub extern "C" fn xpf_global_host_screen_v6_verdict(
+    pkt: *const ParsedPacket,
+    scan: u64,
+    nh_and_chain: u32,
+) -> u32 {
     if pkt.is_null() {
         return 0;
     }
     let pkt = unsafe { &*pkt };
-    let l3_off = pkt.l3_offset as usize;
-    if l3_off > 64 {
-        return 0;
-    }
-    let (payload_len, first_nh) = {
-        let data = unsafe { (*md).data as usize };
-        let data_end = unsafe { (*md).data_end as usize };
-        let Some(ip6) = (unsafe { read_bytes(data, data_end, l3_off, 7) }) else {
-            return 0;
-        };
-        (u16::from_be_bytes([ip6[4], ip6[5]]), ip6[6])
-    };
-    if eh_class(first_nh) == EH_CLASS_TERMINAL {
-        let facts = host_screen::ipv6_facts_from_scan(
-            0,
-            first_nh,
-            false,
-            pkt.protocol,
-            pkt.tcp_flags,
-            pkt.tcp_flags_unknown,
-            pkt.flow_dst_port,
-        );
-        return host_screen::host_malformed_verdict(&facts) as u32;
-    }
-    // Keep only `(md, pkt, &mut st, i)` live across the step loop (<= 4
-    // callee-saved regs) so this frame stays <= 32 B on 6.8/6.12 32B rounding.
-    let mut st = host_screen::V6ScanState::new(l3_off as u16, payload_len, first_nh);
-    for _ in 0..MAX_EXT_HDRS {
-        if xpf_global_scan_ipv6_step(md, &mut st as *mut host_screen::V6ScanState) == 0 {
-            break;
-        }
-    }
-    let scan = st.finalize();
+    let first_nh = (nh_and_chain & 0xff) as u8;
+    let has_ext_chain = (nh_and_chain >> 8) != 0;
     let facts = host_screen::ipv6_facts_from_scan(
         scan,
-        0,
-        true,
+        first_nh,
+        has_ext_chain,
         pkt.protocol,
         pkt.tcp_flags,
         pkt.tcp_flags_unknown,
@@ -3163,26 +3122,160 @@ pub extern "C" fn xpf_global_scan_ipv6_screen(md: *mut xdp_md, pkt: *const Parse
     trips | parse_err
 }
 
+#[inline(never)]
+fn scan_ipv4_opts_copy(md: *mut xdp_md, opt_start: u32, opt_total: u32, pkt_cap_len: u32) -> u32 {
+    if opt_total == 0 || opt_total > 40 {
+        return 0;
+    }
+    if pkt_cap_len <= opt_start {
+        return host_screen::IPV4_OPT_SCAN_MALFORMED;
+    }
+    let rem = pkt_cap_len - opt_start;
+    let avail_raw = if rem > opt_total { opt_total } else { rem };
+    // Volatile reload + split bounds prevent LLVM from folding `avail >= 1 &&
+    // avail <= 40` into `(avail - 1) <= 39`, preserving `umin=1, umax=40` on
+    // `bpf_xdp_load_bytes`'s `ARG_CONST_SIZE` register.
+    let mut avail = unsafe { core::ptr::read_volatile(&avail_raw) };
+    if avail == 0 {
+        return host_screen::IPV4_OPT_SCAN_MALFORMED;
+    }
+    if avail > 40 {
+        avail = 40;
+    }
+    let mut opts = [0u8; 40];
+    let rc = unsafe {
+        bpf_xdp_load_bytes(
+            md,
+            opt_start,
+            opts.as_mut_ptr() as *mut c_void,
+            avail,
+        )
+    };
+    if rc < 0 {
+        return host_screen::IPV4_OPT_SCAN_MALFORMED;
+    }
+    xpf_global_scan_ipv4_opts_buf(&opts as *const [u8; 40], avail, opt_total)
+}
+
+#[inline(never)]
+fn scan_ipv6_ext_copy(
+    md: *mut xdp_md,
+    l3_off: u16,
+    payload_len: u16,
+    first_nh: u8,
+    pkt_cap_len: u32,
+) -> u64 {
+    let mut st = host_screen::V6ScanState::new(l3_off, payload_len, first_nh);
+    let mut hdr = [0u8; 8];
+    for _ in 0..MAX_EXT_HDRS {
+        let off = st.offset;
+        if off >= pkt_cap_len {
+            break;
+        }
+        let rem = pkt_cap_len - off;
+        let avail_raw = if rem > 8 { 8 } else { rem };
+        let mut avail = unsafe { core::ptr::read_volatile(&avail_raw) };
+        if avail < 2 {
+            break;
+        }
+        if avail > 8 {
+            avail = 8;
+        }
+        let rc = unsafe { bpf_xdp_load_bytes(md, off, hdr.as_mut_ptr() as *mut c_void, avail) };
+        if rc < 0 {
+            break;
+        }
+        if xpf_global_scan_ipv6_step_buf(
+            &hdr as *const [u8; 8],
+            avail,
+            pkt_cap_len,
+            &mut st as *mut host_screen::V6ScanState,
+        ) == 0
+        {
+            break;
+        }
+    }
+    st.finalize()
+}
+
+#[inline(never)]
+fn host_screen_gate(xdp: &XdpContext, pkt: &ParsedPacket, ifindex: u32) -> bool {
+    let md = xdp.ctx as *mut xdp_md;
+    let l3_off = pkt.l3_offset as usize;
+    if l3_off > 64 {
+        return false;
+    }
+    let packed_verdict = match pkt.addr_family {
+        AF_INET => {
+            // Read the 10-byte IPv4 header slice ONCE up front (never `len == 1`,
+            // which LLVM folds into `ptr >= data_end` / `BPF_JGE` rejected on
+            // Linux 7.0).
+            let (ihl, packed_hdr, pkt_cap_len) = {
+                let data = unsafe { (*md).data as usize };
+                let data_end = unsafe { (*md).data_end as usize };
+                let Some(iph) = (unsafe { read_bytes(data, data_end, l3_off, 10) }) else {
+                    return false;
+                };
+                let ihl = ((iph[0] & 0x0f) as u32) * 4;
+                if ihl < 20 || ihl > 60 {
+                    return false;
+                }
+                let total_len = u16::from_be_bytes([iph[2], iph[3]]) as u64;
+                let frag_field = u16::from_be_bytes([iph[6], iph[7]]) as u64;
+                let wire_proto = iph[9] as u64;
+                let pkt_cap_len = if data_end > data { data_end - data } else { 0 };
+                let v4_flags_in_capture = (pkt_cap_len >= l3_off + (ihl as usize) + 14) as u64;
+                let packed = (ihl as u64)
+                    | (total_len << 8)
+                    | (frag_field << 24)
+                    | (wire_proto << 40)
+                    | (v4_flags_in_capture << 48);
+                (ihl, packed, pkt_cap_len as u32)
+            };
+            let opt_scan = if ihl > 20 {
+                scan_ipv4_opts_copy(md, (l3_off as u32) + 20, ihl - 20, pkt_cap_len)
+            } else {
+                0
+            };
+            xpf_global_host_screen_v4_verdict(pkt as *const ParsedPacket, packed_hdr, opt_scan)
+        }
+        AF_INET6 => {
+            let (payload_len, first_nh, pkt_cap_len) = {
+                let data = unsafe { (*md).data as usize };
+                let data_end = unsafe { (*md).data_end as usize };
+                let Some(ip6) = (unsafe { read_bytes(data, data_end, l3_off, 7) }) else {
+                    return false;
+                };
+                let pkt_cap_len = if data_end > data { data_end - data } else { 0 };
+                (u16::from_be_bytes([ip6[4], ip6[5]]), ip6[6], pkt_cap_len as u32)
+            };
+            if eh_class(first_nh) == EH_CLASS_TERMINAL {
+                xpf_global_host_screen_v6_verdict(pkt as *const ParsedPacket, 0, first_nh as u32)
+            } else {
+                let scan = scan_ipv6_ext_copy(md, l3_off as u16, payload_len, first_nh, pkt_cap_len);
+                xpf_global_host_screen_v6_verdict(pkt as *const ParsedPacket, scan, 1u32 << 8)
+            }
+        }
+        _ => return false,
+    };
+    if packed_verdict == 0 {
+        return false;
+    }
+    xpf_global_host_screen_policy(pkt as *const ParsedPacket, ifindex, packed_verdict) != 0
+}
+
 #[allow(private_interfaces)]
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub extern "C" fn xpf_global_host_screen_gate(
-    md: *mut xdp_md,
+pub extern "C" fn xpf_global_host_screen_policy(
     pkt: *const ParsedPacket,
     ifindex: u32,
+    packed_verdict: u32,
 ) -> u32 {
-    if pkt.is_null() {
+    if pkt.is_null() || packed_verdict == 0 {
         return 0;
     }
     let pkt_ref = unsafe { &*pkt };
-    let packed_verdict = match pkt_ref.addr_family {
-        AF_INET => xpf_global_host_screen_v4(md, pkt),
-        AF_INET6 => xpf_global_scan_ipv6_screen(md, pkt),
-        _ => return 0,
-    };
-    if packed_verdict == 0 {
-        return 0;
-    }
     let trips = (packed_verdict & 0xffff) as u16;
     let parse_err = (packed_verdict >> 16) != 0;
 

@@ -111,10 +111,13 @@ func TestShimHeadroomOutlinesStayOutlined14851(t *testing.T) {
 	for _, fn := range []string{
 		"try_xdp_userspace",
 		"binding_ready_slot",
+		"host_screen_gate",
+		"scan_ipv4_opts_copy",
+		"scan_ipv6_ext_copy",
 	} {
 		want := "#[inline(never)]\nfn " + fn + "("
 		if !strings.Contains(src, want) {
-			t.Errorf("#14851/#15645: %s lost its #[inline(never)] outline; re-inlining it re-spends verifier states at every call site (see the #14851/#15645 notes in lib.rs)", fn)
+			t.Errorf("#14851/#15645/#16009: %s lost its #[inline(never)] outline; re-inlining it re-spends verifier states at every call site (see the #14851/#15645/#16009 notes in lib.rs)", fn)
 		}
 	}
 	// #18324: these helpers are now BTF_FUNC_GLOBAL subprograms verified once
@@ -126,11 +129,11 @@ func TestShimHeadroomOutlinesStayOutlined14851(t *testing.T) {
 		"live_userspace_session_action",
 		"record_trace_packed",
 		"land_gate",
-		"host_screen_gate",
-		"host_screen_v4",
-		"scan_ipv4_opts",
-		"scan_ipv6_screen",
-		"scan_ipv6_step",
+		"host_screen_policy",
+		"host_screen_v4_verdict",
+		"host_screen_v6_verdict",
+		"scan_ipv4_opts_buf",
+		"scan_ipv6_step_buf",
 		"wg_zone_admits_packet",
 		"incr_branch_stat",
 	} {
@@ -138,5 +141,45 @@ func TestShimHeadroomOutlinesStayOutlined14851(t *testing.T) {
 		if !strings.Contains(src, want) {
 			t.Errorf("#14851/#15645/#18324: xpf_global_%s lost its #[inline(never)] BTF_FUNC_GLOBAL outline; re-inlining it re-spends verifier states at every call site", fn)
 		}
+	}
+}
+
+// #16009: No BTF_FUNC_GLOBAL subprogram (`pub extern "C" fn xpf_global_*`) may
+// accept `xdp_md` (`PTR_TO_CTX`) in its signature. Verifying `PTR_TO_CTX` across
+// a global subprogram boundary requires `/sys/kernel/btf/vmlinux`; kernels built
+// without `CONFIG_DEBUG_INFO_BTF` reject the program with
+// `btf_vmlinux is malformed` / `R1 type=ctx expected=fp`.
+func TestShimNoGlobalSubprogTakesXdpMd16009(t *testing.T) {
+	raw, err := os.ReadFile("../../userspace-xdp/src/lib.rs")
+	if err != nil {
+		t.Fatalf("read shim source: %v", err)
+	}
+	src := string(raw)
+	const prefix = `pub extern "C" fn xpf_global_`
+	offset := 0
+	found := 0
+	for {
+		idx := strings.Index(src[offset:], prefix)
+		if idx < 0 {
+			break
+		}
+		found++
+		sigStart := offset + idx
+		openParen := strings.IndexByte(src[sigStart:], '(')
+		if openParen < 0 {
+			t.Fatalf("malformed global fn signature at offset %d", sigStart)
+		}
+		closeParen := strings.IndexByte(src[sigStart+openParen:], ')')
+		if closeParen < 0 {
+			t.Fatalf("unterminated global fn signature at offset %d", sigStart)
+		}
+		sig := src[sigStart : sigStart+openParen+closeParen+1]
+		if strings.Contains(sig, "xdp_md") || strings.Contains(sig, "XdpContext") {
+			t.Errorf("#16009: BTF_FUNC_GLOBAL subprogram must not accept xdp_md/XdpContext (fails on non-BTF kernels with R1 type=ctx expected=fp): %s", sig)
+		}
+		offset = sigStart + openParen + closeParen + 1
+	}
+	if found == 0 {
+		t.Fatal("expected at least one xpf_global_* subprogram in userspace-xdp/src/lib.rs")
 	}
 }

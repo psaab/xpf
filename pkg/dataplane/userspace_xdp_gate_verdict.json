@@ -1,18 +1,18 @@
 {
   "schema_version": 3,
-  "verified_at": "2026-12-12T17:19:22.719660059Z",
-  "object_sha256": "eaa9852a97b6589e1dcbe1cafc7250277981e198684e403ed9d519bf004fd3d4",
-  "build_digest": "f7f670339d4ec18fce80e2a9c97e482aa7cf648a0a634a339b73cf6b5caba134",
+  "verified_at": "2026-12-12T21:29:33.123299668Z",
+  "object_sha256": "4f0cc6cd55b256fbf5ef5523909c8dd61edbea13a214c3b4f1f32b7ec11d28b8",
+  "build_digest": "f7c93ec8b77fba9f4467de187d747cd50b5fe911d007fb2e656f0fa5ca04b76b",
   "verdict": "PASS",
   "override_consumed": false,
-  "reason": "measured headroom 69.50% meets the 15.0% floor",
+  "reason": "measured headroom 68.85% meets the 15.0% floor",
   "stats": {
     "measured": true,
-    "processed_insns": 305011,
+    "processed_insns": 311521,
     "insn_limit": 1000000,
-    "headroom_pct": 69.4989,
+    "headroom_pct": 68.8479,
     "floor_pct": 15,
-    "slack_to_floor_insns": 544989
+    "slack_to_floor_insns": 538479
   },
   "provenance": {
     "toolchain": "nightly-2026-05-23",

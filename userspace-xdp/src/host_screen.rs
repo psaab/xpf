@@ -4,8 +4,9 @@
 //! the packet directly to the host kernel stack, bypassing worker screen stage
 //! 10 (`userspace-dp/src/screen/`). This `core`-only module implements the
 //! 1-for-1 stateless malformed-packet parity predicates and pure disposition
-//! logic shared between the BPF shim (`xpf_global_host_screen_gate` and its
-//! bounded L3/extension scanners) and the host-compiled Rust parity suite
+//! logic shared between the BPF shim (`host_screen_gate` /
+//! `xpf_global_host_screen_policy` and its bounded L3/extension scanners) and
+//! the host-compiled Rust parity suite
 //! (`userspace-dp/src/afxdp/frame/tests_shim_host_screen_16009.rs`).
 //!
 //! Nothing in here may depend on `aya`, on BPF maps, or on `std` so the exact
@@ -56,12 +57,12 @@ pub const HOST_SCREEN_POPULATED_SENTINEL_KEY: u32 = 0;
 #[allow(dead_code)]
 pub const HOST_SCREEN_POPULATED_SENTINEL_VAL: u16 = 1;
 
-/// Return bit flags for `scan_ipv4_options_raw` / `xpf_global_scan_ipv4_opts`.
+/// Return bit flags for `scan_ipv4_options_raw` / `scan_ipv4_opts`.
 pub const IPV4_OPT_SCAN_SOURCE_ROUTE: u32 = 1 << 0;
 pub const IPV4_OPT_SCAN_MALFORMED: u32 = 1 << 1;
 
 /// Packed `u64` return bit flags for `scan_ipv6_ext_chain_raw` /
-/// `xpf_global_scan_ipv6_screen`.
+/// `scan_ipv6_screen`.
 ///
 /// Layout:
 /// - bit  0: `V6_SCAN_IS_FRAGMENT`
@@ -248,17 +249,15 @@ pub fn host_malformed_disposition(
     HostScreenDisposition::Pass
 }
 
-#[inline(always)]
-unsafe fn read_byte_raw(data: usize, data_end: usize, offset: usize) -> Option<u8> {
-    let ptr = data + offset;
-    if ptr + 1 > data_end {
-        return None;
-    }
-    Some(unsafe { *(ptr as *const u8) })
-}
-
-/// Bounded IPv4 options TLV walk (`opt_len_total` in `1..=40`), matching
-/// `userspace-dp/src/screen/extract.rs:242-300` (#2973/#4543/#15947).
+/// Bounded IPv4 options TLV walk over a copied 40-byte stack buffer
+/// (`opt_len_total` in `1..=40`, `opt_avail` = captured option bytes available
+/// in `opts[..opt_avail]`), matching `userspace-dp/src/screen/extract.rs:242-300`
+/// (#2973/#4543/#15947).
+///
+/// Operating on a stack `[u8; 40]` buffer lets the BPF shim verify the 40-step
+/// TLV walk ONCE inside `BTF_FUNC_GLOBAL` `xpf_global_scan_ipv4_opts_buf` with
+/// zero `xdp_md` context argument (compatible with non-BTF kernels) and zero
+/// `BPF_JGE` packet-pointer bounds checks (compatible with Linux 7.0).
 ///
 /// Returns:
 /// - `0`: benign well-formed options
@@ -266,29 +265,19 @@ unsafe fn read_byte_raw(data: usize, data_end: usize, offset: usize) -> Option<u
 /// - `IPV4_OPT_SCAN_MALFORMED`: malformed TLV (missing length byte, length < 2,
 ///   LSRR/SSRR length < 3, or length overrunning the options region), even if a
 ///   valid LSRR/SSRR appeared earlier in the option list (#15947).
-///
-/// # Safety
-/// `data..data_end` must be a valid readable memory window.
 #[inline(always)]
-pub unsafe fn scan_ipv4_options_raw(
-    data: usize,
-    data_end: usize,
-    opt_start: usize,
-    opt_len_total: usize,
-) -> u32 {
-    if opt_start > 128 || opt_len_total == 0 || opt_len_total > 40 {
+pub fn scan_ipv4_options_buf(opts: &[u8; 40], opt_avail: usize, opt_len_total: usize) -> u32 {
+    if opt_len_total == 0 || opt_len_total > 40 {
         return 0;
     }
-    // Walk by strictly-increasing `pos` with no separate iteration counter `i`.
-    // Every non-breaking path advances `pos` by at least 1 (NOP=+1, TLV>=+2)
-    // and `pos < opt_len_total <= 40` guarantees termination in <= 40 steps
-    // while allowing BPF verifier state pruning across iterations.
+    let avail = if opt_avail > 40 { 40 } else { opt_avail };
     let mut pos: usize = 0;
     let mut saw_sr: u32 = 0;
     while pos < opt_len_total && pos < 40 {
-        let Some(kind) = (unsafe { read_byte_raw(data, data_end, opt_start + pos) }) else {
+        if pos >= avail {
             return IPV4_OPT_SCAN_MALFORMED;
-        };
+        }
+        let kind = opts[pos];
         if kind == IPOPT_EOOL {
             break;
         }
@@ -296,14 +285,10 @@ pub unsafe fn scan_ipv4_options_raw(
             pos += 1;
             continue;
         }
-        if pos + 1 >= opt_len_total {
+        if pos + 1 >= opt_len_total || pos + 1 >= avail {
             return IPV4_OPT_SCAN_MALFORMED;
         }
-        let Some(opt_len_byte) = (unsafe { read_byte_raw(data, data_end, opt_start + pos + 1) })
-        else {
-            return IPV4_OPT_SCAN_MALFORMED;
-        };
-        let opt_len = opt_len_byte as usize;
+        let opt_len = opts[pos + 1] as usize;
         let is_sr = (kind == IPOPT_LSRR || kind == IPOPT_SSRR) as usize;
         let min_len = 2 + is_sr;
         if opt_len < min_len || pos + opt_len > opt_len_total {
@@ -315,9 +300,37 @@ pub unsafe fn scan_ipv4_options_raw(
     saw_sr
 }
 
-/// Fixed-size, padding-free state passed across `xpf_global_scan_ipv6_step`
-/// so each IPv6 extension-header iteration is verified once independently by
-/// the kernel BPF verifier.
+/// Bounded IPv4 options TLV walk over a raw packet window (`opt_len_total` in
+/// `1..=40`), delegating to `scan_ipv4_options_buf` so host parity tests run
+/// the exact same TLV logic executed inside `xpf_global_scan_ipv4_opts_buf`.
+///
+/// # Safety
+/// `data..data_end` must be a valid readable memory window.
+#[allow(dead_code)]
+#[inline(always)]
+pub unsafe fn scan_ipv4_options_raw(
+    data: usize,
+    data_end: usize,
+    opt_start: usize,
+    opt_len_total: usize,
+) -> u32 {
+    if opt_start > 128 || opt_len_total == 0 || opt_len_total > 40 {
+        return 0;
+    }
+    let pkt_len = data_end.saturating_sub(data);
+    let avail = pkt_len.saturating_sub(opt_start).min(opt_len_total);
+    let mut buf = [0u8; 40];
+    let mut i = 0;
+    while i < avail {
+        buf[i] = unsafe { *((data + opt_start + i) as *const u8) };
+        i += 1;
+    }
+    scan_ipv4_options_buf(&buf, avail, opt_len_total)
+}
+
+/// Fixed-size, padding-free state passed across `xpf_global_scan_ipv6_step_buf`
+/// so each IPv6 extension-header iteration is verified once independently
+/// without taking `xdp_md`.
 ///
 /// `packed` carries the `V6_SCAN_*` bits in `0..48` plus the current
 /// next-header protocol byte in bits `56..64`.
@@ -364,13 +377,16 @@ impl V6ScanState {
     }
 }
 
-/// Execute ONE step of the IPv6 extension-header screen walk.
-/// Returns `1` if walking should continue, `0` if the walk terminated.
-///
-/// # Safety
-/// `data..data_end` must be a valid readable memory window.
+/// Execute ONE step of the IPv6 extension-header screen walk over an 8-byte
+/// header window `hdr[..avail]` copied from `st.offset` in a packet of length
+/// `pkt_cap_len`. Returns `1` if walking should continue, `0` if terminated.
 #[inline(always)]
-pub unsafe fn scan_ipv6_ext_step_raw(data: usize, data_end: usize, st: &mut V6ScanState) -> u32 {
+pub fn scan_ipv6_ext_step_hdr(
+    hdr: &[u8; 8],
+    avail: usize,
+    pkt_cap_len: usize,
+    st: &mut V6ScanState,
+) -> u32 {
     let l3_offset = st.l3_offset as usize;
     let offset = st.offset as usize;
     if l3_offset > 64 || offset > 32_768 {
@@ -390,18 +406,17 @@ pub unsafe fn scan_ipv6_ext_step_raw(data: usize, data_end: usize, st: &mut V6Sc
         | NEXTHDR_SHIM6
         | NEXTHDR_EXP1
         | NEXTHDR_EXP2 => {
-            let ptr = data + offset;
-            if ptr + 4 > data_end {
+            if avail < 4 {
                 return 0;
             }
-            let next_proto = unsafe { *(ptr as *const u8) };
-            let hdr_ext_len = unsafe { *((ptr + 1) as *const u8) };
-            let routing_type = unsafe { *((ptr + 2) as *const u8) };
+            let next_proto = hdr[0];
+            let hdr_ext_len = hdr[1];
+            let routing_type = hdr[2];
             let is_rh_sr =
                 ((protocol == NEXTHDR_ROUTING) & ((routing_type == 0) | (routing_type == 1)))
                     as u64;
             let next_off = offset + (((hdr_ext_len as usize) + 1) * 8);
-            if data + next_off > data_end {
+            if next_off > pkt_cap_len {
                 return 0;
             }
             st.packed = set_proto(st.packed | (is_rh_sr * V6_SCAN_SAW_SOURCE_ROUTE), next_proto);
@@ -409,14 +424,13 @@ pub unsafe fn scan_ipv6_ext_step_raw(data: usize, data_end: usize, st: &mut V6Sc
             1
         }
         NEXTHDR_AUTH => {
-            let ptr = data + offset;
-            if ptr + 2 > data_end {
+            if avail < 2 {
                 return 0;
             }
-            let next_proto = unsafe { *(ptr as *const u8) };
-            let ah_len = unsafe { *((ptr + 1) as *const u8) };
+            let next_proto = hdr[0];
+            let ah_len = hdr[1];
             let next_off = offset + (((ah_len as usize) + 2) * 4);
-            if data + next_off > data_end {
+            if next_off > pkt_cap_len {
                 return 0;
             }
             st.packed = set_proto(st.packed | V6_SCAN_AH_PRESENT, next_proto);
@@ -424,14 +438,11 @@ pub unsafe fn scan_ipv6_ext_step_raw(data: usize, data_end: usize, st: &mut V6Sc
             1
         }
         NEXTHDR_FRAGMENT => {
-            let ptr = data + offset;
-            if ptr + 8 > data_end {
+            if avail < 8 {
                 return 0;
             }
-            let next_proto = unsafe { *(ptr as *const u8) };
-            let b2 = unsafe { *((ptr + 2) as *const u8) };
-            let b3 = unsafe { *((ptr + 3) as *const u8) };
-            let word = u16::from_be_bytes([b2, b3]);
+            let next_proto = hdr[0];
+            let word = u16::from_be_bytes([hdr[2], hdr[3]]);
             let frag_off_bytes = word & 0xFFF8;
             let more = (word & 0x0001) != 0;
             let non_atomic = (frag_off_bytes != 0) | more;
@@ -463,10 +474,31 @@ pub unsafe fn scan_ipv6_ext_step_raw(data: usize, data_end: usize, st: &mut V6Sc
     }
 }
 
+/// Execute ONE step of the IPv6 extension-header screen walk over a raw packet
+/// window, delegating to `scan_ipv6_ext_step_hdr` so host parity tests execute
+/// the exact same step logic as `xpf_global_scan_ipv6_step_buf`.
+///
+/// # Safety
+/// `data..data_end` must be a valid readable memory window.
+#[allow(dead_code)]
+#[inline(always)]
+pub unsafe fn scan_ipv6_ext_step_raw(data: usize, data_end: usize, st: &mut V6ScanState) -> u32 {
+    let pkt_cap_len = data_end.saturating_sub(data);
+    let offset = st.offset as usize;
+    let avail = pkt_cap_len.saturating_sub(offset).min(8);
+    let mut hdr = [0u8; 8];
+    let mut i = 0;
+    while i < avail {
+        hdr[i] = unsafe { *((data + offset + i) as *const u8) };
+        i += 1;
+    }
+    scan_ipv6_ext_step_hdr(&hdr, avail, pkt_cap_len, st)
+}
+
 /// Bounded IPv6 extension-header screen scan (at most `MAX_IPV6_EXT_HDRS = 7`
 /// headers), matching `userspace-dp/src/screen/extract.rs:333-410`.
 /// Host tests execute this wrapper directly over the same `scan_ipv6_ext_step_raw`
-/// step function that `xpf_global_scan_ipv6_step` invokes in the kernel.
+/// step function that `scan_ipv6_step` invokes in the kernel.
 ///
 /// # Safety
 /// `data..data_end` must be a valid readable memory window.
