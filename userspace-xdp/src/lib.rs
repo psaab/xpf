@@ -1437,9 +1437,20 @@ fn write_userspace_meta(
 ///
 /// Both built an identical 40-byte `UserspaceSessionKey` and read the SAME map
 /// inline, so the verifier explored the key construction and the map read twice.
-#[inline(never)]
+#[inline(always)]
 fn session_action_for_key(key: &UserspaceSessionKey) -> u8 {
-    unsafe { USERSPACE_SESSIONS.get(key).copied() }.unwrap_or(0)
+    xpf_global_session_action_for_key(key as *const UserspaceSessionKey) as u8
+}
+
+#[allow(private_interfaces)]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn xpf_global_session_action_for_key(key: *const UserspaceSessionKey) -> u32 {
+    if key.is_null() {
+        return 0;
+    }
+    let key = unsafe { &*key };
+    unsafe { USERSPACE_SESSIONS.get(key).copied() }.unwrap_or(0) as u32
 }
 
 #[inline(always)]
@@ -1697,6 +1708,15 @@ fn binding_ready_slot(
     if (b.flags & USERSPACE_BINDING_READY) == 0 {
         return ((2u64) << 32) | (slot as u64);
     }
+    xpf_global_heartbeat_ready_for_slot(slot, heartbeat_timeout_ms)
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn xpf_global_heartbeat_ready_for_slot(
+    slot: u32,
+    heartbeat_timeout_ms: u32,
+) -> u64 {
     let Some(last_heartbeat) = USERSPACE_HEARTBEAT.get(slot) else {
         return ((3u64) << 32) | (slot as u64);
     };
@@ -1786,38 +1806,63 @@ fn userspace_ingress_metadata(ctx: &XdpContext) -> (u32, u8) {
     (ingress_ifindex, ingress_iface_flags)
 }
 
-#[inline(never)]
+#[inline(always)]
 fn lookup_ingress_iface_flags(ifindex: u32) -> u8 {
+    xpf_global_lookup_ingress_iface_flags(ifindex) as u8
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn xpf_global_lookup_ingress_iface_flags(ifindex: u32) -> u32 {
     if let Some(&v) = USERSPACE_INGRESS_IFACES_FAST.get(ifindex) {
         if v != 0 {
-            return v & !USERSPACE_INGRESS_IFACE_FAST_VALID;
+            return (v & !USERSPACE_INGRESS_IFACE_FAST_VALID) as u32;
         }
     }
     unsafe { USERSPACE_INGRESS_IFACES.get(&ifindex) }
         .copied()
-        .unwrap_or(0)
+        .unwrap_or(0) as u32
 }
 
-#[inline(never)]
+#[inline(always)]
 fn fast_transit_bypass_applies(ctrl_flags: u32, pkt: &ParsedPacket, wg_steer_candidate: bool) -> bool {
+    xpf_global_fast_transit_bypass_applies(
+        ctrl_flags,
+        pkt as *const ParsedPacket,
+        wg_steer_candidate as u32,
+    ) != 0
+}
+
+#[allow(private_interfaces)]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn xpf_global_fast_transit_bypass_applies(
+    ctrl_flags: u32,
+    pkt: *const ParsedPacket,
+    wg_steer_candidate: u32,
+) -> u32 {
+    if pkt.is_null() {
+        return 0;
+    }
     if (ctrl_flags & (USERSPACE_CTRL_FLAG_NO_PASS_TO_KERNEL | USERSPACE_CTRL_FLAG_TRACE))
         != USERSPACE_CTRL_FLAG_NO_PASS_TO_KERNEL
     {
-        return false;
+        return 0;
     }
-    if wg_steer_candidate {
-        return false;
+    if wg_steer_candidate != 0 {
+        return 0;
     }
+    let pkt = unsafe { &*pkt };
     if pkt.protocol != PROTO_TCP && pkt.protocol != PROTO_UDP {
-        return false;
+        return 0;
     }
     let Some(bloom) = USERSPACE_LOCAL_BLOOM.get(0) else {
-        return false;
+        return 0;
     };
     if bloom.populated == 0 {
-        return false;
+        return 0;
     }
-    !local_bloom::local_bloom_may_contain(&bloom.words, pkt.addr_family, &pkt.dst_addr)
+    (!local_bloom::local_bloom_may_contain(&bloom.words, pkt.addr_family, &pkt.dst_addr)) as u32
 }
 
 // #14842: resolve the routing domain per (ifindex, wire VLAN). Untagged
@@ -1825,10 +1870,21 @@ fn fast_transit_bypass_applies(ctrl_flags: u32, pkt: &ParsedPacket, wg_steer_can
 // matching the shim's existing VID-0 ownership semantics. Outlined
 // (#[inline(never)], the session_action_for_key precedent) so the verifier
 // explores the key construction and map read once, not per call site.
-#[inline(never)]
+#[inline(always)]
 fn ingress_domain_for(ingress_ifindex: u32, parsed: &ParsedPacket) -> u32 {
+    xpf_global_ingress_domain_for(ingress_ifindex, parsed as *const ParsedPacket)
+}
+
+#[allow(private_interfaces)]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn xpf_global_ingress_domain_for(ifindex: u32, parsed: *const ParsedPacket) -> u32 {
+    if parsed.is_null() {
+        return u32::MAX;
+    }
+    let parsed = unsafe { &*parsed };
     let key = UserspaceIngressDomainKey {
-        ifindex: ingress_ifindex,
+        ifindex,
         vlan_id: if parsed.vlan_present {
             parsed.vlan_id
         } else {
@@ -1852,24 +1908,40 @@ fn is_tagged_only_vid0_firewall_owned_destination(
         && is_firewall_owned_destination(pkt, domain)
 }
 
-#[inline(never)]
+#[inline(always)]
 fn is_firewall_owned_destination(pkt: &ParsedPacket, domain: u32) -> bool {
-    match pkt.addr_family {
-        AF_INET => {
-            is_local_destination(pkt, domain)
-                || unsafe { USERSPACE_INTERFACE_NAT_V4.get(&UserspaceInterfaceNatV4Key { domain, addr: pkt.dst_v4 }) }.is_some()
-        }
-        AF_INET6 => {
-            is_local_destination(pkt, domain)
-                || unsafe {
-                    USERSPACE_INTERFACE_NAT_V6.get(&UserspaceInterfaceNatV6Key {
-                        domain,
-                        addr: pkt.dst_addr,
-                    })
-                }
-                .is_some()
-        }
-        _ => false,
+    xpf_global_is_firewall_owned_destination(pkt as *const ParsedPacket, domain) != 0
+}
+
+#[allow(private_interfaces)]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn xpf_global_is_firewall_owned_destination(
+    pkt: *const ParsedPacket,
+    domain: u32,
+) -> u32 {
+    if pkt.is_null() {
+        return 0;
+    }
+    let pkt_ref = unsafe { &*pkt };
+    match pkt_ref.addr_family {
+        AF_INET => (xpf_global_is_local_destination(pkt, domain) != 0
+            || unsafe {
+                USERSPACE_INTERFACE_NAT_V4.get(&UserspaceInterfaceNatV4Key {
+                    domain,
+                    addr: pkt_ref.dst_v4,
+                })
+            }
+            .is_some()) as u32,
+        AF_INET6 => (xpf_global_is_local_destination(pkt, domain) != 0
+            || unsafe {
+                USERSPACE_INTERFACE_NAT_V6.get(&UserspaceInterfaceNatV6Key {
+                    domain,
+                    addr: pkt_ref.dst_addr,
+                })
+            }
+            .is_some()) as u32,
+        _ => 0,
     }
 }
 
@@ -1886,10 +1958,17 @@ fn pass_non_ip_l2_direct() -> u32 {
     xdp_action::XDP_PASS
 }
 
+#[inline(always)]
 fn pass_local_control(ctrl: &UserspaceCtrl, reason: u32) -> Result<u32, i64> {
-    incr_fallback_stat(reason);
-    incr_fallback_stat(USERSPACE_FALLBACK_REASON_PASS_TO_KERNEL);
-    Ok(cpumap_or_pass(ctrl))
+    Ok(xpf_global_pass_local_control_action(ctrl.flags, reason))
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn xpf_global_pass_local_control_action(ctrl_flags: u32, reason: u32) -> u32 {
+    xpf_global_incr_fallback_stat(reason);
+    xpf_global_incr_fallback_stat(USERSPACE_FALLBACK_REASON_PASS_TO_KERNEL);
+    xpf_global_cpumap_or_pass(ctrl_flags)
 }
 
 
@@ -2060,18 +2139,26 @@ fn is_degraded_local_or_control(
     gre_inner_pass
 }
 
+#[allow(dead_code)]
 #[inline(always)]
 fn is_strict_mode(ctrl: &UserspaceCtrl) -> bool {
     (ctrl.flags & USERSPACE_CTRL_FLAG_STRICT) != 0
 }
 
+#[inline(always)]
 fn drop_degraded_transit(ctrl: &UserspaceCtrl, reason: u32) -> Result<u32, i64> {
-    incr_fallback_stat(reason);
-    incr_fallback_stat(USERSPACE_FALLBACK_REASON_TRANSIT_DROP);
-    if is_strict_mode(ctrl) {
-        incr_fallback_stat(USERSPACE_FALLBACK_REASON_STRICT_DROP);
+    Ok(xpf_global_drop_degraded_transit_action(ctrl.flags, reason))
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn xpf_global_drop_degraded_transit_action(ctrl_flags: u32, reason: u32) -> u32 {
+    xpf_global_incr_fallback_stat(reason);
+    xpf_global_incr_fallback_stat(USERSPACE_FALLBACK_REASON_TRANSIT_DROP);
+    if (ctrl_flags & USERSPACE_CTRL_FLAG_STRICT) != 0 {
+        xpf_global_incr_fallback_stat(USERSPACE_FALLBACK_REASON_STRICT_DROP);
     }
-    Ok(xdp_action::XDP_DROP)
+    xdp_action::XDP_DROP
 }
 
 // #14851: outlined so the verifier explores the fallback-counter map
@@ -2084,6 +2171,12 @@ fn drop_degraded_transit(ctrl: &UserspaceCtrl, reason: u32) -> Result<u32, i64> 
 // re-measuring through cmd/shimverify.
 #[inline(never)]
 fn incr_fallback_stat(reason: u32) {
+    xpf_global_incr_fallback_stat(reason);
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn xpf_global_incr_fallback_stat(reason: u32) {
     if reason >= USERSPACE_FALLBACK_REASON_MAX {
         return;
     }
@@ -2104,6 +2197,12 @@ fn incr_fallback_stat(reason: u32) {
 // not re-inline without re-measuring through cmd/shimverify.
 #[inline(never)]
 fn incr_branch_stat(ctrl_flags: u32, arm: u32) {
+    xpf_global_incr_branch_stat(ctrl_flags, arm);
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn xpf_global_incr_branch_stat(ctrl_flags: u32, arm: u32) {
     if (ctrl_flags & USERSPACE_CTRL_FLAG_TRACE) == 0 || arm >= USERSPACE_BRANCH_ARM_MAX {
         return;
     }
@@ -2161,6 +2260,25 @@ fn record_trace_packed(
     stage_reason: u64,
     parsed: &ParsedPacket,
 ) {
+    xpf_global_record_trace_packed(
+        ctrl_flags,
+        ifindex_rx,
+        selected_slot,
+        stage_reason,
+        parsed as *const ParsedPacket,
+    );
+}
+
+#[allow(private_interfaces)]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn xpf_global_record_trace_packed(
+    ctrl_flags: u32,
+    ifindex_rx: u64,
+    selected_slot: u64,
+    stage_reason: u64,
+    parsed: *const ParsedPacket,
+) {
     // #4113 (F7): gate the BPF map insert on the TRACE flag UNCONDITIONALLY,
     // before unpacking any trace coordinates so non-traced calls return in 2 insns.
     // The previous `forced` bypass ran a per-packet bpf_ktime_get_ns + avalanche
@@ -2172,35 +2290,36 @@ fn record_trace_packed(
     // amplification. Degraded-path visibility for those stages is preserved by
     // the (F13 per-CPU) USERSPACE_FALLBACK_STATS counter, which the call sites
     // bump via incr_fallback_stat independently of this trace insert.
-    if (ctrl_flags & USERSPACE_CTRL_FLAG_TRACE) == 0 {
+    if (ctrl_flags & USERSPACE_CTRL_FLAG_TRACE) == 0 || parsed.is_null() {
         return;
     }
+    let parsed = unsafe { &*parsed };
     if matches!(parsed.protocol, PROTO_ICMP | PROTO_ICMPV6) {
         return;
     }
+    let seq = unsafe { bpf_ktime_get_ns() };
     let trace_ifindex = (ifindex_rx >> 32) as u32;
     let trace_rx_queue = ifindex_rx as u32;
     let trace_selected_queue = (selected_slot >> 32) as u32;
     let trace_slot = selected_slot as u32;
     let trace_stage = (stage_reason >> 32) as u32;
     let trace_reason = stage_reason as u32;
-    let value = UserspaceTraceValue {
-        seq: unsafe { bpf_ktime_get_ns() },
-        stage: trace_stage,
-        reason: trace_reason,
-        ingress_ifindex: trace_ifindex,
-        rx_queue_index: trace_rx_queue,
-        selected_queue: trace_selected_queue,
-        slot: trace_slot,
-        vlan_id: parsed.vlan_id,
-        addr_family: parsed.addr_family,
-        protocol: parsed.protocol,
-        tcp_flags: parsed.tcp_flags,
-        flow_src_port: parsed.flow_src_port,
-        flow_dst_port: parsed.flow_dst_port,
-        src_addr: parsed.src_addr,
-        dst_addr: parsed.dst_addr,
-    };
+    let mut value: UserspaceTraceValue = unsafe { mem::zeroed() };
+    value.seq = seq;
+    value.stage = trace_stage;
+    value.reason = trace_reason;
+    value.ingress_ifindex = trace_ifindex;
+    value.rx_queue_index = trace_rx_queue;
+    value.selected_queue = trace_selected_queue;
+    value.slot = trace_slot;
+    value.vlan_id = parsed.vlan_id;
+    value.addr_family = parsed.addr_family;
+    value.protocol = parsed.protocol;
+    value.tcp_flags = parsed.tcp_flags;
+    value.flow_src_port = parsed.flow_src_port;
+    value.flow_dst_port = parsed.flow_dst_port;
+    value.src_addr = parsed.src_addr;
+    value.dst_addr = parsed.dst_addr;
     // Keep the key in u32 for the BPF map, but avoid overlapping the two port
     // fields directly. Mix each component into a separate avalanche step so
     // distinct (src_port, dst_port) pairs do not alias trivially.
@@ -2213,8 +2332,15 @@ fn record_trace_packed(
 
 /// Deliver IP packets to the kernel via cpumap redirect when available on
 /// zero-copy AF_XDP paths. Falls back to XDP_PASS when cpumap is not enabled.
+#[inline(always)]
 fn cpumap_or_pass(ctrl: &UserspaceCtrl) -> u32 {
-    if (ctrl.flags & USERSPACE_CTRL_FLAG_CPUMAP) != 0 {
+    xpf_global_cpumap_or_pass(ctrl.flags)
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn xpf_global_cpumap_or_pass(ctrl_flags: u32) -> u32 {
+    if (ctrl_flags & USERSPACE_CTRL_FLAG_CPUMAP) != 0 {
         let cpu = unsafe { bpf_get_smp_processor_id() };
         if let Ok(action) = USERSPACE_CPUMAP.redirect(cpu, 0) {
             return action;
@@ -2223,8 +2349,18 @@ fn cpumap_or_pass(ctrl: &UserspaceCtrl) -> u32 {
     xdp_action::XDP_PASS
 }
 
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct ParsedPacket {
+    dst_v4: u32,
+    vlan_id: u16,
+    l3_offset: u16,
+    l4_offset: u16,
+    payload_offset: u16,
+    flow_src_port: u16,
+    flow_dst_port: u16,
+    src_addr: [u8; 16],
+    dst_addr: [u8; 16],
     // #8274: is this UDP datagram's first payload byte the WireGuard
     // TRANSPORT-DATA message type? Classified in `parse_l4`, where the offset
     // is still a freshly-validated local. A `bool` and not the byte: widening
@@ -2248,12 +2384,8 @@ struct ParsedPacket {
     // `is_degraded_local_or_control` fail closed even if a future producer
     // constructs such a packet instead of dropping it.
     unresolved_ipv6_ext_chain: bool,
-    vlan_id: u16,
     vlan_pcp: u8,
     vlan_present: bool,
-    l3_offset: u16,
-    l4_offset: u16,
-    payload_offset: u16,
     addr_family: u8,
     protocol: u8,
     // The IP header's real upper-layer protocol before #7494's non-first-
@@ -2262,15 +2394,15 @@ struct ParsedPacket {
     wire_protocol: u8,
     icmp_type: u8,
     tcp_flags: u8,
-    flow_src_port: u16,
-    flow_dst_port: u16,
     dscp: u8,
     // #15117: IPv6 hop limit (0 for IPv4); gates the NAT-external NDP arm.
     hop_limit: u8,
-    src_addr: [u8; 16],
-    dst_v4: u32,
-    dst_addr: [u8; 16],
+    // #18324: explicit tail padding so all 64 bytes are initialized when passed
+    // across a BTF_FUNC_GLOBAL subprogram boundary.
+    _pad: [u8; 3],
 }
+
+const _: [(); 64] = [(); mem::size_of::<ParsedPacket>()];
 
 /// #9888: is this post-unwrap ethertype a VLAN tag protocol identifier?
 ///
@@ -2460,6 +2592,7 @@ fn parse_ipv4(
         src_addr,
         dst_v4: ipv4_map_key([dst_bytes[0], dst_bytes[1], dst_bytes[2], dst_bytes[3]]),
         dst_addr,
+        _pad: [0; 3],
     })
 }
 
@@ -2597,6 +2730,7 @@ fn parse_ipv6(
         src_addr,
         dst_v4: 0,
         dst_addr,
+        _pad: [0; 3],
     })
 }
 
@@ -2606,45 +2740,93 @@ fn parse_ipv6(
 /// excluded local address, the exact configured WG listener owner-map tuple
 /// is the additional authority; a port-only match would shunt transit/DNAT UDP
 /// to the kernel and bypass the userspace policy engine.
-#[inline(never)]
+#[inline(always)]
 fn wg_steer_to_kernel_lazy(ctrl: &UserspaceCtrl, pkt: &ParsedPacket, ifindex: u32) -> bool {
-    if pkt.protocol != PROTO_UDP
-        || !wg_port_is_steered(pkt.flow_dst_port, &ctrl.wg_ports, ctrl.wg_port_count)
-    {
-        return false;
-    }
-    if pkt.udp_wg_transport_data {
-        return false;
-    }
-    let domain = ingress_domain_for(ifindex, pkt);
-    let local_destination =
-        is_local_destination(pkt, domain) || wg_zone_admits_packet(pkt, ifindex, false);
-    wg_steer_to_kernel_on_port_match(local_destination, pkt.udp_wg_transport_data)
+    xpf_global_wg_steer_to_kernel_lazy(
+        ctrl as *const UserspaceCtrl,
+        pkt as *const ParsedPacket,
+        ifindex,
+    ) != 0
 }
 
-fn wg_steer_to_kernel(ctrl: &UserspaceCtrl, pkt: &ParsedPacket, ingress_ifindex: u32, ingress_domain: u32) -> bool {
+#[allow(private_interfaces)]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn xpf_global_wg_steer_to_kernel_lazy(
+    ctrl: *const UserspaceCtrl,
+    pkt: *const ParsedPacket,
+    ifindex: u32,
+) -> u32 {
+    if ctrl.is_null() || pkt.is_null() {
+        return 0;
+    }
+    let ctrl_ref = unsafe { &*ctrl };
+    let pkt_ref = unsafe { &*pkt };
+    if pkt_ref.protocol != PROTO_UDP
+        || !wg_port_is_steered(pkt_ref.flow_dst_port, &ctrl_ref.wg_ports, ctrl_ref.wg_port_count)
+    {
+        return 0;
+    }
+    if pkt_ref.udp_wg_transport_data {
+        return 0;
+    }
+    let domain = xpf_global_ingress_domain_for(ifindex, pkt);
+    let local_destination = xpf_global_is_local_destination(pkt, domain) != 0
+        || xpf_global_wg_zone_admits_packet(pkt, ifindex, 0) != 0;
+    wg_steer_to_kernel_on_port_match(local_destination, pkt_ref.udp_wg_transport_data) as u32
+}
+
+#[inline(always)]
+fn wg_steer_to_kernel(
+    ctrl: &UserspaceCtrl,
+    pkt: &ParsedPacket,
+    ingress_ifindex: u32,
+    ingress_domain: u32,
+) -> bool {
+    xpf_global_wg_steer_to_kernel(
+        ctrl as *const UserspaceCtrl,
+        pkt as *const ParsedPacket,
+        ingress_ifindex,
+        ingress_domain,
+    ) != 0
+}
+
+#[allow(private_interfaces)]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn xpf_global_wg_steer_to_kernel(
+    ctrl: *const UserspaceCtrl,
+    pkt: *const ParsedPacket,
+    ifindex: u32,
+    ingress_domain: u32,
+) -> u32 {
+    if ctrl.is_null() || pkt.is_null() {
+        return 0;
+    }
+    let ctrl_ref = unsafe { &*ctrl };
+    let pkt_ref = unsafe { &*pkt };
     // Order is load-bearing (#1432, #9587): the UDP test first, then the
     // bounded set scan (register compares), and the destination checks last.
     // Nothing below runs for a packet that is not UDP to a steered port.
-    if pkt.protocol != PROTO_UDP
-        || !wg_port_is_steered(pkt.flow_dst_port, &ctrl.wg_ports, ctrl.wg_port_count)
+    if pkt_ref.protocol != PROTO_UDP
+        || !wg_port_is_steered(pkt_ref.flow_dst_port, &ctrl_ref.wg_ports, ctrl_ref.wg_port_count)
     {
-        return false;
+        return 0;
     }
     // #13085 (D6-10): transport data is never steered (`local && !transport`
     // in wg_steer_to_kernel_on_port_match), so skip the destination map
     // lookups entirely for it — they were evaluated on every WG
     // transport-data packet and discarded.
-    if pkt.udp_wg_transport_data {
-        return false;
+    if pkt_ref.udp_wg_transport_data {
+        return 0;
     }
     // Handshake/cookie records go to the kernel control socket; transport
     // data stays in the worker so its authenticated plaintext is policy
     // checked. The owner-map fallback is restricted to the exact configured
     // listener destination, ingress zone, and port.
-    let local_destination = is_local_destination(pkt, ingress_domain)
-        || wg_zone_admits_packet(pkt, ingress_ifindex, false);
-    wg_steer_to_kernel_on_port_match(local_destination, pkt.udp_wg_transport_data)
+    let local_destination = xpf_global_is_local_destination(pkt, ingress_domain) != 0
+        || xpf_global_wg_zone_admits_packet(pkt, ifindex, 0) != 0;
+    wg_steer_to_kernel_on_port_match(local_destination, pkt_ref.udp_wg_transport_data) as u32
 }
 
 fn should_fallback_early(pkt: &ParsedPacket) -> bool {
@@ -2698,11 +2880,22 @@ fn should_fallback_early(pkt: &ParsedPacket) -> bool {
 // re-measuring through cmd/shimverify.
 #[inline(never)]
 fn land_gate(pkt: &ParsedPacket, ingress_ifindex: u32) -> bool {
+    xpf_global_land_gate(pkt as *const ParsedPacket, ingress_ifindex) != 0
+}
+
+#[allow(private_interfaces)]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn xpf_global_land_gate(pkt: *const ParsedPacket, ifindex: u32) -> u32 {
+    if pkt.is_null() {
+        return 1;
+    }
+    let pkt = unsafe { &*pkt };
     if !is_land(&pkt.src_addr, &pkt.dst_addr) {
-        return false;
+        return 0;
     }
     let ingress_key = UserspaceWgIngressZoneKey {
-        ifindex: ingress_ifindex,
+        ifindex,
         vlan_id: if pkt.vlan_present {
             pkt.vlan_id
         } else {
@@ -2714,17 +2907,17 @@ fn land_gate(pkt: &ParsedPacket, ingress_ifindex: u32) -> bool {
         .copied()
         .unwrap_or(0);
     if zone_id == 0 {
-        return land_disposition(false, 0) == LandDisposition::Drop;
+        return (land_disposition(false, 0) == LandDisposition::Drop) as u32;
     }
     let screen_byte = (unsafe { USERSPACE_LAND_SCREEN.get(&zone_id) })
         .copied()
         .unwrap_or(0);
     match land_disposition(true, screen_byte) {
-        LandDisposition::Pass => false,
-        LandDisposition::Drop => true,
+        LandDisposition::Pass => 0,
+        LandDisposition::Drop => 1,
         LandDisposition::AlarmPass => {
-            incr_fallback_stat(USERSPACE_FALLBACK_REASON_LAND_ALARM);
-            false
+            xpf_global_incr_fallback_stat(USERSPACE_FALLBACK_REASON_LAND_ALARM);
+            0
         }
     }
 }
@@ -2740,16 +2933,35 @@ fn land_gate(pkt: &ParsedPacket, ingress_ifindex: u32) -> bool {
 // without re-measuring through cmd/shimverify.
 #[inline(never)]
 fn wg_zone_admits_packet(pkt: &ParsedPacket, ingress_ifindex: u32, listener_only: bool) -> bool {
-    let port = if listener_only {
+    xpf_global_wg_zone_admits_packet(
+        pkt as *const ParsedPacket,
+        ingress_ifindex,
+        listener_only as u32,
+    ) != 0
+}
+
+#[allow(private_interfaces)]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn xpf_global_wg_zone_admits_packet(
+    pkt: *const ParsedPacket,
+    ifindex: u32,
+    listener_only: u32,
+) -> u32 {
+    if pkt.is_null() {
+        return 0;
+    }
+    let pkt = unsafe { &*pkt };
+    let port = if listener_only != 0 {
         0
     } else {
         if pkt.protocol != PROTO_UDP || pkt.flow_dst_port == 0 {
-            return false;
+            return 0;
         }
         pkt.flow_dst_port
     };
     let ingress_key = UserspaceWgIngressZoneKey {
-        ifindex: ingress_ifindex,
+        ifindex,
         vlan_id: if pkt.vlan_present {
             pkt.vlan_id
         } else {
@@ -2758,10 +2970,10 @@ fn wg_zone_admits_packet(pkt: &ParsedPacket, ingress_ifindex: u32, listener_only
         reserved: 0,
     };
     let Some(zone_id) = (unsafe { USERSPACE_WG_INGRESS_ZONES.get(&ingress_key) }) else {
-        return false;
+        return 0;
     };
     if *zone_id == 0 {
-        return false;
+        return 0;
     }
     let admission_key = UserspaceWgAdmissionKey {
         zone_id: *zone_id,
@@ -2771,7 +2983,7 @@ fn wg_zone_admits_packet(pkt: &ParsedPacket, ingress_ifindex: u32, listener_only
         addr: pkt.dst_addr,
         reserved: [0; 2],
     };
-    unsafe { USERSPACE_WG_ZONE_ADMISSION.get(&admission_key) }.is_some()
+    unsafe { USERSPACE_WG_ZONE_ADMISSION.get(&admission_key) }.is_some() as u32
 }
 
 /// #16841: true when a hop-limit-0 IPv6 packet must be rejected at
@@ -2787,6 +2999,17 @@ fn zero_hop_limit_local_drop_shim(pkt: &ParsedPacket, ctrl_flags: u32) -> bool {
 
 #[inline(always)]
 fn is_local_destination(pkt: &ParsedPacket, domain: u32) -> bool {
+    xpf_global_is_local_destination(pkt as *const ParsedPacket, domain) != 0
+}
+
+#[allow(private_interfaces)]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn xpf_global_is_local_destination(pkt: *const ParsedPacket, domain: u32) -> u32 {
+    if pkt.is_null() {
+        return 0;
+    }
+    let pkt = unsafe { &*pkt };
     match pkt.addr_family {
         AF_INET => unsafe {
             USERSPACE_LOCAL_V4
@@ -2794,7 +3017,7 @@ fn is_local_destination(pkt: &ParsedPacket, domain: u32) -> bool {
                     domain,
                     addr: pkt.dst_v4,
                 })
-                .is_some()
+                .is_some() as u32
         },
         AF_INET6 => unsafe {
             USERSPACE_LOCAL_V6
@@ -2802,13 +3025,28 @@ fn is_local_destination(pkt: &ParsedPacket, domain: u32) -> bool {
                     domain,
                     addr: pkt.dst_addr,
                 })
-                .is_some()
+                .is_some() as u32
         },
-        _ => true,
+        _ => 1,
     }
 }
 
+#[inline(always)]
 fn is_icmp_to_interface_nat_local(pkt: &ParsedPacket, domain: u32) -> bool {
+    xpf_global_is_icmp_to_interface_nat_local(pkt as *const ParsedPacket, domain) != 0
+}
+
+#[allow(private_interfaces)]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn xpf_global_is_icmp_to_interface_nat_local(
+    pkt: *const ParsedPacket,
+    domain: u32,
+) -> u32 {
+    if pkt.is_null() {
+        return 0;
+    }
+    let pkt = unsafe { &*pkt };
     match pkt.addr_family {
         AF_INET => {
             // Echo reply (0) must reach the kernel for locally-originated
@@ -2816,18 +3054,29 @@ fn is_icmp_to_interface_nat_local(pkt: &ParsedPacket, domain: u32) -> bool {
             // Echo request (8) is also allowed here so inbound requests to
             // interface-local/NAT destinations are delivered to the kernel.
             if pkt.protocol != PROTO_ICMP || (pkt.icmp_type != 8 && pkt.icmp_type != 0) {
-                return false;
+                return 0;
             }
-            unsafe { USERSPACE_INTERFACE_NAT_V4.get(&UserspaceInterfaceNatV4Key { domain, addr: pkt.dst_v4 }) }.is_some()
+            unsafe {
+                USERSPACE_INTERFACE_NAT_V4.get(&UserspaceInterfaceNatV4Key {
+                    domain,
+                    addr: pkt.dst_v4,
+                })
+            }
+            .is_some() as u32
         }
         AF_INET6 => {
             if pkt.protocol != PROTO_ICMPV6 || (pkt.icmp_type != 128 && pkt.icmp_type != 129) {
-                return false;
+                return 0;
             }
-            unsafe { USERSPACE_INTERFACE_NAT_V6.get(&UserspaceInterfaceNatV6Key { domain, addr: pkt.dst_addr }) }
-                .is_some()
+            unsafe {
+                USERSPACE_INTERFACE_NAT_V6.get(&UserspaceInterfaceNatV6Key {
+                    domain,
+                    addr: pkt.dst_addr,
+                })
+            }
+            .is_some() as u32
         }
-        _ => false,
+        _ => 0,
     }
 }
 
@@ -2836,39 +3085,79 @@ fn is_icmp_to_interface_nat_local(pkt: &ParsedPacket, domain: u32) -> bool {
 // instead of at every caller. Largest single saving of the set.
 #[inline(never)]
 fn is_interface_nat_destination(pkt: &ParsedPacket, domain: u32) -> bool {
+    xpf_global_is_interface_nat_destination(pkt as *const ParsedPacket, domain) != 0
+}
+
+#[allow(private_interfaces)]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn xpf_global_is_interface_nat_destination(
+    pkt: *const ParsedPacket,
+    domain: u32,
+) -> u32 {
+    if pkt.is_null() {
+        return 0;
+    }
+    let pkt = unsafe { &*pkt };
     // ICMP errors (TTL Exceeded, Unreachable, etc.) to NAT addresses must NOT
     // be passed to the kernel — they need embedded-ICMP NAT reversal in the
     // userspace helper.  Return false so they fall through to XSK redirect.
     if pkt.protocol == PROTO_ICMP
         && (pkt.icmp_type == 3 || pkt.icmp_type == 11 || pkt.icmp_type == 4 || pkt.icmp_type == 12)
     {
-        return false;
+        return 0;
     }
     if pkt.protocol == PROTO_ICMPV6 && pkt.icmp_type >= 1 && pkt.icmp_type <= 4 {
-        return false;
+        return 0;
     }
     match pkt.addr_family {
-        AF_INET => unsafe { USERSPACE_INTERFACE_NAT_V4.get(&UserspaceInterfaceNatV4Key { domain, addr: pkt.dst_v4 }) }.is_some(),
-        AF_INET6 => {
-            unsafe { USERSPACE_INTERFACE_NAT_V6.get(&UserspaceInterfaceNatV6Key { domain, addr: pkt.dst_addr }) }
-                .is_some()
+        AF_INET => unsafe {
+            USERSPACE_INTERFACE_NAT_V4.get(&UserspaceInterfaceNatV4Key {
+                domain,
+                addr: pkt.dst_v4,
+            })
         }
-        _ => false,
+        .is_some() as u32,
+        AF_INET6 => unsafe {
+            USERSPACE_INTERFACE_NAT_V6.get(&UserspaceInterfaceNatV6Key {
+                domain,
+                addr: pkt.dst_addr,
+            })
+        }
+        .is_some() as u32,
+        _ => 0,
     }
 }
 
 // #16660: is this packet's destination a configured v6 proxy-NDP target
 // in this routing domain? IPv6-only by construction (the map has no v4
 // sibling); outlined like is_interface_nat_destination (#14851).
-#[inline(never)]
+#[inline(always)]
 fn is_proxy_ndp_destination(pkt: &ParsedPacket, domain: u32) -> bool {
+    xpf_global_is_proxy_ndp_destination(pkt as *const ParsedPacket, domain) != 0
+}
+
+#[allow(private_interfaces)]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn xpf_global_is_proxy_ndp_destination(
+    pkt: *const ParsedPacket,
+    domain: u32,
+) -> u32 {
+    if pkt.is_null() {
+        return 0;
+    }
+    let pkt = unsafe { &*pkt };
     match pkt.addr_family {
         AF_INET6 => unsafe {
             USERSPACE_PROXY_NDP_V6
-                .get(&UserspaceProxyNdpV6Key { domain, addr: pkt.dst_addr })
-                .is_some()
+                .get(&UserspaceProxyNdpV6Key {
+                    domain,
+                    addr: pkt.dst_addr,
+                })
+                .is_some() as u32
         },
-        _ => false,
+        _ => 0,
     }
 }
 
@@ -2876,6 +3165,17 @@ fn is_proxy_ndp_destination(pkt: &ParsedPacket, domain: u32) -> bool {
 // `session_action_for_key` shape for the live session map.
 #[inline(never)]
 fn live_userspace_session_action(pkt: &ParsedPacket) -> u8 {
+    xpf_global_live_userspace_session_action(pkt as *const ParsedPacket) as u8
+}
+
+#[allow(private_interfaces)]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn xpf_global_live_userspace_session_action(pkt: *const ParsedPacket) -> u32 {
+    if pkt.is_null() {
+        return 0;
+    }
+    let pkt = unsafe { &*pkt };
     let key = UserspaceSessionKey {
         addr_family: pkt.addr_family,
         protocol: pkt.protocol,
@@ -2885,7 +3185,7 @@ fn live_userspace_session_action(pkt: &ParsedPacket) -> u8 {
         src_addr: pkt.src_addr,
         dst_addr: pkt.dst_addr,
     };
-    unsafe { USERSPACE_SESSIONS.get(&key).copied() }.unwrap_or(0)
+    unsafe { USERSPACE_SESSIONS.get(&key).copied() }.unwrap_or(0) as u32
 }
 
 /// #9901 (F-075): the L4 tuple for a FIRST fragment, whose L4 header is
