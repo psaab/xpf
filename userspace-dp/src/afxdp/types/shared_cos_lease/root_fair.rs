@@ -865,7 +865,12 @@ impl SharedCoSRootLease {
         } else {
             None
         };
-        Self::from_parts(config, nonexact_fair)
+        let exact_fair = if shaping_rate_bytes > 0 {
+            Some(super::exact_fair::ExactOversubFairState::new())
+        } else {
+            None
+        };
+        Self::from_parts(config, nonexact_fair, exact_fair)
     }
 
     #[inline]

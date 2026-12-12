@@ -123,6 +123,7 @@ mod v8_undergrant_19031;
 mod concurrent_root_reserve_19073;
 mod consumable_exact_rate_19023;
 mod cos_25g_phase2;
+mod exact_oversub_fairness_19091;
 
 // #13065 (source finding D1-14) FAIL-ON-REVERT modularity guard: every
 // production .rs file at the top level of cos/queue_service/ must stay

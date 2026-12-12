@@ -1828,6 +1828,39 @@ set class-of-service interfaces <iface> unit <u>
   priority-low-min-share <bps>
 ```
 
+### Oversubscribed exact-class root sharing (#19091)
+
+Under `oversubscription-policy guarantee-rate <fraction>` (`fraction > 0`,
+shaped root `shaping_rate_bytes = S > 0`) when the active exact classes'
+configured `transmit_rate_bytes` ($R_i$) sum past $S$:
+
+1. **Phase 1 — Small-class honoring (preserved):** Ascending by $R_i$, classes
+   whose cumulative configured rate fits within `fraction × S` are honored at
+   $\min(R_i, \text{offered}_i, \text{worker\_tx\_cap}_i)$ (for example, `3G`
+   keeps `3.00 Gb/s` under a `25G` root at `fraction = 0.7`, even when colocated
+   with a large Phase-2 class on the same worker).
+2. **Phase 2 — Rate-proportional, placement-invariant, work-conserving sharing:**
+   Remaining active exact classes share
+   $S_{\text{rem}} = \max(0, S - \text{nonexact\_guarantees} - \sum_{k \in P_1} \text{actual}_k)$
+   in proportion to configured $R_i$, capped per class by
+   $\min(R_i, \text{offered}_i, \text{worker\_tx\_cap}_i)$, redistributing unused
+   share proportionally across uncapped peers (waterfill). For example, on a
+   `25G` root with `24G / 21G / 18G / 3G` exact classes and two `2G` non-exact
+   guarantees ($S_{\text{rem}} = 18\text{ Gb/s}$), Phase-2 classes split
+   $18\text{ Gb/s}$ as `6.86 / 6.00 / 5.14 Gb/s` (rather than `~6 / 6 / 6` per
+   worker); when `24G` is capped at `4 Gb/s`, `21G` and `18G` work-conserve the
+   remaining `14 Gb/s` proportionally (`7.54 : 6.46 Gb/s`).
+3. **Placement invariance:** Virtual-time weights are per exact class ($R_i$,
+   indexed by `queue_idx` in `SharedCoSRootLease`'s `ExactOversubFairState`),
+   never per worker. Splitting one class across multiple workers (e.g., `24G` on
+   `w0 + w1` vs `18G` on `w2`) or colocating multiple classes on one uncapped
+   worker yields the same class-weighted split.
+4. **Non-oversubscribed and `proportional` modes unchanged:** The two-tier WFQ
+   arbiter (`exact_oversub.rs` / `exact_fair.rs`) is inactive (zero atomic
+   overhead) whenever $\sum R_i \le S$, fewer than 2 contending Phase-2 classes
+   exist, `shaping_rate_bytes == 0`, or `shared_root_lease.is_none()`.
+   `proportional` mode is bit-for-bit unchanged.
+
 ### Aggregate push ceiling `C_phys` is the per-class denominator (#1578/#1614 §3.A)
 
 Let `C_phys` be the platform's push-direction RX→forward→TX delivery
@@ -2245,7 +2278,10 @@ Each carries a RED-on-revert unit test.
     which would otherwise spend it past the floor (Codex P2 on cycle 3).
     Codex's three findings are cells, RED at 5e1b3c55cc; the progress
     property is per exact class (it failed to see an exact class starved
-    while best-effort moved).
+    while best-effort moved). Under oversubscribed `guarantee-rate` mode,
+    how contending exact classes share the root credit left by Phase-1 small
+    classes and non-exact guarantees is governed by the two-tier exact WFQ
+    contract in "Oversubscribed exact-class root sharing (#19091)" above.
   - The floor is gated because an always-on floor taxed the no-demand case:
     beside an idle exact class at 12 KB, best-effort carried 1.68 Gb/s
     against master's 11.63 (R4 C3-2), and it lost 2.0–2.7 Gb/s at 24 KB.

@@ -15,6 +15,27 @@ pub(super) fn acquire_exact_visit_root(
     head_len: u64,
     now_ns: u64,
 ) -> Option<u64> {
+    acquire_exact_visit_root_capped(
+        root_tokens,
+        root_lease,
+        queue_tokens,
+        queued_bytes,
+        head_len,
+        None,
+        now_ns,
+    )
+}
+
+#[inline]
+pub(super) fn acquire_exact_visit_root_capped(
+    root_tokens: &mut u64,
+    root_lease: Option<&SharedCoSRootLease>,
+    queue_tokens: u64,
+    queued_bytes: u64,
+    head_len: u64,
+    max_root_need: Option<u64>,
+    now_ns: u64,
+) -> Option<u64> {
     if root_lease.is_none() {
         return Some(*root_tokens);
     }
@@ -24,10 +45,13 @@ pub(super) fn acquire_exact_visit_root(
     // Bound root acquisition to actual queue backlog (`queued_bytes`) as well
     // as own tokens and visit cap, so a lightly-queued exact class does not
     // hold tens of KiB of unused root credit hostage from peers during a batch.
-    let visit = queue_tokens
+    let mut visit = queue_tokens
         .min(queued_bytes)
         .min(cos_guarantee_visit_cap_bytes())
         .max(head_len);
+    if let Some(cap) = max_root_need {
+        visit = visit.min(cap).max(head_len);
+    }
     Some(acquire_root_for_batch(
         root_tokens,
         root_lease,

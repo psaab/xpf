@@ -31,6 +31,7 @@ use super::*;
 
 mod backlog;
 mod epoch;
+mod exact_fair;
 mod lease;
 mod root_fair;
 mod vtime;
@@ -44,6 +45,9 @@ pub(in crate::afxdp) use backlog::{
     EXACT_RECENT_RATE_STALE_NS, ExactConsumableEstimator, ExactDemandQueueMask,
     RECENT_QUEUE_MULTI, RECENT_QUEUE_NONE, RecentExactActivity, ResidualSurplusReservation,
     SharedCoSExactBacklog,
+};
+pub(in crate::afxdp) use exact_fair::{
+    EXACT_OVERSUB_FAIR_SLOTS, EXACT_WFQ_LAG_NS, EXACT_WFQ_STALE_NS,
 };
 #[cfg(test)]
 pub(in crate::afxdp) use lease::lease_cas_probe;

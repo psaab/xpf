@@ -56,6 +56,10 @@ pub(in crate::afxdp) struct SharedCoSRootLease {
     /// Flow-weighted 200 us epoch fair-share layer for non-exact traffic
     /// (`root_fair.rs`). Exact traffic stays completely unthrottled by this.
     pub(super) nonexact_fair: Option<super::root_fair::RootNonExactFairState>,
+    /// #19091: congestion-gated two-tier exact WFQ state for oversubscribed
+    /// `GuaranteeRate` exact classes (`exact_fair.rs`). Allocated once when
+    /// `shaping_rate_bytes > 0`; zero overhead when inactive.
+    pub(super) exact_fair: Option<super::exact_fair::ExactOversubFairState>,
 }
 
 // pub(super): named/field-reached by the co-located `tests` module and
@@ -1803,6 +1807,7 @@ impl SharedCoSRootLease {
     pub(super) fn from_parts(
         config: SharedCoSLeaseConfig,
         nonexact_fair: Option<super::root_fair::RootNonExactFairState>,
+        exact_fair: Option<super::exact_fair::ExactOversubFairState>,
     ) -> Self {
         Self {
             config,
@@ -1811,6 +1816,7 @@ impl SharedCoSRootLease {
                 last_refill_ns: AtomicU64::new(0),
             },
             nonexact_fair,
+            exact_fair,
         }
     }
 

@@ -99,7 +99,11 @@ pub(super) fn apply_phase1_waterfill_honor_refund(
 
 // Phase 1 epoch refill (#4408 Increment 3a, #1743 r2/r3).
 #[inline(always)]
-pub(super) fn refill_waterfill_epoch(root: &mut CoSInterfaceRuntime, now_ns: u64) {
+pub(super) fn refill_waterfill_epoch(
+    root: &mut CoSInterfaceRuntime,
+    now_ns: u64,
+    disable_non_oversub_fast_path: bool,
+) {
     let elapsed_since_refresh = now_ns.saturating_sub(root.waterfill_epoch_start_ns);
     let time_refresh = elapsed_since_refresh >= COS_GUARANTEE_VISIT_NS;
     let exhausted = root.waterfill_pass1_remaining_bytes == 0;
@@ -117,7 +121,8 @@ pub(super) fn refill_waterfill_epoch(root: &mut CoSInterfaceRuntime, now_ns: u64
                 * (COS_GUARANTEE_VISIT_NS as u128)
                 / 1_000_000_000u128) as u64;
             let nominal_pass1 = ((cap_per_epoch as f64) * frac).floor() as u64;
-            if waterfill_non_oversubscribed_fast_path_active(root) {
+            if !disable_non_oversub_fast_path && waterfill_non_oversubscribed_fast_path_active(root)
+            {
                 cap_per_epoch
             } else {
                 nominal_pass1

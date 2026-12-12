@@ -6,10 +6,11 @@
 // selector dispatch that calls into here lives in selectors.rs, the
 // settlement helpers in settle.rs. Pure code motion: no logic changed.
 
-use super::*;
+use super::exact_oversub::{ExactOversubPlan, waterfill_phase2_select_oversub};
 use super::waterfill_epoch::{
     refill_waterfill_epoch, waterfill_non_oversubscribed_fast_path_active,
 };
+use super::*;
 
 // #1614 A1: two-phase waterfill selector for `guarantee-rate`
 // oversubscription policy. Activated when the interface's
@@ -63,6 +64,8 @@ use super::waterfill_epoch::{
 pub(super) fn select_exact_cos_guarantee_queue_waterfill(
     root: &mut CoSInterfaceRuntime,
     queue_fast_path: &[WorkerCoSQueueFastPath],
+    shared_exact_backlog: Option<&SharedCoSExactBacklog>,
+    binding_slot: u32,
     now_ns: u64,
     lease_telemetry: &mut CoSQueueLeaseAcquireTelemetry,
 ) -> Option<ExactCoSQueueSelection> {
@@ -70,11 +73,12 @@ pub(super) fn select_exact_cos_guarantee_queue_waterfill(
     if queue_count == 0 || root.exact_queues_by_rate_ascending.is_empty() {
         return None;
     }
+    let oversub_plan = ExactOversubPlan::evaluate(root, shared_exact_backlog, binding_slot, now_ns);
     // Phase 1 epoch refill (#4408 Increment 3a). See
     // `refill_waterfill_epoch` for the two refill triggers, the
     // epoch-boundary gate on the honored bitset, and the #1743 r2/r3
     // ordering hazard that keeps that block atomic.
-    refill_waterfill_epoch(root, now_ns);
+    refill_waterfill_epoch(root, now_ns, oversub_plan.is_active());
     let ascending_len = root.exact_queues_by_rate_ascending.len();
     debug_assert_eq!(
         root.waterfill_honored_epoch_bits.len(),
@@ -91,19 +95,24 @@ pub(super) fn select_exact_cos_guarantee_queue_waterfill(
         lease_telemetry,
         queue_count,
         ascending_len,
+        &oversub_plan,
     ) {
         return Some(selection);
     }
-    // Phase 2: descending-rate residual walk (#4408 Increment 3b).
-    // `None` means nothing eligible; it is a genuine wrap only if
-    // no V_min-throttled queue is deferred this epoch.
+    // Phase 2: descending-rate residual walk (#4408 Increment 3b), or
+    // congestion-gated two-level WFQ when oversubscribed (#19091).
+    let mut deferred_by_oversub_wfq = false;
     if let Some(selection) = waterfill_phase2_select(
         root,
         queue_fast_path,
+        shared_exact_backlog,
+        binding_slot,
         now_ns,
         lease_telemetry,
         queue_count,
         ascending_len,
+        &oversub_plan,
+        &mut deferred_by_oversub_wfq,
     ) {
         return Some(selection);
     }
@@ -149,16 +158,21 @@ pub(super) fn select_exact_cos_guarantee_queue_waterfill(
                 lease_telemetry,
                 queue_count,
                 ascending_len,
+                &oversub_plan,
             ) {
                 return Some(selection);
             }
             if let Some(selection) = waterfill_phase2_select(
                 root,
                 queue_fast_path,
+                shared_exact_backlog,
+                binding_slot,
                 now_ns,
                 lease_telemetry,
                 queue_count,
                 ascending_len,
+                &oversub_plan,
+                &mut deferred_by_oversub_wfq,
             ) {
                 return Some(selection);
             }
@@ -166,6 +180,9 @@ pub(super) fn select_exact_cos_guarantee_queue_waterfill(
         if root.waterfill_v_min_skipped_epoch {
             return None;
         }
+    }
+    if deferred_by_oversub_wfq {
+        return None;
     }
     let had_honored_before_wrap = root.waterfill_honored_epoch_bits.iter().any(|&w| w != 0);
     root.waterfill_pass1_remaining_bytes = 0;
@@ -179,8 +196,11 @@ pub(super) fn select_exact_cos_guarantee_queue_waterfill(
     // drain opportunities to non-exact surplus and halve solo exact throughput).
     // Under oversubscription or transparent roots (and all unit tests pinning
     // the #6958 / #11680 Phase-2 wrap tail), keep returning `None`.
-    if had_honored_before_wrap && waterfill_non_oversubscribed_fast_path_active(root) {
-        refill_waterfill_epoch(root, now_ns);
+    if had_honored_before_wrap
+        && !oversub_plan.is_active()
+        && waterfill_non_oversubscribed_fast_path_active(root)
+    {
+        refill_waterfill_epoch(root, now_ns, false);
         if let Some(selection) = waterfill_phase1_select(
             root,
             queue_fast_path,
@@ -188,16 +208,21 @@ pub(super) fn select_exact_cos_guarantee_queue_waterfill(
             lease_telemetry,
             queue_count,
             ascending_len,
+            &oversub_plan,
         ) {
             return Some(selection);
         }
         if let Some(selection) = waterfill_phase2_select(
             root,
             queue_fast_path,
+            shared_exact_backlog,
+            binding_slot,
             now_ns,
             lease_telemetry,
             queue_count,
             ascending_len,
+            &oversub_plan,
+            &mut deferred_by_oversub_wfq,
         ) {
             return Some(selection);
         }
@@ -240,6 +265,7 @@ fn waterfill_phase1_select(
     lease_telemetry: &mut CoSQueueLeaseAcquireTelemetry,
     queue_count: usize,
     ascending_len: usize,
+    oversub_plan: &ExactOversubPlan,
 ) -> Option<ExactCoSQueueSelection> {
     let per_batch = cos_root_credit_per_batch(root);
     for i in 0..ascending_len {
@@ -264,8 +290,16 @@ fn waterfill_phase1_select(
         // Hoist the pure-config Phase-1 budget gate BEFORE `maybe_top_up_cos_queue_lease`
         // and `acquire_exact_visit_root` so a queue that cannot fit in Phase 1
         // breaks straight into Phase 2 without a duplicate v8/root acquire.
+        // Under #19091 active oversubscription WFQ, global Phase-1 membership is
+        // already verified (`sum(P1) <= fraction * shaping_rate`) and each
+        // Phase-1 class is metered by its own exact token bucket/v8 ClassCap,
+        // so do not cap it to a single per-batch `C` visit per 200 us epoch
+        // when colocated with a Phase-2 class.
+        let oversub_active = oversub_plan.is_active();
         let quantum = cos_guarantee_quantum_bytes(queue);
-        if quantum > root.waterfill_pass1_remaining_bytes {
+        if oversub_plan.is_phase2_overflow(queue_idx)
+            || (!oversub_active && quantum > root.waterfill_pass1_remaining_bytes)
+        {
             root.waterfill_phase1_budget_breaks =
                 root.waterfill_phase1_budget_breaks.wrapping_add(1);
             break;
@@ -281,7 +315,7 @@ fn waterfill_phase1_select(
             CoSPendingTxItem::Prepared(_) => ExactCoSQueueKind::Prepared,
         };
         let phase1_cost = quantum.max(head_len);
-        if phase1_cost > root.waterfill_pass1_remaining_bytes {
+        if !oversub_active && phase1_cost > root.waterfill_pass1_remaining_bytes {
             root.waterfill_phase1_budget_breaks =
                 root.waterfill_phase1_budget_breaks.wrapping_add(1);
             break;
@@ -312,6 +346,7 @@ fn waterfill_phase1_select(
             head_len,
             now_ns,
         );
+        oversub_plan.clear_spare_if_congested(root.shared_root_lease.as_deref(), now_ns);
         if let Some(wake_root_tokens) = wake_root_tokens
             && root.tokens < head_len
         {
@@ -378,15 +413,26 @@ fn waterfill_phase1_select(
             .min(cos_guarantee_visit_cap_bytes())
             .max(head_len);
         // Phase 1 honor: consume the budget, mark honored, return.
-        root.waterfill_pass1_remaining_bytes = root
-            .waterfill_pass1_remaining_bytes
-            .saturating_sub(phase1_cost);
-        // #1732: mark this queue honored for the rest of the epoch by its
-        // ASCENDING-VEC ORDINAL `i` (persists into later selector calls; both
-        // phases skip it). The pre-sized word vector covers all ordinals.
-        let word = i / u64::BITS as usize;
-        let bit = i % u64::BITS as usize;
-        root.waterfill_honored_epoch_bits[word] |= 1u64 << bit;
+        let phase1_honor = if oversub_active {
+            None
+        } else {
+            root.waterfill_pass1_remaining_bytes = root
+                .waterfill_pass1_remaining_bytes
+                .saturating_sub(phase1_cost);
+            // #1732: mark this queue honored for the rest of the epoch by its
+            // ASCENDING-VEC ORDINAL `i` (persists into later selector calls; both
+            // phases skip it). The pre-sized word vector covers all ordinals.
+            let word = i / u64::BITS as usize;
+            let bit = i % u64::BITS as usize;
+            root.waterfill_honored_epoch_bits[word] |= 1u64 << bit;
+            // hb166 T-2: carry the epoch honor just committed above
+            // (budget debit, honored bit) so the service wrapper can REFUND
+            // it if this queue transmits zero bytes.
+            Some(Phase1HonorRefund {
+                cost_bytes: phase1_cost,
+                bit_ordinal: i,
+            })
+        };
         root.exact_guarantee_rr = (queue_idx + 1) % queue_count;
         // #1628 site 4: Phase-1 honor admission. `head` already dropped
         // (kind hoisted above), so this `&mut queue` write compiles.
@@ -401,15 +447,9 @@ fn waterfill_phase1_select(
             queue_idx,
             secondary_budget: send_budget,
             kind,
-            // hb166 T-2: carry the epoch honor just committed above
-            // (budget debit at `:1104`, honored bit at `:1112`) so the
-            // service wrapper can REFUND it if this queue transmits zero
-            // bytes. `cost_bytes` is always debited; the matching ordinal is
-            // captured so a zero-TX refund clears the same honor bit.
-            phase1_honor: Some(Phase1HonorRefund {
-                cost_bytes: phase1_cost,
-                bit_ordinal: i,
-            }),
+            phase1_honor,
+            wfq_spare: false,
+            wfq_rebase_floor_ns: 0,
         });
     }
     None
@@ -435,14 +475,33 @@ fn waterfill_phase1_select(
 // same-module keeps the post-inline IR the shape it was (plan §2d); no
 // coldness claim is made or needed.
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn waterfill_phase2_select(
     root: &mut CoSInterfaceRuntime,
     queue_fast_path: &[WorkerCoSQueueFastPath],
+    shared_exact_backlog: Option<&SharedCoSExactBacklog>,
+    binding_slot: u32,
     now_ns: u64,
     lease_telemetry: &mut CoSQueueLeaseAcquireTelemetry,
     queue_count: usize,
     ascending_len: usize,
+    oversub_plan: &ExactOversubPlan,
+    deferred_by_oversub_wfq: &mut bool,
 ) -> Option<ExactCoSQueueSelection> {
+    if oversub_plan.is_active() {
+        return waterfill_phase2_select_oversub(
+            root,
+            queue_fast_path,
+            shared_exact_backlog,
+            binding_slot,
+            now_ns,
+            lease_telemetry,
+            queue_count,
+            ascending_len,
+            oversub_plan,
+            deferred_by_oversub_wfq,
+        );
+    }
     let per_batch = cos_root_credit_per_batch(root);
     let mut phase2_idx = root.waterfill_phase2_cursor;
     if phase2_idx >= ascending_len {
@@ -522,6 +581,7 @@ fn waterfill_phase2_select(
             head_len,
             now_ns,
         );
+        oversub_plan.clear_spare_if_congested(root.shared_root_lease.as_deref(), now_ns);
         if let Some(wake_root_tokens) = wake_root_tokens
             && root.tokens < head_len
         {
@@ -631,6 +691,8 @@ fn waterfill_phase2_select(
             // Phase 2 debits no Phase-1 budget and sets no honored bit, so
             // a zero-byte TX here loses nothing — nothing to refund.
             phase1_honor: None,
+            wfq_spare: false,
+            wfq_rebase_floor_ns: 0,
         });
     }
     None

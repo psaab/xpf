@@ -7,10 +7,11 @@ use crate::session::PMechWaiterRef;
 mod shared_cos_lease;
 pub(super) use shared_cos_lease::{
     AcquireV8ShortfallCause, CONSUMABLE_RATE_COLD_START, CONSUMABLE_RATE_WARMING,
-    EXACT_CONSUMABLE_MAX_GAP_NS, EXACT_RECENT_RATE_STALE_NS, ExactConsumableEstimator,
-    ExactDemandQueueMask, RECENT_QUEUE_MULTI, RECENT_QUEUE_NONE, RecentExactActivity,
-    ResidualSurplusReservation, SharedCoSExactBacklog, SharedCoSQueueLease,
-    SharedCoSQueueVtimeFloor, SharedCoSRootLease, V8RateMode,
+    EXACT_CONSUMABLE_MAX_GAP_NS, EXACT_OVERSUB_FAIR_SLOTS, EXACT_RECENT_RATE_STALE_NS,
+    EXACT_WFQ_LAG_NS, EXACT_WFQ_STALE_NS, ExactConsumableEstimator, ExactDemandQueueMask,
+    RECENT_QUEUE_MULTI, RECENT_QUEUE_NONE, RecentExactActivity, ResidualSurplusReservation,
+    SharedCoSExactBacklog, SharedCoSQueueLease, SharedCoSQueueVtimeFloor, SharedCoSRootLease,
+    V8RateMode,
 };
 #[cfg(test)]
 pub(super) use shared_cos_lease::lease_cas_probe;

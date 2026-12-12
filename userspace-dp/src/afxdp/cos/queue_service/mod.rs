@@ -59,6 +59,9 @@ pub(in crate::afxdp) use drain::{
     drain_exact_local_fifo_items_to_scratch, drain_exact_local_items_to_scratch_flow_fair,
     drain_exact_prepared_fifo_items_to_scratch, drain_exact_prepared_items_to_scratch_flow_fair,
 };
+use drain::pop_committed_flow_bucket;
+mod exact_oversub;
+use exact_oversub::record_exact_oversub_commit;
 
 // #1035 P3 / #18803: service stage of the queue service pipeline (the four
 // service_exact_*_queue_direct fns) split into local (`service.rs`) and
@@ -67,8 +70,12 @@ pub(in crate::afxdp) use drain::{
 // `submit_prepared.rs`.
 mod service;
 mod service_prepared;
+#[cfg(test)]
 use service::service_exact_local_queue_direct;
+use service::service_exact_local_queue_direct_with_wfq;
+#[cfg(test)]
 use service_prepared::service_exact_prepared_queue_direct;
+use service_prepared::service_exact_prepared_queue_direct_with_wfq;
 
 // #1331: per-variant submit handlers split into flat sibling files,
 // mirroring drain.rs / service.rs. submit_cos_batch below stays a
@@ -111,8 +118,10 @@ use residual::residual_rate_and_burst;
 
 use selectors::{
     SurplusPass, exact_builder_head, nonexact_builder_head, select_cos_surplus_batch_filtered,
-    select_exact_cos_guarantee_queue_with_lease_telemetry,
+    select_exact_cos_guarantee_queue_with_context,
 };
+#[cfg(test)]
+use selectors::select_exact_cos_guarantee_queue_with_lease_telemetry;
 #[cfg(test)]
 pub(in crate::afxdp) use settle::{
     estimate_cos_queue_wakeup_tick as estimate_cos_queue_wakeup_tick_for_test,
@@ -241,6 +250,12 @@ pub(in crate::afxdp) struct ExactCoSQueueSelection {
     /// `None` for fast-path, Phase-2, and legacy-RR selections (which set
     /// no honor bit and debit no budget), so they refund nothing.
     phase1_honor: Option<Phase1HonorRefund>,
+    /// #19091: true when selected in waiting-tier spare-root mode (commits
+    /// advance `spare_vtime_ns` only, leaving primary `vtime_ns` untouched).
+    pub(in crate::afxdp) wfq_spare: bool,
+    /// #19091: rebase floor (`global_v_min` or `waiting_spare_v_min`, >= 1)
+    /// when oversubscription WFQ is active for this selection; 0 when inactive.
+    pub(in crate::afxdp) wfq_rebase_floor_ns: u64,
 }
 
 /// hb166 T-2: the Phase-1 waterfill honor to refund on a zero-byte-TX
@@ -691,16 +706,16 @@ fn service_exact_guarantee_queue_direct_with_info(
     // per queue, then allow non-exact queues (and other interfaces) to run.
     for _ in 0..binding.cos.cos_interfaces.get(&root_ifindex)?.queues.len() {
         let selection = {
-            let queue_fast_path = binding
-                .cos
-                .cos_fast_interfaces
-                .get(&root_ifindex)?
-                .queue_fast_path
-                .as_slice();
+            let iface_fast = binding.cos.cos_fast_interfaces.get(&root_ifindex)?;
+            let queue_fast_path = iface_fast.queue_fast_path.as_slice();
+            let shared_exact_backlog = iface_fast.shared_exact_backlog.as_deref();
+            let binding_slot = binding.slot;
             let root = binding.cos.cos_interfaces.get_mut(&root_ifindex)?;
-            select_exact_cos_guarantee_queue_with_lease_telemetry(
+            select_exact_cos_guarantee_queue_with_context(
                 root,
                 queue_fast_path,
+                shared_exact_backlog,
+                binding_slot,
                 now_ns,
                 lease_telemetry,
             )?
@@ -713,19 +728,23 @@ fn service_exact_guarantee_queue_direct_with_info(
             .map(|queue| queue.queue_id());
 
         let outcome = match selection.kind {
-            ExactCoSQueueKind::Local => service_exact_local_queue_direct(
+            ExactCoSQueueKind::Local => service_exact_local_queue_direct_with_wfq(
                 binding,
                 root_ifindex,
                 selection.queue_idx,
                 selection.secondary_budget,
+                selection.wfq_spare,
+                selection.wfq_rebase_floor_ns,
                 now_ns,
                 shared_recycles,
             ),
-            ExactCoSQueueKind::Prepared => service_exact_prepared_queue_direct(
+            ExactCoSQueueKind::Prepared => service_exact_prepared_queue_direct_with_wfq(
                 binding,
                 root_ifindex,
                 selection.queue_idx,
                 selection.secondary_budget,
+                selection.wfq_spare,
+                selection.wfq_rebase_floor_ns,
                 now_ns,
                 shared_recycles,
             ),
@@ -768,21 +787,6 @@ fn service_exact_guarantee_queue_direct_with_info(
         }
     }
     None
-}
-
-#[inline]
-pub(super) fn pop_committed_flow_bucket(
-    ff: &mut crate::afxdp::types::FlowFairState,
-    flow_hash_seed: u64,
-    flow_key: Option<&crate::session::SessionKey>,
-) -> u16 {
-    let bucket = ff
-        .pop_snapshot_stack
-        .pop()
-        .map(|snap| snap.bucket)
-        .unwrap_or_else(|| cos_flow_bucket_index(flow_hash_seed, flow_key) as u16);
-    debug_assert_eq!(bucket, cos_flow_bucket_index(flow_hash_seed, flow_key) as u16);
-    bucket
 }
 
 #[cfg(test)]

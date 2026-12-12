@@ -589,3 +589,18 @@ pub(in crate::afxdp) fn drain_exact_prepared_items_to_scratch_flow_fair(
 
     ExactCoSScratchBuild::Ready
 }
+
+#[inline]
+pub(super) fn pop_committed_flow_bucket(
+    ff: &mut crate::afxdp::types::FlowFairState,
+    flow_hash_seed: u64,
+    flow_key: Option<&crate::session::SessionKey>,
+) -> u16 {
+    let bucket = ff
+        .pop_snapshot_stack
+        .pop()
+        .map(|snap| snap.bucket)
+        .unwrap_or_else(|| cos_flow_bucket_index(flow_hash_seed, flow_key) as u16);
+    debug_assert_eq!(bucket, cos_flow_bucket_index(flow_hash_seed, flow_key) as u16);
+    bucket
+}

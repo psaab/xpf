@@ -8,12 +8,37 @@ use super::*;
 // flow-fair) exact-queue variants; the local variants live in
 // `service.rs`.
 
+#[cfg(test)]
 #[inline]
 pub(super) fn service_exact_prepared_queue_direct(
     binding: &mut BindingWorker,
     root_ifindex: i32,
     queue_idx: usize,
     secondary_budget: u64,
+    now_ns: u64,
+    shared_recycles: &mut Vec<(u32, u64)>,
+) -> ExactServiceOutcome {
+    service_exact_prepared_queue_direct_with_wfq(
+        binding,
+        root_ifindex,
+        queue_idx,
+        secondary_budget,
+        false,
+        0,
+        now_ns,
+        shared_recycles,
+    )
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn service_exact_prepared_queue_direct_with_wfq(
+    binding: &mut BindingWorker,
+    root_ifindex: i32,
+    queue_idx: usize,
+    secondary_budget: u64,
+    wfq_spare: bool,
+    wfq_rebase_floor_ns: u64,
     now_ns: u64,
     shared_recycles: &mut Vec<(u32, u64)>,
 ) -> ExactServiceOutcome {
@@ -30,6 +55,8 @@ pub(super) fn service_exact_prepared_queue_direct(
             root_ifindex,
             queue_idx,
             secondary_budget,
+            wfq_spare,
+            wfq_rebase_floor_ns,
             now_ns,
             shared_recycles,
         );
@@ -236,6 +263,15 @@ pub(super) fn service_exact_prepared_queue_direct(
         sent_bytes,
         now_ns,
     );
+    record_exact_oversub_commit(
+        &binding.cos,
+        root_ifindex,
+        queue_idx,
+        sent_bytes,
+        wfq_spare,
+        wfq_rebase_floor_ns,
+        now_ns,
+    );
     maybe_wake_tx_or_defer_fields(
         &binding.live,
         &binding.xsk,
@@ -248,11 +284,14 @@ pub(super) fn service_exact_prepared_queue_direct(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn service_exact_prepared_queue_direct_flow_fair(
     binding: &mut BindingWorker,
     root_ifindex: i32,
     queue_idx: usize,
     secondary_budget: u64,
+    wfq_spare: bool,
+    wfq_rebase_floor_ns: u64,
     now_ns: u64,
     shared_recycles: &mut Vec<(u32, u64)>,
 ) -> ExactServiceOutcome {
@@ -485,6 +524,15 @@ fn service_exact_prepared_queue_direct_flow_fair(
         root_ifindex,
         queue_idx,
         sent_bytes,
+        now_ns,
+    );
+    record_exact_oversub_commit(
+        &binding.cos,
+        root_ifindex,
+        queue_idx,
+        sent_bytes,
+        wfq_spare,
+        wfq_rebase_floor_ns,
         now_ns,
     );
     maybe_wake_tx_or_defer_fields(

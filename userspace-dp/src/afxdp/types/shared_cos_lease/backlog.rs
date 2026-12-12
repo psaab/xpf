@@ -261,6 +261,19 @@ impl ExactDemandQueueMask {
         self.0[0] as u16
     }
 
+    /// #19091: construct a mask from a low-16 queue bitmask (`0..16`).
+    #[inline]
+    pub(in crate::afxdp) const fn from_low16(mask_lo16: u16) -> Self {
+        Self([mask_lo16 as u64, 0, 0, 0])
+    }
+
+    /// #19091: lowest 64 queue bits (indices 0..64) for O(popcount) iteration
+    /// over `ExactOversubFairState`'s 64-slot table.
+    #[inline]
+    pub(in crate::afxdp) const fn low64(self) -> u64 {
+        self.0[0]
+    }
+
     #[inline]
     fn from_words(words: [u64; EXACT_DEMAND_MASK_WORDS]) -> Self {
         Self(words)
@@ -615,6 +628,43 @@ impl SharedCoSExactBacklog {
                 }
             }
         }
+    }
+
+    /// #19091: single-pass read-only scan of all peer slots returning
+    /// `(peer_demand_mask, peer_recent_mask)` at `now_ns`. Reads only fields
+    /// already on each peer's 64-byte `PaddedBacklogSlot` cache line (zero
+    /// struct change, zero extra cache misses).
+    #[inline]
+    pub(in crate::afxdp) fn peer_exact_demand_and_recent_masks(
+        &self,
+        binding_slot: u32,
+        now_ns: u64,
+    ) -> (ExactDemandQueueMask, ExactDemandQueueMask) {
+        let mut demand = ExactDemandQueueMask::EMPTY;
+        let mut recent = ExactDemandQueueMask::EMPTY;
+        for (idx, slot) in self.worker_bytes.iter().enumerate() {
+            if idx == binding_slot as usize {
+                continue;
+            }
+            let slot_demand = ExactDemandQueueMask::from_words(std::array::from_fn(|word| {
+                slot.demand_queue_mask[word].load(Ordering::Acquire)
+            }));
+            demand = demand | slot_demand;
+            let ts_and_mask = slot.recent_exact_ts_and_mask.load(Ordering::Acquire);
+            if ts_and_mask != 0 {
+                let rate_and_qid = slot.recent_exact_rate_and_qid.load(Ordering::Relaxed);
+                if let Some(activity) =
+                    decode_recent_exact_activity(ts_and_mask, rate_and_qid, now_ns)
+                {
+                    if let Some(qid) = activity.single_queue_idx {
+                        recent = recent.with_queue(qid);
+                    } else if activity.multi_mask_lo16 != 0 {
+                        recent = recent | ExactDemandQueueMask::from_low16(activity.multi_mask_lo16);
+                    }
+                }
+            }
+        }
+        (demand, recent)
     }
 
     #[cfg(test)]

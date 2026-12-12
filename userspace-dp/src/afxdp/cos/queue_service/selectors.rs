@@ -192,6 +192,25 @@ pub(super) fn select_exact_cos_guarantee_queue_with_lease_telemetry(
     now_ns: u64,
     lease_telemetry: &mut CoSQueueLeaseAcquireTelemetry,
 ) -> Option<ExactCoSQueueSelection> {
+    select_exact_cos_guarantee_queue_with_context(
+        root,
+        queue_fast_path,
+        None,
+        0,
+        now_ns,
+        lease_telemetry,
+    )
+}
+
+#[inline]
+pub(super) fn select_exact_cos_guarantee_queue_with_context(
+    root: &mut CoSInterfaceRuntime,
+    queue_fast_path: &[WorkerCoSQueueFastPath],
+    shared_exact_backlog: Option<&SharedCoSExactBacklog>,
+    binding_slot: u32,
+    now_ns: u64,
+    lease_telemetry: &mut CoSQueueLeaseAcquireTelemetry,
+) -> Option<ExactCoSQueueSelection> {
     // #1614 A1: in GuaranteeRate mode (operator opt-in), dispatch to
     // the small-first waterfill selector. The default Proportional
     // mode falls through to the legacy round-robin selector below.
@@ -213,6 +232,8 @@ pub(super) fn select_exact_cos_guarantee_queue_with_lease_telemetry(
         return select_exact_cos_guarantee_queue_waterfill(
             root,
             queue_fast_path,
+            shared_exact_backlog,
+            binding_slot,
             now_ns,
             lease_telemetry,
         );
@@ -372,6 +393,8 @@ pub(super) fn select_exact_cos_guarantee_queue_with_lease_telemetry(
             // Legacy Proportional RR selector: no Phase-1 waterfill honor
             // to refund (it debits no budget and sets no honored bit).
             phase1_honor: None,
+            wfq_spare: false,
+            wfq_rebase_floor_ns: 0,
         });
     }
     None
