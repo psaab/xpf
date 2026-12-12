@@ -1245,6 +1245,74 @@ impl SharedL3ReverseCounts {
     }
 }
 
+/// #19068: per-shard bounded FIFO ring + keyed hash set of recently claimed
+/// RT_FLOW `SESSION_CLOSE` `session_id`s. Lazy-allocated (`Default` allocates
+/// 0 bytes) so idle/small fixtures pay zero heap overhead.
+#[derive(Default)]
+struct BoundedSessionIdRing {
+    set: FastSet<u64>,
+    ring: VecDeque<u64>,
+}
+
+impl BoundedSessionIdRing {
+    fn try_claim(&mut self, session_id: u64, cap: usize) -> bool {
+        debug_assert!(cap > 0);
+        if !self.set.insert(session_id) {
+            return false;
+        }
+        if self.ring.len() >= cap
+            && let Some(evicted) = self.ring.pop_front()
+        {
+            self.set.remove(&evicted);
+        }
+        self.ring.push_back(session_id);
+        true
+    }
+}
+
+/// #19068: 64-way cache-line-isolated (`#[repr(align(128))]` via
+/// [`crate::sharded::ShardedMap`]) bounded close-claim gate making
+/// `RT_FLOW SESSION_CLOSE` emission strictly at-most-once per non-zero
+/// `session_id` across concurrent worker expiry flushes, `ClearSessions` /
+/// `delete_policy_batch`, and `SharedSessionSweeper`.
+///
+/// Strictly RT_FLOW-only: never gates HA delete authority, shared teardown,
+/// sibling delete fan-out, or RPC fallback mirroring. Zero per-packet hot-path
+/// touches — consulted only at the final `emit_session_close_rt_flow` call
+/// sites after all permit/requeue/standby guards have passed.
+pub(crate) struct RtFlowCloseClaims {
+    shards: crate::sharded::ShardedMap<u64, Mutex<BoundedSessionIdRing>, { Self::SHARDS }>,
+}
+
+impl Default for RtFlowCloseClaims {
+    fn default() -> Self {
+        Self {
+            shards: crate::sharded::ShardedMap::new(),
+        }
+    }
+}
+
+impl RtFlowCloseClaims {
+    pub(crate) const SHARDS: usize = 64;
+    pub(crate) const SHARD_CAP: usize = 1024;
+
+    /// Claim the sole RT_FLOW `SESSION_CLOSE` emission right for `session_id`.
+    ///
+    /// - `session_id == 0` (legacy zero-id fallback) always returns `true`
+    ///   without locking or recording, as zero IDs cannot be deduplicated.
+    /// - Non-zero `session_id` returns `true` on the first claim and `false`
+    ///   on every duplicate claim while `session_id` remains within its
+    ///   shard's bounded ring (`SHARD_CAP = 1024`, `65,536` node-wide).
+    #[inline]
+    pub(crate) fn try_claim(&self, session_id: u64) -> bool {
+        if session_id == 0 {
+            return true;
+        }
+        let mut guard = self.shards.shard_for(&session_id).lock();
+        guard.try_claim(session_id, Self::SHARD_CAP)
+    }
+}
+
 #[derive(Clone)]
 pub(in crate::afxdp) struct SharedSessionOwnerRgIndexes {
     pub(in crate::afxdp) sessions: Arc<Mutex<OwnerRgSessionIndex>>,
@@ -1298,6 +1366,13 @@ pub(in crate::afxdp) struct SharedSessionOwnerRgIndexes {
     /// #18792: sharded L3 reverse-NAT presence counts for split-RSS non-first
     /// reply fragments when a worker has not lazily materialized the session.
     pub(in crate::afxdp) l3_reverse_counts: Arc<SharedL3ReverseCounts>,
+    /// #19068: 64-way sharded bounded claim set making `RT_FLOW SESSION_CLOSE`
+    /// emission exactly-once per non-zero `session_id` across worker expiry
+    /// flushes, `ClearSessions`/`delete_policy_batch`, and `SharedSessionSweeper`.
+    /// Strictly RT_FLOW-only (never alters HA delete authority). Intentionally
+    /// retained across `SharedSessionOwnerRgIndexes::clear()` so a worker's
+    /// queued Close racing `clear_mirror` cannot double-emit.
+    pub(in crate::afxdp) rt_flow_close_claims: Arc<RtFlowCloseClaims>,
 }
 
 /// #19147: what the shared store needs to release coordinator steering claims.
@@ -1384,6 +1459,7 @@ impl Default for SharedSessionOwnerRgIndexes {
             live_served_clocks: Arc::new(crate::session::LiveServedRegistry::default()),
             session_counters: Arc::new(crate::session::SessionCounterRegistry::default()),
             l3_reverse_counts: Arc::new(SharedL3ReverseCounts::default()),
+            rt_flow_close_claims: Arc::new(RtFlowCloseClaims::default()),
         }
     }
 }
@@ -1416,6 +1492,10 @@ impl SharedSessionOwnerRgIndexes {
             self.live_served_clocks.clear();
             self.session_counters.clear();
             self.l3_reverse_counts.clear();
+            // #19068: intentionally do NOT clear `rt_flow_close_claims` on
+            // `ClearSessions` / index reset: a worker's queued Close and
+            // `clear_mirror` can race for the same `session_id`, and new
+            // sessions after a clear allocate monotonic fresh `session_id`s.
             // #19147: every coordinator claim stood for a shared entry just
             // cleared. Retire them all (no BPF delete; the rows linger unowned, as
             // `retire_workers` leaves worker rows), still under the shared locks so
@@ -1586,3 +1666,125 @@ mod keyed_hash_19405_tests;
 #[cfg(test)]
 #[path = "session_index_o1_backfill_19305_tests.rs"]
 mod o1_backfill_19305_tests;
+
+#[cfg(test)]
+mod rt_flow_close_claims_19068_tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn rt_flow_close_claims_layout_and_lazy_zero_alloc_19068() {
+        assert_eq!(RtFlowCloseClaims::SHARDS, 64);
+        assert_eq!(RtFlowCloseClaims::SHARD_CAP, 1024);
+        assert_eq!(
+            std::mem::align_of::<crate::sharded::PaddedShard<Mutex<BoundedSessionIdRing>>>(),
+            128,
+            "each RtFlowCloseClaims shard must be 128-byte aligned to prevent false sharing"
+        );
+        assert_eq!(
+            std::mem::align_of::<RtFlowCloseClaims>(),
+            128,
+            "RtFlowCloseClaims must preserve 128-byte shard alignment"
+        );
+        let claims = RtFlowCloseClaims::default();
+        for shard in claims.shards.shards() {
+            let guard = shard.lock();
+            assert_eq!(guard.set.capacity(), 0, "fresh shard set must allocate 0 bytes");
+            assert_eq!(guard.ring.capacity(), 0, "fresh shard ring must allocate 0 bytes");
+        }
+    }
+
+    #[test]
+    fn rt_flow_close_claims_dedup_and_zero_passthrough_19068() {
+        let claims = RtFlowCloseClaims::default();
+        // Zero-id legacy fallback always passes through without claiming.
+        for _ in 0..8 {
+            assert!(
+                claims.try_claim(0),
+                "session_id == 0 must always pass through without deduplication"
+            );
+        }
+        for shard in claims.shards.shards() {
+            let guard = shard.lock();
+            assert!(guard.set.is_empty() && guard.ring.is_empty());
+        }
+        // Non-zero id claims once and rejects every subsequent duplicate.
+        assert!(claims.try_claim(0x19068));
+        assert!(!claims.try_claim(0x19068));
+        assert!(!claims.try_claim(0x19068));
+        // Distinct non-zero ids remain independent.
+        assert!(claims.try_claim(0x19069));
+        assert!(!claims.try_claim(0x19069));
+    }
+
+    #[test]
+    fn rt_flow_close_claims_bounded_ring_eviction_19068() {
+        let claims = RtFlowCloseClaims::default();
+        // Collect SHARD_CAP + 1 distinct non-zero ids that all route to shard 0.
+        let mut shard0_ids = Vec::with_capacity(RtFlowCloseClaims::SHARD_CAP + 1);
+        let mut candidate: u64 = 1;
+        while shard0_ids.len() <= RtFlowCloseClaims::SHARD_CAP {
+            if claims.shards.shard_index_for(&candidate) == 0 {
+                shard0_ids.push(candidate);
+            }
+            candidate += 1;
+        }
+        // Fill shard 0 to exact capacity.
+        for &id in &shard0_ids[..RtFlowCloseClaims::SHARD_CAP] {
+            assert!(claims.try_claim(id), "initial claim for {id} must succeed");
+        }
+        // While at cap, the oldest id is still retained and deduplicated.
+        assert!(
+            !claims.try_claim(shard0_ids[0]),
+            "oldest id must still be present before eviction"
+        );
+        {
+            let guard = claims.shards.shard_at(0).lock();
+            assert_eq!(guard.set.len(), RtFlowCloseClaims::SHARD_CAP);
+            assert_eq!(guard.ring.len(), RtFlowCloseClaims::SHARD_CAP);
+        }
+        // One more claim on shard 0 evicts the oldest id only.
+        let overflow_id = shard0_ids[RtFlowCloseClaims::SHARD_CAP];
+        assert!(claims.try_claim(overflow_id));
+        assert!(!claims.try_claim(overflow_id));
+        assert!(
+            !claims.try_claim(shard0_ids[1]),
+            "second-oldest id must remain retained"
+        );
+        assert!(
+            claims.try_claim(shard0_ids[0]),
+            "evicted oldest id must be reclaimable once rotated out of the bounded ring"
+        );
+        let guard = claims.shards.shard_at(0).lock();
+        assert_eq!(guard.set.len(), RtFlowCloseClaims::SHARD_CAP);
+        assert_eq!(guard.ring.len(), RtFlowCloseClaims::SHARD_CAP);
+    }
+
+    #[test]
+    fn rt_flow_close_claims_concurrent_single_winner_19068() {
+        const THREADS: usize = 8;
+        const IDS: usize = 256;
+        let claims = Arc::new(RtFlowCloseClaims::default());
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let mut handles = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let claims = Arc::clone(&claims);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let mut wins = 0usize;
+                barrier.wait();
+                for i in 1..=(IDS as u64) {
+                    if claims.try_claim((i << 32) | 0x19068) {
+                        wins += 1;
+                    }
+                }
+                wins
+            }));
+        }
+        let total_wins: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(
+            total_wins, IDS,
+            "every session_id must have exactly one winning RT_FLOW close claim across {THREADS} racing threads"
+        );
+    }
+}

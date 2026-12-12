@@ -2614,20 +2614,22 @@ other copies AGE one window after the activation re-stamp.
   local rows, and whole-node standby) and emit zero HA or RT_FLOW Closes while
   this node does not forward the RG (including at the `ReapStaleSynced`
   ceiling).
-- **RT_FLOW close of an idle restored session.**
-  - For a fixed cohort of N restored copies, at most N emit attempts:
-    typically 1, because the first non-stale flush fans `DeleteSynced` out
-    to the siblings.
-  - Not exactly once (#19068) and not a delivery guarantee.
-  - It needs a surviving emitting copy and ring/permit progress.
-- **Record losses, stated.** In the first two cases state converges and
-  only the RT_FLOW record or counters are lost. In the third, shared state
-  can linger.
-  - **A forward resume over an idle-crossed or held copy.** The copy's
-    lookups fail closed, so the resume installs a new session B, which drops
-    the old copy as master's `Replace` does. The hold widens that window
-    from at most one GC interval to about cadence + GC. If no other copy of
-    A is left to close it, A's record is lost.
+- **RT_FLOW close of an idle restored session (#19068).**
+  - Bounded 64-way cache-padded `RtFlowCloseClaims` on
+    `SharedSessionOwnerRgIndexes` (1024 recent closed `session_id`s per shard
+    = 65,536 node-wide, lazy-allocated, retained across `ClearSessions`) gates
+    all three `emit_session_close_rt_flow` call sites (worker delta flush,
+    unmaterialized clear/policy-delete, `SharedSessionSweeper`) strictly after
+    all permit/requeue/standby guards.
+  - Emits **exactly once** per non-zero `session_id` across concurrent worker
+    expiries, RST + sibling expiry, and worker-expiry vs `clear_mirror` /
+    `delete_policy_batch` / sweeper races. Strictly RT_FLOW-only: never alters
+    HA delete authority or delivery guarantees.
+  - Forward-resume replacement over a held or idle-crossed forward
+    `SharedPromote` copy (G1-lite in `install.rs`) harvests counters and pushes
+    `Close(prev)` before `Open(B)` so `prev`'s RT_FLOW record is emitted once
+    while `ha_superseded` suppresses HA Close and leaves `B` untouched.
+- **Remaining record losses, stated.**
   - **An RG move inside a hold.** The held copy becomes standby state and is
     replaced by the new owner's re-import. The new owner's import ages
     silently, so neither node emits A's record.
@@ -2635,17 +2637,15 @@ other copies AGE one window after the activation re-stamp.
     copy-holding worker died, or every copy was demoted. Shared state
     lingers until resync or restart, as on master.
 - **HA delete authority is unchanged.** It is the Go sender gate (primary
-  for `owner_rg > 0`). The fence adds no producer: every Close it lets
-  through is one master's expiry emits on the same row.
+  for `owner_rg > 0`). The fence and `#19068` add no HA delete suppression
+  beyond `#19026`: every Close `expire` emits still runs HA delivery unchanged.
 
-**Cells.** `afxdp/worker/loop_body/restore_fence_19063_tests.rs` and
-`afxdp/worker/loop_body/restore_fence_19046_tests.rs`. One cell remains
-`#[ignore]`d with the CORRECT assertion: the forward-resume record loss
-(#19068). The former #19046-class residual cell
-(`evidence_published_after_the_hold_still_keeps_the_session_19063`) is now
-enabled and passing alongside the dedicated `#19046` late-service,
-single-packet slow/cache-path (forward and reverse), terminal/half-close,
-throttle/idle-reap, demotion-detach, and incarnation-isolation cells.
+**Cells.** `afxdp/worker/loop_body/restore_fence_19063_tests.rs`,
+`afxdp/worker/loop_body/restore_fence_19046_tests.rs`, and
+`afxdp/worker/loop_body/rt_flow_close_exactly_once_19068_tests.rs`. Both former
+residual cells (`evidence_published_after_the_hold_still_keeps_the_session_19063`
+under `#19046` and `a_forward_resume_over_a_held_single_copy_keeps_the_old_record_19063`
+under `#19068`) are enabled and passing.
 
 ## "Current sessions" gauge accounting (#2428)
 

@@ -1599,7 +1599,16 @@ fn flush_session_deltas_inner(
                 // fire on a `Type == "SESSION_CLOSE"` EventRecord (never
                 // produced in userspace mode before this). The two frames are a
                 // 1:1 pair per close — no double-counting on the HA channel.
-                if delta.kind == SessionDeltaKind::Close {
+                // #19068: claim the node-wide RT_FLOW close slot strictly here,
+                // after all permit/requeue/stale guards have passed and inside
+                // `if let Some(es) = event_stream`, so a restored session's
+                // RT_FLOW SESSION_CLOSE is emitted at most once per non-zero
+                // `session_id` without altering HA delete authority.
+                if delta.kind == SessionDeltaKind::Close
+                    && shared_owner_rg_indexes
+                        .rt_flow_close_claims
+                        .try_claim(delta.session_id)
+                {
                     // #2520: resolve the AppID for the closing 5-tuple with the
                     // SAME app_catalog the forwarding hot path runs, so the
                     // SESSION_CLOSE RT_FLOW record carries the application instead

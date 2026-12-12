@@ -14,8 +14,8 @@
 //
 // `ha_closes` counts the type-2 HA session-sync CLOSE frames delivered for
 // the tuple, and `rt_flow_closes` the type-14 RT_FLOW SESSION_CLOSE frames
-// carrying the session's id. Part 2a claims NO exactly-once: an idle restored
-// session closes at most once per copy (#19068).
+// carrying the session's id. #19068 makes `RT_FLOW SESSION_CLOSE` emission
+// exactly once per restored session without changing HA delete authority.
 //
 // The fixture is cycle 3's (`fix/19026-promote-prewarm-close` at 973b11b0d9)
 // without its directory, so the RED runs at Part 1 use the same harness.
@@ -27,6 +27,9 @@ use std::sync::atomic::AtomicU32;
 
 #[path = "restore_fence_19046_tests.rs"]
 mod restore_fence_19046_tests;
+
+#[path = "rt_flow_close_exactly_once_19068_tests.rs"]
+mod rt_flow_close_exactly_once_19068_tests;
 
 const SEC: u64 = 1_000_000_000;
 const WORKERS: usize = 3;
@@ -750,8 +753,8 @@ fn restamp_lag_of_a_reply_inside_the_hold_never_closes_19063() {
 
 /// A genuinely idle restored session still closes, through master's
 /// ordinary expiry Close, only after its window plus the hold, and leaves
-/// nothing behind. NOT exactly once: every copy that crosses in the same
-/// pass emits (at most one per copy; #19068).
+/// nothing behind. #19068 makes the RT_FLOW SESSION_CLOSE strictly
+/// exactly-once across all copies while leaving HA delete authority unchanged.
 #[test]
 fn an_idle_restored_session_closes_after_the_hold_and_leaves_nothing_19063() {
     let mut f = Fixture::with_key(0, udp_v4_key());
@@ -771,7 +774,7 @@ fn an_idle_restored_session_closes_after_the_hold_and_leaves_nothing_19063() {
     f.rounds(t0 + window + 10 * SEC, horizon);
     let (ha, rt) = (f.ha_closes(), f.rt_flow_closes(id));
     assert!((1..=WORKERS).contains(&ha), "HA Closes for the key: {ha}, want 1..={WORKERS}");
-    assert!((1..=WORKERS).contains(&rt), "RT_FLOW Closes of A: {rt}, want 1..={WORKERS}");
+    assert_eq!(rt, 1, "#19068: RT_FLOW Closes of A must be exactly 1 (got {rt})");
     assert!(!f.shared_present(), "the shared row is retired");
     for w in 0..WORKERS {
         assert!(!f.has_row(w), "worker {w}'s copy is gone");
@@ -828,12 +831,11 @@ fn evidence_published_after_the_hold_still_keeps_the_session_19063() {
     assert_eq!((f.ha_closes(), f.rt_flow_closes(id)), (0, 0));
 }
 
-/// RESIDUAL (stated, G1-lite dropped): a forward resume that installs B over
-/// a held copy drops that copy's A silently (master's `Replace`). With no
-/// other copy left to close A, A's RT_FLOW record is lost. The assertion is
-/// the CORRECT outcome; ignored with #19068.
+/// #19068 (G1-lite): a forward resume that installs B over a held single
+/// `SharedPromote` copy emits A's `Close` delta before B's `Open`, so A's
+/// RT_FLOW SESSION_CLOSE record is emitted exactly once while B stays live
+/// and 0 HA Close is sent for superseded A.
 #[test]
-#[ignore = "#19068: residual G1 replacement record"]
 fn a_forward_resume_over_a_held_single_copy_keeps_the_old_record_19063() {
     let mut f = Fixture::with_key(0, udp_v4_key());
     let t0 = f.t0;
@@ -860,6 +862,7 @@ fn a_forward_resume_over_a_held_single_copy_keeps_the_old_record_19063() {
         0,
     ));
     let fresh = f.workers[0].table.synced_entry_for(&key).expect("B");
+    assert_ne!(fresh.session_id, id, "B must allocate a distinct session_id");
     crate::afxdp::shared_ops::publish_shared_session(
         &f.shared_sessions,
         &f.shared_nat,
@@ -867,8 +870,27 @@ fn a_forward_resume_over_a_held_single_copy_keeps_the_old_record_19063() {
         &f.indexes,
         &fresh,
     );
-    f.rounds(now, now + 3 * window);
-    assert_eq!(f.rt_flow_closes(id), 1, "A's RT_FLOW record");
+    // Flush A's replacement Close + B's Open while B is still live.
+    f.round(now + SEC);
+    assert_eq!(f.rt_flow_closes(id), 1, "A's RT_FLOW record emitted immediately");
+    assert_eq!(
+        f.ha_closes(),
+        0,
+        "superseded A must send 0 HA Close so peer keeps B"
+    );
+    assert!(f.shared_present(), "B stays live in shared_sessions");
+    assert_eq!(
+        f.workers[0].table.session_id_for(&key),
+        fresh.session_id,
+        "B stays live on worker 0"
+    );
+    f.rounds(now + SEC, now + 3 * window);
+    assert_eq!(f.rt_flow_closes(id), 1, "A's RT_FLOW record stays exactly 1");
+    assert_eq!(
+        f.rt_flow_closes(fresh.session_id),
+        1,
+        "B eventually closes with its own single RT_FLOW record"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2252,9 +2274,9 @@ fn fabric_promoted_restored_copy_on_active_owner_closes_cleanly_when_idle_19065(
         (1..=WORKERS).contains(&ha),
         "#19065 positive twin: active owner idle fabric-promoted copy must emit HA Close (got {ha})"
     );
-    assert!(
-        (1..=WORKERS).contains(&rt),
-        "#19065 positive twin: active owner idle fabric-promoted copy must emit RT_FLOW Close (got {rt})"
+    assert_eq!(
+        rt, 1,
+        "#19065/#19068 positive twin: active owner idle fabric-promoted copy must emit exactly 1 RT_FLOW Close (got {rt})"
     );
     assert!(!f.shared_present(), "shared row retired on active owner");
     for w in 0..WORKERS {
@@ -2334,7 +2356,7 @@ fn held_fabric_promoted_copy_self_heals_on_rg_failback_then_ages_19065() {
     f.rounds(failback_at, end);
     let (ha, rt) = (f.ha_closes(), f.rt_flow_closes(id));
     assert!((1..=WORKERS).contains(&ha), "idle post-failback copy emits HA Close: {ha}");
-    assert!((1..=WORKERS).contains(&rt), "idle post-failback copy emits RT_FLOW Close: {rt}");
+    assert_eq!(rt, 1, "#19068: idle post-failback copy emits exactly 1 RT_FLOW Close: {rt}");
     assert!(!f.shared_present());
 }
 

@@ -759,6 +759,17 @@ impl SessionDomain {
         let Some(es) = self.event_stream.load_full() else {
             return;
         };
+        // #19068: claim the node-wide RT_FLOW close slot after all active-RG
+        // and event-stream guards so a ClearSessions / policy-delete close
+        // racing a worker expiry Close never double-emits RT_FLOW SESSION_CLOSE.
+        if !self
+            .sessions
+            .owner_rg_indexes
+            .rt_flow_close_claims
+            .try_claim(entry.session_id)
+        {
+            return;
+        }
         let mut delta = crate::session::SessionDelta::from_shared(
             entry,
             crate::session::SessionDeltaKind::Close,
@@ -833,34 +844,44 @@ impl SessionDomain {
                 &forwarding.zone_name_to_id,
                 std::time::Duration::from_millis(50),
             );
-            let app_id = forwarding.app_catalog.lookup_admitted(
-                delta.key.protocol,
-                delta.key.src_port,
-                delta.key.dst_port,
-                delta.metadata.is_reverse,
-                delta.decision.nat.rewrite_dst_port,
-            );
-            let reresolved_policy_id = forwarding.policy.reresolve_session_policy_id(
-                delta.metadata.policy_counter.as_ref(),
-                delta.metadata.policy_id,
-            );
-            let policy_generation = if delta.metadata.policy_counter.is_some() {
-                forwarding.config_generation
-            } else {
-                delta.policy_generation
-            };
-            let rt_flow_ingress_ifindex =
-                crate::afxdp::session_delta::resolve_rt_flow_ingress_ifindex(
-                    forwarding,
-                    &delta.metadata,
+            // #19068: HA close above stays unconditional; gate only the
+            // RT_FLOW SESSION_CLOSE emission so a sweeper AGE racing a worker
+            // close never emits duplicate RT_FLOW records for one session_id.
+            if self
+                .sessions
+                .owner_rg_indexes
+                .rt_flow_close_claims
+                .try_claim(delta.session_id)
+            {
+                let app_id = forwarding.app_catalog.lookup_admitted(
+                    delta.key.protocol,
+                    delta.key.src_port,
+                    delta.key.dst_port,
+                    delta.metadata.is_reverse,
+                    delta.decision.nat.rewrite_dst_port,
                 );
-            es.emit_session_close_rt_flow(
-                &delta,
-                app_id,
-                rt_flow_ingress_ifindex,
-                reresolved_policy_id,
-                policy_generation,
-            );
+                let reresolved_policy_id = forwarding.policy.reresolve_session_policy_id(
+                    delta.metadata.policy_counter.as_ref(),
+                    delta.metadata.policy_id,
+                );
+                let policy_generation = if delta.metadata.policy_counter.is_some() {
+                    forwarding.config_generation
+                } else {
+                    delta.policy_generation
+                };
+                let rt_flow_ingress_ifindex =
+                    crate::afxdp::session_delta::resolve_rt_flow_ingress_ifindex(
+                        forwarding,
+                        &delta.metadata,
+                    );
+                es.emit_session_close_rt_flow(
+                    &delta,
+                    app_id,
+                    rt_flow_ingress_ifindex,
+                    reresolved_policy_id,
+                    policy_generation,
+                );
+            }
         }
     }
     /// Decode one READ tuple to a session key for an identity-conditional

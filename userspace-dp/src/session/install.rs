@@ -673,7 +673,21 @@ impl SessionTable {
         // proceed to insert the new record — the guard already
         // restored the prior mapping; the subsequent
         // self.key_to_handle.insert(...) overwrites it cleanly.
-        let _previous = self.remove_entry(&key, RemovalKind::Replace);
+        // #19068 (G1-lite): read whether the incumbent at `&key` holds an
+        // active #19063 restore-fence hold BEFORE `remove_entry` clears
+        // `promote_fence_holds`.
+        let replace_is_local_forward = !metadata.is_reverse
+            && !origin.is_peer_synced()
+            && !origin.is_local_tun_origin()
+            && origin != crate::session::SessionOrigin::FabricPuntSeed;
+        let was_held = replace_is_local_forward
+            && !self.promote_fence_holds.is_empty()
+            && self.promote_fence_holds.contains_key(&key);
+        let previous = self.remove_entry_with_handle_and_counter_disposition(
+            &key,
+            RemovalKind::Replace,
+            true,
+        );
         let epoch = self.next_epoch();
         // #4915/#18718: select the STABLE identity for this entry. Ordinary
         // sessions allocate a node-unique id; a reverse companion adopts the
@@ -683,6 +697,60 @@ impl SessionTable {
         let session_id = session_id
             .filter(|id| *id != 0)
             .unwrap_or_else(|| self.alloc_session_id());
+        // #19068 (G1-lite): when a forward resume installs a new incarnation
+        // over a restore-fence-held or idle-crossed forward `SharedPromote`
+        // incumbent, emit the incumbent's Close delta BEFORE pushing the
+        // replacement's Open so its RT_FLOW SESSION_CLOSE record is not lost
+        // if no other copy survives. On flush, the replacement is already
+        // installed on `&key`, so `Close(prev)` sees `stale && ha_superseded`:
+        // it skips HA Close, leaves the replacement's shared/NAT/BPF state
+        // untouched, conditionally cleans any sibling copy of `prev`, and
+        // claims `rt_flow_close_claims` to emit RT_FLOW SESSION_CLOSE once.
+        if replace_is_local_forward
+            && let Some((prev_handle, prev)) = previous
+            && !prev.metadata.is_reverse
+            && prev.origin == SessionOrigin::SharedPromote
+            && prev.session_id != 0
+            && prev.session_id != session_id
+            && (was_held
+                || now_ns.saturating_sub(prev.effective_last_seen_ns()) >= prev.expires_after_ns)
+        {
+            let prev_last_seen_ns = prev.effective_last_seen_ns();
+            let prev_close_class = prev.tcp_close_class_wire();
+            let mut merged_counters = prev.counters;
+            let mut merged_tcp_flags = prev.observed_tcp_flags;
+            let sibling = self.harvest_sibling_counters_excluding_handle(
+                &key,
+                prev.session_id,
+                Some(prev_handle),
+            );
+            sibling.merge_into_counters(&mut merged_counters);
+            merged_tcp_flags |= sibling.observed_tcp_flags;
+            let pptp_call_ids = self.pptp_call_ids_wire_for(&key);
+            self.push_delta(SessionDelta {
+                provenance: crate::session::ExportProvenance::Incremental,
+                kind: SessionDeltaKind::Close,
+                key: key.clone(),
+                decision: prev.decision,
+                metadata: prev.metadata,
+                policy_generation: prev.policy_generation,
+                origin: prev.origin,
+                fabric_redirect_sync: false,
+                created_ns: prev.created_ns,
+                last_seen_ns: prev_last_seen_ns,
+                counters: merged_counters,
+                observed_tos: prev.observed_tos,
+                observed_tcp_flags: merged_tcp_flags,
+                session_id: prev.session_id,
+                bulk_resync: false,
+                is_admission: false,
+                tcp_close_class: prev_close_class,
+                tcp_handshake_state: 0,
+                pptp_call_ids,
+                purge_retirement: false,
+                source_nat_static: None,
+            });
+        }
         // #3152/#10889/#10891: TCP bare-SYN and SYN-ACK-first pickups start
         // OPENING; other TCP midstream pickups stay established. Non-TCP
         // sessions with a custom app timeout use the global window until reply.

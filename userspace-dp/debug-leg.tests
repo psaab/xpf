@@ -2698,6 +2698,10 @@ xpf-userspace-dp	afxdp::types::session_index::bare_tuple_keyed_hash_tests_12778:
 xpf-userspace-dp	afxdp::types::session_index::bare_tuple_keyed_hash_tests_12778::shared_bare_tuple_index_uses_keyed_hash_12778
 xpf-userspace-dp	afxdp::types::session_index::keyed_hash_19405_tests::fx_colliding_session_keys_disperse_and_lookup_fast_19405
 xpf-userspace-dp	afxdp::types::session_index::keyed_hash_19405_tests::shared_session_maps_pin_hot_path_seeded_hasher_19405
+xpf-userspace-dp	afxdp::types::session_index::rt_flow_close_claims_19068_tests::rt_flow_close_claims_bounded_ring_eviction_19068
+xpf-userspace-dp	afxdp::types::session_index::rt_flow_close_claims_19068_tests::rt_flow_close_claims_concurrent_single_winner_19068
+xpf-userspace-dp	afxdp::types::session_index::rt_flow_close_claims_19068_tests::rt_flow_close_claims_dedup_and_zero_passthrough_19068
+xpf-userspace-dp	afxdp::types::session_index::rt_flow_close_claims_19068_tests::rt_flow_close_claims_layout_and_lazy_zero_alloc_19068
 xpf-userspace-dp	afxdp::types::shared_cos_lease::tests::shared_cos_root_lease_small_burst_floors_outstanding_cap_at_frame_19051
 xpf-userspace-dp	afxdp::types::shared_cos_lease::tests::v8_configured_frame_park_scales_stall_window_15100
 xpf-userspace-dp	afxdp::types::shared_cos_lease::tests::v8_self_park_lag_grants_full_frame_15100
