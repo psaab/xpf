@@ -1006,6 +1006,14 @@ pub(crate) enum SnapshotIntegrityError {
         local_ts: String,
         remote_ts: String,
     },
+    /// #18603 (Seat 2 B1): an armed same-plan snapshot refresh carried a
+    /// non-empty `map_pins.ctrl_gen` pin that failed to open or failed the
+    /// 16-byte zero-flags `BPF_MAP_TYPE_ARRAY` shape check. Fail closed before
+    /// committing `forwarding`/`validation`, keeping the prior good state.
+    CtrlGenMapPinOpenFailed {
+        pin: String,
+        detail: String,
+    },
     /// #15091: an address-book row carried more prefixes than
     /// the helper-side merged-range budget
     /// ([`crate::prefix_set::MAX_PREFIX_SET_RANGES`], mirroring
@@ -1522,6 +1530,9 @@ impl std::fmt::Display for SnapshotIntegrityError {
                 "bind-less IPsec selector pair local_ts={:?} remote_ts={:?} cannot be represented by the dataplane matcher — refusing to publish it without a cleartext fence (#10683)",
                 local_ts, remote_ts
             ),
+            Self::CtrlGenMapPinOpenFailed { pin, detail } => {
+                write!(f, "open ctrl_gen map {:?}: {} (#18603)", pin, detail)
+            }
         }
     }
 }

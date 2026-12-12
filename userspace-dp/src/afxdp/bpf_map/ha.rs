@@ -244,7 +244,7 @@ fn probe_heartbeat_array_capable() -> Result<(), String> {
     Ok(())
 }
 
-/// Runtime CAP_BPF gate matching `ctrl_row_root_tests::require_ctrl_row_root`:
+/// Runtime CAP_BPF gate matching `ctrl_gen_root_tests::require_ctrl_gen_root`:
 /// skips cleanly when unprivileged, or panics when
 /// `XPF_REQUIRE_HEARTBEAT_ARRAY_ROOT` is set.
 #[cfg(test)]

@@ -55,7 +55,13 @@ pub(crate) trait CtrlGenMapIo {
 #[derive(Default)]
 pub(crate) struct CtrlStampState {
     fd: Option<crate::afxdp::bpf_map::CtrlGenFd>,
+    pin_path: Option<String>,
     last_stamped: Option<CtrlStamp>,
+    /// #18603 (Seat 2 B2): suppresses stamping during
+    /// `stop_preserving_forwarding_inner`'s baseline-preserving publish so
+    /// `stop_for_link_cycle` / `stop_preserving_forwarding` never writes
+    /// `userspace_ctrl_gen` (in production OR under `test_io`).
+    suppress_stamping: bool,
     pub(crate) advances: u64,
     pub(crate) errors: u64,
     /// Last error string logged, so a persistent fault logs once per change.
@@ -65,18 +71,41 @@ pub(crate) struct CtrlStampState {
 }
 
 impl CtrlStampState {
+    pub(crate) fn has_fd(&self) -> bool {
+        self.fd.is_some()
+    }
+
+    pub(crate) fn pin_path(&self) -> Option<&str> {
+        self.pin_path.as_deref()
+    }
+
+    pub(crate) fn set_suppress_stamping(&mut self, suppress: bool) -> bool {
+        std::mem::replace(&mut self.suppress_stamping, suppress)
+    }
+
     /// Install a freshly opened & shape-verified `CtrlGenFd` (from
-    /// `open_snapshot_maps`) and clear `last_stamped` so the next worker-visible
-    /// publish always stamps the active generation onto the new map fd.
-    pub(crate) fn install_fd(&mut self, fd: Option<crate::afxdp::bpf_map::CtrlGenFd>) {
+    /// `open_snapshot_maps` or armed `refresh_runtime_snapshot_inner`) and
+    /// clear `last_stamped` so the next worker-visible publish always stamps
+    /// the active generation onto the new map fd.
+    pub(crate) fn install_fd(
+        &mut self,
+        fd: Option<crate::afxdp::bpf_map::CtrlGenFd>,
+        pin_path: Option<&str>,
+    ) {
         self.fd = fd;
+        self.pin_path = if self.fd.is_some() {
+            pin_path.filter(|p| !p.is_empty()).map(str::to_string)
+        } else {
+            None
+        };
         self.last_stamped = None;
     }
 
-    /// Clear the cached fd and `last_stamped` on teardown (`stop_inner`),
-    /// preserving cumulative `advances` / `errors` diagnostics.
+    /// Clear the cached fd, pin path, and `last_stamped` on teardown
+    /// (`stop_inner`), preserving cumulative `advances` / `errors` diagnostics.
     pub(crate) fn clear_for_teardown(&mut self) {
         self.fd = None;
+        self.pin_path = None;
         self.last_stamped = None;
     }
 
@@ -110,7 +139,7 @@ impl super::Coordinator {
     /// generation stamp to `userspace_ctrl_gen` whenever a snapshot is
     /// installed and the stamp differs from `last_stamped`.
     pub(super) fn sync_ctrl_gen_after_publish(&mut self) {
-        if !self.validation.snapshot_installed {
+        if self.ctrl_stamp.suppress_stamping || !self.validation.snapshot_installed {
             return;
         }
         let entering = CtrlStamp {

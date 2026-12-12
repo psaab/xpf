@@ -46,6 +46,7 @@ xpf-userspace-dp	afxdp::coordinator::ctrl_stamp::ctrl_stamp_tests::ctrl_gen_is_w
 xpf-userspace-dp	afxdp::coordinator::ctrl_stamp::ctrl_stamp_tests::ctrl_gen_mirror_matches_shim_struct_18603
 xpf-userspace-dp	afxdp::coordinator::ctrl_stamp::ctrl_stamp_tests::open_snapshot_maps_ctrl_gen_empty_vs_present_and_bad_pin_18603
 xpf-userspace-dp	afxdp::coordinator::ctrl_stamp::ctrl_stamp_tests::reinstall_fd_resets_last_stamped_for_bootstrap_and_rebind_18603
+xpf-userspace-dp	afxdp::coordinator::ctrl_stamp::ctrl_stamp_tests::stop_for_link_cycle_never_stamps_even_with_test_io_18603
 xpf-userspace-dp	afxdp::coordinator::ctrl_stamp::ctrl_stamp_tests::teardown_publish_never_writes_ctrl_gen_and_resets_last_stamped_18603
 xpf-userspace-dp	afxdp::coordinator::ctrl_stamp::ctrl_stamp_tests::transient_write_error_increments_errors_and_retries_next_publish_18603
 xpf-userspace-dp	afxdp::coordinator::ctrl_stamp::ctrl_stamp_tests::view_store_writes_ctrl_gen_unconditionally_without_grant_18603

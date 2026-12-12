@@ -12651,6 +12651,253 @@ fn set_forwarding_state_armed_writes_ctrl_gen_at_bootstrap_18603() {
     let status = resp.status.expect("status payload");
     assert_eq!(status.ctrl_stamp_advances_total, 1);
 }
+
+/// #18603 (Seat 2 B2): production-fd wiring WITHOUT `test_io` — arming via
+/// `set_forwarding_state(armed=true)` opens `map_pins.ctrl_gen` in
+/// `open_snapshot_maps`, installs `CtrlGenFd` in `apply_snapshot`, and
+/// increments `ctrl_stamp_advances_total` through the real production branch.
+/// RED if `install_fd` is deleted.
+#[test]
+fn set_forwarding_state_armed_production_fd_wiring_18603() {
+    use crate::{CONFIG_SNAPSHOT_PROTOCOL_VERSION, ConfigSnapshot, ForwardingControlRequest};
+    let state = new_state(ProcessStatus::default());
+    let mut snap_req = req("apply_snapshot");
+    snap_req.snapshot = Some(ConfigSnapshot {
+        version: CONFIG_SNAPSHOT_PROTOCOL_VERSION,
+        generation: 19,
+        fib_generation: 4,
+        generated_at: chrono::Utc::now(),
+        map_pins: crate::protocol::MapPins {
+            xsk: "test-map-pin-ok://xsk".to_string(),
+            heartbeat: "test-map-pin-ok://heartbeat".to_string(),
+            sessions: "test-map-pin-ok://sessions".to_string(),
+            ctrl_gen: "test-map-pin-ok://ctrl_gen".to_string(),
+            ..Default::default()
+        },
+        ..ConfigSnapshot::default()
+    });
+    let resp = run_request(state.clone(), snap_req);
+    assert!(resp.ok, "disarmed apply_snapshot: {}", resp.error);
+    {
+        let mut guard = state.lock().expect("state");
+        assert!(
+            !guard.afxdp.ctrl_stamp.has_fd(),
+            "disarmed snapshot must not install ctrl_gen fd yet"
+        );
+        assert_eq!(guard.afxdp.ctrl_stamp_counters(), (0, 0));
+        guard.status.capabilities.forwarding_supported = true;
+        guard.afxdp.force_ipsec_sa_ready = true;
+    }
+
+    let mut arm_req = req("set_forwarding_state");
+    arm_req.forwarding = Some(ForwardingControlRequest { armed: true });
+    let resp = run_request(state.clone(), arm_req);
+    assert!(resp.ok, "set_forwarding_state(armed=true): {}", resp.error);
+    let status = resp.status.expect("status payload");
+    assert_eq!(
+        status.ctrl_stamp_advances_total, 1,
+        "production fd branch must advance ctrl_stamp_advances_total on arm"
+    );
+    assert_eq!(status.ctrl_stamp_errors_total, 0);
+    let guard = state.lock().expect("state");
+    assert!(
+        guard.afxdp.ctrl_stamp.has_fd(),
+        "reconcile apply_snapshot must install CtrlGenFd on CtrlStampState"
+    );
+    assert_eq!(
+        guard.afxdp.ctrl_stamp.pin_path(),
+        Some("test-map-pin-ok://ctrl_gen")
+    );
+}
+
+/// #18603 (Seat 2 B2): production-fd wiring across `stop_for_link_cycle` ->
+/// `rebind` with UNCHANGED `(G, F)` (no `test_io`). `stop_workers` drops the
+/// cached fd and MUST NOT stamp; `rebind` reopens and re-stamps `(19, 4)`.
+#[test]
+fn link_cycle_stop_and_rebind_production_fd_wiring_18603() {
+    use crate::{CONFIG_SNAPSHOT_PROTOCOL_VERSION, ConfigSnapshot, ForwardingControlRequest};
+    let state = new_state(ProcessStatus::default());
+    let mut snap_req = req("apply_snapshot");
+    snap_req.snapshot = Some(ConfigSnapshot {
+        version: CONFIG_SNAPSHOT_PROTOCOL_VERSION,
+        generation: 19,
+        fib_generation: 4,
+        generated_at: chrono::Utc::now(),
+        map_pins: crate::protocol::MapPins {
+            xsk: "test-map-pin-ok://xsk".to_string(),
+            heartbeat: "test-map-pin-ok://heartbeat".to_string(),
+            sessions: "test-map-pin-ok://sessions".to_string(),
+            ctrl_gen: "test-map-pin-ok://ctrl_gen".to_string(),
+            ..Default::default()
+        },
+        ..ConfigSnapshot::default()
+    });
+    assert!(run_request(state.clone(), snap_req).ok);
+    {
+        let mut guard = state.lock().expect("state");
+        guard.status.capabilities.forwarding_supported = true;
+        guard.afxdp.force_ipsec_sa_ready = true;
+    }
+    let mut arm_req = req("set_forwarding_state");
+    arm_req.forwarding = Some(ForwardingControlRequest { armed: true });
+    let arm_resp = run_request(state.clone(), arm_req);
+    assert!(arm_resp.ok, "arm: {}", arm_resp.error);
+    assert_eq!(arm_resp.status.expect("arm status").ctrl_stamp_advances_total, 1);
+
+    // stop_workers -> stop_for_link_cycle: drops fd, must NOT stamp.
+    let stop_resp = run_request(state.clone(), req("stop_workers"));
+    assert!(stop_resp.ok, "stop_workers: {}", stop_resp.error);
+    assert_eq!(
+        stop_resp.status.expect("stop status").ctrl_stamp_advances_total,
+        1,
+        "stop_for_link_cycle must not increment ctrl_stamp_advances_total"
+    );
+    {
+        let guard = state.lock().expect("state");
+        assert!(
+            !guard.afxdp.ctrl_stamp.has_fd(),
+            "stop_for_link_cycle must drop cached ctrl_gen fd"
+        );
+        assert_eq!(guard.afxdp.ctrl_stamp.pin_path(), None);
+    }
+
+    // rebind with unchanged (19, 4): reopens ctrl_gen and re-stamps.
+    let rebind_resp = run_request(state.clone(), req("rebind"));
+    assert!(rebind_resp.ok, "rebind: {}", rebind_resp.error);
+    let rebind_status = rebind_resp.status.expect("rebind status");
+    assert_eq!(
+        rebind_status.ctrl_stamp_advances_total, 2,
+        "rebind must re-stamp unchanged (19, 4) onto reopened ctrl_gen fd"
+    );
+    assert_eq!(rebind_status.ctrl_stamp_errors_total, 0);
+    let guard = state.lock().expect("state");
+    assert!(guard.afxdp.ctrl_stamp.has_fd());
+    assert_eq!(
+        guard.afxdp.ctrl_stamp.pin_path(),
+        Some("test-map-pin-ok://ctrl_gen")
+    );
+}
+
+/// #18603 (Seat 2 B1 + B2): production-fd wiring on armed same-plan
+/// `apply_snapshot` (`refresh_runtime_snapshot_inner`, verified via unchanged
+/// `reconcile_calls`, no `test_io`).
+/// - Bad `map_pins.ctrl_gen` fails closed atomically without mutating live
+///   generation/fd/counters.
+/// - Valid `map_pins.ctrl_gen` opens, installs, and stamps on the production fd.
+/// - Subsequent same-plan refresh with unchanged pin reuses the cached fd and
+///   advances the stamp.
+/// - Subsequent same-plan refresh with a changed bad pin fails closed while
+///   preserving the previously installed fd and generation.
+#[test]
+fn same_plan_apply_snapshot_production_fd_open_and_fail_closed_18603() {
+    use crate::{CONFIG_SNAPSHOT_PROTOCOL_VERSION, ConfigSnapshot, ForwardingControlRequest};
+    let state = new_state(ProcessStatus::default());
+    let make_snap = |generation: u64, fib_generation: u32, ctrl_gen: &str| ConfigSnapshot {
+        version: CONFIG_SNAPSHOT_PROTOCOL_VERSION,
+        generation,
+        fib_generation,
+        generated_at: chrono::Utc::now(),
+        capabilities: crate::protocol::UserspaceCapabilities {
+            forwarding_supported: true,
+            ..Default::default()
+        },
+        map_pins: crate::protocol::MapPins {
+            xsk: "test-map-pin-ok://xsk".to_string(),
+            heartbeat: "test-map-pin-ok://heartbeat".to_string(),
+            sessions: "test-map-pin-ok://sessions".to_string(),
+            ctrl_gen: ctrl_gen.to_string(),
+            ..Default::default()
+        },
+        ..ConfigSnapshot::default()
+    };
+
+    // Bootstrap armed at (10, 2) with empty ctrl_gen pin -> has_fd() == false.
+    let mut seed_req = req("apply_snapshot");
+    seed_req.snapshot = Some(make_snap(10, 2, ""));
+    assert!(run_request(state.clone(), seed_req).ok);
+    {
+        let mut guard = state.lock().expect("state");
+        guard.status.capabilities.forwarding_supported = true;
+        guard.afxdp.force_ipsec_sa_ready = true;
+    }
+    let mut arm_req = req("set_forwarding_state");
+    arm_req.forwarding = Some(ForwardingControlRequest { armed: true });
+    assert!(run_request(state.clone(), arm_req).ok);
+    let reconcile_calls_before = {
+        let guard = state.lock().expect("state");
+        assert!(!guard.afxdp.ctrl_stamp.has_fd());
+        assert_eq!(guard.afxdp.ctrl_stamp_counters(), (0, 0));
+        guard.afxdp.reconcile_calls
+    };
+
+    // 1. Same-plan refresh with failing ctrl_gen pin fails closed atomically.
+    let mut bad_req = req("apply_snapshot");
+    bad_req.snapshot = Some(make_snap(11, 2, "test-map-pin-fail://ctrl_gen"));
+    let bad_resp = run_request(state.clone(), bad_req);
+    assert!(
+        !bad_resp.ok && bad_resp.error.contains("ctrl_gen"),
+        "bad ctrl_gen pin on same-plan refresh must fail closed, got ok={} err={:?}",
+        bad_resp.ok,
+        bad_resp.error
+    );
+    {
+        let guard = state.lock().expect("state");
+        assert_eq!(guard.afxdp.reconcile_calls, reconcile_calls_before);
+        assert_eq!(guard.afxdp.published_ctrl_stamp().config_generation, 10);
+        assert!(!guard.afxdp.ctrl_stamp.has_fd());
+        assert_eq!(guard.afxdp.ctrl_stamp_counters(), (0, 0));
+    }
+
+    // 2. Same-plan refresh with valid ctrl_gen pin opens, installs, and stamps.
+    let mut ok_req = req("apply_snapshot");
+    ok_req.snapshot = Some(make_snap(11, 2, "test-map-pin-ok://ctrl_gen"));
+    let ok_resp = run_request(state.clone(), ok_req);
+    assert!(ok_resp.ok, "valid same-plan refresh: {}", ok_resp.error);
+    assert_eq!(ok_resp.status.expect("status").ctrl_stamp_advances_total, 1);
+    {
+        let guard = state.lock().expect("state");
+        assert_eq!(
+            guard.afxdp.reconcile_calls, reconcile_calls_before,
+            "premise: must take same-plan refresh_runtime_snapshot_inner, not full reconcile"
+        );
+        assert_eq!(guard.afxdp.published_ctrl_stamp().config_generation, 11);
+        assert!(guard.afxdp.ctrl_stamp.has_fd());
+        assert_eq!(
+            guard.afxdp.ctrl_stamp.pin_path(),
+            Some("test-map-pin-ok://ctrl_gen")
+        );
+    }
+
+    // 3. Steady-state same-plan refresh with unchanged pin reuses cached fd.
+    let mut next_req = req("apply_snapshot");
+    next_req.snapshot = Some(make_snap(12, 2, "test-map-pin-ok://ctrl_gen"));
+    let next_resp = run_request(state.clone(), next_req);
+    assert!(next_resp.ok, "second same-plan refresh: {}", next_resp.error);
+    assert_eq!(
+        next_resp.status.expect("status").ctrl_stamp_advances_total,
+        2
+    );
+
+    // 4. Changed pin that fails to open rejects atomically and preserves prior fd.
+    let mut bad_change_req = req("apply_snapshot");
+    bad_change_req.snapshot = Some(make_snap(13, 2, "test-map-pin-fail://ctrl_gen_new"));
+    let bad_change_resp = run_request(state.clone(), bad_change_req);
+    assert!(
+        !bad_change_resp.ok && bad_change_resp.error.contains("ctrl_gen"),
+        "changed bad ctrl_gen pin must fail closed, got ok={} err={:?}",
+        bad_change_resp.ok,
+        bad_change_resp.error
+    );
+    let guard = state.lock().expect("state");
+    assert_eq!(guard.afxdp.reconcile_calls, reconcile_calls_before);
+    assert_eq!(guard.afxdp.published_ctrl_stamp().config_generation, 12);
+    assert!(guard.afxdp.ctrl_stamp.has_fd());
+    assert_eq!(
+        guard.afxdp.ctrl_stamp.pin_path(),
+        Some("test-map-pin-ok://ctrl_gen")
+    );
+    assert_eq!(guard.afxdp.ctrl_stamp_counters(), (2, 0));
+}
 #[test]
 fn session_delta_loss_probe_uses_wait_start_baseline_18635() {
     use crate::protocol::{SessionDeltaLossBaseline, SessionDeltaLossProbeRequest};

@@ -798,7 +798,7 @@ fn project_status_inner(state: &mut ServerState, consume_cos_sojourn_window: boo
     state.status.fabric_link_unresolved_peer_total =
         state.afxdp.fabric_link_unresolved_peer_total();
     state.status.ambiguous_fabric_zone_count = state.afxdp.ambiguous_fabric_zone_count();
-    // #18560: helper-side userspace_ctrl stamp advances.
+    // #18603: helper-only `userspace_ctrl_gen` stamp write counters.
     let (advances, errors) = state.afxdp.ctrl_stamp_counters();
     state.status.ctrl_stamp_advances_total = advances;
     state.status.ctrl_stamp_errors_total = errors;

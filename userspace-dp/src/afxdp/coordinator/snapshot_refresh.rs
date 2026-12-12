@@ -355,6 +355,35 @@ impl super::Coordinator {
                 return Err(err);
             }
         };
+        // #18603 (Seat 2 B1): on an armed same-plan refresh, open & shape-verify
+        // `map_pins.ctrl_gen` before committing `policy_state`/`forwarding`/
+        // `validation` whenever no fd is cached yet or the pin path changed.
+        // Steady-state refreshes with an unchanged pin pay zero extra syscalls;
+        // a bad or wrong-shape pin fails closed atomically with prior live state
+        // untouched.
+        let refreshed_ctrl_gen_fd = if spawn_wg && !snapshot.map_pins.ctrl_gen.is_empty() {
+            let pin = snapshot.map_pins.ctrl_gen.as_str();
+            if !self.ctrl_stamp.has_fd() || self.ctrl_stamp.pin_path() != Some(pin) {
+                match crate::afxdp::bpf_map::open_ctrl_gen_row(pin) {
+                    Ok(fd) => Some((fd, pin)),
+                    Err(err) => {
+                        eprintln!(
+                            "xpf-userspace-dp: userspace_ctrl_gen open failed during runtime-snapshot refresh ({pin}): {err} — keeping previous forwarding state (#18603)"
+                        );
+                        return Err(
+                            crate::policy::SnapshotIntegrityError::CtrlGenMapPinOpenFailed {
+                                pin: pin.to_string(),
+                                detail: err.to_string(),
+                            },
+                        );
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         policy_state.commit();
 
         // #3766: the build succeeded. From here on every step is
@@ -663,6 +692,9 @@ impl super::Coordinator {
         // The `#[cfg(test)] runtime_view_at_publish` seam inside
         // `store_runtime_view` records the intended pair + the previous view
         // for the RED-on-revert test.
+        if let Some((fd, pin)) = refreshed_ctrl_gen_fd {
+            self.ctrl_stamp.install_fd(Some(fd), Some(pin));
+        }
         self.publish_runtime_view();
         // #19034 (Codex review of 1f6c9fa7f1): a cached FabricRedirect takes
         // its MACs from the fabric link, not from the neighbor tables, and

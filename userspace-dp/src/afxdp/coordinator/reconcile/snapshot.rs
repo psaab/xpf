@@ -674,7 +674,10 @@ pub(super) fn apply_snapshot(
     // fd (clearing `last_stamped`) BEFORE `publish_runtime_view` below so the
     // very first publish after bootstrap, arm, or rebind writes `(cfg, fib)`
     // immediately after the worker-visible `RuntimeView` store.
-    coord.ctrl_stamp.install_fd(fds.ctrl_gen_fd.take());
+    coord.ctrl_stamp.install_fd(
+        fds.ctrl_gen_fd.take(),
+        (!snapshot.map_pins.ctrl_gen.is_empty()).then_some(snapshot.map_pins.ctrl_gen.as_str()),
+    );
     // #6592: ONE worker-visible store carrying both halves. `coord.validation`
     // was assigned at the head of this function and `coord.forwarding` is the
     // reconciled table, so this publishes the new generation's coherent pair

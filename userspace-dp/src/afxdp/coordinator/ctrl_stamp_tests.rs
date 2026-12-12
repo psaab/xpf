@@ -239,7 +239,7 @@ fn reinstall_fd_resets_last_stamped_for_bootstrap_and_rebind_18603() {
     coord.republish_runtime_validation();
     assert_eq!(row.update_count(), 1);
 
-    coord.ctrl_stamp.install_fd(None);
+    coord.ctrl_stamp.install_fd(None, None);
     coord.republish_runtime_validation();
     assert_eq!(
         row.update_count(),
@@ -312,4 +312,38 @@ fn open_snapshot_maps_ctrl_gen_empty_vs_present_and_bad_pin_18603() {
         }
         other => panic!("expected OpenMapFailed(ctrl_gen), got {other:?}"),
     }
+}
+
+/// #18603 (Seat 2 B2): `stop_for_link_cycle` / `stop_preserving_forwarding_inner`
+/// preserves forwarding/validation baselines for the upcoming rebind, but workers
+/// are stopped and `stop_inner` dropped the cached fd — it must NEVER stamp
+/// `userspace_ctrl_gen`, in production OR under `test_io`.
+#[test]
+fn stop_for_link_cycle_never_stamps_even_with_test_io_18603() {
+    let mut coord = coordinator_with_published(INITIAL);
+    let row = coord.install_ctrl_gen_test_row();
+    coord.republish_runtime_validation();
+    assert_eq!(row.update_count(), 1);
+
+    coord.stop_for_link_cycle();
+    assert!(
+        !coord.ctrl_stamp.has_fd(),
+        "stop_for_link_cycle must drop the cached ctrl_gen fd"
+    );
+    assert_eq!(coord.ctrl_stamp.pin_path(), None);
+    assert_eq!(
+        row.update_count(),
+        1,
+        "stop_for_link_cycle's preserving publish must not write userspace_ctrl_gen"
+    );
+    assert_eq!(coord.ctrl_stamp_counters(), (1, 0));
+
+    // Once active again (rebind/publish), stamping is no longer suppressed and
+    // re-stamps the same generation because stop_inner cleared last_stamped.
+    coord.republish_runtime_validation();
+    assert_eq!(
+        row.update_count(),
+        2,
+        "active publish after stop_for_link_cycle must re-stamp userspace_ctrl_gen"
+    );
 }

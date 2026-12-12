@@ -494,9 +494,8 @@ pub struct Coordinator {
     pub(crate) ipsec_snapshot_generation: u64,
     pub(crate) pmech_inventory: Arc<PMechInventory>,
     pub(crate) runtime_view_publication_generation: u64,
-    /// #18560: the Go grant under which the helper advances the
-    /// `userspace_ctrl` generation stamp at the view store, plus its
-    /// diagnostics (`ctrl_stamp.rs`).
+    /// #18603: cached `userspace_ctrl_gen` map fd, last-stamped generation,
+    /// and write diagnostics (`ctrl_stamp.rs`).
     pub(crate) ctrl_stamp: ctrl_stamp::CtrlStampState,
     /// PPTP enable-epoch publisher state: last published enabled bit and
     /// the epoch to stamp on the next publish when it flips.
@@ -941,7 +940,13 @@ impl Coordinator {
         self.forwarding = preserved_forwarding;
         self.validation = preserved_validation;
         self.neighbors.replace_manager_keys(preserved_manager_keys);
+        // #18603 (Seat 2 B2): workers are stopped and `stop_inner` dropped the
+        // cached `ctrl_gen` fd; this preserving publish exists solely for the
+        // next reconcile/rebind baseline and must never stamp `ctrl_gen` (in
+        // production OR under `test_io`).
+        let prev_suppress = self.ctrl_stamp.set_suppress_stamping(true);
         self.publish_runtime_view();
+        self.ctrl_stamp.set_suppress_stamping(prev_suppress);
     }
 
     /// #15950: bring-up failure rollback that stops workers (so none forward
