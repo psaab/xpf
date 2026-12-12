@@ -2,7 +2,6 @@ package frr
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"net/netip"
 	"os"
@@ -17,31 +16,55 @@ import (
 // #19109 + #19122: graceful HA shutdown withdrawal for FRR state that neither
 // VIP removal nor the #19083 static-NHT blackhole filter withdraws on its own:
 //
+//   - #19109: RG0-following global IGP interfaces (OSPFv2, OSPFv3, IS-IS, RIP),
+//     BGP neighbors, and non-RETH peerings inside RETH-bearing virtual-router
+//     VRFs whose addresses are not data-RG VIPs and therefore keep advertising
+//     after direct-VIP / VRRP teardown (plus RETH-member link-local/L2 IGPs).
 //   - #19122: interface-qualified IPv4 gateways (`ip route P GW IFACE`),
 //     interface-only IPv4/IPv6 statics (`ip|ipv6 route P IFACE`), and IPv6
 //     link-local next hops (`ipv6 route P fe80::... [IFACE]`). FRR staticd
 //     bypasses NHT for IFNAME classes and keeps them active as long as the
 //     interface exists.
-//   - #19109: RG0-following global IGP interfaces (OSPFv2, OSPFv3, IS-IS, RIP)
-//     and BGP neighbors whose addresses are not data-RG VIPs and therefore keep
-//     advertising after direct-VIP / VRRP teardown.
 //
-// StopWithGracefulWithdraw runs a single bounded `vtysh` configuration batch
-// under reloadMu inside shutdownFRRStopCap (2.5s), without writing frr.conf or
-// running frr-reload.py, and cooperates with any owed #19083 static-NHT rebind.
-// BGP neighbors are removed via `no neighbor <addr>` (never `neighbor shutdown`)
-// so the next startup restores cleanly under both `frr-reload.py` and the
-// additive `vtysh -f` fallback.
+// Candidates are single-sourced from rendered config (`buildManagedSection` on
+// a read-only throwaway Manager) so every fail-closed auth/NET/conflict belt
+// (#14388/#14397/#14398/#14977/#15013/#16625/#16628/#16865/#17735/#19255/#19296)
+// applies identically. StopWithGracefulWithdraw executes per-section isolated
+// `vtysh` batches (BGP, interface-mode IGPs, RIP, IFNAME statics) under
+// reloadMu inside shutdownFRRStopCap (2.5s), without writing frr.conf or
+// running frr-reload.py, so an already-absent line in one section can never
+// fail-stop `vtysh -c` and abort withdrawal of live peerings in other sections.
+// BGP neighbors use `no neighbor <addr>` (never `neighbor shutdown`) so the
+// next startup restores cleanly under both `frr-reload.py` and additive
+// `vtysh -f`.
 
-// GracefulShutdownWithdrawInput supplies the synthetic ownership views and
-// pre-resign ownership snapshot needed to build the #19109/#19122 withdrawal
-// batch during a planned HA shutdown.
+// GracefulShutdownWithdrawInput supplies the rendered-ownership views needed
+// during a planned peered HA stop:
+//   - AllOwned: all RGs and RG0 owned (superset used when degraded or frr.conf
+//     is unreadable, and to define the HA-managed candidate universe).
+//   - PreResignOwned: the node's actual pre-resign primary RG + RG0 ownership
+//     snapshot (so multi-RG splits only withdraw the RGs this node actually
+//     owned, and clean standbys match AllDemoted and emit zero batches).
+//   - AllDemoted: all RGs and RG0 demoted (node-local baseline that must not be
+//     withdrawn).
 type GracefulShutdownWithdrawInput struct {
-	AllOwned             *FullConfig
-	WithoutGlobal        *FullConfig
-	AllDemoted           *FullConfig
-	PreResignGlobalOwned bool
-	PreResignAnyRGOwned  bool
+	AllOwned       *FullConfig
+	PreResignOwned *FullConfig
+	AllDemoted     *FullConfig
+}
+
+// staticRouteModifierKeywords19122 are FRR static-route modifier keywords that
+// can appear after a prefix/next-hop and are never interface names.
+var staticRouteModifierKeywords19122 = map[string]bool{
+	"vrf":         true,
+	"table":       true,
+	"tag":         true,
+	"nexthop-vrf": true,
+	"onlink":      true,
+	"bfd":         true,
+	"label":       true,
+	"color":       true,
+	"segments":    true,
 }
 
 // IsStaticIFNAMEClass19122 reports whether a rendered FRR static route line
@@ -52,67 +75,62 @@ type GracefulShutdownWithdrawInput struct {
 //  2. Interface-only IPv4/IPv6 (`ip|ipv6 route P IFACE ...`)
 //  3. IPv6 link-local gateway with or without interface (`ipv6 route P fe80::... [IFACE] ...`)
 //
-// Plain IPv4/IPv6 gateways (#19083 NHT-covered), global IPv6 gateway+interface
-// (zebra connected-covered), and negative routes (`Null0`, `reject`,
-// `blackhole`) return false. Trailing `vrf <name>`, `table <id>`, and numeric
-// admin distance modifiers are stripped before classification.
+// Plain IPv4/IPv6 gateways (#19083 NHT-covered, with any trailing modifiers
+// such as distance/vrf/table/tag/nexthop-vrf/onlink/bfd/label/color/segments),
+// global IPv6 gateway+interface (zebra connected-covered), negative routes
+// (`Null0`, `reject`, `blackhole`), invalid prefixes, and family mismatches
+// return false.
 func IsStaticIFNAMEClass19122(line string) bool {
 	f := strings.Fields(line)
 	if len(f) < 4 || (f[0] != "ip" && f[0] != "ipv6") || f[1] != "route" {
 		return false
 	}
-	hop := f[3:]
-	for {
-		n := len(hop)
-		switch {
-		case n >= 2 && hop[n-2] == "vrf":
-			hop = hop[:n-2]
-			continue
-		case n >= 2 && hop[n-2] == "table":
-			hop = hop[:n-2]
-			continue
-		case n >= 1 && allDigits19050(hop[n-1]):
-			hop = hop[:n-1]
-			continue
-		}
-		break
-	}
-	if len(hop) == 0 {
+	if !validFRRRoutePrefix(f[2]) {
 		return false
 	}
-	if isNegativeStaticTarget19122(hop[0]) {
+	isV6 := f[0] == "ipv6"
+	if (config.FRRAddrFamily(f[2]) == "v6") != isV6 {
 		return false
 	}
-	switch len(hop) {
-	case 1:
-		gw, err := netip.ParseAddr(hop[0])
-		if err != nil {
-			// Interface-only IPv4 or IPv6 static route.
-			return true
-		}
-		// Bare IPv6 link-local gateway (without interface).
-		return f[0] == "ipv6" && gw.Is6() && !gw.Is4In6() && gw.IsLinkLocalUnicast()
-	case 2:
-		if isNegativeStaticTarget19122(hop[1]) {
+	tok3 := f[3]
+	if isNegativeStaticTarget19122(tok3) {
+		return false
+	}
+	gw, err := netip.ParseAddr(tok3)
+	if err != nil {
+		// Non-IP first hop operand: interface-only static iff it is neither a
+		// numeric distance nor a static-route modifier keyword.
+		if allDigits19050(tok3) || staticRouteModifierKeywords19122[strings.ToLower(tok3)] {
 			return false
 		}
-		gw, err := netip.ParseAddr(hop[0])
-		if err != nil {
+		return true
+	}
+	if isV6 {
+		if !gw.Is6() || gw.Is4In6() {
 			return false
 		}
-		if f[0] == "ip" && gw.Is4() {
-			// Operator-qualified IPv4 gateway + interface.
-			return true
-		}
-		if f[0] == "ipv6" && gw.Is6() && !gw.Is4In6() {
-			// IPv6 link-local gateway + interface; global IPv6 gateway +
-			// interface is covered by zebra's connected-route check.
-			return gw.IsLinkLocalUnicast()
-		}
-		return false
-	default:
+		// IPv6 link-local gateway (with or without interface) is #19122;
+		// global IPv6 gateway (plain -> #19083 NHT, gw+ifname -> zebra
+		// connected check) is not.
+		return gw.IsLinkLocalUnicast()
+	}
+	if !gw.Is4() {
 		return false
 	}
+	// IPv4 gateway: #19122 iff f[4] exists and is an interface token (not
+	// numeric distance, not negative target, not an IP, and not an FRR
+	// static-route modifier keyword).
+	if len(f) < 5 {
+		return false
+	}
+	tok4 := f[4]
+	if allDigits19050(tok4) || isNegativeStaticTarget19122(tok4) || staticRouteModifierKeywords19122[strings.ToLower(tok4)] {
+		return false
+	}
+	if _, err := netip.ParseAddr(tok4); err == nil {
+		return false
+	}
+	return true
 }
 
 func isNegativeStaticTarget19122(tok string) bool {
@@ -135,22 +153,22 @@ type headerItemKey19109 struct {
 }
 
 type managedSectionPresence19109 struct {
-	statics   map[string]bool
-	ospfArea  map[ifaceAreaKey19109]bool
-	ospf6Area map[ifaceAreaKey19109]bool
-	isisIface map[string]bool
-	ripNet    map[headerItemKey19109]bool
-	bgpNeigh  map[headerItemKey19109]bool
+	statics   map[string]string             // normalized -> exact rendered static line
+	ospfArea  map[ifaceAreaKey19109]string  // (iface, areaKey) -> exact rendered areaID
+	ospf6Area map[ifaceAreaKey19109]string  // (iface, areaKey) -> exact rendered areaID
+	isisIface map[string]bool               // iface -> true
+	ripNet    map[headerItemKey19109]bool   // (router rip[ vrf X], iface) -> true
+	bgpNeigh  map[headerItemKey19109]string // (router bgp AS[ vrf X], canonAddr) -> exact rendered addr
 }
 
 func parseManagedSectionPresence19109(managedSection string) managedSectionPresence19109 {
 	p := managedSectionPresence19109{
-		statics:   make(map[string]bool),
-		ospfArea:  make(map[ifaceAreaKey19109]bool),
-		ospf6Area: make(map[ifaceAreaKey19109]bool),
+		statics:   make(map[string]string),
+		ospfArea:  make(map[ifaceAreaKey19109]string),
+		ospf6Area: make(map[ifaceAreaKey19109]string),
 		isisIface: make(map[string]bool),
 		ripNet:    make(map[headerItemKey19109]bool),
-		bgpNeigh:  make(map[headerItemKey19109]bool),
+		bgpNeigh:  make(map[headerItemKey19109]string),
 	}
 	if managedSection == "" {
 		return p
@@ -175,7 +193,10 @@ func parseManagedSectionPresence19109(managedSection string) managedSectionPrese
 			mode, curIface, curHeader = "", "", ""
 			switch {
 			case isStaticRouteLine19050(trimmed):
-				p.statics[normalizeRouteLine19050(trimmed)] = true
+				norm := normalizeRouteLine19050(trimmed)
+				if _, seen := p.statics[norm]; !seen {
+					p.statics[norm] = trimmed
+				}
 			case strings.HasPrefix(trimmed, "interface "):
 				mode = "iface"
 				curIface = strings.TrimSpace(strings.TrimPrefix(trimmed, "interface "))
@@ -197,10 +218,16 @@ func parseManagedSectionPresence19109(managedSection string) managedSectionPrese
 			switch {
 			case strings.HasPrefix(trimmed, "ip ospf area "):
 				areaID := strings.TrimSpace(strings.TrimPrefix(trimmed, "ip ospf area "))
-				p.ospfArea[ifaceAreaKey19109{iface: curIface, areaKey: ospfAreaIdentity11400(areaID)}] = true
+				key := ifaceAreaKey19109{iface: curIface, areaKey: ospfAreaIdentity11400(areaID)}
+				if _, seen := p.ospfArea[key]; !seen {
+					p.ospfArea[key] = areaID
+				}
 			case strings.HasPrefix(trimmed, "ipv6 ospf6 area "):
 				areaID := strings.TrimSpace(strings.TrimPrefix(trimmed, "ipv6 ospf6 area "))
-				p.ospf6Area[ifaceAreaKey19109{iface: curIface, areaKey: ospfAreaIdentity11400(areaID)}] = true
+				key := ifaceAreaKey19109{iface: curIface, areaKey: ospfAreaIdentity11400(areaID)}
+				if _, seen := p.ospf6Area[key]; !seen {
+					p.ospf6Area[key] = areaID
+				}
 			case trimmed == "ip router isis xpf" || trimmed == "ipv6 router isis xpf":
 				p.isisIface[curIface] = true
 			}
@@ -212,190 +239,113 @@ func parseManagedSectionPresence19109(managedSection string) managedSectionPrese
 		case "bgp":
 			f := strings.Fields(trimmed)
 			if len(f) >= 4 && f[0] == "neighbor" && f[2] == "remote-as" {
-				p.bgpNeigh[headerItemKey19109{
+				key := headerItemKey19109{
 					header: curHeader,
 					item:   config.CanonicalBGPNeighborIdentity(f[1]),
-				}] = true
+				}
+				if _, seen := p.bgpNeigh[key]; !seen {
+					p.bgpNeigh[key] = f[1]
+				}
 			}
 		}
 	}
 	return p
 }
 
-type bgpScopeKey19109 struct {
-	vrfSuffix string
-	localAS   uint32
-}
-
-type bgpNeighborKey19109 struct {
-	scope bgpScopeKey19109
-	canon string
-}
-
-type protocolWithdrawSnapshot19109 struct {
-	ospf     map[ifaceAreaKey19109]string // (iface, areaKey) -> areaID spelling
-	ospfv3   map[ifaceAreaKey19109]string // (iface, areaKey) -> areaID spelling
-	isis     map[string]bool              // iface -> true
-	rip      map[headerItemKey19109]bool  // (router rip[ vrf X], iface) -> true
-	bgpNeigh map[bgpNeighborKey19109]string
-}
-
-func collectProtocolWithdrawSnapshot19109(fc *FullConfig) protocolWithdrawSnapshot19109 {
-	snap := protocolWithdrawSnapshot19109{
-		ospf:     make(map[ifaceAreaKey19109]string),
-		ospfv3:   make(map[ifaceAreaKey19109]string),
-		isis:     make(map[string]bool),
-		rip:      make(map[headerItemKey19109]bool),
-		bgpNeigh: make(map[bgpNeighborKey19109]string),
-	}
+// renderManagedSectionReadOnly19109 renders fc through the canonical
+// buildManagedSection pipeline on a throwaway Manager and shallow copy of fc,
+// guaranteeing 100% parity with all protocol/static fail-closed belts without
+// mutating the live Manager's render state (quarantined, narrowed, ripGroupIdx)
+// or the caller's FullConfig.
+func renderManagedSectionReadOnly19109(fc *FullConfig) string {
 	if fc == nil {
-		return snap
+		return ""
 	}
-	resolveIfName := memoizeIfNameResolver19366(fc.ifNameResolver())
-	collectScope := func(vrfName string, ospf *config.OSPFConfig, ospfv3 *config.OSPFv3Config, isis *config.ISISConfig, rip *config.RIPConfig, bgp *config.BGPConfig) {
-		vrfSuffix := ""
-		if vrfName != "" {
-			vrfSuffix = " vrf " + sanitizeFRRValue(vrfName)
-		}
-		if ospf != nil && !ospf.Disable {
-			rOSPF := resolveOSPFIfNames(resolveIfName, ospf)
-			rendered, order, _ := collectOSPFv2Interfaces19255(rOSPF, false)
-			for _, name := range order {
-				state, ok := rendered[name]
-				if !ok || state.settings.Disable || !validFRRInterfaceOperand(state.settings.Name) || !validFRROSPFArea(state.area.id) {
-					continue
-				}
-				key := ifaceAreaKey19109{iface: state.settings.Name, areaKey: state.area.key}
-				if _, seen := snap.ospf[key]; !seen {
-					snap.ospf[key] = state.area.id
-				}
-			}
-		}
-		if ospfv3 != nil && !ospfv3.Disable {
-			rOSPFv3 := resolveOSPFv3IfNames(resolveIfName, ospfv3)
-			rendered, order := collectOSPFv3Interfaces19255(rOSPFv3)
-			for _, name := range order {
-				state, ok := rendered[name]
-				if !ok || state.settings.Disable || !validFRRInterfaceOperand(state.settings.Name) || !validFRROSPFArea(state.area.id) {
-					continue
-				}
-				key := ifaceAreaKey19109{iface: state.settings.Name, areaKey: state.area.key}
-				if _, seen := snap.ospfv3[key]; !seen {
-					snap.ospfv3[key] = state.area.id
-				}
-			}
-		}
-		if isis != nil && !isis.Disable {
-			rISIS := resolveISISIfNames(resolveIfName, isis)
-			for _, iface := range rISIS.Interfaces {
-				if iface == nil || iface.Disable || !validFRRInterfaceOperand(iface.Name) {
-					continue
-				}
-				snap.isis[iface.Name] = true
-			}
-		}
-		if rip != nil && !rip.Disable && !config.RIPISISDistanceConflict(rip, isis) {
-			rRIP := resolveRIPIfNames(resolveIfName, rip)
-			contested := make(map[string]bool)
-			for _, iface := range config.RIPContestedInterfaces16625(rRIP) {
-				contested[iface] = true
-			}
-			ripHeader := "router rip" + vrfSuffix
-			for _, iface := range rRIP.Interfaces {
-				if contested[iface] || !validFRRInterfaceOperand(iface) {
-					continue
-				}
-				snap.rip[headerItemKey19109{header: ripHeader, item: iface}] = true
-			}
-		}
-		if bgp != nil && !bgp.Disable && bgp.LocalAS > 0 {
-			scope := bgpScopeKey19109{vrfSuffix: vrfSuffix, localAS: bgp.LocalAS}
-			for _, n := range bgp.Neighbors {
-				if n == nil || n.Disable || n.PeerAS == 0 || !validBGPNeighborAddress(n.Address) {
-					continue
-				}
-				if n.AuthPassword.Reveal() != "" {
-					tok, ok := authTokenOrOmit("bgp", &n.AuthPassword)
-					if !ok || len(tok) > config.MaxBGPAuthKeyLen {
-						continue
-					}
-				}
-				key := bgpNeighborKey19109{
-					scope: scope,
-					canon: config.CanonicalBGPNeighborIdentity(n.Address),
-				}
-				if _, seen := snap.bgpNeigh[key]; !seen {
-					snap.bgpNeigh[key] = n.Address
-				}
-			}
-		}
-	}
-
-	collectScope("", fc.OSPF, fc.OSPFv3, fc.ISIS, fc.RIP, fc.BGP)
-	for _, inst := range fc.Instances {
-		// Forwarding instances have no VRF device and never render protocols (#9409/#16204).
-		if inst.VRFName == "" && inst.TableID > 0 {
-			continue
-		}
-		collectScope(inst.VRFName, inst.OSPF, inst.OSPFv3, inst.ISIS, inst.RIP, inst.BGP)
-	}
-	return snap
+	cp := *fc
+	return (&Manager{}).buildManagedSection(&cp)
 }
 
-// buildGracefulShutdownWithdrawLinesLocked computes the single deterministic
-// sorted vtysh withdrawal batch for #19122 (IFNAME-class owned statics) and
-// #19109 (RG0-following global IGP interfaces and BGP neighbors). Caller holds
-// reloadMu.
+func sortRouterHeaders19109(headers []string) {
+	sort.Slice(headers, func(i, j int) bool {
+		vi := strings.Contains(headers[i], " vrf ")
+		vj := strings.Contains(headers[j], " vrf ")
+		if vi != vj {
+			return !vi // default VRF before named VRFs
+		}
+		return headers[i] < headers[j]
+	})
+}
+
+// buildGracefulShutdownWithdrawBatchesLocked computes the ordered, per-section
+// isolated vtysh withdrawal batches for #19109 (BGP neighbors, interface-mode
+// IGPs, RIP) and #19122 (IFNAME-class owned statics). Caller holds reloadMu.
 //
-// Clean peered standby gate: each candidate is included iff it is present in
-// managedSection, OR the manager is currently degraded (additive fallback may
-// have left stale running config), OR the node owned the corresponding scope
-// before resign (PreResignAnyRGOwned for #19122 statics; PreResignGlobalOwned
-// for #19109 RG0-following peerings).
-func (m *Manager) buildGracefulShutdownWithdrawLinesLocked(in GracefulShutdownWithdrawInput, managedSection string) []string {
-	if in.AllOwned == nil {
+// Section isolation prevents FRR `vtysh -c` fail-stop behavior
+// (`CMD_WARNING_CONFIG_FAILED`) on an already-absent line in one section from
+// aborting withdrawal of live peerings in subsequent sections. Order puts
+// highest-impact dynamic routing peerings first: BGP -> IGP -> RIP -> statics.
+//
+// Candidate gating:
+//   - Every candidate is drawn from rendered AllOwned \ rendered AllDemoted
+//     (and for statics, filtered by IsStaticIFNAMEClass19122).
+//   - When clean (!m.degraded.Load() && !forceAll), a candidate is included iff
+//     it is present in live managedSection OR in rendered PreResignOwned (the
+//     node's actual pre-resign primary RG set). Clean peered standbys therefore
+//     produce 0 batches, and multi-RG splits never emit unowned RG items.
+//   - When degraded or frr.conf was unreadable (forceAll), the full
+//     AllOwned \ AllDemoted candidate set is emitted across isolated sections.
+func (m *Manager) buildGracefulShutdownWithdrawBatchesLocked(in GracefulShutdownWithdrawInput, managedSection string, forceAll bool) [][]string {
+	if in.AllOwned == nil || in.AllDemoted == nil {
 		return nil
 	}
-	degraded := m.degraded.Load()
-	presence := parseManagedSectionPresence19109(managedSection)
+	includeAll := forceAll || m.degraded.Load()
 
-	var out []string
-
-	// 1. #19122: IFNAME-class owned statics (AllOwned \ AllDemoted).
-	if in.AllDemoted != nil {
-		demoted := make(map[string]bool)
-		for _, line := range m.RenderStaticLines(in.AllDemoted) {
-			demoted[normalizeRouteLine19050(line)] = true
-		}
-		seenStatic := make(map[string]bool)
-		var staticWithdraw []string
-		for _, line := range m.RenderStaticLines(in.AllOwned) {
-			norm := normalizeRouteLine19050(line)
-			if norm == "" || demoted[norm] || seenStatic[norm] {
-				continue
-			}
-			if !IsStaticIFNAMEClass19122(line) {
-				continue
-			}
-			if !in.PreResignAnyRGOwned && !degraded && !presence.statics[norm] {
-				continue
-			}
-			seenStatic[norm] = true
-			staticWithdraw = append(staticWithdraw, "no "+line)
-		}
-		sort.Strings(staticWithdraw)
-		out = append(out, staticWithdraw...)
+	allSnap := parseManagedSectionPresence19109(renderManagedSectionReadOnly19109(in.AllOwned))
+	demotedSnap := parseManagedSectionPresence19109(renderManagedSectionReadOnly19109(in.AllDemoted))
+	var preResignSnap, liveSnap managedSectionPresence19109
+	if !includeAll {
+		preResignSnap = parseManagedSectionPresence19109(renderManagedSectionReadOnly19109(in.PreResignOwned))
+		liveSnap = parseManagedSectionPresence19109(managedSection)
 	}
 
-	if in.WithoutGlobal == nil {
-		return out
+	var batches [][]string
+
+	// Section 1: #19109 BGP neighbors (default + non-forwarding VRF instances).
+	// Emits `no neighbor <addr>`, NEVER `neighbor <addr> shutdown`.
+	bgpByHeader := make(map[string][]string)
+	for key, addr := range allSnap.bgpNeigh {
+		if _, kept := demotedSnap.bgpNeigh[key]; kept {
+			continue
+		}
+		if !includeAll {
+			_, inLive := liveSnap.bgpNeigh[key]
+			_, inPre := preResignSnap.bgpNeigh[key]
+			if !inLive && !inPre {
+				continue
+			}
+		}
+		bgpByHeader[key.header] = append(bgpByHeader[key.header], addr)
+	}
+	if len(bgpByHeader) > 0 {
+		headers := make([]string, 0, len(bgpByHeader))
+		for h := range bgpByHeader {
+			headers = append(headers, h)
+		}
+		sortRouterHeaders19109(headers)
+		var bgpLines []string
+		for _, h := range headers {
+			addrs := bgpByHeader[h]
+			sort.Strings(addrs)
+			bgpLines = append(bgpLines, h)
+			for _, addr := range addrs {
+				bgpLines = append(bgpLines, "no neighbor "+addr)
+			}
+			bgpLines = append(bgpLines, "exit")
+		}
+		batches = append(batches, bgpLines)
 	}
 
-	allProto := collectProtocolWithdrawSnapshot19109(in.AllOwned)
-	noGlobalProto := collectProtocolWithdrawSnapshot19109(in.WithoutGlobal)
-
-	// 2. #19109: RG0-following IGP interfaces (AllOwned \ WithoutGlobal).
-	// Collect interface-mode commands grouped by resolved kernel netdev name.
+	// Section 2: #19109 interface-mode IGPs (OSPFv2, OSPFv3, IS-IS).
 	type ifaceIGPWithdraw struct {
 		ospf   []string
 		ospfv3 []string
@@ -410,113 +360,127 @@ func (m *Manager) buildGracefulShutdownWithdrawLinesLocked(in GracefulShutdownWi
 		}
 		return entry
 	}
-	for key, areaID := range allProto.ospf {
-		if _, kept := noGlobalProto.ospf[key]; kept {
+	for key, areaID := range allSnap.ospfArea {
+		if _, kept := demotedSnap.ospfArea[key]; kept {
 			continue
 		}
-		if !in.PreResignGlobalOwned && !degraded && !presence.ospfArea[key] {
-			continue
+		if !includeAll {
+			_, inLive := liveSnap.ospfArea[key]
+			_, inPre := preResignSnap.ospfArea[key]
+			if !inLive && !inPre {
+				continue
+			}
 		}
-		entry := ensureIface(key.iface)
-		entry.ospf = append(entry.ospf, "no ip ospf area "+areaID)
+		ensureIface(key.iface).ospf = append(ensureIface(key.iface).ospf, "no ip ospf area "+areaID)
 	}
-	for key, areaID := range allProto.ospfv3 {
-		if _, kept := noGlobalProto.ospfv3[key]; kept {
+	for key, areaID := range allSnap.ospf6Area {
+		if _, kept := demotedSnap.ospf6Area[key]; kept {
 			continue
 		}
-		if !in.PreResignGlobalOwned && !degraded && !presence.ospf6Area[key] {
-			continue
+		if !includeAll {
+			_, inLive := liveSnap.ospf6Area[key]
+			_, inPre := preResignSnap.ospf6Area[key]
+			if !inLive && !inPre {
+				continue
+			}
 		}
-		entry := ensureIface(key.iface)
-		entry.ospfv3 = append(entry.ospfv3, "no ipv6 ospf6 area "+areaID)
+		ensureIface(key.iface).ospfv3 = append(ensureIface(key.iface).ospfv3, "no ipv6 ospf6 area "+areaID)
 	}
-	for iface := range allProto.isis {
-		if noGlobalProto.isis[iface] {
+	for iface := range allSnap.isisIface {
+		if demotedSnap.isisIface[iface] {
 			continue
 		}
-		if !in.PreResignGlobalOwned && !degraded && !presence.isisIface[iface] {
+		if !includeAll && !liveSnap.isisIface[iface] && !preResignSnap.isisIface[iface] {
 			continue
 		}
 		ensureIface(iface).isis = true
 	}
-	ifaceNames := make([]string, 0, len(byIface))
-	for name := range byIface {
-		ifaceNames = append(ifaceNames, name)
-	}
-	sort.Strings(ifaceNames)
-	for _, name := range ifaceNames {
-		entry := byIface[name]
-		sort.Strings(entry.ospf)
-		sort.Strings(entry.ospfv3)
-		out = append(out, "interface "+name)
-		out = append(out, entry.ospf...)
-		out = append(out, entry.ospfv3...)
-		if entry.isis {
-			out = append(out, "no ip router isis xpf", "no ipv6 router isis xpf")
+	if len(byIface) > 0 {
+		ifaceNames := make([]string, 0, len(byIface))
+		for name := range byIface {
+			ifaceNames = append(ifaceNames, name)
 		}
-		out = append(out, "exit")
+		sort.Strings(ifaceNames)
+		var igpLines []string
+		for _, name := range ifaceNames {
+			entry := byIface[name]
+			sort.Strings(entry.ospf)
+			sort.Strings(entry.ospfv3)
+			igpLines = append(igpLines, "interface "+name)
+			igpLines = append(igpLines, entry.ospf...)
+			igpLines = append(igpLines, entry.ospfv3...)
+			if entry.isis {
+				igpLines = append(igpLines, "no ip router isis xpf", "no ipv6 router isis xpf")
+			}
+			igpLines = append(igpLines, "exit")
+		}
+		batches = append(batches, igpLines)
 	}
 
-	// RIP: grouped by `router rip[ vrf <vrf>]`.
+	// Section 3: #19109 RIP (`router rip[ vrf <vrf>]`).
 	ripByHeader := make(map[string][]string)
-	for key := range allProto.rip {
-		if noGlobalProto.rip[key] {
+	for key := range allSnap.ripNet {
+		if demotedSnap.ripNet[key] {
 			continue
 		}
-		if !in.PreResignGlobalOwned && !degraded && !presence.ripNet[key] {
+		if !includeAll && !liveSnap.ripNet[key] && !preResignSnap.ripNet[key] {
 			continue
 		}
 		ripByHeader[key.header] = append(ripByHeader[key.header], key.item)
 	}
-	ripHeaders := make([]string, 0, len(ripByHeader))
-	for h := range ripByHeader {
-		ripHeaders = append(ripHeaders, h)
-	}
-	sort.Strings(ripHeaders)
-	for _, h := range ripHeaders {
-		ifaces := ripByHeader[h]
-		sort.Strings(ifaces)
-		out = append(out, h)
-		for _, iface := range ifaces {
-			out = append(out, "no network "+iface)
+	if len(ripByHeader) > 0 {
+		headers := make([]string, 0, len(ripByHeader))
+		for h := range ripByHeader {
+			headers = append(headers, h)
 		}
-		out = append(out, "exit")
-	}
-
-	// 3. #19109: RG0-following BGP neighbors (AllOwned \ WithoutGlobal).
-	// Grouped by (vrfSuffix, LocalAS); emits `no neighbor <addr>`, NEVER
-	// `neighbor <addr> shutdown`.
-	bgpByScope := make(map[bgpScopeKey19109][]string)
-	for key, addr := range allProto.bgpNeigh {
-		if _, kept := noGlobalProto.bgpNeigh[key]; kept {
-			continue
+		sortRouterHeaders19109(headers)
+		var ripLines []string
+		for _, h := range headers {
+			ifaces := ripByHeader[h]
+			sort.Strings(ifaces)
+			ripLines = append(ripLines, h)
+			for _, iface := range ifaces {
+				ripLines = append(ripLines, "no network "+iface)
+			}
+			ripLines = append(ripLines, "exit")
 		}
-		header := fmt.Sprintf("router bgp %d%s", key.scope.localAS, key.scope.vrfSuffix)
-		if !in.PreResignGlobalOwned && !degraded && !presence.bgpNeigh[headerItemKey19109{header: header, item: key.canon}] {
-			continue
-		}
-		bgpByScope[key.scope] = append(bgpByScope[key.scope], addr)
-	}
-	bgpScopes := make([]bgpScopeKey19109, 0, len(bgpByScope))
-	for scope := range bgpByScope {
-		bgpScopes = append(bgpScopes, scope)
-	}
-	sort.Slice(bgpScopes, func(i, j int) bool {
-		if bgpScopes[i].vrfSuffix != bgpScopes[j].vrfSuffix {
-			return bgpScopes[i].vrfSuffix < bgpScopes[j].vrfSuffix
-		}
-		return bgpScopes[i].localAS < bgpScopes[j].localAS
-	})
-	for _, scope := range bgpScopes {
-		addrs := bgpByScope[scope]
-		sort.Strings(addrs)
-		out = append(out, fmt.Sprintf("router bgp %d%s", scope.localAS, scope.vrfSuffix))
-		for _, addr := range addrs {
-			out = append(out, "no neighbor "+addr)
-		}
-		out = append(out, "exit")
+		batches = append(batches, ripLines)
 	}
 
+	// Section 4: #19122 IFNAME-class owned statics (AllOwned \ AllDemoted).
+	var staticLines []string
+	for norm, exact := range allSnap.statics {
+		if _, kept := demotedSnap.statics[norm]; kept {
+			continue
+		}
+		if !IsStaticIFNAMEClass19122(exact) {
+			continue
+		}
+		if !includeAll {
+			_, inLive := liveSnap.statics[norm]
+			_, inPre := preResignSnap.statics[norm]
+			if !inLive && !inPre {
+				continue
+			}
+		}
+		staticLines = append(staticLines, "no "+exact)
+	}
+	if len(staticLines) > 0 {
+		sort.Strings(staticLines)
+		batches = append(batches, staticLines)
+	}
+
+	return batches
+}
+
+// buildGracefulShutdownWithdrawLinesLocked returns the flattened withdrawal
+// lines across all sections. Caller holds reloadMu.
+func (m *Manager) buildGracefulShutdownWithdrawLinesLocked(in GracefulShutdownWithdrawInput, managedSection string) []string {
+	batches := m.buildGracefulShutdownWithdrawBatchesLocked(in, managedSection, false)
+	var out []string
+	for _, b := range batches {
+		out = append(out, b...)
+	}
 	return out
 }
 
@@ -554,11 +518,20 @@ func waitWGWithContext19109(ctx context.Context, wg *sync.WaitGroup) bool {
 	}
 }
 
+func (m *Manager) logOwedStaticNHTAbandoned19109(reason string) {
+	m.nhtRebindMu.Lock()
+	owed := m.nhtRebindOwed || m.nhtRebindRunning
+	m.nhtRebindMu.Unlock()
+	if owed {
+		slog.Error("frr: stopping with a static NHT re-evaluation owed (" + reason + "); a static registered since the last NHT event may stay an active, exportable route (#19083)")
+	}
+}
+
 // StopWithGracefulWithdraw stops background FRR workers and, when in is
-// non-nil, executes a single bounded vtysh withdrawal batch for #19109
-// (RG0-following global IGP/BGP peerings) and #19122 (IFNAME-class owned
-// statics) without modifying frr.conf or running frr-reload.py. Any owed #19083
-// static-NHT rebind cooperates inside ctx's budget in a separate batch.
+// non-nil, executes bounded per-section vtysh withdrawal batches for #19109
+// (HA-managed IGP/BGP peerings) and #19122 (IFNAME-class owned statics) without
+// modifying frr.conf or running frr-reload.py. Any owed #19083 static-NHT
+// rebind cooperates inside ctx's budget in a separate batch.
 func (m *Manager) StopWithGracefulWithdraw(ctx context.Context, in *GracefulShutdownWithdrawInput) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -591,10 +564,12 @@ func (m *Manager) stopInternal(ctx context.Context, in *GracefulShutdownWithdraw
 	} else {
 		if !waitWGWithContext19109(ctx, &m.retryWG) {
 			slog.Warn("frr: timed out waiting for degraded-retry worker during graceful shutdown (#19109, #19122)", "err", ctx.Err())
+			m.logOwedStaticNHTAbandoned19109("degraded-retry worker wait timed out")
 			return
 		}
 		if !waitWGWithContext19109(ctx, &m.fastWG) {
 			slog.Warn("frr: timed out waiting for fast-install worker during graceful shutdown (#19109, #19122)", "err", ctx.Err())
+			m.logOwedStaticNHTAbandoned19109("fast-install worker wait timed out")
 			return
 		}
 	}
@@ -649,28 +624,25 @@ func (m *Manager) stopInternal(ctx context.Context, in *GracefulShutdownWithdraw
 	m.nhtRebindOwed = false
 	m.nhtRebindMu.Unlock()
 
+	// Single read of frr.conf under reloadMu feeds both withdrawal gating and
+	// the #19083 static-NHT bound check (zero redundant disk I/O).
 	managedSection, confReadErr := m.readManagedSectionLocked19109()
 	if confReadErr != nil {
 		slog.Warn("frr: unable to read frr.conf managed section during graceful HA shutdown; proceeding conservatively (#19109, #19122)", "err", confReadErr)
 	}
 
-	var withdrawLines []string
+	var withdrawBatches [][]string
 	if in != nil {
-		effIn := *in
-		if confReadErr != nil {
-			effIn.PreResignGlobalOwned = true
-			effIn.PreResignAnyRGOwned = true
-		}
-		withdrawLines = m.buildGracefulShutdownWithdrawLinesLocked(effIn, managedSection)
+		withdrawBatches = m.buildGracefulShutdownWithdrawBatchesLocked(*in, managedSection, confReadErr != nil)
 	}
 
-	needWithdraw := len(withdrawLines) > 0
+	needWithdraw := len(withdrawBatches) > 0
 	needNHT := false
 	if nhtOwed {
-		if bound, err := m.writtenSectionBindsStaticNHT19083(); err != nil {
-			slog.Error("frr: the static NHT re-evaluation owed at stop failed; a static registered since the last NHT event may stay an active, exportable route (#19083)", "err", err)
+		if confReadErr != nil {
+			slog.Error("frr: the static NHT re-evaluation owed at stop failed; a static registered since the last NHT event may stay an active, exportable route (#19083)", "err", confReadErr)
 		} else {
-			needNHT = bound
+			_, _, needNHT = findMarkerLine(managedSection, 0, staticNHTBindLines19083(clusterStaticNHTRouteMap19083)[0])
 		}
 	}
 	if !needWithdraw && !needNHT {
@@ -679,9 +651,7 @@ func (m *Manager) stopInternal(ctx context.Context, in *GracefulShutdownWithdraw
 
 	// Cooperate between graceful withdrawal and any owed #19083 NHT rebind in
 	// separate VtyshConfigLines batches. When both are needed, split remaining
-	// budget 50/50 with a 100ms minimum for the first batch (clamped to
-	// remaining) so neither can starve the other.
-	const minSplitBudget = 100 * time.Millisecond
+	// budget 50/50 (rem/2, never starving owed NHT even when rem < 100ms).
 	if needWithdraw {
 		if ctx.Err() != nil {
 			slog.Warn("frr: graceful HA shutdown withdrawal skipped because shutdown budget expired (#19109, #19122)", "err", ctx.Err())
@@ -694,27 +664,40 @@ func (m *Manager) stopInternal(ctx context.Context, in *GracefulShutdownWithdraw
 				rem := time.Until(dl)
 				if rem > 0 {
 					split := rem / 2
-					if split < minSplitBudget {
-						split = minSplitBudget
-					}
-					if split > rem {
+					if split <= 0 {
 						split = rem
 					}
 					wctx, wcancel = context.WithTimeout(ctx, split)
 				}
 			}
-			out, err := ex.VtyshConfigLines(wctx, withdrawLines)
+			totalLines := 0
+			succeededBatches := 0
+			for i, batch := range withdrawBatches {
+				if wctx.Err() != nil {
+					slog.Warn("frr: graceful HA shutdown withdrawal budget expired before remaining section batches (#19109, #19122)",
+						"completed_batches", i, "total_batches", len(withdrawBatches), "err", wctx.Err())
+					break
+				}
+				out, err := ex.VtyshConfigLines(wctx, batch)
+				if err != nil {
+					slog.Warn("frr: graceful HA shutdown withdrawal section batch failed; continuing remaining sections (#19109, #19122)",
+						"batch", i+1, "total_batches", len(withdrawBatches), "lines", len(batch),
+						"err", m.scrubErrorLocked(err),
+						"output", strings.TrimSpace(m.scrubOutputLocked(string(out))))
+					if wctx.Err() != nil {
+						break
+					}
+					continue
+				}
+				succeededBatches++
+				totalLines += len(batch)
+			}
 			if wcancel != nil {
 				wcancel()
 			}
-			if err != nil {
-				slog.Warn("frr: graceful HA shutdown withdrawal batch failed; continuing shutdown (#19109, #19122)",
-					"lines", len(withdrawLines),
-					"err", m.scrubErrorLocked(err),
-					"output", strings.TrimSpace(m.scrubOutputLocked(string(out))))
-			} else {
-				slog.Info("frr: withdrew RG0-following peerings and IFNAME-class statics on graceful HA shutdown (#19109, #19122)",
-					"lines", len(withdrawLines))
+			if succeededBatches > 0 {
+				slog.Info("frr: withdrew HA-managed peerings and IFNAME-class statics on graceful HA shutdown (#19109, #19122)",
+					"batches", succeededBatches, "total_batches", len(withdrawBatches), "lines", totalLines)
 			}
 		}
 	}
@@ -730,7 +713,7 @@ func (m *Manager) stopInternal(ctx context.Context, in *GracefulShutdownWithdraw
 			nctx, ncancel = context.WithTimeout(ctx, staticNHTStopBudget19083)
 			defer ncancel()
 		}
-		if err := m.rebindStaticNHTLocked19083(nctx, ex); err != nil {
+		if err := m.rebindStaticNHTAlreadyBoundLocked19083(nctx, ex); err != nil {
 			slog.Error("frr: the static NHT re-evaluation owed at stop failed; a static registered since the last NHT event may stay an active, exportable route (#19083)", "err", err)
 			return
 		}

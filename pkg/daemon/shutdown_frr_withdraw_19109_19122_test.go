@@ -148,18 +148,49 @@ protocols {
 `
 }
 
-func runDaemonShutdownWithWithdraw19109(t *testing.T, hitless bool) (*frr.RecordingExecutor, string, []byte) {
+func flattenBatches19109(batches [][]string) string {
+	var all []string
+	for _, b := range batches {
+		all = append(all, b...)
+	}
+	return strings.Join(all, "\n")
+}
+
+func runDaemonShutdownWithWithdrawStates19109(
+	t *testing.T,
+	cfgBody string,
+	rgStates map[int]cluster.NodeState,
+) (*frr.RecordingExecutor, string, []byte) {
 	t.Helper()
 	seamTransitClose9686(t)
-	store := commitShutdownFixture9686(t, haWithdrawConfigBody19109(hitless))
+	store := commitShutdownFixture9686(t, cfgBody)
 	cfg := store.ActiveConfig()
 
 	cm := cluster.NewManager(0, 1)
 	cm.UpdateConfig(cfg.Chassis.Cluster)
 	t.Cleanup(cm.Stop)
-	alivePeer18540(cm)
-	cm.SetGroupStateForTesting(0, cluster.StatePrimary)
-	cm.SetGroupStateForTesting(1, cluster.StatePrimary)
+	// Admit a live peer heartbeat covering every configured redundancy group.
+	hbGroups := make([]cluster.HeartbeatGroup, 0, len(cfg.Chassis.Cluster.RedundancyGroups))
+	for _, rg := range cfg.Chassis.Cluster.RedundancyGroups {
+		peerState := cluster.StateSecondary
+		if rgStates[rg.ID] == cluster.StateSecondary {
+			peerState = cluster.StatePrimary
+		}
+		hbGroups = append(hbGroups, cluster.HeartbeatGroup{
+			GroupID:  uint8(rg.ID),
+			Priority: 100,
+			Weight:   255,
+			State:    uint8(peerState),
+		})
+	}
+	cm.HandlePeerHeartbeatForTesting(&cluster.HeartbeatPacket{
+		NodeID:    1,
+		ClusterID: 1,
+		Groups:    hbGroups,
+	})
+	for rgID, st := range rgStates {
+		cm.SetGroupStateForTesting(rgID, st)
+	}
 
 	confPath := filepath.Join(t.TempDir(), "frr.conf")
 	frrRec := &frr.RecordingExecutor{}
@@ -184,8 +215,8 @@ func runDaemonShutdownWithWithdraw19109(t *testing.T, hitless bool) (*frr.Record
 	d.setDataplane(dp)
 	d.dataplaneArmed.Store(true)
 
-	// Seed frr.conf with the live primary render so we also assert frr.conf
-	// and ReloadCalls stay completely untouched by shutdown.
+	// Seed frr.conf with the live pre-shutdown render so we also assert
+	// frr.conf and ReloadCalls stay completely untouched by shutdown.
 	if err := frrMgr.ApplyFull(d.assembleFRRConfig(cfg, nil)); err != nil {
 		t.Fatalf("precondition ApplyFull: %v", err)
 	}
@@ -211,13 +242,13 @@ func runDaemonShutdownWithWithdraw19109(t *testing.T, hitless bool) (*frr.Record
 // TestPeeredPrimaryShutdownWithdrawsFRR19109And19122 drives the full
 // runShutdownSequence for both fail-closed and hitless-restart peered HA stops
 // and verifies:
-//   - exactly one withdrawal batch ran via VtyshConfigLines;
-//   - ShutdownBatchCtxCanceled == [false] (fresh ctx, not cancelled applyCancelCtx);
-//   - ShutdownBatchHasDeadline == [true] (bounded by frrBudget);
+//   - per-section isolated withdrawal batches ran (BGP -> IGP -> statics);
+//   - ShutdownBatchCtxCanceled are all false (fresh ctx, not applyCancelCtx);
+//   - ShutdownBatchHasDeadline are all true (bounded by frrBudget);
 //   - RG0-following OSPF/OSPFv3/IS-IS/BGP and #19122 IFNAME-class statics are
 //     withdrawn without `neighbor shutdown`;
-//   - data-RG peerings, #19083 plain-v4 statics, global-v6 gw+ifname statics,
-//     and node-local statics are excluded;
+//   - #19083 plain-v4 statics, global-v6 gw+ifname statics, and node-local
+//     statics are excluded;
 //   - frr.conf is untouched.
 func TestPeeredPrimaryShutdownWithdrawsFRR19109And19122(t *testing.T) {
 	for _, tc := range []struct {
@@ -228,35 +259,45 @@ func TestPeeredPrimaryShutdownWithdrawsFRR19109And19122(t *testing.T) {
 		{name: "peered hitless-restart HA stop", hitless: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			frrRec, confPath, beforeConf := runDaemonShutdownWithWithdraw19109(t, tc.hitless)
+			frrRec, confPath, beforeConf := runDaemonShutdownWithWithdrawStates19109(
+				t,
+				haWithdrawConfigBody19109(tc.hitless),
+				map[int]cluster.NodeState{0: cluster.StatePrimary, 1: cluster.StatePrimary},
+			)
 
 			batches := frrRec.ShutdownBatchesSnapshot()
-			if len(batches) != 1 {
-				t.Fatalf("ShutdownBatches count = %d (%q), want 1", len(batches), batches)
+			if len(batches) != 3 {
+				t.Fatalf("ShutdownBatches count = %d (%q), want 3 (BGP, IGP, IFNAME statics)", len(batches), batches)
 			}
-			if len(frrRec.ShutdownBatchCtxCanceled) != 1 || frrRec.ShutdownBatchCtxCanceled[0] {
-				t.Errorf("ShutdownBatchCtxCanceled = %v, want [false]", frrRec.ShutdownBatchCtxCanceled)
+			canceled, hasDeadline := frrRec.ShutdownBatchMetaSnapshot()
+			if len(canceled) != len(batches) || len(hasDeadline) != len(batches) {
+				t.Fatalf("meta lens = (%d, %d), want %d", len(canceled), len(hasDeadline), len(batches))
 			}
-			if len(frrRec.ShutdownBatchHasDeadline) != 1 || !frrRec.ShutdownBatchHasDeadline[0] {
-				t.Errorf("ShutdownBatchHasDeadline = %v, want [true]", frrRec.ShutdownBatchHasDeadline)
+			for i := range batches {
+				if canceled[i] {
+					t.Errorf("batch %d ShutdownBatchCtxCanceled = true, want false", i)
+				}
+				if !hasDeadline[i] {
+					t.Errorf("batch %d ShutdownBatchHasDeadline = false, want true", i)
+				}
 			}
 
-			joined := strings.Join(batches[0], "\n")
+			joined := flattenBatches19109(batches)
 			for _, want := range []string{
-				"no ip route 198.51.100.64/26 172.16.50.1 ge-0-0-2 5",
-				"no ip route 198.51.100.128/26 ge-0-0-2 5",
-				"no ipv6 route 2001:db8:2::/64 fe80::1 ge-0-0-2 5",
+				"router bgp 65000",
+				"no neighbor 203.0.113.2",
 				"interface ge-0-0-1",
 				"no ip ospf area 0.0.0.0",
 				"no ipv6 ospf6 area 0.0.0.0",
 				"interface lo0",
 				"no ip router isis xpf",
 				"no ipv6 router isis xpf",
-				"router bgp 65000",
-				"no neighbor 203.0.113.2",
+				"no ip route 198.51.100.64/26 172.16.50.1 ge-0-0-2 5",
+				"no ip route 198.51.100.128/26 ge-0-0-2 5",
+				"no ipv6 route 2001:db8:2::/64 fe80::1 ge-0-0-2 5",
 			} {
 				if !strings.Contains(joined, want) {
-					t.Errorf("withdrawal batch missing %q:\n%s", want, joined)
+					t.Errorf("withdrawal batches missing %q:\n%s", want, joined)
 				}
 			}
 			for _, forbidden := range []string{
@@ -264,11 +305,9 @@ func TestPeeredPrimaryShutdownWithdrawsFRR19109And19122(t *testing.T) {
 				"198.51.100.0/24", // #19083 plain v4 gateway
 				"2001:db8:1::/64", // zebra global v6 gw+ifname
 				"10.88.0.0/24",    // node-local static
-				"172.16.50.2",     // data-RG BGP neighbor
-				"interface ge-0-0-2",
 			} {
 				if strings.Contains(joined, forbidden) {
-					t.Errorf("withdrawal batch unexpectedly contained %q:\n%s", forbidden, joined)
+					t.Errorf("withdrawal batches unexpectedly contained %q:\n%s", forbidden, joined)
 				}
 			}
 
@@ -280,6 +319,275 @@ func TestPeeredPrimaryShutdownWithdrawsFRR19109And19122(t *testing.T) {
 				t.Errorf("frr.conf was mutated during shutdown")
 			}
 		})
+	}
+}
+
+// TestPeeredCleanStandbyShutdownEmitsZeroBatches19109 verifies that a clean
+// peered standby (RG0=Secondary, RG1=Secondary, peerAlive=true) runs zero FRR
+// withdrawal batches on shutdown.
+func TestPeeredCleanStandbyShutdownEmitsZeroBatches19109(t *testing.T) {
+	frrRec, confPath, beforeConf := runDaemonShutdownWithWithdrawStates19109(
+		t,
+		haWithdrawConfigBody19109(false),
+		map[int]cluster.NodeState{0: cluster.StateSecondary, 1: cluster.StateSecondary},
+	)
+	if got := frrRec.ShutdownBatchesSnapshot(); len(got) != 0 {
+		t.Fatalf("clean peered standby emitted %d withdrawal batches (%q), want 0", len(got), got)
+	}
+	if afterConf, _ := os.ReadFile(confPath); string(afterConf) != string(beforeConf) {
+		t.Error("frr.conf was mutated during clean standby shutdown")
+	}
+}
+
+// TestPartialAndMultiRGSplitShutdownWithdrawsOnlyOwnedRGs19109 pins that on
+// partial-RG and multi-RG active/active splits, only the RGs this node owned
+// before resign are withdrawn — unowned RG0 peerings and unowned RG2 statics
+// are NEVER emitted.
+func TestPartialAndMultiRGSplitShutdownWithdrawsOnlyOwnedRGs19109(t *testing.T) {
+	multiRGConfig := `
+chassis {
+    cluster {
+        cluster-id 1;
+        control-interface em0;
+        peer-address 10.99.0.2;
+        node 0;
+        authentication-key "cyaLE6jUXcHqZBB6xSJP7CVc5S9dHRBAtF5vTBqFEss=";
+        redundancy-group 0 {
+            node 0 priority 100;
+            node 1 priority 200;
+        }
+        redundancy-group 1 {
+            node 0 priority 200;
+            node 1 priority 100;
+        }
+        redundancy-group 2 {
+            node 0 priority 100;
+            node 1 priority 200;
+        }
+    }
+}
+interfaces {
+    reth0 {
+        redundant-ether-options {
+            redundancy-group 1;
+        }
+        unit 0 {
+            family inet {
+                address 172.16.50.10/24;
+            }
+        }
+    }
+    ge-0/0/2 {
+        gigether-options {
+            redundant-parent reth0;
+        }
+    }
+    ge-7/0/2 {
+        gigether-options {
+            redundant-parent reth0;
+        }
+    }
+    reth1 {
+        redundant-ether-options {
+            redundancy-group 2;
+        }
+        unit 0 {
+            family inet {
+                address 172.16.60.10/24;
+            }
+        }
+    }
+    ge-0/0/3 {
+        gigether-options {
+            redundant-parent reth1;
+        }
+    }
+    ge-7/0/3 {
+        gigether-options {
+            redundant-parent reth1;
+        }
+    }
+    ge-0/0/1 {
+        unit 0 {
+            family inet {
+                address 203.0.113.1/24;
+            }
+        }
+    }
+    lo0 {
+        unit 0 {
+            family inet {
+                address 192.0.2.1/32;
+            }
+        }
+    }
+}
+routing-options {
+    static {
+        route 198.51.100.64/26 {
+            qualified-next-hop 172.16.50.1 {
+                interface reth0.0;
+            }
+        }
+        route 198.51.200.64/26 {
+            qualified-next-hop 172.16.60.1 {
+                interface reth1.0;
+            }
+        }
+    }
+}
+protocols {
+    bgp {
+        local-as 65000;
+        group global-rg0 {
+            neighbor 203.0.113.2 {
+                peer-as 65002;
+                local-address 192.0.2.1;
+            }
+        }
+    }
+    ospf {
+        router-id 192.0.2.1;
+        area 0.0.0.0 {
+            interface ge-0/0/1.0;
+        }
+    }
+}
+`
+	t.Run("RG0=Secondary RG1=Primary (partial RG)", func(t *testing.T) {
+		frrRec, _, _ := runDaemonShutdownWithWithdrawStates19109(
+			t,
+			haWithdrawConfigBody19109(false),
+			map[int]cluster.NodeState{0: cluster.StateSecondary, 1: cluster.StatePrimary},
+		)
+		joined := flattenBatches19109(frrRec.ShutdownBatchesSnapshot())
+		if !strings.Contains(joined, "no ip route 198.51.100.64/26 172.16.50.1 ge-0-0-2 5") {
+			t.Errorf("expected RG1 IFNAME static withdrawal, got:\n%s", joined)
+		}
+		for _, unownedRG0 := range []string{"203.0.113.2", "interface ge-0-0-1", "interface lo0"} {
+			if strings.Contains(joined, unownedRG0) {
+				t.Errorf("RG0=Secondary unexpectedly emitted RG0 item %q:\n%s", unownedRG0, joined)
+			}
+		}
+	})
+
+	t.Run("RG0=Secondary RG1=Primary RG2=Secondary (multi-RG split)", func(t *testing.T) {
+		frrRec, _, _ := runDaemonShutdownWithWithdrawStates19109(
+			t,
+			multiRGConfig,
+			map[int]cluster.NodeState{
+				0: cluster.StateSecondary,
+				1: cluster.StatePrimary,
+				2: cluster.StateSecondary,
+			},
+		)
+		joined := flattenBatches19109(frrRec.ShutdownBatchesSnapshot())
+		if !strings.Contains(joined, "no ip route 198.51.100.64/26 172.16.50.1 ge-0-0-2 5") {
+			t.Errorf("expected owned RG1 IFNAME static withdrawal, got:\n%s", joined)
+		}
+		for _, unowned := range []string{"198.51.200.64/26", "203.0.113.2", "interface ge-0-0-1"} {
+			if strings.Contains(joined, unowned) {
+				t.Errorf("multi-RG split unexpectedly emitted unowned RG0/RG2 item %q:\n%s", unowned, joined)
+			}
+		}
+	})
+}
+
+// TestRETHBearingVRFNonRETHPeeringsWithdrawn19109 pins that a virtual-router
+// VRF containing BOTH a RETH interface (RG1) AND non-RETH IGP/BGP peerings
+// (which follow anyHARGActive(instanceGroups), not globalActive) has its
+// non-RETH VRF OSPF interface and BGP neighbor withdrawn on graceful HA stop.
+func TestRETHBearingVRFNonRETHPeeringsWithdrawn19109(t *testing.T) {
+	vrfConfig := `
+chassis {
+    cluster {
+        cluster-id 1;
+        control-interface em0;
+        peer-address 10.99.0.2;
+        node 0;
+        authentication-key "cyaLE6jUXcHqZBB6xSJP7CVc5S9dHRBAtF5vTBqFEss=";
+        redundancy-group 0 {
+            node 0 priority 200;
+            node 1 priority 100;
+        }
+        redundancy-group 1 {
+            node 0 priority 200;
+            node 1 priority 100;
+        }
+    }
+}
+interfaces {
+    reth0 {
+        vlan-tagging;
+        redundant-ether-options {
+            redundancy-group 1;
+        }
+        unit 50 {
+            vlan-id 50;
+            family inet {
+                address 172.16.50.10/24;
+            }
+        }
+    }
+    ge-0/0/2 {
+        gigether-options {
+            redundant-parent reth0;
+        }
+    }
+    ge-7/0/2 {
+        gigether-options {
+            redundant-parent reth0;
+        }
+    }
+    ge-0/0/4 {
+        unit 0 {
+            family inet {
+                address 192.0.2.1/24;
+            }
+        }
+    }
+}
+routing-instances {
+    BLUE {
+        instance-type virtual-router;
+        interface reth0.50;
+        interface ge-0/0/4.0;
+        protocols {
+            ospf {
+                router-id 192.0.2.1;
+                area 0.0.0.1 {
+                    interface reth0.50;
+                    interface ge-0/0/4.0;
+                }
+            }
+            bgp {
+                local-as 65010;
+                group peer {
+                    neighbor 192.0.2.5 {
+                        peer-as 65011;
+                        local-address 192.0.2.1;
+                    }
+                }
+            }
+        }
+    }
+}
+`
+	frrRec, _, _ := runDaemonShutdownWithWithdrawStates19109(
+		t,
+		vrfConfig,
+		map[int]cluster.NodeState{0: cluster.StateSecondary, 1: cluster.StatePrimary},
+	)
+	joined := flattenBatches19109(frrRec.ShutdownBatchesSnapshot())
+	for _, want := range []string{
+		"router bgp 65010 vrf vrf-BLUE",
+		"no neighbor 192.0.2.5",
+		"interface ge-0-0-4",
+		"no ip ospf area 0.0.0.1",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("RETH-bearing VRF non-RETH peering withdrawal missing %q:\n%s", want, joined)
+		}
 	}
 }
 

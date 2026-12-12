@@ -59,11 +59,13 @@ type RecordingExecutor struct {
 	FastInstallErr error
 	// ShutdownBatches records every graceful-shutdown withdrawal batch
 	// (#19109/#19122: non-NHT batches containing at least one `no ` line);
-	// ShutdownBatchErr fails them. When ShutdownBatchGate is non-nil, the
-	// batch waits on it (or ctx.Done()) before returning. Guarded by mu;
-	// read batches with ShutdownBatchesSnapshot.
+	// ShutdownBatchErr fails them (or ShutdownBatchErrFn, if set, selects an
+	// error per batch). When ShutdownBatchGate is non-nil, the batch waits on
+	// it (or ctx.Done()) before returning. Guarded by mu; read with
+	// ShutdownBatchesSnapshot / ShutdownBatchMetaSnapshot.
 	ShutdownBatches          [][]string
 	ShutdownBatchErr         error
+	ShutdownBatchErrFn       func(lines []string) error
 	ShutdownBatchGate        chan struct{}
 	ShutdownBatchCtxCanceled []bool
 	ShutdownBatchHasDeadline []bool
@@ -114,7 +116,7 @@ func (r *RecordingExecutor) VtyshConfigLines(ctx context.Context, lines []string
 		}
 		r.ShutdownBatchCtxCanceled = append(r.ShutdownBatchCtxCanceled, canceled)
 		r.ShutdownBatchHasDeadline = append(r.ShutdownBatchHasDeadline, hasDeadline)
-		err, gate := r.ShutdownBatchErr, r.ShutdownBatchGate
+		err, errFn, gate := r.ShutdownBatchErr, r.ShutdownBatchErrFn, r.ShutdownBatchGate
 		r.mu.Unlock()
 		if gate != nil {
 			if ctx != nil {
@@ -126,6 +128,9 @@ func (r *RecordingExecutor) VtyshConfigLines(ctx context.Context, lines []string
 			} else {
 				<-gate
 			}
+		}
+		if errFn != nil {
+			return nil, errFn(lines)
 		}
 		return nil, err
 	}
@@ -166,6 +171,15 @@ func (r *RecordingExecutor) ShutdownBatchesSnapshot() [][]string {
 		out[i] = append([]string(nil), b...)
 	}
 	return out
+}
+
+// ShutdownBatchMetaSnapshot returns race-safe copies of
+// ShutdownBatchCtxCanceled and ShutdownBatchHasDeadline (#19109, #19122).
+func (r *RecordingExecutor) ShutdownBatchMetaSnapshot() (canceled, hasDeadline []bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]bool(nil), r.ShutdownBatchCtxCanceled...),
+		append([]bool(nil), r.ShutdownBatchHasDeadline...)
 }
 
 // VtyshCallsSnapshot returns a race-safe copy of recorded Vtysh commands.

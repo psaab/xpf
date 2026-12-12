@@ -313,6 +313,13 @@ func (m *Manager) rebindStaticNHTLocked19083(ctx context.Context, ex vtyshConfig
 	if err != nil || !bound {
 		return err
 	}
+	return m.rebindStaticNHTAlreadyBoundLocked19083(ctx, ex)
+}
+
+// rebindStaticNHTAlreadyBoundLocked19083 executes the alternate->primary NHT
+// rebind batch when the caller already verified that frr.conf's managed section
+// binds the primary map under reloadMu.
+func (m *Manager) rebindStaticNHTAlreadyBoundLocked19083(ctx context.Context, ex vtyshConfigExecutor19083) error {
 	lines := append(staticNHTBindLines19083(clusterStaticNHTRouteMapAlt19083),
 		staticNHTBindLines19083(clusterStaticNHTRouteMap19083)...)
 	m.staticNHTRestorePending19083 = true

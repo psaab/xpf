@@ -11,7 +11,6 @@ import (
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/configstore"
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
-	"github.com/psaab/xpf/pkg/frr"
 )
 
 // applyCloseoutDrainTimeout bounds the shared apply-semaphore acquisition
@@ -551,22 +550,16 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	// #18540: HAND EVERY REDUNDANCY GROUP TO THE PEER NOW (after Kea stop and
 	// before VIP removal, VRRP stop, and d.cluster.Stop which closes the
 	// heartbeat sender). Non-blocking; no-op with no live peer.
-	// #19109/#19122: snapshot pre-resign global and any-RG ownership
-	// synchronously before resigning, and record whether resign handed groups
-	// away so frr-stop withdraws RG0-following peerings and IFNAME-class
-	// statics only on a peered HA stop (never on a lone-node or standalone stop).
+	// #19109/#19122: snapshot the exact pre-resign primary RG set synchronously
+	// before resigning, and record whether resign handed groups away so
+	// frr-stop withdraws owned peerings and IFNAME-class statics only on a
+	// peered HA stop (never on a lone-node or standalone stop).
 	var (
-		preResignGlobalOwned bool
-		preResignAnyRGOwned  bool
-		clusterResigned      atomic.Int64
+		preResignOwn    preResignFRROwnership19109
+		clusterResigned atomic.Int64
 	)
 	if haMode && d.cluster != nil {
-		preResignAnyRGOwned = d.cluster.IsLocalPrimaryAny()
-		if primary, known := d.cluster.LocalGroupPrimary(0); known {
-			preResignGlobalOwned = primary
-		} else {
-			preResignGlobalOwned = preResignAnyRGOwned
-		}
+		preResignOwn = snapshotPreResignFRROwnership19109(d.cluster, cfg)
 		budget.runStep("cluster-resign", shutdownResignCap, 0, func() {
 			clusterResigned.Store(int64(d.cluster.ResignForPlannedShutdown()))
 		})
@@ -653,16 +646,15 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	if d.frr != nil {
 		d.clearClusterNull0Verifier19081()
 		frrBudget := budget.stepBudget(shutdownFRRStopCap, 0)
-		var withdrawIn *frr.GracefulShutdownWithdrawInput
-		if frrBudget > 0 && haMode && clusterResigned.Load() > 0 {
-			withdrawIn = d.buildFRRGracefulShutdownWithdrawInput(cfg, preResignGlobalOwned, preResignAnyRGOwned)
-		}
+		doWithdraw := haMode && clusterResigned.Load() > 0
 		budget.runStepWithDuration("frr-stop", frrBudget, func() {
-			if withdrawIn != nil {
+			if doWithdraw {
 				// Use a fresh context bounded by frrBudget (never d.applyCancelCtx(),
-				// which was cancelled in Tier 0).
+				// which was cancelled in Tier 0), charging both the synthetic
+				// withdrawal renders and vtysh execution to frrBudget.
 				frrCtx, frrCancel := context.WithTimeout(context.Background(), frrBudget)
 				defer frrCancel()
+				withdrawIn := d.buildFRRGracefulShutdownWithdrawInput(cfg, preResignOwn)
 				d.frr.StopWithGracefulWithdraw(frrCtx, withdrawIn)
 				return
 			}

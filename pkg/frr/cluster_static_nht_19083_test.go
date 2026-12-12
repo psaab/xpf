@@ -320,50 +320,78 @@ func TestStaticIFNAMEClassBoundary19122(t *testing.T) {
 		line string
 		want bool
 	}{
-		// Covered by #19083 static NHT (plain gateways) -> false.
+		// Covered by #19083 static NHT (plain gateways, incl. FRR modifiers) -> false.
 		{"plain v4 gateway", "ip route 198.51.100.0/24 172.16.50.1 5", false},
 		{"plain v4 gateway no distance", "ip route 198.51.100.0/24 172.16.50.1", false},
 		{"plain v4 gateway vrf", "ip route 198.51.100.0/24 172.16.50.1 5 vrf vrf-BLUE", false},
+		{"plain v4 gateway vrf no dist", "ip route 198.51.100.0/24 172.16.50.1 vrf vrf-BLUE", false},
 		{"plain v4 gateway table", "ip route 198.51.100.0/24 172.16.50.1 5 table 10", false},
+		{"plain v4 gateway table no dist", "ip route 198.51.100.0/24 172.16.50.1 table 10", false},
+		{"plain v4 gateway tag", "ip route 198.51.100.0/24 172.16.50.1 tag 100", false},
+		{"plain v4 gateway nexthop-vrf", "ip route 198.51.100.0/24 172.16.50.1 nexthop-vrf vrf-RED", false},
+		{"plain v4 gateway onlink", "ip route 198.51.100.0/24 172.16.50.1 onlink", false},
+		{"plain v4 gateway bfd", "ip route 198.51.100.0/24 172.16.50.1 bfd", false},
+		{"plain v4 gateway label", "ip route 198.51.100.0/24 172.16.50.1 label 100", false},
+		{"plain v4 gateway color", "ip route 198.51.100.0/24 172.16.50.1 color 42", false},
+		{"plain v4 gateway segments", "ip route 198.51.100.0/24 172.16.50.1 segments seg1", false},
 		{"plain global v6 gateway", "ipv6 route 2001:db8:1::/64 2001:db8:50::1 5", false},
+		{"plain global v6 gateway tag", "ipv6 route 2001:db8:1::/64 2001:db8:50::1 tag 100", false},
 
 		// Covered by zebra connected-on-interface check (global v6 gw+ifname) -> false.
 		{"global v6 gw+ifname", "ipv6 route 2001:db8:1::/64 2001:db8:50::1 ge-0-0-2.50 5", false},
 		{"global v6 gw+ifname vrf", "ipv6 route 2001:db8:1::/64 2001:db8:50::1 ge-0-0-2.50 5 vrf vrf-BLUE", false},
 		{"global v6 gw+ifname table", "ipv6 route 2001:db8:1::/64 2001:db8:50::1 ge-0-0-2.50 5 table 10", false},
+		{"global v6 gw+ifname tag", "ipv6 route 2001:db8:1::/64 2001:db8:50::1 ge-0-0-2.50 tag 100", false},
 
 		// Negative / blackhole routes -> false.
 		{"v4 Null0", "ip route 10.0.0.0/8 Null0 5", false},
-		{"v4 Null0 cluster default", "ip route 0.0.0.0/0 Null0 250", false},
+		{"v4 Null0 cluster default", "ip route 0.0.0.0/0 Null0 250 tag 2500", false},
 		{"v6 Null0", "ipv6 route 2001:db8::/32 Null0 5", false},
 		{"v4 reject", "ip route 10.0.0.0/8 reject 5", false},
 		{"v6 reject", "ipv6 route 2001:db8::/32 reject 5", false},
 		{"v4 blackhole", "ip route 10.0.0.0/8 blackhole 5", false},
 		{"v4 blackhole vrf", "ip route 10.0.0.0/8 blackhole 5 vrf vrf-BLUE", false},
+		{"v4 gw then Null0", "ip route 10.0.0.0/8 172.16.50.1 Null0", false},
 
-		// #19122 class (1): v4 gateway + ifname -> true.
+		// #19122 class (1): v4 gateway + ifname (with any trailing FRR modifiers) -> true.
 		{"v4 gw+ifname", "ip route 198.51.100.64/26 172.16.50.1 ge-0-0-2.50 5", true},
 		{"v4 gw+ifname no distance", "ip route 198.51.100.64/26 172.16.50.1 ge-0-0-2.50", true},
 		{"v4 gw+ifname vrf", "ip route 198.51.100.64/26 172.16.50.1 ge-0-0-2.50 5 vrf vrf-BLUE", true},
 		{"v4 gw+ifname table", "ip route 198.51.100.64/26 172.16.50.1 ge-0-0-2.50 5 table 10", true},
+		{"v4 gw+ifname tag", "ip route 198.51.100.64/26 172.16.50.1 ge-0-0-2.50 tag 100", true},
+		{"v4 gw+ifname onlink bfd", "ip route 198.51.100.64/26 172.16.50.1 ge-0-0-2.50 5 onlink bfd", true},
+		{"v4 gw+ifname nexthop-vrf", "ip route 198.51.100.64/26 172.16.50.1 ge-0-0-2.50 nexthop-vrf vrf-RED", true},
 
-		// #19122 class (2): interface-only v4 and v6 -> true.
+		// #19122 class (2): interface-only v4 and v6 (with any trailing modifiers) -> true.
 		{"v4 ifname-only", "ip route 198.51.100.128/26 ge-0-0-2.50 5", true},
 		{"v4 ifname-only vrf", "ip route 198.51.100.128/26 ge-0-0-2.50 5 vrf vrf-BLUE", true},
 		{"v4 ifname-only table", "ip route 198.51.100.128/26 ge-0-0-2.50 5 table 10", true},
+		{"v4 ifname-only tag", "ip route 198.51.100.128/26 ge-0-0-2.50 tag 100", true},
+		{"v4 ifname-only onlink", "ip route 198.51.100.128/26 ge-0-0-2.50 onlink", true},
 		{"v6 ifname-only", "ipv6 route 2001:db8:3::/64 ge-0-0-2.50 5", true},
 		{"v6 ifname-only vrf", "ipv6 route 2001:db8:3::/64 ge-0-0-2.50 5 vrf vrf-BLUE", true},
+		{"v6 ifname-only tag", "ipv6 route 2001:db8:3::/64 ge-0-0-2.50 tag 100", true},
 
-		// #19122 class (3): v6 link-local with or without ifname -> true.
+		// #19122 class (3): v6 link-local with or without ifname (with any modifiers) -> true.
 		{"v6 link-local+ifname", "ipv6 route 2001:db8:2::/64 fe80::1 ge-0-0-2.50 5", true},
 		{"v6 link-local+ifname vrf", "ipv6 route 2001:db8:2::/64 fe80::1 ge-0-0-2.50 5 vrf vrf-BLUE", true},
 		{"v6 link-local+ifname table", "ipv6 route 2001:db8:2::/64 fe80::1 ge-0-0-2.50 5 table 10", true},
+		{"v6 link-local+ifname tag", "ipv6 route 2001:db8:2::/64 fe80::1 ge-0-0-2.50 tag 100", true},
 		{"v6 link-local bare", "ipv6 route 2001:db8:2::/64 fe80::1 5", true},
+		{"v6 link-local bare tag", "ipv6 route 2001:db8:2::/64 fe80::1 tag 100", true},
 
-		// Non-static / malformed lines -> false.
+		// Non-static / malformed / mismatched-family lines -> false.
 		{"empty", "", false},
 		{"non-route", "router bgp 65000", false},
 		{"short route", "ip route 10.0.0.0/8", false},
+		{"invalid prefix", "ip route not-a-prefix ge-0-0-2.50 5", false},
+		{"v4 cmd with v6 prefix", "ip route 2001:db8::/64 ge-0-0-2.50 5", false},
+		{"v6 cmd with v4 prefix", "ipv6 route 10.0.0.0/8 ge-0-0-2.50 5", false},
+		{"v4 cmd with v6 gw", "ip route 10.0.0.0/8 fe80::1 ge-0-0-2.50 5", false},
+		{"v6 cmd with v4 gw", "ipv6 route 2001:db8::/64 172.16.50.1 ge-0-0-2.50 5", false},
+		{"bare distance token", "ip route 10.0.0.0/8 5", false},
+		{"bare modifier token", "ip route 10.0.0.0/8 vrf vrf-BLUE", false},
+		{"two IP addresses", "ip route 10.0.0.0/8 172.16.50.1 172.16.50.2", false},
 	}
 	for _, tc := range cases {
 		if got := IsStaticIFNAMEClass19122(tc.line); got != tc.want {

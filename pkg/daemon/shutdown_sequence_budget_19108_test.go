@@ -1139,14 +1139,15 @@ func TestRunShutdownSequenceHungFRRWithdrawBoundedByFRRStopCap19108(t *testing.T
 	if !frrObserved.Load() {
 		t.Fatal("frr-stop step was never observed")
 	}
-	if got := frrRec.ShutdownBatchesSnapshot(); len(got) != 1 {
-		t.Fatalf("ShutdownBatches = %d, want 1", len(got))
+	if got := frrRec.ShutdownBatchesSnapshot(); len(got) < 1 {
+		t.Fatalf("ShutdownBatches = %d, want >= 1", len(got))
 	}
-	if len(frrRec.ShutdownBatchCtxCanceled) != 1 || frrRec.ShutdownBatchCtxCanceled[0] {
-		t.Errorf("ShutdownBatchCtxCanceled = %v, want [false]", frrRec.ShutdownBatchCtxCanceled)
+	canceled, hasDeadline := frrRec.ShutdownBatchMetaSnapshot()
+	if len(canceled) < 1 || canceled[0] {
+		t.Errorf("ShutdownBatchCtxCanceled = %v, want first entry false", canceled)
 	}
-	if len(frrRec.ShutdownBatchHasDeadline) != 1 || !frrRec.ShutdownBatchHasDeadline[0] {
-		t.Errorf("ShutdownBatchHasDeadline = %v, want [true]", frrRec.ShutdownBatchHasDeadline)
+	if len(hasDeadline) < 1 || !hasDeadline[0] {
+		t.Errorf("ShutdownBatchHasDeadline = %v, want first entry true", hasDeadline)
 	}
 	if !dpCompleted.Load() {
 		t.Error("hung FRR withdrawal starved dataplane-stop")
