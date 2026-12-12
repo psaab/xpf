@@ -367,7 +367,7 @@ impl SessionTable {
         // canonical-key re-lookup), never advancing past what `companion` sent.
         if let Some((ack_high_seen, ack_high)) = ack_mirror
             && companion_info.is_some()
-            && let Some(companion) = self.entry_by_key_mut(&companion_key)
+            && let Some(companion) = self.entry_by_key_mut_quiet(&companion_key)
         {
             let target_ack = if ack_high_seen { ack_high } else { ack };
             let within_sent =
@@ -419,7 +419,7 @@ impl SessionTable {
                 if let Some(entry) = self.entry_by_key_mut(key) {
                     entry.tcp_ws_negotiated = true;
                 }
-                if let Some(entry) = self.entry_by_key_mut(&companion_key) {
+                if let Some(entry) = self.entry_by_key_mut_quiet(&companion_key) {
                     entry.tcp_ws_negotiated = true;
                 }
             }
@@ -454,7 +454,7 @@ impl SessionTable {
         }
         let companion_key = reverse_session_key(&canonical, nat);
         if companion_key != canonical
-            && let Some(entry) = self.entry_by_key_mut(&companion_key)
+            && let Some(entry) = self.entry_by_key_mut_quiet(&companion_key)
         {
             entry.set_tcp_peer_ack_range(Some(range));
         }
@@ -635,7 +635,7 @@ impl SessionTable {
         let nat = entry.decision.nat;
         let companion_key = reverse_session_key(key, nat);
         let receiver_wnd = self
-            .entry_by_key(&companion_key)
+            .entry_by_key_quiet(&companion_key)
             .filter(|companion| companion.tcp_seq_seen)
             .map(|companion| companion.tcp_rcv_wnd)
             .unwrap_or(entry.tcp_rcv_wnd);
@@ -1395,7 +1395,7 @@ impl SessionTable {
             // half-open shape and must stamp nothing.
             let stamp_proof = if propagate.handshake_completed {
                 let rev = self
-                    .entry_by_key(&transition_forward_key)
+                    .entry_by_key_quiet(&transition_forward_key)
                     .map(|fwd| fwd.counters.rev_packets)
                     .unwrap_or(0);
                 Some((transition_forward_key.clone(), rev.max(1)))
@@ -1521,7 +1521,7 @@ impl SessionTable {
                         matched_key.clone()
                     };
                     let rev2 = self
-                        .entry_by_key(&fwd_key2)
+                        .entry_by_key_quiet(&fwd_key2)
                         .map(|fwd| fwd.counters.rev_packets)
                         .unwrap_or(0);
                     self.note_node_served_handshake(

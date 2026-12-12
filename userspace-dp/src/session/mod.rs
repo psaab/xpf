@@ -4537,7 +4537,7 @@ impl SessionTable {
         &self,
         key: &SessionKey,
     ) -> Option<crate::nat::PersistentLeaseHold> {
-        self.entry_by_key(key)
+        self.entry_by_key_quiet(key)
             .and_then(|entry| entry.persistent_lease_hold)
     }
 
@@ -5755,7 +5755,7 @@ impl SessionTable {
     /// refusal before claiming the tuple gate. One probe, no clone.
     #[inline]
     pub(crate) fn holds_local_row(&self, key: &SessionKey) -> bool {
-        self.entry_by_key(key)
+        self.entry_by_key_quiet(key)
             .is_some_and(|existing| !existing.origin.yields_to_peer())
     }
 
@@ -6003,7 +6003,7 @@ impl SessionTable {
         session_id: u64,
         nat: NatDecision,
     ) -> Option<CarriedCloseProgress> {
-        let entry = self.entry_by_key(forward_key)?;
+        let entry = self.entry_by_key_quiet(forward_key)?;
         if !entry.closing || entry.decision.nat != nat {
             return None;
         }
@@ -6032,7 +6032,7 @@ impl SessionTable {
         if session_id == 0 {
             return None;
         }
-        let entry = self.entry_by_key(key)?;
+        let entry = self.entry_by_key_quiet(key)?;
         (entry.closing && entry.session_id == session_id && entry.decision.nat == nat).then_some(
             CarriedCloseProgress {
                 reset: entry.reset,
@@ -6193,7 +6193,7 @@ impl SessionTable {
     /// and leaves the previous value rather than stamping a zero window, which
     /// would render as an immediate expiry the session is not on.
     pub(crate) fn timeout_secs_for(&self, key: &SessionKey) -> u32 {
-        self.entry_by_key(key)
+        self.entry_by_key_quiet(key)
             .map(|e| (e.expires_after_ns / 1_000_000_000) as u32)
             .unwrap_or(0)
     }
@@ -9719,7 +9719,7 @@ impl SessionTable {
         &mut self,
         key: &SessionKey,
     ) -> bool {
-        let Some(entry) = self.entry_by_key_mut(key) else {
+        let Some(entry) = self.entry_by_key_mut_quiet(key) else {
             return false;
         };
         if !entry.origin.is_cluster_synced_origin() {

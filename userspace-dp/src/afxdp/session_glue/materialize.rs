@@ -715,7 +715,7 @@ pub(in crate::afxdp) fn materialize_current_shared_under_permit(
     // reconstructs close state from the shared class alone, which carries no
     // FIN direction for CLOSING, so a retransmitted FIN would otherwise read
     // as fresh progress and F17 would move the companion's close deadline.
-    let incumbent_entry = sessions.entry_with_origin(&replica_key);
+    let incumbent_entry = sessions.entry_with_origin_quiet(&replica_key);
     let incumbent_same_nat = incumbent_entry
         .as_ref()
         .is_some_and(|(d, m, _)| !m.is_reverse && d.nat == replica_decision.nat);

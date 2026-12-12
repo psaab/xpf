@@ -538,7 +538,7 @@ fn reverse_hit_forward_partner(
     if !metadata.is_reverse {
         return ForwardPartner::Alone;
     }
-    let (forward_is_reearn, forward_was_materialized) = match sessions.entry_with_origin(forward_key) {
+    let (forward_is_reearn, forward_was_materialized) = match sessions.entry_with_origin_quiet(forward_key) {
         Some((forward_decision, forward_metadata, forward_origin)) => {
             let reearn = forward_origin == SessionOrigin::WorkerLocalImport;
             if (!forward_origin.is_promotable_synced() && !reearn)
@@ -694,7 +694,7 @@ fn reverse_hit_forward_partner(
     // Judge the row that will flip, which a materialize above may have just
     // installed: still the forward half of this pair, still owned here.
     let Some((forward_decision, mut forward_metadata, _, forward_gen)) =
-        sessions.entry_with_origin_and_forwarding_generation(forward_key)
+        sessions.entry_with_origin_and_forwarding_generation_quiet(forward_key)
     else {
         return ForwardPartner::Alone;
     };

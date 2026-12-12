@@ -3744,9 +3744,10 @@ fn t8_split_rss_failover_snat_shared_companion_and_zero_false_miss_18792() {
 
                 // Now W_rev (which holds NO local forward row!) receives the WAN reply.
                 assert!(
-                    w_rev.entry_with_origin(&fwd_key).is_none(),
+                    w_rev.entry_with_origin_quiet(&fwd_key).is_none(),
                     "{nat_label}/{proto_label}/{phase_label}: W_rev has no local forward row"
                 );
+                let miss_before_r1 = w_rev.lookup_miss_counts().0;
                 let (rev_frame, rev_meta) = build_v4_packet_and_meta(
                     protocol,
                     WAN_UNIT_IFINDEX,
@@ -3775,6 +3776,11 @@ fn t8_split_rss_failover_snat_shared_companion_and_zero_false_miss_18792() {
                     4,
                 );
                 assert_eq!(
+                    w_rev.lookup_miss_counts().0 - miss_before_r1,
+                    0,
+                    "{nat_label}/{proto_label}/{phase_label}: initial lazy reverse hit (reply 1) must produce 0 false lookup_miss_no_handle"
+                );
+                assert_eq!(
                     dbg_rev.session_hit, 1,
                     "{nat_label}/{proto_label}/{phase_label}: W_rev hits shared reverse"
                 );
@@ -3788,7 +3794,7 @@ fn t8_split_rss_failover_snat_shared_companion_and_zero_false_miss_18792() {
                     "{nat_label}/{proto_label}/{phase_label}: reply delivered to LAN"
                 );
                 assert!(
-                    w_rev.entry_with_origin(&rev_key).is_some(),
+                    w_rev.entry_with_origin_quiet(&rev_key).is_some(),
                     "{nat_label}/{proto_label}/{phase_label}: W_rev lazily materialized reverse row"
                 );
                 if fwd_first {
@@ -3814,8 +3820,10 @@ fn t8_split_rss_failover_snat_shared_companion_and_zero_false_miss_18792() {
                     );
                 }
 
-                // Second reply on W_rev (already materialized locally, still no local forward row)
-                // must also succeed with 0 snat_revoked and 0 false lookup_miss_no_handle!
+                // Second reply on W_rev (already materialized locally; for `fwd_first == true`,
+                // W_rev still holds only R with no local forward row; for `fwd_first == false`,
+                // W_rev holds both R and F after post-gate #18552 B1 promotion) must also succeed
+                // with 0 snat_revoked and 0 false lookup_miss_no_handle!
                 let miss_before = w_rev.lookup_miss_counts().0;
                 let (rev_frame2, rev_meta2) = build_v4_packet_and_meta(
                     protocol,
@@ -4019,6 +4027,631 @@ fn t8_split_rss_failover_snat_shared_companion_and_zero_false_miss_18792() {
             b_rev[LAN].live.tx_packets.load(Ordering::Relaxed),
             want_tx,
             "#16217 shared parity ({label}): unexpected LAN tx count"
+        );
+    }
+
+    // --- Part D: Security Matrix — ALL 7 invalidation classes MUST revoke on BOTH
+    //     established traffic-carrying SyncImport AND SharedPromote shared companions ---
+    // Helper: publish a forward + synthesized reverse pair in `shared_sessions`, install
+    // ONLY the reverse row in `w_rev` (`canonical_key == None`), and run production
+    // `source_nat_revocation_on_session_hit_with_demotion_window`.
+    let now_secs = crate::afxdp::monotonic_nanos() / 1_000_000_000;
+    let ha_owner = owner_ha(now_secs);
+    let ha_split = crate::afxdp::tests_split_rg_failback_18531::split_ha(now_secs);
+    let run_shared_rev_reval = |forwarding: &ForwardingState,
+                                ha: &BTreeMap<i32, crate::afxdp::HAGroupRuntime>,
+                                fwd: SyncedSessionEntry,
+                                rev_override: Option<SyncedSessionEntry>,
+                                local_rev_closing: bool,
+                                arrival_ifindex: u32,
+                                arrival_vlan: u16,
+                                fabric_link: bool|
+     -> Option<(Option<SessionKey>, bool)> {
+        let shared = Arc::new(crate::afxdp::ShardedSharedSessions::new());
+        let rev = rev_override.unwrap_or_else(|| {
+            let rev_key = reverse_session_key(&fwd.key, fwd.decision.nat);
+            let mut rev_meta = fwd.metadata.clone();
+            rev_meta.is_reverse = true;
+            rev_meta.forward_ingress_vlan_id = None;
+            std::mem::swap(&mut rev_meta.ingress_zone, &mut rev_meta.egress_zone);
+            SyncedSessionEntry {
+                key: rev_key,
+                decision: crate::afxdp::SessionDecision {
+                    nat: fwd.decision.nat.reverse(
+                        fwd.key.src_ip,
+                        fwd.key.dst_ip,
+                        fwd.key.src_port,
+                        fwd.key.dst_port,
+                    ),
+                    ..fwd.decision
+                },
+                metadata: rev_meta,
+                ..fwd.clone()
+            }
+        });
+        let rev_key = rev.key.clone();
+        let rev_dec = rev.decision;
+        let rev_meta = rev.metadata.clone();
+        let rev_origin = rev.origin;
+        let rev_static = rev.source_nat_static;
+        shared.insert(fwd.key.clone(), fwd);
+        shared.insert(rev_key.clone(), rev.clone());
+
+        let mut w_rev = SessionTable::new();
+        w_rev.set_session_id_namespace(1, 4);
+        w_rev.set_forwarding_revalidation_gen(8, 9);
+        assert!(w_rev.upsert_synced_with_origin(rev.into_session_install(1_000_000), false));
+        if local_rev_closing {
+            w_rev.mark_closing_for_test(&rev_key);
+        }
+        assert!(
+            w_rev
+                .entry_with_origin_quiet(&reverse_session_key(&rev_key, rev_dec.nat))
+                .is_none(),
+            "fixture: W_rev holds no local forward companion"
+        );
+        let flow = SessionFlow {
+            src_ip: rev_key.src_ip,
+            dst_ip: rev_key.dst_ip,
+            forward_key: rev_key.clone(),
+        };
+        crate::afxdp::poll_descriptor::source_nat_revocation_for_test(
+            forwarding,
+            &mut w_rev,
+            &rev_key,
+            &rev_meta,
+            arrival_ifindex,
+            arrival_vlan,
+            rev_dec,
+            &flow,
+            rev_origin,
+            rev_static,
+            2_000_000,
+            fabric_link,
+            Some((ha, now_secs)),
+            Some(&shared),
+            4,
+        )
+    };
+
+    for (orig_label, origin) in [
+        ("SyncImport", SessionOrigin::SyncImport),
+        ("SharedPromote", SessionOrigin::SharedPromote),
+    ] {
+        // Base established, traffic-carrying forward synced row (interface SNAT).
+        let make_base_fwd = |sid: u64, client: Ipv4Addr, sport: u16, snat_ip: Ipv4Addr, snat_port: u16| {
+            let req = build_ha_request(
+                PROTO_TCP,
+                client,
+                sport,
+                5210,
+                snat_ip,
+                snat_port,
+                sid,
+                500,
+                400,
+            );
+            let mut e = crate::server::helpers::build_synced_session_entry(&req, &zones, 0)
+                .expect("build_synced_session_entry");
+            e.origin = origin;
+            e
+        };
+
+        // Class 1: Static-vs-dynamic provenance mismatch (`stored_static == Some(false)`
+        //          with a same-tuple static SNAT rule added).
+        {
+            sid_counter += 1;
+            let sport = 44_100 + (sid_counter as u16 & 0xff);
+            let fwd = make_base_fwd(sid_counter, LAN_HOST, sport, SNAT_IP, sport);
+            let mut fwd_static_added = base_forwarding.clone();
+            fwd_static_added.static_nat = crate::nat::StaticNatTable::from_snapshots(
+                &[crate::StaticNATRuleSnapshot {
+                    name: "same-tuple-static-18792".to_string(),
+                    from_zone: "wan".to_string(),
+                    external_ip: SNAT_IP.to_string(),
+                    internal_ip: LAN_HOST.to_string(),
+                    match_destination_port: sport,
+                    mapped_port: sport,
+                    ..Default::default()
+                }],
+                &crate::nat::NatCounterStore::default(),
+            );
+            assert!(
+                run_shared_rev_reval(
+                    &fwd_static_added,
+                    &ha_owner,
+                    fwd,
+                    None,
+                    false,
+                    WAN_UNIT_IFINDEX as u32,
+                    80,
+                    false,
+                )
+                .is_some(),
+                "{orig_label} class 1 (static-vs-dynamic provenance mismatch) MUST revoke"
+            );
+        }
+
+        // Class 2: Static SNAT withdrawn (`stored_static == Some(true)` with no static rule).
+        {
+            sid_counter += 1;
+            let sport = 44_200 + (sid_counter as u16 & 0xff);
+            let mut fwd = make_base_fwd(sid_counter, LAN_HOST, sport, SNAT_IP, sport);
+            fwd.source_nat_static = Some(true);
+            assert!(
+                run_shared_rev_reval(
+                    &base_forwarding,
+                    &ha_owner,
+                    fwd,
+                    None,
+                    false,
+                    WAN_UNIT_IFINDEX as u32,
+                    80,
+                    false,
+                )
+                .is_some(),
+                "{orig_label} class 2 (static SNAT withdrawn) MUST revoke"
+            );
+        }
+
+        // Class 3: Missing provenance (`stored_static == None`, incl. HA-imported NPTv6 shape).
+        {
+            sid_counter += 1;
+            let sport = 44_300 + (sid_counter as u16 & 0xff);
+            let mut fwd = make_base_fwd(sid_counter, LAN_HOST, sport, SNAT_IP, sport);
+            fwd.source_nat_static = None;
+            assert!(
+                run_shared_rev_reval(
+                    &base_forwarding,
+                    &ha_owner,
+                    fwd,
+                    None,
+                    false,
+                    WAN_UNIT_IFINDEX as u32,
+                    80,
+                    false,
+                )
+                .is_some(),
+                "{orig_label} class 3 (missing provenance None) MUST revoke"
+            );
+        }
+
+        // Class 4: NAT64 prefix/rule withdrawn.
+        {
+            sid_counter += 1;
+            let sport = 44_400 + (sid_counter as u16 & 0xff);
+            let mut fwd = make_base_fwd(sid_counter, LAN_HOST, sport, SNAT_IP, sport);
+            fwd.key.addr_family = libc::AF_INET6 as u8;
+            fwd.key.src_ip = IpAddr::V6("2001:db8:61::102".parse().unwrap());
+            fwd.key.dst_ip = IpAddr::V6("64:ff9b::ac10:50c8".parse().unwrap());
+            fwd.decision.nat.nat64 = true;
+            fwd.decision.nat.rewrite_src = Some(IpAddr::V4(POOL_SNAT_IP));
+            fwd.decision.nat.rewrite_dst = Some(IpAddr::V4(WAN_HOST));
+            fwd.source_nat_static = None;
+            let mut no_nat64 = base_forwarding.clone();
+            no_nat64.nat64 = crate::nat64::Nat64State::default();
+            assert!(
+                run_shared_rev_reval(
+                    &no_nat64,
+                    &ha_owner,
+                    fwd,
+                    None,
+                    false,
+                    WAN_UNIT_IFINDEX as u32,
+                    80,
+                    false,
+                )
+                .is_some(),
+                "{orig_label} class 4 (NAT64 rule withdrawn) MUST revoke"
+            );
+        }
+
+        // Class 5: NPTv6 rule withdrawn.
+        {
+            sid_counter += 1;
+            let sport = 44_500 + (sid_counter as u16 & 0xff);
+            let mut fwd = make_base_fwd(sid_counter, LAN_HOST, sport, SNAT_IP, sport);
+            fwd.key.addr_family = libc::AF_INET6 as u8;
+            fwd.key.src_ip = IpAddr::V6("fd00:61::102".parse().unwrap());
+            fwd.key.dst_ip = IpAddr::V6("2001:db8:80::200".parse().unwrap());
+            fwd.decision.nat.nptv6 = true;
+            fwd.decision.nat.rewrite_src = Some(IpAddr::V6("2001:db8:61::102".parse().unwrap()));
+            fwd.decision.nat.rewrite_src_port = None;
+            fwd.source_nat_static = None;
+            let mut no_nptv6 = base_forwarding.clone();
+            no_nptv6.nptv6 = Default::default();
+            assert!(
+                run_shared_rev_reval(
+                    &no_nptv6,
+                    &ha_owner,
+                    fwd,
+                    None,
+                    false,
+                    WAN_UNIT_IFINDEX as u32,
+                    80,
+                    false,
+                )
+                .is_some(),
+                "{orig_label} class 5 (NPTv6 rule withdrawn) MUST revoke"
+            );
+        }
+
+        // Class 6: Composed DNAT+SNAT destination rule withdrawn (`!destination_valid`).
+        {
+            sid_counter += 1;
+            let sport = 44_600 + (sid_counter as u16 & 0xff);
+            let mut fwd = make_base_fwd(sid_counter, LAN_HOST, sport, SNAT_IP, sport);
+            fwd.decision.nat.rewrite_dst = Some(IpAddr::V4(Ipv4Addr::new(172, 16, 80, 201)));
+            fwd.decision.nat.rewrite_dst_port = Some(8443);
+            assert!(
+                run_shared_rev_reval(
+                    &base_forwarding,
+                    &ha_owner,
+                    fwd,
+                    None,
+                    false,
+                    WAN_UNIT_IFINDEX as u32,
+                    80,
+                    false,
+                )
+                .is_some(),
+                "{orig_label} class 6 (DNAT withdrawn) MUST revoke"
+            );
+        }
+
+        // Class 7a: Dynamic SNAT rebound (even with `nat_scope_ifindex == None`!).
+        {
+            sid_counter += 1;
+            let sport = 44_700 + (sid_counter as u16 & 0xff);
+            let mut fwd = make_base_fwd(
+                sid_counter,
+                POOL_CLIENT,
+                sport,
+                Ipv4Addr::new(172, 16, 80, 99),
+                34_567,
+            );
+            fwd.metadata.nat_scope_ifindex = None;
+            assert!(
+                run_shared_rev_reval(
+                    &base_forwarding,
+                    &ha_owner,
+                    fwd,
+                    None,
+                    false,
+                    WAN_UNIT_IFINDEX as u32,
+                    80,
+                    false,
+                )
+                .is_some(),
+                "{orig_label} class 7a (dynamic SNAT rebound with nat_scope_ifindex=None) MUST revoke"
+            );
+        }
+
+        // Class 7b: Dynamic SNAT allocation conflict (`InvalidAllocationConflict`).
+        {
+            sid_counter += 1;
+            let sport = 44_800 + (sid_counter as u16 & 0xff);
+            let pool_port = 35_001u16;
+            let fwd = make_base_fwd(sid_counter, POOL_CLIENT, sport, POOL_SNAT_IP, pool_port);
+            let conflict_forwarding = base_forwarding.clone();
+            // Another live flow already owns `(POOL_SNAT_IP, pool_port)` in the pool allocator.
+            let pool_rule = conflict_forwarding
+                .source_nat_rules
+                .iter()
+                .find(|r| r.name == "pool-snat")
+                .expect("pool-snat rule");
+            let other_flow = SourceNatFlowKey {
+                protocol: PROTO_TCP,
+                src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 61, 242)),
+                dst_ip: IpAddr::V4(WAN_HOST),
+                src_port: 55_555,
+                dst_port: 5210,
+                routing_scope: 0,
+            };
+            assert!(
+                pool_rule.pool_allocator.reserve_flow(
+                    other_flow,
+                    TranslatedTuple {
+                        ip: IpAddr::V4(POOL_SNAT_IP),
+                        port: pool_port,
+                    },
+                    0,
+                    false,
+                    1_000_000,
+                    NatHolder::Worker(0),
+                ),
+                "fixture: conflicting flow reserves the translated tuple"
+            );
+            let res = run_shared_rev_reval(
+                &conflict_forwarding,
+                &ha_owner,
+                fwd,
+                None,
+                false,
+                WAN_UNIT_IFINDEX as u32,
+                80,
+                false,
+            );
+            assert_eq!(
+                res,
+                Some((None, true)),
+                "{orig_label} class 7b (InvalidAllocationConflict) MUST revoke with allocation_conflict=true"
+            );
+        }
+    }
+
+    // SharedPromote with StructuralUnmappedEgress (`egress_ifindex = 999`) MUST revoke
+    // (only unpromoted cluster-synced `is_cluster_synced_origin()` rows may decline).
+    {
+        sid_counter += 1;
+        let sport = 45_001u16;
+        let req = build_ha_request(
+            PROTO_TCP,
+            LAN_HOST,
+            sport,
+            5210,
+            SNAT_IP,
+            sport,
+            sid_counter,
+            500,
+            400,
+        );
+        let mut fwd = crate::server::helpers::build_synced_session_entry(&req, &zones, 0)
+            .expect("build_synced_session_entry");
+        fwd.origin = SessionOrigin::SharedPromote;
+        fwd.decision.resolution.egress_ifindex = 999;
+        fwd.decision.resolution.tx_ifindex = 999;
+        fwd.metadata.peer_egress_ifindex = None;
+        assert!(
+            run_shared_rev_reval(
+                &base_forwarding,
+                &ha_owner,
+                fwd,
+                None,
+                false,
+                WAN_UNIT_IFINDEX as u32,
+                80,
+                false,
+            )
+            .is_some(),
+            "SharedPromote with unmapped egress MUST NOT take the unpromoted cluster-synced #16217 decline"
+        );
+    }
+
+    // SyncImport with StructuralUnmappedEgress MUST still revoke when all dynamic SNAT rules are withdrawn.
+    {
+        sid_counter += 1;
+        let sport = 45_002u16;
+        let req = build_ha_request(
+            PROTO_TCP,
+            LAN_HOST,
+            sport,
+            5210,
+            SNAT_IP,
+            sport,
+            sid_counter,
+            500,
+            400,
+        );
+        let mut fwd = crate::server::helpers::build_synced_session_entry(&req, &zones, 0)
+            .expect("build_synced_session_entry");
+        fwd.decision.resolution.egress_ifindex = 999;
+        fwd.decision.resolution.tx_ifindex = 999;
+        fwd.metadata.peer_egress_ifindex = None;
+        let mut withdrawn = base_forwarding.clone();
+        withdrawn.source_nat_rules.clear();
+        assert!(
+            run_shared_rev_reval(
+                &withdrawn,
+                &ha_owner,
+                fwd,
+                None,
+                false,
+                WAN_UNIT_IFINDEX as u32,
+                80,
+                false,
+            )
+            .is_some(),
+            "SyncImport with unmapped egress + withdrawn dynamic SNAT rules MUST revoke"
+        );
+    }
+
+    // --- Part E: Closing reverse half MUST disable `shared_forward_established_with_traffic` ---
+    for (label, shared_rev_close_class, local_rev_closing) in [
+        ("shared_reverse_closing", crate::session::TcpCloseClass::Closing.to_wire(), false),
+        ("local_reverse_closing", 0u8, true),
+    ] {
+        sid_counter += 1;
+        let sport = 45_100 + (sid_counter as u16 & 0xff);
+        let req = build_ha_request(
+            PROTO_TCP,
+            LAN_HOST,
+            sport,
+            5210,
+            SNAT_IP,
+            sport,
+            sid_counter,
+            500,
+            400,
+        );
+        let mut fwd = crate::server::helpers::build_synced_session_entry(&req, &zones, 0)
+            .expect("build_synced_session_entry");
+        fwd.decision.resolution.egress_ifindex = 999;
+        fwd.decision.resolution.tx_ifindex = 999;
+        fwd.metadata.peer_egress_ifindex = None;
+        let rev_key = reverse_session_key(&fwd.key, fwd.decision.nat);
+        let mut rev_meta = fwd.metadata.clone();
+        rev_meta.is_reverse = true;
+        rev_meta.forward_ingress_vlan_id = None;
+        std::mem::swap(&mut rev_meta.ingress_zone, &mut rev_meta.egress_zone);
+        let mut rev = SyncedSessionEntry {
+            key: rev_key,
+            decision: crate::afxdp::SessionDecision {
+                nat: fwd.decision.nat.reverse(
+                    fwd.key.src_ip,
+                    fwd.key.dst_ip,
+                    fwd.key.src_port,
+                    fwd.key.dst_port,
+                ),
+                ..fwd.decision
+            },
+            metadata: rev_meta,
+            ..fwd.clone()
+        };
+        rev.tcp_close_class = shared_rev_close_class;
+        assert!(
+            run_shared_rev_reval(
+                &base_forwarding,
+                &ha_owner,
+                fwd,
+                Some(rev),
+                local_rev_closing,
+                WAN_UNIT_IFINDEX as u32,
+                80,
+                false,
+            )
+            .is_some(),
+            "closing reverse half ({label}) MUST NOT decline via shared_forward_established_with_traffic"
+        );
+    }
+
+    // --- Part F: Split-RG Planned Move Matrix via SyncImport / SharedPromote shared companions ---
+    const FALLBACK_WAN_UNIT_IFINDEX: i32 = 13; // reth0.50 in fw1 snapshot
+    for (orig_label, origin) in [
+        ("SyncImport", SessionOrigin::SyncImport),
+        ("SharedPromote", SessionOrigin::SharedPromote),
+    ] {
+        // 1. FabricRedirect and HAInactive stored on shared forward companion -> decline (None).
+        for (disp_label, disposition) in [
+            ("FabricRedirect", ForwardingDisposition::FabricRedirect),
+            ("HAInactive", ForwardingDisposition::HAInactive),
+        ] {
+            sid_counter += 1;
+            let sport = 45_200 + (sid_counter as u16 & 0xff);
+            let req = build_ha_request(
+                PROTO_TCP,
+                LAN_HOST,
+                sport,
+                5210,
+                SNAT_IP,
+                sport,
+                sid_counter,
+                10,
+                10,
+            );
+            let mut fwd = crate::server::helpers::build_synced_session_entry(&req, &zones, 0)
+                .expect("build_synced_session_entry");
+            fwd.origin = origin;
+            fwd.decision.resolution.disposition = disposition;
+            if disposition == ForwardingDisposition::FabricRedirect {
+                fwd.decision.resolution.egress_ifindex =
+                    crate::afxdp::tests_split_rg_failback_18531::FABRIC_IFINDEX;
+            }
+            assert!(
+                run_shared_rev_reval(
+                    &base_forwarding,
+                    &ha_split,
+                    fwd,
+                    None,
+                    false,
+                    WAN_UNIT_IFINDEX as u32,
+                    80,
+                    false,
+                )
+                .is_none(),
+                "split-RG {orig_label}/{disp_label} shared companion MUST decline cleanly"
+            );
+        }
+
+        // 2. #19187 Arm 2 (post-activation pre-FRR override): RG1 active locally, shared forward
+        //    has fallback egress reth0.50 (13) with `peer_egress_ifindex = Some(14)` (reth0.80),
+        //    reply arrives on reth0.80 -> valid SNAT passes; withdrawn SNAT STILL revokes!
+        {
+            sid_counter += 1;
+            let sport = 45_300 + (sid_counter as u16 & 0xff);
+            let req = build_ha_request(
+                PROTO_TCP,
+                LAN_HOST,
+                sport,
+                5210,
+                SNAT_IP,
+                sport,
+                sid_counter,
+                0,
+                0,
+            );
+            let mut fwd = crate::server::helpers::build_synced_session_entry(&req, &zones, 0)
+                .expect("build_synced_session_entry");
+            fwd.origin = origin;
+            fwd.decision.resolution.egress_ifindex = FALLBACK_WAN_UNIT_IFINDEX;
+            fwd.metadata.peer_egress_ifindex = std::num::NonZeroI32::new(WAN_UNIT_IFINDEX);
+            assert!(
+                run_shared_rev_reval(
+                    &base_forwarding,
+                    &ha_owner,
+                    fwd.clone(),
+                    None,
+                    false,
+                    WAN_UNIT_IFINDEX as u32,
+                    80,
+                    false,
+                )
+                .is_none(),
+                "#19187 Arm 2 ({orig_label}): valid SNAT on peer_egress_ifindex MUST survive"
+            );
+            let mut withdrawn = base_forwarding.clone();
+            withdrawn.source_nat_rules.clear();
+            assert!(
+                run_shared_rev_reval(
+                    &withdrawn,
+                    &ha_owner,
+                    fwd,
+                    None,
+                    false,
+                    WAN_UNIT_IFINDEX as u32,
+                    80,
+                    false,
+                )
+                .is_some(),
+                "#19187 Arm 2 ({orig_label}): withdrawn SNAT MUST still revoke"
+            );
+        }
+    }
+
+    // 3. #19187 Arm 1 (non-owner peer-egress divergence): RG1 inactive, shared SyncImport
+    //    forward has fallback egress reth0.50 (13) with `peer_egress_ifindex = Some(14)` -> decline.
+    {
+        sid_counter += 1;
+        let sport = 45_401u16;
+        let req = build_ha_request(
+            PROTO_TCP,
+            LAN_HOST,
+            sport,
+            5210,
+            SNAT_IP,
+            sport,
+            sid_counter,
+            0,
+            0,
+        );
+        let mut fwd = crate::server::helpers::build_synced_session_entry(&req, &zones, 0)
+            .expect("build_synced_session_entry");
+        fwd.origin = SessionOrigin::SyncImport;
+        fwd.decision.resolution.egress_ifindex = FALLBACK_WAN_UNIT_IFINDEX;
+        fwd.metadata.peer_egress_ifindex = std::num::NonZeroI32::new(WAN_UNIT_IFINDEX);
+        assert!(
+            run_shared_rev_reval(
+                &base_forwarding,
+                &ha_split,
+                fwd,
+                None,
+                false,
+                WAN_UNIT_IFINDEX as u32,
+                80,
+                false,
+            )
+            .is_none(),
+            "#19187 Arm 1 (SyncImport non-owner divergence) MUST decline cleanly"
         );
     }
 }

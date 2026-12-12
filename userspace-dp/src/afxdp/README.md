@@ -3138,13 +3138,19 @@ The shared row is judged only when all four of these hold:
   (`ForwardFlow`, `MissingNeighborSeed`) or synced/promoted transit origins
   (`SyncImport`, `SyncLiveness`, `SharedMaterialize`, `WorkerLocalImport`,
   `SharedPromote`) whose authoritative forward row lives in `shared_sessions`
-  under #18792. For synced/promoted shared companions, `#16217`
-  `forward_established_with_traffic` parity is derived from the shared row's
-  lifecycle state (`tcp_close_class == 0`, established and not
-  handshake-pending, and `fwd_packets + rev_packets > 0 || last_served_ns > 0`),
-  while still revoking immediately on `InvalidNoLiveDynamicRules`,
-  `InvalidDynamicTranslationRebound`, `InvalidAllocationConflict`, or advanced
-  config generation.
+  under #18792. Because a shared-companion reverse hit has no local forward
+  row (`canonical_key == None`) and therefore no local `judged_epoch`, the
+  `#16217` established-session decline on `canonical_key == None` is scoped
+  strictly to unpromoted cluster-synced rows (`is_cluster_synced_origin()`)
+  whose forward and reverse halves (shared and local) are both open,
+  established, and traffic-carrying (`fwd_packets + rev_packets > 0 ||
+  last_served_ns > 0`), AND whose sole validation failure is structural
+  unmapped egress (`invalid_reason.is_none()`, stored egress absent from
+  `forwarding.egress`, plain dynamic SNAT `stored_static == Some(false)` with
+  no NAT64/NPTv6/DNAT and live dynamic rules present).
+  All rule, provenance, static-precedence, NAT64, NPTv6, DNAT, dynamic-SNAT
+  rebound, and allocation-conflict invalidations revoke immediately on both
+  `SyncImport` and `SharedPromote` regardless of traffic counters.
 Every other origin keeps the sessionless arm:
 - `FabricPuntSeed` is a local note of a flow whose authoritative session is
   the peer's;

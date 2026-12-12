@@ -1075,7 +1075,7 @@ impl SessionTable {
         if incoming.install_table_domain != 0 || incoming.install_table_check != 0 {
             return None;
         }
-        let prev = self.entry_by_key(key)?;
+        let prev = self.entry_by_key_quiet(key)?;
         if prev.decision.install_table_domain == 0 && prev.decision.install_table_check == 0 {
             return None;
         }
@@ -1298,7 +1298,7 @@ impl SessionTable {
             preserved_fin_own,
             preserved_fin_peer,
         ) = if wire_session_id != 0 {
-            match self.entry_by_key(&key) {
+            match self.entry_by_key_quiet(&key) {
                 Some(existing) => {
                     let same_id = existing.session_id == wire_session_id;
                     let existing_close = existing.tcp_close_class_wire();

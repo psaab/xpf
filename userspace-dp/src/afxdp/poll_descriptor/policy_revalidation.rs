@@ -1393,6 +1393,7 @@ fn shared_forward_companion_for_reverse_hit(
     shared_sessions: Option<&Arc<crate::afxdp::shared_ops::ShardedSharedSessions>>,
     reverse_key: &SessionKey,
     local_reverse_session_id: Option<u64>,
+    local_reverse_closing: bool,
     forward_query: &SessionKey,
 ) -> Option<JudgedForward> {
     let shared_sessions = shared_sessions?;
@@ -1430,13 +1431,15 @@ fn shared_forward_companion_for_reverse_hit(
             return None;
         }
         // #18792 / #16217: mirror `SessionTable::forward_established_with_traffic`
-        // for lazily-materialized synced/promoted forward rows that live only in
-        // `shared_sessions` (never for fresh local creates, which carry a local
-        // creation epoch on the creating worker).
-        let shared_forward_established_with_traffic = !matches!(
-            entry.origin,
-            SessionOrigin::ForwardFlow | SessionOrigin::MissingNeighborSeed
-        ) && entry.tcp_close_class == 0
+        // strictly for unpromoted cluster-synced forward rows (`is_cluster_synced_origin`)
+        // when BOTH halves (shared forward, shared reverse, and any local reverse row)
+        // are still open. Paired with the structural unmapped-egress guard
+        // below so no rule/provenance/NAT64/NPTv6/DNAT/static/rebound/conflict
+        // invalidation can ever be masked when `canonical_key.is_none()`.
+        let shared_forward_established_with_traffic = entry.origin.is_cluster_synced_origin()
+            && !local_reverse_closing
+            && entry.tcp_close_class == 0
+            && rev_opt.is_none_or(|rev| rev.tcp_close_class == 0)
             && if entry.protocol == crate::ip_proto::PROTO_TCP {
                 matches!(
                     crate::session::TcpHandshakeState::from_wire(entry.tcp_handshake_state),
@@ -1621,7 +1624,7 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
             .revalidation_canonical_key(session_key)
             .unwrap_or_else(|| session_key.clone());
         let (reverse_decision, has_local_reverse_entry) =
-            if let Some((reverse_decision, _, _)) = sessions.entry_with_origin(&reverse_key) {
+            if let Some((reverse_decision, _, _)) = sessions.entry_with_origin_quiet(&reverse_key) {
                 (reverse_decision, true)
             } else {
                 (decision, false)
@@ -1643,15 +1646,19 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
             if !matches!(target, SourceNatRevalidationTarget::NoLocalEntry) {
                 return None;
             }
-            let local_reverse_session_id = if *has_local_reverse_entry {
-                Some(sessions.session_id_for(reverse_key))
+            let (local_reverse_session_id, local_reverse_closing) = if *has_local_reverse_entry {
+                (
+                    Some(sessions.session_id_for(reverse_key)),
+                    sessions.close_class_wire_for(reverse_key) != 0,
+                )
             } else {
-                None
+                (None, false)
             };
             shared_forward_companion_for_reverse_hit(
                 shared_sessions,
                 reverse_key,
                 local_reverse_session_id,
+                local_reverse_closing,
                 forward_query,
             )
         },
@@ -2280,36 +2287,53 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
     // carries no forward VLAN (`forward_ingress_vlan_id` None). A
     // reverse hit WITH recorded forward VLAN provenance, and every
     // forward hit, are judged normally and never take this decline.
-    if !matches!(
-        invalid_reason,
-        Some(
-            SourceNatInvalidReason::InvalidNoLiveDynamicRules
-                | SourceNatInvalidReason::InvalidDynamicTranslationRebound
-                | SourceNatInvalidReason::InvalidAllocationConflict
-        )
-    )
-        && metadata.is_reverse
-        && forward_metadata.forward_ingress_vlan_id.is_none()
-        && (shared_forward_established_with_traffic
-            || (canonical_key.is_some()
-                && sessions.forward_established_with_traffic(&forward_key)))
-    {
-        // GLM F2 epoch hole, closed by construction: a PEER-IMPORTED
-        // row carries `source_nat_revalidated: None` at import
-        // (`upsert_synced_with_origin`), so it has NO judged epoch.
-        // Mapping that to 0 made `judged(0) >= live` false whenever a
-        // live epoch existed, silently disabling the decline for
-        // exactly the imported rows it exists for. An unjudged row
-        // has never been validated under ANY local epoch, so there
-        // is no stale binding to revoke against: decline (keep
-        // session, serve packet) until a local judgment stamps an
-        // epoch. Only a row judged under an epoch the live config
-        // has ADVANCED PAST (binding actually changed) revokes.
-        let live_epoch = sessions.forwarding_revalidation_config_generation();
-        let judged_epoch = canonical_key
-            .as_ref()
-            .and_then(|key| sessions.source_nat_revalidated_config_generation(key));
-        if live_epoch == 0 || judged_epoch.is_none_or(|judged| judged >= live_epoch) {
+    if metadata.is_reverse && forward_metadata.forward_ingress_vlan_id.is_none() {
+        if let Some(local_key) = canonical_key.as_ref() {
+            if !matches!(
+                invalid_reason,
+                Some(
+                    SourceNatInvalidReason::InvalidNoLiveDynamicRules
+                        | SourceNatInvalidReason::InvalidDynamicTranslationRebound
+                        | SourceNatInvalidReason::InvalidAllocationConflict
+                )
+            ) && sessions.forward_established_with_traffic(local_key)
+            {
+                // GLM F2 epoch hole, closed by construction: a PEER-IMPORTED
+                // row carries `source_nat_revalidated: None` at import
+                // (`upsert_synced_with_origin`), so it has NO judged epoch.
+                // Mapping that to 0 made `judged(0) >= live` false whenever a
+                // live epoch existed, silently disabling the decline for
+                // exactly the imported rows it exists for. An unjudged row
+                // has never been validated under ANY local epoch, so there
+                // is no stale binding to revoke against: decline (keep
+                // session, serve packet) until a local judgment stamps an
+                // epoch. Only a row judged under an epoch the live config
+                // has ADVANCED PAST (binding actually changed) revokes.
+                let live_epoch = sessions.forwarding_revalidation_config_generation();
+                let judged_epoch = sessions.source_nat_revalidated_config_generation(local_key);
+                if live_epoch == 0 || judged_epoch.is_none_or(|judged| judged >= live_epoch) {
+                    return None;
+                }
+            }
+        } else if shared_forward_established_with_traffic
+            && forward_origin.is_cluster_synced_origin()
+            && invalid_reason.is_none()
+            && !forwarding
+                .egress
+                .contains_key(&snat_validation_decision.resolution.egress_ifindex)
+            && stored_static == Some(false)
+            && !snat_validation_decision.nat.nat64
+            && !snat_validation_decision.nat.nptv6
+            && snat_validation_decision.nat.rewrite_dst.is_none()
+            && !forwarding.source_nat_rules.is_empty()
+        {
+            // #18792 / #16217: shared-companion reverse hits have no local
+            // `judged_epoch`, so NEVER mask rule/provenance/NAT64/NPTv6/DNAT/
+            // static/rebound/conflict invalidations. Decline ONLY for an
+            // unpromoted cluster-synced established traffic-carrying plain
+            // dynamic-SNAT row (live dynamic rules present) whose sole failure
+            // is structural unmapped egress during failover (`destination_valid`
+            // is guaranteed true whenever `rewrite_dst.is_none()`).
             return None;
         }
     }
@@ -2324,6 +2348,48 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
             Some(SourceNatInvalidReason::InvalidAllocationConflict)
         ),
     })
+}
+
+#[cfg(test)]
+#[expect(clippy::too_many_arguments, reason = "test wrapper forwarding to source_nat_revocation_on_session_hit_with_demotion_window")]
+pub(in crate::afxdp) fn source_nat_revocation_for_test(
+    forwarding: &ForwardingState,
+    sessions: &mut SessionTable,
+    session_key: &SessionKey,
+    metadata: &SessionMetadata,
+    arrival_ingress_ifindex: u32,
+    arrival_ingress_vlan_id: u16,
+    decision: SessionDecision,
+    flow: &SessionFlow,
+    origin: SessionOrigin,
+    source_nat_static: Option<bool>,
+    now_ns: u64,
+    fabric_link_ingress: bool,
+    ha: Option<(&BTreeMap<i32, HAGroupRuntime>, u64)>,
+    shared_sessions: Option<&Arc<crate::afxdp::shared_ops::ShardedSharedSessions>>,
+    worker_id: u32,
+) -> Option<(Option<SessionKey>, bool)> {
+    source_nat_revocation_on_session_hit_with_demotion_window(
+        forwarding,
+        sessions,
+        session_key,
+        metadata,
+        arrival_ingress_ifindex,
+        arrival_ingress_vlan_id,
+        decision,
+        flow,
+        origin,
+        source_nat_static,
+        None,
+        now_ns,
+        None,
+        fabric_link_ingress,
+        ha,
+        shared_sessions,
+        false,
+        worker_id,
+    )
+    .map(|rev| (rev.canonical_key, rev.allocation_conflict))
 }
 
 /// Outcome of the cold judgment. Stamping lives with the caller: PERMIT-only,

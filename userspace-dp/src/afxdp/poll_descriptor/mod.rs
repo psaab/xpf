@@ -55,6 +55,8 @@ mod prerouting_dnat;
 mod prerouting_scope;
 
 mod policy_revalidation;
+#[cfg(test)]
+pub(in crate::afxdp) use self::policy_revalidation::source_nat_revocation_for_test;
 // #19171: the caller matrix drives the forward-companion revalidation directly.
 #[cfg(test)]
 pub(in crate::afxdp) use self::policy_revalidation::{

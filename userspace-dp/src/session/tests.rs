@@ -13507,6 +13507,11 @@ fn reverse_only_worker_account_touch_and_probe_zero_false_lookup_miss_18792() {
         false,
     ));
     assert_eq!(table.len(), 1, "fixture: reverse-only worker holds no forward row");
+    assert_eq!(
+        table.lookup_miss_counts(),
+        (0, 0, 0),
+        "reverse-only upsert_synced_with_origin itself must produce 0 false lookup_miss_no_handle"
+    );
     let before = table.lookup_miss_counts();
 
     // 1. Repeated `account_packet_at` on the reverse-only row (slow-path / non-probed accounting).
