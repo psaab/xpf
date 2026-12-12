@@ -395,6 +395,55 @@ func shutdownApplySemAcquireCounts(t *testing.T, files ...string) map[string]int
 	return counts
 }
 
+func shutdownApplyLockCallCounts(t *testing.T, files ...string) map[string]int {
+	t.Helper()
+	primitives := map[string]bool{
+		"acquireApplyForShutdown":        true,
+		"acquireApplyForShutdownDefault": true,
+		"acquireApplyForRequest":         true,
+		"acquireApplyForTransaction":     true,
+		"acquireApplyForBackground":      true,
+		"beginBackgroundApplyLock":       true,
+		"acquireBackgroundApplyLock":     true,
+		"tryAcquireApplyLock":            true,
+	}
+	counts := make(map[string]int)
+	for _, file := range files {
+		fset := token.NewFileSet()
+		parsed, err := parser.ParseFile(fset, file, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", file, err)
+		}
+		for _, decl := range parsed.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			ast.Inspect(fn.Body, func(node ast.Node) bool {
+				call, ok := node.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				method, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				if primitives[method.Sel.Name] {
+					counts[fn.Name.Name+":"+method.Sel.Name]++
+					return true
+				}
+				if method.Sel.Name == "Acquire" {
+					if sem, ok := method.X.(*ast.SelectorExpr); ok && sem.Sel.Name == "applySem" {
+						counts[fn.Name.Name+":applySem.Acquire"]++
+					}
+				}
+				return true
+			})
+		}
+	}
+	return counts
+}
+
 // TestShutdownApplySemAcquisitionsUseSharedContext_17014 scans the shutdown
 // call graph's entry points so a new raw applySem.Acquire cannot hide outside
 // the bounded context helper.
@@ -464,9 +513,11 @@ func TestShutdownApplySemAcquisitionsUseSharedContext_17014(t *testing.T) {
 		}
 	}
 
-	// Scan every relevant shutdown source file: after #17022, zero direct
-	// applySem.Acquire calls may exist outside apply_lock.go, and the bounded
-	// shutdown helper in apply_lock.go owns the sole shutdown acquire.
+	// Scan every relevant shutdown source file: zero direct applySem.Acquire
+	// calls may exist outside apply_lock.go, and EVERY apply_lock.go acquisition
+	// call in the 4 shutdown files must match the exact allowlist below so a new
+	// unbounded/wrong-mode acquire (e.g. ForRequest/ForTransaction/ForShutdownDefault)
+	// cannot hide in the shutdown call graph (#17014, #17022).
 	acquireCounts := shutdownApplySemAcquireCounts(t,
 		"daemon_run_shutdown.go", "daemon_scheduler.go", "host_tunables_daemon.go", "daemon_run.go")
 	for name, count := range acquireCounts {
@@ -475,6 +526,26 @@ func TestShutdownApplySemAcquisitionsUseSharedContext_17014(t *testing.T) {
 	}
 	if got := shutdownApplySemAcquireCounts(t, "apply_lock.go")["acquireApplyForShutdown"]; got != 1 {
 		t.Errorf("acquireApplyForShutdown has %d direct applySem.Acquire calls in apply_lock.go, want 1", got)
+	}
+
+	lockCallCounts := shutdownApplyLockCallCounts(t,
+		"daemon_run_shutdown.go", "daemon_scheduler.go", "host_tunables_daemon.go", "daemon_run.go")
+	allowedLockCalls := map[string]int{
+		"runShutdownSequence:acquireApplyForShutdown":                       1,
+		"stopPolicySchedulerLoopWithContext:acquireApplyForShutdown":        1,
+		"restoreStep0TunablesOnShutdownWithContext:acquireApplyForShutdown": 1,
+		"publishPolicyScheduleStateWithLatch:acquireApplyForBackground":     1,
+		"heartbeatPolicySchedule:acquireApplyForBackground":                 1,
+	}
+	for site, count := range lockCallCounts {
+		if want := allowedLockCalls[site]; count != want {
+			t.Errorf("%s has %d apply-lock calls in shutdown source files, want %d", site, count, want)
+		}
+	}
+	for site, want := range allowedLockCalls {
+		if got := lockCallCounts[site]; got != want {
+			t.Errorf("%s has %d apply-lock calls in shutdown source files, want %d", site, got, want)
+		}
 	}
 
 	readme, err := os.ReadFile("README.md")

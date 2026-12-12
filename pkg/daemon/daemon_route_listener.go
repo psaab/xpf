@@ -297,7 +297,7 @@ func (d *Daemon) actuateLearnedRouteRefresh(ctx context.Context) bool {
 		}
 	}
 
-	permit, ok := d.acquireApplyForBackground(ctx, applyBgOpts{who: "republishRoutesOnce"})
+	permit, ok := d.acquireApplyForBackground(ctx, applyBgOpts{who: "actuateLearnedRouteRefresh"})
 	if !ok {
 		if carveoutDirty {
 			d.routeListenerCarveoutDirty.Store(true)

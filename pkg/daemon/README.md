@@ -648,14 +648,14 @@ startup-phase and shutdown ordering is untouched:
   left behind.
 
   Every background full apply passes the fence through ONE helper,
-  `beginBackgroundApply` — `applyConfig`, `applyActiveConfig` and
+  `beginBackgroundApplyLock` — `applyConfig`, `applyActiveConfig` and
   `applyActiveConfigResult` are a family that must agree, and a shared
   predicate cannot drift the way three hand-written guards can. The helper
   uses the admission context and tests the fence before and after acquiring
   `applySem`. The post-acquire check closes the race where the semaphore
   becomes available as cancellation fires: a fenced waiter releases it rather
   than becoming the apply the shutdown drain just freed. DHCP-only route, DNS,
-  IPsec and web-management refreshes use `acquireBackgroundApplySem` for the
+  IPsec and web-management refreshes use `acquireBackgroundApplyLock` for the
   same cancellable wait and post-acquire fence check. The COMMIT paths are
   deliberately not fenced: they bind request-scoped contexts, are already
   covered by #2926 cancellation, and their servers are stopped during teardown.
@@ -669,7 +669,7 @@ startup-phase and shutdown ordering is untouched:
 
   **Retry-owner gate (#15054).** The #9811 `configApplyReassertLoop` is a
   background applier too and passes the same helper
-  (`beginBackgroundApply(ctx, "configApplyReassert")`): before #15054 it
+  (`beginBackgroundApplyLock(ctx, "configApplyReassert")`): before #15054 it
   acquired `applySem` itself and called
   `applyConfigLocked(context.Background(), cfg)`, so a debt latched before
   a rollback to bootstrap was retried into a full takeover — including the
@@ -694,9 +694,9 @@ startup-phase and shutdown ordering is untouched:
   that had already entered non-cancellable work. It also cannot be removed:
   `onDHCPAddressChange` nudges the Surface-A DDNS reconcile before acquiring
   `applySem`, and it owns the timer/latch that prevents callbacks from starting
-  after the drain. DHCP full applies use `beginBackgroundApply`; the management
+  after the drain. DHCP full applies use `beginBackgroundApplyLock`; the management
   route, DNS and other lease refreshes use the matching cancellable
-  `acquireBackgroundApplySem`. Tests:
+  `acquireBackgroundApplyLock`. Tests:
   `TestParkedApplyConfigAbortsOnFence17018`,
   `TestShutdownCancelsBackgroundApplyAdmission17018`,
   `TestQuiesceJoinsParkedDHCPCallback17018`,

@@ -717,6 +717,9 @@ func (d *Daemon) syncAndApplyWithAncestry(
 	if d.testBeforeSyncApplySemAcquire != nil {
 		d.testBeforeSyncApplySemAcquire()
 	}
+	// nilProceed=true preserves bare &Daemon{} unit fixtures (config_sync_test.go)
+	// that omit applySem to assert authority-guard passthrough into the store check;
+	// production Daemons always initialize applySem in New().
 	permit, err := d.acquireApplyForRequest(ctx, true)
 	if err != nil {
 		return nil, err

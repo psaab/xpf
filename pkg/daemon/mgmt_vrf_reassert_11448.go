@@ -39,7 +39,7 @@ func (d *Daemon) mgmtVRFReassertLoop(ctx context.Context) {
 // dual upgrade; a fab1-debt epoch whose fab1 is still unaddressed does NOT
 // pass, which is what stops the 30 s teardown/rebuild churn.
 func (d *Daemon) reassertMgmtVRFOnce(ctx context.Context) {
-	if d.applySem == nil {
+	if !d.hasApplyLock() {
 		return
 	}
 	if d.store != nil {

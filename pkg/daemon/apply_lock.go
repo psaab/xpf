@@ -54,6 +54,9 @@ func (d *Daemon) acquireApplyForShutdown(ctx context.Context) (applyPermit, erro
 	if !d.hasApplyLock() {
 		return applyPermit{}, nil
 	}
+	if ctx == nil {
+		return d.acquireApplyForShutdownDefault()
+	}
 	if err := ctx.Err(); err != nil {
 		if d.applySem.TryAcquire(1) {
 			return applyPermit{sem: d.applySem, held: true}, nil
@@ -110,6 +113,9 @@ func (d *Daemon) acquireApplyForTransaction(opts applyTxOpts) (applyPermit, bool
 		if d != nil && opts.retestFence && d.applyFencedForBackground() {
 			return applyPermit{}, false
 		}
+		if d != nil && opts.retestReset && d.isResetting() {
+			return applyPermit{}, false
+		}
 		return applyPermit{}, opts.nilProceed
 	}
 	if opts.retestFence && d.applyFencedForBackground() {
@@ -153,10 +159,13 @@ type applyBgOpts struct {
 
 // acquireApplyForBackground acquires the apply semaphore for background
 // reconciliation or retry loops bounded by ctx, optionally testing shutdown
-// fence, bootstrap mode, factory-reset, and ctx cancellation before and after
-// acquiring the permit. The returned bool reports whether the caller may
-// proceed; when true and applySem is non-nil, the caller owns permit and must
-// call permit.Release().
+// fence, bootstrap mode, and ctx cancellation before and after acquiring the
+// permit. When retestReset is set, isResetting is tested under the held permit
+// (and in the nil-sem branch when no semaphore exists) so a recoverable failed
+// factoryReset that clears resetting before releasing applySem (#5281) does
+// not falsely refuse a parked one-shot caller. The returned bool reports
+// whether the caller may proceed; when true and applySem is non-nil, the caller
+// owns permit and must call permit.Release().
 func (d *Daemon) acquireApplyForBackground(ctx context.Context, opts applyBgOpts) (applyPermit, bool) {
 	if d == nil {
 		return applyPermit{}, false
@@ -178,9 +187,6 @@ func (d *Daemon) acquireApplyForBackground(ctx context.Context, opts applyBgOpts
 		}
 		return applyPermit{}, false
 	}
-	if opts.retestReset && d.isResetting() {
-		return applyPermit{}, false
-	}
 	if opts.retestCtx && ctx.Err() != nil {
 		if opts.logRefusal {
 			slog.Info("shutdown: background config apply acquire cancelled; the daemon is stopping",
@@ -189,6 +195,9 @@ func (d *Daemon) acquireApplyForBackground(ctx context.Context, opts applyBgOpts
 		return applyPermit{}, false
 	}
 	if !d.hasApplyLock() {
+		if opts.retestReset && d.isResetting() {
+			return applyPermit{}, false
+		}
 		return applyPermit{}, opts.nilProceed
 	}
 	if err := d.applySem.Acquire(ctx, 1); err != nil {
