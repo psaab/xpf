@@ -123,11 +123,17 @@ func validSyncedRethIP(family uint8, ip []byte) bool {
 		if ip[0] == 0xff {
 			return false
 		}
-		// Reject unspecified (::) and loopback (::1).
-		var orHead byte
-		for i := 0; i < 15; i++ {
-			orHead |= ip[i]
+		// Reject IPv4-mapped IPv6 (::ffff:0:0/96) on decode to match
+		// normalizeSyncedIP(6, ip).
+		var or10 byte
+		for i := 0; i < 10; i++ {
+			or10 |= ip[i]
 		}
+		if or10 == 0 && ip[10] == 0xff && ip[11] == 0xff {
+			return false
+		}
+		// Reject unspecified (::) and loopback (::1).
+		orHead := or10 | ip[10] | ip[11] | ip[12] | ip[13] | ip[14]
 		if orHead == 0 && (ip[15] == 0 || ip[15] == 1) {
 			return false
 		}
@@ -401,6 +407,12 @@ func (s *SessionSync) QueueRethNeighbors(snap RethNeighborSnapshot) bool {
 
 func (s *SessionSync) handleRethNeighbors(conn net.Conn, payload []byte) bool {
 	base, incarnation, seq := stripFullSetSeq(payload)
+	if incarnation == 0 || seq == 0 {
+		s.stats.MalformedRecordsDropped.Add(1)
+		slog.Warn("cluster sync: dropping unsequenced RETH neighbor snapshot",
+			"incarnation", incarnation, "seq", seq, "bytes", len(payload))
+		return false
+	}
 	s.recvSeqMu.Lock()
 	admit := s.rethNeighRecvSeq.newer(incarnation, seq)
 	commitEpoch := s.recvEpoch

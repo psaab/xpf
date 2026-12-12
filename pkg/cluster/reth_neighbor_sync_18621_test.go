@@ -223,6 +223,33 @@ func TestRethNeighborSnapshotValidationRejections18621(t *testing.T) {
 	if _, ok := decodeRethNeighborSnapshot(zeroMAC); ok {
 		t.Fatal("decoder accepted zero MAC on wire")
 	}
+
+	// Finding 5: IPv4-mapped IPv6 (::ffff:10.0.61.50) must be rejected on both
+	// encode and raw wire decode.
+	v6Mapped := net.IP{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 61, 50}
+	if _, err := encodeRethNeighborSnapshot(RethNeighborSnapshot{
+		OwnerRGIDs: []int{1},
+		Entries: []SyncedRethNeighbor{{
+			RethName: "reth0", RGID: 1, Family: 6, IP: v6Mapped, MAC: goodMAC,
+		}},
+	}); err == nil {
+		t.Fatal("encoder accepted IPv4-mapped IPv6 address")
+	}
+	validV6Raw, err := encodeRethNeighborSnapshot(RethNeighborSnapshot{
+		OwnerRGIDs: []int{1},
+		Entries: []SyncedRethNeighbor{{
+			RethName: "reth0", Unit: 0, VlanID: 0, RGID: 1, Family: 6, IP: goodV6, MAC: goodMAC,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("encode valid v6: %v", err)
+	}
+	badV6MappedWire := append([]byte(nil), validV6Raw...)
+	// Replace the 16-byte IP right before the trailing 6-byte MAC.
+	copy(badV6MappedWire[len(badV6MappedWire)-6-16:len(badV6MappedWire)-6], v6Mapped)
+	if _, ok := decodeRethNeighborSnapshot(badV6MappedWire); ok {
+		t.Fatal("decoder accepted IPv4-mapped IPv6 address on wire")
+	}
 }
 
 func TestRethNeighborSyncSequenceOrderingAndCapabilityGate18621(t *testing.T) {
@@ -303,6 +330,21 @@ func TestRethNeighborSyncSequenceOrderingAndCapabilityGate18621(t *testing.T) {
 	b2, err := encodeRethNeighborSnapshot(snap2)
 	if err != nil {
 		t.Fatalf("encode snap2: %v", err)
+	}
+	// Finding 4: unsequenced type-54 frames (no trailer or zero incarnation/seq)
+	// must be rejected up front and counted as malformed.
+	malformedBefore := rec2.stats.MalformedRecordsDropped.Load()
+	if rec2.handleMessage(nil, syncMsgRethNeighbors, b1) {
+		t.Fatal("unsequenced bare type-54 frame must be rejected")
+	}
+	if rec2.handleMessage(nil, syncMsgRethNeighbors, appendFullSetSeq(b1, 0, 1)) {
+		t.Fatal("type-54 frame with incarnation=0 must be rejected")
+	}
+	if rec2.handleMessage(nil, syncMsgRethNeighbors, appendFullSetSeq(b1, 500, 0)) {
+		t.Fatal("type-54 frame with seq=0 must be rejected")
+	}
+	if got := rec2.stats.MalformedRecordsDropped.Load() - malformedBefore; got != 3 {
+		t.Fatalf("MalformedRecordsDropped delta = %d, want 3", got)
 	}
 	if !rec2.handleMessage(nil, syncMsgRethNeighbors, appendFullSetSeq(b1, 500, 5)) {
 		t.Fatal("seq 5 must be accepted")

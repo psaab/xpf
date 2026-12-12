@@ -2784,6 +2784,7 @@ func New(opts Options) (*Daemon, error) {
 		rethNeighSync: rethNeighborSyncState{
 			nudgeCh:     make(chan struct{}, 1),
 			immediateCh: make(chan struct{}, 1),
+			recvCh:      make(chan struct{}, 1),
 		},
 		ipsecSANudgeCh:             make(chan struct{}, 1),
 		proxyARPNudgeCh:            make(chan struct{}, 1),

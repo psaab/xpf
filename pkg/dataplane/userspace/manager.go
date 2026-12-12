@@ -818,15 +818,19 @@ type Manager struct {
 	abandonUnsupportedGen    uint64
 
 	// #18621: latest peer-synced standby RETH neighbor set cached for replay
-	// after helper apply_snapshot / restart, dedup, and sticky unknown-verb
-	// suppression per helper procGen. Guarded by mu.
+	// after helper apply_snapshot / restart, bounded dedup/TTL, and sticky
+	// unknown-verb suppression per helper procGen. Guarded by mu.
 	standbyNeighbors               []NeighborSnapshot
 	standbyNeighborRGIDs           []int
 	standbyNeighborsValid          bool
+	standbyNeighborsReceivedAt     time.Time
+	standbyNeighborsCacheSeq       uint64
 	standbyNeighborsSent           bool
 	standbyNeighborsSentGen        uint64
+	standbyNeighborsSentAt         time.Time
 	standbyNeighborsUnsupported    bool
 	standbyNeighborsUnsupportedGen uint64
+	standbyNeighborsNow            func() time.Time // test seam; nil uses time.Now
 
 	// syncedImportRefusals counts HA synced-session imports the helper REFUSED
 	// on semantic grounds (#6785) — a stale install generation, the aggregate

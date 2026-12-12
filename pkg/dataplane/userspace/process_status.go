@@ -400,11 +400,13 @@ func (m *Manager) syncSnapshotLocked() error {
 	// returning. Keep clustered replay outstanding independently of the
 	// snapshot generation gate: the snapshot RPC can succeed while the
 	// inventory RPC fails.
+	replayedStandbyNeighbors := false
 	if retryDebtConvergence {
 		if m.clusterHA {
 			if err := m.retryPendingHAStateReplayLocked(); err != nil {
 				return fmt.Errorf("replay userspace HA state: %w", err)
 			}
+			replayedStandbyNeighbors = true
 		} else {
 			m.pendingHAStateReplay = false
 			m.clearStandbyNeighborsCacheLocked()
@@ -413,7 +415,7 @@ func (m *Manager) syncSnapshotLocked() error {
 			}
 		}
 	}
-	if m.clusterHA && !m.pendingHAStateReplay {
+	if m.clusterHA && !m.pendingHAStateReplay && !replayedStandbyNeighbors {
 		m.replayStandbyNeighborsLocked()
 	}
 

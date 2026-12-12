@@ -2,9 +2,13 @@ package daemon
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/netip"
 	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -110,6 +114,8 @@ func TestBuildOwnedRethNeighborSnapshotFiltersAndSorts18621(t *testing.T) {
 					{LinkIndex: 11, IP: net.ParseIP("10.0.61.103"), HardwareAddr: net.HardwareAddr{0x01, 0, 0x5e, 0, 0, 1}, State: netlink.NUD_REACHABLE},
 					// FAILED state: must be excluded.
 					{LinkIndex: 11, IP: net.ParseIP("10.0.61.104"), HardwareAddr: net.HardwareAddr{0x02, 0, 0, 0, 0, 0x14}, State: netlink.NUD_FAILED},
+					// Finding 6: NTF_PROXY entry must be excluded.
+					{LinkIndex: 11, IP: net.ParseIP("10.0.61.105"), HardwareAddr: net.HardwareAddr{0x02, 0, 0, 0, 0, 0x15}, State: netlink.NUD_PERMANENT, Flags: netlink.NTF_PROXY},
 				}, nil
 			case ifindex == 11 && family == netlink.FAMILY_V6:
 				return []netlink.Neigh{
@@ -159,9 +165,13 @@ func TestApplyReceivedRethNeighborsResolvesLocalIfindexAndDropsInvalid18621(t *t
 
 	// Node 1 is STANDBY for RG1 and PRIMARY for RG2.
 	store, _ := testRethNeighborStore(t, false)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
+	var gotMu sync.Mutex
 	var gotRGs []int
 	var gotNeighbors []dpuserspace.NeighborSnapshot
+	appliedCh := make(chan struct{}, 1)
 	d := &Daemon{
 		store: store,
 		linkByNameFn: func(name string) (netlink.Link, error) {
@@ -176,6 +186,9 @@ func TestApplyReceivedRethNeighborsResolvesLocalIfindexAndDropsInvalid18621(t *t
 				return nil, netlink.LinkNotFoundError{}
 			}
 		},
+		rethNeighSync: rethNeighborSyncState{
+			recvCh: make(chan struct{}, 1),
+		},
 	}
 	d.rethNeighSync.rgPrimaryFn = func(rg int) bool { return rg == 2 }
 	d.neighborWarmPlanInputs = neighborWarmPlanInputs{
@@ -183,10 +196,17 @@ func TestApplyReceivedRethNeighborsResolvesLocalIfindexAndDropsInvalid18621(t *t
 		localAddrs: func(string) []netip.Prefix { return nil },
 	}
 	d.rethNeighSync.syncStandbyNeighborsFn = func(rgIDs []int, neighbors []dpuserspace.NeighborSnapshot) error {
+		gotMu.Lock()
 		gotRGs = append([]int(nil), rgIDs...)
 		gotNeighbors = append([]dpuserspace.NeighborSnapshot(nil), neighbors...)
+		gotMu.Unlock()
+		select {
+		case appliedCh <- struct{}{}:
+		default:
+		}
 		return nil
 	}
+	go d.runRethNeighborApplyLoop(ctx)
 
 	ss := cluster.NewSessionSync(":0", "10.0.0.1:4785", nil)
 	d.wireRethNeighborSyncCallbacks(ss)
@@ -215,6 +235,14 @@ func TestApplyReceivedRethNeighborsResolvesLocalIfindexAndDropsInvalid18621(t *t
 		},
 	})
 
+	select {
+	case <-appliedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async RETH neighbor apply")
+	}
+
+	gotMu.Lock()
+	defer gotMu.Unlock()
 	if len(gotRGs) != 1 || gotRGs[0] != 1 {
 		t.Fatalf("gotRGs = %v, want [1]", gotRGs)
 	}
@@ -226,6 +254,184 @@ func TestApplyReceivedRethNeighborsResolvesLocalIfindexAndDropsInvalid18621(t *t
 	}
 	if gotNeighbors[1].Ifindex != 72 || gotNeighbors[1].Interface != "ge-7-0-1.100" || gotNeighbors[1].IP != "10.0.100.50" {
 		t.Errorf("gotNeighbors[1] = %+v, want ifindex 72 ge-7-0-1.100 10.0.100.50", gotNeighbors[1])
+	}
+}
+
+func TestRethNeighborReceiveDecoupledLatestWinsAndClearOnDisconnect18621(t *testing.T) {
+	t.Parallel()
+
+	store, _ := testRethNeighborStore(t, false)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var callNum atomic.Int32
+	var receivedIPsMu sync.Mutex
+	var receivedIPs []string
+	secondDone := make(chan struct{})
+	var clearCalls atomic.Int32
+
+	d := &Daemon{
+		store: store,
+		linkByNameFn: func(name string) (netlink.Link, error) {
+			if name == "ge-7-0-1" {
+				return fakeLinkWithIndex(name, 71), nil
+			}
+			return nil, netlink.LinkNotFoundError{}
+		},
+		rethNeighSync: rethNeighborSyncState{
+			recvCh:                  make(chan struct{}, 1),
+			rgPrimaryFn:             func(rg int) bool { return rg == 2 },
+			clearStandbyNeighborsFn: func() { clearCalls.Add(1) },
+		},
+		neighborWarmPlanInputs: neighborWarmPlanInputs{
+			rgPrimary:  func(rg int) bool { return rg == 2 },
+			localAddrs: func(string) []netip.Prefix { return nil },
+		},
+	}
+	d.rethNeighSync.syncStandbyNeighborsFn = func(rgIDs []int, neighbors []dpuserspace.NeighborSnapshot) error {
+		n := callNum.Add(1)
+		receivedIPsMu.Lock()
+		if len(neighbors) == 1 {
+			receivedIPs = append(receivedIPs, neighbors[0].IP)
+		}
+		receivedIPsMu.Unlock()
+		if n == 1 {
+			close(firstStarted)
+			<-releaseFirst
+		} else if n == 2 {
+			close(secondDone)
+		}
+		return nil
+	}
+	go d.runRethNeighborApplyLoop(ctx)
+
+	ss := cluster.NewSessionSync(":0", "10.0.0.1:4785", nil)
+	d.wireRethNeighborSyncCallbacks(ss)
+
+	goodMAC := net.HardwareAddr{0x02, 0xde, 0xad, 0xbe, 0xef, 0x01}
+	mkSnap := func(lastOctet byte) cluster.RethNeighborSnapshot {
+		return cluster.RethNeighborSnapshot{
+			OwnerRGIDs: []int{1},
+			Entries: []cluster.SyncedRethNeighbor{{
+				RethName: "reth0", Unit: 0, VlanID: 0, RGID: 1, Family: 4,
+				IP: net.IPv4(10, 0, 61, lastOctet).To4(), MAC: goodMAC,
+			}},
+		}
+	}
+
+	// Enqueue snap 1; worker starts and blocks inside syncStandbyNeighborsFn.
+	ss.OnRethNeighborsReceived(mkSnap(10))
+	select {
+	case <-firstStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not start first apply")
+	}
+
+	// Enqueue snap 2 and snap 3 while worker is blocked: OnRethNeighborsReceived
+	// must return immediately (never block receiveLoop) and coalesce latest-wins.
+	doneEnqueue := make(chan struct{})
+	go func() {
+		ss.OnRethNeighborsReceived(mkSnap(20))
+		ss.OnRethNeighborsReceived(mkSnap(30))
+		close(doneEnqueue)
+	}()
+	select {
+	case <-doneEnqueue:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("OnRethNeighborsReceived blocked on slow apply worker")
+	}
+
+	close(releaseFirst)
+	select {
+	case <-secondDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not deliver coalesced latest snapshot")
+	}
+
+	receivedIPsMu.Lock()
+	got := append([]string(nil), receivedIPs...)
+	receivedIPsMu.Unlock()
+	if len(got) != 2 || got[0] != "10.0.61.10" || got[1] != "10.0.61.30" {
+		t.Fatalf("delivered IPs = %v, want [10.0.61.10 10.0.61.30] (latest-wins coalescing)", got)
+	}
+
+	// Finding 2: peer disconnect clears standby neighbor cache immediately.
+	d.onSessionSyncPeerDisconnected()
+	if clearCalls.Load() < 1 {
+		t.Fatalf("clearStandbyNeighborsFn calls = %d after disconnect, want >= 1", clearCalls.Load())
+	}
+}
+
+func TestBuildAndApplyRethNeighborPreFilterHygiene18621(t *testing.T) {
+	t.Parallel()
+
+	// Finding 6: applyReceivedRethNeighbors must return without calling syncFn
+	// when d.cluster == nil and no rgPrimaryFn override is installed.
+	store, _ := testRethNeighborStore(t, false)
+	var called bool
+	dNoCluster := &Daemon{
+		store: store,
+		rethNeighSync: rethNeighborSyncState{
+			syncStandbyNeighborsFn: func([]int, []dpuserspace.NeighborSnapshot) error {
+				called = true
+				return nil
+			},
+		},
+	}
+	dNoCluster.applyReceivedRethNeighbors(cluster.RethNeighborSnapshot{
+		OwnerRGIDs: []int{1},
+		Entries: []cluster.SyncedRethNeighbor{{
+			RethName: "reth0", Unit: 0, VlanID: 0, RGID: 1, Family: 4,
+			IP:  net.IPv4(10, 0, 61, 102).To4(),
+			MAC: net.HardwareAddr{0x02, 0, 0, 0, 0, 1},
+		}},
+	})
+	if called {
+		t.Fatal("applyReceivedRethNeighbors must not run when d.cluster == nil and rgPrimaryFn == nil")
+	}
+
+	// Finding 6: sender filters rg > 0xffff, len(rethName) > 64, and caps
+	// OwnerRGIDs at 256.
+	cfg := &config.Config{
+		Interfaces: config.InterfacesConfig{
+			Interfaces: make(map[string]*config.InterfaceConfig),
+		},
+	}
+	for rg := 1; rg <= 260; rg++ {
+		name := fmt.Sprintf("reth%d", rg)
+		cfg.Interfaces.Interfaces[name] = &config.InterfaceConfig{
+			Name:            name,
+			RedundancyGroup: rg,
+			Units:           map[int]*config.InterfaceUnit{0: {Number: 0}},
+		}
+	}
+	cfg.Interfaces.Interfaces["reth_bad_rg"] = &config.InterfaceConfig{
+		Name:            "reth_bad_rg",
+		RedundancyGroup: 70000,
+		Units:           map[int]*config.InterfaceUnit{0: {Number: 0}},
+	}
+	longName := "reth_" + strings.Repeat("a", 65)
+	cfg.Interfaces.Interfaces[longName] = &config.InterfaceConfig{
+		Name:            longName,
+		RedundancyGroup: 300,
+		Units:           map[int]*config.InterfaceUnit{0: {Number: 0}},
+	}
+	dSender := &Daemon{
+		linkByNameFn: func(string) (netlink.Link, error) { return nil, netlink.LinkNotFoundError{} },
+		rethNeighSync: rethNeighborSyncState{
+			rgPrimaryFn: func(int) bool { return true },
+		},
+	}
+	snap := dSender.buildOwnedRethNeighborSnapshot(cfg)
+	if len(snap.OwnerRGIDs) != maxSyncedOwnerRGIDs {
+		t.Fatalf("OwnerRGIDs len = %d, want cap %d", len(snap.OwnerRGIDs), maxSyncedOwnerRGIDs)
+	}
+	for _, rg := range snap.OwnerRGIDs {
+		if rg <= 0 || rg > 0xffff {
+			t.Fatalf("unexpected out-of-range RG %d in OwnerRGIDs", rg)
+		}
 	}
 }
 

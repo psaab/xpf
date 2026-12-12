@@ -35,20 +35,35 @@ const (
 	rethNeighborSyncInterval    = 30 * time.Second
 	rethNeighborSyncDebounce    = 1 * time.Second
 	rethNeighborSyncMinInterval = 2 * time.Second
+
+	maxSyncedRethNameLen = 64
+	maxSyncedOwnerRGIDs  = 256
 )
 
 type rethNeighborSyncState struct {
 	nudgeCh     chan struct{}
 	immediateCh chan struct{}
+	recvCh      chan struct{}
 
 	mu         sync.Mutex
 	lastSentFP uint64
 	hasSent    bool
 	lastSentAt time.Time
 
+	// Latest-wins coalescing slot for received peer RETH neighbor snapshots so
+	// SessionSync.receiveLoop returns immediately without running netlink or
+	// helper control-socket I/O on the read loop (#18621). recvEpoch bumps on
+	// clearStandbyNeighborsCache so an in-flight apply cannot resurrect stale
+	// entries across a peer disconnect or capability downgrade.
+	recvMu         sync.Mutex
+	pendingRecv    cluster.RethNeighborSnapshot
+	hasPendingRecv bool
+	recvEpoch      uint64
+
 	// Test seams (nil in production).
-	syncStandbyNeighborsFn func(rgIDs []int, neighbors []dpuserspace.NeighborSnapshot) error
-	rgPrimaryFn            func(rg int) bool
+	syncStandbyNeighborsFn  func(rgIDs []int, neighbors []dpuserspace.NeighborSnapshot) error
+	clearStandbyNeighborsFn func()
+	rgPrimaryFn             func(rg int) bool
 }
 
 func (d *Daemon) rethNeighborRGPrimary(rg int) bool {
@@ -157,7 +172,10 @@ func (d *Daemon) buildOwnedRethNeighborSnapshot(cfg *config.Config) cluster.Reth
 	rethNames := make([]string, 0, len(rgOwners))
 	ownerRGSet := make(map[int]struct{})
 	for rethName, rg := range rgOwners {
-		if rg <= 0 || !d.rethNeighborRGPrimary(rg) {
+		if rg <= 0 || rg > 0xffff || !d.rethNeighborRGPrimary(rg) {
+			continue
+		}
+		if len(rethName) == 0 || len(rethName) > maxSyncedRethNameLen {
 			continue
 		}
 		rethNames = append(rethNames, rethName)
@@ -172,6 +190,14 @@ func (d *Daemon) buildOwnedRethNeighborSnapshot(cfg *config.Config) cluster.Reth
 		ownerRGIDs = append(ownerRGIDs, rg)
 	}
 	sort.Ints(ownerRGIDs)
+	var allowedOwnerRG map[int]struct{}
+	if len(ownerRGIDs) > maxSyncedOwnerRGIDs {
+		ownerRGIDs = ownerRGIDs[:maxSyncedOwnerRGIDs]
+		allowedOwnerRG = make(map[int]struct{}, len(ownerRGIDs))
+		for _, rg := range ownerRGIDs {
+			allowedOwnerRG[rg] = struct{}{}
+		}
+	}
 
 	plan := d.neighborWarmPlan(cfg)
 
@@ -189,6 +215,11 @@ func (d *Daemon) buildOwnedRethNeighborSnapshot(cfg *config.Config) cluster.Reth
 		rg := rgOwners[rethName]
 		if rg <= 0 || rg > 0xffff {
 			continue
+		}
+		if allowedOwnerRG != nil {
+			if _, ok := allowedOwnerRG[rg]; !ok {
+				continue
+			}
 		}
 		ifc := cfg.Interfaces.Interfaces[rethName]
 		if ifc == nil {
@@ -230,6 +261,9 @@ func (d *Daemon) buildOwnedRethNeighborSnapshot(cfg *config.Config) cluster.Reth
 					wireFam = 6
 				}
 				for _, n := range neighs {
+					if n.Flags&netlink.NTF_PROXY != 0 {
+						continue
+					}
 					if n.State&usableNUD == 0 ||
 						n.State&(netlink.NUD_FAILED|netlink.NUD_INCOMPLETE|netlink.NUD_NOARP) != 0 {
 						continue
@@ -320,12 +354,100 @@ func (d *Daemon) buildOwnedRethNeighborSnapshot(cfg *config.Config) cluster.Reth
 
 // wireRethNeighborSyncCallbacks installs the SessionSync receive handler for
 // syncMsgRethNeighbors (#18621). Must be called before ss.Start.
+//
+// The callback only updates a latest-wins coalescing slot and signals
+// runRethNeighborApplyLoop so SessionSync.receiveLoop never runs netlink or
+// helper control-socket I/O on the read loop.
 func (d *Daemon) wireRethNeighborSyncCallbacks(ss *cluster.SessionSync) {
 	if ss == nil {
 		return
 	}
 	ss.OnRethNeighborsReceived = func(snap cluster.RethNeighborSnapshot) {
-		d.applyReceivedRethNeighbors(snap)
+		d.enqueueReceivedRethNeighbors(snap)
+	}
+}
+
+func (d *Daemon) enqueueReceivedRethNeighbors(snap cluster.RethNeighborSnapshot) {
+	if d == nil {
+		return
+	}
+	d.rethNeighSync.recvMu.Lock()
+	d.rethNeighSync.pendingRecv = snap
+	d.rethNeighSync.hasPendingRecv = true
+	ch := d.rethNeighSync.recvCh
+	d.rethNeighSync.recvMu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (d *Daemon) clearStandbyNeighborsManager() {
+	if d == nil {
+		return
+	}
+	if fn := d.rethNeighSync.clearStandbyNeighborsFn; fn != nil {
+		fn()
+		return
+	}
+	if mgr := d.persistentNatLeaseManager(); mgr != nil {
+		mgr.ClearStandbyNeighbors()
+	}
+}
+
+// clearStandbyNeighborsCache clears any pending/cached peer standby RETH
+// neighbor state on peer disconnect or capability downgrade (#18621).
+func (d *Daemon) clearStandbyNeighborsCache() {
+	if d == nil {
+		return
+	}
+	d.rethNeighSync.recvMu.Lock()
+	d.rethNeighSync.pendingRecv = cluster.RethNeighborSnapshot{}
+	d.rethNeighSync.hasPendingRecv = false
+	d.rethNeighSync.recvEpoch++
+	d.rethNeighSync.recvMu.Unlock()
+
+	d.rethNeighSync.mu.Lock()
+	d.rethNeighSync.hasSent = false
+	d.rethNeighSync.lastSentFP = 0
+	d.rethNeighSync.mu.Unlock()
+
+	d.clearStandbyNeighborsManager()
+}
+
+// runRethNeighborApplyLoop drains latest-wins received peer RETH neighbor
+// snapshots asynchronously for the lifetime of a cluster-comms epoch (#18621).
+func (d *Daemon) runRethNeighborApplyLoop(ctx context.Context) {
+	if d == nil || d.rethNeighSync.recvCh == nil {
+		return
+	}
+	recvCh := d.rethNeighSync.recvCh
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-recvCh:
+			d.drainPendingReceivedRethNeighbors()
+		}
+	}
+}
+
+func (d *Daemon) drainPendingReceivedRethNeighbors() {
+	for {
+		d.rethNeighSync.recvMu.Lock()
+		if !d.rethNeighSync.hasPendingRecv {
+			d.rethNeighSync.recvMu.Unlock()
+			return
+		}
+		snap := d.rethNeighSync.pendingRecv
+		d.rethNeighSync.pendingRecv = cluster.RethNeighborSnapshot{}
+		d.rethNeighSync.hasPendingRecv = false
+		epoch := d.rethNeighSync.recvEpoch
+		d.rethNeighSync.recvMu.Unlock()
+
+		d.applyReceivedRethNeighborsAtEpoch(snap, epoch)
 	}
 }
 
@@ -335,7 +457,20 @@ func (d *Daemon) wireRethNeighborSyncCallbacks(ss *cluster.SessionSync) {
 // mismatched-VLAN rows, and forwards the resulting standby set to the
 // userspace helper manager.
 func (d *Daemon) applyReceivedRethNeighbors(snap cluster.RethNeighborSnapshot) {
+	if d == nil {
+		return
+	}
+	d.rethNeighSync.recvMu.Lock()
+	epoch := d.rethNeighSync.recvEpoch
+	d.rethNeighSync.recvMu.Unlock()
+	d.applyReceivedRethNeighborsAtEpoch(snap, epoch)
+}
+
+func (d *Daemon) applyReceivedRethNeighborsAtEpoch(snap cluster.RethNeighborSnapshot, epoch uint64) {
 	if d == nil || d.store == nil {
+		return
+	}
+	if d.rethNeighSync.rgPrimaryFn == nil && d.cluster == nil {
 		return
 	}
 	cfg := d.store.ActiveConfig()
@@ -468,9 +603,28 @@ func (d *Daemon) applyReceivedRethNeighbors(snap cluster.RethNeighborSnapshot) {
 	}
 	sort.Ints(standbyRGs)
 
+	d.rethNeighSync.recvMu.Lock()
+	staleEpoch := d.rethNeighSync.recvEpoch != epoch
+	d.rethNeighSync.recvMu.Unlock()
+	if staleEpoch {
+		return
+	}
+
 	if err := syncFn(standbyRGs, resolved); err != nil {
 		slog.Debug("cluster: standby RETH neighbor sync to helper failed",
 			"rgs", standbyRGs, "count", len(resolved), "err", err)
+	}
+
+	// If a peer disconnect or capability downgrade raced with the off-lock
+	// syncFn call above, re-clear Manager's standby neighbor cache so this
+	// superseded apply cannot resurrect stale MACs. Because
+	// runRethNeighborApplyLoop is single-threaded, no newer epoch apply can
+	// have started yet.
+	d.rethNeighSync.recvMu.Lock()
+	staleAfter := d.rethNeighSync.recvEpoch != epoch
+	d.rethNeighSync.recvMu.Unlock()
+	if staleAfter {
+		d.clearStandbyNeighborsManager()
 	}
 }
 

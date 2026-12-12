@@ -160,6 +160,9 @@ func (d *Daemon) onSessionSyncPeerDisconnected() {
 	d.configSyncPushedMarkerGen = 0
 	d.configSyncPushedClaimToken = 0
 	d.configSyncMu.Unlock()
+	// #18621: drop cached peer standby RETH neighbors on disconnect so a later
+	// helper apply_snapshot or restart cannot resurrect stale MACs.
+	d.clearStandbyNeighborsCache()
 	gen := d.syncPrimeRetryGen.Add(1)
 
 	// On disconnect after a completed bulk exchange, preserve primed state
