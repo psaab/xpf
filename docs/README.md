@@ -76,6 +76,9 @@ docs.
   traffic shaping.
 - [`optimizations.md`](optimizations.md) — performance profiling and
   optimization notes.
+- [`userspace-c2c-cache-isolation.md`](userspace-c2c-cache-isolation.md) —
+  cache-to-cache (C2C) bouncing, false-sharing isolation, epoch-gated
+  `EpochArcSwap`, and 64-byte per-worker counter sharding architecture.
 
 ## Development & process
 
