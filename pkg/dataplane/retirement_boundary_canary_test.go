@@ -142,6 +142,7 @@ var userspaceShimAllowedMapTypes = map[string]ebpf.MapType{
 	"userspace_bindings":       ebpf.Array,
 	"userspace_cpumap":         ebpf.CPUMap,
 	"userspace_ctrl":           ebpf.Array,
+	"userspace_ctrl_gen":       ebpf.Array,       // #18603: helper-only generation stamp row
 	"userspace_fallback_stats": ebpf.PerCPUArray, // #4113 (F13): per-CPU, lost-update-free
 	// #16241: per-arm dispatch hit counters.
 	"userspace_branch_stats": ebpf.PerCPUArray, // Per-CPU for the shim's non-atomic RMW.

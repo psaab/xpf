@@ -130,6 +130,7 @@ pub(in crate::afxdp) struct ReconcileSnapshotFds {
     pub(super) session_map_fd: OwnedFd,
     pub(super) conntrack_v4_fd: Option<OwnedFd>,
     pub(super) conntrack_v6_fd: Option<OwnedFd>,
+    pub(super) ctrl_gen_fd: Option<CtrlGenFd>,
     /// #2484: the fully-built forwarding state, produced in the
     /// pre-teardown preflight so a snapshot INTEGRITY fault aborts the
     /// reconcile BEFORE `tear_down` stops the workers and resets

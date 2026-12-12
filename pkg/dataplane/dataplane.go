@@ -121,6 +121,10 @@ func UserspaceCtrlPinPath() string {
 	return filepath.Join(bpfPinPath, "userspace_ctrl")
 }
 
+func UserspaceCtrlGenPinPath() string {
+	return filepath.Join(bpfPinPath, "userspace_ctrl_gen")
+}
+
 func UserspaceBindingsPinPath() string {
 	return filepath.Join(bpfPinPath, "userspace_bindings")
 }

@@ -200,15 +200,6 @@ func (m *Manager) requestDetailedAtSocket(req ControlRequest, controlSocket stri
 			m.noteHelperControlAnswered(rtGen)
 		}
 	}()
-	// #18560: grant the helper the userspace_ctrl stamp advance for this
-	// round trip. Stamped here, before the marshal and before armControlIO,
-	// so the grant always ends before the connection deadline can fire
-	// (ctrl_stamp_grant_18560.go). Every other verb carries 0.
-	if ctrlStampGrantFor(&req) {
-		req.CtrlStampDeadlineMonoNS = ctrlStampGrantDeadline()
-	} else {
-		req.CtrlStampDeadlineMonoNS = 0
-	}
 	// Size the round-trip deadline to the request body (#4036), raised to the
 	// verb's work floor (#9344), and applied through armControlIO so a stop in
 	// progress can bound it (#8526). See control_shutdown_8526.go and

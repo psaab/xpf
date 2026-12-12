@@ -42,6 +42,7 @@ struct OpenedSnapshotMaps {
     sessions: OwnedFd,
     conntrack_v4: Option<OwnedFd>,
     conntrack_v6: Option<OwnedFd>,
+    ctrl_gen: Option<CtrlGenFd>,
 }
 
 /// #6243: a fault opening the five snapshot map pins, produced by the single
@@ -191,12 +192,28 @@ fn open_snapshot_maps(pins: &MapPins) -> Result<OpenedSnapshotMaps, MapPinFault>
     // FDs stay held across these opens.
     let conntrack_v4 = open_optional_snapshot_map(&pins.conntrack_v4, "conntrack_v4")?;
     let conntrack_v6 = open_optional_snapshot_map(&pins.conntrack_v6, "conntrack_v6")?;
+    // #18603: helper-only `userspace_ctrl_gen` pin under the #2444
+    // empty-vs-present discipline: empty pin -> Ok(None); non-empty pin ->
+    // open AND shape-verify (Array, key=4, val=16, max=1, flags=0), fatal
+    // pre-teardown (#2440/#6243) on any open or ABI mismatch error.
+    let ctrl_gen = if pins.ctrl_gen.is_empty() {
+        None
+    } else {
+        Some(
+            open_ctrl_gen_row(&pins.ctrl_gen).map_err(|err| MapPinFault::Open {
+                map: "ctrl_gen",
+                binding_label: "ctrl_gen",
+                err: err.to_string(),
+            })?,
+        )
+    };
     Ok(OpenedSnapshotMaps {
         xsk,
         heartbeat,
         sessions,
         conntrack_v4,
         conntrack_v6,
+        ctrl_gen,
     })
 }
 
@@ -270,6 +287,7 @@ pub(super) fn preflight_map_fds(
         session_map_fd: maps.sessions,
         conntrack_v4_fd: maps.conntrack_v4,
         conntrack_v6_fd: maps.conntrack_v6,
+        ctrl_gen_fd: maps.ctrl_gen,
         // #2484: filled in by `build_reconcile_forwarding`, which the
         // orchestrator runs right after this (still before teardown). A
         // default placeholder until then; the orchestrator never reads it
@@ -652,6 +670,11 @@ pub(super) fn apply_snapshot(
             .keys()
             .map(|(ifindex, _)| *ifindex),
     );
+    // #18603: install the freshly opened & shape-verified `userspace_ctrl_gen`
+    // fd (clearing `last_stamped`) BEFORE `publish_runtime_view` below so the
+    // very first publish after bootstrap, arm, or rebind writes `(cfg, fib)`
+    // immediately after the worker-visible `RuntimeView` store.
+    coord.ctrl_stamp.install_fd(fds.ctrl_gen_fd.take());
     // #6592: ONE worker-visible store carrying both halves. `coord.validation`
     // was assigned at the head of this function and `coord.forwarding` is the
     // reconciled table, so this publishes the new generation's coherent pair
@@ -1330,6 +1353,7 @@ mod slow_path_mtu_tests {
             session_map_fd: OwnedFd { fd: -1 },
             conntrack_v4_fd: None,
             conntrack_v6_fd: None,
+            ctrl_gen_fd: None,
             forwarding,
         };
 
@@ -1570,6 +1594,7 @@ mod manager_keys_reconcile_19233_tests {
             session_map_fd: OwnedFd { fd: -1 },
             conntrack_v4_fd: None,
             conntrack_v6_fd: None,
+            ctrl_gen_fd: None,
             forwarding,
         };
         let out = apply_snapshot(
@@ -2091,6 +2116,7 @@ mod manager_keys_reconcile_19233_tests {
             session_map_fd: OwnedFd { fd: -1 },
             conntrack_v4_fd: None,
             conntrack_v6_fd: None,
+            ctrl_gen_fd: None,
             forwarding,
         };
         assert!(

@@ -36,6 +36,7 @@ package userspace
 const (
 	// Control / liveness maps consumed at helper bringup.
 	mapNameUserspaceCtrl      = "userspace_ctrl"
+	mapNameUserspaceCtrlGen   = "userspace_ctrl_gen"
 	mapNameUserspaceBindings  = "userspace_bindings"
 	mapNameUserspaceHeartbeat = "userspace_heartbeat"
 	mapNameUserspaceXSK       = "userspace_xsk_map"
@@ -47,10 +48,10 @@ const (
 	mapNameUserspaceIngressIfacesFast = "userspace_ingress_ifaces_fast"
 	mapNameUserspaceLocalBloom        = "userspace_local_bloom"
 	mapNameUserspaceIngressDomains    = "userspace_ingress_domains_vlan"
-	mapNameUserspaceLocalV4        = "userspace_local_v4_domain"
-	mapNameUserspaceLocalV6        = "userspace_local_v6_domain"
-	mapNameUserspaceInterfaceNATv4 = "userspace_interface_nat_v4_domain"
-	mapNameUserspaceInterfaceNATv6 = "userspace_interface_nat_v6_domain"
+	mapNameUserspaceLocalV4           = "userspace_local_v4_domain"
+	mapNameUserspaceLocalV6           = "userspace_local_v6_domain"
+	mapNameUserspaceInterfaceNATv4    = "userspace_interface_nat_v4_domain"
+	mapNameUserspaceInterfaceNATv6    = "userspace_interface_nat_v6_domain"
 	// #16660: v6 proxy-NDP targets for the shim's on-link NDP kernel pass.
 	mapNameUserspaceProxyNDPv6      = "userspace_proxy_ndp_v6_domain"
 	mapNameUserspaceWgIngressZones  = "userspace_wg_ingress_zones"

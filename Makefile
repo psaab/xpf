@@ -311,15 +311,15 @@ vm-test-root:
 	@echo "  NOTE: some cells skip BECAUSE you are root (10 at last census)."
 	@echo "  No single run examines every cell; see 'make go-skip-census'."
 
-# #18560: the helper-side ctrl stamp against a real pinned BPF array (open
-# with the shape check, lookup, BPF_EXIST update, wrong-shape refusal). The
-# cell needs CAP_BPF and bpffs; unprivileged it SKIPs (like the #10868 XFRM
-# lifecycle cells), and this leg sets XPF_REQUIRE_CTRL_ROW_ROOT=1 so a missing
-# privilege fails it instead.
+# #18603: the helper-only `userspace_ctrl_gen` map against a real pinned BPF
+# array (open with 16B/flags=0 shape check, single-syscall BPF_EXIST update,
+# wrong-shape refusal). The cell needs CAP_BPF and bpffs; unprivileged it SKIPs
+# (like the #10868 XFRM lifecycle cells), and this leg sets
+# XPF_REQUIRE_CTRL_ROW_ROOT=1 so a missing privilege fails it instead.
 .PHONY: test-ctrl-row-root
 test-ctrl-row-root:
 	XPF_REQUIRE_CTRL_ROW_ROOT=1 CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh test --manifest-path userspace-dp/Cargo.toml --release \
-		--bin xpf-userspace-dp -- --exact afxdp::bpf_map::ctrl_row::ctrl_row_root_tests::ctrl_row_root_18560
+		--bin xpf-userspace-dp -- --exact afxdp::bpf_map::ctrl_row::ctrl_gen_root_tests::ctrl_gen_root_18603
 
 # #19469: real BPF_MAP_TYPE_ARRAY verification for userspace_heartbeat slot
 # zeroing (`clear_heartbeat_slot`, `BindingWorker::drop` / bind rollback, and

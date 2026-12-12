@@ -1,46 +1,49 @@
-// #18560: the shim's `userspace_ctrl` row, read and rewritten by the helper
-// when it advances the generation stamp at its view store
-// (`coordinator/ctrl_stamp.rs`). The syscalls live here, beside every other
-// map write, so the #16187 unsafe ratchet keeps them in one directory.
+// #18603: the shim's helper-only `userspace_ctrl_gen` row, written by the
+// helper right after each worker-visible `RuntimeView` publish
+// (`coordinator/ctrl_stamp.rs`). Separating this 16-byte row from Go's 56-byte
+// `userspace_ctrl` removes the #18560 Go grant, 56-byte RMW race, and
+// cache-line bounce against Go's 1 Hz `userspace_ctrl` updates. The two
+// syscalls live here, beside every other map write, so the #16187 unsafe
+// ratchet keeps them in one directory.
 
 use super::*;
 
-/// Byte-for-byte mirror of the shim's `UserspaceCtrl`
-/// (userspace-xdp/src/lib.rs). `ctrl_stamp_mirror_matches_shim_struct_18560`
-/// pins the field order and types against the shim source; the asserts
-/// below pin the size and the two offsets this module writes.
+/// Byte-for-byte mirror of the shim's `UserspaceCtrlGen`
+/// (`userspace-xdp/src/lib.rs`). `ctrl_gen_mirror_matches_shim_struct_18603`
+/// pins the field order and types against the shim source; the asserts below
+/// pin the size, alignment, and field offsets.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct UserspaceCtrlValue {
-    pub(crate) enabled: u32,
-    pub(crate) metadata_version: u32,
-    pub(crate) workers: u32,
-    pub(crate) queue_count: u32,
-    pub(crate) flags: u32,
-    pub(crate) wg_port_count: u32,
-    pub(crate) wg_ports: [u16; 8],
+pub(crate) struct UserspaceCtrlGenValue {
     pub(crate) config_generation: u64,
     pub(crate) fib_generation: u32,
-    pub(crate) heartbeat_timeout_ms: u32,
+    pub(crate) reserved: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<UserspaceCtrlValue>() == 56);
-const _: () = assert!(std::mem::offset_of!(UserspaceCtrlValue, config_generation) == 40);
-const _: () = assert!(std::mem::offset_of!(UserspaceCtrlValue, fib_generation) == 48);
+const _: () = assert!(std::mem::size_of::<UserspaceCtrlGenValue>() == 16);
+const _: () = assert!(std::mem::align_of::<UserspaceCtrlGenValue>() == 8);
+const _: () = assert!(std::mem::offset_of!(UserspaceCtrlGenValue, config_generation) == 0);
+const _: () = assert!(std::mem::offset_of!(UserspaceCtrlGenValue, fib_generation) == 8);
+const _: () = assert!(std::mem::offset_of!(UserspaceCtrlGenValue, reserved) == 12);
 
-/// An fd known to be the shim's `userspace_ctrl` map: a one-entry array of
-/// [`UserspaceCtrlValue`]-sized values. Only [`open_ctrl_row`] constructs it,
-/// after checking that shape, which is what makes the raw lookup and update
-/// below sound; they accept nothing else.
-pub(in crate::afxdp) struct CtrlRowFd(OwnedFd);
+/// An fd verified to be the shim's `userspace_ctrl_gen` map: a one-entry
+/// zero-flags BPF Array of 16-byte [`UserspaceCtrlGenValue`] values. Only
+/// [`open_ctrl_gen_row`] constructs it after checking that exact shape, which
+/// is what makes the raw update below sound.
+pub(in crate::afxdp) struct CtrlGenFd(OwnedFd);
 
-/// Open the pinned ctrl map and refuse one whose shape is not the shim ABI
-/// this helper was built against (a one-entry array of 56-byte values).
-pub(in crate::afxdp) fn open_ctrl_row(path: &str) -> io::Result<CtrlRowFd> {
+/// Open the pinned `userspace_ctrl_gen` map and refuse any pin whose shape is
+/// not the shim ABI (`BPF_MAP_TYPE_ARRAY`, `key_size=4`, `value_size=16`,
+/// `max_entries=1`, `flags=0`).
+pub(in crate::afxdp) fn open_ctrl_gen_row(path: &str) -> io::Result<CtrlGenFd> {
     let fd = OwnedFd::open_bpf_map(path)?;
+    #[cfg(test)]
+    if fd.fd == -1 && path.starts_with(TEST_MAP_PIN_OK) {
+        return Ok(CtrlGenFd(fd));
+    }
     let mut info = libbpf_sys::bpf_map_info::default();
     let mut len = std::mem::size_of::<libbpf_sys::bpf_map_info>() as u32;
-    // SAFETY: `info` is a live, writable bpf_map_info and `len` is its size;
+    // SAFETY: `info` is a live, writable `bpf_map_info` and `len` is its size;
     // the kernel writes at most `len` bytes.
     let rc = unsafe {
         libbpf_sys::bpf_obj_get_info_by_fd(
@@ -54,47 +57,38 @@ pub(in crate::afxdp) fn open_ctrl_row(path: &str) -> io::Result<CtrlRowFd> {
     }
     if info.type_ != libbpf_sys::BPF_MAP_TYPE_ARRAY
         || info.key_size != 4
-        || info.value_size as usize != std::mem::size_of::<UserspaceCtrlValue>()
+        || info.value_size as usize != std::mem::size_of::<UserspaceCtrlGenValue>()
         || info.max_entries != 1
+        || info.map_flags != 0
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "userspace_ctrl shape type={} key={} value={} entries={} is not the shim ABI",
-                info.type_, info.key_size, info.value_size, info.max_entries
+                "userspace_ctrl_gen shape type={} key={} value={} entries={} flags={:#x} is not the shim ABI",
+                info.type_, info.key_size, info.value_size, info.max_entries, info.map_flags
             ),
         ));
     }
-    Ok(CtrlRowFd(fd))
+    Ok(CtrlGenFd(fd))
 }
 
-pub(in crate::afxdp) fn lookup_ctrl_row(fd: &CtrlRowFd) -> io::Result<UserspaceCtrlValue> {
-    let key = 0u32;
-    let mut value = UserspaceCtrlValue::default();
-    // SAFETY: key and value point at live locals of the map's key and value
-    // sizes, which `CtrlRowFd` guarantees (only open_ctrl_row builds one,
-    // after checking them).
-    let rc = unsafe {
-        libbpf_sys::bpf_map_lookup_elem(
-            fd.0.fd,
-            (&key as *const u32).cast::<c_void>(),
-            (&mut value as *mut UserspaceCtrlValue).cast::<c_void>(),
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
+pub(in crate::afxdp) fn update_ctrl_gen_row(
+    fd: &CtrlGenFd,
+    value: &UserspaceCtrlGenValue,
+) -> io::Result<()> {
+    #[cfg(test)]
+    if fd.0.fd == -1 {
+        return Ok(());
     }
-    Ok(value)
-}
-
-pub(in crate::afxdp) fn update_ctrl_row(fd: &CtrlRowFd, value: &UserspaceCtrlValue) -> io::Result<()> {
     let key = 0u32;
-    // SAFETY: as lookup_ctrl_row; BPF_EXIST never creates an entry.
+    // SAFETY: `key` (4B) and `value` (16B) point at live locals matching the
+    // map's verified key and value sizes (`CtrlGenFd` invariant); `BPF_EXIST`
+    // updates the preallocated single array slot in place.
     let rc = unsafe {
         libbpf_sys::bpf_map_update_elem(
             fd.0.fd,
             (&key as *const u32).cast::<c_void>(),
-            (value as *const UserspaceCtrlValue).cast::<c_void>(),
+            (value as *const UserspaceCtrlGenValue).cast::<c_void>(),
             libbpf_sys::BPF_EXIST as u64,
         )
     };
@@ -106,4 +100,4 @@ pub(in crate::afxdp) fn update_ctrl_row(fd: &CtrlRowFd, value: &UserspaceCtrlVal
 
 #[cfg(test)]
 #[path = "ctrl_row_root_tests.rs"]
-mod ctrl_row_root_tests;
+mod ctrl_gen_root_tests;

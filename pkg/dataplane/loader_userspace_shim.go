@@ -114,6 +114,11 @@ const (
 	// every classifier sync; safe to reconcile across hitless upgrades.
 	userspaceIngressIfacesFastMapName = "userspace_ingress_ifaces_fast"
 	userspaceLocalBloomMapName        = "userspace_local_bloom"
+	// #18603: helper-only generation stamp row (1-entry 16-byte Array).
+	// Unconditionally unlinked before collection load so fresh zeroed (0, 0)
+	// starts clean across N-1 -> N, N -> N, and N -> N-1 -> N transitions
+	// without touching any already-attached XDP program's kernel map refcount.
+	userspaceCtrlGenMapName = "userspace_ctrl_gen"
 )
 
 // These pins contain counters or configuration-derived classifier rows that
@@ -128,19 +133,22 @@ var userspaceRebuiltCollectionPinMapNames = [...]string{
 	userspaceLandScreenMapName,
 	userspaceIngressIfacesFastMapName,
 	userspaceLocalBloomMapName,
+	userspaceCtrlGenMapName,
 }
 
-// userspaceAlwaysResetPinMapNames lists disposable fast-path accelerator pins
-// that must be unconditionally unlinked before NewCollectionWithOptions even
-// when their on-disk ABI already matches the new spec. Unlinking drops only
-// the bpffs dentry (leaving any currently attached XDP program's kernel map
-// refcount intact), so the new collection creates fresh zeroed arrays that
+// userspaceAlwaysResetPinMapNames lists disposable pins that must be
+// unconditionally unlinked before NewCollectionWithOptions even when their
+// on-disk ABI already matches the new spec. Unlinking drops only the bpffs
+// dentry (leaving any currently attached XDP program's kernel map refcount
+// intact), so the new collection creates fresh zeroed arrays that
 // transparently fall back to authoritative pinned userspace_ingress_ifaces
-// (valid bit 0) and Populated=0 across Old->New, New->New, and New->Old->New
-// transitions until Go repopulates them from the current snapshot.
+// (valid bit 0) and Populated=0 — and (0, 0) for helper-owned
+// userspace_ctrl_gen (#18603) — across Old->New, New->New, and New->Old->New
+// transitions until Go or the helper repopulates them from the current snapshot.
 var userspaceAlwaysResetPinMapNames = [...]string{
 	userspaceIngressIfacesFastMapName,
 	userspaceLocalBloomMapName,
+	userspaceCtrlGenMapName,
 }
 
 // pinnedMaps lists maps that survive daemon restarts via BPF
@@ -601,6 +609,8 @@ func userspaceIngressIfacesMaxEntriesDriftError(got uint32) error {
 func userspacePinnedShimMaps() []string {
 	return []string{
 		"userspace_ctrl",
+		// #18603: helper-only generation stamp row; always reset on load.
+		"userspace_ctrl_gen",
 		"userspace_bindings",
 		"userspace_ingress_ifaces",
 		"userspace_ingress_ifaces_fast",

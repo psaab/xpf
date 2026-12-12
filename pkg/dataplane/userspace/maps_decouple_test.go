@@ -853,6 +853,7 @@ func markBasicLitOperands(e ast.Expr, m map[ast.Node]bool) {
 func isExactRegistryMapName(s string) bool {
 	switch s {
 	case mapNameUserspaceCtrl,
+		mapNameUserspaceCtrlGen,
 		mapNameUserspaceBindings,
 		mapNameUserspaceHeartbeat,
 		mapNameUserspaceXSK,

@@ -132,8 +132,12 @@ func TestNotifyLinkCycleRebindsAndAppliesHelperStatusCompat(t *testing.T) {
 	if ctrl.Flags&userspaceCtrlFlagStrict != 0 {
 		t.Fatalf("userspace_ctrl.Flags = %#x, want compat mode without strict flag", ctrl.Flags)
 	}
-	if ctrl.Workers != 4 || ctrl.QueueCount != 2 || ctrl.ConfigGeneration != 88 || ctrl.FIBGeneration != 13 {
-		t.Fatalf("userspace_ctrl after NotifyLinkCycle = %+v, want helper status applied", ctrl)
+	if ctrl.Workers != 4 || ctrl.QueueCount != 2 || ctrl.ConfigGeneration != 0 || ctrl.FIBGeneration != 0 {
+		t.Fatalf("userspace_ctrl after NotifyLinkCycle = %+v, want helper status applied with dormant generation slots zeroed (#18603)", ctrl)
+	}
+	if m.lastStatus.LastSnapshotGeneration != 88 || m.lastStatus.LastFIBGeneration != 13 {
+		t.Fatalf("lastStatus generations after NotifyLinkCycle = %d/%d, want 88/13",
+			m.lastStatus.LastSnapshotGeneration, m.lastStatus.LastFIBGeneration)
 	}
 	if !m.xskLivenessProven || m.xskLivenessFailed || !m.xskProbeStart.IsZero() || m.lastXSKRX != 17 {
 		t.Fatalf(
@@ -219,8 +223,12 @@ func TestNotifyLinkCycleStrictModePublishesFailClosedCtrlFlags(t *testing.T) {
 	if ctrl.Flags&userspaceCtrlFlagStrict == 0 {
 		t.Fatalf("userspace_ctrl.Flags = %#x, want strict fail-closed flag", ctrl.Flags)
 	}
-	if ctrl.Workers != 2 || ctrl.QueueCount != 1 || ctrl.ConfigGeneration != 91 || ctrl.FIBGeneration != 14 {
-		t.Fatalf("userspace_ctrl after strict NotifyLinkCycle = %+v, want helper status applied", ctrl)
+	if ctrl.Workers != 2 || ctrl.QueueCount != 1 || ctrl.ConfigGeneration != 0 || ctrl.FIBGeneration != 0 {
+		t.Fatalf("userspace_ctrl after strict NotifyLinkCycle = %+v, want helper status applied with dormant generation slots zeroed (#18603)", ctrl)
+	}
+	if m.lastStatus.LastSnapshotGeneration != 91 || m.lastStatus.LastFIBGeneration != 14 {
+		t.Fatalf("lastStatus generations after strict NotifyLinkCycle = %d/%d, want 91/14",
+			m.lastStatus.LastSnapshotGeneration, m.lastStatus.LastFIBGeneration)
 	}
 	if m.xskLivenessProven || m.xskLivenessFailed || !m.xskProbeStart.IsZero() || m.lastXSKRX != 0 {
 		t.Fatalf(

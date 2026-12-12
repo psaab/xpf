@@ -497,9 +497,16 @@ func TestScheduleRepublishAfterALostResponseMovesPastTheLandedGeneration9520(t *
 		t.Fatalf("bookkeeping must commit the generation actually published (9): generation=%d last=%d published=%d applied=%d",
 			m.generation, m.lastSnapshot.Generation, m.publishedSnapshot, m.appliedSnapshot.Generation)
 	}
-	if got := rec.ctrl.stored.ConfigGeneration; got != 9 {
-		t.Fatalf("userspace_ctrl.ConfigGeneration = %d after the republish, want 9: the retry's status must reach "+
-			"applyHelperStatusLocked, or the shim runs against a stale generation", got)
+	// #18603: Go leaves userspace_ctrl.{ConfigGeneration,FIBGeneration} zeroed
+	// (helper owns userspace_ctrl_gen), so verify applyHelperStatusLocked ran
+	// with the retry's status via m.lastStatus and rec.ctrl.haveStored.
+	if m.lastStatus.LastSnapshotGeneration != 9 || !rec.ctrl.haveStored {
+		t.Fatalf("lastStatus.LastSnapshotGeneration = %d (ctrl.haveStored=%v) after the republish, want 9 (true): the retry's status must reach applyHelperStatusLocked",
+			m.lastStatus.LastSnapshotGeneration, rec.ctrl.haveStored)
+	}
+	if rec.ctrl.stored.ConfigGeneration != 0 || rec.ctrl.stored.FIBGeneration != 0 {
+		t.Fatalf("userspace_ctrl dormant generation slots = %d/%d, want 0/0 (#18603)",
+			rec.ctrl.stored.ConfigGeneration, rec.ctrl.stored.FIBGeneration)
 	}
 }
 

@@ -509,6 +509,7 @@ fn publish_runtime(
         session_map_fd,
         conntrack_v4_fd,
         conntrack_v6_fd,
+        ctrl_gen_fd: _,
         forwarding: _,
     } = fds;
     // #7209: ONE store of the whole set, so a reader can never observe a

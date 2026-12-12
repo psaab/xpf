@@ -355,7 +355,13 @@ use super::snapshot::{ConfigSnapshot, FabricSnapshot, NeighborSnapshot};
 // session_limit_src_unlimited. A v80 helper ignores them and keeps enforcing
 // the un-disableable 4096 default source quota under configured session-limit,
 // so exact equality fences v80.
-pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 81;
+// v81 -> v82 (#18603): generation stamping moved to helper-only
+// `userspace_ctrl_gen` (`map_pins.ctrl_gen`), Go no longer writes
+// `userspace_ctrl.{config_generation,fib_generation}`, and the #18560 grant
+// (`ctrl_stamp_deadline_mono_ns`) + `ctrl_stamp_declines_total` are removed.
+// Exact equality fences v81 so mixed daemon/helper pairs cannot leave
+// `userspace_ctrl_gen` at 0/0.
+pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 82;
 
 /// #16589: hard cap on lease rows in ONE paged lease-export response.
 /// Sized so even a worst-case row (many permitted remotes) stays far
@@ -517,13 +523,6 @@ pub(crate) struct ControlRequest {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub consume_cos_sojourn_window: bool,
-    /// #18560: absolute CLOCK_MONOTONIC deadline (ns) of Go's grant to let
-    /// the helper advance the `userspace_ctrl` generation stamp itself while
-    /// handling this `apply_snapshot` / `bump_fib_generation`. 0 (absent, an
-    /// older control plane, or any other verb) grants nothing. Additive: an
-    /// older helper ignores it and Go still writes the stamp after the reply.
-    #[serde(rename = "ctrl_stamp_deadline_mono_ns", default)]
-    pub ctrl_stamp_deadline_mono_ns: u64,
     #[serde(default)]
     pub snapshot: Option<ConfigSnapshot>,
     #[serde(default)]

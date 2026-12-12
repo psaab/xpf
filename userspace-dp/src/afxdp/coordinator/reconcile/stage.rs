@@ -103,7 +103,7 @@ pub(crate) enum ReconcileStage {
     /// `missing_{xsk,heartbeat,session}_pin`.
     MissingPin(MandatoryPin),
     /// A BPF map pin was present but failed to open. `map` is the map token
-    /// (`xsk` / `heartbeat` / `session` / `conntrack_v4` / `conntrack_v6`).
+    /// (`xsk` / `heartbeat` / `session` / `conntrack_v4` / `conntrack_v6` / `ctrl_gen`).
     /// Renders `open_{map}_map_failed:{err}`.
     OpenMapFailed { map: &'static str, err: String },
     /// A snapshot integrity fault surfaced by the top-of-reconcile POLICY

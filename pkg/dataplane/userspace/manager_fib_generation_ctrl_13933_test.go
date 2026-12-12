@@ -67,11 +67,18 @@ func TestBumpFIBGenerationPublishesRouteOnlyGenerationToUserspaceCtrl13933(t *te
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if ctrl.stored.FIBGeneration == priorFIB {
-		t.Fatalf("userspace_ctrl retained prior FIBGeneration %d after bump to %d", priorFIB, gotGen)
+	// #18603: the helper now owns the generation stamp in `userspace_ctrl_gen`
+	// and Go leaves `userspace_ctrl.{ConfigGeneration,FIBGeneration}` dormant/zeroed.
+	// Verify BumpFIBGeneration still applies the confirmed helper status into
+	// Go's cache and refreshes `userspace_ctrl` enable state.
+	if m.lastStatus.LastFIBGeneration != gotGen {
+		t.Fatalf("lastStatus.LastFIBGeneration = %d after route-only bump, want confirmed helper generation %d", m.lastStatus.LastFIBGeneration, gotGen)
 	}
-	if ctrl.stored.FIBGeneration != gotGen {
-		t.Fatalf("userspace_ctrl FIBGeneration = %d after route-only bump, want confirmed helper generation %d; shim stamps redirected packets with ctrl.fib_generation, so mismatch drops transit", ctrl.stored.FIBGeneration, gotGen)
+	if ctrl.stored.Enabled != 1 {
+		t.Fatalf("userspace_ctrl.Enabled = %d after route-only bump, want 1", ctrl.stored.Enabled)
+	}
+	if ctrl.stored.ConfigGeneration != 0 || ctrl.stored.FIBGeneration != 0 {
+		t.Fatalf("userspace_ctrl dormant generation slots = %d/%d, want 0/0 (#18603)", ctrl.stored.ConfigGeneration, ctrl.stored.FIBGeneration)
 	}
 }
 

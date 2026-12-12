@@ -260,7 +260,7 @@ func shapeDigest8892(t *testing.T) (string, int) {
 // refuse every snapshot in exchange for nothing. The golden below moved to the
 // #9984-merge digest; ProtocolVersion was 24 until #10018's lease-wire bump.
 const (
-	snapshotShapeGolden8892 = "069d2ee9f418b271fb803448da9def27b21c6ef83f1e689418d79adf4b9dd038"
+	snapshotShapeGolden8892 = "d66c04ed98178ac47bde4134b2dcea81674910b6db29609fbfc02fb68bba337f"
 	// v13 BUMPED (issue 9412) against the SAME digest. The TCP close class
 	// crosses the HA session-sync path, and the old behaviour is the defect it
 	// fixes, so the v9 rule requires the bump. The session-sync messages are not
@@ -733,7 +733,14 @@ const (
 	// quota under configured session-limit, so ProtocolVersion and golden move
 	// together (80 -> 81).
 	// Digest: 069d2ee9f418b271fb803448da9def27b21c6ef83f1e689418d79adf4b9dd038.
-	snapshotShapeVersion8892 = 81
+	// v81 -> v82 (#18603): UserspaceMapPins adds `ctrl_gen` (`CtrlGen`) for
+	// the helper-only `userspace_ctrl_gen` map; Go no longer writes
+	// `userspace_ctrl.{config_generation,fib_generation}` and the #18560 grant
+	// is removed. Exact equality fences v81 so mixed pairs never leave
+	// `userspace_ctrl_gen` at 0/0. ProtocolVersion and golden move together
+	// (81 -> 82).
+	// Digest: d66c04ed98178ac47bde4134b2dcea81674910b6db29609fbfc02fb68bba337f.
+	snapshotShapeVersion8892 = 82
 )
 
 func TestSnapshotShapeIsPinnedToProtocolVersion8892(t *testing.T) {

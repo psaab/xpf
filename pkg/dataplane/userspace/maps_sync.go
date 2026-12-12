@@ -33,8 +33,12 @@ type userspaceCtrlValue struct {
 	// ascending order, zero-filled past count). Field order mirrors the
 	// repr(C) layout exactly (count@20, ports@24..40, config_generation@40,
 	// total 56); TestUserspaceCtrlLayoutMatchesShim9587 pins it.
-	WgPortCount        uint32
-	WgPorts            [config.MaxSteeredWireGuardPorts]uint16
+	WgPortCount uint32
+	WgPorts     [config.MaxSteeredWireGuardPorts]uint16
+	// #18603: dormant/zeroed ABI slots (offsets 40..52). Generation stamping
+	// moved to the helper-owned `userspace_ctrl_gen` map; keep these fields
+	// so `userspaceCtrlValue` stays 56 bytes for hitless N-1 <-> N upgrades.
+	// Go leaves them zeroed and never writes `userspace_ctrl_gen`.
 	ConfigGeneration   uint64
 	FIBGeneration      uint32
 	HeartbeatTimeoutMS uint32
@@ -690,8 +694,6 @@ func (m *Manager) blindFailClosedUserspaceCtrlLocked(
 		workers := maxInt(snapshot.Userspace.Workers, 1)
 		disabled.Workers = uint32(workers)
 		disabled.QueueCount = uint32(workers)
-		disabled.ConfigGeneration = snapshot.Generation
-		disabled.FIBGeneration = snapshot.FIBGeneration
 		disabled.WgPortCount, disabled.WgPorts = encodeSteeredPortSet(snapshotWgListenPorts(snapshot))
 		if disabled.WgPortCount != 0 {
 			disabled.Flags |= userspaceCtrlFlagWgRx
@@ -858,8 +860,6 @@ func (m *Manager) applyHelperStatusAtLocked(status *ProcessStatus, observedAt ti
 		Flags:              ctrlFlags,
 		WgPortCount:        wgPortCount,
 		WgPorts:            wgPorts,
-		ConfigGeneration:   status.LastSnapshotGeneration,
-		FIBGeneration:      status.LastFIBGeneration,
 		HeartbeatTimeoutMS: userspaceHeartbeatTimeoutMS,
 	}
 	m.resolveCtrlEnableLocked(status, &ctrl)

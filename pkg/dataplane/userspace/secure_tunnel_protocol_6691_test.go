@@ -46,7 +46,8 @@ const preSecureTunnelProtocolVersion = 4
 // 79 includes #19447's FirewallFilterSnapshot.OriginFamily for shared family-any policers.
 // 80 includes #19349's ConfigSnapshot.ClearZones and ClearInterfaces authorized-clear markers.
 // 81 includes #19317's default_source_session_limit{,_disable} and session_limit_src_unlimited.
-const secureTunnelSnapshotProtocolVersion = 81
+// 82 includes #18603's helper-only userspace_ctrl_gen map (`map_pins.ctrl_gen`) and removal of #18560 grant fields.
+const secureTunnelSnapshotProtocolVersion = 82
 
 // preV5HelperAcceptsSnapshot models the exact-equality version gate a pre-v5
 // helper applies before touching any dataplane state

@@ -754,7 +754,6 @@ pub(crate) fn run() -> Result<(), String> {
             fabric_link_unresolved_peer_total: 0,
             ambiguous_fabric_zone_count: 0,
             ctrl_stamp_advances_total: 0,
-            ctrl_stamp_declines_total: 0,
             ctrl_stamp_errors_total: 0,
             learned_route_import_capped: None,
             ike_exchange_evictions_total: 0,

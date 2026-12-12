@@ -550,7 +550,14 @@ const (
 	// and keeps enforcing the un-disableable 4096 default source quota and
 	// attributing drops to configured session-limit-src, so exact equality
 	// must fence v80.
-	ProtocolVersion = 81
+	// v81 -> v82 (#18603): generation stamping moved from `userspace_ctrl` to
+	// the helper-only `userspace_ctrl_gen` map (`map_pins.ctrl_gen`), Go no
+	// longer writes `userspace_ctrl.{config_generation,fib_generation}`, and
+	// the #18560 grant (`ctrl_stamp_deadline_mono_ns`) and `ctrl_stamp_declines_total`
+	// are removed. A v81 helper ignores `map_pins.ctrl_gen` and leaves
+	// `userspace_ctrl_gen` at 0/0 while the v82 shim stamps from it, so exact
+	// equality must fence v81.
+	ProtocolVersion = 82
 
 	// MinProtocolMultiZoneScopedPolicy is the FIRST snapshot protocol version
 	// that can represent a multi-zone scoped global policy — the plural
@@ -850,13 +857,6 @@ type ControlRequest struct {
 	StandbyNeighbors     []NeighborSnapshot `json:"standby_neighbors,omitempty"`
 	StandbyNeighborRGIDs []int              `json:"standby_neighbor_rg_ids,omitempty"`
 	Fabrics              []FabricSnapshot   `json:"fabrics,omitempty"`
-	// CtrlStampDeadlineMonoNS (#18560) is the absolute CLOCK_MONOTONIC
-	// deadline of the grant that lets the helper advance the userspace_ctrl
-	// generation stamp itself at its worker-visible publish. Stamped only by
-	// requestDetailedAtSocket, only on requests that carry a Snapshot
-	// (apply_snapshot, bump_fib_generation; ctrlStampGrantFor); 0 grants
-	// nothing.
-	CtrlStampDeadlineMonoNS uint64 `json:"ctrl_stamp_deadline_mono_ns,omitempty"`
 	// haActiveUntil carries, for an update_ha_state inventory, the deadline of
 	// every Active that only a transfer pre-activation authorized (#19103 fold
 	// 2). Unexported, so it never reaches the wire. The control primitive
@@ -1881,6 +1881,7 @@ type InterfaceAddressSnapshot struct {
 
 type UserspaceMapPins struct {
 	Ctrl        string `json:"ctrl,omitempty"`
+	CtrlGen     string `json:"ctrl_gen,omitempty"`
 	Bindings    string `json:"bindings,omitempty"`
 	Heartbeat   string `json:"heartbeat,omitempty"`
 	XSK         string `json:"xsk,omitempty"`

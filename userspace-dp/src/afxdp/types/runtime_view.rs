@@ -15,8 +15,8 @@
 //!   generation matches the worker's old validation, classifies `Valid`, and
 //!   is then forwarded under the NEW tables. (#6291.)
 //! - `(new validation, old forwarding)` — once the new generation reaches
-//!   `userspace_ctrl` (the coordinator writes it right after the view store
-//!   since #18560, or Go writes it from the reply), the shim stamps NEW. Those packets match the worker's new validation, classify `Valid`,
+//!   `userspace_ctrl_gen` (written exclusively by the coordinator right after
+//!   the view store since #18603), the shim stamps NEW. Those packets match the worker's new validation, classify `Valid`,
 //!   and are forwarded under the STALE tables — a withdrawn route still
 //!   resolves, a newly added deny is not applied. (#6592, the mirror.)
 //!

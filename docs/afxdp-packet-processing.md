@@ -359,38 +359,32 @@ mismatch are fail-closed drops: the #6592 `RuntimeView` publishes validation
 and tables as one unit, so a packet stamped N+1 can never be forwarded under
 N's tables.
 
-Two writers advance the stamp:
+One writer owns the stamp (#18603):
 
-* **The helper, at the view store.** `Coordinator::store_runtime_view`
-  rewrites the two stamp fields right after it publishes a view whose stamp
-  changed (`coordinator/ctrl_stamp.rs`), so the shim moves to the new
-  generation within microseconds of the workers. It does so only inside the
-  grant Go stamps on `apply_snapshot` and `bump_fib_generation`
-  (`ctrl_stamp_deadline_mono_ns`, 250 ms, CLOCK_MONOTONIC), only on an
-  enabled row with the expected metadata version, and only when the row's
-  stamp is exactly the generation the workers just left. Every other field
-  is written back as read, and a disabled row is not written. One residual
-  is stated, not closed: nothing bounds when the map write completes after
-  the helper's last deadline check, so a helper descheduled there for longer
-  than Go's slack (about 300 ms on a shutdown cut, about 2.75 s otherwise)
-  can overwrite a row Go wrote in the meantime. The helper reports such a
-  write as `LateWrite` (counted in `ctrl_stamp_errors_total`); Go's next
-  ctrl write (at least once a second) or the shim's 1.5 s heartbeat
-  staleness bounds it. The structural fix, a stamp row only the helper
-  writes, is #18603. The teardown publish (a 0/0 view with no snapshot
-  installed) never writes the row, even inside an open grant: the advance skips
-  any view without an installed snapshot.
-* **Go, from the status reply** (`applyHelperStatusLocked`), as before. After
-  a helper advance this rewrite is a no-op. When the helper declined (grant
-  expired, row disabled or not at the leaving generation) it is the only
-  write, and the stamp lags as it did before #18560.
+* **The helper, exclusively, in `userspace_ctrl_gen`.** The generation stamp
+  lives in its own 1-entry 16-byte pinned BPF Array map (`userspace_ctrl_gen`:
+  `config_generation: u64`, `fib_generation: u32`, `reserved: u32`), separate
+  from Go's 56-byte `userspace_ctrl` map (whose offsets `40..52` remain
+  dormant/zeroed ABI slots for hitless `N-1 <-> N` upgrades).
+  `Coordinator::store_runtime_view` writes `userspace_ctrl_gen[0]` in a single
+  `bpf_map_update_elem` syscall immediately after `self.ha.runtime.publish(view)`
+  whenever `snapshot_installed == true` and the stamp differs from
+  `last_stamped` (`coordinator/ctrl_stamp.rs`). Because Go never writes
+  `userspace_ctrl_gen`, there is no grant, no 56-byte RMW race, no deschedule
+  residual, and no cache-line bounce against Go's 1 Hz `userspace_ctrl` writes.
+  The shim reads `userspace_ctrl_gen[0]` only inside `write_userspace_meta` on
+  redirected packets (`0 ns` on PASS/DROP/local/degraded). The teardown publish
+  (`stop_inner`, 0/0 with `snapshot_installed == false`) never writes
+  `userspace_ctrl_gen` and resets `last_stamped = None` so the next active
+  publish always re-stamps; `userspace_ctrl_gen` is always-reset on shim load
+  so fresh `(0, 0)` starts clean across restarts and rollbacks without touching
+  any already-attached XDP program's kernel map refcount.
 
-Before the helper wrote it, the stamp lagged every generation change by the
-rest of the apply, the reply, and Go's post-reply steps: about 1 ms of line
-rate dropped per change, 3.5k-13k packets per RG-move run on the loss
-cluster. What remains is the packets already in the RX rings and those
-reaching a worker before its next view refresh. The helper reports
-`ctrl_stamp_advances_total` / `ctrl_stamp_declines_total` /
+Before the helper wrote it (#18560), the stamp lagged every generation change by
+the rest of the apply, the reply, and Go's post-reply steps: about 1 ms of line
+rate dropped per change, 3.5k-13k packets per RG-move run on the loss cluster.
+What remains is the packets already in the RX rings and those reaching a worker
+before its next view refresh. The helper reports `ctrl_stamp_advances_total` /
 `ctrl_stamp_errors_total` in its status.
 
 ### Per-binding UMEM and rings

@@ -1,5 +1,5 @@
 {
-  "version": 81,
+  "version": 82,
   "generation": 1,
   "generated_at": "0001-01-01T00:00:00Z",
   "summary": {
@@ -19,6 +19,7 @@
   },
   "map_pins": {
     "ctrl": "/sys/fs/bpf/xpf/userspace_ctrl",
+    "ctrl_gen": "/sys/fs/bpf/xpf/userspace_ctrl_gen",
     "bindings": "/sys/fs/bpf/xpf/userspace_bindings",
     "heartbeat": "/sys/fs/bpf/xpf/userspace_heartbeat",
     "xsk": "/sys/fs/bpf/xpf/userspace_xsk_map",

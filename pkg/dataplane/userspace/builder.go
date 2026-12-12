@@ -603,6 +603,7 @@ func postPublishHash(publishSnap *ConfigSnapshot, publishHash [32]byte, publishH
 func userspaceMapPins() UserspaceMapPins {
 	return UserspaceMapPins{
 		Ctrl:        dataplane.UserspaceCtrlPinPath(),
+		CtrlGen:     dataplane.UserspaceCtrlGenPinPath(),
 		Bindings:    dataplane.UserspaceBindingsPinPath(),
 		Heartbeat:   dataplane.UserspaceHeartbeatPinPath(),
 		XSK:         dataplane.UserspaceXSKMapPinPath(),

@@ -12489,14 +12489,12 @@ fn refresh_status_projects_reinject_handler_panics_17123() {
     );
 }
 
-/// #18560: the Go grant on a `bump_fib_generation` request reaches the
-/// coordinator's view store, which advances the userspace_ctrl stamp from the
-/// generation the workers left; the grant is revoked once the request is
-/// handled and the advance is counted in the status reply. RED if the handler
-/// stops passing the grant (the row keeps the old stamp) or stops revoking it.
+/// #18603: `bump_fib_generation` unconditionally writes the helper-only
+/// `userspace_ctrl_gen` map right after publishing the new `RuntimeView`, with
+/// no Go grant required, and increments `ctrl_stamp_advances_total`.
 #[test]
-fn bump_fib_generation_grant_advances_ctrl_stamp_18560() {
-    use crate::afxdp::{EXPECTED_CTRL_METADATA_VERSION, UserspaceCtrlValue};
+fn bump_fib_generation_writes_ctrl_gen_without_grant_18603() {
+    use crate::afxdp::UserspaceCtrlGenValue;
     use crate::{CONFIG_SNAPSHOT_PROTOCOL_VERSION, ConfigSnapshot};
     let state = new_state(ProcessStatus::default());
     {
@@ -12506,10 +12504,6 @@ fn bump_fib_generation_grant_advances_ctrl_stamp_18560() {
             generation: 1,
             fib_generation: 1,
             generated_at: chrono::Utc::now(),
-            map_pins: crate::protocol::MapPins {
-                ctrl: "/test/pins/userspace_ctrl".to_string(),
-                ..Default::default()
-            },
             ..ConfigSnapshot::default()
         });
         let response = run_request(state.clone(), request);
@@ -12517,16 +12511,12 @@ fn bump_fib_generation_grant_advances_ctrl_stamp_18560() {
     }
     let row = {
         let mut guard = state.lock().expect("state");
+        let row = guard.afxdp.install_ctrl_gen_test_row();
         guard.afxdp.mark_snapshot_installed_for_test();
-        let leaving = guard.afxdp.published_ctrl_stamp();
-        guard.afxdp.install_ctrl_stamp_test_row(UserspaceCtrlValue {
-            enabled: 1,
-            metadata_version: EXPECTED_CTRL_METADATA_VERSION,
-            config_generation: leaving.config_generation,
-            fib_generation: leaving.fib_generation,
-            ..UserspaceCtrlValue::default()
-        })
+        row
     };
+    assert_eq!(row.update_count(), 1, "initial installed publish stamps 1/1");
+
     let mut request = req("bump_fib_generation");
     request.snapshot = Some(ConfigSnapshot {
         version: CONFIG_SNAPSHOT_PROTOCOL_VERSION,
@@ -12534,36 +12524,23 @@ fn bump_fib_generation_grant_advances_ctrl_stamp_18560() {
         generated_at: chrono::Utc::now(),
         ..ConfigSnapshot::default()
     });
-    request.ctrl_stamp_deadline_mono_ns = crate::afxdp::monotonic_nanos() + 10_000_000_000;
     let response = run_request(state.clone(), request);
     assert!(response.ok, "bump: {}", response.error);
     assert_eq!(
-        row.get().fib_generation,
-        7,
-        "the granted bump must advance the ctrl stamp"
+        row.get(),
+        UserspaceCtrlGenValue {
+            config_generation: 0,
+            fib_generation: 7,
+            reserved: 0,
+        },
+        "bump_fib_generation must write userspace_ctrl_gen unconditionally"
     );
-    assert_eq!(row.update_count(), 1);
+    assert_eq!(row.update_count(), 2);
     let status = response.status.expect("status payload");
-    assert_eq!(status.ctrl_stamp_advances_total, 1);
-    {
-        let guard = state.lock().expect("state");
-        assert_eq!(
-            guard.afxdp.ctrl_stamp_grant_for_test(),
-            None,
-            "the grant must not outlive its request"
-        );
-        assert_eq!(
-            guard
-                .afxdp
-                .ctrl_stamp
-                .test_last_grant
-                .as_ref()
-                .map(|g| g.pin_path.as_str()),
-            Some("/test/pins/userspace_ctrl"),
-            "a route-only bump takes the ctrl pin from the stored snapshot"
-        );
-    }
-    // An ungranted bump leaves the row to Go.
+    assert_eq!(status.ctrl_stamp_advances_total, 2);
+    assert_eq!(status.ctrl_stamp_errors_total, 0);
+
+    // Second bump also writes unconditionally (no grant exists in #18603).
     let mut request = req("bump_fib_generation");
     request.snapshot = Some(ConfigSnapshot {
         version: CONFIG_SNAPSHOT_PROTOCOL_VERSION,
@@ -12573,77 +12550,106 @@ fn bump_fib_generation_grant_advances_ctrl_stamp_18560() {
     });
     let response = run_request(state, request);
     assert!(response.ok, "second bump: {}", response.error);
-    assert_eq!(
-        row.get().fib_generation,
-        7,
-        "an ungranted bump wrote the ctrl row"
-    );
+    assert_eq!(row.get().fib_generation, 8);
+    assert_eq!(row.update_count(), 3);
 }
 
-/// #18560: the same grant on `apply_snapshot`. A same-plan apply that moves
-/// the config generation advances the ctrl row's config stamp at the view
-/// store. RED if the apply arm stops passing the grant.
+/// #18603: `apply_snapshot` (same-plan refresh) unconditionally writes
+/// `userspace_ctrl_gen` right after publishing the new `RuntimeView`.
 #[test]
-fn apply_snapshot_grant_advances_ctrl_stamp_18560() {
-    use crate::afxdp::{EXPECTED_CTRL_METADATA_VERSION, UserspaceCtrlValue};
+fn apply_snapshot_writes_ctrl_gen_without_grant_18603() {
+    use crate::afxdp::UserspaceCtrlGenValue;
     use crate::{CONFIG_SNAPSHOT_PROTOCOL_VERSION, ConfigSnapshot};
     let state = new_state(ProcessStatus::default());
-    let apply = |generation: u64, grant: u64| {
+    let apply = |generation: u64, fib_generation: u32| {
         let mut request = req("apply_snapshot");
         request.snapshot = Some(ConfigSnapshot {
             version: CONFIG_SNAPSHOT_PROTOCOL_VERSION,
             generation,
-            fib_generation: 1,
+            fib_generation,
             generated_at: chrono::Utc::now(),
-            map_pins: crate::protocol::MapPins {
-                ctrl: "/test/pins/userspace_ctrl".to_string(),
-                ..Default::default()
-            },
             ..ConfigSnapshot::default()
         });
-        request.ctrl_stamp_deadline_mono_ns = grant;
         run_request(state.clone(), request)
     };
-    let response = apply(1, 0);
+    let response = apply(1, 1);
     assert!(response.ok, "seed apply_snapshot: {}", response.error);
     let row = {
         let mut guard = state.lock().expect("state");
+        let row = guard.afxdp.install_ctrl_gen_test_row();
         guard.afxdp.mark_snapshot_installed_for_test();
-        let leaving = guard.afxdp.published_ctrl_stamp();
-        guard.afxdp.install_ctrl_stamp_test_row(UserspaceCtrlValue {
-            enabled: 1,
-            metadata_version: EXPECTED_CTRL_METADATA_VERSION,
-            config_generation: leaving.config_generation,
-            fib_generation: leaving.fib_generation,
-            ..UserspaceCtrlValue::default()
-        })
+        row
     };
-    let response = apply(2, crate::afxdp::monotonic_nanos() + 10_000_000_000);
-    assert!(response.ok, "granted apply_snapshot: {}", response.error);
+    let response = apply(2, 3);
+    assert!(response.ok, "apply_snapshot: {}", response.error);
     let published = state.lock().expect("state").afxdp.published_ctrl_stamp();
+    assert_eq!(published.config_generation, 2);
+    assert_eq!(published.fib_generation, 3);
     assert_eq!(
-        published.config_generation, 2,
-        "premise: the apply published generation 2"
+        row.get(),
+        UserspaceCtrlGenValue {
+            config_generation: 2,
+            fib_generation: 3,
+            reserved: 0,
+        },
+        "apply_snapshot must write userspace_ctrl_gen unconditionally"
     );
+}
+
+/// #18603: bootstrap invariant — `set_forwarding_state(armed=true)` reconciles
+/// a previously disarmed snapshot and writes `(config_generation, fib_generation)`
+/// to `userspace_ctrl_gen` via `store_runtime_view` (independent of verb/grant).
+#[test]
+fn set_forwarding_state_armed_writes_ctrl_gen_at_bootstrap_18603() {
+    use crate::afxdp::UserspaceCtrlGenValue;
+    use crate::{CONFIG_SNAPSHOT_PROTOCOL_VERSION, ConfigSnapshot, ForwardingControlRequest};
+    let state = new_state(ProcessStatus::default());
+    let mut snap_req = req("apply_snapshot");
+    snap_req.snapshot = Some(ConfigSnapshot {
+        version: CONFIG_SNAPSHOT_PROTOCOL_VERSION,
+        generation: 19,
+        fib_generation: 4,
+        generated_at: chrono::Utc::now(),
+        map_pins: crate::protocol::MapPins {
+            xsk: "test-map-pin-ok://xsk".to_string(),
+            heartbeat: "test-map-pin-ok://heartbeat".to_string(),
+            sessions: "test-map-pin-ok://sessions".to_string(),
+            ctrl_gen: "test-map-pin-ok://ctrl_gen".to_string(),
+            ..Default::default()
+        },
+        ..ConfigSnapshot::default()
+    });
+    let resp = run_request(state.clone(), snap_req);
+    assert!(resp.ok, "disarmed apply_snapshot: {}", resp.error);
+
+    let row = {
+        let mut guard = state.lock().expect("state");
+        guard.status.capabilities.forwarding_supported = true;
+        guard.afxdp.force_ipsec_sa_ready = true;
+        guard.afxdp.install_ctrl_gen_test_row()
+    };
     assert_eq!(
-        row.get().config_generation,
-        2,
-        "the granted apply must advance the ctrl stamp"
+        row.update_count(),
+        0,
+        "disarmed snapshot before arming must not have stamped yet"
     );
-    {
-        let guard = state.lock().expect("state");
-        assert_eq!(guard.afxdp.ctrl_stamp_grant_for_test(), None);
-        assert_eq!(
-            guard
-                .afxdp
-                .ctrl_stamp
-                .test_last_grant
-                .as_ref()
-                .map(|g| g.pin_path.as_str()),
-            Some("/test/pins/userspace_ctrl"),
-            "the apply takes the ctrl pin from its own snapshot"
-        );
-    }
+
+    let mut arm_req = req("set_forwarding_state");
+    arm_req.forwarding = Some(ForwardingControlRequest { armed: true });
+    let resp = run_request(state.clone(), arm_req);
+    assert!(resp.ok, "set_forwarding_state(armed=true): {}", resp.error);
+    assert_eq!(
+        row.get(),
+        UserspaceCtrlGenValue {
+            config_generation: 19,
+            fib_generation: 4,
+            reserved: 0,
+        },
+        "set_forwarding_state(armed=true) must stamp userspace_ctrl_gen at bootstrap"
+    );
+    assert_eq!(row.update_count(), 1);
+    let status = resp.status.expect("status payload");
+    assert_eq!(status.ctrl_stamp_advances_total, 1);
 }
 #[test]
 fn session_delta_loss_probe_uses_wait_start_baseline_18635() {

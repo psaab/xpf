@@ -419,9 +419,8 @@ Differences that matter (#1881):
     the OLD generation the pair merely drops
     (`ConfigGenerationMismatch`, or `FibGenerationMismatch` when only the
     FIB generation moved). But once the new generation reaches
-    `userspace_ctrl` (since #18560 the coordinator writes it itself right
-    after the view store, inside Go's grant; otherwise Go writes it from the
-    reply), the shim stamps NEW;
+    `userspace_ctrl_gen` (written exclusively by the coordinator right after
+    the view store since #18603), the shim stamps NEW;
     those packets pass `classify_metadata` against the new validation and
     are forwarded under the STALE tables — a withdrawn route still
     resolves, a newly added deny is not applied.

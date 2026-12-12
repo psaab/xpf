@@ -4,10 +4,8 @@ mod cos_leases;
 mod cos_state;
 mod ctrl_stamp;
 #[cfg(test)]
-pub(crate) use ctrl_stamp::{
-    advance_ctrl_stamp, CtrlStamp, CtrlStampOutcome, PinnedCtrlMap, UserspaceCtrlValue,
-    EXPECTED_CTRL_METADATA_VERSION,
-};
+#[allow(unused_imports)]
+pub(crate) use ctrl_stamp::{CtrlStamp, UserspaceCtrlGenValue};
 mod fib_dump;
 mod ha_state;
 mod idle_lease_sync_8121;
@@ -1863,6 +1861,11 @@ impl Coordinator {
         // the last holder releases (see `BpfMaps`). With no readers this is
         // identical to the seven field assignments it replaces.
         self.bpf_maps.store(Arc::new(BpfMaps::default()));
+        // #18603: drop the cached `userspace_ctrl_gen` fd and clear
+        // `last_stamped` so the next reconcile re-stamps unconditionally. The
+        // teardown publish below has `snapshot_installed == false` and never
+        // writes `userspace_ctrl_gen`.
+        self.ctrl_stamp.clear_for_teardown();
         self.lease_export_captures.clear();
         self.session_domain.clear_policy_captures();
         self.forwarding = ForwardingState::default();
@@ -2761,14 +2764,8 @@ impl Coordinator {
     }
 
     fn store_runtime_view(&mut self, forwarding: Arc<ForwardingState>) {
+        #[cfg(test)]
         let previous = self.ha.runtime.load_full();
-        // #18560: the stamp the shim is copying while workers still hold the
-        // previous view; the ctrl-stamp advance below moves it only from here.
-        let leaving_validation = previous.validation();
-        let leaving = ctrl_stamp::CtrlStamp {
-            config_generation: leaving_validation.config_generation,
-            fib_generation: leaving_validation.fib_generation,
-        };
         self.runtime_view_publication_generation =
             self.runtime_view_publication_generation.saturating_add(1);
         let view = Arc::new(RuntimeView::new_with_ipsec_authority(
@@ -2801,12 +2798,12 @@ impl Coordinator {
             });
         }
         self.ha.runtime.publish(view);
-        // #18560: AFTER the store, never before. Advancing the stamp first
-        // would let the shim stamp a generation no worker can hold yet; after
-        // it, the only packets that can mismatch are those already in the
+        // #18603: AFTER the store, never before. Updating `userspace_ctrl_gen`
+        // first would let the shim stamp a generation no worker can hold yet;
+        // after it, the only packets that can mismatch are those already in the
         // rings or reaching a worker before its next refresh, and both stay
         // fail-closed drops (#6592).
-        self.advance_ctrl_stamp_after_publish(leaving);
+        self.sync_ctrl_gen_after_publish();
     }
 
     /// #6592: publish the current `self.forwarding` paired with the current

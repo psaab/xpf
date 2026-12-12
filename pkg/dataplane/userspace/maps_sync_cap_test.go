@@ -509,8 +509,11 @@ func TestBlindFailClosedUserspaceCtrlAfterLookupFailure(t *testing.T) {
 			if ctrl.Workers != 3 || ctrl.QueueCount != 3 {
 				t.Fatalf("Workers/QueueCount = %d/%d, want 3/3", ctrl.Workers, ctrl.QueueCount)
 			}
-			if ctrl.ConfigGeneration != 99 || ctrl.FIBGeneration != 7 {
-				t.Fatalf("generations = %d/%d, want 99/7", ctrl.ConfigGeneration, ctrl.FIBGeneration)
+			// #18603: Go leaves userspace_ctrl.{ConfigGeneration,FIBGeneration}
+			// zeroed; generation stamping belongs exclusively to the helper's
+			// userspace_ctrl_gen map.
+			if ctrl.ConfigGeneration != 0 || ctrl.FIBGeneration != 0 {
+				t.Fatalf("generations = %d/%d, want 0/0 (dormant ABI slots after #18603)", ctrl.ConfigGeneration, ctrl.FIBGeneration)
 			}
 			gotStrict := ctrl.Flags&userspaceCtrlFlagStrict != 0
 			if gotStrict != tc.wantStrict {

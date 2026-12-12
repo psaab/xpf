@@ -242,6 +242,7 @@ const USERSPACE_TRACE_STAGE_NO_SESSION: u32 = 12;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 struct UserspaceCtrl {
     enabled: u32,
     metadata_version: u32,
@@ -256,6 +257,9 @@ struct UserspaceCtrl {
     // (TestUserspaceCtrlLayoutMatchesShim9587 pins both sides).
     wg_port_count: u32,
     wg_ports: [u16; WG_STEERED_PORT_SET_MAX],
+    // #18603: dormant ABI slots (offsets 40..52). Generation stamping moved to
+    // the helper-owned `userspace_ctrl_gen` map; kept here so `UserspaceCtrl`
+    // stays 56 bytes for hitless N-1 <-> N upgrades.
     config_generation: u64,
     fib_generation: u32,
     heartbeat_timeout_ms: u32,
@@ -265,6 +269,23 @@ struct UserspaceCtrl {
 // `userspaceCtrlValue` mirror, the pinned-map ValueSize (40 -> 56) and the
 // loader fixtures move together; this assertion fails the BUILD on drift.
 const _: [(); 56] = [(); mem::size_of::<UserspaceCtrl>()];
+
+// #18603: helper-only generation stamp row. Separated from `UserspaceCtrl` so
+// the helper updates its published generation unconditionally without a Go
+// grant or 56-byte RMW race, and on its own cache line away from Go's periodic
+// `userspace_ctrl` writes.
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+struct UserspaceCtrlGen {
+    config_generation: u64,
+    fib_generation: u32,
+    reserved: u32,
+}
+
+const _: [(); 16] = [(); mem::size_of::<UserspaceCtrlGen>()];
+const _: [(); 0] = [(); mem::offset_of!(UserspaceCtrlGen, config_generation)];
+const _: [(); 8] = [(); mem::offset_of!(UserspaceCtrlGen, fib_generation)];
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -505,6 +526,11 @@ static XPF_SHIM_FACTS: ShimFacts = ShimFacts {
 
 #[map(name = "userspace_ctrl")]
 static USERSPACE_CTRL: Array<UserspaceCtrl> = Array::with_max_entries(1, 0);
+
+// #18603: single-writer (Rust helper) generation stamp, read only on
+// redirected packets inside `write_userspace_meta`.
+#[map(name = "userspace_ctrl_gen")]
+static USERSPACE_CTRL_GEN: Array<UserspaceCtrlGen> = Array::with_max_entries(1, 0);
 
 // Array indexed by (ifindex * BINDING_QUEUES_PER_IFACE + queue_id).
 // Go manager populates entries; unoccupied entries have flags=0.
@@ -1285,7 +1311,7 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
     // frame, and the entry frame is 80% of the 512-byte combined-stack budget
     // the GRE classification chain has to fit inside. See the function's own
     // header for the measurement.
-    write_userspace_meta(meta_ptr, &parsed, ingress_ifindex, rx_queue_index, ctrl);
+    write_userspace_meta(meta_ptr, &parsed, ingress_ifindex, rx_queue_index);
     // Stored AFTER the call, not passed into it, so the call fits BPF's
     // five-argument limit WITHOUT packing either interface coordinate into a
     // wider word. #5173 exists because nothing rejects a REDUCTION of that
@@ -1392,8 +1418,14 @@ fn write_userspace_meta(
     parsed: &ParsedPacket,
     ingress_ifindex: u32,
     rx_queue_index: u32,
-    ctrl: &UserspaceCtrl,
 ) {
+    // #18603: read the helper-owned generation row only on redirected packets
+    // (0 ns on PASS/DROP/local/degraded). Fail closed to (0, 0) on impossible
+    // array miss so a redirected packet can never carry uninitialized stamps.
+    let (config_generation, fib_generation) = match USERSPACE_CTRL_GEN.get(0) {
+        Some(ctrl_gen) => (ctrl_gen.config_generation, ctrl_gen.fib_generation),
+        None => (0, 0),
+    };
     unsafe {
         *meta_ptr = UserspaceDpMeta {
             magic: USERSPACE_META_MAGIC,
@@ -1428,8 +1460,8 @@ fn write_userspace_meta(
             flow_dst_port: parsed.flow_dst_port,
             flow_src_addr: parsed.src_addr,
             flow_dst_addr: parsed.dst_addr,
-            config_generation: ctrl.config_generation,
-            fib_generation: ctrl.fib_generation,
+            config_generation,
+            fib_generation,
             reserved2: 0,
         };
     }

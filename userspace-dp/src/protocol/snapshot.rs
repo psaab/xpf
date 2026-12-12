@@ -1363,6 +1363,8 @@ pub(crate) struct MapPins {
     #[serde(default)]
     pub ctrl: String,
     #[serde(default)]
+    pub ctrl_gen: String,
+    #[serde(default)]
     pub bindings: String,
     #[serde(default)]
     pub heartbeat: String,

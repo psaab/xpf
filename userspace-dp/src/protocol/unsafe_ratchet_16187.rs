@@ -99,9 +99,10 @@ const UNSAFE_CEILING_PER_DIR: &[(&str, usize)] = &[
     (".", 95),
     ("afxdp", 78),
     ("afxdp/binding_state", 2),
-    // #18560 added the userspace_ctrl row open (map info), lookup and update
-    // (`bpf_map/ctrl_row.rs`) behind the helper-side stamp advance.
-    ("afxdp/bpf_map", 51),
+    // #18603 replaced #18560's 3-syscall RMW on `userspace_ctrl` with a
+    // 2-syscall open (map info) + single-writer update on `userspace_ctrl_gen`
+    // (`bpf_map/ctrl_row.rs`), dropping `lookup_ctrl_row` (-1 unsafe: 51 -> 50).
+    ("afxdp/bpf_map", 50),
     ("afxdp/coordinator", 0),
     ("afxdp/coordinator/reconcile", 0),
     ("afxdp/coordinator/wg_control", 30),

@@ -1543,14 +1543,14 @@ route republish, and the FRR-driven republish and FIB bump after every
 ownership edge) drops in-flight packets until Go rewrites the shim's
 generation stamp. That is #18560.
 
-Since #18560 the helper advances that stamp itself, right after the view
-store, inside a 250 ms grant Go stamps on each `apply_snapshot` and
-`bump_fib_generation` round trip; Go's own write from the reply remains as
-the fallback. The window shrinks from the rest of the apply plus the round
-trip (about 1 ms of line rate per generation change) to the packets already
-queued in the RX rings. Mechanism, ownership rules and counters:
-`docs/afxdp-packet-processing.md` ("Generation stamp: who writes it").
-Loss-cluster numbers are in `docs/log/18560-ctrl-stamp.md`.
+Since #18560 (and structurally in #18603, which moved the stamp into a
+helper-only 16-byte `userspace_ctrl_gen` BPF Array map, eliminating the Go
+grant and 56-byte `userspace_ctrl` RMW), the helper advances that stamp
+unconditionally right after the view store. The window shrinks from the rest of
+the apply plus the round trip (about 1 ms of line rate per generation change)
+to the packets already queued in the RX rings. Mechanism, ownership rules and
+counters: `docs/afxdp-packet-processing.md` ("Generation stamp: who writes it").
+Loss-cluster numbers are in `docs/log/18560-ctrl-stamp.md` and `docs/log/18603.md`.
 
 After #18559 and #18560 most of what a planned move still lost was not a
 mismatch drop at all but held misses (#19034). Every routes-only
