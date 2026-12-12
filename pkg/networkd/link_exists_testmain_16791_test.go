@@ -14,24 +14,35 @@ import (
 // tests to "present" so every pre-existing tail test keeps exercising the
 // path it always did; the #16791 tests override it per-test to model
 // absent (and, via stubLinkExists16791, present) links explicitly.
-// prodNetworkdFailedLinks is the production query, saved before TestMain stubs
-// networkdFailedLinks, so a cell can run the real function against a stubbed
-// exec seam (#18597).
-var prodNetworkdFailedLinks func() (map[string]bool, error)
+// prodNetworkdFailedLinks / prodNetworkdLinkStates / prodLinkExists are the
+// production queries saved before TestMain stubs them, so unit cells and
+// isolated-netns tests can run the real functions explicitly (#18597, #18615).
+var (
+	prodNetworkdFailedLinks func() (map[string]bool, error)
+	prodNetworkdLinkStates  func() (map[string]networkdLinkState, error)
+	prodLinkExists          func(string) (bool, error)
+)
 
 func TestMain(m *testing.M) {
-	prodLinkExists := linkExists
+	origLinkExists := linkExists
+	prodLinkExists = origLinkExists
 	linkExists = func(string) (bool, error) { return true, nil }
-	// #18597: the tail queries networkd for failed links; the sandbox has no
+	// #18597/#18615: the tail queries networkd link states; the sandbox has no
 	// networkd, and a failed query falls back to the full pass. Default to
-	// "nothing failed" so tail tests exercise the narrowed set they assert;
-	// keep_master_18597_test.go covers both the failed-link and the
-	// query-error arms explicitly.
-	prodFailedLinks := networkdFailedLinks
-	prodNetworkdFailedLinks = prodFailedLinks
-	networkdFailedLinks = func() (map[string]bool, error) { return map[string]bool{}, nil }
+	// "no links listed as failed/configuring" so tail tests exercise the
+	// narrowed set they assert; keep_master_18597_test.go and
+	// stuck_configuring_18615_test.go cover failed, stuck-configuring, and
+	// query-error arms explicitly. Leave networkdFailedLinks at its production
+	// default so tests that override networkdFailedLinks directly are detected
+	// cleanly by queryNetworkdLinkStatesForApply.
+	origLinkStates := networkdLinkStates
+	prodNetworkdLinkStates = origLinkStates
+	networkdLinkStates = func() (map[string]networkdLinkState, error) {
+		return map[string]networkdLinkState{}, nil
+	}
+	prodNetworkdFailedLinks = networkdFailedLinks
 	code := m.Run()
-	networkdFailedLinks = prodFailedLinks
-	linkExists = prodLinkExists
+	networkdLinkStates = origLinkStates
+	linkExists = origLinkExists
 	os.Exit(code)
 }

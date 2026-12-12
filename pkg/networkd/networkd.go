@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,41 +43,112 @@ var runNetworkctl = func(args ...string) error {
 	return exec.CommandContext(ctx, "networkctl", args...).Run()
 }
 
-// networkdFailedLinks returns the links whose networkd setup state (the SETUP
-// column of `networkctl list`) is "failed" (#18597). The activation tail used
-// to reconfigure EVERY managed link whenever any file changed, which
-// incidentally retried a link networkd had given up on; the narrowed tail adds
-// these links back so that precision does not remove that coverage. A package
-// var so tests stub it (the unit sandbox has no systemd-networkd).
+// networkdLinkState is the OPERATIONAL and SETUP state of a link reported by
+// `networkctl list --no-legend --no-pager` (#18597, #18615).
+type networkdLinkState struct {
+	Operational string
+	Setup       string
+}
+
+const (
+	// configuringStuckMinAge is how long a managed link must be observed in
+	// carrier-present SETUP=configuring before the narrowed activation tail
+	// retries it (#18615). Well past ~1-2s IPv6 DAD and transient post-reload
+	// setup measured on systemd 262.
+	configuringStuckMinAge = 30 * time.Second
+	// configuringRetryCooldown bounds how often a persistently stuck
+	// configuring link is retried across rapid unrelated commits (#18615).
+	configuringRetryCooldown = 60 * time.Second
+)
+
+// networkdOperationalHasCarrier reports whether a link's OPERATIONAL column
+// indicates carrier is present. Carrier-less static and HA peer links sit in
+// `no-carrier` + `configuring` permanently on systemd 262 and must not be
+// retried (#18615).
+func networkdOperationalHasCarrier(operational string) bool {
+	switch operational {
+	case "", "off", "no-carrier", "dormant", "missing", "n/a", "-":
+		return false
+	default:
+		return true
+	}
+}
+
+// networkdLinkStates returns each link's OPERATIONAL and SETUP state from
+// `networkctl list --no-legend --no-pager` (#18597, #18615).
 //
 // The plain table, not `--json=short`: the JSON form carries every link's
 // routes (about 350 B per route, ManageForeignRoutes defaults to yes), so on a
 // router holding a full BGP table it is hundreds of MB per commit and can hit
 // the varlink message cap, which would turn every commit into a silent full
 // pass. The table is one short line per link (536 B on tcp fw0 against 32.9 KB
-// of JSON with a handful of routes). Format verified on systemd 259 (tcp fw0):
-// `IDX LINK TYPE OPERATIONAL SETUP`, whitespace separated.
-var networkdFailedLinks = func() (map[string]bool, error) {
+// of JSON with a handful of routes). Format verified on systemd 259 (tcp fw0)
+// and systemd 262: `IDX LINK TYPE OPERATIONAL SETUP`, whitespace separated.
+var networkdLinkStates = queryNetworkdLinkStates
+
+func queryNetworkdLinkStates() (map[string]networkdLinkState, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), networkctlTimeout)
 	defer cancel()
 	out, err := runNetworkctlList(networkctlListCmd(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("networkctl list: %w", err)
 	}
-	return parseNetworkdFailedLinks(out)
+	return parseNetworkdLinkStates(out)
+}
+
+// networkdFailedLinks returns the links whose networkd setup state (the SETUP
+// column of `networkctl list`) is "failed" (#18597). Kept as a package var so
+// existing tests that stub it continue to work seamlessly; production callers
+// go through networkdLinkStates for a single `networkctl list` invocation.
+var networkdFailedLinks = defaultNetworkdFailedLinks
+
+func defaultNetworkdFailedLinks() (map[string]bool, error) {
+	states, err := queryNetworkdLinkStates()
+	if err != nil {
+		return nil, err
+	}
+	failed := make(map[string]bool)
+	for name, st := range states {
+		if st.Setup == "failed" {
+			failed[name] = true
+		}
+	}
+	return failed, nil
+}
+
+// queryNetworkdLinkStatesForApply queries link states via a single
+// `networkctl list` invocation in production. When a test overrides the legacy
+// networkdFailedLinks seam directly, Apply honors that stub so pre-existing
+// #18597 unit tests keep full coverage without modification.
+func queryNetworkdLinkStatesForApply() (map[string]networkdLinkState, error) {
+	if networkdFailedLinks != nil &&
+		reflect.ValueOf(networkdFailedLinks).Pointer() != reflect.ValueOf(defaultNetworkdFailedLinks).Pointer() {
+		failed, err := networkdFailedLinks()
+		if err != nil {
+			return nil, err
+		}
+		states := make(map[string]networkdLinkState, len(failed))
+		for name, isFailed := range failed {
+			if isFailed {
+				states[name] = networkdLinkState{Setup: "failed"}
+			}
+		}
+		return states, nil
+	}
+	return networkdLinkStates()
 }
 
 // runNetworkctlList executes the built link-state query. A package var so a
 // test can observe the exact command — argv AND environment — that
-// networkdFailedLinks runs, which proves the query goes through
-// networkctlListCmd and so carries SYSTEMD_COLORS=0.
+// networkdLinkStates / networkdFailedLinks runs, which proves the query goes
+// through networkctlListCmd and so carries SYSTEMD_COLORS=0.
 var runNetworkctlList = func(cmd *exec.Cmd) ([]byte, error) { return cmd.Output() }
 
 // networkctlListCmd builds the link-state query. SYSTEMD_COLORS=0 because
 // networkctl colours the SETUP cell when it decides its output is a terminal
 // (or when SYSTEMD_COLORS is set in the daemon's environment), and a coloured
-// "failed" is not the string "failed": it would read as not failed. The parser
-// also refuses a cell carrying an escape, so a coloured table fails safe to the
+// "failed" or "configuring" would fail exact comparison. The parser also
+// refuses a cell carrying an escape, so a coloured table fails safe to the
 // full pass either way.
 func networkctlListCmd(ctx context.Context) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "networkctl", "list", "--no-legend", "--no-pager")
@@ -84,13 +156,13 @@ func networkctlListCmd(ctx context.Context) *exec.Cmd {
 	return cmd
 }
 
-// parseNetworkdFailedLinks parses `networkctl list --no-legend --no-pager`.
+// parseNetworkdLinkStates parses `networkctl list --no-legend --no-pager`.
 // Every non-empty line must be `IDX LINK TYPE OPERATIONAL SETUP` with a numeric
 // IDX; anything else, or no lines at all (there is always at least lo), is an
 // error rather than "nothing failed", so the caller falls back to the full
 // reconfigure pass.
-func parseNetworkdFailedLinks(out []byte) (map[string]bool, error) {
-	failed := make(map[string]bool)
+func parseNetworkdLinkStates(out []byte) (map[string]networkdLinkState, error) {
+	states := make(map[string]networkdLinkState)
 	rows := 0
 	for _, line := range strings.Split(string(out), "\n") {
 		if strings.ContainsRune(line, 0x1b) {
@@ -107,14 +179,87 @@ func parseNetworkdFailedLinks(out []byte) (map[string]bool, error) {
 			return nil, fmt.Errorf("networkctl list: non-numeric IDX in row %q", line)
 		}
 		rows++
-		if fields[4] == "failed" {
-			failed[fields[1]] = true
+		states[fields[1]] = networkdLinkState{
+			Operational: fields[3],
+			Setup:       fields[4],
 		}
 	}
 	if rows == 0 {
 		return nil, errors.New("networkctl list: no links listed")
 	}
+	return states, nil
+}
+
+// parseNetworkdFailedLinks extracts SETUP=="failed" links from
+// `networkctl list --no-legend --no-pager` via parseNetworkdLinkStates.
+func parseNetworkdFailedLinks(out []byte) (map[string]bool, error) {
+	states, err := parseNetworkdLinkStates(out)
+	if err != nil {
+		return nil, err
+	}
+	failed := make(map[string]bool)
+	for name, st := range states {
+		if st.Setup == "failed" {
+			failed[name] = true
+		}
+	}
 	return failed, nil
+}
+
+// networkFileEnablesDHCP reports whether the systemd .network file at path
+// enables systemd-networkd's own DHCP client ([Network] DHCP=yes|ipv4|ipv6|...).
+// xpf's generateNetwork never emits DHCP= (xpfd runs daemon-side pkg/dhcp), so
+// this is a defensive belt against custom or legacy unit files: a link running
+// networkd DHCP sits in SETUP=configuring while waiting for a lease and must
+// not be churned by the #18615 stuck-configuring discriminator.
+//
+// Fail-safe: if the file cannot be read or carries an unrecognised non-empty
+// DHCP= value, treat DHCP as enabled (return true) so the link is not retried.
+func networkFileEnablesDHCP(path string) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return true
+	}
+	inNetwork := false
+	enabled := false
+	rawLines := strings.Split(string(data), "\n")
+	for i := 0; i < len(rawLines); i++ {
+		line := strings.TrimSpace(strings.TrimSuffix(rawLines[i], "\r"))
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		for strings.HasSuffix(line, "\\") && i+1 < len(rawLines) {
+			i++
+			next := strings.TrimSpace(strings.TrimSuffix(rawLines[i], "\r"))
+			if strings.HasPrefix(next, "#") || strings.HasPrefix(next, ";") {
+				continue
+			}
+			line = strings.TrimSuffix(line, "\\") + " " + next
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			inNetwork = line == "[Network]"
+			continue
+		}
+		if !inNetwork {
+			continue
+		}
+		key, val, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		if strings.TrimSpace(key) != "DHCP" {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(val)) {
+		case "", "no", "false", "0", "off", "n", "f":
+			enabled = false
+		case "yes", "true", "1", "on", "y", "t", "ipv4", "ipv6":
+			enabled = true
+		default:
+			enabled = true
+		}
+	}
+	return enabled
 }
 
 // linkExists reports whether name resolves to a live kernel link. It is a
@@ -290,6 +435,18 @@ type Manager struct {
 	// This flag is set when Apply enters its activation pass and cleared only
 	// once that pass completes its tail, so no other owner can discharge it.
 	activationPending bool
+	// now supplies the clock for stuck-configuring dwell/cooldown tracking
+	// (#18615); nil defaults to time.Now.
+	now func() time.Time
+	// configuringSince records the first observation timestamp of a managed,
+	// non-DHCP link seen in carrier-present SETUP=configuring (#18615). Purely
+	// observation-driven: cleared whenever the link leaves carrier-present
+	// configuring, is removed from the managed set, or is reconfigured.
+	configuringSince map[string]time.Time
+	// configuringLastRetry records when a link was last retried specifically
+	// for being stuck in SETUP=configuring, enforcing configuringRetryCooldown
+	// so rapid unrelated commits cannot churn a persistently failing link.
+	configuringLastRetry map[string]time.Time
 }
 
 // reloadDebt is the #4954 `networkctl reload` activation debt: a reload that
@@ -859,28 +1016,51 @@ func (m *Manager) ApplyWithPreserved(interfaces []InterfaceConfig, preserved map
 		//
 		// A link networkd has marked "failed" is reconfigured too, even with
 		// unchanged files: the old every-link tail retried it on any changed
-		// commit, and the narrowed tail must not lose that. Queried after the
-		// reload, which can itself re-run a changed link's setup. A query that
-		// fails or cannot be parsed falls back to the full pass rather than
-		// assume nothing failed.
-		failedLinks := map[string]bool{}
-		if !reconfigureAll {
-			if f, err := networkdFailedLinks(); err != nil {
-				slog.Warn("networkd link-state query failed; reconfiguring every managed interface",
-					"err", err)
-				reconfigureAll = true
-			} else {
-				failedLinks = f
-			}
-		}
-		var reconf []string
+		// commit, and the narrowed tail must not lose that. Likewise, a managed
+		// non-DHCP link observed in carrier-present "configuring" for at least
+		// configuringStuckMinAge (subject to configuringRetryCooldown) is
+		// retried (#18615). Queried after the reload, which can itself re-run a
+		// changed link's setup. A query that fails or cannot be parsed falls
+		// back to the full pass rather than assume nothing failed.
+		eligible := make(map[string]bool, len(interfaces))
 		for _, ifc := range interfaces {
 			if ifc.Unmanaged || ifc.Disable || ifc.BondMaster != "" {
 				continue
 			}
-			if reconfigureAll || changedIfaces[ifc.Name] || reconfDebtNames[ifc.Name] || failedLinks[ifc.Name] {
+			eligible[ifc.Name] = true
+		}
+		now := m.currentTime()
+		linkStates := map[string]networkdLinkState{}
+		var stuckConfiguring map[string]bool
+		if !reconfigureAll {
+			if states, err := queryNetworkdLinkStatesForApply(); err != nil {
+				slog.Warn("networkd link-state query failed; reconfiguring every managed interface",
+					"err", err)
+				reconfigureAll = true
+			} else {
+				linkStates = states
+				stuckConfiguring = m.selectStuckConfiguring(eligible, linkStates, changedIfaces, reconfDebtNames, now)
+			}
+		}
+		if reconfigureAll {
+			m.resetConfiguringStateOnFullPass(eligible, changedIfaces)
+		}
+		var reconf, stuckNames []string
+		for _, ifc := range interfaces {
+			if ifc.Unmanaged || ifc.Disable || ifc.BondMaster != "" {
+				continue
+			}
+			if stuckConfiguring[ifc.Name] {
+				stuckNames = append(stuckNames, ifc.Name)
+			}
+			if reconfigureAll || changedIfaces[ifc.Name] || reconfDebtNames[ifc.Name] ||
+				linkStates[ifc.Name].Setup == "failed" || stuckConfiguring[ifc.Name] {
 				reconf = append(reconf, ifc.Name)
 			}
+		}
+		if len(stuckNames) > 0 {
+			slog.Info("networkd retrying links stuck in configuring",
+				"interfaces", stuckNames, "min_age", configuringStuckMinAge)
 		}
 		if len(reconf) > 0 {
 			slog.Info("networkd reconfiguring interfaces",
@@ -919,19 +1099,21 @@ func (m *Manager) ApplyWithPreserved(interfaces []InterfaceConfig, preserved map
 			// (changed files) runs the tail for it then. An inconclusive
 			// existence lookup is NOT absence: the name is attempted and,
 			// on failure, kept in debt like any other failure.
-			var pending, absent []string
+			var pending, absent, attempted []string
 			for _, name := range reconf {
 				exists, lookupErr := linkExists(name)
 				if lookupErr == nil && !exists {
 					absent = append(absent, name)
 					continue
 				}
+				attempted = append(attempted, name)
 				if err := runNetworkctl("reconfigure", "--", name); err != nil {
 					pending = append(pending, name)
 					slog.Warn("networkctl reconfigure failed",
 						"interface", name, "err", err)
 				}
 			}
+			m.recordConfiguringReconfigured(attempted, absent, stuckConfiguring, now)
 			if len(absent) > 0 {
 				slog.Warn("networkctl reconfigure skipped: managed interface has no live link",
 					"interfaces", absent)
@@ -973,6 +1155,144 @@ func (m *Manager) setReconfigurePending(names []string) {
 	m.reconfigurePending = make(map[string]bool, len(names))
 	for _, n := range names {
 		m.reconfigurePending[n] = true
+	}
+}
+
+func (m *Manager) currentTime() time.Time {
+	m.mu.Lock()
+	fn := m.now
+	m.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return time.Now()
+}
+
+// selectStuckConfiguring updates observation state for links in carrier-present
+// SETUP=configuring and returns the subset eligible for a #18615 retry.
+//
+// Observation-only (no speculative seeding at reconfigure time): a link must be
+// observed in carrier-present configuring across an interval of at least
+// configuringStuckMinAge, must not have a networkd DHCP client enabled in its
+// .network file, and must respect configuringRetryCooldown since its last
+// stuck-configuring retry.
+func (m *Manager) selectStuckConfiguring(
+	eligible map[string]bool,
+	linkStates map[string]networkdLinkState,
+	changedIfaces, reconfDebtNames map[string]bool,
+	now time.Time,
+) map[string]bool {
+	// Read .network files outside m.mu, and ONLY for unchanged eligible links
+	// actually observed in carrier-present configuring.
+	dhcpEnabled := make(map[string]bool)
+	for name := range eligible {
+		if changedIfaces[name] || reconfDebtNames[name] {
+			continue
+		}
+		st, ok := linkStates[name]
+		if !ok || st.Setup != "configuring" || !networkdOperationalHasCarrier(st.Operational) {
+			continue
+		}
+		networkPath := filepath.Join(m.networkDir, filePrefix+name+".network")
+		if networkFileEnablesDHCP(networkPath) {
+			dhcpEnabled[name] = true
+		}
+	}
+
+	stuck := make(map[string]bool)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for name := range m.configuringSince {
+		if !eligible[name] {
+			delete(m.configuringSince, name)
+		}
+	}
+	for name := range m.configuringLastRetry {
+		if !eligible[name] {
+			delete(m.configuringLastRetry, name)
+		}
+	}
+
+	for name := range eligible {
+		if changedIfaces[name] {
+			delete(m.configuringSince, name)
+			delete(m.configuringLastRetry, name)
+			continue
+		}
+		if reconfDebtNames[name] {
+			delete(m.configuringSince, name)
+			continue
+		}
+		st, ok := linkStates[name]
+		if !ok || st.Setup != "configuring" || !networkdOperationalHasCarrier(st.Operational) {
+			delete(m.configuringSince, name)
+			delete(m.configuringLastRetry, name)
+			continue
+		}
+		if dhcpEnabled[name] {
+			delete(m.configuringSince, name)
+			delete(m.configuringLastRetry, name)
+			continue
+		}
+		since, seen := m.configuringSince[name]
+		if !seen || now.Before(since) {
+			if m.configuringSince == nil {
+				m.configuringSince = make(map[string]time.Time)
+			}
+			m.configuringSince[name] = now
+			continue
+		}
+		if now.Sub(since) < configuringStuckMinAge {
+			continue
+		}
+		if lastRetry, retried := m.configuringLastRetry[name]; retried {
+			if now.Before(lastRetry) {
+				delete(m.configuringLastRetry, name)
+			} else if now.Sub(lastRetry) < configuringRetryCooldown {
+				continue
+			}
+		}
+		stuck[name] = true
+	}
+	return stuck
+}
+
+// resetConfiguringStateOnFullPass clears stale configuring observation state
+// when Apply falls back to a full reconfigure pass (debt, external reload, or
+// link-state query failure) so a link just reconfigured starts a fresh dwell
+// window on subsequent narrowed passes.
+func (m *Manager) resetConfiguringStateOnFullPass(eligible, changedIfaces map[string]bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for name := range m.configuringSince {
+		delete(m.configuringSince, name)
+	}
+	for name := range m.configuringLastRetry {
+		if !eligible[name] || changedIfaces[name] {
+			delete(m.configuringLastRetry, name)
+		}
+	}
+}
+
+// recordConfiguringReconfigured clears configuringSince for reconfigured or
+// absent links and stamps configuringLastRetry for links retried specifically
+// by the #18615 stuck-configuring discriminator.
+func (m *Manager) recordConfiguringReconfigured(attempted, absent []string, stuckConfiguring map[string]bool, now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, name := range absent {
+		delete(m.configuringSince, name)
+		delete(m.configuringLastRetry, name)
+	}
+	for _, name := range attempted {
+		delete(m.configuringSince, name)
+		if stuckConfiguring[name] {
+			if m.configuringLastRetry == nil {
+				m.configuringLastRetry = make(map[string]time.Time)
+			}
+			m.configuringLastRetry[name] = now
+		}
 	}
 }
 

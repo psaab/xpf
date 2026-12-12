@@ -248,6 +248,56 @@ fi
 `)
 }
 
+// stuckConfiguringProbeScript18615 returns the exact script the #18615
+// stuck-configuring recovery netns probe executes. It boots real udevd and
+// real systemd-networkd inside an isolated PID+mount+net namespace, creates a
+// healthy link (fxp0), a carrier-less link (ge0), and a carrier-present link
+// whose static IPv6 address hits a real DAD conflict against its veth peer
+// (c3), then runs the compiled Go test helper against real networkctl.
+func stuckConfiguringProbeScript18615() string {
+	return netnsProbeScript17857(`
+mount -t sysfs sysfs /sys
+mount -t tmpfs tmpfs /run
+mount -t tmpfs tmpfs /etc/systemd/network
+mkdir -p /run/systemd/network
+cat > /etc/systemd/network/50-c4-dhcp.network <<'EOF'
+[Match]
+Name=c4
+
+[Link]
+RequiredForOnline=no
+
+[Network]
+DHCP=yes
+EOF
+`+netnsProbeDaemons17857+`
+udevadm trigger --subsystem-match=net --action=add || true
+udevadm settle --timeout=5 || true
+sleep 1
+`, `
+ip link set lo up
+ip link add fxp0 type veth peer name fxp0-p
+ip link set fxp0 up
+ip link set fxp0-p up
+ip link add ge0 type veth peer name ge0-p
+ip link set ge0 up
+ip link add c3 type veth peer name c3-p
+ip link set c3 up
+ip link set c3-p up
+ip -6 addr add 2001:db8:99::1/64 dev c3-p nodad
+ip link add c4 type veth peer name c4-p
+ip link set c4 up
+ip link set c4-p up
+fail=0
+if ! XPF_NETNS_18615_HELPER=1 "$XPF_NETNS_18615_TESTBIN" -test.v -test.run='^TestStuckConfiguringHelperNetns18615$'; then
+  networkctl --no-pager list || true
+  networkctl --no-pager status c3 || true
+  cat /probe-nets/networkd.log || true
+  fail=1
+fi
+`)
+}
+
 // TestNetnsProbeCleanupIsScoped17857 is the fail-on-revert guard for
 // the host safety of the real-systemd netns probes (#17857): it reds
 // if any probe regresses to host-wide process termination — a
@@ -285,9 +335,10 @@ func TestNetnsProbeCleanupIsScoped17857(t *testing.T) {
 	}
 
 	for name, script := range map[string]string{
-		"parity16797":     parityProbeScript16797(),
-		"survival14594":   dhcpSurvivalProbeScript14594(),
-		"waitOnline19356": waitOnlineProbeScript19356(),
+		"parity16797":           parityProbeScript16797(),
+		"survival14594":         dhcpSurvivalProbeScript14594(),
+		"waitOnline19356":       waitOnlineProbeScript19356(),
+		"stuckConfiguring18615": stuckConfiguringProbeScript18615(),
 	} {
 		for _, forbidden := range []string{"pkill", "killall"} {
 			if strings.Contains(script, forbidden) {

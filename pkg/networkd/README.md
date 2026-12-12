@@ -178,11 +178,33 @@ Triggers `networkctl reload` only when files actually changed.
   query that errors or cannot be parsed falls back to the full pass. The Info
   line `networkd reconfiguring interfaces` names the set and whether it was the
   full one. The query runs with `SYSTEMD_COLORS=0` and the parser refuses a
-  row carrying an escape, so a coloured `failed` cell cannot read as "not
-  failed". Residual: a link stuck in `configuring` is not retried (#18615);
-  `configuring` is deliberately not in the set, because a DHCP link waiting
-  for a lease reads `configuring` and would churn. Cells: `keep_master_18597_test.go` (unrelated commit, failed link,
-  query error, each of the three inherited-obligation terms).
+  row carrying an escape, so a coloured `failed` or `configuring` cell cannot
+  be misread.
+  **Stuck-`configuring` discriminator (#18615):** the same single `networkctl
+  list` parse reads both `OPERATIONAL` and `SETUP` (zero extra forks, zero
+  private `/run/systemd/netif/links` parsing). An eligible managed link
+  (`!Unmanaged && !Disable && BondMaster == ""`) observed in carrier-present
+  `SETUP=configuring` (`OPERATIONAL` not in `{off, no-carrier, dormant,
+  missing}`) is retried on an unrelated commit only when ALL of the following
+  hold: (1) it has been observed in carrier-present `configuring` across an
+  interval `>= configuringStuckMinAge` (`30s`, pure observation — `configuringSince`
+  is never speculatively seeded at reconfigure time and clears whenever the
+  link leaves carrier-present `configuring`, is removed from the managed set,
+  or is reconfigured, preventing stale-timestamp false positives across healthy
+  intervals and skipping ~1-2s IPv6 DAD setup); (2) at least
+  `configuringRetryCooldown` (`60s`) has elapsed since its last
+  stuck-`configuring` retry, preventing churn across rapid unrelated commits on
+  persistently failing links; and (3) its managed `.network` file on disk does
+  not enable systemd-networkd's own DHCP client (`[Network] DHCP=yes|ipv4|ipv6`,
+  checked defensively via `networkFileEnablesDHCP`, fail-safe on read error;
+  xpf's `generateNetwork` never emits `DHCP=yes` because xpfd runs daemon-side
+  `pkg/dhcp`). Unplugged carrier-less static/HA links (`no-carrier` +
+  `configuring`) are never retried. A successful stuck-`configuring` retry
+  leaves no `#4954` debt; a failed retry records `#4954` per-name debt as usual.
+  Cells: `keep_master_18597_test.go` (unrelated commit, failed link, query
+  error, each of the three inherited-obligation terms) and
+  `stuck_configuring_18615_test.go` (unit discriminator matrix + real
+  `systemd-networkd` isolated netns probe).
 - **Enabled VRF rows with `KeepMaster=yes` need explicit
   `LinkLocalAddressing=ipv6` (#18597).** systemd.network(5): with
   `KeepMaster=` enabled, the `LinkLocalAddressing=` default becomes `no`.
