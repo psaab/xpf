@@ -13,6 +13,7 @@ var apiConfigInjectionSeams9443 = map[string]string{
 	"ListenFunc":     "nil selects net.Listen (#5866)",
 	"PeerLookupFn":   "nil selects pkg/authz's kernel peer lookup (#5278)",
 	"PeerLocalityFn": "nil selects the fresh local-address enumeration",
+	"NICStatsFn":     "nil selects nicstats.Read (#19588)",
 }
 
 // #9443: the daemon built api.Config inline in startHTTPServer, which no test

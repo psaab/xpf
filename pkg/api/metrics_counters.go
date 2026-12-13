@@ -528,6 +528,44 @@ func (c *xpfCollector) emitInterfaceCounterReadErrors(ch chan<- prometheus.Metri
 		float64(c.interfaceCounterReadErrors.Load()))
 }
 
+// collectInterfaceHWDrops emits normalized ETHTOOL_GSTATS hardware drop
+// counters (xpf_interface_hw_drops_total) for configured interfaces whose NIC
+// driver exposes them (#19588). Control-plane ioctl only; zero dataplane impact.
+func (c *xpfCollector) collectInterfaceHWDrops(ch chan<- prometheus.Metric) {
+	cfg := c.deps.activeConfig()
+	if cfg == nil {
+		return
+	}
+	ifMap := allInterfaceNames(cfg)
+	names := make([]string, 0, len(ifMap))
+	for ifName := range ifMap {
+		names = append(names, ifName)
+	}
+	sort.Strings(names)
+	seenKernel := make(map[string]bool)
+	for _, ifName := range names {
+		kernel := cfg.ResolveKernelIfName(ifName)
+		if kernel == "" || seenKernel[kernel] {
+			continue
+		}
+		seenKernel[kernel] = true
+		hw := c.deps.readNICStats(kernel)
+		if !hw.Supported {
+			continue
+		}
+		c.emitConstMetric(ch, c.ifaceHWDropsTotal, prometheus.CounterValue,
+			float64(hw.RxOutOfBuffer), ifName, hw.Driver, "rx_out_of_buffer")
+		c.emitConstMetric(ch, c.ifaceHWDropsTotal, prometheus.CounterValue,
+			float64(hw.RxDiscardsPhy), ifName, hw.Driver, "rx_discards_phy")
+		c.emitConstMetric(ch, c.ifaceHWDropsTotal, prometheus.CounterValue,
+			float64(hw.RxMissedErrors), ifName, hw.Driver, "rx_missed_errors")
+		c.emitConstMetric(ch, c.ifaceHWDropsTotal, prometheus.CounterValue,
+			float64(hw.RxCRCErrors), ifName, hw.Driver, "rx_crc_errors")
+		c.emitConstMetric(ch, c.ifaceHWDropsTotal, prometheus.CounterValue,
+			float64(hw.TxDropped), ifName, hw.Driver, "tx_dropped")
+	}
+}
+
 func (c *xpfCollector) collectInterfaceCounters(ch chan<- prometheus.Metric, dp apiRuntimeDataPlane) {
 	cfg := c.deps.activeConfig()
 	if cfg == nil {

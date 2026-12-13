@@ -99,6 +99,7 @@ var restRouteCommand = map[string]string{
 	"GET /api/v1/security/vrrp":                        "show vrrp",
 	"GET /api/v1/interfaces":                           "show interfaces",
 	"GET /api/v1/interfaces/detail":                    "show interfaces detail",
+	"GET /api/v1/rates":                                "show interfaces rates",
 	"GET /api/v1/dhcp/leases":                          "show dhcp leases",
 	"GET /api/v1/dhcp/identifiers":                     "show dhcp client-identifier",
 	"GET /api/v1/routes":                               "show route",
@@ -123,6 +124,7 @@ var restRouteCommand = map[string]string{
 	"POST /api/v1/diagnostics/ping":        "ping",
 	"POST /api/v1/diagnostics/traceroute":  "traceroute",
 	"POST /api/v1/config/diff":             "show configuration",
+	"POST /api/v1/flows/export/test":       "request services flow-monitoring test-export",
 }
 
 // restRoutesNoCommand names every OTHER registered route with the REASON it has
@@ -136,8 +138,10 @@ var restRouteCommand = map[string]string{
 // exemption. The coarse permission bits and, for the config routes, the
 // *-configuration regexes still apply on their own paths.
 var restRoutesNoCommand = map[string]string{
-	"GET /health":  "unauthenticated liveness probe; the auth gate exempts it unconditionally, so there is no principal to charge",
-	"GET /metrics": "Prometheus exposition, not an operational command; on credential-gated legs readAuthz charges the coarse PermView bit (#16727), and it carries no canonical command to charge here",
+	"GET /health":        "unauthenticated liveness probe; the auth gate exempts it unconditionally, so there is no principal to charge",
+	"GET /metrics":       "Prometheus exposition, not an operational command; on credential-gated legs readAuthz charges the coarse PermView bit (#16727), and it carries no canonical command to charge here",
+	"GET /{$}":           "embedded read-only Web UI HTML shell; governed by coarse PermView while all /api/v1/* data fetches enforce operational command regexes (#19588)",
+	"GET /static/{file}": "embedded read-only Web UI static asset; governed by coarse PermView while all /api/v1/* data fetches enforce operational command regexes (#19588)",
 
 	// SESSION PLUMBING, NOT COMMANDS (#15077). The REST twins of the
 	// gRPC plumbing probes: daemon liveness/cluster facts and
@@ -215,6 +219,8 @@ var restRoutesNoCommand = map[string]string{
 var restNoCommandExempt14146 = map[string]bool{
 	"GET /health":                          true,
 	"GET /metrics":                         true,
+	"GET /{$}":                             true,
+	"GET /static/{file}":                   true,
 	"GET /api/v1/status":                   true,
 	"GET /api/v1/config/status":            true,
 	"POST /api/v1/config/set":              true,

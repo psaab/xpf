@@ -149,6 +149,7 @@ func TestRestrictedClassControls14146(t *testing.T) {
 func TestNoCommandExemptSetIsExactlyTheOtherFamily14146(t *testing.T) {
 	want := map[string]bool{
 		"GET /health": true, "GET /metrics": true,
+		"GET /{$}": true, "GET /static/{file}": true,
 		"GET /api/v1/status": true, "GET /api/v1/config/status": true,
 		"POST /api/v1/config/set": true, "POST /api/v1/config/delete": true,
 		"POST /api/v1/config/deactivate": true, "POST /api/v1/config/activate": true,

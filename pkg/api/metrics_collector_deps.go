@@ -15,6 +15,7 @@ import (
 	"github.com/psaab/xpf/pkg/fwdstatus"
 	"github.com/psaab/xpf/pkg/ipmon"
 	"github.com/psaab/xpf/pkg/logging"
+	"github.com/psaab/xpf/pkg/nicstats"
 	"github.com/psaab/xpf/pkg/sysservices"
 )
 
@@ -109,6 +110,14 @@ type collectorDeps struct {
 	rpmPinFailedFn                       func() float64
 	clusterRGMonitorFailuresFn           func() []cluster.GroupMonitorFailures
 	clusterGARPBurstSendErrorsFn         func() uint64
+	nicStatsFn                           func(string) nicstats.HWDrops
+}
+
+func (d collectorDeps) readNICStats(ifname string) nicstats.HWDrops {
+	if d.nicStatsFn != nil {
+		return d.nicStatsFn(ifname)
+	}
+	return nicstats.Read(ifname)
 }
 
 // activeConfig returns the store's active config, or nil when no store is
@@ -196,5 +205,6 @@ func collectorDepsFromServer(srv *Server) collectorDeps {
 		rpmPinFailedFn:                       srv.rpmPinFailedFn,
 		clusterRGMonitorFailuresFn:           srv.clusterRGMonitorFailuresFn,
 		clusterGARPBurstSendErrorsFn:         srv.clusterGARPBurstSendErrorsFn,
+		nicStatsFn:                           srv.nicStatsFn,
 	}
 }

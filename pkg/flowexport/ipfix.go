@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/binary"
 	"net"
+	"sort"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/psaab/xpf/pkg/logging"
 )
@@ -25,18 +27,28 @@ const (
 	ipfixDestinationIPv4Address   = 12
 	ipfixDestIPv4PrefixLength     = 13 // #2866 dstMask (IE 13), unsigned8
 	ipfixEgressInterface          = 14 // #2749 egressInterface (IE 14), unsigned32
+	ipfixIPNextHopIPv4Address     = 15 // #19588 ipNextHopIPv4Address (IE 15), ipv4Address
+	ipfixBGPSourceASNumber        = 16 // #19588 bgpSourceAsNumber (IE 16), unsigned32
+	ipfixBGPDestinationASNumber   = 17 // #19588 bgpDestinationAsNumber (IE 17), unsigned32
 	ipfixSourceIPv6Address        = 27
 	ipfixDestinationIPv6Address   = 28
-	ipfixSourceIPv6PrefixLength   = 29 // #2866 srcMask v6 (IE 29), unsigned8
-	ipfixDestIPv6PrefixLength     = 30 // #2866 dstMask v6 (IE 30), unsigned8
-	ipfixFlowDirection            = 61 // #3270 flowDirection (IE 61), unsigned8
+	ipfixSourceIPv6PrefixLength   = 29  // #2866 srcMask v6 (IE 29), unsigned8
+	ipfixDestIPv6PrefixLength     = 30  // #2866 dstMask v6 (IE 30), unsigned8
+	ipfixFlowDirection            = 61  // #3270 flowDirection (IE 61), unsigned8
+	ipfixIPNextHopIPv6Address     = 62  // #19588 ipNextHopIPv6Address (IE 62), ipv6Address
+	ipfixInterfaceName            = 82  // #19588 interfaceName (IE 82), string (32B fixed in Options Template)
+	ipfixApplicationID            = 95  // #19588 applicationId (IE 95), octetArray (4B RFC 6759 engine+selector)
+	ipfixApplicationName          = 96  // #19588 applicationName (IE 96), string (32B fixed, NUL-padded)
+	ipfixFlowEndReason            = 136 // #19588 flowEndReason (IE 136), unsigned8
 	ipfixFlowStartMilliseconds    = 152
 	ipfixFlowEndMilliseconds      = 153
 	// #2749: ipClassOfService (5), tcpControlBits (6), ingressInterface (10) and
 	// egressInterface (14) are advertised with real values. #3270: flowDirection
 	// (61) is advertised conditionally (opt-in `export-extension flow-dir`),
 	// populated from the per-zone sampling-direction.
-	// ipfixApplicationId (95) is reserved for a future app-id record field.
+	// #19588: metadata enrichment IEs (next-hop 15/62, BGP ASNs 16/17,
+	// interfaceName 82 Options Template, applicationId 95, applicationName 96,
+	// flowEndReason 136, firewallEvent 233, ingressVRFID 234).
 	// RFC 5103 post-NAT (translated) tuple elements. IPv4 addresses 225/226
 	// (ipv4Address, 4B); transport ports 227/228 (unsigned16, 2B), which are
 	// family-agnostic and reused for IPv6. IPv6 addresses 281/282
@@ -46,6 +58,8 @@ const (
 	ipfixPostNatDestinationIPv4Address = 226
 	ipfixPostNapatSourceTransportPort  = 227
 	ipfixPostNapatDestTransportPort    = 228
+	ipfixFirewallEvent                 = 233 // #19588 firewallEvent (IE 233), unsigned8
+	ipfixIngressVRFID                  = 234 // #19588 ingressVRFID (IE 234), unsigned32
 	ipfixPostNatSourceIPv6Address      = 281
 	ipfixPostNatDestinationIPv6Address = 282
 	// #3746: RFC 5103 biflow reverse counters. The reverse of an IANA IE is
@@ -116,6 +130,31 @@ const (
 	// Data set IDs >= 256
 )
 
+// IANA flowEndReason (IE 136, RFC 5102 §5.11.1) values (#19588).
+const (
+	FlowEndReasonIdle            uint8 = 1 // idle timeout
+	FlowEndReasonActive          uint8 = 2 // active timeout
+	FlowEndReasonEndOfFlow       uint8 = 3 // end of flow detected (FIN/RST/close)
+	FlowEndReasonForcedEnd       uint8 = 4 // forced end (admin/clear/test)
+	FlowEndReasonLackOfResources uint8 = 5 // lack of resources (table eviction)
+)
+
+// IANA firewallEvent (IE 233) values (#19588).
+const (
+	FirewallEventIgnore      uint8 = 0
+	FirewallEventFlowCreated uint8 = 1
+	FirewallEventFlowDeleted uint8 = 2
+	FirewallEventFlowDenied  uint8 = 3
+	FirewallEventFlowAlert   uint8 = 4
+	FirewallEventFlowUpdate  uint8 = 5
+)
+
+// Fixed string widths for RFC 7011 §6.1.6 NUL-padded IPFIX string IEs (#19588).
+const (
+	ipfixInterfaceNameLen   = 32
+	ipfixApplicationNameLen = 32
+)
+
 // IPFIX template IDs.
 const (
 	ipfixTemplateIDv4 = 256
@@ -124,6 +163,9 @@ const (
 	// template IDs so a collector never confuses the options record with a
 	// flow record.
 	ipfixOptionsTemplateIDSampler = 258
+	// #19588: the interface-name Options Template ID mapping ingressInterface
+	// (IE 10, scope) to interfaceName (IE 82, 32B string).
+	ipfixOptionsTemplateIDIfNames = 259
 )
 
 // ipfixField defines a template field. enterprise is 0 for a standard IANA
@@ -189,6 +231,17 @@ var ipfixTemplateV4 = []ipfixField{
 	// template, so each occupies an 8-byte field specifier in the Template Set.
 	{ipfixReversePacketDeltaCount, 8, ipfixReversePEN},
 	{ipfixReverseOctetDeltaCount, 8, ipfixReversePEN},
+	// #19588: RFC 5102 / RFC 6759 metadata enrichment block (next-hop, BGP
+	// ASNs, VRF ID, flowEndReason, firewallEvent, applicationId/Name), placed
+	// before the conditional flowDirection and trailing post-NAT tuple (#2526).
+	{ipfixIPNextHopIPv4Address, 4, 0},
+	{ipfixBGPSourceASNumber, 4, 0},
+	{ipfixBGPDestinationASNumber, 4, 0},
+	{ipfixIngressVRFID, 4, 0},
+	{ipfixFlowEndReason, 1, 0},
+	{ipfixFirewallEvent, 1, 0},
+	{ipfixApplicationID, 4, 0},
+	{ipfixApplicationName, ipfixApplicationNameLen, 0},
 	// #2526: post-NAT (translated) tuple, appended last.
 	{ipfixPostNatSourceIPv4Address, 4, 0},
 	{ipfixPostNatDestinationIPv4Address, 4, 0},
@@ -222,6 +275,16 @@ var ipfixTemplateV6 = []ipfixField{
 	// trailer here.
 	{ipfixReversePacketDeltaCount, 8, ipfixReversePEN},
 	{ipfixReverseOctetDeltaCount, 8, ipfixReversePEN},
+	// #19588: RFC 5102 / RFC 6759 metadata enrichment block (IPv6 next-hop
+	// IE 62 is 16B). Placed before conditional flowDirection and post-NAT.
+	{ipfixIPNextHopIPv6Address, 16, 0},
+	{ipfixBGPSourceASNumber, 4, 0},
+	{ipfixBGPDestinationASNumber, 4, 0},
+	{ipfixIngressVRFID, 4, 0},
+	{ipfixFlowEndReason, 1, 0},
+	{ipfixFirewallEvent, 1, 0},
+	{ipfixApplicationID, 4, 0},
+	{ipfixApplicationName, ipfixApplicationNameLen, 0},
 	// #2526: post-NAT (translated) tuple, appended last. v6 addresses use the
 	// 16-byte RFC 8158 elements; ports reuse the family-agnostic 227/228.
 	{ipfixPostNatSourceIPv6Address, 16, 0},
@@ -237,11 +300,12 @@ var ipfixTemplateV6 = []ipfixField{
 // real value → 61. #2866 added srcMask+dstMask (IE 9/13, 1B each) → 63.
 // #2749 re-added ipClassOfService(1)+tcpControlBits(2)+egressInterface(4) = 7
 // with real values → 70. #3746 added the RFC 5103 biflow reverse counters
-// (reversePacketDeltaCount + reverseOctetDeltaCount, 8B each) → 86. The
-// enterprise IEs are 8-byte DATA values (only their Template Set field
-// specifiers are wider).
-// 4+4+2+2+1+8+8+8+8 + 1+1 + 4 + 1+2+4 + 8+8 + 4+4+2+2 = 86
-const ipfixRecordSizeV4 = 86
+// (reversePacketDeltaCount + reverseOctetDeltaCount, 8B each) → 86.
+// #19588 added metadata enrichment: nextHopV4(4) + srcAS(4) + dstAS(4) +
+// ingressVRFID(4) + flowEndReason(1) + firewallEvent(1) + applicationId(4) +
+// applicationName(32) = 54 → 140.
+// 4+4+2+2+1+8+8+8+8 + 1+1 + 4 + 1+2+4 + 8+8 + 4+4+4+4+1+1+4+32 + 4+4+2+2 = 140
+const ipfixRecordSizeV4 = 140
 
 // ipfixRecordSizeV6 is the byte size of a single IPv6 IPFIX data record.
 // #2613 dropped the same 12 unpopulated bytes from the former 117. pre-NAT
@@ -251,8 +315,11 @@ const ipfixRecordSizeV4 = 86
 // #2749 re-added ipClassOfService(1)+tcpControlBits(2)+egressInterface(4) = 7
 // with real values → 118. #3746 added the RFC 5103 biflow reverse counters
 // (8B each) → 134.
-// 16+16+2+2+1+8+8+8+8 + 1+1 + 4 + 1+2+4 + 8+8 + 16+16+2+2 = 134
-const ipfixRecordSizeV6 = 134
+// #19588 added metadata enrichment: nextHopV6(16) + srcAS(4) + dstAS(4) +
+// ingressVRFID(4) + flowEndReason(1) + firewallEvent(1) + applicationId(4) +
+// applicationName(32) = 66 → 200.
+// 16+16+2+2+1+8+8+8+8 + 1+1 + 4 + 1+2+4 + 8+8 + 16+4+4+4+1+1+4+32 + 16+16+2+2 = 200
+const ipfixRecordSizeV6 = 200
 
 // ipfixRecordSizeV4 / V6 must equal the sum of their (base) template field
 // lengths. A drift between the template (what the collector parses) and the
@@ -276,12 +343,13 @@ func ipfixSumLen(fs []ipfixField) int {
 }
 
 // ipfixSpliceFlowDir returns base with a {ipfixFlowDirection,1} field inserted
-// before the trailing post-NAT block (first IE >= ipfixPostNatSourceIPv4Address),
-// keeping the #2526 post-NAT trailer last. base is not mutated.
+// immediately before the trailing post-NAT block (ipfixPostNatSourceIPv4Address
+// or ipfixPostNatSourceIPv6Address), keeping the #2526 post-NAT trailer last.
+// base is not mutated.
 func ipfixSpliceFlowDir(base []ipfixField) []ipfixField {
 	idx := len(base)
 	for i, f := range base {
-		if f.elementID >= ipfixPostNatSourceIPv4Address {
+		if f.elementID == ipfixPostNatSourceIPv4Address || f.elementID == ipfixPostNatSourceIPv6Address {
 			idx = i
 			break
 		}
@@ -528,6 +596,94 @@ func encodeIPFIXOptionsSamplerDataSet(odid uint32, samplingRate int) []byte {
 	return b
 }
 
+// #19588: Interface-Name Options Template scope + option fields (RFC 7011 §3.4.2.2).
+// Maps ingressInterface (IE 10, scope, 4B) to interfaceName (IE 82, 32B NUL-padded).
+var (
+	ipfixOptionsIfNameScope = []ipfixField{
+		{ipfixIngressInterface, 4, 0},
+	}
+	ipfixOptionsIfNameFields = []ipfixField{
+		{ipfixInterfaceName, ipfixInterfaceNameLen, 0},
+	}
+)
+
+// ipfixOptionsIfNameRecordSize is the byte size of one Interface-Name Options
+// Data Record: ingressInterface(4) + interfaceName(32) = 36.
+const ipfixOptionsIfNameRecordSize = 36
+
+var _ = func() struct{} {
+	if ipfixSumLen(ipfixOptionsIfNameScope)+ipfixSumLen(ipfixOptionsIfNameFields) != ipfixOptionsIfNameRecordSize {
+		panic("ipfixOptionsIfNameRecordSize != sum(scope+option fields)")
+	}
+	return struct{}{}
+}()
+
+// encodeIPFIXIfNameOptionsTemplateSet builds the Interface-Name Options Template
+// Set (Set ID 3, Template ID 259, RFC 7011 §3.4.2.2).
+func encodeIPFIXIfNameOptionsTemplateSet() []byte {
+	scope := ipfixOptionsIfNameScope
+	opts := ipfixOptionsIfNameFields
+	totalLen := 4 + 6 + ipfixFieldSpecsLen(scope) + ipfixFieldSpecsLen(opts)
+
+	b := make([]byte, totalLen)
+	off := 0
+
+	binary.BigEndian.PutUint16(b[off:off+2], ipfixSetIDOptionsTemplate)
+	binary.BigEndian.PutUint16(b[off+2:off+4], uint16(totalLen))
+	off += 4
+
+	binary.BigEndian.PutUint16(b[off:off+2], ipfixOptionsTemplateIDIfNames)
+	binary.BigEndian.PutUint16(b[off+2:off+4], uint16(len(scope)+len(opts)))
+	binary.BigEndian.PutUint16(b[off+4:off+6], uint16(len(scope)))
+	off += 6
+
+	for _, f := range scope {
+		off = encodeIPFIXFieldSpec(b, off, f)
+	}
+	for _, f := range opts {
+		off = encodeIPFIXFieldSpec(b, off, f)
+	}
+	return b
+}
+
+// encodeIPFIXIfNameOptionsDataSet builds an IPFIX Options Data Set (Set ID 259)
+// carrying one (ingressInterface, interfaceName) record per mapping.
+func encodeIPFIXIfNameOptionsDataSet(mappings []InterfaceNameMapping) []byte {
+	if len(mappings) == 0 {
+		return nil
+	}
+	totalLen := 4 + len(mappings)*ipfixOptionsIfNameRecordSize
+	b := make([]byte, totalLen)
+	off := 0
+
+	binary.BigEndian.PutUint16(b[off:off+2], ipfixOptionsTemplateIDIfNames)
+	binary.BigEndian.PutUint16(b[off+2:off+4], uint16(totalLen))
+	off += 4
+
+	for _, m := range mappings {
+		binary.BigEndian.PutUint32(b[off:off+4], m.IfIndex)
+		off += 4
+		writeFixedIPFIXString(b[off:off+ipfixInterfaceNameLen], m.Name)
+		off += ipfixInterfaceNameLen
+	}
+	return b
+}
+
+// writeFixedIPFIXString writes s into dst (truncating at a valid UTF-8 rune
+// boundary if longer than len(dst)) and NUL-pads any trailing bytes
+// (RFC 7011 §6.1.6).
+func writeFixedIPFIXString(dst []byte, s string) {
+	if len(s) > len(dst) {
+		n := len(dst)
+		for n > 0 && !utf8.RuneStart(s[n]) {
+			n--
+		}
+		s = s[:n]
+	}
+	copied := copy(dst, s)
+	clear(dst[copied:])
+}
+
 // encodeIPFIXDataSet builds an IPFIX data set from a batch of records with the
 // base (flow-dir absent) layout. Retained for callers/tests.
 func encodeIPFIXDataSet(records []FlowRecord) []byte {
@@ -635,6 +791,27 @@ func encodeIPFIXRecordV4(b []byte, off int, r FlowRecord, includeDir bool) int {
 	off += 8
 	binary.BigEndian.PutUint64(b[off:off+8], r.RevBytes)
 	off += 8
+	// #19588: RFC 5102 / RFC 6759 metadata enrichment block.
+	nh4 := r.NextHopIP.To4()
+	if nh4 == nil {
+		nh4 = net.IPv4zero.To4()
+	}
+	copy(b[off:off+4], nh4)
+	off += 4
+	binary.BigEndian.PutUint32(b[off:off+4], r.SrcAS)
+	off += 4
+	binary.BigEndian.PutUint32(b[off:off+4], r.DstAS)
+	off += 4
+	binary.BigEndian.PutUint32(b[off:off+4], r.IngressVRFID)
+	off += 4
+	b[off] = r.FlowEndReason
+	off++
+	b[off] = r.FirewallEvent
+	off++
+	binary.BigEndian.PutUint32(b[off:off+4], r.ApplicationID)
+	off += 4
+	writeFixedIPFIXString(b[off:off+ipfixApplicationNameLen], r.ApplicationName)
+	off += ipfixApplicationNameLen
 	// #3270: flowDirection (IE 61, unsigned8) — 0 ingress / 1 egress, derived
 	// from the per-zone sampling-direction. Written only when the template
 	// advertises it (includeDir), before the post-NAT trailer.
@@ -712,6 +889,27 @@ func encodeIPFIXRecordV6(b []byte, off int, r FlowRecord, includeDir bool) int {
 	off += 8
 	binary.BigEndian.PutUint64(b[off:off+8], r.RevBytes)
 	off += 8
+	// #19588: RFC 5102 / RFC 6759 metadata enrichment block (IPv6 next-hop 16B).
+	nh16 := r.NextHopIP.To16()
+	if nh16 == nil {
+		nh16 = net.IPv6zero
+	}
+	copy(b[off:off+16], nh16)
+	off += 16
+	binary.BigEndian.PutUint32(b[off:off+4], r.SrcAS)
+	off += 4
+	binary.BigEndian.PutUint32(b[off:off+4], r.DstAS)
+	off += 4
+	binary.BigEndian.PutUint32(b[off:off+4], r.IngressVRFID)
+	off += 4
+	b[off] = r.FlowEndReason
+	off++
+	b[off] = r.FirewallEvent
+	off++
+	binary.BigEndian.PutUint32(b[off:off+4], r.ApplicationID)
+	off += 4
+	writeFixedIPFIXString(b[off:off+ipfixApplicationNameLen], r.ApplicationName)
+	off += ipfixApplicationNameLen
 	// #3270: flowDirection (IE 61, unsigned8) — see encodeIPFIXRecordV4.
 	if includeDir {
 		b[off] = r.Direction
@@ -762,9 +960,19 @@ type IPFIXExporter struct {
 	emitSampler        bool
 	optionsTemplateSet []byte
 	optionsDataSet     []byte
+	// #19588: periodic Interface-Name Options Template (Set ID 3, Template ID
+	// 259) + Options Data Records mapping ingressInterface (IE 10) ->
+	// interfaceName (IE 82). Precomputed template bytes; data records are built
+	// from ifNameProvider on each template refresh and interface change.
+	ifNameOptionsTemplateSet []byte
+	ifNameProvider           func() []InterfaceNameMapping
 
-	mu  sync.Mutex
-	seq uint32 // cumulative data record count (RFC 7011); template msgs do not advance it
+	// sendMu serializes packet sequence assignment + wire transmission across
+	// Run(), TestExport(), and SendIfNameOptions() so concurrent callers cannot
+	// emit out-of-order IPFIX sequence numbers (#19588).
+	sendMu sync.Mutex
+	mu     sync.Mutex
+	seq    uint32 // cumulative data record count (RFC 7011); template msgs do not advance it
 }
 
 // NewIPFIXExporter creates a new IPFIX exporter. cfg is held by pointer
@@ -778,12 +986,15 @@ func NewIPFIXExporter(cfg *ExportConfig) (*IPFIXExporter, error) {
 	// config-synced. Also the scope value of the #3748 sampler record.
 	sourceID := stableExporterID("ipfix", cfg.InstanceName, cfg.TemplateName, cfg.GroupIsV6)
 	e := &IPFIXExporter{
-		cfg:         cfg,
-		sourceID:    sourceID,
-		includeDir:  cfg.IncludeFlowDir,
-		templateSet: encodeIPFIXTemplateSetDir(cfg.IncludeFlowDir),
+		cfg:                      cfg,
+		sourceID:                 sourceID,
+		includeDir:               cfg.IncludeFlowDir,
+		templateSet:              encodeIPFIXTemplateSetDir(cfg.IncludeFlowDir),
+		ifNameOptionsTemplateSet: encodeIPFIXIfNameOptionsTemplateSet(),
+		ifNameProvider:           cfg.IfNameProvider,
 	}
 	e.MaskResolver = NewRouteMaskResolver(0)
+	e.MetadataEnricher = cfg.MetadataEnricher
 	e.exporterCore.cfg = cfg
 	e.tracker = NewFlowTracker(cfg.FlowActiveTimeout, cfg.FlowInactiveTimeout)
 
@@ -871,6 +1082,12 @@ func (e *IPFIXExporter) AbsorbSampledInto(dst *IPFIXExporter) {
 }
 
 func (e *IPFIXExporter) sendTemplates() {
+	e.sendMu.Lock()
+	defer e.sendMu.Unlock()
+	if e.conns == nil {
+		return
+	}
+
 	// RFC 7011 §3.1 / §10.3.2: the IPFIX Sequence Number is the cumulative
 	// count of Data Records sent in all prior Messages for this Observation
 	// Domain (the value of the NEXT Data Record's sequence). A Message that
@@ -901,8 +1118,127 @@ func (e *IPFIXExporter) sendTemplates() {
 	// #3748: on the same refresh cadence, advertise the 1-in-N sampling
 	// configuration (Options Template + Options Data Record) for sampled groups.
 	if e.emitSampler {
-		e.sendSamplerOptions()
+		e.sendSamplerOptionsLocked()
 	}
+
+	// #19588: on the same refresh cadence, emit the Interface-Name Options
+	// Template + Data Records mapping (ingressInterface IE 10, interfaceName IE 82).
+	// Always invoked via sendIfNameOptionsLocked (which reads e.ifNameProvider
+	// under e.mu) to avoid an unlocked field read racing SetIfNameProvider.
+	e.sendIfNameOptionsLocked()
+}
+
+// SetIfNameProvider installs or replaces the interface-name lookup callback
+// used to emit periodic IPFIX Interface-Name Options Data Records (#19588).
+func (e *IPFIXExporter) SetIfNameProvider(fn func() []InterfaceNameMapping) {
+	e.mu.Lock()
+	e.ifNameProvider = fn
+	if len(e.ifNameOptionsTemplateSet) == 0 {
+		e.ifNameOptionsTemplateSet = encodeIPFIXIfNameOptionsTemplateSet()
+	}
+	e.mu.Unlock()
+}
+
+// SendIfNameOptions immediately emits the Interface-Name Options Template +
+// Data Records (e.g. on interface change or diagnostic trigger).
+func (e *IPFIXExporter) SendIfNameOptions() {
+	e.sendMu.Lock()
+	defer e.sendMu.Unlock()
+	e.sendIfNameOptionsLocked()
+}
+
+func (e *IPFIXExporter) sendIfNameOptionsLocked() {
+	if e.conns == nil {
+		return
+	}
+	e.mu.Lock()
+	provider := e.ifNameProvider
+	tmplSet := e.ifNameOptionsTemplateSet
+	e.mu.Unlock()
+	if provider == nil {
+		return
+	}
+	mappings := provider()
+	if len(mappings) == 0 {
+		return
+	}
+	if len(tmplSet) == 0 {
+		tmplSet = encodeIPFIXIfNameOptionsTemplateSet()
+	}
+	// Stable wire order by IfIndex.
+	sorted := make([]InterfaceNameMapping, len(mappings))
+	copy(sorted, mappings)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].IfIndex < sorted[j].IfIndex })
+
+	// Reserve 16B IPFIX header + options template set + 4B data set header.
+	maxPerMsg := (maxPayload - 16 - len(tmplSet) - 4) / ipfixOptionsIfNameRecordSize
+	if maxPerMsg < 1 {
+		maxPerMsg = 1
+	}
+
+	for i := 0; i < len(sorted); i += maxPerMsg {
+		end := i + maxPerMsg
+		if end > len(sorted) {
+			end = len(sorted)
+		}
+		chunk := sorted[i:end]
+		dataSet := encodeIPFIXIfNameOptionsDataSet(chunk)
+
+		body := make([]byte, 0, len(tmplSet)+len(dataSet))
+		body = append(body, tmplSet...)
+		body = append(body, dataSet...)
+
+		e.mu.Lock()
+		seq := e.seq
+		e.seq += uint32(len(chunk)) // each Options Data Record advances seq (RFC 7011 §3.1)
+		e.mu.Unlock()
+
+		now := time.Now()
+		hdr := ipfixHeader{
+			Version:        10,
+			Length:         uint16(16 + len(body)),
+			ExportTime:     uint32(now.Unix()),
+			SequenceNumber: seq,
+			ObservationID:  e.sourceID,
+		}
+		pkt := make([]byte, 16+len(body))
+		encodeIPFIXHeaderInto(pkt[:16], hdr)
+		copy(pkt[16:], body)
+		e.conns.writeAll(pkt, "ipfix interface-name options send failed")
+	}
+}
+
+// TestExport sends fresh IPFIX templates (including Options Templates) and a
+// synthetic RFC 5737/3849 test flow data record synchronously to all configured
+// collectors, returning the send status (#19588).
+func (e *IPFIXExporter) TestExport() TestExportResult {
+	res := TestExportResult{
+		Protocol: "ipfix",
+		Family:   "inet",
+	}
+	if e.cfg != nil {
+		res.Instance = e.cfg.InstanceName
+		res.Template = e.cfg.TemplateName
+		if e.cfg.GroupIsV6 {
+			res.Family = "inet6"
+		}
+	}
+	if e.conns != nil {
+		res.Collectors = len(e.conns.conns)
+	}
+	if res.Collectors == 0 {
+		res.Error = "no collectors configured"
+		return res
+	}
+	e.sendTemplates()
+	isV6 := e.cfg != nil && e.cfg.GroupIsV6
+	rec := syntheticTestRecord(isV6, time.Now())
+	if e.sendRecordsStatus([]FlowRecord{rec}) {
+		res.Sent = true
+	} else {
+		res.Error = "collector write failed"
+	}
+	return res
 }
 
 // sendSamplerOptions emits the sampler Options Template Set (Set ID 3, template
@@ -930,7 +1266,7 @@ func (e *IPFIXExporter) sendTemplates() {
 // message's header, then increment for the record it carries. A collector that
 // tracks sequence numbers counts this record too, so skipping the increment
 // would look like the loss #2609 fixed.
-func (e *IPFIXExporter) sendSamplerOptions() {
+func (e *IPFIXExporter) sendSamplerOptionsLocked() {
 	body := make([]byte, 0, len(e.optionsTemplateSet)+len(e.optionsDataSet))
 	body = append(body, e.optionsTemplateSet...)
 	body = append(body, e.optionsDataSet...)
@@ -967,9 +1303,16 @@ func (e *IPFIXExporter) flushBatches() {
 }
 
 func (e *IPFIXExporter) sendRecords(records []FlowRecord) {
-	if len(records) == 0 {
-		return
+	_ = e.sendRecordsStatus(records)
+}
+
+func (e *IPFIXExporter) sendRecordsStatus(records []FlowRecord) bool {
+	if len(records) == 0 || e.conns == nil {
+		return false
 	}
+
+	e.sendMu.Lock()
+	defer e.sendMu.Unlock()
 
 	isV6 := records[0].IsIPv6
 	var tmplID uint16
@@ -986,6 +1329,7 @@ func (e *IPFIXExporter) sendRecords(records []FlowRecord) {
 		maxRecords = 1
 	}
 
+	anySent := false
 	for i := 0; i < len(records); i += maxRecords {
 		end := i + maxRecords
 		if end > len(records) {
@@ -1014,6 +1358,8 @@ func (e *IPFIXExporter) sendRecords(records []FlowRecord) {
 		if e.conns.writeAll(pkt, "ipfix data send failed") {
 			e.exportedFlows.Add(uint64(len(batch)))
 			e.exportedPkts.Add(1)
+			anySent = true
 		}
 	}
+	return anySent
 }

@@ -59,6 +59,8 @@ func (c *CLI) handleRequest(args []string) error {
 		return c.handleRequestProtocols(args[1:])
 	case "security":
 		return c.handleRequestSecurity(args[1:])
+	case "services":
+		return c.handleRequestServices(args[1:])
 	case "system":
 		return c.handleRequestSystem(args[1:])
 	default:
@@ -157,5 +159,57 @@ func (c *CLI) handleRequestProtocols(args []string) error {
 		return nil
 	default:
 		return fmt.Errorf("unknown request protocols target: %s", args[0])
+	}
+}
+
+func (c *CLI) handleRequestServices(args []string) error {
+	if len(args) == 0 {
+		fmt.Println("request services:")
+		writeCompletionHelp(os.Stdout, treeHelpCandidates(operationalTree["request"].Children["services"].Children))
+		return nil
+	}
+	switch args[0] {
+	case "flow-monitoring":
+		if len(args) < 2 {
+			fmt.Println("request services flow-monitoring:")
+			writeCompletionHelp(os.Stdout, treeHelpCandidates(operationalTree["request"].Children["services"].Children["flow-monitoring"].Children))
+			return nil
+		}
+		if args[1] != "test-export" {
+			return fmt.Errorf("unknown request services flow-monitoring target: %s", args[1])
+		}
+		if len(args) > 2 {
+			return fmt.Errorf("unexpected argument %q for `request services flow-monitoring test-export`", args[2])
+		}
+		if c.flowExportTestFn == nil {
+			fmt.Println("No flow export collectors configured")
+			return nil
+		}
+		results, err := c.flowExportTestFn()
+		if err != nil {
+			return fmt.Errorf("flow test-export: %w", err)
+		}
+		if len(results) == 0 {
+			fmt.Println("No flow export collectors configured")
+			return nil
+		}
+		for _, r := range results {
+			status := "sent"
+			if !r.Sent {
+				status = "failed"
+				if r.Error != "" {
+					status += " (" + r.Error + ")"
+				}
+			}
+			inst := r.Instance
+			if inst == "" {
+				inst = "default"
+			}
+			fmt.Printf("Flow test-export: protocol=%s family=%s instance=%s collectors=%d status=%s\n",
+				r.Protocol, r.Family, inst, r.Collectors, status)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown request services target: %s", args[0])
 	}
 }

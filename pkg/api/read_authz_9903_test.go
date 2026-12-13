@@ -145,7 +145,7 @@ func classifyAPIReg9903(r apiReg9903) string {
 // unknowns to the mux, which 404s; the census is what makes that
 // pass-through unreachable for REGISTERED routes.)
 func apiExemptNonAPIRegistrations9903(path string) bool {
-	return path == "/health" || path == "/metrics"
+	return path == "/health" || path == "/metrics" || path == "/{$}" || path == "/static/{file}"
 }
 
 // TestAPIRegistrationCensusSeesEveryShape9903 proves the census improvement

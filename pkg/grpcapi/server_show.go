@@ -420,6 +420,15 @@ func (s *Server) showText(ctx context.Context, req *pb.ShowTextRequest) (*pb.Sho
 			return nil, err
 		}
 
+	case "interfaces-rates":
+		s.showInterfacesRates("", &buf)
+
+	case "interfaces-rates-1s":
+		s.showInterfacesRates("1s", &buf)
+
+	case "interfaces-rates-1m":
+		s.showInterfacesRates("1m", &buf)
+
 	case "interfaces-detail":
 		// #1043 Phase 6: case body extracted to server_show_interfaces_text.go
 		if err := s.showInterfacesDetail(cfg, req.Filter, &buf); err != nil {

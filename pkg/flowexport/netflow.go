@@ -601,7 +601,10 @@ type Exporter struct {
 	recSizeV6       int
 	templateFlowSet []byte
 
-	mu sync.Mutex
+	// sendMu serializes v9 sequence assignment + UDP send across Run() and
+	// TestExport() (#19588).
+	sendMu sync.Mutex
+	mu     sync.Mutex
 	// seq counts MESSAGES sent (template and data alike), unlike the
 	// IPFIX cumulative data-record count. Kept on the outer struct so
 	// the divergence stays explicit (#16126).
@@ -747,6 +750,11 @@ func (e *Exporter) packetClock() (now, boot time.Time) {
 }
 
 func (e *Exporter) sendTemplates() {
+	e.sendMu.Lock()
+	defer e.sendMu.Unlock()
+	if e.conns == nil {
+		return
+	}
 	e.mu.Lock()
 	seq := e.seq
 	e.seq++
@@ -779,10 +787,50 @@ func (e *Exporter) flushBatches() {
 	}
 }
 
-func (e *Exporter) sendRecords(records []FlowRecord) {
-	if len(records) == 0 {
-		return
+// TestExport sends fresh NetFlow v9 templates and a synthetic RFC 5737/3849
+// test flow record synchronously to all configured collectors (#19588).
+func (e *Exporter) TestExport() TestExportResult {
+	res := TestExportResult{
+		Protocol: "netflow-v9",
+		Family:   "inet",
 	}
+	if e.cfg != nil {
+		res.Instance = e.cfg.InstanceName
+		res.Template = e.cfg.TemplateName
+		if e.cfg.GroupIsV6 {
+			res.Family = "inet6"
+		}
+	}
+	if e.conns != nil {
+		res.Collectors = len(e.conns.conns)
+	}
+	if res.Collectors == 0 {
+		res.Error = "no collectors configured"
+		return res
+	}
+	e.sendTemplates()
+	isV6 := e.cfg != nil && e.cfg.GroupIsV6
+	rec := syntheticTestRecord(isV6, time.Now())
+	if e.sendRecordsStatus([]FlowRecord{rec}) {
+		res.Sent = true
+	} else {
+		res.Error = "collector write failed"
+	}
+	return res
+}
+
+func (e *Exporter) sendRecords(records []FlowRecord) {
+	_ = e.sendRecordsStatus(records)
+}
+
+func (e *Exporter) sendRecordsStatus(records []FlowRecord) bool {
+	if len(records) == 0 || e.conns == nil {
+		return false
+	}
+	e.sendMu.Lock()
+	defer e.sendMu.Unlock()
+
+	includeDir := e.cfg != nil && e.cfg.V9TemplateOpts.IncludeFlowDir
 
 	isV6 := records[0].IsIPv6
 	var (
@@ -810,6 +858,7 @@ func (e *Exporter) sendRecords(records []FlowRecord) {
 		maxRecords = 1
 	}
 
+	anySent := false
 	for i := 0; i < len(records); i += maxRecords {
 		end := i + maxRecords
 		if end > len(records) {
@@ -836,10 +885,12 @@ func (e *Exporter) sendRecords(records []FlowRecord) {
 		pkt := make([]byte, 20+dataLen)
 		encodeHeaderInto(pkt[:20], hdr)
 		encodeDataFlowSetInto(pkt[20:], batch, boot, now,
-			tmplID, fields, recSize, e.cfg.V9TemplateOpts.IncludeFlowDir)
+			tmplID, fields, recSize, includeDir)
 		if e.conns.writeAll(pkt, "netflow data send failed") {
 			e.exportedFlows.Add(uint64(len(batch)))
 			e.exportedPkts.Add(1)
+			anySent = true
 		}
 	}
+	return anySent
 }

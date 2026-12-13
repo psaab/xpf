@@ -382,7 +382,14 @@ func (t *FlowTracker) CollectDueExports(now time.Time) []FlowRecord {
 			// Inactive first: an idle flow gets one final record, not an
 			// interim plus a final.
 			if t.inactive > 0 && now.Sub(f.lastActivity) >= t.inactive {
-				out = append(out, f.deltaRecord(now))
+				dr := f.deltaRecord(now)
+				if dr.FlowEndReason == 0 {
+					dr.FlowEndReason = FlowEndReasonIdle
+				}
+				if dr.FirewallEvent == 0 {
+					dr.FirewallEvent = FirewallEventFlowDeleted
+				}
+				out = append(out, dr)
 				// #16747: the final record's cumulative coverage becomes
 				// the baseline (lastExport baselines advanced by this
 				// delta == the cumulative counters at expiry). Retain it
@@ -399,7 +406,14 @@ func (t *FlowTracker) CollectDueExports(now time.Time) []FlowRecord {
 				continue
 			}
 			if t.active > 0 && now.Sub(f.lastExport) >= t.active {
-				out = append(out, f.deltaRecord(now))
+				dr := f.deltaRecord(now)
+				if dr.FlowEndReason == 0 {
+					dr.FlowEndReason = FlowEndReasonActive
+				}
+				if dr.FirewallEvent == 0 {
+					dr.FirewallEvent = FirewallEventFlowUpdate
+				}
+				out = append(out, dr)
 				f.lastExport = now
 				f.lastPackets = f.record.Packets
 				f.lastBytes = f.record.Bytes

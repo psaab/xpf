@@ -1,0 +1,514 @@
+package api
+
+import (
+	"context"
+	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/psaab/xpf/pkg/flowexport"
+	"github.com/vishvananda/netlink"
+)
+
+const (
+	// RateSampleInterval is the control-plane rate sampling cadence.
+	RateSampleInterval = time.Second
+	// RateSecondSamples retains 10 minutes of 1-second samples per interface.
+	RateSecondSamples = 600
+	// RateMinuteSamples retains 24 hours of 1-minute mean samples per interface.
+	RateMinuteSamples = 1440
+	// MaxRateInterfaces bounds the number of tracked interface series so
+	// dynamic/churning subinterfaces cannot grow memory without bound (#19588).
+	MaxRateInterfaces = 512
+	// rateInterfaceGraceTicks is the number of consecutive ticks an interface
+	// must be absent before its history is evicted. This prevents a transient
+	// nil/empty ActiveConfig() or netlink hiccup from wiping 24h of history.
+	rateInterfaceGraceTicks = 10
+)
+
+// RateCounterSource identifies which counter source populated Rx/Tx counters on
+// a tick so switching between dataplane and kernel netlink counters re-baselines
+// cleanly instead of fabricating a lifetime-counter spike.
+type RateCounterSource uint8
+
+const (
+	RateSourceUnknown RateCounterSource = iota
+	RateSourceDataplane
+	RateSourceNetlink
+)
+
+// RateSample is a single point-in-time traffic rate and active session sample.
+type RateSample struct {
+	Time           int64   `json:"t"`
+	RxBps          float64 `json:"rx_bps"`
+	TxBps          float64 `json:"tx_bps"`
+	RxPps          float64 `json:"rx_pps"`
+	TxPps          float64 `json:"tx_pps"`
+	DropPps        float64 `json:"drop_pps"`
+	ActiveSessions int     `json:"active_sessions,omitempty"`
+}
+
+// RatesResponse is the JSON payload returned by GET /api/v1/rates.
+type RatesResponse struct {
+	Sampled    bool                    `json:"sampled"`
+	Window     string                  `json:"window"`
+	StepSec    int                     `json:"step_sec"`
+	Total      []RateSample            `json:"total"`
+	Interfaces map[string][]RateSample `json:"interfaces"`
+}
+
+// RateCounters is a raw cumulative counter snapshot for one interface on a tick.
+type RateCounters struct {
+	Name             string
+	Source           RateCounterSource
+	RxPackets        uint64
+	RxBytes          uint64
+	TxPackets        uint64
+	TxBytes          uint64
+	Drops            uint64
+	HWDrops          uint64
+	HWDropsSupported bool
+}
+
+type ratePrev struct {
+	source           RateCounterSource
+	rxPackets        uint64
+	rxBytes          uint64
+	txPackets        uint64
+	txBytes          uint64
+	drops            uint64
+	hwDrops          uint64
+	hwDropsSupported bool
+}
+
+type rateRing struct {
+	buf   []RateSample
+	start int
+	n     int
+}
+
+func newRateRing(capacity int) *rateRing {
+	return &rateRing{buf: make([]RateSample, capacity)}
+}
+
+func (r *rateRing) push(s RateSample) {
+	if r.n < len(r.buf) {
+		r.buf[(r.start+r.n)%len(r.buf)] = s
+		r.n++
+		return
+	}
+	r.buf[r.start] = s
+	r.start = (r.start + 1) % len(r.buf)
+}
+
+func (r *rateRing) last(n int) []RateSample {
+	if n <= 0 || r.n == 0 {
+		return []RateSample{}
+	}
+	if n > r.n {
+		n = r.n
+	}
+	out := make([]RateSample, 0, n)
+	for i := r.n - n; i < r.n; i++ {
+		out = append(out, r.buf[(r.start+i)%len(r.buf)])
+	}
+	return out
+}
+
+type rateSeries struct {
+	seconds       *rateRing
+	minutes       *rateRing
+	acc           RateSample
+	accDt         float64
+	accMinute     int64
+	lastTime      int64
+	hasLastTime   bool
+	lastSample    RateSample
+	hasLastSample bool
+	missingTicks  int
+}
+
+func newRateSeries() *rateSeries {
+	return &rateSeries{
+		seconds: newRateRing(RateSecondSamples),
+		minutes: newRateRing(RateMinuteSamples),
+	}
+}
+
+func (se *rateSeries) add(s RateSample, dt float64) {
+	// Guard against backward NTP wall-clock steps creating non-monotonic 1s
+	// timestamps or duplicate/regressing 1m rollup buckets.
+	if se.hasLastTime && s.Time <= se.lastTime {
+		s.Time = se.lastTime + 1
+	}
+	se.lastTime = s.Time
+	se.hasLastTime = true
+	se.lastSample = s
+	se.hasLastSample = true
+
+	se.seconds.push(s)
+	if dt <= 0 {
+		dt = 1
+	}
+	// A sample stamped T covers the interval ending at T, so it belongs to minute (T-1)/60.
+	minute := (s.Time - 1) / 60
+	if se.accDt > 0 && minute != se.accMinute {
+		se.flushMinute()
+	}
+	se.accMinute = minute
+	se.acc.RxBps += s.RxBps * dt
+	se.acc.TxBps += s.TxBps * dt
+	se.acc.RxPps += s.RxPps * dt
+	se.acc.TxPps += s.TxPps * dt
+	se.acc.DropPps += s.DropPps * dt
+	se.acc.ActiveSessions = s.ActiveSessions // gauge: last value wins
+	se.accDt += dt
+}
+
+func (se *rateSeries) flushMinute() {
+	if se.accDt <= 0 {
+		return
+	}
+	w := se.accDt
+	se.minutes.push(RateSample{
+		Time:           (se.accMinute + 1) * 60,
+		RxBps:          se.acc.RxBps / w,
+		TxBps:          se.acc.TxBps / w,
+		RxPps:          se.acc.RxPps / w,
+		TxPps:          se.acc.TxPps / w,
+		DropPps:        se.acc.DropPps / w,
+		ActiveSessions: se.acc.ActiveSessions,
+	})
+	se.acc = RateSample{}
+	se.accDt = 0
+}
+
+// RateHistory maintains bounded fixed-size in-memory 1s (10m) and 1m (24h)
+// rolling rate histories across all interfaces plus an aggregate total.
+type RateHistory struct {
+	mu       sync.RWMutex
+	ifs      map[string]*rateSeries
+	total    *rateSeries
+	prev     map[string]ratePrev
+	prevTime time.Time
+	sampled  bool
+}
+
+// NewRateHistory creates an empty bounded rate history store.
+func NewRateHistory() *RateHistory {
+	return &RateHistory{
+		ifs:   make(map[string]*rateSeries),
+		total: newRateSeries(),
+		prev:  make(map[string]ratePrev),
+	}
+}
+
+// Observe computes deltas against the previous tick and appends samples to the
+// per-interface and total rings. Counter resets (cur < prev) and counter-source
+// transitions skip that sample cleanly instead of wrapping or spiking.
+func (h *RateHistory) Observe(now time.Time, rows []RateCounters, activeSessions int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	dt := now.Sub(h.prevTime).Seconds()
+	first := h.prevTime.IsZero()
+	h.prevTime = now
+	h.sampled = true
+
+	seen := make(map[string]bool, len(rows))
+	var tot RateSample
+	validIfaces := 0
+
+	for _, cur := range rows {
+		se := h.ifs[cur.Name]
+		if se == nil {
+			if len(h.ifs) >= MaxRateInterfaces {
+				continue
+			}
+			se = newRateSeries()
+			h.ifs[cur.Name] = se
+		}
+		seen[cur.Name] = true
+		se.missingTicks = 0
+
+		p, ok := h.prev[cur.Name]
+		nextPrev := ratePrev{
+			source:           cur.Source,
+			rxPackets:        cur.RxPackets,
+			rxBytes:          cur.RxBytes,
+			txPackets:        cur.TxPackets,
+			txBytes:          cur.TxBytes,
+			drops:            cur.Drops,
+			hwDrops:          cur.HWDrops,
+			hwDropsSupported: cur.HWDropsSupported,
+		}
+		h.prev[cur.Name] = nextPrev
+
+		if first || !ok || dt <= 0 {
+			continue
+		}
+		// Counter source switch (e.g. dataplane <-> netlink) or primary counter
+		// reset: re-baseline cleanly without emitting a bogus spike.
+		if p.source != cur.Source ||
+			cur.RxPackets < p.rxPackets || cur.TxPackets < p.txPackets ||
+			cur.RxBytes < p.rxBytes || cur.TxBytes < p.txBytes {
+			if se.hasLastSample {
+				tot.RxBps += se.lastSample.RxBps
+				tot.TxBps += se.lastSample.TxBps
+				tot.RxPps += se.lastSample.RxPps
+				tot.TxPps += se.lastSample.TxPps
+				tot.DropPps += se.lastSample.DropPps
+			}
+			continue
+		}
+
+		// Compute kernel/netlink and HW drop deltas independently so a transient
+		// ethtool read failure or drop counter reset never spikes or discards
+		// valid RX/TX rates.
+		var dropDelta uint64
+		if cur.Drops >= p.drops {
+			dropDelta += cur.Drops - p.drops
+		}
+		if cur.HWDropsSupported && p.hwDropsSupported && cur.HWDrops >= p.hwDrops {
+			dropDelta += cur.HWDrops - p.hwDrops
+		}
+
+		smp := RateSample{
+			Time:    now.Unix(),
+			RxBps:   float64(cur.RxBytes-p.rxBytes) * 8.0 / dt,
+			TxBps:   float64(cur.TxBytes-p.txBytes) * 8.0 / dt,
+			RxPps:   float64(cur.RxPackets-p.rxPackets) / dt,
+			TxPps:   float64(cur.TxPackets-p.txPackets) / dt,
+			DropPps: float64(dropDelta) / dt,
+		}
+		se.add(smp, dt)
+		validIfaces++
+		tot.RxBps += smp.RxBps
+		tot.TxBps += smp.TxBps
+		tot.RxPps += smp.RxPps
+		tot.TxPps += smp.TxPps
+		tot.DropPps += smp.DropPps
+	}
+
+	// Evict interfaces only after consecutive missing ticks so a single
+	// transient nil ActiveConfig() or netlink glitch never erases 24h history.
+	for name, se := range h.ifs {
+		if seen[name] {
+			continue
+		}
+		se.missingTicks++
+		if se.missingTicks >= rateInterfaceGraceTicks {
+			delete(h.ifs, name)
+			delete(h.prev, name)
+		}
+	}
+
+	if !first && dt > 0 && (len(rows) == 0 || validIfaces > 0) {
+		tot.Time = now.Unix()
+		tot.ActiveSessions = activeSessions
+		h.total.add(tot, dt)
+	}
+}
+
+// Query returns samples covering window (1s..10m from the 1s ring, >10m..24h
+// from the 1m ring). An empty iface returns all interfaces.
+func (h *RateHistory) Query(window time.Duration, iface string) RatesResponse {
+	if window < time.Second {
+		window = 10 * time.Minute
+	}
+	if window > 24*time.Hour {
+		window = 24 * time.Hour
+	}
+
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	useMinutes := window > time.Duration(RateSecondSamples)*time.Second
+	stepSec := 1
+	count := int(window / time.Second)
+	if useMinutes {
+		stepSec = 60
+		count = int(window / time.Minute)
+		if count < 1 {
+			count = 1
+		}
+	}
+
+	pick := func(se *rateSeries) []RateSample {
+		if useMinutes {
+			return se.minutes.last(count)
+		}
+		return se.seconds.last(count)
+	}
+
+	out := RatesResponse{
+		Sampled:    h.sampled,
+		Window:     window.String(),
+		StepSec:    stepSec,
+		Total:      pick(h.total),
+		Interfaces: make(map[string][]RateSample, len(h.ifs)),
+	}
+
+	names := make([]string, 0, len(h.ifs))
+	for name := range h.ifs {
+		if iface == "" || name == iface || strings.HasPrefix(name, iface+".") {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		out.Interfaces[name] = pick(h.ifs[name])
+	}
+	return out
+}
+
+// RatesSnapshot exposes the server's rolling rate history to in-process
+// callers (such as the local CLI `show interfaces rates`, #19588).
+func (s *Server) RatesSnapshot(window time.Duration, iface string) RatesResponse {
+	if s == nil || s.rateHistory == nil {
+		return RatesResponse{Window: window.String(), StepSec: 1, Interfaces: map[string][]RateSample{}}
+	}
+	return s.rateHistory.Query(window, iface)
+}
+
+func (s *Server) startRateSampler(ctx context.Context) {
+	if ctx == nil || s.rateHistory == nil {
+		return
+	}
+	s.rateSamplerOnce.Do(func() {
+		samplerCtx, cancel := context.WithCancel(ctx)
+		s.rateSamplerCancel.Store(&cancel)
+		s.rateSamplerWG.Add(1)
+		go func() {
+			defer s.rateSamplerWG.Done()
+			if samplerCtx.Err() != nil {
+				return
+			}
+			s.sampleRatesTick(time.Now())
+			t := time.NewTicker(RateSampleInterval)
+			defer t.Stop()
+			for {
+				select {
+				case <-samplerCtx.Done():
+					return
+				case now := <-t.C:
+					s.sampleRatesTick(now)
+				}
+			}
+		}()
+	})
+}
+
+func (s *Server) sampleRatesTick(now time.Time) {
+	if s.rateHistory == nil {
+		return
+	}
+	var rows []RateCounters
+	if s.store != nil {
+		if cfg := s.store.ActiveConfig(); cfg != nil {
+			ifMap := allInterfaceNames(cfg)
+			names := make([]string, 0, len(ifMap))
+			for ifName := range ifMap {
+				names = append(names, ifName)
+			}
+			sort.Strings(names)
+
+			// Fetch all kernel links once per tick (O(N) instead of O(N^2)
+			// per-interface net.InterfaceByName + netlink.LinkByName dumps).
+			linkByName := make(map[string]netlink.Link)
+			if links, err := netlink.LinkList(); err == nil {
+				for _, l := range links {
+					if l != nil && l.Attrs() != nil && l.Attrs().Name != "" {
+						linkByName[l.Attrs().Name] = l
+					}
+				}
+			}
+
+			dpLoaded := s.dp != nil && s.dp.IsLoaded()
+			seenKernel := make(map[string]bool, len(names))
+			for _, ifName := range names {
+				kernel := cfg.ResolveKernelIfName(ifName)
+				if kernel == "" || seenKernel[kernel] {
+					continue
+				}
+				seenKernel[kernel] = true
+				row := RateCounters{Name: ifName}
+				if link := linkByName[kernel]; link != nil && link.Attrs() != nil {
+					attrs := link.Attrs()
+					gotDP := false
+					if dpLoaded && attrs.Index > 0 {
+						if ctrs, err := s.dp.ReadInterfaceCounters(attrs.Index); err == nil {
+							row.Source = RateSourceDataplane
+							row.RxPackets = ctrs.RxPackets
+							row.RxBytes = ctrs.RxBytes
+							row.TxPackets = ctrs.TxPackets
+							row.TxBytes = ctrs.TxBytes
+							gotDP = true
+						}
+					}
+					if attrs.Statistics != nil {
+						st := attrs.Statistics
+						if !gotDP {
+							row.Source = RateSourceNetlink
+							row.RxPackets = st.RxPackets
+							row.RxBytes = st.RxBytes
+							row.TxPackets = st.TxPackets
+							row.TxBytes = st.TxBytes
+						}
+						row.Drops = st.RxDropped + st.TxDropped
+					}
+				}
+				if hw := s.readNICStats(kernel); hw.Supported {
+					row.HWDrops = hw.Total()
+					row.HWDropsSupported = true
+				}
+				rows = append(rows, row)
+			}
+		}
+	}
+
+	activeSessions := 0
+	if s.dp != nil && s.dp.IsLoaded() {
+		v4, v6 := s.dp.SessionCount()
+		activeSessions = v4 + v6
+	}
+	s.rateHistory.Observe(now, rows, activeSessions)
+}
+
+// ratesHandler answers GET /api/v1/rates?window=10m|24h[&interface=X] (#19588).
+func (s *Server) ratesHandler(w http.ResponseWriter, r *http.Request) {
+	window := 10 * time.Minute
+	if v := r.URL.Query().Get("window"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < time.Second || d > 24*time.Hour {
+			writeError(w, http.StatusBadRequest, "window must be a duration between 1s and 24h (e.g. 10m, 1h, 24h)")
+			return
+		}
+		window = d
+	}
+	iface := r.URL.Query().Get("interface")
+	writeOK(w, s.RatesSnapshot(window, iface))
+}
+
+// flowExportTestHandler answers POST /api/v1/flows/export/test (#19588),
+// emitting a synthetic test template + flow record to all configured collectors.
+func (s *Server) flowExportTestHandler(w http.ResponseWriter, _ *http.Request) {
+	if s.flowExportTestFn == nil {
+		writeOK(w, map[string]any{
+			"results": []flowexport.TestExportResult{},
+			"message": "no flow export configured",
+		})
+		return
+	}
+	results, err := s.flowExportTestFn()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if results == nil {
+		results = []flowexport.TestExportResult{}
+	}
+	writeOK(w, map[string]any{"results": results})
+}

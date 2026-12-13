@@ -33,6 +33,7 @@ func TestNetflowExportedNotCountedWhenAllCollectorsFail(t *testing.T) {
 	bad1.setErr(sentinel)
 	bad2.setErr(sentinel)
 	e.conns.close()
+	e.conns = newHealthTestConns([]string{"bad1:9999", "bad2:9999"}, []*writeFakeConn{bad1, bad2})
 
 	e.sendRecords(mkRec())
 

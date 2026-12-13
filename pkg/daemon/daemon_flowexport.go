@@ -238,6 +238,7 @@ type flowExporter interface {
 	IdleMarkerExpired() uint64
 	RejectedFlowEvictions() uint64
 	AbsorbSampledInto(dst flowExporter)
+	TestExport() flowexport.TestExportResult
 
 	// Test surface (see comment above); not called by production code.
 	CollectDueExports(now time.Time) []flowexport.FlowRecord
@@ -306,6 +307,7 @@ func (w v9Exporter) AbsorbSampledInto(dst flowExporter) {
 		w.e.AbsorbSampledInto(d.e)
 	}
 }
+func (w v9Exporter) TestExport() flowexport.TestExportResult { return w.e.TestExport() }
 
 type ipfixExporter struct{ e *flowexport.IPFIXExporter }
 
@@ -369,6 +371,7 @@ func (w ipfixExporter) AbsorbSampledInto(dst flowExporter) {
 		w.e.AbsorbSampledInto(d.e)
 	}
 }
+func (w ipfixExporter) TestExport() flowexport.TestExportResult { return w.e.TestExport() }
 
 // flowGroup is one running template-group exporter and its resolved
 // config (#2461). cancel/wg retire exactly this exporter (#16752).
@@ -499,6 +502,9 @@ func (ff *flowFamily) newExporter(ec *flowexport.ExportConfig) (flowExporter, er
 			return nil, err
 		}
 		return v9Exporter{e: e}, nil
+	}
+	if ec.IfNameProvider == nil {
+		ec.IfNameProvider = flowexport.DefaultIfNameProvider
 	}
 	e, err := flowexport.NewIPFIXExporter(ec)
 	if err != nil {
@@ -1068,6 +1074,7 @@ func (d *Daemon) trackFlowOpenLocked(rec logging.EventRecord) {
 		// masks are resolved at drain with the ingress VRF (InIf/OutIf).
 		InZone: rec.InZone, OutZone: rec.OutZone,
 		InIface: rec.IngressIface, OutIface: rec.EgressIface,
+		ApplicationName: rec.AppName,
 	}
 	if tmpl.NATSrcIP == nil {
 		tmpl.NATSrcIP = srcIP
@@ -1259,6 +1266,20 @@ func (d *Daemon) FlowCollectorHealth() []flowexport.ExporterCollectorHealth {
 		}
 	}
 	return out
+}
+
+// TestFlowExport triggers an on-demand synthetic template + test flow record
+// export across every live NetFlow v9 / IPFIX exporter group (#19588).
+func (d *Daemon) TestFlowExport() ([]flowexport.TestExportResult, error) {
+	var out []flowexport.TestExportResult
+	for _, ff := range d.flowFamiliesOrNil() {
+		if b := ff.bundle.Load(); b != nil {
+			for _, g := range b.groups {
+				out = append(out, g.exp.TestExport())
+			}
+		}
+	}
+	return out, nil
 }
 
 // FlowExportBatchStats returns pending-batch queue and flow-record data-quality

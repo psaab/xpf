@@ -64,6 +64,8 @@ func (c *ctl) handleRequest(args []string) error {
 		return c.handleRequestProtocols(args[1:])
 	case "security":
 		return c.handleRequestSecurity(args[1:])
+	case "services":
+		return c.handleRequestServices(args[1:])
 	case "system":
 	default:
 		return fmt.Errorf("unknown request target: %s", args[0])
@@ -586,4 +588,35 @@ func (c *ctl) handleRequestSystemConfiguration(args []string) error {
 	}
 	fmt.Println(resp.Message)
 	return nil
+}
+
+// handleRequestServices implements `request services flow-monitoring test-export`
+// over gRPC SystemAction ("flow-export-test") (#19588), matching pkg/cli's
+// local handler byte-for-byte.
+func (c *ctl) handleRequestServices(args []string) error {
+	if len(args) == 0 {
+		printRemoteTreeHelp("request services:", "request", "services")
+		return nil
+	}
+	switch args[0] {
+	case "flow-monitoring":
+		if len(args) < 2 {
+			printRemoteTreeHelp("request services flow-monitoring:", "request", "services", "flow-monitoring")
+			return nil
+		}
+		if args[1] != "test-export" {
+			return fmt.Errorf("unknown request services flow-monitoring target: %s", args[1])
+		}
+		if len(args) > 2 {
+			return fmt.Errorf("request services flow-monitoring test-export does not accept arguments (%q)", strings.Join(args[2:], " "))
+		}
+		resp, err := c.client.SystemAction(c.ctx(), &pb.SystemActionRequest{Action: "flow-export-test"})
+		if err != nil {
+			return fmt.Errorf("%v", err)
+		}
+		fmt.Println(resp.Message)
+		return nil
+	default:
+		return fmt.Errorf("unknown request services target: %s", args[0])
+	}
 }

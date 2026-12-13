@@ -217,7 +217,9 @@ type CollectorHealth struct {
 // connection-management code: the dial loop, the per-packet fan-out
 // write, and teardown are identical between the two protocols.
 type collectorConns struct {
-	conns []*collectorConn
+	writeMu sync.Mutex
+	closed  bool
+	conns   []*collectorConn
 }
 
 // Context-aware indirection seams let tests inject resolver and dial failures
@@ -475,6 +477,14 @@ func templateRefreshInterval(d time.Duration) time.Duration {
 // once when it recovers. errMsg disambiguates the protocol/path
 // (template vs data) in the debug line kept for deep tracing.
 func (cc *collectorConns) writeAll(pkt []byte, errMsg string) bool {
+	if cc == nil {
+		return false
+	}
+	cc.writeMu.Lock()
+	defer cc.writeMu.Unlock()
+	if cc.closed {
+		return false
+	}
 	// #15073: a still-healthy collector whose implicit source was
 	// renumbered away keeps succeeding on IPv6 (and counts exported
 	// with a dead source on IPv4) because the socket is never
@@ -662,8 +672,18 @@ func (cc *collectorConns) health() []CollectorHealth {
 	return out
 }
 
-// close shuts down all collector connections.
+// close shuts down all collector connections and prevents any further writes
+// or stale-source redials after teardown (#19588).
 func (cc *collectorConns) close() {
+	if cc == nil {
+		return
+	}
+	cc.writeMu.Lock()
+	defer cc.writeMu.Unlock()
+	if cc.closed {
+		return
+	}
+	cc.closed = true
 	for _, c := range cc.conns {
 		c.mu.RLock()
 		conn := c.conn

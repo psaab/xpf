@@ -42,6 +42,7 @@ import (
 	"github.com/psaab/xpf/pkg/ipmon"
 	"github.com/psaab/xpf/pkg/ipsec"
 	"github.com/psaab/xpf/pkg/logging"
+	"github.com/psaab/xpf/pkg/nicstats"
 	"github.com/psaab/xpf/pkg/routing"
 	"github.com/psaab/xpf/pkg/vrrp"
 
@@ -252,16 +253,19 @@ type Config struct {
 	// real LOOPBACK listener must state that premise here too — the production
 	// re-check would otherwise, correctly, call 127.0.0.1 one of ours and deny.
 	PeerLocalityFn func(client, server net.Addr) bool
-	Store          *configstore.Store
-	DP             apiRuntimeDataPlane
-	FwdSampler     *fwdstatus.Sampler
-	EventBuf       *logging.EventBuffer
-	Routing        *routing.Manager
-	EphemeralRIB   *routing.EphemeralRIB
-	FRR            *frr.Manager
-	IPsec          *ipsec.Manager
-	DHCP           *dhcp.Manager
-	VRRPMgr        *vrrp.Manager // native VRRP manager
+	// NICStatsFn reads hardware NIC drop statistics for a kernel device name
+	// (#19588). nil defaults to nicstats.Read (Linux ETHTOOL_GSTATS ioctl).
+	NICStatsFn   func(ifname string) nicstats.HWDrops
+	Store        *configstore.Store
+	DP           apiRuntimeDataPlane
+	FwdSampler   *fwdstatus.Sampler
+	EventBuf     *logging.EventBuffer
+	Routing      *routing.Manager
+	EphemeralRIB *routing.EphemeralRIB
+	FRR          *frr.Manager
+	IPsec        *ipsec.Manager
+	DHCP         *dhcp.Manager
+	VRRPMgr      *vrrp.Manager // native VRRP manager
 	// #846: atomic commit+apply callbacks. The daemon holds its
 	// apply semaphore across configstore.Commit and applyConfig, so
 	// two concurrent committers can't interleave their commit→apply
@@ -608,6 +612,9 @@ type Config struct {
 	// last-error/last-success state are surfaced here. Optional; if nil (or
 	// it returns nil), the family is omitted.
 	FlowCollectorHealthFn func() []flowexport.ExporterCollectorHealth
+	// FlowExportTestFn triggers an on-demand synthetic template + flow record
+	// export across all configured collectors for POST /api/v1/flows/export/test (#19588).
+	FlowExportTestFn func() ([]flowexport.TestExportResult, error)
 	// FlowExportBuildStateFn surfaces per-family flow-export BUILD health for
 	// the xpf_flowexport_configured_groups / xpf_flowexport_build_failed gauges
 	// (#9166). FlowCollectorHealthFn above cannot answer this: its family is
@@ -883,6 +890,12 @@ type Server struct {
 	ddnsStatsFn                          func() *dhcpserver.DDNSStats
 	surfaceAStatsFn                      func() *ddns.SurfaceAStats
 	flowCollectorHealthFn                func() []flowexport.ExporterCollectorHealth
+	flowExportTestFn                     func() ([]flowexport.TestExportResult, error)
+	nicStatsFn                           func(string) nicstats.HWDrops
+	rateHistory                          *RateHistory
+	rateSamplerOnce                      sync.Once
+	rateSamplerCancel                    atomic.Pointer[context.CancelFunc]
+	rateSamplerWG                        sync.WaitGroup
 	flowExportBuildStateFn               func() []flowexport.BuildState
 	flowExportBatchStatsFn               func() []flowexport.ExporterBatchStats
 	flowExportSamplingStatsFn            func() []flowexport.SamplingStatsSnapshot
@@ -1026,6 +1039,9 @@ func NewServer(cfg Config) *Server {
 		ddnsStatsFn:                          cfg.DDNSStatsFn,
 		surfaceAStatsFn:                      cfg.SurfaceAStatsFn,
 		flowCollectorHealthFn:                cfg.FlowCollectorHealthFn,
+		flowExportTestFn:                     cfg.FlowExportTestFn,
+		nicStatsFn:                           cfg.NICStatsFn,
+		rateHistory:                          NewRateHistory(),
 		flowExportBuildStateFn:               cfg.FlowExportBuildStateFn,
 		flowExportBatchStatsFn:               cfg.FlowExportBatchStatsFn,
 		flowExportSamplingStatsFn:            cfg.FlowExportSamplingStatsFn,
@@ -1096,6 +1112,10 @@ func NewServer(cfg Config) *Server {
 	// Health + metrics
 	mux.HandleFunc("GET /health", s.healthHandler)
 
+	// Embedded read-only Web UI status dashboard (#19588)
+	mux.HandleFunc("GET /{$}", s.webUIIndexHandler)
+	mux.HandleFunc("GET /static/{file}", s.webUIStaticHandler)
+
 	// Prometheus metrics with isolated registry
 	collector := newCollector(s)
 	mux.Handle("GET /metrics", newMetricsHandler(collector, metricsScrapeTimeout))
@@ -1153,8 +1173,12 @@ func NewServer(cfg Config) *Server {
 	// Session zone-pair summary
 	mux.HandleFunc("GET /api/v1/security/sessions/summary/zone-pairs", s.sessionZonePairHandler)
 
-	// Flow-export collector health (#2464)
+	// Flow-export collector health (#2464) + diagnostic test-export (#19588)
 	mux.HandleFunc("GET /api/v1/services/flow-exporters", s.flowExportersHandler)
+	mux.HandleFunc("POST /api/v1/flows/export/test", s.flowExportTestHandler)
+
+	// Rolling interface rate history ring (#19588)
+	mux.HandleFunc("GET /api/v1/rates", s.ratesHandler)
 
 	// System info
 	mux.HandleFunc("GET /api/v1/system/info", s.systemInfoHandler)
@@ -1774,14 +1798,23 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 	monitorCtx, cancel := context.WithCancel(ctx)
 	s.startManagementTLSCertificateMonitor(monitorCtx)
+	s.startRateSampler(monitorCtx)
 	defer func() {
 		cancel()
 		s.tlsMonitorWG.Wait()
+		s.rateSamplerWG.Wait()
 		if s.ephemeralRIBOwned && s.ephemeralRIB != nil {
 			s.ephemeralRIB.Close()
 		}
 	}()
 	return s.serveBound(ctx, httpLn, httpsLn)
+}
+
+func (s *Server) readNICStats(ifname string) nicstats.HWDrops {
+	if s != nil && s.nicStatsFn != nil {
+		return s.nicStatsFn(ifname)
+	}
+	return nicstats.Read(ifname)
 }
 
 // bindListeners binds the HTTP (and optional HTTPS) listeners SYNCHRONOUSLY, in

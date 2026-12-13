@@ -32,7 +32,8 @@ func (s *Server) interfacesHandler(w http.ResponseWriter, _ *http.Request) {
 		// "ge-0/0/0", forbidden by IFNAMSIZ) or be virtual aliases
 		// (reth0, fab0, irb.0, gr-0/0/0.0) that don't directly map
 		// to a kernel ifindex. See #1565.
-		iface, err := net.InterfaceByName(cfg.ResolveKernelIfName(ifName))
+		kernelName := cfg.ResolveKernelIfName(ifName)
+		iface, err := net.InterfaceByName(kernelName)
 		binding := ifBindings[ifName]
 		is := InterfaceStats{
 			Name:           ifName,
@@ -41,6 +42,10 @@ func (s *Server) interfacesHandler(w http.ResponseWriter, _ *http.Request) {
 		}
 		if err == nil {
 			is.Ifindex = iface.Index
+			if hw := s.readNICStats(kernelName); hw.Supported {
+				hwCopy := hw
+				is.HWDrops = &hwCopy
+			}
 			if s.dp != nil && s.dp.IsLoaded() {
 				ctrs, err := s.dp.ReadInterfaceCounters(iface.Index)
 				switch {

@@ -190,18 +190,18 @@ func TestIPFIXTemplateFlowDirConditional(t *testing.T) {
 // (#3746 added the 16-byte biflow reverse counters) + 1 flow-dir byte —
 // IPFIX V4 87 / V6 135.
 func TestIPFIXRecordSizeWithDir(t *testing.T) {
-	if got := ipfixRecordSize(false, true); got != 87 {
-		t.Errorf("ipfixRecordSize(v4, dir) = %d, want 87", got)
+	if got := ipfixRecordSize(false, true); got != 141 {
+		t.Errorf("ipfixRecordSize(v4, dir) = %d, want 141", got)
 	}
-	if got := ipfixRecordSize(true, true); got != 135 {
-		t.Errorf("ipfixRecordSize(v6, dir) = %d, want 135", got)
+	if got := ipfixRecordSize(true, true); got != 201 {
+		t.Errorf("ipfixRecordSize(v6, dir) = %d, want 201", got)
 	}
 	// Build-time invariant: with-dir template field-length sum equals size.
-	if sum := ipfixSumLen(ipfixTemplateFieldsV4(true)); sum != 87 {
-		t.Errorf("sum(ipfixTemplateFieldsV4(dir)) = %d, want 87", sum)
+	if sum := ipfixSumLen(ipfixTemplateFieldsV4(true)); sum != 141 {
+		t.Errorf("sum(ipfixTemplateFieldsV4(dir)) = %d, want 141", sum)
 	}
-	if sum := ipfixSumLen(ipfixTemplateFieldsV6(true)); sum != 135 {
-		t.Errorf("sum(ipfixTemplateFieldsV6(dir)) = %d, want 135", sum)
+	if sum := ipfixSumLen(ipfixTemplateFieldsV6(true)); sum != 201 {
+		t.Errorf("sum(ipfixTemplateFieldsV6(dir)) = %d, want 201", sum)
 	}
 	// Encoded template byte-walk: IE 61 advertised with includeDir.
 	ts := encodeIPFIXTemplateSetDir(true)

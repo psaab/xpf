@@ -51,6 +51,19 @@ func (c *CLI) showTunnelInterfaces() error {
 }
 
 func (c *CLI) showInterfaces(args []string) error {
+	// `show interfaces rates [1s|1m]` takes an optional resolution keyword
+	// rather than an interface selector (#19588). Handle it before
+	// SplitModifiersAt so `show interfaces <iface> rates` is still refused.
+	if len(args) > 0 && args[0] == "rates" {
+		switch len(args) {
+		case 1:
+			return c.showInterfacesRates("")
+		case 2:
+			return c.showInterfacesRates(args[1])
+		default:
+			return fmt.Errorf("`show interfaces rates` accepts at most one resolution (1s or 1m)")
+		}
+	}
 	// #14688: strict SplitModifiers dispatch — post-selector modifiers,
 	// surplus values and second modifiers are refused, not ignored.
 	split, ok := cmdtree.SplitModifiersAt([]string{"show", "interfaces"}, args)
@@ -86,6 +99,11 @@ func (c *CLI) showInterfaces(args []string) error {
 				return fmt.Errorf("`show interfaces statistics` does not take an interface name (got %q)", split.Selector)
 			}
 			return c.showInterfacesStatistics()
+		case "rates":
+			if split.Selector != "" {
+				return fmt.Errorf("`show interfaces rates` does not take an interface name (got %q)", split.Selector)
+			}
+			return c.showInterfacesRates("")
 		case "detail":
 			return c.showInterfacesDetail(split.Selector)
 		case "extensive":

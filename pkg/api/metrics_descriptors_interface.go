@@ -13,6 +13,15 @@ func (c *xpfCollector) initInterfaceDescriptors() {
 		"Total bytes per interface.",
 		[]string{"iface", "direction"}, nil,
 	)
+	// #19588: normalized driver-level hardware drop counters from Linux
+	// ETHTOOL_GSTATS (ethtool -S). Emitted only for interfaces whose NIC driver
+	// exposes private drop statistics (mlx5_core, ice, i40e, ixgbe, ena,
+	// virtio_net); omitted on virtual/non-ethtool devices.
+	c.ifaceHWDropsTotal = prometheus.NewDesc(
+		"xpf_interface_hw_drops_total",
+		"Hardware/driver-level NIC drop counters from ETHTOOL_GSTATS (ethtool -S), normalized by counter type (#19588).",
+		[]string{"iface", "driver", "counter"}, nil,
+	)
 	// #3464 / #19503: per-interface counter-read scrape-error signal. A real
 	// ReadInterfaceCounters failure (helper unavailable, snapshot not ready,
 	// or missing expected AF_XDP binding) OMITS that interface's

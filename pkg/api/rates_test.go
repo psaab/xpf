@@ -1,0 +1,232 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/psaab/xpf/pkg/flowexport"
+)
+
+func TestRateHistoryRingsAndMinuteRollup_19588(t *testing.T) {
+	h := NewRateHistory()
+	t0 := time.Unix(1_730_000_040, 0) // aligned to :40
+
+	// Baseline tick: primes prev counters, produces 0 samples.
+	h.Observe(t0, []RateCounters{
+		{Name: "ge-0/0/0", Source: RateSourceNetlink, RxPackets: 100, RxBytes: 10000, TxPackets: 50, TxBytes: 5000, Drops: 1},
+	}, 10)
+	res0 := h.Query(10*time.Minute, "")
+	if !res0.Sampled || len(res0.Total) != 0 {
+		t.Fatalf("after baseline: sampled=%v total=%d, want sampled=true total=0", res0.Sampled, len(res0.Total))
+	}
+
+	// Feed 650 seconds of steady traffic (1000 bytes/s RX = 8000 bps, 500 bytes/s TX = 4000 bps, 2 drops/s).
+	rxP, rxB, txP, txB, drops := uint64(100), uint64(10000), uint64(50), uint64(5000), uint64(1)
+	for sec := 1; sec <= 650; sec++ {
+		rxP += 10
+		rxB += 1000
+		txP += 5
+		txB += 500
+		drops += 2
+		h.Observe(t0.Add(time.Duration(sec)*time.Second), []RateCounters{
+			{Name: "ge-0/0/0", Source: RateSourceNetlink, RxPackets: rxP, RxBytes: rxB, TxPackets: txP, TxBytes: txB, Drops: drops},
+		}, 10+sec)
+	}
+
+	// 10m window caps at 600 samples @ 1s (bounded constant memory).
+	res10m := h.Query(10*time.Minute, "")
+	if res10m.StepSec != 1 {
+		t.Fatalf("10m step_sec = %d, want 1", res10m.StepSec)
+	}
+	if len(res10m.Total) != RateSecondSamples {
+		t.Fatalf("10m total len = %d, want %d", len(res10m.Total), RateSecondSamples)
+	}
+	last := res10m.Total[len(res10m.Total)-1]
+	if last.RxBps != 8000 || last.TxBps != 4000 || last.RxPps != 10 || last.TxPps != 5 || last.DropPps != 2 {
+		t.Errorf("unexpected latest 1s sample: %+v", last)
+	}
+	if last.ActiveSessions != 660 {
+		t.Errorf("ActiveSessions = %d, want 660", last.ActiveSessions)
+	}
+
+	// 24h window uses 1-minute ring (at least 10 full minutes rolled up from 650s).
+	res24h := h.Query(24*time.Hour, "ge-0/0/0")
+	if res24h.StepSec != 60 {
+		t.Fatalf("24h step_sec = %d, want 60", res24h.StepSec)
+	}
+	if len(res24h.Interfaces["ge-0/0/0"]) < 10 {
+		t.Fatalf("24h minute samples = %d, want >= 10", len(res24h.Interfaces["ge-0/0/0"]))
+	}
+	m0 := res24h.Interfaces["ge-0/0/0"][0]
+	if m0.RxBps != 8000 || m0.TxBps != 4000 || m0.DropPps != 2 {
+		t.Errorf("unexpected 1m mean sample: %+v", m0)
+	}
+
+	// Counter reset (wrap backwards) is skipped cleanly without negative/huge rate or zero-cliff in Total.
+	h.Observe(t0.Add(651*time.Second), []RateCounters{
+		{Name: "ge-0/0/0", Source: RateSourceNetlink, RxPackets: 1, RxBytes: 64, TxPackets: 1, TxBytes: 64, Drops: 0},
+	}, 5)
+	resAfterReset := h.Query(5*time.Second, "ge-0/0/0")
+	for _, s := range resAfterReset.Interfaces["ge-0/0/0"] {
+		if s.RxBps < 0 || s.RxBps > 1e12 {
+			t.Errorf("counter reset produced bogus rate: %+v", s)
+		}
+	}
+	if got := resAfterReset.Total[len(resAfterReset.Total)-1].RxBps; got != 8000 {
+		t.Errorf("counter reset injected zero-cliff into Total: last RxBps=%v, want 8000", got)
+	}
+}
+
+func TestRateHistoryCardinalityGraceSourceFlipAndRollup_19588(t *testing.T) {
+	// 1. Cardinality cap at MaxRateInterfaces.
+	h := NewRateHistory()
+	t0 := time.Unix(1_730_000_000, 0)
+	rows := make([]RateCounters, 0, MaxRateInterfaces+50)
+	for i := 0; i < MaxRateInterfaces+50; i++ {
+		rows = append(rows, RateCounters{Name: fmt.Sprintf("vlan.%d", i), Source: RateSourceNetlink})
+	}
+	h.Observe(t0, rows, 0)
+	res := h.Query(10*time.Minute, "")
+	if len(res.Interfaces) != MaxRateInterfaces {
+		t.Fatalf("tracked interfaces = %d, want capped at %d", len(res.Interfaces), MaxRateInterfaces)
+	}
+
+	// 2. Transient empty ticks preserve history until rateInterfaceGraceTicks.
+	h2 := NewRateHistory()
+	h2.Observe(t0, []RateCounters{{Name: "ge-0/0/0", Source: RateSourceDataplane, RxBytes: 1000, HWDrops: 50, HWDropsSupported: true}}, 1)
+	h2.Observe(t0.Add(time.Second), []RateCounters{{Name: "ge-0/0/0", Source: RateSourceDataplane, RxBytes: 2000, HWDrops: 52, HWDropsSupported: true}}, 1)
+	for i := 2; i < 2+rateInterfaceGraceTicks-1; i++ {
+		h2.Observe(t0.Add(time.Duration(i)*time.Second), nil, 0)
+	}
+	if _, ok := h2.Query(10*time.Minute, "").Interfaces["ge-0/0/0"]; !ok {
+		t.Fatalf("transient empty ticks prematurely deleted ge-0/0/0 history")
+	}
+	// One more missing tick crosses the grace threshold and evicts it.
+	h2.Observe(t0.Add(time.Duration(2+rateInterfaceGraceTicks)*time.Second), nil, 0)
+	if _, ok := h2.Query(10*time.Minute, "").Interfaces["ge-0/0/0"]; ok {
+		t.Fatalf("ge-0/0/0 should be evicted after %d missing ticks", rateInterfaceGraceTicks)
+	}
+
+	// 3. Counter-source flip (DP -> netlink) and HW drop toggle must never spike or drop valid RX/TX.
+	h3 := NewRateHistory()
+	h3.Observe(t0, []RateCounters{{Name: "ge-0/0/0", Source: RateSourceDataplane, RxBytes: 1000, HWDrops: 100000, HWDropsSupported: true}}, 1)
+	h3.Observe(t0.Add(1*time.Second), []RateCounters{{Name: "ge-0/0/0", Source: RateSourceDataplane, RxBytes: 2000, HWDrops: 100003, HWDropsSupported: true}}, 1)
+	// Transient ethtool failure: HWDropsSupported=false -> RX/TX rate still recorded, DropPps=0 (no spike).
+	h3.Observe(t0.Add(2*time.Second), []RateCounters{{Name: "ge-0/0/0", Source: RateSourceDataplane, RxBytes: 3000, HWDrops: 0, HWDropsSupported: false}}, 1)
+	// Ethtool recovers with lifetime count 100005 -> re-baselines HW drops cleanly (DropPps=0, RX=8000 bps).
+	h3.Observe(t0.Add(3*time.Second), []RateCounters{{Name: "ge-0/0/0", Source: RateSourceDataplane, RxBytes: 4000, HWDrops: 100005, HWDropsSupported: true}}, 1)
+	// Source flips DP -> Netlink with completely different lifetime byte counter (9000000) -> no spike!
+	h3.Observe(t0.Add(4*time.Second), []RateCounters{{Name: "ge-0/0/0", Source: RateSourceNetlink, RxBytes: 9000000, HWDrops: 100006, HWDropsSupported: true}}, 1)
+	// Next tick on netlink resumes cleanly.
+	h3.Observe(t0.Add(5*time.Second), []RateCounters{{Name: "ge-0/0/0", Source: RateSourceNetlink, RxBytes: 9001000, HWDrops: 100008, HWDropsSupported: true}}, 1)
+	samples := h3.Query(10*time.Minute, "ge-0/0/0").Interfaces["ge-0/0/0"]
+	if len(samples) != 4 {
+		t.Fatalf("expected 4 valid samples across HW toggle + source flip, got %d (%+v)", len(samples), samples)
+	}
+	for i, s := range samples {
+		if s.RxBps != 8000 {
+			t.Errorf("sample[%d].RxBps = %v, want 8000", i, s.RxBps)
+		}
+		if s.DropPps > 10 {
+			t.Errorf("sample[%d].DropPps = %v (lifetime spike!)", i, s.DropPps)
+		}
+	}
+	if samples[3].DropPps != 2 {
+		t.Errorf("post-recovery DropPps = %v, want 2", samples[3].DropPps)
+	}
+
+	// 4. dt-weighted 1m rollup & backward NTP wall-clock monotonicity.
+	h4 := NewRateHistory()
+	mStart := time.Unix(1_730_000_080, 0) // :40 (1730000080 % 60 == 40)
+	h4.Observe(mStart, []RateCounters{{Name: "ge-0/0/0", Source: RateSourceNetlink, RxBytes: 0}}, 0)
+	// 10s interval at 100 B/s (= 800 bps) -> 1000 bytes
+	h4.Observe(mStart.Add(10*time.Second), []RateCounters{{Name: "ge-0/0/0", Source: RateSourceNetlink, RxBytes: 1000}}, 0)
+	// 5s interval at 400 B/s (= 3200 bps) -> +2000 bytes (total 3000 bytes over 15s => 1600 bps weighted mean, vs 2000 unweighted)
+	h4.Observe(mStart.Add(15*time.Second), []RateCounters{{Name: "ge-0/0/0", Source: RateSourceNetlink, RxBytes: 3000}}, 0)
+	// Cross minute boundary to flush minute.
+	h4.Observe(mStart.Add(30*time.Second), []RateCounters{{Name: "ge-0/0/0", Source: RateSourceNetlink, RxBytes: 3000}}, 0)
+	mins := h4.Query(24*time.Hour, "ge-0/0/0").Interfaces["ge-0/0/0"]
+	if len(mins) != 1 {
+		t.Fatalf("expected 1 flushed minute bucket, got %d", len(mins))
+	}
+	if math.Abs(mins[0].RxBps-1600) > 1e-6 {
+		t.Errorf("dt-weighted 1m RxBps = %v, want 1600", mins[0].RxBps)
+	}
+
+	// Backward wall-clock step on rateSeries.add must stay strictly monotonic.
+	se := newRateSeries()
+	se.add(RateSample{Time: 120, RxBps: 100}, 1)
+	se.add(RateSample{Time: 65, RxBps: 200}, 1) // NTP step backwards!
+	secOut := se.seconds.last(2)
+	if len(secOut) != 2 || secOut[1].Time <= secOut[0].Time {
+		t.Errorf("backward wall-clock produced non-monotonic timestamps: %+v", secOut)
+	}
+}
+
+func TestStartRateSamplerNilAndCancelled_19588(t *testing.T) {
+	srv := &Server{rateHistory: NewRateHistory()}
+	// Nil context must be a safe no-op.
+	srv.startRateSampler(nil)
+	// Cancelled context must exit cleanly without hanging Wait().
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	srv.startRateSampler(ctx)
+	srv.Wait()
+}
+
+func TestRatesAndFlowExportTestHandlers_19588(t *testing.T) {
+	srv := &Server{
+		rateHistory: NewRateHistory(),
+		flowExportTestFn: func() ([]flowexport.TestExportResult, error) {
+			return []flowexport.TestExportResult{
+				{Protocol: "ipfix", Instance: "default", Family: "inet", Collectors: 1, Sent: true},
+			}, nil
+		},
+	}
+
+	// Invalid window returns 400.
+	rec := httptest.NewRecorder()
+	srv.ratesHandler(rec, httptest.NewRequest(http.MethodGet, "/api/v1/rates?window=bogus", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("bogus window status = %d, want 400", rec.Code)
+	}
+
+	// Out-of-range window returns 400.
+	rec = httptest.NewRecorder()
+	srv.ratesHandler(rec, httptest.NewRequest(http.MethodGet, "/api/v1/rates?window=48h", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("48h window status = %d, want 400", rec.Code)
+	}
+
+	// Valid window returns 200.
+	rec = httptest.NewRecorder()
+	srv.ratesHandler(rec, httptest.NewRequest(http.MethodGet, "/api/v1/rates?window=10m", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("10m window status = %d, want 200", rec.Code)
+	}
+
+	// POST /api/v1/flows/export/test returns 200 with Sent=true result.
+	rec = httptest.NewRecorder()
+	srv.flowExportTestHandler(rec, httptest.NewRequest(http.MethodPost, "/api/v1/flows/export/test", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("flow export test status = %d, want 200", rec.Code)
+	}
+	var env struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Results []flowexport.TestExportResult `json:"results"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if !env.Success || len(env.Data.Results) != 1 || !env.Data.Results[0].Sent {
+		t.Fatalf("unexpected flow export test body: %s", rec.Body.String())
+	}
+}

@@ -35,6 +35,25 @@ var interfaceModifierTopic = map[string]string{
 // (cmdtree.SplitModifiersAt), so a modifier child added to the tree later
 // cannot become the next member by being unenumerated here.
 func (c *ctl) showInterfaces(args []string) error {
+	// `show interfaces rates [1s|1m]` takes an optional resolution keyword
+	// rather than an interface selector (#19588).
+	if len(args) > 0 && args[0] == "rates" {
+		switch len(args) {
+		case 1:
+			return c.showText("interfaces-rates")
+		case 2:
+			switch args[1] {
+			case "1s":
+				return c.showText("interfaces-rates-1s")
+			case "1m":
+				return c.showText("interfaces-rates-1m")
+			default:
+				return fmt.Errorf("invalid resolution %q: expected 1s (10m) or 1m (24h)", args[1])
+			}
+		default:
+			return fmt.Errorf("`show interfaces rates` accepts at most one resolution (1s or 1m)")
+		}
+	}
 	split, ok := cmdtree.SplitModifiersAt([]string{"show", "interfaces"}, args)
 	if !ok {
 		return fmt.Errorf("internal: no command tree node for `show interfaces`")
@@ -64,6 +83,12 @@ func (c *ctl) showInterfaces(args []string) error {
 	}
 	if (mod == "statistics") && split.Selector != "" {
 		return fmt.Errorf("`show interfaces statistics` does not take an interface name (got %q)", split.Selector)
+	}
+	if mod == "rates" {
+		if split.Selector != "" {
+			return fmt.Errorf("`show interfaces rates` does not take an interface name (got %q)", split.Selector)
+		}
+		return c.showText("interfaces-rates")
 	}
 	if mod == "tunnel" {
 		// `show interfaces tunnel` is an inventory of tunnel interfaces, not a

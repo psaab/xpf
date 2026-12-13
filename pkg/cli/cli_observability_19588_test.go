@@ -1,0 +1,191 @@
+package cli
+
+import (
+	"bytes"
+	"io"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/psaab/xpf/pkg/cmdtree"
+	"github.com/psaab/xpf/pkg/flowexport"
+	"github.com/psaab/xpf/pkg/nicstats"
+)
+
+func captureStdout19588(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	os.Stdout = w
+	runErr := fn()
+	_ = w.Close()
+	os.Stdout = orig
+	var buf bytes.Buffer
+	_, _ = io.Copy(&buf, r)
+	_ = r.Close()
+	return buf.String(), runErr
+}
+
+func TestShowInterfacesRatesCLI_19588(t *testing.T) {
+	c := &CLI{}
+	var gotWindow time.Duration
+	c.SetRatesFn(func(window time.Duration, iface string) RatesSnapshot {
+		gotWindow = window
+		step := 1
+		if window > 10*time.Minute {
+			step = 60
+		}
+		return RatesSnapshot{
+			Sampled: true,
+			Window:  window.String(),
+			StepSec: step,
+			Total: []RateSample{
+				{Time: 100, RxBps: 1_000_000, TxBps: 500_000, RxPps: 1000, TxPps: 500, DropPps: 2, ActiveSessions: 42},
+				{Time: 101, RxBps: 2_000_000, TxBps: 1_000_000, RxPps: 2000, TxPps: 1000, DropPps: 0, ActiveSessions: 45},
+			},
+			Interfaces: map[string][]RateSample{
+				"ge-0/0/0": {
+					{Time: 100, RxBps: 1_000_000, TxBps: 500_000, RxPps: 1000, TxPps: 500, DropPps: 2},
+					{Time: 101, RxBps: 2_000_000, TxBps: 1_000_000, RxPps: 2000, TxPps: 1000, DropPps: 0},
+				},
+			},
+		}
+	})
+
+	out, err := captureStdout19588(t, func() error {
+		return c.showInterfaces([]string{"rates"})
+	})
+	if err != nil {
+		t.Fatalf("show interfaces rates: %v", err)
+	}
+	if gotWindow != 10*time.Minute {
+		t.Errorf("default window = %v, want 10m", gotWindow)
+	}
+	if !strings.Contains(out, "ge-0/0/0") || !strings.Contains(out, "2.00 Mbps") || !strings.Contains(out, "Active sessions: 45") {
+		t.Errorf("unexpected output:\n%s", out)
+	}
+
+	out1m, err := captureStdout19588(t, func() error {
+		return c.showInterfaces([]string{"rates", "1m"})
+	})
+	if err != nil {
+		t.Fatalf("show interfaces rates 1m: %v", err)
+	}
+	if gotWindow != 24*time.Hour {
+		t.Errorf("1m window = %v, want 24h", gotWindow)
+	}
+	if !strings.Contains(out1m, "24h @ 1m") {
+		t.Errorf("expected 24h @ 1m header, got:\n%s", out1m)
+	}
+
+	// Grammar alignment (#19588): arbitrary durations and interface selectors are rejected.
+	if err := c.showInterfaces([]string{"rates", "5m"}); err == nil {
+		t.Errorf("show interfaces rates 5m should be rejected")
+	}
+	if err := c.showInterfaces([]string{"ge-0/0/0", "rates"}); err == nil {
+		t.Errorf("show interfaces ge-0/0/0 rates should be rejected")
+	}
+
+	// End-to-end dispatchOperational + cmdtree.ValidateOperationalGate checks.
+	for _, valid := range []string{
+		"show interfaces rates",
+		"show interfaces rates 1s",
+		"show interfaces rates 1m",
+	} {
+		if err := cmdtree.ValidateOperationalGate(strings.Fields(valid)); err != nil {
+			t.Errorf("ValidateOperationalGate(%q) = %v, want nil", valid, err)
+		}
+		if _, err := captureStdout19588(t, func() error {
+			return c.dispatchOperational(valid)
+		}); err != nil {
+			t.Errorf("dispatchOperational(%q) = %v, want nil", valid, err)
+		}
+	}
+	for _, invalid := range []string{
+		"show interfaces rates 5m",
+		"show interfaces rates bogus",
+		"show interfaces rates 1s extra",
+		"show interfaces ge-0/0/0 rates",
+	} {
+		if _, err := captureStdout19588(t, func() error {
+			return c.dispatchOperational(invalid)
+		}); err == nil {
+			t.Errorf("dispatchOperational(%q) = nil, want rejection", invalid)
+		}
+	}
+	if err := cmdtree.ValidateOperationalGate([]string{"show", "interfaces", "rates", "1s", "extra"}); err == nil {
+		t.Errorf("ValidateOperationalGate(show interfaces rates 1s extra) = nil, want rejection")
+	}
+}
+
+func TestRequestServicesFlowMonitoringTestExportCLI_19588(t *testing.T) {
+	c := &CLI{}
+	called := false
+	c.SetFlowExportTestFn(func() ([]flowexport.TestExportResult, error) {
+		called = true
+		return []flowexport.TestExportResult{
+			{Protocol: "ipfix", Family: "inet", Instance: "default", Collectors: 1, Sent: true},
+		}, nil
+	})
+	out, err := captureStdout19588(t, func() error {
+		return c.dispatchOperational("request services flow-monitoring test-export")
+	})
+	if err != nil {
+		t.Fatalf("dispatchOperational(request services flow-monitoring test-export): %v", err)
+	}
+	if !called {
+		t.Fatalf("flowExportTestFn was not called")
+	}
+	if !strings.Contains(out, "protocol=ipfix") || !strings.Contains(out, "status=sent") {
+		t.Errorf("unexpected output:\n%s", out)
+	}
+
+	if err := cmdtree.ValidateOperationalGate([]string{"request", "services", "flow-monitoring", "test-export"}); err != nil {
+		t.Errorf("ValidateOperationalGate(test-export) = %v, want nil", err)
+	}
+	if err := cmdtree.ValidateOperationalGate([]string{"request", "services", "flow-monitoring", "test-export", "extra"}); err == nil {
+		t.Errorf("ValidateOperationalGate(test-export extra) = nil, want rejection")
+	}
+
+	// View-only login class must be denied PermControl command via dispatchOperational.
+	c.SetUserClass("read-only")
+	if err := c.dispatchOperational("request services flow-monitoring test-export"); err == nil {
+		t.Errorf("view-only class must be denied request services flow-monitoring test-export")
+	}
+}
+
+func TestPrintExtensiveHWDrops_19588(t *testing.T) {
+	out, err := captureStdout19588(t, func() error {
+		printExtensiveHWDrops(nicstats.HWDrops{
+			Driver:         "mlx5_core",
+			Supported:      true,
+			RxOutOfBuffer:  11,
+			RxDiscardsPhy:  22,
+			RxMissedErrors: 33,
+			RxCRCErrors:    44,
+			TxDropped:      55,
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	for _, want := range []string{"mlx5_core", "RX out-of-buffer: 11", "RX PHY discards: 22", "RX missed: 33", "RX CRC errors: 44", "TX dropped: 55"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in output:\n%s", want, out)
+		}
+	}
+
+	// Unsupported driver prints nothing.
+	outEmpty, _ := captureStdout19588(t, func() error {
+		printExtensiveHWDrops(nicstats.HWDrops{Supported: false})
+		return nil
+	})
+	if outEmpty != "" {
+		t.Errorf("expected empty output for unsupported NIC, got %q", outEmpty)
+	}
+}

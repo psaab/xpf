@@ -9,8 +9,13 @@ import (
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
+	"github.com/psaab/xpf/pkg/nicstats"
 	"github.com/vishvananda/netlink"
 )
+
+// readNICStats is a package seam so unit tests can verify hardware NIC drop
+// counter rendering in `show interfaces extensive` without hardware NICs.
+var readNICStats = nicstats.Read
 
 // showInterfacesExtensive shows detailed per-interface statistics including
 // all error counters, queue depths, and ethtool-style information.
@@ -187,6 +192,9 @@ func (c *CLI) showInterfacesExtensiveFiltered(filterName string) error {
 		// BPF traffic counters (XDP/TC level)
 		printExtensiveBPFCounters(c.dp, attrs.Index, dispName)
 
+		// Hardware NIC driver drop counters (ETHTOOL_GSTATS / ethtool -S, #19588)
+		printExtensiveHWDrops(readNICStats(attrs.Name))
+
 		// Addresses
 		addrs, err := netlink.AddrList(link, netlink.FAMILY_ALL)
 		printExtensiveAddresses(addrs, err, attrs.MTU)
@@ -220,6 +228,17 @@ func printExtensiveBPFCounters(dp cliRuntime, ifindex int, dispName string) {
 	fmt.Println("  BPF statistics:")
 	fmt.Printf("    Input:  %d packets, %d bytes\n", ctrs.RxPackets, ctrs.RxBytes)
 	fmt.Printf("    Output: %d packets, %d bytes\n", ctrs.TxPackets, ctrs.TxBytes)
+}
+
+func printExtensiveHWDrops(hw nicstats.HWDrops) {
+	if !hw.Supported {
+		return
+	}
+	fmt.Printf("  Hardware NIC drop statistics (ethtool -S, driver %s):\n", hw.Driver)
+	fmt.Printf("    RX out-of-buffer: %d, RX PHY discards: %d, RX missed: %d\n",
+		hw.RxOutOfBuffer, hw.RxDiscardsPhy, hw.RxMissedErrors)
+	fmt.Printf("    RX CRC errors: %d, TX dropped: %d\n",
+		hw.RxCRCErrors, hw.TxDropped)
 }
 
 func printExtensiveAddresses(addrs []netlink.Addr, err error, mtu int) {

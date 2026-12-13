@@ -264,6 +264,11 @@ func (d *Daemon) grpcServerConfig(eventBuf *logging.EventBuffer, fwdSampler *fwd
 		// #2464: per-collector NetFlow v9 / IPFIX write-health for
 		// `show services flow-monitoring statistics`.
 		FlowCollectorHealthFn: d.FlowCollectorHealth,
+		// #19588: diagnostic flow-export trigger and rolling rate history for
+		// remote CLI `request services flow-monitoring test-export` and
+		// `show interfaces rates [1s|1m]`.
+		FlowExportTestFn: d.TestFlowExport,
+		RatesFn:          d.grpcRatesSnapshot,
 		// gRPC commits sync to the cluster peer atomically inside
 		// the apply lock so the peer can never observe an apply
 		// that hasn't yet been propagated. #5054: the RG0-ownership
@@ -1052,6 +1057,8 @@ func (d *Daemon) apiServerConfig(eventBuf *logging.EventBuffer) api.Config {
 		// #2464: per-collector NetFlow v9 / IPFIX write-health for the
 		// xpf_flow_export_collector_* family + /services/flow-exporters.
 		FlowCollectorHealthFn: d.FlowCollectorHealth,
+		// #19588: diagnostic synthetic flow export trigger for POST /api/v1/flows/export/test.
+		FlowExportTestFn: d.TestFlowExport,
 		// #9166: per-family flow-export BUILD health. The write-health family
 		// above is omitted when its slice is empty, which is exactly what a
 		// failed build produces — so on its own it reports a dead exporter and
@@ -1121,4 +1128,46 @@ func (d *Daemon) apiServerConfig(eventBuf *logging.EventBuffer) api.Config {
 		// follow-up burst send failures for xpf_cluster_garp_burst_send_errors_total.
 		ClusterGARPBurstSendErrorsFn: cluster.BurstSendErrors,
 	}
+}
+
+// grpcRatesSnapshot adapts the live API server's rolling rate history ring for
+// remote CLI `show interfaces rates [1s|1m]` over gRPC ShowText (#19588).
+func (d *Daemon) grpcRatesSnapshot(window time.Duration, iface string) grpcapi.RatesSnapshot {
+	m := d.mgmt.Load()
+	if m == nil {
+		return grpcapi.RatesSnapshot{Window: window.String(), StepSec: 1}
+	}
+	m.mu.Lock()
+	srv := m.srv
+	m.mu.Unlock()
+	if srv == nil {
+		return grpcapi.RatesSnapshot{Window: window.String(), StepSec: 1}
+	}
+	r := srv.RatesSnapshot(window, iface)
+	convert := func(in []api.RateSample) []grpcapi.RateSample {
+		out := make([]grpcapi.RateSample, len(in))
+		for i, s := range in {
+			out[i] = grpcapi.RateSample{
+				Time:           s.Time,
+				RxBps:          s.RxBps,
+				TxBps:          s.TxBps,
+				RxPps:          s.RxPps,
+				TxPps:          s.TxPps,
+				DropPps:        s.DropPps,
+				ActiveSessions: s.ActiveSessions,
+			}
+		}
+		return out
+	}
+	out := grpcapi.RatesSnapshot{
+		Sampled:    r.Sampled,
+		Window:     r.Window,
+		StepSec:    r.StepSec,
+		Total:      convert(r.Total),
+		Interfaces: make(map[string][]grpcapi.RateSample, len(r.Interfaces)),
+	}
+	for k, v := range r.Interfaces {
+		out.Interfaces[k] = convert(v)
+	}
+	return out
 }

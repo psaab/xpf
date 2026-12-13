@@ -900,7 +900,11 @@ var OperationalTree = map[string]*Node{
 			"detail":     {Desc: "Display detailed output"},
 			"extensive":  {Desc: "Display extensive output"},
 			"statistics": {Desc: "Display statistics and detailed output", ModifierOnly: true},
-			"tunnel":     {Desc: "Show tunnel interfaces", ModifierOnly: true},
+			"rates": {Desc: "Display rolling interface traffic rate history", ModifierOnly: true, Children: map[string]*Node{
+				"1s": {Desc: "Display 1-second resolution (last 10 minutes)"},
+				"1m": {Desc: "Display 1-minute resolution (last 24 hours)"},
+			}},
+			"tunnel": {Desc: "Show tunnel interfaces", ModifierOnly: true},
 			"queue": {Desc: "Show per-queue CoS statistics", ModifierOnly: true, DynamicFn: func(cfg *config.Config) []string {
 				if cfg == nil || cfg.Interfaces.Interfaces == nil {
 					return nil
@@ -1366,6 +1370,11 @@ var OperationalTree = map[string]*Node{
 			}},
 			"wireguard": {Desc: "WireGuard operations", Children: map[string]*Node{
 				"generate-private-key": {Desc: "Generate a fresh WireGuard private key and its public key"},
+			}},
+		}},
+		"services": {Desc: "Perform services operations", Children: map[string]*Node{
+			"flow-monitoring": {Desc: "Flow monitoring operations", Children: map[string]*Node{
+				"test-export": {Desc: "Send a synthetic test flow record to configured collectors"},
 			}},
 		}},
 		"system": {Desc: "Perform system-level operations", Children: map[string]*Node{

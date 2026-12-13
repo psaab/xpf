@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>xpf status</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <h1>xpf</h1>
+  <span id="host" class="host"></span>
+  <nav>
+    <a href="#system">System &amp; HA</a>
+    <a href="#interfaces">Interfaces</a>
+    <a href="#sessions">Sessions &amp; NAT</a>
+    <a href="#routing">Routing</a>
+  </nav>
+  <span id="conn" class="conn" title="daemon API status">connecting</span>
+</header>
+
+<main>
+<section id="system">
+  <h2>System &amp; HA Status</h2>
+  <div id="degraded" class="notice bad" hidden></div>
+  <div class="kv" id="system-kv"></div>
+  <div class="scroll">
+    <table id="ha-table">
+      <thead><tr>
+        <th>component</th><th>state</th><th>detail</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+</section>
+
+<section id="interfaces">
+  <h2>Interfaces &amp; Hardware NIC Drops</h2>
+  <div class="totals" id="totals"></div>
+  <div class="window-controls">
+    <button id="win-10m" type="button" class="active">10m (1s)</button>
+    <button id="win-24h" type="button">24h (1m)</button>
+  </div>
+  <div class="scroll">
+    <table id="if-table">
+      <thead><tr>
+        <th>interface</th><th>zone</th>
+        <th class="num">rx rate</th><th class="num">tx rate</th>
+        <th class="num">hw rx oob</th><th class="num">hw phy/miss/crc</th><th class="num">hw tx drop</th>
+        <th class="spark">rx / tx history</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+  <div id="if-detail" class="detail" hidden>
+    <div class="detail-head">
+      <h3 id="if-detail-name"></h3>
+      <button id="if-detail-close" type="button">close</button>
+    </div>
+    <div class="chart-wrap"><svg id="if-chart" class="chart"></svg></div>
+    <p class="muted" id="if-chart-note"></p>
+    <div class="kv" id="if-detail-kv"></div>
+  </div>
+</section>
+
+<section id="sessions">
+  <h2>Sessions, NAT Pools &amp; Flow Export</h2>
+  <div class="kv" id="session-kv"></div>
+  <div class="cols">
+    <div>
+      <h3>NAT Pools</h3>
+      <div class="scroll">
+        <table id="nat-table">
+          <thead><tr>
+            <th>pool</th><th class="num">used ports</th><th class="num">total ports</th><th class="bar">utilization</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+    <div>
+      <h3>Flow Exporters</h3>
+      <div class="scroll">
+        <table id="export-table">
+          <thead><tr>
+            <th>protocol</th><th>collector</th><th>status</th><th class="num">attempts</th><th class="num">failures</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="routing">
+  <h2>Routing Status</h2>
+  <div class="cols">
+    <div>
+      <h3>BGP</h3>
+      <pre id="bgp-out" class="muted">loading...</pre>
+    </div>
+    <div>
+      <h3>OSPF &amp; Route Summary</h3>
+      <pre id="ospf-out" class="muted">loading...</pre>
+      <p class="muted" id="route-summary"></p>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <span>xpf read-only status UI</span> · <a href="/api/v1/status">/api/v1/status</a> · <a href="/api/v1/rates">/api/v1/rates</a> · <a href="/metrics">/metrics</a>
+</footer>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>

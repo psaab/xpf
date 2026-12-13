@@ -523,6 +523,7 @@ command by editing cmdtree.
 | `pkg/networkd/` | systemd-networkd `.link`/`.network`/`.netdev` file generation |
 | `pkg/nfqueue/` | Bounded L3/fragment packet classifier for NFQUEUE capture/deny pipelines |
 | `pkg/nftables/` | Netlink nftables manager (HA RST suppression, host-inbound, lo0 input filter) |
+| `pkg/nicstats/` | Linux `ETHTOOL_GSTATS` hardware NIC drop counter reader normalizing vendor drop counters (`mlx5_core`, `ice`, `i40e`, `ixgbe`, `ena`, `virtio_net`, #19588) |
 | `pkg/optopic/` | Metadata registry for multiplexed operational RPCs (`ShowText` topics and `SystemAction` verbs, #16136) |
 | `pkg/osident/` | Invoking-process OS credential resolver for local CLI surfaces (#6701) |
 | `pkg/peerclient/` | Transport-neutral peer-proxy reconciliation shared by CLI and gRPC frontends (#16154) |
@@ -542,7 +543,7 @@ command by editing cmdtree.
 | `pkg/upgrade/` | In-place/rolling ISSU software upgrade, kernel A/B promotion/rollback, and recovery state machine |
 | `pkg/vipstamp/` | Direct-mode RETH VIP `IFA_PROTO` kernel ownership stamping (#18573) |
 | `pkg/vrrp/` | Native VRRPv3 state machine (AF_PACKET, IPv6 NODAD); 30ms default RETH advertisements only in legacy VRRP-backed mode (`no-private-rg-election`, unless `no-reth-vrrp`); compiler-default private-RG mode suppresses RETH VRRP (`compileChassis` in `pkg/config/compiler_chassis.go`, `CollectRethInstances` in `pkg/vrrp/vrrp.go`) |
-| `pkg/webmgmt/` | Single source of truth for the web-management service port/admission contract |
+| `pkg/webmgmt/` | Single source of truth for the web-management service port/admission contract and embedded read-only Web UI (`webui/`, #19588) |
 | `pkg/wgkey/` | Stateless WireGuard X25519 key generator and canonical base64↔hex normalizer (`request security wireguard generate-private-key`, `show security wireguard public-key`, and config key parsing) |
 | `pkg/wireschema/` | Go JSON wire-name extractor from struct tags (#17137) |
 | `pkg/zonecounters/` | Canonical operator-facing wording for unavailable per-zone traffic counters |

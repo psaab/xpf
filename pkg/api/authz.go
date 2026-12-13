@@ -139,6 +139,7 @@ var restReadPermissions = map[string]config.LoginClassPermission{
 	"GET /api/v1/system/buffers":                     config.PermView,
 	"GET /api/v1/interfaces":                         config.PermView,
 	"GET /api/v1/interfaces/detail":                  config.PermView,
+	"GET /api/v1/rates":                              config.PermView,
 	"GET /api/v1/routes":                             config.PermView,
 	"GET /api/v1/routing/bgp":                        config.PermView,
 	"GET /api/v1/routing/ospf":                       config.PermView,
@@ -182,6 +183,9 @@ var restMutationPermissions = map[string]config.LoginClassPermission{
 	// Junos and in the CLI's own table.
 	"POST /api/v1/diagnostics/ping":       config.PermView,
 	"POST /api/v1/diagnostics/traceroute": config.PermView,
+	// Flow export diagnostic trigger (`request services flow-monitoring test-export`,
+	// #19588): matches the CLI `request` tier (PermControl).
+	"POST /api/v1/flows/export/test": config.PermControl,
 
 	// Configuration: candidate lifecycle, mutation, and commit.
 	"POST /api/v1/config/enter":            config.PermConfig,
@@ -290,6 +294,7 @@ var restMutationBodyLimits = map[string]int64{
 	// Diagnostics: a target plus a handful of scalars.
 	"POST /api/v1/diagnostics/ping":       mutationBodySmall,
 	"POST /api/v1/diagnostics/traceroute": mutationBodySmall,
+	"POST /api/v1/flows/export/test":      mutationBodyNone,
 
 	// The candidate LIFECYCLE verbs, and the commit family that acts on
 	// whatever the candidate already holds. Every one of these is addressed by
@@ -1095,6 +1100,28 @@ func (s *Server) readAuthz(w http.ResponseWriter, r *http.Request, next http.Han
 		next.ServeHTTP(w, r)
 		return
 	}
+	// #19588: Embedded read-only Web UI static shell (/ and /static/*).
+	// Priced at coarse PermView (mirroring /metrics when gated): unauthenticated
+	// remote callers are blocked by dynamicAuthMiddleware (401), callers whose
+	// login class lacks PermView get 403 here, and every /api/v1/* data fetch
+	// made by the dashboard enforces the full operational command-regex gate.
+	if isSafeHTTPMethod(r.Method) && (r.URL.Path == "/" || strings.HasPrefix(r.URL.Path, "/static/")) {
+		cfg, p, _ := s.authorizeInputs(r)
+		if p.Source == authz.SourceNone {
+			if _, ok := peerIdentityFrom(r.Context()); !ok {
+				if cp := s.metricsCredentialPrincipal(r); cp.Source != authz.SourceNone {
+					p = cp
+				}
+			}
+		}
+		if err := authz.Authorize(cfg, p, config.PermView); err != nil {
+			logRESTLoginDenial(r, p, authz.PermissionName(config.PermView), "read-policy")
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
+		next.ServeHTTP(w, r)
+		return
+	}
 	required, known := readPermissionFor(r.Method, r.URL.Path)
 	if !known {
 		// #9903 F-129: fail closed for the API namespace. An unlisted
@@ -1606,21 +1633,17 @@ const mutationBodyBudgetBytes int64 = 64 << 20 // 64 MiB
 // If either starts failing the ladder has been re-keyed and this section must
 // go with it rather than be left claiming less than the code delivers.
 //
-// PermControl is deliberately ABSENT (#5561 round 19, finding 2). Round 11 gave
-// it a share equal to the clear tier's, but no route in restMutationPermissions
-// requires it and mutationBodyTierCeiling is only ever called with a route's
-// required permission — so the row was never consulted, and there was nothing on
-// the tier for it to protect or to protect against. Listing a share for a tier
-// that owns no work does not fail closed, it just states a number nobody
-// derived. The unlisted-permission fallback below assigns the SMALLEST share, so
-// a PermControl route added later is bounded from the moment it exists; and
-// TestEveryGuardedRouteDeclaresABodyTier_5561 fails the moment one is added, so
-// its real share gets chosen deliberately rather than inherited.
+// PermControl shares the clear-tier ceiling (16 MiB) for operational control
+// triggers such as POST /api/v1/flows/export/test (#19588). It is kept below
+// PermConfig (48 MiB) and PermMaint (64 MiB) so operational triggers cannot
+// starve configuration commits or maintenance endpoints while remaining
+// explicitly accounted for by TestEveryGuardedRouteDeclaresABodyTier_5561.
 var mutationBodyTierCeilings = map[config.LoginClassPermission]int64{
-	config.PermView:   mutationBodyBudgetBytes / 8,     // 8 MiB
-	config.PermClear:  mutationBodyBudgetBytes / 4,     // 16 MiB
-	config.PermConfig: mutationBodyBudgetBytes * 3 / 4, // 48 MiB
-	config.PermMaint:  mutationBodyBudgetBytes,         // 64 MiB
+	config.PermView:    mutationBodyBudgetBytes / 8,     // 8 MiB
+	config.PermClear:   mutationBodyBudgetBytes / 4,     // 16 MiB
+	config.PermControl: mutationBodyBudgetBytes / 4,     // 16 MiB
+	config.PermConfig:  mutationBodyBudgetBytes * 3 / 4, // 48 MiB
+	config.PermMaint:   mutationBodyBudgetBytes,         // 64 MiB
 }
 
 // mutationBodyTierCeiling returns how far the running total may be driven by a

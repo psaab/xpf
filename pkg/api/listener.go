@@ -502,6 +502,7 @@ func (s *Server) Start(ctx context.Context) error {
 		s.httpsLegs = nil
 	}
 	s.startManagementTLSCertificateMonitor(ctx)
+	s.startRateSampler(ctx)
 	return nil
 }
 
@@ -517,7 +518,11 @@ func (s *Server) Wait() {
 	if monitorCancel != nil {
 		monitorCancel()
 	}
+	if cancelPtr := s.rateSamplerCancel.Load(); cancelPtr != nil && *cancelPtr != nil {
+		(*cancelPtr)()
+	}
 	s.tlsMonitorWG.Wait()
+	s.rateSamplerWG.Wait()
 }
 
 // EffectiveHTTPAddr returns the ACTUAL bound address of the live HTTP leg, or ""
@@ -947,6 +952,16 @@ func (s *Server) reconcileLegsLocked(addrs []string, isTLS bool, vrfProbeCache m
 	// #16709/#19561: scope & ifindex records are shared by both planes.
 	// Pruning across both installed leg sets keeps sibling records intact.
 	s.pruneAllLegDevicesLocked()
+	// If Start failed its initial bind before reaching startRateSampler, start
+	// the background rate sampler once any reconciled leg is serving (#19588).
+	if s.rootCtx != nil {
+		for _, leg := range next {
+			if leg.serving() {
+				s.startRateSampler(s.rootCtx)
+				break
+			}
+		}
+	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}

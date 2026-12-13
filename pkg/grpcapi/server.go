@@ -164,6 +164,12 @@ type Config struct {
 	// `show services flow-monitoring statistics`. nil when no flow export
 	// is wired — the show renders "no flow export configured".
 	FlowCollectorHealthFn func() []flowexport.ExporterCollectorHealth
+	// #19588: diagnostic flow-export trigger for `request services
+	// flow-monitoring test-export`.
+	FlowExportTestFn func() ([]flowexport.TestExportResult, error)
+	// #19588: rolling 1s (10m) and 1m (24h) interface traffic rate history
+	// for `show interfaces rates [1s|1m]`.
+	RatesFn func(window time.Duration, iface string) RatesSnapshot
 	// #846: atomic commit+apply callbacks. The daemon holds its
 	// apply semaphore across configstore.Commit, applyConfig, and
 	// (for gRPC) syncConfigToPeer, so two concurrent committers
@@ -274,6 +280,8 @@ type Server struct {
 	surfaceADDNSStatusFn        func() []ddnspkg.SurfaceAStatusView
 	surfaceADDNSForceFn         func(force bool) (bool, string)
 	flowCollectorHealthFn       func() []flowexport.ExporterCollectorHealth
+	flowExportTestFn            func() ([]flowexport.TestExportResult, error)
+	ratesFn                     func(window time.Duration, iface string) RatesSnapshot
 	commitFn                    func(ctx context.Context, authority configstore.CommitAuthority, comment string) (*config.Config, error)
 	commitConfirmedFn           func(ctx context.Context, authority configstore.CommitAuthority, minutes int) (*config.Config, error)
 	zeroizeFn                   func(ctx context.Context, wipe func() error) error
@@ -467,6 +475,8 @@ func NewServer(addr string, cfg Config) *Server {
 		surfaceADDNSStatusFn:        cfg.SurfaceADDNSStatusFn,
 		surfaceADDNSForceFn:         cfg.SurfaceADDNSForceFn,
 		flowCollectorHealthFn:       cfg.FlowCollectorHealthFn,
+		flowExportTestFn:            cfg.FlowExportTestFn,
+		ratesFn:                     cfg.RatesFn,
 		commitFn:                    cfg.CommitFn,
 		commitConfirmedFn:           cfg.CommitConfirmedFn,
 		zeroizeFn:                   cfg.ZeroizeFn,

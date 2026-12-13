@@ -159,7 +159,7 @@ var showTextAuditTopics = []string{
 	"firewall", "flow-monitoring", "flow-monitoring-statistics",
 	"flow-statistics", "flow-timeouts", "flow-traceoptions", "forwarding-options",
 	"forwarding-options-port-mirroring", "ike", "interfaces-detail",
-	"interfaces-extensive", "interfaces-statistics", "internet-options",
+	"interfaces-extensive", "interfaces-rates", "interfaces-rates-1s", "interfaces-rates-1m", "interfaces-statistics", "internet-options",
 	"ipsec-statistics", "ipv6-router-advertisement", "kernel-upgrade",
 	"license", "lldp", "lldp-neighbors",
 	"log", "login", "nat-static", "nat-static-rule", "nat-static-rule-detail",

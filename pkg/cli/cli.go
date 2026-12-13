@@ -114,6 +114,12 @@ type CLI struct {
 	// write-health for `show flow-monitoring statistics` (#2464). Nil
 	// leaves the show reporting "no flow export configured".
 	flowCollectorHealthFn func() []flowexport.ExporterCollectorHealth
+	// flowExportTestFn triggers an on-demand diagnostic test flow export for
+	// `request services flow-monitoring test-export` (#19588).
+	flowExportTestFn func() ([]flowexport.TestExportResult, error)
+	// ratesFn reads the rolling in-memory interface rate history ring for
+	// `show interfaces rates [1s|1m]` (#19588).
+	ratesFn func(window time.Duration, iface string) RatesSnapshot
 	// listenersFn returns the EFFECTIVE (post-clamp, post-bind) management
 	// listener addresses `show system services` reports (#6385). The daemon
 	// wires it to Daemon.effectiveListeners — the SAME snapshot the remote gRPC
@@ -439,6 +445,16 @@ func (c *CLI) SetDDNSStatsFn(fn func() *dhcpserver.DDNSStats) {
 // `show flow-monitoring statistics` reporting "no flow export configured".
 func (c *CLI) SetFlowCollectorHealthFn(fn func() []flowexport.ExporterCollectorHealth) {
 	c.flowCollectorHealthFn = fn
+}
+
+// SetFlowExportTestFn sets the callback for `request services flow-monitoring test-export` (#19588).
+func (c *CLI) SetFlowExportTestFn(fn func() ([]flowexport.TestExportResult, error)) {
+	c.flowExportTestFn = fn
+}
+
+// SetRatesFn sets the callback for `show interfaces rates [1s|1m]` (#19588).
+func (c *CLI) SetRatesFn(fn func(window time.Duration, iface string) RatesSnapshot) {
+	c.ratesFn = fn
 }
 
 // SetListenersFn wires the effective management-listener snapshot source for

@@ -52,8 +52,8 @@ func TestIPFIXTemplateV4_PostNATFields(t *testing.T) {
 	if sum != ipfixRecordSizeV4 {
 		t.Fatalf("ipfixRecordSizeV4 = %d, want sum(template) = %d", ipfixRecordSizeV4, sum)
 	}
-	if ipfixRecordSizeV4 != 86 {
-		t.Fatalf("ipfixRecordSizeV4 = %d, want 86 (pre-NAT 45 + 2 src/dst mask (#2866) + 4 ingressInterface (#2749) + 7 CoS/egress (#2749: ipClassOfService 1 + tcpControlBits 2 + egressInterface 4) + 16 biflow reverse (#3746) + 12 post-NAT)", ipfixRecordSizeV4)
+	if ipfixRecordSizeV4 != 140 {
+		t.Fatalf("ipfixRecordSizeV4 = %d, want 140 (pre-NAT 45 + 2 src/dst mask (#2866) + 4 ingressInterface (#2749) + 7 CoS/egress (#2749) + 16 biflow reverse (#3746) + 54 metadata enrichment (#19588) + 12 post-NAT)", ipfixRecordSizeV4)
 	}
 }
 
@@ -78,8 +78,8 @@ func TestIPFIXTemplateV6_PostNATFields(t *testing.T) {
 	if sum != ipfixRecordSizeV6 {
 		t.Fatalf("ipfixRecordSizeV6 = %d, want sum(template) = %d", ipfixRecordSizeV6, sum)
 	}
-	if ipfixRecordSizeV6 != 134 {
-		t.Fatalf("ipfixRecordSizeV6 = %d, want 134 (pre-NAT 69 + 2 src/dst mask (#2866) + 4 ingressInterface (#2749) + 7 CoS/egress (#2749) + 16 biflow reverse (#3746) + 36 post-NAT)", ipfixRecordSizeV6)
+	if ipfixRecordSizeV6 != 200 {
+		t.Fatalf("ipfixRecordSizeV6 = %d, want 200 (pre-NAT 69 + 2 src/dst mask (#2866) + 4 ingressInterface (#2749) + 7 CoS/egress (#2749) + 16 biflow reverse (#3746) + 66 metadata enrichment (#19588) + 36 post-NAT)", ipfixRecordSizeV6)
 	}
 }
 

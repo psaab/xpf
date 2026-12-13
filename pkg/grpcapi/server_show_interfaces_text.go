@@ -26,6 +26,7 @@ import (
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	dpformat "github.com/psaab/xpf/pkg/dataplane/userspace/format"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
+	"github.com/psaab/xpf/pkg/nicstats"
 	"github.com/psaab/xpf/pkg/ra"
 	"github.com/vishvananda/netlink"
 	"google.golang.org/grpc/codes"
@@ -180,6 +181,8 @@ func (s *Server) showInterfacesExtensive(cfg *config.Config, filter string, buf 
 				fmt.Fprintf(buf, "    Output: %d packets, %d bytes\n", ctrs.TxPackets, ctrs.TxBytes)
 			}
 		}
+		// Hardware NIC driver drop counters (ETHTOOL_GSTATS / ethtool -S, #19588)
+		writeExtensiveHWDrops(buf, nicstats.Read(attrs.Name))
 		addrs, _ := netlink.AddrList(link, netlink.FAMILY_ALL)
 		for _, a := range addrs {
 			fmt.Fprintf(buf, "  Address: %s\n", a.IPNet)

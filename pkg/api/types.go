@@ -1,7 +1,10 @@
 // Package api implements the HTTP REST API and Prometheus metrics endpoint.
 package api
 
-import "github.com/psaab/xpf/pkg/hostinbound"
+import (
+	"github.com/psaab/xpf/pkg/hostinbound"
+	"github.com/psaab/xpf/pkg/nicstats"
+)
 
 // Response is the standard JSON response envelope.
 type Response struct {
@@ -101,6 +104,10 @@ type InterfaceStats struct {
 	RxBytes   uint64 `json:"rx_bytes"`
 	TxPackets uint64 `json:"tx_packets"`
 	TxBytes   uint64 `json:"tx_bytes"`
+	// HWDrops holds driver-level ETHTOOL_GSTATS hardware drop counters when
+	// exposed by the underlying NIC driver (#19588). Omitted on virtual /
+	// non-ethtool devices.
+	HWDrops *nicstats.HWDrops `json:"hw_drops,omitempty"`
 	// Unavailable is true when per-interface dataplane counters are not
 	// available for this row — either because the read FAILED (#3464) or
 	// because userspace per-interface counters do not apply to this interface

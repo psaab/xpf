@@ -1142,6 +1142,38 @@ func (s *Server) SystemAction(ctx context.Context, req *pb.SystemActionRequest) 
 		_, msg := s.surfaceADDNSForceFn(req.Action == "dynamic-dns-update")
 		return &pb.SystemActionResponse{Message: msg}, nil
 
+	case "flow-export-test":
+		// #19588: emit a synthetic IPFIX/NetFlow v9 test template + record to
+		// all configured collectors, matching local CLI `request services
+		// flow-monitoring test-export`.
+		if s.flowExportTestFn == nil {
+			return &pb.SystemActionResponse{Message: "No flow export collectors configured"}, nil
+		}
+		results, err := s.flowExportTestFn()
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "flow test-export: %v", err)
+		}
+		if len(results) == 0 {
+			return &pb.SystemActionResponse{Message: "No flow export collectors configured"}, nil
+		}
+		lines := make([]string, 0, len(results))
+		for _, r := range results {
+			st := "sent"
+			if !r.Sent {
+				st = "failed"
+				if r.Error != "" {
+					st += " (" + r.Error + ")"
+				}
+			}
+			inst := r.Instance
+			if inst == "" {
+				inst = "default"
+			}
+			lines = append(lines, fmt.Sprintf("Flow test-export: protocol=%s family=%s instance=%s collectors=%d status=%s",
+				r.Protocol, r.Family, inst, r.Collectors, st))
+		}
+		return &pb.SystemActionResponse{Message: strings.Join(lines, "\n")}, nil
+
 	default:
 		// All cluster-failover actions (plain RG / targeted RG / data / reset /
 		// force-primary) share ONE strict grammar with the two CLIs and the fabric

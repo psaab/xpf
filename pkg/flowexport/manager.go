@@ -179,6 +179,14 @@ type ExportConfig struct {
 	// V9TemplateOpts.IncludeFlowDir (the v9 template builder reads the latter);
 	// the IPFIX exporter, which has no V9TemplateOptions, reads this field.
 	IncludeFlowDir bool
+	// IfNameProvider supplies (ifIndex -> interfaceName) mappings for periodic
+	// IPFIX Interface-Name Options Template + Data Record export (IE 10 + IE 82,
+	// #19588). Nil disables interface-name options emission.
+	IfNameProvider func() []InterfaceNameMapping `json:"-"`
+	// MetadataEnricher optionally populates per-flow IPFIX metadata fields
+	// (NextHopIP, SrcAS, DstAS, IngressVRFID, ApplicationID, ApplicationName)
+	// at export time (#19588). Nil leaves fields as provided by the event.
+	MetadataEnricher func(*FlowRecord) `json:"-"`
 	// sampleCounter is the monotonic 1-in-N counter. It is shared by all
 	// template groups of one instance. Two instances get separate counters.
 	sampleCounter *atomic.Uint64
@@ -1265,6 +1273,15 @@ type FlowRecord struct {
 	OutZone  uint16
 	InIface  string
 	OutIface string
+	// #19588: IPFIX RFC 5102/6759 metadata enrichment fields.
+	NextHopIP       net.IP // ipNextHopIPv4Address (IE 15) / ipNextHopIPv6Address (IE 62)
+	SrcAS           uint32 // bgpSourceAsNumber (IE 16)
+	DstAS           uint32 // bgpDestinationAsNumber (IE 17)
+	IngressVRFID    uint32 // ingressVRFID (IE 234)
+	FlowEndReason   uint8  // flowEndReason (IE 136)
+	FirewallEvent   uint8  // firewallEvent (IE 233)
+	ApplicationID   uint32 // applicationId (IE 95, RFC 6759 4-byte engine+selector)
+	ApplicationName string // applicationName (IE 96)
 }
 
 // SessionCloseData holds parsed session data for flow export.
@@ -1311,6 +1328,15 @@ type SessionCloseData struct {
 	// derivation at drain time; unused on the close path itself.
 	InZone, OutZone   uint16
 	InIface, OutIface string
+	// #19588: optional IPFIX metadata overrides.
+	NextHopIP       net.IP
+	SrcAS           uint32
+	DstAS           uint32
+	IngressVRFID    uint32
+	FlowEndReason   uint8
+	FirewallEvent   uint8
+	ApplicationID   uint32
+	ApplicationName string
 }
 
 // flowStartTime resolves a flow's reported StartTime from its creation stamp.

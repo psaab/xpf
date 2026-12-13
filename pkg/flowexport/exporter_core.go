@@ -35,6 +35,7 @@ package flowexport
 
 import (
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -73,6 +74,10 @@ type exporterCore struct {
 	// NewRouteMaskResolver so production records carry the real
 	// matching-route prefix length (#2866).
 	MaskResolver MaskResolver
+	// MetadataEnricher optionally populates IPFIX metadata fields (NextHopIP,
+	// SrcAS, DstAS, IngressVRFID, ApplicationID, ApplicationName) at export
+	// time (#19588). Nil leaves fields as provided by the event.
+	MetadataEnricher func(*FlowRecord)
 	// cfg is this exporter's sampling config, used only to derive the
 	// tracker-record flowDirection (IE 61) at drain time (#16754).
 	// The close path derives Direction in the daemon callback before
@@ -157,34 +162,97 @@ func (c *exporterCore) buildFlowRecord(rec logging.EventRecord, evt SessionClose
 	srcMask, dstMask, maskMisses := resolveMasks(c.MaskResolver, evt.SrcIP, evt.DstIP, evt.InIf, evt.OutIf)
 	stats.routeMaskUnresolved = maskMisses
 
+	appName := evt.ApplicationName
+	if appName == "" {
+		appName = rec.AppName
+	}
+	endReason := evt.FlowEndReason
+	if endReason == 0 {
+		endReason = deriveFlowEndReason(rec.Type, rec.Reason)
+	}
+	fwEvent := evt.FirewallEvent
+	if fwEvent == 0 {
+		fwEvent = deriveFirewallEvent(rec.Type)
+	}
+
 	fr := FlowRecord{
-		SrcIP:      evt.SrcIP,
-		DstIP:      evt.DstIP,
-		SrcPort:    evt.SrcPort,
-		DstPort:    evt.DstPort,
-		Protocol:   rec.ProtocolNum,
-		Packets:    rec.SessionPkts,
-		Bytes:      rec.SessionBytes,
-		StartTime:  startTime,
-		EndTime:    rec.Time,
-		IsIPv6:     evt.IsIPv6,
-		SrcMask:    srcMask,
-		DstMask:    dstMask,
-		InIf:       evt.InIf,
-		TOS:        evt.TOS,
-		TCPFlags:   evt.TCPFlags,
-		OutIf:      evt.OutIf,
-		Direction:  evt.Direction,
-		NATSrcIP:   natSrcIP,
-		NATDstIP:   natDstIP,
-		NATSrcPort: natSrcPort,
-		NATDstPort: natDstPort,
+		SrcIP:           evt.SrcIP,
+		DstIP:           evt.DstIP,
+		SrcPort:         evt.SrcPort,
+		DstPort:         evt.DstPort,
+		Protocol:        rec.ProtocolNum,
+		Packets:         rec.SessionPkts,
+		Bytes:           rec.SessionBytes,
+		StartTime:       startTime,
+		EndTime:         rec.Time,
+		IsIPv6:          evt.IsIPv6,
+		SrcMask:         srcMask,
+		DstMask:         dstMask,
+		InIf:            evt.InIf,
+		TOS:             evt.TOS,
+		TCPFlags:        evt.TCPFlags,
+		OutIf:           evt.OutIf,
+		Direction:       evt.Direction,
+		NATSrcIP:        natSrcIP,
+		NATDstIP:        natDstIP,
+		NATSrcPort:      natSrcPort,
+		NATDstPort:      natDstPort,
+		NextHopIP:       evt.NextHopIP,
+		SrcAS:           evt.SrcAS,
+		DstAS:           evt.DstAS,
+		IngressVRFID:    evt.IngressVRFID,
+		FlowEndReason:   endReason,
+		FirewallEvent:   fwEvent,
+		ApplicationID:   evt.ApplicationID,
+		ApplicationName: appName,
 	}
 	if includeReverse {
 		fr.RevPackets = rec.RevSessionPkts
 		fr.RevBytes = rec.RevSessionBytes
 	}
+	if c.MetadataEnricher != nil {
+		c.MetadataEnricher(&fr)
+	}
 	return fr, stats
+}
+
+// deriveFlowEndReason maps a logging event type/reason string to an RFC 5102
+// flowEndReason (IE 136) code without heap allocations. Checks "active" before
+// "timeout" so "active timeout" maps to FlowEndReasonActive rather than Idle.
+func deriveFlowEndReason(evType, reason string) uint8 {
+	if reason != "" {
+		switch {
+		case strings.Contains(reason, "active") || strings.Contains(reason, "ACTIVE"):
+			return FlowEndReasonActive
+		case strings.Contains(reason, "idle") || strings.Contains(reason, "timeout") || strings.Contains(reason, "TIMEOUT") || strings.Contains(reason, "IDLE"):
+			return FlowEndReasonIdle
+		case strings.Contains(reason, "forced") || strings.Contains(reason, "clear") || strings.Contains(reason, "admin") || strings.Contains(reason, "FORCED") || strings.Contains(reason, "CLEAR"):
+			return FlowEndReasonForcedEnd
+		case strings.Contains(reason, "evict") || strings.Contains(reason, "resource") || strings.Contains(reason, "full") || strings.Contains(reason, "EVICT"):
+			return FlowEndReasonLackOfResources
+		case strings.Contains(reason, "FIN") || strings.Contains(reason, "RST") || strings.Contains(reason, "fin") || strings.Contains(reason, "rst") || strings.Contains(reason, "close"):
+			return FlowEndReasonEndOfFlow
+		}
+	}
+	if evType == "SESSION_CLOSE" {
+		return FlowEndReasonEndOfFlow
+	}
+	return 0
+}
+
+// deriveFirewallEvent maps a logging event type to an IANA firewallEvent
+// (IE 233) value.
+func deriveFirewallEvent(evType string) uint8 {
+	switch evType {
+	case "SESSION_OPEN":
+		return FirewallEventFlowCreated
+	case "SESSION_CLOSE":
+		return FirewallEventFlowDeleted
+	case "POLICY_DENY", "SESSION_DENY", "SCREEN_DROP":
+		return FirewallEventFlowDenied
+	default:
+		return FirewallEventIgnore
+	}
 }
 
 // exportSessionClose is the shared ExportSessionClose body: enrich one
@@ -289,6 +357,9 @@ func (c *exporterCore) collectDueExports(now time.Time) []FlowRecord {
 		due[i].SrcMask, due[i].DstMask = srcMask, dstMask
 		if misses > 0 {
 			c.routeMaskUnresolved.Add(misses)
+		}
+		if c.MetadataEnricher != nil {
+			c.MetadataEnricher(&due[i])
 		}
 		c.batch.add(due[i])
 	}

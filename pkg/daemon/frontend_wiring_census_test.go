@@ -59,6 +59,8 @@ var grpcConfigFuncWiring = map[string]string{
 	"SurfaceADDNSStatusFn":        "SetSurfaceADDNSStatusFn",
 	"SurfaceADDNSForceFn":         "SetSurfaceADDNSForceFn",
 	"FlowCollectorHealthFn":       "SetFlowCollectorHealthFn",
+	"FlowExportTestFn":            "SetFlowExportTestFn",
+	"RatesFn":                     "SetRatesFn",
 	"CommitFn":                    "SetCommitFns",
 	"CommitConfirmedFn":           "SetCommitFns",
 	"ZeroizeFn":                   "SetFactoryResetFn",

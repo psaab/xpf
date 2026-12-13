@@ -200,6 +200,7 @@ var collectorDescForwarding = []int{
 var collectorDescInterface = []int{
 	xpfCollectorDescFieldIndex("ifacePacketsTotal"),
 	xpfCollectorDescFieldIndex("ifaceBytesTotal"),
+	xpfCollectorDescFieldIndex("ifaceHWDropsTotal"),
 	xpfCollectorDescFieldIndex("interfaceCounterReadErrorsTotal"),
 }
 
