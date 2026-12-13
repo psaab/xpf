@@ -75,8 +75,8 @@ const MAX_EPHEMERAL_SCRATCH_CAP: usize = 16 * 1024;
 /// `max(initialized, published_len)`; only a wrapper that publishes
 /// (build/copy) raises it.
 #[derive(Debug)]
-pub(in crate::afxdp) struct PooledBuffer {
-    pub(in crate::afxdp) buf: Vec<u8>,
+pub(crate) struct PooledBuffer {
+    pub(crate) buf: Vec<u8>,
     initialized: usize,
 }
 
@@ -179,7 +179,7 @@ thread_local! {
 /// otherwise allocates. The result is byte-for-byte and length-identical
 /// to `src.to_vec()` and never aliases `src`.
 #[inline]
-pub(in crate::afxdp) fn checkout(src: &[u8]) -> PooledBuffer {
+pub(crate) fn checkout(src: &[u8]) -> PooledBuffer {
     let mut buf = checkout_with_capacity(src.len());
     buf.extend_from_slice(src);
     buf
@@ -188,7 +188,7 @@ pub(in crate::afxdp) fn checkout(src: &[u8]) -> PooledBuffer {
 /// Check out a reusable empty buffer with at least `capacity` bytes available.
 /// It is intended for builders that write directly into owned queued storage.
 #[inline]
-pub(in crate::afxdp) fn checkout_with_capacity(capacity: usize) -> PooledBuffer {
+pub(crate) fn checkout_with_capacity(capacity: usize) -> PooledBuffer {
     POOL.with(|pool| {
         let mut w = pool
             .borrow_mut()
@@ -284,7 +284,7 @@ pub(in crate::afxdp) fn extend_pooled_for_build(buf: &mut PooledBuffer, capacity
 /// UMEM TX frame — so the buffer is dead. Drops the buffer if the pool
 /// is at its cap.
 #[inline]
-pub(in crate::afxdp) fn recycle(mut w: PooledBuffer) {
+pub(crate) fn recycle(mut w: PooledBuffer) {
     // Successful publish: the checkout filled the whole window and
     // the builder overwrote `0..written`, so the buffer returns
     // initialized up to `max(initialized, len)` even though it was

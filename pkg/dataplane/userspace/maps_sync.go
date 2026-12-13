@@ -1269,6 +1269,7 @@ func (m *Manager) syncIngressIfaceMapLocked(snapshot *ConfigSnapshot) error {
 	}
 	newIngress := buildUserspaceIngressIfindexes(snapshot)
 	taggedOnly := buildUserspaceTaggedOnlyIngressIfindexes(snapshot)
+	bridgePorts := buildUserspaceBridgeDomainIngressIfindexes(snapshot)
 	prior := m.lastIngressIfaces
 	// installed starts as a copy of the new plan: the prune-first
 	// order (#16689) deletes stale rows before any install, so a
@@ -1306,12 +1307,15 @@ func (m *Manager) syncIngressIfaceMapLocked(snapshot *ConfigSnapshot) error {
 		if _, ok := taggedOnly[ifindex]; ok {
 			flags |= userspaceIngressIfaceFlagTaggedOnly
 		}
+		if _, ok := bridgePorts[ifindex]; ok {
+			flags |= userspaceIngressIfaceFlagBridgeDomain
+		}
 		if err := ifaceMap.Update(ifindex, flags, ebpf.UpdateAny); err != nil {
 			retainDebt()
 			return fmt.Errorf("update userspace_ingress_ifaces %d: %w", ifindex, err)
 		}
 	}
-	if err := m.syncIngressIfaceFastMapLocked(prior, newIngress, newIngressSet, taggedOnly); err != nil {
+	if err := m.syncIngressIfaceFastMapLocked(prior, newIngress, newIngressSet, taggedOnly, bridgePorts); err != nil {
 		retainDebt()
 		return err
 	}
@@ -1332,6 +1336,7 @@ func (m *Manager) syncIngressIfaceFastMapLocked(
 	newIngress []uint32,
 	newIngressSet map[uint32]struct{},
 	taggedOnly map[uint32]struct{},
+	bridgePorts map[uint32]struct{},
 ) error {
 	fastMap := m.bpfShim.Map(mapNameUserspaceIngressIfacesFast)
 	if fastMap == nil {
@@ -1348,6 +1353,9 @@ func (m *Manager) syncIngressIfaceFastMapLocked(
 				val |= userspaceIngressIfaceFlagAdjudicated
 				if _, tagged := taggedOnly[idx]; tagged {
 					val |= userspaceIngressIfaceFlagTaggedOnly
+				}
+				if _, bridged := bridgePorts[idx]; bridged {
+					val |= userspaceIngressIfaceFlagBridgeDomain
 				}
 			}
 			if err := fastMap.Update(idx, val, ebpf.UpdateAny); err != nil {
@@ -1375,6 +1383,9 @@ func (m *Manager) syncIngressIfaceFastMapLocked(
 		val := userspaceIngressIfaceFastValid | userspaceIngressIfaceFlagAdjudicated
 		if _, tagged := taggedOnly[ifindex]; tagged {
 			val |= userspaceIngressIfaceFlagTaggedOnly
+		}
+		if _, bridged := bridgePorts[ifindex]; bridged {
+			val |= userspaceIngressIfaceFlagBridgeDomain
 		}
 		if err := fastMap.Update(ifindex, val, ebpf.UpdateAny); err != nil {
 			return fmt.Errorf("update userspace_ingress_ifaces_fast %d: %w", ifindex, err)
@@ -2315,6 +2326,7 @@ func buildUserspaceIngressIfindexes(snapshot *ConfigSnapshot) []uint32 {
 		seen[key] = true
 		out = append(out, key)
 	}
+	out = appendBridgeDomainIngressIfindexes19575(snapshot, refused, seen, out)
 	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
 	return out
 }
@@ -2581,6 +2593,7 @@ func snapshotBindingPlanKey(snapshot *ConfigSnapshot) string {
 			fabRX,
 		)
 	}
+	writeBridgeDomainPlanKey19575(&b, snapshot, refused)
 	return b.String()
 }
 

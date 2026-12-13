@@ -860,6 +860,11 @@ pub(in crate::afxdp) struct ForwardingState {
     pub(in crate::afxdp) has_mpls: bool,
     /// #19577: immutable lock-free MPLS LFIB and per-label/aggregate counters.
     pub(in crate::afxdp) mpls: std::sync::Arc<crate::mpls::MplsLfib>,
+    /// #19575: compiled native userspace L2 bridge domains, IRB/BVI bindings, and L2 ACLs.
+    /// Zero hot-path overhead when `l2.has_bridge_domains == false`.
+    pub(in crate::afxdp) l2: crate::l2::L2State,
+    /// #19575: shared live sharded L2 FDB + atomic L2 counters carried across config applies.
+    pub(in crate::afxdp) l2_runtime: std::sync::Arc<crate::l2::SharedL2Runtime>,
 }
 
 

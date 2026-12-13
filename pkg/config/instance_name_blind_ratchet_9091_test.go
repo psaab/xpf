@@ -328,6 +328,7 @@ var instanceNameBlindCeiling9091 = len(instanceNameBlindBaseline9091)
 // leaf-complete and opts into packedTail + closedWorld together so trailing
 // unknown tokens and case-variant credentials cannot bypass SchemaValidate.
 var instanceNameArmedBaseline9091 = []string{
+	"/bridge-domains/*/bridge-options/static-mac",
 	"/chassis/cluster/control-ports/fpc",
 	"/chassis/cluster/redundancy-group/node",
 	"/chassis/device-map/interface",
@@ -335,6 +336,10 @@ var instanceNameArmedBaseline9091 = []string{
 	"/class-of-service/schedulers",
 	"/class-of-service/schedulers/buffer-size",
 	"/class-of-service/schedulers/transmit-rate",
+	"/firewall/family/bridge/filter",
+	"/firewall/family/bridge/filter/term",
+	"/firewall/family/ethernet-switching/filter",
+	"/firewall/family/ethernet-switching/filter/term",
 	"/firewall/policer",
 	"/forwarding-options/port-mirroring/instance",
 	"/interfaces/*/unit/family/inet/address/vrrp-group/track-interface",

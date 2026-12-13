@@ -43,6 +43,7 @@ func validateFilterLossPriorityWarnings(cfg *Config) []string {
 	}
 	emit("inet", cfg.Firewall.FiltersInet)
 	emit("inet6", cfg.Firewall.FiltersInet6)
+	emit("bridge", cfg.Firewall.FiltersBridge)
 	return warnings
 }
 
@@ -208,6 +209,7 @@ func validateFirewallInterfaceSpecificWarnings(cfg *Config) []string {
 	}
 	emit("inet", cfg.Firewall.FiltersInet)
 	emit("inet6", cfg.Firewall.FiltersInet6)
+	emit("bridge", cfg.Firewall.FiltersBridge)
 	return warnings
 }
 
@@ -520,7 +522,7 @@ func validateImplicitDiscardTermNameWarnings(cfg *Config) []string {
 	for _, fam := range []struct {
 		name    string
 		filters map[string]*FirewallFilter
-	}{{"inet", cfg.Firewall.FiltersInet}, {"inet6", cfg.Firewall.FiltersInet6}} {
+	}{{"inet", cfg.Firewall.FiltersInet}, {"inet6", cfg.Firewall.FiltersInet6}, {"bridge", cfg.Firewall.FiltersBridge}} {
 		names := make([]string, 0, len(fam.filters))
 		for name := range fam.filters {
 			names = append(names, name)
@@ -601,5 +603,11 @@ func firewallTermFromUnconstrained(t *FirewallFilterTerm) bool {
 		len(t.SourceASNsExcept) == 0 &&
 		len(t.DestASNsExcept) == 0 &&
 		len(t.UnknownCountries) == 0 &&
-		len(t.UnknownASNs) == 0
+		len(t.UnknownASNs) == 0 &&
+		len(t.SourceMACs) == 0 &&
+		len(t.DestMACs) == 0 &&
+		len(t.EtherTypes) == 0 &&
+		len(t.VlanIDs) == 0 &&
+		len(t.InnerVlanIDs) == 0 &&
+		len(t.VlanPCPs) == 0
 }

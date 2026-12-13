@@ -152,6 +152,9 @@ var netdevExclusionClasses = []netdevExclusionClass{
 	{name: "lo0 name", match: func(iface InterfaceSnapshot) bool {
 		return exclusionBaseName(iface) == "lo0"
 	}},
+	{name: "irb name", match: func(iface InterfaceSnapshot) bool {
+		return exclusionBaseName(iface) == "irb"
+	}},
 	{name: "SecureTunnel", match: matchesSecureTunnelClass},
 }
 

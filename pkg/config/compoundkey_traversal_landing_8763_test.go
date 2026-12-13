@@ -266,6 +266,16 @@ func famOnlyCases8763() []famOnlyCase8763 {
 			"firewall {\n family any filter fanyprobe {\n  term t1 { from { protocol tcp; } then { accept; } }\n }\n}\n",
 			"firewall {\n family any {\n }\n}\n",
 			recover8763},
+		{"bridge filter", "",
+			"firewall {\n family bridge {\n  filter fbrprobe {\n   term t1 { from { ether-type arp; } then { accept; } }\n  }\n }\n}\n",
+			"firewall {\n family bridge filter fbrprobe {\n  term t1 { from { ether-type arp; } then { accept; } }\n }\n}\n",
+			"firewall {\n family bridge {\n }\n}\n",
+			recover8763},
+		{"ethernet-switching filter", "",
+			"firewall {\n family ethernet-switching {\n  filter fesprobe {\n   term t1 { from { ether-type arp; } then { accept; } }\n  }\n }\n}\n",
+			"firewall {\n family ethernet-switching filter fesprobe {\n  term t1 { from { ether-type arp; } then { accept; } }\n }\n}\n",
+			"firewall {\n family ethernet-switching {\n }\n}\n",
+			recover8763},
 		{"inet6 filter", "", ifUnit("   family inet6 {\n    filter { input f6probe; }\n   }"), ifUnit("   family inet6 filter input f6probe;"), ifUnit("   family inet6 {\n   }"), recover8763},
 		// #8755: the four links that complete the interface-unit chains. Each is
 		// measured HERE at the compoundKey shape as well as in

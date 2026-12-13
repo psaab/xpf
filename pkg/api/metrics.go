@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1149,6 +1148,19 @@ type xpfCollector struct {
 	// #10097: NDP Neighbor Advertisement learn-refusal counters.
 	ndpNaFragRefusedTotal      *prometheus.Desc
 	ndpNaBadSourceRefusedTotal *prometheus.Desc
+	// #19575: userspace L2 switching / bridge-domain / IRB counters.
+	l2KnownUnicastTotal  *prometheus.Desc
+	l2FloodedTotal       *prometheus.Desc
+	l2FloodCopiesTotal   *prometheus.Desc
+	l2LearnedTotal       *prometheus.Desc
+	l2MovedTotal         *prometheus.Desc
+	l2AgedTotal          *prometheus.Desc
+	l2DropsTotal         *prometheus.Desc
+	l2BviPuntTotal       *prometheus.Desc
+	l2BviInjectTotal     *prometheus.Desc
+	l2BviArpRepliedTotal *prometheus.Desc
+	l2MACEntries         *prometheus.Desc
+	l2BridgeDomains      *prometheus.Desc
 	// #1769: on-demand neighbor-resolver telemetry — the operator-visible
 	// signal for the MissingNeighbor stuck-state.
 	neighborResolverQueueDepth        *prometheus.Desc
@@ -1923,40 +1935,7 @@ func (c *xpfCollector) collectContext(ctx context.Context, ch chan<- prometheus.
 	// #9040: the degraded-path drop reasons, same status pointer and the same
 	// emitted-only-if-read contract.
 	c.emitDegradedPathCounters(ch, userspaceStatus)
-}
-
-// #709: emit per-bucket counter samples. Bucket index maps to a
-// power-of-two ns upper bound; see Rust `bucket_index_for_ns` and
-// cosfmt.go `bucketLowerBoundMicros` for the shared layout. Label is
-// the upper bound so Prometheus histogram consumers can plot a
-// rate()-based le-histogram without needing the Rust-side layout
-// inlined in promql.
-func emitHistogram(ch chan<- prometheus.Metric, desc *prometheus.Desc, hist []uint64, ifindexLabel, queueLabel string) {
-	for i, count := range hist {
-		upperNs := bucketUpperBoundNs(i)
-		m, err := newConstMetric(nil, desc,
-			prometheus.CounterValue,
-			float64(count),
-			ifindexLabel,
-			queueLabel,
-			strconv.FormatUint(upperNs, 10))
-		if err != nil {
-			continue
-		}
-		ch <- m
-	}
-}
-
-// #709: upper-bound ns for histogram bucket index `i`. Bucket 0 is
-// [0, 1024 ns) — upper bound 1024. Bucket N (N >= 1) is
-// [2^(N+9), 2^(N+10)) — upper bound 2^(N+10). Bucket 15 (top bucket)
-// saturates at 2^24 and we report upper bound = math.MaxUint64-safe
-// value (2^25) as the "+Inf" sentinel.
-func bucketUpperBoundNs(i int) uint64 {
-	if i <= 0 {
-		return 1024
-	}
-	return uint64(1) << uint(i+10)
+	c.collectUserspaceL2Stats(ch, userspaceStatus)
 }
 
 func policyCounterID(policySetID uint32, ruleIndex int) uint32 {

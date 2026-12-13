@@ -75,7 +75,10 @@ func validateFirewallPolicerReferencesStrict(cfg *Config) error {
 	if err := check("inet", cfg.Firewall.FiltersInet); err != nil {
 		return err
 	}
-	return check("inet6", cfg.Firewall.FiltersInet6)
+	if err := check("inet6", cfg.Firewall.FiltersInet6); err != nil {
+		return err
+	}
+	return check("bridge", cfg.Firewall.FiltersBridge)
 }
 
 // validateFirewallPolicerNameCollisionStrict hard-rejects a name defined
@@ -400,6 +403,13 @@ func validateFirewallFilterReferencesStrict(cfg *Config) error {
 		_, ok := cfg.Firewall.FiltersInet6[name]
 		return ok
 	}
+	bridgeDefined := func(name string) bool {
+		if cfg.Firewall.FiltersBridge == nil {
+			return false
+		}
+		_, ok := cfg.Firewall.FiltersBridge[name]
+		return ok
+	}
 
 	ifNames := make([]string, 0, len(cfg.Interfaces.Interfaces))
 	for name := range cfg.Interfaces.Interfaces {
@@ -432,8 +442,10 @@ func validateFirewallFilterReferencesStrict(cfg *Config) error {
 			for _, r := range []ref{
 				{unit.FilterInputV4, "inet", "input", inetDefined},
 				{unit.FilterInputV6, "inet6", "input", inet6Defined},
+				{unit.FilterInputBridge, "bridge", "input", bridgeDefined},
 				{unit.FilterOutputV4, "inet", "output", inetDefined},
 				{unit.FilterOutputV6, "inet6", "output", inet6Defined},
+				{unit.FilterOutputBridge, "bridge", "output", bridgeDefined},
 			} {
 				if r.name == "" || r.defined(r.name) {
 					continue
@@ -447,6 +459,26 @@ func validateFirewallFilterReferencesStrict(cfg *Config) error {
 					ifName, unitNum, r.family, r.direction, r.name,
 					r.family, r.name)
 			}
+		}
+	}
+	for _, bd := range cfg.BridgeDomains {
+		if bd == nil {
+			continue
+		}
+		for _, r := range []struct {
+			name      string
+			direction string
+		}{
+			{bd.FilterInput, "input"},
+			{bd.FilterOutput, "output"},
+		} {
+			if r.name == "" || bridgeDefined(r.name) {
+				continue
+			}
+			return fmt.Errorf(
+				"bridge-domain %s filter %s references undefined L2 filter %q "+
+					"(define `firewall family bridge filter %s` or `firewall family ethernet-switching filter %s`)",
+				bd.Name, r.direction, r.name, r.name, r.name)
 		}
 	}
 	return nil
@@ -1143,7 +1175,10 @@ func validateFilterActionsStrict(cfg *Config) error {
 	if err := check("inet", cfg.Firewall.FiltersInet); err != nil {
 		return err
 	}
-	return check("inet6", cfg.Firewall.FiltersInet6)
+	if err := check("inet6", cfg.Firewall.FiltersInet6); err != nil {
+		return err
+	}
+	return check("bridge", cfg.Firewall.FiltersBridge)
 }
 
 // warnFilterTermExpansionOverBound appends an ADVISORY warning (never a hard
@@ -1312,7 +1347,10 @@ func validateFilterMatchValuesStrict(cfg *Config) error {
 	if err := check("inet", cfg.Firewall.FiltersInet); err != nil {
 		return err
 	}
-	return check("inet6", cfg.Firewall.FiltersInet6)
+	if err := check("inet6", cfg.Firewall.FiltersInet6); err != nil {
+		return err
+	}
+	return check("bridge", cfg.Firewall.FiltersBridge)
 }
 
 // validateFilterFlexMatchStrict hard-rejects any firewall-filter term whose
@@ -1847,7 +1885,10 @@ func validateFilterFromMatchStrict(cfg *Config) error {
 	if err := check("inet", cfg.Firewall.FiltersInet); err != nil {
 		return err
 	}
-	return check("inet6", cfg.Firewall.FiltersInet6)
+	if err := check("inet6", cfg.Firewall.FiltersInet6); err != nil {
+		return err
+	}
+	return check("bridge", cfg.Firewall.FiltersBridge)
 }
 
 // validateFilterRoutingInstanceConflictStrict hard-rejects a firewall-filter
@@ -2069,7 +2110,10 @@ func validateFilterTerminalConflictStrict(cfg *Config) error {
 	if err := check("inet", cfg.Firewall.FiltersInet); err != nil {
 		return err
 	}
-	return check("inet6", cfg.Firewall.FiltersInet6)
+	if err := check("inet6", cfg.Firewall.FiltersInet6); err != nil {
+		return err
+	}
+	return check("bridge", cfg.Firewall.FiltersBridge)
 }
 
 // validateFilterDSCPStrict hard-rejects a firewall-filter term whose

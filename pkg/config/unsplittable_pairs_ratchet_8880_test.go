@@ -402,7 +402,8 @@ func TestUnsplittablePairRatchet8880(t *testing.T) {
 		// `loss-priority` and `forwarding-class` (#9882), adding one structural
 		// args>=1 pair (451 -> 452, args>=2 unchanged at 102); the #9882 policer
 		// `then` leaf-walk already unfolds packed runs identically to braced blocks.
-		wantArgs1 = 452
+		// #19575: +6 L2 bridge/ethernet-switching filter/vlan pairs (452 -> 458).
+		wantArgs1 = 458
 	)
 	pairs2, _ := unsplittablePairs8880(2)
 	pairs1, conflict1 := unsplittablePairs8880(1)

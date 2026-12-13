@@ -126,6 +126,12 @@ var valueSlotBindings = map[string]slotAdjudication{
 	"clear dhcp client-identifier interface": {bindFixedPosition, "clear.go handleClearDHCP: req.Interface = args[2] after the `interface` keyword check"},
 
 	"test security-zone interface": {bindKeyword, "main.go testSecurityZone loop"},
+
+	"clear bridge mac-table":                      {bindFixedPosition, "show_bridge_19575.go handleClearBridge: optional args[1] into clear-bridge-mac-table SystemActionRequest.Target"},
+	"clear ethernet-switching table":              {bindFixedPosition, "show_bridge_19575.go handleClearEthernetSwitching: optional args[1] into clear-ethernet-switching-table SystemActionRequest.Target"},
+	"show bridge domain":                          {bindFixedPosition, "show_bridge_19575.go handleShowBridge: optional args[1] packed into bridge-domains:<name>"},
+	"show bridge mac-table":                       {bindFixedPosition, "show_bridge_19575.go handleShowBridge: optional args[1] packed into bridge-mac-table:<name>"},
+	"show ethernet-switching table bridge-domain": {bindFixedPosition, "show_bridge_19575.go handleShowEthernetSwitching: optional args[2] packed into ethernet-switching-table:<name>"},
 }
 
 // discoverValueSlots walks the operational tree and returns every path whose

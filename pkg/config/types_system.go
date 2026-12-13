@@ -1534,6 +1534,7 @@ const (
 type FirewallConfig struct {
 	FiltersInet        map[string]*FirewallFilter          // family inet filters
 	FiltersInet6       map[string]*FirewallFilter          // family inet6 filters
+	FiltersBridge      map[string]*FirewallFilter          `json:",omitempty"` // family bridge / ethernet-switching L2 filters (#19575)
 	Policers           map[string]*PolicerConfig           // named policer definitions
 	ThreeColorPolicers map[string]*ThreeColorPolicerConfig // named three-color policers
 	// CollidingNames records firewall-filter names whose definitions collide
@@ -1702,6 +1703,13 @@ type FirewallFilterTerm struct {
 	Protocols        []string // tcp, udp, icmp, icmpv6, esp, ...
 	DestinationPorts []string // port numbers or names
 	SourcePorts      []string // source port numbers or ranges
+	// #19575: stateless L2 match fields for `firewall family bridge` / `ethernet-switching`.
+	SourceMACs   []string `json:",omitempty"`
+	DestMACs     []string `json:",omitempty"`
+	EtherTypes   []string `json:",omitempty"`
+	VlanIDs      []int    `json:",omitempty"`
+	InnerVlanIDs []int    `json:",omitempty"`
+	VlanPCPs     []int    `json:",omitempty"`
 	// SourcePortsExcept / DestinationPortsExcept are the NEGATED port match
 	// sets (#2622, Junos `from source-port-except` / `destination-port-except`):
 	// match any port EXCEPT the listed ones. They are mutually exclusive with the

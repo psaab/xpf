@@ -128,6 +128,7 @@ var collectorDescFamilies = []collectorDescFamily{
 	{name: "lb", init: (*xpfCollector).initLBDescriptors, fields: collectorDescLB},
 	{name: "bmpforwarding", init: (*xpfCollector).initBMPForwardingDescriptors, fields: collectorDescBMPForwarding},
 	{name: "tailscale", init: (*xpfCollector).initTailscaleDescriptors, fields: collectorDescTailscale},
+	{name: "userspacel2", init: (*xpfCollector).initUserspaceL2Descriptors, fields: collectorDescUserspaceL2},
 }
 
 // initGlobalDescriptors (metrics_descriptors_global.go).
@@ -1065,4 +1066,20 @@ var collectorDescTailscale = []int{
 	xpfCollectorDescFieldIndex("tailscalePuntQueueDropsTotal"),
 	xpfCollectorDescFieldIndex("tailscaleHAStandbyDropsTotal"),
 	xpfCollectorDescFieldIndex("tailscaleRoutes"),
+}
+
+// initUserspaceL2Descriptors (metrics_l2_19575.go).
+var collectorDescUserspaceL2 = []int{
+	xpfCollectorDescFieldIndex("l2KnownUnicastTotal"),
+	xpfCollectorDescFieldIndex("l2FloodedTotal"),
+	xpfCollectorDescFieldIndex("l2FloodCopiesTotal"),
+	xpfCollectorDescFieldIndex("l2LearnedTotal"),
+	xpfCollectorDescFieldIndex("l2MovedTotal"),
+	xpfCollectorDescFieldIndex("l2AgedTotal"),
+	xpfCollectorDescFieldIndex("l2DropsTotal"),
+	xpfCollectorDescFieldIndex("l2BviPuntTotal"),
+	xpfCollectorDescFieldIndex("l2BviInjectTotal"),
+	xpfCollectorDescFieldIndex("l2BviArpRepliedTotal"),
+	xpfCollectorDescFieldIndex("l2MACEntries"),
+	xpfCollectorDescFieldIndex("l2BridgeDomains"),
 }

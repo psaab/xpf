@@ -425,6 +425,12 @@ func (c *CLI) handleShow(args []string) error {
 	case "vlans":
 		return c.showVlans()
 
+	case "bridge":
+		return c.handleShowBridge(args[1:])
+
+	case "ethernet-switching":
+		return c.handleShowEthernetSwitching(args[1:])
+
 	case "task":
 		return c.showTask()
 

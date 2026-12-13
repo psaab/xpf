@@ -306,6 +306,8 @@ func TestFullBuilderPopulatesEverySnapshotField(t *testing.T) {
 		"SYNCookieMasterKey":            "only with an active SYN-cookie screen",
 		"SYNCookieKeyRing":              "only with an active SYN-cookie screen",
 		"Filters":                       "representative config has no firewall filters",
+		"BridgeDomains":                 "representative config has no bridge domains (covered by TestBridgeDomainSnapshotAndIRB19575)",
+		"L2Filters":                     "representative config has no bridge/ethernet-switching L2 filters (covered by TestBridgeDomainSnapshotAndIRB19575)",
 		"Policers":                      "representative config has no policers",
 		"ThreeColorPolicers":            "representative config has no three-color policers",
 		"ClassOfService":                "representative config has no class-of-service",

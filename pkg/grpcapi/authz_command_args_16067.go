@@ -240,6 +240,24 @@ func rpcArgumentForms(cfg *config.Config, fullMethod string, req any, base strin
 			return nil, false
 		}
 		return natRuleStatsArgumentForms(nr, base)
+	case "SystemAction":
+		sa, isAction := req.(*pb.SystemActionRequest)
+		if !isAction || sa == nil {
+			return nil, false
+		}
+		switch sa.GetAction() {
+		case "clear-bridge-mac-table", "clear-ethernet-switching-table":
+			target := strings.TrimSpace(sa.GetTarget())
+			if target == "" {
+				return argforms.ChargeForms(base), true
+			}
+			if !argforms.IsSingleBridgeDomainToken(target) {
+				return nil, false
+			}
+			return argforms.CanonicalForms(base+" "+target, base)
+		default:
+			return argforms.ChargeForms(base), true
+		}
 	}
 	if _, named := methodsWithoutArgumentForms[method]; named {
 		return argforms.ChargeForms(base), true
@@ -294,7 +312,6 @@ var methodsWithoutArgumentForms = map[string]string{
 	"GetRIPStatus":             "no request fields and no canonical command exists in the tree",
 	"GetISISStatus":            "type selects a status view rpcCanonicalCommand cannot name; no canonical command exists in the tree",
 	"GetInterfaces":            "no request fields; the bare charge is argument-complete",
-	"SystemAction":             "verb selects the command via rpcCanonicalCommand; target/candidate fields are not command argument text",
 	"GetSystemInfo":            "type selects a fixed command via systemInfoCanonicalCommand; no free argument text",
 	"GetBGPStatus":             "type selects a fixed command via bgpStatusCanonicalCommand; no free argument text",
 }
@@ -450,6 +467,11 @@ var argumentSampleCommands16067 = []string{
 	"monitor security packet-drop source-prefix 192.0.2.0/24",
 	"show security nat source rule-set rs1",
 	"show security nat source rule r1",
+	"show bridge domain bd100",
+	"show bridge mac-table bd100",
+	"show ethernet-switching table bridge-domain bd100",
+	"clear bridge mac-table bd100",
+	"clear ethernet-switching table bd100",
 }
 
 func init() {

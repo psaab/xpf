@@ -450,10 +450,12 @@ func TestDeclaredFamilyDestArms9883(t *testing.T) {
 	// The explicit arms in compileFirewall today, with their expected pools.
 	// Keep in sync with the dest switch (inet/inet6/any); a new family adds a
 	// row here AND an arm there.
-	wantPools := map[string][2]int{
-		"inet":  {1, 0},
-		"inet6": {0, 1},
-		"any":   {1, 1},
+	wantPools := map[string][3]int{
+		"inet":               {1, 0, 0},
+		"inet6":              {0, 1, 0},
+		"any":                {1, 1, 0},
+		"bridge":             {0, 0, 1},
+		"ethernet-switching": {0, 0, 1},
 	}
 	for fam := range permitted {
 		want, ok := wantPools[fam]
@@ -484,6 +486,9 @@ func TestDeclaredFamilyDestArms9883(t *testing.T) {
 		}
 		if got := len(cfg.Firewall.FiltersInet6); got != want[1] {
 			t.Errorf("family %s: FiltersInet6 = %d, want %d (dest arm drift)", fam, got, want[1])
+		}
+		if got := len(cfg.Firewall.FiltersBridge); got != want[2] {
+			t.Errorf("family %s: FiltersBridge = %d, want %d (dest arm drift)", fam, got, want[2])
 		}
 	}
 }

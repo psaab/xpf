@@ -117,6 +117,14 @@ func runUniformGatesBridgeDomainMembership11387(_ *ConfigTree, cfg *Config, opts
 		if opts.lenientBridgeDomainVlanID {
 			cfg.Warnings = append(cfg.Warnings,
 				fmt.Sprintf("bridge-domain membership (downgraded to warning on tolerant path): %v", err))
+		} else {
+			return err
+		}
+	}
+	if err := validateBridgeDomainL2OptionsStrict19575(cfg); err != nil {
+		if opts.lenientBridgeDomainVlanID {
+			cfg.Warnings = append(cfg.Warnings,
+				fmt.Sprintf("bridge-domain L2 options (downgraded to warning on tolerant path): %v", err))
 			return nil
 		}
 		return err

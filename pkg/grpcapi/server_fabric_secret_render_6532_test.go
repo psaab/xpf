@@ -184,11 +184,13 @@ var showTextAuditTopics = []string{
 	"wireguard-public-key", "zones-detail",
 
 	// Topics matched by equality outside the main switch.
+	"bridge-domains", "bridge-mac-table", "ethernet-switching-table",
 	"class-of-service", "cos-classifier", "cos-forwarding-class",
 	"cos-rewrite-rule", "cos-scheduler-map", "firewall-effective", "interfaces-queue",
 	"monitor-security-flow", "screen-statistics-all",
 
 	// Parameterized topics, with a representative argument each.
+	"bridge-domains:bd0", "bridge-mac-table:bd0", "ethernet-switching-table:bd0",
 	"class-of-service:ge-0-0-1", "cos-classifier:c1",
 	"cos-rewrite-rule:name=rw-dscp", "cos-scheduler-map:m1",
 	"firewall-effective:inet", "firewall-effective-filter:f1",

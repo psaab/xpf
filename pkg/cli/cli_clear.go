@@ -50,6 +50,10 @@ func (c *CLI) handleClear(args []string) error {
 	switch args[0] {
 	case "arp":
 		return c.handleClearArp(args[1:])
+	case "bridge":
+		return c.handleClearBridge(args[1:])
+	case "ethernet-switching":
+		return c.handleClearEthernetSwitching(args[1:])
 	case "ipv6":
 		return c.handleClearIPv6(args[1:])
 	case "security":

@@ -140,6 +140,7 @@ var restReadPermissions = map[string]config.LoginClassPermission{
 	"GET /api/v1/interfaces":                         config.PermView,
 	"GET /api/v1/interfaces/detail":                  config.PermView,
 	"GET /api/v1/rates":                              config.PermView,
+	"GET /api/v1/state/bridge-domains":               config.PermView,
 	"GET /api/v1/routes":                             config.PermView,
 	"GET /api/v1/state/mpls":                         config.PermView,
 	"GET /api/v1/routing/bgp":                        config.PermView,

@@ -915,6 +915,9 @@ func (s *Server) SystemAction(ctx context.Context, req *pb.SystemActionRequest) 
 		}
 		return &pb.SystemActionResponse{Message: "ARP cache cleared"}, nil
 
+	case "clear-bridge-mac-table", "clear-ethernet-switching-table":
+		return s.clearBridgeMACTableAction(req.Target)
+
 	case "clear-interfaces-statistics":
 		return &pb.SystemActionResponse{
 			Message: "Interface statistics counters noted\n(kernel counters are cumulative and cannot be reset)",

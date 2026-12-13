@@ -1226,6 +1226,7 @@ func compactNormalizeInScope(containerKeyword, head string) bool {
 		// use. Caught by TestCompactBlockEquivalenceInventory2419 flagging a
 		// NEW compact-blind site, not by review.
 		"any filter",
+		"bridge filter", "ethernet-switching filter",
 		"inet filter",
 		"inet6 filter",
 		"single-rate committed-burst-size",

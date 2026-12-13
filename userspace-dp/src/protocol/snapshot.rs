@@ -1068,6 +1068,22 @@ pub(crate) struct ConfigSnapshot {
         skip_serializing_if = "Option::is_none"
     )]
     pub dpi_config: Option<super::dpi::DpiConfigSnapshot>,
+    /// #19575: native userspace bridge domains (members, IRB/BVI, static MACs, aging/caps).
+    #[serde(
+        rename = "bridge_domains",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protocol::null_tolerant_vec"
+    )]
+    pub bridge_domains: Vec<super::l2::BridgeDomainSnapshot>,
+    /// #19575: stateless L2 firewall filters (`firewall family bridge` / `ethernet-switching`).
+    #[serde(
+        rename = "l2_filters",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protocol::null_tolerant_vec"
+    )]
+    pub l2_filters: Vec<super::l2::L2FilterSnapshot>,
 }
 
 /// Default MTU floor for the slow-path TUN (#2408). The kernel creates a TUN

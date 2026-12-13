@@ -99,6 +99,37 @@ impl crate::afxdp::Coordinator {
         }
         let state = Arc::new(state);
         self.ha.rg_runtime.store(Arc::clone(&state));
+        // #19575: propagate lease-aware HA RG state to the shared L2 runtime and
+        // purge dynamic MAC entries on demoted RGs so failover never leaves stale blackholes.
+        {
+            let mut l2_groups = BTreeMap::new();
+            for (&rg_id, rt) in state.iter() {
+                let active_until_secs = match rt.lease {
+                    HAForwardingLease::ActiveUntil(until) => until,
+                    HAForwardingLease::Inactive => 0,
+                };
+                l2_groups.insert(
+                    rg_id,
+                    crate::l2::L2HaGroupLease {
+                        active: rt.active,
+                        active_until_secs,
+                    },
+                );
+            }
+            self.forwarding
+                .l2_runtime
+                .set_ha_groups(l2_groups.clone());
+            let live_l2 = Arc::clone(&self.ha.runtime_reader().load().forwarding().l2_runtime);
+            if !Arc::ptr_eq(&self.forwarding.l2_runtime, &live_l2) {
+                live_l2.set_ha_groups(l2_groups);
+            }
+            for &rg_id in &demoted_rgs {
+                let _ = self.forwarding.l2_runtime.purge_rg(rg_id);
+                if !Arc::ptr_eq(&self.forwarding.l2_runtime, &live_l2) {
+                    let _ = live_l2.purge_rg(rg_id);
+                }
+            }
+        }
         drop(_held);
         if state.is_empty() {
             // #18621: HA -> standalone transition; purge all peer-synced

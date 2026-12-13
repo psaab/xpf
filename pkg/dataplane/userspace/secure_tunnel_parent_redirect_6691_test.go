@@ -310,6 +310,16 @@ func TestExclusionClassesAgreeAcrossParentAndChild(t *testing.T) {
 			wantDisagree: false,
 		},
 		{
+			class: "irb name",
+			lines: []string{
+				"set interfaces irb unit 7 family inet address 10.77.0.1/24",
+				"set security zones security-zone trust interfaces irb.7",
+			},
+			base:         "irb",
+			child:        "irb.7",
+			wantDisagree: false,
+		},
+		{
 			// LocalFabric + the `fab` name arm together. Only a `fab*`
 			// interface ever carries LocalFabricMember — the compiler sets it
 			// on the fab0/fab1 InterfaceConfig, not on the member NIC
@@ -559,6 +569,18 @@ func TestExclusionClassesDisagreeTheOtherWayToo(t *testing.T) {
 			wantSharedNetdev:  true,
 		},
 		{
+			class: "irb name",
+			lines: []string{
+				"set interfaces irb unit 0 family inet address 10.77.0.1/24",
+				"set security zones security-zone trust interfaces irb.0",
+			},
+			base:              "irb",
+			child:             "irb.0",
+			wantChildExcluded: true,
+			wantBaseExcluded:  true,
+			wantSharedNetdev:  true,
+		},
+		{
 			// LocalFabric is one InterfaceConfig field copied onto both rows,
 			// and `fab` is a name arm, so this class is over-determined in both
 			// directions exactly as the forward test found.
@@ -639,11 +661,11 @@ func TestExclusionClassesDisagreeTheOtherWayToo(t *testing.T) {
 		})
 	}
 
-	// Coverage: same six classes as the forward direction, so the two tests
+	// Coverage: same seven classes as the forward direction, so the two tests
 	// cannot drift apart and leave one direction short of an arm.
-	const wantClasses = 6
+	const wantClasses = 7
 	if got := len([]string{
-		"Tunnel", "fxp name", "em name", "lo0 name", "LocalFabric + fab name", "SecureTunnel",
+		"Tunnel", "fxp name", "em name", "lo0 name", "irb name", "LocalFabric + fab name", "SecureTunnel",
 	}); got != wantClasses {
 		t.Fatalf("enumeration drifted: %d classes, want %d", got, wantClasses)
 	}

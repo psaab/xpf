@@ -203,6 +203,26 @@ func restArgumentForms(cfg *config.Config, route string, r *http.Request, cmd st
 			return argforms.CanonicalForms(cmd+" "+name, cmd)
 		}
 		return argforms.ChargeForms(cmd), true
+	case "GET /api/v1/state/bridge-domains":
+		name := strings.TrimSpace(r.URL.Query().Get("name"))
+		if name == "" {
+			name = strings.TrimSpace(r.URL.Query().Get("bridge-domain"))
+		}
+		if name != "" {
+			if !argforms.IsSingleBridgeDomainToken(name) {
+				return nil, false
+			}
+			domForms, ok := argforms.CanonicalForms(cmd+" "+name, cmd)
+			if !ok {
+				return nil, false
+			}
+			macForms, ok := argforms.CanonicalForms("show bridge mac-table "+name, "show bridge mac-table")
+			if !ok {
+				return nil, false
+			}
+			return mergeUniqueForms19575(domForms, macForms), true
+		}
+		return mergeUniqueForms19575(argforms.ChargeForms(cmd), argforms.ChargeForms("show bridge mac-table")), true
 	case "GET /api/v1/security/nat/deterministic":
 		// #17184: forward/reverse lookup arguments (?internal-host=
 		// / ?nat-ip=&nat-port=, optional ?pool=), mirroring the gRPC
@@ -620,6 +640,22 @@ var argumentSampleCommandsREST16067 = []string{
 	"show security nat source deterministic-nat nat-ip 192.0.2.1 nat-port 1024",
 	"clear dhcp client-identifier interface ge-0/0/0",
 	"show security nat source rule-set rs1",
+	"show bridge domain bd100",
+	"show bridge mac-table bd100",
+}
+
+func mergeUniqueForms19575(groups ...[]string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, group := range groups {
+		for _, f := range group {
+			if f != "" && !seen[f] {
+				seen[f] = true
+				out = append(out, f)
+			}
+		}
+	}
+	return out
 }
 
 func init() {

@@ -22,9 +22,17 @@ COMPARED	applications application <*> timeout
 COMPARED	applications application-set <*> application
 COMPARED	applications application-set <*> application-set
 err (parent stanza does not compile)	apply-groups
+COMPARED	bridge-domains <*> bridge-options mac-table-aging-time
+COMPARED	bridge-domains <*> bridge-options mac-table-size
+COMPARED	bridge-domains <*> bridge-options static-mac <*> interface
+COMPARED	bridge-domains <*> bridge-options static-mac <*> vlan-id
+COMPARED	bridge-domains <*> bvi-mac
 COMPARED	bridge-domains <*> domain-type
+COMPARED	bridge-domains <*> input-filter
 advisory (read, value ignored, warning says so)	bridge-domains <*> interface
+COMPARED	bridge-domains <*> output-filter
 COMPARED	bridge-domains <*> routing-interface
+COMPARED	bridge-domains <*> vlan-id
 COMPARED	bridge-domains <*> vlan-id-list
 COMPARED	chassis cluster additional-authentication-key
 COMPARED	chassis cluster authentication-key
@@ -162,6 +170,28 @@ COMPARED	firewall family any filter <*> term <*> from source-port-except
 COMPARED	firewall family any filter <*> term <*> from source-prefix-list
 COMPARED	firewall family any filter <*> term <*> from tcp-flags
 COMPARED	firewall family any filter <*> term <*> from traffic-class
+COMPARED	firewall family bridge filter <*> term <*> from destination-mac-address
+COMPARED	firewall family bridge filter <*> term <*> from dot1p
+COMPARED	firewall family bridge filter <*> term <*> from ether-type
+COMPARED	firewall family bridge filter <*> term <*> from inner-vlan-id
+COMPARED	firewall family bridge filter <*> term <*> from outer-vlan-id
+COMPARED	firewall family bridge filter <*> term <*> from source-mac-address
+COMPARED	firewall family bridge filter <*> term <*> from user-priority
+COMPARED	firewall family bridge filter <*> term <*> from vlan-id
+COMPARED	firewall family bridge filter <*> term <*> from vlan-pcp
+COMPARED	firewall family bridge filter <*> term <*> then count
+COMPARED	firewall family bridge filter <*> term <*> then policer
+COMPARED	firewall family ethernet-switching filter <*> term <*> from destination-mac-address
+COMPARED	firewall family ethernet-switching filter <*> term <*> from dot1p
+COMPARED	firewall family ethernet-switching filter <*> term <*> from ether-type
+COMPARED	firewall family ethernet-switching filter <*> term <*> from inner-vlan-id
+COMPARED	firewall family ethernet-switching filter <*> term <*> from outer-vlan-id
+COMPARED	firewall family ethernet-switching filter <*> term <*> from source-mac-address
+COMPARED	firewall family ethernet-switching filter <*> term <*> from user-priority
+COMPARED	firewall family ethernet-switching filter <*> term <*> from vlan-id
+COMPARED	firewall family ethernet-switching filter <*> term <*> from vlan-pcp
+COMPARED	firewall family ethernet-switching filter <*> term <*> then count
+COMPARED	firewall family ethernet-switching filter <*> term <*> then policer
 flag (read, but value-less)	firewall family inet filter <*> interface-specific
 COMPARED	firewall family inet filter <*> term <*> from application-category
 COMPARED	firewall family inet filter <*> term <*> from destination-address
@@ -400,6 +430,28 @@ COMPARED	interfaces <*> tunnel wireguard private-key
 advisory (read, value ignored, warning says so)	interfaces <*> tunnel wireguard private-key-file
 COMPARED	interfaces <*> unit <*> description
 flag (read, but value-less)	interfaces <*> unit <*> disable
+COMPARED	interfaces <*> unit <*> family bridge filter input
+COMPARED	interfaces <*> unit <*> family bridge filter output
+COMPARED	interfaces <*> unit <*> family bridge interface-mode
+COMPARED	interfaces <*> unit <*> family bridge native-vlan-id
+COMPARED	interfaces <*> unit <*> family bridge port-mode
+COMPARED	interfaces <*> unit <*> family bridge vlan members
+COMPARED	interfaces <*> unit <*> family bridge vlan-id
+COMPARED	interfaces <*> unit <*> family bridge vlan-id-list
+flag (read, but value-less)	interfaces <*> unit <*> family bridge vlan-rewrite pop
+COMPARED	interfaces <*> unit <*> family bridge vlan-rewrite push
+COMPARED	interfaces <*> unit <*> family bridge vlan-rewrite swap
+COMPARED	interfaces <*> unit <*> family ethernet-switching filter input
+COMPARED	interfaces <*> unit <*> family ethernet-switching filter output
+COMPARED	interfaces <*> unit <*> family ethernet-switching interface-mode
+COMPARED	interfaces <*> unit <*> family ethernet-switching native-vlan-id
+COMPARED	interfaces <*> unit <*> family ethernet-switching port-mode
+COMPARED	interfaces <*> unit <*> family ethernet-switching vlan members
+COMPARED	interfaces <*> unit <*> family ethernet-switching vlan-id
+COMPARED	interfaces <*> unit <*> family ethernet-switching vlan-id-list
+flag (read, but value-less)	interfaces <*> unit <*> family ethernet-switching vlan-rewrite pop
+COMPARED	interfaces <*> unit <*> family ethernet-switching vlan-rewrite push
+COMPARED	interfaces <*> unit <*> family ethernet-switching vlan-rewrite swap
 flag (read, but value-less)	interfaces <*> unit <*> family inet address <*> preferred
 flag (read, but value-less)	interfaces <*> unit <*> family inet address <*> primary
 flag (read, but value-less)	interfaces <*> unit <*> family inet address <*> vrrp-group <*> accept-data

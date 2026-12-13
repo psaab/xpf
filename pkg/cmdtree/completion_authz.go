@@ -46,6 +46,7 @@ const (
 	dynKindRedundancyGroup
 	dynKindForwardingGroup
 	dynKindForwardingPolicy
+	dynKindBridgeDomain
 )
 
 type dynamicNodePathSpec struct {
@@ -95,6 +96,10 @@ var dynamicNodePathSpecs = []dynamicNodePathSpec{
 	// show interfaces
 	{[]string{"show", "interfaces"}, dynKindInterface},
 	{[]string{"show", "interfaces", "queue"}, dynKindInterface},
+	// show bridge / ethernet-switching
+	{[]string{"show", "bridge", "domain"}, dynKindBridgeDomain},
+	{[]string{"show", "bridge", "mac-table"}, dynKindBridgeDomain},
+	{[]string{"show", "ethernet-switching", "table", "bridge-domain"}, dynKindBridgeDomain},
 	// monitor
 	{[]string{"monitor", "traffic", "interface"}, dynKindInterface},
 	{[]string{"monitor", "interface"}, dynKindInterface},
@@ -102,6 +107,8 @@ var dynamicNodePathSpecs = []dynamicNodePathSpec{
 	{[]string{"monitor", "security", "packet-drop", "from-zone"}, dynKindZone},
 	{[]string{"monitor", "security", "packet-drop", "interface"}, dynKindInterface},
 	// clear
+	{[]string{"clear", "bridge", "mac-table"}, dynKindBridgeDomain},
+	{[]string{"clear", "ethernet-switching", "table"}, dynKindBridgeDomain},
 	{[]string{"clear", "security", "flow", "session", "zone"}, dynKindZone},
 	{[]string{"clear", "security", "flow", "session", "interface"}, dynKindInterface},
 	{[]string{"clear", "security", "flow", "session", "source-nat-pool"}, dynKindSourceNATPool},
@@ -450,6 +457,8 @@ func dynamicCandidateConfigPaths(
 		return []string{"forwarding-options forwarding-group " + candidate}, "forwarding-options", false, true
 	case dynKindForwardingPolicy:
 		return []string{"forwarding-options forwarding-policy " + candidate}, "forwarding-options", false, true
+	case dynKindBridgeDomain:
+		return []string{"bridge-domains " + candidate}, "bridge-domains", false, true
 	default:
 		return nil, "", false, false
 	}

@@ -107,3 +107,46 @@ pub fn ipv4_early_pass_to_kernel(dst_v4: u32) -> bool {
 pub fn ipv6_early_pass_to_kernel(dst: [u8; 16], _is_local: bool) -> bool {
     is_ipv6_multicast(dst)
 }
+
+/// #19575: bit 2 in `userspace_ingress_ifaces` marks a bridge-domain member
+/// port whose L2 traffic (ARP, non-IP L2, BUM broadcast/multicast including
+/// IPv6 NDP NS, QinQ/802.1ad, and BVI-destined IP) steers into AF_XDP.
+pub const INGRESS_IFACE_FLAG_BRIDGE_DOMAIN: u8 = 4;
+
+/// #19575: true when the ingress interface is both adjudicated (bit 0) and a
+/// bridge-domain member port (bit 2). Non-BD ports leave bit 2 clear so their
+/// fast path and early kernel-pass rules are untouched.
+#[inline(always)]
+pub fn bridge_domain_port_steers_to_userspace(ingress_iface_flags: u8) -> bool {
+    (ingress_iface_flags & (1 | INGRESS_IFACE_FLAG_BRIDGE_DOMAIN))
+        == (1 | INGRESS_IFACE_FLAG_BRIDGE_DOMAIN)
+}
+
+/// #19575: IPv4 early kernel-pass verdict honoring bridge-domain membership.
+/// Bridge-domain ports never early-pass IPv4 broadcast/multicast to the kernel
+/// so userspace L2 switching handles BUM flooding and IRB/BVI traffic.
+#[inline(always)]
+#[allow(dead_code)]
+pub fn ipv4_early_pass_to_kernel_for_port(dst_v4: u32, ingress_iface_flags: u8) -> bool {
+    if bridge_domain_port_steers_to_userspace(ingress_iface_flags) {
+        return false;
+    }
+    ipv4_early_pass_to_kernel(dst_v4)
+}
+
+/// #19575: IPv6 early kernel-pass verdict honoring bridge-domain membership.
+/// Bridge-domain ports never early-pass IPv6 multicast (including NDP
+/// solicited-node `ff02::1:ff00:0/104`) to the kernel so userspace L2/IRB
+/// handles BUM flooding and BVI NDP solicitation replies.
+#[inline(always)]
+#[allow(dead_code)]
+pub fn ipv6_early_pass_to_kernel_for_port(
+    dst: [u8; 16],
+    is_local: bool,
+    ingress_iface_flags: u8,
+) -> bool {
+    if bridge_domain_port_steers_to_userspace(ingress_iface_flags) {
+        return false;
+    }
+    ipv6_early_pass_to_kernel(dst, is_local)
+}

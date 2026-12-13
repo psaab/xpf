@@ -22,6 +22,7 @@ bgp import	protocols/bgp,routing-instances/*/protocols/bgp
 bgp local-as	protocols/bgp,routing-instances/*/protocols/bgp
 bgp multipath	protocols/bgp,routing-instances/*/protocols/bgp
 bgp router-id	protocols/bgp,routing-instances/*/protocols/bgp
+bridge filter	firewall/family/bridge,interfaces/*/unit/family/bridge
 classifiers dscp	class-of-service/classifiers,class-of-service/interfaces/classifiers,class-of-service/interfaces/unit/classifiers
 classifiers ieee-802.1	class-of-service/classifiers,class-of-service/interfaces/classifiers,class-of-service/interfaces/unit/classifiers
 classifiers inet-precedence	class-of-service/classifiers,class-of-service/interfaces/classifiers,class-of-service/interfaces/unit/classifiers
@@ -34,10 +35,11 @@ dead-peer-detection threshold	security/ike/gateway/dead-peer-detection,security/
 deny log	security/policies/from-zone/policy/then/deny,security/policies/global/policy/then/deny
 dscp forwarding-class	class-of-service/classifiers/dscp,class-of-service/rewrite-rules/dscp
 dynamic-dns provider	interfaces/*/unit/family/inet/dynamic-dns,interfaces/*/unit/family/inet6/dynamic-dns,system/services/dynamic-dns
-filter input	interfaces/*/unit/family/inet/filter,interfaces/*/unit/family/inet6/filter
+ethernet-switching filter	firewall/family/ethernet-switching,interfaces/*/unit/family/ethernet-switching
+filter input	interfaces/*/unit/family/bridge/filter,interfaces/*/unit/family/ethernet-switching/filter,interfaces/*/unit/family/inet/filter,interfaces/*/unit/family/inet6/filter
 filter interface-specific	firewall/family/any/filter,firewall/family/inet/filter,firewall/family/inet6/filter,firewall/filter
-filter output	interfaces/*/unit/family/inet/filter,interfaces/*/unit/family/inet6/filter
-filter term	firewall/family/any/filter,firewall/family/inet/filter,firewall/family/inet6/filter,firewall/filter
+filter output	interfaces/*/unit/family/bridge/filter,interfaces/*/unit/family/ethernet-switching/filter,interfaces/*/unit/family/inet/filter,interfaces/*/unit/family/inet6/filter
+filter term	firewall/family/any/filter,firewall/family/bridge/filter,firewall/family/ethernet-switching/filter,firewall/family/inet/filter,firewall/family/inet6/filter,firewall/filter
 flexible-match-range range	firewall/family/any/filter/term/from/flexible-match-range,firewall/family/inet/filter/term/from/flexible-match-range,firewall/family/inet6/filter/term/from/flexible-match-range,firewall/filter/term/from/flexible-match-range
 flood threshold	security/screen/ids-option/icmp/flood,security/screen/ids-option/udp/flood
 flow-server port	forwarding-options/sampling/instance/family/inet/output/flow-server,forwarding-options/sampling/instance/family/inet6/output/flow-server
@@ -215,7 +217,7 @@ template template-refresh-rate	services/flow-monitoring/version-ipfix/template,s
 template-refresh-rate seconds	services/flow-monitoring/version-ipfix/template/template-refresh-rate,services/flow-monitoring/version9/template/template-refresh-rate
 then as-path-prepend	policy-options/policy-statement/term/then,policy-options/policy-statement/then
 then community	policy-options/policy-statement/term/then,policy-options/policy-statement/then
-then count	firewall/family/any/filter/term/then,firewall/family/inet/filter/term/then,firewall/family/inet6/filter/term/then,firewall/filter/term/then,security/policies/from-zone/policy/then,security/policies/global/policy/then
+then count	firewall/family/any/filter/term/then,firewall/family/bridge/filter/term/then,firewall/family/ethernet-switching/filter/term/then,firewall/family/inet/filter/term/then,firewall/family/inet6/filter/term/then,firewall/filter/term/then,security/policies/from-zone/policy/then,security/policies/global/policy/then
 then dscp	firewall/family/any/filter/term/then,firewall/family/inet/filter/term/then,firewall/family/inet6/filter/term/then,firewall/filter/term/then,firewall/policer/then
 then forwarding-class	firewall/family/any/filter/term/then,firewall/family/inet/filter/term/then,firewall/family/inet6/filter/term/then,firewall/filter/term/then,firewall/policer/then,firewall/three-color-policer/then
 then load-balance	policy-options/policy-statement/term/then,policy-options/policy-statement/then
@@ -226,7 +228,7 @@ then metric	policy-options/policy-statement/term/then,policy-options/policy-stat
 then metric-type	policy-options/policy-statement/term/then,policy-options/policy-statement/then
 then next-hop	policy-options/policy-statement/term/then,policy-options/policy-statement/then
 then origin	policy-options/policy-statement/term/then,policy-options/policy-statement/then
-then policer	firewall/family/any/filter/term/then,firewall/family/inet/filter/term/then,firewall/family/inet6/filter/term/then,firewall/filter/term/then
+then policer	firewall/family/any/filter/term/then,firewall/family/bridge/filter/term/then,firewall/family/ethernet-switching/filter/term/then,firewall/family/inet/filter/term/then,firewall/family/inet6/filter/term/then,firewall/filter/term/then
 then routing-instance	firewall/family/any/filter/term/then,firewall/family/inet/filter/term/then,firewall/family/inet6/filter/term/then,firewall/filter/term/then
 then traffic-class	firewall/family/any/filter/term/then,firewall/family/inet/filter/term/then,firewall/family/inet6/filter/term/then,firewall/filter/term/then
 tunnel clear-dont-fragment-bit	interfaces/*/tunnel,interfaces/*/unit/tunnel

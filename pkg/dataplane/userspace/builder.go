@@ -249,6 +249,8 @@ func buildSnapshotWithSchedulerStateAndNATCountersAndFailClosedProvider(cfg *con
 		return nil, err
 	}
 	interfaces = markConnectedRGPeerOwned(cfg, interfaces, provider)
+	bridgeDomains := buildBridgeDomainSnapshots(cfg, interfaces)
+	l2Filters := buildL2FilterSnapshots(cfg)
 	mirrorConfigs, mirrorExclusions := buildMirrorConfigSnapshots(cfg, interfaces)
 	synCookieKey, synCookieKeyRing := buildSYNCookieKeys(cfg, synCookieNow())
 	bindlessSelectorRows := buildBindlessSelectorRows(cfg)
@@ -319,6 +321,8 @@ func buildSnapshotWithSchedulerStateAndNATCountersAndFailClosedProvider(cfg *con
 		MPLS:                  buildMplsSnapshot(cfg),
 		FlowExport:            buildFlowExportSnapshot(cfg),
 		MirrorConfigs:         mirrorConfigs,
+		BridgeDomains:         bridgeDomains,
+		L2Filters:             l2Filters,
 		MirrorExclusions:      mirrorExclusions,
 		AddressBooks:          addressBooks,
 		AppCatalog:            appCatalog,

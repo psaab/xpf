@@ -44,6 +44,9 @@ func validateFirewallUnknownChildrenStrict(cfg *Config) error {
 	if err := checkFilters("inet6", cfg.Firewall.FiltersInet6); err != nil {
 		return err
 	}
+	if err := checkFilters("bridge", cfg.Firewall.FiltersBridge); err != nil {
+		return err
+	}
 
 	for _, rs := range cfg.Security.NAT.Source {
 		if rs == nil {

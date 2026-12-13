@@ -1,0 +1,742 @@
+//! Native userspace L2 switching, bridge domains, stateless L2 ACLs, and IRB/BVI (#19575).
+//!
+//! Architecture:
+//! - [`fib`]: 64-shard cache-line-padded (`#[repr(align(128))]`) open-addressed
+//!   MAC learning table (`ShardedL2Fib`) with seeded shard+slot hashing,
+//!   backward-shift deletion, read-lock steady-state refresh debounce, lock-free
+//!   exact per-BD dynamic caps, atomic epoch static MAC reconciliation, aging
+//!   sweeps, and HA RG purges. [`L2Endpoint`] includes `RemoteVtep` for `#19576`.
+//! - [`acl`]: Stateless `firewall family bridge` / `ethernet-switching` filter
+//!   compiler & fail-closed evaluator with persistent counters/policers.
+//! - [`vlan`]: 802.1Q VLAN push/pop/swap + native-VLAN untagged egress + UMEM/MTU guard.
+//! - [`ndp`]: Userspace BVI ARP & IPv6 NDP Neighbor Solicitation responders.
+//! - [`forward`]: Bridge-domain ingress switching, hairpin/split-horizon filtering,
+//!   bounded BUM flood fan-out (pooled buffers), and IRB/BVI L2<->L3 bridging.
+
+pub(crate) mod acl;
+pub(crate) mod build;
+pub(crate) mod fib;
+pub(crate) mod forward;
+pub(crate) mod ndp;
+pub(crate) mod vlan;
+
+#[cfg(test)]
+mod tests;
+
+use arc_swap::ArcSwap;
+use crate::afxdp::binding_state::BindingLiveState;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+
+pub(crate) use acl::{L2AclCounter, L2AclPolicer, L2AclState};
+pub(crate) use fib::{L2Endpoint, ShardedL2Fib};
+pub(crate) use forward::{
+    L2DropReason, L2IngressAction, L2TxTarget, L3ToBviAction, evaluate_l2_ingress,
+    evaluate_l3_to_bvi_egress,
+};
+pub(crate) use vlan::L2VlanRewriteAction;
+
+/// Bit 63 in `SharedL2Runtime::ha_state_packed` marks HA cluster mode active.
+/// Bits 0..63 mirror active RG IDs `0..62` atomically with zero torn reads.
+const HA_STATE_CONFIGURED_BIT: u64 = 1u64 << 63;
+
+/// Per-RG lease mirror for lock-free watchdog-lease-aware HA checks (including RG >= 63).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct L2HaGroupLease {
+    pub(crate) active: bool,
+    pub(crate) active_until_secs: u64,
+}
+
+impl L2HaGroupLease {
+    #[inline]
+    pub(crate) fn is_forwarding_active(self, now_secs: u64) -> bool {
+        self.active && self.active_until_secs != 0 && now_secs <= self.active_until_secs
+    }
+}
+
+/// Wire-ready snapshot of aggregate L2 dataplane counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct L2StatsSnapshot {
+    pub(crate) known_unicast: u64,
+    pub(crate) flooded: u64,
+    pub(crate) flood_copies: u64,
+    pub(crate) flood_capped: u64,
+    pub(crate) hairpin_dropped: u64,
+    pub(crate) split_horizon_dropped: u64,
+    pub(crate) no_members_dropped: u64,
+    pub(crate) learned: u64,
+    pub(crate) moved: u64,
+    pub(crate) aged: u64,
+    pub(crate) learn_full: u64,
+    pub(crate) acl_dropped: u64,
+    pub(crate) acl_policed_dropped: u64,
+    pub(crate) ha_inactive_dropped: u64,
+    pub(crate) vlan_rewrite_errors: u64,
+    pub(crate) mtu_dropped: u64,
+    pub(crate) bvi_punt: u64,
+    pub(crate) bvi_inject: u64,
+    pub(crate) bvi_arp_replied: u64,
+}
+
+/// Lock-free atomic L2 dataplane counters shared across workers and scraped by status/metrics.
+#[derive(Debug, Default)]
+pub(crate) struct L2AtomicStats {
+    pub(crate) known_unicast: AtomicU64,
+    pub(crate) flooded: AtomicU64,
+    pub(crate) flood_copies: AtomicU64,
+    pub(crate) flood_capped: AtomicU64,
+    pub(crate) hairpin_dropped: AtomicU64,
+    pub(crate) split_horizon_dropped: AtomicU64,
+    pub(crate) no_members_dropped: AtomicU64,
+    pub(crate) learned: AtomicU64,
+    pub(crate) moved: AtomicU64,
+    pub(crate) aged: AtomicU64,
+    pub(crate) learn_full: AtomicU64,
+    pub(crate) acl_dropped: AtomicU64,
+    pub(crate) acl_policed_dropped: AtomicU64,
+    pub(crate) ha_inactive_dropped: AtomicU64,
+    pub(crate) vlan_rewrite_errors: AtomicU64,
+    pub(crate) mtu_dropped: AtomicU64,
+    pub(crate) bvi_punt: AtomicU64,
+    pub(crate) bvi_inject: AtomicU64,
+    pub(crate) bvi_arp_replied: AtomicU64,
+}
+
+impl L2AtomicStats {
+    #[inline]
+    pub(crate) fn snapshot(&self) -> L2StatsSnapshot {
+        L2StatsSnapshot {
+            known_unicast: self.known_unicast.load(Ordering::Relaxed),
+            flooded: self.flooded.load(Ordering::Relaxed),
+            flood_copies: self.flood_copies.load(Ordering::Relaxed),
+            flood_capped: self.flood_capped.load(Ordering::Relaxed),
+            hairpin_dropped: self.hairpin_dropped.load(Ordering::Relaxed),
+            split_horizon_dropped: self.split_horizon_dropped.load(Ordering::Relaxed),
+            no_members_dropped: self.no_members_dropped.load(Ordering::Relaxed),
+            learned: self.learned.load(Ordering::Relaxed),
+            moved: self.moved.load(Ordering::Relaxed),
+            aged: self.aged.load(Ordering::Relaxed),
+            learn_full: self.learn_full.load(Ordering::Relaxed),
+            acl_dropped: self.acl_dropped.load(Ordering::Relaxed),
+            acl_policed_dropped: self.acl_policed_dropped.load(Ordering::Relaxed),
+            ha_inactive_dropped: self.ha_inactive_dropped.load(Ordering::Relaxed),
+            vlan_rewrite_errors: self.vlan_rewrite_errors.load(Ordering::Relaxed),
+            mtu_dropped: self.mtu_dropped.load(Ordering::Relaxed),
+            bvi_punt: self.bvi_punt.load(Ordering::Relaxed),
+            bvi_inject: self.bvi_inject.load(Ordering::Relaxed),
+            bvi_arp_replied: self.bvi_arp_replied.load(Ordering::Relaxed),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn inc_drop(&self, reason: L2DropReason) {
+        match reason {
+            L2DropReason::Hairpin => {
+                self.hairpin_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            L2DropReason::SplitHorizon => {
+                self.split_horizon_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            L2DropReason::NoMembers => {
+                self.no_members_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            L2DropReason::AclDiscard => {
+                self.acl_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            L2DropReason::AclPolicer => {
+                self.acl_policed_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            L2DropReason::HaInactive => {
+                self.ha_inactive_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            L2DropReason::VlanRewrite | L2DropReason::Malformed => {
+                self.vlan_rewrite_errors.fetch_add(1, Ordering::Relaxed);
+            }
+            L2DropReason::MtuExceeded => {
+                self.mtu_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Ingress classification key for bridged ports: `(bind_ifindex, outer_vlan_id)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct L2IngressKey {
+    pub(crate) bind_ifindex: i32,
+    pub(crate) vlan_id: u16,
+}
+
+/// One member port in a bridge domain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct L2MemberRuntime {
+    pub(crate) name: String,
+    pub(crate) ifindex: i32,
+    pub(crate) bind_ifindex: i32,
+    /// Configured wire VLAN ID (0 = untagged / access port).
+    pub(crate) vlan_id: u16,
+    /// Native VLAN ID on a trunk port (0 = none).
+    pub(crate) native_vlan_id: u16,
+    /// Effective egress MTU (L3 payload bytes; 0 defaults to 1500).
+    pub(crate) mtu: usize,
+    /// Redundancy group ID (0 = standalone / always active; >0 = gated by HA).
+    pub(crate) redundancy_group: i32,
+    /// Split-horizon group (0 = local port; >0 = suppress forwarding within group).
+    pub(crate) split_horizon_group: u16,
+    /// Explicit egress VLAN rewrite action (default derived from `vlan_id` & `native_vlan_id`).
+    pub(crate) egress_vlan_rewrite: L2VlanRewriteAction,
+    /// Optional per-member L2 ingress filter index into `L2AclState::filters`.
+    pub(crate) filter_input: Option<usize>,
+    /// Optional per-member L2 egress filter index into `L2AclState::filters`.
+    pub(crate) filter_output: Option<usize>,
+    /// Admin/link operational usability.
+    pub(crate) link_up: bool,
+    /// Future `#19576` VXLAN remote VTEP descriptor (None for local ports).
+    pub(crate) remote_vtep: Option<(u32, IpAddr)>,
+}
+
+impl L2MemberRuntime {
+    #[inline]
+    pub(crate) fn effective_mtu(&self) -> usize {
+        if self.mtu > 0 { self.mtu } else { 1500 }
+    }
+
+    #[inline]
+    pub(crate) fn to_endpoint(&self) -> L2Endpoint {
+        if let Some((vni, vtep_ip)) = self.remote_vtep {
+            L2Endpoint::RemoteVtep {
+                vni,
+                vtep_ip,
+                split_horizon_group: self.split_horizon_group,
+            }
+        } else {
+            L2Endpoint::LocalPort {
+                ifindex: self.ifindex,
+                bind_ifindex: self.bind_ifindex,
+                vlan_id: self.vlan_id,
+                redundancy_group: self.redundancy_group,
+                split_horizon_group: self.split_horizon_group,
+            }
+        }
+    }
+}
+
+/// Bridge Virtual Interface (IRB) binding attached to a bridge domain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct L2BviRuntime {
+    pub(crate) irb_name: String,
+    pub(crate) irb_ifindex: i32,
+    pub(crate) bd_id: u16,
+    pub(crate) mac: [u8; 6],
+    pub(crate) ipv4_addrs: Vec<Ipv4Addr>,
+    pub(crate) ipv6_addrs: Vec<Ipv6Addr>,
+    pub(crate) redundancy_group: i32,
+}
+
+/// Static MAC entry configured on a bridge domain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct L2StaticMacRuntime {
+    pub(crate) mac: [u8; 6],
+    pub(crate) endpoint: L2Endpoint,
+    pub(crate) member_name: String,
+}
+
+/// Compiled runtime configuration for a single bridge domain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BridgeDomainRuntime {
+    pub(crate) bd_id: u16,
+    pub(crate) name: String,
+    pub(crate) vlan_ids: Vec<u16>,
+    pub(crate) mac_aging_ns: u64,
+    pub(crate) mac_table_size: usize,
+    pub(crate) members: Vec<L2MemberRuntime>,
+    pub(crate) bvi: Option<L2BviRuntime>,
+    pub(crate) static_macs: Vec<L2StaticMacRuntime>,
+    pub(crate) filter_input: Option<usize>,
+    pub(crate) filter_output: Option<usize>,
+}
+
+impl BridgeDomainRuntime {
+    #[inline]
+    pub(crate) fn find_member_by_endpoint(&self, ep: L2Endpoint) -> Option<&L2MemberRuntime> {
+        match ep {
+            L2Endpoint::LocalPort {
+                ifindex,
+                bind_ifindex,
+                vlan_id,
+                ..
+            } => self.members.iter().find(|m| {
+                m.remote_vtep.is_none()
+                    && m.ifindex == ifindex
+                    && m.bind_ifindex == bind_ifindex
+                    && m.vlan_id == vlan_id
+            }),
+            L2Endpoint::RemoteVtep { vni, vtep_ip, .. } => self
+                .members
+                .iter()
+                .find(|m| m.remote_vtep == Some((vni, vtep_ip))),
+            L2Endpoint::Bvi { .. } => None,
+        }
+    }
+}
+
+/// Resolved ingress binding: `(bd_idx, member_idx)` into `L2State::domains`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct L2IngressBinding {
+    pub(crate) bd_idx: u16,
+    pub(crate) member_idx: u16,
+}
+
+/// Immutable per-snapshot L2 state held inside `ForwardingState`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct L2State {
+    /// Fast-path gate: false when zero bridge domains are configured.
+    pub(crate) has_bridge_domains: bool,
+    /// Dense bridge-domain table; each domain carries a stable monotonic `bd_id`.
+    pub(crate) domains: Vec<BridgeDomainRuntime>,
+    /// Lookup from bridge domain name -> dense index in `domains`.
+    pub(crate) domain_by_name: FxHashMap<String, u16>,
+    /// Lookup from stable `bd_id` -> dense index in `domains`.
+    pub(crate) domain_by_id: FxHashMap<u16, u16>,
+    /// Set of physical/bind ifindexes participating in at least one bridge domain.
+    pub(crate) bridge_bind_ifindexes: FxHashSet<i32>,
+    /// Ingress classification map: `(bind_ifindex, outer_vlan_id)` -> `(bd_idx, member_idx)`.
+    pub(crate) ingress_map: FxHashMap<L2IngressKey, L2IngressBinding>,
+    /// Reverse lookup from IRB logical ifindex -> dense `bd_idx` (for L3 -> BVI egress).
+    pub(crate) bvi_by_ifindex: FxHashMap<i32, u16>,
+    /// Lookup from logical member ifindex -> member name (for display/status).
+    pub(crate) member_name_by_ifindex: FxHashMap<i32, String>,
+    /// Compiled stateless L2 ACL filters (`firewall family bridge` / `ethernet-switching`).
+    pub(crate) acls: L2AclState,
+}
+
+impl L2State {
+    #[inline]
+    pub(crate) fn is_bridge_port(&self, bind_ifindex: i32) -> bool {
+        self.has_bridge_domains && self.bridge_bind_ifindexes.contains(&bind_ifindex)
+    }
+
+    #[inline]
+    pub(crate) fn lookup_ingress(
+        &self,
+        bind_ifindex: i32,
+        vlan_id: u16,
+    ) -> Option<(&BridgeDomainRuntime, &L2MemberRuntime)> {
+        if !self.has_bridge_domains {
+            return None;
+        }
+        let binding = self.ingress_map.get(&L2IngressKey {
+            bind_ifindex,
+            vlan_id,
+        })?;
+        let bd = self.domains.get(binding.bd_idx as usize)?;
+        let member = bd.members.get(binding.member_idx as usize)?;
+        Some((bd, member))
+    }
+
+    #[inline]
+    pub(crate) fn lookup_bvi(
+        &self,
+        irb_ifindex: i32,
+    ) -> Option<(&BridgeDomainRuntime, &L2BviRuntime)> {
+        if !self.has_bridge_domains {
+            return None;
+        }
+        let &bd_idx = self.bvi_by_ifindex.get(&irb_ifindex)?;
+        let bd = self.domains.get(bd_idx as usize)?;
+        let bvi = bd.bvi.as_ref()?;
+        Some((bd, bvi))
+    }
+
+    #[inline]
+    pub(crate) fn domain_name(&self, bd_id: u16) -> &str {
+        self.domain_by_id
+            .get(&bd_id)
+            .and_then(|&idx| self.domains.get(idx as usize))
+            .map(|d| d.name.as_str())
+            .unwrap_or("")
+    }
+
+    #[inline]
+    pub(crate) fn domain_id_by_name(&self, name: &str) -> Option<u16> {
+        let &idx = self.domain_by_name.get(name)?;
+        self.domains.get(idx as usize).map(|d| d.bd_id)
+    }
+
+    /// Derive a deterministic locally-administered unicast MAC for a bridge domain's BVI
+    /// when the operator did not supply an explicit MAC (`02:bf:bd:<id_hi>:<id_lo>:<hash>`).
+    /// Matches Go `deriveBVIMAC19575` byte-for-byte.
+    pub(crate) fn derive_bvi_mac(bd_name: &str, ordinal: u16) -> [u8; 6] {
+        let mut h: u32 = 0x811c_9dc5;
+        for b in bd_name.as_bytes() {
+            h ^= u32::from(*b);
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        [
+            0x02,
+            0xbf,
+            0xbd,
+            (ordinal >> 8) as u8,
+            (ordinal & 0xff) as u8,
+            (h & 0xff) as u8,
+        ]
+    }
+}
+
+/// Monotonic bridge-domain name -> stable `bd_id` allocator (never reuses a deleted BD's ID
+/// for another surviving BD across config reloads).
+#[derive(Debug)]
+struct BdIdAllocator {
+    name_to_id: FxHashMap<String, u16>,
+    next_id: u16,
+}
+
+impl Default for BdIdAllocator {
+    fn default() -> Self {
+        Self {
+            name_to_id: FxHashMap::default(),
+            next_id: 1,
+        }
+    }
+}
+
+impl BdIdAllocator {
+    fn resolve_or_alloc(&mut self, name: &str) -> u16 {
+        if let Some(&id) = self.name_to_id.get(name) {
+            return id;
+        }
+        let mut candidate = self.next_id;
+        for _ in 0..u16::MAX {
+            if candidate == 0 {
+                candidate = 1;
+            }
+            if !self.name_to_id.values().any(|&used| used == candidate) {
+                self.next_id = candidate.wrapping_add(1);
+                if self.next_id == 0 {
+                    self.next_id = 1;
+                }
+                self.name_to_id.insert(name.to_string(), candidate);
+                return candidate;
+            }
+            candidate = candidate.wrapping_add(1);
+        }
+        0
+    }
+
+    fn prune_except(&mut self, active_names: &[&str]) {
+        self.name_to_id
+            .retain(|name, _| active_names.iter().any(|&a| a == name.as_str()));
+    }
+}
+
+/// Shared live L2 runtime owned by the Coordinator and passed by `Arc` to all workers.
+/// Survives forwarding-state swaps (FDB, stable BD IDs, ACL counters/policers, HA leases).
+pub(crate) struct SharedL2Runtime {
+    pub(crate) fib: ShardedL2Fib,
+    pub(crate) stats: L2AtomicStats,
+    bd_ids: RwLock<BdIdAllocator>,
+    acl_counters: RwLock<FxHashMap<(String, String), Arc<L2AclCounter>>>,
+    acl_policers: RwLock<FxHashMap<String, (u64, u64, Arc<L2AclPolicer>)>>,
+    /// Single-word atomic HA mirror: bit 63 = HA configured, bits 0..62 = active RGs.
+    ha_state_packed: AtomicU64,
+    /// Full lease-aware HA RG table (handles watchdog lease expiry and RG IDs >= 63).
+    ha_groups: ArcSwap<BTreeMap<i32, L2HaGroupLease>>,
+    /// Cross-worker L2 TX lookup: `bind_ifindex -> Arc<BindingLiveState>`.
+    tx_targets: ArcSwap<FxHashMap<i32, Arc<BindingLiveState>>>,
+    last_sweep_ns: AtomicU64,
+}
+
+impl std::fmt::Debug for SharedL2Runtime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedL2Runtime")
+            .field("stats", &self.stats)
+            .field("tx_targets_len", &self.tx_targets.load().len())
+            .finish()
+    }
+}
+
+impl Default for SharedL2Runtime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SharedL2Runtime {
+    pub(crate) fn new() -> Self {
+        Self {
+            fib: ShardedL2Fib::new(),
+            stats: L2AtomicStats::default(),
+            bd_ids: RwLock::new(BdIdAllocator::default()),
+            acl_counters: RwLock::new(FxHashMap::default()),
+            acl_policers: RwLock::new(FxHashMap::default()),
+            ha_state_packed: AtomicU64::new(0),
+            ha_groups: ArcSwap::from_pointee(BTreeMap::new()),
+            tx_targets: ArcSwap::from_pointee(FxHashMap::default()),
+            last_sweep_ns: AtomicU64::new(0),
+        }
+    }
+
+    /// Resolve or allocate a stable monotonic `bd_id` for `bd_name`.
+    pub(crate) fn resolve_or_alloc_bd_id(&self, bd_name: &str) -> u16 {
+        let mut guard = self.bd_ids.write().unwrap_or_else(|e| e.into_inner());
+        guard.resolve_or_alloc(bd_name)
+    }
+
+    /// Reuse or create a persistent L2 ACL counter across `ForwardingState` swaps.
+    pub(crate) fn get_or_create_acl_counter(
+        &self,
+        filter_name: &str,
+        term_key: &str,
+    ) -> Arc<L2AclCounter> {
+        let key = (filter_name.to_string(), term_key.to_string());
+        {
+            let guard = self.acl_counters.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(c) = guard.get(&key) {
+                return Arc::clone(c);
+            }
+        }
+        let mut guard = self.acl_counters.write().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(key)
+                .or_insert_with(|| Arc::new(L2AclCounter::default())),
+        )
+    }
+
+    /// Reuse a live L2 ACL policer token bucket when rate+burst match, else allocate fresh.
+    pub(crate) fn get_or_create_acl_policer(
+        &self,
+        name: &str,
+        bandwidth_bps: u64,
+        burst_bytes: u64,
+    ) -> Arc<L2AclPolicer> {
+        {
+            let guard = self.acl_policers.read().unwrap_or_else(|e| e.into_inner());
+            if let Some((bps, burst, p)) = guard.get(name)
+                && *bps == bandwidth_bps
+                && *burst == burst_bytes
+            {
+                return Arc::clone(p);
+            }
+        }
+        let mut guard = self.acl_policers.write().unwrap_or_else(|e| e.into_inner());
+        if let Some((bps, burst, p)) = guard.get(name)
+            && *bps == bandwidth_bps
+            && *burst == burst_bytes
+        {
+            return Arc::clone(p);
+        }
+        let fresh = Arc::new(L2AclPolicer::from_bandwidth_bps(bandwidth_bps, burst_bytes));
+        guard.insert(
+            name.to_string(),
+            (bandwidth_bps, burst_bytes, Arc::clone(&fresh)),
+        );
+        fresh
+    }
+
+    /// Register active cross-worker TX targets (`bind_ifindex -> BindingLiveState`).
+    pub(crate) fn set_tx_targets(&self, targets: FxHashMap<i32, Arc<BindingLiveState>>) {
+        self.tx_targets.store(Arc::new(targets));
+    }
+
+    /// Look up a cross-worker TX target for `bind_ifindex`.
+    #[inline]
+    pub(crate) fn lookup_tx_target(&self, bind_ifindex: i32) -> Option<Arc<BindingLiveState>> {
+        self.tx_targets.load().get(&bind_ifindex).cloned()
+    }
+
+    /// Update the live HA RG lease table and single-word packed active bitmask atomically.
+    pub(crate) fn set_ha_groups(&self, groups: BTreeMap<i32, L2HaGroupLease>) {
+        let mut packed = if groups.is_empty() {
+            0u64
+        } else {
+            HA_STATE_CONFIGURED_BIT
+        };
+        for (&rg_id, lease) in &groups {
+            if lease.active && (1..63).contains(&rg_id) {
+                packed |= 1u64 << (rg_id as u32);
+            }
+        }
+        if groups.is_empty() {
+            self.ha_state_packed.store(0, Ordering::Release);
+            self.ha_groups.store(Arc::new(groups));
+        } else {
+            self.ha_groups.store(Arc::new(groups));
+            self.ha_state_packed.store(packed, Ordering::Release);
+        }
+    }
+
+    /// Convenience helper for tests / legacy callers without explicit lease deadlines.
+    #[cfg(test)]
+    pub(crate) fn set_ha_state(&self, ha_configured: bool, active_rg_mask: u64) {
+        let mut groups = BTreeMap::new();
+        if ha_configured {
+            for rg_id in 1..63 {
+                let active = (active_rg_mask & (1u64 << rg_id)) != 0;
+                groups.insert(
+                    rg_id,
+                    L2HaGroupLease {
+                        active,
+                        active_until_secs: if active { u64::MAX } else { 0 },
+                    },
+                );
+            }
+            if groups.is_empty() {
+                groups.insert(
+                    1,
+                    L2HaGroupLease {
+                        active: false,
+                        active_until_secs: 0,
+                    },
+                );
+            }
+        }
+        self.set_ha_groups(groups);
+    }
+
+    /// Lock-free, watchdog-lease-aware check whether `rg_id` is forwarding-active at `now_secs`.
+    #[inline]
+    pub(crate) fn is_rg_active_at(&self, rg_id: i32, now_secs: u64) -> bool {
+        if rg_id <= 0 {
+            return true;
+        }
+        let packed = self.ha_state_packed.load(Ordering::Acquire);
+        if (packed & HA_STATE_CONFIGURED_BIT) == 0 {
+            return true;
+        }
+        // Fast reject when RG < 63 and bit is cleared in single-word atomic mask.
+        if rg_id < 63 && (packed & (1u64 << (rg_id as u32))) == 0 {
+            return false;
+        }
+        let groups = self.ha_groups.load();
+        groups
+            .get(&rg_id)
+            .copied()
+            .is_some_and(|lease| lease.is_forwarding_active(now_secs))
+    }
+
+    /// Reconcile static/BVI MACs atomically (mark-and-sweep via epoch, zero wipe window),
+    /// prune removed bridge domains, and prune deleted ACL counters/policers.
+    pub(crate) fn reconcile_state(&self, state: &L2State, now_ns: u64) {
+        let valid_bds: Vec<u16> = state.domains.iter().map(|d| d.bd_id).collect();
+        self.fib.retain_domains(&valid_bds);
+        let active_names: Vec<&str> = state.domains.iter().map(|d| d.name.as_str()).collect();
+        {
+            let mut guard = self.bd_ids.write().unwrap_or_else(|e| e.into_inner());
+            guard.prune_except(&active_names);
+        }
+
+        let epoch = self.fib.next_static_epoch();
+        for bd in &state.domains {
+            self.fib
+                .set_domain_limits(bd.bd_id, bd.mac_table_size, bd.mac_aging_ns);
+            if let Some(bvi) = &bd.bvi {
+                let _ = self.fib.insert_static_with_epoch(
+                    bd.bd_id,
+                    bvi.mac,
+                    L2Endpoint::Bvi {
+                        irb_ifindex: bvi.irb_ifindex,
+                    },
+                    now_ns,
+                    epoch,
+                );
+            }
+            for sm in &bd.static_macs {
+                if !self
+                    .fib
+                    .insert_static_with_epoch(bd.bd_id, sm.mac, sm.endpoint, now_ns, epoch)
+                {
+                    self.stats.learn_full.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let _ = self.fib.sweep_stale_static_entries(epoch);
+        self.prune_acl_caches(&state.acls);
+    }
+
+    fn prune_acl_caches(&self, acls: &L2AclState) {
+        let mut active_counters: FxHashSet<(&str, &str)> = FxHashSet::default();
+        for f in &acls.filters {
+            active_counters.insert((f.name.as_str(), "__implicit_discard__"));
+            for t in &f.terms {
+                active_counters.insert((f.name.as_str(), t.name.as_str()));
+            }
+        }
+        {
+            let mut guard = self.acl_counters.write().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|(f, t), _| active_counters.contains(&(f.as_str(), t.as_str())));
+        }
+        {
+            let mut guard = self.acl_policers.write().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|name, _| acls.policer_by_name.contains_key(name));
+        }
+    }
+
+    /// Purge dynamic MACs belonging to a redundancy group that just lost active ownership.
+    pub(crate) fn purge_rg(&self, rg_id: i32) -> usize {
+        if rg_id <= 0 {
+            return 0;
+        }
+        self.fib.purge_by_rg(rg_id)
+    }
+
+    /// Run aging sweep across all shards using each domain's configured aging timeout.
+    pub(crate) fn sweep_aged(&self, now_ns: u64) -> usize {
+        let removed = self.fib.sweep_aged(now_ns);
+        if removed > 0 {
+            self.stats.aged.fetch_add(removed as u64, Ordering::Relaxed);
+        }
+        removed
+    }
+
+    /// Periodic lock-free-gated MAC aging sweep (at most once every 5s across all workers).
+    #[inline]
+    pub(crate) fn maybe_sweep_aged(&self, now_ns: u64) -> usize {
+        const SWEEP_INTERVAL_NS: u64 = 5_000_000_000;
+        let last = self.last_sweep_ns.load(Ordering::Relaxed);
+        if now_ns.saturating_sub(last) < SWEEP_INTERVAL_NS {
+            return 0;
+        }
+        if self
+            .last_sweep_ns
+            .compare_exchange(last, now_ns, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.sweep_aged(now_ns)
+        } else {
+            0
+        }
+    }
+}
+
+/// Format a 6-byte MAC address as lowercase colon-separated hex (`aa:bb:cc:dd:ee:ff`).
+pub(crate) fn format_mac(mac: [u8; 6]) -> String {
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    )
+}
+
+/// Parse a colon- or hyphen-separated MAC address string into `[u8; 6]`.
+pub(crate) fn parse_mac(s: &str) -> Option<[u8; 6]> {
+    let trimmed = s.trim();
+    let sep = if trimmed.contains(':') {
+        ':'
+    } else if trimmed.contains('-') {
+        '-'
+    } else {
+        return None;
+    };
+    let mut out = [0u8; 6];
+    let mut count = 0usize;
+    for part in trimmed.split(sep) {
+        if count >= 6 || part.is_empty() || part.len() > 2 {
+            return None;
+        }
+        out[count] = u8::from_str_radix(part, 16).ok()?;
+        count += 1;
+    }
+    if count == 6 { Some(out) } else { None }
+}

@@ -1171,6 +1171,7 @@ func NewServer(cfg Config) *Server {
 	mux.HandleFunc("GET /api/v1/security/screen", s.screenHandler)
 	mux.HandleFunc("GET /api/v1/security/events", s.eventsHandler)
 	mux.HandleFunc("GET /api/v1/interfaces", s.interfacesHandler)
+	mux.HandleFunc("GET /api/v1/state/bridge-domains", s.bridgeDomainsHandler)
 	mux.HandleFunc("GET /api/v1/dhcp/leases", s.dhcpLeasesHandler)
 	mux.HandleFunc("GET /api/v1/dhcp/identifiers", s.dhcpIdentifiersHandler)
 	mux.HandleFunc("GET /api/v1/routes", s.routesHandler)

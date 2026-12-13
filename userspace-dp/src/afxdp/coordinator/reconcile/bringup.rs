@@ -541,6 +541,26 @@ fn publish_runtime(
     // `coord.workers` — planning registered nothing, and the map must
     // describe the full plan by the time the first worker reads it.
     let (planned_identities, planned_live) = planned_slot_maps(workers);
+    // #19575: publish cross-worker L2 TX target map (`bind_ifindex -> BindingLiveState`)
+    // so asymmetric multi-worker queue plans can hand off L2 frames via `enqueue_tx_owned`.
+    {
+        let mut l2_tx_targets = rustc_hash::FxHashMap::default();
+        for (slot, ident) in &planned_identities {
+            if let Some(live) = planned_live.get(slot) {
+                l2_tx_targets
+                    .entry(ident.ifindex)
+                    .or_insert_with(|| Arc::clone(live));
+            }
+        }
+        coord
+            .forwarding
+            .l2_runtime
+            .set_tx_targets(l2_tx_targets.clone());
+        let live_l2 = Arc::clone(&coord.ha.runtime_reader().load().forwarding().l2_runtime);
+        if !Arc::ptr_eq(&coord.forwarding.l2_runtime, &live_l2) {
+            live_l2.set_tx_targets(l2_tx_targets);
+        }
+    }
     coord
         .mirror_targets
         .store(Arc::new(super::super::build_mirror_target_map(

@@ -258,4 +258,14 @@ type BridgeDomainConfig struct {
 	// list — keyed on (interface, VID), never on bare VID — so same-VID units
 	// on other trunks are not kernel-bridged across zones.
 	Members []string `json:"-"`
+	// #19575: native userspace L2 bridge-domain options (all omitempty to preserve golden_4406).
+	MacTableSize         int                    `json:",omitempty"`
+	MacAgingSeconds      int                    `json:",omitempty"`
+	StaticMACs           []BridgeStaticMACEntry `json:",omitempty"`
+	BviMAC               string                 `json:",omitempty"`
+	FilterInput          string                 `json:",omitempty"`
+	FilterOutput         string                 `json:",omitempty"`
+	macAgingExplicit     bool
+	macTableSizeExplicit bool
+	invalidBridgeOptions []string
 }

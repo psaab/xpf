@@ -451,16 +451,11 @@ func validateUnsupportedInterfaceStanzasAST(nodes []*Node, lenient bool) ([]stri
 								return nil, err
 							}
 						}
-						if afName == "ethernet-switching" || afName == "bridge" {
-							if label, ok := l2FamilyContentLabel15654(af); ok {
-								if err := emit(
-									"interfaces %s unit %s family %s: `%s` is not supported "+
-										"(xpf has no L2 switching/bridging consumer for this family; remove it) (#15654)",
-									ifName, unitID, afName, label); err != nil {
-									return nil, err
-								}
-							}
-						}
+						// #19575: `family ethernet-switching` / `family bridge` L2 switching
+						// config (interface-mode/port-mode, vlan members, native-vlan-id,
+						// vlan-id, vlan-rewrite) and `filter input|output` are now compiled
+						// and enforced natively in userspace-dp; only unconsumed bindings
+						// (`policer`, `sample`) stay fail-closed above.
 					}
 				}
 			}
@@ -577,19 +572,28 @@ func filterKeywordPositions12090(schema *schemaNode, path []string) []int {
 	return hits
 }
 
-// Filter's only interface consumer has the token shape
-// `unit <n> family inet|inet6 filter input|output <name>`.
+func isConsumedFilterAF19575(af string) bool {
+	return af == "inet" || af == "inet6" || af == "bridge" || af == "ethernet-switching"
+}
+
+func isConsumedFilterFamilyNode19575(n *Node) bool {
+	return isInetFamily(n) || (n != nil && n.Name() == "family" && len(n.Keys) >= 2 &&
+		(n.Keys[1] == "bridge" || n.Keys[1] == "ethernet-switching"))
+}
+
+// Filter's interface consumers have the token shape
+// `unit <n> family inet|inet6|bridge|ethernet-switching filter input|output <name>`.
 // The index check keeps similarly named values in other paths out.
 func isInterfaceFilterConsumerTokens12090(path []string, keyword int) bool {
 	return keyword == 4 && len(path) > 6 &&
 		path[0] == "unit" && path[2] == "family" &&
-		(path[3] == "inet" || path[3] == "inet6") &&
+		isConsumedFilterAF19575(path[3]) &&
 		path[keyword] == "filter" && isFilterDirection12090(path[keyword+1])
 }
 
 // isInterfaceFilterConsumerPath12090 reports whether a `filter` keyword is
-// directly below the only interface path with a typed hook. The compiler
-// consumes both compound `family inet` and split `family { inet { ... } }`.
+// directly below an interface path with a typed hook. The compiler
+// consumes both compound `family <af>` and split `family { <af> { ... } }`.
 func isInterfaceFilterConsumerPath12090(ancestors []*Node) bool {
 	familyIndex, ok := interfaceUnitFamilyAncestorIndex12090(ancestors)
 	if !ok {
@@ -597,10 +601,10 @@ func isInterfaceFilterConsumerPath12090(ancestors []*Node) bool {
 	}
 	family := ancestors[familyIndex]
 	if len(ancestors) == familyIndex+1 {
-		return isInetFamily(family)
+		return isConsumedFilterFamilyNode19575(family)
 	}
 	return len(ancestors) == familyIndex+2 && len(family.Keys) == 1 &&
-		(ancestors[familyIndex+1].Name() == "inet" || ancestors[familyIndex+1].Name() == "inet6")
+		isConsumedFilterAF19575(ancestors[familyIndex+1].Name())
 }
 
 // isInterfaceDirectFilterConsumerPath12090 limits the direct-name exemption
@@ -666,12 +670,12 @@ func isInterfacePackedInstanceFilterConsumer12090(ancestors []*Node, filter *Nod
 			case "family":
 				if len(c.Keys) == 1 {
 					// Split form `family { inet { ... } }`: defer the AF
-					// decision to the inet/inet6 child below.
+					// decision to the inet/inet6/bridge/ethernet-switching child below.
 					f = underInetFamily
 				} else {
-					f = underUnit && isInetFamily(c)
+					f = underUnit && isConsumedFilterFamilyNode19575(c)
 				}
-			case "inet", "inet6":
+			case "inet", "inet6", "bridge", "ethernet-switching":
 				if underUnit {
 					f = true
 				}
@@ -720,13 +724,13 @@ func isInterfaceInstancePackedTailFilterConsumer12090(ancestors []*Node, n *Node
 		levels = append(levels[:at+1], refined)
 		i += consumed
 	}
-	// path must end `unit <n> family inet|inet6`.
+	// path must end `unit <n> family inet|inet6|bridge|ethernet-switching`.
 	if len(path) < 4 {
 		return false
 	}
 	tailPath := path[len(path)-4:]
 	return tailPath[0] == "unit" && tailPath[2] == "family" &&
-		(tailPath[3] == "inet" || tailPath[3] == "inet6")
+		isConsumedFilterAF19575(tailPath[3])
 }
 
 // isInterfaceBracedFilterConsumer12090 accepts the filter-child shapes that
@@ -857,7 +861,7 @@ func isInterfacePackedFilterConsumer12090(ancestors []*Node, n *Node) bool {
 	// Keep the packed-tail exemption restricted to its existing AST shapes.
 	// A packed tail beneath a braced unit identity does not populate the
 	// InterfaceUnit filter hook; only the braced filter-child path is a consumer.
-	if n.Name() == "family" && isInetFamily(n) {
+	if n.Name() == "family" && isConsumedFilterFamilyNode19575(n) {
 		return len(ancestors) == 2 && ancestors[1] != nil && ancestors[1].Name() == "unit"
 	}
 	// #14435: `unit 0 point-to-point family inet { filter { ... } }` and
@@ -871,7 +875,7 @@ func isInterfacePackedFilterConsumer12090(ancestors []*Node, n *Node) bool {
 	familyIndex, ok := interfaceUnitFamilyAncestorIndex12090(ancestors)
 	return ok && familyIndex == 2 && len(ancestors) == familyIndex+1 &&
 		len(ancestors[familyIndex].Keys) == 1 &&
-		(n.Name() == "inet" || n.Name() == "inet6")
+		isConsumedFilterAF19575(n.Name())
 }
 
 // unitPackedTailHasFamilyBeforeFilter14435 reports whether a packed unit

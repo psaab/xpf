@@ -50,6 +50,7 @@ mod flowless_verdict;
 pub(in crate::afxdp) mod frag_assoc;
 mod hit_policy;
 mod host_inbound_policy;
+pub(in crate::afxdp) mod l2_bridge;
 mod nat64_icmp_error;
 pub(in crate::afxdp) mod nat_exception;
 pub(in crate::afxdp) use nat_exception::source_nat_decision_for_flow;
@@ -1298,7 +1299,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
         // in FIFO order.
         if parked_in_batch && !pass.held_pass && !is_injected && !was_replay {
             if let Some(meta) = try_parse_metadata(area.area(), desc) {
-                let disp = classify_metadata(meta, validation);
+                let disp = classify_metadata_with_l2(meta, validation, &worker_ctx.forwarding.l2);
                 if disp == PacketDisposition::Valid
                     || (eager_fib.is_some()
                         && disp == PacketDisposition::FibGenerationMismatch
@@ -1323,7 +1324,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
             if !pass.held_pass {
                 telemetry.counters.metadata_packets += 1;
             }
-            let mut disposition = classify_metadata(meta, validation);
+            let mut disposition =
+                classify_metadata_with_l2(meta, validation, &worker_ctx.forwarding.l2);
             if disposition != PacketDisposition::Valid {
                 // #19059 (AHEAD at FIB-only bumps): on an AHEAD FIB mismatch in an
                 // ordinary native pass, check whether the coordinator published a
@@ -1362,7 +1364,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         live.fib_generation,
                         live.neighbor_generation,
                     );
-                    disposition = classify_metadata(meta, validation);
+                    disposition =
+                        classify_metadata_with_l2(meta, validation, &worker_ctx.forwarding.l2);
                 }
             }
             if disposition == PacketDisposition::Valid {
@@ -1395,13 +1398,77 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     continue;
                 };
                 obs_batch.capture_rx(binding.ifindex, binding.queue_id, raw_frame);
+                // #19575: native userspace L2 switching & IRB/BVI termination.
+                // Zero-overhead fast bypass when no bridge domains are configured
+                // (`l2.has_bridge_domains == false` is a single predicted-not-taken branch).
+                let mut bvi_untagged_frame: Option<Vec<u8>> = None;
+                let mut bvi_ingress_ifindex: Option<i32> = None;
+                let mut meta = meta;
+                if !is_injected && worker_ctx.forwarding.l2.has_bridge_domains {
+                    match l2_bridge::try_handle_l2_ingress(
+                        left,
+                        binding.ifindex,
+                        &mut binding.tx_pipeline,
+                        &binding.live,
+                        right,
+                        raw_frame,
+                        meta,
+                        now_ns,
+                        now_secs,
+                        &batch_ha,
+                        worker_ctx,
+                    ) {
+                        l2_bridge::L2PollOutcome::NotBridged => {}
+                        l2_bridge::L2PollOutcome::Consumed => {
+                            binding.scratch.scratch_recycle.push(desc.addr);
+                            continue;
+                        }
+                        l2_bridge::L2PollOutcome::BviTerminate {
+                            irb_ifindex,
+                            untagged_frame,
+                        } => {
+                            bvi_ingress_ifindex = Some(irb_ifindex);
+                            meta.ingress_ifindex = irb_ifindex as u32;
+                            meta.ingress_vlan_id = 0;
+                            meta.ingress_vlan_present = 0;
+                            if let Some(untagged) = untagged_frame {
+                                if meta.l3_offset >= 18 {
+                                    meta.l3_offset -= 4;
+                                }
+                                if meta.l4_offset >= 18 {
+                                    meta.l4_offset -= 4;
+                                }
+                                if meta.payload_offset >= 18 {
+                                    meta.payload_offset -= 4;
+                                }
+                                meta.pkt_len = untagged.len().min(u16::MAX as usize) as u16;
+                                bvi_untagged_frame = Some(untagged);
+                            }
+                        }
+                    }
+                }
+                // #19575: non-IP/ARP (`addr_family == 0`) frames admitted by
+                // `classify_metadata_with_l2` on BD ports MUST NOT enter L3 parsing if
+                // `try_handle_l2_ingress` declined to consume them.
+                if meta.addr_family as i32 != libc::AF_INET
+                    && meta.addr_family as i32 != libc::AF_INET6
+                    && meta.addr_family != crate::mpls::AF_MPLS_FAMILY
+                {
+                    binding
+                        .live
+                        .unsupported_packets
+                        .fetch_add(1, Ordering::Relaxed);
+                    binding.scratch.scratch_recycle.push(desc.addr);
+                    continue;
+                }
+                let pre_decap_frame = bvi_untagged_frame.as_deref().unwrap_or(raw_frame);
                 // #11669: drop embedded-v4 identities before native ingress
                 // guards can recycle the descriptor without reaching the
                 // mapped-v6 gate. Tunnel plaintext is checked again after
                 // decapsulation below.
-                if !is_injected && ipv6_frame_has_v4_mapped_or_compat(raw_frame, meta.addr_family) {
+                if !is_injected && ipv6_frame_has_v4_mapped_or_compat(pre_decap_frame, meta.addr_family) {
                     let wg_underlay = crate::afxdp::wg::decap::is_wg_underlay_frame(
-                        raw_frame,
+                        pre_decap_frame,
                         meta,
                         worker_ctx.forwarding,
                     );
@@ -1427,7 +1494,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // here before that scope can consume the parent's fallback.
                 // #10597: injected WG records arrive post-decap with logical
                 // ingress; the native link-layer guards below are bypassed.
-                let native_ingress_memo = if !is_injected {
+                let native_ingress_memo = if !is_injected && bvi_ingress_ifindex.is_none() {
                     Some(ingress_memo.resolve(
                         worker_ctx.forwarding,
                         meta.ingress_ifindex as i32,
@@ -1443,18 +1510,22 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     binding.scratch.scratch_recycle.push(desc.addr);
                     continue;
                 }
-                let mut logical_ingress_ifindex = match native_ingress_memo {
-                    Some(memo) => memo.logical_ifindex,
-                    None => resolve_ingress_logical_ifindex(
-                        worker_ctx.forwarding,
-                        meta.ingress_ifindex as i32,
-                        meta.ingress_vlan_id,
-                    )
-                    .unwrap_or(meta.ingress_ifindex as i32),
+                let mut logical_ingress_ifindex = if let Some(irb_ifx) = bvi_ingress_ifindex {
+                    irb_ifx
+                } else {
+                    match native_ingress_memo {
+                        Some(memo) => memo.logical_ifindex,
+                        None => resolve_ingress_logical_ifindex(
+                            worker_ctx.forwarding,
+                            meta.ingress_ifindex as i32,
+                            meta.ingress_vlan_id,
+                        )
+                        .unwrap_or(meta.ingress_ifindex as i32),
+                    }
                 };
                 let fabric_link_ingress = native_ingress_memo.is_some_and(|m| m.fabric_link_ingress);
                 if let Some(memo) = native_ingress_memo
-                    && !memo.dst_mac_accepted(raw_frame)
+                    && !memo.dst_mac_accepted(pre_decap_frame)
                 {
                     telemetry.counters.cold().dst_mac_dropped += 1;
                     binding.scratch.scratch_recycle.push(desc.addr);
@@ -1471,7 +1542,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 if !is_injected
                     && matches!(
                         stage_link_layer_classify(
-                            raw_frame,
+                            pre_decap_frame,
                             meta,
                             now_ns,
                             &mut binding.neigh_program_limiter,
@@ -1535,7 +1606,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 let l2_group_unicast_ip = !is_injected
                     && crate::afxdp::forwarding::ingress_l2_group_unicast_ip(
                         worker_ctx.forwarding,
-                        raw_frame,
+                        pre_decap_frame,
                         meta,
                     );
                 // #946 Phase 1 stage 6: native GRE decap. Caller
@@ -1562,7 +1633,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     mpls_vrf_disposition = mpls_vrf;
                     (mpls_meta, Some(mpls_frame), false)
                 } else if is_injected {
-                    (meta, Some(raw_frame.to_vec()), false)
+                    (meta, Some(pre_decap_frame.to_vec()), false)
                 } else {
                     let stage = {
                         let mut input_filter_allows =
@@ -1594,7 +1665,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 }
                             };
                         stage_native_gre_decap(
-                            raw_frame,
+                            pre_decap_frame,
                             meta,
                             worker_ctx.forwarding,
                             &mut binding.gre_reassembler,
@@ -1670,7 +1741,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 }
                             };
                         match stage_wg_decap(
-                            raw_frame,
+                            pre_decap_frame,
                             meta,
                             worker_ctx.forwarding,
                             &binding.wg_scratch,
@@ -1704,6 +1775,16 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         meta = wg_meta;
                         owned_packet_frame = wg_frame;
                     }
+                }
+                // #19575: if tagged-VLAN IRB BVI termination stripped an outer tag and
+                // neither GRE nor WG replaced the frame, promote the untagged bytes to
+                // `owned_packet_frame` so downstream flow-cache / PendingForwardFrame /
+                // pending_neigh NEVER pair decremented `meta.l3_offset = 14` with the
+                // original tagged UMEM buffer.
+                if owned_packet_frame.is_none()
+                    && let Some(untagged) = bvi_untagged_frame.take()
+                {
+                    owned_packet_frame = Some(untagged);
                 }
                 if owned_packet_frame.is_some() {
                     // The underlay gate applies to the outer packet only; a

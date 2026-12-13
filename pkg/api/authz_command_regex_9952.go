@@ -100,6 +100,7 @@ var restRouteCommand = map[string]string{
 	"GET /api/v1/interfaces":                           "show interfaces",
 	"GET /api/v1/interfaces/detail":                    "show interfaces detail",
 	"GET /api/v1/rates":                                "show interfaces rates",
+	"GET /api/v1/state/bridge-domains":                 "show bridge domain",
 	"GET /api/v1/dhcp/leases":                          "show dhcp leases",
 	"GET /api/v1/dhcp/identifiers":                     "show dhcp client-identifier",
 	"GET /api/v1/routes":                               "show route",

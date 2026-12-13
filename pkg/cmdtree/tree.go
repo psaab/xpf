@@ -1091,6 +1091,15 @@ var OperationalTree = map[string]*Node{
 		"dataplane": {Desc: "Show userspace dataplane telemetry", Children: map[string]*Node{
 			"profile": {Desc: "Show per-stage RDTSCP cycle profile"},
 		}},
+		"bridge": {Desc: "Show bridge domain and MAC table information", Children: map[string]*Node{
+			"domain":    {Desc: "Show bridge domain summaries", DynamicFn: bridgeDomainNames},
+			"mac-table": {Desc: "Show bridge MAC address table", DynamicFn: bridgeDomainNames},
+		}},
+		"ethernet-switching": {Desc: "Show Ethernet switching information", Children: map[string]*Node{
+			"table": {Desc: "Show Ethernet switching MAC table", Children: map[string]*Node{
+				"bridge-domain": {Desc: "Filter by bridge domain name", RequiresValue: true, DynamicFn: bridgeDomainNames},
+			}},
+		}},
 		"version": {Desc: "Show software process revision levels"},
 		"monitor": {Desc: "Show monitor information", Children: map[string]*Node{
 			"security": {Desc: "Show security monitor information", Children: map[string]*Node{
@@ -1203,6 +1212,12 @@ var OperationalTree = map[string]*Node{
 	}},
 	"clear": {Desc: "Clear statistics and protocol information", Children: map[string]*Node{
 		"arp": {Desc: "Clear ARP table"},
+		"bridge": {Desc: "Clear bridge domain state", Children: map[string]*Node{
+			"mac-table": {Desc: "Clear learned dynamic MAC entries", DynamicFn: bridgeDomainNames},
+		}},
+		"ethernet-switching": {Desc: "Clear Ethernet switching state", Children: map[string]*Node{
+			"table": {Desc: "Clear learned dynamic MAC entries", DynamicFn: bridgeDomainNames},
+		}},
 		"system": {Desc: "Clear system information", Children: map[string]*Node{
 			"config-lock": {Desc: "Force clear stale configuration lock"},
 		}},
@@ -2334,6 +2349,19 @@ func cosRewriteRuleNames(cfg *config.Config) []string {
 	}
 	names = append(names, cos.INetPrecedenceRewriteRules...)
 	names = append(names, cos.EXPRewriteRules...)
+	return names
+}
+
+func bridgeDomainNames(cfg *config.Config) []string {
+	if cfg == nil {
+		return nil
+	}
+	names := make([]string, 0, len(cfg.BridgeDomains))
+	for _, bd := range cfg.BridgeDomains {
+		if bd != nil && bd.Name != "" {
+			names = append(names, bd.Name)
+		}
+	}
 	return names
 }
 

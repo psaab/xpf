@@ -554,6 +554,67 @@
     "xsk_registered": false,
     "zero_copy": false
   },
+  "bridge_domain_snapshot": {
+    "bvi_mac": "02:bf:bd:00:01:10",
+    "filter_input": "l2-in",
+    "filter_output": "l2-out",
+    "irb_ifindex": 60100,
+    "mac_aging_seconds": 300,
+    "mac_table_size": 4096,
+    "members": [
+      {
+        "bind_ifindex": 101,
+        "filter_input": "l2-in",
+        "filter_output": "l2-out",
+        "ifindex": 101,
+        "link_up": true,
+        "linux_name": "ge-0-0-1",
+        "mtu": 1500,
+        "name": "ge-0/0/1.0",
+        "native_vlan_id": 10,
+        "parent_linux_name": "ge-0-0-1",
+        "redundancy_group": 1,
+        "split_horizon_group": 2,
+        "vlan_id": 100,
+        "vlan_rewrite_action": "swap",
+        "vlan_rewrite_vid": 200
+      }
+    ],
+    "name": "bd-19575",
+    "routing_interface": "irb.100",
+    "static_macs": [
+      {
+        "interface": "ge-0/0/1.0",
+        "mac": "02:aa:bb:cc:dd:01",
+        "vlan_id": 100
+      }
+    ],
+    "vlan_ids": [
+      100
+    ]
+  },
+  "bridge_member_snapshot": {
+    "bind_ifindex": 101,
+    "filter_input": "l2-in",
+    "filter_output": "l2-out",
+    "ifindex": 101,
+    "link_up": true,
+    "linux_name": "ge-0-0-1",
+    "mtu": 1500,
+    "name": "ge-0/0/1.0",
+    "native_vlan_id": 10,
+    "parent_linux_name": "ge-0-0-1",
+    "redundancy_group": 1,
+    "split_horizon_group": 2,
+    "vlan_id": 100,
+    "vlan_rewrite_action": "swap",
+    "vlan_rewrite_vid": 200
+  },
+  "bridge_static_mac_snapshot": {
+    "interface": "ge-0/0/1.0",
+    "mac": "02:aa:bb:cc:dd:01",
+    "vlan_id": 100
+  },
   "capture_control_request": {
     "direction": "both",
     "drain_max": 64,
@@ -729,6 +790,47 @@
         "remote_ts": "192.168.0.0/16"
       }
     ],
+    "bridge_domains": [
+      {
+        "bvi_mac": "02:bf:bd:00:01:10",
+        "filter_input": "l2-in",
+        "filter_output": "l2-out",
+        "irb_ifindex": 60100,
+        "mac_aging_seconds": 300,
+        "mac_table_size": 4096,
+        "members": [
+          {
+            "bind_ifindex": 101,
+            "filter_input": "l2-in",
+            "filter_output": "l2-out",
+            "ifindex": 101,
+            "link_up": true,
+            "linux_name": "ge-0-0-1",
+            "mtu": 1500,
+            "name": "ge-0/0/1.0",
+            "native_vlan_id": 10,
+            "parent_linux_name": "ge-0-0-1",
+            "redundancy_group": 1,
+            "split_horizon_group": 2,
+            "vlan_id": 100,
+            "vlan_rewrite_action": "swap",
+            "vlan_rewrite_vid": 200
+          }
+        ],
+        "name": "bd-19575",
+        "routing_interface": "irb.100",
+        "static_macs": [
+          {
+            "interface": "ge-0/0/1.0",
+            "mac": "02:aa:bb:cc:dd:01",
+            "vlan_id": 100
+          }
+        ],
+        "vlan_ids": [
+          100
+        ]
+      }
+    ],
     "capabilities": {
       "forwarding_supported": false,
       "unsupported_reasons": []
@@ -856,6 +958,38 @@
       }
     ],
     "ipsec_tunnel_snapshot_generation": 5,
+    "l2_filters": [
+      {
+        "name": "l2-in",
+        "terms": [
+          {
+            "action": "accept",
+            "count": "arp-cnt",
+            "dest_macs": [
+              "ff:ff:ff:ff:ff:ff"
+            ],
+            "ether_types": [
+              "arp"
+            ],
+            "inner_vlan_ids": [
+              200
+            ],
+            "name": "allow-arp",
+            "next_term": true,
+            "policer_name": "p-arp",
+            "source_macs": [
+              "02:aa:bb:00:00:00/24"
+            ],
+            "vlan_ids": [
+              100
+            ],
+            "vlan_pcps": [
+              3
+            ]
+          }
+        ]
+      }
+    ],
     "learned_route_import_capped": false,
     "map_pins": {
       "bindings": "",
@@ -1060,6 +1194,7 @@
   },
   "control_request_populated": {
     "binding": null,
+    "bridge_domain": "bd-19575",
     "clear_generation_validated": false,
     "consume_cos_sojourn_window": true,
     "fabrics": null,
@@ -1452,6 +1587,39 @@
     "status": null
   },
   "control_response_populated": {
+    "bridge_domains": [
+      {
+        "bvi_mac": "02:bf:bd:00:01:10",
+        "filter_input": "l2-in",
+        "filter_output": "l2-out",
+        "irb_ifindex": 60100,
+        "mac_aging_seconds": 300,
+        "mac_count": 2,
+        "mac_table_size": 4096,
+        "members": [
+          "ge-0/0/1.0"
+        ],
+        "name": "bd-19575",
+        "routing_interface": "irb.100",
+        "vlan_ids": [
+          100
+        ]
+      }
+    ],
+    "bridge_macs": [
+      {
+        "age_seconds": 12,
+        "bridge_domain": "bd-19575",
+        "ifindex": 101,
+        "interface": "ge-0/0/1.0",
+        "is_static": true,
+        "mac": "02:aa:bb:cc:dd:01",
+        "remote_vtep": "198.51.100.10",
+        "vlan_id": 100,
+        "vni": 5000
+      }
+    ],
+    "cleared_bridge_macs": 3,
     "display_leases": [
       {
         "active_flows": 0,
@@ -3473,6 +3641,112 @@
     "logical_ifindex": 7,
     "stn": "st0.1"
   },
+  "l2_bridge_domain_status": {
+    "bvi_mac": "02:bf:bd:00:01:10",
+    "filter_input": "l2-in",
+    "filter_output": "l2-out",
+    "irb_ifindex": 60100,
+    "mac_aging_seconds": 300,
+    "mac_count": 2,
+    "mac_table_size": 4096,
+    "members": [
+      "ge-0/0/1.0"
+    ],
+    "name": "bd-19575",
+    "routing_interface": "irb.100",
+    "vlan_ids": [
+      100
+    ]
+  },
+  "l2_filter_snapshot": {
+    "name": "l2-in",
+    "terms": [
+      {
+        "action": "accept",
+        "count": "arp-cnt",
+        "dest_macs": [
+          "ff:ff:ff:ff:ff:ff"
+        ],
+        "ether_types": [
+          "arp"
+        ],
+        "inner_vlan_ids": [
+          200
+        ],
+        "name": "allow-arp",
+        "next_term": true,
+        "policer_name": "p-arp",
+        "source_macs": [
+          "02:aa:bb:00:00:00/24"
+        ],
+        "vlan_ids": [
+          100
+        ],
+        "vlan_pcps": [
+          3
+        ]
+      }
+    ]
+  },
+  "l2_filter_term_snapshot": {
+    "action": "accept",
+    "count": "arp-cnt",
+    "dest_macs": [
+      "ff:ff:ff:ff:ff:ff"
+    ],
+    "ether_types": [
+      "arp"
+    ],
+    "inner_vlan_ids": [
+      200
+    ],
+    "name": "allow-arp",
+    "next_term": true,
+    "policer_name": "p-arp",
+    "source_macs": [
+      "02:aa:bb:00:00:00/24"
+    ],
+    "vlan_ids": [
+      100
+    ],
+    "vlan_pcps": [
+      3
+    ]
+  },
+  "l2_mac_entry_status": {
+    "age_seconds": 12,
+    "bridge_domain": "bd-19575",
+    "ifindex": 101,
+    "interface": "ge-0/0/1.0",
+    "is_static": true,
+    "mac": "02:aa:bb:cc:dd:01",
+    "remote_vtep": "198.51.100.10",
+    "vlan_id": 100,
+    "vni": 5000
+  },
+  "l2_stats_status": {
+    "acl_dropped": 12,
+    "acl_policed_dropped": 13,
+    "aged": 10,
+    "bridge_domain_count": 1,
+    "bvi_arp_replied": 19,
+    "bvi_inject": 18,
+    "bvi_punt": 17,
+    "flood_capped": 4,
+    "flood_copies": 3,
+    "flooded": 2,
+    "ha_inactive_dropped": 14,
+    "hairpin_dropped": 5,
+    "known_unicast": 1,
+    "learn_full": 11,
+    "learned": 8,
+    "mac_entries": 20,
+    "moved": 9,
+    "mtu_dropped": 16,
+    "no_members_dropped": 7,
+    "split_horizon_dropped": 6,
+    "vlan_rewrite_errors": 15
+  },
   "lb_backend_stat_wire": {
     "address": "10.0.1.11",
     "bytes": 12800,
@@ -5057,6 +5331,29 @@
     "ipsec_sa_removes_total": 0,
     "ipsec_sa_snapshot_stale_deny_total": 0,
     "ipv6_ah_flowless_total": 0,
+    "l2_stats": {
+      "acl_dropped": 12,
+      "acl_policed_dropped": 13,
+      "aged": 10,
+      "bridge_domain_count": 1,
+      "bvi_arp_replied": 19,
+      "bvi_inject": 18,
+      "bvi_punt": 17,
+      "flood_capped": 4,
+      "flood_copies": 3,
+      "flooded": 2,
+      "ha_inactive_dropped": 14,
+      "hairpin_dropped": 5,
+      "known_unicast": 1,
+      "learn_full": 11,
+      "learned": 8,
+      "mac_entries": 20,
+      "moved": 9,
+      "mtu_dropped": 16,
+      "no_members_dropped": 7,
+      "split_horizon_dropped": 6,
+      "vlan_rewrite_errors": 15
+    },
     "last_cache_flush_at": 0,
     "last_fib_generation": 0,
     "last_resolution": {

@@ -1226,6 +1226,8 @@ func compileInterfaces(node *Node, ifaces *InterfacesConfig, opts compileOpts, w
 						}
 					case "mpls":
 						unit.FamilyMPLS = true
+					case "bridge", "ethernet-switching":
+						compileInterfaceL2Family19575(afNode, unit)
 					case "iso":
 						// #16865: Junos `family iso address <NET>` — the
 						// IS-IS NET source. Hierarchical form carries an

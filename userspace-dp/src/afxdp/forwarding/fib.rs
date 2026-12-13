@@ -47,6 +47,25 @@ pub(in crate::afxdp) fn classify_metadata(
     }
 }
 
+/// #19575: metadata classifier that admits non-IP / ARP / QinQ frames (`addr_family == 0`)
+/// arriving on configured bridge-domain member ports into `try_handle_l2_ingress` while
+/// keeping non-BD ports identical to [`classify_metadata`].
+#[inline]
+pub(in crate::afxdp) fn classify_metadata_with_l2(
+    meta: UserspaceDpMeta,
+    validation: ValidationState,
+    l2: &crate::l2::L2State,
+) -> PacketDisposition {
+    let disp = classify_metadata(meta, validation);
+    if disp == PacketDisposition::UnsupportedPacket
+        && meta.addr_family == 0
+        && l2.is_bridge_port(meta.ingress_ifindex as i32)
+    {
+        return PacketDisposition::Valid;
+    }
+    disp
+}
+
 /// #4674: returns `Cow<'static, str>` rather than an owned `String`. The
 /// common cases — the default-table remaps (`inet.0`↔`inet6.0`) — borrow the
 /// `'static` `DEFAULT_V4_TABLE`/`DEFAULT_V6_TABLE` constants and never

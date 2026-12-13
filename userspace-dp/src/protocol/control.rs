@@ -388,7 +388,11 @@ use super::tailscale::{TailscaleControlRequest, TailscaleControlResponse};
 // policy/filter `dynamic_applications`/`application_categories` and CoS/PBR
 // overrides, plus HA session sync `app_id` wire replication. Exact equality
 // fences v85 helpers that would silently ignore dynamic-application constraints.
-pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 86;
+//
+// v86 -> v87 (#19575): ConfigSnapshot carries native userspace L2 bridge_domains
+// and l2_filters; ProcessStatus carries l2_stats; ControlRequest/ControlResponse
+// carry bridge_mac_table / clear_bridge_mac_table / bridge_domains operational verbs.
+pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 87;
 
 /// #16589: hard cap on lease rows in ONE paged lease-export response.
 /// Sized so even a worst-case row (many permitted remotes) stays far
@@ -662,6 +666,14 @@ pub(crate) struct ControlRequest {
     /// #19578: native Tailscale dataplane control payload (`tailscale_*` verbs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale: Option<TailscaleControlRequest>,
+    /// #19575: optional bridge-domain filter for `bridge_mac_table` / `clear_bridge_mac_table` /
+    /// `bridge_domains` operational verbs.
+    #[serde(
+        rename = "bridge_domain",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub bridge_domain: Option<String>,
 }
 
 /// A wait-start loss baseline bound to one helper instance and status epoch.
@@ -1338,6 +1350,27 @@ pub(crate) struct ControlResponse {
     /// #19578: native Tailscale dataplane status and punted control packets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale: Option<TailscaleControlResponse>,
+    /// #19575: live MAC entries returned by `bridge_mac_table`.
+    #[serde(
+        rename = "bridge_macs",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub bridge_macs: Vec<super::l2::L2MacEntryStatus>,
+    /// #19575: count of dynamic MAC entries removed by `clear_bridge_mac_table`.
+    #[serde(
+        rename = "cleared_bridge_macs",
+        default,
+        skip_serializing_if = "crate::protocol::u64_is_zero"
+    )]
+    pub cleared_bridge_macs: u64,
+    /// #19575: operational bridge-domain summaries returned by `bridge_domains`.
+    #[serde(
+        rename = "bridge_domains",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub bridge_domains: Vec<super::l2::L2BridgeDomainStatus>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

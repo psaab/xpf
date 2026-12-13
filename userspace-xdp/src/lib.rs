@@ -705,109 +705,72 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
         incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_L2_PARSE_FAIL);
         return Ok(cpumap_or_pass(ctrl));
     };
+    let (ingress_ifindex, ingress_iface_flags) = userspace_ingress_metadata(ctx);
+    let bridge_port = early_filter::bridge_domain_port_steers_to_userspace(ingress_iface_flags);
     if eth_proto != ETH_P_IP
         && eth_proto != ETH_P_IPV6
         && eth_proto != ETH_P_MPLS_UC
         && eth_proto != ETH_P_MPLS_MC
     {
-        // #9888/#10657: a still-VLAN post-unwrap ethertype is nested or
-        // legacy-tagged and this single-unwrap shim cannot adjudicate it
-        // (see `is_vlan_tpid`). #5879 refuses QinQ configs, so there is no
-        // stacked-VLAN identity to steer it by. Drop-and-count fail-closed
-        // instead of passing a frame whose tag identity is ambiguous. The
-        // #11387 bridge-port allowlist is enforced by networkd membership:
-        // ordinary ARP/LLDP may pass below, but the kernel bridge can flood
-        // them only among explicitly declared (interface, VID) members.
-        // Flat comparisons; no unwrap loop.
-        //
-        // Disclosed cost, not an oversight: a single legacy-TPID outer
-        // (0x9100/0x9200/0x9300) may hide ARP/LLDP the shim never unwraps, so
-        // this drops L2 the old code passed to the kernel on XDP-bound ports.
-        // Passing a shape that cannot be parsed is the hole; dropping it is
-        // the fail-closed posture.
-        if is_vlan_tpid(eth_proto) {
-            incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_QINQ_DROP);
-            return drop_degraded_transit(ctrl, USERSPACE_FALLBACK_REASON_QINQ_DROP);
+        // #19575: on bridge-domain member ports (ADJUDICATED | BRIDGE_DOMAIN),
+        // ARP, non-IP L2, and QinQ/802.1ad frames steer into AF_XDP rather
+        // than taking XDP_PASS/XDP_DROP so userspace L2 switching & IRB handle
+        // them natively. Non-BD ports keep the exact existing behavior below.
+        if !bridge_port {
+            if is_vlan_tpid(eth_proto) {
+                incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_QINQ_DROP);
+                return drop_degraded_transit(ctrl, USERSPACE_FALLBACK_REASON_QINQ_DROP);
+            }
+            if outer_stag {
+                incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_STAG_DROP);
+                return drop_degraded_transit(ctrl, USERSPACE_FALLBACK_REASON_STAG_DROP);
+            }
+            incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_NON_IP_PASS);
+            return Ok(pass_non_ip_l2_direct());
         }
-        // #10655: a SINGLE outer S-tag (0x88a8) is an explicit DROP, never
-        // the XDP_PASS below. The kernel side is 802.1Q-only, so passing
-        // it would hand an S-tag-domain frame to a stack with no S-tag
-        // unit — and steering it would stamp (parent, VID) metadata the
-        // workers resolve to the C-tag unit with the same VID: zone
-        // confusion. There is no S-tag identity to steer by, so the fix
-        // is a dedicated reason, not TPID-aware keying (which would only
-        // relocate the alias). Ordered AFTER the QinQ check: a double
-        // tag with an 88a8 outer is still qinq_drop, never stag_drop.
-        if outer_stag {
-            incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_STAG_DROP);
-            return drop_degraded_transit(ctrl, USERSPACE_FALLBACK_REASON_STAG_DROP);
-        }
-        incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_NON_IP_PASS);
-        return Ok(pass_non_ip_l2_direct());
     }
 
-    // #5173: this statement is pinned token-for-token by the parity tests, and
-    // the name it binds is bounded twice over there — to exactly one `let`
-    // binding, and to a fixed total number of mentions anywhere in the crate.
-    // The second bound is what catches a rebinding spelled as a tuple pattern,
-    // a `let … else`, a macro expansion or a parameter, none of which write the
-    // token pair the first one matches. The interface coordinate stays a bare
-    // u32 all the way into `binding_slot`, so unlike the queue coordinate
-    // NOTHING rejects a reduction of it by type — pinning where it comes from,
-    // bounding the name, and pinning how it is passed is the whole defence.
-    let (ingress_ifindex, ingress_iface_flags) = userspace_ingress_metadata(ctx);
-    // #8279: this test USED to sit below the L3 parse, and the parse's failure
-    // arm is a DROP (`drop_degraded_transit`), so an ifindex this shim does not
-    // adjudicate could still have its traffic dropped here. That is reachable:
-    // the shim is attached to a strictly LARGER set than the ingress set (every
-    // zoned netdev, tunnels included — `compiler_iface.go` puts tunnel ifindexes
-    // in `st.xdpIfindexes`), and `syncInterfaceAttachments` only reconciles the
-    // difference away at the two post-acceptance points, deliberately (#5485).
-    // A tunnel netdev is raw L3 with NO Ethernet header, so `parse_l2` reads
-    // bytes [12..14] — the IP SOURCE octets — as the ethertype; an inner source
-    // in 8.0.0.0/16 reads as ETH_P_IP and the shifted `parse_ipv4` then fails
-    // for 241 of the 256 possible values of the third source octet. The packet's
-    // fate was therefore selectable by its own source address, on an interface
-    // this shim has no authority over.
+    // Non-adjudicated interface gate:
+    // Any interface without `USERSPACE_INGRESS_IFACE_FLAG_ADJUDICATED` set in
+    // `userspace_ingress_ifaces` is owned by the kernel datapath (management,
+    // out-of-band, or unconfigured devices) and must return through
+    // `cpumap_or_pass` rather than being parsed or redirected to AF_XDP.
     //
-    // Moved ABOVE the L3 parse so a non-adjudicated ifindex never reaches the
-    // parser at all. This is also the property `manager_compile.go`'s #5485
-    // rationale already claims ("an ifindex absent from userspace_ingress_ifaces
-    // takes cpumap_or_pass") — the claim was true of every arm except the parse
-    // failure, and is now true of all of them.
-    //
-    // Deliberately NOT hoisted above the non-IP arm directly above: ARP and LLDP
-    // must keep taking `pass_non_ip_l2_direct` (a plain XDP_PASS) so the local
-    // kernel L2 state machine can resolve neighbors. #11387 confines any
-    // subsequent kernel bridge flood to explicit (interface, VID) members;
-    // this pass does not itself create bridge membership. Routing non-IP frames
-    // through `cpumap_or_pass` would send them to a remote CPU, which does not
-    // drive that state machine. Placing the test here changes the fate of no
-    // packet except the one this fixes.
+    // Note on ordering:
+    // - On non-bridge ports, non-IP frames (ARP, LLDP, EAPOL) already took the
+    //   direct `XDP_PASS` arm above so they never contend with cpumap steering
+    //   or L3 parsing.
+    // - On bridge-domain member ports (`ADJUDICATED | BRIDGE_DOMAIN`), non-IP
+    //   and QinQ frames fall through into AF_XDP below so userspace L2 FDB
+    //   switching, BUM flooding, L2 ACLs, and IRB/BVI ARP/NDP termination
+    //   handle them natively in userspace without kernel bridge bounce.
+    // - Because `bridge_port` requires `ADJUDICATED`, the non-adjudicated check
+    //   below never intercepts a bridge-domain member port.
     if ingress_iface_flags & USERSPACE_INGRESS_IFACE_FLAG_ADJUDICATED == 0 {
         incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_NON_ADJUDICATED_PASS);
         return Ok(cpumap_or_pass(ctrl));
     }
 
-    // The separate S-tag RX-strip offload is tracked in #10915; this check sees only in-frame tags.
-    // #10655: a single outer S-tag carrying IP is an explicit DROP, never
-    // steered to the helper. Deliberately BELOW the #8279 ingress gate:
-    // an ifindex this shim does not adjudicate still takes cpumap_or_pass
-    // above, so this drop only ever fires on an adjudicated interface.
-    // Below the non-IP guard eth_proto is IP-or-IPv6, so `outer_stag`
-    // here is provably a SINGLE S-tag — a double tag's inner TPID took
-    // the qinq_drop arm above instead (taxonomy pinned by
-    // TestUserspaceXDPSTagOuterDoubleTagStaysQinQ_10655).
-    if outer_stag {
+    if !bridge_port && outer_stag {
         incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_STAG_DROP);
         return drop_degraded_transit(ctrl, USERSPACE_FALLBACK_REASON_STAG_DROP);
     }
 
     let parsed = match eth_proto {
-        ETH_P_IP => parse_ipv4(data, data_end, vlan_id, vlan_pcp, vlan_present, l3_offset),
-        ETH_P_IPV6 => parse_ipv6(data, data_end, vlan_id, vlan_pcp, vlan_present, l3_offset),
-        ETH_P_MPLS_UC | ETH_P_MPLS_MC => Some(parse_mpls(
+        ETH_P_IP if !outer_stag => {
+            parse_ipv4(data, data_end, vlan_id, vlan_pcp, vlan_present, l3_offset)
+        }
+        ETH_P_IPV6 if !outer_stag => {
+            parse_ipv6(data, data_end, vlan_id, vlan_pcp, vlan_present, l3_offset)
+        }
+        ETH_P_MPLS_UC | ETH_P_MPLS_MC if !outer_stag => Some(parse_mpls(
             eth_proto,
+            vlan_id,
+            vlan_pcp,
+            vlan_present,
+            l3_offset,
+        )),
+        _ if bridge_port => Some(ParsedPacket::l2_only(
             vlan_id,
             vlan_pcp,
             vlan_present,
@@ -838,39 +801,16 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
     };
     let get_ingress_domain = || ingress_domain_for(ingress_ifindex, &parsed);
 
-    // #12055/#13932: the worker's VID-0 guard runs after this shim has
-    // already returned firewall-owned traffic to the kernel. Carry the
-    // tagged-only ingress classification in userspace_ingress_ifaces and
-    // reject VID-0 frames to local or interface-NAT addresses before any
-    // local PASS path (including session hits and degraded/control fallbacks).
-    if ingress_iface_flags & USERSPACE_INGRESS_IFACE_FLAG_TAGGED_ONLY != 0 && parsed.vlan_id == 0 {
+    if !bridge_port
+        && ingress_iface_flags & USERSPACE_INGRESS_IFACE_FLAG_TAGGED_ONLY != 0
+        && parsed.vlan_id == 0
+    {
         if is_firewall_owned_destination(&parsed, get_ingress_domain()) {
             incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_TAGGED_ONLY_LOCAL_DROP);
             return drop_degraded_transit(ctrl, USERSPACE_FALLBACK_REASON_TAGGED_ONLY_LOCAL_DROP);
         }
     }
-    // #13953/#15789: every kernel-pass arm below this point is terminal —
-    // the worker's screen stage 10 never sees the packet, and no other
-    // screen runs. The LAND disposition therefore lives here, but it now
-    // follows the ingress zone's resolved ScreenProfile.land /
-    // alarm-without-drop (published in userspace_land_screen) instead of
-    // dropping unconditionally: DROP drops with land_drop, ALARM counts
-    // land_alarm and falls through to the normal kernel-pass arms, and
-    // an absent zone row fails closed to DROP. Ordered after the
-    // tagged-only VID-0 drop so that shape keeps its own counter, and
-    // after the #8279 authority gate so a non-adjudicated ifindex still
-    // takes cpumap_or_pass untouched.
-    // #15854: the whole LAND gate (address compare, zone resolution,
-    // both map reads, disposition, counters) is one outlined
-    // subprogram call — see `land_gate` below. As two inline matches
-    // over `land_disposition_for_packet` (here + ctrl-disabled) LLVM
-    // duplicated the WG-key construction and both map walks under
-    // every calling state. The outlined gate shares this work across
-    // paths; the current measurement is in
-    // pkg/dataplane/userspace_xdp_gate_verdict.json, with object/source
-    // hashes in pkg/dataplane/userspace_xdp_manifest.json. Regenerate with
-    // `make generate-userspace-xdp` (which runs cmd/shimverify).
-    if parsed.addr_family != AF_MPLS && land_gate(&parsed, ingress_ifindex) {
+    if !bridge_port && parsed.addr_family != AF_MPLS && land_gate(&parsed, ingress_ifindex) {
         incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_LAND_DROP);
         return drop_degraded_transit(ctrl, USERSPACE_FALLBACK_REASON_LAND_DROP);
     }
@@ -952,7 +892,16 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
             reason,
             &parsed,
         );
-        if is_degraded_local_or_control(ctrl, data, data_end, &parsed, get_ingress_domain(), ingress_ifindex) {
+        if !bridge_port
+            && is_degraded_local_or_control(
+                ctrl,
+                data,
+                data_end,
+                &parsed,
+                get_ingress_domain(),
+                ingress_ifindex,
+            )
+        {
             if host_screen_gate(ctx, &parsed, ingress_ifindex) {
                 return drop_degraded_transit(ctrl, USERSPACE_FALLBACK_REASON_HOST_SCREEN_DROP);
             }
@@ -962,42 +911,12 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
     }
     let binding_slot_ready = ready_slot;
 
-    // #15645: `packet_len` (the guarded `data_end - data` below) is
-    // computed at its single use at the meta store, not bound here. As
-    // an early binding it stayed live across the whole session/WG/GRE
-    // dispatch and widened every verifier state on that span; the same
-    // guarded difference at the store costs one subtraction, on the
-    // redirect path only. The #1864 compare-not-saturating_sub shape
-    // is preserved at that site.
-    // #304: ESP and non-native GRE used to be diverted to the kernel here
-    // on a PROTOCOL-ONLY test with no destination predicate, so TRANSIT
-    // ESP and transit non-native GRE — addressed to a host beyond this
-    // firewall — were handed to the kernel forwarding path, where
-    // ip_forward=1 and an all-accept nft ruleset forward them with no zone
-    // policy evaluated at all. The kernel-termination cases (XFRM for ESP,
-    // a kernel GRE device for non-native GRE) are preserved by the
-    // local-destination and interface-NAT arms of the session-miss path
-    // below, which are destination-qualified; a remote destination now
-    // continues to the AF_XDP redirect and is adjudicated by the worker.
-    // The DEGRADED path already demanded this (is_degraded_local_or_control
-    // gates ESP on is_interface_nat_destination and GRE on native-GRE plus
-    // an inner PASS_TO_KERNEL, and drops other transit), so the healthy
-    // path was the weaker of the two.
-    // #1432 S2a (#9587: set-valued): WireGuard. WG-to-firewall is
-    // local-destination UDP on a steered listen port; steer it to the kernel
-    // (the userspace control-thread UdpSocket reads it) via cpumap_or_pass —
-    // ordinary authority for local delivery. An interface-NAT excluded local
-    // address instead needs the exact listener owner-map tuple; a port-only
-    // match would shunt TRANSIT/DNAT UDP that happens to use a steered port to
-    // the kernel, bypassing the userspace policy engine.
-    //
-    // The WG candidate is gated on the WG_RX flag bit (read from the same
-    // `ctrl.flags` word the GRE check just above already loaded). With no WG
-    // tunnel configured, the port-map load and early session lookup do not run;
-    // non-candidates retain the ordinary post-fallback lookup below.
-    // A live session owns the packet's disposition. In particular, interface
-    // SNAT replies on a WG listen port must reach the worker for reverse NAT
-    // rather than being stolen by the listener owner-map control steer.
+    // #19575: bridge-domain member ports skip the L3 kernel-pass / early-filter
+    // / session-miss local-delivery gates and steer straight to AF_XDP so
+    // userspace L2 switching, BUM flooding (incl. IPv4 broadcast/multicast and
+    // IPv6 NDP NS), L2 ACLs, and IRB/BVI termination run natively in userspace.
+    let mut redirect_origin = USERSPACE_BRANCH_ARM_MAX;
+    if !bridge_port {
     let wg_steer_candidate = (ctrl.flags & USERSPACE_CTRL_FLAG_WG_RX) != 0
         && wg_steer_to_kernel_lazy(ctrl, &parsed, ingress_ifindex);
     // Only packets that would be stolen by the WG steer need an early session
@@ -1076,7 +995,6 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
     // arm below counts exactly this origin, so metadata/redirect
     // failures are never reported as forwards. USERSPACE_BRANCH_ARM_MAX
     // is the "no origin claimed" sentinel.
-    let mut redirect_origin = USERSPACE_BRANCH_ARM_MAX;
     if !native_gre && !native_gre_fragment && !wg_fragment && parsed.addr_family != AF_MPLS {
         // Fast-transit bypass: when NO_PASS_TO_KERNEL is set (multi-zone or
         // routing-domain configs where userspace-dp never publishes
@@ -1318,6 +1236,7 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
             return Ok(cpumap_or_pass(ctrl));
         }
     }
+    }
     let meta_len = mem::size_of::<UserspaceDpMeta>() as i32;
     let adjust_rc = unsafe { bpf_xdp_adjust_meta(ctx.ctx as *mut xdp_md, -meta_len) };
     if adjust_rc != 0 {
@@ -1450,7 +1369,7 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
                 USERSPACE_FALLBACK_REASON_REDIRECT_ERR,
                 &parsed,
             );
-            if is_interface_nat_destination(&parsed, get_ingress_domain()) {
+            if !bridge_port && is_interface_nat_destination(&parsed, get_ingress_domain()) {
                 incr_fallback_stat(USERSPACE_FALLBACK_REASON_REDIRECT_ERR);
                 return Ok(xdp_action::XDP_DROP);
             }
@@ -2510,6 +2429,39 @@ struct ParsedPacket {
 }
 
 const _: [(); 64] = [(); mem::size_of::<ParsedPacket>()];
+
+impl ParsedPacket {
+    /// #19575: minimal metadata carrier for non-IP / ARP / QinQ frames on
+    /// bridge-domain member ports steered into AF_XDP (`addr_family = 0`).
+    #[inline(always)]
+    const fn l2_only(vlan_id: u16, vlan_pcp: u8, vlan_present: bool, l3_offset: u16) -> Self {
+        Self {
+            dst_v4: 0,
+            vlan_id,
+            l3_offset,
+            l4_offset: l3_offset,
+            payload_offset: l3_offset,
+            flow_src_port: 0,
+            flow_dst_port: 0,
+            src_addr: [0; 16],
+            dst_addr: [0; 16],
+            udp_wg_transport_data: false,
+            tcp_flags_unknown: false,
+            is_fragment: false,
+            unresolved_ipv6_ext_chain: false,
+            vlan_pcp,
+            vlan_present,
+            addr_family: 0,
+            protocol: 0,
+            wire_protocol: 0,
+            icmp_type: 0,
+            tcp_flags: 0,
+            dscp: 0,
+            hop_limit: 0,
+            _pad: [0; 3],
+        }
+    }
+}
 
 /// #9888: is this post-unwrap ethertype a VLAN tag protocol identifier?
 ///

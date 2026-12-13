@@ -35,6 +35,7 @@ mod geoip;
 mod hot_hash_seed;
 mod io_uring_write;
 mod ip_proto;
+mod l2;
 mod lb;
 mod mpls;
 mod nat;

@@ -1,0 +1,849 @@
+//! Sharded open-addressed L2 MAC learning table (`ShardedL2Fib`) (#19575).
+//!
+//! Design goals (HPC + DoS resilience + `#19576` VXLAN/EVPN readiness):
+//! - **64 cache-line-padded shards** (`#[repr(align(128))]`), each backed by a
+//!   fixed-size power-of-two open-addressed slot array (`512` slots/shard =>
+//!   `32,768` total slots; 75% max load = `384`/shard, `24,576` aggregate).
+//! - **Zero heap allocation on the datapath** (lookup, learn, station-move,
+//!   backward-shift delete).
+//! - **Steady-state read-only fast path**: `learn()` first checks under a shared
+//!   `RwLock::read()` whether `(bd_id, mac)` is already learned on the same
+//!   endpoint within [`MAC_REFRESH_DEBOUNCE_NS`] (1 second).
+//! - **Keyed shard AND slot hash**: mixes `os_random_seed_u64()` into BOTH
+//!   shard selection AND in-shard Fibonacci slot probing to defeat offline
+//!   single-shard and single-slot probe-chain DoS attacks.
+//! - **Exact lock-free per-BD dynamic capacity**: tracked via per-BD
+//!   `AtomicU32` counters in an `ArcSwap<FxHashMap<u16, Arc<DomainLimitsEntry>>>`
+//!   (no `RwLock` on `learn()`, static/BVI MACs never consume dynamic capacity).
+//! - **Atomic generation-tagged static MAC reconciliation**: zero disappearance
+//!   window during config reloads (upsert with epoch, then sweep stale epochs).
+
+use arc_swap::ArcSwap;
+use crate::hot_hash_seed::os_random_seed_u64;
+use rustc_hash::FxHashMap;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+
+/// Number of cache-line-padded shards (power of two).
+pub(crate) const L2_FIB_NUM_SHARDS: usize = 64;
+
+/// Slots per shard (power of two). 64 * 512 = 32,768 total slots.
+pub(crate) const L2_FIB_SHARD_SLOTS: usize = 512;
+const L2_FIB_SHARD_MASK: usize = L2_FIB_SHARD_SLOTS - 1;
+
+/// 75% max load factor per shard (`384` entries/shard => `24,576` global max).
+pub(crate) const L2_FIB_SHARD_MAX_LOAD: usize = (L2_FIB_SHARD_SLOTS * 3) / 4;
+
+/// Default total MAC table capacity per bridge domain.
+pub(crate) const DEFAULT_MAC_TABLE_SIZE: usize = L2_FIB_NUM_SHARDS * L2_FIB_SHARD_MAX_LOAD;
+
+/// Default MAC aging time (300 seconds, standard Junos/IEEE 802.1D default).
+pub(crate) const DEFAULT_MAC_AGING_SECS: u64 = 300;
+pub(crate) const DEFAULT_MAC_AGING_NS: u64 = DEFAULT_MAC_AGING_SECS * 1_000_000_000;
+
+/// Debounce interval for refreshing `last_seen_ns` on an already-learned MAC
+/// whose endpoint has not moved: avoids write-lock acquisition on every packet.
+pub(crate) const MAC_REFRESH_DEBOUNCE_NS: u64 = 1_000_000_000; // 1 second
+
+/// Forwarding endpoint stored in an `L2Fib` entry.
+/// Structured so `#19576` (VXLAN/EVPN) plugs remote VTEPs into the exact same table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum L2Endpoint {
+    /// Local bridge member port (physical, VLAN sub-interface, or bond/RETH).
+    LocalPort {
+        ifindex: i32,
+        bind_ifindex: i32,
+        vlan_id: u16,
+        redundancy_group: i32,
+        split_horizon_group: u16,
+    },
+    /// Bridge Virtual Interface (`irb.<unit>`): terminates L2 straight into L3.
+    Bvi { irb_ifindex: i32 },
+    /// Remote VXLAN/EVPN VTEP (`#19576` forward-compatible hook).
+    RemoteVtep {
+        vni: u32,
+        vtep_ip: IpAddr,
+        split_horizon_group: u16,
+    },
+}
+
+impl L2Endpoint {
+    #[inline]
+    pub(crate) fn redundancy_group(self) -> i32 {
+        match self {
+            L2Endpoint::LocalPort {
+                redundancy_group, ..
+            } => redundancy_group,
+            L2Endpoint::Bvi { .. } | L2Endpoint::RemoteVtep { .. } => 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_bvi(self) -> bool {
+        matches!(self, L2Endpoint::Bvi { .. })
+    }
+}
+
+/// Outcome of a datapath source-MAC learn attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum L2LearnOutcome {
+    /// Already learned on the same endpoint (refreshed or within debounce window).
+    Refreshed,
+    /// Newly installed dynamic MAC entry.
+    Learned,
+    /// Station moved from a previous endpoint to the new ingress endpoint.
+    Moved { previous: L2Endpoint },
+    /// Static / BVI entry blocked dynamic overwrite.
+    StaticProtected,
+    /// Rejected because shard or bridge-domain MAC cap was reached.
+    TableFull,
+    /// Ignored because source MAC is multicast/broadcast or all-zero.
+    InvalidSourceMac,
+}
+
+/// Decoded MAC-table entry for operational display (`show bridge mac-table` / REST API).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct L2FibEntry {
+    pub(crate) bd_id: u16,
+    pub(crate) mac: [u8; 6],
+    pub(crate) endpoint: L2Endpoint,
+    pub(crate) is_static: bool,
+    pub(crate) last_seen_ns: u64,
+    pub(crate) age_secs: u64,
+}
+
+/// One open-addressed slot inside a shard.
+/// `key == 0` marks an empty slot (`bd_id` is 1-based, so valid keys are always non-zero).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct L2Slot {
+    key: u64,
+    endpoint: L2Endpoint,
+    last_seen_ns: u64,
+    static_epoch: u64,
+    is_static: bool,
+}
+
+impl Default for L2Slot {
+    fn default() -> Self {
+        Self {
+            key: 0,
+            endpoint: L2Endpoint::Bvi { irb_ifindex: 0 },
+            last_seen_ns: 0,
+            static_epoch: 0,
+            is_static: false,
+        }
+    }
+}
+
+/// Per-bridge-domain dynamic/static limits and lock-free atomic occupancy counters.
+#[derive(Debug)]
+struct DomainLimitsEntry {
+    max_entries: AtomicU32,
+    aging_ns: AtomicU64,
+    dynamic_count: AtomicU32,
+    static_count: AtomicU32,
+}
+
+impl DomainLimitsEntry {
+    fn new(max_entries: usize, aging_ns: u64) -> Self {
+        let clamped_max = if max_entries == 0 {
+            DEFAULT_MAC_TABLE_SIZE
+        } else {
+            max_entries
+        }
+        .min(u32::MAX as usize) as u32;
+        let effective_aging = if aging_ns == 0 {
+            DEFAULT_MAC_AGING_NS
+        } else {
+            aging_ns
+        };
+        Self {
+            max_entries: AtomicU32::new(clamped_max),
+            aging_ns: AtomicU64::new(effective_aging),
+            dynamic_count: AtomicU32::new(0),
+            static_count: AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    fn try_reserve_dynamic(&self) -> bool {
+        let cap = self.max_entries.load(Ordering::Relaxed);
+        let mut cur = self.dynamic_count.load(Ordering::Relaxed);
+        loop {
+            if cur >= cap {
+                return false;
+            }
+            match self.dynamic_count.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    #[inline]
+    fn dec_dynamic(&self) {
+        let mut cur = self.dynamic_count.load(Ordering::Relaxed);
+        loop {
+            if cur == 0 {
+                return;
+            }
+            match self.dynamic_count.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    #[inline]
+    fn inc_static(&self) {
+        self.static_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn dec_static(&self) {
+        let mut cur = self.static_count.load(Ordering::Relaxed);
+        loop {
+            if cur == 0 {
+                return;
+            }
+            match self.static_count.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+/// Pack `(bd_id, mac)` into a non-zero 64-bit key (`bd_id` MUST be >= 1).
+#[inline(always)]
+pub(crate) fn pack_l2_key(bd_id: u16, mac: [u8; 6]) -> u64 {
+    let mac_u64 = (u64::from(mac[0]) << 40)
+        | (u64::from(mac[1]) << 32)
+        | (u64::from(mac[2]) << 24)
+        | (u64::from(mac[3]) << 16)
+        | (u64::from(mac[4]) << 8)
+        | u64::from(mac[5]);
+    (u64::from(bd_id) << 48) | mac_u64
+}
+
+#[inline(always)]
+pub(crate) fn unpack_l2_key(key: u64) -> (u16, [u8; 6]) {
+    let bd_id = (key >> 48) as u16;
+    let mac = [
+        ((key >> 40) & 0xff) as u8,
+        ((key >> 32) & 0xff) as u8,
+        ((key >> 24) & 0xff) as u8,
+        ((key >> 16) & 0xff) as u8,
+        ((key >> 8) & 0xff) as u8,
+        (key & 0xff) as u8,
+    ];
+    (bd_id, mac)
+}
+
+#[inline(always)]
+pub(crate) fn mac_is_learnable(mac: [u8; 6]) -> bool {
+    // Reject multicast/broadcast (I/G bit set) and all-zero MAC.
+    (mac[0] & 0x01) == 0 && mac != [0u8; 6]
+}
+
+#[inline(always)]
+fn fibonacci_slot(key: u64, slot_seed: u64) -> usize {
+    // Seeded 64-bit golden ratio multiplier; top 9 bits index 512 slots.
+    (((key ^ slot_seed).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 55) as usize
+}
+
+#[inline(always)]
+fn shard_for_key(key: u64, seed: u64) -> usize {
+    let mixed = (key ^ seed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ((mixed ^ (mixed >> 32)) as usize) & (L2_FIB_NUM_SHARDS - 1)
+}
+
+/// Single open-addressed shard (512 slots, zero HashMap overhead).
+#[derive(Debug)]
+struct L2FibShard {
+    slots: Box<[L2Slot; L2_FIB_SHARD_SLOTS]>,
+    count: usize,
+    slot_seed: u64,
+}
+
+impl L2FibShard {
+    fn new(slot_seed: u64) -> Self {
+        Self {
+            slots: vec![L2Slot::default(); L2_FIB_SHARD_SLOTS]
+                .into_boxed_slice()
+                .try_into()
+                .expect("exact L2_FIB_SHARD_SLOTS length"),
+            count: 0,
+            slot_seed,
+        }
+    }
+
+    #[inline]
+    fn lookup_slot(&self, key: u64) -> Option<&L2Slot> {
+        let mut idx = fibonacci_slot(key, self.slot_seed);
+        for _ in 0..L2_FIB_SHARD_SLOTS {
+            let slot = &self.slots[idx & L2_FIB_SHARD_MASK];
+            if slot.key == key {
+                return Some(slot);
+            }
+            if slot.key == 0 {
+                return None;
+            }
+            idx = idx.wrapping_add(1);
+        }
+        None
+    }
+
+    #[inline]
+    fn lookup(&self, key: u64) -> Option<(L2Endpoint, bool)> {
+        self.lookup_slot(key).map(|s| (s.endpoint, s.is_static))
+    }
+
+    fn learn(
+        &mut self,
+        key: u64,
+        endpoint: L2Endpoint,
+        now_ns: u64,
+        limits: Option<&DomainLimitsEntry>,
+    ) -> L2LearnOutcome {
+        let mut idx = fibonacci_slot(key, self.slot_seed);
+        for _ in 0..L2_FIB_SHARD_SLOTS {
+            let slot_idx = idx & L2_FIB_SHARD_MASK;
+            let slot = &mut self.slots[slot_idx];
+            if slot.key == key {
+                if slot.is_static {
+                    return L2LearnOutcome::StaticProtected;
+                }
+                let prev = slot.endpoint;
+                slot.last_seen_ns = now_ns;
+                if prev != endpoint {
+                    slot.endpoint = endpoint;
+                    return L2LearnOutcome::Moved { previous: prev };
+                }
+                return L2LearnOutcome::Refreshed;
+            }
+            if slot.key == 0 {
+                if self.count >= L2_FIB_SHARD_MAX_LOAD {
+                    return L2LearnOutcome::TableFull;
+                }
+                if let Some(lim) = limits
+                    && !lim.try_reserve_dynamic()
+                {
+                    return L2LearnOutcome::TableFull;
+                }
+                *slot = L2Slot {
+                    key,
+                    endpoint,
+                    last_seen_ns: now_ns,
+                    static_epoch: 0,
+                    is_static: false,
+                };
+                self.count += 1;
+                return L2LearnOutcome::Learned;
+            }
+            idx = idx.wrapping_add(1);
+        }
+        L2LearnOutcome::TableFull
+    }
+
+    fn insert_static(
+        &mut self,
+        key: u64,
+        endpoint: L2Endpoint,
+        now_ns: u64,
+        epoch: u64,
+        limits: Option<&DomainLimitsEntry>,
+    ) -> bool {
+        let mut idx = fibonacci_slot(key, self.slot_seed);
+        for _ in 0..L2_FIB_SHARD_SLOTS {
+            let slot_idx = idx & L2_FIB_SHARD_MASK;
+            let slot = &mut self.slots[slot_idx];
+            if slot.key == key {
+                if !slot.is_static
+                    && let Some(lim) = limits
+                {
+                    lim.dec_dynamic();
+                    lim.inc_static();
+                }
+                slot.endpoint = endpoint;
+                slot.is_static = true;
+                slot.static_epoch = epoch;
+                slot.last_seen_ns = now_ns;
+                return true;
+            }
+            if slot.key == 0 {
+                if self.count >= L2_FIB_SHARD_MAX_LOAD {
+                    return false;
+                }
+                *slot = L2Slot {
+                    key,
+                    endpoint,
+                    last_seen_ns: now_ns,
+                    static_epoch: epoch,
+                    is_static: true,
+                };
+                self.count += 1;
+                if let Some(lim) = limits {
+                    lim.inc_static();
+                }
+                return true;
+            }
+            idx = idx.wrapping_add(1);
+        }
+        false
+    }
+
+    /// Tombstone-free backward-shift deletion (keeps probe chains unbroken).
+    /// Returns `(removed_bd_id, was_static)` so caller updates per-BD counters.
+    fn delete_at(&mut self, mut i: usize) -> (u16, bool) {
+        let victim = self.slots[i & L2_FIB_SHARD_MASK];
+        let removed_bd = (victim.key >> 48) as u16;
+        let was_static = victim.is_static;
+        self.count = self.count.saturating_sub(1);
+
+        let mut j = i;
+        loop {
+            self.slots[i & L2_FIB_SHARD_MASK] = L2Slot::default();
+            loop {
+                j = j.wrapping_add(1);
+                let s = self.slots[j & L2_FIB_SHARD_MASK];
+                if s.key == 0 {
+                    return (removed_bd, was_static);
+                }
+                let h = fibonacci_slot(s.key, self.slot_seed);
+                if (j.wrapping_sub(h) & L2_FIB_SHARD_MASK)
+                    >= (j.wrapping_sub(i) & L2_FIB_SHARD_MASK)
+                {
+                    self.slots[i & L2_FIB_SHARD_MASK] = s;
+                    i = j;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn delete(
+        &mut self,
+        key: u64,
+        limits_map: &FxHashMap<u16, Arc<DomainLimitsEntry>>,
+    ) -> bool {
+        let mut idx = fibonacci_slot(key, self.slot_seed);
+        for _ in 0..L2_FIB_SHARD_SLOTS {
+            let slot_idx = idx & L2_FIB_SHARD_MASK;
+            let k = self.slots[slot_idx].key;
+            if k == key {
+                let (bd_id, was_static) = self.delete_at(slot_idx);
+                if let Some(lim) = limits_map.get(&bd_id) {
+                    if was_static {
+                        lim.dec_static();
+                    } else {
+                        lim.dec_dynamic();
+                    }
+                }
+                return true;
+            }
+            if k == 0 {
+                return false;
+            }
+            idx = idx.wrapping_add(1);
+        }
+        false
+    }
+
+    fn delete_where<F>(
+        &mut self,
+        limits_map: &FxHashMap<u16, Arc<DomainLimitsEntry>>,
+        mut pred: F,
+    ) -> usize
+    where
+        F: FnMut(&L2Slot) -> bool,
+    {
+        let mut removed = 0usize;
+        let mut i = 0usize;
+        while i < L2_FIB_SHARD_SLOTS {
+            let s = self.slots[i];
+            if s.key != 0 && pred(&s) {
+                let (bd_id, was_static) = self.delete_at(i);
+                if let Some(lim) = limits_map.get(&bd_id) {
+                    if was_static {
+                        lim.dec_static();
+                    } else {
+                        lim.dec_dynamic();
+                    }
+                }
+                removed += 1;
+                // Re-examine slot i because backward-shift may have moved another entry here.
+                continue;
+            }
+            i += 1;
+        }
+        removed
+    }
+}
+
+/// Cache-line-padded shard wrapper (128 bytes eliminates false sharing on dual-line prefetchers).
+#[repr(align(128))]
+#[derive(Debug)]
+pub(crate) struct PaddedShard {
+    lock: RwLock<L2FibShard>,
+}
+
+// Compile-time HPC layout pins (mandated by GEMINI.md / docs/engineering-standards-hpc.md).
+const _: () = assert!(std::mem::align_of::<PaddedShard>() == 128);
+const _: () = assert!(std::mem::size_of::<PaddedShard>() % 128 == 0);
+const _: () = assert!(std::mem::size_of::<L2Slot>() <= 64);
+
+/// 64-shard cache-line-padded L2 MAC forwarding database.
+#[derive(Debug)]
+pub(crate) struct ShardedL2Fib {
+    shards: Box<[PaddedShard; L2_FIB_NUM_SHARDS]>,
+    hash_seed: u64,
+    limits: ArcSwap<FxHashMap<u16, Arc<DomainLimitsEntry>>>,
+    limits_write_mu: std::sync::Mutex<()>,
+    static_epoch_gen: AtomicU64,
+}
+
+impl Default for ShardedL2Fib {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShardedL2Fib {
+    pub(crate) fn new() -> Self {
+        let hash_seed = os_random_seed_u64();
+        let slot_seed = hash_seed.rotate_left(17) ^ 0x517c_c1b7_2722_0a95;
+        let mut vec = Vec::with_capacity(L2_FIB_NUM_SHARDS);
+        for _ in 0..L2_FIB_NUM_SHARDS {
+            vec.push(PaddedShard {
+                lock: RwLock::new(L2FibShard::new(slot_seed)),
+            });
+        }
+        Self {
+            shards: vec
+                .into_boxed_slice()
+                .try_into()
+                .expect("exact L2_FIB_NUM_SHARDS length"),
+            hash_seed,
+            limits: ArcSwap::from_pointee(FxHashMap::default()),
+            limits_write_mu: std::sync::Mutex::new(()),
+            static_epoch_gen: AtomicU64::new(0),
+        }
+    }
+
+    /// Allocate a fresh monotonic epoch for atomic mark-and-sweep static MAC reconciliation.
+    pub(crate) fn next_static_epoch(&self) -> u64 {
+        self.static_epoch_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Update or insert per-domain limits without resetting live dynamic/static occupancy counts.
+    pub(crate) fn set_domain_limits(&self, bd_id: u16, max_entries: usize, aging_ns: u64) {
+        if bd_id == 0 {
+            return;
+        }
+        let clamped_max = if max_entries == 0 {
+            DEFAULT_MAC_TABLE_SIZE
+        } else {
+            max_entries
+        }
+        .min(u32::MAX as usize) as u32;
+        let effective_aging = if aging_ns == 0 {
+            DEFAULT_MAC_AGING_NS
+        } else {
+            aging_ns
+        };
+        let _mu = self.limits_write_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = self.limits.load();
+        if let Some(existing) = cur.get(&bd_id) {
+            existing.max_entries.store(clamped_max, Ordering::Relaxed);
+            existing.aging_ns.store(effective_aging, Ordering::Relaxed);
+            return;
+        }
+        let mut next = (**cur).clone();
+        next.insert(
+            bd_id,
+            Arc::new(DomainLimitsEntry::new(max_entries, aging_ns)),
+        );
+        self.limits.store(Arc::new(next));
+    }
+
+    fn ensure_domain_entry(&self, bd_id: u16) -> Arc<DomainLimitsEntry> {
+        let cur = self.limits.load();
+        if let Some(entry) = cur.get(&bd_id) {
+            return Arc::clone(entry);
+        }
+        self.set_domain_limits(bd_id, DEFAULT_MAC_TABLE_SIZE, DEFAULT_MAC_AGING_NS);
+        let after = self.limits.load();
+        Arc::clone(
+            after
+                .get(&bd_id)
+                .expect("domain entry inserted by set_domain_limits"),
+        )
+    }
+
+    /// Lock-free-in-steady-state unicast MAC lookup (shared read lock on 1 of 64 shards).
+    #[inline]
+    pub(crate) fn lookup(&self, bd_id: u16, mac: [u8; 6]) -> Option<(L2Endpoint, bool)> {
+        if bd_id == 0 {
+            return None;
+        }
+        let key = pack_l2_key(bd_id, mac);
+        let shard = &self.shards[shard_for_key(key, self.hash_seed)];
+        let guard = shard.lock.read().unwrap_or_else(|e| e.into_inner());
+        guard.lookup(key)
+    }
+
+    /// Datapath source-MAC learning with 1-second read-lock refresh debounce and lock-free cap check.
+    #[inline]
+    pub(crate) fn learn(
+        &self,
+        bd_id: u16,
+        mac: [u8; 6],
+        endpoint: L2Endpoint,
+        now_ns: u64,
+    ) -> L2LearnOutcome {
+        if bd_id == 0 || !mac_is_learnable(mac) {
+            return L2LearnOutcome::InvalidSourceMac;
+        }
+        let key = pack_l2_key(bd_id, mac);
+        let shard = &self.shards[shard_for_key(key, self.hash_seed)];
+
+        // Steady-state fast path: shared read lock only!
+        {
+            let guard = shard.lock.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = guard.lookup_slot(key) {
+                if slot.is_static {
+                    return L2LearnOutcome::StaticProtected;
+                }
+                if slot.endpoint == endpoint
+                    && now_ns.saturating_sub(slot.last_seen_ns) < MAC_REFRESH_DEBOUNCE_NS
+                {
+                    return L2LearnOutcome::Refreshed;
+                }
+            }
+        }
+
+        // Slow path: new MAC, station move, or >1s timestamp refresh (zero RwLock on limits!).
+        let limits_guard = self.limits.load();
+        let entry_opt = limits_guard.get(&bd_id).cloned();
+        let entry = match entry_opt {
+            Some(e) => e,
+            None => self.ensure_domain_entry(bd_id),
+        };
+        let mut guard = shard.lock.write().unwrap_or_else(|e| e.into_inner());
+        guard.learn(key, endpoint, now_ns, Some(&entry))
+    }
+
+    /// Install a permanent static (or BVI) MAC entry with explicit generation epoch.
+    pub(crate) fn insert_static_with_epoch(
+        &self,
+        bd_id: u16,
+        mac: [u8; 6],
+        endpoint: L2Endpoint,
+        now_ns: u64,
+        epoch: u64,
+    ) -> bool {
+        if bd_id == 0 {
+            return false;
+        }
+        let entry = self.ensure_domain_entry(bd_id);
+        let key = pack_l2_key(bd_id, mac);
+        let shard = &self.shards[shard_for_key(key, self.hash_seed)];
+        let mut guard = shard.lock.write().unwrap_or_else(|e| e.into_inner());
+        guard.insert_static(key, endpoint, now_ns, epoch, Some(&entry))
+    }
+
+    /// Install a permanent static (or BVI) MAC entry using the current epoch.
+    pub(crate) fn insert_static(
+        &self,
+        bd_id: u16,
+        mac: [u8; 6],
+        endpoint: L2Endpoint,
+        now_ns: u64,
+    ) -> bool {
+        let epoch = self.static_epoch_gen.load(Ordering::Acquire);
+        self.insert_static_with_epoch(bd_id, mac, endpoint, now_ns, epoch)
+    }
+
+    /// Sweep ONLY static entries not stamped with `active_epoch` (atomic mark-and-sweep).
+    pub(crate) fn sweep_stale_static_entries(&self, active_epoch: u64) -> usize {
+        let limits_map = self.limits.load();
+        let mut removed = 0;
+        for shard in self.shards.iter() {
+            let mut guard = shard.lock.write().unwrap_or_else(|e| e.into_inner());
+            removed += guard.delete_where(&limits_map, |s| {
+                s.is_static && s.static_epoch != active_epoch
+            });
+        }
+        removed
+    }
+
+    /// Remove a single MAC entry (static or dynamic).
+    pub(crate) fn delete(&self, bd_id: u16, mac: [u8; 6]) -> bool {
+        if bd_id == 0 {
+            return false;
+        }
+        let limits_map = self.limits.load();
+        let key = pack_l2_key(bd_id, mac);
+        let shard = &self.shards[shard_for_key(key, self.hash_seed)];
+        let mut guard = shard.lock.write().unwrap_or_else(|e| e.into_inner());
+        guard.delete(key, &limits_map)
+    }
+
+    /// Clear dynamic MAC entries (optionally filtered to one bridge domain).
+    pub(crate) fn clear_dynamic(&self, bd_filter: Option<u16>) -> usize {
+        let limits_map = self.limits.load();
+        let mut removed = 0;
+        for shard in self.shards.iter() {
+            let mut guard = shard.lock.write().unwrap_or_else(|e| e.into_inner());
+            removed += guard.delete_where(&limits_map, |s| {
+                !s.is_static && bd_filter.is_none_or(|want| (s.key >> 48) as u16 == want)
+            });
+        }
+        removed
+    }
+
+    /// Retain only entries whose bridge domain is in `valid_bds`.
+    pub(crate) fn retain_domains(&self, valid_bds: &[u16]) -> usize {
+        let limits_map = self.limits.load();
+        let mut removed = 0;
+        for shard in self.shards.iter() {
+            let mut guard = shard.lock.write().unwrap_or_else(|e| e.into_inner());
+            removed += guard.delete_where(&limits_map, |s| {
+                let bd = (s.key >> 48) as u16;
+                !valid_bds.contains(&bd)
+            });
+        }
+        let _mu = self.limits_write_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = self.limits.load();
+        let mut next = (**cur).clone();
+        next.retain(|bd, _| valid_bds.contains(bd));
+        self.limits.store(Arc::new(next));
+        removed
+    }
+
+    /// Purge all dynamic MACs learned on members belonging to a redundancy group.
+    pub(crate) fn purge_by_rg(&self, rg_id: i32) -> usize {
+        if rg_id <= 0 {
+            return 0;
+        }
+        let limits_map = self.limits.load();
+        let mut removed = 0;
+        for shard in self.shards.iter() {
+            let mut guard = shard.lock.write().unwrap_or_else(|e| e.into_inner());
+            removed += guard.delete_where(&limits_map, |s| {
+                !s.is_static && s.endpoint.redundancy_group() == rg_id
+            });
+        }
+        removed
+    }
+
+    /// Sweep expired dynamic entries across all 64 shards using per-domain aging timeouts.
+    pub(crate) fn sweep_aged(&self, now_ns: u64) -> usize {
+        let limits_map = self.limits.load();
+        let mut removed = 0;
+        for shard in self.shards.iter() {
+            let mut guard = shard.lock.write().unwrap_or_else(|e| e.into_inner());
+            removed += guard.delete_where(&limits_map, |s| {
+                if s.is_static {
+                    return false;
+                }
+                let bd = (s.key >> 48) as u16;
+                let timeout = limits_map
+                    .get(&bd)
+                    .map(|l| l.aging_ns.load(Ordering::Relaxed))
+                    .unwrap_or(DEFAULT_MAC_AGING_NS);
+                now_ns.saturating_sub(s.last_seen_ns) >= timeout
+            });
+        }
+        removed
+    }
+
+    /// Total live entries across all shards.
+    pub(crate) fn len(&self) -> usize {
+        let mut total = 0;
+        for shard in self.shards.iter() {
+            let guard = shard.lock.read().unwrap_or_else(|e| e.into_inner());
+            total += guard.count;
+        }
+        total
+    }
+
+    /// Count live entries (dynamic + static) in one bridge domain in O(1).
+    pub(crate) fn count_for_domain(&self, bd_id: u16) -> usize {
+        let limits_map = self.limits.load();
+        limits_map
+            .get(&bd_id)
+            .map(|e| {
+                (e.dynamic_count.load(Ordering::Relaxed) + e.static_count.load(Ordering::Relaxed))
+                    as usize
+            })
+            .unwrap_or(0)
+    }
+
+    /// Count live dynamic entries in one bridge domain in O(1).
+    #[cfg(test)]
+    pub(crate) fn dynamic_count_for_domain(&self, bd_id: u16) -> usize {
+        let limits_map = self.limits.load();
+        limits_map
+            .get(&bd_id)
+            .map(|e| e.dynamic_count.load(Ordering::Relaxed) as usize)
+            .unwrap_or(0)
+    }
+
+    /// Snapshot live MAC entries for `show bridge mac-table` / REST API.
+    pub(crate) fn snapshot_entries(
+        &self,
+        bd_filter: Option<u16>,
+        include_bvi: bool,
+        now_ns: u64,
+    ) -> Vec<L2FibEntry> {
+        let mut out = Vec::new();
+        for shard in self.shards.iter() {
+            let guard = shard.lock.read().unwrap_or_else(|e| e.into_inner());
+            for slot in guard.slots.iter() {
+                if slot.key == 0 {
+                    continue;
+                }
+                if !include_bvi && slot.endpoint.is_bvi() {
+                    continue;
+                }
+                let (bd_id, mac) = unpack_l2_key(slot.key);
+                if bd_filter.is_some_and(|want| want != bd_id) {
+                    continue;
+                }
+                let age_secs = if slot.is_static {
+                    0
+                } else {
+                    now_ns.saturating_sub(slot.last_seen_ns) / 1_000_000_000
+                };
+                out.push(L2FibEntry {
+                    bd_id,
+                    mac,
+                    endpoint: slot.endpoint,
+                    is_static: slot.is_static,
+                    last_seen_ns: slot.last_seen_ns,
+                    age_secs,
+                });
+            }
+        }
+        out.sort_by(|a, b| a.bd_id.cmp(&b.bd_id).then_with(|| a.mac.cmp(&b.mac)));
+        out
+    }
+}

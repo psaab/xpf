@@ -4005,6 +4005,11 @@ func compileBridgeDomains(node *Node, bds *[]*BridgeDomainConfig, lenient bool, 
 			bd.DomainType = nodeVal(dtNode)
 		}
 
+		// #19575: compile extended bridge-domain options (bridge-options, bvi-mac, L2 filters).
+		if err := compileBridgeDomainOptions19575(bdLeaves, bd, lenient, warnings); err != nil {
+			return err
+		}
+
 		if isNew {
 			byName[bdName] = bd
 			*bds = append(*bds, bd)

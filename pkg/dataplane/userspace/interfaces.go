@@ -280,6 +280,7 @@ func UserspaceBoundLinuxInterfaces(cfg *config.Config) []string {
 		}
 		add(fab.ParentLinuxName)
 	}
+	appendBridgeDomainBoundNetdevs19575(snap, refused, add)
 	sort.Strings(out)
 	return out
 }
@@ -793,6 +794,9 @@ func buildInterfaceSnapshotsFrom(cfg *config.Config, liveXfrm map[string]bool) [
 		}
 		out[i].LinkUp = snapshotLinkUp(linuxName)
 	}
+	// #19575: stamp virtual ifindex, BVI MAC, MTU, and LinkUp=true on pure-userspace
+	// `irb.<unit>` rows BEFORE stampEgressZones so IRB routes and egress zones resolve.
+	out = ensureIRBInterfaceSnapshots19575(cfg, out)
 	// #6722: decide each ifindex's EGRESS zone here, from the operator's authored
 	// bindings and this loop's own aliasing, and stamp the answer on every row.
 	stampEgressZones(cfg, out, idents, authored)
@@ -1752,6 +1756,10 @@ func revalidateSnapshotIfindexesInPlace(snap *ConfigSnapshot) (refreshed, droppe
 		}
 		live, _, _, _ := buildLinkSnapshot(resolveLinuxName)
 		if live == 0 {
+			if isVirtualIRBInterfaceRow19575(row) {
+				kept = append(kept, row)
+				continue
+			}
 			// #15946 H44-02 scope: only rows whose netdev is expected
 			// to be created on demand (secure-tunnel / GRE-style
 			// tunnel rows) retain a build-time-zero row — their

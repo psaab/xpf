@@ -228,6 +228,24 @@ func showTextForms(base, topic, filter string) ([]string, bool) {
 	// names the selector with a keyword the reconstruction uses it;
 	// otherwise the filter follows the command as the on-box line does.
 	switch topic {
+	case "bridge-domains", "bridge-mac-table":
+		name := strings.TrimSpace(filter)
+		if name == "" {
+			return ChargeForms(base), true
+		}
+		if !isSingleBridgeDomainToken19575(name) {
+			return nil, false
+		}
+		return CanonicalForms(base+" "+name, base)
+	case "ethernet-switching-table":
+		name := strings.TrimSpace(filter)
+		if name == "" {
+			return ChargeForms(base), true
+		}
+		if !isSingleBridgeDomainToken19575(name) {
+			return nil, false
+		}
+		return CanonicalForms(base+" bridge-domain "+name, base)
 	case "interfaces-detail", "interfaces-extensive", "interfaces-queue":
 		if filter == "" {
 			return ChargeForms(base), true
@@ -333,6 +351,24 @@ func showTextForms(base, topic, filter string) ([]string, bool) {
 			}
 		}
 		return FormsWithCanonical(full, base, nil), true
+	case "bridge-domains", "bridge-mac-table":
+		name := strings.TrimSpace(strings.TrimPrefix(topic, prefix+":"))
+		if name == "" {
+			return ChargeForms(base), true
+		}
+		if !isSingleBridgeDomainToken19575(name) {
+			return nil, false
+		}
+		return CanonicalForms(base+" "+name, base)
+	case "ethernet-switching-table":
+		name := strings.TrimSpace(strings.TrimPrefix(topic, prefix+":"))
+		if name == "" {
+			return ChargeForms(base), true
+		}
+		if !isSingleBridgeDomainToken19575(name) {
+			return nil, false
+		}
+		return CanonicalForms(base+" bridge-domain "+name, base)
 	case "applications":
 		name := strings.TrimPrefix(topic, "applications:")
 		if name == "" {
@@ -706,6 +742,26 @@ func MatchForms(mp *pb.MatchPoliciesRequest, base string) ([]string, bool) {
 		return ChargeForms(base), true
 	}
 	return CanonicalForms(full, base)
+}
+
+// IsSingleBridgeDomainToken validates that a bridge-domain filter/target
+// contains a single non-empty printable token with no whitespace, pipe,
+// or control characters so RBAC argument reconstruction stays fail-closed (#19575).
+func IsSingleBridgeDomainToken(name string) bool {
+	return isSingleBridgeDomainToken19575(name)
+}
+
+func isSingleBridgeDomainToken19575(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c <= 0x20 || c == 0x7f || c == '|' {
+			return false
+		}
+	}
+	return true
 }
 
 // ZoneNameForID resolves a wire zone ID to its configured name through

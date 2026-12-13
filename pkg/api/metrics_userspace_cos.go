@@ -325,3 +325,37 @@ func (c *xpfCollector) emitCoSQueueTelemetry(
 			prometheus.GaugeValue, 1, ifindexLabel, queueLabel, reason)
 	}
 }
+
+// #709: emit per-bucket counter samples. Bucket index maps to a
+// power-of-two ns upper bound; see Rust `bucket_index_for_ns` and
+// cosfmt.go `bucketLowerBoundMicros` for the shared layout. Label is
+// the upper bound so Prometheus histogram consumers can plot a
+// rate()-based le-histogram without needing the Rust-side layout
+// inlined in promql.
+func emitHistogram(ch chan<- prometheus.Metric, desc *prometheus.Desc, hist []uint64, ifindexLabel, queueLabel string) {
+	for i, count := range hist {
+		upperNs := bucketUpperBoundNs(i)
+		m, err := newConstMetric(nil, desc,
+			prometheus.CounterValue,
+			float64(count),
+			ifindexLabel,
+			queueLabel,
+			strconv.FormatUint(upperNs, 10))
+		if err != nil {
+			continue
+		}
+		ch <- m
+	}
+}
+
+// #709: upper-bound ns for histogram bucket index `i`. Bucket 0 is
+// [0, 1024 ns) — upper bound 1024. Bucket N (N >= 1) is
+// [2^(N+9), 2^(N+10)) — upper bound 2^(N+10). Bucket 15 (top bucket)
+// saturates at 2^24 and we report upper bound = math.MaxUint64-safe
+// value (2^25) as the "+Inf" sentinel.
+func bucketUpperBoundNs(i int) uint64 {
+	if i <= 0 {
+		return 1024
+	}
+	return uint64(1) << uint(i+10)
+}

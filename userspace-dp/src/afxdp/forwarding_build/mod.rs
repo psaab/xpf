@@ -560,6 +560,48 @@ fn attach_zone_counters(
     state.gre_decap_counters = previous
         .map(|p| p.gre_decap_counters.clone())
         .unwrap_or_default();
+    // #19575: carry live L2 FDB + stable BD IDs + persistent ACL counters/policers forward
+    // across config applies, then compile `L2State` against that live runtime (only AFTER
+    // the fallible builder succeeded, so rejected builds never mutate live state).
+    state.l2_runtime = previous
+        .map(|p| p.l2_runtime.clone())
+        .unwrap_or_default();
+    state.l2 = crate::l2::build::build_l2_state(_snapshot, &state.l2_runtime);
+    attach_bvi_egress_interfaces(state);
+}
+
+fn attach_bvi_egress_interfaces(state: &mut ForwardingState) {
+    for bd in &state.l2.domains {
+        if let Some(bvi) = &bd.bvi {
+            let zone_id = state
+                .ifindex_unambiguous_zone_id
+                .get(&bvi.irb_ifindex)
+                .copied()
+                .or_else(|| state.ifindex_to_zone_id.get(&bvi.irb_ifindex).copied())
+                .unwrap_or(0);
+            state
+                .egress
+                .entry(bvi.irb_ifindex)
+                .and_modify(|e| {
+                    if e.src_mac == [0; 6] {
+                        e.src_mac = bvi.mac;
+                    }
+                    if e.bind_ifindex <= 0 {
+                        e.bind_ifindex = bvi.irb_ifindex;
+                    }
+                })
+                .or_insert_with(|| EgressInterface {
+                    bind_ifindex: bvi.irb_ifindex,
+                    vlan_id: 0,
+                    mtu: 1500,
+                    src_mac: bvi.mac,
+                    zone_id,
+                    redundancy_group: bvi.redundancy_group,
+                    primary_v4: bvi.ipv4_addrs.first().copied(),
+                    primary_v6: bvi.ipv6_addrs.first().copied(),
+                });
+        }
+    }
 }
 
 /// Drop the per-zone counter blocks for zones `snapshot` no longer configures.
@@ -623,6 +665,10 @@ pub(in crate::afxdp) fn commit_zone_counter_prune(state: &ForwardingState) {
     // `show security screen ids-option statistics` would disagree about which
     // zones exist.
     state.flood_counter_store.reconcile(&configured);
+    // #19575: reconcile static/BVI MACs and prune deleted bridge domains only on committed apply.
+    state
+        .l2_runtime
+        .reconcile_state(&state.l2, crate::afxdp::monotonic_nanos());
 }
 
 /// #7010: the DESTRUCTIVE half of the policy / NAT hit-counter reconcile —

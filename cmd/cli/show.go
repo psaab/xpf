@@ -460,6 +460,12 @@ func (c *ctl) handleShow(args []string) error {
 	case "vlans":
 		return c.showCommand("show vlans")
 
+	case "bridge":
+		return c.handleShowBridge(args[1:])
+
+	case "ethernet-switching":
+		return c.handleShowEthernetSwitching(args[1:])
+
 	case "task":
 		return c.showCommand("show task")
 

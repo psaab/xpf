@@ -95,6 +95,25 @@ func (s *Server) showText(ctx context.Context, req *pb.ShowTextRequest) (*pb.Sho
 		return s.showClassOfService(req, cfg, &buf)
 	}
 
+	if req.Topic == "bridge-domains" {
+		return s.showBridgeDomains(strings.TrimSpace(req.Filter), cfg, &buf)
+	}
+	if strings.HasPrefix(req.Topic, "bridge-domains:") {
+		return s.showBridgeDomains(strings.TrimSpace(strings.TrimPrefix(req.Topic, "bridge-domains:")), cfg, &buf)
+	}
+	if req.Topic == "bridge-mac-table" {
+		return s.showBridgeMACTable(strings.TrimSpace(req.Filter), &buf)
+	}
+	if strings.HasPrefix(req.Topic, "bridge-mac-table:") {
+		return s.showBridgeMACTable(strings.TrimSpace(strings.TrimPrefix(req.Topic, "bridge-mac-table:")), &buf)
+	}
+	if req.Topic == "ethernet-switching-table" {
+		return s.showBridgeMACTable(strings.TrimSpace(req.Filter), &buf)
+	}
+	if strings.HasPrefix(req.Topic, "ethernet-switching-table:") {
+		return s.showBridgeMACTable(strings.TrimSpace(strings.TrimPrefix(req.Topic, "ethernet-switching-table:")), &buf)
+	}
+
 	// #4228 Gap 7: vSRX CoS show commands over existing data.
 	if req.Topic == "interfaces-queue" || strings.HasPrefix(req.Topic, "interfaces-queue:") {
 		return s.showInterfacesQueue(req, &buf)

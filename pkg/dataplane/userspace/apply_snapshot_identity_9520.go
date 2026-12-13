@@ -212,6 +212,7 @@ func (m *Manager) rebuildDerivedSectionsAfterRevalidate(snap *ConfigSnapshot) {
 		snap.LearnedRouteImportCapped = capped
 	}
 	snap.Fabrics = buildFabricSnapshotsFrom(cfg, liveXfrm)
+	snap.BridgeDomains = buildBridgeDomainSnapshots(cfg, snap.Interfaces)
 	snap.TunnelEndpoints = buildTunnelEndpointSnapshots(cfg, snap.Interfaces)
 	snap.MirrorConfigs, snap.MirrorExclusions = buildMirrorConfigSnapshots(cfg, snap.Interfaces)
 	// #14964: preserve both full-build quarantines on this snapshot rebuild.

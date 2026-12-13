@@ -248,6 +248,31 @@ fn update_snapshot_binding_plan_key(hasher: &mut Sha256, snapshot: &ConfigSnapsh
             ),
         );
     }
+    for bd in &snapshot.bridge_domains {
+        for member in &bd.members {
+            let linux_name = if !member.parent_linux_name.is_empty() {
+                member.parent_linux_name.as_str()
+            } else {
+                member.linux_name.as_str()
+            };
+            let ifindex = if member.bind_ifindex > 0 {
+                member.bind_ifindex
+            } else {
+                member.ifindex
+            };
+            if linux_name.is_empty()
+                || ifindex <= 0
+                || snapshot_refuses_bridge_member_netdev(snapshot, linux_name, ifindex)
+            {
+                continue;
+            }
+            let rx_queues = effective_rx_queues(0, linux_name).max(1);
+            hash_update(
+                hasher,
+                &format!("bd_member={}/{}/{}/{};", bd.name, linux_name, ifindex, rx_queues),
+            );
+        }
+    }
 }
 
 fn hash_update(hasher: &mut Sha256, input: &str) {
@@ -275,7 +300,11 @@ pub(crate) fn userspace_unbindable_netdev(iface: &InterfaceSnapshot) -> bool {
         return true;
     }
     let base = iface.name.split('.').next().unwrap_or(iface.name.as_str());
-    if base.starts_with("fxp") || base.starts_with("em") || base.starts_with("fab") || base == "lo0"
+    if base.starts_with("fxp")
+        || base.starts_with("em")
+        || base.starts_with("fab")
+        || base == "lo0"
+        || base == "irb"
     {
         return true;
     }
@@ -496,6 +525,41 @@ fn snapshot_has_parent_candidate(snapshot: &ConfigSnapshot, parent: &str) -> boo
 /// the evidence is a kernel link-kind dump only the Go plane takes. Round 11
 /// then narrowed WHERE that vote counts to the ownerless case it was written
 /// for — see the fallback comment in the body.
+/// #19575: align Rust bridge-member binding refusal with Go's
+/// `userspaceRefusedNetdevs.refusesNetdev(linuxName, ifindex)` so both planes
+/// compute identical binding plans and plan-key hashes.
+fn snapshot_refuses_bridge_member_netdev(
+    snapshot: &ConfigSnapshot,
+    linux_name: &str,
+    ifindex: i32,
+) -> bool {
+    if snapshot_refuses_parent_netdev(snapshot, linux_name) {
+        return true;
+    }
+    if ifindex > 0 {
+        let mut owners = 0usize;
+        let mut unbindable = 0usize;
+        for p in &snapshot.interfaces {
+            let p_linux = if p.linux_name.is_empty() {
+                linux_ifname(&p.name)
+            } else {
+                p.linux_name.clone()
+            };
+            if p.ifindex != ifindex || vlan_child_parent_netdev(p, &p_linux).is_some() {
+                continue;
+            }
+            owners += 1;
+            if userspace_unbindable_netdev(p) {
+                unbindable += 1;
+            }
+        }
+        if owners > 0 && unbindable == owners {
+            return true;
+        }
+    }
+    false
+}
+
 fn snapshot_refuses_parent_netdev(snapshot: &ConfigSnapshot, parent: &str) -> bool {
     let mut owners = 0usize;
     let mut unbindable = 0usize;
@@ -722,6 +786,38 @@ pub(crate) fn replan_queues(
             ifindex_by_name.insert(fabric.parent_linux_name.clone(), fabric.parent_ifindex);
             seen_linux.insert(fabric.parent_linux_name.clone());
             candidates.push((fabric.parent_linux_name.clone(), rx_queues));
+        }
+        // #19575: pure-L2 bridge-domain member ports may have no security zone of their own
+        // (only their IRB or none at all); include their physical parent netdevs so AF_XDP
+        // captures bridged frames natively without kernel-bridge fallback.
+        for bd in &snapshot.bridge_domains {
+            for member in &bd.members {
+                let bind_ifindex = if member.bind_ifindex > 0 {
+                    member.bind_ifindex
+                } else {
+                    member.ifindex
+                };
+                if bind_ifindex <= 0 {
+                    continue;
+                }
+                let bind_linux = if !member.parent_linux_name.is_empty() {
+                    member.parent_linux_name.clone()
+                } else if !member.linux_name.is_empty() {
+                    member.linux_name.clone()
+                } else {
+                    linux_ifname(&member.name)
+                };
+                if bind_linux.is_empty()
+                    || seen_linux.contains(&bind_linux)
+                    || snapshot_refuses_bridge_member_netdev(snapshot, &bind_linux, bind_ifindex)
+                {
+                    continue;
+                }
+                let rx_queues = rx_queue_count(&bind_linux).max(1);
+                ifindex_by_name.insert(bind_linux.clone(), bind_ifindex);
+                seen_linux.insert(bind_linux.clone());
+                candidates.push((bind_linux, rx_queues));
+            }
         }
     }
     replan_bindings_from_candidates(

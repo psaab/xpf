@@ -661,6 +661,11 @@ func compileFirewall(node *Node, fw *FirewallConfig) error {
 				dests = []map[string]*FirewallFilter{fw.FiltersInet6}
 			case "any":
 				dests = []map[string]*FirewallFilter{fw.FiltersInet, fw.FiltersInet6}
+			case "bridge", "ethernet-switching":
+				if fw.FiltersBridge == nil {
+					fw.FiltersBridge = make(map[string]*FirewallFilter)
+				}
+				dests = []map[string]*FirewallFilter{fw.FiltersBridge}
 			default:
 				// Unreachable today: the quarantine above skips every undeclared
 				// token, and the only declared families are inet/inet6/any. A 4th
@@ -944,6 +949,22 @@ func validateFirewallFilterFamilyCollisionsAST(nodes []*Node, lenient bool) ([]s
 	// so an `any` name that ALSO names a distinct inet6 filter now collides in
 	// FiltersInet6 — tracked here and flagged below.
 	inet6Names := map[string]bool{}
+	// #19575: `family bridge` and `family ethernet-switching` compile into their
+	// own `FiltersBridge` pool — track cross-family collisions ONLY between those
+	// two L2 aliases, never against `family inet` or `family inet6`.
+	bridgeFamilies := map[string][]string{}
+	bridgeOrder := []string{}
+	recordBridge := func(name, fam string) {
+		for _, f := range bridgeFamilies[name] {
+			if f == fam {
+				return
+			}
+		}
+		if len(bridgeFamilies[name]) == 0 {
+			bridgeOrder = append(bridgeOrder, name)
+		}
+		bridgeFamilies[name] = append(bridgeFamilies[name], fam)
+	}
 	// #9883: undeclared families are quarantined out of both pools by
 	// compileFirewall, so they can neither overwrite nor duplicate — this gate
 	// ignores them (the #9017 token gate names the typo instead). Without the
@@ -1023,6 +1044,15 @@ func validateFirewallFilterFamilyCollisionsAST(nodes []*Node, lenient bool) ([]s
 					}
 					continue
 				}
+				if isBridgeFirewallFamily19575(af) {
+					for _, filterInst := range namedInstances(afNode.FindChildren("filter")) {
+						if filterInst.name != "" {
+							noteDup(filterInst.name, af)
+							recordBridge(filterInst.name, af)
+						}
+					}
+					continue
+				}
 				for _, filterInst := range namedInstances(afNode.FindChildren("filter")) {
 					if filterInst.name == "" {
 						continue
@@ -1065,6 +1095,22 @@ func validateFirewallFilterFamilyCollisionsAST(nodes []*Node, lenient bool) ([]s
 				"filter map, so the later definition silently overwrites the "+
 				"earlier (a discard filter can become accept-all — fail-open); "+
 				"Junos namespaces filters per family, so rename one of them (#3884)",
+			name, strings.Join(fams, ", "))
+		if !lenient {
+			return nil, nil, fmt.Errorf("%s", msg)
+		}
+		colliding[name] = struct{}{}
+		warnings = append(warnings, msg)
+	}
+	for _, name := range bridgeOrder {
+		fams := bridgeFamilies[name]
+		if len(fams) < 2 {
+			continue
+		}
+		msg := fmt.Sprintf(
+			"firewall filter %q is defined under both %s — both L2 families compile "+
+				"into the same bridge filter pool, so the later definition silently "+
+				"overwrites the earlier; rename one of them (#3884/#19575)",
 			name, strings.Join(fams, ", "))
 		if !lenient {
 			return nil, nil, fmt.Errorf("%s", msg)
@@ -1231,6 +1277,12 @@ type effectiveTermProjection15997 struct {
 	DestASNsExcept                []uint32
 	UnknownCountries              []string
 	UnknownASNs                   []string
+	SourceMACs                    []string
+	DestMACs                      []string
+	EtherTypes                    []string
+	VlanIDs                       []int
+	InnerVlanIDs                  []int
+	VlanPCPs                      []int
 }
 
 func projectTerm15997(t *FirewallFilterTerm) effectiveTermProjection15997 {
@@ -1264,6 +1316,8 @@ func projectTerm15997(t *FirewallFilterTerm) effectiveTermProjection15997 {
 		SourceASNs: t.SourceASNs, DestASNs: t.DestASNs,
 		SourceASNsExcept: t.SourceASNsExcept, DestASNsExcept: t.DestASNsExcept,
 		UnknownCountries: t.UnknownCountries, UnknownASNs: t.UnknownASNs,
+		SourceMACs: t.SourceMACs, DestMACs: t.DestMACs, EtherTypes: t.EtherTypes,
+		VlanIDs: t.VlanIDs, InnerVlanIDs: t.InnerVlanIDs, VlanPCPs: t.VlanPCPs,
 	}
 }
 
@@ -2314,6 +2368,12 @@ func compileFilterFrom(node *Node, term *FirewallFilterTerm, family string, rang
 		term.UnknownFrom = append(term.UnknownFrom, unknown)
 	}
 	for _, child := range node.Children {
+		if isBridgeFirewallFamily19575(family) {
+			if !compileFilterFromL2_19575(child, term, family) {
+				term.UnknownFrom = append(term.UnknownFrom, child.Name())
+			}
+			continue
+		}
 		switch child.Name() {
 		case "dscp", "traffic-class":
 			// Multi-value (#2545): ACCUMULATE every value rather than
@@ -2942,6 +3002,12 @@ func cloneFirewallFilter16001(f *FirewallFilter) *FirewallFilter {
 			ct.UnknownICMPTypes = append([]string(nil), t.UnknownICMPTypes...)
 			ct.UnknownICMPCodes = append([]string(nil), t.UnknownICMPCodes...)
 			ct.UnknownPorts = append([]string(nil), t.UnknownPorts...)
+			ct.SourceMACs = append([]string(nil), t.SourceMACs...)
+			ct.DestMACs = append([]string(nil), t.DestMACs...)
+			ct.EtherTypes = append([]string(nil), t.EtherTypes...)
+			ct.VlanIDs = append([]int(nil), t.VlanIDs...)
+			ct.InnerVlanIDs = append([]int(nil), t.InnerVlanIDs...)
+			ct.VlanPCPs = append([]int(nil), t.VlanPCPs...)
 			ct.UnknownAddresses = append([]string(nil), t.UnknownAddresses...)
 			ct.PacketLengths = append([]string(nil), t.PacketLengths...)
 			ct.UnknownPacketLengths = append([]string(nil), t.UnknownPacketLengths...)
@@ -3000,6 +3066,7 @@ func failClosedFilterTerminalConflicts(cfg *Config) {
 	}
 	poison(cfg.Firewall.FiltersInet)
 	poison(cfg.Firewall.FiltersInet6)
+	poison(cfg.Firewall.FiltersBridge)
 }
 
 // policerThenHasConflict14443 reports whether the authored set carries both

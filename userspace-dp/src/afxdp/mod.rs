@@ -81,7 +81,7 @@ macro_rules! dbg_count {
 #[path = "bind.rs"]
 mod bind;
 #[path = "binding_state/mod.rs"]
-mod binding_state;
+pub(crate) mod binding_state;
 #[path = "bounded_inbox.rs"]
 mod bounded_inbox;
 #[path = "bpf_map/mod.rs"]
@@ -161,7 +161,7 @@ mod sharded_neighbor;
 // session_glue is a directory module (afxdp/session_glue/{mod.rs, tests.rs}),
 // so the explicit `#[path]` is unnecessary — auto-resolution finds mod.rs.
 #[path = "cos/mod.rs"]
-mod cos;
+pub(crate) mod cos;
 // #17207: `worker_commands` / `revalidation` are `pub(in crate::afxdp)`
 // (not private) so afxdp/mod.rs can import the six names below from
 // their defining leaves, breaking the `use super::*` +

@@ -1462,6 +1462,30 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
         // the dead path drops both. The `cos_tx_selection_resolved` field is
         // retained as the load-bearing invariant marker (asserted by the
         // constructor tests).
+        // #19575: L3 -> IRB/BVI egress bridging. Single predicted-not-taken branch
+        // when no bridge domains exist; bridges routed frames targeting `irb.<unit>`
+        // directly into the bridge domain's member port(s) with zero kernel bounce.
+        if forwarding.l2.has_bridge_domains
+            && forwarding
+                .l2
+                .bvi_by_ifindex
+                .contains_key(&request.decision.resolution.egress_ifindex)
+        {
+            crate::afxdp::poll_descriptor::l2_bridge::dispatch_l3_to_bvi_forward(
+                left,
+                ingress_binding,
+                right,
+                &ingress_area,
+                request,
+                source_offset,
+                now_ns,
+                forwarding,
+                ingress_ident,
+                recent_exceptions,
+                dynamic_neighbors,
+            );
+            continue;
+        }
         let target_binding_index = request.target_binding_index.or_else(|| {
             binding_lookup.target_index(
                 ingress_index,

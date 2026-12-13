@@ -90,6 +90,10 @@ pub(super) fn run_session_housekeeping(
         &[SessionDelta],
     ),
 ) -> bool {
+    // #19575: periodic MAC aging sweep when bridge domains are configured (5s CAS-gated).
+    if forwarding.l2.has_bridge_domains {
+        let _ = forwarding.l2_runtime.maybe_sweep_aged(loop_now_ns);
+    }
     if !session_housekeeping_needed(
         sessions,
         deferred_expiry_overflow_deltas,

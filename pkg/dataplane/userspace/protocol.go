@@ -578,7 +578,11 @@ const (
 	// firewall terms (`dynamic_applications`, `application_categories`,
 	// `cos_forwarding_class`, `pbr_routing_instance`). Exact equality fences
 	// v85 helpers that would ignore dynamic-application policy criteria.
-	ProtocolVersion = 86
+	//
+	// v86 -> v87 (#19575): ConfigSnapshot carries native userspace L2 bridge_domains
+	// and l2_filters; ProcessStatus carries l2_stats; ControlRequest/ControlResponse
+	// carry bridge_mac_table / clear_bridge_mac_table / bridge_domains operational verbs.
+	ProtocolVersion = 87
 
 	// MinProtocolMultiZoneScopedPolicy is the FIRST snapshot protocol version
 	// that can represent a multi-zone scoped global policy — the plural
@@ -892,6 +896,8 @@ type ControlRequest struct {
 	// #19584: GeoIP prefix tables carried by the `update_geoip` control verb.
 	GeoIP     *GeoIPTableSnapshot      `json:"geoip,omitempty"`
 	Tailscale *TailscaleControlRequest `json:"tailscale,omitempty"`
+	// #19575: optional bridge-domain filter for L2 control verbs.
+	BridgeDomain *string `json:"bridge_domain,omitempty"`
 	// haActiveUntil carries, for an update_ha_state inventory, the deadline of
 	// every Active that only a transfer pre-activation authorized (#19103 fold
 	// 2). Unexported, so it never reaches the wire. The control primitive
@@ -993,6 +999,10 @@ type ControlResponse struct {
 	// #19579: intent-based forwarding group dataplane counters (`forwarding_groups_stats`).
 	ForwardingGroupsStats *ForwardingGroupsStatsResponse `json:"forwarding_groups_stats,omitempty"`
 	Tailscale             *TailscaleControlResponse      `json:"tailscale,omitempty"`
+	// #19575: L2 bridge-domain / MAC-table operational replies.
+	BridgeMACs        []L2MacEntryStatus     `json:"bridge_macs,omitempty"`
+	ClearedBridgeMACs uint64                 `json:"cleared_bridge_macs,omitempty"`
+	BridgeDomains     []L2BridgeDomainStatus `json:"bridge_domains,omitempty"`
 }
 
 // QueueEpochSnapshot is one queue-number/epoch pair. It is a list rather than
@@ -1363,6 +1373,9 @@ type ConfigSnapshot struct {
 	// GeoIP (#19584) carries compiled country/ASN prefix tables for lock-free
 	// multibit tries in the Rust helper.
 	GeoIP *GeoIPTableSnapshot `json:"geoip,omitempty"`
+	// #19575: native userspace L2 bridge domains and stateless L2 filters.
+	BridgeDomains []BridgeDomainSnapshot `json:"bridge_domains,omitempty"`
+	L2Filters     []L2FilterSnapshot     `json:"l2_filters,omitempty"`
 	// fullBuild (#15937) marks a snapshot produced by the full builder in
 	// THIS Manager incarnation (set at the build site, re-affirmed by
 	// Manager.Compile). The send-site stamp arm exempts full builds —

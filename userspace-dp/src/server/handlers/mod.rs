@@ -42,6 +42,7 @@ mod forwarding_groups;
 mod ha;
 mod idle_leases;
 mod inject_packet;
+mod l2;
 mod lb;
 mod neighbors;
 mod observability;
@@ -850,6 +851,17 @@ pub(crate) fn handle_stream(
                 guard.afxdp.clear_filter_counters();
                 project_status(&mut guard);
                 persist_state = true;
+            }
+            "bridge_mac_table" => {
+                l2::bridge_mac_table(&guard, request.bridge_domain.as_deref(), &mut response);
+            }
+            "clear_bridge_mac_table" => {
+                l2::clear_bridge_mac_table(&guard, request.bridge_domain.as_deref(), &mut response);
+                project_status(&mut guard);
+                persist_state = true;
+            }
+            "bridge_domains" => {
+                l2::bridge_domains(&guard, request.bridge_domain.as_deref(), &mut response);
             }
             "set_queue_state" => queue::set(
                 &mut guard,

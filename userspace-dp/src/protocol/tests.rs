@@ -3600,6 +3600,128 @@ fn wire_invariant_default_specimens() {
             ..Default::default()
         }),
     );
+    let populated_bridge_member = BridgeMemberSnapshot {
+        name: "ge-0/0/1.0".into(),
+        linux_name: "ge-0-0-1".into(),
+        parent_linux_name: "ge-0-0-1".into(),
+        ifindex: 101,
+        bind_ifindex: 101,
+        vlan_id: 100,
+        native_vlan_id: 10,
+        mtu: 1500,
+        redundancy_group: 1,
+        split_horizon_group: 2,
+        vlan_rewrite_action: "swap".into(),
+        vlan_rewrite_vid: 200,
+        filter_input: "l2-in".into(),
+        filter_output: "l2-out".into(),
+        link_up: Some(true),
+    };
+    let populated_bridge_static_mac = BridgeStaticMacSnapshot {
+        mac: "02:aa:bb:cc:dd:01".into(),
+        interface: "ge-0/0/1.0".into(),
+        vlan_id: 100,
+    };
+    let populated_bridge_domain = BridgeDomainSnapshot {
+        name: "bd-19575".into(),
+        vlan_ids: vec![100],
+        routing_interface: "irb.100".into(),
+        irb_ifindex: 60100,
+        bvi_mac: "02:bf:bd:00:01:10".into(),
+        mac_table_size: 4096,
+        mac_aging_seconds: 300,
+        filter_input: "l2-in".into(),
+        filter_output: "l2-out".into(),
+        members: vec![populated_bridge_member.clone()],
+        static_macs: vec![populated_bridge_static_mac.clone()],
+    };
+    let populated_l2_filter_term = L2FilterTermSnapshot {
+        name: "allow-arp".into(),
+        source_macs: vec!["02:aa:bb:00:00:00/24".into()],
+        dest_macs: vec!["ff:ff:ff:ff:ff:ff".into()],
+        ether_types: vec!["arp".into()],
+        vlan_ids: vec![100],
+        inner_vlan_ids: vec![200],
+        vlan_pcps: vec![3],
+        action: "accept".into(),
+        count: "arp-cnt".into(),
+        policer_name: "p-arp".into(),
+        next_term: true,
+    };
+    let populated_l2_filter = L2FilterSnapshot {
+        name: "l2-in".into(),
+        terms: vec![populated_l2_filter_term.clone()],
+    };
+    let populated_l2_stats = L2StatsStatus {
+        known_unicast: 1,
+        flooded: 2,
+        flood_copies: 3,
+        flood_capped: 4,
+        hairpin_dropped: 5,
+        split_horizon_dropped: 6,
+        no_members_dropped: 7,
+        learned: 8,
+        moved: 9,
+        aged: 10,
+        learn_full: 11,
+        acl_dropped: 12,
+        acl_policed_dropped: 13,
+        ha_inactive_dropped: 14,
+        vlan_rewrite_errors: 15,
+        mtu_dropped: 16,
+        bvi_punt: 17,
+        bvi_inject: 18,
+        bvi_arp_replied: 19,
+        mac_entries: 20,
+        bridge_domain_count: 1,
+    };
+    let populated_l2_mac_entry = L2MacEntryStatus {
+        bridge_domain: "bd-19575".into(),
+        mac: "02:aa:bb:cc:dd:01".into(),
+        interface: "ge-0/0/1.0".into(),
+        ifindex: 101,
+        vlan_id: 100,
+        is_static: true,
+        age_seconds: 12,
+        remote_vtep: "198.51.100.10".into(),
+        vni: 5000,
+    };
+    let populated_l2_bd_status = L2BridgeDomainStatus {
+        name: "bd-19575".into(),
+        vlan_ids: vec![100],
+        routing_interface: "irb.100".into(),
+        irb_ifindex: 60100,
+        bvi_mac: "02:bf:bd:00:01:10".into(),
+        mac_count: 2,
+        mac_table_size: 4096,
+        mac_aging_seconds: 300,
+        members: vec!["ge-0/0/1.0".into()],
+        filter_input: "l2-in".into(),
+        filter_output: "l2-out".into(),
+    };
+    s.insert(
+        "bridge_domain_snapshot".into(),
+        dump(&populated_bridge_domain),
+    );
+    s.insert(
+        "bridge_member_snapshot".into(),
+        dump(&populated_bridge_member),
+    );
+    s.insert(
+        "bridge_static_mac_snapshot".into(),
+        dump(&populated_bridge_static_mac),
+    );
+    s.insert("l2_filter_snapshot".into(), dump(&populated_l2_filter));
+    s.insert(
+        "l2_filter_term_snapshot".into(),
+        dump(&populated_l2_filter_term),
+    );
+    s.insert("l2_stats_status".into(), dump(&populated_l2_stats));
+    s.insert("l2_mac_entry_status".into(), dump(&populated_l2_mac_entry));
+    s.insert(
+        "l2_bridge_domain_status".into(),
+        dump(&populated_l2_bd_status),
+    );
     s.insert(
         "config_snapshot_populated".into(),
         dump(&ConfigSnapshot {
@@ -3670,6 +3792,8 @@ fn wire_invariant_default_specimens() {
                     payload_prefix_hex: "160301".into(),
                 }],
             }),
+            bridge_domains: vec![populated_bridge_domain.clone()],
+            l2_filters: vec![populated_l2_filter.clone()],
             ..Default::default()
         }),
     );
@@ -4059,6 +4183,7 @@ fn wire_invariant_default_specimens() {
                 }),
                 max_punt_drain: 256,
             }),
+            bridge_domain: Some("bd-19575".into()),
             ..Default::default()
         }),
     );
@@ -4329,6 +4454,9 @@ fn wire_invariant_default_specimens() {
                     payload_hex: "5453f09f92ac".into(),
                 }],
             }),
+            bridge_macs: vec![populated_l2_mac_entry.clone()],
+            cleared_bridge_macs: 3,
+            bridge_domains: vec![populated_l2_bd_status.clone()],
             ..Default::default()
         }),
     );
@@ -4644,6 +4772,7 @@ fn wire_invariant_default_specimens() {
                 flows_seeded_from_ha_sync: 4,
                 protocol_flows: populated_dpi_proto_flows,
             }),
+            l2_stats: Some(populated_l2_stats.clone()),
             ..Default::default()
         }),
     );

@@ -219,6 +219,10 @@ var dupConservationSkipped8436 = []string{
 	// `set firewall family any filter ... then discard` stops committing
 	// clean and minting zero filters.
 	"firewall family any filter",
+	"firewall family bridge filter",
+	"firewall family bridge filter xpfname term",
+	"firewall family ethernet-switching filter",
+	"firewall family ethernet-switching filter xpfname term",
 	"firewall family inet6 filter",
 	"firewall family inet filter",
 	// #9899: implicit inet filter joins its three family siblings, for the

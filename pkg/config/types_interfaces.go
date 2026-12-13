@@ -159,6 +159,16 @@ type InterfaceUnit struct {
 	// when no explicit `protocols isis net` was authored. Compiler-only
 	// evidence, like FamilyInet above.
 	ISOAddresses []string `json:"-"`
+	// #19575: native userspace L2 switching / bridge-domain interface bindings (all omitempty).
+	FamilyBridge         bool     `json:",omitempty"`
+	BridgeMode           string   `json:",omitempty"` // "access" | "trunk"
+	BridgeVLANMembers    []int    `json:",omitempty"` // allowed VLAN IDs on L2 port
+	BridgeNativeVLAN     int      `json:",omitempty"` // native VLAN ID on L2 trunk
+	FilterInputBridge    string   `json:",omitempty"` // family bridge/ethernet-switching filter input
+	FilterOutputBridge   string   `json:",omitempty"` // family bridge/ethernet-switching filter output
+	L2VlanRewriteAction  string   `json:",omitempty"` // "pop" | "push" | "swap"
+	L2VlanRewriteVID     int      `json:",omitempty"` // target VID for push/swap
+	invalidBridgeOptions []string // #19575 strict gate diagnostic
 }
 
 // PrimaryAddressForFamily returns the unit's primary address for the

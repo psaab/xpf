@@ -260,7 +260,7 @@ func shapeDigest8892(t *testing.T) (string, int) {
 // refuse every snapshot in exchange for nothing. The golden below moved to the
 // #9984-merge digest; ProtocolVersion was 24 until #10018's lease-wire bump.
 const (
-	snapshotShapeGolden8892 = "63e3d0274ea8b9535429b06752961575719e3b380c5ae7194a04c42541773eb5"
+	snapshotShapeGolden8892 = "519135a42e5aec240864ac00334a4ae4c664e90484985ece0a7167dc32518cbc"
 	// v13 BUMPED (issue 9412) against the SAME digest. The TCP close class
 	// crosses the HA session-sync path, and the old behaviour is the defect it
 	// fixes, so the v9 rule requires the bump. The session-sync messages are not
@@ -765,7 +765,14 @@ const (
 	// `application_categories`, `cos_forwarding_class`, `pbr_routing_instance`.
 	// Exact equality fences v85 helpers that would ignore dynamic-application
 	// policy criteria. ProtocolVersion and golden move together (85 -> 86).
-	snapshotShapeVersion8892 = 86
+	//
+	// v86 -> v87 (#19575): ConfigSnapshot adds `bridge_domains`
+	// (`BridgeDomains`) and `l2_filters` (`L2Filters`) for native userspace L2
+	// switching, bridge domains, stateless L2 ACLs, and userspace IRB/BVI. A
+	// v86 helper ignores both fields and drops all bridged/BVI traffic instead
+	// of switching or terminating it in userspace, so ProtocolVersion and
+	// golden move together (86 -> 87).
+	snapshotShapeVersion8892 = 87
 )
 
 func TestSnapshotShapeIsPinnedToProtocolVersion8892(t *testing.T) {

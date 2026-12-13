@@ -1583,4 +1583,11 @@ pub(crate) struct ProcessStatus {
         skip_serializing_if = "Option::is_none"
     )]
     pub dpi_status: Option<DpiStatusSnapshot>,
+    /// #19575: live userspace L2 switching / bridge-domain / IRB counters.
+    #[serde(
+        rename = "l2_stats",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub l2_stats: Option<super::l2::L2StatsStatus>,
 }

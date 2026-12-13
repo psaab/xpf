@@ -51,46 +51,71 @@ func assertLenientWarns15654(t *testing.T, tree *ConfigTree, want ...string) {
 	t.Fatalf("lenient warnings %q lack a #15654 warning containing %v", cfg.Warnings, want)
 }
 
-func TestL2FamilyContentRejected15654(t *testing.T) {
+// #19575 supersedes the #15654 L2-content rejection: `family ethernet-switching`
+// and `family bridge` access/trunk VLAN config and `filter input|output` are now
+// natively compiled and enforced by userspace-dp. Unconsumed `policer` and `sample`
+// bindings (and `ccc`/`vpls` bindings) remain fail-closed under #15654.
+func TestL2FamilyContentCompiled19575(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		build func(*testing.T) *ConfigTree
-		want  []string
+		check func(*testing.T, *InterfaceUnit)
 	}{
 		{"es access hier", func(t *testing.T) *ConfigTree {
 			return hierTree(t, "interfaces { ge-0/0/0 { unit 0 { family ethernet-switching { port-mode access; vlan { members 100; } } } } }")
-		}, []string{"#15654", "ethernet-switching", "port-mode"}},
+		}, func(t *testing.T, u *InterfaceUnit) {
+			if u.BridgeMode != "access" || len(u.BridgeVLANMembers) != 1 || u.BridgeVLANMembers[0] != 100 {
+				t.Fatalf("unexpected L2 unit: %+v", u)
+			}
+		}},
 		{"es trunk hier", func(t *testing.T) *ConfigTree {
 			return hierTree(t, "interfaces { ge-0/0/0 { unit 0 { family ethernet-switching { interface-mode trunk; vlan { members [ 100 200 ]; } } } } }")
-		}, []string{"#15654", "ethernet-switching", "interface-mode"}},
+		}, func(t *testing.T, u *InterfaceUnit) {
+			if u.BridgeMode != "trunk" || len(u.BridgeVLANMembers) != 2 {
+				t.Fatalf("unexpected L2 trunk unit: %+v", u)
+			}
+		}},
 		{"es access flat port-mode", func(t *testing.T) *ConfigTree {
 			return flatTreeFromSets(t, "set interfaces ge-0/0/0 unit 0 family ethernet-switching port-mode access")
-		}, []string{"#15654", "ethernet-switching", "port-mode"}},
-		{"es vlan members hier", func(t *testing.T) *ConfigTree {
-			return hierTree(t, "interfaces { ge-0/0/0 { unit 0 { family ethernet-switching { vlan { members 100; } } } } }")
-		}, []string{"#15654", "ethernet-switching", "vlan members"}},
+		}, func(t *testing.T, u *InterfaceUnit) {
+			if u.BridgeMode != "access" {
+				t.Fatalf("unexpected flat L2 unit: %+v", u)
+			}
+		}},
 		{"es native vlan hier", func(t *testing.T) *ConfigTree {
 			return hierTree(t, "interfaces { ge-0/0/0 { unit 0 { family ethernet-switching { native-vlan-id 10; } } } }")
-		}, []string{"#15654", "ethernet-switching", "native-vlan-id"}},
-		{"es vlan-id hier", func(t *testing.T) *ConfigTree {
-			return hierTree(t, "interfaces { ge-0/0/0 { unit 0 { family ethernet-switching { interface-mode access; vlan-id 100; } } } }")
-		}, []string{"#15654", "ethernet-switching"}},
-		{"bridge vlan members hier", func(t *testing.T) *ConfigTree {
-			return hierTree(t, "interfaces { ge-0/0/0 { unit 0 { family bridge { vlan { members 100; } } } } }")
-		}, []string{"#15654", "bridge", "vlan members"}},
-		{"bridge interface-mode hier", func(t *testing.T) *ConfigTree {
-			return hierTree(t, "interfaces { ge-0/0/0 { unit 0 { family bridge { interface-mode trunk; vlan { members 100; } } } } }")
-		}, []string{"#15654", "bridge", "interface-mode"}},
-		{"split es trunk", func(t *testing.T) *ConfigTree {
-			return hierTree(t, "interfaces { ge-0/0/0 { unit 0 { family { ethernet-switching { interface-mode trunk; vlan { members 100; } } } } } }")
-		}, []string{"#15654", "ethernet-switching", "interface-mode"}},
-		{"packed unit es trunk", func(t *testing.T) *ConfigTree {
-			return hierTree(t, "interfaces { ge-0/0/0 { unit 0 family ethernet-switching { interface-mode trunk; vlan { members 100; } } } }")
-		}, []string{"#15654", "ethernet-switching"}},
+		}, func(t *testing.T, u *InterfaceUnit) {
+			if u.BridgeNativeVLAN != 10 {
+				t.Fatalf("unexpected native VLAN: %+v", u)
+			}
+		}},
+		{"bridge filter input hier", func(t *testing.T) *ConfigTree {
+			return hierTree(t, "firewall { family bridge { filter f1 { term t { then accept; } } } } interfaces { ge-0/0/0 { unit 0 { family bridge { interface-mode trunk; vlan { members 100; } filter { input f1; } } } } }")
+		}, func(t *testing.T, u *InterfaceUnit) {
+			if u.BridgeMode != "trunk" || u.FilterInputBridge != "f1" {
+				t.Fatalf("unexpected bridge filter unit: %+v", u)
+			}
+		}},
+		{"bridge filter flat", func(t *testing.T) *ConfigTree {
+			return flatTreeFromSets(t,
+				"set firewall family bridge filter f1 term t then accept",
+				"set interfaces ge-0/0/0 unit 0 family bridge filter input f1")
+		}, func(t *testing.T, u *InterfaceUnit) {
+			if u.FilterInputBridge != "f1" {
+				t.Fatalf("unexpected flat bridge filter unit: %+v", u)
+			}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assertStrictReject15654(t, tc.build(t), tc.want...)
-			assertLenientWarns15654(t, tc.build(t), tc.want...)
+			cfg, err := CompileConfig(tc.build(t))
+			if err != nil {
+				t.Fatalf("strict compile must accept #19575 L2 config: %v", err)
+			}
+			u := cfg.Interfaces.Interfaces["ge-0/0/0"].Units[0]
+			if u == nil || !u.FamilyBridge {
+				t.Fatalf("missing compiled L2 unit: %+v", u)
+			}
+			tc.check(t, u)
 		})
 	}
 }
@@ -130,47 +155,19 @@ func TestL2FamilyBindingsRejected15654(t *testing.T) {
 	}
 }
 
-// The acceptance regression shape: trunk + members + a guard binding must
-// never strict-commit as a warned no-op.
-func TestL2TrunkWithFilterNeverWarnedNoOp15654(t *testing.T) {
-	tree := hierTree(t, "interfaces { ge-0/0/0 { unit 0 { family ethernet-switching { interface-mode trunk; vlan { members [ 100 200 ]; } filter { input f1; } } } } }")
-	if _, err := CompileConfig(tree); err == nil {
-		t.Fatal("strict trunk+filter must be rejected, not committed as warned no-op")
+// The acceptance regression shape: trunk + members + an unconsumed policer binding
+// must never strict-commit as a warned no-op, while trunk + filter compiles cleanly (#19575).
+func TestL2TrunkWithFilterAndPolicer15654(t *testing.T) {
+	tree := hierTree(t, "firewall { family bridge { filter f1 { term t { then accept; } } } } interfaces { ge-0/0/0 { unit 0 { family ethernet-switching { interface-mode trunk; vlan { members [ 100 200 ]; } filter { input f1; } } } } }")
+	cfg, err := CompileConfig(tree)
+	if err != nil {
+		t.Fatalf("strict trunk+filter must compile cleanly under #19575, got %v", err)
+	}
+	if u := cfg.Interfaces.Interfaces["ge-0/0/0"].Units[0]; u == nil || u.FilterInputBridge != "f1" {
+		t.Fatalf("expected FilterInputBridge=f1, got %+v", u)
 	}
 	tree = hierTree(t, "interfaces { ge-0/0/0 { unit 0 { family ethernet-switching { interface-mode trunk; vlan { members [ 100 200 ]; } policer { input p1; } } } } }")
 	assertStrictReject15654(t, tree, "#15654", "policer input")
-}
-
-// Filter under an L2 family keeps exactly the #12090 single-diagnostic
-// contract on the lenient path (no duplicate #15654/#12656 warning).
-func TestL2FilterSingleDiagnostic15654(t *testing.T) {
-	for _, build := range []func(*testing.T) *ConfigTree{
-		func(t *testing.T) *ConfigTree {
-			return hierTree(t, "interfaces { ge-0/0/0 { unit 0 { family ethernet-switching { filter { input f1; } } } } }")
-		},
-		func(t *testing.T) *ConfigTree {
-			return flatTreeFromSets(t, "set interfaces ge-0/0/0 unit 0 family bridge filter input f1")
-		},
-	} {
-		tree := build(t)
-		if _, err := CompileConfig(tree); err == nil || !strings.Contains(err.Error(), "#12090") {
-			t.Fatalf("strict L2 filter must reject with #12090, got %v", err)
-		}
-		cfg, err := CompileConfigLenient(build(t))
-		if err != nil {
-			t.Fatalf("lenient: %v", err)
-		}
-		var guard int
-		for _, w := range cfg.Warnings {
-			if strings.Contains(w, "filter input") &&
-				(strings.Contains(w, "#12090") || strings.Contains(w, "#12656") || strings.Contains(w, "#15654")) {
-				guard++
-			}
-		}
-		if guard != 1 {
-			t.Fatalf("want exactly one filter diagnostic, got %d in %q", guard, cfg.Warnings)
-		}
-	}
 }
 
 // Controls: supported and bare shapes are untouched.
@@ -183,8 +180,7 @@ func TestL2FamilyControls15654(t *testing.T) {
 	if u := cfg.Interfaces.Interfaces["ge-0/0/0"].Units[0]; u == nil || u.FilterInputV4 != "f1" {
 		t.Fatalf("inet control lost its filter hook: %+v", u)
 	}
-	// Bare L2 / other-AF families with no authored content stay warn-only
-	// (#15199 posture; no new strict rejection, no #15654 warning).
+	// Bare L2 / other-AF families with no authored content stay clean.
 	for _, set := range []string{
 		"set interfaces ge-0/0/0 unit 0 family bridge",
 		"set interfaces ge-0/0/0 unit 0 family ethernet-switching",
@@ -192,7 +188,7 @@ func TestL2FamilyControls15654(t *testing.T) {
 	} {
 		cfg, err := CompileConfig(flatTreeFromSets(t, set))
 		if err != nil {
-			t.Fatalf("bare %q must remain warn-only: %v", set, err)
+			t.Fatalf("bare %q must remain accepted: %v", set, err)
 		}
 		for _, w := range cfg.Warnings {
 			if strings.Contains(w, "#15654") {
@@ -200,16 +196,6 @@ func TestL2FamilyControls15654(t *testing.T) {
 			}
 		}
 	}
-	// A VLAN member VALUE spelled `filter` must never be named by a
-	// #15654 diagnostic (values are not keywords). The members content
-	// itself is rejected, without leaking the value into the message.
-	_, err := CompileConfig(hierTree(t, "interfaces { ge-0/0/0 { unit 0 { family ethernet-switching { vlan { members filter; } } } } }"))
-	if err == nil {
-		t.Fatal("vlan members content must be rejected")
-	}
-	if !strings.Contains(err.Error(), "#15654") || strings.Contains(err.Error(), "`filter`") {
-		t.Fatalf("diagnostic must name #15654 without naming the member value: %v", err)
-	}
-	// Inactive L2 content is pruned before the gate and must not reject.
+	// Inactive L2 content is pruned before compilation and must not fail.
 	assertCommitAccepts(t, hierTree(t, "interfaces { ge-0/0/0 { inactive: unit 0 { family ethernet-switching { interface-mode trunk; vlan { members 100; } } } unit 0 { family inet { address 10.0.0.1/24; } } } }"))
 }
