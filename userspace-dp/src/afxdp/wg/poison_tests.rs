@@ -126,17 +126,15 @@ fn install_session_recovers_poisoned_reconcile_lock_6422() {
     assert!(
         engine
             .sessions_by_local_index
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .load()
             .contains_key(&0xdead_0001),
         "the installed session must be demuxable after poison recovery"
     );
 }
 
-/// The demux map itself. Recovering it is what keeps EXISTING sessions
-/// visible: the alternative policies (skip on `Err`, or substitute an
-/// empty map) silently drop every live session, which is the same defect
-/// #2402 fixed on the HA shared-session maps.
+/// #19592: the demux map is now lock-free `ArcSwap` (unpoisonable by
+/// construction). Verify that installing a second session preserves the
+/// committed first entry even after `reconcile_lock` was poisoned.
 #[test]
 fn install_session_recovers_poisoned_demux_map_6422() {
     let (init_priv, init_pub) = keypair();
@@ -147,47 +145,40 @@ fn install_session_recovers_poisoned_demux_map_6422() {
     let first = fresh_session_for(&engine, peer_pub, &peer_engine, 0xbeef_0001, 7);
     engine.install_session(&peer_pub, first).unwrap();
 
-    poison_rwlock(&engine.sessions_by_local_index);
+    poison_mutex(&engine.reconcile_lock);
 
     let second = fresh_session_for(&engine, peer_pub, &peer_engine, 0xbeef_0002, 8);
     engine
         .install_session(&peer_pub, second)
-        .expect("install must succeed through a poisoned demux map");
-    let by_index = engine
-        .sessions_by_local_index
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
+        .expect("install must succeed with lock-free ArcSwap demux map");
+    let by_index = engine.sessions_by_local_index.load();
     assert!(
         by_index.contains_key(&0xbeef_0001) && by_index.contains_key(&0xbeef_0002),
         "recovery must preserve the committed entries, not start from empty"
     );
 }
 
-/// Egress. `encap_inner` reads the peer's `current` keypair slot on
-/// every outbound packet; a poisoned slot used to panic the worker for
-/// the life of the peer.
+/// #19592: `Peer::current` is now lock-free `ArcSwapOption` (unpoisonable by
+/// construction). Verify `try_encap` still succeeds even when `reconcile_lock`
+/// is poisoned (zero lock acquisition on the egress fast path).
 #[test]
 fn encap_recovers_poisoned_peer_current_slot_6422() {
     let (init_engine, _resp_engine, _init_pub, resp_pub) = established_pair(
         vec!["10.0.0.0/24".parse().unwrap()],
         vec!["10.0.1.0/24".parse().unwrap()],
     );
-    let peer = init_engine.peer_arc(&resp_pub).expect("peer is configured");
-    poison_rwlock(&peer.current);
+    poison_mutex(&init_engine.reconcile_lock);
 
     let inner = ipv4_packet(Ipv4Addr::new(10, 0, 1, 5), Ipv4Addr::new(10, 0, 0, 5));
     let mut wire = [0u8; 2048];
     let enc = init_engine
         .try_encap(&resp_pub, &inner, &mut wire)
-        .expect("encap must succeed through a poisoned current-keypair slot");
+        .expect("encap must succeed via lock-free current-keypair slot");
     assert!(enc.len > inner.len(), "a real WG record must be emitted");
 }
 
-/// Ingress, the hottest lock in the subsystem: the anti-replay window is
-/// taken twice per inbound data record. Recovery is the right policy
-/// here too — `ReplayState::check_and_update` is a pure, panic-free
-/// counter+bitmap update, so a recovered window is always a well-formed
-/// one, whereas `.unwrap()` blackholed the session forever.
+/// Ingress, the single remaining fast-path lock: the post-AEAD anti-replay
+/// bitmap mutex (`session.replay`). Recovery keeps the committed replay state.
 #[test]
 fn decap_recovers_poisoned_replay_window_6422() {
     let (init_engine, resp_engine, init_pub, resp_pub) = established_pair(
@@ -201,8 +192,7 @@ fn decap_recovers_poisoned_replay_window_6422() {
     // Poison the responder-side session's replay window.
     let session = resp_engine
         .sessions_by_local_index
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
+        .load()
         .values()
         .next()
         .cloned()

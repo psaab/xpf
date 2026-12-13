@@ -34,23 +34,19 @@
 //!     (cookie messages, keepalives that double as data records).
 //!   - Outer-UDP IO and routing.
 //!
-//! Hot path discipline:
-//!   - No allocations. snow's `write_message` / `read_message` take
-//!     pre-sized slices.
-//!   - No locks held across crypto operations on the encrypt path
-//!     (we clone the `Arc<WgSession>` and release the peer lock).
-//!   - Decrypt path takes the per-session replay-window mutex twice:
-//!     once for the pre-AEAD `definitely_out_of_window` precheck, and
-//!     once for the post-AEAD `check_and_update`. The precheck is
-//!     held to avoid paying for a snow decrypt on counters that are
-//!     already provably stale — a hostile or replayed flood would
-//!     otherwise burn the AEAD cost per packet. Contention is bounded
-//!     because each session is demuxed onto a single worker, so the
-//!     mutex is effectively a per-session-per-worker SPSC lock with
-//!     no cross-worker traffic. (An earlier draft of this comment
-//!     claimed the precheck-lock was taken "only on cold arms"; that
-//!     was wrong — `try_decap` unconditionally locks the replay
-//!     mutex before snow.read_message.)
+//! Hot path discipline (#19592):
+//!   - No allocations. `SessionTransport::Direct` seals directly in the
+//!     caller's output slice (single copy, BoringSSL/ring AVX2/NEON asm) and
+//!     supports zero-copy in-place decrypt (`try_decap_in_place`).
+//!   - Zero `RwLock` acquisitions on both `try_encap` and `try_decap`:
+//!     `table`, `sessions_by_local_index`, `endpoint_peers_by_ip`, and
+//!     `Peer::{current, previous, next}` are all `ArcSwap` / `ArcSwapOption`
+//!     immutable snapshots borrowed directly via guard (zero per-packet
+//!     `Arc` refcount bounces).
+//!   - Decrypt path takes ZERO `Mutex` acquisitions before AEAD: the
+//!     pre-AEAD staleness guard reads `WgSession::highest_counter` atomically
+//!     (relaxed load), leaving at most ONE `Mutex` acquisition post-AEAD to
+//!     update the 131,008-counter RFC 6479 replay ring.
 
 use super::allowed_ips::AllowedIps;
 use super::counters::WgCounters;
@@ -70,8 +66,7 @@ use super::WG_SMALL_ORDER_KEYS;
 use arc_swap::ArcSwap;
 use curve25519_dalek::MontgomeryPoint;
 use rustc_hash::FxHashMap;
-use snow::{Builder, HandshakeState};
-use std::mem::MaybeUninit;
+use snow::HandshakeState;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use zeroize::{Zeroize, Zeroizing};
@@ -397,6 +392,7 @@ pub(crate) struct PeerEntry {
 /// Endpoint captured with the peer-table position used by the quote-match
 /// path. The IP-keyed bucket keeps packet lookups scoped to peers sharing
 /// that underlay while preserving table order for duplicate endpoints.
+#[derive(Clone)]
 struct EndpointPeerIndexEntry {
     table_index: u32,
     endpoint: SocketAddr,
@@ -506,25 +502,24 @@ pub(crate) struct WgEngine {
     /// Combined peer-routing table behind a single ArcSwap. See
     /// `PeerTable` doc for the atomicity rationale.
     table: ArcSwap<PeerTable>,
-    /// #17774: effective peer endpoints grouped by canonical IP. Reconcile
-    /// and live-endpoint changes update the index; packet-path PMTU reads
-    /// probe only peers sharing the destination IP, without allocating or
-    /// scanning the full peer table. Each entry also preserves the endpoint
-    /// port for exact quote-to-peer matching.
-    endpoint_peers_by_ip: RwLock<FxHashMap<IpAddr, Vec<EndpointPeerIndexEntry>>>,
+    /// #17774 / #19592: effective peer endpoints grouped by canonical IP,
+    /// published behind an immutable `ArcSwap` snapshot. Reconcile and
+    /// live-endpoint adoption clone-and-swap under `reconcile_lock`;
+    /// packet-path PMTU/quote lookups perform zero `RwLock` acquisitions.
+    endpoint_peers_by_ip: ArcSwap<FxHashMap<IpAddr, Vec<EndpointPeerIndexEntry>>>,
     /// Slow-path serialization lock for peer-table mutation.
     /// `reconcile_peers` and `install_session` both take it to
     /// prevent stale-Arc install races across peer removal. Hot path
     /// does NOT take this lock — readers only touch `table` via
     /// `.load()`.
     pub(in crate::afxdp::wg) reconcile_lock: std::sync::Mutex<()>,
-    /// Demux map: receiver_index → session. Receiver indices are
-    /// chosen locally at handshake time so they uniquely identify
-    /// a session for as long as it lives. Kept out of `PeerTable`
-    /// because session install / rotation is independent of peer
-    /// reconcile; only peer REMOVAL touches both (we drain a
-    /// dropped peer's sessions out of this map during reconcile).
-    pub(in crate::afxdp::wg) sessions_by_local_index: RwLock<FxHashMap<u32, Arc<WgSession>>>,
+    /// Lock-free demux map: receiver_index → session (#19592). Published via
+    /// copy-on-write `ArcSwap` on handshake install/promotion/expiry/reconcile
+    /// (all serialized by `reconcile_lock`) so `try_decap` and
+    /// `has_live_session` take ZERO `RwLock` acquisitions and ZERO per-packet
+    /// `Arc` refcount bounces.
+    pub(in crate::afxdp::wg) sessions_by_local_index:
+        ArcSwap<FxHashMap<u32, Arc<WgSession>>>,
     /// #5164: the "please initiate a handshake" (NoSession) and "rekey"
     /// worker→control edges are now PER-PEER, stored on each `Peer`
     /// (`handshake_request_pending` / `handshake_request_last_ns` /
@@ -604,9 +599,9 @@ impl WgEngine {
             pending_by_peer: RwLock::new(FxHashMap::default()),
             listen_port: config.listen_port,
             table: ArcSwap::from_pointee(PeerTable::empty()),
-            endpoint_peers_by_ip: RwLock::new(FxHashMap::default()),
+            endpoint_peers_by_ip: ArcSwap::from_pointee(FxHashMap::default()),
             reconcile_lock: std::sync::Mutex::new(()),
-            sessions_by_local_index: RwLock::new(FxHashMap::default()),
+            sessions_by_local_index: ArcSwap::from_pointee(FxHashMap::default()),
             counters: WgCounters::default(),
             cookie: super::cookie::CookieChecker::new(&local_public_key),
             cookie_gen: std::sync::Mutex::new(FxHashMap::default()),
@@ -963,10 +958,7 @@ impl WgEngine {
         endpoint_ip: IpAddr,
         now_ns: u64,
     ) -> Option<usize> {
-        let endpoints = self
-            .endpoint_peers_by_ip
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let endpoints = self.endpoint_peers_by_ip.load();
         let mut best: Option<usize> = None;
         for indexed in endpoints.get(&endpoint_ip)? {
             if let Some(pmtu) = indexed.peer.learned_pmtu(now_ns) {
@@ -976,19 +968,15 @@ impl WgEngine {
         best
     }
 
-    /// #17774: resolve the first current peer whose canonical endpoint
-    /// matches an IP/port quote. The shared IP index preserves peer-table
-    /// order for duplicate endpoints and avoids materializing every peer.
+    /// #17774 / #19592: resolve the first current peer whose canonical endpoint
+    /// matches an IP/port quote. Lock-free `ArcSwap` snapshot read.
     #[inline]
     pub(crate) fn peer_for_endpoint_ip_port(
         &self,
         endpoint_ip: IpAddr,
         endpoint_port: u16,
     ) -> Option<[u8; WG_KEY_LEN]> {
-        let endpoints = self
-            .endpoint_peers_by_ip
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let endpoints = self.endpoint_peers_by_ip.load();
         endpoints
             .get(&endpoint_ip)?
             .iter()
@@ -1078,10 +1066,7 @@ impl WgEngine {
         let old_canonical = old_endpoint.map(super::canonicalize_endpoint);
         let new_canonical = super::canonicalize_endpoint(endpoint);
         if old_canonical != Some(new_canonical) {
-            let mut endpoints = self
-                .endpoint_peers_by_ip
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut endpoints = (**self.endpoint_peers_by_ip.load()).clone();
             if let Some(old) = old_canonical {
                 let remove_key = if let Some(peers) = endpoints.get_mut(&old.ip()) {
                     peers.retain(|candidate| candidate.peer.pubkey != *peer_pubkey);
@@ -1104,6 +1089,7 @@ impl WgEngine {
                 },
             );
             peer.adopt_live_endpoint(endpoint);
+            self.endpoint_peers_by_ip.store(Arc::new(endpoints));
         } else {
             peer.adopt_live_endpoint(endpoint);
         }
@@ -1399,36 +1385,24 @@ impl WgEngine {
                 continue;
             };
             let peer = &entry.peer;
-            if let Some(cur) = peer
-                .current
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-            {
+            if let Some(cur) = peer.current.load().as_ref() {
                 dropped_indices.push(cur.local_index);
             }
-            if let Some(prev) = peer
-                .previous
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-            {
+            if let Some(prev) = peer.previous.load().as_ref() {
                 dropped_indices.push(prev.local_index);
             }
             // #3882: the pending `next` (unconfirmed responder) keypair
             // is also demux-registered; drain it too or its entry leaks.
-            if let Some(next) = peer.next.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if let Some(next) = peer.next.load().as_ref() {
                 dropped_indices.push(next.local_index);
             }
         }
         if !dropped_indices.is_empty() {
-            let mut by_index = self
-                .sessions_by_local_index
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            for li in &dropped_indices {
-                by_index.remove(li);
-            }
+            self.update_sessions_locked(|by_index| {
+                for li in &dropped_indices {
+                    by_index.remove(li);
+                }
+            });
         }
         // Drain in-flight HANDSHAKE RESERVATIONS for removed peers too
         // (Copilot code-review finding). A peer with a pending (not-yet-
@@ -1491,10 +1465,8 @@ impl WgEngine {
                     });
             }
         }
-        *self
-            .endpoint_peers_by_ip
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = endpoint_peers_by_ip;
+        self.endpoint_peers_by_ip
+            .store(Arc::new(endpoint_peers_by_ip));
         // Publish the new table. Atomic release-store; any reader
         // doing `.load()` after this point sees the new table whole.
         self.table.store(Arc::new(PeerTable {
@@ -1579,12 +1551,28 @@ impl WgEngine {
     /// keypair now parks in `next`, never `current`).
     #[cfg(test)]
     pub(crate) fn force_current_for_test(&self, pubkey: &[u8; 32], session: Arc<WgSession>) {
+        let _guard = self
+            .reconcile_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let peer = self.peer_arc(pubkey).expect("peer exists");
-        self.sessions_by_local_index
-            .write()
-            .unwrap()
-            .insert(session.local_index, session.clone());
-        *crate::sync_util::write_tolerant(&peer.current) = Some(session);
+        self.update_sessions_locked(|by_index| {
+            by_index.insert(session.local_index, session.clone());
+        });
+        peer.current.store(Some(session));
+    }
+
+    /// Copy-on-write update of `sessions_by_local_index` (#19592).
+    /// Caller MUST hold `reconcile_lock` so concurrent slow-path writers
+    /// cannot clobber each other's snapshot.
+    #[inline]
+    pub(in crate::afxdp::wg) fn update_sessions_locked<F>(&self, mutate: F)
+    where
+        F: FnOnce(&mut FxHashMap<u32, Arc<WgSession>>),
+    {
+        let mut next = (**self.sessions_by_local_index.load()).clone();
+        mutate(&mut next);
+        self.sessions_by_local_index.store(Arc::new(next));
     }
 
     /// Long-lived session/timer state for a peer (NOT its config).
@@ -1689,42 +1677,74 @@ impl WgEngine {
         // pattern keeps the (demux, current, previous, next) tuple
         // visible together to any subsequent decap.
         let new_local_index = session.local_index;
-        let mut by_index = self
+        if self
             .sessions_by_local_index
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        if by_index.contains_key(&new_local_index) {
+            .load()
+            .contains_key(&new_local_index)
+        {
             return Err(InstallSessionError::LocalIndexCollision);
         }
-        by_index.insert(new_local_index, session.clone());
-        for old in peer.install_new_session(session) {
-            // `old.local_index != new_local_index` is guaranteed by
-            // the uniqueness check above; the explicit assert keeps
-            // the invariant visible if a future change ever relaxes
-            // the collision rule.
-            debug_assert_ne!(old.local_index, new_local_index);
-            by_index.remove(&old.local_index);
+        // Publish the new session into the lock-free demux table BEFORE
+        // rotating it into `peer.current`/`next`, so any inbound reply on
+        // `new_local_index` is immediately demuxable. Then drain any evicted
+        // prior keypair(s) from the demux snapshot.
+        self.update_sessions_locked(|by_index| {
+            by_index.insert(new_local_index, session.clone());
+        });
+        let evicted = peer.install_new_session(session);
+        if !evicted.is_empty() {
+            self.update_sessions_locked(|by_index| {
+                for old in &evicted {
+                    debug_assert_ne!(old.local_index, new_local_index);
+                    by_index.remove(&old.local_index);
+                }
+            });
         }
         Ok(())
     }
 
-    /// #3882: promote a peer's pending `next` keypair to `current` when
-    /// the just-authenticated inbound `session` IS that pending keypair
-    /// (WG confirm-on-first-inbound-data). Called from `try_decap` after
-    /// a successful AEAD authenticate.
+    /// #19592: shared fast-path keypair install hook (ready for Tailscale
+    /// #19578 and external Noise/key-exchange drivers). Installs a direct
+    /// pre-expanded `ring` SIMD `WgSession` into the lock-free `ArcSwap` demux
+    /// map and the peer's 3-slot keypair lifecycle.
+    #[allow(dead_code)] // #19592: shared fast-path keypair hook for Tailscale (#19578)
+    pub(crate) fn install_raw_session(
+        &self,
+        pubkey: &[u8; 32],
+        send_key: &[u8; 32],
+        recv_key: &[u8; 32],
+        local_index: u32,
+        peer_index: u32,
+        role: super::session::SessionRole,
+    ) -> Result<Arc<WgSession>, InstallSessionError> {
+        let _reconcile_guard = self
+            .reconcile_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let session = Arc::new(WgSession::new_from_raw_keys(
+            send_key,
+            recv_key,
+            local_index,
+            peer_index,
+            *pubkey,
+            role,
+            self.now_ns(),
+        ));
+        self.install_session_locked(pubkey, session.clone())?;
+        Ok(session)
+    }
+
+    /// #3882 / #19592: promote a peer's pending `next` keypair to `current`
+    /// when the just-authenticated inbound `session` IS that pending keypair.
     ///
-    /// Fast path: a cheap `next` RwLock read; if the record was on the
-    /// peer's `current`/`previous` (steady state) or the peer has no
-    /// pending `next`, return immediately with no `reconcile_lock`.
-    /// Slow path (once per responder rekey): take `reconcile_lock` to
-    /// serialize with install/reconcile/expiry, re-check `next` identity,
-    /// slide next→current (old current→previous), and drop the evicted
-    /// previous keypair from the demux map.
+    /// Fast path: lock-free `ArcSwapOption::load()` on `peer.next` (zero
+    /// `RwLock`, zero refcount bump). Slow path (once per responder rekey):
+    /// take `reconcile_lock`, slide next→current (old current→previous), and
+    /// drop the evicted previous keypair from the demux snapshot.
     fn maybe_promote_next(&self, peer: &Peer, session: &Arc<WgSession>) {
-        // Pre-check WITHOUT the reconcile lock — the double-checked
-        // locking pattern (kernel `wg_noise_received_with_keypair`).
+        // Pre-check WITHOUT the reconcile lock — lock-free ArcSwapOption load.
         {
-            let next = peer.next.read().unwrap_or_else(|e| e.into_inner());
+            let next = peer.next.load();
             match next.as_ref() {
                 Some(n) if Arc::ptr_eq(n, session) => {}
                 _ => return,
@@ -1735,10 +1755,9 @@ impl WgEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(dropped_previous) = peer.promote_next(session) {
-            self.sessions_by_local_index
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&dropped_previous.local_index);
+            self.update_sessions_locked(|by_index| {
+                by_index.remove(&dropped_previous.local_index);
+            });
         }
     }
 
@@ -1807,71 +1826,42 @@ impl WgEngine {
         // Cryptokey-routing safety: the forwarding decision tells
         // us which peer to encrypt to. We do NOT consult
         // AllowedIPs to pick a peer on egress.
-        let peer = self
-            .peer_arc(peer_pubkey)
+        // #19592: borrow `&Peer` and `&WgSession` directly through ArcSwap
+        // guards — ZERO RwLock acquisitions and ZERO Arc refcount bounces.
+        let table = self.table.load();
+        let peer = table
+            .peer_index_by_pubkey
+            .get(peer_pubkey)
+            .and_then(|&idx| table.peers.get(idx as usize))
+            .map(|e| &e.peer)
             .ok_or_else(|| self.counters.count_encap_err(EncapError::UnknownPeer))?;
-        let Some(session) = peer
-            .current
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        else {
-            // #1865: the no-current-session arm — distinct from the
-            // unconfirmed gate below (same wire error, different
-            // counter; AGY r2 #1736 mandated the split be visible).
+        let session_guard = peer.current.load();
+        let Some(session) = session_guard.as_ref() else {
             WgCounters::bump(&self.counters.encap_drops_no_session);
             return Err(EncapError::NoSession);
         };
-        // WG key-confirmation: the responder MUST NOT send transport
-        // data on a fresh session until it has authenticated the
-        // initiator's first data packet. Treat an unconfirmed session
-        // as `NoSession` so the caller falls through to its slow path
-        // (typically: queue the packet, wait for the initiator to
-        // send first). Initiator-role sessions are installed
-        // pre-confirmed, so this gate only fires on the responder
-        // side and only until the first valid inbound record. See
-        // `WgSession::confirmed` doc for the rationale and Codex
-        // final pre-merge finding 2 for the missed invariant.
         if !session.is_confirmed() {
-            // #1865: counter-only split — the returned variant stays
-            // `NoSession` so every caller contract (request_handshake
-            // kick + drop) is untouched; only the attribution differs.
             WgCounters::bump(&self.counters.encap_drops_unconfirmed);
             return Err(EncapError::NoSession);
         }
 
         // #1888 S5: time-based gates, evaluated BEFORE any observable
-        // side effect (counter consume, header write) so the on-Err
-        // contract below holds. T3 (REJECT_AFTER_TIME): keys older
-        // than 180s MUST NOT encrypt — drop, arm the rekey edge so the
-        // control loop re-initiates, and return the caller-compatible
-        // NoSession. T1 (REKEY_AFTER_TIME): a send on an
-        // initiator-role session older than 120s arms the rekey edge
-        // and proceeds — the spec's exact "on send" semantics.
+        // side effect (counter consume, header write).
         let now_ns = self.now_ns();
         let age_ns = now_ns.saturating_sub(session.created_ns);
         if session.expired_at(now_ns) {
             WgCounters::bump(&self.counters.encap_drops_expired);
-            self.request_rekey(&session.peer_pubkey);
+            peer.rekey_request_pending
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             return Err(EncapError::NoSession);
         }
         if session.role == super::session::SessionRole::Initiator
             && age_ns >= super::session::REKEY_AFTER_TIME_NS
         {
-            self.request_rekey(&session.peer_pubkey);
+            peer.rekey_request_pending
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
 
-        // WG spec §5.4.6 mandates the plaintext be zero-padded to a
-        // 16-byte multiple before AEAD. This obscures inner packet
-        // lengths and is required for wire interoperability with
-        // kernel WG / wireguard-go. Compute the padded length and
-        // ensure the output buffer can hold header + ciphertext +
-        // tag at the padded size.
-        //
-        // All bound checks fire BEFORE counter reservation or output
-        // writes, so ordinary size/staging failures leave state untouched.
-        // Once reserved, the nonce is permanently consumed even if AEAD
-        // fails: gaps are safe, while reusing the nonce is not.
         let padded_len = padded_len_capped(inner_ip.len(), inner_budget);
         let required = WG_DATA_HEADER_LEN + padded_len + POLY1305_TAG_LEN;
         if out.len() < required {
@@ -1885,69 +1875,9 @@ impl WgEngine {
             .ok_or_else(|| self.counters.count_encap_err(EncapError::RekeyRequired))?;
         let _ = encode_data_header(out, session.peer_index, counter)
             .ok_or_else(|| self.counters.count_encap_err(EncapError::BufferTooSmall))?;
-        // Stage the padded plaintext on the stack. We use
-        // `MaybeUninit` to skip the 4096-byte zero-init that a
-        // `[0u8; PADDED_PLAINTEXT_MAX]` literal would force on every
-        // call. snow's `write_message` requires non-overlapping
-        // plaintext and ciphertext slices, so we cannot stage the
-        // plaintext inside `out`.
-        //
-        // Soundness: we NEVER materialize a `&mut [u8; N]` (or
-        // `&mut [u8]`) over the uninitialized backing store —
-        // creating a Rust reference to uninitialized memory is UB
-        // even if the bytes are never read, because references carry
-        // a validity invariant over their entire pointee. We only
-        // write through the raw `*mut u8` returned by
-        // `MaybeUninit::as_mut_ptr`, initializing exactly
-        // `[0..padded_len]`. Once that range is initialized via raw
-        // pointer writes, we hand snow a `&[u8]` (read-only slice)
-        // limited to that initialized range — at which point the
-        // reference covers fully-initialized memory and is sound.
-        let mut plaintext_uninit: MaybeUninit<[u8; PADDED_PLAINTEXT_MAX]> = MaybeUninit::uninit();
-        let plaintext_ptr = plaintext_uninit.as_mut_ptr() as *mut u8;
-        // SAFETY:
-        //   - `plaintext_ptr` is the start of a writable, properly
-        //     aligned `[u8; PADDED_PLAINTEXT_MAX]` backing store on
-        //     the current stack frame; it is unique (no aliasing
-        //     reference exists — we never created one).
-        //   - `inner_ip.len() <= padded_len <= PADDED_PLAINTEXT_MAX`,
-        //     so `[0..inner_ip.len())` and
-        //     `[inner_ip.len()..padded_len)` are non-overlapping
-        //     in-bounds ranges of that store.
-        //   - `inner_ip` is `&[u8]`, distinct from our local
-        //     `plaintext_uninit`, so the copy source/dest do not
-        //     alias.
-        //   - After both calls, bytes `[0..padded_len)` are fully
-        //     initialized: the payload from `inner_ip`, then
-        //     `(padded_len - inner_ip.len()) <= 15` zero bytes (WG
-        //     spec §5.4.6 padding).
-        //   - Bytes `[padded_len..PADDED_PLAINTEXT_MAX)` remain
-        //     uninitialized but are never read: we only borrow the
-        //     initialized prefix below, and `plaintext_uninit` is
-        //     dropped at end of scope without any further access.
-        unsafe {
-            std::ptr::copy_nonoverlapping(inner_ip.as_ptr(), plaintext_ptr, inner_ip.len());
-            std::ptr::write_bytes(
-                plaintext_ptr.add(inner_ip.len()),
-                0u8,
-                padded_len - inner_ip.len(),
-            );
-        }
-        // SAFETY: `plaintext_ptr` is valid for `padded_len` bytes
-        // (proved above) and those bytes are now initialized
-        // (`copy_nonoverlapping` + `write_bytes`). Building a `&[u8]`
-        // (immutable) over an initialized range is the standard
-        // MaybeUninit "assume_init_ref-equivalent" pattern; we use
-        // `from_raw_parts` here rather than `MaybeUninit::slice_assume_init_ref`
-        // because the latter wants a `&[MaybeUninit<u8>]` source
-        // slice which itself crosses the same validity boundary we
-        // are avoiding. The returned slice is read-only and lives
-        // only until snow consumes it on this line.
-        let plaintext: &[u8] = unsafe { std::slice::from_raw_parts(plaintext_ptr, padded_len) };
         let (_hdr, payload) = out.split_at_mut(WG_DATA_HEADER_LEN);
         let n = session
-            .transport
-            .write_message(counter, plaintext, payload)
+            .encrypt_payload(counter, inner_ip, padded_len, payload)
             .map_err(|_| self.counters.count_encap_err(EncapError::CryptoFailed))?;
         Ok(EncapOutcome {
             len: WG_DATA_HEADER_LEN + n,
@@ -1956,6 +1886,93 @@ impl WgEngine {
             is_keepalive,
             inner_len: inner_ip.len(),
         })
+    }
+
+    /// #19592: batched hot-path encap for a burst of inner IP packets bound
+    /// for one peer. Performs ONE `PeerTable` load, ONE `peer.current` load,
+    /// ONE `now_ns()` check, and ONE atomic `reserve_tx_counter_batch(n)`
+    /// (`LOCK XADD`), then seals each packet directly into its corresponding
+    /// output slice via single-copy SIMD ChaCha20-Poly1305.
+    ///
+    /// All packet sizes and output buffers are validated BEFORE reserving
+    /// nonces, so an invalid batch leaves the session's `tx_counter` untouched.
+    #[allow(dead_code)] // #19592: shared batched TX fast-path hook for worker bursts & Tailscale (#19578)
+    pub(crate) fn try_encap_batch_into(
+        &self,
+        peer_pubkey: &[u8; 32],
+        packets: &[&[u8]],
+        outs: &mut [&mut [u8]],
+        inner_budget: usize,
+        outcomes: &mut [EncapOutcome],
+    ) -> Result<usize, EncapError> {
+        let count = packets.len();
+        if count == 0 {
+            return Ok(0);
+        }
+        if outs.len() < count || outcomes.len() < count {
+            return Err(self.counters.count_encap_err(EncapError::BufferTooSmall));
+        }
+        let table = self.table.load();
+        let peer = table
+            .peer_index_by_pubkey
+            .get(peer_pubkey)
+            .and_then(|&idx| table.peers.get(idx as usize))
+            .map(|e| &e.peer)
+            .ok_or_else(|| self.counters.count_encap_err(EncapError::UnknownPeer))?;
+        let session_guard = peer.current.load();
+        let Some(session) = session_guard.as_ref() else {
+            WgCounters::bump(&self.counters.encap_drops_no_session);
+            return Err(EncapError::NoSession);
+        };
+        if !session.is_confirmed() {
+            WgCounters::bump(&self.counters.encap_drops_unconfirmed);
+            return Err(EncapError::NoSession);
+        }
+        let now_ns = self.now_ns();
+        let age_ns = now_ns.saturating_sub(session.created_ns);
+        if session.expired_at(now_ns) {
+            WgCounters::bump(&self.counters.encap_drops_expired);
+            peer.rekey_request_pending
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return Err(EncapError::NoSession);
+        }
+        if session.role == super::session::SessionRole::Initiator
+            && age_ns >= super::session::REKEY_AFTER_TIME_NS
+        {
+            peer.rekey_request_pending
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        // Validate every packet and output buffer before reserving any nonces.
+        for i in 0..count {
+            let padded_len = padded_len_capped(packets[i].len(), inner_budget);
+            let required = WG_DATA_HEADER_LEN + padded_len + POLY1305_TAG_LEN;
+            if padded_len > PADDED_PLAINTEXT_MAX || outs[i].len() < required {
+                return Err(self.counters.count_encap_err(EncapError::BufferTooSmall));
+            }
+        }
+        let base_counter = session
+            .reserve_tx_counter_batch(count as u64)
+            .ok_or_else(|| self.counters.count_encap_err(EncapError::RekeyRequired))?;
+        for i in 0..count {
+            let inner_ip = packets[i];
+            let padded_len = padded_len_capped(inner_ip.len(), inner_budget);
+            let counter = base_counter + i as u64;
+            let out = &mut outs[i];
+            let _ = encode_data_header(out, session.peer_index, counter)
+                .ok_or_else(|| self.counters.count_encap_err(EncapError::BufferTooSmall))?;
+            let (_hdr, payload) = out.split_at_mut(WG_DATA_HEADER_LEN);
+            let n = session
+                .encrypt_payload(counter, inner_ip, padded_len, payload)
+                .map_err(|_| self.counters.count_encap_err(EncapError::CryptoFailed))?;
+            outcomes[i] = EncapOutcome {
+                len: WG_DATA_HEADER_LEN + n,
+                receiver_index: session.peer_index,
+                counter,
+                is_keepalive: inner_ip.is_empty(),
+                inner_len: inner_ip.len(),
+            };
+        }
+        Ok(count)
     }
 
     /// Commit send-side effects after the caller successfully hands the
@@ -1980,26 +1997,24 @@ impl WgEngine {
         }
     }
 
-    /// #19529: whether `receiver_index` names a live (non-expired) session on
-    /// this engine. Used by WG outer-fragment head admission before allocating
-    /// reassembly pool state so unauthenticated or unknown-session UDP
-    /// fragments cannot occupy pool slots.
+    /// #19529 / #19592: lock-free check whether `receiver_index` names a live
+    /// (non-expired) session on this engine.
     #[inline]
     pub(crate) fn has_live_session(&self, receiver_index: u32) -> bool {
         let now_ns = self.now_ns();
         self.sessions_by_local_index
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .load()
             .get(&receiver_index)
             .is_some_and(|session| !session.expired_at(now_ns))
     }
 
-    /// Hot-path decap.
+    /// Hot-path decap (#19592: zero `RwLock` acquisitions, zero per-packet
+    /// `Arc` refcount bounces, zero pre-AEAD `Mutex` acquisitions, and single
+    /// post-AEAD replay lock over the 131,008-counter window).
     ///
-    /// `wg_record` is the WG transport record extracted from the
-    /// outer UDP payload (starts at the WG type byte). `out` is
-    /// the worker's preallocated scratch; decrypted inner-IP
-    /// plaintext is written starting at `out[0]`.
+    /// Defers `now_ns()` until after session demux + `ShortRecord` check and
+    /// defers `table.load()` until post-AEAD (matching `try_decap_in_place`) so
+    /// unauthenticated UDP floods never pay vDSO clock or peer-table loads.
     pub(crate) fn try_decap(
         &self,
         wg_record: &[u8],
@@ -2007,44 +2022,18 @@ impl WgEngine {
     ) -> Result<DecapOutcome, DecapError> {
         let hdr = parse_data_header(wg_record)
             .ok_or_else(|| self.counters.count_decap_err(DecapError::MalformedHeader))?;
-        // WG spec §6.5: drop inbound data packets whose counter is
-        // at or above REJECT_AFTER_MESSAGES without doing AEAD. The
-        // counter-space ceiling is symmetric across encap/decap;
-        // the encap-side guard alone is not sufficient because a
-        // malicious or buggy sender may send arbitrary high counters.
         if hdr.counter >= REJECT_AFTER_MESSAGES {
             return Err(self
                 .counters
                 .count_decap_err(DecapError::CounterRejectAfterMessages));
         }
-        let session = self
-            .sessions_by_local_index
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+        let sessions = self.sessions_by_local_index.load();
+        let session = sessions
             .get(&hdr.receiver_index)
-            .cloned()
             .ok_or_else(|| self.counters.count_decap_err(DecapError::UnknownSession))?;
-        // Truncated-record DoS guard. `parse_data_header` only checks
-        // that the buffer has at least WG_DATA_HEADER_LEN (16) bytes;
-        // it does not enforce that the trailing ciphertext field is
-        // at least one Poly1305 tag wide. Snow 0.10's ChaCha-Poly1305
-        // decrypt computes `ciphertext.len() - TAGLEN` with no short-
-        // tag guard — for `ciphertext.len() < POLY1305_TAG_LEN` this
-        // wraps to a huge usize and panics on the subsequent slice op
-        // (or underflows directly in debug builds). A hostile peer
-        // with a known live `receiver_index` could crash the AF_XDP
-        // worker by sending 16..31-byte UDP datagrams; remote
-        // dataplane DoS. Reject sub-tag records here, before any of
-        // the replay-window / snow code runs. Caught by Codex on the
-        // r-final-2 review (the truncated-record class was missed by
-        // all 9 prior review rounds).
         if hdr.ciphertext.len() < POLY1305_TAG_LEN {
             return Err(self.counters.count_decap_err(DecapError::ShortRecord));
         }
-        // #1888 S5 T3 (REJECT_AFTER_TIME), receive side: refuse keys
-        // older than 180s BEFORE doing any AEAD work. Drop-only — no
-        // rekey arm (see DecapError::Expired). The control thread's
-        // expire_sessions tears the session down within one tick.
         let now_ns = self.now_ns();
         if session.expired_at(now_ns) {
             return Err(self.counters.count_decap_err(DecapError::Expired));
@@ -2053,169 +2042,200 @@ impl WgEngine {
         if out.len() < plaintext_len_max {
             return Err(self.counters.count_decap_err(DecapError::BufferTooSmall));
         }
-        {
-            let replay = session.replay.lock().unwrap_or_else(|e| e.into_inner());
-            if replay.definitely_out_of_window(hdr.counter) {
-                return Err(self.counters.count_decap_err(DecapError::ReplayOutOfWindow));
-            }
+        if session.definitely_out_of_window(hdr.counter) {
+            return Err(self.counters.count_decap_err(DecapError::ReplayOutOfWindow));
         }
-        // #9918 F-143: snow's decrypt copies ciphertext into `out` then
-        // decrypts in place; on tag failure `out[..plaintext_len_max]`
-        // holds attacker-influenced unauthenticated bytes. Zero the staging
-        // region before returning so a caller that mishandles the error path
-        // cannot leak them upstream — matching every sibling post-AEAD arm.
-        let n = match session
-            .transport
-            .read_message(hdr.counter, hdr.ciphertext, out)
-        {
+        let n = match session.decrypt_payload(hdr.counter, hdr.ciphertext, out) {
             Ok(n) => n,
             Err(_) => {
                 out[..plaintext_len_max].zeroize();
                 return Err(self.counters.count_decap_err(DecapError::CryptoFailed));
             }
         };
-        // WG key-confirmation: a successful AEAD authenticate is
-        // proof that the peer has the session keys, so a responder-
-        // role session can now be used for egress. Initiator-role
-        // sessions install pre-confirmed; this is a no-op for them.
-        // Set the flag BEFORE the replay/LPM gates so a packet that
-        // authenticates but fails AllowedIPs still flips the
-        // confirmation — the authentication is what the WG spec
-        // ties confirmation to, not downstream policy gates.
+        let table = self.table.load();
+        self.finish_decap_post_aead(session, &table, now_ns, hdr.counter, &mut out[..n])
+    }
+
+    /// #19592: batched hot-path decap over a worker RX burst. Loads the
+    /// lock-free demux table, peer table, and clock ONCE for the entire burst.
+    #[allow(dead_code)] // #19592: shared batched RX fast-path hook for worker bursts & Tailscale (#19578)
+    pub(crate) fn try_decap_batch_into(
+        &self,
+        records: &[&[u8]],
+        outs: &mut [&mut [u8]],
+        results: &mut [Result<DecapOutcome, DecapError>],
+    ) -> usize {
+        let count = records.len().min(outs.len()).min(results.len());
+        if count == 0 {
+            return 0;
+        }
+        let sessions = self.sessions_by_local_index.load();
+        let table = self.table.load();
+        let now_ns = self.now_ns();
+        for i in 0..count {
+            results[i] =
+                self.decap_with_snapshots(&sessions, &table, now_ns, records[i], outs[i]);
+        }
+        count
+    }
+
+    /// #19592: zero-copy in-place decap for host/zero-TUN AF_XDP fast paths
+    /// and Tailscale (#19578). On `Ok(outcome)`, the authenticated unpadded
+    /// inner IP packet lives at
+    /// `wg_record[WG_DATA_HEADER_LEN..WG_DATA_HEADER_LEN + outcome.len]`.
+    /// On any post-AEAD error, the payload slice is zeroized before returning.
+    #[allow(dead_code)] // #19592: shared zero-copy decap hook for zero-TUN host path & Tailscale (#19578)
+    pub(crate) fn try_decap_in_place(
+        &self,
+        wg_record: &mut [u8],
+    ) -> Result<DecapOutcome, DecapError> {
+        let (receiver_index, counter, ciphertext_len) = {
+            let hdr = parse_data_header(wg_record)
+                .ok_or_else(|| self.counters.count_decap_err(DecapError::MalformedHeader))?;
+            (hdr.receiver_index, hdr.counter, hdr.ciphertext.len())
+        };
+        if counter >= REJECT_AFTER_MESSAGES {
+            return Err(self
+                .counters
+                .count_decap_err(DecapError::CounterRejectAfterMessages));
+        }
+        let sessions = self.sessions_by_local_index.load();
+        let session = sessions
+            .get(&receiver_index)
+            .ok_or_else(|| self.counters.count_decap_err(DecapError::UnknownSession))?;
+        if ciphertext_len < POLY1305_TAG_LEN {
+            return Err(self.counters.count_decap_err(DecapError::ShortRecord));
+        }
+        let now_ns = self.now_ns();
+        if session.expired_at(now_ns) {
+            return Err(self.counters.count_decap_err(DecapError::Expired));
+        }
+        if session.definitely_out_of_window(counter) {
+            return Err(self.counters.count_decap_err(DecapError::ReplayOutOfWindow));
+        }
+        let payload = &mut wg_record[WG_DATA_HEADER_LEN..];
+        let n = match session.decrypt_payload_in_place(counter, payload) {
+            Ok(n) => n,
+            Err(_) => {
+                payload.zeroize();
+                return Err(self.counters.count_decap_err(DecapError::CryptoFailed));
+            }
+        };
+        let table = self.table.load();
+        self.finish_decap_post_aead(session, &table, now_ns, counter, &mut payload[..n])
+    }
+
+    #[allow(dead_code)] // #19592: called by batched try_decap_batch_into
+    #[inline]
+    fn decap_with_snapshots(
+        &self,
+        sessions: &FxHashMap<u32, Arc<WgSession>>,
+        table: &PeerTable,
+        now_ns: u64,
+        wg_record: &[u8],
+        out: &mut [u8],
+    ) -> Result<DecapOutcome, DecapError> {
+        let hdr = parse_data_header(wg_record)
+            .ok_or_else(|| self.counters.count_decap_err(DecapError::MalformedHeader))?;
+        if hdr.counter >= REJECT_AFTER_MESSAGES {
+            return Err(self
+                .counters
+                .count_decap_err(DecapError::CounterRejectAfterMessages));
+        }
+        let session = sessions
+            .get(&hdr.receiver_index)
+            .ok_or_else(|| self.counters.count_decap_err(DecapError::UnknownSession))?;
+        if hdr.ciphertext.len() < POLY1305_TAG_LEN {
+            return Err(self.counters.count_decap_err(DecapError::ShortRecord));
+        }
+        if session.expired_at(now_ns) {
+            return Err(self.counters.count_decap_err(DecapError::Expired));
+        }
+        let plaintext_len_max = hdr.ciphertext.len() - POLY1305_TAG_LEN;
+        if out.len() < plaintext_len_max {
+            return Err(self.counters.count_decap_err(DecapError::BufferTooSmall));
+        }
+        // #19592: lock-free atomic precheck against `highest_counter` — zero
+        // Mutex acquisitions before AEAD.
+        if session.definitely_out_of_window(hdr.counter) {
+            return Err(self.counters.count_decap_err(DecapError::ReplayOutOfWindow));
+        }
+        let n = match session.decrypt_payload(hdr.counter, hdr.ciphertext, out) {
+            Ok(n) => n,
+            Err(_) => {
+                out[..plaintext_len_max].zeroize();
+                return Err(self.counters.count_decap_err(DecapError::CryptoFailed));
+            }
+        };
+        self.finish_decap_post_aead(session, table, now_ns, hdr.counter, &mut out[..n])
+    }
+
+    #[inline]
+    fn finish_decap_post_aead(
+        &self,
+        session: &Arc<WgSession>,
+        table: &PeerTable,
+        now_ns: u64,
+        counter: u64,
+        plaintext: &mut [u8],
+    ) -> Result<DecapOutcome, DecapError> {
+        let n = plaintext.len();
         session.mark_confirmed();
-        // #3882 WG 3-slot keypair lifecycle: an authenticated inbound
-        // record on a peer's pending `next` (unconfirmed responder)
-        // keypair CONFIRMS it — promote next→current (old current→
-        // previous) so egress switches to the freshly-confirmed keypair.
-        // Done here (before the replay/LPM gates, same rationale as
-        // mark_confirmed) off ONE peer snapshot reused by the timer
-        // block below. The common steady-state record (on `current` or
-        // `previous`) returns from the fast pre-check with only a cheap
-        // RwLock read — no reconcile lock.
-        let peer = self.peer_arc(&session.peer_pubkey);
-        if let Some(peer) = peer.as_ref() {
-            self.maybe_promote_next(peer, &session);
+        let peer_entry = table
+            .peer_index_by_pubkey
+            .get(&session.peer_pubkey)
+            .copied()
+            .and_then(|idx| table.peers.get(idx as usize).map(|e| (idx, &e.peer)));
+        if let Some((_, peer)) = peer_entry {
+            self.maybe_promote_next(peer, session);
         }
-        // Check the replay window AFTER successful decrypt — per
-        // RFC 6479 / the WG paper, we mustn't update the window
-        // for packets that fail authentication, or an attacker
-        // could DoS the window by injecting bogus high-counter
-        // ciphertexts.
-        {
-            let mut replay = session.replay.lock().unwrap_or_else(|e| e.into_inner());
-            match replay.check_and_update(hdr.counter) {
-                ReplayDecision::Accept => {}
-                ReplayDecision::Repeat => {
-                    // Authentic but replayed: snow has already written
-                    // plaintext into `out[..n]`. Zero the staging
-                    // region before returning so a caller that
-                    // mishandles the error path cannot leak the
-                    // plaintext upstream. Cost is one memset per
-                    // replay-reject — the rare path.
-                    out[..n].fill(0);
-                    return Err(self.counters.count_decap_err(DecapError::ReplayDuplicate));
-                }
-                ReplayDecision::OutOfWindow => {
-                    out[..n].fill(0);
-                    return Err(self.counters.count_decap_err(DecapError::ReplayOutOfWindow));
-                }
+        // Single post-AEAD replay lock over the 131,008-counter RFC 6479 ring.
+        // Replayed packets fail HERE — before activity stamps, before
+        // Keepalive/MalformedInner attribution, and before returning Ok — so a
+        // replayed packet can NEVER roam a peer's endpoint.
+        match session.check_and_update_replay(counter) {
+            ReplayDecision::Accept => {}
+            ReplayDecision::Repeat => {
+                plaintext.zeroize();
+                return Err(self.counters.count_decap_err(DecapError::ReplayDuplicate));
+            }
+            ReplayDecision::OutOfWindow => {
+                plaintext.zeroize();
+                return Err(self.counters.count_decap_err(DecapError::ReplayOutOfWindow));
             }
         }
-        // #1888 S5 activity stamps + T2 receive-horizon, applied to
-        // ANY authenticated, replay-accepted transport record. Stamped
-        // BEFORE the inner-parse/AllowedIPs gates (Codex r1 M3 —
-        // wireguard-go fires its receive timers once the packet
-        // authenticates, before routing delivery; an AllowedIPs-
-        // rejected packet still proves the peer is alive on this
-        // session). The non-empty/keepalive split picks data-recv
-        // (arms T6) vs authenticated-recv (clears T7 only — a received
-        // keepalive must not arm T6, no keepalive ping-pong).
-        {
-            if let Some(peer) = peer.as_ref() {
-                if n == 0 {
-                    peer.note_authenticated_recv(now_ns);
-                } else {
-                    peer.note_data_recv(now_ns);
-                }
+        if let Some((_, peer)) = peer_entry {
+            if n == 0 {
+                peer.note_authenticated_recv(now_ns);
+            } else {
+                peer.note_data_recv(now_ns);
             }
-            // T2: a receive on an initiator-role session past the 165s
-            // horizon arms the rekey edge (covers a receive-only
-            // initiator before the responder's 180s discard).
             if session.role == super::session::SessionRole::Initiator
                 && now_ns.saturating_sub(session.created_ns)
                     >= super::session::RECV_REKEY_HORIZON_NS
             {
-                self.request_rekey(&session.peer_pubkey);
+                peer.rekey_request_pending
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        // #1865: authenticated ZERO-length transport record == WG
-        // persistent keepalive (pad_to_16(0) == 0, so snow yields
-        // n == 0). It has done its protocol work above (AEAD
-        // authenticated, session confirmed, replay window advanced) but
-        // carries no inner packet to deliver. Count it as a keepalive
-        // and exit through the SAME error the inner-parse would have
-        // produced - external behavior is byte-identical to pre-#1865
-        // (no TUN write, caller treats it as unauthenticated for
-        // endpoint-learning; see plan §9 for that latent gap) - but
-        // the telemetry no longer reports a steady stream of false
-        // "malformed inner" drops for a keepalive peer (Codex r1 F1 +
-        // SMR r1 F1, independent convergence).
         if n == 0 {
-            // #7230: carry the peer out instead of discarding it. Routed
-            // through count_decap_err so the counter arm is exhaustive-
-            // matched rather than bumped by hand here; the counter it
-            // lands on (decap_keepalives) is unchanged.
             return Err(self
                 .counters
                 .count_decap_err(DecapError::Keepalive(session.peer_pubkey)));
         }
-        // AllowedIPs gate on the inner src IP. WG spec §5.4.6:
-        // "After decryption, the receiver verifies that the source
-        // IP of the inner packet belongs to the peer who sent it.
-        // If not, drop." This is the cryptokey-routing safety
-        // invariant on the receive side.
-        //
-        // Every error arm at or past `read_message` MUST zero the staging
-        // region before returning so the contract "on Err the caller MUST
-        // NOT inspect `out`" is structurally enforced: `CryptoFailed` zeros
-        // `out[..plaintext_len_max]` at the failure site above; the arms
-        // below use a single fall-through that zeros `out[..n]`, so adding
-        // a new post-decrypt error arm cannot accidentally skip the wipe.
-        //
-        // The plaintext is the padded form (WG §5.4.6 zero-padded
-        // to a 16-byte multiple at the sender). We parse src IP
-        // from the IPv4/IPv6 header's fixed offset, which is well
-        // before any padding bytes. The returned `inner_ip_len`
-        // truncates `n` down to the real inner-IP packet length;
-        // see `inner_ip_len_after_decap` for the IPv4
-        // `total_length` / IPv6 `payload_length` math. The caller
-        // sees only the un-padded inner-IP packet.
-        let outcome = (|| -> Result<(IpAddr, u32, usize), DecapError> {
+        let outcome = (|| -> Result<usize, DecapError> {
             let inner_src =
-                inner_src_ip(&out[..n]).ok_or(DecapError::MalformedInner(session.peer_pubkey))?;
-            // Single atomic snapshot for both peer-index lookup and
-            // AllowedIPs gate. Taking these from separate ArcSwap
-            // loads would re-introduce the reconcile race window
-            // — between the two loads, a config refresh could swap
-            // the peer table and we'd pair a peer_idx from the old
-            // snapshot with allowed_ips from the new one.
-            let table = self.load_table();
-            let peer_idx = *table
-                .peer_index_by_pubkey
-                .get(&session.peer_pubkey)
-                .ok_or(DecapError::UnknownSession)?;
+                inner_src_ip(plaintext).ok_or(DecapError::MalformedInner(session.peer_pubkey))?;
+            let (peer_idx, _) = peer_entry.ok_or(DecapError::UnknownSession)?;
             if !table.allowed_ips.matches_for_peer(inner_src, peer_idx) {
                 return Err(DecapError::AllowedIpsViolation);
             }
-            let inner_len = inner_ip_len_after_decap(&out[..n])
-                .ok_or(DecapError::MalformedInner(session.peer_pubkey))?;
-            Ok((inner_src, peer_idx, inner_len))
+            inner_ip_len_after_decap(plaintext)
+                .ok_or(DecapError::MalformedInner(session.peer_pubkey))
         })();
         match outcome {
-            Ok((_inner_src, _peer_idx, inner_len)) => {
+            Ok(inner_len) => {
                 debug_assert!(inner_len <= n);
-                // #1865: success accounting - inner-IP (un-padded)
-                // bytes, symmetric with the encap side.
                 WgCounters::bump(&self.counters.decap_packets);
                 self.counters
                     .decap_bytes
@@ -2226,10 +2246,7 @@ impl WgEngine {
                 })
             }
             Err(e) => {
-                // Defensive: zero the plaintext we just authenticated
-                // but cannot deliver. Covers MalformedInner,
-                // UnknownSession, and AllowedIpsViolation uniformly.
-                out[..n].fill(0);
+                plaintext.zeroize();
                 Err(self.counters.count_decap_err(e))
             }
         }
@@ -2286,7 +2303,7 @@ impl WgEngine {
             .peer_config(peer_pubkey)
             .map(|c| c.preshared_key())
             .unwrap_or(WG_ZERO_PSK);
-        let builder = Builder::new(WG_NOISE_PATTERN.parse()?)
+        let builder = super::crypto::wg_snow_builder(WG_NOISE_PATTERN)?
             .prologue(WG_PROTOCOL_ID_BYTES)?
             .local_private_key(self.local_private_key.as_slice())?
             .remote_public_key(peer_pubkey)?
@@ -2330,7 +2347,7 @@ impl WgEngine {
         // See `build_initiator_handshake` for the prologue rationale.
         // Both sides must mix the same identifier into the Noise
         // initial hash or the transcripts diverge from byte one.
-        let builder = Builder::new(WG_NOISE_PATTERN.parse()?)
+        let builder = super::crypto::wg_snow_builder(WG_NOISE_PATTERN)?
             .prologue(WG_PROTOCOL_ID_BYTES)?
             .local_private_key(self.local_private_key.as_slice())?
             .psk(2, &WG_ZERO_PSK)?;

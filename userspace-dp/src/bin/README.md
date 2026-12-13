@@ -22,3 +22,10 @@ dataplane helper.
 
   See PR #1220 (harness shipped) and PR #1223 (fixture) for
   acceptance-test plumbing.
+
+- `wgswarm` (`wgswarm.rs`) — multi-peer WireGuard fleet keygen & fast-path
+  benchmark harness (#19592). Exercises real Noise IKpsk2 handshakes,
+  `wg/crypto.rs` BoringSSL/ring SIMD ChaCha20-Poly1305 AEAD, lock-free
+  `ArcSwap` session demux, batched atomic nonce reservation, 131,008-counter
+  RFC 6479 replay validation, nonce-interleave reorder checks, and per-peer
+  throughput spread reporting (`--json`).

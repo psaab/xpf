@@ -1496,8 +1496,7 @@ fn decap_accepts_nonzero_trailing_padding_and_bounds_to_inner_len() {
     // responder demuxes on.
     let init_session = init_engine
         .sessions_by_local_index
-        .read()
-        .unwrap()
+        .load()
         .get(&0xaaaa_0001)
         .cloned()
         .expect("initiator session installed by established_pair");
@@ -1509,9 +1508,13 @@ fn decap_accepts_nonzero_trailing_padding_and_bounds_to_inner_len() {
     encode_data_header(&mut wire, init_session.peer_index, counter)
         .expect("header buffer is large enough");
     let n = init_session
-        .transport
-        .write_message(counter, &plaintext, &mut wire[super::WG_DATA_HEADER_LEN..])
-        .expect("snow encrypt of crafted plaintext");
+        .encrypt_payload(
+            counter,
+            &plaintext,
+            plaintext.len(),
+            &mut wire[super::WG_DATA_HEADER_LEN..],
+        )
+        .expect("encrypt of crafted plaintext");
     let record_len = super::WG_DATA_HEADER_LEN + n;
 
     let mut plain = [0u8; 2048];
@@ -2207,11 +2210,11 @@ mod framed_handshake {
         {
             let xp = xpf.peer_arc(&peer_pub).unwrap();
             assert!(
-                xp.next.read().unwrap().is_some(),
+                xp.next.load().is_some(),
                 "the unconfirmed responder rekey keypair must park in `next`"
             );
             assert_eq!(
-                xp.current.read().unwrap().as_ref().map(|s| s.local_index),
+                xp.current.load().as_ref().map(|s| s.local_index),
                 Some(initial_current),
                 "current must stay the confirmed phase-1 keypair — egress must not switch \
                  to the unconfirmed one"
@@ -2238,11 +2241,11 @@ mod framed_handshake {
         {
             let xp = xpf.peer_arc(&peer_pub).unwrap();
             assert!(
-                xp.next.read().unwrap().is_none(),
+                xp.next.load().is_none(),
                 "`next` drained after promotion"
             );
             assert_eq!(
-                xp.previous.read().unwrap().as_ref().map(|s| s.local_index),
+                xp.previous.load().as_ref().map(|s| s.local_index),
                 Some(initial_current),
                 "old current demoted to previous (in-flight reverse-traffic grace)"
             );
@@ -2296,16 +2299,16 @@ mod framed_handshake {
         {
             let xp = xpf.peer_arc(&peer_pub).unwrap();
             assert!(
-                xp.next.read().unwrap().is_none(),
+                xp.next.load().is_none(),
                 "an initiator install must not populate `next`"
             );
             assert_eq!(
-                xp.previous.read().unwrap().as_ref().map(|s| s.local_index),
+                xp.previous.load().as_ref().map(|s| s.local_index),
                 Some(first),
                 "old current demoted to previous"
             );
             assert!(
-                xp.current.read().unwrap().as_ref().unwrap().is_confirmed(),
+                xp.current.load().as_ref().unwrap().is_confirmed(),
                 "the initiator keypair is confirmed at install"
             );
         }
@@ -3773,11 +3776,8 @@ mod telemetry_counters {
             .peer_arc(&init_pub)
             .unwrap()
             .next
-            .read()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .clone();
+            .load_full()
+            .unwrap();
         assert!(!unconfirmed.is_confirmed());
         resp.force_current_for_test(&init_pub, unconfirmed);
         let err_gate = resp.try_encap(&init_pub, &inner, &mut wire).unwrap_err();
@@ -4035,8 +4035,7 @@ mod s5_timer_tests {
         );
         let session = init
             .sessions_by_local_index
-            .read()
-            .unwrap()
+            .load()
             .get(&0xaaaa_0001)
             .cloned()
             .unwrap();
@@ -4226,8 +4225,7 @@ mod s5_timer_tests {
         assert_eq!(removed, 1, "one current session expired");
         assert!(
             init.sessions_by_local_index
-                .read()
-                .unwrap()
+                .load()
                 .get(&0xaaaa_0001)
                 .is_none(),
             "demux entry removed"
@@ -4273,8 +4271,7 @@ mod s5_timer_tests {
         );
         let session = init
             .sessions_by_local_index
-            .read()
-            .unwrap()
+            .load()
             .get(&0xaaaa_0001)
             .cloned()
             .unwrap();
@@ -4617,7 +4614,7 @@ mod s5_timer_tests {
         let init_peer = init.peer_arc(&resp_pub).unwrap();
         let resp_peer = resp.peer_arc(&init_pub).unwrap();
         {
-            let cur = init_peer.current.read().unwrap();
+            let cur = init_peer.current.load();
             let s = cur.as_ref().unwrap();
             assert_eq!(s.role, SessionRole::Initiator);
             assert_eq!(s.created_ns, 7_000 * SEC);
@@ -4629,10 +4626,10 @@ mod s5_timer_tests {
             // and promotes it. `current` stays empty on this initial
             // handshake (no prior confirmed keypair to keep serving).
             assert!(
-                resp_peer.current.read().unwrap().is_none(),
+                resp_peer.current.load().is_none(),
                 "responder must not promote an unconfirmed keypair into current"
             );
-            let next = resp_peer.next.read().unwrap();
+            let next = resp_peer.next.load();
             let s = next.as_ref().unwrap();
             assert_eq!(s.role, SessionRole::Responder);
             assert_eq!(s.created_ns, 8_000 * SEC);
@@ -4660,7 +4657,7 @@ mod s5_timer_tests {
     fn encap_defers_send_state_until_caller_confirms_delivery_13667() {
         let (init, _resp, _init_pub, resp_pub, t0) = pair();
         let peer = init.peer_arc(&resp_pub).unwrap();
-        let session = peer.current.read().unwrap().clone().unwrap();
+        let session = peer.current.load_full().unwrap();
         // Arm T6 as if data was just received; a failed send must not clear it.
         peer.t6_armed_recv_ns
             .store(t0 + 1, std::sync::atomic::Ordering::Relaxed);

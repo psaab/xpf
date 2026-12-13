@@ -18,7 +18,7 @@ use super::session::{SessionRole, WgSession};
 use super::tai64n::TAI64N_LEN;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 /// Immutable per-snapshot peer config tuple (#2836).
 ///
@@ -388,6 +388,36 @@ impl RoamSnapshot {
     }
 }
 
+/// Cache-line-aligned wrapper around `ArcSwapOption<WgSession>` so `Peer`'s
+/// read-mostly keypair slots (`current`, `previous`, `next`) live on strictly
+/// disjoint 64-byte cache lines from per-packet-written timer atomics
+/// (`last_send_any_ns`, `last_recv_any_ns`, `t6_armed_recv_ns`,
+/// `t7_armed_send_ns`) (#19592).
+#[repr(align(64))]
+pub(crate) struct AlignedArcSwapSession(arc_swap::ArcSwapOption<WgSession>);
+
+impl AlignedArcSwapSession {
+    #[inline]
+    fn empty() -> Self {
+        Self(arc_swap::ArcSwapOption::new(None))
+    }
+}
+
+impl std::ops::Deref for AlignedArcSwapSession {
+    type Target = arc_swap::ArcSwapOption<WgSession>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for AlignedArcSwapSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+
 pub(crate) struct Peer {
     pub(crate) pubkey: [u8; 32],
     /// #1888 S5 activity stamps + armed timers, all CLOCK_MONOTONIC ns
@@ -423,21 +453,20 @@ pub(crate) struct Peer {
     /// the poll loop (AGY r3 G1).
     pub(crate) t8_last_attempt_ns: AtomicU64,
     /// The current transport session, if a handshake has completed.
-    /// RwLock because rekey is a slow-path replacement and the hot
-    /// path only takes a read guard to encrypt/decrypt.
-    pub(crate) current: RwLock<Option<Arc<WgSession>>>,
+    /// Cache-line-isolated lock-free `ArcSwapOption` (#19592): hot-path
+    /// `try_encap` reads this with zero `RwLock` acquisitions, zero refcount
+    /// bounces, and zero false sharing with per-packet timer atomics.
+    pub(crate) current: AlignedArcSwapSession,
     /// The previous transport session, retained across rekey so
-    /// in-flight ciphertexts decrypt successfully. Same lock
-    /// discipline as `current`.
-    pub(crate) previous: RwLock<Option<Arc<WgSession>>>,
+    /// in-flight ciphertexts decrypt successfully.
+    pub(crate) previous: AlignedArcSwapSession,
     /// The pending (unconfirmed) responder keypair (#3882). Populated
     /// when xpf responds to a peer-initiated (re)key; egress NEVER
     /// reads this slot. Promoted to `current` by `promote_next` on the
-    /// first authenticated inbound data record. Same lock discipline as
-    /// `current`. Its session is registered in the engine demux map so
-    /// that first inbound record can be decrypted and trigger the
-    /// promotion.
-    pub(crate) next: RwLock<Option<Arc<WgSession>>>,
+    /// first authenticated inbound data record. Cache-line-isolated lock-free
+    /// `ArcSwapOption` (#19592) so `try_decap`'s steady-state
+    /// `maybe_promote_next` pre-check takes zero `RwLock` acquisitions.
+    pub(crate) next: AlignedArcSwapSession,
     /// #4092 responder handshake anti-replay: the greatest TAI64N
     /// timestamp this peer has presented in an accepted type-1
     /// initiation. A received initiation whose recovered TAI64N is
@@ -568,9 +597,9 @@ impl Peer {
             t6_armed_recv_ns: AtomicU64::new(0),
             t7_armed_send_ns: AtomicU64::new(0),
             t8_last_attempt_ns: AtomicU64::new(0),
-            current: RwLock::new(None),
-            previous: RwLock::new(None),
-            next: RwLock::new(None),
+            current: AlignedArcSwapSession::empty(),
+            previous: AlignedArcSwapSession::empty(),
+            next: AlignedArcSwapSession::empty(),
             greatest_tai64n: Mutex::new([0u8; TAI64N_LEN]),
             roamed_endpoint: std::sync::Mutex::new(None),
             live_endpoint: arc_swap::ArcSwapOption::new(None),
@@ -822,26 +851,18 @@ impl Peer {
         if matches!(new.role, SessionRole::Initiator) {
             // A pending unconfirmed responder keypair is superseded by
             // this confirmed initiator keypair — drop it.
-            if let Some(old_next) = self.next.write().unwrap_or_else(|e| e.into_inner()).take() {
+            if let Some(old_next) = self.next.swap(None) {
                 evicted.push(old_next);
             }
-            let old_current = self.current.write().unwrap_or_else(|e| e.into_inner()).replace(new);
-            if let Some(old_prev) = std::mem::replace(
-                &mut *self.previous.write().unwrap_or_else(|e| e.into_inner()),
-                old_current,
-            ) {
+            let old_current = self.current.swap(Some(new));
+            if let Some(old_prev) = self.previous.swap(old_current) {
                 evicted.push(old_prev);
             }
         } else {
             // Responder: unconfirmed. Park in `next`; egress keeps using
             // the confirmed `current` until the first inbound data record
             // promotes it.
-            if let Some(old_next) = self
-                .next
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .replace(new)
-            {
+            if let Some(old_next) = self.next.swap(Some(new)) {
                 evicted.push(old_next);
             }
         }
@@ -855,18 +876,38 @@ impl Peer {
     /// longer holds `expected` (a concurrent install/promote raced, or
     /// it was already promoted). Caller holds `reconcile_lock`.
     pub(crate) fn promote_next(&self, expected: &Arc<WgSession>) -> Option<Arc<WgSession>> {
-        let promoted = {
-            let mut next = self.next.write().unwrap_or_else(|e| e.into_inner());
+        {
+            let next = self.next.load();
             match next.as_ref() {
                 Some(n) if Arc::ptr_eq(n, expected) => {}
                 _ => return None,
             }
-            next.take().expect("next is Some (matched above)")
-        };
-        let old_current = self.current.write().unwrap_or_else(|e| e.into_inner()).replace(promoted);
-        std::mem::replace(
-            &mut *self.previous.write().unwrap_or_else(|e| e.into_inner()),
-            old_current,
-        )
+        }
+        let promoted = self.next.swap(None)?;
+        let old_current = self.current.swap(Some(promoted));
+        self.previous.swap(old_current)
+    }
+}
+
+#[cfg(test)]
+mod peer_layout_tests {
+    use super::*;
+
+    #[test]
+    fn peer_keypair_slots_isolated_from_timer_atomics_19592() {
+        let cur_line = core::mem::offset_of!(Peer, current) / 64;
+        let prev_line = core::mem::offset_of!(Peer, previous) / 64;
+        let next_line = core::mem::offset_of!(Peer, next) / 64;
+        let timer_lines = [
+            core::mem::offset_of!(Peer, last_send_any_ns) / 64,
+            core::mem::offset_of!(Peer, last_recv_any_ns) / 64,
+            core::mem::offset_of!(Peer, t6_armed_recv_ns) / 64,
+            core::mem::offset_of!(Peer, t7_armed_send_ns) / 64,
+        ];
+        for (idx, &tline) in timer_lines.iter().enumerate() {
+            assert_ne!(cur_line, tline, "Peer::current must not share a cache line with timer atomic #{idx}");
+            assert_ne!(prev_line, tline, "Peer::previous must not share a cache line with timer atomic #{idx}");
+            assert_ne!(next_line, tline, "Peer::next must not share a cache line with timer atomic #{idx}");
+        }
     }
 }

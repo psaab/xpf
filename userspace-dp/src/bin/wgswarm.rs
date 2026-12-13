@@ -1,0 +1,756 @@
+#![deny(
+    unused_imports,
+    unused_variables,
+    unused_mut,
+    unused_assignments,
+    unused_parens,
+    unused_unsafe,
+    unused_macros,
+    unused_attributes,
+    unused_doc_comments,
+    unused_must_use,
+    unreachable_patterns,
+    duplicate_macro_attributes
+)]
+
+//! `wgswarm` (#19592) — multi-peer WireGuard fleet load & parity harness.
+//!
+//! Exercises xpf's production WireGuard fast-path crypto (`wg/crypto.rs`),
+//! lock-free `ArcSwap` session demux, batched atomic nonce reservation,
+//! 131,008-counter RFC 6479 replay window, and multi-worker nonce-interleave
+//! verification across N concurrent WireGuard peers (16–64+).
+//!
+//! Subcommands:
+//!   - `wgswarm keys [--peers N]`
+//!       Generate 1 DUT + N peer X25519 keypairs as JSON (hex-encoded).
+//!   - `wgswarm bench [--peers N] [--workers W] [--packets-per-peer P]
+//!       [--payload-bytes B] [--batch K] [--reorder-depth D] [--json]`
+//!       Complete real Noise IKpsk2 handshakes for all N peers, drive
+//!       multi-worker batched encrypt + lock-free demux + replay-window
+//!       decrypt, verify zero duplicate nonces & zero false replay drops,
+//!       and report aggregate Gbps/Mpps + per-peer throughput spread.
+
+#[path = "../afxdp/wg/crypto.rs"]
+mod crypto;
+
+use arc_swap::ArcSwap;
+use curve25519_dalek::MontgomeryPoint;
+use rustc_hash::FxHashMap;
+use serde::Serialize;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+use std::thread;
+use std::time::Instant;
+
+const WG_NOISE_PATTERN: &str = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
+const WG_PROTOCOL_ID_BYTES: &[u8] = b"WireGuard v1 zx2c4 Jason@zx2c4.com";
+const WG_DATA_HEADER_LEN: usize = 16;
+const WG_TYPE_DATA: u8 = 4;
+const RING_BLOCKS: usize = 2048;
+const BLOCK_BITS: u64 = 64;
+const BLOCK_BIT_LOG: u64 = 6;
+const BLOCK_MASK: usize = RING_BLOCKS - 1;
+const BIT_MASK: u64 = BLOCK_BITS - 1;
+const REPLAY_WINDOW: u64 = (RING_BLOCKS as u64 - 1) * BLOCK_BITS; // 131_008
+const REJECT_AFTER_MESSAGES: u64 = u64::MAX - (1u64 << 13);
+
+struct ReplayFilter {
+    counter: u64,
+    backtrack: Box<[u64; RING_BLOCKS]>,
+}
+
+impl Default for ReplayFilter {
+    fn default() -> Self {
+        let backtrack: Box<[u64; RING_BLOCKS]> = vec![0u64; RING_BLOCKS]
+            .into_boxed_slice()
+            .try_into()
+            .expect("RING_BLOCKS len");
+        Self {
+            counter: 0,
+            backtrack,
+        }
+    }
+}
+
+impl ReplayFilter {
+    #[inline]
+    fn check_and_update(&mut self, c: u64) -> Result<(), bool> {
+        let index_block = (c >> BLOCK_BIT_LOG) as usize;
+        if c > self.counter {
+            let current = (self.counter >> BLOCK_BIT_LOG) as usize;
+            let diff = (index_block - current).min(RING_BLOCKS);
+            for i in (current + 1)..=(current + diff) {
+                self.backtrack[i & BLOCK_MASK] = 0;
+            }
+            self.counter = c;
+        } else if self.counter - c > REPLAY_WINDOW {
+            return Err(true); // out of window
+        }
+        let block = index_block & BLOCK_MASK;
+        let mask = 1u64 << (c & BIT_MASK);
+        if self.backtrack[block] & mask != 0 {
+            Err(false) // duplicate
+        } else {
+            self.backtrack[block] |= mask;
+            Ok(())
+        }
+    }
+}
+
+#[repr(align(64))]
+struct AlignedAtomicU64(AtomicU64);
+
+struct SwarmSession {
+    aead: crypto::DirectAeadPair,
+    peer_id: usize,
+    peer_index: u32,
+    tx_counter: AlignedAtomicU64,
+    highest_rx: AlignedAtomicU64,
+    replay: Mutex<ReplayFilter>,
+    rx_packets: AlignedAtomicU64,
+    rx_bytes: AlignedAtomicU64,
+    replay_drops: AtomicU64,
+    crypto_drops: AtomicU64,
+}
+
+impl SwarmSession {
+    #[inline]
+    fn reserve_batch(&self, n: u64) -> Option<u64> {
+        let start = self.tx_counter.0.fetch_add(n, Ordering::Relaxed);
+        if start < REJECT_AFTER_MESSAGES && n <= REJECT_AFTER_MESSAGES - start {
+            Some(start)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct KeyPairJson {
+    private_hex: String,
+    public_hex: String,
+}
+
+#[derive(Serialize)]
+struct KeyFileJson {
+    dut: KeyPairJson,
+    peers: Vec<KeyPairJson>,
+}
+
+#[derive(Serialize)]
+struct PeerStatsJson {
+    peer_id: usize,
+    rx_packets: u64,
+    rx_bytes: u64,
+    gbps: f64,
+    replay_drops: u64,
+    crypto_drops: u64,
+}
+
+#[derive(Serialize)]
+struct SwarmReportJson {
+    peers: usize,
+    workers: usize,
+    payload_bytes: usize,
+    batch_size: usize,
+    reorder_depth: usize,
+    replay_window: u64,
+    elapsed_secs: f64,
+    total_packets: u64,
+    total_bytes: u64,
+    aggregate_mpps: f64,
+    aggregate_gbps: f64,
+    min_peer_gbps: f64,
+    max_peer_gbps: f64,
+    peer_spread_ratio: f64,
+    total_replay_drops: u64,
+    total_crypto_drops: u64,
+    nonce_interleave_max_displacement: u64,
+    nonce_interleave_duplicates: u64,
+    nonce_interleave_out_of_window: u64,
+    per_peer: Vec<PeerStatsJson>,
+}
+
+fn gen_keypair() -> ([u8; 32], [u8; 32]) {
+    let mut priv_key = [0u8; 32];
+    getrandom::getrandom(&mut priv_key).expect("OS CSPRNG");
+    priv_key[0] &= 248;
+    priv_key[31] &= 127;
+    priv_key[31] |= 64;
+    let pub_key = MontgomeryPoint::mul_base_clamped(priv_key).to_bytes();
+    (priv_key, pub_key)
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+/// Complete a real Noise IKpsk2 handshake using `crypto::wg_snow_builder` and
+/// return `(init_send, init_recv)` (the DUT's `(recv, send)`).
+fn handshake_pair(
+    init_priv: &[u8; 32],
+    resp_priv: &[u8; 32],
+    resp_pub: &[u8; 32],
+) -> ([u8; 32], [u8; 32]) {
+    let zero_psk = [0u8; 32];
+    let mut init = crypto::wg_snow_builder(WG_NOISE_PATTERN)
+        .expect("pattern")
+        .prologue(WG_PROTOCOL_ID_BYTES)
+        .expect("prologue")
+        .local_private_key(init_priv)
+        .expect("local key")
+        .remote_public_key(resp_pub)
+        .expect("remote key")
+        .psk(2, &zero_psk)
+        .expect("psk")
+        .build_initiator()
+        .expect("init");
+    let mut resp = crypto::wg_snow_builder(WG_NOISE_PATTERN)
+        .expect("pattern")
+        .prologue(WG_PROTOCOL_ID_BYTES)
+        .expect("prologue")
+        .local_private_key(resp_priv)
+        .expect("local key")
+        .psk(2, &zero_psk)
+        .expect("psk")
+        .build_responder()
+        .expect("resp");
+
+    let mut m1 = [0u8; 256];
+    let mut m2 = [0u8; 256];
+    let mut sink = [0u8; 64];
+    let n1 = init.write_message(&[0u8; 12], &mut m1).expect("msg1");
+    resp.read_message(&m1[..n1], &mut sink).expect("read msg1");
+    let n2 = resp.write_message(&[], &mut m2).expect("msg2");
+    init.read_message(&m2[..n2], &mut sink).expect("read msg2");
+    assert!(init.is_handshake_finished() && resp.is_handshake_finished());
+    let (c1, c2) = init.dangerously_get_raw_split();
+    let (r1, r2) = resp.dangerously_get_raw_split();
+    assert_eq!(c1, r1);
+    assert_eq!(c2, r2);
+    (c1, c2)
+}
+
+#[inline]
+fn pad_to_16(n: usize) -> usize {
+    (n + 15) & !15
+}
+
+fn cmd_keys(args: &[String]) -> Result<(), String> {
+    let mut peers = 32usize;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--peers" | "-n" => {
+                i += 1;
+                peers = args
+                    .get(i)
+                    .ok_or("--peers requires a value")?
+                    .parse()
+                    .map_err(|e| format!("invalid --peers: {e}"))?;
+            }
+            other => return Err(format!("unknown flag: {other}")),
+        }
+        i += 1;
+    }
+    let (dut_priv, dut_pub) = gen_keypair();
+    let mut peer_list = Vec::with_capacity(peers);
+    for _ in 0..peers {
+        let (sk, pk) = gen_keypair();
+        peer_list.push(KeyPairJson {
+            private_hex: to_hex(&sk),
+            public_hex: to_hex(&pk),
+        });
+    }
+    let out = KeyFileJson {
+        dut: KeyPairJson {
+            private_hex: to_hex(&dut_priv),
+            public_hex: to_hex(&dut_pub),
+        },
+        peers: peer_list,
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn cmd_bench(args: &[String]) -> Result<(), String> {
+    let mut num_peers = 16usize;
+    let mut num_workers = 4usize;
+    let mut packets_per_peer = 50_000u64;
+    let mut payload_bytes = 1280usize;
+    let mut batch_size = 64usize;
+    let mut reorder_depth = 16_384usize;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--peers" | "-n" => {
+                i += 1;
+                num_peers = args
+                    .get(i)
+                    .ok_or("--peers requires a value")?
+                    .parse()
+                    .map_err(|e| format!("invalid --peers: {e}"))?;
+            }
+            "--workers" | "-w" => {
+                i += 1;
+                num_workers = args
+                    .get(i)
+                    .ok_or("--workers requires a value")?
+                    .parse()
+                    .map_err(|e| format!("invalid --workers: {e}"))?;
+            }
+            "--packets-per-peer" | "-p" => {
+                i += 1;
+                packets_per_peer = args
+                    .get(i)
+                    .ok_or("--packets-per-peer requires a value")?
+                    .parse()
+                    .map_err(|e| format!("invalid --packets-per-peer: {e}"))?;
+            }
+            "--payload-bytes" | "-s" => {
+                i += 1;
+                payload_bytes = args
+                    .get(i)
+                    .ok_or("--payload-bytes requires a value")?
+                    .parse()
+                    .map_err(|e| format!("invalid --payload-bytes: {e}"))?;
+            }
+            "--batch" | "-b" => {
+                i += 1;
+                batch_size = args
+                    .get(i)
+                    .ok_or("--batch requires a value")?
+                    .parse()
+                    .map_err(|e| format!("invalid --batch: {e}"))?;
+            }
+            "--reorder-depth" | "-r" => {
+                i += 1;
+                reorder_depth = args
+                    .get(i)
+                    .ok_or("--reorder-depth requires a value")?
+                    .parse()
+                    .map_err(|e| format!("invalid --reorder-depth: {e}"))?;
+            }
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag: {other}")),
+        }
+        i += 1;
+    }
+    if num_peers == 0 || num_workers == 0 || batch_size == 0 || packets_per_peer == 0 {
+        return Err("peers, workers, batch, and packets-per-peer must be > 0".to_string());
+    }
+    if payload_bytes < 4 {
+        return Err("payload-bytes must be >= 4 (minimum IPv4 header prefix)".to_string());
+    }
+
+    // 1. Real Noise IKpsk2 handshake for every peer -> populate lock-free ArcSwap demux map.
+    let (dut_priv, dut_pub) = gen_keypair();
+    let mut demux_map: FxHashMap<u32, Arc<SwarmSession>> = FxHashMap::default();
+    let mut tx_sessions: Vec<Arc<SwarmSession>> = Vec::with_capacity(num_peers);
+    let mut rx_sessions: Vec<Arc<SwarmSession>> = Vec::with_capacity(num_peers);
+    for p in 0..num_peers {
+        let (peer_priv, _peer_pub) = gen_keypair();
+        let (c1, c2) = handshake_pair(&peer_priv, &dut_priv, &dut_pub);
+        let dut_idx = 0x1000_0000u32 + p as u32;
+        let peer_idx = 0x2000_0000u32 + p as u32;
+        let tx = Arc::new(SwarmSession {
+            aead: crypto::DirectAeadPair::new(&c1, &c2),
+            peer_id: p,
+            peer_index: dut_idx,
+            tx_counter: AlignedAtomicU64(AtomicU64::new(0)),
+            highest_rx: AlignedAtomicU64(AtomicU64::new(0)),
+            replay: Mutex::new(ReplayFilter::default()),
+            rx_packets: AlignedAtomicU64(AtomicU64::new(0)),
+            rx_bytes: AlignedAtomicU64(AtomicU64::new(0)),
+            replay_drops: AtomicU64::new(0),
+            crypto_drops: AtomicU64::new(0),
+        });
+        let rx = Arc::new(SwarmSession {
+            aead: crypto::DirectAeadPair::new(&c2, &c1),
+            peer_id: p,
+            peer_index: peer_idx,
+            tx_counter: AlignedAtomicU64(AtomicU64::new(0)),
+            highest_rx: AlignedAtomicU64(AtomicU64::new(0)),
+            replay: Mutex::new(ReplayFilter::default()),
+            rx_packets: AlignedAtomicU64(AtomicU64::new(0)),
+            rx_bytes: AlignedAtomicU64(AtomicU64::new(0)),
+            replay_drops: AtomicU64::new(0),
+            crypto_drops: AtomicU64::new(0),
+        });
+        demux_map.insert(dut_idx, rx.clone());
+        tx_sessions.push(tx);
+        rx_sessions.push(rx);
+    }
+    let demux = Arc::new(ArcSwap::from_pointee(demux_map));
+    let tx_sessions = Arc::new(tx_sessions);
+
+    // 2. Nonce-interleave verification: verify concurrent batched nonce
+    //    reservation across `num_workers` plus simulated reorder up to
+    //    `reorder_depth` (clamped to REPLAY_WINDOW = 131,008) produces ZERO
+    //    duplicates and ZERO out-of-window drops.
+    let (max_disp, dup_nonces, oow_nonces) =
+        verify_nonce_interleave(num_workers, batch_size, reorder_depth);
+
+    // 3. Multi-peer fleet benchmark: workers round-robin across all peers in
+    //    batches so every peer gets balanced service, testing lock-free demux,
+    //    batched nonce reservation, SIMD ChaCha20-Poly1305 encap+decap, and
+    //    131,008-counter replay validation.
+    let padded_len = pad_to_16(payload_bytes);
+    let wire_len = WG_DATA_HEADER_LEN + padded_len + crypto::AEAD_TAG_LEN;
+    let total_batches_per_peer = (packets_per_peer as usize).div_ceil(batch_size);
+    let peer_next_batch: Arc<Vec<AtomicU64>> = Arc::new(
+        (0..num_peers)
+            .map(|_| AtomicU64::new(0))
+            .collect(),
+    );
+
+    let barrier = Arc::new(Barrier::new(num_workers + 1));
+    let mut handles = Vec::with_capacity(num_workers);
+    for w in 0..num_workers {
+        let demux = demux.clone();
+        let tx_sessions = tx_sessions.clone();
+        let peer_next_batch = peer_next_batch.clone();
+        let barrier = barrier.clone();
+        handles.push(thread::spawn(move || {
+            let mut plain_src = vec![0x45u8; payload_bytes];
+            plain_src[0] = 0x45;
+            plain_src[2..4].copy_from_slice(&(payload_bytes as u16).to_be_bytes());
+            let mut arena = vec![0u8; wire_len * batch_size];
+            barrier.wait();
+
+            let mut cursor = w % num_peers;
+            loop {
+                let mut did_work = false;
+                for step in 0..num_peers {
+                    let p = (cursor + step) % num_peers;
+                    let b_idx = peer_next_batch[p].fetch_add(1, Ordering::Relaxed);
+                    if b_idx >= total_batches_per_peer as u64 {
+                        continue;
+                    }
+                    did_work = true;
+                    cursor = (p + 1) % num_peers;
+
+                    let tx = &tx_sessions[p];
+                    let rem = packets_per_peer.saturating_sub(b_idx * batch_size as u64);
+                    let n = rem.min(batch_size as u64) as usize;
+                    let base = tx.reserve_batch(n as u64).expect("nonce space");
+
+                    // Batched encrypt (single-copy SIMD seal into arena).
+                    for k in 0..n {
+                        let rec = &mut arena[k * wire_len..(k + 1) * wire_len];
+                        rec[0] = WG_TYPE_DATA;
+                        rec[1..4].fill(0);
+                        rec[4..8].copy_from_slice(&tx.peer_index.to_le_bytes());
+                        let counter = base + k as u64;
+                        rec[8..16].copy_from_slice(&counter.to_le_bytes());
+                        let payload = &mut rec[WG_DATA_HEADER_LEN..];
+                        payload[..payload_bytes].copy_from_slice(&plain_src);
+                        payload[payload_bytes..padded_len].fill(0);
+                        tx.aead
+                            .seal_in_place_with_tag(counter, payload, padded_len)
+                            .expect("seal");
+                    }
+
+                    // Lock-free ArcSwap demux + zero-copy in-place decrypt +
+                    // lock-free atomic precheck + single post-AEAD replay lock.
+                    let table = demux.load();
+                    for k in 0..n {
+                        let rec = &mut arena[k * wire_len..(k + 1) * wire_len];
+                        let recv_idx = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
+                        let counter = u64::from_le_bytes([
+                            rec[8], rec[9], rec[10], rec[11], rec[12], rec[13], rec[14], rec[15],
+                        ]);
+                        let Some(rx) = table.get(&recv_idx) else {
+                            continue;
+                        };
+                        if rx
+                            .highest_rx
+                            .0
+                            .load(Ordering::Relaxed)
+                            .saturating_sub(counter)
+                            > REPLAY_WINDOW
+                        {
+                            rx.replay_drops.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        if rx
+                            .aead
+                            .open_in_place(counter, &mut rec[WG_DATA_HEADER_LEN..])
+                            .is_err()
+                        {
+                            rx.crypto_drops.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        let accepted = {
+                            let mut rf = rx.replay.lock().unwrap_or_else(|e| e.into_inner());
+                            let res = rf.check_and_update(counter);
+                            if res.is_ok()
+                                && rf.counter > rx.highest_rx.0.load(Ordering::Relaxed)
+                            {
+                                rx.highest_rx.0.store(rf.counter, Ordering::Relaxed);
+                            }
+                            res.is_ok()
+                        };
+                        if !accepted {
+                            rx.replay_drops.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        rx.rx_packets.0.fetch_add(1, Ordering::Relaxed);
+                        rx.rx_bytes
+                            .0
+                            .fetch_add(payload_bytes as u64, Ordering::Relaxed);
+                    }
+                    break;
+                }
+                if !did_work {
+                    break;
+                }
+            }
+        }));
+    }
+
+    barrier.wait();
+    let t0 = Instant::now();
+    for h in handles {
+        h.join().map_err(|_| "worker thread panicked".to_string())?;
+    }
+    let elapsed_secs = t0.elapsed().as_secs_f64();
+
+    let mut per_peer = Vec::with_capacity(num_peers);
+    let mut total_packets = 0u64;
+    let mut total_bytes = 0u64;
+    let mut total_replay_drops = 0u64;
+    let mut total_crypto_drops = 0u64;
+    let mut min_gbps = f64::INFINITY;
+    let mut max_gbps = 0.0f64;
+
+    for rx in &rx_sessions {
+        let pkts = rx.rx_packets.0.load(Ordering::Relaxed);
+        let bytes = rx.rx_bytes.0.load(Ordering::Relaxed);
+        let rdrops = rx.replay_drops.load(Ordering::Relaxed);
+        let cdrops = rx.crypto_drops.load(Ordering::Relaxed);
+        // Full encap+decap duplex throughput = 2 * payload bytes per round-trip packet.
+        let gbps = (bytes as f64 * 8.0 * 2.0) / elapsed_secs / 1e9;
+        min_gbps = min_gbps.min(gbps);
+        max_gbps = max_gbps.max(gbps);
+        total_packets += pkts;
+        total_bytes += bytes;
+        total_replay_drops += rdrops;
+        total_crypto_drops += cdrops;
+        per_peer.push(PeerStatsJson {
+            peer_id: rx.peer_id,
+            rx_packets: pkts,
+            rx_bytes: bytes,
+            gbps,
+            replay_drops: rdrops,
+            crypto_drops: cdrops,
+        });
+    }
+
+    let aggregate_mpps = (total_packets as f64) / elapsed_secs / 1e6;
+    let aggregate_gbps = (total_bytes as f64 * 8.0 * 2.0) / elapsed_secs / 1e9;
+    let spread = if min_gbps > 0.0 {
+        max_gbps / min_gbps
+    } else {
+        f64::INFINITY
+    };
+
+    let report = SwarmReportJson {
+        peers: num_peers,
+        workers: num_workers,
+        payload_bytes,
+        batch_size,
+        reorder_depth,
+        replay_window: REPLAY_WINDOW,
+        elapsed_secs,
+        total_packets,
+        total_bytes,
+        aggregate_mpps,
+        aggregate_gbps,
+        min_peer_gbps: min_gbps,
+        max_peer_gbps: max_gbps,
+        peer_spread_ratio: spread,
+        total_replay_drops,
+        total_crypto_drops,
+        nonce_interleave_max_displacement: max_disp,
+        nonce_interleave_duplicates: dup_nonces,
+        nonce_interleave_out_of_window: oow_nonces,
+        per_peer,
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "wgswarm: peers={} workers={} payload={}B batch={} elapsed={:.3}s",
+            report.peers,
+            report.workers,
+            report.payload_bytes,
+            report.batch_size,
+            report.elapsed_secs
+        );
+        println!(
+            "  aggregate: {:.2} Gbps (enc+dec), {:.3} Mpps ({} packets)",
+            report.aggregate_gbps, report.aggregate_mpps, report.total_packets
+        );
+        println!(
+            "  per-peer spread: min={:.2} Gbps max={:.2} Gbps ratio={:.4}x",
+            report.min_peer_gbps, report.max_peer_gbps, report.peer_spread_ratio
+        );
+        println!(
+            "  drops: replay={} crypto={} | nonce-interleave(depth={}): max_disp={} dups={} oow={}",
+            report.total_replay_drops,
+            report.total_crypto_drops,
+            report.reorder_depth,
+            report.nonce_interleave_max_displacement,
+            report.nonce_interleave_duplicates,
+            report.nonce_interleave_out_of_window
+        );
+    }
+
+    if report.total_replay_drops != 0
+        || report.total_crypto_drops != 0
+        || report.nonce_interleave_duplicates != 0
+        || report.nonce_interleave_out_of_window != 0
+    {
+        return Err(format!(
+            "wgswarm integrity failure: replay_drops={} crypto_drops={} dup_nonces={} oow_nonces={}",
+            report.total_replay_drops,
+            report.total_crypto_drops,
+            report.nonce_interleave_duplicates,
+            report.nonce_interleave_out_of_window
+        ));
+    }
+    Ok(())
+}
+
+/// Verify concurrent multi-worker batched nonce reservation + deep reorder
+/// arrival against the 131,008-counter RFC 6479 replay filter.
+///
+/// Returns `(max_displacement, duplicate_rejects, out_of_window_rejects)`.
+fn verify_nonce_interleave(workers: usize, batch: usize, reorder_depth: usize) -> (u64, u64, u64) {
+    let clamped_depth = reorder_depth.min(REPLAY_WINDOW as usize);
+    let counter = Arc::new(AtomicU64::new(0));
+    let batches_per_worker = (clamped_depth / (workers * batch).max(1)).max(4);
+    let barrier = Arc::new(Barrier::new(workers));
+    let mut handles = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let counter = counter.clone();
+        let barrier = barrier.clone();
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            let mut mine = Vec::with_capacity(batches_per_worker * batch);
+            for _ in 0..batches_per_worker {
+                let start = counter.fetch_add(batch as u64, Ordering::Relaxed);
+                for k in 0..batch as u64 {
+                    mine.push(start + k);
+                }
+            }
+            mine
+        }));
+    }
+    let mut arrivals: Vec<u64> = handles
+        .into_iter()
+        .flat_map(|h| h.join().expect("nonce worker"))
+        .collect();
+
+    // Reverse chunks of up to `clamped_depth` (<= REPLAY_WINDOW) to stress
+    // deep multi-queue reordering across the 131,008-counter window.
+    let stride = clamped_depth.max(1);
+    for chunk in arrivals.chunks_mut(stride) {
+        chunk.reverse();
+    }
+
+    let mut filter = ReplayFilter::default();
+    let mut top = 0u64;
+    let mut max_disp = 0u64;
+    let mut dups = 0u64;
+    let mut oow = 0u64;
+    for &c in &arrivals {
+        if c > top {
+            top = c;
+        } else {
+            max_disp = max_disp.max(top - c);
+        }
+        match filter.check_and_update(c) {
+            Ok(()) => {}
+            Err(true) => oow += 1,
+            Err(false) => dups += 1,
+        }
+    }
+    (max_disp, dups, oow)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let res = match args.first().map(String::as_str) {
+        Some("keys") => cmd_keys(&args[1..]),
+        Some("bench") => cmd_bench(&args[1..]),
+        Some("-h" | "--help" | "help") | None => {
+            eprintln!(
+                "wgswarm: multi-peer WireGuard fast-path fleet harness (#19592)\n\
+                 \n  wgswarm keys [--peers N]\n  wgswarm bench [--peers N] [--workers W] [--packets-per-peer P] [--payload-bytes B] [--batch K] [--reorder-depth D] [--json]"
+            );
+            return ExitCode::SUCCESS;
+        }
+        Some(other) => Err(format!("unknown subcommand: {other}")),
+    };
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("wgswarm: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wgswarm_nonce_interleave_deep_reorder_passes_131k_window() {
+        let (max_disp, dups, oow) = verify_nonce_interleave(4, 64, 32_768);
+        assert_eq!(dups, 0, "no duplicate nonces may ever be reserved");
+        assert_eq!(oow, 0, "deep reorder inside 131,008 window must not drop out-of-window");
+        assert!(max_disp > 8_128, "must exercise reorder deeper than legacy 8,128 window");
+        assert!(max_disp <= REPLAY_WINDOW);
+
+        // Oversized reorder_depth (> 131,008) clamps cleanly without false duplicates.
+        let (max_disp2, dups2, oow2) = verify_nonce_interleave(4, 64, 250_000);
+        assert_eq!(dups2, 0, "clamped oversized reorder_depth must report zero duplicates");
+        assert_eq!(oow2, 0, "clamped oversized reorder_depth must stay within 131,008 window");
+        assert!(max_disp2 <= REPLAY_WINDOW);
+    }
+
+    #[test]
+    fn wgswarm_handshake_pair_roundtrips_direct_aead() {
+        let (ipriv, _ipub) = gen_keypair();
+        let (rpriv, rpub) = gen_keypair();
+        let (c1, c2) = handshake_pair(&ipriv, &rpriv, &rpub);
+        let init_aead = crypto::DirectAeadPair::new(&c1, &c2);
+        let resp_aead = crypto::DirectAeadPair::new(&c2, &c1);
+        let mut buf = [0u8; 64 + crypto::AEAD_TAG_LEN];
+        buf[..64].copy_from_slice(&[0x33u8; 64]);
+        let n = init_aead.seal_in_place_with_tag(7, &mut buf, 64).unwrap();
+        assert_eq!(n, 64 + crypto::AEAD_TAG_LEN);
+        let m = resp_aead.open_in_place(7, &mut buf[..n]).unwrap();
+        assert_eq!(m, 64);
+        assert_eq!(&buf[..64], &[0x33u8; 64]);
+    }
+}

@@ -8,6 +8,7 @@
 // former inline module modulo a uniform 4-space dedent.
 
 use super::*;
+use snow::Builder;
 use std::str::FromStr;
 use std::sync::atomic::Ordering;
 
@@ -419,7 +420,7 @@ fn install_session_same_peer_same_local_index_is_collision() {
     let err = engine.install_session(&peer_pub, s2).unwrap_err();
     assert_eq!(err, InstallSessionError::LocalIndexCollision);
     // The original session must still be the demux target.
-    let by_index = engine.sessions_by_local_index.read().unwrap();
+    let by_index = engine.sessions_by_local_index.load();
     assert_eq!(
         Arc::as_ptr(by_index.get(&0xaaaa_0001).unwrap()),
         s1_ptr,
@@ -468,7 +469,7 @@ fn install_session_fresh_index_rekey_preserves_previous_demux() {
     let s2 = make_session_for(&engine, peer_pub, &peer_engine, 0xaaaa_0002, 3);
     let s2_ptr = Arc::as_ptr(&s2);
     engine.install_session(&peer_pub, s2).unwrap();
-    let by_index = engine.sessions_by_local_index.read().unwrap();
+    let by_index = engine.sessions_by_local_index.load();
     // New session is demuxable on the new index.
     assert_eq!(Arc::as_ptr(by_index.get(&0xaaaa_0002).unwrap()), s2_ptr);
     // Old session is still demuxable on the old index (rotated
@@ -513,7 +514,7 @@ fn install_session_second_rekey_evicts_dropped_session() {
     engine.install_session(&peer_pub, s2).unwrap();
     let s3 = make_session_for(&engine, peer_pub, &peer_engine, 0xaaaa_0003, 4);
     engine.install_session(&peer_pub, s3).unwrap();
-    let by_index = engine.sessions_by_local_index.read().unwrap();
+    let by_index = engine.sessions_by_local_index.load();
     assert!(
         by_index.get(&0xaaaa_0001).is_none(),
         "s1 must be evicted from demux after second rotation drops it"
@@ -584,7 +585,7 @@ fn install_session_rejects_local_index_collision_across_peers() {
     let err = engine.install_session(&peer_b_pub, sb).unwrap_err();
     assert_eq!(err, InstallSessionError::LocalIndexCollision);
     // Peer A's session must still be the one in the demux map.
-    let by_index = engine.sessions_by_local_index.read().unwrap();
+    let by_index = engine.sessions_by_local_index.load();
     assert_eq!(
         Arc::as_ptr(by_index.get(&0x1234_5678).unwrap()),
         sa_ptr,
@@ -692,14 +693,14 @@ fn reconcile_peers_drains_dropped_peer_sessions_from_demux() {
     engine.install_session(&peer_pub, s2).unwrap();
     // Both indices must be in the demux pre-reconcile.
     {
-        let by_index = engine.sessions_by_local_index.read().unwrap();
+        let by_index = engine.sessions_by_local_index.load();
         assert!(by_index.contains_key(&0xaaaa_0001));
         assert!(by_index.contains_key(&0xaaaa_0002));
     }
     // Reconcile with the peer removed.
     engine.reconcile_peers(&[]);
     // Both demux entries must now be gone — the leak is fixed.
-    let by_index = engine.sessions_by_local_index.read().unwrap();
+    let by_index = engine.sessions_by_local_index.load();
     assert!(
         !by_index.contains_key(&0xaaaa_0001),
         "dropped peer's `previous` session must be drained from demux"
@@ -781,7 +782,7 @@ fn reconcile_peers_leaves_kept_peer_sessions_intact() {
         allowed_ips: vec![ipnet::IpNet::from_str("10.0.1.0/24").unwrap()],
         preshared_key: [0u8; 32].into(),
     }]);
-    let by_index = engine.sessions_by_local_index.read().unwrap();
+    let by_index = engine.sessions_by_local_index.load();
     assert!(
         !by_index.contains_key(&0xaaaa_0001),
         "peer A's session must be drained"
@@ -1336,7 +1337,7 @@ fn assert_no_orphan_demux_entries(engine: &WgEngine, cfg_with_peer: &[WgPeerConf
     engine.reconcile_peers(cfg_with_peer);
     let table = engine.load_table();
     {
-        let by_index = engine.sessions_by_local_index.read().unwrap();
+        let by_index = engine.sessions_by_local_index.load();
         for (local_index, session) in by_index.iter() {
             assert!(
                 table.peer_index_by_pubkey.contains_key(&session.peer_pubkey),
@@ -1349,7 +1350,7 @@ fn assert_no_orphan_demux_entries(engine: &WgEngine, cfg_with_peer: &[WgPeerConf
     // path must remove every session belonging to that peer; any
     // surviving entry would prove the orphan slipped through.
     engine.reconcile_peers(&[]);
-    let by_index = engine.sessions_by_local_index.read().unwrap();
+    let by_index = engine.sessions_by_local_index.load();
     assert!(
         by_index.is_empty(),
         "after removing the only peer, no demux entries should remain; \
@@ -1413,7 +1414,7 @@ fn orphan_demux_sweep_does_not_self_deadlock_6952() {
     // this the sweep never reaches the write and the test would pass on the
     // reverted code — a green that proves nothing.
     assert_eq!(
-        engine.sessions_by_local_index.read().unwrap().len(),
+        engine.sessions_by_local_index.load().len(),
         1,
         "precondition: the peer must own a live demux entry, or the sweep \
          never takes the write lock this test exists to cross"
@@ -1719,7 +1720,7 @@ fn session_tx_counter(engine: &WgEngine, pubkey: &[u8; 32]) -> u64 {
     let table = engine.load_table();
     let idx = *table.peer_index_by_pubkey.get(pubkey).unwrap();
     let peer = table.peers[idx as usize].peer.clone();
-    let cur = peer.current.read().unwrap().clone().unwrap();
+    let cur = peer.current.load_full().unwrap();
     cur.tx_counter.load(Ordering::Relaxed)
 }
 
@@ -3224,4 +3225,352 @@ fn expired_concurrent_peer_pmtu_notes_keep_minimum_17774() {
     for worker in workers {
         worker.join().expect("expired PMTU note writer must not panic");
     }
+}
+
+
+// === #19592 WireGuard high-throughput parity tests ===
+
+#[test]
+fn replay_window_131008_exact_boundary_end_to_end_19592() {
+    use super::super::session::{REPLAY_WINDOW, SessionRole};
+    assert_eq!(REPLAY_WINDOW, 131_008);
+
+    let (a_priv, a_pub) = keypair();
+    let (b_priv, b_pub) = keypair();
+    let eng_a = WgEngine::new(WgEngineConfig {
+        local_private_key: a_priv.into(),
+        listen_port: 51820,
+        peers: vec![WgPeerConfig {
+            pubkey: b_pub,
+            endpoint: None,
+            endpoint_host: None,
+            persistent_keepalive: 0,
+            allowed_ips: vec!["10.0.0.0/8".parse().unwrap()],
+            preshared_key: [0u8; 32].into(),
+        }],
+    });
+    let eng_b = WgEngine::new(WgEngineConfig {
+        local_private_key: b_priv.into(),
+        listen_port: 51821,
+        peers: vec![WgPeerConfig {
+            pubkey: a_pub,
+            endpoint: None,
+            endpoint_host: None,
+            persistent_keepalive: 0,
+            allowed_ips: vec!["10.0.0.0/8".parse().unwrap()],
+            preshared_key: [0u8; 32].into(),
+        }],
+    });
+
+    let k_ab = [0x42u8; 32];
+    let k_ba = [0x24u8; 32];
+    let sa = eng_a
+        .install_raw_session(&b_pub, &k_ab, &k_ba, 0x1111, 0x2222, SessionRole::Initiator)
+        .unwrap();
+    let sb = eng_b
+        .install_raw_session(&a_pub, &k_ba, &k_ab, 0x2222, 0x1111, SessionRole::Initiator)
+        .unwrap();
+
+    let inner = [
+        0x45, 0x00, 0x00, 0x1c, 0x00, 0x01, 0x00, 0x00, 64, 17, 0, 0, 10, 1, 2, 3, 10, 4, 5, 6,
+        0x12, 0x34, 0x56, 0x78, 0x00, 0x08, 0x00, 0x00,
+    ];
+    let build_at = |counter: u64| -> Vec<u8> {
+        let padded = super::super::pad_to_16(inner.len());
+        let mut wire = vec![0u8; WG_DATA_HEADER_LEN + padded + POLY1305_TAG_LEN];
+        super::super::framing::encode_data_header(&mut wire, sa.peer_index, counter).unwrap();
+        let n = sa
+            .encrypt_payload(counter, &inner, padded, &mut wire[WG_DATA_HEADER_LEN..])
+            .unwrap();
+        wire.truncate(WG_DATA_HEADER_LEN + n);
+        wire
+    };
+
+    let mut plain = [0u8; 256];
+    const HIGH: u64 = 250_000;
+    let w_high = build_at(HIGH);
+    let out = eng_b.try_decap(&w_high, &mut plain).expect("accept high");
+    assert_eq!(&plain[..out.len], &inner[..]);
+    assert_eq!(sb.highest_counter.load(Ordering::Relaxed), HIGH);
+
+    // Ages beyond old 8,128 window and up to exact 131,008 edge MUST accept.
+    for age in [8_129u64, 65_536, REPLAY_WINDOW] {
+        let w = build_at(HIGH - age);
+        let out = eng_b
+            .try_decap(&w, &mut plain)
+            .unwrap_or_else(|e| panic!("age {age} within 131,008 window must accept, got {e:?}"));
+        assert_eq!(&plain[..out.len], &inner[..]);
+        // Replaying the same counter MUST reject as ReplayDuplicate.
+        assert_eq!(
+            eng_b.try_decap(&w, &mut plain).unwrap_err(),
+            DecapError::ReplayDuplicate
+        );
+    }
+
+    // Age 131,009 (one past window) MUST reject via lock-free pre-AEAD precheck.
+    assert!(sb.definitely_out_of_window(HIGH - (REPLAY_WINDOW + 1)));
+    let w_old = build_at(HIGH - (REPLAY_WINDOW + 1));
+    assert_eq!(
+        eng_b.try_decap(&w_old, &mut plain).unwrap_err(),
+        DecapError::ReplayOutOfWindow
+    );
+}
+
+#[test]
+fn simd_direct_vs_snow_default_wire_compatibility_19592() {
+    use snow::resolvers::DefaultResolver;
+    let (init_priv, init_pub) = keypair();
+    let (resp_priv, resp_pub) = keypair();
+    let psk = [0x77u8; 32];
+
+    // Initiator uses production WgEngine (ring SIMD + DirectAeadPair).
+    let init_engine = WgEngine::new(WgEngineConfig {
+        local_private_key: init_priv.into(),
+        listen_port: 51820,
+        peers: vec![WgPeerConfig {
+            pubkey: resp_pub,
+            endpoint: None,
+            endpoint_host: None,
+            persistent_keepalive: 0,
+            allowed_ips: vec!["10.0.0.0/8".parse().unwrap()],
+            preshared_key: psk.into(),
+        }],
+    });
+
+    // Responder uses pure-Rust snow DefaultResolver directly to prove bit-for-bit
+    // wire interoperability between ring SIMD DirectAeadPair and stock snow.
+    let mut msg1 = [0u8; super::super::WG_MSG_INIT_LEN];
+    let init_idx = init_engine.create_initiation(&resp_pub, &mut msg1).unwrap();
+    let parsed1 = super::super::handshake::parse_initiation(&msg1, &resp_pub).unwrap();
+
+    let mut resp_hs = snow::Builder::with_resolver(
+        WG_NOISE_PATTERN.parse().unwrap(),
+        Box::new(DefaultResolver),
+    )
+    .prologue(WG_PROTOCOL_ID_BYTES)
+    .unwrap()
+    .local_private_key(&resp_priv)
+    .unwrap()
+    .psk(2, &psk)
+    .unwrap()
+    .build_responder()
+    .unwrap();
+    let mut ts = [0u8; 12];
+    resp_hs.read_message(parsed1.noise_body, &mut ts).unwrap();
+    let mut resp_body = [0u8; 48];
+    let n2 = resp_hs.write_message(&[], &mut resp_body).unwrap();
+    assert_eq!(n2, 48);
+    let resp_idx = 0x55aa_1234u32;
+    let mut msg2 = [0u8; super::super::WG_MSG_RESPONSE_LEN];
+    super::super::handshake::build_response(&mut msg2, resp_idx, init_idx, &resp_body, &init_pub)
+        .unwrap();
+    let resp_xport = resp_hs.into_stateless_transport_mode().unwrap();
+
+    // Initiator completes handshake into SessionTransport::Direct.
+    init_engine.consume_response(&msg2).unwrap();
+
+    // 1. Batched encap on DirectAeadPair -> decrypt on stock pure-Rust snow!
+    let pkt0 = [
+        0x45, 0x00, 0x00, 0x20, 0, 1, 0, 0, 64, 17, 0, 0, 10, 1, 0, 1, 10, 2, 0, 1, 1, 2, 3, 4,
+        0, 12, 0, 0, 0xde, 0xad, 0xbe, 0xef,
+    ];
+    let pkt1 = [
+        0x45, 0x00, 0x00, 0x1c, 0, 2, 0, 0, 64, 17, 0, 0, 10, 1, 0, 2, 10, 2, 0, 2, 5, 6, 7, 8,
+        0, 8, 0, 0,
+    ];
+    let mut out0 = [0u8; 256];
+    let mut out1 = [0u8; 256];
+    let mut outs: [&mut [u8]; 2] = [&mut out0, &mut out1];
+    let mut outcomes = [EncapOutcome {
+        len: 0,
+        receiver_index: 0,
+        counter: 0,
+        is_keepalive: false,
+        inner_len: 0,
+    }; 2];
+    let count = init_engine
+        .try_encap_batch_into(
+            &resp_pub,
+            &[&pkt0[..], &pkt1[..]],
+            &mut outs,
+            PADDED_PLAINTEXT_MAX,
+            &mut outcomes,
+        )
+        .expect("batched encap");
+    assert_eq!(count, 2);
+    assert_eq!(outcomes[0].counter, 0);
+    assert_eq!(outcomes[1].counter, 1);
+
+    let mut plain = [0u8; 256];
+    for (idx, (wire_buf, expected)) in [
+        (&out0[..outcomes[0].len], &pkt0[..]),
+        (&out1[..outcomes[1].len], &pkt1[..]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let hdr = parse_data_header(wire_buf).unwrap();
+        assert_eq!(hdr.receiver_index, resp_idx);
+        assert_eq!(hdr.counter, idx as u64);
+        let n = resp_xport
+            .read_message(hdr.counter, hdr.ciphertext, &mut plain)
+            .expect("pure-Rust snow must decrypt DirectAeadPair ciphertext");
+        assert_eq!(&plain[..expected.len()], expected);
+        assert!(plain[expected.len()..n].iter().all(|&b| b == 0));
+    }
+
+    // 2. Pure-Rust snow encrypts -> DirectAeadPair decrypts via try_decap_batch_into
+    //    AND try_decap_in_place!
+    let mut w_rev0 = [0u8; 256];
+    let mut w_rev1 = [0u8; 256];
+    encode_data_header(&mut w_rev0, init_idx, 10).unwrap();
+    let n_r0 = resp_xport
+        .write_message(10, &pkt0, &mut w_rev0[WG_DATA_HEADER_LEN..])
+        .unwrap();
+    encode_data_header(&mut w_rev1, init_idx, 11).unwrap();
+    let n_r1 = resp_xport
+        .write_message(11, &pkt0, &mut w_rev1[WG_DATA_HEADER_LEN..])
+        .unwrap();
+
+    // Batched decap of record 0
+    let mut d0 = [0u8; 256];
+    let mut d_outs: [&mut [u8]; 1] = [&mut d0];
+    let mut d_res = [Err(DecapError::MalformedHeader)];
+    assert_eq!(
+        init_engine.try_decap_batch_into(
+            &[&w_rev0[..WG_DATA_HEADER_LEN + n_r0]],
+            &mut d_outs,
+            &mut d_res
+        ),
+        1
+    );
+    let dec0 = d_res[0].as_ref().expect("batched decap succeeds");
+    assert_eq!(dec0.peer_pubkey, resp_pub);
+    assert_eq!(&d0[..dec0.len], &pkt0[..]);
+
+    // Zero-copy in-place decap of record 1
+    let mut in_place_buf = w_rev1[..WG_DATA_HEADER_LEN + n_r1].to_vec();
+    let dec1 = init_engine
+        .try_decap_in_place(&mut in_place_buf)
+        .expect("in-place decap succeeds");
+    assert_eq!(dec1.peer_pubkey, resp_pub);
+    assert_eq!(
+        &in_place_buf[WG_DATA_HEADER_LEN..WG_DATA_HEADER_LEN + dec1.len],
+        &pkt0[..]
+    );
+
+    // Tampered in-place record fails and zeroes payload region.
+    let mut bad_buf = w_rev1[..WG_DATA_HEADER_LEN + n_r1].to_vec();
+    bad_buf[WG_DATA_HEADER_LEN] ^= 0xff;
+    assert_eq!(
+        init_engine.try_decap_in_place(&mut bad_buf).unwrap_err(),
+        DecapError::CryptoFailed
+    );
+    assert!(
+        bad_buf[WG_DATA_HEADER_LEN..].iter().all(|&b| b == 0),
+        "failed in-place decap must zeroize payload"
+    );
+}
+
+#[test]
+fn lock_free_demux_and_endpoint_index_concurrent_stress_19592() {
+    let _serial = wg_engine_test_serial();
+    use super::super::session::SessionRole;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let (a_priv, a_pub) = keypair();
+    let (b_priv, b_pub) = keypair();
+    let ep0: SocketAddr = "198.51.100.1:51820".parse().unwrap();
+    let ep1: SocketAddr = "198.51.100.2:51820".parse().unwrap();
+
+    let eng_a = Arc::new(WgEngine::new(WgEngineConfig {
+        local_private_key: a_priv.into(),
+        listen_port: 51820,
+        peers: vec![WgPeerConfig {
+            pubkey: b_pub,
+            endpoint: Some(ep0),
+            endpoint_host: None,
+            persistent_keepalive: 0,
+            allowed_ips: vec!["10.0.0.0/8".parse().unwrap()],
+            preshared_key: [0u8; 32].into(),
+        }],
+    }));
+    let eng_b = Arc::new(WgEngine::new(WgEngineConfig {
+        local_private_key: b_priv.into(),
+        listen_port: 51821,
+        peers: vec![WgPeerConfig {
+            pubkey: a_pub,
+            endpoint: Some(ep1),
+            endpoint_host: None,
+            persistent_keepalive: 0,
+            allowed_ips: vec!["10.0.0.0/8".parse().unwrap()],
+            preshared_key: [0u8; 32].into(),
+        }],
+    }));
+
+    let k_ab = [0x11u8; 32];
+    let k_ba = [0x22u8; 32];
+    eng_a
+        .install_raw_session(&b_pub, &k_ab, &k_ba, 100, 200, SessionRole::Initiator)
+        .unwrap();
+    eng_b
+        .install_raw_session(&a_pub, &k_ba, &k_ab, 200, 100, SessionRole::Initiator)
+        .unwrap();
+    eng_a.note_peer_pmtu(&b_pub, 1400, false, 1500, 1_000);
+
+    const WORKERS: usize = 6;
+    let stop = Arc::new(AtomicBool::new(false));
+    let start = Arc::new(Barrier::new(WORKERS + 1));
+    let mut handles = Vec::with_capacity(WORKERS);
+    for w in 0..WORKERS {
+        let a = eng_a.clone();
+        let b = eng_b.clone();
+        let stop = stop.clone();
+        let start = start.clone();
+        handles.push(thread::spawn(move || {
+            let inner = [
+                0x45, 0x00, 0x00, 0x20, 0, w as u8, 0, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2,
+                0, 1, 0, 2, 0, 12, 0, 0, 1, 2, 3, 4,
+            ];
+            let mut wire = [0u8; 256];
+            let mut plain = [0u8; 256];
+            let mut ok = 0u64;
+            start.wait();
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok(enc) = a.try_encap(&b_pub, &inner, &mut wire) {
+                    if let Ok(dec) = b.try_decap(&wire[..enc.len], &mut plain) {
+                        assert_eq!(&plain[..dec.len], &inner[..]);
+                        ok += 1;
+                    }
+                }
+                let _ = a.learned_pmtu_for_endpoint_ip(ep0.ip(), 2_000);
+                let _ = a.peer_for_endpoint_ip_port(ep1.ip(), ep1.port());
+            }
+            ok
+        }));
+    }
+
+    start.wait();
+    for round in 0..200u32 {
+        let ep = if round % 2 == 0 { ep1 } else { ep0 };
+        eng_a.adopt_live_endpoint(&b_pub, ep);
+        // Also exercise lock-free demux table swaps on eng_b without dropping
+        // the active keypair (alternate installing a responder next keypair).
+        let _ = eng_b.install_raw_session(
+            &a_pub,
+            &k_ba,
+            &k_ab,
+            10_000 + round,
+            20_000 + round,
+            SessionRole::Responder,
+        );
+    }
+    stop.store(true, Ordering::Relaxed);
+    let total_ok: u64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
+    assert!(
+        total_ok > 0,
+        "concurrent lock-free encap/decap workers must make forward progress under live swaps"
+    );
 }

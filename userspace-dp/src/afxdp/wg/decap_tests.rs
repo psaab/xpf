@@ -4757,3 +4757,131 @@ fn wg_same_port_cross_family_only_when_no_same_family_listener_15123() {
     );
     assert_eq!(&decapped.frame[14..], &inner[..]);
 }
+
+
+/// #19592: replayed transport packets (both in-window duplicates and
+/// out-of-window stale counters) MUST NEVER roam a peer's observed endpoint.
+#[test]
+fn replayed_packet_never_roams_peer_endpoint_19592() {
+    let allowed: Vec<ipnet::IpNet> = vec!["10.123.0.0/24".parse().unwrap()];
+    let (init, resp, init_pub, resp_pub) = established_pair(allowed.clone(), allowed);
+    let resp = std::sync::Arc::new(resp);
+    let mut forwarding = build_forwarding_state(&wg_outer_mtu_snapshot());
+    let id = *forwarding.wg_engines.keys().next().expect("wg tunnel");
+    forwarding.wg_engines.insert(id, resp.clone());
+
+    let scratch = WgWorkerScratch::new(4096);
+    let inner = inner_v4([10, 123, 0, 5], [10, 0, 61, 102]);
+    let mut wire = vec![0u8; 2048];
+    let enc = init.try_encap(&resp_pub, &inner, &mut wire).expect("encap");
+    let captured = wire[..enc.len].to_vec();
+
+    // 1. Authentic first arrival from genuine peer endpoint A: decaps and records A.
+    let frame_a = outer_frame(&captured, WG_PORT);
+    let dec = super::decap::try_wg_decap_from_frame(
+        &frame_a,
+        outer_meta(frame_a.len()),
+        &forwarding,
+        &scratch,
+    )
+    .expect("first authentic packet must decap");
+    assert_eq!(dec.peer_pubkey, init_pub);
+    let observed_a = resp
+        .take_worker_observed_endpoint(&init_pub)
+        .expect("authentic packet records peer endpoint");
+    assert_eq!(
+        observed_a,
+        std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 7)),
+            51820
+        )
+    );
+
+    // 2. Replay the EXACT captured ciphertext from a spoofed outer IP/port B.
+    let mut frame_b = outer_frame(&captured, WG_PORT);
+    // Rewrite outer IPv4 src (bytes 14+12..14+16) and UDP src port (bytes 34..36).
+    frame_b[26..30].copy_from_slice(&[198, 51, 100, 99]);
+    frame_b[34..36].copy_from_slice(&44444u16.to_be_bytes());
+    let replays_before = resp
+        .counters()
+        .decap_drops_replay
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        super::decap::try_wg_decap_from_frame(
+            &frame_b,
+            outer_meta(frame_b.len()),
+            &forwarding,
+            &scratch,
+        )
+        .is_none(),
+        "replayed packet from spoofed endpoint B must be rejected"
+    );
+    assert_eq!(
+        resp.counters()
+            .decap_drops_replay
+            .load(std::sync::atomic::Ordering::Relaxed),
+        replays_before + 1,
+        "replayed packet must bump decap_drops_replay"
+    );
+    assert_eq!(
+        resp.take_worker_observed_endpoint(&init_pub),
+        None,
+        "replayed packet MUST NEVER roam peer endpoint to spoofed source B"
+    );
+
+    // 3. Advance the session past REPLAY_WINDOW (131,008), then replay a stale
+    //    out-of-window packet from spoofed endpoint C -> MUST reject via
+    //    lock-free atomic precheck and MUST NEVER roam to C.
+    let init_session = init
+        .peer_arc(&resp_pub)
+        .unwrap()
+        .current
+        .load_full()
+        .expect("init session");
+    let high_counter = super::session::REPLAY_WINDOW + 100;
+    init_session
+        .tx_counter
+        .store(high_counter, std::sync::atomic::Ordering::Relaxed);
+    let enc_high = init
+        .try_encap(&resp_pub, &inner, &mut wire)
+        .expect("encap high counter");
+    let frame_high = outer_frame(&wire[..enc_high.len], WG_PORT);
+    super::decap::try_wg_decap_from_frame(
+        &frame_high,
+        outer_meta(frame_high.len()),
+        &forwarding,
+        &scratch,
+    )
+    .expect("authentic high counter must decap");
+    let _ = resp.take_worker_observed_endpoint(&init_pub);
+
+    let mut frame_c = outer_frame(&captured, WG_PORT);
+    frame_c[26..30].copy_from_slice(&[198, 51, 100, 77]);
+    frame_c[34..36].copy_from_slice(&55555u16.to_be_bytes());
+    let replays_before_oow = resp
+        .counters()
+        .decap_drops_replay
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        super::decap::try_wg_decap_from_frame(
+            &frame_c,
+            outer_meta(frame_c.len()),
+            &forwarding,
+            &scratch,
+        )
+        .is_none(),
+        "out-of-window stale packet from spoofed endpoint C must be rejected"
+    );
+    assert_eq!(
+        resp.counters()
+            .decap_drops_replay
+            .load(std::sync::atomic::Ordering::Relaxed),
+        replays_before_oow + 1,
+        "out-of-window stale packet must bump decap_drops_replay"
+    );
+    assert_eq!(
+        resp.take_worker_observed_endpoint(&init_pub),
+        None,
+        "out-of-window stale packet MUST NEVER roam peer endpoint to spoofed source C"
+    );
+}

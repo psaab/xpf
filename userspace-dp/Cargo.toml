@@ -25,7 +25,12 @@ smallvec = "1.13"
 # snow provides Noise IK with explicit state machine and no hidden
 # output queues. The transitive crypto set includes
 # chacha20poly1305/curve25519-dalek/blake2 and ring.
-snow = "0.10"
+snow = { version = "0.10", features = ["risky-raw-split"] }
+# WireGuard #19592: hardware-accelerated AVX2/AVX-512/NEON ChaCha20-Poly1305
+# transport AEAD (BoringSSL asm via ring::aead::LessSafeKey). Already locked
+# in Cargo.lock at 0.17.14 as a transitive dep of snow — promoting it to a
+# direct dep adds zero new crates or version changes.
+ring = "0.17"
 # WireGuard S1 (#1709): on-wire handshake framing + TAI64N. blake2 backs
 # the MAC1 keyed-BLAKE2s-128 over HASH("mac1----"||recipient_pub) and the
 # WG construction-hash KAT vectors; curve25519-dalek derives the engine's
@@ -143,4 +148,11 @@ harness = false
 # Perf #14300: SessionKey derived vs manual single-write hash cost.
 [[bench]]
 name = "session_key_hash"
+harness = false
+
+# #19592: WireGuard fast-path parity microbenchmark — pure-Rust vs ring SIMD
+# ChaCha20-Poly1305, RwLock vs ArcSwap demux contention, per-packet CAS vs
+# batched nonce reservation, and double-Mutex vs atomic replay precheck.
+[[bench]]
+name = "wg_fastpath"
 harness = false

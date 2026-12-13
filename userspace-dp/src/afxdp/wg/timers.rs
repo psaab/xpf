@@ -106,6 +106,7 @@ impl WgEngine {
     /// per-engine in S2a) so a rekey edge armed by peer B's stale session
     /// drives B's attempt, not a lower-sorted peer A's. No-op if the peer is
     /// not in the current table.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn request_rekey(&self, peer_pubkey: &[u8; 32]) {
         if let Some(peer) = self.peer_arc(peer_pubkey) {
@@ -129,7 +130,7 @@ impl WgEngine {
     /// plan review, Codex r2 C1). Slow path.
     pub(crate) fn current_session_local_index(&self, pubkey: &[u8; 32]) -> Option<u32> {
         let peer = self.peer_arc(pubkey)?;
-        let cur = peer.current.read().unwrap_or_else(|e| e.into_inner());
+        let cur = peer.current.load();
         cur.as_ref().map(|s| s.local_index)
     }
 
@@ -142,7 +143,7 @@ impl WgEngine {
         let Some(peer) = self.peer_arc(pubkey) else {
             return false;
         };
-        let cur = peer.current.read().unwrap_or_else(|e| e.into_inner());
+        let cur = peer.current.load();
         matches!(
             cur.as_ref(),
             Some(s) if s.usable_at(now_ns)
@@ -211,27 +212,25 @@ impl WgEngine {
         for entry in table.peers.iter() {
             let peer = &entry.peer;
             for slot in [&peer.current, &peer.previous, &peer.next] {
-                let mut guard = slot.write().unwrap_or_else(|e| e.into_inner());
-                if let Some(session) = guard.as_ref() {
-                    if session.expired_at(now_ns) {
-                        dropped_indices.push(session.local_index);
-                        *guard = None;
-                    }
+                let expired_idx = slot
+                    .load()
+                    .as_ref()
+                    .filter(|session| session.expired_at(now_ns))
+                    .map(|session| session.local_index);
+                if let Some(li) = expired_idx {
+                    dropped_indices.push(li);
+                    slot.store(None);
                 }
             }
         }
         if dropped_indices.is_empty() {
             return 0;
         }
-        {
-            let mut by_index = self
-                .sessions_by_local_index
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+        self.update_sessions_locked(|by_index| {
             for li in &dropped_indices {
                 by_index.remove(li);
             }
-        }
+        });
         for _ in &dropped_indices {
             WgCounters::bump(&self.counters().sessions_expired);
         }

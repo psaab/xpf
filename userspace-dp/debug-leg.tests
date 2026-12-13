@@ -2727,7 +2727,10 @@ xpf-userspace-dp	afxdp::wg::poison_tests::expire_sessions_recovers_poisoned_reco
 xpf-userspace-dp	afxdp::wg::poison_tests::install_session_recovers_poisoned_demux_map_6422
 xpf-userspace-dp	afxdp::wg::poison_tests::install_session_recovers_poisoned_reconcile_lock_6422
 xpf-userspace-dp	afxdp::wg::scratch::scratch_tests::sizes_match_max_frame
+xpf-userspace-dp	afxdp::wg::session::session_tests::atomic_precheck_tracks_highest_counter_lock_free_19592
 xpf-userspace-dp	afxdp::wg::session::session_tests::concurrent_reserve_at_ceiling_grants_one_tail_then_refuses
+xpf-userspace-dp	afxdp::wg::session::session_tests::concurrent_reserve_counter_batch_at_ceiling_never_wraps_19592
+xpf-userspace-dp	afxdp::wg::session::session_tests::concurrent_reserve_counter_batch_is_disjoint_and_bounded_19592
 xpf-userspace-dp	afxdp::wg::session::session_tests::concurrent_reserve_next_counter_reserves_contiguous_unique_range
 xpf-userspace-dp	afxdp::wg::session::session_tests::exact_repeat_rejects
 xpf-userspace-dp	afxdp::wg::session::session_tests::gap_fill_in_window_accepts
@@ -2738,9 +2741,11 @@ xpf-userspace-dp	afxdp::wg::session::session_tests::precheck_out_of_window_match
 xpf-userspace-dp	afxdp::wg::session::session_tests::reject_after_messages_constant_matches_wireguard_spec
 xpf-userspace-dp	afxdp::wg::session::session_tests::replayed_counter_rejected_at_every_age
 xpf-userspace-dp	afxdp::wg::session::session_tests::ring_preserves_in_window_bit_across_blocks
+xpf-userspace-dp	afxdp::wg::session::session_tests::safe_tx_batch_max_respects_replay_window_and_slow_reserve_19592
 xpf-userspace-dp	afxdp::wg::session::session_tests::timer_constants_match_wireguard_spec
 xpf-userspace-dp	afxdp::wg::session::session_tests::tx_counter_stops_at_reject_after_messages_without_advancing
 xpf-userspace-dp	afxdp::wg::session::session_tests::unseen_counters_within_reference_window_accepted
+xpf-userspace-dp	afxdp::wg::session::session_tests::wg_session_hot_fields_are_cache_line_isolated_19592
 xpf-userspace-dp	afxdp::wg::session::session_tests::window_edge_repeat
 xpf-userspace-dp	afxdp::wg::session::session_tests::wrap_accept_after_forward_clear
 xpf-userspace-dp	afxdp::wg::tests::encap_unknown_peer_returns_error_not_random_session

@@ -24,6 +24,7 @@ use super::tai64n::TAI64N_LEN;
 use super::{WG_KEY_LEN, WG_MSG_INIT_LEN, WG_MSG_RESPONSE_LEN};
 use snow::HandshakeState;
 use std::sync::Arc;
+use zeroize::Zeroizing;
 
 /// Errors that can fail the slow-path WG handshake build / consume.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,7 +208,7 @@ impl WgEngine {
         if self.peer_arc(&peer_pubkey).is_none() {
             return Err(HandshakeError::UnknownPeer);
         }
-        let by_index = self.sessions_by_local_index.read().unwrap_or_else(|e| e.into_inner());
+        let by_index = self.sessions_by_local_index.load();
         let mut pending = self.pending.write().unwrap_or_else(|e| e.into_inner());
         let mut by_peer = self.pending_by_peer.write().unwrap_or_else(|e| e.into_inner());
 
@@ -529,17 +530,22 @@ impl WgEngine {
             }
             return Err(HandshakeError::Crypto);
         }
-        let transport = match state.into_stateless_transport_mode() {
-            Ok(t) => t,
-            Err(_) => {
-                // Unreachable after a successful msg2 read; clear the
-                // reservation rather than leak it.
-                self.clear_reservation_locked(local_index, &peer_pubkey);
-                return Err(HandshakeError::Crypto);
-            }
-        };
-        let session = Arc::new(WgSession::new_with_role(
-            transport,
+        if !state.is_handshake_finished() {
+            // Unreachable after a successful msg2 read; clear the
+            // reservation rather than leak it.
+            self.clear_reservation_locked(local_index, &peer_pubkey);
+            return Err(HandshakeError::Crypto);
+        }
+        // #19592: extract raw split keys into pre-expanded ring SIMD
+        // LessSafeKey transport (single-copy seal, zero virtual dispatch,
+        // zero-copy in-place open). Temporary raw key copies are zeroized on
+        // drop.
+        let (c1, c2) = state.dangerously_get_raw_split();
+        let send_key = Zeroizing::new(c1);
+        let recv_key = Zeroizing::new(c2);
+        let session = Arc::new(WgSession::new_from_raw_keys(
+            &send_key,
+            &recv_key,
             local_index,
             parsed.sender_index,
             peer_pubkey,
@@ -689,15 +695,17 @@ impl WgEngine {
         }
 
         // The handshake is complete on our side after writing msg2.
-        let transport = match state.into_stateless_transport_mode() {
-            Ok(t) => t,
-            Err(_) => {
-                self.clear_reservation_locked(local_index, &peer_pubkey);
-                return Err(HandshakeError::Crypto);
-            }
-        };
-        let session = Arc::new(WgSession::new_with_role(
-            transport,
+        if !state.is_handshake_finished() {
+            self.clear_reservation_locked(local_index, &peer_pubkey);
+            return Err(HandshakeError::Crypto);
+        }
+        // #19592: responder sends with c2 and receives with c1.
+        let (c1, c2) = state.dangerously_get_raw_split();
+        let send_key = Zeroizing::new(c2);
+        let recv_key = Zeroizing::new(c1);
+        let session = Arc::new(WgSession::new_from_raw_keys(
+            &send_key,
+            &recv_key,
             local_index,
             peer_sender_index,
             peer_pubkey,

@@ -1225,6 +1225,7 @@ dependencies = [
  "libbpf-sys",
  "libc",
  "proptest",
+ "ring",
  "rustc-hash",
  "serde",
  "serde_json",

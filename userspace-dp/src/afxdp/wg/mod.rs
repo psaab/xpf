@@ -84,6 +84,9 @@ pub(crate) mod decap;
 // initiator-side cookie-reply CONSUME (parse + re-initiate with a real
 // MAC2) is PR-B; the inbound type-3 arm stays drop-only here.
 pub(crate) mod cookie;
+// #19592: hardware-accelerated SIMD ChaCha20-Poly1305 transport & Noise cipher
+// resolver backed by ring::aead::LessSafeKey (BoringSSL AVX2/NEON asm).
+pub(crate) mod crypto;
 pub(crate) mod dscp;
 pub(crate) mod endpoint_resolver;
 pub(crate) mod engine;

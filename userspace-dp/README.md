@@ -33,7 +33,7 @@ the DPDK backend is retired under #1525.
 | `src/session/` | Session table (slab + Fx-hash indices) + timer wheel. |
 | `src/filter/` | Junos-style firewall filter compiler + engine + policer. |
 | `src/event_stream/` | Push-based binary session-delta stream to the daemon. |
-| `src/bin/` | Helper binaries (`fairness-eval`). |
+| `src/bin/` | Helper binaries (`fairness-eval`, `wgswarm`). |
 | `src/nat/`, `src/nat64/`, `src/screen/` | Submodule feature directories (NAT rules/allocator, NAT64, screen/SYN-cookie) consumed by the worker hot path. |
 | `src/nptv6.rs`, `src/policy.rs`, `src/slowpath.rs`, `src/fairness.rs` | Single-file feature modules consumed by the worker hot path. |
 
