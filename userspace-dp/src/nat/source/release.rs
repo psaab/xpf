@@ -427,6 +427,78 @@ pub(crate) fn release_synced_source_nat_allocation_shared_authority_preserving_p
     )
 }
 
+/// #18714: release ONLY pool-mode `NatHolder::SharedAuthority` allocations
+/// (skipping `iface_allocs`, which aliases `None` and `Some(key.src_port)` onto
+/// one `address_only = true` record).
+pub(crate) fn release_synced_source_nat_pool_allocation_shared_authority_preserving_persistent_hold(
+    iface_allocs: &InterfaceNatAllocators,
+    rules: &[SourceNatRule],
+    key: &crate::session::SessionKey,
+    nat: NatDecision,
+    is_reverse: bool,
+    now_ns: u64,
+) -> bool {
+    release_source_nat_allocation_with_mode_and_iface(
+        iface_allocs,
+        rules,
+        key,
+        nat,
+        is_reverse,
+        now_ns,
+        false,
+        NatHolder::SharedAuthority,
+        false,
+    )
+}
+
+/// #18714: release ONLY pool-mode `NatHolder::Worker(worker_id)` allocations
+/// (skipping `iface_allocs`).
+pub(crate) fn release_source_nat_pool_allocation_for_worker_preserving_persistent_hold(
+    iface_allocs: &InterfaceNatAllocators,
+    rules: &[SourceNatRule],
+    key: &crate::session::SessionKey,
+    nat: NatDecision,
+    is_reverse: bool,
+    now_ns: u64,
+    worker_id: u32,
+) -> bool {
+    release_source_nat_allocation_with_mode_and_iface(
+        iface_allocs,
+        rules,
+        key,
+        nat,
+        is_reverse,
+        now_ns,
+        false,
+        NatHolder::Worker(worker_id),
+        false,
+    )
+}
+
+/// #18714: roll back ONLY pool-mode `NatHolder::Worker(worker_id)` allocations
+/// (skipping `iface_allocs`).
+pub(crate) fn rollback_source_nat_pool_allocation_for_worker_preserving_persistent_hold(
+    iface_allocs: &InterfaceNatAllocators,
+    rules: &[SourceNatRule],
+    key: &crate::session::SessionKey,
+    nat: NatDecision,
+    is_reverse: bool,
+    now_ns: u64,
+    worker_id: u32,
+) -> bool {
+    release_source_nat_allocation_with_mode_and_iface(
+        iface_allocs,
+        rules,
+        key,
+        nat,
+        is_reverse,
+        now_ns,
+        true,
+        NatHolder::Worker(worker_id),
+        false,
+    )
+}
+
 /// #18792: roll back ONLY the `NatHolder::SharedAuthority` ordinary source-NAT
 /// hold (unstamped, no quarantine) on strict-mirror refusal or NAT64-refusal.
 pub(crate) fn rollback_synced_source_nat_allocation_shared_authority_preserving_persistent_hold(
@@ -520,6 +592,31 @@ fn release_source_nat_allocation_with_mode(
     now_ns: u64,
     rollback: bool,
     holder: NatHolder,
+) -> bool {
+    release_source_nat_allocation_with_mode_and_iface(
+        iface_allocs,
+        rules,
+        key,
+        nat,
+        is_reverse,
+        now_ns,
+        rollback,
+        holder,
+        true,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "#18714: internal SNAT release helper sharing pool/iface mode logic")]
+fn release_source_nat_allocation_with_mode_and_iface(
+    iface_allocs: &InterfaceNatAllocators,
+    rules: &[SourceNatRule],
+    key: &crate::session::SessionKey,
+    nat: NatDecision,
+    is_reverse: bool,
+    now_ns: u64,
+    rollback: bool,
+    holder: NatHolder,
+    release_iface: bool,
 ) -> bool {
     // #8138: report whether anything was ACTUALLY freed. A caller that counts a
     // repair it did not perform is worse than one that counts nothing — the
@@ -680,7 +777,7 @@ fn release_source_nat_allocation_with_mode(
     // `rewrite_src_port.unwrap_or(key.src_port)`, which is the PRESERVED port
     // for a preserved mint and the PAT'd port for a PAT'd one — matching what
     // `allocate_interface_identity` stored in both cases.
-    if let Some(alloc) = iface_allocs.allocator_if_present(rewrite_src) {
+    if release_iface && let Some(alloc) = iface_allocs.allocator_if_present(rewrite_src) {
         if rollback {
             freed |= alloc.rollback_flow_matching_mode(flow, translated, Some(true), now_ns, holder);
         } else {

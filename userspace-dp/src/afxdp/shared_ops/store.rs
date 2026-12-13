@@ -395,10 +395,19 @@ fn should_keep_previous_close_class(
     previous: &SyncedSessionEntry,
 ) -> bool {
     let close_rank = crate::session::TcpCloseClass::wire_rank;
+    let nat_matches = if !entry.metadata.is_reverse && !previous.metadata.is_reverse {
+        entry.decision.nat.semantically_eq_forward(
+            previous.decision.nat,
+            entry.key.src_port,
+            entry.key.dst_port,
+        )
+    } else {
+        entry.decision.nat == previous.decision.nat
+    };
     previous.key == entry.key
         && entry.session_id != 0
         && entry.session_id == previous.session_id
-        && entry.decision.nat == previous.decision.nat
+        && nat_matches
         && close_rank(entry.tcp_close_class) < close_rank(previous.tcp_close_class)
 }
 

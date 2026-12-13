@@ -474,8 +474,17 @@ fn raise_shared_close_class(
     publication: &crate::session::SharedClosePublication,
 ) -> bool {
     let rank = crate::session::TcpCloseClass::wire_rank;
+    let nat_matches = if !entry.metadata.is_reverse && !publication.is_reverse {
+        entry.decision.nat.semantically_eq_forward(
+            publication.nat,
+            entry.key.src_port,
+            entry.key.dst_port,
+        )
+    } else {
+        entry.decision.nat == publication.nat
+    };
     let same_incarnation = entry.key == publication.key
-        && entry.decision.nat == publication.nat
+        && nat_matches
         && entry.session_id != 0
         && entry.session_id == publication.session_id;
     if !same_incarnation || rank(publication.close_class) <= rank(entry.tcp_close_class) {

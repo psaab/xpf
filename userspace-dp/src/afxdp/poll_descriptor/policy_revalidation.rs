@@ -1436,13 +1436,13 @@ fn shared_forward_companion_for_reverse_hit(
             crate::session::reverse_canonical_key(&entry.key, entry.decision.nat);
         expected_reverse_canonical.routing_domain = entry.key.routing_domain;
         expected_reverse_canonical == *reverse_key
-            && reverse_nat
-                == entry.decision.nat.reverse(
-                    entry.key.src_ip,
-                    entry.key.dst_ip,
-                    entry.key.src_port,
-                    entry.key.dst_port,
-                )
+            && entry.decision.nat.reverse_canonical_matches(
+                entry.key.src_ip,
+                entry.key.dst_ip,
+                entry.key.src_port,
+                entry.key.dst_port,
+                reverse_nat,
+            )
             && reverse_source_nat_static == entry.source_nat_static
     };
     let build_judged = |entry: &SyncedSessionEntry,

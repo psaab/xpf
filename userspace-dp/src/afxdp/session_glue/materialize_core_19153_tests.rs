@@ -197,6 +197,37 @@ fn the_synced_incarnation_predicate_table_19153() {
             "same_synced_incarnation: {row}"
         );
     }
+
+    // #18714: forward round-tripped preserved-port interface SNAT
+    // (`None` <-> `Some(key.src_port)`, `source_nat_icmp: Some((8, 0))` <-> `None`)
+    // remains the same incarnation without suppressing PAT/ICMP/reverse mismatches.
+    let mut local_iface = snat(42_006);
+    local_iface.rewrite_src_port = None;
+    local_iface.source_nat_icmp = Some((8, 0));
+    let mut synced_iface = snat(42_006);
+    synced_iface.source_nat_icmp = None;
+    let mut icmp_conflict = synced_iface;
+    icmp_conflict.source_nat_icmp = Some((13, 0));
+    let synced_fwd_entry = peer_row(key.clone(), ID_A, synced_iface);
+    assert!(
+        super::promote::same_synced_incarnation(local_iface, ID_A, &synced_fwd_entry),
+        "#18714: forward preserved-port None vs Some(src_port) + ICMP None must stay same incarnation"
+    );
+    assert!(
+        !super::promote::same_synced_incarnation(other_nat, ID_A, &synced_fwd_entry),
+        "#18714: actual PAT port mismatch must remain different incarnation"
+    );
+    let local_fwd_entry = peer_row(key.clone(), ID_A, local_iface);
+    assert!(
+        !super::promote::same_synced_incarnation(icmp_conflict, ID_A, &local_fwd_entry),
+        "#18714: conflicting source_nat_icmp Some((13, 0)) vs Some((8, 0)) must remain different incarnation"
+    );
+    let mut rev_entry = peer_row(key.clone(), ID_A, synced_iface);
+    rev_entry.metadata.is_reverse = true;
+    assert!(
+        !super::promote::same_synced_incarnation(local_iface, ID_A, &rev_entry),
+        "#18714: reverse rows must retain exact NatDecision equality"
+    );
 }
 
 /// #18552's consumer of the same rule. A worker row (non-zero id, as the
@@ -621,4 +652,316 @@ fn the_classification_compares_authority_not_refresh_state_19153() {
         MaterializeDivergence::None,
         "UDP close byte: classification"
     );
+}
+
+/// #18714 MAJOR-2 Path A: `fabric_adopted = true` over a live LOCAL incumbent
+/// holding `NatHolder::Worker(0)` in `iface_nat_allocators` when `captured`
+/// had `rewrite_src_port: None` and `current` round-tripped to
+/// `rewrite_src_port: Some(key.src_port)` (same `session_id`):
+/// - `materialize_divergence` reports `Drop`, flipping `allow_replace_local` to `false`;
+/// - `materialize_current_shared_under_permit` MUST refuse BEFORE any worker
+///   NAT reservation/rollback (`InstallRefused`, `Drop`);
+/// - the local incumbent survives AND its `NatHolder::Worker(0)` allocation in
+///   `iface_nat_allocators` stays intact (`live_flow_count() == 1`).
+#[test]
+fn fabric_adopted_round_trip_divergence_over_local_incumbent_preserves_worker_nat_18714() {
+    let mut forwarding = zone_validated_forwarding();
+    forwarding.source_nat_rules =
+        crate::nat::parse_source_nat_rules(&[crate::SourceNATRuleSnapshot {
+            name: "iface-snat".to_string(),
+            from_zone: "lan".to_string(),
+            to_zone: "wan".to_string(),
+            source_addresses: vec!["0.0.0.0/0".to_string()],
+            interface_mode: true,
+            ..crate::SourceNATRuleSnapshot::default()
+        }]);
+    let shared = Shared::new();
+    let sport: u16 = 42_180;
+    let key = flow_key(sport);
+    let snat_ip = snat(sport).rewrite_src.expect("snat ip");
+    let local_nat = NatDecision {
+        rewrite_src: Some(snat_ip),
+        rewrite_src_port: None,
+        ..NatDecision::default()
+    };
+    let round_trip_nat = NatDecision {
+        rewrite_src: Some(snat_ip),
+        rewrite_src_port: Some(sport),
+        ..NatDecision::default()
+    };
+
+    let mut row_a = peer_row(key.clone(), ID_A, local_nat);
+    row_a.source_nat_static = Some(false);
+    shared.publish(&row_a);
+    let captured = shared.capture(&key);
+
+    let mut row_b = row_a.clone();
+    row_b.decision.nat = round_trip_nat;
+    shared.publish(&row_b);
+
+    // Worker 0 holds a live local ForwardFlow incumbent + `NatHolder::Worker(0)`
+    // in `iface_nat_allocators` (NO SharedAuthority hold, so any erroneous
+    // rollback immediately drops `live_flow_count()` to 0!).
+    let mut sessions = SessionTable::new();
+    assert!(
+        sessions.install_with_protocol(
+            key.clone(),
+            row_a.decision,
+            row_a.metadata.clone(),
+            NOW_NS,
+            PROTO_TCP,
+            crate::tcp_flags::TCP_ACK,
+        ),
+        "premise: local incumbent installs"
+    );
+    assert!(crate::nat::reserve_synced_source_nat_allocation_for_worker(
+        &forwarding.iface_nat_allocators,
+        &forwarding.source_nat_rules,
+        &key,
+        local_nat,
+        false,
+        Some(("lan", "wan")),
+        NOW_NS,
+        0,
+        crate::nat::SyncedSourceNatDomains {
+            source_nat_static: Some(false),
+            ..Default::default()
+        },
+    ));
+    let iface_alloc = forwarding
+        .iface_nat_allocators
+        .allocator_if_present(snat_ip)
+        .expect("interface allocator for snat_ip");
+    assert_eq!(iface_alloc.live_flow_count(), 1, "premise: Worker(0) holds iface NAT");
+
+    let (outcome, divergence) = core_classified(
+        &mut sessions,
+        &shared,
+        &forwarding,
+        &captured,
+        crate::tcp_flags::TCP_ACK,
+        true,
+    );
+    assert_eq!(
+        (
+            outcome_name(&outcome),
+            divergence,
+            sessions.entry_with_origin(&key).map(|(_, _, origin)| origin)
+        ),
+        (
+            "InstallRefused",
+            MaterializeDivergence::Drop,
+            Some(SessionOrigin::ForwardFlow)
+        ),
+        "#18714 MAJOR-2 Path A: diverged round-trip over local incumbent must refuse without adoption"
+    );
+    assert_eq!(
+        iface_alloc.live_flow_count(),
+        1,
+        "#18714 MAJOR-2 Path A: refused materialize MUST NOT roll back the local incumbent's NatHolder::Worker(0)"
+    );
+}
+
+/// #18714 MAJOR-2 Path B: re-materializing a peer-synced forward incumbent
+/// across `rewrite_src_port: None` -> `Some(key.src_port)` (same `session_id`):
+/// 1. MUST preserve `NatHolder::Worker(0)` in `iface_nat_allocators` (no
+///    post-upsert release of the aliased interface-SNAT tuple);
+/// 2. MUST preserve `#19175` carried TCP close progress (`closing`, `fin_own`);
+/// 3. Negative control: Pool A (`address_only`) -> Pool B (PAT at `key.src_port`)
+///    re-materialize MUST still release Pool A's displaced `NatHolder::Worker(0)`.
+#[test]
+fn peer_synced_incumbent_round_trip_rematerialize_preserves_worker_nat_and_close_18714() {
+    // Part 1: interface-SNAT peer-synced incumbent preserves Worker(0) + close progress.
+    {
+        let mut forwarding = zone_validated_forwarding();
+        forwarding.source_nat_rules =
+            crate::nat::parse_source_nat_rules(&[crate::SourceNATRuleSnapshot {
+                name: "iface-snat".to_string(),
+                from_zone: "lan".to_string(),
+                to_zone: "wan".to_string(),
+                source_addresses: vec!["0.0.0.0/0".to_string()],
+                interface_mode: true,
+                ..crate::SourceNATRuleSnapshot::default()
+            }]);
+        let shared = Shared::new();
+        let sport: u16 = 42_181;
+        let key = flow_key(sport);
+        let snat_ip = snat(sport).rewrite_src.expect("snat ip");
+        let local_nat = NatDecision {
+            rewrite_src: Some(snat_ip),
+            rewrite_src_port: None,
+            ..NatDecision::default()
+        };
+        let round_trip_nat = NatDecision {
+            rewrite_src: Some(snat_ip),
+            rewrite_src_port: Some(sport),
+            ..NatDecision::default()
+        };
+
+        let mut inc_row = peer_row(key.clone(), ID_A, local_nat);
+        inc_row.source_nat_static = Some(false);
+        let mut sessions = SessionTable::new();
+        let mut install = inc_row.clone().into_session_install(NOW_NS);
+        install.origin = SessionOrigin::SharedMaterialize;
+        assert!(sessions.upsert_synced_with_origin(install, false));
+        // Worker 0 applies a FIN to the peer-synced incumbent -> `closing = true, fin_own = true`.
+        sessions.apply_deferred_owner_hit(
+            &key,
+            NOW_NS + 1,
+            crate::tcp_flags::TCP_FIN | crate::tcp_flags::TCP_ACK,
+        );
+        let close_before = sessions.close_state_for_test(&key).expect("incumbent live");
+        assert!(
+            close_before.0 && close_before.2,
+            "premise: incumbent is closing with fin_own before re-materialize"
+        );
+
+        assert!(crate::nat::reserve_synced_source_nat_allocation_for_worker(
+            &forwarding.iface_nat_allocators,
+            &forwarding.source_nat_rules,
+            &key,
+            local_nat,
+            false,
+            Some(("lan", "wan")),
+            NOW_NS,
+            0,
+            crate::nat::SyncedSourceNatDomains {
+                source_nat_static: Some(false),
+                ..Default::default()
+            },
+        ));
+        let iface_alloc = forwarding
+            .iface_nat_allocators
+            .allocator_if_present(snat_ip)
+            .expect("interface allocator for snat_ip");
+        assert_eq!(iface_alloc.live_flow_count(), 1);
+
+        // Shared row updated to round-tripped `Some(sport)`, open `tcp_close_class = 0`.
+        let mut rt_row = inc_row.clone();
+        rt_row.decision.nat = round_trip_nat;
+        rt_row.tcp_close_class = 0;
+        shared.publish(&rt_row);
+        let captured = shared.capture(&key);
+
+        let (outcome, divergence) = core_classified(
+            &mut sessions,
+            &shared,
+            &forwarding,
+            &captured,
+            crate::tcp_flags::TCP_ACK,
+            false,
+        );
+        assert_eq!(
+            (outcome_name(&outcome), divergence),
+            ("Installed", MaterializeDivergence::None),
+            "#18714 MAJOR-2 Path B: peer-synced incumbent re-materialize must succeed"
+        );
+        assert_eq!(
+            iface_alloc.live_flow_count(),
+            1,
+            "#18714 MAJOR-2 Path B: re-materialize over None -> Some(src_port) MUST NOT release Worker(0) from iface_allocs"
+        );
+        let close_after = sessions.close_state_for_test(&key).expect("re-materialized live");
+        assert!(
+            close_after.0 && close_after.2,
+            "#18714 MAJOR-2 Path B: same_incarnation_close_progress MUST carry closing + fin_own across None -> Some(src_port), got {close_after:?}"
+        );
+    }
+
+    // Part 2 (negative control): Pool A (`address_only`) -> Pool B (PAT at `sport`)
+    // MUST still release Pool A's displaced `NatHolder::Worker(0)`.
+    {
+        let mut pool_a = crate::nat::parse_source_nat_rules(&[crate::SourceNATRuleSnapshot {
+            name: "pool-a-addr-only".to_string(),
+            from_zone: "lan".to_string(),
+            to_zone: "wan".to_string(),
+            source_addresses: vec!["0.0.0.0/0".to_string()],
+            pool_name: "pool-a".to_string(),
+            pool_addresses: vec!["203.0.113.10/32".to_string()],
+            pool_no_translation: true,
+            ..crate::SourceNATRuleSnapshot::default()
+        }]);
+        let mut pool_b = crate::nat::parse_source_nat_rules(&[crate::SourceNATRuleSnapshot {
+            name: "pool-b-pat".to_string(),
+            from_zone: "lan".to_string(),
+            to_zone: "wan2".to_string(),
+            source_addresses: vec!["0.0.0.0/0".to_string()],
+            pool_name: "pool-b".to_string(),
+            pool_addresses: vec!["203.0.113.10/32".to_string()],
+            port_low: 1024,
+            port_high: 65535,
+            ..crate::SourceNATRuleSnapshot::default()
+        }]);
+        let mut forwarding = zone_validated_forwarding();
+        forwarding.zone_id_to_name.insert(3, "wan2".to_string());
+        forwarding.source_nat_rules.append(&mut pool_a);
+        forwarding.source_nat_rules.append(&mut pool_b);
+
+        let shared = Shared::new();
+        let sport: u16 = 42_182;
+        let key = flow_key(sport);
+        let pool_ip = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 10));
+        let addr_only_nat = NatDecision {
+            rewrite_src: Some(pool_ip),
+            rewrite_src_port: None,
+            ..NatDecision::default()
+        };
+        let pat_same_port_nat = NatDecision {
+            rewrite_src: Some(pool_ip),
+            rewrite_src_port: Some(sport),
+            ..NatDecision::default()
+        };
+
+        let mut inc_row = peer_row(key.clone(), ID_A, addr_only_nat);
+        inc_row.metadata.egress_zone = 2;
+        inc_row.source_nat_static = Some(false);
+        let mut sessions = SessionTable::new();
+        let mut install = inc_row.clone().into_session_install(NOW_NS);
+        install.origin = SessionOrigin::SharedMaterialize;
+        assert!(sessions.upsert_synced_with_origin(install, false));
+        assert!(crate::nat::reserve_synced_source_nat_allocation_for_worker(
+            &forwarding.iface_nat_allocators,
+            &forwarding.source_nat_rules,
+            &key,
+            addr_only_nat,
+            false,
+            Some(("lan", "wan")),
+            NOW_NS,
+            0,
+            crate::nat::SyncedSourceNatDomains {
+                source_nat_static: Some(false),
+                ..Default::default()
+            },
+        ));
+        let alloc_a = &forwarding.source_nat_rules[0].pool_allocator;
+        let alloc_b = &forwarding.source_nat_rules[1].pool_allocator;
+        assert_eq!(alloc_a.live_flow_count(), 1);
+        assert_eq!(alloc_b.live_flow_count(), 0);
+
+        let mut row_b = peer_row(key.clone(), ID_A, pat_same_port_nat);
+        row_b.metadata.egress_zone = 3;
+        row_b.source_nat_static = Some(false);
+        shared.publish(&row_b);
+        let captured = shared.capture(&key);
+
+        let (outcome, divergence) = core_classified(
+            &mut sessions,
+            &shared,
+            &forwarding,
+            &captured,
+            crate::tcp_flags::TCP_ACK,
+            false,
+        );
+        assert_eq!((outcome_name(&outcome), divergence), ("Installed", MaterializeDivergence::None));
+        assert_eq!(
+            alloc_a.live_flow_count(),
+            0,
+            "#18714 MAJOR-2: Pool A address-only Worker(0) hold MUST be released when Pool B PAT re-materializes"
+        );
+        assert_eq!(
+            alloc_b.live_flow_count(),
+            1,
+            "#18714 MAJOR-2: Pool B PAT Worker(0) hold must remain occupied"
+        );
+    }
 }

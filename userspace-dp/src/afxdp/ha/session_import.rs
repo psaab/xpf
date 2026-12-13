@@ -1778,6 +1778,32 @@ impl crate::afxdp::ha::SessionDomain {
                 .fetch_add(1, Ordering::Relaxed);
             return SyncedImportOutcome::RejectedReserve;
         }
+        // #18714: a BPF-mirror sweep omits `source_nat_icmp` (`None`), and HA
+        // sync wire materializes `rewrite_src_port = Some(key.src_port)` for
+        // preserved-port interface SNAT. When overwriting a same-incarnation
+        // forward row with a semantically equivalent forward NAT decision, keep
+        // the local `source_nat_icmp` provenance before reservation/publish so
+        // typed ICMP rule selection and revalidation never lose it.
+        if !entry.metadata.is_reverse
+            && entry.decision.nat.source_nat_icmp.is_none()
+            && let Some(previous) = previous_entry.as_ref()
+            && !previous.metadata.is_reverse
+            && previous.decision.nat.source_nat_icmp.is_some()
+            && entry.session_id != 0
+            && previous.session_id == entry.session_id
+            && previous.decision.nat.semantically_eq_forward(
+                entry.decision.nat,
+                entry.key.src_port,
+                entry.key.dst_port,
+            )
+        {
+            entry.decision.nat.source_nat_icmp = previous.decision.nat.source_nat_icmp;
+            if let Some(reverse) = reverse_entry.as_mut()
+                && reverse.decision.nat.source_nat_icmp.is_none()
+            {
+                reverse.decision.nat.source_nat_icmp = previous.decision.nat.source_nat_icmp;
+            }
+        }
         // #18531: an alias never books the translation (see
         // `upsert_synced_session_with_policy`).
         // #18792: reserve with `NatHolder::SharedAuthority` unconditionally
@@ -1828,9 +1854,14 @@ impl crate::afxdp::ha::SessionDomain {
             }
             let close_rank = crate::session::TcpCloseClass::wire_rank;
             if previous.key == entry.key
+                && !previous.metadata.is_reverse
                 && entry.session_id != 0
                 && entry.session_id == previous.session_id
-                && entry.decision.nat == previous.decision.nat
+                && entry.decision.nat.semantically_eq_forward(
+                    previous.decision.nat,
+                    entry.key.src_port,
+                    entry.key.dst_port,
+                )
                 && close_rank(entry.tcp_close_class) < close_rank(previous.tcp_close_class)
             {
                 entry.tcp_close_class = previous.tcp_close_class;
@@ -2097,14 +2128,47 @@ impl crate::afxdp::ha::SessionDomain {
             && !crate::session::is_forward_wire_alias(&previous.key, previous.decision.nat)
         {
             let rel_now_ns = monotonic_nanos();
-            crate::nat::release_synced_source_nat_allocation_shared_authority_preserving_persistent_hold(
-                &forwarding.iface_nat_allocators,
-                &forwarding.source_nat_rules,
-                &previous.key,
-                previous.decision.nat,
-                false,
-                rel_now_ns,
-            );
+            // #18714: ONLY `iface_allocs` aliases `None` and `Some(key.src_port)`
+            // onto one `LiveAllocation` (`address_only = true`). When `previous`
+            // and `entry` are semantically equivalent non-NAT64 forward NAT:
+            // - skip `iface_allocs` release so a `None -> Some(key.src_port)`
+            //   round-trip never strips the `SharedAuthority` just reserved;
+            // - still sweep pool allocators when `rewrite_src_port.is_none()`
+            //   mode changed (Pool A address-only <-> Pool B PAT at `src_port`)
+            //   or when a different incarnation (`session_id`) changed
+            //   `source_nat_icmp`.
+            // NAT64 keeps strict exact `previous.decision.nat != entry.decision.nat`
+            // because NAT64 reserve/release are no-ops on `rewrite_src_port == None`.
+            let iface_aliased = !previous.decision.nat.nat64
+                && !entry.decision.nat.nat64
+                && previous.decision.nat.semantically_eq_forward(
+                    entry.decision.nat,
+                    previous.key.src_port,
+                    previous.key.dst_port,
+                );
+            if !iface_aliased {
+                crate::nat::release_synced_source_nat_allocation_shared_authority_preserving_persistent_hold(
+                    &forwarding.iface_nat_allocators,
+                    &forwarding.source_nat_rules,
+                    &previous.key,
+                    previous.decision.nat,
+                    false,
+                    rel_now_ns,
+                );
+            } else if previous.decision.nat.rewrite_src_port.is_none()
+                != entry.decision.nat.rewrite_src_port.is_none()
+                || (previous.session_id != entry.session_id
+                    && previous.decision.nat.source_nat_icmp != entry.decision.nat.source_nat_icmp)
+            {
+                crate::nat::release_synced_source_nat_pool_allocation_shared_authority_preserving_persistent_hold(
+                    &forwarding.iface_nat_allocators,
+                    &forwarding.source_nat_rules,
+                    &previous.key,
+                    previous.decision.nat,
+                    false,
+                    rel_now_ns,
+                );
+            }
             crate::nat64::release_synced_nat64_allocation_shared_authority(
                 &forwarding.nat64,
                 &previous.key,
@@ -6769,3 +6833,7 @@ mod rejected_mirror_reservation_10790_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "session_import_18714_tests.rs"]
+mod session_import_18714_tests;

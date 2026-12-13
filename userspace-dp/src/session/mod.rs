@@ -6070,7 +6070,15 @@ impl SessionTable {
             return None;
         }
         let entry = self.entry_by_key_quiet(key)?;
-        (entry.closing && entry.session_id == session_id && entry.decision.nat == nat).then_some(
+        let nat_matches = if !entry.metadata.is_reverse {
+            entry
+                .decision
+                .nat
+                .semantically_eq_forward(nat, key.src_port, key.dst_port)
+        } else {
+            entry.decision.nat == nat
+        };
+        (entry.closing && entry.session_id == session_id && nat_matches).then_some(
             CarriedCloseProgress {
                 reset: entry.reset,
                 fin_own: entry.fin_own,

@@ -1320,3 +1320,582 @@ fn peer_synced_no_route_egress_zero_negative_controls_still_revoke_18714() {
         );
     }
 }
+
+/// #18714 (split-RG `snat_revoked_sessions_total` follow-up):
+/// On `fw0` during split-RG (RG 1 WAN on `fw1`, RG 2 LAN on `fw0`), fabric RX
+/// worker `W_fab != W_lan` holds a synthesized canonical reverse entry
+/// `R_canonical` (`rewrite_dst_port: None`, `forward_ingress_vlan_id: Some(0)`,
+/// and `source_nat_icmp: Some((8, 0))` / `Some((128, 0))` for ICMPv4/ICMPv6).
+/// When `fw1` promotes RG 1 and HA-syncs `F` back to `fw0`, HA wire materializes
+/// `rewrite_src_port: Some(key.src_port)` and BPF-mirror sweeps may drop
+/// `source_nat_icmp: None` onto `shared_sessions[F]` without touching `W_fab`'s
+/// `R_canonical`. Subsequent `R_canonical` hits on `W_fab` MUST still resolve
+/// `shared_sessions[F]` via semantic canonical NAT matching and decline
+/// non-owner RG 1 egress with **0 `snat_revoked`** across IPv4 and IPv6
+/// (TCP, UDP, and ICMP/ICMPv6).
+#[test]
+fn policy_revalidation_split_rg_canonical_reverse_round_trip_snat_v4_v6_18714() {
+    use super::tests_split_rg_failback_18531::{FABRIC_IFINDEX, split_ha};
+    use crate::ip_proto::{PROTO_ICMP, PROTO_ICMPV6, PROTO_UDP};
+    use crate::nat::NatDecision;
+    use std::net::Ipv6Addr;
+
+    let forwarding = fw1_owner_forwarding();
+    let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
+    let now_ns = super::monotonic_nanos();
+    let now_secs = now_ns / 1_000_000_000;
+    let ha_owner = owner_ha(now_secs);
+    let ha_split = split_ha(now_secs);
+
+    let lan_v6: Ipv6Addr = "2001:559:8585:ef00::102".parse().expect("lan v6");
+    let wan_v6: Ipv6Addr = "2001:559:8585:80::200".parse().expect("wan v6");
+    let snat_v6: Ipv6Addr = "2001:559:8585:80::8".parse().expect("snat v6");
+
+    let cases: [(&str, u8, u8, IpAddr, IpAddr, IpAddr, u16, u16, Option<(u8, u8)>); 6] = [
+        (
+            "v4-tcp",
+            libc::AF_INET as u8,
+            PROTO_TCP,
+            IpAddr::V4(LAN_HOST),
+            IpAddr::V4(WAN_HOST),
+            IpAddr::V4(SNAT_IP),
+            46_201,
+            5201,
+            None,
+        ),
+        (
+            "v4-udp",
+            libc::AF_INET as u8,
+            PROTO_UDP,
+            IpAddr::V4(LAN_HOST),
+            IpAddr::V4(WAN_HOST),
+            IpAddr::V4(SNAT_IP),
+            46_202,
+            5201,
+            None,
+        ),
+        (
+            "v4-icmp",
+            libc::AF_INET as u8,
+            PROTO_ICMP,
+            IpAddr::V4(LAN_HOST),
+            IpAddr::V4(WAN_HOST),
+            IpAddr::V4(SNAT_IP),
+            0x4b11,
+            0,
+            Some((8, 0)),
+        ),
+        (
+            "v6-tcp",
+            libc::AF_INET6 as u8,
+            PROTO_TCP,
+            IpAddr::V6(lan_v6),
+            IpAddr::V6(wan_v6),
+            IpAddr::V6(snat_v6),
+            46_203,
+            5201,
+            None,
+        ),
+        (
+            "v6-udp",
+            libc::AF_INET6 as u8,
+            PROTO_UDP,
+            IpAddr::V6(lan_v6),
+            IpAddr::V6(wan_v6),
+            IpAddr::V6(snat_v6),
+            46_204,
+            5201,
+            None,
+        ),
+        (
+            "v6-icmpv6",
+            libc::AF_INET6 as u8,
+            PROTO_ICMPV6,
+            IpAddr::V6(lan_v6),
+            IpAddr::V6(wan_v6),
+            IpAddr::V6(snat_v6),
+            0x4b12,
+            0,
+            Some((128, 0)),
+        ),
+    ];
+
+    for (idx, (label, af, proto, src_ip, dst_ip, snat_ip, sport, dport, icmp_meta)) in
+        cases.into_iter().enumerate()
+    {
+        let shared = Arc::new(ShardedSharedSessions::new());
+        let fwd_key = SessionKey {
+            addr_family: af,
+            protocol: proto,
+            src_ip,
+            dst_ip,
+            src_port: sport,
+            dst_port: dport,
+            discriminator: Default::default(),
+            routing_domain: 0,
+        };
+        let sid = (5u64 << 48) | (18_800 + idx as u64);
+
+        // 1. Original local forward decision on fw0 before round-trip sync:
+        //    interface-mode SNAT (`rewrite_src_port: None`, ICMP type/code set).
+        let local_fwd_nat = NatDecision {
+            rewrite_src: Some(snat_ip),
+            rewrite_src_port: None,
+            source_nat_icmp: icmp_meta,
+            ..NatDecision::default()
+        };
+        let mut local_fwd = imported_pair_entry(&forwarding, fwd_key.clone(), snat_ip);
+        local_fwd.protocol = proto;
+        local_fwd.origin = SessionOrigin::ForwardFlow;
+        local_fwd.session_id = sid;
+        local_fwd.source_nat_static = Some(false);
+        local_fwd.decision.nat = local_fwd_nat;
+        local_fwd.metadata.owner_rg_id = 1;
+
+        let rev_wire_from_local = synthesized_synced_reverse_entry(
+            &forwarding,
+            &ha_owner,
+            &dynamic_neighbors,
+            &local_fwd,
+            now_secs,
+        )
+        .expect("synthesized reverse wire companion");
+
+        // Local R_canonical on W_fab != W_lan synthesized from local_fwd:
+        // carries `rewrite_dst_port: None`, `source_nat_icmp: icmp_meta`, and
+        // `forward_ingress_vlan_id: Some(0)`.
+        let mut rev_canonical_key = crate::session::reverse_canonical_key(&fwd_key, local_fwd_nat);
+        rev_canonical_key.routing_domain = 0;
+        let rev_canonical_nat = local_fwd_nat.reverse(src_ip, dst_ip, sport, dport);
+        assert_eq!(rev_canonical_nat.rewrite_dst_port, None);
+        assert_eq!(rev_canonical_nat.source_nat_icmp, icmp_meta);
+
+        let rev_canonical_dec = super::SessionDecision {
+            resolution: rev_wire_from_local.decision.resolution,
+            nat: rev_canonical_nat,
+            install_table_domain: 0,
+            install_table_check: 0,
+        };
+        let mut rev_canonical_meta = rev_wire_from_local.metadata.clone();
+        rev_canonical_meta.forward_ingress_vlan_id = Some(0);
+        rev_canonical_meta.fabric_ingress = false;
+        rev_canonical_meta.nat_scope_ifindex = Some(LAN_IFINDEX);
+
+        // 2. Round-tripped synced forward entry from fw1 overwrites
+        //    `shared_sessions[F]` with `rewrite_src_port: Some(sport)` and
+        //    BPF-mirror sweep `source_nat_icmp: None`, while W_fab retains its
+        //    original `R_canonical`.
+        let mut synced_fwd = local_fwd.clone();
+        synced_fwd.origin = SessionOrigin::SyncImport;
+        synced_fwd.decision.nat.rewrite_src_port = Some(sport);
+        synced_fwd.decision.nat.source_nat_icmp = None;
+        synced_fwd.metadata.forward_ingress_vlan_id = None;
+        let synced_rev_wire = synthesized_synced_reverse_entry(
+            &forwarding,
+            &ha_owner,
+            &dynamic_neighbors,
+            &synced_fwd,
+            now_secs,
+        )
+        .expect("synthesized round-trip reverse wire");
+        shared.insert(synced_fwd.key.clone(), synced_fwd);
+        shared.insert(synced_rev_wire.key.clone(), synced_rev_wire);
+
+        // W_fab holds ONLY R_canonical (no local forward F).
+        let mut w_fab = SessionTable::new();
+        w_fab.set_session_id_namespace(1, 5);
+        w_fab.set_forwarding_revalidation_gen(7, 11);
+        assert!(
+            w_fab.install_with_protocol_with_origin_and_source_nat_with_session_id(
+                rev_canonical_key.clone(),
+                rev_canonical_dec,
+                rev_canonical_meta.clone(),
+                SessionOrigin::ReverseFlow,
+                1_000_000,
+                proto,
+                if proto == PROTO_TCP {
+                    crate::tcp_flags::TCP_ACK
+                } else {
+                    0
+                },
+                Some(false),
+                sid,
+            )
+        );
+
+        let flow = SessionFlow {
+            src_ip: rev_canonical_key.src_ip,
+            dst_ip: rev_canonical_key.dst_ip,
+            forward_key: rev_canonical_key.clone(),
+        };
+        let revoc = super::poll_descriptor::source_nat_revocation_for_test(
+            &forwarding,
+            &mut w_fab,
+            &rev_canonical_key,
+            &rev_canonical_meta,
+            FABRIC_IFINDEX as u32,
+            0,
+            rev_canonical_dec,
+            &flow,
+            SessionOrigin::ReverseFlow,
+            Some(false),
+            2_000_000,
+            true,
+            Some((&ha_split, now_secs)),
+            Some(&shared),
+            5,
+        );
+        assert!(
+            revoc.is_none(),
+            "#18714 ({label}): split-RG R_canonical hit on W_fab against round-tripped \
+             shared_sessions[F] (`None` vs `Some(src_port)`, ICMP sweep `None`) MUST NOT \
+             revoke SNAT, got {revoc:?}"
+        );
+    }
+}
+
+/// #18714 fail-closed negative controls for semantic canonical reverse matching:
+/// - Actual PAT port change on `F` (`Some(40_001)` when `key.src_port != 40_001`)
+///   vs `R_canonical` `rewrite_dst_port: None` MUST STILL fail closed.
+/// - Mismatched explicit reverse port (`Some(40_002)` vs `Some(40_001)` / `Some(orig)`)
+///   MUST STILL fail closed.
+/// - Conflicting `source_nat_icmp` (`Some((8, 0))` vs `Some((13, 0))`) MUST STILL
+///   fail closed.
+/// - Genuinely withdrawn SNAT rule on the active owner RG MUST STILL revoke with
+///   `StaleSourceNat` even when `R_canonical` matches round-tripped `F`.
+#[test]
+fn policy_revalidation_split_rg_canonical_reverse_fail_closed_controls_18714() {
+    use super::tests_split_rg_failback_18531::{FABRIC_IFINDEX, split_ha};
+    use crate::ip_proto::PROTO_ICMP;
+    use crate::nat::NatDecision;
+
+    let forwarding = fw1_owner_forwarding();
+    let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
+    let now_ns = super::monotonic_nanos();
+    let now_secs = now_ns / 1_000_000_000;
+    let ha_owner = owner_ha(now_secs);
+    let ha_split = split_ha(now_secs);
+
+    let run = |fwd_state: &super::ForwardingState,
+               ha_eval: &std::collections::BTreeMap<i32, super::HAGroupRuntime>,
+               proto: u8,
+               sport: u16,
+               dport: u16,
+               fwd_nat: NatDecision,
+               rev_nat: NatDecision| {
+        let shared = Arc::new(ShardedSharedSessions::new());
+        let fwd_key = SessionKey {
+            addr_family: libc::AF_INET as u8,
+            protocol: proto,
+            src_ip: IpAddr::V4(LAN_HOST),
+            dst_ip: IpAddr::V4(WAN_HOST),
+            src_port: sport,
+            dst_port: dport,
+            discriminator: Default::default(),
+            routing_domain: 0,
+        };
+        let sid = (5u64 << 48) | 18_901;
+        let mut fwd = imported_pair_entry(&forwarding, fwd_key.clone(), IpAddr::V4(SNAT_IP));
+        fwd.protocol = proto;
+        fwd.origin = SessionOrigin::SyncImport;
+        fwd.session_id = sid;
+        fwd.source_nat_static = Some(false);
+        fwd.decision.nat = fwd_nat;
+        fwd.metadata.forward_ingress_vlan_id = None;
+        fwd.metadata.owner_rg_id = 1;
+
+        let rev_wire = synthesized_synced_reverse_entry(
+            &forwarding,
+            &ha_owner,
+            &dynamic_neighbors,
+            &fwd,
+            now_secs,
+        )
+        .expect("synthesized reverse wire");
+        shared.insert(fwd.key.clone(), fwd);
+        shared.insert(rev_wire.key.clone(), rev_wire.clone());
+
+        let mut rev_canonical_key = crate::session::reverse_canonical_key(&fwd_key, fwd_nat);
+        rev_canonical_key.routing_domain = 0;
+        let rev_dec = super::SessionDecision {
+            resolution: rev_wire.decision.resolution,
+            nat: rev_nat,
+            install_table_domain: 0,
+            install_table_check: 0,
+        };
+        let mut rev_meta = rev_wire.metadata.clone();
+        rev_meta.forward_ingress_vlan_id = Some(0);
+        rev_meta.fabric_ingress = false;
+        rev_meta.nat_scope_ifindex = Some(LAN_IFINDEX);
+
+        let mut w_fab = SessionTable::new();
+        w_fab.set_session_id_namespace(1, 5);
+        w_fab.set_forwarding_revalidation_gen(7, 11);
+        assert!(
+            w_fab.install_with_protocol_with_origin_and_source_nat_with_session_id(
+                rev_canonical_key.clone(),
+                rev_dec,
+                rev_meta.clone(),
+                SessionOrigin::ReverseFlow,
+                1_000_000,
+                proto,
+                if proto == PROTO_TCP {
+                    crate::tcp_flags::TCP_ACK
+                } else {
+                    0
+                },
+                Some(false),
+                sid,
+            )
+        );
+        let flow = SessionFlow {
+            src_ip: rev_canonical_key.src_ip,
+            dst_ip: rev_canonical_key.dst_ip,
+            forward_key: rev_canonical_key.clone(),
+        };
+        super::poll_descriptor::source_nat_revocation_for_test(
+            fwd_state,
+            &mut w_fab,
+            &rev_canonical_key,
+            &rev_meta,
+            FABRIC_IFINDEX as u32,
+            0,
+            rev_dec,
+            &flow,
+            SessionOrigin::ReverseFlow,
+            Some(false),
+            2_000_000,
+            true,
+            Some((ha_eval, now_secs)),
+            Some(&shared),
+            5,
+        )
+    };
+
+    // Negative 1: actual PAT port change on F (`Some(40_001)` != `sport = 46_301`)
+    // against local `R_canonical` with `rewrite_dst_port: None` MUST fail closed.
+    let pat_fwd_nat = NatDecision {
+        rewrite_src: Some(IpAddr::V4(SNAT_IP)),
+        rewrite_src_port: Some(40_001),
+        ..NatDecision::default()
+    };
+    let portless_rev_nat = NatDecision {
+        rewrite_dst: Some(IpAddr::V4(LAN_HOST)),
+        rewrite_dst_port: None,
+        ..NatDecision::default()
+    };
+    assert!(
+        run(&forwarding, &ha_split, PROTO_TCP, 46_301, 5201, pat_fwd_nat, portless_rev_nat)
+            .is_some(),
+        "#18714 negative 1: PAT forward port Some(40_001) != src_port against R_canonical None MUST fail closed"
+    );
+
+    // Negative 2: explicit reverse dst_port mismatch (`Some(40_002)` != `46_301`)
+    // against PAT forward (`Some(40_001)`) MUST fail closed.
+    let wrong_port_rev_nat = NatDecision {
+        rewrite_dst: Some(IpAddr::V4(LAN_HOST)),
+        rewrite_dst_port: Some(40_002),
+        ..NatDecision::default()
+    };
+    assert!(
+        run(&forwarding, &ha_split, PROTO_TCP, 46_301, 5201, pat_fwd_nat, wrong_port_rev_nat)
+            .is_some(),
+        "#18714 negative 2: mismatched explicit reverse dst_port Some(40_002) MUST fail closed"
+    );
+
+    // Negative 3: conflicting `source_nat_icmp` (`Some((8, 0))` vs `Some((13, 0))`)
+    // MUST fail closed.
+    let icmp_fwd_nat = NatDecision {
+        rewrite_src: Some(IpAddr::V4(SNAT_IP)),
+        rewrite_src_port: Some(0x4b22),
+        source_nat_icmp: Some((13, 0)),
+        ..NatDecision::default()
+    };
+    let icmp_rev_nat = NatDecision {
+        rewrite_dst: Some(IpAddr::V4(LAN_HOST)),
+        rewrite_dst_port: None,
+        source_nat_icmp: Some((8, 0)),
+        ..NatDecision::default()
+    };
+    assert!(
+        run(&forwarding, &ha_split, PROTO_ICMP, 0x4b22, 0, icmp_fwd_nat, icmp_rev_nat).is_some(),
+        "#18714 negative 3: conflicting source_nat_icmp Some((8, 0)) vs Some((13, 0)) MUST fail closed"
+    );
+
+    // Negative 4: genuinely withdrawn SNAT rule on the active owner RG MUST
+    // still revoke (`StaleSourceNat`) even when R_canonical semantically matches
+    // round-tripped F. Anti-vacuity: the identical active-owner call passes
+    // before `source_nat_rules.clear()`.
+    let rt_fwd_nat = NatDecision {
+        rewrite_src: Some(IpAddr::V4(SNAT_IP)),
+        rewrite_src_port: Some(46_302),
+        ..NatDecision::default()
+    };
+    assert!(
+        run(
+            &forwarding,
+            &ha_owner,
+            PROTO_TCP,
+            46_302,
+            5201,
+            rt_fwd_nat,
+            portless_rev_nat,
+        )
+        .is_none(),
+        "#18714 anti-vacuity: active-owner round-tripped SNAT must pass before rule withdrawal"
+    );
+    let mut withdrawn_forwarding = forwarding.clone();
+    withdrawn_forwarding.source_nat_rules.clear();
+    let revoc = run(
+        &withdrawn_forwarding,
+        &ha_owner,
+        PROTO_TCP,
+        46_302,
+        5201,
+        rt_fwd_nat,
+        portless_rev_nat,
+    );
+    assert!(
+        revoc.is_some(),
+        "#18714 negative 4: genuinely withdrawn SNAT rule on active owner RG MUST still revoke"
+    );
+}
+
+/// #18714: direct unit pin on `NatDecision::semantically_eq_forward` and
+/// `NatDecision::reverse_canonical_matches`.
+#[test]
+fn nat_decision_semantic_equivalence_18714() {
+    use crate::nat::NatDecision;
+
+    let src = IpAddr::V4(LAN_HOST);
+    let dst = IpAddr::V4(WAN_HOST);
+    let snat_ip = IpAddr::V4(SNAT_IP);
+    let sport = 46_400;
+    let dport = 5201;
+
+    let local_iface = NatDecision {
+        rewrite_src: Some(snat_ip),
+        rewrite_src_port: None,
+        source_nat_icmp: Some((8, 0)),
+        ..NatDecision::default()
+    };
+    let synced_round_trip = NatDecision {
+        rewrite_src: Some(snat_ip),
+        rewrite_src_port: Some(sport),
+        source_nat_icmp: None,
+        ..NatDecision::default()
+    };
+    let pat_other = NatDecision {
+        rewrite_src: Some(snat_ip),
+        rewrite_src_port: Some(40_001),
+        source_nat_icmp: None,
+        ..NatDecision::default()
+    };
+    let pat_other_2 = NatDecision {
+        rewrite_src: Some(snat_ip),
+        rewrite_src_port: Some(40_002),
+        source_nat_icmp: None,
+        ..NatDecision::default()
+    };
+    let icmp_conflict = NatDecision {
+        rewrite_src: Some(snat_ip),
+        rewrite_src_port: Some(sport),
+        source_nat_icmp: Some((13, 0)),
+        ..NatDecision::default()
+    };
+
+    // Forward semantic equivalence
+    assert!(local_iface.semantically_eq_forward(synced_round_trip, sport, dport));
+    assert!(synced_round_trip.semantically_eq_forward(local_iface, sport, dport));
+    assert!(!local_iface.semantically_eq_forward(pat_other, sport, dport));
+    assert!(!pat_other.semantically_eq_forward(pat_other_2, sport, dport));
+    assert!(!local_iface.semantically_eq_forward(icmp_conflict, sport, dport));
+    assert!(!local_iface.semantically_eq_forward(
+        NatDecision {
+            nat64: true,
+            ..synced_round_trip
+        },
+        sport,
+        dport
+    ));
+    assert!(!local_iface.semantically_eq_forward(
+        NatDecision {
+            nptv6: true,
+            ..synced_round_trip
+        },
+        sport,
+        dport
+    ));
+
+    // Symmetric DNAT preserved-port equivalence vs actual DNAT port change
+    let local_dnat = NatDecision {
+        rewrite_dst: Some(src),
+        rewrite_dst_port: None,
+        ..NatDecision::default()
+    };
+    let synced_dnat_same = NatDecision {
+        rewrite_dst: Some(src),
+        rewrite_dst_port: Some(dport),
+        ..NatDecision::default()
+    };
+    let dnat_port_change = NatDecision {
+        rewrite_dst: Some(src),
+        rewrite_dst_port: Some(8443),
+        ..NatDecision::default()
+    };
+    assert!(local_dnat.semantically_eq_forward(synced_dnat_same, sport, dport));
+    assert!(!local_dnat.semantically_eq_forward(dnat_port_change, sport, dport));
+
+    // Reverse canonical matching (SNAT, DNAT, IP/NAT64/NPTv6, pool-PAT at src_port)
+    let local_rev = local_iface.reverse(src, dst, sport, dport);
+    assert!(synced_round_trip.reverse_canonical_matches(src, dst, sport, dport, local_rev));
+    assert!(!pat_other.reverse_canonical_matches(src, dst, sport, dport, local_rev));
+    assert!(!icmp_conflict.reverse_canonical_matches(src, dst, sport, dport, local_rev));
+    // #18792 S3-F1: reverse carrying `Some(sport)` (indistinguishable from a PAT reverse)
+    // against forward `None` MUST remain rejected.
+    let pat_like_rev = NatDecision {
+        rewrite_dst: Some(src),
+        rewrite_dst_port: Some(sport),
+        ..NatDecision::default()
+    };
+    assert!(!local_iface.reverse_canonical_matches(src, dst, sport, dport, pat_like_rev));
+    // Pool-mode PAT that happened to allocate `allocated_port == src_port` matches
+    // its own exact PAT reverse (`Some(sport)`) as well as preserved-port `None`.
+    assert!(synced_round_trip.reverse_canonical_matches(src, dst, sport, dport, pat_like_rev));
+    // Symmetric DNAT reverse canonical matching
+    let local_dnat_rev = local_dnat.reverse(src, dst, sport, dport);
+    assert!(synced_dnat_same.reverse_canonical_matches(src, dst, sport, dport, local_dnat_rev));
+    assert!(!dnat_port_change.reverse_canonical_matches(src, dst, sport, dport, local_dnat_rev));
+    let dnat_pat_like_rev = NatDecision {
+        rewrite_src: Some(dst),
+        rewrite_src_port: Some(dport),
+        ..NatDecision::default()
+    };
+    assert!(!local_dnat.reverse_canonical_matches(src, dst, sport, dport, dnat_pat_like_rev));
+    // Exact IP / NAT64 / NPTv6 mismatches fail closed on `reverse_canonical_matches`
+    let wrong_rev_dst_ip = NatDecision {
+        rewrite_dst: Some(dst),
+        ..local_rev
+    };
+    assert!(!synced_round_trip.reverse_canonical_matches(src, dst, sport, dport, wrong_rev_dst_ip));
+    assert!(!synced_round_trip.reverse_canonical_matches(
+        src,
+        dst,
+        sport,
+        dport,
+        NatDecision {
+            nat64: true,
+            ..local_rev
+        }
+    ));
+    assert!(!synced_round_trip.reverse_canonical_matches(
+        src,
+        dst,
+        sport,
+        dport,
+        NatDecision {
+            nptv6: true,
+            ..local_rev
+        }
+    ));
+}

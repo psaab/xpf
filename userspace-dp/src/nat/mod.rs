@@ -430,9 +430,12 @@ pub(crate) use source::{
     release_nat64_pool_port,
     acquire_recorded_persistent_inbound_hold, release_recorded_persistent_inbound_hold, release_source_nat_allocation_for_worker_with_hold,
     release_source_nat_allocation_for_worker_preserving_persistent_hold,
+    release_source_nat_pool_allocation_for_worker_preserving_persistent_hold,
     rollback_source_nat_allocation_for_worker_preserving_persistent_hold,
+    rollback_source_nat_pool_allocation_for_worker_preserving_persistent_hold,
     release_synced_source_nat_allocation_shared_authority_with_hold,
     release_synced_source_nat_allocation_shared_authority_preserving_persistent_hold,
+    release_synced_source_nat_pool_allocation_shared_authority_preserving_persistent_hold,
     rollback_synced_source_nat_allocation_shared_authority_preserving_persistent_hold,
     rollback_recorded_persistent_inbound,
     release_synced_source_nat_allocation_untracked,
@@ -555,6 +558,100 @@ impl NatDecision {
             nat64: self.nat64 || other.nat64,
             nptv6: self.nptv6 || other.nptv6,
         }
+    }
+
+    /// Semantic equivalence between two forward `NatDecision`s for the same
+    /// forward tuple `(forward_src_port, forward_dst_port)`.
+    ///
+    /// HA session sync materializes `rewrite_src_port = Some(key.src_port)`
+    /// (and symmetrically `rewrite_dst_port = Some(key.dst_port)`) for
+    /// port-preserving interface SNAT whereas locally originated rows store
+    /// `None`, and BPF-mirror sweeps may drop `source_nat_icmp` to `None`.
+    /// Every translation-bearing address/family flag, every effective
+    /// translated port (any actual PAT port != original port), and any
+    /// conflicting `Some(a) != Some(b)` ICMP provenance are compared strictly.
+    #[inline]
+    pub(crate) fn semantically_eq_forward(
+        self,
+        other: Self,
+        forward_src_port: u16,
+        forward_dst_port: u16,
+    ) -> bool {
+        let Self {
+            rewrite_src,
+            rewrite_dst,
+            rewrite_src_port,
+            rewrite_dst_port,
+            source_nat_icmp,
+            nat64,
+            nptv6,
+        } = self;
+        rewrite_src == other.rewrite_src
+            && rewrite_dst == other.rewrite_dst
+            && nat64 == other.nat64
+            && nptv6 == other.nptv6
+            && rewrite_src_port.unwrap_or(forward_src_port)
+                == other.rewrite_src_port.unwrap_or(forward_src_port)
+            && rewrite_dst_port.unwrap_or(forward_dst_port)
+                == other.rewrite_dst_port.unwrap_or(forward_dst_port)
+            && (source_nat_icmp.is_none()
+                || other.source_nat_icmp.is_none()
+                || source_nat_icmp == other.source_nat_icmp)
+    }
+
+    /// Semantic match between a forward `NatDecision` (`self`) and a local
+    /// canonical reverse `NatDecision` (`reverse_nat`) for the forward tuple
+    /// `(original_src, original_dst, original_src_port, original_dst_port)`.
+    ///
+    /// Compares against `expected_rev = self.reverse(...)` with exact checks on
+    /// `rewrite_src`, `rewrite_dst`, `nat64`, and `nptv6`, while tolerating:
+    /// - a local `R_canonical` carrying `rewrite_dst_port == None` against a
+    ///   round-tripped port-preserving synced forward row carrying
+    ///   `self.rewrite_src_port == Some(original_src_port)` (and symmetrically
+    ///   `rewrite_src_port == None` against `self.rewrite_dst_port == Some(original_dst_port)`),
+    ///   while rejecting any actual PAT translation (`self.rewrite_src_port == Some(p)`
+    ///   with `p != original_src_port`), any mismatched explicit reverse port,
+    ///   and any reverse `Some(orig)` against forward `None` (#18792 S3-F1);
+    /// - one side dropping `source_nat_icmp` to `None` across a BPF-mirror
+    ///   sweep, while rejecting conflicting `Some(a) != Some(b)`.
+    #[inline]
+    pub(crate) fn reverse_canonical_matches(
+        self,
+        original_src: IpAddr,
+        original_dst: IpAddr,
+        original_src_port: u16,
+        original_dst_port: u16,
+        reverse_nat: Self,
+    ) -> bool {
+        let expected_rev = self.reverse(
+            original_src,
+            original_dst,
+            original_src_port,
+            original_dst_port,
+        );
+        let Self {
+            rewrite_src: rev_src,
+            rewrite_dst: rev_dst,
+            rewrite_src_port: rev_src_port,
+            rewrite_dst_port: rev_dst_port,
+            source_nat_icmp: rev_icmp,
+            nat64: rev_nat64,
+            nptv6: rev_nptv6,
+        } = reverse_nat;
+        let dst_port_matches = rev_dst_port == expected_rev.rewrite_dst_port
+            || (rev_dst_port.is_none() && self.rewrite_src_port == Some(original_src_port));
+        let src_port_matches = rev_src_port == expected_rev.rewrite_src_port
+            || (rev_src_port.is_none() && self.rewrite_dst_port == Some(original_dst_port));
+        let icmp_matches = rev_icmp.is_none()
+            || expected_rev.source_nat_icmp.is_none()
+            || rev_icmp == expected_rev.source_nat_icmp;
+        rev_src == expected_rev.rewrite_src
+            && rev_dst == expected_rev.rewrite_dst
+            && rev_nat64 == expected_rev.nat64
+            && rev_nptv6 == expected_rev.nptv6
+            && dst_port_matches
+            && src_port_matches
+            && icmp_matches
     }
 }
 

@@ -251,12 +251,28 @@ fn run_promote_before_fanout_hook() {
 /// `synced_row_incarnation` reports it `Unproven` and promotion never promotes
 /// such a row (#18552 fold 3); the #19153 materialize core always installs
 /// current shared content, never its caller's copy.
+/// #18714: for forward rows (`!entry.metadata.is_reverse`), NAT equality uses
+/// [`NatDecision::semantically_eq_forward`] so a locally originated preserved-
+/// port interface-SNAT row (`rewrite_src_port: None`, `source_nat_icmp: Some`)
+/// matches its HA round-tripped shared row (`rewrite_src_port: Some(src_port)`,
+/// `source_nat_icmp: None`) without spurious `Superseded` churn, while any
+/// actual PAT port/IP/family change or conflicting ICMP type/code remains a
+/// different incarnation. Reverse rows retain exact `NatDecision` equality.
 pub(in crate::afxdp) fn same_synced_incarnation(
     nat: NatDecision,
     session_id: u64,
     entry: &SyncedSessionEntry,
 ) -> bool {
-    entry.decision.nat == nat && (entry.session_id == 0 || entry.session_id == session_id)
+    let nat_matches = if !entry.metadata.is_reverse {
+        entry.decision.nat.semantically_eq_forward(
+            nat,
+            entry.key.src_port,
+            entry.key.dst_port,
+        )
+    } else {
+        entry.decision.nat == nat
+    };
+    nat_matches && (entry.session_id == 0 || entry.session_id == session_id)
 }
 
 /// #18552 (review F2): which incarnation the SHARED row for `key` names,

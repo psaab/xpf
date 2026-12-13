@@ -657,6 +657,16 @@ pub(in crate::afxdp) fn materialize_current_shared_under_permit(
         ),
         MaterializeDivergence::Drop => (None, false),
     };
+    // #19153 / #10582 / #18714: refuse a non-replacing materialize over a live
+    // local incumbent BEFORE taking any persistent-lease hold or worker NAT
+    // reservation. When `fabric_adopted == true` and `captured` (`None`) vs
+    // `current` (`Some(src_port)`) diverged (`Drop`), `allow_replace_local`
+    // becomes `false`; reserving + rolling back `NatHolder::Worker(worker_id)`
+    // would strip the local incumbent's own worker bit on the same interface-
+    // SNAT tuple. Returning here guarantees zero allocator mutation on refusal.
+    if !allow_replace_local && sessions.holds_local_row(&replica.key) {
+        return (MaterializeOutcome::InstallRefused, divergence);
+    }
     let incumbent_persistent_hold = sessions.persistent_lease_hold_for(&replica.key);
     // The first side effect. A shared row's hold belongs to its publisher,
     // not this worker. Acquire one local reference on that exact allocator
@@ -716,15 +726,29 @@ pub(in crate::afxdp) fn materialize_current_shared_under_permit(
     // FIN direction for CLOSING, so a retransmitted FIN would otherwise read
     // as fresh progress and F17 would move the companion's close deadline.
     let incumbent_entry = sessions.entry_with_origin_quiet(&replica_key);
-    let incumbent_same_nat = incumbent_entry
+    let incumbent_exact_nat = incumbent_entry
         .as_ref()
         .is_some_and(|(d, m, _)| !m.is_reverse && d.nat == replica_decision.nat);
+    let incumbent_snat_iface_aliased = incumbent_entry.as_ref().is_some_and(|(d, m, _)| {
+        !m.is_reverse
+            && !d.nat.nat64
+            && !replica_decision.nat.nat64
+            && d.nat.semantically_eq_forward(
+                replica_decision.nat,
+                replica_key.src_port,
+                replica_key.dst_port,
+            )
+    });
+    let incumbent_snat_port_mode_changed = incumbent_entry.as_ref().is_some_and(|(d, m, _)| {
+        !m.is_reverse && d.nat.rewrite_src_port.is_none() != replica_decision.nat.rewrite_src_port.is_none()
+    });
     // #18792: lazy materialization adopts `NatHolder::Worker(worker_id)` on
     // forward NAT rows (preserving persistent holds) so this worker's eventual
     // reap/remove releases its own bit cleanly while `NatHolder::SharedAuthority`
     // pins the port across un-materialized workers. Rolled back on install refusal.
     let alias_books_nothing = crate::session::is_forward_wire_alias(&replica_key, replica_decision.nat);
     let mut reserved_snat_worker = false;
+    let mut reserved_snat_worker_pool_only = false;
     let mut reserved_nat64_worker = false;
     if !replica_metadata.is_reverse && !alias_books_nothing {
         if replica_decision.nat.rewrite_src.is_some() && !replica_decision.nat.nat64 {
@@ -744,8 +768,10 @@ pub(in crate::afxdp) fn materialize_current_shared_under_permit(
                 worker_id,
                 synced_domains,
             ) {
-                if !incumbent_same_nat {
+                if !incumbent_snat_iface_aliased {
                     reserved_snat_worker = true;
+                } else if !incumbent_exact_nat && incumbent_snat_port_mode_changed {
+                    reserved_snat_worker_pool_only = true;
                 }
             } else {
                 super::worker_commands::note_worker_synced_nat_reserve_refused();
@@ -760,7 +786,7 @@ pub(in crate::afxdp) fn materialize_current_shared_under_permit(
                 now_ns,
                 worker_id,
             ) {
-                if !incumbent_same_nat {
+                if !incumbent_exact_nat {
                     reserved_nat64_worker = true;
                 }
             } else {
@@ -792,15 +818,27 @@ pub(in crate::afxdp) fn materialize_current_shared_under_permit(
             && !crate::session::is_forward_wire_alias(&replica_key, inc_decision.nat)
         {
             if inc_decision.nat.rewrite_src.is_some() && !inc_decision.nat.nat64 {
-                crate::nat::release_source_nat_allocation_for_worker_preserving_persistent_hold(
-                    &forwarding.iface_nat_allocators,
-                    &forwarding.source_nat_rules,
-                    &replica_key,
-                    inc_decision.nat,
-                    inc_metadata.is_reverse,
-                    now_ns,
-                    worker_id,
-                );
+                if !incumbent_snat_iface_aliased {
+                    crate::nat::release_source_nat_allocation_for_worker_preserving_persistent_hold(
+                        &forwarding.iface_nat_allocators,
+                        &forwarding.source_nat_rules,
+                        &replica_key,
+                        inc_decision.nat,
+                        inc_metadata.is_reverse,
+                        now_ns,
+                        worker_id,
+                    );
+                } else if incumbent_snat_port_mode_changed {
+                    crate::nat::release_source_nat_pool_allocation_for_worker_preserving_persistent_hold(
+                        &forwarding.iface_nat_allocators,
+                        &forwarding.source_nat_rules,
+                        &replica_key,
+                        inc_decision.nat,
+                        inc_metadata.is_reverse,
+                        now_ns,
+                        worker_id,
+                    );
+                }
             }
             if inc_decision.nat.nat64 {
                 crate::nat64::release_nat64_allocation_for_worker(
@@ -828,6 +866,16 @@ pub(in crate::afxdp) fn materialize_current_shared_under_permit(
     } else {
         if reserved_snat_worker {
             crate::nat::rollback_source_nat_allocation_for_worker_preserving_persistent_hold(
+                &forwarding.iface_nat_allocators,
+                &forwarding.source_nat_rules,
+                &replica_key,
+                replica_decision.nat,
+                replica_metadata.is_reverse,
+                now_ns,
+                worker_id,
+            );
+        } else if reserved_snat_worker_pool_only {
+            crate::nat::rollback_source_nat_pool_allocation_for_worker_preserving_persistent_hold(
                 &forwarding.iface_nat_allocators,
                 &forwarding.source_nat_rules,
                 &replica_key,
