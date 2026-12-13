@@ -297,6 +297,7 @@ fn basic_accept_discard() {
                     flex_match: None,
                     source_ports_except: vec![],
                     destination_ports_except: vec![],
+                    ..Default::default()
                 },
                 FirewallTermSnapshot {
                     name: "allow-all".into(),
@@ -335,6 +336,7 @@ fn basic_accept_discard() {
                     flex_match: None,
                     source_ports_except: vec![],
                     destination_ports_except: vec![],
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -861,6 +863,7 @@ fn port_range_matching() {
                 flex_match: None,
                 source_ports_except: vec![],
                 destination_ports_except: vec![],
+                ..Default::default()
             }],
             ..Default::default()
         }],
@@ -946,6 +949,7 @@ fn destination_port_except_negation() {
                 flex_match: None,
                 source_ports_except: vec![],
                 destination_ports_except: vec!["22".into(), "80".into()],
+                ..Default::default()
             }],
             ..Default::default()
         }],
@@ -1046,6 +1050,7 @@ fn source_port_except_negation() {
                 flex_match: None,
                 source_ports_except: vec!["53".into()],
                 destination_ports_except: vec![],
+                ..Default::default()
             }],
             ..Default::default()
         }],
@@ -1313,6 +1318,7 @@ fn protocol_matching() {
                 flex_match: None,
                 source_ports_except: vec![],
                 destination_ports_except: vec![],
+                ..Default::default()
             }],
             ..Default::default()
         }],
@@ -1575,6 +1581,7 @@ fn dscp_rewrite_action() {
                 flex_match: None,
                 source_ports_except: vec![],
                 destination_ports_except: vec![],
+                ..Default::default()
             }],
             ..Default::default()
         }],
@@ -1638,6 +1645,7 @@ fn dscp_rewrite_action_allows_default_zero() {
                 flex_match: None,
                 source_ports_except: vec![],
                 destination_ports_except: vec![],
+                ..Default::default()
             }],
             ..Default::default()
         }],
@@ -1694,6 +1702,7 @@ fn single_rate_policer_discard_is_enforced() {
             bandwidth_bps: 8_000, // 1000 bytes/sec committed rate
             burst_bytes: 1_000,   // 1000-byte bucket
             discard_excess: true,
+            ..Default::default()
         }],
     );
 
@@ -1980,6 +1989,7 @@ fn single_rate_policer_instances_are_term_scoped_11333() {
             bandwidth_bps: 8_000,
             burst_bytes: 1_000,
             discard_excess: true,
+            ..Default::default()
         }],
     );
     let filter = state.filters.get("inet:legacy-rl").expect("compiled filter");
@@ -2270,6 +2280,8 @@ fn cached_three_color_replay_latest_policer_dscp_wins_15793() {
             flex_value: 0,
             flex_mask: 0,
             flex_match_start: FlexMatchStart::Layer3,
+            packet_lengths: PacketLengthMatcher::Any,
+            packet_length_constrained: false,
             action: FilterAction::Accept,
             continue_term: cont,
             count: String::new(),
@@ -2298,6 +2310,7 @@ fn cached_three_color_replay_latest_policer_dscp_wins_15793() {
         has_dscp_match_terms: false,
         has_per_packet_l4_match_terms: false,
         has_three_color_policer_terms: true,
+        tss: None,
     };
     // Fresh/inline walk: latest matched term wins.
     let fresh = evaluate_filter_ref_tx_selection_runtime_counted(
@@ -3382,6 +3395,7 @@ fn multiple_terms_first_match_wins() {
                     flex_match: None,
                     source_ports_except: vec![],
                     destination_ports_except: vec![],
+                    ..Default::default()
                 },
                 FirewallTermSnapshot {
                     name: "deny-all-udp".into(),
@@ -3420,6 +3434,7 @@ fn multiple_terms_first_match_wins() {
                     flex_match: None,
                     source_ports_except: vec![],
                     destination_ports_except: vec![],
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -3498,6 +3513,7 @@ fn source_dest_address_matching() {
                 flex_match: None,
                 source_ports_except: vec![],
                 destination_ports_except: vec![],
+                ..Default::default()
             }],
             ..Default::default()
         }],
@@ -3780,6 +3796,7 @@ fn filter_result_modifiers_roundtrip_5444() {
             bandwidth_bps: 1_000_000,
             burst_bytes: 125_000,
             discard_excess: false,
+            ..Default::default()
         }],
         &ifaces,
         "",
@@ -13148,6 +13165,7 @@ fn defined_single_rate_policer_ref_6540_compiles() {
             bandwidth_bps: 1_000_000,
             burst_bytes: 125_000,
             discard_excess: true,
+            ..Default::default()
         }],
         &ifaces,
         "",
@@ -13210,6 +13228,7 @@ fn degenerate_meter_only_policer_ref_6540_is_defined_and_must_not_be_rejected() 
             bandwidth_bps: 0,
             burst_bytes: 0,
             discard_excess: false,
+            ..Default::default()
         }],
         &ifaces,
         "",
@@ -14179,6 +14198,8 @@ fn live_tx_selection_walks_do_not_clone_handles_16496() {
         flex_value: 0,
         flex_mask: 0,
         flex_match_start: FlexMatchStart::Layer3,
+        packet_lengths: PacketLengthMatcher::Any,
+        packet_length_constrained: false,
         action: FilterAction::Accept,
         continue_term: cont,
         count: "hits".into(),
@@ -14217,6 +14238,7 @@ fn live_tx_selection_walks_do_not_clone_handles_16496() {
         has_dscp_match_terms: false,
         has_per_packet_l4_match_terms: false,
         has_three_color_policer_terms: true,
+        tss: None,
     };
     let src = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
     let dst = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
@@ -14511,6 +14533,8 @@ fn tx_selection_live_walk_dedups_repeated_policer_id_zero_alloc_19472() {
             flex_value: 0,
             flex_mask: 0,
             flex_match_start: FlexMatchStart::Layer3,
+            packet_lengths: PacketLengthMatcher::Any,
+            packet_length_constrained: false,
             action: FilterAction::Accept,
             continue_term: cont,
             count: String::new(),
@@ -14539,6 +14563,7 @@ fn tx_selection_live_walk_dedups_repeated_policer_id_zero_alloc_19472() {
         has_dscp_match_terms: false,
         has_per_packet_l4_match_terms: false,
         has_three_color_policer_terms: true,
+        tss: None,
     };
     let src = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
     let dst = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
@@ -14628,6 +14653,7 @@ fn tx_selection_live_walk_dedups_repeated_policer_id_zero_alloc_19472() {
         has_dscp_match_terms: false,
         has_per_packet_l4_match_terms: false,
         has_three_color_policer_terms: true,
+        tss: None,
     };
     let replay_filter = Filter {
         id: 3,
@@ -14642,6 +14668,7 @@ fn tx_selection_live_walk_dedups_repeated_policer_id_zero_alloc_19472() {
         has_dscp_match_terms: false,
         has_per_packet_l4_match_terms: false,
         has_three_color_policer_terms: true,
+        tss: None,
     };
     let mut spill_metered = MeteredThreeColorPolicers::new();
     let first = evaluate_filter_ref_tx_selection_runtime_counted_dedup(

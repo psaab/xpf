@@ -1966,6 +1966,8 @@
     "log": false,
     "name": "",
     "next_term": false,
+    "packet_length_unrepresentable": false,
+    "packet_lengths": [],
     "policer": "",
     "ports_unrepresentable": false,
     "protocols": [],
@@ -2010,6 +2012,8 @@
     "log": false,
     "name": "",
     "next_term": false,
+    "packet_length_unrepresentable": false,
+    "packet_lengths": [],
     "policer": "",
     "ports_unrepresentable": false,
     "protocols": [],
@@ -2576,8 +2580,11 @@
   "policer_snapshot": {
     "bandwidth_bps": 0,
     "burst_bytes": 0,
+    "burst_packets": 0,
     "discard_excess": false,
-    "name": ""
+    "name": "",
+    "pps_limit": 0,
+    "then_action": ""
   },
   "policy_application_snapshot": {
     "destination_port": "",

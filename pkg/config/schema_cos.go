@@ -486,6 +486,26 @@ var schemaFirewall = &schemaNode{desc: "Firewall filters and policers", children
 				validator:     ValidatePolicerBurstSize,
 				children:      nil,
 			},
+			"pps-limit": {
+				desc:          "Packet rate limit in packets per second (k|m|g suffix)",
+				args:          1,
+				placeholder:   "<pps>",
+				valueType:     ValueInteger,
+				valueDesc:     "Packet rate in packets/sec (e.g. 1000, 10k, 1m); must be non-zero and must not overflow",
+				valueExamples: []string{"1000", "100k"},
+				validator:     ValidatePolicerPpsLimit,
+				children:      nil,
+			},
+			"burst-packets": {
+				desc:          "Burst size limit in packets (k|m|g suffix)",
+				args:          1,
+				placeholder:   "<packets>",
+				valueType:     ValueInteger,
+				valueDesc:     "Burst size in packets (>= 1; e.g. 100, 1k); must not overflow",
+				valueExamples: []string{"100", "1k"},
+				validator:     ValidatePolicerBurstPackets,
+				children:      nil,
+			},
 		}},
 		"logical-interface-policer": {desc: "Logical interface policer (shared across protocol families)", children: nil},
 		// closedWorldOpaque: the then grammar is compiler-owned (#9882
@@ -497,6 +517,7 @@ var schemaFirewall = &schemaNode{desc: "Firewall filters and policers", children
 			"discard":          {desc: "Discard excess traffic (default)", children: nil},
 			"loss-priority":    {desc: "Set loss priority for excess traffic (high|medium-high|medium-low|low)", args: 1, placeholder: "<priority>", children: nil},
 			"forwarding-class": {desc: "Set forwarding class for excess traffic (marks and forwards; meter-only on this dataplane — #9882)", args: 1, placeholder: "<class>", children: nil},
+			"dscp":             {desc: "Rewrite DSCP value for excess traffic (name or 0-63)", args: 1, placeholder: "<dscp>", children: nil},
 		}},
 	}},
 	"three-color-policer": {desc: "Three-color policer", args: 1, multi: true, placeholder: "<name>", children: map[string]*schemaNode{
@@ -633,6 +654,7 @@ var schemaFirewall = &schemaNode{desc: "Firewall filters and policers", children
 						"icmp-type":               {desc: "Match ICMP type (numeric)", args: 1, multi: true, placeholder: "<type>", children: nil, refuseNonLeafBlockChildren: true},
 						"icmp-code":               {desc: "Match ICMP code (numeric)", args: 1, multi: true, placeholder: "<code>", children: nil, refuseNonLeafBlockChildren: true},
 						"tcp-flags":               {desc: "Match TCP flags", args: 1, multi: true, placeholder: "<flags>", children: nil, refuseNonLeafBlockChildren: true},
+						"packet-length":           {desc: "Match IP packet length or min-max range (0-65535)", args: 1, multi: true, placeholder: "<length|min-max>", children: nil, refuseNonLeafBlockChildren: true},
 						"is-fragment":             {desc: "Match fragmented packets", children: nil},
 						"flexible-match-range": {desc: "Flexible packet field match", children: map[string]*schemaNode{
 							"range": {desc: "Named flexible match range", args: 1, placeholder: "<name>", children: map[string]*schemaNode{
@@ -751,6 +773,7 @@ var schemaFirewall = &schemaNode{desc: "Firewall filters and policers", children
 						"icmp-type":               {desc: "Match ICMP type (numeric)", args: 1, multi: true, placeholder: "<type>", children: nil, refuseNonLeafBlockChildren: true},
 						"icmp-code":               {desc: "Match ICMP code (numeric)", args: 1, multi: true, placeholder: "<code>", children: nil, refuseNonLeafBlockChildren: true},
 						"tcp-flags":               {desc: "Match TCP flags", args: 1, multi: true, placeholder: "<flags>", children: nil, refuseNonLeafBlockChildren: true},
+						"packet-length":           {desc: "Match IP packet length or min-max range (0-65535)", args: 1, multi: true, placeholder: "<length|min-max>", children: nil, refuseNonLeafBlockChildren: true},
 						"is-fragment":             {desc: "Match fragmented packets", children: nil},
 						"flexible-match-range": {desc: "Flexible packet field match", children: map[string]*schemaNode{
 							"range": {desc: "Named flexible match range", args: 1, placeholder: "<name>", children: map[string]*schemaNode{

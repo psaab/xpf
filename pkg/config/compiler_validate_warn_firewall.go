@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"sort"
+	"strings"
 )
 
 // validateFilterLossPriorityWarnings emits a WARN-only commit-time message for
@@ -86,9 +87,13 @@ func validateSingleRatePolicerMarkingWarnings(cfg *Config) []string {
 	}
 	names := make([]string, 0, len(cfg.Firewall.Policers))
 	for name, pol := range cfg.Firewall.Policers {
-		if pol != nil && pol.ThenAction != "" && pol.ThenAction != "discard" {
-			names = append(names, name)
+		if pol == nil || pol.ThenAction == "" || pol.ThenAction == "discard" {
+			continue
 		}
+		if dscpTok, ok := strings.CutPrefix(pol.ThenAction, "dscp "); ok && filterDSCPResolvable(strings.TrimSpace(dscpTok)) {
+			continue
+		}
+		names = append(names, name)
 	}
 	sort.Strings(names)
 	warnings := make([]string, 0, len(names))
@@ -577,6 +582,8 @@ func firewallTermFromUnconstrained(t *FirewallFilterTerm) bool {
 		len(t.UnknownICMPCodes) == 0 &&
 		len(t.UnknownPorts) == 0 &&
 		len(t.UnknownAddresses) == 0 &&
+		len(t.PacketLengths) == 0 &&
+		len(t.UnknownPacketLengths) == 0 &&
 		len(t.TCPFlags) == 0 &&
 		!t.IsFragment &&
 		t.FlexMatch == nil &&

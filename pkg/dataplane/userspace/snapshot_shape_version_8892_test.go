@@ -260,7 +260,7 @@ func shapeDigest8892(t *testing.T) (string, int) {
 // refuse every snapshot in exchange for nothing. The golden below moved to the
 // #9984-merge digest; ProtocolVersion was 24 until #10018's lease-wire bump.
 const (
-	snapshotShapeGolden8892 = "d66c04ed98178ac47bde4134b2dcea81674910b6db29609fbfc02fb68bba337f"
+	snapshotShapeGolden8892 = "8dbb728e30322026e71a181591fd01e9ca511f0a11bb6236b85eb74b3f8a1be5"
 	// v13 BUMPED (issue 9412) against the SAME digest. The TCP close class
 	// crosses the HA session-sync path, and the old behaviour is the defect it
 	// fixes, so the v9 rule requires the bump. The session-sync messages are not
@@ -740,7 +740,16 @@ const (
 	// `userspace_ctrl_gen` at 0/0. ProtocolVersion and golden move together
 	// (81 -> 82).
 	// Digest: d66c04ed98178ac47bde4134b2dcea81674910b6db29609fbfc02fb68bba337f.
-	snapshotShapeVersion8892 = 82
+	// v82 -> v83 (#19585): FirewallTermSnapshot adds `packet_lengths` and
+	// `packet_length_unrepresentable` for `from packet-length` matching, and
+	// PolicerSnapshot adds `pps_limit` and `burst_packets` (and Rust now reads
+	// `then_action`) for per-packet (PPS) filter policers and DSCP remarking.
+	// A v82 helper ignores packet_lengths (widening a discard/reject term to
+	// match all packet lengths) and ignores pps_limit/burst_packets (failing a
+	// PPS policer closed as 0-rate), so ProtocolVersion and golden move
+	// together (82 -> 83).
+	// Digest: 8dbb728e30322026e71a181591fd01e9ca511f0a11bb6236b85eb74b3f8a1be5.
+	snapshotShapeVersion8892 = 83
 )
 
 func TestSnapshotShapeIsPinnedToProtocolVersion8892(t *testing.T) {

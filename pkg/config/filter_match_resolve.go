@@ -377,3 +377,64 @@ func recordFilterAddrTokens(term *FirewallFilterTerm, values []string) {
 		}
 	}
 }
+
+// resolveFilterPacketLength parses a single `from packet-length` token
+// (an ASCII decimal integer 0..65535 or an inclusive `low-high` range with
+// 0 <= low <= high <= 65535) and returns its canonical string form (#19585).
+func resolveFilterPacketLength(tok string) (string, bool) {
+	s := strings.TrimSpace(tok)
+	if s == "" {
+		return "", false
+	}
+	parseU16Digits := func(part string) (uint16, bool) {
+		if part == "" {
+			return 0, false
+		}
+		for i := 0; i < len(part); i++ {
+			if part[i] < '0' || part[i] > '9' {
+				return 0, false
+			}
+		}
+		v, err := strconv.ParseUint(part, 10, 16)
+		if err != nil {
+			return 0, false
+		}
+		return uint16(v), true
+	}
+	if lowStr, highStr, isRange := strings.Cut(s, "-"); isRange {
+		low, okL := parseU16Digits(lowStr)
+		high, okH := parseU16Digits(highStr)
+		if !okL || !okH || low > high {
+			return "", false
+		}
+		if low == high {
+			return strconv.FormatUint(uint64(low), 10), true
+		}
+		return strconv.FormatUint(uint64(low), 10) + "-" + strconv.FormatUint(uint64(high), 10), true
+	}
+	n, ok := parseU16Digits(s)
+	if !ok {
+		return "", false
+	}
+	return strconv.FormatUint(uint64(n), 10), true
+}
+
+// resolveFilterPacketLengthTokens canonicalizes every `from packet-length`
+// token (#19585). Invalid tokens are kept verbatim and recorded on
+// term.UnknownPacketLengths so strict commit rejects them and tolerant
+// snapshots set PacketLengthUnrepresentable (fail-closed).
+func resolveFilterPacketLengthTokens(in []string, term *FirewallFilterTerm) []string {
+	out := make([]string, 0, len(in))
+	for _, tok := range in {
+		if strings.TrimSpace(tok) == "" {
+			continue
+		}
+		if canon, ok := resolveFilterPacketLength(tok); ok {
+			out = append(out, canon)
+		} else {
+			out = append(out, tok)
+			term.UnknownPacketLengths = append(term.UnknownPacketLengths, tok)
+		}
+	}
+	return out
+}

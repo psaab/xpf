@@ -14,10 +14,9 @@
 // configured rewrite.
 
 use super::super::*;
+use super::super::tss::{TssFamily, find_next_matching_term};
 use super::eval::filter_log_match;
-use super::matching::{
-    AddrFamily, V4Family, V6Family, term_matches_family,
-};
+use super::matching::{V4Family, V6Family};
 use super::policer::{MeteredThreeColorPolicers, apply_term_three_color_policer_dedup};
 
 #[inline]
@@ -368,7 +367,7 @@ fn evaluate_filter_ref_tx_selection_runtime_inner<'a>(
 
 #[inline]
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
-fn evaluate_filter_ref_tx_selection_counted_family<'a, F: AddrFamily>(
+fn evaluate_filter_ref_tx_selection_counted_family<'a, F: TssFamily>(
     filter: &'a Filter,
     src_ip: F::Addr,
     dst_ip: F::Addr,
@@ -401,12 +400,11 @@ fn evaluate_filter_ref_tx_selection_counted_family<'a, F: AddrFamily>(
         None
     };
     let mut acc = TxSelectionFilterResult::default();
-    for term in &filter.terms[from_term.min(filter.terms.len())..] {
-        if !term_matches_family::<F>(
-            term, src_ip, dst_ip, protocol, src_port, dst_port, dscp, extra,
-        ) {
-            continue;
-        }
+    let mut next_idx = from_term.min(filter.terms.len());
+    while let Some(term_idx) = find_next_matching_term::<F>(
+        filter, src_ip, dst_ip, protocol, src_port, dst_port, dscp, extra, next_idx,
+    ) {
+        let term = &filter.terms[term_idx];
         // #4085: skip the counter on the ingress tx-selection leg (count_terms
         // == false) — the input-filter action-eval already recorded it once.
         if count_terms && term.has_count {
@@ -430,6 +428,7 @@ fn evaluate_filter_ref_tx_selection_counted_family<'a, F: AddrFamily>(
             acc.action = term.action;
             return acc;
         }
+        next_idx = term_idx + 1;
     }
     acc
 }

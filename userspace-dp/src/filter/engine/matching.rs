@@ -84,6 +84,20 @@ fn per_packet_l4_matches(term: &FilterTerm, protocol: u8, extra: TermMatchExtra<
     if !flex_matches(term, extra.flex_l3, extra.flex_l4) {
         return false;
     }
+    // #19585: `from packet-length` matches IPv4 total_len / IPv6 40+payload_len.
+    // Fails closed if no packet_len is present on this path or if constrained
+    // with an unparseable/empty matcher.
+    if term.packet_length_constrained {
+        if matches!(term.packet_lengths, PacketLengthMatcher::Any) {
+            return false;
+        }
+        let Some(pkt_len) = extra.packet_len else {
+            return false;
+        };
+        if !term.packet_lengths.matches(pkt_len) {
+            return false;
+        }
+    }
     true
 }
 
@@ -200,15 +214,15 @@ fn protocol_bitmap_matches(term: &FilterTerm, protocol: u8, extra: TermMatchExtr
 /// per-direction and shared across families (FilterTerm keeps one
 /// `source_except`/`dest_except` pair); only the prefix vec + address differ
 /// per family, selected by `F`.
-pub(super) trait AddrFamily {
+pub(in crate::filter) trait AddrFamily {
     type Addr: Copy;
     type Prefix: crate::prefix::AddrPrefix<Addr = Self::Addr>;
     fn src_nets(term: &FilterTerm) -> &[Self::Prefix];
     fn dst_nets(term: &FilterTerm) -> &[Self::Prefix];
 }
 
-pub(super) struct V4Family;
-pub(super) struct V6Family;
+pub(in crate::filter) struct V4Family;
+pub(in crate::filter) struct V6Family;
 
 impl AddrFamily for V4Family {
     type Addr = Ipv4Addr;
@@ -238,7 +252,7 @@ impl AddrFamily for V6Family {
 
 #[inline(always)]
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
-pub(super) fn term_matches_family<F: AddrFamily>(
+pub(in crate::filter) fn term_matches_family<F: AddrFamily>(
     term: &FilterTerm,
     src_ip: F::Addr,
     dst_ip: F::Addr,

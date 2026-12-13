@@ -46,6 +46,26 @@ pub(in crate::afxdp) use headers::{
 pub(crate) use headers::{
     NAT64_IPV4_IDENTIFICATION, NAT64_IPV6_IDENTIFICATION, map_ipv4_identification,
 };
+
+#[cfg(test)]
+pub(crate) fn extract_frame_term_extra_for_test(
+    frame: &[u8],
+    addr_family: u8,
+    protocol: u8,
+    l3_offset: u16,
+    l4_offset: u16,
+) -> crate::filter::TermMatchExtra<'_> {
+    inspect::term_match_extra_from_frame(
+        frame,
+        ForwardPacketMeta {
+            addr_family,
+            protocol,
+            l3_offset,
+            l4_offset,
+            ..Default::default()
+        },
+    )
+}
 // #2844: re-exported `pub(crate)` so the top-level `crate::nat64`
 // module (outside `crate::afxdp`) can use the one SSOT Ethernet writer.
 pub(crate) use headers::write_eth_header_slice;

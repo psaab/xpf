@@ -269,6 +269,12 @@ type FirewallTermSnapshot struct {
 	// serde(default) on the Rust side keeps wire parity with an older Go
 	// control plane that omits the field (#1961).
 	FlexMatch *FlexMatchSnapshot `json:"flex_match,omitempty"`
+	// PacketLengths carries `from packet-length` values/ranges ("64", "64-128")
+	// matched against IPv4 total_len and IPv6 40+payload_len (#19585).
+	// Cache-sensitive (NOT in SessionKey). omitempty + Rust serde(default)
+	// preserve additive wire compatibility.
+	PacketLengths               []string `json:"packet_lengths,omitempty"`
+	PacketLengthUnrepresentable bool     `json:"packet_length_unrepresentable,omitempty"`
 }
 
 // FlexMatchSnapshot is the wire form of a firewall-filter term's
@@ -316,6 +322,11 @@ type PolicerSnapshot struct {
 	// warnings identify both limitations.
 	ThenAction              string `json:"then_action,omitempty"`
 	LogicalInterfacePolicer bool   `json:"logical_interface_policer,omitempty"`
+	// PpsLimit and BurstPackets configure per-packet (PPS) token-bucket mode
+	// (#19585). Mutually exclusive with BandwidthBps/BurstBytes; omitted for
+	// byte-rate policers to keep existing snapshots byte-identical.
+	PpsLimit     uint64 `json:"pps_limit,omitempty"`
+	BurstPackets uint64 `json:"burst_packets,omitempty"`
 }
 
 type ThreeColorPolicerSnapshot struct {

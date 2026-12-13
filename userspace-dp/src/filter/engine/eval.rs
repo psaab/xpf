@@ -38,9 +38,8 @@
 // one.
 
 use super::super::*;
-use super::matching::{
-    AddrFamily, V4Family, V6Family, term_matches, term_matches_family,
-};
+use super::super::tss::{TssFamily, find_next_matching_term};
+use super::matching::{V4Family, V6Family};
 // #5857: the lo0 host-bound filter meters its three-color policer on the same
 // runtime the interface TX-selection leg uses (`merge_matched_tx_modifiers`).
 use super::policer::apply_term_three_color_policer;
@@ -148,7 +147,7 @@ pub(super) fn evaluate_filter_ref_counted(
 
 #[inline]
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
-fn evaluate_filter_ref_counted_family<F: AddrFamily>(
+fn evaluate_filter_ref_counted_family<F: TssFamily>(
     filter: &Filter,
     src_ip: F::Addr,
     dst_ip: F::Addr,
@@ -165,13 +164,13 @@ fn evaluate_filter_ref_counted_family<F: AddrFamily>(
     // matched terminating term applies its action+modifiers and returns. If no
     // term terminates, the accumulated modifiers ride the default Accept.
     // #16128: one family-generic body behind the v4/v6 wrappers.
+    // #19585: delegates term lookup to TSS when compiled (>48 terms), linear otherwise.
     let mut acc = FilterResult::default();
-    for term in &filter.terms {
-        if !term_matches_family::<F>(
-            term, src_ip, dst_ip, protocol, src_port, dst_port, dscp, extra,
-        ) {
-            continue;
-        }
+    let mut next_idx = 0usize;
+    while let Some(term_idx) = find_next_matching_term::<F>(
+        filter, src_ip, dst_ip, protocol, src_port, dst_port, dscp, extra, next_idx,
+    ) {
+        let term = &filter.terms[term_idx];
         if term.has_count {
             record_filter_counter(&term.counter, packet_bytes);
         }
@@ -181,6 +180,7 @@ fn evaluate_filter_ref_counted_family<F: AddrFamily>(
             normalize_log_match_action(&mut acc);
             return acc;
         }
+        next_idx = term_idx + 1;
     }
     normalize_log_match_action(&mut acc);
     acc
@@ -446,7 +446,7 @@ fn evaluate_filter_ref_non_routing_counted(
 
 #[inline]
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
-fn evaluate_filter_ref_non_routing_counted_family<F: AddrFamily>(
+fn evaluate_filter_ref_non_routing_counted_family<F: TssFamily>(
     filter: &Filter,
     src_ip: F::Addr,
     dst_ip: F::Addr,
@@ -475,12 +475,11 @@ fn evaluate_filter_ref_non_routing_counted_family<F: AddrFamily>(
     // #16128: one family-generic body behind the v4/v6 wrappers.
     let (always_count, replay_on_terminal_deny) = count_policy.counting();
     let mut acc = FilterResult::default();
-    for (term_idx, term) in filter.terms.iter().enumerate() {
-        if !term_matches_family::<F>(
-            term, src_ip, dst_ip, protocol, src_port, dst_port, dscp, extra,
-        ) {
-            continue;
-        }
+    let mut next_idx = 0usize;
+    while let Some(term_idx) = find_next_matching_term::<F>(
+        filter, src_ip, dst_ip, protocol, src_port, dst_port, dscp, extra, next_idx,
+    ) {
+        let term = &filter.terms[term_idx];
         if !term.routing_instance.is_empty() {
             // #14659: preserve fall-through modifiers (policer drop, log,
             // FC/DSCP) accumulated from `next term` terms; the routing
@@ -522,6 +521,7 @@ fn evaluate_filter_ref_non_routing_counted_family<F: AddrFamily>(
             normalize_log_match_action(&mut acc);
             return acc;
         }
+        next_idx = term_idx + 1;
     }
     normalize_log_match_action(&mut acc);
     acc
@@ -555,7 +555,7 @@ fn evaluate_filter_ref_non_routing_counted_v4(
 /// the recorded set matches.
 #[inline]
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
-fn count_matched_non_routing_terms_family<F: AddrFamily>(
+fn count_matched_non_routing_terms_family<F: TssFamily>(
     filter: &Filter,
     src_ip: F::Addr,
     dst_ip: F::Addr,
@@ -567,12 +567,11 @@ fn count_matched_non_routing_terms_family<F: AddrFamily>(
     packet_bytes: u64,
     terminal: &FilterTerm,
 ) {
-    for term in &filter.terms {
-        if !term_matches_family::<F>(
-            term, src_ip, dst_ip, protocol, src_port, dst_port, dscp, extra,
-        ) {
-            continue;
-        }
+    let mut next_idx = 0usize;
+    while let Some(term_idx) = find_next_matching_term::<F>(
+        filter, src_ip, dst_ip, protocol, src_port, dst_port, dscp, extra, next_idx,
+    ) {
+        let term = &filter.terms[term_idx];
         // A routing-instance term would have made the main loop return default
         // before reaching the terminal; it can never precede `terminal` here.
         if term.has_count {
@@ -581,6 +580,7 @@ fn count_matched_non_routing_terms_family<F: AddrFamily>(
         if std::ptr::eq(term, terminal) {
             return;
         }
+        next_idx = term_idx + 1;
     }
 }
 
@@ -614,7 +614,7 @@ pub(super) fn filter_log_match(filter: &Filter, term: &FilterTerm) -> Option<Fil
 }
 
 #[inline]
-fn evaluate_filter_ref_routing_instance_counted_family<'a, F: AddrFamily>(
+fn evaluate_filter_ref_routing_instance_counted_family<'a, F: TssFamily>(
     filter: &'a Filter,
     src_ip: F::Addr,
     dst_ip: F::Addr,
@@ -631,12 +631,11 @@ fn evaluate_filter_ref_routing_instance_counted_family<'a, F: AddrFamily>(
     count: bool,
 ) -> Option<FilterRoutingInstanceResult<'a>> {
     let mut acc_log: Option<FilterLogMatch> = None;
-    for term in &filter.terms {
-        if !term_matches_family::<F>(
-            term, src_ip, dst_ip, protocol, src_port, dst_port, dscp, extra,
-        ) {
-            continue;
-        }
+    let mut next_idx = 0usize;
+    while let Some(term_idx) = find_next_matching_term::<F>(
+        filter, src_ip, dst_ip, protocol, src_port, dst_port, dscp, extra, next_idx,
+    ) {
+        let term = &filter.terms[term_idx];
         if count && term.has_count {
             record_filter_counter(&term.counter, packet_bytes);
         }
@@ -654,6 +653,7 @@ fn evaluate_filter_ref_routing_instance_counted_family<'a, F: AddrFamily>(
             if let Some(lm) = filter_log_match(filter, term) {
                 acc_log = Some(lm);
             }
+            next_idx = term_idx + 1;
             continue;
         }
         let routing_instance =
@@ -965,22 +965,21 @@ pub(crate) fn filter_ref_static_verdict(
 /// pair. Walk with the real packet fields so an earlier per-packet terminal
 /// action retains precedence; only return true when the selected denying term
 /// itself has no per-packet constraints. No counters/logging or allocations.
-pub(crate) fn filter_ref_deny_is_flow_invariant(
+fn filter_ref_deny_is_flow_invariant_family<F: TssFamily>(
     filter: &Filter,
-    src_ip: IpAddr,
-    dst_ip: IpAddr,
+    src_ip: F::Addr,
+    dst_ip: F::Addr,
     protocol: u8,
     src_port: u16,
     dst_port: u16,
     dscp: u8,
     extra: TermMatchExtra<'_>,
 ) -> bool {
-    for term in &filter.terms {
-        if !term_matches(
-            term, src_ip, dst_ip, protocol, src_port, dst_port, dscp, extra,
-        ) {
-            continue;
-        }
+    let mut next_idx = 0usize;
+    while let Some(term_idx) = find_next_matching_term::<F>(
+        filter, src_ip, dst_ip, protocol, src_port, dst_port, dscp, extra, next_idx,
+    ) {
+        let term = &filter.terms[term_idx];
         // The ordinary non-routing evaluation defers this case to the PBR
         // evaluator; it is not an input-filter terminal decision here.
         if !term.routing_instance.is_empty() {
@@ -991,8 +990,30 @@ pub(crate) fn filter_ref_deny_is_flow_invariant(
                 && !term.dscp_match_enabled
                 && !term.has_per_packet_l4_match();
         }
+        next_idx = term_idx + 1;
     }
     false
+}
+
+pub(crate) fn filter_ref_deny_is_flow_invariant(
+    filter: &Filter,
+    src_ip: IpAddr,
+    dst_ip: IpAddr,
+    protocol: u8,
+    src_port: u16,
+    dst_port: u16,
+    dscp: u8,
+    extra: TermMatchExtra<'_>,
+) -> bool {
+    match (src_ip, dst_ip) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => filter_ref_deny_is_flow_invariant_family::<V4Family>(
+            filter, src, dst, protocol, src_port, dst_port, dscp, extra,
+        ),
+        (IpAddr::V6(src), IpAddr::V6(dst)) => filter_ref_deny_is_flow_invariant_family::<V6Family>(
+            filter, src, dst, protocol, src_port, dst_port, dscp, extra,
+        ),
+        _ => false,
+    }
 }
 pub(crate) fn evaluate_interface_filter_log_match(
     state: &FilterState,
@@ -1209,10 +1230,10 @@ fn evaluate_filter_ref_routing_instance_maybe_counted<'a>(
     }
 }
 
-fn evaluate_filter_ref_log_match(
+fn evaluate_filter_ref_log_match_family<F: TssFamily>(
     filter: &Filter,
-    src_ip: IpAddr,
-    dst_ip: IpAddr,
+    src_ip: F::Addr,
+    dst_ip: F::Addr,
     protocol: u8,
     src_port: u16,
     dst_port: u16,
@@ -1220,36 +1241,18 @@ fn evaluate_filter_ref_log_match(
     extra: TermMatchExtra<'_>,
     skip_routing_instance: bool,
 ) -> Option<FilterLogMatch> {
-    if !filter.has_log_terms {
-        return None;
-    }
-    // #2544: a matched fall-through term (authored `then next term`) with
-    // `then log` fires its log even though evaluation continues to later terms.
-    // #2618: this log-only helper must share the FULL evaluator's
-    // latest-matched-logging-term semantics — it previously returned on the
-    // FIRST matched logging fall-through term, so two `log; next term` terms made
-    // the cached input-filter log point at a different term than live evaluation.
-    // Walk all terms: a matched logging fall-through term records its log_match
-    // and keeps scanning (latest wins); a matched fall-through term without `log`
-    // is skipped; the first matched TERMINATING term ends the scan, recording its
-    // own log_match (when it has `log`) and resolving the final verdict.
-    //
-    // #2616: the recorded log action must follow the FINAL verdict, not the
-    // Accept placeholder a fall-through logging term carries — track the terminal
-    // action and stamp it onto the accumulated log_match before returning so a
-    // `log; next term` ahead of a terminal discard/reject logs DENY, not permit.
     let mut acc_log: Option<FilterLogMatch> = None;
     let mut final_action = FilterAction::Accept;
-    for term in &filter.terms {
-        if !term_matches(
-            term, src_ip, dst_ip, protocol, src_port, dst_port, dscp, extra,
-        ) {
-            continue;
-        }
+    let mut next_idx = 0usize;
+    while let Some(term_idx) = find_next_matching_term::<F>(
+        filter, src_ip, dst_ip, protocol, src_port, dst_port, dscp, extra, next_idx,
+    ) {
+        let term = &filter.terms[term_idx];
         if term.continue_term {
             if let Some(lm) = filter_log_match(filter, term) {
                 acc_log = Some(lm);
             }
+            next_idx = term_idx + 1;
             continue;
         }
         if skip_routing_instance && !term.routing_instance.is_empty() {
@@ -1275,6 +1278,47 @@ fn evaluate_filter_ref_log_match(
         lm.action = final_action;
     }
     acc_log
+}
+
+fn evaluate_filter_ref_log_match(
+    filter: &Filter,
+    src_ip: IpAddr,
+    dst_ip: IpAddr,
+    protocol: u8,
+    src_port: u16,
+    dst_port: u16,
+    dscp: u8,
+    extra: TermMatchExtra<'_>,
+    skip_routing_instance: bool,
+) -> Option<FilterLogMatch> {
+    if !filter.has_log_terms {
+        return None;
+    }
+    match (src_ip, dst_ip) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => evaluate_filter_ref_log_match_family::<V4Family>(
+            filter,
+            src,
+            dst,
+            protocol,
+            src_port,
+            dst_port,
+            dscp,
+            extra,
+            skip_routing_instance,
+        ),
+        (IpAddr::V6(src), IpAddr::V6(dst)) => evaluate_filter_ref_log_match_family::<V6Family>(
+            filter,
+            src,
+            dst,
+            protocol,
+            src_port,
+            dst_port,
+            dscp,
+            extra,
+            skip_routing_instance,
+        ),
+        _ => None,
+    }
 }
 
 /// Evaluate the per-interface output filter for a given address family.

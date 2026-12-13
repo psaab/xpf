@@ -3280,6 +3280,7 @@ mod lo0_gate_tests {
                 bandwidth_bps: 8_000, // 1000 bytes/sec committed rate
                 burst_bytes: 1_000,   // 1000-byte token bucket
                 discard_excess: true,
+                ..Default::default()
             }],
             &[],
             "protect-re",

@@ -151,10 +151,12 @@ fn lower_single_rate_policer_templates(
         );
         let state = match build_single_rate_policer_state(snap) {
             Some(state) => state,
-            // A discard policer with zero rate/burst fails closed. A
-            // meter-only policer with that shape has no action to enforce, so
-            // it remains defined but creates no runtime.
-            None if snap.discard_excess => ThreeColorPolicerState::fail_closed(true),
+            // A discard or DSCP-remark policer with zero/invalid rate/burst fails
+            // closed. A meter-only policer with that shape has no action to enforce,
+            // so it remains defined but creates no runtime.
+            None if snap.discard_excess || snap.then_action.starts_with("dscp ") => {
+                ThreeColorPolicerState::fail_closed(true)
+            }
             None => continue,
         };
         templates.insert(
@@ -300,6 +302,11 @@ fn parse_filter_table(
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let tss = if terms.len() > tss::DEFAULT_TSS_THRESHOLD {
+            Some(Arc::new(tss::TssClassifier::build(&terms, &snap.family)))
+        } else {
+            None
+        };
         let filter = Filter {
             id: filter_idx as u32,
             name: snap.name.clone(),
@@ -316,6 +323,7 @@ fn parse_filter_table(
             has_three_color_policer_terms: terms
                 .iter()
                 .any(|term| term.three_color_policer.is_some()),
+            tss,
             terms,
         };
         state.filters.insert(key, Arc::new(filter));
@@ -746,11 +754,43 @@ fn single_rate_policer_runtime_id(name: &str) -> u32 {
 /// limitation as three-color `then loss-priority`, documented in the module
 /// README). Returns `None` for a zero rate/burst so the caller can fail-closed
 /// (discard) or skip (meter-only).
+fn parse_policer_dscp_rewrite(then_action: &str) -> Option<u8> {
+    let rest = then_action.strip_prefix("dscp ")?.trim();
+    if let Ok(v) = rest.parse::<u8>() {
+        return (v <= 63).then_some(v);
+    }
+    match rest.to_ascii_lowercase().as_str() {
+        "ef" => Some(46),
+        "cs0" | "be" => Some(0),
+        "cs1" => Some(8),
+        "cs2" => Some(16),
+        "cs3" => Some(24),
+        "cs4" => Some(32),
+        "cs5" => Some(40),
+        "cs6" => Some(48),
+        "cs7" => Some(56),
+        "af11" => Some(10),
+        "af12" => Some(12),
+        "af13" => Some(14),
+        "af21" => Some(18),
+        "af22" => Some(20),
+        "af23" => Some(22),
+        "af31" => Some(26),
+        "af32" => Some(28),
+        "af33" => Some(30),
+        "af41" => Some(34),
+        "af42" => Some(36),
+        "af43" => Some(38),
+        _ => None,
+    }
+}
+
 fn build_single_rate_policer_state(snap: &PolicerSnapshot) -> Option<ThreeColorPolicerState> {
-    let committed_rate_bytes_per_sec = snap.bandwidth_bps / 8;
-    let burst_bytes = snap.burst_bytes;
-    if committed_rate_bytes_per_sec == 0 || burst_bytes == 0 {
-        return None;
+    let has_pps = snap.pps_limit > 0 || snap.burst_packets > 0;
+    let has_byte = snap.bandwidth_bps > 0 || snap.burst_bytes > 0;
+    // #19585: fail closed if both PPS and byte-rate fields are set on wire.
+    if has_pps && has_byte {
+        return Some(ThreeColorPolicerState::fail_closed(true));
     }
     let treatments = if snap.discard_excess {
         ThreeColorTreatments {
@@ -758,9 +798,41 @@ fn build_single_rate_policer_state(snap: &PolicerSnapshot) -> Option<ThreeColorP
             yellow: ColorTreatment::drop(),
             red: ColorTreatment::drop(),
         }
+    } else if snap.then_action.starts_with("dscp ") {
+        // #19585: fail closed on unresolvable `then dscp <val>` instead of
+        // degrading to a meter-only no-op.
+        let Some(dscp) = parse_policer_dscp_rewrite(&snap.then_action) else {
+            return Some(ThreeColorPolicerState::fail_closed(true));
+        };
+        let remark = ColorTreatment {
+            dscp_rewrite: Some(dscp),
+            drop: false,
+        };
+        ThreeColorTreatments {
+            green: ColorTreatment::default(),
+            yellow: remark,
+            red: remark,
+        }
     } else {
         ThreeColorTreatments::default()
     };
+    // #19585: per-packet (PPS) policer mode when pps_limit or burst_packets is configured.
+    if has_pps {
+        if snap.pps_limit == 0 || snap.burst_packets == 0 {
+            return None;
+        }
+        return ThreeColorPolicerState::pps_with_treatments(
+            snap.pps_limit,
+            snap.burst_packets,
+            treatments,
+        )
+        .ok();
+    }
+    let committed_rate_bytes_per_sec = snap.bandwidth_bps / 8;
+    let burst_bytes = snap.burst_bytes;
+    if committed_rate_bytes_per_sec == 0 || burst_bytes == 0 {
+        return None;
+    }
     ThreeColorPolicerState::sr_tcm_with_treatments(
         committed_rate_bytes_per_sec,
         burst_bytes,
@@ -1005,6 +1077,20 @@ fn preflight_term_markers(
     // non-mutating.
     if snap.ports_unrepresentable {
         return Err(SnapshotIntegrityError::UnrepresentableFilterPorts {
+            family: filter_family.to_string(),
+            filter: filter_name.to_string(),
+            term: snap.name.clone(),
+        });
+    }
+    // #19585: fail closed if Go flagged an unparseable packet-length token, or
+    // if a hand-built snapshot carries an unparseable non-empty packet-length.
+    if snap.packet_length_unrepresentable
+        || snap
+            .packet_lengths
+            .iter()
+            .any(|p| !p.trim().is_empty() && parse_packet_length_spec(p).is_none())
+    {
+        return Err(SnapshotIntegrityError::UnrepresentableFilterPacketLength {
             family: filter_family.to_string(),
             filter: filter_name.to_string(),
             term: snap.name.clone(),
@@ -1603,6 +1689,7 @@ fn build_filter_term(
     three_color_policer: Option<Arc<ThreeColorPolicerRuntime>>,
 ) -> FilterTerm {
     let flex = lower_flex_match(snap.flex_match.as_ref());
+    let (packet_lengths, packet_length_constrained) = parse_term_packet_lengths(snap);
     // #3715: no `& 0x3f` mask — the preflight already rejected any
     // dscp_rewrite >= 64, so the value is a valid 0..=63 code point verbatim.
     // Masking would silently turn a corrupt byte (e.g. 110) into a DIFFERENT
@@ -1657,6 +1744,8 @@ fn build_filter_term(
         flex_value: flex.value,
         flex_mask: flex.mask,
         flex_match_start: flex.match_start,
+        packet_lengths,
+        packet_length_constrained,
         action,
         // #14632: this term falls through (applies modifiers, continues to
         // the next term) ONLY on the authored `then next term` bit. Junos
@@ -1802,6 +1891,53 @@ fn build_port_matcher(mut ranges: Vec<PortRange>) -> PortMatcher {
         }
         _ => PortMatcher::Set(ranges.into_boxed_slice()),
     }
+}
+
+fn parse_packet_length_u16(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let v: u16 = s.parse().ok()?;
+    Some(u32::from(v))
+}
+
+fn parse_packet_length_spec(spec: &str) -> Option<PacketLengthRange> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((low_s, high_s)) = trimmed.split_once('-') {
+        let low = parse_packet_length_u16(low_s)?;
+        let high = parse_packet_length_u16(high_s)?;
+        if low > high {
+            return None;
+        }
+        return Some(PacketLengthRange { low, high });
+    }
+    let val = parse_packet_length_u16(trimmed)?;
+    Some(PacketLengthRange { low: val, high: val })
+}
+
+fn parse_term_packet_lengths(snap: &FirewallTermSnapshot) -> (PacketLengthMatcher, bool) {
+    let constrained = snap.packet_lengths.iter().any(|s| !s.trim().is_empty());
+    let mut ranges: Vec<PacketLengthRange> = snap
+        .packet_lengths
+        .iter()
+        .filter_map(|s| parse_packet_length_spec(s))
+        .collect();
+    let matcher = match ranges.len() {
+        0 => PacketLengthMatcher::Any,
+        1 => {
+            let r = ranges.pop().expect("single range");
+            if r.low == r.high {
+                PacketLengthMatcher::Single(r.low)
+            } else {
+                PacketLengthMatcher::Range(r)
+            }
+        }
+        _ => PacketLengthMatcher::Set(ranges.into_boxed_slice()),
+    };
+    (matcher, constrained)
 }
 
 fn build_u8_match_bitmap(values: &[u8]) -> [u64; 4] {

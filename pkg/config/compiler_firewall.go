@@ -230,6 +230,14 @@ func compileFirewall(node *Node, fw *FirewallConfig) error {
 					if v := nodeVal(child); v != "" {
 						pol.BurstSizeLimit = parseBurstSizeLimit(v)
 					}
+				case "pps-limit":
+					if v := nodeVal(child); v != "" {
+						pol.PpsLimit = parseBurstSizeLimit(v)
+					}
+				case "burst-packets":
+					if v := nodeVal(child); v != "" {
+						pol.BurstPackets = parseBurstSizeLimit(v)
+					}
 				}
 			}
 		}
@@ -291,6 +299,15 @@ func compileFirewall(node *Node, fw *FirewallConfig) error {
 						} else {
 							pol.UnknownActions = append(pol.UnknownActions, "forwarding-class"+policerMissingValueSuffix9882)
 						}
+					case "dscp":
+						pol.ThenActions = append(pol.ThenActions, "dscp")
+						if v := arg(); v != "" {
+							if !policerThenSawDiscard9882(pol.ThenActions) {
+								pol.ThenAction = "dscp " + v
+							}
+						} else {
+							pol.UnknownActions = append(pol.UnknownActions, "dscp"+policerMissingValueSuffix9882)
+						}
 					default:
 						pol.UnknownActions = append(pol.UnknownActions, k)
 					}
@@ -312,7 +329,7 @@ func compileFirewall(node *Node, fw *FirewallConfig) error {
 				// The gate's question is which actions were written, not which
 				// one survived.
 				switch child.Name() {
-				case "discard", "loss-priority", "forwarding-class":
+				case "discard", "loss-priority", "forwarding-class", "dscp":
 					pol.ThenActions = append(pol.ThenActions, child.Name())
 				default:
 					// #9882: record the unknown `then` token for the strict commit
@@ -355,6 +372,14 @@ func compileFirewall(node *Node, fw *FirewallConfig) error {
 					} else {
 						// M1: see loss-priority above.
 						pol.UnknownActions = append(pol.UnknownActions, "forwarding-class"+policerMissingValueSuffix9882)
+					}
+				case "dscp":
+					if v := nodeVal(child); v != "" {
+						if !policerThenSawDiscard9882(pol.ThenActions) {
+							pol.ThenAction = "dscp " + v
+						}
+					} else {
+						pol.UnknownActions = append(pol.UnknownActions, "dscp"+policerMissingValueSuffix9882)
 					}
 				}
 				// #9882: tokens fused past the action's declared arity are
@@ -1165,6 +1190,8 @@ type effectiveTermProjection15997 struct {
 	UnknownICMPCodes              []string
 	UnknownPorts                  []string
 	UnknownAddresses              []string
+	PacketLengths                 []string
+	UnknownPacketLengths          []string
 	TCPFlags                      []string
 	IsFragment                    bool
 	Action                        FilterAction
@@ -1206,7 +1233,8 @@ func projectTerm15997(t *FirewallFilterTerm) effectiveTermProjection15997 {
 		SourcePorts: t.SourcePorts, SourcePortsExcept: t.SourcePortsExcept, DestPortsExcept: t.DestPortsExcept,
 		ICMPTypes: t.ICMPTypes, ICMPCodes: t.ICMPCodes,
 		UnknownICMPTypes: t.UnknownICMPTypes, UnknownICMPCodes: t.UnknownICMPCodes, UnknownPorts: t.UnknownPorts,
-		UnknownAddresses: t.UnknownAddresses, TCPFlags: t.TCPFlags, IsFragment: t.IsFragment,
+		UnknownAddresses: t.UnknownAddresses, PacketLengths: t.PacketLengths, UnknownPacketLengths: t.UnknownPacketLengths,
+		TCPFlags: t.TCPFlags, IsFragment: t.IsFragment,
 		Action: t.Action, TerminalActions: t.TerminalActions,
 		RoutingInstanceTargetFirst: t.routingInstanceTargetFirst, RoutingInstanceTargetConflict: t.routingInstanceTargetConflict,
 		UnknownActions: t.UnknownActions, RejectMessageType: t.RejectMessageType,
@@ -2377,6 +2405,9 @@ func compileFilterFrom(node *Node, term *FirewallFilterTerm, family string, rang
 		case "tcp-flags":
 			// Can be bracket list or single value: tcp-flags "syn ack" or [ syn ack ]
 			term.TCPFlags = append(term.TCPFlags, firewallMatchValues(child)...)
+		case "packet-length":
+			// #19585: single IP packet length or min-max range (multi-value).
+			term.PacketLengths = append(term.PacketLengths, resolveFilterPacketLengthTokens(firewallMatchValues(child), term)...)
 		case "is-fragment":
 			term.IsFragment = true
 		case "flexible-match-range":
@@ -2822,6 +2853,8 @@ func cloneFirewallFilter16001(f *FirewallFilter) *FirewallFilter {
 			ct.UnknownICMPCodes = append([]string(nil), t.UnknownICMPCodes...)
 			ct.UnknownPorts = append([]string(nil), t.UnknownPorts...)
 			ct.UnknownAddresses = append([]string(nil), t.UnknownAddresses...)
+			ct.PacketLengths = append([]string(nil), t.PacketLengths...)
+			ct.UnknownPacketLengths = append([]string(nil), t.UnknownPacketLengths...)
 			ct.TCPFlags = append([]string(nil), t.TCPFlags...)
 			ct.TerminalActions = append([]FilterAction(nil), t.TerminalActions...)
 			ct.UnknownActions = append([]string(nil), t.UnknownActions...)
@@ -2882,7 +2915,7 @@ func policerThenHasConflict14443(actions []string) bool {
 		switch a {
 		case "discard":
 			terminal = true
-		case "loss-priority", "forwarding-class":
+		case "loss-priority", "forwarding-class", "dscp":
 			marking = true
 		}
 	}

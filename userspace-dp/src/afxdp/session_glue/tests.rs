@@ -121,6 +121,7 @@ fn empty_filter(name: &str, family: &str) -> Arc<Filter> {
         has_dscp_match_terms: false,
         has_per_packet_l4_match_terms: false,
         has_three_color_policer_terms: false,
+        tss: None,
     })
 }
 

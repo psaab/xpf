@@ -162,6 +162,7 @@ pub(crate) enum PolicerConfigError {
 pub(crate) struct ThreeColorPolicerConfig {
     mode: ThreeColorMode,
     color_blind: bool,
+    per_packet: bool,
     committed_rate_bytes_per_sec: u64,
     committed_burst_bytes: u64,
     peak_or_excess_rate_bytes_per_sec: u64,
@@ -169,13 +170,41 @@ pub(crate) struct ThreeColorPolicerConfig {
     treatments: ThreeColorTreatments,
 }
 
+/// #19585: Cache-line-isolated per-worker PPS credit lease shard.
+/// Holds the worker's remaining leased packet credits and the monotonic
+/// `expiry_ns` deadline after which unused credits expire instead of stacking
+/// onto a refilled burst bucket after idle periods.
+#[repr(C, align(64))]
+#[derive(Debug, Default)]
+struct PpsWorkerLeaseShard {
+    remaining: AtomicU64,
+    expiry_ns: AtomicU64,
+}
+
+#[inline(always)]
+fn pps_lease_batch_for(burst_packets: u64) -> u64 {
+    (burst_packets / 16).min(4)
+}
+
+fn alloc_pps_worker_leases(
+    per_packet: bool,
+    burst_packets: u64,
+) -> Option<Box<[PpsWorkerLeaseShard; crate::afxdp::MAX_COUNTER_SHARDS]>> {
+    if per_packet && pps_lease_batch_for(burst_packets) > 1 {
+        Some(crate::afxdp::alloc_sharded_array())
+    } else {
+        None
+    }
+}
+
 /// #5390: cache-line-isolated hot state. `#[repr(align(64))]` keeps the CAS
-/// word off the cache line of the runtime's `Relaxed` per-color counters so
-/// contention on one does not false-share the other. `credits` packs both
-/// token buckets (committed high 32 bits, peak/excess low 32) so a green
-/// consume debits both atomically in one CAS. `committed_last_refill_ns` /
-/// `peak_last_refill_ns` are the per-rate refill clocks (srTCM uses only the
-/// committed clock; the excess bucket is fed by committed overflow).
+/// word off the cache line of the runtime's `Relaxed` per-color counters and
+/// immutable `config` / `pps_worker_leases` pointer so contention on one does
+/// not false-share the other. `credits` packs both token buckets (committed
+/// high 32 bits, peak/excess low 32) so a green consume debits both atomically
+/// in one CAS. `committed_last_refill_ns` / `peak_last_refill_ns` are the
+/// per-rate refill clocks (srTCM uses only the committed clock; the excess
+/// bucket is fed by committed overflow).
 #[repr(align(64))]
 #[derive(Debug)]
 pub(crate) struct ThreeColorPolicerHot {
@@ -240,11 +269,27 @@ impl Drop for RefillGateGuard<'_> {
 }
 /// Compact RFC 2697/2698 policer. Metering uses atomic CAS for bucket updates
 /// and serializes the timestamp/credit refill transaction through a short gate.
+///
+/// #19585 HPC layout: `#[repr(C)]` keeps immutable `config` and the read-only
+/// `pps_worker_leases` pointer together on cache line 0 (permanently MESI-Shared),
+/// strictly isolated from the `#[repr(align(64))]` mutable `hot` bucket state on
+/// cache line 1+.
+#[repr(C)]
 #[derive(Debug)]
 pub(crate) struct ThreeColorPolicerState {
     config: ThreeColorPolicerConfig,
+    pps_worker_leases: Option<Box<[PpsWorkerLeaseShard; crate::afxdp::MAX_COUNTER_SHARDS]>>,
     hot: ThreeColorPolicerHot,
 }
+
+// Compile-time HPC cache-line isolation invariants (#19585).
+const _: () = {
+    assert!(std::mem::offset_of!(ThreeColorPolicerState, pps_worker_leases) < 64);
+    assert!(std::mem::offset_of!(ThreeColorPolicerState, hot) >= 64);
+    assert!(std::mem::size_of::<PpsWorkerLeaseShard>() == 64);
+    assert!(std::mem::align_of::<PpsWorkerLeaseShard>() == 64);
+    assert!(std::mem::align_of::<super::ThreeColorPolicerCounter>() == 64);
+};
 
 impl ThreeColorPolicerState {
     pub(crate) fn fail_closed(color_blind: bool) -> Self {
@@ -252,14 +297,63 @@ impl ThreeColorPolicerState {
             config: ThreeColorPolicerConfig {
                 mode: ThreeColorMode::Unsupported,
                 color_blind,
+                per_packet: false,
                 committed_rate_bytes_per_sec: 0,
                 committed_burst_bytes: 0,
                 peak_or_excess_rate_bytes_per_sec: 0,
                 peak_or_excess_burst_bytes: 0,
                 treatments: ThreeColorTreatments::default(),
             },
+            pps_worker_leases: None,
             hot: ThreeColorPolicerHot::new(0, 0),
         }
+    }
+
+    /// #19585: Per-packet (PPS) token-bucket policer. Charges 1 token per
+    /// packet regardless of frame size, refilling at `pps_limit` packets/sec up
+    /// to `burst_packets`. Dedicated worker threads lease small batches (2..=4
+    /// packets when `burst_packets >= 32`) into their cache-line-isolated
+    /// `pps_worker_leases` shard to avoid cross-core cache-line bouncing under
+    /// small-packet floods; smaller bursts meter directly from the shared bucket.
+    pub(crate) fn pps_with_treatments(
+        pps_limit: u64,
+        burst_packets: u64,
+        treatments: ThreeColorTreatments,
+    ) -> Result<Self, PolicerConfigError> {
+        if pps_limit == 0 {
+            return Err(PolicerConfigError::ZeroRate);
+        }
+        if burst_packets == 0 {
+            return Err(PolicerConfigError::ZeroBurst);
+        }
+        let burst_packets = clamp_burst(burst_packets);
+        Ok(Self {
+            config: ThreeColorPolicerConfig {
+                mode: ThreeColorMode::SingleRate,
+                color_blind: true,
+                per_packet: true,
+                committed_rate_bytes_per_sec: pps_limit,
+                committed_burst_bytes: burst_packets,
+                peak_or_excess_rate_bytes_per_sec: 0,
+                peak_or_excess_burst_bytes: burst_packets,
+                treatments,
+            },
+            pps_worker_leases: alloc_pps_worker_leases(true, burst_packets),
+            hot: ThreeColorPolicerHot::new(burst_packets, burst_packets),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pps(pps_limit: u64, burst_packets: u64) -> Result<Self, PolicerConfigError> {
+        Self::pps_with_treatments(
+            pps_limit,
+            burst_packets,
+            ThreeColorTreatments {
+                green: ColorTreatment::default(),
+                yellow: ColorTreatment::drop(),
+                red: ColorTreatment::drop(),
+            },
+        )
     }
 
     #[cfg(test)]
@@ -297,12 +391,14 @@ impl ThreeColorPolicerState {
             config: ThreeColorPolicerConfig {
                 mode: ThreeColorMode::SingleRate,
                 color_blind,
+                per_packet: false,
                 committed_rate_bytes_per_sec,
                 committed_burst_bytes,
                 peak_or_excess_rate_bytes_per_sec: 0,
                 peak_or_excess_burst_bytes: excess_burst_bytes,
                 treatments,
             },
+            pps_worker_leases: None,
             hot: ThreeColorPolicerHot::new(committed_burst_bytes, excess_burst_bytes),
         })
     }
@@ -351,12 +447,14 @@ impl ThreeColorPolicerState {
             config: ThreeColorPolicerConfig {
                 mode: ThreeColorMode::TwoRate,
                 color_blind,
+                per_packet: false,
                 committed_rate_bytes_per_sec,
                 committed_burst_bytes,
                 peak_or_excess_rate_bytes_per_sec: peak_rate_bytes_per_sec,
                 peak_or_excess_burst_bytes: peak_burst_bytes,
                 treatments,
             },
+            pps_worker_leases: None,
             hot: ThreeColorPolicerHot::new(committed_burst_bytes, peak_burst_bytes),
         })
     }
@@ -379,6 +477,9 @@ impl ThreeColorPolicerState {
                 drop: true,
             };
         }
+        if self.config.per_packet {
+            return self.meter_pps(now_ns);
+        }
         self.refill(now_ns);
         let effective_incoming_color = if self.config.color_blind {
             PacketColor::Green
@@ -394,7 +495,121 @@ impl ThreeColorPolicerState {
         }
     }
 
+    #[inline]
+    fn pps_lease_batch(&self) -> u64 {
+        pps_lease_batch_for(self.config.committed_burst_bytes)
+    }
+
+    /// #19585: Per-packet (PPS) metering path.
+    ///
+    /// Dedicated AF_XDP workers hold a small time-bounded local token lease
+    /// (2..=4 packets when `burst >= 32`) on their own 64-byte-aligned shard so
+    /// conforming packets execute with zero atomic RMWs and zero reads/writes on
+    /// `self.hot`. Leases carry an `expiry_ns` deadline (`<= take / pps_limit`
+    /// <= 1/16th of a full burst refill window) so stale leases from prior
+    /// windows expire instead of stacking onto a refilled burst after idle.
+    #[inline]
+    fn meter_pps(&self, now_ns: u64) -> ThreeColorDecision {
+        let (slot_idx, single_writer) = crate::afxdp::current_worker_counter_slot();
+        if single_writer {
+            if let Some(leases) = self.pps_worker_leases.as_deref() {
+                let shard = &leases[slot_idx];
+                let local = shard.remaining.load(Ordering::Relaxed);
+                if local > 0 {
+                    if now_ns <= shard.expiry_ns.load(Ordering::Relaxed) {
+                        shard.remaining.store(local - 1, Ordering::Relaxed);
+                        let treatment = self.config.treatments.green;
+                        return ThreeColorDecision {
+                            color: PacketColor::Green,
+                            dscp_rewrite: treatment.dscp_rewrite,
+                            drop: treatment.drop,
+                        };
+                    }
+                    // Stale lease from an earlier refill window: expire instead of
+                    // stacking on top of a refilled burst bucket.
+                    shard.remaining.store(0, Ordering::Relaxed);
+                }
+                self.refill(now_ns);
+                let batch = self.pps_lease_batch();
+                let color = self.consume_pps_lease(batch, now_ns, shard);
+                let treatment = self.config.treatments.treatment_for(color);
+                return ThreeColorDecision {
+                    color,
+                    dscp_rewrite: treatment.dscp_rewrite,
+                    drop: treatment.drop,
+                };
+            }
+        }
+        self.refill(now_ns);
+        let color = self.consume_pps_exact();
+        let treatment = self.config.treatments.treatment_for(color);
+        ThreeColorDecision {
+            color,
+            dscp_rewrite: treatment.dscp_rewrite,
+            drop: treatment.drop,
+        }
+    }
+
+    #[inline]
+    fn consume_pps_lease(
+        &self,
+        batch: u64,
+        now_ns: u64,
+        shard: &PpsWorkerLeaseShard,
+    ) -> PacketColor {
+        loop {
+            let credits = self.hot.credits.load(Ordering::Acquire);
+            let (committed, peak) = unpack_tokens(credits);
+            if committed == 0 {
+                // Zero-write MESI-Shared fast reject during floods.
+                return PacketColor::Red;
+            }
+            let take = committed.min(batch);
+            let new = pack_tokens(committed - take, peak);
+            if self
+                .hot
+                .credits
+                .compare_exchange_weak(credits, new, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                if take > 1 {
+                    let rate = self.config.committed_rate_bytes_per_sec.max(1);
+                    let ttl_ns = ((u128::from(take) * NANOS_PER_SEC) / u128::from(rate))
+                        .min(u128::from(u64::MAX)) as u64;
+                    shard
+                        .expiry_ns
+                        .store(now_ns.saturating_add(ttl_ns), Ordering::Relaxed);
+                    shard.remaining.store(take - 1, Ordering::Relaxed);
+                }
+                return PacketColor::Green;
+            }
+        }
+    }
+
+    #[inline]
+    fn consume_pps_exact(&self) -> PacketColor {
+        loop {
+            let credits = self.hot.credits.load(Ordering::Acquire);
+            let (committed, peak) = unpack_tokens(credits);
+            if committed == 0 {
+                return PacketColor::Red;
+            }
+            let new = pack_tokens(committed - 1, peak);
+            if self
+                .hot
+                .credits
+                .compare_exchange_weak(credits, new, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return PacketColor::Green;
+            }
+        }
+    }
+
     pub(crate) fn mode_name(&self) -> &'static str {
+        if self.config.per_packet {
+            return "pps";
+        }
         match self.config.mode {
             ThreeColorMode::SingleRate => "single-rate",
             ThreeColorMode::TwoRate => "two-rate",
@@ -410,6 +625,10 @@ impl ThreeColorPolicerState {
     pub(crate) fn fresh_instance(&self) -> Self {
         Self {
             config: self.config,
+            pps_worker_leases: alloc_pps_worker_leases(
+                self.config.per_packet,
+                self.config.committed_burst_bytes,
+            ),
             hot: ThreeColorPolicerHot::new(
                 self.config.committed_burst_bytes,
                 self.config.peak_or_excess_burst_bytes,
@@ -424,15 +643,66 @@ impl ThreeColorPolicerState {
         self.config == other.config
     }
 
+    /// Read-only fast-path check: returns true if NO refill is due AND no
+    /// concurrent refiller is currently posting credit.
+    ///
+    /// Ordering proof (#13704 + #19585): a refiller writes `refill_gate = true`
+    /// (`AcqRel`) -> advances `last_refill_ns` (`AcqRel`) -> posts `credits`
+    /// (`AcqRel`) -> writes `refill_gate = false` (`Release`). Reading
+    /// `last_refill_ns` (`Acquire`) BEFORE `refill_gate` (`Acquire`) ensures
+    /// that if we observe the refiller's advanced timestamp, we MUST observe
+    /// either `refill_gate == true` (fall through and wait at the gate) or
+    /// `refill_gate == false` AFTER its `credits` update is visible.
+    #[inline]
+    fn refill_unnecessary_readonly(&self, now_ns: u64) -> bool {
+        match self.config.mode {
+            ThreeColorMode::SingleRate => {
+                let last = self.hot.committed_last_refill_ns.load(Ordering::Acquire);
+                if last == UNINITIALIZED_NS
+                    || compute_refill_add(self.config.committed_rate_bytes_per_sec, last, now_ns)
+                        .is_some()
+                {
+                    return false;
+                }
+                !self.hot.refill_gate.load(Ordering::Acquire)
+            }
+            ThreeColorMode::TwoRate => {
+                let c_last = self.hot.committed_last_refill_ns.load(Ordering::Acquire);
+                if c_last == UNINITIALIZED_NS
+                    || compute_refill_add(self.config.committed_rate_bytes_per_sec, c_last, now_ns)
+                        .is_some()
+                {
+                    return false;
+                }
+                let p_last = self.hot.peak_last_refill_ns.load(Ordering::Acquire);
+                if p_last == UNINITIALIZED_NS
+                    || compute_refill_add(
+                        self.config.peak_or_excess_rate_bytes_per_sec,
+                        p_last,
+                        now_ns,
+                    )
+                    .is_some()
+                {
+                    return false;
+                }
+                !self.hot.refill_gate.load(Ordering::Acquire)
+            }
+            ThreeColorMode::Unsupported => true,
+        }
+    }
+
     /// Refill the coupled timestamp/credit state under one atomic spin gate.
     /// Advancing the timestamp and posting its earned bytes are one logical
     /// transaction: otherwise a concurrent meter can observe the advanced
     /// timestamp and consume before the winning thread posts those bytes.
     fn refill(&self, now_ns: u64) {
+        if self.refill_unnecessary_readonly(now_ns) {
+            return;
+        }
         while self
             .hot
             .refill_gate
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange_weak(false, true, Ordering::AcqRel, Ordering::Relaxed)
             .is_err()
         {
             #[cfg(test)]

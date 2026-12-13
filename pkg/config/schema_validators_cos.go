@@ -102,6 +102,71 @@ func ValidatePolicerBurstSize(raw string) error {
 	return nil
 }
 
+// parseScaledCountStrict parses a non-negative integer with optional decimal
+// k/m/g suffix without leaking byte-size wording into packet-oriented errors.
+func parseScaledCountStrict(raw, unitLabel string) (uint64, error) {
+	orig := raw
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, fmt.Errorf("empty value")
+	}
+	multiplier := uint64(1)
+	if strings.HasSuffix(s, "g") || strings.HasSuffix(s, "G") {
+		multiplier = 1000000000
+		s = s[:len(s)-1]
+	} else if strings.HasSuffix(s, "m") || strings.HasSuffix(s, "M") {
+		multiplier = 1000000
+		s = s[:len(s)-1]
+	} else if strings.HasSuffix(s, "k") || strings.HasSuffix(s, "K") {
+		multiplier = 1000
+		s = s[:len(s)-1]
+	}
+	v, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s %q: %w", unitLabel, orig, err)
+	}
+	prod := v * multiplier
+	if multiplier != 0 && prod/multiplier != v {
+		return 0, fmt.Errorf("invalid %s %q: overflow", unitLabel, orig)
+	}
+	return prod, nil
+}
+
+// ValidatePolicerPpsLimit validates a firewall policer `if-exceeding pps-limit`
+// value (#19585): positive packet rate (bare integer or optional k/m/g suffix).
+func ValidatePolicerPpsLimit(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fmt.Errorf("missing value (expected packet rate in pps, e.g. 1000, 10k, 1m)")
+	}
+	n, err := parseScaledCountStrict(trimmed, "packet rate")
+	if err != nil {
+		return fmt.Errorf("not a valid pps-limit (expected packets/sec, optionally with a k/m/g suffix, e.g. 1000 or 100k): %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("pps-limit must be positive (at least 1 pps)")
+	}
+	return nil
+}
+
+// ValidatePolicerBurstPackets validates a firewall policer `if-exceeding
+// burst-packets` value (#19585): positive burst size in packets (bare integer
+// or optional k/m/g suffix).
+func ValidatePolicerBurstPackets(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fmt.Errorf("missing value (expected burst size in packets, e.g. 100, 1k)")
+	}
+	n, err := parseScaledCountStrict(trimmed, "packet count")
+	if err != nil {
+		return fmt.Errorf("not a valid burst-packets (expected packet count, optionally with a k/m/g suffix, e.g. 100 or 1k): %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("burst-packets must be positive (at least 1 packet)")
+	}
+	return nil
+}
+
 // validateThreeColorPolicerBurstSize11827 validates a three-color burst
 // leaf (#11827 diagnostics; #16610 one-frame floor; #16714 shared floor).
 // Any positive, representable byte count below minPolicerBurstBytes16714

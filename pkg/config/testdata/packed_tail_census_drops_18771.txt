@@ -1,7 +1,10 @@
 firewall policer xpfarg if-exceeding bandwidth-limit
+firewall policer xpfarg if-exceeding burst-packets
 firewall policer xpfarg if-exceeding burst-size-limit
+firewall policer xpfarg if-exceeding pps-limit
 firewall policer xpfarg logical-interface-policer
 firewall policer xpfarg then discard
+firewall policer xpfarg then dscp
 firewall policer xpfarg then forwarding-class
 firewall policer xpfarg then loss-priority
 interfaces xpfname tunnel routing-instance destination

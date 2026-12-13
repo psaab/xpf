@@ -409,6 +409,13 @@ pub(crate) struct FirewallTermSnapshot {
     // an older Go control plane that omits the field (#1961).
     #[serde(rename = "flex_match", default)]
     pub flex_match: Option<FlexMatchSnapshot>,
+    // #19585: `from packet-length` values/ranges ("64", "64-128") matched
+    // against IPv4 total_len and IPv6 40+payload_len. Cache-sensitive (NOT in
+    // SessionKey). serde(default) preserves legacy wire decoding.
+    #[serde(rename = "packet_lengths", default)]
+    pub packet_lengths: Vec<String>,
+    #[serde(rename = "packet_length_unrepresentable", default)]
+    pub packet_length_unrepresentable: bool,
 }
 
 // FlexMatchSnapshot mirrors the Go FlexMatchSnapshot wire form (#3077): the
@@ -450,6 +457,12 @@ pub(crate) struct PolicerSnapshot {
     pub burst_bytes: u64,
     #[serde(rename = "discard_excess", default)]
     pub discard_excess: bool,
+    #[serde(rename = "then_action", default)]
+    pub then_action: String,
+    #[serde(rename = "pps_limit", default)]
+    pub pps_limit: u64,
+    #[serde(rename = "burst_packets", default)]
+    pub burst_packets: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

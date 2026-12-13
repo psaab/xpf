@@ -361,7 +361,13 @@ use super::snapshot::{ConfigSnapshot, FabricSnapshot, NeighborSnapshot};
 // (`ctrl_stamp_deadline_mono_ns`) + `ctrl_stamp_declines_total` are removed.
 // Exact equality fences v81 so mixed daemon/helper pairs cannot leave
 // `userspace_ctrl_gen` at 0/0.
-pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 82;
+// v82 -> v83 (#19585): FirewallTermSnapshot carries packet_lengths and
+// packet_length_unrepresentable for `from packet-length` matching, and
+// PolicerSnapshot carries pps_limit, burst_packets, and then_action for
+// per-packet (PPS) filter policers and DSCP remarking. Exact equality fences
+// v82 so older helpers cannot drop packet-length constraints or miscompile
+// PPS policers.
+pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 83;
 
 /// #16589: hard cap on lease rows in ONE paged lease-export response.
 /// Sized so even a worst-case row (many permitted remotes) stays far

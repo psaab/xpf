@@ -144,6 +144,7 @@ COMPARED	firewall family any filter <*> term <*> from icmp-code
 COMPARED	firewall family any filter <*> term <*> from icmp-type
 flag (read, but value-less)	firewall family any filter <*> term <*> from is-fragment
 COMPARED	firewall family any filter <*> term <*> from next-header
+COMPARED	firewall family any filter <*> term <*> from packet-length
 COMPARED	firewall family any filter <*> term <*> from protocol
 COMPARED	firewall family any filter <*> term <*> from source-address
 COMPARED	firewall family any filter <*> term <*> from source-port
@@ -167,6 +168,7 @@ COMPARED	firewall family inet filter <*> term <*> from icmp-code
 COMPARED	firewall family inet filter <*> term <*> from icmp-type
 flag (read, but value-less)	firewall family inet filter <*> term <*> from is-fragment
 COMPARED	firewall family inet filter <*> term <*> from next-header
+COMPARED	firewall family inet filter <*> term <*> from packet-length
 COMPARED	firewall family inet filter <*> term <*> from protocol
 COMPARED	firewall family inet filter <*> term <*> from source-address
 COMPARED	firewall family inet filter <*> term <*> from source-port
@@ -190,6 +192,7 @@ COMPARED	firewall family inet6 filter <*> term <*> from icmp-code
 COMPARED	firewall family inet6 filter <*> term <*> from icmp-type
 flag (read, but value-less)	firewall family inet6 filter <*> term <*> from is-fragment
 COMPARED	firewall family inet6 filter <*> term <*> from next-header
+COMPARED	firewall family inet6 filter <*> term <*> from packet-length
 COMPARED	firewall family inet6 filter <*> term <*> from protocol
 COMPARED	firewall family inet6 filter <*> term <*> from source-address
 COMPARED	firewall family inet6 filter <*> term <*> from source-port
@@ -213,6 +216,7 @@ COMPARED	firewall filter <*> term <*> from icmp-code
 COMPARED	firewall filter <*> term <*> from icmp-type
 flag (read, but value-less)	firewall filter <*> term <*> from is-fragment
 COMPARED	firewall filter <*> term <*> from next-header
+COMPARED	firewall filter <*> term <*> from packet-length
 COMPARED	firewall filter <*> term <*> from protocol
 COMPARED	firewall filter <*> term <*> from source-address
 COMPARED	firewall filter <*> term <*> from source-port
@@ -221,8 +225,11 @@ COMPARED	firewall filter <*> term <*> from source-prefix-list
 COMPARED	firewall filter <*> term <*> from tcp-flags
 COMPARED	firewall filter <*> term <*> from traffic-class
 COMPARED	firewall policer <*> if-exceeding bandwidth-limit
+COMPARED	firewall policer <*> if-exceeding burst-packets
 COMPARED	firewall policer <*> if-exceeding burst-size-limit
+COMPARED	firewall policer <*> if-exceeding pps-limit
 flag (read, but value-less)	firewall policer <*> logical-interface-policer
+COMPARED	firewall policer <*> then dscp
 COMPARED	firewall policer <*> then forwarding-class
 COMPARED	firewall policer <*> then loss-priority
 err (parent stanza does not compile)	firewall three-color-policer <*> single-rate color-aware

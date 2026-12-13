@@ -2819,6 +2819,7 @@ fn measure_c19_flowless_reaches_cached_filter_7174() {
                 flex_match: None,
                 source_ports_except: vec![],
                 destination_ports_except: vec!["22".into()],
+                ..Default::default()
             }],
             ..Default::default()
         }],

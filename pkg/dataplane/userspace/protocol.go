@@ -557,7 +557,14 @@ const (
 	// are removed. A v81 helper ignores `map_pins.ctrl_gen` and leaves
 	// `userspace_ctrl_gen` at 0/0 while the v82 shim stamps from it, so exact
 	// equality must fence v81.
-	ProtocolVersion = 82
+	// v82 -> v83 (#19585): FirewallTermSnapshot carries packet_lengths and
+	// packet_length_unrepresentable for `from packet-length` matching, and
+	// PolicerSnapshot carries pps_limit, burst_packets, and (Rust-consumed)
+	// then_action for per-packet (PPS) filter policers and DSCP remarking.
+	// A v82 helper ignores packet_lengths (widening a discard/reject term to
+	// match all packet lengths) and ignores pps_limit/burst_packets (failing a
+	// PPS policer closed as 0-rate), so exact equality must fence v82.
+	ProtocolVersion = 83
 
 	// MinProtocolMultiZoneScopedPolicy is the FIRST snapshot protocol version
 	// that can represent a multi-zone scoped global policy — the plural

@@ -1269,6 +1269,12 @@ func validateFilterMatchValuesStrict(cfg *Config) error {
 							"service name such as ssh/http/https/domain)",
 						family, name, term.Name, term.UnknownPorts[0])
 				}
+				if len(term.UnknownPacketLengths) > 0 {
+					return fmt.Errorf(
+						"firewall family %s filter %q term %q: invalid packet-length %q "+
+							"(use a numeric length 0-65535 or an inclusive `min-max` range)",
+						family, name, term.Name, term.UnknownPacketLengths[0])
+				}
 			}
 		}
 		return nil
@@ -2131,7 +2137,33 @@ func validateFilterDSCPStrict(cfg *Config) error {
 	if err := check("inet", cfg.Firewall.FiltersInet); err != nil {
 		return err
 	}
-	return check("inet6", cfg.Firewall.FiltersInet6)
+	if err := check("inet6", cfg.Firewall.FiltersInet6); err != nil {
+		return err
+	}
+	// #19585: validate single-rate firewall policer `then dscp <val>` tokens
+	// against the same SSOT resolver so typos are rejected at commit time
+	// instead of reaching the dataplane unresolved.
+	policerNames := make([]string, 0, len(cfg.Firewall.Policers))
+	for name := range cfg.Firewall.Policers {
+		policerNames = append(policerNames, name)
+	}
+	sort.Strings(policerNames)
+	for _, name := range policerNames {
+		pol := cfg.Firewall.Policers[name]
+		if pol == nil {
+			continue
+		}
+		if dscpTok, ok := strings.CutPrefix(pol.ThenAction, "dscp "); ok {
+			dscpTok = strings.TrimSpace(dscpTok)
+			if dscpTok == "" || !filterDSCPResolvable(dscpTok) {
+				return fmt.Errorf(
+					"firewall policer %q: unknown `then dscp` value %q "+
+						"(use a code-point name such as be/ef/af11-af43/cs0-cs7 or a number 0-63)",
+					name, dscpTok)
+			}
+		}
+	}
+	return nil
 }
 
 // filterDSCPNames INLINE-mirrors the KEY set of dataplane.DSCPValues
@@ -2436,13 +2468,13 @@ func validateFirewallPolicerUnknownActionsStrict(cfg *Config) error {
 			if action, ok := strings.CutSuffix(tok, policerMissingValueSuffix9882); ok {
 				return fmt.Errorf(
 					"firewall %s %q: `then %s` requires a value "+
-						"(supported: `then discard`, `then loss-priority <level>`, "+
+						"(supported: `then discard`, `then dscp <code-point>`, `then loss-priority <level>`, "+
 						"`then forwarding-class <class>`)",
 					kind, name, action)
 			}
 			return fmt.Errorf(
 				"firewall %s %q: unknown `then` action %q "+
-					"(supported: `then discard`, `then loss-priority <level>`, "+
+					"(supported: `then discard`, `then dscp <code-point>`, `then loss-priority <level>`, "+
 					"`then forwarding-class <class>`)",
 				kind, name, tok)
 		}
@@ -2529,7 +2561,7 @@ func validateFirewallPolicerThenConflictStrict(cfg *Config) error {
 	// the decision) or a MARKING action (rewrites a field and forwards). One of
 	// each is the contradiction.
 	isMarking := func(a string) bool {
-		return a == "loss-priority" || a == "forwarding-class"
+		return a == "loss-priority" || a == "forwarding-class" || a == "dscp"
 	}
 	check := func(kind string, actionsByName map[string][]string) error {
 		names := make([]string, 0, len(actionsByName))
@@ -2559,9 +2591,10 @@ func validateFirewallPolicerThenConflictStrict(cfg *Config) error {
 						"silently changed the rate limit (with `discard` first the "+
 						"policer meters and drops nothing at all). Supported: `then "+
 						"discard` alone, which enforces the limit by dropping the "+
-						"excess; or `then loss-priority <level>` / `then "+
-						"forwarding-class <class>` alone, which METERS ONLY — this "+
-						"dataplane does not yet act on a policer marking action",
+						"excess; `then dscp <code-point>` alone, which remarks "+
+						"out-of-profile packets; or `then loss-priority <level>` / "+
+						"`then forwarding-class <class>` alone, which METERS ONLY — "+
+						"this dataplane does not yet act on those marking actions",
 					kind, name,
 					strings.Join(terminal, " and "), strings.Join(marking, " and "))
 			}

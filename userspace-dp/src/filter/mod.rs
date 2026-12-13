@@ -361,6 +361,11 @@ pub(crate) struct FilterTerm {
     // `Unsupported`, which fails the term CLOSED in the matcher (never the
     // pre-#3232 silent L3-base mis-match).
     pub(crate) flex_match_start: FlexMatchStart,
+    // #19585: `from packet-length <n | min-max>` match against IPv4 total_len
+    // and IPv6 40 + payload_len. NOT in SessionKey (packet length varies per
+    // packet within a flow), so cache-sensitive via `has_per_packet_l4_match`.
+    pub(crate) packet_lengths: PacketLengthMatcher,
+    pub(crate) packet_length_constrained: bool,
     pub(crate) action: FilterAction,
     // #14632: fall-through. When true, this term was authored `then next term`
     // (and carries no terminating action and no routing-instance). On a MATCH
@@ -404,6 +409,10 @@ impl FilterTerm {
             // 5-tuple, so it is cache-sensitive exactly like the other
             // per-packet conditions — the flow-cache must decline for it.
             || self.flex_enabled
+            // #19585: packet-length varies per packet within a flow (NOT in
+            // SessionKey), so filters with packet-length terms are
+            // cache-sensitive (flow-cache declines, session hits re-evaluate).
+            || self.packet_length_constrained
     }
 }
 
@@ -489,6 +498,11 @@ pub(crate) struct TermMatchExtra<'a> {
     pub(crate) native_fragment_sentinel: bool,
     /// Protocol recovered from the IP header for a frame-backed native sentinel.
     pub(crate) fragment_protocol: Option<u8>,
+    /// #19585: IP packet length in bytes (IPv4 `total_len` or IPv6
+    /// `40 + payload_len`, u32 to avoid u16 wrap on 65535-byte IPv6 payloads).
+    /// `None` on paths without an L3 header (default / meta-only / truncated)
+    /// — a `packet-length`-constrained term fails closed on `None`.
+    pub(crate) packet_len: Option<u32>,
 }
 
 // #7212/#11338/#12877 CONTRACT, stated here because this is where the next
@@ -530,6 +544,8 @@ impl<'a> TermMatchExtra<'a> {
             // re-read the frame, so a layer-4 flex term fails closed (same
             // contract as flex_l3).
             flex_l4: None,
+            // #19585: packet_len is a Copy scalar (no frame borrow), preserved.
+            packet_len: self.packet_len,
         }
     }
 }
@@ -585,6 +601,37 @@ impl PortMatcher {
     }
 }
 
+/// #19585: Inclusive IP packet-length range (0..=65535; u32 to match IPv6
+/// `40 + payload_len` without u16 overflow).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PacketLengthRange {
+    pub(crate) low: u32,
+    pub(crate) high: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PacketLengthMatcher {
+    #[default]
+    Any,
+    Single(u32),
+    Range(PacketLengthRange),
+    Set(Box<[PacketLengthRange]>),
+}
+
+impl PacketLengthMatcher {
+    #[inline(always)]
+    pub(crate) fn matches(&self, len: u32) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Single(expected) => len == *expected,
+            Self::Range(range) => len >= range.low && len <= range.high,
+            Self::Set(ranges) => ranges
+                .iter()
+                .any(|range| len >= range.low && len <= range.high),
+        }
+    }
+}
+
 /// A compiled firewall filter (ordered list of terms).
 #[derive(Clone, Debug)]
 pub(crate) struct Filter {
@@ -603,6 +650,10 @@ pub(crate) struct Filter {
     /// `has_dscp_match_terms`: the flow-cache must decline for these filters.
     pub(crate) has_per_packet_l4_match_terms: bool,
     pub(crate) has_three_color_policer_terms: bool,
+    /// #19585: Optional compiled Tuple-Space Search (TSS) classifier, auto-built
+    /// when `terms.len() > DEFAULT_TSS_THRESHOLD` (48). Immutable and shared
+    /// behind `Arc` so `Filter::clone` is O(1).
+    pub(crate) tss: Option<Arc<tss::TssClassifier>>,
 }
 
 impl Filter {
@@ -644,6 +695,15 @@ impl Filter {
     pub(crate) fn varies_per_packet_within_flow(&self) -> bool {
         self.has_dscp_match_terms || self.has_per_packet_l4_match_terms
     }
+
+    #[cfg(test)]
+    pub(crate) fn rebuild_tss_with_threshold(&mut self, threshold: usize) {
+        self.tss = if self.terms.len() > threshold {
+            Some(Arc::new(tss::TssClassifier::build(&self.terms, &self.family)))
+        } else {
+            None
+        };
+    }
 }
 
 #[repr(C, align(64))]
@@ -675,34 +735,76 @@ impl Default for FilterTermCounter {
     }
 }
 
-#[derive(Debug, Default)]
+/// #19585: Per-worker cache-line-isolated monotonic `(packets, bytes)` counter
+/// for policer color/drop totals (mirroring `FilterTermCounter` #15107) so
+/// multi-worker PPS/byte-rate floods never bounce counter cache lines across cores.
+#[repr(C, align(64))]
+#[derive(Debug)]
 pub(crate) struct ThreeColorPolicerCounter {
-    pub(crate) packets: AtomicU64,
-    pub(crate) bytes: AtomicU64,
+    baseline_packets: AtomicU64,
+    baseline_bytes: AtomicU64,
+    shards: Box<[crate::afxdp::CachePaddedPacketsBytes; crate::afxdp::MAX_COUNTER_SHARDS]>,
 }
 
-impl ThreeColorPolicerCounter {
-    fn record(&self, packet_bytes: u64) {
-        self.packets.fetch_add(1, Ordering::Relaxed);
-        self.bytes.fetch_add(packet_bytes, Ordering::Relaxed);
+impl Default for ThreeColorPolicerCounter {
+    fn default() -> Self {
+        Self {
+            baseline_packets: AtomicU64::new(0),
+            baseline_bytes: AtomicU64::new(0),
+            shards: crate::afxdp::alloc_sharded_array(),
+        }
     }
 }
 
 impl ThreeColorPolicerCounter {
-    /// #15107: remove exactly the observed pre-clear totals (the
-    /// `PolicyRuleCounter::reset` #3782 discipline), so a concurrent
-    /// post-clear `record` survives instead of being clobbered by a
-    /// `store(0)`. Totals only ever `fetch_add`, so the observed values
-    /// never exceed the current ones and neither `fetch_sub` underflows.
+    #[inline]
+    fn record(&self, packet_bytes: u64) {
+        let (slot_idx, single_writer) = crate::afxdp::current_worker_counter_slot();
+        let shard = &self.shards[slot_idx];
+        crate::afxdp::add_shard_counter_relaxed(&shard.packets, 1, single_writer);
+        if packet_bytes != 0 {
+            crate::afxdp::add_shard_counter_relaxed(&shard.bytes, packet_bytes, single_writer);
+        }
+    }
+
+    #[inline]
+    fn raw_packets(&self) -> u64 {
+        let mut sum = 0u64;
+        for shard in self.shards.iter() {
+            sum = sum.wrapping_add(shard.packets.load(Ordering::Relaxed));
+        }
+        sum
+    }
+
+    #[inline]
+    fn raw_bytes(&self) -> u64 {
+        let mut sum = 0u64;
+        for shard in self.shards.iter() {
+            sum = sum.wrapping_add(shard.bytes.load(Ordering::Relaxed));
+        }
+        sum
+    }
+
+    #[inline]
+    pub(crate) fn packets(&self) -> u64 {
+        self.raw_packets()
+            .saturating_sub(self.baseline_packets.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub(crate) fn bytes(&self) -> u64 {
+        self.raw_bytes()
+            .saturating_sub(self.baseline_bytes.load(Ordering::Relaxed))
+    }
+
+    /// #15107/#19585: advance monotonic baselines to observed shard sums so
+    /// worker shards remain strictly single-writer and concurrent post-clear
+    /// increments survive.
     fn reset(&self) {
-        let observed_packets = self.packets.load(Ordering::Relaxed);
-        let observed_bytes = self.bytes.load(Ordering::Relaxed);
-        if observed_packets != 0 {
-            self.packets.fetch_sub(observed_packets, Ordering::Relaxed);
-        }
-        if observed_bytes != 0 {
-            self.bytes.fetch_sub(observed_bytes, Ordering::Relaxed);
-        }
+        self.baseline_packets
+            .fetch_max(self.raw_packets(), Ordering::Relaxed);
+        self.baseline_bytes
+            .fetch_max(self.raw_bytes(), Ordering::Relaxed);
     }
 }
 
@@ -962,14 +1064,14 @@ impl ThreeColorPolicerRuntime {
             term_name,
             mode,
             color_blind,
-            green_packets: self.counters.green.packets.load(Ordering::Relaxed),
-            green_bytes: self.counters.green.bytes.load(Ordering::Relaxed),
-            yellow_packets: self.counters.yellow.packets.load(Ordering::Relaxed),
-            yellow_bytes: self.counters.yellow.bytes.load(Ordering::Relaxed),
-            red_packets: self.counters.red.packets.load(Ordering::Relaxed),
-            red_bytes: self.counters.red.bytes.load(Ordering::Relaxed),
-            drop_packets: self.counters.drop.packets.load(Ordering::Relaxed),
-            drop_bytes: self.counters.drop.bytes.load(Ordering::Relaxed),
+            green_packets: self.counters.green.packets(),
+            green_bytes: self.counters.green.bytes(),
+            yellow_packets: self.counters.yellow.packets(),
+            yellow_bytes: self.counters.yellow.bytes(),
+            red_packets: self.counters.red.packets(),
+            red_bytes: self.counters.red.bytes(),
+            drop_packets: self.counters.drop.packets(),
+            drop_bytes: self.counters.drop.bytes(),
         }
     }
 }
@@ -1212,6 +1314,7 @@ pub(crate) fn flush_recorded_filter_counters() {
 mod compiler;
 mod engine;
 mod policer;
+pub(crate) mod tss;
 
 // Glob re-exports surface the `pub(crate) fn`/`pub(crate) struct` items from
 // each submodule. Private helpers inside compiler/engine stay invisible
@@ -1539,3 +1642,7 @@ mod family_any_policer_19447_tests;
 #[cfg(test)]
 #[path = "implicit_discard_18728_tests.rs"]
 mod implicit_discard_18728_tests;
+
+#[cfg(test)]
+#[path = "tss_pktlen_pps_19585_tests.rs"]
+mod tss_pktlen_pps_19585_tests;

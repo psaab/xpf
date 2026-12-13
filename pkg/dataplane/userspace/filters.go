@@ -213,6 +213,11 @@ func buildFilterTermSnapshots(filterName string, filter *config.FirewallFilter, 
 		if len(term.UnknownPorts) > 0 {
 			snap.PortsUnrepresentable = true
 		}
+		// #19585: IP packet-length single values / ranges and fail-closed marker.
+		snap.PacketLengths = append(snap.PacketLengths, term.PacketLengths...)
+		if len(term.UnknownPacketLengths) > 0 {
+			snap.PacketLengthUnrepresentable = true
+		}
 		// #6463/#10011: a literal `from source-address` /
 		// `destination-address` token that the shared classifier cannot represent
 		// (malformed IP/CIDR text or a zone-scoped `%zone` literal) is recorded
@@ -899,6 +904,8 @@ func buildPolicerSnapshots(cfg *config.Config) []PolicerSnapshot {
 			// already fit a uint64, so multiplying back is bounded by it.
 			BandwidthBps: pol.BandwidthLimit * 8,
 			BurstBytes:   pol.BurstSizeLimit,
+			PpsLimit:     pol.PpsLimit,
+			BurstPackets: pol.BurstPackets,
 		}
 		if pol.ThenAction == "discard" {
 			snap.DiscardExcess = true

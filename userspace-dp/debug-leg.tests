@@ -2914,6 +2914,7 @@ xpf-userspace-dp	filter::tests::policer_burst_floor_16714_admits_max_frame_both_
 xpf-userspace-dp	filter::tests::term_2400_all_malformed_destination_address_fails_closed_v4
 xpf-userspace-dp	filter::tests::term_2400_all_malformed_destination_address_fails_closed_v6
 xpf-userspace-dp	filter::tests::term_2400_all_malformed_destination_port_fails_closed
+xpf-userspace-dp	filter::tss_pktlen_pps_19585_tests::packet_length_match_ipv4_and_ipv6_frames_and_cache_sensitivity_19585
 xpf-userspace-dp	fragment_overlap::tests::failed_post_nat_admission_keeps_cross_tenant_protection_14127
 xpf-userspace-dp	fragment_overlap::tests::nat64_missing_rewrite_pair_is_a_drop_10861
 xpf-userspace-dp	fragment_overlap::tests::nat64_protocols_do_not_union_completion_coverage_10861

@@ -398,7 +398,11 @@ func TestUnsplittablePairRatchet8880(t *testing.T) {
 		// structural args>=1 pair (450 -> 451, args>=2 unchanged at 102);
 		// duplicate siblings are rejected by strict validation and last-wins
 		// on tolerant compile.
-		wantArgs1 = 451
+		// #19585 declares `dscp` (args:1) under `firewall/policer/then` beside
+		// `loss-priority` and `forwarding-class` (#9882), adding one structural
+		// args>=1 pair (451 -> 452, args>=2 unchanged at 102); the #9882 policer
+		// `then` leaf-walk already unfolds packed runs identically to braced blocks.
+		wantArgs1 = 452
 	)
 	pairs2, _ := unsplittablePairs8880(2)
 	pairs1, conflict1 := unsplittablePairs8880(1)

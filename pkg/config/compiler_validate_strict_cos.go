@@ -178,6 +178,21 @@ func firewallPolicerLimitErrors(cfg *Config) []error {
 			continue
 		}
 		displayName := firewallPolicerDisplayName(name, pol)
+		hasByte := pol.BandwidthLimit > 0 || pol.BurstSizeLimit > 0
+		hasPps := pol.PpsLimit > 0 || pol.BurstPackets > 0
+		if hasByte && hasPps {
+			errs = append(errs, mixedFirewallPolicerModeError(displayName))
+			continue
+		}
+		if hasPps {
+			if pol.PpsLimit == 0 {
+				errs = append(errs, missingFirewallPolicerPpsError(displayName))
+			}
+			if pol.BurstPackets == 0 {
+				errs = append(errs, missingFirewallPolicerBurstPacketsError(displayName))
+			}
+			continue
+		}
 		if pol.BandwidthLimit == 0 {
 			errs = append(errs, missingFirewallPolicerBandwidthError(displayName))
 		}
@@ -201,6 +216,20 @@ func sortedFirewallPolicerNames(cfg *Config) []string {
 
 func firewallPolicerLimitError(name string, pol *PolicerConfig) error {
 	displayName := firewallPolicerDisplayName(name, pol)
+	hasByte := pol.BandwidthLimit > 0 || pol.BurstSizeLimit > 0
+	hasPps := pol.PpsLimit > 0 || pol.BurstPackets > 0
+	if hasByte && hasPps {
+		return mixedFirewallPolicerModeError(displayName)
+	}
+	if hasPps {
+		if pol.PpsLimit == 0 {
+			return missingFirewallPolicerPpsError(displayName)
+		}
+		if pol.BurstPackets == 0 {
+			return missingFirewallPolicerBurstPacketsError(displayName)
+		}
+		return nil
+	}
 	if pol.BandwidthLimit == 0 {
 		return missingFirewallPolicerBandwidthError(displayName)
 	}
@@ -226,6 +255,18 @@ func missingFirewallPolicerBandwidthError(displayName string) error {
 
 func missingFirewallPolicerBurstError(displayName string) error {
 	return fmt.Errorf("firewall policer %q requires `if-exceeding burst-size-limit` (missing burst-size-limit compiles to a 0-burst policer that drops all policed traffic)", displayName)
+}
+
+func missingFirewallPolicerPpsError(displayName string) error {
+	return fmt.Errorf("firewall policer %q requires `if-exceeding pps-limit` when using burst-packets (missing pps-limit compiles to a 0-rate policer that drops all policed traffic)", displayName)
+}
+
+func missingFirewallPolicerBurstPacketsError(displayName string) error {
+	return fmt.Errorf("firewall policer %q requires `if-exceeding burst-packets` when using pps-limit (missing burst-packets compiles to a 0-burst policer that drops all policed traffic)", displayName)
+}
+
+func mixedFirewallPolicerModeError(displayName string) error {
+	return fmt.Errorf("firewall policer %q cannot mix byte-rate (`bandwidth-limit`/`burst-size-limit`) and per-packet (`pps-limit`/`burst-packets`) limits in the same policer", displayName)
 }
 
 func firewallPolicerBurstFloorError(displayName string, burst uint64) error {

@@ -16,10 +16,9 @@
 // motivation.
 
 use super::super::*;
+use super::super::tss::{TssFamily, find_next_matching_term};
 use super::eval::filter_log_match;
-use super::matching::{
-    AddrFamily, V4Family, V6Family, term_matches_family,
-};
+use super::matching::{V4Family, V6Family};
 
 mod rotation;
 
@@ -53,7 +52,7 @@ pub(crate) fn evaluate_filter_ref_tx_selection_cached(
     }
 }
 
-fn evaluate_filter_ref_tx_selection_cached_family<F: AddrFamily>(
+fn evaluate_filter_ref_tx_selection_cached_family<F: TssFamily>(
     filter: &Filter,
     src_ip: F::Addr,
     dst_ip: F::Addr,
@@ -67,27 +66,21 @@ fn evaluate_filter_ref_tx_selection_cached_family<F: AddrFamily>(
     // terminating matched term. See merge_matched_cached_modifiers.
     // #16128: one family-generic body behind the v4/v6 wrappers.
     let mut acc = CachedTxSelectionFilterResult::default();
-    for term in &filter.terms {
-        if !term_matches_family::<F>(
-            term,
-            src_ip,
-            dst_ip,
-            protocol,
-            src_port,
-            dst_port,
-            dscp,
-            TermMatchExtra {
-                ports_unknown,
-                ..Default::default()
-            },
-        ) {
-            continue;
-        }
+    let extra = TermMatchExtra {
+        ports_unknown,
+        ..Default::default()
+    };
+    let mut next_idx = 0usize;
+    while let Some(term_idx) = find_next_matching_term::<F>(
+        filter, src_ip, dst_ip, protocol, src_port, dst_port, dscp, extra, next_idx,
+    ) {
+        let term = &filter.terms[term_idx];
         merge_matched_cached_modifiers(&mut acc, filter, term);
         if !term.continue_term {
             acc.action = term.action;
             return acc;
         }
+        next_idx = term_idx + 1;
     }
     acc
 }
@@ -217,7 +210,7 @@ pub(crate) fn evaluate_interface_input_filter_counters_cached(
 }
 
 #[inline]
-fn capture_input_filter_counters_family<F: AddrFamily>(
+fn capture_input_filter_counters_family<F: TssFamily>(
     filter: &Filter,
     src_ip: F::Addr,
     dst_ip: F::Addr,
@@ -228,19 +221,19 @@ fn capture_input_filter_counters_family<F: AddrFamily>(
 ) -> CachedFilterCounters {
     // #16128: one family-generic body behind the v4/v6 wrappers.
     let mut counters = CachedFilterCounters::default();
-    for term in &filter.terms {
-        if !term_matches_family::<F>(
-            term,
-            src_ip,
-            dst_ip,
-            protocol,
-            src_port,
-            dst_port,
-            dscp,
-            TermMatchExtra::default(),
-        ) {
-            continue;
-        }
+    let mut next_idx = 0usize;
+    while let Some(term_idx) = find_next_matching_term::<F>(
+        filter,
+        src_ip,
+        dst_ip,
+        protocol,
+        src_port,
+        dst_port,
+        dscp,
+        TermMatchExtra::default(),
+        next_idx,
+    ) {
+        let term = &filter.terms[term_idx];
         if term.has_count {
             counters.push(term.counter.clone());
         }
@@ -253,6 +246,7 @@ fn capture_input_filter_counters_family<F: AddrFamily>(
         if !term.continue_term {
             return counters;
         }
+        next_idx = term_idx + 1;
     }
     counters
 }
@@ -317,7 +311,7 @@ pub(crate) fn evaluate_interface_input_filter_policers_cached(
 }
 
 #[inline]
-fn capture_input_filter_policers_family<F: AddrFamily>(
+fn capture_input_filter_policers_family<F: TssFamily>(
     filter: &Filter,
     src_ip: F::Addr,
     dst_ip: F::Addr,
@@ -329,12 +323,11 @@ fn capture_input_filter_policers_family<F: AddrFamily>(
 ) -> CachedThreeColorPolicers {
     // #16128: one family-generic body behind the v4/v6 wrappers.
     let mut policers = CachedThreeColorPolicers::default();
-    for term in &filter.terms {
-        if !term_matches_family::<F>(
-            term, src_ip, dst_ip, protocol, src_port, dst_port, dscp, extra,
-        ) {
-            continue;
-        }
+    let mut next_idx = 0usize;
+    while let Some(term_idx) = find_next_matching_term::<F>(
+        filter, src_ip, dst_ip, protocol, src_port, dst_port, dscp, extra, next_idx,
+    ) {
+        let term = &filter.terms[term_idx];
         // #14659: include the PBR term's policer before stopping (terminal).
         policers.extend(CachedThreeColorPolicers::from_option(
             term.three_color_policer.clone(),
@@ -345,6 +338,7 @@ fn capture_input_filter_policers_family<F: AddrFamily>(
         if !term.continue_term {
             return policers;
         }
+        next_idx = term_idx + 1;
     }
     policers
 }

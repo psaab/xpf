@@ -26,9 +26,12 @@
 # security-flow-skip: security flow tcp-mss gre-out	leaf value not observable in the typed config
 # security-flow-skip: security flow tcp-mss ipsec-vpn	leaf value not observable in the typed config
 firewall policer xpfarg if-exceeding bandwidth-limit	UNCLASSIFIED
+firewall policer xpfarg if-exceeding burst-packets	UNCLASSIFIED
 firewall policer xpfarg if-exceeding burst-size-limit	UNCLASSIFIED
+firewall policer xpfarg if-exceeding pps-limit	UNCLASSIFIED
 firewall policer xpfarg logical-interface-policer	UNCLASSIFIED
 firewall policer xpfarg then discard	UNCLASSIFIED
+firewall policer xpfarg then dscp	UNCLASSIFIED
 firewall policer xpfarg then forwarding-class	UNCLASSIFIED
 firewall policer xpfarg then loss-priority	UNCLASSIFIED
 interfaces xpfname unit xpfarg family inet6 address xpfarg vrrp-group	UNCLASSIFIED

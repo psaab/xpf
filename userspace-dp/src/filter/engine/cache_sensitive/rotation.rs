@@ -105,6 +105,8 @@ fn filter_term_semantics_match(old: &FilterTerm, new: &FilterTerm) -> bool {
         flex_value,
         flex_mask,
         flex_match_start,
+        packet_lengths,
+        packet_length_constrained,
         action,
         // #2544: continue_term flips a matched term between terminate-here and
         // apply-modifiers-and-fall-through WITHOUT changing the parsed match
@@ -154,6 +156,8 @@ fn filter_term_semantics_match(old: &FilterTerm, new: &FilterTerm) -> bool {
         && old.flex_value == *flex_value
         && old.flex_mask == *flex_mask
         && old.flex_match_start == *flex_match_start
+        && old.packet_lengths == *packet_lengths
+        && old.packet_length_constrained == *packet_length_constrained
         && old.action == *action
         && old.continue_term == *continue_term
         && old.count == *count
@@ -226,6 +230,8 @@ fn filter_term_route_match_semantics_match(old: &FilterTerm, new: &FilterTerm) -
         flex_value: _,
         flex_mask: _,
         flex_match_start: _,
+        packet_lengths: _,
+        packet_length_constrained: _,
         action: _,
         continue_term: _,
         count: _,
@@ -269,6 +275,8 @@ fn filter_term_route_match_semantics_match(old: &FilterTerm, new: &FilterTerm) -
         && old.flex_value == new.flex_value
         && old.flex_mask == new.flex_mask
         && old.flex_match_start == new.flex_match_start
+        && old.packet_lengths == new.packet_lengths
+        && old.packet_length_constrained == new.packet_length_constrained
 }
 
 fn filter_term_has_cached_side_effect(term: &FilterTerm) -> bool {

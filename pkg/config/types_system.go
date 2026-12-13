@@ -1505,7 +1505,9 @@ type PolicerConfig struct {
 	Name                    string
 	BandwidthLimit          uint64 // bytes per second (converted from Junos bits/sec)
 	BurstSizeLimit          uint64 // burst bucket size in bytes
-	ThenAction              string // "discard", "loss-priority <level>", or "forwarding-class <class>"
+	PpsLimit                uint64 `json:",omitempty"` // packets per second (PPS mode; mutually exclusive with BandwidthLimit) (#19585)
+	BurstPackets            uint64 `json:",omitempty"` // burst bucket size in packets (PPS mode) (#19585)
+	ThenAction              string // "discard", "loss-priority <level>", "forwarding-class <class>", or "dscp <dscp>"
 	LogicalInterfacePolicer bool   // shared across protocol families on the interface
 	// ThenActions records EVERY action keyword authored in the policer's
 	// `then` block, in source order (#8445).
@@ -1693,9 +1695,14 @@ type FirewallFilterTerm struct {
 	// the surviving prefixes (fail-OPEN via fall-through to the implicit accept).
 	// Mirrors UnknownPorts.
 	UnknownAddresses []string
-	TCPFlags         []string     // TCP flags: "syn", "ack", "fin", "rst", "psh", "urg"
-	IsFragment       bool         // match IP fragments
-	Action           FilterAction // FilterActionAccept/Reject/Discard, or FilterActionUnset
+	// PacketLengths records `from packet-length` values/ranges (e.g. "64",
+	// "64-128", 0..65535) (#19585). Tagged omitempty so existing compiled-config
+	// goldens stay byte-identical when unused.
+	PacketLengths        []string     `json:",omitempty"`
+	UnknownPacketLengths []string     `json:",omitempty"`
+	TCPFlags             []string     // TCP flags: "syn", "ack", "fin", "rst", "psh", "urg"
+	IsFragment           bool         // match IP fragments
+	Action               FilterAction // FilterActionAccept/Reject/Discard, or FilterActionUnset
 	// TerminalActions records EVERY terminating action keyword
 	// (accept/reject/discard) compileFilterThen encountered across all of the
 	// term's `then` blocks, in order and including duplicates. Action itself is

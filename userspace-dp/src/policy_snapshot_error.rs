@@ -344,6 +344,15 @@ pub(crate) enum SnapshotIntegrityError {
         filter: String,
         term: String,
     },
+    /// #19585: a firewall-filter term carried an unparseable or out-of-range
+    /// `from packet-length` token (or `packet_length_unrepresentable` marker).
+    /// Refuse the whole snapshot fail-closed rather than dropping the token
+    /// and narrowing or widening the term.
+    UnrepresentableFilterPacketLength {
+        family: String,
+        filter: String,
+        term: String,
+    },
     /// #6463: a firewall-filter term carried the `address_unrepresentable`
     /// wire marker — the Go control plane classified a literal
     /// `from source-address` / `destination-address` token as not a parseable
@@ -1185,6 +1194,15 @@ impl std::fmt::Display for SnapshotIntegrityError {
             } => write!(
                 f,
                 "firewall family {:?} filter {:?} term {:?} has an unresolvable port token — refusing to fail open by dropping it per-token (which would narrow a discard/reject term to only the surviving ports and let the rest fall through to the implicit accept)",
+                family, filter, term
+            ),
+            Self::UnrepresentableFilterPacketLength {
+                family,
+                filter,
+                term,
+            } => write!(
+                f,
+                "firewall family {:?} filter {:?} term {:?} has an unparseable or out-of-range packet-length token — refusing to drop it per-token",
                 family, filter, term
             ),
             Self::UnrepresentableFilterAddress {

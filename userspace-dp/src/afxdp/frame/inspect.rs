@@ -1319,6 +1319,106 @@ pub(in crate::afxdp) fn is_term_fragment(packet: &[u8], addr_family: u8) -> bool
 ///
 /// For a well-formed packet with no Ethernet slack, `declared_end == frame.len()`
 /// so `flex_l3`/`flex_l4` see the exact same bytes as before this change.
+/// Extract the declared IP packet length for Junos `from packet-length` (#19585):
+/// - IPv4: validates version nibble == 4, IHL >= 20, `frame.len() >= l3 + ihl`,
+///   and `total_len >= ihl`; returns `Some(u32::from(total_len))`.
+/// - IPv6: validates version nibble == 6 and `frame.len() >= l3 + 40`.
+///   - When `payload_len > 0`: returns `Some((40 + payload_len).min(65535))` so
+///     Junos `packet-length 1500-65535` matches every non-jumbogram IPv6 packet
+///     up to maximum 65535-byte payload without a `65536..=65575` dead zone.
+///   - When `payload_len == 0` and `next_header == 0` (Hop-by-Hop Options):
+///     parses RFC 2675 Jumbo Payload option (`0xC2`, 4-byte length > 65535) and
+///     returns `40u32.checked_add(jumbo_len)` (or `None` if HbH/option is
+///     truncated or malformed); returns `Some(40)` only if no Jumbo Payload
+///     option is present.
+///   - When `payload_len == 0` and `next_header != 0`: returns `Some(40)`.
+/// Returns `None` on malformed/truncated/version-mismatched/QinQ-shifted headers.
+#[inline]
+fn ip_declared_packet_len(frame: &[u8], l3_offset: usize, addr_family: u8) -> Option<u32> {
+    match addr_family as i32 {
+        libc::AF_INET => {
+            let v_ihl = *frame.get(l3_offset)?;
+            if (v_ihl >> 4) != 4 {
+                return None;
+            }
+            let ihl = usize::from(v_ihl & 0x0f) * 4;
+            if ihl < 20 || frame.len() < l3_offset.checked_add(ihl)? {
+                return None;
+            }
+            let total = u16::from_be_bytes([
+                *frame.get(l3_offset + 2)?,
+                *frame.get(l3_offset + 3)?,
+            ]);
+            if usize::from(total) < ihl {
+                return None;
+            }
+            Some(u32::from(total))
+        }
+        libc::AF_INET6 => {
+            let ver = *frame.get(l3_offset)? >> 4;
+            let hbh_start = l3_offset.checked_add(40)?;
+            if ver != 6 || frame.len() < hbh_start {
+                return None;
+            }
+            let payload = u16::from_be_bytes([
+                *frame.get(l3_offset + 4)?,
+                *frame.get(l3_offset + 5)?,
+            ]);
+            if payload > 0 {
+                return Some((40u32 + u32::from(payload)).min(u32::from(u16::MAX)));
+            }
+            // payload_len == 0: inspect Hop-by-Hop Options (next_header == 0)
+            // for RFC 2675 Jumbo Payload option (0xC2).
+            let next_hdr = *frame.get(l3_offset + 6)?;
+            if next_hdr != 0 {
+                return Some(40);
+            }
+            let hbh_hdr_ext_len = *frame.get(hbh_start.checked_add(1)?)?;
+            let hbh_len = (usize::from(hbh_hdr_ext_len) + 1) * 8;
+            let hbh_end = hbh_start.checked_add(hbh_len)?;
+            if hbh_end > frame.len() {
+                return None;
+            }
+            let mut pos = hbh_start + 2;
+            while pos < hbh_end {
+                let opt_type = frame[pos];
+                if opt_type == 0 {
+                    // Pad1
+                    pos += 1;
+                    continue;
+                }
+                if pos + 2 > hbh_end {
+                    return None;
+                }
+                let opt_len = usize::from(frame[pos + 1]);
+                let opt_end = pos.checked_add(2)?.checked_add(opt_len)?;
+                if opt_end > hbh_end {
+                    return None;
+                }
+                if opt_type == 0xC2 {
+                    // RFC 2675 Jumbo Payload Option: opt_len MUST be 4 and length > 65535.
+                    if opt_len != 4 {
+                        return None;
+                    }
+                    let jumbo_len = u32::from_be_bytes([
+                        frame[pos + 2],
+                        frame[pos + 3],
+                        frame[pos + 4],
+                        frame[pos + 5],
+                    ]);
+                    if jumbo_len <= u32::from(u16::MAX) {
+                        return None;
+                    }
+                    return 40u32.checked_add(jumbo_len);
+                }
+                pos = opt_end;
+            }
+            Some(40)
+        }
+        _ => None,
+    }
+}
+
 #[inline]
 fn ip_declared_end(frame: &[u8], l3_offset: usize, addr_family: u8) -> Option<usize> {
     match addr_family as i32 {
@@ -1430,6 +1530,7 @@ pub(in crate::afxdp) fn term_match_extra_from_frame(
     // and flipped filter inputs. Double-garbage keeps the stamp (old shape).
     let l3 = verified_l3_or_stamp(frame, meta.l3_offset, meta.addr_family);
     let l4 = meta.l4_offset as usize;
+    let packet_len = ip_declared_packet_len(frame, l3, meta.addr_family);
     let declared_end = ip_declared_end(frame, l3, meta.addr_family);
     // The fragment walkers see ONLY the declared datagram (`l3..declared_end`),
     // so an IPv6 fragment/extension header lurking in padding beyond the declared
@@ -1568,6 +1669,7 @@ pub(in crate::afxdp) fn term_match_extra_from_frame(
         ports_unknown: false,
         native_fragment_sentinel,
         fragment_protocol,
+        packet_len,
     }
 }
 
@@ -1640,6 +1742,7 @@ pub(in crate::afxdp) fn term_match_extra_from_meta(
         native_fragment_sentinel,
         fragment_protocol: None,
         ports_unknown: false,
+        packet_len: None,
     }
 }
 
@@ -1663,6 +1766,8 @@ pub(in crate::afxdp) fn term_match_extra_from_meta_and_frame(
         extra.fragment_protocol =
             fragment_protocol_from_frame(frame, meta.l3_offset, meta.addr_family);
     }
+    let l3 = verified_l3_or_stamp(frame, meta.l3_offset, meta.addr_family);
+    extra.packet_len = ip_declared_packet_len(frame, l3, meta.addr_family);
     extra
 }
 

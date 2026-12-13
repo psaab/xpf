@@ -46,6 +46,7 @@ var valueBearingFirewallFromLeaves = []string{
 	"icmp-type",
 	"icmp-code",
 	"tcp-flags",
+	"packet-length",
 }
 
 // firewallValueBearingFromLeaf is the membership test, built once from the

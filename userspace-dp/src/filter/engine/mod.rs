@@ -6,7 +6,7 @@
 
 mod cache_sensitive;
 mod eval;
-mod matching;
+pub(super) mod matching;
 mod policer;
 mod tx_selection;
 

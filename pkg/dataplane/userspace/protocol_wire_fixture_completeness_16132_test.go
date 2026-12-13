@@ -234,7 +234,7 @@ var goOnlyKeys = map[string][]string{
 	},
 	"ConfigSnapshot":         {"mirror_exclusions", "syn_cookie_key_ring", "syn_cookie_master_key"},
 	"InterfaceSnapshot":      {"logical_only"},
-	"PolicerSnapshot":        {"logical_interface_policer", "then_action"},
+	"PolicerSnapshot":        {"logical_interface_policer"},
 	"TunnelEndpointSnapshot": {"wg_local_privkey_hex"},
 	"TunnelWgPeerWire":       {"wg_preshared_key_hex"},
 	"UserspaceCapabilities":  {"policy_content_rejected"},

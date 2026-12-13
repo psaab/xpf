@@ -27,6 +27,11 @@ impl PrefixV4 {
         self.prefix_len
     }
 
+    #[inline(always)]
+    pub(crate) fn network_u32(&self) -> u32 {
+        self.network
+    }
+
     pub(crate) fn addr(&self) -> Ipv4Addr {
         Ipv4Addr::from(self.network)
     }
@@ -80,6 +85,11 @@ impl PrefixV6 {
 
     pub(crate) fn prefix_len(&self) -> u8 {
         self.prefix_len
+    }
+
+    #[inline(always)]
+    pub(crate) fn network_u128(&self) -> u128 {
+        self.network
     }
 
     pub(crate) fn addr(&self) -> Ipv6Addr {
@@ -140,7 +150,7 @@ pub(crate) fn nets_match<P: AddrPrefix>(
     nets.iter().any(|net| net.contains(ip)) ^ except
 }
 
-const fn mask_v4(prefix_len: u8) -> u32 {
+pub(crate) const fn mask_v4(prefix_len: u8) -> u32 {
     if prefix_len == 0 {
         0
     } else {
@@ -148,7 +158,7 @@ const fn mask_v4(prefix_len: u8) -> u32 {
     }
 }
 
-const fn mask_v6(prefix_len: u8) -> u128 {
+pub(crate) const fn mask_v6(prefix_len: u8) -> u128 {
     if prefix_len == 0 {
         0
     } else {
