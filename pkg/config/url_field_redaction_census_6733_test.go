@@ -63,6 +63,9 @@ var urlBearingByContract = map[string]bool{
 	// carries the entitlement token. Named "LicenseAutoUpdate", not "…URL".
 	"Config.System.LicenseAutoUpdate":     true,
 	"Config.System.LicenseAutoUpdateURLs": true,
+	// `services tailscale login-server` / `interfaces <name> tailscale login-server` (#19578).
+	"Config.Services.Tailscale.LoginServer":                 true,
+	"Config.Interfaces.Interfaces[k].Tailscale.LoginServer": true,
 }
 
 // redactionCensus6733 records URL-shaped fields that are KNOWN to render their

@@ -252,6 +252,9 @@ type Manager struct {
 	// sessionOperationID is monotonic within this Manager/helper lifecycle and
 	// is paired with procGen on every helper-first tuple mutation.
 	sessionOperationID uint64
+	// tailscaleReplay caches desired Tailscale UDP claim and peer session state
+	// so helper startup and crash-recovery respawns replay it automatically (#19578).
+	tailscaleReplay *tailscaleReplayCache
 	// helperCrashEpisodes is the #8397 bounded ring of COMPLETED recovery
 	// episodes, oldest-first; helperCrashEpisodesTotal counts those episodes
 	// independently of the ring. helperCrashUnexpectedExitsTotal is the

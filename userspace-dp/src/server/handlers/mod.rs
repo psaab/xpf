@@ -54,6 +54,7 @@ mod session_deltas;
 mod snapshot;
 mod stop_workers;
 mod sync_session;
+mod tailscale;
 
 use super::super::*;
 use super::helpers::{
@@ -574,6 +575,37 @@ pub(crate) fn handle_stream(
         }
     }
 
+    // #19578: serve read/drain Tailscale control verbs off the global
+    // `ServerState` mutex by cloning the `Arc<TailscaleRuntime>` in a
+    // nanosecond critical section before hex-encoding punted frames or
+    // building peer status rows.
+    let tailscale_off_lock = mode == SocketMode::Main
+        && matches!(
+            request.request_type.as_str(),
+            "tailscale_drain_punt" | "tailscale_status"
+        );
+    if tailscale_off_lock {
+        let ts_runtime = {
+            let guard = lock_server_state_recover(&state);
+            if guard.quarantined_after_panic {
+                running.store(false, Ordering::SeqCst);
+                return Err(
+                    "helper is quarantined after an earlier worker/handler panic; refusing request"
+                        .to_string(),
+                );
+            }
+            Arc::clone(&guard.afxdp.tailscale)
+        };
+        if request.request_type == "tailscale_drain_punt" {
+            tailscale::drain_punt_off_lock(&ts_runtime, request.tailscale.as_ref(), &mut response);
+        } else {
+            tailscale::status_off_lock(&ts_runtime, &mut response);
+        }
+        if !suppress_status {
+            attach_status_after_wait(&state, &running, &mut response);
+        }
+    }
+
     // #17141: tunnel supervision runs once per locked request, before the
     // match. Handlers and the post-match attach only project afterwards, so
     // a mutating verb (e.g. update_ha_state, whose handler refreshes) plus
@@ -585,6 +617,7 @@ pub(crate) fn handle_stream(
         && !session_ping
         && !session_refused
         && !geoip_preflight_failed
+        && !tailscale_off_lock
     {
         if request.request_type == "observability_profile" {
             // #19586: run one-shot hardware timer calibration off-lock so the
@@ -688,6 +721,10 @@ pub(crate) fn handle_stream(
                     response.ok = false;
                     response.error = "missing geoip payload".to_string();
                 }
+            }
+            "tailscale_claim" => tailscale::claim(&mut guard, request.tailscale, &mut response),
+            "tailscale_sync_peers" => {
+                tailscale::sync_peers(&mut guard, request.tailscale, &mut response)
             }
             "update_fabrics" => {
                 if let Some(fabrics) = request.fabrics.as_ref() {

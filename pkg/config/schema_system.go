@@ -1180,6 +1180,7 @@ var schemaServices = &schemaNode{desc: "Services configuration", children: map[s
 		}},
 	}},
 	"application-identification": {desc: "Enable application identification against the predefined application catalog (port/protocol matching; no L7 DPI)", children: nil},
+	"tailscale":                  tailscaleSchema(),
 }}
 
 // dhcpDynamicDNSSchema returns the typed-leaf schema for the #1387

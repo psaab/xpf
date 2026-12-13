@@ -44,7 +44,8 @@ type InterfaceConfig struct {
 	BondMode            string                  // bond mode: "active-backup" for fabric, "802.3ad" for ae
 	AggregatedEtherOpts *AggregatedEtherOptions // ae interface options (LACP, etc.)
 	Units               map[int]*InterfaceUnit
-	Tunnel              *TunnelConfig // non-nil for tunnel interfaces (gre0, etc.)
+	Tunnel              *TunnelConfig    // non-nil for tunnel interfaces (gre0, etc.)
+	Tailscale           *TailscaleConfig `json:"Tailscale,omitempty"` // non-nil for native Tailscale interfaces (ts0, #19578)
 	// AuthoredUnits reports that the candidate carried at least one `unit`
 	// instance for this interface, even when every one was quarantined on the
 	// lenient path and Units is empty (#9899 P2). The tunnel emitter's

@@ -203,6 +203,9 @@ var astLeafForSecretField = map[string]secretLeafClaim{
 	"SNMPv3User.PrivPassword": {
 		set: `set snmp v3 usm local-engine user u1 privacy-aes128 privacy-password "%s"`,
 	},
+	"TailscaleConfig.AuthKey": {
+		set: `set services tailscale auth-key "%s"`,
+	},
 	"TunnelConfig.WgLocalPrivkeyHex": {
 		set: `set interfaces wg0 tunnel wireguard private-key "%s"`,
 	},

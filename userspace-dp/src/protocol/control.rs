@@ -20,6 +20,7 @@ use super::forwarding_groups::{
 use super::observability::{ObservabilityControlRequest, ObservabilityControlResponse};
 use super::security::GeoIPTableSnapshot;
 use super::snapshot::{ConfigSnapshot, FabricSnapshot, NeighborSnapshot};
+use super::tailscale::{TailscaleControlRequest, TailscaleControlResponse};
 
 /// The config-snapshot wire contract version, mirrored on the Go side by
 /// `userspace.ProtocolVersion` (pkg/dataplane/userspace/protocol.go). The two
@@ -650,6 +651,9 @@ pub(crate) struct ControlRequest {
     /// resetting sessions.
     #[serde(rename = "geoip", default, skip_serializing_if = "Option::is_none")]
     pub geoip: Option<GeoIPTableSnapshot>,
+    /// #19578: native Tailscale dataplane control payload (`tailscale_*` verbs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale: Option<TailscaleControlRequest>,
 }
 
 /// A wait-start loss baseline bound to one helper instance and status epoch.
@@ -1323,6 +1327,9 @@ pub(crate) struct ControlResponse {
         skip_serializing_if = "Option::is_none"
     )]
     pub forwarding_groups_stats: Option<ForwardingGroupsStatsResponse>,
+    /// #19578: native Tailscale dataplane status and punted control packets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale: Option<TailscaleControlResponse>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

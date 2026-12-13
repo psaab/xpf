@@ -60,6 +60,7 @@ var distinctiveSecretKeywordTable = []secretKeywordEntry{
 	{keyword: "aws-secret-key"},
 	{keyword: "private-key"},
 	{keyword: "preshared-key"},
+	{keyword: "auth-key"},
 	{keyword: "client-secret", unmodelled: true},
 	{keyword: "shared-secret", unmodelled: true},
 	{keyword: "radius-shared-secret", unmodelled: true},
@@ -96,6 +97,7 @@ var urlLeafKeywordList = []string{
 	"path",
 	"hostname",
 	"endpoint",
+	"login-server",
 	"archive-sites",
 }
 
@@ -688,7 +690,7 @@ func urlLeafIndices(fp []string) []int {
 			continue
 		}
 		switch k {
-		case "url", "asn-url", "url-template", "checkip-url":
+		case "url", "asn-url", "url-template", "checkip-url", "login-server":
 			for j := i + 1; j < len(fp); j++ {
 				out = append(out, j)
 			}

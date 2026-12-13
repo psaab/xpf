@@ -1703,6 +1703,44 @@ impl WgEngine {
         Ok(())
     }
 
+    /// #19578: constant-time check whether this engine already holds `candidate`
+    /// as its local static private key so idempotent re-claims preserve live
+    /// sessions and replay windows instead of destroying the engine.
+    pub(crate) fn local_private_key_matches(&self, candidate: &[u8; 32]) -> bool {
+        let mut diff = 0u8;
+        for (a, b) in self.local_private_key.iter().zip(candidate.iter()) {
+            diff |= a ^ b;
+        }
+        std::hint::black_box(diff) == 0
+    }
+
+    /// #19578: lock-free check whether `local_index` is already registered for
+    /// `pubkey` in the demux table (allows idempotent peer sync without
+    /// hitting `LocalIndexCollision`).
+    pub(crate) fn peer_has_local_index(&self, pubkey: &[u8; 32], local_index: u32) -> bool {
+        self.sessions_by_local_index
+            .load()
+            .get(&local_index)
+            .is_some_and(|s| s.peer_pubkey == *pubkey)
+    }
+
+    /// #19578: lock-free pre-check whether `local_index` is currently owned by
+    /// a different peer in the demux table so `sync_peers` can fail closed
+    /// before mutating `WgEngine`.
+    pub(crate) fn has_foreign_local_index(&self, pubkey: &[u8; 32], local_index: u32) -> bool {
+        self.sessions_by_local_index
+            .load()
+            .get(&local_index)
+            .is_some_and(|s| s.peer_pubkey != *pubkey)
+    }
+
+    /// #19578: lock-free check whether `pubkey` currently has an active
+    /// transport session (either Noise-negotiated or pre-seeded).
+    pub(crate) fn peer_has_active_session(&self, pubkey: &[u8; 32]) -> bool {
+        self.peer_arc(pubkey)
+            .is_some_and(|p| p.current.load().is_some())
+    }
+
     /// #19592: shared fast-path keypair install hook (ready for Tailscale
     /// #19578 and external Noise/key-exchange drivers). Installs a direct
     /// pre-expanded `ring` SIMD `WgSession` into the lock-free `ArcSwap` demux
@@ -1731,6 +1769,47 @@ impl WgEngine {
             self.now_ns(),
         ));
         self.install_session_locked(pubkey, session.clone())?;
+        Ok(session)
+    }
+
+    /// #19578 / #19592: install a pre-confirmed raw session usable immediately
+    /// for TX on BOTH initiator and responder roles. For responder-role
+    /// sessions, atomically promotes `next -> current` under `reconcile_lock`
+    /// and evicts any displaced `previous` index from the demux snapshot so
+    /// responder TX never fails with `EncapError::NoSession`.
+    pub(crate) fn install_confirmed_raw_session(
+        &self,
+        pubkey: &[u8; 32],
+        send_key: &[u8; 32],
+        recv_key: &[u8; 32],
+        local_index: u32,
+        peer_index: u32,
+        role: super::session::SessionRole,
+    ) -> Result<Arc<WgSession>, InstallSessionError> {
+        let _reconcile_guard = self
+            .reconcile_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let session = Arc::new(WgSession::new_from_raw_keys(
+            send_key,
+            recv_key,
+            local_index,
+            peer_index,
+            *pubkey,
+            role,
+            self.now_ns(),
+        ));
+        session.mark_confirmed();
+        self.install_session_locked(pubkey, session.clone())?;
+        if role == super::session::SessionRole::Responder {
+            if let Some(peer) = self.peer_arc(pubkey) {
+                if let Some(dropped_previous) = peer.promote_next(&session) {
+                    self.update_sessions_locked(|by_index| {
+                        by_index.remove(&dropped_previous.local_index);
+                    });
+                }
+            }
+        }
         Ok(session)
     }
 

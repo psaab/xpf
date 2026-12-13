@@ -456,6 +456,11 @@ func (d *Daemon) applyTailReconcilesWithContext(ctx context.Context, cfg *config
 	// 17d. Reconcile GeoIP databases and auto-update schedule (#19584).
 	d.reconcileGeoIP(cfg)
 
+	// 17e. Reconcile native Tailscale AF_XDP termination (#19578): align
+	// coordination client, HA active/standby gating, peer WG session keys,
+	// and background DISCO/STUN punt + map sync loop.
+	d.reconcileTailscale(ctx, cfg)
+
 	// 18. Refresh the DISPLAY sample of interface-monitor link state
 	// (#17132: display only; election debt is owned by pkg/cluster.Monitor).
 	if d.routing != nil && cfg.Chassis.Cluster != nil &&

@@ -3256,6 +3256,45 @@ fn wire_invariant_default_specimens() {
         "zone_traffic_counter_status".into(),
         dump(&ZoneTrafficCounterStatus::default()),
     );
+    s.insert(
+        "tailscale_control_request".into(),
+        dump(&TailscaleControlRequest {
+            claim: Some(TailscaleClaimRequest::default()),
+            peer_sync: Some(TailscalePeerSyncRequest::default()),
+            max_punt_drain: 64,
+        }),
+    );
+    s.insert(
+        "tailscale_claim_request".into(),
+        dump(&TailscaleClaimRequest::default()),
+    );
+    s.insert(
+        "tailscale_peer_sync_request".into(),
+        dump(&TailscalePeerSyncRequest::default()),
+    );
+    s.insert(
+        "tailscale_peer_wire".into(),
+        dump(&TailscalePeerWire::default()),
+    );
+    s.insert(
+        "tailscale_control_response".into(),
+        dump(&TailscaleControlResponse {
+            status: Some(TailscaleStatusWire::default()),
+            punted: vec![TailscalePuntPacketWire::default()],
+        }),
+    );
+    s.insert(
+        "tailscale_punt_packet_wire".into(),
+        dump(&TailscalePuntPacketWire::default()),
+    );
+    s.insert(
+        "tailscale_status_wire".into(),
+        dump(&TailscaleStatusWire::default()),
+    );
+    s.insert(
+        "tailscale_peer_status_wire".into(),
+        dump(&TailscalePeerStatusWire::default()),
+    );
     // #16132: populated specimens for fields a `::default()` specimen cannot
     // show. Every field below is `skip_serializing_if` on its default value
     // (or a nested type reachable only through an empty container / `None`),
@@ -3817,6 +3856,39 @@ fn wire_invariant_default_specimens() {
             forwarding_groups_install: Some(populated_fg_install.clone()),
             forwarding_groups_elig: Some(populated_fg_elig.clone()),
             geoip: Some(populated_geoip.clone()),
+            tailscale: Some(TailscaleControlRequest {
+                claim: Some(TailscaleClaimRequest {
+                    interface: "ts0".into(),
+                    listen_port: 41641,
+                    transport_addr: "203.0.113.10".into(),
+                    transport_addr6: "2001:db8::10".into(),
+                    zone: "tailscale".into(),
+                    routing_instance: "vr-edge".into(),
+                    no_transport_checksum: true,
+                    ha_rg_id: 1,
+                    ha_active: true,
+                    derp_bulk_shed: true,
+                    punt_queue_capacity: 1024,
+                    logical_ifindex: 77,
+                    release: false,
+                    ..Default::default()
+                }),
+                peer_sync: Some(TailscalePeerSyncRequest {
+                    interface: "ts0".into(),
+                    peers: vec![TailscalePeerWire {
+                        public_key_hex: "aa".repeat(32),
+                        endpoint: "198.51.100.1:41641".into(),
+                        allowed_ips: vec!["100.64.0.2/32".into()],
+                        derp_region: 1,
+                        local_index: 1001,
+                        peer_index: 2002,
+                        initiator: true,
+                        remove: false,
+                        ..Default::default()
+                    }],
+                }),
+                max_punt_drain: 256,
+            }),
             ..Default::default()
         }),
     );
@@ -4042,6 +4114,51 @@ fn wire_invariant_default_specimens() {
             lb_stats: Some(populated_lb_stats),
             observability: Some(populated_obs_resp.clone()),
             forwarding_groups_stats: Some(populated_fg_stats.clone()),
+            tailscale: Some(TailscaleControlResponse {
+                status: Some(TailscaleStatusWire {
+                    claimed: true,
+                    interface: "ts0".into(),
+                    listen_port: 41641,
+                    zone: "tailscale".into(),
+                    routing_instance: "vr-edge".into(),
+                    ha_rg_id: 1,
+                    ha_active: true,
+                    no_transport_checksum: true,
+                    derp_bulk_shed: true,
+                    peer_count: 1,
+                    wg_fastpath_rx_packets: 10,
+                    wg_fastpath_rx_bytes: 12000,
+                    wg_fastpath_tx_packets: 11,
+                    wg_fastpath_tx_bytes: 13000,
+                    wg_fastpath_drops: 1,
+                    disco_admitted: 2,
+                    disco_evictions: 1,
+                    stun_punted: 3,
+                    handshake_punted: 4,
+                    derp_shed: 5,
+                    punt_queue_depth: 6,
+                    punt_queue_drops: 7,
+                    ha_standby_drops: 8,
+                    peers: vec![TailscalePeerStatusWire {
+                        public_key_hex: "aa".repeat(32),
+                        endpoint: "198.51.100.1:41641".into(),
+                        allowed_ips: vec!["100.64.0.2/32".into()],
+                        derp_region: 1,
+                        has_session: true,
+                        rx_packets: 10,
+                        tx_packets: 11,
+                    }],
+                }),
+                punted: vec![TailscalePuntPacketWire {
+                    interface: "ts0".into(),
+                    src_ip: "198.51.100.1".into(),
+                    src_port: 41641,
+                    dst_ip: "203.0.113.10".into(),
+                    dst_port: 41641,
+                    kind: "disco".into(),
+                    payload_hex: "5453f09f92ac".into(),
+                }],
+            }),
             ..Default::default()
         }),
     );
@@ -6522,6 +6639,9 @@ fn wire_fixture_completeness_16132() {
         "syn_cookie_key_ring",
         "wg_local_privkey_hex",
         "wg_preshared_key_hex",
+        "tailscale_local_privkey_hex",
+        "tailscale_send_key_hex",
+        "tailscale_recv_key_hex",
     ] {
         assert!(
             !all_keys.contains(secret),

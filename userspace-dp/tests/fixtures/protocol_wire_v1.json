@@ -1309,6 +1309,41 @@
       }
     ],
     "suppress_status": false,
+    "tailscale": {
+      "claim": {
+        "derp_bulk_shed": true,
+        "ha_active": true,
+        "ha_rg_id": 1,
+        "interface": "ts0",
+        "listen_port": 41641,
+        "logical_ifindex": 77,
+        "no_transport_checksum": true,
+        "punt_queue_capacity": 1024,
+        "release": false,
+        "routing_instance": "vr-edge",
+        "transport_addr": "203.0.113.10",
+        "transport_addr6": "2001:db8::10",
+        "zone": "tailscale"
+      },
+      "max_punt_drain": 256,
+      "peer_sync": {
+        "interface": "ts0",
+        "peers": [
+          {
+            "allowed_ips": [
+              "100.64.0.2/32"
+            ],
+            "derp_region": 1,
+            "endpoint": "198.51.100.1:41641",
+            "initiator": true,
+            "local_index": 1001,
+            "peer_index": 2002,
+            "public_key_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "remove": false
+          }
+        ]
+      }
+    },
     "type": "",
     "version": 0
   },
@@ -2085,6 +2120,57 @@
       "zone_gate_no_generation_total": 0,
       "zone_gate_stale_total": 0,
       "zone_gate_unzoned_total": 0
+    },
+    "tailscale": {
+      "punted": [
+        {
+          "dst_ip": "203.0.113.10",
+          "dst_port": 41641,
+          "interface": "ts0",
+          "kind": "disco",
+          "payload_hex": "5453f09f92ac",
+          "src_ip": "198.51.100.1",
+          "src_port": 41641
+        }
+      ],
+      "status": {
+        "claimed": true,
+        "derp_bulk_shed": true,
+        "derp_shed": 5,
+        "disco_admitted": 2,
+        "disco_evictions": 1,
+        "ha_active": true,
+        "ha_rg_id": 1,
+        "ha_standby_drops": 8,
+        "handshake_punted": 4,
+        "interface": "ts0",
+        "listen_port": 41641,
+        "no_transport_checksum": true,
+        "peer_count": 1,
+        "peers": [
+          {
+            "allowed_ips": [
+              "100.64.0.2/32"
+            ],
+            "derp_region": 1,
+            "endpoint": "198.51.100.1:41641",
+            "has_session": true,
+            "public_key_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "rx_packets": 10,
+            "tx_packets": 11
+          }
+        ],
+        "punt_queue_depth": 6,
+        "punt_queue_drops": 7,
+        "routing_instance": "vr-edge",
+        "stun_punted": 3,
+        "wg_fastpath_drops": 1,
+        "wg_fastpath_rx_bytes": 12000,
+        "wg_fastpath_rx_packets": 10,
+        "wg_fastpath_tx_bytes": 13000,
+        "wg_fastpath_tx_packets": 11,
+        "zone": "tailscale"
+      }
     }
   },
   "cos_active_flow_count_status": {
@@ -6158,6 +6244,140 @@
       }
     ],
     "period_secs": 64
+  },
+  "tailscale_claim_request": {
+    "derp_bulk_shed": false,
+    "ha_active": false,
+    "ha_rg_id": 0,
+    "interface": "",
+    "listen_port": 0,
+    "logical_ifindex": 0,
+    "no_transport_checksum": false,
+    "punt_queue_capacity": 0,
+    "release": false,
+    "routing_instance": "",
+    "transport_addr": "",
+    "transport_addr6": "",
+    "zone": ""
+  },
+  "tailscale_control_request": {
+    "claim": {
+      "derp_bulk_shed": false,
+      "ha_active": false,
+      "ha_rg_id": 0,
+      "interface": "",
+      "listen_port": 0,
+      "logical_ifindex": 0,
+      "no_transport_checksum": false,
+      "punt_queue_capacity": 0,
+      "release": false,
+      "routing_instance": "",
+      "transport_addr": "",
+      "transport_addr6": "",
+      "zone": ""
+    },
+    "max_punt_drain": 64,
+    "peer_sync": {
+      "interface": "",
+      "peers": []
+    }
+  },
+  "tailscale_control_response": {
+    "punted": [
+      {
+        "dst_ip": "",
+        "dst_port": 0,
+        "interface": "",
+        "kind": "",
+        "payload_hex": "",
+        "src_ip": "",
+        "src_port": 0
+      }
+    ],
+    "status": {
+      "claimed": false,
+      "derp_bulk_shed": false,
+      "derp_shed": 0,
+      "disco_admitted": 0,
+      "disco_evictions": 0,
+      "ha_active": false,
+      "ha_rg_id": 0,
+      "ha_standby_drops": 0,
+      "handshake_punted": 0,
+      "interface": "",
+      "listen_port": 0,
+      "no_transport_checksum": false,
+      "peer_count": 0,
+      "peers": [],
+      "punt_queue_depth": 0,
+      "punt_queue_drops": 0,
+      "routing_instance": "",
+      "stun_punted": 0,
+      "wg_fastpath_drops": 0,
+      "wg_fastpath_rx_bytes": 0,
+      "wg_fastpath_rx_packets": 0,
+      "wg_fastpath_tx_bytes": 0,
+      "wg_fastpath_tx_packets": 0,
+      "zone": ""
+    }
+  },
+  "tailscale_peer_status_wire": {
+    "allowed_ips": [],
+    "derp_region": 0,
+    "endpoint": "",
+    "has_session": false,
+    "public_key_hex": "",
+    "rx_packets": 0,
+    "tx_packets": 0
+  },
+  "tailscale_peer_sync_request": {
+    "interface": "",
+    "peers": []
+  },
+  "tailscale_peer_wire": {
+    "allowed_ips": [],
+    "derp_region": 0,
+    "endpoint": "",
+    "initiator": false,
+    "local_index": 0,
+    "peer_index": 0,
+    "public_key_hex": "",
+    "remove": false
+  },
+  "tailscale_punt_packet_wire": {
+    "dst_ip": "",
+    "dst_port": 0,
+    "interface": "",
+    "kind": "",
+    "payload_hex": "",
+    "src_ip": "",
+    "src_port": 0
+  },
+  "tailscale_status_wire": {
+    "claimed": false,
+    "derp_bulk_shed": false,
+    "derp_shed": 0,
+    "disco_admitted": 0,
+    "disco_evictions": 0,
+    "ha_active": false,
+    "ha_rg_id": 0,
+    "ha_standby_drops": 0,
+    "handshake_punted": 0,
+    "interface": "",
+    "listen_port": 0,
+    "no_transport_checksum": false,
+    "peer_count": 0,
+    "peers": [],
+    "punt_queue_depth": 0,
+    "punt_queue_drops": 0,
+    "routing_instance": "",
+    "stun_punted": 0,
+    "wg_fastpath_drops": 0,
+    "wg_fastpath_rx_bytes": 0,
+    "wg_fastpath_rx_packets": 0,
+    "wg_fastpath_tx_bytes": 0,
+    "wg_fastpath_tx_packets": 0,
+    "zone": ""
   },
   "three_color_policer_snapshot": {
     "color_blind": false,

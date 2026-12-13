@@ -375,6 +375,9 @@ func (s *Server) showText(ctx context.Context, req *pb.ShowTextRequest) (*pb.Sho
 	case "services-geoip-status":
 		s.showServicesGeoIPStatus(cfg, &buf)
 
+	case "services-tailscale-status", "tailscale-status":
+		s.showTailscaleStatus(&buf)
+
 	case "application-identification-status":
 		// #653: surface what xpf AppID actually does today vs the
 		// vSRX `services application-identification` feature.

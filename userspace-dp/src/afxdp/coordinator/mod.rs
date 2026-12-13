@@ -747,6 +747,8 @@ pub struct Coordinator {
     pub(in crate::afxdp) syn_cookie_profile_gens: crate::screen::SynCookieProfileGenTracker,
     /// #19586: shared AF_XDP capture, stage-trace, and cycle-profiler hub.
     pub(crate) observability: Arc<ObservabilityHub>,
+    /// #19578: native Tailscale AF_XDP fast-path runtime & DISCO-priority punt queue.
+    pub(crate) tailscale: Arc<crate::afxdp::tailscale::TailscaleRuntime>,
     // #6242: the former horizontal per-worker owners `worker_panics` (#925),
     // `worker_exception_rings` and `worker_last_resolution` (#5289) — three
     // `BTreeMap<u32, Arc<...>>` keyed by `worker_id` in parallel with
@@ -768,6 +770,9 @@ impl Coordinator {
         // at construction observes every later change.
         let bpf_maps = Arc::new(ArcSwap::from_pointee(BpfMaps::default()));
         let ha = HaState::new();
+        let tailscale = Arc::new(crate::afxdp::tailscale::TailscaleRuntime::new(Arc::clone(
+            &ha.rg_runtime,
+        )));
         let neighbors = NeighborManager::new();
         let mut forwarding = ForwardingState::default();
         forwarding.ipsec_sa = neighbors.ipsec_sa_monitor.store.clone();
@@ -775,6 +780,7 @@ impl Coordinator {
         forwarding.lb = Some(lb.clone());
         let forwarding_groups = Arc::new(crate::forwarding_groups::ForwardingGroupEngine::new());
         forwarding.forwarding_groups = forwarding_groups.clone();
+        forwarding.tailscale = Arc::clone(&tailscale);
         let sessions = Arc::new(SessionManager::new());
         let workers = WorkerManager::new();
         #[cfg(test)]
@@ -853,6 +859,7 @@ impl Coordinator {
             reconcile_quiesce_count: 0,
             last_bind_failures: BTreeMap::new(),
             lease_export_captures: LeaseExportCaptures::default(),
+            tailscale,
             #[cfg(test)]
             last_quiesce_ms: 0,
             #[cfg(test)]
@@ -2039,10 +2046,11 @@ impl Coordinator {
         self.lease_export_captures.clear();
         self.session_domain.clear_policy_captures();
         self.forwarding = ForwardingState::default();
-        // Re-attach the shared SA store: the default above drops it.
+        // Re-attach the shared SA store & Tailscale runtime: the default above drops them.
         self.forwarding.ipsec_sa = self.neighbors.ipsec_sa_monitor.store.clone();
         self.forwarding.lb = Some(self.lb.clone());
         self.forwarding.forwarding_groups = self.forwarding_groups.clone();
+        self.forwarding.tailscale = Arc::clone(&self.tailscale);
         // #6592: reset BOTH halves before the single worker-visible publish.
         // `self.validation` was defaulted further down pre-#6592 — after the
         // old `shared_validation` / `ha.forwarding` stores — which was

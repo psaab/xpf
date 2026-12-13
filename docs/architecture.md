@@ -467,6 +467,7 @@ command by editing cmdtree.
 | `cmd/shim-manifest/` | Build tool recomputing the userspace-xdp source-to-object freshness manifest (#4977) |
 | `cmd/shimverify/` | Build-time kernel BPF verifier gate for userspace-xdp shim candidate objects (#1864) |
 | `cmd/xpf-cni/` | Spec-compliant Kubernetes CNI plugin (`ADD`/`DEL`/`CHECK`/`VERSION`) wiring `veth`/`memif` pod interfaces (#19590) |
+| `cmd/tsswarm/` | Multi-peer Tailscale fleet load/fairness benchmark and counting-sink CLI (#19578) |
 | `cmd/xpfd/` | Firewall control-plane daemon main binary |
 | `pkg/api/` | HTTP REST API (`127.0.0.1:8080`) + Prometheus collector |
 | `pkg/appid/` | Application identification runtime mapping Junos `applications` / `application-set` definitions |
@@ -549,6 +550,7 @@ command by editing cmdtree.
 | `pkg/snmp/` | SNMPv1/v2c/v3 agent (system + ifTable MIB, traps) |
 | `pkg/sysinfo/` | Shared host-system information renderers |
 | `pkg/sysservices/` | Effective management-listener and sshd state queries for `show system services` |
+| `pkg/tailscale/` | Native Tailscale coordination client, DISCO/STUN/DERP control plane, HA gating, and AF_XDP fast-path sync (#19578) |
 | `pkg/termsafe/` | Terminal escape-sequence sanitizer for device-originated strings displayed in CLI output |
 | `pkg/upgrade/` | In-place/rolling ISSU software upgrade, kernel A/B promotion/rollback, and recovery state machine |
 | `pkg/vipstamp/` | Direct-mode RETH VIP `IFA_PROTO` kernel ownership stamping (#18573) |

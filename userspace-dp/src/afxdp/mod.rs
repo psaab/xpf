@@ -125,6 +125,7 @@ pub(crate) mod ipsec_inner;
 pub(crate) mod ipsec_inner_queue;
 mod ipsec_selector_fence;
 mod logical_ingress;
+pub(crate) mod tailscale;
 pub(crate) mod wg_uncovered_forward;
 // #6785: the control handler needs the synced-import outcome type and its
 // #10512: expose the typed conditional-delete result and mutation replay

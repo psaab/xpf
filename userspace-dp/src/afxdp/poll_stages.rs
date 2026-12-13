@@ -584,11 +584,13 @@ pub(super) fn stage_wg_decap(
     // `classify_wg_fragment`, plus per-protocol and per-source pool quotas;
     // unauthenticated WG data heads are consumed-and-counted with zero state;
     // tails consult only via the buffered-head check.
-    if !forwarding.has_wg_tunnels {
+    let tailscale_claimed = forwarding.tailscale.is_claimed_fast();
+    if !forwarding.has_wg_tunnels && !tailscale_claimed {
         return WgDecapStage::NotWg(meta);
     }
-    if crate::afxdp::frame::flowless_effective_protocol(raw_frame, meta)
-        == crate::ip_proto::PROTO_UDP
+    if forwarding.has_wg_tunnels
+        && crate::afxdp::frame::flowless_effective_protocol(raw_frame, meta)
+            == crate::ip_proto::PROTO_UDP
         && crate::afxdp::gre_reassembly::frame_is_fragment_for_protocol(
             raw_frame,
             meta,
@@ -671,22 +673,33 @@ pub(super) fn stage_wg_decap(
             }
         }
     }
-    let mut filtered = false;
-    let decapped = crate::afxdp::wg::decap::try_wg_decap_from_frame_with_input_filter(
-        raw_frame,
-        meta,
-        forwarding,
-        wg_scratch,
-        outer_input_filter_allows,
-        &mut filtered,
-    );
-    if filtered {
-        return WgDecapStage::FilterDropped;
+    if forwarding.has_wg_tunnels {
+        let mut filtered = false;
+        let decapped = crate::afxdp::wg::decap::try_wg_decap_from_frame_with_input_filter(
+            raw_frame,
+            meta,
+            forwarding,
+            wg_scratch,
+            outer_input_filter_allows,
+            &mut filtered,
+        );
+        if filtered {
+            return WgDecapStage::FilterDropped;
+        }
+        if let Some(p) = decapped {
+            return WgDecapStage::Decapped(p.meta, p.frame);
+        }
     }
-    match decapped {
-        Some(p) => WgDecapStage::Decapped(p.meta, p.frame),
-        None => WgDecapStage::NotWg(meta),
+    if tailscale_claimed {
+        return forwarding.tailscale.try_decap_or_punt_from_frame(
+            raw_frame,
+            meta,
+            forwarding,
+            wg_scratch,
+            outer_input_filter_allows,
+        );
     }
+    WgDecapStage::NotWg(meta)
 }
 
 /// Stage 7+8 — parse session flow and learn the source-side

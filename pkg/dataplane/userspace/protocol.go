@@ -882,7 +882,8 @@ type ControlRequest struct {
 	ForwardingGroupsInstall *ForwardingGroupsInstallRequest `json:"forwarding_groups_install,omitempty"`
 	ForwardingGroupsElig    *ForwardingGroupsEligRequest    `json:"forwarding_groups_elig,omitempty"`
 	// #19584: GeoIP prefix tables carried by the `update_geoip` control verb.
-	GeoIP *GeoIPTableSnapshot `json:"geoip,omitempty"`
+	GeoIP     *GeoIPTableSnapshot      `json:"geoip,omitempty"`
+	Tailscale *TailscaleControlRequest `json:"tailscale,omitempty"`
 	// haActiveUntil carries, for an update_ha_state inventory, the deadline of
 	// every Active that only a transfer pre-activation authorized (#19103 fold
 	// 2). Unexported, so it never reaches the wire. The control primitive
@@ -983,6 +984,7 @@ type ControlResponse struct {
 	Observability *ObservabilityControlResponse `json:"observability,omitempty"`
 	// #19579: intent-based forwarding group dataplane counters (`forwarding_groups_stats`).
 	ForwardingGroupsStats *ForwardingGroupsStatsResponse `json:"forwarding_groups_stats,omitempty"`
+	Tailscale             *TailscaleControlResponse      `json:"tailscale,omitempty"`
 }
 
 // QueueEpochSnapshot is one queue-number/epoch pair. It is a list rather than
@@ -1909,4 +1911,3 @@ type InterfaceAddressSnapshot struct {
 	// exactly as before and every pick keeps the order-based rule.
 	Primary bool `json:"primary,omitempty"`
 }
-

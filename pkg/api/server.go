@@ -49,6 +49,7 @@ import (
 	"github.com/psaab/xpf/pkg/nicstats"
 	"github.com/psaab/xpf/pkg/pcp"
 	"github.com/psaab/xpf/pkg/routing"
+	"github.com/psaab/xpf/pkg/tailscale"
 	"github.com/psaab/xpf/pkg/vrrp"
 
 	"github.com/psaab/xpf/pkg/sysservices"
@@ -414,6 +415,9 @@ type Config struct {
 	// LBMgr wires the Maglev L4 load-balancer health-agent lease manager for
 	// REST (/api/v1/lb/..., /api/v1/state/lb...) and Prometheus metrics (#19580).
 	LBMgr *lb.Manager
+	// TailscaleStatusFn surfaces native Tailscale dataplane status for
+	// `xpf_tailscale_*` Prometheus metrics and REST show-text (#19578).
+	TailscaleStatusFn func() tailscale.Status
 	// IPMonActuationFailuresFn surfaces the cumulative count of
 	// ip-monitoring route-overlay actuations that did not converge, for
 	// the xpf_ipmon_actuation_failures_total counter (#4423 L). Optional;
@@ -898,6 +902,7 @@ type Server struct {
 	schedulerRepublishFailClosedFn       func() bool
 	ipmonStatusFn                        func() []ipmon.PolicyStatus
 	lbMgr                                *lb.Manager
+	tailscaleStatusFn                    func() tailscale.Status
 	ipmonActuationFailuresFn             func() uint64
 	routeListenerMarksFn                 func() uint64
 	routeListenerRepublishesFn           func() uint64
@@ -1052,6 +1057,7 @@ func NewServer(cfg Config) *Server {
 		schedulerRepublishFailClosedFn:       cfg.SchedulerRepublishFailClosedFn,
 		ipmonStatusFn:                        cfg.IPMonStatusFn,
 		lbMgr:                                cfg.LBMgr,
+		tailscaleStatusFn:                    cfg.TailscaleStatusFn,
 		ipmonActuationFailuresFn:             cfg.IPMonActuationFailuresFn,
 		routeListenerMarksFn:                 cfg.RouteListenerMarksFn,
 		routeListenerRepublishesFn:           cfg.RouteListenerRepublishesFn,

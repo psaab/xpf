@@ -11,6 +11,7 @@ import (
 	"github.com/psaab/xpf/pkg/firewallshow"
 	"github.com/psaab/xpf/pkg/natshow"
 	"github.com/psaab/xpf/pkg/scheduler"
+	"github.com/psaab/xpf/pkg/tailscale"
 )
 
 // sortedKeys returns the keys of a string-keyed map in ascending order. The
@@ -255,6 +256,17 @@ func (s *Server) showTextHandler(w http.ResponseWriter, r *http.Request) {
 		// #16078: shared renderer in pkg/config; names configured
 		// user-identification stanzas INERT.
 		config.RenderUserIdentificationStatus(&buf, cfg)
+
+	case "services-tailscale-status", "tailscale-status":
+		var st tailscale.Status
+		if s.tailscaleStatusFn != nil {
+			st = s.tailscaleStatusFn()
+		} else if cfg != nil {
+			if tc := cfg.EffectiveTailscaleConfig(); tc != nil {
+				st = tailscale.StatusFromConfig(tc, tc.RedundancyGroup == 0)
+			}
+		}
+		buf.WriteString(tailscale.RenderStatus(st))
 
 	case "dynamic-address":
 		// #15725: mirror the gRPC showDynamicAddress renderer

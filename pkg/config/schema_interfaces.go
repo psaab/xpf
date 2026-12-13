@@ -126,7 +126,8 @@ var schemaInterfaces = &schemaNode{desc: "Interface configuration", wildcard: &s
 	"fabric-options": {desc: "Fabric interface options", children: map[string]*schemaNode{
 		"member-interfaces": {desc: "Member interfaces", children: nil},
 	}},
-	"tunnel": {desc: "Tunnel parameters", packedStatements: true, children: tunnelSchemaChildren()},
+	"tunnel":    {desc: "Tunnel parameters", packedStatements: true, children: tunnelSchemaChildren()},
+	"tailscale": tailscaleSchema(),
 	// #5829: the unit instance key is a NUMERIC identity token — type it so
 	// `commit`/`commit check` reject a non-numeric / negative / overflow /
 	// out-of-range `unit <n>` naming the bad value, instead of the compiler

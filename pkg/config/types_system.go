@@ -1000,6 +1000,7 @@ type ServicesConfig struct {
 	LoadBalancer              *LoadBalancerConfig // services load-balancer (#19580)
 	GeoIP                     *GeoIPConfig        // services geoip (#19584)
 	ApplicationIdentification bool                // DPI-based application detection
+	Tailscale                 *TailscaleConfig    `json:"Tailscale,omitempty"` // services tailscale (#19578)
 }
 
 // GeoIPConfig configures GeoIP country and ASN databases (`services geoip`, #19584).

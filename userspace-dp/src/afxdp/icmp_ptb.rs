@@ -253,7 +253,9 @@ pub(in crate::afxdp) fn post_transform_needs_inner_dst(
     forwarding: &ForwardingState,
 ) -> bool {
     if decision.resolution.tunnel_endpoint_id == 0 {
-        return false;
+        return forwarding
+            .tailscale
+            .matches_egress_ifindex_in(forwarding, decision.resolution.egress_ifindex);
     }
     forwarding
         .tunnel_endpoints
@@ -387,6 +389,23 @@ pub(in crate::afxdp) fn post_transform_inner_mtu(
         };
     }
     if decision.resolution.tunnel_endpoint_id == 0 {
+        if forwarding
+            .tailscale
+            .matches_egress_ifindex_in(forwarding, decision.resolution.egress_ifindex)
+        {
+            let ts_inner = forwarding.tailscale.inner_mtu_for_dst(
+                forwarding,
+                inner_dst,
+                dynamic_neighbors,
+            );
+            if ts_inner == 0 {
+                return 0;
+            }
+            return crate::afxdp::forwarding::min_nonzero_mtu(
+                ts_inner,
+                decision.resolution.route_mtu as usize,
+            );
+        }
         return 0;
     }
     let tunnel_inner = tunnel_inner_mtu(

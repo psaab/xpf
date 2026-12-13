@@ -1126,7 +1126,16 @@ pub(super) fn stage_flow_cache_hit(
             let egress_mtu = cached_egress_mtu.unwrap_or_else(|| {
                 crate::afxdp::tx::forwarded_egress_mtu(&cached_decision, worker_ctx.forwarding)
             });
-            let requires_pending_forward = if hints.parsed_l3_info.valid {
+            let requires_pending_forward = if worker_ctx
+                .forwarding
+                .tailscale
+                .matches_egress_ifindex_in(
+                    worker_ctx.forwarding,
+                    cached_decision.resolution.egress_ifindex,
+                )
+            {
+                true
+            } else if hints.parsed_l3_info.valid {
                 if cached_decision.nat.nat64
                     || cached_decision.resolution.tunnel_endpoint_id != 0
                     || cached_decision.resolution.fabric_redirect_peer_nat64()

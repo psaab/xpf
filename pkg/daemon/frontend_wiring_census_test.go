@@ -48,6 +48,7 @@ var grpcConfigFuncWiring = map[string]string{
 	"LBAgentsFn":                  "SetLBAgentsFn",
 	"BMPStatusFn":                 "SetBMPStatusFn",
 	"ForwardingMgrFn":             "SetForwardingMgrFn",
+	"TailscaleStatusFn":           "SetTailscaleStatusFn",
 	"NATPoolAlarmsFn":             "SetNATPoolAlarmsFn",
 	"NATPoolExhaustionAlarmsFn":   "SetNATPoolExhaustionAlarmsFn",
 	"ClockSkewAlarmsFn":           "SetClockSkewAlarmsFn",

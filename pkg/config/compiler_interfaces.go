@@ -656,6 +656,12 @@ func compileInterfaces(node *Node, ifaces *InterfacesConfig, opts compileOpts, w
 			}
 		}
 
+		for _, tsNode := range ifBody.FindChildren("tailscale") {
+			if err := compileTailscale(tsNode, &ifc.Tailscale, ifName); err != nil {
+				return fmt.Errorf("interfaces %s: %w", ifName, err)
+			}
+		}
+
 		// Check for interface-level tunnel configuration.
 		// #14450: iterate EVERY `tunnel` sibling, not FindChild first-only —
 		// a second block's WireGuard config was dropped, installing

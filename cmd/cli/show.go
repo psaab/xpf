@@ -355,6 +355,12 @@ func (c *ctl) handleShow(args []string) error {
 	case "services":
 		return c.handleShowServices(args[1:])
 
+	case "tailscale":
+		if len(args) > 1 && args[1] != "status" {
+			return fmt.Errorf("unknown tailscale target: %s (expected `status`)", args[1])
+		}
+		return c.showCommand("show tailscale status")
+
 	case "version":
 		return c.showCommand("show version")
 

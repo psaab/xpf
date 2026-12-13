@@ -337,6 +337,9 @@ func (c *CLI) handleShow(args []string) error {
 	case "services":
 		return c.handleShowServices(args[1:])
 
+	case "tailscale":
+		return c.handleShowTailscale(args[1:])
+
 	case "interfaces":
 		return c.showInterfaces(args[1:])
 

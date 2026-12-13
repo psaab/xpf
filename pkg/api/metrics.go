@@ -514,8 +514,21 @@ type xpfCollector struct {
 	lbBackendBytesTotal       *prometheus.Desc
 	lbBackendConnectionsTotal *prometheus.Desc
 	lbBackendWeight           *prometheus.Desc
-	routeListenerMarks        *prometheus.Desc
-	routeListenerRepublishes  *prometheus.Desc
+	// #19578: native Tailscale AF_XDP dataplane termination telemetry.
+	tailscaleEnabled              *prometheus.Desc
+	tailscaleHAActive             *prometheus.Desc
+	tailscalePeers                *prometheus.Desc
+	tailscaleFastPathPacketsTotal *prometheus.Desc
+	tailscaleFastPathBytesTotal   *prometheus.Desc
+	tailscaleFastPathDropsTotal   *prometheus.Desc
+	tailscaleDiscoEventsTotal     *prometheus.Desc
+	tailscaleDERPShedTotal        *prometheus.Desc
+	tailscalePuntQueueDepth       *prometheus.Desc
+	tailscalePuntQueueDropsTotal  *prometheus.Desc
+	tailscaleHAStandbyDropsTotal  *prometheus.Desc
+	tailscaleRoutes               *prometheus.Desc
+	routeListenerMarks            *prometheus.Desc
+	routeListenerRepublishes      *prometheus.Desc
 
 	// #1895: count of RPM next-hop probe pins whose kernel fwmark
 	// rule / pinned route failed to install (affected tests hold
@@ -1317,6 +1330,7 @@ func (c *xpfCollector) collectContext(ctx context.Context, ch chan<- prometheus.
 	defer c.emitDataplaneSafety(ch)
 	defer c.emitSNMPServeBudget(ch)
 	defer c.emitFlowExportLiveFeedMisses(ch)
+	defer c.emitTailscaleMetrics(ch)
 	// #15086: scrape-health samples, deferred with the other pre-gate
 	// emits so they land on every return path. A pass recovered by the
 	// lane (metrics_handler.go) unwinds through these defers while Gather

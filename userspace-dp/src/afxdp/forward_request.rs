@@ -116,6 +116,16 @@ pub(in crate::afxdp) fn resolve_forward_target_ifindex_with_dynamic(
     {
         return resolve_tx_binding_ifindex(forwarding, peer_egress);
     }
+    if let Some(ts_egress) = forwarding.tailscale.egress_physical_ifindex(
+        decision,
+        forwarding,
+        frame,
+        frame_addr_family,
+        frame_l3_offset_hint,
+        dynamic_neighbors,
+    ) {
+        return resolve_tx_binding_ifindex(forwarding, ts_egress);
+    }
     if decision.resolution.tx_ifindex > 0 {
         return decision.resolution.tx_ifindex;
     }

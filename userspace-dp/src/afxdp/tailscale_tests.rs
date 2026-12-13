@@ -1,0 +1,1140 @@
+use super::*;
+use crate::afxdp::poll_stages::{WgDecapStage, stage_wg_decap};
+use crate::afxdp::wg::{WG_TYPE_DATA, WG_TYPE_INITIATION};
+use crate::protocol::TailscalePeerWire;
+
+fn sample_privkey_hex(seed: u8) -> String {
+    let mut key = [seed; 32];
+    key[0] |= 1;
+    key[31] = (key[31] & 0x7f) | 0x40;
+    encode_hex(&key)
+}
+
+fn sample_ipv4_udp_packet(src: [u8; 4], dst: [u8; 4], tos: u8, payload: &[u8]) -> Vec<u8> {
+    let udp_len = (8 + payload.len()) as u16;
+    let total_len = 20 + udp_len;
+    let mut pkt = vec![0u8; total_len as usize];
+    pkt[0] = 0x45;
+    pkt[1] = tos;
+    pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+    pkt[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+    pkt[8] = 64;
+    pkt[9] = 17;
+    pkt[12..16].copy_from_slice(&src);
+    pkt[16..20].copy_from_slice(&dst);
+    // IPv4 header checksum
+    let mut sum: u32 = 0;
+    for chunk in pkt[..20].chunks_exact(2) {
+        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let csum = !(sum as u16);
+    pkt[10..12].copy_from_slice(&csum.to_be_bytes());
+    pkt[20..22].copy_from_slice(&44444u16.to_be_bytes());
+    pkt[22..24].copy_from_slice(&55555u16.to_be_bytes());
+    pkt[24..26].copy_from_slice(&udp_len.to_be_bytes());
+    pkt[28..].copy_from_slice(payload);
+    pkt
+}
+
+#[test]
+fn classify_tailscale_payload_distinguishes_wire_types() {
+    let mut wg_data = vec![0u8; 64];
+    wg_data[0] = WG_TYPE_DATA;
+    assert_eq!(
+        classify_tailscale_payload(&wg_data),
+        TailscaleDatagramClass::WgTransportData
+    );
+
+    let mut disco = Vec::from(DISCO_MAGIC);
+    disco.extend_from_slice(&[0xaa; 32]);
+    assert_eq!(
+        classify_tailscale_payload(&disco),
+        TailscaleDatagramClass::Disco
+    );
+
+    let mut stun = vec![0u8; 20];
+    stun[0] = 0x00;
+    stun[1] = 0x01;
+    stun[4..8].copy_from_slice(&STUN_MAGIC_COOKIE);
+    assert_eq!(
+        classify_tailscale_payload(&stun),
+        TailscaleDatagramClass::Stun
+    );
+
+    let init = [WG_TYPE_INITIATION, 0, 0, 0, 1, 2, 3, 4];
+    assert_eq!(
+        classify_tailscale_payload(&init),
+        TailscaleDatagramClass::WgHandshake
+    );
+
+    let derp = b"DERP\x00\x01\x02\x03";
+    assert_eq!(
+        classify_tailscale_payload(derp),
+        TailscaleDatagramClass::Derp
+    );
+
+    let ctrl = [0x99u8; 16];
+    assert_eq!(
+        classify_tailscale_payload(&ctrl),
+        TailscaleDatagramClass::Control
+    );
+}
+
+#[test]
+fn protocol_wire_debug_redacts_tailscale_secrets() {
+    let priv_hex = "a1".repeat(32);
+    let send_hex = "b2".repeat(32);
+    let recv_hex = "c3".repeat(32);
+
+    let claim = TailscaleClaimRequest {
+        interface: "ts0".into(),
+        listen_port: 41641,
+        tailscale_local_privkey_hex: priv_hex.clone().into(),
+        ..Default::default()
+    };
+    let claim_dbg = format!("{claim:?}");
+    assert!(
+        !claim_dbg.contains(&priv_hex),
+        "TailscaleClaimRequest Debug must redact private key: {claim_dbg}"
+    );
+    assert!(claim_dbg.contains("<redacted>"));
+
+    let peer = TailscalePeerWire {
+        public_key_hex: "11".repeat(32),
+        tailscale_send_key_hex: send_hex.clone().into(),
+        tailscale_recv_key_hex: recv_hex.clone().into(),
+        ..Default::default()
+    };
+    let peer_dbg = format!("{peer:?}");
+    assert!(!peer_dbg.contains(&send_hex));
+    assert!(!peer_dbg.contains(&recv_hex));
+    assert!(peer_dbg.contains("<redacted>"));
+}
+
+#[test]
+fn tailscale_runtime_counters_are_cache_line_isolated() {
+    assert_eq!(std::mem::align_of::<AlignedRxCounters>(), 64);
+    assert_eq!(std::mem::align_of::<AlignedTxCounters>(), 64);
+    assert_eq!(std::mem::align_of::<AlignedStandbyCounters>(), 64);
+    assert_eq!(std::mem::align_of::<AlignedPuntCounters>(), 64);
+
+    let rx_off = std::mem::offset_of!(TailscaleRuntime, rx_counters);
+    let tx_off = std::mem::offset_of!(TailscaleRuntime, tx_counters);
+    let sb_off = std::mem::offset_of!(TailscaleRuntime, standby_counters);
+    assert_eq!(rx_off % 64, 0);
+    assert_eq!(tx_off % 64, 0);
+    assert_eq!(sb_off % 64, 0);
+    assert!(tx_off.abs_diff(rx_off) >= 64);
+    assert!(sb_off.abs_diff(tx_off) >= 64);
+}
+
+#[test]
+fn apply_claim_fails_closed_without_key_and_preserves_engine_on_matching_key() {
+    let rt = TailscaleRuntime::default();
+    let err = rt
+        .apply_claim(&TailscaleClaimRequest {
+            interface: "ts0".into(),
+            listen_port: 41641,
+            ha_active: true,
+            ..Default::default()
+        })
+        .expect_err("initial claim without private key must fail closed");
+    assert!(err.contains("tailscale_local_privkey_hex"));
+
+    let priv_hex = sample_privkey_hex(0x21);
+    rt.apply_claim(&TailscaleClaimRequest {
+        interface: "ts0".into(),
+        listen_port: 41641,
+        ha_active: true,
+        tailscale_local_privkey_hex: priv_hex.clone().into(),
+        ..Default::default()
+    })
+    .expect("initial claim with key");
+
+    let eng_before = rt.wg_engine.load_full().expect("engine initialized");
+    rt.apply_claim(&TailscaleClaimRequest {
+        interface: "ts0".into(),
+        listen_port: 41641,
+        zone: "tailscale".into(),
+        ha_active: true,
+        tailscale_local_privkey_hex: priv_hex.into(),
+        ..Default::default()
+    })
+    .expect("re-claim with same key");
+    let eng_after = rt.wg_engine.load_full().expect("engine still present");
+    assert!(
+        Arc::ptr_eq(&eng_before, &eng_after),
+        "matching private key must preserve existing WgEngine and live sessions"
+    );
+
+    // Release clears claim, engine, and peers cleanly.
+    let st = rt
+        .apply_claim(&TailscaleClaimRequest {
+            interface: "ts0".into(),
+            release: true,
+            ..Default::default()
+        })
+        .expect("release claim");
+    assert!(!st.claimed);
+    assert!(!rt.is_claimed_fast());
+    assert!(rt.wg_engine.load().is_none());
+}
+
+#[test]
+fn responder_and_initiator_bidirectional_fastpath_and_idempotent_resync() {
+    let node_a = TailscaleRuntime::default();
+    let node_b = TailscaleRuntime::default();
+
+    let key_a_to_b = [0x11u8; 32];
+    let key_b_to_a = [0x22u8; 32];
+    let pub_a = [0xaau8; 32];
+    let pub_b = [0xbbu8; 32];
+
+    node_a
+        .apply_claim(&TailscaleClaimRequest {
+            interface: "ts0".into(),
+            listen_port: 41641,
+            zone: "tailscale".into(),
+            ha_active: true,
+            no_transport_checksum: true,
+            tailscale_local_privkey_hex: sample_privkey_hex(0x10).into(),
+            ..Default::default()
+        })
+        .expect("claim A");
+    node_b
+        .apply_claim(&TailscaleClaimRequest {
+            interface: "ts0".into(),
+            listen_port: 41641,
+            zone: "tailscale".into(),
+            ha_active: true,
+            tailscale_local_privkey_hex: sample_privkey_hex(0x20).into(),
+            ..Default::default()
+        })
+        .expect("claim B");
+
+    let sync_a = TailscalePeerSyncRequest {
+        interface: "ts0".into(),
+        peers: vec![TailscalePeerWire {
+            public_key_hex: encode_hex(&pub_b),
+            endpoint: "198.51.100.2:41641".into(),
+            allowed_ips: vec!["100.64.0.2/32".into()],
+            derp_region: 1,
+            local_index: 1001,
+            peer_index: 2002,
+            tailscale_send_key_hex: encode_hex(&key_a_to_b).into(),
+            tailscale_recv_key_hex: encode_hex(&key_b_to_a).into(),
+            initiator: true,
+            remove: false,
+        }],
+    };
+    let sync_b = TailscalePeerSyncRequest {
+        interface: "ts0".into(),
+        peers: vec![TailscalePeerWire {
+            public_key_hex: encode_hex(&pub_a),
+            endpoint: "198.51.100.1:41641".into(),
+            allowed_ips: vec!["100.64.0.1/32".into()],
+            derp_region: 1,
+            local_index: 2002,
+            peer_index: 1001,
+            tailscale_send_key_hex: encode_hex(&key_b_to_a).into(),
+            tailscale_recv_key_hex: encode_hex(&key_a_to_b).into(),
+            initiator: false, // RESPONDER role!
+            remove: false,
+        }],
+    };
+
+    node_a.sync_peers(&sync_a).expect("sync A");
+    node_b.sync_peers(&sync_b).expect("sync B");
+
+    // Idempotent re-sync must NOT trigger LocalIndexCollision.
+    node_a.sync_peers(&sync_a).expect("idempotent resync A");
+    node_b.sync_peers(&sync_b).expect("idempotent resync B");
+
+    // 1. Initiator (A) -> Responder (B) TX/RX
+    let pkt_ab = sample_ipv4_udp_packet([100, 64, 0, 1], [100, 64, 0, 2], 0, b"hello-from-a");
+    let mut enc_ab = vec![0u8; 256];
+    let mut outcomes = [EncapOutcome {
+        len: 0,
+        inner_len: 0,
+        counter: 0,
+        is_keepalive: false,
+        receiver_index: 0,
+    }];
+    let n = node_a
+        .encap_tx_batch(&pub_b, &[&pkt_ab], &mut [&mut enc_ab], 1400, &mut outcomes)
+        .expect("initiator TX");
+    assert_eq!(n, 1);
+
+    let dec_ab = node_b.process_udp_rx_in_place(
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+        41641,
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
+        41641,
+        &mut enc_ab[..outcomes[0].len],
+    );
+    match dec_ab {
+        TailscaleRxOutcome::DecryptedFastPath {
+            peer_pubkey,
+            inner_offset,
+            inner_len,
+        } => {
+            assert_eq!(peer_pubkey, pub_a);
+            assert_eq!(
+                &enc_ab[inner_offset..inner_offset + inner_len],
+                pkt_ab.as_slice()
+            );
+        }
+        other => panic!("expected DecryptedFastPath A->B, got {other:?}"),
+    }
+
+    // 2. Responder (B) -> Initiator (A) TX/RX (previously failed with EncapError::NoSession!)
+    let pkt_ba = sample_ipv4_udp_packet([100, 64, 0, 2], [100, 64, 0, 1], 0, b"reply-from-b");
+    let mut enc_ba = vec![0u8; 256];
+    let mut out_ba = [EncapOutcome {
+        len: 0,
+        inner_len: 0,
+        counter: 0,
+        is_keepalive: false,
+        receiver_index: 0,
+    }];
+    let n2 = node_b
+        .encap_tx_batch(&pub_a, &[&pkt_ba], &mut [&mut enc_ba], 1400, &mut out_ba)
+        .expect("responder TX must succeed immediately on confirmed raw session");
+    assert_eq!(n2, 1);
+
+    let dec_ba = node_a.process_udp_rx_in_place(
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
+        41641,
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+        41641,
+        &mut enc_ba[..out_ba[0].len],
+    );
+    match dec_ba {
+        TailscaleRxOutcome::DecryptedFastPath {
+            peer_pubkey,
+            inner_offset,
+            inner_len,
+        } => {
+            assert_eq!(peer_pubkey, pub_b);
+            assert_eq!(
+                &enc_ba[inner_offset..inner_offset + inner_len],
+                pkt_ba.as_slice()
+            );
+        }
+        other => panic!("expected DecryptedFastPath B->A, got {other:?}"),
+    }
+}
+
+#[test]
+fn real_afxdp_stage_wg_decap_decaps_and_punts_with_filter_and_ecn() {
+    let ha_map = Arc::new(EpochArcSwap::from_pointee(BTreeMap::new()));
+    let ts_rx = Arc::new(TailscaleRuntime::new(Arc::clone(&ha_map)));
+    let ts_tx = TailscaleRuntime::default();
+
+    let key_tx = [0x33u8; 32];
+    let key_rx = [0x44u8; 32];
+    let pub_peer = [0xccu8; 32];
+
+    ts_rx
+        .apply_claim(&TailscaleClaimRequest {
+            interface: "ts0".into(),
+            listen_port: 41641,
+            zone: "tailscale".into(),
+            logical_ifindex: 77,
+            ha_active: true,
+            tailscale_local_privkey_hex: sample_privkey_hex(0x31).into(),
+            ..Default::default()
+        })
+        .expect("claim rx");
+    ts_rx
+        .sync_peers(&TailscalePeerSyncRequest {
+            interface: "ts0".into(),
+            peers: vec![TailscalePeerWire {
+                public_key_hex: encode_hex(&pub_peer),
+                endpoint: "198.51.100.10:41641".into(),
+                allowed_ips: vec!["100.64.0.10/32".into()],
+                derp_region: 0,
+                local_index: 3001,
+                peer_index: 4001,
+                tailscale_send_key_hex: encode_hex(&key_rx).into(),
+                tailscale_recv_key_hex: encode_hex(&key_tx).into(),
+                initiator: false,
+                remove: false,
+            }],
+        })
+        .expect("sync rx");
+
+    ts_tx
+        .apply_claim(&TailscaleClaimRequest {
+            interface: "ts0".into(),
+            listen_port: 41641,
+            ha_active: true,
+            no_transport_checksum: false,
+            tailscale_local_privkey_hex: sample_privkey_hex(0x41).into(),
+            ..Default::default()
+        })
+        .expect("claim tx");
+    ts_tx
+        .sync_peers(&TailscalePeerSyncRequest {
+            interface: "ts0".into(),
+            peers: vec![TailscalePeerWire {
+                public_key_hex: encode_hex(&pub_peer),
+                endpoint: "198.51.100.20:41641".into(),
+                allowed_ips: vec!["100.64.0.20/32".into()],
+                derp_region: 0,
+                local_index: 4001,
+                peer_index: 3001,
+                tailscale_send_key_hex: encode_hex(&key_tx).into(),
+                tailscale_recv_key_hex: encode_hex(&key_rx).into(),
+                initiator: true,
+                remove: false,
+            }],
+        })
+        .expect("sync tx");
+
+    let inner = sample_ipv4_udp_packet([100, 64, 0, 10], [100, 64, 0, 20], 0x02, b"afxdp-real-rx");
+    let mut wg_rec = vec![0u8; 256];
+    let mut out = [EncapOutcome {
+        len: 0,
+        inner_len: 0,
+        counter: 0,
+        is_keepalive: false,
+        receiver_index: 0,
+    }];
+    ts_tx
+        .encap_tx_batch(&pub_peer, &[&inner], &mut [&mut wg_rec], 1400, &mut out)
+        .expect("encap");
+
+    // Build outer L2+IPv4+UDP frame with outer ECN=CE (0x03) + trailing Ethernet slack.
+    let mut raw_frame = vec![0u8; 512];
+    let frame_len = ts_tx
+        .build_outer_udp_frame(
+            [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+            [0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb],
+            0,
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+            41641,
+            0x03, // ECN CE on outer -> must upgrade inner ECT(0) to CE (RFC 6040)!
+            1500,
+            &wg_rec[..out[0].len],
+            &mut raw_frame,
+        )
+        .expect("build outer frame");
+    // Append 16 bytes of bogus trailing Ethernet slack to verify declared-length clamping!
+    raw_frame.truncate(frame_len + 16);
+    for b in &mut raw_frame[frame_len..] {
+        *b = 0xde;
+    }
+
+    let mut fwd = ForwardingState::default();
+    fwd.tailscale = Arc::clone(&ts_rx);
+    fwd.zone_name_to_id.insert("tailscale".into(), 9);
+    fwd.ifindex_to_zone_id.insert(77, 9);
+    fwd.local_v4.insert(Ipv4Addr::new(198, 51, 100, 20));
+
+    let meta = UserspaceDpMeta {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_UDP,
+        l3_offset: 14,
+        l4_offset: 34,
+        payload_offset: 42,
+        pkt_len: raw_frame.len() as u16,
+        ingress_ifindex: 5,
+        config_generation: 42,
+        fib_generation: 7,
+        ..UserspaceDpMeta::default()
+    };
+
+    let scratch = crate::afxdp::wg::WgWorkerScratch::new(4096);
+    let mut reasm = crate::afxdp::gre_reassembly::GreReassembler::new();
+
+    // 1. Pre-AEAD underlay input filter denial returns FilterDropped before decrypt.
+    let mut deny_filter = |_: &[u8], _: UserspaceDpMeta| false;
+    let denied = stage_wg_decap(&raw_frame, meta, &fwd, &scratch, &mut reasm, 0, &mut deny_filter);
+    assert!(matches!(denied, WgDecapStage::FilterDropped));
+    assert_eq!(ts_rx.status().wg_fastpath_rx_packets, 0);
+
+    // 2. Permitted frame decaps into synthetic Ethernet frame bound to logical_ifindex 77,
+    //    with RFC 6040 ECN upgraded to CE (0x03) and inherited generations!
+    let mut allow_filter = |_: &[u8], _: UserspaceDpMeta| true;
+    let res = stage_wg_decap(&raw_frame, meta, &fwd, &scratch, &mut reasm, 0, &mut allow_filter);
+    match res {
+        WgDecapStage::Decapped(inner_meta, synth) => {
+            assert_eq!(inner_meta.ingress_ifindex, 77);
+            assert_eq!(inner_meta.config_generation, 42);
+            assert_eq!(inner_meta.fib_generation, 7);
+            // Outer ECN=CE (0x03) + inner ECT(0) (0x02) -> inner ECN must be upgraded to CE (0x03).
+            assert_eq!(synth[14 + 1] & 0x03, 0x03);
+            assert_eq!(ts_rx.status().wg_fastpath_rx_packets, 1);
+        }
+        _ => panic!("expected WgDecapStage::Decapped"),
+    }
+}
+
+#[test]
+fn outer_udp_v4_and_v6_csum_and_mtu_rules() {
+    let rt = TailscaleRuntime::default();
+    rt.apply_claim(&TailscaleClaimRequest {
+        interface: "ts0".into(),
+        listen_port: 41641,
+        no_transport_checksum: true,
+        ha_active: true,
+        tailscale_local_privkey_hex: sample_privkey_hex(0x55).into(),
+        ..Default::default()
+    })
+    .expect("claim");
+
+    let wg_payload = [0x04u8; 48];
+
+    // IPv4 with no_transport_checksum = true -> UDP checksum MUST be 0.
+    let mut v4_out = [0u8; 256];
+    let v4_len = rt
+        .build_outer_udp_frame(
+            [1; 6],
+            [2; 6],
+            100, // 802.1Q VLAN tag (18-byte eth)
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            41641,
+            0x28, // DSCP+ECN
+            1500,
+            &wg_payload,
+            &mut v4_out,
+        )
+        .expect("build v4");
+    assert_eq!(v4_len, 18 + 20 + 8 + wg_payload.len());
+    assert_eq!(u16::from_be_bytes([v4_out[12], v4_out[13]]), 0x8100);
+    assert_eq!(v4_out[18 + 1], 0x28);
+    assert_eq!(
+        u16::from_be_bytes([v4_out[18 + 20 + 6], v4_out[18 + 20 + 7]]),
+        0,
+        "IPv4 must honor no_transport_checksum"
+    );
+
+    // IPv6 with no_transport_checksum = true -> RFC 8200 §8.1 MANDATES non-zero UDPv6 checksum!
+    let mut v6_out = [0u8; 256];
+    let v6_len = rt
+        .build_outer_udp_frame(
+            [1; 6],
+            [2; 6],
+            0,
+            IpAddr::V6("2001:db8::1".parse().unwrap()),
+            IpAddr::V6("2001:db8::2".parse().unwrap()),
+            41641,
+            0x2a,
+            1500,
+            &wg_payload,
+            &mut v6_out,
+        )
+        .expect("build v6");
+    assert_eq!(v6_len, 14 + 40 + 8 + wg_payload.len());
+    let v6_udp_csum = u16::from_be_bytes([v6_out[14 + 40 + 6], v6_out[14 + 40 + 7]]);
+    assert_ne!(
+        v6_udp_csum, 0,
+        "IPv6 UDP checksum MUST NEVER be zero even when no_transport_checksum is true"
+    );
+
+    // MTU guard rejects oversized outer datagrams.
+    assert!(
+        rt.build_outer_udp_frame(
+            [1; 6],
+            [2; 6],
+            0,
+            IpAddr::V6("2001:db8::1".parse().unwrap()),
+            IpAddr::V6("2001:db8::2".parse().unwrap()),
+            41641,
+            0,
+            60, // smaller than 40 + 8 + 48
+            &wg_payload,
+            &mut v6_out,
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn disco_priority_o1_queue_evicts_bulk_and_sheds_real_derp_control() {
+    let rt = TailscaleRuntime::default();
+    rt.apply_claim(&TailscaleClaimRequest {
+        interface: "ts0".into(),
+        listen_port: 41641,
+        ha_active: true,
+        derp_bulk_shed: true,
+        punt_queue_capacity: 16,
+        tailscale_local_privkey_hex: sample_privkey_hex(0x66).into(),
+        ..Default::default()
+    })
+    .expect("claim");
+
+    let src = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9));
+    let dst = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+
+    // Fill 12 of 16 slots (75%) with STUN packets.
+    for i in 0..12u16 {
+        let mut stun = vec![0u8; 20];
+        stun[4..8].copy_from_slice(&STUN_MAGIC_COOKIE);
+        stun[8..10].copy_from_slice(&i.to_be_bytes());
+        assert_eq!(
+            rt.process_udp_rx_in_place(src, 40000 + i, dst, 41641, &mut stun),
+            TailscaleRxOutcome::Punted(TailscaleDatagramClass::Stun)
+        );
+    }
+
+    // At >=75% saturation, real DERP and generic Control frames MUST be bulk-shed.
+    let mut derp_pkt = b"DERP-bulk-frame-payload".to_vec();
+    assert_eq!(
+        rt.process_udp_rx_in_place(src, 50000, dst, 41641, &mut derp_pkt),
+        TailscaleRxOutcome::DerpShed
+    );
+    let mut ctrl_pkt = vec![0x99u8; 32];
+    assert_eq!(
+        rt.process_udp_rx_in_place(src, 50001, dst, 41641, &mut ctrl_pkt),
+        TailscaleRxOutcome::DerpShed
+    );
+    assert_eq!(rt.status().derp_shed, 2);
+
+    // Fill remaining 4 slots with WG handshakes -> 16/16 full.
+    for i in 0..4u16 {
+        let mut hs = vec![WG_TYPE_INITIATION, 0, 0, 0, i as u8, 1, 2, 3];
+        assert_eq!(
+            rt.process_udp_rx_in_place(src, 41000 + i, dst, 41641, &mut hs),
+            TailscaleRxOutcome::Punted(TailscaleDatagramClass::WgHandshake)
+        );
+    }
+
+    // Saturate with 2 DISCO probes: MUST be admitted via O(1) bulk eviction.
+    for i in 0..2u8 {
+        let mut disco = Vec::from(DISCO_MAGIC);
+        disco.extend_from_slice(&[i; 32]);
+        assert_eq!(
+            rt.process_udp_rx_in_place(src, 42000 + i as u16, dst, 41641, &mut disco),
+            TailscaleRxOutcome::Punted(TailscaleDatagramClass::Disco)
+        );
+    }
+
+    let st = rt.status();
+    assert_eq!(st.disco_admitted, 2);
+    assert_eq!(st.disco_evictions, 2);
+    assert_eq!(st.punt_queue_depth, 16);
+
+    // Drain prioritizes DISCO first!
+    let drained = rt.drain_punted(2);
+    assert_eq!(drained.len(), 2);
+    assert_eq!(drained[0].kind, "disco");
+    assert_eq!(drained[1].kind, "disco");
+}
+
+#[test]
+fn ha_rg_runtime_lease_fail_closed_gates_data_and_punts() {
+    let ha_map = Arc::new(EpochArcSwap::from_pointee(BTreeMap::new()));
+    let rt = TailscaleRuntime::new(Arc::clone(&ha_map));
+    rt.apply_claim(&TailscaleClaimRequest {
+        interface: "ts0".into(),
+        listen_port: 41641,
+        ha_rg_id: 2,
+        ha_active: true, // Ignored when ha_rg_id > 0: Coordinator.ha.rg_runtime is authoritative!
+        tailscale_local_privkey_hex: sample_privkey_hex(0x77).into(),
+        ..Default::default()
+    })
+    .expect("claim");
+
+    let src = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+    let dst = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+
+    // RG 2 missing from ha_rg_runtime -> MUST fail closed for BOTH WG data and DISCO punts!
+    assert!(!rt.status().ha_active);
+    let mut wg_pkt = vec![0u8; 64];
+    wg_pkt[0] = WG_TYPE_DATA;
+    assert_eq!(
+        rt.process_udp_rx_in_place(src, 41641, dst, 41641, &mut wg_pkt),
+        TailscaleRxOutcome::StandbyDrop
+    );
+    let mut disco = Vec::from(DISCO_MAGIC);
+    disco.extend_from_slice(&[0x55; 32]);
+    assert_eq!(
+        rt.process_udp_rx_in_place(src, 41641, dst, 41641, &mut disco),
+        TailscaleRxOutcome::StandbyDrop
+    );
+    assert_eq!(rt.status().ha_standby_drops, 2);
+    assert_eq!(rt.status().punt_queue_depth, 0);
+
+    // Install active RG 2 with valid future watchdog lease -> DISCO punt now admitted.
+    let now_secs = monotonic_nanos() / 1_000_000_000;
+    let mut active_map = BTreeMap::new();
+    active_map.insert(
+        2,
+        HAGroupRuntime {
+            active: true,
+            watchdog_timestamp: now_secs + 60,
+            lease: crate::afxdp::HAForwardingLease::ActiveUntil(now_secs + 60),
+        },
+    );
+    ha_map.store(Arc::new(active_map));
+    assert!(rt.status().ha_active);
+    assert_eq!(
+        rt.process_udp_rx_in_place(src, 41641, dst, 41641, &mut disco),
+        TailscaleRxOutcome::Punted(TailscaleDatagramClass::Disco)
+    );
+
+    // Expire RG 2 watchdog lease -> MUST immediately fail closed again!
+    let mut expired_map = BTreeMap::new();
+    expired_map.insert(
+        2,
+        HAGroupRuntime {
+            active: true,
+            watchdog_timestamp: 1,
+            lease: crate::afxdp::HAForwardingLease::ActiveUntil(1),
+        },
+    );
+    ha_map.store(Arc::new(expired_map));
+    assert!(!rt.status().ha_active);
+    assert_eq!(
+        rt.process_udp_rx_in_place(src, 41641, dst, 41641, &mut disco),
+        TailscaleRxOutcome::StandbyDrop
+    );
+}
+
+#[test]
+fn sync_peers_validates_atomically_before_mutating() {
+    let rt = TailscaleRuntime::default();
+    rt.apply_claim(&TailscaleClaimRequest {
+        interface: "ts0".into(),
+        listen_port: 41641,
+        ha_active: true,
+        tailscale_local_privkey_hex: sample_privkey_hex(0x88).into(),
+        ..Default::default()
+    })
+    .expect("claim");
+
+    // Wrong interface rejected.
+    assert!(
+        rt.sync_peers(&TailscalePeerSyncRequest {
+            interface: "ts1".into(),
+            peers: vec![],
+        })
+        .is_err()
+    );
+
+    // Batch with 1 valid peer + 1 invalid peer (partial key) MUST fail atomically (0 peers stored).
+    let err = rt
+        .sync_peers(&TailscalePeerSyncRequest {
+            interface: "ts0".into(),
+            peers: vec![
+                TailscalePeerWire {
+                    public_key_hex: encode_hex(&[0x12u8; 32]),
+                    endpoint: "198.51.100.1:41641".into(),
+                    allowed_ips: vec!["100.64.0.1/32".into()],
+                    ..Default::default()
+                },
+                TailscalePeerWire {
+                    public_key_hex: encode_hex(&[0x34u8; 32]),
+                    tailscale_send_key_hex: encode_hex(&[0x56u8; 32]).into(),
+                    // Missing recv_key + local_index + peer_index!
+                    ..Default::default()
+                },
+            ],
+        })
+        .expect_err("partial keys must fail");
+    assert!(err.contains("partial session key material"));
+    assert_eq!(
+        rt.status().peer_count,
+        0,
+        "failed batch must not partially mutate peer table"
+    );
+
+    // Endpoint with port 0 rejected.
+    assert!(
+        rt.sync_peers(&TailscalePeerSyncRequest {
+            interface: "ts0".into(),
+            peers: vec![TailscalePeerWire {
+                public_key_hex: encode_hex(&[0x12u8; 32]),
+                endpoint: "198.51.100.1:0".into(),
+                ..Default::default()
+            }],
+        })
+        .is_err()
+    );
+
+    // Install peer A with local_index 7001, then attempt a batch adding peer B
+    // reusing local_index 7001 + peer C (Noise-only): MUST fail BEFORE mutating WgEngine!
+    let pk_a = [0x11u8; 32];
+    let pk_b = [0x22u8; 32];
+    let pk_c = [0x33u8; 32];
+    rt.sync_peers(&TailscalePeerSyncRequest {
+        interface: "ts0".into(),
+        peers: vec![TailscalePeerWire {
+            public_key_hex: encode_hex(&pk_a),
+            endpoint: "198.51.100.1:41641".into(),
+            allowed_ips: vec!["100.64.0.1/32".into()],
+            local_index: 7001,
+            peer_index: 8001,
+            tailscale_send_key_hex: encode_hex(&[0xaa; 32]).into(),
+            tailscale_recv_key_hex: encode_hex(&[0xbb; 32]).into(),
+            initiator: true,
+            ..Default::default()
+        }],
+    })
+    .expect("install peer A");
+
+    let collision_err = rt
+        .sync_peers(&TailscalePeerSyncRequest {
+            interface: "ts0".into(),
+            peers: vec![
+                TailscalePeerWire {
+                    public_key_hex: encode_hex(&pk_c),
+                    endpoint: "198.51.100.3:41641".into(),
+                    allowed_ips: vec!["100.64.0.3/32".into()],
+                    ..Default::default()
+                },
+                TailscalePeerWire {
+                    public_key_hex: encode_hex(&pk_b),
+                    endpoint: "198.51.100.2:41641".into(),
+                    allowed_ips: vec!["100.64.0.2/32".into()],
+                    local_index: 7001, // collides with peer A!
+                    peer_index: 8002,
+                    tailscale_send_key_hex: encode_hex(&[0xcc; 32]).into(),
+                    tailscale_recv_key_hex: encode_hex(&[0xdd; 32]).into(),
+                    initiator: true,
+                    ..Default::default()
+                },
+            ],
+        })
+        .expect_err("foreign local_index collision must fail atomically");
+    assert!(collision_err.contains("already owned by another peer"));
+    assert_eq!(rt.status().peer_count, 1);
+    let eng = rt.wg_engine.load_full().expect("engine present");
+    assert!(
+        eng.peer_for_dest(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 3)))
+            .is_none(),
+        "failed collision batch must not leave peer C installed in WgEngine"
+    );
+
+    // Valid Noise-only peer (empty raw keys) reconciles cleanly and preserves peer A counters.
+    rt.bump_peer_rx(&pk_a);
+    rt.sync_peers(&TailscalePeerSyncRequest {
+        interface: "ts0".into(),
+        peers: vec![
+            TailscalePeerWire {
+                public_key_hex: encode_hex(&pk_a),
+                endpoint: "198.51.100.1:41641".into(),
+                allowed_ips: vec!["100.64.0.1/32".into()],
+                ..Default::default()
+            },
+            TailscalePeerWire {
+                public_key_hex: encode_hex(&pk_c),
+                endpoint: "198.51.100.3:41641".into(),
+                allowed_ips: vec!["100.64.0.3/32".into()],
+                ..Default::default()
+            },
+        ],
+    })
+    .expect("Noise-only sync succeeds");
+    let st = rt.status();
+    assert_eq!(st.peer_count, 2);
+    let peer_a_status = st
+        .peers
+        .iter()
+        .find(|p| p.public_key_hex == encode_hex(&pk_a))
+        .expect("peer A present");
+    assert_eq!(peer_a_status.rx_packets, 1);
+    assert!(
+        eng.peer_for_dest(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 3)))
+            .is_some(),
+        "Noise-only peer C must be routed in WgEngine"
+    );
+}
+
+#[test]
+fn transit_udp_41641_to_non_local_dst_returns_not_wg() {
+    let ts = Arc::new(TailscaleRuntime::default());
+    ts.apply_claim(&TailscaleClaimRequest {
+        interface: "ts0".into(),
+        listen_port: 41641,
+        zone: "tailscale".into(),
+        logical_ifindex: 77,
+        ha_active: true,
+        // transport_addr intentionally omitted (wildcard local binding).
+        tailscale_local_privkey_hex: sample_privkey_hex(0x91).into(),
+        ..Default::default()
+    })
+    .expect("claim");
+
+    let mut fwd = ForwardingState::default();
+    fwd.tailscale = Arc::clone(&ts);
+    fwd.local_v4.insert(Ipv4Addr::new(198, 51, 100, 20));
+
+    // Build an Ethernet + IPv4 + UDP/41641 DISCO packet addressed to a NON-LOCAL transit IP!
+    let mut disco = Vec::from(DISCO_MAGIC);
+    disco.extend_from_slice(&[0x42; 32]);
+    let mut raw_transit = vec![0u8; 256];
+    let len = ts
+        .build_outer_udp_frame(
+            [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+            [0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb],
+            0,
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99)), // NOT owned by forwarding!
+            41641,
+            0,
+            1500,
+            &disco,
+            &mut raw_transit,
+        )
+        .expect("build transit frame");
+    raw_transit.truncate(len);
+
+    let meta = UserspaceDpMeta {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_UDP,
+        l3_offset: 14,
+        l4_offset: 34,
+        payload_offset: 42,
+        pkt_len: raw_transit.len() as u16,
+        ingress_ifindex: 5,
+        ..UserspaceDpMeta::default()
+    };
+    let scratch = crate::afxdp::wg::WgWorkerScratch::new(4096);
+    let mut reasm = crate::afxdp::gre_reassembly::GreReassembler::new();
+    let mut allow_filter = |_: &[u8], _: UserspaceDpMeta| true;
+
+    let stage = stage_wg_decap(
+        &raw_transit,
+        meta,
+        &fwd,
+        &scratch,
+        &mut reasm,
+        0,
+        &mut allow_filter,
+    );
+    assert!(
+        matches!(stage, WgDecapStage::NotWg(_)),
+        "transit UDP/41641 to non-local dst_ip must return NotWg so firewall forwards it"
+    );
+    assert_eq!(ts.status().punt_queue_depth, 0);
+    assert_eq!(ts.status().disco_admitted, 0);
+}
+
+#[test]
+fn live_afxdp_egress_target_and_l3_encap_to_decap_roundtrip() {
+    let ts_tx = Arc::new(TailscaleRuntime::default());
+    let ts_rx = Arc::new(TailscaleRuntime::default());
+
+    let key_ab = [0x51u8; 32];
+    let key_ba = [0x62u8; 32];
+    let pub_a = [0x71u8; 32];
+    let pub_b = [0x82u8; 32];
+
+    // TX side claims with logical_ifindex == 0 to verify zone-based SSOT resolution!
+    ts_tx
+        .apply_claim(&TailscaleClaimRequest {
+            interface: "ts0".into(),
+            listen_port: 41641,
+            transport_addr: "198.51.100.1".into(),
+            zone: "tailscale".into(),
+            logical_ifindex: 0,
+            ha_active: true,
+            tailscale_local_privkey_hex: sample_privkey_hex(0xa1).into(),
+            ..Default::default()
+        })
+        .expect("claim tx");
+    ts_tx
+        .sync_peers(&TailscalePeerSyncRequest {
+            interface: "ts0".into(),
+            peers: vec![TailscalePeerWire {
+                public_key_hex: encode_hex(&pub_b),
+                endpoint: "198.51.100.2:41641".into(),
+                allowed_ips: vec!["100.64.0.2/32".into()],
+                local_index: 9001,
+                peer_index: 9002,
+                tailscale_send_key_hex: encode_hex(&key_ab).into(),
+                tailscale_recv_key_hex: encode_hex(&key_ba).into(),
+                initiator: true,
+                ..Default::default()
+            }],
+        })
+        .expect("sync tx");
+
+    ts_rx
+        .apply_claim(&TailscaleClaimRequest {
+            interface: "ts0".into(),
+            listen_port: 41641,
+            transport_addr: "198.51.100.2".into(),
+            zone: "tailscale".into(),
+            logical_ifindex: 88,
+            ha_active: true,
+            tailscale_local_privkey_hex: sample_privkey_hex(0xb2).into(),
+            ..Default::default()
+        })
+        .expect("claim rx");
+    ts_rx
+        .sync_peers(&TailscalePeerSyncRequest {
+            interface: "ts0".into(),
+            peers: vec![TailscalePeerWire {
+                public_key_hex: encode_hex(&pub_a),
+                endpoint: "198.51.100.1:41641".into(),
+                allowed_ips: vec!["100.64.0.1/32".into()],
+                local_index: 9002,
+                peer_index: 9001,
+                tailscale_send_key_hex: encode_hex(&key_ba).into(),
+                tailscale_recv_key_hex: encode_hex(&key_ab).into(),
+                initiator: false,
+                ..Default::default()
+            }],
+        })
+        .expect("sync rx");
+
+    // Populate TX ForwardingState:
+    // - Logical interface 77 in zone "tailscale" (matches logical_ifindex == 0 via zone SSOT)
+    // - Physical underlay NIC 5 with route 198.51.100.0/24 + neighbor MAC for 198.51.100.2
+    let mut fwd_tx = ForwardingState::default();
+    fwd_tx.tailscale = Arc::clone(&ts_tx);
+    fwd_tx.zone_name_to_id.insert("tailscale".into(), 9);
+    fwd_tx.ifindex_to_zone_id.insert(77, 9);
+    fwd_tx.egress.insert(
+        5,
+        crate::afxdp::EgressInterface {
+            bind_ifindex: 5,
+            vlan_id: 0,
+            mtu: 1500,
+            src_mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+            zone_id: 2,
+            redundancy_group: 0,
+            primary_v4: Some(Ipv4Addr::new(198, 51, 100, 1)),
+            primary_v6: None,
+        },
+    );
+    fwd_tx.routes_v4.insert(
+        "inet.0".into(),
+        vec![crate::afxdp::types::RouteEntryV4::single(
+            crate::prefix::PrefixV4::from_net("198.51.100.0/24".parse().expect("prefix")),
+            5,
+            0,
+            None,
+            false,
+            String::new(),
+            1,
+        )],
+    );
+    fwd_tx.neighbors.insert(
+        (5, IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2))),
+        crate::afxdp::NeighborEntry {
+            mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x02],
+        },
+    );
+
+    // Build an inbound LAN Ethernet + IPv4 UDP packet destined to Tailscale peer 100.64.0.2.
+    let inner_ip = sample_ipv4_udp_packet([100, 64, 0, 1], [100, 64, 0, 2], 0, b"tx-to-rx-e2e");
+    let mut lan_in = vec![0u8; 14 + inner_ip.len()];
+    lan_in[0..6].copy_from_slice(&[0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
+    lan_in[6..12].copy_from_slice(&[0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    lan_in[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    lan_in[14..].copy_from_slice(&inner_ip);
+
+    // Decision routes out logical L3 Tailscale interface 77 with NO L2 MACs (neighbor_mac: None, src_mac: None)!
+    let decision = SessionDecision {
+        resolution: crate::afxdp::ForwardingResolution {
+            disposition: ForwardingDisposition::ForwardCandidate,
+            local_ifindex: 0,
+            egress_ifindex: 77,
+            tx_ifindex: 0,
+            tunnel_endpoint_id: 0,
+            next_hop: None,
+            neighbor_mac: None,
+            src_mac: None,
+            tx_vlan_id: 0,
+            source_ifindex: 0,
+            route_mtu: 0,
+            transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
+        },
+        nat: crate::afxdp::NatDecision::default(),
+        install_table_domain: 0,
+        install_table_check: 0,
+    };
+    let in_meta = ForwardPacketMeta {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_UDP,
+        l3_offset: 14,
+        l4_offset: 34,
+        ..ForwardPacketMeta::default()
+    };
+
+    // 1. resolve_forward_target_ifindex_with_dynamic MUST resolve underlay physical NIC 5!
+    let target_ifindex = crate::afxdp::forward_request::resolve_forward_target_ifindex_with_dynamic(
+        &decision,
+        &fwd_tx,
+        &lan_in,
+        libc::AF_INET as u8,
+        14,
+        None,
+    );
+    assert_eq!(target_ifindex, 5);
+
+    // 2. flow_cache_hit_requires_pending_forward MUST be true (never inline/in-place cleartext rewrite)!
+    assert!(
+        crate::afxdp::tx::dispatch::flow_cache_hit_requires_pending_forward(
+            &lan_in,
+            in_meta,
+            &decision,
+            &fwd_tx,
+        ),
+        "Tailscale logical egress must force pending_forward copy/encap path"
+    );
+
+    // 3. build_forwarded_frame_from_frame_with_options MUST succeed without L2 MACs on logical egress
+    //    and produce an encrypted outer Ethernet+IPv4+UDP+WG packet!
+    let (outer_wire, _commit) = crate::afxdp::frame::build_forwarded_frame_from_frame_with_options(
+        &lan_in,
+        in_meta,
+        &decision,
+        &fwd_tx,
+        crate::afxdp::frame::ForwardFrameBuildOptions::default(),
+        None,
+    )
+    .expect("L3 logical Tailscale egress must encap without neighbor_mac/src_mac");
+    assert_eq!(&outer_wire[0..6], &[0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+    assert_eq!(&outer_wire[6..12], &[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+    assert_eq!(ts_tx.status().wg_fastpath_tx_packets, 1);
+
+    // 4. Feed the encapsulated wire packet into receiving node's stage_wg_decap!
+    let mut fwd_rx = ForwardingState::default();
+    fwd_rx.tailscale = Arc::clone(&ts_rx);
+    fwd_rx.zone_name_to_id.insert("tailscale".into(), 9);
+    fwd_rx.ifindex_to_zone_id.insert(88, 9);
+
+    let rx_meta = UserspaceDpMeta {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_UDP,
+        l3_offset: 14,
+        l4_offset: 34,
+        payload_offset: 42,
+        pkt_len: outer_wire.len() as u16,
+        ingress_ifindex: 5,
+        ..UserspaceDpMeta::default()
+    };
+    let scratch = crate::afxdp::wg::WgWorkerScratch::new(4096);
+    let mut reasm = crate::afxdp::gre_reassembly::GreReassembler::new();
+    let mut allow_filter = |_: &[u8], _: UserspaceDpMeta| true;
+    match stage_wg_decap(
+        &outer_wire,
+        rx_meta,
+        &fwd_rx,
+        &scratch,
+        &mut reasm,
+        0,
+        &mut allow_filter,
+    ) {
+        WgDecapStage::Decapped(dec_meta, synth) => {
+            assert_eq!(dec_meta.ingress_ifindex, 88);
+            // TTL was decremented from 64 -> 63 by inner L3 build before encap!
+            assert_eq!(synth[14 + 8], 63);
+            assert_eq!(&synth[14 + 28..14 + 28 + 12], b"tx-to-rx-e2e");
+            assert_eq!(ts_rx.status().wg_fastpath_rx_packets, 1);
+        }
+        _ => panic!("expected Decapped on RX node"),
+    }
+}

@@ -1170,6 +1170,43 @@ fn build_forwarded_frame_from_frame_inner(
             }
         });
     }
+    if forwarding
+        .tailscale
+        .matches_egress_ifindex_in(forwarding, decision.resolution.egress_ifindex)
+    {
+        // Logical L3 Tailscale interfaces have no L2 neighbor/source MAC on the
+        // logical egress resolution; supply synthetic zero MACs for the inner L3
+        // build so NAT/TTL/checksum/MSS rewrites run identically before
+        // `encap_egress_frame` strips the dummy L2 header and constructs the
+        // real outer Ethernet/VLAN/IP/UDP/WG headers from the underlay route.
+        let mut inner_decision = decision.clone();
+        if inner_decision.resolution.neighbor_mac.is_none() {
+            inner_decision.resolution.neighbor_mac = Some([0u8; 6]);
+        }
+        if inner_decision.resolution.src_mac.is_none() {
+            inner_decision.resolution.src_mac = Some([0u8; 6]);
+        }
+        inner_decision.resolution.tx_vlan_id = 0;
+        return crate::afxdp::cos::redirect_pool::with_ephemeral_build_buf(capacity, |out| {
+            let written = build_forwarded_frame_into_from_frame(
+                out,
+                frame,
+                meta,
+                &inner_decision,
+                forwarding,
+                options.apply_nat_on_fabric,
+                options.expected_ports,
+            )?;
+            let inner = &mut out[..written];
+            if let Some(dscp) = options.dscp_rewrite {
+                let _ = apply_dscp_rewrite_to_frame(inner, dscp);
+            }
+            forwarding
+                .tailscale
+                .encap_egress_frame(inner, meta, decision, forwarding, dynamic_neighbors)
+                .map(|encapped| (encapped, None))
+        });
+    }
     // #19008: plain (non-tunnel) copy-fallback frames also build directly into
     // a pool-backed `PooledBuffer` so TX drain recycles them with zero steady-
     // state heap allocations.

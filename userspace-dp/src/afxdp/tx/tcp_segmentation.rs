@@ -18,7 +18,12 @@ pub(super) fn segment_forwarded_tcp_frames_into_prepared(
     worker_commands_by_id: &BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>>,
 ) -> Option<(u32, u64, u32)> {
     let meta = meta.into();
-    if meta.protocol != PROTO_TCP || decision.resolution.tunnel_endpoint_id != 0 {
+    if meta.protocol != PROTO_TCP
+        || decision.resolution.tunnel_endpoint_id != 0
+        || forwarding
+            .tailscale
+            .matches_egress_ifindex_in(forwarding, decision.resolution.egress_ifindex)
+    {
         return None;
     }
     // #5159: use the effective MTU (interface plus selected-route constraint).

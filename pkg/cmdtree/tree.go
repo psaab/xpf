@@ -927,6 +927,9 @@ var OperationalTree = map[string]*Node{
 					"<ip>": {Desc: "IPv4 or IPv6 address to look up", ValueType: ValueIPAddress},
 				}},
 			}},
+			"tailscale": {Desc: "Show native Tailscale dataplane termination status (#19578)", Children: map[string]*Node{
+				"status": {Desc: "Show Tailscale node, peer, DISCO/DERP, and AF_XDP fast-path status"},
+			}},
 		}},
 		"interfaces": {Desc: "Show interface information", DynamicFn: func(cfg *config.Config) []string {
 			if cfg == nil || cfg.Interfaces.Interfaces == nil {
@@ -1052,7 +1055,10 @@ var OperationalTree = map[string]*Node{
 			"uptime":   {Desc: "Show time since last reboot"},
 			"users":    {Desc: "Show configured login users"},
 		}},
-		"task":            {Desc: "Show daemon task/runtime information"},
+		"task": {Desc: "Show daemon task/runtime information"},
+		"tailscale": {Desc: "Show native Tailscale dataplane termination status (#19578)", Children: map[string]*Node{
+			"status": {Desc: "Show Tailscale node, peer, DISCO/DERP, and AF_XDP fast-path status"},
+		}},
 		"route-map":       {Desc: "Show route-map information"},
 		"routing-options": {Desc: "Show routing options"},
 		"routing-instances": {Desc: "Show routing instances", Children: map[string]*Node{

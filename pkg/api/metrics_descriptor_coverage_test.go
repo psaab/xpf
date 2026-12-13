@@ -25,6 +25,7 @@ import (
 	"github.com/psaab/xpf/pkg/ipmon"
 	"github.com/psaab/xpf/pkg/logging"
 	"github.com/psaab/xpf/pkg/pcp"
+	"github.com/psaab/xpf/pkg/tailscale"
 )
 
 // #1726: whole-collector Prometheus descriptor-coverage canary.
@@ -521,6 +522,30 @@ func TestCollectorDescriptorCoverage(t *testing.T) {
 		// checks their descriptors against Describe().
 		routeListenerMarksFn:       func() uint64 { return 7 },
 		routeListenerRepublishesFn: func() uint64 { return 3 },
+		tailscaleStatusFn: func() tailscale.Status {
+			return tailscale.Status{
+				Enabled:           true,
+				State:             "running",
+				Interface:         "ts0",
+				HAActive:          true,
+				DirectPeers:       2,
+				DERPPeers:         1,
+				OfflinePeers:      0,
+				FastPathRxPackets: 100,
+				FastPathRxBytes:   128000,
+				FastPathTxPackets: 90,
+				FastPathTxBytes:   115200,
+				FastPathDrops:     1,
+				DiscoAdmitted:     5,
+				DiscoEvictions:    1,
+				DERPShed:          2,
+				PuntQueueDepth:    3,
+				PuntQueueDrops:    1,
+				HAStandbyDrops:    0,
+				AdvertisedRoutes:  []string{"10.77.0.0/24"},
+				AcceptedRoutes:    []string{"10.99.0.0/24"},
+			}
+		},
 		ipmonStatusFn: func() []ipmon.PolicyStatus {
 			return []ipmon.PolicyStatus{{
 				Name:        "wan-failover",
@@ -691,6 +716,7 @@ func TestCollectorDescriptorCoverage(t *testing.T) {
 		"xpf_sessions_active",                                              // collectSessionGauges
 		"xpf_daemon_uptime_seconds",                                        // collectSystemMetrics
 		"xpf_daemon_neighbor_periodic_last_success_age_seconds",            // #1780 neighbor watchdog
+		"xpf_tailscale_enabled",                                            // #19578 native Tailscale metrics
 		"xpf_ipmon_policy_failed",                                          // #1827 ip-monitoring
 		"xpf_frr_reload_degraded",                                          // #1880 FRR degraded reload
 		"xpf_ipsec_rebind_pending",                                         // #4899 IPsec lease-change rebind health

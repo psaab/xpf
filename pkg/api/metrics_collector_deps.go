@@ -22,6 +22,7 @@ import (
 	"github.com/psaab/xpf/pkg/nicstats"
 	"github.com/psaab/xpf/pkg/pcp"
 	"github.com/psaab/xpf/pkg/sysservices"
+	"github.com/psaab/xpf/pkg/tailscale"
 )
 
 // collectorDeps is the narrow seam (#16157) between xpfCollector and the
@@ -121,6 +122,7 @@ type collectorDeps struct {
 	clusterRGMonitorFailuresFn           func() []cluster.GroupMonitorFailures
 	clusterGARPBurstSendErrorsFn         func() uint64
 	nicStatsFn                           func(string) nicstats.HWDrops
+	tailscaleStatusFn                    func() tailscale.Status
 }
 
 func (d collectorDeps) readNICStats(ifname string) nicstats.HWDrops {
@@ -218,6 +220,7 @@ func collectorDepsFromServer(srv *Server) collectorDeps {
 			}
 			return nil
 		}(),
+		tailscaleStatusFn:            srv.tailscaleStatusFn,
 		routeListenerMarksFn:         srv.routeListenerMarksFn,
 		routeListenerRepublishesFn:   srv.routeListenerRepublishesFn,
 		ipmonActuationFailuresFn:     srv.ipmonActuationFailuresFn,

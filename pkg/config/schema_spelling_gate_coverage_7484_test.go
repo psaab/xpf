@@ -455,7 +455,7 @@ func gateLeafChangesWarnings(g gateLeaf, pre string, epath []string) bool {
 // table export`/`generate route policy`/`rib-groups import-rib` compare; the
 // `generate route discard` flag and `rib-groups import-policy` advisory/blind
 // rows are recorded in testdata/spelling_gate_members_7484.txt).
-const gateCoverageFloor = 964 // #19585 (+7, 882 -> 889) + #19580 (+11, 889 -> 900) + #19579 (+15, 900 -> 915) + #19584 (+49 GeoIP value-bearing leaves, 915 -> 964).
+const gateCoverageFloor = 986 // #19584 (964) + #19578 (+22 native Tailscale leaves across services/interfaces tailscale -> 986).
 
 var gateBlindCeiling = map[gateBlindClass]int{
 	// #7492 moved leaves out of `unreachable` in two rounds. The parent
@@ -682,7 +682,7 @@ var gateBlindCeiling = map[gateBlindClass]int{
 	// origin/master run of this same cell: master already exceeds the
 	// old ceilings by +8/+14/+10 from unrelated drift; only the +28
 	// delta here is this change's.)
-	gateBlindUnreachable: 195, // #19579 (+2) + #19589 (+3 external *-file secret leaves): 190 -> 193 -> 195 (exact members in testdata/spelling_gate_members_7484.txt).
+	gateBlindUnreachable: 199, // #19579 (195) + #19578 (+4: login-server and transport-address across services/interfaces tailscale lack URL/bare-IPv4 gateValuePairs; validated strictly in compiler_tailscale_test.go -> 199).
 	// #8830: read, value deliberately ignored, advisory says so. Measured at
 	// this head: vrrp-group track-interface priority-cost (inet and inet6),
 	// security log stream transport tls-profile, system dataplane
@@ -806,7 +806,7 @@ var gateBlindCeiling = map[gateBlindClass]int{
 	// named in the members registry diff, not just counted.
 	// #10078's four modeled ALG `disable` leaves are value-less flags, raising
 	// the measured ceiling 239 -> 243; their kind roots leave `unreachable`.
-	gateBlindFlag: 291, // #19331 (281 -> 280); #19580 (+1, 280 -> 281); #19579 (+2, 281 -> 283); #19584 (+8 value-less boolean negation flags `{source,destination}-{country,asn}-excluded`, 283 -> 291; exact member diff recorded in testdata/spelling_gate_members_7484.txt).
+	gateBlindFlag: 299, // #19584 (291) + #19578 (+8: 4 boolean flags accept-routes/advertise-exit-node/ephemeral/no-transport-checksum across services/interfaces tailscale -> 299).
 	// #9882 raises it 43 -> 44. The three-color twin,
 	// `firewall three-color-policer <*> then forwarding-class`, lands here
 	// because the differential's three-color parent stanza does not compile

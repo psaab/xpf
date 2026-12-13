@@ -49,6 +49,7 @@ import (
 	"github.com/psaab/xpf/pkg/rpm"
 	"github.com/psaab/xpf/pkg/scheduler"
 	"github.com/psaab/xpf/pkg/snmp"
+	"github.com/psaab/xpf/pkg/tailscale"
 	"github.com/psaab/xpf/pkg/upgrade"
 	"github.com/psaab/xpf/pkg/vrrp"
 )
@@ -625,12 +626,20 @@ type Daemon struct {
 	// stopPinRetryLoop cancels + joins. All three are guarded by rpmMu;
 	// pinRetryStopped latches on shutdown so no new loop can be started after
 	// the join (which would race pinRetryWg.Wait).
-	pinRetryCancel  context.CancelFunc
-	pinRetryWg      sync.WaitGroup
-	pinRetryStopped bool
-	ipmon           *ipmon.Engine
-	lb              *lb.Manager
-	geoip           *geoip.Manager
+	pinRetryCancel      context.CancelFunc
+	pinRetryWg          sync.WaitGroup
+	pinRetryStopped     bool
+	ipmon               *ipmon.Engine
+	lb                  *lb.Manager
+	geoip               *geoip.Manager
+	tailscaleOpMu       sync.Mutex
+	tailscaleMu         sync.Mutex
+	tailscale           *tailscale.Controller
+	tailscaleLoopCancel context.CancelFunc
+	tailscaleLoopDone   chan struct{}
+	tailscaleStopped    bool
+	tailscaleHAPending  atomic.Bool
+	tailscaleHARunning  atomic.Bool
 	// natPoolAlarm is the #2079 NAT source pool-utilization-alarm monitor:
 	// a slow (10s) loop over the helper's last-applied NAT pool snapshot
 	// that raises/clears `show security alarms` entries with hysteresis and

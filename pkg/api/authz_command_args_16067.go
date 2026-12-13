@@ -58,6 +58,8 @@ var restShowTextTopics17179 = map[string]bool{
 	"alg":                                 true,
 	"user-identification-status":          true,
 	"security-user-identification-status": true,
+	"services-tailscale-status":           true,
+	"tailscale-status":                    true,
 	"dynamic-address":                     true,
 	"address-book":                        true,
 	"applications":                        true,

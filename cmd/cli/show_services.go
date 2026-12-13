@@ -89,6 +89,16 @@ func (c *ctl) handleShowServices(args []string) error {
 		default:
 			return fmt.Errorf("unknown geoip target: %s (expected `status` or `lookup <ip>`)", rest[0])
 		}
+	case "tailscale":
+		rest := args[1:]
+		if len(rest) == 0 {
+			printRemoteTreeHelp("show services tailscale:", "show", "services", "tailscale")
+			return nil
+		}
+		if rest[0] != "status" {
+			return fmt.Errorf("unknown tailscale target: %s (expected `status`)", rest[0])
+		}
+		return c.showCommand("show services tailscale status")
 	default:
 		return fmt.Errorf("unknown services target: %s", args[0])
 	}

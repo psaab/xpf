@@ -26,7 +26,6 @@ import (
 	"github.com/psaab/xpf/pkg/clusterfailover"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/configstore"
-	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	ddnspkg "github.com/psaab/xpf/pkg/ddns"
 	"github.com/psaab/xpf/pkg/dhcp"
 	"github.com/psaab/xpf/pkg/dhcpserver"
@@ -50,6 +49,7 @@ import (
 	"github.com/psaab/xpf/pkg/routing"
 	"github.com/psaab/xpf/pkg/rpm"
 	"github.com/psaab/xpf/pkg/sysservices"
+	"github.com/psaab/xpf/pkg/tailscale"
 	"github.com/psaab/xpf/pkg/upgrade"
 	"github.com/psaab/xpf/pkg/vrrp"
 )
@@ -115,11 +115,12 @@ type Config struct {
 	// interface so applyServicesReconcile could be driven by a test; keeping
 	// this one concrete would have forced a type assertion at the hand-off and
 	// reintroduced the coupling.
-	DHCPServer      DHCPServerStatus
-	RPMResultsFn    func() []*rpm.ProbeResult   // returns live RPM results
-	IPMonStatusFn   func() []ipmon.PolicyStatus // returns live ip-monitoring policy status (#1827)
-	BMPStatusFn     func(includeProvenance bool, limit int) bmp.StatusSnapshot
-	ForwardingMgrFn func() *forwarding.Manager
+	DHCPServer        DHCPServerStatus
+	RPMResultsFn      func() []*rpm.ProbeResult   // returns live RPM results
+	IPMonStatusFn     func() []ipmon.PolicyStatus // returns live ip-monitoring policy status (#1827)
+	BMPStatusFn       func(includeProvenance bool, limit int) bmp.StatusSnapshot
+	ForwardingMgrFn   func() *forwarding.Manager
+	TailscaleStatusFn func() tailscale.Status // returns live Tailscale dataplane status (#19578)
 	// NATPoolAlarmsFn returns the active NAT pool-utilization alarms for
 	// `show security alarms` (#2079). nil when no monitor is wired.
 	NATPoolAlarmsFn func() []natpoolalarm.ActiveAlarm
@@ -279,6 +280,7 @@ type Server struct {
 	dhcpServer                  DHCPServerStatus
 	rpmResultsFn                func() []*rpm.ProbeResult
 	ipmonStatusFn               func() []ipmon.PolicyStatus
+	tailscaleStatusFn           func() tailscale.Status
 	natPoolAlarmsFn             func() []natpoolalarm.ActiveAlarm
 	natPoolExhaustionAlarmsFn   func() []natpoolalarm.ActiveExhaustionAlarm
 	clockSkewAlarmsFn           func() []clockskew.ActiveAlarm
@@ -434,30 +436,6 @@ type Server struct {
 	monitorStatusCache       *monitorStatusCache
 }
 
-func (s *Server) userspaceDataplaneStatus() (dpuserspace.ProcessStatus, error) {
-	provider, ok := s.dpProbe().(userspaceStatusProvider)
-	if !ok {
-		return dpuserspace.ProcessStatus{}, fmt.Errorf("userspace status unavailable")
-	}
-	return provider.Status()
-}
-
-func (s *Server) userspaceDataplaneFIB() (uint32, []dpuserspace.FibRouteWire, error) {
-	provider, ok := s.dpProbe().(userspaceFIBProvider)
-	if !ok {
-		return 0, nil, fmt.Errorf("userspace helper FIB unavailable")
-	}
-	return provider.DumpFIB()
-}
-
-func (s *Server) userspaceDataplaneControl() (userspaceControlProvider, error) {
-	provider, ok := s.dpProbe().(userspaceControlProvider)
-	if !ok {
-		return nil, fmt.Errorf("userspace dataplane control unavailable")
-	}
-	return provider, nil
-}
-
 // NewServer creates a new gRPC server.
 //
 // The primary listener is loopback-only AND per-principal authorized (#5278).
@@ -485,6 +463,7 @@ func NewServer(addr string, cfg Config) *Server {
 		ipmonStatusFn:               cfg.IPMonStatusFn,
 		bmpStatusFn:                 cfg.BMPStatusFn,
 		forwardingMgrFn:             cfg.ForwardingMgrFn,
+		tailscaleStatusFn:           cfg.TailscaleStatusFn,
 		natPoolAlarmsFn:             cfg.NATPoolAlarmsFn,
 		natPoolExhaustionAlarmsFn:   cfg.NATPoolExhaustionAlarmsFn,
 		clockSkewAlarmsFn:           cfg.ClockSkewAlarmsFn,

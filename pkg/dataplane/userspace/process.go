@@ -608,6 +608,7 @@ func (m *Manager) ensureProcessLocked(cfg config.UserspaceConfig) (retErr error)
 					m.lbSyncPending = true
 					m.replayCachedLBLocked()
 				}
+				m.replayTailscaleStateLocked()
 				return nil
 			}
 		}

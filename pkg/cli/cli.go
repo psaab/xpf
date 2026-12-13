@@ -47,6 +47,7 @@ import (
 	"github.com/psaab/xpf/pkg/routing"
 	"github.com/psaab/xpf/pkg/rpm"
 	"github.com/psaab/xpf/pkg/sysservices"
+	"github.com/psaab/xpf/pkg/tailscale"
 	"github.com/psaab/xpf/pkg/upgrade"
 	"github.com/psaab/xpf/pkg/vrrp"
 )
@@ -62,24 +63,25 @@ type CLI struct {
 	// read loop is a security-relevant control flow (a Ctrl-C-aborted paste
 	// must not be applied, #6548) and it was unguarded for exactly as long as
 	// it had no injectable input. See readLine below.
-	readLineFn      func() (string, error)
-	store           *configstore.Store
-	dp              cliRuntime
-	eventBuf        *logging.EventBuffer
-	eventReader     *logging.EventReader
-	routing         *routing.Manager
-	frr             *frr.Manager
-	ipsec           *ipsec.Manager
-	dhcp            *dhcp.Manager
-	dhcpRelay       *dhcprelay.Manager
-	cluster         *cluster.Manager
-	rpmResultsFn    func() []*rpm.ProbeResult
-	ipmonStatusFn   func() []ipmon.PolicyStatus
-	bmpStatusFn     func(includeProvenance bool, limit int) bmp.StatusSnapshot
-	forwardingMgrFn func() *forwarding.Manager
-	geoipStatusFn   func() geoip.Status
-	geoipLookupFn   func(netip.Addr) geoip.LookupResult
-	natPoolAlarmsFn func() []natpoolalarm.ActiveAlarm
+	readLineFn        func() (string, error)
+	store             *configstore.Store
+	dp                cliRuntime
+	eventBuf          *logging.EventBuffer
+	eventReader       *logging.EventReader
+	routing           *routing.Manager
+	frr               *frr.Manager
+	ipsec             *ipsec.Manager
+	dhcp              *dhcp.Manager
+	dhcpRelay         *dhcprelay.Manager
+	cluster           *cluster.Manager
+	rpmResultsFn      func() []*rpm.ProbeResult
+	ipmonStatusFn     func() []ipmon.PolicyStatus
+	bmpStatusFn       func(includeProvenance bool, limit int) bmp.StatusSnapshot
+	forwardingMgrFn   func() *forwarding.Manager
+	geoipStatusFn     func() geoip.Status
+	geoipLookupFn     func(netip.Addr) geoip.LookupResult
+	tailscaleStatusFn func() tailscale.Status
+	natPoolAlarmsFn   func() []natpoolalarm.ActiveAlarm
 	// natPoolExhaustionAlarmsFn returns the active NAT pool-exhaustion
 	// alarms (#9902 F-026). Nil when no monitor is wired.
 	natPoolExhaustionAlarmsFn func() []natpoolalarm.ActiveExhaustionAlarm

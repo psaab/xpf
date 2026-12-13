@@ -47,6 +47,7 @@ mod session_export;
 // modularity floor. Re-exported below, so every existing path is unchanged.
 pub(crate) mod snapshot;
 mod status;
+mod tailscale;
 
 #[cfg(test)]
 mod tests;
@@ -71,6 +72,7 @@ pub(crate) use resolution::*;
 pub(crate) use security::*;
 pub(crate) use snapshot::*;
 pub(crate) use status::*;
+pub(crate) use tailscale::*;
 
 /// Deserialize a `Vec<T>` that tolerates an explicit JSON `null` as an empty
 /// vector (#2214).

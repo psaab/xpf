@@ -676,6 +676,10 @@ pub(in crate::afxdp) struct ForwardingState {
     /// across ForwardingState rebuilds via Arc; single Acquire load when unconfigured).
     pub(in crate::afxdp) forwarding_groups:
         std::sync::Arc<crate::forwarding_groups::ForwardingGroupEngine>,
+    /// #19578: shared native Tailscale AF_XDP fast-path runtime carried across
+    /// forwarding rebuilds so workers stay bound to the live UDP port claim,
+    /// `WgEngine`, and 10s HA lease state.
+    pub(in crate::afxdp) tailscale: std::sync::Arc<crate::afxdp::tailscale::TailscaleRuntime>,
     /// Immutable bind-less IPsec selector fence compiled from the snapshot.
     /// Deliberately has no SA-state dependency: matching cleartext is dropped
     /// during both SA-up and SA-down windows.

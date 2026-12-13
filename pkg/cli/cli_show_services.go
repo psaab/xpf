@@ -92,6 +92,8 @@ func (c *CLI) handleShowServices(args []string) error {
 		}
 	case "geoip":
 		return c.handleShowServicesGeoIP(args[1:])
+	case "tailscale":
+		return c.handleShowServicesTailscale(args[1:])
 	default:
 		return fmt.Errorf("unknown services target: %s", args[0])
 	}

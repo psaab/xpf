@@ -228,8 +228,9 @@ func (d *Daemon) grpcServerConfig(eventBuf *logging.EventBuffer, fwdSampler *fwd
 		LBStateFn:  d.lbState,
 		LBAgentsFn: d.lbAgents,
 		// #19579: RFC 7854 BMP receiver status & intent-based forwarding groups.
-		BMPStatusFn:     d.bmpStatus,
-		ForwardingMgrFn: d.forwardingManager,
+		BMPStatusFn:       d.bmpStatus,
+		ForwardingMgrFn:   d.forwardingManager,
+		TailscaleStatusFn: d.tailscaleStatus,
 		// #2079: active NAT pool-utilization alarms for
 		// `show security alarms`.
 		NATPoolAlarmsFn: d.natPoolAlarms,
@@ -907,7 +908,8 @@ func (d *Daemon) apiServerConfig(eventBuf *logging.EventBuffer) api.Config {
 			}
 			return nil
 		},
-		LBMgr: d.lb,
+		LBMgr:             d.lb,
+		TailscaleStatusFn: d.tailscaleStatus,
 		// #4423 L: ip-monitoring actuation-failure counter
 		// (xpf_ipmon_actuation_failures_total) — surfaces the silent
 		// #3757 self-heal retry loop so a degraded failover is visible.

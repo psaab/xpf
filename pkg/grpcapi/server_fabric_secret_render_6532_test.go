@@ -177,8 +177,8 @@ var showTextAuditTopics = []string{
 	"services-geoip-lookup:1.1.1.1", "services-geoip-status",
 	"services-ip-monitoring-status", "services-load-balancer",
 	"services-load-balancer-agents", "services-load-balancer-summary",
-	"sessions-top:bytes", "sessions-top:packets",
-	"snmp", "snmp-v3", "storage", "system-services", "system-syslog", "task",
+	"services-tailscale-status", "sessions-top:bytes", "sessions-top:packets",
+	"snmp", "snmp-v3", "storage", "system-services", "system-syslog", "tailscale-status", "task",
 	"tunnels", "version", "vlans", "wireguard", "wireguard-detail",
 	"wireguard-public-key", "zones-detail",
 

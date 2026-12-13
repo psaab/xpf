@@ -325,6 +325,7 @@ const RAW_LOOKUP_CALLERS: &[(&str, &str, &str, usize, Class)] = &[
     ("afxdp/shared_ops/reverse_synth.rs", "reverse_resolution_for_session_in_table_gated", "lookup_forwarding_resolution_in_table_with_dynamic", 1, Class::Judged),
     ("afxdp/shared_ops/reverse_synth.rs", "reverse_resolution_for_session_in_table_gated", "lookup_forwarding_resolution_with_dynamic_for_flow", 1, Class::Judged),
     ("afxdp/shared_ops/reverse_synth.rs", "reverse_resolution_for_session_in_table_gated", "lookup_forwarding_resolution_with_dynamic_for_flow_in_table", 1, Class::Judged),
+    ("afxdp/tailscale.rs", "resolve_underlay_egress", "lookup_forwarding_resolution_in_table_with_dynamic", 1, Class::Judged),
     ("afxdp/tunnel.rs", "build_local_origin_tunnel_tx_request", "resolve_tunnel_forwarding_resolution", 1, Class::Judged),
 ];
 

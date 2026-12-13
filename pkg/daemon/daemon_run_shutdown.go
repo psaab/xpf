@@ -118,6 +118,7 @@ const (
 	shutdownIPFIXExportStopCap  = 500 * time.Millisecond
 	shutdownBMPStopCap          = 300 * time.Millisecond
 	shutdownFeedsStopCap        = 300 * time.Millisecond
+	shutdownTailscaleStopCap    = 300 * time.Millisecond
 	shutdownRPMStopCap          = 300 * time.Millisecond
 	shutdownGeoIPStopCap        = 300 * time.Millisecond
 	shutdownArchiveStopCap      = 200 * time.Millisecond
@@ -764,6 +765,11 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 			d.feeds.StopAll()
 		})
 	}
+
+	// Stop native Tailscale background punt/map loop and deregister ephemeral nodes (#19578).
+	budget.runStep("tailscale-stop", shutdownTailscaleStopCap, 0, func() {
+		d.stopTailscale(shutdownTailscaleStopCap)
+	})
 
 	// Join RPM probe goroutines (contexts & callbacks already cancelled in Tier 0).
 	if d.rpm != nil {

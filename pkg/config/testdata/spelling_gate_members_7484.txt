@@ -356,6 +356,23 @@ COMPARED	interfaces <*> native-vlan-id
 flag (read, but value-less)	interfaces <*> no-gratuitous-arp-request
 COMPARED	interfaces <*> redundant-ether-options redundancy-group
 COMPARED	interfaces <*> speed
+flag (read, but value-less)	interfaces <*> tailscale accept-routes
+flag (read, but value-less)	interfaces <*> tailscale advertise-exit-node
+COMPARED	interfaces <*> tailscale advertise-routes
+COMPARED	interfaces <*> tailscale auth-key
+COMPARED	interfaces <*> tailscale auth-key-file
+flag (read, but value-less)	interfaces <*> tailscale ephemeral
+COMPARED	interfaces <*> tailscale hostname
+COMPARED	interfaces <*> tailscale interface
+COMPARED	interfaces <*> tailscale listen-port
+unreachable (leaf changed nothing)	interfaces <*> tailscale login-server
+flag (read, but value-less)	interfaces <*> tailscale no-transport-checksum
+COMPARED	interfaces <*> tailscale redundancy-group
+COMPARED	interfaces <*> tailscale routing-instance
+COMPARED	interfaces <*> tailscale state-dir
+unreachable (leaf changed nothing)	interfaces <*> tailscale transport-address
+COMPARED	interfaces <*> tailscale transport-address6
+COMPARED	interfaces <*> tailscale zone
 flag (read, but value-less)	interfaces <*> tunnel clear-dont-fragment-bit
 COMPARED	interfaces <*> tunnel destination
 COMPARED	interfaces <*> tunnel keepalive
@@ -1334,6 +1351,23 @@ err (parent stanza does not compile)	services rpm probe <*> test <*> target url
 err (parent stanza does not compile)	services rpm probe <*> test <*> test-interval
 err (parent stanza does not compile)	services rpm probe <*> test <*> thresholds successive-loss
 unreachable (leaf changed nothing)	services rpm probe-limit
+flag (read, but value-less)	services tailscale accept-routes
+flag (read, but value-less)	services tailscale advertise-exit-node
+COMPARED	services tailscale advertise-routes
+COMPARED	services tailscale auth-key
+COMPARED	services tailscale auth-key-file
+flag (read, but value-less)	services tailscale ephemeral
+COMPARED	services tailscale hostname
+COMPARED	services tailscale interface
+COMPARED	services tailscale listen-port
+unreachable (leaf changed nothing)	services tailscale login-server
+flag (read, but value-less)	services tailscale no-transport-checksum
+COMPARED	services tailscale redundancy-group
+COMPARED	services tailscale routing-instance
+COMPARED	services tailscale state-dir
+unreachable (leaf changed nothing)	services tailscale transport-address
+COMPARED	services tailscale transport-address6
+COMPARED	services tailscale zone
 COMPARED	snmp community <*> authorization
 COMPARED	snmp community <*> clients
 COMPARED	snmp community <*> routing-instance <*> clients

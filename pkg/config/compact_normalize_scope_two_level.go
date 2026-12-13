@@ -34,6 +34,7 @@ func compactNormalizeInScopeTwoLevel(containerKeyword, head string) bool {
 		"pki auto-re-enrollment",
 		"pki ca-profile",
 		"security pki",
+		"services tailscale",
 		"template ipv4-template",
 		"template ipv6-template",
 		"template template-refresh-rate",

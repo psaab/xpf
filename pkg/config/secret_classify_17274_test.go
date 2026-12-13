@@ -32,6 +32,7 @@ func TestSingleSecretClassifierTablePin_17274(t *testing.T) {
 		"aws-secret-key",
 		"private-key",
 		"preshared-key",
+		"auth-key",
 		"client-secret",
 		"shared-secret",
 		"radius-shared-secret",
@@ -509,6 +510,7 @@ func TestURLLeafKeywordListBackedByURLLeafIndices_17274(t *testing.T) {
 		"path":          {"security", "dynamic-address", "feed-server", "s1", "feed-name", "f1", "path", urlVal},
 		"hostname":      {"security", "dynamic-address", "feed-server", "s1", "hostname", urlVal},
 		"endpoint":      {"interfaces", "wg0", "unit", "0", "tunnel", "wireguard", "peer", "p1", "endpoint", urlVal},
+		"login-server":  {"services", "tailscale", "login-server", urlVal},
 		"archive-sites": {"system", "archival", "configuration", "archive-sites", urlVal},
 	}
 

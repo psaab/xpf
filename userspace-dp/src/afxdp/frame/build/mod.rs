@@ -92,7 +92,10 @@ pub(in crate::afxdp) fn build_forwarded_frame_into_from_frame(
         core::ptr::copy_nonoverlapping(payload.as_ptr(), payload_out.as_mut_ptr(), payload.len());
     }
     let out = &mut out[..frame_len];
-    let force_tunnel_l4_recompute = decision.resolution.tunnel_endpoint_id != 0;
+    let force_tunnel_l4_recompute = decision.resolution.tunnel_endpoint_id != 0
+        || forwarding
+            .tailscale
+            .matches_egress_ifindex_in(forwarding, decision.resolution.egress_ifindex);
     // #2486: select the MSS clamp by per-packet forwarding context
     // (all-tcp / gre-in / tunnel-egress). #2299: tunnel egress still
     // dispatches by kind inside `select_tcp_mss` — WG needs the larger

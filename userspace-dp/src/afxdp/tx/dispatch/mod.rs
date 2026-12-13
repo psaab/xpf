@@ -1111,9 +1111,14 @@ fn enqueue_copy_fallback_frame(
                     flow_key: flow_key.clone(),
                     egress_ifindex: request.decision.resolution.egress_ifindex,
                     cos_queue_id: request.cos_queue_id,
-                    // #19326: native tunnel encap already rewrote both inner
-                    // and outer DSCP before enqueue.
-                    dscp_rewrite: if request.decision.resolution.tunnel_endpoint_id != 0 {
+                    // #19326 / #19578: native tunnel (and Tailscale) encap already
+                    // rewrote both inner and outer DSCP before enqueue.
+                    dscp_rewrite: if request.decision.resolution.tunnel_endpoint_id != 0
+                        || forwarding.tailscale.matches_egress_ifindex_in(
+                            forwarding,
+                            request.decision.resolution.egress_ifindex,
+                        )
+                    {
                         None
                     } else {
                         request.dscp_rewrite
@@ -1899,6 +1904,10 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                 egress_ifindex: request.decision.resolution.egress_ifindex,
                                 cos_queue_id: request.cos_queue_id,
                                 dscp_rewrite: if request.decision.resolution.tunnel_endpoint_id != 0
+                                    || forwarding.tailscale.matches_egress_ifindex_in(
+                                        forwarding,
+                                        request.decision.resolution.egress_ifindex,
+                                    )
                                 {
                                     None
                                 } else {
@@ -1965,7 +1974,11 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                 // NAT64: header size changes prevent in-place rewrite.
                 // Always use copy path with NAT64-specific frame builder.
                 let is_nat64 = request.decision.nat.nat64;
-                let uses_native_tunnel = request.decision.resolution.tunnel_endpoint_id != 0;
+                let uses_native_tunnel = request.decision.resolution.tunnel_endpoint_id != 0
+                    || forwarding.tailscale.matches_egress_ifindex_in(
+                        forwarding,
+                        request.decision.resolution.egress_ifindex,
+                    );
 
                 // #2301 + #2330 + #2845: PMTUD for forwarded frames the TCP
                 // segmentation path did not handle. Extracted to
@@ -2776,6 +2789,12 @@ pub(in crate::afxdp) fn flow_cache_hit_requires_pending_forward(
     decision: &SessionDecision,
     forwarding: &ForwardingState,
 ) -> bool {
+    if forwarding
+        .tailscale
+        .matches_egress_ifindex_in(forwarding, decision.resolution.egress_ifindex)
+    {
+        return true;
+    }
     let mtu = forwarded_egress_mtu(decision, forwarding);
     flow_cache_hit_requires_pending_forward_with_mtu(frame, meta, decision, mtu)
 }
@@ -2819,6 +2838,9 @@ fn forwarded_tcp_may_need_segmentation(
     if meta.protocol != PROTO_TCP
         || decision.nat.nat64
         || decision.resolution.tunnel_endpoint_id != 0
+        || forwarding
+            .tailscale
+            .matches_egress_ifindex_in(forwarding, decision.resolution.egress_ifindex)
         || decision.resolution.fabric_redirect_peer_uses_native_tunnel()
         || decision.resolution.fabric_redirect_peer_nat64()
     {

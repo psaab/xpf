@@ -207,6 +207,14 @@ func wireSpecimenTypes() map[string]any {
 		"snapshot_summary":                              &SnapshotSummary{},
 		"syn_cookie_key_base_snapshot":                  &SYNCookieKeyBaseSnapshot{},
 		"syn_cookie_key_ring_snapshot":                  &SYNCookieKeyRingSnapshot{},
+		"tailscale_claim_request":                       &TailscaleClaimRequest{},
+		"tailscale_control_request":                     &TailscaleControlRequest{},
+		"tailscale_control_response":                    &TailscaleControlResponse{},
+		"tailscale_peer_status_wire":                    &TailscalePeerStatusWire{},
+		"tailscale_peer_sync_request":                   &TailscalePeerSyncRequest{},
+		"tailscale_peer_wire":                           &TailscalePeerWire{},
+		"tailscale_punt_packet_wire":                    &TailscalePuntPacketWire{},
+		"tailscale_status_wire":                         &TailscaleStatusWire{},
 		"source_nat_pool_status":                        &SourceNATPoolStatus{},
 		"source_nat_rule_snapshot":                      &SourceNATRuleSnapshot{},
 		"static_nat_rule_snapshot":                      &StaticNATRuleSnapshot{},
@@ -274,6 +282,8 @@ var goOnlyKeys = map[string][]string{
 	"PolicerSnapshot":        {"logical_interface_policer"},
 	"TunnelEndpointSnapshot": {"wg_local_privkey_hex"},
 	"TunnelWgPeerWire":       {"wg_preshared_key_hex"},
+	"TailscaleClaimRequest":  {"tailscale_local_privkey_hex"},
+	"TailscalePeerWire":      {"tailscale_send_key_hex", "tailscale_recv_key_hex"},
 	"UserspaceCapabilities":  {"policy_content_rejected"},
 	// #17134: the Go `UserspaceConfig` on the snapshot carries every
 	// helper-process field (paths, poll mode, RSS/tunables retired-knob
@@ -308,6 +318,7 @@ var marshalEmittedKeys = map[string][]string{
 var secretWireKeys = []string{
 	"syn_cookie_master_key",
 	"wg_local_privkey_hex", "wg_preshared_key_hex",
+	"tailscale_local_privkey_hex", "tailscale_send_key_hex", "tailscale_recv_key_hex",
 }
 
 func loadWireFixture16132(t *testing.T) map[string]json.RawMessage {

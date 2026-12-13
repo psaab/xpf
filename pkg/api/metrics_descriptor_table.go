@@ -125,6 +125,7 @@ var collectorDescFamilies = []collectorDescFamily{
 	{name: "dataplanesafety", init: (*xpfCollector).initDataplaneSafetyDescriptors, fields: collectorDescDataplaneSafety},
 	{name: "lb", init: (*xpfCollector).initLBDescriptors, fields: collectorDescLB},
 	{name: "bmpforwarding", init: (*xpfCollector).initBMPForwardingDescriptors, fields: collectorDescBMPForwarding},
+	{name: "tailscale", init: (*xpfCollector).initTailscaleDescriptors, fields: collectorDescTailscale},
 }
 
 // initGlobalDescriptors (metrics_descriptors_global.go).
@@ -1020,4 +1021,20 @@ var collectorDescLB = []int{
 	xpfCollectorDescFieldIndex("lbBackendBytesTotal"),
 	xpfCollectorDescFieldIndex("lbBackendConnectionsTotal"),
 	xpfCollectorDescFieldIndex("lbBackendWeight"),
+}
+
+// initTailscaleDescriptors (metrics_descriptors_tailscale.go).
+var collectorDescTailscale = []int{
+	xpfCollectorDescFieldIndex("tailscaleEnabled"),
+	xpfCollectorDescFieldIndex("tailscaleHAActive"),
+	xpfCollectorDescFieldIndex("tailscalePeers"),
+	xpfCollectorDescFieldIndex("tailscaleFastPathPacketsTotal"),
+	xpfCollectorDescFieldIndex("tailscaleFastPathBytesTotal"),
+	xpfCollectorDescFieldIndex("tailscaleFastPathDropsTotal"),
+	xpfCollectorDescFieldIndex("tailscaleDiscoEventsTotal"),
+	xpfCollectorDescFieldIndex("tailscaleDERPShedTotal"),
+	xpfCollectorDescFieldIndex("tailscalePuntQueueDepth"),
+	xpfCollectorDescFieldIndex("tailscalePuntQueueDropsTotal"),
+	xpfCollectorDescFieldIndex("tailscaleHAStandbyDropsTotal"),
+	xpfCollectorDescFieldIndex("tailscaleRoutes"),
 }
