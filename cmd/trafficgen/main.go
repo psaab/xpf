@@ -1,0 +1,427 @@
+// Command trafficgen is a self-validating multi-backend packet generator and
+// sink supporting fixed frame sizes (64B/256B/512B/1500B), IMIX, 1..65535
+// flows, UDP/TCP/ICMP/GRE templates, exact drop/reorder/corruption detection,
+// and HDR latency histograms.
+package main
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/psaab/xpf/pkg/trafficgen"
+)
+
+type genReport struct {
+	Mode        string  `json:"mode"`
+	Backend     string  `json:"backend"`
+	Proto       string  `json:"proto"`
+	Size        string  `json:"size"`
+	Flows       int     `json:"flows"`
+	SentPackets uint64  `json:"sentPackets"`
+	SentBytes   uint64  `json:"sentBytes"`
+	Seconds     float64 `json:"seconds"`
+	AchievedPps float64 `json:"achievedPps"`
+	AchievedBps float64 `json:"achievedBps"`
+}
+
+type sinkReport struct {
+	Mode          string                  `json:"mode"`
+	Backend       string                  `json:"backend"`
+	RecvPackets   uint64                  `json:"recvPackets"`
+	ValidPackets  uint64                  `json:"validPackets"`
+	RecvBytes     uint64                  `json:"recvBytes"`
+	Loss          uint64                  `json:"loss"`
+	Dup           uint64                  `json:"dup"`
+	Reorder       uint64                  `json:"reorder"`
+	Corrupt       uint64                  `json:"corrupt"`
+	Foreign       uint64                  `json:"foreign"`
+	LossPct       float64                 `json:"lossPct"`
+	FlowsSeen     uint64                  `json:"flowsSeen"`
+	ActiveSeconds float64                 `json:"activeSeconds"`
+	Latency       trafficgen.LatencyStats `json:"latency"`
+}
+
+type loopbackReport struct {
+	Gen  genReport  `json:"gen"`
+	Sink sinkReport `json:"sink"`
+}
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+		usage(stderr)
+		return 0
+	}
+	sub := args[0]
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	var err error
+	switch sub {
+	case "gen":
+		err = runGen(ctx, args[1:], stdout)
+	case "sink":
+		err = runSink(ctx, args[1:], stdout)
+	case "loopback":
+		err = runLoopback(ctx, args[1:], stdout)
+	default:
+		fmt.Fprintf(stderr, "trafficgen: unknown subcommand %q\n", sub)
+		usage(stderr)
+		return 2
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "trafficgen %s: %v\n", sub, err)
+		return 1
+	}
+	return 0
+}
+
+func usage(w io.Writer) {
+	fmt.Fprintln(w, `Usage: trafficgen <gen|sink|loopback> [flags]
+
+Subcommands:
+  gen       Generate paced self-validating traffic over afpacket or udp
+  sink      Receive and validate traffic, reporting drops/reorder/corrupt/latency
+  loopback  Run generator + sink in-process over mem or udp transport`)
+}
+
+func parseIPv4HostOrder(s string) (uint32, error) {
+	ip := net.ParseIP(s).To4()
+	if ip == nil {
+		return 0, fmt.Errorf("invalid IPv4 address %q", s)
+	}
+	return binary.BigEndian.Uint32(ip), nil
+}
+
+func parseMAC(s string) ([6]byte, error) {
+	var out [6]byte
+	if s == "" {
+		return out, nil
+	}
+	hw, err := net.ParseMAC(s)
+	if err != nil || len(hw) != 6 {
+		return out, fmt.Errorf("invalid MAC %q", s)
+	}
+	copy(out[:], hw)
+	return out, nil
+}
+
+func parseSizeFlag(raw string, imixFlag bool) (int, bool, string, error) {
+	if imixFlag || strings.EqualFold(strings.TrimSpace(raw), "imix") {
+		return 64, true, "imix", nil
+	}
+	sz, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || sz < 64 || sz > 9000 {
+		return 0, false, "", fmt.Errorf("invalid -size %q (want 64..9000 or imix)", raw)
+	}
+	return sz, false, strconv.Itoa(sz), nil
+}
+
+func runGen(ctx context.Context, args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("gen", flag.ContinueOnError)
+	backend := fs.String("backend", "afpacket", "tx backend: afpacket|udp")
+	iface := fs.String("iface", "", "network interface for afpacket backend")
+	addr := fs.String("addr", "127.0.0.1:9999", "target UDP address for udp backend")
+	protoName := fs.String("proto", "udp", "protocol: udp|tcp|icmp|gre")
+	sizeStr := fs.String("size", "64", "frame size in bytes (64..9000) or 'imix'")
+	imix := fs.Bool("imix", false, "enable 7:4:1 IMIX size profile (64/576/1500B)")
+	flows := fs.Int("flows", 64, "distinct flows (1..65535)")
+	pps := fs.Uint64("pps", 0, "target packets/sec (0 = unlimited)")
+	bps := fs.Uint64("bps", 0, "target bits/sec (0 = unlimited)")
+	dur := fs.Duration("duration", 5*time.Second, "run duration")
+	maxPkts := fs.Uint64("count", 0, "stop after exact packet count (0 = duration)")
+	batch := fs.Int("batch", 64, "send batch size")
+	vlan := fs.Uint("vlan", 0, "optional 802.1Q VLAN ID (0..4095)")
+	srcIPStr := fs.String("src-ip", "10.0.1.1", "base source IPv4")
+	dstIPStr := fs.String("dst-ip", "10.0.2.1", "destination IPv4")
+	srcMACStr := fs.String("src-mac", "02:00:00:00:00:01", "source MAC")
+	dstMACStr := fs.String("dst-mac", "02:00:00:00:00:02", "destination MAC")
+	stamp := fs.Bool("stamp", true, "stamp departure timestamp for latency measurement")
+	jsonOut := fs.Bool("json", false, "emit JSON report")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if *vlan > 4095 {
+		return fmt.Errorf("invalid -vlan %d (want 0..4095)", *vlan)
+	}
+	pktSize, useIMIX, sizeLabel, err := parseSizeFlag(*sizeStr, *imix)
+	if err != nil {
+		return err
+	}
+	proto, err := trafficgen.ProtoNumber(*protoName)
+	if err != nil {
+		return err
+	}
+	srcIP, err := parseIPv4HostOrder(*srcIPStr)
+	if err != nil {
+		return err
+	}
+	dstIP, err := parseIPv4HostOrder(*dstIPStr)
+	if err != nil {
+		return err
+	}
+	srcMAC, err := parseMAC(*srcMACStr)
+	if err != nil {
+		return err
+	}
+	dstMAC, err := parseMAC(*dstMACStr)
+	if err != nil {
+		return err
+	}
+
+	var tx trafficgen.TxBackend
+	switch strings.ToLower(*backend) {
+	case "afpacket":
+		if *iface == "" {
+			return fmt.Errorf("-iface is required for afpacket backend")
+		}
+		tx, err = trafficgen.OpenAFPacket(*iface, 0)
+	case "udp":
+		tx, err = trafficgen.OpenUDPSender(*addr)
+	default:
+		return fmt.Errorf("unknown backend %q", *backend)
+	}
+	if err != nil {
+		return err
+	}
+	defer tx.Close()
+
+	gen := trafficgen.NewGenerator(trafficgen.GenConfig{
+		PacketSize: pktSize,
+		IMIX:       useIMIX,
+		Flows:      *flows,
+		Proto:      proto,
+		VLAN:       uint16(*vlan),
+		SrcIP:      srcIP,
+		DstIP:      dstIP,
+		SrcMAC:     srcMAC,
+		DstMAC:     dstMAC,
+		PPS:        *pps,
+		BPS:        *bps,
+		Batch:      *batch,
+		Stamp:      *stamp,
+		Duration:   *dur,
+		MaxPackets: *maxPkts,
+	}, tx)
+
+	start := time.Now()
+	if err := gen.Run(ctx); err != nil {
+		return err
+	}
+	secs := time.Since(start).Seconds()
+	if secs <= 0 {
+		secs = 1e-9
+	}
+	rep := genReport{
+		Mode:        "gen",
+		Backend:     *backend,
+		Proto:       trafficgen.ProtoName(proto),
+		Size:        sizeLabel,
+		Flows:       *flows,
+		SentPackets: gen.Sent(),
+		SentBytes:   gen.Bytes(),
+		Seconds:     secs,
+		AchievedPps: float64(gen.Sent()) / secs,
+		AchievedBps: float64(gen.Bytes()*8) / secs,
+	}
+	return emitOutput(stdout, *jsonOut, rep, fmt.Sprintf(
+		"sent=%d bytes=%d secs=%.3f pps=%.0f mbps=%.2f\n",
+		rep.SentPackets, rep.SentBytes, rep.Seconds, rep.AchievedPps, rep.AchievedBps/1e6,
+	))
+}
+
+func runSink(ctx context.Context, args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("sink", flag.ContinueOnError)
+	backend := fs.String("backend", "afpacket", "rx backend: afpacket|udp")
+	iface := fs.String("iface", "", "network interface for afpacket backend")
+	addr := fs.String("addr", "127.0.0.1:9999", "listen UDP address for udp backend")
+	dur := fs.Duration("duration", 7*time.Second, "receive duration")
+	jsonOut := fs.Bool("json", false, "emit JSON report")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	var rx trafficgen.RxBackend
+	var err error
+	switch strings.ToLower(*backend) {
+	case "afpacket":
+		if *iface == "" {
+			return fmt.Errorf("-iface is required for afpacket backend")
+		}
+		rx, err = trafficgen.OpenAFPacket(*iface, 50*time.Millisecond)
+	case "udp":
+		rx, err = trafficgen.OpenUDPReceiver(*addr, 50*time.Millisecond)
+	default:
+		return fmt.Errorf("unknown backend %q", *backend)
+	}
+	if err != nil {
+		return err
+	}
+	defer rx.Close()
+
+	sink := trafficgen.NewSink(rx)
+	if err := sink.Run(ctx, *dur); err != nil {
+		return err
+	}
+	rep := buildSinkReport(*backend, sink)
+	return emitOutput(stdout, *jsonOut, rep, fmt.Sprintf(
+		"recv=%d valid=%d loss=%d (%.4f%%) dup=%d reorder=%d corrupt=%d foreign=%d p99=%v\n",
+		rep.RecvPackets, rep.ValidPackets, rep.Loss, rep.LossPct, rep.Dup, rep.Reorder, rep.Corrupt, rep.Foreign, rep.Latency.P99,
+	))
+}
+
+func runLoopback(ctx context.Context, args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("loopback", flag.ContinueOnError)
+	backend := fs.String("backend", "mem", "transport: mem|udp")
+	protoName := fs.String("proto", "udp", "protocol: udp|tcp|icmp|gre")
+	sizeStr := fs.String("size", "64", "frame size in bytes (64..9000) or 'imix'")
+	imix := fs.Bool("imix", false, "use IMIX profile")
+	flows := fs.Int("flows", 64, "distinct flows (1..65535)")
+	pps := fs.Uint64("pps", 50000, "target pps")
+	count := fs.Uint64("count", 500, "packet count")
+	vlan := fs.Uint("vlan", 0, "optional 802.1Q VLAN ID (0..4095)")
+	stamp := fs.Bool("stamp", true, "stamp latency timestamps")
+	jsonOut := fs.Bool("json", false, "emit JSON report")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if *vlan > 4095 {
+		return fmt.Errorf("invalid -vlan %d (want 0..4095)", *vlan)
+	}
+	pktSize, useIMIX, sizeLabel, err := parseSizeFlag(*sizeStr, *imix)
+	if err != nil {
+		return err
+	}
+	proto, err := trafficgen.ProtoNumber(*protoName)
+	if err != nil {
+		return err
+	}
+
+	var tx trafficgen.TxBackend
+	var rx trafficgen.RxBackend
+	switch strings.ToLower(*backend) {
+	case "mem":
+		m := trafficgen.NewMemBackend(4096, trafficgen.FaultInjector{})
+		defer m.Close()
+		tx, rx = m, m
+	case "udp":
+		uRx, err := trafficgen.OpenUDPReceiver("127.0.0.1:0", 10*time.Millisecond)
+		if err != nil {
+			return err
+		}
+		defer uRx.Close()
+		uTx, err := trafficgen.OpenUDPSender(uRx.LocalAddr())
+		if err != nil {
+			return err
+		}
+		defer uTx.Close()
+		tx, rx = uTx, uRx
+	default:
+		return fmt.Errorf("unknown loopback backend %q (want mem|udp)", *backend)
+	}
+
+	gen := trafficgen.NewGenerator(trafficgen.GenConfig{
+		PacketSize: pktSize,
+		IMIX:       useIMIX,
+		Flows:      *flows,
+		Proto:      proto,
+		VLAN:       uint16(*vlan),
+		PPS:        *pps,
+		Batch:      32,
+		Stamp:      *stamp,
+		MaxPackets: *count,
+	}, tx)
+	sink := trafficgen.NewSink(rx)
+
+	sinkCtx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = sink.Run(sinkCtx, 10*time.Second)
+	}()
+
+	start := time.Now()
+	if err := gen.Run(ctx); err != nil {
+		cancel()
+		wg.Wait()
+		return err
+	}
+	secs := time.Since(start).Seconds()
+	if secs <= 0 {
+		secs = 1e-9
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for sink.Received() < gen.Sent() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	wg.Wait()
+
+	rep := loopbackReport{
+		Gen: genReport{
+			Mode:        "gen",
+			Backend:     *backend,
+			Proto:       trafficgen.ProtoName(proto),
+			Size:        sizeLabel,
+			Flows:       *flows,
+			SentPackets: gen.Sent(),
+			SentBytes:   gen.Bytes(),
+			Seconds:     secs,
+			AchievedPps: float64(gen.Sent()) / secs,
+			AchievedBps: float64(gen.Bytes()*8) / secs,
+		},
+		Sink: buildSinkReport(*backend, sink),
+	}
+	return emitOutput(stdout, *jsonOut, rep, fmt.Sprintf(
+		"loopback(%s) sent=%d valid=%d loss=%d corrupt=%d foreign=%d p50=%v p99=%v p999=%v\n",
+		*backend, rep.Gen.SentPackets, rep.Sink.ValidPackets, rep.Sink.Loss, rep.Sink.Corrupt, rep.Sink.Foreign,
+		rep.Sink.Latency.P50, rep.Sink.Latency.P99, rep.Sink.Latency.P999,
+	))
+}
+
+func buildSinkReport(backend string, sink *trafficgen.Sink) sinkReport {
+	return sinkReport{
+		Mode:          "sink",
+		Backend:       backend,
+		RecvPackets:   sink.Received(),
+		ValidPackets:  sink.Valid(),
+		RecvBytes:     sink.Bytes(),
+		Loss:          sink.Loss(),
+		Dup:           sink.Dup(),
+		Reorder:       sink.Reorder(),
+		Corrupt:       sink.Corrupt(),
+		Foreign:       sink.Foreign(),
+		LossPct:       sink.LossPct(),
+		FlowsSeen:     sink.FlowsSeen(),
+		ActiveSeconds: sink.ActiveSeconds(),
+		Latency:       sink.Latency(),
+	}
+}
+
+func emitOutput(w io.Writer, asJSON bool, v any, plain string) error {
+	if !asJSON {
+		_, err := io.WriteString(w, plain)
+		return err
+	}
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}

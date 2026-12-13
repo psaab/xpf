@@ -20,6 +20,17 @@ const MIN_QUOTED_L4_BYTES: usize = 8;
 pub(in crate::afxdp) static EMBEDDED_QUOTE_SUBMINIMAL_REFUSED_TOTAL: AtomicU64 =
     AtomicU64::new(0);
 
+/// Serializes tests that sample `EMBEDDED_QUOTE_SUBMINIMAL_REFUSED_TOTAL`
+/// (including `fuzz_targets::corpus_smoke::replay_seed_corpus_icmp_embedded`)
+/// so parallel `cargo test` siblings cannot perturb the process-global counter.
+#[cfg(test)]
+pub(in crate::afxdp) fn embedded_quote_refused_counter_test_lock()
+-> std::sync::MutexGuard<'static, ()> {
+    use std::sync::Mutex;
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// #9901 (F-077): the single quoted-L4 adequacy check for the TCP/UDP and
 /// ICMP(v6) arms of both embedded parsers. `pre_fix_need` is the arm's
 /// historical minimum (4 for TCP/UDP ports, 6 for the ICMP echo id); when
@@ -1596,6 +1607,7 @@ mod quoted_l4_floor_9901_tests {
     }
 
     fn refused_delta(f: impl FnOnce()) -> u64 {
+        let _guard = embedded_quote_refused_counter_test_lock();
         let before = EMBEDDED_QUOTE_SUBMINIMAL_REFUSED_TOTAL.load(Ordering::Relaxed);
         f();
         EMBEDDED_QUOTE_SUBMINIMAL_REFUSED_TOTAL.load(Ordering::Relaxed) - before

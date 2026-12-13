@@ -89,6 +89,8 @@ static TEST_COUNTING_ALLOC: test_alloc::CountingAlloc = test_alloc::CountingAllo
 // instead of reaching through `afxdp::worker_queue::tests`.
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod fuzz_targets;
 
 
 mod protocol;

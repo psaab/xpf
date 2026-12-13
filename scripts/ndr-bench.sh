@@ -1,0 +1,688 @@
+#!/usr/bin/env bash
+# ndr-bench.sh: automated RFC 2544 binary-search Non-Drop Rate (NDR) and
+# Partial-Drop Rate (PDR @ 0.001% / 0.1%) benchmark harness for xpf.
+#
+# Drives any self-validating generator & sink emitting JSON (such as
+# `trafficgen gen -json` / `trafficgen sink -json`), distinguishes DUT packet
+# drops from generator shortfall (`gen-limited`), converges within <=10 binary
+# search iterations, and emits machine-readable JSON plus a Markdown summary.
+#
+# Usage:
+#   scripts/ndr-bench.sh \
+#     --sink 'trafficgen sink -backend afpacket -iface vethB -duration 7s -json' \
+#     --gen  'trafficgen gen  -backend afpacket -iface vethA -size {SIZE} -pps {PPS} -duration 5s -json' \
+#     --profiles 64,512,1500,imix --max 4m --targets 0,0.001,0.1 \
+#     --json-out ndr.json --md-out ndr.md
+#
+#   scripts/ndr-bench.sh --selftest
+set -euo pipefail
+shopt -s inherit_errexit
+
+SINK_CMD=""
+GEN_CMD=""
+PROFILES="64"
+TARGETS="0"          # comma-separated loss % tolerances (e.g. 0,0.001,0.1)
+MAX_RATE="10m"
+MIN_RATE="0"
+PRECISION=2          # stop once (hi-lo)/hi <= PRECISION%
+MAX_ITERATIONS=10    # RFC 2544 iteration cap (<=10)
+GEN_TOLERANCE=5      # % shortfall below requested PPS -> gen-limited
+REPEAT=1             # trials per rate; worst trial determines verdict
+SETTLE=1             # seconds between starting sink and generator
+JSON_OUT=""
+MD_OUT=""
+CSV_OUT=""
+QUIET=0
+SELFTEST=0
+ACTIVE_SINK_PID=""
+PROBE_OUT=""
+RATE_OUT=""
+
+die() { echo "ndr-bench: $*" >&2; exit 1; }
+
+usage() {
+	sed -n '2,20p' "$0"
+	cat <<'EOF'
+
+Options:
+  --sink CMD             Sink command (must include -json)
+  --gen CMD              Generator command (must include {PPS} and -json; optional {SIZE})
+  --profiles LIST        Comma-separated frame profiles (default: 64; e.g. 64,512,1500,imix)
+  --targets LIST         Comma-separated loss % tolerances (default: 0; e.g. 0,0.001,0.1)
+  --tolerance PCT        Alias for single --targets PCT
+  --min RATE             Minimum search rate (supports k/m/g suffix; default: 0)
+  --max RATE             Maximum search rate (supports k/m/g suffix; default: 10m)
+  --precision PCT        Convergence bracket width % (default: 2)
+  --max-iterations N     Maximum binary-search iterations per target (default: 10)
+  --gen-tolerance PCT    Allowed generator shortfall % before gen-limited (default: 5)
+  --repeat N             Trials per probe rate (default: 1)
+  --settle SECS          Delay after starting sink before starting generator (default: 1)
+  --json-out FILE        Write structured JSON summary to FILE
+  --md-out FILE          Write Markdown summary table to FILE
+  --csv FILE             Append per-probe CSV rows to FILE
+  --quiet                Suppress stderr progress lines
+  --selftest             Run hermetic modelled-knee self-verification (no root/NIC needed)
+EOF
+}
+
+as_pps() {
+	local v=${1,,} mult=1
+	case $v in
+		*k) mult=1000;       v=${v%k} ;;
+		*m) mult=1000000;    v=${v%m} ;;
+		*g) mult=1000000000; v=${v%g} ;;
+	esac
+	[[ $v =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "invalid rate '$1'"
+	awk -v v="$v" -v m="$mult" 'BEGIN{printf "%.0f", v*m}'
+}
+
+validate_profile() {
+	[[ $1 =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid profile token '$1'"
+}
+
+validate_tol() {
+	[[ $1 =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "invalid tolerance '$1'"
+}
+
+while [ $# -gt 0 ]; do
+	case $1 in
+		--sink)           SINK_CMD=$2; shift 2 ;;
+		--gen)            GEN_CMD=$2; shift 2 ;;
+		--profiles)       PROFILES=$2; shift 2 ;;
+		--profile)        PROFILES=$2; shift 2 ;;
+		--targets)        TARGETS=$2; shift 2 ;;
+		--tolerance)      TARGETS=$2; shift 2 ;;
+		--min)            MIN_RATE=$2; shift 2 ;;
+		--max)            MAX_RATE=$2; shift 2 ;;
+		--precision)      PRECISION=$2; shift 2 ;;
+		--max-iterations) MAX_ITERATIONS=$2; shift 2 ;;
+		--gen-tolerance)  GEN_TOLERANCE=$2; shift 2 ;;
+		--repeat)         REPEAT=$2; shift 2 ;;
+		--settle)         SETTLE=$2; shift 2 ;;
+		--json-out)       JSON_OUT=$2; shift 2 ;;
+		--md-out)         MD_OUT=$2; shift 2 ;;
+		--csv)            CSV_OUT=$2; shift 2 ;;
+		--quiet)          QUIET=1; shift ;;
+		--selftest)       SELFTEST=1; shift ;;
+		-h|--help)        usage; exit 0 ;;
+		*)                die "unknown option $1" ;;
+	esac
+done
+
+command -v jq  >/dev/null || die "jq is required"
+command -v awk >/dev/null || die "awk is required"
+
+run_selftest() {
+	local tmp self fail=0
+	tmp=$(mktemp -d)
+	trap 'rm -rf "${tmp:-}"' RETURN
+	self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+
+	# Modelled DUT stub: 64B knee = 700,000 pps, 1500B knee = 400,000 pps,
+	# IMIX knee = 550,000 pps. Generator ceiling = 1,200,000 pps.
+	cat >"$tmp/gen.sh" <<'EOF'
+#!/usr/bin/env bash
+state_dir=$1; shift
+size="64"; pps=0
+while [ $# -gt 0 ]; do
+	case $1 in
+		-size) size=$2; shift 2 ;;
+		-pps)  pps=$2; shift 2 ;;
+		-json) shift ;;
+		*)     shift ;;
+	esac
+done
+echo "${size} ${pps}" > "$state_dir/probe"
+gen_ceil=1200000
+secs=1
+sent=$(awk -v p="$pps" -v c="$gen_ceil" -v s="$secs" 'BEGIN{printf "%.0f", (p<c?p:c)*s}')
+printf '{"sentPackets":%s,"seconds":%s}\n' "$sent" "$secs"
+EOF
+
+	cat >"$tmp/sink.sh" <<'EOF'
+#!/usr/bin/env bash
+state_dir=$1; shift
+blackhole=0
+while [ $# -gt 0 ]; do
+	case $1 in
+		-blackhole) blackhole=1; shift ;;
+		*) shift ;;
+	esac
+done
+for _ in $(seq 1 40); do
+	[ -f "$state_dir/probe" ] && break
+	sleep 0.02
+done
+read -r size pps < "$state_dir/probe"
+rm -f "$state_dir/probe"
+if [ "$blackhole" -eq 1 ]; then
+	# Simulate 50% tail-drop / silent flow blackhole where sequence loss=0
+	# because no later packet ever arrived on the dropped flows.
+	awk -v p="$pps" 'BEGIN{
+		delivered = p * 0.5
+		printf "{\"recvPackets\":%.0f,\"validPackets\":%.0f,\"dup\":0,\"corrupt\":0,\"reorder\":0,\"loss\":0,\"latency\":{\"count\":%.0f,\"p50Ns\":10000,\"p99Ns\":20000,\"p999Ns\":30000}}\n",
+			delivered, delivered, delivered
+	}'
+	exit 0
+fi
+knee=700000
+case "$size" in
+	1500) knee=400000 ;;
+	imix) knee=550000 ;;
+	512)  knee=600000 ;;
+esac
+gen_ceil=1200000
+offered=$(awk -v p="$pps" -v c="$gen_ceil" 'BEGIN{print (p<c?p:c)}')
+awk -v o="$offered" -v k="$knee" 'BEGIN {
+	delivered = (o <= k ? o : k)
+	loss = (o > k ? o - k : 0)
+	p50 = (o <= k) ? 12000 : 45000
+	p99 = (o <= k) ? 28000 : 120000
+	p999 = (o <= k) ? 45000 : 250000
+	printf "{\"recvPackets\":%.0f,\"validPackets\":%.0f,\"dup\":0,\"corrupt\":0,\"reorder\":0,\"loss\":%.0f,\"latency\":{\"count\":%.0f,\"p50Ns\":%d,\"p99Ns\":%d,\"p999Ns\":%d}}\n",
+		delivered, delivered, loss, delivered, p50, p99, p999
+}'
+EOF
+	chmod +x "$tmp/gen.sh" "$tmp/sink.sh"
+
+	check_range() {
+		local label=$1 lo=$2 hi=$3 got=$4
+		if awk -v g="$got" -v l="$lo" -v h="$hi" 'BEGIN{exit !(g >= l && g <= h)}'; then
+			printf "PASS  %-42s got=%s (want %s..%s)\n" "$label" "$got" "$lo" "$hi"
+		else
+			printf "FAIL  %-42s got=%s (want %s..%s)\n" "$label" "$got" "$lo" "$hi" >&2
+			fail=1
+		fi
+	}
+
+	echo "== ndr-bench.sh selftest =="
+
+	# Test 1: Multi-profile 64B & 1500B NDR + 0.1% PDR convergence within <=10 iterations
+	"$self" \
+		--sink "$tmp/sink.sh $tmp -json" \
+		--gen  "$tmp/gen.sh $tmp -size {SIZE} -pps {PPS} -json" \
+		--profiles "64,1500" \
+		--targets "0,0.1" \
+		--max 1000000 \
+		--precision 2 \
+		--max-iterations 10 \
+		--settle 0 \
+		--json-out "$tmp/out1.json" \
+		--md-out "$tmp/out1.md" \
+		--csv "$tmp/out1.csv" \
+		--quiet
+
+	jq -e '.schema_version == 1 and (.results | length) == 4' "$tmp/out1.json" >/dev/null \
+		|| { echo "FAIL  JSON schema validation" >&2; fail=1; }
+
+	local ndr64 it64 pdr64 ndr1500 it1500
+	ndr64=$(jq -r '.results[] | select(.profile=="64" and .tolerance_pct==0) | .rate_pps' "$tmp/out1.json")
+	it64=$(jq -r '.results[] | select(.profile=="64" and .tolerance_pct==0) | .iterations' "$tmp/out1.json")
+	pdr64=$(jq -r '.results[] | select(.profile=="64" and .tolerance_pct==0.1) | .rate_pps' "$tmp/out1.json")
+	ndr1500=$(jq -r '.results[] | select(.profile=="1500" and .tolerance_pct==0) | .rate_pps' "$tmp/out1.json")
+	it1500=$(jq -r '.results[] | select(.profile=="1500" and .tolerance_pct==0) | .iterations' "$tmp/out1.json")
+
+	check_range "64B 0%-drop NDR convergence" 680000 700000 "$ndr64"
+	check_range "64B iterations <= 10" 1 10 "$it64"
+	check_range "64B 0.1% PDR >= 0% NDR" "$ndr64" 705000 "$pdr64"
+	check_range "1500B 0%-drop NDR convergence" 388000 400000 "$ndr1500"
+	check_range "1500B iterations <= 10" 1 10 "$it1500"
+
+	grep -q "| 64 |" "$tmp/out1.md" && grep -q "| 1500 |" "$tmp/out1.md" \
+		&& printf "PASS  %-42s ok\n" "Markdown summary table emitted" \
+		|| { echo "FAIL  Markdown summary table missing profiles" >&2; fail=1; }
+
+	# Test 2: Range top above generator ceiling (2M > 1.2M) still finds real 700k knee
+	"$self" \
+		--sink "$tmp/sink.sh $tmp -json" \
+		--gen  "$tmp/gen.sh $tmp -size {SIZE} -pps {PPS} -json" \
+		--profiles "64" \
+		--targets "0" \
+		--max 2000000 \
+		--precision 3 \
+		--max-iterations 10 \
+		--settle 0 \
+		--json-out "$tmp/out2.json" \
+		--quiet
+	local ndr2 gb2
+	ndr2=$(jq -r '.results[0].rate_pps' "$tmp/out2.json")
+	gb2=$(jq -r '.results[0].generator_bound' "$tmp/out2.json")
+	check_range "knee below gen-ceiling" 675000 700000 "$ndr2"
+	if [ "$gb2" = "false" ]; then
+		printf "PASS  %-42s generator_bound=false\n" "real knee not mislabeled gen-bound"
+	else
+		echo "FAIL  knee wrongly labeled generator_bound=$gb2" >&2
+		fail=1
+	fi
+
+	# Test 3: Lossless full range (max 500k < 700k knee)
+	"$self" \
+		--sink "$tmp/sink.sh $tmp -json" \
+		--gen  "$tmp/gen.sh $tmp -size {SIZE} -pps {PPS} -json" \
+		--profiles "64" \
+		--targets "0" \
+		--max 500000 \
+		--precision 3 \
+		--max-iterations 10 \
+		--settle 0 \
+		--json-out "$tmp/out3.json" \
+		--quiet
+	local ndr3 lc3
+	ndr3=$(jq -r '.results[0].rate_pps' "$tmp/out3.json")
+	lc3=$(jq -r '.results[0].lossless_ceiling' "$tmp/out3.json")
+	check_range "lossless range reports max ceiling" 500000 500000 "$ndr3"
+	if [ "$lc3" = "true" ]; then
+		printf "PASS  %-42s lossless_ceiling=true\n" "lossless ceiling flagged"
+	else
+		echo "FAIL  lossless_ceiling=$lc3 want true" >&2
+		fail=1
+	fi
+
+	# Test 4: Higher PDR tolerance (10%) admits rate past 700k knee
+	"$self" \
+		--sink "$tmp/sink.sh $tmp -json" \
+		--gen  "$tmp/gen.sh $tmp -size {SIZE} -pps {PPS} -json" \
+		--profiles "64" \
+		--targets "10" \
+		--max 1000000 \
+		--precision 3 \
+		--max-iterations 10 \
+		--settle 0 \
+		--json-out "$tmp/out4.json" \
+		--quiet
+	local pdr10
+	pdr10=$(jq -r '.results[0].rate_pps' "$tmp/out4.json")
+	check_range "10% PDR admits rate past 700k knee" 750000 790000 "$pdr10"
+
+	# Test 5: Tail drops / blackholed flows (seq loss=0 but valid=50% of sent)
+	# MUST be detected as lossy rather than falsely passing as clean.
+	"$self" \
+		--sink "$tmp/sink.sh $tmp -blackhole -json" \
+		--gen  "$tmp/gen.sh $tmp -size {SIZE} -pps {PPS} -json" \
+		--profiles "64" \
+		--targets "0" \
+		--min 100000 \
+		--max 500000 \
+		--precision 5 \
+		--max-iterations 5 \
+		--settle 0 \
+		--json-out "$tmp/out5.json" \
+		--quiet
+	local ndr5 ff5
+	ndr5=$(jq -r '.results[0].rate_pps' "$tmp/out5.json")
+	ff5=$(jq -r '.results[0].floor_failed' "$tmp/out5.json")
+	if [ "$ndr5" = "0" ] && [ "$ff5" = "true" ]; then
+		printf "PASS  %-42s rate_pps=0 floor_failed=true\n" "tail-drop blackhole caught & floor fails"
+	else
+		echo "FAIL  blackhole not caught: rate_pps=$ndr5 floor_failed=$ff5" >&2
+		fail=1
+	fi
+
+	# Test 6: Crashing generator (exit 42) MUST abort ndr-bench.sh non-zero
+	# rather than swallowing the error in a subshell or reporting lossless.
+	cat >"$tmp/crash_gen.sh" <<'EOF'
+#!/usr/bin/env bash
+exit 42
+EOF
+	chmod +x "$tmp/crash_gen.sh"
+	set +e
+	"$self" \
+		--sink "$tmp/sink.sh $tmp -json" \
+		--gen  "$tmp/crash_gen.sh -pps {PPS} -json" \
+		--profiles "64" \
+		--targets "0" \
+		--max 500000 \
+		--settle 0 \
+		--json-out "$tmp/out6.json" \
+		--quiet >/dev/null 2>&1
+	local crash_rc=$?
+	set -e
+	if [ "$crash_rc" -ne 0 ] && [ ! -f "$tmp/out6.json" ]; then
+		printf "PASS  %-42s rc=%d (aborted cleanly)\n" "crashing generator fails non-zero" "$crash_rc"
+	else
+		echo "FAIL  crashing generator did not fail cleanly: rc=$crash_rc" >&2
+		fail=1
+	fi
+
+	if [ "$fail" -eq 0 ]; then
+		echo "ndr-bench selftest: ALL CHECKS PASSED"
+	else
+		echo "ndr-bench selftest: FAILURES" >&2
+	fi
+	return "$fail"
+}
+
+if [ "$SELFTEST" -eq 1 ]; then
+	run_selftest
+	exit $?
+fi
+
+[ -n "$SINK_CMD" ] || die "--sink is required (or pass --selftest)"
+[ -n "$GEN_CMD" ]  || die "--gen is required (or pass --selftest)"
+[[ $GEN_CMD == *"{PPS}"* ]] || die "--gen must contain {PPS}"
+[[ $GEN_CMD == *-json* ]]   || die "--gen must include -json"
+[[ $SINK_CMD == *-json* ]]  || die "--sink must include -json"
+
+HI_INIT=$(as_pps "$MAX_RATE")
+LO_INIT=$(as_pps "$MIN_RATE")
+[ "$HI_INIT" -gt "$LO_INIT" ] || die "--max ($HI_INIT) must exceed --min ($LO_INIT)"
+[[ $MAX_ITERATIONS =~ ^[0-9]+$ ]] && [ "$MAX_ITERATIONS" -ge 1 ] || die "--max-iterations must be >= 1"
+[[ $REPEAT =~ ^[0-9]+$ ]] && [ "$REPEAT" -ge 1 ] || die "--repeat must be >= 1"
+
+IFS=',' read -r -a PROFILE_ARR <<<"$PROFILES"
+IFS=',' read -r -a TARGET_ARR <<<"$TARGETS"
+for prof in "${PROFILE_ARR[@]}"; do validate_profile "$prof"; done
+for tol in "${TARGET_ARR[@]}"; do validate_tol "$tol"; done
+
+TMP=$(mktemp -d)
+cleanup() {
+	if [ -n "${ACTIVE_SINK_PID:-}" ]; then
+		kill "$ACTIVE_SINK_PID" 2>/dev/null || true
+		wait "$ACTIVE_SINK_PID" 2>/dev/null || true
+	fi
+	rm -rf "$TMP"
+}
+trap cleanup EXIT INT TERM
+
+if [ -n "$CSV_OUT" ] && [ ! -f "$CSV_OUT" ]; then
+	echo "profile,tolerancePct,iteration,pps,trial,achievedPps,sentPackets,validPackets,loss,corrupt,reorder,lossPct,p50Ns,p99Ns,p999Ns,verdict" >"$CSV_OUT"
+fi
+
+log() {
+	[ "$QUIET" -eq 1 ] || echo "$@" >&2
+}
+
+probe_once() {
+	local profile=$1 tol=$2 pps=$3
+	local gen=${GEN_CMD//\{PPS\}/$pps}
+	gen=${gen//\{SIZE\}/$profile}
+	local sink=${SINK_CMD//\{SIZE\}/$profile}
+
+	eval "$sink" >"$TMP/sink.json" 2>"$TMP/sink.err" &
+	ACTIVE_SINK_PID=$!
+	if [ "$SETTLE" != "0" ]; then
+		sleep "$SETTLE"
+		if ! kill -0 "$ACTIVE_SINK_PID" 2>/dev/null; then
+			wait "$ACTIVE_SINK_PID" 2>/dev/null || true
+			ACTIVE_SINK_PID=""
+PROBE_OUT=""
+RATE_OUT=""
+			cat "$TMP/sink.err" >&2
+			die "sink exited before generator started"
+		fi
+	fi
+
+	if ! eval "$gen" >"$TMP/gen.json" 2>"$TMP/gen.err"; then
+		kill "$ACTIVE_SINK_PID" 2>/dev/null || true
+		wait "$ACTIVE_SINK_PID" 2>/dev/null || true
+		ACTIVE_SINK_PID=""
+PROBE_OUT=""
+RATE_OUT=""
+		cat "$TMP/gen.err" >&2
+		die "generator failed at ${pps} pps"
+	fi
+	if ! wait "$ACTIVE_SINK_PID"; then
+		ACTIVE_SINK_PID=""
+PROBE_OUT=""
+RATE_OUT=""
+		cat "$TMP/sink.err" >&2
+		die "sink exited with non-zero status at ${pps} pps"
+	fi
+	ACTIVE_SINK_PID=""
+PROBE_OUT=""
+RATE_OUT=""
+
+	jq -e . "$TMP/gen.json"  >/dev/null 2>&1 || { cat "$TMP/gen.err" >&2; die "generator produced invalid JSON"; }
+	jq -e . "$TMP/sink.json" >/dev/null 2>&1 || { cat "$TMP/sink.err" >&2; die "sink produced invalid JSON"; }
+
+	local sent secs valid dup corrupt reorder loss p50 p99 p999
+	sent=$(jq -r '.sentPackets // 0' "$TMP/gen.json")
+	secs=$(jq -r '.seconds // 0' "$TMP/gen.json")
+	valid=$(jq -r 'if .validPackets != null then .validPackets else ((.recvPackets // 0) - (.corrupt // 0)) end' "$TMP/sink.json")
+	dup=$(jq -r '.dup // 0' "$TMP/sink.json")
+	corrupt=$(jq -r '.corrupt // 0' "$TMP/sink.json")
+	reorder=$(jq -r '.reorder // 0' "$TMP/sink.json")
+	loss=$(jq -r '.loss // 0' "$TMP/sink.json")
+	p50=$(jq -r '.latency.p50Ns // 0' "$TMP/sink.json")
+	p99=$(jq -r '.latency.p99Ns // 0' "$TMP/sink.json")
+	p999=$(jq -r '.latency.p999Ns // 0' "$TMP/sink.json")
+
+	# Use %.0f throughout to avoid 32-bit integer truncation under mawk.
+	PROBE_OUT=$(awk -v sent="$sent" -v secs="$secs" -v valid="$valid" -v dup="$dup" \
+	    -v corrupt="$corrupt" -v reorder="$reorder" -v loss="$loss" \
+	    -v pps="$pps" -v tol="$tol" -v gtol="$GEN_TOLERANCE" \
+	    -v p50="$p50" -v p99="$p99" -v p999="$p999" '
+	BEGIN {
+		unique_valid = (valid > dup) ? (valid - dup) : 0
+		sent_loss = (sent > unique_valid) ? (sent - unique_valid) : 0
+		total_loss = (loss > sent_loss) ? loss : sent_loss
+		denom = (sent > unique_valid + total_loss) ? sent : (unique_valid + total_loss)
+		lossPct = (denom > 0) ? (100.0 * total_loss / denom) : 0.0
+		achieved = (secs > 0) ? (sent / secs) : 0.0
+		if (achieved < pps * (1.0 - gtol/100.0)) verdict = "gen-limited"
+		else if (corrupt > 0 || lossPct > tol)   verdict = "lossy"
+		else                                     verdict = "clean"
+		printf "%s %.6f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f\n",
+			verdict, lossPct, achieved, sent, valid, total_loss, corrupt, reorder, p50, p99, p999
+	}')
+}
+
+run_search() {
+	local profile=$1 tol=$2
+	local lo=$LO_INIT hi=$HI_INIT best=0
+	local gen_bound=false lossless_ceiling=false floor_failed=false
+	local iter=0
+	local best_p50=0 best_p99=0 best_p999=0 best_loss_pct="0"
+	local probes_file="$TMP/probes_${profile}_${tol}.jsonl"
+	: >"$probes_file"
+
+	run_rate() {
+		local rate=$1 cur_iter=$2
+		local worst="clean" t
+		local verdict lossPct achieved sent valid loss corrupt reorder p50 p99 p999
+		local rep_ach=0 rep_p50=0 rep_p99=0 rep_p999=0 rep_loss="-1"
+		for ((t = 1; t <= REPEAT; t++)); do
+			probe_once "$profile" "$tol" "$rate"
+			read -r verdict lossPct achieved sent valid loss corrupt reorder p50 p99 p999 <<<"$PROBE_OUT"
+			log "$(printf "  [profile=%-4s tol=%-5s iter=%2d] %9d pps trial %d/%d got=%-9s valid=%-9s loss=%-7s (%7.4f%%) p99=%sns [%s]" \
+				"$profile" "$tol" "$cur_iter" "$rate" "$t" "$REPEAT" "$achieved" "$valid" "$loss" "$lossPct" "$p99" "$verdict")"
+			if [ -n "$CSV_OUT" ]; then
+				echo "${profile},${tol},${cur_iter},${rate},${t},${achieved},${sent},${valid},${loss},${corrupt},${reorder},${lossPct},${p50},${p99},${p999},${verdict}" >>"$CSV_OUT"
+			fi
+			jq -nc \
+				--argjson iter "$cur_iter" \
+				--argjson pps "$rate" \
+				--argjson trial "$t" \
+				--argjson achievedPps "$achieved" \
+				--argjson sentPackets "$sent" \
+				--argjson validPackets "$valid" \
+				--argjson loss "$loss" \
+				--argjson corrupt "$corrupt" \
+				--argjson reorder "$reorder" \
+				--argjson lossPct "$lossPct" \
+				--argjson p50Ns "$p50" \
+				--argjson p99Ns "$p99" \
+				--argjson p999Ns "$p999" \
+				--arg verdict "$verdict" \
+				'{iteration:$iter,pps:$pps,trial:$trial,achievedPps:$achievedPps,sentPackets:$sentPackets,validPackets:$validPackets,loss:$loss,corrupt:$corrupt,reorder:$reorder,lossPct:$lossPct,p50Ns:$p50Ns,p99Ns:$p99Ns,p999Ns:$p999Ns,verdict:$verdict}' >>"$probes_file"
+			local take=0
+			if [ "$verdict" = "gen-limited" ]; then
+				worst="gen-limited"
+				take=1
+			elif [ "$verdict" = "lossy" ] && [ "$worst" != "gen-limited" ]; then
+				worst="lossy"
+				if awk -v cur="$lossPct" -v prev="$rep_loss" 'BEGIN{exit !(cur > prev)}'; then
+					take=1
+				fi
+			elif [ "$worst" = "clean" ]; then
+				if awk -v cur="$lossPct" -v prev="$rep_loss" 'BEGIN{exit !(cur >= prev)}'; then
+					take=1
+				fi
+			fi
+			if [ "$take" -eq 1 ]; then
+				rep_ach=$achieved; rep_p50=$p50; rep_p99=$p99; rep_p999=$p999; rep_loss=$lossPct
+			fi
+		done
+		RATE_OUT="$worst $rep_ach $rep_p50 $rep_p99 $rep_p999 $rep_loss"
+	}
+
+	local verdict achieved p50 p99 p999 loss_pct
+
+	# If --min > 0, verify the floor rate actually passes before bisecting.
+	if [ "$lo" -gt 0 ]; then
+		iter=1
+		run_rate "$lo" "$iter"
+		read -r verdict achieved p50 p99 p999 loss_pct <<<"$RATE_OUT"
+		if [ "$verdict" = "clean" ]; then
+			best=$lo
+			best_p50=$p50; best_p99=$p99; best_p999=$p999; best_loss_pct=$loss_pct
+		else
+			floor_failed=true
+			[ "$verdict" = "gen-limited" ] && gen_bound=true
+		fi
+	fi
+
+	# Ceiling check
+	if [ "$floor_failed" = "false" ] && [ "$iter" -lt "$MAX_ITERATIONS" ]; then
+		iter=$((iter + 1))
+		run_rate "$hi" "$iter"
+		read -r verdict achieved p50 p99 p999 loss_pct <<<"$RATE_OUT"
+		case $verdict in
+			clean)
+				best=$hi
+				lossless_ceiling=true
+				best_p50=$p50; best_p99=$p99; best_p999=$p999; best_loss_pct=$loss_pct
+				;;
+			gen-limited)
+				gen_bound=true
+				if [ "$achieved" -gt "$lo" ]; then
+					hi=$achieved
+				else
+					hi=$lo
+				fi
+				;;
+		esac
+	fi
+
+	if [ "$floor_failed" = "false" ] && [ "$lossless_ceiling" = "false" ]; then
+		while [ "$iter" -lt "$MAX_ITERATIONS" ]; do
+			local span done_yet mid
+			if [ "$hi" -le "$lo" ] || [ "$hi" -le 0 ]; then
+				break
+			fi
+			span=$(awk -v h="$hi" -v l="$lo" 'BEGIN{printf "%.4f", (h-l)*100.0/h}')
+			done_yet=$(awk -v s="$span" -v p="$PRECISION" 'BEGIN{print (s <= p) ? 1 : 0}')
+			[ "$done_yet" = "1" ] && break
+			mid=$(( (lo + hi) / 2 ))
+			[ "$mid" -le "$lo" ] && break
+			iter=$((iter + 1))
+			run_rate "$mid" "$iter"
+			read -r verdict achieved p50 p99 p999 loss_pct <<<"$RATE_OUT"
+			case $verdict in
+				clean)
+					lo=$mid
+					best=$mid
+					best_p50=$p50; best_p99=$p99; best_p999=$p999; best_loss_pct=$loss_pct
+					;;
+				gen-limited)
+					hi=$mid
+					gen_bound=true
+					;;
+				*)
+					hi=$mid
+					gen_bound=false
+					;;
+			esac
+		done
+	fi
+
+	local mpps
+	mpps=$(awk -v b="$best" 'BEGIN{printf "%.6f", b/1e6}')
+	jq -n \
+		--arg profile "$profile" \
+		--argjson tol "$tol" \
+		--argjson rate "$best" \
+		--argjson mpps "$mpps" \
+		--argjson iters "$iter" \
+		--argjson gen_bound "$gen_bound" \
+		--argjson lossless "$lossless_ceiling" \
+		--argjson floor_failed "$floor_failed" \
+		--argjson p50 "$best_p50" \
+		--argjson p99 "$best_p99" \
+		--argjson p999 "$best_p999" \
+		--argjson loss_pct "$best_loss_pct" \
+		--slurpfile probes "$probes_file" \
+		'{
+			profile: $profile,
+			tolerance_pct: $tol,
+			metric: (if $tol == 0 then "NDR" else "PDR" end),
+			rate_pps: $rate,
+			rate_mpps: $mpps,
+			iterations: $iters,
+			generator_bound: $gen_bound,
+			lossless_ceiling: $lossless,
+			floor_failed: $floor_failed,
+			best_loss_pct: $loss_pct,
+			latency_p50_ns: $p50,
+			latency_p99_ns: $p99,
+			latency_p999_ns: $p999,
+			probes: $probes
+		}'
+}
+
+RESULTS_FILE="$TMP/results.jsonl"
+: >"$RESULTS_FILE"
+
+for prof in "${PROFILE_ARR[@]}"; do
+	for tol in "${TARGET_ARR[@]}"; do
+		run_search "$prof" "$tol" >>"$RESULTS_FILE"
+	done
+done
+
+TIMESTAMP=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+SUMMARY_JSON="$TMP/summary.json"
+jq -n \
+	--arg ts "$TIMESTAMP" \
+	--argjson min_pps "$LO_INIT" \
+	--argjson max_pps "$HI_INIT" \
+	--argjson precision_pct "$PRECISION" \
+	--argjson max_iterations "$MAX_ITERATIONS" \
+	--slurpfile results "$RESULTS_FILE" \
+	'{
+		schema_version: 1,
+		timestamp: $ts,
+		bracket: {min_pps: $min_pps, max_pps: $max_pps, precision_pct: $precision_pct, max_iterations: $max_iterations},
+		results: $results
+	}' >"$SUMMARY_JSON"
+
+SUMMARY_MD="$TMP/summary.md"
+{
+	echo "# xpf RFC 2544 NDR / PDR Summary"
+	echo ""
+	echo "| Profile | Metric | Loss Tol (%) | Rate (pps) | Rate (Mpps) | Iters | p50 (ns) | p99 (ns) | p99.9 (ns) | Status |"
+	echo "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |"
+	jq -r '.results[] |
+		[
+			.profile,
+			.metric,
+			(.tolerance_pct | tostring),
+			(.rate_pps | tostring),
+			(.rate_mpps | tostring),
+			(.iterations | tostring),
+			(.latency_p50_ns | tostring),
+			(.latency_p99_ns | tostring),
+			(.latency_p999_ns | tostring),
+			(if .floor_failed then "floor-failed" elif .lossless_ceiling then "lossless-ceiling" elif .generator_bound then "generator-bound" else "converged" end)
+		] | "| " + join(" | ") + " |"' "$SUMMARY_JSON"
+} >"$SUMMARY_MD"
+
+if [ -n "$JSON_OUT" ]; then
+	cp "$SUMMARY_JSON" "$JSON_OUT"
+fi
+if [ -n "$MD_OUT" ]; then
+	cp "$SUMMARY_MD" "$MD_OUT"
+fi
+if [ -z "$JSON_OUT" ] && [ -z "$MD_OUT" ]; then
+	cat "$SUMMARY_MD"
+fi
+exit 0

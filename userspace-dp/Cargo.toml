@@ -6,6 +6,7 @@ edition = "2024"
 [features]
 default = []
 debug-log = []
+fuzz-harness = []
 
 [dependencies]
 arc-swap = "1.7"

@@ -48,6 +48,9 @@ pub(in crate::afxdp::icmp_embed) fn build_nat_reversed_icmp_error_v4(
 
     let ip_total_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
     let payload = if ip_total_len > 0 && ip_total_len < packet.len() {
+        if ip_total_len < ihl + 8 {
+            return None;
+        }
         &packet[..ip_total_len]
     } else {
         packet
@@ -430,6 +433,9 @@ pub(in crate::afxdp::icmp_embed) fn build_snat_outbound_icmp_error_v4(
 
     let ip_total_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
     let payload = if ip_total_len > 0 && ip_total_len < packet.len() {
+        if ip_total_len < ihl + 8 {
+            return None;
+        }
         &packet[..ip_total_len]
     } else {
         packet

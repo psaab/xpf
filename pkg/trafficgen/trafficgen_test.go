@@ -1,0 +1,481 @@
+package trafficgen
+
+import (
+	"context"
+	"encoding/binary"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestRoundTripProtocolsAndSizes(t *testing.T) {
+	cases := []struct {
+		name   string
+		family byte
+		proto  byte
+		size   int
+		imix   bool
+		vlan   uint16
+		flows  int
+	}{
+		{"ipv4_udp_64", 4, ProtoUDP, 64, false, 0, 16},
+		{"ipv4_udp_256_vlan", 4, ProtoUDP, 256, false, 100, 32},
+		{"ipv4_udp_512", 4, ProtoUDP, 512, false, 0, 8},
+		{"ipv4_udp_1500", 4, ProtoUDP, 1500, false, 0, 4},
+		{"ipv4_udp_imix", 4, ProtoUDP, 64, true, 0, 12},
+		{"ipv4_tcp_imix", 4, ProtoTCP, 64, true, 0, 16},
+		{"ipv4_icmp_128", 4, ProtoICMP, 128, false, 0, 8},
+		{"ipv4_gre_256", 4, ProtoGRE, 256, false, 0, 8},
+		{"ipv4_gre_imix", 4, ProtoGRE, 64, true, 200, 6},
+		{"ipv6_udp_128", 6, ProtoUDP, 128, false, 0, 10},
+		{"ipv6_udp_imix_vlan", 6, ProtoUDP, 128, true, 300, 6},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := NewMemBackend(1024, FaultInjector{})
+			defer mem.Close()
+
+			const totalPkts = 240
+			gen := NewGenerator(GenConfig{
+				Family:         tc.family,
+				Proto:          tc.proto,
+				PacketSize:     tc.size,
+				IMIX:           tc.imix,
+				VLAN:           tc.vlan,
+				Flows:          tc.flows,
+				SrcPortScatter: 4,
+				Batch:          32,
+				Stamp:          true,
+				MaxPackets:     totalPkts,
+				SrcIP6:         [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1},
+				DstIP6:         [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 2},
+			}, mem)
+			sink := NewSink(mem)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = sink.Run(ctx, 2*time.Second)
+			}()
+
+			if err := gen.Run(ctx); err != nil {
+				t.Fatalf("generator failed: %v", err)
+			}
+			deadline := time.Now().Add(time.Second)
+			for sink.Received() < totalPkts && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			// Exercise concurrent ActiveSeconds() / Latency() reads under -race.
+			_ = sink.ActiveSeconds()
+			_ = sink.Latency()
+			cancel()
+			wg.Wait()
+
+			if got := gen.Sent(); got != totalPkts {
+				t.Fatalf("sent=%d want %d", got, totalPkts)
+			}
+			if got := sink.Valid(); got != totalPkts {
+				t.Fatalf("valid=%d recv=%d corrupt=%d foreign=%d want %d",
+					got, sink.Received(), sink.Corrupt(), sink.Foreign(), totalPkts)
+			}
+			if sink.Loss() != 0 || sink.Dup() != 0 || sink.Reorder() != 0 || sink.Corrupt() != 0 || sink.Foreign() != 0 {
+				t.Fatalf("unexpected impairments: loss=%d dup=%d reorder=%d corrupt=%d foreign=%d",
+					sink.Loss(), sink.Dup(), sink.Reorder(), sink.Corrupt(), sink.Foreign())
+			}
+			if got := sink.FlowsSeen(); got != uint64(tc.flows) {
+				t.Fatalf("flowsSeen=%d want %d", got, tc.flows)
+			}
+			lat := sink.Latency()
+			if !lat.Measured() || lat.Count != totalPkts {
+				t.Fatalf("latency count=%d want %d", lat.Count, totalPkts)
+			}
+		})
+	}
+}
+
+func TestMandatoryL4ChecksumsValid(t *testing.T) {
+	t.Run("ipv4_tcp", func(t *testing.T) {
+		mem := NewMemBackend(64, FaultInjector{})
+		defer mem.Close()
+		gen := NewGenerator(GenConfig{
+			Family:     4,
+			Proto:      ProtoTCP,
+			PacketSize: 128,
+			Flows:      4,
+			Stamp:      true,
+			MaxPackets: 16,
+		}, mem)
+		if err := gen.Run(context.Background()); err != nil {
+			t.Fatalf("gen.Run: %v", err)
+		}
+		checked := 0
+		for mem.Recv(func(frame []byte, _ int64) {
+			l2 := l2Len(frame)
+			ip := frame[l2:]
+			if ipChecksum(ip[:ip4Len]) != 0 {
+				t.Fatalf("invalid IPv4 header checksum")
+			}
+			tcp := ip[ip4Len:]
+			if binary.BigEndian.Uint16(tcp[16:18]) == 0 {
+				t.Fatalf("TCP checksum unexpectedly zero")
+			}
+			if l4ChecksumV4(ip[12:16], ip[16:20], ProtoTCP, tcp) != 0 {
+				t.Fatalf("invalid TCP pseudo-header checksum")
+			}
+			checked++
+		}) > 0 {
+		}
+		if checked != 16 {
+			t.Fatalf("checked=%d want 16", checked)
+		}
+	})
+
+	t.Run("ipv6_udp", func(t *testing.T) {
+		mem := NewMemBackend(64, FaultInjector{})
+		defer mem.Close()
+		gen := NewGenerator(GenConfig{
+			Family:     6,
+			Proto:      ProtoUDP,
+			PacketSize: 128,
+			Flows:      4,
+			Stamp:      true,
+			MaxPackets: 16,
+			SrcIP6:     [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1},
+			DstIP6:     [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 2},
+		}, mem)
+		if err := gen.Run(context.Background()); err != nil {
+			t.Fatalf("gen.Run: %v", err)
+		}
+		checked := 0
+		for mem.Recv(func(frame []byte, _ int64) {
+			l2 := l2Len(frame)
+			ip := frame[l2:]
+			udp := ip[ip6Len:]
+			if binary.BigEndian.Uint16(udp[6:8]) == 0 {
+				t.Fatalf("RFC 8200 forbids zero UDP checksum over IPv6")
+			}
+			if l4ChecksumV6(ip[8:24], ip[24:40], ProtoUDP, udp) != 0 {
+				t.Fatalf("invalid IPv6 UDP checksum")
+			}
+			checked++
+		}) > 0 {
+		}
+		if checked != 16 {
+			t.Fatalf("checked=%d want 16", checked)
+		}
+	})
+
+	t.Run("ipv4_icmp", func(t *testing.T) {
+		mem := NewMemBackend(64, FaultInjector{})
+		defer mem.Close()
+		gen := NewGenerator(GenConfig{
+			Family:     4,
+			Proto:      ProtoICMP,
+			PacketSize: 128,
+			Flows:      4,
+			Stamp:      true,
+			MaxPackets: 8,
+		}, mem)
+		if err := gen.Run(context.Background()); err != nil {
+			t.Fatalf("gen.Run: %v", err)
+		}
+		for mem.Recv(func(frame []byte, _ int64) {
+			l2 := l2Len(frame)
+			if ipChecksum(frame[l2+ip4Len:]) != 0 {
+				t.Fatalf("invalid ICMP checksum")
+			}
+		}) > 0 {
+		}
+	})
+}
+
+func TestForeignFramesSeparatedFromCorrupt(t *testing.T) {
+	sink := NewSink(nil)
+	// Plain ARP frame (not XPFT): must increment Foreign, NOT Corrupt.
+	arp := make([]byte, 60)
+	binary.BigEndian.PutUint16(arp[12:14], 0x0806)
+	sink.HandleFrame(arp, 0)
+	if sink.Foreign() != 1 || sink.Corrupt() != 0 {
+		t.Fatalf("ARP frame: foreign=%d corrupt=%d want 1, 0", sink.Foreign(), sink.Corrupt())
+	}
+
+	// Valid XPFT frame with a bit flipped in payload: must increment Corrupt, NOT Foreign.
+	tmpl := buildTemplateV4(ProtoUDP, 64, [6]byte{}, [6]byte{}, 0x0a000002, 64, 1234, 5201, 0)
+	buf := make([]byte, len(tmpl))
+	stampPacketV4(buf, tmpl, 0, 0, 0x0a000001, 0x0a000002, 1234, 0, true)
+	buf[len(buf)-1] ^= 0x80
+	sink.HandleFrame(buf, 0)
+	if sink.Corrupt() != 1 || sink.Foreign() != 1 {
+		t.Fatalf("bit-flipped XPFT: corrupt=%d foreign=%d want 1, 1", sink.Corrupt(), sink.Foreign())
+	}
+}
+
+func TestHighFlowCount65535(t *testing.T) {
+	mem := NewMemBackend(1024, FaultInjector{})
+	defer mem.Close()
+
+	const totalPkts = 65535
+	gen := NewGenerator(GenConfig{
+		PacketSize: 64,
+		Flows:      65535,
+		Batch:      256,
+		MaxPackets: totalPkts,
+	}, mem)
+	sink := NewSink(mem)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = sink.Run(ctx, 5*time.Second)
+	}()
+
+	if err := gen.Run(ctx); err != nil {
+		t.Fatalf("gen.Run: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for sink.Received() < totalPkts && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	wg.Wait()
+
+	if sink.FlowsSeen() != 65535 {
+		t.Fatalf("flowsSeen=%d want 65535", sink.FlowsSeen())
+	}
+	if sink.Loss() != 0 || sink.Corrupt() != 0 {
+		t.Fatalf("loss=%d corrupt=%d want 0", sink.Loss(), sink.Corrupt())
+	}
+}
+
+func TestFaultDetectionLossDupReorderCorrupt(t *testing.T) {
+	t.Run("loss", func(t *testing.T) {
+		mem := NewMemBackend(512, FaultInjector{DropEvery: 10})
+		sink := runFaultCase(t, mem, 100)
+		if sink.Loss() != 9 { // pkt 100 is tail drop (caught by sent-valid in harness)
+			t.Fatalf("loss=%d want 9 (gaps at 10,20,...,90)", sink.Loss())
+		}
+		if sink.Corrupt() != 0 {
+			t.Fatalf("corrupt=%d want 0", sink.Corrupt())
+		}
+	})
+
+	t.Run("dup", func(t *testing.T) {
+		mem := NewMemBackend(512, FaultInjector{DupEvery: 5})
+		sink := runFaultCase(t, mem, 50)
+		if sink.Dup() != 10 {
+			t.Fatalf("dup=%d want 10", sink.Dup())
+		}
+		if sink.Loss() != 0 {
+			t.Fatalf("loss=%d want 0 on pure dup", sink.Loss())
+		}
+	})
+
+	t.Run("reorder", func(t *testing.T) {
+		mem := NewMemBackend(512, FaultInjector{ReorderEvery: 5})
+		sink := runFaultCase(t, mem, 51) // odd tail so last held frame flushes
+		if sink.Reorder() == 0 {
+			t.Fatalf("expected reorder > 0, got 0")
+		}
+		// Late out-of-order frames filled their prior gaps -> zero net loss!
+		if sink.Loss() != 0 {
+			t.Fatalf("reorder must not double-count as permanent loss: loss=%d reorder=%d",
+				sink.Loss(), sink.Reorder())
+		}
+	})
+
+	t.Run("silent_payload_corruption", func(t *testing.T) {
+		mem := NewMemBackend(512, FaultInjector{CorruptEvery: 4})
+		sink := runFaultCase(t, mem, 40)
+		if sink.Corrupt() != 10 {
+			t.Fatalf("corrupt=%d want 10", sink.Corrupt())
+		}
+	})
+}
+
+func runFaultCase(t *testing.T, mem *MemBackend, pkts uint64) *Sink {
+	t.Helper()
+	defer mem.Close()
+	gen := NewGenerator(GenConfig{
+		PacketSize: 128,
+		Flows:      1,
+		Batch:      16,
+		MaxPackets: pkts,
+	}, mem)
+	sink := NewSink(mem)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = sink.Run(ctx, 2*time.Second)
+	}()
+	if err := gen.Run(ctx); err != nil {
+		t.Fatalf("gen.Run: %v", err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+	wg.Wait()
+	return sink
+}
+
+func TestLatencyHistogramPercentilesAndSkew(t *testing.T) {
+	var h latHist
+	for i := 1; i <= 1000; i++ {
+		h.add(int64(i) * int64(time.Microsecond))
+	}
+	st := h.stats()
+	if st.Count != 1000 {
+		t.Fatalf("count=%d want 1000", st.Count)
+	}
+	if st.Skewed() {
+		t.Fatalf("unexpected clock skew: negative=%d", st.Negative)
+	}
+	checkBounds := func(name string, got, target time.Duration) {
+		t.Helper()
+		lo := target * 93 / 100
+		hi := target * 107 / 100
+		if got < lo || got > hi {
+			t.Fatalf("%s=%v outside [%v, %v]", name, got, lo, hi)
+		}
+	}
+	checkBounds("p50", st.P50, 500*time.Microsecond)
+	checkBounds("p99", st.P99, 990*time.Microsecond)
+	checkBounds("p999", st.P999, 999*time.Microsecond)
+
+	h.add(-5000)
+	if !h.stats().Skewed() {
+		t.Fatal("negative sample must flag Skewed()")
+	}
+}
+
+func TestPacerSchedulesWithoutDriftAndRespectsCancel(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	var slept time.Duration
+	p := &pacer{
+		rate: 1000,
+		now:  func() time.Time { return now },
+		sleepCtx: func(_ context.Context, d time.Duration) bool {
+			slept += d
+			now = now.Add(d)
+			return true
+		},
+	}
+	for i := 0; i < 10; i++ {
+		if !p.reserve(context.Background(), 10) {
+			t.Fatal("unexpected reserve cancel")
+		}
+	}
+	if slept != 100*time.Millisecond {
+		t.Fatalf("slept=%v want 100ms", slept)
+	}
+
+	// Real ctx cancellation must abort a slow pacer promptly.
+	slow := newPacer(1) // 1 pkt/sec -> 64s for 64 pkts
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if slow.reserve(ctx, 64) {
+		t.Fatal("expected slow pacer reserve to return false on ctx cancel")
+	}
+	if time.Since(start) > 250*time.Millisecond {
+		t.Fatalf("pacer did not unblock promptly on cancel: %v", time.Since(start))
+	}
+}
+
+func TestUDPLoopbackTransport(t *testing.T) {
+	rx, err := OpenUDPReceiver("127.0.0.1:0", 10*time.Millisecond)
+	if err != nil {
+		t.Fatalf("OpenUDPReceiver: %v", err)
+	}
+	defer rx.Close()
+
+	tx, err := OpenUDPSender(rx.LocalAddr())
+	if err != nil {
+		t.Fatalf("OpenUDPSender: %v", err)
+	}
+	defer tx.Close()
+
+	const totalPkts = 120
+	sink := NewSink(rx)
+	gen := NewGenerator(GenConfig{
+		IMIX:       true,
+		Proto:      ProtoUDP,
+		Flows:      8,
+		PPS:        20000,
+		Batch:      16,
+		Stamp:      true,
+		MaxPackets: totalPkts,
+	}, tx)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = sink.Run(ctx, 3*time.Second)
+	}()
+
+	if err := gen.Run(ctx); err != nil {
+		t.Fatalf("gen.Run: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for sink.Received() < totalPkts && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	cancel()
+	wg.Wait()
+
+	if sink.Valid() != totalPkts {
+		t.Fatalf("udp loopback valid=%d recv=%d corrupt=%d loss=%d want %d",
+			sink.Valid(), sink.Received(), sink.Corrupt(), sink.Loss(), totalPkts)
+	}
+	if !sink.Latency().Measured() {
+		t.Fatal("expected latency measurement on loopback")
+	}
+}
+
+func TestIMIXDistributionWeights(t *testing.T) {
+	mem := NewMemBackend(256, FaultInjector{})
+	defer mem.Close()
+
+	counts := map[int]int{}
+	gen := NewGenerator(GenConfig{
+		IMIX:       true,
+		Proto:      ProtoUDP,
+		Flows:      4,
+		Batch:      12,
+		MaxPackets: 120,
+	}, mem)
+
+	if err := gen.Run(context.Background()); err != nil {
+		t.Fatalf("gen.Run: %v", err)
+	}
+	for mem.Recv(func(frame []byte, _ int64) {
+		counts[len(frame)]++
+		p := ParsePacket(frame)
+		if !p.Valid {
+			t.Errorf("invalid frame len=%d", len(frame))
+		}
+		l2 := l2Len(frame)
+		if ipChecksum(frame[l2:l2+ip4Len]) != 0 {
+			t.Errorf("bad IPv4 checksum on len=%d (sum=0x%04x)", len(frame),
+				binary.BigEndian.Uint16(frame[l2+10:l2+12]))
+		}
+	}) > 0 {
+	}
+
+	if counts[64] != 70 || counts[576] != 40 || counts[1500] != 10 {
+		t.Fatalf("IMIX counts=%v want 64:70 576:40 1500:10", counts)
+	}
+}

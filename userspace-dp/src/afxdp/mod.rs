@@ -103,6 +103,10 @@ pub(crate) mod forwarding;
 mod forwarding_build;
 #[path = "frame/mod.rs"]
 pub(crate) mod frame;
+#[cfg(any(test, feature = "fuzz-harness"))]
+#[cfg_attr(feature = "fuzz-harness", allow(dead_code))]
+#[path = "fuzz_hooks.rs"]
+pub(crate) mod fuzz_hooks;
 #[path = "gre.rs"]
 mod gre;
 mod gre_discriminator;

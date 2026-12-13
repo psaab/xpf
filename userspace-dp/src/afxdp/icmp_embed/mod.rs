@@ -66,6 +66,8 @@ mod session_match;
 // submodule; the status vertical (`afxdp/coordinator/status.rs`) reads it
 // through this re-export at the same visibility.
 pub(in crate::afxdp) use parse::EMBEDDED_QUOTE_SUBMINIMAL_REFUSED_TOTAL;
+#[cfg(test)]
+pub(in crate::afxdp) use parse::embedded_quote_refused_counter_test_lock;
 
 /// Information returned from an embedded ICMP error session match,
 /// including quoted-tuple NAT restoration and the forwarding resolution
@@ -619,6 +621,141 @@ pub(super) fn build_nat_reversed_icmp_error_v6(
     icmp_match: &EmbeddedIcmpMatch,
 ) -> Option<Vec<u8>> {
     builders::build_nat_reversed_icmp_error_v6(frame, meta, icmp_match)
+}
+
+/// Fuzz entrypoint exercising RFC 5508 embedded ICMPv4/ICMPv6 parsing and
+/// NAT-reversal / outbound-SNAT builders against arbitrary untrusted bytes.
+#[cfg(any(test, feature = "fuzz-harness"))]
+#[cfg_attr(feature = "fuzz-harness", allow(dead_code))]
+pub(in crate::afxdp) fn fuzz_embedded_icmp(data: &[u8]) {
+    if data.is_empty() {
+        return;
+    }
+    let selector = data[0];
+    let frame = &data[1..];
+    let outer_atomic = (selector & 0x01) != 0;
+    let is_v6 = (selector & 0x02) != 0;
+    let vlan_id = if (selector & 0x04) != 0 { 100u16 } else { 0u16 };
+    let l3 = frame::frame_l3_offset(frame).unwrap_or(14);
+    let af = if is_v6 {
+        libc::AF_INET6 as u8
+    } else {
+        libc::AF_INET as u8
+    };
+    let l4 = frame::frame_l4_offset(frame, af).unwrap_or(l3.saturating_add(if is_v6 { 40 } else { 20 }));
+
+    let mut meta = UserspaceDpMeta::default();
+    meta.l3_offset = l3.min(u16::MAX as usize) as u16;
+    meta.l4_offset = l4.min(u16::MAX as usize) as u16;
+    meta.pkt_len = frame.len().min(u16::MAX as usize) as u16;
+    meta.addr_family = af;
+    meta.protocol = if is_v6 { PROTO_ICMPV6 } else { PROTO_ICMP };
+    meta.ingress_vlan_id = vlan_id;
+
+    let outer_end = outer_datagram_end(frame, &meta);
+    let _ = outer_error_atomic(frame, &meta);
+
+    let embedded_start = l4.saturating_add(8);
+    let _ = parse::parse_embedded_v4(frame, embedded_start, outer_atomic, outer_end);
+    let _ = parse::parse_embedded_v6(frame, embedded_start, outer_atomic, outer_end);
+    if let Some(sub) = frame.get(embedded_start..outer_end.min(frame.len())) {
+        let _ = parse::parse_embedded_v6_l4(sub);
+    }
+
+    let resolution = ForwardingResolution {
+        disposition: ForwardingDisposition::ForwardCandidate,
+        local_ifindex: 0,
+        egress_ifindex: 2,
+        tx_ifindex: 2,
+        tunnel_endpoint_id: 0,
+        next_hop: None,
+        neighbor_mac: Some([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]),
+        src_mac: Some([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]),
+        tx_vlan_id: vlan_id,
+        source_ifindex: 0,
+        route_mtu: 1500,
+        transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
+    };
+    let metadata = SessionMetadata {
+        ingress_zone: 1,
+        egress_zone: 2,
+        ingress_zone_check: 0,
+        egress_zone_check: 0,
+        ingress_ifindex: 1,
+        ingress_vlan_id: 0,
+        forward_ingress_vlan_id: None,
+        nat_scope_ifindex: None,
+        peer_egress_ifindex: None,
+        owner_rg_id: 0,
+        fabric_ingress: false,
+        is_reverse: false,
+        forward_wire_alias_origin: false,
+        nat64_reverse: None,
+        log_session_init: false,
+        log_session_close: false,
+        policy_id: 0,
+        inactivity_timeout_ns: None,
+        policy_counter_idx: 0,
+        policy_counter: None,
+    };
+
+    let (orig_src, orig_dst, nat) = if is_v6 {
+        let s = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 0x10));
+        let d = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 0x20));
+        let mut nat = NatDecision::default();
+        nat.rewrite_src = Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 9, 0, 0, 0, 0, 0x99)));
+        nat.rewrite_src_port = Some(40001);
+        if (selector & 0x08) != 0 {
+            nat.rewrite_dst = Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 3, 0, 0, 0, 0, 0x30)));
+            nat.rewrite_dst_port = Some(8443);
+        }
+        (s, d, nat)
+    } else {
+        let s = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 10));
+        let d = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20));
+        let mut nat = NatDecision::default();
+        nat.rewrite_src = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)));
+        nat.rewrite_src_port = Some(40001);
+        if (selector & 0x08) != 0 {
+            nat.rewrite_dst = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 2, 20)));
+            nat.rewrite_dst_port = Some(8443);
+        }
+        (s, d, nat)
+    };
+
+    let icmp_match = EmbeddedIcmpMatch {
+        nat,
+        original_src: orig_src,
+        original_src_port: 12345,
+        original_dst: orig_dst,
+        original_dst_port: 443,
+        embedded_proto: if (selector & 0x10) != 0 { PROTO_UDP } else { PROTO_TCP },
+        resolution,
+        metadata,
+        outbound_snat: (selector & 0x20) != 0,
+        quoted_is_reply: (selector & 0x40) != 0,
+        reply_reverse: None,
+        budget_key: SessionKey {
+            addr_family: af,
+            protocol: PROTO_TCP,
+            src_ip: orig_src,
+            dst_ip: orig_dst,
+            src_port: 12345,
+            dst_port: 443,
+            discriminator: TunnelDiscriminator::None,
+            routing_domain: 0,
+        },
+        related_expected_zone: 2,
+    };
+
+    if is_v6 {
+        let _ = build_nat_reversed_icmp_error_v6(frame, meta, &icmp_match);
+        let _ = build_snat_outbound_icmp_error_v6(frame, meta, &icmp_match);
+    } else {
+        let _ = build_nat_reversed_icmp_error_v4(frame, meta, &icmp_match);
+        let _ = build_snat_outbound_icmp_error_v4(frame, meta, &icmp_match);
+    }
 }
 
 pub(super) fn finalize_embedded_icmp_resolution(
