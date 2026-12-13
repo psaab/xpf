@@ -687,10 +687,19 @@ var gateTunnelRITargetSites = map[string]bool{
 
 var gateTunnelRITargetPairs = []gateValuePair{{"defined-vrf", "gate-a", "gate-b"}}
 
+var gateLBLeafPairs19580 = map[string][]gateValuePair{
+	"services load-balancer vip <*> protocol":        {{"lbproto", "tcp", "udp"}},
+	"services load-balancer vip <*> mode":            {{"lbmode", "dnat", "dsr-l2"}},
+	"services load-balancer vip <*> backend <*> mac": {{"lbmac", "02:00:00:00:00:11", "02:00:00:00:00:12"}},
+}
+
 // gateValuePairsForLeaf returns the value pairs the gate probes g with.
 func gateValuePairsForLeaf(g gateLeaf) []gateValuePair {
 	if gateTunnelRITargetSites[g.siteKey()] {
 		return gateTunnelRITargetPairs
+	}
+	if pairs, ok := gateLBLeafPairs19580[g.siteKey()]; ok {
+		return pairs
 	}
 	return gateValuePairs
 }
@@ -1282,6 +1291,18 @@ func gateNumericArgs(path []string) []string {
 	return out
 }
 
+func gateIPArgs(path []string) []string {
+	out := make([]string, len(path))
+	for i, tok := range path {
+		if strings.HasPrefix(tok, gateArgPrefix) && i > 0 && path[i-1] == "backend" {
+			out[i] = "10.0.1.11"
+			continue
+		}
+		out[i] = tok
+	}
+	return out
+}
+
 var gateEffectivePathMu sync.Mutex
 var gateEffectivePathCache = map[string][]string{}
 
@@ -1299,6 +1320,11 @@ func gateEffectivePath(g gateLeaf) []string {
 	if !equalPaths(numeric, g.path) {
 		if wordInert(g, g.path) && !wordInert(g, numeric) {
 			chosen = numeric
+		}
+	}
+	if ipPath := gateIPArgs(g.path); !equalPaths(ipPath, g.path) && equalPaths(chosen, g.path) {
+		if wordInert(g, g.path) && !wordInert(g, ipPath) {
+			chosen = ipPath
 		}
 	}
 	gateEffectivePathCache[key] = chosen

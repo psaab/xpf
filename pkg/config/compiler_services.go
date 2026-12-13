@@ -1260,6 +1260,11 @@ func compileServices(node *Node, svc *ServicesConfig, warnings *[]string) error 
 			return err
 		}
 	}
+	for _, lbNode := range node.FindChildren("load-balancer") {
+		if err := compileLoadBalancer(lbNode, svc); err != nil {
+			return err
+		}
+	}
 	// #18849: the packed-presence form `services application-identification
 	// { … }` keeps "application-identification" on the services node's own
 	// Keys because its schema entry is a complete zero-argument flag leaf

@@ -513,6 +513,7 @@ command by editing cmdtree.
 | `pkg/ipsecname/` | Canonical strongSwan connection and child-SA name derivation (#9624) |
 | `pkg/k8s/` | Pure Kubernetes `NetworkPolicy` compiler with exact CIDR subtraction translating selectors and named ports into xpf prefix-sets and policy rules (#19590) |
 | `pkg/l2announce/` | Leaf raw-socket GARP/NA burst senders, #8621 proxy-ARP responder, and #17052 announce sender engine (#17325) |
+| `pkg/lb/` | Maglev L4 load-balancer control-plane manager and TTL-leased external health-agent registry (#19580) |
 | `pkg/lcp/` | Optional Linux Control Plane (LCP) TAP twin mirroring MAC/MTU/addresses and 802.1Q subinterfaces for FRR/BIRD on kernel-bypass ports (#19590) |
 | `pkg/linkstate/` | Single source for kernel `IFLA_OPERSTATE` carrier-up checks (#17132) |
 | `pkg/linuxsock/` | Single source for `SOCK_CLOEXEC` raw/datagram socket creation |

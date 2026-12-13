@@ -935,6 +935,30 @@
         "translated_port": 51400
       }
     ],
+    "lb_sync": {
+      "table_size": 65537,
+      "vips": [
+        {
+          "address": "198.51.100.10",
+          "backends": [
+            {
+              "address": "10.0.1.11",
+              "egress_ifindex": 5,
+              "mac": "02:aa:bb:cc:dd:11",
+              "target_port": 8443,
+              "weight": 100
+            }
+          ],
+          "encap_source": "10.0.0.1",
+          "mode": "dnat",
+          "name": "web-v4",
+          "port": 443,
+          "protocol": "tcp",
+          "redundancy_group": 1,
+          "snat_source": "10.0.99.1"
+        }
+      ]
+    },
     "lease_export": {
       "cursor": "16132-cursor",
       "max": 42,
@@ -1176,6 +1200,28 @@
         "translated_port": 51400
       }
     ],
+    "lb_stats": {
+      "dnat_sessions_active": 4,
+      "vips": [
+        {
+          "address": "198.51.100.10",
+          "backends": [
+            {
+              "address": "10.0.1.11",
+              "bytes": 12800,
+              "connections": 4,
+              "packets": 100,
+              "target_port": 8443,
+              "weight": 100
+            }
+          ],
+          "mode": "dnat",
+          "name": "web-v4",
+          "port": 443,
+          "protocol": "tcp"
+        }
+      ]
+    },
     "lease_export_continuation": "16132-next",
     "lease_export_more": true,
     "ok": true,
@@ -2601,6 +2647,103 @@
     "if_id": 6,
     "logical_ifindex": 7,
     "stn": "st0.1"
+  },
+  "lb_backend_stat_wire": {
+    "address": "10.0.1.11",
+    "bytes": 12800,
+    "connections": 4,
+    "packets": 100,
+    "target_port": 8443,
+    "weight": 100
+  },
+  "lb_backend_wire": {
+    "address": "10.0.1.11",
+    "egress_ifindex": 5,
+    "mac": "02:aa:bb:cc:dd:11",
+    "target_port": 8443,
+    "weight": 100
+  },
+  "lb_stats_wire": {
+    "dnat_sessions_active": 4,
+    "vips": [
+      {
+        "address": "198.51.100.10",
+        "backends": [
+          {
+            "address": "10.0.1.11",
+            "bytes": 12800,
+            "connections": 4,
+            "packets": 100,
+            "target_port": 8443,
+            "weight": 100
+          }
+        ],
+        "mode": "dnat",
+        "name": "web-v4",
+        "port": 443,
+        "protocol": "tcp"
+      }
+    ]
+  },
+  "lb_sync_request": {
+    "table_size": 65537,
+    "vips": [
+      {
+        "address": "198.51.100.10",
+        "backends": [
+          {
+            "address": "10.0.1.11",
+            "egress_ifindex": 5,
+            "mac": "02:aa:bb:cc:dd:11",
+            "target_port": 8443,
+            "weight": 100
+          }
+        ],
+        "encap_source": "10.0.0.1",
+        "mode": "dnat",
+        "name": "web-v4",
+        "port": 443,
+        "protocol": "tcp",
+        "redundancy_group": 1,
+        "snat_source": "10.0.99.1"
+      }
+    ]
+  },
+  "lb_vip_stat_wire": {
+    "address": "198.51.100.10",
+    "backends": [
+      {
+        "address": "10.0.1.11",
+        "bytes": 12800,
+        "connections": 4,
+        "packets": 100,
+        "target_port": 8443,
+        "weight": 100
+      }
+    ],
+    "mode": "dnat",
+    "name": "web-v4",
+    "port": 443,
+    "protocol": "tcp"
+  },
+  "lb_vip_wire": {
+    "address": "198.51.100.10",
+    "backends": [
+      {
+        "address": "10.0.1.11",
+        "egress_ifindex": 5,
+        "mac": "02:aa:bb:cc:dd:11",
+        "target_port": 8443,
+        "weight": 100
+      }
+    ],
+    "encap_source": "10.0.0.1",
+    "mode": "dnat",
+    "name": "web-v4",
+    "port": 443,
+    "protocol": "tcp",
+    "redundancy_group": 1,
+    "snat_source": "10.0.99.1"
   },
   "lease_export_request": {
     "cursor": "",

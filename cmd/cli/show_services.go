@@ -58,6 +58,20 @@ func (c *ctl) handleShowServices(args []string) error {
 			return c.showCommand("show services dynamic-dns detail")
 		}
 		return c.showCommand("show services dynamic-dns")
+	case "load-balancer":
+		// #19580: Maglev L4 load-balancer VIPs, backends, and health-agent leases.
+		rest := args[1:]
+		if len(rest) == 0 {
+			return c.showCommand("show services load-balancer")
+		}
+		switch rest[0] {
+		case "summary":
+			return c.showCommand("show services load-balancer summary")
+		case "agents":
+			return c.showCommand("show services load-balancer agents")
+		default:
+			return fmt.Errorf("unknown load-balancer target: %s (expected `summary` or `agents`)", rest[0])
+		}
 	default:
 		return fmt.Errorf("unknown services target: %s", args[0])
 	}

@@ -22,6 +22,7 @@ import (
 	"github.com/psaab/xpf/pkg/fsatomic"
 	"github.com/psaab/xpf/pkg/ipmon"
 	"github.com/psaab/xpf/pkg/ipsec"
+	"github.com/psaab/xpf/pkg/lb"
 	"github.com/psaab/xpf/pkg/networkd"
 	"github.com/psaab/xpf/pkg/ra"
 	"github.com/psaab/xpf/pkg/routing"
@@ -171,6 +172,10 @@ func (d *Daemon) initManagers(failClosed bool) error {
 	d.ipmon = ipmon.New(d.actuateRouteOverlay)
 	d.rpm.SetTransitionCallback(d.ipmon.HandleTransition)
 
+	// Create the Maglev L4 load-balancer manager (#19580) before applyConfig.
+	d.lb = lb.New(d.pushLBProgram, d.readLBStats)
+	d.lb.SetIfIndexResolver(d.resolveLBIfIndex)
+
 	// Construct the event-options engine and register its RPM event callback
 	// HERE — BEFORE the first applyConfig runs reconcileRPM and starts the
 	// probe goroutines (#3755). runProbeLoop runs its FIRST cycle immediately,
@@ -214,6 +219,7 @@ func (d *Daemon) initManagers(failClosed bool) error {
 	// goroutine-creation happens-before edge also publishes d.dhcp.
 	d.ipmon.SetNextHopResolver(d.resolveDHCPNextHop)
 	d.ipmon.Start()
+	d.lb.Start(d.daemonCtx)
 
 	// Initialize cluster manager if configured (heartbeat/sync started after applyConfig).
 	if cfg := d.store.ActiveConfig(); d.constructClusterManager(cfg) {

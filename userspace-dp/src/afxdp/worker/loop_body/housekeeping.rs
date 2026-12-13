@@ -98,6 +98,10 @@ pub(super) fn run_session_housekeeping(
     ) {
         return false;
     }
+    // #19580: incremental 1-shard-per-tick Maglev DNAT expiry sweep off the RX hot path.
+    if let Some(lb) = forwarding.lb.as_ref() {
+        lb.housekeeping_tick(loop_now_ns);
+    }
     // #2120: build the standby retention context so the wheel HOLDS
     // peer-synced sessions this node does not forward (restoring the
     // dead Go-GC `IsLocalPrimary` contract), self-heals them on RG

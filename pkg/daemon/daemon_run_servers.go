@@ -225,6 +225,8 @@ func (d *Daemon) grpcServerConfig(eventBuf *logging.EventBuffer, fwdSampler *fwd
 			}
 			return nil
 		},
+		LBStateFn:  d.lbState,
+		LBAgentsFn: d.lbAgents,
 		// #2079: active NAT pool-utilization alarms for
 		// `show security alarms`.
 		NATPoolAlarmsFn: d.natPoolAlarms,
@@ -899,6 +901,7 @@ func (d *Daemon) apiServerConfig(eventBuf *logging.EventBuffer) api.Config {
 			}
 			return nil
 		},
+		LBMgr: d.lb,
 		// #4423 L: ip-monitoring actuation-failure counter
 		// (xpf_ipmon_actuation_failures_total) — surfaces the silent
 		// #3757 self-heal retry loop so a degraded failover is visible.

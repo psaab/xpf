@@ -40,6 +40,7 @@ import (
 	"github.com/psaab/xpf/pkg/hostinbound"
 	"github.com/psaab/xpf/pkg/ipmon"
 	"github.com/psaab/xpf/pkg/ipsec"
+	"github.com/psaab/xpf/pkg/lb"
 	"github.com/psaab/xpf/pkg/lldp"
 	"github.com/psaab/xpf/pkg/logging"
 	"github.com/psaab/xpf/pkg/natpoolalarm"
@@ -175,6 +176,8 @@ type Config struct {
 	PCPStatsFn  func() *pcp.Stats
 	PCPLeasesFn func() []pcp.LeaseInfo
 	PCPClearFn  func(netip.Addr) int
+	LBStateFn   func() lb.StateSnapshot // #19580
+	LBAgentsFn  func() []lb.AgentInfo   // #19580
 	// #846: atomic commit+apply callbacks. The daemon holds its
 	// apply semaphore across configstore.Commit, applyConfig, and
 	// (for gRPC) syncConfigToPeer, so two concurrent committers
@@ -290,6 +293,8 @@ type Server struct {
 	flowCollectorHealthFn       func() []flowexport.ExporterCollectorHealth
 	flowExportTestFn            func() ([]flowexport.TestExportResult, error)
 	ratesFn                     func(window time.Duration, iface string) RatesSnapshot
+	lbStateFn                   func() lb.StateSnapshot
+	lbAgentsFn                  func() []lb.AgentInfo
 	commitFn                    func(ctx context.Context, authority configstore.CommitAuthority, comment string) (*config.Config, error)
 	commitConfirmedFn           func(ctx context.Context, authority configstore.CommitAuthority, minutes int) (*config.Config, error)
 	zeroizeFn                   func(ctx context.Context, wipe func() error) error
@@ -488,6 +493,8 @@ func NewServer(addr string, cfg Config) *Server {
 		flowCollectorHealthFn:       cfg.FlowCollectorHealthFn,
 		flowExportTestFn:            cfg.FlowExportTestFn,
 		ratesFn:                     cfg.RatesFn,
+		lbStateFn:                   cfg.LBStateFn,
+		lbAgentsFn:                  cfg.LBAgentsFn,
 		commitFn:                    cfg.CommitFn,
 		commitConfirmedFn:           cfg.CommitConfirmedFn,
 		zeroizeFn:                   cfg.ZeroizeFn,

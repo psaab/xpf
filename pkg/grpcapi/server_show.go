@@ -217,6 +217,15 @@ func (s *Server) showText(ctx context.Context, req *pb.ShowTextRequest) (*pb.Sho
 	case "services-dynamic-dns-detail":
 		s.showServicesDynamicDNS(cfg, &buf, true)
 
+	case "services-load-balancer":
+		s.showServicesLoadBalancer(cfg, &buf, false)
+
+	case "services-load-balancer-summary":
+		s.showServicesLoadBalancer(cfg, &buf, true)
+
+	case "services-load-balancer-agents":
+		s.showServicesLoadBalancerAgents(&buf)
+
 	case "dhcp-relay":
 		// #1043 Phase 4: case body extracted to server_show_dhcp_lldp_snmp.go
 		s.showDHCPRelay(cfg, &buf)

@@ -43,6 +43,7 @@ pub(in crate::afxdp) use embedded_icmp::restamp_embedded_fabric_redirect;
 pub(in crate::afxdp) mod filter;
 mod flow_cache_hit;
 mod flow_cache_seed;
+mod lb_stage;
 mod flowless_verdict;
 pub(in crate::afxdp) mod frag_assoc;
 mod hit_policy;
@@ -2821,6 +2822,49 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         crate::session::PMechDirectoryProbe::Live { .. }
                         | crate::session::PMechDirectoryProbe::Absent => {}
                     }
+                }
+                // ── Maglev L4 Load Balancer (#19580) ──────────────────
+                // Single relaxed atomic gate: zero overhead when 0 VIPs
+                // are configured. Runs only for non-fragmented, non-held,
+                // non-injected packets that passed pre-screen filter and
+                // SYN-cookie checks.
+                if worker_ctx
+                    .forwarding
+                    .lb
+                    .as_ref()
+                    .is_some_and(|lb| lb.has_vips())
+                    && !input_filter_denied_before_screens
+                    && deferred_syn_cookie_challenge.is_none()
+                    && !parsed_l3_info.is_any_frag
+                    && !overlap_skip_cache_9950
+                    && !is_injected
+                    && !pass.held_pass
+                    && let Some(flow) = flow.as_ref()
+                    && lb_stage::stage_lb_intercept(
+                        &mut binding.flow.lb_flow_cache,
+                        &mut binding.scratch,
+                        &mut binding.neigh_probe_budget,
+                        &mut binding.resolver_enqueue_throttle,
+                        &mut binding.tx_pipeline,
+                        binding_index,
+                        worker_id as usize,
+                        desc,
+                        raw_frame,
+                        &mut owned_packet_frame,
+                        &mut overlap_admission_9950,
+                        meta,
+                        flow,
+                        ingress_zone_override,
+                        fabric_arrival_zone,
+                        tunnel_outer_filter_accepted,
+                        now_ns,
+                        now_secs,
+                        &batch_ha,
+                        telemetry.counters,
+                        worker_ctx,
+                    )
+                {
+                    continue;
                 }
                 // ── Flow cache fast path (#1327 Step 1) ────────────────
                 // Extracted to poll_descriptor/flow_cache_hit.rs. The

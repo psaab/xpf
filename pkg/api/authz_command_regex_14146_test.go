@@ -175,8 +175,17 @@ func TestNoCommandExemptSetIsExactlyTheOtherFamily14146(t *testing.T) {
 			t.Errorf("route %q is exempt for a restricted class but is not /health, /metrics, a status probe, or config-mode; a read route must fail closed, not be exempted (#14146/#15077)", route)
 		}
 	}
+	// #19580: machine-to-machine health-agent lease/sync mutations have no CLI
+	// operational twin and are intentionally NOT in restNoCommandExempt14146
+	// (restricted classes with operational regexes fail closed; unrestricted
+	// PermConfig principals / superusers authorize normally).
+	lbHealthAgentNoTwin19580 := map[string]bool{
+		"PUT /api/v1/lb/agents/{name}":                           true,
+		"DELETE /api/v1/lb/agents/{name}":                        true,
+		"POST /api/v1/lb/agents/{name}/vips/{vip}/backends:sync": true,
+	}
 	for route := range restRoutesNoCommand {
-		if restNoCommandExempt14146[route] || isRequestDecodedRoute9952(route) {
+		if restNoCommandExempt14146[route] || isRequestDecodedRoute9952(route) || lbHealthAgentNoTwin19580[route] {
 			continue
 		}
 		found := false

@@ -1198,6 +1198,7 @@ fn run_stage_seeded(
     let entry_for_session = entry.clone();
     let mut flow_state = WorkerFlowCacheState {
         flow_cache: FlowCache::new(),
+        lb_flow_cache: crate::lb::WorkerLbFlowCache::default(),
     };
     flow_state.flow_cache.insert(entry);
     flow_state.flow_cache.held_compare_only = seed.held_compare_only;

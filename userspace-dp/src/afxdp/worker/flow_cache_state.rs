@@ -32,4 +32,5 @@ use super::*;
 /// standalone `FlowCache::new()` is reserved for tests without a binding.
 pub(crate) struct WorkerFlowCacheState {
     pub(crate) flow_cache: FlowCache,
+    pub(crate) lb_flow_cache: crate::lb::WorkerLbFlowCache,
 }

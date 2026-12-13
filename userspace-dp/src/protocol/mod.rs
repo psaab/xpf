@@ -34,6 +34,7 @@
 mod binding;
 mod control;
 mod cos;
+mod lb;
 mod nat;
 mod pmech;
 mod resolution;
@@ -60,6 +61,7 @@ pub(crate) use binding::*;
 pub(crate) use session_export::*;
 pub(crate) use control::*;
 pub(crate) use cos::*;
+pub(crate) use lb::*;
 pub(crate) use nat::*;
 pub(crate) use resolution::*;
 pub(crate) use security::*;

@@ -77,6 +77,19 @@ func (c *CLI) handleShowServices(args []string) error {
 		// #2691 P2: Surface A (router/interface-address) DDNS status.
 		detail := len(args) >= 2 && args[1] == "detail"
 		return c.showServicesDynamicDNS(detail)
+	case "load-balancer":
+		rest := args[1:]
+		if len(rest) == 0 {
+			return c.showServicesLoadBalancer(false)
+		}
+		switch rest[0] {
+		case "summary":
+			return c.showServicesLoadBalancer(true)
+		case "agents":
+			return c.showServicesLoadBalancerAgents()
+		default:
+			return fmt.Errorf("unknown load-balancer target: %s (expected `summary` or `agents`)", rest[0])
+		}
 	default:
 		return fmt.Errorf("unknown services target: %s", args[0])
 	}

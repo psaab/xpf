@@ -48,6 +48,7 @@ fn setup_flow_and_session(
     };
     let mut flow_state = WorkerFlowCacheState {
         flow_cache: FlowCache::new(),
+        lb_flow_cache: crate::lb::WorkerLbFlowCache::default(),
     };
     flow_state.flow_cache.insert(entry);
     (flow_state, sessions, flow)

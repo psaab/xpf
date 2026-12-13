@@ -234,6 +234,22 @@ func (s *Server) authorizeRESTConfigLoad(r *http.Request, cfg *config.Config, p 
 // its handler uses; a wider gate-only struct would turn an unknown field with
 // the wrong JSON type into a gate/handler disagreement (#10306).
 func (s *Server) authorizeRESTConfigMutation(r *http.Request, cfg *config.Config, p authz.Principal) error {
+	// #19580: LB health-agent mutations carry PermConfig; enforce a restricted
+	// login class's `*-configuration` regexes against `services load-balancer`
+	// so `deny-configuration` / `allow-configuration` cannot be bypassed.
+	if lbLine, isLB := lbConfigMutationLine(r.Method, r.URL.Path); isLB {
+		if p.Class == "" || p.Superuser {
+			return nil
+		}
+		restricted, err := restConfigClassRestricted(cfg, p.Class)
+		if err != nil {
+			return err
+		}
+		if !restricted {
+			return nil
+		}
+		return config.AuthorizeConfigMutation(cfg, p.Class, nil, lbLine)
+	}
 	route, gated := restConfigMutationRoutes[r.Method+" "+r.URL.Path]
 	if !gated || p.Class == "" {
 		return nil

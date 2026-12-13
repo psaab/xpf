@@ -32,6 +32,7 @@ mod filter;
 mod hot_hash_seed;
 mod io_uring_write;
 mod ip_proto;
+mod lb;
 mod nat;
 mod fragment_assoc;
 mod fragment_overlap;

@@ -76,6 +76,9 @@ func (m *Manager) syncSnapshotLocked() error {
 			!m.applySnapshotOutcomeUnknown && m.partialOutcomeUnknown == 0 {
 			m.notifyPolicySnapshotCommitterLocked(m.lastSnapshot.Generation)
 		}
+		if m.lbSyncPending && m.lastLBSync != nil {
+			m.replayCachedLBLocked()
+		}
 		return nil
 	}
 	// #8597 K82: the catch-up below presupposes the helper is holding a snapshot

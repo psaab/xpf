@@ -1,0 +1,710 @@
+package lb
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/netip"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/psaab/xpf/pkg/config"
+)
+
+const (
+	// DefaultAgentTTLSeconds is applied when an agent registers without specifying a TTL.
+	DefaultAgentTTLSeconds = 30
+	// MaxAgentTTLSeconds bounds lease duration to avoid Duration overflow.
+	MaxAgentTTLSeconds = 86400
+	// MaxAgents caps concurrent registered health agents to prevent memory DoS.
+	MaxAgents = 64
+	// MaxBackendsPerVIP caps per-agent backends pushed for a single VIP.
+	MaxBackendsPerVIP = 1024
+	// MaxAgentNameLen caps agent identifier length.
+	MaxAgentNameLen = 128
+
+	leaseSweepInterval = 1 * time.Second
+)
+
+// PushFunc delivers the compiled effective LB program to the dataplane.
+type PushFunc func(Program) error
+
+// StatsFunc reads live dataplane counters from userspace-dp.
+type StatsFunc func() (*DataplaneStats, error)
+
+// IfIndexResolver resolves an optional configured interface name to a Linux ifindex.
+type IfIndexResolver func(ifname string) int32
+
+type agentEntry struct {
+	ttl      time.Duration
+	deadline time.Time // zero means no TTL expiry
+	backends map[string][]agentBackendSpec
+}
+
+type agentBackendSpec struct {
+	Address    string
+	Weight     uint16
+	TargetPort uint16
+	MAC        string
+	Interface  string
+}
+
+// ValidateAgentName enforces a strict identifier charset `^[A-Za-z0-9._-]{1,128}$`
+// and rejects path-traversal segments `.` and `..` as well as surrounding whitespace.
+func ValidateAgentName(name string) error {
+	if len(name) == 0 || len(name) > MaxAgentNameLen {
+		return fmt.Errorf("agent name must be 1..%d characters", MaxAgentNameLen)
+	}
+	if name == "." || name == ".." {
+		return fmt.Errorf("invalid agent name %q", name)
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		ok := (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == '-'
+		if !ok {
+			return fmt.Errorf("agent name %q contains invalid character %q", name, c)
+		}
+	}
+	return nil
+}
+
+// Manager coordinates committed `services load-balancer` VIP definitions,
+// static backend seeds, and TTL-leased external health-agent backend sets.
+//
+// When one or more live health agents have synced backends for a VIP, their
+// merged backend set governs that VIP (preserving static seed metadata such as
+// target-port or static MAC when omitted by the agent). When all health agents
+// for a VIP expire or unregister, the VIP cleanly falls back to its configured
+// static backend seeds so a dead health agent fails safe rather than blackholing
+// traffic.
+//
+// Lock ordering: `pushMu` serializes dataplane `pushFn` calls outside `mu` so
+// concurrent mutations never push out-of-order programs and `lastDigest` is
+// committed ONLY after `pushFn` succeeds. `ifIndexResolve` is always invoked
+// outside `mu`.
+type Manager struct {
+	mu             sync.Mutex
+	pushMu         sync.Mutex
+	cfg            *config.LoadBalancerConfig
+	agents         map[string]*agentEntry
+	pushFn         PushFunc
+	statsFn        StatsFunc
+	ifIndexResolve IfIndexResolver
+	lastDigest     string
+	syncPending    bool
+	nowFn          func() time.Time
+
+	stopCh  chan struct{}
+	stopped chan struct{}
+	started bool
+}
+
+// New creates a new load-balancer manager.
+func New(pushFn PushFunc, statsFn StatsFunc) *Manager {
+	return &Manager{
+		agents:  make(map[string]*agentEntry),
+		pushFn:  pushFn,
+		statsFn: statsFn,
+		nowFn:   time.Now,
+	}
+}
+
+// SetIfIndexResolver configures optional interface-name -> ifindex resolution.
+func (m *Manager) SetIfIndexResolver(fn IfIndexResolver) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ifIndexResolve = fn
+}
+
+// Start begins the background health-agent lease expiry loop.
+func (m *Manager) Start(ctx context.Context) {
+	m.mu.Lock()
+	if m.started {
+		m.mu.Unlock()
+		return
+	}
+	m.started = true
+	m.stopCh = make(chan struct{})
+	m.stopped = make(chan struct{})
+	stopCh := m.stopCh
+	stopped := m.stopped
+	m.mu.Unlock()
+
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(leaseSweepInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				m.ExpireAt(m.now())
+			}
+		}
+	}()
+}
+
+// Stop halts the background lease expiry loop and waits for exit.
+func (m *Manager) Stop() {
+	m.mu.Lock()
+	if !m.started {
+		m.mu.Unlock()
+		return
+	}
+	stopCh := m.stopCh
+	stopped := m.stopped
+	m.started = false
+	m.mu.Unlock()
+
+	close(stopCh)
+	<-stopped
+}
+
+func (m *Manager) now() time.Time {
+	if m.nowFn != nil {
+		return m.nowFn()
+	}
+	return time.Now()
+}
+
+// SetConfig updates committed VIP definitions from config commit and pushes
+// the effective program to the dataplane if changed.
+func (m *Manager) SetConfig(cfg *config.LoadBalancerConfig) error {
+	m.mu.Lock()
+	m.cfg = cloneConfig(cfg)
+	// Prune agent entries for VIPs that were deleted from config.
+	if m.cfg == nil || len(m.cfg.VIPs) == 0 {
+		for _, a := range m.agents {
+			clear(a.backends)
+		}
+	} else {
+		for _, a := range m.agents {
+			for vipName := range a.backends {
+				if _, ok := m.cfg.VIPs[vipName]; !ok {
+					delete(a.backends, vipName)
+				}
+			}
+		}
+	}
+	m.mu.Unlock()
+
+	return m.syncProgram(false)
+}
+
+// ForceSync pushes the current effective program unconditionally (e.g., after
+// userspace-dp helper restart/reconcile).
+func (m *Manager) ForceSync() error {
+	return m.syncProgram(true)
+}
+
+// RegisterAgent creates or refreshes a health agent's TTL lease.
+// If ttlSeconds == 0, DefaultAgentTTLSeconds is used; negative or oversized TTL is rejected.
+func (m *Manager) RegisterAgent(name string, ttlSeconds int) error {
+	if err := ValidateAgentName(name); err != nil {
+		return err
+	}
+	if ttlSeconds < 0 || ttlSeconds > MaxAgentTTLSeconds {
+		return fmt.Errorf("ttl_seconds must be in 0..%d", MaxAgentTTLSeconds)
+	}
+	if ttlSeconds == 0 {
+		ttlSeconds = DefaultAgentTTLSeconds
+	}
+	now := m.now()
+
+	m.mu.Lock()
+	a := m.agents[name]
+	if a == nil {
+		if len(m.agents) >= MaxAgents {
+			m.mu.Unlock()
+			return fmt.Errorf("maximum number of load-balancer health agents (%d) reached", MaxAgents)
+		}
+		a = &agentEntry{backends: make(map[string][]agentBackendSpec)}
+		m.agents[name] = a
+	}
+	a.ttl = time.Duration(ttlSeconds) * time.Second
+	a.deadline = now.Add(a.ttl)
+	m.mu.Unlock()
+	return nil
+}
+
+// UnregisterAgent withdraws an agent and everything it pushed, falling back
+// any affected VIPs to static seeds or other live agents.
+func (m *Manager) UnregisterAgent(name string) error {
+	if err := ValidateAgentName(name); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if _, ok := m.agents[name]; !ok {
+		m.mu.Unlock()
+		return &AgentNotFoundError{Agent: name}
+	}
+	delete(m.agents, name)
+	m.mu.Unlock()
+
+	return m.syncProgram(false)
+}
+
+// SyncBackends declaratively replaces one agent's backend list for one VIP.
+// An empty slice withdraws this agent's backends for that VIP. Any valid sync
+// refreshes the agent's lease deadline.
+func (m *Manager) SyncBackends(agentName, vipName string, backends []BackendInput) error {
+	if err := ValidateAgentName(agentName); err != nil {
+		return err
+	}
+	if len(backends) > MaxBackendsPerVIP {
+		return fmt.Errorf("too many backends (%d > max %d)", len(backends), MaxBackendsPerVIP)
+	}
+	now := m.now()
+
+	m.mu.Lock()
+	a := m.agents[agentName]
+	if a == nil {
+		m.mu.Unlock()
+		return &AgentNotFoundError{Agent: agentName}
+	}
+	if !a.deadline.IsZero() && now.After(a.deadline) {
+		delete(m.agents, agentName)
+		m.syncPending = true
+		m.mu.Unlock()
+		_ = m.syncProgram(false)
+		return &AgentNotFoundError{Agent: agentName}
+	}
+	if m.cfg == nil || m.cfg.VIPs == nil {
+		m.mu.Unlock()
+		return &VIPNotFoundError{VIP: vipName}
+	}
+	vip, ok := m.cfg.VIPs[vipName]
+	if !ok {
+		m.mu.Unlock()
+		return &VIPNotFoundError{VIP: vipName}
+	}
+	vipAddr, err := netip.ParseAddr(vip.Address)
+	if err != nil {
+		m.mu.Unlock()
+		return fmt.Errorf("invalid VIP %q address %q: %w", vipName, vip.Address, err)
+	}
+	vipAddr = vipAddr.Unmap()
+
+	// Index static seeds so an agent omitting optional target-port/MAC/interface inherits them.
+	seedByAddr := make(map[string]*config.LoadBalancerBackend, len(vip.Backends))
+	for _, sb := range vip.Backends {
+		seedByAddr[sb.Address] = sb
+	}
+
+	entries := make([]agentBackendSpec, 0, len(backends))
+	for _, b := range backends {
+		addr, err := netip.ParseAddr(strings.TrimSpace(b.Address))
+		if err != nil {
+			m.mu.Unlock()
+			return fmt.Errorf("backend %q is not a valid IP address", b.Address)
+		}
+		if addr.Zone() != "" {
+			m.mu.Unlock()
+			return fmt.Errorf("backend %q must not carry a zone", b.Address)
+		}
+		addr = addr.Unmap()
+		if addr.Is4() != vipAddr.Is4() {
+			m.mu.Unlock()
+			return fmt.Errorf("backend %q (%s) does not match vip %q (%s)",
+				b.Address, familyName(addr), vipName, familyName(vipAddr))
+		}
+		mac := strings.TrimSpace(b.MAC)
+		if mac != "" {
+			hw, err := net.ParseMAC(mac)
+			if err != nil || len(hw) != 6 {
+				m.mu.Unlock()
+				return fmt.Errorf("backend %q has invalid MAC %q", b.Address, b.MAC)
+			}
+			mac = hw.String()
+		}
+		weight := b.Weight
+		if b.Drain {
+			weight = 0
+		}
+		tp := b.TargetPort
+		var iface string
+		if seed := seedByAddr[addr.String()]; seed != nil {
+			if tp == 0 {
+				tp = uint16(seed.TargetPort)
+			}
+			if mac == "" {
+				mac = seed.MAC
+			}
+			iface = seed.Interface
+		}
+		entries = append(entries, agentBackendSpec{
+			Address:    addr.String(),
+			Weight:     weight,
+			TargetPort: tp,
+			MAC:        mac,
+			Interface:  iface,
+		})
+	}
+
+	if len(entries) == 0 {
+		delete(a.backends, vipName)
+	} else {
+		a.backends[vipName] = entries
+	}
+	if a.ttl > 0 {
+		a.deadline = now.Add(a.ttl)
+	}
+	m.mu.Unlock()
+
+	return m.syncProgram(false)
+}
+
+// ExpireAt withdraws all health agents whose lease deadline is before `now`,
+// falling back affected VIPs cleanly to static backend seeds. Also retries any
+// previously failed expiry push. Returns the number of expired agents.
+func (m *Manager) ExpireAt(now time.Time) int {
+	m.mu.Lock()
+	expired := 0
+	for name, a := range m.agents {
+		if !a.deadline.IsZero() && now.After(a.deadline) {
+			delete(m.agents, name)
+			expired++
+		}
+	}
+	if expired > 0 {
+		m.syncPending = true
+	}
+	needSync := m.syncPending
+	m.mu.Unlock()
+
+	if needSync {
+		_ = m.syncProgram(false)
+	}
+	return expired
+}
+
+// Agents returns a sorted snapshot of registered health agents.
+func (m *Manager) Agents() []AgentInfo {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]AgentInfo, 0, len(m.agents))
+	for name, a := range m.agents {
+		info := AgentInfo{
+			Name:       name,
+			TTLSeconds: int(a.ttl.Seconds()),
+			VIPs:       len(a.backends),
+		}
+		if !a.deadline.IsZero() {
+			info.ExpiresAt = a.deadline.UTC().Format(time.RFC3339)
+		}
+		for _, bes := range a.backends {
+			info.Backends += len(bes)
+		}
+		out = append(out, info)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// EffectiveProgram returns a pure snapshot of the currently effective LB program
+// without mutating digest state or holding `m.mu` across ifindex resolution.
+func (m *Manager) EffectiveProgram() Program {
+	prog, _ := m.snapshotEffectiveProgram()
+	return prog
+}
+
+// State returns the full observability snapshot combining configured VIPs,
+// effective backends, agent count, and live dataplane counters.
+func (m *Manager) State() StateSnapshot {
+	prog, sources := m.snapshotEffectiveProgram()
+	m.mu.Lock()
+	agentCount := len(m.agents)
+	statsFn := m.statsFn
+	m.mu.Unlock()
+
+	var dpStats *DataplaneStats
+	statsOK := true
+	if statsFn != nil {
+		if s, err := statsFn(); err == nil {
+			dpStats = s
+		} else {
+			statsOK = false
+		}
+	}
+
+	type counterKey struct {
+		vip     string
+		backend string
+	}
+	dpCounters := make(map[counterKey]DataplaneBackendStat)
+	var dnatActive uint64
+	if dpStats != nil {
+		dnatActive = dpStats.DNATSessionsActive
+		for _, vs := range dpStats.VIPs {
+			for _, bs := range vs.Backends {
+				dpCounters[counterKey{vip: vs.Name, backend: bs.Address}] = bs
+			}
+		}
+	}
+
+	snap := StateSnapshot{
+		Enabled:            len(prog.VIPs) > 0,
+		DataplaneStatsOK:   statsOK,
+		DNATSessionsActive: dnatActive,
+		AgentsActive:       agentCount,
+		VIPs:               make([]VIPState, 0, len(prog.VIPs)),
+	}
+	for _, pv := range prog.VIPs {
+		vs := VIPState{
+			Name:            pv.Name,
+			Address:         pv.Address,
+			Protocol:        pv.Protocol,
+			Port:            pv.Port,
+			Mode:            pv.Mode,
+			EncapSource:     pv.EncapSource,
+			SNATSource:      pv.SNATSource,
+			RedundancyGroup: int(pv.RedundancyGroup),
+			Source:          sources[pv.Name],
+			Backends:        make([]BackendState, 0, len(pv.Backends)),
+		}
+		for _, pb := range pv.Backends {
+			st := dpCounters[counterKey{vip: pv.Name, backend: pb.Address}]
+			vs.Backends = append(vs.Backends, BackendState{
+				Address:     pb.Address,
+				Weight:      pb.Weight,
+				TargetPort:  pb.TargetPort,
+				Drained:     pb.Weight == 0,
+				Packets:     st.Packets,
+				Bytes:       st.Bytes,
+				Connections: st.Connections,
+			})
+		}
+		snap.VIPs = append(snap.VIPs, vs)
+	}
+	return snap
+}
+
+// syncProgram serializes dataplane pushes under `pushMu`, resolves interface
+// indexes outside `mu`, and updates `lastDigest` ONLY after `pushFn` succeeds.
+func (m *Manager) syncProgram(force bool) error {
+	m.pushMu.Lock()
+	defer m.pushMu.Unlock()
+
+	prog, _ := m.snapshotEffectiveProgram()
+	digest := programDigest(prog)
+
+	m.mu.Lock()
+	pushFn := m.pushFn
+	changed := force || digest != m.lastDigest
+	m.mu.Unlock()
+
+	if !changed {
+		m.mu.Lock()
+		m.syncPending = false
+		m.mu.Unlock()
+		return nil
+	}
+	if pushFn != nil {
+		if err := pushFn(prog); err != nil {
+			m.mu.Lock()
+			m.syncPending = true
+			m.mu.Unlock()
+			return &DataplanePushError{Err: err}
+		}
+	}
+
+	m.mu.Lock()
+	m.lastDigest = digest
+	m.syncPending = false
+	m.mu.Unlock()
+	return nil
+}
+
+// snapshotEffectiveProgram builds the current Program purely (no mutation of
+// lastDigest) and resolves any configured backend interface names OUTSIDE m.mu.
+func (m *Manager) snapshotEffectiveProgram() (Program, map[string]string) {
+	m.mu.Lock()
+	cfgCopy := cloneConfig(m.cfg)
+	agentCopies := make(map[string]map[string][]agentBackendSpec, len(m.agents))
+	ifaceSet := make(map[string]struct{})
+	for name, a := range m.agents {
+		mcopy := make(map[string][]agentBackendSpec, len(a.backends))
+		for vipName, bes := range a.backends {
+			bcopy := append([]agentBackendSpec(nil), bes...)
+			for _, b := range bcopy {
+				if b.Interface != "" {
+					ifaceSet[b.Interface] = struct{}{}
+				}
+			}
+			mcopy[vipName] = bcopy
+		}
+		agentCopies[name] = mcopy
+	}
+	if cfgCopy != nil {
+		for _, v := range cfgCopy.VIPs {
+			if v == nil {
+				continue
+			}
+			for _, b := range v.Backends {
+				if b != nil && b.Interface != "" {
+					ifaceSet[b.Interface] = struct{}{}
+				}
+			}
+		}
+	}
+	resolver := m.ifIndexResolve
+	m.mu.Unlock()
+
+	// Resolve Linux ifindexes outside m.mu so netlink calls never block LB state locks.
+	ifIndexes := make(map[string]int32, len(ifaceSet))
+	if resolver != nil {
+		for iface := range ifaceSet {
+			ifIndexes[iface] = resolver(iface)
+		}
+	}
+
+	return buildProgramPure(cfgCopy, agentCopies, ifIndexes)
+}
+
+func buildProgramPure(
+	cfg *config.LoadBalancerConfig,
+	agents map[string]map[string][]agentBackendSpec,
+	ifIndexes map[string]int32,
+) (Program, map[string]string) {
+	sources := make(map[string]string)
+	if cfg == nil || len(cfg.VIPs) == 0 {
+		return Program{}, sources
+	}
+
+	vipNames := make([]string, 0, len(cfg.VIPs))
+	for name := range cfg.VIPs {
+		vipNames = append(vipNames, name)
+	}
+	sort.Strings(vipNames)
+
+	prog := Program{
+		VIPs: make([]ProgramVIP, 0, len(vipNames)),
+	}
+	for _, name := range vipNames {
+		vip := cfg.VIPs[name]
+		if vip == nil || vip.Address == "" || vip.Protocol == "" || vip.Port < 1 || vip.Port > 65535 {
+			continue
+		}
+		merged, src := effectiveBackendsForVIPPure(name, vip, agents, ifIndexes)
+		sources[name] = src
+		prog.VIPs = append(prog.VIPs, ProgramVIP{
+			Name:            vip.Name,
+			Address:         vip.Address,
+			Protocol:        vip.Protocol,
+			Port:            uint16(vip.Port),
+			Mode:            vip.Mode,
+			EncapSource:     vip.EncapSource,
+			SNATSource:      vip.SNATSource,
+			RedundancyGroup: int32(vip.RedundancyGroup),
+			Backends:        merged,
+		})
+	}
+	return prog, sources
+}
+
+func effectiveBackendsForVIPPure(
+	vipName string,
+	vip *config.LoadBalancerVIP,
+	agents map[string]map[string][]agentBackendSpec,
+	ifIndexes map[string]int32,
+) ([]ProgramBackend, string) {
+	var fromAgents []ProgramBackend
+	for _, aBackends := range agents {
+		if bes := aBackends[vipName]; len(bes) > 0 {
+			for _, b := range bes {
+				fromAgents = append(fromAgents, ProgramBackend{
+					Address:       b.Address,
+					Weight:        b.Weight,
+					TargetPort:    b.TargetPort,
+					MAC:           b.MAC,
+					EgressIfIndex: ifIndexes[b.Interface],
+				})
+			}
+		}
+	}
+	if len(fromAgents) > 0 {
+		sort.Slice(fromAgents, func(i, j int) bool {
+			ai, _ := netip.ParseAddr(fromAgents[i].Address)
+			aj, _ := netip.ParseAddr(fromAgents[j].Address)
+			if ai != aj {
+				return ai.Less(aj)
+			}
+			return fromAgents[i].Weight < fromAgents[j].Weight
+		})
+		deduped := make([]ProgramBackend, 0, len(fromAgents))
+		seen := make(map[string]struct{}, len(fromAgents))
+		for _, b := range fromAgents {
+			if _, dup := seen[b.Address]; dup {
+				continue
+			}
+			seen[b.Address] = struct{}{}
+			deduped = append(deduped, b)
+		}
+		return deduped, "health-agent"
+	}
+
+	if len(vip.Backends) == 0 {
+		return nil, "empty"
+	}
+	out := make([]ProgramBackend, 0, len(vip.Backends))
+	for _, b := range vip.Backends {
+		out = append(out, ProgramBackend{
+			Address:       b.Address,
+			Weight:        b.EffectiveWeight(),
+			TargetPort:    uint16(b.TargetPort),
+			MAC:           b.MAC,
+			EgressIfIndex: ifIndexes[b.Interface],
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ai, _ := netip.ParseAddr(out[i].Address)
+		aj, _ := netip.ParseAddr(out[j].Address)
+		return ai.Less(aj)
+	})
+	return out, "static-seed"
+}
+
+func programDigest(p Program) string {
+	b, _ := json.Marshal(p)
+	return string(b)
+}
+
+func familyName(a netip.Addr) string {
+	if a.Is4() {
+		return "IPv4"
+	}
+	return "IPv6"
+}
+
+func cloneConfig(cfg *config.LoadBalancerConfig) *config.LoadBalancerConfig {
+	if cfg == nil {
+		return nil
+	}
+	out := &config.LoadBalancerConfig{
+		VIPs: make(map[string]*config.LoadBalancerVIP, len(cfg.VIPs)),
+	}
+	for k, v := range cfg.VIPs {
+		if v == nil {
+			continue
+		}
+		vc := *v
+		if len(v.Backends) > 0 {
+			vc.Backends = make([]*config.LoadBalancerBackend, len(v.Backends))
+			for i, b := range v.Backends {
+				bc := *b
+				vc.Backends[i] = &bc
+			}
+		}
+		out.VIPs[k] = &vc
+	}
+	return out
+}

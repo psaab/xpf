@@ -604,6 +604,10 @@ func (m *Manager) ensureProcessLocked(cfg config.UserspaceConfig) (retErr error)
 				m.bringUpGen = 0
 				m.clearBringUpRetryTimerLocked()
 				m.notifyHelperSupervisorLocked()
+				if m.lastLBSync != nil {
+					m.lbSyncPending = true
+					m.replayCachedLBLocked()
+				}
 				return nil
 			}
 		}

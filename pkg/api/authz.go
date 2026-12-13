@@ -154,6 +154,8 @@ var restReadPermissions = map[string]config.LoginClassPermission{
 	"GET /api/v1/statistics/interfaces":              config.PermView,
 	"GET /api/v1/statistics/zones":                   config.PermView,
 	"GET /api/v1/services/flow-exporters":            config.PermView,
+	"GET /api/v1/state/lb":                           config.PermView,
+	"GET /api/v1/state/lb/agents":                    config.PermView,
 	"GET /api/v1/security/events":                    config.PermView,
 	"GET /api/v1/security/ipsec/sa":                  config.PermView,
 	// #11674: same policy-reconnaissance class gate as gRPC MatchPolicies
@@ -213,6 +215,11 @@ var restMutationPermissions = map[string]config.LoginClassPermission{
 	// Destructive maintenance (reboot / halt) plus the config-lock recovery
 	// verb, folded up to the destructive floor — see the doc comment.
 	"POST /api/v1/system/action": config.PermMaint,
+
+	// Maglev L4 load-balancer health-agent lease & backend sync API (#19580).
+	"PUT /api/v1/lb/agents/{name}":                           config.PermConfig,
+	"DELETE /api/v1/lb/agents/{name}":                        config.PermConfig,
+	"POST /api/v1/lb/agents/{name}/vips/{vip}/backends:sync": config.PermConfig,
 }
 
 // Per-route ceilings on the request body the gate will hold buffered
@@ -330,6 +337,11 @@ var restMutationBodyLimits = map[string]int64{
 
 	// Destructive maintenance: an action verb and its options.
 	"POST /api/v1/system/action": mutationBodySmall,
+
+	// Maglev L4 load-balancer health-agent lease & backend sync API (#19580).
+	"PUT /api/v1/lb/agents/{name}":                           mutationBodySmall,
+	"DELETE /api/v1/lb/agents/{name}":                        mutationBodyNone,
+	"POST /api/v1/lb/agents/{name}/vips/{vip}/backends:sync": mutationBodyEdit,
 }
 
 // mutationBodyLimit returns the buffer ceiling for a guarded route.
@@ -1225,7 +1237,7 @@ func (s *Server) mutationAuthzGuard(next http.Handler) http.Handler {
 		// normalized first: cleaning can only widen what matches, and a
 		// non-canonical spelling of a guarded route must fail closed here
 		// rather than reach the mux's redirect.
-		route := r.Method + " " + normalizeRESTRoutePath(r.URL.Path)
+		route := canonicalMutationRouteKey(r.Method, r.URL.Path)
 		required, known := restMutationPermissions[route]
 		if !known {
 			// Missing policy is audited without attempting identity resolution.

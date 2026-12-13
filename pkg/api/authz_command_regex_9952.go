@@ -116,6 +116,8 @@ var restRouteCommand = map[string]string{
 	"GET /api/v1/config/history":                       "show system commit history",
 	"GET /api/v1/events/stream":                        "show log",
 	"GET /api/v1/logs/stream":                          "show log",
+	"GET /api/v1/state/lb":                             "show services load-balancer",
+	"GET /api/v1/state/lb/agents":                      "show services load-balancer agents",
 
 	// Clear and diagnostic endpoints — the class the issue's own matrix names.
 	"POST /api/v1/security/sessions/clear": "clear security flow session",
@@ -202,6 +204,11 @@ var restRoutesNoCommand = map[string]string{
 	"GET /api/v1/routing/ospf":            "no argument-free operational twin in the operational tree",
 	"GET /api/v1/system/buffers":          "no argument-free operational twin in the operational tree",
 	"GET /api/v1/services/flow-exporters": "no operational twin: REST-only observability surface (#2464)",
+
+	// Maglev L4 load-balancer external health-agent lease/sync mutations (#19580).
+	"PUT /api/v1/lb/agents/{name}":                           "external health-agent lease registration: no CLI operational twin (#19580)",
+	"DELETE /api/v1/lb/agents/{name}":                        "external health-agent lease withdrawal: no CLI operational twin (#19580)",
+	"POST /api/v1/lb/agents/{name}/vips/{vip}/backends:sync": "external health-agent backend sync: no CLI operational twin (#19580)",
 }
 
 // restNoCommandExempt14146 is the exhaustive set of restRoutesNoCommand routes
@@ -576,7 +583,7 @@ func canonicalRESTRoute14712(method, path string) string {
 	if method != http.MethodGet && isSafeHTTPMethod(method) {
 		return http.MethodGet + " " + normPath
 	}
-	return method + " " + normPath
+	return canonicalMutationRouteKey(method, path)
 }
 
 func isRequestDecodedRoute9952(route string) bool {

@@ -451,6 +451,7 @@ func (d *Daemon) applyTailReconcilesWithContext(ctx context.Context, cfg *config
 	// the committed policy set (preserving FAIL state across unrelated
 	// commits) and seed it with current probe results.
 	d.reconcileIPMon(cfg)
+	d.reconcileLB(cfg)
 
 	// 18. Refresh the DISPLAY sample of interface-monitor link state
 	// (#17132: display only; election debt is owned by pkg/cluster.Monitor).

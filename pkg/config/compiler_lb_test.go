@@ -1,0 +1,161 @@
+package config
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestCompileLoadBalancerVIPsAndValidation(t *testing.T) {
+	input := `
+services {
+	load-balancer {
+		vip web-dsr {
+			address 203.0.113.10;
+			protocol tcp;
+			port 443;
+			mode dsr-l2;
+			redundancy-group 1;
+			backend 10.0.1.11 {
+				weight 100;
+				mac 02:00:00:00:00:11;
+			}
+			backend 10.0.1.12 {
+				weight 200;
+				drain;
+			}
+		}
+		vip api-encap {
+			address 2001:db8:2::10;
+			protocol udp;
+			port 53;
+			mode dsr-encap;
+			encap-source 2001:db8:fe::1;
+			backend 2001:db8:be::11 {
+				weight 150;
+			}
+		}
+		vip app-dnat {
+			address 203.0.113.20;
+			protocol tcp;
+			port 80;
+			mode dnat;
+			snat-source 10.0.99.1;
+			backend 10.0.2.21 {
+				weight 100;
+				target-port 8080;
+			}
+		}
+	}
+}
+`
+	p := NewParser(input)
+	tree, errs := p.Parse()
+	if len(errs) > 0 {
+		t.Fatalf("parse errors: %v", errs)
+	}
+	if err := SchemaValidate(tree); err != nil {
+		t.Fatalf("SchemaValidate failed: %v", err)
+	}
+	cfg, err := CompileConfig(tree)
+	if err != nil {
+		t.Fatalf("CompileConfig failed: %v", err)
+	}
+	lb := cfg.Services.LoadBalancer
+	if lb == nil || len(lb.VIPs) != 3 {
+		t.Fatalf("expected 3 VIPs, got %+v", lb)
+	}
+
+	web := lb.VIPs["web-dsr"]
+	if web == nil || web.Address != "203.0.113.10" || web.Protocol != "tcp" || web.Port != 443 || web.Mode != "dsr-l2" || web.RedundancyGroup != 1 {
+		t.Fatalf("unexpected web-dsr VIP: %+v", web)
+	}
+	if len(web.Backends) != 2 {
+		t.Fatalf("expected 2 backends on web-dsr, got %d", len(web.Backends))
+	}
+	if web.Backends[0].EffectiveWeight() != 100 || web.Backends[0].MAC != "02:00:00:00:00:11" {
+		t.Fatalf("unexpected backend[0]: %+v", web.Backends[0])
+	}
+	if !web.Backends[1].Drain || web.Backends[1].EffectiveWeight() != 0 {
+		t.Fatalf("expected drained backend[1] with weight 0: %+v", web.Backends[1])
+	}
+
+	api := lb.VIPs["api-encap"]
+	if api == nil || api.Mode != "dsr-encap" || api.EncapSource != "2001:db8:fe::1" {
+		t.Fatalf("unexpected api-encap VIP: %+v", api)
+	}
+
+	dnat := lb.VIPs["app-dnat"]
+	if dnat == nil || dnat.Mode != "dnat" || dnat.SNATSource != "10.0.99.1" || dnat.Backends[0].TargetPort != 8080 {
+		t.Fatalf("unexpected app-dnat VIP: %+v", dnat)
+	}
+}
+
+func TestCompileLoadBalancerSetFormatAndRejectsInvalid(t *testing.T) {
+	tree := &ConfigTree{}
+	setLines := []string{
+		"services load-balancer vip web address 203.0.113.10",
+		"services load-balancer vip web protocol tcp",
+		"services load-balancer vip web port 80",
+		"services load-balancer vip web mode dnat",
+		"services load-balancer vip web backend 10.0.0.1 weight 100",
+		"services load-balancer vip web backend 10.0.0.1 target-port 8080",
+	}
+	for _, line := range setLines {
+		if err := tree.SetPath(strings.Fields(line)); err != nil {
+			t.Fatalf("SetPath(%q): %v", line, err)
+		}
+	}
+	if err := SchemaValidate(tree); err != nil {
+		t.Fatalf("SchemaValidate(set): %v", err)
+	}
+	cfg, err := CompileConfig(tree)
+	if err != nil {
+		t.Fatalf("CompileConfig(set): %v", err)
+	}
+	vip := cfg.Services.LoadBalancer.VIPs["web"]
+	if vip == nil || len(vip.Backends) != 1 || vip.Backends[0].TargetPort != 8080 {
+		t.Fatalf("unexpected compiled set VIP: %+v", vip)
+	}
+
+	// Reject family mismatch (IPv6 backend on IPv4 VIP).
+	badFamily := `
+services {
+	load-balancer {
+		vip bad {
+			address 203.0.113.10;
+			protocol tcp;
+			port 80;
+			backend 2001:db8::1 { weight 100; }
+		}
+	}
+}
+`
+	pt, errs := NewParser(badFamily).Parse()
+	if len(errs) > 0 {
+		t.Fatalf("parse badFamily: %v", errs)
+	}
+	if _, err := CompileConfig(pt); err == nil || !strings.Contains(err.Error(), "address family") {
+		t.Fatalf("expected family mismatch error, got %v", err)
+	}
+
+	// Reject dsr-encap without encap-source.
+	missingEncap := `
+services {
+	load-balancer {
+		vip bad {
+			address 203.0.113.10;
+			protocol tcp;
+			port 80;
+			mode dsr-encap;
+		}
+	}
+}
+`
+	pt2, errs := NewParser(missingEncap).Parse()
+	if len(errs) > 0 {
+		t.Fatalf("parse missingEncap: %v", errs)
+	}
+	if _, err := CompileConfig(pt2); err == nil || !strings.Contains(err.Error(), "encap-source") {
+		t.Fatalf("expected encap-source required error, got %v", err)
+	}
+}

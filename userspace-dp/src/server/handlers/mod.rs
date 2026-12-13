@@ -41,6 +41,7 @@ mod forwarding;
 mod ha;
 mod idle_leases;
 mod inject_packet;
+mod lb;
 mod neighbors;
 mod pcp;
 mod policy_list;
@@ -601,6 +602,8 @@ pub(crate) fn handle_stream(
                     response.error = error;
                 }
             },
+            "sync_lb" => lb::sync(&mut guard, request.lb_sync, &mut response),
+            "lb_stats" => lb::stats(&guard, &mut response),
             "apply_snapshot" => snapshot::apply(
                 &mut guard,
                 request.snapshot,

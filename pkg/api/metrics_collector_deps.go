@@ -14,6 +14,7 @@ import (
 	"github.com/psaab/xpf/pkg/flowexport"
 	"github.com/psaab/xpf/pkg/fwdstatus"
 	"github.com/psaab/xpf/pkg/ipmon"
+	"github.com/psaab/xpf/pkg/lb"
 	"github.com/psaab/xpf/pkg/logging"
 	"github.com/psaab/xpf/pkg/nicstats"
 	"github.com/psaab/xpf/pkg/pcp"
@@ -105,6 +106,7 @@ type collectorDeps struct {
 	flowExportLiveFeedMissesFn           func() uint64
 	neighborPhaseAgeFn                   func() map[string]float64
 	ipmonStatusFn                        func() []ipmon.PolicyStatus
+	lbStateFn                            func() lb.StateSnapshot
 	routeListenerMarksFn                 func() uint64
 	routeListenerRepublishesFn           func() uint64
 	ipmonActuationFailuresFn             func() uint64
@@ -201,13 +203,19 @@ func collectorDepsFromServer(srv *Server) collectorDeps {
 		flowExportLiveFeedMissesFn:           srv.flowExportLiveFeedMissesFn,
 		neighborPhaseAgeFn:                   srv.neighborPhaseAgeFn,
 		ipmonStatusFn:                        srv.ipmonStatusFn,
-		routeListenerMarksFn:                 srv.routeListenerMarksFn,
-		routeListenerRepublishesFn:           srv.routeListenerRepublishesFn,
-		ipmonActuationFailuresFn:             srv.ipmonActuationFailuresFn,
-		eventActionStatsFn:                   srv.eventActionStatsFn,
-		rpmPinFailedFn:                       srv.rpmPinFailedFn,
-		clusterRGMonitorFailuresFn:           srv.clusterRGMonitorFailuresFn,
-		clusterGARPBurstSendErrorsFn:         srv.clusterGARPBurstSendErrorsFn,
-		nicStatsFn:                           srv.nicStatsFn,
+		lbStateFn: func() func() lb.StateSnapshot {
+			if srv.lbMgr != nil {
+				return srv.lbMgr.State
+			}
+			return nil
+		}(),
+		routeListenerMarksFn:         srv.routeListenerMarksFn,
+		routeListenerRepublishesFn:   srv.routeListenerRepublishesFn,
+		ipmonActuationFailuresFn:     srv.ipmonActuationFailuresFn,
+		eventActionStatsFn:           srv.eventActionStatsFn,
+		rpmPinFailedFn:               srv.rpmPinFailedFn,
+		clusterRGMonitorFailuresFn:   srv.clusterRGMonitorFailuresFn,
+		clusterGARPBurstSendErrorsFn: srv.clusterGARPBurstSendErrorsFn,
+		nicStatsFn:                   srv.nicStatsFn,
 	}
 }

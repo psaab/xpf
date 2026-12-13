@@ -461,6 +461,7 @@ fn build_forwarding_state_with_policy_state_and_previous(
     // fail closed until a fresh kernel dump.
     if let Some(previous) = previous {
         state.ipsec_sa = previous.ipsec_sa.clone();
+        state.lb = previous.lb.clone();
     }
     // that the connected vecs + egress RG rows are final, so the
     // per-cache-hit destination-owner arm probes it instead of

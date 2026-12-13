@@ -210,6 +210,10 @@ type Manager struct {
 	// which counts CONFIG snapshots: one config can outlive many helper
 	// processes across a crash-restart, and one helper can serve many configs.
 	procGen uint64
+	// lastLBSync caches the most recent Maglev L4 LB program (#19580) so helper
+	// startup and crash-recovery respawns automatically replay it. Guarded by mu.
+	lastLBSync    *LBSyncRequest
+	lbSyncPending bool
 	// sessionInventoryDebtGen is the helper process generation whose complete
 	// peer-owned session inventory has not yet been replayed. A helper restart
 	// starts with an empty table even when the cluster sync transport survives.

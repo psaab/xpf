@@ -292,6 +292,8 @@ const RAW_LOOKUP_CALLERS: &[(&str, &str, &str, usize, Class)] = &[
     ("afxdp/poll_descriptor/filter.rs", "routing_instance_local_delivery_expected", "lookup_forwarding_resolution", 1, Class::ReadOnly),
     ("afxdp/poll_descriptor/flowless_verdict.rs", "flowless_base_resolution", "lookup_forwarding_resolution_in_table_with_dynamic", 2, Class::Judged),
     ("afxdp/poll_descriptor/flowless_verdict.rs", "flowless_base_resolution", "lookup_forwarding_resolution_without_nat_local", 1, Class::Judged),
+    ("afxdp/poll_descriptor/lb_stage.rs", "resolve_lb_fib_in_domain", "lookup_forwarding_resolution_in_table_with_dynamic", 1, Class::Judged),
+    ("afxdp/poll_descriptor/lb_stage.rs", "resolve_lb_fib_in_domain", "lookup_forwarding_resolution_with_dynamic", 1, Class::Judged),
     ("afxdp/poll_descriptor/mod.rs", "poll_binding_process_descriptor_in_view", "lookup_forwarding_resolution", 1, Class::Judged),
     ("afxdp/poll_descriptor/mod.rs", "poll_binding_process_descriptor_in_view", "lookup_forwarding_resolution_for_nat_flow", 1, Class::Judged),
     ("afxdp/poll_descriptor/mod.rs", "poll_binding_process_descriptor_in_view", "lookup_forwarding_resolution_with_dynamic_for_flow", 1, Class::Judged),

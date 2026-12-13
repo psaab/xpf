@@ -3498,9 +3498,82 @@ fn wire_invariant_default_specimens() {
                 }],
                 remaining_ns: 300_000_000_000,
             }],
+            lb_sync: Some(LbSyncRequest {
+                vips: vec![LbVipWire {
+                    name: "web-v4".into(),
+                    address: "198.51.100.10".into(),
+                    protocol: "tcp".into(),
+                    port: 443,
+                    mode: "dnat".into(),
+                    encap_source: "10.0.0.1".into(),
+                    snat_source: "10.0.99.1".into(),
+                    redundancy_group: 1,
+                    backends: vec![LbBackendWire {
+                        address: "10.0.1.11".into(),
+                        weight: 100,
+                        target_port: 8443,
+                        mac: "02:aa:bb:cc:dd:11".into(),
+                        egress_ifindex: 5,
+                    }],
+                }],
+                table_size: 65537,
+            }),
             ..Default::default()
         }),
     );
+    let populated_lb_backend = LbBackendWire {
+        address: "10.0.1.11".into(),
+        weight: 100,
+        target_port: 8443,
+        mac: "02:aa:bb:cc:dd:11".into(),
+        egress_ifindex: 5,
+    };
+    let populated_lb_vip = LbVipWire {
+        name: "web-v4".into(),
+        address: "198.51.100.10".into(),
+        protocol: "tcp".into(),
+        port: 443,
+        mode: "dnat".into(),
+        encap_source: "10.0.0.1".into(),
+        snat_source: "10.0.99.1".into(),
+        redundancy_group: 1,
+        backends: vec![populated_lb_backend.clone()],
+    };
+    let populated_lb_backend_stat = LbBackendStatWire {
+        address: "10.0.1.11".into(),
+        weight: 100,
+        target_port: 8443,
+        packets: 100,
+        bytes: 12800,
+        connections: 4,
+    };
+    let populated_lb_vip_stat = LbVipStatWire {
+        name: "web-v4".into(),
+        address: "198.51.100.10".into(),
+        protocol: "tcp".into(),
+        port: 443,
+        mode: "dnat".into(),
+        backends: vec![populated_lb_backend_stat.clone()],
+    };
+    let populated_lb_stats = LbStatsWire {
+        vips: vec![populated_lb_vip_stat.clone()],
+        dnat_sessions_active: 4,
+    };
+    s.insert("lb_backend_wire".into(), dump(&populated_lb_backend));
+    s.insert("lb_vip_wire".into(), dump(&populated_lb_vip));
+    s.insert(
+        "lb_sync_request".into(),
+        dump(&LbSyncRequest {
+            vips: vec![populated_lb_vip],
+            table_size: 65537,
+        }),
+    );
+    s.insert(
+        "lb_backend_stat_wire".into(),
+        dump(&populated_lb_backend_stat),
+    );
+    s.insert("lb_vip_stat_wire".into(), dump(&populated_lb_vip_stat));
+    s.insert("lb_stats_wire".into(), dump(&populated_lb_stats));
     s.insert(
         "pcp_filter_wire".into(),
         dump(&PcpFilterWire {
@@ -3667,6 +3740,7 @@ fn wire_invariant_default_specimens() {
                 remaining_ns: 300_000_000_000,
             }],
             pcp_sync_imported: 1,
+            lb_stats: Some(populated_lb_stats),
             ..Default::default()
         }),
     );

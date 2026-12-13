@@ -889,6 +889,10 @@ var OperationalTree = map[string]*Node{
 			"dynamic-dns": {Desc: "Show Surface A (router/interface-address) dynamic-DNS status (#2691)", Children: map[string]*Node{
 				"detail": {Desc: "Show per-scope published Surface A DDNS records"},
 			}},
+			"load-balancer": {Desc: "Show Maglev L4 load-balancer VIPs, backends, and counters (#19580)", Children: map[string]*Node{
+				"summary": {Desc: "Show Maglev L4 load-balancer summary"},
+				"agents":  {Desc: "Show registered external load-balancer health agents"},
+			}},
 		}},
 		"interfaces": {Desc: "Show interface information", DynamicFn: func(cfg *config.Config) []string {
 			if cfg == nil || cfg.Interfaces.Interfaces == nil {

@@ -622,6 +622,11 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 			d.ipmon.Stop()
 		})
 	}
+	if d.lb != nil {
+		budget.runStep("lb-stop", shutdownIPMonStopCap, 0, func() {
+			d.lb.Stop()
+		})
+	}
 	if d.frr != nil {
 		d.clearClusterNull0Verifier19081()
 		frrBudget := budget.stepBudget(shutdownFRRStopCap, 0)

@@ -21,6 +21,7 @@ import (
 	"github.com/psaab/xpf/pkg/feeds"
 	"github.com/psaab/xpf/pkg/fwdstatus"
 	"github.com/psaab/xpf/pkg/ipmon"
+	"github.com/psaab/xpf/pkg/lb"
 	"github.com/psaab/xpf/pkg/lldp"
 	"github.com/psaab/xpf/pkg/logging"
 	"github.com/psaab/xpf/pkg/osident"
@@ -1023,6 +1024,18 @@ func (d *Daemon) Run(ctx context.Context) error {
 		shell.SetIPMonStatusFn(func() []ipmon.PolicyStatus {
 			if d.ipmon != nil {
 				return d.ipmon.Status()
+			}
+			return nil
+		})
+		shell.SetLBStateFn(func() lb.StateSnapshot {
+			if d.lb != nil {
+				return d.lb.State()
+			}
+			return lb.StateSnapshot{}
+		})
+		shell.SetLBAgentsFn(func() []lb.AgentInfo {
+			if d.lb != nil {
+				return d.lb.Agents()
 			}
 			return nil
 		})

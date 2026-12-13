@@ -997,6 +997,7 @@ type ServicesConfig struct {
 	FlowMonitoring            *FlowMonitoringConfig
 	RPM                       *RPMConfig
 	IPMonitoring              *IPMonitoringConfig // services ip-monitoring (#1827 PR-1b)
+	LoadBalancer              *LoadBalancerConfig // services load-balancer (#19580)
 	ApplicationIdentification bool                // DPI-based application detection
 }
 

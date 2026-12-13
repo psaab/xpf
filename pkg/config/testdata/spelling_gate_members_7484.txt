@@ -1226,6 +1226,18 @@ err (parent stanza does not compile)	services ip-monitoring policy <*> then pref
 err (parent stanza does not compile)	services ip-monitoring policy <*> then preferred-route route <*> preferred-metric
 err (parent stanza does not compile)	services ip-monitoring policy <*> then preferred-route routing-instance <*> route <*> next-hop
 err (parent stanza does not compile)	services ip-monitoring policy <*> then preferred-route routing-instance <*> route <*> preferred-metric
+COMPARED	services load-balancer vip <*> address
+flag (read, but value-less)	services load-balancer vip <*> backend <*> drain
+COMPARED	services load-balancer vip <*> backend <*> interface
+COMPARED	services load-balancer vip <*> backend <*> mac
+COMPARED	services load-balancer vip <*> backend <*> target-port
+COMPARED	services load-balancer vip <*> backend <*> weight
+COMPARED	services load-balancer vip <*> encap-source
+COMPARED	services load-balancer vip <*> mode
+COMPARED	services load-balancer vip <*> port
+COMPARED	services load-balancer vip <*> protocol
+COMPARED	services load-balancer vip <*> redundancy-group
+COMPARED	services load-balancer vip <*> snat-source
 err (parent stanza does not compile)	services rpm probe <*> test <*> destination-interface
 err (parent stanza does not compile)	services rpm probe <*> test <*> destination-port
 err (parent stanza does not compile)	services rpm probe <*> test <*> next-hop

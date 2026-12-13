@@ -33,6 +33,7 @@ import (
 	"github.com/psaab/xpf/pkg/hostinbound"
 	"github.com/psaab/xpf/pkg/ipmon"
 	"github.com/psaab/xpf/pkg/ipsec"
+	"github.com/psaab/xpf/pkg/lb"
 	"github.com/psaab/xpf/pkg/lldp"
 	"github.com/psaab/xpf/pkg/logging"
 	"github.com/psaab/xpf/pkg/natpoolalarm"
@@ -109,6 +110,8 @@ type CLI struct {
 	// `show services dynamic-dns [detail]`.
 	surfaceADDNSStatsFn  func() *ddnspkg.SurfaceAStats
 	surfaceADDNSStatusFn func() []ddnspkg.SurfaceAStatusView
+	lbStateFn            func() lb.StateSnapshot
+	lbAgentsFn           func() []lb.AgentInfo
 	// surfaceADDNSForceFn is the operator force-now / check-now verb for
 	// `request system dynamic-dns update|check` (#3276). It arms the Surface A
 	// force latch + nudges an immediate reconcile (force=true) or only nudges a
@@ -355,6 +358,18 @@ func (c *CLI) SetRPMResultsFn(fn func() []*rpm.ProbeResult) {
 // policy status (#1827).
 func (c *CLI) SetIPMonStatusFn(fn func() []ipmon.PolicyStatus) {
 	c.ipmonStatusFn = fn
+}
+
+// SetLBStateFn sets a callback for retrieving live Maglev L4 load-balancer
+// state for `show services load-balancer` (#19580).
+func (c *CLI) SetLBStateFn(fn func() lb.StateSnapshot) {
+	c.lbStateFn = fn
+}
+
+// SetLBAgentsFn sets a callback for retrieving registered load-balancer health
+// agents for `show services load-balancer agents` (#19580).
+func (c *CLI) SetLBAgentsFn(fn func() []lb.AgentInfo) {
+	c.lbAgentsFn = fn
 }
 
 // SetNATPoolAlarmsFn sets a callback for retrieving the active NAT

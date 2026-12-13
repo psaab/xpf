@@ -664,6 +664,10 @@ pub(in crate::afxdp) struct ForwardingState {
     /// ESP-in-UDP gate. The Arc is carried across forwarding rebuilds so a
     /// config apply cannot transiently empty the monitor's live table.
     pub(in crate::afxdp) ipsec_sa: std::sync::Arc<crate::afxdp::forwarding::IpsecSaStore>,
+    /// #19580: Shared Maglev L4 load-balancer engine owned by the coordinator
+    /// and carried across forwarding rebuilds so live backend syncs take effect
+    /// atomically via `ArcSwapOption` without rebuilding `ForwardingState`.
+    pub(in crate::afxdp) lb: Option<std::sync::Arc<crate::lb::LbEngine>>,
     /// Immutable bind-less IPsec selector fence compiled from the snapshot.
     /// Deliberately has no SA-state dependency: matching cleartext is dropped
     /// during both SA-up and SA-down windows.

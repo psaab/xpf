@@ -457,6 +457,8 @@ pub struct Coordinator {
     pub(in crate::afxdp) ha: HaState,
     pub(crate) cos: SharedCoSState,
     pub(crate) neighbors: NeighborManager,
+    /// #19580: Shared Maglev L4 load-balancer engine.
+    pub(crate) lb: Arc<crate::lb::LbEngine>,
     /// #7209: shared behind one `Arc` so a session-domain handle can hold the
     /// SAME manager the coordinator mutates through, rather than a snapshot of
     /// it. Every `SessionManager` method already takes `&self` — its maps are
@@ -759,6 +761,8 @@ impl Coordinator {
         let neighbors = NeighborManager::new();
         let mut forwarding = ForwardingState::default();
         forwarding.ipsec_sa = neighbors.ipsec_sa_monitor.store.clone();
+        let lb = Arc::new(crate::lb::LbEngine::new());
+        forwarding.lb = Some(lb.clone());
         let sessions = Arc::new(SessionManager::new());
         let workers = WorkerManager::new();
         #[cfg(test)]
@@ -807,6 +811,7 @@ impl Coordinator {
             ha,
             cos: SharedCoSState::new(),
             neighbors,
+            lb,
             sessions,
             forwarding,
             fabric_plan_replan_required: false,
@@ -1990,6 +1995,7 @@ impl Coordinator {
         self.forwarding = ForwardingState::default();
         // Re-attach the shared SA store: the default above drops it.
         self.forwarding.ipsec_sa = self.neighbors.ipsec_sa_monitor.store.clone();
+        self.forwarding.lb = Some(self.lb.clone());
         // #6592: reset BOTH halves before the single worker-visible publish.
         // `self.validation` was defaulted further down pre-#6592 — after the
         // old `shared_validation` / `ha.forwarding` stores — which was

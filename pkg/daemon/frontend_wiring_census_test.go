@@ -44,6 +44,8 @@ import (
 var grpcConfigFuncWiring = map[string]string{
 	"RPMResultsFn":                "SetRPMResultsFn",
 	"IPMonStatusFn":               "SetIPMonStatusFn",
+	"LBStateFn":                   "SetLBStateFn",
+	"LBAgentsFn":                  "SetLBAgentsFn",
 	"NATPoolAlarmsFn":             "SetNATPoolAlarmsFn",
 	"NATPoolExhaustionAlarmsFn":   "SetNATPoolExhaustionAlarmsFn",
 	"ClockSkewAlarmsFn":           "SetClockSkewAlarmsFn",

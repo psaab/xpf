@@ -1,0 +1,280 @@
+package config
+
+import (
+	"fmt"
+	"net"
+	"net/netip"
+	"strconv"
+	"strings"
+)
+
+const defaultLBBackendWeight = 100
+
+func compileLoadBalancer(lbNode *Node, svc *ServicesConfig) error {
+	if lbNode == nil {
+		return nil
+	}
+	if svc.LoadBalancer == nil {
+		svc.LoadBalancer = &LoadBalancerConfig{
+			VIPs: make(map[string]*LoadBalancerVIP),
+		}
+	}
+	for _, child := range lbNode.Children {
+		if child.Name() != "vip" {
+			return fmt.Errorf("services load-balancer: unknown statement %q", child.Name())
+		}
+	}
+	for _, vipInst := range namedInstances(lbNode.FindChildren("vip")) {
+		vipName := strings.TrimSpace(vipInst.name)
+		if vipName == "" {
+			return fmt.Errorf("services load-balancer vip: VIP name is required")
+		}
+		vip := svc.LoadBalancer.VIPs[vipName]
+		if vip == nil {
+			vip = &LoadBalancerVIP{
+				Name: vipName,
+			}
+			svc.LoadBalancer.VIPs[vipName] = vip
+		}
+		if err := compileLoadBalancerVIP(vipInst.node, vip); err != nil {
+			return err
+		}
+	}
+	for name, vip := range svc.LoadBalancer.VIPs {
+		if err := validateCompiledLoadBalancerVIP(name, vip); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func compileLoadBalancerVIP(vipNode *Node, vip *LoadBalancerVIP) error {
+	backendsByAddr := make(map[string]*LoadBalancerBackend, len(vip.Backends))
+	for _, b := range vip.Backends {
+		backendsByAddr[b.Address] = b
+	}
+	for _, prop := range vipNode.Children {
+		switch prop.Name() {
+		case "address":
+			val := nodeVal(prop)
+			if val == "" {
+				continue
+			}
+			vip.Address = val
+		case "protocol":
+			raw := nodeVal(prop)
+			if raw == "" {
+				continue
+			}
+			val := strings.ToLower(raw)
+			if val != "tcp" && val != "udp" {
+				return fmt.Errorf("services load-balancer vip %q: protocol must be tcp or udp, got %q", vip.Name, val)
+			}
+			vip.Protocol = val
+		case "port":
+			raw := nodeVal(prop)
+			if raw == "" {
+				continue
+			}
+			p, err := strconv.Atoi(raw)
+			if err != nil || p < 1 || p > 65535 {
+				return fmt.Errorf("services load-balancer vip %q: port must be 1..65535, got %q", vip.Name, raw)
+			}
+			vip.Port = p
+		case "mode":
+			raw := nodeVal(prop)
+			if raw == "" {
+				continue
+			}
+			val := strings.ToLower(raw)
+			switch val {
+			case "dsr-l2", "dsr-encap", "dnat":
+				vip.Mode = val
+			default:
+				return fmt.Errorf("services load-balancer vip %q: mode must be dsr-l2, dsr-encap, or dnat, got %q", vip.Name, val)
+			}
+		case "encap-source":
+			val := nodeVal(prop)
+			if val == "" {
+				continue
+			}
+			vip.EncapSource = val
+		case "snat-source":
+			val := nodeVal(prop)
+			if val == "" {
+				continue
+			}
+			vip.SNATSource = val
+		case "redundancy-group":
+			raw := nodeVal(prop)
+			if raw == "" {
+				continue
+			}
+			rg, err := strconv.Atoi(raw)
+			if err != nil || rg < 0 || rg > 65535 {
+				return fmt.Errorf("services load-balancer vip %q: redundancy-group must be 0..65535, got %q", vip.Name, raw)
+			}
+			vip.RedundancyGroup = rg
+		case "backend":
+			for _, beInst := range namedInstances([]*Node{prop}) {
+				rawAddr := strings.TrimSpace(beInst.name)
+				if rawAddr == "" {
+					return fmt.Errorf("services load-balancer vip %q: backend requires an IP address", vip.Name)
+				}
+				parsed, err := parseLBAddr(rawAddr)
+				if err != nil {
+					return fmt.Errorf("services load-balancer vip %q backend %q: %w", vip.Name, rawAddr, err)
+				}
+				canon := parsed.String()
+				be := backendsByAddr[canon]
+				if be == nil {
+					be = &LoadBalancerBackend{
+						Address: canon,
+						Weight:  defaultLBBackendWeight,
+					}
+					backendsByAddr[canon] = be
+					vip.Backends = append(vip.Backends, be)
+				}
+				if err := compileLoadBalancerBackend(beInst.node, vip.Name, be); err != nil {
+					return err
+				}
+			}
+		default:
+			return fmt.Errorf("services load-balancer vip %q: unknown statement %q", vip.Name, prop.Name())
+		}
+	}
+	return nil
+}
+
+func compileLoadBalancerBackend(beNode *Node, vipName string, be *LoadBalancerBackend) error {
+	for _, prop := range beNode.Children {
+		switch prop.Name() {
+		case "weight":
+			raw := nodeVal(prop)
+			if raw == "" {
+				continue
+			}
+			w, err := strconv.Atoi(raw)
+			if err != nil || w < 0 || w > 65535 {
+				return fmt.Errorf("services load-balancer vip %q backend %q: weight must be 0..65535, got %q", vipName, be.Address, raw)
+			}
+			be.Weight = w
+			be.HasWeight = true
+		case "target-port":
+			raw := nodeVal(prop)
+			if raw == "" {
+				continue
+			}
+			tp, err := strconv.Atoi(raw)
+			if err != nil || tp < 0 || tp > 65535 {
+				return fmt.Errorf("services load-balancer vip %q backend %q: target-port must be 0..65535, got %q", vipName, be.Address, raw)
+			}
+			be.TargetPort = tp
+		case "mac":
+			raw := nodeVal(prop)
+			if raw == "" {
+				continue
+			}
+			hw, err := net.ParseMAC(raw)
+			if err != nil || len(hw) != 6 {
+				return fmt.Errorf("services load-balancer vip %q backend %q: invalid MAC %q", vipName, be.Address, raw)
+			}
+			be.MAC = hw.String()
+		case "interface":
+			val := nodeVal(prop)
+			if val == "" {
+				continue
+			}
+			be.Interface = val
+		case "drain":
+			be.Drain = true
+			be.Weight = 0
+			be.HasWeight = true
+		default:
+			return fmt.Errorf("services load-balancer vip %q backend %q: unknown statement %q", vipName, be.Address, prop.Name())
+		}
+	}
+	return nil
+}
+
+func validateCompiledLoadBalancerVIP(name string, vip *LoadBalancerVIP) error {
+	var vipAddr netip.Addr
+	var hasVIPAddr bool
+	if vip.Address != "" {
+		parsed, err := parseLBAddr(vip.Address)
+		if err != nil {
+			return fmt.Errorf("services load-balancer vip %q address %q: %w", name, vip.Address, err)
+		}
+		vipAddr = parsed
+		hasVIPAddr = true
+		vip.Address = vipAddr.String()
+	}
+	if vip.Port != 0 && (vip.Port < 1 || vip.Port > 65535) {
+		return fmt.Errorf("services load-balancer vip %q: port must be 1..65535", name)
+	}
+	explicitMode := vip.Mode
+	if vip.Mode == "" {
+		if vip.SNATSource != "" {
+			vip.Mode = "dnat"
+		} else {
+			vip.Mode = "dsr-l2"
+		}
+	}
+	if vip.Mode == "dsr-encap" {
+		if vip.EncapSource == "" {
+			return fmt.Errorf("services load-balancer vip %q: mode dsr-encap requires encap-source", name)
+		}
+		srcAddr, err := parseLBAddr(vip.EncapSource)
+		if err != nil {
+			return fmt.Errorf("services load-balancer vip %q encap-source %q: %w", name, vip.EncapSource, err)
+		}
+		if hasVIPAddr && srcAddr.Is4() != vipAddr.Is4() {
+			return fmt.Errorf("services load-balancer vip %q: encap-source %s address family does not match VIP %s", name, srcAddr, vipAddr)
+		}
+		vip.EncapSource = srcAddr.String()
+	} else if vip.EncapSource != "" {
+		srcAddr, err := parseLBAddr(vip.EncapSource)
+		if err != nil {
+			return fmt.Errorf("services load-balancer vip %q encap-source %q: %w", name, vip.EncapSource, err)
+		}
+		if hasVIPAddr && srcAddr.Is4() != vipAddr.Is4() {
+			return fmt.Errorf("services load-balancer vip %q: encap-source %s address family does not match VIP %s", name, srcAddr, vipAddr)
+		}
+		vip.EncapSource = srcAddr.String()
+	}
+	if vip.SNATSource != "" {
+		if explicitMode != "" && explicitMode != "dnat" {
+			return fmt.Errorf("services load-balancer vip %q: snat-source is only valid in mode dnat", name)
+		}
+		snatAddr, err := parseLBAddr(vip.SNATSource)
+		if err != nil {
+			return fmt.Errorf("services load-balancer vip %q snat-source %q: %w", name, vip.SNATSource, err)
+		}
+		if hasVIPAddr && snatAddr.Is4() != vipAddr.Is4() {
+			return fmt.Errorf("services load-balancer vip %q: snat-source %s address family does not match VIP %s", name, snatAddr, vipAddr)
+		}
+		vip.SNATSource = snatAddr.String()
+	}
+	for _, be := range vip.Backends {
+		beAddr, err := parseLBAddr(be.Address)
+		if err != nil {
+			return fmt.Errorf("services load-balancer vip %q backend %q: %w", name, be.Address, err)
+		}
+		if hasVIPAddr && beAddr.Is4() != vipAddr.Is4() {
+			return fmt.Errorf("services load-balancer vip %q: backend %s address family does not match VIP %s", name, beAddr, vipAddr)
+		}
+		be.Address = beAddr.String()
+	}
+	return nil
+}
+
+func parseLBAddr(raw string) (netip.Addr, error) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("invalid IP address: %w", err)
+	}
+	if addr.Zone() != "" {
+		return netip.Addr{}, fmt.Errorf("IP address must not carry a zone")
+	}
+	return addr.Unmap(), nil
+}

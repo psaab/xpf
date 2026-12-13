@@ -122,6 +122,7 @@ var collectorDescFamilies = []collectorDescFamily{
 	{name: "restconn", init: (*xpfCollector).initRESTConnDescriptors, fields: collectorDescRESTConn},
 	{name: "fabricconn", init: (*xpfCollector).initFabricConnDescriptors, fields: collectorDescFabricConn},
 	{name: "dataplanesafety", init: (*xpfCollector).initDataplaneSafetyDescriptors, fields: collectorDescDataplaneSafety},
+	{name: "lb", init: (*xpfCollector).initLBDescriptors, fields: collectorDescLB},
 }
 
 // initGlobalDescriptors (metrics_descriptors_global.go).
@@ -979,4 +980,15 @@ var collectorDescDataplaneSafety = []int{
 	xpfCollectorDescFieldIndex("dataplaneArmUncoveredSurfaces"),
 	xpfCollectorDescFieldIndex("dataplaneArmTotalSurfaces"),
 	xpfCollectorDescFieldIndex("dataplaneXDPAttachModeSurfaces"),
+}
+
+// initLBDescriptors (metrics_lb.go, #19580).
+var collectorDescLB = []int{
+	xpfCollectorDescFieldIndex("lbVIPsConfigured"),
+	xpfCollectorDescFieldIndex("lbAgentsActive"),
+	xpfCollectorDescFieldIndex("lbDNATSessionsActive"),
+	xpfCollectorDescFieldIndex("lbBackendPacketsTotal"),
+	xpfCollectorDescFieldIndex("lbBackendBytesTotal"),
+	xpfCollectorDescFieldIndex("lbBackendConnectionsTotal"),
+	xpfCollectorDescFieldIndex("lbBackendWeight"),
 }

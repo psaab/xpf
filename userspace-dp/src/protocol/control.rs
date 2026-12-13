@@ -613,6 +613,9 @@ pub(crate) struct ControlRequest {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub pcp_sync_import: Vec<PcpSyncWire>,
+    /// #19580: Maglev L4 load-balancer program synced via `sync_lb`.
+    #[serde(rename = "lb_sync", default, skip_serializing_if = "Option::is_none")]
+    pub lb_sync: Option<super::LbSyncRequest>,
 }
 
 /// A wait-start loss baseline bound to one helper instance and status epoch.
@@ -1272,6 +1275,9 @@ pub(crate) struct ControlResponse {
         skip_serializing_if = "is_zero_u64"
     )]
     pub pcp_sync_imported: u64,
+    /// #19580: Maglev L4 load-balancer statistics returned by `lb_stats`.
+    #[serde(rename = "lb_stats", default, skip_serializing_if = "Option::is_none")]
+    pub lb_stats: Option<super::LbStatsWire>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

@@ -41,6 +41,7 @@ import (
 	"github.com/psaab/xpf/pkg/hostinbound"
 	"github.com/psaab/xpf/pkg/ipmon"
 	"github.com/psaab/xpf/pkg/ipsec"
+	"github.com/psaab/xpf/pkg/lb"
 	"github.com/psaab/xpf/pkg/logging"
 	"github.com/psaab/xpf/pkg/nicstats"
 	"github.com/psaab/xpf/pkg/pcp"
@@ -407,6 +408,9 @@ type Config struct {
 	// the xpf_ipmon_* metrics (#1827). Optional; if nil, the family is
 	// omitted.
 	IPMonStatusFn func() []ipmon.PolicyStatus
+	// LBMgr wires the Maglev L4 load-balancer health-agent lease manager for
+	// REST (/api/v1/lb/..., /api/v1/state/lb...) and Prometheus metrics (#19580).
+	LBMgr *lb.Manager
 	// IPMonActuationFailuresFn surfaces the cumulative count of
 	// ip-monitoring route-overlay actuations that did not converge, for
 	// the xpf_ipmon_actuation_failures_total counter (#4423 L). Optional;
@@ -881,6 +885,7 @@ type Server struct {
 	schedulerRepublishStaleSecondsFn     func() float64
 	schedulerRepublishFailClosedFn       func() bool
 	ipmonStatusFn                        func() []ipmon.PolicyStatus
+	lbMgr                                *lb.Manager
 	ipmonActuationFailuresFn             func() uint64
 	routeListenerMarksFn                 func() uint64
 	routeListenerRepublishesFn           func() uint64
@@ -1031,6 +1036,7 @@ func NewServer(cfg Config) *Server {
 		schedulerRepublishStaleSecondsFn:     cfg.SchedulerRepublishStaleSecondsFn,
 		schedulerRepublishFailClosedFn:       cfg.SchedulerRepublishFailClosedFn,
 		ipmonStatusFn:                        cfg.IPMonStatusFn,
+		lbMgr:                                cfg.LBMgr,
 		ipmonActuationFailuresFn:             cfg.IPMonActuationFailuresFn,
 		routeListenerMarksFn:                 cfg.RouteListenerMarksFn,
 		routeListenerRepublishesFn:           cfg.RouteListenerRepublishesFn,
@@ -1185,6 +1191,13 @@ func NewServer(cfg Config) *Server {
 
 	// Rolling interface rate history ring (#19588)
 	mux.HandleFunc("GET /api/v1/rates", s.ratesHandler)
+
+	// Maglev L4 Load Balancer state & external health-agent lease API (#19580)
+	mux.HandleFunc("GET /api/v1/state/lb", s.stateLBHandler)
+	mux.HandleFunc("GET /api/v1/state/lb/agents", s.stateLBAgentsHandler)
+	mux.HandleFunc("PUT /api/v1/lb/agents/{name}", s.lbAgentPutHandler)
+	mux.HandleFunc("DELETE /api/v1/lb/agents/{name}", s.lbAgentDeleteHandler)
+	mux.HandleFunc("POST /api/v1/lb/agents/{name}/vips/{vip}/backends:sync", s.lbBackendsSyncHandler)
 
 	// System info
 	mux.HandleFunc("GET /api/v1/system/info", s.systemInfoHandler)

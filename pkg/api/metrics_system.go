@@ -312,6 +312,7 @@ func (c *xpfCollector) collectSystemMetrics(ch chan<- prometheus.Metric) {
 		c.emitConstMetric(ch, c.ipmonActuationFailures,
 			prometheus.CounterValue, float64(c.deps.ipmonActuationFailuresFn()))
 	}
+	c.collectLBMetrics(ch)
 
 	// #2157: event-options remediation action observability. Makes the
 	// previously-silent loss (drop on held config lock) visible.

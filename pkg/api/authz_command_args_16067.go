@@ -299,6 +299,8 @@ var restRoutesWithoutArgumentForms = map[string]string{
 	"GET /api/v1/config/history":                     "no query/body selectors; the bare charge is argument-complete",
 	"GET /api/v1/events/stream":                      "stream filters are not command argument text; the bare charge is argument-complete",
 	"GET /api/v1/logs/stream":                        "stream filters are not command argument text; the bare charge is argument-complete",
+	"GET /api/v1/state/lb":                           "no query/body selectors; the bare charge is argument-complete (#19580)",
+	"GET /api/v1/state/lb/agents":                    "no query/body selectors; the bare charge is argument-complete (#19580)",
 	"POST /api/v1/security/sessions/clear":           "clear-all body carries no selectors the handler executes (see authz_command_args_16067.go twin note)",
 	"POST /api/v1/security/counters/clear":           "no body selectors; the bare charge is argument-complete",
 	"POST /api/v1/flows/export/test":                 "no body selectors; the bare charge is argument-complete (#19588)",
