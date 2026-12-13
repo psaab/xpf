@@ -864,6 +864,16 @@ pub(crate) fn handle_stream(
             "bridge_domains" => {
                 l2::bridge_domains(&guard, request.bridge_domain.as_deref(), &mut response);
             }
+            "vxlan_vteps" => {
+                l2::vxlan_vteps(&guard, &mut response);
+            }
+            "evpn_database" => {
+                l2::evpn_database(&guard, request.bridge_domain.as_deref(), &mut response);
+            }
+            "sync_evpn_fdb" => {
+                l2::sync_evpn_fdb(&guard, &request.evpn_domains);
+                project_status(&mut guard);
+            }
             "set_queue_state" => queue::set(
                 &mut guard,
                 request.queue,

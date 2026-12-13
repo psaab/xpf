@@ -60,11 +60,12 @@ pub(crate) enum L2Endpoint {
     },
     /// Bridge Virtual Interface (`irb.<unit>`): terminates L2 straight into L3.
     Bvi { irb_ifindex: i32 },
-    /// Remote VXLAN/EVPN VTEP (`#19576` forward-compatible hook).
+    /// Remote VXLAN/EVPN VTEP (`#19576`).
     RemoteVtep {
         vni: u32,
         vtep_ip: IpAddr,
         split_horizon_group: u16,
+        redundancy_group: i32,
     },
 }
 
@@ -74,8 +75,11 @@ impl L2Endpoint {
         match self {
             L2Endpoint::LocalPort {
                 redundancy_group, ..
+            }
+            | L2Endpoint::RemoteVtep {
+                redundancy_group, ..
             } => redundancy_group,
-            L2Endpoint::Bvi { .. } | L2Endpoint::RemoteVtep { .. } => 0,
+            L2Endpoint::Bvi { .. } => 0,
         }
     }
 

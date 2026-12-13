@@ -86,6 +86,9 @@ func compileProtocols(node *Node, proto *ProtocolsConfig, opts compileOpts, warn
 	if err := compileProtocolsMPLS(node, proto); err != nil {
 		return fmt.Errorf("mpls: %w", err)
 	}
+	if err := compileProtocolsEVPN19576(node, proto, opts.lenientBGPSAFI11815, warnings); err != nil {
+		return err
+	}
 	raNode := node.FindChild("router-advertisement")
 	if raNode != nil {
 		if err := compileRouterAdvertisement(raNode, proto); err != nil {
@@ -658,8 +661,8 @@ func compileProtocols(node *Node, proto *ProtocolsConfig, opts compileOpts, warn
 			var groupDisable bool
 			var groupExport []string
 			var groupImport []string
-			var familyInet, familyInet6 bool
-			var groupFamilyInetUnsupportedSAFI, groupFamilyInet6UnsupportedSAFI bool
+			var familyInet, familyInet6, familyEVPN bool
+			var groupFamilyInetUnsupportedSAFI, groupFamilyInet6UnsupportedSAFI, groupFamilyEVPNUnsupportedSAFI bool
 			var groupSAFIWarningRecords []bgpSAFIWarning11815
 			var groupPrefixLimitInet, groupPrefixLimitInet6 int
 			var groupPrefixLimitTDInet, groupPrefixLimitTDInet6 bgpPrefixLimitTeardown15010
@@ -798,34 +801,8 @@ func compileProtocols(node *Node, proto *ProtocolsConfig, opts compileOpts, warn
 					case "import":
 						groupImport = append(groupImport, firewallMatchValues(child)...)
 					case "family":
-						// SAFI is part of the activation identity: only unicast
-						// maps to FamilyInet/FamilyInet6. Unsupported SAFIs are
-						// rejected on commit and remain inert on lenient loads
-						// (#11815).
-						if len(child.Keys) >= 2 {
-							switch child.Keys[1] {
-							case "inet":
-								if err := applyGroupFamily(child, "inet"); err != nil {
-									return err
-								}
-							case "inet6":
-								if err := applyGroupFamily(child, "inet6"); err != nil {
-									return err
-								}
-							}
-						} else {
-							for _, fc := range child.Children {
-								switch fc.Name() {
-								case "inet":
-									if err := applyGroupFamily(fc, "inet"); err != nil {
-										return err
-									}
-								case "inet6":
-									if err := applyGroupFamily(fc, "inet6"); err != nil {
-										return err
-									}
-								}
-							}
+						if err := compileBGPGroupFamily19576(child, groupInst.name, applyGroupFamily, &familyEVPN, &groupFamilyEVPNUnsupportedSAFI, opts, warnings); err != nil {
+							return err
 						}
 					case "default-originate":
 						groupDefaultOriginate = true
@@ -906,6 +883,8 @@ func compileProtocols(node *Node, proto *ProtocolsConfig, opts compileOpts, warn
 									Import:                  groupImport,
 									FamilyInet:              inheritInet,
 									FamilyInet6:             inheritInet6,
+									FamilyEVPN:              familyEVPN,
+									UnsupportedEVPNSAFI:     groupFamilyEVPNUnsupportedSAFI,
 									GroupName:               groupInst.name,
 									AuthPassword:            NewSecret(groupAuthKey),
 									authPasswordFile:        groupAuthKeyFile,

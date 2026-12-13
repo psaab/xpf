@@ -96,10 +96,11 @@ var dynamicNodePathSpecs = []dynamicNodePathSpec{
 	// show interfaces
 	{[]string{"show", "interfaces"}, dynKindInterface},
 	{[]string{"show", "interfaces", "queue"}, dynKindInterface},
-	// show bridge / ethernet-switching
+	// show bridge / ethernet-switching / evpn
 	{[]string{"show", "bridge", "domain"}, dynKindBridgeDomain},
 	{[]string{"show", "bridge", "mac-table"}, dynKindBridgeDomain},
 	{[]string{"show", "ethernet-switching", "table", "bridge-domain"}, dynKindBridgeDomain},
+	{[]string{"show", "evpn", "database", "bridge-domain"}, dynKindBridgeDomain},
 	// monitor
 	{[]string{"monitor", "traffic", "interface"}, dynKindInterface},
 	{[]string{"monitor", "interface"}, dynKindInterface},

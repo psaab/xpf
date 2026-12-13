@@ -80,6 +80,21 @@ func FormatBridgeDomains(domains []L2BridgeDomainStatus, stats *L2StatsStatus, b
 		if d.FilterOutput != "" {
 			fmt.Fprintf(&b, "  Output L2 filter:  %s\n", termsafe.SanitizeForDisplay(d.FilterOutput))
 		}
+		if d.VNI > 0 {
+			evpnTag := ""
+			if d.EVPNEnabled {
+				evpnTag = ", EVPN"
+			}
+			fmt.Fprintf(&b, "  VXLAN:             VNI %d, local VTEP %s%s\n",
+				d.VNI, termsafe.SanitizeForDisplay(d.LocalVtep), evpnTag)
+			if len(d.RemoteVteps) > 0 {
+				cleanRem := make([]string, len(d.RemoteVteps))
+				for i, r := range d.RemoteVteps {
+					cleanRem[i] = termsafe.SanitizeForDisplay(r)
+				}
+				fmt.Fprintf(&b, "  Remote VTEPs:      %s\n", strings.Join(cleanRem, ", "))
+			}
+		}
 		if len(d.Members) > 0 {
 			clean := make([]string, len(d.Members))
 			for i, m := range d.Members {
@@ -144,6 +159,20 @@ func BuildConfigFallbackBridgeDomains(cfg *config.Config, bdFilter string) []L2B
 		if bd.RoutingInterface != "" {
 			irbIfx = virtualIRBIfindex19575(bd.RoutingInterface, i)
 		}
+		var vni uint32
+		var localVtep string
+		var remoteVteps []string
+		var evpnEnabled bool
+		if bd.VXLAN != nil && bd.VXLAN.VNI > 0 {
+			vni = bd.VXLAN.VNI
+			localVtep = bd.VXLAN.SourceAddress
+			if addr, ok := config.ResolveBridgeVXLANLocalIP(cfg, bd.VXLAN); ok && addr.IsValid() {
+				localVtep = addr.String()
+			}
+			remoteVteps = append([]string(nil), bd.VXLAN.StaticRemoteVTEPs...)
+			sort.Strings(remoteVteps)
+			evpnEnabled = config.BridgeDomainEVPNEnabled(cfg, bd)
+		}
 		out = append(out, L2BridgeDomainStatus{
 			Name:             bd.Name,
 			VlanIDs:          vids,
@@ -156,6 +185,10 @@ func BuildConfigFallbackBridgeDomains(cfg *config.Config, bdFilter string) []L2B
 			Members:          members,
 			FilterInput:      bd.FilterInput,
 			FilterOutput:     bd.FilterOutput,
+			VNI:              vni,
+			LocalVtep:        localVtep,
+			RemoteVteps:      remoteVteps,
+			EVPNEnabled:      evpnEnabled,
 		})
 	}
 	return out

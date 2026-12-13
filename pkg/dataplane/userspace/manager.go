@@ -218,6 +218,10 @@ type Manager struct {
 	// lease set (#19581) so helper restarts automatically replay it. Guarded by mu.
 	lastPBASyncLeases []PBABlockSyncWire
 	pbaSyncPending    bool
+	// lastEvpnDomains caches the most recent EVPN Type-2/Type-3 FDB push (#19576)
+	// so snapshot rebuilds and helper crash-restarts replay it automatically. Guarded by mu.
+	lastEvpnDomains []EvpnDomainSyncSnapshot
+	evpnSyncPending bool
 	// sessionInventoryDebtGen is the helper process generation whose complete
 	// peer-owned session inventory has not yet been replayed. A helper restart
 	// starts with an empty table even when the cluster sync transport survives.

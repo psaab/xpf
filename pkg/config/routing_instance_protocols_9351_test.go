@@ -346,6 +346,7 @@ var protocolsKeywordField9351 = map[string]string{
 	"isis":                 "ISIS",
 	"lldp":                 "LLDP",
 	"mpls":                 "MPLS",
+	"evpn":                 "EVPN",
 	"router-advertisement": "RouterAdvertisement",
 }
 

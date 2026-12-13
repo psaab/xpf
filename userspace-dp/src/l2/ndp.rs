@@ -137,6 +137,61 @@ pub(crate) fn parse_ndp_solicitation(frame: &[u8]) -> Option<NdpSolicitationInfo
     })
 }
 
+/// Parsed IPv6 NDP Neighbor Advertisement (ICMPv6 type 136, hop limit 255).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NdpAdvertInfo {
+    pub(crate) target_ip: Ipv6Addr,
+    pub(crate) target_mac: [u8; 6],
+}
+
+/// Parse an IPv6 NDP Neighbor Advertisement (ICMPv6 type 136, code 0, hop limit 255)
+/// carrying a learnable Target Link-Layer Address option (type 2) or Ethernet source MAC.
+pub(crate) fn parse_ndp_advert_for_bvi(frame: &[u8]) -> Option<NdpAdvertInfo> {
+    let (_, _, _, l3_off) = inspect_outer_l2(frame)?;
+    let et = u16::from_be_bytes([frame[l3_off - 2], frame[l3_off - 1]]);
+    if et != ETHERTYPE_IPV6 {
+        return None;
+    }
+    let ip6 = frame.get(l3_off..l3_off + IPV6_HDR_LEN)?;
+    if (ip6[0] >> 4) != 6 || ip6[6] != PROTO_ICMPV6 || ip6[7] != 255 {
+        return None;
+    }
+    let payload_len = u16::from_be_bytes([ip6[4], ip6[5]]) as usize;
+    if payload_len < 24 {
+        return None;
+    }
+    let icmp = frame.get(l3_off + IPV6_HDR_LEN..l3_off + IPV6_HDR_LEN + payload_len)?;
+    if icmp[0] != ICMPV6_NEIGHBOR_ADVERTISEMENT || icmp[1] != 0 {
+        return None;
+    }
+    let target_ip = Ipv6Addr::from(<[u8; 16]>::try_from(&icmp[8..24]).ok()?);
+    if target_ip.is_unspecified() || target_ip.is_multicast() {
+        return None;
+    }
+    let mut target_mac = [0u8; 6];
+    target_mac.copy_from_slice(&frame[6..12]);
+    let mut opt_off = 24usize;
+    while opt_off + 2 <= icmp.len() {
+        let opt_type = icmp[opt_off];
+        let opt_len = (icmp[opt_off + 1] as usize) * 8;
+        if opt_len == 0 || opt_off + opt_len > icmp.len() {
+            return None;
+        }
+        if opt_type == NDP_OPT_TARGET_LLADDR && opt_len >= 8 {
+            target_mac.copy_from_slice(&icmp[opt_off + 2..opt_off + 8]);
+            break;
+        }
+        opt_off += opt_len;
+    }
+    if !mac_is_learnable(target_mac) {
+        return None;
+    }
+    Some(NdpAdvertInfo {
+        target_ip,
+        target_mac,
+    })
+}
+
 /// Build an untagged IPv6 NDP Neighbor Advertisement Ethernet frame (86 bytes) from the BVI.
 /// Sets Router (0x80) + Override (0x20), plus Solicited (0x40) when `req.src_ip` is specified.
 pub(crate) fn build_untagged_ndp_advert_for_bvi(

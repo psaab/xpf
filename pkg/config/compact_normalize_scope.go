@@ -1677,6 +1677,7 @@ func compactNormalizeInScope(containerKeyword, head string) bool {
 		// against an EMPTY config rather than merely non-nil.
 		"chassis device-map",
 		"protocols ospf",
+		"protocols evpn",
 		"security address-book",
 		"system ntp",
 		"security ike",

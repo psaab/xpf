@@ -35,6 +35,9 @@ func compileBridgeDomainOptions19575(bdLeaves *Node, bd *BridgeDomainConfig, len
 			return err
 		}
 	}
+	if err := compileBridgeDomainVXLAN19576(bdLeaves, bd, lenient, warnings); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -569,6 +572,9 @@ func validateBridgeDomainL2OptionsStrict19575(cfg *Config) error {
 		if err := validateOneBridgeDomainOptions19575(cfg, bd); err != nil {
 			return err
 		}
+	}
+	if err := validateVXLANEVPNStrict19576(cfg); err != nil {
+		return err
 	}
 	if cfg.Interfaces.Interfaces == nil {
 		return nil

@@ -431,6 +431,9 @@ func (c *CLI) handleShow(args []string) error {
 	case "ethernet-switching":
 		return c.handleShowEthernetSwitching(args[1:])
 
+	case "evpn":
+		return c.handleShowEVPN(args[1:])
+
 	case "task":
 		return c.showTask()
 

@@ -55,7 +55,7 @@ fn make_l2_tx_request(target: L2TxTarget) -> TxRequest {
 /// Enqueue one L2-switched/flooded/BVI Ethernet frame onto either a local sibling binding's
 /// TX queue or (for asymmetric multi-worker plans) the owning worker's cross-worker TX inbox.
 #[inline]
-fn enqueue_l2_tx_target_split(
+pub(super) fn enqueue_l2_tx_target_split(
     left: &mut [BindingWorker],
     ingress_ifindex: i32,
     ingress_tx_pipeline: &mut WorkerTxPipeline,
@@ -111,7 +111,7 @@ fn enqueue_l2_tx_target_split(
 }
 
 #[inline]
-fn record_bvi_neighbor_hint(
+pub(super) fn record_bvi_neighbor_hint(
     worker_ctx: &WorkerContext<'_>,
     hint: crate::l2::forward::L2BviNeighborHint,
 ) {
@@ -173,6 +173,29 @@ pub(super) fn try_handle_l2_ingress(
             );
             L2PollOutcome::Consumed
         }
+        L2IngressAction::UnicastVxlan {
+            bd_id,
+            remote_vtep,
+            inner_frame,
+            ..
+        } => {
+            let _ = super::vxlan_stage::encap_and_enqueue_vxlan_target(
+                left,
+                ingress_ifindex,
+                ingress_tx_pipeline,
+                ingress_live,
+                right,
+                worker_ctx.forwarding,
+                Some(worker_ctx.dynamic_neighbors),
+                bd_id,
+                remote_vtep,
+                inner_frame.as_slice(),
+                false,
+                &ha_active,
+            );
+            recycle(inner_frame);
+            L2PollOutcome::Consumed
+        }
         L2IngressAction::BviControlReply {
             reply,
             learned_neighbor,
@@ -191,7 +214,11 @@ pub(super) fn try_handle_l2_ingress(
             );
             L2PollOutcome::Consumed
         }
-        L2IngressAction::FloodTx { targets, bvi_punt } => {
+        L2IngressAction::FloodTx {
+            targets,
+            vxlan_targets,
+            bvi_punt,
+        } => {
             if let Some(punt) = bvi_punt {
                 if let Some(hint) = punt.learned_neighbor {
                     record_bvi_neighbor_hint(worker_ctx, hint);
@@ -232,24 +259,75 @@ pub(super) fn try_handle_l2_ingress(
                     target,
                 );
             }
+            if !vxlan_targets.is_empty() {
+                // RFC 7348 §6.1: strip local bridge-domain 802.1Q tag once before VXLAN BUM encap.
+                let vxlan_inner = crate::l2::forward::strip_local_vlan_for_vxlan_pooled(raw_frame);
+                for (bd_id, _vni, remote_vtep) in vxlan_targets {
+                    let _ = super::vxlan_stage::encap_and_enqueue_vxlan_target(
+                        left,
+                        ingress_ifindex,
+                        ingress_tx_pipeline,
+                        ingress_live,
+                        right,
+                        worker_ctx.forwarding,
+                        Some(worker_ctx.dynamic_neighbors),
+                        bd_id,
+                        remote_vtep,
+                        vxlan_inner.as_slice(),
+                        true,
+                        &ha_active,
+                    );
+                }
+                recycle(vxlan_inner);
+            }
             L2PollOutcome::Consumed
         }
         L2IngressAction::BviTerminate {
             irb_ifindex,
             untagged_frame,
             ..
-        } => handle_bvi_terminate_arp(worker_ctx, irb_ifindex, raw_frame, untagged_frame),
+        } => handle_bvi_terminate_arp_local(worker_ctx, irb_ifindex, raw_frame, untagged_frame),
     }
 }
 
-fn handle_bvi_terminate_arp(
+fn handle_bvi_terminate_arp_local(
     worker_ctx: &WorkerContext<'_>,
     irb_ifindex: i32,
     raw_frame: &[u8],
     untagged_frame: Option<Vec<u8>>,
 ) -> L2PollOutcome {
+    if try_learn_bvi_arp_or_ndp(worker_ctx, irb_ifindex, raw_frame) {
+        return L2PollOutcome::Consumed;
+    }
+    L2PollOutcome::BviTerminate {
+        irb_ifindex,
+        untagged_frame,
+    }
+}
+
+/// Handle ARP Reply and IPv6 NDP Neighbor Advertisement addressed to `irb_ifindex`
+/// after VXLAN decapsulation, learning `(irb_ifindex, ip) -> mac` into `dynamic_neighbors`.
+pub(super) fn handle_bvi_terminate_arp(
+    worker_ctx: &WorkerContext<'_>,
+    irb_ifindex: i32,
+    untagged_frame: Vec<u8>,
+) -> L2PollOutcome {
+    if try_learn_bvi_arp_or_ndp(worker_ctx, irb_ifindex, &untagged_frame) {
+        return L2PollOutcome::Consumed;
+    }
+    L2PollOutcome::BviTerminate {
+        irb_ifindex,
+        untagged_frame: Some(untagged_frame),
+    }
+}
+
+fn try_learn_bvi_arp_or_ndp(
+    worker_ctx: &WorkerContext<'_>,
+    irb_ifindex: i32,
+    frame: &[u8],
+) -> bool {
     if let super::super::parser::ArpClassification::Reply(arp) =
-        super::super::parser::classify_arp(raw_frame)
+        super::super::parser::classify_arp(frame)
     {
         record_bvi_neighbor_hint(
             worker_ctx,
@@ -259,12 +337,22 @@ fn handle_bvi_terminate_arp(
                 mac: arp.sender_mac,
             },
         );
-        return L2PollOutcome::Consumed;
+        return true;
     }
-    L2PollOutcome::BviTerminate {
-        irb_ifindex,
-        untagged_frame,
+    if let Some(na) = super::super::parser::parse_ndp_neighbor_advert(frame)
+        && let Some(mac) = na.target_mac
+    {
+        record_bvi_neighbor_hint(
+            worker_ctx,
+            crate::l2::forward::L2BviNeighborHint {
+                irb_ifindex,
+                ip: na.target_ip,
+                mac,
+            },
+        );
+        return true;
     }
+    false
 }
 
 /// Build or borrow the routed L3 frame bytes for `dispatch_l3_to_bvi_forward` without
@@ -429,7 +517,41 @@ pub(in crate::afxdp) fn dispatch_l3_to_bvi_forward(
                     target,
                 );
             }
-            L3ToBviAction::FloodTx(targets) => {
+            L3ToBviAction::UnicastVxlan {
+                bd_id, remote_vtep, ..
+            } => {
+                let ha_check = |rg: i32| forwarding.l2_runtime.is_rg_active_at(rg, now_secs);
+                if let Err(crate::l2::vxlan::VxlanEncapError::MtuExceeded {
+                    effective_inner_mtu,
+                    ..
+                }) = super::vxlan_stage::encap_and_enqueue_vxlan_target(
+                    left,
+                    ingress_binding.ifindex,
+                    &mut ingress_binding.tx_pipeline,
+                    ingress_binding.live.as_ref(),
+                    right,
+                    forwarding,
+                    dynamic_neighbors,
+                    bd_id,
+                    remote_vtep,
+                    bytes,
+                    false,
+                    &ha_check,
+                ) {
+                    super::vxlan_stage::emit_vxlan_pmtu_icmp(
+                        ingress_binding,
+                        ingress_area,
+                        request,
+                        effective_inner_mtu,
+                        forwarding,
+                        now_secs,
+                    );
+                }
+            }
+            L3ToBviAction::FloodTx {
+                targets,
+                vxlan_targets,
+            } => {
                 for target in targets {
                     let _ = enqueue_l2_tx_target_split(
                         left,
@@ -439,6 +561,49 @@ pub(in crate::afxdp) fn dispatch_l3_to_bvi_forward(
                         right,
                         &forwarding.l2_runtime,
                         target,
+                    );
+                }
+                let ha_check = |rg: i32| forwarding.l2_runtime.is_rg_active_at(rg, now_secs);
+                let mut min_vxlan_inner_mtu: Option<usize> = None;
+                let mut any_vxlan_sent = false;
+                for (bd_id, _vni, remote_vtep) in vxlan_targets {
+                    match super::vxlan_stage::encap_and_enqueue_vxlan_target(
+                        left,
+                        ingress_binding.ifindex,
+                        &mut ingress_binding.tx_pipeline,
+                        ingress_binding.live.as_ref(),
+                        right,
+                        forwarding,
+                        dynamic_neighbors,
+                        bd_id,
+                        remote_vtep,
+                        bytes,
+                        true,
+                        &ha_check,
+                    ) {
+                        Ok(()) => any_vxlan_sent = true,
+                        Err(crate::l2::vxlan::VxlanEncapError::MtuExceeded {
+                            effective_inner_mtu,
+                            ..
+                        }) => {
+                            min_vxlan_inner_mtu = Some(
+                                min_vxlan_inner_mtu
+                                    .map_or(effective_inner_mtu, |p| p.min(effective_inner_mtu)),
+                            );
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if !any_vxlan_sent
+                    && let Some(inner_mtu) = min_vxlan_inner_mtu
+                {
+                    super::vxlan_stage::emit_vxlan_pmtu_icmp(
+                        ingress_binding,
+                        ingress_area,
+                        request,
+                        inner_mtu,
+                        forwarding,
+                        now_secs,
                     );
                 }
             }

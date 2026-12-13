@@ -1167,18 +1167,27 @@ type xpfCollector struct {
 	ndpNaFragRefusedTotal      *prometheus.Desc
 	ndpNaBadSourceRefusedTotal *prometheus.Desc
 	// #19575: userspace L2 switching / bridge-domain / IRB counters.
-	l2KnownUnicastTotal  *prometheus.Desc
-	l2FloodedTotal       *prometheus.Desc
-	l2FloodCopiesTotal   *prometheus.Desc
-	l2LearnedTotal       *prometheus.Desc
-	l2MovedTotal         *prometheus.Desc
-	l2AgedTotal          *prometheus.Desc
-	l2DropsTotal         *prometheus.Desc
-	l2BviPuntTotal       *prometheus.Desc
-	l2BviInjectTotal     *prometheus.Desc
-	l2BviArpRepliedTotal *prometheus.Desc
-	l2MACEntries         *prometheus.Desc
-	l2BridgeDomains      *prometheus.Desc
+	l2KnownUnicastTotal           *prometheus.Desc
+	l2FloodedTotal                *prometheus.Desc
+	l2FloodCopiesTotal            *prometheus.Desc
+	l2LearnedTotal                *prometheus.Desc
+	l2MovedTotal                  *prometheus.Desc
+	l2AgedTotal                   *prometheus.Desc
+	l2DropsTotal                  *prometheus.Desc
+	l2BviPuntTotal                *prometheus.Desc
+	l2BviInjectTotal              *prometheus.Desc
+	l2BviArpRepliedTotal          *prometheus.Desc
+	l2MACEntries                  *prometheus.Desc
+	l2BridgeDomains               *prometheus.Desc
+	vxlanEncapPacketsTotal        *prometheus.Desc
+	vxlanEncapBytesTotal          *prometheus.Desc
+	vxlanDecapPacketsTotal        *prometheus.Desc
+	vxlanDecapBytesTotal          *prometheus.Desc
+	vxlanHeadEndReplicationsTotal *prometheus.Desc
+	vxlanPMTUICMPSentTotal        *prometheus.Desc
+	vxlanDropsTotal               *prometheus.Desc
+	vxlanActiveVteps              *prometheus.Desc
+	vxlanEVPNRemoteMACs           *prometheus.Desc
 	// #1769: on-demand neighbor-resolver telemetry — the operator-visible
 	// signal for the MissingNeighbor stuck-state.
 	neighborResolverQueueDepth        *prometheus.Desc
@@ -1955,42 +1964,9 @@ func (c *xpfCollector) collectContext(ctx context.Context, ch chan<- prometheus.
 	// emitted-only-if-read contract.
 	c.emitDegradedPathCounters(ch, userspaceStatus)
 	c.collectUserspaceL2Stats(ch, userspaceStatus)
+	c.collectUserspaceVxlanStats(ch, userspaceStatus)
 }
 
 func policyCounterID(policySetID uint32, ruleIndex int) uint32 {
 	return dpuserspace.PolicyCounterID(policySetID, uint32(ruleIndex))
-}
-
-// collectHelperCrashEpisodes emits #8397's
-// xpf_dataplane_helper_crash_episodes_total.
-// Extracted from Collect rather than left inline so it can be driven on its
-// own. The behaviour worth binding is a three-way distinction: a positive
-// readiness-reached-helper exit count emits its value, 0 such exits emits 0,
-// and NO SOURCE emits nothing at all — because a daemon with no dataplane
-// accessor knows "unknown", not "never crashed".
-func (c *xpfCollector) collectHelperCrashEpisodes(ch chan<- prometheus.Metric) {
-	if c.deps.helperCrashEpisodesFn == nil {
-		return
-	}
-	c.emitConstMetric(ch, c.helperCrashEpisodesTotal,
-		prometheus.CounterValue, float64(c.deps.helperCrashEpisodesFn()))
-}
-
-// collectForwardingSupported emits #8447's xpf_dataplane_forwarding_supported.
-//
-// Extracted like its #8397 neighbour so the three-way distinction is drivable:
-// forwarding -> 1, disarmed -> 0, and NO SOURCE -> nothing at all. The last is
-// the one that matters: a daemon with no dataplane accessor does not know
-// whether forwarding is live, and emitting 1 there would assert that it is --
-// turning "we cannot see" into "everything is fine", which is the exact reading
-// #8447 is about.
-func (c *xpfCollector) collectForwardingSupported(ch chan<- prometheus.Metric) {
-	if c.deps.forwardingSupportedFn == nil {
-		return
-	}
-	v := 0.0
-	if c.deps.forwardingSupportedFn() {
-		v = 1
-	}
-	c.emitConstMetric(ch, c.forwardingSupported, prometheus.GaugeValue, v)
 }

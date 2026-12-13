@@ -26,3 +26,22 @@ pub(super) fn bridge_domains(
 ) {
     response.bridge_domains = guard.afxdp.snapshot_bridge_domains(bd_filter);
 }
+
+pub(super) fn vxlan_vteps(guard: &ServerState, response: &mut ControlResponse) {
+    response.vxlan_vteps = guard.afxdp.snapshot_vxlan_vteps();
+}
+
+pub(super) fn evpn_database(
+    guard: &ServerState,
+    bd_filter: Option<&str>,
+    response: &mut ControlResponse,
+) {
+    response.evpn_entries = guard.afxdp.snapshot_evpn_database(bd_filter);
+}
+
+pub(super) fn sync_evpn_fdb(
+    guard: &ServerState,
+    domains: &[crate::protocol::EvpnDomainSyncSnapshot],
+) {
+    guard.afxdp.sync_evpn_fdb(domains);
+}

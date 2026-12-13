@@ -840,6 +840,7 @@ type Daemon struct {
 	// reconcile-triggered start does not touch /var/lib/xpf.
 	snmpEngineIDPath string
 	lldpMgr          *lldp.Manager
+	evpnMirror       *routing.EVPNFDBMirror
 	lldpApplied      *lldp.LLDPConfig // last effective LLDP config Apply()'d (#2372 diff-guard); nil = stopped
 	lldpApplyInit    bool             // true once reconcileLLDP has run at least once
 	// lldpUnresolved is the set of configured LLDP interfaces the LAST

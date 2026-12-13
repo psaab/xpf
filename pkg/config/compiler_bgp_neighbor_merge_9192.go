@@ -502,6 +502,15 @@ func applyBGPNeighborProps9192(neighbor *BGPNeighbor, child *Node, ownExport, ow
 					if err := applyNeighborFamily(prop, "inet6"); err != nil {
 						return err
 					}
+				case "evpn":
+					ev, badSAFI, err := applyBGPFamilyEVPN19576(prop, fmt.Sprintf("BGP neighbor %q family evpn", neighbor.Address), opts, warnings)
+					if err != nil {
+						return err
+					}
+					neighbor.FamilyEVPN = neighbor.FamilyEVPN || ev
+					if badSAFI {
+						neighbor.UnsupportedEVPNSAFI = true
+					}
 				}
 			} else {
 				for _, fc := range prop.Children {
@@ -513,6 +522,15 @@ func applyBGPNeighborProps9192(neighbor *BGPNeighbor, child *Node, ownExport, ow
 					case "inet6":
 						if err := applyNeighborFamily(fc, "inet6"); err != nil {
 							return err
+						}
+					case "evpn":
+						ev, badSAFI, err := applyBGPFamilyEVPN19576(fc, fmt.Sprintf("BGP neighbor %q family evpn", neighbor.Address), opts, warnings)
+						if err != nil {
+							return err
+						}
+						neighbor.FamilyEVPN = neighbor.FamilyEVPN || ev
+						if badSAFI {
+							neighbor.UnsupportedEVPNSAFI = true
 						}
 					}
 				}

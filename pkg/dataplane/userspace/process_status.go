@@ -82,6 +82,9 @@ func (m *Manager) syncSnapshotLocked() error {
 		if m.pbaSyncPending {
 			m.replayCachedPBALeasesLocked()
 		}
+		if m.evpnSyncPending {
+			m.replayCachedEVPNLocked()
+		}
 		return nil
 	}
 	// #8597 K82: the catch-up below presupposes the helper is holding a snapshot
@@ -297,6 +300,9 @@ func (m *Manager) syncSnapshotLocked() error {
 	// branch, which ALWAYS mutated the classifier maps in place first. So a
 	// failed disarm here must also drive ctrl to 0 rather than leave the shim
 	// running maps a generation ahead of the applied snapshot.
+	// Merge any cached dynamic EVPN FDB into publishSnap so a restarted helper
+	// receives live Type-2/Type-3 state atomically inside apply_snapshot (#19576).
+	m.mergeCachedEVPNIntoSnapshotLocked(&publishSnap)
 	if err := m.ensureRequiredSnapshotProtocolLocked(&publishSnap); err != nil {
 		return m.disarmSnapshotProtocolFailClosedLocked(&publishSnap, err, true)
 	}
@@ -402,6 +408,9 @@ func (m *Manager) syncSnapshotLocked() error {
 
 	if err := m.applyHelperStatusLocked(&status); err != nil {
 		return fmt.Errorf("sync helper status: %w", err)
+	}
+	if m.evpnSyncPending {
+		m.replayCachedEVPNLocked()
 	}
 	// #10034: Compile's successful apply tail also replays the HA inventory.
 	// A timeout-but-landed apply_snapshot is adopted as retry debt and

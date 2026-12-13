@@ -438,7 +438,7 @@ func (m *Manager) renderBGP16125(b *strings.Builder, bgp *config.BGPConfig, vali
 		// reaches family-less IPv4 peers, which FRR default-activates under
 		// ipv4 unicast unless the renderer places them there explicitly.
 		var inet4Entries []renderedBGPNeighborAF
-		var inet4DisabledNeighbors, inet6Neighbors []*config.BGPNeighbor
+		var inet4DisabledNeighbors, inet6Neighbors, evpnNeighbors []*config.BGPNeighbor
 		// FRR auto-activates neighbors under IPv4 unicast by default. A peer
 		// intended only for IPv6 (explicit inet6 or a family-less IPv6 address)
 		// must be explicitly disabled here, or FRR claims the IPv4 AF too.
@@ -457,7 +457,7 @@ func (m *Manager) renderBGP16125(b *strings.Builder, bgp *config.BGPConfig, vali
 			// declarations) must fail closed instead of falling through to
 			// FRR's default IPv4-unicast activation (#11815). Explicitly
 			// supported unicast remains independently valid.
-			hasUnrenderableFamily := n.UnsupportedInetSAFI || n.UnsupportedInet6SAFI || n.CrossFamilyInet
+			hasUnrenderableFamily := n.UnsupportedInetSAFI || n.UnsupportedInet6SAFI || n.UnsupportedEVPNSAFI || n.CrossFamilyInet
 			// #17023: single-source IPv4 AF placement. Probe the canonical
 			// per-neighbor AF body renderer ONCE into a scratch buffer for
 			// eligible IPv4 candidates and cache the rendered bytes so the
@@ -470,7 +470,7 @@ func (m *Manager) renderBGP16125(b *strings.Builder, bgp *config.BGPConfig, vali
 			// default-export, #10129 narrowed aliases, and #7625 emptied-chain
 			// deny while excluding belt-omitted no-ops and bare-token global
 			// redistributes).
-			if !isIPv6Peer && (n.FamilyInet || (!n.FamilyInet6 && !hasUnrenderableFamily)) {
+			if !isIPv6Peer && (n.FamilyInet || (!n.FamilyInet6 && !n.FamilyEVPN && !hasUnrenderableFamily)) {
 				var body strings.Builder
 				m.renderBGPNeighborAFBody(&body, bgpAFInet, n, bgp, globalExportChain, globalImportChain, policyOptions, carvedSingles, carvedComposed)
 				if n.FamilyInet || body.Len() > 0 {
@@ -480,11 +480,14 @@ func (m *Manager) renderBGP16125(b *strings.Builder, bgp *config.BGPConfig, vali
 					})
 				}
 			}
-			if !n.FamilyInet && (n.FamilyInet6 || isIPv6Peer || hasUnrenderableFamily) {
+			if !n.FamilyInet && (n.FamilyInet6 || n.FamilyEVPN || isIPv6Peer || hasUnrenderableFamily) {
 				inet4DisabledNeighbors = append(inet4DisabledNeighbors, n)
 			}
-			if n.FamilyInet6 || (!n.FamilyInet && isIPv6Peer && !hasUnrenderableFamily) {
+			if n.FamilyInet6 || (!n.FamilyInet && !n.FamilyEVPN && isIPv6Peer && !hasUnrenderableFamily) {
 				inet6Neighbors = append(inet6Neighbors, n)
+			}
+			if n.FamilyEVPN {
+				evpnNeighbors = append(evpnNeighbors, n)
 			}
 		}
 		// BGP maximum-paths is driven ONLY by the explicit `protocols bgp
@@ -521,6 +524,14 @@ func (m *Manager) renderBGP16125(b *strings.Builder, bgp *config.BGPConfig, vali
 				})
 			}
 			b.WriteString(" exit-address-family\n")
+		}
+		if vrfName != "" || vrfSuffix != "" {
+			if len(evpnNeighbors) > 0 {
+				slog.Warn("frr: omitting address-family l2vpn evpn inside VRF BGP stanza (FRR bgpd only permits l2vpn evpn in the default instance; #19576)",
+					"vrf", sanitizeFRRValue(vrfName), "evpn_neighbors", len(evpnNeighbors))
+			}
+		} else {
+			renderBGPL2VPNEVPN19576(b, bgp, evpnNeighbors)
 		}
 
 		b.WriteString("exit\n!\n")

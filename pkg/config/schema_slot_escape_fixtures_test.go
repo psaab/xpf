@@ -394,6 +394,14 @@ func slotEscapeRows() []slotEscapeRow {
 				"set bridge-domains bd0 vlan-id-list 100",
 			},
 			"set bridge-domains bd0 interface", "ge-0/0/0.0", "ge-0/0/0.100"},
+		{"bridge-domain vxlan static-remote-vtep", "bridge-domains <*> vxlan static-remote-vtep",
+			[]string{
+				"set interfaces lo0 unit 0 family inet address 10.255.0.1/32",
+				"set bridge-domains bd0 vlan-id 100",
+				"set bridge-domains bd0 vxlan vni 10100",
+				"set bridge-domains bd0 vxlan source-interface lo0.0",
+			},
+			"set bridge-domains bd0 vxlan static-remote-vtep", "10.255.0.2", "not-an-ip"},
 		// -- security policies ------------------------------------------------
 		{"policies from-zone then log", "security policies from-zone <*> <*> <*> policy <*> then log",
 			slotEscPolicyBase(""),

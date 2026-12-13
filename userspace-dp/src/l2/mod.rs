@@ -19,9 +19,13 @@ pub(crate) mod fib;
 pub(crate) mod forward;
 pub(crate) mod ndp;
 pub(crate) mod vlan;
+pub(crate) mod vxlan;
+pub(crate) mod vxlan_pmtu;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod vxlan_tests;
 
 use arc_swap::ArcSwap;
 use crate::afxdp::binding_state::BindingLiveState;
@@ -210,6 +214,7 @@ impl L2MemberRuntime {
                 vni,
                 vtep_ip,
                 split_horizon_group: self.split_horizon_group,
+                redundancy_group: self.redundancy_group,
             }
         } else {
             L2Endpoint::LocalPort {
@@ -256,6 +261,7 @@ pub(crate) struct BridgeDomainRuntime {
     pub(crate) static_macs: Vec<L2StaticMacRuntime>,
     pub(crate) filter_input: Option<usize>,
     pub(crate) filter_output: Option<usize>,
+    pub(crate) vxlan: Option<vxlan::VxlanDomainRuntime>,
 }
 
 impl BridgeDomainRuntime {
@@ -310,6 +316,8 @@ pub(crate) struct L2State {
     pub(crate) member_name_by_ifindex: FxHashMap<i32, String>,
     /// Compiled stateless L2 ACL filters (`firewall family bridge` / `ethernet-switching`).
     pub(crate) acls: L2AclState,
+    /// Compiled VXLAN overlay lookup tables (`#19576`).
+    pub(crate) vxlan: vxlan::VxlanState,
 }
 
 impl L2State {
@@ -436,6 +444,8 @@ impl BdIdAllocator {
 pub(crate) struct SharedL2Runtime {
     pub(crate) fib: ShardedL2Fib,
     pub(crate) stats: L2AtomicStats,
+    pub(crate) vxlan_stats: vxlan::VxlanAtomicStats,
+    pub(crate) evpn_domains: ArcSwap<FxHashMap<u16, Arc<vxlan::EvpnLiveDomain>>>,
     bd_ids: RwLock<BdIdAllocator>,
     acl_counters: RwLock<FxHashMap<(String, String), Arc<L2AclCounter>>>,
     acl_policers: RwLock<FxHashMap<String, (u64, u64, Arc<L2AclPolicer>)>>,
@@ -468,6 +478,8 @@ impl SharedL2Runtime {
         Self {
             fib: ShardedL2Fib::new(),
             stats: L2AtomicStats::default(),
+            vxlan_stats: vxlan::VxlanAtomicStats::default(),
+            evpn_domains: ArcSwap::from_pointee(FxHashMap::default()),
             bd_ids: RwLock::new(BdIdAllocator::default()),
             acl_counters: RwLock::new(FxHashMap::default()),
             acl_policers: RwLock::new(FxHashMap::default()),
@@ -628,10 +640,50 @@ impl SharedL2Runtime {
             guard.prune_except(&active_names);
         }
 
+        self.reconcile_static_and_evpn_macs(state, now_ns);
+        self.prune_acl_caches(&state.acls);
+    }
+
+    /// Reconcile EVPN Type-2 remote MACs, configured static MACs, and BVI MACs atomically
+    /// in a single epoch mark-and-sweep pass (zero disappearance window, #19575/#19576).
+    /// Precedence: BVI > configured static MAC > EVPN Type-2 remote MAC (EVPN is inserted
+    /// first so configured static MACs and BVI MACs always win).
+    pub(crate) fn reconcile_static_and_evpn_macs(&self, state: &L2State, now_ns: u64) {
+        let live_evpn = self.evpn_domains.load();
         let epoch = self.fib.next_static_epoch();
         for bd in &state.domains {
             self.fib
                 .set_domain_limits(bd.bd_id, bd.mac_table_size, bd.mac_aging_ns);
+            if let Some(vx) = &bd.vxlan
+                && vx.evpn_enabled
+            {
+                let evpn_macs: &[([u8; 6], IpAddr)] = live_evpn
+                    .get(&bd.bd_id)
+                    .map(|dom| dom.remote_macs.as_slice())
+                    .unwrap_or_else(|| vx.snapshot_evpn_macs.as_slice());
+                for &(mac, vtep_ip) in evpn_macs {
+                    let _ = self.fib.insert_static_with_epoch(
+                        bd.bd_id,
+                        mac,
+                        L2Endpoint::RemoteVtep {
+                            vni: vx.vni,
+                            vtep_ip,
+                            split_horizon_group: vxlan::VXLAN_SPLIT_HORIZON_GROUP,
+                            redundancy_group: vx.underlay_rg,
+                        },
+                        now_ns,
+                        epoch,
+                    );
+                }
+            }
+            for sm in &bd.static_macs {
+                if !self
+                    .fib
+                    .insert_static_with_epoch(bd.bd_id, sm.mac, sm.endpoint, now_ns, epoch)
+                {
+                    self.stats.learn_full.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             if let Some(bvi) = &bd.bvi {
                 let _ = self.fib.insert_static_with_epoch(
                     bd.bd_id,
@@ -643,17 +695,76 @@ impl SharedL2Runtime {
                     epoch,
                 );
             }
-            for sm in &bd.static_macs {
-                if !self
-                    .fib
-                    .insert_static_with_epoch(bd.bd_id, sm.mac, sm.endpoint, now_ns, epoch)
-                {
-                    self.stats.learn_full.fetch_add(1, Ordering::Relaxed);
-                }
-            }
         }
         let _ = self.fib.sweep_stale_static_entries(epoch);
-        self.prune_acl_caches(&state.acls);
+    }
+
+    /// Apply a live `sync_evpn_fdb` push from the control plane and reconcile Type-2 MACs (#19576).
+    /// Precomputes merged VTEP slice + O(1) hash set per domain for zero-alloc fast-path lookups.
+    pub(crate) fn sync_evpn_domains(
+        &self,
+        state: &L2State,
+        updates: &[crate::protocol::EvpnDomainSyncSnapshot],
+        now_ns: u64,
+    ) {
+        let mut next: FxHashMap<u16, Arc<vxlan::EvpnLiveDomain>> = FxHashMap::default();
+        for upd in updates {
+            let Some(bd_id) = state.domain_id_by_name(&upd.bridge_domain) else {
+                continue;
+            };
+            let Some(&bd_idx) = state.domain_by_id.get(&bd_id) else {
+                continue;
+            };
+            let Some(bd) = state.domains.get(bd_idx as usize) else {
+                continue;
+            };
+            let Some(vx) = bd.vxlan.as_ref() else {
+                continue;
+            };
+            let valid_remote_vtep = |ip: IpAddr| -> bool {
+                ip != vx.local_vtep
+                    && ip.is_ipv4() == vx.local_vtep.is_ipv4()
+                    && !ip.is_unspecified()
+                    && !ip.is_loopback()
+                    && !ip.is_multicast()
+            };
+            let mut remote_vteps: Vec<IpAddr> = Vec::with_capacity(upd.remote_vteps.len());
+            for raw in &upd.remote_vteps {
+                if let Ok(ip) = raw.trim().parse::<IpAddr>()
+                    && valid_remote_vtep(ip)
+                    && !remote_vteps.contains(&ip)
+                {
+                    remote_vteps.push(ip);
+                }
+            }
+            let mut remote_macs: Vec<([u8; 6], IpAddr)> = Vec::with_capacity(upd.remote_macs.len());
+            for m in &upd.remote_macs {
+                if let Some(mac) = parse_mac(&m.mac)
+                    && let Ok(ip) = m.remote_vtep.trim().parse::<IpAddr>()
+                    && valid_remote_vtep(ip)
+                    && fib::mac_is_learnable(mac)
+                {
+                    remote_macs.push((mac, ip));
+                }
+            }
+            let (merged_vteps, merged_vtep_set) = vxlan::build_effective_vtep_index(
+                vx.local_vtep,
+                &vx.static_remote_vteps,
+                &remote_vteps,
+            );
+            next.insert(
+                bd_id,
+                Arc::new(vxlan::EvpnLiveDomain {
+                    vni: vx.vni,
+                    remote_vteps,
+                    merged_vteps,
+                    merged_vtep_set,
+                    remote_macs,
+                }),
+            );
+        }
+        self.evpn_domains.store(Arc::new(next));
+        self.reconcile_static_and_evpn_macs(state, now_ns);
     }
 
     fn prune_acl_caches(&self, acls: &L2AclState) {

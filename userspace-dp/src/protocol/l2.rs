@@ -82,6 +82,9 @@ pub(crate) struct BridgeDomainSnapshot {
         deserialize_with = "crate::protocol::null_tolerant_vec"
     )]
     pub static_macs: Vec<BridgeStaticMacSnapshot>,
+    /// #19576: optional VXLAN overlay binding for this bridge domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vxlan: Option<super::vxlan::BridgeVxlanSnapshot>,
 }
 
 /// One member interface belonging to a bridge domain.
@@ -339,4 +342,21 @@ pub(crate) struct L2BridgeDomainStatus {
     pub filter_input: String,
     #[serde(rename = "filter_output", default, skip_serializing_if = "String::is_empty")]
     pub filter_output: String,
+    #[serde(default, skip_serializing_if = "u32_is_zero")]
+    pub vni: u32,
+    #[serde(rename = "local_vtep", default, skip_serializing_if = "String::is_empty")]
+    pub local_vtep: String,
+    #[serde(
+        rename = "remote_vteps",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protocol::null_tolerant_vec"
+    )]
+    pub remote_vteps: Vec<String>,
+    #[serde(
+        rename = "evpn_enabled",
+        default,
+        skip_serializing_if = "crate::protocol::bool_is_false"
+    )]
+    pub evpn_enabled: bool,
 }

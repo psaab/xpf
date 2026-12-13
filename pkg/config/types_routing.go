@@ -597,6 +597,7 @@ type ProtocolsConfig struct {
 	RouterAdvertisement []*RAInterfaceConfig
 	LLDP                *LLDPConfig
 	MPLS                *MPLSConfig `json:",omitempty"`
+	EVPN                *EVPNConfig `json:",omitempty"`
 }
 
 // LLDPConfig holds LLDP (Link Layer Discovery Protocol) configuration.
@@ -980,9 +981,11 @@ type BGPNeighbor struct {
 	Import               []string // import policies (route-map in): group default + per-neighbor override; last wins (most-specific); #2490
 	FamilyInet           bool     // activate under address-family ipv4 unicast
 	FamilyInet6          bool     // activate under address-family ipv6 unicast
-	UnsupportedInetSAFI  bool     `json:"-"` // unsupported inet SAFI; prevents unicast fallback activation
-	UnsupportedInet6SAFI bool     `json:"-"` // compiler-only SAFI evidence (#11815)
-	CrossFamilyInet      bool     `json:"-"` // IPv6 peer's unrenderable inet family; suppresses default activation (#12185)
+	FamilyEVPN           bool     `json:",omitempty"` // activate under address-family l2vpn evpn (#19576)
+	UnsupportedInetSAFI  bool     `json:"-"`          // unsupported inet SAFI; prevents unicast fallback activation
+	UnsupportedInet6SAFI bool     `json:"-"`          // compiler-only SAFI evidence (#11815)
+	UnsupportedEVPNSAFI  bool     `json:"-"`          // unsupported evpn SAFI; prevents unicast fallback activation (#19576)
+	CrossFamilyInet      bool     `json:"-"`          // IPv6 peer's unrenderable inet family; suppresses default activation (#12185)
 	GroupName            string   // BGP group name (for display)
 	AuthPassword         Secret   // TCP MD5 password for BGP session; redacted on marshal (#2053)
 	authPasswordFile     string   // optional 0600 secretfile path resolved during compile (#19589)

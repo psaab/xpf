@@ -85,9 +85,18 @@ pub(crate) enum L2IngressAction {
     },
     /// Known unicast frame ready for direct TX out one member port.
     UnicastTx(L2TxTarget),
-    /// BUM frame flooded across active bridge-domain members, with optional BVI punt/reply.
+    /// Known unicast frame destined behind a remote VXLAN VTEP (#19576).
+    UnicastVxlan {
+        bd_id: u16,
+        vni: u32,
+        remote_vtep: IpAddr,
+        inner_frame: PooledBuffer,
+    },
+    /// BUM frame flooded across active bridge-domain members (and remote VTEPs for head-end
+    /// replication), with optional BVI punt/reply.
     FloodTx {
         targets: SmallVec<[L2TxTarget; 8]>,
+        vxlan_targets: SmallVec<[(u16, u32, IpAddr); 4]>,
         bvi_punt: Option<L2BviPunt>,
     },
 }
@@ -103,8 +112,18 @@ pub(crate) enum L3ToBviAction {
     MtuExceeded { mtu: usize },
     /// Known unicast destination MAC in bridge domain: TX out one member port.
     UnicastTx(L2TxTarget),
-    /// Unknown unicast or broadcast/multicast: flood across active bridge-domain members.
-    FloodTx(SmallVec<[L2TxTarget; 8]>),
+    /// Known unicast destination MAC behind a remote VXLAN VTEP (#19576).
+    UnicastVxlan {
+        bd_id: u16,
+        vni: u32,
+        remote_vtep: IpAddr,
+    },
+    /// Unknown unicast or broadcast/multicast: flood across active bridge-domain members
+    /// and any remote VXLAN VTEPs (head-end replication).
+    FloodTx {
+        targets: SmallVec<[L2TxTarget; 8]>,
+        vxlan_targets: SmallVec<[(u16, u32, IpAddr); 4]>,
+    },
 }
 
 #[inline]
@@ -132,7 +151,7 @@ fn evaluate_filter_chain(
 
 /// Prepare one egress frame for `member`: check link/HA, rewrite VLAN + MTU into a pooled
 /// buffer (transmitting trunk native-VLAN frames untagged), and evaluate egress L2 ACL.
-fn prepare_egress_member(
+pub(super) fn prepare_egress_member(
     l2_state: &L2State,
     bd: &BridgeDomainRuntime,
     member: &L2MemberRuntime,
@@ -200,7 +219,7 @@ fn prepare_egress_member(
 }
 
 /// Strip one outer 802.1Q/802.1ad tag from `raw_frame` if present (for BVI L3 termination).
-fn strip_outer_vlan_for_bvi(raw_frame: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn strip_outer_vlan_for_bvi(raw_frame: &[u8]) -> Option<Vec<u8>> {
     if raw_frame.len() < 18 {
         return None;
     }
@@ -452,6 +471,28 @@ fn evaluate_l2_unicast(
         }
     }
 
+    if let L2Endpoint::RemoteVtep { vni, vtep_ip, .. } = dst_ep {
+        if let Some(vx) = &bd.vxlan
+            && vx.vni == vni
+        {
+            if let Err(reason) =
+                check_bd_output_acl_for_vxlan(l2_state, bd, runtime, raw_frame, now_ns)
+            {
+                return Some(L2IngressAction::Drop(reason));
+            }
+            // RFC 7348 §6.1: strip local bridge-domain 802.1Q tag before VXLAN encap.
+            let inner_buf = strip_local_vlan_for_vxlan_pooled(raw_frame);
+            runtime.stats.known_unicast.fetch_add(1, Ordering::Relaxed);
+            return Some(L2IngressAction::UnicastVxlan {
+                bd_id: bd.bd_id,
+                vni,
+                remote_vtep: vtep_ip,
+                inner_frame: inner_buf,
+            });
+        }
+        return None;
+    }
+
     let dst_member = bd.find_member_by_endpoint(dst_ep)?;
     Some(
         match prepare_egress_member(l2_state, bd, dst_member, raw_frame, now_ns, ha_active) {
@@ -560,17 +601,40 @@ fn evaluate_l2_bum_flood(
         }
     }
 
-    if targets.is_empty() && bvi_punt.is_none() {
+    let mut vxlan_targets: SmallVec<[(u16, u32, IpAddr); 4]> = SmallVec::new();
+    if ingress_member.split_horizon_group != super::vxlan::VXLAN_SPLIT_HORIZON_GROUP
+        && let Some(vx) = &bd.vxlan
+    {
+        let vteps = vx.effective_remote_vteps(bd.bd_id, runtime);
+        if !vteps.is_empty()
+            && check_bd_output_acl_for_vxlan(l2_state, bd, runtime, raw_frame, now_ns).is_ok()
+        {
+            for &remote_vtep in vteps.iter() {
+                if targets.len() + vxlan_targets.len() >= MAX_BUM_FLOOD_MEMBERS {
+                    runtime.stats.flood_capped.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+                vxlan_targets.push((bd.bd_id, vx.vni, remote_vtep));
+            }
+        }
+    }
+
+    if targets.is_empty() && vxlan_targets.is_empty() && bvi_punt.is_none() {
         runtime.stats.inc_drop(L2DropReason::NoMembers);
         return L2IngressAction::Drop(L2DropReason::NoMembers);
     }
-    if !targets.is_empty() {
+    let total_copies = targets.len() + vxlan_targets.len();
+    if total_copies > 0 {
         runtime
             .stats
             .flood_copies
-            .fetch_add(targets.len() as u64, Ordering::Relaxed);
+            .fetch_add(total_copies as u64, Ordering::Relaxed);
     }
-    L2IngressAction::FloodTx { targets, bvi_punt }
+    L2IngressAction::FloodTx {
+        targets,
+        vxlan_targets,
+        bvi_punt,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -647,33 +711,51 @@ pub(crate) fn evaluate_l3_to_bvi_egress(
 
     if (dst_mac[0] & 0x01) == 0
         && let Some((dst_ep, _)) = runtime.fib.lookup(bd.bd_id, dst_mac)
-        && let Some(dst_member) = bd.find_member_by_endpoint(dst_ep)
     {
-        return match prepare_egress_member(
-            l2_state,
-            bd,
-            dst_member,
-            routed_frame,
-            now_ns,
-            &ha_active,
-        ) {
-            Ok(target) => {
-                runtime.stats.known_unicast.fetch_add(1, Ordering::Relaxed);
-                L3ToBviAction::UnicastTx(target)
+        if let L2Endpoint::RemoteVtep { vni, vtep_ip, .. } = dst_ep
+            && let Some(vx) = &bd.vxlan
+            && vx.vni == vni
+        {
+            if let Err(reason) =
+                check_bd_output_acl_for_vxlan(l2_state, bd, runtime, routed_frame, now_ns)
+            {
+                return L3ToBviAction::Drop(reason);
             }
-            Err((L2DropReason::MtuExceeded, mtu)) => {
-                runtime.stats.inc_drop(L2DropReason::MtuExceeded);
-                L3ToBviAction::MtuExceeded { mtu }
-            }
-            Err((reason, _)) => {
-                runtime.stats.inc_drop(reason);
-                L3ToBviAction::Drop(reason)
-            }
-        };
+            runtime.stats.known_unicast.fetch_add(1, Ordering::Relaxed);
+            return L3ToBviAction::UnicastVxlan {
+                bd_id: bd.bd_id,
+                vni,
+                remote_vtep: vtep_ip,
+            };
+        }
+        if let Some(dst_member) = bd.find_member_by_endpoint(dst_ep) {
+            return match prepare_egress_member(
+                l2_state,
+                bd,
+                dst_member,
+                routed_frame,
+                now_ns,
+                &ha_active,
+            ) {
+                Ok(target) => {
+                    runtime.stats.known_unicast.fetch_add(1, Ordering::Relaxed);
+                    L3ToBviAction::UnicastTx(target)
+                }
+                Err((L2DropReason::MtuExceeded, mtu)) => {
+                    runtime.stats.inc_drop(L2DropReason::MtuExceeded);
+                    L3ToBviAction::MtuExceeded { mtu }
+                }
+                Err((reason, _)) => {
+                    runtime.stats.inc_drop(reason);
+                    L3ToBviAction::Drop(reason)
+                }
+            };
+        }
     }
 
     runtime.stats.flooded.fetch_add(1, Ordering::Relaxed);
     let mut targets: SmallVec<[L2TxTarget; 8]> = SmallVec::new();
+    let mut vxlan_targets: SmallVec<[(u16, u32, IpAddr); 4]> = SmallVec::new();
     let mut min_exceeded_mtu: Option<usize> = None;
     for member in &bd.members {
         if targets.len() >= MAX_BUM_FLOOD_MEMBERS {
@@ -689,8 +771,22 @@ pub(crate) fn evaluate_l3_to_bvi_egress(
             Err((reason, _)) => runtime.stats.inc_drop(reason),
         }
     }
+    if let Some(vx) = &bd.vxlan {
+        let vteps = vx.effective_remote_vteps(bd.bd_id, runtime);
+        if !vteps.is_empty()
+            && check_bd_output_acl_for_vxlan(l2_state, bd, runtime, routed_frame, now_ns).is_ok()
+        {
+            for &remote_vtep in vteps.iter() {
+                if targets.len() + vxlan_targets.len() >= MAX_BUM_FLOOD_MEMBERS {
+                    runtime.stats.flood_capped.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+                vxlan_targets.push((bd.bd_id, vx.vni, remote_vtep));
+            }
+        }
+    }
 
-    if targets.is_empty() {
+    if targets.is_empty() && vxlan_targets.is_empty() {
         if let Some(mtu) = min_exceeded_mtu {
             return L3ToBviAction::MtuExceeded { mtu };
         }
@@ -700,6 +796,57 @@ pub(crate) fn evaluate_l3_to_bvi_egress(
     runtime
         .stats
         .flood_copies
-        .fetch_add(targets.len() as u64, Ordering::Relaxed);
-    L3ToBviAction::FloodTx(targets)
+        .fetch_add((targets.len() + vxlan_targets.len()) as u64, Ordering::Relaxed);
+    L3ToBviAction::FloodTx {
+        targets,
+        vxlan_targets,
+    }
+}
+
+/// Strip an outer 802.1Q local bridge-domain VLAN tag before VXLAN encapsulation
+/// per RFC 7348 §6.1, writing directly into a [`PooledBuffer`] (zero heap alloc).
+pub(crate) fn strip_local_vlan_for_vxlan_pooled(raw_frame: &[u8]) -> PooledBuffer {
+    if raw_frame.len() >= 18 && u16::from_be_bytes([raw_frame[12], raw_frame[13]]) == 0x8100 {
+        let vlan_id = u16::from_be_bytes([raw_frame[14], raw_frame[15]]) & 0x0fff;
+        if vlan_id > 0 {
+            let mut out = checkout_with_capacity(raw_frame.len() - 4);
+            out.buf.clear();
+            out.buf.extend_from_slice(&raw_frame[0..12]);
+            out.buf.extend_from_slice(&raw_frame[16..]);
+            return out;
+        }
+    }
+    let mut out = checkout_with_capacity(raw_frame.len());
+    out.buf.clear();
+    out.buf.extend_from_slice(raw_frame);
+    out
+}
+
+/// Evaluate bridge-domain output L2 ACL (`bd.filter_output`) before VXLAN overlay egress.
+#[inline]
+fn check_bd_output_acl_for_vxlan(
+    l2_state: &L2State,
+    bd: &BridgeDomainRuntime,
+    runtime: &SharedL2Runtime,
+    frame: &[u8],
+    now_ns: u64,
+) -> Result<(), L2DropReason> {
+    let Some(filter_idx) = bd.filter_output else {
+        return Ok(());
+    };
+    let Some(fields) = L2FrameFields::parse(frame) else {
+        runtime.stats.inc_drop(L2DropReason::Malformed);
+        return Err(L2DropReason::Malformed);
+    };
+    match l2_state.acls.evaluate(filter_idx, &fields, now_ns) {
+        L2AclVerdict::Accept => Ok(()),
+        L2AclVerdict::Discard => {
+            runtime.stats.inc_drop(L2DropReason::AclDiscard);
+            Err(L2DropReason::AclDiscard)
+        }
+        L2AclVerdict::PolicerDiscard => {
+            runtime.stats.inc_drop(L2DropReason::AclPolicer);
+            Err(L2DropReason::AclPolicer)
+        }
+    }
 }

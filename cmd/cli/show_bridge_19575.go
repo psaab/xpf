@@ -82,9 +82,15 @@ func (c *ctl) handleShowEthernetSwitching(args []string) error {
 		printRemoteTreeHelp("show ethernet-switching:", "show", "ethernet-switching")
 		return nil
 	}
-	sub, err := resolveBridgeSubcommand19575(args[0], []string{"table"})
-	if err != nil || sub != "table" {
+	sub, err := resolveBridgeSubcommand19575(args[0], []string{"table", "vxlan-tunnel-end-point"})
+	if err != nil {
 		return err
+	}
+	if sub == "vxlan-tunnel-end-point" {
+		if len(args) > 1 {
+			return fmt.Errorf("unexpected argument(s) %v after %q", args[1:], "show ethernet-switching vxlan-tunnel-end-point")
+		}
+		return c.showText("ethernet-switching-vxlan-vtep")
 	}
 	bdFilter := ""
 	if len(args) >= 2 {

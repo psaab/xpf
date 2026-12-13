@@ -132,6 +132,7 @@ var valueSlotBindings = map[string]slotAdjudication{
 	"show bridge domain":                          {bindFixedPosition, "show_bridge_19575.go handleShowBridge: optional args[1] packed into bridge-domains:<name>"},
 	"show bridge mac-table":                       {bindFixedPosition, "show_bridge_19575.go handleShowBridge: optional args[1] packed into bridge-mac-table:<name>"},
 	"show ethernet-switching table bridge-domain": {bindFixedPosition, "show_bridge_19575.go handleShowEthernetSwitching: optional args[2] packed into ethernet-switching-table:<name>"},
+	"show evpn database bridge-domain":            {bindFixedPosition, "show_vxlan_19576.go handleShowEVPN: optional args[2] packed into evpn-database:<name>"},
 }
 
 // discoverValueSlots walks the operational tree and returns every path whose

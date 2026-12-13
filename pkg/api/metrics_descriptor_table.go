@@ -129,6 +129,7 @@ var collectorDescFamilies = []collectorDescFamily{
 	{name: "bmpforwarding", init: (*xpfCollector).initBMPForwardingDescriptors, fields: collectorDescBMPForwarding},
 	{name: "tailscale", init: (*xpfCollector).initTailscaleDescriptors, fields: collectorDescTailscale},
 	{name: "userspacel2", init: (*xpfCollector).initUserspaceL2Descriptors, fields: collectorDescUserspaceL2},
+	{name: "userspacevxlan", init: (*xpfCollector).initUserspaceVxlanDescriptors, fields: collectorDescUserspaceVxlan},
 }
 
 // initGlobalDescriptors (metrics_descriptors_global.go).
@@ -1096,4 +1097,17 @@ var collectorDescUserspaceL2 = []int{
 	xpfCollectorDescFieldIndex("l2BviArpRepliedTotal"),
 	xpfCollectorDescFieldIndex("l2MACEntries"),
 	xpfCollectorDescFieldIndex("l2BridgeDomains"),
+}
+
+// initUserspaceVxlanDescriptors (metrics_vxlan_19576.go).
+var collectorDescUserspaceVxlan = []int{
+	xpfCollectorDescFieldIndex("vxlanEncapPacketsTotal"),
+	xpfCollectorDescFieldIndex("vxlanEncapBytesTotal"),
+	xpfCollectorDescFieldIndex("vxlanDecapPacketsTotal"),
+	xpfCollectorDescFieldIndex("vxlanDecapBytesTotal"),
+	xpfCollectorDescFieldIndex("vxlanHeadEndReplicationsTotal"),
+	xpfCollectorDescFieldIndex("vxlanPMTUICMPSentTotal"),
+	xpfCollectorDescFieldIndex("vxlanDropsTotal"),
+	xpfCollectorDescFieldIndex("vxlanActiveVteps"),
+	xpfCollectorDescFieldIndex("vxlanEVPNRemoteMACs"),
 }

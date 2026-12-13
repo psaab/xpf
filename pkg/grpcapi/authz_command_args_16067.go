@@ -470,6 +470,7 @@ var argumentSampleCommands16067 = []string{
 	"show bridge domain bd100",
 	"show bridge mac-table bd100",
 	"show ethernet-switching table bridge-domain bd100",
+	"show evpn database bridge-domain bd100",
 	"clear bridge mac-table bd100",
 	"clear ethernet-switching table bd100",
 }

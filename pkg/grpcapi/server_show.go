@@ -113,6 +113,15 @@ func (s *Server) showText(ctx context.Context, req *pb.ShowTextRequest) (*pb.Sho
 	if strings.HasPrefix(req.Topic, "ethernet-switching-table:") {
 		return s.showBridgeMACTable(strings.TrimSpace(strings.TrimPrefix(req.Topic, "ethernet-switching-table:")), &buf)
 	}
+	if req.Topic == "ethernet-switching-vxlan-vtep" {
+		return s.showVxlanVteps(cfg, &buf)
+	}
+	if req.Topic == "evpn-database" {
+		return s.showEvpnDatabase(strings.TrimSpace(req.Filter), &buf)
+	}
+	if strings.HasPrefix(req.Topic, "evpn-database:") {
+		return s.showEvpnDatabase(strings.TrimSpace(strings.TrimPrefix(req.Topic, "evpn-database:")), &buf)
+	}
 
 	// #4228 Gap 7: vSRX CoS show commands over existing data.
 	if req.Topic == "interfaces-queue" || strings.HasPrefix(req.Topic, "interfaces-queue:") {

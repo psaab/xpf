@@ -76,7 +76,8 @@ fn compile_bridge_domain(
 
     let members = compile_bd_members(&bd_snap.members, bd_idx, state);
     let bvi = compile_bd_bvi(snapshot, bd_snap, bd_idx, bd_id, ordinal, state);
-    let static_macs = compile_bd_static_macs(&bd_snap.static_macs, &members, &vlan_ids);
+    let mut static_macs = compile_bd_static_macs(&bd_snap.static_macs, &members, &vlan_ids);
+    let vxlan = compile_bd_vxlan(bd_snap, bd_idx, &mut static_macs, state);
 
     BridgeDomainRuntime {
         bd_id,
@@ -89,7 +90,117 @@ fn compile_bridge_domain(
         static_macs,
         filter_input: state.acls.filter_index(&bd_snap.filter_input),
         filter_output: state.acls.filter_index(&bd_snap.filter_output),
+        vxlan,
     }
+}
+
+fn compile_bd_vxlan(
+    bd_snap: &BridgeDomainSnapshot,
+    bd_idx: u16,
+    static_macs: &mut Vec<L2StaticMacRuntime>,
+    state: &mut L2State,
+) -> Option<super::vxlan::VxlanDomainRuntime> {
+    let vx_snap = bd_snap.vxlan.as_ref()?;
+    if vx_snap.vni == 0 || vx_snap.vni > 0x00FF_FFFF {
+        return None;
+    }
+    let local_vtep = vx_snap.local_vtep.trim().parse::<IpAddr>().ok()?;
+    let dst_port = if vx_snap.dst_port > 0 {
+        vx_snap.dst_port
+    } else {
+        super::vxlan::VXLAN_DEFAULT_PORT
+    };
+    let underlay_ri = vx_snap.underlay_routing_instance.trim().to_string();
+    let (underlay_table_v4, underlay_table_v6) = if underlay_ri.is_empty() {
+        ("inet.0".to_string(), "inet6.0".to_string())
+    } else {
+        (
+            format!("{underlay_ri}.inet.0"),
+            format!("{underlay_ri}.inet6.0"),
+        )
+    };
+    let mut static_remote_vteps = Vec::with_capacity(vx_snap.static_remote_vteps.len());
+    for raw in &vx_snap.static_remote_vteps {
+        if let Ok(ip) = raw.trim().parse::<IpAddr>()
+            && ip.is_ipv4() == local_vtep.is_ipv4()
+            && ip != local_vtep
+            && !static_remote_vteps.contains(&ip)
+        {
+            static_remote_vteps.push(ip);
+        }
+    }
+    let mut snapshot_evpn_vteps = Vec::with_capacity(vx_snap.evpn_remote_vteps.len());
+    for raw in &vx_snap.evpn_remote_vteps {
+        if let Ok(ip) = raw.trim().parse::<IpAddr>()
+            && ip.is_ipv4() == local_vtep.is_ipv4()
+            && ip != local_vtep
+            && !snapshot_evpn_vteps.contains(&ip)
+        {
+            snapshot_evpn_vteps.push(ip);
+        }
+    }
+    let mut snapshot_evpn_macs = Vec::with_capacity(vx_snap.evpn_remote_macs.len());
+    for m in &vx_snap.evpn_remote_macs {
+        if let Some(mac) = parse_mac(&m.mac)
+            && let Ok(vtep_ip) = m.remote_vtep.trim().parse::<IpAddr>()
+            && vtep_ip.is_ipv4() == local_vtep.is_ipv4()
+            && vtep_ip != local_vtep
+            && !vtep_ip.is_unspecified()
+            && !vtep_ip.is_loopback()
+            && !vtep_ip.is_multicast()
+            && super::fib::mac_is_learnable(mac)
+        {
+            snapshot_evpn_macs.push((mac, vtep_ip));
+        }
+    }
+    let _ = static_macs;
+
+    let (fallback_vteps, fallback_vtep_set) = super::vxlan::build_effective_vtep_index(
+        local_vtep,
+        &static_remote_vteps,
+        if vx_snap.evpn_enabled {
+            &snapshot_evpn_vteps
+        } else {
+            &[]
+        },
+    );
+    let local_underlay_table = if local_vtep.is_ipv6() {
+        underlay_table_v6.clone()
+    } else {
+        underlay_table_v4.clone()
+    };
+
+    state.vxlan.has_vxlan = true;
+    if !state.vxlan.listen_ports.contains(&dst_port) {
+        state.vxlan.listen_ports.push(dst_port);
+    }
+    state.vxlan.local_vtep_ips.insert(local_vtep);
+    state.vxlan.endpoint_index.insert(
+        (vx_snap.underlay_routing_domain, local_vtep, dst_port),
+        local_underlay_table,
+    );
+    state
+        .vxlan
+        .decap_index
+        .insert((vx_snap.underlay_routing_domain, vx_snap.vni), bd_idx);
+
+    Some(super::vxlan::VxlanDomainRuntime {
+        vni: vx_snap.vni,
+        local_vtep,
+        dst_port,
+        underlay_routing_instance: underlay_ri,
+        underlay_routing_domain: vx_snap.underlay_routing_domain,
+        underlay_table_v4,
+        underlay_table_v6,
+        underlay_rg: vx_snap.underlay_rg.max(0),
+        ingress_node_replication: vx_snap.ingress_node_replication,
+        evpn_enabled: vx_snap.evpn_enabled,
+        static_remote_vteps,
+        snapshot_evpn_vteps,
+        snapshot_evpn_macs,
+        fallback_vteps,
+        fallback_vtep_set,
+    })
 }
 
 fn compile_bd_members(

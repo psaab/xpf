@@ -2,7 +2,10 @@
 
 use super::*;
 use crate::l2::{L2Endpoint, format_mac};
-use crate::protocol::{L2BridgeDomainStatus, L2MacEntryStatus, L2StatsStatus};
+use crate::protocol::{
+    EvpnDatabaseEntryStatus, EvpnDomainSyncSnapshot, L2BridgeDomainStatus, L2MacEntryStatus,
+    L2StatsStatus, VxlanStatsStatus, VxlanVtepStatus,
+};
 
 impl super::Coordinator {
     /// Snapshot aggregate userspace L2 counters for `ProcessStatus::l2_stats`.
@@ -188,6 +191,18 @@ impl super::Coordinator {
                 .and_then(|idx| l2.acls.filters.get(idx))
                 .map(|f| f.name.clone())
                 .unwrap_or_default();
+            let (vni, local_vtep, remote_vteps, evpn_enabled) = match &bd.vxlan {
+                Some(vx) => (
+                    vx.vni,
+                    vx.local_vtep.to_string(),
+                    vx.effective_remote_vteps(bd.bd_id, rt)
+                        .into_iter()
+                        .map(|ip| ip.to_string())
+                        .collect(),
+                    vx.evpn_enabled,
+                ),
+                None => (0, String::new(), Vec::new(), false),
+            };
             out.push(L2BridgeDomainStatus {
                 name: bd.name.clone(),
                 vlan_ids: bd.vlan_ids.clone(),
@@ -200,8 +215,219 @@ impl super::Coordinator {
                 members: bd.members.iter().map(|m| m.name.clone()).collect(),
                 filter_input,
                 filter_output,
+                vni,
+                local_vtep,
+                remote_vteps,
+                evpn_enabled,
             });
         }
         out
+    }
+
+    /// Snapshot aggregate userspace VXLAN overlay counters for `ProcessStatus::vxlan_stats` (#19576).
+    /// Returns `None` when no VXLAN bridge domains are configured and all counters are zero.
+    pub fn vxlan_stats_status(&self) -> Option<VxlanStatsStatus> {
+        let view = self.ha.runtime.load();
+        let fwd = view.forwarding();
+        let l2 = if fwd.l2.has_bridge_domains {
+            &fwd.l2
+        } else {
+            &self.forwarding.l2
+        };
+        let rt = if fwd.l2.has_bridge_domains {
+            &fwd.l2_runtime
+        } else {
+            &self.forwarding.l2_runtime
+        };
+        let snap = rt.vxlan_stats.snapshot();
+        let mut active_vteps: u64 = 0;
+        let mut evpn_remote_macs: u64 = 0;
+        let live_evpn = rt.evpn_domains.load();
+        for bd in &l2.domains {
+            if let Some(vx) = &bd.vxlan {
+                active_vteps += vx.effective_remote_vteps(bd.bd_id, rt).len() as u64;
+                if let Some(dom) = live_evpn.get(&bd.bd_id) {
+                    evpn_remote_macs += dom.remote_macs.len() as u64;
+                }
+            }
+        }
+        if !l2.vxlan.has_vxlan
+            && active_vteps == 0
+            && snap.encap_packets == 0
+            && snap.decap_packets == 0
+            && snap.head_end_replications == 0
+            && snap.split_horizon_dropped == 0
+            && snap.invalid_header_dropped == 0
+            && snap.unknown_vni_dropped == 0
+            && snap.underlay_miss_dropped == 0
+            && snap.ha_inactive_dropped == 0
+            && snap.pmtu_exceeded == 0
+            && snap.pmtu_icmp_sent == 0
+            && snap.frame_too_large_dropped == 0
+        {
+            return None;
+        }
+        Some(VxlanStatsStatus {
+            encap_packets: snap.encap_packets,
+            encap_bytes: snap.encap_bytes,
+            decap_packets: snap.decap_packets,
+            decap_bytes: snap.decap_bytes,
+            head_end_replications: snap.head_end_replications,
+            split_horizon_dropped: snap.split_horizon_dropped,
+            invalid_header_dropped: snap.invalid_header_dropped,
+            unknown_vni_dropped: snap.unknown_vni_dropped,
+            underlay_miss_dropped: snap.underlay_miss_dropped,
+            ha_inactive_dropped: snap.ha_inactive_dropped,
+            pmtu_exceeded: snap.pmtu_exceeded,
+            pmtu_icmp_sent: snap.pmtu_icmp_sent,
+            frame_too_large_dropped: snap.frame_too_large_dropped,
+            active_vteps,
+            evpn_remote_macs,
+        })
+    }
+
+    /// Apply a live `sync_evpn_fdb` push from the control plane (#19576).
+    pub fn sync_evpn_fdb(&self, updates: &[EvpnDomainSyncSnapshot]) {
+        let view = self.ha.runtime.load();
+        let fwd = view.forwarding();
+        let l2 = if fwd.l2.has_bridge_domains {
+            &fwd.l2
+        } else {
+            &self.forwarding.l2
+        };
+        let rt = if fwd.l2.has_bridge_domains {
+            &fwd.l2_runtime
+        } else {
+            &self.forwarding.l2_runtime
+        };
+        rt.sync_evpn_domains(l2, updates, monotonic_nanos());
+    }
+
+    /// Snapshot live VXLAN tunnel endpoints for `show ethernet-switching vxlan-tunnel-end-point` (#19576).
+    pub fn snapshot_vxlan_vteps(&self) -> Vec<VxlanVtepStatus> {
+        let view = self.ha.runtime.load();
+        let fwd = view.forwarding();
+        let l2 = if fwd.l2.has_bridge_domains {
+            &fwd.l2
+        } else {
+            &self.forwarding.l2
+        };
+        let rt = if fwd.l2.has_bridge_domains {
+            &fwd.l2_runtime
+        } else {
+            &self.forwarding.l2_runtime
+        };
+
+        let now_ns = monotonic_nanos();
+        let all_macs = rt.fib.snapshot_entries(None, false, now_ns);
+        let live_evpn = rt.evpn_domains.load();
+        let mut out = Vec::new();
+        for bd in &l2.domains {
+            let Some(vx) = &bd.vxlan else {
+                continue;
+            };
+            let evpn_vteps = live_evpn
+                .get(&bd.bd_id)
+                .map(|d| d.remote_vteps.as_slice())
+                .unwrap_or(vx.snapshot_evpn_vteps.as_slice());
+            let effective = vx.effective_remote_vteps(bd.bd_id, rt);
+            if effective.is_empty() {
+                out.push(VxlanVtepStatus {
+                    bridge_domain: bd.name.clone(),
+                    vni: vx.vni,
+                    local_vtep: vx.local_vtep.to_string(),
+                    remote_vtep: String::new(),
+                    dst_port: vx.dst_port,
+                    source: if vx.evpn_enabled {
+                        "evpn-idle".to_string()
+                    } else {
+                        "local".to_string()
+                    },
+                    underlay_routing_instance: vx.underlay_routing_instance.clone(),
+                    mac_count: 0,
+                });
+                continue;
+            }
+            for &remote_ip in effective.iter() {
+                let is_static = vx.static_remote_vteps.contains(&remote_ip);
+                let is_evpn = vx.evpn_enabled && evpn_vteps.contains(&remote_ip);
+                let source = match (is_static, is_evpn) {
+                    (true, true) => "static+evpn",
+                    (true, false) => "static",
+                    (false, true) => "evpn",
+                    (false, false) => "learned",
+                };
+                let mac_count = all_macs
+                    .iter()
+                    .filter(|e| {
+                        e.bd_id == bd.bd_id
+                            && matches!(
+                                e.endpoint,
+                                L2Endpoint::RemoteVtep { vni, vtep_ip, .. }
+                                    if vni == vx.vni && vtep_ip == remote_ip
+                            )
+                    })
+                    .count() as u64;
+                out.push(VxlanVtepStatus {
+                    bridge_domain: bd.name.clone(),
+                    vni: vx.vni,
+                    local_vtep: vx.local_vtep.to_string(),
+                    remote_vtep: remote_ip.to_string(),
+                    dst_port: vx.dst_port,
+                    source: source.to_string(),
+                    underlay_routing_instance: vx.underlay_routing_instance.clone(),
+                    mac_count,
+                });
+            }
+        }
+        out
+    }
+
+    /// Snapshot live EVPN MAC/VTEP database for `show evpn database [bridge-domain <name>]` (#19576).
+    pub fn snapshot_evpn_database(&self, bd_filter: Option<&str>) -> Vec<EvpnDatabaseEntryStatus> {
+        let view = self.ha.runtime.load();
+        let fwd = view.forwarding();
+        let l2 = if fwd.l2.has_bridge_domains {
+            &fwd.l2
+        } else {
+            &self.forwarding.l2
+        };
+        let rt = if fwd.l2.has_bridge_domains {
+            &fwd.l2_runtime
+        } else {
+            &self.forwarding.l2_runtime
+        };
+
+        let bd_id_filter = match bd_filter {
+            Some(name) if !name.is_empty() => match l2.domain_id_by_name(name) {
+                Some(id) => Some(id),
+                None => return Vec::new(),
+            },
+            _ => None,
+        };
+        let now_ns = monotonic_nanos();
+        let entries = rt.fib.snapshot_entries(bd_id_filter, false, now_ns);
+        entries
+            .into_iter()
+            .filter_map(|e| {
+                let L2Endpoint::RemoteVtep { vni, vtep_ip, .. } = e.endpoint else {
+                    return None;
+                };
+                let bd_name = l2.domain_name(e.bd_id).to_string();
+                let origin = if e.is_static {
+                    "evpn-type2".to_string()
+                } else {
+                    "data-plane".to_string()
+                };
+                Some(EvpnDatabaseEntryStatus {
+                    bridge_domain: bd_name,
+                    vni,
+                    mac: format_mac(e.mac),
+                    remote_vtep: vtep_ip.to_string(),
+                    origin,
+                    age_seconds: e.age_secs,
+                })
+            })
+            .collect()
     }
 }

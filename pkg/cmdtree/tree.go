@@ -1100,6 +1100,12 @@ var OperationalTree = map[string]*Node{
 			"table": {Desc: "Show Ethernet switching MAC table", Children: map[string]*Node{
 				"bridge-domain": {Desc: "Filter by bridge domain name", RequiresValue: true, DynamicFn: bridgeDomainNames},
 			}},
+			"vxlan-tunnel-end-point": {Desc: "Show VXLAN tunnel endpoints"},
+		}},
+		"evpn": {Desc: "Show EVPN control-plane and database information", Children: map[string]*Node{
+			"database": {Desc: "Show EVPN MAC/VTEP database", Children: map[string]*Node{
+				"bridge-domain": {Desc: "Filter by bridge domain name", RequiresValue: true, DynamicFn: bridgeDomainNames},
+			}},
 		}},
 		"version": {Desc: "Show software process revision levels"},
 		"monitor": {Desc: "Show monitor information", Children: map[string]*Node{

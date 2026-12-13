@@ -600,8 +600,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 	// lldp` takes effect without a daemon restart, and it only ever calls
 	// Apply()/Stop() on this already-constructed manager.
 	d.lldpMgr = lldp.New()
+	d.initEVPNMirror()
 	if cfg := d.store.ActiveConfig(); cfg != nil {
 		d.reconcileLLDP(cfg)
+		d.reconcileEVPNMirror(cfg)
 	}
 
 	// Event-options engine safety net. The engine was already constructed and

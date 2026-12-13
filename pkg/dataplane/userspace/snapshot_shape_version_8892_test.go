@@ -260,7 +260,7 @@ func shapeDigest8892(t *testing.T) (string, int) {
 // refuse every snapshot in exchange for nothing. The golden below moved to the
 // #9984-merge digest; ProtocolVersion was 24 until #10018's lease-wire bump.
 const (
-	snapshotShapeGolden8892 = "dbb857342acdedef1116a083b82b4697c8632004ef586802481980980756f64d"
+	snapshotShapeGolden8892 = "d88e65179bf740beab286c2413de4a6c97f9f601fef978c7f4600084409e1c6d"
 	// v13 BUMPED (issue 9412) against the SAME digest. The TCP close class
 	// crosses the HA session-sync path, and the old behaviour is the defect it
 	// fixes, so the v9 rule requires the bump. The session-sync messages are not
@@ -778,7 +778,14 @@ const (
 	//
 	// v88 -> v89 (#19587): InterfaceSnapshot adds inner_vlan_id, outer_tpid,
 	// peer_ifindex, peer_interface; TunnelEndpointSnapshot adds sequence_numbers.
-	snapshotShapeVersion8892 = 89
+	//
+	// v89 -> v90 (#19576): BridgeDomainSnapshot adds `vxlan`
+	// (`BridgeVxlanSnapshot`) for RFC 7348 VXLAN overlay encap/decap, PMTU,
+	// and live BGP EVPN FDB control-plane sync (`evpn_domains`, `vxlan_vteps`,
+	// `evpn_entries`, `vxlan_stats`). A v89 helper ignores `bridge_domains[].vxlan`
+	// and drops overlay traffic, so ProtocolVersion and golden move together
+	// (89 -> 90).
+	snapshotShapeVersion8892 = 90
 )
 
 func TestSnapshotShapeIsPinnedToProtocolVersion8892(t *testing.T) {

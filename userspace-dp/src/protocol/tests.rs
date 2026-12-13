@@ -3622,6 +3622,65 @@ fn wire_invariant_default_specimens() {
         interface: "ge-0/0/1.0".into(),
         vlan_id: 100,
     };
+    let populated_evpn_remote_mac = EvpnRemoteMacSnapshot {
+        mac: "02:ee:00:00:00:01".into(),
+        remote_vtep: "10.255.0.2".into(),
+        vni: 10100,
+    };
+    let populated_bridge_vxlan = BridgeVxlanSnapshot {
+        vni: 10100,
+        local_vtep: "10.255.0.1".into(),
+        dst_port: 4789,
+        underlay_routing_instance: "underlay".into(),
+        underlay_routing_domain: 101,
+        underlay_rg: 1,
+        ingress_node_replication: true,
+        evpn_enabled: true,
+        static_remote_vteps: vec!["10.255.0.2".into()],
+        evpn_remote_vteps: vec!["10.255.0.3".into()],
+        evpn_remote_macs: vec![populated_evpn_remote_mac.clone()],
+    };
+    let populated_evpn_domain_sync = EvpnDomainSyncSnapshot {
+        bridge_domain: "bd-19575".into(),
+        vni: 10100,
+        remote_vteps: vec!["10.255.0.3".into()],
+        remote_macs: vec![populated_evpn_remote_mac.clone()],
+    };
+    let populated_vxlan_stats = VxlanStatsStatus {
+        encap_packets: 10,
+        encap_bytes: 1200,
+        decap_packets: 11,
+        decap_bytes: 1300,
+        head_end_replications: 2,
+        split_horizon_dropped: 1,
+        invalid_header_dropped: 2,
+        unknown_vni_dropped: 3,
+        underlay_miss_dropped: 4,
+        ha_inactive_dropped: 5,
+        pmtu_exceeded: 6,
+        pmtu_icmp_sent: 7,
+        frame_too_large_dropped: 8,
+        active_vteps: 2,
+        evpn_remote_macs: 1,
+    };
+    let populated_vxlan_vtep = VxlanVtepStatus {
+        bridge_domain: "bd-19575".into(),
+        vni: 10100,
+        local_vtep: "10.255.0.1".into(),
+        remote_vtep: "10.255.0.2".into(),
+        dst_port: 4789,
+        source: "static+evpn".into(),
+        underlay_routing_instance: "underlay".into(),
+        mac_count: 1,
+    };
+    let populated_evpn_entry = EvpnDatabaseEntryStatus {
+        bridge_domain: "bd-19575".into(),
+        vni: 10100,
+        mac: "02:ee:00:00:00:01".into(),
+        remote_vtep: "10.255.0.2".into(),
+        origin: "evpn-type2".into(),
+        age_seconds: 15,
+    };
     let populated_bridge_domain = BridgeDomainSnapshot {
         name: "bd-19575".into(),
         vlan_ids: vec![100],
@@ -3634,6 +3693,7 @@ fn wire_invariant_default_specimens() {
         filter_output: "l2-out".into(),
         members: vec![populated_bridge_member.clone()],
         static_macs: vec![populated_bridge_static_mac.clone()],
+        vxlan: Some(populated_bridge_vxlan.clone()),
     };
     let populated_l2_filter_term = L2FilterTermSnapshot {
         name: "allow-arp".into(),
@@ -3698,7 +3758,29 @@ fn wire_invariant_default_specimens() {
         members: vec!["ge-0/0/1.0".into()],
         filter_input: "l2-in".into(),
         filter_output: "l2-out".into(),
+        vni: 10100,
+        local_vtep: "10.255.0.1".into(),
+        remote_vteps: vec!["10.255.0.2".into()],
+        evpn_enabled: true,
     };
+    s.insert(
+        "bridge_vxlan_snapshot".into(),
+        dump(&populated_bridge_vxlan),
+    );
+    s.insert(
+        "evpn_remote_mac_snapshot".into(),
+        dump(&populated_evpn_remote_mac),
+    );
+    s.insert(
+        "evpn_domain_sync_snapshot".into(),
+        dump(&populated_evpn_domain_sync),
+    );
+    s.insert("vxlan_stats_status".into(), dump(&populated_vxlan_stats));
+    s.insert("vxlan_vtep_status".into(), dump(&populated_vxlan_vtep));
+    s.insert(
+        "evpn_database_entry_status".into(),
+        dump(&populated_evpn_entry),
+    );
     s.insert(
         "bridge_domain_snapshot".into(),
         dump(&populated_bridge_domain),
@@ -4199,6 +4281,7 @@ fn wire_invariant_default_specimens() {
             pba_sync_cursor: 1,
             pba_sync_limit: 512,
             nat_log_drain_max: 256,
+            evpn_domains: vec![populated_evpn_domain_sync.clone()],
             ..Default::default()
         }),
     );
@@ -4600,6 +4683,8 @@ fn wire_invariant_default_specimens() {
                 transient_findings: 0,
                 violations: vec![],
             }),
+            vxlan_vteps: vec![populated_vxlan_vtep.clone()],
+            evpn_entries: vec![populated_evpn_entry.clone()],
             ..Default::default()
         }),
     );
@@ -4920,6 +5005,7 @@ fn wire_invariant_default_specimens() {
                 protocol_flows: populated_dpi_proto_flows,
             }),
             l2_stats: Some(populated_l2_stats.clone()),
+            vxlan_stats: Some(populated_vxlan_stats.clone()),
             ..Default::default()
         }),
     );

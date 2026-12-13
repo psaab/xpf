@@ -430,6 +430,7 @@ func (d *Daemon) applyTailReconcilesWithContext(ctx context.Context, cfg *config
 	// config; a disabled/empty stanza stops the running service. Bound to
 	// d.daemonCtx so the TX/RX goroutines outlive this apply call.
 	d.reconcileLLDP(cfg)
+	d.reconcileEVPNMirror(cfg)
 
 	// 17. Reconcile event-options policies (RPM-driven failover). Before
 	// #3752 this was a bare `if d.eventEngine != nil { Apply }`, and the

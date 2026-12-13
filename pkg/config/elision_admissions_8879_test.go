@@ -1499,7 +1499,8 @@ func TestDepth2UnadmittedPopulation8929(t *testing.T) {
 	//     TestDepth2MeasuredSamePairs19194_19201 -> all 6 read SAME.
 	// Net delta: 30 + 7 measured-SAME = 37 (with `zones functional-zone` admitted).
 	// #19575: +2 measured-SAME pairs under `bridge-domains`/`family bridge|ethernet-switching` -> 39.
-	wantPopulation = 39
+	// #19576: +2 measured-SAME pairs (`bridge-domains <*> vxlan`, BGP `family evpn`) -> 41 (0 measured to drop).
+	wantPopulation = 41
 
 	parentAdmitted := func(mid string) bool {
 		for stanza := range setSchema.children {

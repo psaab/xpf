@@ -129,6 +129,7 @@ func buildOneBridgeDomainSnapshot19575(
 			VlanID:    sm.VlanID,
 		})
 	}
+	snap.VXLAN = buildBridgeVXLANSnapshot19576(cfg, bd, ifaceByName)
 	return snap
 }
 

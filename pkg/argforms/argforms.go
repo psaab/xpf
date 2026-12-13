@@ -237,7 +237,7 @@ func showTextForms(base, topic, filter string) ([]string, bool) {
 			return nil, false
 		}
 		return CanonicalForms(base+" "+name, base)
-	case "ethernet-switching-table":
+	case "ethernet-switching-table", "evpn-database":
 		name := strings.TrimSpace(filter)
 		if name == "" {
 			return ChargeForms(base), true
@@ -360,7 +360,7 @@ func showTextForms(base, topic, filter string) ([]string, bool) {
 			return nil, false
 		}
 		return CanonicalForms(base+" "+name, base)
-	case "ethernet-switching-table":
+	case "ethernet-switching-table", "evpn-database":
 		name := strings.TrimSpace(strings.TrimPrefix(topic, prefix+":"))
 		if name == "" {
 			return ChargeForms(base), true

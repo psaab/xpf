@@ -399,7 +399,11 @@ use super::tailscale::{TailscaleControlRequest, TailscaleControlResponse};
 //
 // v88 -> v89 (#19587): adds InterfaceSnapshot.{inner_vlan_id,outer_tpid,peer_ifindex,peer_interface}
 // and TunnelEndpointSnapshot.sequence_numbers for QinQ, lt-* loopback pairs, and GRE sequence numbers.
-pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 89;
+//
+// v89 -> v90 (#19576): native RFC 7348 VXLAN overlay encap/decap, PMTU, and BGP EVPN FDB.
+// BridgeDomainSnapshot carries optional vxlan; ProcessStatus carries vxlan_stats;
+// ControlRequest/ControlResponse carry sync_evpn_fdb, vxlan_vteps, and evpn_database verbs.
+pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 90;
 
 /// #16589: hard cap on lease rows in ONE paged lease-export response.
 /// Sized so even a worst-case row (many permitted remotes) stays far
@@ -694,6 +698,14 @@ pub(crate) struct ControlRequest {
     pub pba_sync_limit: u32,
     #[serde(rename = "nat_log_drain_max", default, skip_serializing_if = "is_zero_u32")]
     pub nat_log_drain_max: u32,
+    /// #19576: dynamic EVPN domain state pushed by `sync_evpn_fdb`.
+    #[serde(
+        rename = "evpn_domains",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protocol::null_tolerant_vec"
+    )]
+    pub evpn_domains: Vec<super::vxlan::EvpnDomainSyncSnapshot>,
 }
 
 /// A wait-start loss baseline bound to one helper instance and status epoch.
@@ -1436,6 +1448,20 @@ pub(crate) struct ControlResponse {
         skip_serializing_if = "Option::is_none"
     )]
     pub nat_consistency: Option<NatConsistencyReportWire>,
+    /// #19576: live VXLAN tunnel endpoints returned by `vxlan_vteps`.
+    #[serde(
+        rename = "vxlan_vteps",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub vxlan_vteps: Vec<super::vxlan::VxlanVtepStatus>,
+    /// #19576: live EVPN database entries returned by `evpn_database`.
+    #[serde(
+        rename = "evpn_entries",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub evpn_entries: Vec<super::vxlan::EvpnDatabaseEntryStatus>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

@@ -179,6 +179,7 @@ fn l2_fib_learn_move_static_aging_and_cap() {
         vni: 10000,
         vtep_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
         split_horizon_group: 1,
+        redundancy_group: 0,
     };
     assert_eq!(fib.learn(1, vtep_mac, vtep_ep, 20_000_000_000), L2LearnOutcome::Learned);
     assert_eq!(fib.lookup(1, vtep_mac), Some((vtep_ep, false)));
@@ -411,6 +412,7 @@ fn l2_switching_flood_hairpin_split_horizon_and_irb_bvi_roundtrip() {
         static_macs: vec![],
         filter_input: None,
         filter_output: None,
+        vxlan: None,
     };
 
     let state = build_state_with_domain(bd, L2AclState::default());
@@ -421,7 +423,7 @@ fn l2_switching_flood_hairpin_split_horizon_and_irb_bvi_roundtrip() {
     //    (never hairpins back to ge-0/0/0.0).
     let f_ab = make_eth_frame(host_b, host_a, None, None, 0x0800, &[0x45u8; 46]);
     match evaluate_l2_ingress(&state, &runtime, 10, 0, &f_ab, 2_000_000_000, |_| true) {
-        L2IngressAction::FloodTx { targets, bvi_punt } => {
+        L2IngressAction::FloodTx { targets, bvi_punt, .. } => {
             assert!(bvi_punt.is_none(), "unknown unicast must not punt to BVI");
             assert_eq!(targets.len(), 3);
             assert!(targets.iter().all(|t| t.bind_ifindex != 10));
@@ -454,7 +456,7 @@ fn l2_switching_flood_hairpin_split_horizon_and_irb_bvi_roundtrip() {
     // 4. Split-horizon check: broadcast from vxlan-1 (shg=7) must NOT flood to vxlan-2 (shg=7).
     let f_vxlan_bcast = make_eth_frame([0xff; 6], [0x02, 0x99, 0, 0, 0, 1], None, None, 0x0800, &[0x45u8; 46]);
     match evaluate_l2_ingress(&state, &runtime, 20, 0, &f_vxlan_bcast, 4_000_000_000, |_| true) {
-        L2IngressAction::FloodTx { targets, bvi_punt } => {
+        L2IngressAction::FloodTx { targets, bvi_punt, .. } => {
             assert!(bvi_punt.is_some(), "broadcast punts to BVI");
             assert!(targets.iter().all(|t| t.bind_ifindex != 20 && t.bind_ifindex != 21));
             assert_eq!(targets.len(), 2); // only local ports 10 and 11
@@ -510,7 +512,7 @@ fn l2_switching_flood_hairpin_split_horizon_and_irb_bvi_roundtrip() {
     let unknown_host = [0x02, 0x00, 0x00, 0x00, 0x00, 0xfe];
     let routed_unknown = make_eth_frame(unknown_host, bvi_mac, None, None, 0x0800, &[0x45u8; 40]);
     match evaluate_l3_to_bvi_egress(&state, &runtime, 500, &routed_unknown, 8_000_000_000, |_| true) {
-        L3ToBviAction::FloodTx(targets) => {
+        L3ToBviAction::FloodTx { targets, .. } => {
             assert_eq!(targets.len(), 4);
         }
         other => panic!("expected FloodTx, got {other:?}"),
@@ -535,6 +537,7 @@ fn l2_ha_rg_gating_prevents_standby_learning_and_purges_on_failover() {
         static_macs: vec![],
         filter_input: None,
         filter_output: None,
+        vxlan: None,
     };
     let state = build_state_with_domain(bd, L2AclState::default());
     let runtime = SharedL2Runtime::new();
@@ -694,6 +697,7 @@ fn l2_bvi_unicast_arp_refresh_reflection_guard_ndp_ns_and_untagged_pvid() {
         static_macs: vec![],
         filter_input: None,
         filter_output: None,
+        vxlan: None,
     };
     let state = build_state_with_domain(bd, L2AclState::default());
     let runtime = SharedL2Runtime::new();

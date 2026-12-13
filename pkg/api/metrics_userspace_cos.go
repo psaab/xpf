@@ -359,3 +359,27 @@ func bucketUpperBoundNs(i int) uint64 {
 	}
 	return uint64(1) << uint(i+10)
 }
+
+// collectHelperCrashEpisodes emits #8397's
+// xpf_dataplane_helper_crash_episodes_total (moved from metrics.go to keep
+// metrics.go below the 2000-LOC modularity floor).
+func (c *xpfCollector) collectHelperCrashEpisodes(ch chan<- prometheus.Metric) {
+	if c.deps.helperCrashEpisodesFn == nil {
+		return
+	}
+	c.emitConstMetric(ch, c.helperCrashEpisodesTotal,
+		prometheus.CounterValue, float64(c.deps.helperCrashEpisodesFn()))
+}
+
+// collectForwardingSupported emits #8447's xpf_dataplane_forwarding_supported
+// (moved from metrics.go to keep metrics.go below the 2000-LOC floor).
+func (c *xpfCollector) collectForwardingSupported(ch chan<- prometheus.Metric) {
+	if c.deps.forwardingSupportedFn == nil {
+		return
+	}
+	v := 0.0
+	if c.deps.forwardingSupportedFn() {
+		v = 1
+	}
+	c.emitConstMetric(ch, c.forwardingSupported, prometheus.GaugeValue, v)
+}

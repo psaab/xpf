@@ -17,6 +17,7 @@ type BridgeDomainSnapshot struct {
 	FilterOutput     string                    `json:"filter_output,omitempty"`
 	Members          []BridgeMemberSnapshot    `json:"members,omitempty"`
 	StaticMACs       []BridgeStaticMacSnapshot `json:"static_macs,omitempty"`
+	VXLAN            *BridgeVXLANSnapshot      `json:"vxlan,omitempty"`
 }
 
 type BridgeMemberSnapshot struct {
@@ -110,6 +111,10 @@ type L2BridgeDomainStatus struct {
 	Members          []string `json:"members"`
 	FilterInput      string   `json:"filter_input,omitempty"`
 	FilterOutput     string   `json:"filter_output,omitempty"`
+	VNI              uint32   `json:"vni,omitempty"`
+	LocalVtep        string   `json:"local_vtep,omitempty"`
+	RemoteVteps      []string `json:"remote_vteps,omitempty"`
+	EVPNEnabled      bool     `json:"evpn_enabled,omitempty"`
 }
 
 // ErrUserspaceHelperNotRunning is returned when a bridge IPC call is attempted

@@ -591,7 +591,30 @@
     ],
     "vlan_ids": [
       100
-    ]
+    ],
+    "vxlan": {
+      "dst_port": 4789,
+      "evpn_enabled": true,
+      "evpn_remote_macs": [
+        {
+          "mac": "02:ee:00:00:00:01",
+          "remote_vtep": "10.255.0.2",
+          "vni": 10100
+        }
+      ],
+      "evpn_remote_vteps": [
+        "10.255.0.3"
+      ],
+      "ingress_node_replication": true,
+      "local_vtep": "10.255.0.1",
+      "static_remote_vteps": [
+        "10.255.0.2"
+      ],
+      "underlay_rg": 1,
+      "underlay_routing_domain": 101,
+      "underlay_routing_instance": "underlay",
+      "vni": 10100
+    }
   },
   "bridge_member_snapshot": {
     "bind_ifindex": 101,
@@ -614,6 +637,29 @@
     "interface": "ge-0/0/1.0",
     "mac": "02:aa:bb:cc:dd:01",
     "vlan_id": 100
+  },
+  "bridge_vxlan_snapshot": {
+    "dst_port": 4789,
+    "evpn_enabled": true,
+    "evpn_remote_macs": [
+      {
+        "mac": "02:ee:00:00:00:01",
+        "remote_vtep": "10.255.0.2",
+        "vni": 10100
+      }
+    ],
+    "evpn_remote_vteps": [
+      "10.255.0.3"
+    ],
+    "ingress_node_replication": true,
+    "local_vtep": "10.255.0.1",
+    "static_remote_vteps": [
+      "10.255.0.2"
+    ],
+    "underlay_rg": 1,
+    "underlay_routing_domain": 101,
+    "underlay_routing_instance": "underlay",
+    "vni": 10100
   },
   "capture_control_request": {
     "direction": "both",
@@ -828,7 +874,30 @@
         ],
         "vlan_ids": [
           100
-        ]
+        ],
+        "vxlan": {
+          "dst_port": 4789,
+          "evpn_enabled": true,
+          "evpn_remote_macs": [
+            {
+              "mac": "02:ee:00:00:00:01",
+              "remote_vtep": "10.255.0.2",
+              "vni": 10100
+            }
+          ],
+          "evpn_remote_vteps": [
+            "10.255.0.3"
+          ],
+          "ingress_node_replication": true,
+          "local_vtep": "10.255.0.1",
+          "static_remote_vteps": [
+            "10.255.0.2"
+          ],
+          "underlay_rg": 1,
+          "underlay_routing_domain": 101,
+          "underlay_routing_instance": "underlay",
+          "vni": 10100
+        }
       }
     ],
     "capabilities": {
@@ -1197,6 +1266,22 @@
     "bridge_domain": "bd-19575",
     "clear_generation_validated": false,
     "consume_cos_sojourn_window": true,
+    "evpn_domains": [
+      {
+        "bridge_domain": "bd-19575",
+        "remote_macs": [
+          {
+            "mac": "02:ee:00:00:00:01",
+            "remote_vtep": "10.255.0.2",
+            "vni": 10100
+          }
+        ],
+        "remote_vteps": [
+          "10.255.0.3"
+        ],
+        "vni": 10100
+      }
+    ],
     "fabrics": null,
     "forwarding": null,
     "forwarding_groups_elig": {
@@ -1607,9 +1692,11 @@
     "bridge_domains": [
       {
         "bvi_mac": "02:bf:bd:00:01:10",
+        "evpn_enabled": true,
         "filter_input": "l2-in",
         "filter_output": "l2-out",
         "irb_ifindex": 60100,
+        "local_vtep": "10.255.0.1",
         "mac_aging_seconds": 300,
         "mac_count": 2,
         "mac_table_size": 4096,
@@ -1617,10 +1704,14 @@
           "ge-0/0/1.0"
         ],
         "name": "bd-19575",
+        "remote_vteps": [
+          "10.255.0.2"
+        ],
         "routing_interface": "irb.100",
         "vlan_ids": [
           100
-        ]
+        ],
+        "vni": 10100
       }
     ],
     "bridge_macs": [
@@ -1655,6 +1746,16 @@
     "error": "16132-error",
     "error_code": "16132-error-code",
     "error_retry_class": "retry_debt",
+    "evpn_entries": [
+      {
+        "age_seconds": 15,
+        "bridge_domain": "bd-19575",
+        "mac": "02:ee:00:00:00:01",
+        "origin": "evpn-type2",
+        "remote_vtep": "10.255.0.2",
+        "vni": 10100
+      }
+    ],
     "fib_generation": 0,
     "fib_routes": [
       {
@@ -2482,7 +2583,19 @@
         "wg_fastpath_tx_packets": 11,
         "zone": "tailscale"
       }
-    }
+    },
+    "vxlan_vteps": [
+      {
+        "bridge_domain": "bd-19575",
+        "dst_port": 4789,
+        "local_vtep": "10.255.0.1",
+        "mac_count": 1,
+        "remote_vtep": "10.255.0.2",
+        "source": "static+evpn",
+        "underlay_routing_instance": "underlay",
+        "vni": 10100
+      }
+    ]
   },
   "cos_active_flow_count_status": {
     "active_flow_count": 0,
@@ -2843,6 +2956,33 @@
       "tls": 42
     },
     "table_capacity_skips": 0
+  },
+  "evpn_database_entry_status": {
+    "age_seconds": 15,
+    "bridge_domain": "bd-19575",
+    "mac": "02:ee:00:00:00:01",
+    "origin": "evpn-type2",
+    "remote_vtep": "10.255.0.2",
+    "vni": 10100
+  },
+  "evpn_domain_sync_snapshot": {
+    "bridge_domain": "bd-19575",
+    "remote_macs": [
+      {
+        "mac": "02:ee:00:00:00:01",
+        "remote_vtep": "10.255.0.2",
+        "vni": 10100
+      }
+    ],
+    "remote_vteps": [
+      "10.255.0.3"
+    ],
+    "vni": 10100
+  },
+  "evpn_remote_mac_snapshot": {
+    "mac": "02:ee:00:00:00:01",
+    "remote_vtep": "10.255.0.2",
+    "vni": 10100
   },
   "exception_status": {
     "addr_family": 0,
@@ -3706,9 +3846,11 @@
   },
   "l2_bridge_domain_status": {
     "bvi_mac": "02:bf:bd:00:01:10",
+    "evpn_enabled": true,
     "filter_input": "l2-in",
     "filter_output": "l2-out",
     "irb_ifindex": 60100,
+    "local_vtep": "10.255.0.1",
     "mac_aging_seconds": 300,
     "mac_count": 2,
     "mac_table_size": 4096,
@@ -3716,10 +3858,14 @@
       "ge-0/0/1.0"
     ],
     "name": "bd-19575",
+    "remote_vteps": [
+      "10.255.0.2"
+    ],
     "routing_interface": "irb.100",
     "vlan_ids": [
       100
-    ]
+    ],
+    "vni": 10100
   },
   "l2_filter_snapshot": {
     "name": "l2-in",
@@ -5800,6 +5946,23 @@
     "tx_completion_skew": 0,
     "unzoned_egress_denied_total": 211,
     "unzoned_ingress_denied_total": 107,
+    "vxlan_stats": {
+      "active_vteps": 2,
+      "decap_bytes": 1300,
+      "decap_packets": 11,
+      "encap_bytes": 1200,
+      "encap_packets": 10,
+      "evpn_remote_macs": 1,
+      "frame_too_large_dropped": 8,
+      "ha_inactive_dropped": 5,
+      "head_end_replications": 2,
+      "invalid_header_dropped": 2,
+      "pmtu_exceeded": 6,
+      "pmtu_icmp_sent": 7,
+      "split_horizon_dropped": 1,
+      "underlay_miss_dropped": 4,
+      "unknown_vni_dropped": 3
+    },
     "wg_decap_ecn_illegal_drops_total": 0,
     "wg_tunnels": [
       {
@@ -7512,6 +7675,33 @@
       "phase0_artifact_file": "/run/xpf/shared-umem-phase0.json"
     },
     "workers": 23
+  },
+  "vxlan_stats_status": {
+    "active_vteps": 2,
+    "decap_bytes": 1300,
+    "decap_packets": 11,
+    "encap_bytes": 1200,
+    "encap_packets": 10,
+    "evpn_remote_macs": 1,
+    "frame_too_large_dropped": 8,
+    "ha_inactive_dropped": 5,
+    "head_end_replications": 2,
+    "invalid_header_dropped": 2,
+    "pmtu_exceeded": 6,
+    "pmtu_icmp_sent": 7,
+    "split_horizon_dropped": 1,
+    "underlay_miss_dropped": 4,
+    "unknown_vni_dropped": 3
+  },
+  "vxlan_vtep_status": {
+    "bridge_domain": "bd-19575",
+    "dst_port": 4789,
+    "local_vtep": "10.255.0.1",
+    "mac_count": 1,
+    "remote_vtep": "10.255.0.2",
+    "source": "static+evpn",
+    "underlay_routing_instance": "underlay",
+    "vni": 10100
   },
   "wg_peer_status": {
     "peer_endpoint": "192.0.2.1:51820",

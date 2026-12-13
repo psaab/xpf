@@ -812,6 +812,8 @@ fn project_status_inner(state: &mut ServerState, consume_cos_sojourn_window: boo
     state.status.dpi_status = state.afxdp.dpi_status();
     // #19575: live userspace L2 switching / bridge-domain / IRB counters.
     state.status.l2_stats = state.afxdp.l2_stats_status();
+    // #19576: live userspace VXLAN overlay encap/decap/PMTU counters.
+    state.status.vxlan_stats = state.afxdp.vxlan_stats_status();
 }
 
 /// Evaluate the loss-since query against this freshly projected helper status.

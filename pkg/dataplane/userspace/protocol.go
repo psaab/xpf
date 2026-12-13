@@ -582,14 +582,17 @@ const (
 	// v86 -> v87 (#19575): ConfigSnapshot carries native userspace L2 bridge_domains
 	// and l2_filters; ProcessStatus carries l2_stats; ControlRequest/ControlResponse
 	// carry bridge_mac_table / clear_bridge_mac_table / bridge_domains operational verbs.
-	//
 	// v87 -> v88 (#19581): SourceNATRuleSnapshot carries pool_exclude_addresses,
 	// pool_routing_instance, port_overloading_factor, and dynamic PBA params.
 	//
 	// v88 -> v89 (#19587): adds InterfaceSnapshot.{InnerVLANID,OuterTPID,PeerIfindex,PeerInterface}
 	// for IEEE 802.1ad QinQ and paired virtual loopback (`lt-*`) interfaces, plus
 	// TunnelEndpointSnapshot.SequenceNumbers for RFC 2890 GRE sequence numbers.
-	ProtocolVersion = 89
+	//
+	// v89 -> v90 (#19576): native RFC 7348 VXLAN overlay encap/decap, PMTU,
+	// and BGP EVPN FDB (BridgeDomainSnapshot.VXLAN, ProcessStatus.VxlanStats,
+	// ControlRequest.EvpnDomains, ControlResponse.{VxlanVteps,EvpnEntries}).
+	ProtocolVersion = 90
 
 	// MinProtocolMultiZoneScopedPolicy is the FIRST snapshot protocol version
 	// that can represent a multi-zone scoped global policy — the plural
@@ -915,6 +918,8 @@ type ControlRequest struct {
 	PBASyncCursor  uint32             `json:"pba_sync_cursor,omitempty"`
 	PBASyncLimit   uint32             `json:"pba_sync_limit,omitempty"`
 	NATLogDrainMax uint32             `json:"nat_log_drain_max,omitempty"`
+	// #19576: dynamic EVPN domain state pushed by `sync_evpn_fdb`.
+	EvpnDomains []EvpnDomainSyncSnapshot `json:"evpn_domains,omitempty"`
 	// haActiveUntil carries, for an update_ha_state inventory, the deadline of
 	// every Active that only a transfer pre-activation authorized (#19103 fold
 	// 2). Unexported, so it never reaches the wire. The control primitive
@@ -1029,6 +1034,9 @@ type ControlResponse struct {
 	NATLogEmitted     uint64                    `json:"nat_log_emitted,omitempty"`
 	NATLogDropped     uint64                    `json:"nat_log_dropped,omitempty"`
 	NATConsistency    *NATConsistencyReportWire `json:"nat_consistency,omitempty"`
+	// #19576: live VXLAN VTEPs and EVPN database operational replies.
+	VxlanVteps  []VxlanVtepStatus         `json:"vxlan_vteps,omitempty"`
+	EvpnEntries []EvpnDatabaseEntryStatus `json:"evpn_entries,omitempty"`
 }
 
 // QueueEpochSnapshot is one queue-number/epoch pair. It is a list rather than

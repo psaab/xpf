@@ -336,7 +336,9 @@ func TestUnsplittablePairRatchet8880(t *testing.T) {
 		// admitting multi leaf `ingress interface` on non-packedStatements
 		// `port-mirroring instance input ingress` (re-derived at 2c2fbe7b7f,
 		// #18847).
-		wantArgs2 = 102
+		// #19576: +3 args>=2 pairs from admitting `protocols evpn` and
+		// `bridge-domains <*> vxlan` (102 -> 105).
+		wantArgs2 = 105
 		// #8928 admitted `ip-monitoring policy`, so exactly one more pair is
 		// in scope and therefore one more is unsplittable. Re-derived by
 		// running the cell at this base, not by adding one to the old value.
@@ -403,7 +405,8 @@ func TestUnsplittablePairRatchet8880(t *testing.T) {
 		// args>=1 pair (451 -> 452, args>=2 unchanged at 102); the #9882 policer
 		// `then` leaf-walk already unfolds packed runs identically to braced blocks.
 		// #19575: +6 L2 bridge/ethernet-switching filter/vlan pairs (452 -> 458).
-		wantArgs1 = 458
+		// #19576: +6 VXLAN/EVPN pairs (`protocols evpn` + `bridge-domains <*> vxlan`) (458 -> 464).
+		wantArgs1 = 464
 	)
 	pairs2, _ := unsplittablePairs8880(2)
 	pairs1, conflict1 := unsplittablePairs8880(1)

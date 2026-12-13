@@ -52,6 +52,7 @@ mod session_export;
 pub(crate) mod snapshot;
 mod status;
 mod tailscale;
+mod vxlan;
 
 #[cfg(test)]
 mod tests;
@@ -81,6 +82,7 @@ pub(crate) use security::*;
 pub(crate) use snapshot::*;
 pub(crate) use status::*;
 pub(crate) use tailscale::*;
+pub(crate) use vxlan::*;
 
 /// Deserialize a `Vec<T>` that tolerates an explicit JSON `null` as an empty
 /// vector (#2214).

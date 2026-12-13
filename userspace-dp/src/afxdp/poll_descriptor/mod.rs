@@ -52,6 +52,7 @@ pub(in crate::afxdp) mod frag_assoc;
 mod hit_policy;
 mod host_inbound_policy;
 pub(in crate::afxdp) mod l2_bridge;
+mod vxlan_stage;
 mod nat64_icmp_error;
 pub(in crate::afxdp) mod nat_exception;
 pub(in crate::afxdp) use nat_exception::source_nat_decision_for_flow;
@@ -1653,6 +1654,46 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         meta,
                         logical_ingress_ifindex,
                     );
+                // #19576 stage 5c: RFC 7348 VXLAN overlay decap on configured local VTEPs.
+                // Zero overhead when VXLAN is unconfigured (`has_vxlan == false` inline check)
+                // and zero hijacking of transit UDP/4789 packets (`NotBridged` falls through).
+                let mut vxlan_bvi_frame: Option<(i32, Vec<u8>)> = None;
+                if !is_injected
+                    && !fabric_link_ingress
+                    && worker_ctx.forwarding.has_vxlan
+                    && meta.protocol == libc::IPPROTO_UDP as u8
+                {
+                    match vxlan_stage::try_handle_vxlan_ingress(
+                        left,
+                        binding.ifindex,
+                        &mut binding.tx_pipeline,
+                        &binding.live,
+                        right,
+                        pre_decap_frame,
+                        meta,
+                        logical_ingress_ifindex,
+                        now_ns,
+                        now_secs,
+                        &batch_ha,
+                        worker_ctx,
+                    ) {
+                        l2_bridge::L2PollOutcome::NotBridged => {}
+                        l2_bridge::L2PollOutcome::Consumed => {
+                            binding.scratch.scratch_recycle.push(desc.addr);
+                            continue;
+                        }
+                        l2_bridge::L2PollOutcome::BviTerminate {
+                            irb_ifindex,
+                            untagged_frame: Some(inner_eth),
+                        } => {
+                            vxlan_bvi_frame = Some((irb_ifindex, inner_eth));
+                        }
+                        l2_bridge::L2PollOutcome::BviTerminate { .. } => {
+                            binding.scratch.scratch_recycle.push(desc.addr);
+                            continue;
+                        }
+                    }
+                }
                 // #946 Phase 1 stage 6: native GRE decap. Caller
                 // binds the active slice locally; helper does NOT
                 // return the slice (would be self-referential).
@@ -1669,6 +1710,19 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 let mut gre_buffered = false;
                 let mut mpls_vrf_disposition: Option<(String, u32)> = None;
                 let (mut meta, mut owned_packet_frame, outer_input_filter_drop) = if let Some((
+                    irb_ifindex,
+                    inner_eth,
+                )) = vxlan_bvi_frame
+                {
+                    if let Some(inner_meta) =
+                        vxlan_stage::build_vxlan_bvi_inner_meta(meta, &inner_eth, irb_ifindex)
+                    {
+                        (inner_meta, Some(inner_eth), false)
+                    } else {
+                        binding.scratch.scratch_recycle.push(desc.addr);
+                        continue;
+                    }
+                } else if let Some((
                     mpls_meta,
                     mpls_frame,
                     mpls_vrf,

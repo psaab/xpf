@@ -612,6 +612,10 @@ func (m *Manager) ensureProcessLocked(cfg config.UserspaceConfig) (retErr error)
 				if len(m.lastPBASyncLeases) > 0 {
 					m.pbaSyncPending = true
 				}
+				if len(m.lastEvpnDomains) > 0 {
+					m.evpnSyncPending = true
+					m.replayCachedEVPNLocked()
+				}
 				return nil
 			}
 		}

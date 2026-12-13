@@ -810,6 +810,12 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 			d.lldpMgr.Stop()
 		})
 	}
+	// Clean up EVPN FDB mirror (#19576).
+	if d.evpnMirror != nil {
+		budget.runStep("evpn-mirror-stop", shutdownLLDPStopCap, 0, func() {
+			d.evpnMirror.Stop()
+		})
+	}
 
 	// Stop hardware flow-steering balancer and remove daemon-managed ntuple rules (#19108).
 	flowSteerOK := d.stopFlowSteeringWithBudget(budget.stepBudget(shutdownFlowSteeringStopCap, 0))

@@ -860,6 +860,9 @@ pub(in crate::afxdp) struct ForwardingState {
     pub(in crate::afxdp) has_mpls: bool,
     /// #19577: immutable lock-free MPLS LFIB and per-label/aggregate counters.
     pub(in crate::afxdp) mpls: std::sync::Arc<crate::mpls::MplsLfib>,
+    /// #19576: inline fast-path guard mirroring `l2.vxlan.has_vxlan` so non-VXLAN
+    /// deployments pay a single inline predicted-not-taken branch.
+    pub(in crate::afxdp) has_vxlan: bool,
     /// #19575: compiled native userspace L2 bridge domains, IRB/BVI bindings, and L2 ACLs.
     /// Zero hot-path overhead when `l2.has_bridge_domains == false`.
     pub(in crate::afxdp) l2: crate::l2::L2State,
@@ -1573,6 +1576,28 @@ impl ForwardingState {
         match ip {
             IpAddr::V4(v4) => self.configured_iface_v4.contains(&v4) || self.local_v4.contains(&v4),
             IpAddr::V6(v6) => self.configured_iface_v6.contains(&v6) || self.local_v6.contains(&v6),
+        }
+    }
+
+    /// #19576: verify `ip` is a configured local interface address owned specifically
+    /// in canonical routing `table` (never matching NAT-only externals or another VRF's IP).
+    #[inline]
+    pub(in crate::afxdp) fn owns_interface_ip_in_table(&self, ip: IpAddr, table: &str) -> bool {
+        match ip {
+            IpAddr::V4(v4) => {
+                self.configured_iface_v4.contains(&v4)
+                    && self
+                        .local_tables_v4
+                        .get(&v4)
+                        .is_some_and(|tables| tables.contains(table))
+            }
+            IpAddr::V6(v6) => {
+                self.configured_iface_v6.contains(&v6)
+                    && self
+                        .local_tables_v6
+                        .get(&v6)
+                        .is_some_and(|tables| tables.contains(table))
+            }
         }
     }
     /// #13644: source-MAC learning from admitted L3 traffic is valid only

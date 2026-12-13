@@ -1590,4 +1590,11 @@ pub(crate) struct ProcessStatus {
         skip_serializing_if = "Option::is_none"
     )]
     pub l2_stats: Option<super::l2::L2StatsStatus>,
+    /// #19576: live userspace VXLAN overlay encap/decap/PMTU counters.
+    #[serde(
+        rename = "vxlan_stats",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub vxlan_stats: Option<super::vxlan::VxlanStatsStatus>,
 }

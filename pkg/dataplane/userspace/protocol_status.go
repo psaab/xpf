@@ -1122,8 +1122,9 @@ type ProcessStatus struct {
 	// as UNKNOWN. The helper omits the key when no worker is live. A helper that
 	// predates the field never sends it, yet still enforces capped forwarding.
 	// A plain bool would report both as "not capped".
-	LearnedRouteImportCapped *bool          `json:"learned_route_import_capped,omitempty"`
-	L2Stats                  *L2StatsStatus `json:"l2_stats,omitempty"`
+	LearnedRouteImportCapped *bool             `json:"learned_route_import_capped,omitempty"`
+	L2Stats                  *L2StatsStatus    `json:"l2_stats,omitempty"`
+	VxlanStats               *VxlanStatsStatus `json:"vxlan_stats,omitempty"`
 	// #13280: operational, HA, and reservation counters serialized by Rust's
 	// ProcessStatus. Keep the names identical to their serde wire keys; absent
 	// values from older helpers naturally decode to zero.

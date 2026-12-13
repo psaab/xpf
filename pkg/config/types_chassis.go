@@ -265,6 +265,7 @@ type BridgeDomainConfig struct {
 	BviMAC               string                 `json:",omitempty"`
 	FilterInput          string                 `json:",omitempty"`
 	FilterOutput         string                 `json:",omitempty"`
+	VXLAN                *BridgeVXLANConfig     `json:",omitempty"`
 	macAgingExplicit     bool
 	macTableSizeExplicit bool
 	invalidBridgeOptions []string

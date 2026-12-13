@@ -568,6 +568,7 @@ fn attach_zone_counters(
         .map(|p| p.l2_runtime.clone())
         .unwrap_or_default();
     state.l2 = crate::l2::build::build_l2_state(_snapshot, &state.l2_runtime);
+    state.has_vxlan = state.l2.vxlan.has_vxlan;
     attach_bvi_egress_interfaces(state);
 }
 

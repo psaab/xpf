@@ -759,6 +759,7 @@ pub(crate) fn run() -> Result<(), String> {
             learned_route_import_capped: None,
             dpi_status: None,
             l2_stats: None,
+            vxlan_stats: None,
             ike_exchange_evictions_total: 0,
             ike_exchange_entries: 0,
         },
