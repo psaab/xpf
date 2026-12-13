@@ -334,6 +334,9 @@ func (c *CLI) handleShow(args []string) error {
 	case "vrrp":
 		return c.showVRRP()
 
+	case "mpls":
+		return c.handleShowMPLS(args[1:])
+
 	case "services":
 		return c.handleShowServices(args[1:])
 

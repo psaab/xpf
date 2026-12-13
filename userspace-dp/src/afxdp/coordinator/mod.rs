@@ -11,6 +11,7 @@ mod ha_state;
 mod idle_lease_sync_8121;
 mod inject;
 mod learned_route_capped_now;
+mod mpls_status;
 mod neighbor_manager;
 mod pcp;
 mod reconcile;

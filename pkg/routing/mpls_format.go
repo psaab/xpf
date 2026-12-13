@@ -1,0 +1,199 @@
+package routing
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/termsafe"
+)
+
+// MPLSLabelRow is one LFIB entry rendered by `show mpls label-table` and
+// `show route table mpls.0`.
+type MPLSLabelRow struct {
+	InLabel   uint32
+	Action    string
+	OutLabels []uint32
+	NextHops  []string
+	Payload   string
+	Table     string
+	TTLMode   string
+	Source    string
+	Packets   uint64
+	Bytes     uint64
+}
+
+// MPLSCountersSummary holds aggregate MPLS dataplane counters for CLI display.
+type MPLSCountersSummary struct {
+	SwitchedPackets   uint64
+	SwitchedBytes     uint64
+	ImposedPackets    uint64
+	ImposedBytes      uint64
+	DisposedV4Packets uint64
+	DisposedV6Packets uint64
+	DisposedBytes     uint64
+	DropsTotal        uint64
+}
+
+// CollectMPLSLabelRows merges configured static label routes with optional live
+// dataplane rows (live rows supply packet/byte counters and kernel-learned labels).
+func CollectMPLSLabelRows(cfg *config.Config, live []MPLSLabelRow) []MPLSLabelRow {
+	byLabel := make(map[uint32]MPLSLabelRow)
+	if cfg != nil && cfg.Protocols.MPLS != nil {
+		for _, lr := range cfg.Protocols.MPLS.LabelRoutes {
+			if lr == nil {
+				continue
+			}
+			src := lr.Source
+			if src == "" {
+				src = "static"
+			}
+			byLabel[lr.InLabel] = MPLSLabelRow{
+				InLabel:   lr.InLabel,
+				Action:    lr.Action,
+				OutLabels: append([]uint32(nil), lr.OutLabels...),
+				NextHops:  append([]string(nil), lr.NextHops...),
+				Payload:   lr.Payload,
+				Table:     lr.Table,
+				TTLMode:   lr.TTLMode,
+				Source:    src,
+			}
+		}
+	}
+	for _, row := range live {
+		byLabel[row.InLabel] = row
+	}
+	out := make([]MPLSLabelRow, 0, len(byLabel))
+	for _, r := range byLabel {
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].InLabel < out[j].InLabel
+	})
+	return out
+}
+
+// FormatMPLSLabelTable renders `mpls.0` / `show mpls label-table`.
+// All operator/kernel string fields are sanitized via termsafe.SanitizeForDisplay.
+func FormatMPLSLabelTable(rows []MPLSLabelRow, summary *MPLSCountersSummary) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "mpls.0: %d label routes\n", len(rows))
+	if len(rows) == 0 {
+		b.WriteString("  (no MPLS label routes installed)\n")
+	} else {
+		fmt.Fprintf(&b, "  %-10s %-10s %-18s %-20s %-16s %-10s %10s %12s\n",
+			"In-Label", "Action", "Out-Labels", "Next-Hop", "Table/VRF", "Source", "Packets", "Bytes")
+		for _, r := range rows {
+			outStr := "-"
+			if len(r.OutLabels) > 0 {
+				parts := make([]string, len(r.OutLabels))
+				for i, l := range r.OutLabels {
+					parts[i] = fmt.Sprintf("%d", l)
+				}
+				outStr = strings.Join(parts, "/")
+			}
+			nhStr := "-"
+			if len(r.NextHops) > 0 {
+				safeNH := make([]string, len(r.NextHops))
+				for i, nh := range r.NextHops {
+					safeNH[i] = termsafe.SanitizeForDisplay(nh)
+				}
+				nhStr = strings.Join(safeNH, ",")
+			}
+			tblStr := termsafe.SanitizeForDisplay(r.Table)
+			if tblStr == "" {
+				tblStr = "-"
+			}
+			src := termsafe.SanitizeForDisplay(r.Source)
+			if src == "" {
+				src = "static"
+			}
+			fmt.Fprintf(&b, "  %-10d %-10s %-18s %-20s %-16s %-10s %10d %12d\n",
+				r.InLabel, termsafe.SanitizeForDisplay(r.Action), outStr, nhStr, tblStr, src, r.Packets, r.Bytes)
+		}
+	}
+	if summary != nil {
+		fmt.Fprintf(&b, "\nMPLS dataplane counters:\n")
+		fmt.Fprintf(&b, "  Switched:  %d packets (%d bytes)\n", summary.SwitchedPackets, summary.SwitchedBytes)
+		fmt.Fprintf(&b, "  Imposed:   %d packets (%d bytes)\n", summary.ImposedPackets, summary.ImposedBytes)
+		fmt.Fprintf(&b, "  Disposed:  %d v4 / %d v6 packets (%d bytes)\n",
+			summary.DisposedV4Packets, summary.DisposedV6Packets, summary.DisposedBytes)
+		fmt.Fprintf(&b, "  Drops:     %d packets\n", summary.DropsTotal)
+	}
+	return b.String()
+}
+
+// FormatMPLSLSPs renders `show mpls lsp` with terminal display sanitization.
+func FormatMPLSLSPs(cfg *config.Config) string {
+	var b strings.Builder
+	var lsps []*config.MPLSLSPConfig
+	if cfg != nil && cfg.Protocols.MPLS != nil {
+		lsps = cfg.Protocols.MPLS.LSPs
+	}
+	fmt.Fprintf(&b, "MPLS LSPs: %d configured\n", len(lsps))
+	if len(lsps) == 0 {
+		b.WriteString("  (no MPLS LSPs configured)\n")
+		return b.String()
+	}
+	fmt.Fprintf(&b, "  %-20s %-18s %-18s %-16s %-10s\n",
+		"Name", "To", "Next-Hop", "Labels", "TTL-Mode")
+	for _, lsp := range lsps {
+		if lsp == nil {
+			continue
+		}
+		parts := make([]string, len(lsp.OutLabels))
+		for i, l := range lsp.OutLabels {
+			parts[i] = fmt.Sprintf("%d", l)
+		}
+		lblStr := "-"
+		if len(parts) > 0 {
+			lblStr = strings.Join(parts, "/")
+		}
+		ttl := termsafe.SanitizeForDisplay(lsp.TTLMode)
+		if ttl == "" {
+			ttl = "uniform"
+		}
+		fmt.Fprintf(&b, "  %-20s %-18s %-18s %-16s %-10s\n",
+			termsafe.SanitizeForDisplay(lsp.Name),
+			termsafe.SanitizeForDisplay(lsp.To),
+			termsafe.SanitizeForDisplay(lsp.NextHop),
+			lblStr,
+			ttl)
+	}
+	return b.String()
+}
+
+// FormatMPLSInterfaces renders `show mpls interface` with terminal display sanitization.
+func FormatMPLSInterfaces(cfg *config.Config, liveIfaces []string) string {
+	set := make(map[string]struct{})
+	if cfg != nil && cfg.Protocols.MPLS != nil {
+		for _, name := range cfg.Protocols.MPLS.Interfaces {
+			if name != "" {
+				set[name] = struct{}{}
+			}
+		}
+	}
+	for _, name := range liveIfaces {
+		if name != "" {
+			set[name] = struct{}{}
+		}
+	}
+	ifaces := make([]string, 0, len(set))
+	for name := range set {
+		ifaces = append(ifaces, name)
+	}
+	sort.Strings(ifaces)
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "MPLS interfaces: %d enabled\n", len(ifaces))
+	if len(ifaces) == 0 {
+		b.WriteString("  (no MPLS-enabled interfaces)\n")
+		return b.String()
+	}
+	fmt.Fprintf(&b, "  %-20s %-10s\n", "Interface", "State")
+	for _, name := range ifaces {
+		fmt.Fprintf(&b, "  %-20s %-10s\n", termsafe.SanitizeForDisplay(name), "Up")
+	}
+	return b.String()
+}

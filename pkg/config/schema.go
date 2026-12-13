@@ -493,6 +493,7 @@ var setSchema = &schemaNode{children: map[string]*schemaNode{
 	"snmp":               schemaSNMP,
 	"policy-options":     schemaPolicyOptions,
 	"protocols":          schemaProtocols,
+	"mpls":               schemaMPLS,
 	"event-options":      schemaEventOptions,
 	"chassis":            schemaChassis,
 	"class-of-service":   schemaClassOfService,

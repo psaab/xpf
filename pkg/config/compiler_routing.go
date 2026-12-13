@@ -323,7 +323,7 @@ func ribMatchesRoutingOptionsScope(ribName, instanceName string) bool {
 // at the next clause instead of swallowing a following keyword as a gateway.
 func isRouteInlineKeyword(tok string) bool {
 	switch tok {
-	case "next-hop", "qualified-next-hop", "next-table", "discard", "reject", "no-install", "preference", "metric", "interface":
+	case "next-hop", "qualified-next-hop", "next-table", "discard", "reject", "no-install", "preference", "metric", "interface", "label":
 		return true
 	}
 	return false
@@ -595,6 +595,12 @@ func mergeSameSpellingStaticRoute(existing, route *StaticRoute) {
 	if route.HasPreference {
 		existing.Preference = route.Preference
 		existing.HasPreference = true
+	}
+	if len(route.Labels) > 0 {
+		existing.Labels = append(existing.Labels, route.Labels...)
+	}
+	if len(route.invalidLabels) > 0 {
+		existing.invalidLabels = append(existing.invalidLabels, route.invalidLabels...)
 	}
 	if route.NextTable != "" {
 		existing.NextTable = route.NextTable
@@ -1064,6 +1070,16 @@ func compileStaticRoutes(staticNode *Node, existing []*StaticRoute) []*StaticRou
 					route.Discard = true
 				case "reject":
 					route.Reject = true
+				case "label":
+					for i+1 < len(routeInst.node.Keys) && !isRouteInlineKeyword(routeInst.node.Keys[i+1]) {
+						i++
+						tok := routeInst.node.Keys[i]
+						if lbl, err := parseMPLSImpositionLabelToken(tok); err == nil {
+							route.Labels = append(route.Labels, lbl)
+						} else {
+							route.invalidLabels = append(route.invalidLabels, tok)
+						}
+					}
 				case "preference":
 					if i+1 < len(routeInst.node.Keys) {
 						i++
@@ -1152,6 +1168,10 @@ func compileStaticRoutes(staticNode *Node, existing []*StaticRoute) []*StaticRou
 				route.Discard = true
 			case "reject":
 				route.Reject = true
+			case "label":
+				labels, bad := parseStaticRouteLabels(prop)
+				route.Labels = append(route.Labels, labels...)
+				route.invalidLabels = append(route.invalidLabels, bad...)
 			case "preference":
 				if v := nodeVal(prop); v != "" {
 					if n, err := strconv.Atoi(v); err == nil {
@@ -1240,7 +1260,7 @@ func compileStaticRoutes(staticNode *Node, existing []*StaticRoute) []*StaticRou
 // fused QNH is rejected by validateStaticRouteQNHTails12813.
 func isFusedRouteTailKeyword15777(tok string) bool {
 	switch tok {
-	case "preference", "metric", "next-table", "discard", "reject":
+	case "preference", "metric", "next-table", "discard", "reject", "label":
 		return true
 	}
 	return false
@@ -1263,6 +1283,16 @@ func applyFusedRouteTail15777(route *StaticRoute, keys []string) {
 			if j+1 < len(keys) {
 				setStaticRouteNextTable(route, keys[j+1])
 				j++
+			}
+		case "label":
+			for j+1 < len(keys) && !isRouteInlineKeyword(keys[j+1]) {
+				j++
+				tok := keys[j]
+				if lbl, err := parseMPLSImpositionLabelToken(tok); err == nil {
+					route.Labels = append(route.Labels, lbl)
+				} else {
+					route.invalidLabels = append(route.invalidLabels, tok)
+				}
 			}
 		case "discard":
 			route.Discard = true

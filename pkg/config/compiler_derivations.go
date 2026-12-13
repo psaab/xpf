@@ -226,4 +226,5 @@ func resolveDerivedConfig(cfg *Config, opts compileOpts) {
 	// first and last addresses so SNAT/static/DNAT flows minted on them receive
 	// ARP answers.
 	pruneProxyARPConnectedSubnetEdges(cfg)
+	finalizeMPLSConfig(cfg)
 }

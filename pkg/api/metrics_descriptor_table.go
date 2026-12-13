@@ -104,6 +104,7 @@ var collectorDescFamilies = []collectorDescFamily{
 	{name: "userspacemapssync13300", init: (*xpfCollector).initUserspaceMapsSync13300Descriptors, fields: collectorDescUserspaceMapsSync13300},
 	{name: "userspacedrops", init: (*xpfCollector).initUserspaceDropsDescriptors, fields: collectorDescUserspaceDrops},
 	{name: "userspacenptv6", init: (*xpfCollector).initUserspaceNptv6Descriptors, fields: collectorDescUserspaceNptv6},
+	{name: "userspacempls", init: (*xpfCollector).initUserspaceMPLSDescriptors, fields: collectorDescUserspaceMPLS},
 	{name: "slowpath", init: (*xpfCollector).initSlowPathDescriptors, fields: collectorDescSlowPath},
 	{name: "userspacestream", init: (*xpfCollector).initUserspaceStreamDescriptors, fields: collectorDescUserspaceStream},
 	{name: "coldpath", init: (*xpfCollector).initColdPathDescriptors, fields: collectorDescColdPath},
@@ -716,6 +717,20 @@ var collectorDescUserspaceDrops = []int{
 var collectorDescUserspaceNptv6 = []int{
 	xpfCollectorDescFieldIndex("userspaceNptv6TranslationsTotal"),
 	xpfCollectorDescFieldIndex("userspaceNptv6UntranslatableDrops"),
+}
+
+// initUserspaceMPLSDescriptors (metrics_mpls.go).
+var collectorDescUserspaceMPLS = []int{
+	xpfCollectorDescFieldIndex("userspaceMPLSSwitchedPacketsTotal"),
+	xpfCollectorDescFieldIndex("userspaceMPLSSwitchedBytesTotal"),
+	xpfCollectorDescFieldIndex("userspaceMPLSImposedPacketsTotal"),
+	xpfCollectorDescFieldIndex("userspaceMPLSImposedBytesTotal"),
+	xpfCollectorDescFieldIndex("userspaceMPLSDisposedPacketsTotal"),
+	xpfCollectorDescFieldIndex("userspaceMPLSDisposedBytesTotal"),
+	xpfCollectorDescFieldIndex("userspaceMPLSDropsTotal"),
+	xpfCollectorDescFieldIndex("userspaceMPLSLFIBEntries"),
+	xpfCollectorDescFieldIndex("userspaceMPLSLabelPacketsTotal"),
+	xpfCollectorDescFieldIndex("userspaceMPLSLabelBytesTotal"),
 }
 
 // initSlowPathDescriptors (metrics_descriptors_slowpath.go).

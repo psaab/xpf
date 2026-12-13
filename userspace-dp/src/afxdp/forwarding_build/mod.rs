@@ -32,6 +32,7 @@ mod cos;
 mod fib;
 mod install_tables;
 mod interfaces;
+mod mpls;
 mod tunnels;
 mod validated;
 mod wg;
@@ -469,6 +470,8 @@ fn build_forwarding_state_with_policy_state_and_previous(
     // per-cache-hit destination-owner arm probes it instead of
     // linearly scanning every connected row.
     state.rebuild_connected_owner_index();
+    state.mpls = mpls::build_mpls_lfib(snapshot, &state, previous);
+    state.has_mpls = state.mpls.has_mpls;
     attach_zone_counters(&mut state, snapshot, previous);
     Ok(state)
 }

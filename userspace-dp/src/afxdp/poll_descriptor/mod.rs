@@ -1482,6 +1482,52 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     binding.scratch.scratch_recycle.push(desc.addr);
                     continue;
                 }
+                // #19577 stage 5b: native MPLS label switching (0x8847/0x8848).
+                // Zero fast-path overhead when MPLS is disabled: inline bool on
+                // ForwardingState + inline EtherType check before cold stage call.
+                let mut mpls_disposed: Option<(UserspaceDpMeta, Vec<u8>, Option<(String, u32)>)> =
+                    None;
+                if worker_ctx.forwarding.has_mpls
+                    && !is_injected
+                    && crate::mpls::is_mpls_frame_inline(raw_frame)
+                {
+                    match crate::afxdp::mpls_stage::stage_mpls_ingress(
+                        raw_frame,
+                        meta,
+                        logical_ingress_ifindex,
+                        desc,
+                        binding.queue_id,
+                        now_secs,
+                        &batch_ha,
+                        worker_ctx.dynamic_neighbors,
+                        worker_ctx.forwarding,
+                        &mut binding.tx_pipeline,
+                        &mut binding.scratch.scratch_forwards,
+                    ) {
+                        crate::afxdp::mpls_stage::MplsStageOutcome::NotMpls => {}
+                        crate::afxdp::mpls_stage::MplsStageOutcome::HandledRecycle => {
+                            binding.scratch.scratch_recycle.push(desc.addr);
+                            continue;
+                        }
+                        crate::afxdp::mpls_stage::MplsStageOutcome::Forwarded => {
+                            continue;
+                        }
+                        crate::afxdp::mpls_stage::MplsStageOutcome::DisposeToIp {
+                            meta: mpls_meta,
+                            frame: mpls_frame,
+                            vrf_table,
+                            table_id,
+                        } => {
+                            let vrf = vrf_table.map(|t| (t, table_id));
+                            mpls_disposed = Some((mpls_meta, mpls_frame, vrf));
+                        }
+                    }
+                } else if meta.addr_family == crate::mpls::AF_MPLS_FAMILY && !is_injected {
+                    // MPLS frame arrived while MPLS is disabled (or non-MPLS EtherType stamped AF_MPLS):
+                    // drop & recycle fail-closed instead of feeding into IPv4/IPv6 parsers.
+                    binding.scratch.scratch_recycle.push(desc.addr);
+                    continue;
+                }
                 // Preserve the original native-frame packet type across
                 // tunnel parsing; gates below apply only while the packet
                 // still has its native, non-owned frame.
@@ -1505,7 +1551,16 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 let mut tunnel_outer_filter_accepted = false;
                 let mut tunnel_outer_pbr_route_override = None;
                 let mut gre_buffered = false;
-                let (mut meta, mut owned_packet_frame, outer_input_filter_drop) = if is_injected {
+                let mut mpls_vrf_disposition: Option<(String, u32)> = None;
+                let (mut meta, mut owned_packet_frame, outer_input_filter_drop) = if let Some((
+                    mpls_meta,
+                    mpls_frame,
+                    mpls_vrf,
+                )) = mpls_disposed
+                {
+                    mpls_vrf_disposition = mpls_vrf;
+                    (mpls_meta, Some(mpls_frame), false)
+                } else if is_injected {
                     (meta, Some(raw_frame.to_vec()), false)
                 } else {
                     let stage = {
@@ -1904,7 +1959,15 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     } else {
                         None
                     };
-                    flow.forward_key.routing_domain = if fabric_zone.is_none()
+                    // #19577: isolate MPLS VRF-popped inner packets into their target
+                    // L3VPN routing_domain so flow-cache, session table, fragment
+                    // overlap, and martian checks never leak across tenants or domain 0.
+                    flow.forward_key.routing_domain = if let Some((_, mpls_domain)) =
+                        mpls_vrf_disposition.as_ref()
+                        && *mpls_domain != 0
+                    {
+                        *mpls_domain
+                    } else if fabric_zone.is_none()
                         && owned_packet_frame.is_none()
                         && let Some(memo) = native_ingress_memo
                     {
@@ -2061,6 +2124,12 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 okey.routing_domain = flow
                                     .as_ref()
                                     .map(|f| f.forward_key.routing_domain)
+                                    .or_else(|| {
+                                        mpls_vrf_disposition
+                                            .as_ref()
+                                            .map(|(_, d)| *d)
+                                            .filter(|&d| d != 0)
+                                    })
                                     .unwrap_or_else(|| {
                                         crate::afxdp::forwarding::ingress_routing_domain(
                                             worker_ctx.forwarding,
@@ -5830,6 +5899,11 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 }),
                             ),
                         };
+                        let route_override = crate::afxdp::mpls_stage::apply_mpls_vrf_fallback(
+                            route_override,
+                            &mut mpls_vrf_disposition,
+                            worker_ctx.forwarding,
+                        );
                         let (route_table_override, pbr_install_table) = match route_override {
                             RouteOverride::Drop => {
                                 // #11061: count ambiguous-quarantine drops (Unresolvable-sourced
@@ -10095,6 +10169,11 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             ),
                         })
                         .unwrap_or(RouteOverride::None);
+                    let miss_route_override = crate::afxdp::mpls_stage::apply_mpls_vrf_fallback(
+                        miss_route_override,
+                        &mut mpls_vrf_disposition,
+                        worker_ctx.forwarding,
+                    );
                     let (route_table_override, pbr_install_table) = match miss_route_override {
                         RouteOverride::Drop => {
                             // #11061: count ambiguous-quarantine drops (same

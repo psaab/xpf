@@ -287,6 +287,7 @@ pub(in crate::afxdp) fn compute_forwarded_egress_ptb_with_dynamic_and_dscp(
         is_nat64,
         crate::afxdp::icmp_ptb::post_transform_needs_inner_dst(decision, forwarding),
     );
+    let mut mpls_imposition_overhead = 0usize;
     let (mtu, run_nat64_v6_v4_branch) = if peer_miss_nat64 {
         // #19236: for a session-miss NAT64 fabric redirect, `peer_mtu_info.mtu`
         // is the peer's effective egress (or tunnel inner) MTU in the
@@ -322,6 +323,18 @@ pub(in crate::afxdp) fn compute_forwarded_egress_ptb_with_dynamic_and_dscp(
             ),
             is_nat64 && meta.addr_family as i32 == libc::AF_INET6,
         )
+    } else if forwarding.has_mpls {
+        mpls_imposition_overhead = crate::afxdp::mpls_stage::mpls_imposition_overhead_for_frame(
+            source_frame,
+            meta,
+            decision,
+            forwarding,
+        );
+        if mpls_imposition_overhead > 0 && egress_mtu > 0 {
+            (egress_mtu.saturating_sub(mpls_imposition_overhead).max(1), false)
+        } else {
+            (egress_mtu, false)
+        }
     } else {
         (egress_mtu, false)
     };
@@ -419,7 +432,7 @@ pub(in crate::afxdp) fn compute_forwarded_egress_ptb_with_dynamic_and_dscp(
         // the encap guard gave it, now with an exception record).
         let egress_decision = match egress_decision {
             EgressMtuDecision::ForwardOversizeNoDf
-                if effective_uses_native_tunnel && mtu != 0 =>
+                if (effective_uses_native_tunnel || mpls_imposition_overhead > 0) && mtu != 0 =>
             {
                 EgressMtuDecision::EmitPacketTooBig {
                     next_hop_mtu: crate::afxdp::icmp_ptb::clamp_next_hop_mtu(mtu, meta.addr_family),
@@ -427,6 +440,11 @@ pub(in crate::afxdp) fn compute_forwarded_egress_ptb_with_dynamic_and_dscp(
             }
             d => d,
         };
+        if mpls_imposition_overhead > 0
+            && matches!(egress_decision, EgressMtuDecision::EmitPacketTooBig { .. })
+        {
+            forwarding.mpls.stats.mtu_exceeded_drops.inc();
+        }
         // #9328: an oversized DF-CLEAR IPv4 datagram is still forwarded at full
         // length, but it is no longer booked as a plain successful forward. It
         // used to be indistinguishable from a frame that FITS: same `Forward`
@@ -2029,10 +2047,18 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                      * UMEM allocation. That includes same-binding hairpin and the narrow
                      * shared-UMEM groups.
                      */
+                    let has_mpls_imposition = forwarding.has_mpls
+                        && crate::afxdp::mpls_stage::mpls_imposition_overhead_for_frame(
+                            source_frame,
+                            request.meta,
+                            &request.decision,
+                            forwarding,
+                        ) > 0;
                     let can_rewrite_in_place = target_binding.umem.allocation_ptr()
                         == ingress_umem_ptr
                         && !is_nat64
                         && !uses_native_tunnel
+                        && !has_mpls_imposition
                         && owner_matches_target
                         && matches!(request.frame, PendingForwardFrame::Live);
                     if can_rewrite_in_place {

@@ -578,6 +578,10 @@ type StaticRoute struct {
 	// the error names exactly what was typed, and the raw grammar is not
 	// lost before validation runs (#5693). Empty when no next-table.
 	NextTableRaw string
+	// Labels carries outgoing MPLS labels to impose for labelled static routes (#19577).
+	Labels []uint32 `json:"labels,omitempty"`
+	// invalidLabels records malformed/reserved static-route label tokens for validateMPLSConfig.
+	invalidLabels []string
 }
 
 // ProtocolsConfig holds dynamic routing protocol configuration.
@@ -589,6 +593,7 @@ type ProtocolsConfig struct {
 	ISIS                *ISISConfig
 	RouterAdvertisement []*RAInterfaceConfig
 	LLDP                *LLDPConfig
+	MPLS                *MPLSConfig `json:",omitempty"`
 }
 
 // LLDPConfig holds LLDP (Link Layer Discovery Protocol) configuration.

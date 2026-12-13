@@ -126,6 +126,10 @@ func (s *Server) showRouteDetail(ctx context.Context, buf *strings.Builder) erro
 
 func (s *Server) showRouteTable(req *pb.ShowTextRequest, cfg *config.Config, buf *strings.Builder) (*pb.ShowTextResponse, error) {
 	tableName := strings.TrimPrefix(req.Topic, "route-table:")
+	if tableName == "mpls.0" {
+		s.renderMPLSLabelTable(cfg, buf)
+		return &pb.ShowTextResponse{Output: buf.String()}, nil
+	}
 	if s.routing == nil {
 		buf.WriteString("Routing manager not available\n")
 	} else {

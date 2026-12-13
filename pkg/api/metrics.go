@@ -954,6 +954,16 @@ type xpfCollector struct {
 	userspaceFlowCacheCapacity         *prometheus.Desc
 	userspaceNptv6TranslationsTotal    *prometheus.Desc
 	userspaceNptv6UntranslatableDrops  *prometheus.Desc
+	userspaceMPLSSwitchedPacketsTotal  *prometheus.Desc
+	userspaceMPLSSwitchedBytesTotal    *prometheus.Desc
+	userspaceMPLSImposedPacketsTotal   *prometheus.Desc
+	userspaceMPLSImposedBytesTotal     *prometheus.Desc
+	userspaceMPLSDisposedPacketsTotal  *prometheus.Desc
+	userspaceMPLSDisposedBytesTotal    *prometheus.Desc
+	userspaceMPLSDropsTotal            *prometheus.Desc
+	userspaceMPLSLFIBEntries           *prometheus.Desc
+	userspaceMPLSLabelPacketsTotal     *prometheus.Desc
+	userspaceMPLSLabelBytesTotal       *prometheus.Desc
 	// #10069: dual slow-path outlet health/counters, labelled by outlet
 	// (`trusted` or `delegated`) so the delegated TUN does not disappear from
 	// Prometheus when its MTU or reinject counters diverge.

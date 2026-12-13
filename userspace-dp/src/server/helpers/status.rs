@@ -807,6 +807,7 @@ fn project_status_inner(state: &mut ServerState, consume_cos_sojourn_window: boo
     // #9654: capped NOW, from the published runtime view and only while a live
     // worker serves it. None (key omitted) when no worker is live.
     state.status.learned_route_import_capped = state.afxdp.learned_route_import_capped_now();
+    state.status.mpls = state.afxdp.mpls_status_snapshot();
 }
 
 /// Evaluate the loss-since query against this freshly projected helper status.

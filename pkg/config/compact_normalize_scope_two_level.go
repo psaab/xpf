@@ -41,6 +41,13 @@ func compactNormalizeInScopeTwoLevel(containerKeyword, head string) bool {
 		"tunnel wireguard",
 		"web-management https":
 		return true
+	// #19577 MPLS compact-block brace-elision pairs.
+	case
+		"mpls interface",
+		"mpls label-route",
+		"mpls label-switched-path",
+		"protocols mpls":
+		return true
 	}
 	return false
 }

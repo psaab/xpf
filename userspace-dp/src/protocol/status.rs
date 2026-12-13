@@ -1573,4 +1573,7 @@ pub(crate) struct ProcessStatus {
         skip_serializing_if = "Option::is_none"
     )]
     pub learned_route_import_capped: Option<bool>,
+    /// #19577: MPLS LFIB state and per-label / aggregate counters.
+    #[serde(rename = "mpls", default, skip_serializing_if = "Option::is_none")]
+    pub mpls: Option<crate::protocol::MplsStatusSnapshot>,
 }

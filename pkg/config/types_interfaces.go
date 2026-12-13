@@ -151,6 +151,8 @@ type InterfaceUnit struct {
 	// FamilyInet6 records authored inet6 presence for the IPv6 MTU gate.
 	// It is compiler evidence, not snapshot wire data.
 	FamilyInet6 bool `json:"-"`
+	// FamilyMPLS records `family mpls` enablement on this logical interface unit (#19577).
+	FamilyMPLS bool `json:"family_mpls,omitempty"`
 	// ISOAddresses records `family iso address <NET>` values (#16865).
 	// Junos carries the IS-IS NET here (preferably lo0); the derivation
 	// in compiler_derivations.go folds a lo0 NET into ISISConfig.NET

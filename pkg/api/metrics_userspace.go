@@ -67,6 +67,7 @@ func (c *xpfCollector) collectUserspaceStatus(ch chan<- prometheus.Metric, statu
 	}
 	status := *statusPtr
 	c.emitUserspaceNptv6(ch, status)
+	c.emitUserspaceMPLS(ch, status)
 	c.emitCoSTelemetry(ch, &status)
 	c.emitWorkerRuntime(ch, status)
 	c.emitSessionGCMetrics(ch, status)

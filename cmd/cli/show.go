@@ -283,6 +283,31 @@ func (c *ctl) handleShow(args []string) error {
 		}
 		return c.showCommand("show lldp")
 
+	case "mpls":
+		if len(args) >= 2 {
+			switch args[1] {
+			case "label-table":
+				if len(args) != 2 {
+					return fmt.Errorf("usage: show mpls label-table")
+				}
+				return c.showCommand("show mpls label-table")
+			case "lsp":
+				if len(args) != 2 {
+					return fmt.Errorf("usage: show mpls lsp")
+				}
+				return c.showCommand("show mpls lsp")
+			case "interface":
+				if len(args) != 2 {
+					return fmt.Errorf("usage: show mpls interface")
+				}
+				return c.showCommand("show mpls interface")
+			default:
+				return fmt.Errorf("unknown show mpls target: %s", args[1])
+			}
+		}
+		printRemoteTreeHelp("show mpls:", "show", "mpls")
+		return nil
+
 	case "dhcp-relay":
 		return c.showCommand("show dhcp-relay")
 

@@ -262,6 +262,15 @@ func (s *Server) showText(ctx context.Context, req *pb.ShowTextRequest) (*pb.Sho
 		// #1043 Phase 4: case body extracted to server_show_dhcp_lldp_snmp.go
 		s.showLLDPNeighbors(&buf)
 
+	case "mpls-label-table":
+		s.renderMPLSLabelTable(cfg, &buf)
+
+	case "mpls-lsp":
+		s.renderMPLSLSPs(cfg, &buf)
+
+	case "mpls-interface":
+		s.renderMPLSInterfaces(cfg, &buf)
+
 	case "firewall":
 		// #1043 Phase 1: case body extracted to server_show_firewall.go
 		s.showFirewall(cfg, &buf)

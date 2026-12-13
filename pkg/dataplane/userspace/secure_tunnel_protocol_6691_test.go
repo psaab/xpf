@@ -49,7 +49,8 @@ const preSecureTunnelProtocolVersion = 4
 // 82 includes #18603's helper-only userspace_ctrl_gen map (`map_pins.ctrl_gen`) and removal of #18560 grant fields.
 // 83 includes #19585's FirewallTermSnapshot.PacketLengths/PacketLengthUnrepresentable and PolicerSnapshot.PpsLimit/BurstPackets.
 // 84 includes #19584's GeoIP country/ASN match fields, ConfigSnapshot.GeoIP, and live update_geoip RPC.
-const secureTunnelSnapshotProtocolVersion = 84
+// 85 includes #19577's InterfaceSnapshot.FamilyMPLS, ConfigSnapshot.MPLS (LFIB + prefix-bound imposition), and ProcessStatus.MPLS.
+const secureTunnelSnapshotProtocolVersion = 85
 
 // preV5HelperAcceptsSnapshot models the exact-equality version gate a pre-v5
 // helper applies before touching any dataplane state

@@ -1174,6 +1174,7 @@ func NewServer(cfg Config) *Server {
 	mux.HandleFunc("GET /api/v1/dhcp/leases", s.dhcpLeasesHandler)
 	mux.HandleFunc("GET /api/v1/dhcp/identifiers", s.dhcpIdentifiersHandler)
 	mux.HandleFunc("GET /api/v1/routes", s.routesHandler)
+	mux.HandleFunc("GET /api/v1/state/mpls", s.stateMPLSHandler)
 	mux.HandleFunc("GET /api/v1/config", s.configHandler)
 
 	// Routing protocols

@@ -839,6 +839,57 @@
       "xsk": ""
     },
     "mirror_configs": [],
+    "mpls": {
+      "enabled_interfaces": [
+        "ge-0/0/0.0"
+      ],
+      "imposition_routes": [
+        {
+          "destination": "192.0.2.0/24",
+          "egress_interface": "ge-0/0/0.0",
+          "exp_override": 3,
+          "next_hop": "10.0.0.2",
+          "out_labels": [
+            1000,
+            5000
+          ],
+          "table": "inet.0",
+          "table_id": 101,
+          "ttl_mode": "uniform"
+        }
+      ],
+      "label_routes": [
+        {
+          "action": "swap",
+          "egress_interfaces": [
+            "ge-0/0/0.0"
+          ],
+          "exp_override": 5,
+          "in_label": 100,
+          "next_hop_weights": [
+            1
+          ],
+          "next_hops": [
+            "10.0.0.2"
+          ],
+          "out_labels": [
+            200,
+            300
+          ],
+          "path_out_labels": [
+            [
+              200,
+              300
+            ]
+          ],
+          "payload": "ipv4",
+          "source": "static",
+          "table": "cust-a.inet.0",
+          "table_id": 101,
+          "ttl_mode": "uniform"
+        }
+      ]
+    },
     "nat64_rules": [],
     "neighbors": [],
     "no_ipv6_reject_zero_hop_limit": true,
@@ -3162,6 +3213,7 @@
     "cos_shaping_burst_bytes": 0,
     "cos_shaping_rate_bytes_per_sec": 0,
     "egress_zone": "",
+    "family_mpls": true,
     "filter_input_v4": "",
     "filter_input_v6": "",
     "filter_output_v4": "",
@@ -3429,6 +3481,158 @@
     "output_ifindex": 0,
     "rate": 0,
     "unit_scoped": false
+  },
+  "mpls_config_snapshot": {
+    "enabled_interfaces": [
+      "ge-0/0/0.0"
+    ],
+    "imposition_routes": [
+      {
+        "destination": "192.0.2.0/24",
+        "egress_interface": "ge-0/0/0.0",
+        "exp_override": 3,
+        "next_hop": "10.0.0.2",
+        "out_labels": [
+          1000,
+          5000
+        ],
+        "table": "inet.0",
+        "table_id": 101,
+        "ttl_mode": "uniform"
+      }
+    ],
+    "label_routes": [
+      {
+        "action": "swap",
+        "egress_interfaces": [
+          "ge-0/0/0.0"
+        ],
+        "exp_override": 5,
+        "in_label": 100,
+        "next_hop_weights": [
+          1
+        ],
+        "next_hops": [
+          "10.0.0.2"
+        ],
+        "out_labels": [
+          200,
+          300
+        ],
+        "path_out_labels": [
+          [
+            200,
+            300
+          ]
+        ],
+        "payload": "ipv4",
+        "source": "static",
+        "table": "cust-a.inet.0",
+        "table_id": 101,
+        "ttl_mode": "uniform"
+      }
+    ]
+  },
+  "mpls_imposition_route_snapshot": {
+    "destination": "192.0.2.0/24",
+    "egress_interface": "ge-0/0/0.0",
+    "exp_override": 3,
+    "next_hop": "10.0.0.2",
+    "out_labels": [
+      1000,
+      5000
+    ],
+    "table": "inet.0",
+    "table_id": 101,
+    "ttl_mode": "uniform"
+  },
+  "mpls_label_counter_status": {
+    "action": "swap",
+    "bytes": 1280,
+    "in_label": 100,
+    "next_hops": [
+      "10.0.0.2"
+    ],
+    "out_labels": [
+      200
+    ],
+    "packets": 10,
+    "payload": "ipv4",
+    "source": "static",
+    "table": "cust-a.inet.0",
+    "table_id": 101,
+    "ttl_mode": "uniform"
+  },
+  "mpls_label_route_snapshot": {
+    "action": "swap",
+    "egress_interfaces": [
+      "ge-0/0/0.0"
+    ],
+    "exp_override": 5,
+    "in_label": 100,
+    "next_hop_weights": [
+      1
+    ],
+    "next_hops": [
+      "10.0.0.2"
+    ],
+    "out_labels": [
+      200,
+      300
+    ],
+    "path_out_labels": [
+      [
+        200,
+        300
+      ]
+    ],
+    "payload": "ipv4",
+    "source": "static",
+    "table": "cust-a.inet.0",
+    "table_id": 101,
+    "ttl_mode": "uniform"
+  },
+  "mpls_status_snapshot": {
+    "disabled_iface_drops": 1,
+    "disposed_bytes": 512,
+    "disposed_v4_packets": 3,
+    "disposed_v6_packets": 2,
+    "enabled": true,
+    "ha_standby_drops": 1,
+    "imposed_bytes": 640,
+    "imposed_packets": 5,
+    "interfaces": [
+      "ge-0/0/0.0"
+    ],
+    "labels": [
+      {
+        "action": "swap",
+        "bytes": 1280,
+        "in_label": 100,
+        "next_hops": [
+          "10.0.0.2"
+        ],
+        "out_labels": [
+          200
+        ],
+        "packets": 10,
+        "payload": "ipv4",
+        "source": "static",
+        "table": "cust-a.inet.0",
+        "table_id": 101,
+        "ttl_mode": "uniform"
+      }
+    ],
+    "malformed_drops": 1,
+    "mtu_exceeded_drops": 1,
+    "multicast_drops": 1,
+    "reserved_label_drops": 1,
+    "stack_depth_drops": 1,
+    "switched_bytes": 1280,
+    "switched_packets": 10,
+    "ttl_expired_drops": 1,
+    "unknown_label_drops": 1,
+    "unresolved_nexthop_drops": 1
   },
   "nat64_rule_snapshot": {
     "deterministic_block_size": 0,
@@ -4741,6 +4945,48 @@
     "mirror_restore_deleted": 0,
     "mirror_restore_failed": 0,
     "mirror_restore_republished": 0,
+    "mpls": {
+      "disabled_iface_drops": 1,
+      "disposed_bytes": 512,
+      "disposed_v4_packets": 3,
+      "disposed_v6_packets": 2,
+      "enabled": true,
+      "ha_standby_drops": 1,
+      "imposed_bytes": 640,
+      "imposed_packets": 5,
+      "interfaces": [
+        "ge-0/0/0.0"
+      ],
+      "labels": [
+        {
+          "action": "swap",
+          "bytes": 1280,
+          "in_label": 100,
+          "next_hops": [
+            "10.0.0.2"
+          ],
+          "out_labels": [
+            200
+          ],
+          "packets": 10,
+          "payload": "ipv4",
+          "source": "static",
+          "table": "cust-a.inet.0",
+          "table_id": 101,
+          "ttl_mode": "uniform"
+        }
+      ],
+      "malformed_drops": 1,
+      "mtu_exceeded_drops": 1,
+      "multicast_drops": 1,
+      "reserved_label_drops": 1,
+      "stack_depth_drops": 1,
+      "switched_bytes": 1280,
+      "switched_packets": 10,
+      "ttl_expired_drops": 1,
+      "unknown_label_drops": 1,
+      "unresolved_nexthop_drops": 1
+    },
     "nat64_deterministic_v6_downgrades_total": 0,
     "nat64_frag_cross_domain_misses_total": 0,
     "nat64_frag_protocol_alias_misses_total": 0,

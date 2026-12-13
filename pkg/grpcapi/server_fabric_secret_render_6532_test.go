@@ -148,6 +148,7 @@ var showTextAuditTopics = []string{
 	"applications", "applications:", "backup-router", "bfd-peers",
 	"bmp", "bmp-provenance", "bmp-sessions", "bootstrap-import",
 	"buffers", "buffers-detail",
+	"mpls-interface", "mpls-label-table", "mpls-lsp",
 	"chassis", "chassis-cluster", "chassis-cluster-control-plane-statistics",
 	"chassis-cluster-data-plane-fairness", "chassis-cluster-data-plane-flows",
 	"chassis-cluster-data-plane-interfaces", "chassis-cluster-data-plane-statistics",

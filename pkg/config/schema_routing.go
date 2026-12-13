@@ -138,6 +138,7 @@ func staticRouteNode() *schemaNode {
 			"reject":     {desc: "Reject route (send ICMP unreachable)", children: nil},
 			"next-table": {desc: "Resolve in another routing table", args: 1, placeholder: "<table>", children: nil},
 			"rib-group":  {desc: "Static route RIB group (route export is not implemented)", args: 1, placeholder: "<group-name>", children: nil},
+			"label":      staticRouteLabelSchemaNode(),
 			// #3771/#11454/#12060: FRR staticd accepts distances through
 			// 255, but zebra treats 255 as DISTANCE_INFINITY and never
 			// installs it. Limit preference to the effective range 1..254.
@@ -381,6 +382,7 @@ const (
 )
 
 var schemaProtocols = &schemaNode{desc: "Protocols configuration", children: map[string]*schemaNode{
+	"mpls": schemaMPLS,
 	"ospf": {desc: "OSPF configuration", children: map[string]*schemaNode{
 		"router-id": {desc: "Router ID", args: 1, placeholder: "<address>", children: nil},
 		// #9408: typed. The value is BITS PER SECOND (Junos units) and is

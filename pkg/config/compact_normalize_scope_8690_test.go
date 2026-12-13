@@ -985,6 +985,11 @@ var knownUnexaminable8690 = []string{
 	// drop and the pass repairs it. Its nine sibling leaves are NOT benign and
 	// do not share this verdict; they are `sibling-blocked` in the register.
 	"services rpm probe xpfarg test xpfarg target",
+	// #19577: `label-route` requires a 20-bit numeric incoming label key (16..1048575)
+	// plus an explicit disposition action (`swap`, `php`, `pop`, or `vrf`), so the
+	// synthetic `xpfarg` empty-skeleton probe cannot construct a valid control.
+	"mpls label-route",
+	"protocols mpls label-route",
 
 	// #11796 typed the RSS queue key and made malformed expectation fixtures
 	// buildable in lenient mode, so those sites need no exclusions here.

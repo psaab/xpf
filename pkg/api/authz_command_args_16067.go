@@ -307,6 +307,7 @@ var restRoutesWithoutArgumentForms = map[string]string{
 	"GET /api/v1/dhcp/leases":                        "no query/body selectors; the bare charge is argument-complete",
 	"GET /api/v1/dhcp/identifiers":                   "no query/body selectors; the bare charge is argument-complete",
 	"GET /api/v1/routes":                             "no query/body selectors; the bare charge is argument-complete",
+	"GET /api/v1/state/mpls":                         "no query/body selectors; the bare charge is argument-complete",
 	"GET /api/v1/routing/ephemeral/sources":          "no operational CLI argument form; the bare charge is argument-complete",
 	"GET /api/v1/routing/ephemeral/sources/{source}": "no operational CLI argument form; the bare charge is argument-complete",
 	"GET /api/v1/routing/ephemeral/routes":           "no operational CLI argument form; the bare charge is argument-complete",

@@ -1126,6 +1126,13 @@ pub(super) fn stage_flow_cache_hit(
             let egress_mtu = cached_egress_mtu.unwrap_or_else(|| {
                 crate::afxdp::tx::forwarded_egress_mtu(&cached_decision, worker_ctx.forwarding)
             });
+            let has_mpls_imposition = worker_ctx.forwarding.has_mpls
+                && crate::afxdp::mpls_stage::decision_has_mpls_imposition(
+                    &cached_decision,
+                    flow.forward_key.dst_ip,
+                    flow.forward_key.routing_domain,
+                    worker_ctx.forwarding,
+                );
             let requires_pending_forward = if worker_ctx
                 .forwarding
                 .tailscale
@@ -1133,6 +1140,7 @@ pub(super) fn stage_flow_cache_hit(
                     worker_ctx.forwarding,
                     cached_decision.resolution.egress_ifindex,
                 )
+                || has_mpls_imposition
             {
                 true
             } else if hints.parsed_l3_info.valid {

@@ -42,7 +42,7 @@ pub(in crate::afxdp) fn classify_metadata(
         return PacketDisposition::FibGenerationMismatch;
     }
     match meta.addr_family as i32 {
-        libc::AF_INET | libc::AF_INET6 => PacketDisposition::Valid,
+        libc::AF_INET | libc::AF_INET6 | libc::AF_MPLS => PacketDisposition::Valid,
         _ => PacketDisposition::UnsupportedPacket,
     }
 }

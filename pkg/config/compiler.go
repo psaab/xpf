@@ -1227,6 +1227,9 @@ func compileExpanded(tree *ConfigTree, opts compileOpts) (*Config, error) {
 	// read is populated in the same order. Do NOT reorder or split the
 	// sub-steps.
 	resolveDerivedConfig(cfg, opts)
+	if err := validateMPLSConfig(cfg); err != nil {
+		return nil, err
+	}
 
 	// #12069: resolve community names used as `then community add|set`
 	// values only after every policy-options root has populated both the

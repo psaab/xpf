@@ -1125,22 +1125,23 @@ type ProcessStatus struct {
 	// #13280: operational, HA, and reservation counters serialized by Rust's
 	// ProcessStatus. Keep the names identical to their serde wire keys; absent
 	// values from older helpers naturally decode to zero.
-	CosNoOwnerBindingDropsTotal        uint64            `json:"cos_no_owner_binding_drops_total,omitempty"`
-	IoUringWriteRefusedTotal           uint64            `json:"io_uring_write_refused_total,omitempty"`
-	IoUringWriteRefusedBytesTotal      uint64            `json:"io_uring_write_refused_bytes_total,omitempty"`
-	RouteChangeUnrejudgedSessionsTotal uint64            `json:"route_change_unrejudged_sessions_total,omitempty"`
-	OwnerRGFilingsDeclinedTotal        uint64            `json:"owner_rg_filings_declined_total,omitempty"`
-	HATransitionDemoteDropped          uint64            `json:"ha_transition_demote_dropped,omitempty"`
-	HATransitionRefreshDropped         uint64            `json:"ha_transition_refresh_dropped,omitempty"`
-	HATransitionVacateDropped          uint64            `json:"ha_transition_vacate_dropped,omitempty"`
-	HATransitionDemoteStaleSkipped     uint64            `json:"ha_transition_demote_stale_skipped,omitempty"`
-	HATransitionRefreshStaleSkipped    uint64            `json:"ha_transition_refresh_stale_skipped,omitempty"`
-	SessionDeleteRefusedIdentity       uint64            `json:"session_delete_refused_identity,omitempty"`
-	SessionDeleteDroppedReleased       uint64            `json:"session_delete_dropped_released,omitempty"`
-	TunnelPurgeReservationsReleased    uint64            `json:"tunnel_purge_reservations_released,omitempty"`
-	TunnelPurgeDeleteRefused           uint64            `json:"tunnel_purge_delete_refused,omitempty"`
-	SyncedReverseRederived             uint64            `json:"synced_reverse_rederived,omitempty"`
-	S5Reinject                         *S5ReinjectStatus `json:"s5_reinject,omitempty"`
+	CosNoOwnerBindingDropsTotal        uint64              `json:"cos_no_owner_binding_drops_total,omitempty"`
+	IoUringWriteRefusedTotal           uint64              `json:"io_uring_write_refused_total,omitempty"`
+	IoUringWriteRefusedBytesTotal      uint64              `json:"io_uring_write_refused_bytes_total,omitempty"`
+	RouteChangeUnrejudgedSessionsTotal uint64              `json:"route_change_unrejudged_sessions_total,omitempty"`
+	OwnerRGFilingsDeclinedTotal        uint64              `json:"owner_rg_filings_declined_total,omitempty"`
+	HATransitionDemoteDropped          uint64              `json:"ha_transition_demote_dropped,omitempty"`
+	HATransitionRefreshDropped         uint64              `json:"ha_transition_refresh_dropped,omitempty"`
+	HATransitionVacateDropped          uint64              `json:"ha_transition_vacate_dropped,omitempty"`
+	HATransitionDemoteStaleSkipped     uint64              `json:"ha_transition_demote_stale_skipped,omitempty"`
+	HATransitionRefreshStaleSkipped    uint64              `json:"ha_transition_refresh_stale_skipped,omitempty"`
+	SessionDeleteRefusedIdentity       uint64              `json:"session_delete_refused_identity,omitempty"`
+	SessionDeleteDroppedReleased       uint64              `json:"session_delete_dropped_released,omitempty"`
+	TunnelPurgeReservationsReleased    uint64              `json:"tunnel_purge_reservations_released,omitempty"`
+	TunnelPurgeDeleteRefused           uint64              `json:"tunnel_purge_delete_refused,omitempty"`
+	SyncedReverseRederived             uint64              `json:"synced_reverse_rederived,omitempty"`
+	S5Reinject                         *S5ReinjectStatus   `json:"s5_reinject,omitempty"`
+	MPLS                               *MplsStatusSnapshot `json:"mpls,omitempty"`
 }
 
 type S5ReinjectStatus struct {

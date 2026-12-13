@@ -59,6 +59,10 @@ func compileSections(tree *ConfigTree, cfg *Config, opts compileOpts) error {
 			if err := compileProtocols(node, &cfg.Protocols, opts, &cfg.Warnings); err != nil {
 				return fmt.Errorf("protocols: %w", err)
 			}
+		case "mpls":
+			if err := compileMPLS(node, &cfg.Protocols.MPLS); err != nil {
+				return fmt.Errorf("mpls: %w", err)
+			}
 		case "routing-instances":
 			if err := compileRoutingInstances(node, cfg, opts); err != nil {
 				return fmt.Errorf("routing-instances: %w", err)

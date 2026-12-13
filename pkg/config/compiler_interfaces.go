@@ -1224,6 +1224,8 @@ func compileInterfaces(node *Node, ifaces *InterfacesConfig, opts compileOpts, w
 								unit.DHCPv6Client = dc
 							}
 						}
+					case "mpls":
+						unit.FamilyMPLS = true
 					case "iso":
 						// #16865: Junos `family iso address <NET>` — the
 						// IS-IS NET source. Hierarchical form carries an

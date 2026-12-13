@@ -570,7 +570,10 @@ const (
 	// the live `update_geoip` control verb. A v83 helper ignores GeoIP/ASN
 	// criteria on deny/permit rules (fail-open / fail-wide), so exact equality
 	// must fence v83.
-	ProtocolVersion = 84
+	//
+	// v84 -> v85 (#19577): native MPLS label switching adds InterfaceSnapshot.FamilyMPLS,
+	// ConfigSnapshot.MPLS (LFIB + prefix-bound imposition routes), and ProcessStatus.MPLS.
+	ProtocolVersion = 85
 
 	// MinProtocolMultiZoneScopedPolicy is the FIRST snapshot protocol version
 	// that can represent a multi-zone scoped global policy — the plural
@@ -1294,6 +1297,7 @@ type ConfigSnapshot struct {
 	Policers           []PolicerSnapshot           `json:"policers,omitempty"`
 	ThreeColorPolicers []ThreeColorPolicerSnapshot `json:"three_color_policers,omitempty"`
 	ClassOfService     *ClassOfServiceSnapshot     `json:"class_of_service,omitempty"`
+	MPLS               *MplsConfigSnapshot         `json:"mpls,omitempty"`
 	FlowExport         *FlowExportSnapshot         `json:"flow_export,omitempty"`
 	MirrorConfigs      []MirrorConfigSnapshot      `json:"mirror_configs,omitempty"`
 	// MirrorExclusions records the port-mirroring entries this snapshot's
@@ -1811,6 +1815,8 @@ type InterfaceSnapshot struct {
 	// preserves the existing up behavior; every row this builder emits
 	// carries a non-nil value.
 	LinkUp *bool `json:"link_up,omitempty"`
+	// FamilyMPLS marks logical units with `family mpls` enabled (#19577).
+	FamilyMPLS bool `json:"family_mpls,omitempty"`
 }
 
 type FabricSnapshot struct {

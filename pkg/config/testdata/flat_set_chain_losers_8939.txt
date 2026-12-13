@@ -1,11 +1,15 @@
-# counts: losers=7 walked=129 vacuous=50 unmeasured=114 pre-rejected=2
-# collector reach: 439 containers walked, 181 reached the census (148 dropped: no eligible leaf, 110 dropped: only one)
+# counts: losers=11 walked=137 vacuous=50 unmeasured=127 pre-rejected=2
+# collector reach: 458 containers walked, 194 reached the census (154 dropped: no eligible leaf, 110 dropped: only one)
 security  [authentication-source | device-information]  total  OPERATOR
 security alg dns  [disable | doctoring | maximum-message-length]  partial(descent-shaped)  OPERATOR
 security alg sip  [application-screen | bulk-call-mode | c-timeout]  total  OPERATOR
 security alg sip  [application-screen | bulk-call-mode]  total  OPERATOR
+security nat pcp  [allow-peer | allow-third-party | disable]  total  lenient-only
+security nat pcp  [allow-peer | allow-third-party]  total  lenient-only
 security user-identification  [active-directory-access | authentication-source | device-information]  total  OPERATOR
 security user-identification  [active-directory-access | authentication-source]  total  OPERATOR
+services load-balancer vip arg1  [address | encap-source | mode]  total  lenient-only
+services load-balancer vip arg1  [address | encap-source]  total  lenient-only
 services rpm probe arg1 test arg1 target  [address | url]  total  OPERATOR
 # pre-rejected #11355 strict-error/tolerant-warning:
 firewall filter arg1 term arg1 then reject  [administratively-prohibited | bad-host-tos | bad-network-tos]  strict-rejected by #11355, tolerant-warned

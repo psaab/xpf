@@ -316,6 +316,7 @@ func buildSnapshotWithSchedulerStateAndNATCountersAndFailClosedProvider(cfg *con
 		Policers:              buildPolicerSnapshots(cfg),
 		ThreeColorPolicers:    buildThreeColorPolicerSnapshots(cfg),
 		ClassOfService:        buildClassOfServiceSnapshot(cfg),
+		MPLS:                  buildMplsSnapshot(cfg),
 		FlowExport:            buildFlowExportSnapshot(cfg),
 		MirrorConfigs:         mirrorConfigs,
 		MirrorExclusions:      mirrorExclusions,

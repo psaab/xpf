@@ -3439,6 +3439,71 @@ fn wire_invariant_default_specimens() {
         remaining_ns: 123,
         timeout_ns: 300_000_000_000,
     };
+    let populated_mpls_label_route = MplsLabelRouteSnapshot {
+        in_label: 100,
+        action: "swap".into(),
+        out_labels: vec![200, 300],
+        path_out_labels: vec![vec![200, 300]],
+        next_hops: vec!["10.0.0.2".into()],
+        next_hop_weights: vec![1],
+        egress_interfaces: vec!["ge-0/0/0.0".into()],
+        payload: "ipv4".into(),
+        table: "cust-a.inet.0".into(),
+        table_id: 101,
+        ttl_mode: "uniform".into(),
+        exp_override: Some(5),
+        source: "static".into(),
+    };
+    let populated_mpls_imposition = MplsImpositionRouteSnapshot {
+        table: "inet.0".into(),
+        table_id: 101,
+        destination: "192.0.2.0/24".into(),
+        next_hop: "10.0.0.2".into(),
+        egress_interface: "ge-0/0/0.0".into(),
+        out_labels: vec![1000, 5000],
+        ttl_mode: "uniform".into(),
+        exp_override: Some(3),
+    };
+    let populated_mpls_config = MplsConfigSnapshot {
+        enabled_interfaces: vec!["ge-0/0/0.0".into()],
+        label_routes: vec![populated_mpls_label_route.clone()],
+        imposition_routes: vec![populated_mpls_imposition.clone()],
+    };
+    let populated_mpls_label_counter = MplsLabelCounterStatus {
+        in_label: 100,
+        action: "swap".into(),
+        out_labels: vec![200],
+        next_hops: vec!["10.0.0.2".into()],
+        payload: "ipv4".into(),
+        table: "cust-a.inet.0".into(),
+        table_id: 101,
+        ttl_mode: "uniform".into(),
+        source: "static".into(),
+        packets: 10,
+        bytes: 1280,
+    };
+    let populated_mpls_status = MplsStatusSnapshot {
+        enabled: true,
+        interfaces: vec!["ge-0/0/0.0".into()],
+        labels: vec![populated_mpls_label_counter.clone()],
+        switched_packets: 10,
+        switched_bytes: 1280,
+        imposed_packets: 5,
+        imposed_bytes: 640,
+        disposed_v4_packets: 3,
+        disposed_v6_packets: 2,
+        disposed_bytes: 512,
+        ttl_expired_drops: 1,
+        unknown_label_drops: 1,
+        malformed_drops: 1,
+        stack_depth_drops: 1,
+        reserved_label_drops: 1,
+        disabled_iface_drops: 1,
+        mtu_exceeded_drops: 1,
+        unresolved_nexthop_drops: 1,
+        multicast_drops: 1,
+        ha_standby_drops: 1,
+    };
     let populated_s5_status = S5ReinjectStatus {
         run_id: "16132-run".into(),
         provenance: vec![S5ReinjectProvenance {
@@ -3562,6 +3627,7 @@ fn wire_invariant_default_specimens() {
             cold_path_sample_mask: Some(22),
             content_digest: "16132-digest".into(),
             geoip: Some(populated_geoip.clone()),
+            mpls: Some(populated_mpls_config.clone()),
             // #17134: populated typed userspace subtree so the
             // shared_umem wire keys are pinned by this fixture and the
             // Go #16132 cell (previously `userspace` was `null` here,
@@ -4241,10 +4307,31 @@ fn wire_invariant_default_specimens() {
         }),
     );
     s.insert(
+        "mpls_config_snapshot".into(),
+        dump(&populated_mpls_config),
+    );
+    s.insert(
+        "mpls_label_route_snapshot".into(),
+        dump(&populated_mpls_label_route),
+    );
+    s.insert(
+        "mpls_imposition_route_snapshot".into(),
+        dump(&populated_mpls_imposition),
+    );
+    s.insert(
+        "mpls_status_snapshot".into(),
+        dump(&populated_mpls_status),
+    );
+    s.insert(
+        "mpls_label_counter_status".into(),
+        dump(&populated_mpls_label_counter),
+    );
+    s.insert(
         "interface_snapshot_populated".into(),
         dump(&InterfaceSnapshot {
             secure_tunnel: true,
             link_up: Some(true),
+            family_mpls: true,
             ..Default::default()
         }),
     );
@@ -4431,6 +4518,7 @@ fn wire_invariant_default_specimens() {
             last_resolution: Some(PacketResolution::default()),
             s5_reinject: Some(populated_s5_status.clone()),
             learned_route_import_capped: Some(true),
+            mpls: Some(populated_mpls_status.clone()),
             ..Default::default()
         }),
     );

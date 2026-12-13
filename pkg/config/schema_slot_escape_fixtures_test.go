@@ -257,6 +257,10 @@ var slotEscapeUngated = map[string]string{
 		"v4 relay interfaces are accepted as tokens; semantic v4 validation checks servers and active-group links, not interface spelling",
 	"interfaces <*> unit <*> family inet6 dhcpv6-client client-ia-type": "" +
 		"client-ia-type is untyped with no strict commit validator (unrecognised tokens are ignored by the compiler)",
+	"mpls label-route <*> interface": "" +
+		"egress interface is an unvalidated token; validated against runtime interface table at dataplane build",
+	"protocols mpls label-route <*> interface": "" +
+		"egress interface is an unvalidated token; validated against runtime interface table at dataplane build",
 	// #15256 A85-02 removed: `snmp trap-group <*> categories` now carries a
 	// Junos-vocabulary enum validator, so the row carries a real verdict.
 }
@@ -795,5 +799,48 @@ func slotEscapeRows() []slotEscapeRow {
 				"set system services dhcpv6-local-server group g1 pool p1 subnet 2001:db8:1::/64",
 			},
 			"set system services dhcpv6-local-server group g1 pool p1 dns-server", "2001:db8:1::1", "999.0.0.1"},
+		// #19577 MPLS multi-value leaves (label-route requires a valid 20-bit numeric label key + action + nexthop).
+		{"mpls label-route swap", "mpls label-route <*> swap",
+			[]string{"set mpls label-route 100 next-hop 10.0.0.2"},
+			"set mpls label-route 100 swap", "200", "9999999"},
+		{"mpls label-route weight", "mpls label-route <*> weight",
+			[]string{"set mpls label-route 100 swap 200", "set mpls label-route 100 next-hop 10.0.0.2"},
+			"set mpls label-route 100 weight", "10", "0"},
+		{"mpls label-route interface", "mpls label-route <*> interface",
+			[]string{"set mpls label-route 100 swap 200"},
+			"set mpls label-route 100 interface", "ge-0/0/0.0", "zznotaniface"},
+		{"mpls label-route next-hop", "mpls label-route <*> next-hop",
+			[]string{"set mpls label-route 100 swap 200"},
+			"set mpls label-route 100 next-hop", "10.0.0.2", "zznotanh"},
+		{"protocols mpls label-route swap", "protocols mpls label-route <*> swap",
+			[]string{"set protocols mpls label-route 100 next-hop 10.0.0.2"},
+			"set protocols mpls label-route 100 swap", "200", "9999999"},
+		{"protocols mpls label-route weight", "protocols mpls label-route <*> weight",
+			[]string{"set protocols mpls label-route 100 swap 200", "set protocols mpls label-route 100 next-hop 10.0.0.2"},
+			"set protocols mpls label-route 100 weight", "10", "0"},
+		{"protocols mpls label-route interface", "protocols mpls label-route <*> interface",
+			[]string{"set protocols mpls label-route 100 swap 200"},
+			"set protocols mpls label-route 100 interface", "ge-0/0/0.0", "zznotaniface"},
+		{"protocols mpls label-route next-hop", "protocols mpls label-route <*> next-hop",
+			[]string{"set protocols mpls label-route 100 swap 200"},
+			"set protocols mpls label-route 100 next-hop", "10.0.0.2", "zznotanh"},
+		{"static route label", "routing-options static route <*> label",
+			[]string{"set routing-options static route 192.0.2.0/24 next-hop 10.0.0.2"},
+			"set routing-options static route 192.0.2.0/24 label", "1000", "9999999"},
+		{"rib static route label", "routing-options rib <*> static route <*> label",
+			[]string{"set routing-options rib inet.0 static route 192.0.2.0/24 next-hop 10.0.0.2"},
+			"set routing-options rib inet.0 static route 192.0.2.0/24 label", "1000", "9999999"},
+		{"ri static route label", "routing-instances <*> routing-options static route <*> label",
+			[]string{
+				"set routing-instances vr1 instance-type virtual-router",
+				"set routing-instances vr1 routing-options static route 192.0.2.0/24 next-hop 10.0.0.2",
+			},
+			"set routing-instances vr1 routing-options static route 192.0.2.0/24 label", "1000", "9999999"},
+		{"ri rib static route label", "routing-instances <*> routing-options rib <*> static route <*> label",
+			[]string{
+				"set routing-instances vr1 instance-type virtual-router",
+				"set routing-instances vr1 routing-options rib vr1.inet.0 static route 192.0.2.0/24 next-hop 10.0.0.2",
+			},
+			"set routing-instances vr1 routing-options rib vr1.inet.0 static route 192.0.2.0/24 label", "1000", "9999999"},
 	}
 }

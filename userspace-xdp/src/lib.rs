@@ -23,8 +23,11 @@ const ETH_P_9200: u16 = 0x9200;
 const ETH_P_9300: u16 = 0x9300;
 const ETH_P_IP: u16 = 0x0800;
 const ETH_P_IPV6: u16 = 0x86dd;
+const ETH_P_MPLS_UC: u16 = 0x8847;
+const ETH_P_MPLS_MC: u16 = 0x8848;
 const AF_INET: u8 = 2;
 const AF_INET6: u8 = 10;
+const AF_MPLS: u8 = 28;
 const PROTO_TCP: u8 = 6;
 const PROTO_UDP: u8 = 17;
 const PROTO_ICMP: u8 = 1;
@@ -702,7 +705,11 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
         incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_L2_PARSE_FAIL);
         return Ok(cpumap_or_pass(ctrl));
     };
-    if eth_proto != ETH_P_IP && eth_proto != ETH_P_IPV6 {
+    if eth_proto != ETH_P_IP
+        && eth_proto != ETH_P_IPV6
+        && eth_proto != ETH_P_MPLS_UC
+        && eth_proto != ETH_P_MPLS_MC
+    {
         // #9888/#10657: a still-VLAN post-unwrap ethertype is nested or
         // legacy-tagged and this single-unwrap shim cannot adjudicate it
         // (see `is_vlan_tpid`). #5879 refuses QinQ configs, so there is no
@@ -799,6 +806,13 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
     let parsed = match eth_proto {
         ETH_P_IP => parse_ipv4(data, data_end, vlan_id, vlan_pcp, vlan_present, l3_offset),
         ETH_P_IPV6 => parse_ipv6(data, data_end, vlan_id, vlan_pcp, vlan_present, l3_offset),
+        ETH_P_MPLS_UC | ETH_P_MPLS_MC => Some(parse_mpls(
+            eth_proto,
+            vlan_id,
+            vlan_pcp,
+            vlan_present,
+            l3_offset,
+        )),
         // Unreachable by construction — the guard above already returned for
         // every other ethertype. Kept because `eth_proto` is a bare u16 and the
         // match must be total, and because it names the SAME action the guard
@@ -856,7 +870,7 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
     // pkg/dataplane/userspace_xdp_gate_verdict.json, with object/source
     // hashes in pkg/dataplane/userspace_xdp_manifest.json. Regenerate with
     // `make generate-userspace-xdp` (which runs cmd/shimverify).
-    if land_gate(&parsed, ingress_ifindex) {
+    if parsed.addr_family != AF_MPLS && land_gate(&parsed, ingress_ifindex) {
         incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_LAND_DROP);
         return drop_degraded_transit(ctrl, USERSPACE_FALLBACK_REASON_LAND_DROP);
     }
@@ -1063,7 +1077,7 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
     // failures are never reported as forwards. USERSPACE_BRANCH_ARM_MAX
     // is the "no origin claimed" sentinel.
     let mut redirect_origin = USERSPACE_BRANCH_ARM_MAX;
-    if !native_gre && !native_gre_fragment && !wg_fragment {
+    if !native_gre && !native_gre_fragment && !wg_fragment && parsed.addr_family != AF_MPLS {
         // Fast-transit bypass: when NO_PASS_TO_KERNEL is set (multi-zone or
         // routing-domain configs where userspace-dp never publishes
         // PASS_TO_KERNEL rows) and tracing is off, a non-WG-steer TCP/UDP
@@ -1847,6 +1861,13 @@ fn degraded_ctrl_disabled_action(ctx: &XdpContext, ctrl: &UserspaceCtrl) -> Resu
     let parsed = match eth_proto {
         ETH_P_IP => parse_ipv4(data, data_end, vlan_id, vlan_pcp, vlan_present, l3_offset),
         ETH_P_IPV6 => parse_ipv6(data, data_end, vlan_id, vlan_pcp, vlan_present, l3_offset),
+        ETH_P_MPLS_UC | ETH_P_MPLS_MC => Some(parse_mpls(
+            eth_proto,
+            vlan_id,
+            vlan_pcp,
+            vlan_present,
+            l3_offset,
+        )),
         _ => {
             // #9888/#10657: same nested/legacy-TPID drop as the armed path
             // (see `is_vlan_tpid` for the fail-closed rationale, including
@@ -1869,7 +1890,7 @@ fn degraded_ctrl_disabled_action(ctx: &XdpContext, ctrl: &UserspaceCtrl) -> Resu
     // outlined profile-gated LAND gate applies (see `land_gate`):
     // DROP drops, ALARM counts and falls through to the local/control
     // decision below, absent fails closed to DROP.
-    if land_gate(&parsed, ingress_ifindex) {
+    if parsed.addr_family != AF_MPLS && land_gate(&parsed, ingress_ifindex) {
         return drop_degraded_transit(ctrl, USERSPACE_FALLBACK_REASON_LAND_DROP);
     }
     let local_or_control = is_degraded_local_or_control(ctrl, data, data_end, &parsed, ingress_domain, ingress_ifindex);
@@ -2940,7 +2961,46 @@ fn should_fallback_early(pkt: &ParsedPacket) -> bool {
     match pkt.addr_family {
         AF_INET => early_filter::ipv4_early_pass_to_kernel(pkt.dst_v4),
         AF_INET6 => early_filter::ipv6_early_pass_to_kernel(pkt.dst_addr, false),
+        AF_MPLS => false,
         _ => true,
+    }
+}
+
+/// #19577: Construct a `ParsedPacket` for MPLS unicast (`0x8847`) or multicast
+/// (`0x8848`) so adjudicated interfaces steer MPLS frames to AF_XDP workers
+/// (where `stage_mpls_ingress` performs LFIB switching or counts multicast/malformed drops).
+#[inline(always)]
+fn parse_mpls(
+    eth_proto: u16,
+    vlan_id: u16,
+    vlan_pcp: u8,
+    vlan_present: bool,
+    l3_offset: u16,
+) -> ParsedPacket {
+    ParsedPacket {
+        dst_v4: 0,
+        vlan_id,
+        l3_offset,
+        l4_offset: l3_offset,
+        payload_offset: l3_offset,
+        flow_src_port: 0,
+        flow_dst_port: 0,
+        src_addr: [0u8; 16],
+        dst_addr: [0u8; 16],
+        udp_wg_transport_data: false,
+        tcp_flags_unknown: false,
+        is_fragment: false,
+        unresolved_ipv6_ext_chain: false,
+        vlan_pcp,
+        vlan_present,
+        addr_family: AF_MPLS,
+        protocol: if eth_proto == ETH_P_MPLS_MC { 1 } else { 0 },
+        wire_protocol: 0,
+        icmp_type: 0,
+        tcp_flags: 0,
+        dscp: 0,
+        hop_limit: 0,
+        _pad: [0u8; 3],
     }
 }
 

@@ -347,6 +347,12 @@ func runDupConservationCensus8436(t *testing.T) dupCensusResult8436 {
 			// Traffic selectors are CIDRs, not identifiers.
 			stmtA = strings.Replace(stmtA, "local-ip xpfaaa;", "local-ip 10.0.0.0/24;", 1)
 			stmtB = strings.Replace(stmtB, "remote-ip xpfaaa;", "remote-ip 10.1.0.0/24;", 1)
+		case "mpls label-route", "protocols mpls label-route":
+			// #19577: label-route requires a numeric 20-bit label key (16..1048575)
+			// and at least one disposition action (`swap`/`php`/`pop`/`vrf`).
+			named = s.keyword + " 100"
+			stmtA = "swap 200;"
+			stmtB = "next-hop 10.0.0.2;"
 		}
 		ctx := contextFor(s.container)
 		dup := nest(s.container, ctx+

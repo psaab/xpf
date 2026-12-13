@@ -850,6 +850,11 @@ pub(in crate::afxdp) struct ForwardingState {
     /// — the same contract as the two #3651 stores above, and carried at the
     /// same site by `forwarding_build::attach_carried_counters`.
     pub(in crate::afxdp) gre_decap_counters: crate::afxdp::gre::GreDecapCounters,
+    /// #19577: inline fast-path guard avoiding an `Arc<MplsLfib>` pointer chase
+    /// on non-MPLS packets. Mirrors `mpls.has_mpls`.
+    pub(in crate::afxdp) has_mpls: bool,
+    /// #19577: immutable lock-free MPLS LFIB and per-label/aggregate counters.
+    pub(in crate::afxdp) mpls: std::sync::Arc<crate::mpls::MplsLfib>,
 }
 
 

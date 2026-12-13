@@ -254,10 +254,24 @@ func populatedCoverageStatus() dpuserspace.ProcessStatus {
 	return dpuserspace.ProcessStatus{
 		// #9654: a known flag, so the conditional gauge is emitted and covered.
 		LearnedRouteImportCapped: &capped9654,
-		SessionTableEntries:      12,
-		MaxSessions:              1000,
-		FlowCacheCapacity:        4096,
-		CoSInterfaces:            []dpuserspace.CoSInterfaceStatus{cosIface},
+		MPLS: &dpuserspace.MplsStatusSnapshot{
+			Enabled:           true,
+			Interfaces:        []string{"ge-0/0/0.0"},
+			SwitchedPackets:   10,
+			SwitchedBytes:     1280,
+			ImposedPackets:    4,
+			ImposedBytes:      512,
+			DisposedV4Packets: 2,
+			DisposedV6Packets: 1,
+			DisposedBytes:     384,
+			Labels: []dpuserspace.MplsLabelCounterStatus{
+				{InLabel: 100, Action: "swap", OutLabels: []uint32{200}, Packets: 10, Bytes: 1280},
+			},
+		},
+		SessionTableEntries: 12,
+		MaxSessions:         1000,
+		FlowCacheCapacity:   4096,
+		CoSInterfaces:       []dpuserspace.CoSInterfaceStatus{cosIface},
 		// #1865: one populated WG tunnel row so emitWireguardTelemetry's
 		// whole descriptor family is exercised by the canary (the
 		// zone/policy lesson at the top of this file: families that

@@ -83,6 +83,9 @@ func validateLLDPInterfacePackedTokens(node *Node, _ *schemaNode) error {
 }
 
 func compileProtocols(node *Node, proto *ProtocolsConfig, opts compileOpts, warnings *[]string) error {
+	if err := compileProtocolsMPLS(node, proto); err != nil {
+		return fmt.Errorf("mpls: %w", err)
+	}
 	raNode := node.FindChild("router-advertisement")
 	if raNode != nil {
 		if err := compileRouterAdvertisement(raNode, proto); err != nil {

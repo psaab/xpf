@@ -400,6 +400,7 @@ var schemaInterfaces = &schemaNode{desc: "Interface configuration", wildcard: &s
 				// into InterfaceUnit.ISOAddresses for the IS-IS derivation.
 				"address": {desc: "ISO NET address", args: 1, placeholder: "<net-address>", valueType: ValueIdentifier, valueDesc: "IS-IS NET (canonical XX.XXXX...00 grouping, 8 to 20 even octets with NSEL 00)", valueExamples: []string{"49.0001.0100.0000.0001.00"}, validator: ValidateISISNET, children: nil},
 			}},
+			"mpls": {desc: "MPLS label switching family", children: nil},
 		}},
 	}},
 }}}

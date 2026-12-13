@@ -455,7 +455,7 @@ func gateLeafChangesWarnings(g gateLeaf, pre string, epath []string) bool {
 // table export`/`generate route policy`/`rib-groups import-rib` compare; the
 // `generate route discard` flag and `rib-groups import-policy` advisory/blind
 // rows are recorded in testdata/spelling_gate_members_7484.txt).
-const gateCoverageFloor = 986 // #19584 (964) + #19578 (+22 native Tailscale leaves across services/interfaces tailscale -> 986).
+const gateCoverageFloor = 1005 // #19584 (964) + #19578 (+22 Tailscale -> 986) + #19577 (+19 MPLS -> 1005).
 
 var gateBlindCeiling = map[gateBlindClass]int{
 	// #7492 moved leaves out of `unreachable` in two rounds. The parent
@@ -682,7 +682,7 @@ var gateBlindCeiling = map[gateBlindClass]int{
 	// origin/master run of this same cell: master already exceeds the
 	// old ceilings by +8/+14/+10 from unrelated drift; only the +28
 	// delta here is this change's.)
-	gateBlindUnreachable: 199, // #19579 (195) + #19578 (+4: login-server and transport-address across services/interfaces tailscale lack URL/bare-IPv4 gateValuePairs; validated strictly in compiler_tailscale_test.go -> 199).
+	gateBlindUnreachable: 202, // #19579/#19589/#19582/#19588 (196) + #19578 (+4 Tailscale) + #19577 (+2 `rib <*> static route <*> label`).
 	// #8830: read, value deliberately ignored, advisory says so. Measured at
 	// this head: vrrp-group track-interface priority-cost (inet and inet6),
 	// security log stream transport tls-profile, system dataplane
@@ -806,7 +806,7 @@ var gateBlindCeiling = map[gateBlindClass]int{
 	// named in the members registry diff, not just counted.
 	// #10078's four modeled ALG `disable` leaves are value-less flags, raising
 	// the measured ceiling 239 -> 243; their kind roots leave `unreachable`.
-	gateBlindFlag: 299, // #19584 (291) + #19578 (+8: 4 boolean flags accept-routes/advertise-exit-node/ephemeral/no-transport-checksum across services/interfaces tailscale -> 299).
+	gateBlindFlag: 303, // #19584/#19582/#19588 (294) + #19578 (+8 Tailscale) + #19577 (+1 `interfaces <*> unit <*> family mpls`).
 	// #9882 raises it 43 -> 44. The three-color twin,
 	// `firewall three-color-policer <*> then forwarding-class`, lands here
 	// because the differential's three-color parent stanza does not compile
@@ -819,7 +819,7 @@ var gateBlindCeiling = map[gateBlindClass]int{
 	// beyond this leaf's verdict, deliberately not folded in here.
 	// #13538 moved two source-pool deterministic checks to the uniform gate,
 	// restoring spelling comparisons; tighten the measured error population.
-	gateBlindErr: 41, // #19579: +6 (`forwarding-options forwarding-group <*> fallback` enum check and `member <*>` 5 leaves whose parent-only member stanza requires next-hop/interface; exact member diff recorded in testdata/spelling_gate_members_7484.txt; was 35).
+	gateBlindErr: 69, // #19579 (41) + #19577 (+28 `mpls`/`protocols mpls` `label-route <*>` leaves where synthetic `xpfarg` fails 20-bit numeric local label validation).
 	// TIGHTENED 1 -> 0. The single member of this class was
 	// `policy-options policy-statement <*> then`, and it is gone because the
 	// schema now declares that node's children instead of calling it a bare

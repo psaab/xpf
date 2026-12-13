@@ -472,6 +472,7 @@ COMPARED	interfaces <*> unit <*> family inet6 mtu
 flag (read, but value-less)	interfaces <*> unit <*> family inet6 sampling input
 flag (read, but value-less)	interfaces <*> unit <*> family inet6 sampling output
 unreachable (leaf changed nothing)	interfaces <*> unit <*> family iso address
+flag (read, but value-less)	interfaces <*> unit <*> family mpls
 COMPARED	interfaces <*> unit <*> inner-vlan-id
 flag (read, but value-less)	interfaces <*> unit <*> point-to-point
 flag (read, but value-less)	interfaces <*> unit <*> tunnel clear-dont-fragment-bit
@@ -493,6 +494,24 @@ COMPARED	interfaces <*> unit <*> tunnel wireguard private-key
 unreachable (leaf changed nothing)	interfaces <*> unit <*> tunnel wireguard private-key-file
 COMPARED	interfaces <*> unit <*> vlan-id
 flag (read, but value-less)	interfaces <*> vlan-tagging
+COMPARED	mpls interface
+err (parent stanza does not compile)	mpls label-route <*> exp
+err (parent stanza does not compile)	mpls label-route <*> interface
+err (parent stanza does not compile)	mpls label-route <*> next-hop
+err (parent stanza does not compile)	mpls label-route <*> payload
+err (parent stanza does not compile)	mpls label-route <*> php
+err (parent stanza does not compile)	mpls label-route <*> pop
+err (parent stanza does not compile)	mpls label-route <*> swap
+err (parent stanza does not compile)	mpls label-route <*> table
+err (parent stanza does not compile)	mpls label-route <*> ttl-mode
+err (parent stanza does not compile)	mpls label-route <*> vrf
+err (parent stanza does not compile)	mpls label-route <*> weight
+COMPARED	mpls label-switched-path <*> interface
+COMPARED	mpls label-switched-path <*> label
+COMPARED	mpls label-switched-path <*> next-hop
+COMPARED	mpls label-switched-path <*> out-labels
+COMPARED	mpls label-switched-path <*> to
+COMPARED	mpls label-switched-path <*> ttl-mode
 COMPARED	policy-options community <*> members
 COMPARED	policy-options policy-statement <*> term <*> from as-path
 COMPARED	policy-options policy-statement <*> term <*> from community
@@ -620,6 +639,24 @@ flag (read, but value-less)	protocols lldp disable
 COMPARED	protocols lldp hold-multiplier
 flag (read, but value-less)	protocols lldp interface <*> disable
 COMPARED	protocols lldp transmit-interval
+COMPARED	protocols mpls interface
+err (parent stanza does not compile)	protocols mpls label-route <*> exp
+err (parent stanza does not compile)	protocols mpls label-route <*> interface
+err (parent stanza does not compile)	protocols mpls label-route <*> next-hop
+err (parent stanza does not compile)	protocols mpls label-route <*> payload
+err (parent stanza does not compile)	protocols mpls label-route <*> php
+err (parent stanza does not compile)	protocols mpls label-route <*> pop
+err (parent stanza does not compile)	protocols mpls label-route <*> swap
+err (parent stanza does not compile)	protocols mpls label-route <*> table
+err (parent stanza does not compile)	protocols mpls label-route <*> ttl-mode
+err (parent stanza does not compile)	protocols mpls label-route <*> vrf
+err (parent stanza does not compile)	protocols mpls label-route <*> weight
+COMPARED	protocols mpls label-switched-path <*> interface
+COMPARED	protocols mpls label-switched-path <*> label
+COMPARED	protocols mpls label-switched-path <*> next-hop
+COMPARED	protocols mpls label-switched-path <*> out-labels
+COMPARED	protocols mpls label-switched-path <*> to
+COMPARED	protocols mpls label-switched-path <*> ttl-mode
 flag (read, but value-less)	protocols ospf area <*> area-type nssa no-summaries
 flag (read, but value-less)	protocols ospf area <*> area-type stub no-summaries
 COMPARED	protocols ospf area <*> interface <*> authentication md5 <*> key
@@ -858,6 +895,7 @@ COMPARED	routing-instances <*> routing-options generate route <*> preference
 COMPARED	routing-instances <*> routing-options interface-routes rib-group inet
 COMPARED	routing-instances <*> routing-options interface-routes rib-group inet6
 unreachable (leaf changed nothing)	routing-instances <*> routing-options rib <*> static route <*> discard
+unreachable (leaf changed nothing)	routing-instances <*> routing-options rib <*> static route <*> label
 unreachable (leaf changed nothing)	routing-instances <*> routing-options rib <*> static route <*> next-hop <*> interface
 unreachable (leaf changed nothing)	routing-instances <*> routing-options rib <*> static route <*> next-table
 unreachable (leaf changed nothing)	routing-instances <*> routing-options rib <*> static route <*> no-install
@@ -870,6 +908,7 @@ advisory (read, value ignored, warning says so)	routing-instances <*> routing-op
 advisory (read, value ignored, warning says so)	routing-instances <*> routing-options rib-groups <*> import-policy
 COMPARED	routing-instances <*> routing-options rib-groups <*> import-rib
 flag (read, but value-less)	routing-instances <*> routing-options static route <*> discard
+COMPARED	routing-instances <*> routing-options static route <*> label
 COMPARED	routing-instances <*> routing-options static route <*> next-hop <*> interface
 COMPARED	routing-instances <*> routing-options static route <*> next-table
 flag (read, but value-less)	routing-instances <*> routing-options static route <*> no-install
@@ -896,6 +935,7 @@ COMPARED	routing-options generate route <*> preference
 COMPARED	routing-options interface-routes rib-group inet
 COMPARED	routing-options interface-routes rib-group inet6
 unreachable (leaf changed nothing)	routing-options rib <*> static route <*> discard
+unreachable (leaf changed nothing)	routing-options rib <*> static route <*> label
 unreachable (leaf changed nothing)	routing-options rib <*> static route <*> next-hop <*> interface
 unreachable (leaf changed nothing)	routing-options rib <*> static route <*> next-table
 unreachable (leaf changed nothing)	routing-options rib <*> static route <*> no-install
@@ -909,6 +949,7 @@ advisory (read, value ignored, warning says so)	routing-options rib-groups <*> i
 COMPARED	routing-options rib-groups <*> import-rib
 advisory (read, value ignored, warning says so)	routing-options router-id
 flag (read, but value-less)	routing-options static route <*> discard
+COMPARED	routing-options static route <*> label
 COMPARED	routing-options static route <*> next-hop <*> interface
 COMPARED	routing-options static route <*> next-table
 flag (read, but value-less)	routing-options static route <*> no-install
@@ -1161,6 +1202,19 @@ COMPARED	security nat nat64 rule-set <*> match source-address-name
 COMPARED	security nat nat64 rule-set <*> prefix
 COMPARED	security nat nat64 rule-set <*> source-pool
 flag (read, but value-less)	security nat natv6v4 no-v6-frag-header
+unreachable (leaf changed nothing)	security nat pcp allow-peer
+flag (read, but value-less)	security nat pcp allow-third-party
+flag (read, but value-less)	security nat pcp disable
+flag (read, but value-less)	security nat pcp disable-peer
+COMPARED	security nat pcp listen-interface
+err (parent stanza does not compile)	security nat pcp listen-port
+COMPARED	security nat pcp listen-vrf
+err (parent stanza does not compile)	security nat pcp max-lifetime
+err (parent stanza does not compile)	security nat pcp max-mappings-per-subscriber
+err (parent stanza does not compile)	security nat pcp min-lifetime
+err (parent stanza does not compile)	security nat pcp rate-limit-global
+err (parent stanza does not compile)	security nat pcp rate-limit-per-client
+COMPARED	security nat pcp third-party-allowed-prefix
 COMPARED	security nat proxy-arp interface <*> address
 COMPARED	security nat proxy-ndp interface <*> address
 flag (read, but value-less)	security nat source address-persistent

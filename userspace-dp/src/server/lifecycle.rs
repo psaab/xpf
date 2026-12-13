@@ -461,6 +461,7 @@ pub(crate) fn run() -> Result<(), String> {
             nptv6_inbound_translations: 0,
             nptv6_outbound_translations: 0,
             nptv6_untranslatable_drops: 0,
+            mpls: None,
             session_table_entries: 0,
             max_sessions: 0,
             nat_reverse_key_collisions: 0,

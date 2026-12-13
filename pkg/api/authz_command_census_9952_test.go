@@ -168,6 +168,7 @@ func TestRESTAndGRPCChargeTheSameCommandForSharedData9952(t *testing.T) {
 		"GET /api/v1/security/policies":                    "show security policies",
 		"GET /api/v1/security/zones":                       "show security zones",
 		"GET /api/v1/routes":                               "show route",
+		"GET /api/v1/state/mpls":                           "show mpls label-table",
 		"GET /api/v1/interfaces":                           "show interfaces",
 		"POST /api/v1/security/sessions/clear":             "clear security flow session",
 	} {

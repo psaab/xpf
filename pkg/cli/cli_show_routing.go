@@ -210,6 +210,9 @@ func (c *CLI) showRoutesForInstance(instanceName string) error {
 }
 
 func (c *CLI) showRoutesForVRF(tableName string) error {
+	if tableName == "mpls.0" {
+		return c.showMPLSLabelTable()
+	}
 	if c.routing == nil {
 		fmt.Println("Routing manager not available")
 		return nil

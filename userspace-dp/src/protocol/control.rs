@@ -380,7 +380,10 @@ use super::tailscale::{TailscaleControlRequest, TailscaleControlResponse};
 // `ControlRequest` accepts `update_geoip` for lock-free atomic DB reloads.
 // Exact equality fences v83 so older helpers cannot drop GeoIP constraints
 // and fail open.
-pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 84;
+//
+// v84 -> v85 (#19577): native MPLS label switching adds InterfaceSnapshot.family_mpls,
+// ConfigSnapshot.mpls (including per-prefix imposition routes), and ProcessStatus.mpls.
+pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 85;
 
 /// #16589: hard cap on lease rows in ONE paged lease-export response.
 /// Sized so even a worst-case row (many permitted remotes) stays far

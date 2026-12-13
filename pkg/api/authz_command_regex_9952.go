@@ -106,6 +106,7 @@ var restRouteCommand = map[string]string{
 	"GET /api/v1/routing/ephemeral/sources":            "show route",
 	"GET /api/v1/routing/ephemeral/sources/{source}":   "show route",
 	"GET /api/v1/routing/ephemeral/routes":             "show route",
+	"GET /api/v1/state/mpls":                           "show mpls label-table",
 	"GET /api/v1/config":                               "show configuration",
 	"GET /api/v1/config/show":                          "show configuration",
 	"GET /api/v1/config/compare":                       "show configuration",
@@ -436,7 +437,19 @@ func (s *Server) authorizeRESTCommand(r *http.Request, cfg *config.Config, p aut
 		return fmt.Errorf("permission denied: login class %q restricts commands and this route "+
 			"has no canonical command to evaluate, so the restriction cannot be applied to it", class)
 	}
-	return evaluateRESTForms9952(rules, class, cmd, route, r, cfg)
+	if err := evaluateRESTForms9952(rules, class, cmd, route, r, cfg); err != nil {
+		return err
+	}
+	// #19577: GET /api/v1/state/mpls returns labels, LSPs, and interfaces in one
+	// composite payload; enforce command-regex scope across all three CLI twins.
+	if route == "GET /api/v1/state/mpls" {
+		for _, extraCmd := range []string{"show mpls lsp", "show mpls interface"} {
+			if err := evaluateRESTForms9952(rules, class, extraCmd, route, r, cfg); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // evaluateRESTForms9952 judges the argument-bearing forms of a REST

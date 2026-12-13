@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::cos::ClassOfServiceSnapshot;
+use super::mpls::MplsConfigSnapshot;
 use super::nat::{
     DestinationNATRuleSnapshot, NAT64RuleSnapshot, Nptv6RuleSnapshot, SourceNATRuleSnapshot,
     StaticNATRuleSnapshot,
@@ -289,6 +290,14 @@ pub(crate) struct InterfaceSnapshot {
     /// retains the historical assumption that the interface is usable.
     #[serde(rename = "link_up", default, skip_serializing_if = "Option::is_none")]
     pub link_up: Option<bool>,
+    /// #19577: true when `family mpls` is configured on this logical interface
+    /// unit (admitting EtherType 0x8847 on ingress).
+    #[serde(
+        rename = "family_mpls",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub family_mpls: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -942,6 +951,9 @@ pub(crate) struct ConfigSnapshot {
     pub three_color_policers: Vec<ThreeColorPolicerSnapshot>,
     #[serde(rename = "class_of_service", default)]
     pub class_of_service: Option<ClassOfServiceSnapshot>,
+    /// #19577: MPLS interface enablement and LFIB label routes.
+    #[serde(rename = "mpls", default, skip_serializing_if = "Option::is_none")]
+    pub mpls: Option<MplsConfigSnapshot>,
     /// #2130: reserved wire field. Flow export (NetFlow v9 / IPFIX) is owned
     /// entirely by the Go control plane (pkg/flowexport); the dataplane emits
     /// no flow records. The dead Rust FlowExporter that once consumed this was

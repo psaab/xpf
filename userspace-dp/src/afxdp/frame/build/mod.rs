@@ -91,7 +91,6 @@ pub(in crate::afxdp) fn build_forwarded_frame_into_from_frame(
     unsafe {
         core::ptr::copy_nonoverlapping(payload.as_ptr(), payload_out.as_mut_ptr(), payload.len());
     }
-    let out = &mut out[..frame_len];
     let force_tunnel_l4_recompute = decision.resolution.tunnel_endpoint_id != 0
         || forwarding
             .tailscale
@@ -112,7 +111,7 @@ pub(in crate::afxdp) fn build_forwarded_frame_into_from_frame(
     let ip_start = eth_len;
     match meta.addr_family as i32 {
         libc::AF_INET => build_forwarded_frame_into_ipv4(
-            out,
+            &mut out[..frame_len],
             ip_start,
             meta,
             decision,
@@ -122,7 +121,7 @@ pub(in crate::afxdp) fn build_forwarded_frame_into_from_frame(
             force_tunnel_l4_recompute,
         )?,
         libc::AF_INET6 => build_forwarded_frame_into_ipv6(
-            out,
+            &mut out[..frame_len],
             ip_start,
             meta,
             decision,
@@ -201,6 +200,21 @@ pub(in crate::afxdp) fn build_forwarded_frame_into_from_frame(
                 }
             });
         }
+    }
+    // #19577: IP-to-MPLS label imposition for labelled egress routes.
+    // Single predicted-false inline boolean check when MPLS is disabled.
+    // Skipped for tunnel-inner plaintext (`tunnel_endpoint_id != 0`) and
+    // receives the full backing `out` buffer so shifting by `stack_bytes` fits.
+    if forwarding.has_mpls && !force_tunnel_l4_recompute {
+        return crate::afxdp::mpls_stage::maybe_impose_mpls_on_built_frame(
+            out,
+            frame_len,
+            eth_len,
+            meta,
+            decision,
+            forwarding,
+        )
+        .ok();
     }
     Some(frame_len)
 }

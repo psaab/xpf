@@ -443,6 +443,11 @@ var OperationalTree = map[string]*Node{
 	}},
 	"show": {Desc: "Show system information", Children: map[string]*Node{
 		"vrrp": {Desc: "Show VRRP high availability status"},
+		"mpls": {Desc: "Show MPLS label switching state", Children: map[string]*Node{
+			"label-table": {Desc: "Show MPLS LFIB label table and counters"},
+			"lsp":         {Desc: "Show configured MPLS label-switched paths"},
+			"interface":   {Desc: "Show MPLS-enabled interfaces"},
+		}},
 		"chassis": {Desc: "Show chassis information", Children: map[string]*Node{
 			"cluster": {Desc: "Show cluster/HA status", Children: map[string]*Node{
 				"status":      {Desc: "Show cluster node status"},
@@ -624,9 +629,9 @@ var OperationalTree = map[string]*Node{
 			"detail":  {Desc: "Display detailed output"},
 			"summary": {Desc: "Show routing table statistics"},
 			"table": {Desc: "Show routes in named routing table", RequiresValue: true, DynamicFn: func(cfg *config.Config) []string {
-				// Include main tables plus per-instance tables. #4866:
+				// Include main tables plus mpls.0 and per-instance tables. #4866:
 				// routingInstanceTableNames nil-skips tolerated nil RI entries.
-				return append([]string{"inet.0", "inet6.0"}, routingInstanceTableNames(cfg)...)
+				return append([]string{"inet.0", "inet6.0", "mpls.0"}, routingInstanceTableNames(cfg)...)
 			}},
 			"protocol": {Desc: "Show routes learned from named protocol", RequiresValue: true, DynamicFn: func(_ *config.Config) []string {
 				return config.RouteProtocolNames()

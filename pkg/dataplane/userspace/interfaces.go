@@ -703,6 +703,7 @@ func buildInterfaceSnapshotsFrom(cfg *config.Config, liveXfrm map[string]bool) [
 				FilterOutputV4:            unit.FilterOutputV4,
 				FilterInputV6:             unit.FilterInputV6,
 				FilterOutputV6:            unit.FilterOutputV6,
+				FamilyMPLS:                unit.FamilyMPLS,
 				CoSShapingRateBytesPerSec: coSUnitShapingRate(cosUnit),
 				CoSBurstSize:              coSUnitBurstSize(cosUnit),
 				CoSSchedulerMap:           coSUnitSchedulerMap(cosUnit),

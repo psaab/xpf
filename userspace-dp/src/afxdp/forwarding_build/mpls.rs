@@ -1,0 +1,430 @@
+//! Compile `ConfigSnapshot.mpls` and `InterfaceSnapshot.family_mpls` into an
+//! immutable lock-free `MplsLfib` with counter preservation across reloads.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
+
+use smallvec::SmallVec;
+
+use super::*;
+use crate::mpls::lfib::compute_total_weight;
+use crate::mpls::{
+    is_valid_unicast_mac, is_valid_wire_label, MplsAction, MplsImpositionEntry, MplsLfib,
+    MplsLfibBuilder, MplsNexthop, MplsPayloadHint, MplsTtlMode, MPLS_LABEL_IMPLICIT_NULL,
+    MPLS_MAX_STACK_DEPTH,
+};
+use crate::protocol::{MplsImpositionRouteSnapshot, MplsLabelRouteSnapshot};
+
+/// Build the immutable `MplsLfib` for `state` from `snapshot`, carrying forward
+/// aggregate and per-label atomic counters from `previous`.
+pub(super) fn build_mpls_lfib(
+    snapshot: &ConfigSnapshot,
+    state: &ForwardingState,
+    previous: Option<&ForwardingState>,
+) -> Arc<MplsLfib> {
+    let mut builder = MplsLfibBuilder::with_previous(previous.map(|p| p.mpls.as_ref()));
+    let name_to_ifindex = collect_mpls_interfaces(snapshot, &mut builder);
+
+    if let Some(mpls_cfg) = &snapshot.mpls {
+        for if_name in &mpls_cfg.enabled_interfaces {
+            if let Some(&ifindex) = name_to_ifindex.get(if_name)
+                && ifindex > 0
+            {
+                builder.add_enabled_interface(ifindex, if_name.clone());
+            }
+        }
+        for lr in &mpls_cfg.label_routes {
+            install_label_route(lr, state, &name_to_ifindex, &mut builder);
+        }
+        for imp in &mpls_cfg.imposition_routes {
+            install_imposition_route(imp, state, &name_to_ifindex, &mut builder);
+        }
+    }
+
+    Arc::new(builder.build())
+}
+
+fn collect_mpls_interfaces(
+    snapshot: &ConfigSnapshot,
+    builder: &mut MplsLfibBuilder,
+) -> FxHashMap<String, i32> {
+    let mut name_to_ifindex: FxHashMap<String, i32> = FxHashMap::default();
+    for iface in &snapshot.interfaces {
+        if iface.admin_disabled || iface.ifindex <= 0 {
+            continue;
+        }
+        name_to_ifindex.insert(iface.name.clone(), iface.ifindex);
+        if !iface.linux_name.is_empty() {
+            name_to_ifindex.insert(iface.linux_name.clone(), iface.ifindex);
+        }
+        if iface.family_mpls {
+            builder.add_enabled_interface(iface.ifindex, iface.name.clone());
+        }
+    }
+    name_to_ifindex
+}
+
+fn install_label_route(
+    lr: &MplsLabelRouteSnapshot,
+    state: &ForwardingState,
+    name_to_ifindex: &FxHashMap<String, i32>,
+    builder: &mut MplsLfibBuilder,
+) {
+    let ttl_mode = parse_ttl_mode(&lr.ttl_mode);
+    let payload = parse_payload_hint(&lr.payload);
+    let source = if lr.source.is_empty() {
+        "static".to_string()
+    } else {
+        lr.source.clone()
+    };
+
+    match lr.action.as_str() {
+        "pop" => {
+            let domain = resolve_vrf_domain(state, &lr.table, lr.table_id);
+            let vrf_table = (!lr.table.is_empty()).then(|| lr.table.clone());
+            let _ = builder.insert_route(
+                lr.in_label,
+                MplsAction::Pop {
+                    payload,
+                    table_id: domain,
+                    vrf_table,
+                    ttl_mode,
+                },
+                Vec::new(),
+                lr.next_hops.clone(),
+                lr.egress_interfaces.clone(),
+                lr.table.clone(),
+                source,
+            );
+        }
+        "vrf-pop" | "vrf" => {
+            let domain = resolve_vrf_domain(state, &lr.table, lr.table_id);
+            let _ = builder.insert_route(
+                lr.in_label,
+                MplsAction::VrfPop {
+                    table_id: domain,
+                    vrf_table: lr.table.clone(),
+                    payload,
+                    ttl_mode,
+                },
+                Vec::new(),
+                lr.next_hops.clone(),
+                lr.egress_interfaces.clone(),
+                lr.table.clone(),
+                source,
+            );
+        }
+        "swap" | "php" | "" => {
+            let paths = build_egress_paths(lr, state, name_to_ifindex);
+            if paths.is_empty() {
+                return;
+            }
+            let total_weight = compute_total_weight(&paths);
+            let all_php = lr.action == "php" || paths.iter().all(|p| p.is_php);
+            let action = if all_php {
+                MplsAction::Php {
+                    paths,
+                    payload,
+                    ttl_mode,
+                    total_weight,
+                }
+            } else {
+                MplsAction::Swap {
+                    paths,
+                    ttl_mode,
+                    exp_override: lr.exp_override,
+                    total_weight,
+                }
+            };
+            let _ = builder.insert_route(
+                lr.in_label,
+                action,
+                lr.out_labels.clone(),
+                lr.next_hops.clone(),
+                lr.egress_interfaces.clone(),
+                lr.table.clone(),
+                source,
+            );
+        }
+        _ => {}
+    }
+}
+
+fn build_egress_paths(
+    lr: &MplsLabelRouteSnapshot,
+    state: &ForwardingState,
+    name_to_ifindex: &FxHashMap<String, i32>,
+) -> SmallVec<[MplsNexthop; 2]> {
+    let mut paths = SmallVec::new();
+    let path_count = lr
+        .next_hops
+        .len()
+        .max(lr.egress_interfaces.len())
+        .max(lr.path_out_labels.len())
+        .max(1);
+    for idx in 0..path_count {
+        let nh_str = lr.next_hops.get(idx).map(String::as_str).unwrap_or("");
+        let nh_ip = parse_mpls_nexthop_ip(nh_str);
+        let explicit_if = lr
+            .egress_interfaces
+            .get(idx)
+            .and_then(|name| name_to_ifindex.get(name).copied())
+            .or_else(|| parse_mpls_nexthop_ifindex(nh_str, name_to_ifindex));
+        let raw_labels: &[u32] = if lr.action == "php" {
+            &[]
+        } else if let Some(per_path) = lr.path_out_labels.get(idx) {
+            per_path.as_slice()
+        } else {
+            lr.out_labels.as_slice()
+        };
+        let Some((out_labels, is_php)) = normalize_path_labels(raw_labels, lr.action == "php") else {
+            continue;
+        };
+        let weight = lr.next_hop_weights.get(idx).copied().unwrap_or(1).max(1);
+        if let Some(nh) = resolve_mpls_egress_path(
+            state,
+            &lr.table,
+            nh_ip,
+            explicit_if,
+            out_labels,
+            is_php,
+            weight,
+        ) {
+            paths.push(nh);
+        }
+    }
+    paths
+}
+
+fn normalize_path_labels(raw: &[u32], force_php: bool) -> Option<(SmallVec<[u32; 4]>, bool)> {
+    if force_php || raw.is_empty() {
+        return Some((SmallVec::new(), true));
+    }
+    if raw.len() == 1 && raw[0] == MPLS_LABEL_IMPLICIT_NULL {
+        return Some((SmallVec::new(), true));
+    }
+    if raw.len() > MPLS_MAX_STACK_DEPTH {
+        return None;
+    }
+    // Reject illegal reserved labels and implicit-null inside multi-label stacks.
+    if raw.iter().any(|&l| !is_valid_wire_label(l)) {
+        return None;
+    }
+    Some((raw.iter().copied().collect(), false))
+}
+
+fn install_imposition_route(
+    imp: &MplsImpositionRouteSnapshot,
+    state: &ForwardingState,
+    name_to_ifindex: &FxHashMap<String, i32>,
+    builder: &mut MplsLfibBuilder,
+) {
+    if imp.out_labels.is_empty()
+        || imp.out_labels.len() > MPLS_MAX_STACK_DEPTH
+        || imp.out_labels.iter().any(|&l| !is_valid_wire_label(l))
+    {
+        return;
+    }
+    let domain = resolve_vrf_domain(state, &imp.table, imp.table_id);
+    let nh_ip = parse_mpls_nexthop_ip(&imp.next_hop);
+    let egress_ifindex = if !imp.egress_interface.is_empty() {
+        name_to_ifindex.get(&imp.egress_interface).copied().unwrap_or(0)
+    } else {
+        parse_mpls_nexthop_ifindex(&imp.next_hop, name_to_ifindex).unwrap_or(0)
+    };
+    let entry = MplsImpositionEntry {
+        out_labels: imp.out_labels.iter().copied().collect(),
+        ttl_mode: parse_ttl_mode(&imp.ttl_mode),
+        exp_override: imp.exp_override,
+    };
+
+    if let Some((v4, plen)) = parse_cidr_v4(&imp.destination) {
+        let nh_v4 = match nh_ip {
+            Some(IpAddr::V4(ip)) => Some(ip),
+            _ => None,
+        };
+        builder.add_imposition_v4(domain, v4, plen, nh_v4, egress_ifindex, entry);
+    } else if let Some((v6, plen)) = parse_cidr_v6(&imp.destination) {
+        let nh_v6 = match nh_ip {
+            Some(IpAddr::V6(ip)) => Some(ip),
+            _ => None,
+        };
+        builder.add_imposition_v6(domain, v6, plen, nh_v6, egress_ifindex, entry);
+    }
+}
+
+fn resolve_mpls_egress_path(
+    state: &ForwardingState,
+    table_hint: &str,
+    next_hop: Option<IpAddr>,
+    explicit_ifindex: Option<i32>,
+    out_labels: SmallVec<[u32; 4]>,
+    is_php: bool,
+    weight: u16,
+) -> Option<MplsNexthop> {
+    let egress_ifindex = explicit_ifindex
+        .filter(|&i| i > 0)
+        .unwrap_or_else(|| lookup_connected_ifindex_lpm(state, table_hint, next_hop));
+    if egress_ifindex <= 0 {
+        return None;
+    }
+    let egress = state.egress.get(&egress_ifindex)?;
+    if !is_valid_unicast_mac(egress.src_mac) {
+        return None;
+    }
+    let tx_ifindex = if egress.bind_ifindex > 0 {
+        egress.bind_ifindex
+    } else {
+        egress_ifindex
+    };
+    let dst_mac = next_hop
+        .and_then(|ip| state.neighbors.get(&(egress_ifindex, ip)).map(|n| n.mac))
+        .filter(|&mac| is_valid_unicast_mac(mac))
+        .unwrap_or([0u8; 6]);
+
+    Some(MplsNexthop {
+        egress_ifindex,
+        tx_ifindex,
+        vlan_id: egress.vlan_id,
+        mtu: egress.mtu.min(u16::MAX as usize) as u16,
+        redundancy_group: egress.redundancy_group,
+        src_mac: egress.src_mac,
+        dst_mac,
+        next_hop_ip: next_hop,
+        weight,
+        out_labels,
+        is_php,
+    })
+}
+
+/// Table-scoped longest-prefix-match lookup over connected routes so a shared
+/// RFC1918 subnet in a different VRF never hijacks an MPLS nexthop interface.
+fn lookup_connected_ifindex_lpm(
+    state: &ForwardingState,
+    table_hint: &str,
+    next_hop: Option<IpAddr>,
+) -> i32 {
+    match next_hop {
+        Some(IpAddr::V4(v4)) => {
+            let target_table = if table_hint.is_empty() {
+                "inet.0"
+            } else {
+                table_hint
+            };
+            state
+                .connected_v4
+                .iter()
+                .filter(|c| {
+                    c.prefix.contains(v4)
+                        && (c.table == target_table || (table_hint.is_empty() && c.table.is_empty()))
+                })
+                .max_by_key(|c| c.prefix.prefix_len())
+                .map(|c| c.ifindex)
+                .unwrap_or(0)
+        }
+        Some(IpAddr::V6(v6)) => {
+            let target_table = if table_hint.is_empty() {
+                "inet6.0"
+            } else {
+                table_hint
+            };
+            state
+                .connected_v6
+                .iter()
+                .filter(|c| {
+                    c.prefix.contains(v6)
+                        && (c.table == target_table || (table_hint.is_empty() && c.table.is_empty()))
+                })
+                .max_by_key(|c| c.prefix.prefix_len())
+                .map(|c| c.ifindex)
+                .unwrap_or(0)
+        }
+        None => 0,
+    }
+}
+
+/// Maps a routing-instance / table name (e.g. `"cust-a.inet.0"`, `"cust-a.inet6.0"`,
+/// or `"cust-a"`) to its `ForwardingState.install_tables` routing domain ID.
+fn resolve_vrf_domain(state: &ForwardingState, table: &str, hint_id: u32) -> u32 {
+    if table.is_empty() || table == "inet.0" || table == "inet6.0" {
+        return 0;
+    }
+    let inst = table
+        .strip_suffix(".inet.0")
+        .or_else(|| table.strip_suffix(".inet6.0"))
+        .unwrap_or(table);
+    let want_v4 = format!("{inst}.inet.0");
+    let want_v6 = format!("{inst}.inet6.0");
+    for (&domain, tables) in &state.install_tables {
+        if tables.v4.as_deref() == Some(table)
+            || tables.v6.as_deref() == Some(table)
+            || tables.v4.as_deref() == Some(want_v4.as_str())
+            || tables.v6.as_deref() == Some(want_v6.as_str())
+        {
+            return domain;
+        }
+    }
+    hint_id
+}
+
+fn parse_ttl_mode(raw: &str) -> MplsTtlMode {
+    if raw.eq_ignore_ascii_case("pipe") {
+        MplsTtlMode::Pipe
+    } else {
+        MplsTtlMode::Uniform
+    }
+}
+
+fn parse_payload_hint(raw: &str) -> MplsPayloadHint {
+    match raw.to_ascii_lowercase().as_str() {
+        "ipv4" | "inet" | "v4" => MplsPayloadHint::Ipv4,
+        "ipv6" | "inet6" | "v6" => MplsPayloadHint::Ipv6,
+        _ => MplsPayloadHint::Any,
+    }
+}
+
+fn parse_mpls_nexthop_ip(raw: &str) -> Option<IpAddr> {
+    let token = raw.split('@').next().unwrap_or(raw).trim();
+    if token.is_empty() {
+        return None;
+    }
+    token.parse::<IpAddr>().ok()
+}
+
+fn parse_mpls_nexthop_ifindex(
+    raw: &str,
+    name_to_ifindex: &FxHashMap<String, i32>,
+) -> Option<i32> {
+    let (_, if_name) = raw.split_once('@')?;
+    name_to_ifindex.get(if_name.trim()).copied()
+}
+
+fn parse_cidr_v4(raw: &str) -> Option<(Ipv4Addr, u8)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((ip_s, plen_s)) = trimmed.split_once('/') {
+        let ip = ip_s.parse::<Ipv4Addr>().ok()?;
+        let plen = plen_s.parse::<u8>().ok()?;
+        (plen <= 32).then_some((ip, plen))
+    } else {
+        let ip = trimmed.parse::<Ipv4Addr>().ok()?;
+        Some((ip, 32))
+    }
+}
+
+fn parse_cidr_v6(raw: &str) -> Option<(Ipv6Addr, u8)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((ip_s, plen_s)) = trimmed.split_once('/') {
+        let ip = ip_s.parse::<Ipv6Addr>().ok()?;
+        let plen = plen_s.parse::<u8>().ok()?;
+        (plen <= 128).then_some((ip, plen))
+    } else {
+        let ip = trimmed.parse::<Ipv6Addr>().ok()?;
+        Some((ip, 128))
+    }
+}

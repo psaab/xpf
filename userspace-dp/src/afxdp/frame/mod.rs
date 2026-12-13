@@ -1110,7 +1110,12 @@ fn build_forwarded_frame_from_frame_inner(
     crate::afxdp::cos::redirect_pool::PooledBuffer,
     Option<wg::WgEncapCommit>,
 )> {
-    let capacity = frame.len().saturating_add(4);
+    let mpls_extra = if forwarding.has_mpls && decision.resolution.tunnel_endpoint_id == 0 {
+        crate::mpls::MPLS_MAX_STACK_DEPTH * crate::mpls::MPLS_LABEL_BYTES
+    } else {
+        0
+    };
+    let capacity = frame.len().saturating_add(4 + mpls_extra);
     if decision.resolution.tunnel_endpoint_id != 0 {
         // #2327: dispatch on the TYPED kind and FAIL CLOSED on an
         // unknown/missing mode before touching any buffer.
