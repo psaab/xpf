@@ -53,11 +53,11 @@ func TestGlobalPolicyZoneLeafCollapsedUnsupportedRejected15660(t *testing.T) {
 		want string
 	}{
 		{
-			name: "from-zone any dynamic-application",
+			name: "from-zone any url-category",
 			cmds: global15660Base(
-				"set security policies global policy p match from-zone any dynamic-application junos:FTP",
+				"set security policies global policy p match from-zone any url-category Enhanced_Search_Engines",
 			),
-			want: `global policy "p" match "dynamic-application"`,
+			want: `global policy "p" match "url-category"`,
 		},
 		{
 			name: "from-zone trust source-identity",
@@ -163,11 +163,11 @@ func TestGlobalPolicyZoneLeafFusedZoneTokenRejected15660(t *testing.T) {
 // LenientContentDropped so the userspace snapshot builder poisons it
 // instead of publishing an unscoped permit (#5575/#1960).
 func TestGlobalPolicyZoneLeafCollapsedLenientPoisoned15660(t *testing.T) {
-	t.Run("from-zone collapsed dynamic-application (flat set)", func(t *testing.T) {
+	t.Run("from-zone collapsed url-category (flat set)", func(t *testing.T) {
 		tree := parseSetCommands(t, global15660Base(
-			"set security policies global policy p match from-zone any dynamic-application junos:FTP",
+			"set security policies global policy p match from-zone any url-category Enhanced_Search_Engines",
 		)...)
-		assertLenientPoisoned15660(t, tree, "dynamic-application")
+		assertLenientPoisoned15660(t, tree, "url-category")
 	})
 	t.Run("from-zone fused to-zone (hierarchical)", func(t *testing.T) {
 		tree := hier15660(t, "from-zone any\n     to-zone untrust;")

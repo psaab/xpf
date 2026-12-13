@@ -400,6 +400,7 @@ var instanceNameArmedBaseline9091 = []string{
 	"/security/screen/ids-option",
 	"/security/zones/security-zone",
 	"/security/zones/security-zone/address-book/address-set",
+	"/services/application-identification/application",
 	"/snmp/community/routing-instance",
 	"/system/backup-router",
 	"/system/login/class",

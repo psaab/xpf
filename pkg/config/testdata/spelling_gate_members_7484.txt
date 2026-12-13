@@ -129,6 +129,7 @@ COMPARED	event-options policy <*> plant-class
 COMPARED	event-options policy <*> then change-configuration commands
 unreachable (leaf changed nothing)	event-options policy <*> within <*> trigger
 flag (read, but value-less)	firewall family any filter <*> interface-specific
+COMPARED	firewall family any filter <*> term <*> from application-category
 COMPARED	firewall family any filter <*> term <*> from destination-address
 COMPARED	firewall family any filter <*> term <*> from destination-asn
 COMPARED	firewall family any filter <*> term <*> from destination-asn-except
@@ -138,6 +139,7 @@ COMPARED	firewall family any filter <*> term <*> from destination-port
 COMPARED	firewall family any filter <*> term <*> from destination-port-except
 COMPARED	firewall family any filter <*> term <*> from destination-prefix-list
 COMPARED	firewall family any filter <*> term <*> from dscp
+COMPARED	firewall family any filter <*> term <*> from dynamic-application
 COMPARED	firewall family any filter <*> term <*> from flexible-match-range range <*> bit-length
 COMPARED	firewall family any filter <*> term <*> from flexible-match-range range <*> byte-offset
 COMPARED	firewall family any filter <*> term <*> from flexible-match-range range <*> match-mask
@@ -161,6 +163,7 @@ COMPARED	firewall family any filter <*> term <*> from source-prefix-list
 COMPARED	firewall family any filter <*> term <*> from tcp-flags
 COMPARED	firewall family any filter <*> term <*> from traffic-class
 flag (read, but value-less)	firewall family inet filter <*> interface-specific
+COMPARED	firewall family inet filter <*> term <*> from application-category
 COMPARED	firewall family inet filter <*> term <*> from destination-address
 COMPARED	firewall family inet filter <*> term <*> from destination-asn
 COMPARED	firewall family inet filter <*> term <*> from destination-asn-except
@@ -170,6 +173,7 @@ COMPARED	firewall family inet filter <*> term <*> from destination-port
 COMPARED	firewall family inet filter <*> term <*> from destination-port-except
 COMPARED	firewall family inet filter <*> term <*> from destination-prefix-list
 COMPARED	firewall family inet filter <*> term <*> from dscp
+COMPARED	firewall family inet filter <*> term <*> from dynamic-application
 COMPARED	firewall family inet filter <*> term <*> from flexible-match-range range <*> bit-length
 COMPARED	firewall family inet filter <*> term <*> from flexible-match-range range <*> byte-offset
 COMPARED	firewall family inet filter <*> term <*> from flexible-match-range range <*> match-mask
@@ -193,6 +197,7 @@ COMPARED	firewall family inet filter <*> term <*> from source-prefix-list
 COMPARED	firewall family inet filter <*> term <*> from tcp-flags
 COMPARED	firewall family inet filter <*> term <*> from traffic-class
 flag (read, but value-less)	firewall family inet6 filter <*> interface-specific
+COMPARED	firewall family inet6 filter <*> term <*> from application-category
 COMPARED	firewall family inet6 filter <*> term <*> from destination-address
 COMPARED	firewall family inet6 filter <*> term <*> from destination-asn
 COMPARED	firewall family inet6 filter <*> term <*> from destination-asn-except
@@ -202,6 +207,7 @@ COMPARED	firewall family inet6 filter <*> term <*> from destination-port
 COMPARED	firewall family inet6 filter <*> term <*> from destination-port-except
 COMPARED	firewall family inet6 filter <*> term <*> from destination-prefix-list
 COMPARED	firewall family inet6 filter <*> term <*> from dscp
+COMPARED	firewall family inet6 filter <*> term <*> from dynamic-application
 COMPARED	firewall family inet6 filter <*> term <*> from flexible-match-range range <*> bit-length
 COMPARED	firewall family inet6 filter <*> term <*> from flexible-match-range range <*> byte-offset
 COMPARED	firewall family inet6 filter <*> term <*> from flexible-match-range range <*> match-mask
@@ -225,6 +231,7 @@ COMPARED	firewall family inet6 filter <*> term <*> from source-prefix-list
 COMPARED	firewall family inet6 filter <*> term <*> from tcp-flags
 COMPARED	firewall family inet6 filter <*> term <*> from traffic-class
 flag (read, but value-less)	firewall filter <*> interface-specific
+COMPARED	firewall filter <*> term <*> from application-category
 COMPARED	firewall filter <*> term <*> from destination-address
 COMPARED	firewall filter <*> term <*> from destination-asn
 COMPARED	firewall filter <*> term <*> from destination-asn-except
@@ -234,6 +241,7 @@ COMPARED	firewall filter <*> term <*> from destination-port
 COMPARED	firewall filter <*> term <*> from destination-port-except
 COMPARED	firewall filter <*> term <*> from destination-prefix-list
 COMPARED	firewall filter <*> term <*> from dscp
+COMPARED	firewall filter <*> term <*> from dynamic-application
 COMPARED	firewall filter <*> term <*> from flexible-match-range range <*> bit-length
 COMPARED	firewall filter <*> term <*> from flexible-match-range range <*> byte-offset
 COMPARED	firewall filter <*> term <*> from flexible-match-range range <*> match-mask
@@ -1268,6 +1276,7 @@ advisory (read, value ignored, warning says so)	security policies default-policy
 unreachable (leaf changed nothing)	security policies default-policy-log
 COMPARED	security policies from-zone <*> <*> <*> policy <*> description
 COMPARED	security policies from-zone <*> <*> <*> policy <*> match application
+COMPARED	security policies from-zone <*> <*> <*> policy <*> match application-category
 advisory (read, value ignored, warning says so)	security policies from-zone <*> <*> <*> policy <*> match application-excluded
 COMPARED	security policies from-zone <*> <*> <*> policy <*> match destination-address
 flag (read, but value-less)	security policies from-zone <*> <*> <*> policy <*> match destination-address-excluded
@@ -1275,6 +1284,7 @@ COMPARED	security policies from-zone <*> <*> <*> policy <*> match destination-as
 flag (read, but value-less)	security policies from-zone <*> <*> <*> policy <*> match destination-asn-excluded
 COMPARED	security policies from-zone <*> <*> <*> policy <*> match destination-country
 flag (read, but value-less)	security policies from-zone <*> <*> <*> policy <*> match destination-country-excluded
+COMPARED	security policies from-zone <*> <*> <*> policy <*> match dynamic-application
 COMPARED	security policies from-zone <*> <*> <*> policy <*> match source-address
 flag (read, but value-less)	security policies from-zone <*> <*> <*> policy <*> match source-address-excluded
 COMPARED	security policies from-zone <*> <*> <*> policy <*> match source-asn
@@ -1285,11 +1295,14 @@ COMPARED	security policies from-zone <*> <*> <*> policy <*> scheduler-name
 flag (read, but value-less)	security policies from-zone <*> <*> <*> policy <*> then count
 flag (read, but value-less)	security policies from-zone <*> <*> <*> policy <*> then deny count
 flag (read, but value-less)	security policies from-zone <*> <*> <*> policy <*> then deny log
+COMPARED	security policies from-zone <*> <*> <*> policy <*> then forwarding-class
 flag (read, but value-less)	security policies from-zone <*> <*> <*> policy <*> then log
 flag (read, but value-less)	security policies from-zone <*> <*> <*> policy <*> then permit
 flag (read, but value-less)	security policies from-zone <*> <*> <*> policy <*> then reject
+COMPARED	security policies from-zone <*> <*> <*> policy <*> then routing-instance
 COMPARED	security policies global policy <*> description
 COMPARED	security policies global policy <*> match application
+COMPARED	security policies global policy <*> match application-category
 advisory (read, value ignored, warning says so)	security policies global policy <*> match application-excluded
 COMPARED	security policies global policy <*> match destination-address
 flag (read, but value-less)	security policies global policy <*> match destination-address-excluded
@@ -1297,6 +1310,7 @@ COMPARED	security policies global policy <*> match destination-asn
 flag (read, but value-less)	security policies global policy <*> match destination-asn-excluded
 COMPARED	security policies global policy <*> match destination-country
 flag (read, but value-less)	security policies global policy <*> match destination-country-excluded
+COMPARED	security policies global policy <*> match dynamic-application
 COMPARED	security policies global policy <*> match from-zone
 COMPARED	security policies global policy <*> match source-address
 flag (read, but value-less)	security policies global policy <*> match source-address-excluded
@@ -1309,9 +1323,11 @@ COMPARED	security policies global policy <*> scheduler-name
 flag (read, but value-less)	security policies global policy <*> then count
 flag (read, but value-less)	security policies global policy <*> then deny count
 flag (read, but value-less)	security policies global policy <*> then deny log
+COMPARED	security policies global policy <*> then forwarding-class
 flag (read, but value-less)	security policies global policy <*> then log
 flag (read, but value-less)	security policies global policy <*> then permit
 flag (read, but value-less)	security policies global policy <*> then reject
+COMPARED	security policies global policy <*> then routing-instance
 flag (read, but value-less)	security policies policy-rematch extensive
 advisory (read, value ignored, warning says so)	security policy-stats system-wide
 unreachable (leaf changed nothing)	security pre-id-default-policy then log
@@ -1355,7 +1371,15 @@ COMPARED	security zones security-zone <*> source-identity-log
 COMPARED	security zones security-zone <*> tcp-rst
 COMPARED	security zones security-zone <*> unidirectional-session-refreshing
 COMPARED	security zones security-zone <*> white-list
-flag (read, but value-less)	services application-identification
+COMPARED	services application-identification application <*> category
+COMPARED	services application-identification application <*> destination-port
+COMPARED	services application-identification application <*> hostname
+COMPARED	services application-identification application <*> payload-prefix
+COMPARED	services application-identification application <*> protocol
+COMPARED	services application-identification application <*> sni
+COMPARED	services application-identification max-bytes
+COMPARED	services application-identification max-packets
+COMPARED	services application-identification pending-action
 COMPARED	services flow-monitoring version-ipfix template <*> flow-active-timeout
 COMPARED	services flow-monitoring version-ipfix template <*> flow-inactive-timeout
 COMPARED	services flow-monitoring version-ipfix template <*> ipv4-template export-extension

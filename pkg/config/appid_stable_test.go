@@ -157,30 +157,67 @@ func TestAssignStableAppIDsPredefinedWinsUserProbes(t *testing.T) {
 // the reserved id 0; exactly MaxCatalogAppID must be accepted with all-distinct
 // nonzero ids.
 func TestAssignStableAppIDsOverflow(t *testing.T) {
-	names := make([]string, 0, int(MaxCatalogAppID)+1)
-	for i := 0; i <= int(MaxCatalogAppID); i++ { // 65536 distinct names
+	names := make([]string, 0, MaxAssignableCatalogAppIDs+1)
+	for i := 0; i <= MaxAssignableCatalogAppIDs; i++ {
 		names = append(names, fmt.Sprintf("app-%06d", i))
 	}
 	if _, err := AssignStableAppIDs(names); err == nil {
-		t.Fatal("AssignStableAppIDs(65536 apps) returned no error; the u16 app_id space must be rejected, not overrun")
+		t.Fatalf("AssignStableAppIDs(%d apps) returned no error; the u16 L4 app_id space must be rejected, not overrun", len(names))
 	}
 
-	names = names[:MaxCatalogAppID] // exactly 65535
+	names = names[:MaxAssignableCatalogAppIDs]
 	out, err := AssignStableAppIDs(names)
 	if err != nil {
-		t.Fatalf("AssignStableAppIDs(65535 apps) error = %v; the boundary must be accepted", err)
+		t.Fatalf("AssignStableAppIDs(%d apps) error = %v; the boundary must be accepted", MaxAssignableCatalogAppIDs, err)
 	}
-	if len(out) != int(MaxCatalogAppID) {
-		t.Fatalf("assigned %d ids, want %d", len(out), MaxCatalogAppID)
+	if len(out) != MaxAssignableCatalogAppIDs {
+		t.Fatalf("assigned %d ids, want %d", len(out), MaxAssignableCatalogAppIDs)
 	}
 	seen := map[AssignedAppID]bool{}
 	for n, id := range out {
 		if id == 0 {
 			t.Fatalf("app %q assigned the reserved id 0", n)
 		}
+		if id >= DPIReservedAppIDMin && id <= DPIReservedAppIDMax {
+			t.Fatalf("app %q assigned DPI-reserved id %d", n, id)
+		}
 		if seen[id] {
 			t.Fatalf("duplicate id %d assigned (probing failed to keep ids distinct)", id)
 		}
 		seen[id] = true
+	}
+}
+
+// TestPredefinedAppIDsDisjointFromDPI19583 pins that no predefined L4 app
+// hashes into the reserved L7 DPI range [60000..=60489] and that user L4 apps
+// whose NaturalAppIDCandidate falls in that range are displaced cleanly outside it.
+func TestPredefinedAppIDsDisjointFromDPI19583(t *testing.T) {
+	for name := range PredefinedApplications {
+		id := NaturalAppIDCandidate(name)
+		if id >= DPIReservedAppIDMin && id <= DPIReservedAppIDMax {
+			t.Fatalf("predefined L4 app %q hashes to %d inside reserved DPI range [%d..%d]",
+				name, id, DPIReservedAppIDMin, DPIReservedAppIDMax)
+		}
+	}
+	var colliding string
+	for i := 0; i < 200000; i++ {
+		cand := fmt.Sprintf("dpi-collide-user-%d", i)
+		id := NaturalAppIDCandidate(cand)
+		if id >= DPIReservedAppIDMin && id <= DPIReservedAppIDMax {
+			colliding = cand
+			break
+		}
+	}
+	if colliding == "" {
+		t.Fatal("failed to find synthetic user app hashing into DPI range")
+	}
+	assigned, err := AssignStableAppIDsQuiet([]string{colliding})
+	if err != nil {
+		t.Fatalf("AssignStableAppIDsQuiet: %v", err)
+	}
+	got := assigned[colliding]
+	if got == 0 || (got >= DPIReservedAppIDMin && got <= DPIReservedAppIDMax) {
+		t.Fatalf("user app %q assigned %d; must be displaced outside reserved DPI range [%d..%d]",
+			colliding, got, DPIReservedAppIDMin, DPIReservedAppIDMax)
 	}
 }

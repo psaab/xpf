@@ -23,7 +23,7 @@ import (
 // schema `then` children MUST equal this set for both policy scopes; the
 // canary below fails if a compiled action drifts out of the schema (or a
 // schema-only action drifts in with no compiler support).
-var compilerPolicyThenTokens = []string{"count", "deny", "log", "permit", "reject"}
+var compilerPolicyThenTokens = []string{"count", "deny", "forwarding-class", "log", "permit", "reject", "routing-instance"}
 
 func policyThenSchemaNode(t *testing.T, scope string) *schemaNode {
 	t.Helper()

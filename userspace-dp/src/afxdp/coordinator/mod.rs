@@ -3,6 +3,7 @@ mod bpf_maps;
 mod cos_leases;
 mod cos_state;
 mod ctrl_stamp;
+mod dpi_status;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(crate) use ctrl_stamp::{CtrlStamp, UserspaceCtrlGenValue};

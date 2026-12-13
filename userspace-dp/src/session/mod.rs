@@ -1095,6 +1095,11 @@ pub(crate) const TCP_PEER_ACK_MAX_SPAN: u16 = u16::MAX - 1;
 /// `tcp_peer_ack_span: u16` keeps `SessionEntry` pinned at 648 B (#18722).
 const TCP_AUX_PEER_RCV_NXT_SEEN: u8 = 1 << 0;
 const TCP_AUX_SYN_SEEN: u8 = 1 << 1;
+/// #19583: L7 DPI per-session finalized / pending-AppID bits packed into
+/// unused upper bits of `SessionEntry::tcp_aux_flags` so `SessionEntry` stays
+/// pinned at 648 B (`SESSION_ENTRY_SIZE_18722`).
+const DPI_AUX_FINALIZED: u8 = 1 << 6;
+const DPI_AUX_PENDING_APPID: u8 = 1 << 7;
 
 /// #19228: inclusive TCP serial-number interval `[start, start + span]`
 /// accepted for a handshake ACK against a direction's SYN.
@@ -2334,6 +2339,8 @@ pub(crate) struct SessionCloseSnapshot {
     pub(crate) session_id: u64,
     pub(crate) tcp_close_class: u8,
     pub(crate) tcp_handshake_state: u8,
+    /// #19583: L7 DPI resolved `app_id` captured before explicit removal.
+    pub(crate) dpi_app_id: u16,
 }
 
 /// #2501: per-session traffic accounting, split by direction. A `Copy`
@@ -3321,6 +3328,16 @@ pub(crate) struct SessionTable {
     /// #19026: Close cancellations for the worker's parked slot (see
     /// `cancel_pending_close`). Taken every housekeeping tick.
     parked_close_cancellations: Vec<(SessionKey, u64)>,
+    /// #19583: strictly per-worker, lock-free L7 DPI state sidecar (kept on
+    /// `SessionTable` so `SessionEntry` stays 648 B per `#18722`).
+    pub(crate) dpi: crate::dpi::DpiWorkerState,
+    /// #19583: sparse worker-local L7 DPI resolved AppIDs keyed by `session_id`
+    /// (empty when DPI is disabled or no session has classified; keeps
+    /// `SessionEntry` pinned at 648 B).
+    dpi_app_ids: FxHashMap<u64, u16>,
+    /// #19583: sparse worker-local late-binding CoS overrides keyed by
+    /// `session_id` (empty unless a dynamic-application policy overrides CoS).
+    dpi_cos_overrides: FxHashMap<u64, (Option<u8>, Option<u8>)>,
 }
 
 /// #17083: the caller-specific half of an in-place refresh, handed to
@@ -3566,6 +3583,9 @@ impl SessionTable {
             tombstone_drops: 0,
             close_head_blocked: false,
             parked_close_cancellations: Vec::new(),
+            dpi: crate::dpi::DpiWorkerState::default(),
+            dpi_app_ids: FxHashMap::default(),
+            dpi_cos_overrides: FxHashMap::default(),
         }
     }
 
@@ -5792,6 +5812,7 @@ impl SessionTable {
             session_id: entry.session_id,
             tcp_close_class: entry.tcp_close_class_wire(),
             tcp_handshake_state: entry.tcp_handshake_state_wire(key.protocol),
+            dpi_app_id: self.dpi_app_id_for_session_id(entry.session_id),
         })
     }
 
@@ -8196,6 +8217,7 @@ impl SessionTable {
             },
             pptp_call_ids: self.pptp_call_ids_wire_for(forward_key),
             source_nat_static: forward.source_nat_static,
+            app_id: self.dpi_app_id_for_session_id(forward.session_id),
         };
         self.push_delta(delta);
         true
@@ -8345,6 +8367,7 @@ impl SessionTable {
             },
             pptp_call_ids,
             source_nat_static: forward.source_nat_static,
+            app_id: self.dpi_app_id_for_session_id(forward.session_id),
         };
         self.push_delta(delta);
     }
@@ -9373,6 +9396,7 @@ impl SessionTable {
                 .map(|e| e.policy_generation)
                 .unwrap_or(0);
             let source_nat_static = self.source_nat_static_for(key);
+            let dpi_app_id = self.dpi_app_id_for_session_id(session_id);
             self.push_delta(SessionDelta {
                 provenance: crate::session::ExportProvenance::Incremental,
                 tcp_close_class,
@@ -9395,6 +9419,7 @@ impl SessionTable {
                 is_admission: false,
                 pptp_call_ids,
                 source_nat_static,
+                app_id: dpi_app_id,
             });
         }
 
@@ -10603,6 +10628,14 @@ impl SessionTable {
         let fold_into_retired =
             retire_sibling_counters && (removed_is_reverse || removed_origin.is_peer_synced());
         self.clear_sibling_counter_slot_for_handle(handle as usize, fold_into_retired);
+        // #19583: reclaim worker-local DPI slot, app_id, and CoS override on removal.
+        self.dpi.remove_session(removed_session_id);
+        if !self.dpi_app_ids.is_empty() {
+            self.dpi_app_ids.remove(&removed_session_id);
+        }
+        if !self.dpi_cos_overrides.is_empty() {
+            self.dpi_cos_overrides.remove(&removed_session_id);
+        }
         let record = self.entries.remove(handle as usize);
         // #2134/#3122/#10310/#10985: decrement the matching zone/IP count
         // for a removed counted session (success path ONLY — the two early
@@ -10656,6 +10689,167 @@ impl SessionTable {
             }
         }
         Some((handle as usize, record.entry))
+    }
+
+    /// #19583: look up finalized L7 DPI `app_id` by `session_id` (0 when absent).
+    #[inline]
+    pub(crate) fn dpi_app_id_for_session_id(&self, session_id: u64) -> u16 {
+        if self.dpi_app_ids.is_empty() || session_id == 0 {
+            return 0;
+        }
+        self.dpi_app_ids.get(&session_id).copied().unwrap_or(0)
+    }
+
+    /// #19583: read authoritative per-session DPI state `(app_id, finalized, pending_appid)`.
+    /// Forward and reverse companions share `session_id` and `dpi_app_ids` only holds
+    /// finalized nonzero IDs (fast-pathed by `dpi_app_ids.is_empty()`), so reverse-direction
+    /// input filters immediately see `dpi_app_id` after forward-packet finalization.
+    #[inline]
+    pub(crate) fn dpi_state_for(&self, key: &SessionKey) -> (u16, bool, bool) {
+        self.entry_by_key(key)
+            .map(|e| {
+                let app_id = self.dpi_app_id_for_session_id(e.session_id);
+                let finalized = (e.tcp_aux_flags & DPI_AUX_FINALIZED) != 0 || app_id != 0;
+                let pending = !finalized && (e.tcp_aux_flags & DPI_AUX_PENDING_APPID) != 0;
+                (app_id, finalized, pending)
+            })
+            .unwrap_or((0, false, false))
+    }
+
+    /// #19583: read per-session late-binding CoS overrides `(cos_queue_id, dscp_rewrite)`.
+    #[inline]
+    pub(crate) fn dpi_cos_for(&self, key: &SessionKey) -> (Option<u8>, Option<u8>) {
+        if self.dpi_cos_overrides.is_empty() {
+            return (None, None);
+        }
+        self.entry_by_key(key)
+            .and_then(|e| self.dpi_cos_overrides.get(&e.session_id).copied())
+            .unwrap_or((None, None))
+    }
+
+    /// #19583: mark a newly installed session as provisionally awaiting late-binding AppID.
+    #[inline]
+    pub(crate) fn mark_dpi_pending_appid(&mut self, key: &SessionKey) {
+        if let Some(&handle) = self.key_to_handle.get(key) {
+            self.entries[handle as usize].entry.tcp_aux_flags |= DPI_AUX_PENDING_APPID;
+        }
+    }
+
+    /// #19583: seed an HA-synced L7 `app_id` onto a materialized local session entry
+    /// so post-failover mid-stream packets bypass DPI without touching any global lock.
+    #[inline]
+    pub(crate) fn seed_dpi_app_id_for_key(&mut self, key: &SessionKey, app_id: u16) {
+        if app_id == 0 {
+            return;
+        }
+        let sid = if let Some(&handle) = self.key_to_handle.get(key) {
+            let entry = &mut self.entries[handle as usize].entry;
+            entry.tcp_aux_flags =
+                (entry.tcp_aux_flags & !DPI_AUX_PENDING_APPID) | DPI_AUX_FINALIZED;
+            entry.session_id
+        } else {
+            return;
+        };
+        if sid != 0 {
+            self.dpi_app_ids.insert(sid, app_id);
+        }
+    }
+
+    /// #19583: persist finalized L7 DPI verdict & CoS overrides onto the session entry
+    /// (and its companion if present) and emit an HA `SessionDeltaKind::Update` carrying
+    /// `app_id` so standby peers preserve L7 identity across failover.
+    pub(crate) fn record_dpi_finalization(
+        &mut self,
+        forward_key: &SessionKey,
+        companion_key: Option<&SessionKey>,
+        app_id: u16,
+        cos_queue_id: Option<u8>,
+        dscp_rewrite: Option<u8>,
+    ) {
+        let mut update_delta: Option<SessionDelta> = None;
+        let mut fwd_session_id: u64 = 0;
+        let mut cos_session_id: Option<u64> = None;
+        let pptp_call_ids = self.pptp_call_ids_wire_for(forward_key);
+        if let Some(&handle) = self.key_to_handle.get(forward_key) {
+            let entry = &mut self.entries[handle as usize].entry;
+            entry.tcp_aux_flags =
+                (entry.tcp_aux_flags & !DPI_AUX_PENDING_APPID) | DPI_AUX_FINALIZED;
+            fwd_session_id = entry.session_id;
+            if cos_queue_id.is_some() || dscp_rewrite.is_some() {
+                cos_session_id = Some(entry.session_id);
+            }
+            if app_id != 0
+                && !entry.metadata.is_reverse
+                && !entry.origin.is_peer_synced()
+                && !entry.origin.is_transient_local_seed()
+                && !entry.origin.is_local_tun_origin()
+            {
+                update_delta = Some(SessionDelta {
+                    provenance: crate::session::ExportProvenance::Incremental,
+                    kind: SessionDeltaKind::Update,
+                    key: forward_key.clone(),
+                    decision: entry.decision,
+                    metadata: entry.metadata.clone(),
+                    policy_generation: entry.policy_generation,
+                    origin: entry.origin,
+                    fabric_redirect_sync: false,
+                    created_ns: entry.created_ns,
+                    last_seen_ns: entry.effective_last_seen_ns(),
+                    counters: entry.counters,
+                    observed_tos: entry.observed_tos,
+                    observed_tcp_flags: entry.observed_tcp_flags,
+                    session_id: entry.session_id,
+                    bulk_resync: false,
+                    is_admission: false,
+                    tcp_close_class: entry.tcp_close_class_wire(),
+                    tcp_handshake_state: entry.tcp_handshake_state_wire(forward_key.protocol),
+                    pptp_call_ids,
+                    purge_retirement: false,
+                    source_nat_static: entry.source_nat_static,
+                    app_id,
+                });
+            }
+        }
+        if app_id != 0 && fwd_session_id != 0 {
+            self.dpi_app_ids.insert(fwd_session_id, app_id);
+        }
+        if let Some(sid) = cos_session_id {
+            self.dpi_cos_overrides
+                .insert(sid, (cos_queue_id, dscp_rewrite));
+        }
+        if let Some(rev_key) = companion_key {
+            let rev_sid = if let Some(&handle) = self.key_to_handle.get(rev_key) {
+                let entry = &mut self.entries[handle as usize].entry;
+                entry.tcp_aux_flags =
+                    (entry.tcp_aux_flags & !DPI_AUX_PENDING_APPID) | DPI_AUX_FINALIZED;
+                entry.session_id
+            } else {
+                0
+            };
+            if app_id != 0 && rev_sid != 0 && rev_sid != fwd_session_id {
+                self.dpi_app_ids.insert(rev_sid, app_id);
+            }
+        }
+        if let Some(delta) = update_delta {
+            self.push_delta(delta);
+        }
+    }
+
+    /// #19583: apply late-binding PBR egress route & table override directly onto
+    /// the live session entry so subsequent packets follow the steered routing instance.
+    pub(crate) fn update_decision_for_dpi_pbr(
+        &mut self,
+        key: &SessionKey,
+        resolution: ForwardingResolution,
+        install_table_domain: u32,
+        install_table_check: u32,
+    ) {
+        if let Some(&handle) = self.key_to_handle.get(key) {
+            let decision = &mut self.entries[handle as usize].entry.decision;
+            decision.resolution = resolution;
+            decision.install_table_domain = install_table_domain;
+            decision.install_table_check = install_table_check;
+        }
     }
 
     /// #964 Step 1: re-insert an entry that was just `remove_entry`'d.

@@ -365,22 +365,23 @@ func TestAppCatalogEntryPortsAndProtos(t *testing.T) {
 // (uint16(appID) narrowing with no guard) wraps silently and returns no error,
 // failing this test. The boundary sibling proves exactly 65535 is accepted.
 func TestCompileApplicationsRejectsAppIDOverflow(t *testing.T) {
-	// Reject: 65536 referenced applications.
+	maxL4 := config.MaxAssignableCatalogAppIDs
+	// Reject: maxL4 + 1 referenced applications.
 	result := &CompileResult{AppIDs: make(map[string]config.AssignedAppID)}
-	if err := compileApplications(appCatalogParityDP{}, compileOverflowConfig(65536), result); err == nil {
-		t.Fatal("compileApplications(65536 apps) returned no error; the uint16 app_id space must be rejected, not wrapped to 0")
+	if err := compileApplications(appCatalogParityDP{}, compileOverflowConfig(maxL4+1), result); err == nil {
+		t.Fatalf("compileApplications(%d apps) returned no error; overflow must be rejected, not wrapped to 0", maxL4+1)
 	}
 
-	// Accept: exactly 65535 applications; no id 0 assigned to a real app.
+	// Accept: exactly maxL4 applications; no id 0 or L7-DPI-reserved id assigned.
 	okResult := &CompileResult{AppIDs: make(map[string]config.AssignedAppID)}
-	if err := compileApplications(appCatalogParityDP{}, compileOverflowConfig(65535), okResult); err != nil {
-		t.Fatalf("compileApplications(65535 apps) error = %v; the boundary must be accepted", err)
+	if err := compileApplications(appCatalogParityDP{}, compileOverflowConfig(maxL4), okResult); err != nil {
+		t.Fatalf("compileApplications(%d apps) error = %v; the boundary must be accepted", maxL4, err)
 	}
 	if _, hasZero := okResult.AppNames[0]; hasZero {
 		t.Fatal("compileApplications assigned the reserved app_id 0 to a real application")
 	}
-	if len(okResult.AppNames) != 65535 {
-		t.Fatalf("compileApplications(65535 apps) produced %d ids, want 65535", len(okResult.AppNames))
+	if len(okResult.AppNames) != maxL4 {
+		t.Fatalf("compileApplications(%d apps) produced %d ids, want %d", maxL4, len(okResult.AppNames), maxL4)
 	}
 }
 

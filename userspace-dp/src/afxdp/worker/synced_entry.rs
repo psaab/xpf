@@ -196,6 +196,7 @@ impl crate::session::SessionDelta {
             tcp_handshake_state: entry.tcp_handshake_state,
             pptp_call_ids: entry.pptp_call_ids,
             purge_retirement: false,
+            app_id: 0,
         }
     }
 }

@@ -114,11 +114,13 @@ type FirewallTermSnapshot struct {
 	// resolves to the administratively-prohibited codes it sent for every
 	// reject before #6854. Additive + omitempty, so a mixed-version HA pair is
 	// unaffected.
-	RejectMessageType string `json:"reject_message_type,omitempty"`
-	PolicerName       string `json:"policer,omitempty"`
-	RoutingInstance   string `json:"routing_instance,omitempty"`
-	ForwardingClass   string `json:"forwarding_class,omitempty"`
-	DSCPRewrite       *uint8 `json:"dscp_rewrite,omitempty"`
+	RejectMessageType     string   `json:"reject_message_type,omitempty"`
+	PolicerName           string   `json:"policer,omitempty"`
+	RoutingInstance       string   `json:"routing_instance,omitempty"`
+	ForwardingClass       string   `json:"forwarding_class,omitempty"`
+	DynamicApplications   []string `json:"dynamic_applications,omitempty"`
+	ApplicationCategories []string `json:"application_categories,omitempty"`
+	DSCPRewrite           *uint8   `json:"dscp_rewrite,omitempty"`
 	// Per-packet L4 match conditions (#2362). These are parsed by the Junos
 	// firewall-filter compiler but were previously dropped on the wire, so a
 	// term like `from { tcp-flags syn; }` silently matched broader than
@@ -414,11 +416,15 @@ type PolicyRuleSnapshot struct {
 	DestinationBookIDs []uint32 `json:"destination_book_ids,omitempty"`
 	// #1606: free-form CIDR / "any" literals written inline in the
 	// rule (NOT a named address-book reference).
-	SourceLiterals      []string                    `json:"source_literals,omitempty"`
-	DestinationLiterals []string                    `json:"destination_literals,omitempty"`
-	Applications        []string                    `json:"applications,omitempty"`
-	ApplicationTerms    []PolicyApplicationSnapshot `json:"application_terms,omitempty"`
-	Action              string                      `json:"action,omitempty"`
+	SourceLiterals        []string                    `json:"source_literals,omitempty"`
+	DestinationLiterals   []string                    `json:"destination_literals,omitempty"`
+	Applications          []string                    `json:"applications,omitempty"`
+	ApplicationTerms      []PolicyApplicationSnapshot `json:"application_terms,omitempty"`
+	DynamicApplications   []string                    `json:"dynamic_applications,omitempty"`
+	ApplicationCategories []string                    `json:"application_categories,omitempty"`
+	CoSForwardingClass    string                      `json:"cos_forwarding_class,omitempty"`
+	PBRRoutingInstance    string                      `json:"pbr_routing_instance,omitempty"`
+	Action                string                      `json:"action,omitempty"`
 	// #2008 H2: invert the source/destination match sense — the
 	// rule matches every address EXCEPT those named in the
 	// corresponding address set (Junos `source-address-excluded` /

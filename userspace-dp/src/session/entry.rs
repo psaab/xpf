@@ -999,6 +999,10 @@ pub(crate) struct SessionDelta {
     /// #13965: the PPTP call-id pair for a `Pptp(handle)` key, retrieved from
     /// the live association table at delta construction; ABSENT (0) otherwise.
     pub(crate) pptp_call_ids: u64,
+    /// #19583: L7 DPI-resolved application ID (`u16`), propagated on Open and
+    /// Update HA session deltas so standby peers preserve L7 classification
+    /// across failover without re-inspecting mid-stream TCP/TLS flows.
+    pub(crate) app_id: u16,
 }
 
 /// A session that went away with its close identity harvested.

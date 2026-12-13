@@ -2817,6 +2817,8 @@ fn measure_c19_flowless_reaches_cached_filter_7174() {
                 icmp_types: vec![],
                 icmp_codes: vec![],
                 flex_match: None,
+                dynamic_applications: vec![],
+                application_categories: vec![],
                 source_ports_except: vec![],
                 destination_ports_except: vec!["22".into()],
                 ..Default::default()

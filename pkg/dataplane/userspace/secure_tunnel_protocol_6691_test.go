@@ -50,7 +50,8 @@ const preSecureTunnelProtocolVersion = 4
 // 83 includes #19585's FirewallTermSnapshot.PacketLengths/PacketLengthUnrepresentable and PolicerSnapshot.PpsLimit/BurstPackets.
 // 84 includes #19584's GeoIP country/ASN match fields, ConfigSnapshot.GeoIP, and live update_geoip RPC.
 // 85 includes #19577's InterfaceSnapshot.FamilyMPLS, ConfigSnapshot.MPLS (LFIB + prefix-bound imposition), and ProcessStatus.MPLS.
-const secureTunnelSnapshotProtocolVersion = 85
+// 86 includes #19583's L7 DPI config (`dpi_config`), dynamic-application / category policy & filter match, and CoS/PBR steering.
+const secureTunnelSnapshotProtocolVersion = 86
 
 // preV5HelperAcceptsSnapshot models the exact-equality version gate a pre-v5
 // helper applies before touching any dataplane state

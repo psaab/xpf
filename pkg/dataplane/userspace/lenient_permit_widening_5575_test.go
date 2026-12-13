@@ -82,13 +82,13 @@ func TestLenientWidenedPolicyLowersToSentinel5575(t *testing.T) {
 			),
 		},
 		{
-			// #3113 — unsupported match leaf (dynamic-application) dropped.
+			// #3113 — unsupported match leaf (url-category) dropped.
 			name: "permit with unsupported match leaf",
 			cmds: append(append([][]string{}, zones...),
 				p("source-address", "any"),
 				p("destination-address", "any"),
 				p("application", "any"),
-				p("dynamic-application", "junos:FTP"),
+				p("url-category", "Enhanced_Search_Engines"),
 				then("permit"),
 			),
 		},

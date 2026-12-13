@@ -808,6 +808,8 @@ fn project_status_inner(state: &mut ServerState, consume_cos_sojourn_window: boo
     // worker serves it. None (key omitted) when no worker is live.
     state.status.learned_route_import_capped = state.afxdp.learned_route_import_capped_now();
     state.status.mpls = state.afxdp.mpls_status_snapshot();
+    // #19583: aggregated per-worker L7 DPI telemetry.
+    state.status.dpi_status = state.afxdp.dpi_status();
 }
 
 /// Evaluate the loss-since query against this freshly projected helper status.

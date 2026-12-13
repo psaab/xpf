@@ -19,6 +19,16 @@ func (s *Server) showApplicationIdentificationStatus(cfg *config.Config, buf *st
 	appid.RenderStatus(buf, cfg)
 }
 
+// showApplicationIdentificationStatistics renders live userspace L7 DPI
+// statistics via the shared pkg/appid.RenderStatistics formatter (#19583).
+func (s *Server) showApplicationIdentificationStatistics(cfg *config.Config, buf *strings.Builder) {
+	var stats *appid.DPIStats
+	if st, err := s.userspaceDataplaneStatus(); err == nil && st.DPIStatus != nil {
+		stats = st.DPIStatus.ToAppIDStats()
+	}
+	appid.RenderStatistics(buf, cfg, stats)
+}
+
 // showUserIdentificationStatus delegates to the shared renderer in
 // pkg/config so the local CLI, gRPC and REST surfaces stay byte-identical
 // on the #16078 inert marker.

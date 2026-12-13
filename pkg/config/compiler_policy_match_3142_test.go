@@ -46,26 +46,6 @@ func TestPolicyMatchMultiValueTailEscapeRejected(t *testing.T) {
 		want string // substring expected in the commit error
 	}{
 		{
-			name: "zone-pair application any dynamic-application",
-			cmds: []string{
-				"set security policies from-zone trust to-zone untrust policy p match source-address any",
-				"set security policies from-zone trust to-zone untrust policy p match destination-address any",
-				"set security policies from-zone trust to-zone untrust policy p match application any dynamic-application junos:FTP",
-				"set security policies from-zone trust to-zone untrust policy p then permit",
-			},
-			want: `from-zone trust to-zone untrust policy "p" match "dynamic-application"`,
-		},
-		{
-			name: "zone-pair application junos-http dynamic-application",
-			cmds: []string{
-				"set security policies from-zone trust to-zone untrust policy p match source-address any",
-				"set security policies from-zone trust to-zone untrust policy p match destination-address any",
-				"set security policies from-zone trust to-zone untrust policy p match application junos-http dynamic-application junos:FTP",
-				"set security policies from-zone trust to-zone untrust policy p then permit",
-			},
-			want: `from-zone trust to-zone untrust policy "p" match "dynamic-application"`,
-		},
-		{
 			name: "zone-pair application any url-category",
 			cmds: []string{
 				"set security policies from-zone trust to-zone untrust policy p match source-address any",
@@ -76,14 +56,24 @@ func TestPolicyMatchMultiValueTailEscapeRejected(t *testing.T) {
 			want: `from-zone trust to-zone untrust policy "p" match "url-category"`,
 		},
 		{
-			name: "global application any dynamic-application",
+			name: "zone-pair application junos-http source-identity",
+			cmds: []string{
+				"set security policies from-zone trust to-zone untrust policy p match source-address any",
+				"set security policies from-zone trust to-zone untrust policy p match destination-address any",
+				"set security policies from-zone trust to-zone untrust policy p match application junos-http source-identity authenticated-user",
+				"set security policies from-zone trust to-zone untrust policy p then permit",
+			},
+			want: `from-zone trust to-zone untrust policy "p" match "source-identity"`,
+		},
+		{
+			name: "global application any url-category",
 			cmds: []string{
 				"set security policies global policy g match source-address any",
 				"set security policies global policy g match destination-address any",
-				"set security policies global policy g match application any dynamic-application junos:HTTP",
+				"set security policies global policy g match application any url-category Enhanced_Search_Engines",
 				"set security policies global policy g then permit",
 			},
-			want: `global policy "g" match "dynamic-application"`,
+			want: `global policy "g" match "url-category"`,
 		},
 		{
 			name: "global application any source-identity",
@@ -168,7 +158,7 @@ func TestPolicyMatchMultiValueTailEscapeLenientWarns(t *testing.T) {
 		"set security zones security-zone untrust",
 		"set security policies from-zone trust to-zone untrust policy p match source-address any",
 		"set security policies from-zone trust to-zone untrust policy p match destination-address any",
-		"set security policies from-zone trust to-zone untrust policy p match application any dynamic-application junos:FTP",
+		"set security policies from-zone trust to-zone untrust policy p match application any url-category Enhanced_Search_Engines",
 		"set security policies from-zone trust to-zone untrust policy p then permit",
 	)
 	cfg, err := CompileConfigLenient(tree)
@@ -177,7 +167,7 @@ func TestPolicyMatchMultiValueTailEscapeLenientWarns(t *testing.T) {
 	}
 	found := false
 	for _, w := range cfg.Warnings {
-		if strings.Contains(w, "#3113") && strings.Contains(w, "dynamic-application") {
+		if strings.Contains(w, "#3113") && strings.Contains(w, "url-category") {
 			found = true
 			break
 		}

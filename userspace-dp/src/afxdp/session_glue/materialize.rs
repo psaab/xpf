@@ -779,6 +779,13 @@ pub(in crate::afxdp) fn materialize_current_shared_under_permit(
         sessions.carry_close_progress(&replica_key, carried_close, now_ns);
     }
     if materialized {
+        // #19583: adopt any HA-synced L7 DPI `app_id` onto the newly materialized
+        // local `SessionEntry` so post-failover mid-stream packets bypass DPI
+        // immediately without touching any global lock on the fast path.
+        let synced_app_id = shared_sessions.synced_app_id(&replica_key);
+        if synced_app_id != 0 {
+            sessions.seed_dpi_app_id_for_key(&replica_key, synced_app_id);
+        }
         if let Some((inc_decision, inc_metadata, _)) = incumbent_entry
             && !inc_metadata.is_reverse
             && inc_decision.nat != replica_decision.nat

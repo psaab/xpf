@@ -51,7 +51,7 @@ const (
 	// sizes ONE page against MaxControlResponseBytes; it must NOT be charged
 	// against retained deltas (#15161/#16515), because retained form is no
 	// longer []SessionDeltaInfo at all.
-	ownerRGExportEstimatedDeltaBytes = 2108 // #11064 ICMP, #11070 ingress/rule-ID, #12187 source-NAT provenance, #13965 PPTP call-id, #15176 nat-scope, #17780 app-timeout-stated, #18927 forward-wire-alias; reflected worst-case 2108 (TestOwnerRGExportPageFitsTheResponseCap9344)
+	ownerRGExportEstimatedDeltaBytes = 2123 // #11064 ICMP, #11070 ingress/rule-ID, #12187 source-NAT provenance, #13965 PPTP call-id, #15176 nat-scope, #17780 app-timeout-stated, #18927 forward-wire-alias, #19583 app_id; reflected worst-case 2123 (TestOwnerRGExportPageFitsTheResponseCap9344)
 	// maxOwnerRGExportDataPages is the structural data-page bound. Each
 	// kick-visible session can produce one open plus one terminal tombstone
 	// while the window drains: 16 workers * DEFAULT_MAX_SESSIONS * 2 /

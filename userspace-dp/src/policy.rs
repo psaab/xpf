@@ -367,6 +367,11 @@ pub(crate) struct PolicyEvaluationResult {
     /// rule index 0 (the FIRST configured rule, which also carries `policy_id`
     /// 0).
     pub(crate) policy_counter_idx: u32,
+    /// #19583: true when this initial L3/L4 policy match hit a rule carrying
+    /// `dynamic-application` or `application-category` criteria and DPI is
+    /// enabled — the session is provisionally admitted (`pending_appid`) and
+    /// MUST be adjudicated atomically once L7 classification finalizes.
+    pub(crate) pending_appid: bool,
 }
 
 /// #3148: the optional from-zone/to-zone match context of a GLOBAL policy.
@@ -608,6 +613,14 @@ pub(crate) struct PolicyRule {
     /// per-policy RT_FLOW SYSLOG records gate on the admitting policy.
     pub(crate) log_session_init: bool,
     pub(crate) log_session_close: bool,
+    /// #19583: L7 dynamic-application & application-category match criteria.
+    pub(crate) dynamic_applications: Vec<String>,
+    pub(crate) application_categories: Vec<String>,
+    /// #19583: pre-compiled zero-alloc L7 matchers bound against `DpiCatalog`.
+    pub(crate) compiled_dpi: crate::policy_dpi::CompiledDynamicAppMatch,
+    /// #19583: optional late-binding CoS forwarding-class / PBR steering overrides.
+    pub(crate) cos_forwarding_class: Option<String>,
+    pub(crate) pbr_routing_instance: Option<String>,
     /// Clones share the counter (#3322 carry-forward): a cloned rule
     /// keeps counting into the same `Arc<PolicyRuleCounter>` as the
     /// original, so an in-flight session bound to the handle keeps
@@ -651,6 +664,11 @@ impl Default for PolicyRule {
             action: PolicyAction::Deny,
             log_session_init: false,
             log_session_close: false,
+            dynamic_applications: Vec::new(),
+            application_categories: Vec::new(),
+            compiled_dpi: crate::policy_dpi::CompiledDynamicAppMatch::default(),
+            cos_forwarding_class: None,
+            pbr_routing_instance: None,
             hit_counter: Arc::new(PolicyRuleCounter::default()),
         }
     }
@@ -786,7 +804,7 @@ impl PolicyRuleCounter {
         &self.rule_id
     }
 
-    fn add(&self, packet_len: u64) {
+    pub(crate) fn add(&self, packet_len: u64) {
         self.add_batch(1, packet_len);
     }
 
@@ -1854,7 +1872,7 @@ pub(crate) struct PolicyState {
     pub(crate) rules: Vec<PolicyRule>,
     /// Zone-pair index: maps `(from_id, to_id)` packed u32 →
     /// indices into `rules`. Avoids scanning unrelated zone-pairs.
-    zone_pair_index: FxHashMap<ZonePairKey, Vec<usize>>,
+    pub(crate) zone_pair_index: FxHashMap<ZonePairKey, Vec<usize>>,
     /// #16021 fold: exact-pair DENY/REJECT indices keyed by the concrete
     /// from-zone id, in config order. A NoRoute flow has no egress zone, so
     /// the exact pair cannot be looked up — but an explicit deny/reject
@@ -1873,7 +1891,7 @@ pub(crate) struct PolicyState {
     /// matches a flow into that to-zone REGARDLESS of ingress zone. Consulted
     /// in the single-wildcard precedence tier (after the exact zone pair,
     /// before both-any and global).
-    from_any_index: FxHashMap<u32, Vec<usize>>,
+    pub(crate) from_any_index: FxHashMap<u32, Vec<usize>>,
     /// #19239: transit DENY/REJECT indices from `from-zone any to-zone <z>`
     /// in ascending config order, used by the NoRoute (`unresolved_egress`)
     /// single-wildcard tier merge with `to_any_index[from_id]`. Permits stay
@@ -1886,14 +1904,14 @@ pub(crate) struct PolicyState {
     /// value = indices (config order) of rules whose to-zone is `any` and whose
     /// from-zone is that concrete zone. Matches a flow OUT of that from-zone
     /// regardless of egress zone.
-    to_any_index: FxHashMap<u32, Vec<usize>>,
+    pub(crate) to_any_index: FxHashMap<u32, Vec<usize>>,
     /// #3090: `from-zone any to-zone any` rules (the least-specific wildcard
     /// tier), in config order. Matches every defined zone pair. Consulted after
     /// the single-wildcard tier and before global rules.
-    both_any_indices: Vec<usize>,
+    pub(crate) both_any_indices: Vec<usize>,
     /// Indices of global rules (from_zone AND to_zone = "junos-global"; #9570
     /// narrowed this from "or").
-    global_indices: Vec<usize>,
+    pub(crate) global_indices: Vec<usize>,
     /// #3783: the concrete (interface-assignable) zone-id universe for THIS
     /// snapshot — every non-zero, non-reserved id in `zone_name_to_id`, sorted
     /// and deduplicated. A wildcard (`from-zone any` / `to-zone any`) or an
@@ -1938,6 +1956,13 @@ pub(crate) struct PolicyState {
     /// True when any rule is bound to a scheduler. Lets the packet path skip
     /// lease atomics for snapshots with no scheduled policies.
     has_scheduled_rules: bool,
+    /// #19583: true iff any rule carries `dynamic-application` or
+    /// `application-category` match conditions.
+    pub(crate) has_dynamic_app_rules: bool,
+    /// #19583: true iff L7 DPI is enabled in the paired `DpiCatalog` snapshot.
+    /// When false, any rule carrying `dynamic-application` /
+    /// `application-category` fails closed (never silently widens to match-all).
+    pub(crate) dpi_enabled: bool,
     /// Shared across snapshot replacements so heartbeat freshness does not
     /// depend on config generation or invalidate the flow cache.
     pub(crate) scheduler_lease: Arc<SchedulerHeartbeatLease>,
@@ -2017,6 +2042,8 @@ impl Default for PolicyState {
             book_id_to_idx: FxHashMap::default(),
             has_junos_host_rules: false,
             has_scheduled_rules: false,
+            has_dynamic_app_rules: false,
+            dpi_enabled: false,
             scheduler_lease: Arc::new(SchedulerHeartbeatLease::default()),
             geo_table: crate::geoip::GeoTableHandle::new(),
             has_geo_rules: false,
@@ -2060,6 +2087,28 @@ impl PolicyState {
     #[inline]
     pub(crate) fn has_junos_host_rules(&self) -> bool {
         self.has_junos_host_rules
+    }
+
+    /// #19583: L3 + L4 precondition check for late-binding dynamic-application
+    /// re-evaluation (`policy_dpi.rs`).
+    #[inline]
+    pub(crate) fn rule_l3_l4_matches_for_dpi(
+        &self,
+        rule: &PolicyRule,
+        src_ip: IpAddr,
+        dst_ip: IpAddr,
+        protocol: u8,
+        src_port: u16,
+        dst_port: u16,
+    ) -> bool {
+        if rule
+            .compiled_apps
+            .matches(protocol, src_port, dst_port, None, true)
+            .is_none()
+        {
+            return false;
+        }
+        rule_l3_matches(rule, self, src_ip, dst_ip)
     }
 
     #[inline]
@@ -2836,6 +2885,8 @@ pub(crate) fn parse_policy_state_with_counters_and_functional(
         // #3019: armed below if any rule names the `junos-host` self zone.
         has_junos_host_rules: false,
         has_scheduled_rules: false,
+        has_dynamic_app_rules: false,
+        dpi_enabled: false,
         scheduler_lease: Arc::new(SchedulerHeartbeatLease::default()),
         geo_table: crate::geoip::GeoTableHandle::new(),
         has_geo_rules: false,
@@ -3230,9 +3281,23 @@ pub(crate) fn parse_policy_state_with_counters_and_functional(
             // #2508: carry the per-policy SYSLOG log selection.
             log_session_init: snap.log_session_init,
             log_session_close: snap.log_session_close,
+            dynamic_applications: snap.dynamic_applications.clone(),
+            application_categories: snap.application_categories.clone(),
+            compiled_dpi: crate::policy_dpi::CompiledDynamicAppMatch::default(),
+            cos_forwarding_class: if snap.cos_forwarding_class.is_empty() {
+                None
+            } else {
+                Some(snap.cos_forwarding_class.clone())
+            },
+            pbr_routing_instance: if snap.pbr_routing_instance.is_empty() {
+                None
+            } else {
+                Some(snap.pbr_routing_instance.clone())
+            },
             hit_counter: counter_store.rule_hit_counter(&rule_id),
         };
         let idx = state.rules.len();
+        state.has_dynamic_app_rules |= rule.has_dynamic_app_match();
         // #9570: a rule is GLOBAL only when BOTH structural sides carry the
         // `junos-global` sentinel, which is the only shape the Go builder emits
         // for a `security policies global` rule (walkPolicyRuleSlots). This was
@@ -4119,7 +4184,7 @@ pub(crate) fn count_policy_evaluation_result(
 /// session import and worker reconcile) resolves it through here, so a
 /// per-rule semantic change lands in exactly one place.
 #[inline]
-fn counter_handle(idx: usize) -> u32 {
+pub(crate) fn counter_handle(idx: usize) -> u32 {
     (idx as u32).saturating_add(1)
 }
 
@@ -4534,6 +4599,7 @@ fn evaluate_policy_result_counted(
         // counter"). Stamped onto a default-PERMIT session at install so the
         // established fast path re-counts every packet against `default_counter`.
         policy_counter_idx: DEFAULT_POLICY_COUNTER_IDX,
+        pending_appid: false,
     }
 }
 
@@ -5187,6 +5253,7 @@ fn frag_associated_deny_result(deny: SkippedFragDeny) -> PolicyEvaluationResult 
         log_session_close: deny.log_session_close,
         inactivity_timeout: None,
         policy_counter_idx: deny.policy_counter_idx,
+        pending_appid: false,
     }
 }
 
@@ -5275,11 +5342,29 @@ fn try_match_rule(
         }
         return RuleMatchOutcome::Miss(RuleMissReason::ApplicationNoMatch);
     };
+    // #19583: fail-closed when a dynamic-application rule exists while DPI is
+    // disabled — never silently widen it to L3/L4 match-all!
+    let is_dynamic_app = rule.has_dynamic_app_match();
+    if is_dynamic_app && !state.dpi_enabled {
+        return RuleMatchOutcome::Miss(RuleMissReason::ApplicationNoMatch);
+    }
     // The rule's L3 (source + destination address) match, including
     // exclusions, per-family fail-closed, book membership, and NAT64.
     if rule_l3_matches(rule, state, src_ip, dst_ip) {
+        // #19583: on the initial L3/L4 packet (e.g. TCP SYN / UDP packet 1), a
+        // dynamic-application rule cannot yet be finalized because L7 payload
+        // has not been classified. Provisionally admit the session as
+        // `pending_appid = true` so L7 DPI inspects payload packets and
+        // adjudicates the final permit/deny/reject/steering atomically once
+        // classification completes (never hard-denying a TCP SYN before L7
+        // arrives).
+        let effective_action = if is_dynamic_app {
+            PolicyAction::Permit
+        } else {
+            rule.action
+        };
         RuleMatchOutcome::Matched(PolicyEvaluationResult {
-            action: rule.action,
+            action: effective_action,
             policy_id: rule.policy_id,
             // #2508: surface the matched rule's per-policy SYSLOG log
             // selection so the install path can stamp the session.
@@ -5289,6 +5374,7 @@ fn try_match_rule(
             inactivity_timeout: app_inactivity_timeout,
             // #3073: set by the caller, which knows this rule's stable index.
             policy_counter_idx: 0,
+            pending_appid: is_dynamic_app,
         })
     } else {
         RuleMatchOutcome::Miss(RuleMissReason::AddressNoMatch)

@@ -3203,6 +3203,7 @@ fn wire_invariant_default_specimens() {
             fwd_packets: 17142021,
             rev_packets: 17142022,
             stream_seq: 17142023,
+            app_id: 60001,
         }),
     );
     s.insert(
@@ -3592,6 +3593,10 @@ fn wire_invariant_default_specimens() {
             destination_asns: vec![15169],
             source_asn_excluded: true,
             destination_asn_excluded: true,
+            dynamic_applications: vec!["junos:QUIC".into()],
+            application_categories: vec!["web".into()],
+            cos_forwarding_class: "ef".into(),
+            pbr_routing_instance: "wan-alt".into(),
             ..Default::default()
         }),
     );
@@ -3641,7 +3646,106 @@ fn wire_invariant_default_specimens() {
                     phase0_artifact_file: "/run/xpf/shared-umem-phase0.json".into(),
                 }),
             },
+            dpi_config: Some(DpiConfigSnapshot {
+                enabled: true,
+                max_packets: 12,
+                max_bytes: 65536,
+                pending_action: "permit".into(),
+                builtin_bindings: vec![DpiProtocolBindingSnapshot {
+                    protocol: "tls".into(),
+                    app_id: 60001,
+                    name: "junos:TLS".into(),
+                    category: "encrypted".into(),
+                }],
+                custom_signatures: vec![DpiCustomSignatureSnapshot {
+                    app_id: 61001,
+                    name: "corp-api".into(),
+                    category: "internal".into(),
+                    base_protocol: "tls".into(),
+                    ip_proto: 6,
+                    dst_port_low: 8443,
+                    dst_port_high: 8443,
+                    hostnames: vec!["api.corp.internal".into()],
+                    sni_patterns: vec!["*.corp.example.com".into()],
+                    payload_prefix_hex: "160301".into(),
+                }],
+            }),
             ..Default::default()
+        }),
+    );
+    s.insert(
+        "dpi_config_snapshot".into(),
+        dump(&DpiConfigSnapshot {
+            enabled: true,
+            max_packets: 12,
+            max_bytes: 65536,
+            pending_action: "permit".into(),
+            builtin_bindings: vec![DpiProtocolBindingSnapshot {
+                protocol: "tls".into(),
+                app_id: 60001,
+                name: "junos:TLS".into(),
+                category: "encrypted".into(),
+            }],
+            custom_signatures: vec![DpiCustomSignatureSnapshot {
+                app_id: 61001,
+                name: "corp-api".into(),
+                category: "internal".into(),
+                base_protocol: "tls".into(),
+                ip_proto: 6,
+                dst_port_low: 8443,
+                dst_port_high: 8443,
+                hostnames: vec!["api.corp.internal".into()],
+                sni_patterns: vec!["*.corp.example.com".into()],
+                payload_prefix_hex: "160301".into(),
+            }],
+        }),
+    );
+    s.insert(
+        "dpi_protocol_binding_snapshot".into(),
+        dump(&DpiProtocolBindingSnapshot {
+            protocol: "tls".into(),
+            app_id: 60001,
+            name: "junos:TLS".into(),
+            category: "encrypted".into(),
+        }),
+    );
+    s.insert(
+        "dpi_custom_signature_snapshot".into(),
+        dump(&DpiCustomSignatureSnapshot {
+            app_id: 61001,
+            name: "corp-api".into(),
+            category: "internal".into(),
+            base_protocol: "tls".into(),
+            ip_proto: 6,
+            dst_port_low: 8443,
+            dst_port_high: 8443,
+            hostnames: vec!["api.corp.internal".into()],
+            sni_patterns: vec!["*.corp.example.com".into()],
+            payload_prefix_hex: "160301".into(),
+        }),
+    );
+    let mut populated_dpi_proto_flows = std::collections::BTreeMap::new();
+    populated_dpi_proto_flows.insert("tls".to_string(), 42u64);
+    s.insert(
+        "dpi_status_snapshot".into(),
+        dump(&DpiStatusSnapshot {
+            enabled: true,
+            backend: "pure-rust-zero-alloc".into(),
+            packets_inspected: 100,
+            bytes_inspected: 4096,
+            flows_classified: 42,
+            flows_unknown_final: 1,
+            flows_budget_exhausted: 2,
+            flows_bypassed_finalized: 900,
+            late_binding_permits: 30,
+            late_binding_denies: 3,
+            late_binding_rejects: 1,
+            late_binding_cos_overrides: 4,
+            late_binding_pbr_overrides: 5,
+            custom_signature_hits: 6,
+            table_capacity_skips: 0,
+            flows_seeded_from_ha_sync: 4,
+            protocol_flows: populated_dpi_proto_flows.clone(),
         }),
     );
     // #17134: standalone specimens for the typed userspace subtree, so
@@ -4277,6 +4381,8 @@ fn wire_invariant_default_specimens() {
             destination_asns: vec![15169],
             source_asns_except: vec![64500],
             destination_asns_except: vec![64501],
+            dynamic_applications: vec!["junos:TLS".into()],
+            application_categories: vec!["encrypted".into()],
             ..Default::default()
         }),
     );
@@ -4519,6 +4625,25 @@ fn wire_invariant_default_specimens() {
             s5_reinject: Some(populated_s5_status.clone()),
             learned_route_import_capped: Some(true),
             mpls: Some(populated_mpls_status.clone()),
+            dpi_status: Some(DpiStatusSnapshot {
+                enabled: true,
+                backend: "pure-rust-zero-alloc".into(),
+                packets_inspected: 100,
+                bytes_inspected: 4096,
+                flows_classified: 42,
+                flows_unknown_final: 1,
+                flows_budget_exhausted: 2,
+                flows_bypassed_finalized: 900,
+                late_binding_permits: 30,
+                late_binding_denies: 3,
+                late_binding_rejects: 1,
+                late_binding_cos_overrides: 4,
+                late_binding_pbr_overrides: 5,
+                custom_signature_hits: 6,
+                table_capacity_skips: 0,
+                flows_seeded_from_ha_sync: 4,
+                protocol_flows: populated_dpi_proto_flows,
+            }),
             ..Default::default()
         }),
     );
@@ -4632,6 +4757,7 @@ fn wire_invariant_default_specimens() {
         dump(&SessionSyncRequest {
             forward_wire_alias_origin: false,
             primary_liveness: true,
+            app_id: 60004,
             policy_matches: Some(vec![populated_policy_match.clone()]),
             ..Default::default()
         }),

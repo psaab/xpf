@@ -5572,6 +5572,7 @@ fn reference_update_session(
         let tcp_close_class = table.close_class_wire_for(key);
         let tcp_handshake_state = table.handshake_state_wire_for(key);
         table.push_delta(SessionDelta {
+            app_id: 0,
             provenance: crate::session::ExportProvenance::Incremental,
             kind: SessionDeltaKind::Open,
             key: key.clone(),
@@ -10316,6 +10317,7 @@ fn touch_if_stale_survives_skew_that_starves_global_modulo() {
 /// drive `push_delta` to the ring limit without installing real sessions.
 fn open_delta(key: SessionKey) -> SessionDelta {
     SessionDelta {
+        app_id: 0,
         provenance: crate::session::ExportProvenance::Incremental,
         kind: SessionDeltaKind::Open,
         key,

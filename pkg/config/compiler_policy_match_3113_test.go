@@ -38,14 +38,6 @@ func TestPolicyMatchUnsupportedLeafRejectedAtCommit(t *testing.T) {
 		want string // substring expected in the commit error
 	}{
 		{
-			name: "zone-pair dynamic-application",
-			cmds: []string{
-				"set security policies from-zone trust to-zone untrust policy appid match dynamic-application junos:FTP",
-				"set security policies from-zone trust to-zone untrust policy appid then permit",
-			},
-			want: `from-zone trust to-zone untrust policy "appid" match "dynamic-application"`,
-		},
-		{
 			name: "zone-pair url-category",
 			cmds: []string{
 				"set security policies from-zone trust to-zone untrust policy urlcat match url-category Enhanced_Search_Engines",
@@ -62,12 +54,12 @@ func TestPolicyMatchUnsupportedLeafRejectedAtCommit(t *testing.T) {
 			want: `from-zone trust to-zone untrust policy "ident" match "source-identity"`,
 		},
 		{
-			name: "global dynamic-application",
+			name: "global url-category",
 			cmds: []string{
-				"set security policies global policy gappid match dynamic-application junos:HTTP",
-				"set security policies global policy gappid then permit",
+				"set security policies global policy gurlcat match url-category Enhanced_Search_Engines",
+				"set security policies global policy gurlcat then permit",
 			},
-			want: `global policy "gappid" match "dynamic-application"`,
+			want: `global policy "gurlcat" match "url-category"`,
 		},
 	}
 	for _, tc := range cases {
@@ -126,8 +118,8 @@ func TestPolicyMatchSupportedLeavesStillCommit(t *testing.T) {
 // already-persisted config still boots (#1960 fail-closed-on-load).
 func TestPolicyMatchUnsupportedLeafLenientWarns(t *testing.T) {
 	tree := buildPolicyMatchTree(t,
-		"set security policies from-zone trust to-zone untrust policy appid match dynamic-application junos:FTP",
-		"set security policies from-zone trust to-zone untrust policy appid then permit",
+		"set security policies from-zone trust to-zone untrust policy urlcat match url-category Enhanced_Search_Engines",
+		"set security policies from-zone trust to-zone untrust policy urlcat then permit",
 	)
 	cfg, err := CompileConfigLenient(tree)
 	if err != nil {
@@ -135,7 +127,7 @@ func TestPolicyMatchUnsupportedLeafLenientWarns(t *testing.T) {
 	}
 	found := false
 	for _, w := range cfg.Warnings {
-		if strings.Contains(w, "#3113") && strings.Contains(w, "dynamic-application") {
+		if strings.Contains(w, "#3113") && strings.Contains(w, "url-category") {
 			found = true
 			break
 		}

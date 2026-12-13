@@ -455,7 +455,7 @@ func gateLeafChangesWarnings(g gateLeaf, pre string, epath []string) bool {
 // table export`/`generate route policy`/`rib-groups import-rib` compare; the
 // `generate route discard` flag and `rib-groups import-policy` advisory/blind
 // rows are recorded in testdata/spelling_gate_members_7484.txt).
-const gateCoverageFloor = 1005 // #19584 (964) + #19578 (+22 Tailscale -> 986) + #19577 (+19 MPLS -> 1005).
+const gateCoverageFloor = 1030 // #19584 (964) + #19578 (+22 -> 986) + #19577 (+19 MPLS -> 1005) + #19583 (+25 L7 DPI -> 1030).
 
 var gateBlindCeiling = map[gateBlindClass]int{
 	// #7492 moved leaves out of `unreachable` in two rounds. The parent
@@ -806,7 +806,7 @@ var gateBlindCeiling = map[gateBlindClass]int{
 	// named in the members registry diff, not just counted.
 	// #10078's four modeled ALG `disable` leaves are value-less flags, raising
 	// the measured ceiling 239 -> 243; their kind roots leave `unreachable`.
-	gateBlindFlag: 303, // #19584/#19582/#19588 (294) + #19578 (+8 Tailscale) + #19577 (+1 `interfaces <*> unit <*> family mpls`).
+	gateBlindFlag: 302, // #19577 (303) + #19583 (-1: `services application-identification` moved from bare flag to container -> 302).
 	// #9882 raises it 43 -> 44. The three-color twin,
 	// `firewall three-color-policer <*> then forwarding-class`, lands here
 	// because the differential's three-color parent stanza does not compile

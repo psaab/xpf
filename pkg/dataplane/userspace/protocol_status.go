@@ -270,6 +270,7 @@ type ProcessStatus struct {
 	EventStreamSessionCreateDisconnected uint64                    `json:"event_stream_session_create_disconnected,omitempty"`
 	CoSInterfaces                        []CoSInterfaceStatus      `json:"cos_interfaces,omitempty"`
 	PolicyRuleCounters                   []PolicyRuleCounterStatus `json:"policy_rule_counters,omitempty"`
+	DPIStatus                            *DpiStatusSnapshot        `json:"dpi_status,omitempty"`
 	// NATRuleCounters carries the userspace dataplane's per-rule SNAT/DNAT/
 	// static-NAT translation hit counters keyed by the compiler-assigned
 	// counter ID (#2218). The Go control plane mirrors these into the legacy

@@ -23,6 +23,19 @@ type AssignedAppID uint16
 // MaxCatalogAppID is the largest assignable application id.
 const MaxCatalogAppID AssignedAppID = 65535
 
+// #19583: L7 DPI reserves [DPIReservedAppIDMin, DPIReservedAppIDMax] (490 IDs:
+// 60001..=60013 built-in L7 protocols + 60064..=60489 custom L7 signatures).
+// None of the 151 PredefinedApplications hash into this range (verified by
+// TestPredefinedAppIDsDisjointFromDPI19583), and AssignStableAppIDs pre-marks
+// this range taken so user L4 applications can never collide with L7 DPI IDs.
+const (
+	DPIReservedAppIDMin AssignedAppID = 60000
+	DPIReservedAppIDMax AssignedAppID = 60489
+	// MaxAssignableCatalogAppIDs is the exact L4 catalog capacity excluding
+	// 0 (unknown sentinel) and the reserved L7 DPI range.
+	MaxAssignableCatalogAppIDs = int(MaxCatalogAppID) - int(DPIReservedAppIDMax-DPIReservedAppIDMin+1)
+)
+
 // NaturalAppIDCandidate maps an application NAME to its initial hash
 // candidate: FNV-1a/64 xor-folded to 16 bits, mapped into
 // [1, MaxCatalogAppID]. It mirrors StableZoneID (#3075) for the
@@ -115,8 +128,8 @@ func assignStableAppIDs(names []string, warnOnDisplacement bool) (map[string]Ass
 	for _, n := range names {
 		set[n] = struct{}{}
 	}
-	if len(set) > int(MaxCatalogAppID) {
-		return nil, fmt.Errorf("application catalog holds %d distinct applications, but the uint16 app_id space can assign at most %d distinct ids (0 is the reserved unknown sentinel); reduce the number of referenced applications", len(set), MaxCatalogAppID)
+	if len(set) > MaxAssignableCatalogAppIDs {
+		return nil, fmt.Errorf("application catalog holds %d distinct applications, but the uint16 L4 app_id space can assign at most %d distinct ids (0 is unknown and %d..%d is reserved for L7 DPI); reduce the number of referenced applications", len(set), MaxAssignableCatalogAppIDs, DPIReservedAppIDMin, DPIReservedAppIDMax)
 	}
 
 	// Split predefined vs user; sort each for a deterministic, order-independent
@@ -134,7 +147,10 @@ func assignStableAppIDs(names []string, warnOnDisplacement bool) (map[string]Ass
 	sort.Strings(user)
 
 	out := make(map[string]AssignedAppID, len(set))
-	taken := make(map[AssignedAppID]bool, len(set))
+	taken := make(map[AssignedAppID]bool, len(set)+int(DPIReservedAppIDMax-DPIReservedAppIDMin+1))
+	for id := DPIReservedAppIDMin; id <= DPIReservedAppIDMax; id++ {
+		taken[id] = true
+	}
 	var displaced []string
 	place := func(names []string) {
 		for _, n := range names {

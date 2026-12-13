@@ -1098,6 +1098,22 @@ impl crate::afxdp::ha::SessionDomain {
         Ok((result, snapshot, Arc::clone(&*maps)))
     }
 
+    /// #19583: record a peer-synced L7 DPI `app_id` ONLY AFTER the synced
+    /// session upsert or mirror publish has succeeded: populates the 64-way
+    /// sharded synced `app_id` table (for split-RSS lazy materialization),
+    /// restamps the standby BPF conntrack mirror, and updates the HA-seed counter.
+    pub(crate) fn record_synced_dpi_app_id(&self, key: &SessionKey, app_id: u16) {
+        if app_id == 0 {
+            return;
+        }
+        self.sessions.synced.set_synced_app_id(key, app_id);
+        let maps = self.bpf_maps.load();
+        let v4_fd = maps.conntrack_v4_fd.as_ref().map_or(-1, |fd| fd.fd);
+        let v6_fd = maps.conntrack_v6_fd.as_ref().map_or(-1, |fd| fd.fd);
+        let _ = crate::afxdp::bpf_map::restamp_bpf_conntrack_app_id(v4_fd, v6_fd, key, app_id);
+        crate::dpi::worker::note_ha_synced_dpi_seed();
+    }
+
     fn publish_mirror_only_with_maps(
         &self,
         entry: &SyncedSessionEntry,
@@ -1105,6 +1121,7 @@ impl crate::afxdp::ha::SessionDomain {
     ) -> crate::afxdp::bpf_map::ConntrackPublishResult {
         let v4_fd = maps.conntrack_v4_fd.as_ref().map_or(-1, |fd| fd.fd);
         let v6_fd = maps.conntrack_v6_fd.as_ref().map_or(-1, |fd| fd.fd);
+        let app_id = self.sessions.synced.synced_app_id(&entry.key);
         crate::afxdp::bpf_map::publish_bpf_conntrack_entry_under_gate_with_source_nat(
             v4_fd,
             v6_fd,
@@ -1112,7 +1129,7 @@ impl crate::afxdp::ha::SessionDomain {
             entry.decision,
             &entry.metadata,
             0,
-            0,
+            app_id,
             entry.session_id,
             0,
             entry.origin,

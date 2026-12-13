@@ -8,6 +8,7 @@ mod install_table_purge;
 mod promote;
 
 pub(in crate::afxdp) use delete_drop_sweep::DeleteDropSweep;
+pub(in crate::afxdp) use resolution::lookup_forwarding_resolution_for_session_with_cache;
 #[cfg(test)]
 pub(in crate::afxdp) use delete_drop_sweep::DELETE_DROP_SWEEP_BUDGET;
 pub(in crate::afxdp) use install_table_purge::{

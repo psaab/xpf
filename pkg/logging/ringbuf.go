@@ -880,6 +880,7 @@ func mapRawEvent(evt *rawEvent, data []byte, policyDenyStamped bool) EventRecord
 		NATDstAddr:      natDstStr,
 		RevSessionPkts:  evt.RevPackets,
 		RevSessionBytes: evt.RevBytes,
+		AppID:           uint16(evt.AppID),
 		IngressIfindex:  evt.IngressIfindex,
 		CloseReason:     closeReasonName(evt.CloseReason),
 		// #2465/#16127: carry the absolute session-creation Unix seconds

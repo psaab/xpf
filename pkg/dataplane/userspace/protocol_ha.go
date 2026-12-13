@@ -258,6 +258,10 @@ type SessionSyncRequest struct {
 	// shape, for the same reason. `userspace-dp/src/session/routing_domain_wire.rs`
 	// owns the encoding; the only correct thing to do here is carry it unchanged.
 	RoutingDomain uint32 `json:"routing_domain,omitempty"`
+	// #19583: L7 DPI / AppID resolved application ID replicated across HA
+	// failover so post-failover sessions retain classification without
+	// re-inspecting mid-stream TCP/TLS payloads.
+	AppID config.AssignedAppID `json:"app_id,omitempty"`
 	// TCPCloseClass (#9412): forwarded from SessionValue{,V6}.TCPCloseClass so
 	// the standby's helper imports a session that closed on the primary with
 	// its close bits set and on its close window. 0 = not carried or not
@@ -541,6 +545,11 @@ type SessionDeltaInfo struct {
 	// imports default-table behavior, the pre-#9752 behavior per direction.
 	InstallTableDomain uint32 `json:"install_table_domain,omitempty"`
 	InstallTableCheck  uint32 `json:"install_table_check,omitempty"`
+	// AppID (#19583): L7 DPI resolved application ID carried on open/update
+	// deltas (both JSON and length-gated trailing u16 LE on binary frames) so
+	// standby HA peers retain L7 classification across failover without
+	// re-inspecting mid-stream flows.
+	AppID uint16 `json:"app_id,omitempty"`
 	// #9905: binary carry-through for the event-stream (hot) leg. The
 	// binary open/close frames already carry raw address bytes; decode
 	// copies them here so convert never formats to string and re-parses.

@@ -98,6 +98,13 @@ fn per_packet_l4_matches(term: &FilterTerm, protocol: u8, extra: TermMatchExtra<
             return false;
         }
     }
+    // #19583: L7 dynamic-application / application-category filter match.
+    // Fails closed when unclassified (`dpi_app_id == 0`) or unbound.
+    if let Some(dyn_app) = term.dynamic_app.as_ref() {
+        if !dyn_app.matches_ids(extra.dpi_app_id, extra.dpi_category_id) {
+            return false;
+        }
+    }
     true
 }
 

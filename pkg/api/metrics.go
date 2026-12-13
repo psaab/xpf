@@ -792,6 +792,15 @@ type xpfCollector struct {
 	userspaceIoUringActive          *prometheus.Desc
 	userspaceIoUringRetainedBuffers *prometheus.Desc
 	userspaceIoUringRetainedBytes   *prometheus.Desc
+	// #19583: per-worker L7 DPI engine telemetry.
+	userspaceDPIEnabled           *prometheus.Desc
+	userspaceDPIPacketsInspected  *prometheus.Desc
+	userspaceDPIBytesInspected    *prometheus.Desc
+	userspaceDPIFlowsClassified   *prometheus.Desc
+	userspaceDPIFlowsBypassed     *prometheus.Desc
+	userspaceDPILateBindingDenies *prometheus.Desc
+	userspaceDPICustomHits        *prometheus.Desc
+	userspaceDPIProtocolFlows     *prometheus.Desc
 	// #13280: Rust ProcessStatus operational and HA counters.
 	userspaceCosNoOwnerBindingDrops           *prometheus.Desc
 	userspaceIoUringWriteRefused              *prometheus.Desc

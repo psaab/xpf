@@ -858,6 +858,10 @@ impl SessionTable {
                     PromoteFence::Close => {}
                 }
             }
+            let removed_dpi_app_id = self
+                .entry_by_key(&key)
+                .map(|e| self.dpi_app_id_for_session_id(e.session_id))
+                .unwrap_or(0);
             if let Some((removed_handle, removed)) = self
                 .remove_entry_with_handle_and_counter_disposition(
                     &key,
@@ -950,6 +954,7 @@ impl SessionTable {
                         pptp_call_ids: self.pptp_call_ids_wire_for(&key),
                         purge_retirement: false,
                         source_nat_static: None,
+                        app_id: removed_dpi_app_id,
                     };
                     (!self.push_expiry_close_delta(close.clone())).then_some(close)
                 } else {

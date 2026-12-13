@@ -1,27 +1,13 @@
 package config
 
 // The brace-elision pass's SCOPE TABLE, split from compact_normalize_8662.go
-// (#8954). The table and the fold mechanics have different growth rates: this
-// file gains a line every time a pair is adjudicated -- which during the #8879
-// / #8943 campaign was most hours -- while the mechanics change rarely and for
-// unrelated reasons. Keeping them together pushed the combined file to the
-// 2000-LOC [REFACTOR] floor and made every admission diff touch the algorithm.
-//
-// Nothing here changed in the split: the function is moved verbatim, and an
-// admission is still governed by the criteria in its doc comment below.
+// (#8954). Kept separate from the fold mechanics so scope additions stay
+// well below the 2000-LOC modularity threshold.
 
 // compactNormalizeInScope reports whether a packed tail at `container` whose
-// first token is `head` is in this increment's scope.
-//
-// #8662 scope: the 24 `match` criteria under security NAT and security policies,
-// and the 6 `authentication-key` leaves under the routing protocols. Chosen
-// because that is where a silent drop is a SECURITY outcome rather than a
-// cosmetic one — a dropped match criterion silently changes what a rule
-// matches, and a dropped authentication key silently changes what authenticates.
-// compactNormalizeInScope reports whether a packed tail at `container` whose
-// first token is `head` is in the pass's scope. It is a plain function with no
-// mutable state; tests that need to observe or vary the decision inject their
-// own via normalizeCompactStanzasWithScope rather than reassigning anything.
+// first token is `head` is in this increment's scope (#8662). It is a plain
+// function with no mutable state; tests inject overrides via
+// normalizeCompactStanzasWithScope.
 //
 // WHY AN INJECTION POINT EXISTS AT ALL. Scope is decided per (container, head)
 // PAIR while the permanent-exclusion register classifies per SITE, so a guard
@@ -267,10 +253,12 @@ func compactNormalizeInScope(containerKeyword, head string) bool {
 		// "match"` unqualified. `match rpm-probe` is the ip-monitoring site
 		// noted above.
 		"match application",
+		"match application-category",
 		"match destination-address",
 		"match destination-address-excluded",
 		"match destination-address-name",
 		"match destination-port",
+		"match dynamic-application",
 		"match from-zone",
 		"match protocol",
 		"match rpm-probe",
@@ -1767,9 +1755,11 @@ func compactNormalizeInScope(containerKeyword, head string) bool {
 		"manual protocol",
 		"manual spi",
 		"match application",
+		"match application-category",
 		"match destination-address",
 		"match destination-address-name",
 		"match destination-port",
+		"match dynamic-application",
 		"match from-zone",
 		"match protocol",
 		"match source-address",

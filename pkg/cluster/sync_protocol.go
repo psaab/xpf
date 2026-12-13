@@ -11,6 +11,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/configstore"
 	"github.com/psaab/xpf/pkg/dataplane"
 	"github.com/psaab/xpf/pkg/dhcpserver"
@@ -288,7 +289,9 @@ func encodeSessionV4Payload(key dataplane.SessionKey, val dataplane.SessionValue
 	buf[off] = val.ALGType
 	off++
 	buf[off] = val.LogFlags
-	off += 3
+	off++
+	binary.LittleEndian.PutUint16(buf[off:], uint16(val.AppID))
+	off += 2
 	binary.LittleEndian.PutUint32(buf[off:], val.FibIfindex)
 	off += 4
 	binary.LittleEndian.PutUint16(buf[off:], val.FibVlanID)
@@ -406,7 +409,9 @@ func encodeSessionV6Payload(key dataplane.SessionKeyV6, val dataplane.SessionVal
 	buf[off] = val.ALGType
 	off++
 	buf[off] = val.LogFlags
-	off += 3
+	off++
+	binary.LittleEndian.PutUint16(buf[off:], uint16(val.AppID))
+	off += 2
 	binary.LittleEndian.PutUint32(buf[off:], val.FibIfindex)
 	off += 4
 	binary.LittleEndian.PutUint16(buf[off:], val.FibVlanID)
@@ -1145,7 +1150,11 @@ func decodeSessionV4Payload(payload []byte) (dataplane.SessionKey, dataplane.Ses
 		)
 		off++
 		val.LogFlags = payload[off]
-		off += 3
+		off++
+		if off+2 <= len(payload) {
+			val.AppID = config.AssignedAppID(binary.LittleEndian.Uint16(payload[off:]))
+		}
+		off += 2
 	}
 	if off+20 <= len(payload) {
 		val.FibIfindex = binary.LittleEndian.Uint32(payload[off:])
@@ -1271,7 +1280,11 @@ func decodeSessionV6Payload(payload []byte) (dataplane.SessionKeyV6, dataplane.S
 		)
 		off++
 		val.LogFlags = payload[off]
-		off += 3
+		off++
+		if off+2 <= len(payload) {
+			val.AppID = config.AssignedAppID(binary.LittleEndian.Uint16(payload[off:]))
+		}
+		off += 2
 	}
 	if off+20 <= len(payload) {
 		val.FibIfindex = binary.LittleEndian.Uint32(payload[off:])

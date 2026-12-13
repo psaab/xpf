@@ -130,15 +130,17 @@ func buildFilterTermSnapshots(filterName string, filter *config.FirewallFilter, 
 			continue
 		}
 		snap := FirewallTermSnapshot{
-			Name:              term.Name,
-			Action:            string(term.Action),
-			Count:             term.Count,
-			Log:               term.Log,
-			RejectMessageType: term.RejectMessageType,
-			Syslog:            term.Syslog,
-			PolicerName:       term.Policer,
-			RoutingInstance:   term.RoutingInstance,
-			ForwardingClass:   term.ForwardingClass,
+			Name:                  term.Name,
+			Action:                string(term.Action),
+			Count:                 term.Count,
+			Log:                   term.Log,
+			RejectMessageType:     term.RejectMessageType,
+			Syslog:                term.Syslog,
+			PolicerName:           term.Policer,
+			RoutingInstance:       term.RoutingInstance,
+			ForwardingClass:       term.ForwardingClass,
+			DynamicApplications:   append([]string(nil), term.DynamicApplications...),
+			ApplicationCategories: append([]string(nil), term.ApplicationCategories...),
 			// #14632: fall-through is ONLY the authored `then next term`.
 			// Junos nonterminating actions (count/log/forwarding-class/
 			// policer/dscp on a term with no terminating action) "carry with

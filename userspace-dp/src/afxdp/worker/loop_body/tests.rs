@@ -5350,6 +5350,7 @@ mod expiry_resync_lossless_wait_18780_tests {
         );
         // Fill the 2-slot channel so every subsequent send hits Full first.
         let filler_delta = SessionDelta {
+            app_id: 0,
             provenance: crate::session::ExportProvenance::Incremental,
             kind: SessionDeltaKind::Open,
             key: key(99_999),

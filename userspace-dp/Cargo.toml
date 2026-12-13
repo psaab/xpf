@@ -9,6 +9,9 @@ debug-log = []
 fuzz-harness = []
 dpdk = []
 mlx5 = []
+# #19583: optional libnDPI 5.0 backend adapter seam (off by default so offline
+# builds keep zero external shared library dependencies / clean DT_NEEDED).
+libndpi = []
 
 [dependencies]
 arc-swap = "1.7"

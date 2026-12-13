@@ -579,21 +579,28 @@ func TestResolveTupleFallbackSourcePortRange(t *testing.T) {
 // error, failing this test. The boundary sibling proves exactly 65535 is
 // accepted and never assigns the reserved id 0.
 func TestBuildCatalogRejectsAppIDOverflow(t *testing.T) {
-	// Reject: 65536 referenced applications.
-	if _, err := BuildCatalog(catalogConfigWithNApps(65536)); err == nil {
-		t.Fatal("BuildCatalog(65536 apps) returned no error; the uint16 app_id space must be rejected, not wrapped to 0")
+	maxL4 := config.MaxAssignableCatalogAppIDs
+	// Reject: maxL4 + 1 referenced applications (0 is unknown and
+	// DPIReservedAppIDMin..DPIReservedAppIDMax is reserved for L7 DPI, #19583).
+	if _, err := BuildCatalog(catalogConfigWithNApps(maxL4 + 1)); err == nil {
+		t.Fatalf("BuildCatalog(%d apps) returned no error; overflow must be rejected, not wrapped to 0", maxL4+1)
 	}
 
-	// Accept: exactly 65535 applications, ids 1..65535, none wraps to 0.
-	cat, err := BuildCatalog(catalogConfigWithNApps(65535))
+	// Accept: exactly maxL4 applications, none wraps to 0 or enters the L7 DPI range.
+	cat, err := BuildCatalog(catalogConfigWithNApps(maxL4))
 	if err != nil {
-		t.Fatalf("BuildCatalog(65535 apps) error = %v; the boundary must be accepted", err)
+		t.Fatalf("BuildCatalog(%d apps) error = %v; the boundary must be accepted", maxL4, err)
 	}
 	if _, hasZero := cat.AppNames[0]; hasZero {
 		t.Fatal("BuildCatalog assigned the reserved app_id 0 to a real application")
 	}
-	if len(cat.AppNames) != 65535 {
-		t.Fatalf("BuildCatalog(65535 apps) produced %d ids, want 65535", len(cat.AppNames))
+	for id := config.DPIReservedAppIDMin; id <= config.DPIReservedAppIDMax; id++ {
+		if name, hit := cat.AppNames[id]; hit {
+			t.Fatalf("BuildCatalog assigned L7-DPI-reserved app_id %d to L4 app %q", id, name)
+		}
+	}
+	if len(cat.AppNames) != maxL4 {
+		t.Fatalf("BuildCatalog(%d apps) produced %d ids, want %d", maxL4, len(cat.AppNames), maxL4)
 	}
 }
 

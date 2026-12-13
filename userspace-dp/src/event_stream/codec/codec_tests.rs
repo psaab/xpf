@@ -1669,6 +1669,7 @@ fn test_encode_full_resync() {
 #[test]
 fn test_close_flags() {
     let delta = SessionDelta {
+            app_id: 0,
         provenance: crate::session::ExportProvenance::Incremental,
         kind: crate::session::SessionDeltaKind::Close,
         key: test_key_v4(),

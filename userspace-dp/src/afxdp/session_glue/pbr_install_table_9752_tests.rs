@@ -2532,6 +2532,7 @@ fn purge_close_without_reinstall_flushes_through_flush() {
 }
 fn cancel_keys_test_delta(purge_retirement: bool) -> SessionDelta {
     SessionDelta {
+        app_id: 0,
         provenance: crate::session::ExportProvenance::Incremental,
         kind: SessionDeltaKind::Close,
         key: pbr_key(),

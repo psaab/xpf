@@ -26,3 +26,28 @@ func TestShowApplicationIdentificationStatusDelegatesToSharedRenderer(t *testing
 		t.Errorf("server-side delegate did not produce expected heading:\n%s", out)
 	}
 }
+
+func TestShowApplicationIdentificationStatisticsDelegatesToSharedRenderer19583(t *testing.T) {
+	cfg := &config.Config{
+		Services: config.ServicesConfig{
+			ApplicationIdentification: true,
+			AppID: &config.AppIDConfig{
+				MaxPackets:    12,
+				MaxBytes:      65536,
+				PendingAction: "permit",
+			},
+		},
+	}
+	var buf strings.Builder
+	(&Server{}).showApplicationIdentificationStatistics(cfg, &buf)
+	out := buf.String()
+	for _, want := range []string{
+		"Application identification (AppID) L7 DPI statistics:",
+		"DPI enabled:                 yes",
+		"Inspection budget:           12 packets / 65536 bytes per flow",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in gRPC statistics output:\n%s", want, out)
+		}
+	}
+}

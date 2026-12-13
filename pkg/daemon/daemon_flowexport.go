@@ -47,6 +47,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/psaab/xpf/pkg/appid"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
@@ -944,9 +945,11 @@ func (ff *flowFamily) closeCallback(rec logging.EventRecord, raw []byte) {
 		InIf: rec.IngressIfindex,
 		// #2749: class-of-service + egress-interface attribution carried on the
 		// extended SESSION_CLOSE frame's [144:152] block.
-		TOS:      rec.TOS,
-		TCPFlags: rec.TCPControlBits,
-		OutIf:    rec.EgressIfindex,
+		TOS:             rec.TOS,
+		TCPFlags:        rec.TCPControlBits,
+		OutIf:           rec.EgressIfindex,
+		ApplicationID:   flowexport.EncodeIPFIXApplicationID(rec.AppID),
+		ApplicationName: d.resolveFlowExportAppName(rec),
 	}
 	sd.SrcIP, sd.DstIP, sd.IsIPv6 = parseAddrPair(rec.SrcAddr, rec.DstAddr)
 	// #2526: parse the post-NAT translated tuple; the exporter falls back to
@@ -1056,6 +1059,22 @@ func (d *Daemon) trackFlowOpen(rec logging.EventRecord) {
 	d.trackFlowOpenLocked(rec)
 }
 
+// resolveFlowExportAppName resolves the IPFIX applicationName (IE 96) for a
+// session event, falling back to L7 DPI catalog resolution when the raw frame
+// carries a DPI AppID (#19583).
+func (d *Daemon) resolveFlowExportAppName(rec logging.EventRecord) string {
+	if rec.AppID != 0 && (rec.AppName == "" || rec.AppName == "UNKNOWN") {
+		var cfg *config.Config
+		if d != nil && d.store != nil {
+			cfg = d.store.ActiveConfig()
+		}
+		if name := appid.ResolveDPIAppName(cfg, config.AssignedAppID(rec.AppID)); name != "" {
+			return name
+		}
+	}
+	return rec.AppName
+}
+
 // trackFlowOpenLocked makes the per-instance decision and registers its
 // selected/rejected state atomically. The caller must hold flowStateMu.
 func (d *Daemon) trackFlowOpenLocked(rec logging.EventRecord) {
@@ -1074,7 +1093,8 @@ func (d *Daemon) trackFlowOpenLocked(rec logging.EventRecord) {
 		// masks are resolved at drain with the ingress VRF (InIf/OutIf).
 		InZone: rec.InZone, OutZone: rec.OutZone,
 		InIface: rec.IngressIface, OutIface: rec.EgressIface,
-		ApplicationName: rec.AppName,
+		ApplicationID:   flowexport.EncodeIPFIXApplicationID(rec.AppID),
+		ApplicationName: d.resolveFlowExportAppName(rec),
 	}
 	if tmpl.NATSrcIP == nil {
 		tmpl.NATSrcIP = srcIP
@@ -1170,6 +1190,7 @@ func (d *Daemon) trackFlowOpenFromSync(delta dpuserspace.SessionDeltaInfo) {
 		OutZone:        uint16(delta.EgressZoneID),
 		IngressIfindex: uint32(delta.IngressIfindex),
 		EgressIfindex:  uint32(delta.EgressIfindex),
+		AppID:          delta.AppID,
 	}
 	if d.eventReader != nil {
 		rec.IngressIface = d.eventReader.InterfaceName(rec.IngressIfindex)

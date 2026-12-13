@@ -1129,6 +1129,7 @@ fn cancel_pending_non_close_deltas_keeps_delta_seqs_in_lockstep_and_covers_updat
     let id_c = 0x1904_7803;
 
     let make_delta = |kind: SessionDeltaKind, key: &SessionKey, session_id: u64| SessionDelta {
+            app_id: 0,
         provenance: crate::session::ExportProvenance::Incremental,
         kind,
         key: key.clone(),

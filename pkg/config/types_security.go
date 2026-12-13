@@ -734,13 +734,15 @@ type ZonePairPolicies struct {
 
 // Policy is a single security policy rule.
 type Policy struct {
-	Name          string
-	Description   string
-	Match         PolicyMatch
-	Action        PolicyAction
-	Log           *PolicyLog
-	Count         bool
-	SchedulerName string // reference to SchedulerConfig name
+	Name               string
+	Description        string
+	Match              PolicyMatch
+	Action             PolicyAction
+	Log                *PolicyLog
+	Count              bool
+	SchedulerName      string // reference to SchedulerConfig name
+	CoSForwardingClass string `json:",omitempty"` // L7/late-binding CoS forwarding-class override (#19583)
+	PBRRoutingInstance string `json:",omitempty"` // L7/late-binding PBR routing-instance override (#19583)
 	// terminalActions records, in config order, the terminal action tokens
 	// (permit/deny/reject) parsed under this policy's `then` stanza. It
 	// exists only to drive the commit-time validator
@@ -835,9 +837,11 @@ type Policy struct {
 
 // PolicyMatch defines what traffic a policy matches.
 type PolicyMatch struct {
-	SourceAddresses      []string // address-book names or "any"
-	DestinationAddresses []string
-	Applications         []string // application names or "any"
+	SourceAddresses       []string // address-book names or "any"
+	DestinationAddresses  []string
+	Applications          []string // application names or "any"
+	DynamicApplications   []string `json:",omitempty"` // L7 DPI dynamic-application names (#19583)
+	ApplicationCategories []string `json:",omitempty"` // L7 DPI application categories (#19583)
 	// SourceAddressExcluded inverts the source-address match sense:
 	// when true the policy matches every source EXCEPT those named in
 	// SourceAddresses (Junos `match source-address-excluded`).

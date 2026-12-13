@@ -787,6 +787,17 @@ fn build_fallible_forwarding_state(
     // #2008 M5: compile the application-identification catalog so session
     // create can stamp app_id from the 5-tuple.
     state.app_catalog = crate::policy::AppCatalog::from_snapshot(&snapshot.app_catalog);
+    // #19583: compile the immutable L7 DPI signature/budget catalog and bind
+    // pre-compiled dynamic-application matchers onto `state.policy`.
+    state.dpi_catalog = Arc::new(
+        snapshot
+            .dpi_config
+            .as_ref()
+            .map(crate::dpi::DpiCatalog::from_snapshot)
+            .unwrap_or_default(),
+    );
+    state.has_dpi = state.dpi_catalog.enabled;
+    state.policy.bind_dpi_catalog(&state.dpi_catalog);
     // #2008 H14: thread `security flow power-mode-disable` into ForwardingState
     // for config truth/parity (single forwarding path; no behavior switch).
     state.power_mode_disable = snapshot.flow.power_mode_disable;
@@ -1036,6 +1047,7 @@ fn build_fallible_forwarding_state(
         previous.map(|state| &state.filter_state),
         state.policy.geo_table.clone(),
     )?;
+    state.filter_state.bind_dpi_catalog(&state.dpi_catalog);
     // #2410/#2409/#11428: fail CLOSED on an out-of-range CoS queue id, an
     // unknown scheduler-map class, or an exhausted queue-id space without a
     // safe best-effort / low-priority default; never install partial state or

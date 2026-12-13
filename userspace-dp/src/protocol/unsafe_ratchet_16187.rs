@@ -135,6 +135,7 @@ const UNSAFE_CEILING_PER_DIR: &[(&str, usize)] = &[
     ("afxdp/worker/cos", 0),
     ("afxdp/worker/loop_body", 2),
     ("bin", 0),
+    ("dpi", 0),
     ("event_stream", 2),
     ("event_stream/codec", 0),
     ("fairness_eval", 0),

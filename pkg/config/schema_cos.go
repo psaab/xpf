@@ -629,6 +629,8 @@ var schemaFirewall = &schemaNode{desc: "Firewall filters and policers", children
 						"source-prefix-list":      {desc: "Match source addresses from a prefix list", args: 1, multi: true, placeholder: "<prefix-list>", children: nil, refuseNonLeafBlockChildren: true, blockChildTrailingModifier: "except"},
 						"destination-prefix-list": {desc: "Match destination addresses from a prefix list", args: 1, multi: true, placeholder: "<prefix-list>", children: nil, refuseNonLeafBlockChildren: true, blockChildTrailingModifier: "except"},
 						"protocol":                {desc: "Match IP protocol", args: 1, multi: true, placeholder: "<protocol>", children: nil, refuseNonLeafBlockChildren: true},
+						"dynamic-application":     {desc: "Match L7 DPI dynamic application name (#19583)", args: 1, multi: true, placeholder: "<dynamic-application>", children: nil, refuseNonLeafBlockChildren: true},
+						"application-category":    {desc: "Match L7 DPI application category (#19583)", args: 1, multi: true, placeholder: "<category>", children: nil, refuseNonLeafBlockChildren: true},
 						// #8781: the IPv6 spelling of `protocol`. Declared for the same
 						// reason `traffic-class` is declared here (#8773) — the compiler
 						// has handled it since #3307, and the PACKED spelling is read
@@ -768,8 +770,10 @@ var schemaFirewall = &schemaNode{desc: "Firewall filters and policers", children
 						// IPv6 term lost its protocol match and therefore matched every
 						// protocol. This is the defect #8781 exists for; the family-inet
 						// declaration above is its cross-family counterpart.
-						"next-header":   {desc: "Match IPv6 next header", args: 1, multi: true, placeholder: "<next-header>", children: nil, refuseNonLeafBlockChildren: true},
-						"traffic-class": {desc: "Match traffic class (DSCP name or number)", args: 1, multi: true, placeholder: "<traffic-class>", children: nil, refuseNonLeafBlockChildren: true},
+						"next-header":          {desc: "Match IPv6 next header", args: 1, multi: true, placeholder: "<next-header>", children: nil, refuseNonLeafBlockChildren: true},
+						"dynamic-application":  {desc: "Match L7 DPI dynamic application name (#19583)", args: 1, multi: true, placeholder: "<dynamic-application>", children: nil, refuseNonLeafBlockChildren: true},
+						"application-category": {desc: "Match L7 DPI application category (#19583)", args: 1, multi: true, placeholder: "<category>", children: nil, refuseNonLeafBlockChildren: true},
+						"traffic-class":        {desc: "Match traffic class (DSCP name or number)", args: 1, multi: true, placeholder: "<traffic-class>", children: nil, refuseNonLeafBlockChildren: true},
 						// #8773: the IPv4 spelling of the same six bits, declared for the
 						// same reason `traffic-class` is declared under family inet --
 						// see the note there. Accepted with a commit advisory.

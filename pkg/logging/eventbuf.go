@@ -39,6 +39,7 @@ type EventRecord struct {
 	PolicyName      string // resolved policy name (e.g. "allow-everything")
 	RevSessionPkts  uint64 // packets from server (for SESSION_CLOSE)
 	RevSessionBytes uint64 // bytes from server (for SESSION_CLOSE)
+	AppID           uint16 // raw L4/L7 AppID carried on the wire frame (#19583)
 	AppName         string // resolved application name (e.g. "junos-http")
 	IngressIface    string // resolved interface name (e.g. "trust0")
 	// EgressIface is the resolved egress interface name (#15230), the

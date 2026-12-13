@@ -745,6 +745,38 @@
     "default_policy": "",
     "defer_workers": false,
     "destination_nat_rules": [],
+    "dpi_config": {
+      "builtin_bindings": [
+        {
+          "app_id": 60001,
+          "category": "encrypted",
+          "name": "junos:TLS",
+          "protocol": "tls"
+        }
+      ],
+      "custom_signatures": [
+        {
+          "app_id": 61001,
+          "base_protocol": "tls",
+          "category": "internal",
+          "dst_port_high": 8443,
+          "dst_port_low": 8443,
+          "hostnames": [
+            "api.corp.internal"
+          ],
+          "ip_proto": 6,
+          "name": "corp-api",
+          "payload_prefix_hex": "160301",
+          "sni_patterns": [
+            "*.corp.example.com"
+          ]
+        }
+      ],
+      "enabled": true,
+      "max_bytes": 65536,
+      "max_packets": 12,
+      "pending_action": "permit"
+    },
     "fabrics": [],
     "fib_generation": 0,
     "filters": [],
@@ -1719,6 +1751,7 @@
     "session_deltas": [
       {
         "addr_family": 0,
+        "app_id": 0,
         "app_timeout": 0,
         "app_timeout_log_stated": false,
         "disposition": "",
@@ -2509,6 +2542,81 @@
     "translated_ip": "172.16.80.7",
     "translated_port": 51400
   },
+  "dpi_config_snapshot": {
+    "builtin_bindings": [
+      {
+        "app_id": 60001,
+        "category": "encrypted",
+        "name": "junos:TLS",
+        "protocol": "tls"
+      }
+    ],
+    "custom_signatures": [
+      {
+        "app_id": 61001,
+        "base_protocol": "tls",
+        "category": "internal",
+        "dst_port_high": 8443,
+        "dst_port_low": 8443,
+        "hostnames": [
+          "api.corp.internal"
+        ],
+        "ip_proto": 6,
+        "name": "corp-api",
+        "payload_prefix_hex": "160301",
+        "sni_patterns": [
+          "*.corp.example.com"
+        ]
+      }
+    ],
+    "enabled": true,
+    "max_bytes": 65536,
+    "max_packets": 12,
+    "pending_action": "permit"
+  },
+  "dpi_custom_signature_snapshot": {
+    "app_id": 61001,
+    "base_protocol": "tls",
+    "category": "internal",
+    "dst_port_high": 8443,
+    "dst_port_low": 8443,
+    "hostnames": [
+      "api.corp.internal"
+    ],
+    "ip_proto": 6,
+    "name": "corp-api",
+    "payload_prefix_hex": "160301",
+    "sni_patterns": [
+      "*.corp.example.com"
+    ]
+  },
+  "dpi_protocol_binding_snapshot": {
+    "app_id": 60001,
+    "category": "encrypted",
+    "name": "junos:TLS",
+    "protocol": "tls"
+  },
+  "dpi_status_snapshot": {
+    "backend": "pure-rust-zero-alloc",
+    "bytes_inspected": 4096,
+    "custom_signature_hits": 6,
+    "enabled": true,
+    "flows_budget_exhausted": 2,
+    "flows_bypassed_finalized": 900,
+    "flows_classified": 42,
+    "flows_seeded_from_ha_sync": 4,
+    "flows_unknown_final": 1,
+    "late_binding_cos_overrides": 4,
+    "late_binding_denies": 3,
+    "late_binding_pbr_overrides": 5,
+    "late_binding_permits": 30,
+    "late_binding_rejects": 1,
+    "packets_inspected": 100,
+    "protocol_flows": {
+      "tls": 42
+    },
+    "table_capacity_skips": 0
+  },
   "exception_status": {
     "addr_family": 0,
     "config_generation": 0,
@@ -2634,6 +2742,9 @@
   "firewall_term_snapshot_populated": {
     "action": "",
     "address_unrepresentable": false,
+    "application_categories": [
+      "encrypted"
+    ],
     "count": "",
     "destination_addresses": [],
     "destination_asns": [
@@ -2655,6 +2766,9 @@
     "dscp_match_unrepresentable": false,
     "dscp_rewrite": null,
     "dscp_values": [],
+    "dynamic_applications": [
+      "junos:TLS"
+    ],
     "flex_match": {
       "length": 2,
       "mask": 4,
@@ -4028,8 +4142,12 @@
   },
   "policy_rule_snapshot_populated": {
     "action": "",
+    "application_categories": [
+      "web"
+    ],
     "application_terms": [],
     "applications": [],
+    "cos_forwarding_class": "ef",
     "destination_address_excluded": false,
     "destination_addresses": [],
     "destination_asn_excluded": true,
@@ -4042,6 +4160,9 @@
     ],
     "destination_country_excluded": true,
     "destination_literals": [],
+    "dynamic_applications": [
+      "junos:QUIC"
+    ],
     "from_zone": "",
     "inactive": false,
     "log_session_close": false,
@@ -4051,6 +4172,7 @@
     "match_to_zone": "",
     "match_to_zones": [],
     "name": "geo-rule",
+    "pbr_routing_instance": "wan-alt",
     "policy_id": 0,
     "rule_id": "",
     "scheduler_name": "",
@@ -4787,6 +4909,27 @@
     "debug_reconcile_stage": "",
     "debug_worker_threads": 0,
     "destination_nat_parse_errors": 0,
+    "dpi_status": {
+      "backend": "pure-rust-zero-alloc",
+      "bytes_inspected": 4096,
+      "custom_signature_hits": 6,
+      "enabled": true,
+      "flows_budget_exhausted": 2,
+      "flows_bypassed_finalized": 900,
+      "flows_classified": 42,
+      "flows_seeded_from_ha_sync": 4,
+      "flows_unknown_final": 1,
+      "late_binding_cos_overrides": 4,
+      "late_binding_denies": 3,
+      "late_binding_pbr_overrides": 5,
+      "late_binding_permits": 30,
+      "late_binding_rejects": 1,
+      "packets_inspected": 100,
+      "protocol_flows": {
+        "tls": 42
+      },
+      "table_capacity_skips": 0
+    },
     "dynamic_neighbor_keys": [
       "16132-key"
     ],
@@ -5988,6 +6131,7 @@
   },
   "session_delta_info": {
     "addr_family": 0,
+    "app_id": 0,
     "app_timeout": 0,
     "app_timeout_log_stated": false,
     "disposition": "",
@@ -6052,6 +6196,7 @@
   },
   "session_delta_info_populated": {
     "addr_family": 42,
+    "app_id": 60001,
     "app_timeout": 17142016,
     "app_timeout_log_stated": true,
     "disposition": "disposition-17142",
@@ -6272,6 +6417,7 @@
   },
   "session_sync_request_populated": {
     "addr_family": 0,
+    "app_id": 60004,
     "clear_continuation": "",
     "clear_fence_id": 0,
     "dst_ip": "",

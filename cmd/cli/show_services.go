@@ -2,14 +2,43 @@ package main
 
 import (
 	"fmt"
+	"strings"
 )
+
+func resolveServicePrefix(input string, candidates []string) (string, error) {
+	for _, c := range candidates {
+		if c == input {
+			return c, nil
+		}
+	}
+	var matches []string
+	for _, c := range candidates {
+		if strings.HasPrefix(c, input) {
+			matches = append(matches, c)
+		}
+	}
+	switch len(matches) {
+	case 1:
+		return matches[0], nil
+	case 0:
+		return "", fmt.Errorf("unknown target: %s", input)
+	default:
+		return "", fmt.Errorf("ambiguous command %q: matches %s", input, strings.Join(matches, ", "))
+	}
+}
 
 func (c *ctl) handleShowServices(args []string) error {
 	if len(args) == 0 {
 		printRemoteTreeHelp("show services:", "show", "services")
 		return nil
 	}
-	switch args[0] {
+	target := args[0]
+	if resolved, err := resolveServicePrefix(args[0], []string{"rpm", "ip-monitoring", "application-identification", "user-identification", "dynamic-dns", "load-balancer", "geoip", "tailscale"}); err == nil {
+		target = resolved
+	} else if strings.Contains(err.Error(), "ambiguous") {
+		return err
+	}
+	switch target {
 	case "rpm":
 		return c.showCommand("show services rpm")
 	case "ip-monitoring":
@@ -24,21 +53,31 @@ func (c *ctl) handleShowServices(args []string) error {
 		}
 		return c.showCommand("show services ip-monitoring status")
 	case "application-identification":
-		// #653: surface what xpf AppID actually does today. Per
-		// cmdtree the only valid leaf is `application-identification
-		// status`; reject anything else so typos surface as usage
-		// errors instead of being silently swallowed.
+		// #653/#19583: valid leaves are `status` and `statistics`; resolve
+		// unique prefixes and reject unknown or ambiguous targets.
 		rest := args[1:]
 		if len(rest) == 0 {
 			printRemoteTreeHelp("show services application-identification:",
 				"show", "services", "application-identification")
 			return nil
 		}
-		if rest[0] != "status" {
+		sub, err := resolveServicePrefix(rest[0], []string{"status", "statistics"})
+		if err != nil {
+			if strings.Contains(err.Error(), "ambiguous") {
+				return err
+			}
 			return fmt.Errorf("unknown application-identification target: %s "+
-				"(expected `status`)", rest[0])
+				"(expected `status` or `statistics`)", rest[0])
 		}
-		return c.showCommand("show services application-identification status")
+		switch sub {
+		case "status":
+			return c.showCommand("show services application-identification status")
+		case "statistics":
+			return c.showCommand("show services application-identification statistics")
+		default:
+			return fmt.Errorf("unknown application-identification target: %s "+
+				"(expected `status` or `statistics`)", rest[0])
+		}
 	case "user-identification":
 		// #16078: only `user-identification status` is valid.
 		rest := args[1:]

@@ -147,6 +147,8 @@ var valueBearingPolicyMatchLeaves = []string{
 	"source-address",
 	"destination-address",
 	"application",
+	"dynamic-application",
+	"application-category",
 	"from-zone",
 	"to-zone",
 }

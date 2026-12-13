@@ -108,6 +108,7 @@ fn seed_meta_17021(
             log_session_close: false,
             inactivity_timeout: Some(timeout),
             policy_counter_idx: 0,
+            pending_appid: false,
         }),
         (None, None) => None,
     };
@@ -340,6 +341,7 @@ fn seed_builder_does_not_drop_policy_log_flags_13974() {
             log_session_close: true,
             inactivity_timeout: None,
             policy_counter_idx: crate::policy::DEFAULT_POLICY_COUNTER_IDX,
+            pending_appid: false,
         }),
     );
     assert!(
@@ -368,6 +370,7 @@ fn missing_neighbor_seed_emits_open_and_close_deltas_13974() {
         log_session_close: true,
         inactivity_timeout: None,
         policy_counter_idx: crate::policy::DEFAULT_POLICY_COUNTER_IDX,
+        pending_appid: false,
     };
     let metadata = seed_meta_17021(
         &forwarding,

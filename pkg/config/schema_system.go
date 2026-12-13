@@ -1179,8 +1179,11 @@ var schemaServices = &schemaNode{desc: "Services configuration", children: map[s
 				validator: validateGeoIPSHA256, children: nil},
 		}},
 	}},
-	"application-identification": {desc: "Enable application identification against the predefined application catalog (port/protocol matching; no L7 DPI)", children: nil},
-	"tailscale":                  tailscaleSchema(),
+	"application-identification": {
+		desc:     "Enable L7 DPI application identification and custom L7 signatures (#19583)",
+		children: servicesAppIDSchemaChildren(),
+	},
+	"tailscale": tailscaleSchema(),
 }}
 
 // dhcpDynamicDNSSchema returns the typed-leaf schema for the #1387

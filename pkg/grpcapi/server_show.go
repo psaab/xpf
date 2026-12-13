@@ -388,12 +388,10 @@ func (s *Server) showText(ctx context.Context, req *pb.ShowTextRequest) (*pb.Sho
 		s.showTailscaleStatus(&buf)
 
 	case "application-identification-status":
-		// #653: surface what xpf AppID actually does today vs the
-		// vSRX `services application-identification` feature.
-		// Topic name carries `-status` so the showText topic stays
-		// consistent with the cmdtree leaf
-		// `application-identification status` (per Copilot review).
 		s.showApplicationIdentificationStatus(cfg, &buf)
+
+	case "application-identification-statistics":
+		s.showApplicationIdentificationStatistics(cfg, &buf)
 
 	case "user-identification-status", "security-user-identification-status":
 		// #16078: `show services user-identification status` and

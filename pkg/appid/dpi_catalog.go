@@ -1,0 +1,291 @@
+package appid
+
+import (
+	"fmt"
+	"hash/fnv"
+	"sort"
+	"strings"
+
+	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/termsafe"
+)
+
+// Built-in L7 DPI protocol definitions (#19583).
+//
+// The AppIDs (`60001..60013`) match `L7Proto::default_app_id()` in
+// `userspace-dp/src/dpi/mod.rs` and live inside the L4-disjoint reserved range
+// `[config.DPIReservedAppIDMin..config.DPIReservedAppIDMax]` (`60000..60489`).
+// Custom L7 signatures defined under `services application-identification
+// application <name>` receive hash-stable FNV-1a IDs in
+// `[DPICustomAppIDBase..DPICustomAppIDMax]` (`60064..60489`) so adding a new
+// custom app never shifts existing custom app IDs.
+
+const (
+	// DPIBuiltinAppIDBase is the base ID for built-in L7 DPI protocols.
+	DPIBuiltinAppIDBase config.AssignedAppID = config.DPIReservedAppIDMin
+	// DPICustomAppIDBase is the lowest ID for operator custom L7 DPI signatures.
+	DPICustomAppIDBase config.AssignedAppID = 60064
+	// DPICustomAppIDMax is the highest ID for operator custom L7 DPI signatures.
+	DPICustomAppIDMax config.AssignedAppID = config.DPIReservedAppIDMax
+	// MaxDPICustomApps is the exact capacity of the custom L7 AppID range.
+	MaxDPICustomApps = int(DPICustomAppIDMax-DPICustomAppIDBase) + 1
+	// DefaultDPIMaxPackets is the default per-flow DPI inspection packet budget.
+	DefaultDPIMaxPackets = 12
+	// DefaultDPIMaxBytes is the default per-flow DPI inspection byte budget.
+	DefaultDPIMaxBytes = 65536
+)
+
+// BuiltinL7Protocol describes one built-in pure-Rust L7 DPI protocol signature.
+type BuiltinL7Protocol struct {
+	Key      string
+	Name     string
+	Category string
+	AppID    config.AssignedAppID
+}
+
+// BuiltinL7Protocols lists all built-in L7 protocols classified by the
+// pure-Rust zero-alloc DPI engine in `userspace-dp/src/dpi/`.
+var BuiltinL7Protocols = []BuiltinL7Protocol{
+	{Key: "tls", Name: "junos:TLS", Category: "encrypted", AppID: 60001},
+	{Key: "http", Name: "junos:HTTP", Category: "web", AppID: 60002},
+	{Key: "http2", Name: "junos:HTTP2", Category: "web", AppID: 60003},
+	{Key: "quic", Name: "junos:QUIC", Category: "web", AppID: 60004},
+	{Key: "dns", Name: "junos:DNS", Category: "infrastructure", AppID: 60005},
+	{Key: "ssh", Name: "junos:SSH", Category: "remote-access", AppID: 60006},
+	{Key: "wireguard", Name: "junos:WIREGUARD", Category: "vpn", AppID: 60007},
+	{Key: "ntp", Name: "junos:NTP", Category: "infrastructure", AppID: 60008},
+	{Key: "bgp", Name: "junos:BGP", Category: "routing", AppID: 60009},
+	{Key: "smtp", Name: "junos:SMTP", Category: "mail", AppID: 60010},
+	{Key: "redis", Name: "junos:REDIS", Category: "database", AppID: 60011},
+	{Key: "postgres", Name: "junos:POSTGRES", Category: "database", AppID: 60012},
+	{Key: "mysql", Name: "junos:MYSQL", Category: "database", AppID: 60013},
+}
+
+var (
+	builtinL7ByID   = make(map[config.AssignedAppID]BuiltinL7Protocol, len(BuiltinL7Protocols))
+	builtinL7ByName = make(map[string]BuiltinL7Protocol, len(BuiltinL7Protocols)*2)
+)
+
+func init() {
+	for _, p := range BuiltinL7Protocols {
+		builtinL7ByID[p.AppID] = p
+		builtinL7ByName[strings.ToLower(p.Name)] = p
+		builtinL7ByName[strings.ToLower(p.Key)] = p
+	}
+}
+
+// CustomAppAssignment binds a custom L7 application name to its deterministic AppID.
+type CustomAppAssignment struct {
+	Name  string
+	AppID config.AssignedAppID
+	App   *config.AppIDCustomApp
+}
+
+func customL7CandidateID(name string) config.AssignedAppID {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte("dpi-custom:"))
+	_, _ = h.Write([]byte(strings.ToLower(strings.TrimSpace(name))))
+	s := h.Sum64()
+	return DPICustomAppIDBase + config.AssignedAppID(s%uint64(MaxDPICustomApps))
+}
+
+// CustomL7Assignments returns operator custom L7 applications sorted by name
+// with hash-stable FNV-1a IDs in [DPICustomAppIDBase..DPICustomAppIDMax]
+// (deterministic linear probe on rare hash collision; capped at MaxDPICustomApps).
+func CustomL7Assignments(cfg *config.Config) []CustomAppAssignment {
+	if cfg == nil || cfg.Services.AppID == nil || len(cfg.Services.AppID.CustomApps) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(cfg.Services.AppID.CustomApps))
+	for name := range cfg.Services.AppID.CustomApps {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	taken := make(map[config.AssignedAppID]bool, len(names))
+	out := make([]CustomAppAssignment, 0, len(names))
+	for _, name := range names {
+		if len(out) >= MaxDPICustomApps {
+			break
+		}
+		cand := customL7CandidateID(name)
+		id := cand
+		for probe := 0; probe < MaxDPICustomApps; probe++ {
+			if !taken[id] {
+				break
+			}
+			offset := int(id-DPICustomAppIDBase+1) % MaxDPICustomApps
+			id = DPICustomAppIDBase + config.AssignedAppID(offset)
+		}
+		taken[id] = true
+		out = append(out, CustomAppAssignment{
+			Name:  name,
+			AppID: id,
+			App:   cfg.Services.AppID.CustomApps[name],
+		})
+	}
+	return out
+}
+
+// ResolveDPIAppName resolves a dataplane-stamped L7 DPI app_id (either a
+// built-in L7 protocol ID or a configured custom L7 signature ID) back to its
+// display application name. Returns "" if appID is not a DPI L7 ID.
+func ResolveDPIAppName(cfg *config.Config, appID config.AssignedAppID) string {
+	if appID == 0 {
+		return ""
+	}
+	if p, ok := builtinL7ByID[appID]; ok {
+		return p.Name
+	}
+	for _, c := range CustomL7Assignments(cfg) {
+		if c.AppID == appID {
+			return c.Name
+		}
+	}
+	return ""
+}
+
+// CategoryForApp returns the L7 application category for a resolved app name
+// or app_id (e.g. "web", "encrypted", "database", or custom category).
+func CategoryForApp(cfg *config.Config, appName string, appID config.AssignedAppID) string {
+	if p, ok := builtinL7ByID[appID]; ok {
+		return p.Category
+	}
+	if p, ok := builtinL7ByName[strings.ToLower(strings.TrimSpace(appName))]; ok {
+		return p.Category
+	}
+	if cfg != nil && cfg.Services.AppID != nil {
+		if c := cfg.Services.AppID.CustomApps[appName]; c != nil && c.Category != "" {
+			return c.Category
+		}
+		for _, c := range CustomL7Assignments(cfg) {
+			if c.AppID == appID && c.App != nil && c.App.Category != "" {
+				return c.App.Category
+			}
+		}
+	}
+	return ""
+}
+
+// DPIStats carries live aggregated L7 DPI telemetry from the userspace
+// dataplane for `show services application-identification statistics` and
+// Prometheus export.
+type DPIStats struct {
+	Enabled                 bool
+	Backend                 string
+	MaxPackets              uint8
+	MaxBytes                uint32
+	PendingAction           string
+	CustomSignatures        uint32
+	PacketsInspected        uint64
+	BytesInspected          uint64
+	FlowsClassified         uint64
+	FlowsBudgetExhausted    uint64
+	FlowsBypassedFinalized  uint64
+	FlowsSeededFromHASync   uint64
+	CustomSignatureHits     uint64
+	LateBindingPermits      uint64
+	LateBindingDenies       uint64
+	LateBindingRejects      uint64
+	LateBindingCoSOverrides uint64
+	LateBindingPBROverrides uint64
+	ProtocolCounts          map[string]uint64
+}
+
+// RenderStatistics writes `show services application-identification statistics`
+// output to buf. Shared by local CLI (`pkg/cli`) and gRPC (`pkg/grpcapi`).
+func RenderStatistics(buf *strings.Builder, cfg *config.Config, stats *DPIStats) {
+	enabled := cfg != nil && cfg.Services.ApplicationIdentification
+	if stats != nil && stats.Enabled {
+		enabled = true
+	}
+	yesNo := func(b bool) string {
+		if b {
+			return "yes"
+		}
+		return "no"
+	}
+
+	maxPkts := DefaultDPIMaxPackets
+	maxBytes := DefaultDPIMaxBytes
+	pendingAction := "permit"
+	customCount := 0
+	if cfg != nil && cfg.Services.AppID != nil {
+		if cfg.Services.AppID.MaxPackets > 0 {
+			maxPkts = cfg.Services.AppID.MaxPackets
+		}
+		if cfg.Services.AppID.MaxBytes > 0 {
+			maxBytes = cfg.Services.AppID.MaxBytes
+		}
+		if cfg.Services.AppID.PendingAction != "" {
+			pendingAction = cfg.Services.AppID.PendingAction
+		}
+		customCount = len(cfg.Services.AppID.CustomApps)
+	}
+	backend := "pure-rust-zero-alloc"
+	if stats != nil {
+		if stats.Backend != "" {
+			backend = stats.Backend
+		}
+		if stats.MaxPackets > 0 {
+			maxPkts = int(stats.MaxPackets)
+		}
+		if stats.MaxBytes > 0 {
+			maxBytes = int(stats.MaxBytes)
+		}
+		if stats.PendingAction != "" {
+			pendingAction = stats.PendingAction
+		}
+		if stats.CustomSignatures > 0 {
+			customCount = int(stats.CustomSignatures)
+		}
+	}
+
+	buf.WriteString("Application identification (AppID) L7 DPI statistics:\n")
+	fmt.Fprintf(buf, "  DPI enabled:                 %s\n", yesNo(enabled))
+	fmt.Fprintf(buf, "  Engine backend:              %s\n", termsafe.SanitizeForDisplay(backend))
+	fmt.Fprintf(buf, "  Inspection budget:           %d packets / %d bytes per flow\n", maxPkts, maxBytes)
+	fmt.Fprintf(buf, "  Pending policy action:       %s\n", termsafe.SanitizeForDisplay(pendingAction))
+	fmt.Fprintf(buf, "  Built-in L7 protocols:       %d\n", len(BuiltinL7Protocols))
+	fmt.Fprintf(buf, "  Custom L7 signatures:        %d\n", customCount)
+	buf.WriteString("\n")
+
+	if stats == nil {
+		buf.WriteString("Runtime counters:\n")
+		buf.WriteString("  (dataplane telemetry unavailable)\n")
+		return
+	}
+
+	buf.WriteString("Runtime counters:\n")
+	fmt.Fprintf(buf, "  Packets inspected:           %d\n", stats.PacketsInspected)
+	fmt.Fprintf(buf, "  Bytes inspected:             %d\n", stats.BytesInspected)
+	fmt.Fprintf(buf, "  Flows classified:            %d\n", stats.FlowsClassified)
+	fmt.Fprintf(buf, "  Flows budget exhausted:      %d\n", stats.FlowsBudgetExhausted)
+	fmt.Fprintf(buf, "  Flows bypassed (finalized):  %d\n", stats.FlowsBypassedFinalized)
+	fmt.Fprintf(buf, "  Flows seeded from HA sync:   %d\n", stats.FlowsSeededFromHASync)
+	fmt.Fprintf(buf, "  Custom signature hits:       %d\n", stats.CustomSignatureHits)
+	buf.WriteString("\n")
+	buf.WriteString("Late-binding policy / steering counters:\n")
+	fmt.Fprintf(buf, "  Permits:                     %d\n", stats.LateBindingPermits)
+	fmt.Fprintf(buf, "  Denies:                      %d\n", stats.LateBindingDenies)
+	fmt.Fprintf(buf, "  Rejects:                     %d\n", stats.LateBindingRejects)
+	fmt.Fprintf(buf, "  CoS forwarding-class steers: %d\n", stats.LateBindingCoSOverrides)
+	fmt.Fprintf(buf, "  PBR routing-instance steers: %d\n", stats.LateBindingPBROverrides)
+
+	if len(stats.ProtocolCounts) > 0 {
+		buf.WriteString("\nClassified flows by L7 protocol:\n")
+		keys := make([]string, 0, len(stats.ProtocolCounts))
+		for k, v := range stats.ProtocolCounts {
+			if v > 0 {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		if len(keys) == 0 {
+			buf.WriteString("  (none)\n")
+		} else {
+			for _, k := range keys {
+				fmt.Fprintf(buf, "  %-28s %d\n", termsafe.SanitizeForDisplay(k), stats.ProtocolCounts[k])
+			}
+		}
+	}
+}

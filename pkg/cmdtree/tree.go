@@ -913,8 +913,9 @@ var OperationalTree = map[string]*Node{
 			"ip-monitoring": {Desc: "Show IP monitoring policy status", Children: map[string]*Node{
 				"status": {Desc: "Show IP monitoring policy status"},
 			}},
-			"application-identification": {Desc: "Show application-identification (AppID) status", Children: map[string]*Node{
-				"status": {Desc: "Show AppID engine status and supported contract"},
+			"application-identification": {Desc: "Show application-identification (AppID) status and L7 DPI statistics", Children: map[string]*Node{
+				"status":     {Desc: "Show AppID engine status and L7 DPI configuration"},
+				"statistics": {Desc: "Show L7 DPI application identification runtime statistics"},
 			}},
 			"user-identification": {Desc: "Show user-identification status (accepted-only; inert)", Children: map[string]*Node{
 				"status": {Desc: "Show user-identification inert status"},

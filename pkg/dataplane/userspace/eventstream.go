@@ -1957,6 +1957,13 @@ func decodeSessionEvent(payload []byte) (SessionDeltaInfo, bool) {
 								// remain stamp-less for backward compatibility.
 								if off < len(payload) {
 									d.AppTimeoutLogStated = payload[off] == 1
+									off++
+									// #19583: trailing u16 LE L7 DPI app_id,
+									// omitted when 0 or on older helpers.
+									if off+2 <= len(payload) {
+										d.AppID = binary.LittleEndian.Uint16(payload[off : off+2])
+										off += 2
+									}
 								}
 							}
 						}

@@ -1236,7 +1236,7 @@ func TestValidateConfigAppIDWarnsWhenEnabled(t *testing.T) {
 	gotWarn := false
 	for _, w := range cfg.Warnings {
 		if strings.Contains(w, "application-identification") &&
-			strings.Contains(w, "port+protocol") {
+			strings.Contains(w, "L7 DPI") {
 			gotWarn = true
 			break
 		}

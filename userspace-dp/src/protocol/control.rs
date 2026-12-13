@@ -383,7 +383,12 @@ use super::tailscale::{TailscaleControlRequest, TailscaleControlResponse};
 //
 // v84 -> v85 (#19577): native MPLS label switching adds InterfaceSnapshot.family_mpls,
 // ConfigSnapshot.mpls (including per-prefix imposition routes), and ProcessStatus.mpls.
-pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 85;
+//
+// v85 -> v86 (#19583): L7 DPI snapshot config (`dpi_config`), late-binding
+// policy/filter `dynamic_applications`/`application_categories` and CoS/PBR
+// overrides, plus HA session sync `app_id` wire replication. Exact equality
+// fences v85 helpers that would silently ignore dynamic-application constraints.
+pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 86;
 
 /// #16589: hard cap on lease rows in ONE paged lease-export response.
 /// Sized so even a worst-case row (many permitted remotes) stays far
@@ -1731,6 +1736,15 @@ pub(crate) struct SessionSyncRequest {
     pub fwd_packets: u64,
     #[serde(rename = "rev_packets", default)]
     pub rev_packets: u64,
+    /// #19583: peer-resolved L7/L4 application ID (`0` = unknown / absent).
+    /// Carried across HA session sync so post-failover sessions retain their
+    /// resolved L7 AppID without re-inspecting mid-stream TCP/TLS.
+    #[serde(
+        rename = "app_id",
+        default,
+        skip_serializing_if = "crate::protocol::dpi_u16_is_zero"
+    )]
+    pub app_id: u16,
 }
 /// #10512: policy invalidation discovery request. `mode=prepublish` has no
 /// creation-time cutoff; `mode=legacy` applies `before_secs` against the

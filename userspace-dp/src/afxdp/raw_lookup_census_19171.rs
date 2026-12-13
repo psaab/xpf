@@ -287,6 +287,7 @@ const RAW_LOOKUP_CALLERS: &[(&str, &str, &str, usize, Class)] = &[
     ("afxdp/icmp_embed/return_resolution.rs", "domain_scoped_fallback_resolution", "lookup_forwarding_resolution_in_table_with_dynamic", 2, Class::Judged),
     ("afxdp/icmp_embed/return_resolution.rs", "domain_scoped_fallback_resolution", "lookup_forwarding_resolution_with_dynamic", 1, Class::Judged),
     ("afxdp/ipsec_inner.rs", "d14_zone_gate", "lookup_forwarding_resolution", 1, Class::ReadOnly),
+    ("afxdp/poll_descriptor/dpi_hook.rs", "resolve_dpi_pbr_override", "lookup_forwarding_resolution_for_session_with_cache", 1, Class::Judged),
     ("afxdp/poll_descriptor/filter.rs", "revalidate_static_pbr_route_on_session_hit", "lookup_forwarding_resolution_with_dynamic_for_flow", 2, Class::Implementation),
     ("afxdp/poll_descriptor/filter.rs", "revalidate_static_pbr_route_on_session_hit", "lookup_forwarding_resolution_with_dynamic_for_flow_in_table", 2, Class::Implementation),
     ("afxdp/poll_descriptor/filter.rs", "routing_instance_local_delivery_expected", "lookup_forwarding_resolution", 1, Class::ReadOnly),

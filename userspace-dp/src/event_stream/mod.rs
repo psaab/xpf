@@ -847,7 +847,7 @@ impl EventStreamWorkerHandle {
         zone_name_to_id: &FxHashMap<String, u32>,
     ) -> EventFrame {
         match delta.kind {
-            SessionDeltaKind::Open => EventFrame::encode_session_open_with_handshake_state(
+            SessionDeltaKind::Open => EventFrame::encode_session_open_with_handshake_and_app_id(
                 seq,
                 &delta.key,
                 &delta.decision,
@@ -861,10 +861,11 @@ impl EventStreamWorkerHandle {
                 delta.pptp_call_ids,
                 delta.counters.fwd_packets,
                 delta.counters.rev_packets,
+                delta.app_id,
             ),
             // #9412: a close-state update rides the OPEN record layout on its own
             // message type (3), which the Go decoder already reads as an upsert.
-            SessionDeltaKind::Update => EventFrame::encode_session_update_with_handshake_state(
+            SessionDeltaKind::Update => EventFrame::encode_session_update_with_handshake_and_app_id(
                 seq,
                 &delta.key,
                 &delta.decision,
@@ -878,6 +879,7 @@ impl EventStreamWorkerHandle {
                 delta.pptp_call_ids,
                 delta.counters.fwd_packets,
                 delta.counters.rev_packets,
+                delta.app_id,
             ),
             SessionDeltaKind::Close => EventFrame::encode_session_close_with_identity(
                 seq,

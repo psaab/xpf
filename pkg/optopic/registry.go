@@ -37,6 +37,7 @@ var showTextEntries = []Entry{
 	{Key: "address-book", Permission: config.PermView, Command: "show security address-book", FabricAllowed: false},
 	{Key: "alarms", Permission: config.PermView, Command: "show system alarms", FabricAllowed: false},
 	{Key: "alg", Permission: config.PermView, Command: "show security alg", FabricAllowed: false},
+	{Key: "application-identification-statistics", Permission: config.PermView, Command: "show services application-identification statistics", FabricAllowed: false},
 	{Key: "application-identification-status", Permission: config.PermView, Command: "show services application-identification status", FabricAllowed: false},
 	{Key: "applications", Permission: config.PermView, Command: "show security applications", FabricAllowed: false},
 	{Key: "applications:", Permission: config.PermView, Command: "show security applications", FabricAllowed: false},

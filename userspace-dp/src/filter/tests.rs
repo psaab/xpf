@@ -295,6 +295,8 @@ fn basic_accept_discard() {
                     icmp_types: vec![],
                     icmp_codes: vec![],
                     flex_match: None,
+                    dynamic_applications: vec![],
+                    application_categories: vec![],
                     source_ports_except: vec![],
                     destination_ports_except: vec![],
                     ..Default::default()
@@ -334,6 +336,8 @@ fn basic_accept_discard() {
                     icmp_types: vec![],
                     icmp_codes: vec![],
                     flex_match: None,
+                    dynamic_applications: vec![],
+                    application_categories: vec![],
                     source_ports_except: vec![],
                     destination_ports_except: vec![],
                     ..Default::default()
@@ -861,6 +865,8 @@ fn port_range_matching() {
                 icmp_types: vec![],
                 icmp_codes: vec![],
                 flex_match: None,
+                dynamic_applications: vec![],
+                application_categories: vec![],
                 source_ports_except: vec![],
                 destination_ports_except: vec![],
                 ..Default::default()
@@ -947,6 +953,8 @@ fn destination_port_except_negation() {
                 icmp_types: vec![],
                 icmp_codes: vec![],
                 flex_match: None,
+                dynamic_applications: vec![],
+                application_categories: vec![],
                 source_ports_except: vec![],
                 destination_ports_except: vec!["22".into(), "80".into()],
                 ..Default::default()
@@ -1048,6 +1056,8 @@ fn source_port_except_negation() {
                 icmp_types: vec![],
                 icmp_codes: vec![],
                 flex_match: None,
+                dynamic_applications: vec![],
+                application_categories: vec![],
                 source_ports_except: vec!["53".into()],
                 destination_ports_except: vec![],
                 ..Default::default()
@@ -1316,6 +1326,8 @@ fn protocol_matching() {
                 icmp_types: vec![],
                 icmp_codes: vec![],
                 flex_match: None,
+                dynamic_applications: vec![],
+                application_categories: vec![],
                 source_ports_except: vec![],
                 destination_ports_except: vec![],
                 ..Default::default()
@@ -1579,6 +1591,8 @@ fn dscp_rewrite_action() {
                 icmp_types: vec![],
                 icmp_codes: vec![],
                 flex_match: None,
+                dynamic_applications: vec![],
+                application_categories: vec![],
                 source_ports_except: vec![],
                 destination_ports_except: vec![],
                 ..Default::default()
@@ -1643,6 +1657,8 @@ fn dscp_rewrite_action_allows_default_zero() {
                 icmp_types: vec![],
                 icmp_codes: vec![],
                 flex_match: None,
+                dynamic_applications: vec![],
+                application_categories: vec![],
                 source_ports_except: vec![],
                 destination_ports_except: vec![],
                 ..Default::default()
@@ -2293,6 +2309,7 @@ fn cached_three_color_replay_latest_policer_dscp_wins_15793() {
             routing_instance: StdArc::from(""),
             forwarding_class: StdArc::from(""),
             dscp_rewrite: None,
+            dynamic_app: None,
             counter: StdArc::new(FilterTermCounter::default()),
         };
     let filter = Filter {
@@ -3396,6 +3413,8 @@ fn multiple_terms_first_match_wins() {
                     icmp_types: vec![],
                     icmp_codes: vec![],
                     flex_match: None,
+                    dynamic_applications: vec![],
+                    application_categories: vec![],
                     source_ports_except: vec![],
                     destination_ports_except: vec![],
                     ..Default::default()
@@ -3435,6 +3454,8 @@ fn multiple_terms_first_match_wins() {
                     icmp_types: vec![],
                     icmp_codes: vec![],
                     flex_match: None,
+                    dynamic_applications: vec![],
+                    application_categories: vec![],
                     source_ports_except: vec![],
                     destination_ports_except: vec![],
                     ..Default::default()
@@ -3514,6 +3535,8 @@ fn source_dest_address_matching() {
                 icmp_types: vec![],
                 icmp_codes: vec![],
                 flex_match: None,
+                dynamic_applications: vec![],
+                application_categories: vec![],
                 source_ports_except: vec![],
                 destination_ports_except: vec![],
                 ..Default::default()
@@ -14214,6 +14237,7 @@ fn live_tx_selection_walks_do_not_clone_handles_16496() {
         routing_instance: StdArc::from(""),
         forwarding_class: StdArc::from(""),
         dscp_rewrite: None,
+        dynamic_app: None,
         counter: StdArc::clone(counter),
     };
     // Three fall-through counted+policed terms then a terminal accept:
@@ -14552,6 +14576,7 @@ fn tx_selection_live_walk_dedups_repeated_policer_id_zero_alloc_19472() {
             routing_instance: StdArc::from(""),
             forwarding_class: StdArc::from(""),
             dscp_rewrite: None,
+            dynamic_app: None,
             counter: StdArc::new(FilterTermCounter::default()),
         };
     let filter = Filter {

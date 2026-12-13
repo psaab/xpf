@@ -1060,6 +1060,14 @@ pub(crate) struct ConfigSnapshot {
     /// forwarding state or resetting sessions.
     #[serde(rename = "geoip", default, skip_serializing_if = "Option::is_none")]
     pub geoip: Option<GeoIPTableSnapshot>,
+    /// #19583: L7 DPI engine configuration (enable, packet/byte budget,
+    /// pending-appid mode, built-in protocol ID bindings, custom signatures).
+    #[serde(
+        rename = "dpi_config",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub dpi_config: Option<super::dpi::DpiConfigSnapshot>,
 }
 
 /// Default MTU floor for the slow-path TUN (#2408). The kernel creates a TUN

@@ -411,7 +411,61 @@ pub(crate) struct FilterTerm {
     pub(crate) routing_instance: Arc<str>,
     pub(crate) forwarding_class: Arc<str>,
     pub(crate) dscp_rewrite: Option<u8>,
+    /// #19583: L7 dynamic-application / application-category matcher. `None`
+    /// for ordinary L3/L4 filter terms (zero cost). When `Some`, fails closed
+    /// on unclassified/stateless packets (`dpi_app_id == 0`) — never silently
+    /// widening to match-all.
+    pub(crate) dynamic_app: Option<Arc<FilterDynamicAppMatch>>,
     pub(crate) counter: Arc<FilterTermCounter>,
+}
+
+/// #19583: L7 dynamic-application / category matcher carried on a firewall
+/// filter term. Raw snapshot tokens are compiled once against `DpiCatalog` via
+/// `FilterState::bind_dpi_catalog` so packet evaluation performs zero allocs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FilterDynamicAppMatch {
+    pub(crate) dynamic_applications: Vec<String>,
+    pub(crate) application_categories: Vec<String>,
+    pub(crate) compiled: crate::policy_dpi::CompiledDynamicAppMatch,
+}
+
+impl FilterDynamicAppMatch {
+    pub(crate) fn from_snapshot(apps: &[String], cats: &[String]) -> Option<Arc<Self>> {
+        if apps.is_empty() && cats.is_empty() {
+            return None;
+        }
+        Some(Arc::new(Self {
+            dynamic_applications: apps.to_vec(),
+            application_categories: cats.to_vec(),
+            compiled: crate::policy_dpi::CompiledDynamicAppMatch::default(),
+        }))
+    }
+}
+
+impl FilterDynamicAppMatch {
+    #[inline]
+    pub(crate) fn matches_ids(&self, app_id: u16, category_id: u16) -> bool {
+        if !self.compiled.compiled {
+            // Unbound term fails closed — never widens to match-all.
+            return false;
+        }
+        if self.compiled.has_app_constraint {
+            let app_ok = self.compiled.app_match_any
+                || (self.compiled.app_match_unknown && app_id == 0)
+                || (app_id != 0 && self.compiled.app_ids.contains(&app_id));
+            if !app_ok {
+                return false;
+            }
+        }
+        if self.compiled.has_cat_constraint {
+            let cat_ok = self.compiled.cat_match_any
+                || (category_id != 0 && self.compiled.cat_ids.contains(&category_id));
+            if !cat_ok {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 impl FilterTerm {
@@ -434,6 +488,9 @@ impl FilterTerm {
             // SessionKey), so filters with packet-length terms are
             // cache-sensitive (flow-cache declines, session hits re-evaluate).
             || self.packet_length_constrained
+            // #19583: L7 dynamic-application / category classification resolves
+            // mid-flow after initial packets, so flow-cache must decline.
+            || self.dynamic_app.is_some()
     }
 }
 
@@ -527,6 +584,11 @@ pub(crate) struct TermMatchExtra<'a> {
     /// #19584: active GeoIP lookup table guard reference, loaded once per
     /// filter evaluation ONLY when `filter.has_geo_match_terms` is true.
     pub(crate) geo: Option<&'a crate::geoip::GeoTable>,
+    /// #19583: session-resolved L7 DPI application ID (`0` when unclassified or
+    /// stateless — dynamic-application filter terms fail closed on `0`).
+    pub(crate) dpi_app_id: u16,
+    /// #19583: session-resolved L7 DPI category ID (`0` when unclassified).
+    pub(crate) dpi_category_id: u16,
 }
 
 // #7212/#11338/#12877 CONTRACT, stated here because this is where the next
@@ -571,6 +633,8 @@ impl<'a> TermMatchExtra<'a> {
             // #19585: packet_len is a Copy scalar (no frame borrow), preserved.
             packet_len: self.packet_len,
             geo: None,
+            dpi_app_id: self.dpi_app_id,
+            dpi_category_id: self.dpi_category_id,
         }
     }
 
@@ -1473,6 +1537,72 @@ pub(crate) struct FilterState {
 }
 
 impl FilterState {
+    /// #19583: compile all filter terms carrying `dynamic-application` or
+    /// `application-category` criteria against `catalog` once at snapshot build
+    /// time so packet evaluation performs zero heap allocations and fails closed
+    /// when DPI is disabled.
+    pub(crate) fn bind_dpi_catalog(&mut self, catalog: &crate::dpi::DpiCatalog) {
+        let any_dynamic = self
+            .filters
+            .values()
+            .any(|f| f.terms.iter().any(|t| t.dynamic_app.is_some()));
+        if !any_dynamic {
+            return;
+        }
+        let mut updated: rustc_hash::FxHashMap<String, Arc<Filter>> =
+            rustc_hash::FxHashMap::default();
+        for (key, filter) in &self.filters {
+            if !filter.terms.iter().any(|t| t.dynamic_app.is_some()) {
+                continue;
+            }
+            let mut cloned = (**filter).clone();
+            for term in &mut cloned.terms {
+                if let Some(ref mut dyn_arc) = term.dynamic_app {
+                    let compiled = if catalog.enabled {
+                        crate::policy_dpi::CompiledDynamicAppMatch::compile(
+                            &dyn_arc.dynamic_applications,
+                            &dyn_arc.application_categories,
+                            catalog,
+                        )
+                    } else {
+                        // DPI disabled -> keep `compiled = false` so the term
+                        // fails closed (never widens to match-all).
+                        crate::policy_dpi::CompiledDynamicAppMatch::default()
+                    };
+                    *dyn_arc = Arc::new(FilterDynamicAppMatch {
+                        dynamic_applications: dyn_arc.dynamic_applications.clone(),
+                        application_categories: dyn_arc.application_categories.clone(),
+                        compiled,
+                    });
+                }
+            }
+            updated.insert(key.clone(), Arc::new(cloned));
+        }
+        for (key, new_filter) in &updated {
+            self.filters.insert(key.clone(), Arc::clone(new_filter));
+        }
+        let rebind_map = |fast: &mut rustc_hash::FxHashMap<i32, Arc<Filter>>| {
+            for f in fast.values_mut() {
+                let qkey = format!("{}:{}", f.family, f.name);
+                if let Some(nf) = updated.get(&qkey) {
+                    *f = Arc::clone(nf);
+                }
+            }
+        };
+        rebind_map(&mut self.iface_filter_v4_fast);
+        rebind_map(&mut self.iface_filter_v6_fast);
+        rebind_map(&mut self.iface_filter_out_v4_fast);
+        rebind_map(&mut self.iface_filter_out_v6_fast);
+        for slot in [&mut self.lo0_filter_v4_fast, &mut self.lo0_filter_v6_fast] {
+            if let Some(f) = slot.as_mut() {
+                let qkey = format!("{}:{}", f.family, f.name);
+                if let Some(nf) = updated.get(&qkey) {
+                    *f = Arc::clone(nf);
+                }
+            }
+        }
+    }
+
     pub(crate) fn three_color_policer_statuses(
         &self,
     ) -> Vec<crate::protocol::ThreeColorPolicerStatus> {

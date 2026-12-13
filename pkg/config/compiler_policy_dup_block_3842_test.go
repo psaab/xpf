@@ -190,7 +190,7 @@ func TestPolicyDupMatchBlockUnsupportedLeafRejected_3842(t *testing.T) {
                     permit;
                 }
                 match {
-                    dynamic-application junos:FTP;
+                    url-category Enhanced_Search_Engines;
                 }
             }
         }
@@ -208,8 +208,8 @@ func TestPolicyDupMatchBlockUnsupportedLeafRejected_3842(t *testing.T) {
 			"want #3113 rejection (leaf silently dropped/widened — #3842)")
 	}
 	if !strings.Contains(err.Error(), "#3113") ||
-		!strings.Contains(err.Error(), "dynamic-application") {
-		t.Fatalf("error = %q, want #3113 dynamic-application rejection", err.Error())
+		!strings.Contains(err.Error(), "url-category") {
+		t.Fatalf("error = %q, want #3113 url-category rejection", err.Error())
 	}
 
 	// Lenient (load / peer-sync) path: the gate must WARN about the second
@@ -219,8 +219,8 @@ func TestPolicyDupMatchBlockUnsupportedLeafRejected_3842(t *testing.T) {
 	if lerr != nil {
 		t.Fatalf("lenient compile returned hard error (should warn + boot): %v", lerr)
 	}
-	if !containsSub(lc.Warnings, "dynamic-application") {
-		t.Fatalf("lenient warnings = %v, want a dynamic-application warning "+
+	if !containsSub(lc.Warnings, "url-category") {
+		t.Fatalf("lenient warnings = %v, want a url-category warning "+
 			"for the second match block", lc.Warnings)
 	}
 }

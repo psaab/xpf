@@ -1782,6 +1782,10 @@ fn build_filter_term(
         packet_lengths,
         packet_length_constrained,
         geo,
+        dynamic_app: crate::filter::FilterDynamicAppMatch::from_snapshot(
+            &snap.dynamic_applications,
+            &snap.application_categories,
+        ),
         action,
         // #14632: this term falls through (applies modifiers, continues to
         // the next term) ONLY on the authored `then next term` bit. Junos

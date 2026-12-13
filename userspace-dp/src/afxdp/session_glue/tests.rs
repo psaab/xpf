@@ -13483,6 +13483,7 @@ fn flush_session_deltas_without_binding_reaches_global_consumers() {
     let forwarding = ForwardingState::default();
 
     let delta = SessionDelta {
+            app_id: 0,
         provenance: crate::session::ExportProvenance::Incremental,
         kind: SessionDeltaKind::Close,
         key: key.clone(),
@@ -13881,6 +13882,7 @@ fn flush_session_deltas_rt_flow_app_id_tracks_redefinition_by_session_id_12191()
     metadata.log_session_init = true;
 
     let make_delta = |kind| SessionDelta {
+            app_id: 0,
         provenance: crate::session::ExportProvenance::Incremental,
         kind,
         key: key.clone(),
@@ -14080,6 +14082,7 @@ fn flush_session_deltas_session_close_reresolves_policy_id_after_reorder() {
     metadata.policy_counter = Some(bound_bee);
 
     let delta = SessionDelta {
+            app_id: 0,
         provenance: crate::session::ExportProvenance::Incremental,
         kind: SessionDeltaKind::Close,
         key: test_key(),
@@ -14207,6 +14210,7 @@ fn flush_session_deltas_event_stream_drop_latches_out_of_sync() {
     let event_stream = Some(handle.clone());
 
     let open = SessionDelta {
+            app_id: 0,
         provenance: crate::session::ExportProvenance::Incremental,
         kind: SessionDeltaKind::Open,
         key: key.clone(),
@@ -14293,6 +14297,7 @@ mod flush_tuple_gate_contention_13654 {
 
     fn close_delta(key: &SessionKey, session_id: u64, purge_retirement: bool) -> SessionDelta {
         SessionDelta {
+        app_id: 0,
             provenance: crate::session::ExportProvenance::Incremental,
             kind: SessionDeltaKind::Close,
             key: key.clone(),
@@ -14577,6 +14582,7 @@ fn flush_session_deltas_bulk_resync_event_stream_loss_does_not_rearm_14646() {
     let metadata = test_metadata();
 
     let mk = |bulk_resync: bool| SessionDelta {
+            app_id: 0,
         kind: SessionDeltaKind::Open,
         key: key.clone(),
         decision,
@@ -14686,6 +14692,7 @@ fn flush_session_deltas_suppresses_command_export_event_stream_echo_9630() {
         let mut metadata = metadata.clone();
         metadata.log_session_init = log_session_init;
         SessionDelta {
+            app_id: 0,
             kind: SessionDeltaKind::Open,
             key: key.clone(),
             decision,
@@ -14879,6 +14886,7 @@ fn flush_session_deltas_full_queue_send_is_bounded_and_latches_out_of_sync() {
     );
 
     let open = SessionDelta {
+            app_id: 0,
         provenance: crate::session::ExportProvenance::Incremental,
         kind: SessionDeltaKind::Open,
         key: key.clone(),
@@ -15015,6 +15023,7 @@ fn resync_export_aggregate_lossless_wait_is_bounded_below_heartbeat() {
     );
 
     let open = SessionDelta {
+            app_id: 0,
         provenance: crate::session::ExportProvenance::Incremental,
         kind: SessionDeltaKind::Open,
         key: key.clone(),
@@ -19112,6 +19121,7 @@ fn only_the_owner_rg_export_produces_a_bulk_resync_delta_8593() {
 
 fn delta_8593(key: &SessionKey, bulk_resync: bool) -> SessionDelta {
     SessionDelta {
+        app_id: 0,
         provenance: crate::session::ExportProvenance::Incremental,
         kind: SessionDeltaKind::Close,
         key: key.clone(),
@@ -20652,6 +20662,7 @@ fn flush_session_deltas_update_syncs_without_an_rt_flow_create_9412() {
     let mut metadata = test_metadata();
     metadata.log_session_init = true;
     let make_delta = |kind| SessionDelta {
+            app_id: 0,
         provenance: crate::session::ExportProvenance::Incremental,
         kind,
         key: key.clone(),
@@ -25793,6 +25804,7 @@ fn resync_and_promote_do_not_reemit_session_create_15126() {
     // CONTROL: a synthetic admission Open (the #9630/#9412 harness shape)
     // still emits CREATE — the gate must not blanket-suppress Opens.
     let admission = SessionDelta {
+            app_id: 0,
         provenance: crate::session::ExportProvenance::Incremental,
         kind: SessionDeltaKind::Open,
         key: key.clone(),

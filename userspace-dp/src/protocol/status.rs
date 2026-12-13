@@ -1576,4 +1576,11 @@ pub(crate) struct ProcessStatus {
     /// #19577: MPLS LFIB state and per-label / aggregate counters.
     #[serde(rename = "mpls", default, skip_serializing_if = "Option::is_none")]
     pub mpls: Option<crate::protocol::MplsStatusSnapshot>,
+    /// #19583: aggregated per-worker L7 DPI telemetry and per-protocol counts.
+    #[serde(
+        rename = "dpi_status",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub dpi_status: Option<DpiStatusSnapshot>,
 }

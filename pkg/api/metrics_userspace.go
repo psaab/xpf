@@ -74,6 +74,7 @@ func (c *xpfCollector) collectUserspaceStatus(ch chan<- prometheus.Metric, statu
 	c.emitUserspaceDynamicBufferMetrics(ch, status)
 	c.emitUserspaceStatus13280(ch, status)
 	c.emitUserspaceIoUring13292(ch, status)
+	c.emitUserspaceDPI19583(ch, status)
 	c.emitUserspaceEventStream(ch, status)
 	c.emitBindingActiveFlowCount(ch, status)
 	c.emitBindingFlowCacheEvictionsByArm(ch, status)

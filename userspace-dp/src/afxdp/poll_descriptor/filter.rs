@@ -1513,11 +1513,18 @@ pub(super) fn evaluate_input_filter_on_session_hit(
         // fall-through and terminating terms; running the ordinary counted
         // walk first would charge shared fall-through counters twice.
         // #16502: same (0,0) rule as the miss-path PBR walk (shared helper).
-        let extra = crate::filter::mark_ports_unknown_for_zero_flow(
+        let mut extra = crate::filter::mark_ports_unknown_for_zero_flow(
             term_match_extra_from_frame(frame, meta),
             flow.forward_key.src_port,
             flow.forward_key.dst_port,
         );
+        if forwarding.has_dpi {
+            let (dpi_app_id, _, _) = sessions.dpi_state_for(session_key);
+            if dpi_app_id != 0 {
+                extra.dpi_app_id = dpi_app_id;
+                extra.dpi_category_id = forwarding.dpi_catalog.category_id_for_app(dpi_app_id);
+            }
+        }
         if filter.affects_route_lookup
             && let Some(pbr) = crate::filter::evaluate_filter_ref_routing_instance_uncounted(
                 filter,

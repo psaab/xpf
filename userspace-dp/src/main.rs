@@ -19,6 +19,7 @@
 
 
 mod afxdp;
+mod dpi;
 mod event_stream;
 mod pktio;
 // #1219: fairness pure-fns — included here only for `cargo test` so
@@ -43,6 +44,7 @@ mod nat64;
 mod nptv6;
 mod policy;
 mod policy_geo;
+mod policy_dpi;
 mod prefix;
 mod prefix_set;
 mod screen;

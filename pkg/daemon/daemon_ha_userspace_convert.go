@@ -719,6 +719,9 @@ func userspaceSessionFromDeltaV4(delta dpuserspace.SessionDeltaInfo, zoneIDs map
 	val.AppTimeout = delta.AppTimeout
 	val.AppTimeoutLogStated = delta.AppTimeoutLogStated
 	val.PolicyRuleID = delta.PolicyRuleID
+	// #19583: propagate L7 DPI resolved AppID across HA session sync so
+	// standby peers retain L7 classification across failover.
+	val.AppID = config.AssignedAppID(delta.AppID)
 	// #7188: carry the helper's tunnel session-identity discriminator so the
 	// peer helper folds it back into the key it reconstructs. Opaque here.
 	// Protocol 47 has no L4 ports, so two RFC 2890 GRE tunnels between one pair
@@ -888,6 +891,9 @@ func userspaceSessionFromDeltaV6(delta dpuserspace.SessionDeltaInfo, zoneIDs map
 	val.AppTimeout = delta.AppTimeout
 	val.AppTimeoutLogStated = delta.AppTimeoutLogStated
 	val.PolicyRuleID = delta.PolicyRuleID
+	// #19583: propagate L7 DPI resolved AppID across HA session sync so
+	// standby peers retain L7 classification across failover.
+	val.AppID = config.AssignedAppID(delta.AppID)
 	// #4565: stamp the NAT64 translated pool SOURCE so the cluster wire + peer
 	// helper carry it, letting a peer-PROMOTED NAT64 session rebuild its reverse
 	// (v4->v6) BIB after failover. A resolved pool source marks a NAT64

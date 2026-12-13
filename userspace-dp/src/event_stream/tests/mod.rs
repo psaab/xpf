@@ -78,6 +78,7 @@ fn test_close_delta(kind: crate::session::SessionDeltaKind) -> crate::session::S
         SessionCounters, SessionDecision, SessionDelta, SessionKey, SessionMetadata, SessionOrigin,
     };
     SessionDelta {
+        app_id: 0,
         provenance: crate::session::ExportProvenance::Incremental,
         kind,
         key: SessionKey {

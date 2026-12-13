@@ -20,7 +20,13 @@ func (c *CLI) handleShowServices(args []string) error {
 		cmdtree.PrintTreeHelp("show services:", operationalTree, "show", "services")
 		return nil
 	}
-	switch args[0] {
+	target := args[0]
+	if resolved, err := resolveCommand(args[0], keysFromTree(operationalTree["show"].Children["services"].Children)); err == nil {
+		target = resolved
+	} else if strings.Contains(err.Error(), "ambiguous") {
+		return err
+	}
+	switch target {
 	case "rpm":
 		rest := args[1:]
 		if len(rest) > 0 && rest[0] == "probe-results" {
@@ -42,23 +48,31 @@ func (c *CLI) handleShowServices(args []string) error {
 		}
 		return c.showIPMonitoringStatus()
 	case "application-identification":
-		// #653: surface what xpf AppID actually does today vs the
-		// vSRX application-identification feature. Honest contract,
-		// not the catalog-completeness illusion. Per cmdtree the
-		// only valid leaf is `application-identification status`;
-		// reject anything else so typos surface as usage errors
-		// instead of being silently swallowed.
+		// #653/#19583: valid leaves are `status` and `statistics`; resolve
+		// unique prefixes and reject unknown or ambiguous targets.
 		rest := args[1:]
 		if len(rest) == 0 {
 			cmdtree.PrintTreeHelp("show services application-identification:",
 				operationalTree, "show", "services", "application-identification")
 			return nil
 		}
-		if rest[0] != "status" {
+		sub, err := resolveCommand(rest[0], []string{"status", "statistics"})
+		if err != nil {
+			if strings.Contains(err.Error(), "ambiguous") {
+				return err
+			}
 			return fmt.Errorf("unknown application-identification target: %s "+
-				"(expected `status`)", rest[0])
+				"(expected `status` or `statistics`)", rest[0])
 		}
-		return c.showApplicationIdentificationStatus()
+		switch sub {
+		case "status":
+			return c.showApplicationIdentificationStatus()
+		case "statistics":
+			return c.showApplicationIdentificationStatistics()
+		default:
+			return fmt.Errorf("unknown application-identification target: %s "+
+				"(expected `status` or `statistics`)", rest[0])
+		}
 	case "user-identification":
 		// #16078: only `user-identification status` is valid; reject
 		// anything else so typos surface instead of being swallowed.
@@ -175,6 +189,20 @@ func (c *CLI) showApplicationIdentificationStatus() error {
 	cfg := c.store.ActiveConfig()
 	var buf strings.Builder
 	appid.RenderStatus(&buf, cfg)
+	fmt.Print(buf.String())
+	return nil
+}
+
+// showApplicationIdentificationStatistics renders live L7 DPI counters via
+// the shared pkg/appid.RenderStatistics formatter (#19583).
+func (c *CLI) showApplicationIdentificationStatistics() error {
+	cfg := c.store.ActiveConfig()
+	var stats *appid.DPIStats
+	if st, err := c.userspaceDataplaneStatus(); err == nil && st.DPIStatus != nil {
+		stats = st.DPIStatus.ToAppIDStats()
+	}
+	var buf strings.Builder
+	appid.RenderStatistics(&buf, cfg, stats)
 	fmt.Print(buf.String())
 	return nil
 }

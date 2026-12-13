@@ -1347,6 +1347,14 @@ func compileExpanded(tree *ConfigTree, opts compileOpts) (*Config, error) {
 		// matching BuildJunosHostDenyProjection downstream.
 		cfg.Warnings = append(cfg.Warnings, validateJunosHostDirectDeliveryWarnings(cfg)...)
 	}
+	// #19583: validate `services application-identification` budgets, custom L7
+	// signatures, and dynamic-application / application-category policy & filter
+	// references (fail-closed on strict commit; warn on tolerant load).
+	if appIDWarns, err := validateServicesAppID(cfg, opts.tolerant); err != nil {
+		return nil, err
+	} else if len(appIDWarns) > 0 {
+		cfg.Warnings = append(cfg.Warnings, appIDWarns...)
+	}
 
 	// #1539: the structural invariant `cfg.System.DPDKDataplane = nil`
 	// was added on master (PR #1553) as a runtime safeguard against

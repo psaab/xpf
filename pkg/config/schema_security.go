@@ -350,9 +350,11 @@ func policyThenSchemaChildren() map[string]*schemaNode {
 			"log":   logNode(),
 			"count": {desc: "Count matching packets and bytes", children: nil},
 		}},
-		"reject": {desc: "Reject matching traffic (ICMP unreachable / TCP RST)", children: nil},
-		"log":    logNode(),
-		"count":  {desc: "Count matching packets and bytes", children: nil},
+		"reject":           {desc: "Reject matching traffic (ICMP unreachable / TCP RST)", children: nil},
+		"log":              logNode(),
+		"count":            {desc: "Count matching packets and bytes", children: nil},
+		"forwarding-class": {desc: "Assign CoS forwarding class for matching/L7-classified sessions (#19583)", args: 1, scalar: true, placeholder: "<forwarding-class>", children: nil},
+		"routing-instance": {desc: "Steer matching/L7-classified sessions into a PBR routing instance (#19583)", args: 1, scalar: true, placeholder: "<routing-instance>", children: nil},
 	}
 }
 
@@ -548,6 +550,8 @@ var schemaSecurity = &schemaNode{desc: "Security configuration", closedWorld: tr
 					"destination-asn":              {desc: "Match destination 32-bit Autonomous System Number", args: 1, multi: true, placeholder: "<asn>", children: nil, refuseNonLeafBlockChildren: true},
 					"source-asn-excluded":          {desc: "Match all sources except source-asn", children: nil},
 					"destination-asn-excluded":     {desc: "Match all destinations except destination-asn", children: nil},
+					"dynamic-application":          {desc: "L7 DPI dynamic application name (e.g. junos:TLS, junos:QUIC, custom app) (#19583)", args: 1, multi: true, placeholder: "<dynamic-application>", children: nil, refuseNonLeafBlockChildren: true},
+					"application-category":         {desc: "L7 DPI application category (e.g. web, streaming, database, tunneling) (#19583)", args: 1, multi: true, placeholder: "<category>", children: nil, refuseNonLeafBlockChildren: true},
 				}},
 				"then": {desc: "Action", children: policyThenSchemaChildren()},
 				// #3117: `scheduler-name <name>` binds a class-of-service
@@ -580,6 +584,8 @@ var schemaSecurity = &schemaNode{desc: "Security configuration", closedWorld: tr
 					"destination-address-excluded": {desc: "Match all destinations except destination-address", children: nil},
 					"application-excluded":         {desc: "Negate application match", children: nil},
 					"application":                  {desc: "Application", args: 1, multi: true, valueHint: ValueHintPolicyApp, placeholder: "<application>", children: nil, refuseNonLeafBlockChildren: true},
+					"dynamic-application":          {desc: "L7 DPI dynamic application name (e.g. junos:TLS, junos:QUIC, custom app) (#19583)", args: 1, multi: true, placeholder: "<dynamic-application>", children: nil, refuseNonLeafBlockChildren: true},
+					"application-category":         {desc: "L7 DPI application category (e.g. web, streaming, database, tunneling) (#19583)", args: 1, multi: true, placeholder: "<category>", children: nil, refuseNonLeafBlockChildren: true},
 					// #3148: a Junos global policy can carry optional
 					// from-zone/to-zone match context so one global policy
 					// applies to a chosen zone pair (or one wildcard side)

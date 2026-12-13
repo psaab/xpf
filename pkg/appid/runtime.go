@@ -202,6 +202,11 @@ func ResolveSessionNameWithIndex(appNames map[config.AssignedAppID]string, cfg *
 		if name := appNames[appID]; name != "" {
 			return name
 		}
+		if cfg != nil && cfg.Services.ApplicationIdentification {
+			if name := ResolveDPIAppName(cfg, appID); name != "" {
+				return name
+			}
+		}
 	}
 
 	// #3438 L1: when AppID is enabled the contract

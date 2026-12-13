@@ -1188,6 +1188,8 @@ type effectiveTermProjection15997 struct {
 	DestPortsExcept               []string
 	ICMPTypes                     []int
 	ICMPCodes                     []int
+	DynamicApplications           []string
+	ApplicationCategories         []string
 	UnknownICMPTypes              []string
 	UnknownICMPCodes              []string
 	UnknownPorts                  []string
@@ -1244,6 +1246,7 @@ func projectTerm15997(t *FirewallFilterTerm) effectiveTermProjection15997 {
 		DSCPs: t.DSCPs, Protocols: t.Protocols, DestinationPorts: t.DestinationPorts,
 		SourcePorts: t.SourcePorts, SourcePortsExcept: t.SourcePortsExcept, DestPortsExcept: t.DestPortsExcept,
 		ICMPTypes: t.ICMPTypes, ICMPCodes: t.ICMPCodes,
+		DynamicApplications: t.DynamicApplications, ApplicationCategories: t.ApplicationCategories,
 		UnknownICMPTypes: t.UnknownICMPTypes, UnknownICMPCodes: t.UnknownICMPCodes, UnknownPorts: t.UnknownPorts,
 		UnknownAddresses: t.UnknownAddresses, PacketLengths: t.PacketLengths, UnknownPacketLengths: t.UnknownPacketLengths,
 		TCPFlags: t.TCPFlags, IsFragment: t.IsFragment,
@@ -2344,6 +2347,10 @@ func compileFilterFrom(node *Node, term *FirewallFilterTerm, family string, rang
 				(family == "inet6" && child.Name() == "protocol") {
 				term.CrossFamilyMatchSpellings = append(term.CrossFamilyMatchSpellings, child.Name())
 			}
+		case "dynamic-application":
+			term.DynamicApplications = append(term.DynamicApplications, firewallMatchValues(child)...)
+		case "application-category":
+			term.ApplicationCategories = append(term.ApplicationCategories, firewallMatchValues(child)...)
 		case "source-address":
 			// Multi-value (#2419/#2545): read the bracket/flat-set and
 			// hierarchical-block shapes. #11334: literal-address `except` is
@@ -2930,6 +2937,8 @@ func cloneFirewallFilter16001(f *FirewallFilter) *FirewallFilter {
 			ct.DestPortsExcept = append([]string(nil), t.DestPortsExcept...)
 			ct.ICMPTypes = append([]int(nil), t.ICMPTypes...)
 			ct.ICMPCodes = append([]int(nil), t.ICMPCodes...)
+			ct.DynamicApplications = append([]string(nil), t.DynamicApplications...)
+			ct.ApplicationCategories = append([]string(nil), t.ApplicationCategories...)
 			ct.UnknownICMPTypes = append([]string(nil), t.UnknownICMPTypes...)
 			ct.UnknownICMPCodes = append([]string(nil), t.UnknownICMPCodes...)
 			ct.UnknownPorts = append([]string(nil), t.UnknownPorts...)

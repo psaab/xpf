@@ -101,6 +101,7 @@ var collectorDescFamilies = []collectorDescFamily{
 	{name: "userspacesession", init: (*xpfCollector).initUserspaceSessionDescriptors, fields: collectorDescUserspaceSession},
 	{name: "userspacestatus13280", init: (*xpfCollector).initUserspaceStatus13280Descriptors, fields: collectorDescUserspaceStatus13280},
 	{name: "userspaceiouring13292", init: (*xpfCollector).initUserspaceIoUring13292Descriptors, fields: collectorDescUserspaceIoUring13292},
+	{name: "userspacedpi19583", init: (*xpfCollector).initUserspaceDPI19583Descriptors, fields: collectorDescUserspaceDPI19583},
 	{name: "userspacemapssync13300", init: (*xpfCollector).initUserspaceMapsSync13300Descriptors, fields: collectorDescUserspaceMapsSync13300},
 	{name: "userspacedrops", init: (*xpfCollector).initUserspaceDropsDescriptors, fields: collectorDescUserspaceDrops},
 	{name: "userspacenptv6", init: (*xpfCollector).initUserspaceNptv6Descriptors, fields: collectorDescUserspaceNptv6},
@@ -649,6 +650,18 @@ var collectorDescUserspaceIoUring13292 = []int{
 	xpfCollectorDescFieldIndex("userspaceIoUringActive"),
 	xpfCollectorDescFieldIndex("userspaceIoUringRetainedBuffers"),
 	xpfCollectorDescFieldIndex("userspaceIoUringRetainedBytes"),
+}
+
+// initUserspaceDPI19583Descriptors (metrics_descriptors_userspace_dpi_19583.go).
+var collectorDescUserspaceDPI19583 = []int{
+	xpfCollectorDescFieldIndex("userspaceDPIEnabled"),
+	xpfCollectorDescFieldIndex("userspaceDPIPacketsInspected"),
+	xpfCollectorDescFieldIndex("userspaceDPIBytesInspected"),
+	xpfCollectorDescFieldIndex("userspaceDPIFlowsClassified"),
+	xpfCollectorDescFieldIndex("userspaceDPIFlowsBypassed"),
+	xpfCollectorDescFieldIndex("userspaceDPILateBindingDenies"),
+	xpfCollectorDescFieldIndex("userspaceDPICustomHits"),
+	xpfCollectorDescFieldIndex("userspaceDPIProtocolFlows"),
 }
 
 // initUserspaceMapsSync13300Descriptors (metrics_descriptors_userspace_maps_sync_13300.go).

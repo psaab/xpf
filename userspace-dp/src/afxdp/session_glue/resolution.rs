@@ -440,7 +440,7 @@ target: IpAddr,) -> Option<u64> {
     super::forwarding::leak_incarnation_for_resolution(forwarding, target, source_table)
 }
 
-pub(super) fn lookup_forwarding_resolution_for_session_with_cache(forwarding: &ForwardingState,
+pub(in crate::afxdp) fn lookup_forwarding_resolution_for_session_with_cache(forwarding: &ForwardingState,
 dynamic_neighbors: &Arc<ShardedNeighborMap>,
 flow: &SessionFlow,
 decision: SessionDecision,

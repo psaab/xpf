@@ -80,6 +80,7 @@ fn make_delta(
     session_id: u64,
 ) -> SessionDelta {
     SessionDelta {
+        app_id: 0,
         provenance: crate::session::ExportProvenance::Incremental,
         kind,
         key,

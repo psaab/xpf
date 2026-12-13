@@ -361,6 +361,7 @@ func buildSnapshotWithSchedulerStateAndNATCountersAndFailClosedProvider(cfg *con
 	// configuration — never from snap.TunnelEndpoints, which drop a tunnel whose
 	// netdev is absent. See ConfigSnapshot.WgSteeredListenPorts.
 	_, snap.WgSteeredListenPorts, _ = config.SplitSteeredPorts(config.SteeredWireGuardListenPorts(cfg))
+	snap.DPIConfig = buildDPIConfigSnapshot(cfg)
 	snap.xfrmDumpFailed = xfrmDumpFailed
 	snap.builtRouteOverlay = cloneRouteOverlay(routeOverlay)
 	snap.zoneIDCollisions = quarantineCollidingZones(snap)

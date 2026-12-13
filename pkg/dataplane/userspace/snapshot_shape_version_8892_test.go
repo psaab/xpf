@@ -260,7 +260,7 @@ func shapeDigest8892(t *testing.T) (string, int) {
 // refuse every snapshot in exchange for nothing. The golden below moved to the
 // #9984-merge digest; ProtocolVersion was 24 until #10018's lease-wire bump.
 const (
-	snapshotShapeGolden8892 = "c107be6528215f91dd2b38db8592f6807ccfc35634050a0bde346ebc8fce1a49"
+	snapshotShapeGolden8892 = "63e3d0274ea8b9535429b06752961575719e3b380c5ae7194a04c42541773eb5"
 	// v13 BUMPED (issue 9412) against the SAME digest. The TCP close class
 	// crosses the HA session-sync path, and the old behaviour is the defect it
 	// fixes, so the v9 rule requires the bump. The session-sync messages are not
@@ -759,7 +759,13 @@ const (
 	// v84 -> v85 (#19577): native MPLS label switching adds InterfaceSnapshot.FamilyMPLS,
 	// ConfigSnapshot.MPLS (MplsConfigSnapshot with LFIB + prefix-bound imposition routes),
 	// and ProcessStatus.MPLS.
-	snapshotShapeVersion8892 = 85
+	//
+	// v85 -> v86 (#19583): ConfigSnapshot adds `dpi_config` (`DPIConfig`) and
+	// PolicyRuleSnapshot / FirewallTermSnapshot add `dynamic_applications`,
+	// `application_categories`, `cos_forwarding_class`, `pbr_routing_instance`.
+	// Exact equality fences v85 helpers that would ignore dynamic-application
+	// policy criteria. ProtocolVersion and golden move together (85 -> 86).
+	snapshotShapeVersion8892 = 86
 )
 
 func TestSnapshotShapeIsPinnedToProtocolVersion8892(t *testing.T) {

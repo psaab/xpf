@@ -437,6 +437,22 @@ pub(crate) struct FirewallTermSnapshot {
     pub source_asns_except: Vec<u32>,
     #[serde(rename = "destination_asns_except", default, skip_serializing_if = "Vec::is_empty")]
     pub destination_asns_except: Vec<u32>,
+    /// #19583: L7 dynamic-application match list (`from dynamic-application`).
+    #[serde(
+        rename = "dynamic_applications",
+        default,
+        deserialize_with = "crate::protocol::null_tolerant_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub dynamic_applications: Vec<String>,
+    /// #19583: L7 application-category match list (`from application-category`).
+    #[serde(
+        rename = "application_categories",
+        default,
+        deserialize_with = "crate::protocol::null_tolerant_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub application_categories: Vec<String>,
 }
 
 // FlexMatchSnapshot mirrors the Go FlexMatchSnapshot wire form (#3077): the
@@ -636,6 +652,36 @@ pub(crate) struct PolicyRuleSnapshot {
         skip_serializing_if = "crate::protocol::bool_is_false"
     )]
     pub destination_asn_excluded: bool,
+    /// #19583: L7 dynamic-application match list (`match dynamic-application`).
+    #[serde(
+        rename = "dynamic_applications",
+        default,
+        deserialize_with = "crate::protocol::null_tolerant_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub dynamic_applications: Vec<String>,
+    /// #19583: L7 application-category match list (`match application-category`).
+    #[serde(
+        rename = "application_categories",
+        default,
+        deserialize_with = "crate::protocol::null_tolerant_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub application_categories: Vec<String>,
+    /// #19583: optional late-binding CoS forwarding-class override.
+    #[serde(
+        rename = "cos_forwarding_class",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub cos_forwarding_class: String,
+    /// #19583: optional late-binding PBR routing-instance steering target.
+    #[serde(
+        rename = "pbr_routing_instance",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub pbr_routing_instance: String,
 }
 
 /// #19584: wire DTO for one CIDR -> ISO 3166-1 alpha-2 country mapping.

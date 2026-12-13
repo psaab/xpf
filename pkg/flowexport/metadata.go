@@ -6,6 +6,21 @@ import (
 	"time"
 )
 
+// IPFIXApplicationEnginePANAL7 is the IANA RFC 6759 Classification Engine ID
+// for PANA-L7 (13) used to encode 4-byte IPFIX applicationId (IE 95) values
+// from xpf's 16-bit L7/L4 AppID selector (#19583).
+const IPFIXApplicationEnginePANAL7 uint8 = 13
+
+// EncodeIPFIXApplicationID encodes a non-zero xpf AppID into the 4-byte
+// RFC 6759 applicationId (IE 95) format: byte 0 = Classification Engine ID 13
+// (PANA-L7), bytes 1..3 = 24-bit Selector ID. Returns 0 when appID is 0.
+func EncodeIPFIXApplicationID(appID uint16) uint32 {
+	if appID == 0 {
+		return 0
+	}
+	return (uint32(IPFIXApplicationEnginePANAL7) << 24) | uint32(appID)
+}
+
 // InterfaceNameMapping pairs an interface SNMP ifIndex (IE 10) with its
 // human-readable name (IE 82) for IPFIX Options Data Records (#19588).
 type InterfaceNameMapping struct {

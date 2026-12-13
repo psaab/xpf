@@ -115,8 +115,10 @@ security nat destination pool xpfarg port	UNCLASSIFIED
 security nat nat64 rule-set xpfarg match source-address-name	UNCLASSIFIED
 security nat nat64 rule-set xpfarg match source-address	UNCLASSIFIED
 security policies from-zone xpfarg xpfarg xpfarg policy xpfarg match application	UNCLASSIFIED
+security policies from-zone xpfarg xpfarg xpfarg policy xpfarg match application-category	UNCLASSIFIED
 security policies from-zone xpfarg xpfarg xpfarg policy xpfarg match destination-address-excluded	UNCLASSIFIED
 security policies from-zone xpfarg xpfarg xpfarg policy xpfarg match destination-address	UNCLASSIFIED
+security policies from-zone xpfarg xpfarg xpfarg policy xpfarg match dynamic-application	UNCLASSIFIED
 security policies from-zone xpfarg xpfarg xpfarg policy xpfarg match source-address-excluded	UNCLASSIFIED
 security policies from-zone xpfarg xpfarg xpfarg policy xpfarg match source-address	UNCLASSIFIED
 security policies from-zone xpfarg xpfarg xpfarg policy xpfarg scheduler-name	UNCLASSIFIED
@@ -125,8 +127,10 @@ security policies from-zone xpfarg xpfarg xpfarg policy xpfarg then deny log	UNC
 security policies from-zone xpfarg xpfarg xpfarg policy xpfarg then permit	UNCLASSIFIED
 security policies from-zone xpfarg xpfarg xpfarg policy xpfarg then reject	UNCLASSIFIED
 security policies global policy xpfarg match application	UNCLASSIFIED
+security policies global policy xpfarg match application-category	UNCLASSIFIED
 security policies global policy xpfarg match destination-address-excluded	UNCLASSIFIED
 security policies global policy xpfarg match destination-address	UNCLASSIFIED
+security policies global policy xpfarg match dynamic-application	UNCLASSIFIED
 security policies global policy xpfarg match from-zone	UNCLASSIFIED
 security policies global policy xpfarg match source-address-excluded	UNCLASSIFIED
 security policies global policy xpfarg match source-address	UNCLASSIFIED

@@ -4,7 +4,9 @@ import "fmt"
 
 // compiler_policy_match.go carries the #3113 reject-at-commit gate for a
 // security-policy `match` clause that carries an UNSUPPORTED vSRX match
-// leaf (e.g. `dynamic-application`, `url-category`, `source-identity`).
+// leaf (e.g. `url-category`, `source-identity`, `dynamic-application-group`).
+// Note: `dynamic-application` and `application-category` are supported L7 DPI
+// match criteria as of #19583.
 //
 // The defect: Junos SRX security policies match traffic with a rich set
 // of `match` criteria — beyond the L3/L4 set xpf enforces, vSRX accepts
@@ -85,6 +87,8 @@ var supportedPolicyMatchLeaves = map[string]bool{
 	"destination-asn":              true,
 	"source-asn-excluded":          true,
 	"destination-asn-excluded":     true,
+	"dynamic-application":          true,
+	"application-category":         true,
 }
 
 // globalOnlyPolicyMatchLeaves are `match` leaves the compiler enforces ONLY
@@ -123,7 +127,6 @@ var globalOnlyPolicyMatchLeaves = map[string]bool{
 // child would be. Keep in lockstep with the vSRX match dimensions xpf does
 // not yet enforce.
 var unsupportedPolicyMatchLeaves = map[string]bool{
-	"dynamic-application":       true,
 	"url-category":              true,
 	"source-identity":           true,
 	"dynamic-application-group": true, // #11078: Junos sibling of dynamic-application

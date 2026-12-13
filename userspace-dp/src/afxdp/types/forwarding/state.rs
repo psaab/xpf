@@ -607,6 +607,11 @@ pub(in crate::afxdp) struct ForwardingState {
     /// name. Empty when the Go snapshot carries no catalog (AppID disabled or
     /// an old Go binary) — sessions then keep app_id 0 (unknown).
     pub(in crate::afxdp) app_catalog: AppCatalog,
+    /// #19583: inline fast-path gate mirroring `dpi_catalog.enabled` so disabled
+    /// deployments pay a single inline boolean check with zero `Arc` chase.
+    pub(in crate::afxdp) has_dpi: bool,
+    /// #19583: immutable `ArcSwap`-published L7 DPI signature & budget catalog.
+    pub(in crate::afxdp) dpi_catalog: Arc<crate::dpi::DpiCatalog>,
     pub(in crate::afxdp) session_timeouts: crate::session::SessionTimeouts,
     /// `security flow tcp-session no-syn-check`, controls transit session-miss
     /// admission. Strict mode wins if both flags are set.

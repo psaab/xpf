@@ -2105,6 +2105,7 @@ fn t7_phase2_primary_lazy_split_rss_and_aba_18792() {
         .map(|(i, q)| (i as u32, Arc::clone(q)))
         .collect();
     let close_delta_a = crate::session::SessionDelta {
+            app_id: 0,
         provenance: crate::session::ExportProvenance::Incremental,
         kind: crate::session::SessionDeltaKind::Close,
         key: key_a.clone(),
@@ -2237,6 +2238,7 @@ fn t7_phase2_primary_lazy_split_rss_and_aba_18792() {
         "premise (Seat 2 B1): reap_expired_sessions cleared W0's bit before Close flush"
     );
     let exp_close_delta = crate::session::SessionDelta {
+            app_id: 0,
         provenance: crate::session::ExportProvenance::Incremental,
         kind: crate::session::SessionDeltaKind::Close,
         key: exp_key.clone(),
@@ -2320,6 +2322,7 @@ fn t7_phase2_primary_lazy_split_rss_and_aba_18792() {
         &split_close_rev,
     );
     let close_delta_split = crate::session::SessionDelta {
+            app_id: 0,
         provenance: crate::session::ExportProvenance::Incremental,
         kind: crate::session::SessionDeltaKind::Close,
         key: split_close_key.clone(),
@@ -3095,6 +3098,7 @@ fn t7_phase2_primary_lazy_split_rss_and_aba_18792() {
     );
     // W0 closes B BEFORE W1 drains UpsertSynced(B):
     let b2_close = crate::session::SessionDelta {
+            app_id: 0,
         provenance: crate::session::ExportProvenance::Incremental,
         kind: crate::session::SessionDeltaKind::Close,
         key: b2_key.clone(),

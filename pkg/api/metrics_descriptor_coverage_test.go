@@ -271,7 +271,18 @@ func populatedCoverageStatus() dpuserspace.ProcessStatus {
 		SessionTableEntries: 12,
 		MaxSessions:         1000,
 		FlowCacheCapacity:   4096,
-		CoSInterfaces:       []dpuserspace.CoSInterfaceStatus{cosIface},
+		DPIStatus: &dpuserspace.DpiStatusSnapshot{
+			Enabled:                true,
+			Backend:                "pure-rust",
+			PacketsInspected:       16,
+			BytesInspected:         4096,
+			FlowsClassified:        2,
+			FlowsBypassedFinalized: 10,
+			LateBindingDenies:      1,
+			CustomSignatureHits:    1,
+			ProtocolFlows:          map[string]uint64{"tls": 2},
+		},
+		CoSInterfaces: []dpuserspace.CoSInterfaceStatus{cosIface},
 		// #1865: one populated WG tunnel row so emitWireguardTelemetry's
 		// whole descriptor family is exercised by the canary (the
 		// zone/policy lesson at the top of this file: families that

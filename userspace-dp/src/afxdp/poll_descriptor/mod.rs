@@ -37,6 +37,7 @@
 mod cookie_reply;
 #[cfg(any(test, feature = "debug-log"))]
 mod debug_log_throttle;
+mod dpi_hook;
 mod embedded_icmp;
 #[cfg(test)]
 pub(in crate::afxdp) use embedded_icmp::restamp_embedded_fabric_redirect;
@@ -3187,6 +3188,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // reply repair (and, on the new-flow path, persist a
                 // rolled-back SNAT tuple) until cache invalidation.
                 let mut flow_cache_install_failed = false;
+                // #19583: late-binding L7 DPI CoS overrides `(cos_queue_id, dscp_rewrite)`.
+                let mut dpi_cos_override: (Option<u8>, Option<u8>) = (None, None);
                 // #2218: the matched pre-routing DNAT/static-DNAT rule's
                 // per-rule hit counter, hoisted to the outer (post-resolution)
                 // scope so BOTH the inner miss-block install sites (LocalMiss,
@@ -3944,6 +3947,154 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 resolved.source_nat_static,
                                 state,
                             );
+                        }
+                        if worker_ctx.forwarding.has_dpi {
+                            let dpi_disp = dpi_hook::inspect_session_packet_dpi(
+                                sessions,
+                                worker_ctx.forwarding,
+                                worker_ctx.dynamic_neighbors,
+                                worker_ctx.ha_state,
+                                conntrack_v4_fd,
+                                conntrack_v6_fd,
+                                &resolved.key,
+                                flow,
+                                resolved.decision,
+                                &resolved.metadata,
+                                resolved.session_id,
+                                packet_frame,
+                                meta,
+                                now_ns,
+                                now_secs,
+                                false,
+                            );
+                            match dpi_disp {
+                                dpi_hook::DpiHookDisposition::Continue {
+                                    cos_queue_id,
+                                    dscp_rewrite,
+                                } => {
+                                    dpi_cos_override = (cos_queue_id, dscp_rewrite);
+                                    if cos_queue_id.is_some() || dscp_rewrite.is_some() {
+                                        flow_cache_install_failed = true;
+                                    }
+                                }
+                                dpi_hook::DpiHookDisposition::Pending => {
+                                    flow_cache_install_failed = true;
+                                }
+                                dpi_hook::DpiHookDisposition::Steer {
+                                    cos_queue_id,
+                                    dscp_rewrite,
+                                    pbr_override,
+                                } => {
+                                    dpi_cos_override = (cos_queue_id, dscp_rewrite);
+                                    if let Some((new_res, tbl_domain, tbl_check)) = pbr_override {
+                                        let canonical = dpi_hook::canonical_forward_dpi_context(
+                                            &resolved.key,
+                                            resolved.decision,
+                                            &resolved.metadata,
+                                        );
+                                        sessions.update_decision_for_dpi_pbr(
+                                            &canonical.forward_key,
+                                            new_res,
+                                            tbl_domain,
+                                            tbl_check,
+                                        );
+                                        if !resolved.metadata.is_reverse {
+                                            resolved.decision.resolution = new_res;
+                                            resolved.decision.install_table_domain = tbl_domain;
+                                            resolved.decision.install_table_check = tbl_check;
+                                        }
+                                        collect_revoked_flow_cache_keys(
+                                            &resolved.key,
+                                            &canonical.forward_key,
+                                            resolved.decision.nat,
+                                            &mut binding.scratch.scratch_filter_revoked_keys,
+                                        );
+                                    }
+                                    flow_cache_install_failed = true;
+                                }
+                                dpi_hook::DpiHookDisposition::Deny { policy_id, app_id }
+                                | dpi_hook::DpiHookDisposition::Reject { policy_id, app_id } => {
+                                    let is_reject = matches!(
+                                        dpi_disp,
+                                        dpi_hook::DpiHookDisposition::Reject { .. }
+                                    );
+                                    let action = if is_reject {
+                                        PolicyAction::Reject
+                                    } else {
+                                        PolicyAction::Deny
+                                    };
+                                    let canonical = dpi_hook::canonical_forward_dpi_context(
+                                        &resolved.key,
+                                        resolved.decision,
+                                        &resolved.metadata,
+                                    );
+                                    let owner_rg_id = owner_rg_for_resolution(
+                                        worker_ctx.forwarding,
+                                        resolved.decision.resolution,
+                                    );
+                                    deny_reply_and_emit(
+                                        &mut binding.tx_pipeline,
+                                        worker_ctx.forwarding,
+                                        worker_ctx.event_stream,
+                                        binding.ifindex,
+                                        packet_frame,
+                                        meta,
+                                        flow,
+                                        telemetry.counters,
+                                        &resolved.decision.nat,
+                                        canonical.from_zone_id,
+                                        canonical.to_zone_id,
+                                        owner_rg_id,
+                                        policy_id,
+                                        action,
+                                        app_id,
+                                        now_ns,
+                                    );
+                                    telemetry.counters.cold().policy_denied_packets += 1;
+                                    sessions.dpi.remove_session(resolved.session_id);
+                                    if may_revoke {
+                                        delete_terminal_filtered_session(
+                                            sessions,
+                                            binding.bpf_maps.session_map.handle(),
+                                            crate::afxdp::session_glue::SharedSessionRefs {
+                                                sessions: worker_ctx.shared_sessions,
+                                                nat_sessions: worker_ctx.shared_nat_sessions,
+                                                forward_wire_sessions: worker_ctx
+                                                    .shared_forward_wire_sessions,
+                                                owner_rg_indexes: &worker_ctx
+                                                    .shared_owner_rg_indexes,
+                                                peer_worker_commands: worker_ctx
+                                                    .peer_worker_commands,
+                                                worker_commands_by_id: worker_ctx
+                                                    .worker_commands_by_id,
+                                                conntrack:
+                                                    crate::afxdp::session_glue::ConntrackFds {
+                                                        v4: conntrack_v4_fd,
+                                                        v6: conntrack_v6_fd,
+                                                    },
+                                                tick: crate::afxdp::session_glue::Tick::from_ns(
+                                                    now_ns,
+                                                ),
+                                            },
+                                            worker_ctx.forwarding,
+                                            &resolved.key,
+                                            resolved.decision,
+                                            &resolved.metadata,
+                                            resolved.origin,
+                                            worker_id,
+                                        );
+                                        collect_revoked_flow_cache_keys(
+                                            &resolved.key,
+                                            &canonical.forward_key,
+                                            resolved.decision.nat,
+                                            &mut binding.scratch.scratch_filter_revoked_keys,
+                                        );
+                                    }
+                                    dbg_count!(telemetry.dbg.policy_deny += 1);
+                                    binding.scratch.scratch_recycle.push(desc.addr);
+                                    continue;
+                                }
+                            }
                         }
                         if let Some(debug) = debug.as_mut() {
                             debug.from_zone = Some(resolved.metadata.ingress_zone);
@@ -9131,6 +9282,158 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         telemetry.counters.session_creates += created;
                                         dbg_count!(telemetry.dbg.session_create += created);
                                     }
+                                    // #19583: run L7 DPI on session-miss Packet 1
+                                    // (UDP QUIC Initial / DNS / WireGuard / NTP)
+                                    // and suppress flow-cache seeding whenever
+                                    // classification is still Pending.
+                                    if worker_ctx.forwarding.has_dpi && forward_installed {
+                                        if policy_result.pending_appid {
+                                            sessions.mark_dpi_pending_appid(&flow.forward_key);
+                                        }
+                                        let miss_sid = forward_install_info
+                                            .expect("installed forward session info")
+                                            .session_id;
+                                        let miss_meta = sessions
+                                            .entry_with_origin(&flow.forward_key)
+                                            .map(|(_, md, _)| md);
+                                        if let Some(miss_meta) = miss_meta {
+                                            let dpi_disp = dpi_hook::inspect_session_packet_dpi(
+                                                sessions,
+                                                worker_ctx.forwarding,
+                                                worker_ctx.dynamic_neighbors,
+                                                worker_ctx.ha_state,
+                                                conntrack_v4_fd,
+                                                conntrack_v6_fd,
+                                                &flow.forward_key,
+                                                flow,
+                                                decision,
+                                                &miss_meta,
+                                                miss_sid,
+                                                packet_frame,
+                                                meta,
+                                                now_ns,
+                                                now_secs,
+                                                policy_result.pending_appid,
+                                            );
+                                            match dpi_disp {
+                                                dpi_hook::DpiHookDisposition::Continue {
+                                                    cos_queue_id,
+                                                    dscp_rewrite,
+                                                } => {
+                                                    dpi_cos_override = (cos_queue_id, dscp_rewrite);
+                                                    if cos_queue_id.is_some()
+                                                        || dscp_rewrite.is_some()
+                                                    {
+                                                        flow_cache_install_failed = true;
+                                                    }
+                                                }
+                                                dpi_hook::DpiHookDisposition::Pending => {
+                                                    flow_cache_install_failed = true;
+                                                }
+                                                dpi_hook::DpiHookDisposition::Steer {
+                                                    cos_queue_id,
+                                                    dscp_rewrite,
+                                                    pbr_override,
+                                                } => {
+                                                    dpi_cos_override = (cos_queue_id, dscp_rewrite);
+                                                    if let Some((new_res, tbl_domain, tbl_check)) =
+                                                        pbr_override
+                                                    {
+                                                        sessions.update_decision_for_dpi_pbr(
+                                                            &flow.forward_key,
+                                                            new_res,
+                                                            tbl_domain,
+                                                            tbl_check,
+                                                        );
+                                                        decision.resolution = new_res;
+                                                        decision.install_table_domain = tbl_domain;
+                                                        decision.install_table_check = tbl_check;
+                                                    }
+                                                    flow_cache_install_failed = true;
+                                                }
+                                                dpi_hook::DpiHookDisposition::Deny {
+                                                    policy_id,
+                                                    app_id,
+                                                }
+                                                | dpi_hook::DpiHookDisposition::Reject {
+                                                    policy_id,
+                                                    app_id,
+                                                } => {
+                                                    let action = if matches!(
+                                                        dpi_disp,
+                                                        dpi_hook::DpiHookDisposition::Reject { .. }
+                                                    ) {
+                                                        PolicyAction::Reject
+                                                    } else {
+                                                        PolicyAction::Deny
+                                                    };
+                                                    deny_reply_and_emit(
+                                                        &mut binding.tx_pipeline,
+                                                        worker_ctx.forwarding,
+                                                        worker_ctx.event_stream,
+                                                        binding.ifindex,
+                                                        packet_frame,
+                                                        meta,
+                                                        flow,
+                                                        telemetry.counters,
+                                                        &decision.nat,
+                                                        from_zone_id,
+                                                        to_zone_id,
+                                                        owner_rg_id,
+                                                        policy_id,
+                                                        action,
+                                                        app_id,
+                                                        now_ns,
+                                                    );
+                                                    telemetry.counters.cold().policy_denied_packets +=
+                                                        1;
+                                                    sessions.dpi.remove_session(miss_sid);
+                                                    delete_terminal_filtered_session(
+                                                        sessions,
+                                                        binding.bpf_maps.session_map.handle(),
+                                                        crate::afxdp::session_glue::SharedSessionRefs {
+                                                            sessions: worker_ctx.shared_sessions,
+                                                            nat_sessions: worker_ctx
+                                                                .shared_nat_sessions,
+                                                            forward_wire_sessions: worker_ctx
+                                                                .shared_forward_wire_sessions,
+                                                            owner_rg_indexes: &worker_ctx
+                                                                .shared_owner_rg_indexes,
+                                                            peer_worker_commands: worker_ctx
+                                                                .peer_worker_commands,
+                                                            worker_commands_by_id: worker_ctx
+                                                                .worker_commands_by_id,
+                                                            conntrack:
+                                                                crate::afxdp::session_glue::ConntrackFds {
+                                                                    v4: conntrack_v4_fd,
+                                                                    v6: conntrack_v6_fd,
+                                                                },
+                                                            tick: crate::afxdp::session_glue::Tick::from_ns(
+                                                                now_ns,
+                                                            ),
+                                                        },
+                                                        worker_ctx.forwarding,
+                                                        &flow.forward_key,
+                                                        decision,
+                                                        &miss_meta,
+                                                        SessionOrigin::ForwardFlow,
+                                                        worker_id,
+                                                    );
+                                                    collect_revoked_flow_cache_keys(
+                                                        &flow.forward_key,
+                                                        &flow.forward_key,
+                                                        decision.nat,
+                                                        &mut binding
+                                                            .scratch
+                                                            .scratch_filter_revoked_keys,
+                                                    );
+                                                    dbg_count!(telemetry.dbg.policy_deny += 1);
+                                                    binding.scratch.scratch_recycle.push(desc.addr);
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             } else {
                                 // #2089/#11304/#3615: enqueue an explicit reject
@@ -12141,6 +12444,12 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             }
                         }
                         let request_target_binding_index = request.target_binding_index;
+                        if let Some(q) = dpi_cos_override.0 {
+                            request.cos_queue_id = Some(q);
+                        }
+                        if let Some(d) = dpi_cos_override.1 {
+                            request.dscp_rewrite = Some(d);
+                        }
                         request.overlap_admissions = overlap_admission_9950.take();
                         binding.scratch.scratch_forwards.push(request);
                         recycle_now = false;

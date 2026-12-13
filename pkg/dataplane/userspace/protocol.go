@@ -564,7 +564,6 @@ const (
 	// A v82 helper ignores packet_lengths (widening a discard/reject term to
 	// match all packet lengths) and ignores pps_limit/burst_packets (failing a
 	// PPS policer closed as 0-rate), so exact equality must fence v82.
-	//
 	// v83 -> v84 (#19584): adds GeoIP country and 32-bit ASN match fields on
 	// PolicyRuleSnapshot and FirewallTermSnapshot, ConfigSnapshot.GeoIP, and
 	// the live `update_geoip` control verb. A v83 helper ignores GeoIP/ASN
@@ -573,7 +572,13 @@ const (
 	//
 	// v84 -> v85 (#19577): native MPLS label switching adds InterfaceSnapshot.FamilyMPLS,
 	// ConfigSnapshot.MPLS (LFIB + prefix-bound imposition routes), and ProcessStatus.MPLS.
-	ProtocolVersion = 85
+	//
+	// v85 -> v86 (#19583): L7 DPI configuration (`dpi_config`) and dynamic
+	// application / category match + CoS/PBR steering fields on policies and
+	// firewall terms (`dynamic_applications`, `application_categories`,
+	// `cos_forwarding_class`, `pbr_routing_instance`). Exact equality fences
+	// v85 helpers that would ignore dynamic-application policy criteria.
+	ProtocolVersion = 86
 
 	// MinProtocolMultiZoneScopedPolicy is the FIRST snapshot protocol version
 	// that can represent a multi-zone scoped global policy — the plural
@@ -1316,6 +1321,7 @@ type ConfigSnapshot struct {
 	// app_id values match CompileResult.AppNames so `show security flow
 	// session` resolves them back to names.
 	AppCatalog   []AppCatalogEntrySnapshot `json:"app_catalog,omitempty"`
+	DPIConfig    *DpiConfigSnapshot        `json:"dpi_config,omitempty"`
 	Config       *config.Config            `json:"config,omitempty"`
 	Userspace    config.UserspaceConfig    `json:"userspace"`
 	DeferWorkers bool                      `json:"defer_workers,omitempty"`

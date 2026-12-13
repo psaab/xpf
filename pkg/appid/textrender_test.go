@@ -23,11 +23,11 @@ func TestRenderStatusEnabledShowsHonestContract(t *testing.T) {
 	for _, want := range []string{
 		"Application identification (AppID) status:",
 		"Configured:                  yes",
-		"Engine implementation:        port + protocol matching only",
-		"L7 DPI / signature engine:    not implemented",
-		"Signature package:            not supported",
-		"Operator note:",
-		"It does NOT enable L7 DPI",
+		"Engine implementation:        pure-Rust per-worker L7 DPI + catalog matching",
+		"L7 DPI / signature engine:    active",
+		"Late-binding AppID policy:    enabled",
+		"HA session AppID sync:        enabled",
+		"show services application-identification statistics",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in output:\n%s", want, out)
@@ -42,6 +42,12 @@ func TestRenderStatusDisabledHasNoOperatorNote(t *testing.T) {
 	out := buf.String()
 	if !strings.Contains(out, "Configured:                  no") {
 		t.Errorf("missing disabled marker in output:\n%s", out)
+	}
+	if !strings.Contains(out, "L7 DPI / signature engine:    inactive") {
+		t.Errorf("disabled status must report DPI inactive, got:\n%s", out)
+	}
+	if strings.Contains(out, "L7 DPI / signature engine:    active") {
+		t.Errorf("disabled status must not claim DPI is active:\n%s", out)
 	}
 	if !strings.Contains(out, "port→name heuristic") {
 		t.Errorf("missing fallback explanation:\n%s", out)

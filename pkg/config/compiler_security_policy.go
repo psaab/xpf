@@ -510,6 +510,10 @@ func compilePolicy(polInst struct {
 				pol.Match.SourceASNExcluded = true
 			case "destination-asn-excluded":
 				pol.Match.DestinationASNExcluded = true
+			case "dynamic-application":
+				pol.Match.DynamicApplications = append(pol.Match.DynamicApplications, firewallMatchValues(m)...)
+			case "application-category":
+				pol.Match.ApplicationCategories = append(pol.Match.ApplicationCategories, firewallMatchValues(m)...)
 			}
 		}
 	}
@@ -572,6 +576,48 @@ func compilePolicy(polInst struct {
 				}
 			case "count":
 				pol.Count = true
+			case "forwarding-class", "routing-instance":
+				// Handle separate leaves, single-line packed keys, and nested
+				// flat-set chains (`then forwarding-class ef routing-instance wan-alt`, #9156).
+				var visitThenSteer func(n *Node)
+				visitThenSteer = func(n *Node) {
+					if n == nil {
+						return
+					}
+					if len(n.Keys) > 2 {
+						for i := 0; i < len(n.Keys); {
+							switch n.Keys[i] {
+							case "forwarding-class":
+								if i+1 < len(n.Keys) {
+									pol.CoSForwardingClass = n.Keys[i+1]
+									i += 2
+								} else {
+									i++
+								}
+							case "routing-instance":
+								if i+1 < len(n.Keys) {
+									pol.PBRRoutingInstance = n.Keys[i+1]
+									i += 2
+								} else {
+									i++
+								}
+							default:
+								i++
+							}
+						}
+					} else if val := nodeVal(n); val != "" {
+						switch n.Name() {
+						case "forwarding-class":
+							pol.CoSForwardingClass = val
+						case "routing-instance":
+							pol.PBRRoutingInstance = val
+						}
+					}
+					for _, ch := range n.Children {
+						visitThenSteer(ch)
+					}
+				}
+				visitThenSteer(t)
 			}
 		}
 	}
@@ -720,8 +766,12 @@ func policyUnsupportedThenSiblings(polNode *Node) []string {
 				if action == "log" && label != "next term" {
 					continue
 				}
+				if action == "forwarding-class" || action == "routing-instance" {
+					action = ""
+					continue
+				}
 				switch label {
-				case "permit", "deny", "reject", "log", "count":
+				case "permit", "deny", "reject", "log", "count", "forwarding-class", "routing-instance":
 					action = label
 					continue
 				case "session-init", "session-close":
@@ -734,7 +784,7 @@ func policyUnsupportedThenSiblings(polNode *Node) []string {
 		}
 		for _, child := range then.Children {
 			switch child.Name() {
-			case "permit", "deny", "reject", "log", "count":
+			case "permit", "deny", "reject", "log", "count", "forwarding-class", "routing-instance":
 				continue
 			}
 			label := child.Name()

@@ -1671,6 +1671,8 @@ pub(in crate::afxdp) fn term_match_extra_from_frame(
         fragment_protocol,
         packet_len,
         geo: None,
+        dpi_app_id: 0,
+        dpi_category_id: 0,
     }
 }
 
@@ -1745,6 +1747,8 @@ pub(in crate::afxdp) fn term_match_extra_from_meta(
         ports_unknown: false,
         packet_len: None,
         geo: None,
+        dpi_app_id: 0,
+        dpi_category_id: 0,
     }
 }
 

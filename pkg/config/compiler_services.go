@@ -1284,16 +1284,9 @@ func compileServices(node *Node, svc *ServicesConfig, warnings *[]string) error 
 			return err
 		}
 	}
-	// #18849: the packed-presence form `services application-identification
-	// { … }` keeps "application-identification" on the services node's own
-	// Keys because its schema entry is a complete zero-argument flag leaf
-	// (`children: nil`) and the compact normalizer declines attaching an
-	// elided body to such a leaf (#15139), mirroring dhcpRelayV4Node9411's
-	// packed-tail read.
-	if node.FindChild("application-identification") != nil ||
-		(len(node.Keys) > 1 && node.Keys[1] == "application-identification") {
-		svc.ApplicationIdentification = true
-	}
+	// #18849/#19583: compile `services application-identification` presence,
+	// L7 DPI budget options, and custom L7 application signature overlays.
+	compileServicesAppID(node, svc)
 	if warnings != nil {
 		*warnings = append(*warnings, userIdentificationWarnings("services", node)...)
 		old := servicesAcceptedOnlyWarnings(node)
@@ -1454,17 +1447,22 @@ func servicesNamedAcceptedOnlyWarnings(child *Node) []string {
 		}
 		return warnings
 	case "application-identification":
-		// Children accepted with no runtime effect today (parse-only), per
-		// docs/services-application-identification.md.
+		// Unimplemented Junos sub-stanzas (`download`, `application-system-cache`,
+		// `no-application-system-cache`, `statistics`, ...) stay accepted-only
+		// with #16079 warnings; #19583 DPI budget/custom-app children are
+		// compiled and do not emit accepted-only warnings.
 		var warnings []string
 		seen := make(map[string]struct{})
 		emit := func(name string) {
+			if isImplementedAppIDChild(name) {
+				return
+			}
 			if _, ok := seen[name]; ok {
 				return
 			}
 			seen[name] = struct{}{}
 			warnings = append(warnings, fmt.Sprintf(
-				"services application-identification %s configured but accepted-only — xpf AppID is port+protocol catalog matching only with no L7 DPI / signature engine, so this child has no runtime effect (#16079)",
+				"services application-identification %s configured but accepted-only — xpf does not implement this sub-stanza, so this child has no runtime effect (#16079)",
 				name))
 		}
 		if len(child.Keys) > 1 {

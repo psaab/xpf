@@ -1816,4 +1816,10 @@ pub(crate) struct SessionDeltaInfo {
     /// (`pkg/dataplane/userspace/protocol_ha.go`, `SessionDeltaInfo`).
     #[serde(rename = "stream_seq", default)]
     pub stream_seq: u64,
+    /// #19583: L7 DPI-resolved `app_id` (`u16`) propagated on Open/Update HA
+    /// session deltas so standby peers preserve L7 classification across
+    /// failover without re-inspecting mid-stream TCP/TLS flows. `0` when
+    /// unclassified or omitted by legacy peers.
+    #[serde(rename = "app_id", default)]
+    pub app_id: u16,
 }

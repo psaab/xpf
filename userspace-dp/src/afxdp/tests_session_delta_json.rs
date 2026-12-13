@@ -23,6 +23,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 fn delta_with_session_id(session_id: u64) -> SessionDelta {
     SessionDelta {
+        app_id: 0,
         provenance: crate::session::ExportProvenance::Incremental,
         kind: SessionDeltaKind::Open,
         key: SessionKey {

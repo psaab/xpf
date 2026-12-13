@@ -566,6 +566,7 @@ pub(in crate::afxdp) fn session_delta_info(
         // #16627: stamped by flush_session_deltas after the lossless
         // stream enqueue succeeds; 0 here means not (yet) stream-carried.
         stream_seq: 0,
+        app_id: delta.app_id,
     }
 }
 
@@ -624,6 +625,7 @@ pub(in crate::afxdp) fn export_close_direct(
         pptp_call_ids: 0,
         purge_retirement: false,
         source_nat_static: None,
+        app_id: 0,
     };
     session_delta_info(ident, &delta, zone_id_to_name)
 }
@@ -1648,13 +1650,17 @@ fn flush_session_deltas_inner(
                     // post-translation destination (the DNAT-rewritten port the
                     // policy admitted the session under), mirroring the deny side,
                     // so a port-forwarded service is not mislabeled UNKNOWN/public.
-                    let app_id = forwarding.app_catalog.lookup_admitted(
-                        delta.key.protocol,
-                        delta.key.src_port,
-                        delta.key.dst_port,
-                        delta.metadata.is_reverse,
-                        delta.decision.nat.rewrite_dst_port,
-                    );
+                    let app_id = if delta.app_id != 0 {
+                        delta.app_id
+                    } else {
+                        forwarding.app_catalog.lookup_admitted(
+                            delta.key.protocol,
+                            delta.key.src_port,
+                            delta.key.dst_port,
+                            delta.metadata.is_reverse,
+                            delta.decision.nat.rewrite_dst_port,
+                        )
+                    };
                     // #3395: re-resolve the admitting policy's CURRENT positional id
                     // from the session's bound rule handle against the live rule
                     // table. A live mid-list policy insert/delete renumbers every
@@ -1719,13 +1725,17 @@ fn flush_session_deltas_inner(
                     // (DNAT-rewritten) destination — the port the policy admitted
                     // the session under — so a port-forwarded create record carries
                     // the admitting application instead of UNKNOWN/the public port.
-                    let app_id = forwarding.app_catalog.lookup_admitted(
-                        delta.key.protocol,
-                        delta.key.src_port,
-                        delta.key.dst_port,
-                        delta.metadata.is_reverse,
-                        delta.decision.nat.rewrite_dst_port,
-                    );
+                    let app_id = if delta.app_id != 0 {
+                        delta.app_id
+                    } else {
+                        forwarding.app_catalog.lookup_admitted(
+                            delta.key.protocol,
+                            delta.key.src_port,
+                            delta.key.dst_port,
+                            delta.metadata.is_reverse,
+                            delta.decision.nat.rewrite_dst_port,
+                        )
+                    };
                     let rt_flow_ingress_ifindex =
                         resolve_rt_flow_ingress_ifindex(forwarding, &delta.metadata);
                     es.emit_session_create_rt_flow(delta, app_id, rt_flow_ingress_ifindex);

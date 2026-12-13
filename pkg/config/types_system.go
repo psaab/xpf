@@ -1001,6 +1001,7 @@ type ServicesConfig struct {
 	GeoIP                     *GeoIPConfig        // services geoip (#19584)
 	ApplicationIdentification bool                // DPI-based application detection
 	Tailscale                 *TailscaleConfig    `json:"Tailscale,omitempty"` // services tailscale (#19578)
+	AppID                     *AppIDConfig        `json:",omitempty"`          // L7 DPI budget & custom signatures (#19583)
 }
 
 // GeoIPConfig configures GeoIP country and ASN databases (`services geoip`, #19584).
@@ -1709,10 +1710,12 @@ type FirewallFilterTerm struct {
 	// keeps them as independent slices, the wire carries an `except` flag per
 	// direction). An empty slice means the except criterion is unconstrained
 	// (matches any), exactly like the positive port slices.
-	SourcePortsExcept []string // source ports to EXCLUDE (match all others)
-	DestPortsExcept   []string // destination ports to EXCLUDE (match all others)
-	ICMPTypes         []int    // ICMP/ICMPv6 type bytes (0..255); empty = not set
-	ICMPCodes         []int    // ICMP/ICMPv6 code bytes (0..255); empty = not set
+	SourcePortsExcept     []string // source ports to EXCLUDE (match all others)
+	DestPortsExcept       []string // destination ports to EXCLUDE (match all others)
+	ICMPTypes             []int    // ICMP/ICMPv6 type bytes (0..255); empty = not set
+	ICMPCodes             []int    // ICMP/ICMPv6 code bytes (0..255); empty = not set
+	DynamicApplications   []string `json:",omitempty"` // L7 DPI dynamic-application names (#19583)
+	ApplicationCategories []string `json:",omitempty"` // L7 DPI application categories (#19583)
 	// UnknownICMPTypes / UnknownICMPCodes / UnknownPorts record symbolic match
 	// values that could not be resolved to a number at compile time (#3205,
 	// agy-070 #07/#08). Previously such a value was silently dropped: an

@@ -7,6 +7,7 @@ import (
 
 	"github.com/psaab/xpf/pkg/appid"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
+	"github.com/psaab/xpf/pkg/termsafe"
 )
 
 // flowSessionAction marks a parsed-args terminal subcommand of
@@ -353,6 +354,14 @@ func printSessionEntries(resp *pb.GetSessionsResponse, brief bool) {
 		fmt.Printf("  Out: %s/%d --> %s/%d;%s, Conn Tag: 0x0, If: %s, Zone: %s, Pkts: %d, Bytes: %d,\n",
 			outSrcAddr, outSrcPort, outDstAddr, outDstPort,
 			se.Protocol, outIf, outZone, se.RevPackets, se.RevBytes)
+		if se.Application != "" {
+			safeApp := termsafe.SanitizeForDisplay(se.Application)
+			if cat := appid.CategoryForApp(nil, se.Application, 0); cat != "" {
+				fmt.Printf("  Application: %s (Category: %s)\n", safeApp, termsafe.SanitizeForDisplay(cat))
+			} else {
+				fmt.Printf("  Application: %s\n", safeApp)
+			}
+		}
 		fmt.Println()
 	}
 	printSessionFooter(resp)

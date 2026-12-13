@@ -58,14 +58,14 @@ func TestLenientContentDroppedFlagsWidenedPolicies5575(t *testing.T) {
 			want: true,
 		},
 		{
-			// #3113 unsupported match leaf (dynamic-application) on an otherwise
+			// #3113 unsupported match leaf (url-category) on an otherwise
 			// complete PERMIT: the leaf is dropped, widening the L3/L4 match.
 			name: "permit with unsupported match leaf",
 			cmds: append(append([]string{}, zones...),
 				zp+"match source-address any",
 				zp+"match destination-address any",
 				zp+"match application any",
-				zp+"match dynamic-application junos:FTP",
+				zp+"match url-category Enhanced_Search_Engines",
 				zp+"then permit",
 			),
 			want: true,

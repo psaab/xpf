@@ -108,6 +108,13 @@ func (v *sessionSyncView) flags() uint16 {
 	return v.val6.Flags
 }
 
+func (v *sessionSyncView) appID() config.AssignedAppID {
+	if v.val4 != nil {
+		return v.val4.AppID
+	}
+	return v.val6.AppID
+}
+
 // fibDmac/fibSmac hand macString borrowed bytes into the caller's value;
 // no MAC array is ever copied into or out of the view.
 func (v *sessionSyncView) fibDmac() []byte {
@@ -335,6 +342,7 @@ func (m *Manager) fillSessionSyncValue(view *sessionSyncView, req *SessionSyncRe
 	// A carried domain cannot drift that way; 0 means the default instance,
 	// which is what a peer predating the field sends.
 	req.RoutingDomain = view.routingDomain()
+	req.AppID = view.appID()
 	var peerEgress bool
 	req.EgressIfindex, req.TXIfindex, req.OwnerRGID, req.TXVLANID, peerEgress =
 		m.sessionSyncEgressIdentityLocked(view.fibIfindex(), view.fibVlanID(), view.egressIfaceFold(), req.EgressZone)

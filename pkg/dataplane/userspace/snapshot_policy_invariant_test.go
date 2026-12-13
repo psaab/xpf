@@ -323,6 +323,7 @@ func TestFullBuilderPopulatesEverySnapshotField(t *testing.T) {
 		"PolicyRematchExtensive":        "only with policy-rematch extensive configuration",
 		"AddressBooks":                  "representative config declares no address-book entries (any is a keyword, not a book)",
 		"AppCatalog":                    "representative config uses only the `any` application, which needs no catalog row",
+		"DPIConfig":                     "only when services application-identification is enabled",
 		"Userspace":                     "zero UserspaceConfig is the default dataplane tuning",
 		"GeoIP":                         "populated in Manager.Compile from live MMDB runtime state (m.lastGeoIP) and pushed via update_geoip (#19584)",
 	}

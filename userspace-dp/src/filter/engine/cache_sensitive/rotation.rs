@@ -122,6 +122,7 @@ fn filter_term_semantics_match(old: &FilterTerm, new: &FilterTerm) -> bool {
         routing_instance,
         forwarding_class,
         dscp_rewrite,
+        dynamic_app,
         counter: _,
     } = new;
 
@@ -170,6 +171,7 @@ fn filter_term_semantics_match(old: &FilterTerm, new: &FilterTerm) -> bool {
         && old.routing_instance == *routing_instance
         && old.forwarding_class == *forwarding_class
         && old.dscp_rewrite == *dscp_rewrite
+        && old.dynamic_app == *dynamic_app
 }
 
 fn dscp_sensitive_filter_semantics_match(old: &Filter, new: &Filter) -> bool {
@@ -246,6 +248,7 @@ fn filter_term_route_match_semantics_match(old: &FilterTerm, new: &FilterTerm) -
         routing_instance: _,
         forwarding_class: _,
         dscp_rewrite: _,
+        dynamic_app: _,
         counter: _,
     } = new;
     old.source_v4 == new.source_v4
@@ -282,6 +285,7 @@ fn filter_term_route_match_semantics_match(old: &FilterTerm, new: &FilterTerm) -
         && old.packet_lengths == new.packet_lengths
         && old.packet_length_constrained == new.packet_length_constrained
         && old.geo == new.geo
+        && old.dynamic_app == new.dynamic_app
 }
 
 fn filter_term_has_cached_side_effect(term: &FilterTerm) -> bool {

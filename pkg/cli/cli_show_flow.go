@@ -14,6 +14,7 @@ import (
 	"github.com/psaab/xpf/pkg/dataplane"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 	"github.com/psaab/xpf/pkg/logging"
+	"github.com/psaab/xpf/pkg/termsafe"
 )
 
 // topTalkerEntry holds a session's display info for sorting.
@@ -536,7 +537,12 @@ func (c *CLI) showFlowSession(args []string) error {
 			outSrcIP, outSrcPort, outDstIP, outDstPort, protoName,
 			outIf, outZone, val.RevPackets, val.RevBytes)
 		if appName := appid.ResolveSessionNameWithIndex(f.appNames, f.cfg, f.appFallback, key.Protocol, srcPort, dstPort, val.AppID); appName != "" {
-			fmt.Printf("  Application: %s\n", appName)
+			safeApp := termsafe.SanitizeForDisplay(appName)
+			if cat := appid.CategoryForApp(f.cfg, appName, val.AppID); cat != "" {
+				fmt.Printf("  Application: %s (Category: %s)\n", safeApp, termsafe.SanitizeForDisplay(cat))
+			} else {
+				fmt.Printf("  Application: %s\n", safeApp)
+			}
 		}
 		fmt.Println()
 	}
@@ -666,7 +672,12 @@ func (c *CLI) showFlowSession(args []string) error {
 			outSrcIP, outSrcPort, outDstIP, outDstPort, protoName,
 			outIf, outZone, val.RevPackets, val.RevBytes)
 		if appName := appid.ResolveSessionNameWithIndex(f.appNames, f.cfg, f.appFallback, key.Protocol, srcPort, dstPort, val.AppID); appName != "" {
-			fmt.Printf("  Application: %s\n", appName)
+			safeApp := termsafe.SanitizeForDisplay(appName)
+			if cat := appid.CategoryForApp(f.cfg, appName, val.AppID); cat != "" {
+				fmt.Printf("  Application: %s (Category: %s)\n", safeApp, termsafe.SanitizeForDisplay(cat))
+			} else {
+				fmt.Printf("  Application: %s\n", safeApp)
+			}
 		}
 		fmt.Println()
 	}
@@ -938,7 +949,12 @@ func (c *CLI) showFlowSession(args []string) error {
 						}
 					}
 					if se.Application != "" {
-						fmt.Printf("  Application: %s\n", se.Application)
+						safeApp := termsafe.SanitizeForDisplay(se.Application)
+						if cat := appid.CategoryForApp(f.cfg, se.Application, 0); cat != "" {
+							fmt.Printf("  Application: %s (Category: %s)\n", safeApp, termsafe.SanitizeForDisplay(cat))
+						} else {
+							fmt.Printf("  Application: %s\n", safeApp)
+						}
 					}
 					fmt.Println()
 				}

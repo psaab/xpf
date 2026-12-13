@@ -54,7 +54,7 @@ func TestSecurityPolicyWalkEveryGateEveryShape17161(t *testing.T) {
 	}
 	// The match-leaves cell needs its unsupported leaf INSIDE match, not
 	// beside it; fix that cell's body construction below by special-casing.
-	gates[0].body = `match { source-address any; destination-address any; application any; dynamic-application foo; } then { permit; }`
+	gates[0].body = `match { source-address any; destination-address any; application any; url-category foo; } then { permit; }`
 
 	shapes := []struct {
 		name string

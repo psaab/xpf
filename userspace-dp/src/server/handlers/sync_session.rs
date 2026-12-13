@@ -307,11 +307,15 @@ pub(super) fn handle(
                 } else {
                     None
                 };
+                let entry_key = entry.key.clone();
                 let outcome = if sync_req.operation == "mirror_upsert" {
                     domain.upsert_synced_session_mirror(entry)
                 } else {
                     domain.upsert_synced_session_with_pptp(entry, pptp_call)
                 };
+                if outcome == SyncedImportOutcome::Applied && sync_req.app_id != 0 {
+                    domain.record_synced_dpi_app_id(&entry_key, sync_req.app_id);
+                }
                 apply_synced_import_outcome(response, outcome);
             }
             Err(err) => {
@@ -331,6 +335,8 @@ pub(super) fn handle(
                 if let Err(err) = view.publish_mirror_only(&entry) {
                     response.ok = false;
                     response.error = format!("mirror-publish:{err}");
+                } else if sync_req.app_id != 0 {
+                    domain.record_synced_dpi_app_id(&entry.key, sync_req.app_id);
                 }
             }
             Err(err) => {

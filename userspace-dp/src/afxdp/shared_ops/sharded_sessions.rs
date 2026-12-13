@@ -27,6 +27,15 @@ pub(crate) struct ShardedSharedSessions {
         Mutex<FastMap<SessionKey, SyncedSessionEntry>>,
         SHARED_SESSION_SHARDS,
     >,
+    /// #19583: 64-way sharded peer-synced L7 DPI `app_id` side-table keyed by
+    /// `SessionKey`. Touched ONLY on HA session-sync import and cold-path
+    /// worker lazy materialization — NEVER on the established packet fast path.
+    /// Automatically pruned alongside `shards` on remove/clear (zero cliff-wipe).
+    synced_app_ids: crate::sharded::ShardedMap<
+        SessionKey,
+        Mutex<FastMap<SessionKey, u16>>,
+        SHARED_SESSION_SHARDS,
+    >,
     len: crate::sharded::PaddedShard<AtomicUsize>,
 }
 
@@ -61,8 +70,34 @@ impl ShardedSharedSessions {
     pub(crate) fn new() -> Self {
         Self {
             shards: crate::sharded::ShardedMap::new(),
+            synced_app_ids: crate::sharded::ShardedMap::new(),
             len: crate::sharded::PaddedShard::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// #19583: record an HA-synced L7 `app_id` for `key` (cold path only).
+    #[inline]
+    pub(crate) fn set_synced_app_id(&self, key: &SessionKey, app_id: u16) {
+        if app_id == 0 {
+            return;
+        }
+        let mut guard = lock_shared_recover(self.synced_app_ids.shard_for(key).get());
+        guard.insert(key.clone(), app_id);
+    }
+
+    /// #19583: look up any HA-synced L7 `app_id` for `key` (0 if absent).
+    /// Called only on cold-path worker materialization / BPF mirror publish.
+    #[inline]
+    pub(crate) fn synced_app_id(&self, key: &SessionKey) -> u16 {
+        let guard = lock_shared_recover(self.synced_app_ids.shard_for(key).get());
+        guard.get(key).copied().unwrap_or(0)
+    }
+
+    /// #19583: remove any synced L7 `app_id` entry when `key` is removed.
+    #[inline]
+    pub(crate) fn remove_synced_app_id(&self, key: &SessionKey) {
+        let mut guard = lock_shared_recover(self.synced_app_ids.shard_for(key).get());
+        guard.remove(key);
     }
 
     #[inline]
@@ -144,6 +179,7 @@ impl ShardedSharedSessions {
         let prev = shard.remove(key);
         if prev.is_some() {
             self.len.get().fetch_sub(1, Ordering::AcqRel);
+            self.remove_synced_app_id(key);
         }
         prev
     }
@@ -383,6 +419,7 @@ impl ShardedSharedSessions {
                 shard.clear();
                 self.len.get().fetch_sub(n, Ordering::AcqRel);
             }
+            lock_shared_recover(self.synced_app_ids.shard_at(idx).get()).clear();
         }
     }
 
@@ -402,6 +439,9 @@ impl ShardedSharedSessions {
         }
         if removed > 0 {
             self.len.get().fetch_sub(removed, Ordering::AcqRel);
+        }
+        for idx in 0..SHARED_SESSION_SHARDS {
+            lock_shared_recover(self.synced_app_ids.shard_at(idx).get()).clear();
         }
         f();
         drop(guards);

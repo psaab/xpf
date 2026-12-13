@@ -757,6 +757,7 @@ pub(crate) fn run() -> Result<(), String> {
             ctrl_stamp_advances_total: 0,
             ctrl_stamp_errors_total: 0,
             learned_route_import_capped: None,
+            dpi_status: None,
             ike_exchange_evictions_total: 0,
             ike_exchange_entries: 0,
         },

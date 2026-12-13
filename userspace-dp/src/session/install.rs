@@ -689,6 +689,10 @@ impl SessionTable {
         } else {
             None
         };
+        let prev_dpi_app_id = self
+            .entry_by_key(&key)
+            .map(|e| self.dpi_app_id_for_session_id(e.session_id))
+            .unwrap_or(0);
         let previous = self.remove_entry_with_handle_and_counter_disposition(
             &key,
             RemovalKind::Replace,
@@ -762,6 +766,7 @@ impl SessionTable {
                 pptp_call_ids,
                 purge_retirement: false,
                 source_nat_static: None,
+                app_id: prev_dpi_app_id,
             });
         }
         // #3152/#10889/#10891: TCP bare-SYN and SYN-ACK-first pickups start
@@ -1010,6 +1015,7 @@ impl SessionTable {
                 tcp_handshake_state,
                 purge_retirement: false,
                 source_nat_static,
+                app_id: 0,
             });
         }
         true
@@ -2102,12 +2108,17 @@ impl SessionTable {
             .entry_by_key(&key)
             .map(|entry| entry.counters)
             .unwrap_or_default();
+        let live_app_id = self
+            .entry_by_key(&key)
+            .map(|entry| self.dpi_app_id_for_session_id(entry.session_id))
+            .unwrap_or(0);
         Some(SessionDelta {
             provenance,
             tcp_close_class: self.close_class_wire_for(&key),
             tcp_handshake_state,
             pptp_call_ids,
             purge_retirement: false,
+            app_id: live_app_id,
 
             kind: SessionDeltaKind::Open,
             key,
@@ -2267,6 +2278,11 @@ impl SessionTable {
         );
         sibling.merge_into_counters(&mut merged_counters);
         merged_tcp_flags |= sibling.observed_tcp_flags;
+        let close_dpi_app_id = if snapshot.dpi_app_id != 0 {
+            snapshot.dpi_app_id
+        } else {
+            self.dpi_app_id_for_session_id(effective_session_id)
+        };
         let pptp_call_ids = self.pptp_call_ids_wire_for(&key);
         self.push_delta(SessionDelta {
             provenance: crate::session::ExportProvenance::Incremental,
@@ -2290,6 +2306,7 @@ impl SessionTable {
             pptp_call_ids,
             purge_retirement,
             source_nat_static: None,
+            app_id: close_dpi_app_id,
         });
     }
 
@@ -2309,6 +2326,10 @@ impl SessionTable {
     /// Emit a close harvested from an entry removed by a local control-plane
     /// action. Peer replicas remain silent so one logical flow has one close.
     pub(crate) fn delete_with_control_close(&mut self, key: &SessionKey, reason: u8) {
+        let removed_dpi_app_id = self
+            .entry_by_key(key)
+            .map(|e| self.dpi_app_id_for_session_id(e.session_id))
+            .unwrap_or(0);
         let Some((removed_handle, removed)) =
             self.remove_entry_with_handle_and_counter_disposition(key, RemovalKind::Terminal, true)
         else {
@@ -2355,6 +2376,7 @@ impl SessionTable {
             tcp_handshake_state: 0,
             pptp_call_ids: self.pptp_call_ids_wire_for(key),
             purge_retirement: false,
+            app_id: removed_dpi_app_id,
         });
     }
 

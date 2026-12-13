@@ -698,6 +698,7 @@ pub(crate) fn worker_loop(
                     }
                 }
                 runtime_atomics.publish(&wr_counters, loop_now_ns);
+                crate::dpi::worker::publish_worker_stats(worker_id, &sessions.dpi.stats);
                 reconcile::publish_worker_cold_path_counters(&bindings, &cold_path_atomics);
                 wr_last_publish_ns = loop_now_ns;
             }

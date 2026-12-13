@@ -578,6 +578,8 @@ func firewallTermFromUnconstrained(t *FirewallFilterTerm) bool {
 		len(t.DestPortsExcept) == 0 &&
 		len(t.ICMPTypes) == 0 &&
 		len(t.ICMPCodes) == 0 &&
+		len(t.DynamicApplications) == 0 &&
+		len(t.ApplicationCategories) == 0 &&
 		len(t.UnknownICMPTypes) == 0 &&
 		len(t.UnknownICMPCodes) == 0 &&
 		len(t.UnknownPorts) == 0 &&

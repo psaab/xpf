@@ -103,7 +103,7 @@ security {
                     source-address any;
                     destination-address any;
                     application any;
-                    dynamic-application junos:FTP;
+                    url-category Enhanced_Search_Engines;
                 }
                 then {
                     permit;
@@ -117,7 +117,7 @@ security {
 	if err == nil {
 		t.Fatalf("CompileConfig accepted an unsupported match leaf in the SECOND of two security blocks; want a strict reject (#3113 bypass)")
 	}
-	if !strings.Contains(err.Error(), "#3113") || !strings.Contains(err.Error(), "dynamic-application") {
+	if !strings.Contains(err.Error(), "#3113") || !strings.Contains(err.Error(), "url-category") {
 		t.Fatalf("reject error %q does not name #3113 and the unsupported leaf", err.Error())
 	}
 }

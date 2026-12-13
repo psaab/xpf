@@ -63,6 +63,44 @@ impl EventFrame {
         fwd_packets: u64,
         rev_packets: u64,
     ) -> Self {
+        Self::encode_session_open_with_handshake_and_app_id(
+            seq,
+            key,
+            decision,
+            metadata,
+            zone_name_to_id,
+            fabric_redirect_sync,
+            session_id,
+            tcp_close_class,
+            tcp_handshake_state,
+            source_nat_static,
+            pptp_call_ids,
+            fwd_packets,
+            rev_packets,
+            0,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
+    )]
+    pub(crate) fn encode_session_open_with_handshake_and_app_id(
+        seq: u64,
+        key: &SessionKey,
+        decision: &SessionDecision,
+        metadata: &SessionMetadata,
+        zone_name_to_id: &FxHashMap<String, u32>,
+        fabric_redirect_sync: bool,
+        session_id: u64,
+        tcp_close_class: u8,
+        tcp_handshake_state: u8,
+        source_nat_static: Option<bool>,
+        pptp_call_ids: u64,
+        fwd_packets: u64,
+        rev_packets: u64,
+        app_id: u16,
+    ) -> Self {
         Self::encode_session_record(
             MSG_SESSION_OPEN,
             seq,
@@ -78,6 +116,7 @@ impl EventFrame {
             pptp_call_ids,
             fwd_packets,
             rev_packets,
+            app_id,
         )
     }
 
@@ -130,6 +169,44 @@ impl EventFrame {
         fwd_packets: u64,
         rev_packets: u64,
     ) -> Self {
+        Self::encode_session_update_with_handshake_and_app_id(
+            seq,
+            key,
+            decision,
+            metadata,
+            zone_name_to_id,
+            fabric_redirect_sync,
+            session_id,
+            tcp_close_class,
+            tcp_handshake_state,
+            source_nat_static,
+            pptp_call_ids,
+            fwd_packets,
+            rev_packets,
+            0,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
+    )]
+    pub(crate) fn encode_session_update_with_handshake_and_app_id(
+        seq: u64,
+        key: &SessionKey,
+        decision: &SessionDecision,
+        metadata: &SessionMetadata,
+        zone_name_to_id: &FxHashMap<String, u32>,
+        fabric_redirect_sync: bool,
+        session_id: u64,
+        tcp_close_class: u8,
+        tcp_handshake_state: u8,
+        source_nat_static: Option<bool>,
+        pptp_call_ids: u64,
+        fwd_packets: u64,
+        rev_packets: u64,
+        app_id: u16,
+    ) -> Self {
         Self::encode_session_record(
             MSG_SESSION_UPDATE,
             seq,
@@ -145,6 +222,7 @@ impl EventFrame {
             pptp_call_ids,
             fwd_packets,
             rev_packets,
+            app_id,
         )
     }
 
@@ -167,6 +245,7 @@ impl EventFrame {
         pptp_call_ids: u64,
         fwd_packets: u64,
         rev_packets: u64,
+        app_id: u16,
     ) -> Self {
         let mut buf = [0u8; EVENT_FRAME_CAPACITY];
         let mut pos = FRAME_HEADER_SIZE; // skip header, fill later
@@ -452,9 +531,10 @@ impl EventFrame {
         // passed it and then panicked past the 512-byte frame when the trailer
         // was written. Reserving the whole trailer makes the fallback correct:
         // either the full trailer fits and is written, or rule_id_len is 0.
-        const RULE_ID_TRAILER_BYTES: usize = 1 + 1 + 8 + 4 + 8 + 8 + 1;
+        let app_id_trailer = if app_id != 0 { 2usize } else { 0usize };
+        let rule_id_trailer_bytes: usize = 1 + 1 + 8 + 4 + 8 + 8 + 1 + app_id_trailer;
         let rule_id_len = if rule_id.len() <= u16::MAX as usize
-            && pos + 2 + rule_id.len() + RULE_ID_TRAILER_BYTES <= buf.len()
+            && pos + 2 + rule_id.len() + rule_id_trailer_bytes <= buf.len()
         {
             rule_id.len()
         } else {
@@ -495,6 +575,13 @@ impl EventFrame {
         // length-gated byte; unknown values fail safe on the Go side.
         buf[pos] = u8::from(app_timeout_log_stated);
         pos += 1;
+        // #19583: trailing L7 DPI `app_id` (u16 LE) appended only when nonzero
+        // so legacy frames with `app_id == 0` stay byte-identical and old Go
+        // decoders length-skip safely.
+        if app_id != 0 {
+            buf[pos..pos + 2].copy_from_slice(&app_id.to_le_bytes());
+            pos += 2;
+        }
 
         // Write header
         let payload_len = (pos - FRAME_HEADER_SIZE) as u32;

@@ -119,11 +119,9 @@ func validateConfig(cfg *Config, includeJunosHostWarnings bool) []string {
 	// contract.
 	if cfg.Services.ApplicationIdentification {
 		warnings = append(warnings,
-			"services application-identification is enabled, but xpf "+
-				"AppID is port+protocol catalog matching only — no L7 "+
-				"DPI / signature engine. Run `show services "+
-				"application-identification status` for the contract; "+
-				"see docs/services-application-identification.md.")
+			"services application-identification is enabled (pure-Rust userspace "+
+				"L7 DPI engine active; run `show services "+
+				"application-identification status` or `statistics` for runtime details).")
 	}
 
 	// #9173: the userspace SYN-cookie key derives from the chassis cluster
