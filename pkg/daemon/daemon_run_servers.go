@@ -230,6 +230,10 @@ func (d *Daemon) grpcServerConfig(eventBuf *logging.EventBuffer, fwdSampler *fwd
 		NATPoolAlarmsFn: d.natPoolAlarms,
 		// #9902 F-026: active NAT pool-exhaustion alarms.
 		NATPoolExhaustionAlarmsFn: d.natPoolExhaustionAlarms,
+		// #19582: RFC 6887 PCP server accessors for remote CLI.
+		PCPStatsFn:  d.PCPStats,
+		PCPLeasesFn: d.PCPLeases,
+		PCPClearFn:  d.PCPClear,
 		// #10025: active pre-break fabric-auth clock alarms.
 		ClockSkewAlarmsFn:           d.clockSkewAlarms,
 		PeerSnapshotProtocolAlarmFn: d.peerSnapshotProtocolDeferredAlarm,
@@ -1054,6 +1058,7 @@ func (d *Daemon) apiServerConfig(eventBuf *logging.EventBuffer) api.Config {
 		// manager is absent (NoDataplane), omitting the family.
 		DDNSStatsFn:     d.DDNSStats,
 		SurfaceAStatsFn: d.SurfaceAStats,
+		PCPStatsFn:      d.PCPStats,
 		// #2464: per-collector NetFlow v9 / IPFIX write-health for the
 		// xpf_flow_export_collector_* family + /services/flow-exporters.
 		FlowCollectorHealthFn: d.FlowCollectorHealth,

@@ -16,6 +16,7 @@ import (
 	"github.com/psaab/xpf/pkg/ipmon"
 	"github.com/psaab/xpf/pkg/logging"
 	"github.com/psaab/xpf/pkg/nicstats"
+	"github.com/psaab/xpf/pkg/pcp"
 	"github.com/psaab/xpf/pkg/sysservices"
 )
 
@@ -97,6 +98,7 @@ type collectorDeps struct {
 	auditLogStatsFn                      func() []logging.AuditLogStat
 	ddnsStatsFn                          func() *dhcpserver.DDNSStats
 	surfaceAStatsFn                      func() *ddns.SurfaceAStats
+	pcpStatsFn                           func() *pcp.Stats
 	flowCollectorHealthFn                func() []flowexport.ExporterCollectorHealth
 	flowExportBatchStatsFn               func() []flowexport.ExporterBatchStats
 	flowExportSamplingStatsFn            func() []flowexport.SamplingStatsSnapshot
@@ -192,6 +194,7 @@ func collectorDepsFromServer(srv *Server) collectorDeps {
 		auditLogStatsFn:                      srv.auditLogStatsFn,
 		ddnsStatsFn:                          srv.ddnsStatsFn,
 		surfaceAStatsFn:                      srv.surfaceAStatsFn,
+		pcpStatsFn:                           srv.pcpStatsFn,
 		flowCollectorHealthFn:                srv.flowCollectorHealthFn,
 		flowExportBatchStatsFn:               srv.flowExportBatchStatsFn,
 		flowExportSamplingStatsFn:            srv.flowExportSamplingStatsFn,

@@ -602,6 +602,17 @@ pub(crate) struct ControlRequest {
     pub standby_neighbor_rg_ids: Vec<i32>,
     #[serde(default)]
     pub fabrics: Option<Vec<FabricSnapshot>>,
+    /// #19582: RFC 6887 PCP dataplane pinning control requests (additive).
+    #[serde(rename = "pcp_pin", default, skip_serializing_if = "Option::is_none")]
+    pub pcp_pin: Option<PcpPinControlRequest>,
+    #[serde(rename = "pcp_unpin", default, skip_serializing_if = "Option::is_none")]
+    pub pcp_unpin: Option<PcpUnpinControlRequest>,
+    #[serde(
+        rename = "pcp_sync_import",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub pcp_sync_import: Vec<PcpSyncWire>,
 }
 
 /// A wait-start loss baseline bound to one helper instance and status epoch.
@@ -1236,6 +1247,31 @@ pub(crate) struct ControlResponse {
     pub fib_generation: u32,
     #[serde(rename = "fib_routes", default, skip_serializing_if = "Vec::is_empty")]
     pub fib_routes: Vec<FibRouteWire>,
+    /// #19582: RFC 6887 PCP dataplane pinning responses (additive).
+    #[serde(
+        rename = "pcp_pin_result",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pcp_pin_result: Option<PcpPinControlResponse>,
+    #[serde(
+        rename = "pcp_unpinned",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub pcp_unpinned: bool,
+    #[serde(
+        rename = "pcp_sync_leases",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub pcp_sync_leases: Vec<PcpSyncWire>,
+    #[serde(
+        rename = "pcp_sync_imported",
+        default,
+        skip_serializing_if = "is_zero_u64"
+    )]
+    pub pcp_sync_imported: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -2056,4 +2092,109 @@ pub(crate) struct SessionCounterRowWire {
     pub rev_packets: u64,
     #[serde(default)]
     pub rev_bytes: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+/// #19582: RFC 6887 §13.3 FILTER entry on the Go <-> Rust control wire.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub(crate) struct PcpFilterWire {
+    #[serde(default)]
+    pub remote_ip: String,
+    #[serde(default)]
+    pub prefix_len: u8,
+    #[serde(default)]
+    pub remote_port: u16,
+}
+
+/// #19582: `pcp_pin` control verb payload.
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub(crate) struct PcpPinControlRequest {
+    #[serde(default)]
+    pub pool_name: String,
+    #[serde(default)]
+    pub protocol: u8,
+    #[serde(default)]
+    pub internal_ip: String,
+    #[serde(default)]
+    pub internal_port: u16,
+    #[serde(default)]
+    pub routing_scope: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub suggested_ip: String,
+    #[serde(default)]
+    pub suggested_port: u16,
+    #[serde(default)]
+    pub prefer_failure: bool,
+    #[serde(default)]
+    pub lifetime_sec: u32,
+    #[serde(default)]
+    pub nonce: [u8; 12],
+    #[serde(default)]
+    pub opcode: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<PcpFilterWire>,
+}
+
+/// #19582: `pcp_pin` response payload.
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub(crate) struct PcpPinControlResponse {
+    #[serde(default)]
+    pub status: String, // "ok" | "cannot_provide_external" | "quota" | "no_resources" | "busy" | "invalid"
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pool_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub external_ip: String,
+    #[serde(default)]
+    pub external_port: u16,
+    #[serde(default)]
+    pub created: bool,
+    #[serde(default)]
+    pub incarnation: u64,
+}
+
+/// #19582: `pcp_unpin` control verb payload.
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub(crate) struct PcpUnpinControlRequest {
+    #[serde(default)]
+    pub pool_name: String,
+    #[serde(default)]
+    pub protocol: u8,
+    #[serde(default)]
+    pub internal_ip: String,
+    #[serde(default)]
+    pub internal_port: u16,
+    #[serde(default)]
+    pub routing_scope: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<[u8; 12]>,
+}
+
+/// #19582: HA-replicated PCP lease wire record (`pcp_sync_export` / `pcp_sync_import`).
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub(crate) struct PcpSyncWire {
+    #[serde(default)]
+    pub pool_name: String,
+    #[serde(default)]
+    pub protocol: u8,
+    #[serde(default)]
+    pub internal_ip: String,
+    #[serde(default)]
+    pub internal_port: u16,
+    #[serde(default)]
+    pub routing_scope: u32,
+    #[serde(default)]
+    pub translated_ip: String,
+    #[serde(default)]
+    pub translated_port: u16,
+    #[serde(default)]
+    pub nonce: [u8; 12],
+    #[serde(default)]
+    pub opcode: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<PcpFilterWire>,
+    #[serde(default)]
+    pub remaining_ns: u64,
 }

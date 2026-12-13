@@ -146,6 +146,17 @@ func (c *ctl) handleShowNAT(args []string) error {
 		return nil
 	case "nat64":
 		return c.showCommand("show security nat nat64")
+	case "pcp":
+		if len(args) == 1 {
+			return c.showCommand("show security nat pcp")
+		}
+		if len(args) == 2 && args[1] == "mappings" {
+			return c.showCommand("show security nat pcp mappings")
+		}
+		if len(args) == 2 && args[1] == "statistics" {
+			return c.showCommand("show security nat pcp statistics")
+		}
+		return fmt.Errorf("usage: show security nat pcp [mappings|statistics]")
 	default:
 		return fmt.Errorf("unknown show security nat target: %s", args[0])
 	}

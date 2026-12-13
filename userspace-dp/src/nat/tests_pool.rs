@@ -8192,6 +8192,7 @@ fn install_expired_idle_leases(
                     address_only: false,
                     imported: false,
                     revoked: false,
+                    pcp_pinned: false,
                 },
             );
             live.lease_expirations.insert((expires_at_ns, key));
@@ -8299,6 +8300,7 @@ fn pool_snat_gc_chunked_spares_active_and_unexpired_leases() {
                 address_only: false,
                 imported: false,
                 revoked: false,
+                pcp_pinned: false,
             },
         );
         // Idle but not-yet-expired lease (expiry 10_000, past now=1000).
@@ -8325,6 +8327,7 @@ fn pool_snat_gc_chunked_spares_active_and_unexpired_leases() {
                 address_only: false,
                 imported: false,
                 revoked: false,
+                pcp_pinned: false,
             },
         );
         live.lease_expirations.insert((10_000, future_key));

@@ -1045,6 +1045,7 @@ type NATConfig struct {
 	NATv6v4              *NATv6v4Config // natv6v4 options
 	PoolUtilizationAlarm *PoolUtilizationAlarmConfig
 	ProxyARP             []*ProxyARPEntry
+	PCP                  *PCPConfig // security nat pcp (RFC 6887 PCP v2 server, #19582)
 	// poolAlarmClearExplicit tracks whether any `source` / `nat` block
 	// explicitly authored `clear-threshold` (#18771), so a later sibling
 	// `nat {}` block never overwrites an explicit (or invalid #2079) clear
@@ -1135,6 +1136,28 @@ type PoolUtilizationAlarmConfig struct {
 // NATv6v4Config holds NAT64 v6-to-v4 translation options.
 type NATv6v4Config struct {
 	NoV6FragHeader bool // no-v6-frag-header: omit IPv6 fragment header in translated packets
+}
+
+// PCPConfig holds `security nat pcp` configuration for the RFC 6887 PCP v2
+// server (#19582). Presence of the `pcp` stanza enables the server unless
+// `Disable` is set.
+type PCPConfig struct {
+	Enabled            bool
+	Disable            bool
+	ListenPort         int      // default 5351
+	ListenInterfaces   []string // `listen-interface` values
+	ListenVRFs         []string // `listen-vrf` values
+	MinLifetime        int      // seconds (default 120)
+	MaxLifetime        int      // seconds (default 86400)
+	AllowThirdParty    bool     // default false; gated by ThirdPartyPrefixes
+	ThirdPartyPrefixes []string // `third-party-allowed-prefix` CIDRs
+	AllowPeer          bool     // default true unless `disable-peer` is set
+	DisablePeer        bool
+	MaxMappings        int  // per-subscriber cap (default 32)
+	RatePerClient      int  // req/sec per client (default 4, 0=disabled)
+	RatePerClientSet   bool `json:",omitempty"`
+	RateGlobal         int  // req/sec global (default 2000, 0=disabled)
+	RateGlobalSet      bool `json:",omitempty"`
 }
 
 // NAT64RuleSet defines NAT64 translation rules.

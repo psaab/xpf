@@ -864,6 +864,10 @@ type ControlRequest struct {
 	StandbyNeighbors     []NeighborSnapshot `json:"standby_neighbors,omitempty"`
 	StandbyNeighborRGIDs []int              `json:"standby_neighbor_rg_ids,omitempty"`
 	Fabrics              []FabricSnapshot   `json:"fabrics,omitempty"`
+	// #19582: RFC 6887 PCP dataplane pinning and HA lease sync verbs (additive).
+	PCPPin        *PCPPinControlRequest   `json:"pcp_pin,omitempty"`
+	PCPUnpin      *PCPUnpinControlRequest `json:"pcp_unpin,omitempty"`
+	PCPSyncImport []PCPSyncWire           `json:"pcp_sync_import,omitempty"`
 	// haActiveUntil carries, for an update_ha_state inventory, the deadline of
 	// every Active that only a transfer pre-activation authorized (#19103 fold
 	// 2). Unexported, so it never reaches the wire. The control primitive
@@ -962,6 +966,69 @@ type ControlResponse struct {
 	// tables, returned only by fib_dump (#11370).
 	FIBGeneration uint32         `json:"fib_generation,omitempty"`
 	FIBRoutes     []FibRouteWire `json:"fib_routes,omitempty"`
+	// #19582: RFC 6887 PCP dataplane pinning and HA lease sync responses (additive).
+	PCPPinResult    *PCPPinControlResponse `json:"pcp_pin_result,omitempty"`
+	PCPUnpinned     bool                   `json:"pcp_unpinned,omitempty"`
+	PCPSyncLeases   []PCPSyncWire          `json:"pcp_sync_leases,omitempty"`
+	PCPSyncImported uint64                 `json:"pcp_sync_imported,omitempty"`
+}
+
+// PCPFilterWire mirrors userspace-dp's PcpFilterWire (#19582).
+type PCPFilterWire struct {
+	RemoteIP   string `json:"remote_ip"`
+	PrefixLen  uint8  `json:"prefix_len"`
+	RemotePort uint16 `json:"remote_port"`
+}
+
+// PCPPinControlRequest mirrors userspace-dp's PcpPinControlRequest (#19582).
+type PCPPinControlRequest struct {
+	PoolName      string          `json:"pool_name"`
+	Protocol      uint8           `json:"protocol"`
+	InternalIP    string          `json:"internal_ip"`
+	InternalPort  uint16          `json:"internal_port"`
+	RoutingScope  uint32          `json:"routing_scope"`
+	SuggestedIP   string          `json:"suggested_ip,omitempty"`
+	SuggestedPort uint16          `json:"suggested_port"`
+	PreferFailure bool            `json:"prefer_failure"`
+	LifetimeSec   uint32          `json:"lifetime_sec"`
+	Nonce         [12]byte        `json:"nonce"`
+	Opcode        uint8           `json:"opcode"`
+	Filters       []PCPFilterWire `json:"filters,omitempty"`
+}
+
+// PCPPinControlResponse mirrors userspace-dp's PcpPinControlResponse (#19582).
+type PCPPinControlResponse struct {
+	Status       string `json:"status"`
+	PoolName     string `json:"pool_name,omitempty"`
+	ExternalIP   string `json:"external_ip,omitempty"`
+	ExternalPort uint16 `json:"external_port"`
+	Created      bool   `json:"created"`
+	Incarnation  uint64 `json:"incarnation"`
+}
+
+// PCPUnpinControlRequest mirrors userspace-dp's PcpUnpinControlRequest (#19582).
+type PCPUnpinControlRequest struct {
+	PoolName     string    `json:"pool_name"`
+	Protocol     uint8     `json:"protocol"`
+	InternalIP   string    `json:"internal_ip"`
+	InternalPort uint16    `json:"internal_port"`
+	RoutingScope uint32    `json:"routing_scope"`
+	Nonce        *[12]byte `json:"nonce,omitempty"`
+}
+
+// PCPSyncWire mirrors userspace-dp's PcpSyncWire (#19582).
+type PCPSyncWire struct {
+	PoolName       string          `json:"pool_name"`
+	Protocol       uint8           `json:"protocol"`
+	InternalIP     string          `json:"internal_ip"`
+	InternalPort   uint16          `json:"internal_port"`
+	RoutingScope   uint32          `json:"routing_scope"`
+	TranslatedIP   string          `json:"translated_ip"`
+	TranslatedPort uint16          `json:"translated_port"`
+	Nonce          [12]byte        `json:"nonce"`
+	Opcode         uint8           `json:"opcode"`
+	Filters        []PCPFilterWire `json:"filters,omitempty"`
+	RemainingNS    uint64          `json:"remaining_ns"`
 }
 
 // QueueEpochSnapshot is one queue-number/epoch pair. It is a list rather than

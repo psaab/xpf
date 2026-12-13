@@ -526,6 +526,7 @@ command by editing cmdtree.
 | `pkg/nicstats/` | Linux `ETHTOOL_GSTATS` hardware NIC drop counter reader normalizing vendor drop counters (`mlx5_core`, `ice`, `i40e`, `ixgbe`, `ena`, `virtio_net`, #19588) |
 | `pkg/optopic/` | Metadata registry for multiplexed operational RPCs (`ShowText` topics and `SystemAction` verbs, #16136) |
 | `pkg/osident/` | Invoking-process OS credential resolver for local CLI surfaces (#6701) |
+| `pkg/pcp/` | RFC 6887 Port Control Protocol (PCP v2) wire codec, state machine, rate limiter, UDP/5351 listener, and HA sync hooks (#19582) |
 | `pkg/peerclient/` | Transport-neutral peer-proxy reconciliation shared by CLI and gRPC frontends (#16154) |
 | `pkg/policymatch/` | Operator-side security-policy simulator shared by `match-policies` surfaces |
 | `pkg/ra/` | Embedded IPv6 Router Advertisement sender (replaces radvd) |

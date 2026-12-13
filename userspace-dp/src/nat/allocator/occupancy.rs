@@ -673,6 +673,42 @@ impl AddressOccupancy {
         self.words[w].load(Ordering::Acquire) & mask != 0
     }
 
+    /// Atomically claim a specific external port on this address (used by
+    /// RFC 6887 PCP `MAP`/`PREFER_FAILURE` and HA PCP lease sync), honoring
+    /// `#16035`/`#18713` small-pool quarantine when `query_tag` is `Some` and
+    /// `now_ns != 0`. Returns `true` iff `port` is within
+    /// `[port_low, port_low + range)`, not quarantined, and this call
+    /// transitioned its occupancy bit 0 -> 1.
+    #[inline]
+    pub(in crate::nat::allocator) fn claim_specific_port_at(
+        &self,
+        port: u16,
+        now_ns: u64,
+        query_tag: Option<u32>,
+    ) -> bool {
+        if self.range == 0 || port < self.port_low {
+            return false;
+        }
+        let offset = (port - self.port_low) as u32;
+        if offset >= self.range {
+            return false;
+        }
+        if let Some(tag) =
+            query_tag.filter(|_| self.range <= SMALL_POOL_QUARANTINE_MAX_RANGE && now_ns != 0)
+        {
+            let mut recycle = self.recycle.lock().unwrap_or_else(|e| e.into_inner());
+            if recycle.is_offset_quarantined_for(offset, tag, now_ns) {
+                return false;
+            }
+            if self.claim_offset(offset) {
+                recycle.clear_stamp_if_expired(offset, now_ns);
+                return true;
+            }
+            return false;
+        }
+        self.claim_offset(offset)
+    }
+
     /// Claim a free port for `key` (the caller's flow tuple fold):
     /// RFC 6056 keyed start, then a bounded forward probe over at most
     /// `range` distinct offsets, then the FIFO recycle ring (#3011,

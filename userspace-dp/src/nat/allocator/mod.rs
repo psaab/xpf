@@ -139,7 +139,12 @@ mod deterministic;
 mod flows;
 mod lease_table;
 mod occupancy;
+mod pcp;
 mod quarantine_tag;
+
+pub(crate) use pcp::{
+    PcpFilter, PcpLeaseMeta, PcpPinError, PcpPinGrant, PcpPinRequest, PcpSyncRecord,
+};
 
 #[cfg(test)]
 mod tests_deterministic_vectors_17124;
@@ -1353,6 +1358,10 @@ pub(super) struct PersistentLease {
     // tombstone still fences imports. Set only by `clear_persistent_leases`;
     // every mint/install path constructs `false`.
     pub(super) revoked: bool,
+    /// #19582: true when this lease is pinned by an active RFC 6887 PCP MAP/PEER
+    /// mapping. Detailed PCP metadata (nonce, opcode, FILTER list) lives in
+    /// `PortAllocatorLiveState::pcp_metadata` so `PersistentLease` stays `Copy`.
+    pub(super) pcp_pinned: bool,
 }
 
 /// Incumbent reservation metadata needed to undo a rejected synced replacement.
@@ -1447,6 +1456,8 @@ pub(super) struct PortAllocatorLiveState {
     /// `reseed_retained_from` / `reseed_retained_deterministic_v6_from`.
     /// Stored as `Weak` targets so old/new allocators never form `Arc` cycles.
     carry_targets: Vec<carry_link::CarryTarget>,
+    /// #19582: PCP-pinned mapping metadata (nonce, opcode, FILTER list, deadline).
+    pub(super) pcp_metadata: FxHashMap<PersistentSourceKey, PcpLeaseMeta>,
     gc_counter: u32,
 }
 
@@ -1685,6 +1696,7 @@ impl PortAllocatorLiveState {
             key,
         );
         self.persistent_permissions.remove(key);
+        self.pcp_metadata.remove(key);
         Some(lease)
     }
 
@@ -2217,6 +2229,8 @@ struct PortAllocatorShared {
     /// #19314: fast-path hint set (`Release`) when `live.carry_targets` is
     /// non-empty, cleared when all carry targets are pruned dead.
     has_carry_targets: std::sync::atomic::AtomicBool,
+    /// #19582: inline count of active PCP-pinned mappings for O(1) lock-free fast-path gating.
+    pcp_pinned_count: AtomicU64,
     allocations_total: AtomicU64,
     reuses_total: AtomicU64,
     exhaustion_total: AtomicU64,
@@ -2339,6 +2353,7 @@ impl Default for PortAllocator {
                 live: RwLock::new(PortAllocatorLiveState::default()),
                 probe_excluded_hit: std::sync::atomic::AtomicBool::new(false),
                 has_carry_targets: std::sync::atomic::AtomicBool::new(false),
+                pcp_pinned_count: AtomicU64::new(0),
                 allocations_total: AtomicU64::new(0),
                 reuses_total: AtomicU64::new(0),
                 exhaustion_total: AtomicU64::new(0),
@@ -2483,6 +2498,7 @@ impl PortAllocator {
                 live: RwLock::new(PortAllocatorLiveState::new(num_addresses)),
                 probe_excluded_hit: std::sync::atomic::AtomicBool::new(false),
                 has_carry_targets: std::sync::atomic::AtomicBool::new(false),
+                pcp_pinned_count: AtomicU64::new(0),
                 allocations_total: AtomicU64::new(0),
                 reuses_total: AtomicU64::new(0),
                 exhaustion_total: AtomicU64::new(0),
@@ -2842,6 +2858,37 @@ impl PortAllocator {
             {
                 continue;
             }
+            if lease.pcp_pinned {
+                if let Some(meta) = live.pcp_metadata.get(key) {
+                    // #19582: reject NEW inbound connections once the PCP
+                    // deadline has elapsed, even if existing flows are draining.
+                    if meta.expires_at_ns <= now_ns {
+                        continue;
+                    }
+                    // Enforce rule/zone/source-prefix/scope isolation so a PCP
+                    // pin cannot be hijacked from another zone, rule, or tenant.
+                    if !rule.matches_pcp_inbound_rule(ingress_zone, key.src_ip)
+                        || !meta.permits_scope(arrival_scope, ingress_zone)
+                    {
+                        continue;
+                    }
+                    saw_lease = true;
+                    if !meta.permits_inbound(remote_ip, remote_port) {
+                        continue;
+                    }
+                    let candidate = PersistentInbound::Permitted {
+                        internal_ip: key.src_ip,
+                        internal_port: key.src_port,
+                        address_only: lease.address_only,
+                        lease_key: Some(*key),
+                    };
+                    if matched.is_some_and(|previous| previous != candidate) {
+                        return PersistentInbound::Denied;
+                    }
+                    matched = Some(candidate);
+                    continue;
+                }
+            }
             let permissions = live.persistent_permissions.get(key);
             // Admission is ANY granting bucket, never first-bucket-terminal:
             // the exact caller's-pair bucket is tried first, but a hit there
@@ -2921,6 +2968,7 @@ impl PortAllocator {
         remote_port: u16,
         now_ns: u64,
         arrival_scope: u32,
+        ingress_zone: &str,
     ) -> PersistentInbound {
         let reverse = ReverseIdentityBaseKey {
             protocol,
@@ -2943,6 +2991,31 @@ impl PortAllocator {
                     && lease.expires_at_ns <= now_ns)
             {
                 continue;
+            }
+            if lease.pcp_pinned {
+                if let Some(meta) = live.pcp_metadata.get(key) {
+                    if meta.expires_at_ns <= now_ns {
+                        continue;
+                    }
+                    if !meta.permits_scope(arrival_scope, ingress_zone) {
+                        continue;
+                    }
+                    saw_lease = true;
+                    if !meta.permits_inbound(remote_ip, remote_port) {
+                        continue;
+                    }
+                    let candidate = PersistentInbound::Permitted {
+                        internal_ip: key.src_ip,
+                        internal_port: key.src_port,
+                        address_only: lease.address_only,
+                        lease_key: Some(*key),
+                    };
+                    if matched.is_some_and(|previous| previous != candidate) {
+                        return PersistentInbound::Denied;
+                    }
+                    matched = Some(candidate);
+                    continue;
+                }
             }
             // #15133: a lease this rule never minted on (no bucket for its
             // scope) is not this rule's to deny — skip it as a miss so a
@@ -3145,12 +3218,15 @@ impl PortAllocator {
         }
         let mut refresh = None;
         let revoked_until_ns = live.revoked_persistent.get(&key).copied();
+        let pcp_deadline = live.pcp_metadata.get(&key).map(|m| m.expires_at_ns);
         let revoked = if let Some(lease) = live.persistent_by_source.get_mut(&key) {
             lease.inbound_flows = lease.inbound_flows.saturating_sub(1);
             if lease.inbound_flows == 0 && lease.active_flows == 0 {
                 let old = lease.expires_at_ns;
                 let new = if lease.revoked {
                     now_ns
+                } else if lease.pcp_pinned {
+                    pcp_deadline.unwrap_or_else(|| now_ns.saturating_add(lease.timeout_ns))
                 } else {
                     now_ns.saturating_add(lease.timeout_ns)
                 };
@@ -3209,6 +3285,7 @@ impl PortAllocator {
             remote_port,
             now_ns,
             arrival_scope,
+            ingress_zone,
         )
     }
 
@@ -3330,7 +3407,10 @@ impl PortAllocator {
                         live.remove_persistent_address_only_owner(key, lease);
                         if let Some(stored_lease) = live.persistent_by_source.get_mut(&key) {
                             stored_lease.revoked = true;
+                            stored_lease.pcp_pinned = false;
                         }
+                        live.pcp_metadata.remove(&key);
+                        self.sync_pcp_pinned_count_locked(&live);
                     }
                     continue;
                 }
@@ -3342,6 +3422,7 @@ impl PortAllocator {
                     }
                 }
             }
+            self.sync_pcp_pinned_count_locked(&live);
             if !live.carry_targets.is_empty() {
                 let cleared_keys: Vec<PersistentSourceKey> =
                     leases.iter().map(|(key, _)| *key).collect();
@@ -3393,7 +3474,10 @@ impl PortAllocator {
                         live.remove_persistent_address_only_owner(key, lease);
                         if let Some(stored_lease) = live.persistent_by_source.get_mut(&key) {
                             stored_lease.revoked = true;
+                            stored_lease.pcp_pinned = false;
                         }
+                        live.pcp_metadata.remove(&key);
+                        self.sync_pcp_pinned_count_locked(&live);
                     }
                     continue;
                 }
@@ -3403,6 +3487,7 @@ impl PortAllocator {
                     }
                 }
             }
+            self.sync_pcp_pinned_count_locked(&live);
             if !live.carry_targets.is_empty() {
                 self.propagate_carry_clear_persistent_leases_locked(&mut live, cleared_keys, now_ns);
             }
@@ -4019,6 +4104,7 @@ impl PortAllocator {
             if let Some((addr_index, port)) = retired.freed_port {
                 self.free_unstamped_translated_port_at(addr_index, port, now_ns);
             }
+            self.sync_pcp_pinned_count_locked(&live);
         }
         true
     }
@@ -4369,7 +4455,7 @@ impl PortAllocator {
         // A GC-of-expired-leases-first pass is preserved for the near-capacity
         // case by falling through to `allocate_translation_locked` when every
         // target address's bitmap is full (the fast, non-GC'd view).
-        if !persistent_nat {
+        if !persistent_nat && !self.has_pcp_pins() {
             let start_abs =
                 self.address_index(flow.src_ip, family_offset, family_len, address_persistent);
             let start_rel = start_abs.saturating_sub(family_offset);
@@ -4742,6 +4828,7 @@ impl PortAllocator {
                         // #10789-F4: minted by a local lookup — exportable.
                         imported: false,
                         revoked: false,
+                        pcp_pinned: false,
                     },
                 );
                 live.record_persistent_permission_with_zones(
@@ -4803,6 +4890,13 @@ impl PortAllocator {
                     );
                 }
                 return Ok(existing);
+            }
+            if !persistent_nat && self.has_pcp_pins() {
+                if let Some(res) =
+                    self.try_reuse_pcp_pin_for_outbound_locked(&mut live, &mut __shard, flow, now_ns, holder)
+                {
+                    return res;
+                }
             }
             if let Some(key) = persistent_key {
                 if Self::persistent_permission_refused_locked(
@@ -5068,6 +5162,13 @@ impl PortAllocator {
                     );
                 }
                 return Ok(existing);
+            }
+            if !persistent_nat && self.has_pcp_pins() {
+                if let Some(res) =
+                    self.try_reuse_pcp_pin_for_outbound_locked(&mut live, &mut __shard, flow, now_ns, holder)
+                {
+                    return res;
+                }
             }
             if let Some(key) = persistent_key {
                 if Self::persistent_permission_refused_locked(
@@ -5554,6 +5655,7 @@ impl PortAllocator {
                     if let Some((addr_index, port)) = retired.freed_port {
                         self.free_persistent_lease_port_at(addr_index, port, key.protocol, now_ns);
                     }
+                    self.sync_pcp_pinned_count_locked(live);
                 }
                 return LeaseReuse::NoLease;
             }
@@ -5645,6 +5747,7 @@ impl PortAllocator {
                     if let Some((addr_index, port)) = retired.freed_port {
                         self.free_persistent_lease_port_at(addr_index, port, key.protocol, now_ns);
                     }
+                    self.sync_pcp_pinned_count_locked(live);
                 }
                 LeaseReuse::NoLease
             }
@@ -5679,6 +5782,9 @@ impl PortAllocator {
         else {
             return false;
         };
+        if retired.lease.pcp_pinned {
+            self.sync_pcp_pinned_count_locked(live);
+        }
         if let Some((addr_index, port)) = retired.freed_port {
             self.free_persistent_lease_port_at(addr_index, port, key.protocol, now_ns);
         }
@@ -5878,6 +5984,7 @@ impl PortAllocator {
         let mut refresh_expiry = None;
         let revoked_until_ns = live.revoked_persistent.get(&key).copied();
         let mut revoked = false;
+        let pcp_deadline = live.pcp_metadata.get(&key).map(|m| m.expires_at_ns);
         if let Some(lease) = live.persistent_by_source.get_mut(&key) {
             revoked = lease.revoked;
             lease.completed_flows = lease.completed_flows.saturating_add(1);
@@ -5887,6 +5994,8 @@ impl PortAllocator {
                 let old_expires_at_ns = lease.expires_at_ns;
                 let expires_at_ns = if revoked {
                     now_ns
+                } else if lease.pcp_pinned {
+                    pcp_deadline.unwrap_or_else(|| now_ns.saturating_add(lease.timeout_ns))
                 } else {
                     now_ns.saturating_add(lease.timeout_ns)
                 };
@@ -6310,12 +6419,21 @@ impl PortAllocator {
                 .get(&key)
                 .is_some_and(|lease| lease.revoked);
             let mut insert_expiry = None;
+            let pcp_meta_expiry = live.pcp_metadata.get(&key).map(|m| m.expires_at_ns);
             if let Some(lease) = live.persistent_by_source.get_mut(&key) {
                 lease.active_flows = lease.active_flows.saturating_sub(1);
                 if lease.active_flows == 0 && lease.inbound_flows == 0 {
                     if revoked {
                         lease.expires_at_ns = now_ns;
                         insert_expiry = Some((lease.addr_index, now_ns));
+                    } else if lease.pcp_pinned {
+                        // #19582: a PCP-pinned lease stays alive until its PCP
+                        // lifetime expires, is explicitly unpinned, or is cleared;
+                        // rolling back the first flow must not delete the pin.
+                        if let Some(meta_exp) = pcp_meta_expiry {
+                            lease.expires_at_ns = lease.expires_at_ns.max(meta_exp);
+                        }
+                        insert_expiry = Some((lease.addr_index, lease.expires_at_ns));
                     } else if lease.activation_saw_completion {
                         let expires_at_ns = now_ns.saturating_add(lease.timeout_ns);
                         lease.expires_at_ns = expires_at_ns;
@@ -6342,6 +6460,7 @@ impl PortAllocator {
             }
             if remove_lease {
                 live.remove_persistent_lease(&key);
+                self.sync_pcp_pinned_count_locked(live);
                 // #6041: an address-only lease holds no pool port bit — only a
                 // PAT lease frees its port when the fresh-activation rollback
                 // removes it. #19166: unpublished fresh-lease rollback skips
@@ -7071,6 +7190,7 @@ impl PortAllocator {
                     address_only: false,
                     imported: false,
                     revoked: false,
+                    pcp_pinned: false,
                 },
             );
             self.shared.flows.insert_in_shard(&mut __shard, flow, new_alloc);
@@ -7544,10 +7664,35 @@ impl PortAllocator {
                         .map(|lease| (*key, *lease))
                 })
                 .collect();
+        let carried_pcp_idle: Vec<(PersistentSourceKey, PersistentLease, PcpLeaseMeta, usize)> =
+            prev_live
+                .persistent_by_source
+                .iter()
+                .filter_map(|(key, lease)| {
+                    if carried_leases.contains_key(key)
+                        || !lease.pcp_pinned
+                        || lease.revoked
+                        || lease.expires_at_ns <= now_ns
+                    {
+                        return None;
+                    }
+                    let meta = prev_live.pcp_metadata.get(key)?.clone();
+                    if meta.expires_at_ns <= now_ns {
+                        return None;
+                    }
+                    let &new_index = index_map.get(&lease.addr_index)?;
+                    if !self.port_in_range(new_index, lease.translated.port) {
+                        return None;
+                    }
+                    Some((*key, *lease, meta, new_index))
+                })
+                .collect();
+        let carried_pcp_idle_keys: FxHashSet<PersistentSourceKey> =
+            carried_pcp_idle.iter().map(|(k, _, _, _)| *k).collect();
         // #7560: count the persistent leases this pass is about to drop,
         // split by whether their address survived the pool change.
         for (key, lease) in &prev_live.persistent_by_source {
-            if carried_leases.contains_key(key) {
+            if carried_leases.contains_key(key) || carried_pcp_idle_keys.contains(key) {
                 continue;
             }
             if index_map.contains_key(&lease.addr_index) {
@@ -7716,6 +7861,27 @@ impl PortAllocator {
             } else {
                 out.refused += 1;
             }
+        }
+        // #19582: carry PCP metadata onto active carried leases and carry
+        // unexpired idle PCP pins across the pool reload.
+        {
+            let mut next_live = self.lock_live();
+            for (key, prev_lease) in &carried_leases {
+                if !prev_lease.pcp_pinned {
+                    continue;
+                }
+                if let Some(meta) = prev_live.pcp_metadata.get(key) {
+                    if let Some(slot) = next_live.persistent_by_source.get_mut(key) {
+                        slot.pcp_pinned = true;
+                        slot.expires_at_ns = slot.expires_at_ns.max(meta.expires_at_ns);
+                        next_live.pcp_metadata.insert(*key, meta.clone());
+                    }
+                }
+            }
+            self.sync_pcp_pinned_count_locked(&next_live);
+        }
+        for (key, lease, meta, new_index) in carried_pcp_idle {
+            let _ = self.carry_idle_pcp_lease_from_reseed(key, lease, meta, new_index, now_ns);
         }
         carry_link::register_carry_target_locked(
             prev,
@@ -8498,6 +8664,7 @@ impl PortAllocator {
                     // source lease's `imported` flag).
                     imported: imported_lease,
                     revoked: false,
+                    pcp_pinned: false,
                 },
             );
             persistent_key
@@ -9085,6 +9252,7 @@ impl PortAllocator {
                         // #10789-F4 / #19313 / #19314: explicit lease origin.
                         imported: imported_lease,
                         revoked: false,
+                        pcp_pinned: false,
                     },
                 );
             }
@@ -10120,6 +10288,7 @@ impl PortAllocator {
                 if let Some((addr_index, port)) = retired.freed_port {
                     self.free_persistent_lease_port_at(addr_index, port, key.protocol, now_ns);
                 }
+                self.sync_pcp_pinned_count_locked(&live);
             }
         }
 
@@ -10381,6 +10550,7 @@ impl PortAllocator {
                     address_only: true,
                     imported: false,
                     revoked: false,
+                    pcp_pinned: false,
                 },
             );
             self.shared
@@ -10802,6 +10972,9 @@ impl PortAllocator {
         let Some(retired) = lease_table::retire_idle_lease_locked(live, &key) else {
             return false;
         };
+        if retired.lease.pcp_pinned {
+            self.sync_pcp_pinned_count_locked(live);
+        }
         if let Some((addr_index, port)) = retired.freed_port {
             freed.push((addr_index, port, key.protocol));
         }

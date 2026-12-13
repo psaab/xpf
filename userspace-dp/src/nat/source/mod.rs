@@ -447,6 +447,75 @@ impl SourceNatRule {
         }
     }
 
+    /// #19582: does this source-NAT rule admit an inbound packet arriving on
+    /// `ingress_zone` for a PCP-pinned mapping owned by `internal_ip`?
+    /// Enforces rule health, `to_zone`, and source-address prefix scoping so a
+    /// PCP pin cannot be hijacked across rules, zones, or tenants.
+    pub(crate) fn matches_pcp_inbound_rule(&self, ingress_zone: &str, internal_ip: IpAddr) -> bool {
+        if self.lenient_match_dropped
+            || self.off
+            || !self.pool_mode
+            || self.no_translation
+            || self.deterministic_v4.is_some()
+            || self.pool_failure.is_some()
+        {
+            return false;
+        }
+        if !self.to_zone.is_empty() && !ingress_zone.is_empty() && self.to_zone != ingress_zone {
+            return false;
+        }
+        if self.source_constrained {
+            let matched = match internal_ip {
+                IpAddr::V4(v4) => self.source_v4.iter().any(|p| p.contains(v4)),
+                IpAddr::V6(v6) => self.source_v6.iter().any(|p| p.contains(v6)),
+            };
+            if !matched {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// #19582: cross-domain overlap probe for PCP external tuple candidates.
+    /// Must be called WITHOUT holding `self.pool_allocator.live` (#19244).
+    pub(crate) fn pcp_candidate_excluded(
+        &self,
+        protocol: u8,
+        internal_ip: IpAddr,
+        internal_port: u16,
+        routing_scope: u32,
+        translated: TranslatedTuple,
+    ) -> bool {
+        let probe_dst = match translated.ip {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        };
+        let flow = SourceNatFlowKey {
+            protocol,
+            src_ip: internal_ip,
+            src_port: internal_port,
+            dst_ip: probe_dst,
+            dst_port: 0,
+            routing_scope,
+        };
+        let peer = peer_owns_wire_identity(self, flow, translated);
+        let iface = self.iface_overlap_owners.as_deref().is_some_and(|o| {
+            std::sync::atomic::fence(Ordering::SeqCst);
+            o.interface_holds(flow, translated, &self.pool_allocator)
+        });
+        let static_owns = static_owns_wire_identity(
+            self.static_externals.as_deref(),
+            translated.ip,
+            translated.port,
+        );
+        let nptv6_owns = nptv6_owns_wire_identity(
+            self.nptv6_externals.as_deref().map(|v| &v[..]),
+            translated.ip,
+            (!self.to_zone.is_empty()).then_some(self.to_zone.as_str()),
+        );
+        peer || iface || static_owns || nptv6_owns
+    }
+
     /// Build the allocator key with an EXPLICIT port range. The resolve pass
     /// (#6812) keys a rule BEFORE its allocator exists, so it cannot read the
     /// range back off `pool_allocator` (still the empty default there); the

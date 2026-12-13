@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -17,7 +18,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/keepalive"
-	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
 	"github.com/psaab/xpf/pkg/authz"
@@ -44,6 +44,7 @@ import (
 	"github.com/psaab/xpf/pkg/logging"
 	"github.com/psaab/xpf/pkg/natpoolalarm"
 	"github.com/psaab/xpf/pkg/nfqueue"
+	"github.com/psaab/xpf/pkg/pcp"
 	"github.com/psaab/xpf/pkg/ra"
 	"github.com/psaab/xpf/pkg/routing"
 	"github.com/psaab/xpf/pkg/rpm"
@@ -170,6 +171,10 @@ type Config struct {
 	// #19588: rolling 1s (10m) and 1m (24h) interface traffic rate history
 	// for `show interfaces rates [1s|1m]`.
 	RatesFn func(window time.Duration, iface string) RatesSnapshot
+	// #19582: RFC 6887 PCP v2 server callbacks for remote CLI ShowText & SystemAction.
+	PCPStatsFn  func() *pcp.Stats
+	PCPLeasesFn func() []pcp.LeaseInfo
+	PCPClearFn  func(netip.Addr) int
 	// #846: atomic commit+apply callbacks. The daemon holds its
 	// apply semaphore across configstore.Commit, applyConfig, and
 	// (for gRPC) syncConfigToPeer, so two concurrent committers
@@ -276,6 +281,9 @@ type Server struct {
 	lldpNeighborsFn             func() []*lldp.Neighbor
 	ddnsStatsFn                 func() *dhcpserver.DDNSStats
 	ddnsOwnedRecordsFn          func() []dhcpserver.DDNSOwnedRecordView
+	pcpStatsFn                  func() *pcp.Stats
+	pcpLeasesFn                 func() []pcp.LeaseInfo
+	pcpClearFn                  func(netip.Addr) int
 	surfaceADDNSStatsFn         func() *ddnspkg.SurfaceAStats
 	surfaceADDNSStatusFn        func() []ddnspkg.SurfaceAStatusView
 	surfaceADDNSForceFn         func(force bool) (bool, string)
@@ -471,6 +479,9 @@ func NewServer(addr string, cfg Config) *Server {
 		lldpNeighborsFn:             cfg.LLDPNeighborsFn,
 		ddnsStatsFn:                 cfg.DDNSStatsFn,
 		ddnsOwnedRecordsFn:          cfg.DDNSOwnedRecordsFn,
+		pcpStatsFn:                  cfg.PCPStatsFn,
+		pcpLeasesFn:                 cfg.PCPLeasesFn,
+		pcpClearFn:                  cfg.PCPClearFn,
 		surfaceADDNSStatsFn:         cfg.SurfaceADDNSStatsFn,
 		surfaceADDNSStatusFn:        cfg.SurfaceADDNSStatusFn,
 		surfaceADDNSForceFn:         cfg.SurfaceADDNSForceFn,
@@ -1477,19 +1488,4 @@ func (s *Server) fabricAllowlistStreamInterceptor(srv interface{}, ss grpc.Serve
 		slog.Debug("fabric gRPC listener denied non-allowlisted stream method", "method", info.FullMethod)
 	}
 	return status.Errorf(codes.PermissionDenied, "stream method %s is not permitted on the cluster fabric listener", info.FullMethod)
-}
-
-// peerSessionID derives a stable session identifier from the gRPC peer address.
-// #5849: this is now only the FALLBACK identity (connSessionID) for a direct
-// in-process call / unit test / the impossible crypto/rand-failure path — the
-// config-session lifecycle is otherwise keyed by the connection-scoped id from
-// configLockStatsHandler. It is NOT used as durable identity on its own: a
-// reused peer address must not inherit or release an earlier connection's
-// session.
-func peerSessionID(ctx context.Context) string {
-	p, ok := peer.FromContext(ctx)
-	if !ok {
-		return ""
-	}
-	return p.Addr.String()
 }

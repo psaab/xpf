@@ -3455,7 +3455,121 @@ fn wire_invariant_default_specimens() {
                 link_local: false,
             }],
             standby_neighbor_rg_ids: vec![1],
+            pcp_pin: Some(PcpPinControlRequest {
+                pool_name: "pool1".into(),
+                protocol: 17,
+                internal_ip: "100.64.0.10".into(),
+                internal_port: 5060,
+                routing_scope: 0,
+                suggested_ip: "203.0.113.10".into(),
+                suggested_port: 45000,
+                prefer_failure: true,
+                lifetime_sec: 300,
+                nonce: [1; 12],
+                opcode: 1,
+                filters: vec![PcpFilterWire {
+                    remote_ip: "198.51.100.0".into(),
+                    prefix_len: 24,
+                    remote_port: 443,
+                }],
+            }),
+            pcp_unpin: Some(PcpUnpinControlRequest {
+                pool_name: "pool1".into(),
+                protocol: 17,
+                internal_ip: "100.64.0.10".into(),
+                internal_port: 5060,
+                routing_scope: 0,
+                nonce: Some([1; 12]),
+            }),
+            pcp_sync_import: vec![PcpSyncWire {
+                pool_name: "pool1".into(),
+                protocol: 17,
+                internal_ip: "100.64.0.10".into(),
+                internal_port: 5060,
+                routing_scope: 0,
+                translated_ip: "203.0.113.10".into(),
+                translated_port: 45000,
+                nonce: [1; 12],
+                opcode: 1,
+                filters: vec![PcpFilterWire {
+                    remote_ip: "198.51.100.0".into(),
+                    prefix_len: 24,
+                    remote_port: 443,
+                }],
+                remaining_ns: 300_000_000_000,
+            }],
             ..Default::default()
+        }),
+    );
+    s.insert(
+        "pcp_filter_wire".into(),
+        dump(&PcpFilterWire {
+            remote_ip: "198.51.100.0".into(),
+            prefix_len: 24,
+            remote_port: 443,
+        }),
+    );
+    s.insert(
+        "pcp_pin_control_request".into(),
+        dump(&PcpPinControlRequest {
+            pool_name: "pool1".into(),
+            protocol: 17,
+            internal_ip: "100.64.0.10".into(),
+            internal_port: 5060,
+            routing_scope: 0,
+            suggested_ip: "203.0.113.10".into(),
+            suggested_port: 45000,
+            prefer_failure: true,
+            lifetime_sec: 300,
+            nonce: [1; 12],
+            opcode: 1,
+            filters: vec![PcpFilterWire {
+                remote_ip: "198.51.100.0".into(),
+                prefix_len: 24,
+                remote_port: 443,
+            }],
+        }),
+    );
+    s.insert(
+        "pcp_pin_control_response".into(),
+        dump(&PcpPinControlResponse {
+            status: "ok".into(),
+            pool_name: "pool1".into(),
+            external_ip: "203.0.113.10".into(),
+            external_port: 45000,
+            created: true,
+            incarnation: 7,
+        }),
+    );
+    s.insert(
+        "pcp_unpin_control_request".into(),
+        dump(&PcpUnpinControlRequest {
+            pool_name: "pool1".into(),
+            protocol: 17,
+            internal_ip: "100.64.0.10".into(),
+            internal_port: 5060,
+            routing_scope: 0,
+            nonce: Some([1; 12]),
+        }),
+    );
+    s.insert(
+        "pcp_sync_wire".into(),
+        dump(&PcpSyncWire {
+            pool_name: "pool1".into(),
+            protocol: 17,
+            internal_ip: "100.64.0.10".into(),
+            internal_port: 5060,
+            routing_scope: 0,
+            translated_ip: "203.0.113.10".into(),
+            translated_port: 45000,
+            nonce: [1; 12],
+            opcode: 1,
+            filters: vec![PcpFilterWire {
+                remote_ip: "198.51.100.0".into(),
+                prefix_len: 24,
+                remote_port: 443,
+            }],
+            remaining_ns: 300_000_000_000,
         }),
     );
     s.insert(
@@ -3526,6 +3640,33 @@ fn wire_invariant_default_specimens() {
             session_export_abandoned: true,
             policy_delete_errors: vec!["16132-delete".into()],
             fib_routes: vec![populated_fib_route.clone()],
+            pcp_pin_result: Some(PcpPinControlResponse {
+                status: "ok".into(),
+                pool_name: "pool1".into(),
+                external_ip: "203.0.113.10".into(),
+                external_port: 45000,
+                created: true,
+                incarnation: 7,
+            }),
+            pcp_unpinned: true,
+            pcp_sync_leases: vec![PcpSyncWire {
+                pool_name: "pool1".into(),
+                protocol: 17,
+                internal_ip: "100.64.0.10".into(),
+                internal_port: 5060,
+                routing_scope: 0,
+                translated_ip: "203.0.113.10".into(),
+                translated_port: 45000,
+                nonce: [1; 12],
+                opcode: 1,
+                filters: vec![PcpFilterWire {
+                    remote_ip: "198.51.100.0".into(),
+                    prefix_len: 24,
+                    remote_port: 443,
+                }],
+                remaining_ns: 300_000_000_000,
+            }],
+            pcp_sync_imported: 1,
             ..Default::default()
         }),
     );

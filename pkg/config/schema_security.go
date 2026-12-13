@@ -1115,6 +1115,8 @@ var schemaSecurity = &schemaNode{desc: "Security configuration", closedWorld: tr
 				"address": {desc: "Address, prefix or range to answer NDP for", args: 1, multi: true, placeholder: "<address>", children: nil},
 			}},
 		}},
+		// #19582: RFC 6887 Port Control Protocol (PCP v2) server configuration.
+		"pcp": natPCPSchemaNode(),
 	}},
 	// #15672: `global` plus named books via wildcard. A book named
 	// `global` would be claimed by the wildcard if `global` were not a

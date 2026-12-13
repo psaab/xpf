@@ -953,6 +953,9 @@ func (s *Server) SystemAction(ctx context.Context, req *pb.SystemActionRequest) 
 		}
 		return &pb.SystemActionResponse{Message: "NAT translation statistics cleared"}, nil
 
+	case "clear-nat-pcp":
+		return s.clearNATPCPAction(req.GetTarget())
+
 	case "clear-persistent-nat":
 		// Resolve the live dataplane once so the clear and the mirror update
 		// describe the same published backend.

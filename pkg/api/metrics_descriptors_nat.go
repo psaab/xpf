@@ -177,4 +177,35 @@ func (c *xpfCollector) initNATDescriptors() {
 		"1 while this source-NAT pool is quarantined by the runtime interface-SNAT egress overlap (#7717/#16547), 0 otherwise.",
 		[]string{"pool"}, nil,
 	)
+	// #19582: RFC 6887 PCP server counters and gauges.
+	c.natPCPRequestsTotal = prometheus.NewDesc(
+		"xpf_nat_pcp_requests_total",
+		"Total RFC 6887 PCP requests received, labeled by opcode.",
+		[]string{"opcode"}, nil,
+	)
+	c.natPCPResponsesTotal = prometheus.NewDesc(
+		"xpf_nat_pcp_responses_total",
+		"Total RFC 6887 PCP responses emitted, labeled by RFC result code.",
+		[]string{"result"}, nil,
+	)
+	c.natPCPDropsTotal = prometheus.NewDesc(
+		"xpf_nat_pcp_drops_total",
+		"Total silently dropped PCP datagrams, labeled by drop reason.",
+		[]string{"reason"}, nil,
+	)
+	c.natPCPLeaseEventsTotal = prometheus.NewDesc(
+		"xpf_nat_pcp_lease_events_total",
+		"Total PCP lease lifecycle transitions, labeled by event kind.",
+		[]string{"event"}, nil,
+	)
+	c.natPCPActiveLeases = prometheus.NewDesc(
+		"xpf_nat_pcp_active_leases",
+		"Current number of active PCP-pinned NAT mappings.",
+		nil, nil,
+	)
+	c.natPCPEpochSeconds = prometheus.NewDesc(
+		"xpf_nat_pcp_epoch_seconds",
+		"Current RFC 6887 PCP server monotonic epoch time in seconds.",
+		nil, nil,
+	)
 }

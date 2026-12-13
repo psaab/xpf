@@ -113,6 +113,7 @@ const (
 	shutdownAggregatorStopCap   = 400 * time.Millisecond
 	shutdownIPsecRebindStopCap  = 400 * time.Millisecond
 	shutdownSNMPStopCap         = 400 * time.Millisecond
+	shutdownPCPStopCap          = 300 * time.Millisecond
 	shutdownFlowExportStopCap   = 500 * time.Millisecond
 	shutdownIPFIXExportStopCap  = 500 * time.Millisecond
 	shutdownFeedsStopCap        = 300 * time.Millisecond
@@ -344,6 +345,9 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	// teardown.
 	d.proxyARPShuttingDown.Store(true)
 	d.stopProxyARPResponders()
+	// #19582: non-blocking PCP shutdown latch in Tier 0; socket close + worker
+	// drain run bounded in Tier 3 so Tier 0 stays instant.
+	d.pcpShuttingDown.Store(true)
 
 	// #2926 / #6788: fence background applies FIRST, then bound control I/O,
 	// latch DHCP quiesce and non-blocking cancel latches for autonomous
@@ -726,6 +730,11 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	// Stop the SNMP agent + link-state trap monitor (#3967).
 	budget.runStep("snmp-teardown", shutdownSNMPStopCap, 0, func() {
 		d.teardownSNMP()
+	})
+
+	// Stop the PCP UDP listener and join its goroutines (#19582).
+	budget.runStep("pcp-stop", shutdownPCPStopCap, 0, func() {
+		d.stopPCP()
 	})
 
 	// Clean up flow exporters (O(1) bounded per family, never 3*N s across N groups).

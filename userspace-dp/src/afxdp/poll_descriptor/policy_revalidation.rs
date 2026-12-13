@@ -586,7 +586,7 @@ fn persistent_nat_destination(
 ) -> Option<NatDecision> {
     let mut persistent_dnat = None;
     for rule in &forwarding.source_nat_rules {
-        if !rule.persistent_nat || !rule.pool_mode {
+        if !rule.pool_mode || (!rule.persistent_nat && !rule.pool_allocator.has_pcp_pins()) {
             continue;
         }
         let pool_contains_target = match forward_key.dst_ip {

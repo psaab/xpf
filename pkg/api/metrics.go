@@ -256,6 +256,14 @@ type xpfCollector struct {
 	ifaceSNATOverlapAddresses   *prometheus.Desc
 	ifaceSNATOverlapQuarantined *prometheus.Desc
 
+	// RFC 6887 PCP server metrics (#19582)
+	natPCPRequestsTotal    *prometheus.Desc
+	natPCPResponsesTotal   *prometheus.Desc
+	natPCPDropsTotal       *prometheus.Desc
+	natPCPLeaseEventsTotal *prometheus.Desc
+	natPCPActiveLeases     *prometheus.Desc
+	natPCPEpochSeconds     *prometheus.Desc
+
 	// DHCP lease gauge
 	dhcpLeasesActive *prometheus.Desc
 
@@ -1801,6 +1809,7 @@ func (c *xpfCollector) collectContext(ctx context.Context, ch chan<- prometheus.
 	c.collectDHCPMetrics(ch)
 	c.collectDDNSMetrics(ch)
 	c.collectSurfaceADDNSMetrics(ch)
+	c.collectPCPMetrics(ch)
 	c.collectSystemMetrics(ch)
 	c.collectClusterRGMemberShimDebt(ch)
 	c.collectClusterGARPBurstErrors(ch)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net/netip"
 	"strconv"
 
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
@@ -153,6 +154,33 @@ func (c *ctl) handleClearSecurity(args []string) error {
 			}
 			resp, err := c.client.SystemAction(c.ctx(), &pb.SystemActionRequest{
 				Action: "clear-nat-counters",
+			})
+			if err != nil {
+				return fmt.Errorf("%v", err)
+			}
+			fmt.Println(resp.Message)
+			return nil
+		}
+		if len(args) >= 2 && args[1] == "pcp" {
+			rest := args[2:]
+			target := ""
+			switch len(rest) {
+			case 0:
+			case 2:
+				if rest[0] != "address" {
+					return fmt.Errorf("usage: clear security nat pcp [address <ip>]")
+				}
+				addr, err := netip.ParseAddr(rest[1])
+				if err != nil {
+					return fmt.Errorf("invalid subscriber IP address %q: %w", rest[1], err)
+				}
+				target = addr.Unmap().String()
+			default:
+				return fmt.Errorf("usage: clear security nat pcp [address <ip>]")
+			}
+			resp, err := c.client.SystemAction(c.ctx(), &pb.SystemActionRequest{
+				Action: "clear-nat-pcp",
+				Target: target,
 			})
 			if err != nil {
 				return fmt.Errorf("%v", err)

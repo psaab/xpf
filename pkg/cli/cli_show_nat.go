@@ -59,6 +59,8 @@ func (c *CLI) handleShowNAT(args []string) error {
 		return c.showNAT64(cfg)
 	case "nptv6":
 		return c.showNPTv6(cfg)
+	case "pcp":
+		return c.showNATPCP(cfg, args[1:])
 	default:
 		return fmt.Errorf("unknown show security nat target: %s", args[0])
 	}

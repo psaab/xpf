@@ -1068,6 +1068,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		// #1387 inc-2: DHCP dynamic-DNS status hooks for the in-process CLI.
 		shell.SetDDNSStatsFn(d.DDNSStats)
 		shell.SetDDNSOwnedRecordsFn(d.OwnedDDNSRecords)
+		shell.SetPCPCallbacks(d.PCPStats, d.PCPLeases, d.PCPClear)
 		shell.SetSurfaceADDNSStatsFn(d.SurfaceAStats)
 		shell.SetSurfaceADDNSStatusFn(d.SurfaceAStatus)
 		shell.SetSurfaceADDNSForceFn(d.ForceDDNSUpdate)

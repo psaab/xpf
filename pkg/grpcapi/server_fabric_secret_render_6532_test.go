@@ -163,7 +163,7 @@ var showTextAuditTopics = []string{
 	"ipsec-statistics", "ipv6-router-advertisement", "kernel-upgrade",
 	"license", "lldp", "lldp-neighbors",
 	"log", "login", "nat-static", "nat-static-rule", "nat-static-rule-detail",
-	"nat64", "nat-dest-rule-detail", "nat-nptv6", "nat-source-rule-detail",
+	"nat64", "nat-dest-rule-detail", "nat-nptv6", "nat-pcp", "nat-pcp-mappings", "nat-pcp-statistics", "nat-source-rule-detail",
 	"ntp", "persistent-nat", "persistent-nat-detail", "policies-check",
 	"policies-detail", "policies-hit-count", "policy-options", "root-authentication",
 	"route-all", "route-detail", "route-fib",

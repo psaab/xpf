@@ -39,6 +39,7 @@ import (
 	"github.com/psaab/xpf/pkg/networkd"
 	"github.com/psaab/xpf/pkg/nfqueue"
 	xnft "github.com/psaab/xpf/pkg/nftables"
+	"github.com/psaab/xpf/pkg/pcp"
 	"github.com/psaab/xpf/pkg/ra"
 	"github.com/psaab/xpf/pkg/routing"
 	"github.com/psaab/xpf/pkg/rpm"
@@ -438,6 +439,14 @@ type Daemon struct {
 	// file-I/O + DNS-network only (no control-socket calls), gated to the
 	// HA-active node, and nudged on commit + MASTER transition.
 	ddns *dhcpserver.DDNSManager
+	// #19582: RFC 6887 PCP v2 server lifecycle and dataplane backend.
+	pcpMu           sync.Mutex
+	pcpShuttingDown atomic.Bool
+	pcpSrv          *pcp.Server
+	pcpLn           *pcp.Listener
+	pcpBackend      *daemonPCPBackend
+	pcpBindingsKey  string
+	pcpIfIndexFn    func(dev string) (uint16, bool)
 	// ddnsReconcileNowCh nudges the DDNS reconcile loop for an immediate
 	// pass (config commit / VRRP MASTER takeover). Buffered depth 1 +
 	// non-blocking send: coalesces a burst into one pending wakeup.

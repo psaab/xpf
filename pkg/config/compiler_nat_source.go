@@ -123,6 +123,15 @@ func compileNAT(node *Node, sec *SecurityConfig) error {
 			return err
 		}
 	}
+
+	if err := forEachChild(node.Children, "pcp", func(pcpNode *Node) error {
+		if err := compileNATPCP(pcpNode, sec); err != nil {
+			return fmt.Errorf("pcp: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
 	return nil
 }
 

@@ -43,6 +43,7 @@ import (
 	"github.com/psaab/xpf/pkg/ipsec"
 	"github.com/psaab/xpf/pkg/logging"
 	"github.com/psaab/xpf/pkg/nicstats"
+	"github.com/psaab/xpf/pkg/pcp"
 	"github.com/psaab/xpf/pkg/routing"
 	"github.com/psaab/xpf/pkg/vrrp"
 
@@ -599,6 +600,9 @@ type Config struct {
 	// api package does not import the manager type. Optional; if nil (or it
 	// returns nil), the family is omitted.
 	DDNSStatsFn func() *dhcpserver.DDNSStats
+	// PCPStatsFn surfaces the RFC 6887 PCP server counter snapshot for the
+	// xpf_nat_pcp_* metric family (#19582). Optional; nil omits the family.
+	PCPStatsFn func() *pcp.Stats
 	// SurfaceAStatsFn surfaces the Surface A (router/interface-address) DDNS
 	// counter snapshot for the xpf_ddns_surface_a_* metric family (#2691 P2).
 	// Optional; if nil (or it returns nil), the family is omitted.
@@ -889,6 +893,7 @@ type Server struct {
 	fabricConnStatsFn                    func() (uint64, int64)
 	ddnsStatsFn                          func() *dhcpserver.DDNSStats
 	surfaceAStatsFn                      func() *ddns.SurfaceAStats
+	pcpStatsFn                           func() *pcp.Stats
 	flowCollectorHealthFn                func() []flowexport.ExporterCollectorHealth
 	flowExportTestFn                     func() ([]flowexport.TestExportResult, error)
 	nicStatsFn                           func(string) nicstats.HWDrops
@@ -1038,6 +1043,7 @@ func NewServer(cfg Config) *Server {
 		fabricConnStatsFn:                    cfg.FabricConnStatsFn,
 		ddnsStatsFn:                          cfg.DDNSStatsFn,
 		surfaceAStatsFn:                      cfg.SurfaceAStatsFn,
+		pcpStatsFn:                           cfg.PCPStatsFn,
 		flowCollectorHealthFn:                cfg.FlowCollectorHealthFn,
 		flowExportTestFn:                     cfg.FlowExportTestFn,
 		nicStatsFn:                           cfg.NICStatsFn,

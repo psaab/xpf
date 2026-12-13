@@ -3193,6 +3193,10 @@ xpf-userspace-dp	nat64::tests::write_v4_to_v6_into_byte_identical_to_vec_transla
 xpf-userspace-dp	nat64::tests::write_v4_to_v6_into_writes_caller_buffer_without_realloc
 xpf-userspace-dp	nat64::tests::write_v6_to_v4_into_byte_identical_to_vec_translator
 xpf-userspace-dp	nat64::tests::write_v6_to_v4_into_writes_caller_buffer_without_realloc
+xpf-userspace-dp	nat::allocator::pcp::tests::pcp_filter_ha_no_echo_8121_isolation_and_reseed_carry
+xpf-userspace-dp	nat::allocator::pcp::tests::pcp_first_flow_rollback_preserves_pin_and_clear_syncs_count
+xpf-userspace-dp	nat::allocator::pcp::tests::pcp_outbound_reuse_on_dynamic_pool_and_expiry_blocks_new_inbound
+xpf-userspace-dp	nat::allocator::pcp::tests::pcp_pin_prefer_failure_atomic_quarantine_and_unpin
 xpf-userspace-dp	nat::allocator::tests_deterministic_vectors_17124::deterministic_nat_vectors_fixture_17124
 xpf-userspace-dp	nat::allocator::tests_occupancy_seam_16135::collision_requeue_keeps_dedup_bit_16035
 xpf-userspace-dp	nat::allocator::tests_occupancy_seam_16135::keyed_probe_racy_bit_set_between_load_and_cas_advances_19406

@@ -1582,6 +1582,21 @@ const LEASE_CREATION_SITES_8121: &[(&str, &str)] = &[
         "restore_displaced",
         "#15145, same-node incumbent restore (no new lease, no cross-node route)",
     ),
+    // #19582: RFC 6887 PCP-pinned mapping created by control-plane `pcp_pin`
+    // (or standby `import_pcp_lease`). Replicated across HA peers via
+    // `PortAllocator::export_pcp_leases` / `import_pcp_lease` (`pcp_sync_export` /
+    // `pcp_sync_import` control verbs) and `pcp.Server.ExportSyncLeases` /
+    // `ImportSyncLease`, preserving 96-bit nonce, FILTER list, and epoch continuity.
+    (
+        "pin_pcp_mapping_inner",
+        "#19582, RFC 6887 PCP-pinned lease synced via export_pcp_leases / import_pcp_lease",
+    ),
+    // #19582: same-node pool-edit carry of an unexpired idle PCP pin during
+    // `reseed_retained_from` (analogous to `restore_displaced`, no new cross-node route).
+    (
+        "carry_idle_pcp_lease_from_reseed",
+        "#19582, same-node pool-edit carry of idle PCP pin (synced via export_pcp_leases)",
+    ),
 ];
 
 /// The census. Reds when a lease is created somewhere the three-route argument
@@ -1663,7 +1678,7 @@ fn every_persistent_lease_creation_site_has_a_sync_route_8121() {
 fn the_lease_census_actually_finds_its_population_8121() {
     assert_eq!(
         LEASE_CREATION_SITES_8121.len(),
-        7,
+        9,
         "the expected-site list is empty or has been trimmed to nothing, which \
          would make the census compare empty to empty"
     );

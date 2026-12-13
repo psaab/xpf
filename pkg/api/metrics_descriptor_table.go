@@ -264,6 +264,12 @@ var collectorDescNAT = []int{
 	xpfCollectorDescFieldIndex("ifaceSNATOverlapScansTotal"),
 	xpfCollectorDescFieldIndex("ifaceSNATOverlapAddresses"),
 	xpfCollectorDescFieldIndex("ifaceSNATOverlapQuarantined"),
+	xpfCollectorDescFieldIndex("natPCPRequestsTotal"),
+	xpfCollectorDescFieldIndex("natPCPResponsesTotal"),
+	xpfCollectorDescFieldIndex("natPCPDropsTotal"),
+	xpfCollectorDescFieldIndex("natPCPLeaseEventsTotal"),
+	xpfCollectorDescFieldIndex("natPCPActiveLeases"),
+	xpfCollectorDescFieldIndex("natPCPEpochSeconds"),
 }
 
 // initDHCPDescriptors (metrics_descriptors_dhcp.go).

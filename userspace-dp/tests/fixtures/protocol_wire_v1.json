@@ -944,6 +944,94 @@
     "neighbor_replace": false,
     "neighbors": null,
     "packet": null,
+    "pcp_pin": {
+      "filters": [
+        {
+          "prefix_len": 24,
+          "remote_ip": "198.51.100.0",
+          "remote_port": 443
+        }
+      ],
+      "internal_ip": "100.64.0.10",
+      "internal_port": 5060,
+      "lifetime_sec": 300,
+      "nonce": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "opcode": 1,
+      "pool_name": "pool1",
+      "prefer_failure": true,
+      "protocol": 17,
+      "routing_scope": 0,
+      "suggested_ip": "203.0.113.10",
+      "suggested_port": 45000
+    },
+    "pcp_sync_import": [
+      {
+        "filters": [
+          {
+            "prefix_len": 24,
+            "remote_ip": "198.51.100.0",
+            "remote_port": 443
+          }
+        ],
+        "internal_ip": "100.64.0.10",
+        "internal_port": 5060,
+        "nonce": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "opcode": 1,
+        "pool_name": "pool1",
+        "protocol": 17,
+        "remaining_ns": 300000000000,
+        "routing_scope": 0,
+        "translated_ip": "203.0.113.10",
+        "translated_port": 45000
+      }
+    ],
+    "pcp_unpin": {
+      "internal_ip": "100.64.0.10",
+      "internal_port": 5060,
+      "nonce": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "pool_name": "pool1",
+      "protocol": 17,
+      "routing_scope": 0
+    },
     "queue": null,
     "session_counter_query": {
       "dst_ip": "10.0.0.2",
@@ -1091,6 +1179,50 @@
     "lease_export_continuation": "16132-next",
     "lease_export_more": true,
     "ok": true,
+    "pcp_pin_result": {
+      "created": true,
+      "external_ip": "203.0.113.10",
+      "external_port": 45000,
+      "incarnation": 7,
+      "pool_name": "pool1",
+      "status": "ok"
+    },
+    "pcp_sync_imported": 1,
+    "pcp_sync_leases": [
+      {
+        "filters": [
+          {
+            "prefix_len": 24,
+            "remote_ip": "198.51.100.0",
+            "remote_port": 443
+          }
+        ],
+        "internal_ip": "100.64.0.10",
+        "internal_port": 5060,
+        "nonce": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "opcode": 1,
+        "pool_name": "pool1",
+        "protocol": 17,
+        "remaining_ns": 300000000000,
+        "routing_scope": 0,
+        "translated_ip": "203.0.113.10",
+        "translated_port": 45000
+      }
+    ],
+    "pcp_unpinned": true,
     "persistent_nat_lease_count": 0,
     "policy_delete_complete": false,
     "policy_delete_errors": [
@@ -2572,6 +2704,105 @@
     "src_ip": "",
     "src_port": 0,
     "to_zone": ""
+  },
+  "pcp_filter_wire": {
+    "prefix_len": 24,
+    "remote_ip": "198.51.100.0",
+    "remote_port": 443
+  },
+  "pcp_pin_control_request": {
+    "filters": [
+      {
+        "prefix_len": 24,
+        "remote_ip": "198.51.100.0",
+        "remote_port": 443
+      }
+    ],
+    "internal_ip": "100.64.0.10",
+    "internal_port": 5060,
+    "lifetime_sec": 300,
+    "nonce": [
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1
+    ],
+    "opcode": 1,
+    "pool_name": "pool1",
+    "prefer_failure": true,
+    "protocol": 17,
+    "routing_scope": 0,
+    "suggested_ip": "203.0.113.10",
+    "suggested_port": 45000
+  },
+  "pcp_pin_control_response": {
+    "created": true,
+    "external_ip": "203.0.113.10",
+    "external_port": 45000,
+    "incarnation": 7,
+    "pool_name": "pool1",
+    "status": "ok"
+  },
+  "pcp_sync_wire": {
+    "filters": [
+      {
+        "prefix_len": 24,
+        "remote_ip": "198.51.100.0",
+        "remote_port": 443
+      }
+    ],
+    "internal_ip": "100.64.0.10",
+    "internal_port": 5060,
+    "nonce": [
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1
+    ],
+    "opcode": 1,
+    "pool_name": "pool1",
+    "protocol": 17,
+    "remaining_ns": 300000000000,
+    "routing_scope": 0,
+    "translated_ip": "203.0.113.10",
+    "translated_port": 45000
+  },
+  "pcp_unpin_control_request": {
+    "internal_ip": "100.64.0.10",
+    "internal_port": 5060,
+    "nonce": [
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1
+    ],
+    "pool_name": "pool1",
+    "protocol": 17,
+    "routing_scope": 0
   },
   "permitted_remote_wire": {
     "ip": "8.8.8.8",

@@ -828,6 +828,10 @@ var OperationalTree = map[string]*Node{
 				}},
 				"nptv6": {Desc: "Show NPTv6 prefix translation rules"},
 				"nat64": {Desc: "Show NAT64 rules"},
+				"pcp": {Desc: "Show Port Control Protocol (RFC 6887) server status, mappings, and statistics", Children: map[string]*Node{
+					"mappings":   {Desc: "Show active PCP-pinned NAT mappings"},
+					"statistics": {Desc: "Show PCP server protocol counters"},
+				}},
 			}},
 			"address-book": {Desc: "Show address book entries"},
 			"applications": {Desc: "Show application definitions"},
@@ -1192,6 +1196,9 @@ var OperationalTree = map[string]*Node{
 					"persistent-nat-table": {Desc: "Clear persistent NAT bindings"},
 				}},
 				"statistics": {Desc: "Clear NAT translation statistics"},
+				"pcp": {Desc: "Clear active PCP-pinned NAT mappings", Children: map[string]*Node{
+					"address": {Desc: "Clear PCP mappings for one subscriber IP address", RequiresValue: true, ValueDesc: "Subscriber IP address"},
+				}},
 			}},
 		}},
 		"firewall": {Desc: "Clear firewall counters", Children: map[string]*Node{

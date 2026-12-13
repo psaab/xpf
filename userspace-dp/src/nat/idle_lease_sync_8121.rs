@@ -185,6 +185,7 @@ impl PortAllocator {
             .iter()
             .filter(|(_, lease)| {
                 !lease.revoked
+                    && !lease.pcp_pinned
                     && lease.active_flows == 0
                     && lease.expires_at_ns > now_ns
                     && !lease.imported
@@ -781,6 +782,7 @@ impl PortAllocator {
                 address_only: rec.address_only,
                 imported: true,
                 revoked: false,
+                pcp_pinned: false,
             },
         );
         // Without this the lease is invisible to GC and outlives what the

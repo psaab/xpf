@@ -9,6 +9,7 @@ import (
 	"github.com/psaab/xpf/pkg/configstore"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
 
@@ -645,4 +646,19 @@ func (s *Server) ListHistory(_ context.Context, _ *pb.ListHistoryRequest) (*pb.L
 		})
 	}
 	return resp, nil
+}
+
+// peerSessionID derives a stable session identifier from the gRPC peer address.
+// #5849: this is now only the FALLBACK identity (connSessionID) for a direct
+// in-process call / unit test / the impossible crypto/rand-failure path — the
+// config-session lifecycle is otherwise keyed by the connection-scoped id from
+// configLockStatsHandler. It is NOT used as durable identity on its own: a
+// reused peer address must not inherit or release an earlier connection's
+// session.
+func peerSessionID(ctx context.Context) string {
+	p, ok := peer.FromContext(ctx)
+	if !ok {
+		return ""
+	}
+	return p.Addr.String()
 }

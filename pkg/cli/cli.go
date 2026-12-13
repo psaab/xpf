@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -36,6 +37,7 @@ import (
 	"github.com/psaab/xpf/pkg/logging"
 	"github.com/psaab/xpf/pkg/natpoolalarm"
 	"github.com/psaab/xpf/pkg/osident"
+	"github.com/psaab/xpf/pkg/pcp"
 	"github.com/psaab/xpf/pkg/policymatch"
 	"github.com/psaab/xpf/pkg/ra"
 	"github.com/psaab/xpf/pkg/routing"
@@ -95,6 +97,9 @@ type CLI struct {
 	lldpNeighborsFn    func() []*lldp.Neighbor
 	ddnsStatsFn        func() *dhcpserver.DDNSStats
 	ddnsOwnedRecordsFn func() []dhcpserver.DDNSOwnedRecordView
+	pcpStatsFn         func() *pcp.Stats
+	pcpLeasesFn        func() []pcp.LeaseInfo
+	pcpClearFn         func(inside netip.Addr) int
 	// dhcpServerFn builds the dhcpserver.Manager used by `show dhcp server`
 	// (#5967). Production leaves it nil → dhcpserver.New(); a test seam injects a
 	// manager pointed at a controlled Kea lease-file set so the degraded-source
@@ -438,6 +443,18 @@ func (c *CLI) SetLLDPNeighborsFn(fn func() []*lldp.Neighbor) {
 // counters (#1387 inc-2). Nil leaves the show config-only.
 func (c *CLI) SetDDNSStatsFn(fn func() *dhcpserver.DDNSStats) {
 	c.ddnsStatsFn = fn
+}
+
+// SetPCPCallbacks wires live RFC 6887 PCP server accessors for
+// `show security nat pcp` and `clear security nat pcp` (#19582).
+func (c *CLI) SetPCPCallbacks(
+	statsFn func() *pcp.Stats,
+	leasesFn func() []pcp.LeaseInfo,
+	clearFn func(inside netip.Addr) int,
+) {
+	c.pcpStatsFn = statsFn
+	c.pcpLeasesFn = leasesFn
+	c.pcpClearFn = clearFn
 }
 
 // SetFlowCollectorHealthFn sets a callback for retrieving live

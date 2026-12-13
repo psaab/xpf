@@ -42,6 +42,7 @@ mod ha;
 mod idle_leases;
 mod inject_packet;
 mod neighbors;
+mod pcp;
 mod policy_list;
 mod queue;
 mod rebind;
@@ -785,6 +786,13 @@ pub(crate) fn handle_stream(
                 request.clear_generation_validated,
                 &mut response,
             ),
+            // #19582: RFC 6887 PCP dataplane pinning & HA lease sync verbs.
+            "pcp_pin" => pcp::pin(&mut guard, request.pcp_pin, &mut response),
+            "pcp_unpin" => pcp::unpin(&mut guard, request.pcp_unpin, &mut response),
+            "pcp_sync_export" => pcp::sync_export(&mut guard, &mut response),
+            "pcp_sync_import" => {
+                pcp::sync_import(&mut guard, &request.pcp_sync_import, &mut response)
+            }
             "drain_session_deltas" => session_deltas::drain(
                 &mut guard,
                 request.session_deltas.as_ref(),

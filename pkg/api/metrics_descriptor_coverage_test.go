@@ -21,6 +21,7 @@ import (
 	"github.com/psaab/xpf/pkg/feeds"
 	"github.com/psaab/xpf/pkg/ipmon"
 	"github.com/psaab/xpf/pkg/logging"
+	"github.com/psaab/xpf/pkg/pcp"
 )
 
 // #1726: whole-collector Prometheus descriptor-coverage canary.
@@ -534,6 +535,19 @@ func TestCollectorDescriptorCoverage(t *testing.T) {
 				LastReconcile:     time.Now(),
 				LastReconcileN:    4,
 			}
+		},
+		pcpStatsFn: func() *pcp.Stats {
+			var st pcp.Stats
+			st.Requests = 10
+			st.Map = 8
+			st.Announce = 1
+			st.Peer = 1
+			st.Responses[pcp.ResultSuccess] = 9
+			st.Responses[pcp.ResultCannotProvideExternal] = 1
+			st.Created = 7
+			st.Active = 7
+			st.Epoch = 120
+			return &st
 		},
 	}
 	// dhcp.New opens a netlink handle, which a restricted sandbox may

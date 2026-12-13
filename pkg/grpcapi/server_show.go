@@ -287,6 +287,12 @@ func (s *Server) showText(ctx context.Context, req *pb.ShowTextRequest) (*pb.Sho
 	case "nat-nptv6":
 		// #1043 Phase 3: case body extracted to server_show_nat.go
 		s.showNATNPTv6(cfg, &buf)
+	case "nat-pcp":
+		s.showNATPCP(cfg, &buf, "summary")
+	case "nat-pcp-mappings":
+		s.showNATPCP(cfg, &buf, "mappings")
+	case "nat-pcp-statistics":
+		s.showNATPCP(cfg, &buf, "statistics")
 
 	case "persistent-nat":
 		// #1043 Phase 3: case body extracted to server_show_nat.go

@@ -160,6 +160,9 @@ func (c *CLI) handleClearSecurity(args []string) error {
 			fmt.Println("NAT translation statistics cleared")
 			return nil
 		}
+		if len(args) >= 2 && args[1] == "pcp" {
+			return c.clearNATPCP(args[2:])
+		}
 		cmdtree.PrintTreeHelp("clear security nat:", operationalTree, "clear", "security", "nat")
 		return nil
 	case "flow":

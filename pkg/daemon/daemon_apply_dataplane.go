@@ -714,6 +714,7 @@ func (d *Daemon) applyDataplaneAndHACore(ctx context.Context, cfg *config.Config
 	// periodic / takeover-nudge reassert loop keeps allowRGCommitGARP=false
 	// so takeover relies solely on SendAnnounceTargets (#2197 item 2, #19475).
 	d.reconcileProxyARPWithCommitGARP(cfg, true)
+	d.reconcilePCP(cfg)
 
 	// 2.7. Re-bind management VRF interfaces after networkd.Apply().
 	// Before #18597, networkctl reconfigure stripped VRF master bindings

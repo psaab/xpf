@@ -49,6 +49,9 @@ pub(crate) mod gap_barrier_11478;
 // #8121: idle persistent-NAT lease export/import — the population session
 // sync provably cannot reach (a lease with zero flows has no session).
 mod idle_lease_sync_8121;
+pub(crate) use allocator::{
+    PcpFilter, PcpPinError, PcpPinGrant, PcpPinRequest, PcpSyncRecord,
+};
 pub(crate) use idle_lease_sync_8121::{
     DeterministicPortedIdentity, DisplayLeaseRecord, IdleLeaseImport, IdleLeaseRecord,
 };

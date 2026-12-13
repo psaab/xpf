@@ -218,7 +218,7 @@ fn prerouting_dnat_verdict_inner(
         let mut persistent_lease_key: Option<crate::nat::PersistentSourceKey> = None;
         let mut persistent_dnat_denied = false;
         for rule in &forwarding.source_nat_rules {
-            if !rule.persistent_nat || !rule.pool_mode {
+            if !rule.pool_mode || (!rule.persistent_nat && !rule.pool_allocator.has_pcp_pins()) {
                 continue;
             }
             let pool_contains_target = match resolution_target {
