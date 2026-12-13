@@ -28,6 +28,9 @@
 
 export DH_VERBOSE = 1
 export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+DEB_BUILD_ARCH ?= $(shell dpkg-architecture -qDEB_BUILD_ARCH 2>/dev/null || uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')
+DEB_HOST_ARCH ?= $(shell dpkg-architecture -qDEB_HOST_ARCH 2>/dev/null || uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')
+export GOARCH ?= $(DEB_HOST_ARCH)
 
 # #18178: dpkg-buildpackage writes .deb files to the source parent by
 # default, which is shared between sibling worktrees. The Makefile deb
@@ -68,7 +71,11 @@ STAGED = /usr/local/share/xpf/staged
 # package without changing the dev/test unit source; the binary the
 # gate runs is the live /usr/local/sbin/xpfd symlink.
 override_dh_auto_build:
-	$(MAKE) build build-ctl build-userspace-dp
+	@if [ "$(DEB_BUILD_ARCH)" != "$(DEB_HOST_ARCH)" ] && [ "$${XPF_ALLOW_CROSS_DEB:-}" != "1" ]; then \
+	    echo "FATAL: cross-arch .deb build ($(DEB_BUILD_ARCH) -> $(DEB_HOST_ARCH)) requires native host or explicit cross-target toolchain (set XPF_ALLOW_CROSS_DEB=1 only when CARGO_BUILD_TARGET + arm64 libxdp/libbpf sysroot are configured)" >&2; \
+	    exit 1; \
+	fi
+	$(MAKE) build build-ctl build-cni build-userspace-dp
 	@# Match ExecStart tolerating leading whitespace and spaces around '='
 	@# (systemd accepts those), then HARD-ASSERT the gate landed — a silent
 	@# sed miss (e.g. if the unit source is reformatted) must FAIL the build,
@@ -147,6 +154,14 @@ override_dh_auto_install:
 	install -m 0755 xpf-userspace-dp  debian/xpf$(STAGED)/xpf-userspace-dp
 	install -m 0755 scripts/image/xpf-day0-config \
 	                                  debian/xpf$(STAGED)/xpf-day0-config
+	@# #19590: ship the Kubernetes CNI plugin and template conflist outside
+	@# $(STAGED) (not part of the live-cut managed binary set) and outside
+	@# /etc/cni/net.d (so non-K8s hosts are unaffected on apt install).
+	install -d debian/xpf/opt/cni/bin
+	install -m 0755 xpf-cni           debian/xpf/opt/cni/bin/xpf-cni
+	install -d debian/xpf/usr/share/xpf/cni
+	install -m 0644 deploy/k8s/10-xpf.conflist \
+	                debian/xpf/usr/share/xpf/cni/10-xpf.conflist
 	install -d debian/xpf/etc/needrestart/conf.d
 	install -m 0644 debian/xpf.needrestart \
 	                debian/xpf/etc/needrestart/conf.d/xpf.conf
@@ -285,7 +300,7 @@ override_dh_installsystemd:
 	    --name=xpf-kernel-promote-failed
 
 override_dh_clean:
-	rm -f debian/xpf.xpfd.service debian/xpf.xpf-day0-config.service \
+	rm -f xpf-cni debian/xpf.xpfd.service debian/xpf.xpf-day0-config.service \
 	      debian/xpf.xpf-ssh-hostkeys.service \
 	      debian/xpf.xpf-transit-closed.service debian/xpf.xpf-input-closed.service \
 	      debian/xpf.xpf-uefi-slots.service \

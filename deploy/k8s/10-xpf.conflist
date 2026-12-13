@@ -1,0 +1,25 @@
+{
+  "cniVersion": "1.0.0",
+  "name": "xpf-k8s",
+  "plugins": [
+    {
+      "type": "xpf-cni",
+      "mode": "veth",
+      "socket": "/run/xpf/api.sock",
+      "memifDir": "/run/xpf/memif",
+      "zone": "k8s-pods",
+      "gateway": "169.254.1.1",
+      "mtu": 1500,
+      "ipam": {
+        "type": "host-local",
+        "ranges": [
+          [
+            {
+              "subnet": "__XPF_NODE_POD_CIDR__"
+            }
+          ]
+        ]
+      }
+    }
+  ]
+}

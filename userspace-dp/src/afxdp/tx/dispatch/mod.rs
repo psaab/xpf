@@ -2159,6 +2159,17 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                     );
                                 }
                             }
+                            #[cfg(target_arch = "aarch64")]
+                            if let Some(pf) = target_area.slice(tx_offset as usize, 64) {
+                                unsafe {
+                                    let p = pf.as_ptr();
+                                    core::arch::asm!(
+                                        "prfm pstl1keep, [{0}]",
+                                        in(reg) p,
+                                        options(nostack, readonly, preserves_flags),
+                                    );
+                                }
+                            }
                             let written = unsafe {
                                 target_area
                                     .slice_mut_unchecked(tx_offset as usize, tx_frame_capacity())

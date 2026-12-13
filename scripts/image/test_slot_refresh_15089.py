@@ -262,6 +262,25 @@ class BootSyncTests(unittest.TestCase):
         res = self._run_sync()
         self.assertEqual(res.returncode, 0, res.stderr)
 
+    def test_sync_refreshes_stale_arm64_slots_to_ubuntu(self):
+        self._write("EFI/ubuntu/shimaa64.efi", b"shim-arm64-v2")
+        self._write("EFI/ubuntu/grubaa64.efi", b"grub-arm64-v2")
+        self._write("EFI/ubuntu/mmaa64.efi", b"mm-arm64-v2")
+        for slot in ("xpf-A", "xpf-B"):
+            self._write(f"EFI/{slot}/shimaa64.efi", b"shim-arm64-v1")
+            self._write(f"EFI/{slot}/grubaa64.efi", b"grub-arm64-v1")
+        env = dict(os.environ)
+        env["XPF_UEFI_SLOTS_ESP"] = str(self.esp)
+        env["XPF_UEFI_SLOTS_ARCH"] = "arm64"
+        res = subprocess.run(
+            ["sh", str(HELPER), "--sync-only"],
+            env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        for slot in ("xpf-A", "xpf-B"):
+            self.assertEqual(self._slot_bytes(slot, "shimaa64.efi"), b"shim-arm64-v2")
+            self.assertEqual(self._slot_bytes(slot, "grubaa64.efi"), b"grub-arm64-v2")
+            self.assertEqual(self._slot_bytes(slot, "mmaa64.efi"), b"mm-arm64-v2")
+
     def test_sync_removes_no_slot_files(self):
         self._write("EFI/ubuntu/shimx64.efi", b"shim-v2")
         self._write("EFI/ubuntu/grubx64.efi", b"grub-v2")
@@ -318,9 +337,11 @@ class DpkgTriggerWiringTests(unittest.TestCase):
             sorted(interests),
             sorted([("interest-noawait", "/usr/lib/shim"),
                     ("interest-noawait",
-                     "/usr/lib/grub/x86_64-efi-signed")]),
+                     "/usr/lib/grub/x86_64-efi-signed"),
+                    ("interest-noawait",
+                     "/usr/lib/grub/arm64-efi-signed")]),
             "trigger interests must be exactly the /usr/lib payload "
-            "trees the signed shim/grub packages unpack (#16452)")
+            "trees the signed shim/grub packages unpack (#16452, #19590)")
         for _kind, path in interests:
             self.assertFalse(
                 path.startswith("/boot/efi"),

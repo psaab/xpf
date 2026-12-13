@@ -13,7 +13,7 @@ Homepage: https://github.com/psaab/xpf
 Rules-Requires-Root: no
 
 Package: xpf
-Architecture: amd64
+Architecture: amd64 arm64
 Depends: ${shlibs:Depends}, ${misc:Depends}
 Description: Junos-style firewall with AF_XDP userspace dataplane
  xpf is a Junos-style stateful firewall that clones Juniper vSRX
@@ -40,7 +40,7 @@ Description: Junos-style firewall with AF_XDP userspace dataplane
  separate shim object is shipped.
 
 Package: xpf-appliance
-Architecture: amd64
+Architecture: amd64 arm64
 Depends: ${misc:Depends},
  xpf (= ${binary:Version}),
  frr,

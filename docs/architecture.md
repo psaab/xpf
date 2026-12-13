@@ -82,9 +82,10 @@ That source (`bpf/xdp/*.c`, `bpf/tc/*.c`) was deleted in #1476; the
 pipeline is preserved only in git history (`git log -- bpf/xdp/ bpf/tc/`).
 It is no longer a selectable backend.
 
-> DPDK dataplane retired in #1525. Do not add new DPDK code. The
-> `dpdk_worker/` C tree and `pkg/dataplane/dpdk/` Go manager were removed
-> in #1527/#1528.
+> Legacy C/Go DPDK dataplane retired in #1525: the `dpdk_worker/` C tree
+> and `pkg/dataplane/dpdk/` Go manager were removed in #1527/#1528.
+> `userspace-dp/src/pktio/dpdk.rs` provides an optional compile-time
+> (`--features dpdk`) Phase-1 `PktIo` seam with zero default dependencies.
 
 ## Key design patterns
 
@@ -465,6 +466,7 @@ command by editing cmdtree.
 | `cmd/cli/` | Remote Junos-style CLI client binary (connects via gRPC) |
 | `cmd/shim-manifest/` | Build tool recomputing the userspace-xdp source-to-object freshness manifest (#4977) |
 | `cmd/shimverify/` | Build-time kernel BPF verifier gate for userspace-xdp shim candidate objects (#1864) |
+| `cmd/xpf-cni/` | Spec-compliant Kubernetes CNI plugin (`ADD`/`DEL`/`CHECK`/`VERSION`) wiring `veth`/`memif` pod interfaces (#19590) |
 | `cmd/xpfd/` | Firewall control-plane daemon main binary |
 | `pkg/api/` | HTTP REST API (`127.0.0.1:8080`) + Prometheus collector |
 | `pkg/appid/` | Application identification runtime mapping Junos `applications` / `application-set` definitions |
@@ -509,7 +511,9 @@ command by editing cmdtree.
 | `pkg/ipmon/` | `services ip-monitoring` probe-driven preferred-route failover engine (#1827) |
 | `pkg/ipsec/` | strongSwan `swanctl.conf` generation + SA queries |
 | `pkg/ipsecname/` | Canonical strongSwan connection and child-SA name derivation (#9624) |
+| `pkg/k8s/` | Pure Kubernetes `NetworkPolicy` compiler with exact CIDR subtraction translating selectors and named ports into xpf prefix-sets and policy rules (#19590) |
 | `pkg/l2announce/` | Leaf raw-socket GARP/NA burst senders, #8621 proxy-ARP responder, and #17052 announce sender engine (#17325) |
+| `pkg/lcp/` | Optional Linux Control Plane (LCP) TAP twin mirroring MAC/MTU/addresses and 802.1Q subinterfaces for FRR/BIRD on kernel-bypass ports (#19590) |
 | `pkg/linkstate/` | Single source for kernel `IFLA_OPERSTATE` carrier-up checks (#17132) |
 | `pkg/linuxsock/` | Single source for `SOCK_CLOEXEC` raw/datagram socket creation |
 | `pkg/lldp/` | IEEE 802.1AB LLDP protocol implementation |
@@ -523,6 +527,7 @@ command by editing cmdtree.
 | `pkg/networkd/` | systemd-networkd `.link`/`.network`/`.netdev` file generation |
 | `pkg/nfqueue/` | Bounded L3/fragment packet classifier for NFQUEUE capture/deny pipelines |
 | `pkg/nftables/` | Netlink nftables manager (HA RST suppression, host-inbound, lo0 input filter) |
+| `pkg/nicjournal/` | Crash-safe host NIC settings journal (`/run/xpf/nic-journal.json`) and recursive lower-device GRO safety guard (#19590) |
 | `pkg/nicstats/` | Linux `ETHTOOL_GSTATS` hardware NIC drop counter reader normalizing vendor drop counters (`mlx5_core`, `ice`, `i40e`, `ixgbe`, `ena`, `virtio_net`, #19588) |
 | `pkg/optopic/` | Metadata registry for multiplexed operational RPCs (`ShowText` topics and `SystemAction` verbs, #16136) |
 | `pkg/osident/` | Invoking-process OS credential resolver for local CLI surfaces (#6701) |

@@ -30,3 +30,4 @@
 # ever missed.
 interest-noawait /usr/lib/shim
 interest-noawait /usr/lib/grub/x86_64-efi-signed
+interest-noawait /usr/lib/grub/arm64-efi-signed

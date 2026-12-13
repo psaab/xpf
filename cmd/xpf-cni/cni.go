@@ -1,0 +1,371 @@
+// Command xpf-cni is a spec-compliant Kubernetes CNI plugin (0.3.1/0.4.0/1.0.0)
+// that wires pod network interfaces (veth or zero-copy memif) directly into
+// the xpf dataplane zones/VRFs.
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+const (
+	defaultSocket   = "/run/xpf/api.sock"
+	defaultGateway  = "169.254.1.1"
+	defaultMTU      = 1500
+	defaultMode     = "veth"
+	defaultMemifDir = "/run/xpf/memif"
+)
+
+var supportedCNIVersions = []string{"0.3.1", "0.4.0", "1.0.0"}
+
+// CNIError carries a spec-compliant CNI error code and version.
+type CNIError struct {
+	CNIVersion string
+	Code       uint
+	Msg        string
+}
+
+func (e *CNIError) Error() string { return e.Msg }
+
+// CmdArgs captures standard CNI environment variables.
+type CmdArgs struct {
+	Command     string
+	ContainerID string
+	Netns       string
+	IfName      string
+	Args        string
+	Path        string
+}
+
+// IPAMRange configures one CIDR subnet for built-in or host-local IPAM.
+type IPAMRange struct {
+	Subnet  string `json:"subnet"`
+	Gateway string `json:"gateway,omitempty"`
+}
+
+// IPAMConfig mirrors CNI IPAM config.
+type IPAMConfig struct {
+	Type     string        `json:"type"`
+	Subnet   string        `json:"subnet,omitempty"`
+	Ranges   [][]IPAMRange `json:"ranges,omitempty"`
+	DataDir  string        `json:"dataDir,omitempty"`
+	StaticIP string        `json:"address,omitempty"`
+}
+
+// NetConf is the JSON network configuration passed on stdin by kubelet/containerd.
+type NetConf struct {
+	CNIVersion string     `json:"cniVersion"`
+	Name       string     `json:"name"`
+	Type       string     `json:"type"`
+	Mode       string     `json:"mode,omitempty"`
+	Socket     string     `json:"socket,omitempty"`
+	MemifDir   string     `json:"memifDir,omitempty"`
+	Zone       string     `json:"zone,omitempty"`
+	VRF        string     `json:"vrf,omitempty"`
+	Gateway    string     `json:"gateway,omitempty"`
+	MTU        int        `json:"mtu,omitempty"`
+	IPAM       IPAMConfig `json:"ipam,omitempty"`
+}
+
+// CNIInterface is one interface entry in a CNI Result.
+type CNIInterface struct {
+	Name    string `json:"name"`
+	Mac     string `json:"mac,omitempty"`
+	Sandbox string `json:"sandbox,omitempty"`
+}
+
+// CNIIPConfig is one IP assignment in a CNI Result.
+// Version ("4"|"6") is populated for CNI 0.3.1 / 0.4.0 and omitted for 1.0.0.
+type CNIIPConfig struct {
+	Version   string `json:"version,omitempty"`
+	Interface *int   `json:"interface,omitempty"`
+	Address   string `json:"address"`
+	Gateway   string `json:"gateway,omitempty"`
+}
+
+// CNIRoute is one route entry in a CNI Result.
+type CNIRoute struct {
+	Dst string `json:"dst"`
+	GW  string `json:"gw,omitempty"`
+}
+
+// CNIResult is the CNI ADD JSON output.
+type CNIResult struct {
+	CNIVersion string         `json:"cniVersion"`
+	Interfaces []CNIInterface `json:"interfaces,omitempty"`
+	IPs        []CNIIPConfig  `json:"ips,omitempty"`
+	Routes     []CNIRoute     `json:"routes,omitempty"`
+}
+
+// VersionResult is the CNI VERSION JSON output.
+type VersionResult struct {
+	CNIVersion        string   `json:"cniVersion"`
+	SupportedVersions []string `json:"supportedVersions"`
+}
+
+// ErrorResult is the CNI error JSON output.
+type ErrorResult struct {
+	CNIVersion string `json:"cniVersion"`
+	Code       uint   `json:"code"`
+	Msg        string `json:"msg"`
+	Details    string `json:"details,omitempty"`
+}
+
+// PodWireResult captures interface metadata returned by Backend.WirePod.
+type PodWireResult struct {
+	HostIfName string
+	HostMAC    string
+	PodMAC     string
+	MemifSock  string
+}
+
+// Backend abstracts Linux netns/netlink/memif/IPAM/xpfd operations.
+type Backend interface {
+	AllocateIP(conf *NetConf, containerID string) (netip.Prefix, error)
+	ReleaseIP(conf *NetConf, containerID string) error
+	WirePod(conf *NetConf, args CmdArgs, podIP netip.Prefix) (PodWireResult, error)
+	CheckPod(conf *NetConf, args CmdArgs) error
+	TeardownPod(conf *NetConf, args CmdArgs) error
+	AttachDataplane(conf *NetConf, hostIf string, podIP netip.Prefix, wire PodWireResult) error
+	DetachDataplane(conf *NetConf, hostIf string) error
+}
+
+func validateCleanAbsPath(label, p string) error {
+	if p == "" {
+		return fmt.Errorf("%s path is empty", label)
+	}
+	if !filepath.IsAbs(p) {
+		return fmt.Errorf("%s path %q must be absolute", label, p)
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return fmt.Errorf("%s path %q must not contain '..'", label, p)
+		}
+	}
+	return nil
+}
+
+// LoadNetConf parses and validates CNI JSON configuration with safe defaults.
+func LoadNetConf(raw []byte) (*NetConf, error) {
+	var conf NetConf
+	if err := json.Unmarshal(raw, &conf); err != nil {
+		return nil, &CNIError{CNIVersion: "1.0.0", Code: 7, Msg: fmt.Sprintf("parse netconf: %v", err)}
+	}
+	if conf.CNIVersion == "" {
+		conf.CNIVersion = "1.0.0"
+	}
+	if !versionSupported(conf.CNIVersion) {
+		return nil, &CNIError{CNIVersion: conf.CNIVersion, Code: 1, Msg: fmt.Sprintf("unsupported cniVersion %q", conf.CNIVersion)}
+	}
+	if conf.Mode == "" {
+		conf.Mode = defaultMode
+	}
+	if conf.Mode != "veth" && conf.Mode != "memif" {
+		return nil, &CNIError{CNIVersion: conf.CNIVersion, Code: 7, Msg: fmt.Sprintf("unsupported mode %q (want veth or memif)", conf.Mode)}
+	}
+	if conf.Socket == "" {
+		conf.Socket = defaultSocket
+	}
+	if err := validateCleanAbsPath("socket", conf.Socket); err != nil {
+		return nil, &CNIError{CNIVersion: conf.CNIVersion, Code: 7, Msg: err.Error()}
+	}
+	if conf.MemifDir == "" {
+		conf.MemifDir = defaultMemifDir
+	}
+	if err := validateCleanAbsPath("memifDir", conf.MemifDir); err != nil {
+		return nil, &CNIError{CNIVersion: conf.CNIVersion, Code: 7, Msg: err.Error()}
+	}
+	if conf.IPAM.DataDir != "" {
+		if err := validateCleanAbsPath("ipam.dataDir", conf.IPAM.DataDir); err != nil {
+			return nil, &CNIError{CNIVersion: conf.CNIVersion, Code: 7, Msg: err.Error()}
+		}
+	}
+	if conf.Gateway == "" {
+		conf.Gateway = defaultGateway
+	}
+	if _, err := netip.ParseAddr(conf.Gateway); err != nil {
+		return nil, &CNIError{CNIVersion: conf.CNIVersion, Code: 7, Msg: fmt.Sprintf("invalid gateway %q: %v", conf.Gateway, err)}
+	}
+	if conf.MTU == 0 {
+		conf.MTU = defaultMTU
+	}
+	if conf.MTU < 68 || conf.MTU > 65535 {
+		return nil, &CNIError{CNIVersion: conf.CNIVersion, Code: 7, Msg: fmt.Sprintf("invalid mtu %d", conf.MTU)}
+	}
+	return &conf, nil
+}
+
+// HostIfName derives a collision-resistant, Linux-valid (15 chars <= IFNAMSIZ)
+// host interface name from a Kubernetes pod sandbox container ID via SHA-256.
+func HostIfName(containerID string) string {
+	sum := sha256.Sum256([]byte(containerID))
+	return "xpf" + hex.EncodeToString(sum[:6])
+}
+
+// Dispatch executes one CNI invocation (VERSION, ADD, DEL, CHECK).
+func Dispatch(args CmdArgs, stdin io.Reader, stdout io.Writer, backend Backend) error {
+	cmd := strings.ToUpper(strings.TrimSpace(args.Command))
+	if cmd == "VERSION" {
+		return json.NewEncoder(stdout).Encode(VersionResult{
+			CNIVersion:        "1.0.0",
+			SupportedVersions: supportedCNIVersions,
+		})
+	}
+
+	raw, err := io.ReadAll(stdin)
+	if err != nil {
+		return &CNIError{CNIVersion: "1.0.0", Code: 7, Msg: fmt.Sprintf("read stdin: %v", err)}
+	}
+	conf, err := LoadNetConf(raw)
+	if err != nil {
+		return err
+	}
+
+	switch cmd {
+	case "ADD":
+		return dispatchAdd(conf, args, stdout, backend)
+	case "DEL":
+		return dispatchDel(conf, args, backend)
+	case "CHECK":
+		return dispatchCheck(conf, args, backend)
+	default:
+		return &CNIError{CNIVersion: conf.CNIVersion, Code: 4, Msg: fmt.Sprintf("unsupported CNI_COMMAND %q", args.Command)}
+	}
+}
+
+func dispatchAdd(conf *NetConf, args CmdArgs, stdout io.Writer, backend Backend) error {
+	if args.ContainerID == "" || args.IfName == "" || args.Netns == "" {
+		return &CNIError{CNIVersion: conf.CNIVersion, Code: 4, Msg: "ADD requires CNI_CONTAINERID, CNI_NETNS, and CNI_IFNAME"}
+	}
+	if err := validateCleanAbsPath("CNI_NETNS", args.Netns); err != nil {
+		return &CNIError{CNIVersion: conf.CNIVersion, Code: 4, Msg: err.Error()}
+	}
+	podIP, err := backend.AllocateIP(conf, args.ContainerID)
+	if err != nil {
+		return &CNIError{CNIVersion: conf.CNIVersion, Code: 100, Msg: fmt.Sprintf("ipam allocate: %v", err)}
+	}
+	wired := false
+	attached := false
+	hostIf := HostIfName(args.ContainerID)
+	success := false
+	defer func() {
+		if success {
+			return
+		}
+		if attached {
+			_ = backend.DetachDataplane(conf, hostIf)
+		}
+		if wired {
+			_ = backend.TeardownPod(conf, args)
+		}
+		_ = backend.ReleaseIP(conf, args.ContainerID)
+	}()
+
+	wire, err := backend.WirePod(conf, args, podIP)
+	if err != nil {
+		return &CNIError{CNIVersion: conf.CNIVersion, Code: 100, Msg: fmt.Sprintf("wire pod (%s): %v", conf.Mode, err)}
+	}
+	wired = true
+	if wire.HostIfName != "" {
+		hostIf = wire.HostIfName
+	}
+	if err := backend.AttachDataplane(conf, hostIf, podIP, wire); err != nil {
+		return &CNIError{CNIVersion: conf.CNIVersion, Code: 100, Msg: fmt.Sprintf("attach dataplane: %v", err)}
+	}
+	attached = true
+
+	podIdx := 1
+	ipCfg := CNIIPConfig{
+		Interface: &podIdx,
+		Address:   podIP.String(),
+		Gateway:   conf.Gateway,
+	}
+	if conf.CNIVersion == "0.3.1" || conf.CNIVersion == "0.4.0" {
+		if podIP.Addr().Is6() {
+			ipCfg.Version = "6"
+		} else {
+			ipCfg.Version = "4"
+		}
+	}
+	res := CNIResult{
+		CNIVersion: conf.CNIVersion,
+		Interfaces: []CNIInterface{
+			{Name: hostIf, Mac: wire.HostMAC},
+			{Name: args.IfName, Mac: wire.PodMAC, Sandbox: args.Netns},
+		},
+		IPs:    []CNIIPConfig{ipCfg},
+		Routes: []CNIRoute{{Dst: defaultRouteDst(podIP.Addr()), GW: conf.Gateway}},
+	}
+	if err := json.NewEncoder(stdout).Encode(res); err != nil {
+		return &CNIError{CNIVersion: conf.CNIVersion, Code: 100, Msg: fmt.Sprintf("encode CNI result: %v", err)}
+	}
+	success = true
+	return nil
+}
+
+func dispatchDel(conf *NetConf, args CmdArgs, backend Backend) error {
+	if args.ContainerID == "" {
+		return &CNIError{CNIVersion: conf.CNIVersion, Code: 4, Msg: "DEL requires CNI_CONTAINERID"}
+	}
+	hostIf := HostIfName(args.ContainerID)
+	detachErr := backend.DetachDataplane(conf, hostIf)
+	teardownErr := backend.TeardownPod(conf, args)
+	releaseErr := backend.ReleaseIP(conf, args.ContainerID)
+	// Detach is best-effort if xpfd is already down; teardown & IPAM errors surface.
+	_ = detachErr
+	if err := errors.Join(teardownErr, releaseErr); err != nil {
+		return &CNIError{CNIVersion: conf.CNIVersion, Code: 100, Msg: err.Error()}
+	}
+	return nil
+}
+
+func dispatchCheck(conf *NetConf, args CmdArgs, backend Backend) error {
+	if conf.CNIVersion == "0.3.1" {
+		return &CNIError{CNIVersion: conf.CNIVersion, Code: 4, Msg: "CHECK is not supported in CNI 0.3.1"}
+	}
+	if args.ContainerID == "" || args.IfName == "" || args.Netns == "" {
+		return &CNIError{CNIVersion: conf.CNIVersion, Code: 4, Msg: "CHECK requires CNI_CONTAINERID, CNI_NETNS, and CNI_IFNAME"}
+	}
+	if err := validateCleanAbsPath("CNI_NETNS", args.Netns); err != nil {
+		return &CNIError{CNIVersion: conf.CNIVersion, Code: 4, Msg: err.Error()}
+	}
+	if err := backend.CheckPod(conf, args); err != nil {
+		return &CNIError{CNIVersion: conf.CNIVersion, Code: 100, Msg: err.Error()}
+	}
+	return nil
+}
+
+func versionSupported(v string) bool {
+	for _, s := range supportedCNIVersions {
+		if s == v {
+			return true
+		}
+	}
+	return false
+}
+
+func defaultRouteDst(ip netip.Addr) string {
+	if ip.Is6() {
+		return "::/0"
+	}
+	return "0.0.0.0/0"
+}
+
+func argsFromEnv() CmdArgs {
+	return CmdArgs{
+		Command:     os.Getenv("CNI_COMMAND"),
+		ContainerID: os.Getenv("CNI_CONTAINERID"),
+		Netns:       os.Getenv("CNI_NETNS"),
+		IfName:      os.Getenv("CNI_IFNAME"),
+		Args:        os.Getenv("CNI_ARGS"),
+		Path:        os.Getenv("CNI_PATH"),
+	}
+}

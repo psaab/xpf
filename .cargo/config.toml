@@ -16,6 +16,9 @@
 [target.x86_64-unknown-linux-gnu]
 rustflags = ["-C", "link-arg=-Wl,--allow-multiple-definition"]
 
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-Wl,--allow-multiple-definition"]
+
 # #8291: this crate's test suite REQUIRES single-threaded execution, and until
 # now that requirement lived only in the Makefile recipe — so a bare
 # `cargo test`, which is what everyone runs while iterating, silently violated

@@ -75,7 +75,28 @@ pub(super) fn prefetch_rx_descriptor(desc: XdpDesc, area: &UmemAreaHandle) {
             }
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        let meta_len = std::mem::size_of::<UserspaceDpMeta>();
+        if (desc.addr as usize) >= meta_len {
+            let meta_offset = (desc.addr as usize) - meta_len;
+            if let Some(pf_meta) = area.area().slice(meta_offset, meta_len) {
+                unsafe {
+                    let p0 = pf_meta.as_ptr();
+                    let p1 = p0.add(64);
+                    core::arch::asm!("prfm pldl1keep, [{0}]", in(reg) p0, options(nostack, readonly, preserves_flags));
+                    core::arch::asm!("prfm pldl1keep, [{0}]", in(reg) p1, options(nostack, readonly, preserves_flags));
+                }
+            }
+        }
+        if let Some(pf) = area.area().slice(desc.addr as usize, 64.min(desc.len as usize)) {
+            unsafe {
+                let p = pf.as_ptr();
+                core::arch::asm!("prfm pldl1keep, [{0}]", in(reg) p, options(nostack, readonly, preserves_flags));
+            }
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = (desc, area);
 }
 

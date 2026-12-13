@@ -56,7 +56,17 @@ set -u
 # source has no mm (the bake's fallback shape) absence in the slots is
 # left as-is rather than treated as drift. xpf.selector is slot state,
 # never loader state, and is never touched here.
-LOADER_FILES="shimx64.efi grubx64.efi mmx64.efi"
+UEFI_ARCH="${XPF_UEFI_SLOTS_ARCH:-$(uname -m)}"
+case "$UEFI_ARCH" in
+    aarch64|arm64)
+        SHIM_EFI="shimaa64.efi"
+        LOADER_FILES="shimaa64.efi grubaa64.efi mmaa64.efi"
+        ;;
+    *)
+        SHIM_EFI="shimx64.efi"
+        LOADER_FILES="shimx64.efi grubx64.efi mmx64.efi"
+        ;;
+esac
 
 sync_one_loader() {
     _src="$1"; _dst="$2"
@@ -136,7 +146,7 @@ STATE_FILE="${XPF_UEFI_SLOTS_STATE:-$STATE_DIR/uefi-bootorder-front}"
 is_distributor_entry() {
     _line=$(efibootmgr | grep -E "^Boot$1\*?[[:space:]]" 2>/dev/null | head -1)
     [ -n "$_line" ] || return 1
-    echo "$_line" | grep -qiE 'EFI[\\/]ubuntu[\\/]shimx64\.efi'
+    echo "$_line" | grep -qiE "EFI[\\\\/]ubuntu[\\\\/]${SHIM_EFI}"
 }
 
 # record_front <front-id> <slot-label-or-empty> <order>
@@ -267,7 +277,7 @@ register_slot() {
     correct_kept=""
     for n in $(efibootmgr | sed -nE "s/^Boot([0-9A-Fa-f]{4})\*?[[:space:]]+${slot}[[:space:]].*/\\1/p"); do
         line=$(efibootmgr | grep -E "^Boot${n}\*?[[:space:]]+${slot}[[:space:]]")
-        if echo "$line" | grep -qiE "EFI.${slot}.shimx64\.efi"; then
+        if echo "$line" | grep -qiE "EFI.${slot}.${SHIM_EFI}"; then
             if [ -z "$correct_kept" ]; then
                 correct_kept="$n"   # keep the first correct one
             else
@@ -284,15 +294,15 @@ register_slot() {
         return 0
     fi
     # the slot's ESP dir must exist (bake/INC-1 staged shim+grub there)
-    if [ ! -f "$ESP_ROOT/EFI/${slot}/shimx64.efi" ]; then
-        log "slot ${slot} ESP dir not staged (no shimx64.efi); skipping ${slot}"
+    if [ ! -f "$ESP_ROOT/EFI/${slot}/${SHIM_EFI}" ]; then
+        log "slot ${slot} ESP dir not staged (no ${SHIM_EFI}); skipping ${slot}"
         return 1
     fi
-    log "registering slot ${slot} -> \\EFI\\${slot}\\shimx64.efi"
+    log "registering slot ${slot} -> \\EFI\\${slot}\\${SHIM_EFI}"
     if ! efibootmgr --quiet --create \
             --disk "$ESP_DISK" --part "$ESP_PART" \
             --label "$slot" \
-            --loader "\\EFI\\${slot}\\shimx64.efi" 2>/dev/null; then
+            --loader "\\EFI\\${slot}\\${SHIM_EFI}" 2>/dev/null; then
         log "WARNING: failed to register slot ${slot} (non-fatal)"
         return 1
     fi

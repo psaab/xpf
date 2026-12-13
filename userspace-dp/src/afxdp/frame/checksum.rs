@@ -255,6 +255,12 @@ pub(crate) fn checksum16_add_bytes(sum: u32, bytes: &[u8]) -> u32 {
             return unsafe { x86_avx2::checksum16_add_bytes_avx2(sum, bytes) };
         }
     }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+    {
+        // SAFETY: NEON (AdvSIMD) and little-endian byte order are verified by cfg.
+        return unsafe { aarch64_neon::checksum16_add_bytes_neon(sum, bytes) };
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")))]
     checksum16_add_bytes_scalar(sum, bytes)
 }
 
@@ -355,6 +361,34 @@ mod x86_avx2 {
         let shuf2 = _mm_shuffle_epi32(sum64, 0b0001); // [u32_1, _]
         let sum32 = _mm_add_epi32(sum64, shuf2);
         _mm_cvtsi128_si32(sum32) as u32
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+mod aarch64_neon {
+    use std::arch::aarch64::*;
+
+    /// ARM64 NEON one's-complement-additive byte sum producing a u32 partial
+    /// sum bit-identical to `checksum16_add_bytes_scalar`.
+    ///
+    /// Processes 16 bytes (8 big-endian u16 words) per iteration using
+    /// `vrev16q_u8` to byte-swap each u16 lane into host-endian value and
+    /// `vpadalq_u16` to widen-and-accumulate pairs into four u32 lanes, then
+    /// reduces with `vaddvq_u32` and delegates trailing `< 16` bytes to scalar.
+    pub(super) unsafe fn checksum16_add_bytes_neon(sum: u32, bytes: &[u8]) -> u32 {
+        // SAFETY: NEON and little-endian are proven by the module cfg gate.
+        unsafe {
+            let mut acc = vdupq_n_u32(0);
+            let mut chunks = bytes.chunks_exact(16);
+            for chunk in &mut chunks {
+                let v = vld1q_u8(chunk.as_ptr());
+                let v_be = vreinterpretq_u16_u8(vrev16q_u8(v));
+                acc = vpadalq_u16(acc, v_be);
+            }
+            let simd_sum = vaddvq_u32(acc);
+            let combined = sum.wrapping_add(simd_sum);
+            super::checksum16_add_bytes_scalar(combined, chunks.remainder())
+        }
     }
 }
 

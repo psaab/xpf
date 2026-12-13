@@ -1,0 +1,495 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netns"
+	"golang.org/x/sys/unix"
+)
+
+// LinuxBackend implements real Linux veth/memif pod wiring, flocked
+// host-local IPAM, and xpfd Unix-socket dataplane port attach/detach.
+type LinuxBackend struct {
+	DefaultIPAMDir string
+}
+
+// NewLinuxBackend returns the production Linux CNI backend.
+func NewLinuxBackend() *LinuxBackend {
+	return &LinuxBackend{DefaultIPAMDir: "/run/xpf/cni-ipam"}
+}
+
+type ipamState struct {
+	Allocations map[string]string `json:"allocations"`
+}
+
+func (b *LinuxBackend) withIPAMLock(conf *NetConf, fn func(statePath string) error) error {
+	dataDir := conf.IPAM.DataDir
+	if dataDir == "" {
+		dataDir = b.DefaultIPAMDir
+	}
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return err
+	}
+	statePath := filepath.Join(dataDir, sanitizeName(conf.Name)+".json")
+	lockPath := statePath + ".lock"
+	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lf.Close() }()
+	if err := unix.Flock(int(lf.Fd()), unix.LOCK_EX); err != nil {
+		return err
+	}
+	defer func() { _ = unix.Flock(int(lf.Fd()), unix.LOCK_UN) }()
+	return fn(statePath)
+}
+
+func (b *LinuxBackend) AllocateIP(conf *NetConf, containerID string) (netip.Prefix, error) {
+	if conf.IPAM.StaticIP != "" {
+		pfx, err := netip.ParsePrefix(conf.IPAM.StaticIP)
+		if err != nil {
+			return netip.Prefix{}, fmt.Errorf("parse static ip %q: %w", conf.IPAM.StaticIP, err)
+		}
+		return pfx, nil
+	}
+	subnet, err := parseIPAMSubnet(conf.IPAM)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	var assigned netip.Prefix
+	err = b.withIPAMLock(conf, func(statePath string) error {
+		st, err := loadIPAMStateStrict(statePath)
+		if err != nil {
+			return err
+		}
+		if existing, ok := st.Allocations[containerID]; ok {
+			if pfx, err := netip.ParsePrefix(existing); err == nil {
+				assigned = pfx
+				return nil
+			}
+		}
+		used := map[netip.Addr]bool{}
+		for _, v := range st.Allocations {
+			if pfx, err := netip.ParsePrefix(v); err == nil {
+				used[pfx.Addr()] = true
+			}
+		}
+		cand := subnet.Addr().Next().Next() // skip network address and .1 gateway
+		for subnet.Contains(cand) {
+			if !isIPv4Broadcast(subnet, cand) && !used[cand] {
+				pfx := netip.PrefixFrom(cand, subnet.Bits())
+				st.Allocations[containerID] = pfx.String()
+				if err := saveIPAMStateAtomic(statePath, st); err != nil {
+					return err
+				}
+				assigned = pfx
+				return nil
+			}
+			cand = cand.Next()
+		}
+		return fmt.Errorf("ipam subnet %s exhausted", subnet)
+	})
+	return assigned, err
+}
+
+func (b *LinuxBackend) ReleaseIP(conf *NetConf, containerID string) error {
+	if conf.IPAM.StaticIP != "" {
+		return nil
+	}
+	return b.withIPAMLock(conf, func(statePath string) error {
+		st, err := loadIPAMStateStrict(statePath)
+		if err != nil {
+			return err
+		}
+		if _, ok := st.Allocations[containerID]; !ok {
+			return nil
+		}
+		delete(st.Allocations, containerID)
+		return saveIPAMStateAtomic(statePath, st)
+	})
+}
+
+func parseIPAMSubnet(cfg IPAMConfig) (netip.Prefix, error) {
+	subnetRaw := cfg.Subnet
+	if subnetRaw == "" && len(cfg.Ranges) > 0 && len(cfg.Ranges[0]) > 0 {
+		subnetRaw = cfg.Ranges[0][0].Subnet
+	}
+	if subnetRaw == "" {
+		return netip.Prefix{}, errors.New("ipam requires subnet, ranges, or static address")
+	}
+	subnet, err := netip.ParsePrefix(subnetRaw)
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("parse ipam subnet %q: %w", subnetRaw, err)
+	}
+	return subnet.Masked(), nil
+}
+
+func isIPv4Broadcast(subnet netip.Prefix, addr netip.Addr) bool {
+	if !addr.Is4() || subnet.Bits() >= 31 {
+		return false
+	}
+	raw := subnet.Addr().As4()
+	hostMask := ^uint32(0) >> uint(subnet.Bits())
+	base := uint32(raw[0])<<24 | uint32(raw[1])<<16 | uint32(raw[2])<<8 | uint32(raw[3])
+	bcast := base | hostMask
+	a := addr.As4()
+	val := uint32(a[0])<<24 | uint32(a[1])<<16 | uint32(a[2])<<8 | uint32(a[3])
+	return val == bcast
+}
+
+func (b *LinuxBackend) WirePod(conf *NetConf, args CmdArgs, podIP netip.Prefix) (PodWireResult, error) {
+	hostIf := HostIfName(args.ContainerID)
+	if conf.Mode == "memif" {
+		return wireMemifPod(conf, hostIf)
+	}
+	gwAddr, err := netip.ParseAddr(conf.Gateway)
+	if err != nil {
+		return PodWireResult{}, err
+	}
+	if podIP.Addr().Is6() != gwAddr.Is6() {
+		return PodWireResult{}, fmt.Errorf("pod IP %s and gateway %s address family mismatch", podIP.Addr(), gwAddr)
+	}
+	hostMAC, podMAC, err := wireVethInPodNS(conf, args, hostIf, podIP, gwAddr)
+	if err != nil {
+		return PodWireResult{}, err
+	}
+	if err := configureHostVeth(hostIf); err != nil {
+		if hl, lerr := netlink.LinkByName(hostIf); lerr == nil {
+			_ = netlink.LinkDel(hl)
+		}
+		return PodWireResult{}, err
+	}
+	return PodWireResult{HostIfName: hostIf, HostMAC: hostMAC, PodMAC: podMAC}, nil
+}
+
+func wireMemifPod(conf *NetConf, hostIf string) (PodWireResult, error) {
+	if err := os.MkdirAll(conf.MemifDir, 0o700); err != nil {
+		return PodWireResult{}, err
+	}
+	return PodWireResult{
+		HostIfName: hostIf,
+		MemifSock:  filepath.Join(conf.MemifDir, hostIf+".sock"),
+	}, nil
+}
+
+func wireVethInPodNS(conf *NetConf, args CmdArgs, hostIf string, podIP netip.Prefix, gwAddr netip.Addr) (string, string, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	origNS, err := netns.Get()
+	if err != nil {
+		return "", "", fmt.Errorf("get host netns: %w", err)
+	}
+	defer func() {
+		_ = netns.Set(origNS)
+		_ = origNS.Close()
+	}()
+
+	podNS, err := netns.GetFromPath(args.Netns)
+	if err != nil {
+		return "", "", fmt.Errorf("open pod netns %q: %w", args.Netns, err)
+	}
+	defer func() { _ = podNS.Close() }()
+
+	if err := netns.Set(podNS); err != nil {
+		return "", "", fmt.Errorf("enter pod netns: %w", err)
+	}
+
+	la := netlink.NewLinkAttrs()
+	la.Name = args.IfName
+	la.MTU = conf.MTU
+	veth := &netlink.Veth{LinkAttrs: la, PeerName: hostIf}
+	if err := netlink.LinkAdd(veth); err != nil {
+		return "", "", fmt.Errorf("create veth %s/%s: %w", args.IfName, hostIf, err)
+	}
+	rollbackPodVeth := func() {
+		if pl, err := netlink.LinkByName(args.IfName); err == nil {
+			_ = netlink.LinkDel(pl)
+		}
+	}
+
+	hostLink, err := netlink.LinkByName(hostIf)
+	if err != nil {
+		rollbackPodVeth()
+		return "", "", err
+	}
+	hostMAC := hostLink.Attrs().HardwareAddr.String()
+	if err := netlink.LinkSetNsFd(hostLink, int(origNS)); err != nil {
+		rollbackPodVeth()
+		return "", "", fmt.Errorf("move host veth to host netns: %w", err)
+	}
+
+	podLink, err := netlink.LinkByName(args.IfName)
+	if err != nil {
+		return "", "", err
+	}
+	podMAC := podLink.Attrs().HardwareAddr.String()
+	if err := configurePodLink(podLink, podIP, gwAddr); err != nil {
+		_ = netlink.LinkDel(podLink)
+		return "", "", err
+	}
+	return hostMAC, podMAC, nil
+}
+
+func configurePodLink(podLink netlink.Link, podIP netip.Prefix, gwAddr netip.Addr) error {
+	if err := netlink.LinkSetUp(podLink); err != nil {
+		return err
+	}
+	bits := podIP.Addr().BitLen()
+	addr := &netlink.Addr{
+		IPNet: &net.IPNet{IP: podIP.Addr().AsSlice(), Mask: net.CIDRMask(bits, bits)},
+	}
+	if podIP.Addr().Is6() {
+		addr.Flags = unix.IFA_F_NODAD
+	}
+	if err := netlink.AddrAdd(podLink, addr); err != nil {
+		return fmt.Errorf("add pod addr: %w", err)
+	}
+	gwRoute := &netlink.Route{
+		LinkIndex: podLink.Attrs().Index,
+		Dst:       &net.IPNet{IP: gwAddr.AsSlice(), Mask: net.CIDRMask(gwAddr.BitLen(), gwAddr.BitLen())},
+		Scope:     netlink.SCOPE_LINK,
+	}
+	if err := netlink.RouteAdd(gwRoute); err != nil && !os.IsExist(err) {
+		return fmt.Errorf("add onlink gw route: %w", err)
+	}
+	defaultDst := &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}
+	if gwAddr.Is6() {
+		defaultDst = &net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)}
+	}
+	if err := netlink.RouteAdd(&netlink.Route{
+		LinkIndex: podLink.Attrs().Index,
+		Dst:       defaultDst,
+		Gw:        net.IP(gwAddr.AsSlice()),
+	}); err != nil && !os.IsExist(err) {
+		return fmt.Errorf("add default route: %w", err)
+	}
+	return nil
+}
+
+func configureHostVeth(hostIf string) error {
+	hl, err := netlink.LinkByName(hostIf)
+	if err != nil {
+		return fmt.Errorf("lookup host veth %q: %w", hostIf, err)
+	}
+	_ = os.WriteFile("/proc/sys/net/ipv4/conf/"+hostIf+"/forwarding", []byte("0"), 0)
+	_ = os.WriteFile("/proc/sys/net/ipv6/conf/"+hostIf+"/forwarding", []byte("0"), 0)
+	if err := netlink.LinkSetUp(hl); err != nil {
+		return fmt.Errorf("bring up host veth %q: %w", hostIf, err)
+	}
+	return nil
+}
+
+func (b *LinuxBackend) CheckPod(conf *NetConf, args CmdArgs) error {
+	hostIf := HostIfName(args.ContainerID)
+	if conf.Mode == "memif" {
+		sock := filepath.Join(conf.MemifDir, hostIf+".sock")
+		if _, err := os.Stat(sock); err != nil {
+			return fmt.Errorf("memif socket %q missing: %w", sock, err)
+		}
+		return nil
+	}
+	if _, err := netlink.LinkByName(hostIf); err != nil {
+		return fmt.Errorf("host veth %q missing: %w", hostIf, err)
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	origNS, err := netns.Get()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = netns.Set(origNS)
+		_ = origNS.Close()
+	}()
+	podNS, err := netns.GetFromPath(args.Netns)
+	if err != nil {
+		return fmt.Errorf("open pod netns %q: %w", args.Netns, err)
+	}
+	defer func() { _ = podNS.Close() }()
+	if err := netns.Set(podNS); err != nil {
+		return err
+	}
+	pl, err := netlink.LinkByName(args.IfName)
+	if err != nil {
+		return fmt.Errorf("pod interface %q missing in netns: %w", args.IfName, err)
+	}
+	if pl.Attrs().Flags&net.FlagUp == 0 {
+		return fmt.Errorf("pod interface %q is not UP", args.IfName)
+	}
+	return nil
+}
+
+func (b *LinuxBackend) TeardownPod(conf *NetConf, args CmdArgs) error {
+	hostIf := HostIfName(args.ContainerID)
+	if conf.Mode == "memif" {
+		err := os.Remove(filepath.Join(conf.MemifDir, hostIf+".sock"))
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	l, err := netlink.LinkByName(hostIf)
+	if err != nil {
+		var notFound netlink.LinkNotFoundError
+		if errors.As(err, &notFound) {
+			return nil
+		}
+		return err
+	}
+	return netlink.LinkDel(l)
+}
+
+type attachPortRequest struct {
+	HostIf    string `json:"host_if"`
+	Mode      string `json:"mode"`
+	PodIP     string `json:"pod_ip"`
+	Gateway   string `json:"gateway"`
+	Zone      string `json:"zone,omitempty"`
+	VRF       string `json:"vrf,omitempty"`
+	MemifSock string `json:"memif_sock,omitempty"`
+}
+
+// AttachDataplane notifies the local xpfd Unix control socket (Phase-1 CNI
+// daemon attachment contract; endpoint served when xpfd CNI API is enabled).
+func (b *LinuxBackend) AttachDataplane(conf *NetConf, hostIf string, podIP netip.Prefix, wire PodWireResult) error {
+	body, err := json.Marshal(attachPortRequest{
+		HostIf:    hostIf,
+		Mode:      conf.Mode,
+		PodIP:     podIP.Addr().String(),
+		Gateway:   conf.Gateway,
+		Zone:      conf.Zone,
+		VRF:       conf.VRF,
+		MemifSock: wire.MemifSock,
+	})
+	if err != nil {
+		return err
+	}
+	return unixHTTPJSON(conf.Socket, http.MethodPost, "/api/v1/cni/attach", body)
+}
+
+func (b *LinuxBackend) DetachDataplane(conf *NetConf, hostIf string) error {
+	body, err := json.Marshal(map[string]string{"host_if": hostIf})
+	if err != nil {
+		return err
+	}
+	return unixHTTPJSON(conf.Socket, http.MethodPost, "/api/v1/cni/detach", body)
+}
+
+func unixHTTPJSON(sockPath, method, path string, body []byte) error {
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
+		},
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Timeout: 10 * time.Second, Transport: transport}
+	req, err := http.NewRequest(method, "http://xpf"+path, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 300 {
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("xpfd %s %s returned HTTP %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(snippet)))
+	}
+	return nil
+}
+
+func loadIPAMStateStrict(path string) (ipamState, error) {
+	st := ipamState{Allocations: map[string]string{}}
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return st, nil
+	}
+	if err != nil {
+		return st, fmt.Errorf("read ipam state %q: %w", path, err)
+	}
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return st, fmt.Errorf("decode ipam state %q: %w", path, err)
+	}
+	if st.Allocations == nil {
+		st.Allocations = map[string]string{}
+	}
+	return st, nil
+}
+
+func saveIPAMStateAtomic(path string, st ipamState) error {
+	dir := filepath.Dir(path)
+	raw, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	var rb [8]byte
+	if _, err := rand.Read(rb[:]); err != nil {
+		return err
+	}
+	tmp := filepath.Join(dir, fmt.Sprintf(".%s.tmp.%d.%s", filepath.Base(path), os.Getpid(), hex.EncodeToString(rb[:])))
+	fd, err := unix.Open(tmp, unix.O_CREAT|unix.O_EXCL|unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), tmp)
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if df, err := os.Open(dir); err == nil {
+		_ = df.Sync()
+		_ = df.Close()
+	}
+	return nil
+}
+
+func sanitizeName(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "default"
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
+}

@@ -372,13 +372,55 @@ pub(in crate::afxdp) fn sample_tsc_end() -> u64 {
 // and `sample_tsc_end()` (RDTSCP; LFENCE) at the END. Tests updated.
 
 #[inline]
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+pub(in crate::afxdp) fn sample_tsc_start() -> u64 {
+    compiler_fence(Ordering::SeqCst);
+    let cnt: u64;
+    // ARMv8 ARM: `mrs cntvct_el0` can execute speculatively out-of-order.
+    // Bracket with `isb` before and after so neither prior nor measured
+    // instructions reorder across the opening timestamp.
+    unsafe {
+        core::arch::asm!(
+            "isb",
+            "mrs {cnt}, cntvct_el0",
+            "isb",
+            cnt = out(reg) cnt,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    compiler_fence(Ordering::SeqCst);
+    cnt
+}
+
+#[inline]
+#[cfg(target_arch = "aarch64")]
+pub(in crate::afxdp) fn sample_tsc_end() -> u64 {
+    compiler_fence(Ordering::SeqCst);
+    let cnt: u64;
+    // Leading `isb` forces measured instructions to complete before reading
+    // `cntvct_el0`; trailing `isb` prevents subsequent work from speculating
+    // ahead of the closing timestamp.
+    unsafe {
+        core::arch::asm!(
+            "isb",
+            "mrs {cnt}, cntvct_el0",
+            "isb",
+            cnt = out(reg) cnt,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    compiler_fence(Ordering::SeqCst);
+    cnt
+}
+
+#[inline]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(in crate::afxdp) fn sample_tsc_start() -> u64 {
     0
 }
 
 #[inline]
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(in crate::afxdp) fn sample_tsc_end() -> u64 {
     0
 }
@@ -501,6 +543,20 @@ pub(in crate::afxdp) fn probe_clock_source() -> ClockSource {
             return ClockSource::Tsc;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let freq: u64;
+        unsafe {
+            core::arch::asm!(
+                "mrs {freq}, cntfrq_el0",
+                freq = out(reg) freq,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        if freq != 0 {
+            return ClockSource::Tsc;
+        }
+    }
     ClockSource::ClockGettime
 }
 
@@ -546,7 +602,22 @@ pub(in crate::afxdp) fn calibrate_ns_per_tsc_q32() -> u64 {
         // elapsed_tsc`. Parenthesize the shift explicitly.
         (((elapsed_ns as u128) << 32) / (elapsed_tsc as u128)) as u64
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        let freq: u64;
+        unsafe {
+            core::arch::asm!(
+                "mrs {freq}, cntfrq_el0",
+                freq = out(reg) freq,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        if freq == 0 {
+            return 0;
+        }
+        (((1_000_000_000u128) << 32) / (freq as u128)) as u64
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         0
     }

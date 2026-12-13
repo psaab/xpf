@@ -119,7 +119,7 @@ clean_cargo_verdict := $(or $(firstword $(clean_cargo_verdict)),remove)
 
 # eBPF compilation flags
 .PHONY: test-git-leg
-.PHONY: all generate generate-userspace-xdp build-userspace-xdp build build-ctl build-userspace-dp build-userspace-dp-debug-log check-userspace-dt-needed proto install clean test test-go test-rust test-miri miri-census test-miri-census-lib test-race-dp audit-check test-connectivity test-connectivity-mtr-selftest test-wire-properties test-wire-properties-lib test-failover test-rolling-upgrade test-double-failover test-active-active test-stress-failover test-ha-crash test-member-shim-loss test-chained-crash test-private-rg test-restart-connectivity test-harness-ledger-lib harness-compare harness-compare-all harness-coverage harness-ledger-lint test-wire-routing-separation test-wire-routing-separation-lib test-failover-clock-lib test-ha-assurance-lib test-failover-client-lib clippy-rust
+.PHONY: all generate generate-userspace-xdp build-userspace-xdp build build-ctl build-cni build-userspace-dp build-userspace-dp-debug-log check-userspace-dt-needed proto install clean test test-go test-rust test-miri miri-census test-miri-census-lib test-race-dp audit-check test-connectivity test-connectivity-mtr-selftest test-wire-properties test-wire-properties-lib test-failover test-rolling-upgrade test-double-failover test-active-active test-stress-failover test-ha-crash test-member-shim-loss test-chained-crash test-private-rg test-restart-connectivity test-harness-ledger-lib harness-compare harness-compare-all harness-coverage harness-ledger-lint test-wire-routing-separation test-wire-routing-separation-lib test-failover-clock-lib test-ha-assurance-lib test-failover-client-lib clippy-rust
 
 all: generate build build-ctl
 
@@ -148,6 +148,10 @@ build:
 # linker options into the cli binary.
 build-ctl:
 	CGO_ENABLED=0 $(GO) build -ldflags "" -o cli ./cmd/cli
+
+# Build the Kubernetes CNI plugin binary (#19590).
+build-cni:
+	CGO_ENABLED=0 $(GO) build -ldflags "" -o xpf-cni ./cmd/xpf-cni
 
 # #9726 + #9920 F-148 + #17300: every userspace-dp cargo run from this Makefile
 # goes through the single wrapper `userspace-dp/build_support/dp-cargo.sh`:
