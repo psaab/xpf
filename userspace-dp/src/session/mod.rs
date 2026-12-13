@@ -3350,6 +3350,15 @@ struct RefreshTail {
     new_ingress_zone: u32,
 }
 
+/// #18792 / #7919: internal direct/reverse-alias lookup outcome for
+/// `probe_hit_inner` so a missing direct handle can fall back to
+/// `forward_wire_candidate_handle` before bumping `lookup_miss_no_handle`.
+enum ProbeRecordLookup<'a> {
+    Found(usize, &'a mut SessionRecord),
+    NoHandle,
+    InvalidHandle,
+}
+
 impl SessionTable {
     /// #7699: the PPTP call associations this worker can resolve.
     pub(crate) fn pptp(&self) -> &crate::session::pptp::PptpAssociations {
@@ -5566,13 +5575,19 @@ impl SessionTable {
     /// Mutable twin of `record_by_key`, returning the slab handle alongside
     /// the matched record so callers can index handle-keyed side tables
     /// (`live_served_slots`) without re-hashing `key`.
+    ///
+    /// #18792: returns `ProbeRecordLookup::NoHandle` without bumping
+    /// `lookup_miss_no_handle` so `probe_hit_inner` can resolve a post-NAT
+    /// forward-wire alias via `forward_wire_candidate_handle` before recording
+    /// a `#7919` miss. Stale-handle and key-mismatch failures are still counted
+    /// immediately and returned as `InvalidHandle` (terminal).
     #[inline]
     fn record_by_key_mut_with_handle_and_hint(
         &mut self,
         key: &SessionKey,
         expected_install_epoch: u64,
         hint: Option<&std::cell::Cell<u32>>,
-    ) -> Option<(usize, &mut SessionRecord)> {
+    ) -> ProbeRecordLookup<'_> {
         if expected_install_epoch != PROBE_ANY_INCARNATION
             && let Some(hint_cell) = hint
         {
@@ -5586,26 +5601,27 @@ impl SessionTable {
                             && Self::lookup_record_matches_key(record, key, via_alias)
                     });
                 if valid {
-                    return self.entries.get_mut(handle).map(|record| (handle, record));
+                    return match self.entries.get_mut(handle) {
+                        Some(record) => ProbeRecordLookup::Found(handle, record),
+                        None => ProbeRecordLookup::InvalidHandle,
+                    };
                 }
                 hint_cell.set(u32::MAX);
             }
         }
         let Some((handle_u32, via_alias)) = self.resolve_lookup_handle(key) else {
-            self.lookup_miss_no_handle
-                .fetch_add(1, AtomicOrdering::Relaxed);
-            return None;
+            return ProbeRecordLookup::NoHandle;
         };
         let handle = handle_u32 as usize;
         let Some(record) = self.entries.get_mut(handle) else {
             self.lookup_miss_stale_handle
                 .fetch_add(1, AtomicOrdering::Relaxed);
-            return None;
+            return ProbeRecordLookup::InvalidHandle;
         };
         if !Self::lookup_record_matches_key(record, key, via_alias) {
             self.lookup_miss_key_mismatch
                 .fetch_add(1, AtomicOrdering::Relaxed);
-            return None;
+            return ProbeRecordLookup::InvalidHandle;
         }
         if expected_install_epoch != PROBE_ANY_INCARNATION
             && record.entry.install_epoch == expected_install_epoch
@@ -5615,7 +5631,7 @@ impl SessionTable {
             let encoded = ((via_alias as u32) << 31) | (handle as u32);
             hint_cell.set(encoded);
         }
-        Some((handle, record))
+        ProbeRecordLookup::Found(handle, record)
     }
 
     #[inline]
@@ -6908,7 +6924,7 @@ impl SessionTable {
                 expected_install_epoch,
                 handle_hints.map(|(probed_hint, _)| probed_hint),
             ) {
-            Some((probed_handle, record)) => {
+            ProbeRecordLookup::Found(probed_handle, record) => {
                 // #19173: the cache entry was seeded from ONE incarnation of
                 // this key's record. A same-key replacement (UpsertSynced,
                 // UpsertLocal, a local reinstall) stamps a new install epoch
@@ -7068,7 +7084,13 @@ impl SessionTable {
                 }
                 (probed, ack_validation_candidate, probed_handle, probed_opening_unpending)
             }
-            None => {
+            ProbeRecordLookup::InvalidHandle => {
+                // #7919: stale or key-mismatched direct handle is terminal and
+                // already counted in `lookup_miss_stale_handle` /
+                // `lookup_miss_key_mismatch`; do not fall through or double-count.
+                return ProbeHitVerdict::NoRecord;
+            }
+            ProbeRecordLookup::NoHandle => {
                 // #18656: no direct/alias record. A post-NAT forward tuple
                 // (the peer source-translated a moved session's data before
                 // the fabric) names its record only through the
@@ -7081,7 +7103,12 @@ impl SessionTable {
                 // next hit refused again, and a moved flow ran ~95% on the
                 // slow path on the new RG owner. One level only: a
                 // canonical key is a direct key.
+                // #18792: bump `lookup_miss_no_handle` ONLY when the fallback
+                // also misses so post-NAT fabric forward-wire alias FlowCache
+                // hits pay 0 false atomic RMWs.
                 if wire_canonical.is_some() {
+                    self.lookup_miss_no_handle
+                        .fetch_add(1, AtomicOrdering::Relaxed);
                     return ProbeHitVerdict::NoRecord;
                 }
                 let Some(canonical) = self
@@ -7089,6 +7116,8 @@ impl SessionTable {
                     .and_then(|handle| self.entries.get(handle as usize))
                     .map(|record| record.key.clone())
                 else {
+                    self.lookup_miss_no_handle
+                        .fetch_add(1, AtomicOrdering::Relaxed);
                     return ProbeHitVerdict::NoRecord;
                 };
                 *wire_canonical = Some(canonical.clone());
@@ -7527,7 +7556,10 @@ impl SessionTable {
     /// can reject stale flow-cache hits before any packet side effects.
     #[inline]
     pub fn session_is_live_at(&self, key: &SessionKey, now_ns: u64) -> bool {
-        match self.record_by_key(key) {
+        // #18792: probe the direct index quietly before falling back to
+        // `forward_wire_candidate_handle` so post-NAT fabric forward-wire
+        // alias liveness checks do not bump `lookup_miss_no_handle`.
+        match self.record_by_key_quiet(key) {
             Some(record) => !record.entry.is_idle_crossed(now_ns),
             // #18656: the flow-cache TTL arm's liveness probe resolves a
             // post-NAT forward tuple through the forward-wire scope, like

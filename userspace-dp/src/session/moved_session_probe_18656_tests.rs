@@ -202,16 +202,22 @@ fn wire_key_zone_fence_and_liveness_resolve_canonical_18656() {
     assert!(table.session_is_live_at(&wire, now + SEC));
 }
 
-/// #18792: `live_ingress_zone_matches_at` resolves a post-NAT fabric arrival's
-/// forward-wire alias through `forward_wire_candidate_handle` when no direct
-/// record exists at the wire tuple. That fallback must probe the direct index
-/// quietly (`entry_by_key_quiet`), never bumping `lookup_miss_no_handle` on
-/// every fabric-ingress forward-wire alias packet.
+/// #18792: post-NAT fabric arrivals keyed by their forward-wire alias resolve
+/// through `forward_wire_candidate_handle` across the FlowCache fast path
+/// (`live_ingress_zone_matches_at`, `session_is_live_at`, and `probe_hit_inner`).
+/// Every one of those fallbacks must leave `lookup_miss_no_handle` at 0 (no
+/// false per-packet atomic RMW), while a genuinely absent key on `probe` still
+/// bumps `lookup_miss_no_handle` by 1 (#7919).
 #[test]
 fn wire_key_zone_fence_leaves_lookup_miss_no_handle_zero_18792() {
-    let (table, _forward, wire, _reverse, now) = moved_pair();
+    let (mut table, forward, wire, _reverse, now) = moved_pair();
     let zone = metadata().ingress_zone;
     let before = table.lookup_miss_counts();
+    assert_eq!(
+        before,
+        (0, 0, 0),
+        "premise: clean moved_pair fixture starts with zero #7919 misses"
+    );
     assert_eq!(
         table.live_ingress_zone_matches_at(&wire, now + SEC, zone),
         Some(true),
@@ -222,10 +228,30 @@ fn wire_key_zone_fence_leaves_lookup_miss_no_handle_zero_18792() {
         Some(false),
         "premise: mismatched zone reports Some(false)"
     );
+    assert!(
+        table.session_is_live_at(&wire, now + SEC),
+        "premise: wire key resolves canonical row's liveness"
+    );
+    let (verdict, canonical) = probe(&mut table, &wire, now + SEC, false);
+    assert_eq!(verdict, ProbeHitVerdict::Live);
+    assert_eq!(canonical.as_ref(), Some(&forward));
     assert_eq!(
         table.lookup_miss_counts(),
-        before,
-        "forward-wire alias lookup in live_ingress_zone_matches_at must not bump lookup_miss_no_handle"
+        (0, 0, 0),
+        "forward-wire alias live_ingress_zone_matches_at, session_is_live_at, and probe_hit_inner must leave lookup_miss_no_handle == 0"
+    );
+
+    // Positive control (#7919): a genuinely absent key on `probe` still bumps
+    // `lookup_miss_no_handle` by 1.
+    let mut absent = wire;
+    absent.src_port = absent.src_port.wrapping_add(17);
+    let (absent_verdict, absent_canonical) = probe(&mut table, &absent, now + SEC, false);
+    assert_eq!(absent_verdict, ProbeHitVerdict::NoRecord);
+    assert_eq!(absent_canonical, None);
+    assert_eq!(
+        table.lookup_miss_counts(),
+        (1, 0, 0),
+        "positive control: genuinely absent key on probe must still increment lookup_miss_no_handle"
     );
 }
 

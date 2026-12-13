@@ -218,6 +218,62 @@ impl ShardedSharedSessions {
         }
     }
 
+    /// Strict ascending shard-index lock for any 3-key read (`#18792`).
+    /// Dedupes identical shard indices so callers never self-deadlock or invert
+    /// shard lock order.
+    pub(crate) fn with_three_keys<R>(
+        &self,
+        k1: &SessionKey,
+        k2: &SessionKey,
+        k3: &SessionKey,
+        f: impl FnOnce(
+            Option<&SyncedSessionEntry>,
+            Option<&SyncedSessionEntry>,
+            Option<&SyncedSessionEntry>,
+        ) -> R,
+    ) -> R {
+        let s1 = self.shard_index(k1);
+        let s2 = self.shard_index(k2);
+        let s3 = self.shard_index(k3);
+        let mut order = [s1, s2, s3];
+        order.sort_unstable();
+        let mut uniq = [0usize; 3];
+        let mut len = 0usize;
+        for s in order {
+            if len == 0 || uniq[len - 1] != s {
+                uniq[len] = s;
+                len += 1;
+            }
+        }
+        match len {
+            1 => {
+                let g0 = self.lock_shard(uniq[0]);
+                f(g0.get(k1), g0.get(k2), g0.get(k3))
+            }
+            2 => {
+                let g0 = self.lock_shard(uniq[0]);
+                let g1 = self.lock_shard(uniq[1]);
+                let pick = |s, k| if s == uniq[0] { g0.get(k) } else { g1.get(k) };
+                f(pick(s1, k1), pick(s2, k2), pick(s3, k3))
+            }
+            _ => {
+                let g0 = self.lock_shard(uniq[0]);
+                let g1 = self.lock_shard(uniq[1]);
+                let g2 = self.lock_shard(uniq[2]);
+                let pick = |s, k| {
+                    if s == uniq[0] {
+                        g0.get(k)
+                    } else if s == uniq[1] {
+                        g1.get(k)
+                    } else {
+                        g2.get(k)
+                    }
+                };
+                f(pick(s1, k1), pick(s2, k2), pick(s3, k3))
+            }
+        }
+    }
+
     /// Strict ascending shard-index lock for a guarded single-target mutation
     /// (e.g. `publish_shared_reverse_session_if`, checking `guard_key` while
     /// inserting `target_key`). Dedupes when `s_guard == s_target`.

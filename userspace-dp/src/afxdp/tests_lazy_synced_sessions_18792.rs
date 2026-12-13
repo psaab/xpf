@@ -4827,6 +4827,26 @@ fn rg1_split_fabric_canonical_reply_on_different_worker_survives_18792() {
         w_rev_fab.set_session_id_namespace(1, 5);
         w_rev_fab.set_forwarding_revalidation_gen(7, 10);
 
+        let udp_fwd_key = SessionKey {
+            addr_family: libc::AF_INET as u8,
+            protocol: PROTO_UDP,
+            src_ip: IpAddr::V4(LAN_HOST),
+            dst_ip: IpAddr::V4(WAN_HOST),
+            src_port: UDP_SPORT,
+            dst_port: UDP_DPORT,
+            discriminator: Default::default(),
+            routing_domain: 0,
+        };
+        let udp_rev_canonical_key = SessionKey {
+            addr_family: libc::AF_INET as u8,
+            protocol: PROTO_UDP,
+            src_ip: IpAddr::V4(WAN_HOST),
+            dst_ip: IpAddr::V4(LAN_HOST),
+            src_port: UDP_DPORT,
+            dst_port: UDP_SPORT,
+            discriminator: Default::default(),
+            routing_domain: 0,
+        };
         for pkt in 1..=2 {
             let (fab_frame, fab_meta) = build_fabric_udp_reply(&forwarding, UDP_DPORT, UDP_SPORT);
             let mut b_fab = bindings();
@@ -4858,6 +4878,18 @@ fn rg1_split_fabric_canonical_reply_on_different_worker_survives_18792() {
                 1,
                 "UDP Group 1c fabric reply pkt {pkt} MUST be delivered to LAN"
             );
+            if pkt == 1 {
+                assert!(
+                    w_rev_fab.entry_with_origin_quiet(&udp_fwd_key).is_none(),
+                    "anti-vacuity: W_rev_fab must NOT hold local forward row F"
+                );
+                assert!(
+                    w_rev_fab
+                        .entry_with_origin_quiet(&udp_rev_canonical_key)
+                        .is_some(),
+                    "anti-vacuity: W_rev_fab must hold synthesized R_canonical after pkt 1"
+                );
+            }
         }
 
         // Negative control 1: Active-RG withdrawn SNAT MUST STILL revoke on W_rev_fab.
@@ -5000,6 +5032,17 @@ fn rg1_split_fabric_canonical_reply_on_different_worker_survives_18792() {
         w_rev_fab.set_session_id_namespace(1, 5);
         w_rev_fab.set_forwarding_revalidation_gen(7, 11);
 
+        let tcp_rev_canonical_key = SessionKey {
+            addr_family: libc::AF_INET as u8,
+            protocol: PROTO_TCP,
+            src_ip: IpAddr::V4(WAN_HOST),
+            dst_ip: IpAddr::V4(LAN_HOST),
+            src_port: TCP_DPORT,
+            dst_port: TCP_SPORT,
+            discriminator: Default::default(),
+            routing_domain: 0,
+        };
+        let tcp_fwd_key = fwd_entry.key.clone();
         for pkt in 1..=2 {
             let (fab_frame, fab_meta) = build_fabric_tcp_reply(&forwarding, TCP_DPORT, TCP_SPORT);
             let mut b_fab = bindings();
@@ -5030,6 +5073,299 @@ fn rg1_split_fabric_canonical_reply_on_different_worker_survives_18792() {
                 b_fab[LAN].live.tx_packets.load(Ordering::Relaxed),
                 1,
                 "TCP split-RSS fabric reply pkt {pkt} MUST be delivered to LAN"
+            );
+            if pkt == 1 {
+                assert!(
+                    w_rev_fab.entry_with_origin_quiet(&tcp_fwd_key).is_none(),
+                    "anti-vacuity: W_rev_fab must NOT hold local forward row F"
+                );
+                assert!(
+                    w_rev_fab
+                        .entry_with_origin_quiet(&tcp_rev_canonical_key)
+                        .is_some(),
+                    "anti-vacuity: W_rev_fab must hold synthesized R_canonical after pkt 1"
+                );
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 3: Hostile-review fail-closed & boundary controls for R_canonical
+    //         (S1-F1, S1-F2, S1-F3, S3-F1, S3-F2) + with_three_keys shard dedup.
+    // -------------------------------------------------------------------------
+    {
+        let run_canonical_reval = |fwd_routing_domain: u32,
+                                   rev_routing_domain: u32,
+                                   reverse_nat_override: Option<NatDecision>,
+                                   reverse_static: Option<bool>,
+                                   fabric_link: bool,
+                                   install_local_rev: bool,
+                                   publish_shared_rev_canonical: bool,
+                                   wire_rev_override: Option<(u64, u8)>,
+                                   unmapped_egress: bool| {
+            let shared = Arc::new(crate::afxdp::ShardedSharedSessions::new());
+            let fwd_key = SessionKey {
+                addr_family: libc::AF_INET as u8,
+                protocol: PROTO_TCP,
+                src_ip: IpAddr::V4(LAN_HOST),
+                dst_ip: IpAddr::V4(WAN_HOST),
+                src_port: 46_100,
+                dst_port: TCP_DPORT,
+                discriminator: Default::default(),
+                routing_domain: fwd_routing_domain,
+            };
+            let mut fwd = imported_pair_entry(&forwarding, fwd_key.clone(), IpAddr::V4(SNAT_IP));
+            fwd.origin = SessionOrigin::SyncImport;
+            fwd.session_id = (4u64 << 48) | 77;
+            fwd.source_nat_static = Some(false);
+            fwd.metadata.forward_ingress_vlan_id = None;
+            if unmapped_egress {
+                fwd.decision.resolution.egress_ifindex = 999;
+                fwd.decision.resolution.tx_ifindex = 999;
+                fwd.metadata.peer_egress_ifindex = None;
+            }
+            let rev_wire_key = reverse_session_key(&fwd.key, fwd.decision.nat);
+            let mut rev_wire = crate::afxdp::shared_ops::synthesized_synced_reverse_entry(
+                &forwarding,
+                &ha_owner,
+                &dynamic_neighbors,
+                &fwd,
+                now_secs,
+            )
+            .expect("synthesized wire reverse");
+            assert_eq!(rev_wire.key, rev_wire_key);
+            if let Some((sid, close_class)) = wire_rev_override {
+                rev_wire.session_id = sid;
+                rev_wire.tcp_close_class = close_class;
+            }
+            let mut rev_canonical_key =
+                crate::session::reverse_canonical_key(&fwd.key, fwd.decision.nat);
+            rev_canonical_key.routing_domain = rev_routing_domain;
+            let expected_rev_nat = fwd.decision.nat.reverse(
+                fwd.key.src_ip,
+                fwd.key.dst_ip,
+                fwd.key.src_port,
+                fwd.key.dst_port,
+            );
+            let rev_nat = reverse_nat_override.unwrap_or(expected_rev_nat);
+            let rev_dec = crate::afxdp::SessionDecision {
+                resolution: rev_wire.decision.resolution,
+                nat: rev_nat,
+                install_table_domain: 0,
+                install_table_check: 0,
+            };
+            let mut rev_meta = rev_wire.metadata.clone();
+            rev_meta.forward_ingress_vlan_id = Some(0);
+            rev_meta.fabric_ingress = false;
+            rev_meta.nat_scope_ifindex = Some(LAN_IFINDEX);
+            shared.insert(fwd.key.clone(), fwd.clone());
+            shared.insert(rev_wire.key.clone(), rev_wire);
+
+            let mut w_rev = SessionTable::new();
+            w_rev.set_session_id_namespace(1, 5);
+            w_rev.set_forwarding_revalidation_gen(7, 11);
+            if install_local_rev {
+                assert!(
+                    w_rev.install_with_protocol_with_origin_and_source_nat_with_session_id(
+                        rev_canonical_key.clone(),
+                        rev_dec,
+                        rev_meta.clone(),
+                        SessionOrigin::ReverseFlow,
+                        1_000_000,
+                        PROTO_TCP,
+                        TCP_ACK,
+                        reverse_static,
+                        fwd.session_id,
+                    )
+                );
+            }
+            if publish_shared_rev_canonical {
+                let mut shared_rev = SyncedSessionEntry {
+                    key: rev_canonical_key.clone(),
+                    decision: rev_dec,
+                    metadata: rev_meta.clone(),
+                    origin: SessionOrigin::ReverseFlow,
+                    protocol: PROTO_TCP,
+                    tcp_flags: TCP_ACK,
+                    session_id: fwd.session_id,
+                    source_nat_static: reverse_static,
+                    ..fwd.clone()
+                };
+                shared_rev.tcp_close_class = 0;
+                shared.insert(rev_canonical_key.clone(), shared_rev);
+            }
+
+            let flow = SessionFlow {
+                src_ip: rev_canonical_key.src_ip,
+                dst_ip: rev_canonical_key.dst_ip,
+                forward_key: rev_canonical_key.clone(),
+            };
+            crate::afxdp::poll_descriptor::source_nat_revocation_for_test(
+                &forwarding,
+                &mut w_rev,
+                &rev_canonical_key,
+                &rev_meta,
+                FABRIC_IFINDEX as u32,
+                0,
+                rev_dec,
+                &flow,
+                SessionOrigin::ReverseFlow,
+                reverse_static,
+                2_000_000,
+                fabric_link,
+                Some((&ha_split, now_secs)),
+                Some(&shared),
+                5,
+            )
+        };
+
+        // Baseline positive: same domain 0, fabric_link=true, matching nat/static/incarnation -> None.
+        assert!(
+            run_canonical_reval(0, 0, None, Some(false), true, true, true, None, false).is_none(),
+            "baseline R_canonical fabric hit must survive"
+        );
+        // S3-F2 positive: same non-zero routing_domain (1 == 1) -> survives.
+        assert!(
+            run_canonical_reval(1, 1, None, Some(false), true, true, true, None, false).is_none(),
+            "S3-F2: same non-zero routing_domain (1 == 1) on R_canonical must survive"
+        );
+        // S3-F2 negative: cross-routing-domain (1 vs 2, and 1 vs 0) -> fails closed.
+        assert!(
+            run_canonical_reval(1, 2, None, Some(false), true, true, true, None, false).is_some(),
+            "S3-F2: cross-routing-domain (1 vs 2) on R_canonical must fail closed"
+        );
+        assert!(
+            run_canonical_reval(1, 0, None, Some(false), true, true, true, None, false).is_some(),
+            "S3-F2: cross-routing-domain (1 vs 0) on R_canonical must fail closed"
+        );
+        // S3-F1 negative: mismatched reverse_nat (e.g. port rewrite differs) -> fails closed.
+        let wrong_nat = NatDecision {
+            rewrite_dst: Some(IpAddr::V4(LAN_HOST)),
+            rewrite_dst_port: Some(46_100),
+            ..NatDecision::default()
+        };
+        assert!(
+            run_canonical_reval(0, 0, Some(wrong_nat), Some(false), true, true, true, None, false)
+                .is_some(),
+            "S3-F1: mismatched reverse_nat on R_canonical must fail closed"
+        );
+        // S1-F2 negative: non-fabric direct arrival (`fabric_link_ingress == false`) -> fails closed.
+        assert!(
+            run_canonical_reval(0, 0, None, Some(false), false, true, true, None, false).is_some(),
+            "S1-F2: direct non-fabric arrival on R_canonical must fail closed"
+        );
+        // S1-F1 negative: no concrete incarnation (`local == None && rev_opt == None`) -> fails closed.
+        assert!(
+            run_canonical_reval(0, 0, None, Some(false), true, false, false, None, false).is_some(),
+            "S1-F1: R_canonical without concrete local or shared incarnation must fail closed"
+        );
+        // S1-F1 negative: mismatched `source_nat_static` (`Some(true)` vs `Some(false)`) -> fails closed.
+        assert!(
+            run_canonical_reval(0, 0, None, Some(true), true, true, true, None, false).is_some(),
+            "S1-F1: mismatched source_nat_static on R_canonical must fail closed"
+        );
+        assert!(
+            run_canonical_reval(0, 0, None, None, true, true, true, None, false).is_some(),
+            "S1-F1: absent source_nat_static against dynamic F on R_canonical must fail closed"
+        );
+        // S1-F3 positive control: unmapped egress on open SyncImport + open R_wire takes #16217 decline.
+        assert!(
+            run_canonical_reval(0, 0, None, Some(false), true, true, true, None, true).is_none(),
+            "S1-F3 premise: open SyncImport F + open R_wire takes #16217 unmapped-egress decline"
+        );
+        // S1-F3 negative: closed `shared_sessions[R_wire]` (`tcp_close_class != 0`) disables #16217 decline.
+        assert!(
+            run_canonical_reval(
+                0,
+                0,
+                None,
+                Some(false),
+                true,
+                true,
+                true,
+                Some(((4u64 << 48) | 77, crate::session::TcpCloseClass::Closing.to_wire())),
+                true,
+            )
+            .is_some(),
+            "S1-F3: closed shared R_wire must disable #16217 decline on R_canonical"
+        );
+        // S1-F3 negative: incarnation-mismatched `shared_sessions[R_wire]` fails closed even with mapped egress.
+        assert!(
+            run_canonical_reval(
+                0,
+                0,
+                None,
+                Some(false),
+                true,
+                true,
+                true,
+                Some(((4u64 << 48) | 999, 0)),
+                false,
+            )
+            .is_some(),
+            "S1-F3: incarnation-mismatched shared R_wire must fail closed on R_canonical"
+        );
+
+        // ShardedSharedSessions::with_three_keys dedup & ascending lock-order pin
+        // across 1-shard (all equal), 2-shard (two equal), and 3-shard (all distinct) tuples.
+        let shared3 = Arc::new(crate::afxdp::ShardedSharedSessions::new());
+        let mut keys = Vec::new();
+        for port in 1000u16..1500u16 {
+            let k = SessionKey {
+                addr_family: libc::AF_INET as u8,
+                protocol: PROTO_TCP,
+                src_ip: IpAddr::V4(LAN_HOST),
+                dst_ip: IpAddr::V4(WAN_HOST),
+                src_port: port,
+                dst_port: TCP_DPORT,
+                discriminator: Default::default(),
+                routing_domain: 0,
+            };
+            let mut e = imported_pair_entry(&forwarding, k.clone(), IpAddr::V4(SNAT_IP));
+            e.session_id = port as u64;
+            shared3.insert(k.clone(), e);
+            keys.push(k);
+        }
+        let k0 = &keys[0];
+        let s0 = shared3.shard_index(k0);
+        let k_same = keys
+            .iter()
+            .skip(1)
+            .find(|k| shared3.shard_index(k) == s0)
+            .expect("pigeonhole: two keys share shard s0");
+        let k_diff1 = keys
+            .iter()
+            .find(|k| shared3.shard_index(k) != s0)
+            .expect("distinct shard 1");
+        let s1 = shared3.shard_index(k_diff1);
+        let k_diff2 = keys
+            .iter()
+            .find(|k| {
+                let s = shared3.shard_index(k);
+                s != s0 && s != s1
+            })
+            .expect("distinct shard 2");
+        for (a, b, c) in [
+            (k0, k0, k0),
+            (k0, k_same, k_diff1),
+            (k_diff1, k0, k_same),
+            (k_diff2, k_diff1, k0),
+        ] {
+            let got = shared3.with_three_keys(a, b, c, |e1, e2, e3| {
+                (
+                    e1.map(|e| e.session_id),
+                    e2.map(|e| e.session_id),
+                    e3.map(|e| e.session_id),
+                )
+            });
+            assert_eq!(
+                got,
+                (
+                    Some(a.src_port as u64),
+                    Some(b.src_port as u64),
+                    Some(c.src_port as u64)
+                ),
+                "with_three_keys must resolve all three entries without self-deadlock"
             );
         }
     }

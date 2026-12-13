@@ -1368,12 +1368,20 @@ type JudgedForward = (
 /// - it is a FORWARD row (`!metadata.is_reverse`);
 /// - it is THIS reply's flow: either its own translation maps back to the
 ///   reply's wire reverse key (`reverse_session_key(&entry.key, entry.decision.nat)`),
-///   OR — for a de-SNAT'd fabric reply synthesized via
-///   `install_reverse_session_from_forward_match` during split-RG forwarding
-///   (#18792) — it matches the same-domain pre-NAT canonical reverse tuple
-///   (`reverse_canonical_key` with `routing_domain == entry.key.routing_domain`)
-///   AND the reverse row's `NatDecision` equals
-///   `entry.decision.nat.reverse(entry.key.src_ip, entry.key.dst_ip, entry.key.src_port, entry.key.dst_port)`.
+///   OR — ONLY on a fabric-link arrival (`fabric_link_ingress`) for a de-SNAT'd
+///   fabric reply synthesized via `install_reverse_session_from_forward_match`
+///   during split-RG forwarding (#18792) — it matches the same-domain pre-NAT
+///   canonical reverse tuple (`reverse_canonical_key` with
+///   `routing_domain == entry.key.routing_domain`), the reverse row's
+///   `NatDecision` equals
+///   `entry.decision.nat.reverse(entry.key.src_ip, entry.key.dst_ip, entry.key.src_port, entry.key.dst_port)`,
+///   its `source_nat_static` provenance equals `entry.source_nat_static`, a
+///   concrete non-zero reverse incarnation match exists locally or in
+///   `shared_sessions[reverse_key]` (never accepting both absent), AND an
+///   atomic lock-order-safe 3-key check (`with_three_keys`) verifies that any
+///   `shared_sessions[expected_reverse_wire]` companion also matches this
+///   incarnation and has not closed (`tcp_close_class == 0` for the `#16217`
+///   open-pair check).
 ///   A shared row at the original tuple can belong to a newer flow with a
 ///   different translation (the same client tuple reused); a stale reverse row
 ///   of the older flow must not be validated by it;
@@ -1382,10 +1390,11 @@ type JudgedForward = (
 ///   locally must carry the full session ID of this forward. The worker
 ///   namespace is part of that ID, so distinct workers' same-counter flows
 ///   cannot alias. A reply with no reverse row yet has no old incarnation to
-///   confuse with the shared forward row. Tuple equality alone would let a
-///   new static forward row validate an old dynamic reverse row at the same
-///   translated tuple, bypassing the stored-provenance guard in
-///   `source_nat_translation_still_valid`;
+///   confuse with the shared forward row (for `R_wire`; `R_canonical` strictly
+///   requires a concrete non-zero local or shared reverse incarnation). Tuple
+///   equality alone would let a new static forward row validate an old dynamic
+///   reverse row at the same translated tuple, bypassing the stored-provenance
+///   guard in `source_nat_translation_still_valid`;
 /// - it is an authoritative transit forward origin: local-create origins
 ///   (`ForwardFlow`, `MissingNeighborSeed`) or synced/promoted transit origins
 ///   (`SyncImport`, `SyncLiveness`, `SharedMaterialize`, `WorkerLocalImport`,
@@ -1396,19 +1405,21 @@ type JudgedForward = (
 ///   transit flow this node translated.
 /// There is no local row to tear down, so a failed judgment drops only this
 /// packet (`canonical_key: None`).
+#[expect(clippy::too_many_arguments, reason = "#18792: threads reverse NAT/provenance/fabric guards into shared companion lookup")]
 fn shared_forward_companion_for_reverse_hit(
     shared_sessions: Option<&Arc<crate::afxdp::shared_ops::ShardedSharedSessions>>,
     reverse_key: &SessionKey,
     reverse_nat: crate::nat::NatDecision,
+    reverse_source_nat_static: Option<bool>,
+    fabric_link_ingress: bool,
     local_reverse_session_id: Option<u64>,
     local_reverse_closing: bool,
     forward_query: &SessionKey,
 ) -> Option<JudgedForward> {
     let shared_sessions = shared_sessions?;
-    shared_sessions.with_two_keys(forward_query, reverse_key, |fwd_opt, rev_opt| {
-        let entry = fwd_opt?;
-        if entry.metadata.is_reverse
-            || !matches!(
+    let is_authoritative_forward = |entry: &SyncedSessionEntry| {
+        !entry.metadata.is_reverse
+            && matches!(
                 entry.origin,
                 SessionOrigin::ForwardFlow
                     | SessionOrigin::MissingNeighborSeed
@@ -1418,52 +1429,38 @@ fn shared_forward_companion_for_reverse_hit(
                     | SessionOrigin::WorkerLocalImport
                     | SessionOrigin::SharedPromote
             )
-        {
-            return None;
-        }
-        let expected_reverse_wire =
-            crate::session::reverse_session_key(&entry.key, entry.decision.nat);
-        let matches_reverse_wire = expected_reverse_wire == *reverse_key;
-        let matches_reverse_canonical = !matches_reverse_wire && {
-            let mut expected_reverse_canonical =
-                crate::session::reverse_canonical_key(&entry.key, entry.decision.nat);
-            expected_reverse_canonical.routing_domain = entry.key.routing_domain;
-            expected_reverse_canonical == *reverse_key
-                && reverse_nat
-                    == entry.decision.nat.reverse(
-                        entry.key.src_ip,
-                        entry.key.dst_ip,
-                        entry.key.src_port,
-                        entry.key.dst_port,
-                    )
-        };
-        if !matches_reverse_wire && !matches_reverse_canonical {
-            return None;
-        }
-        if entry.session_id == 0 {
-            return None;
-        }
-        let expected_reverse_id = entry.session_id;
-        if local_reverse_session_id.is_some_and(|id| id != expected_reverse_id) {
-            return None;
-        }
-        if let Some(shared_reverse) = rev_opt
-            && (!shared_reverse.metadata.is_reverse
-                || shared_reverse.key != *reverse_key
-                || shared_reverse.session_id != expected_reverse_id)
-        {
-            return None;
-        }
+            && entry.session_id != 0
+    };
+    let canonical_matches = |entry: &SyncedSessionEntry| {
+        let mut expected_reverse_canonical =
+            crate::session::reverse_canonical_key(&entry.key, entry.decision.nat);
+        expected_reverse_canonical.routing_domain = entry.key.routing_domain;
+        expected_reverse_canonical == *reverse_key
+            && reverse_nat
+                == entry.decision.nat.reverse(
+                    entry.key.src_ip,
+                    entry.key.dst_ip,
+                    entry.key.src_port,
+                    entry.key.dst_port,
+                )
+            && reverse_source_nat_static == entry.source_nat_static
+    };
+    let build_judged = |entry: &SyncedSessionEntry,
+                        rev_opt: Option<&SyncedSessionEntry>,
+                        wire_rev_opt: Option<&SyncedSessionEntry>|
+     -> JudgedForward {
         // #18792 / #16217: mirror `SessionTable::forward_established_with_traffic`
         // strictly for unpromoted cluster-synced forward rows (`is_cluster_synced_origin`)
-        // when BOTH halves (shared forward, shared reverse, and any local reverse row)
-        // are still open. Paired with the structural unmapped-egress guard
-        // below so no rule/provenance/NAT64/NPTv6/DNAT/static/rebound/conflict
-        // invalidation can ever be masked when `canonical_key.is_none()`.
+        // when ALL halves (shared forward, shared reverse, shared wire reverse
+        // when distinct, and any local reverse row) are still open. Paired with
+        // the structural unmapped-egress guard below so no rule/provenance/NAT64/
+        // NPTv6/DNAT/static/rebound/conflict invalidation can ever be masked when
+        // `canonical_key.is_none()`.
         let shared_forward_established_with_traffic = entry.origin.is_cluster_synced_origin()
             && !local_reverse_closing
             && entry.tcp_close_class == 0
             && rev_opt.is_none_or(|rev| rev.tcp_close_class == 0)
+            && wire_rev_opt.is_none_or(|rev| rev.tcp_close_class == 0)
             && if entry.protocol == crate::ip_proto::PROTO_TCP {
                 matches!(
                     crate::session::TcpHandshakeState::from_wire(entry.tcp_handshake_state),
@@ -1474,7 +1471,7 @@ fn shared_forward_companion_for_reverse_hit(
             }
             && (entry.fwd_packets.saturating_add(entry.rev_packets) > 0
                 || entry.last_served_ns > 0);
-        Some((
+        (
             entry.key.clone(),
             entry.decision,
             entry.metadata.clone(),
@@ -1482,8 +1479,99 @@ fn shared_forward_companion_for_reverse_hit(
             None,
             entry.source_nat_static,
             shared_forward_established_with_traffic,
-        ))
-    })
+        )
+    };
+
+    enum TwoKeyOutcome {
+        Done(Option<JudgedForward>),
+        NeedWireCompanion(SessionKey),
+    }
+
+    let first_pass =
+        shared_sessions.with_two_keys(forward_query, reverse_key, |fwd_opt, rev_opt| {
+            let Some(entry) = fwd_opt else {
+                return TwoKeyOutcome::Done(None);
+            };
+            if !is_authoritative_forward(entry) {
+                return TwoKeyOutcome::Done(None);
+            }
+            let expected_reverse_id = entry.session_id;
+            if local_reverse_session_id.is_some_and(|id| id != expected_reverse_id) {
+                return TwoKeyOutcome::Done(None);
+            }
+            if let Some(shared_reverse) = rev_opt
+                && (!shared_reverse.metadata.is_reverse
+                    || shared_reverse.key != *reverse_key
+                    || shared_reverse.session_id != expected_reverse_id)
+            {
+                return TwoKeyOutcome::Done(None);
+            }
+            let expected_reverse_wire =
+                crate::session::reverse_session_key(&entry.key, entry.decision.nat);
+            if expected_reverse_wire == *reverse_key {
+                return TwoKeyOutcome::Done(Some(build_judged(entry, rev_opt, None)));
+            }
+            let has_concrete_incarnation = local_reverse_session_id == Some(expected_reverse_id)
+                || rev_opt.is_some_and(|shared_reverse| {
+                    shared_reverse.metadata.is_reverse
+                        && shared_reverse.key == *reverse_key
+                        && shared_reverse.session_id == expected_reverse_id
+                });
+            if !fabric_link_ingress || !has_concrete_incarnation || !canonical_matches(entry) {
+                return TwoKeyOutcome::Done(None);
+            }
+            TwoKeyOutcome::NeedWireCompanion(expected_reverse_wire)
+        });
+
+    let expected_reverse_wire = match first_pass {
+        TwoKeyOutcome::Done(res) => return res,
+        TwoKeyOutcome::NeedWireCompanion(wire_key) => wire_key,
+    };
+
+    shared_sessions.with_three_keys(
+        forward_query,
+        reverse_key,
+        &expected_reverse_wire,
+        |fwd_opt, rev_opt, wire_rev_opt| {
+            let entry = fwd_opt?;
+            if !is_authoritative_forward(entry) {
+                return None;
+            }
+            let expected_reverse_id = entry.session_id;
+            if local_reverse_session_id.is_some_and(|id| id != expected_reverse_id) {
+                return None;
+            }
+            if let Some(shared_reverse) = rev_opt
+                && (!shared_reverse.metadata.is_reverse
+                    || shared_reverse.key != *reverse_key
+                    || shared_reverse.session_id != expected_reverse_id)
+            {
+                return None;
+            }
+            if crate::session::reverse_session_key(&entry.key, entry.decision.nat)
+                != expected_reverse_wire
+            {
+                return None;
+            }
+            let has_concrete_incarnation = local_reverse_session_id == Some(expected_reverse_id)
+                || rev_opt.is_some_and(|shared_reverse| {
+                    shared_reverse.metadata.is_reverse
+                        && shared_reverse.key == *reverse_key
+                        && shared_reverse.session_id == expected_reverse_id
+                });
+            if !fabric_link_ingress || !has_concrete_incarnation || !canonical_matches(entry) {
+                return None;
+            }
+            if let Some(shared_wire_reverse) = wire_rev_opt
+                && (!shared_wire_reverse.metadata.is_reverse
+                    || shared_wire_reverse.key != expected_reverse_wire
+                    || shared_wire_reverse.session_id != expected_reverse_id)
+            {
+                return None;
+            }
+            Some(build_judged(entry, rev_opt, wire_rev_opt))
+        },
+    )
 }
 
 /// #18637: is a reverse hit's FIB-stale forward companion currently observing a
@@ -1682,6 +1770,8 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
                 shared_sessions,
                 reverse_key,
                 reverse_decision.nat,
+                source_nat_static,
+                fabric_link_ingress,
                 local_reverse_session_id,
                 local_reverse_closing,
                 forward_query,
