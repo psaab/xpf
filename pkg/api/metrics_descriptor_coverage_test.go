@@ -21,6 +21,7 @@ import (
 	"github.com/psaab/xpf/pkg/dhcp"
 	"github.com/psaab/xpf/pkg/dhcpserver"
 	"github.com/psaab/xpf/pkg/feeds"
+	"github.com/psaab/xpf/pkg/flowexport"
 	"github.com/psaab/xpf/pkg/forwarding"
 	"github.com/psaab/xpf/pkg/ipmon"
 	"github.com/psaab/xpf/pkg/logging"
@@ -371,6 +372,11 @@ func populatedCoverageStatus() dpuserspace.ProcessStatus {
 				LiveFlows: 5, UsedPorts: 50, PersistentLeases: 0,
 				AllocationsTotal: 100, ReusesTotal: 10, ExhaustionTotal: 0,
 				IdleLeaseImportCapacityTotal: 9,
+				PBAEnabled:                   true, PBABlockSize: 64, PBAActiveBlocks: 2,
+				PBAQuarantinedBlocks: 1, PBASubscribers: 2, PBABlockAllocsTotal: 3,
+				PBABlockFreesTotal: 1, PBAGridExhaustionsTotal: 0,
+				SubscriberQuotaHitsTotal: 1, HairpinHitsTotal: 2,
+				NATLogEventsEmittedTotal: 5, NATLogEventsDroppedTotal: 0,
 			},
 		},
 		EventStream: &dpuserspace.EventStreamStatus{
@@ -633,6 +639,14 @@ func TestCollectorDescriptorCoverage(t *testing.T) {
 			st.Active = 7
 			st.Epoch = 120
 			return &st
+		},
+		natAttributionStatsFn: func() *flowexport.NATAttributionStats {
+			return &flowexport.NATAttributionStats{
+				Dropped:    1,
+				SentIPFIX:  5,
+				SentSyslog: 5,
+				SendFailed: 0,
+			}
 		},
 	}
 	// dhcp.New opens a netlink handle, which a restricted sandbox may

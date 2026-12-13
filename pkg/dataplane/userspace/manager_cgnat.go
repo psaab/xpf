@@ -1,0 +1,183 @@
+package userspace
+
+import "errors"
+
+const pbaSyncExportPageLimit = 2048
+const pbaSyncImportBatchSize = 2048
+
+// PBAExportSyncLeases exports active and hold-down PBA block leases from the
+// userspace dataplane using paged control RPCs so high-scale CGNAT pools never
+// exceed MaxControlResponseBytes (#19581).
+func (m *Manager) PBAExportSyncLeases() ([]PBABlockSyncWire, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.proc == nil {
+		return nil, errors.New("userspace dataplane helper not running")
+	}
+	var all []PBABlockSyncWire
+	var cursor uint32
+	for page := 0; page < 1024; page++ {
+		resp, err := m.requestDetailedLocked(ControlRequest{
+			Type:           "pba_sync_export",
+			SuppressStatus: true,
+			PBASyncCursor:  cursor,
+			PBASyncLimit:   pbaSyncExportPageLimit,
+		})
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, resp.PBASyncLeases...)
+		if !resp.PBASyncMore || resp.PBASyncNextCursor <= cursor {
+			break
+		}
+		cursor = resp.PBASyncNextCursor
+	}
+	return all, nil
+}
+
+// PBAImportSyncLeases installs HA-replicated PBA block leases on the standby
+// userspace dataplane and caches the latest full set for automatic helper
+// crash/restart replay (#19581). Passing an empty slice flushes stale imported
+// leases on the standby when the primary frees its last active block.
+func (m *Manager) PBAImportSyncLeases(records []PBABlockSyncWire) (uint64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(records) > 0 {
+		cached := make([]PBABlockSyncWire, len(records))
+		copy(cached, records)
+		m.lastPBASyncLeases = cached
+	} else {
+		m.lastPBASyncLeases = nil
+	}
+	if m.proc == nil {
+		m.pbaSyncPending = len(m.lastPBASyncLeases) > 0
+		return 0, errors.New("userspace dataplane helper not running")
+	}
+	imported, err := m.sendPBASyncImportLocked(records)
+	if err != nil {
+		m.pbaSyncPending = true
+		return imported, err
+	}
+	m.pbaSyncPending = false
+	return imported, nil
+}
+
+func (m *Manager) sendPBASyncImportLocked(records []PBABlockSyncWire) (uint64, error) {
+	if len(records) == 0 {
+		resp, err := m.requestDetailedLocked(ControlRequest{
+			Type:           "pba_sync_import",
+			SuppressStatus: true,
+		})
+		if err != nil {
+			return 0, err
+		}
+		return resp.PBASyncImported, nil
+	}
+	var total uint64
+	for start := 0; start < len(records); start += pbaSyncImportBatchSize {
+		end := start + pbaSyncImportBatchSize
+		if end > len(records) {
+			end = len(records)
+		}
+		resp, err := m.requestDetailedLocked(ControlRequest{
+			Type:           "pba_sync_import",
+			SuppressStatus: true,
+			PBASyncImport:  records[start:end],
+		})
+		if err != nil {
+			return total, err
+		}
+		total += resp.PBASyncImported
+	}
+	return total, nil
+}
+
+// replayCachedPBALeasesLocked replays cached HA PBA leases after a helper
+// respawn once the config snapshot has been published (#19581).
+func (m *Manager) replayCachedPBALeasesLocked() {
+	if m.proc == nil {
+		return
+	}
+	if len(m.lastPBASyncLeases) == 0 {
+		m.pbaSyncPending = false
+		return
+	}
+	if _, err := m.sendPBASyncImportLocked(m.lastPBASyncLeases); err != nil {
+		m.pbaSyncPending = true
+		return
+	}
+	m.pbaSyncPending = false
+}
+
+// DrainNATLogs drains buffered RFC 8158 CGNAT attribution events from
+// userspace-dp's non-blocking sharded event ring (#19581).
+func (m *Manager) DrainNATLogs(max uint32) ([]NATLogEventWire, uint64, uint64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.proc == nil {
+		return nil, 0, 0, errors.New("userspace dataplane helper not running")
+	}
+	resp, err := m.requestDetailedLocked(ControlRequest{
+		Type:           "nat_log_drain",
+		SuppressStatus: true,
+		NATLogDrainMax: max,
+	})
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return resp.NATLogEvents, resp.NATLogEmitted, resp.NATLogDropped, nil
+}
+
+// EmitNATLogInterim streams active `block-active` attribution records directly
+// from all active PBA blocks without routing through the fixed-size ring (#19581).
+func (m *Manager) EmitNATLogInterim() ([]NATLogEventWire, uint64, uint64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.proc == nil {
+		return nil, 0, 0, errors.New("userspace dataplane helper not running")
+	}
+	resp, err := m.requestDetailedLocked(ControlRequest{
+		Type:           "nat_log_interim",
+		SuppressStatus: true,
+	})
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return resp.NATLogEvents, resp.NATLogEmitted, resp.NATLogDropped, nil
+}
+
+// EmitNATTestLog triggers a synthetic CGNAT attribution test event for
+// `request security nat test-logging` (#19581).
+func (m *Manager) EmitNATTestLog() ([]NATLogEventWire, uint64, uint64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.proc == nil {
+		return nil, 0, 0, errors.New("userspace dataplane helper not running")
+	}
+	resp, err := m.requestDetailedLocked(ControlRequest{
+		Type:           "nat_log_test",
+		SuppressStatus: true,
+	})
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return resp.NATLogEvents, resp.NATLogEmitted, resp.NATLogDropped, nil
+}
+
+// AuditNATConsistency runs a two-pass live NAT consistency audit across all
+// userspace-dp pool allocators for `show security nat consistency` (#19581).
+func (m *Manager) AuditNATConsistency() (*NATConsistencyReportWire, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.proc == nil {
+		return nil, errors.New("userspace dataplane helper not running")
+	}
+	resp, err := m.requestDetailedLocked(ControlRequest{
+		Type:           "nat_consistency_audit",
+		SuppressStatus: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp.NATConsistency, nil
+}

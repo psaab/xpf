@@ -351,6 +351,7 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	// #19582: non-blocking PCP shutdown latch in Tier 0; socket close + worker
 	// drain run bounded in Tier 3 so Tier 0 stays instant.
 	d.pcpShuttingDown.Store(true)
+	d.cgnatShuttingDown.Store(true)
 
 	// #2926 / #6788: fence background applies FIRST, then bound control I/O,
 	// latch DHCP quiesce and non-blocking cancel latches for autonomous
@@ -744,6 +745,7 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	// Stop the PCP UDP listener and join its goroutines (#19582).
 	budget.runStep("pcp-stop", shutdownPCPStopCap, 0, func() {
 		d.stopPCP()
+		d.stopCGNAT()
 	})
 
 	// Clean up flow exporters (O(1) bounded per family, never 3*N s across N groups).

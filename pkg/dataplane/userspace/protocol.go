@@ -582,7 +582,10 @@ const (
 	// v86 -> v87 (#19575): ConfigSnapshot carries native userspace L2 bridge_domains
 	// and l2_filters; ProcessStatus carries l2_stats; ControlRequest/ControlResponse
 	// carry bridge_mac_table / clear_bridge_mac_table / bridge_domains operational verbs.
-	ProtocolVersion = 87
+	//
+	// v87 -> v88 (#19581): SourceNATRuleSnapshot carries pool_exclude_addresses,
+	// pool_routing_instance, port_overloading_factor, and dynamic PBA params.
+	ProtocolVersion = 88
 
 	// MinProtocolMultiZoneScopedPolicy is the FIRST snapshot protocol version
 	// that can represent a multi-zone scoped global policy — the plural
@@ -608,6 +611,11 @@ const (
 	// to its last member. Per-feature IMMUTABLE floor (#6648 discipline):
 	// never renumber; it names a historical wire fact.
 	MinProtocolNAT64RoutingInstanceList = 64
+
+	// MinProtocolPBABlockLease is the first snapshot protocol version that
+	// supports HA dynamic PBA block lease replication (`syncMsgPBABlockLease = 55`,
+	// #19581). Immutable per-feature floor (#6648 discipline).
+	MinProtocolPBABlockLease = 88
 
 	// MinProtocolPMech is the FIRST snapshot version whose table-254 route
 	// inventory and per-tunnel explicit selector membership can support D22+
@@ -898,6 +906,11 @@ type ControlRequest struct {
 	Tailscale *TailscaleControlRequest `json:"tailscale,omitempty"`
 	// #19575: optional bridge-domain filter for L2 control verbs.
 	BridgeDomain *string `json:"bridge_domain,omitempty"`
+	// #19581: CGNAT PBA HA block lease sync (paged) and attribution log drain verbs.
+	PBASyncImport  []PBABlockSyncWire `json:"pba_sync_import,omitempty"`
+	PBASyncCursor  uint32             `json:"pba_sync_cursor,omitempty"`
+	PBASyncLimit   uint32             `json:"pba_sync_limit,omitempty"`
+	NATLogDrainMax uint32             `json:"nat_log_drain_max,omitempty"`
 	// haActiveUntil carries, for an update_ha_state inventory, the deadline of
 	// every Active that only a transfer pre-activation authorized (#19103 fold
 	// 2). Unexported, so it never reaches the wire. The control primitive
@@ -1003,6 +1016,15 @@ type ControlResponse struct {
 	BridgeMACs        []L2MacEntryStatus     `json:"bridge_macs,omitempty"`
 	ClearedBridgeMACs uint64                 `json:"cleared_bridge_macs,omitempty"`
 	BridgeDomains     []L2BridgeDomainStatus `json:"bridge_domains,omitempty"`
+	// #19581: CGNAT PBA sync (paged), RFC 8158 attribution log drain, and consistency audit responses.
+	PBASyncLeases     []PBABlockSyncWire        `json:"pba_sync_leases,omitempty"`
+	PBASyncMore       bool                      `json:"pba_sync_more,omitempty"`
+	PBASyncNextCursor uint32                    `json:"pba_sync_next_cursor,omitempty"`
+	PBASyncImported   uint64                    `json:"pba_sync_imported,omitempty"`
+	NATLogEvents      []NATLogEventWire         `json:"nat_log_events,omitempty"`
+	NATLogEmitted     uint64                    `json:"nat_log_emitted,omitempty"`
+	NATLogDropped     uint64                    `json:"nat_log_dropped,omitempty"`
+	NATConsistency    *NATConsistencyReportWire `json:"nat_consistency,omitempty"`
 }
 
 // QueueEpochSnapshot is one queue-number/epoch pair. It is a list rather than

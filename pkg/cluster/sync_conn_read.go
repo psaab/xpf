@@ -473,6 +473,8 @@ func (s *SessionSync) handleMessage(conn net.Conn, msgType uint8, payload []byte
 		return s.handleBarrierAck(conn, payload)
 	case syncMsgRethNeighbors:
 		return s.handleRethNeighbors(conn, payload)
+	case syncMsgPBABlockLease:
+		return s.handlePBABlockLease(conn, payload)
 	}
 	return false
 }

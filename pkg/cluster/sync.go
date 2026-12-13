@@ -1304,6 +1304,14 @@ type SessionSync struct {
 	// lease batch. Its durable clear generation is interpreted by the daemon's
 	// userspace manager before any record reaches the helper.
 	OnPersistentNatLeasesReceived func(batch userspace.PersistentNatLeaseBatch)
+	// OnPBABlockLeasesReceived is called when the HA peer replicates active
+	// and hold-down dynamic Port Block Allocation (RFC 6888) block leases (#19581).
+	OnPBABlockLeasesReceived func(leases []userspace.PBABlockSyncWire)
+	pbaSyncEpoch             atomic.Uint64
+	pbaRxMu                  sync.Mutex
+	pbaRxIncarnation         *peerIncarnationState
+	pbaRxEpoch               uint64
+	pbaRxBuf                 []userspace.PBABlockSyncWire
 	// OnRethNeighborsReceived is called when a full-set RETH neighbor snapshot
 	// arrives from the peer (#18621). Serialized by rethNeighApplyMu so
 	// callback order matches fullSetSeqGuard commit order.

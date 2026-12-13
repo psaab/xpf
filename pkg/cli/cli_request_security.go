@@ -48,6 +48,8 @@ func (c *CLI) handleRequestSecurity(args []string) error {
 		return c.handleRequestSecurityPolicies(args[1:])
 	case "packet-trace":
 		return c.handleRequestSecurityPacketTrace(args[1:])
+	case "nat":
+		return c.handleRequestSecurityNAT(args[1:])
 	default:
 		return fmt.Errorf("unknown request security target: %s", args[0])
 	}

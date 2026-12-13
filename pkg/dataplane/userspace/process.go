@@ -609,6 +609,9 @@ func (m *Manager) ensureProcessLocked(cfg config.UserspaceConfig) (retErr error)
 					m.replayCachedLBLocked()
 				}
 				m.replayTailscaleStateLocked()
+				if len(m.lastPBASyncLeases) > 0 {
+					m.pbaSyncPending = true
+				}
 				return nil
 			}
 		}

@@ -1,0 +1,523 @@
+//! CGNAT automatic hairpinning (RFC 4787 REQ-9/12) and cross-VRF source-NAT
+//! pool routing helpers for `poll_descriptor` (#19581).
+//!
+//! # Security & Performance Invariants
+//! - Automatic hairpinning runs inside the standard pre-routing DNAT tier AFTER
+//!   static DNAT, persistent/PCP DNAT, and dynamic DNAT pools, so every security
+//!   check downstream (input ACLs/filters, screen/IDS, zone security policy, VRF
+//!   routing, and HA active/standby RG enforcement) runs unmodified against the
+//!   hairpinned destination.
+//! - Hairpinning is strictly gated on the source-NAT rule's **subscriber-side**
+//!   ingress scope (`from_zone`, `from_interface`, `from_routing_instance`,
+//!   `source_v4/v6`) and `routing_domain` so unsolicited WAN/untrust or third-VRF
+//!   packets can NEVER hit `PreroutingDnatVerdict::Hairpin` (C1).
+//! - Live reverse lookups hit the O(1) 64-shard `HairpinReverseIndex` and O(1)
+//!   `persistent_by_translated` map — ZERO full-table or 16-shard scans (C1).
+//! - Cross-VRF pool routing returns a pre-computed `&str` table name (ZERO
+//!   per-flow `format!` String allocation) and evaluates source-NAT rules in
+//!   strict order so earlier `off` or non-VRF rules shadow later cross-VRF rules (M2).
+
+use super::*;
+use crate::nat::{NatDecision, SourceNatFlowKey, match_source_nat_for_single_rule};
+
+/// Resolve an automatic RFC 4787 REQ-9/12 hairpin destination when `dst_ip`
+/// belongs to an active SNAT/EIM/PBA pool, the packet arrived on that rule's
+/// **subscriber-side** ingress scope, and `(protocol, dst_ip, lookup_port)`
+/// matches a live external mapping in `routing_domain`.
+///
+/// Enforces the self-hairpin guard (`internal_ip != src_ip`) so a subscriber
+/// contacting its own external mapping is never bounced back to itself.
+/// For ICMP/ICMPv6 Echo, uses `src_port` (Echo ID) as the lookup port and
+/// leaves `rewrite_dst_port = None` (M1).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(in crate::afxdp) fn lookup_automatic_hairpin(
+    forwarding: &ForwardingState,
+    protocol: u8,
+    dst_ip: IpAddr,
+    src_port: u16,
+    dst_port: u16,
+    src_ip: IpAddr,
+    routing_domain: u32,
+    scope: &PreroutingIngressScope<'_>,
+    now_ns: u64,
+) -> Option<(NatDecision, usize)> {
+    let is_icmp = matches!(protocol, PROTO_ICMP | PROTO_ICMPV6);
+    let lookup_port = if is_icmp { src_port } else { dst_port };
+    for (idx, rule) in forwarding.source_nat_rules.iter().enumerate() {
+        if !rule.pool_mode
+            || rule.off
+            || rule.lenient_match_dropped
+            || rule.pool_failure.is_some()
+        {
+            continue;
+        }
+        if !rule.pool_contains_address(dst_ip) {
+            continue;
+        }
+        // C1: Strictly require subscriber-side ingress match — reject WAN/untrust
+        // and third-VRF arrivals before touching the reverse index.
+        if !rule.matches_hairpin_subscriber_ingress(
+            scope.zone_name,
+            scope.ifname,
+            scope.routing_instance,
+            src_ip,
+        ) {
+            continue;
+        }
+        if let Some((internal_ip, internal_port)) = rule.pool_allocator.lookup_hairpin_target(
+            protocol,
+            dst_ip,
+            lookup_port,
+            src_ip,
+            src_port,
+            routing_domain,
+            now_ns,
+        ) {
+            // Self-hairpin guard: never bounce a subscriber back to itself.
+            if internal_ip == src_ip {
+                continue;
+            }
+            let decision = NatDecision {
+                rewrite_dst: Some(internal_ip),
+                rewrite_dst_port: (!rule.no_translation && !is_icmp).then_some(internal_port),
+                ..NatDecision::default()
+            };
+            return Some((decision, idx));
+        }
+    }
+    None
+}
+
+/// Complete the RFC 4787 REQ-9 4-way hairpin rewrite after zone/policy
+/// admission by allocating an outbound SNAT translation from the hairpinned
+/// pool whenever no explicit SNAT rule already rewrote the source address.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::afxdp) fn compose_hairpin_source_nat(
+    forwarding: &ForwardingState,
+    hairpin_rule_idx: usize,
+    mut decision: SessionDecision,
+    nat_match_flow: &SessionFlow,
+    now_ns: u64,
+    worker_id: u32,
+) -> Result<(SessionDecision, Option<SessionKey>), crate::nat::SourceNatFailure> {
+    let Some(rule) = forwarding.source_nat_rules.get(hairpin_rule_idx) else {
+        return Ok((decision, None));
+    };
+    if decision.nat.rewrite_src.is_some() {
+        rule.pool_allocator.record_hairpin_hit();
+        return Ok((decision, None));
+    }
+    let snat_flow = SourceNatFlowKey {
+        protocol: nat_match_flow.forward_key.protocol,
+        src_ip: nat_match_flow.forward_key.src_ip,
+        dst_ip: nat_match_flow.forward_key.dst_ip,
+        src_port: nat_match_flow.forward_key.src_port,
+        dst_port: nat_match_flow.forward_key.dst_port,
+        // M1: carry the real routing_domain instead of hardcoded 0.
+        routing_scope: nat_match_flow.forward_key.routing_domain,
+    };
+    let snat_decision = match_source_nat_for_single_rule(
+        &forwarding.iface_nat_allocators,
+        rule,
+        snat_flow,
+        now_ns,
+        worker_id,
+    )?;
+    decision.nat = decision.nat.merge(snat_decision);
+    rule.pool_allocator.record_hairpin_hit();
+    Ok((decision, Some(nat_match_flow.forward_key.clone())))
+}
+
+/// Apply RFC 4787 hairpin SNAT composition when `hairpin_pool_rule_idx` is set.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::afxdp) fn apply_hairpin_source_nat_if_needed(
+    forwarding: &ForwardingState,
+    hairpin_pool_rule_idx: Option<usize>,
+    decision: &mut SessionDecision,
+    source_nat_release_key: &mut Option<SessionKey>,
+    nat_match_flow: &SessionFlow,
+    now_ns: u64,
+    worker_id: u32,
+) -> Result<(), crate::nat::SourceNatFailure> {
+    let Some(hp_idx) = hairpin_pool_rule_idx else {
+        return Ok(());
+    };
+    let (hp_dec, hp_rel) = compose_hairpin_source_nat(
+        forwarding,
+        hp_idx,
+        *decision,
+        nat_match_flow,
+        now_ns,
+        worker_id,
+    )?;
+    *decision = hp_dec;
+    if hp_rel.is_some() && source_nat_release_key.is_none() {
+        *source_nat_release_key = hp_rel;
+    }
+    Ok(())
+}
+
+/// Resolve a cross-VRF FIB table override when the **first matching**
+/// source-NAT rule configures a pool translation-target `routing-instance <vrf>`
+/// (#19581 M2).
+///
+/// Evaluates source-NAT rules in strict config order: if an earlier matching
+/// rule is `source-nat off` or uses a non-VRF pool, returns `None` immediately
+/// rather than falling through to a later cross-VRF rule. Zero heap allocation.
+pub(in crate::afxdp) fn cross_vrf_pool_table_override<'a>(
+    forwarding: &'a ForwardingState,
+    flow: &SessionFlow,
+    ingress_zone: &str,
+    ingress_ifname: &str,
+    ingress_ri: &str,
+    target_ip: IpAddr,
+) -> Option<&'a str> {
+    for rule in &forwarding.source_nat_rules {
+        if rule.lenient_match_dropped {
+            continue;
+        }
+        if !rule.matches_cross_vrf_ingress_and_tuple(
+            ingress_zone,
+            ingress_ifname,
+            ingress_ri,
+            flow.forward_key.src_ip,
+            target_ip,
+            flow.forward_key.protocol,
+            flow.forward_key.src_port,
+            flow.forward_key.dst_port,
+        ) {
+            continue;
+        }
+        // First matching rule is authoritative: stop on `off` or non-VRF rules.
+        if rule.off || !rule.pool_mode || rule.pool_failure.is_some() {
+            return None;
+        }
+        return rule.pool_routing_table_for(target_ip);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SourceNATRuleSnapshot;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    fn test_pba_pool_forwarding() -> ForwardingState {
+        let mut fw = ForwardingState::default();
+        fw.source_nat_rules = crate::nat::parse_source_nat_rules(&[SourceNATRuleSnapshot {
+            name: "cgnat-pba".to_string(),
+            from_zone: "trust".to_string(),
+            to_zone: "untrust".to_string(),
+            from_routing_instance: "vrf-sub".to_string(),
+            source_addresses: vec!["100.64.0.0/10".to_string()],
+            pool_name: "pba-pool".to_string(),
+            pool_addresses: vec!["203.0.113.0/30".to_string()],
+            pool_exclude_addresses: vec![
+                "203.0.113.0/32".to_string(),
+                "203.0.113.3/32".to_string(),
+            ],
+            pool_routing_instance: "vrf-wan".to_string(),
+            port_low: 10000,
+            port_high: 10127,
+            port_overloading_factor: 1,
+            pba_block_size: 64,
+            pba_max_blocks_per_host: 2,
+            pba_active_block_timeout_secs: 0,
+            pba_block_hold_down_secs: 120,
+            ..Default::default()
+        }]);
+        fw
+    }
+
+    #[test]
+    fn nat_hairpin_automatic_tcp_udp_icmp_and_self_guard_19581() {
+        let fw = test_pba_pool_forwarding();
+        let rule = &fw.source_nat_rules[0];
+        // Pool exclude must have filtered .0 and .3, leaving .1 and .2.
+        assert_eq!(rule.pool_addresses_v4.len(), 2);
+        assert!(rule.pool_contains_address(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))));
+        assert!(!rule.pool_contains_address(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 0))));
+        assert!(!rule.pool_contains_address(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 3))));
+
+        let trust_scope = PreroutingIngressScope {
+            zone_name: "trust",
+            ifname: "ge-0/0/1.0",
+            routing_instance: "vrf-sub",
+            ambiguous_provenance: false,
+            logical_ifindex: 0,
+        };
+        let wan_scope = PreroutingIngressScope {
+            zone_name: "untrust",
+            ifname: "ge-0/0/0.0",
+            routing_instance: "vrf-wan",
+            ambiguous_provenance: false,
+            logical_ifindex: 0,
+        };
+        let other_vrf_scope = PreroutingIngressScope {
+            zone_name: "trust",
+            ifname: "ge-0/0/2.0",
+            routing_instance: "vrf-other",
+            ambiguous_provenance: false,
+            logical_ifindex: 0,
+        };
+
+        // Subscriber A allocates TCP, UDP, and ICMP Echo mappings in routing_domain=7.
+        let sub_a = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10));
+        let sub_b = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 20));
+        let remote = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 50));
+
+        for (proto, sport, dport, is_icmp) in [
+            (PROTO_TCP, 40000u16, 443u16, false),
+            (PROTO_UDP, 50000u16, 53u16, false),
+            (PROTO_ICMP, 1234u16, 0u16, true),
+        ] {
+            let flow_a = SourceNatFlowKey {
+                protocol: proto,
+                src_ip: sub_a,
+                dst_ip: remote,
+                src_port: sport,
+                dst_port: dport,
+                routing_scope: 7,
+            };
+            let dec = match_source_nat_for_single_rule(
+                &fw.iface_nat_allocators,
+                rule,
+                flow_a,
+                1_000_000_000,
+                0,
+            )
+            .expect("sub A alloc");
+            let ext_ip = dec.rewrite_src.expect("ext ip");
+            let ext_port = dec.rewrite_src_port.expect("ext port");
+
+            let (hp_sport, hp_dport) = if is_icmp {
+                (ext_port, 0)
+            } else {
+                (55555, ext_port)
+            };
+
+            // Legitimate subscriber B in matching trust/vrf-sub/domain=7 -> Hairpin!
+            let hp = lookup_automatic_hairpin(
+                &fw,
+                proto,
+                ext_ip,
+                hp_sport,
+                hp_dport,
+                sub_b,
+                7,
+                &trust_scope,
+                2_000_000_000,
+            )
+            .expect("subscriber B must hairpin");
+            assert_eq!(hp.0.rewrite_dst, Some(sub_a));
+            if is_icmp {
+                assert_eq!(hp.0.rewrite_dst_port, None);
+            } else {
+                assert_eq!(hp.0.rewrite_dst_port, Some(sport));
+            }
+            assert_eq!(hp.1, 0);
+
+            // C1 SECURITY: WAN/untrust arrival MUST be rejected (never unsolicited Hairpin!).
+            assert!(
+                lookup_automatic_hairpin(
+                    &fw,
+                    proto,
+                    ext_ip,
+                    hp_sport,
+                    hp_dport,
+                    remote,
+                    7,
+                    &wan_scope,
+                    2_000_000_000,
+                )
+                .is_none(),
+                "unsolicited WAN/untrust packet must NEVER hit automatic hairpin"
+            );
+
+            // C1 SECURITY: Third-VRF arrival MUST be rejected!
+            assert!(
+                lookup_automatic_hairpin(
+                    &fw,
+                    proto,
+                    ext_ip,
+                    hp_sport,
+                    hp_dport,
+                    sub_b,
+                    7,
+                    &other_vrf_scope,
+                    2_000_000_000,
+                )
+                .is_none(),
+                "third-VRF packet must NEVER hit automatic hairpin"
+            );
+
+            // C1 SECURITY: Mismatched routing_domain MUST be rejected!
+            assert!(
+                lookup_automatic_hairpin(
+                    &fw,
+                    proto,
+                    ext_ip,
+                    hp_sport,
+                    hp_dport,
+                    sub_b,
+                    99,
+                    &trust_scope,
+                    2_000_000_000,
+                )
+                .is_none(),
+                "cross-routing-domain packet must NEVER hit automatic hairpin"
+            );
+
+            // Self-hairpin guard: Subscriber A targeting its OWN external mapping -> None!
+            assert!(
+                lookup_automatic_hairpin(
+                    &fw,
+                    proto,
+                    ext_ip,
+                    hp_sport,
+                    hp_dport,
+                    sub_a,
+                    7,
+                    &trust_scope,
+                    2_000_000_000,
+                )
+                .is_none(),
+                "self-hairpin must be blocked"
+            );
+        }
+
+        // R2-2: rule with empty `from_zone` and `to_zone = "untrust"` MUST still
+        // reject WAN arrivals on `untrust`!
+        let open_from = crate::nat::parse_source_nat_rules(&[SourceNATRuleSnapshot {
+            name: "any-to-wan".to_string(),
+            from_zone: String::new(),
+            to_zone: "untrust".to_string(),
+            pool_name: "pba-pool".to_string(),
+            pool_addresses: vec!["203.0.113.1/32".to_string()],
+            ..Default::default()
+        }]);
+        assert!(
+            !open_from[0].matches_hairpin_subscriber_ingress("untrust", "ge-0/0/0.0", "", sub_b),
+            "empty from_zone rule must still reject to_zone WAN ingress"
+        );
+        assert!(
+            open_from[0].matches_hairpin_subscriber_ingress("trust", "ge-0/0/1.0", "", sub_b),
+            "empty from_zone rule should permit non-to_zone subscriber ingress"
+        );
+    }
+
+    #[test]
+    fn nat_cross_vrf_pool_routing_instance_table_resolution_19581() {
+        let mut fw = ForwardingState::default();
+        // Rule 0: explicit `off` exemption for 100.64.0.99/32 MUST shadow Rule 1!
+        // Rule 1: default-RI sentinel (`\x00xpf-default-routing-instance`) -> inet.0 / inet6.0.
+        // Rule 2: named VRF `vrf-wan` -> vrf-wan.inet.0 / vrf-wan.inet6.0.
+        fw.source_nat_rules = crate::nat::parse_source_nat_rules(&[
+            SourceNATRuleSnapshot {
+                name: "exempt-off".to_string(),
+                from_zone: "trust".to_string(),
+                source_addresses: vec!["100.64.0.99/32".to_string()],
+                off: true,
+                ..Default::default()
+            },
+            SourceNATRuleSnapshot {
+                name: "default-ri-pool".to_string(),
+                from_zone: "trust".to_string(),
+                source_addresses: vec!["100.64.1.0/24".to_string()],
+                pool_name: "p-default".to_string(),
+                pool_addresses: vec!["203.0.113.10/32".to_string()],
+                pool_routing_instance: crate::nat::NAT_DEFAULT_ROUTING_INSTANCE_WIRE.to_string(),
+                port_low: 10000,
+                port_high: 10063,
+                ..Default::default()
+            },
+            SourceNATRuleSnapshot {
+                name: "vrf-wan-pool".to_string(),
+                from_zone: "trust".to_string(),
+                from_routing_instance: "vrf-sub".to_string(),
+                source_addresses: vec!["100.64.0.0/10".to_string()],
+                pool_name: "p-wan".to_string(),
+                pool_addresses: vec!["203.0.113.20/32".to_string()],
+                pool_routing_instance: "vrf-wan".to_string(),
+                port_low: 10000,
+                port_high: 10063,
+                ..Default::default()
+            },
+        ]);
+
+        let make_flow = |src: IpAddr, dst: IpAddr| SessionFlow {
+            src_ip: src,
+            dst_ip: dst,
+            forward_key: SessionKey {
+                addr_family: if src.is_ipv4() {
+                    libc::AF_INET as u8
+                } else {
+                    libc::AF_INET6 as u8
+                },
+                protocol: PROTO_TCP,
+                src_ip: src,
+                dst_ip: dst,
+                src_port: 50000,
+                dst_port: 443,
+                routing_domain: 0,
+                discriminator: Default::default(),
+            },
+        };
+
+        // Rule 0 `off` shadows Rule 2 -> None!
+        let f_off = make_flow(
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 99)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+        );
+        assert_eq!(
+            cross_vrf_pool_table_override(
+                &fw,
+                &f_off,
+                "trust",
+                "ge-0/0/1.0",
+                "vrf-sub",
+                f_off.dst_ip,
+            ),
+            None
+        );
+
+        // Rule 1 default-RI sentinel -> inet.0!
+        let f_def = make_flow(
+            IpAddr::V4(Ipv4Addr::new(100, 64, 1, 5)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+        );
+        assert_eq!(
+            cross_vrf_pool_table_override(&fw, &f_def, "trust", "ge-0/0/1.0", "", f_def.dst_ip),
+            Some("inet.0")
+        );
+
+        // Rule 2 strict `from_routing_instance`: empty ingress_ri MUST NOT match `vrf-sub`!
+        let f_vrf = make_flow(
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+        );
+        assert_eq!(
+            cross_vrf_pool_table_override(&fw, &f_vrf, "trust", "ge-0/0/1.0", "", f_vrf.dst_ip),
+            None
+        );
+        assert_eq!(
+            cross_vrf_pool_table_override(
+                &fw,
+                &f_vrf,
+                "trust",
+                "ge-0/0/1.0",
+                "vrf-sub",
+                f_vrf.dst_ip,
+            ),
+            Some("vrf-wan.inet.0")
+        );
+        // IPv6 table resolution uses pre-computed `vrf-wan.inet6.0` (zero format!).
+        assert_eq!(
+            fw.source_nat_rules[2]
+                .pool_routing_table_for(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))),
+            Some("vrf-wan.inet6.0")
+        );
+    }
+}

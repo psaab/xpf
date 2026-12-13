@@ -214,6 +214,10 @@ type Manager struct {
 	// startup and crash-recovery respawns automatically replay it. Guarded by mu.
 	lastLBSync    *LBSyncRequest
 	lbSyncPending bool
+	// lastPBASyncLeases caches the most recent HA-replicated CGNAT PBA block
+	// lease set (#19581) so helper restarts automatically replay it. Guarded by mu.
+	lastPBASyncLeases []PBABlockSyncWire
+	pbaSyncPending    bool
 	// sessionInventoryDebtGen is the helper process generation whose complete
 	// peer-owned session inventory has not yet been replayed. A helper restart
 	// starts with an empty table even when the cluster sync transport survives.

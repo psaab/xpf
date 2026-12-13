@@ -23,6 +23,7 @@ import (
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/configstore"
 	"github.com/psaab/xpf/pkg/dataplane"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	"github.com/psaab/xpf/pkg/dhcp"
 	"github.com/psaab/xpf/pkg/dhcprelay"
 	"github.com/psaab/xpf/pkg/dhcpserver"
@@ -462,6 +463,16 @@ type Daemon struct {
 	pcpBackend      *daemonPCPBackend
 	pcpBindingsKey  string
 	pcpIfIndexFn    func(dev string) (uint16, bool)
+	// #19581: CGNAT RFC 8158 attribution logging & HA PBA lease sync lifecycle.
+	cgnatMu             sync.Mutex
+	cgnatShuttingDown   atomic.Bool
+	cgnatActivePools    atomic.Bool
+	pbaLastSyncNonEmpty atomic.Bool
+	natAttrExporter     *flowexport.NATAttributionExporter
+	cgnatLoopCancel     context.CancelFunc
+	cgnatLoopDone       chan struct{}
+	pbaImportCh         chan []dpuserspace.PBABlockSyncWire
+	pbaSyncNudgeCh      chan struct{}
 	// ddnsReconcileNowCh nudges the DDNS reconcile loop for an immediate
 	// pass (config commit / VRRP MASTER takeover). Buffered depth 1 +
 	// non-blocking send: coalesces a burst into one pending wakeup.

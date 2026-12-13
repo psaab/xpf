@@ -208,4 +208,76 @@ func (c *xpfCollector) initNATDescriptors() {
 		"Current RFC 6887 PCP server monotonic epoch time in seconds.",
 		nil, nil,
 	)
+	// #19581: CGNAT dynamic PBA, per-subscriber quotas, automatic hairpinning,
+	// and RFC 8158 attribution log counters/gauges per source NAT pool.
+	c.userspaceSNATPoolPBAActiveBlocks = prometheus.NewDesc(
+		"xpf_userspace_source_nat_pool_pba_active_blocks",
+		"Active dynamic Port Block Allocation (PBA) blocks currently owned by subscribers.",
+		[]string{"pool", "rule"}, nil,
+	)
+	c.userspaceSNATPoolPBAQuarantinedBlocks = prometheus.NewDesc(
+		"xpf_userspace_source_nat_pool_pba_quarantined_blocks",
+		"Released PBA blocks currently in post-release hold-down quarantine.",
+		[]string{"pool", "rule"}, nil,
+	)
+	c.userspaceSNATPoolPBASubscribers = prometheus.NewDesc(
+		"xpf_userspace_source_nat_pool_pba_subscribers",
+		"Active subscribers tracked by the PBA/quota engine on this pool.",
+		[]string{"pool", "rule"}, nil,
+	)
+	c.userspaceSNATPoolPBABlockAllocsTotal = prometheus.NewDesc(
+		"xpf_userspace_source_nat_pool_pba_block_allocs_total",
+		"Total dynamic PBA port blocks allocated to subscribers.",
+		[]string{"pool", "rule"}, nil,
+	)
+	c.userspaceSNATPoolPBABlockFreesTotal = prometheus.NewDesc(
+		"xpf_userspace_source_nat_pool_pba_block_frees_total",
+		"Total dynamic PBA port blocks released back to the pool grid.",
+		[]string{"pool", "rule"}, nil,
+	)
+	c.userspaceSNATPoolPBAGridExhaustionsTotal = prometheus.NewDesc(
+		"xpf_userspace_source_nat_pool_pba_grid_exhaustions_total",
+		"Total dynamic PBA block allocation failures due to pool grid exhaustion.",
+		[]string{"pool", "rule"}, nil,
+	)
+	c.userspaceSNATPoolSubscriberQuotaHitsTotal = prometheus.NewDesc(
+		"xpf_userspace_source_nat_pool_subscriber_quota_hits_total",
+		"Total per-subscriber port or block quota refusals on this source NAT pool.",
+		[]string{"pool", "rule"}, nil,
+	)
+	c.userspaceSNATPoolHairpinHitsTotal = prometheus.NewDesc(
+		"xpf_userspace_source_nat_pool_hairpin_hits_total",
+		"Total automatic RFC 4787 hairpin translations matched on this source NAT pool.",
+		[]string{"pool", "rule"}, nil,
+	)
+	c.userspaceSNATPoolNATLogEventsEmittedTotal = prometheus.NewDesc(
+		"xpf_userspace_source_nat_pool_natlog_events_emitted_total",
+		"Total RFC 8158 CGNAT attribution events enqueued into the non-blocking ring.",
+		[]string{"pool", "rule"}, nil,
+	)
+	c.userspaceSNATPoolNATLogEventsDroppedTotal = prometheus.NewDesc(
+		"xpf_userspace_source_nat_pool_natlog_events_dropped_total",
+		"Total RFC 8158 CGNAT attribution events dropped due to ring saturation.",
+		[]string{"pool", "rule"}, nil,
+	)
+	c.natAttributionEventsDroppedTotal = prometheus.NewDesc(
+		"xpf_nat_attribution_events_dropped_total",
+		"Total RFC 8158 CGNAT attribution events dropped by the daemon exporter queue.",
+		nil, nil,
+	)
+	c.natAttributionIPFIXPacketsSentTotal = prometheus.NewDesc(
+		"xpf_nat_attribution_ipfix_packets_sent_total",
+		"Total RFC 8158 IPFIX attribution datagrams sent to collectors.",
+		nil, nil,
+	)
+	c.natAttributionSyslogSentTotal = prometheus.NewDesc(
+		"xpf_nat_attribution_syslog_messages_sent_total",
+		"Total RFC 5424 syslog attribution messages sent to collectors.",
+		nil, nil,
+	)
+	c.natAttributionSendFailuresTotal = prometheus.NewDesc(
+		"xpf_nat_attribution_send_failures_total",
+		"Total RFC 8158 attribution collector write failures.",
+		nil, nil,
+	)
 }

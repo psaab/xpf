@@ -172,6 +172,22 @@ pub(crate) struct SourceNATRuleSnapshot {
     /// exact-equality gate refuses the mismatched pairing instead.
     #[serde(rename = "lenient_match_dropped", default)]
     pub lenient_match_dropped: bool,
+    /// #19581: CGNAT dynamic PBA, per-subscriber quotas, pool exclude, and
+    /// cross-VRF pool routing-instance fields (ProtocolVersion 83 -> 84).
+    #[serde(rename = "pool_exclude_addresses", default)]
+    pub pool_exclude_addresses: Vec<String>,
+    #[serde(rename = "pool_routing_instance", default)]
+    pub pool_routing_instance: String,
+    #[serde(rename = "port_overloading_factor", default)]
+    pub port_overloading_factor: u16,
+    #[serde(rename = "pba_block_size", default)]
+    pub pba_block_size: u16,
+    #[serde(rename = "pba_max_blocks_per_host", default)]
+    pub pba_max_blocks_per_host: u16,
+    #[serde(rename = "pba_active_block_timeout_secs", default)]
+    pub pba_active_block_timeout_secs: u32,
+    #[serde(rename = "pba_block_hold_down_secs", default)]
+    pub pba_block_hold_down_secs: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -565,4 +581,30 @@ pub(crate) struct SourceNatPoolStatus {
     pub recycle_scan_pops_total: u64,
     #[serde(rename = "recycle_scan_walks_total", default)]
     pub recycle_scan_walks_total: u64,
+    /// #19581: CGNAT PBA, per-subscriber quota, automatic hairpinning, and
+    /// RFC 8158 attribution log telemetry.
+    #[serde(rename = "pba_enabled", default)]
+    pub pba_enabled: bool,
+    #[serde(rename = "pba_block_size", default)]
+    pub pba_block_size: u16,
+    #[serde(rename = "pba_active_blocks", default)]
+    pub pba_active_blocks: u64,
+    #[serde(rename = "pba_quarantined_blocks", default)]
+    pub pba_quarantined_blocks: u64,
+    #[serde(rename = "pba_subscribers", default)]
+    pub pba_subscribers: u64,
+    #[serde(rename = "pba_block_allocs_total", default)]
+    pub pba_block_allocs_total: u64,
+    #[serde(rename = "pba_block_frees_total", default)]
+    pub pba_block_frees_total: u64,
+    #[serde(rename = "pba_grid_exhaustions_total", default)]
+    pub pba_grid_exhaustions_total: u64,
+    #[serde(rename = "subscriber_quota_hits_total", default)]
+    pub subscriber_quota_hits_total: u64,
+    #[serde(rename = "hairpin_hits_total", default)]
+    pub hairpin_hits_total: u64,
+    #[serde(rename = "natlog_events_emitted_total", default)]
+    pub natlog_events_emitted_total: u64,
+    #[serde(rename = "natlog_events_dropped_total", default)]
+    pub natlog_events_dropped_total: u64,
 }

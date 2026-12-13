@@ -159,6 +159,15 @@ type SourceNATRuleSnapshot struct {
 	// exact-equality gate refuses the mismatched pairing instead of
 	// degrading silently.
 	LenientMatchDropped bool `json:"lenient_match_dropped,omitempty"`
+	// #19581: CGNAT dynamic PBA, per-subscriber quotas, pool exclude, and
+	// cross-VRF pool routing-instance fields (ProtocolVersion 83 -> 84).
+	PoolExcludeAddresses      []string `json:"pool_exclude_addresses,omitempty"`
+	PoolRoutingInstance       string   `json:"pool_routing_instance,omitempty"`
+	PortOverloadingFactor     uint16   `json:"port_overloading_factor,omitempty"`
+	PBABlockSize              uint16   `json:"pba_block_size,omitempty"`
+	PBAMaxBlocksPerHost       uint16   `json:"pba_max_blocks_per_host,omitempty"`
+	PBAActiveBlockTimeoutSecs uint32   `json:"pba_active_block_timeout_secs,omitempty"`
+	PBABlockHoldDownSecs      uint32   `json:"pba_block_hold_down_secs,omitempty"`
 }
 
 type StaticNATRuleSnapshot struct {

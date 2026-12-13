@@ -15,6 +15,7 @@ mod l2;
 mod learned_route_capped_now;
 mod mpls_status;
 mod neighbor_manager;
+mod cgnat;
 mod pcp;
 mod reconcile;
 mod refresh_bindings;

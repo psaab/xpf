@@ -404,6 +404,10 @@ impl PortAllocator {
             // Step A: Claim candidate (addr_index, ip, port) OUTSIDE `self.live`
             // so cross-allocator overlap probes (`external_excluded`) never
             // violate `#19244` lock ordering.
+            let pcp_requester = super::pba::PbaSubscriberKey {
+                ip: req.internal_ip,
+                routing_scope: req.routing_scope,
+            };
             let claimed = self.claim_pcp_candidate_unlocked(
                 pool_ips,
                 &addr_candidates,
@@ -412,6 +416,7 @@ impl PortAllocator {
                 base_hash ^ occupancy::occupancy_next_probe(attempt as u64),
                 now_ns,
                 query_tag,
+                Some(pcp_requester),
                 external_excluded,
                 &rejected,
             );
@@ -569,6 +574,7 @@ impl PortAllocator {
         probe_key: u64,
         now_ns: u64,
         query_tag: Option<u32>,
+        pcp_requester: Option<super::pba::PbaSubscriberKey>,
         external_excluded: Option<&dyn Fn(IpAddr, u16) -> bool>,
         rejected: &FxHashSet<(usize, u16)>,
     ) -> Option<(usize, IpAddr, u16)> {
@@ -576,6 +582,15 @@ impl PortAllocator {
             for &idx in addr_candidates {
                 let ip = pool_ips[idx];
                 if rejected.contains(&(idx, want_port)) {
+                    continue;
+                }
+                // #19581 C5: bidirectional PCP <-> PBA coexistence — never pin a
+                // port inside another subscriber's active or quarantined PBA block.
+                if self
+                    .shared
+                    .pba
+                    .is_port_owned_by_other_subscriber(idx, want_port, pcp_requester, now_ns)
+                {
                     continue;
                 }
                 if external_excluded.is_some_and(|ex| ex(ip, want_port)) {
@@ -598,6 +613,13 @@ impl PortAllocator {
                     return true;
                 };
                 if is_reserved_pcp_port(port) || rejected.contains(&(idx, port)) {
+                    return true;
+                }
+                if self
+                    .shared
+                    .pba
+                    .is_port_owned_by_other_subscriber(idx, port, pcp_requester, now_ns)
+                {
                     return true;
                 }
                 external_excluded.is_some_and(|f| f(ip, port))

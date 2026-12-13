@@ -1280,8 +1280,13 @@ COMPARED	security nat proxy-ndp interface <*> address
 flag (read, but value-less)	security nat source address-persistent
 unreachable (leaf changed nothing)	security nat source interface port-overloading
 COMPARED	security nat source pool <*> address
+COMPARED	security nat source pool <*> exclude
 COMPARED	security nat source pool <*> persistent-nat inactivity-timeout
 unreachable (leaf changed nothing)	security nat source pool <*> persistent-nat permit
+COMPARED	security nat source pool <*> port block-allocation active-block-timeout
+COMPARED	security nat source pool <*> port block-allocation block-hold-down
+COMPARED	security nat source pool <*> port block-allocation block-size
+COMPARED	security nat source pool <*> port block-allocation maximum-blocks-per-host
 COMPARED	security nat source pool <*> port deterministic block-size
 COMPARED	security nat source pool <*> port deterministic host address
 advisory (read, value ignored, warning says so)	security nat source pool <*> port no-random-allocation

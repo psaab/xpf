@@ -421,6 +421,22 @@ func (c *ctl) handleRequestSecurity(args []string) error {
 		return c.handleRequestSecurityDynamicAddress(args[1:])
 	case "packet-trace":
 		return c.handleRequestSecurityPacketTrace(args[1:])
+	case "nat":
+		if len(args) == 1 {
+			printRemoteTreeHelp("request security nat:", "request", "security", "nat")
+			return nil
+		}
+		if len(args) != 2 || args[1] != "test-logging" {
+			return fmt.Errorf("usage: request security nat test-logging")
+		}
+		resp, err := c.client.SystemAction(c.ctx(), &pb.SystemActionRequest{
+			Action: "nat-test-logging",
+		})
+		if err != nil {
+			return fmt.Errorf("%v", err)
+		}
+		fmt.Println(resp.Message)
+		return nil
 	default:
 		return fmt.Errorf("unknown request security target: %s", args[0])
 	}

@@ -666,6 +666,7 @@ func finalizeSourceNATPools(sec *SecurityConfig) {
 		if pool.PortHigh == 0 {
 			pool.PortHigh = 65535
 		}
+		finalizeSourcePoolPBA(pool)
 	}
 }
 
@@ -800,15 +801,21 @@ func compileNATSource(node *Node, sec *SecurityConfig) error {
 				// mutually exclusive per the #2419 pattern: the inline
 				// form has no children and the block form has no inline
 				// Keys value, so reading both cannot double-append.
-				if err := appendPoolAddresses(pool, prop.Keys[1:]); err != nil {
+				if err := appendPoolAddressesWithInlineExclude(pool, prop.Keys[1:]); err != nil {
 					return err
 				}
 				for _, addrChild := range prop.Children {
 					// A block child's own Keys are the address token
 					// stream (Keys[0] is the IP, not the property name).
-					if err := appendPoolAddresses(pool, addrChild.Keys); err != nil {
+					if err := appendPoolAddressesWithInlineExclude(pool, addrChild.Keys); err != nil {
 						return err
 					}
+				}
+			case "exclude":
+				// #19581: source-pool `exclude <prefix>` (flat, bracket, or block).
+				appendPoolExcludes(pool, prop.Keys[1:])
+				for _, exChild := range prop.Children {
+					appendPoolExcludes(pool, exChild.Keys)
 				}
 			case "port":
 				// Port block configuration for a source pool. Supported
@@ -897,6 +904,7 @@ func compileNATSource(node *Node, sec *SecurityConfig) error {
 					setPortRange(prop.Keys[2:])
 				} else if len(prop.Keys) == 2 && prop.Keys[1] != "range" &&
 					prop.Keys[1] != "deterministic" &&
+					prop.Keys[1] != "block-allocation" &&
 					prop.Keys[1] != "no-translation" &&
 					prop.Keys[1] != "random-allocation" &&
 					prop.Keys[1] != "no-random-allocation" {
@@ -906,7 +914,7 @@ func compileNATSource(node *Node, sec *SecurityConfig) error {
 				}
 				// no-translation may ride along on the flat-leaf keys
 				// (Keys=["port","no-translation"]). Any unrecognized trailing
-				// token outside `range`/`deterministic` routes through
+				// token outside `range`/`deterministic`/`block-allocation` routes through
 				// setBarePortToken so unknown tokens fail closed just like
 				// braced `port { <tok>; }` (#18771).
 				for _, k := range prop.Keys[1:] {
@@ -923,7 +931,7 @@ func compileNATSource(node *Node, sec *SecurityConfig) error {
 						pool.PortRandomAllocation = false
 						pool.PortNoRandomAllocationAuthored = true
 					default:
-						if len(prop.Keys) >= 2 && prop.Keys[1] != "range" && prop.Keys[1] != "deterministic" {
+						if len(prop.Keys) >= 2 && prop.Keys[1] != "range" && prop.Keys[1] != "deterministic" && prop.Keys[1] != "block-allocation" {
 							setBarePortToken(k)
 						}
 					}
@@ -932,6 +940,10 @@ func compileNATSource(node *Node, sec *SecurityConfig) error {
 				// Deterministic — flat leaf: Keys=["port","deterministic",...].
 				if len(prop.Keys) >= 2 && prop.Keys[1] == "deterministic" {
 					applyDeterministicKeys(ensureDet(), prop.Keys[2:])
+				}
+				// #19581: Dynamic PBA — flat leaf: Keys=["port","block-allocation",...].
+				if len(prop.Keys) >= 2 && prop.Keys[1] == "block-allocation" {
+					applyBlockAllocationKeys(ensureSourcePoolPBA(pool), prop.Keys[2:])
 				}
 
 				// Children — hierarchical / schema-grouped `port { ... }`.
@@ -1001,6 +1013,8 @@ func compileNATSource(node *Node, sec *SecurityConfig) error {
 						applyPortFlag(pc)
 					case "deterministic":
 						applyDeterministicChildren(ensureDet(), pc)
+					case "block-allocation":
+						applyBlockAllocationChildren(ensureSourcePoolPBA(pool), pc)
 					default:
 						// Bare numeric child: `port N` grouped under a
 						// modeled container becomes port { N }. Validated as a
@@ -1062,7 +1076,7 @@ func compileNATSource(node *Node, sec *SecurityConfig) error {
 								toks = nil
 								complete = true
 							}
-							if sib.Name() == "no-translation" || sib.Name() == "deterministic" || sib.Name() == "random-allocation" || sib.Name() == "no-random-allocation" {
+							if sib.Name() == "no-translation" || sib.Name() == "deterministic" || sib.Name() == "block-allocation" || sib.Name() == "random-allocation" || sib.Name() == "no-random-allocation" {
 								// #15935 (positional model): apply the
 								// modifier AT ITS AUTHORED POSITION,
 								// immediately after the range flush
@@ -1082,6 +1096,8 @@ func compileNATSource(node *Node, sec *SecurityConfig) error {
 									applyPortFlag(sib)
 								case "deterministic":
 									applyDeterministicChildren(ensureDet(), sib)
+								case "block-allocation":
+									applyBlockAllocationChildren(ensureSourcePoolPBA(pool), sib)
 								}
 								continue
 							}

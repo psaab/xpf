@@ -52,7 +52,8 @@ const preSecureTunnelProtocolVersion = 4
 // 85 includes #19577's InterfaceSnapshot.FamilyMPLS, ConfigSnapshot.MPLS (LFIB + prefix-bound imposition), and ProcessStatus.MPLS.
 // 86 includes #19583's L7 DPI config (`dpi_config`), dynamic-application / category policy & filter match, and CoS/PBR steering.
 // 87 includes #19575's native userspace L2 bridge domains, L2 ACLs, and IRB/BVI wire snapshots & control verbs.
-const secureTunnelSnapshotProtocolVersion = 87
+// 88 includes #19581's SourceNATRuleSnapshot CGNAT PBA, exclude, cross-VRF, and port-overloading-factor fields.
+const secureTunnelSnapshotProtocolVersion = 88
 
 // preV5HelperAcceptsSnapshot models the exact-equality version gate a pre-v5
 // helper applies before touching any dataplane state

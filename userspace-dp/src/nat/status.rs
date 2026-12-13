@@ -61,6 +61,18 @@ pub(crate) fn source_nat_pool_statuses(rules: &[SourceNatRule]) -> Vec<SourceNat
                 // answers nothing.
                 recycle_scan_pops_total: snap.recycle_scan_pops_total,
                 recycle_scan_walks_total: snap.recycle_scan_walks_total,
+                pba_enabled: snap.pba.pba_enabled,
+                pba_block_size: snap.pba.pba_block_size,
+                pba_active_blocks: snap.pba.pba_active_blocks,
+                pba_quarantined_blocks: snap.pba.pba_quarantined_blocks,
+                pba_subscribers: snap.pba.pba_subscribers,
+                pba_block_allocs_total: snap.pba.pba_block_allocs_total,
+                pba_block_frees_total: snap.pba.pba_block_frees_total,
+                pba_grid_exhaustions_total: snap.pba.pba_grid_exhaustions_total,
+                subscriber_quota_hits_total: snap.pba.subscriber_quota_hits_total,
+                hairpin_hits_total: snap.pba.hairpin_hits_total,
+                natlog_events_emitted_total: snap.pba.natlog_events_emitted_total,
+                natlog_events_dropped_total: snap.pba.natlog_events_dropped_total,
             }
         })
         .collect()
@@ -237,6 +249,7 @@ pub(crate) fn source_nat_pool_statuses_with_nat64(
             live_lock_contended_total,
             recycle_scan_pops_total,
             recycle_scan_walks_total,
+            ..SourceNatPoolStatus::default()
         });
     }
 

@@ -240,6 +240,9 @@ func (d *Daemon) grpcServerConfig(eventBuf *logging.EventBuffer, fwdSampler *fwd
 		PCPStatsFn:  d.PCPStats,
 		PCPLeasesFn: d.PCPLeases,
 		PCPClearFn:  d.PCPClear,
+		// #19581: CGNAT live consistency audit & RFC 8158 test-logging.
+		NATConsistencyFn: d.AuditNATConsistency,
+		NATTestLoggingFn: d.TestNATLogging,
 		// #10025: active pre-break fabric-auth clock alarms.
 		ClockSkewAlarmsFn:           d.clockSkewAlarms,
 		PeerSnapshotProtocolAlarmFn: d.peerSnapshotProtocolDeferredAlarm,
@@ -1069,9 +1072,10 @@ func (d *Daemon) apiServerConfig(eventBuf *logging.EventBuffer) api.Config {
 		// #1387 inc-2: DHCP dynamic-DNS counters for the
 		// xpf_dhcp_ddns_* metric family. Returns nil when the
 		// manager is absent (NoDataplane), omitting the family.
-		DDNSStatsFn:     d.DDNSStats,
-		SurfaceAStatsFn: d.SurfaceAStats,
-		PCPStatsFn:      d.PCPStats,
+		DDNSStatsFn:           d.DDNSStats,
+		SurfaceAStatsFn:       d.SurfaceAStats,
+		PCPStatsFn:            d.PCPStats,
+		NATAttributionStatsFn: d.NATAttributionStats,
 		// #2464: per-collector NetFlow v9 / IPFIX write-health for the
 		// xpf_flow_export_collector_* family + /services/flow-exporters.
 		FlowCollectorHealthFn: d.FlowCollectorHealth,

@@ -79,6 +79,9 @@ func (m *Manager) syncSnapshotLocked() error {
 		if m.lbSyncPending && m.lastLBSync != nil {
 			m.replayCachedLBLocked()
 		}
+		if m.pbaSyncPending {
+			m.replayCachedPBALeasesLocked()
+		}
 		return nil
 	}
 	// #8597 K82: the catch-up below presupposes the helper is holding a snapshot

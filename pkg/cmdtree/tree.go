@@ -865,6 +865,7 @@ var OperationalTree = map[string]*Node{
 					"mappings":   {Desc: "Show active PCP-pinned NAT mappings"},
 					"statistics": {Desc: "Show PCP server protocol counters"},
 				}},
+				"consistency": {Desc: "Audit active NAT sessions against allocated blocks, ports, and HA sync state"},
 			}},
 			"address-book": {Desc: "Show address book entries"},
 			"applications": {Desc: "Show application definitions"},
@@ -1473,6 +1474,9 @@ var OperationalTree = map[string]*Node{
 					"timeout":            {Desc: "Auto-disarm timeout in seconds (1..600)", ValueType: ValueInteger},
 				}},
 				"stop": {Desc: "Stop per-packet pipeline stage trace"},
+			}},
+			"nat": {Desc: "NAT operations", Children: map[string]*Node{
+				"test-logging": {Desc: "Emit a synthetic RFC 8158 NAT attribution log event to configured collectors"},
 			}},
 			"wireguard": {Desc: "WireGuard operations", Children: map[string]*Node{
 				"generate-private-key": {Desc: "Generate a fresh WireGuard private key and its public key"},

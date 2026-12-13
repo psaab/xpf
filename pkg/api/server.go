@@ -623,6 +623,10 @@ type Config struct {
 	// PCPStatsFn surfaces the RFC 6887 PCP server counter snapshot for the
 	// xpf_nat_pcp_* metric family (#19582). Optional; nil omits the family.
 	PCPStatsFn func() *pcp.Stats
+	// NATAttributionStatsFn surfaces the RFC 8158 CGNAT attribution exporter
+	// counter snapshot for the xpf_nat_attribution_* metric family (#19581).
+	// Optional; nil omits the family.
+	NATAttributionStatsFn func() *flowexport.NATAttributionStats
 	// SurfaceAStatsFn surfaces the Surface A (router/interface-address) DDNS
 	// counter snapshot for the xpf_ddns_surface_a_* metric family (#2691 P2).
 	// Optional; if nil (or it returns nil), the family is omitted.
@@ -919,6 +923,7 @@ type Server struct {
 	ddnsStatsFn                          func() *dhcpserver.DDNSStats
 	surfaceAStatsFn                      func() *ddns.SurfaceAStats
 	pcpStatsFn                           func() *pcp.Stats
+	natAttributionStatsFn                func() *flowexport.NATAttributionStats
 	flowCollectorHealthFn                func() []flowexport.ExporterCollectorHealth
 	flowExportTestFn                     func() ([]flowexport.TestExportResult, error)
 	nicStatsFn                           func(string) nicstats.HWDrops
@@ -1074,6 +1079,7 @@ func NewServer(cfg Config) *Server {
 		ddnsStatsFn:                          cfg.DDNSStatsFn,
 		surfaceAStatsFn:                      cfg.SurfaceAStatsFn,
 		pcpStatsFn:                           cfg.PCPStatsFn,
+		natAttributionStatsFn:                cfg.NATAttributionStatsFn,
 		flowCollectorHealthFn:                cfg.FlowCollectorHealthFn,
 		flowExportTestFn:                     cfg.FlowExportTestFn,
 		nicStatsFn:                           cfg.NICStatsFn,

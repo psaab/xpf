@@ -940,21 +940,13 @@ func validateConfig(cfg *Config, includeJunosHostWarnings bool) []string {
 		if cfg.Security.NAT.SourceInterfacePortOverloadingOff {
 			poParts = append(poParts, "interface port-overloading off")
 		}
-		var poFactorPools []string
-		for _, name := range sortedPoolNames(cfg.Security.NAT.SourcePools) {
-			if p := cfg.Security.NAT.SourcePools[name]; p != nil && p.PortOverloadingFactor > 0 {
-				poFactorPools = append(poFactorPools, name)
-			}
-		}
-		if len(poFactorPools) > 0 {
-			poParts = append(poParts, fmt.Sprintf("pool %s port-overloading-factor", strings.Join(poFactorPools, ", ")))
-		}
+		// #19581: source-pool `port-overloading-factor` is now enforced in
+		// userspace-dp; only `interface port-overloading off` remains advisory.
 		if len(poParts) > 0 {
 			warnings = append(warnings, fmt.Sprintf(
 				"security nat source %s configured but accepted-only — the "+
-					"userspace dataplane always overloads source ports, so "+
-					"port-overloading off hardens nothing and "+
-					"port-overloading-factor has no effect (config-only parity, "+
+					"userspace dataplane always overloads source ports on interface "+
+					"NAT, so port-overloading off hardens nothing (config-only parity, "+
 					"#4291)",
 				strings.Join(poParts, " / ")))
 		}
@@ -1008,11 +1000,10 @@ func validateConfig(cfg *Config, includeJunosHostWarnings bool) []string {
 				}
 			}
 		}
-		for _, name := range sortedPoolNames(cfg.Security.NAT.SourcePools) {
-			if p := cfg.Security.NAT.SourcePools[name]; p != nil && p.RoutingInstance != "" {
-				addRI(fmt.Sprintf("source pool %q routing-instance %q", name, p.RoutingInstance))
-			}
-		}
+		// #19581: source NAT pool `routing-instance` is now enforced in
+		// userspace-dp (cross-VRF pool egress FIB lookup); only static-NAT
+		// `then routing-instance` and destination NAT pool `routing-instance`
+		// remain accepted-only advisories.
 		if cfg.Security.NAT.Destination != nil {
 			for _, name := range sortedPoolNames(cfg.Security.NAT.Destination.Pools) {
 				if p := cfg.Security.NAT.Destination.Pools[name]; p != nil && p.RoutingInstance != "" {

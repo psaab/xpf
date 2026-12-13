@@ -46,8 +46,8 @@ pub(crate) use lease_note_7560::dropped_persistent_lease_note;
 
 use super::allocator::{
     AllocRequest, DeterministicV4, DeterministicV6, InterfaceDomainReserve, NS_PER_SEC, NatHolder,
-    PersistentParams, PersistentSourceKey, PoolAddressFamily, PortAllocator, TranslatedTuple,
-    DETERMINISTIC_NAT64_BIB_TIMEOUT_NS, deterministic_indices_v4,
+    PbaConfig, PersistentParams, PersistentSourceKey, PoolAddressFamily, PortAllocator,
+    TranslatedTuple, DETERMINISTIC_NAT64_BIB_TIMEOUT_NS, deterministic_indices_v4,
     persistent_egress_scope_v2,
 };
 use super::iface_registry::InterfaceNatAllocators;
@@ -280,6 +280,14 @@ pub(crate) struct SourceNatRule {
     /// set the snapshot fields for it, so it stays `None` and round-robins with
     /// the commit-time advisory still surfacing the gap.
     pub(crate) deterministic_v4: Option<DeterministicV4>,
+    /// #19581: pool-level translation-target routing instance (cross-VRF pool routing).
+    pub(crate) pool_routing_instance: String,
+    /// #19581 M2: pre-computed canonical FIB table names for `pool_routing_instance`
+    /// so cross-VRF routing performs zero per-flow `format!` String allocations.
+    pub(crate) pool_routing_table_v4: Option<String>,
+    pub(crate) pool_routing_table_v6: Option<String>,
+    /// #19581: dynamic PBA + port-overloading-factor config for this pool.
+    pub(crate) pba_config: PbaConfig,
     pub(crate) pool_allocator: PortAllocator,
     /// #2218: per-rule translation hit counter, shared from the
     /// coordinator's `NatCounterStore`. `None` when the rule carries no
@@ -1036,7 +1044,11 @@ fn resolve_pool_allocators(
             continue;
         };
         let key = pending.key_for(rule);
-        if !previous_allocators.contains_key(&key) || reserved.contains_key(&key) {
+        if !previous_allocators
+            .get(&key)
+            .is_some_and(|prev| prev.pba_config() == rule.pba_config)
+            || reserved.contains_key(&key)
+        {
             continue;
         }
         used = used.saturating_with(pending.charge());
@@ -1132,7 +1144,10 @@ fn resolve_pool_allocators(
                 previous_allocators[&key].next_persistent_permit_epoch();
         }
         let charge = pending.charge();
-        if let Some(existing) = previous_allocators.get(&key) {
+        if let Some(existing) = previous_allocators
+            .get(&key)
+            .filter(|prev| prev.pba_config() == rule.pba_config)
+        {
             // Reuse preserves last-good live state: always accepted. Its
             // budget was charged in PHASE 1 — charging it again here would
             // double-count, and charging it ONLY here is the #6812 F2 defect
@@ -1162,7 +1177,18 @@ fn resolve_pool_allocators(
             Some(next) => {
                 used = next;
                 let (build_low, build_high) = pending.build_range();
-                let allocator = PortAllocator::new(pending.total_pool, build_low, build_high);
+                let mut pool_ips_vec = Vec::with_capacity(
+                    rule.pool_addresses_v4.len() + rule.pool_addresses_v6.len(),
+                );
+                pool_ips_vec.extend(rule.pool_addresses_v4.iter().copied().map(IpAddr::V4));
+                pool_ips_vec.extend(rule.pool_addresses_v6.iter().copied().map(IpAddr::V6));
+                let pool_ips: Arc<[IpAddr]> = pool_ips_vec.into();
+                let allocator = PortAllocator::new_with_pba_ips(
+                    pool_ips,
+                    build_low,
+                    build_high,
+                    rule.pba_config,
+                );
                 // #6765: a FRESH allocator over a pool that RETAINS addresses
                 // would reissue `(retained_addr, port_low)` — the occupancy
                 // bitmap that was the sole ownership token is all-zero and the
@@ -1303,6 +1329,8 @@ fn port_range_match(port: u16, ranges: &[(u16, u16)], unknown: bool) -> L4Match 
         L4Match::NoMatch
     }
 }
+
+mod cgnat;
 
 impl SourceNatRule {
     /// #3096: does the flow satisfy every non-empty interface /
@@ -2661,6 +2689,11 @@ fn parse_source_nat_rules_inner(
             ) {
                 invalid_pool_address = true;
             }
+        }
+        // #19581: enforce pool `exclude <prefix>`, cross-VRF `routing-instance`
+        // table pre-computation, and `PbaConfig` (fail-closed on bad excludes).
+        if cgnat::apply_cgnat_pool_snapshot(&mut rule, snap) {
+            invalid_pool_address = true;
         }
         rule.pool_index_v4 = Arc::new(first_index_by_address(&rule.pool_addresses_v4));
         rule.pool_index_v6 = Arc::new(first_index_by_address(&rule.pool_addresses_v6));

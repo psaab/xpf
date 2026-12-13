@@ -137,11 +137,19 @@
 mod carry_link;
 mod deterministic;
 mod flows;
+mod hairpin_index;
 mod lease_table;
+mod natlog;
 mod occupancy;
+mod pba;
+mod pba_bridge;
+#[cfg(test)]
+mod pba_tests;
 mod pcp;
 mod quarantine_tag;
 
+pub(crate) use pba::{NatLogEvent, NatLogKind, PbaBlockSyncRecord, PbaConfig};
+pub(super) use pba_bridge::LiveWriteGuard;
 pub(crate) use pcp::{
     PcpFilter, PcpLeaseMeta, PcpPinError, PcpPinGrant, PcpPinRequest, PcpSyncRecord,
 };
@@ -196,7 +204,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, RwLock};
-use std::sync::{MutexGuard, RwLockReadGuard, RwLockWriteGuard, TryLockError};
+use std::sync::{MutexGuard, RwLockReadGuard, TryLockError};
+#[cfg(test)]
+use std::sync::RwLockWriteGuard;
 
 pub(super) const NS_PER_SEC: u64 = 1_000_000_000;
 // The lease sync stream re-primes every 30s and retires a silent connection
@@ -631,9 +641,11 @@ pub(super) enum ReserveQuarantinePolicy {
 /// quarantine hold or performs an unstamped free (preserving any unexpired
 /// foreign-remote hold at `now_ns` while clearing expired stamps).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum UnlinkPortQuarantine {
+pub(super) enum UnlinkPortQuarantine {
     StampAt(u64),
     UnstampedAt(u64),
+    /// #19581 C7: worker generation teardown without PBA hold-down at now_ns=0.
+    GenerationTeardown,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -1458,6 +1470,8 @@ pub(super) struct PortAllocatorLiveState {
     carry_targets: Vec<carry_link::CarryTarget>,
     /// #19582: PCP-pinned mapping metadata (nonce, opcode, FILTER list, deadline).
     pub(super) pcp_metadata: FxHashMap<PersistentSourceKey, PcpLeaseMeta>,
+    /// #19581 C4: deferred PBA unlinks drained by `LiveWriteGuard::drop` (#19244).
+    pending_pba_unlinks: Vec<pba_bridge::DeferredPbaUnlink>,
     gc_counter: u32,
 }
 
@@ -2231,6 +2245,10 @@ struct PortAllocatorShared {
     has_carry_targets: std::sync::atomic::AtomicBool,
     /// #19582: inline count of active PCP-pinned mappings for O(1) lock-free fast-path gating.
     pcp_pinned_count: AtomicU64,
+    /// #19581: sharded dynamic PBA engine, quotas, hairpin, and attribution log ring.
+    pba: pba::PbaEngine,
+    /// #19581 C1: O(1) sharded reverse hairpin lookup index (leaf lock only).
+    hairpin_index: hairpin_index::HairpinReverseIndex,
     allocations_total: AtomicU64,
     reuses_total: AtomicU64,
     exhaustion_total: AtomicU64,
@@ -2306,9 +2324,12 @@ pub(crate) struct PortAllocator {
 /// this guard still holding the mutex. The caller performs eviction and
 /// installation through the same guard, so a worker release/upsert cannot land
 /// in a capture-to-reserve gap.
+/// Captured live-guard pairing one flow shard with the live write guard.
+/// `shard` is declared FIRST so Rust drops `shard` BEFORE `live` (and before
+/// `LiveWriteGuard::drop` drains deferred PBA unlinks).
 pub(super) struct CapturedLiveGuard<'a> {
-    live: RwLockWriteGuard<'a, PortAllocatorLiveState>,
     shard: MutexGuard<'a, flows::LiveFlowShard>,
+    live: LiveWriteGuard<'a>,
     previous_snapshot: Option<SourceNatReservationSnapshot>,
 }
 
@@ -2319,8 +2340,8 @@ impl<'a> CapturedLiveGuard<'a> {
 
     /// #19314: drop the flow shard guard while keeping `live` write-locked so
     /// carry-target propagation strictly obeys `prev.live -> next.live -> shard`.
-    fn into_live(self) -> RwLockWriteGuard<'a, PortAllocatorLiveState> {
-        let Self { live, shard, .. } = self;
+    fn into_live(self) -> LiveWriteGuard<'a> {
+        let Self { shard, live, .. } = self;
         drop(shard);
         live
     }
@@ -2354,6 +2375,8 @@ impl Default for PortAllocator {
                 probe_excluded_hit: std::sync::atomic::AtomicBool::new(false),
                 has_carry_targets: std::sync::atomic::AtomicBool::new(false),
                 pcp_pinned_count: AtomicU64::new(0),
+                pba: pba::PbaEngine::new(Arc::from([] as [IpAddr; 0]), 1024, 65535, pba::PbaConfig::default()),
+                hairpin_index: hairpin_index::HairpinReverseIndex::new(),
                 allocations_total: AtomicU64::new(0),
                 reuses_total: AtomicU64::new(0),
                 exhaustion_total: AtomicU64::new(0),
@@ -2465,6 +2488,16 @@ pub(crate) enum PersistentInbound {
 }
 impl PortAllocator {
     pub(crate) fn new(num_addresses: usize, port_low: u16, port_high: u16) -> Self {
+        Self::new_with_pba(num_addresses, port_low, port_high, pba::PbaConfig::default())
+    }
+
+    pub(crate) fn new_with_pba_ips(
+        pool_ips: Arc<[IpAddr]>,
+        port_low: u16,
+        port_high: u16,
+        pba_config: pba::PbaConfig,
+    ) -> Self {
+        let num_addresses = pool_ips.len();
         #[cfg(test)]
         PORT_ALLOCATOR_BUILDS.with(|c| c.set(c.get() + 1));
         let counters = (0..num_addresses).map(|_| AtomicU32::new(0)).collect();
@@ -2484,7 +2517,9 @@ impl PortAllocator {
         let max_tracked_flows = if port_low == 0 && port_high == 0 && num_addresses > 0 {
             MAX_SOURCE_NAT_POOL_TRACKED_FLOWS
         } else {
-            allocator_capacity(num_addresses, port_low, port_high)
+            let base = allocator_capacity(num_addresses, port_low, port_high);
+            let factor = usize::from(pba_config.effective_overload_factor().max(1));
+            base.saturating_mul(factor)
                 .min(MAX_SOURCE_NAT_POOL_TRACKED_FLOWS)
         };
         Self {
@@ -2499,6 +2534,8 @@ impl PortAllocator {
                 probe_excluded_hit: std::sync::atomic::AtomicBool::new(false),
                 has_carry_targets: std::sync::atomic::AtomicBool::new(false),
                 pcp_pinned_count: AtomicU64::new(0),
+                pba: pba::PbaEngine::new(pool_ips, port_low, port_high, pba_config),
+                hairpin_index: hairpin_index::HairpinReverseIndex::new(),
                 allocations_total: AtomicU64::new(0),
                 reuses_total: AtomicU64::new(0),
                 exhaustion_total: AtomicU64::new(0),
@@ -2536,19 +2573,24 @@ impl PortAllocator {
     /// `snapshot()` deliberately does NOT count as an acquisition — it is the
     /// ~1s status poll that reads these counters, and counting it would inject
     /// the observer into the observation.
-    pub(super) fn lock_live(&self) -> RwLockWriteGuard<'_, PortAllocatorLiveState> {
+    pub(super) fn lock_live(&self) -> LiveWriteGuard<'_> {
         self.shared
             .live_write_lock_acquisitions
             .fetch_add(1, Ordering::Relaxed);
-        match self.shared.live.try_write() {
-            Ok(guard) => return guard,
-            Err(TryLockError::Poisoned(poisoned)) => return poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => {}
+        let guard = match self.shared.live.try_write() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                self.shared
+                    .live_write_lock_contended
+                    .fetch_add(1, Ordering::Relaxed);
+                self.shared.live.write().unwrap_or_else(|e| e.into_inner())
+            }
+        };
+        LiveWriteGuard {
+            allocator: self,
+            guard: Some(guard),
         }
-        self.shared
-            .live_write_lock_contended
-            .fetch_add(1, Ordering::Relaxed);
-        self.shared.live.write().unwrap_or_else(|e| e.into_inner())
     }
     /// #16017: current permit epoch (1 before first reuse sync).
     pub(crate) fn persistent_permit_epoch(&self) -> u64 {
@@ -2620,7 +2662,7 @@ impl PortAllocator {
     /// allocation's serialized fallback behind a live writer.
     #[cfg(test)]
     pub(super) fn debug_hold_live_write(&self) -> RwLockWriteGuard<'_, PortAllocatorLiveState> {
-        self.lock_live()
+        self.shared.live.write().unwrap_or_else(|e| e.into_inner())
     }
     /// Test seam: hold the `live` READ guard to force the fast
     /// `try_write` to refuse and exercise its claim-release fallback.
@@ -4447,6 +4489,22 @@ impl PortAllocator {
             .probe_excluded_hit
             .store(false, Ordering::Relaxed);
 
+        // #19581 C5: check active `#19582` PCP pin before routing to PBA.
+        if self.shared.pba.is_enabled()
+            && !persistent_nat
+            && !self.has_active_pcp_pin_for_flow(&flow, now_ns)
+        {
+            return self.allocate_pba_translation(
+                flow,
+                family_addresses,
+                family_offset,
+                address_persistent,
+                now_ns,
+                holder,
+                excluded,
+            );
+        }
+
         // ---- Non-persistent hot path: lock-free port claim, tiny map lock. ----
         //
         // The port claim (forward-probe cursor + bitmap CAS + FIFO recycle) runs
@@ -4621,6 +4679,8 @@ impl PortAllocator {
                         drop(__shard);
                         drop(live);
                     }
+                    self.record_dynamic_pat_if_tracked(&flow, abs, port);
+                    self.record_hairpin_live_entry(&flow, translated);
                     self.shared
                         .allocations_total
                         .fetch_add(1, Ordering::Relaxed);
@@ -4632,7 +4692,7 @@ impl PortAllocator {
             // view. Fall through to the pressured, GC-first locked path.
         }
 
-        self.allocate_translation_locked(
+        let res = self.allocate_translation_locked(
             flow,
             family_addresses,
             family_offset,
@@ -4646,7 +4706,17 @@ impl PortAllocator {
             egress_scope,
             mint_from_zone,
             excluded,
-        )
+        );
+        if matches!(res, Err(super::source::SourceNatFailureReason::AllocatorExhausted))
+            && !persistent_nat
+            && !self.has_pcp_pins()
+            && let Some(reused) = self.try_allocate_overloaded_pat(
+                flow, family_addresses, family_offset, now_ns, holder, excluded,
+            )
+        {
+            return Ok(reused);
+        }
+        res
     }
 
     /// Check whether an active/unexpired persistent lease for `key` forbids
@@ -5131,6 +5201,10 @@ impl PortAllocator {
                     commit_pat(&mut live, &mut __shard, abs, translated, persistent_key);
                     drop(__shard);
                     drop(live);
+                    if persistent_key.is_none() {
+                        self.record_dynamic_pat_if_tracked(&flow, abs, port);
+                        self.record_hairpin_live_entry(&flow, translated);
+                    }
                     self.free_unpublished_ports(abs, None, &mut rejected_ports, now_ns);
                     return Ok(translated);
                 }
@@ -5600,6 +5674,10 @@ impl PortAllocator {
                 commit_pat(&mut live, &mut __shard, abs, translated, persistent_key);
                 drop(__shard);
                 drop(live);
+                if persistent_key.is_none() {
+                    self.record_dynamic_pat_if_tracked(&flow, abs, port);
+                    self.record_hairpin_live_entry(&flow, translated);
+                }
                 self.free_unpublished_ports(abs, None, &mut rejected_ports, now_ns);
                 return Ok(translated);
             }
@@ -5920,8 +5998,14 @@ impl PortAllocator {
             // lockstep with the shared live-record teardown. Persistent NAT
             // decrements a count because several flows may share one tuple.
             live.remove_pat_owner(flow, existing.translated);
+            if existing.persistent_key.is_none() {
+                self.remove_hairpin_live_entry(flow, existing.translated);
+            }
         }
-        if existing.persistent_key.is_none() && !existing.address_only {
+        if existing.persistent_key.is_none()
+            && !existing.address_only
+            && !self.defer_pba_unlink_if_tracked_locked(live, flow, &existing, port_quarantine)
+        {
             match port_quarantine {
                 UnlinkPortQuarantine::StampAt(now_ns) if now_ns != 0 => {
                     if let Some(tag) = Self::quarantine_stamp_tag_for_flow(flow) {
@@ -5941,7 +6025,8 @@ impl PortAllocator {
                         );
                     }
                 }
-                UnlinkPortQuarantine::StampAt(_) => {
+                UnlinkPortQuarantine::StampAt(_)
+                | UnlinkPortQuarantine::GenerationTeardown => {
                     self.free_unstamped_translated_port_at(
                         existing.addr_index,
                         existing.translated.port,
@@ -6287,7 +6372,7 @@ impl PortAllocator {
         let unlink_quarantine = match port_quarantine {
             RetirePortQuarantine::Quarantine => UnlinkPortQuarantine::StampAt(now_ns),
             RetirePortQuarantine::SkipForGenerationTeardown => {
-                UnlinkPortQuarantine::UnstampedAt(now_ns)
+                UnlinkPortQuarantine::GenerationTeardown
             }
         };
         let bit = NatHolder::Worker(worker_id).bit();
@@ -7701,6 +7786,8 @@ impl PortAllocator {
                 out.dropped_persistent_on_removed += 1;
             }
         }
+        // #19581 C7/R2-4: seed PBA blocks (active_ports=0) before replaying flows.
+        self.shared.pba.reseed_from(&prev.shared.pba, now_ns);
         for (flow, alloc) in carried {
             let Some(&new_index) = index_map.get(&alloc.addr_index) else {
                 continue;
@@ -7996,7 +8083,7 @@ impl PortAllocator {
         carry_propagation: carry_link::CarryPropagation,
         out_terminal: Option<&mut bool>,
     ) -> RevalidationReserveResult {
-        self.reserve_flow_maybe_persistent_inner(
+        let res = self.reserve_flow_maybe_persistent_inner(
             flow,
             translated,
             addr_index,
@@ -8012,7 +8099,12 @@ impl PortAllocator {
             previous_snapshot,
             carry_propagation,
             out_terminal,
-        )
+        );
+        if res == RevalidationReserveResult::InsertedNew && persistent.is_none() {
+            self.record_hairpin_live_entry(&flow, translated);
+            self.reconcile_pba_synced_reserve(&flow, addr_index, translated.port, now_ns);
+        }
+        res
     }
 
     /// #19313: read-only ownership/conflict check for non-owning
@@ -10732,6 +10824,7 @@ impl PortAllocator {
                 .iter()
                 .map(|occ| occ.recycle_scan_walks.load(Ordering::Relaxed))
                 .sum(),
+            pba: self.shared.pba.snapshot(),
         }
     }
 
@@ -11338,6 +11431,7 @@ pub(crate) struct PortAllocatorSnapshot {
     /// and that distinction IS the question.
     pub(crate) recycle_scan_pops_total: u64,
     pub(crate) recycle_scan_walks_total: u64,
+    pub(crate) pba: pba::PbaMetricsSnapshot,
 }
 
 pub(crate) fn allocator_capacity(num_addresses: usize, port_low: u16, port_high: u16) -> usize {

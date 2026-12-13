@@ -34,6 +34,7 @@
 // /triple-review because it touches the single-recycle and CoS
 // guarantee-guard invariants.
 
+mod cgnat;
 mod cookie_reply;
 #[cfg(any(test, feature = "debug-log"))]
 mod debug_log_throttle;
@@ -3290,6 +3291,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // this unacquired key on drop.
                 let mut persistent_inbound_lease_key: Option<crate::nat::PersistentSourceKey> =
                     None;
+                // #19581 M1: hoisted to outer scope so both ForwardCandidate
+                // and MissingNeighbor paths compose RFC 4787 hairpin SNAT.
+                let mut hairpin_pool_rule_idx: Option<usize> = None;
                 // #3918/#5147: snapshot EVERY shard's neighbor-MAC-change
                 // epoch BEFORE the neighbor MAC that backs this packet's
                 // forwarding decision is resolved. `resolve_flow_session_
@@ -5721,6 +5725,10 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 persistent_inbound_lease_key = lease_key;
                                 Some(decision)
                             }
+                            PreroutingDnatVerdict::Hairpin(decision, pool_rule_idx) => {
+                                hairpin_pool_rule_idx = Some(pool_rule_idx);
+                                Some(decision)
+                            }
                             PreroutingDnatVerdict::Poisoned(counter) => {
                                 // #16483: mirror the #15534 flowless
                                 // contract — the poisoned rule's hit
@@ -6163,6 +6171,30 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             } => (Some(table), Some((domain, check))),
                             RouteOverride::None => (None, None),
                         };
+                        // #19581: enforce source-NAT pool `routing-instance <vrf>`
+                        // cross-VRF egress FIB lookup when no explicit PBR override
+                        // already selected a table (zero heap allocation via Cow::Borrowed).
+                        let route_table_override: Option<std::borrow::Cow<'_, str>> =
+                            route_table_override
+                                .map(std::borrow::Cow::Owned)
+                                .or_else(|| {
+                                    if pre_routing_dnat.is_none()
+                                        && nptv6_inbound.is_none()
+                                        && nat64_match.is_none()
+                                    {
+                                        cgnat::cross_vrf_pool_table_override(
+                                            worker_ctx.forwarding,
+                                            flow,
+                                            ingress_zone_name,
+                                            ingress_ifname_dnat,
+                                            ingress_ri_dnat,
+                                            effective_resolution_target,
+                                        )
+                                        .map(std::borrow::Cow::Borrowed)
+                                    } else {
+                                        None
+                                    }
+                                });
 
                         // #9752: report which arm produced the resolution — only
                         // the table arm consults a route table (the override or
@@ -8194,6 +8226,28 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                 composed.source_nat_release_key;
                                             source_nat_counter = composed.source_nat_counter;
                                             source_nat_static = composed.source_nat_static;
+                                            if let Err(failure) = cgnat::apply_hairpin_source_nat_if_needed(
+                                                worker_ctx.forwarding,
+                                                hairpin_pool_rule_idx,
+                                                &mut decision,
+                                                &mut source_nat_release_key,
+                                                &nat_match_flow,
+                                                now_ns,
+                                                worker_id,
+                                            ) {
+                                                record_source_nat_failure(
+                                                    telemetry,
+                                                    worker_ctx,
+                                                    meta,
+                                                    flow,
+                                                    from_zone_id,
+                                                    to_zone_id,
+                                                    desc.len,
+                                                    &failure,
+                                                );
+                                                binding.scratch.scratch_recycle.push(desc.addr);
+                                                continue;
+                                            }
                                         }
                                         Err(
                                             crate::afxdp::session_glue::NatFailure::Untranslatable,
@@ -14208,7 +14262,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 // a reverse session. Without this, the SYN-ACK hits
                                 // session miss → policy deny (no rule for WAN→LAN).
                                 let mut pending_decision = decision;
-                                let source_nat_release_key;
+                                let mut source_nat_release_key;
                                 let source_nat_static;
                                 // #2218: matched SNAT/static-SNAT rule counter
                                 // for the seeded translated flow; incremented at
@@ -14300,6 +14354,28 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                     composed.source_nat_release_key;
                                                 source_nat_counter = composed.source_nat_counter;
                                                 source_nat_static = composed.source_nat_static;
+                                                if let Err(failure) = cgnat::apply_hairpin_source_nat_if_needed(
+                                                    worker_ctx.forwarding,
+                                                    hairpin_pool_rule_idx,
+                                                    &mut pending_decision,
+                                                    &mut source_nat_release_key,
+                                                    &nat_match_flow,
+                                                    now_ns,
+                                                    worker_id,
+                                                ) {
+                                                    record_source_nat_failure(
+                                                        telemetry,
+                                                        worker_ctx,
+                                                        meta,
+                                                        flow,
+                                                        from_zone_id,
+                                                        to_zone_id,
+                                                        desc.len,
+                                                        &failure,
+                                                    );
+                                                    break 'missing_neighbor
+                                                        StageOutcome::RecycleAndContinue;
+                                                }
                                             }
                                             Err(
                                                 crate::afxdp::session_glue::NatFailure::Untranslatable,

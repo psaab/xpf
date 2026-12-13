@@ -947,6 +947,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 		d.startReconcileRGStateLoop(ctx, &wg)
 	}
 
+	// #19581: start CGNAT RFC 8158 attribution log drain/export and HA PBA
+	// block lease sync/import loops.
+	d.startCGNATLoops(ctx)
+
 	// #881: forwarding-daemon CPU sampler (5s/1m/5m windows for
 	// `show chassis forwarding` and Prometheus health metrics). Shared
 	// between the REST/gRPC servers and local CLI.
@@ -1103,6 +1107,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		shell.SetDDNSStatsFn(d.DDNSStats)
 		shell.SetDDNSOwnedRecordsFn(d.OwnedDDNSRecords)
 		shell.SetPCPCallbacks(d.PCPStats, d.PCPLeases, d.PCPClear)
+		shell.SetCGNATCallbacks(d.AuditNATConsistency, d.TestNATLogging)
 		shell.SetSurfaceADDNSStatsFn(d.SurfaceAStats)
 		shell.SetSurfaceADDNSStatusFn(d.SurfaceAStatus)
 		shell.SetSurfaceADDNSForceFn(d.ForceDDNSUpdate)

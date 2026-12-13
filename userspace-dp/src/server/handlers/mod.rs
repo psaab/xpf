@@ -45,6 +45,7 @@ mod inject_packet;
 mod l2;
 mod lb;
 mod neighbors;
+mod cgnat;
 mod observability;
 mod pcp;
 mod policy_list;
@@ -911,6 +912,21 @@ pub(crate) fn handle_stream(
             "pcp_sync_import" => {
                 pcp::sync_import(&mut guard, &request.pcp_sync_import, &mut response)
             }
+            "pba_sync_export" => cgnat::pba_sync_export(
+                &mut guard,
+                request.pba_sync_cursor,
+                request.pba_sync_limit,
+                &mut response,
+            ),
+            "pba_sync_import" => {
+                cgnat::pba_sync_import(&mut guard, &request.pba_sync_import, &mut response)
+            }
+            "nat_log_drain" => {
+                cgnat::nat_log_drain(&mut guard, request.nat_log_drain_max, &mut response)
+            }
+            "nat_log_interim" => cgnat::nat_log_interim(&mut guard, &mut response),
+            "nat_log_test" => cgnat::nat_log_test(&mut guard, &mut response),
+            "nat_consistency_audit" => cgnat::nat_consistency_audit(&mut guard, &mut response),
             "drain_session_deltas" => session_deltas::drain(
                 &mut guard,
                 request.session_deltas.as_ref(),

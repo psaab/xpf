@@ -494,6 +494,7 @@ func (c *xpfCollector) emitUserspaceSourceNATPoolMetrics(ch chan<- prometheus.Me
 			prometheus.CounterValue, float64(pool.RecycleScanPopsTotal), labels...)
 		c.emitConstMetric(ch, c.userspaceSNATPoolRecycleScanWalksTotal,
 			prometheus.CounterValue, float64(pool.RecycleScanWalksTotal), labels...)
+		c.emitUserspaceCGNATPoolMetrics(ch, pool, labels)
 	}
 }
 

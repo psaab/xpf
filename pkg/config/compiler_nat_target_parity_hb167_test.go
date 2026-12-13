@@ -210,7 +210,8 @@ func TestNATSourceInterfacePortOverloadingOffAdvisory(t *testing.T) {
 	}
 }
 
-// RED on revert: pool port-overloading-factor is silently dropped.
+// #19581: source pool port-overloading-factor is now enforced in userspace-dp
+// and no longer emits a #4291 accepted-only advisory.
 func TestNATSourcePoolPortOverloadingFactorAdvisory(t *testing.T) {
 	cmds := []string{
 		"set security nat source pool P1 address 203.0.113.10/32",
@@ -224,8 +225,8 @@ func TestNATSourcePoolPortOverloadingFactorAdvisory(t *testing.T) {
 	if p == nil || p.PortOverloadingFactor != 4 {
 		t.Fatalf("PortOverloadingFactor not recorded (got %+v)", p)
 	}
-	if !natWarnContains(cfg, "#4291") || !natWarnContains(cfg, "port-overloading-factor") {
-		t.Fatalf("port-overloading-factor must emit an accepted-only advisory; warnings=%v", cfg.Warnings)
+	if natWarnContains(cfg, "#4291") {
+		t.Fatalf("enforced source pool port-overloading-factor must not emit accepted-only advisory; warnings=%v", cfg.Warnings)
 	}
 }
 
@@ -363,7 +364,8 @@ func TestDNATPoolRoutingInstanceAdvisory(t *testing.T) {
 	}
 }
 
-// RED on revert: the source NAT pool routing-instance is silently dropped.
+// #19581: source NAT pool routing-instance is now enforced in userspace-dp
+// (cross-VRF pool FIB lookup) and no longer emits a #4292 accepted-only advisory.
 func TestSourceNATPoolRoutingInstanceAdvisory(t *testing.T) {
 	cmds := []string{
 		"set security nat source pool SP address 203.0.113.10/32",
@@ -377,7 +379,7 @@ func TestSourceNATPoolRoutingInstanceAdvisory(t *testing.T) {
 	if p == nil || p.RoutingInstance != "vr-orange" {
 		t.Fatalf("source pool RoutingInstance not recorded (got %+v)", p)
 	}
-	if !natWarnContains(cfg, "#4292") || !natWarnContains(cfg, "vr-orange") {
-		t.Fatalf("source pool routing-instance must emit an accepted-only advisory; warnings=%v", cfg.Warnings)
+	if natWarnContains(cfg, "#4292") {
+		t.Fatalf("enforced source pool routing-instance must not emit accepted-only advisory; warnings=%v", cfg.Warnings)
 	}
 }

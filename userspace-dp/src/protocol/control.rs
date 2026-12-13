@@ -14,6 +14,7 @@ use super::session_export::SessionExportRequest;
 use super::status::ProcessStatus;
 
 use super::binding::{HAGroupStatus, SessionDeltaInfo};
+use super::cgnat::{NatConsistencyReportWire, NatLogEventWire, PbaBlockSyncWire};
 use super::forwarding_groups::{
     ForwardingGroupsEligRequest, ForwardingGroupsInstallRequest, ForwardingGroupsStatsResponse,
 };
@@ -392,7 +393,10 @@ use super::tailscale::{TailscaleControlRequest, TailscaleControlResponse};
 // v86 -> v87 (#19575): ConfigSnapshot carries native userspace L2 bridge_domains
 // and l2_filters; ProcessStatus carries l2_stats; ControlRequest/ControlResponse
 // carry bridge_mac_table / clear_bridge_mac_table / bridge_domains operational verbs.
-pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 87;
+//
+// v87 -> v88 (#19581): SourceNATRuleSnapshot carries pool_exclude_addresses,
+// pool_routing_instance, port_overloading_factor, and dynamic PBA params.
+pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 88;
 
 /// #16589: hard cap on lease rows in ONE paged lease-export response.
 /// Sized so even a worst-case row (many permitted remotes) stays far
@@ -674,6 +678,19 @@ pub(crate) struct ControlRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub bridge_domain: Option<String>,
+    /// #19581: CGNAT PBA HA block lease sync (paged) and attribution log drain cap.
+    #[serde(
+        rename = "pba_sync_import",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub pba_sync_import: Vec<PbaBlockSyncWire>,
+    #[serde(rename = "pba_sync_cursor", default, skip_serializing_if = "is_zero_u32")]
+    pub pba_sync_cursor: u32,
+    #[serde(rename = "pba_sync_limit", default, skip_serializing_if = "is_zero_u32")]
+    pub pba_sync_limit: u32,
+    #[serde(rename = "nat_log_drain_max", default, skip_serializing_if = "is_zero_u32")]
+    pub nat_log_drain_max: u32,
 }
 
 /// A wait-start loss baseline bound to one helper instance and status epoch.
@@ -1371,6 +1388,51 @@ pub(crate) struct ControlResponse {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub bridge_domains: Vec<super::l2::L2BridgeDomainStatus>,
+    /// #19581: CGNAT PBA sync (paged), RFC 8158 attribution log drain, and consistency audit responses.
+    #[serde(
+        rename = "pba_sync_leases",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub pba_sync_leases: Vec<PbaBlockSyncWire>,
+    #[serde(rename = "pba_sync_more", default, skip_serializing_if = "is_false")]
+    pub pba_sync_more: bool,
+    #[serde(
+        rename = "pba_sync_next_cursor",
+        default,
+        skip_serializing_if = "is_zero_u32"
+    )]
+    pub pba_sync_next_cursor: u32,
+    #[serde(
+        rename = "pba_sync_imported",
+        default,
+        skip_serializing_if = "is_zero_u64"
+    )]
+    pub pba_sync_imported: u64,
+    #[serde(
+        rename = "nat_log_events",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub nat_log_events: Vec<NatLogEventWire>,
+    #[serde(
+        rename = "nat_log_emitted",
+        default,
+        skip_serializing_if = "is_zero_u64"
+    )]
+    pub nat_log_emitted: u64,
+    #[serde(
+        rename = "nat_log_dropped",
+        default,
+        skip_serializing_if = "is_zero_u64"
+    )]
+    pub nat_log_dropped: u64,
+    #[serde(
+        rename = "nat_consistency",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub nat_consistency: Option<NatConsistencyReportWire>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

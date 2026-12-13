@@ -22,6 +22,7 @@ import (
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/configstore"
 	"github.com/psaab/xpf/pkg/dataplane"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	ddnspkg "github.com/psaab/xpf/pkg/ddns"
 	"github.com/psaab/xpf/pkg/dhcp"
 	"github.com/psaab/xpf/pkg/dhcprelay"
@@ -110,6 +111,8 @@ type CLI struct {
 	pcpStatsFn         func() *pcp.Stats
 	pcpLeasesFn        func() []pcp.LeaseInfo
 	pcpClearFn         func(inside netip.Addr) int
+	natConsistencyFn   func() (*dpuserspace.NATConsistencyReportWire, error)
+	natTestLoggingFn   func() (string, error)
 	// dhcpServerFn builds the dhcpserver.Manager used by `show dhcp server`
 	// (#5967). Production leaves it nil → dhcpserver.New(); a test seam injects a
 	// manager pointed at a controlled Kea lease-file set so the degraded-source

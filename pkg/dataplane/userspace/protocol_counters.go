@@ -74,6 +74,20 @@ type SourceNATPoolStatus struct {
 	// match the Rust serde rename(...) exactly (protocol/nat.rs).
 	RecycleScanPopsTotal  uint64 `json:"recycle_scan_pops_total,omitempty"`
 	RecycleScanWalksTotal uint64 `json:"recycle_scan_walks_total,omitempty"`
+	// #19581: CGNAT PBA, per-subscriber quota, automatic hairpinning, and
+	// RFC 8158 attribution log telemetry exported per pool allocator.
+	PBAEnabled               bool   `json:"pba_enabled,omitempty"`
+	PBABlockSize             uint16 `json:"pba_block_size,omitempty"`
+	PBAActiveBlocks          uint64 `json:"pba_active_blocks,omitempty"`
+	PBAQuarantinedBlocks     uint64 `json:"pba_quarantined_blocks,omitempty"`
+	PBASubscribers           uint64 `json:"pba_subscribers,omitempty"`
+	PBABlockAllocsTotal      uint64 `json:"pba_block_allocs_total,omitempty"`
+	PBABlockFreesTotal       uint64 `json:"pba_block_frees_total,omitempty"`
+	PBAGridExhaustionsTotal  uint64 `json:"pba_grid_exhaustions_total,omitempty"`
+	SubscriberQuotaHitsTotal uint64 `json:"subscriber_quota_hits_total,omitempty"`
+	HairpinHitsTotal         uint64 `json:"hairpin_hits_total,omitempty"`
+	NATLogEventsEmittedTotal uint64 `json:"natlog_events_emitted_total,omitempty"`
+	NATLogEventsDroppedTotal uint64 `json:"natlog_events_dropped_total,omitempty"`
 }
 
 type CoSInterfaceStatus struct {

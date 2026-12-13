@@ -763,6 +763,7 @@ var schemaSecurity = &schemaNode{desc: "Security configuration", closedWorld: tr
 				// result, and reds 14 existing NAT cells (#4521, #4422, #5144,
 				// #6812, deterministic-NAT flat-set). Measured both ways on master.
 				"address": {desc: "Address or range in the source NAT pool", args: 1, multi: true, groupReplace: true, placeholder: "<address>", children: nil},
+				"exclude": natSourcePoolExcludeSchemaNode(),
 				"port": {desc: "Source pool port block configuration", wildcard: &schemaNode{desc: "Single translated source port (1..65535)", placeholder: "<port>"}, children: map[string]*schemaNode{
 					// #3906: `range <low> to <high>` (Junos) and the legacy
 					// `range low <lo> high <hi>` both collapse onto this multi
@@ -795,6 +796,7 @@ var schemaSecurity = &schemaNode{desc: "Security configuration", closedWorld: tr
 							"address": {desc: "Subscriber CIDR prefix", args: 1, placeholder: "<prefix>", children: nil},
 						}},
 					}},
+					"block-allocation": natSourcePoolBlockAllocationSchemaNode(),
 				}},
 				"persistent-nat": {desc: "Persistent NAT bindings", children: map[string]*schemaNode{
 					"permit": {
@@ -821,7 +823,7 @@ var schemaSecurity = &schemaNode{desc: "Security configuration", closedWorld: tr
 				// ValidateConfig) — the SNAT allocator has no factor-scaled port
 				// budget.
 				"port-overloading-factor": {
-					desc:          "Concurrent translations per pool address (accepted, not enforced)",
+					desc:          "Concurrent translations per external port (1..32)",
 					args:          1,
 					valueType:     ValueInteger,
 					valueDesc:     "Overloading factor",
@@ -829,11 +831,7 @@ var schemaSecurity = &schemaNode{desc: "Security configuration", closedWorld: tr
 					validator:     ValidateInteger(1, 32),
 					children:      nil,
 				},
-				// #4292: per-pool translation-target routing-instance. Typed so
-				// it completes and commits; accepted-but-unenforced (advisory in
-				// ValidateConfig) — the dataplane does not route the post-
-				// translation packet against a non-ingress table.
-				"routing-instance": {desc: "Translation-target routing instance (accepted, not enforced)", args: 1, placeholder: "<routing-instance>", children: nil},
+				"routing-instance": {desc: "Translation-target routing instance (VRF) for egress FIB lookup", args: 1, placeholder: "<routing-instance>", children: nil},
 			}},
 			// #2079: compileNATSource reads both alarm thresholds and the
 			// strict compiler gate bounds raise to 1..100 and clear to

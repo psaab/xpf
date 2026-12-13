@@ -48,6 +48,10 @@ pub(in crate::afxdp) enum PreroutingDnatVerdict {
     Persistent(NatDecision, Option<crate::nat::PersistentSourceKey>),
     /// The dynamic DNAT pool table translated the packet.
     Dynamic(NatDecision, Option<Arc<crate::nat::NatRuleCounter>>),
+    /// #19581: RFC 4787 REQ-9/12 automatic hairpinning matched an active
+    /// dynamic/PBA/EIM mapping on `source_nat_rules[usize]`. Downstream ACL,
+    /// screen, zone policy, VRF, and HA standby checks still run unmodified.
+    Hairpin(NatDecision, usize),
     /// A poisoned rule claimed the packet, or a scope-constrained
     /// match was selected under ambiguous provenance: the caller
     /// must drop it (fail closed, #14947/#16045). Carries the
@@ -68,7 +72,8 @@ impl PreroutingDnatVerdict {
         match self {
             PreroutingDnatVerdict::Static(decision, _)
             | PreroutingDnatVerdict::Persistent(decision, _)
-            | PreroutingDnatVerdict::Dynamic(decision, _) => Some(*decision),
+            | PreroutingDnatVerdict::Dynamic(decision, _)
+            | PreroutingDnatVerdict::Hairpin(decision, _) => Some(*decision),
             PreroutingDnatVerdict::Poisoned(_)
             | PreroutingDnatVerdict::Denied
             | PreroutingDnatVerdict::None => None,
@@ -216,8 +221,9 @@ fn prerouting_dnat_verdict_inner(
     if !scope_ambiguous {
         let mut persistent_dnat = None;
         let mut persistent_lease_key: Option<crate::nat::PersistentSourceKey> = None;
+        let mut persistent_matched_rule_idx: Option<usize> = None;
         let mut persistent_dnat_denied = false;
-        for rule in &forwarding.source_nat_rules {
+        for (rule_idx, rule) in forwarding.source_nat_rules.iter().enumerate() {
             if !rule.pool_mode || (!rule.persistent_nat && !rule.pool_allocator.has_pcp_pins()) {
                 continue;
             }
@@ -303,6 +309,7 @@ fn prerouting_dnat_verdict_inner(
                     } else {
                         if persistent_dnat.is_none() {
                             persistent_lease_key = lease_key;
+                            persistent_matched_rule_idx = Some(rule_idx);
                         }
                         persistent_dnat = Some(candidate);
                     }
@@ -313,6 +320,22 @@ fn prerouting_dnat_verdict_inner(
             return PreroutingDnatVerdict::Denied;
         }
         if let Some(decision) = persistent_dnat {
+            // #19581 C1: if a subscriber-side packet hairpins onto a
+            // persistent-NAT / PCP pool mapping owned by another subscriber,
+            // route to `Hairpin` so RFC 4787 REQ-9 4-way SNAT runs!
+            if !scope_ambiguous
+                && let Some(r_idx) = persistent_matched_rule_idx
+                && let Some(rule) = forwarding.source_nat_rules.get(r_idx)
+                && decision.rewrite_dst != Some(flow.forward_key.src_ip)
+                && rule.matches_hairpin_subscriber_ingress(
+                    scope.zone_name,
+                    scope.ifname,
+                    scope.routing_instance,
+                    flow.forward_key.src_ip,
+                )
+            {
+                return PreroutingDnatVerdict::Hairpin(decision, r_idx);
+            }
             return PreroutingDnatVerdict::Persistent(decision, persistent_lease_key);
         }
     }
@@ -320,6 +343,21 @@ fn prerouting_dnat_verdict_inner(
     // packet — it must not fall through to NPTv6/NAT64/policy as
     // untranslated transit.
     if forwarding.dnat_table.is_empty() {
+        if !scope_ambiguous {
+            if let Some((decision, pool_rule_idx)) = super::cgnat::lookup_automatic_hairpin(
+                forwarding,
+                meta.protocol,
+                resolution_target,
+                flow.forward_key.src_port,
+                flow.forward_key.dst_port,
+                flow.forward_key.src_ip,
+                flow.forward_key.routing_domain,
+                scope,
+                now_ns,
+            ) {
+                return PreroutingDnatVerdict::Hairpin(decision, pool_rule_idx);
+            }
+        }
         return PreroutingDnatVerdict::None;
     }
     // #16045: tri-state form fails closed on scope-constrained matches
@@ -356,7 +394,24 @@ fn prerouting_dnat_verdict_inner(
             PreroutingDnatVerdict::Dynamic(decision, counter)
         }
         crate::nat::DnatLookup::Poisoned => PreroutingDnatVerdict::Poisoned(counter),
-        crate::nat::DnatLookup::NoMatch => PreroutingDnatVerdict::None,
+        crate::nat::DnatLookup::NoMatch => {
+            if !scope_ambiguous {
+                if let Some((decision, pool_rule_idx)) = super::cgnat::lookup_automatic_hairpin(
+                    forwarding,
+                    meta.protocol,
+                    resolution_target,
+                    flow.forward_key.src_port,
+                    flow.forward_key.dst_port,
+                    flow.forward_key.src_ip,
+                    flow.forward_key.routing_domain,
+                    scope,
+                    now_ns,
+                ) {
+                    return PreroutingDnatVerdict::Hairpin(decision, pool_rule_idx);
+                }
+            }
+            PreroutingDnatVerdict::None
+        }
     }
 }
 

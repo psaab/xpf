@@ -342,6 +342,9 @@ func (d *Daemon) wireSessionSyncConfigCallbacks(ss *cluster.SessionSync) {
 	// the population session sync cannot carry, because a lease with no
 	// flows has no session to be derived from.
 	d.wirePersistentNatLeaseCallbacks(ss)
+	// #19581: the standby installs peer-replicated dynamic PBA block leases
+	// asynchronously (never blocking SessionSync.receiveLoop).
+	d.wirePBABlockLeaseCallbacks(ss)
 	// #18621: the standby installs peer-synced RETH neighbors as bounded hints
 	// so failover starts warm without cold ARP/ND misses.
 	d.wireRethNeighborSyncCallbacks(ss)
@@ -457,6 +460,9 @@ func (d *Daemon) wireSessionSyncPeerCallbacks(ss *cluster.SessionSync) {
 		if cc := d.clusterConfig(); cc != nil && cc.IPsecSASync {
 			d.nudgeIPsecSASync()
 		}
+		// #19581: nudge a full PBA block lease re-push on peer reconnect so
+		// failover starts warm with zero block churn.
+		d.nudgePBABlockLeaseSync()
 		d.reconcileConfigSyncToPeer("peer-connect")
 	}
 

@@ -1353,6 +1353,7 @@
       "max": 42,
       "paged": true
     },
+    "nat_log_drain_max": 256,
     "neighbor_generation": 0,
     "neighbor_replace": false,
     "neighbors": null,
@@ -1396,6 +1397,22 @@
       }
     },
     "packet": null,
+    "pba_sync_cursor": 1,
+    "pba_sync_import": [
+      {
+        "external_ip": "203.0.113.10",
+        "generation": 1,
+        "pool_name": "cgnat-pba",
+        "port_high": 1087,
+        "port_low": 1024,
+        "remaining_active_ns": 300000000000,
+        "remaining_hold_down_ns": 0,
+        "routing_scope": 0,
+        "state": 1,
+        "subscriber_ip": "100.64.0.10"
+      }
+    ],
+    "pba_sync_limit": 512,
     "pcp_pin": {
       "filters": [
         {
@@ -1741,6 +1758,31 @@
     },
     "lease_export_continuation": "16132-next",
     "lease_export_more": true,
+    "nat_consistency": {
+      "active_pba_blocks": 1,
+      "active_sessions": 10,
+      "allocated_ports": 10,
+      "consistent": true,
+      "pcp_pins": 0,
+      "pools_audited": 1,
+      "quarantined_blocks": 0,
+      "transient_findings": 0
+    },
+    "nat_log_dropped": 1,
+    "nat_log_emitted": 1,
+    "nat_log_events": [
+      {
+        "external_ip": "203.0.113.10",
+        "kind": "block-alloc",
+        "limit": 8,
+        "pool_name": "cgnat-pba",
+        "port_high": 1087,
+        "port_low": 1024,
+        "routing_scope": 0,
+        "subscriber_ip": "100.64.0.10",
+        "timestamp_ns": 1000000000
+      }
+    ],
     "observability": {
       "capture": {
         "armed": true,
@@ -1844,6 +1886,23 @@
       }
     },
     "ok": true,
+    "pba_sync_imported": 1,
+    "pba_sync_leases": [
+      {
+        "external_ip": "203.0.113.10",
+        "generation": 1,
+        "pool_name": "cgnat-pba",
+        "port_high": 1087,
+        "port_low": 1024,
+        "remaining_active_ns": 300000000000,
+        "remaining_hold_down_ns": 0,
+        "routing_scope": 0,
+        "state": 1,
+        "subscriber_ip": "100.64.0.10"
+      }
+    ],
+    "pba_sync_more": true,
+    "pba_sync_next_cursor": 2,
     "pcp_pin_result": {
       "created": true,
       "external_ip": "203.0.113.10",
@@ -4060,6 +4119,39 @@
       }
     ]
   },
+  "nat_consistency_report_wire": {
+    "active_pba_blocks": 1,
+    "active_sessions": 10,
+    "allocated_ports": 10,
+    "consistent": false,
+    "pcp_pins": 0,
+    "pools_audited": 1,
+    "quarantined_blocks": 0,
+    "transient_findings": 0,
+    "violations": [
+      {
+        "check": "pba-grid-owned-drift",
+        "detail": "example violation",
+        "pool_name": "cgnat-pba"
+      }
+    ]
+  },
+  "nat_consistency_violation_wire": {
+    "check": "pba-grid-owned-drift",
+    "detail": "example violation",
+    "pool_name": "cgnat-pba"
+  },
+  "nat_log_event_wire": {
+    "external_ip": "203.0.113.10",
+    "kind": "block-alloc",
+    "limit": 8,
+    "pool_name": "cgnat-pba",
+    "port_high": 1087,
+    "port_low": 1024,
+    "routing_scope": 0,
+    "subscriber_ip": "100.64.0.10",
+    "timestamp_ns": 1000000000
+  },
   "nat_port_range_wire": {
     "high": 2048,
     "low": 1024
@@ -4239,6 +4331,18 @@
     "src_ip": "",
     "src_port": 0,
     "to_zone": ""
+  },
+  "pba_block_sync_wire": {
+    "external_ip": "203.0.113.10",
+    "generation": 1,
+    "pool_name": "cgnat-pba",
+    "port_high": 1087,
+    "port_low": 1024,
+    "remaining_active_ns": 300000000000,
+    "remaining_hold_down_ns": 0,
+    "routing_scope": 0,
+    "state": 1,
+    "subscriber_ip": "100.64.0.10"
   },
   "pcp_filter_wire": {
     "prefix_len": 24,
@@ -6852,6 +6956,7 @@
     "exhaustion_total": 0,
     "flow_shard_lock_acquisitions_total": 0,
     "flow_shard_lock_contended_total": 0,
+    "hairpin_hits_total": 0,
     "idle_lease_import_capacity_total": 0,
     "live_flows": 0,
     "live_lock_acquisitions_total": 0,
@@ -6859,6 +6964,16 @@
     "live_write_lock_acquisitions_total": 0,
     "live_write_lock_contended_total": 0,
     "max_tracked_flows": 0,
+    "natlog_events_dropped_total": 0,
+    "natlog_events_emitted_total": 0,
+    "pba_active_blocks": 0,
+    "pba_block_allocs_total": 0,
+    "pba_block_frees_total": 0,
+    "pba_block_size": 0,
+    "pba_enabled": false,
+    "pba_grid_exhaustions_total": 0,
+    "pba_quarantined_blocks": 0,
+    "pba_subscribers": 0,
     "persistent_admitted_total": 0,
     "persistent_declined_total": 0,
     "persistent_leases": 0,
@@ -6873,6 +6988,49 @@
     "recycle_scan_walks_total": 0,
     "reuses_total": 0,
     "rule_name": "",
+    "subscriber_quota_hits_total": 0,
+    "used_ports": 0
+  },
+  "source_nat_pool_status_populated": {
+    "address_count": 0,
+    "allocations_total": 0,
+    "allocator_id": 0,
+    "exhaustion_total": 0,
+    "flow_shard_lock_acquisitions_total": 0,
+    "flow_shard_lock_contended_total": 0,
+    "hairpin_hits_total": 5,
+    "idle_lease_import_capacity_total": 0,
+    "live_flows": 0,
+    "live_lock_acquisitions_total": 0,
+    "live_lock_contended_total": 0,
+    "live_write_lock_acquisitions_total": 0,
+    "live_write_lock_contended_total": 0,
+    "max_tracked_flows": 0,
+    "natlog_events_dropped_total": 1,
+    "natlog_events_emitted_total": 18,
+    "pba_active_blocks": 4,
+    "pba_block_allocs_total": 10,
+    "pba_block_frees_total": 6,
+    "pba_block_size": 64,
+    "pba_enabled": true,
+    "pba_grid_exhaustions_total": 1,
+    "pba_quarantined_blocks": 1,
+    "pba_subscribers": 3,
+    "persistent_admitted_total": 0,
+    "persistent_declined_total": 0,
+    "persistent_leases": 0,
+    "persistent_nat": false,
+    "persistent_nat_inactivity_timeout": 0,
+    "persistent_nat_permit": "",
+    "persistent_nat_permit_any_remote_host": false,
+    "pool_name": "cgnat-pba",
+    "port_high": 0,
+    "port_low": 0,
+    "recycle_scan_pops_total": 0,
+    "recycle_scan_walks_total": 0,
+    "reuses_total": 0,
+    "rule_name": "",
+    "subscriber_quota_hits_total": 2,
     "used_ports": 0
   },
   "source_nat_rule_snapshot": {
@@ -6893,17 +7051,69 @@
     "match_destination_ports": [],
     "name": "",
     "off": false,
+    "pba_active_block_timeout_secs": 0,
+    "pba_block_hold_down_secs": 0,
+    "pba_block_size": 0,
+    "pba_max_blocks_per_host": 0,
     "persistent_nat": false,
     "persistent_nat_inactivity_timeout": 0,
     "persistent_nat_permit": "",
     "persistent_nat_permit_any_remote_host": false,
     "pool_addresses": [],
+    "pool_exclude_addresses": [],
     "pool_name": "",
     "pool_no_translation": false,
+    "pool_routing_instance": "",
     "pool_unusable": false,
     "pool_unusable_reason": "",
     "port_high": 0,
     "port_low": 0,
+    "port_overloading_factor": 0,
+    "source_addresses": [],
+    "to_interface": "",
+    "to_routing_instance": "",
+    "to_zone": ""
+  },
+  "source_nat_rule_snapshot_populated": {
+    "address_persistent": false,
+    "counter_id": 0,
+    "destination_addresses": [],
+    "deterministic_block_size": 0,
+    "deterministic_blocks_per_ip": 0,
+    "deterministic_host_base": 0,
+    "deterministic_host_count": 0,
+    "deterministic_mode": 0,
+    "from_interface": "",
+    "from_routing_instance": "",
+    "from_zone": "",
+    "interface_mode": false,
+    "lenient_match_dropped": false,
+    "match_applications": [],
+    "match_destination_ports": [],
+    "name": "",
+    "off": false,
+    "pba_active_block_timeout_secs": 300,
+    "pba_block_hold_down_secs": 120,
+    "pba_block_size": 64,
+    "pba_max_blocks_per_host": 8,
+    "persistent_nat": false,
+    "persistent_nat_inactivity_timeout": 0,
+    "persistent_nat_permit": "",
+    "persistent_nat_permit_any_remote_host": false,
+    "pool_addresses": [
+      "203.0.113.0/28"
+    ],
+    "pool_exclude_addresses": [
+      "203.0.113.0/32"
+    ],
+    "pool_name": "cgnat-pba",
+    "pool_no_translation": false,
+    "pool_routing_instance": "vrf-wan",
+    "pool_unusable": false,
+    "pool_unusable_reason": "",
+    "port_high": 0,
+    "port_low": 0,
+    "port_overloading_factor": 4,
     "source_addresses": [],
     "to_interface": "",
     "to_routing_instance": "",

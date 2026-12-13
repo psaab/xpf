@@ -876,6 +876,11 @@ var builderTierAxisExemptions6812 = mergeAxisExemptions6812(
 		"Snapshot.DeterministicMode", "Snapshot.DeterministicBlockSize",
 		"Snapshot.DeterministicBlocksPerIP", "Snapshot.DeterministicHostBase",
 		"Snapshot.DeterministicHostCount",
+		"Snapshot.PoolExcludeAddresses.nil", "Snapshot.PoolExcludeAddresses.len",
+		"Snapshot.PoolExcludeAddresses.all", "Snapshot.PoolExcludeAddresses[0]",
+		"Snapshot.PoolRoutingInstance", "Snapshot.PortOverloadingFactor",
+		"Snapshot.PBABlockSize", "Snapshot.PBAMaxBlocksPerHost",
+		"Snapshot.PBAActiveBlockTimeoutSecs", "Snapshot.PBABlockHoldDownSecs",
 	),
 )
 
@@ -910,6 +915,11 @@ var builderRuleSetAxisExemptions6812 = mergeAxisExemptions6812(
 		"Snapshot.DeterministicMode", "Snapshot.DeterministicBlockSize",
 		"Snapshot.DeterministicBlocksPerIP", "Snapshot.DeterministicHostBase",
 		"Snapshot.DeterministicHostCount",
+		"Snapshot.PoolExcludeAddresses.nil", "Snapshot.PoolExcludeAddresses.len",
+		"Snapshot.PoolExcludeAddresses.all", "Snapshot.PoolExcludeAddresses[0]",
+		"Snapshot.PoolRoutingInstance", "Snapshot.PortOverloadingFactor",
+		"Snapshot.PBABlockSize", "Snapshot.PBAMaxBlocksPerHost",
+		"Snapshot.PBAActiveBlockTimeoutSecs", "Snapshot.PBABlockHoldDownSecs",
 	),
 	fixtureConstantAxes6812(
 		"no rule here authors an empty `match`, so the #9874 fail-closed poison "+

@@ -71,6 +71,8 @@ var grpcConfigFuncWiring = map[string]string{
 	"PCPStatsFn":                  "SetPCPCallbacks",
 	"PCPLeasesFn":                 "SetPCPCallbacks",
 	"PCPClearFn":                  "SetPCPCallbacks",
+	"NATConsistencyFn":            "SetCGNATCallbacks",
+	"NATTestLoggingFn":            "SetCGNATCallbacks",
 	"CommitFn":                    "SetCommitFns",
 	"CommitConfirmedFn":           "SetCommitFns",
 	"ZeroizeFn":                   "SetFactoryResetFn",

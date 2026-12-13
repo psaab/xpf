@@ -245,6 +245,8 @@ var syncMsgDescriptors = []syncMsgDescriptor{
 	// #18621: peer RETH neighbor snapshot (type 54). Bounded at 512 KiB plus
 	// syncExtensionReserve headroom for forward-compatible #2170 extensions.
 	growableCap(syncMsgRethNeighbors, "RethNeighbors", maxRethNeighborSyncPayload),
+	// #19581: HA PBA dynamic port-block lease snapshot (type 55).
+	{id: syncMsgPBABlockLease, name: "PBABlockLease", encoderMax: maxSyncPayload, maxLen: maxSyncPayload},
 }
 
 var syncPayloadCapsByType = func() map[uint8]int {

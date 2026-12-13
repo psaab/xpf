@@ -166,6 +166,10 @@ type peerIncarnationState struct {
 	// its predecessor; until the first write to it, configEpochStale keeps
 	// the reservation-counter comparison (fail-closed).
 	lastSentConfigGen atomic.Uint64
+	// pbaLastRxEpoch tracks the newest PBA block-lease sync epoch accepted from
+	// this peer incarnation (#19581). Scoped to the incarnation so a peer reboot
+	// or reconnect starting from epoch 1 is accepted cleanly.
+	pbaLastRxEpoch atomic.Uint64
 }
 
 // retirePeerIncarnationLocked installs a fresh peerIncarnationState for the

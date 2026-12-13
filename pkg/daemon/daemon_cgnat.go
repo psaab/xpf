@@ -1,0 +1,452 @@
+package daemon
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/netip"
+	"strconv"
+	"time"
+
+	"github.com/psaab/xpf/pkg/cluster"
+	"github.com/psaab/xpf/pkg/config"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
+	"github.com/psaab/xpf/pkg/flowexport"
+)
+
+// CGNAT PBA HA replication, RFC 8158 attribution logging, test-logging, and
+// live consistency audit integration for the daemon (#19581).
+
+// userspaceManagerForCGNAT resolves the active userspace-dp Manager,
+// unwrapping `*LegacyDataPlaneAdapter` (published by `dpuserspace.Boot()`) as
+// well as a direct `*dpuserspace.Manager` (Seat 2 #8).
+func (d *Daemon) userspaceManagerForCGNAT() *dpuserspace.Manager {
+	if d == nil || !d.dataplaneArmed.Load() {
+		return nil
+	}
+	rt := d.dataplane()
+	if rt == nil {
+		return nil
+	}
+	if mgr, ok := rt.(*dpuserspace.Manager); ok {
+		return mgr
+	}
+	if adapter, ok := rt.(interface{ Manager() *dpuserspace.Manager }); ok {
+		return adapter.Manager()
+	}
+	return nil
+}
+
+func (d *Daemon) ensureNATAttributionExporter(cfg *config.Config) *flowexport.NATAttributionExporter {
+	d.cgnatMu.Lock()
+	defer d.cgnatMu.Unlock()
+	if d.natAttrExporter == nil {
+		hostname := ""
+		if cfg != nil && cfg.System.HostName != "" {
+			hostname = cfg.System.HostName
+		}
+		d.natAttrExporter = flowexport.NewNATAttributionExporter(
+			hostname,
+			flowexport.NATLogDefaultObservationDomainID,
+			4096,
+		)
+	}
+	return d.natAttrExporter
+}
+
+func (d *Daemon) ensureCGNATChannels() (chan []dpuserspace.PBABlockSyncWire, chan struct{}) {
+	d.cgnatMu.Lock()
+	defer d.cgnatMu.Unlock()
+	if d.pbaImportCh == nil {
+		d.pbaImportCh = make(chan []dpuserspace.PBABlockSyncWire, 1)
+	}
+	if d.pbaSyncNudgeCh == nil {
+		d.pbaSyncNudgeCh = make(chan struct{}, 1)
+	}
+	return d.pbaImportCh, d.pbaSyncNudgeCh
+}
+
+// wirePBABlockLeaseCallbacks installs the non-blocking receive callback on
+// `SessionSync` BEFORE `ss.Start()` (called from `wireSessionSyncConfigCallbacks`,
+// Seat 2 #10). Incoming lease snapshots are coalesced into `pbaImportCh` so
+// `SessionSync.receiveLoop` NEVER blocks on `Manager.mu` or helper IPC.
+func (d *Daemon) wirePBABlockLeaseCallbacks(ss *cluster.SessionSync) {
+	if d == nil || ss == nil {
+		return
+	}
+	importCh, _ := d.ensureCGNATChannels()
+	ss.OnPBABlockLeasesReceived = func(leases []dpuserspace.PBABlockSyncWire) {
+		if d.cgnatShuttingDown.Load() {
+			return
+		}
+		// Copy slice and coalesce into the 1-slot channel (newest full snapshot wins).
+		snap := make([]dpuserspace.PBABlockSyncWire, len(leases))
+		copy(snap, leases)
+		select {
+		case importCh <- snap:
+		default:
+			select {
+			case <-importCh:
+			default:
+			}
+			select {
+			case importCh <- snap:
+			default:
+			}
+		}
+	}
+}
+
+// nudgePBABlockLeaseSync requests an immediate primary->standby PBA lease push
+// (triggered on peer connect / bulk sync, Seat 2 #10).
+func (d *Daemon) nudgePBABlockLeaseSync() {
+	if d == nil || d.cgnatShuttingDown.Load() {
+		return
+	}
+	_, nudgeCh := d.ensureCGNATChannels()
+	select {
+	case nudgeCh <- struct{}{}:
+	default:
+	}
+}
+
+func collectCGNATFlowServerAddrs(cfg *config.Config) (ipfixAddrs []string, syslogAddrs []string) {
+	if cfg == nil {
+		return nil, nil
+	}
+	if cfg.ForwardingOptions.Sampling != nil {
+		for _, inst := range cfg.ForwardingOptions.Sampling.Instances {
+			if inst == nil {
+				continue
+			}
+			if inst.FamilyInet != nil {
+				for _, fs := range inst.FamilyInet.FlowServers {
+					if fs != nil && fs.Address != "" {
+						port := fs.Port
+						if port <= 0 {
+							port = 4739
+						}
+						ipfixAddrs = append(ipfixAddrs, net.JoinHostPort(fs.Address, strconv.Itoa(port)))
+					}
+				}
+			}
+			if inst.FamilyInet6 != nil {
+				for _, fs := range inst.FamilyInet6.FlowServers {
+					if fs != nil && fs.Address != "" {
+						port := fs.Port
+						if port <= 0 {
+							port = 4739
+						}
+						ipfixAddrs = append(ipfixAddrs, net.JoinHostPort(fs.Address, strconv.Itoa(port)))
+					}
+				}
+			}
+		}
+	}
+	if cfg.System.Syslog != nil {
+		for _, host := range cfg.System.Syslog.Hosts {
+			if host == nil || host.Address == "" {
+				continue
+			}
+			port := host.Port
+			if port <= 0 {
+				port = 514
+			}
+			syslogAddrs = append(syslogAddrs, net.JoinHostPort(host.Address, strconv.Itoa(port)))
+		}
+	}
+	return ipfixAddrs, syslogAddrs
+}
+
+func configHasActiveCGNATPools(cfg *config.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	for _, pool := range cfg.Security.NAT.SourcePools {
+		if pool == nil {
+			continue
+		}
+		if pool.BlockAllocation != nil || pool.PortOverloadingFactor > 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// reconcileCGNAT updates the RFC 8158 attribution exporter's collector list
+// from active flow-monitoring / syslog config (non-blocking, diff-guarded)
+// and tracks whether any CGNAT PBA/overloading pools are configured (#19581).
+func (d *Daemon) reconcileCGNAT(cfg *config.Config) {
+	if d == nil || d.cgnatShuttingDown.Load() {
+		return
+	}
+	d.cgnatActivePools.Store(configHasActiveCGNATPools(cfg))
+	exp := d.ensureNATAttributionExporter(cfg)
+	ipfixAddrs, syslogAddrs := collectCGNATFlowServerAddrs(cfg)
+	exp.SetCollectors(ipfixAddrs, syslogAddrs)
+}
+
+func (d *Daemon) startCGNATLoops(ctx context.Context) {
+	if d == nil || d.cgnatShuttingDown.Load() {
+		return
+	}
+	importCh, nudgeCh := d.ensureCGNATChannels()
+	d.cgnatMu.Lock()
+	if d.cgnatLoopCancel != nil {
+		d.cgnatMu.Unlock()
+		return
+	}
+	var cfg *config.Config
+	if d.store != nil {
+		cfg = d.store.ActiveConfig()
+	}
+	d.cgnatMu.Unlock()
+
+	exp := d.ensureNATAttributionExporter(cfg)
+	d.cgnatMu.Lock()
+	if d.cgnatLoopCancel != nil {
+		d.cgnatMu.Unlock()
+		return
+	}
+	loopCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	d.cgnatLoopCancel = cancel
+	d.cgnatLoopDone = done
+	d.cgnatMu.Unlock()
+
+	go exp.Run(loopCtx)
+	go func() {
+		defer close(done)
+		drainTicker := time.NewTicker(2 * time.Second)
+		interimTicker := time.NewTicker(5 * time.Minute)
+		syncTicker := time.NewTicker(10 * time.Second)
+		defer drainTicker.Stop()
+		defer interimTicker.Stop()
+		defer syncTicker.Stop()
+
+		for {
+			select {
+			case <-loopCtx.Done():
+				return
+			case batch := <-importCh:
+				d.applyIncomingPBABlockLeases(batch)
+			case <-nudgeCh:
+				d.syncPBABlockLeasesToPeer(true)
+			case <-drainTicker.C:
+				if d.cgnatActivePools.Load() || exp.HasCollectors() {
+					d.drainAndExportNATLogs()
+				}
+			case <-interimTicker.C:
+				if d.cgnatActivePools.Load() && exp.HasCollectors() {
+					d.emitInterimNATLogs()
+				}
+			case <-syncTicker.C:
+				d.syncPBABlockLeasesToPeer(false)
+			}
+		}
+	}()
+}
+
+func (d *Daemon) stopCGNAT() {
+	if d == nil {
+		return
+	}
+	d.cgnatShuttingDown.Store(true)
+	d.cgnatMu.Lock()
+	cancel := d.cgnatLoopCancel
+	done := d.cgnatLoopDone
+	exp := d.natAttrExporter
+	d.cgnatLoopCancel = nil
+	d.cgnatLoopDone = nil
+	d.cgnatMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	if exp != nil {
+		exp.Close()
+	}
+}
+
+func (d *Daemon) applyIncomingPBABlockLeases(leases []dpuserspace.PBABlockSyncWire) {
+	if d.cgnatShuttingDown.Load() {
+		return
+	}
+	mgr := d.userspaceManagerForCGNAT()
+	if mgr == nil {
+		return
+	}
+	if _, err := mgr.PBAImportSyncLeases(leases); err != nil {
+		slog.Debug("cgnat: import HA PBA block leases failed", "count", len(leases), "err", err)
+	}
+}
+
+func wireEventsToAttribution(events []dpuserspace.NATLogEventWire) []flowexport.NATAttributionEvent {
+	now := time.Now().UTC()
+	out := make([]flowexport.NATAttributionEvent, 0, len(events))
+	for _, w := range events {
+		subIP, _ := netip.ParseAddr(w.SubscriberIP)
+		extIP, _ := netip.ParseAddr(w.ExternalIP)
+		// Preserve real dataplane timestamp when it is wall-clock epoch ns;
+		// monotonic timestamps (< 2020-01-01) fall back to current UTC wall time.
+		ts := now
+		const minWallClockNS uint64 = 1_577_836_800_000_000_000 // 2020-01-01T00:00:00Z
+		if w.TimestampNS >= minWallClockNS {
+			ts = time.Unix(0, int64(w.TimestampNS)).UTC()
+		}
+		out = append(out, flowexport.NATAttributionEvent{
+			Kind:         w.Kind,
+			PoolName:     w.PoolName,
+			SubscriberIP: subIP,
+			ExternalIP:   extIP,
+			RoutingScope: w.RoutingScope,
+			PortLow:      w.PortLow,
+			PortHigh:     w.PortHigh,
+			Limit:        w.Limit,
+			Timestamp:    ts,
+		})
+	}
+	return out
+}
+
+func (d *Daemon) drainAndExportNATLogs() {
+	mgr := d.userspaceManagerForCGNAT()
+	if mgr == nil {
+		return
+	}
+	events, _, _, err := mgr.DrainNATLogs(512)
+	if err != nil || len(events) == 0 {
+		return
+	}
+	d.cgnatMu.Lock()
+	exp := d.natAttrExporter
+	d.cgnatMu.Unlock()
+	if exp == nil {
+		return
+	}
+	for _, ev := range wireEventsToAttribution(events) {
+		exp.Enqueue(ev)
+	}
+}
+
+func (d *Daemon) emitInterimNATLogs() {
+	mgr := d.userspaceManagerForCGNAT()
+	if mgr == nil {
+		return
+	}
+	events, _, _, err := mgr.EmitNATLogInterim()
+	if err != nil || len(events) == 0 {
+		return
+	}
+	d.cgnatMu.Lock()
+	exp := d.natAttrExporter
+	d.cgnatMu.Unlock()
+	if exp == nil {
+		return
+	}
+	for _, ev := range wireEventsToAttribution(events) {
+		exp.Enqueue(ev)
+	}
+}
+
+func (d *Daemon) syncPBABlockLeasesToPeer(forceEmpty bool) {
+	if d.cgnatShuttingDown.Load() {
+		return
+	}
+	ss := d.getSessionSync()
+	if ss == nil || !ss.PeerSupportsPBABlockLease() || !d.persistentNatLeaseGateOpen() {
+		return
+	}
+	mgr := d.userspaceManagerForCGNAT()
+	if mgr == nil {
+		return
+	}
+	leases, err := mgr.PBAExportSyncLeases()
+	if err != nil {
+		slog.Debug("cgnat: export HA PBA block leases failed", "err", err)
+		return
+	}
+	if len(leases) == 0 {
+		// Send an empty full-set flush if the previous sync carried leases (or
+		// on explicit reconnect nudge) so the standby clears stale blocks.
+		if !forceEmpty && !d.pbaLastSyncNonEmpty.Swap(false) {
+			return
+		}
+		d.pbaLastSyncNonEmpty.Store(false)
+	} else {
+		d.pbaLastSyncNonEmpty.Store(true)
+	}
+	if err := ss.QueuePBABlockLeases(leases); err != nil {
+		slog.Debug("cgnat: queue HA PBA block leases failed", "count", len(leases), "err", err)
+	}
+}
+
+// NATAttributionStats returns the live RFC 8158 attribution exporter stats
+// snapshot for Prometheus (`xpf_nat_attribution_*`, #19581 Seat 2 #13).
+func (d *Daemon) NATAttributionStats() *flowexport.NATAttributionStats {
+	if d == nil {
+		return nil
+	}
+	d.cgnatMu.Lock()
+	exp := d.natAttrExporter
+	d.cgnatMu.Unlock()
+	if exp == nil {
+		return nil
+	}
+	st := exp.Stats()
+	return &st
+}
+
+// AuditNATConsistency runs a live two-pass NAT consistency audit on the
+// userspace dataplane (`show security nat consistency`, #19581). Returns
+// `nil, nil` when the userspace dataplane is not armed/available so callers
+// report "unavailable" rather than a false `CONSISTENT` verdict (Seat 3 #2).
+func (d *Daemon) AuditNATConsistency() (*dpuserspace.NATConsistencyReportWire, error) {
+	mgr := d.userspaceManagerForCGNAT()
+	if mgr == nil {
+		return nil, nil
+	}
+	return mgr.AuditNATConsistency()
+}
+
+// TestNATLogging triggers a synthetic RFC 8158 attribution log event and
+// flushes it to all configured IPFIX and RFC 5424 syslog sinks
+// (`request security nat test-logging`, #19581).
+func (d *Daemon) TestNATLogging() (string, error) {
+	if d == nil || d.cgnatShuttingDown.Load() {
+		return "", fmt.Errorf("NAT attribution logging is shutting down")
+	}
+	var cfg *config.Config
+	if d.store != nil {
+		cfg = d.store.ActiveConfig()
+	}
+	exp := d.ensureNATAttributionExporter(cfg)
+	var events []flowexport.NATAttributionEvent
+	if mgr := d.userspaceManagerForCGNAT(); mgr != nil {
+		wire, _, _, err := mgr.EmitNATTestLog()
+		if err != nil {
+			return "", err
+		}
+		events = wireEventsToAttribution(wire)
+	}
+	if len(events) == 0 {
+		events = []flowexport.NATAttributionEvent{{
+			Kind:         "block-active",
+			PoolName:     "test-pool",
+			SubscriberIP: netip.MustParseAddr("100.64.0.1"),
+			ExternalIP:   netip.MustParseAddr("198.51.100.1"),
+			PortLow:      1024,
+			PortHigh:     1087,
+			Timestamp:    time.Now().UTC(),
+		}}
+	}
+	ipfixSent, syslogSent := exp.FlushBatch(events)
+	return fmt.Sprintf("Emitted %d NAT attribution test event(s) (IPFIX datagrams: %d, syslog records: %d)",
+		len(events), ipfixSent, syslogSent), nil
+}

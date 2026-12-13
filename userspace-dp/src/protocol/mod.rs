@@ -32,6 +32,7 @@
 //! callers and `use protocol::*;` in `main.rs` keep working unchanged.
 
 mod binding;
+mod cgnat;
 mod control;
 mod cos;
 mod forwarding_groups;
@@ -64,6 +65,7 @@ mod tests;
 mod unsafe_ratchet_16187;
 
 pub(crate) use binding::*;
+pub(crate) use cgnat::*;
 pub(crate) use session_export::*;
 pub(crate) use control::*;
 pub(crate) use cos::*;

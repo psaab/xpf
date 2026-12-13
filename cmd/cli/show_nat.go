@@ -157,6 +157,11 @@ func (c *ctl) handleShowNAT(args []string) error {
 			return c.showCommand("show security nat pcp statistics")
 		}
 		return fmt.Errorf("usage: show security nat pcp [mappings|statistics]")
+	case "consistency":
+		if len(args) > 1 {
+			return fmt.Errorf("usage: show security nat consistency")
+		}
+		return c.showCommand("show security nat consistency")
 	default:
 		return fmt.Errorf("unknown show security nat target: %s", args[0])
 	}
@@ -276,6 +281,11 @@ func (c *ctl) showNATSourceSummary() error {
 		if line := remoteNATNotInstalledLine(p.NotInstalled, p.NotInstalledReason); line != "" {
 			fmt.Println(line)
 		}
+	}
+	// #19581: render CGNAT PBA / per-subscriber quota summary when supported by
+	// the daemon (older daemons that don't expose this topic are skipped cleanly).
+	if cgnatResp, cgnatErr := c.client.ShowText(c.ctx(), &pb.ShowTextRequest{Topic: "nat-source-cgnat-summary"}); cgnatErr == nil && cgnatResp != nil && cgnatResp.Output != "" {
+		fmt.Print(cgnatResp.Output)
 	}
 	if len(resp.RuleSetSessions) > 0 {
 		fmt.Println()

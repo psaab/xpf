@@ -865,6 +865,8 @@ func syncMsgName(t uint8) string {
 		return "dhcp_lease_v6_chunk"
 	case syncMsgRethNeighbors:
 		return "reth_neighbors"
+	case syncMsgPBABlockLease:
+		return "pba_block_lease"
 	case syncMsgFailover:
 		return "failover"
 	case syncMsgFailoverAck:

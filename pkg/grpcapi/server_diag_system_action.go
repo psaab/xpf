@@ -963,6 +963,8 @@ func (s *Server) SystemAction(ctx context.Context, req *pb.SystemActionRequest) 
 
 	case "clear-nat-pcp":
 		return s.clearNATPCPAction(req.GetTarget())
+	case "nat-test-logging":
+		return s.natTestLoggingAction()
 
 	case "clear-persistent-nat":
 		// Resolve the live dataplane once so the clear and the mirror update

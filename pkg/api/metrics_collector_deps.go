@@ -107,6 +107,7 @@ type collectorDeps struct {
 	ddnsStatsFn                          func() *dhcpserver.DDNSStats
 	surfaceAStatsFn                      func() *ddns.SurfaceAStats
 	pcpStatsFn                           func() *pcp.Stats
+	natAttributionStatsFn                func() *flowexport.NATAttributionStats
 	flowCollectorHealthFn                func() []flowexport.ExporterCollectorHealth
 	flowExportBatchStatsFn               func() []flowexport.ExporterBatchStats
 	flowExportSamplingStatsFn            func() []flowexport.SamplingStatsSnapshot
@@ -208,6 +209,7 @@ func collectorDepsFromServer(srv *Server) collectorDeps {
 		ddnsStatsFn:                          srv.ddnsStatsFn,
 		surfaceAStatsFn:                      srv.surfaceAStatsFn,
 		pcpStatsFn:                           srv.pcpStatsFn,
+		natAttributionStatsFn:                srv.natAttributionStatsFn,
 		flowCollectorHealthFn:                srv.flowCollectorHealthFn,
 		flowExportBatchStatsFn:               srv.flowExportBatchStatsFn,
 		flowExportSamplingStatsFn:            srv.flowExportSamplingStatsFn,

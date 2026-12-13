@@ -2457,7 +2457,8 @@ fn ipsec_destination_claimed_local(
         crate::afxdp::poll_descriptor::PreroutingDnatVerdictForStage11::None => true,
         crate::afxdp::poll_descriptor::PreroutingDnatVerdictForStage11::Static(..)
         | crate::afxdp::poll_descriptor::PreroutingDnatVerdictForStage11::Persistent(..)
-        | crate::afxdp::poll_descriptor::PreroutingDnatVerdictForStage11::Dynamic(..) => {
+        | crate::afxdp::poll_descriptor::PreroutingDnatVerdictForStage11::Dynamic(..)
+        | crate::afxdp::poll_descriptor::PreroutingDnatVerdictForStage11::Hairpin(..) => {
             verdict.translates_to_self(forwarding)
         }
         crate::afxdp::poll_descriptor::PreroutingDnatVerdictForStage11::Poisoned(_)

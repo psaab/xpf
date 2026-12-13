@@ -239,7 +239,8 @@ fn production_claim_17197(
         PreroutingDnatVerdict::None => true,
         PreroutingDnatVerdict::Static(..)
         | PreroutingDnatVerdict::Persistent(..)
-        | PreroutingDnatVerdict::Dynamic(..) => verdict.translates_to_self(forwarding),
+        | PreroutingDnatVerdict::Dynamic(..)
+        | PreroutingDnatVerdict::Hairpin(..) => verdict.translates_to_self(forwarding),
         PreroutingDnatVerdict::Poisoned(_) | PreroutingDnatVerdict::Denied => false,
     }
 }

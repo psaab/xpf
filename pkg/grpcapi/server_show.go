@@ -354,6 +354,14 @@ func (s *Server) showText(ctx context.Context, req *pb.ShowTextRequest) (*pb.Sho
 		s.showNATPCP(cfg, &buf, "mappings")
 	case "nat-pcp-statistics":
 		s.showNATPCP(cfg, &buf, "statistics")
+	case "nat-consistency":
+		if err := s.showNATConsistency(&buf); err != nil {
+			return nil, err
+		}
+	case "nat-source-cgnat-summary":
+		if err := s.showNATSourceCGNATSummary(&buf); err != nil {
+			return nil, err
+		}
 
 	case "persistent-nat":
 		// #1043 Phase 3: case body extracted to server_show_nat.go

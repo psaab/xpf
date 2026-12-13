@@ -1422,7 +1422,7 @@ func validateSourceNATPoolStrict(cfg *Config) error {
 				name, low, high)
 		}
 	}
-	return nil
+	return validateSourceNATCGNATStrict(cfg)
 }
 
 // validateSourceNATDeterministicStrict validates deterministic source-pool
@@ -1485,6 +1485,11 @@ func validateSourceNATDeterministicStrict(cfg *Config) error {
 		// gate — they build no deterministic block at runtime.
 		ipv6Subscriber := bits == 128
 		poolHosts := SourceNATPoolDeterministicV4AddressCount(pool, ipv6Subscriber)
+		if excl := sourceNATPoolExcludedV4Hosts(pool); excl >= poolHosts {
+			poolHosts = 0
+		} else {
+			poolHosts -= excl
+		}
 		totalBlocks := uint64(math.MaxUint64)
 		if poolHosts <= math.MaxUint64/uint64(blocksPerIP) {
 			totalBlocks = poolHosts * uint64(blocksPerIP)

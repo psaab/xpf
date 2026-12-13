@@ -61,6 +61,11 @@ func (c *CLI) handleShowNAT(args []string) error {
 		return c.showNPTv6(cfg)
 	case "pcp":
 		return c.showNATPCP(cfg, args[1:])
+	case "consistency":
+		if len(args) > 1 {
+			return fmt.Errorf("usage: show security nat consistency")
+		}
+		return c.showNATConsistency()
 	default:
 		return fmt.Errorf("unknown show security nat target: %s", args[0])
 	}
@@ -300,6 +305,7 @@ func (c *CLI) showNATSourceSummary(cfg *config.Config) error {
 	// Count active SNAT translations and per-rule-set sessions
 	totalSNAT := 0
 	rsSessions := make(map[ruleSetKey]int)
+	var poolOcc map[string]dpuserspace.SourceNATPoolStatus
 	if c.dp != nil && c.dp.IsLoaded() {
 		cr := c.applyResult()
 		// Build reverse zone ID map
@@ -314,12 +320,12 @@ func (c *CLI) showNATSourceSummary(cfg *config.Config) error {
 			// and nothing has advanced it since #1476 deleted the eBPF
 			// pipeline, so reading it reported a random number as used ports.
 			// See `userspace.SourceNATPoolOccupancy`.
-			occ := c.sourceNATPoolOccupancy()
+			poolOcc = c.sourceNATPoolOccupancy()
 			for i := range pools {
 				if pools[i].isIface {
 					continue
 				}
-				if rp, ok := occ[pools[i].name]; ok {
+				if rp, ok := poolOcc[pools[i].name]; ok {
 					pools[i].used = int(rp.UsedPorts)
 					pools[i].usedKnown = true
 				}
@@ -465,6 +471,7 @@ func (c *CLI) showNATSourceSummary(cfg *config.Config) error {
 			fmt.Println(natNotInstalledLine(poolDisarm, true))
 		}
 	}
+	c.printNATSourceCGNATSummary(poolOcc)
 
 	// Per-rule-set session counts
 	showZonePairs := len(rsSessions) > 0

@@ -1652,20 +1652,33 @@ type NATPool struct {
 	// marker, never serialized.
 	PortNoRandomAllocationAuthored bool `json:"-"`
 	// PortOverloadingFactor records the source-pool `port-overloading-factor
-	// <n>` knob (#4291). Junos scales the number of concurrent translations a
-	// single pool address may serve. xpf accepts and records it but does NOT
-	// enforce it — the SNAT allocator has no factor-scaled port budget — so an
-	// accept-with-advisory (ValidateConfig) surfaces the accepted-but-inert
-	// state. 0 = not configured. Enforcement is a userspace-dp SNAT-allocator
-	// follow-up.
+	// <n>` knob (#4291, enforced in userspace-dp since #19581). Scales the
+	// concurrent translations a single external port may serve across distinct
+	// remote endpoints (1..32; 0 = unset/default).
 	PortOverloadingFactor int
 	// RoutingInstance records the source / destination NAT pool `routing-
-	// instance <ri>` translation-TARGET routing instance (#4292). Accepted +
-	// recorded for the advisory; not enforced (the dataplane does not route the
-	// post-translation packet against a non-ingress table). "" = unset.
+	// instance <ri>` translation-TARGET routing instance (#4292; enforced for
+	// source pools in userspace-dp since #19581). "" = unset.
 	RoutingInstance string
-	PersistentNAT   *PersistentNATConfig
-	Deterministic   *DeterministicNATConfig
+	// ExcludeAddresses records prefixes/addresses excluded from a source NAT
+	// pool (`exclude <prefix>` or `address ... exclude <prefix>`, #19581).
+	ExcludeAddresses []string `json:",omitempty"`
+	PersistentNAT    *PersistentNATConfig
+	Deterministic    *DeterministicNATConfig
+	// BlockAllocation configures dynamic Port Block Allocation (PBA, RFC 6888)
+	// under `security nat source pool <name> port block-allocation` (#19581).
+	BlockAllocation *PortBlockAllocationConfig `json:",omitempty"`
+}
+
+// PortBlockAllocationConfig configures dynamic Port Block Allocation (PBA,
+// RFC 6888) on a source NAT pool (#19581).
+type PortBlockAllocationConfig struct {
+	BlockSize             int    `json:",omitempty"` // ports per block (default 64)
+	MaximumBlocksPerHost  int    `json:",omitempty"` // max concurrent blocks per subscriber (default 8)
+	ActiveBlockTimeout    int    `json:",omitempty"` // active/idle block recycling timeout in seconds (0 = disabled)
+	BlockHoldDown         int    `json:",omitempty"` // quarantine seconds before reassigning a released block (default 120)
+	BlockHoldDownExplicit bool   `json:"-"`          // distinguishes explicit 0 from unset default
+	InvalidSpec           string `json:"-"`          // first non-numeric or out-of-range block-allocation leaf (#19581)
 }
 
 // PersistentNATPermit selects the remote-endpoint scope of a persistent

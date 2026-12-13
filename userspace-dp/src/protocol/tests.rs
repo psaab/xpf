@@ -4184,6 +4184,110 @@ fn wire_invariant_default_specimens() {
                 max_punt_drain: 256,
             }),
             bridge_domain: Some("bd-19575".into()),
+            pba_sync_import: vec![PbaBlockSyncWire {
+                pool_name: "cgnat-pba".into(),
+                subscriber_ip: "100.64.0.10".into(),
+                routing_scope: 0,
+                external_ip: "203.0.113.10".into(),
+                port_low: 1024,
+                port_high: 1087,
+                generation: 1,
+                remaining_active_ns: 300_000_000_000,
+                remaining_hold_down_ns: 0,
+                state: 1,
+            }],
+            pba_sync_cursor: 1,
+            pba_sync_limit: 512,
+            nat_log_drain_max: 256,
+            ..Default::default()
+        }),
+    );
+    s.insert(
+        "pba_block_sync_wire".into(),
+        dump(&PbaBlockSyncWire {
+            pool_name: "cgnat-pba".into(),
+            subscriber_ip: "100.64.0.10".into(),
+            routing_scope: 0,
+            external_ip: "203.0.113.10".into(),
+            port_low: 1024,
+            port_high: 1087,
+            generation: 1,
+            remaining_active_ns: 300_000_000_000,
+            remaining_hold_down_ns: 0,
+            state: 1,
+        }),
+    );
+    s.insert(
+        "nat_log_event_wire".into(),
+        dump(&NatLogEventWire {
+            kind: "block-alloc".into(),
+            pool_name: "cgnat-pba".into(),
+            subscriber_ip: "100.64.0.10".into(),
+            external_ip: "203.0.113.10".into(),
+            routing_scope: 0,
+            port_low: 1024,
+            port_high: 1087,
+            limit: 8,
+            timestamp_ns: 1_000_000_000,
+        }),
+    );
+    s.insert(
+        "nat_consistency_violation_wire".into(),
+        dump(&NatConsistencyViolationWire {
+            check: "pba-grid-owned-drift".into(),
+            pool_name: "cgnat-pba".into(),
+            detail: "example violation".into(),
+        }),
+    );
+    s.insert(
+        "nat_consistency_report_wire".into(),
+        dump(&NatConsistencyReportWire {
+            consistent: false,
+            pools_audited: 1,
+            active_sessions: 10,
+            allocated_ports: 10,
+            active_pba_blocks: 1,
+            quarantined_blocks: 0,
+            pcp_pins: 0,
+            transient_findings: 0,
+            violations: vec![NatConsistencyViolationWire {
+                check: "pba-grid-owned-drift".into(),
+                pool_name: "cgnat-pba".into(),
+                detail: "example violation".into(),
+            }],
+        }),
+    );
+    s.insert(
+        "source_nat_rule_snapshot_populated".into(),
+        dump(&SourceNATRuleSnapshot {
+            pool_name: "cgnat-pba".into(),
+            pool_addresses: vec!["203.0.113.0/28".into()],
+            pool_exclude_addresses: vec!["203.0.113.0/32".into()],
+            pool_routing_instance: "vrf-wan".into(),
+            port_overloading_factor: 4,
+            pba_block_size: 64,
+            pba_max_blocks_per_host: 8,
+            pba_active_block_timeout_secs: 300,
+            pba_block_hold_down_secs: 120,
+            ..Default::default()
+        }),
+    );
+    s.insert(
+        "source_nat_pool_status_populated".into(),
+        dump(&SourceNatPoolStatus {
+            pool_name: "cgnat-pba".into(),
+            pba_enabled: true,
+            pba_block_size: 64,
+            pba_active_blocks: 4,
+            pba_quarantined_blocks: 1,
+            pba_subscribers: 3,
+            pba_block_allocs_total: 10,
+            pba_block_frees_total: 6,
+            pba_grid_exhaustions_total: 1,
+            subscriber_quota_hits_total: 2,
+            hairpin_hits_total: 5,
+            natlog_events_emitted_total: 18,
+            natlog_events_dropped_total: 1,
             ..Default::default()
         }),
     );
@@ -4457,6 +4561,45 @@ fn wire_invariant_default_specimens() {
             bridge_macs: vec![populated_l2_mac_entry.clone()],
             cleared_bridge_macs: 3,
             bridge_domains: vec![populated_l2_bd_status.clone()],
+            pba_sync_leases: vec![PbaBlockSyncWire {
+                pool_name: "cgnat-pba".into(),
+                subscriber_ip: "100.64.0.10".into(),
+                routing_scope: 0,
+                external_ip: "203.0.113.10".into(),
+                port_low: 1024,
+                port_high: 1087,
+                generation: 1,
+                remaining_active_ns: 300_000_000_000,
+                remaining_hold_down_ns: 0,
+                state: 1,
+            }],
+            pba_sync_more: true,
+            pba_sync_next_cursor: 2,
+            pba_sync_imported: 1,
+            nat_log_events: vec![NatLogEventWire {
+                kind: "block-alloc".into(),
+                pool_name: "cgnat-pba".into(),
+                subscriber_ip: "100.64.0.10".into(),
+                external_ip: "203.0.113.10".into(),
+                routing_scope: 0,
+                port_low: 1024,
+                port_high: 1087,
+                limit: 8,
+                timestamp_ns: 1_000_000_000,
+            }],
+            nat_log_emitted: 1,
+            nat_log_dropped: 1,
+            nat_consistency: Some(NatConsistencyReportWire {
+                consistent: true,
+                pools_audited: 1,
+                active_sessions: 10,
+                allocated_ports: 10,
+                active_pba_blocks: 1,
+                quarantined_blocks: 0,
+                pcp_pins: 0,
+                transient_findings: 0,
+                violations: vec![],
+            }),
             ..Default::default()
         }),
     );

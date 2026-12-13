@@ -26,6 +26,7 @@ import (
 	"github.com/psaab/xpf/pkg/clusterfailover"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/configstore"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	ddnspkg "github.com/psaab/xpf/pkg/ddns"
 	"github.com/psaab/xpf/pkg/dhcp"
 	"github.com/psaab/xpf/pkg/dhcpserver"
@@ -180,11 +181,13 @@ type Config struct {
 	// for `show interfaces rates [1s|1m]`.
 	RatesFn func(window time.Duration, iface string) RatesSnapshot
 	// #19582: RFC 6887 PCP v2 server callbacks for remote CLI ShowText & SystemAction.
-	PCPStatsFn  func() *pcp.Stats
-	PCPLeasesFn func() []pcp.LeaseInfo
-	PCPClearFn  func(netip.Addr) int
-	LBStateFn   func() lb.StateSnapshot // #19580
-	LBAgentsFn  func() []lb.AgentInfo   // #19580
+	PCPStatsFn       func() *pcp.Stats
+	PCPLeasesFn      func() []pcp.LeaseInfo
+	PCPClearFn       func(netip.Addr) int
+	LBStateFn        func() lb.StateSnapshot // #19580
+	LBAgentsFn       func() []lb.AgentInfo   // #19580
+	NATConsistencyFn func() (*dpuserspace.NATConsistencyReportWire, error)
+	NATTestLoggingFn func() (string, error)
 	// #846: atomic commit+apply callbacks. The daemon holds its
 	// apply semaphore across configstore.Commit, applyConfig, and
 	// (for gRPC) syncConfigToPeer, so two concurrent committers
@@ -295,6 +298,8 @@ type Server struct {
 	pcpStatsFn                  func() *pcp.Stats
 	pcpLeasesFn                 func() []pcp.LeaseInfo
 	pcpClearFn                  func(netip.Addr) int
+	natConsistencyFn            func() (*dpuserspace.NATConsistencyReportWire, error)
+	natTestLoggingFn            func() (string, error)
 	surfaceADDNSStatsFn         func() *ddnspkg.SurfaceAStats
 	surfaceADDNSStatusFn        func() []ddnspkg.SurfaceAStatusView
 	surfaceADDNSForceFn         func(force bool) (bool, string)
@@ -478,6 +483,8 @@ func NewServer(addr string, cfg Config) *Server {
 		pcpStatsFn:                  cfg.PCPStatsFn,
 		pcpLeasesFn:                 cfg.PCPLeasesFn,
 		pcpClearFn:                  cfg.PCPClearFn,
+		natConsistencyFn:            cfg.NATConsistencyFn,
+		natTestLoggingFn:            cfg.NATTestLoggingFn,
 		surfaceADDNSStatsFn:         cfg.SurfaceADDNSStatsFn,
 		surfaceADDNSStatusFn:        cfg.SurfaceADDNSStatusFn,
 		surfaceADDNSForceFn:         cfg.SurfaceADDNSForceFn,

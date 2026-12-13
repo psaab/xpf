@@ -268,6 +268,24 @@ type xpfCollector struct {
 	natPCPActiveLeases     *prometheus.Desc
 	natPCPEpochSeconds     *prometheus.Desc
 
+	// #19581: CGNAT PBA, per-subscriber quota, hairpin, and attribution log metrics
+	userspaceSNATPoolPBAActiveBlocks          *prometheus.Desc
+	userspaceSNATPoolPBAQuarantinedBlocks     *prometheus.Desc
+	userspaceSNATPoolPBASubscribers           *prometheus.Desc
+	userspaceSNATPoolPBABlockAllocsTotal      *prometheus.Desc
+	userspaceSNATPoolPBABlockFreesTotal       *prometheus.Desc
+	userspaceSNATPoolPBAGridExhaustionsTotal  *prometheus.Desc
+	userspaceSNATPoolSubscriberQuotaHitsTotal *prometheus.Desc
+	userspaceSNATPoolHairpinHitsTotal         *prometheus.Desc
+	userspaceSNATPoolNATLogEventsEmittedTotal *prometheus.Desc
+	userspaceSNATPoolNATLogEventsDroppedTotal *prometheus.Desc
+
+	// #19581: RFC 8158 CGNAT attribution exporter stats (daemon-side sink metrics)
+	natAttributionEventsDroppedTotal    *prometheus.Desc
+	natAttributionIPFIXPacketsSentTotal *prometheus.Desc
+	natAttributionSyslogSentTotal       *prometheus.Desc
+	natAttributionSendFailuresTotal     *prometheus.Desc
+
 	// DHCP lease gauge
 	dhcpLeasesActive *prometheus.Desc
 
@@ -1888,6 +1906,7 @@ func (c *xpfCollector) collectContext(ctx context.Context, ch chan<- prometheus.
 	c.collectDDNSMetrics(ch)
 	c.collectSurfaceADDNSMetrics(ch)
 	c.collectPCPMetrics(ch)
+	c.collectNATAttributionMetrics(ch)
 	c.collectSystemMetrics(ch)
 	c.collectClusterRGMemberShimDebt(ch)
 	c.collectClusterGARPBurstErrors(ch)

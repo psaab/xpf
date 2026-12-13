@@ -162,6 +162,12 @@ func buildSourceNATSnapshotsWithFeeds(cfg *config.Config, natCounterIDs map[stri
 			var detMode uint8
 			var detBlockSize, detBlocksPerIP uint16
 			var detHostBase, detHostCount uint32
+			// #19581: CGNAT dynamic PBA, pool exclude, cross-VRF, and overloading factor.
+			var poolExcludeAddresses []string
+			var poolRoutingInstance string
+			var portOverloadingFactor uint16
+			var pbaBlockSize, pbaMaxBlocksPerHost uint16
+			var pbaActiveBlockTimeoutSecs, pbaBlockHoldDownSecs uint32
 			if rule.Then.PoolName != "" {
 				pool, ok := cfg.Security.NAT.SourcePools[rule.Then.PoolName]
 				if !ok || pool == nil {
@@ -262,6 +268,49 @@ func buildSourceNATSnapshotsWithFeeds(cfg *config.Config, natCounterIDs map[stri
 					if !poolUnusable {
 						detMode, detBlockSize, detBlocksPerIP, detHostBase, detHostCount =
 							deterministicSourceNATFields(pool, portLow, portHigh)
+						if len(pool.ExcludeAddresses) > 0 {
+							poolExcludeAddresses = append([]string(nil), pool.ExcludeAddresses...)
+						}
+						if pool.RoutingInstance != "" {
+							poolRoutingInstance = config.NATRoutingInstanceScopeWire(cfg, pool.RoutingInstance, false)
+						}
+						if pool.PortOverloadingFactor > 0 && pool.PortOverloadingFactor <= 65535 {
+							portOverloadingFactor = uint16(pool.PortOverloadingFactor)
+						}
+						if pool.BlockAllocation != nil && detMode == 0 && !poolNoTranslation {
+							bs := pool.BlockAllocation.BlockSize
+							if bs <= 0 {
+								bs = config.DefaultPBABlockSize
+							}
+							if bs > 65535 {
+								bs = 65535
+							}
+							pbaBlockSize = uint16(bs)
+							mb := pool.BlockAllocation.MaximumBlocksPerHost
+							if mb <= 0 {
+								mb = config.DefaultPBAMaxBlocksPerHost
+							}
+							if mb > 65535 {
+								mb = 65535
+							}
+							pbaMaxBlocksPerHost = uint16(mb)
+							if pool.BlockAllocation.ActiveBlockTimeout > 0 {
+								t := pool.BlockAllocation.ActiveBlockTimeout
+								if t > config.MaxPBABlockTimeoutSeconds {
+									t = config.MaxPBABlockTimeoutSeconds
+								}
+								pbaActiveBlockTimeoutSecs = uint32(t)
+							}
+							if pool.BlockAllocation.BlockHoldDown > 0 {
+								h := pool.BlockAllocation.BlockHoldDown
+								if h > config.MaxPBABlockTimeoutSeconds {
+									h = config.MaxPBABlockTimeoutSeconds
+								}
+								pbaBlockHoldDownSecs = uint32(h)
+							} else if !pool.BlockAllocation.BlockHoldDownExplicit {
+								pbaBlockHoldDownSecs = config.DefaultPBABlockHoldDown
+							}
+						}
 					}
 				}
 			}
@@ -349,7 +398,14 @@ func buildSourceNATSnapshotsWithFeeds(cfg *config.Config, natCounterIDs map[stri
 				DeterministicHostCount:           detHostCount,
 				CounterID:                        natCounterID(natCounterIDs, dataplane.NATCounterTypeSource, rs.Name, rule.Name),
 				// #9874: the fail-closed poison for an empty authored match.
-				LenientMatchDropped: lenientMatchDropped,
+				LenientMatchDropped:       lenientMatchDropped,
+				PoolExcludeAddresses:      poolExcludeAddresses,
+				PoolRoutingInstance:       poolRoutingInstance,
+				PortOverloadingFactor:     portOverloadingFactor,
+				PBABlockSize:              pbaBlockSize,
+				PBAMaxBlocksPerHost:       pbaMaxBlocksPerHost,
+				PBAActiveBlockTimeoutSecs: pbaActiveBlockTimeoutSecs,
+				PBABlockHoldDownSecs:      pbaBlockHoldDownSecs,
 			})
 		}
 	}
