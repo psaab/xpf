@@ -172,119 +172,8 @@ use ct_slice::{PendingNeighTimer, ct_slice_needed, run_ct_slice, run_pending_nei
 #[path = "tests.rs"]
 mod tests;
 
-// #13075: `flush_drained_session_deltas!` as a plain fn (it was a
-// loop-local `macro_rules!` inside `worker_loop`; extracted fns in
-// housekeeping.rs / export_slice.rs cannot name a loop-local macro, and
-// the loop's own remaining call sites use this fn directly — one flush
-// path, including the #2874 delta-loss latch, not two). The #2669
-// rationale stands: the drain already popped the deltas off the ring
-// PERMANENTLY, so the flush MUST run regardless of whether a binding
-// exists; only the per-binding RPC fallback push is gated on a binding.
-// When `bindings` is empty we synthesize a binding identity (labels
-// only — no XSK) and fall back to the loop-cached map fds (which are
-// `-1`, making the live session-map delete a harmless EBADF no-op).
-#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
-fn flush_session_deltas_loop(
-    sessions: &mut crate::session::SessionTable,
-    bindings: &mut [BindingWorker],
-    session_map: crate::afxdp::bpf_map::SteeringMap<'_>,
-    conntrack_v4_fd: c_int,
-    conntrack_v6_fd: c_int,
-    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
-    shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
-    shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
-    shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
-    recent_session_deltas: &Arc<Mutex<VecDeque<crate::protocol::SessionDeltaInfo>>>,
-    peer_worker_commands: &[Arc<WorkerCommandQueue>],
-    worker_commands_by_id: &std::collections::BTreeMap<u32, Arc<WorkerCommandQueue>>,
-    event_stream: &Option<crate::event_stream::EventStreamWorkerHandle>,
-    forwarding: &ForwardingState,
-    shared_runtime: &RuntimeViewReader,
-    worker_lossless_wedged: &mut bool,
-    // #18780: the per-drain-cycle bulk (LossResync) latch; see
-    // `flush_session_deltas`.
-    bulk_lossless_wedged: &mut bool,
-    // #19045: the per-iteration total lossless-wait deadline shared by both
-    // incremental and bulk pushes (including slow-drain successes).
-    lossless_wait_deadline: &mut Option<std::time::Instant>,
-    // #19225: worker-loop monotonic timestamp for cross-iteration incremental
-    // probe-first / quiet-window pacing while a connected stream is stalled.
-    loop_now_ns: u64,
-    worker_id: u32,
-    deltas: &[SessionDelta],
-) {
-    // #19047: zero-alloc when empty; populated only if a retiring Close evicts
-    // a same-id local row that re-materialized while the Close waited across RX.
-    let mut deleted_local_keys: Vec<SessionKey> = Vec::new();
-    let event_stream_out_of_sync = match bindings.first() {
-        Some(binding) => {
-            let ident = binding.identity();
-            flush_session_deltas_with_local_invalidations(
-                &ident,
-                Some(&binding.live),
-                binding.bpf_maps.session_map.handle(),
-                conntrack_v4_fd,
-                conntrack_v6_fd,
-                deltas,
-                shared_sessions,
-                shared_nat_sessions,
-                shared_forward_wire_sessions,
-                shared_owner_rg_indexes,
-                recent_session_deltas,
-                peer_worker_commands,
-                worker_commands_by_id,
-                event_stream,
-                forwarding,
-                shared_runtime,
-                &mut *worker_lossless_wedged,
-                &mut *bulk_lossless_wedged,
-                &mut *lossless_wait_deadline,
-                Some(loop_now_ns),
-                Some(&mut *sessions),
-                &mut deleted_local_keys,
-            )
-        }
-        None => {
-            let ident = BindingIdentity {
-                slot: 0,
-                queue_id: 0,
-                worker_id,
-                interface: Arc::<str>::from(""),
-                ifindex: -1,
-            };
-            flush_session_deltas_with_local_invalidations(
-                &ident,
-                None,
-                session_map,
-                conntrack_v4_fd,
-                conntrack_v6_fd,
-                deltas,
-                shared_sessions,
-                shared_nat_sessions,
-                shared_forward_wire_sessions,
-                shared_owner_rg_indexes,
-                recent_session_deltas,
-                peer_worker_commands,
-                worker_commands_by_id,
-                event_stream,
-                forwarding,
-                shared_runtime,
-                &mut *worker_lossless_wedged,
-                &mut *bulk_lossless_wedged,
-                &mut *lossless_wait_deadline,
-                Some(loop_now_ns),
-                Some(&mut *sessions),
-                &mut deleted_local_keys,
-            )
-        }
-    };
-    if !deleted_local_keys.is_empty() {
-        invalidate_flow_cache_slots_for_deleted_sessions(bindings, &deleted_local_keys);
-    }
-    if event_stream_out_of_sync {
-        sessions.set_delta_loss();
-    }
-}
+// #13075/#18714: `flush_session_deltas_loop` lives in `reconcile.rs` and is
+// re-exported above via `pub(in crate::afxdp) use reconcile::*;`.
 
 /// #19032: advance a worker's monotonic RX-poll progress epoch, skipping 0 on
 /// wrap so 0 stays reserved for "never reached the binding sweep yet".
@@ -649,6 +538,11 @@ pub(crate) fn worker_loop(
     let mut last_heartbeat_store_ns: u64 = wr_last_loop_ns;
     heartbeat.store(last_heartbeat_store_ns, Ordering::Relaxed);
     let mut loop_now_ns: u64 = wr_last_loop_ns;
+    // #18714: carry the end-of-tick monotonic timestamp across direct
+    // non-blocking edges (active loop and early continues) so the next tick
+    // avoids a redundant back-to-back vDSO `clock_gettime`. Always cleared on
+    // `IdleBlock` sleeps/polls and skipped `reuse_clock` passes.
+    let mut cached_next_loop_now_ns: Option<u64> = None;
     let mut force_fresh_clock = true;
     while !stop.load(Ordering::Relaxed) {
         let reuse_clock = !force_fresh_clock
@@ -656,7 +550,11 @@ pub(crate) fn worker_loop(
             && idle_iters > 0
             && (idle_iters & 7) != 0;
         if !reuse_clock {
-            loop_now_ns = monotonic_nanos();
+            loop_now_ns = cached_next_loop_now_ns
+                .take()
+                .unwrap_or_else(monotonic_nanos);
+        } else {
+            cached_next_loop_now_ns = None;
         }
         force_fresh_clock = false;
         // #5468: reset the per-drain-cycle aggregate lossless-wedge latch. It is
@@ -1428,6 +1326,11 @@ pub(crate) fn worker_loop(
                 &mut close_permit_barrier,
                 &mut |s, b, w, d| flush_deltas(forwarding.as_ref(), s, b, w, d),
             ) {
+                if !reuse_clock {
+                    let tick_end = monotonic_nanos();
+                    wr_counters.record_tick_phases(tick_end.saturating_sub(loop_now_ns), 0, 0);
+                    cached_next_loop_now_ns = Some(tick_end);
+                }
                 force_fresh_clock = true;
                 continue;
             }
@@ -1515,6 +1418,10 @@ pub(crate) fn worker_loop(
         } else {
             poll_start
         };
+        // #18714: per-phase poll-tick timing (active / fresh-clock ticks only;
+        // skipped on idle-spin `reuse_clock` passes). Plain worker-local u64
+        // accumulation; published at the existing ~1 Hz cadence.
+        let tick_t_before_poll = if !reuse_clock { monotonic_nanos() } else { 0 };
         for _ in 0..num_bindings {
             // #18560: a binding with parked packets runs a held pass first,
             // which takes no injected packet; leave it for the next binding.
@@ -1591,6 +1498,7 @@ pub(crate) fn worker_loop(
                 idx = 0;
             }
         }
+        let tick_t_after_poll = if !reuse_clock { monotonic_nanos() } else { 0 };
         prev_iter_real_work = did_real_work;
         // #19032: publish RX-poll progress after the binding sweep runs (even
         // when 0 packets arrived). Any tick that `continue`d before the sweep
@@ -1686,6 +1594,15 @@ pub(crate) fn worker_loop(
                 &mut worker_lossless_wedged,
                 &mut |s, b, w, d| flush_deltas(forwarding.as_ref(), s, b, w, d),
             ) {
+                if !reuse_clock {
+                    let tick_t_after_post_poll = monotonic_nanos();
+                    wr_counters.record_tick_phases(
+                        tick_t_before_poll.saturating_sub(loop_now_ns),
+                        tick_t_after_poll.saturating_sub(tick_t_before_poll),
+                        tick_t_after_post_poll.saturating_sub(tick_t_after_poll),
+                    );
+                    cached_next_loop_now_ns = Some(tick_t_after_post_poll);
+                }
                 force_fresh_clock = true;
                 continue;
             }
@@ -1717,6 +1634,15 @@ pub(crate) fn worker_loop(
                 export_did_work_tick = true;
             }
             if skip_export_tick {
+                if !reuse_clock {
+                    let tick_t_after_post_poll = monotonic_nanos();
+                    wr_counters.record_tick_phases(
+                        tick_t_before_poll.saturating_sub(loop_now_ns),
+                        tick_t_after_poll.saturating_sub(tick_t_before_poll),
+                        tick_t_after_post_poll.saturating_sub(tick_t_after_poll),
+                    );
+                    cached_next_loop_now_ns = Some(tick_t_after_post_poll);
+                }
                 force_fresh_clock = true;
                 continue;
             }
@@ -1895,6 +1821,15 @@ pub(crate) fn worker_loop(
             has_active_tx_or_cos,
             export_did_work_tick,
         );
+        if !reuse_clock {
+            let tick_t_after_post_poll = monotonic_nanos();
+            wr_counters.record_tick_phases(
+                tick_t_before_poll.saturating_sub(loop_now_ns),
+                tick_t_after_poll.saturating_sub(tick_t_before_poll),
+                tick_t_after_post_poll.saturating_sub(tick_t_after_poll),
+            );
+            cached_next_loop_now_ns = Some(tick_t_after_post_poll);
+        }
         if did_work && !passive_tx_only {
             idle_iters = 0;
             // #869: classify this iteration for next-loop-top accounting.
@@ -1911,6 +1846,7 @@ pub(crate) fn worker_loop(
                     std::hint::spin_loop();
                 } else {
                     wr_state = WorkerRuntimeState::IdleBlock;
+                    cached_next_loop_now_ns = None;
                     thread::sleep(Duration::from_micros(IDLE_SLEEP_US));
                     force_fresh_clock = true;
                 }
@@ -1929,6 +1865,7 @@ pub(crate) fn worker_loop(
                 } else if !interrupt_poll_fds.is_empty() {
                     kick_outstanding_tx_before_idle_poll(&mut bindings, loop_now_ns);
                     wr_state = WorkerRuntimeState::IdleBlock;
+                    cached_next_loop_now_ns = None;
                     force_fresh_clock = true;
                     for pfd in &mut interrupt_poll_fds {
                         pfd.revents = 0;
@@ -1977,6 +1914,7 @@ pass). Logged once per worker.",
                     }
                 } else {
                     wr_state = WorkerRuntimeState::IdleBlock;
+                    cached_next_loop_now_ns = None;
                     thread::sleep(Duration::from_millis(INTERRUPT_POLL_TIMEOUT_MS as u64));
                     force_fresh_clock = true;
                 }

@@ -2125,13 +2125,37 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
     // never carry this shape from admission (a local terminal outcome
     // is not installed as an SNAT session), so the decline is scoped
     // to the peer-synced family.
-    if forward_origin.is_peer_synced()
+    let peer_synced_terminal_stored = forward_origin.is_peer_synced()
         && forward_decision.resolution.egress_ifindex <= 0
         && matches!(
             forward_decision.resolution.disposition,
             ForwardingDisposition::DiscardRoute | ForwardingDisposition::ClusterTerminalHAInactive
-        )
-    {
+        );
+    // #18714: `build_synced_session_entry` stamps `NoRoute` with
+    // `egress_ifindex = 0` when a synced record carries `egress_ifindex == 0`.
+    // Decline ONLY when the sole failure would be the missing
+    // `forwarding.egress.get(&0)` lookup for plain dynamic SNAT — never for
+    // static/unknown SNAT provenance, DNAT/NAT64/NPTv6, empty SNAT rules, or a
+    // forward hit that already carries a live forwarding egress (which must be
+    // judged against that live egress below).
+    let forward_hit_has_live_egress = !metadata.is_reverse
+        && decision.resolution.egress_ifindex > 0
+        && matches!(
+            decision.resolution.disposition,
+            ForwardingDisposition::ForwardCandidate | ForwardingDisposition::MissingNeighbor
+        );
+    let peer_synced_no_route_dynamic_snat = forward_origin.is_peer_synced()
+        && forward_decision.resolution.egress_ifindex <= 0
+        && forward_decision.resolution.disposition == ForwardingDisposition::NoRoute
+        && stored_static == Some(false)
+        && forward_decision.nat.rewrite_src.is_some()
+        && forward_decision.nat.rewrite_dst.is_none()
+        && !forward_decision.nat.nat64
+        && !forward_decision.nat.nptv6
+        && !empty_dynamic_candidate
+        && !forwarding.source_nat_rules.is_empty()
+        && !forward_hit_has_live_egress;
+    if peer_synced_terminal_stored || peer_synced_no_route_dynamic_snat {
         return None;
     }
     // #16215: judge the packet's re-resolved decision, not a stored

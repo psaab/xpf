@@ -292,6 +292,126 @@ pub(in crate::afxdp::session_glue) fn live_fib_converged_to_peer_egress(
         ForwardingDisposition::ForwardCandidate | ForwardingDisposition::MissingNeighbor
     ) && live.egress_ifindex == peer_egress
 }
+
+/// #18714: whether `key`'s destination falls inside a peer-owned (inactive)
+/// connected prefix without a more-specific route in its validated installing
+/// table, meaning a local forwarding egress would be a split-FIB gateway
+/// fallback rather than the true destination owner.
+pub(in crate::afxdp::session_glue) fn is_peer_owned_connected_gateway_fallback(
+    forwarding: &ForwardingState,
+    ha_state: &BTreeMap<i32, HAGroupRuntime>,
+    now_secs: u64,
+    key: &SessionKey,
+    decision: SessionDecision,
+) -> bool {
+    if ha_state.is_empty() {
+        return false;
+    }
+    let flow = SessionFlow {
+        src_ip: key.src_ip,
+        dst_ip: key.dst_ip,
+        forward_key: key.clone(),
+    };
+    let target = resolution_target_for_session(&flow, decision);
+    let table = match resolve_install_table_for_session(forwarding, decision, target) {
+        InstallTable::Default => None,
+        InstallTable::Table(table) => Some(table),
+        InstallTable::Unresolvable => return true,
+    };
+    let dest_rg = connected_owner_rg_for_target_in_table(forwarding, target, table);
+    matches!(
+        DestinationOwner::from_dest_rg(dest_rg, ha_state, now_secs),
+        DestinationOwner::Inactive(_)
+    ) && !super::forwarding::more_specific_route_than_connected(forwarding, target, table)
+}
+
+/// #18714: re-resolve a forward partner `F` against this node's live active
+/// FIB and HA snapshot before `reverse_hit_forward_partner` promotes `F` to
+/// `SharedPromote`. Returns `Some(resolution)` only when live lookup yields a
+/// forwarding disposition (`ForwardCandidate` or `MissingNeighbor`) on a live
+/// `forwarding.egress` interface that matches `metadata.owner_rg_id`,
+/// `metadata.egress_zone`, `metadata.peer_egress_ifindex` (if set), `#9951`
+/// `leak_incarnation` (if stamped), and is not a peer-owned connected gateway
+/// fallback.
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+pub(in crate::afxdp::session_glue) fn live_fib_forward_partner_resolution(
+    forwarding: &ForwardingState,
+    ha_state: &BTreeMap<i32, HAGroupRuntime>,
+    now_secs: u64,
+    key: &SessionKey,
+    decision: SessionDecision,
+    metadata: &SessionMetadata,
+    leak_incarnation: u64,
+) -> Option<ForwardingResolution> {
+    if decision.resolution.tunnel_endpoint_id != 0 {
+        return None;
+    }
+    let flow = SessionFlow {
+        src_ip: key.src_ip,
+        dst_ip: key.dst_ip,
+        forward_key: key.clone(),
+    };
+    let target = resolution_target_for_session(&flow, decision);
+    let table = match resolve_install_table_for_session(forwarding, decision, target) {
+        InstallTable::Default => None,
+        InstallTable::Table(table) => Some(table),
+        InstallTable::Unresolvable => return None,
+    };
+    if leak_incarnation != 0
+        && super::forwarding::leak_incarnation_for_resolution(forwarding, target, table)
+            != Some(leak_incarnation)
+    {
+        return None;
+    }
+    if !ha_state.is_empty() {
+        let dest_rg = connected_owner_rg_for_target_in_table(forwarding, target, table);
+        if matches!(
+            DestinationOwner::from_dest_rg(dest_rg, ha_state, now_secs),
+            DestinationOwner::Inactive(_)
+        ) && !super::forwarding::more_specific_route_than_connected(forwarding, target, table)
+        {
+            return None;
+        }
+    }
+    let raw = crate::afxdp::forwarding::lookup_forwarding_resolution_inner_ecmp(
+        forwarding,
+        None,
+        target,
+        table,
+        Some(crate::afxdp::forwarding::ecmp_hash_flow(key)),
+    )
+    .resolution;
+    let live = crate::afxdp::forwarding::enforce_ha_resolution_snapshot(
+        forwarding, ha_state, now_secs, raw,
+    );
+    if !matches!(
+        live.disposition,
+        ForwardingDisposition::ForwardCandidate | ForwardingDisposition::MissingNeighbor
+    ) || live.egress_ifindex <= 0
+        || !forwarding.egress.contains_key(&live.egress_ifindex)
+    {
+        return None;
+    }
+    if metadata.owner_rg_id > 0
+        && owner_rg_for_resolution(forwarding, live) != metadata.owner_rg_id
+    {
+        return None;
+    }
+    if let Some(peer) = metadata.peer_egress_ifindex
+        && live.egress_ifindex != peer.get()
+    {
+        return None;
+    }
+    if metadata.egress_zone != 0
+        && !forwarding
+            .egress
+            .get(&live.egress_ifindex)
+            .is_some_and(|egress| egress.zone_id == metadata.egress_zone)
+    {
+        return None;
+    }
+    Some(live)
+}
 /// #9752: the `prefer_local` / validation table argument for a session: the
 /// validated installing table, or `None` for default (correct) and for
 /// unresolvable (unreached — the input there is always `LocalDelivery` or

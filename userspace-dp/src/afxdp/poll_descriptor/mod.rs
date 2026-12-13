@@ -8718,7 +8718,11 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                 now_ns,
                                                 meta.protocol,
                                                 meta.tcp_flags,
-                                                None,
+                                                // #18714: preserve forward SNAT provenance on
+                                                // the local reverse companion (matching
+                                                // `synthesized_synced_reverse_entry` and
+                                                // `install_reverse_session_from_forward_match`).
+                                                source_nat_static,
                                                 forward_install_info
                                                     .expect("installed forward session info")
                                                     .session_id,
@@ -8892,7 +8896,10 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             fwd_packets: 0,
                                             pptp_call_ids: 0,
                                             persistent_lease_hold: None,
-                                            source_nat_static: None,
+                                            // #18714: publish forward SNAT provenance on the
+                                            // shared reverse row so sibling workers never see
+                                            // `source_nat_static: None` during revalidation.
+                                            source_nat_static,
                                         };
                                         publish_shared_session(
                                             worker_ctx.shared_sessions,

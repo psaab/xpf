@@ -3963,6 +3963,13 @@ fn wire_invariant_default_specimens() {
         dump(&WorkerRuntimeStatus {
             rx_poll_epoch: 19032,
             session_volume_high_water: 1,
+            tick_pre_poll_ns: 187141,
+            tick_poll_ns: 187142,
+            tick_post_poll_ns: 187143,
+            tick_pre_poll_max_ns: 187144,
+            tick_poll_max_ns: 187145,
+            tick_post_poll_max_ns: 187146,
+            tick_slow_1ms_total: 187147,
             cold_path_layout_version: 2,
             cold_path_active_slot_ids: vec![3],
             cold_path_active_zone_from: vec![4],

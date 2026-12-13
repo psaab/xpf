@@ -999,6 +999,10 @@ mod tests_promote_permit_18552;
 #[cfg(test)]
 #[path = "tests_lazy_synced_sessions_18792.rs"]
 mod tests_lazy_synced_sessions_18792;
+
+#[cfg(test)]
+#[path = "tests_rg_move_snat_18714.rs"]
+mod tests_rg_move_snat_18714;
 // #19153 fold 3: a translated fabric packet resolved through a lagging shared
 // wire alias is captured as the current canonical row and never dropped.
 #[cfg(test)]

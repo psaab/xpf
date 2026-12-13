@@ -404,3 +404,109 @@ fn cpu_sample_is_monotonic_or_zero() {
         assert!(b >= a, "thread cpu time must be monotonic: a={a} b={b}");
     }
 }
+
+#[test]
+fn record_tick_phases_tracks_sums_high_water_and_1ms_threshold_18714() {
+    let mut c = WorkerRuntimeCounters::default();
+    // Sub-threshold tick (999_999 ns total): does not bump slow counter.
+    c.record_tick_phases(300_000, 500_000, 199_999);
+    assert_eq!(c.tick_pre_poll_ns, 300_000);
+    assert_eq!(c.tick_poll_ns, 500_000);
+    assert_eq!(c.tick_post_poll_ns, 199_999);
+    assert_eq!(c.tick_pre_poll_max_ns, 300_000);
+    assert_eq!(c.tick_poll_max_ns, 500_000);
+    assert_eq!(c.tick_post_poll_max_ns, 199_999);
+    assert_eq!(c.tick_slow_1ms_total, 0);
+
+    // Exact 1 ms boundary split across phases: counts as slow, updates only
+    // phases whose sample exceeds the prior high-water mark.
+    c.record_tick_phases(200_000, 600_000, 200_000);
+    assert_eq!(c.tick_pre_poll_ns, 500_000);
+    assert_eq!(c.tick_poll_ns, 1_100_000);
+    assert_eq!(c.tick_post_poll_ns, 399_999);
+    assert_eq!(c.tick_pre_poll_max_ns, 300_000);
+    assert_eq!(c.tick_poll_max_ns, 600_000);
+    assert_eq!(c.tick_post_poll_max_ns, 200_000);
+    assert_eq!(c.tick_slow_1ms_total, 1);
+
+    // Multi-millisecond pre-poll spike (e.g. RG move housekeeping): captured in
+    // pre-poll max and slow-tick count, survives publish -> snapshot roundtrip.
+    c.record_tick_phases(12_500_000, 10_000, 5_000);
+    assert_eq!(c.tick_pre_poll_max_ns, 12_500_000);
+    assert_eq!(c.tick_poll_max_ns, 600_000);
+    assert_eq!(c.tick_post_poll_max_ns, 200_000);
+    assert_eq!(c.tick_slow_1ms_total, 2);
+
+    let atomics = WorkerRuntimeAtomics::new();
+    atomics.publish(&c, 1_000_000_000);
+    let s = atomics.snapshot();
+    assert_eq!(s.tick_pre_poll_ns, c.tick_pre_poll_ns);
+    assert_eq!(s.tick_poll_ns, c.tick_poll_ns);
+    assert_eq!(s.tick_post_poll_ns, c.tick_post_poll_ns);
+    assert_eq!(s.tick_pre_poll_max_ns, c.tick_pre_poll_max_ns);
+    assert_eq!(s.tick_poll_max_ns, c.tick_poll_max_ns);
+    assert_eq!(s.tick_post_poll_max_ns, c.tick_post_poll_max_ns);
+    assert_eq!(s.tick_slow_1ms_total, c.tick_slow_1ms_total);
+
+    // Cache-line isolation invariant (#19032 / #18714): new diagnostic atomics
+    // live past cache line 0 so hot per-tick rx_poll_epoch writes never false-share.
+    assert_eq!(std::mem::align_of::<WorkerRuntimeAtomics>(), 64);
+    assert_eq!(std::mem::offset_of!(WorkerRuntimeAtomics, rx_poll_epoch), 0);
+    assert_eq!(std::mem::offset_of!(WorkerRuntimeAtomics, wall_ns), 64);
+    assert!(std::mem::offset_of!(WorkerRuntimeAtomics, tick_pre_poll_ns) >= 64);
+}
+
+#[test]
+fn worker_loop_wires_record_tick_phases_and_cached_clock_across_exits_18714() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/afxdp/worker/loop_body/mod.rs");
+    let src = std::fs::read_to_string(&path).expect("read worker/loop_body/mod.rs");
+    let loop_start = src
+        .find("pub(crate) fn worker_loop(")
+        .expect("worker_loop fn");
+    let body = &src[loop_start..];
+
+    // 1. All 4 tick-exit sites record phase timings: housekeeping continue,
+    //    delta_recovery continue, skip_export_tick continue, and the main
+    //    post-poll exit before `if did_work && !passive_tx_only`.
+    let record_calls = body.matches("wr_counters.record_tick_phases(").count();
+    assert_eq!(
+        record_calls, 4,
+        "#18714: worker_loop must record tick phases at all 4 exits (housekeeping, delta_recovery, skip_export_tick, main post-poll), found {record_calls}"
+    );
+
+    // 2. Specifically pin `skip_export_tick` early continue records phases
+    //    before continuing (Seat 2/3 finding).
+    let skip_pos = body
+        .find("if skip_export_tick {")
+        .expect("skip_export_tick branch");
+    let skip_window = &body[skip_pos..(skip_pos + 500).min(body.len())];
+    assert!(
+        skip_window.contains("wr_counters.record_tick_phases(")
+            && skip_window.contains("cached_next_loop_now_ns = Some("),
+        "#18714: skip_export_tick early continue must record tick phases and cache tick_end"
+    );
+
+    // 3. Cached end-of-tick timestamp is consumed at loop top to avoid
+    //    back-to-back vDSO clock_gettime on busy ticks, and cleared on every
+    //    IdleBlock sleep/poll branch.
+    assert!(
+        body.contains("cached_next_loop_now_ns\n                .take()\n                .unwrap_or_else(monotonic_nanos)")
+            || body.contains("cached_next_loop_now_ns.take().unwrap_or_else(monotonic_nanos)"),
+        "#18714: worker_loop top must consume cached_next_loop_now_ns on !reuse_clock ticks"
+    );
+    let while_start = body
+        .find("while !stop.load(Ordering::Relaxed)")
+        .expect("worker_loop main while loop");
+    let loop_body = &body[while_start..];
+    let idle_block_arms = loop_body
+        .matches("wr_state = WorkerRuntimeState::IdleBlock;")
+        .count();
+    let idle_block_clears = loop_body
+        .matches("wr_state = WorkerRuntimeState::IdleBlock;\n                    cached_next_loop_now_ns = None;")
+        .count();
+    assert!(
+        idle_block_arms >= 3 && idle_block_clears == idle_block_arms,
+        "#18714: every IdleBlock branch ({idle_block_arms}) must clear cached_next_loop_now_ns (cleared {idle_block_clears})"
+    );
+}

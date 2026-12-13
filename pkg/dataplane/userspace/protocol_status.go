@@ -1348,6 +1348,16 @@ type WorkerRuntimeStatus struct {
 	// genuine cross-worker lock bound from one saturated RX queue.
 	// omitempty for mixed-version back-compat.
 	NewFlowInstalls uint64 `json:"new_flow_installs,omitempty"`
+	// #18714: per-phase worker poll-tick timing diagnostics (cumulative ns,
+	// monotonic single-tick high-water max ns per phase, and >= 1 ms slow-tick
+	// count). omitempty for mixed-version back-compat.
+	TickPrePollNS     uint64 `json:"tick_pre_poll_ns,omitempty"`
+	TickPollNS        uint64 `json:"tick_poll_ns,omitempty"`
+	TickPostPollNS    uint64 `json:"tick_post_poll_ns,omitempty"`
+	TickPrePollMaxNS  uint64 `json:"tick_pre_poll_max_ns,omitempty"`
+	TickPollMaxNS     uint64 `json:"tick_poll_max_ns,omitempty"`
+	TickPostPollMaxNS uint64 `json:"tick_post_poll_max_ns,omitempty"`
+	TickSlow1msTotal  uint64 `json:"tick_slow_1ms_total,omitempty"`
 	// #925 Phase 1+2 (catch+report+observe): Dead == true means the
 	// worker_loop panicked and the supervisor caught it. Set-only
 	// today — cleared only by daemon restart. Phase 2 surfaces this

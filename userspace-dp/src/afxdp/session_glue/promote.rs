@@ -521,6 +521,22 @@ enum ForwardPartner {
 /// only the FORWARD row. With R promoted alone, F stayed `SyncImport`, so a
 /// late different-translation import of F passed #9678 and freed T1, and a
 /// peer delete of F passed #9714 and took R with it.
+/// #18714: whether `resolution` already names a live forwarding egress (or
+/// tunnel endpoint) rather than a standby-terminal (`egress 0`) or
+/// `FabricRedirect` / `LocalDelivery` placeholder.
+#[inline]
+fn resolution_is_forwarding_egress(
+    forwarding: &ForwardingState,
+    resolution: ForwardingResolution,
+) -> bool {
+    resolution.tunnel_endpoint_id != 0
+        || (matches!(
+            resolution.disposition,
+            ForwardingDisposition::ForwardCandidate | ForwardingDisposition::MissingNeighbor
+        ) && resolution.egress_ifindex > 0
+            && forwarding.egress.contains_key(&resolution.egress_ifindex))
+}
+
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 fn reverse_hit_forward_partner(
     sessions: &mut SessionTable,
@@ -693,7 +709,7 @@ fn reverse_hit_forward_partner(
     };
     // Judge the row that will flip, which a materialize above may have just
     // installed: still the forward half of this pair, still owned here.
-    let Some((forward_decision, mut forward_metadata, _, forward_gen)) =
+    let Some((mut forward_decision, mut forward_metadata, _, forward_gen)) =
         sessions.entry_with_origin_and_forwarding_generation_quiet(forward_key)
     else {
         return ForwardPartner::Alone;
@@ -717,6 +733,86 @@ fn reverse_hit_forward_partner(
     let Some(mut forward_entry) = sessions.synced_entry_for(forward_key) else {
         return ForwardPartner::Alone;
     };
+    // #18714: if this worker's copy of F still carries a non-forwarding
+    // resolution (e.g. standby `ClusterTerminalHAInactive`/`DiscardRoute`/
+    // `NoRoute` with `egress_ifindex == 0`, or demoted `FabricRedirect` /
+    // `HAInactive`), re-resolve F against live active FIB before publishing
+    // `SharedPromote`. Never touch `LocalDelivery`, and enforce owner RG,
+    // egress zone, `#19187` peer_egress convergence, `#9951` leak incarnation,
+    // and connected-destination ownership so split-RG / fallback routes cannot
+    // be promoted prematurely.
+    if forward_decision.resolution.disposition != ForwardingDisposition::LocalDelivery
+        && !resolution_is_forwarding_egress(forwarding, forward_decision.resolution)
+    {
+        if let Some(live) = super::live_fib_forward_partner_resolution(
+            forwarding,
+            ha_state,
+            tick.secs,
+            forward_key,
+            forward_decision,
+            &forward_metadata,
+            forward_entry.leak_incarnation,
+        ) {
+            forward_decision.resolution = live;
+            forward_entry.decision.resolution = live;
+        } else {
+            let shared_forwarding = shared_sessions.with_entry(forward_key, |shared_forward| {
+                let shared_forward = shared_forward?;
+                let res = shared_forward.decision.resolution;
+                if !shared_forward.metadata.is_reverse
+                    && same_synced_incarnation(
+                        forward_decision.nat,
+                        forward_entry.session_id,
+                        shared_forward,
+                    )
+                    && resolution_is_forwarding_egress(forwarding, res)
+                    && (res.tunnel_endpoint_id != 0
+                        || ((forward_metadata.owner_rg_id <= 0
+                            || owner_rg_for_resolution(forwarding, res)
+                                == forward_metadata.owner_rg_id)
+                            && (forward_metadata.egress_zone == 0
+                                || forwarding
+                                    .egress
+                                    .get(&res.egress_ifindex)
+                                    .is_some_and(|egress| {
+                                        egress.zone_id == forward_metadata.egress_zone
+                                    }))
+                            && !super::is_peer_owned_connected_gateway_fallback(
+                                forwarding,
+                                ha_state,
+                                tick.secs,
+                                forward_key,
+                                forward_decision,
+                            )))
+                {
+                    Some(res)
+                } else {
+                    None
+                }
+            });
+            if let Some(shared_res) = shared_forwarding {
+                forward_decision.resolution = shared_res;
+                forward_entry.decision.resolution = shared_res;
+            } else if (forward_decision.resolution.egress_ifindex <= 0
+                && matches!(
+                    forward_decision.resolution.disposition,
+                    ForwardingDisposition::DiscardRoute
+                        | ForwardingDisposition::ClusterTerminalHAInactive
+                        | ForwardingDisposition::NoRoute
+                ))
+                || matches!(
+                    forward_decision.resolution.disposition,
+                    ForwardingDisposition::FabricRedirect | ForwardingDisposition::HAInactive
+                )
+            {
+                // Post-activation FIB lag (or locally-owned F still carrying
+                // pre-activation FabricRedirect/HAInactive): leave F
+                // peer-synced and suppress flow-cache seeding so promotion
+                // retries once FIB converges.
+                return ForwardPartner::Skip(SyncedPromotion::Deferred);
+            }
+        }
+    }
     // #19187: clear `peer_egress_ifindex` on `SharedPromote` ONLY once local
     // FIB has converged onto that egress; preserve it when the stored row
     // diverges OR was freshly materialized / lacks a current local FIB stamp
@@ -1083,6 +1179,53 @@ fn promote_synced_session_with_conntrack(
         // closes here remain eligible for HA Update & shared close publication,
         // and attach to the shared live-served clock immediately.
         if incarnation == SyncedRowIncarnation::SharedLocal {
+            // #18714: if a forward hit with a valid live forwarding egress
+            // encounters a `SharedLocal` incarnation whose shared forward row
+            // still carries a non-forwarding resolution, heal
+            // `shared_sessions[key]` in place under the already-held
+            // `install_permits` so sibling reverse workers immediately observe
+            // the live egress. Guard strictly against mutating peer-synced
+            // rows, `LocalDelivery`, split-RG peer-owned `FabricRedirect`s,
+            // connected-destination gateway fallbacks, and egress-zone drift.
+            if !promoted.is_reverse
+                && decision.resolution.tunnel_endpoint_id == 0
+                && resolution_is_forwarding_egress(forwarding, decision.resolution)
+                && !super::is_peer_owned_connected_gateway_fallback(
+                    forwarding,
+                    ha_state,
+                    shared.tick.secs,
+                    key,
+                    decision,
+                )
+                && let Some((local_session_id, local_nat)) = sessions.ct_slice_emit_identity_for(key)
+            {
+                let resolved_rg = owner_rg_for_resolution(forwarding, decision.resolution);
+                let resolved_zone = forwarding
+                    .egress
+                    .get(&decision.resolution.egress_ifindex)
+                    .map(|egress| egress.zone_id)
+                    .unwrap_or(0);
+                shared.sessions.with_entry_mut(key, |slot| {
+                    if let Some(cur) = slot
+                        && !cur.metadata.is_reverse
+                        && !cur.origin.is_peer_synced()
+                        && same_synced_incarnation(local_nat, local_session_id, cur)
+                        && cur.decision.resolution.disposition
+                            != ForwardingDisposition::LocalDelivery
+                        && !resolution_is_forwarding_egress(forwarding, cur.decision.resolution)
+                        && (cur.metadata.owner_rg_id <= 0
+                            || (owner_rg_is_locally_active(
+                                ha_state,
+                                cur.metadata.owner_rg_id,
+                                shared.tick.secs,
+                            ) && resolved_rg == cur.metadata.owner_rg_id))
+                        && (cur.metadata.egress_zone == 0
+                            || (resolved_zone != 0 && resolved_zone == cur.metadata.egress_zone))
+                    {
+                        cur.decision.resolution = decision.resolution;
+                    }
+                });
+            }
             sessions.convert_cluster_synced_to_worker_local_import(key);
             if synced_row_incarnation(sessions, shared.sessions, &companion_key)
                 == SyncedRowIncarnation::SharedLocal

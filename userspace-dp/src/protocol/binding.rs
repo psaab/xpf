@@ -193,6 +193,51 @@ pub struct WorkerRuntimeStatus {
     /// `default` so an older daemon that predates the counter emits 0.
     #[serde(rename = "new_flow_installs", default)]
     pub new_flow_installs: u64,
+    /// #18714: per-phase worker poll-tick timing diagnostics (cumulative ns,
+    /// monotonic single-tick high-water max ns per phase, and >= 1 ms slow-tick
+    /// count). `u64_is_zero` skip keeps default/idle wire payloads unchanged.
+    #[serde(
+        rename = "tick_pre_poll_ns",
+        default,
+        skip_serializing_if = "crate::protocol::u64_is_zero"
+    )]
+    pub tick_pre_poll_ns: u64,
+    #[serde(
+        rename = "tick_poll_ns",
+        default,
+        skip_serializing_if = "crate::protocol::u64_is_zero"
+    )]
+    pub tick_poll_ns: u64,
+    #[serde(
+        rename = "tick_post_poll_ns",
+        default,
+        skip_serializing_if = "crate::protocol::u64_is_zero"
+    )]
+    pub tick_post_poll_ns: u64,
+    #[serde(
+        rename = "tick_pre_poll_max_ns",
+        default,
+        skip_serializing_if = "crate::protocol::u64_is_zero"
+    )]
+    pub tick_pre_poll_max_ns: u64,
+    #[serde(
+        rename = "tick_poll_max_ns",
+        default,
+        skip_serializing_if = "crate::protocol::u64_is_zero"
+    )]
+    pub tick_poll_max_ns: u64,
+    #[serde(
+        rename = "tick_post_poll_max_ns",
+        default,
+        skip_serializing_if = "crate::protocol::u64_is_zero"
+    )]
+    pub tick_post_poll_max_ns: u64,
+    #[serde(
+        rename = "tick_slow_1ms_total",
+        default,
+        skip_serializing_if = "crate::protocol::u64_is_zero"
+    )]
+    pub tick_slow_1ms_total: u64,
     /// #925: true if the worker_loop thread panicked and the supervisor
     /// caught it. Set once on first panic; never cleared in Phase 1.
     /// Operators see DEAD in `cli show chassis forwarding` and must

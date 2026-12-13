@@ -193,6 +193,57 @@ pub(crate) struct WorkerRuntimeCounters {
     /// workers is how a connection-rate run distinguishes a single-core
     /// bound from a genuine cross-worker lock bound.
     pub new_flow_installs: u64,
+    /// #18714: per-phase worker poll-tick timing diagnostics (plain worker-local
+    /// `u64` math, flushed to `WorkerRuntimeAtomics` only on the ~1 Hz publish
+    /// cadence — zero hot-path atomics, locks, or allocations). Separates
+    /// pre-poll control/housekeeping (`tick_pre_poll_ns`), `poll_binding`
+    /// packet sweeps (`tick_poll_ns`), and post-poll flush/export
+    /// (`tick_post_poll_ns`), with monotonic single-tick high-water marks and
+    /// a `>= 1 ms` slow-tick counter (`tick_slow_1ms_total`).
+    pub tick_pre_poll_ns: u64,
+    pub tick_poll_ns: u64,
+    pub tick_post_poll_ns: u64,
+    pub tick_pre_poll_max_ns: u64,
+    pub tick_poll_max_ns: u64,
+    pub tick_post_poll_max_ns: u64,
+    pub tick_slow_1ms_total: u64,
+}
+
+/// #18714: threshold (1 ms) above which a measured worker poll tick is counted
+/// in `WorkerRuntimeCounters::tick_slow_1ms_total`.
+pub(crate) const WORKER_SLOW_TICK_THRESHOLD_NS: u64 = 1_000_000;
+
+impl WorkerRuntimeCounters {
+    /// #18714: accumulate one measured worker loop tick's three phases
+    /// (`pre_poll`, `poll_binding`, `post_poll`) into worker-local `u64`
+    /// counters with zero atomics, zero locks, and zero allocations.
+    #[inline]
+    pub(crate) fn record_tick_phases(
+        &mut self,
+        pre_poll_ns: u64,
+        poll_ns: u64,
+        post_poll_ns: u64,
+    ) {
+        self.tick_pre_poll_ns = self.tick_pre_poll_ns.wrapping_add(pre_poll_ns);
+        self.tick_poll_ns = self.tick_poll_ns.wrapping_add(poll_ns);
+        self.tick_post_poll_ns = self.tick_post_poll_ns.wrapping_add(post_poll_ns);
+        if pre_poll_ns > self.tick_pre_poll_max_ns {
+            self.tick_pre_poll_max_ns = pre_poll_ns;
+        }
+        if poll_ns > self.tick_poll_max_ns {
+            self.tick_poll_max_ns = poll_ns;
+        }
+        if post_poll_ns > self.tick_post_poll_max_ns {
+            self.tick_post_poll_max_ns = post_poll_ns;
+        }
+        if pre_poll_ns
+            .saturating_add(poll_ns)
+            .saturating_add(post_poll_ns)
+            >= WORKER_SLOW_TICK_THRESHOLD_NS
+        {
+            self.tick_slow_1ms_total = self.tick_slow_1ms_total.wrapping_add(1);
+        }
+    }
 }
 
 /// 60 s rolling window. Sized to comfortably cover typical Prometheus
@@ -300,6 +351,16 @@ pub(crate) struct WorkerRuntimeAtomics {
     /// #4800: per-worker transit new-flow installs (same Relaxed
     /// cumulative pattern as the trio above).
     pub new_flow_installs: AtomicU64,
+    /// #18714: per-phase worker poll-tick timing diagnostics (cumulative ns,
+    /// monotonic high-water max ns per phase, and >= 1 ms slow-tick count).
+    /// Placed after `wall_ns` so `rx_poll_epoch` remains isolated on cache line 0.
+    pub tick_pre_poll_ns: AtomicU64,
+    pub tick_poll_ns: AtomicU64,
+    pub tick_post_poll_ns: AtomicU64,
+    pub tick_pre_poll_max_ns: AtomicU64,
+    pub tick_poll_max_ns: AtomicU64,
+    pub tick_post_poll_max_ns: AtomicU64,
+    pub tick_slow_1ms_total: AtomicU64,
     /// Snapshot of the corresponding cumulative counter at the start of
     /// the current rolling window, plus the monotonic timestamp the
     /// snapshot was taken at. `publish()` rotates these whenever the
@@ -403,6 +464,13 @@ impl WorkerRuntimeAtomics {
             session_install_admission_refused: AtomicU64::new(0),
             session_install_partial: AtomicU64::new(0),
             new_flow_installs: AtomicU64::new(0),
+            tick_pre_poll_ns: AtomicU64::new(0),
+            tick_poll_ns: AtomicU64::new(0),
+            tick_post_poll_ns: AtomicU64::new(0),
+            tick_pre_poll_max_ns: AtomicU64::new(0),
+            tick_poll_max_ns: AtomicU64::new(0),
+            tick_post_poll_max_ns: AtomicU64::new(0),
+            tick_slow_1ms_total: AtomicU64::new(0),
             wall_ns_window_base: AtomicU64::new(0),
             active_ns_window_base: AtomicU64::new(0),
             thread_cpu_ns_window_base: AtomicU64::new(0),
@@ -508,6 +576,20 @@ impl WorkerRuntimeAtomics {
         // #4800: per-worker transit new-flow installs.
         self.new_flow_installs
             .store(c.new_flow_installs, Ordering::Relaxed);
+        // #18714: per-phase worker poll-tick timing diagnostics (~1 Hz publish).
+        self.tick_pre_poll_ns
+            .store(c.tick_pre_poll_ns, Ordering::Relaxed);
+        self.tick_poll_ns.store(c.tick_poll_ns, Ordering::Relaxed);
+        self.tick_post_poll_ns
+            .store(c.tick_post_poll_ns, Ordering::Relaxed);
+        self.tick_pre_poll_max_ns
+            .store(c.tick_pre_poll_max_ns, Ordering::Relaxed);
+        self.tick_poll_max_ns
+            .store(c.tick_poll_max_ns, Ordering::Relaxed);
+        self.tick_post_poll_max_ns
+            .store(c.tick_post_poll_max_ns, Ordering::Relaxed);
+        self.tick_slow_1ms_total
+            .store(c.tick_slow_1ms_total, Ordering::Relaxed);
 
         let base_at = self.window_base_at_ns.load(Ordering::Relaxed);
         if base_at == 0 {
@@ -640,6 +722,13 @@ impl WorkerRuntimeAtomics {
                 .load(Ordering::Relaxed),
             session_gc_expired: self.session_gc_expired.load(Ordering::Relaxed),
             new_flow_installs: self.new_flow_installs.load(Ordering::Relaxed),
+            tick_pre_poll_ns: self.tick_pre_poll_ns.load(Ordering::Relaxed),
+            tick_poll_ns: self.tick_poll_ns.load(Ordering::Relaxed),
+            tick_post_poll_ns: self.tick_post_poll_ns.load(Ordering::Relaxed),
+            tick_pre_poll_max_ns: self.tick_pre_poll_max_ns.load(Ordering::Relaxed),
+            tick_poll_max_ns: self.tick_poll_max_ns.load(Ordering::Relaxed),
+            tick_post_poll_max_ns: self.tick_post_poll_max_ns.load(Ordering::Relaxed),
+            tick_slow_1ms_total: self.tick_slow_1ms_total.load(Ordering::Relaxed),
         }
     }
 

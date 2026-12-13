@@ -2154,6 +2154,14 @@ impl super::Coordinator {
                         .nat_reverse_key_collisions_distinct_src,
                     // #4800: per-worker transit new-flow installs.
                     new_flow_installs: s.new_flow_installs,
+                    // #18714: per-phase worker poll-tick timing diagnostics.
+                    tick_pre_poll_ns: s.tick_pre_poll_ns,
+                    tick_poll_ns: s.tick_poll_ns,
+                    tick_post_poll_ns: s.tick_post_poll_ns,
+                    tick_pre_poll_max_ns: s.tick_pre_poll_max_ns,
+                    tick_poll_max_ns: s.tick_poll_max_ns,
+                    tick_post_poll_max_ns: s.tick_post_poll_max_ns,
+                    tick_slow_1ms_total: s.tick_slow_1ms_total,
                     session_create_drops: s.session_create_drops,
                     pptp_unassociated_packets: s.pptp_unassociated_packets,
                     pptp_expired_idle: s.pptp_expired_idle,

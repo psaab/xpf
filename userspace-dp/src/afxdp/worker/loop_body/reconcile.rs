@@ -1240,3 +1240,111 @@ pub(in crate::afxdp) struct WorkerExportState {
     /// `EXPORT_WINDOW_IDLE_EXPIRY_NS` even when no later kick arrives.
     pub(in crate::afxdp) adopted_at_ns: u64,
 }
+
+// #13075/#18714: `flush_drained_session_deltas!` as a plain fn (relocated from
+// `loop_body/mod.rs` to keep `mod.rs` under the 2,000-LOC modularity ceiling).
+// The #2669 rationale stands: the drain already popped the deltas off the ring
+// PERMANENTLY, so the flush MUST run regardless of whether a binding exists;
+// only the per-binding RPC fallback push is gated on a binding.
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+pub(in crate::afxdp) fn flush_session_deltas_loop(
+    sessions: &mut crate::session::SessionTable,
+    bindings: &mut [BindingWorker],
+    session_map: crate::afxdp::bpf_map::SteeringMap<'_>,
+    conntrack_v4_fd: c_int,
+    conntrack_v6_fd: c_int,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
+    shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
+    recent_session_deltas: &Arc<Mutex<VecDeque<crate::protocol::SessionDeltaInfo>>>,
+    peer_worker_commands: &[Arc<WorkerCommandQueue>],
+    worker_commands_by_id: &std::collections::BTreeMap<u32, Arc<WorkerCommandQueue>>,
+    event_stream: &Option<crate::event_stream::EventStreamWorkerHandle>,
+    forwarding: &ForwardingState,
+    shared_runtime: &RuntimeViewReader,
+    worker_lossless_wedged: &mut bool,
+    // #18780: the per-drain-cycle bulk (LossResync) latch; see
+    // `flush_session_deltas`.
+    bulk_lossless_wedged: &mut bool,
+    // #19045: the per-iteration total lossless-wait deadline shared by both
+    // incremental and bulk pushes (including slow-drain successes).
+    lossless_wait_deadline: &mut Option<std::time::Instant>,
+    // #19225: worker-loop monotonic timestamp for cross-iteration incremental
+    // probe-first / quiet-window pacing while a connected stream is stalled.
+    loop_now_ns: u64,
+    worker_id: u32,
+    deltas: &[SessionDelta],
+) {
+    // #19047: zero-alloc when empty; populated only if a retiring Close evicts
+    // a same-id local row that re-materialized while the Close waited across RX.
+    let mut deleted_local_keys: Vec<SessionKey> = Vec::new();
+    let event_stream_out_of_sync = match bindings.first() {
+        Some(binding) => {
+            let ident = binding.identity();
+            flush_session_deltas_with_local_invalidations(
+                &ident,
+                Some(&binding.live),
+                binding.bpf_maps.session_map.handle(),
+                conntrack_v4_fd,
+                conntrack_v6_fd,
+                deltas,
+                shared_sessions,
+                shared_nat_sessions,
+                shared_forward_wire_sessions,
+                shared_owner_rg_indexes,
+                recent_session_deltas,
+                peer_worker_commands,
+                worker_commands_by_id,
+                event_stream,
+                forwarding,
+                shared_runtime,
+                &mut *worker_lossless_wedged,
+                &mut *bulk_lossless_wedged,
+                &mut *lossless_wait_deadline,
+                Some(loop_now_ns),
+                Some(&mut *sessions),
+                &mut deleted_local_keys,
+            )
+        }
+        None => {
+            let ident = BindingIdentity {
+                slot: 0,
+                queue_id: 0,
+                worker_id,
+                interface: Arc::<str>::from(""),
+                ifindex: -1,
+            };
+            flush_session_deltas_with_local_invalidations(
+                &ident,
+                None,
+                session_map,
+                conntrack_v4_fd,
+                conntrack_v6_fd,
+                deltas,
+                shared_sessions,
+                shared_nat_sessions,
+                shared_forward_wire_sessions,
+                shared_owner_rg_indexes,
+                recent_session_deltas,
+                peer_worker_commands,
+                worker_commands_by_id,
+                event_stream,
+                forwarding,
+                shared_runtime,
+                &mut *worker_lossless_wedged,
+                &mut *bulk_lossless_wedged,
+                &mut *lossless_wait_deadline,
+                Some(loop_now_ns),
+                Some(&mut *sessions),
+                &mut deleted_local_keys,
+            )
+        }
+    };
+    if !deleted_local_keys.is_empty() {
+        invalidate_flow_cache_slots_for_deleted_sessions(bindings, &deleted_local_keys);
+    }
+    if event_stream_out_of_sync {
+        sessions.set_delta_loss();
+    }
+}
