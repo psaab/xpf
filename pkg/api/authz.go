@@ -124,6 +124,7 @@ var restReadPermissions = map[string]config.LoginClassPermission{
 	// Configuration reads. The disclosure this issue is about.
 	"GET /api/v1/config":               config.PermView,
 	"GET /api/v1/config/compare":       config.PermView,
+	"GET /api/v1/config/diff":          config.PermView,
 	"GET /api/v1/config/export":        config.PermView,
 	"GET /api/v1/config/history":       config.PermView,
 	"GET /api/v1/config/search":        config.PermView,
@@ -133,24 +134,27 @@ var restReadPermissions = map[string]config.LoginClassPermission{
 	"GET /api/v1/show-text":            config.PermView,
 
 	// Operational state.
-	"GET /api/v1/status":                  config.PermView,
-	"GET /api/v1/system/info":             config.PermView,
-	"GET /api/v1/system/buffers":          config.PermView,
-	"GET /api/v1/interfaces":              config.PermView,
-	"GET /api/v1/interfaces/detail":       config.PermView,
-	"GET /api/v1/routes":                  config.PermView,
-	"GET /api/v1/routing/bgp":             config.PermView,
-	"GET /api/v1/routing/ospf":            config.PermView,
-	"GET /api/v1/dhcp/identifiers":        config.PermView,
-	"GET /api/v1/dhcp/leases":             config.PermView,
-	"GET /api/v1/events/stream":           config.PermView,
-	"GET /api/v1/logs/stream":             config.PermView,
-	"GET /api/v1/statistics/global":       config.PermView,
-	"GET /api/v1/statistics/interfaces":   config.PermView,
-	"GET /api/v1/statistics/zones":        config.PermView,
-	"GET /api/v1/services/flow-exporters": config.PermView,
-	"GET /api/v1/security/events":         config.PermView,
-	"GET /api/v1/security/ipsec/sa":       config.PermView,
+	"GET /api/v1/status":                             config.PermView,
+	"GET /api/v1/system/info":                        config.PermView,
+	"GET /api/v1/system/buffers":                     config.PermView,
+	"GET /api/v1/interfaces":                         config.PermView,
+	"GET /api/v1/interfaces/detail":                  config.PermView,
+	"GET /api/v1/routes":                             config.PermView,
+	"GET /api/v1/routing/bgp":                        config.PermView,
+	"GET /api/v1/routing/ospf":                       config.PermView,
+	"GET /api/v1/routing/ephemeral/sources":          config.PermView,
+	"GET /api/v1/routing/ephemeral/sources/{source}": config.PermView,
+	"GET /api/v1/routing/ephemeral/routes":           config.PermView,
+	"GET /api/v1/dhcp/identifiers":                   config.PermView,
+	"GET /api/v1/dhcp/leases":                        config.PermView,
+	"GET /api/v1/events/stream":                      config.PermView,
+	"GET /api/v1/logs/stream":                        config.PermView,
+	"GET /api/v1/statistics/global":                  config.PermView,
+	"GET /api/v1/statistics/interfaces":              config.PermView,
+	"GET /api/v1/statistics/zones":                   config.PermView,
+	"GET /api/v1/services/flow-exporters":            config.PermView,
+	"GET /api/v1/security/events":                    config.PermView,
+	"GET /api/v1/security/ipsec/sa":                  config.PermView,
 	// #11674: same policy-reconnaissance class gate as gRPC MatchPolicies
 	// (#11077); this simulator is not an ordinary view-tier inventory read.
 	"GET /api/v1/security/match":                       config.PermControl,
@@ -193,6 +197,14 @@ var restMutationPermissions = map[string]config.LoginClassPermission{
 	"POST /api/v1/config/confirm":          config.PermConfig,
 	"POST /api/v1/config/rollback":         config.PermConfig,
 	"POST /api/v1/config/annotate":         config.PermConfig,
+	"POST /api/v1/config/diff":             config.PermConfig,
+
+	// Ephemeral RIB lease mutations (#19589).
+	"PUT /api/v1/routing/ephemeral/sources/{source}":              config.PermConfig,
+	"DELETE /api/v1/routing/ephemeral/sources/{source}":           config.PermConfig,
+	"POST /api/v1/routing/ephemeral/sources/{source}/routes":      config.PermConfig,
+	"POST /api/v1/routing/ephemeral/sources/{source}/routes:sync": config.PermConfig,
+	"DELETE /api/v1/routing/ephemeral/sources/{source}/routes":    config.PermConfig,
 
 	// Destructive maintenance (reboot / halt) plus the config-lock recovery
 	// verb, folded up to the destructive floor — see the doc comment.
@@ -300,8 +312,16 @@ var restMutationBodyLimits = map[string]int64{
 	"POST /api/v1/config/rollback":         mutationBodyEdit,
 	"POST /api/v1/config/annotate":         mutationBodyEdit,
 
-	// The only route that legitimately carries a whole configuration.
+	// The only routes that legitimately carry a whole configuration.
 	"POST /api/v1/config/load": mutationBodyLoad,
+	"POST /api/v1/config/diff": mutationBodyLoad,
+
+	// Ephemeral RIB lease mutations (#19589).
+	"PUT /api/v1/routing/ephemeral/sources/{source}":              mutationBodySmall,
+	"DELETE /api/v1/routing/ephemeral/sources/{source}":           mutationBodyNone,
+	"POST /api/v1/routing/ephemeral/sources/{source}/routes":      mutationBodyEdit,
+	"POST /api/v1/routing/ephemeral/sources/{source}/routes:sync": mutationBodyEdit,
+	"DELETE /api/v1/routing/ephemeral/sources/{source}/routes":    mutationBodyNone,
 
 	// Destructive maintenance: an action verb and its options.
 	"POST /api/v1/system/action": mutationBodySmall,
@@ -874,6 +894,38 @@ func credentialPrincipalUser(cfg AuthConfig, r *http.Request) (string, bool) {
 	return identity, ok
 }
 
+// normalizeRESTRoutePath maps concrete parameterized ephemeral RIB paths onto
+// their registered Go 1.22 ServeMux pattern spelling so all fail-closed authz
+// tables remain keyed on the exact registered pattern (#19589).
+func normalizeRESTRoutePath(path string) string {
+	const prefix = "/api/v1/routing/ephemeral/sources/"
+	if !strings.HasPrefix(path, prefix) {
+		return path
+	}
+	rest := strings.TrimPrefix(path, prefix)
+	if rest == "" {
+		return path
+	}
+	if !strings.Contains(rest, "/") {
+		if rest == "." || rest == ".." {
+			return path
+		}
+		return "/api/v1/routing/ephemeral/sources/{source}"
+	}
+	src, tail, ok := strings.Cut(rest, "/")
+	if !ok || src == "" || src == "." || src == ".." {
+		return path
+	}
+	switch tail {
+	case "routes":
+		return "/api/v1/routing/ephemeral/sources/{source}/routes"
+	case "routes:sync":
+		return "/api/v1/routing/ephemeral/sources/{source}/routes:sync"
+	default:
+		return path
+	}
+}
+
 // readPermissionFor resolves the permission guarding a SAFE request, keyed on
 // (method, path), and adjudicates a non-GET safe method against the GET entry.
 //
@@ -903,13 +955,14 @@ func credentialPrincipalUser(cfg AuthConfig, r *http.Request) (string, bool) {
 // The fall-through for a genuinely unknown path is unchanged: /health and
 // /metrics have no entry and must keep serving.
 func readPermissionFor(method, path string) (config.LoginClassPermission, bool) {
-	if required, known := restReadPermissions[method+" "+path]; known {
+	normPath := normalizeRESTRoutePath(path)
+	if required, known := restReadPermissions[method+" "+normPath]; known {
 		return required, true
 	}
 	// A safe method other than GET reaches the GET handler through the mux, so
 	// it is the GET entry that governs it.
 	if method != http.MethodGet && isSafeHTTPMethod(method) {
-		if required, known := restReadPermissions[http.MethodGet+" "+path]; known {
+		if required, known := restReadPermissions[http.MethodGet+" "+normPath]; known {
 			return required, true
 		}
 	}
@@ -930,7 +983,7 @@ func readPermissionFor(method, path string) (config.LoginClassPermission, bool) 
 // class without `configure` cannot reach.
 func candidateConfigReadPermission(r *http.Request) (config.LoginClassPermission, bool) {
 	switch r.URL.Path {
-	case "/api/v1/config/compare":
+	case "/api/v1/config/compare", "/api/v1/config/diff":
 		// compare renders candidate-vs-active (or candidate-vs-rollback): both
 		// branches read s.candidate, so work-in-progress is the only thing this
 		// route can produce. There is no target parameter that would make the
@@ -1145,7 +1198,7 @@ func (s *Server) mutationAuthzGuard(next http.Handler) http.Handler {
 		// normalized first: cleaning can only widen what matches, and a
 		// non-canonical spelling of a guarded route must fail closed here
 		// rather than reach the mux's redirect.
-		route := r.Method + " " + r.URL.Path
+		route := r.Method + " " + normalizeRESTRoutePath(r.URL.Path)
 		required, known := restMutationPermissions[route]
 		if !known {
 			// Missing policy is audited without attempting identity resolution.
@@ -1303,6 +1356,23 @@ func (s *Server) mutationAuthzGuard(next http.Handler) http.Handler {
 		if err := s.authorizeRESTCommand(r, cfg, p); err != nil {
 			deny(p, err)
 			return
+		}
+		// #14707/#19589: POST /api/v1/config/diff reads active/candidate/rollback
+		// trees, so enforce the same *-configuration and show-compare command
+		// gates as GET /api/v1/config/diff and pin the priced snapshots.
+		if route == "POST /api/v1/config/diff" {
+			snaps, err := s.authorizeRESTConfigDiffPost(r, cfg, p)
+			if err != nil {
+				if slotErr, ok := err.(restConfigReadSlotError); ok {
+					writeError(w, http.StatusBadRequest, slotErr.Error())
+					return
+				}
+				deny(p, err)
+				return
+			}
+			if snaps.Present {
+				r = withRESTConfigReadSnapshots(r, snaps)
+			}
 		}
 		if required == config.PermConfig || required == config.PermMaint {
 			// Do not include the request body or credentials: config edits can

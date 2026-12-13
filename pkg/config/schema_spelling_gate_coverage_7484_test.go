@@ -682,7 +682,7 @@ var gateBlindCeiling = map[gateBlindClass]int{
 	// origin/master run of this same cell: master already exceeds the
 	// old ceilings by +8/+14/+10 from unrelated drift; only the +28
 	// delta here is this change's.)
-	gateBlindUnreachable: 190, // #18847: reconciled after #15659..#19204 schema additions (BGP prefix-limit teardown/multihop, DHCPv6 pinned-prefix, ISO address, etc.; exact member diff recorded in testdata/spelling_gate_members_7484.txt; was 162).
+	gateBlindUnreachable: 193, // #19589: +3 external *-file secret leaves requiring real 0600 files on disk (unit wg private-key-file/preshared-key-file, ri bgp group authentication-key-file); previously 190 (#18847).
 	// #8830: read, value deliberately ignored, advisory says so. Measured at
 	// this head: vrrp-group track-interface priority-cost (inet and inet6),
 	// security log stream transport tls-profile, system dataplane
@@ -714,7 +714,7 @@ var gateBlindCeiling = map[gateBlindClass]int{
 	// #12825 adds `security policy-stats system-wide` to this class after its
 	// accepted value began warning as ignored; the member registry records it.
 	// #12937 measures this population at 45.
-	gateBlindAdvisory: 105, // #18847: reconciled after #15943..#19204 accepted-only/refused-with-advisory leaves (BGP auth-algorithm/key-chain/prefix-limit/multihop, port-mirroring family, private-rg-election, default-policy, etc.; exact member diff recorded in testdata/spelling_gate_members_7484.txt; was 58).
+	gateBlindAdvisory: 117, // #19589: +12 external *-file secret leaves whose synthetic nonexistent probe paths warn under lenientSecretFiles (strict commits fail closed); previously 105 (#18847).
 	// #7132 raised this 175 -> 176 for `system ntp server ... prefer`.
 	//
 	// Raised deliberately, and it is the one kind of raise that is not a

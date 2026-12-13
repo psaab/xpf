@@ -472,6 +472,7 @@ command by editing cmdtree.
 | `pkg/authz/` | Server-side principal derivation and authorization shared by REST and gRPC local control-plane surfaces (#5278/#5561) |
 | `pkg/bootstrapshow/` | Day-0 / bootstrap config-import outcome renderer and status vocabulary (#4184) |
 | `pkg/cli/` | Interactive Junos-style CLI |
+| `pkg/client/` | Public typed Go REST client SDK with RFC 9110 ETag/If-Match concurrency, ephemeral RIB leases, and SSE streaming (#19589) |
 | `pkg/cliterm/` | Shared CLI terminal, pipe-filter, history, and operational show-argument grammar helpers (#17225) |
 | `pkg/clockskew/` | NTP clock-skew sampling and monitoring for clustered fabric RPC authentication |
 | `pkg/cluster/` | Chassis cluster HA (state machine, session sync, config sync, IPsec tunnel re-init sync) |
@@ -532,6 +533,7 @@ command by editing cmdtree.
 | `pkg/routing/` | Static routes, GRE tunnels, VRFs, XFRM interfaces, tunnel keepalives, rib-group + next-table route leaking via netlink |
 | `pkg/rpm/` | Real-time Performance Monitoring probe manager (ICMP, TCP, HTTP) |
 | `pkg/scheduler/` | Time-window evaluator for Junos `schedulers` blocks |
+| `pkg/secretfile/` | Hardened external credential file loader (`openat2` `RESOLVE_NO_SYMLINKS`, `fstat` mode/owner/size checks, memory zeroing, #19589) |
 | `pkg/showaudit/` | Cross-cutting gate ensuring rejected dataplane objects are not rendered as active (#6534) |
 | `pkg/snmp/` | SNMPv1/v2c/v3 agent (system + ifTable MIB, traps) |
 | `pkg/sysinfo/` | Shared host-system information renderers |

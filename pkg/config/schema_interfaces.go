@@ -735,7 +735,8 @@ func wireguardSchemaNode() *schemaNode {
 				validator:     ValidateInteger(1, 65535),
 				children:      nil,
 			},
-			"private-key": {desc: "Local static private key (base64 or hex)", args: 1, placeholder: "<key>", children: nil},
+			"private-key":      {desc: "Local static private key (base64 or hex)", args: 1, placeholder: "<key>", children: nil},
+			"private-key-file": {desc: "Path to 0600 file containing local static private key", args: 1, placeholder: "<path>", children: nil},
 			// peer is a NAMED-INSTANCE container keyed by the peer's
 			// public key (#1434 multi-peer): `peer <public-key> { ... }`.
 			// Modeled on vrrp-group (args:1 with a child block). A WG
@@ -756,7 +757,8 @@ func wireguardSchemaNode() *schemaNode {
 					validator:     ValidateInteger(0, 65535),
 					children:      nil,
 				},
-				"preshared-key": {desc: "Per-peer preshared key (base64 or hex)", args: 1, placeholder: "<key>", children: nil},
+				"preshared-key":      {desc: "Per-peer preshared key (base64 or hex)", args: 1, placeholder: "<key>", children: nil},
+				"preshared-key-file": {desc: "Path to 0600 file containing per-peer preshared key", args: 1, placeholder: "<path>", children: nil},
 			}},
 		},
 	}

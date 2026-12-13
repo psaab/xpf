@@ -1412,6 +1412,10 @@ func parseTunnelWireguard(tc *TunnelConfig, wgNode *Node) {
 			if v := nodeVal(prop); v != "" {
 				tc.WgLocalPrivkeyHex = NewSecret(normalizeWireguardKey(v))
 			}
+		case "private-key-file":
+			if v := nodeVal(prop); v != "" {
+				tc.wgLocalPrivkeyFile = v
+			}
 		}
 	}
 	var peers []*Node
@@ -1472,6 +1476,10 @@ func parseTunnelWireguardPeer(pubkey string, peerNode *Node) WgPeerConfig {
 		case "preshared-key":
 			if v := nodeVal(prop); v != "" {
 				peer.PresharedKeyHex = NewSecret(normalizeWireguardKey(v))
+			}
+		case "preshared-key-file":
+			if v := nodeVal(prop); v != "" {
+				peer.presharedKeyFile = v
 			}
 		}
 	}

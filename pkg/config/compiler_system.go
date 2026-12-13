@@ -1493,18 +1493,26 @@ func compileSystem(node *Node, sys *SystemConfig, cfg *Config, opts compileOpts,
 					auth.MetricsRequireAuth = true
 				}
 				for _, inst := range namedInstances(authNode.FindChildren("user")) {
-					if pwNode := inst.node.FindChild("password"); pwNode != nil {
+					pwNode := inst.node.FindChild("password")
+					pwFileNode := inst.node.FindChild("password-file")
+					if pwNode != nil || pwFileNode != nil {
 						class := lastAPIAuthClass(inst.node)
 						var expires time.Time
 						if raw, present := lastAPIAuthExpires(inst.node); present {
 							expires, _ = ParseAPIAuthExpiry(raw)
 						}
-						auth.Users = append(auth.Users, &APIAuthUser{
+						u := &APIAuthUser{
 							Username:  inst.name,
-							Password:  NewSecret(nodeVal(pwNode)),
 							Class:     class,
 							ExpiresAt: expires,
-						})
+						}
+						if pwNode != nil {
+							u.Password = NewSecret(nodeVal(pwNode))
+						}
+						if pwFileNode != nil {
+							u.passwordFile = nodeVal(pwFileNode)
+						}
+						auth.Users = append(auth.Users, u)
 					}
 				}
 				// #6692: api-key is `multi: true`, so a bracketed list
@@ -1516,9 +1524,15 @@ func compileSystem(node *Node, sys *SystemConfig, cfg *Config, opts compileOpts,
 						auth.APIKeys = append(auth.APIKeys, NewSecret(key))
 					}
 				}
+				for _, ch := range authNode.FindChildren("api-key-file") {
+					for _, path := range multiLeafAuthoredValues(ch) {
+						auth.apiKeyFiles = append(auth.apiKeyFiles, path)
+					}
+				}
 				for _, inst := range namedInstances(authNode.FindChildren("key")) {
 					secretNode := inst.node.FindChild("secret")
-					if secretNode == nil {
+					secretFileNode := inst.node.FindChild("secret-file")
+					if secretNode == nil && secretFileNode == nil {
 						continue
 					}
 					class := lastAPIAuthClass(inst.node)
@@ -1526,12 +1540,18 @@ func compileSystem(node *Node, sys *SystemConfig, cfg *Config, opts compileOpts,
 					if raw, present := lastAPIAuthExpires(inst.node); present {
 						expires, _ = ParseAPIAuthExpiry(raw)
 					}
-					auth.Keys = append(auth.Keys, &APIAuthKey{
+					k := &APIAuthKey{
 						Name:      inst.name,
-						Secret:    NewSecret(nodeVal(secretNode)),
 						Class:     class,
 						ExpiresAt: expires,
-					})
+					}
+					if secretNode != nil {
+						k.Secret = NewSecret(nodeVal(secretNode))
+					}
+					if secretFileNode != nil {
+						k.secretFile = nodeVal(secretFileNode)
+					}
+					auth.Keys = append(auth.Keys, k)
 				}
 			}
 		}

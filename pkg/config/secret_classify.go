@@ -292,10 +292,13 @@ func isCredentialShapedKeyword16731(k string) bool {
 		}
 	}
 	switch k {
-	case "secret", "master-password", "no-password-authentication", "no-passwords", "user-password":
+	case "secret", "master-password", "no-password-authentication", "no-passwords", "user-password",
+		"password-file", "secret-file":
 		// user-password (#15996) is structurally gated below: it is also a
 		// legal login user NAME, so shape-masking would hide the account
 		// identity in `system login user user-password class …`.
+		// password-file / secret-file carry filesystem paths to external
+		// secret files, never the secret bytes themselves (#19589).
 		return false
 	}
 	return strings.Contains(k, "secret") || strings.Contains(k, "password")

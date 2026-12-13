@@ -4066,6 +4066,10 @@ type compileOpts struct {
 	// stops judging once a committed config no longer compiles (#1960),
 	// because its accepted set is then unknown. check-config, day-0, direct
 	// CompileConfig and every tolerant compile leave it false.
+	// lenientSecretFiles downgrades external *-file secret-file load errors
+	// (missing/insecure/symlink file) to warnings on tolerant boot/peer-sync
+	// compiles (#19589). Strict commits always fail closed.
+	lenientSecretFiles     bool
 	judgePlaceholders18744 bool
 }
 
@@ -4116,6 +4120,7 @@ func lenientCompileOpts() (o compileOpts) {
 	o.tolerant = true
 	o.sanitizeFreeTextControlChars = true
 	o.lenientUnknownTopLevelStanza = true
+	o.lenientSecretFiles = true
 	o.lenientVRRPTrackDuplicates = true
 	o.lenientVRRPAuthentication = true
 	o.lenientVRRPGroupChildren15046 = true

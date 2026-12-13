@@ -102,9 +102,13 @@ var restRouteCommand = map[string]string{
 	"GET /api/v1/dhcp/leases":                          "show dhcp leases",
 	"GET /api/v1/dhcp/identifiers":                     "show dhcp client-identifier",
 	"GET /api/v1/routes":                               "show route",
+	"GET /api/v1/routing/ephemeral/sources":            "show route",
+	"GET /api/v1/routing/ephemeral/sources/{source}":   "show route",
+	"GET /api/v1/routing/ephemeral/routes":             "show route",
 	"GET /api/v1/config":                               "show configuration",
 	"GET /api/v1/config/show":                          "show configuration",
 	"GET /api/v1/config/compare":                       "show configuration",
+	"GET /api/v1/config/diff":                          "show configuration",
 	"GET /api/v1/config/show-rollback":                 "show configuration",
 	"GET /api/v1/config/export":                        "show configuration",
 	"GET /api/v1/config/search":                        "show configuration",
@@ -118,6 +122,7 @@ var restRouteCommand = map[string]string{
 	"POST /api/v1/dhcp/identifiers/clear":  "clear dhcp client-identifier",
 	"POST /api/v1/diagnostics/ping":        "ping",
 	"POST /api/v1/diagnostics/traceroute":  "traceroute",
+	"POST /api/v1/config/diff":             "show configuration",
 }
 
 // restRoutesNoCommand names every OTHER registered route with the REASON it has
@@ -165,6 +170,14 @@ var restRoutesNoCommand = map[string]string{
 	"POST /api/v1/config/confirm":          "config-mode: resolves a pending commit-confirmed, carries no path",
 	"POST /api/v1/config/enter":            "config-mode: acquires the configuration lock, carries no path",
 	"POST /api/v1/config/exit":             "config-mode: releases the configuration lock, carries no path",
+
+	// Ephemeral RIB API routes (#19589): REST-only dynamic route controller
+	// API with no operational CLI twin; fail-closed for command-restricted classes.
+	"PUT /api/v1/routing/ephemeral/sources/{source}":              "no operational twin: REST-only ephemeral RIB source lease API (#19589)",
+	"DELETE /api/v1/routing/ephemeral/sources/{source}":           "no operational twin: REST-only ephemeral RIB source lease API (#19589)",
+	"POST /api/v1/routing/ephemeral/sources/{source}/routes":      "no operational twin: REST-only ephemeral RIB route injection API (#19589)",
+	"POST /api/v1/routing/ephemeral/sources/{source}/routes:sync": "no operational twin: REST-only ephemeral RIB route sync API (#19589)",
+	"DELETE /api/v1/routing/ephemeral/sources/{source}/routes":    "no operational twin: REST-only ephemeral RIB route withdrawal API (#19589)",
 
 	// Request-decoded routes: the command depends on a field of the request, so
 	// it is resolved at call time by restRequestCommand9952 rather than keyed by
@@ -553,10 +566,11 @@ func restActionVerb9952(r *http.Request) string {
 // to alias is charged identically on both gates rather than reopening
 // the #14712 gap on this one.
 func canonicalRESTRoute14712(method, path string) string {
+	normPath := normalizeRESTRoutePath(path)
 	if method != http.MethodGet && isSafeHTTPMethod(method) {
-		return http.MethodGet + " " + path
+		return http.MethodGet + " " + normPath
 	}
-	return method + " " + path
+	return method + " " + normPath
 }
 
 func isRequestDecodedRoute9952(route string) bool {

@@ -723,7 +723,8 @@ var schemaSystem = &schemaNode{desc: "System configuration", children: map[strin
 				// rather than silently discarding a password or policy field.
 				"user": {desc: "Basic-auth user name for the REST API", args: 1, placeholder: "<username>",
 					closedWorld: true, children: map[string]*schemaNode{
-						"password": {desc: "Password", args: 1, placeholder: "<password>", valueType: ValueString, validator: ValidateAPIAuthBasicPassword, children: nil},
+						"password":      {desc: "Password", args: 1, placeholder: "<password>", valueType: ValueString, validator: ValidateAPIAuthBasicPassword, children: nil},
+						"password-file": {desc: "Path to 0600 file containing Basic-auth password", args: 1, placeholder: "<path>", children: nil},
 						"class": {desc: "Login class for this Basic identity", args: 1, placeholder: "<class-name>",
 							valueType:     ValueEnumOf,
 							valueDesc:     "System-defined class (super-user | operator | read-only | config-viewer | unauthorized) or a custom `login class <name>`",
@@ -737,11 +738,13 @@ var schemaSystem = &schemaNode{desc: "System configuration", children: map[strin
 				// `set ... api-key <key>` a distinct sibling instead of
 				// replacing the previous one. These identities inherit class
 				// and expiry from api-auth; named keys below can override both.
-				"api-key": {desc: "API key", args: 1, multi: true, placeholder: "<key>", valueType: ValueString, validator: ValidateAPIAuthKey, children: nil},
+				"api-key":      {desc: "API key", args: 1, multi: true, placeholder: "<key>", valueType: ValueString, validator: ValidateAPIAuthKey, children: nil},
+				"api-key-file": {desc: "Path to 0600 file containing API key", args: 1, multi: true, placeholder: "<path>", children: nil},
 				// Named API-key credentials use the same closed-body policy.
 				"key": {desc: "Named API key identity", args: 1, placeholder: "<key-name>",
 					closedWorld: true, children: map[string]*schemaNode{
-						"secret": {desc: "API key secret", args: 1, placeholder: "<key>", valueType: ValueString, validator: ValidateAPIAuthKey, children: nil},
+						"secret":      {desc: "API key secret", args: 1, placeholder: "<key>", valueType: ValueString, validator: ValidateAPIAuthKey, children: nil},
+						"secret-file": {desc: "Path to 0600 file containing named API key secret", args: 1, placeholder: "<path>", children: nil},
 						"class": {desc: "Login class for this API key", args: 1, placeholder: "<class-name>",
 							valueType:     ValueEnumOf,
 							valueDesc:     "System-defined class (super-user | operator | read-only | config-viewer | unauthorized) or a custom `login class <name>`",

@@ -31,6 +31,12 @@ type RouteProtocol struct {
 // RTPROT_STATIC and RTPROT_ZSTATIC back as ZEBRA_ROUTE_STATIC.
 const RouteProtocolZStatic = 196
 
+// RouteProtocolEphemeral is the private rtnetlink protocol value stamped on
+// routes installed by the TTL-leased ephemeral RIB (#19589). Placed at 0x59
+// directly beside ManagementVRFMultipathStaticProtocol (0x58), completely
+// disjoint from Linux UAPI and FRR protocol IDs (e.g. RTPROT_BGP = 186).
+const RouteProtocolEphemeral = 0x59
+
 // RTProtos are kernel UAPI rtm_protocol numbers (linux/rtnetlink.h):
 // REDIRECT=1, KERNEL=2, BOOT=3, STATIC=4, BGP=186, ISIS=187,
 // OSPF=188, RIP=189, DHCP=16. Literals, not golang.org/x/sys/unix
@@ -46,6 +52,7 @@ var routeProtocols = []RouteProtocol{
 	{Internal: "isis", RTProtos: []int{187}, Tag: "I", Junos: "IS-IS", Aliases: []string{"is-is"}},
 	{Internal: "ospf", RTProtos: []int{188}, Tag: "O", Junos: "OSPF"},
 	{Internal: "rip", RTProtos: []int{189}, Tag: "R", Junos: "RIP"},
+	{Internal: "ephemeral", RTProtos: []int{RouteProtocolEphemeral}, Tag: "E", Junos: "Ephemeral"},
 }
 
 // RouteProtocols returns the route-protocol SSOT in table order. The slice

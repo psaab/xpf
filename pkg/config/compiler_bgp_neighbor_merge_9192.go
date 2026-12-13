@@ -374,6 +374,10 @@ func applyBGPNeighborProps9192(neighbor *BGPNeighbor, child *Node, ownExport, ow
 			neighbor.Disable = true
 		case "authentication-key":
 			neighbor.AuthPassword = NewSecret(nodeVal(prop))
+			neighbor.authPasswordFile = ""
+		case "authentication-key-file":
+			neighbor.authPasswordFile = nodeVal(prop)
+			neighbor.AuthPassword = Secret{}
 		case "route-reflector-client":
 			neighbor.RouteReflectorClient = true
 		case "default-originate":

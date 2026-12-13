@@ -7,6 +7,7 @@ import (
 
 	"github.com/psaab/xpf/pkg/authz"
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/configstore"
 )
 
 // restConfigReadSnapshotsKey carries the deep-copy trees the REST
@@ -158,7 +159,7 @@ func (s *Server) authorizeRESTConfigRead(r *http.Request, cfg *config.Config, p 
 		// regardless of ?target= — see /config above).
 		snaps, priceCfg := s.activeWholeSnap15994(cfg)
 		return snaps, config.AuthorizeConfigShowWholeAtTree(priceCfg, class, "", []*config.ConfigTree{snaps.Primary})
-	case "GET /api/v1/config/compare":
+	case "GET /api/v1/config/compare", "GET /api/v1/config/diff":
 		// REST compare: ?rollback?N selects the rollback baseline
 		// (configCompareHandler): rollback>0 diffs slot vs candidate,
 		// rollback=0 (absent) diffs candidate vs active. Price the
@@ -246,6 +247,74 @@ func (s *Server) authorizeRESTConfigRead(r *http.Request, cfg *config.Config, p 
 			config.ConfigShowDisplaySuffix(restShowFormat(format)), trees)
 	}
 	return restConfigReadSnapshots{}, nil
+}
+
+// authorizeRESTConfigDiffPost adjudicates POST /api/v1/config/diff against the
+// class's *-configuration and show-compare *-commands rules (#14707, #19589),
+// mirroring GET /api/v1/config/diff and attaching the priced snapshots so the
+// handler renders the exact authorized generation.
+func (s *Server) authorizeRESTConfigDiffPost(r *http.Request, cfg *config.Config, p authz.Principal) (restConfigReadSnapshots, error) {
+	class := p.Class
+	if class == "" || p.Superuser {
+		return restConfigReadSnapshots{}, nil
+	}
+	var req ConfigDiffRequest
+	if err := decodeRESTConfigBody(r, &req); err != nil {
+		// Malformed or missing body: fail closed across BOTH *-configuration
+		// and *-commands rules before letting the handler return 400 (#10306).
+		return restConfigReadSnapshots{}, config.AuthorizeConfigShowCompare(cfg, class)
+	}
+	if req.Rollback < 0 || s == nil || s.store == nil {
+		return restConfigReadSnapshots{}, config.AuthorizeConfigShowCompare(cfg, class)
+	}
+	if req.Candidate != "" {
+		snaps, priceCfg := s.activeWholeSnap15994(cfg)
+		if len(req.Candidate) > configstore.MaxConfigSize {
+			if err := config.AuthorizeConfigShowWholeAtTree(priceCfg, class, "", []*config.ConfigTree{snaps.Primary}); err != nil {
+				return snaps, err
+			}
+			return restConfigReadSnapshots{}, nil
+		}
+		parsed, errs := config.NewParser(req.Candidate).Parse()
+		if len(errs) > 0 {
+			if err := config.AuthorizeConfigShowWholeAtTree(priceCfg, class, "", []*config.ConfigTree{snaps.Primary}); err != nil {
+				return snaps, err
+			}
+			return restConfigReadSnapshots{}, nil
+		}
+		snaps.Other = parsed
+		snaps.Renders = true
+		return snaps, config.AuthorizeConfigShowCompareAtTree(priceCfg, class, snaps.Primary, parsed)
+	}
+	snaps := restConfigReadSnapshots{Present: true, NodeID: -1}
+	priceCfg := cfg
+	if req.Rollback > 0 {
+		cap := s.store.CaptureRollback(req.Rollback, false)
+		if cap.Cfg != nil {
+			priceCfg = cap.Cfg
+		}
+		snaps.NodeID = cap.NodeID
+		snaps.Primary, snaps.Other = cap.Slot, cap.Other
+		snaps.Renders = snaps.Other != nil
+		snaps.SlotErr = cap.Err
+		if cap.Err == nil && snaps.Other == nil {
+			snaps.NoCandidate = true
+		}
+		if cap.Err != nil {
+			if err := config.AuthorizeConfigShowCompareCommand(priceCfg, class, nil); err != nil {
+				return snaps, err
+			}
+			return snaps, restConfigReadSlotError{err: cap.Err}
+		}
+		return snaps, config.AuthorizeConfigShowCompareAtTree(priceCfg, class, cap.Slot, cap.Other)
+	}
+	scfg, active, candidate, _ := s.store.CompareSnapshot()
+	if scfg != nil {
+		priceCfg = scfg
+	}
+	snaps.Primary, snaps.Other = active, candidate
+	snaps.Renders = candidate != nil
+	return snaps, config.AuthorizeConfigShowCompareAtTree(priceCfg, class, active, candidate)
 }
 
 // activeWholeSnap15994 captures the ACTIVE tree + its own cfg for

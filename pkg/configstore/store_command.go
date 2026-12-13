@@ -56,34 +56,42 @@ func (s *Store) SetAsQuotedGroupedPlantClass(sessionID, plantClass string, path 
 }
 
 func (s *Store) setAsQuotedGroupedPlantClass(sessionID, plantClass string, path []string, quoted, grouped []bool, closed ...bool) error {
+	_, err := s.setAsQuotedGroupedPlantClassIfMatch(sessionID, plantClass, path, quoted, grouped, nil, closed...)
+	return err
+}
+
+func (s *Store) setAsQuotedGroupedPlantClassIfMatch(sessionID, plantClass string, path []string, quoted, grouped []bool, ifMatch []string, closed ...bool) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if err := s.ensureWritableLocked(); err != nil {
-		return err
+		return "", err
 	}
 	if err := s.ensureHolderLocked(sessionID); err != nil {
-		return err
+		return "", err
 	}
 	if s.candidate == nil {
-		return fmt.Errorf("not in configuration mode")
+		return "", fmt.Errorf("not in configuration mode")
+	}
+	if err := s.checkCandidateIfMatchLocked(ifMatch); err != nil {
+		return "", err
 	}
 	before := s.candidate.Clone()
 	if len(path) > config.MaxParseNodes {
-		return fmt.Errorf("config exceeds node budget %d (#15999)", config.MaxParseNodes)
+		return "", fmt.Errorf("config exceeds node budget %d (#15999)", config.MaxParseNodes)
 	}
 	if err := s.candidate.SetPathQuotedGrouped(path, quoted, grouped, closed...); err != nil {
-		return err
+		return "", err
 	}
 	if s.candidate.NodeCount() > config.MaxParseNodes {
 		s.candidate = before
-		return fmt.Errorf("config exceeds node budget %d (#15999)", config.MaxParseNodes)
+		return "", fmt.Errorf("config exceeds node budget %d (#15999)", config.MaxParseNodes)
 	}
 	config.StampChangedEventPlantClasses(before, s.candidate, plantClass)
 	s.touchConfigLockLocked()       // #4476: refresh the config-lock idle lease
 	s.bumpCandidateMutationLocked() // #5848: candidate changed — advance the generation
 	s.dirty = true
-	return nil
+	return s.candidateETagLocked(), nil
 }
 
 // SetFromInput parses a "set ..." command string and applies it.
@@ -136,27 +144,35 @@ func (s *Store) DeleteAsGroupedPlantClass(sessionID, plantClass string, path []s
 }
 
 func (s *Store) deleteAsGroupedPlantClass(sessionID, plantClass string, path []string, grouped []bool) error {
+	_, err := s.deleteAsGroupedPlantClassIfMatch(sessionID, plantClass, path, grouped, nil)
+	return err
+}
+
+func (s *Store) deleteAsGroupedPlantClassIfMatch(sessionID, plantClass string, path []string, grouped []bool, ifMatch []string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if err := s.ensureWritableLocked(); err != nil {
-		return err
+		return "", err
 	}
 	if err := s.ensureHolderLocked(sessionID); err != nil {
-		return err
+		return "", err
 	}
 	if s.candidate == nil {
-		return fmt.Errorf("not in configuration mode")
+		return "", fmt.Errorf("not in configuration mode")
+	}
+	if err := s.checkCandidateIfMatchLocked(ifMatch); err != nil {
+		return "", err
 	}
 	before := s.candidate.Clone()
 	if err := s.candidate.DeletePathGrouped(path, grouped); err != nil {
-		return err
+		return "", err
 	}
 	config.StampChangedEventPlantClasses(before, s.candidate, plantClass)
 	s.touchConfigLockLocked()       // #4476: refresh the config-lock idle lease
 	s.bumpCandidateMutationLocked() // #5848: candidate changed — advance the generation
 	s.dirty = true
-	return nil
+	return s.candidateETagLocked(), nil
 }
 
 // DeleteFromInput parses a "delete ..." command string and applies it.
@@ -205,26 +221,34 @@ func (s *Store) DeactivateFromInputAs(sessionID, input string) error {
 // DeactivateFromInputAsPlantClass binds the authenticated planting class
 // atomically with a deactivate mutation.
 func (s *Store) DeactivateFromInputAsPlantClass(sessionID, plantClass, input string) error {
+	_, err := s.deactivateFromInputAsPlantClassIfMatch(sessionID, plantClass, input, nil)
+	return err
+}
+
+func (s *Store) deactivateFromInputAsPlantClassIfMatch(sessionID, plantClass, input string, ifMatch []string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.ensureWritableLocked(); err != nil {
-		return err
+		return "", err
 	}
 	if err := s.ensureHolderLocked(sessionID); err != nil {
-		return err
+		return "", err
 	}
 	if s.candidate == nil {
-		return fmt.Errorf("not in configuration mode")
+		return "", fmt.Errorf("not in configuration mode")
+	}
+	if err := s.checkCandidateIfMatchLocked(ifMatch); err != nil {
+		return "", err
 	}
 	before := s.candidate.Clone()
 	if err := applyEditLine(s.candidate, "deactivate "+input); err != nil {
-		return err
+		return "", err
 	}
 	config.StampChangedEventPlantClasses(before, s.candidate, plantClass)
 	s.touchConfigLockLocked()       // #4476: refresh the config-lock idle lease
 	s.bumpCandidateMutationLocked() // #5848: candidate changed — advance the generation
 	s.dirty = true
-	return nil
+	return s.candidateETagLocked(), nil
 }
 
 // ActivateFromInput clears the inactive marker on the candidate node at the
@@ -242,26 +266,34 @@ func (s *Store) ActivateFromInputAs(sessionID, input string) error {
 // ActivateFromInputAsPlantClass binds the authenticated planting class
 // atomically with an activate mutation.
 func (s *Store) ActivateFromInputAsPlantClass(sessionID, plantClass, input string) error {
+	_, err := s.activateFromInputAsPlantClassIfMatch(sessionID, plantClass, input, nil)
+	return err
+}
+
+func (s *Store) activateFromInputAsPlantClassIfMatch(sessionID, plantClass, input string, ifMatch []string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.ensureWritableLocked(); err != nil {
-		return err
+		return "", err
 	}
 	if err := s.ensureHolderLocked(sessionID); err != nil {
-		return err
+		return "", err
 	}
 	if s.candidate == nil {
-		return fmt.Errorf("not in configuration mode")
+		return "", fmt.Errorf("not in configuration mode")
+	}
+	if err := s.checkCandidateIfMatchLocked(ifMatch); err != nil {
+		return "", err
 	}
 	before := s.candidate.Clone()
 	if err := applyEditLine(s.candidate, "activate "+input); err != nil {
-		return err
+		return "", err
 	}
 	config.StampChangedEventPlantClasses(before, s.candidate, plantClass)
 	s.touchConfigLockLocked()       // #4476: refresh the config-lock idle lease
 	s.bumpCandidateMutationLocked() // #5848: candidate changed — advance the generation
 	s.dirty = true
-	return nil
+	return s.candidateETagLocked(), nil
 }
 
 // Copy duplicates a config subtree from srcPath to dstPath.
@@ -404,35 +436,43 @@ func (s *Store) AnnotateAs(sessionID string, path []string, comment string) erro
 // AnnotateAsPlantClass binds the authenticated planting class atomically with
 // the annotation mutation.
 func (s *Store) AnnotateAsPlantClass(sessionID, plantClass string, path []string, comment string) error {
+	_, err := s.annotateAsPlantClassIfMatch(sessionID, plantClass, path, comment, nil)
+	return err
+}
+
+func (s *Store) annotateAsPlantClassIfMatch(sessionID, plantClass string, path []string, comment string, ifMatch []string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if err := s.ensureWritableLocked(); err != nil {
-		return err
+		return "", err
 	}
 	if err := s.ensureHolderLocked(sessionID); err != nil {
-		return err
+		return "", err
 	}
 	if s.candidate == nil {
-		return fmt.Errorf("not in configuration mode")
+		return "", fmt.Errorf("not in configuration mode")
+	}
+	if err := s.checkCandidateIfMatchLocked(ifMatch); err != nil {
+		return "", err
 	}
 	// #3900: reject comments that could escape the emitted block comment or
 	// inject control characters. The strict commit path remains a backstop.
 	if err := config.ValidateAnnotationText(comment); err != nil {
-		return err
+		return "", err
 	}
 
 	// #4587: navigatePath consumes multi-key configuration nodes as units,
 	// unlike the original one-token-per-node walk.
 	beforeTree := s.candidate.Clone()
 	if err := s.candidate.AnnotatePath(path, comment); err != nil {
-		return err
+		return "", err
 	}
 	config.StampChangedEventPlantClasses(beforeTree, s.candidate, plantClass)
 	s.touchConfigLockLocked()       // #4476: refresh the config-lock idle lease
 	s.bumpCandidateMutationLocked() // #5848: candidate changed — advance the generation
 	s.dirty = true
-	return nil
+	return s.candidateETagLocked(), nil
 }
 
 // LoadOverride replaces the entire candidate config with the parsed input.
@@ -447,12 +487,23 @@ func (s *Store) LoadOverrideAs(sessionID, content string) error {
 // LoadOverrideAsPlantClass binds the authenticated planting class atomically
 // with the complete replacement candidate.
 func (s *Store) LoadOverrideAsPlantClass(sessionID, plantClass, content string) error {
+	_, err := s.loadOverrideAsPlantClassIfMatch(sessionID, plantClass, content, nil)
+	return err
+}
+
+func (s *Store) loadOverrideAsPlantClassIfMatch(sessionID, plantClass, content string, ifMatch []string) (string, error) {
 	if err := checkConfigSize(content); err != nil {
-		return err
+		return "", err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.loadOverrideLocked(sessionID, plantClass, content, ifMatch); err != nil {
+		return "", err
+	}
+	return s.candidateETagLocked(), nil
+}
 
+func (s *Store) loadOverrideLocked(sessionID, plantClass, content string, ifMatch []string) error {
 	if err := s.ensureWritableLocked(); err != nil {
 		return err
 	}
@@ -461,6 +512,9 @@ func (s *Store) LoadOverrideAsPlantClass(sessionID, plantClass, content string) 
 	}
 	if s.candidate == nil {
 		return fmt.Errorf("not in configuration mode")
+	}
+	if err := s.checkCandidateIfMatchLocked(ifMatch); err != nil {
+		return err
 	}
 
 	// #7527: classify the input before parsing it. LoadOverride used to call
@@ -505,9 +559,20 @@ func (s *Store) LoadOverrideAsPlantClass(sessionID, plantClass, content string) 
 // LoadRescueAsPlantClass replaces the candidate with the saved rescue config.
 // It never promotes or persists that candidate.
 func (s *Store) LoadRescueAsPlantClass(sessionID, plantClass string) error {
+	_, err := s.loadRescueAsPlantClassIfMatch(sessionID, plantClass, nil)
+	return err
+}
+
+func (s *Store) loadRescueAsPlantClassIfMatch(sessionID, plantClass string, ifMatch []string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.loadRescueLocked(sessionID, plantClass, ifMatch); err != nil {
+		return "", err
+	}
+	return s.candidateETagLocked(), nil
+}
 
+func (s *Store) loadRescueLocked(sessionID, plantClass string, ifMatch []string) error {
 	if err := s.ensureWritableLocked(); err != nil {
 		return err
 	}
@@ -516,6 +581,9 @@ func (s *Store) LoadRescueAsPlantClass(sessionID, plantClass string) error {
 	}
 	if s.candidate == nil {
 		return fmt.Errorf("not in configuration mode")
+	}
+	if err := s.checkCandidateIfMatchLocked(ifMatch); err != nil {
+		return err
 	}
 
 	data, err := ReadBoundedFile(s.rescuePath(), MaxConfigSize)
@@ -666,12 +734,23 @@ func (s *Store) LoadMergeAs(sessionID, content string) error {
 // LoadMergeAsPlantClass binds the authenticated planting class atomically
 // with the complete merge candidate.
 func (s *Store) LoadMergeAsPlantClass(sessionID, plantClass, content string) error {
+	_, err := s.loadMergeAsPlantClassIfMatch(sessionID, plantClass, content, nil)
+	return err
+}
+
+func (s *Store) loadMergeAsPlantClassIfMatch(sessionID, plantClass, content string, ifMatch []string) (string, error) {
 	if err := checkConfigSize(content); err != nil {
-		return err
+		return "", err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.loadMergeLocked(sessionID, plantClass, content, ifMatch); err != nil {
+		return "", err
+	}
+	return s.candidateETagLocked(), nil
+}
 
+func (s *Store) loadMergeLocked(sessionID, plantClass, content string, ifMatch []string) error {
 	if err := s.ensureWritableLocked(); err != nil {
 		return err
 	}
@@ -680,6 +759,9 @@ func (s *Store) LoadMergeAsPlantClass(sessionID, plantClass, content string) err
 	}
 	if s.candidate == nil {
 		return fmt.Errorf("not in configuration mode")
+	}
+	if err := s.checkCandidateIfMatchLocked(ifMatch); err != nil {
+		return err
 	}
 
 	// Detect format: if content has set/delete/deactivate/activate lines,
@@ -964,19 +1046,27 @@ func (s *Store) LoadSetAs(sessionID, content string) (int, error) {
 // LoadSetAsPlantClass binds the authenticated planting class atomically with
 // the complete flat-script candidate mutation.
 func (s *Store) LoadSetAsPlantClass(sessionID, plantClass, content string) (int, error) {
+	count, _, err := s.loadSetAsPlantClassIfMatch(sessionID, plantClass, content, nil)
+	return count, err
+}
+
+func (s *Store) loadSetAsPlantClassIfMatch(sessionID, plantClass, content string, ifMatch []string) (int, string, error) {
 	if err := checkConfigSize(content); err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.ensureWritableLocked(); err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	if err := s.ensureHolderLocked(sessionID); err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	if s.candidate == nil {
-		return 0, fmt.Errorf("not in configuration mode")
+		return 0, "", fmt.Errorf("not in configuration mode")
+	}
+	if err := s.checkCandidateIfMatchLocked(ifMatch); err != nil {
+		return 0, "", err
 	}
 	// #14145: route through the same shared classifier the authorization
 	// gate uses, so the store applies exactly the representation that was
@@ -989,7 +1079,7 @@ func (s *Store) LoadSetAsPlantClass(sessionID, plantClass, content string) (int,
 	// as LoadMerge/LoadOverride already do.
 	_, flatContent, err := config.ClassifyLoadContent(content)
 	if err != nil {
-		return 0, fmt.Errorf("parse error: %w", err)
+		return 0, "", fmt.Errorf("parse error: %w", err)
 	}
 	working := s.candidate.Clone()
 	// #15999: shared node budget in parser units (1+len(Keys) per node),
@@ -998,15 +1088,15 @@ func (s *Store) LoadSetAsPlantClass(sessionID, plantClass, content string) (int,
 	lines := strings.Split(flatContent, "\n")
 	count, err := replayFlatLines15999(working, lines)
 	if err != nil {
-		return count, err
+		return count, "", err
 	}
 	if err := checkCandidateFormatSetBudgetProgress(s.candidate, working); err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	config.StampChangedEventPlantClasses(s.candidate, working, plantClass)
 	s.candidate = working
 	s.touchConfigLockLocked()       // #4476: refresh the config-lock idle lease
 	s.bumpCandidateMutationLocked() // #5848: candidate changed — advance the generation
 	s.dirty = true
-	return count, nil
+	return count, s.candidateETagLocked(), nil
 }

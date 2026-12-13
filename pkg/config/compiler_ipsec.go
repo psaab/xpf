@@ -622,6 +622,10 @@ func compileIKE(node *Node, sec *SecurityConfig) error {
 					pol.PSKHex = false
 					pol.PSKQualifierInvalidSpec = ""
 				}
+			case "pre-shared-key-file":
+				if v != "" {
+					pol.pskFile = v
+				}
 			}
 		}
 		sec.IPsec.IKEPolicies[pol.Name] = pol
@@ -1019,6 +1023,10 @@ func compileIPsec(node *Node, sec *SecurityConfig) error {
 					vpn.PSK = NewSecret(value)
 					vpn.PSKHex = false
 					vpn.PSKQualifierInvalidSpec = ""
+				}
+			case "pre-shared-key-file":
+				if v != "" {
+					vpn.pskFile = v
 				}
 			case "local-address":
 				vpn.LocalAddr = v

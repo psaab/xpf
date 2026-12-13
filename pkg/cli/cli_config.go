@@ -321,11 +321,28 @@ func (c *CLI) handleCommit(args []string) error {
 		}
 	}
 	if len(args) > 0 && args[0] == "check" {
+		showImpact := false
+		if len(args) == 2 && (args[1] == "impact" || args[1] == "--impact") {
+			showImpact = true
+		} else if len(args) > 1 {
+			return fmt.Errorf("usage: commit check [impact|--impact]")
+		}
 		compiled, err := c.store.CommitCheck()
 		if err != nil {
 			return fmt.Errorf("commit check failed: %w", err)
 		}
 		printConfigWarnings(compiled.Warnings)
+		if showImpact {
+			scfg, activeTree, candTree, _ := c.store.CompareSnapshot()
+			if c.UserClass() != "" {
+				if err := config.AuthorizeConfigShowCompareAtTree(scfg, c.UserClass(), activeTree, candTree); err != nil {
+					return err
+				}
+			}
+			if candTree != nil {
+				fmt.Print(config.RenderImpactPlan(config.PlanConfigImpact(activeTree, candTree)))
+			}
+		}
 		fmt.Println("configuration check succeeds")
 		return nil
 	}
@@ -570,6 +587,21 @@ func (c *CLI) handleConfigShow(args []string) error {
 				}
 				return nil
 			}
+			if len(pipeRest) == 2 && pipeRest[1] == "impact" {
+				var activeTree, candTree *config.ConfigTree
+				if c.snapshotsCaptured15995() {
+					activeTree = c.renderSnapshot15995("active")
+					candTree = c.renderSnapshot15995("candidate")
+				} else {
+					activeTree, candTree = c.store.CompareTrees()
+				}
+				if candTree == nil {
+					fmt.Print("No candidate configuration (not in configuration mode)\n")
+					return nil
+				}
+				fmt.Print(config.RenderImpactPlan(config.PlanConfigImpactAtPath(activeTree, candTree, comparePath)))
+				return nil
+			}
 			if len(pipeRest) == 3 && pipeRest[1] == "rollback" {
 				// #15657 V45-03: rollback 0 is the active config,
 				// so `show | compare rollback 0` == `show | compare`.
@@ -604,7 +636,7 @@ func (c *CLI) handleConfigShow(args []string) error {
 				fmt.Print(diff)
 				return nil
 			}
-			return fmt.Errorf("usage: show | compare [rollback <N>]")
+			return fmt.Errorf("usage: show | compare [impact | rollback <N>]")
 		case format != displayPipeNone:
 			// handled below with displayPath
 		default:

@@ -27,6 +27,7 @@ import (
 
 	"github.com/psaab/xpf/pkg/cliterm"
 	"github.com/psaab/xpf/pkg/cmdtree"
+	"github.com/psaab/xpf/pkg/config"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 )
 
@@ -412,6 +413,9 @@ func (c *ctl) handleConfigShow(args []string, quoted []bool) error {
 		// #15272 B24-03: scoped compare filters server-side; the path is
 		// editPath+typed path, exactly as the local console computes it.
 		comparePath := append(append([]string(nil), c.editPath...), path...)
+		if len(pipe) == 2 && pipe[1] == "impact" {
+			return c.showCompareImpact(comparePath)
+		}
 		var n int32
 		switch {
 		case len(pipe) == 1:
@@ -426,7 +430,7 @@ func (c *ctl) handleConfigShow(args []string, quoted []bool) error {
 				return err
 			}
 		default:
-			return fmt.Errorf("usage: show | compare [rollback <N>]")
+			return fmt.Errorf("usage: show | compare [impact | rollback <N>]")
 		}
 		resp, err := c.client.ShowCompare(c.ctx(), &pb.ShowCompareRequest{RollbackN: n, Path: comparePath})
 		if err != nil {
@@ -455,6 +459,61 @@ func (c *ctl) handleConfigShow(args []string, quoted []bool) error {
 	}
 	fmt.Print(resp.Output)
 	return nil
+}
+
+// showCompareImpact fetches the server-authorized redacted active and candidate
+// configurations in set format (scoped to comparePath when non-empty) and
+// renders the structured restart-impact plan (#19589).
+func (c *ctl) showCompareImpact(comparePath []string) error {
+	activeResp, err := c.client.ShowConfig(c.ctx(), &pb.ShowConfigRequest{
+		Format: pb.ConfigFormat_SET,
+		Target: pb.ConfigTarget_ACTIVE,
+		Path:   comparePath,
+	})
+	if err != nil {
+		return fmt.Errorf("%w", err)
+	}
+	candResp, err := c.client.ShowConfig(c.ctx(), &pb.ShowConfigRequest{
+		Format: pb.ConfigFormat_SET,
+		Target: pb.ConfigTarget_CANDIDATE,
+		Path:   comparePath,
+	})
+	if err != nil {
+		return fmt.Errorf("%w", err)
+	}
+	activeTree, err := parseRemoteSetConfigTree(activeResp.Output)
+	if err != nil {
+		return fmt.Errorf("parse active config for impact diff: %w", err)
+	}
+	candTree, err := parseRemoteSetConfigTree(candResp.Output)
+	if err != nil {
+		return fmt.Errorf("parse candidate config for impact diff: %w", err)
+	}
+	fmt.Print(config.RenderImpactPlan(config.PlanConfigImpactAtPath(activeTree, candTree, comparePath)))
+	return nil
+}
+
+func parseRemoteSetConfigTree(text string) (*config.ConfigTree, error) {
+	tree := &config.ConfigTree{}
+	for _, raw := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		verb, path, quoted, grouped, closed, err := config.ParseSetVerbGroupedClosed(line)
+		if err != nil {
+			return nil, err
+		}
+		switch verb {
+		case "set":
+			if err := tree.SetPathQuotedGrouped(path, quoted, grouped, closed); err != nil {
+				return nil, err
+			}
+		case "deactivate":
+			_ = tree.DeactivatePathGrouped(path, grouped)
+		}
+	}
+	return tree, nil
 }
 
 // showPipeIndex returns the index of the first bare `|` operator token in

@@ -1163,6 +1163,9 @@ func compileExpanded(tree *ConfigTree, opts compileOpts) (*Config, error) {
 	if err := compileSections(tree, cfg, opts); err != nil {
 		return nil, err
 	}
+	if err := resolveSecretFiles(cfg, opts.lenientSecretFiles); err != nil {
+		return nil, err
+	}
 	// #16604/#17677: routing-instance `default` is declaration-sensitive.
 	// Resolve the authored literals only after all top-level sections have
 	// compiled, because routing-instances may follow security in source order.

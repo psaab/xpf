@@ -1604,7 +1604,8 @@ var schemaSecurity = &schemaNode{desc: "Security configuration", closedWorld: tr
 			// statement ended, so a packed tail carrying a SECOND statement
 			// (`... mode main`) could not be split and the second was swallowed
 			// (#8768). Declaring the arity is what makes the split possible.
-			"pre-shared-key": {desc: "Pre-shared key (ascii-text <key>)", args: 2, placeholder: "ascii-text <key>", children: nil},
+			"pre-shared-key":      {desc: "Pre-shared key (ascii-text <key>)", args: 2, placeholder: "ascii-text <key>", children: nil},
+			"pre-shared-key-file": {desc: "Path to 0600 file containing pre-shared key", args: 1, placeholder: "<path>", children: nil},
 			// #15752 (G18-02): Junos cert counterpart to pre-shared-key.
 			"local-certificate": {desc: "Local certificate for IKE authentication", args: 1, placeholder: "<certificate-name>", children: nil},
 		}},
@@ -1816,12 +1817,13 @@ var schemaSecurity = &schemaNode{desc: "Security configuration", closedWorld: tr
 			// the nested `ike { ... }` spelling. Model both forms so direct
 			// configurations commit and a misspelled direct leaf is rejected
 			// by the inherited closed-world boundary.
-			"gateway":         {desc: "IKE gateway reference", args: 1, placeholder: "<gateway-name>", children: nil},
-			"ipsec-policy":    {desc: "IPsec policy reference", args: 1, placeholder: "<policy-name>", children: nil},
-			"local-identity":  {desc: "Local identity (default local traffic selector)", args: 1, placeholder: "<identity>", children: nil},
-			"remote-identity": {desc: "Remote identity (default remote traffic selector)", args: 1, placeholder: "<identity>", children: nil},
-			"pre-shared-key":  {desc: "Pre-shared key for this VPN", args: 1, placeholder: "<key>", children: nil},
-			"local-address":   {desc: "Local tunnel endpoint address", args: 1, placeholder: "<address>", children: nil},
+			"gateway":             {desc: "IKE gateway reference", args: 1, placeholder: "<gateway-name>", children: nil},
+			"ipsec-policy":        {desc: "IPsec policy reference", args: 1, placeholder: "<policy-name>", children: nil},
+			"local-identity":      {desc: "Local identity (default local traffic selector)", args: 1, placeholder: "<identity>", children: nil},
+			"remote-identity":     {desc: "Remote identity (default remote traffic selector)", args: 1, placeholder: "<identity>", children: nil},
+			"pre-shared-key":      {desc: "Pre-shared key for this VPN", args: 1, placeholder: "<key>", children: nil},
+			"pre-shared-key-file": {desc: "Path to 0600 file containing pre-shared key for this VPN", args: 1, placeholder: "<path>", children: nil},
+			"local-address":       {desc: "Local tunnel endpoint address", args: 1, placeholder: "<address>", children: nil},
 			// #4313 PR-C — closed-world flip. The Junos IPsec
 			// `traffic-selector <name>` block is LEAF-COMPLETE: its entire
 			// grammar is exactly `local-ip <prefix>` and `remote-ip <prefix>`

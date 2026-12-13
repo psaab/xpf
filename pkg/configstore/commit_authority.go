@@ -172,6 +172,10 @@ type CommitAuthority struct {
 	gateCandidateGen uint64
 	gateActive       *config.ConfigTree
 	gateCfg          *config.Config
+	// ifMatchActive carries optional RFC 9110 If-Match header values checked
+	// against the active configuration ETag at authorization AND atomically
+	// re-verified under Store.mu at commit promotion (#19589).
+	ifMatchActive []string
 }
 
 // InternalCommitter returns an explicitly unattributed authority for a
@@ -268,7 +272,10 @@ func (s *Store) verifyCommitAuthorityLocked(a CommitAuthority) error {
 					ErrCommitCandidateChanged, a.pinnedCandidateGen, s.candidateGen)
 			}
 		}
-		return s.verifyGateBindingLocked(a)
+		if err := s.verifyGateBindingLocked(a); err != nil {
+			return err
+		}
+		return s.checkActiveIfMatchLocked(a.ifMatchActive)
 	default:
 		return ErrCommitAuthorityMissing
 	}
@@ -403,24 +410,42 @@ func (s *Store) AuthorizeCommit(sessionID string) (CommitAuthority, error) {
 // directly-constructed InternalCommitter()/InternalCommitterAs
 // authorities, which carry no mint-time lock state.
 func (s *Store) AuthorizeCommitAs(sessionID, principal string) (CommitAuthority, error) {
+	return s.AuthorizeCommitAsIfMatch(sessionID, principal, nil)
+}
+
+// AuthorizeCommitAsIfMatch is AuthorizeCommitAs with an optional RFC 9110
+// If-Match precondition evaluated atomically under the store write lock AFTER
+// holder ownership is verified (so a non-holder gets ErrConfigLockedByOther
+// without disclosing the live ETag) and re-verified at promotion time (#19589).
+func (s *Store) AuthorizeCommitAsIfMatch(sessionID, principal string, ifMatch []string) (CommitAuthority, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.ensureHolderLocked(sessionID); err != nil {
 		return CommitAuthority{}, err
 	}
 	if sessionID == "" {
+		if err := s.checkActiveIfMatchLocked(ifMatch); err != nil {
+			return CommitAuthority{}, err
+		}
+		cloned := append([]string(nil), ifMatch...)
 		if !s.configDir || s.effectiveHolderLocked() == "" {
 			return CommitAuthority{
 				kind:             authorityInternalEpochBound,
 				journalPrincipal: principal,
 				epoch:            s.holderEpoch,
 				discardGen:       s.rollbackDiscardGen,
+				ifMatchActive:    cloned,
 			}, nil
 		}
-		return InternalCommitterAs(principal), nil
+		auth := InternalCommitterAs(principal)
+		auth.ifMatchActive = cloned
+		return auth, nil
 	}
 	if !s.configDir || s.effectiveHolderLocked() != sessionID {
 		return CommitAuthority{}, fmt.Errorf("%w", ErrConfigLockedByOther)
+	}
+	if err := s.checkActiveIfMatchLocked(ifMatch); err != nil {
+		return CommitAuthority{}, err
 	}
 	return CommitAuthority{
 		kind:             authorityHolder,
@@ -428,6 +453,7 @@ func (s *Store) AuthorizeCommitAs(sessionID, principal string) (CommitAuthority,
 		journalPrincipal: principal,
 		epoch:            s.holderEpoch,
 		discardGen:       s.rollbackDiscardGen,
+		ifMatchActive:    append([]string(nil), ifMatch...),
 	}, nil
 }
 

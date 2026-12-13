@@ -976,6 +976,7 @@ type BGPNeighbor struct {
 	CrossFamilyInet      bool     `json:"-"` // IPv6 peer's unrenderable inet family; suppresses default activation (#12185)
 	GroupName            string   // BGP group name (for display)
 	AuthPassword         Secret   // TCP MD5 password for BGP session; redacted on marshal (#2053)
+	authPasswordFile     string   // optional 0600 secretfile path resolved during compile (#19589)
 	BFD                  bool     // enable BFD for this neighbor
 	BFDInterval          int      // BFD minimum interval in ms (0 = default 300)
 	BFDMultiplier        int      // BFD detect-multiplier (0 = default 3)
@@ -1083,9 +1084,10 @@ type TunnelConfig struct {
 	// sorts WgPeers by pubkey at the snapshot-builder boundary so both
 	// HA nodes serialize byte-identical snapshots (compile determinism,
 	// docs/research/1434-multitunnel-wg/plan.md §5.4).
-	WgListenPort      uint16         // local UDP listen port for inbound WG
-	WgLocalPrivkeyHex Secret         // local static X25519 private key (hex, 64 chars); redacted on marshal (#2053)
-	WgPeers           []WgPeerConfig // ordered per-peer set (#1434)
+	WgListenPort       uint16         // local UDP listen port for inbound WG
+	WgLocalPrivkeyHex  Secret         // local static X25519 private key (hex, 64 chars); redacted on marshal (#2053)
+	wgLocalPrivkeyFile string         // optional 0600 secretfile path resolved during compile (#19589)
+	WgPeers            []WgPeerConfig // ordered per-peer set (#1434)
 }
 
 // WgPeerConfig is one WireGuard peer on a WG tunnel (#1434). A tunnel
@@ -1095,11 +1097,12 @@ type TunnelConfig struct {
 // two peers with one identity (the engine's reconcile_peers contract,
 // userspace-dp wg/engine.rs).
 type WgPeerConfig struct {
-	PublicKeyHex    string   // peer static X25519 public key (hex, 64 chars)
-	AllowedIPs      []string // this peer's AllowedIPs (CIDR) — cryptokey routing / decap inner-src gate
-	Endpoint        string   // optional peer endpoint IP:port (initiator role)
-	KeepaliveSecs   uint16   // optional persistent-keepalive seconds (0 = off)
-	PresharedKeyHex Secret   // optional per-peer PSK (hex, 64 chars); "" = zero PSK (#1434 B2); redacted on marshal
+	PublicKeyHex     string   // peer static X25519 public key (hex, 64 chars)
+	AllowedIPs       []string // this peer's AllowedIPs (CIDR) — cryptokey routing / decap inner-src gate
+	Endpoint         string   // optional peer endpoint IP:port (initiator role)
+	KeepaliveSecs    uint16   // optional persistent-keepalive seconds (0 = off)
+	PresharedKeyHex  Secret   // optional per-peer PSK (hex, 64 chars); "" = zero PSK (#1434 B2); redacted on marshal
+	presharedKeyFile string   // optional 0600 secretfile path resolved during compile (#19589)
 }
 
 // MarshalJSON redacts a credential embedded in a WireGuard peer ENDPOINT

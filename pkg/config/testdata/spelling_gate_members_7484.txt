@@ -313,7 +313,9 @@ COMPARED	interfaces <*> tunnel wireguard peer <*> allowed-ips
 COMPARED	interfaces <*> tunnel wireguard peer <*> endpoint
 COMPARED	interfaces <*> tunnel wireguard peer <*> persistent-keepalive
 COMPARED	interfaces <*> tunnel wireguard peer <*> preshared-key
+advisory (read, value ignored, warning says so)	interfaces <*> tunnel wireguard peer <*> preshared-key-file
 COMPARED	interfaces <*> tunnel wireguard private-key
+advisory (read, value ignored, warning says so)	interfaces <*> tunnel wireguard private-key-file
 COMPARED	interfaces <*> unit <*> description
 flag (read, but value-less)	interfaces <*> unit <*> disable
 flag (read, but value-less)	interfaces <*> unit <*> family inet address <*> preferred
@@ -412,7 +414,9 @@ COMPARED	interfaces <*> unit <*> tunnel wireguard peer <*> allowed-ips
 COMPARED	interfaces <*> unit <*> tunnel wireguard peer <*> endpoint
 COMPARED	interfaces <*> unit <*> tunnel wireguard peer <*> persistent-keepalive
 COMPARED	interfaces <*> unit <*> tunnel wireguard peer <*> preshared-key
+unreachable (leaf changed nothing)	interfaces <*> unit <*> tunnel wireguard peer <*> preshared-key-file
 COMPARED	interfaces <*> unit <*> tunnel wireguard private-key
+unreachable (leaf changed nothing)	interfaces <*> unit <*> tunnel wireguard private-key-file
 COMPARED	interfaces <*> unit <*> vlan-id
 flag (read, but value-less)	interfaces <*> vlan-tagging
 COMPARED	policy-options community <*> members
@@ -445,6 +449,7 @@ COMPARED	policy-options policy-statement <*> then reject
 advisory (read, value ignored, warning says so)	protocols bgp authentication-algorithm
 COMPARED	protocols bgp authentication-key
 advisory (read, value ignored, warning says so)	protocols bgp authentication-key-chain
+advisory (read, value ignored, warning says so)	protocols bgp authentication-key-file
 COMPARED	protocols bgp cluster-id
 COMPARED	protocols bgp damping half-life
 COMPARED	protocols bgp damping max-suppress
@@ -456,6 +461,7 @@ flag (read, but value-less)	protocols bgp graceful-restart
 advisory (read, value ignored, warning says so)	protocols bgp group <*> authentication-algorithm
 COMPARED	protocols bgp group <*> authentication-key
 advisory (read, value ignored, warning says so)	protocols bgp group <*> authentication-key-chain
+advisory (read, value ignored, warning says so)	protocols bgp group <*> authentication-key-file
 unreachable (leaf changed nothing)	protocols bgp group <*> bfd-liveness-detection minimum-interval
 unreachable (leaf changed nothing)	protocols bgp group <*> bfd-liveness-detection multiplier
 flag (read, but value-less)	protocols bgp group <*> default-originate
@@ -480,6 +486,7 @@ unreachable (leaf changed nothing)	protocols bgp group <*> multihop <*> ttl
 advisory (read, value ignored, warning says so)	protocols bgp group <*> neighbor <*> authentication-algorithm
 COMPARED	protocols bgp group <*> neighbor <*> authentication-key
 advisory (read, value ignored, warning says so)	protocols bgp group <*> neighbor <*> authentication-key-chain
+advisory (read, value ignored, warning says so)	protocols bgp group <*> neighbor <*> authentication-key-file
 COMPARED	protocols bgp group <*> neighbor <*> bfd-liveness-detection minimum-interval
 COMPARED	protocols bgp group <*> neighbor <*> bfd-liveness-detection multiplier
 flag (read, but value-less)	protocols bgp group <*> neighbor <*> default-originate
@@ -625,6 +632,7 @@ COMPARED	routing-instances <*> interface-routes rib-group inet6
 advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp authentication-algorithm
 COMPARED	routing-instances <*> protocols bgp authentication-key
 advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp authentication-key-chain
+advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp authentication-key-file
 COMPARED	routing-instances <*> protocols bgp cluster-id
 COMPARED	routing-instances <*> protocols bgp damping half-life
 COMPARED	routing-instances <*> protocols bgp damping max-suppress
@@ -636,6 +644,7 @@ flag (read, but value-less)	routing-instances <*> protocols bgp graceful-restart
 advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp group <*> authentication-algorithm
 unreachable (leaf changed nothing)	routing-instances <*> protocols bgp group <*> authentication-key
 advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp group <*> authentication-key-chain
+unreachable (leaf changed nothing)	routing-instances <*> protocols bgp group <*> authentication-key-file
 unreachable (leaf changed nothing)	routing-instances <*> protocols bgp group <*> bfd-liveness-detection minimum-interval
 unreachable (leaf changed nothing)	routing-instances <*> protocols bgp group <*> bfd-liveness-detection multiplier
 unreachable (leaf changed nothing)	routing-instances <*> protocols bgp group <*> default-originate
@@ -658,6 +667,7 @@ unreachable (leaf changed nothing)	routing-instances <*> protocols bgp group <*>
 advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp group <*> neighbor <*> authentication-algorithm
 COMPARED	routing-instances <*> protocols bgp group <*> neighbor <*> authentication-key
 advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp group <*> neighbor <*> authentication-key-chain
+advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp group <*> neighbor <*> authentication-key-file
 COMPARED	routing-instances <*> protocols bgp group <*> neighbor <*> bfd-liveness-detection minimum-interval
 COMPARED	routing-instances <*> protocols bgp group <*> neighbor <*> bfd-liveness-detection multiplier
 flag (read, but value-less)	routing-instances <*> protocols bgp group <*> neighbor <*> default-originate
@@ -974,6 +984,7 @@ flag (read, but value-less)	security ike gateway <*> no-nat-traversal
 COMPARED	security ike gateway <*> version
 COMPARED	security ike policy <*> local-certificate
 COMPARED	security ike policy <*> mode
+advisory (read, value ignored, warning says so)	security ike policy <*> pre-shared-key-file
 COMPARED	security ike policy <*> proposal-set
 COMPARED	security ike policy <*> proposals
 COMPARED	security ike proposal <*> authentication-algorithm
@@ -1022,6 +1033,7 @@ unreachable (leaf changed nothing)	security ipsec vpn <*> manual encryption-algo
 unreachable (leaf changed nothing)	security ipsec vpn <*> manual protocol
 unreachable (leaf changed nothing)	security ipsec vpn <*> manual spi
 COMPARED	security ipsec vpn <*> pre-shared-key
+advisory (read, value ignored, warning says so)	security ipsec vpn <*> pre-shared-key-file
 COMPARED	security ipsec vpn <*> remote-identity
 COMPARED	security ipsec vpn <*> traffic-selector <*> local-ip
 COMPARED	security ipsec vpn <*> traffic-selector <*> remote-ip
@@ -1443,15 +1455,18 @@ COMPARED	system services ssh protocol-version
 advisory (read, value ignored, warning says so)	system services ssh rate-limit
 COMPARED	system services ssh root-login
 COMPARED	system services web-management api-auth api-key
+advisory (read, value ignored, warning says so)	system services web-management api-auth api-key-file
 COMPARED	system services web-management api-auth class
 COMPARED	system services web-management api-auth expires
 COMPARED	system services web-management api-auth key <*> class
 COMPARED	system services web-management api-auth key <*> expires
 COMPARED	system services web-management api-auth key <*> secret
+advisory (read, value ignored, warning says so)	system services web-management api-auth key <*> secret-file
 flag (read, but value-less)	system services web-management api-auth metrics-require-auth
 COMPARED	system services web-management api-auth user <*> class
 COMPARED	system services web-management api-auth user <*> expires
 COMPARED	system services web-management api-auth user <*> password
+advisory (read, value ignored, warning says so)	system services web-management api-auth user <*> password-file
 COMPARED	system services web-management http interface
 COMPARED	system services web-management https certificate
 COMPARED	system services web-management https interface

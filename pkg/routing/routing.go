@@ -52,17 +52,18 @@ type Manager struct {
 	// CI, with the real-handle test kept as a supplementary check.
 	closeHandleFn func()
 
-	vrf      *vrfManager
-	routes   *routeReader
-	tunnel   *tunnelManager
-	xfrm     *xfrmManager
-	nextTbl  *nextTableManager
-	ribGroup *ribGroupManager
-	pbr      *pbrManager
-	probePin *probePinManager
-	bond     *bondManager
-	reth     *rethManager
-	monitor  *monitorManager
+	vrf       *vrfManager
+	routes    *routeReader
+	tunnel    *tunnelManager
+	xfrm      *xfrmManager
+	nextTbl   *nextTableManager
+	ribGroup  *ribGroupManager
+	pbr       *pbrManager
+	probePin  *probePinManager
+	bond      *bondManager
+	reth      *rethManager
+	monitor   *monitorManager
+	ephemeral *EphemeralRIB
 }
 
 // New creates a new routing Manager and its domain managers.
@@ -89,6 +90,9 @@ func New() (*Manager, error) {
 	m.bond = &bondManager{ops: h}
 	m.reth = &rethManager{ops: h} // Clear is live (LinkList/LinkDel)
 	m.monitor = &monitorManager{ops: h, monitorStatus: make(map[int][]InterfaceMonitorStatus)}
+	m.ephemeral = NewEphemeralRIB(EphemeralRIBOptions{
+		Applier: &netlinkEphemeralApplier{handle: h},
+	})
 	return m, nil
 }
 
@@ -107,6 +111,9 @@ func New() (*Manager, error) {
 // (tunnel_keepalive_runner.go). A caller must be able to `defer m.Close()` on
 // any Manager this package hands out, including a partial one.
 func (m *Manager) Close() error {
+	if m.ephemeral != nil {
+		m.ephemeral.Close()
+	}
 	if m.tunnel != nil {
 		m.tunnel.stopAll()
 	}
@@ -114,6 +121,14 @@ func (m *Manager) Close() error {
 		m.closeHandleFn()
 	}
 	return nil
+}
+
+// EphemeralRIB returns the manager's TTL-leased ephemeral RIB store.
+func (m *Manager) EphemeralRIB() *EphemeralRIB {
+	if m == nil {
+		return nil
+	}
+	return m.ephemeral
 }
 
 // --- VRF domain ---

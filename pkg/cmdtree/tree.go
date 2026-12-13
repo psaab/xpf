@@ -1477,7 +1477,7 @@ var ConfigTopLevel = map[string]*Node{
 	"delete":     {Desc: "Delete a configuration statement"},
 	"show":       {Desc: "Show configuration"},
 	"commit": {Desc: "Commit current set of changes", Children: map[string]*Node{
-		"check":     {Desc: "Check correctness of syntax; do not apply changes"},
+		"check":     {Desc: "Check correctness of syntax; do not apply changes (optional: impact)"},
 		"comment":   {Desc: "Add comment to commit"},
 		"confirmed": {Desc: "Automatically rollback if not confirmed"},
 	}},

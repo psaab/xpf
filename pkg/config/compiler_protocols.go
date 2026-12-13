@@ -536,6 +536,7 @@ func compileProtocols(node *Node, proto *ProtocolsConfig, opts compileOpts, warn
 		// #16621: protocol-level authentication-key, inherited by every
 		// neighbor (group key overrides it, neighbor key overrides both).
 		var bgpAuthKey string
+		var bgpAuthKeyFile string
 		// #17833: bgp-level multihop — the third Junos hierarchy
 		// level named by the #16679 contract — inherited by every
 		// group/neighbor below (most-specific wins: neighbor >
@@ -551,8 +552,8 @@ func compileProtocols(node *Node, proto *ProtocolsConfig, opts compileOpts, warn
 				// explicitly; strict commit rejects the chained
 				// spelling and #10707 warns on the tolerant path.
 				continue
-			case "authentication-key":
-				bgpAuthKey = nodeVal(child)
+			case "authentication-key", "authentication-key-file":
+				applyBGPAuthKeyNode(child, &bgpAuthKey, &bgpAuthKeyFile, false)
 			case "disable":
 				// #16572: whole-protocol shut.
 				proto.BGP.Disable = true
@@ -662,6 +663,7 @@ func compileProtocols(node *Node, proto *ProtocolsConfig, opts compileOpts, warn
 			// #16621: seed from the protocol-level key; a group key
 			// (pass 0) overrides it, a neighbor key overrides both.
 			groupAuthKey := bgpAuthKey
+			groupAuthKeyFile := bgpAuthKeyFile
 			var groupBFD bool
 			var groupBFDInterval int
 			var groupBFDMultiplier int
@@ -835,12 +837,9 @@ func compileProtocols(node *Node, proto *ProtocolsConfig, opts compileOpts, warn
 						}
 					case "remove-private":
 						groupRemovePrivateAS = true
-					case "authentication-key":
-						// #16621: group key overrides the protocol-level
-						// key for this group's neighbors.
-						if v := nodeVal(child); v != "" {
-							groupAuthKey = v
-						}
+					case "authentication-key", "authentication-key-file":
+						// #16621: group key overrides protocol-level key.
+						applyBGPAuthKeyNode(child, &groupAuthKey, &groupAuthKeyFile, true)
 					case "bfd-liveness-detection":
 						parseBFDLiveness17182(child).apply(&groupBFD, &groupBFDInterval, &groupBFDMultiplier)
 					case "neighbor":
@@ -906,6 +905,7 @@ func compileProtocols(node *Node, proto *ProtocolsConfig, opts compileOpts, warn
 									FamilyInet6:             inheritInet6,
 									GroupName:               groupInst.name,
 									AuthPassword:            NewSecret(groupAuthKey),
+									authPasswordFile:        groupAuthKeyFile,
 									BFD:                     groupBFD,
 									BFDInterval:             groupBFDInterval,
 									BFDMultiplier:           groupBFDMultiplier,

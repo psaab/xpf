@@ -182,6 +182,11 @@ func writeConfigMutationError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
+	var pfe *configstore.PreconditionFailedError
+	if errors.As(err, &pfe) {
+		writePreconditionFailed(w, pfe)
+		return
+	}
 	if errors.Is(err, configstore.ErrCommitCheckBusy) {
 		writeError(w, http.StatusTooManyRequests, err.Error())
 		return
@@ -189,7 +194,12 @@ func writeConfigMutationError(w http.ResponseWriter, err error) {
 	writeError(w, http.StatusBadRequest, err.Error())
 }
 
-func (s *Server) configHandler(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) configHandler(w http.ResponseWriter, r *http.Request) {
+	etag := s.activeETag()
+	if checkIfNoneMatch(w, r, etag) {
+		return
+	}
+	setConfigETag(w, etag)
 	cfg := s.store.ActiveConfig()
 	if cfg == nil {
 		writeOK(w, nil)
@@ -286,6 +296,7 @@ func (s *Server) configEnterHandler(w http.ResponseWriter, r *http.Request) {
 	// generation to the current owner.
 	s.bindRESTSessionLocked(sessionID, owner, s.store.HolderEpoch())
 	s.restSessionsMu.Unlock()
+	setConfigETag(w, s.candidateETag())
 	writeOK(w, map[string]string{"status": "ok", "session_id": sessionID})
 }
 
@@ -361,10 +372,12 @@ func (s *Server) configSetHandler(w http.ResponseWriter, r *http.Request) {
 		writeConfigMutationError(w, err)
 		return
 	}
-	if err := s.store.SetFromInputAsPlantClass(sessionID, plantClass, req.Input); err != nil {
+	etag, err := s.store.SetFromInputAsPlantClassIfMatch(sessionID, plantClass, req.Input, r.Header.Values("If-Match"))
+	if err != nil {
 		writeConfigMutationError(w, err)
 		return
 	}
+	setConfigETag(w, etag)
 	writeOK(w, map[string]string{"status": "ok"})
 }
 func (s *Server) configDeleteHandler(w http.ResponseWriter, r *http.Request) {
@@ -385,10 +398,12 @@ func (s *Server) configDeleteHandler(w http.ResponseWriter, r *http.Request) {
 		writeConfigMutationError(w, err)
 		return
 	}
-	if err := s.store.DeleteFromInputAsPlantClass(sessionID, plantClass, req.Input); err != nil {
+	etag, err := s.store.DeleteFromInputAsPlantClassIfMatch(sessionID, plantClass, req.Input, r.Header.Values("If-Match"))
+	if err != nil {
 		writeConfigMutationError(w, err)
 		return
 	}
+	setConfigETag(w, etag)
 	writeOK(w, map[string]string{"status": "ok"})
 }
 
@@ -415,10 +430,12 @@ func (s *Server) configDeactivateHandler(w http.ResponseWriter, r *http.Request)
 		writeConfigMutationError(w, err)
 		return
 	}
-	if err := s.store.DeactivateFromInputAsPlantClass(sessionID, plantClass, req.Input); err != nil {
+	etag, err := s.store.DeactivateFromInputAsPlantClassIfMatch(sessionID, plantClass, req.Input, r.Header.Values("If-Match"))
+	if err != nil {
 		writeConfigMutationError(w, err)
 		return
 	}
+	setConfigETag(w, etag)
 	writeOK(w, map[string]string{"status": "ok"})
 }
 
@@ -442,10 +459,12 @@ func (s *Server) configActivateHandler(w http.ResponseWriter, r *http.Request) {
 		writeConfigMutationError(w, err)
 		return
 	}
-	if err := s.store.ActivateFromInputAsPlantClass(sessionID, plantClass, req.Input); err != nil {
+	etag, err := s.store.ActivateFromInputAsPlantClassIfMatch(sessionID, plantClass, req.Input, r.Header.Values("If-Match"))
+	if err != nil {
 		writeConfigMutationError(w, err)
 		return
 	}
+	setConfigETag(w, etag)
 	writeOK(w, map[string]string{"status": "ok"})
 }
 
@@ -454,6 +473,7 @@ func (s *Server) configCommitHandler(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	ifMatch := r.Header.Values("If-Match")
 	// #5870: only the config-lock holder may commit the shared candidate. Reject
 	// a REST commit before it can confirm/apply another (CLI/gRPC) session's
 	// pending work — the empty-session commit path previously let a stateless
@@ -467,7 +487,7 @@ func (s *Server) configCommitHandler(w http.ResponseWriter, r *http.Request) {
 	// stages different edits — and this already-authorized commit would promote
 	// the NEW holder's candidate. The authority is re-verified against the live
 	// holder epoch at promotion, under the store lock.
-	authority, err := s.store.AuthorizeCommitAs(sessionID, journalPrincipalForRequest(r, sessionID))
+	authority, err := s.store.AuthorizeCommitAsIfMatch(sessionID, journalPrincipalForRequest(r, sessionID), ifMatch)
 	if err != nil {
 		writeConfigMutationError(w, err)
 		return
@@ -480,10 +500,12 @@ func (s *Server) configCommitHandler(w http.ResponseWriter, r *http.Request) {
 	// them AND clears the timer (#3861), so they are committed rather than
 	// silently dropped.
 	if s.store.ConfirmOnly() {
-		if err := s.store.ConfirmCommitPrincipalAs(sessionID, journalPrincipalForRequest(r, sessionID)); err != nil {
+		etag, err := s.store.ConfirmCommitPrincipalAsIfMatch(sessionID, journalPrincipalForRequest(r, sessionID), ifMatch)
+		if err != nil {
 			writeConfigMutationError(w, err)
 			return
 		}
+		setConfigETag(w, etag)
 		writeOK(w, map[string]string{"status": "ok"})
 		return
 	}
@@ -497,6 +519,7 @@ func (s *Server) configCommitHandler(w http.ResponseWriter, r *http.Request) {
 		writeCommitError(w, compiled, err)
 		return
 	}
+	setConfigETag(w, s.activeETag())
 	writeOK(w, commitResponseFromConfig(compiled))
 }
 
@@ -546,10 +569,12 @@ func (s *Server) configRollbackHandler(w http.ResponseWriter, r *http.Request) {
 		writeConfigMutationError(w, err)
 		return
 	}
-	if err := s.store.RollbackAsPlantClass(sessionID, plantClass, req.N); err != nil {
+	etag, err := s.store.RollbackAsPlantClassIfMatch(sessionID, plantClass, req.N, r.Header.Values("If-Match"))
+	if err != nil {
 		writeConfigMutationError(w, err)
 		return
 	}
+	setConfigETag(w, etag)
 	writeOK(w, map[string]string{"status": "ok"})
 }
 
@@ -680,6 +705,34 @@ func (s *Server) configShowHandler(w http.ResponseWriter, r *http.Request) {
 			"unsupported target: "+target+"; use active or candidate")
 		return
 	}
+	normTarget := target
+	if normTarget == "" {
+		normTarget = "active"
+	}
+	normFormat := format
+	if normFormat == "" {
+		normFormat = "text"
+	}
+	showVariant := "show|" + normTarget + "|" + normFormat + "|" + strings.Join(path, " ")
+	var etag string
+	switch target {
+	case "", "active":
+		if hasSnaps && snaps.Present {
+			etag = configstore.ConfigTreeETagVariant(snaps.Primary, showVariant)
+		} else {
+			etag = s.activeETagVariant(showVariant)
+		}
+	case "candidate":
+		if hasSnaps && snaps.Present {
+			etag = configstore.ConfigTreeETagVariant(snaps.Primary, showVariant)
+		} else {
+			etag = s.candidateETagVariant(showVariant)
+		}
+	}
+	if checkIfNoneMatch(w, r, etag) {
+		return
+	}
+	setConfigETag(w, etag)
 	writeOK(w, TextResponse{Output: output})
 }
 
@@ -721,6 +774,17 @@ func (s *Server) configExportHandler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "unsupported format: "+format+"; use set, text, json, or xml")
 		return
 	}
+	exportVariant := "export|" + format
+	var etag string
+	if hasSnaps && snaps.Present {
+		etag = configstore.ConfigTreeETagVariant(snaps.Primary, exportVariant)
+	} else {
+		etag = s.activeETagVariant(exportVariant)
+	}
+	if checkIfNoneMatch(w, r, etag) {
+		return
+	}
+	setConfigETag(w, etag)
 	writeOK(w, TextResponse{Output: output})
 }
 
@@ -864,26 +928,32 @@ func (s *Server) configLoadHandler(w http.ResponseWriter, r *http.Request) {
 		writeConfigMutationError(w, err)
 		return
 	}
+	ifMatch := r.Header.Values("If-Match")
+	var etag string
 	switch req.Mode {
 	case "override":
-		if err := s.store.LoadOverrideAsPlantClass(sessionID, plantClass, req.Content); err != nil {
+		etag, err = s.store.LoadOverrideAsPlantClassIfMatch(sessionID, plantClass, req.Content, ifMatch)
+		if err != nil {
 			writeConfigMutationError(w, err)
 			return
 		}
 	case "merge", "":
-		if err := s.store.LoadMergeAsPlantClass(sessionID, plantClass, req.Content); err != nil {
+		etag, err = s.store.LoadMergeAsPlantClassIfMatch(sessionID, plantClass, req.Content, ifMatch)
+		if err != nil {
 			writeConfigMutationError(w, err)
 			return
 		}
 	case "set":
-		count, err := s.store.LoadSetAsPlantClass(sessionID, plantClass, req.Content)
+		var count int
+		count, etag, err = s.store.LoadSetAsPlantClassIfMatch(sessionID, plantClass, req.Content, ifMatch)
 		if err != nil {
 			writeConfigMutationError(w, err)
 			return
 		}
 		slog.Info("load set applied", "commands", count)
 	case "rescue":
-		if err := s.store.LoadRescueAsPlantClass(sessionID, plantClass); err != nil {
+		etag, err = s.store.LoadRescueAsPlantClassIfMatch(sessionID, plantClass, ifMatch)
+		if err != nil {
 			writeConfigMutationError(w, err)
 			return
 		}
@@ -891,6 +961,7 @@ func (s *Server) configLoadHandler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("unknown load mode: %s (use 'rescue', 'override', 'merge', or 'set')", req.Mode))
 		return
 	}
+	setConfigETag(w, etag)
 	writeOK(w, map[string]string{"status": "ok"})
 }
 
@@ -917,7 +988,7 @@ func (s *Server) configCommitConfirmedHandler(w http.ResponseWriter, r *http.Req
 	// stages different edits — and this already-authorized commit would promote
 	// the NEW holder's candidate. The authority is re-verified against the live
 	// holder epoch at promotion, under the store lock.
-	authority, err := s.store.AuthorizeCommitAs(sessionID, journalPrincipalForRequest(r, sessionID))
+	authority, err := s.store.AuthorizeCommitAsIfMatch(sessionID, journalPrincipalForRequest(r, sessionID), r.Header.Values("If-Match"))
 	if err != nil {
 		writeConfigMutationError(w, err)
 		return
@@ -932,6 +1003,7 @@ func (s *Server) configCommitConfirmedHandler(w http.ResponseWriter, r *http.Req
 		writeCommitError(w, compiled, err)
 		return
 	}
+	setConfigETag(w, s.activeETag())
 	writeOK(w, commitResponseFromConfig(compiled))
 }
 
@@ -943,10 +1015,12 @@ func (s *Server) configConfirmHandler(w http.ResponseWriter, r *http.Request) {
 	// #5870: confirming a pending commit-confirmed is a holder-scoped op — only
 	// the REST-held candidate may be confirmed from REST; a CLI/gRPC holder's
 	// pending window is rejected (ErrConfigLockedByOther → 409).
-	if err := s.store.ConfirmCommitPrincipalAs(sessionID, journalPrincipalForRequest(r, sessionID)); err != nil {
+	etag, err := s.store.ConfirmCommitPrincipalAsIfMatch(sessionID, journalPrincipalForRequest(r, sessionID), r.Header.Values("If-Match"))
+	if err != nil {
 		writeConfigMutationError(w, err)
 		return
 	}
+	setConfigETag(w, etag)
 	writeOK(w, map[string]string{"status": "ok"})
 }
 
@@ -1057,7 +1131,13 @@ func (s *Server) configAnnotateHandler(w http.ResponseWriter, r *http.Request) {
 	// #14710: use AnnotateAsPlantClass like every sibling mutation handler
 	// (and the gRPC annotate path) so the annotation is not planted with
 	// empty (superuser) attribution, defeating the #9939/#9984 recheck.
-	if err := s.store.AnnotateAsPlantClass(sessionID, plantClass, pathParts, req.Comment); err != nil {
+	etag, err := s.store.AnnotateAsPlantClassIfMatch(sessionID, plantClass, pathParts, req.Comment, r.Header.Values("If-Match"))
+	if err != nil {
+		var pfe *configstore.PreconditionFailedError
+		if errors.As(err, &pfe) {
+			writePreconditionFailed(w, pfe)
+			return
+		}
 		status := http.StatusBadRequest
 		if errors.Is(err, configstore.ErrConfigLockedByOther) {
 			status = http.StatusConflict
@@ -1065,6 +1145,7 @@ func (s *Server) configAnnotateHandler(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, status, Response{Error: err.Error()})
 		return
 	}
+	setConfigETag(w, etag)
 	writeJSON(w, http.StatusOK, Response{Success: true})
 }
 
@@ -1111,6 +1192,11 @@ type commitCommittedResponse struct {
 //   - compiled == nil (default): a real config reject. 400 — unchanged,
 //     fail-safe: an unclassifiable error is never told "committed".
 func writeCommitError(w http.ResponseWriter, compiled *config.Config, err error) {
+	var pfe *configstore.PreconditionFailedError
+	if errors.As(err, &pfe) {
+		writePreconditionFailed(w, pfe)
+		return
+	}
 	switch configstore.ClassifyCommitError(compiled, err) {
 	case configstore.CommitErrCommittedNotApplied:
 		resp := commitCommittedResponse{

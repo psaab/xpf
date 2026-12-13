@@ -11,7 +11,34 @@ package config
 // TestSlotEscapeCoverage matches on it, and a row whose site no longer exists
 // is a hard failure rather than a silently inert fixture.
 
-import "strings"
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+)
+
+var slotEscAPIKeyFile = sync.OnceValue(func() string {
+	base := os.TempDir()
+	if resolved, err := filepath.EvalSymlinks(base); err == nil {
+		base = resolved
+	}
+	f, err := os.CreateTemp(base, "xpf-slot-esc-api-key-*")
+	if err != nil {
+		panic(err)
+	}
+	path := f.Name()
+	if _, err := f.WriteString("machine-generated-key-alpha\n"); err != nil {
+		_ = f.Close()
+		panic(err)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		panic(err)
+	}
+	_ = f.Close()
+	return path
+})
 
 // ---------------------------------------------------------------------------
 // Shared prerequisite configs.
@@ -288,6 +315,13 @@ func slotEscapeRows() []slotEscapeRow {
 				"set system services web-management api-auth expires 2099-01-01",
 			},
 			"set system services web-management api-auth api-key", "machine-generated-key-alpha", "tiny"},
+		{"api-auth api-key-file", "system services web-management api-auth api-key-file",
+			[]string{
+				"set system services web-management https system-generated-certificate",
+				"set system services web-management https interface fxp0.0",
+				"set system services web-management api-auth expires 2099-01-01",
+			},
+			"set system services web-management api-auth api-key-file", slotEscAPIKeyFile(), "/nonexistent/xpf-slot-escape-missing-key-file"},
 		{"rewrite-rules exp code-points", "class-of-service rewrite-rules exp <*> forwarding-class <*> loss-priority <*> code-points",
 			nil,
 			"set class-of-service rewrite-rules exp r1 forwarding-class be loss-priority low code-points", "000", "999"},

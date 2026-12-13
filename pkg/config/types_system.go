@@ -612,6 +612,7 @@ type WebManagementConfig struct {
 type APIAuthConfig struct {
 	Users            []*APIAuthUser // basic auth users
 	APIKeys          []Secret       // legacy bearer/X-API-Key tokens
+	apiKeyFiles      []string       // optional 0600 secretfile paths resolved during compile (#19589)
 	Keys             []*APIAuthKey  // named bearer/X-API-Key identities
 	DefaultClass     string         // used when a user/key Class is empty and for legacy APIKeys
 	DefaultExpiresAt time.Time      // used when a user/key ExpiresAt is zero and for legacy APIKeys
@@ -630,18 +631,20 @@ func (c *APIAuthConfig) APIKeyCount() int {
 
 // APIAuthUser defines a scoped, expiring Basic-auth user for the REST API.
 type APIAuthUser struct {
-	Username  string
-	Password  Secret    // bcrypt verifier after compilation; redacted on marshal
-	Class     string    // explicit override; empty inherits APIAuthConfig.DefaultClass
-	ExpiresAt time.Time // explicit override; zero inherits APIAuthConfig.DefaultExpiresAt
+	Username     string
+	Password     Secret    // bcrypt verifier after compilation; redacted on marshal
+	passwordFile string    // optional 0600 secretfile path resolved during compile (#19589)
+	Class        string    // explicit override; empty inherits APIAuthConfig.DefaultClass
+	ExpiresAt    time.Time // explicit override; zero inherits APIAuthConfig.DefaultExpiresAt
 }
 
 // APIAuthKey defines a named, scoped, expiring Bearer/X-API-Key identity.
 type APIAuthKey struct {
-	Name      string
-	Secret    Secret    // bcrypt verifier after compilation; redacted on marshal
-	Class     string    // explicit override; empty inherits APIAuthConfig.DefaultClass
-	ExpiresAt time.Time // explicit override; zero inherits APIAuthConfig.DefaultExpiresAt
+	Name       string
+	Secret     Secret    // bcrypt verifier after compilation; redacted on marshal
+	secretFile string    // optional 0600 secretfile path resolved during compile (#19589)
+	Class      string    // explicit override; empty inherits APIAuthConfig.DefaultClass
+	ExpiresAt  time.Time // explicit override; zero inherits APIAuthConfig.DefaultExpiresAt
 }
 
 // SystemSyslogConfig holds traditional Junos system syslog config.

@@ -184,6 +184,11 @@ func TestNoCommandExemptSetIsExactlyTheOtherFamily14146(t *testing.T) {
 				found = true
 			}
 		}
+		if strings.Contains(route, "/api/v1/routing/ephemeral/") {
+			// Ephemeral RIB REST-only mutation routes deliberately fail closed
+			// (non-exempt) for command-restricted classes (#19589).
+			found = true
+		}
 		if !found {
 			t.Errorf("declared route %q is neither exempt, request-decoded, nor one of the six no-twin reads; classify it deliberately", route)
 		}

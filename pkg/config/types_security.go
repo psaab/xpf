@@ -2495,6 +2495,7 @@ type IKEPolicy struct {
 	// value (EffectiveLocalCertificate) — mirroring ipsecVPNEffPSK.
 	LocalCertificate string
 	PSK              Secret // pre-shared key; redacted on JSON/YAML marshal (#2053)
+	pskFile          string // optional 0600 secretfile path resolved during compile (#19589)
 	// PSKHex (#15027, A16-04) records that PSK was authored as
 	// `pre-shared-key hexadecimal <hex>`: PSK holds the hex digits and
 	// the swanctl renderer must emit them as raw bytes (`secret =
@@ -2664,6 +2665,7 @@ type IPsecVPN struct {
 	LocalID     string // local traffic selector (CIDR)
 	RemoteID    string // remote traffic selector (CIDR)
 	PSK         Secret // pre-shared key (legacy, prefer IKE policy); redacted on marshal (#2053)
+	pskFile     string // optional 0600 secretfile path resolved during compile (#19589)
 	// PSKHex / PSKQualifierInvalidSpec (#15027): mirror of the IKEPolicy
 	// fields — a VPN-level `pre-shared-key hexadecimal <hex>` renders
 	// as `secret = 0x<hex>`; an unknown qualifier or malformed hex is

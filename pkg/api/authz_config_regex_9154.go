@@ -106,6 +106,7 @@ var restConfigRoutesUngated = map[string]string{
 	"POST /api/v1/config/commit-check":     "compiles the candidate and discards the result; writes nothing",
 	"POST /api/v1/config/commit-confirmed": "as commit; its group-expanded paths are adjudicated by authorizeRESTConfigCommit14981",
 	"POST /api/v1/config/confirm":          "confirms an outstanding commit; carries no path",
+	"POST /api/v1/config/diff":             "computes restart-impact diff plan; mutates nothing",
 }
 
 // restConfigContentRoutes are the config routes adjudicated by their CONTENT

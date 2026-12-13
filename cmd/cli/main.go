@@ -546,11 +546,22 @@ const maxConfirmedMinutes = 65535
 
 func (c *ctl) handleCommit(args []string) error {
 	if len(args) > 0 && args[0] == "check" {
+		showImpact := false
+		if len(args) == 2 && (args[1] == "impact" || args[1] == "--impact") {
+			showImpact = true
+		} else if len(args) > 1 {
+			return fmt.Errorf("usage: commit check [impact|--impact]")
+		}
 		resp, err := c.client.CommitCheck(c.ctx(), &pb.CommitCheckRequest{})
 		if err != nil {
 			return fmt.Errorf("commit check failed: %w", err)
 		}
 		printRemoteConfigWarnings(resp.Warnings)
+		if showImpact {
+			if err := c.showCompareImpact(nil); err != nil {
+				return err
+			}
+		}
 		fmt.Println("configuration check succeeds")
 		return nil
 	}

@@ -257,6 +257,7 @@ type Config struct {
 	FwdSampler     *fwdstatus.Sampler
 	EventBuf       *logging.EventBuffer
 	Routing        *routing.Manager
+	EphemeralRIB   *routing.EphemeralRIB
 	FRR            *frr.Manager
 	IPsec          *ipsec.Manager
 	DHCP           *dhcp.Manager
@@ -811,16 +812,18 @@ type Server struct {
 	// across the store holder transition so bind/unbind are generation-checked
 	// against the same lock. Lazily allocated so &Server{store: ...} test
 	// fixtures need no setup.
-	restSessionsMu sync.Mutex
-	restSessions   map[string]restSessionBinding
-	dp             apiRuntimeDataPlane
-	fwdSampler     *fwdstatus.Sampler
-	eventBuf       *logging.EventBuffer
-	routing        *routing.Manager
-	frr            *frr.Manager
-	ipsec          *ipsec.Manager
-	dhcp           *dhcp.Manager
-	vrrpMgr        *vrrp.Manager
+	restSessionsMu    sync.Mutex
+	restSessions      map[string]restSessionBinding
+	dp                apiRuntimeDataPlane
+	fwdSampler        *fwdstatus.Sampler
+	eventBuf          *logging.EventBuffer
+	routing           *routing.Manager
+	ephemeralRIB      *routing.EphemeralRIB
+	ephemeralRIBOwned bool
+	frr               *frr.Manager
+	ipsec             *ipsec.Manager
+	dhcp              *dhcp.Manager
+	vrrpMgr           *vrrp.Manager
 	// #8321 finding 15: see Config.VRRPLocalPrioritiesFn.
 	vrrpLocalPrioritiesFn func() map[int]int
 	commitFn              func(ctx context.Context, authority configstore.CommitAuthority, comment string) (*config.Config, error)
@@ -1073,6 +1076,21 @@ func NewServer(cfg Config) *Server {
 	s.peerLocalityFn = cfg.PeerLocalityFn
 	s.allowedHosts, s.allowedHostIPs = normalizeAllowedHosts(cfg.AllowedHosts)
 
+	switch {
+	case cfg.EphemeralRIB != nil:
+		s.ephemeralRIB = cfg.EphemeralRIB
+	case cfg.Routing != nil && cfg.Routing.EphemeralRIB() != nil:
+		s.ephemeralRIB = cfg.Routing.EphemeralRIB()
+	default:
+		s.ephemeralRIB = routing.NewEphemeralRIB(routing.EphemeralRIBOptions{
+			TableResolver: s.ephemeralRIBTableResolver,
+		})
+		s.ephemeralRIBOwned = true
+	}
+	if cfg.EphemeralRIB == nil && s.ephemeralRIB != nil {
+		s.ephemeralRIB.SetTableResolver(s.ephemeralRIBTableResolver)
+	}
+
 	mux := http.NewServeMux()
 
 	// Health + metrics
@@ -1105,6 +1123,16 @@ func NewServer(cfg Config) *Server {
 	// Routing protocols
 	mux.HandleFunc("GET /api/v1/routing/ospf", s.ospfHandler)
 	mux.HandleFunc("GET /api/v1/routing/bgp", s.bgpHandler)
+
+	// Ephemeral RIB lease API (#19589)
+	mux.HandleFunc("GET /api/v1/routing/ephemeral/sources", s.ephemeralSourcesListHandler)
+	mux.HandleFunc("GET /api/v1/routing/ephemeral/sources/{source}", s.ephemeralSourceGetHandler)
+	mux.HandleFunc("PUT /api/v1/routing/ephemeral/sources/{source}", s.ephemeralSourcePutHandler)
+	mux.HandleFunc("DELETE /api/v1/routing/ephemeral/sources/{source}", s.ephemeralSourceDeleteHandler)
+	mux.HandleFunc("POST /api/v1/routing/ephemeral/sources/{source}/routes", s.ephemeralRoutesUpsertHandler)
+	mux.HandleFunc("POST /api/v1/routing/ephemeral/sources/{source}/routes:sync", s.ephemeralRoutesSyncHandler)
+	mux.HandleFunc("DELETE /api/v1/routing/ephemeral/sources/{source}/routes", s.ephemeralRouteDeleteHandler)
+	mux.HandleFunc("GET /api/v1/routing/ephemeral/routes", s.ephemeralRoutesListHandler)
 
 	// IPsec
 	mux.HandleFunc("GET /api/v1/security/ipsec/sa", s.ipsecSAHandler)
@@ -1158,6 +1186,8 @@ func NewServer(cfg Config) *Server {
 	mux.HandleFunc("GET /api/v1/config/export", s.configExportHandler)
 	mux.HandleFunc("GET /api/v1/config/show-rollback", s.configShowRollbackHandler)
 	mux.HandleFunc("GET /api/v1/config/compare", s.configCompareHandler)
+	mux.HandleFunc("GET /api/v1/config/diff", s.configDiffGetHandler)
+	mux.HandleFunc("POST /api/v1/config/diff", s.configDiffPostHandler)
 	mux.HandleFunc("GET /api/v1/config/history", s.configHistoryHandler)
 	mux.HandleFunc("GET /api/v1/config/search", s.configSearchHandler)
 	mux.HandleFunc("POST /api/v1/config/annotate", s.configAnnotateHandler)
@@ -1747,6 +1777,9 @@ func (s *Server) Run(ctx context.Context) error {
 	defer func() {
 		cancel()
 		s.tlsMonitorWG.Wait()
+		if s.ephemeralRIBOwned && s.ephemeralRIB != nil {
+			s.ephemeralRIB.Close()
+		}
 	}()
 	return s.serveBound(ctx, httpLn, httpsLn)
 }
