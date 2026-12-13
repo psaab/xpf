@@ -96,6 +96,9 @@ func staticRouteNode() *schemaNode {
 				keyValueExamples: []string{"192.168.1.1", "2001:db8::1"}, keyValidator: ValidateStaticNextHop,
 				children: map[string]*schemaNode{
 					"interface": {desc: "Egress interface for this next-hop", args: 1, placeholder: "<interface-name>", children: nil},
+					"weight": {desc: "WCMP next-hop weight (1..255)", args: 1, placeholder: "<weight>",
+						valueType: ValueInteger, valueDesc: "Static WCMP next-hop weight (1..255; higher receives more flows)",
+						valueExamples: []string{"1", "3"}, validator: ValidateInteger(MinStaticNextHopWeight, MaxStaticNextHopWeight), children: nil},
 				}},
 			// #5726: the qualified-next-hop gateway is validated at commit via
 			// the CONTAINER keyValidator (ValidateStaticNextHop), mirroring the
@@ -132,6 +135,9 @@ func staticRouteNode() *schemaNode {
 					"metric": {desc: "IGP export and userspace failover metric", args: 1, placeholder: "<value>",
 						valueType: ValueInteger, valueDesc: "Metric (0..4294967295)",
 						valueExamples: []string{"0", "100"}, validator: ValidateInteger(0, maxWireU32), children: nil},
+					"weight": {desc: "WCMP next-hop weight (1..255)", args: 1, placeholder: "<weight>",
+						valueType: ValueInteger, valueDesc: "Static WCMP next-hop weight (1..255; higher receives more flows)",
+						valueExamples: []string{"1", "3"}, validator: ValidateInteger(MinStaticNextHopWeight, MaxStaticNextHopWeight), children: nil},
 				}},
 			"no-install": {desc: "Do not install this static route", children: nil},
 			"discard":    {desc: "Discard (blackhole) route", children: nil},

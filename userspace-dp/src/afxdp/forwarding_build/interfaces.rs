@@ -2452,7 +2452,7 @@ pub(super) fn populate_egress(
             let untagged_nonzero_unit =
                 vlan_id == 0 && logical_unit_number.is_some_and(|unit| unit != 0);
             if iface.parent_ifindex > 0 {
-                if !untagged_nonzero_unit {
+                if !untagged_nonzero_unit && !(vlan_id > 0 && iface.inner_vlan_id > 0) {
                     if let Some((first_ifindex, first_interface)) =
                         parent_bound_ingress_owners.get(&ingress_key)
                     {

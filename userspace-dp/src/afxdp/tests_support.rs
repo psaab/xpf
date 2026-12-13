@@ -2867,6 +2867,7 @@ impl LiveTunnelAllocHarness {
                     0,
                     &self.worker_commands_by_id,
                     Some(&self.dynamic_neighbors),
+                    None,
                 );
             };
             if measure_enqueue {
@@ -4952,6 +4953,7 @@ pub(super) fn txn_run_multi_binding_with_rg_epochs(
         0,
         &worker_commands_by_id,
         Some(&dynamic_neighbors),
+        None,
     );
     batch.touched |= enqueue_counters.touched;
     if enqueue_counters.forward_build_failures != 0 {

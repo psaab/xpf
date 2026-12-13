@@ -734,17 +734,7 @@ pub(crate) fn ipv6_ext_header_is_traversable(protocol: u8) -> bool {
 }
 
 pub(in crate::afxdp) fn frame_l3_offset(frame: &[u8]) -> Option<usize> {
-    if frame.len() < 14 {
-        return None;
-    }
-    let eth_proto = u16::from_be_bytes([frame[12], frame[13]]);
-    if matches!(eth_proto, 0x8100 | 0x88a8) {
-        if frame.len() < 18 {
-            return None;
-        }
-        return Some(18);
-    }
-    Some(14)
+    super::qinq::parse_ethernet_tags(frame).map(|tags| tags.l3_offset)
 }
 
 #[cfg(test)]
@@ -782,7 +772,7 @@ pub(in crate::afxdp) fn nibble_trusted_stamp(
         _ => return None,
     };
     match l3_offset {
-        14 | 18
+        14 | 18 | 22
             if frame
                 .get(l3_offset as usize)
                 .is_some_and(|byte| (byte >> 4) == expected_version) =>

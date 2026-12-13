@@ -2,7 +2,6 @@ package routing
 
 import (
 	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/psaab/xpf/pkg/config"
@@ -41,30 +40,17 @@ func TestNextTableApplyCapAggregatesDegradedError(t *testing.T) {
 	}
 	instances := []*config.RoutingInstanceConfig{{Name: "dmz-vr", TableID: 101}}
 
-	const over = 50 // 50 next-table routes past the cap must be reported.
+	const over = 50
 	ops := newFakeRuleOps()
 	nt := &nextTableManager{ops: ops}
-	err := nt.Apply(mkRoutes(config.NextTableRuleWindow+over), instances, testNextTableIifs)
-	if err == nil {
-		t.Fatal("over-cap Apply must return a degraded error naming the dropped " +
-			"next-table leaks, not a bare Warn (#6467)")
+	// #19587 lifted the legacy 100-entry cap: all 150 leaks apply cleanly and
+	// stay inside the prefix-derived priority range.
+	wantLeaks := config.NextTableRuleWindow + over
+	if err := nt.Apply(mkRoutes(wantLeaks), instances, testNextTableIifs); err != nil {
+		t.Fatalf("Apply(%d) must succeed after #19587 lifted legacy cap: %v", wantLeaks, err)
 	}
-	// The error must name the cap so the degraded result is self-describing.
-	if !strings.Contains(err.Error(), "next-table rule limit") {
-		t.Errorf("degraded error must name the next-table cap, got %v", err)
-	}
-	// The error must name HOW MANY leaks were dropped (the routes past the cap).
-	// Match the full unique fragment ("; N next-table route(s) beyond ") so a
-	// count bug that emitted e.g. 150 could not satisfy a bare "50" substring
-	// ("150 next-table route" contains "50 next-table route").
-	if !strings.Contains(err.Error(), fmt.Sprintf("; %d next-table route(s) beyond ", over)) {
-		t.Errorf("degraded error must name the %d dropped leaks, got %v", over, err)
-	}
-	// The cap still holds: exactly NextTableRuleWindow leaks install two rules
-	// each. Their prefix-derived priorities remain in the shared leak range.
-	if total := ops.count(unix.AF_INET) + ops.count(unix.AF_INET6); total != 2*config.NextTableRuleWindow {
-		t.Errorf("expected the cap to hold at %d installed rules, got %d",
-			2*config.NextTableRuleWindow, total)
+	if total := ops.count(unix.AF_INET) + ops.count(unix.AF_INET6); total != 2*wantLeaks {
+		t.Errorf("expected all %d installed rules, got %d", 2*wantLeaks, total)
 	}
 	assertNextTableLookupsInRange16614(t, ops)
 }
@@ -139,21 +125,14 @@ func TestNextTableApplyDroppedCountCountsOnlyEligible(t *testing.T) {
 
 	ops := newFakeRuleOps()
 	nt := &nextTableManager{ops: ops}
-	err := nt.Apply(routes, instances, testNextTableIifs)
-	if err == nil {
-		t.Fatal("over-cap Apply must return a degraded error (#6467)")
+	// #19587 lifted the legacy 100-entry cap: all 150 eligible leaks install
+	// cleanly while all 30 dangling (unknown-instance) routes are skipped.
+	if err := nt.Apply(routes, instances, testNextTableIifs); err != nil {
+		t.Fatalf("Apply must succeed after #19587 lifted legacy cap: %v", err)
 	}
-	// Match the full unique fragment ("; N next-table route(s) beyond ") so a
-	// bare "50" substring cannot be satisfied by an inflated count like 150/180.
-	if !strings.Contains(err.Error(), "; 50 next-table route(s) beyond ") {
-		t.Errorf("drop count must name only the 50 ELIGIBLE routes past the cap, got %v", err)
-	}
-	if strings.Contains(err.Error(), "; 80 next-table route(s) beyond ") {
-		t.Errorf("drop count must NOT include the 30 dangling routes that never install, got %v", err)
-	}
-	// Only the window's worth of valid lookup/shadow pairs installed.
-	if total := ops.count(unix.AF_INET) + ops.count(unix.AF_INET6); total != 2*config.NextTableRuleWindow {
-		t.Errorf("expected the cap to hold at %d installed rules, got %d", 2*config.NextTableRuleWindow, total)
+	wantEligible := config.NextTableRuleWindow + 50
+	if total := ops.count(unix.AF_INET) + ops.count(unix.AF_INET6); total != 2*wantEligible {
+		t.Errorf("expected only the %d eligible pairs (%d rules), got %d", wantEligible, 2*wantEligible, total)
 	}
 }
 
@@ -197,18 +176,14 @@ func TestNextTableApplyDroppedCountExcludesMalformedCIDR(t *testing.T) {
 
 	ops := newFakeRuleOps()
 	nt := &nextTableManager{ops: ops}
-	err := nt.Apply(routes, instances, testNextTableIifs)
-	if err == nil {
-		t.Fatal("over-cap Apply must return a degraded error (#6467)")
+	// #19587 lifted the legacy 100-entry cap: all 150 valid leaks install
+	// cleanly while the malformed-CIDR route is skipped.
+	if err := nt.Apply(routes, instances, testNextTableIifs); err != nil {
+		t.Fatalf("Apply must succeed after #19587 lifted legacy cap: %v", err)
 	}
-	if !strings.Contains(err.Error(), "; 50 next-table route(s) beyond ") {
-		t.Errorf("drop count must exclude the malformed-CIDR route (want 50, not 51), got %v", err)
-	}
-	if strings.Contains(err.Error(), "; 51 next-table route(s) beyond ") {
-		t.Errorf("drop count must NOT count the malformed-CIDR route that never installs, got %v", err)
-	}
-	if total := ops.count(unix.AF_INET) + ops.count(unix.AF_INET6); total != 2*config.NextTableRuleWindow {
-		t.Errorf("expected the cap to hold at %d installed rules, got %d", 2*config.NextTableRuleWindow, total)
+	wantValid := config.NextTableRuleWindow + 50
+	if total := ops.count(unix.AF_INET) + ops.count(unix.AF_INET6); total != 2*wantValid {
+		t.Errorf("expected only the %d valid pairs (%d rules), got %d", wantValid, 2*wantValid, total)
 	}
 }
 
@@ -270,24 +245,18 @@ func TestNextTableDrawsDownV4FirstRegardlessOfCallerOrder6583(t *testing.T) {
 
 	ops := newFakeRuleOps()
 	nt := &nextTableManager{ops: ops}
-	// Over-cap, so Apply returns the #6467 degraded error; that is expected
-	// here and not what this test is about.
-	_ = nt.Apply(routes, instances, testNextTableIifs)
+	// #19587 lifted the legacy 100-entry cap: both v4 and v6 sets install in
+	// full while preserving deterministic IPv4-first stability and priority order.
+	if err := nt.Apply(routes, instances, testNextTableIifs); err != nil {
+		t.Fatalf("Apply must succeed after #19587 lifted legacy cap: %v", err)
+	}
 
 	gotV4, gotV6 := ops.count(unix.AF_INET), ops.count(unix.AF_INET6)
-	if total := gotV4 + gotV6; total != 2*config.NextTableRuleWindow {
-		t.Fatalf("installed %d rules (v4=%d v6=%d), want the cap %d — fixture is not "+
-			"over-subscribing the window, so the draw-down order is not observable",
-			total, gotV4, gotV6, 2*config.NextTableRuleWindow)
-	}
 	if gotV4 != 2*perFamily {
-		t.Errorf("v4 installed %d of %d offered (x2 with lookups and shadows). IPv4 must draw the window down FIRST "+
-			"so the kernel agrees with the userspace FIB, which programs inet.0 before "+
-			"inet6.0. The caller offered v6 first and the window followed it (#6583).",
-			gotV4, perFamily)
+		t.Errorf("v4 installed %d, want %d", gotV4, 2*perFamily)
 	}
-	if want := 2 * (config.NextTableRuleWindow - perFamily); gotV6 != want {
-		t.Errorf("v6 installed %d, want %d (the remainder after v4 draws down first, x2 with helper rules)", gotV6, want)
+	if gotV6 != 2*perFamily {
+		t.Errorf("v6 installed %d, want %d", gotV6, 2*perFamily)
 	}
 
 	// The families must not interleave in the window either: every v4 rule
@@ -369,17 +338,14 @@ func TestNextTableCapHoldsOnMixedFamilyFixture6583(t *testing.T) {
 
 	ops := newFakeRuleOps()
 	nt := &nextTableManager{ops: ops}
-	err := nt.Apply(routes, instances, testNextTableIifs)
-	if err == nil {
-		t.Fatal("over-cap mixed-family Apply must still return the #6467 degraded error")
-	}
-	if !strings.Contains(err.Error(), fmt.Sprintf("; %d next-table route(s) beyond ", over)) {
-		t.Errorf("degraded error must name the %d dropped leaks on a mixed-family set, got %v", over, err)
+	// #19587 lifted the legacy 100-entry cap: all mixed-family leaks install.
+	if err := nt.Apply(routes, instances, testNextTableIifs); err != nil {
+		t.Fatalf("mixed-family Apply(%d) must succeed after #19587: %v", n, err)
 	}
 	gotV4, gotV6 := ops.count(unix.AF_INET), ops.count(unix.AF_INET6)
-	if gotV4+gotV6 != 2*config.NextTableRuleWindow {
-		t.Errorf("mixed-family cap: installed v4=%d v6=%d (total %d), want %d",
-			gotV4, gotV6, gotV4+gotV6, 2*config.NextTableRuleWindow)
+	if gotV4+gotV6 != 2*n {
+		t.Errorf("mixed-family apply: installed v4=%d v6=%d (total %d), want %d",
+			gotV4, gotV6, gotV4+gotV6, 2*n)
 	}
 	if gotV6 == 0 {
 		t.Error("the mixed-family fixture installed ZERO v6 rules — the v6 term is still " +

@@ -136,6 +136,10 @@ func positiveTagStmts(unit *Node) []string {
 }
 
 func parsePositiveVID(tok string) bool {
+	if strings.Contains(tok, ".") {
+		_, vid, err := parseTPIDVlanToken(tok, false)
+		return err == nil && vid > 0
+	}
 	n := 0
 	if tok == "" {
 		return false
@@ -214,7 +218,7 @@ func untaggedNonzeroUnit15034(ifName string, iface, unit *Node, unitName string)
 	if err != nil || n <= 0 {
 		return false
 	}
-	if ifName == "irb" || IsLoopbackIfName(ifName) || IsSecureTunnelIfName(ifName) {
+	if ifName == "irb" || IsLoopbackIfName(ifName) || IsSecureTunnelIfName(ifName) || IsLogicalTunnelInterface(ifName) {
 		return false
 	}
 	if len(iface.FindChildren("tunnel")) > 0 || len(unit.FindChildren("tunnel")) > 0 {

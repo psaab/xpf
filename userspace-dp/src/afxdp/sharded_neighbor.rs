@@ -24,6 +24,9 @@
 //!   `NeighborEntry` is plain `[u8; 6]` with no invariants to corrupt,
 //!   so the safer choice is to recover-from-poison and keep forwarding.
 
+#[path = "sharded_neighbor_permanent.rs"]
+mod permanent;
+
 use super::types::{FastMap, FastSet, NeighborEntry};
 use crate::sharded::{ShardedMap, shard_index_with_seed};
 use std::net::IpAddr;
@@ -224,6 +227,8 @@ pub(crate) const MAX_STANDBY_NEIGHBORS: usize = 4096;
 pub(crate) const NEIGH_FLAG_KERNEL_DIVERGED: u8 = 1 << 0;
 pub(crate) const NEIGH_FLAG_KERNEL_GC_EVICTED: u8 = 1 << 1;
 pub(crate) const NEIGH_FLAG_PEER_SYNCED: u8 = 1 << 2;
+/// #19587: config-driven static ARP/ND permanent neighbor (immune to aging/GC).
+pub(crate) const NEIGH_FLAG_PERMANENT: u8 = 1 << 3;
 
 /// Dynamic-neighbor metadata kept private to the sharded map. RX source
 /// learns and XSK ARP/NDP learns carry an age lease; kernel and
@@ -271,6 +276,11 @@ impl NeighborRecord {
     }
 
     #[inline]
+    fn is_permanent(self) -> bool {
+        (self.flags & NEIGH_FLAG_PERMANENT) != 0
+    }
+
+    #[inline]
     fn set_flag(&mut self, bit: u8, value: bool) {
         if value {
             self.flags |= bit;
@@ -303,6 +313,15 @@ impl NeighborRecord {
             last_rx_learned_ns: None,
             last_seen_ns: expires_at_ns,
             flags: NEIGH_FLAG_PEER_SYNCED,
+        }
+    }
+
+    fn permanent(entry: NeighborEntry) -> Self {
+        Self {
+            entry,
+            last_rx_learned_ns: None,
+            last_seen_ns: 0,
+            flags: NEIGH_FLAG_PERMANENT,
         }
     }
 }
@@ -811,8 +830,12 @@ impl ShardedNeighborMap {
     }
 
     pub(crate) fn insert(&self, key: (i32, IpAddr), val: NeighborEntry) {
-        self.lock_shard(shard_idx(&key))
-            .insert(key, NeighborRecord::authoritative(val));
+        let mut shard = self.lock_shard(shard_idx(&key));
+        if shard.get(&key).is_some_and(|r| r.is_permanent()) {
+            return;
+        }
+        shard.insert(key, NeighborRecord::authoritative(val));
+        drop(shard);
         // #7156: AFTER the map write, Release-ordered — a worker that observes
         // this generation is guaranteed to see the entry it announces.
         self.insert_generation.fetch_add(1, Ordering::Release);
@@ -863,6 +886,9 @@ impl ShardedNeighborMap {
         // the SAME MAC does not bump.
         let now_ns = super::neighbor::monotonic_nanos();
         let prior = shard.get(&key).copied();
+        if prior.is_some_and(NeighborRecord::is_permanent) {
+            return false;
+        }
         let prior_peer_synced = prior.is_some_and(NeighborRecord::is_peer_synced);
         let changed_mac = prior.is_some_and(|prior| prior.entry.mac != val.mac);
         if changed_mac
@@ -1045,6 +1071,13 @@ impl ShardedNeighborMap {
         let idx = shard_idx(&key);
         let mut shard = self.lock_shard(idx);
         if let Some(record) = shard.get_mut(&key) {
+            if record.is_permanent() {
+                return if record.entry.mac == val.mac {
+                    Some(false)
+                } else {
+                    None
+                };
+            }
             if record.entry.mac == val.mac {
                 if record.is_peer_synced() {
                     // #18621: local XSK NA confirms the peer-synced hint;
@@ -1143,6 +1176,15 @@ impl ShardedNeighborMap {
         let idx = shard_idx(&key);
         let mut shard = self.lock_shard(idx);
         let prior = shard.get(&key).copied();
+        if let Some(p) = prior
+            && p.is_permanent()
+        {
+            return if p.entry.mac == val.mac {
+                Some(false)
+            } else {
+                None
+            };
+        }
         let prior_mac = prior.map(|existing| existing.entry.mac);
         let prior_peer_synced = prior.is_some_and(NeighborRecord::is_peer_synced);
         // #11069: an UNSOLICITED Override=1 NA gets Override=0 semantics
@@ -1243,6 +1285,9 @@ impl ShardedNeighborMap {
     pub(crate) fn remove_if_present(&self, key: &(i32, IpAddr)) -> bool {
         let shard_idx = shard_idx(key);
         let mut shard = self.lock_shard(shard_idx);
+        if shard.get(key).is_some_and(|r| r.is_permanent()) {
+            return false;
+        }
         let removed = shard.remove(key).is_some();
         if removed {
             self.bump_shard_epoch(shard_idx);
@@ -1260,7 +1305,10 @@ impl ShardedNeighborMap {
     pub(crate) fn remove_if_not_peer_synced(&self, key: &(i32, IpAddr)) -> Option<NeighborEntry> {
         let idx = shard_idx(key);
         let mut shard = self.lock_shard(idx);
-        if shard.get(key).is_some_and(|r| r.is_peer_synced()) {
+        if shard
+            .get(key)
+            .is_some_and(|r| r.is_peer_synced() || r.is_permanent())
+        {
             return None;
         }
         let removed = shard.remove(key).map(|r| r.entry);
@@ -1281,7 +1329,10 @@ impl ShardedNeighborMap {
     ) -> bool {
         let idx = shard_idx(key);
         let mut shard = self.lock_shard(idx);
-        if shard.get(key).is_some_and(|r| r.entry.mac == expected_mac) {
+        if shard
+            .get(key)
+            .is_some_and(|r| !r.is_permanent() && r.entry.mac == expected_mac)
+        {
             shard.remove(key);
             self.bump_shard_epoch(idx);
             true
@@ -1302,10 +1353,9 @@ impl ShardedNeighborMap {
     ) -> bool {
         let idx = shard_idx(key);
         let mut shard = self.lock_shard(idx);
-        if shard
-            .get(key)
-            .is_some_and(|r| r.entry.mac == expected_mac && r.last_seen_ns <= unseen_since_ns)
-        {
+        if shard.get(key).is_some_and(|r| {
+            !r.is_permanent() && r.entry.mac == expected_mac && r.last_seen_ns <= unseen_since_ns
+        }) {
             shard.remove(key);
             self.bump_shard_epoch(idx);
             true
@@ -1440,7 +1490,7 @@ impl ShardedNeighborMap {
             let mut shard = self.lock_shard(idx);
             let before = shard.len();
             shard.retain(|key, record| {
-                if !record.is_kernel_gc_evicted() {
+                if record.is_permanent() || !record.is_kernel_gc_evicted() {
                     return true;
                 }
                 if active_verifications
@@ -1630,7 +1680,9 @@ impl ShardedNeighborMap {
         for idx in 0..NUM_SHARDS {
             let mut shard = self.lock_shard(idx);
             let before = shard.len();
-            shard.retain(|_, record| !record.is_peer_synced() || now_ns < record.last_seen_ns);
+            shard.retain(|_, record| {
+                record.is_permanent() || !record.is_peer_synced() || now_ns < record.last_seen_ns
+            });
             let shard_removed = before - shard.len();
             if shard_removed != 0 {
                 self.bump_shard_epoch(idx);
@@ -1975,7 +2027,8 @@ impl ShardedNeighborMap {
             let mut shard = self.lock_shard(idx);
             let before = shard.len();
             shard.retain(|key, record| {
-                manager_keys.contains(key)
+                record.is_permanent()
+                    || manager_keys.contains(key)
                     || !record.last_rx_learned_ns.is_some_and(|seen| {
                         now_ns.saturating_sub(seen)
                             >= max_age_ns.saturating_add(RX_LEARNED_NEIGHBOR_COALESCE_GRACE_NS)
@@ -2044,8 +2097,8 @@ impl ShardedNeighborMap {
             } else {
                 record.last_seen_ns = record.last_seen_ns.max(now_ns);
             }
-            record.flags = 0;
-            if confirmed || record.last_rx_learned_ns.is_none() {
+            record.flags &= NEIGH_FLAG_PERMANENT;
+            if confirmed || record.last_rx_learned_ns.is_none() || record.is_permanent() {
                 record.last_rx_learned_ns = None;
             }
         }
@@ -2380,6 +2433,7 @@ impl ShardedNeighborMap {
             for key in keys {
                 if let Some(prior) = bulk.get(key)
                     && prior.mac != val.mac
+                    && !bulk.is_permanent(key)
                 {
                     changed_shards[shard_idx(key)] = true;
                 }
@@ -2556,6 +2610,9 @@ impl<'a> BulkShardGuard<'a> {
         kernel_gc_evicted: bool,
     ) {
         let i = shard_idx(&key);
+        if self.guards[i].get(&key).is_some_and(|r| r.is_permanent()) {
+            return;
+        }
         let mut flags = 0u8;
         if kernel_diverged {
             flags |= NEIGH_FLAG_KERNEL_DIVERGED;
@@ -2577,9 +2634,17 @@ impl<'a> BulkShardGuard<'a> {
     /// Insert or refresh an RX source-learned entry monotonically. A same-MAC
     /// refresh of an entry already backed by the kernel preserves that status;
     /// a new, peer-synced (#18621), or changed MAC starts a userspace-only lease.
+    /// Permanent static ARP/ND entries (#19587) are never overwritten or leased.
     fn insert_rx_learned(&mut self, key: (i32, IpAddr), val: NeighborEntry, now_ns: u64) {
         let i = shard_idx(&key);
         let (last_rx_learned_ns, last_seen_ns, flags) = match self.guards[i].get(&key).copied() {
+            Some(prior) if prior.is_permanent() => {
+                if prior.entry.mac == val.mac {
+                    (None, prior.last_seen_ns.max(now_ns), NEIGH_FLAG_PERMANENT)
+                } else {
+                    return;
+                }
+            }
             Some(prior) if prior.is_peer_synced() => (Some(now_ns), now_ns, 0u8),
             Some(prior) if prior.entry.mac == val.mac => (
                 prior.last_rx_learned_ns.map(|seen| seen.max(now_ns)),
@@ -2608,9 +2673,19 @@ impl<'a> BulkShardGuard<'a> {
         );
     }
 
-    /// Remove `key` from the appropriate shard if present.
+    /// True if `key` currently holds a permanent static ARP/ND record (#19587).
+    pub(crate) fn is_permanent(&self, key: &(i32, IpAddr)) -> bool {
+        let i = shard_idx(key);
+        self.guards[i].get(key).is_some_and(|r| r.is_permanent())
+    }
+
+    /// Remove `key` from the appropriate shard if present (preserving permanent
+    /// static ARP/ND entries, #19587).
     pub(crate) fn remove_if_present(&mut self, key: &(i32, IpAddr)) -> Option<NeighborEntry> {
         let i = shard_idx(key);
+        if self.guards[i].get(key).is_some_and(|r| r.is_permanent()) {
+            return None;
+        }
         self.guards[i].remove(key).map(|record| record.entry)
     }
 

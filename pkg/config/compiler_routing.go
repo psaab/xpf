@@ -323,7 +323,7 @@ func ribMatchesRoutingOptionsScope(ribName, instanceName string) bool {
 // at the next clause instead of swallowing a following keyword as a gateway.
 func isRouteInlineKeyword(tok string) bool {
 	switch tok {
-	case "next-hop", "qualified-next-hop", "next-table", "discard", "reject", "no-install", "preference", "metric", "interface", "label":
+	case "next-hop", "qualified-next-hop", "next-table", "discard", "reject", "no-install", "preference", "metric", "interface", "label", "weight":
 		return true
 	}
 	return false
@@ -486,16 +486,7 @@ func appendStaticRouteNextHopsDeduped(existing *StaticRoute, hops []NextHopEntry
 			existing.NextHops = mergeQualifiedNextHop12308(existing.NextHops, hop)
 			continue
 		}
-		duplicate := false
-		for _, prior := range existing.NextHops {
-			if prior == hop {
-				duplicate = true
-				break
-			}
-		}
-		if !duplicate {
-			existing.NextHops = append(existing.NextHops, hop)
-		}
+		existing.NextHops = mergeStaticNextHopEntry(existing.NextHops, hop)
 	}
 }
 
@@ -534,8 +525,11 @@ func appendStaticRouteNextHopsByEffectiveTier(existing, source *StaticRoute) {
 	for _, hop := range source.NextHops {
 		key := staticRouteNextHopEffectiveKeyFor(source, hop)
 		duplicate := false
-		for _, prior := range existing.NextHops {
+		for idx, prior := range existing.NextHops {
 			if staticRouteNextHopEffectiveKeyFor(existing, prior) == key {
+				if hop.Weight > 0 && existing.NextHops[idx].Weight == 0 {
+					existing.NextHops[idx].Weight = hop.Weight
+				}
 				duplicate = true
 				break
 			}
@@ -1012,16 +1006,27 @@ func compileStaticRoutes(staticNode *Node, existing []*StaticRoute) []*StaticRou
 					// creates an interface-only next-hop when there are none.
 					// A lone `interface` without a value remains a gateway.
 					iface := ""
-
-					if i+2 < len(routeInst.node.Keys) && routeInst.node.Keys[i+1] == "interface" {
-						iface = routeInst.node.Keys[i+2]
-						i += 2
+					weight := 0
+					for i+2 < len(routeInst.node.Keys) {
+						kw := routeInst.node.Keys[i+1]
+						val := routeInst.node.Keys[i+2]
+						if kw == "interface" {
+							iface = val
+							i += 2
+						} else if kw == "weight" {
+							if w, ok := parseStaticNextHopWeight(val); ok {
+								weight = w
+							}
+							i += 2
+						} else {
+							break
+						}
 					}
 					if len(addrs) == 0 && iface != "" {
-						route.NextHops = append(route.NextHops, NextHopEntry{Interface: iface})
+						route.NextHops = mergeStaticNextHopEntry(route.NextHops, applyStaticNextHopWeight(NextHopEntry{Interface: iface}, weight))
 					}
 					for _, a := range addrs {
-						route.NextHops = append(route.NextHops, staticNextHopEntry(a, iface))
+						route.NextHops = mergeStaticNextHopEntry(route.NextHops, applyStaticNextHopWeight(staticNextHopEntry(a, iface), weight))
 					}
 				case "next-table":
 					if i+1 < len(routeInst.node.Keys) {
@@ -1053,6 +1058,10 @@ func compileStaticRoutes(staticNode *Node, existing []*StaticRoute) []*StaticRou
 								if n, err := strconv.Atoi(val); err == nil {
 									nh.Metric = n
 									nh.HasMetric = true
+								}
+							case "weight":
+								if w, ok := parseStaticNextHopWeight(val); ok {
+									nh.Weight = w
 								}
 							default:
 								consumed = false
@@ -1109,6 +1118,7 @@ func compileStaticRoutes(staticNode *Node, existing []*StaticRoute) []*StaticRou
 				// child node — that egress interface applies to the gateway(s).
 				var addrs []string
 				iface := ""
+				weight := 0
 				// Compact inline normalization can leave a route-level
 				// `no-install` token in the next-hop leaf's packed keys. Keep
 				// that option out of the gateway list and apply it to the route.
@@ -1119,6 +1129,13 @@ func compileStaticRoutes(staticNode *Node, existing []*StaticRoute) []*StaticRou
 					}
 					if prop.Keys[j] == "interface" && j+1 < len(prop.Keys) {
 						iface = prop.Keys[j+1]
+						j++
+						continue
+					}
+					if prop.Keys[j] == "weight" && j+1 < len(prop.Keys) {
+						if w, ok := parseStaticNextHopWeight(prop.Keys[j+1]); ok {
+							weight = w
+						}
 						j++
 						continue
 					}
@@ -1140,10 +1157,15 @@ func compileStaticRoutes(staticNode *Node, existing []*StaticRoute) []*StaticRou
 				// TWO or more dispositions, never zero, so the route committed
 				// clean and then rendered nothing into FRR — a silently missing
 				// route rather than a refused config.
-				for _, child := range prop.Children {
+				for _, child := range expandRun9235(prop, staticNextHopSchema19587()).Children {
 					switch child.Name() {
 					case "interface":
 						iface = nodeVal(child)
+						continue
+					case "weight":
+						if w, ok := parseStaticNextHopWeight(nodeVal(child)); ok {
+							weight = w
+						}
 						continue
 					case "no-install":
 						route.NoInstall = true
@@ -1157,10 +1179,10 @@ func compileStaticRoutes(staticNode *Node, existing []*StaticRoute) []*StaticRou
 				}
 				if len(addrs) == 0 && iface != "" {
 					// interface-only next-hop (unnumbered) — keep one entry.
-					route.NextHops = append(route.NextHops, NextHopEntry{Interface: iface})
+					route.NextHops = mergeStaticNextHopEntry(route.NextHops, applyStaticNextHopWeight(NextHopEntry{Interface: iface}, weight))
 				}
 				for _, a := range addrs {
-					route.NextHops = append(route.NextHops, staticNextHopEntry(a, iface))
+					route.NextHops = mergeStaticNextHopEntry(route.NextHops, applyStaticNextHopWeight(staticNextHopEntry(a, iface), weight))
 				}
 			case "no-install":
 				route.NoInstall = true
@@ -1204,6 +1226,10 @@ func compileStaticRoutes(staticNode *Node, existing []*StaticRoute) []*StaticRou
 							nh.Metric = n
 							nh.HasMetric = true
 						}
+					case "weight":
+						if w, ok := parseStaticNextHopWeight(prop.Keys[j+1]); ok {
+							nh.Weight = w
+						}
 					}
 				}
 				// Child nodes (flat-set separate lines + hierarchical brace form).
@@ -1228,6 +1254,11 @@ func compileStaticRoutes(staticNode *Node, existing []*StaticRoute) []*StaticRou
 					if n, err := strconv.Atoi(nodeVal(mNode)); err == nil {
 						nh.Metric = n
 						nh.HasMetric = true
+					}
+				}
+				if wNode := qnh.FindChild("weight"); wNode != nil {
+					if w, ok := parseStaticNextHopWeight(nodeVal(wNode)); ok {
+						nh.Weight = w
 					}
 				}
 				// #12308: fold into the entry this gateway already has. A

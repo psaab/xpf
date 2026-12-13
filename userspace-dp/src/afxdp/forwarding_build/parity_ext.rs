@@ -1,0 +1,183 @@
+//! Forwarding-state population for #19587 parity extensions:
+//!   - Stacked 802.1ad QinQ ingress `(bind_ifindex, outer_vlan, inner_vlan) -> logical_ifindex`
+//!     and egress `logical_ifindex -> QinqEgressTag` tables.
+//!   - Paired virtual loopback / logical-tunnel (`lt-*`) peer descriptors and
+//!     automatic permanent peer-MAC neighbor installation so inter-VRF traffic
+//!     traverses `lt-*` pairs inside userspace-dp with zero kernel `veth`
+//!     transitions and zero ARP/NS probes.
+//!   - Carry-over of per-tunnel `Arc<GreSequenceState>` across config reloads
+//!     keyed by `(id, source, destination, key)` while the tunnel remains up.
+
+use super::super::*;
+use crate::ConfigSnapshot;
+use std::collections::HashMap;
+
+pub(super) fn populate_parity_extensions(
+    snapshot: &ConfigSnapshot,
+    state: &mut ForwardingState,
+    previous: Option<&ForwardingState>,
+) {
+    carry_over_gre_seq_states(state, previous);
+    populate_qinq_maps(snapshot, state);
+    populate_loopback_peers(snapshot, state);
+}
+
+/// Carry over `Arc<GreSequenceState>` only when `(id, source, destination, key)`
+/// is unchanged and the tunnel remained administratively/link up across the
+/// reload (a tunnel endpoint reconfiguration or down->up flap resets sequence
+/// numbers cleanly).
+fn carry_over_gre_seq_states(state: &mut ForwardingState, previous: Option<&ForwardingState>) {
+    let Some(prev) = previous else {
+        return;
+    };
+    for (&id, seq_state) in &prev.parity.gre_seq_states {
+        if !state.parity.gre_seq_states.contains_key(&id) {
+            continue;
+        }
+        let (Some(old_ep), Some(new_ep)) = (
+            prev.tunnel_endpoints.get(&id),
+            state.tunnel_endpoints.get(&id),
+        ) else {
+            continue;
+        };
+        let same_identity = old_ep.source == new_ep.source
+            && old_ep.destination == new_ep.destination
+            && old_ep.key == new_ep.key;
+        let stayed_up = !prev.egress_link_down.contains(&old_ep.logical_ifindex)
+            && !state.egress_link_down.contains(&new_ep.logical_ifindex);
+        if same_identity && stayed_up {
+            state.parity.gre_seq_states.insert(id, Arc::clone(seq_state));
+        }
+    }
+}
+
+fn populate_qinq_maps(snapshot: &ConfigSnapshot, state: &mut ForwardingState) {
+    for iface in &snapshot.interfaces {
+        if iface.ifindex <= 0 || iface.vlan_id <= 0 || iface.inner_vlan_id <= 0 {
+            continue;
+        }
+        let (Ok(outer_vlan), Ok(inner_vlan)) =
+            (u16::try_from(iface.vlan_id), u16::try_from(iface.inner_vlan_id))
+        else {
+            continue;
+        };
+        if outer_vlan == 0 || outer_vlan > 4094 || inner_vlan == 0 || inner_vlan > 4094 {
+            continue;
+        }
+        let bind_ifindex = if iface.parent_ifindex > 0 {
+            iface.parent_ifindex
+        } else {
+            iface.ifindex
+        };
+        let outer_tpid = if iface.outer_tpid != 0 {
+            iface.outer_tpid
+        } else {
+            crate::afxdp::frame::qinq::ETHERTYPE_8021AD
+        };
+        state
+            .parity
+            .qinq_to_logical
+            .insert((bind_ifindex, outer_vlan, inner_vlan), iface.ifindex);
+        state.parity.qinq_egress.insert(
+            iface.ifindex,
+            QinqEgressTag {
+                outer_tpid,
+                outer_vlan_id: outer_vlan,
+                inner_vlan_id: inner_vlan,
+            },
+        );
+    }
+}
+
+fn synthetic_lt_mac(ifindex: i32) -> [u8; 6] {
+    [
+        0x02,
+        0x4c,
+        0x54,
+        ((ifindex >> 16) & 0xff) as u8,
+        ((ifindex >> 8) & 0xff) as u8,
+        (ifindex & 0xff) as u8,
+    ]
+}
+
+fn primary_addrs_for_iface(iface: &crate::InterfaceSnapshot) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
+    let mut primary_v4 = None;
+    let mut primary_v6 = None;
+    for addr in &iface.addresses {
+        if let Ok(net) = addr.address.parse::<ipnet::IpNet>() {
+            match net {
+                ipnet::IpNet::V4(v4) if primary_v4.is_none() || addr.primary => {
+                    primary_v4 = Some(v4.addr());
+                }
+                ipnet::IpNet::V6(v6) if primary_v6.is_none() || addr.primary => {
+                    primary_v6 = Some(v6.addr());
+                }
+                _ => {}
+            }
+        }
+    }
+    (primary_v4, primary_v6)
+}
+
+fn populate_loopback_peers(snapshot: &ConfigSnapshot, state: &mut ForwardingState) {
+    let mut iface_by_ifindex: HashMap<i32, &crate::InterfaceSnapshot> =
+        HashMap::with_capacity(snapshot.interfaces.len());
+    for iface in &snapshot.interfaces {
+        if iface.ifindex > 0 {
+            iface_by_ifindex.entry(iface.ifindex).or_insert(iface);
+        }
+    }
+    for iface in &snapshot.interfaces {
+        if iface.ifindex <= 0 || iface.peer_ifindex <= 0 || iface.peer_ifindex == iface.ifindex {
+            continue;
+        }
+        let Some(peer) = iface_by_ifindex.get(&iface.peer_ifindex).copied() else {
+            continue;
+        };
+        if peer.peer_ifindex != iface.ifindex {
+            continue;
+        }
+        let local_mac =
+            parse_mac(&iface.hardware_addr).unwrap_or_else(|| synthetic_lt_mac(iface.ifindex));
+        let peer_mac =
+            parse_mac(&peer.hardware_addr).unwrap_or_else(|| synthetic_lt_mac(peer.ifindex));
+        let local_mtu = if iface.mtu > 0 { iface.mtu as usize } else { 1500 };
+        let peer_mtu = if peer.mtu > 0 { peer.mtu as usize } else { 1500 };
+        let effective_mtu = local_mtu.min(peer_mtu);
+        state.parity.loopback_peers.insert(
+            iface.ifindex,
+            LoopbackPeerEndpoint {
+                peer_ifindex: peer.ifindex,
+                local_mac,
+                peer_mac,
+                admin_disabled: iface.admin_disabled,
+                peer_admin_disabled: peer.admin_disabled,
+                mtu: effective_mtu,
+                redundancy_group: iface.redundancy_group,
+                peer_redundancy_group: peer.redundancy_group,
+            },
+        );
+        let zone_id = state.egress_zone_id(iface.ifindex);
+        let (primary_v4, primary_v6) = primary_addrs_for_iface(iface);
+        state.egress.entry(iface.ifindex).or_insert(EgressInterface {
+            bind_ifindex: iface.ifindex,
+            vlan_id: 0,
+            mtu: effective_mtu,
+            src_mac: local_mac,
+            zone_id,
+            redundancy_group: iface.redundancy_group,
+            primary_v4,
+            primary_v6,
+        });
+        for addr in &peer.addresses {
+            let Ok(net) = addr.address.parse::<ipnet::IpNet>() else {
+                continue;
+            };
+            let key = (iface.ifindex, net.addr());
+            state
+                .neighbors
+                .insert(key, NeighborEntry { mac: peer_mac });
+            state.parity.permanent_neighbors.insert(key);
+        }
+    }
+}

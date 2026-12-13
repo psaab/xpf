@@ -64,33 +64,41 @@ func mustAcceptNoQinQ(t *testing.T, tree *ConfigTree) *Config {
 // keyed on, is rejected at commit. Control: the outer half alone (a single
 // S-tag) still compiles.
 func TestQinQVlanTagsSplitAcrossStatementsRejected_5879(t *testing.T) {
-	// Non-tautological baseline: the outer `vlan-tags` statement ALONE is a
-	// single tag and must compile clean (the gate keys on the INNER tag).
+	// Non-tautological baseline: outer-only single tag compiles clean.
 	mustAcceptNoQinQ(t, flatTreeFromSets(t,
 		"set interfaces ge-0/0/0 flexible-vlan-tagging",
 		"set interfaces ge-0/0/0 unit 0 vlan-tags outer 100",
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
 	))
-	// Adding the inner half — a SEPARATE statement — makes the aggregate
-	// stack unsupported QinQ and hard-rejects.
-	mustReject5879(t, flatTreeFromSets(t,
+	// #19587: valid split outer + inner QinQ compiles with both VIDs.
+	cfg := mustAcceptNoQinQ(t, flatTreeFromSets(t,
 		"set interfaces ge-0/0/0 flexible-vlan-tagging",
 		"set interfaces ge-0/0/0 unit 0 vlan-tags outer 100",
 		"set interfaces ge-0/0/0 unit 0 vlan-tags inner 200",
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
 	))
+	if u := cfg.Interfaces.Interfaces["ge-0/0/0"].Units[0]; u == nil || u.VlanID != 100 || u.InnerVlanID != 200 {
+		t.Fatalf("split outer+inner QinQ mismatch: %+v", u)
+	}
+	// Inner without outer still hard-rejects.
+	mustReject5879(t, flatTreeFromSets(t,
+		"set interfaces ge-0/0/0 flexible-vlan-tagging",
+		"set interfaces ge-0/0/0 unit 0 vlan-tags inner 200",
+		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
+	))
 }
 
-// TestQinQVlanTagsCombinedRejected_5879 — the inner tag spelled via the
-// single-statement `vlan-tags outer X inner Y` form (which the #2354 gate
-// never inspected) is rejected, in both flat-set and hierarchical shapes.
 func TestQinQVlanTagsCombinedRejected_5879(t *testing.T) {
-	mustReject5879(t, flatTreeFromSets(t,
+	// #19587: valid combined `vlan-tags outer X inner Y` compiles in both shapes.
+	cfg := mustAcceptNoQinQ(t, flatTreeFromSets(t,
 		"set interfaces ge-0/0/0 flexible-vlan-tagging",
 		"set interfaces ge-0/0/0 unit 0 vlan-tags outer 100 inner 200",
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
 	))
-	mustReject5879(t, hierTree(t, `interfaces {
+	if u := cfg.Interfaces.Interfaces["ge-0/0/0"].Units[0]; u == nil || u.VlanID != 100 || u.InnerVlanID != 200 {
+		t.Fatalf("flat combined QinQ mismatch: %+v", u)
+	}
+	cfg = mustAcceptNoQinQ(t, hierTree(t, `interfaces {
     ge-0/0/0 {
         flexible-vlan-tagging;
         unit 0 {
@@ -99,6 +107,15 @@ func TestQinQVlanTagsCombinedRejected_5879(t *testing.T) {
         }
     }
 }`))
+	if u := cfg.Interfaces.Interfaces["ge-0/0/0"].Units[0]; u == nil || u.VlanID != 100 || u.InnerVlanID != 200 {
+		t.Fatalf("hier combined QinQ mismatch: %+v", u)
+	}
+	// Unsupported inner-range still rejects.
+	mustReject5879(t, flatTreeFromSets(t,
+		"set interfaces ge-0/0/0 flexible-vlan-tagging",
+		"set interfaces ge-0/0/0 unit 0 vlan-tags outer 100 inner-range 1-200",
+		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
+	))
 }
 
 // TestQinQVlanTagsOuterOnlyAccepted_5879 pins the scope: a single S-tag via
@@ -135,7 +152,7 @@ func TestQinQPeerOnlyGroupRejectedOnCommittingNode_5879(t *testing.T) {
     }
     node1 {
         interfaces {
-            ge-0/0/0 { vlan-tagging; unit 0 { vlan-id 100; inner-vlan-id 200; family inet { address 10.0.1.1/24; } } }
+            ge-0/0/0 { vlan-tagging; unit 0 { inner-vlan-id 200; family inet { address 10.0.1.1/24; } } }
         }
     }
 }
@@ -180,7 +197,7 @@ chassis { cluster { node 0; authentication-key test-cluster-psk-6611; } }`)
 func TestQinQGateLenientWarnsNoBrick_5879(t *testing.T) {
 	cfg, err := CompileConfigLenient(flatTreeFromSets(t,
 		"set interfaces ge-0/0/0 flexible-vlan-tagging",
-		"set interfaces ge-0/0/0 unit 0 vlan-tags outer 100 inner 200",
+		"set interfaces ge-0/0/0 unit 0 vlan-tags inner 200",
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
 	))
 	if err != nil {

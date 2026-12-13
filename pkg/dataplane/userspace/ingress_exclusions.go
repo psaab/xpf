@@ -155,6 +155,7 @@ var netdevExclusionClasses = []netdevExclusionClass{
 	{name: "irb name", match: func(iface InterfaceSnapshot) bool {
 		return exclusionBaseName(iface) == "irb"
 	}},
+	{name: "lt name", match: isPureVirtualLoopbackRow},
 	{name: "SecureTunnel", match: matchesSecureTunnelClass},
 }
 
@@ -435,6 +436,9 @@ func userspaceSkipsIngressInterface(iface InterfaceSnapshot) bool {
 // TestLogicalOnlyRowNeverOwnsANetdev pins that, so the redundancy is a measured
 // fact and not this comment's assertion.
 func userspaceOwnsItsNetdev(iface InterfaceSnapshot) bool {
+	if iface.LogicalOnly || isPureVirtualLoopbackRow(iface) {
+		return false
+	}
 	return userspaceBindTargetNetdev(iface) == iface.LinuxName
 }
 

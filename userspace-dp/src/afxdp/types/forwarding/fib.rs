@@ -144,6 +144,7 @@ pub(in crate::afxdp) struct LeakRuleV6 {
 pub(in crate::afxdp) const ROUTE_FLAG_CLUSTER_TERMINAL: u8 = 1 << 0;
 pub(in crate::afxdp) const ROUTE_FLAG_NEXT_TABLE_ROUTE: u8 = 1 << 1;
 pub(in crate::afxdp) const ROUTE_FLAG_ALL_NEXT_HOPS_LINK_DOWN: u8 = 1 << 2;
+pub(in crate::afxdp) const ROUTE_FLAG_HAS_WCMP: u8 = 1 << 3;
 
 #[inline]
 pub(in crate::afxdp) const fn route_entry_flags(
@@ -222,6 +223,10 @@ impl RouteEntryV4 {
     pub(in crate::afxdp) fn all_next_hops_link_down(&self) -> bool {
         (self.flags & ROUTE_FLAG_ALL_NEXT_HOPS_LINK_DOWN) != 0
     }
+    #[inline]
+    pub(in crate::afxdp) fn has_wcmp(&self) -> bool {
+        (self.flags & ROUTE_FLAG_HAS_WCMP) != 0
+    }
     /// First (primary) next-hop ifindex, or 0 if the route has no resolved
     /// next-hop (discard / next-table / connected marker). Preserves the pre-#2389 single
     /// next-hop accessor for call sites that do not multipath-select.
@@ -251,6 +256,10 @@ impl RouteEntryV6 {
     #[inline]
     pub(in crate::afxdp) fn all_next_hops_link_down(&self) -> bool {
         (self.flags & ROUTE_FLAG_ALL_NEXT_HOPS_LINK_DOWN) != 0
+    }
+    #[inline]
+    pub(in crate::afxdp) fn has_wcmp(&self) -> bool {
+        (self.flags & ROUTE_FLAG_HAS_WCMP) != 0
     }
     pub(in crate::afxdp) fn ifindex(&self) -> i32 {
         self.next_hops.first().map(|nh| nh.ifindex).unwrap_or(0)

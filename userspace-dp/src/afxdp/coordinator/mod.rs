@@ -1716,11 +1716,18 @@ impl Coordinator {
             .bulk_replace_neighbors(&dynamic_remove_keys, neighbors);
         if replace {
             for key in &old_manager_keys {
-                self.forwarding.neighbors.remove(key);
+                if !self.forwarding.parity.is_permanent_neighbor(key) {
+                    self.forwarding.neighbors.remove(key);
+                }
             }
         }
         for (ifindex, ip, entry) in neighbors {
-            self.forwarding.neighbors.insert((*ifindex, *ip), *entry);
+            let key = (*ifindex, *ip);
+            if permanent_keys.contains(&key) {
+                self.neighbors.dynamic.insert_permanent(key, *entry);
+                self.forwarding.parity.permanent_neighbors.insert(key);
+            }
+            self.forwarding.neighbors.insert(key, *entry);
         }
         if replace || !neighbors.is_empty() {
             // #16109: a changed neighbor set is forwarding input. A

@@ -227,14 +227,18 @@ func TestNextTableCarveoutFollowsAdmissionCap17970(t *testing.T) {
 		[]*config.RoutingInstanceConfig{{Name: "red", TableID: 100}},
 		testNextTableIifs,
 	)
-	if err == nil {
-		t.Fatal("over-cap apply must report dropped next-table routes")
+	if err != nil {
+		t.Fatalf("101 leaks + carve-out must apply cleanly after #19587: %v", err)
 	}
+	foundCarveout := false
 	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
 		for _, rule := range ops.rules[family] {
 			if isNextTableMainCarveoutShape(rule) && rule.Dst.String() == "10.0.100.1/32" {
-				t.Fatalf("capped leak generated a main-table exception: %+v", rule)
+				foundCarveout = true
 			}
 		}
+	}
+	if !foundCarveout {
+		t.Fatal("admitted 101st leak must install its /32 main-table carve-out exception")
 	}
 }

@@ -95,6 +95,18 @@ pub(crate) struct InterfaceSnapshot {
     pub rx_queues: usize,
     #[serde(rename = "vlan_id", default)]
     pub vlan_id: i32,
+    /// #19587: 802.1ad QinQ inner C-TAG VID (0 = not QinQ).
+    #[serde(rename = "inner_vlan_id", default, skip_serializing_if = "is_zero_i32")]
+    pub inner_vlan_id: i32,
+    /// #19587: 802.1ad QinQ outer S-TAG TPID (0 = default 0x88a8 when inner_vlan_id > 0).
+    #[serde(rename = "outer_tpid", default, skip_serializing_if = "is_zero_u16")]
+    pub outer_tpid: u16,
+    /// #19587: paired virtual loopback (`lt-*`) peer ifindex (0 = not paired).
+    #[serde(rename = "peer_ifindex", default, skip_serializing_if = "is_zero_i32")]
+    pub peer_ifindex: i32,
+    /// #19587: paired virtual loopback (`lt-*`) peer interface name.
+    #[serde(rename = "peer_interface", default, skip_serializing_if = "String::is_empty")]
+    pub peer_interface: String,
     #[serde(rename = "local_fabric_member", default)]
     pub local_fabric_member: String,
     #[serde(rename = "redundancy_group", default)]
@@ -387,6 +399,10 @@ pub(crate) struct RouteTableIdentitySnapshot {
 }
 
 fn is_zero_i32(value: &i32) -> bool {
+    *value == 0
+}
+
+fn is_zero_u16(value: &u16) -> bool {
     *value == 0
 }
 
@@ -1278,6 +1294,13 @@ pub(crate) struct TunnelEndpointSnapshot {
     pub transport_table: String,
     #[serde(rename = "clear_dont_fragment_bit", default)]
     pub clear_dont_fragment_bit: bool,
+    /// #19587: RFC 2890 GRE sequence number toggle.
+    #[serde(
+        rename = "sequence_numbers",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub sequence_numbers: bool,
     /// #11423: explicit tunnel-netdev liveness, sampled alongside the
     /// interface LinkUp verdict. GRE keepalive down/up transitions drive
     /// LinkSetDown/LinkSetUp on this TUN; Missing means a legacy sender or
@@ -1389,6 +1412,7 @@ impl std::fmt::Debug for TunnelEndpointSnapshot {
             .field("key", &self.key)
             .field("ttl", &self.ttl)
             .field("clear_dont_fragment_bit", &self.clear_dont_fragment_bit)
+            .field("sequence_numbers", &self.sequence_numbers)
             .field("transport_table", &self.transport_table)
             .field("link_up", &self.link_up)
             .field("wg_listen_port", &self.wg_listen_port)

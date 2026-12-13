@@ -1032,6 +1032,11 @@ pub(super) fn populate_routes(
                     && !route.reject
                     && !next_hops.is_empty()
                     && next_hops.iter().all(|nh| nh.link_down);
+                let flags = crate::afxdp::types::route_entry_flags(
+                    route.cluster_terminal,
+                    route.next_table_route,
+                    all_next_hops_link_down,
+                );
                 state
                     .routes_v4
                     .entry(table)
@@ -1041,11 +1046,7 @@ pub(super) fn populate_routes(
                         next_hops,
                         discard: route.discard,
                         reject: route.reject,
-                        flags: crate::afxdp::types::route_entry_flags(
-                            route.cluster_terminal,
-                            route.next_table_route,
-                            all_next_hops_link_down,
-                        ),
+                        flags,
                         next_table: entry_next_table,
                         preference: route.preference,
                         mtu: route.mtu as u32,
@@ -1124,6 +1125,11 @@ pub(super) fn populate_routes(
                     && !route.reject
                     && !next_hops.is_empty()
                     && next_hops.iter().all(|nh| nh.link_down);
+                let flags = crate::afxdp::types::route_entry_flags(
+                    route.cluster_terminal,
+                    route.next_table_route,
+                    all_next_hops_link_down,
+                );
                 state
                     .routes_v6
                     .entry(table)
@@ -1133,11 +1139,7 @@ pub(super) fn populate_routes(
                         next_hops,
                         discard: route.discard,
                         reject: route.reject,
-                        flags: crate::afxdp::types::route_entry_flags(
-                            route.cluster_terminal,
-                            route.next_table_route,
-                            all_next_hops_link_down,
-                        ),
+                        flags,
                         next_table: entry_next_table,
                         preference: route.preference,
                         mtu: route.mtu as u32,
@@ -1201,6 +1203,39 @@ pub(super) fn sort_routes(state: &mut ForwardingState) {
                 .then(a.preference.cmp(&b.preference))
         });
     }
+    // #19587: build WCMP bucket tables AFTER sorting, keyed by
+    // `(table_name_hash, sorted_route_index)` so same-preference QNH
+    // metric-tier rows sharing a prefix never collide on a shared key.
+    state.parity.wcmp_v4.clear();
+    for (table, routes) in &mut state.routes_v4 {
+        let th = ParityForwardingExt::table_name_hash(table);
+        for (idx, route) in routes.iter_mut().enumerate() {
+            if route.next_hops.len() > 1
+                && state.parity.register_wcmp_v4_at(
+                    th,
+                    idx,
+                    crate::afxdp::forwarding::build_wcmp_buckets_v4(&route.next_hops),
+                )
+            {
+                route.flags |= crate::afxdp::types::ROUTE_FLAG_HAS_WCMP;
+            }
+        }
+    }
+    state.parity.wcmp_v6.clear();
+    for (table, routes) in &mut state.routes_v6 {
+        let th = ParityForwardingExt::table_name_hash(table);
+        for (idx, route) in routes.iter_mut().enumerate() {
+            if route.next_hops.len() > 1
+                && state.parity.register_wcmp_v6_at(
+                    th,
+                    idx,
+                    crate::afxdp::forwarding::build_wcmp_buckets_v6(&route.next_hops),
+                )
+            {
+                route.flags |= crate::afxdp::types::ROUTE_FLAG_HAS_WCMP;
+            }
+        }
+    }
     // #9955/#11396: leak priorities are the kernel's stage-one ordering key.
     // The Go producer maps prefix length and leak kind into one shared LPM-first
     // range, so more-specific leaks sort first across sources. Keep this stable
@@ -1230,6 +1265,19 @@ pub(crate) fn fenced_neighbor_mac(
 ) -> [u8; 6] {
     if permanent {
         return candidate_mac;
+    }
+    // #19587: a non-permanent dynamic/kernel candidate must NEVER override a
+    // configured permanent static ARP/ND entry held in either static or
+    // dynamic neighbor tables.
+    if previous.is_some_and(|prev| prev.parity.is_permanent_neighbor(&key)) {
+        if let Some(prior) = previous.and_then(|prev| prev.neighbors.get(&key).copied()) {
+            return prior.mac;
+        }
+    }
+    if dynamic.is_some_and(|map| map.is_permanent(&key)) {
+        if let Some(prior) = dynamic.and_then(|map| map.get(&key)) {
+            return prior.mac;
+        }
     }
     // #18621: peer-synced standby neighbor hints are unpinned hints, never
     // locally confirmed bindings; a local manager/snapshot neighbor always
@@ -1308,6 +1356,9 @@ pub(super) fn populate_neighbors(
         state
             .neighbors
             .insert((neigh.ifindex, ip), NeighborEntry { mac });
+        if permanent {
+            state.parity.permanent_neighbors.insert((neigh.ifindex, ip));
+        }
     }
     // #19231 (variant 4b): retain a previously-installed static neighbor row
     // if the snapshot omitted it or marked it unusable because the kernel

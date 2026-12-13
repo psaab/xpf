@@ -187,6 +187,13 @@ pub(super) fn populate_tunnel_endpoints(
         if endpoint.link_up == Some(false) {
             state.tunnel_endpoints_down.insert(endpoint.id);
         }
+        if endpoint.sequence_numbers && kind == TunnelKind::Gre {
+            state
+                .parity
+                .gre_seq_states
+                .entry(endpoint.id)
+                .or_insert_with(|| std::sync::Arc::new(crate::afxdp::types::GreSequenceState::new()));
+        }
         // #5193 (A1-b7-F1): ids are unique by the preflight above, but two rows
         // can still name one ifindex (two logical names resolved to the same
         // link). Keep the FIRST — silently overwriting made the decap/connected

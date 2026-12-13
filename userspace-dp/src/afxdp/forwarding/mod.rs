@@ -3,6 +3,8 @@ use super::*;
 mod host_inbound;
 mod fib;
 pub(in crate::afxdp) use fib::*;
+mod wcmp;
+pub(in crate::afxdp) use wcmp::*;
 mod tunnel;
 pub(in crate::afxdp) use tunnel::*;
 mod local_delivery;
@@ -388,6 +390,30 @@ pub(super) fn resolve_ingress_logical_ifindex(
         .ingress_logical_ifindex
         .get(&(ingress_ifindex, ingress_vlan_id))
         .copied()
+}
+
+/// #19587: resolve logical ingress ifindex supporting stacked 802.1ad QinQ
+/// frames (`(bind_ifindex, outer_vlan, inner_vlan)`). Falls back to the
+/// single-tag `(ingress_ifindex, ingress_vlan_id)` map for non-QinQ frames.
+#[inline]
+pub(super) fn resolve_ingress_logical_ifindex_with_frame(
+    forwarding: &ForwardingState,
+    ingress_ifindex: i32,
+    ingress_vlan_id: u16,
+    frame: &[u8],
+) -> Option<i32> {
+    if !forwarding.parity.qinq_to_logical.is_empty() {
+        if let Some(tags) = crate::afxdp::frame::qinq::parse_ethernet_tags(frame) {
+            if tags.inner_vlan_id > 0 {
+                return forwarding.parity.resolve_qinq_logical(
+                    ingress_ifindex,
+                    tags.outer_vlan_id,
+                    tags.inner_vlan_id,
+                );
+            }
+        }
+    }
+    resolve_ingress_logical_ifindex(forwarding, ingress_ifindex, ingress_vlan_id)
 }
 
 /// #10313/#10656/#11297/#11434: true when ingress does not belong to a

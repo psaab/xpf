@@ -1,11 +1,13 @@
-# counts: losers=11 walked=142 vacuous=50 unmeasured=130 pre-rejected=2
-# collector reach: 470 containers walked, 198 reached the census (163 dropped: no eligible leaf, 109 dropped: only one)
+# counts: losers=13 walked=141 vacuous=51 unmeasured=132 pre-rejected=2
+# collector reach: 471 containers walked, 201 reached the census (163 dropped: no eligible leaf, 107 dropped: only one)
 security  [authentication-source | device-information]  total  OPERATOR
 security alg dns  [disable | doctoring | maximum-message-length]  partial(descent-shaped)  OPERATOR
 security alg sip  [application-screen | bulk-call-mode | c-timeout]  total  OPERATOR
 security alg sip  [application-screen | bulk-call-mode]  total  OPERATOR
 security nat pcp  [allow-peer | allow-third-party | disable]  total  lenient-only
 security nat pcp  [allow-peer | allow-third-party]  total  lenient-only
+security nat source pool arg1 port block-allocation  [active-block-timeout | block-hold-down | block-size]  total  lenient-only
+security nat source pool arg1 port block-allocation  [active-block-timeout | block-hold-down]  total  lenient-only
 security user-identification  [active-directory-access | authentication-source | device-information]  total  OPERATOR
 security user-identification  [active-directory-access | authentication-source]  total  OPERATOR
 services load-balancer vip arg1  [address | encap-source | mode]  total  lenient-only

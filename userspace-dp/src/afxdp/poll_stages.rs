@@ -109,6 +109,31 @@ pub(super) fn stage_link_layer_classify(
     neigh_limiter: &mut KernelNeighborProgramLimiter,
     worker_ctx: &WorkerContext,
 ) -> StageOutcome<()> {
+    let logical_ingress_ifindex = resolve_ingress_logical_ifindex(
+        worker_ctx.forwarding,
+        meta.ingress_ifindex as i32,
+        meta.ingress_vlan_id,
+    )
+    .unwrap_or(meta.ingress_ifindex as i32);
+    stage_link_layer_classify_with_logical(
+        raw_frame,
+        meta,
+        logical_ingress_ifindex,
+        now_ns,
+        neigh_limiter,
+        worker_ctx,
+    )
+}
+
+#[inline]
+pub(super) fn stage_link_layer_classify_with_logical(
+    raw_frame: &[u8],
+    meta: UserspaceDpMeta,
+    logical_ingress_ifindex: i32,
+    now_ns: u64,
+    neigh_limiter: &mut KernelNeighborProgramLimiter,
+    worker_ctx: &WorkerContext,
+) -> StageOutcome<()> {
     // #2370: learn dynamic neighbors under the LOGICAL (L3) ifindex,
     // not the physical/parent ingress ifindex. The forwarder looks up
     // dynamic neighbors keyed by the connected-route ifindex, which is
@@ -148,7 +173,13 @@ pub(super) fn stage_link_layer_classify(
     if !is_stamped_ip {
         match parser::classify_arp(raw_frame) {
             parser::ArpClassification::Reply(arp) => {
-                outline_arp_reply_learn_and_program(arp, meta, now_ns, neigh_limiter, worker_ctx);
+                outline_arp_reply_learn_and_program(
+                    arp,
+                    logical_ingress_ifindex,
+                    now_ns,
+                    neigh_limiter,
+                    worker_ctx,
+                );
                 return StageOutcome::RecycleAndContinue;
             }
             parser::ArpClassification::OtherArp => {
@@ -167,7 +198,14 @@ pub(super) fn stage_link_layer_classify(
         && let Some(na) = parser::parse_ndp_neighbor_advert(raw_frame)
         && let Some(mac) = na.target_mac
     {
-        outline_ndp_na_learn_and_program(na, mac, meta, now_ns, neigh_limiter, worker_ctx);
+        outline_ndp_na_learn_and_program(
+            na,
+            mac,
+            logical_ingress_ifindex,
+            now_ns,
+            neigh_limiter,
+            worker_ctx,
+        );
     }
     StageOutcome::Continue(())
 }
@@ -211,7 +249,7 @@ pub(super) fn stage_link_layer_classify(
 #[inline(never)]
 fn outline_arp_reply_learn_and_program(
     arp: parser::ArpReply,
-    meta: UserspaceDpMeta,
+    logical_ingress_ifindex: i32,
     now_ns: u64,
     neigh_limiter: &mut KernelNeighborProgramLimiter,
     worker_ctx: &WorkerContext,
@@ -228,19 +266,11 @@ fn outline_arp_reply_learn_and_program(
         // link it arrived on. Off-link senders are not learned (frame
         // still recycled); on-link and link-local senders are.
         && (matches!(arp.sender_ip, IpAddr::V4(v4) if v4.is_link_local())
-            || worker_ctx.forwarding.src_ip_on_link_for_ingress(
-                meta.ingress_ifindex as i32,
-                meta.ingress_vlan_id,
-                arp.sender_ip,
-            ))
+            || worker_ctx
+                .forwarding
+                .src_ip_on_link_for_logical(logical_ingress_ifindex, arp.sender_ip))
     {
-        let ifindex = resolve_ingress_logical_ifindex(
-            worker_ctx.forwarding,
-            meta.ingress_ifindex as i32,
-            meta.ingress_vlan_id,
-        )
-        .unwrap_or(meta.ingress_ifindex as i32);
-        let key = (ifindex, arp.sender_ip);
+        let key = (logical_ingress_ifindex, arp.sender_ip);
         // #15097: MAC-aware peek — a token bound to the held MAC does
         // not authorize a differing reply from the refused MAC.
         let solicited = worker_ctx
@@ -320,7 +350,7 @@ fn outline_arp_reply_learn_and_program(
 fn outline_ndp_na_learn_and_program(
     na: parser::NdpNeighborAdvert,
     mac: [u8; 6],
-    meta: UserspaceDpMeta,
+    logical_ingress_ifindex: i32,
     now_ns: u64,
     neigh_limiter: &mut KernelNeighborProgramLimiter,
     worker_ctx: &WorkerContext,
@@ -334,18 +364,11 @@ fn outline_ndp_na_learn_and_program(
         // arrived on. Off-link targets are not learned (frame still
         // transits); on-link and link-local targets are.
         && (matches!(na.target_ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
-            || worker_ctx.forwarding.src_ip_on_link_for_ingress(
-                meta.ingress_ifindex as i32,
-                meta.ingress_vlan_id,
-                na.target_ip,
-            ))
+            || worker_ctx
+                .forwarding
+                .src_ip_on_link_for_logical(logical_ingress_ifindex, na.target_ip))
     {
-        let ifindex = resolve_ingress_logical_ifindex(
-            worker_ctx.forwarding,
-            meta.ingress_ifindex as i32,
-            meta.ingress_vlan_id,
-        )
-        .unwrap_or(meta.ingress_ifindex as i32);
+        let ifindex = logical_ingress_ifindex;
         let key = (ifindex, na.target_ip);
         let static_prior_mac = worker_ctx.forwarding.neighbors.get(&key).map(|e| e.mac);
         // #9893/#11069/#19230: atomic NDP-NA CAS under one shard lock.
@@ -418,6 +441,7 @@ pub(super) enum GreDecapStage {
     Buffered,
     NotGre(UserspaceDpMeta),
     FilterDropped,
+    SeqDropped,
 }
 
 #[inline]
@@ -525,15 +549,20 @@ pub(super) fn stage_native_gre_decap(
         };
     }
     let mut filtered = false;
-    let native_gre_packet = crate::afxdp::gre::try_native_gre_decap_from_frame_with_input_filter(
+    let mut seq_rejected = false;
+    let native_gre_packet = crate::afxdp::gre::try_native_gre_decap_from_frame_with_guards(
         raw_frame,
         meta,
         forwarding,
         outer_input_filter_allows,
         &mut filtered,
+        &mut seq_rejected,
     );
     if filtered {
         return GreDecapStage::FilterDropped;
+    }
+    if seq_rejected {
+        return GreDecapStage::SeqDropped;
     }
     match native_gre_packet {
         Some(packet) => GreDecapStage::Decapped(packet.meta, packet.frame),

@@ -157,39 +157,9 @@ func validateRoutingRuleWindowsStrict(cfg *Config) error {
 	if cfg == nil {
 		return nil
 	}
-	if n := nextTableRouteCount(cfg); n > 0 {
-		// #9810 SYN-WIN-01: each leak costs one admission slot per
-		// default-instance ingress interface, drawn down leak-atomically:
-		// what fits is floor(cap/N) LEAKS, with N from the shared resolver
-		// the applier consumes. Each admitted pair expands to two kernel rules.
-		ingress := len(DefaultInstanceIngressIfaces(cfg))
-		if ingress == 0 {
-			// The applier installs nothing without an ingress interface (#9420
-			// fail-closed), so no leak fits; fail fast here instead of committing
-			// green and erroring at apply time. This arm also fires before the
-			// #5633 disposition gate for interface-less configs (accepted: the
-			// operator fixes ingress first, then the disposition — two commit
-			// cycles; do NOT reorder the gates to "fix" the attribution).
-			return fmt.Errorf(
-				"routing-options: %d static routes use next-table, but only 0 can be "+
-					"programmed as two-rule kernel sequences with 0 default-instance "+
-					"ingress interfaces (each leak costs one admission slot per ingress "+
-					"interface and no interface resolves to scope to — the applier installs "+
-					"nothing without ingress scope).",
-				n)
-		}
-		if capacity := maxNextTableRules / ingress; n > capacity {
-			return fmt.Errorf(
-				"routing-options: %d static routes use next-table, but only %d can be "+
-					"programmed as two-rule kernel sequences with %d default-instance "+
-					"ingress interfaces (each leak costs one admission slot per ingress "+
-					"interface: %d slots of the %d-slot admission cap); routes beyond the "+
-					"limit would be dropped at apply time (the committed routes are not "+
-					"programmed — blackhole / asymmetric routing). Reduce the number of "+
-					"next-table routes to at most %d.",
-				n, capacity, ingress, n*ingress, maxNextTableRules, capacity)
-		}
-	}
+	// #19587: next-table route leaking is resolved directly in the userspace
+	// FIB across global and per-instance VRFs with commit-time cycle detection
+	// and a 4-hop recursion bound, lifting the legacy 100-pair cap.
 	inetCount, inet6Count := ribGroupLeakPrefixCount(cfg)
 	for _, family := range []struct {
 		name  string

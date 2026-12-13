@@ -455,7 +455,7 @@ func gateLeafChangesWarnings(g gateLeaf, pre string, epath []string) bool {
 // table export`/`generate route policy`/`rib-groups import-rib` compare; the
 // `generate route discard` flag and `rib-groups import-policy` advisory/blind
 // rows are recorded in testdata/spelling_gate_members_7484.txt).
-const gateCoverageFloor = 1085 // #19584 (964) + #19578 (+22 -> 986) + #19577 (+19 MPLS -> 1005) + #19583 (+25 L7 DPI -> 1030) + #19575 (+50 L2 -> 1080) + #19581 (+5 CGNAT exclude + 4 PBA -> 1085).
+const gateCoverageFloor = 1087 // #19581 (1085) + #19587 (+2: encapsulation, peer-unit; static next-hop/qnh weight/interface are scalar leaves in notAValueList -> 1087).
 
 var gateBlindCeiling = map[gateBlindClass]int{
 	// #7492 moved leaves out of `unreachable` in two rounds. The parent
@@ -682,7 +682,7 @@ var gateBlindCeiling = map[gateBlindClass]int{
 	// origin/master run of this same cell: master already exceeds the
 	// old ceilings by +8/+14/+10 from unrelated drift; only the +28
 	// delta here is this change's.)
-	gateBlindUnreachable: 202, // #19579/#19589/#19582/#19588 (196) + #19578 (+4 Tailscale) + #19577 (+2 `rib <*> static route <*> label`).
+	gateBlindUnreachable: 208, // #19577 (202) + #19587 (+6: 4 rib <*> static next-hop/qnh weight mirrors + 2 arp/neighbor <*> mac needing valid IP/MAC tokens -> 208; exact member diff recorded in testdata/spelling_gate_members_7484.txt).
 	// #8830: read, value deliberately ignored, advisory says so. Measured at
 	// this head: vrrp-group track-interface priority-cost (inet and inet6),
 	// security log stream transport tls-profile, system dataplane
@@ -806,7 +806,7 @@ var gateBlindCeiling = map[gateBlindClass]int{
 	// named in the members registry diff, not just counted.
 	// #10078's four modeled ALG `disable` leaves are value-less flags, raising
 	// the measured ceiling 239 -> 243; their kind roots leave `unreachable`.
-	gateBlindFlag: 304, // #19577 (303) + #19583 (-1 -> 302) + #19575 (+2: `interfaces <*> unit <*> family {bridge,ethernet-switching} vlan-rewrite pop` value-less flags -> 304).
+	gateBlindFlag: 306, // #19575 (304) + #19587 (+2 value-less tunnel sequence-numbers flags at interfaces/*/tunnel and interfaces/*/unit/tunnel; exact member diff recorded in testdata/spelling_gate_members_7484.txt).
 	// #9882 raises it 43 -> 44. The three-color twin,
 	// `firewall three-color-policer <*> then forwarding-class`, lands here
 	// because the differential's three-color parent stanza does not compile

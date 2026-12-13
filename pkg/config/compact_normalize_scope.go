@@ -735,6 +735,7 @@ func compactNormalizeInScope(containerKeyword, head string) bool {
 		"tunnel ttl",
 		"tunnel keepalive-retry",
 		"tunnel clear-dont-fragment-bit",
+		"tunnel sequence-numbers",
 		"wireguard listen-port",
 		"wireguard peer",
 		"peer allowed-ips",

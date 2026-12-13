@@ -250,7 +250,7 @@ func TestInterfacePackedTailGateParity14436(t *testing.T) {
 		},
 		{
 			"qinq-inner",
-			"interfaces {\n ge-0/0/0 bandwidth 1g unit 0 vlan-id 10 inner-vlan-id 20 family inet { address 10.0.0.1/24; }\n}\n",
+			"interfaces {\n ge-0/0/0 bandwidth 1g unit 0 inner-vlan-id 20 family inet { address 10.0.0.1/24; }\n}\n",
 			"inner-vlan-id",
 		},
 	}

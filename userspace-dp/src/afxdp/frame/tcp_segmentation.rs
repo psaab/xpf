@@ -406,7 +406,10 @@ pub(in crate::afxdp) fn segment_forwarded_tcp_frames_from_frame_with_dscp(
                 true,
             )
         };
-    let eth_len = if vlan_id > 0 { 18 } else { 14 };
+    let qinq_tag = forwarding
+        .parity
+        .qinq_egress_tag(decision.resolution.egress_ifindex);
+    let eth_len = super::qinq::eth_header_len_with_qinq(vlan_id, qinq_tag);
     let ether_type = match meta.addr_family as i32 {
         libc::AF_INET => 0x0800,
         libc::AF_INET6 => 0x86dd,
@@ -443,11 +446,12 @@ pub(in crate::afxdp) fn segment_forwarded_tcp_frames_from_frame_with_dscp(
         let total_ip_len = ip_header_len + tcp_header_len + chunk_len;
         let frame_len = eth_len + total_ip_len;
         let populate_segment = |frame_out: &mut [u8]| -> Option<()> {
-            write_eth_header_slice(
+            super::qinq::write_eth_header_or_qinq(
                 frame_out.get_mut(..eth_len)?,
                 dst_mac,
                 src_mac,
                 vlan_id,
+                qinq_tag,
                 ether_type,
             )?;
             {

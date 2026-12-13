@@ -17,6 +17,8 @@ type TunnelEndpointSnapshot struct {
 	TransportTable  string `json:"transport_table,omitempty"`
 	// ClearDontFragmentBit clears DF on a GRE outer; false copies inner DF.
 	ClearDontFragmentBit bool `json:"clear_dont_fragment_bit,omitempty"`
+	// SequenceNumbers enables RFC 2890 GRE sequence numbers on encap/decap (#19587).
+	SequenceNumbers bool `json:"sequence_numbers,omitempty"`
 	// LinkUp reports whether the tunnel netdev is usable for forwarding:
 	// administratively up and not in a definite-down oper state (#11423).
 	// The interface snapshot's liveness sample uses the same kernel verdict

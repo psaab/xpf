@@ -1302,6 +1302,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards(
         worker_id,
         worker_commands_by_id,
         None,
+        None,
     )
 }
 
@@ -1328,6 +1329,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
     worker_id: u32,
     worker_commands_by_id: &BTreeMap<u32, Arc<crate::afxdp::WorkerCommandQueue>>,
     dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
+    forwarding_active_rgs: Option<&ForwardingActiveRgs>,
 ) {
     if pending_forwards.is_empty() {
         return;
@@ -1449,6 +1451,22 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
             continue;
         }
         let ingress_slot = ingress_binding.slot;
+        // #19587: paired virtual loopback (`lt-*`) egress re-injects directly
+        // onto the peer unit inside this worker with zero kernel `veth`
+        // transition and a strict loop TTL/hop guard.
+        if !forwarding.parity.loopback_peers.is_empty()
+            && crate::afxdp::loopback_pair::try_intercept_pending_loopback_forward(
+                forwarding,
+                ingress_binding,
+                &request,
+                forwarding_active_rgs,
+            )
+        {
+            if matches!(&request.frame, PendingForwardFrame::Live) {
+                recycle_ingress_frame(ingress_binding, source_offset, now_ns);
+            }
+            continue;
+        }
         // #hb166 T-7: the deferred CoS-TX-selection resolution that used to
         // live here was DEAD. Every PendingForwardRequest is constructed
         // with `cos_tx_selection_resolved = true` (forward_request.rs,
@@ -2084,6 +2102,10 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                         && !uses_native_tunnel
                         && !has_mpls_imposition
                         && owner_matches_target
+                        && forwarding
+                            .parity
+                            .qinq_egress_tag(request.decision.resolution.egress_ifindex)
+                            .is_none()
                         && matches!(request.frame, PendingForwardFrame::Live);
                     if can_rewrite_in_place {
                         let selected_tcp_mss =
@@ -2842,6 +2864,14 @@ pub(in crate::afxdp) fn flow_cache_hit_requires_pending_forward(
     if forwarding
         .tailscale
         .matches_egress_ifindex_in(forwarding, decision.resolution.egress_ifindex)
+        || forwarding
+            .parity
+            .qinq_egress_tag(decision.resolution.egress_ifindex)
+            .is_some()
+        || forwarding
+            .parity
+            .loopback_peer(decision.resolution.egress_ifindex)
+            .is_some()
     {
         return true;
     }

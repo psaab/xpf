@@ -127,14 +127,10 @@ func TestStaticRouteWindowExclusionsAgreeWithTheBuilder_7357(t *testing.T) {
 		t.Errorf("%d route(s) where the window predicate and the builder disagree:\n  %s",
 			len(disagreements), strings.Join(disagreements, "\n  "))
 	}
-	// Non-vacuity: the fixture must actually cross the window, or every route
-	// agrees trivially by being published.
-	if !published[global[0].Destination] {
-		t.Fatal("the first route was not published; the fixture never exercised the window")
-	}
-	if published[global[len(global)-1].Destination] {
-		t.Fatalf("the route past the %d-entry window was published; the fixture did not "+
-			"cross the boundary this cell exists to check", config.NextTableRuleWindow)
+	// #19587 lifted the legacy 100-entry cap: both predicate and builder agree
+	// that all routes (including #101+) are published without truncation.
+	if !published[global[0].Destination] || !published[global[len(global)-1].Destination] {
+		t.Fatalf("all %d routes must be published after #19587", len(global))
 	}
 }
 

@@ -99,32 +99,27 @@ func StaticRouteExcludedReason(sr *StaticRoute, perInstance bool, definedInstanc
 		return ""
 	}
 
-	// #5830: a `next-table` authored UNDER a routing-instance is NOT programmed
-	// on the kernel/FRR forwarding plane — daemon_apply feeds only the GLOBAL
-	// routing-options statics to ApplyNextTableRules, the FRR renderer emits
-	// nothing for a NextTable route, and the kernel ip-rule leak carries no
-	// source-table scoping. Publishing it as a live per-instance next-table made
-	// the userspace FIB leak traffic the kernel/FRR view never routes — a
-	// control-plane/data-plane split-brain. Both planes must agree it is ABSENT.
-	//
-	// The strict commit gate (validateNextTableTargetReferencesStrict, #5830)
-	// hard-rejects such a config, so this is reachable only on the tolerantly-
-	// loaded / peer-synced path where that reject is downgraded to a warning
-	// (#1960 no-brick). GLOBAL next-table IS programmed via ip rule and stays
-	// published so the Rust FIB can cross-reference the target table.
-	if perInstance {
-		return "next-table is not supported under a routing-instance — no ip rule is installed for it"
+	// #19587: generalized per-instance next-table resolution is supported
+	// directly in userspace-dp (with commit-time cycle detection and max 4-hop
+	// recursion), including targets naming the default table (`inet.0`/`inet6.0`).
+	fam := FRRAddrFamily(sr.Destination)
+	raw := sr.NextTableRaw
+	if raw == "" {
+		raw = sr.NextTable
 	}
-	// #15201: a suffixed target that is not the unicast table of the
-	// destination's family (wrong family, nonzero index, or malformed
-	// suffix) names no forwarding table the applier programs — it resolves
-	// the bare instance name and installs the leak unconditionally. The
-	// strict gate rejects it; on the tolerant path it must stay unpublished
-	// rather than leak into the instance's unicast table.
-	if raw := sr.NextTableRaw; raw != "" {
+	if fam != "" && isDefaultNextTableTarget(raw, sr.NextTable, fam) {
+		if !perInstance {
+			return fmt.Sprintf("global next-table %q loops back to the default table", raw)
+		}
+		if _, _, err := net.ParseCIDR(sr.Destination); err != nil {
+			return fmt.Sprintf("destination %q does not parse as a CIDR prefix", sr.Destination)
+		}
+		return ""
+	}
+	if raw != "" {
 		if _, suffix, hasSuffix := parseNextTableSuffix(raw); hasSuffix {
 			want := ".inet.0"
-			if FRRAddrFamily(sr.Destination) == "v6" {
+			if fam == "v6" {
 				want = ".inet6.0"
 			}
 			if suffix != want {
@@ -226,40 +221,15 @@ func StaticRouteExclusions(cfg *Config) map[*StaticRoute]string {
 		}
 	}
 
-	// GLOBAL — the only routes that consume window slots, drawn in the
-	// applier's parsed-CIDR v4-first order (nextTableWindowOrder).
-	// #9810: each eligible leak costs one slot per default-instance ingress
-	// interface (N from the shared resolver), leak-atomically: a leak whose
-	// full expansion does not fit is excluded whole. With no ingress
-	// interface the applier installs nothing (#9420 fail-closed), so every
-	// eligible leak is excluded.
-	ingress := len(DefaultInstanceIngressIfaces(cfg))
-	window := 0
+	// #19587: global and per-instance next-table routes are admitted without
+	// the legacy 100-pair kernel ip-rule window cap.
 	for _, sr := range nextTableWindowOrder(cfg.RoutingOptions.StaticRoutes, cfg.RoutingOptions.Inet6StaticRoutes) {
 		if sr == nil {
 			continue
 		}
 		if reason := StaticRouteExcludedReason(sr, false, defined); reason != "" {
 			out[sr] = reason
-			continue
 		}
-		if sr.NextTable == "" {
-			continue // not a leak; consumes no slot
-		}
-		if ingress == 0 {
-			out[sr] = "beyond the next-table ip-rule window: no default-instance " +
-				"ingress interface resolves, so the kernel installs no rule for it"
-			continue
-		}
-		if window+ingress > NextTableRuleWindow {
-			out[sr] = fmt.Sprintf(
-				"beyond the next-table ip-rule window (%d admission slots): with %d default-instance "+
-					"ingress interface(s), each admitted route consumes one cap entry per ingress "+
-					"interface and installs a lookup and shadow; the kernel installs no rule sequence",
-				NextTableRuleWindow, ingress)
-			continue
-		}
-		window += ingress
 	}
 
 	// PER-INSTANCE: classified, never counted.

@@ -518,6 +518,9 @@ type NextHopEntry struct {
 	// the metric into IGP redistribution route-maps. Valid only when HasMetric.
 	Metric    int
 	HasMetric bool
+	// Weight is the optional static WCMP weight (1..255; 0 = default weight 1)
+	// compiled into weighted ECMP bucket tables in userspace-dp (#19587).
+	Weight int `json:"Weight,omitempty"`
 	// qualified marks an entry compiled from a qualified-next-hop statement
 	// while later statements for the same gateway can still fold into it
 	// (#12308, compiler_static_qnh_merge_12308.go). Compile-only and transient:
@@ -1068,6 +1071,9 @@ type TunnelConfig struct {
 	// ClearDontFragmentBit clears DF in a native GRE IPv4 outer.
 	// When false, GRE copies DF from an IPv4 inner (IPv6 inner => DF set).
 	ClearDontFragmentBit bool
+	// SequenceNumbers enables RFC 2890 GRE sequence number emission on encap
+	// and ordering validation on decap (#19587).
+	SequenceNumbers bool `json:"SequenceNumbers,omitempty"`
 
 	// RIListMember is the routing-instance whose `interface` LIST names
 	// this tunnel (after the daemon step-0a name normalization), or ""

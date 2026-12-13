@@ -292,9 +292,11 @@ func TestBuildRouteSnapshotsConfigRulePriorityIndependentOfCap9955(t *testing.T)
 			published[route.Destination] = route.RulePriority
 		}
 	}
-	wantCount := config.NextTableRuleWindow / ingress
+	// #19587 lifted the legacy 100-slot cap: all published leaks keep the
+	// formula-derived RulePriority for /24.
+	wantCount := config.NextTableRuleWindow/ingress + 1
 	if len(published) != wantCount {
-		t.Fatalf("published %d config leaks, want cap %d", len(published), wantCount)
+		t.Fatalf("published %d config leaks, want all %d (#19587)", len(published), wantCount)
 	}
 	for i := range wantCount {
 		destination := fmt.Sprintf("10.10.%d.0/24", i)
@@ -302,10 +304,6 @@ func TestBuildRouteSnapshotsConfigRulePriorityIndependentOfCap9955(t *testing.T)
 		if got := published[destination]; got != want {
 			t.Fatalf("priority for route %d = %d, want %d for /24", i, got, want)
 		}
-	}
-	last := fmt.Sprintf("10.10.%d.0/24", wantCount)
-	if _, exists := published[last]; exists {
-		t.Fatalf("route past the %d-slot cap was published: %s", config.NextTableRuleWindow, last)
 	}
 }
 

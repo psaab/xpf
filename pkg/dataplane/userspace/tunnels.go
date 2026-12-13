@@ -224,6 +224,7 @@ func buildTunnelEndpointSnapshots(cfg *config.Config, interfaces []InterfaceSnap
 			TransportTable:       transportTable,
 			LinkUp:               iface.LinkUp,
 			ClearDontFragmentBit: tunnel.ClearDontFragmentBit,
+			SequenceNumbers:      tunnel.SequenceNumbers,
 		}
 		if isWireguard {
 			snap.WgListenPort = tunnel.WgListenPort

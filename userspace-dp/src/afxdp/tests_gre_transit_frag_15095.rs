@@ -117,7 +117,7 @@ fn transit_gre_fragment_head_and_tail_return_not_gre_15095() {
             panic!("#15095: transit GRE head must return NotGre, not Buffered (pool capture)")
         }
         GreDecapStage::Decapped(..) => panic!("#15095: transit GRE head must not decap"),
-        GreDecapStage::FilterDropped => panic!("#15095: transit GRE head must not filter-drop"),
+        GreDecapStage::FilterDropped | GreDecapStage::SeqDropped => panic!("#15095: transit GRE head must not filter-drop"),
     }
     match stage_15095(&tail, frag_meta_15095(&tail, false), &forwarding, &mut pool, now + 1) {
         GreDecapStage::NotGre(_) => {}
@@ -125,7 +125,7 @@ fn transit_gre_fragment_head_and_tail_return_not_gre_15095() {
             panic!("#15095: transit GRE tail must return NotGre, not Buffered (pool capture)")
         }
         GreDecapStage::Decapped(..) => panic!("#15095: transit GRE tail must not decap"),
-        GreDecapStage::FilterDropped => panic!("#15095: transit GRE tail must not filter-drop"),
+        GreDecapStage::FilterDropped | GreDecapStage::SeqDropped => panic!("#15095: transit GRE tail must not filter-drop"),
     }
     // Nothing was buffered: a later peer fragment still completes (the
     // flood-isolation cell below proves the pool stayed empty).
@@ -155,7 +155,7 @@ fn gre_fragment_to_different_pair_returns_not_gre_15095() {
             panic!("#15095: wrong-pair GRE head must return NotGre, not Buffered")
         }
         GreDecapStage::Decapped(..) => panic!("#15095: wrong-pair GRE head must not decap"),
-        GreDecapStage::FilterDropped => panic!("#15095: wrong-pair GRE head must not filter-drop"),
+        GreDecapStage::FilterDropped | GreDecapStage::SeqDropped => panic!("#15095: wrong-pair GRE head must not filter-drop"),
     }
     match stage_15095(
         &tail,
@@ -169,7 +169,7 @@ fn gre_fragment_to_different_pair_returns_not_gre_15095() {
             panic!("#15095: wrong-pair GRE tail must return NotGre, not Buffered")
         }
         GreDecapStage::Decapped(..) => panic!("#15095: wrong-pair GRE tail must not decap"),
-        GreDecapStage::FilterDropped => panic!("#15095: wrong-pair GRE tail must not filter-drop"),
+        GreDecapStage::FilterDropped | GreDecapStage::SeqDropped => panic!("#15095: wrong-pair GRE tail must not filter-drop"),
     }
 }
 
@@ -192,7 +192,7 @@ fn gre_to_self_fragments_still_reassemble_and_decap_15095() {
             panic!("#15095 control: to-self tail must be consumed, not fall through")
         }
         GreDecapStage::Decapped(..) => panic!("control: tail alone must not decap"),
-        GreDecapStage::FilterDropped => panic!("control: tail must not filter-drop"),
+        GreDecapStage::FilterDropped | GreDecapStage::SeqDropped => panic!("control: tail must not filter-drop"),
     }
     assert_eq!(pool.buffered_len(), 0, "#16028 control: pre-head tail creates no state");
     match stage_15095(&head, frag_meta_15095(&head, true), &forwarding, &mut pool, now + 1) {
@@ -209,7 +209,7 @@ fn gre_to_self_fragments_still_reassemble_and_decap_15095() {
         }
         GreDecapStage::Buffered => panic!("control: completed to-self datagram must decap"),
         GreDecapStage::NotGre(_) => panic!("control: to-self head must not fall through"),
-        GreDecapStage::FilterDropped => panic!("control: to-self head must not filter-drop"),
+        GreDecapStage::FilterDropped | GreDecapStage::SeqDropped => panic!("control: to-self head must not filter-drop"),
     }
     assert_eq!(
         forwarding.gre_decap_counters.reassembled_decap_refusals(),
@@ -246,7 +246,7 @@ fn non_peer_head_flood_cannot_block_peer_reassembly_15095() {
                 panic!("#15095: transit head {i} must return NotGre, not Buffered")
             }
             GreDecapStage::Decapped(..) => panic!("#15095: transit head must not decap"),
-            GreDecapStage::FilterDropped => panic!("#15095: transit head must not filter-drop"),
+            GreDecapStage::FilterDropped | GreDecapStage::SeqDropped => panic!("#15095: transit head must not filter-drop"),
         }
     }
     // The peer's fragmented datagram still reassembles and decaps: the
@@ -274,7 +274,7 @@ fn non_peer_head_flood_cannot_block_peer_reassembly_15095() {
             panic!("#15095: peer datagram must complete despite the transit flood")
         }
         GreDecapStage::NotGre(_) => panic!("#15095: peer head must not fall through"),
-        GreDecapStage::FilterDropped => panic!("#15095: peer head must not filter-drop"),
+        GreDecapStage::FilterDropped | GreDecapStage::SeqDropped => panic!("#15095: peer head must not filter-drop"),
     }
 }
 
@@ -321,7 +321,7 @@ fn reassembled_but_decap_refused_is_counted_15095() {
             panic!("#15095: keyed frame against an unkeyed endpoint must not decap")
         }
         GreDecapStage::NotGre(_) => panic!("#15095: refused head must not fall through"),
-        GreDecapStage::FilterDropped => panic!("#15095: key mismatch must not filter-drop"),
+        GreDecapStage::FilterDropped | GreDecapStage::SeqDropped => panic!("#15095: key mismatch must not filter-drop"),
     }
     assert_eq!(pool.buffered_len(), 0, "#16028: wrong-key head creates no state");
     assert_eq!(

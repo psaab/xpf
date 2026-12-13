@@ -475,6 +475,27 @@ impl super::Coordinator {
         self.neighbors
             .dynamic
             .bulk_remove_manager_keys(&remove_keys, &changed);
+        // #19587: synchronize permanent static ARP/ND entries into the sharded
+        // dynamic map so dynamic ARP/NDP/RX learns and kernel syncs cannot
+        // overwrite, downgrade, or evict them.
+        if !new_forwarding.parity.permanent_neighbors.is_empty()
+            || !self.forwarding.parity.permanent_neighbors.is_empty()
+        {
+            let permanent_entries: Vec<(i32, IpAddr, NeighborEntry)> = new_forwarding
+                .parity
+                .permanent_neighbors
+                .iter()
+                .filter_map(|key| {
+                    new_forwarding
+                        .neighbors
+                        .get(key)
+                        .map(|entry| (key.0, key.1, *entry))
+                })
+                .collect();
+            self.neighbors
+                .dynamic
+                .sync_permanent_neighbors(&permanent_entries);
+        }
         #[cfg(test)]
         if let Some(hook) = self.after_neighbor_rotation_19034.as_mut() {
             hook(&self.neighbors.dynamic);

@@ -332,53 +332,6 @@ func validateInterfaceNumeric9899(min, max uint64) LeafValidator {
 	}
 }
 
-// vlanTagsOuterValue15035 extracts the raw value token(s) following the
-// `outer` keyword of a `vlan-tags` node, across every AST shape:
-// packed Keys (`vlan-tags outer 100`), hierarchical children
-// (`vlan-tags { outer 100; }`), and the one-deeper form
-// (`vlan-tags { outer { 100; } }`). Returns (nil, false) when the node
-// carries no `outer` keyword at all. #15035 helper: compileInterfaces is
-// the only consumer; the gates keep their own positive-tag predicates.
-// #16433: callers must gate on vlanTagsIsOuterOnly first; this helper
-// only extracts the value after `outer`.
-func vlanTagsOuterValue15035(n *Node) ([]string, bool) {
-	for i, k := range n.Keys {
-		if k == "outer" {
-			return n.Keys[i+1:], true
-		}
-	}
-	for _, c := range n.Children {
-		if len(c.Keys) > 0 && c.Keys[0] == "outer" {
-			if len(c.Keys) > 1 {
-				return c.Keys[1:], true
-			}
-			// `outer { 100; }`: the value is the grandchild's key.
-			var vals []string
-			for _, g := range c.Children {
-				vals = append(vals, g.Keys...)
-			}
-			return vals, true
-		}
-	}
-	return nil, false
-}
-
-// parseVlanTagsOuter15035 parses a `vlan-tags outer` value into a VID.
-// A TPID-prefixed value (`0x88a8.100`, the Junos TPID.VID form) names a
-// tag protocol the single-tag dataplane cannot represent, so it is
-// rejected rather than compiled to the bare VID. Otherwise the value
-// shares the `vlan-id` canonical-digits 0..4094 contract (#9899).
-func parseVlanTagsOuter15035(raw string) (uint64, error) {
-	if strings.Contains(raw, ".") {
-		return 0, fmt.Errorf("TPID-prefixed vlan-tags outer value %q is not supported: the dataplane enforces a single 802.1Q tag; configure `vlan-id` or a bare `vlan-tags outer <vid>` instead (#15035)", raw)
-	}
-	n, err := parseInterfaceNumeric9899(raw, 0, 4094)
-	if err != nil {
-		return 0, fmt.Errorf("vlan-tags outer %s", err.Error())
-	}
-	return n, nil
-}
-
 // interfaceFamilyKnown17196 is the declared `interfaces … unit … family`
 // token set for the #17196 unknown-family diagnostic: the Junos AF names
 // the interface gates recognise (isInterfaceFamilyAF12090) plus the
@@ -840,54 +793,12 @@ func compileInterfaces(node *Node, ifaces *InterfacesConfig, opts compileOpts, w
 				unit.VlanID = int(n)
 			}
 
-			// #15035: compile `vlan-tags outer N` (no inner tag — the
-			// QinQ gate has already rejected any inner-bearing stack in
-			// strict mode) into VlanID. The gates counted this spelling
-			// as a positive tag (#5879 single S-tag, #14574 tagging
-			// requirement) but no compiler consumer read it, so the unit
-			// silently compiled untagged. Nodes carrying an `inner`
-			// keyword are skipped here: strict compile never reaches
-			// them, and the lenient path must keep its historical shape
-			// (outer dropped, #5879 warning only). A `vlan-id` on the
-			// same unit wins; vlanTagsSeen makes first-wins hold for a
-			// bare `vlan-tags outer 0` too; skipUnit9899 (unit scope)
-			// quarantines the whole unit on the lenient path.
-			//
-			// #16433: only the exact outer-only form is read. Any
-			// other `vlan-tags` node (an `inner-*` spelling the gate
-			// classifies as QinQ, or a malformed tail such as
-			// `outer 100 bogus 7`) is skipped entirely, so on the
-			// lenient path its outer value never silently applies
-			// as a single tag beside the gate's warning.
-			vlanTagsSeen := unitNode.FindChild("vlan-id") != nil
-			for _, vtNode := range unitNode.FindChildren("vlan-tags") {
-				if !vlanTagsIsOuterOnly(vtNode) {
-					continue
-				}
-				vals, hasOuter := vlanTagsOuterValue15035(vtNode)
-				if !hasOuter {
-					continue
-				}
-				raw := ""
-				if len(vals) > 0 {
-					raw = vals[0]
-				}
-				n, perr := parseVlanTagsOuter15035(raw)
-				if perr != nil {
-					msg := fmt.Sprintf("interfaces %s unit %d: %s", ifName, unitNum, perr.Error())
-					if opts.lenientInterfaceNumericBounds {
-						if warnings != nil {
-							*warnings = append(*warnings, msg+fmt.Sprintf("; skipping unit %d", unitNum))
-						}
-						skipUnit9899 = true
-						break
-					}
-					return fmt.Errorf("%s", msg)
-				}
-				if !vlanTagsSeen {
-					unit.VlanID = int(n)
-					vlanTagsSeen = true
-				}
+			// #15035 / #19587: compile `vlan-tags outer [tpid.]N [inner [tpid.]M]`
+			// into VlanID, InnerVlanID, and OuterTPID.
+			if skipVT, vtErr := applyUnitVlanTags19587(unit, unitNode, ifName, unitNum, opts, warnings); vtErr != nil {
+				return vtErr
+			} else if skipVT {
+				skipUnit9899 = true
 			}
 			if skipUnit9899 {
 				continue
@@ -908,7 +819,11 @@ func compileInterfaces(node *Node, ifaces *InterfacesConfig, opts compileOpts, w
 					return fmt.Errorf("%s", msg)
 				}
 				unit.InnerVlanID = int(n)
+				if unit.InnerVlanID > 0 && unit.OuterTPID == 0 {
+					unit.OuterTPID = EtherType8021ad
+				}
 			}
+			parseUnitLoopbackPeer(unit, unitNode)
 
 			// Handle two AST shapes via the shared familyMembers
 			// extractor (#17196, family_members.go):
@@ -975,6 +890,7 @@ func compileInterfaces(node *Node, ifaces *InterfacesConfig, opts compileOpts, w
 								unit.PreferredAddress = addrInst.name
 							}
 							parseVRRPGroups(unit, addrInst.name, addrInst.node)
+							parseStaticNeighbors(unit, "inet", addrInst.node)
 						}
 						// #9977: the `dhcp` node may carry its options as a PACKED
 						// TAIL rather than as children. #9932 taught the fold to
@@ -1110,6 +1026,7 @@ func compileInterfaces(node *Node, ifaces *InterfacesConfig, opts compileOpts, w
 							// inet arm; the VIPs are IPv6 and the engine
 							// family-detects them at parse time.
 							parseVRRPGroups(unit, addrInst.name, addrInst.node)
+							parseStaticNeighbors(unit, "inet6", addrInst.node)
 						}
 						if afNode.FindChild("dhcpv6") != nil {
 							unit.DHCPv6 = true

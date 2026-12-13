@@ -36,7 +36,7 @@ system {
 	}
 	globalV4 := &config.StaticRoute{Destination: "10.9.0.0/16", Discard: true, NoInstall: true, Preference: 5}
 	globalV6 := &config.StaticRoute{Destination: "2001:db8:9::/48", Reject: true, NoInstall: true, Preference: 5}
-	instanceV4 := &config.StaticRoute{Destination: "192.0.2.0/24", NextTable: "Comcast", Preference: 5}
+	instanceV4 := &config.StaticRoute{Destination: "192.0.2.0/24", NextTable: "UndefinedVR", Preference: 5}
 	instanceV6 := &config.StaticRoute{Destination: "2001:db8:c0::/48", Preference: 5}
 	live := &config.StaticRoute{Destination: "10.4.0.0/24", Preference: 7, NextHops: []config.NextHopEntry{
 		{Address: "10.4.0.254", Interface: "ge-0-0-0"},
@@ -55,7 +55,7 @@ system {
 	expectedReasons := map[*config.StaticRoute]string{
 		globalV4:   "route has the `no-install` option set",
 		globalV6:   "route has the `no-install` option set",
-		instanceV4: "next-table is not supported under a routing-instance — no ip rule is installed for it",
+		instanceV4: "next-table target routing-instance \"UndefinedVR\" is not defined",
 		instanceV6: "route has no forwarding disposition (no next-hop, next-table, discard, or reject)",
 	}
 	excluded := config.StaticRouteExclusions(cfg)

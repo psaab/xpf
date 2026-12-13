@@ -116,30 +116,37 @@ impl BatchIngressEntry {
     }
 }
 
-/// 1-entry stack-local ingress metadata memo keyed by `(ingress_ifindex, ingress_vlan_id)`.
+/// 1-entry stack-local ingress metadata memo keyed by
+/// `(ingress_ifindex, ingress_vlan_id, logical_override)`.
 #[derive(Clone, Copy, Default)]
 pub(super) struct BatchIngressMemo {
-    key: (i32, u16),
+    key: (i32, u16, i32),
     valid: bool,
     entry: BatchIngressEntry,
 }
 
 impl BatchIngressMemo {
     #[inline]
-    pub(super) fn resolve(
+    pub(super) fn resolve_with_logical(
         &mut self,
         forwarding: &ForwardingState,
         ingress_ifindex: i32,
         ingress_vlan_id: u16,
+        logical_override: Option<i32>,
     ) -> BatchIngressEntry {
-        let key = (ingress_ifindex, ingress_vlan_id);
+        let key = (ingress_ifindex, ingress_vlan_id, logical_override.unwrap_or(0));
         if self.valid && self.key == key {
             return self.entry;
         }
-        let unknown_vlan = unknown_ingress_vlan(forwarding, ingress_ifindex, ingress_vlan_id);
-        let logical_ifindex =
+        let unknown_vlan = if logical_override.is_some() {
+            false
+        } else {
+            unknown_ingress_vlan(forwarding, ingress_ifindex, ingress_vlan_id)
+        };
+        let logical_ifindex = logical_override.unwrap_or_else(|| {
             resolve_ingress_logical_ifindex(forwarding, ingress_ifindex, ingress_vlan_id)
-                .unwrap_or(ingress_ifindex);
+                .unwrap_or(ingress_ifindex)
+        });
         let fabric_link_ingress = ingress_is_fabric(forwarding, ingress_ifindex);
         let expected_dst_mac = forwarding
             .egress

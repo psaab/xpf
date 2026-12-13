@@ -20,7 +20,7 @@ import (
 // showRoutingInstancesDetail and the row assertion fails — the leak counts
 // toward the total but renders nothing.
 func TestRoutingInstancesDetailShowsNextTableWithReason_10001(t *testing.T) {
-	leak := &config.StaticRoute{Destination: "10.0.0.0/8", NextTable: "target"}
+	leak := &config.StaticRoute{Destination: "10.0.0.0/8", NextTable: "missing"}
 	healthy := &config.StaticRoute{
 		Destination: "192.168.0.0/16",
 		NextHops:    []config.NextHopEntry{{Address: "10.0.0.1"}},
@@ -39,7 +39,7 @@ func TestRoutingInstancesDetailShowsNextTableWithReason_10001(t *testing.T) {
 	// Ground truth. Without these pins a predicate that stopped recognising
 	// the shape would make every assertion below agree on "installed" and the
 	// whole cell would pass over an empty set.
-	const wantReason = "next-table is not supported under a routing-instance — no ip rule is installed for it"
+	const wantReason = "next-table target routing-instance \"missing\" is not defined"
 	excluded := config.StaticRouteExclusions(cfg)
 	if got := excluded[leak]; got != wantReason {
 		t.Fatalf("fixture no longer constructs a dropped next-table leak: reason = %q, want %q", got, wantReason)
@@ -55,7 +55,7 @@ func TestRoutingInstancesDetailShowsNextTableWithReason_10001(t *testing.T) {
 
 	// 1. The configured row is VISIBLE — it counts toward the total, so it
 	//    must account for itself with a row.
-	if !strings.Contains(out, "10.0.0.0/8 -> next-table target") {
+	if !strings.Contains(out, "10.0.0.0/8 -> next-table missing") {
 		t.Fatalf("gRPC `routing-instances-detail` omits the configured next-table row "+
 			"(it still counts toward \"Static routes: N\"):\n%s", out)
 	}
@@ -64,7 +64,7 @@ func TestRoutingInstancesDetailShowsNextTableWithReason_10001(t *testing.T) {
 	lines := strings.Split(out, "\n")
 	row := -1
 	for i, l := range lines {
-		if strings.Contains(l, "10.0.0.0/8 -> next-table target") {
+		if strings.Contains(l, "10.0.0.0/8 -> next-table missing") {
 			row = i
 			break
 		}

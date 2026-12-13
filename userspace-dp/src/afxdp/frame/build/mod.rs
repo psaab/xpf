@@ -66,7 +66,16 @@ pub(in crate::afxdp) fn build_forwarded_frame_into_from_frame(
                 true,
             )
         };
-    let eth_len = if vlan_id > 0 { 18 } else { 14 };
+    let qinq_tag = forwarding
+        .parity
+        .qinq_egress_tag(decision.resolution.egress_ifindex);
+    let eth_len = if qinq_tag.is_some() {
+        22
+    } else if vlan_id > 0 {
+        18
+    } else {
+        14
+    };
     let ether_type = match meta.addr_family as i32 {
         libc::AF_INET => 0x0800,
         libc::AF_INET6 => 0x86dd,
@@ -76,13 +85,23 @@ pub(in crate::afxdp) fn build_forwarded_frame_into_from_frame(
     if frame_len > out.len() {
         return None;
     }
-    write_eth_header_slice(
-        out.get_mut(..eth_len)?,
-        dst_mac,
-        src_mac,
-        vlan_id,
-        ether_type,
-    )?;
+    if let Some(qinq) = qinq_tag {
+        super::qinq::write_eth_header_qinq_slice(
+            out.get_mut(..eth_len)?,
+            dst_mac,
+            src_mac,
+            qinq,
+            ether_type,
+        )?;
+    } else {
+        write_eth_header_slice(
+            out.get_mut(..eth_len)?,
+            dst_mac,
+            src_mac,
+            vlan_id,
+            ether_type,
+        )?;
+    }
     let payload_out = out.get_mut(eth_len..frame_len)?;
     // SAFETY: source (payload) and destination (payload_out) are distinct
     // buffers — payload is from the ingress UMEM, payload_out is in the

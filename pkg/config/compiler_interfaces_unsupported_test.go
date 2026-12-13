@@ -196,28 +196,51 @@ func TestH10PackedUnitMACWithoutInlinePeerRejected(t *testing.T) {
 // --- #2354: QinQ / stacked-VLAN inner tag (inner-vlan-id) ---
 
 func TestQinQInnerVlanIDFlatRejected(t *testing.T) {
-	// Non-tautological baseline: the SAME unit with single-tag
-	// flexible-vlan-tagging + vlan-id (no inner tag) compiles clean.
+	// Non-tautological baseline: single-tag compiles clean.
 	assertCommitAccepts(t, flatTreeFromSets(t,
 		"set interfaces ge-0/0/0 flexible-vlan-tagging",
 		"set interfaces ge-0/0/0 unit 0 vlan-id 100",
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
 	))
-	// Adding inner-vlan-id (QinQ) hard-rejects at commit.
-	assertCommitRejects(t, flatTreeFromSets(t,
+	// #19587: valid outer + inner QinQ now compiles cleanly.
+	cfg := assertCommitAccepts(t, flatTreeFromSets(t,
 		"set interfaces ge-0/0/0 flexible-vlan-tagging",
 		"set interfaces ge-0/0/0 unit 0 vlan-id 100",
+		"set interfaces ge-0/0/0 unit 0 inner-vlan-id 200",
+		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
+	))
+	if u := cfg.Interfaces.Interfaces["ge-0/0/0"].Units[0]; u == nil || u.VlanID != 100 || u.InnerVlanID != 200 {
+		t.Fatalf("expected VlanID=100 InnerVlanID=200, got %+v", u)
+	}
+	// Inner-only without outer tag still hard-rejects at commit.
+	assertCommitRejects(t, flatTreeFromSets(t,
+		"set interfaces ge-0/0/0 flexible-vlan-tagging",
 		"set interfaces ge-0/0/0 unit 0 inner-vlan-id 200",
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
 	), "#2354")
 }
 
 func TestQinQInnerVlanIDHierarchicalRejected(t *testing.T) {
-	assertCommitRejects(t, hierTree(t, `interfaces {
+	// #19587: valid hierarchical outer+inner compiles; inner-only rejects.
+	cfg := assertCommitAccepts(t, hierTree(t, `interfaces {
     ge-0/0/0 {
         flexible-vlan-tagging;
         unit 0 {
             vlan-id 100;
+            inner-vlan-id 200;
+            family inet {
+                address 10.0.1.1/24;
+            }
+        }
+    }
+}`))
+	if u := cfg.Interfaces.Interfaces["ge-0/0/0"].Units[0]; u == nil || u.VlanID != 100 || u.InnerVlanID != 200 {
+		t.Fatalf("expected VlanID=100 InnerVlanID=200, got %+v", u)
+	}
+	assertCommitRejects(t, hierTree(t, `interfaces {
+    ge-0/0/0 {
+        flexible-vlan-tagging;
+        unit 0 {
             inner-vlan-id 200;
             family inet {
                 address 10.0.1.1/24;

@@ -5,7 +5,20 @@ import "fmt"
 // runUniformGatesInterfaceAddr runs the interface sub-run of the P6b
 // uniform fail-open gate phase (#9424, #9837). Its execution position and
 // cross-gate order doctrine are covered by the runUniformGates header.
-func runUniformGatesInterfaceAddr(_ *ConfigTree, cfg *Config, opts compileOpts) error {
+func runUniformGatesInterfaceAddr(tree *ConfigTree, cfg *Config, opts compileOpts) error {
+	// #19587: strict static WCMP next-hop weight range validation (1..255),
+	// static ARP/ND neighbor validation, and raw `lt-*` peer-unit numeric check.
+	if !opts.lenientInterfaceAddressList {
+		if err := validateStaticNextHopWeightsAST(tree); err != nil {
+			return err
+		}
+		if err := validateStaticNeighborsStrictAST(tree); err != nil {
+			return err
+		}
+		if err := validateLogicalTunnelPairsStrictAST(tree); err != nil {
+			return err
+		}
+	}
 	// #9424 bracketed interface-address-list gate. Strict on commit /
 	// commit-check (hard-reject a token inside `address [ ... ]` that is neither
 	// a valid address for its family nor a declared `address` sub-statement —
@@ -62,6 +75,16 @@ func runUniformGatesInterfaceAddr(_ *ConfigTree, cfg *Config, opts compileOpts) 
 		if opts.lenientIPv6UnitMTU13936 {
 			cfg.Warnings = append(cfg.Warnings,
 				fmt.Sprintf("IPv6 unit MTU (downgraded to warning on tolerant path): %v", err))
+		} else {
+			return err
+		}
+	}
+
+	// #19587: paired virtual loopback (`lt-*`) peer-unit reciprocity gate.
+	if err := validateLogicalTunnelPairsStrict(cfg); err != nil {
+		if opts.lenientInterfaceAddressList {
+			cfg.Warnings = append(cfg.Warnings,
+				fmt.Sprintf("logical-tunnel peer-unit (downgraded to warning on tolerant path): %v", err))
 		} else {
 			return err
 		}

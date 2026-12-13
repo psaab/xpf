@@ -865,6 +865,9 @@ pub(in crate::afxdp) struct ForwardingState {
     pub(in crate::afxdp) l2: crate::l2::L2State,
     /// #19575: shared live sharded L2 FDB + atomic L2 counters carried across config applies.
     pub(in crate::afxdp) l2_runtime: std::sync::Arc<crate::l2::SharedL2Runtime>,
+    /// #19587: consolidated parity forwarding extensions (permanent static
+    /// neighbors, QinQ tag maps, virtual loopback peers, GRE sequence states).
+    pub(in crate::afxdp) parity: ParityForwardingExt,
 }
 
 
@@ -1577,6 +1580,24 @@ impl ForwardingState {
     /// Match the VLAN-resolved ingress identity, not a different subnet on
     /// its physical parent; RX may store aliases separately after validation.
     #[inline]
+    pub(in crate::afxdp) fn src_ip_on_link_for_logical(
+        &self,
+        ingress_logical_ifindex: i32,
+        ip: IpAddr,
+    ) -> bool {
+        match ip {
+            IpAddr::V4(ip) => self
+                .connected_v4_by_ifindex
+                .get(&ingress_logical_ifindex)
+                .is_some_and(|prefixes| prefixes.iter().any(|prefix| prefix.contains(ip))),
+            IpAddr::V6(ip) => self
+                .connected_v6_by_ifindex
+                .get(&ingress_logical_ifindex)
+                .is_some_and(|prefixes| prefixes.iter().any(|prefix| prefix.contains(ip))),
+        }
+    }
+
+    #[inline]
     pub(in crate::afxdp) fn src_ip_on_link_for_ingress(
         &self,
         ingress_ifindex: i32,
@@ -1590,16 +1611,7 @@ impl ForwardingState {
                 ingress_vlan_id,
             )
             .unwrap_or(ingress_ifindex);
-        match ip {
-            IpAddr::V4(ip) => self
-                .connected_v4_by_ifindex
-                .get(&ingress_logical_ifindex)
-                .is_some_and(|prefixes| prefixes.iter().any(|prefix| prefix.contains(ip))),
-            IpAddr::V6(ip) => self
-                .connected_v6_by_ifindex
-                .get(&ingress_logical_ifindex)
-                .is_some_and(|prefixes| prefixes.iter().any(|prefix| prefix.contains(ip))),
-        }
+        self.src_ip_on_link_for_logical(ingress_logical_ifindex, ip)
     }
     /// Base address ownership for Stage 11: interface addresses remain local
     /// (including interface-mode-SNAT/WAN exclusions), while NAT external

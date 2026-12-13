@@ -71,6 +71,9 @@ func mergeQualifiedNextHop12308(hops []NextHopEntry, stmt NextHopEntry) []NextHo
 		if stmt.HasMetric {
 			hops[i].Metric, hops[i].HasMetric = stmt.Metric, true
 		}
+		if stmt.Weight > 0 {
+			hops[i].Weight = stmt.Weight
+		}
 		return hops
 	}
 	return append(hops, stmt)

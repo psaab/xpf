@@ -120,19 +120,18 @@ func TestAreaWithNoAreaTypeStaysNormal9656(t *testing.T) {
 // so the frame falls to the kernel forwarding path and is never firewalled,
 // and the operator was told nothing.
 func TestElidedInnerVlanIsRefusedLikeItsBracedTwin9656(t *testing.T) {
+	// #19587: valid stacked QinQ (`vlan-id 10` + `inner-vlan-id 20`) now
+	// compiles in both elided and braced spellings; an inner tag WITHOUT an
+	// outer tag remains refused in both elided and braced spellings.
 	for name, body := range map[string]string{
-		"elided inner only":       "        unit 0 inner-vlan-id 20;",
-		"elided inner after vlan": "        unit 0 vlan-id 10 inner-vlan-id 20;",
-		"braced twin (control)":   "        unit 0 {\n            inner-vlan-id 20;\n        }",
+		"elided inner only":     "        unit 0 inner-vlan-id 20;",
+		"braced twin (control)": "        unit 0 {\n            inner-vlan-id 20;\n        }",
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := compile9656(t, "interfaces {\n    ge-0/0/0 {\n        vlan-tagging;\n"+body+"\n    }\n}")
 			if err == nil {
-				t.Fatal("strict commit ACCEPTED an unsupported QinQ inner tag; the tag is dropped and a double-tagged frame is never firewalled (#9656 M6)")
+				t.Fatal("strict commit ACCEPTED an invalid inner-only QinQ tag (#9656 M6, #19587)")
 			}
-			// The message must NAME the spelling, per this issue's acceptance —
-			// a bare "invalid configuration" would satisfy the refusal above
-			// and leave the operator with no way to act on it.
 			if !strings.Contains(err.Error(), "inner-vlan-id 20") {
 				t.Errorf("refusal does not name the inner tag the operator wrote: %v", err)
 			}
@@ -141,6 +140,16 @@ func TestElidedInnerVlanIsRefusedLikeItsBracedTwin9656(t *testing.T) {
 			}
 		})
 	}
+	t.Run("elided inner after vlan compiles 19587", func(t *testing.T) {
+		cfg, err := compile9656(t, "interfaces {\n    ge-0/0/0 {\n        flexible-vlan-tagging;\n        unit 0 vlan-id 10 inner-vlan-id 20;\n    }\n}")
+		if err != nil {
+			t.Fatalf("valid elided QinQ must compile (#19587): %v", err)
+		}
+		u := cfg.Interfaces.Interfaces["ge-0/0/0"].Units[0]
+		if u == nil || u.VlanID != 10 || u.InnerVlanID != 20 {
+			t.Fatalf("valid elided QinQ tags mismatch: %+v", u)
+		}
+	})
 }
 
 // TestSupportedSingleTagStillCommits9656 is the NARROWNESS control for the cell

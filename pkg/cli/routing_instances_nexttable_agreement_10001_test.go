@@ -44,7 +44,7 @@ func TestRoutingInstancesDetailNextTableSurfacesAgree_10001(t *testing.T) {
         routing-options {
             static {
                 route 10.0.0.0/8 {
-                    next-table target.inet.0;
+                    next-table missing.inet.0;
                 }
                 route 192.168.0.0/16 {
                     next-hop 10.0.0.1;
@@ -80,7 +80,7 @@ func TestRoutingInstancesDetailNextTableSurfacesAgree_10001(t *testing.T) {
 	if leak == nil || healthy == nil {
 		t.Fatalf("tolerant sync did not compile both fixture routes: %+v", cfg.RoutingInstances)
 	}
-	const wantReason = "next-table is not supported under a routing-instance — no ip rule is installed for it"
+	const wantReason = "next-table target routing-instance \"missing\" is not defined"
 	excluded := config.StaticRouteExclusions(cfg)
 	if got := excluded[leak]; got != wantReason {
 		t.Fatalf("fixture no longer constructs a dropped next-table leak: reason = %q, want %q", got, wantReason)
@@ -116,7 +116,7 @@ func TestRoutingInstancesDetailNextTableSurfacesAgree_10001(t *testing.T) {
 	//    block must carry the leak row AND its builder verdict — the whole
 	//    point of rendering it.
 	joined := strings.Join(grpcBlock, "\n")
-	if !strings.Contains(joined, "10.0.0.0/8 -> next-table target") {
+	if !strings.Contains(joined, "10.0.0.0/8 -> next-table missing") {
 		t.Errorf("neither surface renders the configured next-table row — the "+
 			"agreement above is vacuous. gRPC block: %q", grpcBlock)
 	}

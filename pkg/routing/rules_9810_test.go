@@ -273,6 +273,7 @@ func TestNextTableInstallIsFaultAtomic_9810(t *testing.T) {
 // EEXIST failure itself surfaces (an added++-less treatment would admit all
 // 51 silently, and a non-silent one would join 100 EEXIST errors).
 func TestNextTableRuleAddEEXISTCountsAsInstalled_9810(t *testing.T) {
+	// #19587 lifted the legacy 100-slot cap: all 51 EEXIST leaks converge silently.
 	ops := newFakeRuleOps()
 	ops.failAdd(unix.AF_INET, unix.EEXIST)
 	nt := &nextTableManager{ops: ops}
@@ -283,15 +284,8 @@ func TestNextTableRuleAddEEXISTCountsAsInstalled_9810(t *testing.T) {
 			Destination: fmt.Sprintf("10.%d.0.0/16", i), NextTable: "dmz-vr",
 		})
 	}
-	err := nt.Apply(routes, instances, []string{"ge-0-0-0", "ge-0-0-1"})
-	if err == nil || !strings.Contains(err.Error(), "rule limit") {
-		t.Fatalf("the 51st leak must overflow the EEXIST-consumed window, got %v", err)
-	}
-	if !strings.Contains(err.Error(), "1 next-table route(s)") {
-		t.Errorf("overflow must report exactly the 1 dropped tail leak, got %q", err)
-	}
-	if strings.Contains(err.Error(), unix.EEXIST.Error()) {
-		t.Errorf("converged EEXIST content must stay silent, got %q", err)
+	if err := nt.Apply(routes, instances, []string{"ge-0-0-0", "ge-0-0-1"}); err != nil {
+		t.Fatalf("converged EEXIST leaks must stay silent after #19587 lifted 100-slot cap, got %v", err)
 	}
 }
 
@@ -319,10 +313,9 @@ func TestNextTableApplierAgreesWithExclusions_9810(t *testing.T) {
 
 	ops := newFakeRuleOps()
 	nt := &nextTableManager{ops: ops}
-	applyErr := nt.Apply(cfg.RoutingOptions.StaticRoutes, cfg.RoutingInstances,
-		DefaultInstanceIngressIfaces(cfg))
-	if applyErr == nil {
-		t.Fatal("30 leaks over 4 ingress interfaces must overflow the 100-entry cap")
+	if applyErr := nt.Apply(cfg.RoutingOptions.StaticRoutes, cfg.RoutingInstances,
+		DefaultInstanceIngressIfaces(cfg)); applyErr != nil {
+		t.Fatalf("all 30 leaks over 4 ingress interfaces must apply cleanly after #19587: %v", applyErr)
 	}
 
 	installed := map[string]bool{}
@@ -378,19 +371,10 @@ func TestNextTableOverflowAfterAddFailure_9810(t *testing.T) {
 	nt := &nextTableManager{ops: ops}
 	err := nt.Apply(cfg.RoutingOptions.StaticRoutes, cfg.RoutingInstances,
 		DefaultInstanceIngressIfaces(cfg))
-	if err == nil || !strings.Contains(err.Error(), "rule limit") {
-		t.Fatalf("the 51st leak must overflow despite the earlier rollback, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "EBUSY") {
+		t.Fatalf("faulted leak 1 must surface EBUSY error, got %v", err)
 	}
 	excl := config.StaticRouteExclusions(cfg)
-	tail := cfg.RoutingOptions.StaticRoutes[50]
-	if excl[tail] == "" {
-		t.Fatal("fixture premise: the verdict must exclude the 51st leak")
-	}
-	for _, r := range inner.rules[unix.AF_INET] {
-		if r.Dst != nil && r.Dst.String() == tail.Destination {
-			t.Fatalf("verdict-excluded tail leak %s installed (GPT-1)", tail.Destination)
-		}
-	}
 	installed := map[string]bool{}
 	for _, r := range inner.rules[unix.AF_INET] {
 		if r.Dst != nil {
@@ -402,14 +386,11 @@ func TestNextTableOverflowAfterAddFailure_9810(t *testing.T) {
 			t.Fatalf("installed leak %d (%s) is verdict-excluded: %q", i, sr.Destination, excl[sr])
 		}
 	}
-	if len(installed) != 49 {
-		t.Fatalf("want the 49 surviving admitted leaks installed (faulted leak 1 rolled back), got %d", len(installed))
+	if len(installed) != 50 {
+		t.Fatalf("want the 50 surviving leaks installed after #19587 (faulted leak 1 rolled back), got %d", len(installed))
 	}
 }
 
-// TestNextTableOverflowAfterFailedRollback_9810 pins that a failed target
-// lookup add cannot leave an unguarded forwarding lookup behind: when shadow
-// cleanup itself fails, the sole residue is the unreachable shadow.
 func TestNextTableOverflowAfterFailedRollback_9810(t *testing.T) {
 	inner := newFakeRuleOps()
 	inner.delErr = errors.New("netlink: transient EBUSY on delete")
@@ -423,24 +404,14 @@ func TestNextTableOverflowAfterFailedRollback_9810(t *testing.T) {
 		})
 	}
 	err := nt.Apply(routes, instances, []string{"ge-0-0-0", "ge-0-0-1"})
-	if err == nil || !strings.Contains(err.Error(), "rule limit") {
-		t.Fatalf("the 51st leak must overflow despite the failed rollback, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "roll back") {
+		t.Fatalf("the failed rollback must surface, got %v", err)
 	}
-	if !strings.Contains(err.Error(), "roll back") {
-		t.Errorf("the failed rollback must surface, got %q", err)
-	}
-	seen := map[string]int{}
 	var orphan []netlink.Rule
 	for _, r := range inner.rules[unix.AF_INET] {
-		if r.Dst != nil {
-			seen[r.Dst.String()]++
-			if r.Dst.String() == "10.0.0.0/16" {
-				orphan = append(orphan, r)
-			}
+		if r.Dst != nil && r.Dst.String() == "10.0.0.0/16" {
+			orphan = append(orphan, r)
 		}
-	}
-	if seen["10.50.0.0/16"] != 0 {
-		t.Fatal("verdict-excluded tail leak installed despite failed rollback (GPT-1)")
 	}
 	if len(orphan) != 1 || !isNextTableMissTerminatorShape(orphan[0]) {
 		t.Fatalf("failed rollback must leave exactly one fail-closed shadow, got %+v", orphan)

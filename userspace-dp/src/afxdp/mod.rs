@@ -126,6 +126,7 @@ pub(crate) mod ipsec_inner_queue;
 mod ipsec_selector_fence;
 mod logical_ingress;
 pub(crate) mod tailscale;
+mod loopback_pair;
 pub(crate) mod wg_uncovered_forward;
 // #6785: the control handler needs the synced-import outcome type and its
 // #10512: expose the typed conditional-delete result and mutation replay
@@ -2042,3 +2043,6 @@ mod tests_dnat_embedded_icmp_19316;
 #[cfg(test)]
 #[path = "tests_standby_neighbors_18621.rs"]
 mod tests_standby_neighbors_18621;
+#[cfg(test)]
+#[path = "tests_routing_dataplane_parity_19587.rs"]
+mod tests_routing_dataplane_parity_19587;

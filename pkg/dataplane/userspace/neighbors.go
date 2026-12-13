@@ -175,12 +175,19 @@ func fabricInterfaceLinuxNames(cfg *config.Config) map[string]struct{} {
 }
 
 func buildNeighborSnapshots(cfg *config.Config) []NeighborSnapshot {
+	return buildNeighborSnapshotsWithInterfaces(cfg, nil)
+}
+
+func buildNeighborSnapshotsWithInterfaces(cfg *config.Config, ifaces []InterfaceSnapshot) []NeighborSnapshot {
 	if cfg == nil || len(cfg.Interfaces.Interfaces) == 0 {
 		return nil
 	}
 	fabricIfaces := fabricInterfaceLinuxNames(cfg)
 	seen := map[string]bool{}
 	out := make([]NeighborSnapshot, 0)
+	// #19587: configured static ARP/ND neighbors take precedence over dynamic
+	// kernel neighbor entries and ship with State="permanent".
+	out = appendConfiguredStaticNeighbors(cfg, ifaces, out, seen)
 	names := make([]string, 0, len(cfg.Interfaces.Interfaces))
 	for name := range cfg.Interfaces.Interfaces {
 		names = append(names, name)

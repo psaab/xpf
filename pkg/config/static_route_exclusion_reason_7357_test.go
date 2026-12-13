@@ -55,10 +55,16 @@ func TestStaticRouteExcludedReasonPerRouteCauses_7357(t *testing.T) {
 			wantSubstr: "does not parse",
 		},
 		{
-			name:        "per-instance next-table is never programmed",
+			name:        "per-instance next-table with defined target is admitted 19587",
 			sr:          &StaticRoute{Destination: "10.0.0.0/8", NextTable: "vrf-a"},
 			perInstance: true,
-			wantSubstr:  "not supported under a routing-instance",
+			wantSubstr:  "",
+		},
+		{
+			name:        "per-instance next-table with undefined target is still excluded 19587",
+			sr:          &StaticRoute{Destination: "10.0.0.0/8", NextTable: "nope"},
+			perInstance: true,
+			wantSubstr:  "not defined",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -77,10 +83,9 @@ func TestStaticRouteExcludedReasonPerRouteCauses_7357(t *testing.T) {
 	}
 }
 
-// The ORDER-DEPENDENT row. NextTableRuleWindow eligible global leaks fit; the
-// next one does not, and the verdict depends on how many preceded it — which is
-// exactly why this cannot be a per-route call.
 func TestStaticRouteExclusionsBoundsTheNextTableWindow_7357(t *testing.T) {
+	// #19587 lifted the legacy 100-entry next-table window cap: all eligible
+	// global next-table leaks are published without truncation.
 	var global []*StaticRoute
 	for i := 0; i < NextTableRuleWindow+2; i++ {
 		global = append(global, &StaticRoute{
@@ -91,28 +96,13 @@ func TestStaticRouteExclusionsBoundsTheNextTableWindow_7357(t *testing.T) {
 	cfg := srExclCfg7357(global, nil, []*RoutingInstanceConfig{{Name: "vrf-a"}})
 
 	excl := StaticRouteExclusions(cfg)
-
-	// The first NextTableRuleWindow are installed...
-	for i := 0; i < NextTableRuleWindow; i++ {
+	for i := 0; i < len(global); i++ {
 		if reason := excl[global[i]]; reason != "" {
-			t.Fatalf("route %d of %d is within the window but was excluded: %q",
-				i, NextTableRuleWindow, reason)
-		}
-	}
-	// ...and everything past it is not. Two beyond, not one, so an off-by-one
-	// that excluded only the last would still red.
-	for i := NextTableRuleWindow; i < len(global); i++ {
-		if reason := excl[global[i]]; !strings.Contains(reason, "window") {
-			t.Errorf("route %d is beyond the %d-entry window but reason = %q, want a window reason",
-				i, NextTableRuleWindow, reason)
+			t.Fatalf("route %d must not be window-excluded after #19587: %q", i, reason)
 		}
 	}
 }
 
-// The window counter must advance ONLY on the global path. A per-instance
-// next-table consumes no ip-rule slot, so it must not push a global route out
-// of the window — if it did, the renderer and the builder would still agree
-// (both use this), but both would be wrong about the kernel.
 func TestStaticRouteExclusionsWindowIgnoresPerInstanceRoutes_7357(t *testing.T) {
 	var global []*StaticRoute
 	for i := 0; i < NextTableRuleWindow; i++ {
@@ -127,17 +117,15 @@ func TestStaticRouteExclusionsWindowIgnoresPerInstanceRoutes_7357(t *testing.T) 
 	})
 
 	excl := StaticRouteExclusions(cfg)
-
 	for i, sr := range global {
 		if reason := excl[sr]; reason != "" {
-			t.Fatalf("global route %d was excluded (%q) — the %d per-instance next-table "+
-				"routes must consume no ip-rule window slots", i, reason, len(perInst))
+			t.Fatalf("global route %d was excluded (%q)", i, reason)
 		}
 	}
-	// And every per-instance one is excluded for its own reason, not the window.
+	// #19587: valid per-instance next-table routes are now admitted too.
 	for i, sr := range perInst {
-		if reason := excl[sr]; !strings.Contains(reason, "not supported under a routing-instance") {
-			t.Errorf("per-instance route %d reason = %q, want the per-instance reason", i, reason)
+		if reason := excl[sr]; reason != "" {
+			t.Errorf("per-instance route %d was unexpectedly excluded: %q", i, reason)
 		}
 	}
 }

@@ -99,13 +99,22 @@ func TestVlanTagsOuterZeroStaysUntagged15035(t *testing.T) {
 }
 
 func TestVlanTagsOuterTPIDPrefixedRejected15035(t *testing.T) {
-	for name, tree := range map[string]*ConfigTree{
-		"flat 0x88a8.100": flatTreeFromSets(t,
-			"set interfaces ge-0/0/0 flexible-vlan-tagging",
-			"set interfaces ge-0/0/0 unit 0 vlan-tags outer 0x88a8.100",
-			"set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
-		),
-		"hier 0x8100.100": hierTree(t, `interfaces {
+	// #19587: valid IEEE 802.1ad / 802.1Q / 0x9100 TPID-prefixed outer tags now
+	// compile with OuterTPID populated; unsupported TPIDs (e.g. 0x1234.100) still reject.
+	for name, tc := range map[string]struct {
+		tree     *ConfigTree
+		wantTPID uint16
+	}{
+		"flat 0x88a8.100": {
+			flatTreeFromSets(t,
+				"set interfaces ge-0/0/0 flexible-vlan-tagging",
+				"set interfaces ge-0/0/0 unit 0 vlan-tags outer 0x88a8.100",
+				"set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
+			),
+			0x88a8,
+		},
+		"hier 0x8100.100": {
+			hierTree(t, `interfaces {
     ge-0/0/0 {
         flexible-vlan-tagging;
         unit 0 {
@@ -114,7 +123,10 @@ func TestVlanTagsOuterTPIDPrefixedRejected15035(t *testing.T) {
         }
     }
 }`),
-		"hier block 0x88a8.100": hierTree(t, `interfaces {
+			0x8100,
+		},
+		"hier block 0x88a8.100": {
+			hierTree(t, `interfaces {
     ge-0/0/0 {
         flexible-vlan-tagging;
         unit 0 {
@@ -123,16 +135,22 @@ func TestVlanTagsOuterTPIDPrefixedRejected15035(t *testing.T) {
         }
     }
 }`),
+			0x88a8,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := CompileConfig(tree)
-			if err == nil {
-				t.Fatalf("expected strict compile to reject TPID-prefixed outer tag, got nil")
-			}
-			if !strings.Contains(err.Error(), "vlan-tags") || !strings.Contains(err.Error(), "#15035") {
-				t.Fatalf("reject error %q does not name vlan-tags / #15035", err.Error())
+			u := compileVlanUnit15035(t, tc.tree, "ge-0/0/0", 0)
+			if u.VlanID != 100 || u.OuterTPID != tc.wantTPID {
+				t.Fatalf("TPID outer tag mismatch: VlanID=%d OuterTPID=0x%x want 100/0x%x", u.VlanID, u.OuterTPID, tc.wantTPID)
 			}
 		})
+	}
+	if _, err := CompileConfig(flatTreeFromSets(t,
+		"set interfaces ge-0/0/0 flexible-vlan-tagging",
+		"set interfaces ge-0/0/0 unit 0 vlan-tags outer 0x1234.100",
+		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
+	)); err == nil {
+		t.Fatalf("unsupported outer TPID 0x1234 must be rejected")
 	}
 }
 
@@ -184,14 +202,22 @@ func TestVlanTagsOuterControlsUnchanged15035(t *testing.T) {
 	if u.VlanID != 0 {
 		t.Fatalf("untagged control: VlanID=%d, want 0", u.VlanID)
 	}
-	// Combined outer+inner still rejected as QinQ.
-	_, err := CompileConfig(flatTreeFromSets(t,
+	// #19587: valid combined outer+inner now compiles; inner-only still rejects.
+	u = compileVlanUnit15035(t, flatTreeFromSets(t,
 		"set interfaces ge-0/0/0 flexible-vlan-tagging",
 		"set interfaces ge-0/0/0 unit 0 vlan-tags outer 100 inner 200",
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
+	), "ge-0/0/0", 0)
+	if u.VlanID != 100 || u.InnerVlanID != 200 {
+		t.Fatalf("combined outer+inner: VlanID=%d Inner=%d want 100/200", u.VlanID, u.InnerVlanID)
+	}
+	_, err := CompileConfig(flatTreeFromSets(t,
+		"set interfaces ge-0/0/0 flexible-vlan-tagging",
+		"set interfaces ge-0/0/0 unit 0 vlan-tags inner 200",
+		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
 	))
 	if err == nil || !strings.Contains(err.Error(), "#5879") {
-		t.Fatalf("combined outer+inner: expected #5879 QinQ reject, got %v", err)
+		t.Fatalf("inner-only vlan-tags: expected #5879 QinQ reject, got %v", err)
 	}
 }
 
@@ -208,33 +234,31 @@ func TestVlanTagsOuterLenientCompilesValue15035(t *testing.T) {
 	if u == nil || u.VlanID != 100 {
 		t.Fatalf("lenient vlan-tags outer 100: %+v, want VlanID=100", u)
 	}
-	// Lenient TPID-prefixed: warns (naming #15035) and quarantines the
-	// unit — the sibling `vlan-id` lenient contract for a malformed
-	// value ("skipping unit %d") — so an already-persisted config still
-	// boots (#1960) without the unit silently going untagged.
+	// #19587: valid TPID-prefixed `0x88a8.100` compiles in lenient mode;
+	// unsupported TPID `0x1234.100` warns and quarantines unit 0 while sibling survives.
 	cfg, err = CompileConfigLenient(flatTreeFromSets(t,
 		"set interfaces ge-0/0/0 flexible-vlan-tagging",
-		"set interfaces ge-0/0/0 unit 0 vlan-tags outer 0x88a8.100",
+		"set interfaces ge-0/0/0 unit 0 vlan-tags outer 0x1234.100",
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
 		"set interfaces ge-0/0/0 unit 1 vlan-tags outer 100",
 		"set interfaces ge-0/0/0 unit 1 family inet address 10.0.2.1/24",
 	))
 	if err != nil {
-		t.Fatalf("lenient TPID compile must not brick: %v", err)
+		t.Fatalf("lenient invalid-TPID compile must not brick: %v", err)
 	}
 	found := false
 	for _, w := range cfg.Warnings {
-		if strings.Contains(w, "#15035") {
+		if strings.Contains(w, "vlan-tags") || strings.Contains(w, "#15035") || strings.Contains(w, "#16433") {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatalf("lenient TPID: expected #15035 warning, warnings=%v", cfg.Warnings)
+		t.Fatalf("lenient invalid-TPID: expected warning, warnings=%v", cfg.Warnings)
 	}
 	if u := cfg.Interfaces.Interfaces["ge-0/0/0"].Units[0]; u != nil {
-		t.Fatalf("lenient TPID: unit 0 must be quarantined (skipped), got %+v", u)
+		t.Fatalf("lenient invalid-TPID: unit 0 must be quarantined (skipped), got %+v", u)
 	}
 	if u := cfg.Interfaces.Interfaces["ge-0/0/0"].Units[1]; u == nil || u.VlanID != 100 {
-		t.Fatalf("lenient TPID: sibling unit 1 must survive with VlanID=100, got %+v", u)
+		t.Fatalf("lenient invalid-TPID: sibling unit 1 must survive with VlanID=100, got %+v", u)
 	}
 }

@@ -106,9 +106,13 @@ type InterfaceUnit struct {
 	Number             int
 	Disable            bool             // unit-level `disable` — administratively disabled (#14575)
 	Description        string           // free-text unit description
-	VlanID             int              // 0 = native/untagged, >0 = 802.1Q tagged
+	VlanID             int              // 0 = native/untagged, >0 = 802.1Q/802.1ad outer tag
 	InnerVlanID        int              // inner VLAN tag for QinQ (flexible-vlan-tagging)
+	OuterTPID          uint16           `json:"OuterTPID,omitempty"` // outer S-TAG TPID (0x88a8 default for QinQ, or configured TPID) (#19587)
 	PointToPoint       bool             // point-to-point link (for tunnels)
+	PeerUnit           int              `json:"PeerUnit,omitempty"`      // logical-tunnel (lt-*) peer unit number (#19587)
+	HasPeerUnit        bool             `json:"HasPeerUnit,omitempty"`   // true when peer-unit was explicitly configured (#19587)
+	Encapsulation      string           `json:"Encapsulation,omitempty"` // unit-level encapsulation (e.g. ethernet for lt-*) (#19587)
 	Addresses          []string         // CIDR notation
 	PrimaryAddress     string           // IPv4 address marked as primary
 	PrimaryAddressV6   string           // IPv6 address marked as primary (#15653)
@@ -136,6 +140,7 @@ type InterfaceUnit struct {
 	FilterInputV6     string                // family inet6 { filter { input NAME; } }
 	FilterOutputV6    string                // family inet6 { filter { output NAME; } }
 	VRRPGroups        map[string]*VRRPGroup // keyed by address (CIDR), each address can have VRRP groups
+	StaticNeighbors   []StaticNeighborEntry `json:"StaticNeighbors,omitempty"` // static ARP (inet) / ND (inet6) permanent entries (#19587)
 	Tunnel            *TunnelConfig         // per-unit tunnel config (for multi-unit GRE/IPIP)
 	// DynamicDNSInet / DynamicDNSInet6 are the per-family Surface A
 	// router/interface-address DDNS bindings (#2691 P2, plan §5.9): publish
@@ -253,6 +258,14 @@ type InterfaceDynamicDNSConfig struct {
 	// binding (overrides the provider's source-address when set). Free-form IP
 	// literal; fail-open at runtime.
 	SourceAddress string
+}
+
+// StaticNeighborEntry defines a config-driven static ARP (IPv4) or ND (IPv6)
+// permanent neighbor binding under an interface unit (#19587).
+type StaticNeighborEntry struct {
+	Family string // "inet" or "inet6"
+	IP     string // canonical neighbor IP address
+	MAC    string // canonical 6-octet unicast MAC address
 }
 
 // VRRPGroup defines a VRRP (Virtual Router Redundancy Protocol) group.

@@ -396,7 +396,10 @@ use super::tailscale::{TailscaleControlRequest, TailscaleControlResponse};
 //
 // v87 -> v88 (#19581): SourceNATRuleSnapshot carries pool_exclude_addresses,
 // pool_routing_instance, port_overloading_factor, and dynamic PBA params.
-pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 88;
+//
+// v88 -> v89 (#19587): adds InterfaceSnapshot.{inner_vlan_id,outer_tpid,peer_ifindex,peer_interface}
+// and TunnelEndpointSnapshot.sequence_numbers for QinQ, lt-* loopback pairs, and GRE sequence numbers.
+pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 89;
 
 /// #16589: hard cap on lease rows in ONE paged lease-export response.
 /// Sized so even a worst-case row (many permitted remotes) stays far

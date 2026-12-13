@@ -664,32 +664,32 @@ func TestNextTableAdmissionCap(t *testing.T) {
 		assertNextTableLookupsInRange16614(t, ops)
 	})
 
-	// One over the window: cap fires, only 100 admitted, none out of range,
-	// and Apply surfaces a degraded error naming the cap (#6467) rather than a
-	// silent Warn — mirroring the rib-group/PBR over-limit subtests.
+	// Beyond the legacy 100-entry window: #19587 lifted the legacy 100-pair cap,
+	// so all leaks install cleanly inside the prefix-derived priority range and
+	// re-apply leaves zero residue.
 	t.Run("over-limit", func(t *testing.T) {
 		ops := newFakeRuleOps()
 		nt := &nextTableManager{ops: ops}
 		over := config.NextTableRuleWindow + 50
-		if err := nt.Apply(mkRoutes(over), instances, testNextTableIifs); err == nil {
-			t.Fatal("over-limit Apply must return a degraded error naming the cap (#6467)")
+		if err := nt.Apply(mkRoutes(over), instances, testNextTableIifs); err != nil {
+			t.Fatalf("Apply(%d) must succeed after #19587 lifted legacy cap: %v", over, err)
 		}
 		total := ops.count(unix.AF_INET) + ops.count(unix.AF_INET6)
-		if total != 2*config.NextTableRuleWindow {
-			t.Fatalf("expected cap to hold at %d programmed rules (lookup+shadow), got %d", config.NextTableRuleWindow, total)
+		if total != 2*over {
+			t.Fatalf("expected all %d programmed rules (lookup+shadow), got %d", 2*over, total)
 		}
+		assertNextTableLookupsInRange16614(t, ops)
 
 		// Re-apply must leave no residue: every programmed rule is inside
-		// clear()'s window, so clear-then-add keeps the count stable. A
-		// leaked rule at prio >= the window top would survive clear() and grow
-		// the set. The degraded error still surfaces on every over-limit apply.
-		if err := nt.Apply(mkRoutes(over), instances, testNextTableIifs); err == nil {
-			t.Fatal("re-apply over-limit must still surface the degraded error (#6467)")
+		// clear()'s window, so clear-then-add keeps the count stable.
+		if err := nt.Apply(mkRoutes(over), instances, testNextTableIifs); err != nil {
+			t.Fatalf("re-apply(%d) must succeed: %v", over, err)
 		}
 		total = ops.count(unix.AF_INET) + ops.count(unix.AF_INET6)
-		if total != 2*config.NextTableRuleWindow {
-			t.Fatalf("re-apply leaked rules: expected %d, got %d", 2*config.NextTableRuleWindow, total)
+		if total != 2*over {
+			t.Fatalf("re-apply leaked rules: expected %d, got %d", 2*over, total)
 		}
+		assertNextTableLookupsInRange16614(t, ops)
 	})
 }
 

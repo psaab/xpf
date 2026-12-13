@@ -86,20 +86,17 @@ func TestRoutingRuleWindowsStrictGate_5854(t *testing.T) {
 		}
 	})
 
-	t.Run("next-table over limit rejected", func(t *testing.T) {
-		// Split across inet + inet6 to prove both lists count toward the window.
+	t.Run("next-table over 100 admitted 19587", func(t *testing.T) {
+		// #19587 lifted the legacy 100-pair next-table cap while keeping the
+		// rib-group leak rule cap below intact.
 		cfg := &Config{}
 		cfg.Interfaces.Interfaces = map[string]*InterfaceConfig{
 			"ge-0/0/0": {Name: "ge-0/0/0", Units: map[int]*InterfaceUnit{0: {Number: 0}}},
 		}
 		cfg.RoutingOptions.StaticRoutes = mkNextTableCfg(60).RoutingOptions.StaticRoutes
 		cfg.RoutingOptions.Inet6StaticRoutes = mkNextTableCfg(41).RoutingOptions.StaticRoutes
-		err := validateRoutingRuleWindowsStrict(cfg)
-		if err == nil || !strings.Contains(err.Error(), "next-table") {
-			t.Fatalf("101 next-table routes must be rejected, got %v", err)
-		}
-		if !strings.Contains(err.Error(), "101") {
-			t.Errorf("error should report the combined count 101, got %q", err)
+		if err := validateRoutingRuleWindowsStrict(cfg); err != nil {
+			t.Fatalf("101 next-table routes must be admitted after #19587, got %v", err)
 		}
 	})
 
@@ -186,11 +183,10 @@ func ribGroupPrefixSets(prefixCount int, importRib string) []string {
 // runUniformGates (or reverting the gate to a no-op) makes CompileConfig accept
 // the over-limit configs, so these reject assertions fire RED.
 func TestRoutingRuleWindowsStrictReject_5854(t *testing.T) {
-	t.Run("next-table 101 rejected at commit", func(t *testing.T) {
+	t.Run("next-table 101 admitted at commit 19587", func(t *testing.T) {
 		tree := flatTreeFromSets(t, nextTableOverLimitSets()...)
-		_, err := CompileConfig(tree)
-		if err == nil || !strings.Contains(err.Error(), "next-table") {
-			t.Fatalf("strict CompileConfig must reject 101 next-table routes, got %v", err)
+		if _, err := CompileConfig(tree); err != nil {
+			t.Fatalf("strict CompileConfig must admit >100 next-table routes after #19587, got %v", err)
 		}
 	})
 
@@ -212,14 +208,10 @@ func TestRoutingRuleWindowsStrictReject_5854(t *testing.T) {
 // FAIL-ON-REVERT: dropping opts.lenientRoutingRuleWindows from the lenient opts
 // (or otherwise hard-rejecting in lenient) makes these loads error → RED.
 func TestRoutingRuleWindowsLenientWarns_5854(t *testing.T) {
-	t.Run("next-table 101 loads with a warning", func(t *testing.T) {
+	t.Run("next-table 101 loads cleanly 19587", func(t *testing.T) {
 		tree := flatTreeFromSets(t, nextTableOverLimitSets()...)
-		cfg, err := CompileConfigLenient(tree)
-		if err != nil {
+		if _, err := CompileConfigLenient(tree); err != nil {
 			t.Fatalf("tolerant load must NOT reject 101 next-table routes, got %v", err)
-		}
-		if !hasWarningContaining(cfg.Warnings, "next-table") {
-			t.Fatalf("tolerant load must record a next-table window warning, got %v", cfg.Warnings)
 		}
 	})
 

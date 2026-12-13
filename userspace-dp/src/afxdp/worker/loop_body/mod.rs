@@ -1502,6 +1502,9 @@ pub(crate) fn worker_loop(
                 idx = 0;
             }
         }
+        if crate::afxdp::loopback_pair::has_worker_loopback_reinject() {
+            did_work = true;
+        }
         let tick_t_after_poll = if !reuse_clock { monotonic_nanos() } else { 0 };
         prev_iter_real_work = did_real_work;
         // #19032: publish RX-poll progress after the binding sweep runs (even

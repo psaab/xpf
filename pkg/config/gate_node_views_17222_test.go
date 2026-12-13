@@ -29,8 +29,8 @@ func TestGateNodeViewsLiteralNodeFallback17222(t *testing.T) {
 	}{
 		{
 			name:    "qinq",
-			lit:     litNodePrefix17222 + `interfaces { ge-0/0/0 { vlan-tagging; unit 0 { vlan-id 100; inner-vlan-id 200; } } }`,
-			control: `interfaces { ge-0/0/0 { unit 0 { vlan-id 100; inner-vlan-id 200; } } }`,
+			lit:     litNodePrefix17222 + `interfaces { ge-0/0/0 { vlan-tagging; unit 0 { inner-vlan-id 200; } } }`,
+			control: `interfaces { ge-0/0/0 { unit 0 { inner-vlan-id 200; } } }`,
 			gate:    validateQinQVLANStackAST,
 			marker:  "inner-vlan-id",
 		},
@@ -83,8 +83,8 @@ func TestGateNodeViewsLiteralNodeFallback17222(t *testing.T) {
 			// therefore names the member interface: RED pre-fold
 			// (error names `interface-range`), GREEN post-fold.
 			name:    "qinq-range-fallback",
-			lit:     litNodePrefix17222 + `interfaces { interface-range R { member ge-0/0/0; vlan-tagging; unit 0 { vlan-id 100; inner-vlan-id 200; } } }`,
-			control: `interfaces { interface-range R { member ge-0/0/0; vlan-tagging; unit 0 { vlan-id 100; inner-vlan-id 200; } } }`,
+			lit:     litNodePrefix17222 + `interfaces { interface-range R { member ge-0/0/0; vlan-tagging; unit 0 { inner-vlan-id 200; } } }`,
+			control: `interfaces { interface-range R { member ge-0/0/0; vlan-tagging; unit 0 { inner-vlan-id 200; } } }`,
 			gate:    validateQinQVLANStackAST,
 			marker:  "interfaces ge-0/0/0 unit 0",
 		},

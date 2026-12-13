@@ -418,6 +418,7 @@ COMPARED	interfaces <*> tunnel keepalive-retry
 COMPARED	interfaces <*> tunnel key
 COMPARED	interfaces <*> tunnel mode
 COMPARED	interfaces <*> tunnel routing-instance destination
+flag (read, but value-less)	interfaces <*> tunnel sequence-numbers
 COMPARED	interfaces <*> tunnel source
 COMPARED	interfaces <*> tunnel ttl
 COMPARED	interfaces <*> tunnel wireguard listen-port
@@ -430,6 +431,7 @@ COMPARED	interfaces <*> tunnel wireguard private-key
 advisory (read, value ignored, warning says so)	interfaces <*> tunnel wireguard private-key-file
 COMPARED	interfaces <*> unit <*> description
 flag (read, but value-less)	interfaces <*> unit <*> disable
+COMPARED	interfaces <*> unit <*> encapsulation
 COMPARED	interfaces <*> unit <*> family bridge filter input
 COMPARED	interfaces <*> unit <*> family bridge filter output
 COMPARED	interfaces <*> unit <*> family bridge interface-mode
@@ -452,6 +454,7 @@ COMPARED	interfaces <*> unit <*> family ethernet-switching vlan-id-list
 flag (read, but value-less)	interfaces <*> unit <*> family ethernet-switching vlan-rewrite pop
 COMPARED	interfaces <*> unit <*> family ethernet-switching vlan-rewrite push
 COMPARED	interfaces <*> unit <*> family ethernet-switching vlan-rewrite swap
+unreachable (leaf changed nothing)	interfaces <*> unit <*> family inet address <*> arp <*> mac
 flag (read, but value-less)	interfaces <*> unit <*> family inet address <*> preferred
 flag (read, but value-less)	interfaces <*> unit <*> family inet address <*> primary
 flag (read, but value-less)	interfaces <*> unit <*> family inet address <*> vrrp-group <*> accept-data
@@ -481,6 +484,7 @@ flag (read, but value-less)	interfaces <*> unit <*> family inet sampling input
 flag (read, but value-less)	interfaces <*> unit <*> family inet sampling output
 flag (read, but value-less)	interfaces <*> unit <*> family inet targeted-broadcast
 COMPARED	interfaces <*> unit <*> family inet unnumbered-address
+unreachable (leaf changed nothing)	interfaces <*> unit <*> family inet6 address <*> neighbor <*> mac
 flag (read, but value-less)	interfaces <*> unit <*> family inet6 address <*> preferred
 flag (read, but value-less)	interfaces <*> unit <*> family inet6 address <*> primary
 flag (read, but value-less)	interfaces <*> unit <*> family inet6 address <*> vrrp-group <*> accept-data
@@ -534,6 +538,7 @@ flag (read, but value-less)	interfaces <*> unit <*> family inet6 sampling output
 unreachable (leaf changed nothing)	interfaces <*> unit <*> family iso address
 flag (read, but value-less)	interfaces <*> unit <*> family mpls
 COMPARED	interfaces <*> unit <*> inner-vlan-id
+COMPARED	interfaces <*> unit <*> peer-unit
 flag (read, but value-less)	interfaces <*> unit <*> point-to-point
 flag (read, but value-less)	interfaces <*> unit <*> tunnel clear-dont-fragment-bit
 COMPARED	interfaces <*> unit <*> tunnel destination
@@ -542,6 +547,7 @@ COMPARED	interfaces <*> unit <*> tunnel keepalive-retry
 COMPARED	interfaces <*> unit <*> tunnel key
 COMPARED	interfaces <*> unit <*> tunnel mode
 COMPARED	interfaces <*> unit <*> tunnel routing-instance destination
+flag (read, but value-less)	interfaces <*> unit <*> tunnel sequence-numbers
 COMPARED	interfaces <*> unit <*> tunnel source
 COMPARED	interfaces <*> unit <*> tunnel ttl
 COMPARED	interfaces <*> unit <*> tunnel wireguard listen-port
@@ -957,25 +963,27 @@ COMPARED	routing-instances <*> routing-options interface-routes rib-group inet6
 unreachable (leaf changed nothing)	routing-instances <*> routing-options rib <*> static route <*> discard
 unreachable (leaf changed nothing)	routing-instances <*> routing-options rib <*> static route <*> label
 unreachable (leaf changed nothing)	routing-instances <*> routing-options rib <*> static route <*> next-hop <*> interface
+unreachable (leaf changed nothing)	routing-instances <*> routing-options rib <*> static route <*> next-hop <*> weight
 unreachable (leaf changed nothing)	routing-instances <*> routing-options rib <*> static route <*> next-table
 unreachable (leaf changed nothing)	routing-instances <*> routing-options rib <*> static route <*> no-install
 unreachable (leaf changed nothing)	routing-instances <*> routing-options rib <*> static route <*> preference
 unreachable (leaf changed nothing)	routing-instances <*> routing-options rib <*> static route <*> qualified-next-hop <*> interface
 unreachable (leaf changed nothing)	routing-instances <*> routing-options rib <*> static route <*> qualified-next-hop <*> metric
 unreachable (leaf changed nothing)	routing-instances <*> routing-options rib <*> static route <*> qualified-next-hop <*> preference
+unreachable (leaf changed nothing)	routing-instances <*> routing-options rib <*> static route <*> qualified-next-hop <*> weight
 unreachable (leaf changed nothing)	routing-instances <*> routing-options rib <*> static route <*> reject
 advisory (read, value ignored, warning says so)	routing-instances <*> routing-options rib <*> static route <*> rib-group
 advisory (read, value ignored, warning says so)	routing-instances <*> routing-options rib-groups <*> import-policy
 COMPARED	routing-instances <*> routing-options rib-groups <*> import-rib
 flag (read, but value-less)	routing-instances <*> routing-options static route <*> discard
 COMPARED	routing-instances <*> routing-options static route <*> label
-COMPARED	routing-instances <*> routing-options static route <*> next-hop <*> interface
 COMPARED	routing-instances <*> routing-options static route <*> next-table
 flag (read, but value-less)	routing-instances <*> routing-options static route <*> no-install
 COMPARED	routing-instances <*> routing-options static route <*> preference
 COMPARED	routing-instances <*> routing-options static route <*> qualified-next-hop <*> interface
 COMPARED	routing-instances <*> routing-options static route <*> qualified-next-hop <*> metric
 COMPARED	routing-instances <*> routing-options static route <*> qualified-next-hop <*> preference
+COMPARED	routing-instances <*> routing-options static route <*> qualified-next-hop <*> weight
 flag (read, but value-less)	routing-instances <*> routing-options static route <*> reject
 advisory (read, value ignored, warning says so)	routing-instances <*> routing-options static route <*> rib-group
 advisory (read, value ignored, warning says so)	routing-instances <*> vrf-table-label
@@ -997,12 +1005,14 @@ COMPARED	routing-options interface-routes rib-group inet6
 unreachable (leaf changed nothing)	routing-options rib <*> static route <*> discard
 unreachable (leaf changed nothing)	routing-options rib <*> static route <*> label
 unreachable (leaf changed nothing)	routing-options rib <*> static route <*> next-hop <*> interface
+unreachable (leaf changed nothing)	routing-options rib <*> static route <*> next-hop <*> weight
 unreachable (leaf changed nothing)	routing-options rib <*> static route <*> next-table
 unreachable (leaf changed nothing)	routing-options rib <*> static route <*> no-install
 unreachable (leaf changed nothing)	routing-options rib <*> static route <*> preference
 unreachable (leaf changed nothing)	routing-options rib <*> static route <*> qualified-next-hop <*> interface
 unreachable (leaf changed nothing)	routing-options rib <*> static route <*> qualified-next-hop <*> metric
 unreachable (leaf changed nothing)	routing-options rib <*> static route <*> qualified-next-hop <*> preference
+unreachable (leaf changed nothing)	routing-options rib <*> static route <*> qualified-next-hop <*> weight
 unreachable (leaf changed nothing)	routing-options rib <*> static route <*> reject
 advisory (read, value ignored, warning says so)	routing-options rib <*> static route <*> rib-group
 advisory (read, value ignored, warning says so)	routing-options rib-groups <*> import-policy
@@ -1010,13 +1020,13 @@ COMPARED	routing-options rib-groups <*> import-rib
 advisory (read, value ignored, warning says so)	routing-options router-id
 flag (read, but value-less)	routing-options static route <*> discard
 COMPARED	routing-options static route <*> label
-COMPARED	routing-options static route <*> next-hop <*> interface
 COMPARED	routing-options static route <*> next-table
 flag (read, but value-less)	routing-options static route <*> no-install
 COMPARED	routing-options static route <*> preference
 COMPARED	routing-options static route <*> qualified-next-hop <*> interface
 COMPARED	routing-options static route <*> qualified-next-hop <*> metric
 COMPARED	routing-options static route <*> qualified-next-hop <*> preference
+COMPARED	routing-options static route <*> qualified-next-hop <*> weight
 flag (read, but value-less)	routing-options static route <*> reject
 advisory (read, value ignored, warning says so)	routing-options static route <*> rib-group
 flag (read, but value-less)	schedulers scheduler <*> daily all-day

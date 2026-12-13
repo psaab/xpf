@@ -27,6 +27,7 @@ forwarding / tx / runtime sub-modules use `pub(in crate::afxdp)` globs.
 | `forwarding/fib.rs` | Route / connected / leak / ECMP next-hop types, `MirrorRuntimeConfig`, `NeighborEntry`. |
 | `forwarding/local.rs` | `EgressInterface`. |
 | `forwarding/mod.rs` | Routing / forwarding type declarations and submodule wiring (#16209); re-exports preserved visibility surfaces from `types/mod.rs`. |
+| `forwarding/parity.rs` | Static WCMP bucket tables, QinQ egress tags, virtual loopback (`lt-*`) peer descriptors, GRE sequence state, and permanent neighbor registry (#19587). |
 | `forwarding/state.rs` | `ForwardingState` definition and implementation, paired-insert tests, `SynCookieMasterKey`, `InstallTables`, `FabricNatScopeIdentity`. |
 | `forwarding/tunnels.rs` | `TunnelEndpoint`, `WgRuntimePeer`. |
 | `forwarding/zones.rs` | `ZoneHostInbound`, `is_host_inbound_multicast_group`. |

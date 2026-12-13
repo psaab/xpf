@@ -32,7 +32,7 @@ var vlanTagsForms16433 = []struct {
 	{"inner-bogus-prefix", "vlan-tags outer 100 inner-bogus 7", "vlan-tags outer 100 inner-bogus 7;", true},
 	{"bogus-tail", "vlan-tags outer 100 bogus 7", "vlan-tags outer 100 bogus 7;", false},
 	{"extra-value", "vlan-tags outer 100 200", "vlan-tags outer 100 200;", false},
-	{"inner-keyword", "vlan-tags outer 100 inner 200", "vlan-tags outer 100 inner 200;", true},
+	{"inner-only-no-outer", "vlan-tags inner 200", "vlan-tags inner 200;", true},
 }
 
 func flatVlanTagsTree16433(t *testing.T, tail string) *ConfigTree {
@@ -132,9 +132,9 @@ func TestVlanTagsOuterOnlyStillCompiles16433(t *testing.T) {
 	if u := compileVlanUnit15035(t, flatVlanTagsTree16433(t, "vlan-tags outer 0"), "ge-0/0/0", 0); u.VlanID != 0 {
 		t.Fatalf("outer 0: VlanID=%d, want 0", u.VlanID)
 	}
-	_, err := CompileConfig(flatVlanTagsTree16433(t, "vlan-tags outer 0x88a8.100"))
-	if err == nil || !strings.Contains(err.Error(), "#15035") {
-		t.Fatalf("TPID outer: expected #15035 reject, got %v", err)
+	// #19587: valid TPID-prefixed 802.1ad outer tag now compiles with OuterTPID=0x88a8.
+	if u := compileVlanUnit15035(t, flatVlanTagsTree16433(t, "vlan-tags outer 0x88a8.100"), "ge-0/0/0", 0); u.VlanID != 100 || u.OuterTPID != 0x88a8 {
+		t.Fatalf("TPID outer: VlanID=%d OuterTPID=0x%x, want 100/0x88a8", u.VlanID, u.OuterTPID)
 	}
 }
 

@@ -33,6 +33,7 @@ mod fib;
 mod install_tables;
 mod interfaces;
 mod mpls;
+mod parity_ext;
 mod tunnels;
 mod validated;
 mod wg;
@@ -775,6 +776,7 @@ fn build_fallible_forwarding_state(
         &excluded_local_v6,
     )?;
     interfaces::populate_egress(snapshot, &mut state, &iface_ctx)?;
+    parity_ext::populate_parity_extensions(snapshot, &mut state, previous);
     state.ingress_unit_by_logical = interfaces::ingress_unit_by_logical(snapshot)?;
     // #6458/#13181: include each admitted member row's RG, not inherited
     // parent ingress aliases.

@@ -260,7 +260,7 @@ func shapeDigest8892(t *testing.T) (string, int) {
 // refuse every snapshot in exchange for nothing. The golden below moved to the
 // #9984-merge digest; ProtocolVersion was 24 until #10018's lease-wire bump.
 const (
-	snapshotShapeGolden8892 = "3d5c1e8500d02b55797aded254462e368cdcc215bc2888559fee9915dc41ba08"
+	snapshotShapeGolden8892 = "dbb857342acdedef1116a083b82b4697c8632004ef586802481980980756f64d"
 	// v13 BUMPED (issue 9412) against the SAME digest. The TCP close class
 	// crosses the HA session-sync path, and the old behaviour is the defect it
 	// fixes, so the v9 rule requires the bump. The session-sync messages are not
@@ -775,7 +775,10 @@ const (
 	//
 	// v87 -> v88 (#19581): SourceNATRuleSnapshot adds pool_exclude_addresses,
 	// pool_routing_instance, port_overloading_factor, and dynamic PBA params.
-	snapshotShapeVersion8892 = 88
+	//
+	// v88 -> v89 (#19587): InterfaceSnapshot adds inner_vlan_id, outer_tpid,
+	// peer_ifindex, peer_interface; TunnelEndpointSnapshot adds sequence_numbers.
+	snapshotShapeVersion8892 = 89
 )
 
 func TestSnapshotShapeIsPinnedToProtocolVersion8892(t *testing.T) {

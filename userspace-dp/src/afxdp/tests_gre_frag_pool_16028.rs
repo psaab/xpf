@@ -229,7 +229,7 @@ fn gre_tail_only_flood_creates_no_pool_state_16028() {
                 panic!("#16028: to-self GRE tail {i} must be consumed (Buffered), not forwarded")
             }
             GreDecapStage::Decapped(..) => panic!("#16028: lone tail must not decap"),
-            GreDecapStage::FilterDropped => panic!("#16028: lone tail must not filter-drop"),
+            GreDecapStage::FilterDropped | GreDecapStage::SeqDropped => panic!("#16028: lone tail must not filter-drop"),
         }
     }
     assert_eq!(
@@ -384,7 +384,7 @@ fn gre_wrong_key_head_creates_no_state_and_is_counted_16028() {
             panic!("#16028: wrong-key head to our endpoint must be consumed, not forwarded")
         }
         GreDecapStage::Decapped(..) => panic!("#16028: wrong-key head must not decap"),
-        GreDecapStage::FilterDropped => panic!("#16028: wrong-key head must not filter-drop"),
+        GreDecapStage::FilterDropped | GreDecapStage::SeqDropped => panic!("#16028: wrong-key head must not filter-drop"),
     }
     assert_eq!(
         pool.buffered_len(),
@@ -471,7 +471,7 @@ fn gre_head_on_host_inbound_denied_ingress_creates_no_state_16028() {
             panic!("#16028: host-inbound-denied head must be consumed, not forwarded")
         }
         GreDecapStage::Decapped(..) => panic!("#16028: denied head must not decap"),
-        GreDecapStage::FilterDropped => panic!("#16028: denied head must not filter-drop"),
+        GreDecapStage::FilterDropped | GreDecapStage::SeqDropped => panic!("#16028: denied head must not filter-drop"),
     }
     assert_eq!(
         pool.buffered_len(),
@@ -625,7 +625,7 @@ fn gre_head_key_beyond_declared_length_not_read_16028() {
             panic!("fold(1): key beyond declared length must not admit/decap")
         }
         GreDecapStage::NotGre(_) => panic!("fold(1): to-self head must be consumed, not forwarded"),
-        GreDecapStage::FilterDropped => panic!("fold(1): must not filter-drop"),
+        GreDecapStage::FilterDropped | GreDecapStage::SeqDropped => panic!("fold(1): must not filter-drop"),
     }
     assert_eq!(
         pool.buffered_len(),
@@ -722,7 +722,7 @@ fn tail_drop_counted_and_split_header_supported_16028() {
         GreDecapStage::Buffered => {}
         GreDecapStage::Decapped(..) => panic!("fold(4): keyed split head must not decap"),
         GreDecapStage::NotGre(_) => panic!("fold(4): keyed split head must be consumed"),
-        GreDecapStage::FilterDropped => panic!("fold(4): keyed split head must not filter-drop"),
+        GreDecapStage::FilterDropped | GreDecapStage::SeqDropped => panic!("fold(4): keyed split head must not filter-drop"),
     }
     assert_eq!(
         pool2.buffered_len(),
@@ -829,7 +829,7 @@ fn split_key_head_against_unkeyed_endpoint_creates_no_state_16028() {
         GreDecapStage::NotGre(_) => {
             panic!("fold2: split-Key head to our endpoint must be consumed, not forwarded")
         }
-        GreDecapStage::FilterDropped => panic!("fold2: split-Key head must not filter-drop"),
+        GreDecapStage::FilterDropped | GreDecapStage::SeqDropped => panic!("fold2: split-Key head must not filter-drop"),
     }
     assert_eq!(
         pool.buffered_len(),
@@ -852,7 +852,7 @@ fn split_key_head_against_unkeyed_endpoint_creates_no_state_16028() {
         GreDecapStage::Buffered => {}
         GreDecapStage::Decapped(..) => panic!("fold2: tail of refused head must not decap"),
         GreDecapStage::NotGre(_) => panic!("fold2: tail must be consumed"),
-        GreDecapStage::FilterDropped => panic!("fold2: tail must not filter-drop"),
+        GreDecapStage::FilterDropped | GreDecapStage::SeqDropped => panic!("fold2: tail must not filter-drop"),
     }
     assert_eq!(
         pool.buffered_len(),

@@ -627,6 +627,14 @@ var notAValueList = map[string]string{
 	"security zones functional-zone management screen":      "args:1 scalar leaf; extra tokens or braced body land in UnknownZoneChildren (#14343)",
 	"security zones security-zone <*> description":          "args:1 scalar leaf; extra tokens or braced body land in UnknownZoneChildren (#14343)",
 	"security zones security-zone <*> screen":               "args:1 scalar leaf; extra tokens or braced body land in UnknownZoneChildren (#14343)",
+	// #19587: static route `next-hop <*> interface` and `next-hop <*> weight` are
+	// args:1 scalar modifiers on a single next-hop, never value lists. Multiple
+	// values in a list spelling (`weight [ 1 2 ]`) discard the second token, while
+	// repeated `set` / braced statements update or split the modifier.
+	"routing-options static route <*> next-hop <*> interface":                       "args:1 scalar egress-interface modifier on a single next-hop; never a value list (#19587)",
+	"routing-options static route <*> next-hop <*> weight":                          "args:1 scalar WCMP weight (1..255) on a single next-hop; never a value list (#19587)",
+	"routing-instances <*> routing-options static route <*> next-hop <*> interface": "args:1 scalar egress-interface modifier on a single next-hop; never a value list (#19587)",
+	"routing-instances <*> routing-options static route <*> next-hop <*> weight":    "args:1 scalar WCMP weight (1..255) on a single next-hop; never a value list (#19587)",
 }
 
 // Value pairs must span the DOMAINS setSchema's typed leaves accept, not merely

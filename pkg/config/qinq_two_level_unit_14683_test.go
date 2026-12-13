@@ -23,13 +23,12 @@ import (
 // named in #14683: the two-level form must strict-error, and the flat
 // nested form must strict-error (not silently compile).
 func TestQinQTwoLevelUnitAndNestedFlatRunRejected(t *testing.T) {
-	// Two-level hierarchical: unit { 0 { ... } }.
+	// Two-level hierarchical inner-only (missing outer tag) must reject.
 	mustReject5879(t, hierTree(t, `interfaces {
     ge-0/0/0 {
         vlan-tagging;
         unit {
             0 {
-                vlan-id 100;
                 inner-vlan-id 200;
                 family inet { address 10.0.1.1/24; }
             }
@@ -37,31 +36,26 @@ func TestQinQTwoLevelUnitAndNestedFlatRunRejected(t *testing.T) {
     }
 }`))
 
-	// Two-level with vlan-tags spelling.
+	// Two-level with unsupported vlan-tags inner-range spelling must reject.
 	mustReject5879(t, hierTree(t, `interfaces {
     ge-0/0/0 {
         vlan-tagging;
         unit {
             0 {
-                vlan-tags outer 100 inner 200;
+                vlan-tags outer 100 inner-range 1-200;
                 family inet { address 10.0.1.1/24; }
             }
         }
     }
 }`))
 
-	// Flat nested: `unit 0 point-to-point inner-vlan-id 200` packs the
-	// inner leaf under the point-to-point child; the compiler compiles it
-	// (probe: lenient VlanID/InnerVlanID), so the gate must see it too.
+	// Flat nested: `unit 0 point-to-point inner-vlan-id 200` (no outer) rejects.
 	mustReject5879(t, flatTreeFromSets(t,
 		"set interfaces ge-0/0/0 unit 0 point-to-point inner-vlan-id 200",
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
 	))
 }
 
-// TestQinQTwoLevelApplyGroupsRejected14683 covers the apply-groups variant:
-// the same two-level unit contributed via a group must be caught after
-// per-node expansion (collectQinQFindings shares the collector).
 func TestQinQTwoLevelApplyGroupsRejected14683(t *testing.T) {
 	mustReject5879(t, hierTree(t, `groups {
     g1 {
@@ -70,7 +64,6 @@ func TestQinQTwoLevelApplyGroupsRejected14683(t *testing.T) {
                 vlan-tagging;
                 unit {
                     0 {
-                        vlan-id 100;
                         inner-vlan-id 200;
                         family inet { address 10.0.1.1/24; }
                     }
@@ -83,16 +76,12 @@ apply-groups g1;
 `))
 }
 
-// TestQinQTwoLevelLenientWarns14683 pins the #1960 no-brick contract for
-// the new shapes: lenient compile warns (naming the QinQ gate) and still
-// compiles with both tags, instead of hard-erroring.
 func TestQinQTwoLevelLenientWarns14683(t *testing.T) {
 	cfg, err := CompileConfigLenient(hierTree(t, `interfaces {
     ge-0/0/0 {
         vlan-tagging;
         unit {
             0 {
-                vlan-id 100;
                 inner-vlan-id 200;
                 family inet { address 10.0.1.1/24; }
             }
@@ -100,7 +89,7 @@ func TestQinQTwoLevelLenientWarns14683(t *testing.T) {
     }
 }`))
 	if err != nil {
-		t.Fatalf("lenient compile must not brick on two-level QinQ: %v", err)
+		t.Fatalf("lenient compile must not brick on invalid two-level QinQ: %v", err)
 	}
 	found := false
 	for _, w := range cfg.Warnings {
@@ -110,11 +99,11 @@ func TestQinQTwoLevelLenientWarns14683(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Fatalf("lenient compile must warn about two-level QinQ; warnings = %v", cfg.Warnings)
+		t.Fatalf("lenient compile must warn about invalid two-level QinQ; warnings = %v", cfg.Warnings)
 	}
 	if ifc := cfg.Interfaces.Interfaces["ge-0/0/0"]; ifc == nil || ifc.Units[0] == nil ||
-		ifc.Units[0].VlanID != 100 || ifc.Units[0].InnerVlanID != 200 {
-		t.Fatalf("lenient compile must still compile both tags: %+v", cfg.Interfaces.Interfaces["ge-0/0/0"])
+		ifc.Units[0].InnerVlanID != 200 {
+		t.Fatalf("lenient compile must preserve parsed inner tag: %+v", cfg.Interfaces.Interfaces["ge-0/0/0"])
 	}
 }
 

@@ -17,7 +17,7 @@ import (
 // consultation) from showRoutingInstancesDetail and the row assertions fail —
 // the v6 rows vanish while the v4 twin keeps rendering.
 func TestRoutingInstancesDetailShowsInet6StaticsWithReason_10235(t *testing.T) {
-	v6leak := &config.StaticRoute{Destination: "2001:db8:100::/48", NextTable: "target"}
+	v6leak := &config.StaticRoute{Destination: "2001:db8:100::/48", NextTable: "missing"}
 	v6healthy := &config.StaticRoute{
 		Destination: "2001:db8:200::/48",
 		NextHops:    []config.NextHopEntry{{Address: "2001:db8::1"}},
@@ -41,7 +41,7 @@ func TestRoutingInstancesDetailShowsInet6StaticsWithReason_10235(t *testing.T) {
 	// Ground truth. Without these pins a predicate that stopped recognising
 	// the shape would make every assertion below agree on "installed" and the
 	// whole cell would pass over an empty set.
-	const wantReason = "next-table is not supported under a routing-instance — no ip rule is installed for it"
+	const wantReason = "next-table target routing-instance \"missing\" is not defined"
 	excluded := config.StaticRouteExclusions(cfg)
 	if got := excluded[v6leak]; got != wantReason {
 		t.Fatalf("fixture no longer constructs a dropped v6 next-table leak: reason = %q, want %q", got, wantReason)
@@ -64,7 +64,7 @@ func TestRoutingInstancesDetailShowsInet6StaticsWithReason_10235(t *testing.T) {
 	}
 	// 2. Every configured v6 row is VISIBLE in the same row format as v4.
 	for _, row := range []string{
-		"2001:db8:100::/48 -> next-table target",
+		"2001:db8:100::/48 -> next-table missing",
 		"2001:db8:200::/48 -> 2001:db8::1",
 		"2001:db8:300::/48 -> discard",
 	} {
@@ -77,7 +77,7 @@ func TestRoutingInstancesDetailShowsInet6StaticsWithReason_10235(t *testing.T) {
 	lines := strings.Split(out, "\n")
 	row := -1
 	for i, l := range lines {
-		if strings.Contains(l, "2001:db8:100::/48 -> next-table target") {
+		if strings.Contains(l, "2001:db8:100::/48 -> next-table missing") {
 			row = i
 			break
 		}

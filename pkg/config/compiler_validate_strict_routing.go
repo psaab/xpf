@@ -1450,19 +1450,10 @@ func validateNextTableTargetReferencesStrict(cfg *Config) error {
 		}
 	}
 
-	// #5830: reject ANY next-table authored under a routing-instance. Unlike
-	// the global routes above, a per-instance next-table is not programmed on
-	// the kernel/FRR forwarding plane (see this function's doc comment), so a
-	// defined OR undefined target is unsupported — accepting it published a
-	// userspace-only NextTable leak with no kernel/FRR equivalent (a split-
-	// brain) and let an undefined per-instance target sidestep the definedness
-	// gate above. Walk each instance's inet.0 then inet6.0 route set in
-	// declaration order so the first-reported error is deterministic. Strict on
-	// commit / commit-check; downgraded to a warning on the tolerant load /
-	// peer-sync paths (opts.lenientNextTableRefs — same wiring as the global
-	// gate) so an already-persisted or peer-synced legacy config carrying a
-	// per-instance next-table still BOOTS (the userspace snapshot drops it and
-	// the kernel/FRR plane never programmed it, so it stays inert).
+	// #19587: validate per-instance next-table static routes with the same
+	// suffix and target-definedness rules as global routes (allowing `inet.0` /
+	// `inet6.0` as the default table target), then enforce commit-time cycle
+	// detection across the combined global + per-instance next-table graph.
 	for _, ri := range cfg.RoutingInstances {
 		if ri == nil || ri.Name == "" {
 			continue
@@ -1476,23 +1467,54 @@ func validateNextTableTargetReferencesStrict(cfg *Config) error {
 				if raw == "" {
 					raw = sr.NextTable
 				}
-				undefinedNote := ""
-				if !definedInstance[sr.NextTable] {
-					undefinedNote = fmt.Sprintf(
-						" (its target routing-instance %q is also undefined)", sr.NextTable)
+				fam := FRRAddrFamily(sr.Destination)
+				if fam != "" {
+					if isDefaultNextTableTarget(raw, sr.NextTable, fam) {
+						continue
+					}
+					if raw == "inet.0" || raw == "inet6.0" {
+						want := "inet.0"
+						familyName := "IPv4 (inet.0)"
+						if fam == "v6" {
+							want = "inet6.0"
+							familyName = "IPv6 (inet6.0)"
+						}
+						return fmt.Errorf(
+							"routing-instances %s static route %q next-table %q has an "+
+								"invalid table family: a %s route targeting the default table "+
+								"must use next-table %s",
+							ri.Name, sr.Destination, raw, familyName, want)
+					}
+					if _, suffix, hasSuffix := parseNextTableSuffix(raw); hasSuffix {
+						want := ".inet.0"
+						familyName := "IPv4 (inet.0)"
+						if fam == "v6" {
+							want = ".inet6.0"
+							familyName = "IPv6 (inet6.0)"
+						}
+						if suffix != want {
+							return fmt.Errorf(
+								"routing-instances %s static route %q next-table %q has an "+
+									"invalid table suffix %q: a %s route must use "+
+									"next-table <instance>%s (only the unicast table "+
+									"index 0 of the matching family is a forwarding "+
+									"target)",
+								ri.Name, sr.Destination, raw, suffix, familyName, want)
+						}
+					}
+				}
+				if definedInstance[sr.NextTable] {
+					continue
 				}
 				return fmt.Errorf(
-					"routing-instances %s static route %q next-table %q is not "+
-						"supported: a next-table under a routing-instance is not "+
-						"programmed on the kernel/FRR forwarding plane and would "+
-						"leak only in the userspace dataplane (a split-brain); move "+
-						"the leak to the global `routing-options static route %s "+
-						"next-table %s` or remove it%s",
-					ri.Name, sr.Destination, raw, sr.Destination, raw, undefinedNote)
+					"routing-instances %s static route %q next-table %q references an "+
+						"undefined routing-instance %q; define `set routing-instances "+
+						"%s instance-type ...` in the same commit",
+					ri.Name, sr.Destination, raw, sr.NextTable, sr.NextTable)
 			}
 		}
 	}
-	return nil
+	return validateNextTableCyclesStrict(cfg)
 }
 
 // staticRouteDispositionConflict names the mutually-exclusive dispositions a

@@ -148,6 +148,9 @@ const USERSPACE_BRANCH_ARM_MAX: u32 = 28;
 const USERSPACE_INGRESS_IFACE_FLAG_ADJUDICATED: u8 =
     degraded_ctrl_disabled::INGRESS_IFACE_FLAG_ADJUDICATED;
 const USERSPACE_INGRESS_IFACE_FLAG_TAGGED_ONLY: u8 = 2;
+/// Bit 3 (#19587): enables stacked IEEE 802.1ad QinQ tag unwrapping into AF_XDP
+/// (bit 2 = `INGRESS_IFACE_FLAG_BRIDGE_DOMAIN` from #19575).
+const USERSPACE_INGRESS_IFACE_FLAG_QINQ_ENABLED: u8 = 8;
 /// Bit 7 in `userspace_ingress_ifaces_fast` marks an entry populated by Go
 /// (0x00 = uninitialized, fall back to the `userspace_ingress_ifaces` HashMap).
 const USERSPACE_INGRESS_IFACE_FAST_VALID: u8 = 0x80;
@@ -699,14 +702,37 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
 
     let data = ctx.data();
     let data_end = ctx.data_end();
-    let Some((eth_proto, vlan_id, vlan_pcp, vlan_present, outer_stag, l3_offset)) =
+    let Some((mut eth_proto, mut vlan_id, mut vlan_pcp, mut vlan_present, outer_stag, mut l3_offset)) =
         parse_l2(data, data_end)
     else {
         incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_L2_PARSE_FAIL);
         return Ok(cpumap_or_pass(ctrl));
     };
+    // #5173: this statement is pinned token-for-token by the parity tests, and
+    // the name it binds is bounded twice over there — to exactly one `let`
+    // binding, and to a fixed total number of mentions anywhere in the crate.
     let (ingress_ifindex, ingress_iface_flags) = userspace_ingress_metadata(ctx);
     let bridge_port = early_filter::bridge_domain_port_steers_to_userspace(ingress_iface_flags);
+
+    // #19587: on interfaces explicitly configured with IEEE 802.1ad QinQ units
+    // (`USERSPACE_INGRESS_IFACE_FLAG_QINQ_ENABLED`), unwrap the inner C-TAG
+    // (0x8100) so stacked double-tagged frames steer into AF_XDP with
+    // `l3_offset = 22` and outer VID in metadata, while non-QinQ interfaces
+    // and single S-TAG / triple-tagged frames remain fail-closed (#9888/#10655).
+    let mut inner_qinq = false;
+    if (ingress_iface_flags & USERSPACE_INGRESS_IFACE_FLAG_QINQ_ENABLED) != 0 {
+        if let Some((next_proto, next_vid, next_pcp, next_present, next_l3)) =
+            parse_qinq_second_tag(data, data_end, eth_proto, vlan_id, vlan_pcp, vlan_present, l3_offset)
+        {
+            eth_proto = next_proto;
+            vlan_id = next_vid;
+            vlan_pcp = next_pcp;
+            vlan_present = next_present;
+            l3_offset = next_l3;
+            inner_qinq = true;
+        }
+    }
+
     if eth_proto != ETH_P_IP
         && eth_proto != ETH_P_IPV6
         && eth_proto != ETH_P_MPLS_UC
@@ -721,7 +747,7 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
                 incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_QINQ_DROP);
                 return drop_degraded_transit(ctrl, USERSPACE_FALLBACK_REASON_QINQ_DROP);
             }
-            if outer_stag {
+            if outer_stag && !inner_qinq {
                 incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_STAG_DROP);
                 return drop_degraded_transit(ctrl, USERSPACE_FALLBACK_REASON_STAG_DROP);
             }
@@ -751,19 +777,19 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
         return Ok(cpumap_or_pass(ctrl));
     }
 
-    if !bridge_port && outer_stag {
+    if !bridge_port && outer_stag && !inner_qinq {
         incr_branch_stat(ctrl.flags, USERSPACE_BRANCH_ARM_STAG_DROP);
         return drop_degraded_transit(ctrl, USERSPACE_FALLBACK_REASON_STAG_DROP);
     }
 
     let parsed = match eth_proto {
-        ETH_P_IP if !outer_stag => {
+        ETH_P_IP if !outer_stag || inner_qinq => {
             parse_ipv4(data, data_end, vlan_id, vlan_pcp, vlan_present, l3_offset)
         }
-        ETH_P_IPV6 if !outer_stag => {
+        ETH_P_IPV6 if !outer_stag || inner_qinq => {
             parse_ipv6(data, data_end, vlan_id, vlan_pcp, vlan_present, l3_offset)
         }
-        ETH_P_MPLS_UC | ETH_P_MPLS_MC if !outer_stag => Some(parse_mpls(
+        ETH_P_MPLS_UC | ETH_P_MPLS_MC if !outer_stag || inner_qinq => Some(parse_mpls(
             eth_proto,
             vlan_id,
             vlan_pcp,
@@ -1765,16 +1791,29 @@ fn degraded_ctrl_disabled_action(ctx: &XdpContext, ctrl: &UserspaceCtrl) -> Resu
     }
     let data = ctx.data();
     let data_end = ctx.data_end();
-    let Some((eth_proto, vlan_id, vlan_pcp, vlan_present, outer_stag, l3_offset)) =
+    let Some((mut eth_proto, mut vlan_id, mut vlan_pcp, mut vlan_present, outer_stag, mut l3_offset)) =
         parse_l2(data, data_end)
     else {
         return drop_degraded_transit(ctrl, USERSPACE_FALLBACK_REASON_CTRL_DISABLED);
     };
+    let mut inner_qinq = false;
+    if (ingress_iface_flags & USERSPACE_INGRESS_IFACE_FLAG_QINQ_ENABLED) != 0 {
+        if let Some((next_proto, next_vid, next_pcp, next_present, next_l3)) =
+            parse_qinq_second_tag(data, data_end, eth_proto, vlan_id, vlan_pcp, vlan_present, l3_offset)
+        {
+            eth_proto = next_proto;
+            vlan_id = next_vid;
+            vlan_pcp = next_pcp;
+            vlan_present = next_present;
+            l3_offset = next_l3;
+            inner_qinq = true;
+        }
+    }
     // #10655: a single outer S-tag (0x88a8) is an explicit DROP, on the IP
     // and non-IP degraded arms alike. The `!is_vlan_tpid` guard keeps the
     // #9888 taxonomy: a double tag with an 88a8 outer still takes the
     // qinq_drop arm below, never stag_drop.
-    if outer_stag && !is_vlan_tpid(eth_proto) {
+    if outer_stag && !inner_qinq && !is_vlan_tpid(eth_proto) {
         return drop_degraded_transit(ctrl, USERSPACE_FALLBACK_REASON_STAG_DROP);
     }
     let parsed = match eth_proto {
@@ -2527,6 +2566,54 @@ fn parse_l2(data: usize, data_end: usize) -> Option<(u16, u16, u8, bool, bool, u
         outer_stag,
         l3_offset,
     ))
+}
+
+/// Unwrap the inner 802.1Q C-TAG of a stacked QinQ frame on interfaces with
+/// `USERSPACE_INGRESS_IFACE_FLAG_QINQ_ENABLED` (#19587). Supports standard
+/// `0x88a8` / `0x8100` outer (already unwrapped by `parse_l2`) plus legacy
+/// `0x9100` outer followed by `0x8100` inner. Leaves triple-tagged frames with
+/// `eth_proto` still a VLAN TPID so the caller's `is_vlan_tpid` guard drops
+/// them fail-closed.
+#[inline(always)]
+fn parse_qinq_second_tag(
+    data: usize,
+    data_end: usize,
+    eth_proto: u16,
+    vlan_id: u16,
+    vlan_pcp: u8,
+    vlan_present: bool,
+    l3_offset: u16,
+) -> Option<(u16, u16, u8, bool, u16)> {
+    if vlan_present && eth_proto == ETH_P_8021Q {
+        let inner = unsafe { read_bytes(data, data_end, l3_offset as usize, 4) }?;
+        let inner_proto = u16::from_be_bytes([inner[2], inner[3]]);
+        return Some((
+            inner_proto,
+            vlan_id,
+            vlan_pcp,
+            true,
+            l3_offset + mem::size_of::<VlanHdr>() as u16,
+        ));
+    }
+    if !vlan_present && eth_proto == ETH_P_9100 {
+        let outer = unsafe { read_bytes(data, data_end, l3_offset as usize, 4) }?;
+        let outer_tci = u16::from_be_bytes([outer[0], outer[1]]);
+        let after_outer = u16::from_be_bytes([outer[2], outer[3]]);
+        if after_outer != ETH_P_8021Q {
+            return None;
+        }
+        let next_off = l3_offset + mem::size_of::<VlanHdr>() as u16;
+        let inner = unsafe { read_bytes(data, data_end, next_off as usize, 4) }?;
+        let inner_proto = u16::from_be_bytes([inner[2], inner[3]]);
+        return Some((
+            inner_proto,
+            outer_tci & 0x0fff,
+            ((outer_tci >> 13) & 0x07) as u8,
+            true,
+            next_off + mem::size_of::<VlanHdr>() as u16,
+        ));
+    }
+    None
 }
 
 #[inline(always)]

@@ -35,7 +35,7 @@ func TestRoutingInstancesDetailInet6SurfacesAgree_10235(t *testing.T) {
             rib holder.inet6.0 {
                 static {
                     route 2001:db8:100::/48 {
-                        next-table target.inet6.0;
+                        next-table missing.inet6.0;
                     }
                     route 2001:db8:200::/48 {
                         next-hop 2001:db8::1;
@@ -67,7 +67,7 @@ func TestRoutingInstancesDetailInet6SurfacesAgree_10235(t *testing.T) {
 		t.Fatalf("tolerant sync did not compile all three holder inet6 statics: found leak=%v count=%d", v6LeakFound, v6Count)
 	}
 
-	const wantReason = "NOT INSTALLED: next-table is not supported under a routing-instance — no ip rule is installed for it"
+	const wantReason = "NOT INSTALLED: next-table target routing-instance \"missing\" is not defined"
 	srv := grpcapi.NewServer("", grpcapi.Config{Store: store})
 	resp, err := srv.ShowText(context.Background(), &pb.ShowTextRequest{Topic: "routing-instances-detail"})
 	if err != nil {
@@ -90,7 +90,7 @@ func TestRoutingInstancesDetailInet6SurfacesAgree_10235(t *testing.T) {
 	for _, want := range []string{
 		"Static routes: 1",
 		"Static routes (inet6.0): 3",
-		"2001:db8:100::/48 -> next-table target",
+		"2001:db8:100::/48 -> next-table missing",
 		"2001:db8:200::/48 -> 2001:db8::1",
 		"2001:db8:300::/48 -> discard",
 		wantReason,

@@ -105,25 +105,14 @@ func TestBuildRouteSnapshotsNextTableCapIsSharedAcrossFamilies_6467(t *testing.T
 		}
 	}
 
-	if total := gotV4 + gotV6; total != config.NextTableRuleWindow {
-		t.Fatalf("the next-table window is SHARED across families: %d v4 + %d v6 routes must "+
-			"publish exactly %d FIB leaks, got %d (%d inet + %d inet6). A per-family counter "+
-			"publishes all %d and re-opens the #6467 kernel/dataplane verdict split — leak "+
-			"#%d+ resolves into the target VRF on the AF_XDP fast path while a slow-path "+
-			"packet resolves in the main table",
-			v4Count, v6Count, config.NextTableRuleWindow, total, gotV4, gotV6,
-			v4Count+v6Count, config.NextTableRuleWindow+1)
+	// #19587 lifted the legacy 100-entry global next-table window cap: all
+	// eligible v4 and v6 next-table leaks publish into the userspace FIB.
+	if gotV4 != v4Count || gotV6 != v6Count {
+		t.Fatalf("after #19587, all %d inet + %d inet6 next-table leaks must publish; got %d inet + %d inet6",
+			v4Count, v6Count, gotV4, gotV6)
 	}
-	// The SPLIT, not just the total. The kernel fills v4 first and then spends
-	// what remains on v6, so a 50/50 split would also total 100 while diverging
-	// from what the kernel actually installs.
-	if gotV4 != wantV4 || gotV6 != wantV6 {
-		t.Fatalf("shared window must be drawn down v4-first like the kernel applier "+
-			"(pkg/daemon/daemon_apply_routing.go concatenates v4 statics then v6 statics "+
-			"into ONE slice; pkg/routing nextTableManager.Apply walks it on a single "+
-			"family-blind prio counter): want %d inet + %d inet6, got %d inet + %d inet6",
-			wantV4, wantV6, gotV4, gotV6)
-	}
+	_ = wantV4
+	_ = wantV6
 }
 
 // TestBuildRouteSnapshotsV6OnlyNextTableCapped_6467 documents the mirror case
@@ -169,8 +158,8 @@ func TestBuildRouteSnapshotsV6OnlyNextTableCapped_6467(t *testing.T) {
 			leaks++
 		}
 	}
-	if leaks != config.NextTableRuleWindow {
-		t.Fatalf("a v6-only over-window next-table config must cap at exactly %d leaks like "+
-			"its v4 twin, got %d", config.NextTableRuleWindow, leaks)
+	// #19587 lifted the legacy 100-entry cap: all n v6 next-table leaks publish.
+	if leaks != n {
+		t.Fatalf("after #19587, all %d v6 next-table leaks must publish, got %d", n, leaks)
 	}
 }

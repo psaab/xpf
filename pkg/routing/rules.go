@@ -204,11 +204,10 @@ func (n *nextTableManager) Apply(routes []*config.StaticRoute, instances []*conf
 		return errors.Join(errs...)
 	}
 
-	// Admission counts rule slots reserved by each eligible leak. It is
-	// independent of rule priority and install/rollback outcome.
-	admitted := 0
+	// #19587 lifted the legacy 100-slot global next-table cap in lockstep with
+	// config validation and userspace FIB publication.
 	var installedLeakRoutes []*config.StaticRoute
-	for i, sr := range routes {
+	for _, sr := range routes {
 		if sr == nil || sr.NoInstall || sr.NextTable == "" {
 			continue
 		}
@@ -232,44 +231,6 @@ func (n *nextTableManager) Apply(routes []*config.StaticRoute, instances []*conf
 		}
 		priority := config.RouteLeakNextTableLookupPriority(prefixLength, addressBits)
 		shadowPriority := config.RouteLeakNextTableShadowPriority(prefixLength, addressBits)
-
-		// The cap limits admitted rule entries; the prefix-derived priority
-		// remains within the shared next-table/rib-group range. Admission is
-		// leak-atomic so every ingress interface shares the same verdict.
-		if admitted+len(ingressIfaces) > maxNextTableRules {
-			// Count only ELIGIBLE routes past the cap — those the applier WOULD
-			// have installed (known instance + parseable CIDR). An
-			// unknown-instance or unparseable route is skipped above (no
-			// reservation), so it never consumes an admission-cap slot and is not a
-			// "dropped leak"; the
-			// tableIDs + net.ParseCIDR gates here mirror the per-route eligibility
-			// checks at the top of this loop so the "N not leaked" count is
-			// accurate rather than inflated by routes that would never install
-			// (#6467).
-			dropped := 0
-			for _, rem := range routes[i:] {
-				if rem == nil || rem.NextTable == "" {
-					continue
-				}
-				if _, ok := tableIDs[rem.NextTable]; !ok {
-					continue
-				}
-				if _, _, err := net.ParseCIDR(rem.Destination); err != nil {
-					continue
-				}
-				dropped++
-			}
-			errs = append(errs, fmt.Errorf(
-				"next-table rule limit (%d admission slots) reached; %d next-table route(s) beyond "+
-					"the limit are not leaked — each leak costs one slot per default-instance "+
-					"ingress interface (%d here) and installs a two-rule sequence, so reduce "+
-					"the number of next-table routes",
-				maxNextTableRules, dropped, len(ingressIfaces)))
-			break
-		}
-		// The reservation is consumed here, before the install attempt, so a
-		// later fault/rollback cannot admit a further leak past it (GPT-1).
-		admitted += len(ingressIfaces)
 
 		// Install the unreachable shadow before the lookup. If a target-table
 		// miss occurs during reconciliation, the shadow already fails closed
@@ -436,7 +397,6 @@ func nextTableAdmittedRoutes(
 	if ingressCount <= 0 {
 		return nil
 	}
-	admitted := 0
 	var out []*config.StaticRoute
 	for _, route := range routes {
 		if route == nil || route.NoInstall || route.NextTable == "" {
@@ -448,10 +408,6 @@ func nextTableAdmittedRoutes(
 		if _, _, err := net.ParseCIDR(route.Destination); err != nil {
 			continue
 		}
-		if admitted+ingressCount > maxNextTableRules {
-			break
-		}
-		admitted += ingressCount
 		out = append(out, route)
 	}
 	return out

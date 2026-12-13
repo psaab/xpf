@@ -60,10 +60,12 @@ const (
 	mapNameUserspaceHostScreen      = "userspace_host_screen"
 	// userspace_ingress_ifaces is a bitset: bit 0 marks a live adjudicated
 	// ingress, bit 1 marks VID 0 as unowned on a tagged-only bind, and bit 2
-	// (#19575) marks a bridge-domain member port steered into AF_XDP for L2/IRB.
+	// (#19575) marks a bridge-domain member port steered into AF_XDP for L2/IRB,
+	// and bit 3 (#19587) enables stacked IEEE 802.1ad QinQ tag unwrapping.
 	userspaceIngressIfaceFlagAdjudicated  uint8 = 1
 	userspaceIngressIfaceFlagTaggedOnly   uint8 = 2
 	userspaceIngressIfaceFlagBridgeDomain uint8 = 4
+	userspaceIngressIfaceFlagQinQEnabled  uint8 = 8
 	// Bit 7 in userspace_ingress_ifaces_fast marks an entry populated by Go
 	// (0x00 = uninitialized, fall back to the sparse HashMap).
 	userspaceIngressIfaceFastValid      uint8  = 0x80

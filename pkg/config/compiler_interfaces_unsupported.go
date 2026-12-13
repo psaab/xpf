@@ -1272,6 +1272,13 @@ func packedUnitTailHasMac(keys []string) bool {
 // carry no mac stanza, and a value spelling "mac" is never a node name.
 func unitHasMACDescendant(unit *Node) bool {
 	for _, c := range unit.Children {
+		// #19587: static ARP (`arp <ip> mac <mac>`) and static ND
+		// (`neighbor <ip> mac <mac>`) under family inet/inet6 address use
+		// `mac` for the peer neighbor's link-layer address, not an interface
+		// MAC override.
+		if c.Name() == "arp" || c.Name() == "neighbor" {
+			continue
+		}
 		if c.Name() == "mac" || unitHasMACDescendant(c) {
 			return true
 		}

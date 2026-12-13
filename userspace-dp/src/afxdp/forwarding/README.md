@@ -35,6 +35,7 @@ code-motion — functions moved verbatim, visibility preserved
 | `local_delivery.rs` | Host-local delivery session caching on session-miss (`should_cache_local_delivery_session_on_miss`, `install_helper_local_session_on_miss`, `ingress_interface_local_resolution*`, the `LOCAL_DELIVERY_IFINDEX0` counter). |
 | `tunnel.rs` | Tunnel outer-header forwarding resolution (`resolve_tunnel_outer`, `resolve_tunnel_forwarding_resolution`, `outer_neighbor_ifindex`) and neighbor-entry lookup (`lookup_neighbor_entry`). |
 | `host_inbound.rs` | #3070 host-inbound-traffic admission: classifies a zone's Junos `system-services` / `protocols` tokens into a `ZoneHostInbound` set and provides `host_inbound_admits` for the local-delivery path. |
+| `wcmp.rs` | #19587 static WCMP weighted ECMP bucket-table builder and consistent flow-hash next-hop selector (`build_wcmp_buckets_v4`, `build_wcmp_buckets_v6`, `select_route_next_hop_with_buckets`). |
 | `tests.rs` | Co-located unit tests covering classify, FIB lookup, multi-table next-table leaking. |
 
 ## Constants
@@ -47,7 +48,7 @@ code-motion — functions moved verbatim, visibility preserved
   allocate nothing on the per-new-flow FIB resolution path; only the
   rare per-VRF suffix rewrite (`<inst>.inet.0`↔`<inst>.inet6.0`) or a
   non-canonical passthrough owns a heap `String`.
-- `MAX_NEXT_TABLE_DEPTH = 8` — bounded recursion across `next-table`
+- `MAX_NEXT_TABLE_DEPTH = 4` — bounded recursion across `next-table`
   chains to keep a misconfigured loop from running forever.
 - **Reject routes are terminal (#15098).** `RouteEntryV*.reject` (stored
   by `forwarding_build/fib.rs` since #13949) is honoured by

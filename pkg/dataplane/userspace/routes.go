@@ -144,7 +144,6 @@ func configNextTableRulePriorities(cfg *config.Config, exclusions map[*config.St
 	}
 	ordered = append(ordered, v6...)
 
-	admitted := 0
 	for _, route := range ordered {
 		if route == nil || route.NextTable == "" || exclusions[route] != "" {
 			continue
@@ -153,14 +152,10 @@ func configNextTableRulePriorities(cfg *config.Config, exclusions map[*config.St
 		if err != nil || dst == nil {
 			continue
 		}
-		if admitted+ingress > config.NextTableRuleWindow {
-			break
-		}
 		prefixLength, addressBits := dst.Mask.Size()
 
 		out[route] = uint32(config.RouteLeakNextTableLookupPriority(
 			prefixLength, addressBits))
-		admitted += ingress
 	}
 	return out
 }
@@ -458,18 +453,7 @@ func buildRouteSnapshotsWithRGPrimary(cfg *config.Config, interfaces []Interface
 			// support this per-route metric, so its static output stays unchanged.
 			haveNextHops := false
 			for _, tier := range config.StaticRouteNextHopTiers(route) {
-				nextHops := make([]string, 0, len(tier.NextHops))
-				for _, nh := range tier.NextHops {
-					nhIf := staticNHIfaces.resolve(nh.Interface)
-					switch {
-					case nh.Address != "" && nhIf != "":
-						nextHops = append(nextHops, nh.Address+"@"+nhIf)
-					case nh.Address != "":
-						nextHops = append(nextHops, nh.Address)
-					case nhIf != "":
-						nextHops = append(nextHops, "@"+nhIf)
-					}
-				}
+				nextHops, weights := buildStaticTierNextHopsAndWeights(tier, staticNHIfaces)
 				if len(nextHops) == 0 {
 					continue
 				}
@@ -478,6 +462,7 @@ func buildRouteSnapshotsWithRGPrimary(cfg *config.Config, interfaces []Interface
 				snap.Preference = coerceWireStaticRoutePreference("route.preference", tier.Preference, false)
 				snap.metricTierOrder = tier.Metric
 				snap.NextHops = nextHops
+				snap.NextHopWeights = weights
 				addConfigSnapshot(snap)
 				haveNextHops = true
 			}

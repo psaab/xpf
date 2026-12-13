@@ -261,7 +261,6 @@ var dupConservationSkipped8436 = []string{
 	"routing-options generate route",
 	"routing-options rib",
 	"routing-options rib xpfname static route xpfname next-hop",
-	"routing-options static route xpfname next-hop",
 	"security address-book global address-set",
 	"security dynamic-address address-name",
 	"security dynamic-address feed-server xpfname feed-name",

@@ -84,7 +84,7 @@ fn gre_decap_refuses_ipv6_outer_ah_sighted_gre_14652() {
             panic!("#14652: stage_native_gre_decap must not decap AH-sighted GRE")
         }
         GreDecapStage::Buffered => panic!("#14652: AH frame is not a fragment; must not buffer"),
-        GreDecapStage::FilterDropped => panic!("#14652: AH frame must fall through, not filter-drop"),
+        GreDecapStage::FilterDropped | GreDecapStage::SeqDropped => panic!("#14652: AH frame must fall through, not filter-drop"),
     }
     // Stage control: plain v6 GRE still decaps at stage level.
     let plain_meta = gre_to_self_outer_meta_v6(0, plain.len());

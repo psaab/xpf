@@ -53,17 +53,25 @@ func TestBuildRouteSnapshotsDropsPerInstanceNextTable_5830(t *testing.T) {
 		t.Fatalf("buildRouteSnapshots: %v", err)
 	}
 
+	// #19587: generalized per-instance next-table routes with defined targets
+	// are now published into the instance's FIB table alongside ordinary routes.
 	sawForwarding := false
+	sawV4Leak := false
+	sawV6Leak := false
 	for _, r := range routes {
-		if r.NextTable != "" {
-			t.Fatalf("no per-instance next-table must be published, got %+v", r)
+		if r.Table == "leaker.inet.0" && r.Destination == "10.0.0.0/8" && r.NextTable == "target" && r.NextTableRoute {
+			sawV4Leak = true
+		}
+		if r.Table == "leaker.inet6.0" && r.Destination == "2001:db8::/32" && r.NextTable == "target" && r.NextTableRoute {
+			sawV6Leak = true
 		}
 		if r.Table == "leaker.inet.0" && r.Destination == "192.0.2.0/24" {
 			sawForwarding = true
 		}
 	}
-	if !sawForwarding {
-		t.Fatal("a per-instance FORWARDING route must still be published; the fix must drop only next-table, not the whole instance route set")
+	if !sawForwarding || !sawV4Leak || !sawV6Leak {
+		t.Fatalf("expected forwarding + v4/v6 per-instance next-table routes (#19587): fwd=%v v4=%v v6=%v routes=%+v",
+			sawForwarding, sawV4Leak, sawV6Leak, routes)
 	}
 }
 

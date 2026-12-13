@@ -26,7 +26,7 @@ pub(in crate::afxdp) const DEFAULT_V4_TABLE: &str = "inet.0";
 
 pub(in crate::afxdp) const DEFAULT_V6_TABLE: &str = "inet6.0";
 
-const MAX_NEXT_TABLE_DEPTH: usize = 8;
+const MAX_NEXT_TABLE_DEPTH: usize = 4;
 
 pub(in crate::afxdp) fn classify_metadata(
     meta: UserspaceDpMeta,
@@ -1228,7 +1228,7 @@ fn lookup_forwarding_resolution_v4_inner(
     ) {
         return selected_route_lookup_result(state, table, resolution);
     }
-    if depth >= MAX_NEXT_TABLE_DEPTH {
+    if depth > MAX_NEXT_TABLE_DEPTH {
         return no_route_lookup_result(ForwardingResolution {
             disposition: ForwardingDisposition::NextTableUnsupported,
             local_ifindex: 0,
@@ -1624,7 +1624,7 @@ fn lookup_forwarding_resolution_v6_inner(
     ) {
         return selected_route_lookup_result(state, table, resolution);
     }
-    if depth >= MAX_NEXT_TABLE_DEPTH {
+    if depth > MAX_NEXT_TABLE_DEPTH {
         return no_route_lookup_result(ForwardingResolution {
             disposition: ForwardingDisposition::NextTableUnsupported,
             local_ifindex: 0,
@@ -2163,7 +2163,7 @@ fn resolve_junos_next_table_v4(
                 ip,
                 next_table.as_ref(),
                 depth + 1,
-                false,
+                true,
                 true,
                 allow_tunnels,
                 ecmp_flow_hash,
@@ -2210,7 +2210,7 @@ fn resolve_junos_next_table_v6(
                 ip,
                 next_table.as_ref(),
                 depth + 1,
-                false,
+                true,
                 true,
                 allow_tunnels,
                 ecmp_flow_hash,
@@ -2820,7 +2820,7 @@ fn select_v4_route<'a>(
     let mut spread_hash = ecmp_flow_hash;
 
     if let Some(routes) = state.routes_v4.get(table) {
-        for route in routes {
+        for (route_idx, route) in routes.iter().enumerate() {
             let prefix_len = route.prefix.prefix_len();
             if matched_prefix_len.is_some_and(|best| prefix_len < best) {
                 break;
@@ -2864,8 +2864,13 @@ fn select_v4_route<'a>(
             }
 
             let hash = *spread_hash.get_or_insert_with(|| ecmp_hash_v4(ip));
-            let selected = select_route_next_hop_with_status(
+            let wcmp_buckets = route
+                .has_wcmp()
+                .then(|| state.parity.wcmp_v4_at(table, route_idx))
+                .flatten();
+            let selected = select_route_next_hop_with_buckets(
                 &route.next_hops,
+                wcmp_buckets,
                 hash,
                 ecmp_candidate_id_v4,
                 |nh| nh.weight,
@@ -2947,7 +2952,7 @@ fn select_v6_route<'a>(
     let mut spread_hash = ecmp_flow_hash;
 
     if let Some(routes) = state.routes_v6.get(table) {
-        for route in routes {
+        for (route_idx, route) in routes.iter().enumerate() {
             let prefix_len = route.prefix.prefix_len();
             if matched_prefix_len.is_some_and(|best| prefix_len < best) {
                 break;
@@ -2986,8 +2991,13 @@ fn select_v6_route<'a>(
             }
 
             let hash = *spread_hash.get_or_insert_with(|| ecmp_hash_v6(ip));
-            let selected = select_route_next_hop_with_status(
+            let wcmp_buckets = route
+                .has_wcmp()
+                .then(|| state.parity.wcmp_v6_at(table, route_idx))
+                .flatten();
+            let selected = select_route_next_hop_with_buckets(
                 &route.next_hops,
+                wcmp_buckets,
                 hash,
                 ecmp_candidate_id_v6,
                 |nh| nh.weight,
@@ -3075,7 +3085,7 @@ fn select_v6_route<'a>(
 /// reloads and workers so every worker maps the same input to the same
 /// weighted path (a flow's packets never split across paths). Not a
 /// security hash.
-fn ecmp_hash_bytes(seed: u64) -> u64 {
+pub(super) fn ecmp_hash_bytes(seed: u64) -> u64 {
     let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -3098,7 +3108,7 @@ fn ecmp_candidate_interface_id(identity: u64, interface_id: u64) -> u64 {
 /// Hash the complete family-specific next-hop tuple with explicit tags for
 /// address presence and field boundaries. Logical interface name replaces
 /// kernel ifindex so HA peers and renumbered nodes rank the same member.
-fn ecmp_candidate_id_v4(candidate: &RouteNextHopV4) -> u64 {
+pub(super) fn ecmp_candidate_id_v4(candidate: &RouteNextHopV4) -> u64 {
     let mut identity = ecmp_hash_bytes(0x7634_0000_0000_0000);
     identity = match candidate.next_hop {
         Some(ip) => ecmp_hash_bytes(
@@ -3112,7 +3122,7 @@ fn ecmp_candidate_id_v4(candidate: &RouteNextHopV4) -> u64 {
     )
 }
 
-fn ecmp_candidate_id_v6(candidate: &RouteNextHopV6) -> u64 {
+pub(super) fn ecmp_candidate_id_v6(candidate: &RouteNextHopV6) -> u64 {
     let mut identity = ecmp_hash_bytes(0x7636_0000_0000_0000);
     identity = match candidate.next_hop {
         Some(ip) => {
@@ -3270,7 +3280,7 @@ pub(in crate::afxdp) fn select_route_next_hop_weighted<'a, T: Copy>(
 /// cannot change the scores of survivors. If none are live, choose the best
 /// drivable candidate, falling back to the best overall only when none is
 /// drivable. The streaming scan uses constant stack space and never allocates.
-fn select_route_next_hop_with_status<'a, T: Copy>(
+pub(super) fn select_route_next_hop_with_status<'a, T: Copy>(
     candidates: &'a [T],
     flow_hash: u64,
     candidate_id: impl Fn(&T) -> u64,

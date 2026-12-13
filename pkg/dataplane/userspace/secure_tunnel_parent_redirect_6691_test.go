@@ -344,6 +344,19 @@ func TestExclusionClassesAgreeAcrossParentAndChild(t *testing.T) {
 			wantDisagree: false,
 		},
 		{
+			class: "lt name",
+			lines: []string{
+				"set interfaces lt-0/0/0 unit 7 encapsulation ethernet",
+				"set interfaces lt-0/0/0 unit 7 peer-unit 8",
+				"set interfaces lt-0/0/0 unit 8 encapsulation ethernet",
+				"set interfaces lt-0/0/0 unit 8 peer-unit 7",
+				"set security zones security-zone trust interfaces lt-0/0/0.7",
+			},
+			base:         "lt-0/0/0",
+			child:        "lt-0/0/0.7",
+			wantDisagree: false,
+		},
+		{
 			class: "SecureTunnel",
 			lines: []string{
 				"set security ipsec vpn V bind-interface st10",

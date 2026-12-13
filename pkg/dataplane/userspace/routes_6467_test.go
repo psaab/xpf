@@ -56,16 +56,9 @@ func TestBuildRouteSnapshotsCapsConfigStaticNextTableLeaks(t *testing.T) {
 			leaks++
 		}
 	}
-	if leaks > config.NextTableRuleWindow {
-		t.Fatalf("userspace FIB published %d config-static next-table leaks, exceeding "+
-			"the kernel cap of %d — leak #%d+ resolves into the target VRF on the fast "+
-			"path but the main table in the kernel (#6467)",
-			leaks, config.NextTableRuleWindow, config.NextTableRuleWindow+1)
-	}
-	// The cap must truncate at exactly the window, not drop everything.
-	if leaks != config.NextTableRuleWindow {
-		t.Fatalf("expected exactly %d next-table leaks at the cap, got %d",
-			config.NextTableRuleWindow, leaks)
+	// #19587 lifted the legacy 100-entry global next-table cap: all n leaks publish.
+	if leaks != n {
+		t.Fatalf("after #19587, all %d next-table leaks must publish, got %d", n, leaks)
 	}
 }
 
@@ -178,12 +171,9 @@ func TestBuildRouteSnapshotsFIBEligibilityMirrorsApplier(t *testing.T) {
 		t.Errorf("FIB published %d ghost next-table leaks (dangling instance) the "+
 			"kernel never installs — the FIB must mirror the applier's eligibility (#6467)", ghostLeaks)
 	}
-	// The ghosts consume NO window slot, so the full window of valid leaks is
-	// present (not squeezed out). N > window, so exactly the window's worth.
-	if validLeaks != config.NextTableRuleWindow {
-		t.Errorf("FIB published %d valid next-table leaks, want %d — dangling routes "+
-			"must not consume window slots and squeeze out valid leaks the kernel "+
-			"installs (#6467)", validLeaks, config.NextTableRuleWindow)
+	// #19587: ghosts are still skipped, and all valid leaks (>100) publish.
+	if validLeaks != valid {
+		t.Errorf("FIB published %d valid next-table leaks, want all %d (#19587)", validLeaks, valid)
 	}
 }
 

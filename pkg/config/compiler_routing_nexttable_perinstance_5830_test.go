@@ -22,20 +22,25 @@ import (
 // configs, so every reject assertion below fires RED.
 func TestPerInstanceNextTableRejected_5830(t *testing.T) {
 	t.Run("inet-defined-target", func(t *testing.T) {
-		// The target instance IS defined, but per-instance next-table is still
-		// unsupported (never programmed on kernel/FRR) so it must be rejected.
+		// #19587: generalized per-instance next-table with a defined target is
+		// now supported in userspace-dp (bounded to 4 hops, cycle-checked at commit).
 		tree := flatTreeFromSets(t,
 			"set routing-instances leaker instance-type virtual-router",
 			"set routing-instances target instance-type virtual-router",
 			"set routing-instances leaker routing-options static route 10.0.0.0/8 next-table target.inet.0",
 		)
-		_, err := CompileConfig(tree)
-		if err == nil {
-			t.Fatal("expected CompileConfig to reject a per-instance next-table (defined target)")
+		cfg, err := CompileConfig(tree)
+		if err != nil {
+			t.Fatalf("expected CompileConfig to accept per-instance next-table with defined target (#19587), got %v", err)
 		}
-		if !strings.Contains(err.Error(), "routing-instances leaker") ||
-			!strings.Contains(err.Error(), "not supported") {
-			t.Fatalf("error %q must name the offending instance and flag the unsupported disposition", err.Error())
+		var found bool
+		for _, ri := range cfg.RoutingInstances {
+			if ri.Name == "leaker" && len(ri.StaticRoutes) == 1 && ri.StaticRoutes[0].NextTable == "target" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("per-instance next-table route missing from compiled config")
 		}
 	})
 
@@ -80,25 +85,22 @@ func TestPerInstanceNextTableRejected_5830(t *testing.T) {
         }
     }
 }`)
-		mustRejectCompile(t, tree)
+		if _, err := CompileConfig(tree); err != nil {
+			t.Fatalf("hierarchical per-instance next-table with defined target must compile (#19587): %v", err)
+		}
 	})
 }
 
-// TestPerInstanceNextTableLenientDowngrade_5830 proves the tolerant load /
-// peer-sync path (CompileConfigLenient) does NOT brick on an already-persisted
-// or peer-synced legacy config carrying a per-instance next-table: it compiles
-// with a persistent WARNING instead (#1960 no-brick). The userspace snapshot
-// drops the route and the kernel/FRR plane never programmed it, so the config
-// boots inert.
 func TestPerInstanceNextTableLenientDowngrade_5830(t *testing.T) {
+	// #19587: valid per-instance next-table compiles cleanly; undefined target
+	// still downgrades to a warning on the tolerant path without bricking.
 	tree := flatTreeFromSets(t,
 		"set routing-instances leaker instance-type virtual-router",
-		"set routing-instances target instance-type virtual-router",
-		"set routing-instances leaker routing-options static route 10.0.0.0/8 next-table target.inet.0",
+		"set routing-instances leaker routing-options static route 10.0.0.0/8 next-table Nope.inet.0",
 	)
 	cfg, err := CompileConfigLenient(tree)
 	if err != nil {
-		t.Fatalf("tolerant load must NOT brick on a per-instance next-table, got %v", err)
+		t.Fatalf("tolerant load must NOT brick on an undefined per-instance next-table, got %v", err)
 	}
 	found := false
 	for _, w := range cfg.Warnings {

@@ -236,6 +236,7 @@ tunnel destination	interfaces/*/tunnel,interfaces/*/unit/tunnel
 tunnel keepalive-retry	interfaces/*/tunnel,interfaces/*/unit/tunnel
 tunnel key	interfaces/*/tunnel,interfaces/*/unit/tunnel
 tunnel mode	interfaces/*/tunnel,interfaces/*/unit/tunnel
+tunnel sequence-numbers	interfaces/*/tunnel,interfaces/*/unit/tunnel
 tunnel source	interfaces/*/tunnel,interfaces/*/unit/tunnel
 tunnel ttl	interfaces/*/tunnel,interfaces/*/unit/tunnel
 tunnel wireguard	interfaces/*/tunnel,interfaces/*/unit/tunnel

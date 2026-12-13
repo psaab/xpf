@@ -8,6 +8,7 @@ mod generated;
 mod headers;
 mod inspect;
 mod inner_l4;
+pub(in crate::afxdp) mod qinq;
 mod tcp;
 mod wg;
 

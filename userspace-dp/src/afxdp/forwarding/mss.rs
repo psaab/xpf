@@ -68,7 +68,9 @@ pub(in crate::afxdp) fn native_gre_inner_mtu(
         libc::AF_INET6 => 40usize,
         _ => return 0,
     };
-    let gre_header_len = 4usize + if endpoint.key != 0 { 4 } else { 0 };
+    let gre_header_len = 4usize
+        + if endpoint.key != 0 { 4 } else { 0 }
+        + if forwarding.parity.gre_seq_state(endpoint.id).is_some() { 4 } else { 0 };
     let physical_inner = transport_mtu
         .checked_sub(outer_ip_header_len + gre_header_len)
         .unwrap_or_default();

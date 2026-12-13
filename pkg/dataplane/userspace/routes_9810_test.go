@@ -46,8 +46,8 @@ func TestBuildRouteSnapshotsNextTableWindowCostsPerIngress_9810(t *testing.T) {
 			leaks++
 		}
 	}
-	if leaks != 25 {
-		t.Fatalf("FIB published %d leaks, want exactly the 25 the kernel installs "+
-			"(N=4, L=30 over the 100-slot window)", leaks)
+	// #19587 lifted the legacy 100-slot global next-table window cap: all 30 publish.
+	if leaks != 30 {
+		t.Fatalf("FIB published %d leaks, want all 30 after #19587 lifted the 100-slot cap", leaks)
 	}
 }

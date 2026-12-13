@@ -136,21 +136,19 @@ func TestNextTableWindowIsLeakAtomic_9420(t *testing.T) {
 		})
 	}
 
+	// #19587 lifted the legacy 100-entry cap: all 34 leaks × 3 interfaces
+	// (204 lookup and shadow rules) must install whole across every interface.
 	err := nt.Apply(routes, instances, iifs)
-	if err == nil {
-		t.Fatal("expected a degraded overflow error")
-	}
-	if !strings.Contains(err.Error(), "ingress interface") {
-		t.Errorf("the overflow error must name the per-interface multiplier so the "+
-			"operator can see why the effective leak capacity dropped, got %q", err)
+	if err != nil {
+		t.Fatalf("34 leaks × 3 interfaces must apply cleanly after #19587: %v", err)
 	}
 	got := ops.count(unix.AF_INET)
 	if got%len(iifs) != 0 {
-		t.Fatalf("truncation split a leak across interfaces: %d rules is not a "+
+		t.Fatalf("leak expansion split across interfaces: %d rules is not a "+
 			"multiple of %d", got, len(iifs))
 	}
-	if got != 198 {
-		t.Fatalf("expected 33 whole leaks (198 lookup and shadow rules), got %d", got)
+	if got != 34*len(iifs)*2 {
+		t.Fatalf("expected all 34 whole leaks (%d lookup and shadow rules), got %d", 34*len(iifs)*2, got)
 	}
 }
 

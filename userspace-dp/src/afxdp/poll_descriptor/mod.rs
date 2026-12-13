@@ -154,7 +154,7 @@ use super::poll_stages::{
     SynCookieAckOutcome, ike_host_inbound_gate_context_with_ambiguous,
     reinject_ipsec_passthrough, screen_zone_roles_with_logical,
     stage_classify_fabric_ingress_with_overlay, stage_ipsec_passthrough_check_with_scope,
-    stage_link_layer_classify, stage_native_gre_decap, stage_parse_flow_and_learn,
+    stage_link_layer_classify_with_logical, stage_native_gre_decap, stage_parse_flow_and_learn,
     stage_screen_check_with_roles, stage_screen_syn_cookie_ack_on_session_miss_with_ambiguous,
     stage_wg_decap,
 };
@@ -1191,6 +1191,14 @@ pub(super) fn poll_binding_process_descriptor_in_view(
     binding.scratch.scratch_rst_trigger_keeps.clear();
     let injected_addr = injected_desc.as_ref().map(|(desc, _)| desc.addr);
     binding.scratch.pmech_injected_replay_addrs.clear();
+    let loopback_descs = crate::afxdp::loopback_pair::stage_worker_loopback_descs(
+        &mut binding.tx_pipeline.free_tx_frames,
+        &mut binding.scratch.pmech_injected_replay_addrs,
+        area,
+        validation,
+        pass.held_pass,
+    );
+    let mut loopback_next = 0usize;
     let pmech_directory = crate::session::PMechSessionDirectory::global();
     // #18560: a held pass runs only the parked packets, under the view they
     // were stamped with. PMech replays wait for the next ordinary pass, which
@@ -1263,6 +1271,10 @@ pub(super) fn poll_binding_process_descriptor_in_view(
             replay_owned_frame = held.owned_frame;
             (held.desc, Some(held.meta), held.is_injected, true)
         } else if let Some((desc, meta)) = injected_desc.take() {
+            (desc, Some(meta), true, false)
+        } else if loopback_next < loopback_descs.len() {
+            let (desc, meta) = loopback_descs[loopback_next];
+            loopback_next += 1;
             (desc, Some(meta), true, false)
         } else if rx_batch_idx < rx_batch_len
             || (rx_batch_len > 0 && {
@@ -1495,18 +1507,47 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // here before that scope can consume the parent's fallback.
                 // #10597: injected WG records arrive post-decap with logical
                 // ingress; the native link-layer guards below are bypassed.
+                // #10597 G5 applies ONLY to WG-uncovered local-only injected
+                // frames, NOT to paired virtual loopback (`lt-*`) inter-VRF
+                // transit frames (#19587).
+                let is_wg_local_only_injected = is_injected
+                    && (meta.meta_flags
+                        & crate::afxdp::loopback_pair::LOOPBACK_REINJECT_INGRESS_FLAG)
+                        == 0;
+                let (qinq_has_inner, qinq_logical_override) = if !is_injected
+                    && bvi_ingress_ifindex.is_none()
+                    && !worker_ctx.forwarding.parity.qinq_to_logical.is_empty()
+                {
+                    match crate::afxdp::frame::qinq::parse_ethernet_tags(pre_decap_frame) {
+                        Some(tags) if tags.inner_vlan_id > 0 => (
+                            true,
+                            worker_ctx.forwarding.parity.resolve_qinq_logical(
+                                meta.ingress_ifindex as i32,
+                                tags.outer_vlan_id,
+                                tags.inner_vlan_id,
+                            ),
+                        ),
+                        _ => (false, None),
+                    }
+                } else {
+                    (false, None)
+                };
+                if qinq_has_inner && qinq_logical_override.is_none() {
+                    telemetry.counters.cold().unknown_vlan_dropped += 1;
+                    binding.scratch.scratch_recycle.push(desc.addr);
+                    continue;
+                }
                 let native_ingress_memo = if !is_injected && bvi_ingress_ifindex.is_none() {
-                    Some(ingress_memo.resolve(
+                    Some(ingress_memo.resolve_with_logical(
                         worker_ctx.forwarding,
                         meta.ingress_ifindex as i32,
                         meta.ingress_vlan_id,
+                        qinq_logical_override,
                     ))
                 } else {
                     None
                 };
-                if let Some(memo) = native_ingress_memo
-                    && memo.unknown_vlan
-                {
+                if native_ingress_memo.is_some_and(|memo| memo.unknown_vlan) {
                     telemetry.counters.cold().unknown_vlan_dropped += 1;
                     binding.scratch.scratch_recycle.push(desc.addr);
                     continue;
@@ -1542,9 +1583,10 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // transiting; NDP NA learns and falls through.
                 if !is_injected
                     && matches!(
-                        stage_link_layer_classify(
+                        stage_link_layer_classify_with_logical(
                             pre_decap_frame,
                             meta,
+                            logical_ingress_ifindex,
                             now_ns,
                             &mut binding.neigh_program_limiter,
                             worker_ctx,
@@ -1605,10 +1647,11 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // tunnel parsing; gates below apply only while the packet
                 // still has its native, non-owned frame.
                 let l2_group_unicast_ip = !is_injected
-                    && crate::afxdp::forwarding::ingress_l2_group_unicast_ip(
+                    && crate::afxdp::forwarding::ingress_l2_group_unicast_ip_with_logical(
                         worker_ctx.forwarding,
                         pre_decap_frame,
                         meta,
+                        logical_ingress_ifindex,
                     );
                 // #946 Phase 1 stage 6: native GRE decap. Caller
                 // binds the active slice locally; helper does NOT
@@ -1679,7 +1722,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             (m, Some(f), false)
                         }
                         crate::afxdp::poll_stages::GreDecapStage::NotGre(m) => (m, None, false),
-                        crate::afxdp::poll_stages::GreDecapStage::FilterDropped => {
+                        crate::afxdp::poll_stages::GreDecapStage::FilterDropped
+                        | crate::afxdp::poll_stages::GreDecapStage::SeqDropped => {
                             (meta, None, true)
                         }
                         crate::afxdp::poll_stages::GreDecapStage::Buffered => {
@@ -3661,7 +3705,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             telemetry.counters.record_transit_l2_group_drop();
                             continue;
                         }
-                        if is_injected
+                        if is_wg_local_only_injected
                             && resolved.decision.resolution.disposition
                                 != ForwardingDisposition::LocalDelivery
                         {
@@ -7084,7 +7128,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // allows addresses owned by lo0/management/another
                         // interface; the earlier ingress-interface helpers
                         // were only advisory and are not sufficient here.
-                        if is_injected
+                        if is_wg_local_only_injected
                             && decision.resolution.disposition
                                 != ForwardingDisposition::LocalDelivery
                         {
@@ -10455,7 +10499,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     // installed by a native first fragment with matching L3
                     // identity; inheriting its transit decision would bypass
                     // the flow-backed gates above.
-                    if is_injected
+                    if is_wg_local_only_injected
                         && hit.resolution.disposition != ForwardingDisposition::LocalDelivery
                     {
                         crate::afxdp::wg_uncovered_forward::WG_UNCOVERED_NONLOCAL_TOTAL
@@ -10680,7 +10724,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 policy_src_ip,
                                 policy_icmp,
                             } => {
-                                if is_injected {
+                                if is_wg_local_only_injected {
                                     crate::afxdp::wg_uncovered_forward::WG_UNCOVERED_NONLOCAL_TOTAL
                                         .fetch_add(1, Ordering::Relaxed);
                                     binding.scratch.scratch_forwards.pop();
@@ -10851,7 +10895,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 policy_src_ip,
                                 policy_icmp,
                             } => {
-                                if is_injected {
+                                if is_wg_local_only_injected {
                                     crate::afxdp::wg_uncovered_forward::WG_UNCOVERED_NONLOCAL_TOTAL
                                         .fetch_add(1, Ordering::Relaxed);
                                     binding.scratch.scratch_forwards.pop();
@@ -11165,7 +11209,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     // resolution as the flow-backed arms. Placed before
                     // policy so a non-local record drops as nonlocal
                     // without adjudication it can never use.
-                    if is_injected
+                    if is_wg_local_only_injected
                         && final_resolution.disposition != ForwardingDisposition::LocalDelivery
                     {
                         crate::afxdp::wg_uncovered_forward::WG_UNCOVERED_NONLOCAL_TOTAL

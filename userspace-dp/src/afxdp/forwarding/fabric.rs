@@ -292,6 +292,22 @@ pub(in crate::afxdp) fn ingress_l2_group_unicast_ip(
     frame: &[u8],
     ingress_meta: UserspaceDpMeta,
 ) -> bool {
+    let logical_ifindex = super::resolve_ingress_logical_ifindex(
+        forwarding,
+        ingress_meta.ingress_ifindex as i32,
+        ingress_meta.ingress_vlan_id,
+    )
+    .unwrap_or(ingress_meta.ingress_ifindex as i32);
+    ingress_l2_group_unicast_ip_with_logical(forwarding, frame, ingress_meta, logical_ifindex)
+}
+
+#[inline]
+pub(in crate::afxdp) fn ingress_l2_group_unicast_ip_with_logical(
+    forwarding: &ForwardingState,
+    frame: &[u8],
+    ingress_meta: UserspaceDpMeta,
+    logical_ifindex: i32,
+) -> bool {
     let Some(dst_mac) = frame
         .get(..6)
         .and_then(|dst| <&[u8; 6]>::try_from(dst).ok())
@@ -308,15 +324,12 @@ pub(in crate::afxdp) fn ingress_l2_group_unicast_ip(
     };
     match dst_ip {
         IpAddr::V4(dst) => {
-            // #14654: a directed broadcast is only this property in the
-            // ingress routing domain; the same address may be a unicast
-            // host in another domain sharing the egress segment.
-            let domain = super::ingress_routing_domain(
-                forwarding,
-                ingress_meta.ingress_ifindex as i32,
-                ingress_meta.ingress_vlan_id,
-                None,
-            );
+            // #14654/#19587: a directed broadcast is only this property in the
+            // ingress routing domain of the resolved logical interface (including
+            // QinQ logical units); the same address may be a unicast host in
+            // another domain sharing the egress segment.
+            let domain =
+                super::ingress_routing_domain_with_logical(forwarding, logical_ifindex, None);
             !dst.is_unspecified()
                 && !dst.is_multicast()
                 && !dst.is_broadcast()

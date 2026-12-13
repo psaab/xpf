@@ -296,7 +296,7 @@ fn hash_update(hasher: &mut Sha256, input: &str) {
 /// Only the `secure_tunnel` arm carries a decision this plane cannot re-derive,
 /// which is why it is shipped rather than computed here (round 5).
 pub(crate) fn userspace_unbindable_netdev(iface: &InterfaceSnapshot) -> bool {
-    if iface.tunnel {
+    if iface.tunnel || iface.peer_ifindex > 0 {
         return true;
     }
     let base = iface.name.split('.').next().unwrap_or(iface.name.as_str());
@@ -305,6 +305,7 @@ pub(crate) fn userspace_unbindable_netdev(iface: &InterfaceSnapshot) -> bool {
         || base.starts_with("fab")
         || base == "lo0"
         || base == "irb"
+        || base.starts_with("lt-")
     {
         return true;
     }

@@ -176,13 +176,33 @@ var schemaInterfaces = &schemaNode{desc: "Interface configuration", wildcard: &s
 		// (validateVLANMapAST, compiler_interfaces_vlanmap.go) rather than
 		// advertised and silently dropped.
 		"inner-vlan-id": {
-			desc:          "Inner VLAN ID (QinQ; NOT enforced — rejected at commit, #2354)",
+			desc:          "Inner VLAN ID (802.1ad QinQ C-TAG)",
 			args:          1,
 			placeholder:   "<number>",
 			valueType:     ValueInteger,
-			valueDesc:     "Inner (QinQ) 802.1Q VLAN ID (0..4094) — stacked-VLAN transit not enforced (#2354, canonical digits)",
+			valueDesc:     "Inner (QinQ) 802.1Q C-TAG VLAN ID (0..4094, canonical digits)",
 			valueExamples: []string{"100"},
 			validator:     validateInterfaceNumeric9899(0, 4094),
+			children:      nil,
+		},
+		"peer-unit": {
+			desc:          "Logical-tunnel (lt-*) peer unit number",
+			args:          1,
+			placeholder:   "<unit>",
+			valueType:     ValueInteger,
+			valueDesc:     "Peer logical unit number on the same lt-* interface (0..16385)",
+			valueExamples: []string{"1", "2"},
+			validator:     validateInterfaceNumeric9899(0, 16385),
+			children:      nil,
+		},
+		"encapsulation": {
+			desc:          "Unit-level link encapsulation (e.g. ethernet for lt-*)",
+			args:          1,
+			placeholder:   "<encapsulation>",
+			valueType:     ValueEnumOf,
+			valueDesc:     "Logical unit encapsulation (ethernet | vlan | frame-relay)",
+			valueExamples: []string{"ethernet"},
+			validator:     ValidateEnum([]string{"ethernet", "vlan", "frame-relay"}),
 			children:      nil,
 		},
 		"tunnel": {desc: "Tunnel parameters", packedStatements: true, children: tunnelSchemaChildren()},
@@ -229,6 +249,7 @@ var schemaInterfaces = &schemaNode{desc: "Interface configuration", wildcard: &s
 					children: map[string]*schemaNode{
 						"primary":    {desc: "Primary address", children: nil},
 						"preferred":  {desc: "Preferred address", children: nil},
+						"arp":        staticNeighborSchemaNode(false),
 						"vrrp-group": vrrpGroupSchemaNode(false),
 					},
 				},
@@ -287,6 +308,7 @@ var schemaInterfaces = &schemaNode{desc: "Interface configuration", wildcard: &s
 					children: map[string]*schemaNode{
 						"primary":    {desc: "Primary address", children: nil},
 						"preferred":  {desc: "Preferred address", children: nil},
+						"neighbor":   staticNeighborSchemaNode(true),
 						"vrrp-group": vrrpGroupSchemaNode(true),
 						// #15199 (A05-07): Junos spells the IPv6 group
 						// `vrrp-inet6-group <id> { virtual-inet6-address ...; }`.
@@ -675,6 +697,10 @@ func tunnelSchemaChildren() map[string]*schemaNode {
 		},
 		"clear-dont-fragment-bit": {
 			desc:     "Clear the GRE outer IPv4 Don't Fragment bit (default: copy inner DF)",
+			children: nil,
+		},
+		"sequence-numbers": {
+			desc:     "Enable RFC 2890 GRE sequence numbers on encap and decap validation",
 			children: nil,
 		},
 		"keepalive": {

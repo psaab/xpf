@@ -199,6 +199,7 @@ pub(super) fn poll_binding(
         && binding.xsk.rx.available() == 0
         && binding.view_held.is_empty()
         && injected_packet.is_none()
+        && !crate::afxdp::loopback_pair::has_worker_loopback_reinject()
         && binding.pending_pmech_reverse.is_empty()
     {
         if cfg!(feature = "debug-log") {
@@ -306,6 +307,7 @@ pub(super) fn poll_binding(
         if available == 0
             && !held_pass
             && injected_packet.is_none()
+            && !crate::afxdp::loopback_pair::has_worker_loopback_reinject()
             && binding.pending_pmech_reverse.is_empty()
         {
             binding.telemetry.dbg_rx_empty += 1;
@@ -559,6 +561,7 @@ pub(super) fn poll_binding(
                 worker_id,
                 worker_commands_by_id,
                 Some(dynamic_neighbors),
+                Some(forwarding_active_rgs),
             );
             binding.scratch.scratch_post_recycles = scratch_post_recycles;
         }

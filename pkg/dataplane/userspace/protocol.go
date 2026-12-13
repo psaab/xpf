@@ -585,7 +585,11 @@ const (
 	//
 	// v87 -> v88 (#19581): SourceNATRuleSnapshot carries pool_exclude_addresses,
 	// pool_routing_instance, port_overloading_factor, and dynamic PBA params.
-	ProtocolVersion = 88
+	//
+	// v88 -> v89 (#19587): adds InterfaceSnapshot.{InnerVLANID,OuterTPID,PeerIfindex,PeerInterface}
+	// for IEEE 802.1ad QinQ and paired virtual loopback (`lt-*`) interfaces, plus
+	// TunnelEndpointSnapshot.SequenceNumbers for RFC 2890 GRE sequence numbers.
+	ProtocolVersion = 89
 
 	// MinProtocolMultiZoneScopedPolicy is the FIRST snapshot protocol version
 	// that can represent a multi-zone scoped global policy — the plural
@@ -1623,6 +1627,12 @@ type InterfaceSnapshot struct {
 	LogicalOnly   bool `json:"logical_only,omitempty"`
 	RXQueues      int  `json:"rx_queues,omitempty"`
 	VLANID        int  `json:"vlan_id,omitempty"`
+	// #19587: 802.1ad QinQ inner C-TAG VID and outer S-TAG TPID (0x88a8 default).
+	InnerVLANID int    `json:"inner_vlan_id,omitempty"`
+	OuterTPID   uint16 `json:"outer_tpid,omitempty"`
+	// #19587: paired virtual loopback / logical tunnel (`lt-*`) peer identity.
+	PeerIfindex   int    `json:"peer_ifindex,omitempty"`
+	PeerInterface string `json:"peer_interface,omitempty"`
 	// NativeVLANID identifies the tagged unit that receives untagged frames
 	// on this base interface (#11434). Zero means no native VLAN; only base
 	// interface rows carry this field.

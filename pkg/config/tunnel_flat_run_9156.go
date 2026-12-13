@@ -157,6 +157,8 @@ func applyTunnelProps17236(tc *TunnelConfig, nodes []*Node, where string, suffix
 				parseTunnelWireguard(tc, prop)
 			case "clear-dont-fragment-bit":
 				tc.ClearDontFragmentBit = true
+			case "sequence-numbers":
+				tc.SequenceNumbers = true
 			}
 		}
 	}

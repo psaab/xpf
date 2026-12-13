@@ -88,9 +88,12 @@ import (
 // stacked-VLAN. invalid holds a `vlan-tags` statement that is neither the
 // supported `outer <vid>` form nor an inner spelling (#16433).
 type qinqUnitStack struct {
-	outer   []string // vlan-id / vlan-tags outer statements
-	inner   []string // inner-vlan-id / vlan-tags inner statements
-	invalid []string // #16433: malformed `vlan-tags` statements
+	outer           []string // vlan-id / vlan-tags outer statements
+	inner           []string // inner-vlan-id / vlan-tags inner statements
+	invalid         []string // #16433: malformed `vlan-tags` statements
+	invalidInner    bool     // sticky invalid inner tag / inner-range / inner VID 0
+	outerZero       bool     // outer tag had VID 0 (untagged sentinel; illegal with inner)
+	missingFlexible bool     // stacked QinQ requires flexible-vlan-tagging on parent
 }
 
 // qinqFinding records one (interface, unit) whose canonical stack carries
@@ -105,25 +108,21 @@ type qinqFinding struct {
 // interface, unit, and the contributing inner (and any outer) statements so
 // a stack split across two statements or spellings is fully attributable.
 func (f qinqFinding) message() string {
-	// #16433 precedence: an inner spelling is the QinQ defect even when
-	// the same statement also carries a malformed token.
-	if len(f.stack.inner) > 0 {
-		var b strings.Builder
-		fmt.Fprintf(&b, "interfaces %s unit %s: unsupported QinQ / stacked-VLAN stack — inner (second) tag `%s`",
-			f.iface, f.unit, strings.Join(f.stack.inner, "`, `"))
-		if len(f.stack.outer) > 0 {
-			fmt.Fprintf(&b, " over outer tag `%s`", strings.Join(f.stack.outer, "`, `"))
-		}
-		b.WriteString(" is not enforced by the AF_XDP dataplane (parse_l2 unwinds a single " +
-			"VLAN tag; a double-tagged 802.1ad S-tag + 802.1Q C-tag frame falls to the kernel " +
-			"forwarding path and is never firewalled). Single 802.1Q tagging via `vlan-id` is " +
-			"supported — remove the inner tag (#2354, #5879)")
-		return b.String()
+	if len(f.stack.invalid) > 0 {
+		return fmt.Sprintf("interfaces %s unit %s: unsupported `vlan-tags` statement `%s` — "+
+			"only `vlan-tags outer [tpid.]<vid>` and `vlan-tags outer [tpid.]<vid> inner [0x8100.]<vid>` "+
+			"are supported; remove unsupported extra/invalid token(s) (#16433, #19587)",
+			f.iface, f.unit, strings.Join(f.stack.invalid, "`, `"))
 	}
-	return fmt.Sprintf("interfaces %s unit %s: unsupported `vlan-tags` statement `%s` — "+
-		"only `vlan-tags outer <vid>` (a single 802.1Q tag) is supported; remove the extra token(s) "+
-		"or configure `vlan-id <vid>` instead (#16433)",
-		f.iface, f.unit, strings.Join(f.stack.invalid, "`, `"))
+	if f.stack.missingFlexible {
+		return fmt.Sprintf("interfaces %s unit %s: invalid QinQ stack `%s` — "+
+			"stacked 802.1ad QinQ requires `flexible-vlan-tagging` on parent interface %s (#2354, #5879, #19587)",
+			f.iface, f.unit, strings.Join(f.stack.inner, "`, `"), f.iface)
+	}
+	return fmt.Sprintf("interfaces %s unit %s: invalid QinQ stack `%s` — "+
+		"requires a valid outer VLAN tag (1..4094) and a single inner VLAN tag (1..4094); "+
+		"inner-only tags, outer VID 0 with inner tag, inner ranges/lists, and inner VID 0 are unsupported (#2354, #5879, #19587)",
+		f.iface, f.unit, strings.Join(f.stack.inner, "`, `"))
 }
 
 // vlanTagsHasToken reports whether a `vlan-tags` node carries the given
@@ -241,25 +240,63 @@ func unitVLANStack(unit *Node) qinqUnitStack {
 			switch c.Keys[0] {
 			case "vlan-id":
 				if !inVLANMap {
+					if _, vid, err := parseTPIDVlanToken(nodeVal(c), false); err == nil && vid == 0 {
+						st.outerZero = true
+					}
 					st.outer = append(st.outer, renderVLANStmt(c))
 				}
 			case "inner-vlan-id":
 				if !inVLANMap {
+					if _, vid, err := parseTPIDVlanToken(nodeVal(c), true); err != nil || vid == 0 {
+						st.invalidInner = true
+					}
 					st.inner = append(st.inner, renderVLANStmt(c))
 				}
 			case "vlan-tags":
-				switch {
-				case vlanTagsIsInner(c):
-					st.inner = append(st.inner, renderVLANStmt(c))
-				case vlanTagsIsOuterOnly(c):
-					st.outer = append(st.outer, renderVLANStmt(c))
-				default:
-					// #16433: neither the supported outer-only form
-					// nor an inner spelling — a token xpf does not
-					// implement (or no token at all). Record it so
-					// the gate rejects instead of silently
-					// compiling the statement as a single tag.
-					st.invalid = append(st.invalid, renderVLANStmt(c))
+				outerTok, hasOuter, innerTok, hasInner, ok := vlanTagsNodeParts(c)
+				if !ok {
+					if vlanTagsIsInner(c) {
+						// Unsupported range/list (`inner-list`, `inner-range`,
+						// `inner-vlan-id-range`, `inner-bogus`): sticky invalidInner.
+						st.invalidInner = true
+						st.inner = append(st.inner, renderVLANStmt(c))
+					} else {
+						// Malformed non-inner `vlan-tags` statement (#16433).
+						st.invalid = append(st.invalid, renderVLANStmt(c))
+					}
+				} else {
+					outerBad := false
+					innerBad := false
+					if hasOuter {
+						_, vid, err := parseTPIDVlanToken(outerTok, false)
+						if err != nil {
+							outerBad = true
+						} else if vid == 0 {
+							st.outerZero = true
+							if hasInner {
+								innerBad = true
+							}
+						}
+					}
+					if hasInner {
+						_, vid, err := parseTPIDVlanToken(innerTok, true)
+						if err != nil || vid == 0 {
+							innerBad = true
+						}
+					}
+					if innerBad {
+						st.invalidInner = true
+						st.inner = append(st.inner, renderVLANStmt(c))
+					} else if outerBad {
+						st.invalid = append(st.invalid, renderVLANStmt(c))
+					} else {
+						if hasOuter {
+							st.outer = append(st.outer, renderVLANStmt(c))
+						}
+						if hasInner {
+							st.inner = append(st.inner, renderVLANStmt(c))
+						}
+					}
 				}
 			}
 			walk(c, childInVLANMap)
@@ -292,6 +329,13 @@ func collectQinQFromInterfacesNode(ifacesNode *Node, out map[string]qinqFinding)
 		// `unit { 0 { ... } }` are both enumerated. Merging
 		// duplicate-unit statements matches the gate's prior
 		// keyed-union behaviour (and validateVLANMapAST).
+		hasFlexibleTagging := iface.FindChild("flexible-vlan-tagging") != nil
+		for _, k := range iface.Keys[1:] {
+			if k == "flexible-vlan-tagging" {
+				hasFlexibleTagging = true
+				break
+			}
+		}
 		for _, unitInst := range interfaceUnitsOf(iface) {
 			unit := unitInst.node
 			// The packed unit form itself may carry vlan leaves on its
@@ -300,8 +344,16 @@ func collectQinQFromInterfacesNode(ifacesNode *Node, out map[string]qinqFinding)
 				unit = unitBody
 			}
 			st := unitVLANStack(unit)
-			if len(st.inner) == 0 && len(st.invalid) == 0 {
-				continue // supported single-tag / untagged unit
+			// #19587: valid 802.1ad QinQ stacks (outer 1..4094 + single inner
+			// 1..4094 under `flexible-vlan-tagging`) are supported end-to-end.
+			// Reject malformed `vlan-tags`, sticky invalid inner tags, inner
+			// without positive outer, or QinQ without `flexible-vlan-tagging`.
+			if len(st.inner) > 0 && !st.invalidInner && len(st.outer) > 0 && !st.outerZero && !hasFlexibleTagging {
+				st.missingFlexible = true
+			}
+			if len(st.invalid) == 0 && !st.invalidInner && !st.missingFlexible &&
+				(len(st.inner) == 0 || (len(st.outer) > 0 && !st.outerZero)) {
+				continue
 			}
 			key := ifName + "\x00" + unitInst.name
 			finding, seen := out[key]
@@ -312,6 +364,9 @@ func collectQinQFromInterfacesNode(ifacesNode *Node, out map[string]qinqFinding)
 			finding.stack.outer = append(finding.stack.outer, st.outer...)
 			finding.stack.inner = append(finding.stack.inner, st.inner...)
 			finding.stack.invalid = append(finding.stack.invalid, st.invalid...)
+			finding.stack.invalidInner = finding.stack.invalidInner || st.invalidInner
+			finding.stack.outerZero = finding.stack.outerZero || st.outerZero
+			finding.stack.missingFlexible = finding.stack.missingFlexible || st.missingFlexible
 			out[key] = finding
 		}
 	}

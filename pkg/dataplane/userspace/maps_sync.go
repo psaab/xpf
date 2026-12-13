@@ -1270,6 +1270,7 @@ func (m *Manager) syncIngressIfaceMapLocked(snapshot *ConfigSnapshot) error {
 	newIngress := buildUserspaceIngressIfindexes(snapshot)
 	taggedOnly := buildUserspaceTaggedOnlyIngressIfindexes(snapshot)
 	bridgePorts := buildUserspaceBridgeDomainIngressIfindexes(snapshot)
+	qinqEnabled := buildUserspaceQinQIngressIfindexes(snapshot)
 	prior := m.lastIngressIfaces
 	// installed starts as a copy of the new plan: the prune-first
 	// order (#16689) deletes stale rows before any install, so a
@@ -1310,12 +1311,15 @@ func (m *Manager) syncIngressIfaceMapLocked(snapshot *ConfigSnapshot) error {
 		if _, ok := bridgePorts[ifindex]; ok {
 			flags |= userspaceIngressIfaceFlagBridgeDomain
 		}
+		if _, ok := qinqEnabled[ifindex]; ok {
+			flags |= userspaceIngressIfaceFlagQinQEnabled
+		}
 		if err := ifaceMap.Update(ifindex, flags, ebpf.UpdateAny); err != nil {
 			retainDebt()
 			return fmt.Errorf("update userspace_ingress_ifaces %d: %w", ifindex, err)
 		}
 	}
-	if err := m.syncIngressIfaceFastMapLocked(prior, newIngress, newIngressSet, taggedOnly, bridgePorts); err != nil {
+	if err := m.syncIngressIfaceFastMapLocked(prior, newIngress, newIngressSet, taggedOnly, bridgePorts, qinqEnabled); err != nil {
 		retainDebt()
 		return err
 	}
@@ -1337,6 +1341,7 @@ func (m *Manager) syncIngressIfaceFastMapLocked(
 	newIngressSet map[uint32]struct{},
 	taggedOnly map[uint32]struct{},
 	bridgePorts map[uint32]struct{},
+	qinqEnabled map[uint32]struct{},
 ) error {
 	fastMap := m.bpfShim.Map(mapNameUserspaceIngressIfacesFast)
 	if fastMap == nil {
@@ -1356,6 +1361,9 @@ func (m *Manager) syncIngressIfaceFastMapLocked(
 				}
 				if _, bridged := bridgePorts[idx]; bridged {
 					val |= userspaceIngressIfaceFlagBridgeDomain
+				}
+				if _, qinq := qinqEnabled[idx]; qinq {
+					val |= userspaceIngressIfaceFlagQinQEnabled
 				}
 			}
 			if err := fastMap.Update(idx, val, ebpf.UpdateAny); err != nil {
@@ -1386,6 +1394,9 @@ func (m *Manager) syncIngressIfaceFastMapLocked(
 		}
 		if _, bridged := bridgePorts[ifindex]; bridged {
 			val |= userspaceIngressIfaceFlagBridgeDomain
+		}
+		if _, qinq := qinqEnabled[ifindex]; qinq {
+			val |= userspaceIngressIfaceFlagQinQEnabled
 		}
 		if err := fastMap.Update(ifindex, val, ebpf.UpdateAny); err != nil {
 			return fmt.Errorf("update userspace_ingress_ifaces_fast %d: %w", ifindex, err)

@@ -494,6 +494,7 @@ func packedOptInCases8768() map[string]packedOptInCase8768 {
 				"ttl":                     "ttl 64",
 				"keepalive-retry":         "keepalive-retry 3",
 				"clear-dont-fragment-bit": "clear-dont-fragment-bit",
+				"sequence-numbers":        "sequence-numbers",
 				"wireguard":               "wireguard",
 			},
 			second: map[string]string{
@@ -518,6 +519,7 @@ func packedOptInCases8768() map[string]packedOptInCase8768 {
 				"ttl":                     "ttl 64",
 				"keepalive-retry":         "keepalive-retry 3",
 				"clear-dont-fragment-bit": "clear-dont-fragment-bit",
+				"sequence-numbers":        "sequence-numbers",
 				"wireguard":               "wireguard",
 			},
 			second: map[string]string{
@@ -2208,8 +2210,8 @@ func tunnelRead8904(perUnit bool) func(*Config) string {
 					out += "|<nil>"
 					continue
 				}
-				out += fmt.Sprintf("|src=%s dst=%s mode=%s key=%d ttl=%d kar=%d df=%v",
-					tn.Source, tn.Destination, tn.Mode, tn.Key, tn.TTL, tn.KeepaliveRetry, tn.ClearDontFragmentBit)
+				out += fmt.Sprintf("|src=%s dst=%s mode=%s key=%d ttl=%d kar=%d df=%v seq=%v",
+					tn.Source, tn.Destination, tn.Mode, tn.Key, tn.TTL, tn.KeepaliveRetry, tn.ClearDontFragmentBit, tn.SequenceNumbers)
 			}
 		}
 		return out

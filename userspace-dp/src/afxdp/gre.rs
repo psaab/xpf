@@ -1421,6 +1421,25 @@ pub(super) fn try_native_gre_decap_from_frame_with_input_filter(
     outer_input_filter_allows: &mut impl FnMut(&[u8], UserspaceDpMeta) -> bool,
     input_filter_rejected: &mut bool,
 ) -> Option<NativeGrePacket> {
+    let mut seq_rejected = false;
+    try_native_gre_decap_from_frame_with_guards(
+        frame,
+        meta,
+        forwarding,
+        outer_input_filter_allows,
+        input_filter_rejected,
+        &mut seq_rejected,
+    )
+}
+
+pub(super) fn try_native_gre_decap_from_frame_with_guards(
+    frame: &[u8],
+    meta: UserspaceDpMeta,
+    forwarding: &ForwardingState,
+    outer_input_filter_allows: &mut impl FnMut(&[u8], UserspaceDpMeta) -> bool,
+    input_filter_rejected: &mut bool,
+    seq_rejected: &mut bool,
+) -> Option<NativeGrePacket> {
     if meta.protocol != PROTO_GRE {
         return None;
     }
@@ -1525,8 +1544,11 @@ pub(super) fn try_native_gre_decap_from_frame_with_input_filter(
         );
         inner_offset += 4;
     }
+    let mut seq_num: Option<u32> = None;
     if sequence_present {
-        outer.get(inner_offset..inner_offset + 4)?;
+        seq_num = Some(u32::from_be_bytes(
+            <[u8; 4]>::try_from(outer.get(inner_offset..inner_offset + 4)?).ok()?,
+        ));
         inner_offset += 4;
     }
     let inner_packet = outer.get(inner_offset..)?;
@@ -1560,6 +1582,26 @@ pub(super) fn try_native_gre_decap_from_frame_with_input_filter(
     if !outer_input_filter_allows(frame, meta) {
         *input_filter_rejected = true;
         return None;
+    }
+    // #19587: validate/advance RFC 2890 GRE sequence window ONLY AFTER inner
+    // protocol parsing and outer input-filter authorization so an ACL-denied
+    // or malformed packet can never advance `rx_expected_seq`. On rejection,
+    // signal terminal drop via `*seq_rejected = true` (never fall through to
+    // kernel punt as `NotGre`).
+    if let Some(seq_state) = forwarding.parity.gre_seq_state(endpoint.id) {
+        match seq_num {
+            Some(seq) => {
+                if !seq_state.accept_rx_seq(seq) {
+                    *seq_rejected = true;
+                    return None;
+                }
+            }
+            None => {
+                seq_state.note_missing_seq();
+                *seq_rejected = true;
+                return None;
+            }
+        }
     }
 
     // #7167: the synthesize / ECN-combine / reparse / logical-rebind tail now
@@ -1664,7 +1706,11 @@ fn encapsulate_native_gre_frame_inner(
     let dst_mac = decision.resolution.neighbor_mac?;
     let src_mac = decision.resolution.src_mac?;
     let vlan_id = decision.resolution.tx_vlan_id;
-    let outer_eth_len = if vlan_id > 0 { 18 } else { 14 };
+    let qinq_tag = forwarding
+        .parity
+        .qinq_egress_tag(decision.resolution.egress_ifindex)
+        .or_else(|| forwarding.parity.qinq_egress_tag(decision.resolution.tx_ifindex));
+    let outer_eth_len = crate::afxdp::frame::qinq::eth_header_len_with_qinq(vlan_id, qinq_tag);
     let inner_l3 = frame_l3_offset(inner_frame).or_else(|| {
         crate::afxdp::frame::nibble_trusted_stamp(
             inner_frame,
@@ -1696,7 +1742,9 @@ fn encapsulate_native_gre_frame_inner(
     let outer_tos = inner_tos_byte(inner_packet, inner_meta.addr_family);
 
     let key_words = if endpoint.key != 0 { 1 } else { 0 };
-    let gre_len = 4 + key_words * 4;
+    let seq_state = forwarding.parity.gre_seq_state(endpoint.id);
+    let seq_words = if seq_state.is_some() { 1 } else { 0 };
+    let gre_len = 4 + key_words * 4 + seq_words * 4;
     let outer_ip_len = match endpoint.outer_family {
         libc::AF_INET => 20,
         libc::AF_INET6 => 40,
@@ -1732,11 +1780,12 @@ fn encapsulate_native_gre_frame_inner(
     let mut out = crate::afxdp::cos::redirect_pool::checkout_with_capacity(frame_len);
     crate::afxdp::cos::redirect_pool::extend_pooled_for_build(&mut out, frame_len);
     let built = (|| -> Option<()> {
-        write_eth_header_slice(
+        crate::afxdp::frame::qinq::write_eth_header_or_qinq(
             out.get_mut(..outer_eth_len)?,
             dst_mac,
             src_mac,
             vlan_id,
+            qinq_tag,
             if endpoint.outer_family == libc::AF_INET {
                 0x0800
             } else {
@@ -1751,7 +1800,10 @@ fn encapsulate_native_gre_frame_inner(
             .get_mut(..inner_packet.len())?
             .copy_from_slice(inner_packet);
 
-        let gre_flags = if endpoint.key != 0 { GRE_FLAG_KEY } else { 0 };
+        let mut gre_flags = if endpoint.key != 0 { GRE_FLAG_KEY } else { 0 };
+        if seq_state.is_some() {
+            gre_flags |= GRE_FLAG_SEQUENCE;
+        }
         out[gre_start..gre_start + 2].copy_from_slice(&gre_flags.to_be_bytes());
         out[gre_start + 2..gre_start + 4].copy_from_slice(
             &(if inner_meta.addr_family as i32 == libc::AF_INET {
@@ -1761,8 +1813,14 @@ fn encapsulate_native_gre_frame_inner(
             })
             .to_be_bytes(),
         );
+        let mut opt_off = gre_start + 4;
         if endpoint.key != 0 {
-            out[gre_start + 4..gre_start + 8].copy_from_slice(&endpoint.key.to_be_bytes());
+            out[opt_off..opt_off + 4].copy_from_slice(&endpoint.key.to_be_bytes());
+            opt_off += 4;
+        }
+        if let Some(seq_state) = seq_state {
+            let seq = seq_state.next_tx_seq();
+            out[opt_off..opt_off + 4].copy_from_slice(&seq.to_be_bytes());
         }
 
         match endpoint.outer_family {

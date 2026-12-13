@@ -1133,6 +1133,16 @@ pub(super) fn stage_flow_cache_hit(
                     flow.forward_key.routing_domain,
                     worker_ctx.forwarding,
                 );
+            let parity_requires_pending = worker_ctx
+                .forwarding
+                .parity
+                .qinq_egress_tag(cached_decision.resolution.egress_ifindex)
+                .is_some()
+                || worker_ctx
+                    .forwarding
+                    .parity
+                    .loopback_peer(cached_decision.resolution.egress_ifindex)
+                    .is_some();
             let requires_pending_forward = if worker_ctx
                 .forwarding
                 .tailscale
@@ -1141,6 +1151,7 @@ pub(super) fn stage_flow_cache_hit(
                     cached_decision.resolution.egress_ifindex,
                 )
                 || has_mpls_imposition
+                || parity_requires_pending
             {
                 true
             } else if hints.parsed_l3_info.valid {

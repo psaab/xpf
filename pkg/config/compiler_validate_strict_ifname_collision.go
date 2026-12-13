@@ -383,6 +383,12 @@ func validateInterfaceNameCollisionStrict(cfg *Config) error {
 			// collide here while a second reth on a different member (or
 			// the peer node's member of the same reth) must not.
 			subKey := name + "\x00" + dev
+			if unit.InnerVlanID > 0 {
+				// #19587: QinQ units sharing an outer S-VLAN with distinct inner
+				// C-VLANs are distinct `(ifindex, outer, inner)` identities in
+				// userspace-dp and must not collide on the outer VLAN device name.
+				subKey = fmt.Sprintf("%s\x00%s\x00qinq:%d", name, dev, unit.InnerVlanID)
+			}
 			if other, ok := subOwner[subKey]; ok {
 				return fmt.Errorf(
 					"units %s and %s both resolve to the same Linux device name %q (a "+

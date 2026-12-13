@@ -623,8 +623,13 @@ func buildInterfaceSnapshotsFrom(cfg *config.Config, liveXfrm map[string]bool) [
 			// AF_XDP netdev without a Linux VLAN child. Keep a unique
 			// logical ifindex for Rust FIB/filter/CoS state, while the
 			// existing ParentIfindex path remains the socket bind target.
-			if shouldUseLogicalOnlyParentBoundRethVLAN(cfg, name, unit, ifindex, parentIfindex) {
-				ifindex = syntheticLogicalIfindex(unitName, unit.VlanID, usedSyntheticIfindexes)
+			if shouldUseLogicalOnlyParentBoundRethVLAN(cfg, name, unit, ifindex, parentIfindex) ||
+				shouldUseLogicalOnlyQinQUnit(unit, parentIfindex) {
+				vlanSeed := unit.VlanID
+				if unit.InnerVlanID > 0 {
+					vlanSeed = unit.VlanID*4096 + unit.InnerVlanID
+				}
+				ifindex = syntheticLogicalIfindex(unitName, vlanSeed, usedSyntheticIfindexes)
 				if ifindex == syntheticIfindexExhausted {
 					// Range exhausted (unreachable in practice; already
 					// logged in syntheticLogicalIfindex). Skip this unit
@@ -691,6 +696,8 @@ func buildInterfaceSnapshotsFrom(cfg *config.Config, liveXfrm map[string]bool) [
 				LogicalOnly:               logicalOnly,
 				RXQueues:                  rxQueues,
 				VLANID:                    unit.VlanID,
+				InnerVLANID:               unit.InnerVlanID,
+				OuterTPID:                 unit.OuterTPID,
 				LocalFabric:               iface.LocalFabricMember,
 				RedundancyGroup:           rg, // inherit resolved RG (RETH parent or own)
 				UnitCount:                 0,
@@ -784,10 +791,16 @@ func buildInterfaceSnapshotsFrom(cfg *config.Config, liveXfrm map[string]bool) [
 	// alone would silently disable the egress decision for the entire snapshot.
 	out, idents = appendBindInterfaceOnlySecureTunnelRows(
 		cfg, out, idents, authored, zoneByInterface, ifaceRoutingInstance, quarantinedKeys, liveXfrm)
+	populateLoopbackPairSnapshotFields(cfg, out)
 	// Link state is carried for every generated row, including the
 	// bind-interface-only tunnel rows just appended above. A logical-only
 	// RETH VLAN has no kernel child and egresses on its parent netdev.
 	for i := range out {
+		if isPureVirtualLoopbackRow(out[i]) {
+			up := !out[i].AdminDisabled
+			out[i].LinkUp = &up
+			continue
+		}
 		linuxName := out[i].LinuxName
 		if out[i].LogicalOnly && out[i].ParentLinuxName != "" {
 			linuxName = out[i].ParentLinuxName
@@ -1743,6 +1756,12 @@ func revalidateSnapshotIfindexesInPlace(snap *ConfigSnapshot) (refreshed, droppe
 	}
 	kept := snap.Interfaces[:0]
 	for _, row := range snap.Interfaces {
+		if isPureVirtualLoopbackRow(row) {
+			up := !row.AdminDisabled
+			row.LinkUp = &up
+			kept = append(kept, row)
+			continue
+		}
 		if row.LinuxName == "" {
 			kept = append(kept, row)
 			continue

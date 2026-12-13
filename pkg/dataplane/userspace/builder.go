@@ -282,7 +282,7 @@ func buildSnapshotWithSchedulerStateAndNATCountersAndFailClosedProvider(cfg *con
 		Fabrics:              buildFabricSnapshotsFrom(cfg, liveXfrm),
 		wgFanUpBaseRows:      wgFanUpBaseRows(cfg),
 		TunnelEndpoints:      buildTunnelEndpointSnapshots(cfg, interfaces),
-		Neighbors:            buildNeighborSnapshots(cfg),
+		Neighbors:            buildNeighborSnapshotsWithInterfaces(cfg, interfaces),
 		ForwardingTables:     forwardingTables,
 		RouteTableIdentities: routeTableIdentities,
 		Routes:               routes,

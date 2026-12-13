@@ -51,8 +51,9 @@ func TestNextTableApplierAgreesWithExclusionsForPaddedMasks12507(t *testing.T) {
 		cfg.RoutingOptions.Inet6StaticRoutes...)
 	ops := newFakeRuleOps()
 	nt := &nextTableManager{ops: ops}
-	if err := nt.Apply(routes, cfg.RoutingInstances, DefaultInstanceIngressIfaces(cfg)); err == nil {
-		t.Fatal("101 leaks over one ingress interface must overflow the 100-entry window")
+	// #19587 lifted the legacy 100-entry cap: all 101 leaks install and publish in lockstep.
+	if err := nt.Apply(routes, cfg.RoutingInstances, DefaultInstanceIngressIfaces(cfg)); err != nil {
+		t.Fatalf("101 leaks over one ingress interface must apply cleanly after #19587: %v", err)
 	}
 	installed := map[string]bool{}
 	for _, rule := range ops.rules[unix.AF_INET] {
@@ -80,8 +81,8 @@ func TestNextTableApplierAgreesWithExclusionsForPaddedMasks12507(t *testing.T) {
 		}
 	}
 	const tail = "10.100.98.0/24"
-	if installed[tail] || published[tail] {
-		t.Fatalf("window tail %s: installed=%v published=%v, want dropped by both", tail, installed[tail], published[tail])
+	if !installed[tail] || !published[tail] {
+		t.Fatalf("tail leak %s: installed=%v published=%v, want installed+published by both after #19587", tail, installed[tail], published[tail])
 	}
 	if len(installed) != len(published) {
 		t.Fatalf("kernel installed %d leaks, FIB publishes %d: split", len(installed), len(published))

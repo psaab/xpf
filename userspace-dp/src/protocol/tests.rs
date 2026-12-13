@@ -4706,6 +4706,10 @@ fn wire_invariant_default_specimens() {
     s.insert(
         "interface_snapshot_populated".into(),
         dump(&InterfaceSnapshot {
+            inner_vlan_id: 200,
+            outer_tpid: 0x88a8,
+            peer_ifindex: 1_000_001,
+            peer_interface: "lt-0/0/0.2".into(),
             secure_tunnel: true,
             link_up: Some(true),
             family_mpls: true,
@@ -5047,6 +5051,7 @@ fn wire_invariant_default_specimens() {
         "tunnel_endpoint_snapshot_populated".into(),
         dump(&TunnelEndpointSnapshot {
             link_up: Some(true),
+            sequence_numbers: true,
             wg_peers: vec![populated_tunnel_wg_peer.clone()],
             ..Default::default()
         }),

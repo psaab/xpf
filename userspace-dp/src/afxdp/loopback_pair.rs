@@ -1,0 +1,702 @@
+//! Paired virtual loopback / logical-tunnel (`lt-*`) in-dataplane forwarding
+//! (#19587).
+//!
+//! Two paired logical-tunnel units (`lt-0/0/0.x` <-> `lt-0/0/0.y` via
+//! `peer-unit`) act as a virtual crossover cable entirely inside
+//! `userspace-dp` with zero kernel `veth` transitions. A packet forwarded out
+//! end A undergoes a real routing hop (TTL/Hop-Limit decremented, L2 rewritten
+//! with local/peer MACs, optional NAT applied) and re-enters on end B's
+//! ingress path (VRF table, security zone, filters, policy) bounded by a strict
+//! per-packet loop hop limit (`MAX_LOOPBACK_HOPS`), peer MTU, HA active RG
+//! gating, and IPv4 TTL / IPv6 Hop-Limit expiry (with ICMP Time Exceeded).
+
+use super::*;
+use crate::afxdp::cos::redirect_pool::{self, PooledBuffer};
+use crate::afxdp::frame::build_forwarded_frame_into_from_frame;
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Maximum number of virtual loopback (`lt-*`) re-injection hops permitted for
+/// a single packet before the strict loop guard drops it.
+pub(in crate::afxdp) const MAX_LOOPBACK_HOPS: u8 = 4;
+
+/// Bit 4 of `UserspaceDpMeta::meta_flags` / `ForwardPacketMeta::meta_flags`:
+/// marks a packet re-injected from a paired `lt-*` virtual loopback interface
+/// so the poll loop preserves its TX-pool descriptor lifecycle WITHOUT applying
+/// the `#10597 G5` WG-uncovered local-only fence (#19587).
+pub(in crate::afxdp) const LOOPBACK_REINJECT_INGRESS_FLAG: u8 = 0x10;
+
+/// Low nibble (`0x0F`) of `meta_flags` carries the per-packet `lt-*` hop count
+/// (`0..=15`) across RX batches, PMech parking, and TX dispatch — zero TLS
+/// state and zero cross-packet contamination (#19587).
+pub(in crate::afxdp) const LOOPBACK_HOP_COUNT_MASK: u8 = 0x0F;
+
+/// Bounded per-pass drain limit for queued `lt-*` re-injected packets inside a
+/// single worker poll pass (avoids starving physical RX while draining bursts).
+pub(in crate::afxdp) const MAX_LOOPBACK_DRAIN_PER_TICK: usize = 32;
+
+/// Maximum queued per-worker virtual loopback reinject frames (bounds memory
+/// under bursts/misconfiguration).
+const MAX_WORKER_LOOPBACK_QUEUE: usize = 256;
+
+/// Observable atomic drop counters for virtual loopback (`lt-*`) transit guards.
+#[derive(Debug, Default)]
+pub(in crate::afxdp) struct LoopbackDropCounters {
+    pub(in crate::afxdp) admin_down: AtomicU64,
+    pub(in crate::afxdp) ttl_expired: AtomicU64,
+    pub(in crate::afxdp) hop_limit: AtomicU64,
+    pub(in crate::afxdp) mtu_exceeded: AtomicU64,
+    pub(in crate::afxdp) ha_inactive: AtomicU64,
+    pub(in crate::afxdp) build_failed: AtomicU64,
+    pub(in crate::afxdp) queue_full: AtomicU64,
+    pub(in crate::afxdp) time_exceeded_generated: AtomicU64,
+}
+
+static LOOPBACK_DROP_COUNTERS: LoopbackDropCounters = LoopbackDropCounters {
+    admin_down: AtomicU64::new(0),
+    ttl_expired: AtomicU64::new(0),
+    hop_limit: AtomicU64::new(0),
+    mtu_exceeded: AtomicU64::new(0),
+    ha_inactive: AtomicU64::new(0),
+    build_failed: AtomicU64::new(0),
+    queue_full: AtomicU64::new(0),
+    time_exceeded_generated: AtomicU64::new(0),
+};
+
+#[inline]
+pub(in crate::afxdp) fn loopback_drop_counters() -> &'static LoopbackDropCounters {
+    &LOOPBACK_DROP_COUNTERS
+}
+
+thread_local! {
+    static WORKER_LOOPBACK_QUEUE: RefCell<VecDeque<(PooledBuffer, UserspaceDpMeta)>> =
+        const { RefCell::new(VecDeque::new()) };
+}
+
+/// Fast O(1) check for queued `lt-*` reinject frames on the current worker.
+#[inline]
+pub(in crate::afxdp) fn has_worker_loopback_reinject() -> bool {
+    WORKER_LOOPBACK_QUEUE.with(|q| !q.borrow().is_empty())
+}
+
+/// Push a peer-bound pooled virtual loopback frame onto this worker's
+/// in-process reinjection queue (zero kernel `veth` transition, zero heap
+/// alloc, zero cross-thread lock).
+pub(in crate::afxdp) fn enqueue_worker_loopback_reinject(
+    frame: PooledBuffer,
+    meta: UserspaceDpMeta,
+) -> bool {
+    WORKER_LOOPBACK_QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        if q.len() >= MAX_WORKER_LOOPBACK_QUEUE {
+            LOOPBACK_DROP_COUNTERS
+                .queue_full
+                .fetch_add(1, Ordering::Relaxed);
+            redirect_pool::recycle(frame);
+            return false;
+        }
+        q.push_back((frame, meta));
+        true
+    })
+}
+
+/// Pop the next queued pooled virtual loopback frame for this worker's poll
+/// loop. Hop count is carried per-packet in `meta.meta_flags`.
+#[inline]
+pub(in crate::afxdp) fn pop_worker_loopback_reinject() -> Option<(PooledBuffer, UserspaceDpMeta)> {
+    WORKER_LOOPBACK_QUEUE.with(|q| q.borrow_mut().pop_front())
+}
+
+/// Drain up to `MAX_LOOPBACK_DRAIN_PER_TICK` queued `lt-*` frames into
+/// `binding`'s TX-pool descriptors (zero per-packet heap allocations via
+/// `redirect_pool::recycle`), registering each descriptor address in
+/// `binding.scratch.pmech_injected_replay_addrs` so the poll epilogue returns
+/// it to `free_tx_frames` instead of the RX fill ring (#19587).
+pub(in crate::afxdp) fn stage_worker_loopback_descs(
+    free_tx_frames: &mut VecDeque<u64>,
+    injected_replay_addrs: &mut Vec<u64>,
+    area: &UmemAreaHandle,
+    validation: ValidationState,
+    held_pass: bool,
+) -> smallvec::SmallVec<[(XdpDesc, UserspaceDpMeta); 32]> {
+    let mut loopback_descs: smallvec::SmallVec<[(XdpDesc, UserspaceDpMeta); 32]> =
+        smallvec::SmallVec::new();
+    if held_pass || !has_worker_loopback_reinject() {
+        return loopback_descs;
+    }
+    while loopback_descs.len() < MAX_LOOPBACK_DRAIN_PER_TICK {
+        let Some((frame, mut meta)) = pop_worker_loopback_reinject() else {
+            break;
+        };
+        if frame.len() > crate::afxdp::UMEM_FRAME_SIZE as usize {
+            redirect_pool::recycle(frame);
+            LOOPBACK_DROP_COUNTERS
+                .mtu_exceeded
+                .fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        let Some(addr) = free_tx_frames.pop_front() else {
+            let _ = enqueue_worker_loopback_reinject(frame, meta);
+            break;
+        };
+        let Some(dst) = (unsafe { area.area().slice_mut_unchecked(addr as usize, frame.len()) })
+        else {
+            free_tx_frames.push_back(addr);
+            redirect_pool::recycle(frame);
+            LOOPBACK_DROP_COUNTERS
+                .build_failed
+                .fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        dst.copy_from_slice(&frame);
+        let frame_len = frame.len() as u32;
+        redirect_pool::recycle(frame);
+        // Stamp the active worker validation generations: ForwardPacketMeta
+        // omits config_generation/fib_generation, so freshly re-injected lt-*
+        // packets adopt the live worker's installed snapshot generation.
+        meta.config_generation = validation.config_generation;
+        meta.fib_generation = validation.fib_generation;
+        injected_replay_addrs.push(addr);
+        loopback_descs.push((
+            XdpDesc {
+                addr,
+                len: frame_len,
+                options: 0,
+            },
+            meta,
+        ));
+    }
+    loopback_descs
+}
+
+/// Drain any leftover queued frames on the current thread (used by unit tests
+/// to isolate thread-local state).
+#[cfg(test)]
+pub(in crate::afxdp) fn clear_worker_loopback_reinject_for_test() {
+    WORKER_LOOPBACK_QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        while let Some((buf, _)) = q.pop_front() {
+            redirect_pool::recycle(buf);
+        }
+    });
+}
+
+/// Extract per-packet `lt-*` hop count from `meta_flags`.
+#[inline]
+pub(in crate::afxdp) fn loopback_hops_from_meta_flags(meta_flags: u8) -> u8 {
+    if (meta_flags & LOOPBACK_REINJECT_INGRESS_FLAG) != 0 {
+        meta_flags & LOOPBACK_HOP_COUNT_MASK
+    } else {
+        0
+    }
+}
+
+/// Intercept a `PendingForwardRequest` whose egress is a paired `lt-*` virtual
+/// loopback interface before it reaches any AF_XDP TX ring or kernel punt.
+/// Returns `true` when the request was handled (re-injected or dropped by a
+/// loopback guard) so the caller recycles the source frame and skips TX.
+pub(in crate::afxdp) fn try_intercept_pending_loopback_forward(
+    forwarding: &ForwardingState,
+    ingress_binding: &mut BindingWorker,
+    request: &PendingForwardRequest,
+    forwarding_active_rgs: Option<&ForwardingActiveRgs>,
+) -> bool {
+    if forwarding
+        .parity
+        .loopback_peer(request.decision.resolution.egress_ifindex)
+        .is_none()
+    {
+        return false;
+    }
+    let current_hops = loopback_hops_from_meta_flags(request.meta.meta_flags);
+    let live_area = UmemAreaHandle::from_umem(&ingress_binding.umem);
+    let src_frame: Option<&[u8]> = match &request.frame {
+        PendingForwardFrame::Live => live_area
+            .area()
+            .slice(request.desc.addr as usize, request.desc.len as usize),
+        PendingForwardFrame::Owned(bytes) => Some(bytes.as_slice()),
+        PendingForwardFrame::Prebuilt(buf) => Some(buf.as_slice()),
+        PendingForwardFrame::PrebuiltTransit { frame, .. } => Some(frame.as_slice()),
+    };
+    let Some(src_frame) = src_frame else {
+        LOOPBACK_DROP_COUNTERS
+            .build_failed
+            .fetch_add(1, Ordering::Relaxed);
+        return true;
+    };
+    let src_meta: UserspaceDpMeta = request.meta.into();
+    match prepare_loopback_peer_reinject(
+        forwarding,
+        src_frame,
+        src_meta,
+        &request.decision,
+        current_hops,
+        forwarding_active_rgs,
+    ) {
+        LoopbackTransitOutcome::NotLoopback => false,
+        LoopbackTransitOutcome::Reinject(next) => {
+            let _ = enqueue_worker_loopback_reinject(next.frame, next.meta);
+            true
+        }
+        LoopbackTransitOutcome::DroppedTtlExpired => {
+            maybe_enqueue_loopback_time_exceeded(forwarding, ingress_binding, src_frame, src_meta);
+            true
+        }
+        LoopbackTransitOutcome::DroppedAdminDown
+        | LoopbackTransitOutcome::DroppedHopLimit
+        | LoopbackTransitOutcome::DroppedMtu
+        | LoopbackTransitOutcome::DroppedHaInactive
+        | LoopbackTransitOutcome::DroppedBuildFailed => true,
+    }
+}
+
+/// Emit ICMPv4 Type 11 Code 0 / ICMPv6 Type 3 Code 0 Time Exceeded back onto
+/// `ingress_binding` when a packet expires (`TTL <= 1`) entering an `lt-*` hop.
+fn maybe_enqueue_loopback_time_exceeded(
+    forwarding: &ForwardingState,
+    ingress_binding: &mut BindingWorker,
+    src_frame: &[u8],
+    src_meta: UserspaceDpMeta,
+) {
+    if !crate::afxdp::icmp::can_generate_icmp_error_reply(src_frame, src_meta, forwarding) {
+        return;
+    }
+    let logical_ingress = crate::afxdp::forwarding::resolve_ingress_logical_ifindex(
+        forwarding,
+        src_meta.ingress_ifindex as i32,
+        src_meta.ingress_vlan_id,
+    )
+    .unwrap_or(src_meta.ingress_ifindex as i32);
+    let reply = match src_meta.addr_family as i32 {
+        libc::AF_INET => {
+            crate::afxdp::icmp::build_local_time_exceeded_v4(src_frame, src_meta, logical_ingress, forwarding)
+        }
+        libc::AF_INET6 => {
+            crate::afxdp::icmp::build_local_time_exceeded_v6(src_frame, src_meta, logical_ingress, forwarding)
+        }
+        _ => None,
+    };
+    let Some(bytes) = reply else {
+        return;
+    };
+    let mut pooled = redirect_pool::checkout_with_capacity(bytes.len());
+    pooled.extend_from_slice(&bytes);
+    let proto = if src_meta.addr_family as i32 == libc::AF_INET6 {
+        PROTO_ICMPV6
+    } else {
+        PROTO_ICMP
+    };
+    ingress_binding
+        .tx_pipeline
+        .pending_tx_local
+        .push_back(TxRequest {
+            bytes: pooled,
+            expected_ports: None,
+            expected_addr_family: src_meta.addr_family,
+            expected_protocol: proto,
+            flow_key: None,
+            egress_ifindex: logical_ingress,
+            cos_queue_id: None,
+            dscp_rewrite: None,
+            mirror_clone: false,
+            overlap_admissions: None,
+            enqueue_ns: 0,
+        });
+    LOOPBACK_DROP_COUNTERS
+        .time_exceeded_generated
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// A rewritten Ethernet frame ready to re-enter the peer `lt-*` interface's
+/// ingress path inside the worker loop (zero kernel transition, pooled buffer).
+#[derive(Debug)]
+pub(in crate::afxdp) struct LoopbackReinjectFrame {
+    pub(in crate::afxdp) frame: PooledBuffer,
+    pub(in crate::afxdp) meta: UserspaceDpMeta,
+    pub(in crate::afxdp) peer_ifindex: i32,
+    pub(in crate::afxdp) hop_count: u8,
+}
+
+/// Outcome of attempting to transmit a forwarded packet across a paired `lt-*`
+/// virtual loopback link.
+#[derive(Debug)]
+pub(in crate::afxdp) enum LoopbackTransitOutcome {
+    /// Not a virtual loopback egress interface; caller proceeds to normal TX.
+    NotLoopback,
+    /// Re-inject the rewritten frame on the peer `lt-*` ingress interface.
+    Reinject(LoopbackReinjectFrame),
+    /// Dropped because this end or the peer end is administratively disabled.
+    DroppedAdminDown,
+    /// Dropped because IPv4 TTL or IPv6 Hop Limit would expire (`<= 1`).
+    DroppedTtlExpired,
+    /// Dropped by the strict loop hop guard (`hop_count >= MAX_LOOPBACK_HOPS`).
+    DroppedHopLimit,
+    /// Dropped because L3 packet length exceeds the `lt-*` pair MTU.
+    DroppedMtu,
+    /// Dropped because the owning HA redundancy group is inactive.
+    DroppedHaInactive,
+    /// Dropped because frame rewrite or inner metadata derivation failed.
+    DroppedBuildFailed,
+}
+
+/// Inspect the IPv4 TTL or IPv6 Hop Limit at `l3_offset`. Returns `None` if
+/// truncated or unknown address family.
+#[inline]
+fn packet_ip_ttl_or_hoplimit(frame: &[u8], l3_offset: usize, addr_family: u8) -> Option<u8> {
+    match addr_family as i32 {
+        libc::AF_INET => frame.get(l3_offset + 8).copied(),
+        libc::AF_INET6 => frame.get(l3_offset + 7).copied(),
+        _ => None,
+    }
+}
+
+/// Refresh ALL `UserspaceDpMeta` fields for the peer `lt-*` ingress pass from
+/// the rewritten 14-byte-Ethernet frame and peer logical interface state.
+fn refresh_loopback_peer_meta(
+    forwarding: &ForwardingState,
+    src_meta: UserspaceDpMeta,
+    out: &[u8],
+    peer: LoopbackPeerEndpoint,
+    next_hops: u8,
+) -> UserspaceDpMeta {
+    let l3_offset: usize = 14;
+    let l4_offset = crate::afxdp::frame::frame_l4_offset(out, src_meta.addr_family)
+        .unwrap_or(l3_offset);
+    let mut peer_meta = src_meta;
+    peer_meta.ingress_ifindex = peer.peer_ifindex as u32;
+    peer_meta.ingress_vlan_id = 0;
+    peer_meta.ingress_vlan_present = 0;
+    peer_meta.ingress_pcp = 0;
+    peer_meta.ingress_zone = forwarding
+        .ifindex_to_zone_id
+        .get(&peer.peer_ifindex)
+        .copied()
+        .unwrap_or(0);
+    peer_meta.routing_table = forwarding
+        .ifindex_to_routing_domain
+        .get(&peer.peer_ifindex)
+        .copied()
+        .unwrap_or(0);
+    peer_meta.l3_offset = l3_offset as u16;
+    peer_meta.l4_offset = l4_offset as u16;
+    peer_meta.pkt_len = out.len() as u16;
+    peer_meta.dscp_rewrite = 0;
+    peer_meta.fabric_ingress_ifindex = 0;
+    peer_meta.flow_src_addr = [0; 16];
+    peer_meta.flow_dst_addr = [0; 16];
+    peer_meta.flow_src_port = 0;
+    peer_meta.flow_dst_port = 0;
+    peer_meta.tcp_flags = 0;
+    peer_meta.tcp_flags_unknown = 0;
+    match src_meta.addr_family as i32 {
+        libc::AF_INET if out.len() >= l3_offset + 20 => {
+            peer_meta.dscp = out[l3_offset + 1] >> 2;
+            peer_meta.protocol = out[l3_offset + 9];
+            peer_meta.flow_src_addr[..4].copy_from_slice(&out[l3_offset + 12..l3_offset + 16]);
+            peer_meta.flow_dst_addr[..4].copy_from_slice(&out[l3_offset + 16..l3_offset + 20]);
+        }
+        libc::AF_INET6 if out.len() >= l3_offset + 40 => {
+            peer_meta.dscp = ((out[l3_offset] & 0x0f) << 2) | (out[l3_offset + 1] >> 6);
+            peer_meta.protocol = out[l3_offset + 6];
+            peer_meta.flow_src_addr.copy_from_slice(&out[l3_offset + 8..l3_offset + 24]);
+            peer_meta.flow_dst_addr.copy_from_slice(&out[l3_offset + 24..l3_offset + 40]);
+        }
+        _ => {}
+    }
+    let payload_offset = match peer_meta.protocol {
+        PROTO_TCP if out.len() >= l4_offset + 20 => {
+            peer_meta.flow_src_port = u16::from_be_bytes([out[l4_offset], out[l4_offset + 1]]);
+            peer_meta.flow_dst_port = u16::from_be_bytes([out[l4_offset + 2], out[l4_offset + 3]]);
+            peer_meta.tcp_flags = out[l4_offset + 13];
+            let tcp_hdr_len = ((out[l4_offset + 12] >> 4) as usize * 4).max(20);
+            (l4_offset + tcp_hdr_len).min(out.len())
+        }
+        PROTO_UDP if out.len() >= l4_offset + 8 => {
+            peer_meta.flow_src_port = u16::from_be_bytes([out[l4_offset], out[l4_offset + 1]]);
+            peer_meta.flow_dst_port = u16::from_be_bytes([out[l4_offset + 2], out[l4_offset + 3]]);
+            (l4_offset + 8).min(out.len())
+        }
+        PROTO_ICMP | PROTO_ICMPV6 if out.len() >= l4_offset + 8 => (l4_offset + 8).min(out.len()),
+        _ => l4_offset.min(out.len()),
+    };
+    peer_meta.payload_offset = payload_offset as u16;
+    peer_meta.meta_flags = LOOPBACK_REINJECT_INGRESS_FLAG | (next_hops & LOOPBACK_HOP_COUNT_MASK);
+    peer_meta
+}
+
+#[inline]
+fn loopback_ha_active(
+    peer: LoopbackPeerEndpoint,
+    forwarding_active_rgs: Option<&ForwardingActiveRgs>,
+) -> bool {
+    let Some(active_rgs) = forwarding_active_rgs else {
+        return true;
+    };
+    if peer.redundancy_group > 0 && !active_rgs.contains(&peer.redundancy_group) {
+        return false;
+    }
+    if peer.peer_redundancy_group > 0 && !active_rgs.contains(&peer.peer_redundancy_group) {
+        return false;
+    }
+    true
+}
+
+/// Prepare an in-dataplane re-injection onto the peer `lt-*` interface when
+/// `decision.resolution.egress_ifindex` is a configured virtual loopback pair.
+pub(in crate::afxdp) fn prepare_loopback_peer_reinject(
+    forwarding: &ForwardingState,
+    src_frame: &[u8],
+    src_meta: UserspaceDpMeta,
+    decision: &SessionDecision,
+    current_hops: u8,
+    forwarding_active_rgs: Option<&ForwardingActiveRgs>,
+) -> LoopbackTransitOutcome {
+    let Some(peer) = forwarding
+        .parity
+        .loopback_peer(decision.resolution.egress_ifindex)
+    else {
+        return LoopbackTransitOutcome::NotLoopback;
+    };
+    if peer.admin_disabled || peer.peer_admin_disabled {
+        LOOPBACK_DROP_COUNTERS
+            .admin_down
+            .fetch_add(1, Ordering::Relaxed);
+        return LoopbackTransitOutcome::DroppedAdminDown;
+    }
+    if !loopback_ha_active(peer, forwarding_active_rgs) {
+        LOOPBACK_DROP_COUNTERS
+            .ha_inactive
+            .fetch_add(1, Ordering::Relaxed);
+        return LoopbackTransitOutcome::DroppedHaInactive;
+    }
+    if current_hops >= MAX_LOOPBACK_HOPS {
+        LOOPBACK_DROP_COUNTERS
+            .hop_limit
+            .fetch_add(1, Ordering::Relaxed);
+        return LoopbackTransitOutcome::DroppedHopLimit;
+    }
+    let Some(l3) = crate::afxdp::frame::frame_l3_offset(src_frame).or_else(|| {
+        crate::afxdp::frame::nibble_trusted_stamp(src_frame, src_meta.l3_offset, src_meta.addr_family)
+    }) else {
+        LOOPBACK_DROP_COUNTERS
+            .build_failed
+            .fetch_add(1, Ordering::Relaxed);
+        return LoopbackTransitOutcome::DroppedBuildFailed;
+    };
+    match packet_ip_ttl_or_hoplimit(src_frame, l3, src_meta.addr_family) {
+        Some(ttl) if ttl <= 1 => {
+            LOOPBACK_DROP_COUNTERS
+                .ttl_expired
+                .fetch_add(1, Ordering::Relaxed);
+            return LoopbackTransitOutcome::DroppedTtlExpired;
+        }
+        None => {
+            LOOPBACK_DROP_COUNTERS
+                .build_failed
+                .fetch_add(1, Ordering::Relaxed);
+            return LoopbackTransitOutcome::DroppedBuildFailed;
+        }
+        Some(_) => {}
+    }
+
+    // Build a decision carrying the peer's virtual MACs for the L2 rewrite.
+    let mut lb_decision = *decision;
+    lb_decision.resolution.src_mac = Some(peer.local_mac);
+    lb_decision.resolution.neighbor_mac = Some(peer.peer_mac);
+    lb_decision.resolution.tx_vlan_id = 0;
+
+    // Clear FABRIC_INGRESS_FLAG (0x80) BEFORE calling the frame builder so
+    // IPv4 TTL / IPv6 Hop Limit decrements properly on this routing hop.
+    let mut build_meta = ForwardPacketMeta::from(src_meta);
+    build_meta.meta_flags &= !crate::afxdp::icmp::FABRIC_INGRESS_FLAG;
+
+    let cap = src_frame.len() + 32;
+    let mut out = redirect_pool::checkout_with_capacity(cap);
+    redirect_pool::extend_pooled_for_build(&mut out, cap);
+    let Some(built_len) = build_forwarded_frame_into_from_frame(
+        &mut out,
+        src_frame,
+        build_meta,
+        &lb_decision,
+        forwarding,
+        false,
+        None,
+    ) else {
+        redirect_pool::recycle(out);
+        LOOPBACK_DROP_COUNTERS
+            .build_failed
+            .fetch_add(1, Ordering::Relaxed);
+        return LoopbackTransitOutcome::DroppedBuildFailed;
+    };
+    out.truncate(built_len);
+
+    // Enforce configured `lt-*` pair L3 MTU after rewrite/NAT.
+    let l3_len = built_len.saturating_sub(14);
+    if peer.mtu > 0 && l3_len > peer.mtu {
+        redirect_pool::recycle(out);
+        LOOPBACK_DROP_COUNTERS
+            .mtu_exceeded
+            .fetch_add(1, Ordering::Relaxed);
+        return LoopbackTransitOutcome::DroppedMtu;
+    }
+
+    let next_hops = current_hops.saturating_add(1);
+    let peer_meta = refresh_loopback_peer_meta(forwarding, src_meta, &out, peer, next_hops);
+    LoopbackTransitOutcome::Reinject(LoopbackReinjectFrame {
+        frame: out,
+        meta: peer_meta,
+        peer_ifindex: peer.peer_ifindex,
+        hop_count: next_hops,
+    })
+}
+
+/// Result of driving a packet end-to-end across 0 or more paired `lt-*` hops
+/// entirely inside `userspace-dp`.
+#[derive(Clone, Debug)]
+pub(in crate::afxdp) struct LoopbackChainResult {
+    /// Final rewritten frame ready for physical egress (or last state before drop).
+    pub(in crate::afxdp) frame: Vec<u8>,
+    /// Final ingress metadata (after the last loopback hop).
+    pub(in crate::afxdp) meta: UserspaceDpMeta,
+    /// Final forwarding resolution in the terminal VRF.
+    pub(in crate::afxdp) final_resolution: ForwardingResolution,
+    /// Sequence of logical ingress ifindexes visited (initial + each peer `lt-*`).
+    pub(in crate::afxdp) visited_ingress_ifindexes: Vec<i32>,
+    /// Number of virtual `lt-*` hops traversed.
+    pub(in crate::afxdp) hops: u8,
+    /// Non-None when a loopback guard dropped the packet.
+    pub(in crate::afxdp) drop_reason: Option<&'static str>,
+}
+
+fn parse_chain_dst_ip(frame: &[u8], meta: UserspaceDpMeta) -> Option<IpAddr> {
+    let l3 = crate::afxdp::frame::frame_l3_offset(frame).unwrap_or(meta.l3_offset as usize);
+    match meta.addr_family as i32 {
+        libc::AF_INET if frame.len() >= l3 + 20 => Some(IpAddr::V4(Ipv4Addr::new(
+            frame[l3 + 16],
+            frame[l3 + 17],
+            frame[l3 + 18],
+            frame[l3 + 19],
+        ))),
+        libc::AF_INET6 if frame.len() >= l3 + 40 => {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&frame[l3 + 24..l3 + 40]);
+            Some(IpAddr::V6(Ipv6Addr::from(octets)))
+        }
+        _ => None,
+    }
+}
+
+fn resolve_chain_step_table(
+    forwarding: &ForwardingState,
+    ingress_ifindex: i32,
+    is_ipv6: bool,
+) -> std::borrow::Cow<'static, str> {
+    let default_tbl = if is_ipv6 { "inet6.0" } else { "inet.0" };
+    match forwarding.ifindex_to_routing_instance.get(&ingress_ifindex) {
+        Some(ri) if !ri.is_empty() => {
+            std::borrow::Cow::Owned(crate::afxdp::forwarding::canonical_next_table(ri, is_ipv6).into_owned())
+        }
+        _ => std::borrow::Cow::Borrowed(default_tbl),
+    }
+}
+
+/// Forward a packet across one or more paired `lt-*` interfaces between VRFs
+/// and zones completely inside `userspace-dp` (zero kernel `veth` punts),
+/// enforcing TTL/Hop-Limit expiry, MTU, HA RG gating, and `MAX_LOOPBACK_HOPS`.
+#[allow(dead_code)]
+pub(in crate::afxdp) fn forward_across_loopback_chain(
+    forwarding: &ForwardingState,
+    dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
+    initial_frame: &[u8],
+    initial_meta: UserspaceDpMeta,
+) -> LoopbackChainResult {
+    let mut cur_frame = initial_frame.to_vec();
+    let mut cur_meta = initial_meta;
+    let mut hops: u8 = 0;
+    let mut visited = vec![cur_meta.ingress_ifindex as i32];
+
+    loop {
+        let Some(dst) = parse_chain_dst_ip(&cur_frame, cur_meta) else {
+            return LoopbackChainResult {
+                frame: cur_frame,
+                meta: cur_meta,
+                final_resolution: no_route_resolution(None),
+                visited_ingress_ifindexes: visited,
+                hops,
+                drop_reason: Some("invalid_l3_dst"),
+            };
+        };
+        let is_ipv6 = cur_meta.addr_family as i32 == libc::AF_INET6;
+        let table = resolve_chain_step_table(forwarding, cur_meta.ingress_ifindex as i32, is_ipv6);
+        let resolution = lookup_forwarding_resolution_inner_ecmp(
+            forwarding,
+            dynamic_neighbors,
+            dst,
+            Some(table.as_ref()),
+            None,
+        )
+        .resolution;
+        if resolution.disposition != ForwardingDisposition::ForwardCandidate {
+            return LoopbackChainResult {
+                frame: cur_frame,
+                meta: cur_meta,
+                final_resolution: resolution,
+                visited_ingress_ifindexes: visited,
+                hops,
+                drop_reason: None,
+            };
+        }
+        let decision = SessionDecision {
+            resolution,
+            nat: NatDecision::default(),
+            install_table_domain: 0,
+            install_table_check: 0,
+        };
+        match prepare_loopback_peer_reinject(
+            forwarding,
+            &cur_frame,
+            cur_meta,
+            &decision,
+            hops,
+            None,
+        ) {
+            LoopbackTransitOutcome::NotLoopback => {
+                return LoopbackChainResult {
+                    frame: cur_frame,
+                    meta: cur_meta,
+                    final_resolution: resolution,
+                    visited_ingress_ifindexes: visited,
+                    hops,
+                    drop_reason: None,
+                };
+            }
+            LoopbackTransitOutcome::Reinject(next) => {
+                cur_frame.clear();
+                cur_frame.extend_from_slice(&next.frame);
+                redirect_pool::recycle(next.frame);
+                cur_meta = next.meta;
+                hops = next.hop_count;
+                visited.push(next.peer_ifindex);
+            }
+            other => {
+                let reason = match other {
+                    LoopbackTransitOutcome::DroppedAdminDown => "admin_down",
+                    LoopbackTransitOutcome::DroppedTtlExpired => "ttl_expired",
+                    LoopbackTransitOutcome::DroppedHopLimit => "hop_limit_exceeded",
+                    LoopbackTransitOutcome::DroppedMtu => "mtu_exceeded",
+                    LoopbackTransitOutcome::DroppedHaInactive => "ha_inactive",
+                    _ => "build_failed",
+                };
+                return LoopbackChainResult {
+                    frame: cur_frame,
+                    meta: cur_meta,
+                    final_resolution: resolution,
+                    visited_ingress_ifindexes: visited,
+                    hops,
+                    drop_reason: Some(reason),
+                };
+            }
+        }
+    }
+}

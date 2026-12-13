@@ -53,7 +53,8 @@ const preSecureTunnelProtocolVersion = 4
 // 86 includes #19583's L7 DPI config (`dpi_config`), dynamic-application / category policy & filter match, and CoS/PBR steering.
 // 87 includes #19575's native userspace L2 bridge domains, L2 ACLs, and IRB/BVI wire snapshots & control verbs.
 // 88 includes #19581's SourceNATRuleSnapshot CGNAT PBA, exclude, cross-VRF, and port-overloading-factor fields.
-const secureTunnelSnapshotProtocolVersion = 88
+// 89 includes #19587's QinQ, lt-* loopback pair, and GRE sequence number fields.
+const secureTunnelSnapshotProtocolVersion = 89
 
 // preV5HelperAcceptsSnapshot models the exact-equality version gate a pre-v5
 // helper applies before touching any dataplane state
