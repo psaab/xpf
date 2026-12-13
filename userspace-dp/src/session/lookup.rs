@@ -2356,7 +2356,11 @@ impl SessionTable {
         now_ns: u64,
         arrival_zone: u32,
     ) -> Option<bool> {
-        let entry = match self.entry_by_key(key) {
+        // #18792: probe the direct index quietly before falling back to
+        // `forward_wire_candidate_handle` so post-NAT fabric arrivals keyed by
+        // their forward-wire alias never bump `lookup_miss_no_handle` (or pay
+        // its atomic `fetch_add`) on the flow-cache hot path.
+        let entry = match self.entry_by_key_quiet(key) {
             Some(entry) => entry,
             None => {
                 let handle = self.forward_wire_candidate_handle(key, Some(now_ns))?;

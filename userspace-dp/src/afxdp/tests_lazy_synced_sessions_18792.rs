@@ -4655,3 +4655,382 @@ fn t8_split_rss_failover_snat_shared_companion_and_zero_false_miss_18792() {
         );
     }
 }
+
+/// #18792 RG1-split regression (live 3-for-3 on loss/tcp/udp at 09bdb7e6e3):
+/// When RG1 (WAN `reth0.80`) moves `fw1 -> fw0` while RG2 (LAN `reth1.0`) stays
+/// on `fw1`, `fw0` receives WAN replies (`R_wire`), un-SNATs them to the
+/// pre-NAT reply tuple `R_canonical` (`WAN_HOST -> LAN_HOST`), and redirects
+/// `R_canonical` over the fabric link (`ge-7-0-0`) to `fw1`.
+///
+/// Under #18792 lazy per-worker materialization, when `R_canonical` lands on a
+/// fabric worker `W_rev_fab != W_fwd` that does not hold `F` locally:
+/// 1. `W_rev_fab` misses `shared_sessions[R_canonical]` and synthesizes
+///    `R_canonical` via `install_reverse_session_from_forward_match` from
+///    `shared_nat_sessions[R_canonical]`.
+/// 2. `source_nat_revocation_on_session_hit_with_demotion_window` sees
+///    `NoLocalEntry` for `F` and calls `shared_forward_companion_for_reverse_hit`.
+/// 3. Pre-fix, `shared_forward_companion_for_reverse_hit` checked ONLY
+///    `reverse_session_key(&F, F.nat) == *reverse_key` (`R_wire != R_canonical`)
+///    and returned `None`, falling into the sessionless `NoLocalEntry` arm with
+///    `forward_egress_ifindex = 4` (`ge-7-0-0`, not in `forwarding.egress`) and
+///    revoking EVERY reply with `StaleSourceNat` (`canonical_key: None`) —
+///    dropping 100% of RG1 Group 1c UDP probe replies and stalling every
+///    split-RSS TCP stream on `fw1`.
+///
+/// Covers:
+/// - RG1 Group 1c UDP probe created on `W_fwd`, RG1 demoted, de-SNAT'd fabric
+///   reply `R_canonical` on `W_rev_fab != W_fwd` (Packet 1 synthesize + Packet 2
+///   steady hit) -> 0 `StaleSourceNat`, delivered to LAN;
+/// - Split-RSS TCP stream (`fw0`-synced `F` promoted on `W_fwd` during crash
+///   takeover, then RG1 demoted) with de-SNAT'd fabric reply `R_canonical` on
+///   `W_rev_fab != W_fwd` -> 0 `StaleSourceNat`, delivered to LAN;
+/// - Active-RG withdrawn-SNAT negative control -> STILL revokes (`StaleSourceNat`);
+/// - `#18718` stale-incarnation negative control (`R_canonical` carrying an old
+///   `session_id` after `F` is replaced by a new flow on the same tuple) -> MUST
+///   NOT borrow the new forward row (`StaleSourceNat`, dropped).
+#[test]
+fn rg1_split_fabric_canonical_reply_on_different_worker_survives_18792() {
+    use crate::afxdp::tests_split_rg_failback_18531::{
+        FABRIC, FABRIC_IFINDEX, LAN, LAN_HOST, LAN_IFINDEX, SNAT_IP, WAN_HOST, bindings,
+        fw1_owner_forwarding, imported_pair_entry, owner_ha, set_flow, split_ha,
+    };
+    use crate::afxdp::tests_support::{
+        build_txn_tcp_syn_frame_v4, build_udp_frame_v4_full, txn_meta_v4,
+        txn_run_multi_binding_with_shared_maps,
+    };
+
+    const LOCAL_FABRIC_MAC: [u8; 6] = [0x10, 0x66, 0x6a, 0x3f, 0x67, 0x60];
+    const LAN_ROUTER_MAC: [u8; 6] = [0x02, 0xbf, 0x72, 0x16, 0x02, 0x03];
+    const UDP_SPORT: u16 = 53055;
+    const UDP_DPORT: u16 = 6201;
+    const TCP_SPORT: u16 = 44826;
+    const TCP_DPORT: u16 = 5211;
+    const TCP_ACK: u8 = crate::tcp_flags::TCP_ACK;
+
+    let mut forwarding = fw1_owner_forwarding();
+    forwarding
+        .neighbors
+        .entry((LAN_IFINDEX, IpAddr::V4(LAN_HOST)))
+        .or_insert(crate::afxdp::NeighborEntry {
+            mac: [0x10, 0x66, 0x6a, 0xfd, 0x4b, 0x5c],
+        });
+    let now_ns = crate::afxdp::monotonic_nanos();
+    let now_secs = now_ns / 1_000_000_000;
+    let ha_owner = owner_ha(now_secs);
+    let ha_split = split_ha(now_secs);
+    let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
+
+    let build_udp_frame = |dst_mac: [u8; 6], src: Ipv4Addr, dst: Ipv4Addr, sp: u16, dp: u16| {
+        let mut frame = build_udp_frame_v4_full(dst_mac, src, dst, 64);
+        let l4 = 14 + 20;
+        frame[l4..l4 + 2].copy_from_slice(&sp.to_be_bytes());
+        frame[l4 + 2..l4 + 4].copy_from_slice(&dp.to_be_bytes());
+        frame[l4 + 6..l4 + 8].copy_from_slice(&0u16.to_be_bytes());
+        frame
+    };
+
+    let build_fabric_udp_reply = |fwd: &ForwardingState, sp: u16, dp: u16| {
+        let mut frame = build_udp_frame(LOCAL_FABRIC_MAC, WAN_HOST, LAN_HOST, sp, dp);
+        let [_, _, hi, lo] = fwd.zone_name_to_id["wan"].to_be_bytes();
+        frame[6..12].copy_from_slice(&[
+            0x02,
+            0xbf,
+            0x72,
+            crate::afxdp::FABRIC_ZONE_MAC_MAGIC,
+            hi,
+            lo,
+        ]);
+        let mut meta = txn_meta_v4(FABRIC_IFINDEX as u32, 0, frame.len() as u16);
+        meta.protocol = PROTO_UDP;
+        set_flow(&mut meta, IpAddr::V4(WAN_HOST), IpAddr::V4(LAN_HOST), sp, dp);
+        (frame, meta)
+    };
+
+    let build_fabric_tcp_reply = |fwd: &ForwardingState, sp: u16, dp: u16| {
+        let mut frame =
+            build_txn_tcp_syn_frame_v4(WAN_HOST, LAN_HOST, sp, dp, TCP_ACK, LOCAL_FABRIC_MAC);
+        let [_, _, hi, lo] = fwd.zone_name_to_id["wan"].to_be_bytes();
+        frame[6..12].copy_from_slice(&[
+            0x02,
+            0xbf,
+            0x72,
+            crate::afxdp::FABRIC_ZONE_MAC_MAGIC,
+            hi,
+            lo,
+        ]);
+        let mut meta = txn_meta_v4(FABRIC_IFINDEX as u32, TCP_ACK, frame.len() as u16);
+        set_flow(&mut meta, IpAddr::V4(WAN_HOST), IpAddr::V4(LAN_HOST), sp, dp);
+        (frame, meta)
+    };
+
+    // -------------------------------------------------------------------------
+    // Case 1: RG1 Group 1c UDP probe created on W_fwd (W4), RG1 demoted fw1->fw0,
+    //         de-SNAT'd fabric reply R_canonical lands on W_rev_fab (W5 != W4).
+    // -------------------------------------------------------------------------
+    {
+        let shared_sessions = Arc::new(crate::afxdp::ShardedSharedSessions::new());
+        let shared_nat = Arc::new(std::sync::Mutex::new(crate::afxdp::types::FastMap::default()));
+        let shared_wire =
+            Arc::new(std::sync::Mutex::new(crate::afxdp::types::FastMap::default()));
+        let shared_owner_rg = crate::afxdp::SharedSessionOwnerRgIndexes::default();
+
+        let mut w_fwd = SessionTable::new();
+        w_fwd.set_session_id_namespace(1, 4);
+        w_fwd.set_forwarding_revalidation_gen(7, 9);
+
+        let lan_frame = build_udp_frame(LAN_ROUTER_MAC, LAN_HOST, WAN_HOST, UDP_SPORT, UDP_DPORT);
+        let mut lan_meta = txn_meta_v4(LAN_IFINDEX as u32, 0, lan_frame.len() as u16);
+        lan_meta.protocol = PROTO_UDP;
+        set_flow(
+            &mut lan_meta,
+            IpAddr::V4(LAN_HOST),
+            IpAddr::V4(WAN_HOST),
+            UDP_SPORT,
+            UDP_DPORT,
+        );
+        let mut b_create = bindings();
+        let (_, dbg_create, _) = txn_run_multi_binding_with_shared_maps(
+            &mut b_create,
+            LAN,
+            &mut w_fwd,
+            &forwarding,
+            &ha_owner,
+            &lan_frame,
+            lan_meta,
+            &shared_sessions,
+            &shared_nat,
+            &shared_wire,
+            &shared_owner_rg,
+            7,
+            1,
+        );
+        assert_eq!(dbg_create.session_miss, 1, "Group 1c UDP probe installs on W_fwd");
+        assert_eq!(
+            b_create[0].live.tx_packets.load(Ordering::Relaxed),
+            1,
+            "initial UDP probe exits WAN while fw1 owns RG1+RG2"
+        );
+
+        // RG1 moves fw1 -> fw0 (RG2 stays on fw1).
+        crate::afxdp::shared_ops::demote_shared_owner_rgs(
+            &shared_sessions,
+            &shared_nat,
+            &shared_wire,
+            &shared_owner_rg,
+            &forwarding,
+            &dynamic_neighbors,
+            &[1],
+        );
+
+        // W_rev_fab (W5 != W4) holds NO local forward row F.
+        let mut w_rev_fab = SessionTable::new();
+        w_rev_fab.set_session_id_namespace(1, 5);
+        w_rev_fab.set_forwarding_revalidation_gen(7, 10);
+
+        for pkt in 1..=2 {
+            let (fab_frame, fab_meta) = build_fabric_udp_reply(&forwarding, UDP_DPORT, UDP_SPORT);
+            let mut b_fab = bindings();
+            let (_, dbg_fab, _) = txn_run_multi_binding_with_shared_maps(
+                &mut b_fab,
+                FABRIC,
+                &mut w_rev_fab,
+                &forwarding,
+                &ha_split,
+                &fab_frame,
+                fab_meta,
+                &shared_sessions,
+                &shared_nat,
+                &shared_wire,
+                &shared_owner_rg,
+                7,
+                2,
+            );
+            assert_eq!(
+                dbg_fab.session_hit, 1,
+                "UDP fabric reply pkt {pkt} hits synthesized R_canonical on W_rev_fab"
+            );
+            assert_eq!(
+                dbg_fab.snat_revoked_sessions, 0,
+                "UDP Group 1c fabric reply pkt {pkt} on W_rev_fab != W_fwd MUST NOT StaleSourceNat"
+            );
+            assert_eq!(
+                b_fab[LAN].live.tx_packets.load(Ordering::Relaxed),
+                1,
+                "UDP Group 1c fabric reply pkt {pkt} MUST be delivered to LAN"
+            );
+        }
+
+        // Negative control 1: Active-RG withdrawn SNAT MUST STILL revoke on W_rev_fab.
+        let mut withdrawn = forwarding.clone();
+        withdrawn.source_nat_rules.clear();
+        let (fab_frame, mut fab_meta) = build_fabric_udp_reply(&withdrawn, UDP_DPORT, UDP_SPORT);
+        fab_meta.config_generation = 8;
+        let mut b_withdrawn = bindings();
+        let (_, dbg_withdrawn, _) = txn_run_multi_binding_with_shared_maps(
+            &mut b_withdrawn,
+            FABRIC,
+            &mut w_rev_fab,
+            &withdrawn,
+            &ha_owner,
+            &fab_frame,
+            fab_meta,
+            &shared_sessions,
+            &shared_nat,
+            &shared_wire,
+            &shared_owner_rg,
+            8,
+            3,
+        );
+        assert_eq!(
+            dbg_withdrawn.snat_revoked_sessions, 1,
+            "active-RG negative control: withdrawn SNAT on R_canonical MUST still revoke"
+        );
+        assert_eq!(
+            b_withdrawn[LAN].live.tx_packets.load(Ordering::Relaxed),
+            0,
+            "active-RG negative control: withdrawn SNAT reply MUST be dropped"
+        );
+
+        // Negative control 2 (#18718): Replacing F in shared_sessions with a new
+        // incarnation (`session_id` changed) MUST reject W_rev_fab's old R_canonical.
+        let fwd_key = SessionKey {
+            addr_family: libc::AF_INET as u8,
+            protocol: PROTO_UDP,
+            src_ip: IpAddr::V4(LAN_HOST),
+            dst_ip: IpAddr::V4(WAN_HOST),
+            src_port: UDP_SPORT,
+            dst_port: UDP_DPORT,
+            discriminator: Default::default(),
+            routing_domain: 0,
+        };
+        shared_sessions.with_entry_mut(&fwd_key, |entry| {
+            let f = entry.expect("fixture: shared forward row exists");
+            f.session_id = f.session_id.wrapping_add(1);
+        });
+        let (fab_frame, mut fab_meta) = build_fabric_udp_reply(&forwarding, UDP_DPORT, UDP_SPORT);
+        fab_meta.config_generation = 9;
+        let mut b_stale_id = bindings();
+        let (_, dbg_stale_id, _) = txn_run_multi_binding_with_shared_maps(
+            &mut b_stale_id,
+            FABRIC,
+            &mut w_rev_fab,
+            &forwarding,
+            &ha_split,
+            &fab_frame,
+            fab_meta,
+            &shared_sessions,
+            &shared_nat,
+            &shared_wire,
+            &shared_owner_rg,
+            9,
+            4,
+        );
+        assert_eq!(
+            dbg_stale_id.snat_revoked_sessions, 1,
+            "#18718 negative control: stale R_canonical incarnation MUST NOT borrow replaced F"
+        );
+        assert_eq!(
+            b_stale_id[LAN].live.tx_packets.load(Ordering::Relaxed),
+            0,
+            "#18718 negative control: stale R_canonical reply MUST be dropped"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 2: Split-RSS TCP stream (fw0-synced F promoted on W_fwd during fw0
+    //         crash takeover, then RG1 demoted fw1 -> fw0), de-SNAT'd fabric
+    //         reply R_canonical arrives on W_rev_fab != W_fwd.
+    // -------------------------------------------------------------------------
+    {
+        let shared_sessions = Arc::new(crate::afxdp::ShardedSharedSessions::new());
+        let shared_nat = Arc::new(std::sync::Mutex::new(crate::afxdp::types::FastMap::default()));
+        let shared_wire =
+            Arc::new(std::sync::Mutex::new(crate::afxdp::types::FastMap::default()));
+        let shared_owner_rg = crate::afxdp::SharedSessionOwnerRgIndexes::default();
+
+        let tcp_key = SessionKey {
+            addr_family: libc::AF_INET as u8,
+            protocol: PROTO_TCP,
+            src_ip: IpAddr::V4(LAN_HOST),
+            dst_ip: IpAddr::V4(WAN_HOST),
+            src_port: TCP_SPORT,
+            dst_port: TCP_DPORT,
+            discriminator: Default::default(),
+            routing_domain: 0,
+        };
+        let mut fwd_entry = imported_pair_entry(&forwarding, tcp_key, IpAddr::V4(SNAT_IP));
+        fwd_entry.origin = SessionOrigin::SharedPromote;
+        fwd_entry.session_id = (3u64 << 48) | 8;
+        let rev_wire_entry = crate::afxdp::shared_ops::synthesized_synced_reverse_entry(
+            &forwarding,
+            &ha_owner,
+            &dynamic_neighbors,
+            &fwd_entry,
+            now_secs,
+        )
+        .expect("synthesized reverse wire companion");
+        publish_shared_session(
+            &shared_sessions,
+            &shared_nat,
+            &shared_wire,
+            &shared_owner_rg,
+            &fwd_entry,
+        );
+        publish_shared_session(
+            &shared_sessions,
+            &shared_nat,
+            &shared_wire,
+            &shared_owner_rg,
+            &rev_wire_entry,
+        );
+
+        // RG1 moves fw1 -> fw0 (demotes shared rows to SyncImport, stamps peer_egress_ifindex).
+        crate::afxdp::shared_ops::demote_shared_owner_rgs(
+            &shared_sessions,
+            &shared_nat,
+            &shared_wire,
+            &shared_owner_rg,
+            &forwarding,
+            &dynamic_neighbors,
+            &[1],
+        );
+
+        // W_rev_fab != W_fwd receives de-SNAT'd TCP ACK reply R_canonical on ge-7-0-0.
+        let mut w_rev_fab = SessionTable::new();
+        w_rev_fab.set_session_id_namespace(1, 5);
+        w_rev_fab.set_forwarding_revalidation_gen(7, 11);
+
+        for pkt in 1..=2 {
+            let (fab_frame, fab_meta) = build_fabric_tcp_reply(&forwarding, TCP_DPORT, TCP_SPORT);
+            let mut b_fab = bindings();
+            let (_, dbg_fab, _) = txn_run_multi_binding_with_shared_maps(
+                &mut b_fab,
+                FABRIC,
+                &mut w_rev_fab,
+                &forwarding,
+                &ha_split,
+                &fab_frame,
+                fab_meta,
+                &shared_sessions,
+                &shared_nat,
+                &shared_wire,
+                &shared_owner_rg,
+                7,
+                2,
+            );
+            assert_eq!(
+                dbg_fab.session_hit, 1,
+                "TCP fabric reply pkt {pkt} hits synthesized R_canonical on W_rev_fab"
+            );
+            assert_eq!(
+                dbg_fab.snat_revoked_sessions, 0,
+                "TCP split-RSS fabric reply pkt {pkt} on W_rev_fab != W_fwd MUST NOT StaleSourceNat"
+            );
+            assert_eq!(
+                b_fab[LAN].live.tx_packets.load(Ordering::Relaxed),
+                1,
+                "TCP split-RSS fabric reply pkt {pkt} MUST be delivered to LAN"
+            );
+        }
+    }
+}

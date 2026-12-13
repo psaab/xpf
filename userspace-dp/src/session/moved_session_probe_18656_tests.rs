@@ -202,6 +202,33 @@ fn wire_key_zone_fence_and_liveness_resolve_canonical_18656() {
     assert!(table.session_is_live_at(&wire, now + SEC));
 }
 
+/// #18792: `live_ingress_zone_matches_at` resolves a post-NAT fabric arrival's
+/// forward-wire alias through `forward_wire_candidate_handle` when no direct
+/// record exists at the wire tuple. That fallback must probe the direct index
+/// quietly (`entry_by_key_quiet`), never bumping `lookup_miss_no_handle` on
+/// every fabric-ingress forward-wire alias packet.
+#[test]
+fn wire_key_zone_fence_leaves_lookup_miss_no_handle_zero_18792() {
+    let (table, _forward, wire, _reverse, now) = moved_pair();
+    let zone = metadata().ingress_zone;
+    let before = table.lookup_miss_counts();
+    assert_eq!(
+        table.live_ingress_zone_matches_at(&wire, now + SEC, zone),
+        Some(true),
+        "premise: wire key resolves canonical row's ingress zone"
+    );
+    assert_eq!(
+        table.live_ingress_zone_matches_at(&wire, now + SEC, zone + 1),
+        Some(false),
+        "premise: mismatched zone reports Some(false)"
+    );
+    assert_eq!(
+        table.lookup_miss_counts(),
+        before,
+        "forward-wire alias lookup in live_ingress_zone_matches_at must not bump lookup_miss_no_handle"
+    );
+}
+
 /// #18656 (review): the likely live shape. A fabric-arrival promotion marks
 /// the moved session's row `fabric_ingress = true`, which makes a SNAT-only
 /// forward row a fabric wire placeholder for the slow path
