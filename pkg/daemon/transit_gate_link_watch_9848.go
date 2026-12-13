@@ -70,6 +70,7 @@ func (d *Daemon) transitGateWatch(refreshWake chan string) nlWatch[netlink.LinkU
 			if update.Header.Type == unix.RTM_NEWLINK || update.Header.Type == unix.RTM_DELLINK {
 				d.markRouteListenerImmediately()
 				d.rssKeyReapplier().OnLinkUpdate(update)
+				d.updateForwardingLinkHealth(update)
 				linuxName := ""
 				if update.Link != nil {
 					if attrs := update.Link.Attrs(); attrs != nil {

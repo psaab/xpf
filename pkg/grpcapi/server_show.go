@@ -155,6 +155,23 @@ func (s *Server) showText(ctx context.Context, req *pb.ShowTextRequest) (*pb.Sho
 		return s.showTestZone(req, cfg, &buf)
 	}
 
+	// #19579: intent-based weighted forwarding groups dry-run explainability & filtered show.
+	if strings.HasPrefix(req.Topic, "test-forwarding:") {
+		return s.showTestForwarding(req, &buf)
+	}
+	if strings.HasPrefix(req.Topic, "forwarding-groups:") {
+		if err := s.showForwardingGroups(strings.TrimPrefix(req.Topic, "forwarding-groups:"), &buf); err != nil {
+			return nil, err
+		}
+		return &pb.ShowTextResponse{Output: buf.String()}, nil
+	}
+	if strings.HasPrefix(req.Topic, "forwarding-policy:") {
+		if err := s.showForwardingPolicy(strings.TrimPrefix(req.Topic, "forwarding-policy:"), &buf); err != nil {
+			return nil, err
+		}
+		return &pb.ShowTextResponse{Output: buf.String()}, nil
+	}
+
 	if strings.HasPrefix(req.Topic, "firewall-filter:") {
 		return s.showFirewallFilter(req, cfg, &buf)
 	}
@@ -559,6 +576,25 @@ func (s *Server) showText(ctx context.Context, req *pb.ShowTextRequest) (*pb.Sho
 
 	case "forwarding-options-port-mirroring":
 		s.showForwardingOptionsPortMirroring(cfg, &buf)
+
+	case "bmp":
+		s.showBMP("", &buf)
+
+	case "bmp-sessions":
+		s.showBMP("sessions", &buf)
+
+	case "bmp-provenance":
+		s.showBMP("provenance", &buf)
+
+	case "forwarding-groups":
+		if err := s.showForwardingGroups("", &buf); err != nil {
+			return nil, err
+		}
+
+	case "forwarding-policy":
+		if err := s.showForwardingPolicy("", &buf); err != nil {
+			return nil, err
+		}
 
 	case "vlans":
 		s.showVLANs(cfg, &buf)

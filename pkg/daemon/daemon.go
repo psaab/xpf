@@ -16,6 +16,7 @@ import (
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sync/semaphore"
 
+	"github.com/psaab/xpf/pkg/bmp"
 	"github.com/psaab/xpf/pkg/clockskew"
 	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/coalesce"
@@ -28,6 +29,7 @@ import (
 	"github.com/psaab/xpf/pkg/eventengine"
 	"github.com/psaab/xpf/pkg/feeds"
 	"github.com/psaab/xpf/pkg/flowexport"
+	"github.com/psaab/xpf/pkg/forwarding"
 	"github.com/psaab/xpf/pkg/frr"
 	"github.com/psaab/xpf/pkg/fsatomic"
 	"github.com/psaab/xpf/pkg/grpcapi"
@@ -105,6 +107,16 @@ type Daemon struct {
 	feedHistoryMu            sync.Mutex
 	feedHistoryFenced        bool
 	feedHistoryWipeSucceeded bool
+
+	// #19579: RFC 7854 BMP provenance receiver & intent-based forwarding groups.
+	bmpReconcileMu  sync.Mutex
+	bmpMu           sync.Mutex
+	bmpSrv          *bmp.Server
+	bmpCfg          *config.BMPConfig
+	bmpErr          string
+	bmpShuttingDown atomic.Bool
+	fwdMgrOnce      sync.Once
+	fwdMgr          atomic.Pointer[forwarding.Manager]
 
 	// pendingRenameApplies is keyed by the monotonic promoted active
 	// generation. A failed apply keeps its exact ancestry available for retry;

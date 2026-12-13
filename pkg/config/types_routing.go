@@ -375,8 +375,9 @@ type RoutingOptionsConfig struct {
 	// config before Config is serialized to the routing helper.
 	routerID                  string
 	RibGroups                 map[string]*RibGroup
-	InterfaceRoutesRibGroup   string // global interface-routes { rib-group inet <name>; }
-	InterfaceRoutesRibGroupV6 string // global interface-routes { rib-group inet6 <name>; }
+	InterfaceRoutesRibGroup   string     // global interface-routes { rib-group inet <name>; }
+	InterfaceRoutesRibGroupV6 string     // global interface-routes { rib-group inet6 <name>; }
+	BMP                       *BMPConfig `json:"BMP,omitempty"`
 }
 
 // Static-route administrative distance bounds shared across strict-commit

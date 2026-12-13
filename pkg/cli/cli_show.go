@@ -394,6 +394,18 @@ func (c *CLI) handleShow(args []string) error {
 	case "routing-options":
 		return c.showRoutingOptions()
 
+	case "routing":
+		return c.handleShowRouting(args[1:])
+
+	case "bmp":
+		return c.showBMP(args[1:])
+
+	case "forwarding-groups":
+		return c.showForwardingGroups(args[1:])
+
+	case "forwarding-policy":
+		return c.showForwardingPolicy(args[1:])
+
 	case "routing-instances":
 		detail := len(args) >= 2 && args[1] == "detail"
 		return c.showRoutingInstances(detail)

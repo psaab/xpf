@@ -872,21 +872,15 @@ type ControlRequest struct {
 	LBSync *LBSyncRequest `json:"lb_sync,omitempty"`
 	// #19586: in-dataplane AF_XDP capture, stage trace, and cycle profiler control.
 	Observability *ObservabilityControlRequest `json:"observability,omitempty"`
+	// #19579: intent-based weighted forwarding groups verbs (additive).
+	ForwardingGroupsInstall *ForwardingGroupsInstallRequest `json:"forwarding_groups_install,omitempty"`
+	ForwardingGroupsElig    *ForwardingGroupsEligRequest    `json:"forwarding_groups_elig,omitempty"`
 	// haActiveUntil carries, for an update_ha_state inventory, the deadline of
 	// every Active that only a transfer pre-activation authorized (#19103 fold
 	// 2). Unexported, so it never reaches the wire. The control primitive
 	// re-expires the inventory with it after acquiring controlReqMu, and the
 	// caller reads back what was ACTUALLY sent from HAState.
 	haActiveUntil map[int]time.Time
-}
-
-// LeaseExportRequest is the #16589 paging window for the lease exports.
-// Paged distinguishes a caller that will follow continuations from a
-// pre-#16589 caller that sent no lease_export at all.
-type LeaseExportRequest struct {
-	Paged  bool   `json:"paged"`
-	Cursor string `json:"cursor,omitempty"`
-	Max    uint32 `json:"max,omitempty"`
 }
 
 type ControlResponse struct {
@@ -979,6 +973,8 @@ type ControlResponse struct {
 	LBStats *LBStatsWire `json:"lb_stats,omitempty"`
 	// #19586: in-dataplane AF_XDP capture, stage trace, and cycle profiler response.
 	Observability *ObservabilityControlResponse `json:"observability,omitempty"`
+	// #19579: intent-based forwarding group dataplane counters (`forwarding_groups_stats`).
+	ForwardingGroupsStats *ForwardingGroupsStatsResponse `json:"forwarding_groups_stats,omitempty"`
 }
 
 // QueueEpochSnapshot is one queue-number/epoch pair. It is a list rather than

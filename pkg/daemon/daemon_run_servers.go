@@ -227,6 +227,9 @@ func (d *Daemon) grpcServerConfig(eventBuf *logging.EventBuffer, fwdSampler *fwd
 		},
 		LBStateFn:  d.lbState,
 		LBAgentsFn: d.lbAgents,
+		// #19579: RFC 7854 BMP receiver status & intent-based forwarding groups.
+		BMPStatusFn:     d.bmpStatus,
+		ForwardingMgrFn: d.forwardingManager,
 		// #2079: active NAT pool-utilization alarms for
 		// `show security alarms`.
 		NATPoolAlarmsFn: d.natPoolAlarms,
@@ -1012,6 +1015,8 @@ func (d *Daemon) apiServerConfig(eventBuf *logging.EventBuffer) api.Config {
 		// loss, rotation-failure, async queue-drop, and recovery counters
 		// (local-file sibling of SyslogDropsFn).
 		AuditLogStatsFn: d.auditLogStats,
+		BMPStatusFn:     d.bmpStatus,
+		ForwardingMgrFn: d.forwardingManager,
 		// #3042: live feed-prefix overlay so the REST match-policies
 		// simulator resolves feed-backed address-names to their live
 		// CIDRs, matching what the AF_XDP helper enforces.

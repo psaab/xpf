@@ -472,6 +472,7 @@ command by editing cmdtree.
 | `pkg/appid/` | Application identification runtime mapping Junos `applications` / `application-set` definitions |
 | `pkg/argforms/` | Surface-neutral reconstruction of argument-bearing operational commands for authorization (#17179) |
 | `pkg/authz/` | Server-side principal derivation and authorization shared by REST and gRPC local control-plane surfaces (#5278/#5561) |
+| `pkg/bmp/` | Hardened RFC 7854 BGP Monitoring Protocol receiver and per-peer Adj-RIB-In provenance tracker (#19579) |
 | `pkg/bootstrapshow/` | Day-0 / bootstrap config-import outcome renderer and status vocabulary (#4184) |
 | `pkg/cli/` | Interactive Junos-style CLI |
 | `pkg/client/` | Public typed Go REST client SDK with RFC 9110 ETag/If-Match concurrency, ephemeral RIB leases, and SSE streaming (#19589) |
@@ -503,6 +504,7 @@ command by editing cmdtree.
 | `pkg/feeds/` | Dynamic address feed fetcher |
 | `pkg/firewallshow/` | Shared `show firewall` renderers (lo0 counters, DSCP rewrite annotations, implicit-discard, internal exemptions) |
 | `pkg/flowexport/` | NetFlow v9 and IPFIX (v10) flow exporters |
+| `pkg/forwarding/` | Intent-based weighted forwarding groups, 31-target eligibility tries, and dry-run explainability (#19579) |
 | `pkg/frr/` | FRR config generation + managed section in `/etc/frr/frr.conf` |
 | `pkg/fsatomic/` | Durable atomic file-replacement writers (`WriteFileDurable`, #1894) |
 | `pkg/fwdstatus/` | Forwarding-daemon health view builder/renderer for `show chassis forwarding` |

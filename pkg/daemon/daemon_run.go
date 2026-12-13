@@ -209,6 +209,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	defer d.stopFlowExportRetryLoop()   // #9166
 	defer d.stopFlowSteering()
 	defer d.stopAggregator()
+	defer d.stopBMP()                        // #19579
 	defer d.clearClusterNull0Verifier19081() // #19081
 	d.startPolicySchedulerLoopLocked()
 
@@ -1039,6 +1040,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 			}
 			return nil
 		})
+		// #19579: RFC 7854 BMP receiver status & intent-based forwarding groups.
+		shell.SetBMPStatusFn(d.bmpStatus)
+		shell.SetForwardingMgrFn(d.forwardingManager)
 		// #2079: active NAT pool-utilization alarms for `show security alarms`.
 		shell.SetNATPoolAlarmsFn(d.natPoolAlarms)
 		// #9902 F-026: active NAT pool-exhaustion alarms.

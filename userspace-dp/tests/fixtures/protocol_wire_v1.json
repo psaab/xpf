@@ -954,6 +954,70 @@
     "consume_cos_sojourn_window": true,
     "fabrics": null,
     "forwarding": null,
+    "forwarding_groups_elig": {
+      "entries": [
+        {
+          "mask": 1,
+          "prefix": "203.0.113.0/24"
+        }
+      ],
+      "state": "fresh",
+      "table_id": 0
+    },
+    "forwarding_groups_install": {
+      "groups": [
+        {
+          "fallback_drop": true,
+          "gated": true,
+          "members": [
+            {
+              "elig_bit": 1,
+              "elig_tab": 0,
+              "eligible": true,
+              "id": 4,
+              "interface": "ge-0/0/0.0",
+              "live": true,
+              "name": "isp-a",
+              "next_hop": "192.0.2.1",
+              "weight": 50
+            }
+          ],
+          "name": "transit"
+        }
+      ],
+      "policies": [
+        {
+          "interfaces": [
+            "ge-0/0/2.0"
+          ],
+          "name": "steer",
+          "terms": [
+            {
+              "app_ids": [
+                42
+              ],
+              "dst_ports": [
+                "443"
+              ],
+              "dst_prefixes": [
+                "203.0.113.0/24"
+              ],
+              "group_index": 0,
+              "name": "all",
+              "protocols": [
+                6
+              ],
+              "src_ports": [
+                "1024-65535"
+              ],
+              "src_prefixes": [
+                "10.0.0.0/8"
+              ]
+            }
+          ]
+        }
+      ]
+    },
     "ha_state": null,
     "idle_leases": [
       {
@@ -1259,6 +1323,27 @@
         "table": "inet.0"
       }
     ],
+    "forwarding_groups_stats": {
+      "app_resteered": 1,
+      "app_rewalks": 2,
+      "groups": [
+        {
+          "drops": 2,
+          "fallbacks": 1,
+          "hits": 10,
+          "name": "transit"
+        }
+      ],
+      "members": [
+        {
+          "bytes": 64000,
+          "id": 4,
+          "pkts": 100
+        }
+      ],
+      "no_member_drops": 4,
+      "redecided": 3
+    },
     "idle_leases": [
       {
         "address_only": true,
@@ -2567,6 +2652,187 @@
   },
   "forwarding_control_request": {
     "armed": false
+  },
+  "forwarding_group_elig_entry_wire": {
+    "mask": 1,
+    "prefix": "203.0.113.0/24"
+  },
+  "forwarding_group_member_stats_wire": {
+    "bytes": 64000,
+    "id": 4,
+    "pkts": 100
+  },
+  "forwarding_group_member_wire": {
+    "elig_bit": 1,
+    "elig_tab": 0,
+    "eligible": true,
+    "id": 4,
+    "interface": "ge-0/0/0.0",
+    "live": true,
+    "name": "isp-a",
+    "next_hop": "192.0.2.1",
+    "weight": 50
+  },
+  "forwarding_group_stats_wire": {
+    "drops": 2,
+    "fallbacks": 1,
+    "hits": 10,
+    "name": "transit"
+  },
+  "forwarding_group_wire": {
+    "fallback_drop": true,
+    "gated": true,
+    "members": [
+      {
+        "elig_bit": 1,
+        "elig_tab": 0,
+        "eligible": true,
+        "id": 4,
+        "interface": "ge-0/0/0.0",
+        "live": true,
+        "name": "isp-a",
+        "next_hop": "192.0.2.1",
+        "weight": 50
+      }
+    ],
+    "name": "transit"
+  },
+  "forwarding_groups_elig_request": {
+    "entries": [
+      {
+        "mask": 1,
+        "prefix": "203.0.113.0/24"
+      }
+    ],
+    "state": "fresh",
+    "table_id": 0
+  },
+  "forwarding_groups_install_request": {
+    "groups": [
+      {
+        "fallback_drop": true,
+        "gated": true,
+        "members": [
+          {
+            "elig_bit": 1,
+            "elig_tab": 0,
+            "eligible": true,
+            "id": 4,
+            "interface": "ge-0/0/0.0",
+            "live": true,
+            "name": "isp-a",
+            "next_hop": "192.0.2.1",
+            "weight": 50
+          }
+        ],
+        "name": "transit"
+      }
+    ],
+    "policies": [
+      {
+        "interfaces": [
+          "ge-0/0/2.0"
+        ],
+        "name": "steer",
+        "terms": [
+          {
+            "app_ids": [
+              42
+            ],
+            "dst_ports": [
+              "443"
+            ],
+            "dst_prefixes": [
+              "203.0.113.0/24"
+            ],
+            "group_index": 0,
+            "name": "all",
+            "protocols": [
+              6
+            ],
+            "src_ports": [
+              "1024-65535"
+            ],
+            "src_prefixes": [
+              "10.0.0.0/8"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "forwarding_groups_stats_response": {
+    "app_resteered": 1,
+    "app_rewalks": 2,
+    "groups": [
+      {
+        "drops": 2,
+        "fallbacks": 1,
+        "hits": 10,
+        "name": "transit"
+      }
+    ],
+    "members": [
+      {
+        "bytes": 64000,
+        "id": 4,
+        "pkts": 100
+      }
+    ],
+    "no_member_drops": 4,
+    "redecided": 3
+  },
+  "forwarding_policy_term_wire": {
+    "app_ids": [
+      42
+    ],
+    "dst_ports": [
+      "443"
+    ],
+    "dst_prefixes": [
+      "203.0.113.0/24"
+    ],
+    "group_index": 0,
+    "name": "all",
+    "protocols": [
+      6
+    ],
+    "src_ports": [
+      "1024-65535"
+    ],
+    "src_prefixes": [
+      "10.0.0.0/8"
+    ]
+  },
+  "forwarding_policy_wire": {
+    "interfaces": [
+      "ge-0/0/2.0"
+    ],
+    "name": "steer",
+    "terms": [
+      {
+        "app_ids": [
+          42
+        ],
+        "dst_ports": [
+          "443"
+        ],
+        "dst_prefixes": [
+          "203.0.113.0/24"
+        ],
+        "group_index": 0,
+        "name": "all",
+        "protocols": [
+          6
+        ],
+        "src_ports": [
+          "1024-65535"
+        ],
+        "src_prefixes": [
+          "10.0.0.0/8"
+        ]
+      }
+    ]
   },
   "ha_group_status": {
     "active": false,

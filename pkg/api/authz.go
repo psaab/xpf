@@ -175,6 +175,8 @@ var restReadPermissions = map[string]config.LoginClassPermission{
 	"GET /api/v1/security/zones":                       config.PermView,
 	"GET /api/v1/trace":                                config.PermView,
 	"GET /api/v1/dataplane/profile":                    config.PermView,
+	"GET /api/v1/state/bmp":                            config.PermView,
+	"GET /api/v1/state/forwarding":                     config.PermView,
 }
 
 var restMutationPermissions = map[string]config.LoginClassPermission{
@@ -227,6 +229,13 @@ var restMutationPermissions = map[string]config.LoginClassPermission{
 	"POST /api/v1/capture":           config.PermControl,
 	"POST /api/v1/trace":             config.PermControl,
 	"POST /api/v1/dataplane/profile": config.PermControl,
+
+	// Intent-based forwarding groups admin state & dry-run explainability (#19579).
+	// POST /api/v1/forwarding/explain matches CLI `test forwarding` and
+	// GET /api/v1/security/match at PermControl (policy reconnaissance gate).
+	routeForwardingMemberAdminPut:     config.PermConfig,
+	routeForwardingMemberAdminDelete:  config.PermConfig,
+	"POST /api/v1/forwarding/explain": config.PermControl,
 }
 
 // Per-route ceilings on the request body the gate will hold buffered
@@ -352,6 +361,11 @@ var restMutationBodyLimits = map[string]int64{
 	"PUT /api/v1/lb/agents/{name}":                           mutationBodySmall,
 	"DELETE /api/v1/lb/agents/{name}":                        mutationBodyNone,
 	"POST /api/v1/lb/agents/{name}/vips/{vip}/backends:sync": mutationBodyEdit,
+
+	// Intent-based forwarding groups admin state & dry-run explainability (#19579).
+	routeForwardingMemberAdminPut:     mutationBodySmall,
+	routeForwardingMemberAdminDelete:  mutationBodyNone,
+	"POST /api/v1/forwarding/explain": mutationBodySmall,
 }
 
 // mutationBodyLimit returns the buffer ceiling for a guarded route.
@@ -921,10 +935,21 @@ func credentialPrincipalUser(cfg AuthConfig, r *http.Request) (string, bool) {
 	return identity, ok
 }
 
-// normalizeRESTRoutePath maps concrete parameterized ephemeral RIB paths onto
-// their registered Go 1.22 ServeMux pattern spelling so all fail-closed authz
-// tables remain keyed on the exact registered pattern (#19589).
+// normalizeRESTRoutePath maps concrete parameterized paths (ephemeral RIB
+// #19589 and forwarding-group member admin #19579) onto their registered Go
+// 1.22 ServeMux pattern spelling so all fail-closed authz tables remain keyed
+// on the exact registered pattern.
 func normalizeRESTRoutePath(path string) string {
+	const fgPrefix = "/api/v1/forwarding/groups/"
+	if strings.HasPrefix(path, fgPrefix) && strings.HasSuffix(path, "/admin") {
+		rest := strings.TrimSuffix(strings.TrimPrefix(path, fgPrefix), "/admin")
+		parts := strings.Split(rest, "/")
+		if len(parts) == 3 && parts[1] == "members" &&
+			validRouteSegment(parts[0]) && validRouteSegment(parts[2]) {
+			return "/api/v1/forwarding/groups/{group}/members/{member}/admin"
+		}
+		return path
+	}
 	const prefix = "/api/v1/routing/ephemeral/sources/"
 	if !strings.HasPrefix(path, prefix) {
 		return path
@@ -1665,7 +1690,7 @@ const mutationBodyBudgetBytes int64 = 64 << 20 // 64 MiB
 var mutationBodyTierCeilings = map[config.LoginClassPermission]int64{
 	config.PermView:    mutationBodyBudgetBytes / 8,     // 8 MiB
 	config.PermClear:   mutationBodyBudgetBytes / 4,     // 16 MiB
-	config.PermControl: mutationBodyBudgetBytes / 4,     // 16 MiB (operator tier)
+	config.PermControl: mutationBodyBudgetBytes / 4,     // 16 MiB (operator tier; #19588, #19586, #19579)
 	config.PermConfig:  mutationBodyBudgetBytes * 3 / 4, // 48 MiB
 	config.PermMaint:   mutationBodyBudgetBytes,         // 64 MiB
 }

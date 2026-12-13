@@ -1281,6 +1281,8 @@ type ForwardingOptionsConfig struct {
 	// (workers currently busy-poll) is Stage 2 / lab-gated, so this is an
 	// accepted-but-unenforced flag that emits a commit warning.
 	AllowDataplaneSleep bool
+	ForwardingGroups    map[string]*ForwardingGroupConfig  `json:"ForwardingGroups,omitempty"`
+	ForwardingPolicies  map[string]*ForwardingPolicyConfig `json:"ForwardingPolicies,omitempty"`
 }
 
 // PortMirroringConfig holds port mirroring (SPAN) configuration.

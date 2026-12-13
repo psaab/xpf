@@ -4,6 +4,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/psaab/xpf/pkg/cmdtree"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 )
 
@@ -93,6 +94,57 @@ func TestOptionalDynamicKeywordChildForms19421(t *testing.T) {
 		}
 		if slices.Contains(got, tc.forbid) {
 			t.Errorf("ShowTextForms(%q, %q) unexpectedly contains bare parent %q: %q", tc.charge, tc.topic, tc.forbid, got)
+		}
+	}
+}
+
+func TestForwardingShowTextFormsAndCanonicalize19579(t *testing.T) {
+	for _, tc := range []struct {
+		base  string
+		topic string
+		want  []string
+	}{
+		{
+			base:  "show forwarding-groups",
+			topic: "forwarding-groups:wan",
+			want:  []string{"show forwarding-groups wan", "show forwarding-groups"},
+		},
+		{
+			base:  "show forwarding-policy",
+			topic: "forwarding-policy:lan-out",
+			want:  []string{"show forwarding-policy lan-out", "show forwarding-policy"},
+		},
+	} {
+		got, ok := ShowTextFormsFor(tc.base, tc.topic, "")
+		if !ok {
+			t.Fatalf("ShowTextFormsFor(%q, %q, \"\") returned ok=false", tc.base, tc.topic)
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("ShowTextFormsFor(%q, %q, \"\") = %q, want %q", tc.base, tc.topic, got, tc.want)
+		}
+		gotReq, ok := ShowTextForms(tc.base, &pb.ShowTextRequest{Topic: tc.topic})
+		if !ok || !slices.Equal(gotReq, tc.want) {
+			t.Errorf("ShowTextForms(%q, %q) = (%q, %v), want (%q, true)", tc.base, tc.topic, gotReq, ok, tc.want)
+		}
+	}
+
+	// Canonicalize must accept 0 or 1 selector token and reject 2+ trailing tokens.
+	for _, okWords := range [][]string{
+		{"show", "forwarding-groups"},
+		{"show", "forwarding-groups", "wan"},
+		{"show", "forwarding-policy"},
+		{"show", "forwarding-policy", "lan-out"},
+	} {
+		if _, res := cmdtree.Canonicalize(cmdtree.OperationalTree, okWords); res != cmdtree.CanonicalOK {
+			t.Errorf("Canonicalize(%q) = %v, want CanonicalOK", okWords, res)
+		}
+	}
+	for _, badWords := range [][]string{
+		{"show", "forwarding-groups", "wan", "extra"},
+		{"show", "forwarding-policy", "lan-out", "extra"},
+	} {
+		if _, res := cmdtree.Canonicalize(cmdtree.OperationalTree, badWords); res == cmdtree.CanonicalOK {
+			t.Errorf("Canonicalize(%q) = CanonicalOK, want rejection for 2+ trailing tokens", badWords)
 		}
 	}
 }

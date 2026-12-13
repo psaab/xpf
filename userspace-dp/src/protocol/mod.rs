@@ -34,6 +34,7 @@
 mod binding;
 mod control;
 mod cos;
+mod forwarding_groups;
 mod lb;
 mod nat;
 mod observability;
@@ -62,6 +63,7 @@ pub(crate) use binding::*;
 pub(crate) use session_export::*;
 pub(crate) use control::*;
 pub(crate) use cos::*;
+pub(crate) use forwarding_groups::*;
 pub(crate) use lb::*;
 pub(crate) use nat::*;
 pub(crate) use observability::*;

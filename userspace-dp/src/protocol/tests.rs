@@ -2927,6 +2927,104 @@ fn wire_invariant_default_specimens() {
         "forwarding_control_request".into(),
         dump(&ForwardingControlRequest::default()),
     );
+    let populated_fg_member = ForwardingGroupMemberWire {
+        id: 4,
+        name: "isp-a".into(),
+        next_hop: "192.0.2.1".into(),
+        interface: "ge-0/0/0.0".into(),
+        weight: 50,
+        live: true,
+        eligible: true,
+        elig_tab: 0,
+        elig_bit: 1,
+    };
+    let populated_fg_group = ForwardingGroupWire {
+        name: "transit".into(),
+        fallback_drop: true,
+        gated: true,
+        members: vec![populated_fg_member.clone()],
+    };
+    let populated_fg_term = ForwardingPolicyTermWire {
+        name: "all".into(),
+        src_prefixes: vec!["10.0.0.0/8".into()],
+        dst_prefixes: vec!["203.0.113.0/24".into()],
+        protocols: vec![6],
+        src_ports: vec!["1024-65535".into()],
+        dst_ports: vec!["443".into()],
+        app_ids: vec![42],
+        group_index: 0,
+    };
+    let populated_fg_policy = ForwardingPolicyWire {
+        name: "steer".into(),
+        interfaces: vec!["ge-0/0/2.0".into()],
+        terms: vec![populated_fg_term.clone()],
+    };
+    let populated_fg_install = ForwardingGroupsInstallRequest {
+        groups: vec![populated_fg_group.clone()],
+        policies: vec![populated_fg_policy.clone()],
+    };
+    let populated_fg_elig_entry = ForwardingGroupEligEntryWire {
+        prefix: "203.0.113.0/24".into(),
+        mask: 1,
+    };
+    let populated_fg_elig = ForwardingGroupsEligRequest {
+        table_id: 0,
+        state: "fresh".into(),
+        entries: vec![populated_fg_elig_entry.clone()],
+    };
+    let populated_fg_group_stats = ForwardingGroupStatsWire {
+        name: "transit".into(),
+        hits: 10,
+        fallbacks: 1,
+        drops: 2,
+    };
+    let populated_fg_member_stats = ForwardingGroupMemberStatsWire {
+        id: 4,
+        pkts: 100,
+        bytes: 64000,
+    };
+    let populated_fg_stats = ForwardingGroupsStatsResponse {
+        redecided: 3,
+        app_resteered: 1,
+        app_rewalks: 2,
+        no_member_drops: 4,
+        groups: vec![populated_fg_group_stats.clone()],
+        members: vec![populated_fg_member_stats.clone()],
+    };
+    s.insert(
+        "forwarding_group_elig_entry_wire".into(),
+        dump(&populated_fg_elig_entry),
+    );
+    s.insert(
+        "forwarding_group_member_stats_wire".into(),
+        dump(&populated_fg_member_stats),
+    );
+    s.insert(
+        "forwarding_group_member_wire".into(),
+        dump(&populated_fg_member),
+    );
+    s.insert(
+        "forwarding_group_stats_wire".into(),
+        dump(&populated_fg_group_stats),
+    );
+    s.insert("forwarding_group_wire".into(), dump(&populated_fg_group));
+    s.insert(
+        "forwarding_groups_elig_request".into(),
+        dump(&populated_fg_elig),
+    );
+    s.insert(
+        "forwarding_groups_install_request".into(),
+        dump(&populated_fg_install),
+    );
+    s.insert(
+        "forwarding_groups_stats_response".into(),
+        dump(&populated_fg_stats),
+    );
+    s.insert(
+        "forwarding_policy_term_wire".into(),
+        dump(&populated_fg_term),
+    );
+    s.insert("forwarding_policy_wire".into(), dump(&populated_fg_policy));
     s.insert("ha_group_status".into(), dump(&HAGroupStatus::default()));
     s.insert(
         "ha_state_update_request".into(),
@@ -3672,6 +3770,8 @@ fn wire_invariant_default_specimens() {
                 table_size: 65537,
             }),
             observability: Some(populated_obs_req.clone()),
+            forwarding_groups_install: Some(populated_fg_install.clone()),
+            forwarding_groups_elig: Some(populated_fg_elig.clone()),
             ..Default::default()
         }),
     );
@@ -3896,6 +3996,7 @@ fn wire_invariant_default_specimens() {
             pcp_sync_imported: 1,
             lb_stats: Some(populated_lb_stats),
             observability: Some(populated_obs_resp.clone()),
+            forwarding_groups_stats: Some(populated_fg_stats.clone()),
             ..Default::default()
         }),
     );

@@ -455,7 +455,7 @@ func gateLeafChangesWarnings(g gateLeaf, pre string, epath []string) bool {
 // table export`/`generate route policy`/`rib-groups import-rib` compare; the
 // `generate route discard` flag and `rib-groups import-policy` advisory/blind
 // rows are recorded in testdata/spelling_gate_members_7484.txt).
-const gateCoverageFloor = 900 // #19585 (+7, 882 -> 889) + #19580 (+11 `services load-balancer vip <*>` value-bearing leaves, 889 -> 900).
+const gateCoverageFloor = 915 // #19585 (+7, 882 -> 889) + #19580 (+11, 889 -> 900) + #19579 (+15 BMP/forwarding-group/policy leaves compared, 900 -> 915).
 
 var gateBlindCeiling = map[gateBlindClass]int{
 	// #7492 moved leaves out of `unreachable` in two rounds. The parent
@@ -682,7 +682,7 @@ var gateBlindCeiling = map[gateBlindClass]int{
 	// origin/master run of this same cell: master already exceeds the
 	// old ceilings by +8/+14/+10 from unrelated drift; only the +28
 	// delta here is this change's.)
-	gateBlindUnreachable: 193, // #19589: +3 external *-file secret leaves requiring real 0600 files on disk (unit wg private-key-file/preshared-key-file, ri bgp group authentication-key-file); previously 190 (#18847).
+	gateBlindUnreachable: 195, // #19579 (+2) + #19589 (+3 external *-file secret leaves): 190 -> 193 -> 195 (exact members in testdata/spelling_gate_members_7484.txt).
 	// #8830: read, value deliberately ignored, advisory says so. Measured at
 	// this head: vrrp-group track-interface priority-cost (inet and inet6),
 	// security log stream transport tls-profile, system dataplane
@@ -806,7 +806,7 @@ var gateBlindCeiling = map[gateBlindClass]int{
 	// named in the members registry diff, not just counted.
 	// #10078's four modeled ALG `disable` leaves are value-less flags, raising
 	// the measured ceiling 239 -> 243; their kind roots leave `unreachable`.
-	gateBlindFlag: 281, // #19331 (281 -> 280); #19580 (+1 `services load-balancer vip <*> backend <*> drain`, presence-only drain flag with no value to vary, 280 -> 281; exact member diff recorded in testdata/spelling_gate_members_7484.txt).
+	gateBlindFlag: 283, // #19331 (281 -> 280); #19580 (+1, 280 -> 281); #19579 (+2 value-less boolean flags `forwarding-options forwarding-group <*> bgp-eligibility` and `forwarding-options forwarding-policy <*> term <*> then fib`, 281 -> 283; exact member diff recorded in testdata/spelling_gate_members_7484.txt).
 	// #9882 raises it 43 -> 44. The three-color twin,
 	// `firewall three-color-policer <*> then forwarding-class`, lands here
 	// because the differential's three-color parent stanza does not compile
@@ -819,7 +819,7 @@ var gateBlindCeiling = map[gateBlindClass]int{
 	// beyond this leaf's verdict, deliberately not folded in here.
 	// #13538 moved two source-pool deterministic checks to the uniform gate,
 	// restoring spelling comparisons; tighten the measured error population.
-	gateBlindErr: 35,
+	gateBlindErr: 41, // #19579: +6 (`forwarding-options forwarding-group <*> fallback` enum check and `member <*>` 5 leaves whose parent-only member stanza requires next-hop/interface; exact member diff recorded in testdata/spelling_gate_members_7484.txt; was 35).
 	// TIGHTENED 1 -> 0. The single member of this class was
 	// `policy-options policy-statement <*> then`, and it is gone because the
 	// schema now declares that node's children instead of calling it a bare

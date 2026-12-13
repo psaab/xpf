@@ -21,6 +21,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/psaab/xpf/pkg/authz"
+	"github.com/psaab/xpf/pkg/bmp"
 	"github.com/psaab/xpf/pkg/bootstrapshow"
 	"github.com/psaab/xpf/pkg/clockskew"
 	"github.com/psaab/xpf/pkg/cluster"
@@ -34,6 +35,7 @@ import (
 	"github.com/psaab/xpf/pkg/dhcpserver"
 	"github.com/psaab/xpf/pkg/feeds"
 	"github.com/psaab/xpf/pkg/flowexport"
+	"github.com/psaab/xpf/pkg/forwarding"
 	"github.com/psaab/xpf/pkg/frr"
 	"github.com/psaab/xpf/pkg/fwdstatus"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
@@ -115,9 +117,11 @@ type Config struct {
 	// interface so applyServicesReconcile could be driven by a test; keeping
 	// this one concrete would have forced a type assertion at the hand-off and
 	// reintroduced the coupling.
-	DHCPServer    DHCPServerStatus
-	RPMResultsFn  func() []*rpm.ProbeResult   // returns live RPM results
-	IPMonStatusFn func() []ipmon.PolicyStatus // returns live ip-monitoring policy status (#1827)
+	DHCPServer      DHCPServerStatus
+	RPMResultsFn    func() []*rpm.ProbeResult   // returns live RPM results
+	IPMonStatusFn   func() []ipmon.PolicyStatus // returns live ip-monitoring policy status (#1827)
+	BMPStatusFn     func(includeProvenance bool, limit int) bmp.StatusSnapshot
+	ForwardingMgrFn func() *forwarding.Manager
 	// NATPoolAlarmsFn returns the active NAT pool-utilization alarms for
 	// `show security alarms` (#2079). nil when no monitor is wired.
 	NATPoolAlarmsFn func() []natpoolalarm.ActiveAlarm
@@ -318,6 +322,8 @@ type Server struct {
 	// Config.BootstrapImportFn; nil in a no-daemon unit-test build.
 	bootstrapImportFn    func() bootstrapshow.Snapshot
 	hostInboundAppliedFn func() hostinbound.Applied
+	bmpStatusFn          func(includeProvenance bool, limit int) bmp.StatusSnapshot
+	forwardingMgrFn      func() *forwarding.Manager
 	// requestedAddr is the primary gRPC bind requested at construction
 	// (--grpc-addr). Immutable, so it is read without effMu; it is the fallback
 	// address reported while pre-bind and on a bind failure (#6385/#6401).
@@ -473,6 +479,8 @@ func NewServer(addr string, cfg Config) *Server {
 		dhcpServer:                  cfg.DHCPServer,
 		rpmResultsFn:                cfg.RPMResultsFn,
 		ipmonStatusFn:               cfg.IPMonStatusFn,
+		bmpStatusFn:                 cfg.BMPStatusFn,
+		forwardingMgrFn:             cfg.ForwardingMgrFn,
 		natPoolAlarmsFn:             cfg.NATPoolAlarmsFn,
 		natPoolExhaustionAlarmsFn:   cfg.NATPoolExhaustionAlarmsFn,
 		clockSkewAlarmsFn:           cfg.ClockSkewAlarmsFn,
@@ -601,26 +609,6 @@ func stopGRPCServer(srv *grpc.Server, timeout time.Duration) {
 		srv.Stop()
 		<-stopped
 	}
-}
-
-// grpcHostIsLoopback reports whether a gRPC bind host is a loopback address.
-// It mirrors the web-management / cluster bind doctrine (#4903/#4928): an EMPTY
-// host is the Go wildcard spelling (`net.SplitHostPort(":50051")` yields host ""
-// and listens on ALL interfaces) and is NOT loopback; the literal "localhost"
-// is a legitimate loopback bind spelling; an unparseable, non-loopback host
-// fails safe as NON-loopback so the bind is clamped rather than left exposed.
-func grpcHostIsLoopback(host string) bool {
-	if host == "" {
-		return false
-	}
-	if host == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return false
-	}
-	return ip.IsLoopback()
 }
 
 // clampGRPCBindToLoopback pulls a non-loopback PRIMARY gRPC bind back to a

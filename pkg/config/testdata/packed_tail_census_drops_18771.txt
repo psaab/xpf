@@ -7,6 +7,16 @@ firewall policer xpfarg then discard
 firewall policer xpfarg then dscp
 firewall policer xpfarg then forwarding-class
 firewall policer xpfarg then loss-priority
+forwarding-options forwarding-group xpfarg bgp-eligibility
+forwarding-options forwarding-group xpfarg degraded-weight
+forwarding-options forwarding-group xpfarg fallback
+forwarding-options forwarding-group xpfarg member
+forwarding-options forwarding-group xpfarg routing-table
+forwarding-options forwarding-policy xpfarg attach-interface
+forwarding-options forwarding-policy xpfarg term
+forwarding-options forwarding-policy xpfarg term xpfarg from destination-port
+forwarding-options forwarding-policy xpfarg term xpfarg from protocol
+forwarding-options forwarding-policy xpfarg term xpfarg from source-port
 interfaces xpfname tunnel routing-instance destination
 interfaces xpfname unit xpfarg family inet address xpfarg vrrp-group
 interfaces xpfname unit xpfarg family inet address xpfarg vrrp-group xpfarg accept-data
@@ -50,6 +60,13 @@ routing-instances xpfname protocols bgp graceful-restart
 routing-instances xpfname protocols bgp log-updown
 routing-instances xpfname protocols bgp multipath ibgp
 routing-instances xpfname protocols bgp multipath multiple-as
+routing-options bmp allow
+routing-options bmp expiry-seconds
+routing-options bmp idle-seconds
+routing-options bmp listen
+routing-options bmp max-routes-per-peer
+routing-options bmp settle-ms
+routing-options bmp table
 schedulers scheduler xpfarg daily all-day
 schedulers scheduler xpfarg daily exclude
 schedulers scheduler xpfarg daily start-time

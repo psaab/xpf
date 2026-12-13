@@ -100,5 +100,8 @@ func finalizeForwardingOptions19484(fo *ForwardingOptionsConfig, opts compileOpt
 			}
 		}
 	}
+	if err := validateForwardingGroupsAndPolicies(fo); err != nil {
+		return err
+	}
 	return nil
 }

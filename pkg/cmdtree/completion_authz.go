@@ -44,6 +44,8 @@ const (
 	dynKindCoSSchedulerMap
 	dynKindCoSRewriteRule
 	dynKindRedundancyGroup
+	dynKindForwardingGroup
+	dynKindForwardingPolicy
 )
 
 type dynamicNodePathSpec struct {
@@ -62,6 +64,9 @@ var dynamicNodePathSpecs = []dynamicNodePathSpec{
 	{[]string{"show", "class-of-service", "rewrite-rule", "name"}, dynKindCoSRewriteRule},
 	// show firewall
 	{[]string{"show", "firewall", "filter"}, dynKindFirewallFilter},
+	// show forwarding-groups / forwarding-policy (#19579)
+	{[]string{"show", "forwarding-groups"}, dynKindForwardingGroup},
+	{[]string{"show", "forwarding-policy"}, dynKindForwardingPolicy},
 	// show route
 	{[]string{"show", "route", "table"}, dynKindRouteTable},
 	{[]string{"show", "route", "protocol"}, dynKindStatic},
@@ -441,6 +446,10 @@ func dynamicCandidateConfigPaths(
 		return cosRewriteRuleConfigPaths(cfg, candidate), "class-of-service", false, true
 	case dynKindRedundancyGroup:
 		return []string{"chassis cluster redundancy-group " + candidate}, "chassis cluster", false, true
+	case dynKindForwardingGroup:
+		return []string{"forwarding-options forwarding-group " + candidate}, "forwarding-options", false, true
+	case dynKindForwardingPolicy:
+		return []string{"forwarding-options forwarding-policy " + candidate}, "forwarding-options", false, true
 	default:
 		return nil, "", false, false
 	}

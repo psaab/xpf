@@ -116,6 +116,7 @@ const (
 	shutdownPCPStopCap          = 300 * time.Millisecond
 	shutdownFlowExportStopCap   = 500 * time.Millisecond
 	shutdownIPFIXExportStopCap  = 500 * time.Millisecond
+	shutdownBMPStopCap          = 300 * time.Millisecond
 	shutdownFeedsStopCap        = 300 * time.Millisecond
 	shutdownRPMStopCap          = 300 * time.Millisecond
 	shutdownArchiveStopCap      = 200 * time.Millisecond
@@ -385,6 +386,7 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	d.cancelNATPoolAlarm()
 	d.cancelInFlightArchives()
 	d.cancelFlowSteering()
+	d.cancelBMPNonBlocking()
 
 	if d.applyCancel != nil {
 		d.applyCancel()
@@ -748,6 +750,11 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	})
 	budget.runStep("ipfix-exporter-stop", shutdownIPFIXExportStopCap, 0, func() {
 		d.stopIPFIXExporter()
+	})
+
+	// Stop the RFC 7854 BMP provenance receiver (#19579).
+	budget.runStep("bmp-stop", shutdownBMPStopCap, 0, func() {
+		d.stopBMP()
 	})
 
 	// Clean up dynamic address feeds.

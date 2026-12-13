@@ -188,7 +188,7 @@ func TestNoCommandExemptSetIsExactlyTheOtherFamily14146(t *testing.T) {
 		if restNoCommandExempt14146[route] || isRequestDecodedRoute9952(route) || lbHealthAgentNoTwin19580[route] {
 			continue
 		}
-		found := false
+		found := route == routeForwardingMemberAdminPut || route == routeForwardingMemberAdminDelete
 		for _, p := range sixRoutes14146 {
 			if route == "GET "+p {
 				found = true

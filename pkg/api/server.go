@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/psaab/xpf/pkg/authz"
+	"github.com/psaab/xpf/pkg/bmp"
 	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/configstore"
@@ -34,6 +35,7 @@ import (
 	"github.com/psaab/xpf/pkg/eventengine"
 	"github.com/psaab/xpf/pkg/feeds"
 	"github.com/psaab/xpf/pkg/flowexport"
+	"github.com/psaab/xpf/pkg/forwarding"
 	"github.com/psaab/xpf/pkg/frr"
 	"github.com/psaab/xpf/pkg/fsatomic"
 	"github.com/psaab/xpf/pkg/fwdstatus"
@@ -588,6 +590,12 @@ type Config struct {
 	// traceoptions) for the xpf_audit_log_* families (#19508). Optional; if
 	// nil, those families are omitted.
 	AuditLogStatsFn func() []logging.AuditLogStat
+	// BMPStatusFn returns the RFC 7854 BMP receiver status and optional
+	// prefix provenance entries for /api/v1/state/bmp and /metrics (#19579).
+	BMPStatusFn func(includeProvenance bool, limit int) bmp.StatusSnapshot
+	// ForwardingMgrFn returns the intent-based weighted forwarding-groups
+	// manager for /api/v1/state/forwarding, admin control, explain, and /metrics (#19579).
+	ForwardingMgrFn func() *forwarding.Manager
 	// SNMPServeBudgetStatsFn returns SNMP request shedding, source-bucket
 	// eviction, and tracked-source counts for the xpf_snmp_* telemetry.
 	// Optional; nil omits these metrics when SNMP is not wired.
@@ -894,6 +902,8 @@ type Server struct {
 	feedsFn                              func() map[string]feeds.FeedInfo
 	syslogDropsFn                        func() []logging.SyslogDropStat
 	auditLogStatsFn                      func() []logging.AuditLogStat
+	bmpStatusFn                          func(includeProvenance bool, limit int) bmp.StatusSnapshot
+	forwardingMgrFn                      func() *forwarding.Manager
 	snmpServeBudgetStatsFn               func() (shed, evictions, trackedSources uint64)
 	fabricConnStatsFn                    func() (uint64, int64)
 	ddnsStatsFn                          func() *dhcpserver.DDNSStats
@@ -1045,6 +1055,8 @@ func NewServer(cfg Config) *Server {
 		feedsFn:                              cfg.FeedsFn,
 		syslogDropsFn:                        cfg.SyslogDropsFn,
 		auditLogStatsFn:                      cfg.AuditLogStatsFn,
+		bmpStatusFn:                          cfg.BMPStatusFn,
+		forwardingMgrFn:                      cfg.ForwardingMgrFn,
 		snmpServeBudgetStatsFn:               cfg.SNMPServeBudgetStatsFn,
 		fabricConnStatsFn:                    cfg.FabricConnStatsFn,
 		ddnsStatsFn:                          cfg.DDNSStatsFn,
@@ -1244,6 +1256,13 @@ func NewServer(cfg Config) *Server {
 
 	// Generic text show
 	mux.HandleFunc("GET /api/v1/show-text", s.showTextHandler)
+
+	// BMP provenance receiver & intent-based weighted forwarding groups (#19579)
+	mux.HandleFunc("GET /api/v1/state/bmp", s.bmpStateHandler)
+	mux.HandleFunc("GET /api/v1/state/forwarding", s.forwardingStateHandler)
+	mux.HandleFunc("PUT /api/v1/forwarding/groups/{group}/members/{member}/admin", s.forwardingAdminPutHandler)
+	mux.HandleFunc("DELETE /api/v1/forwarding/groups/{group}/members/{member}/admin", s.forwardingAdminDeleteHandler)
+	mux.HandleFunc("POST /api/v1/forwarding/explain", s.forwardingExplainHandler)
 
 	// System actions
 	mux.HandleFunc("POST /api/v1/system/action", s.systemActionHandler)

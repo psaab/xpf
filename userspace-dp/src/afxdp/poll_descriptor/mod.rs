@@ -5865,7 +5865,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // and interface-NAT local delivery is gated by this
                         // selected table. The stamp below follows the arm.
                         let fib_t0 = obs_batch.start_stage();
-                        let (resolution, resolved_in_table) =
+                        let (mut resolution, resolved_in_table) =
                             if should_block_tunnel_interface_nat_session_miss(
                                 worker_ctx.forwarding,
                                 effective_resolution_target,
@@ -5964,6 +5964,74 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 )
                             };
                         obs_batch.end_stage(crate::afxdp::stage_profile::ProfileStage::Fib, fib_t0, 1);
+                        // #19579: Intent-based weighted forwarding groups.
+                        // Evaluated ONLY on transit FIB resolutions (never before
+                        // blocked-tunnel, ingress-interface local delivery,
+                        // interface-NAT local delivery, or FIB LocalDelivery) so
+                        // catch-all forwarding policies cannot hijack router-local
+                        // (SSH/BGP/ICMP/DNS) or interface-NAT traffic.
+                        // Fast path: single Acquire load on `is_configured()` —
+                        // zero cost and zero allocations when unconfigured.
+                        if resolved_in_table
+                            && resolution.disposition != ForwardingDisposition::LocalDelivery
+                            && worker_ctx
+                                .forwarding
+                                .forwarding_groups
+                                .is_configured()
+                        {
+                            let fg_pkt = crate::forwarding_groups::PacketTuple {
+                                ingress_ifindex: meta.ingress_ifindex as i32,
+                                src_ip: flow.forward_key.src_ip,
+                                dst_ip: effective_resolution_target,
+                                proto: meta.protocol,
+                                src_port: flow.forward_key.src_port,
+                                dst_port: flow.forward_key.dst_port,
+                                app_id: 0,
+                            };
+                            if let Some(out) = worker_ctx
+                                .forwarding
+                                .forwarding_groups
+                                .evaluate_packet(
+                                    &fg_pkt,
+                                    packet_frame.len() as u64,
+                                    crate::forwarding_groups::FwdDecision::UNDECIDED,
+                                    true,
+                                )
+                            {
+                                match out.verdict {
+                                    crate::forwarding_groups::policy::ForwardingVerdict::Drop => {
+                                        binding.scratch.scratch_recycle.push(desc.addr);
+                                        continue;
+                                    }
+                                    crate::forwarding_groups::policy::ForwardingVerdict::Member {
+                                        next_hop: Some(fg_nh),
+                                        ..
+                                    } => {
+                                        resolution = enforce_ha_resolution_snapshot(
+                                            worker_ctx.forwarding,
+                                            worker_ctx.ha_state,
+                                            now_secs,
+                                            lookup_forwarding_resolution_with_dynamic(
+                                                worker_ctx.forwarding,
+                                                worker_ctx.dynamic_neighbors,
+                                                fg_nh,
+                                            )
+                                            .resolution,
+                                        );
+                                    }
+                                    // Interface-only (`next_hop: None`) members
+                                    // and `Fib` verdicts keep the transit FIB
+                                    // resolution without double-counting member
+                                    // packets (`verdict_for` skips member counter
+                                    // updates when `next_hop` is `None`).
+                                    crate::forwarding_groups::policy::ForwardingVerdict::Member {
+                                        next_hop: None,
+                                        ..
+                                    }
+                                    | crate::forwarding_groups::policy::ForwardingVerdict::Fib => {}
+                                }
+                            }
+                        }
                         // #10685: NAT64 targeting a firewall-owned IPv4 is not
                         // a valid helper LocalDelivery. This disposition hands
                         // the original IPv6 frame to the kernel without NAT64

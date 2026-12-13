@@ -38,6 +38,7 @@
 mod binding;
 mod export;
 mod forwarding;
+mod forwarding_groups;
 mod ha;
 mod idle_leases;
 mod inject_packet;
@@ -838,6 +839,17 @@ pub(crate) fn handle_stream(
                 )
                 .map(Deferred::CounterQuery);
             }
+            "forwarding_groups_install" => forwarding_groups::install(
+                &mut guard,
+                request.forwarding_groups_install.as_ref(),
+                &mut response,
+            ),
+            "forwarding_groups_elig" => forwarding_groups::update_elig(
+                &mut guard,
+                request.forwarding_groups_elig.as_ref(),
+                &mut response,
+            ),
+            "forwarding_groups_stats" => forwarding_groups::stats(&guard, &mut response),
             "rebind" => rebind::handle(&mut guard, &mut response, &mut persist_state),
             "observability_capture" => {
                 observability::handle_capture(&mut guard, request.observability, &mut response);

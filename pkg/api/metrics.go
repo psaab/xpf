@@ -318,6 +318,23 @@ type xpfCollector struct {
 	cpuSystemPct   float64
 	cpuPctValid    bool
 
+	// #19579: BMP receiver and intent-based weighted forwarding groups.
+	bmpConnected                  *prometheus.Desc
+	bmpMessagesTotal              *prometheus.Desc
+	bmpRoutesTotal                *prometheus.Desc
+	bmpParseErrorsTotal           *prometheus.Desc
+	bmpRejectedTotal              *prometheus.Desc
+	bmpIdleDropsTotal             *prometheus.Desc
+	bmpPeerUp                     *prometheus.Desc
+	forwardingGroupDecisionsTotal *prometheus.Desc
+	forwardingGroupFallbacksTotal *prometheus.Desc
+	forwardingGroupDropsTotal     *prometheus.Desc
+	forwardingMemberPacketsTotal  *prometheus.Desc
+	forwardingMemberBytesTotal    *prometheus.Desc
+	forwardingMemberSharePct      *prometheus.Desc
+	forwardingRedecidedTotal      *prometheus.Desc
+	forwardingAppResteeredTotal   *prometheus.Desc
+
 	// #1780: per-phase age of the Go periodic neighbor-maintenance loop.
 	neighborPeriodicAge *prometheus.Desc
 	frrReloadDegraded   *prometheus.Desc
@@ -1663,6 +1680,7 @@ func (c *xpfCollector) collectContext(ctx context.Context, ch chan<- prometheus.
 	// loss, queue-drop, rotation-failure, and recovery counters. Emitted
 	// before the dataplane gate alongside remote syslog drops.
 	c.collectAuditLogStats(ch)
+	c.collectBMPForwardingStats(ch)
 
 	// #2464: per-collector flow-export write-health is a control-plane
 	// signal — the exporters run independent of the dataplane — so emit it

@@ -2,6 +2,7 @@ package api
 
 import (
 	"net"
+	"net/netip"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 
+	"github.com/psaab/xpf/pkg/bmp"
 	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/configstore"
@@ -19,6 +21,7 @@ import (
 	"github.com/psaab/xpf/pkg/dhcp"
 	"github.com/psaab/xpf/pkg/dhcpserver"
 	"github.com/psaab/xpf/pkg/feeds"
+	"github.com/psaab/xpf/pkg/forwarding"
 	"github.com/psaab/xpf/pkg/ipmon"
 	"github.com/psaab/xpf/pkg/logging"
 	"github.com/psaab/xpf/pkg/pcp"
@@ -481,6 +484,38 @@ func TestCollectorDescriptorCoverage(t *testing.T) {
 					RecoveredWrites: 1,
 				},
 			}
+		},
+		// #19579: wire BMP and forwarding-group sources so every new
+		// xpf_bmp_* and xpf_forwarding_* family is checked by the pedantic registry.
+		bmpStatusFn: func(bool, int) bmp.StatusSnapshot {
+			return bmp.StatusSnapshot{
+				Configured: true,
+				Table:      "inet.0",
+				State:      "fresh",
+				Stats: bmp.Stats{
+					Connected:   true,
+					Messages:    10,
+					Routes:      4,
+					ParseErrors: 1,
+					Rejected:    1,
+					IdleDrops:   1,
+				},
+				Peers: []bmp.PeerInfo{
+					{Addr: netip.MustParseAddr("192.0.2.1"), Up: true},
+				},
+			}
+		},
+		forwardingMgrFn: func() *forwarding.Manager {
+			mgr := forwarding.NewManager()
+			_ = mgr.ApplyConfig(forwarding.ProgramConfig{
+				Groups: []forwarding.GroupSpec{{
+					Name: "wan",
+					Members: []forwarding.MemberSpec{
+						{Name: "isp-a", NextHop: netip.MustParseAddr("192.0.2.1"), Interface: "ge-0/0/0.0", Weight: 50},
+					},
+				}},
+			})
+			return mgr
 		},
 		// #13242: emit both route-listener counters so the pedantic registry
 		// checks their descriptors against Describe().

@@ -456,6 +456,7 @@ pub struct Coordinator {
     pub(in crate::afxdp) steering_owners: Arc<crate::afxdp::bpf_map::SteeringRowOwners>,
     pub(in crate::afxdp) ha: HaState,
     pub(crate) cos: SharedCoSState,
+    pub(crate) forwarding_groups: Arc<crate::forwarding_groups::ForwardingGroupEngine>,
     pub(crate) neighbors: NeighborManager,
     /// #19580: Shared Maglev L4 load-balancer engine.
     pub(crate) lb: Arc<crate::lb::LbEngine>,
@@ -765,6 +766,8 @@ impl Coordinator {
         forwarding.ipsec_sa = neighbors.ipsec_sa_monitor.store.clone();
         let lb = Arc::new(crate::lb::LbEngine::new());
         forwarding.lb = Some(lb.clone());
+        let forwarding_groups = Arc::new(crate::forwarding_groups::ForwardingGroupEngine::new());
+        forwarding.forwarding_groups = forwarding_groups.clone();
         let sessions = Arc::new(SessionManager::new());
         let workers = WorkerManager::new();
         #[cfg(test)]
@@ -800,6 +803,7 @@ impl Coordinator {
             steering_owners,
             bpf_maps,
             reinject_core,
+            forwarding_groups,
             reinject_target,
             slow_path: None,
             local_tunnel_deliveries: Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
@@ -984,6 +988,36 @@ impl Coordinator {
     /// the rejected snapshot) but preserves forwarding/validation, like
     /// stop_for_link_cycle, so a retry builds with previous = the new
     /// generation (allocator/WG/counter carry) instead of a default.
+    pub(crate) fn resolve_forwarding_ifindex(&self, name: &str) -> Option<i32> {
+        if name.is_empty() {
+            return None;
+        }
+        for (&ifidx, cfg_name) in &self.forwarding.ifindex_to_config_name {
+            if cfg_name == name {
+                return Some(ifidx);
+            }
+        }
+        for (&ifidx, linux_name) in &self.forwarding.ifindex_to_name {
+            if linux_name == name {
+                return Some(ifidx);
+            }
+        }
+        if let Some((base, "0")) = name.split_once('.') {
+            for (&ifidx, cfg_name) in &self.forwarding.ifindex_to_config_name {
+                if cfg_name == base {
+                    return Some(ifidx);
+                }
+            }
+            let linux_base = base.replace('/', "-");
+            for (&ifidx, linux_name) in &self.forwarding.ifindex_to_name {
+                if linux_name == &linux_base || linux_name == base {
+                    return Some(ifidx);
+                }
+            }
+        }
+        None
+    }
+
     pub(crate) fn stop_preserving_forwarding(&mut self) {
         self.stop_preserving_forwarding_inner();
     }
@@ -1999,6 +2033,7 @@ impl Coordinator {
         // Re-attach the shared SA store: the default above drops it.
         self.forwarding.ipsec_sa = self.neighbors.ipsec_sa_monitor.store.clone();
         self.forwarding.lb = Some(self.lb.clone());
+        self.forwarding.forwarding_groups = self.forwarding_groups.clone();
         // #6592: reset BOTH halves before the single worker-visible publish.
         // `self.validation` was defaulted further down pre-#6592 — after the
         // old `shared_validation` / `ha.forwarding` stores — which was

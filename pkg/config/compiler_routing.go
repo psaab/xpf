@@ -34,6 +34,11 @@ func compileRoutingOptions(node *Node, ro *RoutingOptionsConfig, instanceName st
 		if routerIDNode := node.FindChild("router-id"); routerIDNode != nil {
 			ro.routerID = nodeVal(routerIDNode)
 		}
+		for _, bmpNode := range node.FindChildren("bmp") {
+			if err := compileBMPConfig(bmpNode, ro); err != nil {
+				return err
+			}
+		}
 	}
 
 	// Parse forwarding-table { export <policy>; }

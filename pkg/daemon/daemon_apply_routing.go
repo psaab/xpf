@@ -191,6 +191,7 @@ func (d *Daemon) applyServicesReconcile(cfg *config.Config) (error, error) {
 	// the dataplane compile (step 2) so HOST_INBOUND_DHCP flags are
 	// active before a newly started client puts DHCP packets on the wire.
 	d.reconcileDHCPClients(cfg)
+	d.reconcileBMPAndForwarding(cfg)
 	return ipsecErr, dhcpServerErr
 }
 

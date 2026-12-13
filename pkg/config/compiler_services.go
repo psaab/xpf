@@ -2325,6 +2325,10 @@ func compileForwardingOptionsWithOpts(node *Node, fo *ForwardingOptionsConfig, o
 		fo.AllowDataplaneSleep = true
 	}
 
+	if err := compileForwardingGroupsAndPolicies(node, fo); err != nil {
+		return err
+	}
+
 	return nil
 }
 

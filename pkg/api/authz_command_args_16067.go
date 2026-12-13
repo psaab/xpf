@@ -252,6 +252,20 @@ func restArgumentForms(cfg *config.Config, route string, r *http.Request, cmd st
 		return traceFormsFromRequest(r, cmd)
 	case "POST /api/v1/dataplane/profile":
 		return profileFormsFromRequest(r, cmd)
+	case "GET /api/v1/state/bmp":
+		if _, present := r.URL.Query()["limit"]; present {
+			lim, ok := queryIntStrict(r, "limit", 256)
+			if !ok || lim < 0 || lim > 10000 {
+				return nil, false
+			}
+		}
+		prov := r.URL.Query().Get("provenance")
+		if prov == "true" || prov == "1" {
+			return argforms.CanonicalForms("show routing bmp provenance", cmd)
+		}
+		return argforms.ChargeForms(cmd), true
+	case "POST /api/v1/forwarding/explain":
+		return forwardingExplainFormsFromRequest(r, cmd)
 	}
 	// #17184: NO bare-charge default (twin of the gRPC rule). A route
 	// whose query/body carries operator argument text needs an arm
@@ -312,6 +326,7 @@ var restRoutesWithoutArgumentForms = map[string]string{
 	"POST /api/v1/flows/export/test":                 "no body selectors; the bare charge is argument-complete (#19588)",
 	"GET /api/v1/trace":                              "no query/body selectors; the bare charge is argument-complete",
 	"GET /api/v1/dataplane/profile":                  "no query/body selectors; the bare charge is argument-complete",
+	"GET /api/v1/state/forwarding":                   "no query/body selectors; the bare charge is argument-complete (#19579)",
 }
 
 // decodeBufferedJSON decodes the already-buffered mutation body and
@@ -504,6 +519,80 @@ func matchFormsFromQuery(r *http.Request, base string) ([]string, bool) {
 	// (the handler 400s it, #17081 fold); ParseInt/ParseUint above
 	// already reject "", so no silent degradation to omitted remains.
 	return argforms.MatchForms(req, base)
+}
+
+// forwardingExplainFormsFromRequest decodes POST /api/v1/forwarding/explain
+// (JSON body with query-param fallbacks matching forwardingExplainHandler) and
+// reconstructs the canonical `test forwarding ...` command line for operational
+// command-regex evaluation (#19579).
+func forwardingExplainFormsFromRequest(r *http.Request, base string) ([]string, bool) {
+	var body ForwardingExplainRequest
+	if r != nil && r.Body != nil && r.Body != http.NoBody {
+		raw, err := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		if err != nil {
+			return nil, false
+		}
+		if len(bytes.TrimSpace(raw)) > 0 {
+			if err := json.Unmarshal(raw, &body); err != nil {
+				return nil, false
+			}
+		}
+	}
+	q := r.URL.Query()
+	if body.Interface == "" {
+		body.Interface = q.Get("interface")
+	}
+	if body.Src == "" {
+		body.Src = q.Get("src")
+	}
+	if body.Dst == "" {
+		body.Dst = q.Get("dst")
+	}
+	if body.Proto == "" {
+		body.Proto = q.Get("proto")
+	}
+	if body.Application == "" {
+		body.Application = q.Get("application")
+	}
+	if body.Interface == "" || body.Src == "" || body.Dst == "" {
+		return nil, false
+	}
+	full := "test forwarding interface " + body.Interface + " source-ip " + body.Src + " destination-ip " + body.Dst
+	if body.Proto != "" {
+		if _, ok := parseForwardingProto(body.Proto); !ok {
+			return nil, false
+		}
+		full += " protocol " + body.Proto
+	}
+	if body.SrcPort != nil {
+		if *body.SrcPort < 0 || *body.SrcPort > 65535 {
+			return nil, false
+		}
+		full += " source-port " + strconv.Itoa(*body.SrcPort)
+	} else if sp := q.Get("sport"); sp != "" {
+		n, err := strconv.Atoi(sp)
+		if err != nil || n < 0 || n > 65535 {
+			return nil, false
+		}
+		full += " source-port " + strconv.Itoa(n)
+	}
+	if body.DstPort != nil {
+		if *body.DstPort < 0 || *body.DstPort > 65535 {
+			return nil, false
+		}
+		full += " destination-port " + strconv.Itoa(*body.DstPort)
+	} else if dp := q.Get("dport"); dp != "" {
+		n, err := strconv.Atoi(dp)
+		if err != nil || n < 0 || n > 65535 {
+			return nil, false
+		}
+		full += " destination-port " + strconv.Itoa(n)
+	}
+	if body.Application != "" {
+		full += " application " + body.Application
+	}
+	return argforms.CanonicalForms(full, base)
 }
 
 // argumentSampleCommands16067 are the REST surface's exemplar

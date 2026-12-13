@@ -264,6 +264,24 @@ flag (read, but value-less)	forwarding-options dhcp-relay group <*> overrides re
 flag (read, but value-less)	forwarding-options dhcp-relay group <*> overrides trust-option-82
 COMPARED	forwarding-options dhcp-relay server-group
 COMPARED	forwarding-options family inet6 mode
+flag (read, but value-less)	forwarding-options forwarding-group <*> bgp-eligibility
+COMPARED	forwarding-options forwarding-group <*> degraded-weight
+err (parent stanza does not compile)	forwarding-options forwarding-group <*> fallback
+err (parent stanza does not compile)	forwarding-options forwarding-group <*> member <*> bgp-neighbor
+err (parent stanza does not compile)	forwarding-options forwarding-group <*> member <*> drain
+err (parent stanza does not compile)	forwarding-options forwarding-group <*> member <*> interface
+err (parent stanza does not compile)	forwarding-options forwarding-group <*> member <*> next-hop
+err (parent stanza does not compile)	forwarding-options forwarding-group <*> member <*> weight
+COMPARED	forwarding-options forwarding-group <*> routing-table
+COMPARED	forwarding-options forwarding-policy <*> attach-interface
+COMPARED	forwarding-options forwarding-policy <*> term <*> from application
+COMPARED	forwarding-options forwarding-policy <*> term <*> from destination-address
+COMPARED	forwarding-options forwarding-policy <*> term <*> from destination-port
+COMPARED	forwarding-options forwarding-policy <*> term <*> from protocol
+COMPARED	forwarding-options forwarding-policy <*> term <*> from source-address
+COMPARED	forwarding-options forwarding-policy <*> term <*> from source-port
+flag (read, but value-less)	forwarding-options forwarding-policy <*> term <*> then fib
+unreachable (leaf changed nothing)	forwarding-options forwarding-policy <*> term <*> then forwarding-group
 advisory (read, value ignored, warning says so)	forwarding-options port-mirroring instance <*> family
 unreachable (leaf changed nothing)	forwarding-options port-mirroring instance <*> input egress interface
 COMPARED	forwarding-options port-mirroring instance <*> input ingress interface
@@ -815,6 +833,13 @@ advisory (read, value ignored, warning says so)	routing-instances <*> routing-op
 advisory (read, value ignored, warning says so)	routing-instances <*> vrf-table-label
 advisory (read, value ignored, warning says so)	routing-instances <*> vrf-target
 COMPARED	routing-options autonomous-system
+COMPARED	routing-options bmp allow
+COMPARED	routing-options bmp expiry-seconds
+COMPARED	routing-options bmp idle-seconds
+unreachable (leaf changed nothing)	routing-options bmp listen
+COMPARED	routing-options bmp max-routes-per-peer
+COMPARED	routing-options bmp settle-ms
+COMPARED	routing-options bmp table
 COMPARED	routing-options forwarding-table export
 flag (read, but value-less)	routing-options generate route <*> discard
 COMPARED	routing-options generate route <*> policy

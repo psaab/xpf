@@ -3,6 +3,7 @@ package api
 import (
 	"time"
 
+	"github.com/psaab/xpf/pkg/bmp"
 	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/configstore"
@@ -12,6 +13,7 @@ import (
 	"github.com/psaab/xpf/pkg/eventengine"
 	"github.com/psaab/xpf/pkg/feeds"
 	"github.com/psaab/xpf/pkg/flowexport"
+	"github.com/psaab/xpf/pkg/forwarding"
 	"github.com/psaab/xpf/pkg/fwdstatus"
 	"github.com/psaab/xpf/pkg/ipmon"
 	"github.com/psaab/xpf/pkg/lb"
@@ -97,6 +99,8 @@ type collectorDeps struct {
 	snmpServeBudgetStatsFn               func() (shed, evictions, trackedSources uint64)
 	syslogDropsFn                        func() []logging.SyslogDropStat
 	auditLogStatsFn                      func() []logging.AuditLogStat
+	bmpStatusFn                          func(includeProvenance bool, limit int) bmp.StatusSnapshot
+	forwardingMgrFn                      func() *forwarding.Manager
 	ddnsStatsFn                          func() *dhcpserver.DDNSStats
 	surfaceAStatsFn                      func() *ddns.SurfaceAStats
 	pcpStatsFn                           func() *pcp.Stats
@@ -194,6 +198,8 @@ func collectorDepsFromServer(srv *Server) collectorDeps {
 		snmpServeBudgetStatsFn:               srv.snmpServeBudgetStatsFn,
 		syslogDropsFn:                        srv.syslogDropsFn,
 		auditLogStatsFn:                      srv.auditLogStatsFn,
+		bmpStatusFn:                          srv.bmpStatusFn,
+		forwardingMgrFn:                      srv.forwardingMgrFn,
 		ddnsStatsFn:                          srv.ddnsStatsFn,
 		surfaceAStatsFn:                      srv.surfaceAStatsFn,
 		pcpStatsFn:                           srv.pcpStatsFn,

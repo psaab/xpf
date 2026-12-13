@@ -265,6 +265,33 @@ func destNATRuleNames(cfg *config.Config) []string {
 	return names
 }
 
+// forwardingGroupNames / forwardingPolicyNames return configured forwarding
+// group / policy names for `show forwarding-groups [<name>]` and
+// `show forwarding-policy [<name>]` (#19579).
+func forwardingGroupNames(cfg *config.Config) []string {
+	if cfg == nil || len(cfg.ForwardingOptions.ForwardingGroups) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(cfg.ForwardingOptions.ForwardingGroups))
+	for name := range cfg.ForwardingOptions.ForwardingGroups {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func forwardingPolicyNames(cfg *config.Config) []string {
+	if cfg == nil || len(cfg.ForwardingOptions.ForwardingPolicies) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(cfg.ForwardingOptions.ForwardingPolicies))
+	for name := range cfg.ForwardingOptions.ForwardingPolicies {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
 // sourceNATPoolNames returns the configured source-NAT pool names for
 // completion (session pool filter, deterministic-NAT lookup pool filter).
 func sourceNATPoolNames(cfg *config.Config) []string {
@@ -1027,6 +1054,18 @@ var OperationalTree = map[string]*Node{
 		}},
 		"policy-options": {Desc: "Show policy options"},
 		"event-options":  {Desc: "Show event policies"},
+		"routing": {Desc: "Show routing subsystem information", Children: map[string]*Node{
+			"bmp": {Desc: "Show RFC 7854 BMP receiver status", Children: map[string]*Node{
+				"sessions":   {Desc: "Show monitored BMP peer sessions"},
+				"provenance": {Desc: "Show prefix-to-peer provenance table"},
+			}},
+		}},
+		"bmp": {Desc: "Show RFC 7854 BMP receiver status (alias for show routing bmp)", Children: map[string]*Node{
+			"sessions":   {Desc: "Show monitored BMP peer sessions"},
+			"provenance": {Desc: "Show prefix-to-peer provenance table"},
+		}},
+		"forwarding-groups": {Desc: "Show intent-based weighted forwarding groups", DynamicFn: forwardingGroupNames},
+		"forwarding-policy": {Desc: "Show intent-based forwarding policies", DynamicFn: forwardingPolicyNames},
 		"forwarding-options": {Desc: "Show forwarding options", Children: map[string]*Node{
 			"port-mirroring": {Desc: "Show port mirroring instances"},
 		}},
@@ -1461,6 +1500,15 @@ var OperationalTree = map[string]*Node{
 			"instance": {Desc: "Routing instance for route lookup", DynamicFn: func(cfg *config.Config) []string {
 				return routingInstanceNames(cfg) // #4866: nil-skip tolerated entries
 			}},
+		}},
+		"forwarding": {Desc: "Dry-run intent-based forwarding policy evaluation", Options: true, Children: map[string]*Node{
+			"interface":        {Desc: "Ingress interface name", ValueType: ValueIdentifier},
+			"source-ip":        {Desc: "Source IP address", ValueType: ValueIPAddress},
+			"destination-ip":   {Desc: "Destination IP address", ValueType: ValueIPAddress},
+			"protocol":         {Desc: "IP protocol (tcp|udp|icmp|number)", ValueType: ValueIdentifier},
+			"source-port":      {Desc: "Source L4 port", ValueType: ValueInteger},
+			"destination-port": {Desc: "Destination L4 port", ValueType: ValueInteger},
+			"application":      {Desc: "L7/DPI application name", ValueType: ValueIdentifier},
 		}},
 		"security-zone": {Desc: "Show zone for interface", Children: map[string]*Node{
 			"interface": {Desc: "Interface name", RequiresValue: true, DynamicFn: func(cfg *config.Config) []string {

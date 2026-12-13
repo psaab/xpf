@@ -407,6 +407,14 @@ func showTextForms(base, topic, filter string) ([]string, bool) {
 			return CanonicalForms(base+" family "+family, base)
 		}
 		return nil, false
+	case "forwarding-groups", "forwarding-policy":
+		name := strings.TrimPrefix(topic, prefix+":")
+		if name == "" {
+			return nil, false
+		}
+		return CanonicalForms(base+" "+name, base)
+	case "test-forwarding":
+		return TestForwardingForms(topic, base)
 	case "test-policy":
 		return TestPolicyForms(topic, base)
 	case "test-routing":
@@ -423,6 +431,39 @@ func showTextForms(base, topic, filter string) ([]string, bool) {
 	// charge alone would silently re-open the argument-text gap for
 	// that topic, so a restricted class denies.
 	return nil, false
+}
+
+// TestForwardingForms decodes `test-forwarding:interface=...,source-ip=...,destination-ip=...`
+// into canonical `test forwarding ...` command forms (#19579).
+func TestForwardingForms(topic, base string) ([]string, bool) {
+	rest := strings.TrimPrefix(topic, "test-forwarding:")
+	if rest == "" {
+		return nil, false
+	}
+	allowed := map[string]bool{
+		"interface":        true,
+		"source-ip":        true,
+		"destination-ip":   true,
+		"protocol":         true,
+		"source-port":      true,
+		"destination-port": true,
+		"application":      true,
+	}
+	seen := map[string]bool{}
+	var parts []string
+	for _, kv := range strings.Split(rest, ",") {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || !allowed[k] || v == "" || seen[k] || strings.ContainsAny(v, " \t\r\n") {
+			return nil, false
+		}
+		seen[k] = true
+		parts = append(parts, k, v)
+	}
+	if !seen["interface"] || !seen["source-ip"] || !seen["destination-ip"] {
+		return nil, false
+	}
+	full := base + " " + strings.Join(parts, " ")
+	return CanonicalForms(full, base)
 }
 
 // PoliciesFilterForms rebuilds the console spelling of a filtered

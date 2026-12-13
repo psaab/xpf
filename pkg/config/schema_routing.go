@@ -160,6 +160,7 @@ var schemaRoutingOptions = &schemaNode{desc: "Routing options", children: map[st
 		}},
 	}},
 	"autonomous-system": {desc: "Autonomous system number", args: 1, valueType: ValueInteger, placeholder: "<as-number>", validator: ValidateInteger(1, 4294967295), children: nil},
+	"bmp":               schemaBMPNode(),
 	"router-id":         {desc: "Default router ID for routing protocols", args: 1, placeholder: "<address>", children: nil},
 	"forwarding-table": {desc: "Forwarding table", children: map[string]*schemaNode{
 		"export": {desc: "Export policy", args: 1, multi: true, placeholder: "<policy>", children: nil},
@@ -945,6 +946,8 @@ var schemaForwardingOptions = &schemaNode{desc: "Packet forwarding options", chi
 	// compiler field; the idle-yield dataplane runtime (Stage 2) is
 	// lab-gated and emits an accepted-but-unenforced commit warning.
 	"allow-dataplane-sleep": {desc: "Allow the dataplane to idle (accepted; idle-yield not yet enforced)", children: nil},
+	"forwarding-group":      schemaForwardingGroupNode(),
+	"forwarding-policy":     schemaForwardingPolicyNode(),
 	"family": {desc: "Protocol family forwarding options", compoundKey: true, children: map[string]*schemaNode{
 		"inet6": {desc: "IPv6 forwarding options", children: map[string]*schemaNode{
 			"mode": {desc: "IPv6 forwarding mode (flow-based|packet-based; packet-based is accepted-only — the dataplane is flow-based, advisory at commit)", args: 1, placeholder: "<mode>", children: nil},

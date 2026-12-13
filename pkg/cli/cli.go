@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/chzyer/readline"
+	"github.com/psaab/xpf/pkg/bmp"
 	"github.com/psaab/xpf/pkg/bootstrapshow"
 	"github.com/psaab/xpf/pkg/cliterm"
 	"github.com/psaab/xpf/pkg/clockskew"
@@ -27,6 +28,7 @@ import (
 	"github.com/psaab/xpf/pkg/dhcpserver"
 	"github.com/psaab/xpf/pkg/feeds"
 	"github.com/psaab/xpf/pkg/flowexport"
+	"github.com/psaab/xpf/pkg/forwarding"
 	"github.com/psaab/xpf/pkg/frr"
 	"github.com/psaab/xpf/pkg/fwdstatus"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
@@ -72,6 +74,8 @@ type CLI struct {
 	cluster         *cluster.Manager
 	rpmResultsFn    func() []*rpm.ProbeResult
 	ipmonStatusFn   func() []ipmon.PolicyStatus
+	bmpStatusFn     func(includeProvenance bool, limit int) bmp.StatusSnapshot
+	forwardingMgrFn func() *forwarding.Manager
 	natPoolAlarmsFn func() []natpoolalarm.ActiveAlarm
 	// natPoolExhaustionAlarmsFn returns the active NAT pool-exhaustion
 	// alarms (#9902 F-026). Nil when no monitor is wired.
@@ -370,6 +374,16 @@ func (c *CLI) SetLBStateFn(fn func() lb.StateSnapshot) {
 // agents for `show services load-balancer agents` (#19580).
 func (c *CLI) SetLBAgentsFn(fn func() []lb.AgentInfo) {
 	c.lbAgentsFn = fn
+}
+
+// SetBMPStatusFn sets a callback for retrieving RFC 7854 BMP receiver status (#19579).
+func (c *CLI) SetBMPStatusFn(fn func(includeProvenance bool, limit int) bmp.StatusSnapshot) {
+	c.bmpStatusFn = fn
+}
+
+// SetForwardingMgrFn sets a callback returning the intent-based forwarding-groups manager (#19579).
+func (c *CLI) SetForwardingMgrFn(fn func() *forwarding.Manager) {
+	c.forwardingMgrFn = fn
 }
 
 // SetNATPoolAlarmsFn sets a callback for retrieving the active NAT

@@ -32,6 +32,8 @@ func (c *CLI) handleTest(args []string) error {
 		return c.testPolicy(args[1:])
 	case "routing":
 		return c.testRouting(args[1:])
+	case "forwarding":
+		return c.testForwarding(args[1:])
 	case "security-zone":
 		return c.testSecurityZone(args[1:])
 	default:

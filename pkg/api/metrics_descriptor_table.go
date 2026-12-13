@@ -123,6 +123,7 @@ var collectorDescFamilies = []collectorDescFamily{
 	{name: "fabricconn", init: (*xpfCollector).initFabricConnDescriptors, fields: collectorDescFabricConn},
 	{name: "dataplanesafety", init: (*xpfCollector).initDataplaneSafetyDescriptors, fields: collectorDescDataplaneSafety},
 	{name: "lb", init: (*xpfCollector).initLBDescriptors, fields: collectorDescLB},
+	{name: "bmpforwarding", init: (*xpfCollector).initBMPForwardingDescriptors, fields: collectorDescBMPForwarding},
 }
 
 // initGlobalDescriptors (metrics_descriptors_global.go).
@@ -405,6 +406,25 @@ var collectorDescAuditLog = []int{
 	xpfCollectorDescFieldIndex("auditLogQueueDrops"),
 	xpfCollectorDescFieldIndex("auditLogRotationsFailed"),
 	xpfCollectorDescFieldIndex("auditLogWritesRecovered"),
+}
+
+// initBMPForwardingDescriptors (metrics_bmp_forwarding.go).
+var collectorDescBMPForwarding = []int{
+	xpfCollectorDescFieldIndex("bmpConnected"),
+	xpfCollectorDescFieldIndex("bmpMessagesTotal"),
+	xpfCollectorDescFieldIndex("bmpRoutesTotal"),
+	xpfCollectorDescFieldIndex("bmpParseErrorsTotal"),
+	xpfCollectorDescFieldIndex("bmpRejectedTotal"),
+	xpfCollectorDescFieldIndex("bmpIdleDropsTotal"),
+	xpfCollectorDescFieldIndex("bmpPeerUp"),
+	xpfCollectorDescFieldIndex("forwardingGroupDecisionsTotal"),
+	xpfCollectorDescFieldIndex("forwardingGroupFallbacksTotal"),
+	xpfCollectorDescFieldIndex("forwardingGroupDropsTotal"),
+	xpfCollectorDescFieldIndex("forwardingMemberPacketsTotal"),
+	xpfCollectorDescFieldIndex("forwardingMemberBytesTotal"),
+	xpfCollectorDescFieldIndex("forwardingMemberSharePct"),
+	xpfCollectorDescFieldIndex("forwardingRedecidedTotal"),
+	xpfCollectorDescFieldIndex("forwardingAppResteeredTotal"),
 }
 
 // initFlowExportBuildDescriptors (metrics_flowexport_build_9166.go).

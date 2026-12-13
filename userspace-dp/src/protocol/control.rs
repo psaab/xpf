@@ -14,6 +14,9 @@ use super::session_export::SessionExportRequest;
 use super::status::ProcessStatus;
 
 use super::binding::{HAGroupStatus, SessionDeltaInfo};
+use super::forwarding_groups::{
+    ForwardingGroupsEligRequest, ForwardingGroupsInstallRequest, ForwardingGroupsStatsResponse,
+};
 use super::observability::{ObservabilityControlRequest, ObservabilityControlResponse};
 use super::snapshot::{ConfigSnapshot, FabricSnapshot, NeighborSnapshot};
 
@@ -620,6 +623,20 @@ pub(crate) struct ControlRequest {
     /// #19586: in-dataplane AF_XDP capture, stage-trace, and cycle-profiler control.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observability: Option<ObservabilityControlRequest>,
+    /// #19579: intent-based weighted forwarding groups program installation.
+    #[serde(
+        rename = "forwarding_groups_install",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub forwarding_groups_install: Option<ForwardingGroupsInstallRequest>,
+    /// #19579: BGP/BMP per-destination eligibility table update.
+    #[serde(
+        rename = "forwarding_groups_elig",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub forwarding_groups_elig: Option<ForwardingGroupsEligRequest>,
 }
 
 /// A wait-start loss baseline bound to one helper instance and status epoch.
@@ -1286,6 +1303,13 @@ pub(crate) struct ControlResponse {
     /// and `observability_profile` verbs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observability: Option<ObservabilityControlResponse>,
+    /// #19579: intent-based forwarding group dataplane counters (`forwarding_groups_stats`).
+    #[serde(
+        rename = "forwarding_groups_stats",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub forwarding_groups_stats: Option<ForwardingGroupsStatsResponse>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

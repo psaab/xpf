@@ -234,7 +234,7 @@ func TestRegistryShowTextEveryScrapedTopicPricedAndCommanded16136(t *testing.T) 
 	for key, want := range frozenShowText16136 {
 		if want.permission != config.PermView {
 			switch key {
-			case "policies-check", "test-policy:", "test-routing:", "test-zone:":
+			case "policies-check", "test-forwarding:", "test-policy:", "test-routing:", "test-zone:":
 			default:
 				t.Errorf("frozen contract prices ShowText topic %q at %s; only the test-*/policies-check family may sit above view (#16136)",
 					key, permName(want.permission))

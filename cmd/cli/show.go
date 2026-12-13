@@ -389,6 +389,37 @@ func (c *ctl) handleShow(args []string) error {
 		}
 		return c.showCommand("show routing-instances")
 
+	case "routing":
+		if len(args) < 2 {
+			printRemoteTreeHelp("show routing:", "show", "routing")
+			return nil
+		}
+		if sub, ok := resolveUniquePrefix(args[1], []string{"bmp"}); ok && sub == "bmp" {
+			return c.showBMP(args[2:])
+		}
+		return fmt.Errorf("unknown show routing target: %s", args[1])
+
+	case "bmp":
+		return c.showBMP(args[1:])
+
+	case "forwarding-groups":
+		if len(args) > 2 {
+			return fmt.Errorf("usage: show forwarding-groups [<group-name>]")
+		}
+		if len(args) == 2 {
+			return c.showText("forwarding-groups:" + args[1])
+		}
+		return c.showCommand("show forwarding-groups")
+
+	case "forwarding-policy":
+		if len(args) > 2 {
+			return fmt.Errorf("usage: show forwarding-policy [<policy-name>]")
+		}
+		if len(args) == 2 {
+			return c.showText("forwarding-policy:" + args[1])
+		}
+		return c.showCommand("show forwarding-policy")
+
 	case "forwarding-options":
 		if len(args) >= 2 && args[1] == "port-mirroring" {
 			return c.showCommand("show forwarding-options port-mirroring")
