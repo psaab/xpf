@@ -130,6 +130,10 @@ COMPARED	event-options policy <*> then change-configuration commands
 unreachable (leaf changed nothing)	event-options policy <*> within <*> trigger
 flag (read, but value-less)	firewall family any filter <*> interface-specific
 COMPARED	firewall family any filter <*> term <*> from destination-address
+COMPARED	firewall family any filter <*> term <*> from destination-asn
+COMPARED	firewall family any filter <*> term <*> from destination-asn-except
+COMPARED	firewall family any filter <*> term <*> from destination-country
+COMPARED	firewall family any filter <*> term <*> from destination-country-except
 COMPARED	firewall family any filter <*> term <*> from destination-port
 COMPARED	firewall family any filter <*> term <*> from destination-port-except
 COMPARED	firewall family any filter <*> term <*> from destination-prefix-list
@@ -147,6 +151,10 @@ COMPARED	firewall family any filter <*> term <*> from next-header
 COMPARED	firewall family any filter <*> term <*> from packet-length
 COMPARED	firewall family any filter <*> term <*> from protocol
 COMPARED	firewall family any filter <*> term <*> from source-address
+COMPARED	firewall family any filter <*> term <*> from source-asn
+COMPARED	firewall family any filter <*> term <*> from source-asn-except
+COMPARED	firewall family any filter <*> term <*> from source-country
+COMPARED	firewall family any filter <*> term <*> from source-country-except
 COMPARED	firewall family any filter <*> term <*> from source-port
 COMPARED	firewall family any filter <*> term <*> from source-port-except
 COMPARED	firewall family any filter <*> term <*> from source-prefix-list
@@ -154,6 +162,10 @@ COMPARED	firewall family any filter <*> term <*> from tcp-flags
 COMPARED	firewall family any filter <*> term <*> from traffic-class
 flag (read, but value-less)	firewall family inet filter <*> interface-specific
 COMPARED	firewall family inet filter <*> term <*> from destination-address
+COMPARED	firewall family inet filter <*> term <*> from destination-asn
+COMPARED	firewall family inet filter <*> term <*> from destination-asn-except
+COMPARED	firewall family inet filter <*> term <*> from destination-country
+COMPARED	firewall family inet filter <*> term <*> from destination-country-except
 COMPARED	firewall family inet filter <*> term <*> from destination-port
 COMPARED	firewall family inet filter <*> term <*> from destination-port-except
 COMPARED	firewall family inet filter <*> term <*> from destination-prefix-list
@@ -171,6 +183,10 @@ COMPARED	firewall family inet filter <*> term <*> from next-header
 COMPARED	firewall family inet filter <*> term <*> from packet-length
 COMPARED	firewall family inet filter <*> term <*> from protocol
 COMPARED	firewall family inet filter <*> term <*> from source-address
+COMPARED	firewall family inet filter <*> term <*> from source-asn
+COMPARED	firewall family inet filter <*> term <*> from source-asn-except
+COMPARED	firewall family inet filter <*> term <*> from source-country
+COMPARED	firewall family inet filter <*> term <*> from source-country-except
 COMPARED	firewall family inet filter <*> term <*> from source-port
 COMPARED	firewall family inet filter <*> term <*> from source-port-except
 COMPARED	firewall family inet filter <*> term <*> from source-prefix-list
@@ -178,6 +194,10 @@ COMPARED	firewall family inet filter <*> term <*> from tcp-flags
 COMPARED	firewall family inet filter <*> term <*> from traffic-class
 flag (read, but value-less)	firewall family inet6 filter <*> interface-specific
 COMPARED	firewall family inet6 filter <*> term <*> from destination-address
+COMPARED	firewall family inet6 filter <*> term <*> from destination-asn
+COMPARED	firewall family inet6 filter <*> term <*> from destination-asn-except
+COMPARED	firewall family inet6 filter <*> term <*> from destination-country
+COMPARED	firewall family inet6 filter <*> term <*> from destination-country-except
 COMPARED	firewall family inet6 filter <*> term <*> from destination-port
 COMPARED	firewall family inet6 filter <*> term <*> from destination-port-except
 COMPARED	firewall family inet6 filter <*> term <*> from destination-prefix-list
@@ -195,6 +215,10 @@ COMPARED	firewall family inet6 filter <*> term <*> from next-header
 COMPARED	firewall family inet6 filter <*> term <*> from packet-length
 COMPARED	firewall family inet6 filter <*> term <*> from protocol
 COMPARED	firewall family inet6 filter <*> term <*> from source-address
+COMPARED	firewall family inet6 filter <*> term <*> from source-asn
+COMPARED	firewall family inet6 filter <*> term <*> from source-asn-except
+COMPARED	firewall family inet6 filter <*> term <*> from source-country
+COMPARED	firewall family inet6 filter <*> term <*> from source-country-except
 COMPARED	firewall family inet6 filter <*> term <*> from source-port
 COMPARED	firewall family inet6 filter <*> term <*> from source-port-except
 COMPARED	firewall family inet6 filter <*> term <*> from source-prefix-list
@@ -202,6 +226,10 @@ COMPARED	firewall family inet6 filter <*> term <*> from tcp-flags
 COMPARED	firewall family inet6 filter <*> term <*> from traffic-class
 flag (read, but value-less)	firewall filter <*> interface-specific
 COMPARED	firewall filter <*> term <*> from destination-address
+COMPARED	firewall filter <*> term <*> from destination-asn
+COMPARED	firewall filter <*> term <*> from destination-asn-except
+COMPARED	firewall filter <*> term <*> from destination-country
+COMPARED	firewall filter <*> term <*> from destination-country-except
 COMPARED	firewall filter <*> term <*> from destination-port
 COMPARED	firewall filter <*> term <*> from destination-port-except
 COMPARED	firewall filter <*> term <*> from destination-prefix-list
@@ -219,6 +247,10 @@ COMPARED	firewall filter <*> term <*> from next-header
 COMPARED	firewall filter <*> term <*> from packet-length
 COMPARED	firewall filter <*> term <*> from protocol
 COMPARED	firewall filter <*> term <*> from source-address
+COMPARED	firewall filter <*> term <*> from source-asn
+COMPARED	firewall filter <*> term <*> from source-asn-except
+COMPARED	firewall filter <*> term <*> from source-country
+COMPARED	firewall filter <*> term <*> from source-country-except
 COMPARED	firewall filter <*> term <*> from source-port
 COMPARED	firewall filter <*> term <*> from source-port-except
 COMPARED	firewall filter <*> term <*> from source-prefix-list
@@ -1168,8 +1200,16 @@ COMPARED	security policies from-zone <*> <*> <*> policy <*> match application
 advisory (read, value ignored, warning says so)	security policies from-zone <*> <*> <*> policy <*> match application-excluded
 COMPARED	security policies from-zone <*> <*> <*> policy <*> match destination-address
 flag (read, but value-less)	security policies from-zone <*> <*> <*> policy <*> match destination-address-excluded
+COMPARED	security policies from-zone <*> <*> <*> policy <*> match destination-asn
+flag (read, but value-less)	security policies from-zone <*> <*> <*> policy <*> match destination-asn-excluded
+COMPARED	security policies from-zone <*> <*> <*> policy <*> match destination-country
+flag (read, but value-less)	security policies from-zone <*> <*> <*> policy <*> match destination-country-excluded
 COMPARED	security policies from-zone <*> <*> <*> policy <*> match source-address
 flag (read, but value-less)	security policies from-zone <*> <*> <*> policy <*> match source-address-excluded
+COMPARED	security policies from-zone <*> <*> <*> policy <*> match source-asn
+flag (read, but value-less)	security policies from-zone <*> <*> <*> policy <*> match source-asn-excluded
+COMPARED	security policies from-zone <*> <*> <*> policy <*> match source-country
+flag (read, but value-less)	security policies from-zone <*> <*> <*> policy <*> match source-country-excluded
 COMPARED	security policies from-zone <*> <*> <*> policy <*> scheduler-name
 flag (read, but value-less)	security policies from-zone <*> <*> <*> policy <*> then count
 flag (read, but value-less)	security policies from-zone <*> <*> <*> policy <*> then deny count
@@ -1182,9 +1222,17 @@ COMPARED	security policies global policy <*> match application
 advisory (read, value ignored, warning says so)	security policies global policy <*> match application-excluded
 COMPARED	security policies global policy <*> match destination-address
 flag (read, but value-less)	security policies global policy <*> match destination-address-excluded
+COMPARED	security policies global policy <*> match destination-asn
+flag (read, but value-less)	security policies global policy <*> match destination-asn-excluded
+COMPARED	security policies global policy <*> match destination-country
+flag (read, but value-less)	security policies global policy <*> match destination-country-excluded
 COMPARED	security policies global policy <*> match from-zone
 COMPARED	security policies global policy <*> match source-address
 flag (read, but value-less)	security policies global policy <*> match source-address-excluded
+COMPARED	security policies global policy <*> match source-asn
+flag (read, but value-less)	security policies global policy <*> match source-asn-excluded
+COMPARED	security policies global policy <*> match source-country
+flag (read, but value-less)	security policies global policy <*> match source-country-excluded
 COMPARED	security policies global policy <*> match to-zone
 COMPARED	security policies global policy <*> scheduler-name
 flag (read, but value-less)	security policies global policy <*> then count
@@ -1245,6 +1293,15 @@ COMPARED	services flow-monitoring version-ipfix template <*> template-refresh-ra
 COMPARED	services flow-monitoring version9 template <*> flow-active-timeout
 COMPARED	services flow-monitoring version9 template <*> flow-inactive-timeout
 COMPARED	services flow-monitoring version9 template <*> template-refresh-rate seconds
+COMPARED	services geoip asn-db
+COMPARED	services geoip auto-update api-token
+COMPARED	services geoip auto-update asn-sha256
+COMPARED	services geoip auto-update asn-url
+COMPARED	services geoip auto-update interval
+COMPARED	services geoip auto-update provider
+COMPARED	services geoip auto-update sha256
+COMPARED	services geoip auto-update url
+COMPARED	services geoip country-db
 err (parent stanza does not compile)	services ip-monitoring policy <*> hold-down
 err (parent stanza does not compile)	services ip-monitoring policy <*> match rpm-probe
 err (parent stanza does not compile)	services ip-monitoring policy <*> then preferred-route route <*> next-hop

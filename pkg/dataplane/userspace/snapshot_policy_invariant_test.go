@@ -324,6 +324,7 @@ func TestFullBuilderPopulatesEverySnapshotField(t *testing.T) {
 		"AddressBooks":                  "representative config declares no address-book entries (any is a keyword, not a book)",
 		"AppCatalog":                    "representative config uses only the `any` application, which needs no catalog row",
 		"Userspace":                     "zero UserspaceConfig is the default dataplane tuning",
+		"GeoIP":                         "populated in Manager.Compile from live MMDB runtime state (m.lastGeoIP) and pushed via update_geoip (#19584)",
 	}
 	v := reflect.ValueOf(*snap)
 	typ := v.Type()

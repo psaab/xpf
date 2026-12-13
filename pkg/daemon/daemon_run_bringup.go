@@ -171,6 +171,7 @@ func (d *Daemon) initManagers(failClosed bool) error {
 	// debounce/throttle loop; the RPM transition hook is its sensor.
 	d.ipmon = ipmon.New(d.actuateRouteOverlay)
 	d.rpm.SetTransitionCallback(d.ipmon.HandleTransition)
+	d.initGeoIP()
 
 	// Create the Maglev L4 load-balancer manager (#19580) before applyConfig.
 	d.lb = lb.New(d.pushLBProgram, d.readLBStats)

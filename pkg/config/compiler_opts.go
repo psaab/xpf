@@ -4071,6 +4071,10 @@ type compileOpts struct {
 	// compiles (#19589). Strict commits always fail closed.
 	lenientSecretFiles     bool
 	judgePlaceholders18744 bool
+	// lenientGeoIP downgrades services geoip auto-update validation
+	// (validateGeoIPStrict, #19584) from a hard compile error to a warning on
+	// the tolerant load / peer-sync path.
+	lenientGeoIP bool
 }
 
 // strictCompileOpts returns the compileOpts for the strict commit /
@@ -4470,5 +4474,6 @@ func lenientCompileOpts() (o compileOpts) {
 	o.lenientSystemLoginUID11826 = true
 	o.lenientSystemAAA10831 = true
 	o.lenientSystemTimeZone = true
+	o.lenientGeoIP = true
 	return o
 }

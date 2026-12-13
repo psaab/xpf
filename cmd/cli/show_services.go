@@ -72,6 +72,23 @@ func (c *ctl) handleShowServices(args []string) error {
 		default:
 			return fmt.Errorf("unknown load-balancer target: %s (expected `summary` or `agents`)", rest[0])
 		}
+	case "geoip":
+		rest := args[1:]
+		if len(rest) == 0 {
+			printRemoteTreeHelp("show services geoip:", "show", "services", "geoip")
+			return nil
+		}
+		switch rest[0] {
+		case "status":
+			return c.showCommand("show services geoip status")
+		case "lookup":
+			if len(rest) != 2 {
+				return fmt.Errorf("usage: show services geoip lookup <ip>")
+			}
+			return c.showText("services-geoip-lookup:" + rest[1])
+		default:
+			return fmt.Errorf("unknown geoip target: %s (expected `status` or `lookup <ip>`)", rest[0])
+		}
 	default:
 		return fmt.Errorf("unknown services target: %s", args[0])
 	}

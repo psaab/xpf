@@ -998,7 +998,49 @@ type ServicesConfig struct {
 	RPM                       *RPMConfig
 	IPMonitoring              *IPMonitoringConfig // services ip-monitoring (#1827 PR-1b)
 	LoadBalancer              *LoadBalancerConfig // services load-balancer (#19580)
+	GeoIP                     *GeoIPConfig        // services geoip (#19584)
 	ApplicationIdentification bool                // DPI-based application detection
+}
+
+// GeoIPConfig configures GeoIP country and ASN databases (`services geoip`, #19584).
+type GeoIPConfig struct {
+	CountryDB  string
+	ASNDB      string
+	AutoUpdate *GeoIPAutoUpdateConfig
+}
+
+// GeoIPAutoUpdateConfig configures scheduled HTTP/HTTPS GeoIP database refresh
+// with ETag / SHA-256 caching and atomic last-known-good file replacement.
+type GeoIPAutoUpdateConfig struct {
+	Provider  string // "dbip", "ipinfo", "maxmind", "custom"
+	URL       string // optional custom country/combined DB URL
+	ASNURL    string // optional custom ASN DB URL
+	APIToken  Secret // IPinfo API token or MaxMind license key (redacted)
+	Interval  int    // refresh interval in seconds (0 = manual / default 86400)
+	SHA256    string // optional expected SHA-256 hex digest for country DB
+	ASNSHA256 string // optional expected SHA-256 hex digest for ASN DB
+}
+
+// MarshalJSON redacts credentials embedded in GeoIP auto-update URLs (#6733).
+// APIToken is already handled by Secret.MarshalJSON.
+func (g *GeoIPAutoUpdateConfig) MarshalJSON() ([]byte, error) {
+	if g == nil {
+		return []byte("null"), nil
+	}
+	type plain GeoIPAutoUpdateConfig
+	v := plain(*g)
+	v.URL = RedactURL(v.URL)
+	v.ASNURL = RedactURL(v.ASNURL)
+	return json.Marshal(v)
+}
+
+// String formats GeoIPAutoUpdateConfig with secrets and URLs redacted.
+func (g *GeoIPAutoUpdateConfig) String() string {
+	if g == nil {
+		return "<nil>"
+	}
+	return fmt.Sprintf("GeoIPAutoUpdate{provider=%q url=%q asn-url=%q api-token=%q interval=%d}",
+		g.Provider, RedactURL(g.URL), RedactURL(g.ASNURL), g.APIToken.String(), g.Interval)
 }
 
 // IPMonitoringConfig holds `services ip-monitoring` policies (#1827
@@ -1683,6 +1725,17 @@ type FirewallFilterTerm struct {
 	UnknownICMPTypes []string
 	UnknownICMPCodes []string
 	UnknownPorts     []string
+	// #19584: GeoIP country (ISO 3166-1 alpha-2) and 32-bit ASN match criteria.
+	SourceCountries       []string
+	DestCountries         []string
+	SourceCountriesExcept []string
+	DestCountriesExcept   []string
+	SourceASNs            []uint32
+	DestASNs              []uint32
+	SourceASNsExcept      []uint32
+	DestASNsExcept        []uint32
+	UnknownCountries      []string
+	UnknownASNs           []string
 	// UnknownAddresses records literal `from source-address` /
 	// `destination-address` tokens that the shared classifier cannot represent
 	// at compile time (#6463/#10011) — malformed IP/CIDR text and

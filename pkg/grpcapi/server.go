@@ -16,9 +16,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/keepalive"
-	"google.golang.org/grpc/status"
 
 	"github.com/psaab/xpf/pkg/authz"
 	"github.com/psaab/xpf/pkg/bmp"
@@ -30,7 +28,6 @@ import (
 	"github.com/psaab/xpf/pkg/configstore"
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	ddnspkg "github.com/psaab/xpf/pkg/ddns"
-	"github.com/psaab/xpf/pkg/denyaudit"
 	"github.com/psaab/xpf/pkg/dhcp"
 	"github.com/psaab/xpf/pkg/dhcpserver"
 	"github.com/psaab/xpf/pkg/feeds"
@@ -38,6 +35,7 @@ import (
 	"github.com/psaab/xpf/pkg/forwarding"
 	"github.com/psaab/xpf/pkg/frr"
 	"github.com/psaab/xpf/pkg/fwdstatus"
+	"github.com/psaab/xpf/pkg/geoip"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 	"github.com/psaab/xpf/pkg/hostinbound"
 	"github.com/psaab/xpf/pkg/ipmon"
@@ -166,6 +164,10 @@ type Config struct {
 	// (ok, message); honors the per-RG owner gate (no-op + clear message on the
 	// backup). nil when the manager is absent (NoDataplane).
 	SurfaceADDNSForceFn func(force bool) (bool, string)
+	// #19584: GeoIP database status and ad-hoc IP lookup callbacks for
+	// `show services geoip status` and `show services geoip lookup <ip>`.
+	GeoIPStatusFn func() geoip.Status
+	GeoIPLookupFn func(netip.Addr) geoip.LookupResult
 	// #2464: per-collector NetFlow v9 / IPFIX write-health for
 	// `show services flow-monitoring statistics`. nil when no flow export
 	// is wired — the show renders "no flow export configured".
@@ -294,6 +296,8 @@ type Server struct {
 	surfaceADDNSStatsFn         func() *ddnspkg.SurfaceAStats
 	surfaceADDNSStatusFn        func() []ddnspkg.SurfaceAStatusView
 	surfaceADDNSForceFn         func(force bool) (bool, string)
+	geoIPStatusFn               func() geoip.Status
+	geoIPLookupFn               func(netip.Addr) geoip.LookupResult
 	flowCollectorHealthFn       func() []flowexport.ExporterCollectorHealth
 	flowExportTestFn            func() ([]flowexport.TestExportResult, error)
 	ratesFn                     func(window time.Duration, iface string) RatesSnapshot
@@ -498,6 +502,8 @@ func NewServer(addr string, cfg Config) *Server {
 		surfaceADDNSStatsFn:         cfg.SurfaceADDNSStatsFn,
 		surfaceADDNSStatusFn:        cfg.SurfaceADDNSStatusFn,
 		surfaceADDNSForceFn:         cfg.SurfaceADDNSForceFn,
+		geoIPStatusFn:               cfg.GeoIPStatusFn,
+		geoIPLookupFn:               cfg.GeoIPLookupFn,
 		flowCollectorHealthFn:       cfg.FlowCollectorHealthFn,
 		flowExportTestFn:            cfg.FlowExportTestFn,
 		ratesFn:                     cfg.RatesFn,
@@ -1406,81 +1412,4 @@ func parseProxiedFailoverAction(action string) (rgID, nodeID int, ok bool) {
 	default:
 		return 0, 0, false
 	}
-}
-
-// isFabricSafeSystemAction reports whether a SystemAction request carries a
-// narrowly scoped operation a peer legitimately proxies over the fabric:
-// well-formed cross-node failover or the exact persistent-NAT clear action.
-//
-// Failover rebalances redundancy-group ownership, while clearing persistent NAT
-// revokes the cluster's replicated binding state. Both are peer-coordination
-// operations within the fabric trust boundary. Every other action — zeroize,
-// reboot, halt, power-off, local-only clear-* / cluster-failover-reset verbs,
-// and malformed failover suffixes — is denied on the fabric listener. Node-local
-// execution via the trusted loopback listener is unaffected.
-//
-// This is the nested-action choice over a blanket SystemAction exclusion:
-// excluding SystemAction entirely would break peer-coordinated failover and NAT
-// clear, while admitting only these exact forms keeps node-lifecycle actions
-// (zeroize/reboot/...) off the fabric surface.
-func isFabricSafeSystemAction(req interface{}) bool {
-	sa, ok := req.(*pb.SystemActionRequest)
-	if !ok {
-		return false
-	}
-	if sa.GetAction() == "clear-persistent-nat" {
-		return true
-	}
-	_, _, ok = parseProxiedFailoverAction(sa.GetAction())
-	return ok
-}
-
-// fabricAllowlistUnaryInterceptor fail-closes unary RPCs on the cluster fabric
-// listener (#4122): only peer-proxied read/monitor RPCs
-// (fabricAllowedUnaryMethods), cross-node failover and persistent-NAT clear
-// SystemAction actions (isFabricSafeSystemAction), and the proxied ShowText topic
-// (isFabricSafeShowText, #9059) are served; every other method is rejected with
-// PermissionDenied before the handler runs. The loopback
-// listener does NOT install this interceptor and keeps the full service.
-func (s *Server) fabricAllowlistUnaryInterceptor(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
-	if fabricAllowedUnaryMethods[info.FullMethod] {
-		return handler(ctx, req)
-	}
-	if info.FullMethod == pb.BpfrxService_SystemAction_FullMethodName && isFabricSafeSystemAction(req) {
-		return handler(ctx, req)
-	}
-	// #9059: same shape as the line above — a multiplexing method admitted by
-	// request content rather than by name.
-	if info.FullMethod == pb.BpfrxService_ShowText_FullMethodName && isFabricSafeShowText(req) {
-		return handler(ctx, req)
-	}
-	// #9042: network-exposed and attacker-paced. Keyed on the METHOD, which is
-	// a bounded set (the allowlist's complement over the service's own method
-	// names), so the key space cannot be grown by a caller.
-	if emit, suppressed := denyaudit.Note(denyaudit.SurfaceFabricMethod, info.FullMethod); emit {
-		slog.Warn("fabric gRPC listener denied non-allowlisted method",
-			"method", info.FullMethod, "suppressed_since_last", suppressed,
-			"denials_total", denyaudit.Total(denyaudit.SurfaceFabricMethod))
-	} else {
-		slog.Debug("fabric gRPC listener denied non-allowlisted method", "method", info.FullMethod)
-	}
-	return nil, status.Errorf(codes.PermissionDenied, "method %s is not permitted on the cluster fabric listener", info.FullMethod)
-}
-
-// fabricAllowlistStreamInterceptor fail-closes streaming RPCs on the fabric
-// listener (#4122): only MonitorInterface (fabricAllowedStreamMethods) is
-// served; every other stream is rejected with PermissionDenied.
-func (s *Server) fabricAllowlistStreamInterceptor(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-	if fabricAllowedStreamMethods[info.FullMethod] {
-		return handler(srv, ss)
-	}
-	// #9042: as above, on the streaming interceptor.
-	if emit, suppressed := denyaudit.Note(denyaudit.SurfaceFabricStream, info.FullMethod); emit {
-		slog.Warn("fabric gRPC listener denied non-allowlisted stream method",
-			"method", info.FullMethod, "suppressed_since_last", suppressed,
-			"denials_total", denyaudit.Total(denyaudit.SurfaceFabricStream))
-	} else {
-		slog.Debug("fabric gRPC listener denied non-allowlisted stream method", "method", info.FullMethod)
-	}
-	return status.Errorf(codes.PermissionDenied, "stream method %s is not permitted on the cluster fabric listener", info.FullMethod)
 }

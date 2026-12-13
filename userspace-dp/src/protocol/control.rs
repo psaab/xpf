@@ -18,6 +18,7 @@ use super::forwarding_groups::{
     ForwardingGroupsEligRequest, ForwardingGroupsInstallRequest, ForwardingGroupsStatsResponse,
 };
 use super::observability::{ObservabilityControlRequest, ObservabilityControlResponse};
+use super::security::GeoIPTableSnapshot;
 use super::snapshot::{ConfigSnapshot, FabricSnapshot, NeighborSnapshot};
 
 /// The config-snapshot wire contract version, mirrored on the Go side by
@@ -371,7 +372,14 @@ use super::snapshot::{ConfigSnapshot, FabricSnapshot, NeighborSnapshot};
 // per-packet (PPS) filter policers and DSCP remarking. Exact equality fences
 // v82 so older helpers cannot drop packet-length constraints or miscompile
 // PPS policers.
-pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 83;
+// v83 -> v84 (#19584): ConfigSnapshot carries optional `geoip` country/ASN
+// trie snapshot, PolicyRuleSnapshot carries source/destination country & ASN
+// match sets (plus `*-excluded` flags), FirewallTermSnapshot carries
+// source/destination country & ASN match sets (plus `*-except` lists), and
+// `ControlRequest` accepts `update_geoip` for lock-free atomic DB reloads.
+// Exact equality fences v83 so older helpers cannot drop GeoIP constraints
+// and fail open.
+pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 84;
 
 /// #16589: hard cap on lease rows in ONE paged lease-export response.
 /// Sized so even a worst-case row (many permitted remotes) stays far
@@ -637,6 +645,11 @@ pub(crate) struct ControlRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub forwarding_groups_elig: Option<ForwardingGroupsEligRequest>,
+    /// #19584: GeoIP prefix tables carried by the `update_geoip` control verb
+    /// for atomic lock-free `ArcSwap` replacement without dropping packets or
+    /// resetting sessions.
+    #[serde(rename = "geoip", default, skip_serializing_if = "Option::is_none")]
+    pub geoip: Option<GeoIPTableSnapshot>,
 }
 
 /// A wait-start loss baseline bound to one helper instance and status epoch.

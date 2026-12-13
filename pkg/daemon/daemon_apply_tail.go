@@ -453,6 +453,9 @@ func (d *Daemon) applyTailReconcilesWithContext(ctx context.Context, cfg *config
 	d.reconcileIPMon(cfg)
 	d.reconcileLB(cfg)
 
+	// 17d. Reconcile GeoIP databases and auto-update schedule (#19584).
+	d.reconcileGeoIP(cfg)
+
 	// 18. Refresh the DISPLAY sample of interface-monitor link state
 	// (#17132: display only; election debt is owned by pkg/cluster.Monitor).
 	if d.routing != nil && cfg.Chassis.Cluster != nil &&

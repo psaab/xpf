@@ -38,6 +38,7 @@
 // one.
 
 use super::super::*;
+use super::super::geoip::with_filter_geo;
 use super::super::tss::{TssFamily, find_next_matching_term};
 use super::matching::{V4Family, V6Family};
 // #5857: the lo0 host-bound filter meters its three-color policer on the same
@@ -165,6 +166,8 @@ fn evaluate_filter_ref_counted_family<F: TssFamily>(
     // term terminates, the accumulated modifiers ride the default Accept.
     // #16128: one family-generic body behind the v4/v6 wrappers.
     // #19585: delegates term lookup to TSS when compiled (>48 terms), linear otherwise.
+    let geo_guard = filter.has_geo_match_terms.then(|| filter.geo_table.load());
+    let extra = with_filter_geo(extra, geo_guard.as_deref());
     let mut acc = FilterResult::default();
     let mut next_idx = 0usize;
     while let Some(term_idx) = find_next_matching_term::<F>(
@@ -473,6 +476,8 @@ fn evaluate_filter_ref_non_routing_counted_family<F: TssFamily>(
     // routing evaluator never runs), so those fall-through counters are recorded
     // exactly once and never drop to zero.
     // #16128: one family-generic body behind the v4/v6 wrappers.
+    let geo_guard = filter.has_geo_match_terms.then(|| filter.geo_table.load());
+    let extra = with_filter_geo(extra, geo_guard.as_deref());
     let (always_count, replay_on_terminal_deny) = count_policy.counting();
     let mut acc = FilterResult::default();
     let mut next_idx = 0usize;
@@ -630,6 +635,8 @@ fn evaluate_filter_ref_routing_instance_counted_family<'a, F: TssFamily>(
     // `packet_bytes = 0`, so passing zero bytes is not a substitute.
     count: bool,
 ) -> Option<FilterRoutingInstanceResult<'a>> {
+    let geo_guard = filter.has_geo_match_terms.then(|| filter.geo_table.load());
+    let extra = with_filter_geo(extra, geo_guard.as_deref());
     let mut acc_log: Option<FilterLogMatch> = None;
     let mut next_idx = 0usize;
     while let Some(term_idx) = find_next_matching_term::<F>(
@@ -975,6 +982,8 @@ fn filter_ref_deny_is_flow_invariant_family<F: TssFamily>(
     dscp: u8,
     extra: TermMatchExtra<'_>,
 ) -> bool {
+    let geo_guard = filter.has_geo_match_terms.then(|| filter.geo_table.load());
+    let extra = with_filter_geo(extra, geo_guard.as_deref());
     let mut next_idx = 0usize;
     while let Some(term_idx) = find_next_matching_term::<F>(
         filter, src_ip, dst_ip, protocol, src_port, dst_port, dscp, extra, next_idx,
@@ -1241,6 +1250,8 @@ fn evaluate_filter_ref_log_match_family<F: TssFamily>(
     extra: TermMatchExtra<'_>,
     skip_routing_instance: bool,
 ) -> Option<FilterLogMatch> {
+    let geo_guard = filter.has_geo_match_terms.then(|| filter.geo_table.load());
+    let extra = with_filter_geo(extra, geo_guard.as_deref());
     let mut acc_log: Option<FilterLogMatch> = None;
     let mut final_action = FilterAction::Accept;
     let mut next_idx = 0usize;

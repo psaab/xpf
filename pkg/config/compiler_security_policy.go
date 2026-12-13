@@ -3,6 +3,8 @@ package config
 import (
 	"fmt"
 	"strings"
+
+	"github.com/psaab/xpf/pkg/geoip"
 )
 
 // containerBracketedZoneList14342 reports a bracketed multi-member zone
@@ -468,6 +470,46 @@ func compilePolicy(polInst struct {
 				// #4121: read BOTH slots via the firewallMatchValues SSOT (see
 				// the source-address arm).
 				pol.Match.Applications = append(pol.Match.Applications, firewallMatchValues(m)...)
+			case "source-country":
+				for _, v := range firewallMatchValues(m) {
+					if canon, err := geoip.NormalizeCountry(v); err == nil {
+						pol.Match.SourceCountries = append(pol.Match.SourceCountries, canon)
+					} else {
+						pol.Match.UnknownCountries = append(pol.Match.UnknownCountries, v)
+					}
+				}
+			case "destination-country":
+				for _, v := range firewallMatchValues(m) {
+					if canon, err := geoip.NormalizeCountry(v); err == nil {
+						pol.Match.DestinationCountries = append(pol.Match.DestinationCountries, canon)
+					} else {
+						pol.Match.UnknownCountries = append(pol.Match.UnknownCountries, v)
+					}
+				}
+			case "source-country-excluded":
+				pol.Match.SourceCountryExcluded = true
+			case "destination-country-excluded":
+				pol.Match.DestinationCountryExcluded = true
+			case "source-asn":
+				for _, v := range firewallMatchValues(m) {
+					if asn, err := geoip.ParseASN(v); err == nil {
+						pol.Match.SourceASNs = append(pol.Match.SourceASNs, asn)
+					} else {
+						pol.Match.UnknownASNs = append(pol.Match.UnknownASNs, v)
+					}
+				}
+			case "destination-asn":
+				for _, v := range firewallMatchValues(m) {
+					if asn, err := geoip.ParseASN(v); err == nil {
+						pol.Match.DestinationASNs = append(pol.Match.DestinationASNs, asn)
+					} else {
+						pol.Match.UnknownASNs = append(pol.Match.UnknownASNs, v)
+					}
+				}
+			case "source-asn-excluded":
+				pol.Match.SourceASNExcluded = true
+			case "destination-asn-excluded":
+				pol.Match.DestinationASNExcluded = true
 			}
 		}
 	}

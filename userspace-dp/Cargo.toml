@@ -159,3 +159,8 @@ harness = false
 [[bench]]
 name = "wg_fastpath"
 harness = false
+
+# #19584: GeoIP 16-8-8 IPv4 / 16-8-..-8 IPv6 multibit trie lookup latency gate.
+[[bench]]
+name = "geoip_lookup"
+harness = false

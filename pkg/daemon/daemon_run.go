@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"os"
 	"os/signal"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	"github.com/psaab/xpf/pkg/dhcprelay"
 	"github.com/psaab/xpf/pkg/feeds"
 	"github.com/psaab/xpf/pkg/fwdstatus"
+	"github.com/psaab/xpf/pkg/geoip"
 	"github.com/psaab/xpf/pkg/ipmon"
 	"github.com/psaab/xpf/pkg/lb"
 	"github.com/psaab/xpf/pkg/lldp"
@@ -1043,6 +1045,20 @@ func (d *Daemon) Run(ctx context.Context) error {
 		// #19579: RFC 7854 BMP receiver status & intent-based forwarding groups.
 		shell.SetBMPStatusFn(d.bmpStatus)
 		shell.SetForwardingMgrFn(d.forwardingManager)
+		shell.SetGeoIPFns(
+			func() geoip.Status {
+				if d.geoip != nil {
+					return d.geoip.Status()
+				}
+				return geoip.Status{}
+			},
+			func(ip netip.Addr) geoip.LookupResult {
+				if d.geoip != nil {
+					return d.geoip.Lookup(ip)
+				}
+				return geoip.LookupResult{IP: ip}
+			},
+		)
 		// #2079: active NAT pool-utilization alarms for `show security alarms`.
 		shell.SetNATPoolAlarmsFn(d.natPoolAlarms)
 		// #9902 F-026: active NAT pool-exhaustion alarms.

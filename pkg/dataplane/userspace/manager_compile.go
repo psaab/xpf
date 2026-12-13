@@ -426,6 +426,9 @@ func (m *Manager) Compile(cfg *config.Config) (*dataplane.CompileResult, error) 
 	snap.PolicyRenameAncestry = append([]PolicyRenameAncestry(nil), ancestry...)
 	snap.PolicySessionRebinds = append([]PolicySessionRebind(nil), rebinds...)
 	snap.ColdPathSampleMask = m.coldPathSampleMask
+	if m.lastGeoIP != nil {
+		snap.GeoIP = m.lastGeoIP
+	}
 	// HARDENING (#15742/#15937/#19349): set the authorized-clear markers on
 	// THIS full build when it empties policies, zones, or interfaces, and
 	// re-affirm full-build provenance. Only full Compile marks (partials

@@ -5,6 +5,8 @@ import (
 	"net"
 	"strconv"
 	"strings"
+
+	"github.com/psaab/xpf/pkg/geoip"
 )
 
 // policerMissingValueSuffix9882 marks an UnknownActions entry that is not an
@@ -1217,6 +1219,16 @@ type effectiveTermProjection15997 struct {
 	ValuelessFrom                 []string
 	CrossFamilyMatchSpellings     []string
 	UncoveredFamilyExcept16001    bool
+	SourceCountries               []string
+	DestCountries                 []string
+	SourceCountriesExcept         []string
+	DestCountriesExcept           []string
+	SourceASNs                    []uint32
+	DestASNs                      []uint32
+	SourceASNsExcept              []uint32
+	DestASNsExcept                []uint32
+	UnknownCountries              []string
+	UnknownASNs                   []string
 }
 
 func projectTerm15997(t *FirewallFilterTerm) effectiveTermProjection15997 {
@@ -1244,6 +1256,11 @@ func projectTerm15997(t *FirewallFilterTerm) effectiveTermProjection15997 {
 		FlexMatch: flex, HasFlexMatch: hasFlex, UnknownFlexMatch: t.UnknownFlexMatch, FlexMatchRangeNames: t.FlexMatchRangeNames,
 		UnknownFrom: t.UnknownFrom, ValuelessFrom: t.ValuelessFrom, CrossFamilyMatchSpellings: t.CrossFamilyMatchSpellings,
 		UncoveredFamilyExcept16001: t.UncoveredFamilyExcept16001,
+		SourceCountries:            t.SourceCountries, DestCountries: t.DestCountries,
+		SourceCountriesExcept: t.SourceCountriesExcept, DestCountriesExcept: t.DestCountriesExcept,
+		SourceASNs: t.SourceASNs, DestASNs: t.DestASNs,
+		SourceASNsExcept: t.SourceASNsExcept, DestASNsExcept: t.DestASNsExcept,
+		UnknownCountries: t.UnknownCountries, UnknownASNs: t.UnknownASNs,
 	}
 }
 
@@ -2381,6 +2398,70 @@ func compileFilterFrom(node *Node, term *FirewallFilterTerm, family string, rang
 			term.DestPortsExcept = append(term.DestPortsExcept, resolveFilterPortTokens(firewallMatchValues(child), term)...)
 		case "source-port-except":
 			term.SourcePortsExcept = append(term.SourcePortsExcept, resolveFilterPortTokens(firewallMatchValues(child), term)...)
+		case "source-country":
+			for _, v := range firewallMatchValues(child) {
+				if canon, err := geoip.NormalizeCountry(v); err == nil {
+					term.SourceCountries = append(term.SourceCountries, canon)
+				} else {
+					term.UnknownCountries = append(term.UnknownCountries, v)
+				}
+			}
+		case "destination-country":
+			for _, v := range firewallMatchValues(child) {
+				if canon, err := geoip.NormalizeCountry(v); err == nil {
+					term.DestCountries = append(term.DestCountries, canon)
+				} else {
+					term.UnknownCountries = append(term.UnknownCountries, v)
+				}
+			}
+		case "source-country-except":
+			for _, v := range firewallMatchValues(child) {
+				if canon, err := geoip.NormalizeCountry(v); err == nil {
+					term.SourceCountriesExcept = append(term.SourceCountriesExcept, canon)
+				} else {
+					term.UnknownCountries = append(term.UnknownCountries, v)
+				}
+			}
+		case "destination-country-except":
+			for _, v := range firewallMatchValues(child) {
+				if canon, err := geoip.NormalizeCountry(v); err == nil {
+					term.DestCountriesExcept = append(term.DestCountriesExcept, canon)
+				} else {
+					term.UnknownCountries = append(term.UnknownCountries, v)
+				}
+			}
+		case "source-asn":
+			for _, v := range firewallMatchValues(child) {
+				if asn, err := geoip.ParseASN(v); err == nil {
+					term.SourceASNs = append(term.SourceASNs, asn)
+				} else {
+					term.UnknownASNs = append(term.UnknownASNs, v)
+				}
+			}
+		case "destination-asn":
+			for _, v := range firewallMatchValues(child) {
+				if asn, err := geoip.ParseASN(v); err == nil {
+					term.DestASNs = append(term.DestASNs, asn)
+				} else {
+					term.UnknownASNs = append(term.UnknownASNs, v)
+				}
+			}
+		case "source-asn-except":
+			for _, v := range firewallMatchValues(child) {
+				if asn, err := geoip.ParseASN(v); err == nil {
+					term.SourceASNsExcept = append(term.SourceASNsExcept, asn)
+				} else {
+					term.UnknownASNs = append(term.UnknownASNs, v)
+				}
+			}
+		case "destination-asn-except":
+			for _, v := range firewallMatchValues(child) {
+				if asn, err := geoip.ParseASN(v); err == nil {
+					term.DestASNsExcept = append(term.DestASNsExcept, asn)
+				} else {
+					term.UnknownASNs = append(term.UnknownASNs, v)
+				}
+			}
 		case "icmp-type":
 			// #3205: resolve symbolic icmp-type names (echo-request, ...) to
 			// their numeric value using the family-appropriate Junos table.
@@ -2863,6 +2944,16 @@ func cloneFirewallFilter16001(f *FirewallFilter) *FirewallFilter {
 			ct.UnknownFrom = append([]string(nil), t.UnknownFrom...)
 			ct.ValuelessFrom = append([]string(nil), t.ValuelessFrom...)
 			ct.CrossFamilyMatchSpellings = append([]string(nil), t.CrossFamilyMatchSpellings...)
+			ct.SourceCountries = append([]string(nil), t.SourceCountries...)
+			ct.DestCountries = append([]string(nil), t.DestCountries...)
+			ct.SourceCountriesExcept = append([]string(nil), t.SourceCountriesExcept...)
+			ct.DestCountriesExcept = append([]string(nil), t.DestCountriesExcept...)
+			ct.SourceASNs = append([]uint32(nil), t.SourceASNs...)
+			ct.DestASNs = append([]uint32(nil), t.DestASNs...)
+			ct.SourceASNsExcept = append([]uint32(nil), t.SourceASNsExcept...)
+			ct.DestASNsExcept = append([]uint32(nil), t.DestASNsExcept...)
+			ct.UnknownCountries = append([]string(nil), t.UnknownCountries...)
+			ct.UnknownASNs = append([]string(nil), t.UnknownASNs...)
 			ct.unknownChildren = append([]string(nil), t.unknownChildren...)
 			if t.FlexMatch != nil {
 				fm := *t.FlexMatch

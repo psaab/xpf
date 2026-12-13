@@ -3448,6 +3448,49 @@ fn wire_invariant_default_specimens() {
             ..Default::default()
         }),
     );
+    let populated_geoip = GeoIPTableSnapshot {
+        generation: 1,
+        country_v4: vec![GeoIPCountryEntrySnapshot {
+            prefix: "1.1.1.0/24".into(),
+            country: "US".into(),
+        }],
+        country_v6: vec![GeoIPCountryEntrySnapshot {
+            prefix: "2001:db8::/32".into(),
+            country: "JP".into(),
+        }],
+        asn_v4: vec![GeoIPASNEntrySnapshot {
+            prefix: "1.1.1.0/24".into(),
+            asn: 13335,
+        }],
+        asn_v6: vec![GeoIPASNEntrySnapshot {
+            prefix: "2001:db8::/32".into(),
+            asn: 64500,
+        }],
+    };
+    s.insert(
+        "geoip_country_entry_snapshot".into(),
+        dump(&populated_geoip.country_v4[0]),
+    );
+    s.insert(
+        "geoip_asn_entry_snapshot".into(),
+        dump(&populated_geoip.asn_v4[0]),
+    );
+    s.insert("geoip_table_snapshot".into(), dump(&populated_geoip));
+    s.insert(
+        "policy_rule_snapshot_populated".into(),
+        dump(&PolicyRuleSnapshot {
+            name: "geo-rule".into(),
+            source_countries: vec!["US".into()],
+            destination_countries: vec!["DE".into()],
+            source_country_excluded: true,
+            destination_country_excluded: true,
+            source_asns: vec![13335],
+            destination_asns: vec![15169],
+            source_asn_excluded: true,
+            destination_asn_excluded: true,
+            ..Default::default()
+        }),
+    );
     s.insert(
         "config_snapshot_populated".into(),
         dump(&ConfigSnapshot {
@@ -3479,6 +3522,7 @@ fn wire_invariant_default_specimens() {
             clear_interfaces: true,
             cold_path_sample_mask: Some(22),
             content_digest: "16132-digest".into(),
+            geoip: Some(populated_geoip.clone()),
             // #17134: populated typed userspace subtree so the
             // shared_umem wire keys are pinned by this fixture and the
             // Go #16132 cell (previously `userspace` was `null` here,
@@ -3772,6 +3816,7 @@ fn wire_invariant_default_specimens() {
             observability: Some(populated_obs_req.clone()),
             forwarding_groups_install: Some(populated_fg_install.clone()),
             forwarding_groups_elig: Some(populated_fg_elig.clone()),
+            geoip: Some(populated_geoip.clone()),
             ..Default::default()
         }),
     );
@@ -4041,6 +4086,14 @@ fn wire_invariant_default_specimens() {
                 mask: 4,
                 match_start: "layer-4".into(),
             }),
+            source_countries: vec!["US".into()],
+            destination_countries: vec!["DE".into()],
+            source_countries_except: vec!["RU".into()],
+            destination_countries_except: vec!["CN".into()],
+            source_asns: vec![13335],
+            destination_asns: vec![15169],
+            source_asns_except: vec![64500],
+            destination_asns_except: vec![64501],
             ..Default::default()
         }),
     );
@@ -6408,7 +6461,9 @@ fn wire_fixture_completeness_16132() {
             .replace("NAT64", "Nat64")
             .replace("HA", "Ha")
             .replace("NAT", "Nat")
-            .replace("PMech", "Pmech");
+            .replace("PMech", "Pmech")
+            .replace("GeoIP", "Geoip")
+            .replace("ASN", "Asn");
         let chars: Vec<char> = expanded.chars().collect();
         let mut out = String::new();
         for (idx, ch) in chars.iter().enumerate() {

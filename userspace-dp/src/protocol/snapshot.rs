@@ -17,8 +17,8 @@ pub(crate) use super::pmech::{
 };
 use super::security::{
     AddressBookSnapshot, AppCatalogEntry, FirewallFilterSnapshot, FlowExportSnapshot,
-    PolicerSnapshot, PolicyRenameAncestry, PolicyRuleSnapshot, PolicySessionRebind,
-    ScreenMissingProfileRef, ScreenProfileSnapshot, ThreeColorPolicerSnapshot,
+    GeoIPTableSnapshot, PolicerSnapshot, PolicyRenameAncestry, PolicyRuleSnapshot,
+    PolicySessionRebind, ScreenMissingProfileRef, ScreenProfileSnapshot, ThreeColorPolicerSnapshot,
 };
 
 /// #16056: `interface_count`/`zone_count`/`policy_count` count the BUILT
@@ -1042,6 +1042,12 @@ pub(crate) struct ConfigSnapshot {
         skip_serializing_if = "String::is_empty"
     )]
     pub content_digest: String,
+    /// #19584: optional GeoIP prefix tables compiled into lock-free multibit
+    /// tries on snapshot apply. Live DB reloads may also swap the table
+    /// directly via the `update_geoip` control verb without rebuilding
+    /// forwarding state or resetting sessions.
+    #[serde(rename = "geoip", default, skip_serializing_if = "Option::is_none")]
+    pub geoip: Option<GeoIPTableSnapshot>,
 }
 
 /// Default MTU floor for the slow-path TUN (#2408). The kernel creates a TUN

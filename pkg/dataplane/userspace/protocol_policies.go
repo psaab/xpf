@@ -275,6 +275,15 @@ type FirewallTermSnapshot struct {
 	// preserve additive wire compatibility.
 	PacketLengths               []string `json:"packet_lengths,omitempty"`
 	PacketLengthUnrepresentable bool     `json:"packet_length_unrepresentable,omitempty"`
+	// #19584: GeoIP country (ISO 3166-1 alpha-2) and 32-bit ASN match sets.
+	SourceCountries       []string `json:"source_countries,omitempty"`
+	DestCountries         []string `json:"destination_countries,omitempty"`
+	SourceCountriesExcept []string `json:"source_countries_except,omitempty"`
+	DestCountriesExcept   []string `json:"destination_countries_except,omitempty"`
+	SourceASNs            []uint32 `json:"source_asns,omitempty"`
+	DestASNs              []uint32 `json:"destination_asns,omitempty"`
+	SourceASNsExcept      []uint32 `json:"source_asns_except,omitempty"`
+	DestASNsExcept        []uint32 `json:"destination_asns_except,omitempty"`
 }
 
 // FlexMatchSnapshot is the wire form of a firewall-filter term's
@@ -445,6 +454,15 @@ type PolicyRuleSnapshot struct {
 	// Populated only for global policies; a zone-pair rule leaves them empty.
 	MatchFromZones []string `json:"match_from_zones,omitempty"`
 	MatchToZones   []string `json:"match_to_zones,omitempty"`
+	// #19584: GeoIP country (ISO 3166-1 alpha-2) and 32-bit ASN match criteria.
+	SourceCountries            []string `json:"source_countries,omitempty"`
+	DestinationCountries       []string `json:"destination_countries,omitempty"`
+	SourceCountryExcluded      bool     `json:"source_country_excluded,omitempty"`
+	DestinationCountryExcluded bool     `json:"destination_country_excluded,omitempty"`
+	SourceASNs                 []uint32 `json:"source_asns,omitempty"`
+	DestinationASNs            []uint32 `json:"destination_asns,omitempty"`
+	SourceASNExcluded          bool     `json:"source_asn_excluded,omitempty"`
+	DestinationASNExcluded     bool     `json:"destination_asn_excluded,omitempty"`
 	// #3376: build-time-only diagnostic detail (deliberately NOT serialized —
 	// no JSON tag, never carried on the wire). When buildOneRuleSnapshot
 	// collapses an unrepresentable side to the fail-closed sentinel (#3261), it
@@ -493,4 +511,25 @@ type PolicyRuleSnapshot struct {
 	// application-term markers carry the quarantine to Rust. Used to surface
 	// the operator-facing per-rule quarantine diagnostic.
 	dnsUnavailableFailClosed bool
+}
+
+// GeoIPCountryEntrySnapshot is the wire DTO for one CIDR -> ISO country entry (#19584).
+type GeoIPCountryEntrySnapshot struct {
+	Prefix  string `json:"prefix"`
+	Country string `json:"country"`
+}
+
+// GeoIPASNEntrySnapshot is the wire DTO for one CIDR -> 32-bit ASN entry (#19584).
+type GeoIPASNEntrySnapshot struct {
+	Prefix string `json:"prefix"`
+	ASN    uint32 `json:"asn"`
+}
+
+// GeoIPTableSnapshot carries compiled country & ASN prefix tables to userspace-dp (#19584).
+type GeoIPTableSnapshot struct {
+	Generation uint64                      `json:"generation"`
+	CountryV4  []GeoIPCountryEntrySnapshot `json:"country_v4,omitempty"`
+	CountryV6  []GeoIPCountryEntrySnapshot `json:"country_v6,omitempty"`
+	ASNV4      []GeoIPASNEntrySnapshot     `json:"asn_v4,omitempty"`
+	ASNV6      []GeoIPASNEntrySnapshot     `json:"asn_v6,omitempty"`
 }

@@ -1,0 +1,578 @@
+package geoip
+
+import (
+	"context"
+	"fmt"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+)
+
+// CountryPrefixEntry is one canonical prefix -> country mapping for dataplane
+// trie compilation.
+type CountryPrefixEntry struct {
+	Prefix  string `json:"prefix"`
+	Country string `json:"country"` // 2-letter uppercase ISO 3166-1 alpha-2
+}
+
+// ASNPrefixEntry is one canonical prefix -> ASN mapping for dataplane trie
+// compilation.
+type ASNPrefixEntry struct {
+	Prefix string `json:"prefix"`
+	ASN    uint32 `json:"asn"`
+}
+
+// TableSnapshot is the compiled, immutable prefix set pushed to userspace-dp
+// to build its lock-free multibit tries.
+type TableSnapshot struct {
+	Generation uint64               `json:"generation"`
+	CountryV4  []CountryPrefixEntry `json:"country_v4,omitempty"`
+	CountryV6  []CountryPrefixEntry `json:"country_v6,omitempty"`
+	ASNV4      []ASNPrefixEntry     `json:"asn_v4,omitempty"`
+	ASNV6      []ASNPrefixEntry     `json:"asn_v6,omitempty"`
+}
+
+// ManagerConfig configures the runtime GeoIP Manager.
+type ManagerConfig struct {
+	CountryDBPath string
+	ASNDBPath     string
+	StateDir      string // fallback directory for auto-updated DBs when paths are unset
+
+	AutoUpdate     bool
+	Provider       Provider
+	URL            string
+	ASNURL         string
+	Token          string
+	Interval       time.Duration
+	ExpectedSHA256 string
+	ASNSHA256      string
+}
+
+// Status describes the live GeoIP manager state for CLI and metrics.
+type Status struct {
+	Configured        bool
+	CountryDB         *Meta
+	ASNDB             *Meta
+	Generation        uint64
+	Countries         int
+	ASNs              int
+	NetsCountryV4     int
+	NetsCountryV6     int
+	NetsASNV4         int
+	NetsASNV6         int
+	AutoUpdateEnabled bool
+	Provider          string
+	Interval          time.Duration
+	LastRefresh       time.Time
+	LastRefreshStatus string
+	LastError         string
+	ReloadCount       uint64
+}
+
+type fileStamp struct {
+	path    string
+	size    int64
+	modTime int64
+	valid   bool
+}
+
+func statFileStamp(path string) fileStamp {
+	if path == "" {
+		return fileStamp{}
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return fileStamp{path: path}
+	}
+	return fileStamp{
+		path:    path,
+		size:    st.Size(),
+		modTime: st.ModTime().UnixNano(),
+		valid:   true,
+	}
+}
+
+// Manager owns the active GeoIP databases, compiles dataplane prefix snapshots,
+// and optionally runs scheduled auto-update refreshes while always preserving
+// the last-known-good databases on download or parse errors.
+type Manager struct {
+	mu           sync.RWMutex
+	cfg          ManagerConfig
+	country      *DB
+	asn          *DB
+	countryStamp fileStamp
+	asnStamp     fileStamp
+	snapshot     *TableSnapshot
+	status       Status
+
+	countryETag string
+	asnETag     string
+
+	onUpdate func(*TableSnapshot)
+
+	loopMu     sync.Mutex
+	closed     bool
+	loopCancel context.CancelFunc
+	loopDone   chan struct{}
+}
+
+// NewManager creates a new GeoIP Manager. onUpdate (optional) is invoked
+// whenever the active TableSnapshot changes.
+func NewManager(onUpdate func(*TableSnapshot)) *Manager {
+	return &Manager{
+		onUpdate: onUpdate,
+	}
+}
+
+// SetOnUpdate sets or replaces the reload callback.
+func (m *Manager) SetOnUpdate(fn func(*TableSnapshot)) {
+	m.mu.Lock()
+	m.onUpdate = fn
+	m.mu.Unlock()
+}
+
+// ApplyConfig reconciles the Manager against cfg: loads configured local DB
+// files (preserving last-known-good on error if a DB was already loaded), and
+// starts or stops the auto-update refresh goroutine. No-ops cleanly when GeoIP
+// is unconfigured and already empty, or when already closed.
+func (m *Manager) ApplyConfig(cfg ManagerConfig) error {
+	m.loopMu.Lock()
+	if m.closed {
+		m.loopMu.Unlock()
+		return nil
+	}
+	m.loopMu.Unlock()
+
+	m.stopLoop()
+
+	m.mu.Lock()
+	m.cfg = cfg
+	m.status.Configured = cfg.CountryDBPath != "" || cfg.ASNDBPath != "" || cfg.AutoUpdate
+	m.status.AutoUpdateEnabled = cfg.AutoUpdate
+	m.status.Provider = string(cfg.Provider)
+	m.status.Interval = cfg.Interval
+	m.mu.Unlock()
+
+	var loadErr error
+	if cfg.CountryDBPath != "" || cfg.ASNDBPath != "" {
+		loadErr = m.ReloadFromDisk()
+	} else {
+		// Cleared config: only bump generation & notify dataplane if a DB was
+		// previously loaded (avoid churn on unrelated commits when unconfigured).
+		m.mu.Lock()
+		hadData := m.country != nil || m.asn != nil ||
+			(m.snapshot != nil && (len(m.snapshot.CountryV4) > 0 || len(m.snapshot.CountryV6) > 0 ||
+				len(m.snapshot.ASNV4) > 0 || len(m.snapshot.ASNV6) > 0))
+		m.country = nil
+		m.asn = nil
+		m.countryStamp = fileStamp{}
+		m.asnStamp = fileStamp{}
+		m.status.CountryDB = nil
+		m.status.ASNDB = nil
+		m.status.Countries = 0
+		m.status.ASNs = 0
+		m.status.NetsCountryV4 = 0
+		m.status.NetsCountryV6 = 0
+		m.status.NetsASNV4 = 0
+		m.status.NetsASNV6 = 0
+		var empty *TableSnapshot
+		var cb func(*TableSnapshot)
+		if hadData {
+			m.status.Generation++
+			empty = &TableSnapshot{Generation: m.status.Generation}
+			m.snapshot = empty
+			cb = m.onUpdate
+		}
+		m.mu.Unlock()
+		if cb != nil && empty != nil {
+			cb(empty)
+		}
+	}
+
+	if cfg.AutoUpdate && cfg.Interval > 0 {
+		m.startLoop(cfg.Interval)
+	}
+	return loadErr
+}
+
+// Close stops background refresh goroutines and marks the manager closed so no
+// subsequent ApplyConfig can start a new goroutine.
+func (m *Manager) Close() {
+	m.loopMu.Lock()
+	m.closed = true
+	cancel := m.loopCancel
+	done := m.loopDone
+	m.loopCancel = nil
+	m.loopDone = nil
+	m.loopMu.Unlock()
+	if cancel != nil {
+		cancel()
+		<-done
+	}
+
+	m.mu.Lock()
+	m.country = nil
+	m.asn = nil
+	m.countryStamp = fileStamp{}
+	m.asnStamp = fileStamp{}
+	m.mu.Unlock()
+}
+
+// ReloadFromDisk opens and validates the configured country and ASN MMDB files,
+// extracts their prefix tables, and atomically swaps the live state. If the
+// configured files are unchanged on disk since the last successful load, this
+// is a no-op. If opening or walking fails, the last-known-good state is
+// preserved untouched.
+func (m *Manager) ReloadFromDisk() error {
+	m.mu.RLock()
+	cfg := m.cfg
+	prevCountry := m.country
+	prevASN := m.asn
+	prevCountryStamp := m.countryStamp
+	prevASNStamp := m.asnStamp
+	m.mu.RUnlock()
+
+	cStamp := statFileStamp(cfg.CountryDBPath)
+	aStamp := statFileStamp(cfg.ASNDBPath)
+	countryUnchanged := (cfg.CountryDBPath == "" && prevCountry == nil) ||
+		(cfg.CountryDBPath != "" && prevCountry != nil && cStamp.valid && cStamp == prevCountryStamp)
+	asnUnchanged := (cfg.ASNDBPath == "" && (prevASN == nil || (prevASN == prevCountry && countryUnchanged))) ||
+		(cfg.ASNDBPath != "" && prevASN != nil && aStamp.valid && aStamp == prevASNStamp)
+	if countryUnchanged && asnUnchanged {
+		return nil
+	}
+
+	var newCountry *DB
+	var newASN *DB
+	var err error
+
+	if cfg.CountryDBPath != "" {
+		newCountry, err = Open(cfg.CountryDBPath)
+		if err != nil {
+			m.recordError(err)
+			return err
+		}
+		if !newCountry.Meta().Kind.Answers(KindCountry) {
+			_ = newCountry.Close()
+			err = fmt.Errorf("geoip country-db %s answers %s, not country", cfg.CountryDBPath, newCountry.Meta().Kind)
+			m.recordError(err)
+			return err
+		}
+	}
+
+	if cfg.ASNDBPath != "" {
+		if cfg.ASNDBPath == cfg.CountryDBPath && newCountry != nil && newCountry.Meta().Kind.Answers(KindASN) {
+			newASN = newCountry
+		} else {
+			newASN, err = Open(cfg.ASNDBPath)
+			if err != nil {
+				if newCountry != nil {
+					_ = newCountry.Close()
+				}
+				m.recordError(err)
+				return err
+			}
+			if !newASN.Meta().Kind.Answers(KindASN) {
+				_ = newASN.Close()
+				if newCountry != nil {
+					_ = newCountry.Close()
+				}
+				err = fmt.Errorf("geoip asn-db %s answers %s, not asn", cfg.ASNDBPath, newASN.Meta().Kind)
+				m.recordError(err)
+				return err
+			}
+		}
+	} else if newCountry != nil && newCountry.Meta().Kind == KindBoth {
+		// Combined file (e.g. IPinfo Lite) configured as country-db also answers ASN.
+		newASN = newCountry
+	}
+
+	snap, countries, asns, err := buildTableSnapshot(newCountry, newASN)
+	if err != nil {
+		if newASN != nil && newASN != newCountry {
+			_ = newASN.Close()
+		}
+		if newCountry != nil {
+			_ = newCountry.Close()
+		}
+		m.recordError(err)
+		return err
+	}
+
+	m.mu.Lock()
+	m.country = newCountry
+	m.asn = newASN
+	m.countryStamp = cStamp
+	m.asnStamp = aStamp
+	m.status.Generation++
+	snap.Generation = m.status.Generation
+	m.snapshot = snap
+	m.status.ReloadCount++
+	m.status.Countries = countries
+	m.status.ASNs = asns
+	m.status.NetsCountryV4 = len(snap.CountryV4)
+	m.status.NetsCountryV6 = len(snap.CountryV6)
+	m.status.NetsASNV4 = len(snap.ASNV4)
+	m.status.NetsASNV6 = len(snap.ASNV6)
+	m.status.LastRefresh = time.Now().UTC()
+	m.status.LastRefreshStatus = "ok"
+	m.status.LastError = ""
+	if newCountry != nil {
+		cm := newCountry.Meta()
+		m.status.CountryDB = &cm
+	} else {
+		m.status.CountryDB = nil
+	}
+	if newASN != nil {
+		am := newASN.Meta()
+		m.status.ASNDB = &am
+	} else {
+		m.status.ASNDB = nil
+	}
+	cb := m.onUpdate
+	m.mu.Unlock()
+
+	if cb != nil {
+		cb(snap)
+	}
+	return nil
+}
+
+// RefreshNow triggers an immediate auto-update download cycle (respecting ETag
+// and preserving last-known-good on error) and reloads from disk if updated.
+func (m *Manager) RefreshNow(ctx context.Context) error {
+	m.mu.RLock()
+	cfg := m.cfg
+	cETag := m.countryETag
+	aETag := m.asnETag
+	m.mu.RUnlock()
+
+	if !cfg.AutoUpdate {
+		return nil
+	}
+	if cfg.Provider == "" && cfg.URL == "" && cfg.ASNURL == "" {
+		return nil
+	}
+
+	changed := false
+	var firstErr error
+
+	countryDest := cfg.CountryDBPath
+	if countryDest == "" && cfg.StateDir != "" {
+		countryDest = filepath.Join(cfg.StateDir, DefaultFileName(DownloadRequest{Provider: cfg.Provider, ASN: false}))
+	}
+	if countryDest != "" && (cfg.Provider != ProviderCustom || cfg.URL != "") {
+		res, err := DownloadWithFallback(ctx, DownloadRequest{
+			Provider:       cfg.Provider,
+			URL:            cfg.URL,
+			ASN:            false,
+			Token:          cfg.Token,
+			Dest:           countryDest,
+			ETag:           cETag,
+			ExpectedSHA256: cfg.ExpectedSHA256,
+		})
+		if err != nil {
+			firstErr = err
+		} else {
+			m.mu.Lock()
+			if res.ETag != "" {
+				m.countryETag = res.ETag
+			}
+			if m.cfg.CountryDBPath == "" {
+				m.cfg.CountryDBPath = countryDest
+			}
+			m.mu.Unlock()
+			if !res.NotModified {
+				changed = true
+			}
+		}
+	}
+
+	// IPinfo Lite carries both country and ASN in one file; skip separate ASN fetch.
+	if cfg.Provider != ProviderIPinfo {
+		asnDest := cfg.ASNDBPath
+		if asnDest == "" && cfg.StateDir != "" && (cfg.Provider != ProviderCustom || cfg.ASNURL != "") {
+			asnDest = filepath.Join(cfg.StateDir, DefaultFileName(DownloadRequest{Provider: cfg.Provider, ASN: true}))
+		}
+		if asnDest != "" && (cfg.Provider != ProviderCustom || cfg.ASNURL != "") {
+			res, err := DownloadWithFallback(ctx, DownloadRequest{
+				Provider:       cfg.Provider,
+				URL:            cfg.ASNURL,
+				ASN:            true,
+				Token:          cfg.Token,
+				Dest:           asnDest,
+				ETag:           aETag,
+				ExpectedSHA256: cfg.ASNSHA256,
+			})
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+			} else {
+				m.mu.Lock()
+				if res.ETag != "" {
+					m.asnETag = res.ETag
+				}
+				if m.cfg.ASNDBPath == "" {
+					m.cfg.ASNDBPath = asnDest
+				}
+				m.mu.Unlock()
+				if !res.NotModified {
+					changed = true
+				}
+			}
+		}
+	}
+
+	if changed {
+		if err := m.ReloadFromDisk(); err != nil {
+			return err
+		}
+	} else if firstErr != nil {
+		m.recordError(firstErr)
+		return firstErr
+	} else {
+		m.mu.Lock()
+		m.status.LastRefresh = time.Now().UTC()
+		m.status.LastRefreshStatus = "up-to-date"
+		m.status.LastError = ""
+		m.mu.Unlock()
+	}
+	return firstErr
+}
+
+// Snapshot returns the latest compiled TableSnapshot (nil if never loaded).
+func (m *Manager) Snapshot() *TableSnapshot {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.snapshot
+}
+
+// Status returns a copy of the current GeoIP status.
+func (m *Manager) Status() Status {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	st := m.status
+	if st.CountryDB != nil {
+		cp := *st.CountryDB
+		st.CountryDB = &cp
+	}
+	if st.ASNDB != nil {
+		cp := *st.ASNDB
+		st.ASNDB = &cp
+	}
+	return st
+}
+
+// Lookup queries the currently loaded databases for ip (used by CLI
+// `show services geoip lookup <ip>`).
+func (m *Manager) Lookup(ip netip.Addr) LookupResult {
+	m.mu.RLock()
+	cDB := m.country
+	aDB := m.asn
+	m.mu.RUnlock()
+
+	res := LookupResult{IP: ip}
+	if cDB != nil {
+		cc, pfx := cDB.LookupCountry(ip)
+		if cc != CountryUnknown {
+			res.Country = cc
+			res.CountryNet = pfx
+			res.FoundCountry = true
+		}
+	}
+	if aDB != nil {
+		asn, org, pfx := aDB.LookupASN(ip)
+		if asn != 0 {
+			res.ASN = asn
+			res.ASOrg = org
+			res.ASNNet = pfx
+			res.FoundASN = true
+		}
+	}
+	return res
+}
+
+func (m *Manager) recordError(err error) {
+	m.mu.Lock()
+	m.status.LastRefresh = time.Now().UTC()
+	m.status.LastRefreshStatus = "error"
+	m.status.LastError = RedactURL(err.Error())
+	m.mu.Unlock()
+}
+
+func (m *Manager) startLoop(interval time.Duration) {
+	m.loopMu.Lock()
+	defer m.loopMu.Unlock()
+	if m.closed {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	m.loopCancel = cancel
+	m.loopDone = done
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_ = m.RefreshNow(ctx)
+			}
+		}
+	}()
+}
+
+func (m *Manager) stopLoop() {
+	m.loopMu.Lock()
+	cancel := m.loopCancel
+	done := m.loopDone
+	m.loopCancel = nil
+	m.loopDone = nil
+	m.loopMu.Unlock()
+	if cancel != nil {
+		cancel()
+		<-done
+	}
+}
+
+func buildTableSnapshot(countryDB, asnDB *DB) (*TableSnapshot, int, int, error) {
+	snap := &TableSnapshot{}
+	countrySeen := make(map[CountryCode]struct{}, 256)
+	asnSeen := make(map[uint32]struct{}, 1024)
+
+	if countryDB != nil {
+		err := countryDB.EachCountry(func(p netip.Prefix, cc CountryCode) {
+			countrySeen[cc] = struct{}{}
+			entry := CountryPrefixEntry{Prefix: p.String(), Country: cc.String()}
+			if p.Addr().Is4() {
+				snap.CountryV4 = append(snap.CountryV4, entry)
+			} else {
+				snap.CountryV6 = append(snap.CountryV6, entry)
+			}
+		})
+		if err != nil {
+			return nil, 0, 0, err
+		}
+	}
+	if asnDB != nil {
+		err := asnDB.EachASN(func(p netip.Prefix, asn uint32) {
+			asnSeen[asn] = struct{}{}
+			entry := ASNPrefixEntry{Prefix: p.String(), ASN: asn}
+			if p.Addr().Is4() {
+				snap.ASNV4 = append(snap.ASNV4, entry)
+			} else {
+				snap.ASNV6 = append(snap.ASNV6, entry)
+			}
+		})
+		if err != nil {
+			return nil, 0, 0, err
+		}
+	}
+	return snap, len(countrySeen), len(asnSeen), nil
+}

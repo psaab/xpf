@@ -379,7 +379,10 @@ fn extract_port_choice(
 }
 
 fn term_has_extra_recheck(term: &FilterTerm) -> bool {
-    term.dscp_match_enabled || term.has_per_packet_l4_match()
+    // #19584: GeoIP country/ASN match terms are not captured by the TSS tuple
+    // hash key, so they must never carry `EXACT_KEY_BIT` and must always run
+    // `term_matches_family` with `extra.geo`.
+    term.dscp_match_enabled || term.has_per_packet_l4_match() || term.geo.enabled
 }
 
 fn build_table_v4(terms: &[FilterTerm]) -> TssFamilyTable4 {

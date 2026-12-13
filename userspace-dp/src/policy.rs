@@ -597,6 +597,8 @@ pub(crate) struct PolicyRule {
     pub(crate) source_v6_empty: bool,
     pub(crate) destination_v4_empty: bool,
     pub(crate) destination_v6_empty: bool,
+    /// #19584: GeoIP country (packed u16) and 32-bit ASN match criteria.
+    pub(crate) geo: crate::policy_geo::PolicyGeoMatch,
     pub(crate) applications: Vec<ApplicationMatch>,
     /// Precompiled application matcher (protocol-indexed, exact-port sets).
     compiled_apps: CompiledApplications,
@@ -640,6 +642,7 @@ impl Default for PolicyRule {
             source_v6_empty: false,
             destination_v4_empty: false,
             destination_v6_empty: false,
+            geo: crate::policy_geo::PolicyGeoMatch::default(),
             applications: Vec::new(),
             compiled_apps: CompiledApplications {
                 match_any: true,
@@ -999,6 +1002,12 @@ impl PreparedPolicyState {
                 counter_store.retain_rule_ids(&tracked_ids_before);
                 Err(err)
             }
+        }
+    }
+
+    pub(crate) fn set_geo_table(&mut self, handle: crate::geoip::GeoTableHandle) {
+        if let Some(state) = self.state.as_mut() {
+            state.set_geo_table(handle);
         }
     }
 
@@ -1932,6 +1941,11 @@ pub(crate) struct PolicyState {
     /// Shared across snapshot replacements so heartbeat freshness does not
     /// depend on config generation or invalidate the flow cache.
     pub(crate) scheduler_lease: Arc<SchedulerHeartbeatLease>,
+    /// #19584: shared lock-free GeoIP lookup table handle (`ArcSwap<GeoTable>`),
+    /// atomically updated on live GeoIP DB reloads without resetting sessions.
+    pub(crate) geo_table: crate::geoip::GeoTableHandle,
+    /// True iff at least one rule in this snapshot carries a GeoIP/ASN criterion.
+    pub(crate) has_geo_rules: bool,
     /// #8618: does ANY active PERMIT rule in this snapshot carry an ICMP /
     /// ICMPv6 type-constrained application term? A type-blind policy
     /// re-derivation can only manufacture a false DENY when a constrained
@@ -2004,6 +2018,8 @@ impl Default for PolicyState {
             has_junos_host_rules: false,
             has_scheduled_rules: false,
             scheduler_lease: Arc::new(SchedulerHeartbeatLease::default()),
+            geo_table: crate::geoip::GeoTableHandle::new(),
+            has_geo_rules: false,
             // #8618: armed in the rule loop; Default carries no rules.
             icmp_type_constrained_permit: [false; 2],
             icmp_type_constrained_term: [false; 2],
@@ -2022,6 +2038,12 @@ impl PolicyState {
     #[inline]
     pub(crate) fn scheduler_rules_expired_at(&self, now_ns: u64) -> bool {
         self.has_scheduled_rules && self.scheduler_lease.expired_at(now_ns)
+    }
+
+    /// #19584: attach a shared GeoIP table handle (used by `Coordinator` so
+    /// live `update_geoip` swaps are immediately visible to policy evaluation).
+    pub(crate) fn set_geo_table(&mut self, handle: crate::geoip::GeoTableHandle) {
+        self.geo_table = handle;
     }
 
     /// #15093: whether this snapshot carries any scheduler-bound rule.
@@ -2815,6 +2837,8 @@ pub(crate) fn parse_policy_state_with_counters_and_functional(
         has_junos_host_rules: false,
         has_scheduled_rules: false,
         scheduler_lease: Arc::new(SchedulerHeartbeatLease::default()),
+        geo_table: crate::geoip::GeoTableHandle::new(),
+        has_geo_rules: false,
         // #8618: armed in the same rule loop, same shape.
         icmp_type_constrained_permit: [false; 2],
         icmp_type_constrained_term: [false; 2],
@@ -3154,6 +3178,11 @@ pub(crate) fn parse_policy_state_with_counters_and_functional(
             action = PolicyAction::Deny;
         }
 
+        let geo = crate::policy_geo::PolicyGeoMatch::from_snapshot(&rule_id, snap)?;
+        if geo.enabled {
+            state.has_geo_rules = true;
+        }
+
         let rule = PolicyRule {
             rule_id: rule_id.clone(),
             policy_id: snap.policy_id,
@@ -3194,6 +3223,7 @@ pub(crate) fn parse_policy_state_with_counters_and_functional(
             source_v6_empty,
             destination_v4_empty,
             destination_v6_empty,
+            geo,
             applications,
             compiled_apps,
             action,
@@ -5084,7 +5114,13 @@ fn rule_l3_matches(rule: &PolicyRule, state: &PolicyState, src_ip: IpAddr, dst_i
         // (NAT46 is not supported), so it never matches — fail closed.
         _ => return false,
     };
-    src_ok && dst_ok
+    if !(src_ok && dst_ok) {
+        return false;
+    }
+    if rule.geo.enabled {
+        return rule.geo.matches(&state.geo_table, src_ip, dst_ip);
+    }
+    true
 }
 
 /// #4569: a port-bearing DENY/REJECT that a flowless non-first fragment

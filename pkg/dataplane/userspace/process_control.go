@@ -721,7 +721,7 @@ func validateRequiredStatusReply(requestType string, status *ProcessStatus) erro
 func (m *Manager) requestLocked(req ControlRequest, status *ProcessStatus) error {
 	// #9684: count every partial update sent, whatever its outcome, so Compile
 	// can tell whether one ran while it built its snapshot outside m.mu.
-	if req.Type == "update_neighbors" || req.Type == "update_fabrics" {
+	if req.Type == "update_neighbors" || req.Type == "update_fabrics" || req.Type == "update_geoip" {
 		m.partialUpdateEpoch.Add(1)
 	}
 	if m.controlRequestHook != nil {

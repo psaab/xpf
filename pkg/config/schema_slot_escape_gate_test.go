@@ -234,6 +234,7 @@ var slotEscapeTokens = []string{
 	"basic-datapath", "view", "link",
 	"example.com", "8.8.8.8", "inet.0", "65000:1", "junos-http", "trust",
 	"esp", "aes-256-cbc", "group14", "main", "virtual-router", "discard", "reject",
+	"US",
 }
 
 // slotEscapeForms are the spellings a two-element value list admits,

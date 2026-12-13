@@ -107,6 +107,7 @@ fn filter_term_semantics_match(old: &FilterTerm, new: &FilterTerm) -> bool {
         flex_match_start,
         packet_lengths,
         packet_length_constrained,
+        geo,
         action,
         // #2544: continue_term flips a matched term between terminate-here and
         // apply-modifiers-and-fall-through WITHOUT changing the parsed match
@@ -158,6 +159,7 @@ fn filter_term_semantics_match(old: &FilterTerm, new: &FilterTerm) -> bool {
         && old.flex_match_start == *flex_match_start
         && old.packet_lengths == *packet_lengths
         && old.packet_length_constrained == *packet_length_constrained
+        && old.geo == *geo
         && old.action == *action
         && old.continue_term == *continue_term
         && old.count == *count
@@ -181,6 +183,7 @@ fn dscp_sensitive_filter_semantics_match(old: &Filter, new: &Filter) -> bool {
         && old.has_dscp_match_terms == new.has_dscp_match_terms
         && old.has_per_packet_l4_match_terms == new.has_per_packet_l4_match_terms
         && old.has_three_color_policer_terms == new.has_three_color_policer_terms
+        && old.has_geo_match_terms == new.has_geo_match_terms
         && old.terms.len() == new.terms.len()
         && old
             .terms
@@ -232,6 +235,7 @@ fn filter_term_route_match_semantics_match(old: &FilterTerm, new: &FilterTerm) -
         flex_match_start: _,
         packet_lengths: _,
         packet_length_constrained: _,
+        geo: _,
         action: _,
         continue_term: _,
         count: _,
@@ -277,6 +281,7 @@ fn filter_term_route_match_semantics_match(old: &FilterTerm, new: &FilterTerm) -
         && old.flex_match_start == new.flex_match_start
         && old.packet_lengths == new.packet_lengths
         && old.packet_length_constrained == new.packet_length_constrained
+        && old.geo == new.geo
 }
 
 fn filter_term_has_cached_side_effect(term: &FilterTerm) -> bool {

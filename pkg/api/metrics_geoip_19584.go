@@ -1,0 +1,72 @@
+package api
+
+import (
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+)
+
+// metrics_geoip_19584.go — #19584: Prometheus metrics for GeoIP country & ASN
+// database health, record counts, and refresh status.
+func (c *xpfCollector) initGeoIPDescriptors() {
+	c.geoIPDBAgeSeconds = prometheus.NewDesc(
+		"xpf_geoip_db_age_seconds",
+		"Age in seconds since the loaded GeoIP database build timestamp, by database kind (country|asn) (#19584).",
+		[]string{"db"}, nil,
+	)
+	c.geoIPRecordsTotal = prometheus.NewDesc(
+		"xpf_geoip_records_total",
+		"Number of compiled GeoIP prefix records loaded into dataplane multibit tries, by database kind and IP family (#19584).",
+		[]string{"db", "family"}, nil,
+	)
+	c.geoIPLastRefreshTimestampSeconds = prometheus.NewDesc(
+		"xpf_geoip_last_refresh_timestamp_seconds",
+		"Unix timestamp of the last GeoIP database load or auto-update refresh attempt (0 if never refreshed) (#19584).",
+		nil, nil,
+	)
+	c.geoIPLastRefreshSuccess = prometheus.NewDesc(
+		"xpf_geoip_last_refresh_success",
+		"1 if the last GeoIP database load/refresh succeeded (ok or up-to-date), 0 otherwise (#19584).",
+		nil, nil,
+	)
+}
+
+func (c *xpfCollector) emitGeoIPMetrics(ch chan<- prometheus.Metric) {
+	if c == nil || c.deps.geoIPStatusFn == nil {
+		return
+	}
+	st := c.deps.geoIPStatusFn()
+	now := time.Now().UTC()
+
+	countryAge := 0.0
+	if st.CountryDB != nil && !st.CountryDB.Build.IsZero() {
+		if age := now.Sub(st.CountryDB.Build).Seconds(); age > 0 {
+			countryAge = age
+		}
+	}
+	asnAge := 0.0
+	if st.ASNDB != nil && !st.ASNDB.Build.IsZero() {
+		if age := now.Sub(st.ASNDB.Build).Seconds(); age > 0 {
+			asnAge = age
+		}
+	}
+	c.emitConstMetric(ch, c.geoIPDBAgeSeconds, prometheus.GaugeValue, countryAge, "country")
+	c.emitConstMetric(ch, c.geoIPDBAgeSeconds, prometheus.GaugeValue, asnAge, "asn")
+
+	c.emitConstMetric(ch, c.geoIPRecordsTotal, prometheus.GaugeValue, float64(st.NetsCountryV4), "country", "ipv4")
+	c.emitConstMetric(ch, c.geoIPRecordsTotal, prometheus.GaugeValue, float64(st.NetsCountryV6), "country", "ipv6")
+	c.emitConstMetric(ch, c.geoIPRecordsTotal, prometheus.GaugeValue, float64(st.NetsASNV4), "asn", "ipv4")
+	c.emitConstMetric(ch, c.geoIPRecordsTotal, prometheus.GaugeValue, float64(st.NetsASNV6), "asn", "ipv6")
+
+	lastTS := 0.0
+	if !st.LastRefresh.IsZero() {
+		lastTS = float64(st.LastRefresh.Unix())
+	}
+	c.emitConstMetric(ch, c.geoIPLastRefreshTimestampSeconds, prometheus.GaugeValue, lastTS)
+
+	success := 0.0
+	if st.LastRefreshStatus == "ok" || st.LastRefreshStatus == "up-to-date" {
+		success = 1.0
+	}
+	c.emitConstMetric(ch, c.geoIPLastRefreshSuccess, prometheus.GaugeValue, success)
+}

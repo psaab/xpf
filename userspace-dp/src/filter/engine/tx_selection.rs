@@ -399,6 +399,11 @@ fn evaluate_filter_ref_tx_selection_counted_family<'a, F: TssFamily>(
     } else {
         None
     };
+    let geo_guard = filter.has_geo_match_terms.then(|| filter.geo_table.load());
+    let extra = match geo_guard.as_deref() {
+        Some(g) => extra.with_geo(g),
+        None => extra,
+    };
     let mut acc = TxSelectionFilterResult::default();
     let mut next_idx = from_term.min(filter.terms.len());
     while let Some(term_idx) = find_next_matching_term::<F>(

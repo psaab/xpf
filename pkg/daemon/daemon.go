@@ -32,6 +32,7 @@ import (
 	"github.com/psaab/xpf/pkg/forwarding"
 	"github.com/psaab/xpf/pkg/frr"
 	"github.com/psaab/xpf/pkg/fsatomic"
+	"github.com/psaab/xpf/pkg/geoip"
 	"github.com/psaab/xpf/pkg/grpcapi"
 	"github.com/psaab/xpf/pkg/ipmon"
 	"github.com/psaab/xpf/pkg/ipsec"
@@ -629,6 +630,7 @@ type Daemon struct {
 	pinRetryStopped bool
 	ipmon           *ipmon.Engine
 	lb              *lb.Manager
+	geoip           *geoip.Manager
 	// natPoolAlarm is the #2079 NAT source pool-utilization-alarm monitor:
 	// a slow (10s) loop over the helper's last-applied NAT pool snapshot
 	// that raises/clears `show security alarms` entries with hysteresis and

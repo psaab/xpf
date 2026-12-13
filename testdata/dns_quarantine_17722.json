@@ -1,5 +1,5 @@
 {
-  "version": 83,
+  "version": 84,
   "generation": 1,
   "generated_at": "0001-01-01T00:00:00Z",
   "summary": {
@@ -222,7 +222,17 @@
                 "SourceAddressExcluded": false,
                 "DestinationAddressExcluded": false,
                 "FromZones": null,
-                "ToZones": null
+                "ToZones": null,
+                "SourceCountries": null,
+                "DestinationCountries": null,
+                "SourceCountryExcluded": false,
+                "DestinationCountryExcluded": false,
+                "SourceASNs": null,
+                "DestinationASNs": null,
+                "SourceASNExcluded": false,
+                "DestinationASNExcluded": false,
+                "UnknownCountries": null,
+                "UnknownASNs": null
               },
               "Action": 1,
               "Log": null,
@@ -253,7 +263,17 @@
                 "SourceAddressExcluded": false,
                 "DestinationAddressExcluded": false,
                 "FromZones": null,
-                "ToZones": null
+                "ToZones": null,
+                "SourceCountries": null,
+                "DestinationCountries": null,
+                "SourceCountryExcluded": false,
+                "DestinationCountryExcluded": false,
+                "SourceASNs": null,
+                "DestinationASNs": null,
+                "SourceASNExcluded": false,
+                "DestinationASNExcluded": false,
+                "UnknownCountries": null,
+                "UnknownASNs": null
               },
               "Action": 0,
               "Log": null,
@@ -277,6 +297,7 @@
         "NATv6v4": null,
         "PoolUtilizationAlarm": null,
         "ProxyARP": null,
+        "PCP": null,
         "SourceInterfacePortOverloadingOff": false
       },
       "Screen": null,
@@ -432,6 +453,8 @@
       "FlowMonitoring": null,
       "RPM": null,
       "IPMonitoring": null,
+      "LoadBalancer": null,
+      "GeoIP": null,
       "ApplicationIdentification": false
     },
     "ForwardingOptions": {

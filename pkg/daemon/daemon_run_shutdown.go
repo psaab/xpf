@@ -119,6 +119,7 @@ const (
 	shutdownBMPStopCap          = 300 * time.Millisecond
 	shutdownFeedsStopCap        = 300 * time.Millisecond
 	shutdownRPMStopCap          = 300 * time.Millisecond
+	shutdownGeoIPStopCap        = 300 * time.Millisecond
 	shutdownArchiveStopCap      = 200 * time.Millisecond
 	shutdownEventEngineStopCap  = 400 * time.Millisecond
 	shutdownAlarmStopCap        = 200 * time.Millisecond
@@ -768,6 +769,11 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	if d.rpm != nil {
 		budget.runStep("rpm-stop", shutdownRPMStopCap, 0, func() {
 			d.rpm.StopAll()
+		})
+	}
+	if d.geoip != nil {
+		budget.runStep("geoip-close", shutdownGeoIPStopCap, 0, func() {
+			d.geoip.Close()
 		})
 	}
 

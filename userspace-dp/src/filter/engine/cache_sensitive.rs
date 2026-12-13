@@ -65,11 +65,13 @@ fn evaluate_filter_ref_tx_selection_cached_family<F: TssFamily>(
     // #2544: accumulate modifiers across fall-through terms; return on the first
     // terminating matched term. See merge_matched_cached_modifiers.
     // #16128: one family-generic body behind the v4/v6 wrappers.
-    let mut acc = CachedTxSelectionFilterResult::default();
+    let geo_guard = filter.has_geo_match_terms.then(|| filter.geo_table.load());
     let extra = TermMatchExtra {
         ports_unknown,
+        geo: geo_guard.as_deref().map(|v| &**v),
         ..Default::default()
     };
+    let mut acc = CachedTxSelectionFilterResult::default();
     let mut next_idx = 0usize;
     while let Some(term_idx) = find_next_matching_term::<F>(
         filter, src_ip, dst_ip, protocol, src_port, dst_port, dscp, extra, next_idx,
@@ -220,18 +222,15 @@ fn capture_input_filter_counters_family<F: TssFamily>(
     dscp: u8,
 ) -> CachedFilterCounters {
     // #16128: one family-generic body behind the v4/v6 wrappers.
+    let geo_guard = filter.has_geo_match_terms.then(|| filter.geo_table.load());
+    let extra = TermMatchExtra {
+        geo: geo_guard.as_deref().map(|v| &**v),
+        ..Default::default()
+    };
     let mut counters = CachedFilterCounters::default();
     let mut next_idx = 0usize;
     while let Some(term_idx) = find_next_matching_term::<F>(
-        filter,
-        src_ip,
-        dst_ip,
-        protocol,
-        src_port,
-        dst_port,
-        dscp,
-        TermMatchExtra::default(),
-        next_idx,
+        filter, src_ip, dst_ip, protocol, src_port, dst_port, dscp, extra, next_idx,
     ) {
         let term = &filter.terms[term_idx];
         if term.has_count {
@@ -322,6 +321,11 @@ fn capture_input_filter_policers_family<F: TssFamily>(
     extra: TermMatchExtra<'_>,
 ) -> CachedThreeColorPolicers {
     // #16128: one family-generic body behind the v4/v6 wrappers.
+    let geo_guard = filter.has_geo_match_terms.then(|| filter.geo_table.load());
+    let extra = match geo_guard.as_deref() {
+        Some(g) => extra.with_geo(g),
+        None => extra,
+    };
     let mut policers = CachedThreeColorPolicers::default();
     let mut next_idx = 0usize;
     while let Some(term_idx) = find_next_matching_term::<F>(

@@ -236,11 +236,22 @@ impl super::Coordinator {
         &self,
         snapshot: &crate::ConfigSnapshot,
     ) -> Result<crate::policy::PreparedPolicyState, crate::policy::SnapshotIntegrityError> {
-        crate::policy::PreparedPolicyState::parse_snapshot(
+        let mut prepared = crate::policy::PreparedPolicyState::parse_snapshot(
             snapshot,
             &self.policy_counters,
             Arc::clone(&self.scheduler_lease),
-        )
+        )?;
+        prepared.set_geo_table(self.geo_table.clone());
+        Ok(prepared)
+    }
+
+    /// #19584: atomically publish a precompiled immutable `GeoTable` to every
+    /// worker via `ArcSwap` and advance `geoip_epoch` so workers invalidate
+    /// cached stateless filter decisions without resetting sessions.
+    pub(crate) fn swap_geoip_table(&mut self, table: std::sync::Arc<crate::geoip::GeoTable>) {
+        self.geo_table.swap(table);
+        self.geoip_epoch_counter = self.geoip_epoch_counter.saturating_add(1);
+        self.publish_runtime_view();
     }
 
     /// #15093: drive the scheduler-lease era marker at a publish commit

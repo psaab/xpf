@@ -121,6 +121,7 @@ var collectorDescFamilies = []collectorDescFamily{
 	{name: "flowexportlivefeed", init: (*xpfCollector).initFlowExportLiveFeedDescriptors, fields: collectorDescFlowExportLiveFeed},
 	{name: "restconn", init: (*xpfCollector).initRESTConnDescriptors, fields: collectorDescRESTConn},
 	{name: "fabricconn", init: (*xpfCollector).initFabricConnDescriptors, fields: collectorDescFabricConn},
+	{name: "geoip", init: (*xpfCollector).initGeoIPDescriptors, fields: collectorDescGeoIP},
 	{name: "dataplanesafety", init: (*xpfCollector).initDataplaneSafetyDescriptors, fields: collectorDescDataplaneSafety},
 	{name: "lb", init: (*xpfCollector).initLBDescriptors, fields: collectorDescLB},
 	{name: "bmpforwarding", init: (*xpfCollector).initBMPForwardingDescriptors, fields: collectorDescBMPForwarding},
@@ -990,6 +991,14 @@ var collectorDescRESTConn = []int{
 var collectorDescFabricConn = []int{
 	xpfCollectorDescFieldIndex("fabricConnRefusalsTotal"),
 	xpfCollectorDescFieldIndex("fabricConnActive"),
+}
+
+// initGeoIPDescriptors (metrics_geoip_19584.go).
+var collectorDescGeoIP = []int{
+	xpfCollectorDescFieldIndex("geoIPDBAgeSeconds"),
+	xpfCollectorDescFieldIndex("geoIPRecordsTotal"),
+	xpfCollectorDescFieldIndex("geoIPLastRefreshTimestampSeconds"),
+	xpfCollectorDescFieldIndex("geoIPLastRefreshSuccess"),
 }
 
 // initDataplaneSafetyDescriptors (metrics_dataplane_safety_13302.go).

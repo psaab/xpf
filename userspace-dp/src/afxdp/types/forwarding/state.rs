@@ -581,6 +581,10 @@ pub(in crate::afxdp) struct ForwardingState {
     /// flips across publishes. Workers read it atomically with the
     /// enabled bit from their loaded view; they never infer transitions.
     pub(in crate::afxdp) pptp_epoch: u64,
+    /// #19584: publisher-stamped GeoIP table epoch (coordinator, at view publish).
+    /// Advances on every live `update_geoip` / snapshot GeoIP swap so workers
+    /// invalidate cached stateless filter verdicts without resetting sessions.
+    pub(in crate::afxdp) geoip_epoch: u64,
     /// #18534: identity of THIS forwarding snapshot's contents. Two sources,
     /// disjoint ranges, so two worker-visible states with different contents
     /// never share a nonzero value, and none is mutated after it is stamped:

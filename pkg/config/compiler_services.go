@@ -1265,6 +1265,20 @@ func compileServices(node *Node, svc *ServicesConfig, warnings *[]string) error 
 			return err
 		}
 	}
+	for _, geoNode := range node.FindChildren("geoip") {
+		if err := compileGeoIP(geoNode, svc); err != nil {
+			return err
+		}
+	}
+	if len(node.Keys) > 1 && node.Keys[1] == "geoip" {
+		synth := &Node{
+			Keys:     node.Keys[1:],
+			Children: node.Children,
+		}
+		if err := compileGeoIP(synth, svc); err != nil {
+			return err
+		}
+	}
 	// #18849: the packed-presence form `services application-identification
 	// { … }` keeps "application-identification" on the services node's own
 	// Keys because its schema entry is a complete zero-argument flag leaf

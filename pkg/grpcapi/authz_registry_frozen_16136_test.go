@@ -175,6 +175,8 @@ var frozenShowText16136 = map[string]frozenOpExpectation16136{
 	"security-user-identification-status":      {permission: config.PermView, command: "show security user-identification status"},
 	"services-dynamic-dns":                     {permission: config.PermView, command: "show services dynamic-dns"},
 	"services-dynamic-dns-detail":              {permission: config.PermView, command: "show services dynamic-dns detail"},
+	"services-geoip-lookup:":                   {permission: config.PermView, command: "show services geoip lookup"},
+	"services-geoip-status":                    {permission: config.PermView, command: "show services geoip status"},
 	"services-ip-monitoring-status":            {permission: config.PermView, command: "show services ip-monitoring status"},
 	"services-load-balancer":                   {permission: config.PermView, command: "show services load-balancer"},
 	"services-load-balancer-agents":            {permission: config.PermView, command: "show services load-balancer agents"},

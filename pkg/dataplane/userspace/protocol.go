@@ -564,7 +564,13 @@ const (
 	// A v82 helper ignores packet_lengths (widening a discard/reject term to
 	// match all packet lengths) and ignores pps_limit/burst_packets (failing a
 	// PPS policer closed as 0-rate), so exact equality must fence v82.
-	ProtocolVersion = 83
+	//
+	// v83 -> v84 (#19584): adds GeoIP country and 32-bit ASN match fields on
+	// PolicyRuleSnapshot and FirewallTermSnapshot, ConfigSnapshot.GeoIP, and
+	// the live `update_geoip` control verb. A v83 helper ignores GeoIP/ASN
+	// criteria on deny/permit rules (fail-open / fail-wide), so exact equality
+	// must fence v83.
+	ProtocolVersion = 84
 
 	// MinProtocolMultiZoneScopedPolicy is the FIRST snapshot protocol version
 	// that can represent a multi-zone scoped global policy — the plural
@@ -875,6 +881,8 @@ type ControlRequest struct {
 	// #19579: intent-based weighted forwarding groups verbs (additive).
 	ForwardingGroupsInstall *ForwardingGroupsInstallRequest `json:"forwarding_groups_install,omitempty"`
 	ForwardingGroupsElig    *ForwardingGroupsEligRequest    `json:"forwarding_groups_elig,omitempty"`
+	// #19584: GeoIP prefix tables carried by the `update_geoip` control verb.
+	GeoIP *GeoIPTableSnapshot `json:"geoip,omitempty"`
 	// haActiveUntil carries, for an update_ha_state inventory, the deadline of
 	// every Active that only a transfer pre-activation authorized (#19103 fold
 	// 2). Unexported, so it never reaches the wire. The control primitive
@@ -1340,6 +1348,9 @@ type ConfigSnapshot struct {
 	// whose flow-cache and session-policy decisions were made for the old
 	// content leaves those decisions fresh.
 	ContentDigest string `json:"content_digest,omitempty"`
+	// GeoIP (#19584) carries compiled country/ASN prefix tables for lock-free
+	// multibit tries in the Rust helper.
+	GeoIP *GeoIPTableSnapshot `json:"geoip,omitempty"`
 	// fullBuild (#15937) marks a snapshot produced by the full builder in
 	// THIS Manager incarnation (set at the build site, re-affirmed by
 	// Manager.Compile). The send-site stamp arm exempts full builds —
@@ -1898,3 +1909,4 @@ type InterfaceAddressSnapshot struct {
 	// exactly as before and every pick keeps the order-based rule.
 	Primary bool `json:"primary,omitempty"`
 }
+

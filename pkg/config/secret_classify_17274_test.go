@@ -500,6 +500,7 @@ func TestURLLeafKeywordListBackedByURLLeafIndices_17274(t *testing.T) {
 	const urlVal = "https://user:pass@example.test/path?token=abc"
 	samplePaths := map[string][]string{
 		"url":           {"security", "dynamic-address", "feed-server", "s1", "url", urlVal},
+		"asn-url":       {"services", "geoip", "auto-update", "asn-url", urlVal},
 		"url-template":  {"system", "services", "dynamic-dns", "provider", "p1", "url-template", urlVal},
 		"checkip-url":   {"system", "services", "dynamic-dns", "provider", "p1", "checkip-url", urlVal},
 		"server":        {"system", "services", "dynamic-dns", "provider", "p1", "server", urlVal},

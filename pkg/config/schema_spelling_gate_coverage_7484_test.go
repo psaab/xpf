@@ -455,7 +455,7 @@ func gateLeafChangesWarnings(g gateLeaf, pre string, epath []string) bool {
 // table export`/`generate route policy`/`rib-groups import-rib` compare; the
 // `generate route discard` flag and `rib-groups import-policy` advisory/blind
 // rows are recorded in testdata/spelling_gate_members_7484.txt).
-const gateCoverageFloor = 915 // #19585 (+7, 882 -> 889) + #19580 (+11, 889 -> 900) + #19579 (+15 BMP/forwarding-group/policy leaves compared, 900 -> 915).
+const gateCoverageFloor = 964 // #19585 (+7, 882 -> 889) + #19580 (+11, 889 -> 900) + #19579 (+15, 900 -> 915) + #19584 (+49 GeoIP value-bearing leaves, 915 -> 964).
 
 var gateBlindCeiling = map[gateBlindClass]int{
 	// #7492 moved leaves out of `unreachable` in two rounds. The parent
@@ -806,7 +806,7 @@ var gateBlindCeiling = map[gateBlindClass]int{
 	// named in the members registry diff, not just counted.
 	// #10078's four modeled ALG `disable` leaves are value-less flags, raising
 	// the measured ceiling 239 -> 243; their kind roots leave `unreachable`.
-	gateBlindFlag: 283, // #19331 (281 -> 280); #19580 (+1, 280 -> 281); #19579 (+2 value-less boolean flags `forwarding-options forwarding-group <*> bgp-eligibility` and `forwarding-options forwarding-policy <*> term <*> then fib`, 281 -> 283; exact member diff recorded in testdata/spelling_gate_members_7484.txt).
+	gateBlindFlag: 291, // #19331 (281 -> 280); #19580 (+1, 280 -> 281); #19579 (+2, 281 -> 283); #19584 (+8 value-less boolean negation flags `{source,destination}-{country,asn}-excluded`, 283 -> 291; exact member diff recorded in testdata/spelling_gate_members_7484.txt).
 	// #9882 raises it 43 -> 44. The three-color twin,
 	// `firewall three-color-policer <*> then forwarding-class`, lands here
 	// because the differential's three-color parent stanza does not compile

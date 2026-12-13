@@ -921,6 +921,12 @@ var OperationalTree = map[string]*Node{
 				"summary": {Desc: "Show Maglev L4 load-balancer summary"},
 				"agents":  {Desc: "Show registered external load-balancer health agents"},
 			}},
+			"geoip": {Desc: "Show GeoIP country and ASN database status and lookups (#19584)", Children: map[string]*Node{
+				"status": {Desc: "Show loaded GeoIP databases, network counts, and refresh status"},
+				"lookup": {Desc: "Look up country and ASN for an IP address", Children: map[string]*Node{
+					"<ip>": {Desc: "IPv4 or IPv6 address to look up", ValueType: ValueIPAddress},
+				}},
+			}},
 		}},
 		"interfaces": {Desc: "Show interface information", DynamicFn: func(cfg *config.Config) []string {
 			if cfg == nil || cfg.Interfaces.Interfaces == nil {

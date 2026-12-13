@@ -1275,6 +1275,36 @@ func validateFilterMatchValuesStrict(cfg *Config) error {
 							"(use a numeric length 0-65535 or an inclusive `min-max` range)",
 						family, name, term.Name, term.UnknownPacketLengths[0])
 				}
+				if len(term.UnknownCountries) > 0 {
+					return fmt.Errorf(
+						"firewall family %s filter %q term %q: invalid ISO 3166-1 alpha-2 country code %q",
+						family, name, term.Name, term.UnknownCountries[0])
+				}
+				if len(term.UnknownASNs) > 0 {
+					return fmt.Errorf(
+						"firewall family %s filter %q term %q: invalid 32-bit ASN %q (expected 1..4294967295)",
+						family, name, term.Name, term.UnknownASNs[0])
+				}
+				if len(term.SourceCountries) > 0 && len(term.SourceCountriesExcept) > 0 {
+					return fmt.Errorf(
+						"firewall family %s filter %q term %q: source-country and source-country-except are mutually exclusive",
+						family, name, term.Name)
+				}
+				if len(term.DestCountries) > 0 && len(term.DestCountriesExcept) > 0 {
+					return fmt.Errorf(
+						"firewall family %s filter %q term %q: destination-country and destination-country-except are mutually exclusive",
+						family, name, term.Name)
+				}
+				if len(term.SourceASNs) > 0 && len(term.SourceASNsExcept) > 0 {
+					return fmt.Errorf(
+						"firewall family %s filter %q term %q: source-asn and source-asn-except are mutually exclusive",
+						family, name, term.Name)
+				}
+				if len(term.DestASNs) > 0 && len(term.DestASNsExcept) > 0 {
+					return fmt.Errorf(
+						"firewall family %s filter %q term %q: destination-asn and destination-asn-except are mutually exclusive",
+						family, name, term.Name)
+				}
 			}
 		}
 		return nil

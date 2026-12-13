@@ -234,6 +234,25 @@ pub(crate) enum FlexMatchStart {
     Unsupported,
 }
 
+/// #19584: compiled GeoIP country (packed `u16`) and 32-bit ASN match sets for
+/// a single firewall filter term. `enabled == false` skips GeoIP completely.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TermGeoMatch {
+    pub(crate) enabled: bool,
+    pub(crate) source_country_constrained: bool,
+    pub(crate) source_country_except: bool,
+    pub(crate) source_countries: smallvec::SmallVec<[u16; 8]>,
+    pub(crate) dest_country_constrained: bool,
+    pub(crate) dest_country_except: bool,
+    pub(crate) dest_countries: smallvec::SmallVec<[u16; 8]>,
+    pub(crate) source_asn_constrained: bool,
+    pub(crate) source_asn_except: bool,
+    pub(crate) source_asns: smallvec::SmallVec<[u32; 8]>,
+    pub(crate) dest_asn_constrained: bool,
+    pub(crate) dest_asn_except: bool,
+    pub(crate) dest_asns: smallvec::SmallVec<[u32; 8]>,
+}
+
 /// Compiled filter term with pre-parsed match criteria.
 #[derive(Clone, Debug)]
 pub(crate) struct FilterTerm {
@@ -366,6 +385,8 @@ pub(crate) struct FilterTerm {
     // packet within a flow), so cache-sensitive via `has_per_packet_l4_match`.
     pub(crate) packet_lengths: PacketLengthMatcher,
     pub(crate) packet_length_constrained: bool,
+    /// #19584: GeoIP country / ASN match criteria (`enabled == false` -> zero cost).
+    pub(crate) geo: TermGeoMatch,
     pub(crate) action: FilterAction,
     // #14632: fall-through. When true, this term was authored `then next term`
     // (and carries no terminating action and no routing-instance). On a MATCH
@@ -503,6 +524,9 @@ pub(crate) struct TermMatchExtra<'a> {
     /// `None` on paths without an L3 header (default / meta-only / truncated)
     /// — a `packet-length`-constrained term fails closed on `None`.
     pub(crate) packet_len: Option<u32>,
+    /// #19584: active GeoIP lookup table guard reference, loaded once per
+    /// filter evaluation ONLY when `filter.has_geo_match_terms` is true.
+    pub(crate) geo: Option<&'a crate::geoip::GeoTable>,
 }
 
 // #7212/#11338/#12877 CONTRACT, stated here because this is where the next
@@ -546,6 +570,20 @@ impl<'a> TermMatchExtra<'a> {
             flex_l4: None,
             // #19585: packet_len is a Copy scalar (no frame borrow), preserved.
             packet_len: self.packet_len,
+            geo: None,
+        }
+    }
+
+    /// #19584: attach a borrowed `GeoTable` guard for the duration of one
+    /// filter evaluation when `filter.has_geo_match_terms` is true.
+    #[inline(always)]
+    pub(crate) fn with_geo<'b>(self, geo: &'b crate::geoip::GeoTable) -> TermMatchExtra<'b>
+    where
+        'a: 'b,
+    {
+        TermMatchExtra {
+            geo: Some(geo),
+            ..self
         }
     }
 }
@@ -654,6 +692,11 @@ pub(crate) struct Filter {
     /// when `terms.len() > DEFAULT_TSS_THRESHOLD` (48). Immutable and shared
     /// behind `Arc` so `Filter::clone` is O(1).
     pub(crate) tss: Option<Arc<tss::TssClassifier>>,
+    /// #19584: true iff any term in this filter matches on GeoIP country/ASN.
+    /// When false, the evaluator never touches `geo_table` (zero fast-path cost).
+    pub(crate) has_geo_match_terms: bool,
+    /// #19584: shared lock-free `ArcSwap<GeoTable>` handle for atomic DB reloads.
+    pub(crate) geo_table: crate::geoip::GeoTableHandle,
 }
 
 impl Filter {
@@ -1313,6 +1356,7 @@ pub(crate) fn flush_recorded_filter_counters() {
 // `use super::*;`.
 mod compiler;
 mod engine;
+mod geoip;
 mod policer;
 pub(crate) mod tss;
 
@@ -1423,6 +1467,9 @@ pub(crate) struct FilterState {
     pub(crate) lo0_filter_v4_fast: Option<Arc<Filter>>,
     /// Direct lo0 inet6 filter reference for packet hot-path evaluation.
     pub(crate) lo0_filter_v6_fast: Option<Arc<Filter>>,
+    /// #19584: shared lock-free GeoIP lookup table handle cloned into every
+    /// compiled `Filter` so live `update_geoip` reloads take effect atomically.
+    pub(crate) geo_table: crate::geoip::GeoTableHandle,
 }
 
 impl FilterState {

@@ -788,6 +788,33 @@
     ],
     "generated_at": "1970-01-01T00:00:00Z",
     "generation": 0,
+    "geoip": {
+      "asn_v4": [
+        {
+          "asn": 13335,
+          "prefix": "1.1.1.0/24"
+        }
+      ],
+      "asn_v6": [
+        {
+          "asn": 64500,
+          "prefix": "2001:db8::/32"
+        }
+      ],
+      "country_v4": [
+        {
+          "country": "US",
+          "prefix": "1.1.1.0/24"
+        }
+      ],
+      "country_v6": [
+        {
+          "country": "JP",
+          "prefix": "2001:db8::/32"
+        }
+      ],
+      "generation": 1
+    },
     "interfaces": [],
     "ipsec_tunnel_rows": [
       {
@@ -1017,6 +1044,33 @@
           ]
         }
       ]
+    },
+    "geoip": {
+      "asn_v4": [
+        {
+          "asn": 13335,
+          "prefix": "1.1.1.0/24"
+        }
+      ],
+      "asn_v6": [
+        {
+          "asn": 64500,
+          "prefix": "2001:db8::/32"
+        }
+      ],
+      "country_v4": [
+        {
+          "country": "US",
+          "prefix": "1.1.1.0/24"
+        }
+      ],
+      "country_v6": [
+        {
+          "country": "JP",
+          "prefix": "2001:db8::/32"
+        }
+      ],
+      "generation": 1
     },
     "ha_state": null,
     "idle_leases": [
@@ -2445,7 +2499,19 @@
     "address_unrepresentable": false,
     "count": "",
     "destination_addresses": [],
+    "destination_asns": [
+      15169
+    ],
+    "destination_asns_except": [
+      64501
+    ],
     "destination_constrained": false,
+    "destination_countries": [
+      "DE"
+    ],
+    "destination_countries_except": [
+      "CN"
+    ],
     "destination_except": false,
     "destination_ports": [],
     "destination_ports_except": [],
@@ -2477,7 +2543,19 @@
     "reject_message_type": "",
     "routing_instance": "",
     "source_addresses": [],
+    "source_asns": [
+      13335
+    ],
+    "source_asns_except": [
+      64500
+    ],
     "source_constrained": false,
+    "source_countries": [
+      "US"
+    ],
+    "source_countries_except": [
+      "RU"
+    ],
     "source_except": false,
     "source_ports": [],
     "source_ports_except": [],
@@ -2833,6 +2911,41 @@
         ]
       }
     ]
+  },
+  "geoip_asn_entry_snapshot": {
+    "asn": 13335,
+    "prefix": "1.1.1.0/24"
+  },
+  "geoip_country_entry_snapshot": {
+    "country": "US",
+    "prefix": "1.1.1.0/24"
+  },
+  "geoip_table_snapshot": {
+    "asn_v4": [
+      {
+        "asn": 13335,
+        "prefix": "1.1.1.0/24"
+      }
+    ],
+    "asn_v6": [
+      {
+        "asn": 64500,
+        "prefix": "2001:db8::/32"
+      }
+    ],
+    "country_v4": [
+      {
+        "country": "US",
+        "prefix": "1.1.1.0/24"
+      }
+    ],
+    "country_v6": [
+      {
+        "country": "JP",
+        "prefix": "2001:db8::/32"
+      }
+    ],
+    "generation": 1
   },
   "ha_group_status": {
     "active": false,
@@ -3620,6 +3733,48 @@
     "source_address_excluded": false,
     "source_addresses": [],
     "source_book_ids": [],
+    "source_literals": [],
+    "to_zone": ""
+  },
+  "policy_rule_snapshot_populated": {
+    "action": "",
+    "application_terms": [],
+    "applications": [],
+    "destination_address_excluded": false,
+    "destination_addresses": [],
+    "destination_asn_excluded": true,
+    "destination_asns": [
+      15169
+    ],
+    "destination_book_ids": [],
+    "destination_countries": [
+      "DE"
+    ],
+    "destination_country_excluded": true,
+    "destination_literals": [],
+    "from_zone": "",
+    "inactive": false,
+    "log_session_close": false,
+    "log_session_init": false,
+    "match_from_zone": "",
+    "match_from_zones": [],
+    "match_to_zone": "",
+    "match_to_zones": [],
+    "name": "geo-rule",
+    "policy_id": 0,
+    "rule_id": "",
+    "scheduler_name": "",
+    "source_address_excluded": false,
+    "source_addresses": [],
+    "source_asn_excluded": true,
+    "source_asns": [
+      13335
+    ],
+    "source_book_ids": [],
+    "source_countries": [
+      "US"
+    ],
+    "source_country_excluded": true,
     "source_literals": [],
     "to_zone": ""
   },

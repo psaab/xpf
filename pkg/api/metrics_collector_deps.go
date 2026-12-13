@@ -15,6 +15,7 @@ import (
 	"github.com/psaab/xpf/pkg/flowexport"
 	"github.com/psaab/xpf/pkg/forwarding"
 	"github.com/psaab/xpf/pkg/fwdstatus"
+	"github.com/psaab/xpf/pkg/geoip"
 	"github.com/psaab/xpf/pkg/ipmon"
 	"github.com/psaab/xpf/pkg/lb"
 	"github.com/psaab/xpf/pkg/logging"
@@ -59,6 +60,7 @@ type collectorDeps struct {
 	restConnRefusals func() uint64
 	restConnActive   func() int64
 	fabricConnStats  func() (uint64, int64)
+	geoIPStatusFn    func() geoip.Status
 
 	configPersistDegradedFn              func() bool
 	rollbackHistoryDegradedFn            func() bool
@@ -158,6 +160,7 @@ func collectorDepsFromServer(srv *Server) collectorDeps {
 		restConnRefusals: srv.RestConnRefusals,
 		restConnActive:   srv.RestConnActive,
 		fabricConnStats:  srv.fabricConnStatsFn,
+		geoIPStatusFn:    srv.geoIPStatusFn,
 
 		configPersistDegradedFn:              srv.configPersistDegradedFn,
 		rollbackHistoryDegradedFn:            srv.rollbackHistoryDegradedFn,

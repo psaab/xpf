@@ -31,6 +31,7 @@ import (
 	"github.com/psaab/xpf/pkg/forwarding"
 	"github.com/psaab/xpf/pkg/frr"
 	"github.com/psaab/xpf/pkg/fwdstatus"
+	"github.com/psaab/xpf/pkg/geoip"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 	"github.com/psaab/xpf/pkg/hostinbound"
 	"github.com/psaab/xpf/pkg/ipmon"
@@ -76,6 +77,8 @@ type CLI struct {
 	ipmonStatusFn   func() []ipmon.PolicyStatus
 	bmpStatusFn     func(includeProvenance bool, limit int) bmp.StatusSnapshot
 	forwardingMgrFn func() *forwarding.Manager
+	geoipStatusFn   func() geoip.Status
+	geoipLookupFn   func(netip.Addr) geoip.LookupResult
 	natPoolAlarmsFn func() []natpoolalarm.ActiveAlarm
 	// natPoolExhaustionAlarmsFn returns the active NAT pool-exhaustion
 	// alarms (#9902 F-026). Nil when no monitor is wired.
@@ -384,6 +387,12 @@ func (c *CLI) SetBMPStatusFn(fn func(includeProvenance bool, limit int) bmp.Stat
 // SetForwardingMgrFn sets a callback returning the intent-based forwarding-groups manager (#19579).
 func (c *CLI) SetForwardingMgrFn(fn func() *forwarding.Manager) {
 	c.forwardingMgrFn = fn
+}
+
+// SetGeoIPFns sets callbacks for retrieving live GeoIP status and lookups (#19584).
+func (c *CLI) SetGeoIPFns(statusFn func() geoip.Status, lookupFn func(netip.Addr) geoip.LookupResult) {
+	c.geoipStatusFn = statusFn
+	c.geoipLookupFn = lookupFn
 }
 
 // SetNATPoolAlarmsFn sets a callback for retrieving the active NAT

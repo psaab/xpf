@@ -145,6 +145,13 @@ func (s *Server) showText(ctx context.Context, req *pb.ShowTextRequest) (*pb.Sho
 		return s.showTestPolicy(req, cfg, &buf)
 	}
 
+	if strings.HasPrefix(req.Topic, "services-geoip-lookup:") {
+		if err := s.showServicesGeoIPLookup(strings.TrimPrefix(req.Topic, "services-geoip-lookup:"), &buf); err != nil {
+			return nil, err
+		}
+		return &pb.ShowTextResponse{Output: buf.String()}, nil
+	}
+
 	// test routing: "test-routing:dest=10.0.0.0/24" or "test-routing:dest=10.0.0.0/24,instance=dmz-vr"
 	if strings.HasPrefix(req.Topic, "test-routing:") {
 		return s.showTestRouting(req, cfg, &buf)
@@ -364,6 +371,9 @@ func (s *Server) showText(ctx context.Context, req *pb.ShowTextRequest) (*pb.Sho
 		// #1827: services ip-monitoring policy status (distinct from
 		// chassis-cluster-ip-monitoring-status, the RG-weight feature).
 		s.showServicesIPMonitoringStatus(&buf)
+
+	case "services-geoip-status":
+		s.showServicesGeoIPStatus(cfg, &buf)
 
 	case "application-identification-status":
 		// #653: surface what xpf AppID actually does today vs the

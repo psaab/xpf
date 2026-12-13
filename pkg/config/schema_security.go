@@ -540,6 +540,14 @@ var schemaSecurity = &schemaNode{desc: "Security configuration", closedWorld: tr
 					"destination-address-excluded": {desc: "Match all destinations except destination-address", children: nil},
 					"application-excluded":         {desc: "Negate application match", children: nil},
 					"application":                  {desc: "Application", args: 1, multi: true, valueHint: ValueHintPolicyApp, placeholder: "<application>", children: nil, refuseNonLeafBlockChildren: true},
+					"source-country":               {desc: "Match source ISO 3166-1 alpha-2 country code", args: 1, multi: true, placeholder: "<country-code>", children: nil, refuseNonLeafBlockChildren: true},
+					"destination-country":          {desc: "Match destination ISO 3166-1 alpha-2 country code", args: 1, multi: true, placeholder: "<country-code>", children: nil, refuseNonLeafBlockChildren: true},
+					"source-country-excluded":      {desc: "Match all sources except source-country", children: nil},
+					"destination-country-excluded": {desc: "Match all destinations except destination-country", children: nil},
+					"source-asn":                   {desc: "Match source 32-bit Autonomous System Number", args: 1, multi: true, placeholder: "<asn>", children: nil, refuseNonLeafBlockChildren: true},
+					"destination-asn":              {desc: "Match destination 32-bit Autonomous System Number", args: 1, multi: true, placeholder: "<asn>", children: nil, refuseNonLeafBlockChildren: true},
+					"source-asn-excluded":          {desc: "Match all sources except source-asn", children: nil},
+					"destination-asn-excluded":     {desc: "Match all destinations except destination-asn", children: nil},
 				}},
 				"then": {desc: "Action", children: policyThenSchemaChildren()},
 				// #3117: `scheduler-name <name>` binds a class-of-service
@@ -591,8 +599,16 @@ var schemaSecurity = &schemaNode{desc: "Security configuration", closedWorld: tr
 					// #4415 L12 `scalar: true` fail-closed reject (which
 					// dropped every zone past the first) with real Junos
 					// multi-zone parity.
-					"from-zone": {desc: "Restrict this global policy to packets from these zones", args: 1, multi: true, valueHint: ValueHintZoneName, placeholder: "<zone-name>", children: nil, refuseNonLeafBlockChildren: true},
-					"to-zone":   {desc: "Restrict this global policy to packets to these zones", args: 1, multi: true, valueHint: ValueHintZoneName, placeholder: "<zone-name>", children: nil, refuseNonLeafBlockChildren: true},
+					"from-zone":                    {desc: "Restrict this global policy to packets from these zones", args: 1, multi: true, valueHint: ValueHintZoneName, placeholder: "<zone-name>", children: nil, refuseNonLeafBlockChildren: true},
+					"to-zone":                      {desc: "Restrict this global policy to packets to these zones", args: 1, multi: true, valueHint: ValueHintZoneName, placeholder: "<zone-name>", children: nil, refuseNonLeafBlockChildren: true},
+					"source-country":               {desc: "Match source ISO 3166-1 alpha-2 country code", args: 1, multi: true, placeholder: "<country-code>", children: nil, refuseNonLeafBlockChildren: true},
+					"destination-country":          {desc: "Match destination ISO 3166-1 alpha-2 country code", args: 1, multi: true, placeholder: "<country-code>", children: nil, refuseNonLeafBlockChildren: true},
+					"source-country-excluded":      {desc: "Match all sources except source-country", children: nil},
+					"destination-country-excluded": {desc: "Match all destinations except destination-country", children: nil},
+					"source-asn":                   {desc: "Match source 32-bit Autonomous System Number", args: 1, multi: true, placeholder: "<asn>", children: nil, refuseNonLeafBlockChildren: true},
+					"destination-asn":              {desc: "Match destination 32-bit Autonomous System Number", args: 1, multi: true, placeholder: "<asn>", children: nil, refuseNonLeafBlockChildren: true},
+					"source-asn-excluded":          {desc: "Match all sources except source-asn", children: nil},
+					"destination-asn-excluded":     {desc: "Match all destinations except destination-asn", children: nil},
 				}},
 				"then": {desc: "Action", children: policyThenSchemaChildren()},
 				// #3117: scheduler-name on global policies — same compiler +

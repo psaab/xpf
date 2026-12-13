@@ -1670,6 +1670,7 @@ pub(in crate::afxdp) fn term_match_extra_from_frame(
         native_fragment_sentinel,
         fragment_protocol,
         packet_len,
+        geo: None,
     }
 }
 
@@ -1743,6 +1744,7 @@ pub(in crate::afxdp) fn term_match_extra_from_meta(
         fragment_protocol: None,
         ports_unknown: false,
         packet_len: None,
+        geo: None,
     }
 }
 

@@ -393,6 +393,12 @@ func showTextForms(base, topic, filter string) ([]string, bool) {
 		// Registry charge is `show security screen statistics zone`; the
 		// on-box spelling carries the zone as that keyword's value.
 		return CanonicalForms(base+" "+zone, base)
+	case "services-geoip-lookup":
+		ip := strings.TrimPrefix(topic, "services-geoip-lookup:")
+		if ip == "" {
+			return nil, false
+		}
+		return CanonicalForms(base+" "+ip, base)
 	case "firewall-filter":
 		return FirewallFilterForms(topic, "firewall-filter:", base, false)
 	case "firewall-effective-filter":

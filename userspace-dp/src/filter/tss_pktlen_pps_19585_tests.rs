@@ -454,6 +454,7 @@ fn tss_differential_10000_randomized_v4_v6_rulesets_19585() {
                 native_fragment_sentinel: native_sent,
                 fragment_protocol: frag_proto,
                 packet_len: Some(pkt_len),
+                geo: None,
             };
 
             let r_lin = evaluate_filter_counted(

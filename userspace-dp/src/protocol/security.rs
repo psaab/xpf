@@ -416,6 +416,27 @@ pub(crate) struct FirewallTermSnapshot {
     pub packet_lengths: Vec<String>,
     #[serde(rename = "packet_length_unrepresentable", default)]
     pub packet_length_unrepresentable: bool,
+    /// #19584: GeoIP country (ISO 3166-1 alpha-2) and 32-bit ASN match sets
+    /// (positive and `-except` negated lists). Additive + `skip_serializing_if`
+    /// so default wire fixtures stay byte-identical; guarded by
+    /// `CONFIG_SNAPSHOT_PROTOCOL_VERSION` v84 so an older helper cannot ignore
+    /// GeoIP constraints and fail open.
+    #[serde(rename = "source_countries", default, skip_serializing_if = "Vec::is_empty")]
+    pub source_countries: Vec<String>,
+    #[serde(rename = "destination_countries", default, skip_serializing_if = "Vec::is_empty")]
+    pub destination_countries: Vec<String>,
+    #[serde(rename = "source_countries_except", default, skip_serializing_if = "Vec::is_empty")]
+    pub source_countries_except: Vec<String>,
+    #[serde(rename = "destination_countries_except", default, skip_serializing_if = "Vec::is_empty")]
+    pub destination_countries_except: Vec<String>,
+    #[serde(rename = "source_asns", default, skip_serializing_if = "Vec::is_empty")]
+    pub source_asns: Vec<u32>,
+    #[serde(rename = "destination_asns", default, skip_serializing_if = "Vec::is_empty")]
+    pub destination_asns: Vec<u32>,
+    #[serde(rename = "source_asns_except", default, skip_serializing_if = "Vec::is_empty")]
+    pub source_asns_except: Vec<u32>,
+    #[serde(rename = "destination_asns_except", default, skip_serializing_if = "Vec::is_empty")]
+    pub destination_asns_except: Vec<u32>,
 }
 
 // FlexMatchSnapshot mirrors the Go FlexMatchSnapshot wire form (#3077): the
@@ -581,6 +602,70 @@ pub(crate) struct PolicyRuleSnapshot {
     pub match_from_zones: Vec<String>,
     #[serde(rename = "match_to_zones", default)]
     pub match_to_zones: Vec<String>,
+    /// #19584: GeoIP country (ISO 3166-1 alpha-2) and 32-bit ASN match criteria
+    /// with optional exclusion inversion (`source-country-excluded`, etc.).
+    #[serde(rename = "source_countries", default, skip_serializing_if = "Vec::is_empty")]
+    pub source_countries: Vec<String>,
+    #[serde(rename = "destination_countries", default, skip_serializing_if = "Vec::is_empty")]
+    pub destination_countries: Vec<String>,
+    #[serde(
+        rename = "source_country_excluded",
+        default,
+        skip_serializing_if = "crate::protocol::bool_is_false"
+    )]
+    pub source_country_excluded: bool,
+    #[serde(
+        rename = "destination_country_excluded",
+        default,
+        skip_serializing_if = "crate::protocol::bool_is_false"
+    )]
+    pub destination_country_excluded: bool,
+    #[serde(rename = "source_asns", default, skip_serializing_if = "Vec::is_empty")]
+    pub source_asns: Vec<u32>,
+    #[serde(rename = "destination_asns", default, skip_serializing_if = "Vec::is_empty")]
+    pub destination_asns: Vec<u32>,
+    #[serde(
+        rename = "source_asn_excluded",
+        default,
+        skip_serializing_if = "crate::protocol::bool_is_false"
+    )]
+    pub source_asn_excluded: bool,
+    #[serde(
+        rename = "destination_asn_excluded",
+        default,
+        skip_serializing_if = "crate::protocol::bool_is_false"
+    )]
+    pub destination_asn_excluded: bool,
+}
+
+/// #19584: wire DTO for one CIDR -> ISO 3166-1 alpha-2 country mapping.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub(crate) struct GeoIPCountryEntrySnapshot {
+    pub prefix: String,
+    pub country: String,
+}
+
+/// #19584: wire DTO for one CIDR -> 32-bit ASN mapping.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub(crate) struct GeoIPASNEntrySnapshot {
+    pub prefix: String,
+    pub asn: u32,
+}
+
+/// #19584: wire DTO for the GeoIP prefix tables compiled into lock-free
+/// multibit tries and atomically swapped via `ArcSwap`.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub(crate) struct GeoIPTableSnapshot {
+    #[serde(default)]
+    pub generation: u64,
+    #[serde(rename = "country_v4", default, skip_serializing_if = "Vec::is_empty")]
+    pub country_v4: Vec<GeoIPCountryEntrySnapshot>,
+    #[serde(rename = "country_v6", default, skip_serializing_if = "Vec::is_empty")]
+    pub country_v6: Vec<GeoIPCountryEntrySnapshot>,
+    #[serde(rename = "asn_v4", default, skip_serializing_if = "Vec::is_empty")]
+    pub asn_v4: Vec<GeoIPASNEntrySnapshot>,
+    #[serde(rename = "asn_v6", default, skip_serializing_if = "Vec::is_empty")]
+    pub asn_v6: Vec<GeoIPASNEntrySnapshot>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

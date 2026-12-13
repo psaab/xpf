@@ -2282,6 +2282,7 @@ fn cached_three_color_replay_latest_policer_dscp_wins_15793() {
             flex_match_start: FlexMatchStart::Layer3,
             packet_lengths: PacketLengthMatcher::Any,
             packet_length_constrained: false,
+            geo: TermGeoMatch::default(),
             action: FilterAction::Accept,
             continue_term: cont,
             count: String::new(),
@@ -2311,6 +2312,8 @@ fn cached_three_color_replay_latest_policer_dscp_wins_15793() {
         has_per_packet_l4_match_terms: false,
         has_three_color_policer_terms: true,
         tss: None,
+        has_geo_match_terms: false,
+        geo_table: crate::geoip::GeoTableHandle::new(),
     };
     // Fresh/inline walk: latest matched term wins.
     let fresh = evaluate_filter_ref_tx_selection_runtime_counted(
@@ -14200,6 +14203,7 @@ fn live_tx_selection_walks_do_not_clone_handles_16496() {
         flex_match_start: FlexMatchStart::Layer3,
         packet_lengths: PacketLengthMatcher::Any,
         packet_length_constrained: false,
+        geo: TermGeoMatch::default(),
         action: FilterAction::Accept,
         continue_term: cont,
         count: "hits".into(),
@@ -14239,6 +14243,8 @@ fn live_tx_selection_walks_do_not_clone_handles_16496() {
         has_per_packet_l4_match_terms: false,
         has_three_color_policer_terms: true,
         tss: None,
+        has_geo_match_terms: false,
+        geo_table: crate::geoip::GeoTableHandle::new(),
     };
     let src = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
     let dst = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
@@ -14535,6 +14541,7 @@ fn tx_selection_live_walk_dedups_repeated_policer_id_zero_alloc_19472() {
             flex_match_start: FlexMatchStart::Layer3,
             packet_lengths: PacketLengthMatcher::Any,
             packet_length_constrained: false,
+            geo: TermGeoMatch::default(),
             action: FilterAction::Accept,
             continue_term: cont,
             count: String::new(),
@@ -14564,6 +14571,8 @@ fn tx_selection_live_walk_dedups_repeated_policer_id_zero_alloc_19472() {
         has_per_packet_l4_match_terms: false,
         has_three_color_policer_terms: true,
         tss: None,
+        has_geo_match_terms: false,
+        geo_table: crate::geoip::GeoTableHandle::new(),
     };
     let src = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
     let dst = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
@@ -14654,6 +14663,8 @@ fn tx_selection_live_walk_dedups_repeated_policer_id_zero_alloc_19472() {
         has_per_packet_l4_match_terms: false,
         has_three_color_policer_terms: true,
         tss: None,
+        has_geo_match_terms: false,
+        geo_table: crate::geoip::GeoTableHandle::new(),
     };
     let replay_filter = Filter {
         id: 3,
@@ -14669,6 +14680,8 @@ fn tx_selection_live_walk_dedups_repeated_policer_id_zero_alloc_19472() {
         has_per_packet_l4_match_terms: false,
         has_three_color_policer_terms: true,
         tss: None,
+        has_geo_match_terms: false,
+        geo_table: crate::geoip::GeoTableHandle::new(),
     };
     let mut spill_metered = MeteredThreeColorPolicers::new();
     let first = evaluate_filter_ref_tx_selection_runtime_counted_dedup(
@@ -14713,4 +14726,307 @@ fn tx_selection_live_walk_dedups_repeated_policer_id_zero_alloc_19472() {
         );
         assert_eq!(st.red_packets, 0);
     }
+}
+
+#[test]
+fn geoip_filter_country_and_asn_matching_and_atomic_reload_19584() {
+    use crate::geoip::{GeoTable, GeoTableHandle};
+    use crate::protocol::{
+        GeoIPASNEntrySnapshot, GeoIPCountryEntrySnapshot, GeoIPTableSnapshot,
+    };
+
+    let geo_handle = GeoTableHandle::new();
+
+    let filters = vec![
+        FirewallFilterSnapshot {
+            name: "geo-v4".to_string(),
+            family: "inet".to_string(),
+            terms: vec![
+                FirewallTermSnapshot {
+                    name: "drop-ru".to_string(),
+                    source_countries: vec!["RU".to_string()],
+                    count: "ru-hits".to_string(),
+                    action: "discard".to_string(),
+                    ..Default::default()
+                },
+                FirewallTermSnapshot {
+                    name: "drop-non-us-dst".to_string(),
+                    destination_countries_except: vec!["US".to_string()],
+                    destination_asns: vec![64500],
+                    action: "reject".to_string(),
+                    ..Default::default()
+                },
+                FirewallTermSnapshot {
+                    name: "accept-cf-asn".to_string(),
+                    source_asns: vec![13335],
+                    count: "cf-hits".to_string(),
+                    action: "accept".to_string(),
+                    ..Default::default()
+                },
+                FirewallTermSnapshot {
+                    name: "default-drop".to_string(),
+                    action: "discard".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+        FirewallFilterSnapshot {
+            name: "geo-v6".to_string(),
+            family: "inet6".to_string(),
+            terms: vec![
+                FirewallTermSnapshot {
+                    name: "allow-jp-v6".to_string(),
+                    source_countries: vec!["JP".to_string()],
+                    source_asns_except: vec![65500],
+                    action: "accept".to_string(),
+                    ..Default::default()
+                },
+                FirewallTermSnapshot {
+                    name: "default-drop-v6".to_string(),
+                    action: "discard".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+    ];
+
+    let state = parse_filter_state_with_three_color_preserving_and_geo(
+        &filters,
+        &[],
+        &[],
+        &[],
+        "",
+        "",
+        None,
+        geo_handle.clone(),
+    )
+    .expect("compile geo filters");
+
+    // Empty GeoIP DB -> every GeoIP term fails closed -> falls through to default-drop.
+    let res_empty = evaluate_filter(
+        &state,
+        "inet:geo-v4",
+        v4(1, 1, 1, 1),
+        v4(8, 8, 8, 8),
+        PROTO_TCP,
+        12345,
+        443,
+        0,
+        TermMatchExtra::default(),
+    );
+    assert_eq!(res_empty.action, FilterAction::Discard);
+
+    // Atomically load GeoIP v1 table via ArcSwap without recompiling filters.
+    let snap_v1 = GeoIPTableSnapshot {
+        generation: 1,
+        country_v4: vec![
+            GeoIPCountryEntrySnapshot { prefix: "1.1.1.0/24".into(), country: "US".into() },
+            GeoIPCountryEntrySnapshot { prefix: "5.5.5.0/24".into(), country: "RU".into() },
+            GeoIPCountryEntrySnapshot { prefix: "8.8.8.0/24".into(), country: "DE".into() },
+        ],
+        country_v6: vec![
+            GeoIPCountryEntrySnapshot { prefix: "2001:db8::/32".into(), country: "JP".into() },
+        ],
+        asn_v4: vec![
+            GeoIPASNEntrySnapshot { prefix: "1.1.1.0/24".into(), asn: 13335 },
+            GeoIPASNEntrySnapshot { prefix: "8.8.8.0/24".into(), asn: 64500 },
+        ],
+        asn_v6: vec![
+            GeoIPASNEntrySnapshot { prefix: "2001:db8::/32".into(), asn: 64501 },
+            GeoIPASNEntrySnapshot { prefix: "2001:db8:bad::/48".into(), asn: 65500 },
+        ],
+    };
+    geo_handle.swap(Arc::new(
+        GeoTable::try_from_snapshot(&snap_v1).expect("valid v1 geoip snapshot"),
+    ));
+
+    let r_ru = evaluate_filter(
+        &state,
+        "inet:geo-v4",
+        v4(5, 5, 5, 1),
+        v4(1, 1, 1, 2),
+        PROTO_TCP,
+        12345,
+        443,
+        0,
+        TermMatchExtra::default(),
+    );
+    assert_eq!(r_ru.action, FilterAction::Discard);
+
+    let r_non_us = evaluate_filter(
+        &state,
+        "inet:geo-v4",
+        v4(1, 1, 1, 1),
+        v4(8, 8, 8, 8),
+        PROTO_TCP,
+        12345,
+        443,
+        0,
+        TermMatchExtra::default(),
+    );
+    assert!(matches!(r_non_us.action, FilterAction::Reject(_)));
+
+    let r_cf = evaluate_filter(
+        &state,
+        "inet:geo-v4",
+        v4(1, 1, 1, 1),
+        v4(1, 1, 1, 2),
+        PROTO_TCP,
+        12345,
+        443,
+        0,
+        TermMatchExtra::default(),
+    );
+    assert_eq!(r_cf.action, FilterAction::Accept);
+
+    let r_v6_ok = evaluate_filter(
+        &state,
+        "inet6:geo-v6",
+        IpAddr::V6("2001:db8::1".parse().unwrap()),
+        IpAddr::V6("2001:db8::2".parse().unwrap()),
+        PROTO_TCP,
+        12345,
+        443,
+        0,
+        TermMatchExtra::default(),
+    );
+    assert_eq!(r_v6_ok.action, FilterAction::Accept);
+    let r_v6_bad_asn = evaluate_filter(
+        &state,
+        "inet6:geo-v6",
+        IpAddr::V6("2001:db8:bad::1".parse().unwrap()),
+        IpAddr::V6("2001:db8::2".parse().unwrap()),
+        PROTO_TCP,
+        12345,
+        443,
+        0,
+        TermMatchExtra::default(),
+    );
+    assert_eq!(r_v6_bad_asn.action, FilterAction::Discard);
+
+    // Live atomic reload v2: reclassify 1.1.1.0/24 from US to RU -> same filter immediately Discards!
+    let snap_v2 = GeoIPTableSnapshot {
+        generation: 2,
+        country_v4: vec![
+            GeoIPCountryEntrySnapshot { prefix: "1.1.1.0/24".into(), country: "RU".into() },
+        ],
+        asn_v4: vec![
+            GeoIPASNEntrySnapshot { prefix: "1.1.1.0/24".into(), asn: 13335 },
+        ],
+        ..Default::default()
+    };
+    geo_handle.swap(Arc::new(
+        GeoTable::try_from_snapshot(&snap_v2).expect("valid v2 geoip snapshot"),
+    ));
+    let r_after_reload = evaluate_filter(
+        &state,
+        "inet:geo-v4",
+        v4(1, 1, 1, 1),
+        v4(1, 1, 1, 2),
+        PROTO_TCP,
+        12345,
+        443,
+        0,
+        TermMatchExtra::default(),
+    );
+    assert_eq!(r_after_reload.action, FilterAction::Discard);
+}
+
+#[test]
+fn filter_geoip_tss_enforces_geo_recheck_19584() {
+    use crate::geoip::{GeoTable, GeoTableHandle};
+    use crate::{GeoIPCountryEntrySnapshot, GeoIPTableSnapshot};
+
+    let geo_handle = GeoTableHandle::new();
+    let snap = GeoIPTableSnapshot {
+        generation: 1,
+        country_v4: vec![
+            GeoIPCountryEntrySnapshot { prefix: "10.0.0.1/32".into(), country: "US".into() },
+            GeoIPCountryEntrySnapshot { prefix: "10.0.0.2/32".into(), country: "RU".into() },
+        ],
+        ..Default::default()
+    };
+    geo_handle.swap(Arc::new(
+        GeoTable::try_from_snapshot(&snap).expect("valid geoip snapshot"),
+    ));
+
+    // >48 terms triggers TSS compilation (#19585). Term 0 has an exact TSS
+    // tuple (src /24 + proto tcp + dst port 443) PLUS a GeoIP constraint;
+    // `term_has_extra_recheck` must clear `EXACT_KEY_BIT` so TSS never skips
+    // `term_matches_family` for GeoIP terms.
+    let mut terms = Vec::with_capacity(60);
+    terms.push(FirewallTermSnapshot {
+        name: "block-ru-443".into(),
+        source_addresses: vec!["10.0.0.0/24".into()],
+        protocols: vec!["tcp".into()],
+        destination_ports: vec!["443".into()],
+        source_countries: vec!["RU".into()],
+        action: "discard".into(),
+        ..Default::default()
+    });
+    for i in 1..55u8 {
+        terms.push(FirewallTermSnapshot {
+            name: format!("pad-{i}"),
+            source_addresses: vec![format!("192.0.2.{i}/32")],
+            protocols: vec!["tcp".into()],
+            destination_ports: vec!["80".into()],
+            action: "discard".into(),
+            ..Default::default()
+        });
+    }
+    terms.push(FirewallTermSnapshot {
+        name: "allow-rest".into(),
+        action: "accept".into(),
+        ..Default::default()
+    });
+
+    let filters = vec![FirewallFilterSnapshot {
+        name: "tss-geo".into(),
+        family: "inet".into(),
+        origin_family: String::new(),
+        terms,
+    }];
+    let state = parse_filter_state_with_three_color_preserving_and_geo(
+        &filters,
+        &[],
+        &[],
+        &[],
+        "",
+        "",
+        None,
+        geo_handle,
+    )
+    .expect("compile TSS+GeoIP filter");
+    assert!(
+        state.filters["inet:tss-geo"].tss.is_some(),
+        "filter with >48 terms must compile TSS"
+    );
+
+    let r_us = evaluate_filter(
+        &state,
+        "inet:tss-geo",
+        v4(10, 0, 0, 1),
+        v4(10, 0, 0, 99),
+        PROTO_TCP,
+        12345,
+        443,
+        0,
+        TermMatchExtra::default(),
+    );
+    assert_eq!(r_us.action, FilterAction::Accept);
+
+    let r_ru = evaluate_filter(
+        &state,
+        "inet:tss-geo",
+        v4(10, 0, 0, 2),
+        v4(10, 0, 0, 99),
+        PROTO_TCP,
+        12345,
+        443,
+        0,
+        TermMatchExtra::default(),
+    );
+    assert_eq!(r_ru.action, FilterAction::Discard);
 }

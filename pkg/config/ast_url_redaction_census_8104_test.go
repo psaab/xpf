@@ -99,6 +99,12 @@ var astLeafForRedactedField = map[string]astLeafClaim{
 	"RPMTest.Target": {
 		set: `set services rpm probe p1 test t1 target url "%s"`,
 	},
+	"GeoIPAutoUpdateConfig.URL": {
+		set: `set services geoip auto-update url "%s"`,
+	},
+	"GeoIPAutoUpdateConfig.ASNURL": {
+		set: `set services geoip auto-update asn-url "%s"`,
+	},
 	"SystemConfig.LicenseAutoUpdate": {
 		set: `set system license autoupdate url "%s"`,
 	},

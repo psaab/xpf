@@ -174,6 +174,7 @@ var showTextAuditTopics = []string{
 	"routing-instances", "routing-instances-detail", "routing-options", "rpm",
 	"schedulers", "screen", "security-alarms", "security-alarms-detail",
 	"security-log", "services-dynamic-dns", "services-dynamic-dns-detail",
+	"services-geoip-lookup:1.1.1.1", "services-geoip-status",
 	"services-ip-monitoring-status", "services-load-balancer",
 	"services-load-balancer-agents", "services-load-balancer-summary",
 	"sessions-top:bytes", "sessions-top:packets",

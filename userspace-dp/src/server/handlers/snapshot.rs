@@ -10,10 +10,12 @@ use crate::{
     CONFIG_SNAPSHOT_PROTOCOL_VERSION, ConfigSnapshot, ControlResponse,
     SNAPSHOT_CONTENT_CONFLICT_PREFIX,
 };
+use std::sync::Arc;
 
 pub(super) fn apply(
     guard: &mut ServerState,
     snapshot: Option<ConfigSnapshot>,
+    precompiled_geoip: Option<Arc<crate::geoip::GeoTable>>,
     response: &mut ControlResponse,
     persist_state: &mut bool,
 ) {
@@ -581,6 +583,9 @@ pub(super) fn apply(
             {
                 snapshot.content_digest.clear();
             }
+            if let Some(table) = precompiled_geoip {
+                guard.afxdp.swap_geoip_table(table);
+            }
             guard.snapshot = Some(snapshot);
         }
         project_status(guard);
@@ -804,6 +809,9 @@ pub(super) fn apply(
                 err
             );
             return;
+        }
+        if let Some(table) = precompiled_geoip {
+            guard.afxdp.swap_geoip_table(table);
         }
         project_status(guard);
         // #9803: only a successful full apply clears the dirty plan marker.

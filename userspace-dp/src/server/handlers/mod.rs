@@ -359,7 +359,7 @@ pub(crate) fn handle_stream(
         Some(&b'\n') => &line[..line.len() - 1],
         _ => &line[..],
     };
-    let request: ControlRequest =
+    let mut request: ControlRequest =
         serde_json::from_slice(body).map_err(|e| format!("decode request: {e}"))?;
 
     let mut response = ControlResponse {
@@ -535,13 +535,57 @@ pub(crate) fn handle_stream(
         response.error = "verb not served on session socket; use control socket".to_string();
     }
 
+    // #19584: compile GeoIP multibit tries OFF-LOCK before taking `ServerState`
+    // so status polls and HA heartbeats never stall while building large DBs,
+    // and strip `snapshot.geoip` so `persist_state` never serializes a huge
+    // GeoIP prefix list into `state.json` on every commit.
+    let mut precompiled_geoip: Option<Arc<crate::geoip::GeoTable>> = None;
+    let mut geoip_preflight_failed = false;
+    if !served_off_lock && !session_ha && !session_ping && !session_refused {
+        match request.request_type.as_str() {
+            "update_geoip" => match request.geoip.as_ref() {
+                Some(geoip) => match crate::geoip::GeoTable::try_from_snapshot(geoip) {
+                    Ok(tbl) => precompiled_geoip = Some(Arc::new(tbl)),
+                    Err(err) => {
+                        response.ok = false;
+                        response.error = format!("invalid geoip payload: {err}");
+                        geoip_preflight_failed = true;
+                    }
+                },
+                None => {
+                    response.ok = false;
+                    response.error = "missing geoip payload".to_string();
+                    geoip_preflight_failed = true;
+                }
+            },
+            "apply_snapshot" => {
+                if let Some(geoip) = request.snapshot.as_mut().and_then(|s| s.geoip.take()) {
+                    match crate::geoip::GeoTable::try_from_snapshot(&geoip) {
+                        Ok(tbl) => precompiled_geoip = Some(Arc::new(tbl)),
+                        Err(err) => {
+                            response.ok = false;
+                            response.error = format!("snapshot integrity error: {err}");
+                            geoip_preflight_failed = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     // #17141: tunnel supervision runs once per locked request, before the
     // match. Handlers and the post-match attach only project afterwards, so
     // a mutating verb (e.g. update_ha_state, whose handler refreshes) plus
     // the dispatcher's own attach cannot run the WG/GRE sweeps twice.
     // Suppressed requests still supervise: the 1 Hz poll cadence that drives
     // the #1866/#1881 self-heal does not depend on a status payload.
-    if !served_off_lock && !session_ha && !session_ping && !session_refused {
+    if !served_off_lock
+        && !session_ha
+        && !session_ping
+        && !session_refused
+        && !geoip_preflight_failed
+    {
         if request.request_type == "observability_profile" {
             // #19586: run one-shot hardware timer calibration off-lock so the
             // 10ms TSC frequency probe never stalls `ServerState` mutex holders.
@@ -614,6 +658,7 @@ pub(crate) fn handle_stream(
             "apply_snapshot" => snapshot::apply(
                 &mut guard,
                 request.snapshot,
+                precompiled_geoip.take(),
                 &mut response,
                 &mut persist_state,
             ),
@@ -630,6 +675,20 @@ pub(crate) fn handle_stream(
                 &mut response,
                 &mut persist_state,
             ),
+            "update_geoip" => {
+                if let Some(table) = precompiled_geoip.take() {
+                    guard.afxdp.swap_geoip_table(table);
+                    if let Some(snapshot) = guard.snapshot.as_mut() {
+                        // #9520: content changed out-of-band; clear digest so
+                        // same-generation retries cannot attest stale contents.
+                        snapshot.content_digest.clear();
+                    }
+                    response.ok = true;
+                } else {
+                    response.ok = false;
+                    response.error = "missing geoip payload".to_string();
+                }
+            }
             "update_fabrics" => {
                 if let Some(fabrics) = request.fabrics.as_ref() {
                     let plan_changed = guard

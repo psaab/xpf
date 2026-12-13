@@ -508,6 +508,7 @@ command by editing cmdtree.
 | `pkg/frr/` | FRR config generation + managed section in `/etc/frr/frr.conf` |
 | `pkg/fsatomic/` | Durable atomic file-replacement writers (`WriteFileDurable`, #1894) |
 | `pkg/fwdstatus/` | Forwarding-daemon health view builder/renderer for `show chassis forwarding` |
+| `pkg/geoip/` | Hardened pure-Go MaxMind MMDB v2 reader, ISO 3166-1 alpha-2 table, safe HTTP/HTTPS downloader, and runtime GeoIP manager (#19584) |
 | `pkg/grpcapi/` | gRPC server, fabric auth/allowlist interceptors, and protobuf bindings |
 | `pkg/hostinbound/` | Presentation-free applied-state snapshot and tri-state mapper for host-inbound nftables (`inet xpf_hostinbound`) shared across daemon, API, gRPC, and CLI (#7181/#17323) |
 | `pkg/ipmon/` | `services ip-monitoring` probe-driven preferred-route failover engine (#1827) |

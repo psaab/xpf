@@ -241,7 +241,7 @@ func buildOneRuleSnapshot(
 	// fail-CLOSED instead of publishing incomplete policy content. A strict
 	// commit rejects these policies outright, so this only fires on tolerant
 	// load / peer-sync ingress.
-	if pol.LenientContentDropped {
+	if pol.LenientContentDropped || len(pol.Match.UnknownCountries) > 0 || len(pol.Match.UnknownASNs) > 0 {
 		if len(rejectedApps) == 0 {
 			rejectedApps = []string{lenientDroppedConstraintToken}
 		}
@@ -364,10 +364,18 @@ func buildOneRuleSnapshot(
 		// during a rolling upgrade; the plural fields carry the full set. For a
 		// zone-pair policy pol.Match.FromZones/ToZones are empty, so this is
 		// inert.
-		MatchFromZone:  config.ScopeSingular(pol.Match.FromZones),
-		MatchToZone:    config.ScopeSingular(pol.Match.ToZones),
-		MatchFromZones: pol.Match.FromZones,
-		MatchToZones:   pol.Match.ToZones,
+		MatchFromZone:              config.ScopeSingular(pol.Match.FromZones),
+		MatchToZone:                config.ScopeSingular(pol.Match.ToZones),
+		MatchFromZones:             pol.Match.FromZones,
+		MatchToZones:               pol.Match.ToZones,
+		SourceCountries:            append([]string(nil), pol.Match.SourceCountries...),
+		DestinationCountries:       append([]string(nil), pol.Match.DestinationCountries...),
+		SourceCountryExcluded:      pol.Match.SourceCountryExcluded,
+		DestinationCountryExcluded: pol.Match.DestinationCountryExcluded,
+		SourceASNs:                 append([]uint32(nil), pol.Match.SourceASNs...),
+		DestinationASNs:            append([]uint32(nil), pol.Match.DestinationASNs...),
+		SourceASNExcluded:          pol.Match.SourceASNExcluded,
+		DestinationASNExcluded:     pol.Match.DestinationASNExcluded,
 		// #3376: build-time-only offending-token detail (not serialized).
 		rejectedSourceAddresses: rejectedSrc,
 		rejectedDestAddresses:   rejectedDst,

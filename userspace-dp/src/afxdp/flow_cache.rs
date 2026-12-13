@@ -2304,9 +2304,8 @@ impl FlowCache {
     }
 
     /// Nuclear invalidation — clears every entry. Reserved for rare events
-    /// like link-cycle or full config reload where epoch-based invalidation
-    /// is insufficient (e.g. routing table rebuild, interface renumbering).
-    #[expect(dead_code, reason = "#17195: dead in every build checked (release and --tests stripped probes in docs/log/17195.md); retained deliberately, so expect fires if a caller appears and the item should then lose this attribute instead of regaining allow(dead_code)")]
+    /// like link-cycle, live GeoIP DB reload (#19584), or full config reload
+    /// where epoch-based invalidation is insufficient.
     pub(super) fn invalidate_all(&mut self) {
         for entry in &mut self.entries {
             *entry = None;

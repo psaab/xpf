@@ -1,5 +1,5 @@
 {
-  "version": 83,
+  "version": 84,
   "generation": 0,
   "generated_at": "1970-01-01T00:00:00Z",
   "summary": {
@@ -223,6 +223,7 @@
         "NATv6v4": null,
         "PoolUtilizationAlarm": null,
         "ProxyARP": null,
+        "PCP": null,
         "SourceInterfacePortOverloadingOff": false
       },
       "Screen": {},
@@ -530,6 +531,8 @@
       "FlowMonitoring": null,
       "RPM": null,
       "IPMonitoring": null,
+      "LoadBalancer": null,
+      "GeoIP": null,
       "ApplicationIdentification": false
     },
     "ForwardingOptions": {

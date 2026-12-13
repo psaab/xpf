@@ -996,9 +996,18 @@ pub(super) fn adopt_rotated_forwarding(
     // Keep the old interface/VLAN mapping for session filter identity
     // resolution; teardown itself must use the rotated forwarding
     // state so carried NAT reservations are released there.
+    let geoip_rotated = forwarding.geoip_epoch != new_forwarding.geoip_epoch;
     let old_forwarding_for_filter_purge = (*forwarding).clone();
 
     *forwarding = new_forwarding;
+    if geoip_rotated {
+        // #19584: live GeoIP DB reload — clear per-binding flow caches so
+        // stateless filters with GeoIP/ASN terms observe the new tries
+        // immediately without resetting established sessions.
+        for binding in bindings.iter_mut() {
+            binding.flow.flow_cache.invalidate_all();
+        }
+    }
     // #15188 (C08-02): consume this generation's single-use rebinds
     // exactly once. The coordinator strips the retained metadata
     // after a full apply publishes it, so helper-internal republishes

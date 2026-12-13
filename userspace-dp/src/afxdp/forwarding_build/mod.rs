@@ -1022,7 +1022,7 @@ fn build_fallible_forwarding_state(
     // propagates here, aborting the reconcile preflight (before teardown /
     // publish) so the prior good filter state stays live rather than
     // installing a fail-wide match-all term.
-    state.filter_state = crate::filter::parse_filter_state_with_three_color_preserving(
+    state.filter_state = crate::filter::parse_filter_state_with_three_color_preserving_and_geo(
         &snapshot.filters,
         &snapshot.policers,
         &snapshot.three_color_policers,
@@ -1030,6 +1030,7 @@ fn build_fallible_forwarding_state(
         &snapshot.flow.lo0_filter_input_v4,
         &snapshot.flow.lo0_filter_input_v6,
         previous.map(|state| &state.filter_state),
+        state.policy.geo_table.clone(),
     )?;
     // #2410/#2409/#11428: fail CLOSED on an out-of-range CoS queue id, an
     // unknown scheduler-map class, or an exhausted queue-id space without a

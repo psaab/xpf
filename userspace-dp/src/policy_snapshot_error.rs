@@ -1023,6 +1023,13 @@ pub(crate) enum SnapshotIntegrityError {
         pin: String,
         detail: String,
     },
+    /// #19584: a policy rule, firewall filter term, or GeoIP table snapshot
+    /// carried an invalid country code, zero ASN, or malformed CIDR prefix.
+    /// Fail closed rather than silently dropping tokens.
+    InvalidGeoIPMatch {
+        context: String,
+        reason: String,
+    },
     /// #15091: an address-book row carried more prefixes than
     /// the helper-side merged-range budget
     /// ([`crate::prefix_set::MAX_PREFIX_SET_RANGES`], mirroring
@@ -1550,6 +1557,9 @@ impl std::fmt::Display for SnapshotIntegrityError {
             ),
             Self::CtrlGenMapPinOpenFailed { pin, detail } => {
                 write!(f, "open ctrl_gen map {:?}: {} (#18603)", pin, detail)
+            }
+            Self::InvalidGeoIPMatch { context, reason } => {
+                write!(f, "invalid GeoIP match in {}: {} (#19584)", context, reason)
             }
         }
     }

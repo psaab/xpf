@@ -194,6 +194,14 @@ func buildFilterTermSnapshots(filterName string, filter *config.FirewallFilter, 
 		// separate wire fields; the Rust matcher inverts membership.
 		snap.SourcePortsExcept = append(snap.SourcePortsExcept, term.SourcePortsExcept...)
 		snap.DestPortsExcept = append(snap.DestPortsExcept, term.DestPortsExcept...)
+		snap.SourceCountries = append(snap.SourceCountries, term.SourceCountries...)
+		snap.DestCountries = append(snap.DestCountries, term.DestCountries...)
+		snap.SourceCountriesExcept = append(snap.SourceCountriesExcept, term.SourceCountriesExcept...)
+		snap.DestCountriesExcept = append(snap.DestCountriesExcept, term.DestCountriesExcept...)
+		snap.SourceASNs = append(snap.SourceASNs, term.SourceASNs...)
+		snap.DestASNs = append(snap.DestASNs, term.DestASNs...)
+		snap.SourceASNsExcept = append(snap.SourceASNsExcept, term.SourceASNsExcept...)
+		snap.DestASNsExcept = append(snap.DestASNsExcept, term.DestASNsExcept...)
 		// #6459: a `from {source,destination}-port[-except]` token the compiler
 		// could not resolve to a number is recorded on term.UnknownPorts by
 		// compileFilterFrom (resolveFilterPortTokens) and kept VERBATIM in the
@@ -262,6 +270,7 @@ func buildFilterTermSnapshots(filterName string, filter *config.FirewallFilter, 
 		// matches nothing and falls through) and in OR-list form (the deny
 		// silently narrows to the resolved members only).
 		if len(term.UnknownFrom) > 0 || len(term.ValuelessFrom) > 0 ||
+			len(term.UnknownCountries) > 0 || len(term.UnknownASNs) > 0 ||
 			hasUnresolvedPrefixListRef(term.SourcePrefixLists, cfg) ||
 			hasUnresolvedPrefixListRef(term.DestPrefixLists, cfg) ||
 			term.UncoveredFamilyExcept16001 ||

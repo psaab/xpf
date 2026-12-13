@@ -589,5 +589,15 @@ func firewallTermFromUnconstrained(t *FirewallFilterTerm) bool {
 		t.FlexMatch == nil &&
 		len(t.UnknownFlexMatch) == 0 &&
 		len(t.UnknownFrom) == 0 &&
-		len(t.ValuelessFrom) == 0
+		len(t.ValuelessFrom) == 0 &&
+		len(t.SourceCountries) == 0 &&
+		len(t.DestCountries) == 0 &&
+		len(t.SourceCountriesExcept) == 0 &&
+		len(t.DestCountriesExcept) == 0 &&
+		len(t.SourceASNs) == 0 &&
+		len(t.DestASNs) == 0 &&
+		len(t.SourceASNsExcept) == 0 &&
+		len(t.DestASNsExcept) == 0 &&
+		len(t.UnknownCountries) == 0 &&
+		len(t.UnknownASNs) == 0
 }

@@ -1,0 +1,140 @@
+package config
+
+import (
+	"fmt"
+	"net/url"
+	"strconv"
+	"strings"
+)
+
+func compileGeoIP(node *Node, svc *ServicesConfig) error {
+	if svc.GeoIP == nil {
+		svc.GeoIP = &GeoIPConfig{}
+	}
+	geoSchema := schemaForPath("services", "geoip")
+	auSchema := schemaForPath("services", "geoip", "auto-update")
+	for _, child := range expandFlatRun(packedBodyChildren(node, geoSchema), geoSchema) {
+		switch child.Name() {
+		case "country-db":
+			if v := nodeVal(child); v != "" {
+				svc.GeoIP.CountryDB = v
+			}
+		case "asn-db":
+			if v := nodeVal(child); v != "" {
+				svc.GeoIP.ASNDB = v
+			}
+		case "auto-update":
+			if svc.GeoIP.AutoUpdate == nil {
+				svc.GeoIP.AutoUpdate = &GeoIPAutoUpdateConfig{}
+			}
+			au := svc.GeoIP.AutoUpdate
+			for _, sub := range expandFlatRun(packedBodyChildren(child, auSchema), auSchema) {
+				switch sub.Name() {
+				case "provider":
+					if v := nodeVal(sub); v != "" {
+						au.Provider = v
+					}
+				case "url":
+					if v := nodeVal(sub); v != "" {
+						au.URL = v
+					}
+				case "asn-url":
+					if v := nodeVal(sub); v != "" {
+						au.ASNURL = v
+					}
+				case "api-token":
+					if v := nodeVal(sub); v != "" {
+						au.APIToken = NewSecret(v)
+					}
+				case "interval":
+					if v := nodeVal(sub); v != "" {
+						n, err := strconv.Atoi(v)
+						if err != nil {
+							au.Interval = -1
+						} else {
+							au.Interval = n
+						}
+					}
+				case "sha256":
+					if v := nodeVal(sub); v != "" {
+						au.SHA256 = strings.ToLower(v)
+					}
+				case "asn-sha256":
+					if v := nodeVal(sub); v != "" {
+						au.ASNSHA256 = strings.ToLower(v)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func validateGeoIPHTTPURL(v string) error {
+	u, err := url.Parse(v)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("invalid HTTP/HTTPS URL %q", RedactURL(v))
+	}
+	return nil
+}
+
+func validateGeoIPSHA256(v string) error {
+	if !isValidSHA256Hex(v) {
+		return fmt.Errorf("expected 64-character hex digest")
+	}
+	return nil
+}
+
+// validateGeoIPStrict validates services geoip auto-update fields on the strict
+// commit path (#19584). Lenient load / peer-sync downgrades failures to warnings
+// so an already-persisted config still boots (#1960).
+func validateGeoIPStrict(cfg *Config) error {
+	if cfg == nil || cfg.Services.GeoIP == nil || cfg.Services.GeoIP.AutoUpdate == nil {
+		return nil
+	}
+	au := cfg.Services.GeoIP.AutoUpdate
+	if au.Provider != "" {
+		switch au.Provider {
+		case "dbip", "ipinfo", "maxmind", "custom":
+		default:
+			return fmt.Errorf("services geoip auto-update provider: unknown provider %q (expected dbip, ipinfo, maxmind, or custom)", au.Provider)
+		}
+	}
+	if au.URL != "" {
+		if err := validateGeoIPHTTPURL(au.URL); err != nil {
+			return fmt.Errorf("services geoip auto-update url: %w", err)
+		}
+	}
+	if au.ASNURL != "" {
+		if err := validateGeoIPHTTPURL(au.ASNURL); err != nil {
+			return fmt.Errorf("services geoip auto-update asn-url: %w", err)
+		}
+	}
+	if au.Interval < 0 || (au.Interval > 0 && (au.Interval < 300 || int64(au.Interval) > MaxDurationSeconds)) {
+		return fmt.Errorf("services geoip auto-update interval: invalid seconds %d (expected 300..%d)", au.Interval, MaxDurationSeconds)
+	}
+	if au.SHA256 != "" {
+		if err := validateGeoIPSHA256(au.SHA256); err != nil {
+			return fmt.Errorf("services geoip auto-update sha256: %w", err)
+		}
+	}
+	if au.ASNSHA256 != "" {
+		if err := validateGeoIPSHA256(au.ASNSHA256); err != nil {
+			return fmt.Errorf("services geoip auto-update asn-sha256: %w", err)
+		}
+	}
+	return nil
+}
+
+func isValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}

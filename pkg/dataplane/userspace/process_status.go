@@ -131,6 +131,9 @@ func (m *Manager) syncSnapshotLocked() error {
 	}
 	// Keep the retained authority detached until the publish is acknowledged.
 	retained := *m.lastSnapshot
+	if m.lastGeoIP != nil {
+		retained.GeoIP = m.lastGeoIP
+	}
 	if !m.pendingFullSnapshotMetadata {
 		stripSingleUseCommitMetadata(&retained)
 	}

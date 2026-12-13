@@ -1987,7 +1987,7 @@ func compactNormalizeInScope(containerKeyword, head string) bool {
 		"filter interface-specific", "gateway dead-peer-detection", "policy local-certificate",
 		"source pool-utilization-alarm", "ca-profile enrollment", "ca-profile revocation-check",
 		"revocation-check crl", "global description", "address-book description", "log report",
-		"vpn-monitor optimized":
+		"vpn-monitor optimized", "services geoip", "geoip auto-update":
 		return true
 	}
 	if compactNormalizeInScopeTwoLevel(containerKeyword, head) {

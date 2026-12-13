@@ -395,6 +395,18 @@ func runUniformGatesRoutingRibRPM(tree *ConfigTree, cfg *Config, opts compileOpt
 		}
 	}
 
+	// #19584: services geoip auto-update semantic gate (provider, HTTP/HTTPS
+	// URLs, refresh interval, SHA-256 hex digests). Strict on commit; lenient
+	// load / peer-sync warns so an already-persisted config still boots.
+	if err := validateGeoIPStrict(cfg); err != nil {
+		if opts.lenientGeoIP {
+			cfg.Warnings = append(cfg.Warnings,
+				fmt.Sprintf("services geoip (downgraded to warning on tolerant path): %v", err))
+		} else {
+			return err
+		}
+	}
+
 	// #2496/#16629: RPM test routing-instance cross-reference gate. A test
 	// whose `routing-instance` names a nonexistent instance — or a
 	// forwarding instance, which has no VRF device — makes the runtime

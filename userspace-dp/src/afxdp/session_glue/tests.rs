@@ -122,6 +122,8 @@ fn empty_filter(name: &str, family: &str) -> Arc<Filter> {
         has_per_packet_l4_match_terms: false,
         has_three_color_policer_terms: false,
         tss: None,
+        has_geo_match_terms: false,
+        geo_table: crate::geoip::GeoTableHandle::new(),
     })
 }
 

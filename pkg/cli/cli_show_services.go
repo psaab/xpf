@@ -90,6 +90,8 @@ func (c *CLI) handleShowServices(args []string) error {
 		default:
 			return fmt.Errorf("unknown load-balancer target: %s (expected `summary` or `agents`)", rest[0])
 		}
+	case "geoip":
+		return c.handleShowServicesGeoIP(args[1:])
 	default:
 		return fmt.Errorf("unknown services target: %s", args[0])
 	}

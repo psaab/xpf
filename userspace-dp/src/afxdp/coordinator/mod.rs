@@ -489,6 +489,10 @@ pub struct Coordinator {
     pub(crate) fabric_plan_replan_required: bool,
     pub(crate) policy_counters: PolicyCounterStore,
     pub(crate) scheduler_lease: Arc<crate::policy::SchedulerHeartbeatLease>,
+    /// #19584: shared lock-free GeoIP lookup table handle (`ArcSwap<GeoTable>`),
+    /// threaded into `PolicyState` and every compiled `Filter` so live GeoIP DB
+    /// reloads update all workers atomically without packet drops or session resets.
+    pub(crate) geo_table: crate::geoip::GeoTableHandle,
     /// #2218: per-rule NAT translation hit counters (SNAT/DNAT/static),
     /// owned alongside `policy_counters` and threaded into the
     /// forwarding-state build so parsed rules share its `Arc`s.
@@ -510,6 +514,9 @@ pub struct Coordinator {
     /// the epoch to stamp on the next publish when it flips.
     pub(crate) pptp_last_enabled: Option<bool>,
     pub(crate) pptp_epoch_counter: u64,
+    /// #19584: source of `ForwardingState::geoip_epoch`, advanced whenever a
+    /// live GeoIP table is swapped so workers invalidate `flow_cache` entries.
+    pub(crate) geoip_epoch_counter: u64,
     /// #18534: source of `ForwardingState::publish_epoch`, advanced on every
     /// forwarding publish.
     pub(crate) forwarding_publish_epoch_counter: u64,
@@ -823,6 +830,7 @@ impl Coordinator {
             fabric_plan_replan_required: false,
             policy_counters: PolicyCounterStore::default(),
             scheduler_lease: Arc::new(crate::policy::SchedulerHeartbeatLease::default()),
+            geo_table: crate::geoip::GeoTableHandle::new(),
             ike_exchanges: Arc::new(crate::afxdp::forwarding::IkeExchangeTable::new()),
             pptp_control: Arc::new(crate::session::pptp_control::PptpControlInbox::default()),
             workers,
@@ -839,6 +847,7 @@ impl Coordinator {
             ctrl_stamp: ctrl_stamp::CtrlStampState::default(),
             pptp_last_enabled: None,
             pptp_epoch_counter: 0,
+            geoip_epoch_counter: 0,
             forwarding_publish_epoch_counter: 0,
             reconcile_calls: 0,
             reconcile_quiesce_count: 0,
@@ -3001,6 +3010,7 @@ impl Coordinator {
             _ => {}
         }
         self.forwarding.pptp_epoch = self.pptp_epoch_counter;
+        self.forwarding.geoip_epoch = self.geoip_epoch_counter;
         // #18534: every forwarding Arc a worker can adopt carries a fresh
         // nonzero identity; per-flow memos of forwarding-table lookups key
         // on it (`ForwardingState::publish_epoch`).

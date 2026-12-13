@@ -712,6 +712,10 @@ type Manager struct {
 	// sampled under m.mu only when something may have sent the helper newer
 	// section content in between.
 	partialUpdateEpoch atomic.Uint64
+	// #19584: retained latest compiled GeoIP prefix table so full Compile()
+	// snapshots and helper restarts replay it without persisting a large JSON
+	// blob inside lastSnapshot / state.json.
+	lastGeoIP *GeoIPTableSnapshot
 	// #1866 D3: canonical summary of the WG endpoint set in the last
 	// successfully published snapshot, for publish-boundary transition
 	// logging (logWgEndpointSetTransitionLocked).

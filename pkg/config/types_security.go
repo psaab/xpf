@@ -864,6 +864,18 @@ type PolicyMatch struct {
 	// order-symmetric.
 	FromZones []string
 	ToZones   []string
+	// #19584: GeoIP country (ISO 3166-1 alpha-2) and 32-bit ASN match criteria
+	// with optional exclusion flags (`source-country-excluded`, etc.).
+	SourceCountries            []string
+	DestinationCountries       []string
+	SourceCountryExcluded      bool
+	DestinationCountryExcluded bool
+	SourceASNs                 []uint32
+	DestinationASNs            []uint32
+	SourceASNExcluded          bool
+	DestinationASNExcluded     bool
+	UnknownCountries           []string
+	UnknownASNs                []string
 }
 
 // IsWildcardZone reports whether a Junos GLOBAL-policy zone-scope token names

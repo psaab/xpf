@@ -12007,3 +12007,186 @@ fn unresolved_egress_scoped_denies_functional_and_scheduler_19239() {
     );
     assert_eq!(expired.policy_id, 7002);
 }
+
+#[test]
+fn geoip_security_policy_country_asn_and_live_reload_19584() {
+    use crate::geoip::{GeoTable, GeoTableHandle};
+    use crate::protocol::{
+        GeoIPASNEntrySnapshot, GeoIPCountryEntrySnapshot, GeoIPTableSnapshot,
+    };
+
+    let mut zones = FxHashMap::default();
+    zones.insert("untrust".to_string(), 1);
+    zones.insert("trust".to_string(), 2);
+
+    let rules = vec![
+        PolicyRuleSnapshot {
+            name: "deny-ru".to_string(),
+            policy_id: 1,
+            from_zone: "untrust".to_string(),
+            to_zone: "trust".to_string(),
+            source_addresses: vec!["any".to_string()],
+            destination_addresses: vec!["any".to_string()],
+            applications: vec!["any".to_string()],
+            source_countries: vec!["RU".to_string()],
+            action: "deny".to_string(),
+            ..Default::default()
+        },
+        PolicyRuleSnapshot {
+            name: "permit-non-cn-cf".to_string(),
+            policy_id: 2,
+            from_zone: "untrust".to_string(),
+            to_zone: "trust".to_string(),
+            source_addresses: vec!["any".to_string()],
+            destination_addresses: vec!["any".to_string()],
+            applications: vec!["any".to_string()],
+            source_countries: vec!["CN".to_string()],
+            source_country_excluded: true,
+            source_asns: vec![13335],
+            action: "permit".to_string(),
+            ..Default::default()
+        },
+        PolicyRuleSnapshot {
+            name: "permit-dst-jp-v6".to_string(),
+            policy_id: 3,
+            from_zone: "untrust".to_string(),
+            to_zone: "trust".to_string(),
+            source_addresses: vec!["any".to_string()],
+            destination_addresses: vec!["any".to_string()],
+            applications: vec!["any".to_string()],
+            destination_countries: vec!["JP".to_string()],
+            destination_asns: vec![64500],
+            action: "permit".to_string(),
+            ..Default::default()
+        },
+    ];
+
+    let geo_handle = GeoTableHandle::new();
+    let mut state = parse_policy_state("deny", &rules, &zones);
+    state.set_geo_table(geo_handle.clone());
+    assert!(state.has_geo_rules);
+
+    let src_v4 = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+    let dst_v4 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    let src_v6 = IpAddr::V6("2001:db8:1::1".parse().unwrap());
+    let dst_v6 = IpAddr::V6("2001:db8:2::1".parse().unwrap());
+
+    // No GeoIP DB loaded -> fails closed (implicit default Deny).
+    assert_eq!(
+        evaluate_policy(&state, 1, 2, src_v4, dst_v4, PROTO_TCP, 12345, 443),
+        PolicyAction::Deny
+    );
+
+    // Load GeoIP table atomically.
+    geo_handle.swap(Arc::new(
+        GeoTable::try_from_snapshot(&GeoIPTableSnapshot {
+            generation: 1,
+            country_v4: vec![
+                GeoIPCountryEntrySnapshot { prefix: "1.1.1.0/24".into(), country: "US".into() },
+                GeoIPCountryEntrySnapshot { prefix: "5.5.5.0/24".into(), country: "RU".into() },
+                GeoIPCountryEntrySnapshot { prefix: "6.6.6.0/24".into(), country: "CN".into() },
+            ],
+            country_v6: vec![
+                GeoIPCountryEntrySnapshot { prefix: "2001:db8:2::/48".into(), country: "JP".into() },
+            ],
+            asn_v4: vec![
+                GeoIPASNEntrySnapshot { prefix: "1.1.1.0/24".into(), asn: 13335 },
+                GeoIPASNEntrySnapshot { prefix: "6.6.6.0/24".into(), asn: 13335 },
+            ],
+            asn_v6: vec![
+                GeoIPASNEntrySnapshot { prefix: "2001:db8:2::/48".into(), asn: 64500 },
+            ],
+        })
+        .expect("valid v1 geoip snapshot"),
+    ));
+
+    assert_eq!(
+        evaluate_policy(&state, 1, 2, src_v4, dst_v4, PROTO_TCP, 12345, 443),
+        PolicyAction::Permit
+    );
+    assert_eq!(
+        evaluate_policy(
+            &state,
+            1,
+            2,
+            IpAddr::V4(Ipv4Addr::new(5, 5, 5, 1)),
+            dst_v4,
+            PROTO_TCP,
+            12345,
+            443
+        ),
+        PolicyAction::Deny
+    );
+    assert_eq!(
+        evaluate_policy(
+            &state,
+            1,
+            2,
+            IpAddr::V4(Ipv4Addr::new(6, 6, 6, 1)),
+            dst_v4,
+            PROTO_TCP,
+            12345,
+            443
+        ),
+        PolicyAction::Deny
+    );
+    assert_eq!(
+        evaluate_policy(&state, 1, 2, src_v6, dst_v6, PROTO_TCP, 12345, 443),
+        PolicyAction::Permit
+    );
+
+    // Live reload: move 1.1.1.0/24 to RU -> policy immediately evaluates Deny without rebuild!
+    geo_handle.swap(Arc::new(
+        GeoTable::try_from_snapshot(&GeoIPTableSnapshot {
+            generation: 2,
+            country_v4: vec![
+                GeoIPCountryEntrySnapshot { prefix: "1.1.1.0/24".into(), country: "RU".into() },
+            ],
+            asn_v4: vec![
+                GeoIPASNEntrySnapshot { prefix: "1.1.1.0/24".into(), asn: 13335 },
+            ],
+            ..Default::default()
+        })
+        .expect("valid v2 geoip snapshot"),
+    ));
+    assert_eq!(
+        evaluate_policy(&state, 1, 2, src_v4, dst_v4, PROTO_TCP, 12345, 443),
+        PolicyAction::Deny
+    );
+
+    // Malformed country wire token fails snapshot closed; orphan excluded flag fails closed.
+    let bad_rule = PolicyRuleSnapshot {
+        name: "bad-cc".to_string(),
+        policy_id: 9,
+        from_zone: "untrust".to_string(),
+        to_zone: "trust".to_string(),
+        source_addresses: vec!["any".to_string()],
+        destination_addresses: vec!["any".to_string()],
+        applications: vec!["any".to_string()],
+        source_countries: vec!["NOTACODE".to_string()],
+        action: "permit".to_string(),
+        ..Default::default()
+    };
+    let cs = PolicyCounterStore::default();
+    assert!(parse_policy_state_with_counters("deny", &[bad_rule], &zones, &[], &cs).is_err());
+
+    let orphan_rule = PolicyRuleSnapshot {
+        name: "orphan-excl".to_string(),
+        policy_id: 10,
+        from_zone: "untrust".to_string(),
+        to_zone: "trust".to_string(),
+        source_addresses: vec!["any".to_string()],
+        destination_addresses: vec!["any".to_string()],
+        applications: vec!["any".to_string()],
+        source_country_excluded: true,
+        action: "permit".to_string(),
+        ..Default::default()
+    };
+    let mut orphan_state = parse_policy_state("deny", &[orphan_rule], &zones);
+    orphan_state.set_geo_table(geo_handle.clone());
+    assert_eq!(
+        evaluate_policy(&orphan_state, 1, 2, src_v4, dst_v4, PROTO_TCP, 12345, 443),
+        PolicyAction::Deny,
+        "orphan source_country_excluded must fail closed"
+    );
+}

@@ -71,7 +71,36 @@ pub(crate) fn parse_filter_state_with_three_color_preserving(
     lo0_filter_v6: &str,
     previous: Option<&FilterState>,
 ) -> Result<FilterState, SnapshotIntegrityError> {
-    let mut state = FilterState::default();
+    parse_filter_state_with_three_color_preserving_and_geo(
+        filters,
+        policers,
+        three_color_policers,
+        interfaces,
+        lo0_filter_v4,
+        lo0_filter_v6,
+        previous,
+        crate::geoip::GeoTableHandle::new(),
+    )
+}
+
+/// #19584: build the complete FilterState bound to a shared lock-free
+/// [`GeoTableHandle`](crate::geoip::GeoTableHandle) so live GeoIP DB reloads
+/// are immediately visible to every compiled filter without rebuilding state.
+#[expect(clippy::too_many_arguments, reason = "#19584: matches filter compiler entrypoint shape")]
+pub(crate) fn parse_filter_state_with_three_color_preserving_and_geo(
+    filters: &[FirewallFilterSnapshot],
+    policers: &[PolicerSnapshot],
+    three_color_policers: &[ThreeColorPolicerSnapshot],
+    interfaces: &[crate::InterfaceSnapshot],
+    lo0_filter_v4: &str,
+    lo0_filter_v6: &str,
+    previous: Option<&FilterState>,
+    geo_table: crate::geoip::GeoTableHandle,
+) -> Result<FilterState, SnapshotIntegrityError> {
+    let mut state = FilterState {
+        geo_table,
+        ..FilterState::default()
+    };
     let mut templates = rustc_hash::FxHashMap::default();
     let mut template_ids = rustc_hash::FxHashSet::default();
     load_three_color_policer_templates(
@@ -324,6 +353,8 @@ fn parse_filter_table(
                 .iter()
                 .any(|term| term.three_color_policer.is_some()),
             tss,
+            has_geo_match_terms: terms.iter().any(|term| term.geo.enabled),
+            geo_table: state.geo_table.clone(),
             terms,
         };
         state.filters.insert(key, Arc::new(filter));
@@ -950,6 +981,7 @@ fn parse_term(
     let protocols = resolve_term_protocols(snap, filter_family, filter_name)?;
     check_cross_field_satisfiability(snap, &protocols, filter_family, filter_name)?;
     let ports = parse_term_ports(snap);
+    let geo = super::geoip::build_term_geo_match(filter_family, filter_name, snap)?;
     let action = resolve_term_action(snap);
     let policer_runtime = if snap.policer.is_empty() {
         None
@@ -969,6 +1001,7 @@ fn parse_term(
         addresses,
         protocols,
         ports,
+        geo,
         policer_runtime,
     );
     // #15108: carry the counter forward only when the previous term at the
@@ -1679,6 +1712,7 @@ fn lower_flex_match(flex_match: Option<&FlexMatchSnapshot>) -> TermFlexMatch {
 /// Assemble the `FilterTerm` from the lowered match scope, action, and
 /// modifiers. Pure construction — every fail-closed validation already ran
 /// in the preflight helpers above.
+#[expect(clippy::too_many_arguments, reason = "#19584: carries compiled geo match into pure term assembly")]
 fn build_filter_term(
     snap: &FirewallTermSnapshot,
     id: u32,
@@ -1686,6 +1720,7 @@ fn build_filter_term(
     addresses: TermAddressMatch,
     protocols: Vec<u8>,
     ports: TermPortMatch,
+    geo: TermGeoMatch,
     three_color_policer: Option<Arc<ThreeColorPolicerRuntime>>,
 ) -> FilterTerm {
     let flex = lower_flex_match(snap.flex_match.as_ref());
@@ -1746,6 +1781,7 @@ fn build_filter_term(
         flex_match_start: flex.match_start,
         packet_lengths,
         packet_length_constrained,
+        geo,
         action,
         // #14632: this term falls through (applies modifiers, continues to
         // the next term) ONLY on the authored `then next term` bit. Junos

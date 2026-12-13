@@ -167,6 +167,8 @@ var showTextEntries = []Entry{
 	{Key: "security-user-identification-status", Permission: config.PermView, Command: "show security user-identification status", FabricAllowed: false},
 	{Key: "services-dynamic-dns", Permission: config.PermView, Command: "show services dynamic-dns", FabricAllowed: false},
 	{Key: "services-dynamic-dns-detail", Permission: config.PermView, Command: "show services dynamic-dns detail", FabricAllowed: false},
+	{Key: "services-geoip-lookup:", Permission: config.PermView, Command: "show services geoip lookup", FabricAllowed: false},
+	{Key: "services-geoip-status", Permission: config.PermView, Command: "show services geoip status", FabricAllowed: false},
 	{Key: "services-ip-monitoring-status", Permission: config.PermView, Command: "show services ip-monitoring status", FabricAllowed: false},
 	{Key: "services-load-balancer", Permission: config.PermView, Command: "show services load-balancer", FabricAllowed: false},
 	{Key: "services-load-balancer-agents", Permission: config.PermView, Command: "show services load-balancer agents", FabricAllowed: false},

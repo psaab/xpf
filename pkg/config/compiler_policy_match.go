@@ -77,6 +77,14 @@ var supportedPolicyMatchLeaves = map[string]bool{
 	"source-address-excluded":      true,
 	"destination-address-excluded": true,
 	"application":                  true,
+	"source-country":               true,
+	"destination-country":          true,
+	"source-country-excluded":      true,
+	"destination-country-excluded": true,
+	"source-asn":                   true,
+	"destination-asn":              true,
+	"source-asn-excluded":          true,
+	"destination-asn-excluded":     true,
 }
 
 // globalOnlyPolicyMatchLeaves are `match` leaves the compiler enforces ONLY
@@ -223,7 +231,9 @@ func policyUnsupportedMatchLeafFindings(polNode *Node, isGlobal bool) []policyMa
 			// and ignores Keys[1:]/children, so any operand is silently
 			// dropped. Flag it so strict rejects, tolerant warns, and
 			// compilePolicy poisons via LenientContentDropped.
-			if leaf == "source-address-excluded" || leaf == "destination-address-excluded" {
+			if leaf == "source-address-excluded" || leaf == "destination-address-excluded" ||
+				leaf == "source-country-excluded" || leaf == "destination-country-excluded" ||
+				leaf == "source-asn-excluded" || leaf == "destination-asn-excluded" {
 				for _, op := range firewallMatchValues(m) {
 					out = append(out, policyMatchLeafFinding{leaf: leaf, operand15200: op})
 				}

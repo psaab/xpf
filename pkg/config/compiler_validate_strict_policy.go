@@ -110,6 +110,30 @@ func validatePolicyMatchAddressesStrict(cfg *Config) error {
 				return policyMatchAddressError(scope, pol.Name, "destination-address", addr)
 			}
 		}
+		if len(pol.Match.UnknownCountries) > 0 {
+			return fmt.Errorf("security policies %s policy %q: invalid ISO 3166-1 alpha-2 country code %q",
+				scope, pol.Name, pol.Match.UnknownCountries[0])
+		}
+		if len(pol.Match.UnknownASNs) > 0 {
+			return fmt.Errorf("security policies %s policy %q: invalid 32-bit ASN %q (expected 1..4294967295)",
+				scope, pol.Name, pol.Match.UnknownASNs[0])
+		}
+		if pol.Match.SourceCountryExcluded && len(pol.Match.SourceCountries) == 0 {
+			return fmt.Errorf("security policies %s policy %q: source-country-excluded requires at least one source-country",
+				scope, pol.Name)
+		}
+		if pol.Match.DestinationCountryExcluded && len(pol.Match.DestinationCountries) == 0 {
+			return fmt.Errorf("security policies %s policy %q: destination-country-excluded requires at least one destination-country",
+				scope, pol.Name)
+		}
+		if pol.Match.SourceASNExcluded && len(pol.Match.SourceASNs) == 0 {
+			return fmt.Errorf("security policies %s policy %q: source-asn-excluded requires at least one source-asn",
+				scope, pol.Name)
+		}
+		if pol.Match.DestinationASNExcluded && len(pol.Match.DestinationASNs) == 0 {
+			return fmt.Errorf("security policies %s policy %q: destination-asn-excluded requires at least one destination-asn",
+				scope, pol.Name)
+		}
 		return nil
 	}
 	for _, zpp := range cfg.Security.Policies {

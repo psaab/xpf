@@ -143,6 +143,9 @@ var astLeafForSecretField = map[string]secretLeafClaim{
 	"DDNSProvider.Password": {
 		set: `set system services dynamic-dns provider p1 password "%s"`,
 	},
+	"GeoIPAutoUpdateConfig.APIToken": {
+		set: `set services geoip auto-update api-token "%s"`,
+	},
 	// #17237: TSIGSecret now lives on the embedded RFC2136Endpoint shared by
 	// both DDNSProvider and DHCPDynamicDNSConfig; reflection names it once.
 	// The set below covers the provider leaf; the DHCP leaf is the same AST

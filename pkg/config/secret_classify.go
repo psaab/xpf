@@ -87,6 +87,7 @@ var credentialShapeExactKeywords = []string{
 // urlLeafKeywordList enumerates keywords handled by urlLeafIndices.
 var urlLeafKeywordList = []string{
 	"url",
+	"asn-url",
 	"url-template",
 	"checkip-url",
 	"server",
@@ -687,7 +688,7 @@ func urlLeafIndices(fp []string) []int {
 			continue
 		}
 		switch k {
-		case "url", "url-template", "checkip-url":
+		case "url", "asn-url", "url-template", "checkip-url":
 			for j := i + 1; j < len(fp); j++ {
 				out = append(out, j)
 			}

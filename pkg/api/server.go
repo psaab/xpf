@@ -39,6 +39,7 @@ import (
 	"github.com/psaab/xpf/pkg/frr"
 	"github.com/psaab/xpf/pkg/fsatomic"
 	"github.com/psaab/xpf/pkg/fwdstatus"
+	"github.com/psaab/xpf/pkg/geoip"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 	"github.com/psaab/xpf/pkg/hostinbound"
 	"github.com/psaab/xpf/pkg/ipmon"
@@ -606,6 +607,9 @@ type Config struct {
 	// API reads it through this function so the api package does not import
 	// grpcapi. Optional; if nil, the family reports zeros (always emitted).
 	FabricConnStatsFn func() (refusals uint64, active int64)
+	// GeoIPStatusFn surfaces GeoIP database status for xpf_geoip_* Prometheus
+	// telemetry (#19584). Optional; if nil, the family is omitted.
+	GeoIPStatusFn func() geoip.Status
 	// DDNSStatsFn surfaces the DHCP dynamic-DNS counter snapshot for the
 	// xpf_dhcp_ddns_* metric family (#1387 inc-2). The daemon owns the
 	// always-on DDNS manager; the API reads it through this function so the
@@ -906,6 +910,7 @@ type Server struct {
 	forwardingMgrFn                      func() *forwarding.Manager
 	snmpServeBudgetStatsFn               func() (shed, evictions, trackedSources uint64)
 	fabricConnStatsFn                    func() (uint64, int64)
+	geoIPStatusFn                        func() geoip.Status
 	ddnsStatsFn                          func() *dhcpserver.DDNSStats
 	surfaceAStatsFn                      func() *ddns.SurfaceAStats
 	pcpStatsFn                           func() *pcp.Stats
@@ -1059,6 +1064,7 @@ func NewServer(cfg Config) *Server {
 		forwardingMgrFn:                      cfg.ForwardingMgrFn,
 		snmpServeBudgetStatsFn:               cfg.SNMPServeBudgetStatsFn,
 		fabricConnStatsFn:                    cfg.FabricConnStatsFn,
+		geoIPStatusFn:                        cfg.GeoIPStatusFn,
 		ddnsStatsFn:                          cfg.DDNSStatsFn,
 		surfaceAStatsFn:                      cfg.SurfaceAStatsFn,
 		pcpStatsFn:                           cfg.PCPStatsFn,
