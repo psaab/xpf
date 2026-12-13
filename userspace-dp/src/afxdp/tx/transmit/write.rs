@@ -17,6 +17,7 @@ use crate::xsk_ffi::xdp::XdpDesc;
 
 #[inline]
 pub(super) fn reserve_and_write_descriptors(binding: &mut BindingWorker) -> u32 {
+    let prof_span = crate::afxdp::stage_profile::start_binding_stage_span(binding, 0);
     let mut writer = binding
         .xsk
         .tx
@@ -44,6 +45,13 @@ pub(super) fn reserve_and_write_descriptors(binding: &mut BindingWorker) -> u32 
     // continuation variant). Post-commit stamping ensures we measure
     // kernel-visible submit time, not the pre-submit planning window.
     let ts_submit = monotonic_nanos();
+    crate::afxdp::stage_profile::end_binding_stage_span(
+        binding,
+        crate::afxdp::stage_profile::ProfileStage::CosTx,
+        prof_span,
+        inserted as u64,
+    );
+    crate::afxdp::capture::capture_tx_prepared_batch(binding, inserted, ts_submit);
     binding
         .tx_pipeline
         .in_flight_prepared_recycles

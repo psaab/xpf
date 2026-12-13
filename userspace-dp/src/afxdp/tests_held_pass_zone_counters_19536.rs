@@ -207,6 +207,7 @@ fn run_descriptor_pass_19536(
         &mut telemetry,
         pass,
         None,
+        None,
     );
     batch
 }

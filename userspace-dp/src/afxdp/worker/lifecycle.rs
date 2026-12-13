@@ -137,6 +137,7 @@ pub(super) fn poll_binding(
     // `binding_has_pending_tx_work` so parked CoS queues / in-flight TX
     // completions do not inflate the CPU-saturation duty cycle).
     did_real_work: &mut bool,
+    observability: &crate::afxdp::ObservabilityHub,
 ) -> bool {
     let (left, rest) = bindings.split_at_mut(binding_index);
     let Some((binding, right)) = rest.split_first_mut() else {
@@ -421,6 +422,7 @@ pub(super) fn poll_binding(
                 &mut telemetry,
                 pass,
                 None,
+                Some(observability),
             );
         } else {
             let pass_validation = *validation;
@@ -481,6 +483,7 @@ pub(super) fn poll_binding(
                 &mut telemetry,
                 pass,
                 Some(eager_fib),
+                Some(observability),
             );
         }
         if available == 0 {

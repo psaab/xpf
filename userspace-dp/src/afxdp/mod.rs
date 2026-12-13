@@ -86,6 +86,14 @@ mod binding_state;
 mod bounded_inbox;
 #[path = "bpf_map/mod.rs"]
 pub(crate) mod bpf_map;
+#[path = "capture.rs"]
+pub(crate) mod capture;
+#[path = "stage_profile.rs"]
+pub(crate) mod stage_profile;
+#[path = "trace.rs"]
+pub(crate) mod trace;
+pub(crate) use neighbor::monotonic_nanos as monotonic_nanos_now;
+pub(crate) use stage_profile::ObservabilityHub;
 // #4800: test-only exclusion between readers and movers of the process-global
 // new-flow contention counters. The mover side is taken inside the moving
 // functions, so the mover set is derived rather than inventoried.

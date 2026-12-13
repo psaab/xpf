@@ -2148,6 +2148,19 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                 Some(DirectTxFallbackReason::DisallowedByRewriteMode);
                             false
                         } else if let Some(tx_offset) = direct_tx_offset {
+                            if request.decision.resolution.tunnel_endpoint_id != 0 {
+                                let l3_off = (request.meta.l3_offset as usize).min(source_frame.len());
+                                if l3_off < source_frame.len() {
+                                    crate::afxdp::capture::capture_tunnel_inner_out(
+                                        target_binding,
+                                        request.decision.resolution.egress_ifindex,
+                                        &source_frame[l3_off..],
+                                        now_ns,
+                                    );
+                                }
+                            }
+                            let rewrite_span =
+                                crate::afxdp::stage_profile::start_binding_stage_span(target_binding, now_ns);
                             let target_area = target_binding.umem.area();
                             // Prefetch target frame to warm cache before copy.
                             #[cfg(target_arch = "x86_64")]
@@ -2185,6 +2198,12 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                     expected_ports,
                                 )
                             });
+                            crate::afxdp::stage_profile::end_binding_stage_span(
+                                target_binding,
+                                crate::afxdp::stage_profile::ProfileStage::Rewrite,
+                                rewrite_span,
+                                u64::from(written.is_some()),
+                            );
                             if let Some(written) = written {
                                 // Debug-only: validate built frame ports match the
                                 // POST-NAT expectation (a correct translation must

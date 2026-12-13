@@ -61,6 +61,8 @@ func (c *CLI) handleRequest(args []string) error {
 		return c.handleRequestSecurity(args[1:])
 	case "services":
 		return c.handleRequestServices(args[1:])
+	case "dataplane":
+		return c.handleRequestDataplane(args[1:])
 	case "system":
 		return c.handleRequestSystem(args[1:])
 	default:

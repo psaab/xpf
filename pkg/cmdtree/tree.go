@@ -609,6 +609,7 @@ var OperationalTree = map[string]*Node{
 			}},
 		}},
 		"security": {Desc: "Show security information", Children: map[string]*Node{
+			"packet-trace": {Desc: "Show captured per-packet dataplane stage traces"},
 			"zones": {Desc: "Show security zone information", DynamicFn: func(cfg *config.Config) []string {
 				if cfg == nil {
 					return nil
@@ -1029,7 +1030,10 @@ var OperationalTree = map[string]*Node{
 		"forwarding-options": {Desc: "Show forwarding options", Children: map[string]*Node{
 			"port-mirroring": {Desc: "Show port mirroring instances"},
 		}},
-		"vlans":   {Desc: "Show VLAN configuration"},
+		"vlans": {Desc: "Show VLAN configuration"},
+		"dataplane": {Desc: "Show userspace dataplane telemetry", Children: map[string]*Node{
+			"profile": {Desc: "Show per-stage RDTSCP cycle profile"},
+		}},
 		"version": {Desc: "Show software process revision levels"},
 		"monitor": {Desc: "Show monitor information", Children: map[string]*Node{
 			"security": {Desc: "Show security monitor information", Children: map[string]*Node{
@@ -1054,6 +1058,11 @@ var OperationalTree = map[string]*Node{
 			}},
 			"matching":             {Desc: "Filter expression (tcpdump syntax)", AcceptsArgs: true},
 			"count":                {Desc: "Number of packets to capture", ValueType: ValueInteger},
+			"dataplane":            {Desc: "Capture directly inside AF_XDP userspace workers"},
+			"direction":            {Desc: "Capture direction (rx|tx|both|tunnel-inner|all)", ValueType: ValueIdentifier},
+			"snaplen":              {Desc: "Capture snapshot length in bytes (64..2048)", ValueType: ValueInteger},
+			"timeout":              {Desc: "Capture auto-disarm timeout in seconds (1..600)", ValueType: ValueInteger},
+			"format":               {Desc: "Capture output format (text|pcapng|pcap)", ValueType: ValueIdentifier},
 			"allow-host-interface": {Desc: "Permit capture on an unconfigured host interface"},
 		}},
 		"interface": {Desc: "Show interface traffic statistics", DynamicFn: func(cfg *config.Config) []string {
@@ -1379,6 +1388,20 @@ var OperationalTree = map[string]*Node{
 			"policies": {Desc: "Security policy operations", Children: map[string]*Node{
 				"check": {Desc: "Check the configured policy set for shadowed / redundant rules"},
 			}},
+			"packet-trace": {Desc: "Control per-packet dataplane stage tracing", Children: map[string]*Node{
+				"start": {Desc: "Start per-packet pipeline stage trace", Options: true, Children: map[string]*Node{
+					"interface":          {Desc: "Ingress interface to match", ValueType: ValueIdentifier},
+					"zone":               {Desc: "Ingress security zone to match", ValueType: ValueIdentifier},
+					"protocol":           {Desc: "Protocol to match (tcp|udp|icmp|icmpv6|0..255)", ValueType: ValueIdentifier},
+					"source-prefix":      {Desc: "Source IP/CIDR to match", ValueType: ValueCIDR},
+					"destination-prefix": {Desc: "Destination IP/CIDR to match", ValueType: ValueCIDR},
+					"source-port":        {Desc: "Source L4 port to match", ValueType: ValueInteger},
+					"destination-port":   {Desc: "Destination L4 port to match", ValueType: ValueInteger},
+					"count":              {Desc: "Maximum packets to trace (1..1024)", ValueType: ValueInteger},
+					"timeout":            {Desc: "Auto-disarm timeout in seconds (1..600)", ValueType: ValueInteger},
+				}},
+				"stop": {Desc: "Stop per-packet pipeline stage trace"},
+			}},
 			"wireguard": {Desc: "WireGuard operations", Children: map[string]*Node{
 				"generate-private-key": {Desc: "Generate a fresh WireGuard private key and its public key"},
 			}},
@@ -1386,6 +1409,17 @@ var OperationalTree = map[string]*Node{
 		"services": {Desc: "Perform services operations", Children: map[string]*Node{
 			"flow-monitoring": {Desc: "Flow monitoring operations", Children: map[string]*Node{
 				"test-export": {Desc: "Send a synthetic test flow record to configured collectors"},
+			}},
+		}},
+		"dataplane": {Desc: "Userspace dataplane diagnostics", Children: map[string]*Node{
+			"profile": {Desc: "Control per-stage RDTSCP cycle profiler", Children: map[string]*Node{
+				"start": {Desc: "Start per-stage cycle profiler", Options: true, Children: map[string]*Node{
+					"stride":  {Desc: "Batch sampling stride (1..1024)", ValueType: ValueInteger},
+					"timeout": {Desc: "Auto-disarm timeout in seconds (1..600)", ValueType: ValueInteger},
+					"reset":   {Desc: "Reset counters before starting"},
+				}},
+				"stop":  {Desc: "Stop per-stage cycle profiler"},
+				"reset": {Desc: "Reset per-stage cycle profiler counters"},
 			}},
 		}},
 		"system": {Desc: "Perform system-level operations", Children: map[string]*Node{

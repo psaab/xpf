@@ -173,6 +173,8 @@ var restReadPermissions = map[string]config.LoginClassPermission{
 	"GET /api/v1/security/sessions/summary/zone-pairs": config.PermView,
 	"GET /api/v1/security/vrrp":                        config.PermView,
 	"GET /api/v1/security/zones":                       config.PermView,
+	"GET /api/v1/trace":                                config.PermView,
+	"GET /api/v1/dataplane/profile":                    config.PermView,
 }
 
 var restMutationPermissions = map[string]config.LoginClassPermission{
@@ -220,6 +222,11 @@ var restMutationPermissions = map[string]config.LoginClassPermission{
 	"PUT /api/v1/lb/agents/{name}":                           config.PermConfig,
 	"DELETE /api/v1/lb/agents/{name}":                        config.PermConfig,
 	"POST /api/v1/lb/agents/{name}/vips/{vip}/backends:sync": config.PermConfig,
+
+	// In-dataplane AF_XDP capture, stage trace, and cycle profiler (#19586).
+	"POST /api/v1/capture":           config.PermControl,
+	"POST /api/v1/trace":             config.PermControl,
+	"POST /api/v1/dataplane/profile": config.PermControl,
 }
 
 // Per-route ceilings on the request body the gate will hold buffered
@@ -302,6 +309,9 @@ var restMutationBodyLimits = map[string]int64{
 	"POST /api/v1/diagnostics/ping":       mutationBodySmall,
 	"POST /api/v1/diagnostics/traceroute": mutationBodySmall,
 	"POST /api/v1/flows/export/test":      mutationBodyNone,
+	"POST /api/v1/capture":                mutationBodySmall,
+	"POST /api/v1/trace":                  mutationBodySmall,
+	"POST /api/v1/dataplane/profile":      mutationBodySmall,
 
 	// The candidate LIFECYCLE verbs, and the commit family that acts on
 	// whatever the candidate already holds. Every one of these is addressed by
@@ -1645,15 +1655,17 @@ const mutationBodyBudgetBytes int64 = 64 << 20 // 64 MiB
 // If either starts failing the ladder has been re-keyed and this section must
 // go with it rather than be left claiming less than the code delivers.
 //
-// PermControl shares the clear-tier ceiling (16 MiB) for operational control
-// triggers such as POST /api/v1/flows/export/test (#19588). It is kept below
-// PermConfig (48 MiB) and PermMaint (64 MiB) so operational triggers cannot
-// starve configuration commits or maintenance endpoints while remaining
-// explicitly accounted for by TestEveryGuardedRouteDeclaresABodyTier_5561.
+// PermControl shares the clear-tier ceiling (16 MiB, mutationBodyBudgetBytes/4)
+// for operational control triggers such as POST /api/v1/flows/export/test (#19588)
+// and operator-class observability routes (`POST /api/v1/capture`, `POST /api/v1/trace`,
+// `POST /api/v1/dataplane/profile`, #19586). It is kept below PermConfig (48 MiB)
+// and PermMaint (64 MiB) so operational triggers cannot starve configuration commits
+// or maintenance endpoints while remaining explicitly accounted for by
+// TestEveryGuardedRouteDeclaresABodyTier_5561.
 var mutationBodyTierCeilings = map[config.LoginClassPermission]int64{
 	config.PermView:    mutationBodyBudgetBytes / 8,     // 8 MiB
 	config.PermClear:   mutationBodyBudgetBytes / 4,     // 16 MiB
-	config.PermControl: mutationBodyBudgetBytes / 4,     // 16 MiB
+	config.PermControl: mutationBodyBudgetBytes / 4,     // 16 MiB (operator tier)
 	config.PermConfig:  mutationBodyBudgetBytes * 3 / 4, // 48 MiB
 	config.PermMaint:   mutationBodyBudgetBytes,         // 64 MiB
 }

@@ -238,6 +238,19 @@ func (c *ctl) handleShow(args []string) error {
 	case "security":
 		return c.handleShowSecurity(args[1:])
 
+	case "dataplane":
+		if len(args) < 2 {
+			printRemoteTreeHelp("show dataplane:", "show", "dataplane")
+			return nil
+		}
+		if strings.HasPrefix("profile", args[1]) {
+			if len(args) > 2 {
+				return fmt.Errorf("show dataplane profile does not accept arguments (%q)", strings.Join(args[2:], " "))
+			}
+			return c.showCommand("show dataplane profile")
+		}
+		return fmt.Errorf("unknown show dataplane target: %s", args[1])
+
 	case "interfaces":
 		return c.showInterfaces(args[1:])
 

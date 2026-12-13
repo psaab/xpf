@@ -14,6 +14,7 @@ use super::session_export::SessionExportRequest;
 use super::status::ProcessStatus;
 
 use super::binding::{HAGroupStatus, SessionDeltaInfo};
+use super::observability::{ObservabilityControlRequest, ObservabilityControlResponse};
 use super::snapshot::{ConfigSnapshot, FabricSnapshot, NeighborSnapshot};
 
 /// The config-snapshot wire contract version, mirrored on the Go side by
@@ -616,6 +617,9 @@ pub(crate) struct ControlRequest {
     /// #19580: Maglev L4 load-balancer program synced via `sync_lb`.
     #[serde(rename = "lb_sync", default, skip_serializing_if = "Option::is_none")]
     pub lb_sync: Option<super::LbSyncRequest>,
+    /// #19586: in-dataplane AF_XDP capture, stage-trace, and cycle-profiler control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observability: Option<ObservabilityControlRequest>,
 }
 
 /// A wait-start loss baseline bound to one helper instance and status epoch.
@@ -1278,6 +1282,10 @@ pub(crate) struct ControlResponse {
     /// #19580: Maglev L4 load-balancer statistics returned by `lb_stats`.
     #[serde(rename = "lb_stats", default, skip_serializing_if = "Option::is_none")]
     pub lb_stats: Option<super::LbStatsWire>,
+    /// #19586: response payload for `observability_capture`, `observability_trace`,
+    /// and `observability_profile` verbs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observability: Option<ObservabilityControlResponse>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

@@ -1,0 +1,90 @@
+use super::*;
+
+#[test]
+fn observability_hub_cacheline_alignment_and_single_bitmask_gate() {
+    assert_eq!(std::mem::align_of::<ObservabilityHub>(), 64);
+    assert_eq!(std::mem::align_of::<CaptureHub>(), 64);
+    assert_eq!(std::mem::align_of::<TraceHub>(), 64);
+    assert_eq!(std::mem::align_of::<StageProfileHub>(), 64);
+
+    let hub = ObservabilityHub::new();
+    assert!(!hub.is_any_armed());
+    assert_eq!(hub.any_armed_mask(), 0);
+
+    let cap_id = hub
+        .arm_capture(super::super::capture::CaptureSessionConfig::default(), 2, 100)
+        .expect("arm capture");
+    assert!(cap_id > 0);
+    assert_eq!(hub.any_armed_mask(), OBS_BIT_CAPTURE);
+
+    hub.arm_trace(super::super::trace::TraceSessionConfig::default(), 100);
+    assert_eq!(hub.any_armed_mask(), OBS_BIT_CAPTURE | OBS_BIT_TRACE);
+
+    hub.arm_profile(16, 10, true, 100);
+    assert_eq!(
+        hub.any_armed_mask(),
+        OBS_BIT_CAPTURE | OBS_BIT_TRACE | OBS_BIT_PROFILE
+    );
+
+    hub.disarm_capture(Some(cap_id));
+    assert_eq!(hub.any_armed_mask(), OBS_BIT_TRACE | OBS_BIT_PROFILE);
+
+    hub.disarm_trace();
+    assert_eq!(hub.any_armed_mask(), OBS_BIT_PROFILE);
+
+    hub.disarm_profile();
+    assert!(!hub.is_any_armed());
+}
+
+#[test]
+fn stage_profile_stride_overhead_subtraction_and_timeout_auto_disarm() {
+    let hub = StageProfileHub::new();
+    hub.publish_calibration(TimerCalibration {
+        clock_source: ClockSource::Tsc,
+        // 2.0 GHz -> 0.5 ns per cycle -> Q32 = 2^31
+        ns_per_tick_q32: 1u64 << 31,
+        bracket_overhead_ticks: 20,
+    });
+
+    hub.arm(4, 10, true, 1_000_000_000);
+    assert!(hub.is_armed());
+
+    // Stride 4 -> only batch_seq % 4 == 0 should sample.
+    assert!(hub.maybe_begin_batch(0, 1_000_000_100).is_some());
+    assert!(hub.maybe_begin_batch(1, 1_000_000_100).is_none());
+    assert!(hub.maybe_begin_batch(2, 1_000_000_100).is_none());
+    assert!(hub.maybe_begin_batch(3, 1_000_000_100).is_none());
+    assert!(hub.maybe_begin_batch(4, 1_000_000_100).is_some());
+
+    // Record synthetic spans across 2 workers (including high worker_id=70 < 128):
+    // Parse: 2 calls, 64 packets, raw = 640 + 40(overhead) = 680 -> corrected = 640 -> 10.0 cyc/pkt, 5.0 ns/pkt.
+    // Fib:   1 call,  64 packets, raw = 1920 + 20(overhead) = 1940 -> corrected = 1920 -> 30.0 cyc/pkt, 15.0 ns/pkt.
+    hub.record_stage(0, ProfileStage::Parse, 32, 340);
+    hub.record_stage(70, ProfileStage::Parse, 32, 340);
+    hub.record_stage(0, ProfileStage::Fib, 64, 1940);
+
+    let snap = hub.snapshot(2_000_000_000);
+    assert!(snap.armed);
+    assert_eq!(snap.stride, 4);
+    assert_eq!(snap.unit, "tsc-cycles");
+    assert!((snap.tsc_ghz - 2.0).abs() < 0.01);
+    assert_eq!(snap.bracket_overhead_cycles, 20);
+
+    // Sorted descending by cycles_per_pkt -> Fib first (30.0), Parse second (10.0).
+    let fib = snap.stages.iter().find(|r| r.stage == "fib").unwrap();
+    let parse = snap.stages.iter().find(|r| r.stage == "parse").unwrap();
+    assert_eq!(fib.corrected_cycles, 1920);
+    assert!((fib.cycles_per_pkt - 30.0).abs() < 1e-6);
+    assert!((fib.ns_per_pkt - 15.0).abs() < 1e-6);
+    assert!((fib.cpu_share_pct - 75.0).abs() < 1e-6);
+
+    assert_eq!(parse.corrected_cycles, 640);
+    assert!((parse.cycles_per_pkt - 10.0).abs() < 1e-6);
+    assert!((parse.ns_per_pkt - 5.0).abs() < 1e-6);
+    assert!((parse.cpu_share_pct - 25.0).abs() < 1e-6);
+    assert_eq!(snap.stages[0].stage, "fib");
+
+    // Auto-disarm after timeout (10s).
+    assert!(hub.maybe_begin_batch(8, 12_000_000_000).is_none());
+    assert!(!hub.is_armed());
+}

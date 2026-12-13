@@ -656,6 +656,16 @@ func (s *Server) showText(ctx context.Context, req *pb.ShowTextRequest) (*pb.Sho
 	case "ipv6-router-advertisement":
 		s.showIPv6RouterAdvertisement(cfg, &buf)
 
+	case "security-packet-trace":
+		if err := s.showSecurityPacketTrace(&buf); err != nil {
+			return nil, err
+		}
+
+	case "dataplane-profile":
+		if err := s.showDataplaneProfile(&buf); err != nil {
+			return nil, err
+		}
+
 	default:
 		// Handle "log:<filename>[:<count>]" for syslog file destinations
 		if req.Topic == "monitor-security-flow" {

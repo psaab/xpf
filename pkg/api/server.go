@@ -1248,6 +1248,13 @@ func NewServer(cfg Config) *Server {
 	// System actions
 	mux.HandleFunc("POST /api/v1/system/action", s.systemActionHandler)
 
+	// In-dataplane AF_XDP capture, stage tracing, and cycle profiler (#19586)
+	mux.HandleFunc("POST /api/v1/capture", s.captureHandler)
+	mux.HandleFunc("GET /api/v1/trace", s.traceGetHandler)
+	mux.HandleFunc("POST /api/v1/trace", s.tracePostHandler)
+	mux.HandleFunc("GET /api/v1/dataplane/profile", s.profileGetHandler)
+	mux.HandleFunc("POST /api/v1/dataplane/profile", s.profilePostHandler)
+
 	// #5055: guard the mutation surface against cross-site credentialed requests
 	// (CSRF via browser-ambient Basic auth). This wraps the mux BEFORE auth so it
 	// applies to every mutation route whether or not auth is configured; a

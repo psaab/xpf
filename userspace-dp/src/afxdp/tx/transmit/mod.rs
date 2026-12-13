@@ -370,6 +370,7 @@ pub(in crate::afxdp) fn transmit_batch(
         return Err(TxError::Retry(TxRetryReason::NoPreparedTxFrame));
     }
 
+    let prof_span = crate::afxdp::stage_profile::start_binding_stage_span(binding, now_ns);
     let mut writer = binding
         .xsk
         .tx
@@ -398,6 +399,13 @@ pub(in crate::afxdp) fn transmit_batch(
     // scheduler preemption window between insert and ring submission
     // from inflating the observed latency.
     let ts_submit = monotonic_nanos();
+    crate::afxdp::stage_profile::end_binding_stage_span(
+        binding,
+        crate::afxdp::stage_profile::ProfileStage::CosTx,
+        prof_span,
+        inserted as u64,
+    );
+    crate::afxdp::capture::capture_tx_local_batch(binding, inserted, ts_submit);
     binding
         .tx_pipeline
         .in_flight_prepared_recycles

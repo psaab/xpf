@@ -368,6 +368,12 @@ func (c *CLI) handleShowSecurity(args []string) error {
 		// Selector+modifier is honoured (detail view filtered by zone).
 		return c.showZonesDisplay(cfg, zsplit.Has("detail"), zsplit.Selector)
 
+	case "packet-trace":
+		if len(args) > 1 {
+			return fmt.Errorf("show security packet-trace takes no arguments")
+		}
+		return c.showSecurityPacketTrace()
+
 	case "policies":
 		// #12902: ONE position-independent parse owns admission AND
 		// dispatch. Testing only args[1] for brief/detail/hit-count/global

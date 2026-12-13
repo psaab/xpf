@@ -374,6 +374,7 @@ fn run_pass_neigh(
         &mut telemetry,
         pass,
         None,
+        None,
     );
     batch
 }
@@ -2344,6 +2345,7 @@ fn run_batch_19059(
         &mut telemetry,
         pass,
         eager_fib,
+        None,
     );
     batch
 }

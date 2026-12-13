@@ -43,6 +43,7 @@ mod idle_leases;
 mod inject_packet;
 mod lb;
 mod neighbors;
+mod observability;
 mod pcp;
 mod policy_list;
 mod queue;
@@ -540,6 +541,11 @@ pub(crate) fn handle_stream(
     // Suppressed requests still supervise: the 1 Hz poll cadence that drives
     // the #1866/#1881 self-heal does not depend on a status payload.
     if !served_off_lock && !session_ha && !session_ping && !session_refused {
+        if request.request_type == "observability_profile" {
+            // #19586: run one-shot hardware timer calibration off-lock so the
+            // 10ms TSC frequency probe never stalls `ServerState` mutex holders.
+            crate::afxdp::stage_profile::ensure_process_timer_calibrated();
+        }
         let mut guard = lock_server_state_recover(&state);
         // GPT-4: quarantined state serves nothing — a prior handler panic may
         // have torn it mid-mutation. Refuse and ensure shutdown is underway
@@ -833,6 +839,15 @@ pub(crate) fn handle_stream(
                 .map(Deferred::CounterQuery);
             }
             "rebind" => rebind::handle(&mut guard, &mut response, &mut persist_state),
+            "observability_capture" => {
+                observability::handle_capture(&mut guard, request.observability, &mut response);
+            }
+            "observability_trace" => {
+                observability::handle_trace(&mut guard, request.observability, &mut response);
+            }
+            "observability_profile" => {
+                observability::handle_profile(&mut guard, request.observability, &mut response);
+            }
             "stop_workers" => stop_workers::handle(&mut guard, &mut persist_state),
             "shutdown" => {
                 guard.afxdp.stop_with_event_stream();

@@ -328,6 +328,9 @@ func (c *CLI) handleShow(args []string) error {
 	case "security":
 		return c.handleShowSecurity(args[1:])
 
+	case "dataplane":
+		return c.handleShowDataplane(args[1:])
+
 	case "vrrp":
 		return c.showVRRP()
 

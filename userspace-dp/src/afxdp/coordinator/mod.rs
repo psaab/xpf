@@ -737,6 +737,8 @@ pub struct Coordinator {
     pub(crate) syn_cookie_validated: Arc<crate::screen::SynCookieValidatedCache>,
     /// #19241: authoritative per-zone SYN-cookie profile generation tracker.
     pub(in crate::afxdp) syn_cookie_profile_gens: crate::screen::SynCookieProfileGenTracker,
+    /// #19586: shared AF_XDP capture, stage-trace, and cycle-profiler hub.
+    pub(crate) observability: Arc<ObservabilityHub>,
     // #6242: the former horizontal per-worker owners `worker_panics` (#925),
     // `worker_exception_rings` and `worker_last_resolution` (#5289) — three
     // `BTreeMap<u32, Arc<...>>` keyed by `worker_id` in parallel with
@@ -879,6 +881,7 @@ impl Coordinator {
             shared_sweeper: crate::afxdp::ha::SharedSessionSweeper::new(),
             syn_cookie_validated: Arc::new(crate::screen::SynCookieValidatedCache::default()),
             syn_cookie_profile_gens: crate::screen::SynCookieProfileGenTracker::default(),
+            observability: Arc::new(ObservabilityHub::new()),
             // #6242: per-worker panic / exception-ring / last-resolution slots
             // now live on `WorkerManager.records` (initialised by
             // `WorkerManager::new`), not on three sibling Coordinator maps.

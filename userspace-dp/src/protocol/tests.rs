@@ -3419,6 +3419,159 @@ fn wire_invariant_default_specimens() {
             phase0_artifact_file: "/run/xpf/shared-umem-phase0.json".into(),
         }),
     );
+    let populated_capture_req = CaptureControlRequest {
+        session_id: 1,
+        interface: "ge-0-0-0".into(),
+        ifindexes: vec![5],
+        direction: "both".into(),
+        snaplen: 256,
+        max_packets: 100,
+        timeout_secs: 30,
+        drain_max: 64,
+        protocol: "tcp".into(),
+        host: "10.0.0.1".into(),
+        src_prefix: "10.0.0.0/24".into(),
+        dst_prefix: "198.51.100.0/24".into(),
+        port: 443,
+        src_port: 40000,
+        dst_port: 443,
+    };
+    let populated_trace_req = TraceControlRequest {
+        interface: "ge-0-0-0".into(),
+        ingress_ifindex: 5,
+        zone: "trust".into(),
+        protocol: "tcp".into(),
+        src_prefix: "10.0.0.0/24".into(),
+        dst_prefix: "198.51.100.0/24".into(),
+        src_port: 40000,
+        dst_port: 443,
+        max_packets: 64,
+        timeout_secs: 30,
+    };
+    let populated_profile_req = ProfileControlRequest {
+        stride: 16,
+        timeout_secs: 60,
+        reset: true,
+    };
+    let populated_obs_req = ObservabilityControlRequest {
+        action: "start".into(),
+        capture: Some(populated_capture_req.clone()),
+        trace: Some(populated_trace_req.clone()),
+        profile: Some(populated_profile_req.clone()),
+    };
+    let populated_capture_pkt = CapturePacketWire {
+        ts_sec: 1_700_000_000,
+        ts_nsec: 123_456_789,
+        ifindex: 5,
+        interface: "ge-0-0-0".into(),
+        queue_id: 0,
+        direction: "rx".into(),
+        link_type: 1,
+        orig_len: 64,
+        data_hex: "00112233".into(),
+    };
+    let populated_capture_resp = CaptureControlResponse {
+        session_id: 1,
+        armed: true,
+        captured_total: 1,
+        dropped_total: 0,
+        pending_packets: 0,
+        max_packets: 100,
+        snaplen: 256,
+        remaining_ms: 29_000,
+        packets: vec![populated_capture_pkt.clone()],
+    };
+    let populated_trace_stage = TraceStageWire {
+        stage: "ingress".into(),
+        outcome: "pass".into(),
+        detail_a: 5,
+        detail_b: 1,
+        detail_c: 2,
+        detail_ip: "10.0.0.1".into(),
+    };
+    let populated_trace_record = TraceRecordWire {
+        seq: 1,
+        timestamp_ns: 1_000_000,
+        worker_id: 0,
+        ingress_ifindex: 5,
+        ingress_interface: "ge-0-0-0".into(),
+        ingress_queue: 0,
+        vlan_id: 100,
+        ingress_zone: "trust".into(),
+        egress_zone: "untrust".into(),
+        protocol: 6,
+        pkt_len: 64,
+        src_ip: "10.0.0.1".into(),
+        dst_ip: "198.51.100.1".into(),
+        src_port: 40000,
+        dst_port: 443,
+        nat_applied: true,
+        nat_kind: "snat".into(),
+        nat_rule_id: 7,
+        nat_src_ip: "203.0.113.1".into(),
+        nat_dst_ip: "198.51.100.1".into(),
+        nat_src_port: 50000,
+        nat_dst_port: 443,
+        session_hit: true,
+        session_id: 42,
+        policy_id: 11,
+        fib_table_id: 1,
+        fib_nexthop: "203.0.113.254".into(),
+        egress_ifindex: 6,
+        egress_interface: "ge-0-0-1".into(),
+        egress_cos_queue: 2,
+        verdict: "forward".into(),
+        drop_reason: "policy_deny".into(),
+        stages: vec![populated_trace_stage.clone()],
+    };
+    let populated_trace_resp = TraceControlResponse {
+        session_id: 1,
+        armed: true,
+        max_packets: 64,
+        captured_packets: 1,
+        remaining_ms: 29_000,
+        records: vec![populated_trace_record.clone()],
+    };
+    let populated_profile_stage = ProfileStageWire {
+        stage: "parse".into(),
+        calls: 10,
+        packets: 160,
+        raw_cycles: 3200,
+        corrected_cycles: 3000,
+        cycles_per_pkt: 18.75,
+        ns_per_pkt: 9.375,
+        cpu_share_pct: 25.0,
+    };
+    let populated_profile_resp = ProfileControlResponse {
+        armed: true,
+        generation: 1,
+        stride: 16,
+        clock_source: "tsc".into(),
+        unit: "tsc-cycles".into(),
+        tsc_ghz: 2.0,
+        bracket_overhead_cycles: 20,
+        remaining_ms: 59_000,
+        total_cycles_per_pkt: 75.0,
+        total_ns_per_pkt: 37.5,
+        stages: vec![populated_profile_stage.clone()],
+    };
+    let populated_obs_resp = ObservabilityControlResponse {
+        capture: Some(populated_capture_resp.clone()),
+        trace: Some(populated_trace_resp.clone()),
+        profile: Some(populated_profile_resp.clone()),
+    };
+    s.insert("capture_control_request".into(), dump(&populated_capture_req));
+    s.insert("trace_control_request".into(), dump(&populated_trace_req));
+    s.insert("profile_control_request".into(), dump(&populated_profile_req));
+    s.insert("observability_control_request".into(), dump(&populated_obs_req));
+    s.insert("capture_packet_wire".into(), dump(&populated_capture_pkt));
+    s.insert("capture_control_response".into(), dump(&populated_capture_resp));
+    s.insert("trace_stage_wire".into(), dump(&populated_trace_stage));
+    s.insert("trace_record_wire".into(), dump(&populated_trace_record));
+    s.insert("trace_control_response".into(), dump(&populated_trace_resp));
+    s.insert("profile_stage_wire".into(), dump(&populated_profile_stage));
+    s.insert("profile_control_response".into(), dump(&populated_profile_resp));
+    s.insert("observability_control_response".into(), dump(&populated_obs_resp));
     s.insert(
         "control_request_populated".into(),
         dump(&ControlRequest {
@@ -3518,6 +3671,7 @@ fn wire_invariant_default_specimens() {
                 }],
                 table_size: 65537,
             }),
+            observability: Some(populated_obs_req.clone()),
             ..Default::default()
         }),
     );
@@ -3741,6 +3895,7 @@ fn wire_invariant_default_specimens() {
             }],
             pcp_sync_imported: 1,
             lb_stats: Some(populated_lb_stats),
+            observability: Some(populated_obs_resp.clone()),
             ..Default::default()
         }),
     );

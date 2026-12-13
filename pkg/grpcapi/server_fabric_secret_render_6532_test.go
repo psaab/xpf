@@ -144,6 +144,7 @@ var fabricSecretSentinels = []string{
 var showTextAuditTopics = []string{
 	"address-book", "alarms", "alg", "application-identification-status",
 	"security-user-identification-status", "user-identification-status",
+	"security-packet-trace", "dataplane-profile",
 	"applications", "applications:", "backup-router", "bfd-peers", "bootstrap-import",
 	"buffers", "buffers-detail",
 	"chassis", "chassis-cluster", "chassis-cluster-control-plane-statistics",

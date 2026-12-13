@@ -246,6 +246,12 @@ func restArgumentForms(cfg *config.Config, route string, r *http.Request, cmd st
 			return argforms.ChargeForms(cmd), true
 		}
 		return argforms.CanonicalForms(cmd+" interface "+req.Interface, cmd)
+	case "POST /api/v1/capture":
+		return captureFormsFromRequest(r, cmd)
+	case "POST /api/v1/trace":
+		return traceFormsFromRequest(r, cmd)
+	case "POST /api/v1/dataplane/profile":
+		return profileFormsFromRequest(r, cmd)
 	}
 	// #17184: NO bare-charge default (twin of the gRPC rule). A route
 	// whose query/body carries operator argument text needs an arm
@@ -304,6 +310,8 @@ var restRoutesWithoutArgumentForms = map[string]string{
 	"POST /api/v1/security/sessions/clear":           "clear-all body carries no selectors the handler executes (see authz_command_args_16067.go twin note)",
 	"POST /api/v1/security/counters/clear":           "no body selectors; the bare charge is argument-complete",
 	"POST /api/v1/flows/export/test":                 "no body selectors; the bare charge is argument-complete (#19588)",
+	"GET /api/v1/trace":                              "no query/body selectors; the bare charge is argument-complete",
+	"GET /api/v1/dataplane/profile":                  "no query/body selectors; the bare charge is argument-complete",
 }
 
 // decodeBufferedJSON decodes the already-buffered mutation body and

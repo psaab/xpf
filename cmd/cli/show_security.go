@@ -215,6 +215,11 @@ func (c *ctl) handleShowSecurity(args []string) error {
 		return c.showCommand("show security address-book")
 	case "applications":
 		return c.showCommand("show security applications")
+	case "packet-trace":
+		if len(args) > 1 {
+			return fmt.Errorf("show security packet-trace does not accept arguments (%q)", strings.Join(args[1:], " "))
+		}
+		return c.showCommand("show security packet-trace")
 	default:
 		return fmt.Errorf("unknown show security target: %s", args[0])
 	}

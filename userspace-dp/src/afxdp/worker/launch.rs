@@ -139,6 +139,8 @@ pub(crate) struct WorkerSharedDataplane {
     pub(in crate::afxdp) pptp_control: Arc<crate::session::pptp_control::PptpControlInbox>,
     /// #19241: node-shared lock-free SYN-cookie validated-client whitelist.
     pub(in crate::afxdp) syn_cookie_validated: Arc<crate::screen::SynCookieValidatedCache>,
+    /// #19586: node-shared AF_XDP capture, stage-trace, and cycle-profiler hub.
+    pub(in crate::afxdp) observability: Arc<crate::afxdp::ObservabilityHub>,
 }
 
 impl WorkerSharedDataplane {
@@ -174,6 +176,7 @@ impl WorkerSharedDataplane {
             ike_exchanges: coord.ike_exchanges.clone(),
             pptp_control: coord.pptp_control.clone(),
             syn_cookie_validated: coord.syn_cookie_validated.clone(),
+            observability: coord.observability.clone(),
         }
     }
 }
@@ -389,6 +392,7 @@ mod tests {
             &bundle.syn_cookie_validated,
             &coord.syn_cookie_validated
         ));
+        assert!(Arc::ptr_eq(&bundle.observability, &coord.observability));
     }
 
     /// #19241: `Coordinator::publish_runtime_view()` stamps authoritative

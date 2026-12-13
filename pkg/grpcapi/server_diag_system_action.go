@@ -818,6 +818,11 @@ func (s *Server) SystemAction(ctx context.Context, req *pb.SystemActionRequest) 
 	case "dynamic-address-shrink-ack":
 		return s.acknowledgeDynamicAddressShrink(ctx, req)
 
+	case "security-packet-trace-start", "security-packet-trace-stop",
+		"dataplane-profile-start", "dataplane-profile-stop", "dataplane-profile-reset":
+		resp, err := s.handleObservabilitySystemAction(req.Action, req.Target)
+		return resp, rpcStatus(err)
+
 	case "reboot":
 		slog.Warn("system reboot requested via gRPC")
 		// Journal BEFORE the box goes down: the fsynced record survives the

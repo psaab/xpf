@@ -1834,6 +1834,39 @@ impl FlowCache {
         row[FLOW_CACHE_WAYS - 1] = way;
     }
 
+    /// Read-only peek for armed packet stage tracing (#19586): returns
+    /// `(decision, cos_queue_id, is_drop)` for a flow-cache hit without
+    /// mutating LRU or counters. Called only when tracing is armed.
+    #[inline(never)]
+    pub(super) fn peek_trace_info(
+        &self,
+        key: &crate::session::SessionKey,
+        physical_ingress_ifindex: i32,
+        logical_ingress_ifindex: i32,
+    ) -> Option<(SessionDecision, u8, bool)> {
+        let ingress_ifindex = if self.binding_ifindex != 0 {
+            self.binding_ifindex
+        } else {
+            physical_ingress_ifindex
+        };
+        let set = self.set_index_for_cache(key, ingress_ifindex);
+        let base = set * FLOW_CACHE_WAYS;
+        for way in 0..FLOW_CACHE_WAYS {
+            if let Some(entry) = self.entries[base + way].as_ref()
+                && entry.key == *key
+                && entry.ingress_ifindex == ingress_ifindex
+                && entry.logical_ingress_ifindex == logical_ingress_ifindex
+            {
+                return Some((
+                    entry.decision,
+                    entry.descriptor.tx_selection.queue_id.unwrap_or(0),
+                    entry.descriptor.tx_selection.drop,
+                ));
+            }
+        }
+        None
+    }
+
     #[cfg(test)]
     #[inline]
     pub(super) fn lookup(

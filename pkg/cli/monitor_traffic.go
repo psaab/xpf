@@ -52,6 +52,11 @@ var monitorTrafficKeywords = map[string]bool{
 	"interface":                     true,
 	"matching":                      true,
 	"count":                         true,
+	"dataplane":                     true,
+	"direction":                     true,
+	"snaplen":                       true,
+	"timeout":                       true,
+	"format":                        true,
 	monitorTrafficHostInterfaceFlag: true,
 }
 
@@ -407,8 +412,12 @@ func (c *CLI) monitorTrafficVisibilityWarning(cfg *config.Config, origName, kern
 	return ""
 }
 
-// handleMonitorTraffic wraps tcpdump for live packet capture.
+// handleMonitorTraffic wraps tcpdump for live packet capture, or dispatches to
+// the in-dataplane AF_XDP capture ring when `dataplane` is requested (#19586).
 func (c *CLI) handleMonitorTraffic(args []string) error {
+	if hasDataplaneMonitorFlag(args) {
+		return c.handleMonitorTrafficDataplane(args)
+	}
 	ifaceArgs, allowHost := splitMonitorTrafficHostOverride(args)
 	iface, filter, count, err := parseMonitorTrafficArgs(ifaceArgs)
 	if err != nil {

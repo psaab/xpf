@@ -127,6 +127,11 @@ var restRouteCommand = map[string]string{
 	"POST /api/v1/diagnostics/traceroute":  "traceroute",
 	"POST /api/v1/config/diff":             "show configuration",
 	"POST /api/v1/flows/export/test":       "request services flow-monitoring test-export",
+	"POST /api/v1/capture":                 "monitor traffic",
+	"GET /api/v1/trace":                    "show security packet-trace",
+	"POST /api/v1/trace":                   "request security packet-trace",
+	"GET /api/v1/dataplane/profile":        "show dataplane profile",
+	"POST /api/v1/dataplane/profile":       "request dataplane profile",
 }
 
 // restRoutesNoCommand names every OTHER registered route with the REASON it has
@@ -466,6 +471,9 @@ func evaluateRESTForms9952(rules config.CompiledLoginRegexes, class, cmd, route 
 var restBodyIndependentCommandRoutes = map[string]bool{
 	"POST /api/v1/diagnostics/ping":       true,
 	"POST /api/v1/diagnostics/traceroute": true,
+	"POST /api/v1/capture":                true,
+	"POST /api/v1/trace":                  true,
+	"POST /api/v1/dataplane/profile":      true,
 }
 
 // authorizeRESTCommandBare judges only the argument-free charge of a

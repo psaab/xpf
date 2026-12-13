@@ -44,6 +44,7 @@ pub(in crate::afxdp) mod filter;
 mod flow_cache_hit;
 mod flow_cache_seed;
 mod lb_stage;
+mod observability;
 mod flowless_verdict;
 pub(in crate::afxdp) mod frag_assoc;
 mod hit_policy;
@@ -1057,6 +1058,7 @@ pub(super) fn poll_binding_process_descriptor_with_injection(
         telemetry,
         PassView::current(),
         None,
+        None,
     );
 }
 
@@ -1094,6 +1096,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
     telemetry: &mut TelemetryContext,
     pass: PassView<'_>,
     mut eager_fib: Option<crate::afxdp::EagerFibAdoption<'_>>,
+    observability: Option<&crate::afxdp::ObservabilityHub>,
 ) {
     // #7212: publish the generation this pass forwards under BEFORE any packet
     // is processed, so a session installed during the pass is stamped with the
@@ -1174,7 +1177,10 @@ pub(super) fn poll_binding_process_descriptor_in_view(
             meta,
         ))
     });
+    let mut obs_batch = observability::PollBatchObs::begin(observability, binding, worker_id, now_ns);
+    let rx_poll_t0 = obs_batch.start_stage();
     let mut received = binding.xsk.rx.receive(available);
+    obs_batch.end_stage(crate::afxdp::stage_profile::ProfileStage::RxPoll, rx_poll_t0, u64::from(available));
     binding.scratch.scratch_recycle.clear();
     binding.scratch.scratch_post_recycles.clear();
     binding.scratch.scratch_forwards.clear();
@@ -1387,6 +1393,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     binding.scratch.scratch_recycle.push(desc.addr);
                     continue;
                 };
+                obs_batch.capture_rx(binding.ifindex, binding.queue_id, raw_frame);
                 // #11669: drop embedded-v4 identities before native ingress
                 // guards can recycle the descriptor without reaching the
                 // mapped-v6 gate. Tunnel plaintext is checked again after
@@ -1658,6 +1665,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     .unwrap_or(meta.ingress_ifindex as i32);
                 }
                 let packet_frame = owned_packet_frame.as_deref().unwrap_or(raw_frame);
+                if owned_packet_frame.is_some() {
+                    obs_batch.capture_tunnel_in(logical_ingress_ifindex, binding.queue_id, packet_frame, meta.l3_offset);
+                }
                 // #10686: mapped/compatible native frames were checked before
                 // the tagged-ingress early return; this remaining path checks
                 // decapsulated frames and injected WG plaintext.
@@ -1751,6 +1761,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // GRE guard at the original line 113 (neighbor learning uses
                 // the live UMEM Ethernet frame, so the source MAC is the
                 // outer host's and not the GRE tunnel egress).
+                let parse_t0 = obs_batch.start_stage();
                 let mut parsed_l3_info = crate::afxdp::frame::ParsedPacketL3Info::default();
                 let mut flow = stage_parse_flow_and_learn(
                     area.area(),
@@ -1762,6 +1773,10 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     &mut binding.last_learned_neighbor,
                     worker_ctx,
                     Some(&mut parsed_l3_info),
+                );
+                obs_batch.end_stage(crate::afxdp::stage_profile::ProfileStage::Parse, parse_t0, 1);
+                let mut pkt_trace = obs_batch.start_trace(
+                    logical_ingress_ifindex, binding.queue_id, meta, flow.as_ref(), owned_packet_frame.is_some(),
                 );
                 // #7699 stage 7b: THE PPTP DATA-CHANNEL RESOLVE.
                 //
@@ -1979,10 +1994,13 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         worker_ctx,
                     ) {
                         StageOutcome::RecycleAndContinue => {
+                            obs_batch.trace_screen_drop(&mut pkt_trace);
                             binding.scratch.scratch_recycle.push(desc.addr);
                             continue;
                         }
-                        StageOutcome::Continue(ScreenCheckOutcome::Pass) => {}
+                        StageOutcome::Continue(ScreenCheckOutcome::Pass) => {
+                            observability::PollBatchObs::trace_screen_pass(&mut pkt_trace);
+                        }
                         StageOutcome::Continue(ScreenCheckOutcome::SynCookieChallenge(
                             challenge,
                         )) => {
@@ -2895,7 +2913,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         left,
                         right,
                     };
-                    match stage_flow_cache_hit(
+                    let sess_t0 = obs_batch.start_stage();
+                    let fc_out = stage_flow_cache_hit(
                         &mut binding.flow,
                         &mut inline_tx,
                         &mut binding.scratch,
@@ -2931,8 +2950,11 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             zone_traffic_coalescer: Some(&mut zone_traffic_coalescer),
                             parsed_l3_info,
                         },
-                    ) {
+                    );
+                    obs_batch.end_stage(crate::afxdp::stage_profile::ProfileStage::SessionLookup, sess_t0, 1);
+                    match fc_out {
                         FlowCacheOutcome::Consumed => {
+                            obs_batch.trace_flow_cache_hit(&mut pkt_trace, &binding.flow.flow_cache, binding.ifindex, sessions, logical_ingress_ifindex, Some(flow));
                             // #18560: the witness that the grace saved a
                             // packet (served from its own view's entry).
                             if pass.held_pass {
@@ -3883,6 +3905,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // discard/reject keeps its counted/logged semantics.
                         // A route transition overrides only an ordinary
                         // Accept, including the per-packet route-filter arm.
+                        let flt_t0 = obs_batch.start_stage();
                         let (ordinary_input_filter_hit, ordinary_input_already_counted) =
                             evaluate_input_filter_on_session_hit(
                                 worker_ctx.forwarding,
@@ -3895,6 +3918,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 resolved.decision.resolution.disposition,
                                 now_ns,
                             );
+                        obs_batch.end_stage(crate::afxdp::stage_profile::ProfileStage::Filter, flt_t0, 1);
                         let (input_filter_hit, input_already_counted) =
                             match ordinary_input_filter_hit {
                                 Some(hit)
@@ -5369,6 +5393,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // pre-extraction poll-loop telemetry, unchanged.
                         // #6473 (Junos order): static DNAT first.
                         // #15117: suppressed for on-link NDP (see above).
+                        let nat_t0 = obs_batch.start_stage();
                         let dnat_verdict = prerouting_dnat_verdict(
                             worker_ctx.forwarding,
                             &meta,
@@ -5378,6 +5403,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             ndp_hop255,
                             now_ns,
                         );
+                        obs_batch.end_stage(crate::afxdp::stage_profile::ProfileStage::Nat, nat_t0, 1);
                         let pre_routing_dnat = match dnat_verdict {
                             PreroutingDnatVerdict::Static(decision, counter)
                             | PreroutingDnatVerdict::Dynamic(decision, counter) => {
@@ -5645,6 +5671,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // precheck then counts only on the terminal
                         // discard/reject exit (the routing evaluator owns the
                         // Accept/defer exit count).
+                        let flt_t0 = obs_batch.start_stage();
                         let input_filter_eval = if tunnel_outer_filter_accepted {
                             NonPbrInputFilterEval {
                                 action: crate::filter::FilterAction::Accept,
@@ -5673,6 +5700,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 now_ns,
                             )
                         };
+                        obs_batch.end_stage(crate::afxdp::stage_profile::ProfileStage::Filter, flt_t0, 1);
                         // #2617: emit the matched input-filter `then log` event
                         // on THIS (session-miss / first) packet, regardless of
                         // the term's terminal action. Previously the emit fired
@@ -5836,6 +5864,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // NoRoute, ingress-interface precedence is table-free,
                         // and interface-NAT local delivery is gated by this
                         // selected table. The stamp below follows the arm.
+                        let fib_t0 = obs_batch.start_stage();
                         let (resolution, resolved_in_table) =
                             if should_block_tunnel_interface_nat_session_miss(
                                 worker_ctx.forwarding,
@@ -5934,6 +5963,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     true,
                                 )
                             };
+                        obs_batch.end_stage(crate::afxdp::stage_profile::ProfileStage::Fib, fib_t0, 1);
                         // #10685: NAT64 targeting a firewall-owned IPv4 is not
                         // a valid helper LocalDelivery. This disposition hands
                         // the original IPv6 frame to the kernel without NAT64
@@ -11235,6 +11265,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         fabric_arrival_zone,
                     )
                 }) {
+                    obs_batch.trace_martian_drop(&mut pkt_trace);
                     telemetry.counters.record_martian_drop();
                     binding.scratch.scratch_recycle.push(desc.addr);
                     continue;
@@ -11259,6 +11290,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         fabric_arrival_zone,
                     )
                 }) {
+                    obs_batch.trace_martian_drop(&mut pkt_trace);
                     telemetry.counters.record_transit_source_martian_drop();
                     binding.scratch.scratch_recycle.push(desc.addr);
                     continue;
@@ -11274,10 +11306,12 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 ) && l2_group_unicast_ip
                     && owned_packet_frame.is_none()
                 {
+                    obs_batch.trace_martian_drop(&mut pkt_trace);
                     telemetry.counters.record_transit_l2_group_drop();
                     binding.scratch.scratch_recycle.push(desc.addr);
                     continue;
                 }
+                obs_batch.trace_decision(&mut pkt_trace, &decision, flow.as_ref(), sessions);
                 // #10683: apply the immutable selector fence only to transit
                 // candidates, before overlap/session/egress accounting. It is
                 // intentionally independent of the kernel SA monitor.
@@ -14967,6 +15001,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
         crate::afxdp::worker::flush_pending_zone_and_flood_counters(worker_ctx.forwarding);
     }
     policy_hit_coalescer.flush();
+    obs_batch.finish();
 }
 #[expect(
     clippy::too_many_arguments,

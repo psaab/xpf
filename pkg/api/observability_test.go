@@ -1,0 +1,295 @@
+package api
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/psaab/xpf/pkg/dataplane"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
+)
+
+type fakeObsDP struct {
+	*dataplane.Manager
+	mu           sync.Mutex
+	captureStops []uint64
+	drainSessIDs []uint64
+	drainCalls   int
+	startErr     error
+	traceResp    *dpuserspace.TraceControlResponse
+	profileResp  *dpuserspace.ProfileControlResponse
+}
+
+func (f *fakeObsDP) CaptureStart(req dpuserspace.CaptureControlRequest) (*dpuserspace.CaptureControlResponse, error) {
+	if f.startErr != nil {
+		return nil, f.startErr
+	}
+	return &dpuserspace.CaptureControlResponse{
+		SessionID:  77,
+		Armed:      true,
+		MaxPackets: req.MaxPackets,
+		Snaplen:    req.Snaplen,
+	}, nil
+}
+
+func (f *fakeObsDP) CaptureDrain(sessionID uint64, drainMax uint32) (*dpuserspace.CaptureControlResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.drainCalls++
+	f.drainSessIDs = append(f.drainSessIDs, sessionID)
+	if f.drainCalls == 1 {
+		return &dpuserspace.CaptureControlResponse{
+			SessionID:     sessionID,
+			Armed:         false,
+			CapturedTotal: 1,
+			Packets: []dpuserspace.CapturePacketWire{{
+				TsSec:     1700000000,
+				TsNsec:    123456789,
+				Ifindex:   5,
+				Interface: "ge-0/0/0",
+				QueueID:   0,
+				Direction: "rx",
+				LinkType:  dpuserspace.LinkTypeEthernet,
+				OrigLen:   64,
+				DataHex:   hex.EncodeToString(bytes.Repeat([]byte{0x42}, 64)),
+			}},
+		}, nil
+	}
+	return &dpuserspace.CaptureControlResponse{SessionID: sessionID, Armed: false}, nil
+}
+
+func (f *fakeObsDP) CaptureStop(sessionID uint64) (*dpuserspace.CaptureControlResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.captureStops = append(f.captureStops, sessionID)
+	return &dpuserspace.CaptureControlResponse{SessionID: sessionID, Armed: false}, nil
+}
+
+func (f *fakeObsDP) TraceControl(action string, req dpuserspace.TraceControlRequest) (*dpuserspace.TraceControlResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.traceResp != nil {
+		return f.traceResp, nil
+	}
+	return &dpuserspace.TraceControlResponse{
+		SessionID:       12,
+		Armed:           action == "start",
+		MaxPackets:      req.MaxPackets,
+		CapturedPackets: 1,
+		Records: []dpuserspace.TraceRecordWire{{
+			Seq:        1,
+			SrcIP:      "10.0.1.1",
+			DstIP:      "198.51.100.1",
+			Protocol:   6,
+			Verdict:    "forward",
+			PolicyID:   4,
+			NATKind:    "snat",
+			NATSrcIP:   "203.0.113.1",
+			NATApplied: true,
+		}},
+	}, nil
+}
+
+func (f *fakeObsDP) ProfileControl(action string, req dpuserspace.ProfileControlRequest) (*dpuserspace.ProfileControlResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.profileResp != nil {
+		return f.profileResp, nil
+	}
+	return &dpuserspace.ProfileControlResponse{
+		Armed:       action == "start",
+		Stride:      16,
+		ClockSource: "tsc",
+		Unit:        "tsc-cycles",
+		TSCGHz:      2.5,
+		Stages: []dpuserspace.ProfileStageWire{{
+			Stage:        "parse",
+			CyclesPerPkt: 12.5,
+			NsPerPkt:     5.0,
+			CPUSharePct:  50.0,
+			Packets:      100,
+			Calls:        10,
+		}},
+	}, nil
+}
+
+func TestCaptureHandlerStreamsValidPCAPNGAndDisarmsOnExit(t *testing.T) {
+	store := authzStore(t, `
+interfaces {
+    ge-0/0/0 {
+        unit 0 {
+            family inet {
+                address 10.0.1.1/24;
+            }
+        }
+    }
+}
+`)
+	dp := &fakeObsDP{Manager: dataplane.New()}
+	s := &Server{dp: dp, store: store}
+
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/capture?interface=ge-0/0/0&direction=rx&count=1&timeout=5", nil)
+	w := httptest.NewRecorder()
+	s.captureHandler(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", w.Code, w.Body.String())
+	}
+	if ct := w.Header().Get("Content-Type"); ct != "application/x-pcapng" {
+		t.Fatalf("Content-Type = %q, want application/x-pcapng", ct)
+	}
+	raw := w.Body.Bytes()
+	if len(raw) < 28 {
+		t.Fatalf("PCAPNG output too short: %d bytes", len(raw))
+	}
+	if got := binary.LittleEndian.Uint32(raw[0:4]); got != 0x0a0d0d0a {
+		t.Fatalf("first block type = %#x, want SHB 0x0a0d0d0a", got)
+	}
+	if !bytes.Contains(raw, []byte("iface=ge-0/0/0 dir=rx queue=0")) {
+		t.Fatalf("expected EPB comment in streamed PCAPNG")
+	}
+	if len(dp.drainSessIDs) == 0 || dp.drainSessIDs[0] != 77 {
+		t.Fatalf("drainSessIDs = %v, want session 77 passed to CaptureDrain", dp.drainSessIDs)
+	}
+	if len(dp.captureStops) != 1 || dp.captureStops[0] != 77 {
+		t.Fatalf("captureStops = %v, want [77] (auto-disarm on exit)", dp.captureStops)
+	}
+}
+
+func TestCaptureHandlerValidationAndConflict(t *testing.T) {
+	dp := &fakeObsDP{Manager: dataplane.New()}
+	s := &Server{dp: dp}
+
+	// Out-of-range snaplen -> 400.
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/capture?snaplen=10", nil)
+	w := httptest.NewRecorder()
+	s.captureHandler(w, r)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("snaplen=10 status = %d, want 400", w.Code)
+	}
+
+	// Mixed link types (direction=all) with format=pcap -> 400.
+	r = httptest.NewRequest(http.MethodPost, "/api/v1/capture?direction=all&format=pcap", nil)
+	w = httptest.NewRecorder()
+	s.captureHandler(w, r)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("direction=all&format=pcap status = %d, want 400", w.Code)
+	}
+
+	// Unconfigured interface must fail closed even when store is nil.
+	r = httptest.NewRequest(http.MethodPost, "/api/v1/capture?interface=ge-0/0/0&direction=rx", nil)
+	w = httptest.NewRecorder()
+	s.captureHandler(w, r)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("unconfigured interface with nil store status = %d, want 400", w.Code)
+	}
+
+	// Concurrent active capture -> 409 Conflict.
+	dp.startErr = errors.New("capture session already active; stop it first")
+	r = httptest.NewRequest(http.MethodPost, "/api/v1/capture?direction=rx", nil)
+	w = httptest.NewRecorder()
+	s.captureHandler(w, r)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("already active capture status = %d, want 409", w.Code)
+	}
+}
+
+func TestCaptureFormsAndBodyIndependentRoutes19586(t *testing.T) {
+	for _, route := range []string{
+		"POST /api/v1/capture",
+		"POST /api/v1/trace",
+		"POST /api/v1/dataplane/profile",
+	} {
+		if !restBodyIndependentCommandRoutes[route] {
+			t.Fatalf("%s missing from restBodyIndependentCommandRoutes", route)
+		}
+	}
+
+	// Query snaplen must not be shadowed by zero body.Snaplen, and chunked/HTTP2
+	// empty body (ContentLength == -1, len == 0) must not fail closed.
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/capture?interface=ge-0/0/0&snaplen=512", io.NopCloser(bytes.NewReader(nil)))
+	r.ContentLength = -1
+	forms, ok := captureFormsFromRequest(r, "monitor traffic")
+	if !ok || len(forms) == 0 {
+		t.Fatalf("captureFormsFromRequest(chunked empty body) = (%v, %v), want ok", forms, ok)
+	}
+	foundSnap := false
+	for _, f := range forms {
+		if strings.Contains(f, "snaplen 512") {
+			foundSnap = true
+			break
+		}
+	}
+	if !foundSnap {
+		t.Fatalf("expected 'snaplen 512' in capture forms, got %v", forms)
+	}
+}
+
+func TestTraceAndProfileRESTHandlers(t *testing.T) {
+	dp := &fakeObsDP{Manager: dataplane.New()}
+	s := &Server{dp: dp}
+
+	// Out-of-bounds scalar checks -> 400.
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/trace", strings.NewReader(`{"action":"start","max_packets":5000}`))
+	w := httptest.NewRecorder()
+	s.tracePostHandler(w, r)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("oversized max_packets status = %d, want 400", w.Code)
+	}
+	r = httptest.NewRequest(http.MethodPost, "/api/v1/dataplane/profile", strings.NewReader(`{"action":"start","stride":9999}`))
+	w = httptest.NewRecorder()
+	s.profilePostHandler(w, r)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("oversized stride status = %d, want 400", w.Code)
+	}
+
+	// POST /api/v1/trace
+	r = httptest.NewRequest(http.MethodPost, "/api/v1/trace", strings.NewReader(`{"action":"start","protocol":"tcp","max_packets":32}`))
+	w = httptest.NewRecorder()
+	s.tracePostHandler(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/trace status = %d, body = %s", w.Code, w.Body.String())
+	}
+
+	// GET /api/v1/trace
+	r = httptest.NewRequest(http.MethodGet, "/api/v1/trace", nil)
+	w = httptest.NewRecorder()
+	s.traceGetHandler(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/trace status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Success bool                             `json:"success"`
+		Data    dpuserspace.TraceControlResponse `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode trace response: %v", err)
+	}
+	if !resp.Success || len(resp.Data.Records) != 1 || resp.Data.Records[0].NATSrcIP != "203.0.113.1" {
+		t.Fatalf("unexpected trace response: %+v", resp)
+	}
+
+	// POST /api/v1/dataplane/profile
+	r = httptest.NewRequest(http.MethodPost, "/api/v1/dataplane/profile", strings.NewReader(`{"action":"start","stride":16,"timeout_secs":30,"reset":true}`))
+	w = httptest.NewRecorder()
+	s.profilePostHandler(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/dataplane/profile status = %d, body = %s", w.Code, w.Body.String())
+	}
+
+	// GET /api/v1/dataplane/profile
+	r = httptest.NewRequest(http.MethodGet, "/api/v1/dataplane/profile", nil)
+	w = httptest.NewRecorder()
+	s.profileGetHandler(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/dataplane/profile status = %d, body = %s", w.Code, w.Body.String())
+	}
+}

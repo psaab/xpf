@@ -1,0 +1,590 @@
+//! Control-socket handlers for `#19586` observability verbs:
+//! - `observability_capture` (`start`, `drain`, `stop`, `status`)
+//! - `observability_trace` (`start`, `stop`, `status`)
+//! - `observability_profile` (`start`, `stop`, `reset`, `status`)
+
+use super::super::ServerState;
+use crate::afxdp::capture::{
+    CaptureFilter, CapturePrefixFilter, CaptureSessionConfig, CaptureStatusSnapshot,
+    MAX_CAPTURE_IFINDEXES, direction_label, parse_capture_direction, parse_proto_filter,
+};
+use crate::afxdp::trace::{
+    TraceFilter, TraceSessionConfig, ip_bytes_to_string, nat_kind_label,
+};
+use crate::protocol::{
+    CaptureControlRequest, CaptureControlResponse, CapturePacketWire, ControlResponse,
+    ObservabilityControlRequest, ObservabilityControlResponse, ProfileControlResponse,
+    ProfileStageWire, TraceControlRequest, TraceControlResponse, TraceRecordWire, TraceStageWire,
+};
+
+fn monotonic_now_ns() -> u64 {
+    crate::afxdp::monotonic_nanos_now()
+}
+
+fn bytes_to_hex(data: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(data.len() * 2);
+    for &b in data {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn resolve_ifindexes_by_name(guard: &ServerState, iface: &str) -> Vec<i32> {
+    let trimmed = iface.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Some(snap) = guard.snapshot.as_ref() {
+        for row in &snap.interfaces {
+            let matches = row.name == trimmed
+                || row.linux_name == trimmed
+                || row.parent_linux_name == trimmed;
+            if matches {
+                if row.ifindex > 0 && !out.contains(&row.ifindex) {
+                    out.push(row.ifindex);
+                }
+                if row.parent_ifindex > 0 && !out.contains(&row.parent_ifindex) {
+                    out.push(row.parent_ifindex);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        for b in &guard.status.bindings {
+            if b.interface == trimmed && b.ifindex > 0 && !out.contains(&b.ifindex) {
+                out.push(b.ifindex);
+            }
+        }
+    }
+    out
+}
+
+fn interface_name_for_ifindex(guard: &ServerState, ifindex: i32) -> String {
+    if ifindex <= 0 {
+        return String::new();
+    }
+    if let Some(snap) = guard.snapshot.as_ref() {
+        for row in &snap.interfaces {
+            if row.ifindex == ifindex {
+                return if !row.name.is_empty() {
+                    row.name.clone()
+                } else {
+                    row.linux_name.clone()
+                };
+            }
+        }
+        for row in &snap.interfaces {
+            if row.parent_ifindex == ifindex && !row.parent_linux_name.is_empty() {
+                return row.parent_linux_name.clone();
+            }
+        }
+    }
+    for b in &guard.status.bindings {
+        if b.ifindex == ifindex && !b.interface.is_empty() {
+            return b.interface.clone();
+        }
+    }
+    format!("ifindex:{ifindex}")
+}
+
+fn zone_id_by_name(guard: &ServerState, zone: &str) -> Option<u16> {
+    let trimmed = zone.trim();
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    if let Ok(id) = trimmed.parse::<u16>() {
+        return Some(id);
+    }
+    let snap = guard.snapshot.as_ref()?;
+    snap.zones
+        .iter()
+        .find(|z| z.name == trimmed)
+        .map(|z| z.id as u16)
+}
+
+fn zone_name_by_id(guard: &ServerState, zone_id: u16) -> String {
+    if zone_id == 0 {
+        return String::new();
+    }
+    if let Some(snap) = guard.snapshot.as_ref()
+        && let Some(z) = snap.zones.iter().find(|z| z.id as u16 == zone_id)
+    {
+        return z.name.clone();
+    }
+    format!("zone:{zone_id}")
+}
+
+/// Compute ring array length from active worker IDs (`max_worker_id + 1`),
+/// clamped to `MAX_NAT_HOLDER_WORKERS` (128), so unbounded `--workers` cannot
+/// allocate oversized ring pools under `ServerState` mutex.
+fn active_capture_worker_slots(guard: &ServerState) -> usize {
+    let max_binding_slots = guard
+        .status
+        .bindings
+        .iter()
+        .map(|b| (b.worker_id as usize).saturating_add(1))
+        .max()
+        .unwrap_or(0);
+    let configured = guard.status.workers as usize;
+    let slots = max_binding_slots.max(configured).max(1);
+    slots.min(crate::nat::MAX_NAT_HOLDER_WORKERS as usize)
+}
+
+fn capture_status_wire(st: CaptureStatusSnapshot, session_override: Option<u64>) -> CaptureControlResponse {
+    CaptureControlResponse {
+        session_id: session_override.unwrap_or(st.session_id),
+        armed: st.armed,
+        captured_total: st.captured_total,
+        dropped_total: st.dropped_total,
+        pending_packets: st.pending_packets,
+        max_packets: st.max_packets,
+        snaplen: st.snaplen,
+        remaining_ms: st.remaining_ms,
+        packets: Vec::new(),
+    }
+}
+
+fn build_capture_filter(
+    guard: &ServerState,
+    cap_req: &CaptureControlRequest,
+) -> Result<CaptureFilter, String> {
+    let dir_mask = parse_capture_direction(&cap_req.direction)?;
+    let (proto, arp_only) = parse_proto_filter(&cap_req.protocol)?;
+    let host = CapturePrefixFilter::parse(&cap_req.host)?;
+    let src = CapturePrefixFilter::parse(&cap_req.src_prefix)?;
+    let dst = CapturePrefixFilter::parse(&cap_req.dst_prefix)?;
+
+    let mut ifindexes = [0i32; MAX_CAPTURE_IFINDEXES];
+    let mut ifindex_count = 0usize;
+    let iface_requested = !cap_req.ifindexes.is_empty() || !cap_req.interface.trim().is_empty();
+    for &idx in &cap_req.ifindexes {
+        if idx > 0 && ifindex_count < MAX_CAPTURE_IFINDEXES {
+            ifindexes[ifindex_count] = idx;
+            ifindex_count += 1;
+        }
+    }
+    if ifindex_count == 0 && !cap_req.interface.trim().is_empty() {
+        for idx in resolve_ifindexes_by_name(guard, &cap_req.interface) {
+            if idx > 0 && ifindex_count < MAX_CAPTURE_IFINDEXES {
+                ifindexes[ifindex_count] = idx;
+                ifindex_count += 1;
+            }
+        }
+    }
+    // Fail closed: never widen an explicitly requested interface filter to all interfaces.
+    if iface_requested && ifindex_count == 0 {
+        return Err(format!(
+            "capture interface filter {:?} resolved to no active dataplane ifindex",
+            cap_req.interface
+        ));
+    }
+
+    Ok(CaptureFilter {
+        direction_mask: dir_mask,
+        ifindexes,
+        ifindex_count: ifindex_count as u8,
+        proto,
+        arp_only,
+        host,
+        src,
+        dst,
+        port: cap_req.port,
+        src_port: cap_req.src_port,
+        dst_port: cap_req.dst_port,
+    })
+}
+
+fn handle_capture_start(
+    guard: &mut ServerState,
+    cap_req: &CaptureControlRequest,
+    now_ns: u64,
+    response: &mut ControlResponse,
+) {
+    let filter = match build_capture_filter(guard, cap_req) {
+        Ok(f) => f,
+        Err(e) => {
+            response.ok = false;
+            response.error = e;
+            return;
+        }
+    };
+    let cfg = CaptureSessionConfig {
+        filter,
+        snaplen: cap_req.snaplen,
+        max_packets: cap_req.max_packets,
+        timeout_secs: cap_req.timeout_secs,
+        ..CaptureSessionConfig::default()
+    };
+    let workers = active_capture_worker_slots(guard);
+    let session_id = match guard.afxdp.observability.arm_capture(cfg, workers, now_ns) {
+        Ok(id) => id,
+        Err(e) => {
+            response.ok = false;
+            response.error = e;
+            return;
+        }
+    };
+    let st = guard.afxdp.observability.capture_status(now_ns);
+    response.observability = Some(ObservabilityControlResponse {
+        capture: Some(capture_status_wire(st, Some(session_id))),
+        ..Default::default()
+    });
+}
+
+fn handle_capture_drain(
+    guard: &ServerState,
+    cap_req: &CaptureControlRequest,
+    now_ns: u64,
+    response: &mut ControlResponse,
+) {
+    let limit = if cap_req.drain_max == 0 {
+        256
+    } else {
+        (cap_req.drain_max as usize).min(1024)
+    };
+    let expected = (cap_req.session_id != 0).then_some(cap_req.session_id);
+    let drained = match guard
+        .afxdp
+        .observability
+        .drain_capture(expected, limit, now_ns)
+    {
+        Ok(d) => d,
+        Err(e) => {
+            response.ok = false;
+            response.error = e;
+            return;
+        }
+    };
+    let packets = drained
+        .packets
+        .into_iter()
+        .map(|p| CapturePacketWire {
+            ts_sec: p.ts_sec,
+            ts_nsec: p.ts_nsec,
+            ifindex: p.ifindex,
+            interface: interface_name_for_ifindex(guard, p.ifindex),
+            queue_id: p.queue_id,
+            direction: direction_label(p.direction).to_string(),
+            link_type: p.link_type,
+            orig_len: p.orig_len,
+            data_hex: bytes_to_hex(&p.data),
+        })
+        .collect();
+    response.observability = Some(ObservabilityControlResponse {
+        capture: Some(CaptureControlResponse {
+            session_id: drained.session_id,
+            armed: drained.armed,
+            captured_total: drained.captured_total,
+            dropped_total: drained.dropped_total,
+            pending_packets: 0,
+            max_packets: 0,
+            snaplen: 0,
+            remaining_ms: drained.remaining_ms,
+            packets,
+        }),
+        ..Default::default()
+    });
+}
+
+pub(super) fn handle_capture(
+    guard: &mut ServerState,
+    req: Option<ObservabilityControlRequest>,
+    response: &mut ControlResponse,
+) {
+    let Some(req) = req else {
+        response.ok = false;
+        response.error = "missing observability capture request".to_string();
+        return;
+    };
+    let now_ns = monotonic_now_ns();
+    let cap_req = req.capture.unwrap_or_default();
+    let action = if req.action.is_empty() {
+        "status"
+    } else {
+        req.action.as_str()
+    };
+
+    match action {
+        "start" => handle_capture_start(guard, &cap_req, now_ns, response),
+        "drain" => handle_capture_drain(guard, &cap_req, now_ns, response),
+        "stop" => {
+            let expected = (cap_req.session_id != 0).then_some(cap_req.session_id);
+            guard.afxdp.observability.disarm_capture(expected);
+            let st = guard.afxdp.observability.capture_status(now_ns);
+            response.observability = Some(ObservabilityControlResponse {
+                capture: Some(capture_status_wire(st, None)),
+                ..Default::default()
+            });
+        }
+        "status" => {
+            let st = guard.afxdp.observability.capture_status(now_ns);
+            response.observability = Some(ObservabilityControlResponse {
+                capture: Some(capture_status_wire(st, None)),
+                ..Default::default()
+            });
+        }
+        other => {
+            response.ok = false;
+            response.error = format!("unknown capture action {other:?}");
+        }
+    }
+}
+
+fn build_trace_filter(
+    guard: &ServerState,
+    trace_req: &TraceControlRequest,
+) -> Result<TraceFilter, String> {
+    let (protocol, arp_only) = parse_proto_filter(&trace_req.protocol)?;
+    if arp_only {
+        return Err(
+            "protocol \"arp\" is not supported for L3/L4 packet stage tracing (use tcp|udp|icmp|icmpv6|gre|esp|<proto>)"
+                .to_string(),
+        );
+    }
+    let src = CapturePrefixFilter::parse(&trace_req.src_prefix)?;
+    let dst = CapturePrefixFilter::parse(&trace_req.dst_prefix)?;
+    if trace_req.ingress_ifindex < 0 {
+        return Err(format!(
+            "invalid negative ingress_ifindex {}",
+            trace_req.ingress_ifindex
+        ));
+    }
+    let ingress_ifindex = if trace_req.ingress_ifindex > 0 {
+        trace_req.ingress_ifindex
+    } else if !trace_req.interface.trim().is_empty() {
+        match resolve_ifindexes_by_name(guard, &trace_req.interface)
+            .into_iter()
+            .next()
+        {
+            Some(idx) if idx > 0 => idx,
+            _ => {
+                return Err(format!(
+                    "trace interface {:?} resolved to no active dataplane ifindex",
+                    trace_req.interface
+                ));
+            }
+        }
+    } else {
+        0
+    };
+    let ingress_zone_id = zone_id_by_name(guard, &trace_req.zone)
+        .ok_or_else(|| format!("unknown trace zone {:?}", trace_req.zone))?;
+    Ok(TraceFilter {
+        ingress_ifindex,
+        ingress_zone_id,
+        protocol,
+        src,
+        dst,
+        src_port: trace_req.src_port,
+        dst_port: trace_req.dst_port,
+    })
+}
+
+pub(super) fn handle_trace(
+    guard: &mut ServerState,
+    req: Option<ObservabilityControlRequest>,
+    response: &mut ControlResponse,
+) {
+    let Some(req) = req else {
+        response.ok = false;
+        response.error = "missing observability trace request".to_string();
+        return;
+    };
+    let now_ns = monotonic_now_ns();
+    let trace_req = req.trace.unwrap_or_default();
+    let action = if req.action.is_empty() {
+        "status"
+    } else {
+        req.action.as_str()
+    };
+
+    match action {
+        "start" => {
+            let filter = match build_trace_filter(guard, &trace_req) {
+                Ok(f) => f,
+                Err(e) => {
+                    response.ok = false;
+                    response.error = e;
+                    return;
+                }
+            };
+            let cfg = TraceSessionConfig {
+                filter,
+                max_packets: trace_req.max_packets,
+                timeout_secs: trace_req.timeout_secs,
+            };
+            guard.afxdp.observability.arm_trace(cfg, now_ns);
+            attach_trace_snapshot(guard, now_ns, response);
+        }
+        "stop" => {
+            guard.afxdp.observability.disarm_trace();
+            attach_trace_snapshot(guard, now_ns, response);
+        }
+        "status" => {
+            attach_trace_snapshot(guard, now_ns, response);
+        }
+        other => {
+            response.ok = false;
+            response.error = format!("unknown trace action {other:?}");
+        }
+    }
+}
+
+fn attach_trace_snapshot(guard: &ServerState, now_ns: u64, response: &mut ControlResponse) {
+    let snap = guard.afxdp.observability.trace_snapshot(now_ns);
+    let records = snap
+        .records
+        .into_iter()
+        .map(|r| {
+            let n = (r.stage_count as usize).min(r.stages.len());
+            let stages = r.stages[..n]
+                .iter()
+                .map(|s| TraceStageWire {
+                    stage: s.stage.as_str().to_string(),
+                    outcome: s.outcome.as_str().to_string(),
+                    detail_a: s.detail_a,
+                    detail_b: s.detail_b,
+                    detail_c: s.detail_c,
+                    detail_ip: ip_bytes_to_string(s.detail_ip_family, &s.detail_ip),
+                })
+                .collect();
+            TraceRecordWire {
+                seq: r.seq,
+                timestamp_ns: r.timestamp_ns,
+                worker_id: r.worker_id,
+                ingress_ifindex: r.ingress_ifindex,
+                ingress_interface: interface_name_for_ifindex(guard, r.ingress_ifindex),
+                ingress_queue: r.ingress_queue,
+                vlan_id: r.vlan_id,
+                ingress_zone: zone_name_by_id(guard, r.ingress_zone_id),
+                egress_zone: zone_name_by_id(guard, r.egress_zone_id),
+                protocol: r.protocol,
+                pkt_len: r.pkt_len,
+                src_ip: ip_bytes_to_string(r.addr_family, &r.src_ip),
+                dst_ip: ip_bytes_to_string(r.addr_family, &r.dst_ip),
+                src_port: r.src_port,
+                dst_port: r.dst_port,
+                nat_applied: r.nat_applied,
+                nat_kind: nat_kind_label(r.nat_kind),
+                nat_rule_id: r.nat_rule_id,
+                nat_src_ip: if r.nat_applied {
+                    ip_bytes_to_string(r.addr_family, &r.nat_src_ip)
+                } else {
+                    String::new()
+                },
+                nat_dst_ip: if r.nat_applied {
+                    ip_bytes_to_string(r.addr_family, &r.nat_dst_ip)
+                } else {
+                    String::new()
+                },
+                nat_src_port: if r.nat_applied { r.nat_src_port } else { 0 },
+                nat_dst_port: if r.nat_applied { r.nat_dst_port } else { 0 },
+                session_hit: r.session_hit,
+                session_id: r.session_id,
+                policy_id: r.policy_id,
+                fib_table_id: r.fib_table_id,
+                fib_nexthop: ip_bytes_to_string(r.fib_nexthop_family, &r.fib_nexthop_ip),
+                egress_ifindex: r.egress_ifindex,
+                egress_interface: interface_name_for_ifindex(guard, r.egress_ifindex),
+                egress_cos_queue: r.egress_cos_queue,
+                verdict: r.verdict.as_str().to_string(),
+                drop_reason: r.drop_reason.as_str().to_string(),
+                stages,
+            }
+        })
+        .collect();
+    response.observability = Some(ObservabilityControlResponse {
+        trace: Some(TraceControlResponse {
+            session_id: snap.session_id,
+            armed: snap.armed,
+            max_packets: snap.max_packets,
+            captured_packets: snap.captured_packets,
+            remaining_ms: snap.remaining_ms,
+            records,
+        }),
+        ..Default::default()
+    });
+}
+
+pub(super) fn handle_profile(
+    guard: &mut ServerState,
+    req: Option<ObservabilityControlRequest>,
+    response: &mut ControlResponse,
+) {
+    let Some(req) = req else {
+        response.ok = false;
+        response.error = "missing observability profile request".to_string();
+        return;
+    };
+    let now_ns = monotonic_now_ns();
+    let prof_req = req.profile.unwrap_or_default();
+    let action = if req.action.is_empty() {
+        "status"
+    } else {
+        req.action.as_str()
+    };
+
+    match action {
+        "start" => {
+            guard.afxdp.observability.arm_profile(
+                prof_req.stride,
+                prof_req.timeout_secs,
+                prof_req.reset,
+                now_ns,
+            );
+            attach_profile_snapshot(guard, now_ns, response);
+        }
+        "stop" => {
+            guard.afxdp.observability.disarm_profile();
+            attach_profile_snapshot(guard, now_ns, response);
+        }
+        "reset" => {
+            guard.afxdp.observability.reset_profile();
+            attach_profile_snapshot(guard, now_ns, response);
+        }
+        "status" => {
+            attach_profile_snapshot(guard, now_ns, response);
+        }
+        other => {
+            response.ok = false;
+            response.error = format!("unknown profile action {other:?}");
+        }
+    }
+}
+
+fn attach_profile_snapshot(guard: &ServerState, now_ns: u64, response: &mut ControlResponse) {
+    let snap = guard.afxdp.observability.profile_snapshot(now_ns);
+    let stages = snap
+        .stages
+        .into_iter()
+        .map(|s| ProfileStageWire {
+            stage: s.stage.to_string(),
+            calls: s.calls,
+            packets: s.packets,
+            raw_cycles: s.raw_cycles,
+            corrected_cycles: s.corrected_cycles,
+            cycles_per_pkt: s.cycles_per_pkt,
+            ns_per_pkt: s.ns_per_pkt,
+            cpu_share_pct: s.cpu_share_pct,
+        })
+        .collect();
+    response.observability = Some(ObservabilityControlResponse {
+        profile: Some(ProfileControlResponse {
+            armed: snap.armed,
+            generation: snap.generation,
+            stride: snap.stride,
+            clock_source: snap.clock_source,
+            unit: snap.unit,
+            tsc_ghz: snap.tsc_ghz,
+            bracket_overhead_cycles: snap.bracket_overhead_cycles,
+            remaining_ms: snap.remaining_ms,
+            total_cycles_per_pkt: snap.total_cycles_per_pkt,
+            total_ns_per_pkt: snap.total_ns_per_pkt,
+            stages,
+        }),
+        ..Default::default()
+    });
+}

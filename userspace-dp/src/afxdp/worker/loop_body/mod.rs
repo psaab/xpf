@@ -233,6 +233,7 @@ pub(crate) fn worker_loop(
         ike_exchanges,
         pptp_control,
         syn_cookie_validated,
+        observability,
     } = shared;
     let WorkerControlChannels {
         commands,
@@ -326,6 +327,7 @@ pub(crate) fn worker_loop(
     sessions.set_shared_counter_registry(std::sync::Arc::clone(
         &shared_owner_rg_indexes.session_counters,
     ));
+    crate::afxdp::stage_profile::attach_worker_observability(&observability, &cold_path_atomics, &mut bindings);
     // #5143: STARTUP READINESS report. The in-thread XSK/UMEM binds are now
     // done — `bindings` holds ONLY the planned bindings that actually bound
     // (setup's Err arm records a bind failure by leaving the failed binding
@@ -1490,6 +1492,7 @@ pub(crate) fn worker_loop(
                 &mut prev_views,
                 &shared_runtime,
                 &mut did_real_work,
+                observability.as_ref(),
             ) {
                 did_work = true;
             }
@@ -1567,6 +1570,7 @@ pub(crate) fn worker_loop(
                 &mut cos_sojourn_peaks,
             );
             last_cos_status_ns = loop_now_ns;
+            observability.tick_expiry(loop_now_ns);
         }
         if delta_recovery::delta_recovery_needed(&sessions, &bindings, worker_id, last_delete_drop_epoch, &delete_drop_sweep, &install_table_purge) {
             if run_delta_recovery(

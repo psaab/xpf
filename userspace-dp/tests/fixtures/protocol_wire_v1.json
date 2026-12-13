@@ -554,6 +554,59 @@
     "xsk_registered": false,
     "zero_copy": false
   },
+  "capture_control_request": {
+    "direction": "both",
+    "drain_max": 64,
+    "dst_port": 443,
+    "dst_prefix": "198.51.100.0/24",
+    "host": "10.0.0.1",
+    "ifindexes": [
+      5
+    ],
+    "interface": "ge-0-0-0",
+    "max_packets": 100,
+    "port": 443,
+    "protocol": "tcp",
+    "session_id": 1,
+    "snaplen": 256,
+    "src_port": 40000,
+    "src_prefix": "10.0.0.0/24",
+    "timeout_secs": 30
+  },
+  "capture_control_response": {
+    "armed": true,
+    "captured_total": 1,
+    "dropped_total": 0,
+    "max_packets": 100,
+    "packets": [
+      {
+        "data_hex": "00112233",
+        "direction": "rx",
+        "ifindex": 5,
+        "interface": "ge-0-0-0",
+        "link_type": 1,
+        "orig_len": 64,
+        "queue_id": 0,
+        "ts_nsec": 123456789,
+        "ts_sec": 1700000000
+      }
+    ],
+    "pending_packets": 0,
+    "remaining_ms": 29000,
+    "session_id": 1,
+    "snaplen": 256
+  },
+  "capture_packet_wire": {
+    "data_hex": "00112233",
+    "direction": "rx",
+    "ifindex": 5,
+    "interface": "ge-0-0-0",
+    "link_type": 1,
+    "orig_len": 64,
+    "queue_id": 0,
+    "ts_nsec": 123456789,
+    "ts_sec": 1700000000
+  },
   "class_of_service_snapshot": {
     "dscp_classifiers": [],
     "dscp_rewrite_rules": [],
@@ -967,6 +1020,45 @@
     "neighbor_generation": 0,
     "neighbor_replace": false,
     "neighbors": null,
+    "observability": {
+      "action": "start",
+      "capture": {
+        "direction": "both",
+        "drain_max": 64,
+        "dst_port": 443,
+        "dst_prefix": "198.51.100.0/24",
+        "host": "10.0.0.1",
+        "ifindexes": [
+          5
+        ],
+        "interface": "ge-0-0-0",
+        "max_packets": 100,
+        "port": 443,
+        "protocol": "tcp",
+        "session_id": 1,
+        "snaplen": 256,
+        "src_port": 40000,
+        "src_prefix": "10.0.0.0/24",
+        "timeout_secs": 30
+      },
+      "profile": {
+        "reset": true,
+        "stride": 16,
+        "timeout_secs": 60
+      },
+      "trace": {
+        "dst_port": 443,
+        "dst_prefix": "198.51.100.0/24",
+        "ingress_ifindex": 5,
+        "interface": "ge-0-0-0",
+        "max_packets": 64,
+        "protocol": "tcp",
+        "src_port": 40000,
+        "src_prefix": "10.0.0.0/24",
+        "timeout_secs": 30,
+        "zone": "trust"
+      }
+    },
     "packet": null,
     "pcp_pin": {
       "filters": [
@@ -1224,6 +1316,108 @@
     },
     "lease_export_continuation": "16132-next",
     "lease_export_more": true,
+    "observability": {
+      "capture": {
+        "armed": true,
+        "captured_total": 1,
+        "dropped_total": 0,
+        "max_packets": 100,
+        "packets": [
+          {
+            "data_hex": "00112233",
+            "direction": "rx",
+            "ifindex": 5,
+            "interface": "ge-0-0-0",
+            "link_type": 1,
+            "orig_len": 64,
+            "queue_id": 0,
+            "ts_nsec": 123456789,
+            "ts_sec": 1700000000
+          }
+        ],
+        "pending_packets": 0,
+        "remaining_ms": 29000,
+        "session_id": 1,
+        "snaplen": 256
+      },
+      "profile": {
+        "armed": true,
+        "bracket_overhead_cycles": 20,
+        "clock_source": "tsc",
+        "generation": 1,
+        "remaining_ms": 59000,
+        "stages": [
+          {
+            "calls": 10,
+            "corrected_cycles": 3000,
+            "cpu_share_pct": 25.0,
+            "cycles_per_pkt": 18.75,
+            "ns_per_pkt": 9.375,
+            "packets": 160,
+            "raw_cycles": 3200,
+            "stage": "parse"
+          }
+        ],
+        "stride": 16,
+        "total_cycles_per_pkt": 75.0,
+        "total_ns_per_pkt": 37.5,
+        "tsc_ghz": 2.0,
+        "unit": "tsc-cycles"
+      },
+      "trace": {
+        "armed": true,
+        "captured_packets": 1,
+        "max_packets": 64,
+        "records": [
+          {
+            "drop_reason": "policy_deny",
+            "dst_ip": "198.51.100.1",
+            "dst_port": 443,
+            "egress_cos_queue": 2,
+            "egress_ifindex": 6,
+            "egress_interface": "ge-0-0-1",
+            "egress_zone": "untrust",
+            "fib_nexthop": "203.0.113.254",
+            "fib_table_id": 1,
+            "ingress_ifindex": 5,
+            "ingress_interface": "ge-0-0-0",
+            "ingress_queue": 0,
+            "ingress_zone": "trust",
+            "nat_applied": true,
+            "nat_dst_ip": "198.51.100.1",
+            "nat_dst_port": 443,
+            "nat_kind": "snat",
+            "nat_rule_id": 7,
+            "nat_src_ip": "203.0.113.1",
+            "nat_src_port": 50000,
+            "pkt_len": 64,
+            "policy_id": 11,
+            "protocol": 6,
+            "seq": 1,
+            "session_hit": true,
+            "session_id": 42,
+            "src_ip": "10.0.0.1",
+            "src_port": 40000,
+            "stages": [
+              {
+                "detail_a": 5,
+                "detail_b": 1,
+                "detail_c": 2,
+                "detail_ip": "10.0.0.1",
+                "outcome": "pass",
+                "stage": "ingress"
+              }
+            ],
+            "timestamp_ns": 1000000,
+            "verdict": "forward",
+            "vlan_id": 100,
+            "worker_id": 0
+          }
+        ],
+        "remaining_ms": 29000,
+        "session_id": 1
+      }
+    },
     "ok": true,
     "pcp_pin_result": {
       "created": true,
@@ -2833,6 +3027,147 @@
     "from_zone": "",
     "internal_prefix": "",
     "name": ""
+  },
+  "observability_control_request": {
+    "action": "start",
+    "capture": {
+      "direction": "both",
+      "drain_max": 64,
+      "dst_port": 443,
+      "dst_prefix": "198.51.100.0/24",
+      "host": "10.0.0.1",
+      "ifindexes": [
+        5
+      ],
+      "interface": "ge-0-0-0",
+      "max_packets": 100,
+      "port": 443,
+      "protocol": "tcp",
+      "session_id": 1,
+      "snaplen": 256,
+      "src_port": 40000,
+      "src_prefix": "10.0.0.0/24",
+      "timeout_secs": 30
+    },
+    "profile": {
+      "reset": true,
+      "stride": 16,
+      "timeout_secs": 60
+    },
+    "trace": {
+      "dst_port": 443,
+      "dst_prefix": "198.51.100.0/24",
+      "ingress_ifindex": 5,
+      "interface": "ge-0-0-0",
+      "max_packets": 64,
+      "protocol": "tcp",
+      "src_port": 40000,
+      "src_prefix": "10.0.0.0/24",
+      "timeout_secs": 30,
+      "zone": "trust"
+    }
+  },
+  "observability_control_response": {
+    "capture": {
+      "armed": true,
+      "captured_total": 1,
+      "dropped_total": 0,
+      "max_packets": 100,
+      "packets": [
+        {
+          "data_hex": "00112233",
+          "direction": "rx",
+          "ifindex": 5,
+          "interface": "ge-0-0-0",
+          "link_type": 1,
+          "orig_len": 64,
+          "queue_id": 0,
+          "ts_nsec": 123456789,
+          "ts_sec": 1700000000
+        }
+      ],
+      "pending_packets": 0,
+      "remaining_ms": 29000,
+      "session_id": 1,
+      "snaplen": 256
+    },
+    "profile": {
+      "armed": true,
+      "bracket_overhead_cycles": 20,
+      "clock_source": "tsc",
+      "generation": 1,
+      "remaining_ms": 59000,
+      "stages": [
+        {
+          "calls": 10,
+          "corrected_cycles": 3000,
+          "cpu_share_pct": 25.0,
+          "cycles_per_pkt": 18.75,
+          "ns_per_pkt": 9.375,
+          "packets": 160,
+          "raw_cycles": 3200,
+          "stage": "parse"
+        }
+      ],
+      "stride": 16,
+      "total_cycles_per_pkt": 75.0,
+      "total_ns_per_pkt": 37.5,
+      "tsc_ghz": 2.0,
+      "unit": "tsc-cycles"
+    },
+    "trace": {
+      "armed": true,
+      "captured_packets": 1,
+      "max_packets": 64,
+      "records": [
+        {
+          "drop_reason": "policy_deny",
+          "dst_ip": "198.51.100.1",
+          "dst_port": 443,
+          "egress_cos_queue": 2,
+          "egress_ifindex": 6,
+          "egress_interface": "ge-0-0-1",
+          "egress_zone": "untrust",
+          "fib_nexthop": "203.0.113.254",
+          "fib_table_id": 1,
+          "ingress_ifindex": 5,
+          "ingress_interface": "ge-0-0-0",
+          "ingress_queue": 0,
+          "ingress_zone": "trust",
+          "nat_applied": true,
+          "nat_dst_ip": "198.51.100.1",
+          "nat_dst_port": 443,
+          "nat_kind": "snat",
+          "nat_rule_id": 7,
+          "nat_src_ip": "203.0.113.1",
+          "nat_src_port": 50000,
+          "pkt_len": 64,
+          "policy_id": 11,
+          "protocol": 6,
+          "seq": 1,
+          "session_hit": true,
+          "session_id": 42,
+          "src_ip": "10.0.0.1",
+          "src_port": 40000,
+          "stages": [
+            {
+              "detail_a": 5,
+              "detail_b": 1,
+              "detail_c": 2,
+              "detail_ip": "10.0.0.1",
+              "outcome": "pass",
+              "stage": "ingress"
+            }
+          ],
+          "timestamp_ns": 1000000,
+          "verdict": "forward",
+          "vlan_id": 100,
+          "worker_id": 0
+        }
+      ],
+      "remaining_ms": 29000,
+      "session_id": 1
+    }
   },
   "packet_resolution": {
     "disposition": "",
@@ -4637,6 +4972,45 @@
     "zone_gate_stale_total": 0,
     "zone_gate_unzoned_total": 0
   },
+  "profile_control_request": {
+    "reset": true,
+    "stride": 16,
+    "timeout_secs": 60
+  },
+  "profile_control_response": {
+    "armed": true,
+    "bracket_overhead_cycles": 20,
+    "clock_source": "tsc",
+    "generation": 1,
+    "remaining_ms": 59000,
+    "stages": [
+      {
+        "calls": 10,
+        "corrected_cycles": 3000,
+        "cpu_share_pct": 25.0,
+        "cycles_per_pkt": 18.75,
+        "ns_per_pkt": 9.375,
+        "packets": 160,
+        "raw_cycles": 3200,
+        "stage": "parse"
+      }
+    ],
+    "stride": 16,
+    "total_cycles_per_pkt": 75.0,
+    "total_ns_per_pkt": 37.5,
+    "tsc_ghz": 2.0,
+    "unit": "tsc-cycles"
+  },
+  "profile_stage_wire": {
+    "calls": 10,
+    "corrected_cycles": 3000,
+    "cpu_share_pct": 25.0,
+    "cycles_per_pkt": 18.75,
+    "ns_per_pkt": 9.375,
+    "packets": 160,
+    "raw_cycles": 3200,
+    "stage": "parse"
+  },
   "queue_control_request": {
     "armed": false,
     "queue_id": 0,
@@ -5404,6 +5778,123 @@
     "term_name": "16132-term",
     "yellow_bytes": 0,
     "yellow_packets": 0
+  },
+  "trace_control_request": {
+    "dst_port": 443,
+    "dst_prefix": "198.51.100.0/24",
+    "ingress_ifindex": 5,
+    "interface": "ge-0-0-0",
+    "max_packets": 64,
+    "protocol": "tcp",
+    "src_port": 40000,
+    "src_prefix": "10.0.0.0/24",
+    "timeout_secs": 30,
+    "zone": "trust"
+  },
+  "trace_control_response": {
+    "armed": true,
+    "captured_packets": 1,
+    "max_packets": 64,
+    "records": [
+      {
+        "drop_reason": "policy_deny",
+        "dst_ip": "198.51.100.1",
+        "dst_port": 443,
+        "egress_cos_queue": 2,
+        "egress_ifindex": 6,
+        "egress_interface": "ge-0-0-1",
+        "egress_zone": "untrust",
+        "fib_nexthop": "203.0.113.254",
+        "fib_table_id": 1,
+        "ingress_ifindex": 5,
+        "ingress_interface": "ge-0-0-0",
+        "ingress_queue": 0,
+        "ingress_zone": "trust",
+        "nat_applied": true,
+        "nat_dst_ip": "198.51.100.1",
+        "nat_dst_port": 443,
+        "nat_kind": "snat",
+        "nat_rule_id": 7,
+        "nat_src_ip": "203.0.113.1",
+        "nat_src_port": 50000,
+        "pkt_len": 64,
+        "policy_id": 11,
+        "protocol": 6,
+        "seq": 1,
+        "session_hit": true,
+        "session_id": 42,
+        "src_ip": "10.0.0.1",
+        "src_port": 40000,
+        "stages": [
+          {
+            "detail_a": 5,
+            "detail_b": 1,
+            "detail_c": 2,
+            "detail_ip": "10.0.0.1",
+            "outcome": "pass",
+            "stage": "ingress"
+          }
+        ],
+        "timestamp_ns": 1000000,
+        "verdict": "forward",
+        "vlan_id": 100,
+        "worker_id": 0
+      }
+    ],
+    "remaining_ms": 29000,
+    "session_id": 1
+  },
+  "trace_record_wire": {
+    "drop_reason": "policy_deny",
+    "dst_ip": "198.51.100.1",
+    "dst_port": 443,
+    "egress_cos_queue": 2,
+    "egress_ifindex": 6,
+    "egress_interface": "ge-0-0-1",
+    "egress_zone": "untrust",
+    "fib_nexthop": "203.0.113.254",
+    "fib_table_id": 1,
+    "ingress_ifindex": 5,
+    "ingress_interface": "ge-0-0-0",
+    "ingress_queue": 0,
+    "ingress_zone": "trust",
+    "nat_applied": true,
+    "nat_dst_ip": "198.51.100.1",
+    "nat_dst_port": 443,
+    "nat_kind": "snat",
+    "nat_rule_id": 7,
+    "nat_src_ip": "203.0.113.1",
+    "nat_src_port": 50000,
+    "pkt_len": 64,
+    "policy_id": 11,
+    "protocol": 6,
+    "seq": 1,
+    "session_hit": true,
+    "session_id": 42,
+    "src_ip": "10.0.0.1",
+    "src_port": 40000,
+    "stages": [
+      {
+        "detail_a": 5,
+        "detail_b": 1,
+        "detail_c": 2,
+        "detail_ip": "10.0.0.1",
+        "outcome": "pass",
+        "stage": "ingress"
+      }
+    ],
+    "timestamp_ns": 1000000,
+    "verdict": "forward",
+    "vlan_id": 100,
+    "worker_id": 0
+  },
+  "trace_stage_wire": {
+    "detail_a": 5,
+    "detail_b": 1,
+    "detail_c": 2,
+    "detail_ip": "10.0.0.1",
+    "outcome": "pass",
+    "stage": "ingress"
   },
   "tunnel_endpoint_snapshot": {
     "clear_dont_fragment_bit": false,

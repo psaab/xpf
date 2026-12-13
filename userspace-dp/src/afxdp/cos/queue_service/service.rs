@@ -173,6 +173,7 @@ pub(super) fn service_exact_local_queue_direct_with_wfq(
         return ExactServiceOutcome::EmptyBuild;
     }
 
+    let prof_span = crate::afxdp::stage_profile::start_binding_stage_span(binding, now_ns);
     let mut writer = binding
         .xsk
         .tx
@@ -217,6 +218,13 @@ pub(super) fn service_exact_local_queue_direct_with_wfq(
         );
     // #16242: descriptors-per-commit sample for this ring commit.
     crate::afxdp::tx::record_tx_commit_fields(&binding.live, &mut binding.tx_pipeline, inserted);
+    crate::afxdp::stage_profile::end_binding_stage_span(
+        binding,
+        crate::afxdp::stage_profile::ProfileStage::CosTx,
+        prof_span,
+        inserted as u64,
+    );
+    crate::afxdp::capture::capture_tx_exact_local_batch(binding, inserted, ts_submit);
 
     if inserted == 0 {
         let dropped = binding.scratch.scratch_exact_local_tx.len() as u64;
@@ -470,6 +478,7 @@ fn service_exact_local_queue_direct_flow_fair(
         return ExactServiceOutcome::EmptyBuild;
     }
 
+    let prof_span = crate::afxdp::stage_profile::start_binding_stage_span(binding, now_ns);
     let mut writer = binding
         .xsk
         .tx
@@ -507,6 +516,13 @@ fn service_exact_local_queue_direct_flow_fair(
         );
     // #16242: descriptors-per-commit sample for this ring commit.
     crate::afxdp::tx::record_tx_commit_fields(&binding.live, &mut binding.tx_pipeline, inserted);
+    crate::afxdp::stage_profile::end_binding_stage_span(
+        binding,
+        crate::afxdp::stage_profile::ProfileStage::CosTx,
+        prof_span,
+        inserted as u64,
+    );
+    crate::afxdp::capture::capture_tx_local_batch(binding, inserted, ts_submit);
 
     if inserted == 0 {
         let dropped = binding.scratch.scratch_local_tx.len() as u64;

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -58,6 +59,8 @@ func (c *ctl) handleRequest(args []string) error {
 	switch args[0] {
 	case "chassis":
 		return c.handleRequestChassis(args[1:])
+	case "dataplane":
+		return c.handleRequestDataplane(args[1:])
 	case "dhcp":
 		return c.handleRequestDHCP(args[1:])
 	case "protocols":
@@ -416,8 +419,109 @@ func (c *ctl) handleRequestSecurity(args []string) error {
 		return c.handleRequestSecurityPolicies(args[1:])
 	case "dynamic-address":
 		return c.handleRequestSecurityDynamicAddress(args[1:])
+	case "packet-trace":
+		return c.handleRequestSecurityPacketTrace(args[1:])
 	default:
 		return fmt.Errorf("unknown request security target: %s", args[0])
+	}
+}
+
+func (c *ctl) handleRequestSecurityPacketTrace(args []string) error {
+	if len(args) == 0 {
+		printRemoteTreeHelp("request security packet-trace:", "request", "security", "packet-trace")
+		return nil
+	}
+	switch args[0] {
+	case "stop":
+		if len(args) > 1 {
+			return fmt.Errorf("request security packet-trace stop does not accept arguments (%q)", strings.Join(args[1:], " "))
+		}
+		resp, err := c.client.SystemAction(c.ctx(), &pb.SystemActionRequest{
+			Action: "security-packet-trace-stop",
+		})
+		if err != nil {
+			return fmt.Errorf("%v", err)
+		}
+		fmt.Println(resp.Message)
+		return nil
+	case "start":
+		req, err := dpuserspace.ParsePacketTraceStartArgs(args[1:])
+		if err != nil {
+			return err
+		}
+		raw, err := json.Marshal(req)
+		if err != nil {
+			return err
+		}
+		resp, err := c.client.SystemAction(c.ctx(), &pb.SystemActionRequest{
+			Action: "security-packet-trace-start",
+			Target: string(raw),
+		})
+		if err != nil {
+			return fmt.Errorf("%v", err)
+		}
+		fmt.Println(resp.Message)
+		return nil
+	default:
+		return fmt.Errorf("unknown packet-trace action %q (expected start or stop)", args[0])
+	}
+}
+
+func (c *ctl) handleRequestDataplane(args []string) error {
+	if len(args) == 0 || !strings.HasPrefix("profile", args[0]) {
+		printRemoteTreeHelp("request dataplane:", "request", "dataplane")
+		return nil
+	}
+	args = args[1:]
+	if len(args) == 0 {
+		printRemoteTreeHelp("request dataplane profile:", "request", "dataplane", "profile")
+		return nil
+	}
+	switch args[0] {
+	case "stop":
+		if len(args) > 1 {
+			return fmt.Errorf("request dataplane profile stop does not accept arguments (%q)", strings.Join(args[1:], " "))
+		}
+		resp, err := c.client.SystemAction(c.ctx(), &pb.SystemActionRequest{
+			Action: "dataplane-profile-stop",
+		})
+		if err != nil {
+			return fmt.Errorf("%v", err)
+		}
+		fmt.Println(resp.Message)
+		return nil
+	case "reset":
+		if len(args) > 1 {
+			return fmt.Errorf("request dataplane profile reset does not accept arguments (%q)", strings.Join(args[1:], " "))
+		}
+		resp, err := c.client.SystemAction(c.ctx(), &pb.SystemActionRequest{
+			Action: "dataplane-profile-reset",
+		})
+		if err != nil {
+			return fmt.Errorf("%v", err)
+		}
+		fmt.Println(resp.Message)
+		return nil
+	case "start":
+		req, err := dpuserspace.ParseProfileStartArgs(args[1:])
+		if err != nil {
+			return err
+		}
+		raw, err := json.Marshal(req)
+		if err != nil {
+			return err
+		}
+		resp, err := c.client.SystemAction(c.ctx(), &pb.SystemActionRequest{
+			Action: "dataplane-profile-start",
+			Target: string(raw),
+		})
+		if err != nil {
+			return fmt.Errorf("%v", err)
+		}
+		fmt.Println(resp.Message)
+		return nil
+	default:
+		return fmt.Errorf("unknown dataplane profile action %q (expected start, stop, or reset)", args[0])
 	}
 }
 
