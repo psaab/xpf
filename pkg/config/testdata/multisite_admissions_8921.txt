@@ -10,6 +10,8 @@ address primary	interfaces/*/unit/family/inet/address,interfaces/*/unit/family/i
 address-set address	security/address-book/*/address-set,security/address-book/global/address-set,security/zones/security-zone/address-book/address-set
 address-set address-set	security/address-book/*/address-set,security/address-book/global/address-set,security/zones/security-zone/address-book/address-set
 address-set description	security/address-book/*/address-set,security/address-book/global/address-set,security/zones/security-zone/address-book/address-set
+application destination-port	applications/application,services/application-identification/application
+application protocol	applications/application,services/application-identification/application
 area interface	protocols/ospf/area,protocols/ospf3/area,routing-instances/*/protocols/ospf/area,routing-instances/*/protocols/ospf3/area
 area virtual-link	protocols/ospf/area,routing-instances/*/protocols/ospf/area
 bfd-liveness-detection minimum-interval	protocols/bgp/group/bfd-liveness-detection,protocols/bgp/group/neighbor/bfd-liveness-detection,protocols/isis/interface/bfd-liveness-detection,protocols/ospf/area/interface/bfd-liveness-detection,protocols/ospf3/area/interface/bfd-liveness-detection,routing-instances/*/protocols/bgp/group/bfd-liveness-detection,routing-instances/*/protocols/bgp/group/neighbor/bfd-liveness-detection,routing-instances/*/protocols/isis/interface/bfd-liveness-detection,routing-instances/*/protocols/ospf/area/interface/bfd-liveness-detection,routing-instances/*/protocols/ospf3/area/interface/bfd-liveness-detection
@@ -123,14 +125,19 @@ isis net	protocols/isis,routing-instances/*/protocols/isis
 loss-priority code-point	class-of-service/rewrite-rules/dscp/forwarding-class/loss-priority,class-of-service/rewrite-rules/exp/forwarding-class/loss-priority,class-of-service/rewrite-rules/ieee-802.1/forwarding-class/loss-priority,class-of-service/rewrite-rules/inet-precedence/forwarding-class/loss-priority
 loss-priority code-points	class-of-service/classifiers/dscp/forwarding-class/loss-priority,class-of-service/classifiers/ieee-802.1/forwarding-class/loss-priority,class-of-service/classifiers/inet-precedence/forwarding-class/loss-priority,class-of-service/rewrite-rules/dscp/forwarding-class/loss-priority,class-of-service/rewrite-rules/exp/forwarding-class/loss-priority,class-of-service/rewrite-rules/ieee-802.1/forwarding-class/loss-priority,class-of-service/rewrite-rules/inet-precedence/forwarding-class/loss-priority
 match application	security/nat/destination/rule-set/rule/match,security/nat/source/rule-set/rule/match,security/policies/from-zone/policy/match,security/policies/global/policy/match
+match application-category	security/policies/from-zone/policy/match,security/policies/global/policy/match
 match destination-address	security/nat/destination/rule-set/rule/match,security/nat/source/rule-set/rule/match,security/nat/static/rule-set/rule/match,security/policies/from-zone/policy/match,security/policies/global/policy/match
 match destination-address-excluded	security/policies/from-zone/policy/match,security/policies/global/policy/match
 match destination-address-name	security/nat/destination/rule-set/rule/match,security/nat/source/rule-set/rule/match
 match destination-port	security/nat/destination/rule-set/rule/match,security/nat/source/rule-set/rule/match,security/nat/static/rule-set/rule/match
+match dynamic-application	security/policies/from-zone/policy/match,security/policies/global/policy/match
 match source-address	security/nat/destination/rule-set/rule/match,security/nat/nat64/rule-set/match,security/nat/source/rule-set/rule/match,security/nat/static/rule-set/rule/match,security/policies/from-zone/policy/match,security/policies/global/policy/match
 match source-address-excluded	security/policies/from-zone/policy/match,security/policies/global/policy/match
 match source-address-name	security/nat/destination/rule-set/rule/match,security/nat/nat64/rule-set/match,security/nat/source/rule-set/rule/match
 md5 key	protocols/ospf/area/interface/authentication/md5,protocols/ospf/area/virtual-link/authentication/md5,protocols/ospf3/area/interface/authentication/md5,routing-instances/*/protocols/ospf/area/interface/authentication/md5,routing-instances/*/protocols/ospf/area/virtual-link/authentication/md5,routing-instances/*/protocols/ospf3/area/interface/authentication/md5
+mpls interface	mpls,protocols/mpls
+mpls label-route	mpls,protocols/mpls
+mpls label-switched-path	mpls,protocols/mpls
 neighbor authentication-key	protocols/bgp/group/neighbor,routing-instances/*/protocols/bgp/group/neighbor
 neighbor description	protocols/bgp/group/neighbor,routing-instances/*/protocols/bgp/group/neighbor
 neighbor export	protocols/bgp/group/neighbor,routing-instances/*/protocols/bgp/group/neighbor
@@ -219,7 +226,7 @@ then as-path-prepend	policy-options/policy-statement/term/then,policy-options/po
 then community	policy-options/policy-statement/term/then,policy-options/policy-statement/then
 then count	firewall/family/any/filter/term/then,firewall/family/bridge/filter/term/then,firewall/family/ethernet-switching/filter/term/then,firewall/family/inet/filter/term/then,firewall/family/inet6/filter/term/then,firewall/filter/term/then,security/policies/from-zone/policy/then,security/policies/global/policy/then
 then dscp	firewall/family/any/filter/term/then,firewall/family/inet/filter/term/then,firewall/family/inet6/filter/term/then,firewall/filter/term/then,firewall/policer/then
-then forwarding-class	firewall/family/any/filter/term/then,firewall/family/inet/filter/term/then,firewall/family/inet6/filter/term/then,firewall/filter/term/then,firewall/policer/then,firewall/three-color-policer/then
+then forwarding-class	firewall/family/any/filter/term/then,firewall/family/inet/filter/term/then,firewall/family/inet6/filter/term/then,firewall/filter/term/then,firewall/policer/then,firewall/three-color-policer/then,security/policies/from-zone/policy/then,security/policies/global/policy/then
 then load-balance	policy-options/policy-statement/term/then,policy-options/policy-statement/then
 then local-preference	policy-options/policy-statement/term/then,policy-options/policy-statement/then
 then log	firewall/family/any/filter/term/then,firewall/family/inet/filter/term/then,firewall/family/inet6/filter/term/then,firewall/filter/term/then,security/policies/from-zone/policy/then,security/policies/global/policy/then,security/pre-id-default-policy/then
@@ -229,7 +236,7 @@ then metric-type	policy-options/policy-statement/term/then,policy-options/policy
 then next-hop	policy-options/policy-statement/term/then,policy-options/policy-statement/then
 then origin	policy-options/policy-statement/term/then,policy-options/policy-statement/then
 then policer	firewall/family/any/filter/term/then,firewall/family/bridge/filter/term/then,firewall/family/ethernet-switching/filter/term/then,firewall/family/inet/filter/term/then,firewall/family/inet6/filter/term/then,firewall/filter/term/then
-then routing-instance	firewall/family/any/filter/term/then,firewall/family/inet/filter/term/then,firewall/family/inet6/filter/term/then,firewall/filter/term/then
+then routing-instance	firewall/family/any/filter/term/then,firewall/family/inet/filter/term/then,firewall/family/inet6/filter/term/then,firewall/filter/term/then,security/policies/from-zone/policy/then,security/policies/global/policy/then
 then traffic-class	firewall/family/any/filter/term/then,firewall/family/inet/filter/term/then,firewall/family/inet6/filter/term/then,firewall/filter/term/then
 tunnel clear-dont-fragment-bit	interfaces/*/tunnel,interfaces/*/unit/tunnel
 tunnel destination	interfaces/*/tunnel,interfaces/*/unit/tunnel

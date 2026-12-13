@@ -32,8 +32,11 @@ func nat64TwoSnap16873(t *testing.T, a *config.NAT64RuleSet, book *config.Addres
 }
 
 func TestNAT64WildcardPoisonSnapshotShape16873(t *testing.T) {
+	// #19445: cold/unresolved DNS carries DNSUnresolved=true (matching
+	// CompileConfig before resolution); authoritative-empty NXDOMAIN/NODATA
+	// has DNSUnresolved=false && DNSLookupFailed=false and is non-poisoned.
 	book := &config.AddressBook{Addresses: map[string]*config.Address{
-		"dns-clients": {Name: "dns-clients", DNSName: "clients.example.net"},
+		"dns-clients": {Name: "dns-clients", DNSName: "clients.example.net", DNSUnresolved: true},
 	}}
 	s := nat64TwoSnap16873(t, &config.NAT64RuleSet{
 		Name: "a", SourceAddresses: []string{"any"}, SourceAddressNames: []string{"dns-clients"},

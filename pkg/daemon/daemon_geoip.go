@@ -55,11 +55,7 @@ func (d *Daemon) reconcileGeoIP(cfg *config.Config) {
 			mcfg.URL = g.AutoUpdate.URL
 			mcfg.ASNURL = g.AutoUpdate.ASNURL
 			mcfg.Token = g.AutoUpdate.APIToken.Reveal()
-			if g.AutoUpdate.Interval > 0 {
-				mcfg.Interval = time.Duration(g.AutoUpdate.Interval) * time.Second
-			} else {
-				mcfg.Interval = 24 * time.Hour
-			}
+			mcfg.Interval = config.SecondsToDuration(g.AutoUpdate.Interval, 24*time.Hour)
 			mcfg.ExpectedSHA256 = g.AutoUpdate.SHA256
 			mcfg.ASNSHA256 = g.AutoUpdate.ASNSHA256
 		}

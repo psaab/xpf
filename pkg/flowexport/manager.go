@@ -530,7 +530,7 @@ func inactiveSecondsToDuration(seconds int, fallback time.Duration) time.Duratio
 func defaultTemplateContext() templateContext {
 	return templateContext{
 		activeTimeout:   60 * time.Second,
-		inactiveTimeout: time.Duration(config.MinFlowInactiveTimeoutSeconds) * time.Second,
+		inactiveTimeout: config.SecondsToDuration(int(config.MinFlowInactiveTimeoutSeconds), 15*time.Second),
 		refreshRate:     60 * time.Second,
 	}
 }

@@ -387,7 +387,7 @@ impl Fixture {
 
     /// Seed from row A (slow path, E1), then one steady-state hit.
     pub(super) fn seeded() -> Self {
-        let mut fx = Self::with_row_a();
+        let mut fx = Fixture::with_row_a();
         assert_eq!(
             fx.send(0),
             Sent { cache_hit: false, egress: Some(E1) },

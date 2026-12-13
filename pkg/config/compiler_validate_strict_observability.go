@@ -1173,6 +1173,18 @@ func portMirroringOutputRefDefined(cfg *Config, declared map[string]*InterfaceCo
 	if portMirroringZonedBindOnlySecureTunnel(cfg, ref, s) {
 		return true, ""
 	}
+	// #19339: ResolveKernelIfNameWith collapses implicit `.0` (including `.00`)
+	// on a unitless interface-level tunnel onto its tunnel netdev whenever the
+	// tunnel carries a source or WireGuard mode. Admit the exact same shape
+	// here so strict commit stays 1:1 with runtime buildMirrorConfigSnapshots.
+	if s.HasUnit {
+		if unitNum, _, err := CanonicalLogicalUnit(s.UnitTok); err == nil && unitNum == 0 {
+			if ifc := declared[s.Base]; ifc != nil && ifc.Tunnel != nil && !ifc.AuthoredUnits &&
+				(ifc.Tunnel.Source != "" || ifc.Tunnel.Mode == TunnelModeWireGuard) {
+				return true, ""
+			}
+		}
+	}
 	return false, reason
 }
 

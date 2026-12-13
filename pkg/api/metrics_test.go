@@ -1090,10 +1090,10 @@ func TestEmitUserspaceSourceNATPoolMetricsDeduplicatesDuplicateLabels(t *testing
 		seen[key] = struct{}{}
 		count++
 	}
-	// 18 metrics are emitted once for this shared pool (14 legacy
-	// + the 4 split lock-domain series, #17036).
-	if count != 18 {
-		t.Fatalf("want 18 deduped metrics, got %d", count)
+	// 28 metrics are emitted once for this shared pool (14 legacy
+	// + the 4 split lock-domain series, #17036, + 10 CGNAT/PBA series, #19581).
+	if count != 28 {
+		t.Fatalf("want 28 deduped metrics, got %d", count)
 	}
 }
 
@@ -1114,8 +1114,8 @@ func TestEmitUserspaceSourceNATPoolMetricsDeduplicatesSharedPool(t *testing.T) {
 	for m := range ch {
 		got = append(got, m)
 	}
-	if len(got) != 18 {
-		t.Fatalf("want one set of 18 pool metrics, got %d", len(got))
+	if len(got) != 28 {
+		t.Fatalf("want one set of 28 pool metrics, got %d", len(got))
 	}
 	assertGaugeClose(t, got, c.userspaceSNATPoolUsedPorts,
 		map[string]string{"pool": "pool-shared", "rule": "rule-trust"}, 42)

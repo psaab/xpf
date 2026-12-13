@@ -38,9 +38,9 @@ func TestBuildUserspaceHostScreenEntries16009(t *testing.T) {
 				SYNFloodThreshold: 1000,
 			},
 			{
-				Zone:             "floodaudit",
+				Zone:              "floodaudit",
 				UDPFloodThreshold: 500,
-				AlarmWithoutDrop: true,
+				AlarmWithoutDrop:  true,
 			},
 		},
 		ScreenMissingProfiles: []ScreenMissingProfileRef{

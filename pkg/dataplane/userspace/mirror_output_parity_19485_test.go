@@ -199,6 +199,17 @@ func TestPortMirroringOutputCommitRuntimeParity19485(t *testing.T) {
 			wantOutIf: 30,
 		},
 		{
+			name: "unitless_tunnel_implicit_unit_0",
+			setup: []string{
+				"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
+				"set interfaces gr-0/0/0 tunnel source 10.0.0.1",
+				"set interfaces gr-0/0/0 tunnel destination 10.0.0.2",
+			},
+			out:       "gr-0/0/0.0",
+			links:     map[string]int{"ge-0-0-0": 10, "gr-0-0-0": 30},
+			wantOutIf: 30,
+		},
+		{
 			name: "authored_unit_tunnel",
 			setup: []string{
 				"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
@@ -279,13 +290,13 @@ func TestPortMirroringOutputCommitRuntimeParity19485(t *testing.T) {
 			links: map[string]int{"ge-0-0-0": 10, "br-bd0": 50},
 		},
 		{
-			name: "unitless_tunnel_implicit_unit_0",
+			name: "unitless_tunnel_non_zero_unit",
 			setup: []string{
 				"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
 				"set interfaces gr-0/0/0 tunnel source 10.0.0.1",
 				"set interfaces gr-0/0/0 tunnel destination 10.0.0.2",
 			},
-			out:   "gr-0/0/0.0",
+			out:   "gr-0/0/0.1",
 			links: map[string]int{"ge-0-0-0": 10, "gr-0-0-0": 30},
 		},
 		{

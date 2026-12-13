@@ -404,7 +404,7 @@ func (b *daemonPCPBackend) Pin(req pcp.PinReq) (pcp.PinGrant, pcp.PinStatus) {
 		SuggestedPort: req.PreferPort,
 		PreferFailure: req.PreferFailure,
 		LifetimeSec:   req.LifetimeSec,
-		Nonce:         req.Nonce,
+		Nonce:         dpuserspace.WireFixed12Bytes(req.Nonce),
 		Opcode:        req.Opcode,
 		Filters:       pcpFiltersToWire(req.Filters, req.Remote, req.Opcode),
 	})
@@ -456,7 +456,7 @@ func (b *daemonPCPBackend) Renew(req pcp.PinRenewReq) pcp.PinStatus {
 		SuggestedPort: wantPort,
 		PreferFailure: true,
 		LifetimeSec:   req.LifetimeSec,
-		Nonce:         req.Nonce,
+		Nonce:         dpuserspace.WireFixed12Bytes(req.Nonce),
 		Opcode:        req.Opcode,
 		Filters:       pcpFiltersToWire(req.Filters, req.Remote, req.Opcode),
 	})
@@ -491,7 +491,7 @@ func (b *daemonPCPBackend) Unpin(grant pcp.PinGrant) {
 	if dp == nil {
 		return
 	}
-	nonce := [12]byte(meta.nonce)
+	nonce := dpuserspace.WireFixed12Bytes(meta.nonce)
 	if _, err := dp.PCPUnpin(dpuserspace.PCPUnpinControlRequest{
 		PoolName:     meta.pool,
 		Protocol:     meta.proto,

@@ -255,7 +255,7 @@ it (deleting it broke in-flight concurrent builds, #18839):
   `userspace-dp/build_support/build-helper.sh`) holds an exclusive target-dir
   `flock` (`$(CARGO_TARGET_DIR)/.xpf-userspace-dp-build.lock`), cleans
   `xpf-userspace-dp` release artifacts on cross-worktree owner switch (leaving
-  external deps warm), exports `XPF_DP_SOURCE_STAMP` into `build.rs`, installs
+  external deps warm), exports `XPF_DP_SOURCE_STAMP` into `userspace-dp/build.rs`, installs
   atomically, and verifies `./xpf-userspace-dp --version` reports this
   checkout's exact `source-stamp`. `debian/rules` re-verifies before staging
   and writes `X-Xpf-Helper-Source-Stamp` into `xpf`'s control metadata so

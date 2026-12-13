@@ -523,7 +523,7 @@ check on deploy confirms Kea parses the rendered block.
 > file names in the sections below (`ddns.go`, `ddns_rfc2136.go`,
 > `ddns_state.go`, `ddns_dns.go`, `ddns_hostname.go`) now refer to their
 > `pkg/ddns` homes (`manager.go`, `backend_rfc2136.go`, `state.go`,
-> `backend.go`, `hostname.go`). What STAYS in `pkg/dhcpserver`: the
+> `pkg/ddns/backend.go`, `hostname.go`). What STAYS in `pkg/dhcpserver`: the
 > shared authoritative **Kea-memfile row decoder** (`ddns_leases.go` —
 > `keaLeaseRow`), with separate `parseActiveLeases4/6` (DDNS) and
 > `parseSyncLeases4/6` (HA) projections, the config compile/merge path, and the

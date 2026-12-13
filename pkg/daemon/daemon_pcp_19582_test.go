@@ -325,7 +325,7 @@ func TestDaemonPCPRenewPreventsTupleDriftAndUnpinPreservesMetaOnError19582(t *te
 	if dp.unpinCalls != 1 {
 		t.Fatalf("unpinCalls = %d, want 1", dp.unpinCalls)
 	}
-	if dp.unpinReqs[0].Nonce == nil || *dp.unpinReqs[0].Nonce != [12]byte(nonce2) {
+	if dp.unpinReqs[0].Nonce == nil || *dp.unpinReqs[0].Nonce != dpuserspace.WireFixed12Bytes(nonce2) {
 		t.Fatalf("unpin nonce not updated after renew: %v", dp.unpinReqs[0].Nonce)
 	}
 

@@ -553,6 +553,7 @@ pub(in crate::afxdp) fn prepare_loopback_peer_reinject(
 
 /// Result of driving a packet end-to-end across 0 or more paired `lt-*` hops
 /// entirely inside `userspace-dp`.
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub(in crate::afxdp) struct LoopbackChainResult {
     /// Final rewritten frame ready for physical egress (or last state before drop).
@@ -569,6 +570,7 @@ pub(in crate::afxdp) struct LoopbackChainResult {
     pub(in crate::afxdp) drop_reason: Option<&'static str>,
 }
 
+#[cfg(test)]
 fn parse_chain_dst_ip(frame: &[u8], meta: UserspaceDpMeta) -> Option<IpAddr> {
     let l3 = crate::afxdp::frame::frame_l3_offset(frame).unwrap_or(meta.l3_offset as usize);
     match meta.addr_family as i32 {
@@ -587,6 +589,7 @@ fn parse_chain_dst_ip(frame: &[u8], meta: UserspaceDpMeta) -> Option<IpAddr> {
     }
 }
 
+#[cfg(test)]
 fn resolve_chain_step_table(
     forwarding: &ForwardingState,
     ingress_ifindex: i32,
@@ -604,7 +607,7 @@ fn resolve_chain_step_table(
 /// Forward a packet across one or more paired `lt-*` interfaces between VRFs
 /// and zones completely inside `userspace-dp` (zero kernel `veth` punts),
 /// enforcing TTL/Hop-Limit expiry, MTU, HA RG gating, and `MAX_LOOPBACK_HOPS`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(in crate::afxdp) fn forward_across_loopback_chain(
     forwarding: &ForwardingState,
     dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,

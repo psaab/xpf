@@ -326,6 +326,7 @@ func TestFullBuilderPopulatesEverySnapshotField(t *testing.T) {
 		"AddressBooks":                  "representative config declares no address-book entries (any is a keyword, not a book)",
 		"AppCatalog":                    "representative config uses only the `any` application, which needs no catalog row",
 		"DPIConfig":                     "only when services application-identification is enabled",
+		"MPLS":                          "representative config has no MPLS configuration (covered by #19577 MPLS snapshot tests)",
 		"Userspace":                     "zero UserspaceConfig is the default dataplane tuning",
 		"GeoIP":                         "populated in Manager.Compile from live MMDB runtime state (m.lastGeoIP) and pushed via update_geoip (#19584)",
 	}

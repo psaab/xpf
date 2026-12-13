@@ -42,6 +42,7 @@ xpf-userspace-dp	afxdp::bpf_map::tests::source_nat_provenance_flags_static_dynam
 xpf-userspace-dp	afxdp::bpf_map::tests::steering_key_aliases_routing_domain_and_gre_discriminator_9517
 xpf-userspace-dp	afxdp::bpf_map::tests::tunnel_discriminators_demote_kernel_local_to_redirect_9517
 xpf-userspace-dp	afxdp::coordinator::cos_backlog_dead_worker_19025_tests::dead_worker_sweep_clears_its_cos_backlog_slots_19025
+xpf-userspace-dp	afxdp::coordinator::cos_backlog_dead_worker_19025_tests::dead_worker_sweep_counts_and_clears_recent_only_exact_state_19023
 xpf-userspace-dp	afxdp::coordinator::ctrl_stamp::ctrl_stamp_tests::ctrl_gen_is_written_after_the_view_is_published_18603
 xpf-userspace-dp	afxdp::coordinator::ctrl_stamp::ctrl_stamp_tests::ctrl_gen_mirror_matches_shim_struct_18603
 xpf-userspace-dp	afxdp::coordinator::ctrl_stamp::ctrl_stamp_tests::open_snapshot_maps_ctrl_gen_empty_vs_present_and_bad_pin_18603
@@ -102,6 +103,7 @@ xpf-userspace-dp	afxdp::coordinator::reconcile::snapshot::manager_keys_reconcile
 xpf-userspace-dp	afxdp::coordinator::reconcile::snapshot::manager_keys_reconcile_19233_tests::full_reconcile_manager_keys_permanent_vs_dynamic_and_non_manager_19233
 xpf-userspace-dp	afxdp::coordinator::reconcile::snapshot::manager_keys_reconcile_19233_tests::full_reconcile_populates_manager_keys_so_first_replace_withdraws_neighbor_19233
 xpf-userspace-dp	afxdp::coordinator::reconcile::teardown::tests::stop_inner_joins_retired_slowpath_even_with_held_arc_19323
+xpf-userspace-dp	afxdp::coordinator::reconcile::teardown::tests::tear_down_drops_slow_path_when_adjudicated_or_delegated_inactive_19238
 xpf-userspace-dp	afxdp::coordinator::reconcile::teardown::tests::tear_down_no_rebind_joins_slowpath_even_with_held_arc_19323
 xpf-userspace-dp	afxdp::coordinator::refresh_bindings::refresh_bindings_9956_tests::fabric_trust_boundary_counters_round_trip_to_status_11061
 xpf-userspace-dp	afxdp::coordinator::refresh_bindings::refresh_bindings_9956_tests::hugepage_backing_round_trips_live_to_status_to_zero_10729
@@ -470,6 +472,8 @@ xpf-userspace-dp	afxdp::frame::inspect::inspect_iplen_tests::nibble_checked_l3_t
 xpf-userspace-dp	afxdp::frame::inspect::inspect_iplen_tests::parse_packet_destination_from_frame_falls_back_on_wrong_stamp_9900
 xpf-userspace-dp	afxdp::frame::inspect::inspect_iplen_tests::parse_packet_source_from_frame_reads_original_l3_source
 xpf-userspace-dp	afxdp::frame::inspect::inspect_iplen_tests::parse_packet_source_from_frame_reads_stamped_ethernet_source
+xpf-userspace-dp	afxdp::frame::inspect::inspect_iplen_tests::parse_session_flow_malformed_v6_non6_nibble_still_gates_ah_and_non_first_frag
+xpf-userspace-dp	afxdp::frame::inspect::inspect_iplen_tests::parse_session_flow_truncated_v4_non_first_frag_marks_frag_flags_and_returns_none
 xpf-userspace-dp	afxdp::frame::inspect::inspect_iplen_tests::resolved_set_and_ipv6_traversable_set_are_disjoint_6837
 xpf-userspace-dp	afxdp::frame::inspect::inspect_iplen_tests::shim_parse_l4_resolves_exactly_the_set_metadata_tuple_complete_accepts_6837
 xpf-userspace-dp	afxdp::frame::inspect::inspect_iplen_tests::term_extra_builder_leaves_ports_unknown_to_flowless_sites_9894
@@ -546,6 +550,8 @@ xpf-userspace-dp	afxdp::frame::prop_tests::segment::segmentation_declines_syn_rs
 xpf-userspace-dp	afxdp::frame::prop_tests::segment::segmentation_no_panic_on_garbage
 xpf-userspace-dp	afxdp::frame::prop_tests::segment::segmentation_reassembles_identically
 xpf-userspace-dp	afxdp::frame::prop_tests::segment::segmentation_splits_fin_and_keeps_it_on_the_last_segment_9116
+xpf-userspace-dp	afxdp::frame::rewrite::tests::fused_non_memmove_rewrite_preserves_5466_transactionality_and_eth_stores
+xpf-userspace-dp	afxdp::frame::rewrite::tests::ipv4_no_nat_one_step_ttl_csum_matches_two_step_for_all_u16
 xpf-userspace-dp	afxdp::frame::rewrite_plan_nibble_tests_9900::rewrite_plan_derives_on_unknown_family_9900
 xpf-userspace-dp	afxdp::frame::rewrite_plan_nibble_tests_9900::rewrite_plan_falls_back_on_wrong_stamp_9900
 xpf-userspace-dp	afxdp::frame::tcp::tests::clamp_tcp_mss_clamps_tcp_md5_syn_16819
@@ -1053,9 +1059,12 @@ xpf-userspace-dp	afxdp::ha::session_domain::try_refresh_9629_tests::mixed_set_no
 xpf-userspace-dp	afxdp::ha::session_domain::try_refresh_9629_tests::reorder_served_9629
 xpf-userspace-dp	afxdp::ha::session_import::rejected_mirror_reservation_10790_tests::accepted_import_then_accepted_delete_frees_via_worker_16575
 xpf-userspace-dp	afxdp::ha::session_import::rejected_mirror_reservation_10790_tests::adopted_two_workers_delete_frees_exactly_once_16575
+xpf-userspace-dp	afxdp::ha::session_import::rejected_mirror_reservation_10790_tests::bare_tuple_index_consistency_across_all_mutations_19217
+xpf-userspace-dp	afxdp::ha::session_import::rejected_mirror_reservation_10790_tests::clear_mirror_skips_survivor_mirror_republish_19217
 xpf-userspace-dp	afxdp::ha::session_import::rejected_mirror_reservation_10790_tests::coordinator_refresh_reuses_and_migrates_recorded_inbound_hold_17683
 xpf-userspace-dp	afxdp::ha::session_import::rejected_mirror_reservation_10790_tests::gap_upsert_or_is_included_in_replayed_nat64_mask_11478
 xpf-userspace-dp	afxdp::ha::session_import::rejected_mirror_reservation_10790_tests::gap_upsert_or_is_included_in_replayed_snat_mask_11478
+xpf-userspace-dp	afxdp::ha::session_import::rejected_mirror_reservation_10790_tests::local_control_reverse_uses_local_sibling_while_peer_keeps_delete_synced_19321
 xpf-userspace-dp	afxdp::ha::session_import::rejected_mirror_reservation_10790_tests::local_publication_demotion_and_peer_refresh_own_distinct_holds_17683
 xpf-userspace-dp	afxdp::ha::session_import::rejected_mirror_reservation_10790_tests::local_publication_demotion_delete_without_refresh_keeps_worker_hold_17683
 xpf-userspace-dp	afxdp::ha::session_import::rejected_mirror_reservation_10790_tests::mirror_refusal_rolls_back_nat_reservation_and_unpublished_authority_10790
@@ -1075,6 +1084,8 @@ xpf-userspace-dp	afxdp::ha::session_import::rejected_mirror_reservation_10790_te
 xpf-userspace-dp	afxdp::ha::session_import::rejected_mirror_reservation_10790_tests::strict_mirror_refusal_releases_nat64_reservation_10788
 xpf-userspace-dp	afxdp::ha::session_import::rejected_mirror_reservation_10790_tests::strict_mirror_refusal_replays_imported_lease_and_holder_mask_11476_10789_f4
 xpf-userspace-dp	afxdp::ha::session_import::rejected_mirror_reservation_10790_tests::strict_mirror_refusal_touches_no_session_map_or_prewarm_state_10788
+xpf-userspace-dp	afxdp::ha::session_import::rejected_mirror_reservation_10790_tests::synced_delete_policy_repair_and_clear_all_are_o1_per_row_19217
+xpf-userspace-dp	afxdp::ha::session_import::rejected_mirror_reservation_10790_tests::synced_delete_repairs_survivor_and_deletes_last_in_o1_19217
 xpf-userspace-dp	afxdp::ha::session_import::rejected_mirror_reservation_10790_tests::synced_import_rebinds_policy_counter_by_stable_rule_identity11070
 xpf-userspace-dp	afxdp::ha::session_import::session_import_18714_tests::pool_mode_flip_and_nat64_port_drop_release_previous_shared_authority_18714
 xpf-userspace-dp	afxdp::ha::session_import::session_import_18714_tests::round_trip_interface_snat_preserves_icmp_and_shared_authority_18714
@@ -1190,6 +1201,7 @@ xpf-userspace-dp	afxdp::mirror::tests::cross_worker_live_enqueue_preserves_full_
 xpf-userspace-dp	afxdp::mirror::tests::live_mirror_owner_drops_before_consuming_tx_frame_reserve
 xpf-userspace-dp	afxdp::mirror::tests::missing_destination_binding_drop_counter
 xpf-userspace-dp	afxdp::mirror::tests::out_of_frame_drops_increment_counter
+xpf-userspace-dp	afxdp::mpls_stage::mpls_stage_tests::mpls_native_vrf_imposition_uses_ingress_vrf_domain_not_global
 xpf-userspace-dp	afxdp::neighbor_dispatch::ipsec_selector_fence_10683_tests::retry_pending_neighbor_rechecks_selector_after_nat_10683
 xpf-userspace-dp	afxdp::neighbor_dispatch::mirror_tests::retry_pending_neighbor_mirrors_original_frame_before_rewrite
 xpf-userspace-dp	afxdp::neighbor_dispatch::retry_nat_fence_13527_tests::retry_flowless_fragment_snat_controls_19146
@@ -2196,6 +2208,7 @@ xpf-userspace-dp	afxdp::tests_fragment::nonnat_nonfirst_fragment_assoc_miss_stil
 xpf-userspace-dp	afxdp::tests_fragment::ordinary_snat_fragment_coverage_is_arrival_order_independent_17720
 xpf-userspace-dp	afxdp::tests_fragment::plain_forward_three_fragment_port_permit_inherits_session_11412
 xpf-userspace-dp	afxdp::tests_functional_zone_host_exempt_19240::functional_zone_mgmt_global_junos_host_deny_exempt_session_19240
+xpf-userspace-dp	afxdp::tests_gre_frag_pool_16028::wg_rekey_next_and_previous_sessions_and_expiry_pruning_19529
 xpf-userspace-dp	afxdp::tests_gre_local_delivery::gre_decap_session_hit_host_inbound_reads_inner_icmp_type_5615
 xpf-userspace-dp	afxdp::tests_gre_local_delivery::gre_decap_session_hit_ttl_expiry_reads_inner_ttl_5615
 xpf-userspace-dp	afxdp::tests_gre_local_delivery::gre_decap_session_miss_ttl_expiry_reads_inner_ttl_5615
@@ -2706,6 +2719,7 @@ xpf-userspace-dp	afxdp::tx::dispatch::tests::segmentation::forwarded_tcp_may_nee
 xpf-userspace-dp	afxdp::tx::dispatch::tests::segmentation::prepared_tx_segments_a_fin_bearing_oversized_frame_9116
 xpf-userspace-dp	afxdp::tx::dispatch::tests::segmentation::segment_forwarded_tcp_frames_into_prepared_honors_sub_1280_ipv4_egress_mtu_5159
 xpf-userspace-dp	afxdp::tx::dispatch::tests::segmentation::segmentation_miss_counter_skips_mtu_sized_vlan_frame_with_stale_meta
+xpf-userspace-dp	afxdp::tx::dispatch::tests::shared_recycle::shared_recycle_slot_cache_routes_repeated_alternating_and_unknown_slots_in_order
 xpf-userspace-dp	afxdp::tx::dispatch::tests::shared_recycle::shared_recycle_unknown_slot_preserves_frame_in_single_region_9904
 xpf-userspace-dp	afxdp::tx::dispatch::tests::tunnel_dscp_rewrite_19326::nat64_over_gre_and_wg_rewrites_translated_inner_and_outer_dscp_19326
 xpf-userspace-dp	afxdp::types::forwarding::state::paired_insert_16208_tests::insert_nat_external_no_table_is_fail_closed
@@ -2714,10 +2728,18 @@ xpf-userspace-dp	afxdp::types::forwarding::state::paired_insert_16208_tests::ins
 xpf-userspace-dp	afxdp::types::forwarding::state::paired_insert_16208_tests::insert_nat_external_wildcard_records_any_table
 xpf-userspace-dp	afxdp::types::prepared_recycle_table::tests::in_flight_prepared_recycles_direct_indexes_frames_and_headroom_without_overflow
 xpf-userspace-dp	afxdp::types::prepared_recycle_table::tests::in_flight_prepared_recycles_handles_same_frame_and_out_of_range_overflow
+xpf-userspace-dp	afxdp::types::session_index::bare_tuple_keyed_hash_tests_12778::shared_bare_tuple_index_enumerates_survivors_excluding_removed_19217
 xpf-userspace-dp	afxdp::types::session_index::bare_tuple_keyed_hash_tests_12778::shared_bare_tuple_index_preserves_cross_scope_lookup_12778
 xpf-userspace-dp	afxdp::types::session_index::bare_tuple_keyed_hash_tests_12778::shared_bare_tuple_index_uses_keyed_hash_12778
 xpf-userspace-dp	afxdp::types::session_index::keyed_hash_19405_tests::fx_colliding_session_keys_disperse_and_lookup_fast_19405
 xpf-userspace-dp	afxdp::types::session_index::keyed_hash_19405_tests::shared_session_maps_pin_hot_path_seeded_hasher_19405
+xpf-userspace-dp	afxdp::types::session_index::o1_backfill_19305_tests::backfill_on_recorded_close_is_o1_at_32k_19305
+xpf-userspace-dp	afxdp::types::session_index::o1_backfill_19305_tests::dequeue_queued_close_is_o1_at_32k_19305
+xpf-userspace-dp	afxdp::types::session_index::o1_backfill_19305_tests::forget_and_remember_do_not_scan_unrecorded_queue_19305
+xpf-userspace-dp	afxdp::types::session_index::o1_backfill_19305_tests::multi_owner_collision_and_sustained_churn_strictly_o1_19305
+xpf-userspace-dp	afxdp::types::session_index::o1_backfill_19305_tests::pinned_front_ha_burst_close_is_strictly_o1_worst_case_19305
+xpf-userspace-dp	afxdp::types::session_index::o1_backfill_19305_tests::re_enqueue_after_dequeue_preserves_fifo_order_19305
+xpf-userspace-dp	afxdp::types::session_index::o1_backfill_19305_tests::reset_to_owner_purges_obsolete_queued_claims_in_o1_19305
 xpf-userspace-dp	afxdp::types::session_index::rt_flow_close_claims_19068_tests::rt_flow_close_claims_bounded_ring_eviction_19068
 xpf-userspace-dp	afxdp::types::session_index::rt_flow_close_claims_19068_tests::rt_flow_close_claims_concurrent_single_winner_19068
 xpf-userspace-dp	afxdp::types::session_index::rt_flow_close_claims_19068_tests::rt_flow_close_claims_dedup_and_zero_passthrough_19068
@@ -2799,6 +2821,7 @@ xpf-userspace-dp	afxdp::wg_uncovered_forward::tests::injected_frame_recycles_tx_
 xpf-userspace-dp	afxdp::worker::launch::tests::coordinator_publish_runtime_view_syncs_syn_cookie_gens_and_cache_19241
 xpf-userspace-dp	afxdp::worker::lifecycle::cos_rx_pacing_tests::cos_rx_poll_limits_caps_batches_and_frames_only_when_cos_active
 xpf-userspace-dp	afxdp::worker::lifecycle::lifecycle_revoked_flow_cache_7212_tests::revoked_session_flow_cache_slots_are_evicted_on_every_binding_7212
+xpf-userspace-dp	afxdp::worker::loop_body::cpu_sat::tests::cross_queue_v8under_non_contamination_and_exact_dominance
 xpf-userspace-dp	afxdp::worker::loop_body::expiry_shared_retire_10419_tests::seed_retirement_releases_the_coordinator_steering_claim_19147
 xpf-userspace-dp	afxdp::worker::loop_body::export_slice_cancel_19224_tests::coordinator_failure_paths_cancel_worker_export_19224
 xpf-userspace-dp	afxdp::worker::loop_body::export_slice_cancel_19224_tests::session_manager_idle_expiry_and_worker_cancel_sync_deterministic_19224
@@ -2820,6 +2843,7 @@ xpf-userspace-dp	afxdp::worker::loop_body::restore_fence_19063_tests::a_half_clo
 xpf-userspace-dp	afxdp::worker::loop_body::restore_fence_19063_tests::an_idle_restored_session_closes_after_the_hold_and_leaves_nothing_19063
 xpf-userspace-dp	afxdp::worker::loop_body::restore_fence_19063_tests::an_unknown_id_never_bridges_last_served_into_another_session_19063
 xpf-userspace-dp	afxdp::worker::loop_body::restore_fence_19063_tests::evidence_published_after_the_hold_still_keeps_the_session_19063
+xpf-userspace-dp	afxdp::worker::loop_body::restore_fence_19063_tests::local_sibling_close_deletes_prewarmed_shared_promote_and_releases_snat_19321
 xpf-userspace-dp	afxdp::worker::loop_body::restore_fence_19063_tests::republication_keeps_last_served_per_incarnation_19063
 xpf-userspace-dp	afxdp::worker::loop_body::restore_fence_19063_tests::restore_fence_19046_tests::incarnation_replacement_and_non_promote_detach_live_served_clock_19046
 xpf-userspace-dp	afxdp::worker::loop_body::restore_fence_19063_tests::restore_fence_19046_tests::reverse_fold_rejects_aba_incarnation_mismatch_and_terminal_reverse_19046
@@ -4432,6 +4456,7 @@ xpf-userspace-dp	session::pptp_control::routing_domain_inbox_13681_tests::closin
 xpf-userspace-dp	session::pptp_control::tests_15950_parse::incoming_reply_and_teardowns_parse_15950
 xpf-userspace-dp	session::pptp_control::tests_15966r_toggle::publisher_epoch_drain_filtering_15966r5
 xpf-userspace-dp	session::pptp_control::tests_19304::call_request_parsing_and_header_prefilter_reject_non_pptp_19304
+xpf-userspace-dp	session::pptp_control::tests_19304::has_any_pending_work_tracks_every_inbox_queue_and_resets_to_false
 xpf-userspace-dp	session::pptp_control::tests_19304::pending_call_requests_are_capped_per_channel_ttl_pruned_and_purged_on_close_19304
 xpf-userspace-dp	session::pptp_control::tests_7699::a_call_reply_yields_the_pair_attributed_to_the_right_peers_7699
 xpf-userspace-dp	session::pptp_control::tests_7699::a_failed_call_reply_is_not_learned_7699
@@ -4553,6 +4578,7 @@ xpf-userspace-dp	session::split_handshake_16223_tests::opening_pair_with_active_
 xpf-userspace-dp	session::split_handshake_16223_tests::opening_replica_survives_gc_only_with_node_evidence_16223
 xpf-userspace-dp	session::split_handshake_16223_tests::peer_synced_close_transition_stays_silent_16217
 xpf-userspace-dp	session::split_handshake_16223_tests::split_cache_hit_completion_collects_without_ct_slice_16217
+xpf-userspace-dp	session::split_handshake_16223_tests::split_opening_unpending_skips_repeat_progress_probes_until_evidence_epoch_advances
 xpf-userspace-dp	session::split_handshake_16223_tests::split_serving_established_replica_pending_completes_and_announces_16217
 xpf-userspace-dp	session::split_handshake_16223_tests::split_two_workers_neither_alone_sufficient_16217
 xpf-userspace-dp	session::split_handshake_16223_tests::syn_ack_first_orientation_guard_holds_16223
@@ -4583,10 +4609,14 @@ xpf-userspace-dp	session::tcp_close_state_7342_tests::time_wait_state_flags_1594
 xpf-userspace-dp	session::tcp_close_state_7342_tests::unset_close_windows_are_byte_identical_to_pre_split_7342
 xpf-userspace-dp	session::tcp_flags_zero_on_sync_path_9412_tests::production_sync_import_carries_no_tcp_flags_9412
 xpf-userspace-dp	session::tcp_flags_zero_on_sync_path_9412_tests::the_close_bit_derivation_itself_works_9412
+xpf-userspace-dp	session::tcp_seq_15753_tests::dropped_probe_hit_rolls_back_tcp_seq_and_ack_19211
+xpf-userspace-dp	session::tcp_seq_15753_tests::forward_cached_acks_past_2gib_wraparound_rst_valid_19211
 xpf-userspace-dp	session::tcp_seq_15753_tests::ha_failover_sync_import_scaled_ack_gap_and_reordered_ack_advance_rcv_nxt_19325
 xpf-userspace-dp	session::tcp_seq_15753_tests::ha_synced_established_session_blocks_forged_syn_ack_and_admits_real_post_failover_traffic_19325
+xpf-userspace-dp	session::tcp_seq_15753_tests::handshake_pending_wrong_ack_does_not_poison_and_valid_completion_advances_and_rolls_back_19211
 xpf-userspace-dp	session::tcp_seq_15753_tests::in_window_rst_valid_blind_rst_invalid_15753
 xpf-userspace-dp	session::tcp_seq_15753_tests::incomplete_handshake_bad_syn_ack_and_bad_ack_cannot_poison_19325
+xpf-userspace-dp	session::tcp_seq_15753_tests::off_path_spoofed_ack_cannot_poison_seq_or_ack_19211
 xpf-userspace-dp	session::tcp_seq_15753_tests::offpath_slow_path_non_syn_segments_cannot_reanchor_or_poison_19325
 xpf-userspace-dp	session::tcp_seq_15753_tests::offpath_syn_ack_and_syn_cannot_reanchor_established_session_19325
 xpf-userspace-dp	session::tcp_seq_15753_tests::opening_forged_ack_and_reverse_bare_syn_cannot_anchor_or_wedge_handshake_19325
@@ -4596,7 +4626,9 @@ xpf-userspace-dp	session::tcp_seq_15753_tests::rst_exact_uses_endpoint_rcv_nxt_n
 xpf-userspace-dp	session::tcp_seq_15753_tests::rst_requires_exact_seq_16040
 xpf-userspace-dp	session::tcp_seq_15753_tests::scaled_window_and_receiver_window_verdict_15947
 xpf-userspace-dp	session::tcp_seq_15753_tests::seed_tcp_window_scale_from_initial_syn_15947
+xpf-userspace-dp	session::tcp_seq_15753_tests::split_rg_sync_reimport_preserves_forward_ack_high_for_reverse_rst_19211
 xpf-userspace-dp	session::tcp_seq_15753_tests::split_rss_200kib_upload_does_not_freeze_reverse_rcv_nxt_19325
+xpf-userspace-dp	session::tcp_seq_15753_tests::split_worker_cached_hits_keep_per_worker_fin_current_and_rst_unknown_19211
 xpf-userspace-dp	session::tcp_seq_15753_tests::syn_ack_first_reverse_forged_syn_ack_cannot_anchor_or_negotiate_wsopt_19325
 xpf-userspace-dp	session::tcp_seq_15753_tests::unilateral_wsopt_not_applied_15947
 xpf-userspace-dp	session::tests::a_default_instance_reply_resolves_by_egress_domain_11298

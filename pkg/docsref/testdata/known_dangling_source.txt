@@ -147,7 +147,6 @@ docs/sync-protocol.md	ha.rs
 docs/sync-protocol.md	pkg/conntrack/gc.go
 docs/system-login.md	server.go
 docs/userspace-capture-plan.md	afxdp.rs
-docs/userspace-capture-plan.md	capture.rs
 docs/userspace-capture-plan.md	userspace-dp/src/afxdp.rs
 docs/userspace-capture-plan.md	userspace-dp/src/afxdp/tx/transmit.rs
 docs/userspace-capture-plan.md	userspace-dp/src/capture.rs

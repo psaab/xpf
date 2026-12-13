@@ -507,8 +507,8 @@ service uid, any unprivileged process — all can bind port 50051) or an
 unattributed holder stays supervised and keeps alarming at ERROR on the
 grace cadence: going fatal there handed the squatter a persistent kill
 switch (`Restart=on-failure` loops the exit) while it impersonated the
-management server. The client half of the same fix is in `pkg/authz`'s
-`client.go`: the remote `cli` and `pkg/upgrade` verify at dial time that
+management server. The client half of the same fix is in `pkg/authz/client.go`:
+the remote `cli` and `pkg/upgrade` verify at dial time that
 a loopback server is owned by uid 0 (#14982) before writing any RPC, so
 a squatter is never handed `set`/`load` payloads. Separately, both sshd
 drop-ins (image factory and daemon-managed) set `DisableForwarding yes`,

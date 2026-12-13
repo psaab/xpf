@@ -109,3 +109,45 @@ func (w *WireUint8List) UnmarshalJSON(data []byte) error {
 		return fmt.Errorf("wire uint8 list: expected array, base64 string, or null; got %q", rest[0])
 	}
 }
+
+// WireFixed12Bytes is a fixed 12-byte wire field (e.g. an RFC 6887 PCP 96-bit
+// mapping nonce) serialized as a 12-element numeric JSON array matching Rust
+// `[u8; 12]`. Implementing json.Marshaler explicitly satisfies the #1961 class
+// guard (TestNoRawUint8SliceWireFields) without changing the numeric wire form.
+type WireFixed12Bytes [12]uint8
+
+// MarshalJSON renders the fixed 12-byte value as a 12-element numeric JSON
+// array, e.g. [0,1,2,...,11].
+func (w WireFixed12Bytes) MarshalJSON() ([]byte, error) {
+	b := make([]byte, 0, 2+12*4)
+	b = append(b, '[')
+	for i, v := range w {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		b = strconv.AppendUint(b, uint64(v), 10)
+	}
+	b = append(b, ']')
+	return b, nil
+}
+
+// UnmarshalJSON decodes a 12-element numeric JSON array with element bounds
+// validation (0..255).
+func (w *WireFixed12Bytes) UnmarshalJSON(data []byte) error {
+	var nums []uint16
+	if err := json.Unmarshal(data, &nums); err != nil {
+		return fmt.Errorf("wire fixed 12 bytes: %w", err)
+	}
+	if len(nums) != 12 {
+		return fmt.Errorf("wire fixed 12 bytes: got %d elements, want 12", len(nums))
+	}
+	var out WireFixed12Bytes
+	for i, n := range nums {
+		if n > 255 {
+			return fmt.Errorf("wire fixed 12 bytes: element %d out of range: %d", i, n)
+		}
+		out[i] = uint8(n)
+	}
+	*w = out
+	return nil
+}

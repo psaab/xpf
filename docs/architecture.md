@@ -467,6 +467,7 @@ command by editing cmdtree.
 | `cmd/shim-manifest/` | Build tool recomputing the userspace-xdp source-to-object freshness manifest (#4977) |
 | `cmd/shimverify/` | Build-time kernel BPF verifier gate for userspace-xdp shim candidate objects (#1864) |
 | `cmd/xpf-cni/` | Spec-compliant Kubernetes CNI plugin (`ADD`/`DEL`/`CHECK`/`VERSION`) wiring `veth`/`memif` pod interfaces (#19590) |
+| `cmd/trafficgen/` | Self-validating multi-backend packet generator and counting sink CLI with HDR latency histograms |
 | `cmd/tsswarm/` | Multi-peer Tailscale fleet load/fairness benchmark and counting-sink CLI (#19578) |
 | `cmd/xpfd/` | Firewall control-plane daemon main binary |
 | `pkg/api/` | HTTP REST API (`127.0.0.1:8080`) + Prometheus collector |
@@ -552,6 +553,8 @@ command by editing cmdtree.
 | `pkg/sysservices/` | Effective management-listener and sshd state queries for `show system services` |
 | `pkg/tailscale/` | Native Tailscale coordination client, DISCO/STUN/DERP control plane, HA gating, and AF_XDP fast-path sync (#19578) |
 | `pkg/termsafe/` | Terminal escape-sequence sanitizer for device-originated strings displayed in CLI output |
+| `pkg/testutil/` | Shared testing helpers including goroutine, open-FD, and RSS leak probes |
+| `pkg/trafficgen/` | Self-validating multi-backend packet generator, pacing, sink, and HDR latency histogram library |
 | `pkg/upgrade/` | In-place/rolling ISSU software upgrade, kernel A/B promotion/rollback, and recovery state machine |
 | `pkg/vipstamp/` | Direct-mode RETH VIP `IFA_PROTO` kernel ownership stamping (#18573) |
 | `pkg/vrrp/` | Native VRRPv3 state machine (AF_PACKET, IPv6 NODAD); 30ms default RETH advertisements only in legacy VRRP-backed mode (`no-private-rg-election`, unless `no-reth-vrrp`); compiler-default private-RG mode suppresses RETH VRRP (`compileChassis` in `pkg/config/compiler_chassis.go`, `CollectRethInstances` in `pkg/vrrp/vrrp.go`) |

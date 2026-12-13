@@ -580,13 +580,13 @@ func TestPortMirroringUndefinedOutputInterfaceRejected19485(t *testing.T) {
 				wantErr: "IRB",
 			},
 			{
-				name: "unitless_tunnel_implicit_unit_0",
+				name: "unitless_tunnel_non_zero_unit",
 				setup: []string{
 					"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
 					"set interfaces gr-0/0/0 tunnel source 10.0.0.1",
 					"set interfaces gr-0/0/0 tunnel destination 10.0.0.2",
 				},
-				out:     "gr-0/0/0.0",
+				out:     "gr-0/0/0.1",
 				wantErr: "names no configured unit",
 			},
 			{
@@ -735,6 +735,16 @@ func TestPortMirroringUndefinedOutputInterfaceRejected19485(t *testing.T) {
 			},
 			inRef: "ge-0/0/0.0",
 			out:   "gr-0/0/0",
+		},
+		{
+			name: "unitless_tunnel_implicit_unit_0",
+			setup: []string{
+				"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
+				"set interfaces gr-0/0/0 tunnel source 10.0.0.1",
+				"set interfaces gr-0/0/0 tunnel destination 10.0.0.2",
+			},
+			inRef: "ge-0/0/0.0",
+			out:   "gr-0/0/0.0",
 		},
 		{
 			name: "authored_unit_tunnel",

@@ -11,7 +11,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/psaab/xpf/pkg/bmp"
 	"github.com/psaab/xpf/pkg/config"
@@ -231,9 +230,9 @@ func (d *Daemon) reconcileBMPAndForwarding(cfg *config.Config) {
 	srv, err := bmp.Listen(bmp.Config{
 		Listen:           desired.Listen,
 		Table:            tbl,
-		Settle:           time.Duration(desired.SettleMS) * time.Millisecond,
-		Expiry:           time.Duration(desired.ExpirySeconds) * time.Second,
-		Idle:             time.Duration(desired.IdleSeconds) * time.Second,
+		Settle:           config.MillisToDuration(desired.SettleMS, 0),
+		Expiry:           config.SecondsToDuration(desired.ExpirySeconds, 0),
+		Idle:             config.SecondsToDuration(desired.IdleSeconds, 0),
 		MaxRoutesPerPeer: desired.MaxRoutesPerPeer,
 		Targets:          mgr.EligibilityTargets(tbl),
 		Allow:            allow,

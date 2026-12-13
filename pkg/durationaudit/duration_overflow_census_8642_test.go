@@ -280,6 +280,11 @@ var knownUnbounded = map[string]string{
 	// pending, itself only ever clamped or initial). Max 10s cannot overflow.
 	// The pinned count is 2: StartSyncSweep and capSweepIntervalForLiveness.
 	"pkg/cluster/sync_conn_sweep.go": "scan seconds clamped to [1,10] by primaryLivenessScanIntervalForTimeout; CAS-min only lowers",
+	// RFC 6887 wire lifetimes are uint32 seconds (max 0xffffffff ~= 136.1y <
+	// MaxDurationSeconds ~= 292.4y), so time.Duration(u32)*time.Second cannot
+	// overflow int64 nanoseconds.
+	"pkg/pcp/ha_sync.go": "rec.RemainingSec is a uint32 RFC 6887 lifetime (max ~136y < MaxDurationSeconds)",
+	"pkg/pcp/server.go":  "lifetime is a uint32 RFC 6887 lifetime clamped by uint32 config bounds (max ~136y < MaxDurationSeconds)",
 }
 
 // Counts measured from censusDurationSites. Keep zero-site verdicts pinned too:
@@ -292,10 +297,12 @@ var knownUnboundedSiteCounts = map[string]int{
 	"pkg/flowexport/netflow.go":                   1,
 	"pkg/lldp/lldp.go":                            1,
 	"pkg/dhcprelay/pending.go":                    1,
-	"pkg/ra/sender.go":                            7,
+	"pkg/ra/sender.go":                            5,
 	"pkg/daemon/daemon_archive_timer.go":          0,
 	"pkg/configstore/store_commit.go":             0,
 	"pkg/cluster/sync_conn_sweep.go":              2,
+	"pkg/pcp/ha_sync.go":                          2,
+	"pkg/pcp/server.go":                           2,
 }
 
 func durationSiteVerdictFindings(unbounded []site, verdicts map[string]string, pinnedCounts map[string]int) []string {

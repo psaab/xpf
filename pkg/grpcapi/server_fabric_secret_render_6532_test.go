@@ -416,7 +416,7 @@ func fabricAdmittedMethods(t *testing.T) map[string]bool {
 }
 
 // interceptorSrc is the file holding the fabric allowlist interceptors.
-const interceptorSrc = "server.go"
+const interceptorSrc = "server_fabric_allowlist.go"
 
 // methodsNamedInInterceptors returns the full method names referenced inside
 // the two fabric allowlist interceptor bodies.

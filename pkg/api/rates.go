@@ -325,7 +325,7 @@ func (h *RateHistory) Query(window time.Duration, iface string) RatesResponse {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 
-	useMinutes := window > time.Duration(RateSecondSamples)*time.Second
+	useMinutes := window > RateSecondSamples*time.Second
 	stepSec := 1
 	count := int(window / time.Second)
 	if useMinutes {

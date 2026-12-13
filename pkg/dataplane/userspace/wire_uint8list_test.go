@@ -69,6 +69,30 @@ func TestWireUint8ListUnmarshal(t *testing.T) {
 	}
 }
 
+func TestWireFixed12BytesJSON(t *testing.T) {
+	in := WireFixed12Bytes{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 255}
+	b, err := json.Marshal(in)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	const want = "[0,1,2,3,4,5,6,7,8,9,10,255]"
+	if string(b) != want {
+		t.Fatalf("marshal = %s, want %s", b, want)
+	}
+	var got WireFixed12Bytes
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got != in {
+		t.Fatalf("unmarshal = %v, want %v", got, in)
+	}
+	for _, bad := range []string{"[1,2,3]", "[0,0,0,0,0,0,0,0,0,0,0,256]", `"AAAAAAAAAAAAAAAA"`} {
+		if err := json.Unmarshal([]byte(bad), &got); err == nil {
+			t.Fatalf("expected error unmarshaling %s", bad)
+		}
+	}
+}
+
 // TestSnapshotWireStructsCarryNumericDSCP exercises the three real snapshot
 // structs end to end through the wire encoding.
 func TestSnapshotWireStructsCarryNumericDSCP(t *testing.T) {

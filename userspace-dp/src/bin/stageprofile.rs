@@ -677,7 +677,7 @@ mod tests {
     }
 
     #[test]
-    fn stageprofile_rejects_invalid_config_and_oversized_frames() {
+    fn stageprofile_rejects_invalid_config_and_oversized_pkts() {
         assert!(
             parse_args(["stageprofile".into(), "--config".into(), "bogus".into()]).is_err()
         );

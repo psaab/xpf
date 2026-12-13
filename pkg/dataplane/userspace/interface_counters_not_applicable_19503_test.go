@@ -138,6 +138,7 @@ func TestReadInterfaceCountersRealErrorsNotSentinel19503(t *testing.T) {
 		staleAt := time.Now().Add(-helperWedgeMinSpan - time.Second)
 		m.liveTrack.reset(1, staleAt, false)
 		m.liveTrack.noteAnsweredStatus(1, staleAt)
+		m.liveTrack.notePublishedStatus(1, staleAt)
 		for _, ifindex := range []int{2, 7, 99} {
 			got, err := m.ReadInterfaceCounters(ifindex)
 			if err == nil {
@@ -150,8 +151,13 @@ func TestReadInterfaceCountersRealErrorsNotSentinel19503(t *testing.T) {
 				t.Fatalf("ifindex %d: got %+v on stale helper status, want zero value", ifindex, got)
 			}
 		}
-		// Once a fresh status poll arrives, normal counters and sentinel resume.
+		// #19492: an answered-but-unapplied status poll must NOT clear staleness.
 		m.liveTrack.noteAnsweredStatus(1, time.Now())
+		if _, err := m.ReadInterfaceCounters(7); err == nil || errors.Is(err, dataplane.ErrInterfaceCountersNotApplicable) {
+			t.Fatalf("answered-but-unapplied status must keep stale error, got %v", err)
+		}
+		// Once a fresh status is published, normal counters and sentinel resume.
+		m.liveTrack.notePublishedStatus(1, time.Now())
 		if got, err := m.ReadInterfaceCounters(7); err != nil || got.RxPackets != 100 {
 			t.Fatalf("after fresh status: ReadInterfaceCounters(7) = %+v, %v; want RxPackets=100, nil", got, err)
 		}
