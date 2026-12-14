@@ -1082,3 +1082,37 @@ fn dpi_transport_only_tcp_and_udp_custom_rules_classify_19632() {
     assert_eq!(v_tcp_8080.app_id, 60120);
     assert!(v_tcp_8080.custom_match);
 }
+
+#[test]
+fn dpi_unknown_base_protocol_fails_closed_19633() {
+    let cat = DpiCatalog::from_snapshot(&DpiConfigSnapshot {
+        enabled: true,
+        custom_signatures: vec![
+            DpiCustomSignatureSnapshot {
+                app_id: 60130,
+                name: "bad-proto-only".to_string(),
+                base_protocol: "tlss".to_string(),
+                ..Default::default()
+            },
+            DpiCustomSignatureSnapshot {
+                app_id: 60131,
+                name: "bad-proto-with-port-and-host".to_string(),
+                base_protocol: "httpp".to_string(),
+                dst_port_low: 80,
+                dst_port_high: 80,
+                hostnames: vec!["api.example.com".to_string()],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+
+    let http = b"GET / HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+    let d_http = inspect_l4_payload(PROTO_TCP, 50000, 80, http);
+    let v_http = cat.resolve_verdict(&d_http, PROTO_TCP, 80, http);
+    // Unknown wire base_protocol must fail closed (fall through to built-in HTTP, never match 60131).
+    assert_ne!(v_http.app_id, 60130);
+    assert_ne!(v_http.app_id, 60131);
+    assert!(!v_http.custom_match);
+    assert_eq!(v_http.proto, L7Proto::Http);
+}

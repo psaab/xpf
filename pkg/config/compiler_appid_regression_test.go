@@ -81,4 +81,119 @@ func TestDuplicateNormalizedCustomAppNamesRejected19631(t *testing.T) {
 	if !foundWarn {
 		t.Fatalf("expected tolerant-load duplicate custom app warning, got %v", tolCfg.Warnings)
 	}
+
+	// Empty/whitespace custom app names must be rejected cleanly and never poison seenNorm.
+	emptyCfg := &AppIDConfig{
+		CustomApps: map[string]*AppIDCustomApp{
+			"   ": {Name: "   ", SNIs: []string{"blank.example.com"}},
+			"svc": {Name: "svc", SNIs: []string{"svc.example.com"}},
+		},
+	}
+	issues := validateAppIDConfigBlock(emptyCfg, map[string]bool{}, map[string]bool{})
+	foundEmpty := false
+	for _, iss := range issues {
+		if strings.Contains(iss, "non-empty name") {
+			foundEmpty = true
+			break
+		}
+	}
+	if !foundEmpty {
+		t.Fatalf("expected non-empty name issue for whitespace custom app, got %v", issues)
+	}
+}
+
+func TestCustomAppProtocolHintValidation19633(t *testing.T) {
+	// Unknown protocol alone and combined with hostname/port must be rejected.
+	for _, tc := range []struct {
+		name  string
+		lines []string
+	}{
+		{
+			name: "typo protocol alone",
+			lines: []string{
+				"set services application-identification application typo-only protocol tlss",
+			},
+		},
+		{
+			name: "typo protocol with hostname",
+			lines: []string{
+				"set services application-identification application typo-host protocol httpp",
+				"set services application-identification application typo-host hostname api.example.com",
+			},
+		},
+		{
+			name: "typo protocol with destination-port",
+			lines: []string{
+				"set services application-identification application typo-port protocol unknownproto",
+				"set services application-identification application typo-port destination-port 8443",
+			},
+		},
+		{
+			name: "doubly prefixed junos:junos:tls",
+			lines: []string{
+				"set services application-identification application dbl-colon protocol junos:junos:tls",
+			},
+		},
+		{
+			name: "doubly prefixed junos:junos-tls",
+			lines: []string{
+				"set services application-identification application dbl-mixed-1 protocol junos:junos-tls",
+			},
+		},
+		{
+			name: "doubly prefixed junos-junos:tls",
+			lines: []string{
+				"set services application-identification application dbl-mixed-2 protocol junos-junos:tls",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := buildTree(t, tc.lines)
+			if _, err := CompileConfig(tree); err == nil {
+				t.Fatalf("expected CompileConfig error for %s, got nil", tc.name)
+			} else if !strings.Contains(err.Error(), "not a supported L4/L7 protocol hint") {
+				t.Fatalf("unexpected error for %s: %v", tc.name, err)
+			}
+			tolCfg, err := CompileConfigLenient(tree)
+			if err != nil {
+				t.Fatalf("CompileConfigLenient(%s) unexpected err: %v", tc.name, err)
+			}
+			found := false
+			for _, w := range tolCfg.Warnings {
+				if strings.Contains(w, "not a supported L4/L7 protocol hint") {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("expected tolerant warning for %s, got %v", tc.name, tolCfg.Warnings)
+			}
+		})
+	}
+
+	// Every documented transport and L7 alias must pass strict compile.
+	validAliases := []string{
+		"tcp", "udp",
+		"tls", "ssl", "https", "junos:tls", "junos-tls", "JUNOS-TLS", "JUNOS:TLS",
+		"http", "junos:http",
+		"http2", "h2", "junos:http2",
+		"quic", "http3", "junos:quic",
+		"dns", "junos:dns",
+		"ssh", "junos:ssh",
+		"wireguard", "wg", "junos:wireguard",
+		"ntp", "junos:ntp",
+		"bgp", "junos:bgp",
+		"smtp", "junos:smtp",
+		"redis", "junos:redis",
+		"postgres", "postgresql", "junos:postgres",
+		"mysql", "junos:mysql",
+	}
+	for _, proto := range validAliases {
+		tree := buildTree(t, []string{
+			"set services application-identification application app-proto-ok protocol " + proto,
+		})
+		if _, err := CompileConfig(tree); err != nil {
+			t.Fatalf("valid protocol alias %q rejected: %v", proto, err)
+		}
+	}
 }

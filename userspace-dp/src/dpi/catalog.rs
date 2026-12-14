@@ -319,10 +319,15 @@ impl DpiCatalog {
                     host_patterns.push(parsed);
                 }
             }
+            // #19633: Fail closed on unknown non-empty base_protocol instead of
+            // dropping the protocol constraint and widening other criteria.
             let base_proto = if sig.base_protocol.is_empty() {
                 None
             } else {
-                L7Proto::from_name(&sig.base_protocol)
+                match L7Proto::from_name(&sig.base_protocol) {
+                    Some(p) => Some(p),
+                    None => continue,
+                }
             };
             let payload_prefix = decode_hex_prefix(&sig.payload_prefix_hex);
             cat.app_id_to_category.insert(sig.app_id, cat_id);

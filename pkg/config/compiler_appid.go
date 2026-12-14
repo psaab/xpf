@@ -55,6 +55,40 @@ var builtinL7DPIProtocolNames = map[string]bool{
 	"mysql": true, "junos:mysql": true,
 }
 
+var builtinL7DPIBareProtocolNames = map[string]bool{
+	"tls": true, "ssl": true, "https": true,
+	"http":  true,
+	"http2": true, "h2": true,
+	"quic": true, "http3": true,
+	"dns":       true,
+	"ssh":       true,
+	"wireguard": true, "wg": true,
+	"ntp":      true,
+	"bgp":      true,
+	"smtp":     true,
+	"redis":    true,
+	"postgres": true, "postgresql": true,
+	"mysql": true,
+}
+
+// isValidCustomAppProtocolHint reports whether raw is a supported custom
+// application protocol hint matching pkg/dataplane/userspace/dpi_builder.go
+// (`tcp`, `udp`) and userspace-dp/src/dpi/mod.rs (`L7Proto::from_name`) (#19633).
+// Strips at most one `junos:` or `junos-` prefix and matches bare protocol
+// names so doubly-prefixed tokens like `junos:junos:tls` are rejected.
+func isValidCustomAppProtocolHint(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if lower == "tcp" || lower == "udp" {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(lower, "junos:"); ok {
+		lower = rest
+	} else if rest, ok := strings.CutPrefix(lower, "junos-"); ok {
+		lower = rest
+	}
+	return builtinL7DPIBareProtocolNames[lower]
+}
+
 var builtinL7DPICategories = map[string]bool{
 	"any": true, "encrypted": true, "web": true, "infrastructure": true,
 	"remote-access": true, "vpn": true, "routing": true, "mail": true,
@@ -327,6 +361,10 @@ func validateAppIDConfigBlock(appCfg *AppIDConfig, customNames, customCats map[s
 	for _, name := range names {
 		app := appCfg.CustomApps[name]
 		lower := strings.ToLower(strings.TrimSpace(name))
+		if lower == "" {
+			issues = append(issues, fmt.Sprintf("services application-identification application %q must have a non-empty name", name))
+			continue
+		}
 		if builtinL7DPIProtocolNames[lower] {
 			issues = append(issues, fmt.Sprintf("services application-identification application %q collides with built-in L7 protocol name", name))
 		}
@@ -347,6 +385,9 @@ func validateAppIDConfigBlock(appCfg *AppIDConfig, customNames, customCats map[s
 		}
 		if cat := strings.ToLower(strings.TrimSpace(app.Category)); cat != "" {
 			customCats[cat] = true
+		}
+		if app.Protocol != "" && !isValidCustomAppProtocolHint(app.Protocol) {
+			issues = append(issues, fmt.Sprintf("services application-identification application %q protocol %q is not a supported L4/L7 protocol hint", name, app.Protocol))
 		}
 		if app.DestinationPort < 0 || app.DestinationPort > 65535 {
 			issues = append(issues, fmt.Sprintf("services application-identification application %q destination-port %d out of range (1..65535)", name, app.DestinationPort))

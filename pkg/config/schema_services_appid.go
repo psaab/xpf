@@ -52,7 +52,7 @@ func servicesAppIDSchemaChildren() map[string]*schemaNode {
 					children:    nil,
 				},
 				"protocol": {
-					desc:        "Optional L4/L7 protocol hint (tcp, udp, tls, http, http2, quic, dns, ssh, wireguard)",
+					desc:        "Optional L4/L7 protocol hint (tcp, udp, tls, http, http2, quic, dns, ssh, wireguard, ntp, bgp, smtp, redis, postgres, mysql)",
 					args:        1,
 					placeholder: "<protocol>",
 					children:    nil,
