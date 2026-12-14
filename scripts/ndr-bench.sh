@@ -132,7 +132,7 @@ while [ $# -gt 0 ]; do
 		*)     shift ;;
 	esac
 done
-echo "${size} ${pps}" > "$state_dir/probe"
+echo "${size} ${pps}" > "$state_dir/probe.tmp" && mv "$state_dir/probe.tmp" "$state_dir/probe"
 gen_ceil=1200000
 secs=1
 sent=$(awk -v p="$pps" -v c="$gen_ceil" -v s="$secs" 'BEGIN{printf "%.0f", (p<c?p:c)*s}')
@@ -149,10 +149,11 @@ while [ $# -gt 0 ]; do
 		*) shift ;;
 	esac
 done
-for _ in $(seq 1 40); do
+for _ in $(seq 1 250); do
 	[ -f "$state_dir/probe" ] && break
 	sleep 0.02
 done
+[ -f "$state_dir/probe" ] || { echo "sink stub timed out waiting for probe" >&2; exit 1; }
 read -r size pps < "$state_dir/probe"
 rm -f "$state_dir/probe"
 if [ "$blackhole" -eq 1 ]; then
@@ -325,9 +326,10 @@ EOF
 exit 42
 EOF
 	chmod +x "$tmp/crash_gen.sh"
+	mkdir -p "$tmp/t6"
 	set +e
 	"$self" \
-		--sink "$tmp/sink.sh $tmp -json" \
+		--sink "$tmp/sink.sh $tmp/t6 -json" \
 		--gen  "$tmp/crash_gen.sh -pps {PPS} -json" \
 		--profiles "64" \
 		--targets "0" \
@@ -355,7 +357,7 @@ while [ $# -gt 0 ]; do
 		*)    shift ;;
 	esac
 done
-echo "64 ${pps}" > "$state_dir/probe"
+echo "64 ${pps}" > "$state_dir/probe.tmp" && mv "$state_dir/probe.tmp" "$state_dir/probe"
 printf '{"size":"64","sentPackets":%s,"seconds":1}\n' "$pps"
 EOF
 	chmod +x "$tmp/fixed64_gen.sh"
@@ -446,10 +448,11 @@ EOF
 #!/usr/bin/env bash
 state_dir=$1; shift
 drop=$1; shift
-for _ in $(seq 1 40); do
+for _ in $(seq 1 250); do
 	[ -f "$state_dir/probe" ] && break
 	sleep 0.02
 done
+[ -f "$state_dir/probe" ] || { echo "sink stub timed out waiting for probe" >&2; exit 1; }
 read -r _size pps < "$state_dir/probe"
 rm -f "$state_dir/probe"
 valid=$((pps - drop))
@@ -548,6 +551,92 @@ EOF
 		fail=1
 	fi
 
+	# Test 10 (#19790 / ND04): requested setpoint vs achieved rate separation.
+	cat >"$tmp/shortfall_gen.sh" <<'EOF'
+#!/usr/bin/env bash
+state_dir=$1; shift
+seq_file=$1; shift
+pps=0
+while [ $# -gt 0 ]; do
+	case $1 in
+		-pps) pps=$2; shift 2 ;;
+		*)    shift ;;
+	esac
+done
+idx=0
+[ -f "$state_dir/call_idx" ] && idx=$(cat "$state_dir/call_idx")
+idx=$((idx + 1))
+echo "$idx" > "$state_dir/call_idx"
+sent=$(sed -n "${idx}p" "$seq_file")
+[ -n "$sent" ] || sent=$pps
+echo "64 ${sent}" > "$state_dir/probe.tmp" && mv "$state_dir/probe.tmp" "$state_dir/probe"
+printf '{"size":"64","sentPackets":%s,"seconds":1}\n' "$sent"
+EOF
+	chmod +x "$tmp/shortfall_gen.sh"
+
+	# 10a: 951/1000 within 5% gen-tolerance -> requested=1000, achieved=951, rate_pps=951.
+	printf '951\n' > "$tmp/seq10a.txt"
+	rm -f "$tmp/call_idx"
+	"$self" \
+		--sink "$tmp/pdr_loss_sink.sh $tmp 0 -json" \
+		--gen  "$tmp/shortfall_gen.sh $tmp $tmp/seq10a.txt -pps {PPS} -json" \
+		--profiles "64" \
+		--targets "0" \
+		--max 1000 \
+		--max-iterations 1 \
+		--settle 0 \
+		--json-out "$tmp/out10a.json" \
+		--md-out "$tmp/out10a.md" \
+		--quiet
+	if jq -e '.results[0] | .requested_rate_pps == 1000 and .achieved_rate_pps == 951 and .rate_pps == 951' "$tmp/out10a.json" >/dev/null \
+		&& grep -q "| 1000 | 951 |" "$tmp/out10a.md"; then
+		printf "PASS  %-42s req=1000 achieved=951\n" "ND04 shortfall exposes req vs achieved"
+	else
+		echo "FAIL  ND04 shortfall misreported requested as achieved" >&2
+		fail=1
+	fi
+
+	# 10b: --repeat 3 with 980, 951, 990 reports conservative min achieved=951.
+	printf '980\n951\n990\n' > "$tmp/seq10b.txt"
+	rm -f "$tmp/call_idx"
+	"$self" \
+		--sink "$tmp/pdr_loss_sink.sh $tmp 0 -json" \
+		--gen  "$tmp/shortfall_gen.sh $tmp $tmp/seq10b.txt -pps {PPS} -json" \
+		--profiles "64" \
+		--targets "0" \
+		--max 1000 \
+		--max-iterations 1 \
+		--repeat 3 \
+		--settle 0 \
+		--json-out "$tmp/out10b.json" \
+		--quiet
+	if jq -e '.results[0] | .requested_rate_pps == 1000 and .achieved_rate_pps == 951 and .rate_pps == 951' "$tmp/out10b.json" >/dev/null; then
+		printf "PASS  %-42s req=1000 min_achieved=951\n" "ND04 repeat uses conservative achieved"
+	else
+		echo "FAIL  ND04 repeat did not use conservative min achieved" >&2
+		fail=1
+	fi
+
+	# 10c: Full-rate control (1000/1000) reports 1000 for both.
+	printf '1000\n' > "$tmp/seq10c.txt"
+	rm -f "$tmp/call_idx"
+	"$self" \
+		--sink "$tmp/pdr_loss_sink.sh $tmp 0 -json" \
+		--gen  "$tmp/shortfall_gen.sh $tmp $tmp/seq10c.txt -pps {PPS} -json" \
+		--profiles "64" \
+		--targets "0" \
+		--max 1000 \
+		--max-iterations 1 \
+		--settle 0 \
+		--json-out "$tmp/out10c.json" \
+		--quiet
+	if jq -e '.results[0] | .requested_rate_pps == 1000 and .achieved_rate_pps == 1000 and .rate_pps == 1000' "$tmp/out10c.json" >/dev/null; then
+		printf "PASS  %-42s req=1000 achieved=1000\n" "ND04 full-rate control matches both"
+	else
+		echo "FAIL  ND04 full-rate control failed" >&2
+		fail=1
+	fi
+
 	if [ "$fail" -eq 0 ]; then
 		echo "ndr-bench selftest: ALL CHECKS PASSED"
 	else
@@ -582,11 +671,19 @@ if [ "${#PROFILE_ARR[@]}" -gt 1 ] && [[ $GEN_CMD != *"{SIZE}"* ]]; then
 fi
 
 TMP=$(mktemp -d)
-cleanup() {
+stop_active_sink() {
 	if [ -n "${ACTIVE_SINK_PID:-}" ]; then
+		if command -v pkill >/dev/null 2>&1; then
+			pkill -TERM -P "$ACTIVE_SINK_PID" 2>/dev/null || true
+		fi
 		kill "$ACTIVE_SINK_PID" 2>/dev/null || true
 		wait "$ACTIVE_SINK_PID" 2>/dev/null || true
+		ACTIVE_SINK_PID=""
 	fi
+}
+
+cleanup() {
+	stop_active_sink
 	rm -rf "$TMP"
 }
 trap cleanup EXIT INT TERM
@@ -620,11 +717,9 @@ RATE_OUT=""
 	fi
 
 	if ! eval "$gen" >"$TMP/gen.json" 2>"$TMP/gen.err"; then
-		kill "$ACTIVE_SINK_PID" 2>/dev/null || true
-		wait "$ACTIVE_SINK_PID" 2>/dev/null || true
-		ACTIVE_SINK_PID=""
-PROBE_OUT=""
-RATE_OUT=""
+		stop_active_sink
+		PROBE_OUT=""
+		RATE_OUT=""
 		cat "$TMP/gen.err" >&2
 		die "generator failed at ${pps} pps"
 	fi
@@ -684,7 +779,7 @@ RATE_OUT=""
 
 run_search() {
 	local profile=$1 tol=$2
-	local lo=$LO_INIT hi=$HI_INIT best=0
+	local lo=$LO_INIT hi=$HI_INIT best_req=0 best_ach=0
 	local gen_bound=false ceiling_met=false lossless_ceiling=false floor_failed=false
 	local has_passing_probe=false converged=false stop_reason=""
 	local iter=0
@@ -696,12 +791,15 @@ run_search() {
 		local rate=$1 cur_iter=$2
 		local worst="clean" t
 		local verdict lossPct achieved sent valid loss corrupt reorder p50 p99 p999
-		local rep_ach=0 rep_p50=0 rep_p99=0 rep_p999=0 rep_loss="-1" rep_zero_loss=1
+		local rep_ach=0 rep_min_ach="" rep_p50=0 rep_p99=0 rep_p999=0 rep_loss="-1" rep_zero_loss=1
 		for ((t = 1; t <= REPEAT; t++)); do
 			probe_once "$profile" "$tol" "$rate"
 			read -r verdict lossPct achieved sent valid loss corrupt reorder p50 p99 p999 <<<"$PROBE_OUT"
 			if [ "$loss" != "0" ] || [ "$corrupt" != "0" ]; then
 				rep_zero_loss=0
+			fi
+			if [ -z "$rep_min_ach" ] || [ "$achieved" -lt "$rep_min_ach" ]; then
+				rep_min_ach=$achieved
 			fi
 			log "$(printf "  [profile=%-4s tol=%-5s iter=%2d] %9d pps trial %d/%d got=%-9s valid=%-9s loss=%-7s (%7.4f%%) p99=%sns [%s]" \
 				"$profile" "$tol" "$cur_iter" "$rate" "$t" "$REPEAT" "$achieved" "$valid" "$loss" "$lossPct" "$p99" "$verdict")"
@@ -742,6 +840,9 @@ run_search() {
 				rep_ach=$achieved; rep_p50=$p50; rep_p99=$p99; rep_p999=$p999; rep_loss=$lossPct
 			fi
 		done
+		if [ "$worst" = "clean" ] && [ -n "$rep_min_ach" ]; then
+			rep_ach=$rep_min_ach
+		fi
 		RATE_OUT="$worst $rep_ach $rep_p50 $rep_p99 $rep_p999 $rep_loss $rep_zero_loss"
 	}
 
@@ -753,7 +854,8 @@ run_search() {
 		run_rate "$lo" "$iter"
 		read -r verdict achieved p50 p99 p999 loss_pct zero_loss <<<"$RATE_OUT"
 		if [ "$verdict" = "clean" ]; then
-			best=$lo
+			best_req=$lo
+			best_ach=$achieved
 			has_passing_probe=true
 			best_p50=$p50; best_p99=$p99; best_p999=$p999; best_loss_pct=$loss_pct
 		else
@@ -769,7 +871,8 @@ run_search() {
 		read -r verdict achieved p50 p99 p999 loss_pct zero_loss <<<"$RATE_OUT"
 		case $verdict in
 			clean)
-				best=$hi
+				best_req=$hi
+				best_ach=$achieved
 				lo=$hi
 				has_passing_probe=true
 				ceiling_met=true
@@ -806,7 +909,8 @@ run_search() {
 			case $verdict in
 				clean)
 					lo=$mid
-					best=$mid
+					best_req=$mid
+					best_ach=$achieved
 					has_passing_probe=true
 					best_p50=$p50; best_p99=$p99; best_p999=$p999; best_loss_pct=$loss_pct
 					;;
@@ -850,13 +954,16 @@ run_search() {
 		stop_reason="no-passing-rate"
 	fi
 
-	local mpps
-	mpps=$(awk -v b="$best" 'BEGIN{printf "%.6f", b/1e6}')
+	local mpps req_mpps
+	mpps=$(awk -v b="$best_ach" 'BEGIN{printf "%.6f", b/1e6}')
+	req_mpps=$(awk -v b="$best_req" 'BEGIN{printf "%.6f", b/1e6}')
 	jq -n \
 		--arg profile "$profile" \
 		--argjson tol "$tol" \
-		--argjson rate "$best" \
+		--argjson rate "$best_ach" \
 		--argjson mpps "$mpps" \
+		--argjson req_rate "$best_req" \
+		--argjson req_mpps "$req_mpps" \
 		--argjson iters "$iter" \
 		--argjson gen_bound "$gen_bound" \
 		--argjson ceiling_met "$ceiling_met" \
@@ -878,6 +985,9 @@ run_search() {
 			metric: (if $tol == 0 then "NDR" else "PDR" end),
 			rate_pps: $rate,
 			rate_mpps: $mpps,
+			achieved_rate_pps: $rate,
+			requested_rate_pps: $req_rate,
+			requested_rate_mpps: $req_mpps,
 			iterations: $iters,
 			generator_bound: $gen_bound,
 			ceiling_met: $ceiling_met,
@@ -925,14 +1035,15 @@ SUMMARY_MD="$TMP/summary.md"
 {
 	echo "# xpf RFC 2544 NDR / PDR Summary"
 	echo ""
-	echo "| Profile | Metric | Loss Tol (%) | Rate (pps) | Rate (Mpps) | Iters | p50 (ns) | p99 (ns) | p99.9 (ns) | Status |"
-	echo "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |"
+	echo "| Profile | Metric | Loss Tol (%) | Req (pps) | Achieved (pps) | Achieved (Mpps) | Iters | p50 (ns) | p99 (ns) | p99.9 (ns) | Status |"
+	echo "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |"
 	jq -r '.results[] |
 		[
 			.profile,
 			.metric,
 			(.tolerance_pct | tostring),
-			(.rate_pps | tostring),
+			(.requested_rate_pps | tostring),
+			(.achieved_rate_pps | tostring),
 			(.rate_mpps | tostring),
 			(.iterations | tostring),
 			(.latency_p50_ns | tostring),
