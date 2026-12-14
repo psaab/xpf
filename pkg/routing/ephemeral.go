@@ -237,8 +237,15 @@ type EphemeralRIB struct {
 	sources map[string]*ephSourceState
 	// byKey indexes all candidates for a (tableID, prefix) by source name.
 	byKey map[ephRouteKey]map[string]*EphemeralRouteCandidate
-	// winners holds the currently programmed FIB winner per (tableID, prefix).
+	// winners holds the currently confirmed active FIB winner per (tableID, prefix).
 	winners map[ephRouteKey]EphemeralRouteCandidate
+	// programmed holds the exact route currently confirmed installed in the
+	// FIB/applier per (tableID, prefix). Updated op-by-op only as individual
+	// applier calls succeed (#19594).
+	programmed map[ephRouteKey]EphemeralRouteCandidate
+	// dirty records keys whose programmed FIB state diverges from desired RIB
+	// state due to a failed rollback compensation or expiry reconciliation.
+	dirty map[ephRouteKey]*ephRepairEntry
 
 	closed   bool
 	stopCh   chan struct{}
@@ -288,6 +295,8 @@ func NewEphemeralRIB(opts EphemeralRIBOptions) *EphemeralRIB {
 		sources:       make(map[string]*ephSourceState),
 		byKey:         make(map[ephRouteKey]map[string]*EphemeralRouteCandidate),
 		winners:       make(map[ephRouteKey]EphemeralRouteCandidate),
+		programmed:    make(map[ephRouteKey]EphemeralRouteCandidate),
+		dirty:         make(map[ephRouteKey]*ephRepairEntry),
 	}
 }
 
@@ -412,13 +421,13 @@ func (r *EphemeralRIB) Close() {
 
 	r.mu.Lock()
 	var ops []EphemeralFIBOp
-	keys := make([]ephRouteKey, 0, len(r.winners))
-	for k := range r.winners {
+	keys := make([]ephRouteKey, 0, len(r.programmed))
+	for k := range r.programmed {
 		keys = append(keys, k)
 	}
 	sortRouteKeys(keys)
 	for _, k := range keys {
-		w := r.winners[k]
+		w := cloneCandidate(r.programmed[k])
 		w.Active = false
 		ops = append(ops, EphemeralFIBOp{
 			Kind:    EphemeralOpWithdraw,
@@ -430,6 +439,8 @@ func (r *EphemeralRIB) Close() {
 	r.sources = make(map[string]*ephSourceState)
 	r.byKey = make(map[ephRouteKey]map[string]*EphemeralRouteCandidate)
 	r.winners = make(map[ephRouteKey]EphemeralRouteCandidate)
+	r.programmed = make(map[ephRouteKey]EphemeralRouteCandidate)
+	r.dirty = make(map[ephRouteKey]*ephRepairEntry)
 	applier := r.applier
 	onChange := r.onChange
 	r.mu.Unlock()
@@ -582,18 +593,12 @@ func (r *EphemeralRIB) RegisterSource(name string, preference int, ttl time.Dura
 			}
 		}
 	}
-	ops := r.reconcileKeysLocked(touched)
 	snap := sourceSnapshotLocked(s)
-	applier := r.applier
 	onChange := r.onChange
 	r.mu.Unlock()
 
-	if err := applyFIBOps(applier, ops); err != nil {
-		if rollback != nil {
-			r.mu.Lock()
-			r.restoreLocked(*rollback)
-			r.mu.Unlock()
-		}
+	ops, err := r.executeTransaction(name, touched, rollback, now)
+	if err != nil {
 		return EphemeralSource{}, err
 	}
 
@@ -627,17 +632,13 @@ func (r *EphemeralRIB) UnregisterSource(name string) (int, error) {
 		rs := r.snapshotLocked()
 		rollback = &rs
 	}
-	count, ops := r.removeSourceLocked(name, s)
-	applier := r.applier
+	now := r.nowFn()
+	count, touched := r.removeSourceKeysLocked(name, s)
 	onChange := r.onChange
 	r.mu.Unlock()
 
-	if err := applyFIBOps(applier, ops); err != nil {
-		if rollback != nil {
-			r.mu.Lock()
-			r.restoreLocked(*rollback)
-			r.mu.Unlock()
-		}
+	ops, err := r.executeTransaction(name, touched, rollback, now)
+	if err != nil {
 		return 0, err
 	}
 	if onChange != nil && len(ops) > 0 {
@@ -739,11 +740,17 @@ func (r *EphemeralRIB) applyRoutes(source string, routes []EphemeralRoute, syncA
 	for k := range touchedSet {
 		touched = append(touched, k)
 	}
-	ops := r.reconcileKeysLocked(touched)
 	summary := EphemeralApplySummary{
 		Source:     source,
 		RouteCount: len(s.routes),
 		ExpiresAt:  s.expiresAt,
+	}
+	onChange := r.onChange
+	r.mu.Unlock()
+
+	ops, err := r.executeTransaction(source, touched, rollback, now)
+	if err != nil {
+		return EphemeralApplySummary{}, err
 	}
 	for _, op := range ops {
 		if op.Kind == EphemeralOpInstall {
@@ -751,18 +758,6 @@ func (r *EphemeralRIB) applyRoutes(source string, routes []EphemeralRoute, syncA
 		} else {
 			summary.Withdrawn++
 		}
-	}
-	applier := r.applier
-	onChange := r.onChange
-	r.mu.Unlock()
-
-	if err := applyFIBOps(applier, ops); err != nil {
-		if rollback != nil {
-			r.mu.Lock()
-			r.restoreLocked(*rollback)
-			r.mu.Unlock()
-		}
-		return EphemeralApplySummary{}, err
 	}
 	if onChange != nil && len(ops) > 0 {
 		onChange(source, ops)
@@ -807,7 +802,7 @@ func (r *EphemeralRIB) DeleteRoute(source, table string, prefix netip.Prefix) er
 	s.updatedAt = now
 	s.expiresAt = now.Add(s.ttl)
 
-	var ops []EphemeralFIBOp
+	var touched []ephRouteKey
 	if _, existed := s.routes[key]; existed {
 		delete(s.routes, key)
 		if m := r.byKey[key]; m != nil {
@@ -816,18 +811,13 @@ func (r *EphemeralRIB) DeleteRoute(source, table string, prefix netip.Prefix) er
 				delete(r.byKey, key)
 			}
 		}
-		ops = r.reconcileKeysLocked([]ephRouteKey{key})
+		touched = []ephRouteKey{key}
 	}
-	applier := r.applier
 	onChange := r.onChange
 	r.mu.Unlock()
 
-	if err := applyFIBOps(applier, ops); err != nil {
-		if rollback != nil {
-			r.mu.Lock()
-			r.restoreLocked(*rollback)
-			r.mu.Unlock()
-		}
+	ops, err := r.executeTransaction(source, touched, rollback, now)
+	if err != nil {
 		return err
 	}
 	if onChange != nil && len(ops) > 0 {
@@ -841,8 +831,9 @@ func (r *EphemeralRIB) DeleteRoute(source, table string, prefix netip.Prefix) er
 // sorted names of expired sources.
 func (r *EphemeralRIB) ExpireNow(now time.Time) []string {
 	type expiredBatch struct {
-		source string
-		ops    []EphemeralFIBOp
+		source  string
+		touched []ephRouteKey
+		ops     []EphemeralFIBOp
 	}
 
 	r.applyMu.Lock()
@@ -866,15 +857,28 @@ func (r *EphemeralRIB) ExpireNow(now time.Time) []string {
 		if s == nil {
 			continue
 		}
-		_, ops := r.removeSourceLocked(name, s)
-		batches = append(batches, expiredBatch{source: name, ops: ops})
+		_, touched := r.removeSourceKeysLocked(name, s)
+		sortRouteKeys(touched)
+		var ops []EphemeralFIBOp
+		for _, k := range touched {
+			prog, hasProg := r.programmed[k]
+			ops = append(ops, computeKeyDelta(prog, hasProg, r.desiredBestLocked(k))...)
+		}
+		batches = append(batches, expiredBatch{source: name, touched: touched, ops: ops})
 	}
 	applier := r.applier
 	onChange := r.onChange
 	r.mu.Unlock()
 
 	for _, b := range batches {
-		_ = applyFIBOps(applier, b.ops)
+		for _, op := range b.ops {
+			_ = r.applyOpUpdateProgrammed(applier, op)
+		}
+		r.mu.Lock()
+		for _, k := range b.touched {
+			r.syncKeyActiveLocked(k)
+		}
+		r.mu.Unlock()
 		if onChange != nil && len(b.ops) > 0 {
 			onChange(b.source, b.ops)
 		}
@@ -1041,7 +1045,7 @@ func (r *EphemeralRIB) validateRouteLocked(source string, sourcePref int, rt Eph
 	return cand, ephRouteKey{tableID: tableID, prefix: pfx}, nil
 }
 
-func (r *EphemeralRIB) removeSourceLocked(name string, s *ephSourceState) (int, []EphemeralFIBOp) {
+func (r *EphemeralRIB) removeSourceKeysLocked(name string, s *ephSourceState) (int, []ephRouteKey) {
 	delete(r.sources, name)
 	count := len(s.routes)
 	touched := make([]ephRouteKey, 0, count)
@@ -1054,7 +1058,7 @@ func (r *EphemeralRIB) removeSourceLocked(name string, s *ephSourceState) (int, 
 		}
 		touched = append(touched, k)
 	}
-	return count, r.reconcileKeysLocked(touched)
+	return count, touched
 }
 
 func sortRouteKeys(keys []ephRouteKey) {
@@ -1064,65 +1068,6 @@ func sortRouteKeys(keys []ephRouteKey) {
 		}
 		return keys[i].prefix.String() < keys[j].prefix.String()
 	})
-}
-
-func (r *EphemeralRIB) reconcileKeysLocked(keys []ephRouteKey) []EphemeralFIBOp {
-	if len(keys) == 0 {
-		return nil
-	}
-	sortRouteKeys(keys)
-
-	var ops []EphemeralFIBOp
-	for _, k := range keys {
-		cands := r.byKey[k]
-		if len(cands) == 0 {
-			if prev, had := r.winners[k]; had {
-				delete(r.winners, k)
-				prev.Active = false
-				ops = append(ops, EphemeralFIBOp{
-					Kind:    EphemeralOpWithdraw,
-					Table:   prev.Table,
-					TableID: prev.TableID,
-					Route:   prev,
-				})
-			}
-			continue
-		}
-
-		var best *EphemeralRouteCandidate
-		for _, c := range cands {
-			c.Active = false
-			if best == nil || candidateBeats(c, best) {
-				best = c
-			}
-		}
-		best.Active = true
-		bestCopy := cloneCandidate(*best)
-
-		prev, had := r.winners[k]
-		if !had || !candidatesFIBEqual(prev, bestCopy) {
-			// If the kernel route priority changed, explicitly withdraw the old
-			// priority route before installing the new one so Linux does not keep
-			// two parallel routes at distinct priorities for the same prefix.
-			if had && EphemeralRoutePriority(prev.Preference, prev.Metric) != EphemeralRoutePriority(bestCopy.Preference, bestCopy.Metric) {
-				prev.Active = false
-				ops = append(ops, EphemeralFIBOp{
-					Kind:    EphemeralOpWithdraw,
-					Table:   prev.Table,
-					TableID: prev.TableID,
-					Route:   prev,
-				})
-			}
-			r.winners[k] = bestCopy
-			ops = append(ops, EphemeralFIBOp{
-				Kind:    EphemeralOpInstall,
-				Table:   bestCopy.Table,
-				TableID: bestCopy.TableID,
-				Route:   bestCopy,
-			})
-		}
-	}
-	return ops
 }
 
 func candidateBeats(a, b *EphemeralRouteCandidate) bool {
