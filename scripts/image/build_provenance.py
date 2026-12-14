@@ -14,9 +14,10 @@ class ProvenanceError(RuntimeError):
     """Build inputs cannot be safely attested under the current Go flags."""
 
 
-# Make's Go build inputs. Keep these package paths in lockstep with `build` and
-# `build-ctl`; `source_tree_dirty` asks Go for their actual transitive sources.
-GO_BUILD_TARGETS = ("./cmd/xpfd", "./cmd/cli")
+# Make's packaged Go build inputs. Keep these package paths in lockstep with
+# `build`, `build-ctl`, and `build-cni` (invoked by debian/rules);
+# `source_tree_dirty` asks Go for their actual transitive sources (#19677).
+GO_BUILD_TARGETS = ("./cmd/xpfd", "./cmd/cli", "./cmd/xpf-cni")
 
 # These GOFLAGS can redirect the source/module/compiler input away from files
 # the repository probe can attest. Refuse them rather than sign a false-clean
@@ -136,7 +137,7 @@ def _warn_scan_failure(command, result):
 
 
 def _compiled_sources(root):
-    """Return repo-relative files consumed by the two Makefile Go builds."""
+    """Return repo-relative files consumed by the packaged Makefile Go builds."""
     try:
         result = subprocess.run(
             ["go", "list", "-deps", "-compiled", "-json", *GO_BUILD_TARGETS],
@@ -240,7 +241,7 @@ def source_tree_dirty(root):
 
     Tracked changes are compared with HEAD so staged-only edits are included.
     Untracked files are considered only in build-input roots. Go's package
-    graph enumerates the exact compiled inputs of Make's two Go build targets;
+    graph enumerates the exact compiled inputs of Make's packaged Go targets;
     ignored files in that set are checked directly, covering info-exclude and
     global-ignore rules without marking ignored files in unused packages.
     Git/Go enumeration warnings fail closed as dirty. No subprocess timeout is

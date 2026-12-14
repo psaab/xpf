@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import shutil
 import sys
@@ -30,6 +31,7 @@ class BuildProvenanceTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         (self.root / "cmd/xpfd").mkdir(parents=True)
         (self.root / "cmd/cli").mkdir(parents=True)
+        (self.root / "cmd/xpf-cni").mkdir(parents=True)
         (self.root / "pkg/dataplane").mkdir(parents=True)
         (self.root / "scripts/image").mkdir(parents=True)
         (self.root / "docs").mkdir()
@@ -48,10 +50,17 @@ class BuildProvenanceTests(unittest.TestCase):
         (self.root / "cmd/cli/main.go").write_text(
             'package main\nimport "fmt"\nvar injected = "clean"\n'
             'func main() { fmt.Print(injected) }\n')
+        (self.root / "cmd/xpf-cni/main.go").write_text(
+            'package main\nimport "fmt"\nvar cniTag = "clean"\n'
+            'func main() { fmt.Print(cniTag) }\n')
         (self.root / "scripts/image/build_provenance.py").write_bytes(
             (_HERE / "build_provenance.py").read_bytes())
         (self.root / "scripts/image/validate-build-metadata.py").write_bytes(
             (_HERE / "validate-build-metadata.py").read_bytes())
+        (self.root / "scripts/check-changelog-18178.sh").write_bytes(
+            (_REPO / "scripts/check-changelog-18178.sh").read_bytes())
+        (self.root / "debian/changelog").write_bytes(
+            (_REPO / "debian/changelog").read_bytes())
         makefile = (_REPO / "Makefile").read_text(encoding="utf-8")
         makefile += (
             "\n.PHONY: provenance-test-dirty\n"
@@ -667,6 +676,71 @@ class BuildProvenanceTests(unittest.TestCase):
         self.assertIn("does not match current build provenance",
                       str(caught.exception))
         self.assertIn(".dirty", str(caught.exception))
+
+    def test_ignored_compiled_cni_go_input_is_dirty_19677(self):
+        # An ignored Go file compiled exclusively into ./cmd/xpf-cni must mark
+        # package and bake provenance dirty, while unrelated ignored Go files
+        # outside the compiled build graphs remain clean.
+        cni_override = self.root / "cmd/xpf-cni/local_cni_override.go"
+        cni_override.write_text('package main\nfunc init() { cniTag = "ignored-19677" }\n')
+        exclude = self.root / ".git/info/exclude"
+        with exclude.open("a") as rules:
+            rules.write("/cmd/xpf-cni/local_cni_override.go\n/cmd/unused/\n")
+        self.assertIn(
+            "local_cni_override.go",
+            self.git("check-ignore", "-v", "cmd/xpf-cni/local_cni_override.go").stdout,
+        )
+        cni_bin = self.root.parent / f"{self.root.name}-xpf-cni"
+        self.addCleanup(cni_bin.unlink, missing_ok=True)
+        build = subprocess.run(
+            ["go", "build", "-o", str(cni_bin), "./cmd/xpf-cni"],
+            cwd=self.root, env=self.probe_env(), capture_output=True, text=True,
+        )
+        self.assertEqual(build.returncode, 0, build.stderr)
+        ran = subprocess.run(
+            [str(cni_bin)], capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(ran.stdout, "ignored-19677")
+        self.assert_dirty_parity(True)
+
+        # Remove CNI ignored file; unrelated ignored Go source must stay clean.
+        cni_override.unlink()
+        unused_dir = self.root / "cmd/unused"
+        unused_dir.mkdir(parents=True, exist_ok=True)
+        (unused_dir / "ignored.go").write_text("package main\nfunc main() {}\n")
+        self.assert_dirty_parity(False)
+
+    def test_go_build_targets_match_packaged_go_targets_19677(self):
+        # Pin GO_BUILD_TARGETS against every Go package built in debian/rules
+        # override_dh_auto_build via Makefile so packaged Go binaries never drift.
+        rules_text = (_REPO / "debian/rules").read_text(encoding="utf-8")
+        m = re.search(
+            r"^override_dh_auto_build:\n((?:\t.*\n)+)", rules_text, flags=re.M
+        )
+        self.assertIsNotNone(m, "override_dh_auto_build recipe not found")
+        make_line = re.search(r"^\t\$\(MAKE\)\s+(.+)$", m.group(1), flags=re.M)
+        self.assertIsNotNone(make_line, "$(MAKE) build line not found in debian/rules")
+        make_targets = make_line.group(1).split()
+
+        makefile_text = (_REPO / "Makefile").read_text(encoding="utf-8")
+        packaged_go_pkgs = set()
+        for target in make_targets:
+            tm = re.search(
+                rf"^{re.escape(target)}:[ \t]*[^\n]*\n((?:\t.*\n)+)",
+                makefile_text,
+                flags=re.M,
+            )
+            if not tm:
+                continue
+            for pkg in re.findall(r"\$\(GO\)\s+build\b[^\n]*?\s(\./cmd/\S+)", tm.group(1)):
+                packaged_go_pkgs.add(pkg)
+
+        self.assertEqual(
+            set(bake.build_provenance.GO_BUILD_TARGETS),
+            packaged_go_pkgs,
+            f"GO_BUILD_TARGETS {bake.build_provenance.GO_BUILD_TARGETS} drifted from "
+            f"debian/rules packaged Go targets {sorted(packaged_go_pkgs)}",
+        )
 
 
 if __name__ == "__main__":
