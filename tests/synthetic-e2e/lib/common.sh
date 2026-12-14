@@ -27,6 +27,9 @@ require_root_netns() {
 	if [ "$(id -u)" -ne 0 ]; then
 		skip "requires root/CAP_NET_ADMIN for netns+veth"
 	fi
+	if [ "${XPF_SYNTHETIC_E2E_ISOLATED:-0}" != "1" ]; then
+		fail "refusing live netns execution outside runlab.sh unshare isolation"
+	fi
 	command -v ip >/dev/null 2>&1 || skip "iproute2 (ip) not installed"
 	command -v python3 >/dev/null 2>&1 || skip "python3 not installed"
 }

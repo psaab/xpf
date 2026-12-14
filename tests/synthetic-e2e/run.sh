@@ -88,6 +88,37 @@ EOF
 		trap - EXIT
 		echo "PASS  make clean scopes deletion strictly to xpf-e2e-* namespaces"
 
+		# Verify runlab.sh fails closed when root lacks unshare (never runs scenario).
+		tmp_iso=$(mktemp -d)
+		trap 'rm -rf "$tmp_iso"' EXIT
+		mkdir -p "$tmp_iso/lib" "$tmp_iso/99-dummy" "$tmp_iso/bin"
+		cp "$HERE/lib/runlab.sh" "$tmp_iso/lib/runlab.sh"
+		cat >"$tmp_iso/99-dummy/run.sh" <<EOF
+#!/usr/bin/env bash
+touch "$tmp_iso/ran"
+EOF
+		chmod +x "$tmp_iso/99-dummy/run.sh"
+		printf '#!/usr/bin/env bash\necho 0\n' >"$tmp_iso/bin/id"
+		chmod +x "$tmp_iso/bin/id"
+		for tool in bash dirname timeout; do
+			ln -sf "$(command -v "$tool")" "$tmp_iso/bin/$tool"
+		done
+		set +e
+		PATH="$tmp_iso/bin" "$tmp_iso/bin/bash" "$tmp_iso/lib/runlab.sh" 10 99-dummy >/dev/null 2>&1
+		iso_rc=$?
+		set -e
+		if [ "$iso_rc" -eq 0 ] || [ "$iso_rc" -eq 77 ]; then
+			echo "FAIL  runlab.sh should fail closed when root lacks unshare (got rc=$iso_rc)" >&2
+			exit 1
+		fi
+		if [ -e "$tmp_iso/ran" ]; then
+			echo "FAIL  runlab.sh executed live scenario despite missing unshare" >&2
+			exit 1
+		fi
+		rm -rf "$tmp_iso"
+		trap - EXIT
+		echo "PASS  runlab.sh fails closed when root lacks unshare"
+
 		echo "synthetic-e2e selftest: ALL CHECKS PASSED"
 		;;
 	all)
