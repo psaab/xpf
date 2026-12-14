@@ -1762,6 +1762,7 @@ fn flush_session_deltas_loop_evicts_rematerialized_flow_cache_slots_and_preserve
             cluster_terminal_stamp_owner_rg: 0,
             observed_bytes: 0,
             last_used_epoch: 0,
+            fwd_group_decision: 0,
             neighbor_mac_epoch: 0,
             neighbor_shard: crate::afxdp::flow_cache::NEIGHBOR_SHARD_NONE,
             fabric_established: false,

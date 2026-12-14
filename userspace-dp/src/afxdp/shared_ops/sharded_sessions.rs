@@ -36,6 +36,16 @@ pub(crate) struct ShardedSharedSessions {
         Mutex<FastMap<SessionKey, u16>>,
         SHARED_SESSION_SHARDS,
     >,
+    /// #19645/#19648: 64-way sharded forwarding-group `FwdDecision` side-table
+    /// keyed by forward `SessionKey`. Touched ONLY on session miss install,
+    /// late-DPI re-walk, and cold-path sibling materialization / HA import —
+    /// NEVER on the established packet fast path. Automatically pruned on
+    /// remove/clear alongside `shards`.
+    fwd_group_decisions: crate::sharded::ShardedMap<
+        SessionKey,
+        Mutex<FastMap<SessionKey, u16>>,
+        SHARED_SESSION_SHARDS,
+    >,
     len: crate::sharded::PaddedShard<AtomicUsize>,
 }
 
@@ -71,6 +81,7 @@ impl ShardedSharedSessions {
         Self {
             shards: crate::sharded::ShardedMap::new(),
             synced_app_ids: crate::sharded::ShardedMap::new(),
+            fwd_group_decisions: crate::sharded::ShardedMap::new(),
             len: crate::sharded::PaddedShard::new(AtomicUsize::new(0)),
         }
     }
@@ -97,6 +108,35 @@ impl ShardedSharedSessions {
     #[inline]
     pub(crate) fn remove_synced_app_id(&self, key: &SessionKey) {
         let mut guard = lock_shared_recover(self.synced_app_ids.shard_for(key).get());
+        guard.remove(key);
+    }
+
+    /// #19645/#19648: record or clear a forwarding-group `FwdDecision` for
+    /// `key` so sibling workers (split-RSS) and HA failover hydrate the
+    /// session's pinned member decision on materialization (cold path only).
+    #[inline]
+    pub(crate) fn set_fwd_group_decision(&self, key: &SessionKey, dec: u16) {
+        let mut guard = lock_shared_recover(self.fwd_group_decisions.shard_for(key).get());
+        if dec == 0 {
+            guard.remove(key);
+        } else {
+            guard.insert(key.clone(), dec);
+        }
+    }
+
+    /// #19645/#19648: look up any shared forwarding-group `FwdDecision` for
+    /// `key` (0 if absent). Called only on cold-path worker materialization.
+    #[inline]
+    pub(crate) fn fwd_group_decision(&self, key: &SessionKey) -> u16 {
+        let guard = lock_shared_recover(self.fwd_group_decisions.shard_for(key).get());
+        guard.get(key).copied().unwrap_or(0)
+    }
+
+    /// #19645/#19648: remove any shared forwarding-group `FwdDecision` when
+    /// `key` is removed.
+    #[inline]
+    pub(crate) fn remove_fwd_group_decision(&self, key: &SessionKey) {
+        let mut guard = lock_shared_recover(self.fwd_group_decisions.shard_for(key).get());
         guard.remove(key);
     }
 
@@ -180,6 +220,7 @@ impl ShardedSharedSessions {
         if prev.is_some() {
             self.len.get().fetch_sub(1, Ordering::AcqRel);
             self.remove_synced_app_id(key);
+            self.remove_fwd_group_decision(key);
         }
         prev
     }
@@ -420,6 +461,7 @@ impl ShardedSharedSessions {
                 self.len.get().fetch_sub(n, Ordering::AcqRel);
             }
             lock_shared_recover(self.synced_app_ids.shard_at(idx).get()).clear();
+            lock_shared_recover(self.fwd_group_decisions.shard_at(idx).get()).clear();
         }
     }
 
@@ -442,6 +484,7 @@ impl ShardedSharedSessions {
         }
         for idx in 0..SHARED_SESSION_SHARDS {
             lock_shared_recover(self.synced_app_ids.shard_at(idx).get()).clear();
+            lock_shared_recover(self.fwd_group_decisions.shard_at(idx).get()).clear();
         }
         f();
         drop(guards);

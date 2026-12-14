@@ -363,3 +363,80 @@ func TestForwardingGroupsDeferredBeforeHelperReady19652(t *testing.T) {
 			des, ack, progPend, eligPend)
 	}
 }
+
+// TestForwardingGroupsDirectInstallFlushesEligAndEmptyProgramClearsCache19652 pins #19652:
+//  1. A direct InstallForwardingGroups call flushes pending eligibility debt
+//     before dispatching forwarding_groups_install, and aborts without sending
+//     install if eligibility replay fails.
+//  2. Acknowledging an empty program clears hasProgram so subsequent restarts
+//     do not replay spurious empty forwarding_groups_install RPCs.
+func TestForwardingGroupsDirectInstallFlushesEligAndEmptyProgramClearsCache19652(t *testing.T) {
+	failElig := 1
+	var events []string
+	m := New()
+	m.proc = &exec.Cmd{Process: &os.Process{Pid: 8282}}
+	m.publishedSnapshot = 1
+	m.lastSnapshot = &ConfigSnapshot{Generation: 1}
+	m.controlRequestHook = func(req ControlRequest, status *ProcessStatus) error {
+		switch req.Type {
+		case "ping":
+			if status != nil {
+				status.PID = 8282
+				status.ConfigSnapshotProtocolVersion = ProtocolVersion
+			}
+			return nil
+		case "apply_snapshot":
+			events = append(events, req.Type)
+			if status != nil {
+				status.PID = 8282
+				status.ConfigSnapshotProtocolVersion = ProtocolVersion
+				status.LastSnapshotGeneration = req.Snapshot.Generation
+			}
+		case "forwarding_groups_elig":
+			events = append(events, req.Type)
+			if failElig > 0 {
+				failElig--
+				return errors.New("transient elig failure")
+			}
+		case "forwarding_groups_install":
+			events = append(events, req.Type)
+		}
+		return nil
+	}
+
+	// Step 1: elig update fails transiently -> leaves elig pending debt.
+	if err := m.UpdateForwardingGroupsElig(0, forwarding.EligFresh, []forwarding.EligPrefixEntry{
+		{Prefix: netip.MustParsePrefix("203.0.113.0/24"), Mask: 1},
+	}); err == nil {
+		t.Fatal("expected initial elig RPC to fail")
+	}
+
+	// Step 2: direct InstallForwardingGroups flushes elig FIRST, then sends install.
+	events = nil
+	if err := m.InstallForwardingGroups(sampleForwardingProgram19652()); err != nil {
+		t.Fatalf("InstallForwardingGroups: %v", err)
+	}
+	if !reflect.DeepEqual(events, []string{"forwarding_groups_elig", "forwarding_groups_install"}) {
+		t.Fatalf("direct InstallForwardingGroups order = %v, want [forwarding_groups_elig forwarding_groups_install]", events)
+	}
+
+	// Step 3: clearing forwarding groups with an empty spec clears hasProgram
+	// once acked so a later restart does NOT replay an empty install.
+	events = nil
+	if err := m.InstallForwardingGroups(forwarding.ProgramDataplaneSpec{}); err != nil {
+		t.Fatalf("empty InstallForwardingGroups: %v", err)
+	}
+	if !reflect.DeepEqual(events, []string{"forwarding_groups_install"}) {
+		t.Fatalf("empty install events = %v, want [forwarding_groups_install]", events)
+	}
+	events = nil
+	m.mu.Lock()
+	m.resetAfterHelperGoneLocked()
+	m.proc = &exec.Cmd{Process: &os.Process{Pid: 9292}}
+	m.resetForwardingGroupsHelperAckLocked()
+	_ = m.syncSnapshotLocked()
+	m.mu.Unlock()
+	if !reflect.DeepEqual(events, []string{"apply_snapshot", "forwarding_groups_elig"}) {
+		t.Fatalf("post-clear restart events = %v, want [apply_snapshot forwarding_groups_elig] (no empty install)", events)
+	}
+}

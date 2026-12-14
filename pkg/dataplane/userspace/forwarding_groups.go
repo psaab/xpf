@@ -220,15 +220,14 @@ func (m *Manager) forwardingGroupsDispatchLocked(req ControlRequest) (*ControlRe
 	return &resp, nil
 }
 
-// replayPendingForwardingGroupsLocked replays any unacknowledged BGP/BMP
-// eligibility tables (in ascending table ID order) followed by the cached
-// forwarding-group program once the helper has resolved interfaces via
-// apply_snapshot (#19652). Any failed RPC retains its pending bit as retry
-// debt for subsequent status ticks. Caller holds m.mu.
-func (m *Manager) replayPendingForwardingGroupsLocked() {
+// replayPendingForwardingGroupsEligLocked flushes any unacknowledged BGP/BMP
+// eligibility tables in ascending table ID order. On the first RPC error it
+// retains remaining pending bits as retry debt and returns the error (#19652).
+// Caller holds m.mu.
+func (m *Manager) replayPendingForwardingGroupsEligLocked() error {
 	c := m.fwdGroupsCache
 	if c == nil || !m.helperReadyForForwardingGroupsLocked() {
-		return
+		return nil
 	}
 	var pendingTables []uint8
 	for tableID, entry := range c.elig {
@@ -236,8 +235,8 @@ func (m *Manager) replayPendingForwardingGroupsLocked() {
 			pendingTables = append(pendingTables, tableID)
 		}
 	}
-	if len(pendingTables) == 0 && (!c.hasProgram || !c.programPending) {
-		return
+	if len(pendingTables) == 0 {
+		return nil
 	}
 	slices.Sort(pendingTables)
 	for _, tableID := range pendingTables {
@@ -253,10 +252,30 @@ func (m *Manager) replayPendingForwardingGroupsLocked() {
 		if err != nil {
 			slog.Debug("userspace: forwarding-group eligibility replay failed; retaining retry debt",
 				"table_id", tableID, "generation", entry.desiredGen, "err", err)
-			return
+			return err
 		}
 		entry.ackedGen = entry.desiredGen
 		entry.pending = false
+	}
+	return nil
+}
+
+func isEmptyForwardingGroupsProgram(req *ForwardingGroupsInstallRequest) bool {
+	return req == nil || (len(req.Groups) == 0 && len(req.Policies) == 0)
+}
+
+// replayPendingForwardingGroupsLocked replays any unacknowledged BGP/BMP
+// eligibility tables (in ascending table ID order) followed by the cached
+// forwarding-group program once the helper has resolved interfaces via
+// apply_snapshot (#19652). Any failed RPC retains its pending bit as retry
+// debt for subsequent status ticks. Caller holds m.mu.
+func (m *Manager) replayPendingForwardingGroupsLocked() {
+	c := m.fwdGroupsCache
+	if c == nil || !m.helperReadyForForwardingGroupsLocked() {
+		return
+	}
+	if err := m.replayPendingForwardingGroupsEligLocked(); err != nil {
+		return
 	}
 	if c.hasProgram && c.programPending {
 		_, err := m.forwardingGroupsDispatchLocked(ControlRequest{
@@ -271,6 +290,10 @@ func (m *Manager) replayPendingForwardingGroupsLocked() {
 		}
 		c.programAckedGen = c.programDesiredGen
 		c.programPending = false
+		if isEmptyForwardingGroupsProgram(c.programReq) {
+			c.hasProgram = false
+			c.programReq = nil
+		}
 	}
 }
 
@@ -383,6 +406,18 @@ func (m *Manager) InstallForwardingGroups(spec forwarding.ProgramDataplaneSpec) 
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	isEmpty := isEmptyForwardingGroupsProgram(payload)
+	if isEmpty && (m.fwdGroupsCache == nil || !m.fwdGroupsCache.hasProgram) {
+		if !m.helperReadyForForwardingGroupsLocked() {
+			return nil
+		}
+		_, err := m.forwardingGroupsDispatchLocked(ControlRequest{
+			Type:                    "forwarding_groups_install",
+			SuppressStatus:          true,
+			ForwardingGroupsInstall: payload,
+		})
+		return err
+	}
 	c := m.ensureForwardingGroupsCacheLocked()
 	c.hasProgram = true
 	c.programReq = payload
@@ -390,6 +425,12 @@ func (m *Manager) InstallForwardingGroups(spec forwarding.ProgramDataplaneSpec) 
 	c.programPending = true
 	if !m.helperReadyForForwardingGroupsLocked() {
 		return nil
+	}
+	// Flush any pending eligibility debt before activating the program so a
+	// direct InstallForwardingGroups never enables gated groups ahead of
+	// unacknowledged BMP eligibility tables (#19652).
+	if err := m.replayPendingForwardingGroupsEligLocked(); err != nil {
+		return err
 	}
 	_, err := m.forwardingGroupsDispatchLocked(ControlRequest{
 		Type:                    "forwarding_groups_install",
@@ -401,6 +442,10 @@ func (m *Manager) InstallForwardingGroups(spec forwarding.ProgramDataplaneSpec) 
 	}
 	c.programAckedGen = c.programDesiredGen
 	c.programPending = false
+	if isEmpty {
+		c.hasProgram = false
+		c.programReq = nil
+	}
 	return nil
 }
 

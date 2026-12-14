@@ -567,6 +567,13 @@ type MemberCounterOverlay struct {
 // per-table eligibility views, and dataplane sync callbacks.
 type Manager struct {
 	mu sync.RWMutex
+	// dpSyncMu serializes dataplane sync callbacks (onEligChanged, onProgramChanged)
+	// outside mu so concurrent ApplyConfig/SetLinkHealth/UpdateMemberRuntime/
+	// SetEligibility/SetEligibilityState pushes always re-snapshot the latest
+	// committed state and never invert order in the helper (#19651).
+	// Lock order: dpSyncMu -> mu (never acquire dpSyncMu while holding mu, and
+	// never hold dpSyncMu across onTargetsChanged which may re-enter SetEligibility).
+	dpSyncMu sync.Mutex
 
 	cfg          ProgramConfig
 	nextMemberID uint16
@@ -685,6 +692,59 @@ func allocTableIDLocked(table string, nextTableIDs map[string]uint8, activeTable
 	return evictSlot, true, nil
 }
 
+// activeTablesLocked returns the set of routing tables currently referenced by
+// the live compiled program so allocTableIDLocked never evicts an active slot
+// (such as slot 0 for inet.0) when allocating outside ApplyConfig (#19651).
+func (m *Manager) activeTablesLocked() map[string]struct{} {
+	prog := m.program.Load()
+	if prog == nil || len(prog.TableIndex) == 0 {
+		return nil
+	}
+	active := make(map[string]struct{}, len(prog.TableIndex))
+	for tbl := range prog.TableIndex {
+		active[tbl] = struct{}{}
+	}
+	return active
+}
+
+func (m *Manager) pushLatestProgramSerialized() {
+	m.dpSyncMu.Lock()
+	defer m.dpSyncMu.Unlock()
+
+	m.mu.RLock()
+	cbProg := m.onProgramChanged
+	prog := m.program.Load()
+	var dpSpec ProgramDataplaneSpec
+	if cbProg != nil && prog != nil {
+		dpSpec = buildProgramDataplaneSpec(prog)
+	}
+	m.mu.RUnlock()
+
+	if cbProg != nil && prog != nil {
+		cbProg(dpSpec)
+	}
+}
+
+func (m *Manager) pushLatestEligSerialized(table string) {
+	m.dpSyncMu.Lock()
+	defer m.dpSyncMu.Unlock()
+
+	m.mu.RLock()
+	cbElig := m.onEligChanged
+	tabIdx, ok := m.tableIDs[table]
+	var entries []EligPrefixEntry
+	state := EligOff
+	if v, has := m.eligViews[table]; has && v != nil {
+		entries = v.Table.Entries()
+		state = v.State
+	}
+	m.mu.RUnlock()
+
+	if cbElig != nil && ok {
+		cbElig(tabIdx, table, entries, state)
+	}
+}
+
 // ApplyConfig validates and compiles cfg atomically; on error the existing
 // committed configuration and compiled program remain completely untouched.
 func (m *Manager) ApplyConfig(cfg ProgramConfig) error {
@@ -702,19 +762,31 @@ func (m *Manager) ApplyConfig(cfg ProgramConfig) error {
 	m.tableIDs = nextTableIDs
 	m.program.Store(prog)
 	cbTargets := m.onTargetsChanged
-	cbProg := m.onProgramChanged
-	cbElig := m.onEligChanged
 	targetsCopy := cloneAllTargets(prog.EligTargets)
-	dpSpec := buildProgramDataplaneSpec(prog)
+	m.mu.Unlock()
+
+	// Push eligibility and program under dpSyncMu BEFORE invoking cbTargets:
+	// cbTargets may synchronously trigger BMP publish -> SetEligibility, which
+	// must run after this apply's eligibility baseline (never inverted, never
+	// deadlocked on dpSyncMu) (#19651).
+	m.dpSyncMu.Lock()
+	m.mu.RLock()
+	cbElig := m.onEligChanged
+	cbProg := m.onProgramChanged
+	latestProg := m.program.Load()
+	var dpSpec ProgramDataplaneSpec
+	if cbProg != nil && latestProg != nil {
+		dpSpec = buildProgramDataplaneSpec(latestProg)
+	}
 	var eligSync []eligSyncItem
-	if cbElig != nil {
-		tables := make([]string, 0, len(prog.TableIndex))
-		for tbl := range prog.TableIndex {
+	if cbElig != nil && latestProg != nil {
+		tables := make([]string, 0, len(latestProg.TableIndex))
+		for tbl := range latestProg.TableIndex {
 			tables = append(tables, tbl)
 		}
 		sort.Strings(tables)
 		for _, tbl := range tables {
-			tabIdx := prog.TableIndex[tbl]
+			tabIdx := latestProg.TableIndex[tbl]
 			if v, ok := m.eligViews[tbl]; ok && v != nil {
 				eligSync = append(eligSync, eligSyncItem{
 					tabIdx:  tabIdx,
@@ -731,20 +803,21 @@ func (m *Manager) ApplyConfig(cfg ProgramConfig) error {
 			}
 		}
 	}
-	m.mu.Unlock()
-
-	if cbTargets != nil {
-		for table, bits := range targetsCopy {
-			cbTargets(table, bits)
-		}
-	}
+	m.mu.RUnlock()
 	if cbElig != nil {
 		for _, es := range eligSync {
 			cbElig(es.tabIdx, es.table, es.entries, es.state)
 		}
 	}
-	if cbProg != nil {
+	if cbProg != nil && latestProg != nil {
 		cbProg(dpSpec)
+	}
+	m.dpSyncMu.Unlock()
+
+	if cbTargets != nil {
+		for table, bits := range targetsCopy {
+			cbTargets(table, bits)
+		}
 	}
 	return nil
 }
@@ -759,16 +832,14 @@ func (m *Manager) SetLinkHealth(iface string, up bool) {
 	}
 	m.linkHealth[iface] = up
 	prog, _, err := m.compileWithConfigLocked(m.cfg, m.tableIDs)
-	var cbProg func(ProgramDataplaneSpec)
-	var dpSpec ProgramDataplaneSpec
+	shouldPush := false
 	if err == nil {
 		m.program.Store(prog)
-		cbProg = m.onProgramChanged
-		dpSpec = buildProgramDataplaneSpec(prog)
+		shouldPush = m.onProgramChanged != nil
 	}
 	m.mu.Unlock()
-	if cbProg != nil {
-		cbProg(dpSpec)
+	if shouldPush {
+		m.pushLatestProgramSerialized()
 	}
 }
 
@@ -785,18 +856,17 @@ func (m *Manager) SetEligibility(table string, tab *EligTable, state EligState) 
 	}
 	m.mu.Lock()
 	m.eligViews[table] = v
-	cbElig := m.onEligChanged
-	tabIdx, ok := m.tableIDs[table]
+	_, ok := m.tableIDs[table]
 	if !ok {
-		if id, _, err := allocTableIDLocked(table, m.tableIDs, nil); err == nil {
-			tabIdx = id
+		if _, _, err := allocTableIDLocked(table, m.tableIDs, m.activeTablesLocked()); err == nil {
 			ok = true
 		}
 	}
+	shouldPush := ok && m.onEligChanged != nil
 	m.mu.Unlock()
 
-	if cbElig != nil && ok {
-		cbElig(tabIdx, table, tab.Entries(), state)
+	if shouldPush {
+		m.pushLatestEligSerialized(table)
 	}
 }
 
@@ -807,7 +877,6 @@ func (m *Manager) SetEligibilityState(table string, state EligState) {
 	}
 	m.mu.Lock()
 	cur := m.eligViews[table]
-	var tab *EligTable
 	if cur == nil {
 		m.eligViews[table] = &EligView{State: state}
 	} else {
@@ -818,21 +887,19 @@ func (m *Manager) SetEligibilityState(table string, state EligState) {
 			cp.All4 = 0
 			cp.All6 = 0
 		}
-		tab = cp.Table
 		m.eligViews[table] = &cp
 	}
-	cbElig := m.onEligChanged
-	tabIdx, ok := m.tableIDs[table]
+	_, ok := m.tableIDs[table]
 	if !ok {
-		if id, _, err := allocTableIDLocked(table, m.tableIDs, nil); err == nil {
-			tabIdx = id
+		if _, _, err := allocTableIDLocked(table, m.tableIDs, m.activeTablesLocked()); err == nil {
 			ok = true
 		}
 	}
+	shouldPush := ok && m.onEligChanged != nil
 	m.mu.Unlock()
 
-	if cbElig != nil && ok {
-		cbElig(tabIdx, table, tab.Entries(), state)
+	if shouldPush {
+		m.pushLatestEligSerialized(table)
 	}
 }
 
@@ -913,17 +980,15 @@ func (m *Manager) UpdateMemberRuntime(
 		m.adminOverrides[ref] = next
 	}
 
-	var cbProg func(ProgramDataplaneSpec)
-	var dpSpec ProgramDataplaneSpec
+	shouldPush := false
 	if prog, _, err := m.compileWithConfigLocked(m.cfg, m.tableIDs); err == nil {
 		m.program.Store(prog)
-		cbProg = m.onProgramChanged
-		dpSpec = buildProgramDataplaneSpec(prog)
+		shouldPush = m.onProgramChanged != nil
 	}
 	m.mu.Unlock()
 
-	if cbProg != nil {
-		cbProg(dpSpec)
+	if shouldPush {
+		m.pushLatestProgramSerialized()
 	}
 	if setAdmin && admin == AdminEnabled && ms.Drain {
 		return ErrConfigDrain{

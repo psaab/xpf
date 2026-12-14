@@ -812,6 +812,13 @@ pub(in crate::afxdp) fn materialize_current_shared_under_permit(
         if synced_app_id != 0 {
             sessions.seed_dpi_app_id_for_key(&replica_key, synced_app_id);
         }
+        // #19645/#19648: hydrate any shared forwarding-group decision onto the
+        // materialized worker session so multi-worker RSS and HA failover keep
+        // member TX accounting and late-DPI re-steering intact.
+        let synced_fg_dec = shared_sessions.fwd_group_decision(&replica_key);
+        if synced_fg_dec != 0 {
+            sessions.set_fwd_group_decision(&replica_key, synced_fg_dec);
+        }
         if let Some((inc_decision, inc_metadata, _)) = incumbent_entry
             && !inc_metadata.is_reverse
             && inc_decision.nat != replica_decision.nat

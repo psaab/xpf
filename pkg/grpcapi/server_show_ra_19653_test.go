@@ -15,7 +15,7 @@ import (
 func TestShowTextIPv6RouterAdvertisementFailedSender19653(t *testing.T) {
 	const missingIface = "xpf-missing-19653"
 	if _, err := net.InterfaceByName(missingIface); err == nil {
-		t.Skip("host unexpectedly has missing-interface name")
+		t.Fatalf("host unexpectedly has missing-interface name %q", missingIface)
 	}
 
 	raMgr := ra.New()

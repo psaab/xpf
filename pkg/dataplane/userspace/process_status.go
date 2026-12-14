@@ -304,6 +304,7 @@ func (m *Manager) syncSnapshotLocked() error {
 		// scheduler metadata even though no control request is needed.
 		m.commitPolicySchedulerActiveStateFromSnapshotLocked(m.lastSnapshot)
 		m.notifyPolicySnapshotCommitterLocked(m.lastSnapshot.Generation)
+		m.replayPendingForwardingGroupsLocked()
 		return nil
 	}
 	// #5488 (F7): mapsMutatedInPlace is unconditionally true here for the same

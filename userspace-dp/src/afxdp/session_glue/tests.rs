@@ -7584,6 +7584,7 @@ fn epoch_based_flow_cache_invalidation_for_demoted_owner_rg() {
         cluster_terminal_stamp_owner_rg: 0,
         observed_bytes: 0,
         last_used_epoch: 0,
+        fwd_group_decision: 0,
         neighbor_mac_epoch: 0,
         // #5147: no dynamic-neighbor dependency in this test entry.
         neighbor_shard: crate::afxdp::flow_cache::NEIGHBOR_SHARD_NONE,
@@ -7686,6 +7687,7 @@ fn epoch_based_flow_cache_unrelated_rg_not_invalidated() {
         cluster_terminal_stamp_owner_rg: 0,
         observed_bytes: 0,
         last_used_epoch: 0,
+        fwd_group_decision: 0,
         neighbor_mac_epoch: 0,
         // #5147: no dynamic-neighbor dependency in this test entry.
         neighbor_shard: crate::afxdp::flow_cache::NEIGHBOR_SHARD_NONE,

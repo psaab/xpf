@@ -129,6 +129,7 @@ fn make_entry(
         cluster_terminal_stamp_owner_rg: 0,
         observed_bytes: 0,
         last_used_epoch: 0,
+        fwd_group_decision: 0,
         neighbor_mac_epoch: 0,
         // #5147: default to no dynamic-neighbor dependency; tests that
         // exercise MAC-change eviction set `neighbor_shard` explicitly.

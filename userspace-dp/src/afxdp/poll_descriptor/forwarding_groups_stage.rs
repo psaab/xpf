@@ -121,7 +121,10 @@ pub(super) fn resolve_member_egress(
 /// and the pinned `FwdDecision` for session/TX accounting (#19648) and
 /// late-binding DPI re-walk (#19645).
 #[inline]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#19645/#19646/#19647: poll_descriptor forwarding-groups miss stage signature"
+)]
 pub(super) fn apply_forwarding_groups_on_miss(
     forwarding: &ForwardingState,
     ha_state: &BTreeMap<i32, HAGroupRuntime>,
@@ -185,7 +188,10 @@ pub(super) fn apply_forwarding_groups_on_miss(
 /// selects a different member/verdict; otherwise keeps the standing decision
 /// and marks `APP_BOUND = true` so subsequent packets skip re-walking.
 #[inline]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#19645: poll_descriptor forwarding-groups late-DPI rewalk stage signature"
+)]
 pub(super) fn rewalk_forwarding_groups_on_dpi_final(
     forwarding: &ForwardingState,
     ha_state: &BTreeMap<i32, HAGroupRuntime>,

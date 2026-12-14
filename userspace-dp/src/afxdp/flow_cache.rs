@@ -407,6 +407,11 @@ pub(super) struct FlowCacheEntry {
     /// active window, so a wrapped `current_epoch` can never re-match a
     /// dead flow ("ghost resurrection" over-count).
     pub(super) last_used_epoch: u16,
+    /// #19648: cached forwarding-group `FwdDecision` copied from the session at
+    /// flow-cache seed time (0 when unconfigured or non-member). Placed in the
+    /// 2-byte alignment padding after `last_used_epoch` for zero struct growth
+    /// and zero `HashMap` lookup on flow-cache hit TX accounting.
+    pub(super) fwd_group_decision: u16,
     /// #3048/#5147: the per-shard `ShardedNeighborMap` resolution epoch
     /// captured from the pre-resolve snapshot when this descriptor was built.
     /// The descriptor caches the resolved next-hop `dst_mac`; replacing that
@@ -1121,6 +1126,7 @@ impl FlowCacheEntry {
             // #1219: 0 = "never touched"; first lookup hit will stamp
             // it with the current epoch.
             last_used_epoch: 0,
+            fwd_group_decision: 0,
             // #3048/#3918/#5147: the neighbor-resolution epoch is captured by
             // the caller BEFORE it resolves the neighbor for `decision`
             // (the caller owns the `dynamic_neighbors` handle) and passed in
@@ -1272,6 +1278,7 @@ impl FlowCacheEntry {
             },
             observed_bytes: u64::from(meta.pkt_len),
             last_used_epoch: 0,
+            fwd_group_decision: 0,
             neighbor_mac_epoch: 0,
             neighbor_shard: NEIGHBOR_SHARD_NONE,
             fabric_established: false,

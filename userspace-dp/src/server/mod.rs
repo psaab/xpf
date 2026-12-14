@@ -23,6 +23,8 @@ mod tests;
 mod tests_evpn_mpls_19809_19810;
 
 pub(crate) use handlers::{handle_stream, SocketMode};
+#[cfg(test)]
+pub(crate) use handlers::forwarding_groups::install as install_forwarding_groups_for_test;
 pub(crate) use state::{Args, PollMode, ServerState};
 // Issue 69.1: daemon-loop helpers live in server::helpers and are reached
 // directly via `use server::helpers::*` in main.rs and `use super::super::*`

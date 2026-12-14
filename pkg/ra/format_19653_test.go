@@ -111,7 +111,7 @@ func TestFormatSenderStatusFailedRows19653(t *testing.T) {
 
 func TestManagerStatusFormatFailedLifecycle19653(t *testing.T) {
 	if _, err := net.InterfaceByName(missingRAInterface15214); err == nil {
-		t.Skip("host unexpectedly has the missing-interface name")
+		t.Fatalf("host unexpectedly has the missing-interface name %q", missingRAInterface15214)
 	}
 	requireLo(t)
 	getConn, _ := installFakeListen(t)

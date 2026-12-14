@@ -2903,6 +2903,7 @@ fn pressure_shed_cache_entry_17012(
         cluster_terminal_stamp_owner_rg: 0,
         observed_bytes: 0,
         last_used_epoch: 0,
+        fwd_group_decision: 0,
         neighbor_mac_epoch: 0,
         neighbor_shard: crate::afxdp::flow_cache::NEIGHBOR_SHARD_NONE,
         fabric_established: false,

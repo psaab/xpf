@@ -64,11 +64,12 @@ pub(crate) fn install(
                 .resolve_forwarding_ifindex(&m.interface)
                 .unwrap_or(0);
             // #19646: a member configured with an interface that did not
-            // resolve in the helper (or with neither interface nor next-hop)
-            // cannot drive egress; mark it non-live so group fallback (FIB or
-            // Drop) runs instead of selecting an unusable member.
+            // resolve to a usable forwarding egress (or native tunnel endpoint)
+            // in the helper — or with neither interface nor next-hop — cannot
+            // drive egress; mark it non-live so sibling members or group
+            // fallback (FIB or Drop) run instead of blackholing traffic.
             let has_usable_egress = if !m.interface.is_empty() {
-                egress_ifindex > 0
+                guard.afxdp.has_forwarding_egress_ifindex(egress_ifindex)
             } else {
                 next_hop.is_some()
             };

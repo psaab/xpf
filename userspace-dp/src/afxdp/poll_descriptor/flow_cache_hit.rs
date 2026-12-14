@@ -1397,10 +1397,12 @@ pub(super) fn stage_flow_cache_hit(
                 );
             }
         }
-        if !recycle_now && !cached_metadata.is_reverse {
-            let fg_dec = crate::forwarding_groups::FwdDecision(
-                sessions.fwd_group_decision_for(&flow.forward_key),
-            );
+        if !recycle_now
+            && !cached_metadata.is_reverse
+            && cached.fwd_group_decision != 0
+            && worker_ctx.forwarding.forwarding_groups.is_configured()
+        {
+            let fg_dec = crate::forwarding_groups::FwdDecision(cached.fwd_group_decision);
             let fg_fwd_bytes = if meta.pkt_len > 0 {
                 meta.pkt_len as u64
             } else {
@@ -1408,7 +1410,7 @@ pub(super) fn stage_flow_cache_hit(
             };
             super::forwarding_groups_stage::account_forwarding_group_tx(
                 worker_ctx.forwarding,
-                worker_ctx.ident.queue_id as usize,
+                worker_ctx.ident.worker_id as usize,
                 fg_dec,
                 fg_fwd_bytes,
             );

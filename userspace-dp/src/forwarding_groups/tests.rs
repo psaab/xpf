@@ -2,9 +2,9 @@ use super::ForwardingGroupEngine;
 use super::elig::{ELIG_MAX_TARGETS, EligBuilder, EligCoverage, EligReason, EligState};
 use super::policy::{
     DECISION_FALLBACK_FIB, DECISION_USE_DROP, FallbackAction, ForwardingVerdict, FwdDecision,
-    GroupCounters, GroupSpec, MEMBER_BASE_ID, MemberCounters, MemberSpec, PacketTuple,
-    PaddedAtomicU64, PolicySpec, PortRange, ProgramSpec, TermSpec, build_buckets, flow_hash4,
-    flow_hash6,
+    GroupCounters, GroupSpec, MEMBER_BASE_ID, MemberCounterShard, MemberCounters, MemberSpec,
+    PacketTuple, PaddedAtomicU64, PolicySpec, PortRange, ProgramSpec, TermSpec, build_buckets,
+    flow_hash4, flow_hash6,
 };
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use std::collections::HashMap;
@@ -17,6 +17,9 @@ fn decision_layout_and_go_hash_parity() {
     assert_eq!(std::mem::size_of::<FwdDecision>(), 2);
     assert_eq!(std::mem::align_of::<FwdDecision>(), 2);
     assert_eq!(std::mem::align_of::<PaddedAtomicU64>(), 64);
+    assert_eq!(std::mem::size_of::<MemberCounterShard>(), 64);
+    assert_eq!(std::mem::align_of::<MemberCounterShard>(), 64);
+    assert_eq!(std::mem::size_of::<MemberCounters>(), 1024);
     assert_eq!(std::mem::align_of::<MemberCounters>(), 64);
     assert_eq!(std::mem::align_of::<GroupCounters>(), 64);
 

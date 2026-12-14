@@ -59,7 +59,7 @@ const MEMBER_COUNTER_SHARDS: usize = 16;
 /// One cache-line-isolated worker shard for member forwarded traffic counters (#19648).
 #[repr(align(64))]
 #[derive(Debug, Default)]
-struct MemberCounterShard {
+pub(crate) struct MemberCounterShard {
     pkts: AtomicU64,
     bytes: AtomicU64,
 }
@@ -188,7 +188,6 @@ impl FwdDecision {
         d == DECISION_USE_DROP || d == DECISION_FALLBACK_FIB
     }
 
-    #[cfg(test)]
     #[inline]
     pub(crate) const fn member_id(self) -> Option<u16> {
         let d = self.decision();

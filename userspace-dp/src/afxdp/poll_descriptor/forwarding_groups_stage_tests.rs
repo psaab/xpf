@@ -6,6 +6,7 @@ use super::*;
 use crate::forwarding_groups::policy::{
     FallbackAction, GroupSpec, MemberSpec, PolicySpec, ProgramSpec, TermSpec,
 };
+use crate::session::TunnelDiscriminator;
 use std::net::{IpAddr, Ipv4Addr};
 
 fn seed_two_uplink_forwarding_state_19647() -> ForwardingState {
@@ -895,4 +896,508 @@ fn application_scoped_term_steers_only_matching_app_before_and_after_dpi_19645()
         }
         other => panic!("non-matching app HTTP must stay on default member 5, got {other:?}"),
     }
+}
+
+#[test]
+fn handler_install_rejects_unresolved_and_non_egress_members_19646() {
+    use crate::protocol::{
+        ControlResponse, ForwardingGroupMemberWire, ForwardingGroupWire,
+        ForwardingGroupsInstallRequest, ForwardingPolicyTermWire, ForwardingPolicyWire,
+    };
+
+    let mut coordinator = crate::afxdp::Coordinator::new();
+    coordinator.forwarding = seed_two_uplink_forwarding_state_19647();
+    coordinator.forwarding.forwarding_groups = Arc::clone(&coordinator.forwarding_groups);
+    // Register a non-egress interface (e.g. lo0.0 -> ifindex 1, absent from
+    // forwarding.egress and tunnel_endpoint_by_ifindex) and a native tunnel
+    // interface (gr-0/0/0.0 -> ifindex 50 -> tunnel_endpoint_id 7).
+    coordinator
+        .forwarding
+        .ifindex_to_config_name
+        .insert(1, "lo0.0".to_string());
+    coordinator
+        .forwarding
+        .ifindex_to_config_name
+        .insert(50, "gr-0/0/0.0".to_string());
+    coordinator
+        .forwarding
+        .tunnel_endpoint_by_ifindex
+        .insert(50, 7);
+    coordinator.forwarding.tunnel_endpoints.insert(
+        7,
+        TunnelEndpoint {
+            id: 7,
+            logical_ifindex: 50,
+            mtu: 1476,
+            interface_label: "gr-0/0/0.0".to_string(),
+            interface: "gr-0/0/0.0".to_string(),
+            redundancy_group: 0,
+            mode: "gre".to_string(),
+            kind: TunnelKind::Gre,
+            outer_family: libc::AF_INET,
+            source: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
+            destination: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            key: 0,
+            ttl: 64,
+            clear_dont_fragment_bit: false,
+            transport_table: "inet.0".to_string(),
+            wg_listen_port: 0,
+            wg_local_privkey: zeroize::Zeroizing::new([0u8; 32]),
+            wg_peers: Vec::new(),
+        },
+    );
+
+    let mut state = crate::server::state::ServerState {
+        status: Default::default(),
+        snapshot: None,
+        afxdp: coordinator,
+        state_writer: Arc::new(crate::state_writer::StateWriter::new()),
+        quarantined_after_panic: false,
+        snapshot_policy_mismatch_total: 0,
+    };
+
+    let req = ForwardingGroupsInstallRequest {
+        groups: vec![
+            ForwardingGroupWire {
+                name: "bad-only".to_string(),
+                fallback_drop: true,
+                gated: false,
+                members: vec![
+                    ForwardingGroupMemberWire {
+                        id: 4,
+                        name: "missing".to_string(),
+                        next_hop: String::new(),
+                        interface: "ge-0/0/99".to_string(),
+                        weight: 100,
+                        live: true,
+                        eligible: true,
+                        elig_tab: 0,
+                        elig_bit: 0,
+                    },
+                    ForwardingGroupMemberWire {
+                        id: 5,
+                        name: "loopback-non-egress".to_string(),
+                        next_hop: String::new(),
+                        interface: "lo0.0".to_string(),
+                        weight: 100,
+                        live: true,
+                        eligible: true,
+                        elig_tab: 0,
+                        elig_bit: 0,
+                    },
+                ],
+            },
+            ForwardingGroupWire {
+                name: "tunnel-ok".to_string(),
+                fallback_drop: true,
+                gated: false,
+                members: vec![ForwardingGroupMemberWire {
+                    id: 6,
+                    name: "gre0".to_string(),
+                    next_hop: String::new(),
+                    interface: "gr-0/0/0.0".to_string(),
+                    weight: 100,
+                    live: true,
+                    eligible: true,
+                    elig_tab: 0,
+                    elig_bit: 0,
+                }],
+            },
+        ],
+        policies: vec![ForwardingPolicyWire {
+            name: "p-egress".to_string(),
+            interfaces: vec!["reth0.0".to_string()],
+            terms: vec![
+                ForwardingPolicyTermWire {
+                    name: "t-bad".to_string(),
+                    src_prefixes: vec![],
+                    dst_prefixes: vec!["203.0.113.0/24".to_string()],
+                    protocols: vec![6],
+                    src_ports: vec![],
+                    dst_ports: vec!["80".to_string()],
+                    app_ids: vec![],
+                    group_index: 0,
+                },
+                ForwardingPolicyTermWire {
+                    name: "t-tun".to_string(),
+                    src_prefixes: vec![],
+                    dst_prefixes: vec!["203.0.113.0/24".to_string()],
+                    protocols: vec![6],
+                    src_ports: vec![],
+                    dst_ports: vec!["443".to_string()],
+                    app_ids: vec![],
+                    group_index: 1,
+                },
+            ],
+        }],
+    };
+    let mut resp = ControlResponse {
+        ok: true,
+        ..ControlResponse::default()
+    };
+    crate::server::install_forwarding_groups_for_test(&mut state, Some(&req), &mut resp);
+    assert!(resp.ok, "install handler failed: {}", resp.error);
+
+    let ha_state = BTreeMap::new();
+    let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
+    let dst = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42));
+
+    // Unresolved + non-egress (lo0.0) members must both be marked unusable so
+    // fallback_drop executes instead of selecting a blackhole member.
+    let flow_bad = SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: 6,
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 10)),
+        dst_ip: dst,
+        src_port: 40000,
+        dst_port: 80,
+        discriminator: TunnelDiscriminator::None,
+        routing_domain: 0,
+    };
+    let mut res_bad = default_fib_resolution_19647();
+    let (out_bad, dec_bad) = apply_forwarding_groups_on_miss(
+        &state.afxdp.forwarding,
+        &ha_state,
+        &dynamic_neighbors,
+        10,
+        6,
+        &flow_bad,
+        dst,
+        6,
+        0,
+        true,
+        120,
+        &mut res_bad,
+    );
+    assert_eq!(
+        out_bad,
+        ForwardingGroupMissOutcome::Drop,
+        "unresolved and non-egress members must fail over to group fallback Drop"
+    );
+    assert_eq!(
+        dec_bad.decision(),
+        crate::forwarding_groups::policy::DECISION_USE_DROP
+    );
+
+    // Tunnel-backed member (gr-0/0/0.0 -> ifindex 50) must stay live and route
+    // through resolve_member_egress -> tunnel endpoint 7.
+    let flow_tun = SessionKey {
+        dst_port: 443,
+        ..flow_bad
+    };
+    let mut res_tun = default_fib_resolution_19647();
+    let (out_tun, dec_tun) = apply_forwarding_groups_on_miss(
+        &state.afxdp.forwarding,
+        &ha_state,
+        &dynamic_neighbors,
+        10,
+        6,
+        &flow_tun,
+        dst,
+        6,
+        0,
+        true,
+        120,
+        &mut res_tun,
+    );
+    assert_eq!(out_tun, ForwardingGroupMissOutcome::Continue);
+    assert_eq!(dec_tun.member_id(), Some(6));
+    assert_eq!(res_tun.tunnel_endpoint_id, 7);
+
+    // Direct resolve_member_egress against a non-egress ifindex returns NoRoute.
+    let no_egress = super::forwarding_groups_stage::resolve_member_egress(
+        &state.afxdp.forwarding,
+        &ha_state,
+        &dynamic_neighbors,
+        10,
+        1,
+        None,
+        dst,
+    );
+    assert_eq!(no_egress.disposition, ForwardingDisposition::NoRoute);
+}
+
+#[test]
+fn late_dpi_drop_rewalk_and_l4_fallback_with_shared_propagation_19645() {
+    let mut forwarding = seed_two_uplink_forwarding_state_19647();
+    let ha_state = BTreeMap::new();
+    let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
+    let dst = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 88));
+
+    // Populate a static L4 app in app_catalog for TCP/8443 so when has_dpi=true
+    // and L7 DPI finalizes with dpi_app_id=0, the L4 fallback resolves it.
+    const APP_CUSTOM_L4: u16 = 55001;
+    const APP_BLOCKED: u32 = 60099;
+    forwarding.app_catalog = crate::policy::AppCatalog::from_snapshot(&[crate::AppCatalogEntry {
+        app_id: APP_CUSTOM_L4,
+        protocol: 6,
+        dst_port_low: 8443,
+        dst_port_high: 8443,
+        src_port_low: 0,
+        src_port_high: 0,
+    }]);
+    forwarding.has_dpi = true;
+
+    forwarding.forwarding_groups.install_program(&ProgramSpec {
+        groups: vec![
+            // Group 0: fallback_drop with 0 live members (app-triggered drop).
+            GroupSpec {
+                name: "drop-app".to_string(),
+                fallback: FallbackAction::Drop,
+                gated: false,
+                members: vec![],
+            },
+            // Group 1: L4-app matched uplink 11 (member 4).
+            GroupSpec {
+                name: "l4-wan".to_string(),
+                fallback: FallbackAction::Fib,
+                gated: false,
+                members: vec![MemberSpec {
+                    id: 4,
+                    name: "wan11".to_string(),
+                    next_hop: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 101, 1))),
+                    egress_ifindex: 11,
+                    weight: 100,
+                    live: true,
+                    eligible: true,
+                    elig_tab: 0,
+                    elig_bit: 0,
+                }],
+            },
+            // Group 2: default uplink 12 (member 5).
+            GroupSpec {
+                name: "default-wan".to_string(),
+                fallback: FallbackAction::Fib,
+                gated: false,
+                members: vec![MemberSpec {
+                    id: 5,
+                    name: "wan12".to_string(),
+                    next_hop: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 102, 1))),
+                    egress_ifindex: 12,
+                    weight: 100,
+                    live: true,
+                    eligible: true,
+                    elig_tab: 0,
+                    elig_bit: 0,
+                }],
+            },
+        ],
+        policies: vec![PolicySpec {
+            name: "p-dpi".to_string(),
+            ingress_ifindexes: vec![6],
+            terms: vec![
+                TermSpec {
+                    name: "t-block".to_string(),
+                    src_prefixes: vec![],
+                    dst_prefixes: vec![],
+                    protocols: vec![6],
+                    src_ports: vec![],
+                    dst_ports: vec![],
+                    app_ids: vec![APP_BLOCKED],
+                    group_index: Some(0),
+                },
+                TermSpec {
+                    name: "t-l4".to_string(),
+                    src_prefixes: vec![],
+                    dst_prefixes: vec![],
+                    protocols: vec![6],
+                    src_ports: vec![],
+                    dst_ports: vec![],
+                    app_ids: vec![APP_CUSTOM_L4 as u32],
+                    group_index: Some(1),
+                },
+                TermSpec {
+                    name: "t-default".to_string(),
+                    src_prefixes: vec![],
+                    dst_prefixes: vec![],
+                    protocols: vec![6],
+                    src_ports: vec![],
+                    dst_ports: vec![],
+                    app_ids: vec![],
+                    group_index: Some(2),
+                },
+            ],
+        }],
+    });
+
+    let flow_drop = SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: 6,
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 11)),
+        dst_ip: dst,
+        src_port: 41000,
+        dst_port: 443,
+        discriminator: TunnelDiscriminator::None,
+        routing_domain: 0,
+    };
+    let mut res_p1 = default_fib_resolution_19647();
+    let (out_p1, dec_p1) = apply_forwarding_groups_on_miss(
+        &forwarding,
+        &ha_state,
+        &dynamic_neighbors,
+        10,
+        6,
+        &flow_drop,
+        dst,
+        6,
+        0,
+        false,
+        100,
+        &mut res_p1,
+    );
+    assert_eq!(out_p1, ForwardingGroupMissOutcome::Continue);
+    assert_eq!(dec_p1.member_id(), Some(5));
+    assert!(!dec_p1.app_bound());
+
+    // Late DPI finalizes to APP_BLOCKED -> rewalk returns Drop(DECISION_USE_DROP).
+    let rw_drop = rewalk_forwarding_groups_on_dpi_final(
+        &forwarding,
+        &ha_state,
+        &dynamic_neighbors,
+        10,
+        6,
+        &flow_drop,
+        dst,
+        6,
+        APP_BLOCKED,
+        150,
+        dec_p1,
+    );
+    match rw_drop {
+        ForwardingGroupRewalkOutcome::Drop(dec) => {
+            assert_eq!(
+                dec.decision(),
+                crate::forwarding_groups::policy::DECISION_USE_DROP
+            );
+        }
+        other => panic!("expected late-DPI Drop outcome, got {other:?}"),
+    }
+
+    // L4 fallback when dpi_app_id == 0 under has_dpi == true:
+    let flow_l4 = SessionKey {
+        src_port: 41001,
+        dst_port: 8443,
+        ..flow_drop.clone()
+    };
+    let mut res_l4 = default_fib_resolution_19647();
+    let (_, dec_l4_p1) = apply_forwarding_groups_on_miss(
+        &forwarding,
+        &ha_state,
+        &dynamic_neighbors,
+        10,
+        6,
+        &flow_l4,
+        dst,
+        6,
+        0,
+        false,
+        100,
+        &mut res_l4,
+    );
+    let fallback_app_id = forwarding.app_catalog.lookup_admitted(
+        flow_l4.protocol,
+        flow_l4.src_port,
+        flow_l4.dst_port,
+        false,
+        None,
+    ) as u32;
+    assert_eq!(fallback_app_id, APP_CUSTOM_L4 as u32);
+    let rw_l4 = rewalk_forwarding_groups_on_dpi_final(
+        &forwarding,
+        &ha_state,
+        &dynamic_neighbors,
+        10,
+        6,
+        &flow_l4,
+        dst,
+        6,
+        fallback_app_id,
+        150,
+        dec_l4_p1,
+    );
+    match rw_l4 {
+        ForwardingGroupRewalkOutcome::Resteered {
+            decision,
+            resolution,
+        } => {
+            assert_eq!(decision.member_id(), Some(4));
+            assert_eq!(resolution.egress_ifindex, 11);
+        }
+        other => panic!("expected L4 fallback Resteered to uplink 11, got {other:?}"),
+    }
+
+    // Shared side-table propagation across sibling workers (#19645/#19648).
+    let shared = crate::afxdp::shared_ops::ShardedSharedSessions::new();
+    shared.set_fwd_group_decision(&flow_l4, dec_l4_p1.0);
+    assert_eq!(shared.fwd_group_decision(&flow_l4), dec_l4_p1.0);
+    shared.remove_fwd_group_decision(&flow_l4);
+    assert_eq!(shared.fwd_group_decision(&flow_l4), 0);
+}
+
+#[test]
+fn flow_cache_hit_worker_id_sharding_and_poll_wiring_19648() {
+    let forwarding = seed_two_uplink_forwarding_state_19647();
+    forwarding.forwarding_groups.install_program(&ProgramSpec {
+        groups: vec![GroupSpec {
+            name: "g-shard".to_string(),
+            fallback: FallbackAction::Fib,
+            gated: false,
+            members: vec![MemberSpec {
+                id: 7,
+                name: "m7".to_string(),
+                next_hop: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 101, 1))),
+                egress_ifindex: 11,
+                weight: 100,
+                live: true,
+                eligible: true,
+                elig_tab: 0,
+                elig_bit: 0,
+            }],
+        }],
+        policies: vec![PolicySpec {
+            name: "p-shard".to_string(),
+            ingress_ifindexes: vec![6],
+            terms: vec![TermSpec {
+                name: "t-shard".to_string(),
+                src_prefixes: vec![],
+                dst_prefixes: vec![],
+                protocols: vec![],
+                src_ports: vec![],
+                dst_ports: vec![],
+                app_ids: vec![],
+                group_index: Some(0),
+            }],
+        }],
+    });
+
+    // Credit 1 packet per worker_id across all 16 distinct shards.
+    let dec = crate::forwarding_groups::FwdDecision::pack(7, true);
+    for worker_id in 0..16usize {
+        account_forwarding_group_tx(&forwarding, worker_id, dec, 100 + worker_id as u64);
+    }
+    let snap = forwarding.forwarding_groups.stats_snapshot();
+    let m7 = snap.members.iter().find(|m| m.id == 7).unwrap();
+    let expected_bytes: u64 = (0..16u64).map(|w| 100 + w).sum();
+    assert_eq!((m7.pkts, m7.bytes), (16, expected_bytes));
+
+    // Pin critical poll_descriptor and flow_cache_hit pipeline hooks (#19645/#19647/#19648).
+    let poll_src = include_str!("mod.rs");
+    assert!(
+        poll_src.contains(
+            "&& resolution.disposition != ForwardingDisposition::LocalDelivery\n                            && worker_ctx.forwarding.forwarding_groups.is_configured()"
+        ),
+        "miss fast path must gate on forwarding_groups.is_configured() before app_catalog lookup (#19645)"
+    );
+    assert!(
+        poll_src.contains("ForwardingGroupRewalkOutcome::Drop(dec)")
+            && poll_src.contains("DECISION_USE_DROP"),
+        "hit/miss late-DPI Drop must tear down and guard against drop-pinned forwarding (#19645)"
+    );
+    let fc_hit_src = include_str!("flow_cache_hit.rs");
+    assert!(
+        fc_hit_src.contains("worker_ctx.ident.worker_id as usize")
+            && fc_hit_src.contains("cached.fwd_group_decision != 0")
+            && fc_hit_src.contains("worker_ctx.forwarding.forwarding_groups.is_configured()"),
+        "flow-cache hit TX accounting must use worker_id, cached fwd_group_decision, and is_configured() gate (#19648)"
+    );
 }

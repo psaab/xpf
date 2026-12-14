@@ -39,7 +39,7 @@ mod binding;
 mod cgnat;
 mod export;
 mod forwarding;
-mod forwarding_groups;
+pub(super) mod forwarding_groups;
 mod ha;
 mod idle_leases;
 mod inject_packet;

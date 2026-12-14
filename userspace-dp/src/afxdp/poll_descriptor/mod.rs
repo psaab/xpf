@@ -4340,20 +4340,40 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             // one-shot late-binding re-walk and re-steer if an
                             // application-specific term matched.
                             if !resolved.metadata.is_reverse
-                                && worker_ctx
-                                    .forwarding
-                                    .forwarding_groups
-                                    .is_configured()
+                                && worker_ctx.forwarding.forwarding_groups.is_configured()
                             {
                                 let standing_fg = crate::forwarding_groups::FwdDecision(
                                     sessions.fwd_group_decision_for(&flow.forward_key),
                                 );
+                                if standing_fg.decision()
+                                    == crate::forwarding_groups::policy::DECISION_USE_DROP
+                                {
+                                    collect_revoked_flow_cache_keys(
+                                        &resolved.key,
+                                        &flow.forward_key,
+                                        resolved.decision.nat,
+                                        &mut binding.scratch.scratch_filter_revoked_keys,
+                                    );
+                                    binding.scratch.scratch_recycle.push(desc.addr);
+                                    continue;
+                                }
                                 if !standing_fg.is_undecided() && !standing_fg.app_bound() {
                                     let (dpi_app_id, dpi_finalized, _) =
                                         sessions.dpi_state_for(&flow.forward_key);
                                     if !dpi_finalized {
                                         flow_cache_install_failed = true;
                                     } else {
+                                        let rewalk_app_id = if dpi_app_id != 0 {
+                                            dpi_app_id as u32
+                                        } else {
+                                            worker_ctx.forwarding.app_catalog.lookup_admitted(
+                                                flow.forward_key.protocol,
+                                                flow.forward_key.src_port,
+                                                flow.forward_key.dst_port,
+                                                false,
+                                                None,
+                                            ) as u32
+                                        };
                                         let fg_target = resolved
                                             .decision
                                             .nat
@@ -4368,18 +4388,20 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             &flow.forward_key,
                                             fg_target,
                                             meta.protocol,
-                                            dpi_app_id as u32,
+                                            rewalk_app_id,
                                             packet_frame.len() as u64,
                                             standing_fg,
                                         ) {
                                             forwarding_groups_stage::ForwardingGroupRewalkOutcome::Unchanged(dec) => {
                                                 sessions.set_fwd_group_decision(&flow.forward_key, dec.0);
+                                                worker_ctx.shared_sessions.set_fwd_group_decision(&flow.forward_key, dec.0);
                                             }
                                             forwarding_groups_stage::ForwardingGroupRewalkOutcome::Resteered {
                                                 decision: dec,
                                                 resolution: new_res,
                                             } => {
                                                 sessions.set_fwd_group_decision(&flow.forward_key, dec.0);
+                                                worker_ctx.shared_sessions.set_fwd_group_decision(&flow.forward_key, dec.0);
                                                 sessions.update_decision_for_dpi_pbr(
                                                     &flow.forward_key,
                                                     new_res,
@@ -4399,6 +4421,40 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             }
                                             forwarding_groups_stage::ForwardingGroupRewalkOutcome::Drop(dec) => {
                                                 sessions.set_fwd_group_decision(&flow.forward_key, dec.0);
+                                                worker_ctx.shared_sessions.set_fwd_group_decision(&flow.forward_key, dec.0);
+                                                sessions.dpi.remove_session(resolved.session_id);
+                                                if may_revoke {
+                                                    delete_terminal_filtered_session(
+                                                        sessions,
+                                                        binding.bpf_maps.session_map.handle(),
+                                                        crate::afxdp::session_glue::SharedSessionRefs {
+                                                            sessions: worker_ctx.shared_sessions,
+                                                            nat_sessions: worker_ctx.shared_nat_sessions,
+                                                            forward_wire_sessions: worker_ctx
+                                                                .shared_forward_wire_sessions,
+                                                            owner_rg_indexes: &worker_ctx
+                                                                .shared_owner_rg_indexes,
+                                                            peer_worker_commands: worker_ctx
+                                                                .peer_worker_commands,
+                                                            worker_commands_by_id: worker_ctx
+                                                                .worker_commands_by_id,
+                                                            conntrack:
+                                                                crate::afxdp::session_glue::ConntrackFds {
+                                                                    v4: conntrack_v4_fd,
+                                                                    v6: conntrack_v6_fd,
+                                                                },
+                                                            tick: crate::afxdp::session_glue::Tick::from_ns(
+                                                                now_ns,
+                                                            ),
+                                                        },
+                                                        worker_ctx.forwarding,
+                                                        &resolved.key,
+                                                        resolved.decision,
+                                                        &resolved.metadata,
+                                                        resolved.origin,
+                                                        worker_id,
+                                                    );
+                                                }
                                                 collect_revoked_flow_cache_keys(
                                                     &resolved.key,
                                                     &flow.forward_key,
@@ -4432,10 +4488,24 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // below translates a v4->v6 reply back to IPv6. Set for
                         // the reverse companion of a NAT64 flow; `None` otherwise.
                         session_nat64_reverse = resolved.metadata.nat64_reverse;
-                        if !resolved.metadata.is_reverse {
+                        if !resolved.metadata.is_reverse
+                            && worker_ctx.forwarding.forwarding_groups.is_configured()
+                        {
                             session_fwd_group_decision = crate::forwarding_groups::FwdDecision(
                                 sessions.fwd_group_decision_for(&flow.forward_key),
                             );
+                            if session_fwd_group_decision.decision()
+                                == crate::forwarding_groups::policy::DECISION_USE_DROP
+                            {
+                                collect_revoked_flow_cache_keys(
+                                    &resolved.key,
+                                    &flow.forward_key,
+                                    resolved.decision.nat,
+                                    &mut binding.scratch.scratch_filter_revoked_keys,
+                                );
+                                binding.scratch.scratch_recycle.push(desc.addr);
+                                continue;
+                            }
                         }
                         flow_cache_owner_rg_id = resolved.metadata.owner_rg_id;
                         // #3073: carry the admitting rule's hit-counter handle
@@ -6601,6 +6671,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // zero cost and zero allocations when unconfigured.
                         if resolved_in_table
                             && resolution.disposition != ForwardingDisposition::LocalDelivery
+                            && worker_ctx.forwarding.forwarding_groups.is_configured()
                         {
                             let miss_app_id = if worker_ctx.forwarding.has_dpi {
                                 0u32
@@ -9131,6 +9202,10 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                 &flow.forward_key,
                                                 session_fwd_group_decision.0,
                                             );
+                                            worker_ctx.shared_sessions.set_fwd_group_decision(
+                                                &flow.forward_key,
+                                                session_fwd_group_decision.0,
+                                            );
                                         }
                                     }
                                     if track_in_userspace && !forward_installed {
@@ -9871,6 +9946,21 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                 if !dpi_finalized {
                                                     flow_cache_install_failed = true;
                                                 } else {
+                                                    let rewalk_app_id = if dpi_app_id != 0 {
+                                                        dpi_app_id as u32
+                                                    } else {
+                                                        worker_ctx
+                                                            .forwarding
+                                                            .app_catalog
+                                                            .lookup_admitted(
+                                                                flow.forward_key.protocol,
+                                                                flow.forward_key.src_port,
+                                                                flow.forward_key.dst_port,
+                                                                false,
+                                                                None,
+                                                            )
+                                                            as u32
+                                                    };
                                                     match forwarding_groups_stage::rewalk_forwarding_groups_on_dpi_final(
                                                         worker_ctx.forwarding,
                                                         worker_ctx.ha_state,
@@ -9880,7 +9970,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                         &flow.forward_key,
                                                         effective_resolution_target,
                                                         meta.protocol,
-                                                        dpi_app_id as u32,
+                                                        rewalk_app_id,
                                                         packet_frame.len() as u64,
                                                         session_fwd_group_decision,
                                                     ) {
@@ -9890,6 +9980,12 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                                 &flow.forward_key,
                                                                 dec.0,
                                                             );
+                                                            worker_ctx
+                                                                .shared_sessions
+                                                                .set_fwd_group_decision(
+                                                                    &flow.forward_key,
+                                                                    dec.0,
+                                                                );
                                                         }
                                                         forwarding_groups_stage::ForwardingGroupRewalkOutcome::Resteered {
                                                             decision: dec,
@@ -9900,6 +9996,12 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                                 &flow.forward_key,
                                                                 dec.0,
                                                             );
+                                                            worker_ctx
+                                                                .shared_sessions
+                                                                .set_fwd_group_decision(
+                                                                    &flow.forward_key,
+                                                                    dec.0,
+                                                                );
                                                             sessions.update_decision_for_dpi_pbr(
                                                                 &flow.forward_key,
                                                                 new_res,
@@ -9913,6 +10015,52 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                             sessions.set_fwd_group_decision(
                                                                 &flow.forward_key,
                                                                 dec.0,
+                                                            );
+                                                            worker_ctx
+                                                                .shared_sessions
+                                                                .set_fwd_group_decision(
+                                                                    &flow.forward_key,
+                                                                    dec.0,
+                                                                );
+                                                            sessions.dpi.remove_session(miss_sid);
+                                                            delete_terminal_filtered_session(
+                                                                sessions,
+                                                                binding.bpf_maps.session_map.handle(),
+                                                                crate::afxdp::session_glue::SharedSessionRefs {
+                                                                    sessions: worker_ctx
+                                                                        .shared_sessions,
+                                                                    nat_sessions: worker_ctx
+                                                                        .shared_nat_sessions,
+                                                                    forward_wire_sessions: worker_ctx
+                                                                        .shared_forward_wire_sessions,
+                                                                    owner_rg_indexes: &worker_ctx
+                                                                        .shared_owner_rg_indexes,
+                                                                    peer_worker_commands: worker_ctx
+                                                                        .peer_worker_commands,
+                                                                    worker_commands_by_id: worker_ctx
+                                                                        .worker_commands_by_id,
+                                                                    conntrack: crate::afxdp::session_glue::ConntrackFds {
+                                                                        v4: conntrack_v4_fd,
+                                                                        v6: conntrack_v6_fd,
+                                                                    },
+                                                                    tick: crate::afxdp::session_glue::Tick::from_ns(
+                                                                        now_ns,
+                                                                    ),
+                                                                },
+                                                                worker_ctx.forwarding,
+                                                                &flow.forward_key,
+                                                                decision,
+                                                                &miss_meta,
+                                                                SessionOrigin::ForwardFlow,
+                                                                worker_id,
+                                                            );
+                                                            collect_revoked_flow_cache_keys(
+                                                                &flow.forward_key,
+                                                                &flow.forward_key,
+                                                                decision.nat,
+                                                                &mut binding
+                                                                    .scratch
+                                                                    .scratch_filter_revoked_keys,
                                                             );
                                                             binding.scratch.scratch_recycle.push(desc.addr);
                                                             continue;

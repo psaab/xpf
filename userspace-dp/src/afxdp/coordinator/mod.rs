@@ -1038,6 +1038,17 @@ impl Coordinator {
         None
     }
 
+    /// Reports whether `ifindex` has a usable forwarding egress table entry or
+    /// native tunnel endpoint (#19646).
+    pub(crate) fn has_forwarding_egress_ifindex(&self, ifindex: i32) -> bool {
+        ifindex > 0
+            && (self.forwarding.egress.contains_key(&ifindex)
+                || self
+                    .forwarding
+                    .tunnel_endpoint_by_ifindex
+                    .contains_key(&ifindex))
+    }
+
     pub(crate) fn stop_preserving_forwarding(&mut self) {
         self.stop_preserving_forwarding_inner();
     }

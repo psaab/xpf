@@ -290,6 +290,13 @@ pub(super) fn stage_flow_cache_seed(
         entry.backing_install_epoch = sessions
             .backing_install_epoch_for_cache_hit(&flow.forward_key, now_ns)
             .unwrap_or(crate::session::PROBE_NO_BACKING_ROW);
+        entry.fwd_group_decision = if !entry.metadata.is_reverse
+            && worker_ctx.forwarding.forwarding_groups.is_configured()
+        {
+            sessions.fwd_group_decision_for(&flow.forward_key)
+        } else {
+            0
+        };
         flow_cache.insert(entry);
     }
     }
