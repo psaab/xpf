@@ -13,6 +13,8 @@
 //!   watchdog lease-aware, fail-closed whenever `ha_rg_id > 0` and the RG is
 //!   missing/unknown/expired), gating BOTH fast-path data and control punts.
 
+#[path = "tailscale_handshake.rs"]
+mod handshake;
 #[path = "tailscale_punt.rs"]
 mod punt;
 
@@ -34,6 +36,12 @@ pub(crate) use self::punt::{
 };
 #[cfg(test)]
 pub(crate) use self::punt::{AlignedPuntCounters, DISCO_MAGIC, STUN_MAGIC_COOKIE};
+#[cfg(test)]
+use self::handshake::drive_handshake_tick_for_engine;
+use self::handshake::{
+    TailscaleControlThreadHandle, TailscaleHandshakeShared, is_valid_wg_handshake_frame,
+    spawn_tailscale_control_thread, stop_tailscale_control_thread,
+};
 use self::punt::{DiscoPriorityPuntQueue, write_outer_l2_l3_udp_headers};
 
 use crate::afxdp::EpochArcSwap;
@@ -47,9 +55,7 @@ use crate::afxdp::gre::{
 };
 use crate::afxdp::logical_ingress::{LogicalIngressParams, build_logical_ingress_ethernet_packet};
 use crate::afxdp::poll_stages::WgDecapStage;
-#[cfg(test)]
-use crate::afxdp::wg::engine::{EncapError, EncapOutcome};
-use crate::afxdp::wg::engine::{DecapError, WgEngine, WgEngineConfig, WgPeerConfig};
+use crate::afxdp::wg::engine::{DecapError, EncapError, WgEngine, WgEngineConfig, WgPeerConfig};
 use crate::afxdp::wg::session::SessionRole;
 use crate::afxdp::wg::{
     POLY1305_TAG_LEN, WG_DATA_HEADER_LEN, WG_ZERO_PSK, padded_len_capped,
@@ -74,44 +80,27 @@ pub(crate) const MAX_ALLOWED_IPS_PER_PEER: usize = 256;
 /// Maximum identifier length for interface / zone / routing-instance names.
 const MAX_IDENT_LEN: usize = 128;
 
-/// Outcome of processing an inbound UDP datagram in direct-UDP unit tests.
-#[cfg(test)]
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum TailscaleRxOutcome {
-    NotClaimed,
-    StandbyDrop,
-    DecryptedFastPath {
-        peer_pubkey: [u8; 32],
-        inner_offset: usize,
-        inner_len: usize,
-    },
-    Punted(TailscaleDatagramClass),
-    DerpShed,
-    Dropped,
-}
-
 struct TailscalePeerMeta {
     pubkey: [u8; 32],
     endpoint: Option<SocketAddr>,
     allowed_ips: Vec<IpNet>,
     derp_region: u16,
-    has_session: bool,
     rx_packets: Arc<AtomicU64>,
     tx_packets: Arc<AtomicU64>,
 }
 
 #[derive(Clone)]
-struct TailscaleClaimConfig {
-    interface: String,
-    listen_port: u16,
-    transport_addr: Option<Ipv4Addr>,
-    transport_addr6: Option<Ipv6Addr>,
-    zone: String,
-    routing_instance: String,
-    no_transport_checksum: bool,
-    ha_rg_id: i32,
-    derp_bulk_shed: bool,
-    logical_ifindex: i32,
+pub(super) struct TailscaleClaimConfig {
+    pub(super) interface: String,
+    pub(super) listen_port: u16,
+    pub(super) transport_addr: Option<Ipv4Addr>,
+    pub(super) transport_addr6: Option<Ipv6Addr>,
+    pub(super) zone: String,
+    pub(super) routing_instance: String,
+    pub(super) no_transport_checksum: bool,
+    pub(super) ha_rg_id: i32,
+    pub(super) derp_bulk_shed: bool,
+    pub(super) logical_ifindex: i32,
 }
 
 /// Native Tailscale AF_XDP runtime state owned by `Coordinator` and shared
@@ -120,21 +109,30 @@ pub(crate) struct TailscaleRuntime {
     /// 1-instruction relaxed bail-out for non-Tailscale packets on the hot path.
     claimed_fast: AtomicBool,
     /// Lock-free claim config snapshot (swapped under `control_lock`).
-    claim: ArcSwapOption<TailscaleClaimConfig>,
+    claim: Arc<ArcSwapOption<TailscaleClaimConfig>>,
     /// Lock-free `#19592` WireGuard engine.
-    wg_engine: ArcSwapOption<WgEngine>,
+    wg_engine: Arc<ArcSwapOption<WgEngine>>,
     /// Lock-free peer table snapshot (swapped under `control_lock`).
     peers: ArcSwap<FxHashMap<[u8; 32], Arc<TailscalePeerMeta>>>,
     /// Authoritative HA RG runtime shared with `Coordinator.ha.rg_runtime` (10s lease-aware).
     ha_rg_runtime: Arc<EpochArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
     /// Standalone active flag used ONLY when `ha_rg_id == 0`.
-    standalone_ha_active: AtomicBool,
+    standalone_ha_active: Arc<AtomicBool>,
     /// Serializes control-plane writers (`apply_claim`, `sync_peers`); NEVER taken on RX/TX.
     control_lock: Mutex<()>,
-    punt_queue: DiscoPriorityPuntQueue,
+    punt_queue: Arc<DiscoPriorityPuntQueue>,
+    /// Supervised Noise IK handshake/rekey driver state (#19608).
+    handshake_shared: Arc<TailscaleHandshakeShared>,
+    control_thread: Mutex<Option<TailscaleControlThreadHandle>>,
     pub(crate) rx_counters: AlignedRxCounters,
     pub(crate) tx_counters: AlignedTxCounters,
     pub(crate) standby_counters: AlignedStandbyCounters,
+}
+
+impl Drop for TailscaleRuntime {
+    fn drop(&mut self) {
+        stop_tailscale_control_thread(&self.control_thread, &self.handshake_shared);
+    }
 }
 
 impl Default for TailscaleRuntime {
@@ -161,13 +159,18 @@ impl TailscaleRuntime {
     ) -> Self {
         Self {
             claimed_fast: AtomicBool::new(false),
-            claim: ArcSwapOption::empty(),
-            wg_engine: ArcSwapOption::empty(),
+            claim: Arc::new(ArcSwapOption::empty()),
+            wg_engine: Arc::new(ArcSwapOption::empty()),
             peers: ArcSwap::from_pointee(FxHashMap::default()),
             ha_rg_runtime,
-            standalone_ha_active: AtomicBool::new(false),
+            standalone_ha_active: Arc::new(AtomicBool::new(false)),
             control_lock: Mutex::new(()),
-            punt_queue: DiscoPriorityPuntQueue::new(DEFAULT_PUNT_QUEUE_CAPACITY, true),
+            punt_queue: Arc::new(DiscoPriorityPuntQueue::new(
+                DEFAULT_PUNT_QUEUE_CAPACITY,
+                true,
+            )),
+            handshake_shared: Arc::new(TailscaleHandshakeShared::new()),
+            control_thread: Mutex::new(None),
             rx_counters: AlignedRxCounters::new(),
             tx_counters: AlignedTxCounters::new(),
             standby_counters: AlignedStandbyCounters::new(),
@@ -240,6 +243,8 @@ impl TailscaleRuntime {
             self.peers.store(Arc::new(FxHashMap::default()));
             self.standalone_ha_active.store(false, Ordering::Release);
             self.punt_queue.clear();
+            self.handshake_shared.clear();
+            stop_tailscale_control_thread(&self.control_thread, &self.handshake_shared);
             return Ok(self.status());
         }
 
@@ -304,6 +309,7 @@ impl TailscaleRuntime {
             }));
             self.wg_engine.store(Some(engine));
             self.peers.store(Arc::new(FxHashMap::default()));
+            self.handshake_shared.clear();
         }
 
         let cap = if req.punt_queue_capacity == 0 {
@@ -329,6 +335,34 @@ impl TailscaleRuntime {
         });
         self.claim.store(Some(cfg));
         self.claimed_fast.store(true, Ordering::Release);
+
+        let bind_key = (req.listen_port, transport_addr, transport_addr6);
+        if self.handshake_shared.auto_thread_enabled() {
+            let need_spawn = {
+                let guard = self
+                    .control_thread
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                !guard.as_ref().is_some_and(|h| h.matches_bind(bind_key))
+            };
+            if need_spawn {
+                stop_tailscale_control_thread(&self.control_thread, &self.handshake_shared);
+                let handle = spawn_tailscale_control_thread(
+                    bind_key,
+                    Arc::clone(&self.claim),
+                    Arc::clone(&self.wg_engine),
+                    Arc::clone(&self.ha_rg_runtime),
+                    Arc::clone(&self.standalone_ha_active),
+                    Arc::clone(&self.punt_queue),
+                    Arc::clone(&self.handshake_shared),
+                );
+                *self
+                    .control_thread
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(handle);
+            }
+            self.handshake_shared.notify();
+        }
         Ok(self.status())
     }
 
@@ -522,24 +556,11 @@ impl TailscaleRuntime {
                     let existing = next_peers
                         .get(&pubkey)
                         .or_else(|| current_peers.get(&pubkey));
-                    let (prev_has_session, rx_packets, tx_packets) = existing
-                        .map(|p| {
-                            (
-                                p.has_session,
-                                Arc::clone(&p.rx_packets),
-                                Arc::clone(&p.tx_packets),
-                            )
-                        })
+                    let (rx_packets, tx_packets) = existing
+                        .map(|p| (Arc::clone(&p.rx_packets), Arc::clone(&p.tx_packets)))
                         .unwrap_or_else(|| {
-                            (
-                                false,
-                                Arc::new(AtomicU64::new(0)),
-                                Arc::new(AtomicU64::new(0)),
-                            )
+                            (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)))
                         });
-                    let has_session = prev_has_session
-                        || install.is_some()
-                        || engine.peer_has_active_session(&pubkey);
                     if let Some(spec) = install {
                         installs.push(spec);
                     }
@@ -550,7 +571,6 @@ impl TailscaleRuntime {
                             endpoint,
                             allowed_ips,
                             derp_region,
-                            has_session,
                             rx_packets,
                             tx_packets,
                         }),
@@ -599,6 +619,7 @@ impl TailscaleRuntime {
         }
 
         self.peers.store(Arc::new(next_peers));
+        self.handshake_shared.notify();
         Ok(self.status())
     }
 
@@ -804,105 +825,21 @@ impl TailscaleRuntime {
             return WgDecapStage::Decapped(inner_meta, synthetic);
         }
 
+        if class == TailscaleDatagramClass::WgHandshake && is_valid_wg_handshake_frame(record) {
+            self.punt_queue
+                .counters
+                .handshake_punted
+                .fetch_add(1, Ordering::Relaxed);
+            let _ = self
+                .handshake_shared
+                .enqueue_inbound(SocketAddr::new(src_ip, src_port), record);
+            return WgDecapStage::Buffered;
+        }
+
         let _ = self
             .punt_queue
             .enqueue_slice(src_ip, src_port, dst_ip, dst_port, class, record);
         WgDecapStage::Buffered
-    }
-
-    #[cfg(test)]
-    pub(in crate::afxdp) fn process_udp_rx_in_place(
-        &self,
-        src_ip: IpAddr,
-        src_port: u16,
-        dst_ip: IpAddr,
-        dst_port: u16,
-        payload: &mut [u8],
-    ) -> TailscaleRxOutcome {
-        if !self.is_claimed_fast() {
-            return TailscaleRxOutcome::NotClaimed;
-        }
-        let claim_guard = self.claim.load();
-        let Some(claim) = claim_guard.as_ref() else {
-            return TailscaleRxOutcome::NotClaimed;
-        };
-        if dst_port != claim.listen_port {
-            return TailscaleRxOutcome::NotClaimed;
-        }
-        match dst_ip {
-            IpAddr::V4(v4) => {
-                if let Some(bound) = claim.transport_addr
-                    && bound != v4
-                {
-                    return TailscaleRxOutcome::NotClaimed;
-                }
-            }
-            IpAddr::V6(v6) => {
-                if ipv6_addr_is_v4_mapped_or_compat(v6) {
-                    return TailscaleRxOutcome::NotClaimed;
-                }
-                if let Some(bound) = claim.transport_addr6
-                    && bound != v6
-                {
-                    return TailscaleRxOutcome::NotClaimed;
-                }
-            }
-        }
-        if !self.is_ha_active_for(claim) {
-            self.standby_counters
-                .ha_standby_drops
-                .fetch_add(1, Ordering::Relaxed);
-            return TailscaleRxOutcome::StandbyDrop;
-        }
-
-        let class = classify_tailscale_payload(payload);
-        if class == TailscaleDatagramClass::WgTransportData {
-            let engine_guard = self.wg_engine.load();
-            let Some(engine) = engine_guard.as_ref() else {
-                self.rx_counters
-                    .wg_fastpath_drops
-                    .fetch_add(1, Ordering::Relaxed);
-                return TailscaleRxOutcome::Dropped;
-            };
-            match engine.try_decap_in_place(payload) {
-                Ok(outcome) => {
-                    self.rx_counters
-                        .wg_fastpath_rx_packets
-                        .fetch_add(1, Ordering::Relaxed);
-                    self.rx_counters
-                        .wg_fastpath_rx_bytes
-                        .fetch_add(outcome.len as u64, Ordering::Relaxed);
-                    self.bump_peer_rx(&outcome.peer_pubkey);
-                    return TailscaleRxOutcome::DecryptedFastPath {
-                        peer_pubkey: outcome.peer_pubkey,
-                        inner_offset: WG_DATA_HEADER_LEN,
-                        inner_len: outcome.len,
-                    };
-                }
-                Err(DecapError::Keepalive(pk)) => {
-                    self.rx_counters
-                        .wg_fastpath_rx_packets
-                        .fetch_add(1, Ordering::Relaxed);
-                    self.bump_peer_rx(&pk);
-                    return TailscaleRxOutcome::Dropped;
-                }
-                Err(_) => {
-                    self.rx_counters
-                        .wg_fastpath_drops
-                        .fetch_add(1, Ordering::Relaxed);
-                    return TailscaleRxOutcome::Dropped;
-                }
-            }
-        }
-
-        match self
-            .punt_queue
-            .enqueue_slice(src_ip, src_port, dst_ip, dst_port, class, payload)
-        {
-            Ok(c) => TailscaleRxOutcome::Punted(c),
-            Err(true) => TailscaleRxOutcome::DerpShed,
-            Err(false) => TailscaleRxOutcome::Dropped,
-        }
     }
 
     /// Shared HA-judged underlay FIB lookup for Tailscale outer UDP egress.
@@ -1054,17 +991,19 @@ impl TailscaleRuntime {
                 .unwrap_or(0);
             if derp_region > 0 {
                 let mut wg_buf = [0u8; 1984];
-                if let Ok(outcome) = engine.try_encap_capped(
-                    &peer_pubkey,
-                    inner_packet,
-                    &mut wg_buf,
-                    1420,
-                ) {
-                    engine.note_encap_sent(&peer_pubkey, outcome);
-                    let _ = self
-                        .punt_queue
-                        .enqueue_derp_egress_fallback(&peer_pubkey, &wg_buf[..outcome.len]);
-                    self.bump_peer_tx(&peer_pubkey, 1);
+                match engine.try_encap_capped(&peer_pubkey, inner_packet, &mut wg_buf, 1420) {
+                    Ok(outcome) => {
+                        engine.note_encap_sent(&peer_pubkey, outcome);
+                        let _ = self
+                            .punt_queue
+                            .enqueue_derp_egress_fallback(&peer_pubkey, &wg_buf[..outcome.len]);
+                        self.bump_peer_tx(&peer_pubkey, 1);
+                    }
+                    Err(EncapError::NoSession) => {
+                        engine.request_handshake(&peer_pubkey, monotonic_nanos());
+                        self.handshake_shared.notify();
+                    }
+                    Err(_) => {}
                 }
             }
             return None;
@@ -1129,14 +1068,20 @@ impl TailscaleRuntime {
         crate::afxdp::cos::redirect_pool::extend_pooled_for_build(&mut out, max_frame_len);
 
         let built = (|| -> Option<usize> {
-            let outcome = engine
-                .try_encap_capped(
-                    &peer_pubkey,
-                    inner_packet,
-                    out.get_mut(payload_start..payload_start + wg_record_max)?,
-                    inner_budget,
-                )
-                .ok()?;
+            let outcome = match engine.try_encap_capped(
+                &peer_pubkey,
+                inner_packet,
+                out.get_mut(payload_start..payload_start + wg_record_max)?,
+                inner_budget,
+            ) {
+                Ok(o) => o,
+                Err(EncapError::NoSession) => {
+                    engine.request_handshake(&peer_pubkey, monotonic_nanos());
+                    self.handshake_shared.notify();
+                    return None;
+                }
+                Err(_) => return None,
+            };
             let frame_len = write_outer_l2_l3_udp_headers(
                 &mut out,
                 dst_mac,
@@ -1173,99 +1118,6 @@ impl TailscaleRuntime {
         }
     }
 
-    #[cfg(test)]
-    pub(in crate::afxdp) fn encap_tx_batch(
-        &self,
-        peer_pubkey: &[u8; 32],
-        inner_packets: &[&[u8]],
-        outs: &mut [&mut [u8]],
-        inner_budget: usize,
-        outcomes: &mut [EncapOutcome],
-    ) -> Result<usize, EncapError> {
-        let claim_guard = self.claim.load();
-        let Some(claim) = claim_guard.as_ref() else {
-            return Err(EncapError::NoSession);
-        };
-        if !self.is_ha_active_for(claim) {
-            self.standby_counters
-                .ha_standby_drops
-                .fetch_add(inner_packets.len() as u64, Ordering::Relaxed);
-            return Err(EncapError::NoSession);
-        }
-        let engine_guard = self.wg_engine.load();
-        let Some(engine) = engine_guard.as_ref() else {
-            return Err(EncapError::NoSession);
-        };
-        let n = engine.try_encap_batch_into(
-            peer_pubkey,
-            inner_packets,
-            outs,
-            inner_budget,
-            outcomes,
-        )?;
-        let mut total_inner: u64 = 0;
-        for out in outcomes.iter().take(n) {
-            engine.note_encap_sent(peer_pubkey, *out);
-            total_inner += out.inner_len as u64;
-        }
-        self.tx_counters
-            .wg_fastpath_tx_packets
-            .fetch_add(n as u64, Ordering::Relaxed);
-        self.tx_counters
-            .wg_fastpath_tx_bytes
-            .fetch_add(total_inner, Ordering::Relaxed);
-        self.bump_peer_tx(peer_pubkey, n as u64);
-        Ok(n)
-    }
-
-    #[cfg(test)]
-    #[expect(clippy::too_many_arguments, reason = "explicit outer L2/L3/L4 header parameters")]
-    pub(in crate::afxdp) fn build_outer_udp_frame(
-        &self,
-        dst_mac: [u8; 6],
-        src_mac: [u8; 6],
-        vlan_id: u16,
-        src_ip: IpAddr,
-        dst_ip: IpAddr,
-        dst_port: u16,
-        outer_tos: u8,
-        outer_mtu: usize,
-        wg_payload: &[u8],
-        out: &mut [u8],
-    ) -> Option<usize> {
-        let claim_guard = self.claim.load();
-        let claim = claim_guard.as_ref()?;
-        let outer_eth_len: usize = if vlan_id > 0 { 18 } else { 14 };
-        let outer_ip_len: usize = match (src_ip, dst_ip) {
-            (IpAddr::V4(_), IpAddr::V4(_)) => 20,
-            (IpAddr::V6(_), IpAddr::V6(_)) => 40,
-            _ => return None,
-        };
-        let ip_total_len = outer_ip_len.checked_add(8)?.checked_add(wg_payload.len())?;
-        if outer_mtu > 0 && ip_total_len > outer_mtu {
-            return None;
-        }
-        let payload_start: usize = outer_eth_len + outer_ip_len + 8;
-        let frame_len = payload_start.checked_add(wg_payload.len())?;
-        if out.len() < frame_len {
-            return None;
-        }
-        out[payload_start..frame_len].copy_from_slice(wg_payload);
-        write_outer_l2_l3_udp_headers(
-            out,
-            dst_mac,
-            src_mac,
-            vlan_id,
-            src_ip,
-            dst_ip,
-            claim.listen_port,
-            dst_port,
-            outer_tos,
-            claim.no_transport_checksum,
-            wg_payload.len(),
-        )
-    }
-
     pub(crate) fn drain_punted(&self, max: usize) -> Vec<TailscalePuntPacketWire> {
         let iface = self
             .claim
@@ -1299,10 +1151,9 @@ impl TailscaleRuntime {
                     endpoint: p.endpoint.map(|e| e.to_string()).unwrap_or_default(),
                     allowed_ips: p.allowed_ips.iter().map(ToString::to_string).collect(),
                     derp_region: p.derp_region,
-                    has_session: p.has_session
-                        || engine_guard
-                            .as_ref()
-                            .is_some_and(|e| e.peer_has_active_session(&p.pubkey)),
+                    has_session: engine_guard
+                        .as_ref()
+                        .is_some_and(|e| e.peer_has_active_session(&p.pubkey)),
                     rx_packets: p.rx_packets.load(Ordering::Relaxed),
                     tx_packets: p.tx_packets.load(Ordering::Relaxed),
                 })

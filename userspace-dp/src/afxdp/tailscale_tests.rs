@@ -1,7 +1,241 @@
 use super::*;
 use crate::afxdp::poll_stages::{WgDecapStage, stage_wg_decap};
+use crate::afxdp::wg::engine::EncapOutcome;
 use crate::afxdp::wg::{WG_TYPE_DATA, WG_TYPE_INITIATION};
 use crate::protocol::TailscalePeerWire;
+
+/// Outcome of processing an inbound UDP datagram in direct-UDP unit tests.
+#[derive(Debug, PartialEq, Eq)]
+enum TailscaleRxOutcome {
+    NotClaimed,
+    StandbyDrop,
+    DecryptedFastPath {
+        peer_pubkey: [u8; 32],
+        inner_offset: usize,
+        inner_len: usize,
+    },
+    Punted(TailscaleDatagramClass),
+    DerpShed,
+    Dropped,
+}
+
+impl TailscaleRuntime {
+    fn process_udp_rx_in_place(
+        &self,
+        src_ip: IpAddr,
+        src_port: u16,
+        dst_ip: IpAddr,
+        dst_port: u16,
+        payload: &mut [u8],
+    ) -> TailscaleRxOutcome {
+        if !self.is_claimed_fast() {
+            return TailscaleRxOutcome::NotClaimed;
+        }
+        let claim_guard = self.claim.load();
+        let Some(claim) = claim_guard.as_ref() else {
+            return TailscaleRxOutcome::NotClaimed;
+        };
+        if dst_port != claim.listen_port {
+            return TailscaleRxOutcome::NotClaimed;
+        }
+        match dst_ip {
+            IpAddr::V4(v4) => {
+                if let Some(bound) = claim.transport_addr
+                    && bound != v4
+                {
+                    return TailscaleRxOutcome::NotClaimed;
+                }
+            }
+            IpAddr::V6(v6) => {
+                if ipv6_addr_is_v4_mapped_or_compat(v6) {
+                    return TailscaleRxOutcome::NotClaimed;
+                }
+                if let Some(bound) = claim.transport_addr6
+                    && bound != v6
+                {
+                    return TailscaleRxOutcome::NotClaimed;
+                }
+            }
+        }
+        if !self.is_ha_active_for(claim) {
+            self.standby_counters
+                .ha_standby_drops
+                .fetch_add(1, Ordering::Relaxed);
+            return TailscaleRxOutcome::StandbyDrop;
+        }
+
+        let class = classify_tailscale_payload(payload);
+        if class == TailscaleDatagramClass::WgTransportData {
+            let engine_guard = self.wg_engine.load();
+            let Some(engine) = engine_guard.as_ref() else {
+                self.rx_counters
+                    .wg_fastpath_drops
+                    .fetch_add(1, Ordering::Relaxed);
+                return TailscaleRxOutcome::Dropped;
+            };
+            match engine.try_decap_in_place(payload) {
+                Ok(outcome) => {
+                    self.rx_counters
+                        .wg_fastpath_rx_packets
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.rx_counters
+                        .wg_fastpath_rx_bytes
+                        .fetch_add(outcome.len as u64, Ordering::Relaxed);
+                    self.bump_peer_rx(&outcome.peer_pubkey);
+                    return TailscaleRxOutcome::DecryptedFastPath {
+                        peer_pubkey: outcome.peer_pubkey,
+                        inner_offset: WG_DATA_HEADER_LEN,
+                        inner_len: outcome.len,
+                    };
+                }
+                Err(DecapError::Keepalive(pk)) => {
+                    self.rx_counters
+                        .wg_fastpath_rx_packets
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.bump_peer_rx(&pk);
+                    return TailscaleRxOutcome::Dropped;
+                }
+                Err(_) => {
+                    self.rx_counters
+                        .wg_fastpath_drops
+                        .fetch_add(1, Ordering::Relaxed);
+                    return TailscaleRxOutcome::Dropped;
+                }
+            }
+        }
+
+        if class == TailscaleDatagramClass::WgHandshake && is_valid_wg_handshake_frame(payload) {
+            self.punt_queue
+                .counters
+                .handshake_punted
+                .fetch_add(1, Ordering::Relaxed);
+            let _ = self
+                .handshake_shared
+                .enqueue_inbound(SocketAddr::new(src_ip, src_port), payload);
+            return TailscaleRxOutcome::Punted(TailscaleDatagramClass::WgHandshake);
+        }
+
+        match self
+            .punt_queue
+            .enqueue_slice(src_ip, src_port, dst_ip, dst_port, class, payload)
+        {
+            Ok(c) => TailscaleRxOutcome::Punted(c),
+            Err(true) => TailscaleRxOutcome::DerpShed,
+            Err(false) => TailscaleRxOutcome::Dropped,
+        }
+    }
+
+    fn encap_tx_batch(
+        &self,
+        peer_pubkey: &[u8; 32],
+        inner_packets: &[&[u8]],
+        outs: &mut [&mut [u8]],
+        inner_budget: usize,
+        outcomes: &mut [EncapOutcome],
+    ) -> Result<usize, EncapError> {
+        let claim_guard = self.claim.load();
+        let Some(claim) = claim_guard.as_ref() else {
+            return Err(EncapError::NoSession);
+        };
+        if !self.is_ha_active_for(claim) {
+            self.standby_counters
+                .ha_standby_drops
+                .fetch_add(inner_packets.len() as u64, Ordering::Relaxed);
+            return Err(EncapError::NoSession);
+        }
+        let engine_guard = self.wg_engine.load();
+        let Some(engine) = engine_guard.as_ref() else {
+            return Err(EncapError::NoSession);
+        };
+        let n = engine.try_encap_batch_into(
+            peer_pubkey,
+            inner_packets,
+            outs,
+            inner_budget,
+            outcomes,
+        )?;
+        let mut total_inner: u64 = 0;
+        for out in outcomes.iter().take(n) {
+            engine.note_encap_sent(peer_pubkey, *out);
+            total_inner += out.inner_len as u64;
+        }
+        self.tx_counters
+            .wg_fastpath_tx_packets
+            .fetch_add(n as u64, Ordering::Relaxed);
+        self.tx_counters
+            .wg_fastpath_tx_bytes
+            .fetch_add(total_inner, Ordering::Relaxed);
+        self.bump_peer_tx(peer_pubkey, n as u64);
+        Ok(n)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "explicit outer L2/L3/L4 header parameters")]
+    fn build_outer_udp_frame(
+        &self,
+        dst_mac: [u8; 6],
+        src_mac: [u8; 6],
+        vlan_id: u16,
+        src_ip: IpAddr,
+        dst_ip: IpAddr,
+        dst_port: u16,
+        outer_tos: u8,
+        outer_mtu: usize,
+        wg_payload: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize> {
+        let claim_guard = self.claim.load();
+        let claim = claim_guard.as_ref()?;
+        let outer_eth_len: usize = if vlan_id > 0 { 18 } else { 14 };
+        let outer_ip_len: usize = match (src_ip, dst_ip) {
+            (IpAddr::V4(_), IpAddr::V4(_)) => 20,
+            (IpAddr::V6(_), IpAddr::V6(_)) => 40,
+            _ => return None,
+        };
+        let ip_total_len = outer_ip_len.checked_add(8)?.checked_add(wg_payload.len())?;
+        if outer_mtu > 0 && ip_total_len > outer_mtu {
+            return None;
+        }
+        let payload_start: usize = outer_eth_len + outer_ip_len + 8;
+        let frame_len = payload_start.checked_add(wg_payload.len())?;
+        if out.len() < frame_len {
+            return None;
+        }
+        out[payload_start..frame_len].copy_from_slice(wg_payload);
+        write_outer_l2_l3_udp_headers(
+            out,
+            dst_mac,
+            src_mac,
+            vlan_id,
+            src_ip,
+            dst_ip,
+            claim.listen_port,
+            dst_port,
+            outer_tos,
+            claim.no_transport_checksum,
+            wg_payload.len(),
+        )
+    }
+
+    fn drive_handshake_tick(&self, now_ns: u64) -> Vec<(SocketAddr, Vec<u8>)> {
+        let claim_guard = self.claim.load();
+        let Some(claim) = claim_guard.as_ref() else {
+            return Vec::new();
+        };
+        if !self.is_ha_active_for(claim) {
+            return Vec::new();
+        }
+        let engine_guard = self.wg_engine.load();
+        let Some(engine) = engine_guard.as_ref() else {
+            return Vec::new();
+        };
+        drive_handshake_tick_for_engine(engine, &self.handshake_shared, now_ns)
+    }
+
+    fn disable_auto_control_thread(&self) {
+        self.handshake_shared.set_auto_thread(false);
+        stop_tailscale_control_thread(&self.control_thread, &self.handshake_shared);
+    }
+}
 
 fn sample_privkey_hex(seed: u8) -> String {
     let mut key = [seed; 32];
@@ -1345,4 +1579,412 @@ fn drain_punt_status_summary_is_peer_count_independent_19620() {
     let full = rt.status();
     assert_eq!(full.peer_count, 256);
     assert_eq!(full.peers.len(), 256);
+}
+
+#[test]
+fn production_metadata_only_noise_ik_handshake_rekey_and_helper_restart_19608() {
+    let build_fwd = |ts: &Arc<TailscaleRuntime>,
+                     local_ip: Ipv4Addr,
+                     peer_ip: Ipv4Addr,
+                     logical_ifindex: i32|
+     -> ForwardingState {
+        let mut fwd = ForwardingState::default();
+        fwd.tailscale = Arc::clone(ts);
+        fwd.zone_name_to_id.insert("tailscale".into(), 9);
+        fwd.ifindex_to_zone_id.insert(logical_ifindex, 9);
+        fwd.ifindex_to_name.insert(logical_ifindex, "ts0".into());
+        fwd.egress.insert(
+            5,
+            crate::afxdp::EgressInterface {
+                bind_ifindex: 5,
+                vlan_id: 0,
+                mtu: 1500,
+                src_mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+                zone_id: 2,
+                redundancy_group: 0,
+                primary_v4: Some(local_ip),
+                primary_v6: None,
+            },
+        );
+        fwd.routes_v4.insert(
+            "inet.0".into(),
+            vec![crate::afxdp::types::RouteEntryV4::single(
+                crate::prefix::PrefixV4::from_net("198.51.100.0/24".parse().expect("prefix")),
+                5,
+                0,
+                None,
+                false,
+                String::new(),
+                1,
+            )],
+        );
+        fwd.neighbors.insert(
+            (5, IpAddr::V4(peer_ip)),
+            crate::afxdp::NeighborEntry {
+                mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x02],
+            },
+        );
+        fwd
+    };
+
+    let build_lan_frame = |src: [u8; 4], dst: [u8; 4], body: &[u8]| -> Vec<u8> {
+        let inner = sample_ipv4_udp_packet(src, dst, 0, body);
+        let mut lan = vec![0u8; 14 + inner.len()];
+        lan[0..6].copy_from_slice(&[0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
+        lan[6..12].copy_from_slice(&[0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        lan[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        lan[14..].copy_from_slice(&inner);
+        lan
+    };
+
+    let mk_decision = |logical_ifindex: i32| SessionDecision {
+        resolution: crate::afxdp::ForwardingResolution {
+            disposition: ForwardingDisposition::ForwardCandidate,
+            local_ifindex: 0,
+            egress_ifindex: logical_ifindex,
+            tx_ifindex: 0,
+            tunnel_endpoint_id: 0,
+            next_hop: None,
+            neighbor_mac: None,
+            src_mac: None,
+            tx_vlan_id: 0,
+            source_ifindex: 0,
+            route_mtu: 0,
+            transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
+        },
+        nat: crate::afxdp::NatDecision::default(),
+        install_table_domain: 0,
+        install_table_check: 0,
+    };
+
+    let ip_a = Ipv4Addr::new(198, 51, 100, 1);
+    let ip_b = Ipv4Addr::new(198, 51, 100, 2);
+    let priv_a_hex = sample_privkey_hex(0x41);
+    let priv_b_hex = sample_privkey_hex(0x52);
+
+    let setup_node = |priv_hex: &str, local_ip: Ipv4Addr, logical_ifindex: i32| -> Arc<TailscaleRuntime> {
+        let rt = Arc::new(TailscaleRuntime::default());
+        rt.disable_auto_control_thread();
+        rt.apply_claim(&TailscaleClaimRequest {
+            interface: "ts0".into(),
+            listen_port: 41641,
+            transport_addr: local_ip.to_string(),
+            zone: "tailscale".into(),
+            logical_ifindex,
+            ha_active: true,
+            tailscale_local_privkey_hex: priv_hex.into(),
+            ..Default::default()
+        })
+        .expect("claim");
+        rt
+    };
+
+    let node_a = setup_node(&priv_a_hex, ip_a, 77);
+    let node_b = setup_node(&priv_b_hex, ip_b, 88);
+
+    let pub_a = node_a.wg_engine.load_full().unwrap().local_public_key();
+    let pub_b = node_b.wg_engine.load_full().unwrap().local_public_key();
+
+    // Production Go metadata ONLY: NO send_key, NO recv_key, NO local_index, NO peer_index!
+    let sync_a_req = TailscalePeerSyncRequest {
+        interface: "ts0".into(),
+        peers: vec![TailscalePeerWire {
+            public_key_hex: encode_hex(&pub_b),
+            endpoint: format!("{ip_b}:41641"),
+            allowed_ips: vec!["100.64.0.2/32".into()],
+            derp_region: 900,
+            ..Default::default()
+        }],
+    };
+    let sync_b_req = TailscalePeerSyncRequest {
+        interface: "ts0".into(),
+        peers: vec![TailscalePeerWire {
+            public_key_hex: encode_hex(&pub_a),
+            endpoint: format!("{ip_a}:41641"),
+            allowed_ips: vec!["100.64.0.1/32".into()],
+            derp_region: 900,
+            ..Default::default()
+        }],
+    };
+    node_a.sync_peers(&sync_a_req).expect("sync A");
+    node_b.sync_peers(&sync_b_req).expect("sync B");
+
+    assert!(!node_a.status().peers[0].has_session);
+    assert!(!node_b.status().peers[0].has_session);
+
+    let fwd_a = build_fwd(&node_a, ip_a, ip_b, 77);
+    let fwd_b = build_fwd(&node_b, ip_b, ip_a, 88);
+    let in_meta = ForwardPacketMeta {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_UDP,
+        l3_offset: 14,
+        l4_offset: 34,
+        ..ForwardPacketMeta::default()
+    };
+
+    let pump_handshake = |init: &Arc<TailscaleRuntime>,
+                          resp: &Arc<TailscaleRuntime>,
+                          init_ip: Ipv4Addr,
+                          resp_ip: Ipv4Addr,
+                          init_fwd: &ForwardingState,
+                          resp_fwd: &ForwardingState,
+                          now_ns: u64| {
+        let scratch = crate::afxdp::wg::WgWorkerScratch::new(4096);
+        let mut reasm = crate::afxdp::gre_reassembly::GreReassembler::new();
+        let mut allow = |_: &[u8], _: UserspaceDpMeta| true;
+
+        let mut feed_udp = |dst_ts: &Arc<TailscaleRuntime>,
+                        src_ts: &Arc<TailscaleRuntime>,
+                        src_ip: Ipv4Addr,
+                        dst_ip: Ipv4Addr,
+                        dst_fwd: &ForwardingState,
+                        payload: &[u8]| {
+            let mut wire = vec![0u8; 512];
+            let len = src_ts
+                .build_outer_udp_frame(
+                    [0x02; 6],
+                    [0x04; 6],
+                    0,
+                    IpAddr::V4(src_ip),
+                    IpAddr::V4(dst_ip),
+                    41641,
+                    0,
+                    1500,
+                    payload,
+                    &mut wire,
+                )
+                .expect("build outer udp");
+            wire.truncate(len);
+            let meta = UserspaceDpMeta {
+                addr_family: libc::AF_INET as u8,
+                protocol: PROTO_UDP,
+                l3_offset: 14,
+                l4_offset: 34,
+                payload_offset: 42,
+                pkt_len: wire.len() as u16,
+                ingress_ifindex: 5,
+                ..UserspaceDpMeta::default()
+            };
+            let _ = stage_wg_decap(&wire, meta, dst_fwd, &scratch, &mut reasm, 0, &mut allow);
+            let _ = dst_ts;
+        };
+
+        // 1. Initiator produces Type-1 msg1
+        let out1 = init.drive_handshake_tick(now_ns);
+        assert_eq!(out1.len(), 1, "expected 1 Noise IK initiation");
+        assert_eq!(out1[0].1.len(), crate::afxdp::wg::WG_MSG_INIT_LEN);
+        feed_udp(resp, init, init_ip, resp_ip, resp_fwd, &out1[0].1);
+
+        // 2. Responder consumes Type-1 and produces Type-2 msg2
+        let out2 = resp.drive_handshake_tick(now_ns + 1_000_000);
+        assert_eq!(out2.len(), 1, "expected 1 Noise IK response");
+        assert_eq!(out2[0].1.len(), crate::afxdp::wg::WG_MSG_RESPONSE_LEN);
+        feed_udp(init, resp, resp_ip, init_ip, init_fwd, &out2[0].1);
+
+        // 3. Initiator consumes Type-2 and emits confirmation keepalive
+        let out3 = init.drive_handshake_tick(now_ns + 2_000_000);
+        assert_eq!(out3.len(), 1, "expected confirmation keepalive after msg2");
+        feed_udp(resp, init, init_ip, resp_ip, resp_fwd, &out3[0].1);
+    };
+
+    // 1. First egress packet hits NoSession -> arms request_handshake!
+    let lan_ab = build_lan_frame([100, 64, 0, 1], [100, 64, 0, 2], b"first-egress");
+    assert!(
+        node_a
+            .encap_egress_frame(&lan_ab, in_meta, &mk_decision(77), &fwd_a, None)
+            .is_none(),
+        "first egress before handshake must return None and arm request_handshake"
+    );
+
+    let t0 = monotonic_nanos();
+    pump_handshake(&node_a, &node_b, ip_a, ip_b, &fwd_a, &fwd_b, t0);
+    assert!(node_a.status().peers[0].has_session, "node A must have negotiated session");
+    assert!(node_b.status().peers[0].has_session, "node B must have negotiated session");
+
+    // 2. Bidirectional encrypted fast-path traffic A -> B AND B -> A!
+    let verify_bidir = |a: &Arc<TailscaleRuntime>,
+                        b: &Arc<TailscaleRuntime>,
+                        fa: &ForwardingState,
+                        fb: &ForwardingState,
+                        msg_ab: &[u8],
+                        msg_ba: &[u8]| {
+        let scratch = crate::afxdp::wg::WgWorkerScratch::new(4096);
+        let mut reasm = crate::afxdp::gre_reassembly::GreReassembler::new();
+        let mut allow = |_: &[u8], _: UserspaceDpMeta| true;
+
+        let f_ab = build_lan_frame([100, 64, 0, 1], [100, 64, 0, 2], msg_ab);
+        let enc_ab = a
+            .encap_egress_frame(&f_ab, in_meta, &mk_decision(77), fa, None)
+            .expect("encap A->B");
+        let meta_ab = UserspaceDpMeta {
+            addr_family: libc::AF_INET as u8,
+            protocol: PROTO_UDP,
+            l3_offset: 14,
+            l4_offset: 34,
+            payload_offset: 42,
+            pkt_len: enc_ab.len() as u16,
+            ingress_ifindex: 5,
+            ..UserspaceDpMeta::default()
+        };
+        match stage_wg_decap(&enc_ab, meta_ab, fb, &scratch, &mut reasm, 0, &mut allow) {
+            WgDecapStage::Decapped(_, synth) => {
+                assert_eq!(&synth[14 + 28..14 + 28 + msg_ab.len()], msg_ab);
+            }
+            _ => panic!("expected Decapped A->B"),
+        }
+
+        let f_ba = build_lan_frame([100, 64, 0, 2], [100, 64, 0, 1], msg_ba);
+        let enc_ba = b
+            .encap_egress_frame(&f_ba, in_meta, &mk_decision(88), fb, None)
+            .expect("encap B->A");
+        let meta_ba = UserspaceDpMeta {
+            addr_family: libc::AF_INET as u8,
+            protocol: PROTO_UDP,
+            l3_offset: 14,
+            l4_offset: 34,
+            payload_offset: 42,
+            pkt_len: enc_ba.len() as u16,
+            ingress_ifindex: 5,
+            ..UserspaceDpMeta::default()
+        };
+        match stage_wg_decap(&enc_ba, meta_ba, fa, &scratch, &mut reasm, 0, &mut allow) {
+            WgDecapStage::Decapped(_, synth) => {
+                assert_eq!(&synth[14 + 28..14 + 28 + msg_ba.len()], msg_ba);
+            }
+            _ => panic!("expected Decapped B->A"),
+        }
+    };
+
+    verify_bidir(&node_a, &node_b, &fwd_a, &fwd_b, b"hello-noise-ab", b"reply-noise-ba");
+
+    // 3. Rekey: request rekey on A, negotiate fresh session with new local_index, verify traffic!
+    let idx_before = node_a
+        .wg_engine
+        .load_full()
+        .unwrap()
+        .current_session_local_index(&pub_b);
+    node_a.wg_engine.load_full().unwrap().request_rekey(&pub_b);
+    pump_handshake(&node_a, &node_b, ip_a, ip_b, &fwd_a, &fwd_b, t0 + 10_000_000_000);
+    let idx_after = node_a
+        .wg_engine
+        .load_full()
+        .unwrap()
+        .current_session_local_index(&pub_b);
+    assert_ne!(idx_before, idx_after, "rekey must install a fresh session local_index");
+    verify_bidir(&node_a, &node_b, &fwd_a, &fwd_b, b"post-rekey-ab", b"post-rekey-ba");
+
+    // 4. Fresh helper restart on node A (replay ONLY claim + key-stripped peer metadata):
+    // Wait > 2 whitened TAI64N ticks (~35ms) so the fresh helper's wall-clock
+    // TAI64N advances past the pre-restart rekey's whitened tick (RFC anti-replay).
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    let node_a_restarted = setup_node(&priv_a_hex, ip_a, 77);
+    node_a_restarted.sync_peers(&sync_a_req).expect("replay sync A");
+    assert!(!node_a_restarted.status().peers[0].has_session);
+    let fwd_a2 = build_fwd(&node_a_restarted, ip_a, ip_b, 77);
+
+    assert!(
+        node_a_restarted
+            .encap_egress_frame(&lan_ab, in_meta, &mk_decision(77), &fwd_a2, None)
+            .is_none()
+    );
+    pump_handshake(
+        &node_a_restarted,
+        &node_b,
+        ip_a,
+        ip_b,
+        &fwd_a2,
+        &fwd_b,
+        monotonic_nanos(),
+    );
+    assert!(node_a_restarted.status().peers[0].has_session);
+    verify_bidir(
+        &node_a_restarted,
+        &node_b,
+        &fwd_a2,
+        &fwd_b,
+        b"after-restart-ab",
+        b"after-restart-ba",
+    );
+}
+
+#[test]
+fn tailscale_control_thread_negotiates_over_real_udp_sockets_19608() {
+    // Allocate two free loopback UDP ports by binding & releasing ephemeral sockets.
+    let probe_a = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind probe A");
+    let port_a = probe_a.local_addr().unwrap().port();
+    let probe_b = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind probe B");
+    let port_b = probe_b.local_addr().unwrap().port();
+    drop(probe_a);
+    drop(probe_b);
+
+    let rt_a = Arc::new(TailscaleRuntime::default());
+    let rt_b = Arc::new(TailscaleRuntime::default());
+
+    rt_a.apply_claim(&TailscaleClaimRequest {
+        interface: "ts0".into(),
+        listen_port: port_a,
+        transport_addr: "127.0.0.1".into(),
+        ha_active: true,
+        tailscale_local_privkey_hex: sample_privkey_hex(0x61).into(),
+        ..Default::default()
+    })
+    .expect("claim A");
+    rt_b.apply_claim(&TailscaleClaimRequest {
+        interface: "ts0".into(),
+        listen_port: port_b,
+        transport_addr: "127.0.0.1".into(),
+        ha_active: true,
+        tailscale_local_privkey_hex: sample_privkey_hex(0x72).into(),
+        ..Default::default()
+    })
+    .expect("claim B");
+
+    let pub_a = rt_a.wg_engine.load_full().unwrap().local_public_key();
+    let pub_b = rt_b.wg_engine.load_full().unwrap().local_public_key();
+
+    rt_a.sync_peers(&TailscalePeerSyncRequest {
+        interface: "ts0".into(),
+        peers: vec![TailscalePeerWire {
+            public_key_hex: encode_hex(&pub_b),
+            endpoint: format!("127.0.0.1:{port_b}"),
+            allowed_ips: vec!["100.64.0.2/32".into()],
+            ..Default::default()
+        }],
+    })
+    .expect("sync A");
+    rt_b.sync_peers(&TailscalePeerSyncRequest {
+        interface: "ts0".into(),
+        peers: vec![TailscalePeerWire {
+            public_key_hex: encode_hex(&pub_a),
+            endpoint: format!("127.0.0.1:{port_a}"),
+            allowed_ips: vec!["100.64.0.1/32".into()],
+            ..Default::default()
+        }],
+    })
+    .expect("sync B");
+
+    // Arm handshake request on A (as NoSession on first egress does) and notify!
+    rt_a.wg_engine
+        .load_full()
+        .unwrap()
+        .request_handshake(&pub_b, monotonic_nanos());
+    rt_a.handshake_shared.notify();
+
+    // Both background control threads must complete Noise IK over real UDP sockets!
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if rt_a.status().peers[0].has_session && rt_b.status().peers[0].has_session {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        rt_a.status().peers[0].has_session,
+        "node A control thread did not complete live UDP Noise IK handshake"
+    );
+    assert!(
+        rt_b.status().peers[0].has_session,
+        "node B control thread did not complete live UDP Noise IK handshake"
+    );
 }
