@@ -12,7 +12,7 @@ use crate::afxdp::stage_profile::{
     ProfileStage,
 };
 use crate::afxdp::trace::{PacketTraceBuilder, TraceDropReason, TraceVerdict};
-use crate::afxdp::types::{SessionFlow, UserspaceDpMeta};
+use crate::afxdp::types::{ForwardingState, SessionFlow, UserspaceDpMeta};
 use crate::afxdp::worker::BindingWorker;
 use crate::session::{SessionDecision, SessionTable};
 
@@ -114,6 +114,8 @@ impl<'a> PollBatchObs<'a> {
         physical_ingress_ifindex: i32,
         ingress_queue: u32,
         meta: UserspaceDpMeta,
+        forwarding: &ForwardingState,
+        ingress_zone_override: Option<u32>,
         flow: Option<&SessionFlow>,
         was_decapped: bool,
     ) -> Option<PacketTraceBuilder> {
@@ -129,6 +131,8 @@ impl<'a> PollBatchObs<'a> {
             physical_ingress_ifindex,
             ingress_queue,
             meta,
+            forwarding,
+            ingress_zone_override,
             flow,
             was_decapped,
         )
@@ -269,6 +273,8 @@ fn start_trace_cold(
     physical_ingress_ifindex: i32,
     ingress_queue: u32,
     meta: UserspaceDpMeta,
+    forwarding: &ForwardingState,
+    ingress_zone_override: Option<u32>,
     flow: Option<&SessionFlow>,
     was_decapped: bool,
 ) -> Option<PacketTraceBuilder> {
@@ -280,6 +286,8 @@ fn start_trace_cold(
         physical_ingress_ifindex,
         ingress_queue,
         meta,
+        forwarding,
+        ingress_zone_override,
         flow,
         was_decapped,
     )

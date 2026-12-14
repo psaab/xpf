@@ -449,3 +449,132 @@ fn trace_physical_trunk_filter_captures_tagged_children_and_child_stays_selectiv
         .is_none()
     );
 }
+
+#[test]
+fn trace_zone_filter_resolves_native_afxdp_ingress_zone_and_preserves_overrides_19683() {
+    use crate::afxdp::stage_profile::ObservabilityHub;
+    use crate::afxdp::types::{ForwardingState, SessionFlow, UserspaceDpMeta};
+    use crate::session::{SessionKey, TunnelDiscriminator};
+
+    let mut forwarding = ForwardingState::default();
+    forwarding.ifindex_to_zone_id.insert(10, 7);
+
+    let src = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 5));
+    let dst = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20));
+    let flow = SessionFlow {
+        src_ip: src,
+        dst_ip: dst,
+        forward_key: SessionKey {
+            addr_family: libc::AF_INET as u8,
+            protocol: 6,
+            src_ip: src,
+            dst_ip: dst,
+            src_port: 40000,
+            dst_port: 443,
+            routing_domain: 0,
+            discriminator: TunnelDiscriminator::None,
+        },
+    };
+    let native_meta = UserspaceDpMeta {
+        ingress_ifindex: 5,
+        ingress_zone: 0,
+        protocol: 6,
+        pkt_len: 128,
+        ..UserspaceDpMeta::default()
+    };
+
+    // 1. Zone filter matching configured zone 7 admits native ingress and stamps zone 7.
+    let obs = ObservabilityHub::new();
+    let mut cfg = TraceSessionConfig::default();
+    cfg.filter.ingress_zone_id = 7;
+    obs.arm_trace(cfg, 1_000_000_000);
+    let b = PacketTraceBuilder::start_from_flow(
+        &obs,
+        1_000_001_000,
+        0,
+        10,
+        5,
+        0,
+        native_meta,
+        &forwarding,
+        None,
+        Some(&flow),
+        false,
+    )
+    .expect("native AF_XDP ingress with meta.ingress_zone=0 must match configured zone 7");
+    assert_eq!(b.record().ingress_zone_id, 7);
+
+    // 2. Different-zone filter (zone 9) excludes native ingress on zone 7.
+    let mut wrong_cfg = TraceSessionConfig::default();
+    wrong_cfg.filter.ingress_zone_id = 9;
+    obs.arm_trace(wrong_cfg, 2_000_000_000);
+    assert!(
+        PacketTraceBuilder::start_from_flow(
+            &obs,
+            2_000_001_000,
+            0,
+            10,
+            5,
+            0,
+            native_meta,
+            &forwarding,
+            None,
+            Some(&flow),
+            false,
+        )
+        .is_none()
+    );
+
+    // 3. Unrestricted trace attributes zone 7 for native ingress.
+    obs.arm_trace(TraceSessionConfig::default(), 3_000_000_000);
+    let b_unrestricted = PacketTraceBuilder::start_from_flow(
+        &obs,
+        3_000_001_000,
+        0,
+        10,
+        5,
+        0,
+        native_meta,
+        &forwarding,
+        None,
+        Some(&flow),
+        false,
+    )
+    .expect("unrestricted native trace");
+    assert_eq!(b_unrestricted.record().ingress_zone_id, 7);
+
+    // 4. Validated fabric override and decapsulated meta.ingress_zone are preserved.
+    let b_fabric = PacketTraceBuilder::start_from_flow(
+        &obs,
+        3_000_002_000,
+        0,
+        10,
+        5,
+        0,
+        native_meta,
+        &forwarding,
+        Some(12),
+        Some(&flow),
+        false,
+    )
+    .expect("fabric override trace");
+    assert_eq!(b_fabric.record().ingress_zone_id, 12);
+
+    let mut decap_meta = native_meta;
+    decap_meta.ingress_zone = 15;
+    let b_decap = PacketTraceBuilder::start_from_flow(
+        &obs,
+        3_000_003_000,
+        0,
+        10,
+        10,
+        0,
+        decap_meta,
+        &forwarding,
+        None,
+        Some(&flow),
+        true,
+    )
+    .expect("decapped trace");
+    assert_eq!(b_decap.record().ingress_zone_id, 15);
+}

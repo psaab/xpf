@@ -2021,6 +2021,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     trace_physical_ifindex,
                     binding.queue_id,
                     meta,
+                    worker_ctx.forwarding,
+                    ingress_zone_override,
                     flow.as_ref(),
                     owned_packet_frame.is_some(),
                 );

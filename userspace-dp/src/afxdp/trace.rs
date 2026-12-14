@@ -779,6 +779,32 @@ impl PacketTraceBuilder {
         }
     }
 
+    /// Resolve the logical ingress zone ID for packet tracing when trace is armed (#19683).
+    ///
+    /// Precedence:
+    /// 1. Validated fabric `ingress_zone_override` (if nonzero)
+    /// 2. Explicit `meta.ingress_zone` (e.g., decapsulation / loopback / synthetic ICMP)
+    /// 3. Configured logical interface zone from `forwarding.ifindex_to_zone_id`
+    #[inline]
+    pub(in crate::afxdp) fn resolve_ingress_zone_id(
+        forwarding: &super::types::ForwardingState,
+        logical_ingress_ifindex: i32,
+        meta_ingress_zone: u32,
+        ingress_zone_override: Option<u32>,
+    ) -> u16 {
+        if let Some(z) = ingress_zone_override.filter(|&z| z != 0) {
+            return z as u16;
+        }
+        if meta_ingress_zone != 0 {
+            return meta_ingress_zone as u16;
+        }
+        forwarding
+            .ifindex_to_zone_id
+            .get(&logical_ingress_ifindex)
+            .copied()
+            .unwrap_or(0) as u16
+    }
+
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::afxdp) fn start_from_flow(
@@ -789,10 +815,18 @@ impl PacketTraceBuilder {
         physical_ingress_ifindex: i32,
         ingress_queue: u32,
         meta: super::types::UserspaceDpMeta,
+        forwarding: &super::types::ForwardingState,
+        ingress_zone_override: Option<u32>,
         flow: Option<&super::types::SessionFlow>,
         was_decapped: bool,
     ) -> Option<Self> {
         let f = flow?;
+        let ingress_zone_id = Self::resolve_ingress_zone_id(
+            forwarding,
+            ingress_ifindex,
+            meta.ingress_zone,
+            ingress_zone_override,
+        );
         let mut b = obs.maybe_start_trace_packet(
             now_ns,
             worker_id,
@@ -800,7 +834,7 @@ impl PacketTraceBuilder {
             physical_ingress_ifindex,
             ingress_queue,
             meta.ingress_vlan_id,
-            meta.ingress_zone as u16,
+            ingress_zone_id,
             meta.protocol,
             f.src_ip,
             f.dst_ip,
