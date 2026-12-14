@@ -133,6 +133,7 @@ func (g *Generator) Run(ctx context.Context) error {
 	if c.VLAN > 4095 {
 		return fmt.Errorf("trafficgen: invalid VLAN ID %d (want 0..4095)", c.VLAN)
 	}
+	defer g.flushTx()
 
 	sched, err := g.EffectiveSizes()
 	if err != nil {
@@ -281,6 +282,12 @@ func (g *Generator) Run(ctx context.Context) error {
 		if c.MaxPackets > 0 && idx >= c.MaxPackets {
 			return nil
 		}
+	}
+}
+
+func (g *Generator) flushTx() {
+	if f, ok := g.tx.(interface{ Flush() }); ok {
+		f.Flush()
 	}
 }
 

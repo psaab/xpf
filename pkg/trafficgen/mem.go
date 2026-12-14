@@ -3,6 +3,7 @@ package trafficgen
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -24,12 +25,14 @@ type memItem struct {
 // MemBackend is an unprivileged in-memory TxBackend + RxBackend pair suitable
 // for unit tests and single-process loopback self-validation.
 type MemBackend struct {
-	ch     chan memItem
-	fault  FaultInjector
-	mu     sync.Mutex
-	closed bool
-	seq    uint64
-	held   *memItem
+	ch           chan memItem
+	fault        FaultInjector
+	mu           sync.Mutex
+	closed       bool
+	seq          uint64
+	held         *memItem
+	flushHeld    bool
+	hasFlushHeld uint32 // atomic mirror of (flushHeld && held != nil) for lock-free Recv fast path
 }
 
 func NewMemBackend(capacity int, fault FaultInjector) *MemBackend {
@@ -47,6 +50,10 @@ func (m *MemBackend) SendBatch(frames [][]byte) (int, error) {
 	defer m.mu.Unlock()
 	if m.closed {
 		return 0, errors.New("trafficgen: mem backend closed")
+	}
+	if m.flushHeld {
+		m.flushHeld = false
+		atomic.StoreUint32(&m.hasFlushHeld, 0)
 	}
 	sent := 0
 	for _, f := range frames {
@@ -99,6 +106,31 @@ func (m *MemBackend) enqueue(item memItem) bool {
 	}
 }
 
+// Flush makes any reorder-held frame observable to Recv without blocking even
+// if the channel is currently full.
+func (m *MemBackend) Flush() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.flushLocked()
+}
+
+func (m *MemBackend) flushLocked() {
+	if m.held == nil {
+		m.flushHeld = false
+		atomic.StoreUint32(&m.hasFlushHeld, 0)
+		return
+	}
+	if m.enqueue(*m.held) {
+		m.held = nil
+		m.flushHeld = false
+		atomic.StoreUint32(&m.hasFlushHeld, 0)
+		return
+	}
+	// Channel is full; Recv will drain m.ch first and then deliver m.held.
+	m.flushHeld = true
+	atomic.StoreUint32(&m.hasFlushHeld, 1)
+}
+
 func (m *MemBackend) Recv(fn func(frame []byte, rxNanos int64)) int {
 	n := 0
 	for n < 256 {
@@ -107,6 +139,31 @@ func (m *MemBackend) Recv(fn func(frame []byte, rxNanos int64)) int {
 			fn(item.frame, item.rxNanos)
 			n++
 		default:
+			if atomic.LoadUint32(&m.hasFlushHeld) == 0 {
+				return n
+			}
+			m.mu.Lock()
+			select {
+			case item := <-m.ch:
+				m.mu.Unlock()
+				fn(item.frame, item.rxNanos)
+				n++
+				continue
+			default:
+			}
+			if !m.flushHeld || m.held == nil {
+				m.flushHeld = false
+				atomic.StoreUint32(&m.hasFlushHeld, 0)
+				m.mu.Unlock()
+				return n
+			}
+			item := *m.held
+			m.held = nil
+			m.flushHeld = false
+			atomic.StoreUint32(&m.hasFlushHeld, 0)
+			m.mu.Unlock()
+			fn(item.frame, item.rxNanos)
+			n++
 			return n
 		}
 	}
@@ -116,6 +173,7 @@ func (m *MemBackend) Recv(fn func(frame []byte, rxNanos int64)) int {
 func (m *MemBackend) Close() error {
 	m.mu.Lock()
 	m.closed = true
+	m.flushLocked()
 	m.mu.Unlock()
 	return nil
 }

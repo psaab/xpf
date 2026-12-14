@@ -293,6 +293,55 @@ func TestFaultDetectionLossDupReorderCorrupt(t *testing.T) {
 		}
 	})
 
+	t.Run("reorder_exact_boundary_multiple_flushes_tail", func(t *testing.T) {
+		mem := NewMemBackend(512, FaultInjector{ReorderEvery: 5})
+		sink := runFaultCase(t, mem, 10)
+		if sink.Valid() != 10 {
+			t.Fatalf("valid=%d want 10 (final held reorder frame must not be dropped)", sink.Valid())
+		}
+		if sink.Loss() != 0 {
+			t.Fatalf("loss=%d want 0", sink.Loss())
+		}
+		if sink.Reorder() != 1 {
+			t.Fatalf("reorder=%d want 1 (interior frame 5 reordered behind 6)", sink.Reorder())
+		}
+		if loss, _ := sink.ReconcileLoss(10); loss != 0 {
+			t.Fatalf("reconciled loss=%d want 0", loss)
+		}
+	})
+
+	t.Run("reorder_flush_on_full_capacity_one_channel", func(t *testing.T) {
+		mem := NewMemBackend(1, FaultInjector{ReorderEvery: 2})
+		defer mem.Close()
+
+		tmpl := buildTemplateV4(ProtoUDP, 64, [6]byte{}, [6]byte{}, 0x0a000002, 64, 1234, 5201, 0)
+		f0 := make([]byte, len(tmpl))
+		f1 := make([]byte, len(tmpl))
+		stampPacketV4(f0, tmpl, 0, 0, 0x0a000001, 0x0a000002, 1234, 0, true)
+		stampPacketV4(f1, tmpl, 0, 1, 0x0a000001, 0x0a000002, 1234, 0, true)
+
+		// f0 fills the capacity-1 channel; f1 is held as the reorder boundary.
+		n, err := mem.SendBatch([][]byte{f0, f1})
+		if err != nil || n != 2 {
+			t.Fatalf("SendBatch=(%d, %v) want (2, nil)", n, err)
+		}
+		// Flush must not block when channel is full, and Recv must deliver both f0 and f1.
+		mem.Flush()
+
+		var gotSeqs []uint32
+		for mem.Recv(func(frame []byte, _ int64) {
+			p := ParsePacket(frame)
+			if !p.Valid {
+				t.Errorf("invalid frame")
+			}
+			gotSeqs = append(gotSeqs, p.Seq)
+		}) > 0 {
+		}
+		if len(gotSeqs) != 2 || gotSeqs[0] != 0 || gotSeqs[1] != 1 {
+			t.Fatalf("received seqs=%v want [0 1]", gotSeqs)
+		}
+	})
+
 	t.Run("silent_payload_corruption", func(t *testing.T) {
 		mem := NewMemBackend(512, FaultInjector{CorruptEvery: 4})
 		sink := runFaultCase(t, mem, 40)
