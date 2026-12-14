@@ -282,14 +282,19 @@ func dispatchAdd(conf *NetConf, args CmdArgs, stdout io.Writer, backend Backend)
 	}
 	attached = true
 
+	installed := installedPodPrefix(podIP)
+	gwAddr, err := netip.ParseAddr(conf.Gateway)
+	if err != nil {
+		return &CNIError{CNIVersion: conf.CNIVersion, Code: 7, Msg: fmt.Sprintf("invalid gateway %q: %v", conf.Gateway, err)}
+	}
 	podIdx := 1
 	ipCfg := CNIIPConfig{
 		Interface: &podIdx,
-		Address:   podIP.String(),
-		Gateway:   conf.Gateway,
+		Address:   installed.String(),
+		Gateway:   gwAddr.Unmap().String(),
 	}
 	if conf.CNIVersion == "0.3.1" || conf.CNIVersion == "0.4.0" {
-		if podIP.Addr().Is6() {
+		if installed.Addr().Is6() {
 			ipCfg.Version = "6"
 		} else {
 			ipCfg.Version = "4"
@@ -302,7 +307,7 @@ func dispatchAdd(conf *NetConf, args CmdArgs, stdout io.Writer, backend Backend)
 			{Name: args.IfName, Mac: wire.PodMAC, Sandbox: args.Netns},
 		},
 		IPs:    []CNIIPConfig{ipCfg},
-		Routes: []CNIRoute{{Dst: defaultRouteDst(podIP.Addr()), GW: conf.Gateway}},
+		Routes: installedPodRoutes(installed.Addr(), gwAddr),
 	}
 	if err := json.NewEncoder(stdout).Encode(res); err != nil {
 		return &CNIError{CNIVersion: conf.CNIVersion, Code: 100, Msg: fmt.Sprintf("encode CNI result: %v", err)}
@@ -350,6 +355,23 @@ func versionSupported(v string) bool {
 		}
 	}
 	return false
+}
+
+// installedPodPrefix returns the host-width prefix (/32 for IPv4, /128 for IPv6)
+// actually installed on the pod interface by configurePodLink.
+func installedPodPrefix(podIP netip.Prefix) netip.Prefix {
+	addr := podIP.Addr().Unmap()
+	return netip.PrefixFrom(addr, addr.BitLen())
+}
+
+// installedPodRoutes returns the exact routes installed on the pod interface:
+// an on-link host route to the gateway and a default route via that gateway.
+func installedPodRoutes(podAddr, gwAddr netip.Addr) []CNIRoute {
+	gw := gwAddr.Unmap()
+	return []CNIRoute{
+		{Dst: netip.PrefixFrom(gw, gw.BitLen()).String()},
+		{Dst: defaultRouteDst(podAddr.Unmap()), GW: gw.String()},
+	}
 }
 
 func defaultRouteDst(ip netip.Addr) string {

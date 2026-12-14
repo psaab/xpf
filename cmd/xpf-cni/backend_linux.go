@@ -247,37 +247,49 @@ func wireVethInPodNS(conf *NetConf, args CmdArgs, hostIf string, podIP netip.Pre
 	return hostMAC, podMAC, nil
 }
 
+func podLinkNetlinkAddr(podIP netip.Prefix) *netlink.Addr {
+	installed := installedPodPrefix(podIP)
+	bits := installed.Bits()
+	addr := &netlink.Addr{
+		IPNet: &net.IPNet{IP: installed.Addr().AsSlice(), Mask: net.CIDRMask(bits, bits)},
+	}
+	if installed.Addr().Is6() {
+		addr.Flags = unix.IFA_F_NODAD
+	}
+	return addr
+}
+
+func podLinkNetlinkRoutes(linkIndex int, gwAddr netip.Addr) (*netlink.Route, *netlink.Route) {
+	gw := gwAddr.Unmap()
+	gwRoute := &netlink.Route{
+		LinkIndex: linkIndex,
+		Dst:       &net.IPNet{IP: gw.AsSlice(), Mask: net.CIDRMask(gw.BitLen(), gw.BitLen())},
+		Scope:     netlink.SCOPE_LINK,
+	}
+	defaultDst := &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}
+	if gw.Is6() {
+		defaultDst = &net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)}
+	}
+	defRoute := &netlink.Route{
+		LinkIndex: linkIndex,
+		Dst:       defaultDst,
+		Gw:        net.IP(gw.AsSlice()),
+	}
+	return gwRoute, defRoute
+}
+
 func configurePodLink(podLink netlink.Link, podIP netip.Prefix, gwAddr netip.Addr) error {
 	if err := netlink.LinkSetUp(podLink); err != nil {
 		return err
 	}
-	bits := podIP.Addr().BitLen()
-	addr := &netlink.Addr{
-		IPNet: &net.IPNet{IP: podIP.Addr().AsSlice(), Mask: net.CIDRMask(bits, bits)},
-	}
-	if podIP.Addr().Is6() {
-		addr.Flags = unix.IFA_F_NODAD
-	}
-	if err := netlink.AddrAdd(podLink, addr); err != nil {
+	if err := netlink.AddrAdd(podLink, podLinkNetlinkAddr(podIP)); err != nil {
 		return fmt.Errorf("add pod addr: %w", err)
 	}
-	gwRoute := &netlink.Route{
-		LinkIndex: podLink.Attrs().Index,
-		Dst:       &net.IPNet{IP: gwAddr.AsSlice(), Mask: net.CIDRMask(gwAddr.BitLen(), gwAddr.BitLen())},
-		Scope:     netlink.SCOPE_LINK,
-	}
+	gwRoute, defRoute := podLinkNetlinkRoutes(podLink.Attrs().Index, gwAddr)
 	if err := netlink.RouteAdd(gwRoute); err != nil && !os.IsExist(err) {
 		return fmt.Errorf("add onlink gw route: %w", err)
 	}
-	defaultDst := &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}
-	if gwAddr.Is6() {
-		defaultDst = &net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)}
-	}
-	if err := netlink.RouteAdd(&netlink.Route{
-		LinkIndex: podLink.Attrs().Index,
-		Dst:       defaultDst,
-		Gw:        net.IP(gwAddr.AsSlice()),
-	}); err != nil && !os.IsExist(err) {
+	if err := netlink.RouteAdd(defRoute); err != nil && !os.IsExist(err) {
 		return fmt.Errorf("add default route: %w", err)
 	}
 	return nil

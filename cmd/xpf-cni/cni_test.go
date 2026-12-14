@@ -17,6 +17,7 @@ type fakeCNIBackend struct {
 	attached    map[string]netip.Prefix
 	failAttach  bool
 	nextOctet   byte
+	fixedPrefix netip.Prefix
 	tornDownCnt int
 }
 
@@ -30,6 +31,10 @@ func newFakeCNIBackend() *fakeCNIBackend {
 }
 
 func (f *fakeCNIBackend) AllocateIP(conf *NetConf, containerID string) (netip.Prefix, error) {
+	if f.fixedPrefix.IsValid() {
+		f.allocs[containerID] = f.fixedPrefix
+		return f.fixedPrefix, nil
+	}
 	ip := netip.AddrFrom4([4]byte{10, 42, 0, f.nextOctet})
 	f.nextOctet++
 	pfx := netip.PrefixFrom(ip, 24)
@@ -129,7 +134,7 @@ func TestCNIVersionAddCheckDelLegacy031AndRollback(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &res); err != nil {
 		t.Fatalf("decode ADD: %v", err)
 	}
-	if res.IPs[0].Version != "" || res.IPs[0].Address != "10.42.0.10/24" {
+	if res.IPs[0].Version != "" || res.IPs[0].Address != "10.42.0.10/32" {
 		t.Fatalf("unexpected 1.0.0 IP config: %+v", res.IPs[0])
 	}
 
@@ -221,5 +226,97 @@ func TestLinuxBackendFileIPAMBroadcastExclusionAndCorruptStateFailClosed(t *test
 	}
 	if _, err := b.AllocateIP(conf, "pod-3"); err == nil {
 		t.Fatalf("expected corrupt IPAM state to fail closed")
+	}
+}
+
+func TestCNIAddResultMatchesInstalledPodPrefixAndRoutes19670(t *testing.T) {
+	cases := []struct {
+		name        string
+		cniVersion  string
+		allocPrefix string
+		gateway     string
+		wantAddr    string
+		wantVersion string
+		wantOnLink  string
+		wantDefault string
+	}{
+		{
+			name:        "ipv4_slash24_reports_installed_slash32",
+			cniVersion:  "1.0.0",
+			allocPrefix: "10.42.0.10/24",
+			gateway:     "169.254.1.1",
+			wantAddr:    "10.42.0.10/32",
+			wantVersion: "",
+			wantOnLink:  "169.254.1.1/32",
+			wantDefault: "0.0.0.0/0",
+		},
+		{
+			name:        "ipv6_slash64_reports_installed_slash128",
+			cniVersion:  "0.4.0",
+			allocPrefix: "fd00:42::10/64",
+			gateway:     "fe80::1",
+			wantAddr:    "fd00:42::10/128",
+			wantVersion: "6",
+			wantOnLink:  "fe80::1/128",
+			wantDefault: "::/0",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fb := newFakeCNIBackend()
+			alloc := netip.MustParsePrefix(tc.allocPrefix)
+			fb.fixedPrefix = alloc
+			confJSON := `{
+				"cniVersion": "` + tc.cniVersion + `",
+				"name": "xpf-k8s",
+				"type": "xpf-cni",
+				"mode": "veth",
+				"gateway": "` + tc.gateway + `",
+				"ipam": {"type": "host-local", "subnet": "` + alloc.Masked().String() + `"}
+			}`
+			args := CmdArgs{
+				Command:     "ADD",
+				ContainerID: "pod-prefix-parity-" + tc.name,
+				Netns:       "/var/run/netns/pod-parity",
+				IfName:      "eth0",
+			}
+			var out bytes.Buffer
+			if err := Dispatch(args, strings.NewReader(confJSON), &out, fb); err != nil {
+				t.Fatalf("ADD failed: %v", err)
+			}
+			var res CNIResult
+			if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+				t.Fatalf("decode ADD result: %v", err)
+			}
+			if len(res.IPs) != 1 {
+				t.Fatalf("expected 1 IP, got %+v", res.IPs)
+			}
+			if res.IPs[0].Address != tc.wantAddr || res.IPs[0].Version != tc.wantVersion || res.IPs[0].Gateway != tc.gateway {
+				t.Fatalf("ADD result IP mismatch: got %+v, want addr=%s version=%q gw=%s", res.IPs[0], tc.wantAddr, tc.wantVersion, tc.gateway)
+			}
+			// Verify parity with the exact netlink.Addr configured by configurePodLink.
+			nlAddr := podLinkNetlinkAddr(alloc)
+			if nlAddr.IPNet.String() != res.IPs[0].Address {
+				t.Fatalf("installed netlink addr %q disagrees with ADD result %q", nlAddr.IPNet.String(), res.IPs[0].Address)
+			}
+			// Verify installed on-link gateway host route and default route parity.
+			if len(res.Routes) != 2 {
+				t.Fatalf("expected 2 routes (on-link gw + default), got %+v", res.Routes)
+			}
+			if res.Routes[0].Dst != tc.wantOnLink || res.Routes[0].GW != "" {
+				t.Fatalf("unexpected on-link route: %+v (want dst=%s gw=\"\")", res.Routes[0], tc.wantOnLink)
+			}
+			if res.Routes[1].Dst != tc.wantDefault || res.Routes[1].GW != tc.gateway {
+				t.Fatalf("unexpected default route: %+v (want dst=%s gw=%s)", res.Routes[1], tc.wantDefault, tc.gateway)
+			}
+			gwRoute, defRoute := podLinkNetlinkRoutes(7, netip.MustParseAddr(tc.gateway))
+			if gwRoute.Dst.String() != res.Routes[0].Dst {
+				t.Fatalf("installed on-link route dst %q != reported %q", gwRoute.Dst.String(), res.Routes[0].Dst)
+			}
+			if defRoute.Dst.String() != res.Routes[1].Dst || defRoute.Gw.String() != res.Routes[1].GW {
+				t.Fatalf("installed default route (%s via %s) != reported (%+v)", defRoute.Dst.String(), defRoute.Gw.String(), res.Routes[1])
+			}
+		})
 	}
 }
