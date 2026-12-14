@@ -712,6 +712,82 @@ EOF
 		fail=1
 	fi
 
+	# Test 12 (#19792 / ND06): fallback counting must exclude foreign packets.
+	# 12a: Compatibility sink omitting validPackets with foreign=1000 => 0 valid (100% loss).
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":1000,\"foreign\":1000,\"dup\":0,\"corrupt\":0,\"reorder\":0,\"loss\":0,\"latency\":{\"count\":0,\"negative\":0,\"p50Ns\":0,\"p99Ns\":0,\"p999Ns\":0}}' -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" \
+		--targets "0" \
+		--max 1000 \
+		--max-iterations 1 \
+		--settle 0 \
+		--json-out "$tmp/out12a.json" \
+		--quiet
+	if jq -e '.results[0] | .has_passing_probe == false and .lossless_ceiling == false and .probes[0].validPackets == 0 and .probes[0].verdict == "lossy"' "$tmp/out12a.json" >/dev/null; then
+		printf "PASS  %-42s valid=0 verdict=lossy\n" "ND06 fallback excludes .foreign packets"
+	else
+		echo "FAIL  ND06 fallback credited .foreign packets as delivered" >&2
+		fail=1
+	fi
+
+	# 12b: Compatibility sink using .foreignPackets alias also excluded.
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":1000,\"foreignPackets\":1000,\"dup\":0,\"corrupt\":0,\"reorder\":0,\"loss\":0}' -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" \
+		--targets "0" \
+		--max 1000 \
+		--max-iterations 1 \
+		--settle 0 \
+		--json-out "$tmp/out12b.json" \
+		--quiet
+	if jq -e '.results[0] | .has_passing_probe == false and .probes[0].validPackets == 0 and .probes[0].verdict == "lossy"' "$tmp/out12b.json" >/dev/null; then
+		printf "PASS  %-42s valid=0 verdict=lossy\n" "ND06 fallback excludes .foreignPackets"
+	else
+		echo "FAIL  ND06 fallback credited .foreignPackets as delivered" >&2
+		fail=1
+	fi
+
+	# 12c: Impossible fallback accounting (corrupt + foreign > recvPackets) rejected non-zero.
+	set +e
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":500,\"foreign\":400,\"corrupt\":200,\"dup\":0,\"reorder\":0,\"loss\":0}' -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" \
+		--targets "0" \
+		--max 1000 \
+		--max-iterations 1 \
+		--settle 0 \
+		--json-out "$tmp/out12c.json" \
+		--quiet >/dev/null 2>&1
+	local rc12c=$?
+	set -e
+	if [ "$rc12c" -ne 0 ] && [ ! -f "$tmp/out12c.json" ]; then
+		printf "PASS  %-42s rc=%d\n" "ND06 negative fallback valid rejected" "$rc12c"
+	else
+		echo "FAIL  ND06 negative fallback valid not rejected: rc=$rc12c" >&2
+		fail=1
+	fi
+
+	# 12d: Consistent legacy sink (recvPackets=1000, foreign=0, corrupt=0) remains usable.
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":1000,\"foreign\":0,\"corrupt\":0,\"dup\":0,\"reorder\":0,\"loss\":0,\"latency\":{\"count\":1000,\"negative\":0,\"p50Ns\":10000,\"p99Ns\":20000,\"p999Ns\":30000}}' -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" \
+		--targets "0" \
+		--max 1000 \
+		--max-iterations 1 \
+		--settle 0 \
+		--json-out "$tmp/out12d.json" \
+		--quiet
+	if jq -e '.results[0] | .lossless_ceiling == true and .probes[0].validPackets == 1000' "$tmp/out12d.json" >/dev/null; then
+		printf "PASS  %-42s valid=1000 lossless\n" "ND06 consistent legacy sink still passes"
+	else
+		echo "FAIL  ND06 consistent legacy sink control failed" >&2
+		fail=1
+	fi
+
 	if [ "$fail" -eq 0 ]; then
 		echo "ndr-bench selftest: ALL CHECKS PASSED"
 	else
@@ -820,23 +896,41 @@ RATE_OUT=""
 		fi
 	fi
 
-	local sent secs valid dup corrupt reorder loss p50 p99 p999
+	local sent secs valid dup corrupt foreign reorder loss p50 p99 p999
 	sent=$(jq -r '.sentPackets // 0' "$TMP/gen.json")
 	secs=$(jq -r '.seconds // 0' "$TMP/gen.json")
-	valid=$(jq -r 'if .validPackets != null then .validPackets else ((.recvPackets // 0) - (.corrupt // 0)) end' "$TMP/sink.json")
 	dup=$(jq -r '.dup // 0' "$TMP/sink.json")
 	corrupt=$(jq -r '.corrupt // 0' "$TMP/sink.json")
+	foreign=$(jq -r 'if .foreign != null then .foreign elif .foreignPackets != null then .foreignPackets else 0 end' "$TMP/sink.json")
 	reorder=$(jq -r '.reorder // 0' "$TMP/sink.json")
 	loss=$(jq -r '.loss // 0' "$TMP/sink.json")
+	if jq -e '.validPackets != null' "$TMP/sink.json" >/dev/null 2>&1; then
+		valid=$(jq -r '.validPackets' "$TMP/sink.json")
+	elif jq -e '.recvPackets != null' "$TMP/sink.json" >/dev/null 2>&1; then
+		local recv
+		recv=$(jq -r '.recvPackets' "$TMP/sink.json")
+		valid=$(awk -v r="$recv" -v c="$corrupt" -v f="$foreign" 'BEGIN{
+			if (r < 0 || c < 0 || f < 0 || c + f > r) {
+				print "INVALID"
+			} else {
+				printf "%.0f", r - c - f
+			}
+		}')
+		if [ "$valid" = "INVALID" ]; then
+			die "invalid sink accounting at ${pps} pps: corrupt (${corrupt}) + foreign (${foreign}) > recvPackets (${recv})"
+		fi
+	else
+		die "sink JSON at ${pps} pps missing validPackets and recvPackets"
+	fi
 	p50=$(jq -r '.latency.p50Ns // 0' "$TMP/sink.json")
 	p99=$(jq -r '.latency.p99Ns // 0' "$TMP/sink.json")
 	p999=$(jq -r '.latency.p999Ns // 0' "$TMP/sink.json")
 
 	local count_err
 	count_err=$(awk -v sent="$sent" -v secs="$secs" -v valid="$valid" -v dup="$dup" \
-	    -v corrupt="$corrupt" -v reorder="$reorder" -v loss="$loss" '
+	    -v corrupt="$corrupt" -v foreign="$foreign" -v reorder="$reorder" -v loss="$loss" '
 	BEGIN {
-		if (sent < 0 || secs < 0 || valid < 0 || dup < 0 || corrupt < 0 || reorder < 0 || loss < 0) {
+		if (sent < 0 || secs < 0 || valid < 0 || dup < 0 || corrupt < 0 || foreign < 0 || reorder < 0 || loss < 0) {
 			printf "negative counter(s) in probe report"
 			exit 0
 		}
