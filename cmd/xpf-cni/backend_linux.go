@@ -66,11 +66,29 @@ func (b *LinuxBackend) AllocateIP(conf *NetConf, args CmdArgs) (netip.Prefix, er
 		if err != nil {
 			return netip.Prefix{}, fmt.Errorf("parse static ip %q: %w", conf.IPAM.StaticIP, err)
 		}
-		return pfx, nil
+		addr := pfx.Addr().Unmap()
+		if conf.Gateway != "" {
+			gwAddr, err := effectiveGateway(conf, addr)
+			if err != nil {
+				return netip.Prefix{}, err
+			}
+			if addr == gwAddr {
+				return netip.Prefix{}, fmt.Errorf("static ip %s conflicts with configured gateway %s", addr, gwAddr)
+			}
+		}
+		return netip.PrefixFrom(addr, pfx.Bits()), nil
 	}
 	ranges, err := parseIPAMRanges(conf.IPAM)
 	if err != nil {
 		return netip.Prefix{}, err
+	}
+	rangeGWs := make([]netip.Addr, len(ranges))
+	for i, r := range ranges {
+		gwAddr, err := rangeEffectiveGateway(conf, r)
+		if err != nil {
+			return netip.Prefix{}, err
+		}
+		rangeGWs[i] = gwAddr
 	}
 	leaseKey := AttachmentKey(args.ContainerID, args.IfName)
 	var assigned netip.Prefix
@@ -91,10 +109,11 @@ func (b *LinuxBackend) AllocateIP(conf *NetConf, args CmdArgs) (netip.Prefix, er
 				used[pfx.Addr().Unmap()] = true
 			}
 		}
-		for _, r := range ranges {
+		for i, r := range ranges {
+			gwAddr := rangeGWs[i]
 			cand := r.Subnet.Addr().Next().Next() // skip network address and .1 gateway
 			for cand.IsValid() && r.Subnet.Contains(cand) {
-				if !isIPv4Broadcast(r.Subnet, cand) && !used[cand] {
+				if !isIPv4Broadcast(r.Subnet, cand) && !used[cand] && (!gwAddr.IsValid() || cand != gwAddr) {
 					pfx := netip.PrefixFrom(cand, r.Subnet.Bits())
 					st.Allocations[leaseKey] = pfx.String()
 					if err := saveIPAMStateAtomic(statePath, st); err != nil {
@@ -156,6 +175,9 @@ func (b *LinuxBackend) WirePod(conf *NetConf, args CmdArgs, podIP netip.Prefix) 
 	}
 	if podIP.Addr().Is6() != gwAddr.Is6() {
 		return PodWireResult{}, fmt.Errorf("pod IP %s and gateway %s address family mismatch", podIP.Addr(), gwAddr)
+	}
+	if podIP.Addr().Unmap() == gwAddr.Unmap() {
+		return PodWireResult{}, fmt.Errorf("pod IP %s conflicts with configured gateway %s", podIP.Addr().Unmap(), gwAddr.Unmap())
 	}
 	hostMAC, podMAC, err := wireVethInPodNS(conf, args, hostIf, podIP, gwAddr)
 	if err != nil {

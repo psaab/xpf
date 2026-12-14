@@ -282,8 +282,16 @@ func validateIPAMConfig(conf *NetConf) error {
 		if conf.IPAM.Subnet != "" || len(conf.IPAM.Ranges) > 0 {
 			return errors.New("ipam static address cannot be combined with subnet or ranges")
 		}
-		if _, err := netip.ParsePrefix(conf.IPAM.StaticIP); err != nil {
+		pfx, err := netip.ParsePrefix(conf.IPAM.StaticIP)
+		if err != nil {
 			return fmt.Errorf("parse static ip %q: %w", conf.IPAM.StaticIP, err)
+		}
+		gwAddr, err := effectiveGateway(conf, pfx.Addr())
+		if err != nil {
+			return err
+		}
+		if pfx.Addr().Unmap() == gwAddr {
+			return fmt.Errorf("static ip %s conflicts with configured gateway %s", pfx.Addr().Unmap(), gwAddr)
 		}
 		return nil
 	}
@@ -292,6 +300,20 @@ func validateIPAMConfig(conf *NetConf) error {
 		return err
 	}
 	return nil
+}
+
+func rangeEffectiveGateway(conf *NetConf, r parsedIPAMRange) (netip.Addr, error) {
+	if r.Gateway.IsValid() {
+		return r.Gateway.Unmap(), nil
+	}
+	if conf.Gateway == "" {
+		return netip.Addr{}, nil
+	}
+	gw, err := netip.ParseAddr(conf.Gateway)
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("invalid gateway %q: %w", conf.Gateway, err)
+	}
+	return gw.Unmap(), nil
 }
 
 func effectiveGateway(conf *NetConf, podAddr netip.Addr) (netip.Addr, error) {

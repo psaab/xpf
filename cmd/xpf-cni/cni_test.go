@@ -875,3 +875,127 @@ func TestDaemonSetInstallCNIResolvesPerNodePodCIDR19674(t *testing.T) {
 		t.Fatalf("two nodes must allocate disjoint per-node pod IPs; got node-a=%s node-b=%s", ipA, ipB)
 	}
 }
+
+func TestCNIIPAMExcludesConfiguredGatewayAndRejectsStaticConflict19675(t *testing.T) {
+	t.Run("ipv4_non_dot1_gateway_excluded_and_retry_safe", func(t *testing.T) {
+		dir := t.TempDir()
+		fb := newFakeCNIBackend()
+		fb.ipamBackend = NewLinuxBackend()
+		confJSON := `{
+			"cniVersion": "1.0.0",
+			"name": "gw-dot2-v4",
+			"type": "xpf-cni",
+			"mode": "veth",
+			"gateway": "10.42.0.2",
+			"ipam": {"type": "host-local", "subnet": "10.42.0.0/24", "dataDir": "` + dir + `"}
+		}`
+		args := CmdArgs{Command: "ADD", ContainerID: "pod-v4-1", Netns: "/var/run/netns/p1", IfName: "eth0"}
+
+		// First attempt rolls back; retry must STILL skip 10.42.0.2 and assign 10.42.0.3/32.
+		fb.failAttach = true
+		if err := Dispatch(args, strings.NewReader(confJSON), &bytes.Buffer{}, fb); err == nil {
+			t.Fatalf("expected attach failure")
+		}
+		fb.failAttach = false
+		var out bytes.Buffer
+		if err := Dispatch(args, strings.NewReader(confJSON), &out, fb); err != nil {
+			t.Fatalf("retry ADD: %v", err)
+		}
+		var res CNIResult
+		if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+			t.Fatal(err)
+		}
+		if res.IPs[0].Address != "10.42.0.3/32" || res.IPs[0].Gateway != "10.42.0.2" {
+			t.Fatalf("expected 10.42.0.3/32 with gw 10.42.0.2 (skipping .2), got %+v", res.IPs[0])
+		}
+	})
+
+	t.Run("ipv4_slash30_with_dot2_gateway_exhausts_cleanly", func(t *testing.T) {
+		b := NewLinuxBackend()
+		conf := &NetConf{
+			CNIVersion: "1.0.0",
+			Name:       "gw-dot2-slash30",
+			Mode:       "veth",
+			Gateway:    "10.88.0.2",
+			IPAM:       IPAMConfig{Type: "host-local", Subnet: "10.88.0.0/30", DataDir: t.TempDir()},
+		}
+		if p, err := b.AllocateIP(conf, CmdArgs{ContainerID: "pod-1", IfName: "eth0"}); err == nil {
+			t.Fatalf("expected /30 with .2 gateway to exhaust without handing out .2 or .3, got %s", p)
+		}
+	})
+
+	t.Run("ipv6_non_1_gateway_excluded_and_exhausts_cleanly", func(t *testing.T) {
+		b := NewLinuxBackend()
+		conf := &NetConf{
+			CNIVersion: "1.0.0",
+			Name:       "gw-dot2-v6",
+			Mode:       "veth",
+			Gateway:    "fd00:42::2",
+			IPAM:       IPAMConfig{Type: "host-local", Subnet: "fd00:42::/126", DataDir: t.TempDir()},
+		}
+		p1, err := b.AllocateIP(conf, CmdArgs{ContainerID: "pod-v6-1", IfName: "eth0"})
+		if err != nil {
+			t.Fatalf("AllocateIP IPv6: %v", err)
+		}
+		if p1.Addr() != netip.MustParseAddr("fd00:42::3") {
+			t.Fatalf("expected fd00:42::3 (skipping gw fd00:42::2), got %s", p1)
+		}
+		if p2, err := b.AllocateIP(conf, CmdArgs{ContainerID: "pod-v6-2", IfName: "eth0"}); err == nil {
+			t.Fatalf("expected /126 exhaustion after ::3, got %s", p2)
+		}
+	})
+
+	t.Run("per_range_gateway_excluded_spills_to_next_range", func(t *testing.T) {
+		b := NewLinuxBackend()
+		conf := &NetConf{
+			CNIVersion: "1.0.0",
+			Name:       "per-range-gw",
+			Mode:       "veth",
+			Gateway:    "169.254.1.1",
+			IPAM: IPAMConfig{
+				Type:    "host-local",
+				DataDir: t.TempDir(),
+				Ranges: [][]IPAMRange{{
+					{Subnet: "10.89.1.0/30", Gateway: "10.89.1.2"},
+					{Subnet: "10.89.2.0/30", Gateway: "10.89.2.1"},
+				}},
+			},
+		}
+		p1, err := b.AllocateIP(conf, CmdArgs{ContainerID: "pod-1", IfName: "eth0"})
+		if err != nil {
+			t.Fatalf("AllocateIP: %v", err)
+		}
+		if p1.Addr() != netip.MustParseAddr("10.89.2.2") {
+			t.Fatalf("expected spillover to 10.89.2.2 (excluding range0 gw 10.89.1.2), got %s", p1)
+		}
+	})
+
+	t.Run("static_ip_and_wirepod_reject_gateway_collision", func(t *testing.T) {
+		for _, tc := range []struct {
+			ip string
+			gw string
+		}{
+			{"10.42.0.2/24", "10.42.0.2"},
+			{"fd00:42::2/64", "fd00:42::2"},
+		} {
+			raw := `{"cniVersion":"1.0.0","name":"static-gw","type":"xpf-cni","gateway":"` + tc.gw + `","ipam":{"type":"static","address":"` + tc.ip + `"}}`
+			if _, err := LoadNetConf([]byte(raw)); err == nil {
+				t.Fatalf("LoadNetConf must reject static ip %s conflicting with gateway %s", tc.ip, tc.gw)
+			}
+			b := NewLinuxBackend()
+			conf := &NetConf{
+				CNIVersion: "1.0.0",
+				Name:       "static-gw",
+				Mode:       "veth",
+				Gateway:    tc.gw,
+				IPAM:       IPAMConfig{Type: "static", StaticIP: tc.ip},
+			}
+			if _, err := b.AllocateIP(conf, CmdArgs{ContainerID: "p", IfName: "eth0"}); err == nil {
+				t.Fatalf("AllocateIP must reject static ip %s conflicting with gateway %s", tc.ip, tc.gw)
+			}
+			if _, err := b.WirePod(conf, CmdArgs{ContainerID: "p", IfName: "eth0", Netns: "/nonexistent"}, netip.MustParsePrefix(tc.ip)); err == nil || !strings.Contains(err.Error(), "conflicts with configured gateway") {
+				t.Fatalf("WirePod must reject pod IP == gateway (%s), got err=%v", tc.ip, err)
+			}
+		}
+	})
+}
