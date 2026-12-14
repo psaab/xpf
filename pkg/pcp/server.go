@@ -3,6 +3,7 @@ package pcp
 import (
 	"container/heap"
 	"container/list"
+	"context"
 	"encoding/hex"
 	"fmt"
 	"net/netip"
@@ -384,6 +385,10 @@ type Server struct {
 	epoch     time.Time
 	resetGen  uint64
 
+	expiryMu     sync.Mutex
+	expiryCancel context.CancelFunc
+	expiryDone   chan struct{}
+
 	stats struct {
 		requests, announce, mapN, peer                                                  atomic.Uint64
 		responses                                                                       [ResultExcessiveRemotePeers + 1]atomic.Uint64
@@ -596,6 +601,67 @@ func (s *Server) Expire(now time.Time) int {
 	return n
 }
 
+// StartExpiry starts a single server-owned expiry ticker that calls Expire on
+// the given interval for the lifetime of the Server, independent of UDP
+// listener bindings (#19736). Calling StartExpiry while already running is a
+// no-op. StopExpiry cancels and joins the goroutine.
+func (s *Server) StartExpiry(ctx context.Context, interval time.Duration, nowFn func() time.Time) {
+	if interval <= 0 {
+		interval = time.Second
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	s.expiryMu.Lock()
+	if s.expiryCancel != nil {
+		s.expiryMu.Unlock()
+		return
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	s.expiryCancel = cancel
+	s.expiryDone = done
+	s.expiryMu.Unlock()
+
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-ticker.C:
+				s.Expire(nowFn())
+			}
+		}
+	}()
+}
+
+// StopExpiry stops the server-owned expiry ticker if running and waits for it
+// to exit (#19736).
+func (s *Server) StopExpiry() {
+	s.expiryMu.Lock()
+	cancel := s.expiryCancel
+	done := s.expiryDone
+	s.expiryCancel = nil
+	s.expiryDone = nil
+	s.expiryMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+func (s *Server) hasExpiredDue(now time.Time) bool {
+	s.mu.Lock()
+	due := len(s.expiry) > 0 && !s.expiry.peek().expires.After(now)
+	s.mu.Unlock()
+	return due
+}
+
 // Leases returns a snapshot of every active PCP lease.
 func (s *Server) Leases() []LeaseInfo {
 	s.mu.Lock()
@@ -605,6 +671,15 @@ func (s *Server) Leases() []LeaseInfo {
 		out = append(out, l.info())
 	}
 	return out
+}
+
+// LeasesAt expires any leases due at `now` and returns a snapshot of remaining
+// active PCP leases (#19736).
+func (s *Server) LeasesAt(now time.Time) []LeaseInfo {
+	if s.hasExpiredDue(now) {
+		s.Expire(now)
+	}
+	return s.Leases()
 }
 
 // NoteQueueFull records a datagram dropped before reaching Handle.
@@ -957,6 +1032,13 @@ func (s *Server) handleMapping(now time.Time, req *Request, client netip.Addr, c
 			s.stats.thirdPartyRefused.Add(1)
 			return s.errorReply(req, ResultNotAuthorized, epoch)
 		}
+	}
+
+	// #19736: defensively expire due leases before reading s.leases or perSub
+	// quota so a request arriving right after listener restore never hits a
+	// stale expired lease's nonce or quota before the next expiry tick.
+	if s.hasExpiredDue(now) {
+		s.Expire(now)
 	}
 
 	// --- RFC 6887 §15.1 MAP delete-all (Lifetime == 0 && InternalPort == 0) ---

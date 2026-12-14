@@ -1120,6 +1120,7 @@ func (d *Daemon) reconcilePCP(cfg *config.Config) {
 			d.pcpBindingsKey = ""
 		}
 		if d.pcpSrv != nil {
+			d.pcpSrv.StopExpiry()
 			d.pcpSrv.Clear(netip.Addr{}, time.Now())
 			d.pcpSrv = nil
 		}
@@ -1143,6 +1144,9 @@ func (d *Daemon) reconcilePCP(cfg *config.Config) {
 	} else {
 		d.pcpSrv.SetConfig(resolved)
 	}
+	// #19736: tie the single expiry ticker to Server lifetime rather than
+	// Listener lifetime so leases expire even when zero bindings resolve.
+	d.pcpSrv.StartExpiry(context.Background(), time.Second, time.Now)
 
 	if len(bindings) == 0 {
 		if d.pcpLn != nil {
@@ -1175,12 +1179,16 @@ func (d *Daemon) stopPCP() {
 	d.pcpShuttingDown.Store(true)
 	d.pcpMu.Lock()
 	ln := d.pcpLn
+	srv := d.pcpSrv
 	backend := d.pcpBackend
 	d.pcpLn = nil
 	d.pcpBindingsKey = ""
 	d.pcpMu.Unlock()
 	if ln != nil {
 		_ = ln.Close()
+	}
+	if srv != nil {
+		srv.StopExpiry()
 	}
 	if backend != nil {
 		backend.stopUnpinRetryLoop()
@@ -1195,7 +1203,9 @@ func (d *Daemon) PCPStats() *pcp.Stats {
 	if srv == nil {
 		return nil
 	}
-	st := srv.Stats(time.Now())
+	now := time.Now()
+	srv.Expire(now)
+	st := srv.Stats(now)
 	return &st
 }
 
@@ -1207,7 +1217,7 @@ func (d *Daemon) PCPLeases() []pcp.LeaseInfo {
 	if srv == nil {
 		return nil
 	}
-	return srv.Leases()
+	return srv.LeasesAt(time.Now())
 }
 
 // PCPClear clears active PCP leases for `clear security nat pcp [address <ip>]`.

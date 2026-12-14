@@ -20,8 +20,9 @@ type ListenBinding struct {
 	IfID    uint16 // logical inside interface ID handed to Server.Handle
 }
 
-// Listener serves PCP requests over one or more UDP sockets (default UDP/5351)
-// and drives the Server's min-heap expiry loop.
+// Listener serves PCP requests over one or more UDP sockets (default UDP/5351).
+// Lease expiry is owned by Server.StartExpiry so expiry continues across
+// zero-binding intervals and listener rebuilds (#19736).
 type Listener struct {
 	server   *Server
 	nowFn    func() time.Time
@@ -146,7 +147,7 @@ func (l *Listener) LocalAddrs() []netip.AddrPort {
 	return out
 }
 
-// Start launches the UDP read loops and the 1-second min-heap expiry ticker.
+// Start launches the UDP read loops.
 func (l *Listener) Start(ctx context.Context) {
 	l.mu.Lock()
 	if l.closed || l.cancel != nil {
@@ -160,8 +161,6 @@ func (l *Listener) Start(ctx context.Context) {
 		l.wg.Add(1)
 		go l.serveConn(runCtx, conn, ifID)
 	}
-	l.wg.Add(1)
-	go l.expireLoop(runCtx)
 	l.mu.Unlock()
 }
 
@@ -182,20 +181,6 @@ func (l *Listener) serveConn(ctx context.Context, conn *net.UDPConn, ifID uint16
 		resp := l.server.Handle(now, pkt, src, ifID)
 		if len(resp) > 0 {
 			_, _ = conn.WriteToUDPAddrPort(resp, src)
-		}
-	}
-}
-
-func (l *Listener) expireLoop(ctx context.Context) {
-	defer l.wg.Done()
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case now := <-ticker.C:
-			l.server.Expire(now)
 		}
 	}
 }
