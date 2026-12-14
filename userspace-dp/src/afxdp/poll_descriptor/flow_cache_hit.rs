@@ -186,9 +186,16 @@ pub(super) struct FlowCacheHitHints<'a> {
     pub(super) zone_traffic_coalescer:
         Option<&'a mut crate::afxdp::zone_counters::BatchZoneTrafficCoalescer>,
     pub(super) parsed_l3_info: crate::afxdp::frame::ParsedPacketL3Info,
+    pub(super) trace_outcome: Option<&'a mut super::observability::FlowCacheTraceOutcome>,
 }
 
 impl<'a> FlowCacheHitHints<'a> {
+    #[inline]
+    fn set_trace_outcome(&mut self, outcome: super::observability::FlowCacheTraceOutcome) {
+        if let Some(slot) = self.trace_outcome.as_deref_mut() {
+            *slot = outcome;
+        }
+    }
     #[inline]
     fn record_policy_hit(
         &mut self,
@@ -224,7 +231,10 @@ impl<'a> FlowCacheHitHints<'a> {
 }
 
 #[inline(always)]
-#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
+)]
 pub(super) fn stage_flow_cache_hit(
     flow_state: &mut WorkerFlowCacheState,
     tx: &mut InlineTxBindings<'_>,
@@ -353,12 +363,13 @@ pub(super) fn stage_flow_cache_hit(
         // ingress, logical ingress) and writes neither input
         // (`fabric_established`, `decision.resolution`), so the verdict
         // is the same.
-        let adopted_mark_revalidated = crate::afxdp::forwarding::revalidate_fabric_established_fresh(
-            worker_ctx.forwarding,
-            worker_ctx.forwarding_active_rgs,
-            cached.fabric_established,
-            cached.decision.resolution,
-        );
+        let adopted_mark_revalidated =
+            crate::afxdp::forwarding::revalidate_fabric_established_fresh(
+                worker_ctx.forwarding,
+                worker_ctx.forwarding_active_rgs,
+                cached.fabric_established,
+                cached.decision.resolution,
+            );
         // #16220: sub-attribute the decision revalidation so the live
         // readout names the exact rejecting check.
         // #16217: an entry seeded by the fabric-adoption resolve carries
@@ -461,7 +472,8 @@ pub(super) fn stage_flow_cache_hit(
         #[cfg(feature = "debug-log")]
         {
             let k = &flow.forward_key;
-            let is_starved_tuple = k.src_ip == std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 61, 102))
+            let is_starved_tuple = k.src_ip
+                == std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 61, 102))
                 && k.dst_ip == std::net::IpAddr::V4(std::net::Ipv4Addr::new(172, 16, 80, 200))
                 && k.dst_port == 5211;
             if is_starved_tuple {
@@ -610,9 +622,8 @@ pub(super) fn stage_flow_cache_hit(
                 fabric_arrival_zone,
             ),
         };
-        let transit_class_memo_hit = transit_domain.is_some_and(|domain| {
-            cached.transit_class_ok_for(worker_ctx.forwarding, domain)
-        });
+        let transit_class_memo_hit = transit_domain
+            .is_some_and(|domain| cached.transit_class_ok_for(worker_ctx.forwarding, domain));
         if !transit_class_memo_hit
             && transit_destination_class_drop_in(
                 worker_ctx.forwarding,
@@ -621,6 +632,7 @@ pub(super) fn stage_flow_cache_hit(
                 transit_domain,
             )
         {
+            hints.set_trace_outcome(super::observability::FlowCacheTraceOutcome::MartianDrop);
             scratch.scratch_recycle.push(desc.addr);
             telemetry.counters.record_martian_drop();
             return FlowCacheOutcome::Consumed;
@@ -645,6 +657,7 @@ pub(super) fn stage_flow_cache_hit(
                         .matches_with_nat(source, destination, cached_decision.nat)
                 })
         {
+            hints.set_trace_outcome(super::observability::FlowCacheTraceOutcome::IpsecFenceDrop);
             scratch.scratch_recycle.push(desc.addr);
             dbg_count!(telemetry.dbg.policy_deny += 1);
             telemetry.counters.record_transit_ipsec_fence_drop();
@@ -656,6 +669,7 @@ pub(super) fn stage_flow_cache_hit(
         // here before liveness, TTL, filters, accounting or TX side effects.
         if !transit_class_memo_hit {
             if transit_source_class_drop_in(worker_ctx.forwarding, flow.src_ip, transit_domain) {
+                hints.set_trace_outcome(super::observability::FlowCacheTraceOutcome::MartianDrop);
                 scratch.scratch_recycle.push(desc.addr);
                 telemetry.counters.record_transit_source_martian_drop();
                 return FlowCacheOutcome::Consumed;
@@ -672,6 +686,7 @@ pub(super) fn stage_flow_cache_hit(
             ForwardingDisposition::ForwardCandidate | ForwardingDisposition::FabricRedirect
         ) && l2_group_unicast_ip
         {
+            hints.set_trace_outcome(super::observability::FlowCacheTraceOutcome::MartianDrop);
             scratch.scratch_recycle.push(desc.addr);
             telemetry.counters.record_transit_l2_group_drop();
             return FlowCacheOutcome::Consumed;
@@ -753,16 +768,15 @@ pub(super) fn stage_flow_cache_hit(
             // #19211: read (seq, ack, window) in O(1) at stamped `meta.l4_offset`
             // (already L1-d resident) so established cache hits keep closing
             // sequence state current with zero frame walk and zero extra key hash.
-            let tcp_seq = crate::afxdp::frame::extract_tcp_seq_ack_window_from_meta(
-                packet_frame,
-                meta,
-            )
-            .map(|(seq, ack, window)| crate::session::TcpHitSeq {
-                seq,
-                ack,
-                window,
-                max_window: worker_ctx.forwarding.tcp_maximum_window,
-            });
+            let tcp_seq =
+                crate::afxdp::frame::extract_tcp_seq_ack_window_from_meta(packet_frame, meta).map(
+                    |(seq, ack, window)| crate::session::TcpHitSeq {
+                        seq,
+                        ack,
+                        window,
+                        max_window: worker_ctx.forwarding.tcp_maximum_window,
+                    },
+                );
             sessions.probe_hit_deferring_state_update_with_seq_verdict_lazy_with_hints(
                 &flow.forward_key,
                 // #19173: the incarnation this entry was seeded from. A
@@ -779,7 +793,10 @@ pub(super) fn stage_flow_cache_hit(
                         .map(|(_, ack, _)| ack)
                 },
                 cached_descriptor.tx_selection.drop
-                    || !cached_descriptor.tx_selection.three_color_policers.is_empty(),
+                    || !cached_descriptor
+                        .tx_selection
+                        .three_color_policers
+                        .is_empty(),
                 tcp_seq,
                 &mut probe_wire_canonical,
                 (&cached.backing_handle_hint, &cached.backing_fwd_handle_hint),
@@ -827,6 +844,7 @@ pub(super) fn stage_flow_cache_hit(
                 now_secs,
                 telemetry,
                 scratch,
+                &mut hints,
             );
         }
         // (The fused `probe_hit` above already performed the #9991
@@ -921,6 +939,11 @@ pub(super) fn stage_flow_cache_hit(
             now_ns,
         );
         if cached_descriptor.tx_selection.drop || policer_action.drop {
+            hints.set_trace_outcome(if cached_descriptor.tx_selection.drop {
+                super::observability::FlowCacheTraceOutcome::OutputFilterDrop
+            } else {
+                super::observability::FlowCacheTraceOutcome::OutputPolicerDrop
+            });
             return handle_cache_hit_output_drop(
                 cached_descriptor,
                 probe_session_key,
@@ -1143,27 +1166,32 @@ pub(super) fn stage_flow_cache_hit(
                     .parity
                     .loopback_peer(cached_decision.resolution.egress_ifindex)
                     .is_some();
-            let requires_pending_forward = if worker_ctx
-                .forwarding
-                .tailscale
-                .matches_egress_ifindex_in(
+            let requires_pending_forward =
+                if worker_ctx.forwarding.tailscale.matches_egress_ifindex_in(
                     worker_ctx.forwarding,
                     cached_decision.resolution.egress_ifindex,
-                )
-                || has_mpls_imposition
-                || parity_requires_pending
-            {
-                true
-            } else if hints.parsed_l3_info.valid {
-                if cached_decision.nat.nat64
-                    || cached_decision.resolution.tunnel_endpoint_id != 0
-                    || cached_decision.resolution.fabric_redirect_peer_nat64()
+                ) || has_mpls_imposition
+                    || parity_requires_pending
                 {
                     true
-                } else if egress_mtu == 0
-                    || usize::from(hints.parsed_l3_info.ip_declared_len) <= egress_mtu
-                {
-                    false
+                } else if hints.parsed_l3_info.valid {
+                    if cached_decision.nat.nat64
+                        || cached_decision.resolution.tunnel_endpoint_id != 0
+                        || cached_decision.resolution.fabric_redirect_peer_nat64()
+                    {
+                        true
+                    } else if egress_mtu == 0
+                        || usize::from(hints.parsed_l3_info.ip_declared_len) <= egress_mtu
+                    {
+                        false
+                    } else {
+                        crate::afxdp::tx::flow_cache_hit_requires_pending_forward_with_mtu(
+                            packet_frame,
+                            meta,
+                            &cached_decision,
+                            egress_mtu,
+                        )
+                    }
                 } else {
                     crate::afxdp::tx::flow_cache_hit_requires_pending_forward_with_mtu(
                         packet_frame,
@@ -1171,18 +1199,8 @@ pub(super) fn stage_flow_cache_hit(
                         &cached_decision,
                         egress_mtu,
                     )
-                }
-            } else {
-                crate::afxdp::tx::flow_cache_hit_requires_pending_forward_with_mtu(
-                    packet_frame,
-                    meta,
-                    &cached_decision,
-                    egress_mtu,
-                )
-            };
-            if inline_target.is_some()
-                && owned_packet_frame.is_none()
-                && !requires_pending_forward
+                };
+            if inline_target.is_some() && owned_packet_frame.is_none() && !requires_pending_forward
             {
                 let ingress_slot = binding_slot;
                 let flow_key = flow.forward_key.clone();
@@ -1355,7 +1373,8 @@ pub(super) fn stage_flow_cache_hit(
                         );
                     }
                     crate::afxdp::neighbor_dispatch::PostAdmissionNeighborLearnOutcome::Fresh
-                    | crate::afxdp::neighbor_dispatch::PostAdmissionNeighborLearnOutcome::Learned => {
+                    | crate::afxdp::neighbor_dispatch::PostAdmissionNeighborLearnOutcome::Learned =>
+                    {
                         cached.record_neighbor_learn_fresh(
                             worker_ctx.forwarding,
                             last_learned_neighbor,
@@ -1364,13 +1383,15 @@ pub(super) fn stage_flow_cache_hit(
                             src_mac,
                         );
                     }
-                    crate::afxdp::neighbor_dispatch::PostAdmissionNeighborLearnOutcome::Skipped => {}
+                    crate::afxdp::neighbor_dispatch::PostAdmissionNeighborLearnOutcome::Skipped => {
+                    }
                 }
             }
         }
         if recycle_now {
             scratch.scratch_recycle.push(desc.addr);
         }
+        hints.set_trace_outcome(super::observability::FlowCacheTraceOutcome::Forwarded);
         return FlowCacheOutcome::Consumed;
     }
     FlowCacheOutcome::FallThrough
@@ -1435,7 +1456,10 @@ struct CachedMirrorState {
 
 #[cold]
 #[inline(never)]
-#[expect(clippy::too_many_arguments, reason = "outlined cold arm of stage_flow_cache_hit")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "outlined cold arm of stage_flow_cache_hit"
+)]
 fn handle_cached_terminal_deny(
     tx: &mut InlineTxBindings<'_>,
     scratch: &mut WorkerScratch,
@@ -1550,9 +1574,21 @@ fn handle_cached_terminal_deny(
         worker_ctx.forwarding,
     );
     match cached_decision.resolution.disposition {
-        ForwardingDisposition::PolicyDenied => dbg_count!(telemetry.dbg.policy_deny += 1),
+        ForwardingDisposition::PolicyDenied => {
+            dbg_count!(telemetry.dbg.policy_deny += 1);
+            hints.set_trace_outcome(
+                if policy_deny
+                    .is_some_and(|d| matches!(d.action, crate::policy::PolicyAction::Reject))
+                {
+                    super::observability::FlowCacheTraceOutcome::PolicyReject
+                } else {
+                    super::observability::FlowCacheTraceOutcome::PolicyDeny
+                },
+            );
+        }
         ForwardingDisposition::DiscardRoute => {
-            dbg_count!(telemetry.dbg.disposition_other += 1)
+            dbg_count!(telemetry.dbg.disposition_other += 1);
+            hints.set_trace_outcome(super::observability::FlowCacheTraceOutcome::DiscardRoute);
         }
         _ => unreachable!("only cached terminal denies reach this branch"),
     }
@@ -1562,7 +1598,10 @@ fn handle_cached_terminal_deny(
 
 #[cold]
 #[inline(never)]
-#[expect(clippy::too_many_arguments, reason = "outlined cold arm of stage_flow_cache_hit")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "outlined cold arm of stage_flow_cache_hit"
+)]
 fn handle_cache_hit_ttl_expired(
     packet_frame: &[u8],
     desc: XdpDesc,
@@ -1572,6 +1611,7 @@ fn handle_cache_hit_ttl_expired(
     now_secs: u64,
     telemetry: &mut TelemetryContext,
     scratch: &mut WorkerScratch,
+    hints: &mut FlowCacheHitHints<'_>,
 ) -> FlowCacheOutcome {
     if let Some(request) = build_local_time_exceeded_request(
         packet_frame,
@@ -1586,16 +1626,21 @@ fn handle_cache_hit_ttl_expired(
         now_secs,
         telemetry.counters,
     ) {
+        hints.set_trace_outcome(super::observability::FlowCacheTraceOutcome::TtlExceededReply);
         scratch.scratch_forwards.push(request);
         return FlowCacheOutcome::Consumed;
     }
+    hints.set_trace_outcome(super::observability::FlowCacheTraceOutcome::TtlExceededDrop);
     scratch.scratch_recycle.push(desc.addr);
     FlowCacheOutcome::Consumed
 }
 
 #[cold]
 #[inline(never)]
-#[expect(clippy::too_many_arguments, reason = "outlined cold arm of stage_flow_cache_hit")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "outlined cold arm of stage_flow_cache_hit"
+)]
 fn handle_cache_hit_output_drop(
     cached_descriptor: &RewriteDescriptor,
     probe_session_key: &crate::session::SessionKey,
@@ -1609,14 +1654,13 @@ fn handle_cache_hit_output_drop(
 ) -> FlowCacheOutcome {
     debug_assert!(
         cached_descriptor.tx_selection.drop
-            || !cached_descriptor.tx_selection.three_color_policers.is_empty(),
+            || !cached_descriptor
+                .tx_selection
+                .three_color_policers
+                .is_empty(),
         "a policer drop requires a policer"
     );
-    sessions.rollback_dropped_probe_hit(
-        probe_session_key,
-        meta.pkt_len as u64,
-        meta.tcp_flags,
-    );
+    sessions.rollback_dropped_probe_hit(probe_session_key, meta.pkt_len as u64, meta.tcp_flags);
     telemetry.counters.record_transit_output_filter_drop();
     if cached_descriptor.tx_selection.drop {
         telemetry.counters.record_forward_build_failure();
@@ -1799,7 +1843,10 @@ fn fallback_cache_hit_in_place_rewrite(
 
 #[cold]
 #[inline(never)]
-#[expect(clippy::too_many_arguments, reason = "outlined cold arm of stage_flow_cache_hit")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "outlined cold arm of stage_flow_cache_hit"
+)]
 fn build_cache_hit_pending_forward(
     binding_index: usize,
     desc: XdpDesc,

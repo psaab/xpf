@@ -3175,6 +3175,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         left,
                         right,
                     };
+                    let mut fc_trace_outcome =
+                        observability::FlowCacheTraceOutcome::Unknown;
                     let sess_t0 = obs_batch.start_stage();
                     let fc_out = stage_flow_cache_hit(
                         &mut binding.flow,
@@ -3211,12 +3213,23 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             policy_hit_coalescer: Some(&mut policy_hit_coalescer),
                             zone_traffic_coalescer: Some(&mut zone_traffic_coalescer),
                             parsed_l3_info,
+                            trace_outcome: pkt_trace
+                                .is_some()
+                                .then_some(&mut fc_trace_outcome),
                         },
                     );
                     obs_batch.end_stage(crate::afxdp::stage_profile::ProfileStage::SessionLookup, sess_t0, 1);
                     match fc_out {
                         FlowCacheOutcome::Consumed => {
-                            obs_batch.trace_flow_cache_hit(&mut pkt_trace, &binding.flow.flow_cache, binding.ifindex, sessions, logical_ingress_ifindex, Some(flow));
+                            obs_batch.trace_flow_cache_hit(
+                                &mut pkt_trace,
+                                &binding.flow.flow_cache,
+                                binding.ifindex,
+                                sessions,
+                                logical_ingress_ifindex,
+                                Some(flow),
+                                fc_trace_outcome,
+                            );
                             // #18560: the witness that the grace saved a
                             // packet (served from its own view's entry).
                             if pass.held_pass {

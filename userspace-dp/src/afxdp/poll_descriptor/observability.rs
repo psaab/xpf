@@ -11,10 +11,31 @@ use crate::afxdp::stage_profile::{
     BatchStageAccumulator, OBS_BIT_CAPTURE, OBS_BIT_PROFILE, OBS_BIT_TRACE, ObservabilityHub,
     ProfileStage,
 };
-use crate::afxdp::trace::{PacketTraceBuilder, TraceDropReason, TraceStageOutcome, TraceVerdict};
+use crate::afxdp::trace::{
+    PacketTraceBuilder, TraceDropReason, TraceStageKind, TraceStageOutcome, TraceVerdict,
+};
 use crate::afxdp::types::{ForwardingState, SessionFlow, UserspaceDpMeta};
 use crate::afxdp::worker::BindingWorker;
 use crate::session::{SessionDecision, SessionTable};
+
+/// Bounded terminal outcome reported by `stage_flow_cache_hit` when tracing is
+/// armed so `trace_flow_cache_hit_cold` records what actually happened to the
+/// packet instead of re-reading a static cached forwarding entry (#19685).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum FlowCacheTraceOutcome {
+    #[default]
+    Unknown,
+    Forwarded,
+    TtlExceededReply,
+    TtlExceededDrop,
+    OutputFilterDrop,
+    OutputPolicerDrop,
+    PolicyDeny,
+    PolicyReject,
+    DiscardRoute,
+    MartianDrop,
+    IpsecFenceDrop,
+}
 
 /// Borrowed per-RX-batch observability state.
 ///
@@ -198,6 +219,7 @@ impl<'a> PollBatchObs<'a> {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn trace_flow_cache_hit(
         &self,
         pkt_trace: &mut Option<PacketTraceBuilder>,
@@ -206,6 +228,7 @@ impl<'a> PollBatchObs<'a> {
         sessions: &SessionTable,
         logical_ingress_ifindex: i32,
         flow: Option<&SessionFlow>,
+        outcome: FlowCacheTraceOutcome,
     ) {
         if let (Some(t), Some(obs)) = (pkt_trace.take(), self.obs) {
             trace_flow_cache_hit_cold(
@@ -216,6 +239,7 @@ impl<'a> PollBatchObs<'a> {
                 sessions,
                 logical_ingress_ifindex,
                 flow,
+                outcome,
                 self.now_ns,
             );
         }
@@ -349,6 +373,7 @@ fn trace_flow_cache_hit_cold(
     sessions: &SessionTable,
     logical_ingress_ifindex: i32,
     flow: Option<&SessionFlow>,
+    outcome: FlowCacheTraceOutcome,
     now_ns: u64,
 ) {
     let sid = flow
@@ -360,56 +385,73 @@ fn trace_flow_cache_hit_cold(
         .map(|e| (e.metadata.policy_id, e.metadata.egress_zone as u16))
         .unwrap_or((0, 0));
     t.record_session(true, sid, true);
-    if let Some(f) = flow
-        && let Some(info) = flow_cache.peek_trace_info(
+
+    let peek = flow.and_then(|f| {
+        flow_cache.peek_trace_info(
             &f.forward_key,
             physical_ingress_ifindex,
             logical_ingress_ifindex,
         )
-    {
-        let policy_id = if info.policy_id != 0 {
-            info.policy_id
-        } else {
-            saved_policy_id
+    });
+    let policy_id = peek
+        .map(|i| i.policy_id)
+        .filter(|&id| id != 0)
+        .unwrap_or(saved_policy_id);
+    let egress_zone = peek
+        .map(|i| i.egress_zone)
+        .filter(|&z| z != 0)
+        .unwrap_or(saved_egress_zone);
+    if policy_id != 0 || egress_zone != 0 {
+        let policy_outcome = match outcome {
+            FlowCacheTraceOutcome::PolicyDeny => TraceStageOutcome::Deny,
+            FlowCacheTraceOutcome::PolicyReject => TraceStageOutcome::Reject,
+            _ => TraceStageOutcome::Permit,
         };
-        let egress_zone = if info.egress_zone != 0 {
-            info.egress_zone
-        } else {
-            saved_egress_zone
-        };
-        if policy_id != 0 || egress_zone != 0 {
-            let outcome = if info.policy_deny {
-                if info.policy_deny_reject {
-                    TraceStageOutcome::Reject
-                } else {
-                    TraceStageOutcome::Deny
-                }
-            } else {
-                TraceStageOutcome::Permit
-            };
-            t.record_policy(outcome, policy_id, egress_zone);
+        t.record_policy(policy_outcome, policy_id, egress_zone);
+    }
+
+    match outcome {
+        FlowCacheTraceOutcome::Forwarded => {
+            if let (Some(f), Some(info)) = (flow, peek) {
+                t.record_decision(
+                    &info.decision,
+                    f.src_ip,
+                    f.dst_ip,
+                    f.forward_key.src_port,
+                    f.forward_key.dst_port,
+                    info.cos_queue,
+                );
+            }
         }
-        if info.is_drop {
+        FlowCacheTraceOutcome::TtlExceededReply | FlowCacheTraceOutcome::TtlExceededDrop => {
+            t.record_drop(TraceDropReason::TtlExceeded);
+        }
+        FlowCacheTraceOutcome::OutputFilterDrop | FlowCacheTraceOutcome::OutputPolicerDrop => {
+            t.push_stage(
+                TraceStageKind::OutputFilter,
+                TraceStageOutcome::Drop,
+                u32::from(matches!(outcome, FlowCacheTraceOutcome::OutputPolicerDrop)),
+                0,
+                0,
+                None,
+            );
+            t.record_drop(TraceDropReason::OutputFilterDiscard);
+        }
+        FlowCacheTraceOutcome::PolicyDeny | FlowCacheTraceOutcome::IpsecFenceDrop => {
             t.record_drop(TraceDropReason::PolicyDeny);
-        } else {
-            t.record_decision(
-                &info.decision,
-                f.src_ip,
-                f.dst_ip,
-                f.forward_key.src_port,
-                f.forward_key.dst_port,
-                info.cos_queue,
-            );
         }
-    } else {
-        if saved_policy_id != 0 || saved_egress_zone != 0 {
-            t.record_policy(
-                TraceStageOutcome::Permit,
-                saved_policy_id,
-                saved_egress_zone,
-            );
+        FlowCacheTraceOutcome::PolicyReject => {
+            t.record_drop(TraceDropReason::PolicyReject);
         }
-        t.record_egress(TraceVerdict::Forward, 0, 0);
+        FlowCacheTraceOutcome::DiscardRoute => {
+            t.record_drop(TraceDropReason::DiscardRoute);
+        }
+        FlowCacheTraceOutcome::MartianDrop => {
+            t.record_drop(TraceDropReason::MartianDrop);
+        }
+        FlowCacheTraceOutcome::Unknown => {
+            // Never silently manufacture Forward when outcome/entry is unknown (#19685).
+        }
     }
     obs.commit_trace(t, now_ns);
 }
@@ -738,6 +780,7 @@ mod tests {
             &sessions,
             10,
             Some(&flow),
+            FlowCacheTraceOutcome::Forwarded,
             1_000_000_500,
         );
 
@@ -865,5 +908,106 @@ mod tests {
             .find(|s| s.stage == TraceStageKind::InputFilter)
             .expect("InputFilter stage on accepted packet");
         assert_eq!(s3.outcome, TraceStageOutcome::Permit);
+    }
+
+    #[test]
+    fn flow_cache_trace_reports_ttl_expiry_policer_drop_and_unknown_truthfully_19685() {
+        let obs = ObservabilityHub::new();
+        obs.arm_trace(TraceSessionConfig::default(), 1_000_000_000);
+
+        let src = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 5));
+        let dst = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let key = SessionKey {
+            addr_family: libc::AF_INET as u8,
+            protocol: 17,
+            src_ip: src,
+            dst_ip: dst,
+            src_port: 43000,
+            dst_port: 53,
+            routing_domain: 0,
+            discriminator: TunnelDiscriminator::None,
+        };
+        let flow = SessionFlow {
+            src_ip: src,
+            dst_ip: dst,
+            forward_key: key.clone(),
+        };
+        let decision = test_forward_decision(20);
+        let mut sessions = SessionTable::new();
+        let sess_meta = test_session_metadata(55, 3);
+        assert!(sessions.install_with_protocol_with_origin_and_source_nat(
+            key.clone(),
+            decision,
+            sess_meta,
+            SessionOrigin::ForwardFlow,
+            1_000_000_050,
+            17,
+            0,
+            None,
+        ));
+        let cache = FlowCache::new();
+        let fwd = ForwardingState::default();
+        let meta = UserspaceDpMeta {
+            ingress_ifindex: 10,
+            protocol: 17,
+            pkt_len: 128,
+            ..UserspaceDpMeta::default()
+        };
+
+        let outcomes = [
+            FlowCacheTraceOutcome::TtlExceededReply,
+            FlowCacheTraceOutcome::OutputPolicerDrop,
+            FlowCacheTraceOutcome::Unknown,
+        ];
+        for (i, outcome) in outcomes.into_iter().enumerate() {
+            let b = PacketTraceBuilder::start_from_flow(
+                &obs,
+                1_000_000_100 + i as u64,
+                0,
+                10,
+                10,
+                0,
+                meta,
+                &fwd,
+                None,
+                Some(&flow),
+                false,
+            )
+            .expect("start trace");
+            trace_flow_cache_hit_cold(
+                &obs,
+                b,
+                &cache,
+                10,
+                &sessions,
+                10,
+                Some(&flow),
+                outcome,
+                1_000_000_200 + i as u64,
+            );
+        }
+
+        let snap = obs.trace_snapshot(1_000_000_300);
+        assert_eq!(snap.records.len(), 3);
+
+        let ttl_rec = &snap.records[0];
+        assert!(ttl_rec.session_hit);
+        assert_eq!(ttl_rec.verdict, TraceVerdict::Drop);
+        assert_eq!(ttl_rec.drop_reason, TraceDropReason::TtlExceeded);
+        assert_eq!(ttl_rec.policy_id, 55);
+
+        let pol_rec = &snap.records[1];
+        assert!(pol_rec.session_hit);
+        assert_eq!(pol_rec.verdict, TraceVerdict::Drop);
+        assert_eq!(pol_rec.drop_reason, TraceDropReason::OutputFilterDiscard);
+        assert!(
+            pol_rec.stages[..pol_rec.stage_count as usize]
+                .iter()
+                .any(|s| s.stage == TraceStageKind::OutputFilter
+                    && s.outcome == TraceStageOutcome::Drop)
+        );
+
+        let unk_rec = &snap.records[2];
+        assert_eq!(unk_rec.verdict, TraceVerdict::Unknown);
     }
 }
