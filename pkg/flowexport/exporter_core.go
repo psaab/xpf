@@ -86,8 +86,13 @@ type exporterCore struct {
 	// zero-value exporters (Direction stays as templated).
 	cfg *ExportConfig
 	// tracker enforces active/inactive timeouts (#15655); nil means
-	// close-only export.
-	tracker *FlowTracker
+	// close-only export. collectMu serializes CollectDueExports with
+	// QuiesceDueExports (pure in-memory, never held across network writes) so
+	// replacement handoff never duplicates counters emitted by a racing tick
+	// (#19705).
+	tracker     *FlowTracker
+	collectMu   sync.Mutex
+	dueQuiesced bool
 	// sampledFlows remembers flows selected at SESSION_OPEN when this
 	// exporter has no active/inactive tracker; rejectedFlows remembers
 	// the complementary decision, including interface/zone rejection.
@@ -382,6 +387,11 @@ func (c *exporterCore) collectDueExports(now time.Time) []FlowRecord {
 	if c.tracker == nil {
 		return nil
 	}
+	c.collectMu.Lock()
+	defer c.collectMu.Unlock()
+	if c.dueQuiesced {
+		return nil
+	}
 	due := c.tracker.CollectDueExports(now)
 	for i := range due {
 		// #17845: an explicitly-set Direction (incl. ingress 0) is kept;
@@ -465,9 +475,23 @@ func (c *exporterCore) BatchMaxDepth() uint64 { return c.batch.MaxDepth() }
 // because the export batch was at capacity (#3747).
 func (c *exporterCore) BatchDropped() uint64 { return c.batch.Dropped() }
 
-// Retire quiesces the exporter's batch admission lease ahead of the
-// final flush that Run performs on ctx cancel (#4963). See flowBatch.retire.
-func (c *exporterCore) Retire() { c.batch.retire() }
+// QuiesceDueExports fences further active/inactive due-export ticks on this
+// exporter and waits for any in-flight due collection to finish enqueuing into
+// c.batch before returning (#19705). Holds only collectMu (pure in-memory,
+// never network writes) so lock ordering with flowStateMu stays acyclic.
+func (c *exporterCore) QuiesceDueExports() {
+	c.collectMu.Lock()
+	c.dueQuiesced = true
+	c.collectMu.Unlock()
+}
+
+// Retire quiesces due-export collection and the exporter's batch admission
+// lease ahead of the final flush that Run performs on ctx cancel (#4963,
+// #19705). See flowBatch.retire.
+func (c *exporterCore) Retire() {
+	c.QuiesceDueExports()
+	c.batch.retire()
+}
 
 // HandoffDropped returns the count of session-close records this
 // exporter rejected because they arrived after it was retired (#4963).
@@ -634,6 +658,10 @@ func (c *exporterCore) AbsorbSampledInto(dst *exporterCore) {
 	if dst == nil || dst == c {
 		return
 	}
+	// Quiesce due-export ticks on the source exporter BEFORE copying mutable
+	// tracker baselines so a concurrent Run tick cannot advance only the old
+	// baseline and export the same unreported delta twice (#19705).
+	c.QuiesceDueExports()
 	if c.tracker != nil && dst.tracker != nil {
 		dst.tracker.absorbFrom(c.tracker)
 	} else if c.tracker != nil && dst.tracker == nil {
