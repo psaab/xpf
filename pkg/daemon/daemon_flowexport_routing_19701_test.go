@@ -3,10 +3,15 @@ package daemon
 import (
 	"encoding/binary"
 	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/flowexport"
+	"github.com/psaab/xpf/pkg/geoip"
 	"github.com/psaab/xpf/pkg/logging"
 )
 
@@ -224,5 +229,246 @@ func TestDaemonFlowExportRoutingMetadataInterimAndClose_19701(t *testing.T) {
 	}
 	if gotVRF := binary.BigEndian.Uint32(rec6[122:126]); gotVRF != 1010 {
 		t.Fatalf("v6 close wire IngressVRFID = %d, want 1010", gotVRF)
+	}
+}
+
+// buildMinimalASNMMDB19701 builds a tiny valid MMDB v2 DBIP-ASN-Lite fixture
+// mapping prefix -> (asn, org) so pkg/daemon tests can exercise real d.geoip
+// remote DstAS enrichment without external files.
+func buildMinimalASNMMDB19701(prefix string, asn uint32, org string) []byte {
+	mmStr := func(s string) []byte {
+		if len(s) >= 29 {
+			return append([]byte{2<<5 | 29, byte(len(s) - 29)}, s...)
+		}
+		return append([]byte{2<<5 | byte(len(s))}, s...)
+	}
+	mmU16 := func(v uint16) []byte { return []byte{5<<5 | 2, byte(v >> 8), byte(v)} }
+	mmU32 := func(v uint32) []byte { return []byte{6<<5 | 4, byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)} }
+	mmU64 := func(v uint64) []byte { return binary.BigEndian.AppendUint64([]byte{8, 2}, v) }
+	mmMap := func(kv ...[]byte) []byte {
+		b := []byte{7<<5 | byte(len(kv)/2)}
+		for _, x := range kv {
+			b = append(b, x...)
+		}
+		return b
+	}
+	mmArr := func(items ...[]byte) []byte {
+		b := []byte{byte(len(items)), 4}
+		for _, x := range items {
+			b = append(b, x...)
+		}
+		return b
+	}
+	type node struct {
+		child [2]*node
+		data  int
+		idx   uint32
+	}
+	root := &node{data: -1}
+	rec := mmMap(
+		mmStr("autonomous_system_number"), mmU32(asn),
+		mmStr("autonomous_system_organization"), mmStr(org),
+	)
+	p := netip.MustParsePrefix(prefix)
+	a := p.Addr().AsSlice()
+	n := root
+	for i := 0; i < p.Bits(); i++ {
+		bit := (a[i/8] >> (7 - uint(i%8))) & 1
+		if n.child[bit] == nil {
+			n.child[bit] = &node{data: -1}
+		}
+		n = n.child[bit]
+	}
+	n.data = 0
+
+	var nodes []*node
+	for q := []*node{root}; len(q) > 0; {
+		cur := q[0]
+		q = q[1:]
+		if cur.data >= 0 {
+			continue
+		}
+		cur.idx = uint32(len(nodes))
+		nodes = append(nodes, cur)
+		for _, c := range cur.child {
+			if c != nil {
+				q = append(q, c)
+			}
+		}
+	}
+	nc := uint32(len(nodes))
+	recVal := func(c *node) uint32 {
+		switch {
+		case c == nil:
+			return nc
+		case c.data >= 0:
+			return nc + 16 + uint32(c.data)
+		default:
+			return c.idx
+		}
+	}
+	var out []byte
+	for _, nd := range nodes {
+		l, r := recVal(nd.child[0]), recVal(nd.child[1])
+		out = append(out, byte(l>>16), byte(l>>8), byte(l), byte(r>>16), byte(r>>8), byte(r))
+	}
+	out = append(out, make([]byte, 16)...)
+	out = append(out, rec...)
+	marker := []byte{0xab, 0xcd, 0xef, 'M', 'a', 'x', 'M', 'i', 'n', 'd', '.', 'c', 'o', 'm'}
+	out = append(out, marker...)
+	out = append(out, mmMap(
+		mmStr("binary_format_major_version"), mmU16(2),
+		mmStr("binary_format_minor_version"), mmU16(0),
+		mmStr("build_epoch"), mmU64(1700000000),
+		mmStr("database_type"), mmStr("DBIP-ASN-Lite"),
+		mmStr("description"), mmMap(mmStr("en"), mmStr("test")),
+		mmStr("ip_version"), mmU16(4),
+		mmStr("languages"), mmArr(mmStr("en")),
+		mmStr("node_count"), mmU32(nc),
+		mmStr("record_size"), mmU16(24),
+	)...)
+	return out
+}
+
+// TestDaemonFlowExportRoutingReviewFolds_19701 pins the #19701 review fixes:
+//  1. A unit claim (ge-0/0/0.100 in VRF 101) does NOT bleed onto sibling
+//     default-VRF unit ge-0/0/0.200, while an explicit bare claim (ge-0/0/3 in
+//     VRF 303) still covers its units (ge-0/0/3.50).
+//  2. Directly-connected interface subnets (/24) AND authoritative cached FIB
+//     hits (both connected ok=true/nh=nil and learned BGP/OSPF next-hops) take
+//     precedence over static 0.0.0.0/0.
+//  3. Default-VRF ingress flows exiting a non-default VRF keep IngressVRFID==0
+//     (OutIface fallback is gated on InIface == "").
+//  4. Remote DstAS is populated from d.geoip ASN database when loaded.
+func TestDaemonFlowExportRoutingReviewFolds_19701(t *testing.T) {
+	origLookup := flowRouteMetaLookup
+	t.Cleanup(func() { flowRouteMetaLookup = origLookup })
+	flowRouteMetaLookup = func(net.IP, int) (net.IP, uint32, bool) {
+		return nil, 0, false
+	}
+
+	cfg := &config.Config{
+		RoutingOptions: config.RoutingOptionsConfig{
+			AutonomousSystem: 65000,
+			StaticRoutes: []*config.StaticRoute{
+				{Destination: "0.0.0.0/0", NextHops: []config.NextHopEntry{{Address: "192.0.2.1"}}},
+			},
+		},
+		RoutingInstances: []*config.RoutingInstanceConfig{
+			{
+				Name:       "vrf-vlan",
+				TableID:    101,
+				Interfaces: []string{"ge-0/0/0.100"},
+			},
+			{
+				Name:       "vrf-bare",
+				TableID:    303,
+				Interfaces: []string{"ge-0/0/3"},
+			},
+		},
+		Interfaces: config.InterfacesConfig{
+			Interfaces: map[string]*config.InterfaceConfig{
+				"ge-0/0/0": {
+					Name: "ge-0/0/0",
+					Units: map[int]*config.InterfaceUnit{
+						100: {Number: 100, Addresses: []string{"10.100.0.1/24"}},
+						200: {Number: 200, Addresses: []string{"10.200.0.1/24"}},
+					},
+				},
+				"ge-0/0/3": {
+					Name: "ge-0/0/3",
+					Units: map[int]*config.InterfaceUnit{
+						50: {Number: 50, Addresses: []string{"10.50.0.1/24"}},
+					},
+				},
+			},
+		},
+	}
+
+	d := newFlowTestDaemon()
+	d.updateFlowRoutingSnapshot(cfg)
+
+	// Load real GeoIP ASN MMDB mapping 203.0.113.0/24 -> AS 13335.
+	asnPath := filepath.Join(t.TempDir(), "asn.mmdb")
+	if err := os.WriteFile(asnPath, buildMinimalASNMMDB19701("203.0.113.0/24", 13335, "ExampleNet"), 0o600); err != nil {
+		t.Fatalf("WriteFile ASN fixture: %v", err)
+	}
+	d.geoip = geoip.NewManager(nil)
+	t.Cleanup(d.geoip.Close)
+	if err := d.geoip.ApplyConfig(geoip.ManagerConfig{ASNDBPath: asnPath}); err != nil {
+		t.Fatalf("geoip ApplyConfig: %v", err)
+	}
+
+	// 1a. Unit claim matches ge-0/0/0.100 -> VRF 101.
+	frVlan := flowexport.FlowRecord{
+		SrcIP: net.IPv4(10, 100, 0, 10), DstIP: net.IPv4(203, 0, 113, 9),
+		InIface: "ge-0/0/0.100",
+	}
+	d.enrichFlowRoutingMetadata(&frVlan)
+	if frVlan.IngressVRFID != 101 {
+		t.Fatalf("ge-0/0/0.100 IngressVRFID = %d, want 101", frVlan.IngressVRFID)
+	}
+	if frVlan.DstAS != 13335 {
+		t.Fatalf("remote DstAS from d.geoip = %d, want 13335", frVlan.DstAS)
+	}
+
+	// 1b. Sibling ge-0/0/0.200 stays in default VRF (0), even when exiting VRF 101!
+	frSibling := flowexport.FlowRecord{
+		SrcIP: net.IPv4(10, 200, 0, 10), DstIP: net.IPv4(203, 0, 113, 9),
+		InIface: "ge-0/0/0.200", OutIface: "ge-0/0/0.100",
+	}
+	d.enrichFlowRoutingMetadata(&frSibling)
+	if frSibling.IngressVRFID != 0 {
+		t.Fatalf("default-VRF sibling ge-0/0/0.200 exiting VRF 101 got IngressVRFID = %d, want 0", frSibling.IngressVRFID)
+	}
+	// On cache miss, remote 203.0.113.9 falls back to default-VRF static /0.
+	if !frSibling.NextHopIP.Equal(net.IPv4(192, 0, 2, 1)) {
+		t.Fatalf("cache-miss remote NextHopIP = %v, want 192.0.2.1", frSibling.NextHopIP)
+	}
+
+	// 1c. Explicit bare claim ge-0/0/3 covers ge-0/0/3.50 -> VRF 303.
+	frBare := flowexport.FlowRecord{
+		SrcIP: net.IPv4(10, 50, 0, 10), DstIP: net.IPv4(203, 0, 113, 9),
+		InIface: "ge-0/0/3.50",
+	}
+	d.enrichFlowRoutingMetadata(&frBare)
+	if frBare.IngressVRFID != 303 {
+		t.Fatalf("bare-claimed ge-0/0/3.50 IngressVRFID = %d, want 303", frBare.IngressVRFID)
+	}
+
+	// 2a. Connected local /24 (10.200.0.0/24) beats static 0.0.0.0/0 -> nil NextHopIP.
+	frConnected := flowexport.FlowRecord{
+		SrcIP: net.IPv4(10, 200, 0, 10), DstIP: net.IPv4(10, 200, 0, 42),
+		InIface: "ge-0/0/0.200",
+	}
+	d.enrichFlowRoutingMetadata(&frConnected)
+	if frConnected.NextHopIP != nil {
+		t.Fatalf("connected /24 shadowed by static /0: NextHopIP = %v, want nil", frConnected.NextHopIP)
+	}
+
+	// 2b. Authoritative cached FIB hit with nh=nil (connected) beats static /0.
+	flowRouteMetaLookup = func(net.IP, int) (net.IP, uint32, bool) {
+		return nil, 0, true
+	}
+	frCachedConn := flowexport.FlowRecord{
+		SrcIP: net.IPv4(10, 200, 0, 10), DstIP: net.IPv4(203, 0, 113, 9),
+		InIface: "ge-0/0/0.200",
+	}
+	d.enrichFlowRoutingMetadata(&frCachedConn)
+	if frCachedConn.NextHopIP != nil {
+		t.Fatalf("authoritative cached FIB connected hit shadowed by static /0: NextHopIP = %v, want nil", frCachedConn.NextHopIP)
+	}
+
+	// 2c. Authoritative cached FIB hit with FRR BGP/OSPF gateway beats static /0.
+	flowRouteMetaLookup = func(net.IP, int) (net.IP, uint32, bool) {
+		return net.IPv4(198, 51, 100, 99), 0, true
+	}
+	frCachedBGP := flowexport.FlowRecord{
+		SrcIP: net.IPv4(10, 200, 0, 10), DstIP: net.IPv4(203, 0, 113, 9),
+		InIface: "ge-0/0/0.200",
+	}
+	d.enrichFlowRoutingMetadata(&frCachedBGP)
+	if !frCachedBGP.NextHopIP.Equal(net.IPv4(198, 51, 100, 99)) {
+		t.Fatalf("authoritative cached FIB BGP next-hop = %v, want 198.51.100.99", frCachedBGP.NextHopIP)
 	}
 }

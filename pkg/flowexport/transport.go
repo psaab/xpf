@@ -486,6 +486,15 @@ func templateRefreshInterval(d time.Duration) time.Duration {
 	return d
 }
 
+// collectorWriteOutcome records the local write result for one collector in
+// collectorConns.writeAllDetailed (#19702).
+type collectorWriteOutcome struct {
+	addr    string
+	sent    bool
+	skipped bool
+	err     string
+}
+
 // writeAll transmits pkt to every collector connection and records the
 // per-collector write-health (#2464). A failure to one collector does
 // not stop delivery to the others (the export DATA path is unchanged —
@@ -512,15 +521,6 @@ func templateRefreshInterval(d time.Duration) time.Duration {
 // transition log fires once when a healthy collector starts failing and
 // once when it recovers. errMsg disambiguates the protocol/path
 // (template vs data) in the debug line kept for deep tracing.
-// collectorWriteOutcome records the local write result for one collector in
-// collectorConns.writeAllDetailed (#19702).
-type collectorWriteOutcome struct {
-	addr    string
-	sent    bool
-	skipped bool
-	err     string
-}
-
 func (cc *collectorConns) writeAll(pkt []byte, errMsg string) bool {
 	outcomes := cc.writeAllDetailed(pkt, errMsg)
 	for _, o := range outcomes {
@@ -624,8 +624,12 @@ func (cc *collectorConns) writeAllDetailed(pkt []byte, errMsg string) []collecto
 		if !c.healthy && time.Now().Before(c.nextRetryAt) {
 			c.mu.Unlock()
 			c.skipped.Add(1)
-			outcomes[i].skipped = true
-			outcomes[i].err = "in unhealthy backoff"
+			// #19702/#15073: preserve the stale-source redial error recorded in
+			// loop 1 instead of overwriting outcomes[i] with "in unhealthy backoff".
+			if outcomes[i].err == "" {
+				outcomes[i].skipped = true
+				outcomes[i].err = "in unhealthy backoff"
+			}
 			continue
 		}
 		c.mu.Unlock()

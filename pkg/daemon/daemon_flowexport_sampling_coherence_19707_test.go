@@ -179,3 +179,130 @@ func TestPartialSameInstanceRebuildKeepsSamplingRateAndOptionsCoherent_19707(t *
 		})
 	}
 }
+
+// TestAlignInstanceServesFamiliesAndZonesOnRetainedSiblings_19707 pins the
+// #19707 review fix:
+//  1. Adding family inet6 while retaining an inet sibling updates ServesInet6
+//     and SamplingZones on the retained lead ExportConfig (so IPv6 opens are
+//     not dropped 100%).
+//  2. Removing family inet6 while retaining only the inet sibling clears
+//     ServesInet6 back to false (preventing #9172 sampling dilution even when
+//     all surviving groups were retained).
+func TestAlignInstanceServesFamiliesAndZonesOnRetainedSiblings_19707(t *testing.T) {
+	pc4, port4 := listenUDP(t)
+	defer pc4.Close()
+	pc6, port6 := listenUDP(t)
+	defer pc6.Close()
+
+	d := newFlowTestDaemon()
+	t.Cleanup(d.stopFlowExportRetryLoop)
+	t.Cleanup(d.stopIPFIXExporter)
+	t.Cleanup(d.stopFlowExporter)
+
+	baseCfg := func(includeV6 bool, v4Src string, rate int, zoneName string) *config.Config {
+		cfg := &config.Config{
+			Services: config.ServicesConfig{
+				FlowMonitoring: &config.FlowMonitoringConfig{
+					VersionIPFIX: &config.NetFlowIPFIXConfig{
+						Templates: map[string]*config.NetFlowIPFIXTemplate{
+							"t-v4": {Name: "t-v4"},
+							"t-v6": {Name: "t-v6"},
+						},
+					},
+				},
+			},
+			ForwardingOptions: config.ForwardingOptionsConfig{
+				Sampling: &config.SamplingConfig{
+					Instances: map[string]*config.SamplingInstance{
+						"s": {
+							Name:      "s",
+							InputRate: rate,
+							FamilyInet: &config.SamplingFamily{
+								FlowServers: []*config.FlowServer{
+									{
+										Address:              "127.0.0.1",
+										Port:                 port4,
+										Version:              config.FlowServerVersionIPFIX,
+										VersionIPFIXTemplate: "t-v4",
+										SourceAddress:        v4Src,
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+		if includeV6 {
+			cfg.ForwardingOptions.Sampling.Instances["s"].FamilyInet6 = &config.SamplingFamily{
+				FlowServers: []*config.FlowServer{
+					{
+						Address:              "127.0.0.1",
+						Port:                 port6,
+						Version:              config.FlowServerVersionIPFIX,
+						VersionIPFIXTemplate: "t-v6",
+						SourceAddress:        "127.0.0.1",
+					},
+				},
+			}
+		}
+		if zoneName != "" {
+			cfg.Security.Zones = map[string]*config.ZoneConfig{
+				zoneName: {Name: zoneName, Interfaces: []string{"ge-0/0/0.0"}},
+			}
+			cfg.Interfaces.Interfaces = map[string]*config.InterfaceConfig{
+				"ge-0/0/0": {
+					Name: "ge-0/0/0",
+					Units: map[int]*config.InterfaceUnit{
+						0: {Number: 0, SamplingV4Input: true, SamplingV6Input: includeV6},
+					},
+				},
+			}
+		}
+		return cfg
+	}
+
+	// 1. Start with inet-only (ServesInet=true, ServesInet6=false).
+	if !d.reconcileFlowExporters(baseCfg(false, "127.0.0.1", 10, "")) {
+		t.Fatal("initial inet-only reconcile failed")
+	}
+	b := d.ipfixFamily().bundle.Load()
+	if len(b.groups) != 1 || !b.groups[0].ec.ServesInet || b.groups[0].ec.ServesInet6 {
+		t.Fatalf("initial flags wrong: %+v", b.groups[0].ec)
+	}
+
+	// 2. Add inet6 + zone filter + new rate 50 while inet fails source bind (retained).
+	if !d.reconcileFlowExporters(baseCfg(true, "203.0.113.250", 50, "trust")) {
+		t.Fatal("partial add-inet6 reconcile failed")
+	}
+	b = d.ipfixFamily().bundle.Load()
+	if len(b.groups) != 2 {
+		t.Fatalf("expected 2 groups after adding inet6, got %d", len(b.groups))
+	}
+	for _, g := range b.groups {
+		if !g.ec.ServesInet || !g.ec.ServesInet6 {
+			t.Fatalf("group %s has stale family flags ServesInet=%v ServesInet6=%v, want true/true",
+				g.ec.TemplateName, g.ec.ServesInet, g.ec.ServesInet6)
+		}
+		if g.ec.SamplingRate != 50 {
+			t.Fatalf("group %s SamplingRate = %d, want 50", g.ec.TemplateName, g.ec.SamplingRate)
+		}
+		if len(g.ec.SamplingZones.V4) == 0 || len(g.ec.SamplingZones.V6) == 0 {
+			t.Fatalf("group %s missing updated SamplingZones: %+v", g.ec.TemplateName, g.ec.SamplingZones)
+		}
+	}
+
+	// 3. Remove inet6 while inet is STILL retained (source bind still fails):
+	// all surviving groups are retained, yet ServesInet6 MUST reset to false.
+	if !d.reconcileFlowExporters(baseCfg(false, "203.0.113.250", 50, "trust")) {
+		t.Fatal("remove-inet6 reconcile failed")
+	}
+	b = d.ipfixFamily().bundle.Load()
+	if len(b.groups) != 1 {
+		t.Fatalf("expected 1 surviving group after removing inet6, got %d", len(b.groups))
+	}
+	if !b.groups[0].ec.ServesInet || b.groups[0].ec.ServesInet6 {
+		t.Fatalf("retained group after inet6 removal kept stale flags ServesInet=%v ServesInet6=%v, want true/false",
+			b.groups[0].ec.ServesInet, b.groups[0].ec.ServesInet6)
+	}
+}

@@ -1,6 +1,7 @@
 package flowexport
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"net"
@@ -960,6 +961,7 @@ type IPFIXExporter struct {
 	emitSampler        bool
 	optionsTemplateSet []byte
 	optionsDataSet     []byte
+	samplerRefreshCh   chan struct{}
 	// #19588: periodic Interface-Name Options Template (Set ID 3, Template ID
 	// 259) + Options Data Records mapping ingressInterface (IE 10) ->
 	// interfaceName (IE 82). Precomputed template bytes; data records are built
@@ -992,6 +994,7 @@ func NewIPFIXExporter(cfg *ExportConfig) (*IPFIXExporter, error) {
 		templateSet:              encodeIPFIXTemplateSetDir(cfg.IncludeFlowDir),
 		ifNameOptionsTemplateSet: encodeIPFIXIfNameOptionsTemplateSet(),
 		ifNameProvider:           cfg.IfNameProvider,
+		samplerRefreshCh:         make(chan struct{}, 1),
 	}
 	e.MaskResolver = NewRouteMaskResolver(0)
 	e.MetadataEnricher = cfg.MetadataEnricher
@@ -1035,6 +1038,10 @@ func (e *IPFIXExporter) Run(ctx context.Context) {
 			return
 		case <-templateTicker.C:
 			e.sendTemplates()
+		case <-e.samplerRefreshCh:
+			e.sendMu.Lock()
+			e.sendSamplerOptionsLocked()
+			e.sendMu.Unlock()
 		case <-batchTicker.C:
 			e.CollectDueExports(time.Now())
 			e.flushBatches()
@@ -1247,11 +1254,43 @@ func (e *IPFIXExporter) TestExport() TestExportResult {
 	return res
 }
 
-// sendSamplerOptions emits the sampler Options Template Set (Set ID 3, template
-// ID 258) followed by its Options Data Record (Set ID 258) in one IPFIX Message,
-// advertising the group's 1-in-N sampling rate as RFC 7014 systematic
-// count-based FLOW selection (#3748/#5312). Called on the template-refresh
-// cadence for sampled groups.
+// SetSamplingRate atomically updates the advertised RFC 7014 sampler options
+// (emitSampler, optionsTemplateSet, optionsDataSet) under e.mu without
+// acquiring sendMu, keeping retained sibling groups coherent with the
+// instance's shared sampling rate during partial rebuilds (#19707). When the
+// effective rate changes to a sampled rate (> 1), it signals Run() to emit
+// refreshed sampler options promptly without waiting for templateTicker.
+func (e *IPFIXExporter) SetSamplingRate(rate int) {
+	e.mu.Lock()
+	var changed bool
+	if rate > 1 {
+		newData := encodeIPFIXOptionsSamplerDataSet(e.sourceID, rate)
+		changed = !e.emitSampler || !bytes.Equal(e.optionsDataSet, newData)
+		e.emitSampler = true
+		if len(e.optionsTemplateSet) == 0 {
+			e.optionsTemplateSet = encodeIPFIXOptionsTemplateSet()
+		}
+		e.optionsDataSet = newData
+	} else {
+		changed = e.emitSampler
+		e.emitSampler = false
+		e.optionsDataSet = nil
+	}
+	ch := e.samplerRefreshCh
+	e.mu.Unlock()
+	if changed && rate > 1 && ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// sendSamplerOptionsLocked emits the sampler Options Template Set (Set ID 3,
+// template ID 258) followed by its Options Data Record (Set ID 258) in one
+// IPFIX Message, advertising the group's 1-in-N sampling rate as RFC 7014
+// systematic count-based FLOW selection (#3748/#5312). Called under sendMu on
+// the template-refresh cadence and on sampling-rate updates for sampled groups.
 //
 // FLOW-granularity representation (#5312): xpf samples 1-in-N at SESSION-RECORD
 // granularity — SampledForOpen applies the modulo at SESSION_OPEN,
@@ -1272,25 +1311,6 @@ func (e *IPFIXExporter) TestExport() TestExportResult {
 // message's header, then increment for the record it carries. A collector that
 // tracks sequence numbers counts this record too, so skipping the increment
 // would look like the loss #2609 fixed.
-// SetSamplingRate atomically updates the advertised RFC 7014 sampler options
-// (emitSampler, optionsTemplateSet, optionsDataSet) under e.mu without
-// acquiring sendMu, keeping retained sibling groups coherent with the
-// instance's shared sampling rate during partial rebuilds (#19707).
-func (e *IPFIXExporter) SetSamplingRate(rate int) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if rate > 1 {
-		e.emitSampler = true
-		if len(e.optionsTemplateSet) == 0 {
-			e.optionsTemplateSet = encodeIPFIXOptionsTemplateSet()
-		}
-		e.optionsDataSet = encodeIPFIXOptionsSamplerDataSet(e.sourceID, rate)
-	} else {
-		e.emitSampler = false
-		e.optionsDataSet = nil
-	}
-}
-
 func (e *IPFIXExporter) sendSamplerOptionsLocked() {
 	e.mu.Lock()
 	if !e.emitSampler || len(e.optionsTemplateSet) == 0 || len(e.optionsDataSet) == 0 {

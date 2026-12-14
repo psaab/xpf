@@ -29,8 +29,9 @@ type flowRoutingTable struct {
 }
 
 type flowRoutingSnapshot struct {
-	ifaceToVRF map[string]uint32
-	tables     map[uint32]*flowRoutingTable
+	unitToVRF map[string]uint32
+	bareToVRF map[string]uint32
+	tables    map[uint32]*flowRoutingTable
 }
 
 func (d *Daemon) updateFlowRoutingSnapshot(cfg *config.Config) {
@@ -42,9 +43,11 @@ func (d *Daemon) updateFlowRoutingSnapshot(cfg *config.Config) {
 
 func (d *Daemon) buildFlowRoutingSnapshot(cfg *config.Config) *flowRoutingSnapshot {
 	snap := &flowRoutingSnapshot{
-		ifaceToVRF: make(map[string]uint32),
-		tables:     make(map[uint32]*flowRoutingTable),
+		unitToVRF: make(map[string]uint32),
+		bareToVRF: make(map[string]uint32),
+		tables:    make(map[uint32]*flowRoutingTable),
 	}
+	tunMap := cfg.TunnelNameMap()
 	ensureTable := func(vrfID uint32) *flowRoutingTable {
 		if t := snap.tables[vrfID]; t != nil {
 			return t
@@ -109,13 +112,14 @@ func (d *Daemon) buildFlowRoutingSnapshot(cfg *config.Config) *flowRoutingSnapsh
 			t.localAS = cfg.RoutingOptions.AutonomousSystem
 		}
 		for _, ifc := range ri.Interfaces {
-			registerIfaceVRF(snap.ifaceToVRF, ifc, vrfID)
+			registerIfaceVRF(cfg, tunMap, snap.unitToVRF, snap.bareToVRF, ifc, vrfID)
 		}
 		addStaticRoutes(t, ri.StaticRoutes, false)
 		addStaticRoutes(t, ri.Inet6StaticRoutes, true)
 	}
 
-	// Map configured interface subnets to their owning VRF table for local AS attribution.
+	// Map configured interface subnets to their owning VRF table for local AS
+	// attribution and connected-subnet LPM precedence (#19701).
 	for ifName, ifCfg := range cfg.Interfaces.Interfaces {
 		if ifCfg == nil {
 			continue
@@ -124,13 +128,12 @@ func (d *Daemon) buildFlowRoutingSnapshot(cfg *config.Config) *flowRoutingSnapsh
 			if u == nil {
 				continue
 			}
-			unitName := ifName
-			if u.Number > 0 || len(ifCfg.Units) > 0 {
-				unitName = ifName + "." + itoaSmall(u.Number)
-			}
-			vrfID := lookupIfaceVRF(snap.ifaceToVRF, unitName)
+			unitName := ifName + "." + itoaSmall(u.Number)
+			vrfID := snap.lookupIfaceVRF(unitName)
 			if vrfID == 0 {
-				vrfID = lookupIfaceVRF(snap.ifaceToVRF, ifName)
+				if k := cfg.ResolveKernelIfNameWith(unitName, tunMap); k != "" {
+					vrfID = snap.lookupIfaceVRF(k)
+				}
 			}
 			t := ensureTable(vrfID)
 			for _, addr := range u.Addresses {
@@ -240,42 +243,64 @@ func parseFamilyIP(raw string, isV6 bool) net.IP {
 	return ip.To4()
 }
 
-func registerIfaceVRF(m map[string]uint32, raw string, vrfID uint32) {
+func registerIfaceVRF(cfg *config.Config, tunMap map[string]string, unitMap, bareMap map[string]uint32, raw string, vrfID uint32) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return
 	}
-	m[raw] = vrfID
-	if linux := config.LinuxIfName(raw); linux != "" {
-		m[linux] = vrfID
+	s := cfg.SplitInterfaceUnitRef(raw)
+	unitMap[raw] = vrfID
+	if s.Literal != "" {
+		unitMap[s.Literal] = vrfID
 	}
-	if base, _, ok := strings.Cut(raw, "."); ok && base != "" {
-		if _, exists := m[base]; !exists {
-			m[base] = vrfID
+	if linux := config.LinuxIfName(raw); linux != "" {
+		unitMap[linux] = vrfID
+	}
+	if k := cfg.ResolveKernelIfNameWith(raw, tunMap); k != "" {
+		unitMap[k] = vrfID
+	}
+	// Match config.DefaultInstanceIngressIfaces: only an explicit bare stanza
+	// claim (!s.HasUnit) owns sibling units. A unit claim such as ge-0/0/0.100
+	// must never populate bareMap and bleed onto default-VRF sibling ge-0/0/0.200.
+	if !s.HasUnit {
+		bareMap[s.Base] = vrfID
+		if linux := config.LinuxIfName(s.Base); linux != "" {
+			bareMap[linux] = vrfID
 		}
-		if linux := config.LinuxIfName(base); linux != "" {
-			if _, exists := m[linux]; !exists {
-				m[linux] = vrfID
-			}
+		if k := cfg.ResolveKernelIfNameWith(s.Base, tunMap); k != "" {
+			bareMap[k] = vrfID
 		}
 	}
 }
 
-func lookupIfaceVRF(m map[string]uint32, name string) uint32 {
-	if name == "" || len(m) == 0 {
+func (s *flowRoutingSnapshot) lookupIfaceVRF(name string) uint32 {
+	if s == nil || name == "" {
 		return 0
 	}
-	if id, ok := m[name]; ok {
+	if id, ok := s.unitToVRF[name]; ok {
 		return id
 	}
 	if linux := config.LinuxIfName(name); linux != "" {
-		if id, ok := m[linux]; ok {
+		if id, ok := s.unitToVRF[linux]; ok {
 			return id
 		}
 	}
-	if base, _, ok := strings.Cut(name, "."); ok {
-		if id, ok := m[base]; ok {
+	if id, ok := s.bareToVRF[name]; ok {
+		return id
+	}
+	if linux := config.LinuxIfName(name); linux != "" {
+		if id, ok := s.bareToVRF[linux]; ok {
 			return id
+		}
+	}
+	if base, _, ok := strings.Cut(name, "."); ok && base != "" {
+		if id, ok := s.bareToVRF[base]; ok {
+			return id
+		}
+		if linux := config.LinuxIfName(base); linux != "" {
+			if id, ok := s.bareToVRF[linux]; ok {
+				return id
+			}
 		}
 	}
 	return 0
@@ -294,11 +319,24 @@ func (s *flowRoutingSnapshot) lookupNextHop(vrfID uint32, dst net.IP, isV6 bool)
 		return nil
 	}
 	routes := t.v4Routes
+	locals := t.v4Local
 	if isV6 {
 		routes = t.v6Routes
+		locals = t.v6Local
+	}
+	bestLocalBits := -1
+	for _, pfx := range locals {
+		if pfx.Contains(addr) && pfx.Bits() > bestLocalBits {
+			bestLocalBits = pfx.Bits()
+		}
 	}
 	for _, r := range routes {
 		if r.prefix.Contains(addr) {
+			// Connected local subnet beats an equal-or-less-specific static
+			// route (e.g. directly-connected /24 or /64 beats static /0).
+			if bestLocalBits >= r.prefix.Bits() {
+				return nil
+			}
 			return r.nextHop
 		}
 	}
@@ -362,6 +400,10 @@ func itoaSmall(n int) string {
 	return string(buf[i:])
 }
 
+// flowRouteMetaLookup indirection allows deterministic cached-FIB unit tests
+// without touching host routing state (#19701).
+var flowRouteMetaLookup = flowexport.RouteMetaLookup
+
 // enrichFlowRoutingMetadata populates IPFIX routing metadata (IngressVRFID,
 // NextHopIP, SrcAS, DstAS) from the daemon's bounded forwarding snapshot,
 // cached non-blocking FIB metadata, and in-memory GeoIP ASN tables without
@@ -372,12 +414,13 @@ func (d *Daemon) enrichFlowRoutingMetadata(fr *flowexport.FlowRecord) {
 	}
 	snap := d.flowRoutingSnap.Load()
 	scopeIf := int(fr.InIf)
-	if scopeIf == 0 {
+	if scopeIf == 0 && fr.InIface == "" {
 		scopeIf = int(fr.OutIf)
 	}
 
 	var cachedNH net.IP
 	var cachedVRF uint32
+	var cachedOK bool
 	var cachedQueried bool
 	queryCached := func() {
 		if cachedQueried {
@@ -385,17 +428,19 @@ func (d *Daemon) enrichFlowRoutingMetadata(fr *flowexport.FlowRecord) {
 		}
 		cachedQueried = true
 		if len(fr.DstIP) > 0 {
-			cachedNH, cachedVRF, _ = flowexport.RouteMetaLookup(fr.DstIP, scopeIf)
+			cachedNH, cachedVRF, cachedOK = flowRouteMetaLookup(fr.DstIP, scopeIf)
 		}
 	}
 
 	// 1. IngressVRFID (IE 234): explicit -> snapshot iface mapping -> cached FIB VRF.
+	// Gate the OutIface fallback on InIface == "" so default-VRF ingress flows
+	// exiting a non-default VRF never inherit the egress VRF ID (#19701).
 	if fr.IngressVRFID == 0 {
 		if snap != nil {
-			if id := lookupIfaceVRF(snap.ifaceToVRF, fr.InIface); id != 0 {
-				fr.IngressVRFID = id
-			} else if id := lookupIfaceVRF(snap.ifaceToVRF, fr.OutIface); id != 0 {
-				fr.IngressVRFID = id
+			if fr.InIface != "" {
+				fr.IngressVRFID = snap.lookupIfaceVRF(fr.InIface)
+			} else if fr.OutIface != "" {
+				fr.IngressVRFID = snap.lookupIfaceVRF(fr.OutIface)
 			}
 		}
 		if fr.IngressVRFID == 0 && scopeIf > 0 {
@@ -406,15 +451,11 @@ func (d *Daemon) enrichFlowRoutingMetadata(fr *flowexport.FlowRecord) {
 		}
 	}
 
-	// 2. NextHopIP (IE 15 / IE 62): explicit -> snapshot LPM in resolved VRF -> cached FIB GW.
+	// 2. NextHopIP (IE 15 / IE 62): explicit -> authoritative cached FIB lookup
+	// (even when cachedNH == nil for connected routes) -> snapshot LPM fallback.
 	if len(fr.NextHopIP) == 0 || fr.NextHopIP.IsUnspecified() {
-		if snap != nil {
-			if nh := snap.lookupNextHop(fr.IngressVRFID, fr.DstIP, fr.IsIPv6); nh != nil {
-				fr.NextHopIP = nh
-			}
-		}
-		if len(fr.NextHopIP) == 0 || fr.NextHopIP.IsUnspecified() {
-			queryCached()
+		queryCached()
+		if cachedOK {
 			if len(cachedNH) > 0 {
 				if fr.IsIPv6 {
 					if cachedNH.To4() == nil {
@@ -423,6 +464,10 @@ func (d *Daemon) enrichFlowRoutingMetadata(fr *flowexport.FlowRecord) {
 				} else if nh4 := cachedNH.To4(); nh4 != nil {
 					fr.NextHopIP = nh4
 				}
+			}
+		} else if snap != nil {
+			if nh := snap.lookupNextHop(fr.IngressVRFID, fr.DstIP, fr.IsIPv6); nh != nil {
+				fr.NextHopIP = nh
 			}
 		}
 	}

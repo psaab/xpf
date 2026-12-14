@@ -192,10 +192,10 @@ func finalizeTestExportResult(res *TestExportResult, targets []TestExportTargetR
 		if skipped > 0 {
 			parts = append(parts, fmt.Sprintf("%d skipped", skipped))
 		}
-		if tmplFailed > 0 && fullOK < len(targets) {
+		if tmplFailed > skipped {
 			parts = append(parts, fmt.Sprintf("%d template failed", tmplFailed))
 		}
-		if dataFailed > 0 && dataFailed != skipped {
+		if dataFailed > skipped {
 			parts = append(parts, fmt.Sprintf("%d data failed", dataFailed))
 		}
 	} else {

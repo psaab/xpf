@@ -35,7 +35,6 @@ package flowexport
 
 import (
 	"log/slog"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -254,28 +253,56 @@ func deriveFlowEndReason(evType, reason string) uint8 {
 	return 0
 }
 
+func containsFoldASCII(s, lowerSub string) bool {
+	n := len(lowerSub)
+	if n == 0 {
+		return true
+	}
+	if len(s) < n {
+		return false
+	}
+	for i := 0; i <= len(s)-n; i++ {
+		match := true
+		for j := 0; j < n; j++ {
+			c := s[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != lowerSub[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
 func deriveFlowEndReasonFromString(reason string) uint8 {
 	if reason == "" {
 		return 0
 	}
 	switch {
-	case strings.Contains(reason, "active") || strings.Contains(reason, "ACTIVE") || strings.Contains(reason, "Active"):
+	case containsFoldASCII(reason, "active"):
 		return FlowEndReasonActive
-	case strings.Contains(reason, "idle") || strings.Contains(reason, "IDLE") || strings.Contains(reason, "Idle") ||
-		strings.Contains(reason, "timeout") || strings.Contains(reason, "TIMEOUT") || strings.Contains(reason, "Timeout") ||
-		strings.Contains(reason, "aged") || strings.Contains(reason, "AGED") || strings.Contains(reason, "Aged"):
+	case containsFoldASCII(reason, "idle") ||
+		containsFoldASCII(reason, "timeout") ||
+		containsFoldASCII(reason, "aged"):
 		return FlowEndReasonIdle
-	case strings.Contains(reason, "forced") || strings.Contains(reason, "FORCED") || strings.Contains(reason, "Forced") ||
-		strings.Contains(reason, "clear") || strings.Contains(reason, "CLEAR") || strings.Contains(reason, "Clear") ||
-		strings.Contains(reason, "admin") || strings.Contains(reason, "ADMIN") || strings.Contains(reason, "Admin") ||
-		strings.Contains(reason, "delete") || strings.Contains(reason, "DELETE") || strings.Contains(reason, "Delete"):
+	case containsFoldASCII(reason, "forced") ||
+		containsFoldASCII(reason, "clear") ||
+		containsFoldASCII(reason, "admin") ||
+		containsFoldASCII(reason, "delete"):
 		return FlowEndReasonForcedEnd
-	case strings.Contains(reason, "evict") || strings.Contains(reason, "EVICT") ||
-		strings.Contains(reason, "resource") || strings.Contains(reason, "full"):
+	case containsFoldASCII(reason, "evict") ||
+		containsFoldASCII(reason, "resource") ||
+		containsFoldASCII(reason, "full"):
 		return FlowEndReasonLackOfResources
-	case strings.Contains(reason, "FIN") || strings.Contains(reason, "RST") ||
-		strings.Contains(reason, "fin") || strings.Contains(reason, "rst") ||
-		strings.Contains(reason, "close"):
+	case containsFoldASCII(reason, "fin") ||
+		containsFoldASCII(reason, "rst") ||
+		containsFoldASCII(reason, "close"):
 		return FlowEndReasonEndOfFlow
 	}
 	return 0

@@ -748,16 +748,22 @@ func (ff *flowFamily) reconcile(cfg *config.Config) bool {
 }
 
 // alignInstanceSamplingRates ensures that when a same-instance partial rebuild
-// mixes freshly built and retained template groups, every sibling in that
-// instance shares the fresh generation's sampling rate, 1-in-N counter, and
-// advertised IPFIX sampler options regardless of fresh-first or retained-first
-// publication order (#19707).
+// mixes freshly built and retained template groups (or changes which address
+// families survive), every sibling in that instance shares the fresh sampling
+// rate, zones, 1-in-N counter, surviving ServesInet/ServesInet6 flags, and
+// advertised IPFIX sampler options (#19707).
 func alignInstanceSamplingRates(published []flowGroup, newByKey map[string]flowGroup) {
 	for i := 0; i < len(published); {
 		inst := published[i].ec.InstanceName
 		j := i
 		var freshPolicy *flowexport.ExportConfig
+		var servesInet, servesInet6 bool
 		for j < len(published) && published[j].ec.InstanceName == inst {
+			if published[j].ec.GroupIsV6 {
+				servesInet6 = true
+			} else {
+				servesInet = true
+			}
 			if freshPolicy == nil {
 				if ng, ok := newByKey[flowGroupKey(published[j].ec)]; ok {
 					freshPolicy = ng.ec
@@ -765,13 +771,21 @@ func alignInstanceSamplingRates(published []flowGroup, newByKey map[string]flowG
 			}
 			j++
 		}
-		if freshPolicy != nil {
-			for k := i; k < j; k++ {
-				if _, isFresh := newByKey[flowGroupKey(published[k].ec)]; isFresh {
-					continue
+		for k := i; k < j; k++ {
+			_, isFresh := newByKey[flowGroupKey(published[k].ec)]
+			flagsDiffer := published[k].ec.ServesInet != servesInet || published[k].ec.ServesInet6 != servesInet6
+			if (!isFresh && freshPolicy != nil) || flagsDiffer {
+				var policy *flowexport.ExportConfig
+				if !isFresh {
+					policy = freshPolicy
 				}
-				published[k].ec = published[k].ec.CloneWithSamplingPolicy(freshPolicy)
-				published[k].exp.SetSamplingRate(freshPolicy.SamplingRate)
+				cp := published[k].ec.CloneWithSamplingPolicy(policy)
+				cp.ServesInet = servesInet
+				cp.ServesInet6 = servesInet6
+				published[k].ec = cp
+				if policy != nil {
+					published[k].exp.SetSamplingRate(policy.SamplingRate)
+				}
 			}
 		}
 		i = j
