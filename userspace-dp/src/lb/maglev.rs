@@ -13,6 +13,8 @@
 //! the backend is removed.
 
 use rustc_hash::FxHashMap;
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
@@ -86,7 +88,10 @@ fn mix_step(mut acc: u32, word: u32) -> u32 {
         .wrapping_mul(0xcc9e_2d51)
         .rotate_left(15)
         .wrapping_mul(0x1b87_3593);
-    acc = acc.rotate_left(13).wrapping_mul(5).wrapping_add(0xe654_6b64);
+    acc = acc
+        .rotate_left(13)
+        .wrapping_mul(5)
+        .wrapping_add(0xe654_6b64);
     acc
 }
 
@@ -125,13 +130,7 @@ pub(crate) fn maglev_id_v6(addr: Ipv6Addr) -> u32 {
 /// Deterministic 5-tuple flow hash for IPv4 (used to index both the Maglev
 /// lookup table and the per-worker direct-mapped flow-affinity cache).
 #[inline(always)]
-pub(crate) fn flow_hash_v4(
-    src: Ipv4Addr,
-    dst: Ipv4Addr,
-    sport: u16,
-    dport: u16,
-    proto: u8,
-) -> u32 {
+pub(crate) fn flow_hash_v4(src: Ipv4Addr, dst: Ipv4Addr, sport: u16, dport: u16, proto: u8) -> u32 {
     let mut h = 0x243f_6a88u32;
     h = mix_step(h, u32::from(src));
     h = mix_step(h, u32::from(dst));
@@ -142,13 +141,7 @@ pub(crate) fn flow_hash_v4(
 
 /// Deterministic 5-tuple flow hash for IPv6.
 #[inline(always)]
-pub(crate) fn flow_hash_v6(
-    src: Ipv6Addr,
-    dst: Ipv6Addr,
-    sport: u16,
-    dport: u16,
-    proto: u8,
-) -> u32 {
+pub(crate) fn flow_hash_v6(src: Ipv6Addr, dst: Ipv6Addr, sport: u16, dport: u16, proto: u8) -> u32 {
     let s = src.octets();
     let d = dst.octets();
     let mut h = 0x243f_6a88u32;
@@ -165,23 +158,49 @@ pub(crate) fn flow_hash_v6(
     fmix32(h ^ 37)
 }
 
-#[inline]
-fn gcd16(mut a: u16, mut b: u16) -> u16 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a
-}
-
 struct BackendPerm {
     idx: u16,
     offset: u64,
     skip: u64,
     next: u64,
-    claims: u16,
+    weight: u64,
 }
+
+#[derive(Clone, Copy, Debug)]
+struct MaglevTurn {
+    perm_pos: usize,
+    claimed: u64,
+    weight: u64,
+}
+
+impl Ord for MaglevTurn {
+    #[inline(always)]
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Min-heap on exact rational `(claimed + 1) / weight`, tie-broken by
+        // ascending `perm_pos` so equal weights preserve classic Maglev round order.
+        // Max product: (MAGLEV_MAX_M + 1) * u16::MAX = 65538 * 65535 << u64::MAX.
+        let lhs = (self.claimed + 1) * other.weight;
+        let rhs = (other.claimed + 1) * self.weight;
+        rhs.cmp(&lhs)
+            .then_with(|| other.perm_pos.cmp(&self.perm_pos))
+    }
+}
+
+impl PartialOrd for MaglevTurn {
+    #[inline(always)]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for MaglevTurn {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for MaglevTurn {}
 
 /// Build a weighted Maglev lookup table of default prime size `MAGLEV_M` (65537).
 /// Returns `None` when no backend has `weight > 0`.
@@ -208,16 +227,6 @@ pub(crate) fn build_maglev_table_with_size(
     {
         return None;
     }
-    let mut g: u16 = 0;
-    for &w in weights {
-        if w == 0 {
-            continue;
-        }
-        g = gcd16(g, w);
-    }
-    if g == 0 {
-        return None;
-    }
 
     let m64 = m as u64;
     let m_minus_1 = (m - 1) as u64;
@@ -233,7 +242,7 @@ pub(crate) fn build_maglev_table_with_size(
             offset,
             skip,
             next: 0,
-            claims: w / g,
+            weight: w as u64,
         });
     }
     if perms.is_empty() {
@@ -242,26 +251,26 @@ pub(crate) fn build_maglev_table_with_size(
 
     const EMPTY: u16 = u16::MAX;
     let mut table = vec![EMPTY; m];
-    let mut filled: usize = 0;
-    while filled < m {
-        for p in &mut perms {
-            let mut c = 0u16;
-            while c < p.claims && filled < m {
-                loop {
-                    let slot = ((p.offset + p.next * p.skip) % m64) as usize;
-                    p.next += 1;
-                    if table[slot] == EMPTY {
-                        table[slot] = p.idx;
-                        filled += 1;
-                        break;
-                    }
-                }
-                c += 1;
-            }
-            if filled == m {
+    let mut heap = BinaryHeap::with_capacity(perms.len());
+    for (perm_pos, p) in perms.iter().enumerate() {
+        heap.push(MaglevTurn {
+            perm_pos,
+            claimed: 0,
+            weight: p.weight,
+        });
+    }
+    for _ in 0..m {
+        let mut top = heap.peek_mut().expect("non-empty Maglev heap");
+        let p = &mut perms[top.perm_pos];
+        loop {
+            let slot = ((p.offset + p.next * p.skip) % m64) as usize;
+            p.next += 1;
+            if table[slot] == EMPTY {
+                table[slot] = p.idx;
                 break;
             }
         }
+        top.claimed += 1;
     }
     Some(Arc::from(table))
 }

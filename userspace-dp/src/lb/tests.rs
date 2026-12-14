@@ -241,9 +241,68 @@ fn maglev_weighted_distribution_and_drain_zero() {
 }
 
 #[test]
+fn maglev_large_coprime_weights_remain_proportional_19716() {
+    let ids = [
+        maglev_id_v4(Ipv4Addr::new(10, 0, 3, 1)),
+        maglev_id_v4(Ipv4Addr::new(10, 0, 3, 2)),
+        maglev_id_v4(Ipv4Addr::new(10, 0, 3, 3)),
+    ];
+
+    // Forward order: [65535, 65534, 0] -> near-50/50 split and 0 for drained backend.
+    let fwd = build_maglev_table(&ids, &[65535, 65534, 0]).expect("fwd table");
+    let mut fwd_counts = [0usize; 3];
+    for &slot in fwd.iter() {
+        fwd_counts[slot as usize] += 1;
+    }
+    assert_eq!(fwd_counts[2], 0, "drained backend must receive 0 slots");
+    assert_eq!(fwd_counts[0] + fwd_counts[1], MAGLEV_M);
+    assert!(
+        fwd_counts[0].abs_diff(fwd_counts[1]) <= 2,
+        "nearly equal large coprime weights [65535, 65534] must split ~50/50, got {:?}",
+        fwd_counts
+    );
+
+    // Reversed order: [65534, 65535, 0] -> near-50/50 split with heavier backend >= lighter.
+    let rev = build_maglev_table(&ids, &[65534, 65535, 0]).expect("rev table");
+    let mut rev_counts = [0usize; 3];
+    for &slot in rev.iter() {
+        rev_counts[slot as usize] += 1;
+    }
+    assert_eq!(rev_counts[2], 0, "drained backend must receive 0 slots");
+    assert_eq!(rev_counts[0] + rev_counts[1], MAGLEV_M);
+    assert!(
+        rev_counts[0].abs_diff(rev_counts[1]) <= 2,
+        "nearly equal large coprime weights [65534, 65535] must split ~50/50, got {:?}",
+        rev_counts
+    );
+    assert!(rev_counts[1] >= rev_counts[0]);
+
+    // Extreme ratio [65535, 1] and [1, 65535] stay proportional within 1 slot.
+    let ids2 = [ids[0], ids[1]];
+    for weights in [[65535u16, 1u16], [1u16, 65535u16]] {
+        let t = build_maglev_table(&ids2, &weights).expect("extreme ratio table");
+        let mut counts = [0usize; 2];
+        for &slot in t.iter() {
+            counts[slot as usize] += 1;
+        }
+        let heavy_idx = if weights[0] > weights[1] { 0 } else { 1 };
+        let light_idx = 1 - heavy_idx;
+        assert_eq!(counts[heavy_idx], MAGLEV_M - 1);
+        assert_eq!(counts[light_idx], 1);
+    }
+
+    // Deterministic output across repeated builds.
+    let fwd_again = build_maglev_table(&ids, &[65535, 65534, 0]).expect("fwd table 2");
+    assert_eq!(&*fwd, &*fwd_again);
+}
+
+#[test]
 fn maglev_table_cache_deduplicates_identical_lists() {
     let mut cache = MaglevTableCache::default();
-    let ids = [maglev_id_v6("2001:db8::1".parse().unwrap()), maglev_id_v6("2001:db8::2".parse().unwrap())];
+    let ids = [
+        maglev_id_v6("2001:db8::1".parse().unwrap()),
+        maglev_id_v6("2001:db8::2".parse().unwrap()),
+    ];
     let weights = [100u16, 100u16];
 
     let t1 = cache.get_or_build(&ids, &weights, MAGLEV_M).unwrap();
@@ -253,7 +312,11 @@ fn maglev_table_cache_deduplicates_identical_lists() {
 
     cache.sweep();
     let t3 = cache.get_or_build(&ids, &weights, MAGLEV_M).unwrap();
-    assert_eq!(cache.builds(), 1, "entry used in previous epoch survives sweep");
+    assert_eq!(
+        cache.builds(),
+        1,
+        "entry used in previous epoch survives sweep"
+    );
     assert!(Arc::ptr_eq(&t1, &t3));
 
     cache.sweep();
@@ -302,8 +365,17 @@ fn dsr_encap_v4_and_v6_headers_and_mtu_check() {
     let src_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
 
     let frame4 = build_v4_tcp_frame(client_v4, vip_v4, 50000, 80, 0x02, b"payload");
-    let encap4 = encap_dsr_ipip_v4(&frame4, 14, encap_src_v4, backend_v4, dst_mac, src_mac, 0, 1500)
-        .expect("v4 ipip encap");
+    let encap4 = encap_dsr_ipip_v4(
+        &frame4,
+        14,
+        encap_src_v4,
+        backend_v4,
+        dst_mac,
+        src_mac,
+        0,
+        1500,
+    )
+    .expect("v4 ipip encap");
     assert_eq!(&encap4[0..6], &dst_mac);
     assert_eq!(&encap4[6..12], &src_mac);
     assert_eq!(u16::from_be_bytes([encap4[12], encap4[13]]), 0x0800);
@@ -323,8 +395,17 @@ fn dsr_encap_v4_and_v6_headers_and_mtu_check() {
     );
 
     // MTU check triggers MtuExceeded.
-    let err = encap_dsr_ipip_v4(&frame4, 14, encap_src_v4, backend_v4, dst_mac, src_mac, 0, 60)
-        .expect_err("must reject oversize encap");
+    let err = encap_dsr_ipip_v4(
+        &frame4,
+        14,
+        encap_src_v4,
+        backend_v4,
+        dst_mac,
+        src_mac,
+        0,
+        60,
+    )
+    .expect_err("must reject oversize encap");
     assert!(matches!(err, LbPacketError::MtuExceeded { mtu: 60, .. }));
 
     // IPv6-in-IPv6 encap.
@@ -333,10 +414,23 @@ fn dsr_encap_v4_and_v6_headers_and_mtu_check() {
     let encap_src_v6: Ipv6Addr = "2001:db8:fe::1".parse().unwrap();
     let backend_v6: Ipv6Addr = "2001:db8:be::11".parse().unwrap();
     let frame6 = build_v6_tcp_frame(client_v6, vip_v6, 50000, 80, 0x02, b"payload6");
-    let encap6 = encap_dsr_ipip_v6(&frame6, 14, encap_src_v6, backend_v6, dst_mac, src_mac, 0, 1500)
-        .expect("v6 ipip encap");
+    let encap6 = encap_dsr_ipip_v6(
+        &frame6,
+        14,
+        encap_src_v6,
+        backend_v6,
+        dst_mac,
+        src_mac,
+        0,
+        1500,
+    )
+    .expect("v6 ipip encap");
     assert_eq!(u16::from_be_bytes([encap6[12], encap6[13]]), 0x86dd);
-    assert_eq!(encap6[14 + 6], 41, "outer next header must be IPv6-in-IPv6 (41)");
+    assert_eq!(
+        encap6[14 + 6],
+        41,
+        "outer next header must be IPv6-in-IPv6 (41)"
+    );
     assert_eq!(&encap6[14 + 8..14 + 24], &encap_src_v6.octets());
     assert_eq!(&encap6[14 + 24..14 + 40], &backend_v6.octets());
     // Inner IPv6 starts at 54 with VIP preserved and hop-limit decremented.
@@ -436,7 +530,10 @@ fn stateful_dnat_v4_v6_packet_rewrite_reverse_and_stickiness_across_churn() {
         copy[17] = 0;
         full_l4_checksum_v4(snat_v4, chosen_be, PROTO_TCP, &copy)
     };
-    assert_eq!(u16::from_be_bytes([fwd[34 + 16], fwd[34 + 17]]), expected_tcp_csum);
+    assert_eq!(
+        u16::from_be_bytes([fwd[34 + 16], fwd[34 + 17]]),
+        expected_tcp_csum
+    );
 
     // 2. Backend SYN-ACK -> snat_v4:client_port -> reverse un-DNAT + un-SNAT!
     let rev = engine
@@ -575,7 +672,10 @@ fn stateful_dnat_v4_v6_packet_rewrite_reverse_and_stickiness_across_churn() {
                     t0 + 40_000_000,
                 )
                 .unwrap();
-            assert_ne!(dec_new.backend_ip, chosen_be, "new flow must not land on drained backend");
+            assert_ne!(
+                dec_new.backend_ip, chosen_be,
+                "new flow must not land on drained backend"
+            );
         }
     }
 
@@ -622,7 +722,10 @@ fn stateful_dnat_v6_checksum_and_udp_expiry() {
         copy[17] = 0;
         full_l4_checksum_v6(client_v6, be_v6, PROTO_TCP, &copy)
     };
-    assert_eq!(u16::from_be_bytes([frame[54 + 16], frame[54 + 17]]), expected);
+    assert_eq!(
+        u16::from_be_bytes([frame[54 + 16], frame[54 + 17]]),
+        expected
+    );
 
     // UDP entry ages out after LB_DNAT_IDLE_NS (120s).
     let engine = LbEngine::new();
@@ -683,7 +786,9 @@ fn stateful_dnat_v6_checksum_and_udp_expiry() {
         assert_eq!(rev.vip_port, 53);
     }
     assert_eq!(engine.dnat_store().active_count(), 1);
-    engine.dnat_store().sweep_now(t0 + 1_000_000 + LB_DNAT_IDLE_NS + 1);
+    engine
+        .dnat_store()
+        .sweep_now(t0 + 1_000_000 + LB_DNAT_IDLE_NS + 1);
     assert_eq!(engine.dnat_store().active_count(), 0);
 }
 
@@ -748,28 +853,23 @@ fn hot_path_selection_zero_alloc_when_cache_warm() {
         let mut last = None;
         for port in 12345u16..12445 {
             last = engine.select_forward_v4(
-                table,
-                &mut fc,
-                0,
-                client,
-                vip,
-                port,
-                443,
-                PROTO_TCP,
-                0x10,
-                128,
-                2000,
+                table, &mut fc, 0, client, vip, port, 443, PROTO_TCP, 0x10, 128, 2000,
             );
         }
         last
     });
     assert!(dec.is_some());
-    assert_eq!(allocs, 0, "LB hot-path selection must perform 0 heap allocations");
+    assert_eq!(
+        allocs, 0,
+        "LB hot-path selection must perform 0 heap allocations"
+    );
 }
 
 #[test]
 fn control_socket_sync_lb_and_lb_stats_round_trip() {
-    use crate::protocol::{ControlRequest, ControlResponse, LbBackendWire, LbSyncRequest, LbVipWire};
+    use crate::protocol::{
+        ControlRequest, ControlResponse, LbBackendWire, LbSyncRequest, LbVipWire,
+    };
     use crate::server::{ServerState, SocketMode, handle_stream};
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
@@ -1054,7 +1154,16 @@ fn dnat_snat_collision_allocates_pat_port_without_hijacking_client_a() {
 
     // Reverse lookup for port 50000 still maps strictly to Client A.
     let rev_a = engine
-        .lookup_reverse_dnat_v4(0, be, snat, 8443, shared_ephemeral_port, PROTO_TCP, 0x12, t0 + 3_000_000)
+        .lookup_reverse_dnat_v4(
+            0,
+            be,
+            snat,
+            8443,
+            shared_ephemeral_port,
+            PROTO_TCP,
+            0x12,
+            t0 + 3_000_000,
+        )
         .expect("reverse A");
     assert_eq!(rev_a.orig_client_ip, Some(client_a));
     assert_eq!(rev_a.orig_client_port, None);
@@ -1062,7 +1171,16 @@ fn dnat_snat_collision_allocates_pat_port_without_hijacking_client_a() {
 
     // Reverse lookup for PAT port maps strictly to Client B and restores port 50000!
     let rev_b = engine
-        .lookup_reverse_dnat_v4(0, be, snat, 8443, pat_port_b, PROTO_TCP, 0x12, t0 + 4_000_000)
+        .lookup_reverse_dnat_v4(
+            0,
+            be,
+            snat,
+            8443,
+            pat_port_b,
+            PROTO_TCP,
+            0x12,
+            t0 + 4_000_000,
+        )
         .expect("reverse B");
     assert_eq!(rev_b.orig_client_ip, Some(client_b));
     assert_eq!(rev_b.orig_client_port, Some(shared_ephemeral_port));
@@ -1074,9 +1192,21 @@ fn dnat_snat_collision_allocates_pat_port_without_hijacking_client_a() {
         vips: vec![],
         table_size: MAGLEV_M,
     });
-    assert!(engine.has_vips(), "active DNAT reverse sessions keep has_vips gate open");
+    assert!(
+        engine.has_vips(),
+        "active DNAT reverse sessions keep has_vips gate open"
+    );
     let rev_a_after_removal = engine
-        .lookup_reverse_dnat_v4(0, be, snat, 8443, shared_ephemeral_port, PROTO_TCP, 0x10, t0 + 5_000_000)
+        .lookup_reverse_dnat_v4(
+            0,
+            be,
+            snat,
+            8443,
+            shared_ephemeral_port,
+            PROTO_TCP,
+            0x10,
+            t0 + 5_000_000,
+        )
         .expect("reverse A survives backend removal until expiry");
     assert_eq!(rev_a_after_removal.orig_client_ip, Some(client_a));
 
@@ -1084,7 +1214,16 @@ fn dnat_snat_collision_allocates_pat_port_without_hijacking_client_a() {
     let expired_t = t0 + 5_000_000 + LB_DNAT_IDLE_NS + 1;
     assert!(
         engine
-            .lookup_reverse_dnat_v4(0, be, snat, 8443, shared_ephemeral_port, PROTO_TCP, 0x10, expired_t)
+            .lookup_reverse_dnat_v4(
+                0,
+                be,
+                snat,
+                8443,
+                shared_ephemeral_port,
+                PROTO_TCP,
+                0x10,
+                expired_t
+            )
             .is_none(),
         "expired reverse DNAT entry must not match even before sweep"
     );
@@ -1272,7 +1411,9 @@ fn flow_cache_bare_syn_rehash_fin_invalidation_ttl_and_vrf_isolation() {
             "VRF domain 1 must not match domain 0 VIP"
         );
         let d1 = engine
-            .select_forward_v4(table, &mut fc, 0, client, vip, 42000, 80, PROTO_TCP, 0x02, 60, t0)
+            .select_forward_v4(
+                table, &mut fc, 0, client, vip, 42000, 80, PROTO_TCP, 0x02, 60, t0,
+            )
             .unwrap();
         assert_eq!(d1.backend_ip, be1);
     }
@@ -1380,17 +1521,7 @@ fn flow_cache_bare_syn_rehash_fin_invalidation_ttl_and_vrf_isolation() {
 
     // Flow cache idle TTL expires after 120s.
     let _ = engine.select_forward_v4(
-        table,
-        &mut fc,
-        0,
-        client,
-        vip,
-        42001,
-        80,
-        PROTO_TCP,
-        0x10,
-        60,
-        t0,
+        table, &mut fc, 0, client, vip, 42001, 80, PROTO_TCP, 0x10, 60, t0,
     );
     let after_ttl = engine
         .plan_forward_v4(
@@ -1488,7 +1619,10 @@ fn packet_cross_vlan_ipv6_exthdr_udp_zero_csum_fragment_and_outer_id() {
     )
     .expect("encap no df");
     let outer_id = u16::from_be_bytes([encap[14 + 4], encap[14 + 5]]);
-    assert_ne!(outer_id, 0, "outer IPv4 ID must be non-zero when inner DF=0");
+    assert_ne!(
+        outer_id, 0,
+        "outer IPv4 ID must be non-zero when inner DF=0"
+    );
 
     // 4. tcp_flags_at refuses l4_off == 0 (never reads EtherType byte frame[13]).
     assert_eq!(tcp_flags_at(&untagged, 14, 0, PROTO_TCP), 0);
@@ -1532,7 +1666,10 @@ fn packet_cross_vlan_ipv6_exthdr_udp_zero_csum_fragment_and_outer_id() {
     )
     .expect("v6 exthdr udp dnat");
     assert_eq!(&v6_ext[14 + 24..14 + 40], &be_v6.octets());
-    assert_eq!(u16::from_be_bytes([v6_ext[udp_off + 2], v6_ext[udp_off + 3]]), 4790);
+    assert_eq!(
+        u16::from_be_bytes([v6_ext[udp_off + 2], v6_ext[udp_off + 3]]),
+        4790
+    );
     assert_eq!(
         u16::from_be_bytes([v6_ext[udp_off + 6], v6_ext[udp_off + 7]]),
         0,
