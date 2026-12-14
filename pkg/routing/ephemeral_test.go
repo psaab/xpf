@@ -290,6 +290,10 @@ func (f *fakeEphemeralNetlink) LinkByName(name string) (netlink.Link, error) {
 	return nil, unix.ENODEV
 }
 
+func (f *fakeEphemeralNetlink) RouteListFiltered(int, *netlink.Route, uint64) ([]netlink.Route, error) {
+	return nil, nil
+}
+
 func TestNetlinkEphemeralApplierProgramsProtocolAndPriority(t *testing.T) {
 	fake := &fakeEphemeralNetlink{links: map[string]int{"eth0": 7}}
 	applier := &netlinkEphemeralApplier{handle: fake}

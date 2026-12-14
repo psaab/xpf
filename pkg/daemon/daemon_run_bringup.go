@@ -87,6 +87,14 @@ func (d *Daemon) initManagers(failClosed bool) error {
 			if err := d.clearStaleProbePinsAtStartup(); err != nil {
 				slog.Warn("failed to clear stale probe pins", "err", err)
 			}
+			// #19596: sweep orphaned protocol-0x59 ephemeral routes left by a
+			// prior daemon crash or failed shutdown cleanup without touching
+			// foreign protocols or reserved tables.
+			if removed, err := d.clearStaleEphemeralRoutesAtStartup(); err != nil {
+				slog.Warn("failed to clear stale ephemeral routes at startup", "removed", removed, "err", err)
+			} else if removed > 0 {
+				slog.Info("cleared stale ephemeral routes at startup", "removed", removed)
+			}
 		}
 		d.frr = frr.New()
 		d.installClusterNull0Verifier19081()
@@ -366,6 +374,16 @@ func (d *Daemon) clearStaleProbePinsAtStartup() error {
 		return nil
 	}
 	return d.routing.ClearProbePins()
+}
+
+// clearStaleEphemeralRoutesAtStartup reconciles any leftover RTProtoEphemeral
+// (0x59) routes retained in the host kernel across a crash or failed shutdown
+// cleanup so no orphaned lease survives restart without an expiry owner (#19596).
+func (d *Daemon) clearStaleEphemeralRoutesAtStartup() (int, error) {
+	if d == nil || d.routing == nil {
+		return 0, nil
+	}
+	return d.routing.ClearStaleEphemeralRoutes()
 }
 
 // attachRoutingManagerCallbacks connects routing-manager change signals

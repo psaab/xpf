@@ -129,3 +129,15 @@ func NewManagerWithEphemeralRIBForTest(rib *EphemeralRIB, closeHandle func()) *M
 		closeHandleFn: closeHandle,
 	}
 }
+
+// NewManagerWithEphemeralNetlinkForTest builds a *Manager whose EphemeralRIB
+// uses netlinkEphemeralApplier over the supplied ephemeralNetlinkOps fake and
+// runs closeHandle on Manager.Close (#19596).
+func NewManagerWithEphemeralNetlinkForTest(ops ephemeralNetlinkOps, closeHandle func()) *Manager {
+	return &Manager{
+		ephemeral: NewEphemeralRIB(EphemeralRIBOptions{
+			Applier: &netlinkEphemeralApplier{handle: ops},
+		}),
+		closeHandleFn: closeHandle,
+	}
+}

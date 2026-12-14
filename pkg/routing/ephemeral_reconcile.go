@@ -5,7 +5,11 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"strconv"
 	"time"
+
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 const maxEphemeralRepairBackoff = 30 * time.Second
@@ -436,4 +440,173 @@ func (r *EphemeralRIB) reconcileExpiryAndDirty(
 		}
 		onChange(changeSource, succeededOps)
 	}
+}
+
+type ephemeralResidualRoute struct {
+	tableID  int
+	prefix   netip.Prefix
+	priority int
+}
+
+type ephemeralResidualApplier interface {
+	listResidualEphemeralRoutes() ([]ephemeralResidualRoute, error)
+	deleteResidualEphemeralRoute(rt ephemeralResidualRoute) error
+}
+
+func residualRoutePrefix(r netlink.Route, family int) (netip.Prefix, bool) {
+	if r.Dst != nil {
+		return ipNetToPrefixForFamily(r.Dst, family)
+	}
+	switch family {
+	case netlink.FAMILY_V4:
+		return netip.MustParsePrefix("0.0.0.0/0"), true
+	case netlink.FAMILY_V6:
+		return netip.MustParsePrefix("::/0"), true
+	default:
+		return netip.Prefix{}, false
+	}
+}
+
+func (a *netlinkEphemeralApplier) listResidualEphemeralRoutes() ([]ephemeralResidualRoute, error) {
+	if a == nil || a.handle == nil {
+		return nil, fmt.Errorf("%w: netlink handle unavailable", ErrEphemeralFIBApply)
+	}
+	filter := &netlink.Route{
+		Table:    unix.RT_TABLE_UNSPEC,
+		Protocol: netlink.RouteProtocol(RTProtoEphemeral),
+	}
+	const filterMask = netlink.RT_FILTER_TABLE | netlink.RT_FILTER_PROTOCOL
+
+	var out []ephemeralResidualRoute
+	var errs error
+	for _, family := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
+		routes, err := a.handle.RouteListFiltered(family, filter, filterMask)
+		if err != nil {
+			errs = errors.Join(errs, fmt.Errorf("list residual ephemeral routes (%s): %w", familyName(family), err))
+			continue
+		}
+		for _, rt := range routes {
+			// Defense in depth: only ever consider owned protocol-0x59 routes
+			// in non-reserved routing tables.
+			if int(rt.Protocol) != RTProtoEphemeral || isReservedEphemeralTableID(rt.Table) {
+				continue
+			}
+			pfx, ok := residualRoutePrefix(rt, family)
+			if !ok {
+				continue
+			}
+			out = append(out, ephemeralResidualRoute{
+				tableID:  rt.Table,
+				prefix:   pfx,
+				priority: rt.Priority,
+			})
+		}
+	}
+	return out, errs
+}
+
+func (a *netlinkEphemeralApplier) deleteResidualEphemeralRoute(rt ephemeralResidualRoute) error {
+	if a == nil || a.handle == nil {
+		return fmt.Errorf("%w: netlink handle unavailable", ErrEphemeralFIBApply)
+	}
+	nlRoute := &netlink.Route{
+		Dst:      prefixToIPNet(rt.prefix),
+		Table:    rt.tableID,
+		Protocol: netlink.RouteProtocol(RTProtoEphemeral),
+		Priority: rt.priority,
+	}
+	if err := a.handle.RouteDel(nlRoute); err != nil && !errors.Is(err, unix.ESRCH) && !errors.Is(err, unix.ENOENT) {
+		return fmt.Errorf("withdraw residual ephemeral route %s (table %d, priority %d): %w", rt.prefix, rt.tableID, rt.priority, err)
+	}
+	return nil
+}
+
+// ReconcileResidualRoutes sweeps any orphaned kernel routes stamped with
+// RTProtoEphemeral (0x59) left over from a prior daemon lifetime (crash or
+// failed shutdown cleanup) that are not tracked in r.programmed (#19596).
+// Foreign protocols and reserved kernel tables are never touched. Any
+// transiently failed deletion is seeded into r.programmed + r.dirty so the
+// background reaper continues retrying withdrawal until Linux converges.
+func (r *EphemeralRIB) ReconcileResidualRoutes() (int, error) {
+	if r == nil {
+		return 0, nil
+	}
+	r.applyMu.Lock()
+	defer r.applyMu.Unlock()
+
+	r.mu.Lock()
+	if r.closed || r.shuttingDown {
+		r.mu.Unlock()
+		return 0, ErrEphemeralClosed
+	}
+	applier := r.applier
+	onChange := r.onChange
+	now := r.nowFn()
+	r.mu.Unlock()
+
+	residualApplier, ok := applier.(ephemeralResidualApplier)
+	if !ok {
+		return 0, nil
+	}
+
+	residuals, listErr := residualApplier.listResidualEphemeralRoutes()
+	var removed int
+	var errs error
+	if listErr != nil {
+		errs = errors.Join(errs, listErr)
+	}
+	var withdrawnOps []EphemeralFIBOp
+
+	for _, rt := range residuals {
+		k := ephRouteKey{tableID: rt.tableID, prefix: rt.prefix}
+		r.mu.Lock()
+		prog, alreadyOwned := r.programmed[k]
+		if alreadyOwned && EphemeralRoutePriority(prog.Preference, prog.Metric) == rt.priority {
+			r.mu.Unlock()
+			continue
+		}
+		r.mu.Unlock()
+
+		pref, metric := DefaultEphemeralPreference, uint32(0)
+		if p, ok := EphemeralPreferenceFromPriority(rt.priority); ok {
+			pref = p
+			metric = uint32(rt.priority % 1000)
+		}
+		tableName := strconv.Itoa(rt.tableID)
+		if rt.tableID == unix.RT_TABLE_MAIN {
+			tableName = "main"
+		}
+		cand := EphemeralRouteCandidate{
+			Source:     "startup-residual",
+			Table:      tableName,
+			TableID:    rt.tableID,
+			Prefix:     rt.prefix,
+			Preference: pref,
+			Metric:     metric,
+		}
+
+		if err := residualApplier.deleteResidualEphemeralRoute(rt); err != nil {
+			errs = errors.Join(errs, err)
+			r.mu.Lock()
+			if _, exists := r.programmed[k]; !exists {
+				r.programmed[k] = cand
+			}
+			r.recordDirtyLocked(k, "startup-residual", now, err)
+			r.ensureReaperLocked()
+			r.mu.Unlock()
+			continue
+		}
+		removed++
+		withdrawnOps = append(withdrawnOps, EphemeralFIBOp{
+			Kind:    EphemeralOpWithdraw,
+			Table:   tableName,
+			TableID: rt.tableID,
+			Route:   cand,
+		})
+	}
+
+	if onChange != nil && len(withdrawnOps) > 0 {
+		onChange("startup-reconcile", withdrawnOps)
+	}
+	return removed, errs
 }

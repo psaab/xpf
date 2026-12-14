@@ -109,6 +109,7 @@ const (
 
 	// Tier 3: Best-effort background worker joins, telemetry exporters,
 	// host-tunable / RSS restore, and final syslog drain.
+	shutdownRoutingCloseCap     = 500 * time.Millisecond
 	shutdownFlowRetryStopCap    = 400 * time.Millisecond
 	shutdownAggregatorStopCap   = 400 * time.Millisecond
 	shutdownIPsecRebindStopCap  = 400 * time.Millisecond
@@ -371,6 +372,13 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	// after applyCancel below so a parked callback unwinds cleanly.
 	if d.dhcp != nil {
 		d.dhcp.QuiesceBegin()
+	}
+
+	// #19596: non-blockingly reject new ephemeral RIB API mutations in Tier 0;
+	// d.routing.Close() withdraws leased routes and releases the netlink handle
+	// in Tier 3 after run-wg (API server), pin-retry, and dataplane stop finish.
+	if d.routing != nil {
+		d.routing.BeginEphemeralShutdown()
 	}
 
 	// #19108: non-blockingly cancel autonomous background producers BEFORE
@@ -722,6 +730,17 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	// Every step below draws strictly from whatever remains of shutdownTotalBudget.
 	// Once the budget is exhausted, remaining non-critical waits are skipped so
 	// the process exits cleanly before systemd's TimeoutStopSec=20 SIGKILL.
+
+	// #19596: withdraw all leased ephemeral routes, stop tunnel keepalives,
+	// and release the routing manager's netlink handle once API mutations,
+	// pin-retry, and dataplane teardown have finished.
+	if d.routing != nil {
+		budget.runStep("routing-close", shutdownRoutingCloseCap, 0, func() {
+			if err := d.routing.Close(); err != nil {
+				slog.Warn("shutdown: routing manager close returned error", "err", err)
+			}
+		})
+	}
 
 	// #9166: stop flow-export build retry before tearing down exporters.
 	flowRetryOK := d.stopFlowExportRetryLoopWithBudget(budget.stepBudget(shutdownFlowRetryStopCap, 0))

@@ -96,23 +96,20 @@ func New() (*Manager, error) {
 	return m, nil
 }
 
-// Close releases the netlink handle and stops all keepalive probes.
+// Close stops ephemeral RIB leases (withdrawing all leased kernel routes while
+// the netlink handle is still live), stops all keepalive probes, and releases
+// the netlink handle (#848, #19596).
 //
-// Close is not safe to call concurrently with the public apply/read
-// methods (the same single-threaded-shutdown contract that held before
-// the domain split; there is no daemon caller of Close today). It drains
-// keepalive goroutines via tunnel.stopAll() BEFORE closing the handle so
-// no in-flight keepalive tick can use-after-close the handle (#848).
-// #5718 A7-b02-C01: the tunnel domain is nil-guarded for the same reason
-// nlHandle is. The partial test-manager constructors in test_seams.go
-// (NewManagerWithRuleOpsForTest, NewManagerWithRouteListerForTest) wire only
-// the domains their callers exercise and leave m.tunnel nil, so an unguarded
-// m.tunnel.stopAll() panics: stopAll takes t.mu on a nil *tunnelManager
-// (tunnel_keepalive_runner.go). A caller must be able to `defer m.Close()` on
-// any Manager this package hands out, including a partial one.
+// Close is called once during daemon shutdown after API mutations and
+// background routing writers have been quiesced. It drains ephemeral routes
+// and keepalive goroutines BEFORE closing the handle so no in-flight operation
+// can use-after-close the handle.
+// #5718 A7-b02-C01: every domain and closeHandleFn is nil-guarded so partial
+// test managers remain safe to `defer m.Close()`.
 func (m *Manager) Close() error {
+	var err error
 	if m.ephemeral != nil {
-		m.ephemeral.Close()
+		err = m.ephemeral.CloseWithError()
 	}
 	if m.tunnel != nil {
 		m.tunnel.stopAll()
@@ -120,7 +117,26 @@ func (m *Manager) Close() error {
 	if m.closeHandleFn != nil {
 		m.closeHandleFn()
 	}
-	return nil
+	return err
+}
+
+// BeginEphemeralShutdown non-blockingly fences subsequent ephemeral RIB
+// mutations during daemon shutdown before Close() drains and withdraws leased
+// routes (#19596).
+func (m *Manager) BeginEphemeralShutdown() {
+	if m == nil || m.ephemeral == nil {
+		return
+	}
+	m.ephemeral.BeginShutdown()
+}
+
+// ClearStaleEphemeralRoutes sweeps orphaned RTProtoEphemeral (0x59) routes
+// left in Linux from a prior daemon run without touching foreign routes (#19596).
+func (m *Manager) ClearStaleEphemeralRoutes() (int, error) {
+	if m == nil || m.ephemeral == nil {
+		return 0, nil
+	}
+	return m.ephemeral.ReconcileResidualRoutes()
 }
 
 // EphemeralRIB returns the manager's TTL-leased ephemeral RIB store.

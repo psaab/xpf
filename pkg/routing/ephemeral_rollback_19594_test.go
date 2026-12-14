@@ -92,6 +92,34 @@ func (f *statefulFakeNetlink) LinkByName(name string) (netlink.Link, error) {
 	return nil, unix.ENODEV
 }
 
+func (f *statefulFakeNetlink) RouteListFiltered(family int, filter *netlink.Route, mask uint64) ([]netlink.Route, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	var out []netlink.Route
+	for _, r := range f.routes {
+		isV6 := r.Dst != nil && r.Dst.IP.To4() == nil
+		if family == netlink.FAMILY_V4 && isV6 {
+			continue
+		}
+		if family == netlink.FAMILY_V6 && !isV6 {
+			continue
+		}
+		if filter != nil {
+			if mask&netlink.RT_FILTER_TABLE != 0 && filter.Table != unix.RT_TABLE_UNSPEC && r.Table != filter.Table {
+				continue
+			}
+			if mask&netlink.RT_FILTER_PROTOCOL != 0 && r.Protocol != filter.Protocol {
+				continue
+			}
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
 func (f *statefulFakeNetlink) count() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()

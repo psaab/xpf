@@ -247,9 +247,10 @@ type EphemeralRIB struct {
 	// state due to a failed rollback compensation or expiry reconciliation.
 	dirty map[ephRouteKey]*ephRepairEntry
 
-	closed   bool
-	stopCh   chan struct{}
-	loopDone chan struct{}
+	closed       bool
+	shuttingDown bool
+	stopCh       chan struct{}
+	loopDone     chan struct{}
 }
 
 // NewEphemeralRIB constructs a new ephemeral RIB manager.
@@ -395,16 +396,36 @@ func (r *EphemeralRIB) SetOnChange(fn func(source string, ops []EphemeralFIBOp))
 	r.onChange = fn
 }
 
+// BeginShutdown non-blockingly fences all subsequent ephemeral RIB mutations
+// with ErrEphemeralClosed so no new API lease mutations can slip in while the
+// daemon drains HTTP listeners ahead of Close (#19596).
+func (r *EphemeralRIB) BeginShutdown() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.shuttingDown = true
+	r.mu.Unlock()
+}
+
 // Close stops the background lease expiration goroutine and withdraws all
 // currently installed ephemeral FIB routes so no orphaned kernel routes survive
 // daemon shutdown.
 func (r *EphemeralRIB) Close() {
+	_ = r.CloseWithError()
+}
+
+// CloseWithError stops the background lease expiration goroutine, withdraws all
+// programmed ephemeral FIB routes, and returns any netlink withdrawal errors
+// aggregated across keys (#19596).
+func (r *EphemeralRIB) CloseWithError() error {
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		return
+		return nil
 	}
 	r.closed = true
+	r.shuttingDown = true
 	stop := r.stopCh
 	done := r.loopDone
 	r.stopCh = nil
@@ -445,10 +466,11 @@ func (r *EphemeralRIB) Close() {
 	onChange := r.onChange
 	r.mu.Unlock()
 
-	_ = applyFIBOps(applier, ops)
+	err := applyFIBOps(applier, ops)
 	if onChange != nil && len(ops) > 0 {
 		onChange("shutdown", ops)
 	}
+	return err
 }
 
 func (r *EphemeralRIB) ensureReaperLocked() {
@@ -550,7 +572,7 @@ func (r *EphemeralRIB) RegisterSource(name string, preference int, ttl time.Dura
 	defer r.applyMu.Unlock()
 
 	r.mu.Lock()
-	if r.closed {
+	if r.closed || r.shuttingDown {
 		r.mu.Unlock()
 		return EphemeralSource{}, ErrEphemeralClosed
 	}
@@ -618,7 +640,7 @@ func (r *EphemeralRIB) UnregisterSource(name string) (int, error) {
 	defer r.applyMu.Unlock()
 
 	r.mu.Lock()
-	if r.closed {
+	if r.closed || r.shuttingDown {
 		r.mu.Unlock()
 		return 0, ErrEphemeralClosed
 	}
@@ -664,7 +686,7 @@ func (r *EphemeralRIB) applyRoutes(source string, routes []EphemeralRoute, syncA
 	defer r.applyMu.Unlock()
 
 	r.mu.Lock()
-	if r.closed {
+	if r.closed || r.shuttingDown {
 		r.mu.Unlock()
 		return EphemeralApplySummary{}, ErrEphemeralClosed
 	}
@@ -775,7 +797,7 @@ func (r *EphemeralRIB) DeleteRoute(source, table string, prefix netip.Prefix) er
 	defer r.applyMu.Unlock()
 
 	r.mu.Lock()
-	if r.closed {
+	if r.closed || r.shuttingDown {
 		r.mu.Unlock()
 		return ErrEphemeralClosed
 	}
@@ -1128,6 +1150,7 @@ type ephemeralNetlinkOps interface {
 	RouteReplace(route *netlink.Route) error
 	RouteDel(route *netlink.Route) error
 	LinkByName(name string) (netlink.Link, error)
+	RouteListFiltered(family int, filter *netlink.Route, filterMask uint64) ([]netlink.Route, error)
 }
 
 // netlinkEphemeralApplier programs winning ephemeral routes directly into the
