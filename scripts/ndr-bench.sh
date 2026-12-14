@@ -877,6 +877,76 @@ EOF
 		fail=1
 	fi
 
+	# Test 14 (#19794 / ND08): empty benchmark selections must fail non-zero.
+	set +e
+	"$self" \
+		--sink "$tmp/sink.sh $tmp -json" \
+		--gen  "$tmp/gen.sh $tmp -size {SIZE} -pps {PPS} -json" \
+		--profiles "" \
+		--targets "0" \
+		--max 1000 \
+		--settle 0 \
+		--json-out "$tmp/out14a.json" \
+		--md-out "$tmp/out14a.md" \
+		--quiet >/dev/null 2>&1
+	local rc14a=$?
+	"$self" \
+		--sink "$tmp/sink.sh $tmp -json" \
+		--gen  "$tmp/gen.sh $tmp -size {SIZE} -pps {PPS} -json" \
+		--profiles "64" \
+		--targets "" \
+		--max 1000 \
+		--settle 0 \
+		--json-out "$tmp/out14b.json" \
+		--md-out "$tmp/out14b.md" \
+		--quiet >/dev/null 2>&1
+	local rc14b=$?
+	"$self" \
+		--sink "$tmp/sink.sh $tmp -json" \
+		--gen  "$tmp/gen.sh $tmp -size {SIZE} -pps {PPS} -json" \
+		--profiles "64," \
+		--targets "0" \
+		--max 1000 \
+		--settle 0 \
+		--json-out "$tmp/out14c.json" \
+		--quiet >/dev/null 2>&1
+	local rc14c=$?
+	"$self" \
+		--sink "$tmp/sink.sh $tmp -json" \
+		--gen  "$tmp/gen.sh $tmp -size {SIZE} -pps {PPS} -json" \
+		--profiles "64" \
+		--targets "0," \
+		--max 1000 \
+		--settle 0 \
+		--json-out "$tmp/out14d.json" \
+		--quiet >/dev/null 2>&1
+	local rc14d=$?
+	set -e
+	if [ "$rc14a" -ne 0 ] && [ ! -f "$tmp/out14a.json" ] && [ ! -f "$tmp/out14a.md" ]; then
+		printf "PASS  %-42s rc=%d\n" "ND08 empty --profiles rejected" "$rc14a"
+	else
+		echo "FAIL  ND08 empty --profiles not rejected: rc=$rc14a" >&2
+		fail=1
+	fi
+	if [ "$rc14b" -ne 0 ] && [ ! -f "$tmp/out14b.json" ] && [ ! -f "$tmp/out14b.md" ]; then
+		printf "PASS  %-42s rc=%d\n" "ND08 empty --targets rejected" "$rc14b"
+	else
+		echo "FAIL  ND08 empty --targets not rejected: rc=$rc14b" >&2
+		fail=1
+	fi
+	if [ "$rc14c" -ne 0 ] && [ "$rc14d" -ne 0 ] && [ ! -f "$tmp/out14c.json" ] && [ ! -f "$tmp/out14d.json" ]; then
+		printf "PASS  %-42s rc=%d/%d\n" "ND08 trailing-comma selections rejected" "$rc14c" "$rc14d"
+	else
+		echo "FAIL  ND08 trailing-comma selections not rejected: rc=$rc14c/$rc14d" >&2
+		fail=1
+	fi
+	if jq -e '(.results | length) == 4 and all(.results[]; (.probes | length) >= 1)' "$tmp/out1.json" >/dev/null; then
+		printf "PASS  %-42s 4 results, all probed\n" "ND08 2x2 sweep cardinality verified"
+	else
+		echo "FAIL  ND08 2x2 sweep cardinality check failed" >&2
+		fail=1
+	fi
+
 	if [ "$fail" -eq 0 ]; then
 		echo "ndr-bench selftest: ALL CHECKS PASSED"
 	else
@@ -902,8 +972,14 @@ LO_INIT=$(as_pps "$MIN_RATE")
 [[ $MAX_ITERATIONS =~ ^[0-9]+$ ]] && [ "$MAX_ITERATIONS" -ge 1 ] || die "--max-iterations must be >= 1"
 [[ $REPEAT =~ ^[0-9]+$ ]] && [ "$REPEAT" -ge 1 ] || die "--repeat must be >= 1"
 
+[ -n "$PROFILES" ] || die "--profiles must not be empty"
+[ -n "$TARGETS" ]  || die "--targets must not be empty"
+[[ $PROFILES != *, ]] || die "empty trailing token in --profiles '$PROFILES'"
+[[ $TARGETS != *, ]]  || die "empty trailing token in --targets '$TARGETS'"
 IFS=',' read -r -a PROFILE_ARR <<<"$PROFILES"
 IFS=',' read -r -a TARGET_ARR <<<"$TARGETS"
+[ "${#PROFILE_ARR[@]}" -ge 1 ] || die "--profiles must select at least one profile"
+[ "${#TARGET_ARR[@]}" -ge 1 ]  || die "--targets must select at least one target"
 for prof in "${PROFILE_ARR[@]}"; do validate_profile "$prof"; done
 for tol in "${TARGET_ARR[@]}"; do validate_tol "$tol"; done
 if [ "${#PROFILE_ARR[@]}" -gt 1 ] && [[ $GEN_CMD != *"{SIZE}"* ]]; then
@@ -1374,6 +1450,15 @@ jq -n \
 		bracket: {min_pps: $min_pps, max_pps: $max_pps, precision_pct: $precision_pct, max_iterations: $max_iterations},
 		results: $results
 	}' >"$SUMMARY_JSON"
+
+EXPECTED_RESULTS=$(( ${#PROFILE_ARR[@]} * ${#TARGET_ARR[@]} ))
+ACTUAL_RESULTS=$(jq -r '.results | length' "$SUMMARY_JSON")
+if [ "$ACTUAL_RESULTS" -lt 1 ] || [ "$ACTUAL_RESULTS" -ne "$EXPECTED_RESULTS" ]; then
+	die "benchmark produced ${ACTUAL_RESULTS} result(s), expected ${EXPECTED_RESULTS}"
+fi
+if ! jq -e 'all(.results[]; (.probes | length) >= 1)' "$SUMMARY_JSON" >/dev/null 2>&1; then
+	die "benchmark result contains zero probes"
+fi
 
 SUMMARY_MD="$TMP/summary.md"
 {
