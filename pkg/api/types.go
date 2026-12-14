@@ -1002,6 +1002,12 @@ type MatchPoliciesResult struct {
 	FeedPublicationDebt      bool     `json:"feed_publication_debt,omitempty"`
 	FeedPublicationDebtFeeds []string `json:"feed_publication_debt_feeds,omitempty"`
 	FeedPublicationDebtNote  string   `json:"feed_publication_debt_note,omitempty"`
+	// #19638 (PM01): DynamicAppIndeterminate marks a result indeterminate when
+	// one or more L3/L4-matching policies require L7 dynamic-application or
+	// application-category classification that was not supplied in the query.
+	DynamicAppIndeterminate bool     `json:"dynamic_app_indeterminate,omitempty"`
+	DynamicAppCandidates    []string `json:"dynamic_app_candidates,omitempty"`
+	DynamicAppNote          string   `json:"dynamic_app_note,omitempty"`
 	// PostNATInputNote is present when inbound destination NAT is configured;
 	// destination-ip/port selectors must already be post-translation and
 	// to-zone must be the zone of the translated (real-server) destination,

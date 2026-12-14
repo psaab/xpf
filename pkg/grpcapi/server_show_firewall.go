@@ -275,6 +275,7 @@ func (s *Server) showTestPolicy(req *pb.ShowTextRequest, cfg *config.Config, buf
 	var srcPort, dstPort *uint16
 	var icmpType, icmpCode *uint8
 	var nonFirstFrag bool
+	var dynApp, appCat string
 	var srcPortErr, portErr, protoErr, icmpTypeErr, icmpCodeErr, fragErr, parseErr error
 	// #3696: fail CLOSED on malformed selector grammar, the server-boundary
 	// sibling of the strict CLI parser (policymatch.ParseSelectorArgs). The old
@@ -370,6 +371,10 @@ func (s *Server) showTestPolicy(req *pb.ShowTextRequest, cfg *config.Config, buf
 				// validated against the live config (zone membership + lifeline
 				// reject) below, before evaluation.
 				ingressIface = parts[1]
+			case "dynapp", "dynamic-application":
+				dynApp = parts[1]
+			case "appcat", "application-category":
+				appCat = parts[1]
 			default:
 				// #3696: an unknown selector key (e.g. `prot=tcp`, a plausible
 				// operator abbreviation of `proto`) must not be silently ignored,
@@ -387,7 +392,7 @@ func (s *Server) showTestPolicy(req *pb.ShowTextRequest, cfg *config.Config, buf
 	// shared Validate re-checks the IP (#1711) and — config-dependent —
 	// the ingress interface (#5579; cfg==nil returns nil there); the
 	// per-field text errors captured above stay first in the switch.
-	req17198 := policymatch.Request{FromZone: fromZone, ToZone: toZone, SrcIP: srcIP, DstIP: dstIP, Protocol: proto, SrcPort: srcPort, DstPort: dstPort, ICMPType: icmpType, ICMPCode: icmpCode, NonFirstFragment: nonFirstFrag, IngressInterface: ingressIface}
+	req17198 := policymatch.Request{FromZone: fromZone, ToZone: toZone, SrcIP: srcIP, DstIP: dstIP, Protocol: proto, SrcPort: srcPort, DstPort: dstPort, ICMPType: icmpType, ICMPCode: icmpCode, NonFirstFragment: nonFirstFrag, IngressInterface: ingressIface, DynamicApplication: dynApp, ApplicationCategory: appCat}
 	validateErr := req17198.Validate(cfg)
 	switch {
 	case cfg == nil:
@@ -453,6 +458,8 @@ func (s *Server) showTestPolicy(req *pb.ShowTextRequest, cfg *config.Config, buf
 		switch {
 		case res.FeedPublicationDebt:
 			fmt.Fprintf(buf, "%s\n", res.FeedPublicationDebtNote())
+		case res.DynamicAppIndeterminate:
+			fmt.Fprintf(buf, "%s\n", res.DynamicAppNote())
 		case res.ContentRejected:
 			// #3727: the dataplane fails this config closed (unexpandable
 			// application-set) and enforces none of its policies. Report the

@@ -1169,6 +1169,12 @@ message MatchPoliciesRequest {
   // client is unchanged. It affects ONLY the host_inbound annotation, never the
   // policy match verdict.
   string ingress_interface = 11;
+  // #19638 (PM01): optional L7 DPI classification evidence so MatchPolicies
+  // can evaluate dynamic-application / application-category rules; empty means
+  // unclassified (affected rules yield dynamic_app_indeterminate rather than a
+  // definite terminal verdict).
+  string dynamic_application = 12;
+  string application_category = 13;
 }
 message MatchPoliciesResponse {
   string policy_name = 1;
@@ -1378,6 +1384,13 @@ message MatchPoliciesResponse {
   // matched and default_used are false, and action carries
   // FunctionalZoneTransitActionString.
   bool functional_zone_transit = 37;
+  // #19638 (PM01): true when one or more L3/L4-matching candidate policies
+  // carry L7 dynamic-application or application-category constraints and the
+  // query lacked classification evidence to select among them. matched and
+  // default_used remain false, and action carries dynamic_app_note.
+  bool dynamic_app_indeterminate = 38;
+  repeated string dynamic_app_candidates = 39;
+  string dynamic_app_note = 40;
 }
 
 // HostInboundAdmissionStatus classifies how the ingress zone's

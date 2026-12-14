@@ -629,6 +629,10 @@ func (c *CLI) showMatchPolicies(cfg *config.Config, args []string) error {
 		fmt.Println(res.FeedPublicationDebtNote())
 		return nil
 	}
+	if res.DynamicAppIndeterminate {
+		fmt.Println(res.DynamicAppNote())
+		return nil
+	}
 	if res.ContentRejected {
 		// #3727: the dataplane fails this config closed (unexpandable
 		// application-set) and enforces none of its policies — do NOT print a

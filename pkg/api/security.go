@@ -791,6 +791,7 @@ func verdictToREST(v policymatch.Verdict) MatchPoliciesResult {
 		RouteDropBeforePolicy: v.RouteDropBeforePolicy, RouteDropClass: v.RouteDropClass, RouteDropNote: v.RouteDropNote,
 		FragmentAssociatedDeny: v.FragmentAssociatedDeny, FragmentDenyNote: v.FragmentDenyNote,
 		FeedPublicationDebt: v.FeedPublicationDebt, FeedPublicationDebtFeeds: v.FeedPublicationDebtFeeds, FeedPublicationDebtNote: v.FeedPublicationDebtNote,
+		DynamicAppIndeterminate: v.DynamicAppIndeterminate, DynamicAppCandidates: v.DynamicAppCandidates, DynamicAppNote: v.DynamicAppNote,
 		PostNATInputNote: v.PostNATInputNote,
 	}
 	if v.PolicyIDSet {
@@ -841,6 +842,8 @@ var matchPoliciesSelectorKeys = []string{
 	// validated against the live config (zone membership + lifeline reject);
 	// absent = zone-scoped classification.
 	"ingress_interface",
+	// #19638 (PM01): optional L7 DPI classification evidence.
+	"dynamic_application", "application_category",
 }
 
 // isMatchPoliciesSelector reports whether key is a recognized match-policies
@@ -1001,7 +1004,7 @@ func (s *Server) matchPoliciesHandler(w http.ResponseWriter, r *http.Request) {
 	// (duplicate/unknown keys, present-empty ports, bool fragment flag) was
 	// decoded above. Evaluate needs the live inputs even for cfg==nil
 	// (unused there), so matchLive must be nil-config safe.
-	req17198 := policymatch.Request{FromZone: fromZone, ToZone: toZone, SrcIP: srcIPStr, DstIP: dstIPStr, Protocol: proto, SrcPort: srcPort, DstPort: dstPort, ICMPType: icmpType, ICMPCode: icmpCode, NonFirstFragment: nonFirstFrag, IngressInterface: q.Get("ingress_interface")}
+	req17198 := policymatch.Request{FromZone: fromZone, ToZone: toZone, SrcIP: srcIPStr, DstIP: dstIPStr, Protocol: proto, SrcPort: srcPort, DstPort: dstPort, ICMPType: icmpType, ICMPCode: icmpCode, NonFirstFragment: nonFirstFrag, IngressInterface: q.Get("ingress_interface"), DynamicApplication: q.Get("dynamic_application"), ApplicationCategory: q.Get("application_category")}
 	res, err := policymatch.Evaluate(cfg, req17198, s.matchLive(cfg))
 	if err != nil {
 		msg := err.Error()

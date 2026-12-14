@@ -13,17 +13,19 @@ import (
 )
 
 type Request struct {
-	FromZone         string
-	ToZone           string
-	SrcIP            string // raw text; "" = unspecified
-	DstIP            string // raw text; "" = unspecified
-	Protocol         string // "" = unspecified
-	SrcPort          *uint16
-	DstPort          *uint16
-	ICMPType         *uint8
-	ICMPCode         *uint8
-	NonFirstFragment bool
-	IngressInterface string // "" = zone-scoped
+	FromZone            string
+	ToZone              string
+	SrcIP               string // raw text; "" = unspecified
+	DstIP               string // raw text; "" = unspecified
+	Protocol            string // "" = unspecified
+	SrcPort             *uint16
+	DstPort             *uint16
+	ICMPType            *uint8
+	ICMPCode            *uint8
+	NonFirstFragment    bool
+	IngressInterface    string // "" = zone-scoped
+	DynamicApplication  string // "" = unclassified (#19638)
+	ApplicationCategory string // "" = unclassified (#19638)
 }
 
 // Validate runs the config-independent grammar checks first (zones, IPs,
@@ -121,6 +123,8 @@ func Assemble(_ *config.Config, r Request, live Live) Query {
 		ICMPCode:            r.ICMPCode,
 		NonFirstFragment:    r.NonFirstFragment,
 		IngressInterface:    r.IngressInterface,
+		DynamicApplication:  r.DynamicApplication,
+		ApplicationCategory: r.ApplicationCategory,
 		FeedOverlay:         live.FeedOverlay,
 		FeedPublicationDebt: live.PublicationDebt(),
 		PolicyInactiveForFn: live.PolicyInactiveForFn,
@@ -184,6 +188,9 @@ type Verdict struct {
 	FeedPublicationDebt        bool
 	FeedPublicationDebtFeeds   []string
 	FeedPublicationDebtNote    string
+	DynamicAppIndeterminate    bool
+	DynamicAppCandidates       []string
+	DynamicAppNote             string
 	PostNATInputNote           string
 	HostInboundStatus          string // "" = absent
 	HostInboundToken           string
@@ -227,6 +234,9 @@ func VerdictFrom(res Result, queriedFrom, queriedTo string) Verdict {
 		v.FeedPublicationDebt = res.FeedPublicationDebt
 		v.FeedPublicationDebtFeeds = res.FeedPublicationDebtNames
 		v.FeedPublicationDebtNote = res.FeedPublicationDebtNote()
+		v.DynamicAppIndeterminate = res.DynamicAppIndeterminate
+		v.DynamicAppCandidates = res.DynamicAppCandidatePolicies
+		v.DynamicAppNote = res.DynamicAppNote()
 		v.UnzonedIngress = res.UnzonedIngress
 		v.HostOriginated = res.HostOriginated
 		v.FunctionalZoneTransit = res.FunctionalZoneTransit

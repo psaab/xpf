@@ -319,6 +319,7 @@ const matchPoliciesUsageTail = ` from-zone <zone> to-zone <zone>
        [source-port <0-65535>] [destination-port <0-65535>]
        [protocol <name|number>]   tcp, udp, icmp, icmp6, gre, esp, ospf, ... or 0-255
        [icmp-type <0-255>] [icmp-code <0-255>]
+       [dynamic-application <app>] [application-category <cat>]
        [ingress-interface <if>]   scope host-inbound (to-zone junos-host) to one
                                   interface's effective host-inbound view
        [non-first-fragment]       simulate a non-first IP fragment (no L4 header)
@@ -456,6 +457,13 @@ type Query struct {
 	// overlapping port-bearing DENY fails the fragment closed there too.
 	NonFirstFragment bool
 
+	// DynamicApplication / ApplicationCategory supply optional L7 DPI
+	// classification evidence (#19638 / PM01). When empty, any L3/L4-matching
+	// policy carrying dynamic-application or application-category constraints
+	// yields an indeterminate result rather than a fabricated terminal verdict.
+	DynamicApplication  string
+	ApplicationCategory string
+
 	// FeedOverlay is the dynamic-address feed-prefix overlay (#2049): an
 	// address-name -> union-of-live-feed-CIDR-strings map, the same shape the
 	// snapshot builder consumes. The simulator evaluates installed content but
@@ -562,6 +570,12 @@ type SelectorArgs struct {
 	// ref is validated against the live config (zone membership, lifeline reject)
 	// at the surface that has cfg, not here.
 	IngressInterface string
+
+	// DynamicApplication / ApplicationCategory carry optional L7 DPI evidence
+	// for policies carrying dynamic-application / application-category rules
+	// (#19638 / PM01).
+	DynamicApplication  string
+	ApplicationCategory string
 
 	// NonFirstFragment is the #5572 non-first-fragment / no-L4 discriminator.
 	// false (default) = a normal L4-present packet, unchanged for every existing
@@ -737,6 +751,18 @@ func ParseSelectorArgs(args []string) (SelectorArgs, error) {
 				return SelectorArgs{}, fmt.Errorf("invalid icmp-code: %w", err)
 			}
 			s.ICMPCode = cc
+		case "dynamic-application":
+			v, err := takeValue(&i, "dynamic-application")
+			if err != nil {
+				return SelectorArgs{}, err
+			}
+			s.DynamicApplication = v
+		case "application-category":
+			v, err := takeValue(&i, "application-category")
+			if err != nil {
+				return SelectorArgs{}, err
+			}
+			s.ApplicationCategory = v
 		case "non-first-fragment":
 			// #5572: the ONLY valueless selector — a non-first IP fragment
 			// (l4_present == false) is a packet SHAPE, not a value dimension, so
@@ -760,17 +786,19 @@ func ParseSelectorArgs(args []string) (SelectorArgs, error) {
 // FeedOverlay / scheduler inputs are supplied via Live at Assemble/Evaluate.
 func (s SelectorArgs) Request() Request {
 	return Request{
-		FromZone:         s.FromZone,
-		ToZone:           s.ToZone,
-		SrcIP:            s.SrcIP,
-		DstIP:            s.DstIP,
-		Protocol:         s.Protocol,
-		SrcPort:          s.SrcPort,
-		DstPort:          s.DstPort,
-		ICMPType:         s.ICMPType,
-		ICMPCode:         s.ICMPCode,
-		NonFirstFragment: s.NonFirstFragment,
-		IngressInterface: s.IngressInterface,
+		FromZone:            s.FromZone,
+		ToZone:              s.ToZone,
+		SrcIP:               s.SrcIP,
+		DstIP:               s.DstIP,
+		Protocol:            s.Protocol,
+		SrcPort:             s.SrcPort,
+		DstPort:             s.DstPort,
+		ICMPType:            s.ICMPType,
+		ICMPCode:            s.ICMPCode,
+		NonFirstFragment:    s.NonFirstFragment,
+		IngressInterface:    s.IngressInterface,
+		DynamicApplication:  s.DynamicApplication,
+		ApplicationCategory: s.ApplicationCategory,
 	}
 }
 
@@ -1055,6 +1083,30 @@ type Result struct {
 	// as an enforced verdict. Names identify each feed that made it uncertain.
 	FeedPublicationDebt      bool
 	FeedPublicationDebtNames []string
+	// #19638 (PM01): DynamicAppIndeterminate marks a result indeterminate when
+	// one or more L3/L4-matching policies constrain L7 dynamic-application or
+	// application-category and the query omitted the L7 evidence needed to
+	// decide them. Matched and DefaultUsed stay false so callers never present
+	// a definite terminal rule or verdict.
+	DynamicAppIndeterminate     bool
+	DynamicAppCandidatePolicies []string
+}
+
+// DynamicAppNotePrefix is the stable operator-facing marker for an
+// indeterminate simulator answer caused by missing L7 DPI classification.
+const DynamicAppNotePrefix = "indeterminate (L7 dynamic-application/category required):"
+
+// DynamicAppNote explains that L7 DPI classification is required to select
+// among the candidate policies matching this tuple's L3/L4 criteria (#19638).
+func (r Result) DynamicAppNote() string {
+	if !r.DynamicAppIndeterminate {
+		return ""
+	}
+	note := DynamicAppNotePrefix + " rule(s)"
+	if len(r.DynamicAppCandidatePolicies) > 0 {
+		note += " " + strings.Join(r.DynamicAppCandidatePolicies, ", ")
+	}
+	return note + " match L3/L4 but require DPI classification; supply dynamic-application and/or application-category to resolve"
 }
 
 // FeedPublicationDebtNotePrefix is the stable operator-facing marker for an
@@ -1369,6 +1421,8 @@ func (r Result) DisplayAction() string {
 	switch {
 	case r.FeedPublicationDebt:
 		return r.FeedPublicationDebtNote()
+	case r.DynamicAppIndeterminate:
+		return r.DynamicAppNote()
 	case r.ContentRejected:
 		return ContentRejectedActionString
 	case r.UnsupportedTupleFamily:
@@ -1751,6 +1805,15 @@ func Match(cfg *config.Config, q Query) (res Result) {
 	noteFrag := frag.note
 	matchOr := frag.override
 
+	var dynCandidates []string
+	dynCandidateSeen := map[string]struct{}{}
+	recordDynCandidate := func(name string) {
+		if _, ok := dynCandidateSeen[name]; !ok {
+			dynCandidateSeen[name] = struct{}{}
+			dynCandidates = append(dynCandidates, name)
+		}
+	}
+
 	// Transit zone-pair tiers (#17075): ONE stream walk replaces the three
 	// hand-written tier loops. ZonePairStream yields exact, then
 	// single-wildcard (both shapes merged in config order, #3090 — the
@@ -1760,10 +1823,23 @@ func Match(cfg *config.Config, q Query) (res Result) {
 	// both-any, first match wins.
 	for ref := range ZonePairStream(ConfigZonePairStanzas(cfg), q.FromZone, q.ToZone, StreamTransit) {
 		dq := snapshot.dnsQuarantineFor(ref.SetIdx, ref.SliceIdx)
-		if ruleMatchesWithMemo(cfg, q, ref.Policy, dq, addressMemoPtr) {
+		switch ruleMatchOutcomeWithMemo(cfg, q, ref.Policy, dq, addressMemoPtr) {
+		case ruleMatchYes:
+			if len(dynCandidates) > 0 {
+				return Result{
+					DynamicAppIndeterminate:     true,
+					DynamicAppCandidatePolicies: dynCandidates,
+					Action:                      config.PolicyDeny,
+				}
+			}
 			return matchOr(matchedResult(ids, ref.Policy, dq, false, ref.From, ref.To, ref.SetIdx, ref.SliceIdx))
+		case ruleMatchDynamicIndeterminate:
+			recordDynCandidate(ref.Policy.Name)
+		default:
+			if len(dynCandidates) == 0 {
+				noteFrag(ref.Policy, dq, false, ref.From, ref.To, ref.SetIdx, ref.SliceIdx)
+			}
 		}
-		noteFrag(ref.Policy, dq, false, ref.From, ref.To, ref.SetIdx, ref.SliceIdx)
 	}
 
 	// Tier 4: global policies (junos-global), in config order, gated by the
@@ -1788,10 +1864,30 @@ func Match(cfg *config.Config, q Query) (res Result) {
 		gFrom := reportedScopeZone(pol.Match.FromZones, q.FromZone)
 		gTo := reportedScopeZone(pol.Match.ToZones, q.ToZone)
 		dq := snapshot.dnsQuarantineFor(globalSetIdx, sliceIdx)
-		if ruleMatchesWithMemo(cfg, q, pol, dq, addressMemoPtr) {
+		switch ruleMatchOutcomeWithMemo(cfg, q, pol, dq, addressMemoPtr) {
+		case ruleMatchYes:
+			if len(dynCandidates) > 0 {
+				return Result{
+					DynamicAppIndeterminate:     true,
+					DynamicAppCandidatePolicies: dynCandidates,
+					Action:                      config.PolicyDeny,
+				}
+			}
 			return matchOr(matchedResult(ids, pol, dq, true, gFrom, gTo, globalSetIdx, sliceIdx))
+		case ruleMatchDynamicIndeterminate:
+			recordDynCandidate(pol.Name)
+		default:
+			if len(dynCandidates) == 0 {
+				noteFrag(pol, dq, true, gFrom, gTo, globalSetIdx, sliceIdx)
+			}
 		}
-		noteFrag(pol, dq, true, gFrom, gTo, globalSetIdx, sliceIdx)
+	}
+	if len(dynCandidates) > 0 {
+		return Result{
+			DynamicAppIndeterminate:     true,
+			DynamicAppCandidatePolicies: dynCandidates,
+			Action:                      config.PolicyDeny,
+		}
 	}
 
 	// Tier 5: configured default-policy (NOT a hard-coded deny).
@@ -1863,6 +1959,15 @@ func matchJunosHostWithMemo(
 	// did not follow.
 	frag := newFragDenyTrackerWithMemo(cfg, q, snapshot, addressMemo)
 
+	var dynCandidates []string
+	dynCandidateSeen := map[string]struct{}{}
+	recordDynCandidate := func(name string) {
+		if _, ok := dynCandidateSeen[name]; !ok {
+			dynCandidateSeen[name] = struct{}{}
+			dynCandidates = append(dynCandidates, name)
+		}
+	}
+
 	// Host zone-pair tiers (#17075): ONE stream walk. The stream yields the
 	// exact ingress -> junos-host tier (tier 0) then any -> junos-host
 	// (tier 1). Runtime zone id 0 is not eligible for the exact tier, even if
@@ -1875,10 +1980,23 @@ func matchJunosHostWithMemo(
 			continue
 		}
 		dq := snapshot.dnsQuarantineFor(ref.SetIdx, ref.SliceIdx)
-		if ruleMatchesWithMemo(cfg, q, ref.Policy, dq, addressMemo) {
+		switch ruleMatchOutcomeWithMemo(cfg, q, ref.Policy, dq, addressMemo) {
+		case ruleMatchYes:
+			if len(dynCandidates) > 0 {
+				return withHI(Result{
+					DynamicAppIndeterminate:     true,
+					DynamicAppCandidatePolicies: dynCandidates,
+					Action:                      config.PolicyDeny,
+				})
+			}
 			return withHI(frag.override(matchedResult(ids, ref.Policy, dq, false, ref.From, ref.To, ref.SetIdx, ref.SliceIdx)))
+		case ruleMatchDynamicIndeterminate:
+			recordDynCandidate(ref.Policy.Name)
+		default:
+			if len(dynCandidates) == 0 {
+				frag.note(ref.Policy, dq, false, ref.From, ref.To, ref.SetIdx, ref.SliceIdx)
+			}
 		}
-		frag.note(ref.Policy, dq, false, ref.From, ref.To, ref.SetIdx, ref.SliceIdx)
 	}
 	// #3639 / #3611 Piece B: a GLOBAL policy `match to-zone junos-host`
 	// (host-INBOUND) governs host-bound traffic in the GLOBAL tier — consulted
@@ -1904,10 +2022,30 @@ func matchJunosHostWithMemo(
 		gFrom := reportedScopeZone(pol.Match.FromZones, q.FromZone)
 		gTo := reportedScopeZone(pol.Match.ToZones, q.ToZone)
 		dq := snapshot.dnsQuarantineFor(globalSetIdx, sliceIdx)
-		if ruleMatchesWithMemo(cfg, q, pol, dq, addressMemo) {
+		switch ruleMatchOutcomeWithMemo(cfg, q, pol, dq, addressMemo) {
+		case ruleMatchYes:
+			if len(dynCandidates) > 0 {
+				return withHI(Result{
+					DynamicAppIndeterminate:     true,
+					DynamicAppCandidatePolicies: dynCandidates,
+					Action:                      config.PolicyDeny,
+				})
+			}
 			return withHI(frag.override(matchedResult(ids, pol, dq, true, gFrom, gTo, globalSetIdx, sliceIdx)))
+		case ruleMatchDynamicIndeterminate:
+			recordDynCandidate(pol.Name)
+		default:
+			if len(dynCandidates) == 0 {
+				frag.note(pol, dq, true, gFrom, gTo, globalSetIdx, sliceIdx)
+			}
 		}
-		frag.note(pol, dq, true, gFrom, gTo, globalSetIdx, sliceIdx)
+	}
+	if len(dynCandidates) > 0 {
+		return withHI(Result{
+			DynamicAppIndeterminate:     true,
+			DynamicAppCandidatePolicies: dynCandidates,
+			Action:                      config.PolicyDeny,
+		})
 	}
 	// No host-bound rule matched: local delivery proceeds. Do NOT fall through
 	// to the transit default — the dataplane host gate returns None here.
@@ -2364,6 +2502,10 @@ func (q Query) policyInactive(pol *config.Policy) bool {
 }
 
 func ruleMatchesWithMemo(cfg *config.Config, q Query, pol *config.Policy, dq dpuserspace.PolicyDNSQuarantine, addressMemo *addressExpansionMemo) bool {
+	return ruleMatchOutcomeWithMemo(cfg, q, pol, dq, addressMemo) == ruleMatchYes
+}
+
+func ruleMatchOutcomeWithMemo(cfg *config.Config, q Query, pol *config.Policy, dq dpuserspace.PolicyDNSQuarantine, addressMemo *addressExpansionMemo) ruleMatchOutcome {
 	// #3104: scheduler gate, FIRST — mirror policy.rs try_match_rule, which
 	// returns None for a scheduler-inactive rule before any app/address
 	// matching. Skipping here lets Match fall through to the next eligible rule
@@ -2372,7 +2514,7 @@ func ruleMatchesWithMemo(cfg *config.Config, q Query, pol *config.Policy, dq dpu
 	// the caller intentionally runs scheduler-unaware (offline), and an empty
 	// scheduler name is always active.
 	if q.policyInactive(pol) {
-		return false
+		return ruleMatchNo
 	}
 	// #14337: feed-publication debt is scoped to THIS rule. Static dimensions
 	// (application, scheduler above) are checked before any address token is
@@ -2391,7 +2533,7 @@ func ruleMatchesWithMemo(cfg *config.Config, q Query, pol *config.Policy, dq dpu
 	// / `any` terms still match — identical semantics to the previous
 	// address-first order, only the evaluation order changed.
 	if !matchApp(cfg, pol.Match.Applications, q.Protocol, q.SrcPort, q.DstPort, q.ICMPType, q.ICMPCode, !q.NonFirstFragment) {
-		return false
+		return ruleMatchNo
 	}
 	var srcMemo *addressExpansionMemo
 	if !dq.NeutralizeSource {
@@ -2404,7 +2546,7 @@ func ruleMatchesWithMemo(cfg *config.Config, q Query, pol *config.Policy, dq dpu
 			// decisive — the feed content could have made this side match —
 			// so commit it. The destination side was never consulted.
 			srcMemo.commitTo(addressMemo)
-			return false
+			return ruleMatchNo
 		}
 	}
 	var dstMemo *addressExpansionMemo
@@ -2420,14 +2562,21 @@ func ruleMatchesWithMemo(cfg *config.Config, q Query, pol *config.Policy, dq dpu
 			// rule's fate — discard its debt, but keep its resolved cache.
 			srcMemo.adoptCache()
 			dstMemo.commitTo(addressMemo)
-			return false
+			return ruleMatchNo
 		}
 	}
-	// The rule matched: every consulted debt-bearing token could have
-	// changed the verdict, so commit both sides.
+	// #19638 (PM01): L7 dynamic-application / application-category evaluation.
+	dynOutcome := evalDynamicAppMatch(cfg, pol, q.DynamicApplication, q.ApplicationCategory)
+	if dynOutcome == ruleMatchNo {
+		srcMemo.adoptCache()
+		dstMemo.adoptCache()
+		return ruleMatchNo
+	}
+	// The rule matched (or is L7-indeterminate): every consulted debt-bearing
+	// token could have changed the verdict, so commit both sides.
 	srcMemo.commitTo(addressMemo)
 	dstMemo.commitTo(addressMemo)
-	return true
+	return dynOutcome
 }
 
 type resolvedAddressToken struct {

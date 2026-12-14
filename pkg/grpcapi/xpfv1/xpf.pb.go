@@ -8357,8 +8357,14 @@ type MatchPoliciesRequest struct {
 	// client is unchanged. It affects ONLY the host_inbound annotation, never the
 	// policy match verdict.
 	IngressInterface string `protobuf:"bytes,11,opt,name=ingress_interface,json=ingressInterface,proto3" json:"ingress_interface,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// #19638 (PM01): optional L7 DPI classification evidence so MatchPolicies
+	// can evaluate dynamic-application / application-category rules; empty means
+	// unclassified (affected rules yield dynamic_app_indeterminate rather than a
+	// definite terminal verdict).
+	DynamicApplication  string `protobuf:"bytes,12,opt,name=dynamic_application,json=dynamicApplication,proto3" json:"dynamic_application,omitempty"`
+	ApplicationCategory string `protobuf:"bytes,13,opt,name=application_category,json=applicationCategory,proto3" json:"application_category,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *MatchPoliciesRequest) Reset() {
@@ -8464,6 +8470,20 @@ func (x *MatchPoliciesRequest) GetNonFirstFragment() bool {
 func (x *MatchPoliciesRequest) GetIngressInterface() string {
 	if x != nil {
 		return x.IngressInterface
+	}
+	return ""
+}
+
+func (x *MatchPoliciesRequest) GetDynamicApplication() string {
+	if x != nil {
+		return x.DynamicApplication
+	}
+	return ""
+}
+
+func (x *MatchPoliciesRequest) GetApplicationCategory() string {
+	if x != nil {
+		return x.ApplicationCategory
 	}
 	return ""
 }
@@ -8677,8 +8697,15 @@ type MatchPoliciesResponse struct {
 	// matched and default_used are false, and action carries
 	// FunctionalZoneTransitActionString.
 	FunctionalZoneTransit bool `protobuf:"varint,37,opt,name=functional_zone_transit,json=functionalZoneTransit,proto3" json:"functional_zone_transit,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// #19638 (PM01): true when one or more L3/L4-matching candidate policies
+	// carry L7 dynamic-application or application-category constraints and the
+	// query lacked classification evidence to select among them. matched and
+	// default_used remain false, and action carries dynamic_app_note.
+	DynamicAppIndeterminate bool     `protobuf:"varint,38,opt,name=dynamic_app_indeterminate,json=dynamicAppIndeterminate,proto3" json:"dynamic_app_indeterminate,omitempty"`
+	DynamicAppCandidates    []string `protobuf:"bytes,39,rep,name=dynamic_app_candidates,json=dynamicAppCandidates,proto3" json:"dynamic_app_candidates,omitempty"`
+	DynamicAppNote          string   `protobuf:"bytes,40,opt,name=dynamic_app_note,json=dynamicAppNote,proto3" json:"dynamic_app_note,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *MatchPoliciesResponse) Reset() {
@@ -8968,6 +8995,27 @@ func (x *MatchPoliciesResponse) GetFunctionalZoneTransit() bool {
 		return x.FunctionalZoneTransit
 	}
 	return false
+}
+
+func (x *MatchPoliciesResponse) GetDynamicAppIndeterminate() bool {
+	if x != nil {
+		return x.DynamicAppIndeterminate
+	}
+	return false
+}
+
+func (x *MatchPoliciesResponse) GetDynamicAppCandidates() []string {
+	if x != nil {
+		return x.DynamicAppCandidates
+	}
+	return nil
+}
+
+func (x *MatchPoliciesResponse) GetDynamicAppNote() string {
+	if x != nil {
+		return x.DynamicAppNote
+	}
+	return ""
 }
 
 // HostInboundAdmission is the structured host-inbound-traffic classifier verdict
@@ -11540,7 +11588,7 @@ const file_xpf_proto_rawDesc = "" +
 	"\x05state\x18\x03 \x01(\tR\x05state\x12\x1a\n" +
 	"\bpriority\x18\x04 \x01(\x05R\bpriority\x12+\n" +
 	"\x11virtual_addresses\x18\x05 \x03(\tR\x10virtualAddresses\x12\x18\n" +
-	"\apreempt\x18\x06 \x01(\bR\apreempt\"\xe2\x03\n" +
+	"\apreempt\x18\x06 \x01(\bR\apreempt\"\xc6\x04\n" +
 	"\x14MatchPoliciesRequest\x12\x1b\n" +
 	"\tfrom_zone\x18\x01 \x01(\tR\bfromZone\x12\x17\n" +
 	"\ato_zone\x18\x02 \x01(\tR\x06toZone\x12\x1b\n" +
@@ -11554,13 +11602,15 @@ const file_xpf_proto_rawDesc = "" +
 	"\ticmp_code\x18\t \x01(\rH\x03R\bicmpCode\x88\x01\x01\x12,\n" +
 	"\x12non_first_fragment\x18\n" +
 	" \x01(\bR\x10nonFirstFragment\x12+\n" +
-	"\x11ingress_interface\x18\v \x01(\tR\x10ingressInterfaceB\x13\n" +
+	"\x11ingress_interface\x18\v \x01(\tR\x10ingressInterface\x12/\n" +
+	"\x13dynamic_application\x18\f \x01(\tR\x12dynamicApplication\x121\n" +
+	"\x14application_category\x18\r \x01(\tR\x13applicationCategoryB\x13\n" +
 	"\x11_destination_portB\x0e\n" +
 	"\f_source_portB\f\n" +
 	"\n" +
 	"_icmp_typeB\f\n" +
 	"\n" +
-	"_icmp_code\"\xf5\f\n" +
+	"_icmp_code\"\x91\x0e\n" +
 	"\x15MatchPoliciesResponse\x12\x1f\n" +
 	"\vpolicy_name\x18\x01 \x01(\tR\n" +
 	"policyName\x12\x16\n" +
@@ -11600,7 +11650,10 @@ const file_xpf_proto_rawDesc = "" +
 	"\x18unsupported_tuple_family\x18\" \x01(\bR\x16unsupportedTupleFamily\x12'\n" +
 	"\x0fhost_originated\x18# \x01(\bR\x0ehostOriginated\x12@\n" +
 	"\x1dv4_mapped_compat_ingress_drop\x18$ \x01(\bR\x19v4MappedCompatIngressDrop\x126\n" +
-	"\x17functional_zone_transit\x18% \x01(\bR\x15functionalZoneTransitB\f\n" +
+	"\x17functional_zone_transit\x18% \x01(\bR\x15functionalZoneTransit\x12:\n" +
+	"\x19dynamic_app_indeterminate\x18& \x01(\bR\x17dynamicAppIndeterminate\x124\n" +
+	"\x16dynamic_app_candidates\x18' \x03(\tR\x14dynamicAppCandidates\x12(\n" +
+	"\x10dynamic_app_note\x18( \x01(\tR\x0edynamicAppNoteB\f\n" +
 	"\n" +
 	"_policy_id\"\x9e\x01\n" +
 	"\x14HostInboundAdmission\x12:\n" +

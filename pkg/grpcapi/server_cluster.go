@@ -224,7 +224,7 @@ func (s *Server) MatchPolicies(_ context.Context, req *pb.MatchPoliciesRequest) 
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid icmp-code: %v", err)
 	}
-	r := policymatch.Request{FromZone: req.FromZone, ToZone: req.ToZone, SrcIP: req.SourceIp, DstIP: req.DestinationIp, Protocol: req.Protocol, SrcPort: srcPort, DstPort: dstPort, ICMPType: icmpType, ICMPCode: icmpCode, NonFirstFragment: req.NonFirstFragment, IngressInterface: req.IngressInterface}
+	r := policymatch.Request{FromZone: req.FromZone, ToZone: req.ToZone, SrcIP: req.SourceIp, DstIP: req.DestinationIp, Protocol: req.Protocol, SrcPort: srcPort, DstPort: dstPort, ICMPType: icmpType, ICMPCode: icmpCode, NonFirstFragment: req.NonFirstFragment, IngressInterface: req.IngressInterface, DynamicApplication: req.DynamicApplication, ApplicationCategory: req.ApplicationCategory}
 	cfg := s.store.ActiveConfig()
 	// #17198/#18240: shared Evaluate runs config-independent grammar
 	// BEFORE the cfg==nil verdict (#3709 boot window, previously REST-only);
@@ -287,6 +287,9 @@ func verdictToProto(v policymatch.Verdict, res policymatch.Result) *pb.MatchPoli
 		out.FeedPublicationDebt = v.FeedPublicationDebt
 		out.FeedPublicationDebtFeeds = v.FeedPublicationDebtFeeds
 		out.FeedPublicationDebtNote = v.FeedPublicationDebtNote
+		out.DynamicAppIndeterminate = v.DynamicAppIndeterminate
+		out.DynamicAppCandidates = v.DynamicAppCandidates
+		out.DynamicAppNote = v.DynamicAppNote
 		out.RouteDropBeforePolicy = v.RouteDropBeforePolicy
 		out.RouteDropClass = v.RouteDropClass
 		out.RouteDropNote = v.RouteDropNote
