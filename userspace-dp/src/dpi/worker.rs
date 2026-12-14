@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use super::{
-    inspect_l4_payload, DpiCatalog, DpiClassificationState, DpiVerdict, DpiWorkerStats,
-    InlineHostBuf, L7Proto,
+    DpiCatalog, DpiClassificationState, DpiVerdict, DpiWorkerStats, InlineHostBuf, L7Proto,
+    inspect_l4_payload,
 };
 
 /// Cold-path (~1 Hz) per-worker DPI telemetry hub read by `Coordinator::dpi_status`.
@@ -390,11 +390,21 @@ impl DpiWorkerState {
         dst_port: u16,
         l4_payload: &[u8],
     ) -> DpiPacketOutcome {
-        let payload_len = l4_payload.len() as u32;
+        // #19636: Clamp the submitted payload slice to the remaining per-flow
+        // byte budget BEFORE accounting and dissection so neither counters nor
+        // dissectors exceed catalog.max_bytes.
+        let remaining_bytes = catalog
+            .max_bytes
+            .saturating_sub(self.slots[idx].bytes_inspected) as usize;
+        let inspect_slice = if l4_payload.len() > remaining_bytes {
+            &l4_payload[..remaining_bytes]
+        } else {
+            l4_payload
+        };
+        let payload_len = inspect_slice.len() as u32;
         self.slots[idx].packets_inspected = self.slots[idx].packets_inspected.saturating_add(1);
-        self.slots[idx].bytes_inspected = self.slots[idx]
-            .bytes_inspected
-            .saturating_add(payload_len);
+        self.slots[idx].bytes_inspected =
+            self.slots[idx].bytes_inspected.saturating_add(payload_len);
 
         self.stats.packets_inspected = self.stats.packets_inspected.saturating_add(1);
         self.stats.bytes_inspected = self
@@ -403,9 +413,9 @@ impl DpiWorkerState {
             .saturating_add(u64::from(payload_len));
 
         // Only run payload dissectors when there is actual L4 payload (skip bare TCP SYN/ACK).
-        let verdict = if !l4_payload.is_empty() {
-            let dissected = inspect_l4_payload(ip_proto, src_port, dst_port, l4_payload);
-            catalog.resolve_verdict(&dissected, ip_proto, dst_port, l4_payload)
+        let verdict = if !inspect_slice.is_empty() {
+            let dissected = inspect_l4_payload(ip_proto, src_port, dst_port, inspect_slice);
+            catalog.resolve_verdict(&dissected, ip_proto, dst_port, inspect_slice)
         } else {
             DpiVerdict::default()
         };

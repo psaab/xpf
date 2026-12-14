@@ -7,18 +7,18 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Instant;
 
-use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM};
+use ring::aead::{self, AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::hkdf;
 
 use crate::dpi::catalog::{DpiCatalog, DpiCustomRule, HostPattern};
 use crate::dpi::dissectors::inspect_l4_payload;
 use crate::dpi::late_binding::{
-    evaluate_late_binding_policy, LateBindingAction, LateBindingPolicyContext,
+    LateBindingAction, LateBindingPolicyContext, evaluate_late_binding_policy,
 };
-use crate::dpi::libndpi::{active_backend_name, DpiBackend, PureRustBackend};
+use crate::dpi::libndpi::{DpiBackend, PureRustBackend, active_backend_name};
 use crate::dpi::worker::{DpiPacketOutcome, DpiWorkerState};
 use crate::dpi::{DpiClassificationState, DpiPendingAction, DpiVerdict, L7Proto};
-use crate::policy::{parse_policy_state_with_counters, PolicyCounterStore};
+use crate::policy::{PolicyCounterStore, parse_policy_state_with_counters};
 use crate::protocol::{
     DpiConfigSnapshot, DpiCustomSignatureSnapshot, DpiProtocolBindingSnapshot, PolicyRuleSnapshot,
 };
@@ -197,7 +197,8 @@ fn dpi_tls_client_hello_extracts_sni() {
 
 #[test]
 fn dpi_http1_extracts_host_without_port() {
-    let payload = b"GET /index.html HTTP/1.1\r\nUser-Agent: curl/8.0\r\nHost: Docs.Example.ORG:8080\r\n\r\n";
+    let payload =
+        b"GET /index.html HTTP/1.1\r\nUser-Agent: curl/8.0\r\nHost: Docs.Example.ORG:8080\r\n\r\n";
     let res = inspect_l4_payload(PROTO_TCP, 40000, 8080, payload);
     assert_eq!(res.proto, L7Proto::Http);
     assert_eq!(res.host.as_str(), "docs.example.org");
@@ -332,9 +333,13 @@ fn dpi_malformed_and_truncated_payloads_never_panic() {
     let corpus: &[&[u8]] = &[
         &[],
         &[0x16],
-        &[0x16, 0x03, 0x01, 0x00, 0x50, 0x01, 0x00, 0x00, 0x40, 0x03, 0x03],
+        &[
+            0x16, 0x03, 0x01, 0x00, 0x50, 0x01, 0x00, 0x00, 0x40, 0x03, 0x03,
+        ],
         &[0xc0, 0x00, 0x00, 0x00, 0x01, 0xff, 0xff],
-        &[0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3f],
+        &[
+            0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3f,
+        ],
         &[0xff; 18],
         b"GET / HTTP/1.1\r\nHost:",
         b"*\r\n",
@@ -413,7 +418,10 @@ fn dpi_budget_exhaustion_finalizes_and_bypasses_elephant_flows() {
     // Next 10,000 elephant-flow packets must bypass DPI completely (zero payload inspections).
     for _ in 0..10_000 {
         let out = worker.inspect_packet(&cat, 2002, PROTO_TCP, 40000, 9999, &opaque, false);
-        assert!(matches!(out, DpiPacketOutcome::AlreadyFinalized { app_id: 0, .. }));
+        assert!(matches!(
+            out,
+            DpiPacketOutcome::AlreadyFinalized { app_id: 0, .. }
+        ));
     }
     assert_eq!(worker.stats.packets_inspected, 4);
     assert_eq!(worker.stats.flows_bypassed_finalized, 10_000);
@@ -548,14 +556,8 @@ fn dpi_late_binding_policy_deny_and_cos_pbr_steering() {
         },
     ];
     let counters = PolicyCounterStore::default();
-    let mut policy = parse_policy_state_with_counters(
-        "deny",
-        &rules,
-        &zone_map,
-        &[],
-        &counters,
-    )
-    .expect("policy parses");
+    let mut policy = parse_policy_state_with_counters("deny", &rules, &zone_map, &[], &counters)
+        .expect("policy parses");
     policy.bind_dpi_catalog(&cat);
     assert!(policy.has_dynamic_app_rules());
 
@@ -575,22 +577,22 @@ fn dpi_late_binding_policy_deny_and_cos_pbr_steering() {
     // 0. Initial TCP SYN matching dynamic-app `deny` rule must provisionally permit
     // (`pending_appid = true`) rather than hard-denying before L7 payload arrives!
     let syn_res = crate::policy::evaluate_policy_result_with_len(
-        &policy,
-        1,
-        2,
-        ctx.src_ip,
-        ctx.dst_ip,
-        PROTO_TCP,
-        49000,
-        443,
-        60,
+        &policy, 1, 2, ctx.src_ip, ctx.dst_ip, PROTO_TCP, 49000, 443, 60,
     );
     assert_eq!(syn_res.action, crate::policy::PolicyAction::Permit);
     assert!(syn_res.pending_appid);
 
     // 1. SSH on port 443 -> denied immediately upon L7 finalization (with ZERO heap allocs!).
     let mut worker = DpiWorkerState::with_capacity(64);
-    let out_ssh = worker.inspect_packet(&cat, 3001, PROTO_TCP, 49000, 443, b"SSH-2.0-OpenSSH_9.7\r\n", true);
+    let out_ssh = worker.inspect_packet(
+        &cat,
+        3001,
+        PROTO_TCP,
+        49000,
+        443,
+        b"SSH-2.0-OpenSSH_9.7\r\n",
+        true,
+    );
     let DpiPacketOutcome::FinalizedNow { verdict, .. } = out_ssh else {
         panic!("expected finalized SSH verdict");
     };
@@ -633,17 +635,15 @@ fn dpi_late_binding_policy_deny_and_cos_pbr_steering() {
     };
     let lb_other = evaluate_late_binding_policy(&policy, &cat, &ctx, &other_verdict);
     assert_eq!(lb_other.action, LateBindingAction::Deny);
-    assert_eq!(lb_other.policy_id, crate::policy::DEFAULT_POLICY_SENTINEL_ID);
+    assert_eq!(
+        lb_other.policy_id,
+        crate::policy::DEFAULT_POLICY_SENTINEL_ID
+    );
 
     // 4. Disabled DPI fails closed on dynamic-application rules (never widens to permit-all!).
-    let mut disabled_policy = parse_policy_state_with_counters(
-        "deny",
-        &rules,
-        &zone_map,
-        &[],
-        &counters,
-    )
-    .expect("policy parses");
+    let mut disabled_policy =
+        parse_policy_state_with_counters("deny", &rules, &zone_map, &[], &counters)
+            .expect("policy parses");
     disabled_policy.bind_dpi_catalog(&DpiCatalog::disabled());
     let disabled_res = crate::policy::evaluate_policy_result_with_len(
         &disabled_policy,
@@ -667,7 +667,7 @@ fn dpi_security_hardening_quic_spoof_host_truncation_dns_caa_and_backward_shift(
     let mut forged_quic = vec![
         0xc0, // Long Header Initial
         0x00, 0x00, 0x00, 0x01, // QUIC v1
-        0x08, 1, 2, 3, 4, 5, 6, 7, 8, // DCID
+        0x08, 1, 2, 3, 4, 5, 6, 7, 8,    // DCID
         0x00, // SCID len
         0x00, // token len
     ];
@@ -812,7 +812,8 @@ fn dpi_ha_synced_app_id_seeds_finalized_and_skips_midstream_reinspection() {
 
     // Mid-stream encrypted TLS application data (no ClientHello!) must NOT re-inspect.
     let midstream_tls = [0x17, 0x03, 0x03, 0x00, 0x20, 0xaa, 0xbb, 0xcc];
-    let out = standby_worker.inspect_packet(&cat, 8888, PROTO_TCP, 44000, 443, &midstream_tls, false);
+    let out =
+        standby_worker.inspect_packet(&cat, 8888, PROTO_TCP, 44000, 443, &midstream_tls, false);
     assert!(matches!(
         out,
         DpiPacketOutcome::AlreadyFinalized { app_id, .. } if app_id == tls_id
@@ -913,23 +914,28 @@ fn dpi_reverse_direction_filter_visibility_and_close_delta_app_id() {
     ));
     let sid = table.session_id_for(&fwd_key);
     assert_ne!(sid, 0);
-    assert!(table.install_with_protocol_with_origin_and_source_nat_with_session_id(
-        rev_key.clone(),
-        decision,
-        mk_meta(2, 1, true),
-        SessionOrigin::ReverseFlow,
-        now,
-        PROTO_TCP,
-        0x12,
-        None,
-        sid,
-    ));
+    assert!(
+        table.install_with_protocol_with_origin_and_source_nat_with_session_id(
+            rev_key.clone(),
+            decision,
+            mk_meta(2, 1, true),
+            SessionOrigin::ReverseFlow,
+            now,
+            PROTO_TCP,
+            0x12,
+            None,
+            sid,
+        )
+    );
     let _ = table.drain_deltas(16);
 
     // Forward-packet finalization passes `companion_key = None`; reverse half shares `session_id`.
     table.record_dpi_finalization(&fwd_key, None, tls_id, None, None);
     let (rev_app_id, rev_finalized, rev_pending) = table.dpi_state_for(&rev_key);
-    assert_eq!(rev_app_id, tls_id, "reverse entry must expose finalized L7 app_id");
+    assert_eq!(
+        rev_app_id, tls_id,
+        "reverse entry must expose finalized L7 app_id"
+    );
     assert!(rev_finalized);
     assert!(!rev_pending);
 
@@ -981,7 +987,10 @@ fn dpi_reverse_direction_filter_visibility_and_close_delta_app_id() {
         .iter()
         .find(|d| d.kind == SessionDeltaKind::Close)
         .expect("close delta emitted");
-    assert_eq!(close.app_id, tls_id, "SESSION_CLOSE delta must preserve finalized L7 app_id");
+    assert_eq!(
+        close.app_id, tls_id,
+        "SESSION_CLOSE delta must preserve finalized L7 app_id"
+    );
 }
 
 #[test]
@@ -1082,6 +1091,22 @@ fn dpi_transport_only_tcp_and_udp_custom_rules_classify_19632() {
     let v_tcp_8080 = cat.resolve_verdict(&d_tcp_8080, PROTO_TCP, 8080, opaque);
     assert_eq!(v_tcp_8080.app_id, 60120);
     assert!(v_tcp_8080.custom_match);
+
+    // dst_port_high-only range (0..=8081) also counts as a positive criterion (#19632).
+    let hi_only_cat = DpiCatalog::from_snapshot(&DpiConfigSnapshot {
+        enabled: true,
+        custom_signatures: vec![DpiCustomSignatureSnapshot {
+            app_id: 60121,
+            name: "port-hi-only".to_string(),
+            dst_port_low: 0,
+            dst_port_high: 8081,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let v_hi = hi_only_cat.resolve_verdict(&d_tcp_8080, PROTO_TCP, 8080, opaque);
+    assert_eq!(v_hi.app_id, 60121);
+    assert!(v_hi.custom_match);
 }
 
 #[test]
@@ -1092,6 +1117,7 @@ fn dpi_unknown_base_protocol_fails_closed_19633() {
             DpiCustomSignatureSnapshot {
                 app_id: 60130,
                 name: "bad-proto-only".to_string(),
+                category: "never-interned-cat".to_string(),
                 base_protocol: "tlss".to_string(),
                 ..Default::default()
             },
@@ -1104,9 +1130,44 @@ fn dpi_unknown_base_protocol_fails_closed_19633() {
                 hostnames: vec!["api.example.com".to_string()],
                 ..Default::default()
             },
+            DpiCustomSignatureSnapshot {
+                app_id: 60132,
+                name: "whitespace-cat-app".to_string(),
+                category: "   ".to_string(),
+                base_protocol: "JUNOS-TLS".to_string(),
+                sni_patterns: vec!["ok.example.com".to_string()],
+                ..Default::default()
+            },
+            DpiCustomSignatureSnapshot {
+                app_id: 60132,
+                name: "dup-appid-app".to_string(),
+                category: "hijack".to_string(),
+                sni_patterns: vec!["hijack.example.com".to_string()],
+                ..Default::default()
+            },
         ],
         ..Default::default()
     });
+
+    // Prefix parity with Go isValidCustomAppProtocolHint: case-insensitive single
+    // junos:/junos- accepted; doubly-prefixed variants rejected.
+    assert_eq!(L7Proto::from_name("JUNOS-TLS"), Some(L7Proto::Tls));
+    assert_eq!(L7Proto::from_name("JUNOS:TLS"), Some(L7Proto::Tls));
+    assert_eq!(L7Proto::from_name("junos:junos:tls"), None);
+    assert_eq!(L7Proto::from_name("junos:junos-tls"), None);
+    assert_eq!(L7Proto::from_name("junos-junos:tls"), None);
+
+    // Rejected unknown-protocol rule must not intern its category or register app_id.
+    assert_eq!(cat.resolve_category_id_by_name("never-interned-cat"), None);
+    assert_eq!(cat.category_id_for_app(60130), 0);
+
+    // Whitespace-only category defaults to "custom"; duplicate app_id is quarantined
+    // without overwriting app_id_to_category.
+    let custom_cat = cat
+        .resolve_category_id_by_name("custom")
+        .expect("custom cat");
+    assert_eq!(cat.category_id_for_app(60132), custom_cat);
+    assert_eq!(cat.resolve_category_id_by_name("hijack"), None);
 
     let http = b"GET / HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
     let d_http = inspect_l4_payload(PROTO_TCP, 50000, 80, http);
@@ -1149,23 +1210,43 @@ fn dpi_sni_and_hostname_preserve_protocol_source_19634() {
     // Identical name "shared.example.com" across all four protocols:
     // TLS and QUIC match SNI rule (60140), never hostname rule (60141).
     let tls = build_tls_client_hello("shared.example.com");
-    let v_tls = cat.resolve_verdict(&inspect_l4_payload(PROTO_TCP, 50000, 443, &tls), PROTO_TCP, 443, &tls);
+    let v_tls = cat.resolve_verdict(
+        &inspect_l4_payload(PROTO_TCP, 50000, 443, &tls),
+        PROTO_TCP,
+        443,
+        &tls,
+    );
     assert_eq!(v_tls.app_id, 60140);
     assert!(v_tls.custom_match);
 
     let quic = build_rfc9001_quic_v1_initial("shared.example.com");
-    let v_quic = cat.resolve_verdict(&inspect_l4_payload(PROTO_UDP, 50001, 443, &quic), PROTO_UDP, 443, &quic);
+    let v_quic = cat.resolve_verdict(
+        &inspect_l4_payload(PROTO_UDP, 50001, 443, &quic),
+        PROTO_UDP,
+        443,
+        &quic,
+    );
     assert_eq!(v_quic.app_id, 60140);
     assert!(v_quic.custom_match);
 
     // HTTP Host and DNS QNAME match hostname rule (60141), never SNI rule (60140).
     let http = b"GET / HTTP/1.1\r\nHost: shared.example.com\r\n\r\n";
-    let v_http = cat.resolve_verdict(&inspect_l4_payload(PROTO_TCP, 50002, 80, http), PROTO_TCP, 80, http);
+    let v_http = cat.resolve_verdict(
+        &inspect_l4_payload(PROTO_TCP, 50002, 80, http),
+        PROTO_TCP,
+        80,
+        http,
+    );
     assert_eq!(v_http.app_id, 60141);
     assert!(v_http.custom_match);
 
     let dns = build_dns_query("shared.example.com");
-    let v_dns = cat.resolve_verdict(&inspect_l4_payload(PROTO_UDP, 50003, 53, &dns), PROTO_UDP, 53, &dns);
+    let v_dns = cat.resolve_verdict(
+        &inspect_l4_payload(PROTO_UDP, 50003, 53, &dns),
+        PROTO_UDP,
+        53,
+        &dns,
+    );
     assert_eq!(v_dns.app_id, 60141);
     assert!(v_dns.custom_match);
 
@@ -1180,16 +1261,44 @@ fn dpi_sni_and_hostname_preserve_protocol_source_19634() {
         }],
         ..Default::default()
     });
-    assert!(!sni_only_cat.resolve_verdict(&inspect_l4_payload(PROTO_TCP, 50002, 80, http), PROTO_TCP, 80, http).custom_match);
-    assert!(!sni_only_cat.resolve_verdict(&inspect_l4_payload(PROTO_UDP, 50003, 53, &dns), PROTO_UDP, 53, &dns).custom_match);
+    assert!(
+        !sni_only_cat
+            .resolve_verdict(
+                &inspect_l4_payload(PROTO_TCP, 50002, 80, http),
+                PROTO_TCP,
+                80,
+                http
+            )
+            .custom_match
+    );
+    assert!(
+        !sni_only_cat
+            .resolve_verdict(
+                &inspect_l4_payload(PROTO_UDP, 50003, 53, &dns),
+                PROTO_UDP,
+                53,
+                &dns
+            )
+            .custom_match
+    );
 
     // Dual-distinct rule must not cross-match hostname pattern on TLS or SNI pattern on HTTP.
     let tls_wrong = build_tls_client_hello("host-only.example.com");
-    let v_tls_wrong = cat.resolve_verdict(&inspect_l4_payload(PROTO_TCP, 50004, 443, &tls_wrong), PROTO_TCP, 443, &tls_wrong);
+    let v_tls_wrong = cat.resolve_verdict(
+        &inspect_l4_payload(PROTO_TCP, 50004, 443, &tls_wrong),
+        PROTO_TCP,
+        443,
+        &tls_wrong,
+    );
     assert!(!v_tls_wrong.custom_match);
 
     let http_wrong = b"GET / HTTP/1.1\r\nHost: sni-only.example.com\r\n\r\n";
-    let v_http_wrong = cat.resolve_verdict(&inspect_l4_payload(PROTO_TCP, 50005, 80, http_wrong), PROTO_TCP, 80, http_wrong);
+    let v_http_wrong = cat.resolve_verdict(
+        &inspect_l4_payload(PROTO_TCP, 50005, 80, http_wrong),
+        PROTO_TCP,
+        80,
+        http_wrong,
+    );
     assert!(!v_http_wrong.custom_match);
 }
 
@@ -1234,7 +1343,10 @@ fn dpi_unrelated_exact_alias_does_not_beat_longer_matching_suffix_19635() {
         let (v_tls, allocs) = crate::test_alloc::count_allocs(|| {
             cat.resolve_verdict(&d_tls_sub, PROTO_TCP, 443, &tls_sub)
         });
-        assert_eq!(allocs, 0, "per-match specificity ranking must not heap allocate");
+        assert_eq!(
+            allocs, 0,
+            "per-match specificity ranking must not heap allocate"
+        );
         assert_eq!(
             v_tls.app_id, 60151,
             "longer matching suffix *.sub.example.com must win (with_alias={with_alias})"
@@ -1256,4 +1368,113 @@ fn dpi_unrelated_exact_alias_does_not_beat_longer_matching_suffix_19635() {
         &tls_exact,
     );
     assert_eq!(v_exact.app_id, 60150);
+}
+
+#[test]
+fn dpi_max_bytes_clamps_payload_before_accounting_and_dissection_19636() {
+    let mut cat = DpiCatalog::from_snapshot(&DpiConfigSnapshot {
+        enabled: true,
+        max_packets: 12,
+        max_bytes: 256,
+        custom_signatures: vec![DpiCustomSignatureSnapshot {
+            app_id: 60160,
+            name: "late-host".to_string(),
+            hostnames: vec!["late.example.com".to_string()],
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    assert_eq!(cat.max_bytes, 256);
+
+    // 1. Single oversized 1200-byte HTTP request with Host header placed after byte 256.
+    let mut http_oversized = b"GET / HTTP/1.1\r\nX-Pad: ".to_vec();
+    http_oversized.resize(300, b'a');
+    http_oversized.extend_from_slice(b"\r\nHost: late.example.com\r\n\r\n");
+    http_oversized.resize(1200, b'b');
+
+    let mut worker = DpiWorkerState::with_capacity(64);
+    let out = worker.inspect_packet(&cat, 9001, PROTO_TCP, 40000, 80, &http_oversized, false);
+    match out {
+        DpiPacketOutcome::FinalizedNow { verdict, .. } => {
+            assert_eq!(verdict.proto, L7Proto::Http);
+            assert!(
+                !verdict.custom_match,
+                "dissector must not inspect Host header past 256-byte max_bytes budget"
+            );
+            assert!(
+                verdict.host.is_empty(),
+                "host past 256-byte budget must not be extracted, got {:?}",
+                verdict.host
+            );
+        }
+        other => panic!("expected FinalizedNow on 1200B payload with max_bytes=256, got {other:?}"),
+    }
+    assert_eq!(
+        worker.stats.bytes_inspected, 256,
+        "global bytes_inspected must cap at configured 256 bytes, not 1200"
+    );
+
+    // 2. Single oversized 1200-byte opaque payload exhausts budget at exactly 256 bytes.
+    let opaque_1200 = vec![0xaa; 1200];
+    let mut worker2 = DpiWorkerState::with_capacity(64);
+    let out2 = worker2.inspect_packet(&cat, 9002, PROTO_TCP, 40001, 9999, &opaque_1200, true);
+    assert!(matches!(
+        out2,
+        DpiPacketOutcome::FinalizedNow {
+            verdict: DpiVerdict {
+                app_id: 0,
+                finalized: true,
+                ..
+            },
+            was_pending_appid: true
+        }
+    ));
+    assert_eq!(worker2.stats.bytes_inspected, 256);
+    assert_eq!(worker2.stats.flows_budget_exhausted, 1);
+    let out2_next = worker2.inspect_packet(&cat, 9002, PROTO_TCP, 40001, 9999, &opaque_1200, false);
+    assert!(matches!(
+        out2_next,
+        DpiPacketOutcome::AlreadyFinalized { app_id: 0, .. }
+    ));
+    assert_eq!(worker2.stats.bytes_inspected, 256);
+
+    // 3. Multiple payloads crossing 256 bytes (100 + 100 + 200 -> clamped to 56 on packet 3).
+    cat.max_bytes = 256;
+    let mut worker3 = DpiWorkerState::with_capacity(64);
+    let p100 = vec![0xbb; 100];
+    let p200 = vec![0xcc; 200];
+    assert!(matches!(
+        worker3.inspect_packet(&cat, 9003, PROTO_TCP, 40002, 9999, &p100, true),
+        DpiPacketOutcome::StillPending {
+            packets_inspected: 1,
+            ..
+        }
+    ));
+    assert_eq!(worker3.stats.bytes_inspected, 100);
+    assert!(matches!(
+        worker3.inspect_packet(&cat, 9003, PROTO_TCP, 40002, 9999, &p100, true),
+        DpiPacketOutcome::StillPending {
+            packets_inspected: 2,
+            ..
+        }
+    ));
+    assert_eq!(worker3.stats.bytes_inspected, 200);
+    assert!(matches!(
+        worker3.inspect_packet(&cat, 9003, PROTO_TCP, 40002, 9999, &p200, true),
+        DpiPacketOutcome::FinalizedNow {
+            verdict: DpiVerdict {
+                app_id: 0,
+                finalized: true,
+                ..
+            },
+            was_pending_appid: true
+        }
+    ));
+    assert_eq!(worker3.stats.bytes_inspected, 256);
+    assert_eq!(worker3.stats.flows_budget_exhausted, 1);
+    assert!(matches!(
+        worker3.inspect_packet(&cat, 9003, PROTO_TCP, 40002, 9999, &p200, false),
+        DpiPacketOutcome::AlreadyFinalized { app_id: 0, .. }
+    ));
+    assert_eq!(worker3.stats.bytes_inspected, 256);
 }
