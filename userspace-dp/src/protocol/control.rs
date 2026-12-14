@@ -692,11 +692,23 @@ pub(crate) struct ControlRequest {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub pba_sync_import: Vec<PbaBlockSyncWire>,
-    #[serde(rename = "pba_sync_cursor", default, skip_serializing_if = "is_zero_u32")]
+    #[serde(
+        rename = "pba_sync_cursor",
+        default,
+        skip_serializing_if = "is_zero_u32"
+    )]
     pub pba_sync_cursor: u32,
-    #[serde(rename = "pba_sync_limit", default, skip_serializing_if = "is_zero_u32")]
+    #[serde(
+        rename = "pba_sync_limit",
+        default,
+        skip_serializing_if = "is_zero_u32"
+    )]
     pub pba_sync_limit: u32,
-    #[serde(rename = "nat_log_drain_max", default, skip_serializing_if = "is_zero_u32")]
+    #[serde(
+        rename = "nat_log_drain_max",
+        default,
+        skip_serializing_if = "is_zero_u32"
+    )]
     pub nat_log_drain_max: u32,
     /// #19576: dynamic EVPN domain state pushed by `sync_evpn_fdb`.
     #[serde(
@@ -1398,11 +1410,7 @@ pub(crate) struct ControlResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale: Option<TailscaleControlResponse>,
     /// #19575: live MAC entries returned by `bridge_mac_table`.
-    #[serde(
-        rename = "bridge_macs",
-        default,
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(rename = "bridge_macs", default, skip_serializing_if = "Vec::is_empty")]
     pub bridge_macs: Vec<super::l2::L2MacEntryStatus>,
     /// #19575: count of dynamic MAC entries removed by `clear_bridge_mac_table`.
     #[serde(
@@ -1464,11 +1472,7 @@ pub(crate) struct ControlResponse {
     )]
     pub nat_consistency: Option<NatConsistencyReportWire>,
     /// #19576: live VXLAN tunnel endpoints returned by `vxlan_vteps`.
-    #[serde(
-        rename = "vxlan_vteps",
-        default,
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(rename = "vxlan_vteps", default, skip_serializing_if = "Vec::is_empty")]
     pub vxlan_vteps: Vec<super::vxlan::VxlanVtepStatus>,
     /// #19576: live EVPN database entries returned by `evpn_database`.
     #[serde(
@@ -2351,6 +2355,10 @@ pub(crate) struct PcpPinControlRequest {
     #[serde(default)]
     pub routing_scope: u32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub remote_ip: String,
+    #[serde(default)]
+    pub remote_port: u16,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub suggested_ip: String,
     #[serde(default)]
     pub suggested_port: u16,
@@ -2396,6 +2404,10 @@ pub(crate) struct PcpUnpinControlRequest {
     pub internal_port: u16,
     #[serde(default)]
     pub routing_scope: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub remote_ip: String,
+    #[serde(default)]
+    pub remote_port: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nonce: Option<[u8; 12]>,
 }
@@ -2413,6 +2425,10 @@ pub(crate) struct PcpSyncWire {
     pub internal_port: u16,
     #[serde(default)]
     pub routing_scope: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub remote_ip: String,
+    #[serde(default)]
+    pub remote_port: u16,
     #[serde(default)]
     pub translated_ip: String,
     #[serde(default)]

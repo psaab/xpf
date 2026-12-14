@@ -121,6 +121,8 @@ pub(crate) struct PcpPinRequest {
     pub(crate) internal_ip: IpAddr,
     pub(crate) internal_port: u16,
     pub(crate) routing_scope: u32,
+    /// Remote peer `(ip, port)` for PCP PEER pins (`#19733`); `None` for MAP.
+    pub(crate) remote: Option<(IpAddr, u16)>,
     pub(crate) suggested_ip: Option<IpAddr>,
     pub(crate) suggested_port: u16,
     pub(crate) prefer_failure: bool,
@@ -158,6 +160,8 @@ pub(crate) struct PcpSyncRecord {
     pub(crate) internal_ip: IpAddr,
     pub(crate) internal_port: u16,
     pub(crate) routing_scope: u32,
+    /// Remote peer `(ip, port)` for PCP PEER pins (`#19733`); `None` for MAP.
+    pub(crate) remote: Option<(IpAddr, u16)>,
     pub(crate) translated_ip: IpAddr,
     pub(crate) translated_port: u16,
     pub(crate) nonce: [u8; 12],
@@ -194,10 +198,24 @@ fn pcp_key_hash(key: &PersistentSourceKey) -> u64 {
             (bits as u64) ^ ((bits >> 64) as u64)
         }
     };
+    let remote_mix: u64 = match key.remote {
+        Some((IpAddr::V4(v4), port)) => {
+            ((u32::from(v4) as u64) << 16) ^ (port as u64).rotate_left(7) ^ 0x9e37_79b9_7f4a_7c15
+        }
+        Some((IpAddr::V6(v6), port)) => {
+            let bits = u128::from(v6);
+            (bits as u64)
+                ^ ((bits >> 64) as u64)
+                ^ (port as u64).rotate_left(7)
+                ^ 0x9e37_79b9_7f4a_7c15
+        }
+        None => 0,
+    };
     ip_mix
         ^ ((key.src_port as u64) << 32)
         ^ ((key.protocol as u64) << 48)
         ^ (key.routing_scope as u64).rotate_left(17)
+        ^ remote_mix
 }
 
 impl PortAllocator {
@@ -306,6 +324,11 @@ impl PortAllocator {
             });
         }
 
+        if let Some((remote_ip, remote_port)) = req.remote {
+            if remote_port == 0 || remote_ip.is_ipv4() != req.internal_ip.is_ipv4() {
+                return Err(PcpPinError::InvalidRequest);
+            }
+        }
         let lifetime_ns = clamp_pcp_lifetime_ns(req.lifetime_ns);
         let expires_at_ns = now_ns.saturating_add(lifetime_ns);
         let key = PersistentSourceKey {
@@ -313,7 +336,7 @@ impl PortAllocator {
             src_ip: req.internal_ip,
             src_port: req.internal_port,
             routing_scope: req.routing_scope,
-            remote: None,
+            remote: req.remote,
         };
 
         // Fast-check existing lease / clear-fence / pressure GC before claiming
@@ -364,7 +387,11 @@ impl PortAllocator {
 
         // Resolve same-AF candidate pool address ordering.
         let addr_candidates: Vec<usize> = if let Some(sug_ip) = req.suggested_ip {
-            if let Some(pos) = same_af_indices.iter().copied().find(|&i| pool_ips[i] == sug_ip) {
+            if let Some(pos) = same_af_indices
+                .iter()
+                .copied()
+                .find(|&i| pool_ips[i] == sug_ip)
+            {
                 if req.prefer_failure {
                     vec![pos]
                 } else {
@@ -465,23 +492,23 @@ impl PortAllocator {
                     return res;
                 }
                 drop(live);
-                let _ = self.shared.occupancy[addr_index]
-                    .free_unstamped_at(translated_port, now_ns);
+                let _ =
+                    self.shared.occupancy[addr_index].free_unstamped_at(translated_port, now_ns);
                 return Err(PcpPinError::NoResources);
             }
 
             if live.persistent_source_at_lease_cap(&key) {
                 drop(live);
-                let _ = self.shared.occupancy[addr_index]
-                    .free_unstamped_at(translated_port, now_ns);
+                let _ =
+                    self.shared.occupancy[addr_index].free_unstamped_at(translated_port, now_ns);
                 return Err(PcpPinError::QuotaExceeded);
             }
             if self.shared.max_tracked_flows > 0
                 && live.persistent_by_source.len() >= self.shared.max_tracked_flows
             {
                 drop(live);
-                let _ = self.shared.occupancy[addr_index]
-                    .free_unstamped_at(translated_port, now_ns);
+                let _ =
+                    self.shared.occupancy[addr_index].free_unstamped_at(translated_port, now_ns);
                 return Err(PcpPinError::NoResources);
             }
 
@@ -495,8 +522,8 @@ impl PortAllocator {
                 || live.address_only_owner_counts_by_base.contains_key(&rev)
             {
                 drop(live);
-                let _ = self.shared.occupancy[addr_index]
-                    .free_unstamped_at(translated_port, now_ns);
+                let _ =
+                    self.shared.occupancy[addr_index].free_unstamped_at(translated_port, now_ns);
                 if req.prefer_failure && want_port != 0 {
                     return Err(PcpPinError::CannotProvideExternal);
                 }
@@ -546,7 +573,9 @@ impl PortAllocator {
                 },
             );
             self.sync_pcp_pinned_count_locked(&live);
-            self.shared.allocations_total.fetch_add(1, Ordering::Relaxed);
+            self.shared
+                .allocations_total
+                .fetch_add(1, Ordering::Relaxed);
 
             return Ok(PcpPinGrant {
                 translated_ip,
@@ -586,11 +615,12 @@ impl PortAllocator {
                 }
                 // #19581 C5: bidirectional PCP <-> PBA coexistence — never pin a
                 // port inside another subscriber's active or quarantined PBA block.
-                if self
-                    .shared
-                    .pba
-                    .is_port_owned_by_other_subscriber(idx, want_port, pcp_requester, now_ns)
-                {
+                if self.shared.pba.is_port_owned_by_other_subscriber(
+                    idx,
+                    want_port,
+                    pcp_requester,
+                    now_ns,
+                ) {
                     continue;
                 }
                 if external_excluded.is_some_and(|ex| ex(ip, want_port)) {
@@ -615,11 +645,12 @@ impl PortAllocator {
                 if is_reserved_pcp_port(port) || rejected.contains(&(idx, port)) {
                     return true;
                 }
-                if self
-                    .shared
-                    .pba
-                    .is_port_owned_by_other_subscriber(idx, port, pcp_requester, now_ns)
-                {
+                if self.shared.pba.is_port_owned_by_other_subscriber(
+                    idx,
+                    port,
+                    pcp_requester,
+                    now_ns,
+                ) {
                     return true;
                 }
                 external_excluded.is_some_and(|f| f(ip, port))
@@ -784,6 +815,7 @@ impl PortAllocator {
                 internal_ip: key.src_ip,
                 internal_port: key.src_port,
                 routing_scope: key.routing_scope,
+                remote: key.remote,
                 translated_ip: lease.translated.ip,
                 translated_port: lease.translated.port,
                 nonce: meta.nonce,
@@ -818,6 +850,7 @@ impl PortAllocator {
                 internal_ip: rec.internal_ip,
                 internal_port: rec.internal_port,
                 routing_scope: rec.routing_scope,
+                remote: rec.remote,
                 suggested_ip: Some(rec.translated_ip),
                 suggested_port: rec.translated_port,
                 prefer_failure: true,
@@ -858,8 +891,10 @@ impl PortAllocator {
         }
     }
 
-    /// #19582: outbound SNAT reuse of an active PCP-pinned mapping on a
-    /// non-`persistent-nat` dynamic pool. Joins the PCP lease without altering
+    /// #19582 / #19733: outbound SNAT reuse of an active PCP-pinned mapping.
+    /// Checks an exact PEER pin (`remote: Some((dst_ip, dst_port))`) first in
+    /// O(1), then falls back to a MAP pin (`remote: None`) when `allow_map` is
+    /// true (non-`persistent-nat` pools). Joins the PCP lease without altering
     /// its granted PCP expiry deadline.
     pub(super) fn try_reuse_pcp_pin_for_outbound_locked(
         &self,
@@ -868,25 +903,45 @@ impl PortAllocator {
         flow: super::SourceNatFlowKey,
         now_ns: u64,
         holder: super::NatHolder,
+        allow_map: bool,
     ) -> Option<Result<TranslatedTuple, super::super::source::SourceNatFailureReason>> {
-        let pcp_key = PersistentSourceKey {
+        let peer_key = PersistentSourceKey {
+            protocol: flow.protocol,
+            src_ip: flow.src_ip,
+            src_port: flow.src_port,
+            routing_scope: flow.routing_scope,
+            remote: Some((flow.dst_ip, flow.dst_port)),
+        };
+        let map_key = PersistentSourceKey {
             protocol: flow.protocol,
             src_ip: flow.src_ip,
             src_port: flow.src_port,
             routing_scope: flow.routing_scope,
             remote: None,
         };
-        let lease = live.persistent_by_source.get(&pcp_key).copied()?;
-        if !lease.pcp_pinned || lease.revoked || lease.address_only {
-            return None;
+        let candidates: [Option<PersistentSourceKey>; 2] =
+            [Some(peer_key), allow_map.then_some(map_key)];
+        let mut selected: Option<(PersistentSourceKey, PersistentLease)> = None;
+        for cand in candidates.into_iter().flatten() {
+            let Some(lease) = live.persistent_by_source.get(&cand).copied() else {
+                continue;
+            };
+            if !lease.pcp_pinned || lease.revoked || lease.address_only {
+                continue;
+            }
+            let Some(meta) = live.pcp_metadata.get(&cand) else {
+                continue;
+            };
+            if meta.expires_at_ns <= now_ns {
+                continue;
+            }
+            if live.address_only_owns_wire_identity(&flow, lease.translated) {
+                continue;
+            }
+            selected = Some((cand, lease));
+            break;
         }
-        let meta = live.pcp_metadata.get(&pcp_key)?;
-        if meta.expires_at_ns <= now_ns {
-            return None;
-        }
-        if live.address_only_owns_wire_identity(&flow, lease.translated) {
-            return None;
-        }
+        let (pcp_key, lease) = selected?;
         if !self.shared.flows.admit_one(self.shared.max_tracked_flows) {
             self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
             return Some(Err(
@@ -1015,6 +1070,7 @@ mod tests {
                     internal_ip: v4(100, 64, 0, 10),
                     internal_port: 5060,
                     routing_scope: 0,
+                    remote: None,
                     suggested_ip: Some(v4(203, 0, 113, 1)),
                     suggested_port: 40005,
                     prefer_failure: true,
@@ -1040,6 +1096,7 @@ mod tests {
                     internal_ip: v6("2001:db8::1"),
                     internal_port: 5060,
                     routing_scope: 0,
+                    remote: None,
                     suggested_ip: Some(v4(203, 0, 113, 1)),
                     suggested_port: 40006,
                     prefer_failure: true,
@@ -1063,6 +1120,7 @@ mod tests {
                     internal_ip: v4(100, 64, 0, 11),
                     internal_port: 5060,
                     routing_scope: 0,
+                    remote: None,
                     suggested_ip: Some(v4(203, 0, 113, 1)),
                     suggested_port: 40005,
                     prefer_failure: true,
@@ -1101,6 +1159,7 @@ mod tests {
                     internal_ip: v4(100, 64, 0, 12),
                     internal_port: 5061,
                     routing_scope: 0,
+                    remote: None,
                     suggested_ip: Some(v4(203, 0, 113, 1)),
                     suggested_port: 40005,
                     prefer_failure: true,
@@ -1122,6 +1181,7 @@ mod tests {
                     internal_ip: v4(100, 64, 0, 12),
                     internal_port: 5061,
                     routing_scope: 0,
+                    remote: None,
                     suggested_ip: Some(v4(203, 0, 113, 1)),
                     suggested_port: 40005,
                     prefer_failure: true,
@@ -1153,6 +1213,7 @@ mod tests {
                     internal_ip: v4(100, 64, 0, 50),
                     internal_port: 5000,
                     routing_scope: 0,
+                    remote: None,
                     suggested_ip: Some(v4(203, 0, 113, 7)),
                     suggested_port: 40009,
                     prefer_failure: true,
@@ -1233,6 +1294,7 @@ mod tests {
                     internal_ip: v4(100, 64, 1, 20),
                     internal_port: 8443,
                     routing_scope: 0,
+                    remote: None,
                     suggested_ip: Some(v4(203, 0, 113, 5)),
                     suggested_port: 40008,
                     prefer_failure: true,
@@ -1350,6 +1412,7 @@ mod tests {
                     internal_ip: v4(100, 64, 0, 77),
                     internal_port: 6000,
                     routing_scope: 0,
+                    remote: None,
                     suggested_ip: Some(v4(203, 0, 113, 9)),
                     suggested_port: 40011,
                     prefer_failure: true,
@@ -1416,5 +1479,289 @@ mod tests {
         assert_eq!(alloc.clear_persistent_leases(t0 + 4_000), 1);
         assert!(!alloc.has_pcp_pins());
         assert_eq!(alloc.pcp_pinned_count(), 0);
+    }
+
+    #[test]
+    fn pcp_peer_distinct_remotes_and_map_coexist_with_independent_lifecycle_19733() {
+        let alloc = PortAllocator::new(1, 40000, 40020);
+        let pool_v4 = [Ipv4Addr::new(203, 0, 113, 10)];
+        let pool_ips = vec![IpAddr::V4(pool_v4[0])];
+        let sub_ip = v4(100, 64, 2, 10);
+        let remote1 = (v4(198, 51, 100, 11), 443);
+        let remote2 = (v4(198, 51, 100, 22), 8443);
+        let nonce1 = [0x11; 12];
+        let nonce2 = [0x22; 12];
+        let nonce_map = [0x33; 12];
+        let t0 = 10_000_000_000u64;
+
+        let g1 = alloc
+            .pin_pcp_mapping(
+                &pool_ips,
+                &PcpPinRequest {
+                    protocol: 17,
+                    internal_ip: sub_ip,
+                    internal_port: 5060,
+                    routing_scope: 0,
+                    remote: Some(remote1),
+                    suggested_ip: None,
+                    suggested_port: 0,
+                    prefer_failure: false,
+                    lifetime_ns: 300 * 1_000_000_000,
+                    nonce: nonce1,
+                    opcode: 2,
+                    filters: vec![PcpFilter {
+                        remote_ip: remote1.0,
+                        prefix_len: 32,
+                        remote_port: remote1.1,
+                    }],
+                },
+                t0,
+            )
+            .expect("first PEER pin");
+
+        // Second PEER from the SAME internal socket to a DIFFERENT remote with a
+        // DIFFERENT nonce MUST succeed and get an independent external port (#19733).
+        let g2 = alloc
+            .pin_pcp_mapping(
+                &pool_ips,
+                &PcpPinRequest {
+                    protocol: 17,
+                    internal_ip: sub_ip,
+                    internal_port: 5060,
+                    routing_scope: 0,
+                    remote: Some(remote2),
+                    suggested_ip: None,
+                    suggested_port: 0,
+                    prefer_failure: false,
+                    lifetime_ns: 300 * 1_000_000_000,
+                    nonce: nonce2,
+                    opcode: 2,
+                    filters: vec![PcpFilter {
+                        remote_ip: remote2.0,
+                        prefix_len: 32,
+                        remote_port: remote2.1,
+                    }],
+                },
+                t0 + 1,
+            )
+            .expect("second PEER pin to distinct remote must succeed");
+        assert_ne!(g1.translated_port, g2.translated_port);
+
+        // A MAP pin on the same internal socket also coexists independently.
+        let g_map = alloc
+            .pin_pcp_mapping(
+                &pool_ips,
+                &PcpPinRequest {
+                    protocol: 17,
+                    internal_ip: sub_ip,
+                    internal_port: 5060,
+                    routing_scope: 0,
+                    remote: None,
+                    suggested_ip: None,
+                    suggested_port: 0,
+                    prefer_failure: false,
+                    lifetime_ns: 300 * 1_000_000_000,
+                    nonce: nonce_map,
+                    opcode: 1,
+                    filters: vec![],
+                },
+                t0 + 2,
+            )
+            .expect("MAP pin must coexist with PEER pins");
+        assert_ne!(g_map.translated_port, g1.translated_port);
+        assert_ne!(g_map.translated_port, g2.translated_port);
+        assert_eq!(alloc.pcp_pinned_count(), 3);
+
+        // Same-remote renewal is idempotent; wrong nonce for same remote fails AlreadyPinned.
+        let g1_renew = alloc
+            .pin_pcp_mapping(
+                &pool_ips,
+                &PcpPinRequest {
+                    protocol: 17,
+                    internal_ip: sub_ip,
+                    internal_port: 5060,
+                    routing_scope: 0,
+                    remote: Some(remote1),
+                    suggested_ip: Some(g1.translated_ip),
+                    suggested_port: g1.translated_port,
+                    prefer_failure: true,
+                    lifetime_ns: 600 * 1_000_000_000,
+                    nonce: nonce1,
+                    opcode: 2,
+                    filters: vec![PcpFilter {
+                        remote_ip: remote1.0,
+                        prefix_len: 32,
+                        remote_port: remote1.1,
+                    }],
+                },
+                t0 + 3,
+            )
+            .expect("same-remote renewal");
+        assert!(!g1_renew.created);
+        assert_eq!(g1_renew.translated_port, g1.translated_port);
+
+        let wrong_nonce = alloc
+            .pin_pcp_mapping(
+                &pool_ips,
+                &PcpPinRequest {
+                    protocol: 17,
+                    internal_ip: sub_ip,
+                    internal_port: 5060,
+                    routing_scope: 0,
+                    remote: Some(remote1),
+                    suggested_ip: None,
+                    suggested_port: 0,
+                    prefer_failure: false,
+                    lifetime_ns: 300 * 1_000_000_000,
+                    nonce: nonce2,
+                    opcode: 2,
+                    filters: vec![],
+                },
+                t0 + 4,
+            )
+            .unwrap_err();
+        assert_eq!(wrong_nonce, PcpPinError::AlreadyPinned);
+
+        // Outbound reuse picks exact PEER grant for remote1/remote2 and MAP for remote3.
+        let out1 = alloc
+            .allocate_translation(
+                SourceNatFlowKey {
+                    protocol: 17,
+                    src_ip: sub_ip,
+                    src_port: 5060,
+                    dst_ip: remote1.0,
+                    dst_port: remote1.1,
+                    routing_scope: 0,
+                },
+                PoolAddressFamily::V4(&pool_v4),
+                0,
+                false,
+                false,
+                PersistentNatPermit::AnyRemoteHost,
+                0,
+                0,
+                t0 + 5,
+                NatHolder::Worker(0),
+                0,
+            )
+            .expect("outbound to remote1");
+        assert_eq!(out1.port, g1.translated_port);
+
+        let out2 = alloc
+            .allocate_translation(
+                SourceNatFlowKey {
+                    protocol: 17,
+                    src_ip: sub_ip,
+                    src_port: 5060,
+                    dst_ip: remote2.0,
+                    dst_port: remote2.1,
+                    routing_scope: 0,
+                },
+                PoolAddressFamily::V4(&pool_v4),
+                0,
+                false,
+                false,
+                PersistentNatPermit::AnyRemoteHost,
+                0,
+                0,
+                t0 + 6,
+                NatHolder::Worker(0),
+                0,
+            )
+            .expect("outbound to remote2");
+        assert_eq!(out2.port, g2.translated_port);
+
+        let out_other = alloc
+            .allocate_translation(
+                SourceNatFlowKey {
+                    protocol: 17,
+                    src_ip: sub_ip,
+                    src_port: 5060,
+                    dst_ip: v4(198, 51, 100, 99),
+                    dst_port: 9999,
+                    routing_scope: 0,
+                },
+                PoolAddressFamily::V4(&pool_v4),
+                0,
+                false,
+                false,
+                PersistentNatPermit::AnyRemoteHost,
+                0,
+                0,
+                t0 + 7,
+                NatHolder::Worker(0),
+                0,
+            )
+            .expect("outbound to other remote uses MAP");
+        assert_eq!(out_other.port, g_map.translated_port);
+
+        // Inbound lookup admits each peer on its own external port and denies cross-remote.
+        assert!(matches!(
+            alloc.persistent_inbound_lookup(
+                17,
+                g1.translated_ip,
+                g1.translated_port,
+                remote1.0,
+                remote1.1,
+                t0 + 8,
+                "trust",
+                "untrust",
+            ),
+            PersistentInbound::Permitted {
+                internal_port: 5060,
+                ..
+            }
+        ));
+        assert_eq!(
+            alloc.persistent_inbound_lookup(
+                17,
+                g1.translated_ip,
+                g1.translated_port,
+                remote2.0,
+                remote2.1,
+                t0 + 8,
+                "trust",
+                "untrust",
+            ),
+            PersistentInbound::Denied
+        );
+
+        // HA export + standby import preserves all 3 distinct leases including remotes.
+        let exported = alloc.export_pcp_leases(t0 + 10);
+        assert_eq!(exported.len(), 3);
+        let standby = PortAllocator::new(1, 40000, 40020);
+        for rec in &exported {
+            standby
+                .import_pcp_lease(&pool_ips, rec, t0 + 10)
+                .expect("standby import of PEER/MAP lease");
+        }
+        assert_eq!(standby.pcp_pinned_count(), 3);
+
+        // Independent unpin of remote1 on standby leaves remote2 and MAP intact.
+        let key1 = PersistentSourceKey {
+            protocol: 17,
+            src_ip: sub_ip,
+            src_port: 5060,
+            routing_scope: 0,
+            remote: Some(remote1),
+        };
+        assert!(standby.unpin_pcp_mapping(key1, Some(nonce1), t0 + 11));
+        assert_eq!(standby.pcp_pinned_count(), 2);
+        assert!(matches!(
+            standby.persistent_inbound_lookup(
+                17,
+                g2.translated_ip,
+                g2.translated_port,
+                remote2.0,
+                remote2.1,
+                t0 + 12,
+                "trust",
+                "untrust",
+            ),
+            PersistentInbound::Permitted {
+                internal_port: 5060,
+                ..
+            }
+        ));
     }
 }

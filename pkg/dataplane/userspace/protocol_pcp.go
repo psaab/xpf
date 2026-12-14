@@ -14,6 +14,8 @@ type PCPPinControlRequest struct {
 	InternalIP    string           `json:"internal_ip"`
 	InternalPort  uint16           `json:"internal_port"`
 	RoutingScope  uint32           `json:"routing_scope"`
+	RemoteIP      string           `json:"remote_ip,omitempty"`
+	RemotePort    uint16           `json:"remote_port,omitempty"`
 	SuggestedIP   string           `json:"suggested_ip,omitempty"`
 	SuggestedPort uint16           `json:"suggested_port"`
 	PreferFailure bool             `json:"prefer_failure"`
@@ -40,6 +42,8 @@ type PCPUnpinControlRequest struct {
 	InternalIP   string            `json:"internal_ip"`
 	InternalPort uint16            `json:"internal_port"`
 	RoutingScope uint32            `json:"routing_scope"`
+	RemoteIP     string            `json:"remote_ip,omitempty"`
+	RemotePort   uint16            `json:"remote_port,omitempty"`
 	Nonce        *WireFixed12Bytes `json:"nonce,omitempty"`
 }
 
@@ -50,6 +54,8 @@ type PCPSyncWire struct {
 	InternalIP     string           `json:"internal_ip"`
 	InternalPort   uint16           `json:"internal_port"`
 	RoutingScope   uint32           `json:"routing_scope"`
+	RemoteIP       string           `json:"remote_ip,omitempty"`
+	RemotePort     uint16           `json:"remote_port,omitempty"`
 	TranslatedIP   string           `json:"translated_ip"`
 	TranslatedPort uint16           `json:"translated_port"`
 	Nonce          WireFixed12Bytes `json:"nonce"`

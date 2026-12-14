@@ -1559,6 +1559,8 @@
       "pool_name": "pool1",
       "prefer_failure": true,
       "protocol": 17,
+      "remote_ip": "198.51.100.20",
+      "remote_port": 443,
       "routing_scope": 0,
       "suggested_ip": "203.0.113.10",
       "suggested_port": 45000
@@ -1592,6 +1594,8 @@
         "pool_name": "pool1",
         "protocol": 17,
         "remaining_ns": 300000000000,
+        "remote_ip": "198.51.100.20",
+        "remote_port": 443,
         "routing_scope": 0,
         "translated_ip": "203.0.113.10",
         "translated_port": 45000
@@ -1616,6 +1620,8 @@
       ],
       "pool_name": "pool1",
       "protocol": 17,
+      "remote_ip": "198.51.100.20",
+      "remote_port": 443,
       "routing_scope": 0
     },
     "queue": null,
@@ -2091,6 +2097,8 @@
         "pool_name": "pool1",
         "protocol": 17,
         "remaining_ns": 300000000000,
+        "remote_ip": "198.51.100.20",
+        "remote_port": 443,
         "routing_scope": 0,
         "translated_ip": "203.0.113.10",
         "translated_port": 45000
@@ -4587,6 +4595,8 @@
     "pool_name": "pool1",
     "prefer_failure": true,
     "protocol": 17,
+    "remote_ip": "198.51.100.20",
+    "remote_port": 443,
     "routing_scope": 0,
     "suggested_ip": "203.0.113.10",
     "suggested_port": 45000
@@ -4627,6 +4637,8 @@
     "pool_name": "pool1",
     "protocol": 17,
     "remaining_ns": 300000000000,
+    "remote_ip": "198.51.100.20",
+    "remote_port": 443,
     "routing_scope": 0,
     "translated_ip": "203.0.113.10",
     "translated_port": 45000
@@ -4650,6 +4662,8 @@
     ],
     "pool_name": "pool1",
     "protocol": 17,
+    "remote_ip": "198.51.100.20",
+    "remote_port": 443,
     "routing_scope": 0
   },
   "permitted_remote_wire": {

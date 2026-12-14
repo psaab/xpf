@@ -44,7 +44,11 @@ fn pba_multi_block_expansion_quota_and_hold_down_quarantine() {
 
     let mut ports = Vec::new();
     for i in 0..8u64 {
-        let remote = (6, IpAddr::V4(Ipv4Addr::new(198, 51, 100, (i + 1) as u8)), 443);
+        let remote = (
+            6,
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, (i + 1) as u8)),
+            443,
+        );
         match eng.allocate_pba_port(
             sub1,
             0,
@@ -130,9 +134,18 @@ fn pba_multi_block_expansion_quota_and_hold_down_quarantine() {
     assert!(eng.audit_consistency("cgnat").is_empty());
 
     let logs = eng.drain_logs(128);
-    assert!(logs.iter().any(|e| e.kind_enum() == Some(NatLogKind::BlockAlloc)));
-    assert!(logs.iter().any(|e| e.kind_enum() == Some(NatLogKind::BlockFree)));
-    assert!(logs.iter().any(|e| e.kind_enum() == Some(NatLogKind::QuotaExceeded)));
+    assert!(
+        logs.iter()
+            .any(|e| e.kind_enum() == Some(NatLogKind::BlockAlloc))
+    );
+    assert!(
+        logs.iter()
+            .any(|e| e.kind_enum() == Some(NatLogKind::BlockFree))
+    );
+    assert!(
+        logs.iter()
+            .any(|e| e.kind_enum() == Some(NatLogKind::QuotaExceeded))
+    );
 }
 
 #[test]
@@ -160,6 +173,7 @@ fn pba_port_overloading_factor_and_pcp_coexistence() {
                 internal_ip: pcp_sub,
                 internal_port: 5060,
                 routing_scope: 0,
+                remote: None,
                 suggested_ip: Some(IpAddr::V4(v4_ips[0])),
                 suggested_port: 20001,
                 prefer_failure: true,
@@ -239,6 +253,7 @@ fn pba_port_overloading_factor_and_pcp_coexistence() {
             internal_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 8, 8)),
             internal_port: 9000,
             routing_scope: 0,
+            remote: None,
             suggested_ip: Some(IpAddr::V4(v4_ips[0])),
             suggested_port: 20005,
             prefer_failure: true,
@@ -249,7 +264,10 @@ fn pba_port_overloading_factor_and_pcp_coexistence() {
         },
         10_000_000_000,
     );
-    assert!(pcp_invader.is_err(), "PCP must not invade another subscriber's PBA block");
+    assert!(
+        pcp_invader.is_err(),
+        "PCP must not invade another subscriber's PBA block"
+    );
 
     // 5. C2: Release 4 flows so block 1 has 4 ports each with 1 flow to distinct remotes,
     //    then try to overload a flow to the SAME remote as port[0] -> must NEVER collide
@@ -371,7 +389,12 @@ fn pba_dual_stack_ipv6_active_timeout_reload_and_ha_failover() {
     assert_eq!(exported.len(), 2);
     let standby = PortAllocator::new_with_pba_ips(pool_ips.clone(), 1024, 1031, cfg);
     assert_eq!(standby.import_pba_leases(&exported, 42_000_000_000), 2);
-    assert!(standby.audit_consistency("dual-stack").violations.is_empty());
+    assert!(
+        standby
+            .audit_consistency("dual-stack")
+            .violations
+            .is_empty()
+    );
     // R2-3: standby MUST NOT echo HA-imported leases back to the peer!
     assert!(
         standby.export_pba_leases(42_500_000_000).is_empty(),
@@ -413,7 +436,15 @@ fn pba_dual_stack_ipv6_active_timeout_reload_and_ha_failover() {
     assert!(primary.release_flow(f6, t6, 44_000_000_000, NatHolder::Worker(0)));
     assert!(
         primary
-            .lookup_hairpin_target(6, t6.ip, t6.port, IpAddr::V6(Ipv6Addr::LOCALHOST), 12345, 0, 44_000_000_000)
+            .lookup_hairpin_target(
+                6,
+                t6.ip,
+                t6.port,
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+                12345,
+                0,
+                44_000_000_000
+            )
             .is_none(),
         "re-entry must not leak a hairpin reverse index entry after release"
     );
@@ -469,7 +500,10 @@ fn pba_ha_lease_replication_preserves_ownership_hitlessly() {
     let mut reassigned = exported[0].clone();
     reassigned.subscriber_ip = sub2.ip;
     reassigned.generation += 1;
-    assert_eq!(standby.import_leases(&[reassigned.clone()], 7_000_000_000), 1);
+    assert_eq!(
+        standby.import_leases(&[reassigned.clone()], 7_000_000_000),
+        1
+    );
     assert!(standby.audit_consistency("cgnat").is_empty());
     // Stale lower-generation replay for sub1 MUST be rejected!
     assert_eq!(standby.import_leases(&exported, 8_000_000_000), 0);

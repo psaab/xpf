@@ -15,8 +15,8 @@ use super::{
 };
 use rustc_hash::FxHashSet;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::{Arc, RwLockWriteGuard};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, RwLockWriteGuard};
 
 /// RAII write guard for `PortAllocatorLiveState` that drains any deferred PBA
 /// / overloaded-PAT unlink operations AFTER dropping `self.shared.live.write()`,
@@ -95,13 +95,20 @@ impl PortAllocator {
         Self::new_with_pba_ips(pool_ips, port_low, port_high, pba_config)
     }
 
-    /// #19581 C5: check whether an active PCP pin matches `flow` so outbound
-    /// traffic reuses the PCP pin before dynamic PBA allocation.
+    /// #19581 C5 / #19733: check whether an active PCP pin (PEER or MAP) matches
+    /// `flow` so outbound traffic reuses the PCP pin before dynamic PBA allocation.
     pub(super) fn has_active_pcp_pin_for_flow(&self, flow: &SourceNatFlowKey, now_ns: u64) -> bool {
         if !self.has_pcp_pins() {
             return false;
         }
-        let pcp_key = PersistentSourceKey {
+        let peer_key = PersistentSourceKey {
+            protocol: flow.protocol,
+            src_ip: flow.src_ip,
+            src_port: flow.src_port,
+            routing_scope: flow.routing_scope,
+            remote: Some((flow.dst_ip, flow.dst_port)),
+        };
+        let map_key = PersistentSourceKey {
             protocol: flow.protocol,
             src_ip: flow.src_ip,
             src_port: flow.src_port,
@@ -109,9 +116,17 @@ impl PortAllocator {
             remote: None,
         };
         let live = self.read_live();
-        live.persistent_by_source
-            .get(&pcp_key)
-            .is_some_and(|lease| lease.pcp_pinned && !lease.revoked && lease.expires_at_ns > now_ns)
+        [peer_key, map_key].iter().any(|key| {
+            live.persistent_by_source.get(key).is_some_and(|lease| {
+                lease.pcp_pinned
+                    && !lease.revoked
+                    && lease.expires_at_ns > now_ns
+                    && live
+                        .pcp_metadata
+                        .get(key)
+                        .is_some_and(|meta| meta.expires_at_ns > now_ns)
+            })
+        })
     }
 
     /// #19581 C4: defer PBA / overloaded-PAT unlink until `live` and
@@ -334,8 +349,8 @@ impl PortAllocator {
             routing_scope: flow.routing_scope,
         };
         let remote: RemoteEndpoint = (flow.protocol, flow.dst_ip, flow.dst_port);
-        let preferred_port =
-            (flow.src_port >= self.port_low && flow.src_port <= self.port_high).then_some(flow.src_port);
+        let preferred_port = (flow.src_port >= self.port_low && flow.src_port <= self.port_high)
+            .then_some(flow.src_port);
         let mut rejected: FxHashSet<(usize, u16)> = FxHashSet::default();
 
         for attempt in 0..MAX_PBA_CANDIDATE_RETRIES {
@@ -369,7 +384,9 @@ impl PortAllocator {
 
             // C4: Evaluate `excluded` strictly OUTSIDE the PBA shard lock (#19244).
             if excluded.is_some_and(|ex| ex(abs_index, port)) {
-                self.shared.probe_excluded_hit.store(true, Ordering::Relaxed);
+                self.shared
+                    .probe_excluded_hit
+                    .store(true, Ordering::Relaxed);
                 rejected.insert((abs_index, port));
                 self.rollback_pba_unpublished(sub_key, abs_index, port, remote, now_ns);
                 continue;
@@ -390,7 +407,8 @@ impl PortAllocator {
                 let mut live = self.lock_live();
                 let mut shard = self.lock_flow_shard_counted(&flow);
                 if let Some(slot) = shard.map.get_mut(&flow) {
-                    existing_reuse = Some(self.reenter_existing_locked(slot, holder, ReuseCount::Counted));
+                    existing_reuse =
+                        Some(self.reenter_existing_locked(slot, holder, ReuseCount::Counted));
                 } else if live.pat_owns_wire_identity(&flow, translated)
                     || live.address_only_owns_wire_identity(&flow, translated)
                 {
@@ -415,12 +433,7 @@ impl PortAllocator {
                             drop(shard);
                             if self
                                 .try_propagate_carry_mint_locked(
-                                    &mut live,
-                                    flow,
-                                    new_alloc,
-                                    holder,
-                                    None,
-                                    now_ns,
+                                    &mut live, flow, new_alloc, holder, None, now_ns,
                                 )
                                 .is_err()
                             {
@@ -462,7 +475,9 @@ impl PortAllocator {
                 return Err(super::super::source::SourceNatFailureReason::AllocatorExhausted);
             }
             self.record_hairpin_live_entry(&flow, translated);
-            self.shared.allocations_total.fetch_add(1, Ordering::Relaxed);
+            self.shared
+                .allocations_total
+                .fetch_add(1, Ordering::Relaxed);
             return Ok(translated);
         }
 
@@ -482,8 +497,7 @@ impl PortAllocator {
         holder: NatHolder,
         excluded: Option<&dyn Fn(usize, u16) -> bool>,
     ) -> Option<TranslatedTuple> {
-        if self.shared.pba.is_enabled()
-            || self.shared.pba.config().effective_overload_factor() <= 1
+        if self.shared.pba.is_enabled() || self.shared.pba.config().effective_overload_factor() <= 1
         {
             return None;
         }
@@ -508,7 +522,9 @@ impl PortAllocator {
             )?;
             // C4: Check exclusion outside PBA shard lock.
             if excluded.is_some_and(|ex| ex(abs_index, port)) {
-                self.shared.probe_excluded_hit.store(true, Ordering::Relaxed);
+                self.shared
+                    .probe_excluded_hit
+                    .store(true, Ordering::Relaxed);
                 rejected.insert((abs_index, port));
                 self.rollback_overloaded_pat_unpublished(sub_key, abs_index, port, remote);
                 continue;
@@ -549,12 +565,7 @@ impl PortAllocator {
                             drop(shard);
                             if self
                                 .try_propagate_carry_mint_locked(
-                                    &mut live,
-                                    flow,
-                                    new_alloc,
-                                    holder,
-                                    None,
-                                    now_ns,
+                                    &mut live, flow, new_alloc, holder, None, now_ns,
                                 )
                                 .is_err()
                             {
@@ -594,7 +605,9 @@ impl PortAllocator {
                 return None;
             }
             self.record_hairpin_live_entry(&flow, translated);
-            self.shared.allocations_total.fetch_add(1, Ordering::Relaxed);
+            self.shared
+                .allocations_total
+                .fetch_add(1, Ordering::Relaxed);
             return Some(translated);
         }
         None
@@ -607,8 +620,7 @@ impl PortAllocator {
         addr_index: usize,
         port: u16,
     ) {
-        if self.shared.pba.is_enabled()
-            || self.shared.pba.config().effective_overload_factor() <= 1
+        if self.shared.pba.is_enabled() || self.shared.pba.config().effective_overload_factor() <= 1
         {
             return;
         }
@@ -754,11 +766,17 @@ impl PortAllocator {
             violations.push((check, detail));
         }
         let has_overload = self.shared.pba.config().effective_overload_factor() > 1;
-        if !has_overload && !self.shared.pba.is_enabled() && pcp_pins == 0 && live_flows > allocated_ports
+        if !has_overload
+            && !self.shared.pba.is_enabled()
+            && pcp_pins == 0
+            && live_flows > allocated_ports
         {
             violations.push((
                 "allocator-live-exceeds-occupied".to_string(),
-                format!("live_flows={} > occupied_ports={}", live_flows, allocated_ports),
+                format!(
+                    "live_flows={} > occupied_ports={}",
+                    live_flows, allocated_ports
+                ),
             ));
         }
         AllocatorAuditSummary {

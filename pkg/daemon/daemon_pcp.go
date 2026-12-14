@@ -49,6 +49,7 @@ type pcpPinMeta struct {
 	inAddr netip.Addr
 	inPort uint16
 	vrf    uint32
+	remote netip.AddrPort
 	nonce  pcp.Nonce
 }
 
@@ -394,12 +395,22 @@ func (b *daemonPCPBackend) Pin(req pcp.PinReq) (pcp.PinGrant, pcp.PinStatus) {
 	} else if req.ExtAddr.IsValid() && !req.ExtAddr.IsUnspecified() {
 		sugIP = req.ExtAddr.Unmap().String()
 	}
+	var remoteIP string
+	var remotePort uint16
+	var metaRemote netip.AddrPort
+	if req.Opcode == pcp.OpPeer && req.Remote.IsValid() {
+		metaRemote = netip.AddrPortFrom(req.Remote.Addr().Unmap(), req.Remote.Port())
+		remoteIP = metaRemote.Addr().String()
+		remotePort = metaRemote.Port()
+	}
 	resp, err := dp.PCPPin(dpuserspace.PCPPinControlRequest{
 		PoolName:      req.Pool,
 		Protocol:      req.Proto,
 		InternalIP:    req.InAddr.Unmap().String(),
 		InternalPort:  req.InPort,
 		RoutingScope:  req.VRF,
+		RemoteIP:      remoteIP,
+		RemotePort:    remotePort,
 		SuggestedIP:   sugIP,
 		SuggestedPort: req.PreferPort,
 		PreferFailure: req.PreferFailure,
@@ -427,6 +438,7 @@ func (b *daemonPCPBackend) Pin(req pcp.PinReq) (pcp.PinGrant, pcp.PinStatus) {
 		inAddr: req.InAddr.Unmap(),
 		inPort: req.InPort,
 		vrf:    req.VRF,
+		remote: metaRemote,
 		nonce:  req.Nonce,
 	}
 	b.mu.Unlock()
@@ -446,12 +458,22 @@ func (b *daemonPCPBackend) Renew(req pcp.PinRenewReq) pcp.PinStatus {
 	}
 	wantExt := req.Grant.ExtAddr.Unmap()
 	wantPort := req.Grant.ExtPort
+	var remoteIP string
+	var remotePort uint16
+	var metaRemote netip.AddrPort
+	if req.Opcode == pcp.OpPeer && req.Remote.IsValid() {
+		metaRemote = netip.AddrPortFrom(req.Remote.Addr().Unmap(), req.Remote.Port())
+		remoteIP = metaRemote.Addr().String()
+		remotePort = metaRemote.Port()
+	}
 	resp, err := dp.PCPPin(dpuserspace.PCPPinControlRequest{
 		PoolName:      req.Pool,
 		Protocol:      req.Proto,
 		InternalIP:    req.InAddr.Unmap().String(),
 		InternalPort:  req.InPort,
 		RoutingScope:  req.VRF,
+		RemoteIP:      remoteIP,
+		RemotePort:    remotePort,
 		SuggestedIP:   wantExt.String(),
 		SuggestedPort: wantPort,
 		PreferFailure: true,
@@ -474,6 +496,7 @@ func (b *daemonPCPBackend) Renew(req pcp.PinRenewReq) pcp.PinStatus {
 	b.mu.Lock()
 	if meta, ok := b.pinMetaByID[req.Grant.Token[0]]; ok {
 		meta.nonce = req.Nonce
+		meta.remote = metaRemote
 		b.pinMetaByID[req.Grant.Token[0]] = meta
 	}
 	b.mu.Unlock()
@@ -492,12 +515,20 @@ func (b *daemonPCPBackend) Unpin(grant pcp.PinGrant) {
 		return
 	}
 	nonce := dpuserspace.WireFixed12Bytes(meta.nonce)
+	var remoteIP string
+	var remotePort uint16
+	if meta.remote.IsValid() {
+		remoteIP = meta.remote.Addr().Unmap().String()
+		remotePort = meta.remote.Port()
+	}
 	if _, err := dp.PCPUnpin(dpuserspace.PCPUnpinControlRequest{
 		PoolName:     meta.pool,
 		Protocol:     meta.proto,
 		InternalIP:   meta.inAddr.String(),
 		InternalPort: meta.inPort,
 		RoutingScope: meta.vrf,
+		RemoteIP:     remoteIP,
+		RemotePort:   remotePort,
 		Nonce:        &nonce,
 	}); err != nil {
 		slog.Warn("pcp: dataplane unpin failed; retaining metadata for retry",
