@@ -1280,3 +1280,69 @@ fn unresolved_logical_ifindex_never_matches_unrelated_zone_member_19611() {
     assert!(!ts.matches_egress_ifindex_in(&fwd, 12));
     assert!(ts.matches_egress_ifindex_in(&fwd, 77));
 }
+
+#[test]
+fn drain_punt_status_summary_is_peer_count_independent_19620() {
+    let rt = Arc::new(TailscaleRuntime::default());
+    rt.apply_claim(&TailscaleClaimRequest {
+        interface: "ts0".into(),
+        listen_port: 41641,
+        ha_active: true,
+        tailscale_local_privkey_hex: sample_privkey_hex(0xe1).into(),
+        ..Default::default()
+    })
+    .expect("claim");
+
+    let build_peers = |count: u32| -> Vec<TailscalePeerWire> {
+        (1..=count)
+            .map(|i| {
+                let mut pk = [0u8; 32];
+                pk[0..4].copy_from_slice(&i.to_be_bytes());
+                pk[31] = 0x77;
+                let allowed_ips = (0..16u8)
+                    .map(|j| format!("10.{}.{}.{}/32", (i >> 8) & 0xff, i & 0xff, j))
+                    .collect();
+                TailscalePeerWire {
+                    public_key_hex: encode_hex(&pk),
+                    endpoint: format!("198.51.100.{}:41641", (i % 250) + 1),
+                    allowed_ips,
+                    ..Default::default()
+                }
+            })
+            .collect()
+    };
+
+    // 1 peer cardinality
+    rt.sync_peers(&TailscalePeerSyncRequest {
+        interface: "ts0".into(),
+        peers: build_peers(1),
+    })
+    .expect("sync 1");
+    let sum_small = rt.status_summary();
+    assert_eq!(sum_small.peer_count, 1);
+    assert!(sum_small.peers.is_empty());
+    let bytes_small = serde_json::to_vec(&sum_small).expect("serialize small").len();
+
+    // 256 peer cardinality with 16 prefixes each
+    rt.sync_peers(&TailscalePeerSyncRequest {
+        interface: "ts0".into(),
+        peers: build_peers(256),
+    })
+    .expect("sync 256");
+    let sum_large = rt.status_summary();
+    assert_eq!(sum_large.peer_count, 256);
+    assert!(
+        sum_large.peers.is_empty(),
+        "status_summary must not serialize per-peer rows on routine punt drain"
+    );
+    let bytes_large = serde_json::to_vec(&sum_large).expect("serialize large").len();
+    assert!(
+        bytes_large.abs_diff(bytes_small) <= 4,
+        "status_summary serialized size must stay O(1): small={bytes_small} large={bytes_large}"
+    );
+
+    // Explicit full status() still returns all 256 sorted peer rows.
+    let full = rt.status();
+    assert_eq!(full.peer_count, 256);
+    assert_eq!(full.peers.len(), 256);
+}

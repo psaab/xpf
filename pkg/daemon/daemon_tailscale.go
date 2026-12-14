@@ -17,8 +17,9 @@ import (
 )
 
 var (
-	tailscalePuntPollInterval  = 200 * time.Millisecond
-	tailscaleMapSyncInterval   = 5 * time.Second
+	tailscalePuntPollInterval     = 200 * time.Millisecond
+	tailscaleIdlePuntPollInterval = 1 * time.Second
+	tailscaleMapSyncInterval      = 5 * time.Second
 	tailscaleSTUNProbeInterval = 15 * time.Second
 	tailscaleRetryBaseInterval = 1 * time.Second
 	tailscaleRetryMaxInterval  = 30 * time.Second
@@ -331,13 +332,22 @@ func (d *Daemon) ensureTailscaleLoopLocked(ctrl *tailscale.Controller) {
 					probeSTUN()
 				}
 			case <-puntTicker.C:
-				_, _ = ctrl.DrainAndProcessPunts(128)
+				drained, _ := ctrl.DrainAndProcessPunts(128)
 				derpCtx, derpCancel := context.WithTimeout(loopCtx, 2*time.Second)
-				_, _ = ctrl.DrainDERPRelay(derpCtx, 64)
+				derpDrained, _ := ctrl.DrainDERPRelay(derpCtx, 64)
 				derpCancel()
 				pubCtx, pubCancel := context.WithTimeout(loopCtx, 3*time.Second)
 				_ = ctrl.RepublishEndpointsIfChanged(pubCtx)
 				pubCancel()
+				// Throttle idle punt polling to 1/s on the shared helper socket (#19620),
+				// snapping back to active cadence immediately whenever frames are drained.
+				if tailscalePuntPollInterval >= 100*time.Millisecond && tailscaleIdlePuntPollInterval > tailscalePuntPollInterval {
+					if drained == 0 && derpDrained == 0 {
+						puntTicker.Reset(tailscaleIdlePuntPollInterval)
+					} else {
+						puntTicker.Reset(tailscalePuntPollInterval)
+					}
+				}
 			case <-stunTicker.C:
 				if !ctrl.NeedsActiveReconcile() {
 					probeSTUN()

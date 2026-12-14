@@ -166,20 +166,23 @@ func (m *Manager) TailscaleSyncPeers(req TailscalePeerSyncRequest) (*TailscaleSt
 }
 
 // TailscaleDrainPunt drains DISCO/STUN/handshake control packets punted from
-// the AF_XDP Tailscale UDP port claim.
+// the AF_XDP Tailscale UDP port claim without holding m.mu across socket IPC (#19620).
 func (m *Manager) TailscaleDrainPunt(max uint32) ([]TailscalePuntPacketWire, *TailscaleStatusWire, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.proc == nil {
+	if m.proc == nil && m.controlLockedTransportHook == nil {
+		m.mu.Unlock()
 		return nil, nil, errors.New("userspace dataplane helper not running")
 	}
-	resp, err := m.requestDetailedLocked(ControlRequest{
+	sock := m.cfg.ControlSocket
+	m.mu.Unlock()
+
+	resp, err := m.requestDetailedAtSocket(ControlRequest{
 		Type:           "tailscale_drain_punt",
 		SuppressStatus: true,
 		Tailscale: &TailscaleControlRequest{
 			MaxPuntDrain: max,
 		},
-	})
+	}, sock)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -189,17 +192,21 @@ func (m *Manager) TailscaleDrainPunt(max uint32) ([]TailscalePuntPacketWire, *Ta
 	return resp.Tailscale.Punted, resp.Tailscale.Status, nil
 }
 
-// TailscaleStatus queries live Tailscale AF_XDP fast-path status and counters.
+// TailscaleStatus queries live Tailscale AF_XDP fast-path status and counters
+// without holding m.mu across socket IPC (#19620).
 func (m *Manager) TailscaleStatus() (*TailscaleStatusWire, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.proc == nil {
+	if m.proc == nil && m.controlLockedTransportHook == nil {
+		m.mu.Unlock()
 		return nil, errors.New("userspace dataplane helper not running")
 	}
-	resp, err := m.requestDetailedLocked(ControlRequest{
+	sock := m.cfg.ControlSocket
+	m.mu.Unlock()
+
+	resp, err := m.requestDetailedAtSocket(ControlRequest{
 		Type:           "tailscale_status",
 		SuppressStatus: true,
-	})
+	}, sock)
 	if err != nil {
 		return nil, err
 	}

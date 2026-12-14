@@ -1277,25 +1277,41 @@ impl TailscaleRuntime {
     }
 
     pub(crate) fn status(&self) -> TailscaleStatusWire {
+        self.build_status(true)
+    }
+
+    /// Compact O(1) status summary without per-peer iteration, string formatting,
+    /// or sorting — used by routine `tailscale_drain_punt` polls (#19620).
+    pub(crate) fn status_summary(&self) -> TailscaleStatusWire {
+        self.build_status(false)
+    }
+
+    fn build_status(&self, include_peers: bool) -> TailscaleStatusWire {
         let claim_guard = self.claim.load();
-        let engine_guard = self.wg_engine.load();
         let peers_guard = self.peers.load();
-        let mut peers: Vec<TailscalePeerStatusWire> = peers_guard
-            .values()
-            .map(|p| TailscalePeerStatusWire {
-                public_key_hex: encode_hex(&p.pubkey),
-                endpoint: p.endpoint.map(|e| e.to_string()).unwrap_or_default(),
-                allowed_ips: p.allowed_ips.iter().map(ToString::to_string).collect(),
-                derp_region: p.derp_region,
-                has_session: p.has_session
-                    || engine_guard
-                        .as_ref()
-                        .is_some_and(|e| e.peer_has_active_session(&p.pubkey)),
-                rx_packets: p.rx_packets.load(Ordering::Relaxed),
-                tx_packets: p.tx_packets.load(Ordering::Relaxed),
-            })
-            .collect();
-        peers.sort_by(|a, b| a.public_key_hex.cmp(&b.public_key_hex));
+        let peer_count = peers_guard.len() as u32;
+        let peers = if include_peers {
+            let engine_guard = self.wg_engine.load();
+            let mut list: Vec<TailscalePeerStatusWire> = peers_guard
+                .values()
+                .map(|p| TailscalePeerStatusWire {
+                    public_key_hex: encode_hex(&p.pubkey),
+                    endpoint: p.endpoint.map(|e| e.to_string()).unwrap_or_default(),
+                    allowed_ips: p.allowed_ips.iter().map(ToString::to_string).collect(),
+                    derp_region: p.derp_region,
+                    has_session: p.has_session
+                        || engine_guard
+                            .as_ref()
+                            .is_some_and(|e| e.peer_has_active_session(&p.pubkey)),
+                    rx_packets: p.rx_packets.load(Ordering::Relaxed),
+                    tx_packets: p.tx_packets.load(Ordering::Relaxed),
+                })
+                .collect();
+            list.sort_by(|a, b| a.public_key_hex.cmp(&b.public_key_hex));
+            list
+        } else {
+            Vec::new()
+        };
 
         let (
             claimed,
@@ -1342,7 +1358,7 @@ impl TailscaleRuntime {
             ha_active,
             no_transport_checksum,
             derp_bulk_shed,
-            peer_count: peers.len() as u32,
+            peer_count,
             wg_fastpath_rx_packets: self
                 .rx_counters
                 .wg_fastpath_rx_packets

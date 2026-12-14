@@ -2,6 +2,7 @@ package userspace
 
 import (
 	"testing"
+	"time"
 )
 
 func TestTailscaleReplayCacheStripsRawSymmetricKeys(t *testing.T) {
@@ -51,5 +52,57 @@ func TestTailscaleReplayHookPreservedAcrossClaimRelease(t *testing.T) {
 	m.tailscaleReplay.replayHook()
 	if !called {
 		t.Fatal("replayHook did not fire")
+	}
+}
+
+func TestTailscaleDrainPuntReleasesManagerLockDuringIPC19620(t *testing.T) {
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+	m := &Manager{
+		controlLockedTransportHook: func(req ControlRequest) (ControlResponse, error) {
+			if req.Type == "tailscale_drain_punt" {
+				close(inFlight)
+				<-release
+				return ControlResponse{
+					OK: true,
+					Tailscale: &TailscaleControlResponse{
+						Status: &TailscaleStatusWire{
+							Claimed:   true,
+							PeerCount: 100,
+						},
+					},
+				}, nil
+			}
+			return ControlResponse{OK: true}, nil
+		},
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, st, err := m.TailscaleDrainPunt(128)
+		if err == nil && (st == nil || st.PeerCount != 100 || len(st.Peers) != 0) {
+			errCh <- err
+			return
+		}
+		errCh <- err
+	}()
+
+	<-inFlight
+	// While TailscaleDrainPunt is blocked in IPC, acquiring m.mu MUST succeed immediately!
+	lockDone := make(chan struct{})
+	go func() {
+		m.mu.Lock()
+		m.mu.Unlock()
+		close(lockDone)
+	}()
+	select {
+	case <-lockDone:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("TailscaleDrainPunt held Manager.mu across control-socket IPC")
+	}
+	close(release)
+	if err := <-errCh; err != nil {
+		t.Fatalf("TailscaleDrainPunt: %v", err)
 	}
 }

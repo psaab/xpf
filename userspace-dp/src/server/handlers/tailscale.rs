@@ -67,7 +67,9 @@ pub(super) fn drain_punt_off_lock(
 ) {
     let max = req.map(|r| r.max_punt_drain as usize).unwrap_or(256);
     let punted = ts.drain_punted(max);
-    let status = ts.status();
+    // Return O(1) compact counters without serializing/sorting every peer row
+    // on routine idle punt polls; full peer rows are served by status_off_lock (#19620).
+    let status = ts.status_summary();
     response.ok = true;
     response.tailscale = Some(TailscaleControlResponse {
         status: Some(status),

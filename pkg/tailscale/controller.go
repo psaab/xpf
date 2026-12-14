@@ -661,7 +661,14 @@ func (c *Controller) DrainAndProcessPunts(max uint32) (int, error) {
 	}
 	if st != nil {
 		c.mu.Lock()
-		c.lastDPStatus = st
+		// Preserve cached per-peer rows when drain returns a compact O(1) summary (#19620).
+		if len(st.Peers) == 0 && st.PeerCount > 0 && c.lastDPStatus != nil && len(c.lastDPStatus.Peers) > 0 {
+			merged := *st
+			merged.Peers = c.lastDPStatus.Peers
+			c.lastDPStatus = &merged
+		} else {
+			c.lastDPStatus = st
+		}
 		c.mu.Unlock()
 	}
 
