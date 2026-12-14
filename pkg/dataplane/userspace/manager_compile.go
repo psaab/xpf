@@ -552,6 +552,9 @@ func (m *Manager) applyCompiledSnapshot(
 	// it sampled its sections. Re-sample what that update may have moved, before
 	// anything below reads the snapshot.
 	resampled := m.resampleForCompileLocked(snap)
+	if m.lastGeoIP != nil {
+		snap.GeoIP = m.lastGeoIP
+	}
 	// #9824: snap was built outside m.mu, so at apply time its generation can
 	// sit at-or-below what the helper may already hold (H): a partial can have
 	// advanced the counters past it (the tick gate then never opens), a lost

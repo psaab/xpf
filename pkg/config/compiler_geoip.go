@@ -159,10 +159,44 @@ func validateGeoIPDownloadDestinations(g *GeoIPConfig) error {
 	if aDest == "" {
 		aDest = filepath.Join(defaultStateDir, defaultGeoIPFileName(au.Provider, true))
 	}
-	if filepath.Clean(cDest) == filepath.Clean(aDest) {
+	if canonicalGeoIPPath(cDest) == canonicalGeoIPPath(aDest) {
 		return fmt.Errorf("services geoip: country-db and asn-db resolve to the same download destination %q (separate country and ASN downloads must use distinct paths)", filepath.Clean(cDest))
 	}
 	return nil
+}
+
+// canonicalGeoIPPath resolves relative paths and symlinked ancestor
+// directories (even when the target leaf does not yet exist) so aliasing paths
+// for separate country/ASN downloads are detected reliably (#19714).
+func canonicalGeoIPPath(p string) string {
+	if p == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		abs = filepath.Clean(p)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(resolved)
+	}
+	cur := abs
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(abs)
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...))
+		}
+	}
 }
 
 func defaultGeoIPFileName(provider string, asn bool) string {

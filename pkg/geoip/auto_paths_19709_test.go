@@ -123,10 +123,15 @@ func TestAutoUpdateRetainsAndLoadsDefaultStateDirAcrossReapplyRestartAnd304_1970
 	return304 = true
 	mgr4 := NewManager(nil)
 	t.Cleanup(mgr4.Close)
+	cDest, aDest := resolveAutoPaths(autoCfg)
 	mgr4.mu.Lock()
 	mgr4.cfg = autoCfg
 	mgr4.countryETag = `"same"`
+	mgr4.countryETagScope = etagScope{provider: autoCfg.Provider, url: autoCfg.URL, dest: cleanPathOrEmpty(cDest)}
+	mgr4.countryETagStamp = statFileStamp(cDest)
 	mgr4.asnETag = `"same"`
+	mgr4.asnETagScope = etagScope{provider: autoCfg.Provider, url: autoCfg.ASNURL, dest: cleanPathOrEmpty(aDest)}
+	mgr4.asnETagStamp = statFileStamp(aDest)
 	mgr4.mu.Unlock()
 	if err := mgr4.RefreshNow(context.Background()); err != nil {
 		t.Fatalf("304 RefreshNow on unloaded manager: %v", err)

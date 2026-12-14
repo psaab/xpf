@@ -2,6 +2,7 @@ package geoip
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -9,6 +10,13 @@ import (
 	"sync"
 	"time"
 )
+
+// ErrSyncDeferred is returned by a checked dataplane push callback when the
+// snapshot has been queued for replay once the dataplane helper starts, rather
+// than failed. The manager keeps local status healthy while leaving
+// AcknowledgedGeneration behind until the helper actually acknowledges it
+// (#19715).
+var ErrSyncDeferred = errors.New("geoip: dataplane helper not running; sync deferred")
 
 // CountryPrefixEntry is one canonical prefix -> country mapping for dataplane
 // trie compilation.
@@ -72,9 +80,10 @@ type Status struct {
 }
 
 type etagScope struct {
-	provider Provider
-	url      string
-	dest     string
+	provider       Provider
+	url            string
+	dest           string
+	expectedSHA256 string
 }
 
 type fileStamp struct {
@@ -115,16 +124,27 @@ type Manager struct {
 
 	countryETag      string
 	countryETagScope etagScope
+	countryETagStamp fileStamp
 	asnETag          string
 	asnETagScope     etagScope
+	asnETagStamp     fileStamp
 
 	onUpdate    func(*TableSnapshot)
 	onUpdateErr func(*TableSnapshot) error
+	ackQuery    func() uint64
 	ackedGen    uint64
+
+	// dispatchMu serializes snapshot delivery strictly outside mu so an older
+	// goroutine can never dispatch a stale generation after a newer one (#19715).
+	dispatchMu sync.Mutex
 
 	// newTicker is an injectable timer seam for deterministic scheduler tests
 	// (#19708); nil uses time.NewTicker.
 	newTicker func(time.Duration) (<-chan time.Time, func())
+
+	// configMu serializes ApplyConfig and Close strictly outside loopMu and mu
+	// so concurrent config reapplies or shutdown can never leak a loop (#19708).
+	configMu sync.Mutex
 
 	loopMu     sync.Mutex
 	closed     bool
@@ -189,23 +209,60 @@ func (m *Manager) SetOnUpdateChecked(fn func(*TableSnapshot) error) {
 	m.mu.Unlock()
 }
 
-// AcknowledgedGeneration returns the latest TableSnapshot generation
-// acknowledged by the onUpdateChecked callback (or equal to loaded Generation
-// when only an unchecked callback is installed) (#19715).
-func (m *Manager) AcknowledgedGeneration() uint64 {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.ackedGen
+// SetAckQuery installs a read-only query returning the latest GeoIP generation
+// acknowledged by the dataplane helper (e.g. after background replay), so the
+// manager avoids redundant full-table pushes and reports accurate ack state
+// (#19715).
+func (m *Manager) SetAckQuery(fn func() uint64) {
+	m.mu.Lock()
+	m.ackQuery = fn
+	m.mu.Unlock()
 }
 
-func (m *Manager) dispatchSnapshot(snap *TableSnapshot) error {
+// AcknowledgedGeneration returns the latest TableSnapshot generation
+// acknowledged by the onUpdateChecked callback or dataplane ack query (or equal
+// to loaded Generation when only an unchecked callback is installed) (#19715).
+func (m *Manager) AcknowledgedGeneration() uint64 {
+	m.mu.RLock()
+	acked := m.ackedGen
+	ackQuery := m.ackQuery
+	m.mu.RUnlock()
+	if ackQuery != nil {
+		if q := ackQuery(); q > acked {
+			acked = q
+		}
+	}
+	return acked
+}
+
+func (m *Manager) dispatchSnapshot() error {
+	m.dispatchMu.Lock()
+	defer m.dispatchMu.Unlock()
+
+	m.mu.RLock()
+	snap := m.snapshot
+	cbErr := m.onUpdateErr
+	cb := m.onUpdate
+	ackQuery := m.ackQuery
+	acked := m.ackedGen
+	m.mu.RUnlock()
+
 	if snap == nil {
 		return nil
 	}
-	m.mu.RLock()
-	cbErr := m.onUpdateErr
-	cb := m.onUpdate
-	m.mu.RUnlock()
+	if ackQuery != nil {
+		if q := ackQuery(); q > acked {
+			m.mu.Lock()
+			if q > m.ackedGen {
+				m.ackedGen = q
+			}
+			acked = m.ackedGen
+			m.mu.Unlock()
+		}
+	}
+	if snap.Generation > 0 && acked >= snap.Generation {
+		return nil
+	}
 	if cbErr != nil {
 		if err := cbErr(snap); err != nil {
 			return err
@@ -228,11 +285,55 @@ func (m *Manager) dispatchSnapshot(snap *TableSnapshot) error {
 	return nil
 }
 
+func cleanPathOrEmpty(p string) string {
+	if p == "" {
+		return ""
+	}
+	return filepath.Clean(p)
+}
+
+// canonicalGeoIPPath resolves relative paths and symlinked ancestor
+// directories (even when the target leaf does not yet exist) so aliasing paths
+// for separate country/ASN downloads are detected reliably (#19714).
+func canonicalGeoIPPath(p string) string {
+	if p == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		abs = filepath.Clean(p)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(resolved)
+	}
+	cur := abs
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(abs)
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...))
+		}
+	}
+}
+
 // ApplyConfig reconciles the Manager against cfg: loads configured local DB
 // files (preserving last-known-good on error if a DB was already loaded), and
 // starts or stops the auto-update refresh goroutine. No-ops cleanly when GeoIP
 // is unconfigured and already empty, or when already closed.
 func (m *Manager) ApplyConfig(cfg ManagerConfig) error {
+	m.configMu.Lock()
+	defer m.configMu.Unlock()
+
 	sched := scheduleConfigOf(cfg)
 	wantLoop := cfg.AutoUpdate && cfg.Interval > 0
 
@@ -249,17 +350,19 @@ func (m *Manager) ApplyConfig(cfg ManagerConfig) error {
 	}
 
 	newCPath, newAPath := resolveAutoPaths(cfg)
-	newCScope := etagScope{provider: cfg.Provider, url: cfg.URL, dest: newCPath}
-	newAScope := etagScope{provider: cfg.Provider, url: cfg.ASNURL, dest: newAPath}
+	newCScope := etagScope{provider: cfg.Provider, url: cfg.URL, dest: cleanPathOrEmpty(newCPath), expectedSHA256: cfg.ExpectedSHA256}
+	newAScope := etagScope{provider: cfg.Provider, url: cfg.ASNURL, dest: cleanPathOrEmpty(newAPath), expectedSHA256: cfg.ASNSHA256}
 	m.mu.Lock()
 	m.cfg = cfg
 	if m.countryETagScope != newCScope {
 		m.countryETag = ""
 		m.countryETagScope = etagScope{}
+		m.countryETagStamp = fileStamp{}
 	}
 	if m.asnETagScope != newAScope {
 		m.asnETag = ""
 		m.asnETagScope = etagScope{}
+		m.asnETagStamp = fileStamp{}
 	}
 	m.status.Configured = cfg.CountryDBPath != "" || cfg.ASNDBPath != "" || cfg.AutoUpdate
 	m.status.AutoUpdateEnabled = cfg.AutoUpdate
@@ -305,7 +408,7 @@ func (m *Manager) ApplyConfig(cfg ManagerConfig) error {
 		}
 		m.mu.Unlock()
 		if empty != nil {
-			_ = m.dispatchSnapshot(empty)
+			_ = m.dispatchSnapshot()
 		}
 	}
 
@@ -318,6 +421,9 @@ func (m *Manager) ApplyConfig(cfg ManagerConfig) error {
 // Close stops background refresh goroutines and marks the manager closed so no
 // subsequent ApplyConfig can start a new goroutine.
 func (m *Manager) Close() {
+	m.configMu.Lock()
+	defer m.configMu.Unlock()
+
 	m.loopMu.Lock()
 	m.closed = true
 	m.loopActive = false
@@ -403,6 +509,10 @@ func (m *Manager) needsReload() bool {
 // is a no-op. If opening or walking fails, the last-known-good state is
 // preserved untouched.
 func (m *Manager) ReloadFromDisk() error {
+	return m.reloadFromDisk(nil)
+}
+
+func (m *Manager) reloadFromDisk(partialErr error) error {
 	m.mu.RLock()
 	cfg := m.cfg
 	prevCountry := m.country
@@ -422,6 +532,13 @@ func (m *Manager) ReloadFromDisk() error {
 	asnUnchanged := (asnPath == "" && (prevASN == nil || (prevASN == prevCountry && countryUnchanged))) ||
 		(asnPath != "" && prevASN != nil && aStamp.valid && aStamp == prevASNStamp)
 	if countryUnchanged && asnUnchanged {
+		if partialErr != nil {
+			m.mu.Lock()
+			m.status.LastRefresh = time.Now().UTC()
+			m.status.LastRefreshStatus = "partial"
+			m.status.LastError = RedactURL(partialErr.Error())
+			m.mu.Unlock()
+		}
 		return nil
 	}
 
@@ -482,6 +599,19 @@ func (m *Manager) ReloadFromDisk() error {
 		return err
 	}
 
+	m.loopMu.Lock()
+	closed := m.closed
+	m.loopMu.Unlock()
+	if closed {
+		if newASN != nil && newASN != newCountry {
+			_ = newASN.Close()
+		}
+		if newCountry != nil {
+			_ = newCountry.Close()
+		}
+		return nil
+	}
+
 	m.mu.Lock()
 	m.country = newCountry
 	m.asn = newASN
@@ -498,8 +628,16 @@ func (m *Manager) ReloadFromDisk() error {
 	m.status.NetsASNV4 = len(snap.ASNV4)
 	m.status.NetsASNV6 = len(snap.ASNV6)
 	m.status.LastRefresh = time.Now().UTC()
-	m.status.LastRefreshStatus = "ok"
-	m.status.LastError = ""
+	// #19711: write partial status atomically under the same lock BEFORE
+	// synchronous dataplane dispatch so concurrent readers/scrapes never see a
+	// torn "ok" window when a companion product download failed.
+	if partialErr != nil {
+		m.status.LastRefreshStatus = "partial"
+		m.status.LastError = RedactURL(partialErr.Error())
+	} else {
+		m.status.LastRefreshStatus = "ok"
+		m.status.LastError = ""
+	}
 	if newCountry != nil {
 		cm := newCountry.Meta()
 		m.status.CountryDB = &cm
@@ -514,7 +652,21 @@ func (m *Manager) ReloadFromDisk() error {
 	}
 	m.mu.Unlock()
 
-	_ = m.dispatchSnapshot(snap)
+	// #19715: surface real helper push failures while keeping the loaded
+	// snapshot intact; ErrSyncDeferred means the helper is not running yet and
+	// replayPendingGeoIPLocked will deliver it once started.
+	if pushErr := m.dispatchSnapshot(); pushErr != nil && !errors.Is(pushErr, ErrSyncDeferred) {
+		m.mu.Lock()
+		m.status.LastRefresh = time.Now().UTC()
+		m.status.LastRefreshStatus = "partial"
+		if partialErr == nil {
+			m.status.LastError = RedactURL(pushErr.Error())
+		} else {
+			m.status.LastError = RedactURL(fmt.Sprintf("%v; dataplane sync: %v", partialErr, pushErr))
+		}
+		m.mu.Unlock()
+		return pushErr
+	}
 	return nil
 }
 
@@ -525,8 +677,10 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 	cfg := m.cfg
 	cETag := m.countryETag
 	cETagScope := m.countryETagScope
+	cETagStamp := m.countryETagStamp
 	aETag := m.asnETag
 	aETagScope := m.asnETagScope
+	aETagStamp := m.asnETagStamp
 	m.mu.RUnlock()
 
 	if !cfg.AutoUpdate {
@@ -548,18 +702,20 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 	willDownloadCountry := countryDest != "" && (cfg.Provider != ProviderCustom || cfg.URL != "")
 	willDownloadASN := cfg.Provider != ProviderIPinfo && asnDest != "" && (cfg.Provider != ProviderCustom || cfg.ASNURL != "")
 	// #19714: refuse before network/file mutation if two independent downloads
-	// resolve to the same destination path.
-	if willDownloadCountry && willDownloadASN && filepath.Clean(countryDest) == filepath.Clean(asnDest) {
+	// resolve (even via relative paths or symlinks) to the same destination.
+	if willDownloadCountry && willDownloadASN && canonicalGeoIPPath(countryDest) == canonicalGeoIPPath(asnDest) {
 		err := fmt.Errorf("country-db and asn-db resolve to the same download destination %q", filepath.Clean(countryDest))
 		m.recordError(err)
 		return err
 	}
-	cScope := etagScope{provider: cfg.Provider, url: cfg.URL, dest: countryDest}
-	if cETagScope != cScope || !statFileStamp(countryDest).valid {
+	cScope := etagScope{provider: cfg.Provider, url: cfg.URL, dest: cleanPathOrEmpty(countryDest), expectedSHA256: cfg.ExpectedSHA256}
+	cCurStamp := statFileStamp(countryDest)
+	if cETagScope != cScope || !cCurStamp.valid || cCurStamp != cETagStamp {
 		cETag = ""
 	}
-	aScope := etagScope{provider: cfg.Provider, url: cfg.ASNURL, dest: asnDest}
-	if aETagScope != aScope || !statFileStamp(asnDest).valid {
+	aScope := etagScope{provider: cfg.Provider, url: cfg.ASNURL, dest: cleanPathOrEmpty(asnDest), expectedSHA256: cfg.ASNSHA256}
+	aCurStamp := statFileStamp(asnDest)
+	if aETagScope != aScope || !aCurStamp.valid || aCurStamp != aETagStamp {
 		aETag = ""
 	}
 	if willDownloadCountry {
@@ -575,10 +731,19 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 		if err != nil {
 			firstErr = err
 		} else {
+			newStamp := statFileStamp(countryDest)
 			m.mu.Lock()
 			if res.ETag != "" {
 				m.countryETag = res.ETag
 				m.countryETagScope = cScope
+				m.countryETagStamp = newStamp
+			} else {
+				// #19710: HTTP 200 without an ETag (whether bytes changed or
+				// matched) must clear stale cached ETag so future refreshes do
+				// not send an obsolete validator.
+				m.countryETag = ""
+				m.countryETagScope = etagScope{}
+				m.countryETagStamp = fileStamp{}
 			}
 			m.mu.Unlock()
 			if !res.NotModified {
@@ -604,10 +769,16 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 					firstErr = err
 				}
 			} else {
+				newStamp := statFileStamp(asnDest)
 				m.mu.Lock()
 				if res.ETag != "" {
 					m.asnETag = res.ETag
 					m.asnETagScope = aScope
+					m.asnETagStamp = newStamp
+				} else {
+					m.asnETag = ""
+					m.asnETagScope = etagScope{}
+					m.asnETagStamp = fileStamp{}
 				}
 				m.mu.Unlock()
 				if !res.NotModified {
@@ -618,19 +789,11 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 	}
 
 	if changed || m.needsReload() {
-		if err := m.ReloadFromDisk(); err != nil {
+		if err := m.reloadFromDisk(firstErr); err != nil {
+			if firstErr != nil {
+				return firstErr
+			}
 			return err
-		}
-		// #19711: ReloadFromDisk succeeded for the updated dataset, but if the
-		// companion product's download failed, preserve the partial failure in
-		// published status so scheduled refreshes never mask a stale product as
-		// "ok" (and Prometheus xpf_geoip_last_refresh_success reports 0).
-		if firstErr != nil {
-			m.mu.Lock()
-			m.status.LastRefresh = time.Now().UTC()
-			m.status.LastRefreshStatus = "partial"
-			m.status.LastError = RedactURL(firstErr.Error())
-			m.mu.Unlock()
 		}
 	} else if firstErr != nil {
 		m.recordError(firstErr)
@@ -640,11 +803,14 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 		// latest snapshot if the dataplane has not yet acknowledged it.
 		m.mu.RLock()
 		pendingSnap := m.snapshot
-		needsAck := pendingSnap != nil && m.ackedGen < pendingSnap.Generation
 		m.mu.RUnlock()
-		if needsAck {
-			if err := m.dispatchSnapshot(pendingSnap); err != nil {
-				m.recordError(err)
+		if pendingSnap != nil && m.AcknowledgedGeneration() < pendingSnap.Generation {
+			if err := m.dispatchSnapshot(); err != nil && !errors.Is(err, ErrSyncDeferred) {
+				m.mu.Lock()
+				m.status.LastRefresh = time.Now().UTC()
+				m.status.LastRefreshStatus = "partial"
+				m.status.LastError = RedactURL(err.Error())
+				m.mu.Unlock()
 				return err
 			}
 		}
@@ -718,38 +884,54 @@ func (m *Manager) recordError(err error) {
 }
 
 func (m *Manager) startLoop(sched refreshScheduleConfig) {
-	m.loopMu.Lock()
-	defer m.loopMu.Unlock()
-	if m.closed {
+	for {
+		m.loopMu.Lock()
+		if m.closed {
+			m.loopMu.Unlock()
+			return
+		}
+		if m.loopCancel != nil {
+			oldCancel := m.loopCancel
+			oldDone := m.loopDone
+			m.loopActive = false
+			m.loopCancel = nil
+			m.loopDone = nil
+			m.loopMu.Unlock()
+			oldCancel()
+			<-oldDone
+			continue
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		m.loopActive = true
+		m.loopSched = sched
+		m.loopCancel = cancel
+		m.loopDone = done
+		tickerFactory := m.newTicker
+		m.loopMu.Unlock()
+
+		go func() {
+			defer close(done)
+			var ch <-chan time.Time
+			var stop func()
+			if tickerFactory != nil {
+				ch, stop = tickerFactory(sched.Interval)
+			} else {
+				t := time.NewTicker(sched.Interval)
+				ch, stop = t.C, t.Stop
+			}
+			defer stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ch:
+					_ = m.RefreshNow(ctx)
+				}
+			}
+		}()
 		return
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	m.loopActive = true
-	m.loopSched = sched
-	m.loopCancel = cancel
-	m.loopDone = done
-	tickerFactory := m.newTicker
-	go func() {
-		defer close(done)
-		var ch <-chan time.Time
-		var stop func()
-		if tickerFactory != nil {
-			ch, stop = tickerFactory(sched.Interval)
-		} else {
-			t := time.NewTicker(sched.Interval)
-			ch, stop = t.C, t.Stop
-		}
-		defer stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ch:
-				_ = m.RefreshNow(ctx)
-			}
-		}
-	}()
 }
 
 func (m *Manager) stopLoop() {

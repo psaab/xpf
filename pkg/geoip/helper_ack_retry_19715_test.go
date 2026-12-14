@@ -62,23 +62,32 @@ func TestUnchangedRefreshRetriesUnacknowledgedHelperPush_19715(t *testing.T) {
 		Interval:      time.Hour,
 	})
 
-	// 1. Initial download loads locally (gen=1), helper push fails -> ackedGen stays 0.
-	if err := mgr.RefreshNow(context.Background()); err != nil {
-		t.Fatalf("initial RefreshNow: %v", err)
+	// 1. Initial download loads locally (gen=1), helper push fails -> ackedGen stays 0,
+	// status reports partial failure + error while keeping local snapshot intact.
+	if err := mgr.RefreshNow(context.Background()); err == nil {
+		t.Fatalf("expected initial RefreshNow to surface helper push error")
 	}
-	if mgr.Status().Generation != 1 || mgr.AcknowledgedGeneration() != 0 {
-		t.Fatalf("after failed push: gen=%d acked=%d, want 1/0", mgr.Status().Generation, mgr.AcknowledgedGeneration())
+	st := mgr.Status()
+	if st.Generation != 1 || mgr.AcknowledgedGeneration() != 0 {
+		t.Fatalf("after failed push: gen=%d acked=%d, want 1/0", st.Generation, mgr.AcknowledgedGeneration())
+	}
+	if st.LastRefreshStatus != "partial" || st.LastError == "" {
+		t.Fatalf("after failed push: status=%q err=%q, want partial + non-empty error", st.LastRefreshStatus, st.LastError)
 	}
 	if pushCalls != 1 {
 		t.Fatalf("pushCalls = %d, want 1", pushCalls)
 	}
 
-	// 2. Unchanged HTTP 304 refresh retries pushing gen=1 and advances ackedGen to 1.
+	// 2. Unchanged HTTP 304 refresh retries pushing gen=1, advances ackedGen to 1,
+	// and clears the error status to up-to-date.
 	if err := mgr.RefreshNow(context.Background()); err != nil {
 		t.Fatalf("unchanged retry RefreshNow: %v", err)
 	}
 	if mgr.AcknowledgedGeneration() != 1 || pushCalls != 2 {
 		t.Fatalf("after unchanged retry: acked=%d pushCalls=%d, want 1/2", mgr.AcknowledgedGeneration(), pushCalls)
+	}
+	if st := mgr.Status(); st.LastRefreshStatus != "up-to-date" || st.LastError != "" {
+		t.Fatalf("after unchanged retry: status=%q err=%q, want up-to-date + empty", st.LastRefreshStatus, st.LastError)
 	}
 
 	// 3. Subsequent unchanged HTTP 304 refresh does NOT re-push once already acknowledged.

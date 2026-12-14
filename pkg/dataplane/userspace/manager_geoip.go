@@ -84,6 +84,12 @@ func (m *Manager) markGeoIPAckedLocked(gen uint64) {
 		m.geoIPSyncPending = false
 		m.geoIPRetryAttempts = 0
 		m.geoIPNextRetryAt = time.Time{}
+	} else {
+		// A stale snapshot landed while a newer GeoIP generation is desired;
+		// re-arm immediate replay so the helper converges to geoIPDesiredGen (#19715).
+		m.geoIPSyncPending = true
+		m.geoIPRetryAttempts = 0
+		m.geoIPNextRetryAt = time.Time{}
 	}
 }
 
@@ -113,6 +119,11 @@ func (m *Manager) UpdateGeoIP(src *geoip.TableSnapshot) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// #19715: reject out-of-order stale generations so an older concurrent
+	// reload can never overwrite or resurrect a newer GeoIP table.
+	if wire.Generation != 0 && wire.Generation < m.geoIPDesiredGen {
+		return nil
+	}
 	m.lastGeoIP = wire
 	m.geoIPDesiredGen = wire.Generation
 	m.geoIPSyncPending = true
@@ -123,7 +134,7 @@ func (m *Manager) UpdateGeoIP(src *geoip.TableSnapshot) error {
 		m.lastSnapshot.ContentDigest = ""
 	}
 	if m.proc == nil || m.proc.Process == nil {
-		return nil
+		return geoip.ErrSyncDeferred
 	}
 	var status ProcessStatus
 	req := ControlRequest{

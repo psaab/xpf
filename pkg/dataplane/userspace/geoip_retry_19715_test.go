@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/dataplane"
 	"github.com/psaab/xpf/pkg/geoip"
 )
 
@@ -128,5 +130,84 @@ func TestGeoIPUpdateRetryBackoffAndAckConvergence_19715(t *testing.T) {
 	// 7. Verify backoff cap stays bounded at geoIPRetryMaxBackoff (30s).
 	if got := geoIPRetryDelay(20); got != geoIPRetryMaxBackoff {
 		t.Fatalf("geoIPRetryDelay(20) = %v, want %v", got, geoIPRetryMaxBackoff)
+	}
+}
+
+// TestGeoIPStaleCompileRefreshAckRearmAndMonotonicGuard_19715 pins the #19715
+// review findings:
+//  1. applyCompiledSnapshot refreshes snap.GeoIP from m.lastGeoIP under m.mu so
+//     a concurrent UpdateGeoIP(Gen 2) is never overwritten by a stale Compile
+//     that sampled Gen 1 before dropping m.mu.
+//  2. markGeoIPAckedLocked(1) when geoIPDesiredGen==2 re-arms immediate replay
+//     instead of leaving geoIPSyncPending=false permanently.
+//  3. UpdateGeoIP rejects out-of-order stale generations (< geoIPDesiredGen).
+//  4. UpdateGeoIP while helper is not running returns geoip.ErrSyncDeferred and
+//     does not advance geoIPAckedGen.
+func TestGeoIPStaleCompileRefreshAckRearmAndMonotonicGuard_19715(t *testing.T) {
+	// Part 1 & 2: applyCompiledSnapshot refreshes stale snap.GeoIP + markGeoIPAckedLocked re-arms.
+	m := New()
+	gen1 := &GeoIPTableSnapshot{Generation: 1, CountryV4: []GeoIPCountryEntrySnapshot{{Prefix: "1.1.1.0/24", Country: "US"}}}
+	gen2 := &GeoIPTableSnapshot{Generation: 2, CountryV4: []GeoIPCountryEntrySnapshot{{Prefix: "8.8.8.0/24", Country: "US"}}}
+	m.mu.Lock()
+	m.lastGeoIP = gen2
+	m.geoIPDesiredGen = 2
+	m.geoIPAckedGen = 2
+	m.geoIPSyncPending = false
+	m.mu.Unlock()
+
+	staleSnap := &ConfigSnapshot{Generation: 10, GeoIP: gen1}
+	cfg := &config.Config{}
+	_, _ = m.applyCompiledSnapshot(cfg, &dataplane.CompileResult{}, staleSnap, deriveUserspaceConfig(cfg), deriveUserspaceCapabilities(cfg))
+	if staleSnap.GeoIP == nil || staleSnap.GeoIP.Generation != 2 {
+		t.Fatalf("applyCompiledSnapshot kept stale GeoIP %+v, want Gen 2", staleSnap.GeoIP)
+	}
+
+	// If a stale ack (Gen 1) somehow lands while desired is Gen 2, pending MUST re-arm.
+	m.mu.Lock()
+	m.geoIPSyncPending = false
+	m.geoIPRetryAttempts = 5
+	m.geoIPNextRetryAt = time.Now().Add(time.Minute)
+	m.markGeoIPAckedLocked(1)
+	des, ack, pend := m.geoIPDesiredGen, m.geoIPAckedGen, m.geoIPSyncPending
+	attempts := m.geoIPRetryAttempts
+	nextAt := m.geoIPNextRetryAt
+	m.mu.Unlock()
+	if des != 2 || ack != 1 || !pend || attempts != 0 || !nextAt.IsZero() {
+		t.Fatalf("stale ack did not re-arm immediate replay: des=%d ack=%d pend=%v attempts=%d nextAt=%v",
+			des, ack, pend, attempts, nextAt)
+	}
+
+	// Part 3: Out-of-order UpdateGeoIP(Gen 1) after Gen 2 is ignored.
+	var rpcGens []uint64
+	m2 := &Manager{
+		proc: &exec.Cmd{Process: &os.Process{Pid: 4242}},
+		controlRequestHook: func(req ControlRequest, _ *ProcessStatus) error {
+			if req.Type == "update_geoip" && req.GeoIP != nil {
+				rpcGens = append(rpcGens, req.GeoIP.Generation)
+			}
+			return nil
+		},
+	}
+	if err := m2.UpdateGeoIP(&geoip.TableSnapshot{Generation: 2}); err != nil {
+		t.Fatalf("UpdateGeoIP(2): %v", err)
+	}
+	if err := m2.UpdateGeoIP(&geoip.TableSnapshot{Generation: 1}); err != nil {
+		t.Fatalf("UpdateGeoIP(1) stale: %v", err)
+	}
+	if len(rpcGens) != 1 || rpcGens[0] != 2 {
+		t.Fatalf("stale UpdateGeoIP(1) was dispatched: rpcGens=%v, want [2]", rpcGens)
+	}
+	if d, a, p := m2.GeoIPSyncGenerations(); d != 2 || a != 2 || p {
+		t.Fatalf("after stale UpdateGeoIP(1): des=%d ack=%d pend=%v, want 2/2/false", d, a, p)
+	}
+
+	// Part 4: UpdateGeoIP with m.proc == nil returns ErrSyncDeferred without advancing ackedGen.
+	m3 := &Manager{}
+	err := m3.UpdateGeoIP(&geoip.TableSnapshot{Generation: 3})
+	if !errors.Is(err, geoip.ErrSyncDeferred) {
+		t.Fatalf("UpdateGeoIP with nil proc = %v, want ErrSyncDeferred", err)
+	}
+	if d, a, p := m3.GeoIPSyncGenerations(); d != 3 || a != 0 || !p {
+		t.Fatalf("after deferred UpdateGeoIP: des=%d ack=%d pend=%v, want 3/0/true", d, a, p)
 	}
 }

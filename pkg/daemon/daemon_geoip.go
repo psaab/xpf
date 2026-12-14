@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"errors"
 	"log/slog"
 	"net/netip"
 	"path/filepath"
@@ -14,6 +15,10 @@ type geoIPUpdater interface {
 	UpdateGeoIP(*geoip.TableSnapshot) error
 }
 
+type geoIPAckQuerier interface {
+	GeoIPSyncGenerations() (desired, acked uint64, pending bool)
+}
+
 // initGeoIP constructs the daemon-owned GeoIP manager once at boot so CLI and
 // dataplane callbacks hold a stable pointer (#19584).
 func (d *Daemon) initGeoIP() {
@@ -22,20 +27,26 @@ func (d *Daemon) initGeoIP() {
 	}
 	d.geoip = geoip.NewManager(nil)
 	d.geoip.SetOnUpdateChecked(d.pushGeoIPSnapshotErr)
-}
-
-func (d *Daemon) pushGeoIPSnapshot(snap *geoip.TableSnapshot) {
-	_ = d.pushGeoIPSnapshotErr(snap)
+	d.geoip.SetAckQuery(func() uint64 {
+		dp := d.dataplane()
+		if q, ok := dp.(geoIPAckQuerier); ok {
+			_, acked, _ := q.GeoIPSyncGenerations()
+			return acked
+		}
+		return 0
+	})
 }
 
 func (d *Daemon) pushGeoIPSnapshotErr(snap *geoip.TableSnapshot) error {
 	dp := d.dataplane()
 	if dp == nil {
-		return nil
+		return geoip.ErrSyncDeferred
 	}
 	if up, ok := dp.(geoIPUpdater); ok {
 		if err := up.UpdateGeoIP(snap); err != nil {
-			slog.Warn("geoip: failed to push table update to userspace dataplane", "err", err)
+			if !errors.Is(err, geoip.ErrSyncDeferred) {
+				slog.Warn("geoip: failed to push table update to userspace dataplane", "err", err)
+			}
 			return err
 		}
 	}
