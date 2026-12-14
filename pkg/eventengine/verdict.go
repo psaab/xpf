@@ -1,6 +1,9 @@
 package eventengine
 
-import "github.com/psaab/xpf/pkg/rpm"
+import (
+	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/rpm"
+)
 
 // verdict.go — PROBE VERDICT SUPERSESSION (#19381).
 //
@@ -17,6 +20,12 @@ import "github.com/psaab/xpf/pkg/rpm"
 // held or queued remediation's triggering probe verdict was superseded by a
 // newer opposing verdict for the same probe (#19381).
 const staleReasonSupersededVerdict = "superseded_verdict"
+
+// staleReasonMeasurementChanged is the stale-drop reason recorded when a
+// queued or held remediation's triggering RPM test was removed or had its
+// resolved measurement identity (target/port/source/vrf/next-hop/egress)
+// changed before commit (#19756).
+const staleReasonMeasurementChanged = "probe measurement changed"
 
 // maxTrackedProbeVerdicts caps probeVerdictTracker.byProbe so long-lived
 // daemons with churned RPM probe names cannot grow verdict memory
@@ -53,9 +62,10 @@ func (s probeVerdictState) maxSeq() uint64 {
 // currently parked cooldown edge for one (policy, event) direction under
 // e.mu (#19381).
 type parkedDirection struct {
-	owner      string
-	test       string
-	verdictSeq uint64
+	owner               string
+	test                string
+	verdictSeq          uint64
+	measurementIdentity string
 }
 
 // probeVerdictTracker holds the engine-wide monotonic verdict counter and
@@ -174,4 +184,57 @@ func (e *Engine) isActionVerdictSuperseded(a plannedAction) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.isVerdictSupersededLocked(a.event, a.testOwner, a.testName, a.verdictSeq)
+}
+
+// buildProbeMeasurementIdentities computes the resolved RPM measurement
+// identity for every configured (probe, test) pair in cfg (#19756), matching
+// pkg/rpm's probeMeasurementIdentityWith verbatim.
+func buildProbeMeasurementIdentities(cfg *config.Config) map[probeVerdictKey]string {
+	if cfg == nil || cfg.Services.RPM == nil || len(cfg.Services.RPM.Probes) == 0 {
+		return map[probeVerdictKey]string{}
+	}
+	rethMap := cfg.RethToPhysical()
+	tunMap := cfg.TunnelNameMap()
+	out := make(map[probeVerdictKey]string)
+	for probeName, probe := range cfg.Services.RPM.Probes {
+		if probe == nil {
+			continue
+		}
+		for testName, test := range probe.Tests {
+			if test == nil {
+				continue
+			}
+			out[probeVerdictKey{owner: probeName, test: testName}] = rpm.ProbeMeasurementIdentityWith(test, rethMap, cfg, tunMap)
+		}
+	}
+	return out
+}
+
+func isMeasurementStaleMap(identities map[probeVerdictKey]string, owner, test, measID string) bool {
+	if measID == "" {
+		return false
+	}
+	cur, ok := identities[probeVerdictKey{owner: owner, test: test}]
+	return !ok || cur != measID
+}
+
+// isActionMeasurementStaleLocked reports whether an action bound to measID for
+// (owner, test) no longer matches the live configured RPM measurement (#19756).
+// Caller must hold e.mu.
+func (e *Engine) isActionMeasurementStaleLocked(owner, test, measID string) bool {
+	if measID == "" || !e.hasProbeIdentities {
+		return false
+	}
+	return isMeasurementStaleMap(e.probeIdentities, owner, test, measID)
+}
+
+// isActionMeasurementStale reports whether a's bound RPM measurement was
+// changed or removed, acquiring e.mu (#19756).
+func (e *Engine) isActionMeasurementStale(a plannedAction) bool {
+	if a.measurementIdentity == "" {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.isActionMeasurementStaleLocked(a.testOwner, a.testName, a.measurementIdentity)
 }

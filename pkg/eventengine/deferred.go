@@ -222,7 +222,8 @@ func (e *Engine) drainDeferred() {
 				replay := false
 				superseded := false
 				if rt != nil && e.semRev[de.action.policyName] == de.action.semRev {
-					if e.isVerdictSupersededLocked(de.action.event, de.action.testOwner, de.action.testName, de.action.verdictSeq) {
+					if e.isActionMeasurementStaleLocked(de.action.testOwner, de.action.testName, de.action.measurementIdentity) ||
+						e.isVerdictSupersededLocked(de.action.event, de.action.testOwner, de.action.testName, de.action.verdictSeq) {
 						superseded = true
 					} else if pol := e.policyByNameLocked(de.action.policyName); pol != nil {
 						if de.hasMatched {
@@ -247,9 +248,10 @@ func (e *Engine) drainDeferred() {
 						}
 						if cur, ok := rt.pendingLatch[de.evName]; !ok || cur.verdictSeq <= de.action.verdictSeq {
 							rt.pendingLatch[de.evName] = parkedDirection{
-								owner:      de.action.testOwner,
-								test:       de.action.testName,
-								verdictSeq: de.action.verdictSeq,
+								owner:               de.action.testOwner,
+								test:                de.action.testName,
+								verdictSeq:          de.action.verdictSeq,
+								measurementIdentity: de.action.measurementIdentity,
 							}
 						}
 					}
@@ -321,7 +323,8 @@ func (e *Engine) drainBudgetDeferred() bool {
 			purged++
 			continue
 		}
-		if e.isVerdictSupersededLocked(a.event, a.testOwner, a.testName, a.verdictSeq) {
+		if e.isActionMeasurementStaleLocked(a.testOwner, a.testName, a.measurementIdentity) ||
+			e.isVerdictSupersededLocked(a.event, a.testOwner, a.testName, a.verdictSeq) {
 			delete(e.pending.budget, key)
 			e.releaseEdgeLatchLocked(a.policyName, a.event, a.semRev, a.verdictSeq)
 			purged++
@@ -444,7 +447,8 @@ func (e *Engine) deferBudget(a plannedAction) bool {
 		e.mu.Lock()
 		liveRev, live := e.semRev[a.policyName]
 		existingSuperseded := live && existing.semRev == liveRev &&
-			e.isVerdictSupersededLocked(existing.event, existing.testOwner, existing.testName, existing.verdictSeq)
+			(e.isActionMeasurementStaleLocked(existing.testOwner, existing.testName, existing.measurementIdentity) ||
+				e.isVerdictSupersededLocked(existing.event, existing.testOwner, existing.testName, existing.verdictSeq))
 		if !live || a.semRev != liveRev || (existing.semRev == liveRev && !existingSuperseded) {
 			e.mu.Unlock()
 			e.pendingMu.Unlock()

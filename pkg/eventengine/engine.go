@@ -233,7 +233,11 @@ type plannedAction struct {
 	// triggering ping_test_failed or ping_test_completed event at evaluate time
 	// (#19381); 0 for non-verdict events or synthetic actions.
 	verdictSeq uint64
-	ops        []plannedOp
+	// measurementIdentity is the resolved RPM measurement identity of the
+	// triggering (testOwner, testName) at evaluate time (#19756); empty when
+	// the event was not bound to a configured RPM test.
+	measurementIdentity string
+	ops                 []plannedOp
 	// checkTriggerUntilCeiling marks a cooldown replay that must recheck its
 	// trigger-until ceiling under staleReason immediately before commit (#17696).
 	checkTriggerUntilCeiling bool
@@ -255,10 +259,11 @@ type plannedAction struct {
 // HandleEvent can stamp each enqueued action with the revision the worker
 // revalidates against before committing.
 type triggeredPolicy struct {
-	pol        *config.EventPolicy
-	semRev     string
-	order      int
-	verdictSeq uint64
+	pol                 *config.EventPolicy
+	semRev              string
+	order               int
+	verdictSeq          uint64
+	measurementIdentity string
 }
 
 // policyRuntime is the per-policy temporal/cooldown state. It is split from the
@@ -390,6 +395,12 @@ type Engine struct {
 	// verdicts tracks per-probe test-level health verdict sequences under e.mu
 	// and survives Apply reloads (#19381).
 	verdicts probeVerdictTracker
+
+	// probeIdentities maps each currently configured RPM (probe, test) to its
+	// resolved measurement identity (rpm.ProbeMeasurementIdentityWith) under
+	// e.mu (#19756). Populated whenever ApplyWithConfig receives a non-nil cfg.
+	probeIdentities    map[probeVerdictKey]string
+	hasProbeIdentities bool
 
 	counters engineCounters
 
@@ -825,6 +836,29 @@ func (e *Engine) apply(policies []*config.EventPolicy, cfg *config.Config, enfor
 	e.policyOrder = nextPolicyOrder
 	e.regexCache = nextRegexCache
 
+	var nextProbeIdentities map[probeVerdictKey]string
+	if cfg != nil {
+		nextProbeIdentities = buildProbeMeasurementIdentities(cfg)
+		e.probeIdentities = nextProbeIdentities
+		e.hasProbeIdentities = true
+		for _, rt := range nextRuntime {
+			if rt == nil {
+				continue
+			}
+			for evName, pd := range rt.suppressedDirection {
+				if isMeasurementStaleMap(nextProbeIdentities, pd.owner, pd.test, pd.measurementIdentity) {
+					delete(rt.suppressedDirection, evName)
+				}
+			}
+			for evName, pl := range rt.pendingLatch {
+				if isMeasurementStaleMap(nextProbeIdentities, pl.owner, pl.test, pl.measurementIdentity) {
+					rt.onLatched[evName] = false
+					delete(rt.pendingLatch, evName)
+				}
+			}
+		}
+	}
+
 	// #16650: reconcile parked deferred edges against the new live set.
 	// The pending maps are keyed by policy name (cooldown also by event)
 	// with no generation, so predecessor entries can occupy a key across a
@@ -854,13 +888,15 @@ func (e *Engine) apply(policies []*config.EventPolicy, cfg *config.Config, enfor
 		defer e.pendingMu.Unlock()
 		var purged int64
 		for key, de := range e.pending.cooldown {
-			if rev, ok := nextRev[de.action.policyName]; !ok || rev != de.action.semRev {
+			if rev, ok := nextRev[de.action.policyName]; !ok || rev != de.action.semRev ||
+				(nextProbeIdentities != nil && isMeasurementStaleMap(nextProbeIdentities, de.action.testOwner, de.action.testName, de.action.measurementIdentity)) {
 				delete(e.pending.cooldown, key)
 				purged++
 			}
 		}
 		for name, a := range e.pending.budget {
-			if rev, ok := nextRev[name]; !ok || rev != a.semRev {
+			if rev, ok := nextRev[name]; !ok || rev != a.semRev ||
+				(nextProbeIdentities != nil && isMeasurementStaleMap(nextProbeIdentities, a.testOwner, a.testName, a.measurementIdentity)) {
 				delete(e.pending.budget, name)
 				purged++
 			}
@@ -988,15 +1024,16 @@ func (e *Engine) HandleEvent(ev rpm.Event) {
 		// state before committing, plus the triggering-event context (#3754)
 		// for the remediation commit's audit description.
 		if !e.enqueue(plannedAction{
-			policyName:  tp.pol.Name,
-			semRev:      tp.semRev,
-			policyOrder: tp.order,
-			plantClass:  tp.pol.PlantClass,
-			event:       ev.Name,
-			testOwner:   ev.TestOwner,
-			testName:    ev.TestName,
-			verdictSeq:  tp.verdictSeq,
-			ops:         ops,
+			policyName:          tp.pol.Name,
+			semRev:              tp.semRev,
+			policyOrder:         tp.order,
+			plantClass:          tp.pol.PlantClass,
+			event:               ev.Name,
+			testOwner:           ev.TestOwner,
+			testName:            ev.TestName,
+			verdictSeq:          tp.verdictSeq,
+			measurementIdentity: tp.measurementIdentity,
+			ops:                 ops,
 		}) {
 			// fire. evaluateEvent already armed the edge latch for it; leaving
 			// it armed makes withinMatches suppress every later at/above-
@@ -1162,6 +1199,15 @@ func (e *Engine) runAction(a plannedAction) {
 			e.counters.droppedShutdown.Add(1)
 			slog.Info("event-options: remediation abandoned on shutdown (HA publication gate)",
 				"policy", a.policyName)
+			return
+		}
+		if e.isActionMeasurementStale(a) {
+			e.counters.droppedStale.Add(1)
+			e.releaseEdgeLatch(a.policyName, a.event, a.semRev, a.verdictSeq)
+			slog.Info("event-options: remediation dropped (stale queued action)",
+				"policy", a.policyName, "event", a.event,
+				"test-owner", a.testOwner, "test-name", a.testName,
+				"reason", staleReasonMeasurementChanged)
 			return
 		}
 		if e.isActionVerdictSuperseded(a) {
@@ -1670,6 +1716,9 @@ func (e *Engine) staleReason(a plannedAction) string {
 	}
 	if rev != a.semRev {
 		return "policy redefined"
+	}
+	if e.isActionMeasurementStaleLocked(a.testOwner, a.testName, a.measurementIdentity) {
+		return staleReasonMeasurementChanged
 	}
 	if e.isVerdictSupersededLocked(a.event, a.testOwner, a.testName, a.verdictSeq) {
 		return staleReasonSupersededVerdict

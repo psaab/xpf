@@ -153,6 +153,11 @@ type Event struct {
 	Target               string // test target IP/hostname (attributes-match target)
 	RoutingInstance      string // test routing-instance ("" = master) (routing-instance)
 	DestinationInterface string // egress-interface pin (destination-interface)
+	// MeasurementIdentity is the resolved RPM measurement identity
+	// (ProbeMeasurementIdentityWith) of the test that emitted this event
+	// (#19756). Consumers (eventengine) use it to reject queued actions and
+	// in-flight events whose target/path was replaced or removed.
+	MeasurementIdentity string
 }
 
 // EventCallback is called when RPM probes generate events.
@@ -412,6 +417,13 @@ func (m *Manager) fireEvent(name, owner string, test *config.RPMTest) {
 		ev.DestinationInterface = test.DestinationInterface
 	}
 	m.mu.Lock()
+	if test != nil {
+		if r := m.results[routing.ProbeTestKey(owner, test.Name)]; r != nil && r.identity != "" {
+			ev.MeasurementIdentity = r.identity
+		} else {
+			ev.MeasurementIdentity = ProbeMeasurementIdentity(test, m.rethMap, m.cfg)
+		}
+	}
 	fn := m.onEvent
 	if fn == nil {
 		// No event-options callback yet: buffer the event so a first-cycle
@@ -1397,6 +1409,18 @@ func drainProbeBody(body io.Reader) error {
 // POSITION in the pin band. It does not move when a RETH remap changes the
 // resolved interface, and it DOES move when an unrelated test is added earlier
 // in sort order. Both directions are wrong.
+// ProbeMeasurementIdentity renders the RESOLVED measurement a verdict is about
+// (#6561, #19756): everything that determines WHAT is being probed and BY WHICH PATH.
+func ProbeMeasurementIdentity(test *config.RPMTest, rethMap map[string]string, cfg *config.Config) string {
+	return ProbeMeasurementIdentityWith(test, rethMap, cfg, nil)
+}
+
+// ProbeMeasurementIdentityWith is ProbeMeasurementIdentity with a caller-hoisted
+// cfg.TunnelNameMap() so loops stay O(interfaces + tests) (#19339, #19756).
+func ProbeMeasurementIdentityWith(test *config.RPMTest, rethMap map[string]string, cfg *config.Config, tunMap map[string]string) string {
+	return probeMeasurementIdentityWith(test, rethMap, cfg, tunMap)
+}
+
 func probeMeasurementIdentity(test *config.RPMTest, rethMap map[string]string, cfg *config.Config) string {
 	return probeMeasurementIdentityWith(test, rethMap, cfg, nil)
 }
