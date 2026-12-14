@@ -216,6 +216,36 @@ pub(super) fn evaluate_non_pbr_input_filter(
     meter: crate::filter::InputPolicerMeter,
     now_ns: u64,
 ) -> NonPbrInputFilterEval {
+    evaluate_non_pbr_input_filter_with_logical(
+        forwarding,
+        extra,
+        flow,
+        meta,
+        None,
+        ingress_zone_override,
+        routing_eval_follows,
+        meter,
+        now_ns,
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#19727: carries frame-resolved QinQ logical ingress into non-PBR input filter evaluation"
+)]
+fn evaluate_non_pbr_input_filter_with_logical(
+    forwarding: &ForwardingState,
+    extra: TermMatchExtra<'_>,
+    flow: Option<&SessionFlow>,
+    meta: UserspaceDpMeta,
+    logical_ingress_override: Option<i32>,
+    ingress_zone_override: Option<u32>,
+    routing_eval_follows: bool,
+    meter: crate::filter::InputPolicerMeter,
+    now_ns: u64,
+) -> NonPbrInputFilterEval {
     let Some(flow) = flow else {
         return NonPbrInputFilterEval {
             action: crate::filter::FilterAction::Accept,
@@ -223,12 +253,14 @@ pub(super) fn evaluate_non_pbr_input_filter(
             policer_drop: false,
         };
     };
-    let ingress_ifindex = resolve_ingress_logical_ifindex(
-        forwarding,
-        meta.ingress_ifindex as i32,
-        meta.ingress_vlan_id,
-    )
-    .unwrap_or(meta.ingress_ifindex as i32);
+    let ingress_ifindex = logical_ingress_override.unwrap_or_else(|| {
+        resolve_ingress_logical_ifindex(
+            forwarding,
+            meta.ingress_ifindex as i32,
+            meta.ingress_vlan_id,
+        )
+        .unwrap_or(meta.ingress_ifindex as i32)
+    });
     let is_v6 = matches!(flow.dst_ip, IpAddr::V6(_));
     // #2620: pick the counter-ownership policy. `routing_eval_follows` is true
     // on every path whose caller proceeds to
@@ -416,13 +448,29 @@ pub(in crate::afxdp) fn enforce_tunnel_outer_input_filter(
     counters: &mut BatchCounters,
     now_ns: u64,
 ) -> TunnelOuterInputFilterOutcome {
-    let ingress_logical_ifindex = crate::afxdp::forwarding::resolve_ingress_logical_ifindex_with_frame(
-        forwarding,
-        meta.ingress_ifindex as i32,
-        meta.ingress_vlan_id,
-        packet_frame,
-    )
-    .unwrap_or(meta.ingress_ifindex as i32);
+    // #19727: resolve stacked QinQ frames to their synthetic logical unit and
+    // fail closed on unconfigured inner VLANs rather than falling back to the
+    // physical parent.
+    let ingress_logical_ifindex = if let Some(tags) =
+        crate::afxdp::frame::qinq::parse_ethernet_tags(packet_frame)
+        && tags.inner_vlan_id > 0
+    {
+        let Some(logical) = forwarding.parity.resolve_qinq_logical(
+            meta.ingress_ifindex as i32,
+            tags.outer_vlan_id,
+            tags.inner_vlan_id,
+        ) else {
+            return TunnelOuterInputFilterOutcome::Rejected;
+        };
+        logical
+    } else {
+        resolve_ingress_logical_ifindex(
+            forwarding,
+            meta.ingress_ifindex as i32,
+            meta.ingress_vlan_id,
+        )
+        .unwrap_or(meta.ingress_ifindex as i32)
+    };
     let is_v6 = matches!(meta.addr_family as i32, libc::AF_INET6);
     let Some(filter) = crate::filter::interface_input_filter(
         &forwarding.filter_state,
@@ -454,11 +502,12 @@ pub(in crate::afxdp) fn enforce_tunnel_outer_input_filter(
     if flowless || flow.forward_key.protocol == crate::afxdp::PROTO_GRE {
         extra.ports_unknown = true;
     }
-    let input_eval = evaluate_non_pbr_input_filter(
+    let input_eval = evaluate_non_pbr_input_filter_with_logical(
         forwarding,
         extra,
         Some(&flow),
         meta,
+        Some(ingress_logical_ifindex),
         None,
         true,
         crate::filter::InputPolicerMeter::DeferToTxSelection,
@@ -503,10 +552,9 @@ pub(in crate::afxdp) fn enforce_tunnel_outer_input_filter(
     // unconditional non-routing deferral plus this walk's PBR stop left
     // it uncharged, which the #12289 underlay test pins.
     let outer_dst = flow.dst_ip;
-    let local_delivery = crate::afxdp::forwarding::ingress_interface_local_resolution(
+    let local_delivery = crate::afxdp::forwarding::ingress_interface_local_resolution_for_logical(
         forwarding,
-        meta.ingress_ifindex as i32,
-        meta.ingress_vlan_id,
+        ingress_logical_ifindex,
         outer_dst,
     )
     .is_some()

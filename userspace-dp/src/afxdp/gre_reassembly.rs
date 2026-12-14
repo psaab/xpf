@@ -123,6 +123,10 @@ struct FragKey {
     ingress_ifindex: u32,
     vlan: u16,
     vlan_present: u8,
+    // #19727: include stacked QinQ inner C-TAG VID in the reassembly key so
+    // fragments arriving on distinct inner VLANs / VRFs sharing an outer S-VID
+    // can never splice into each other's reassembly entry.
+    inner_vlan: u16,
     upper_protocol: u8,
     // The reassembly pool is per worker and survives forwarding-view
     // adoption. Never splice fragments whose metadata belongs to different
@@ -209,6 +213,8 @@ fn parse_fragment_with_protocol(
             if expected_upper.is_some_and(|want| want != upper_protocol) {
                 return None;
             }
+            let inner_vlan = crate::afxdp::frame::qinq::parse_ethernet_tags(frame)
+                .map_or(0, |t| t.inner_vlan_id);
             Some(FragInfo {
                 key: FragKey {
                     family: meta.addr_family,
@@ -218,6 +224,7 @@ fn parse_fragment_with_protocol(
                     ingress_ifindex: meta.ingress_ifindex,
                     vlan: meta.ingress_vlan_id,
                     vlan_present: meta.ingress_vlan_present,
+                    inner_vlan,
                     upper_protocol,
                     config_generation: meta.config_generation,
                     fib_generation: meta.fib_generation,
@@ -266,6 +273,8 @@ fn parse_fragment_with_protocol(
                         if expected_upper.is_some_and(|want| want != upper_protocol) {
                             return None;
                         }
+                        let inner_vlan = crate::afxdp::frame::qinq::parse_ethernet_tags(frame)
+                            .map_or(0, |t| t.inner_vlan_id);
                         return Some(FragInfo {
                             key: FragKey {
                                 family: meta.addr_family,
@@ -275,6 +284,7 @@ fn parse_fragment_with_protocol(
                                 ingress_ifindex: meta.ingress_ifindex,
                                 vlan: meta.ingress_vlan_id,
                                 vlan_present: meta.ingress_vlan_present,
+                                inner_vlan,
                                 upper_protocol,
                                 config_generation: meta.config_generation,
                                 fib_generation: meta.fib_generation,

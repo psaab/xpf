@@ -56,6 +56,13 @@ func validateStaticNextHopModifierKeys(keys []string, start int, allowPrefMetric
 			} else {
 				i++
 			}
+		case "next-table":
+			// Fused route-level `next-table <target>` tail after next-hop:
+			// stop scanning next-hop modifiers so a target named `weight` is
+			// never mistaken for a WCMP modifier (#19731).
+			return nil
+		case "discard", "reject", "label":
+			return nil
 		default:
 			i++
 		}

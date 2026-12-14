@@ -185,10 +185,11 @@ fn ingress_route_table_override_with_mode(
     let ingress_ifindex = if meta.fabric_ingress_ifindex != 0 {
         meta.fabric_ingress_ifindex as i32
     } else {
-        resolve_ingress_logical_ifindex(
+        resolve_ingress_logical_ifindex_with_frame(
             forwarding,
             meta.ingress_ifindex as i32,
             meta.ingress_vlan_id,
+            frame,
         )
         .unwrap_or(meta.ingress_ifindex as i32)
     };

@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// Regression coverage for #19725 (PR36):
+// Regression coverage for #19725:
 // Single-tag routed units only support IEEE 802.1Q (0x8100) on egress and XDP
 // ingress (single S-TAG 0x88a8/0x9100 frames are fail-closed STAG_DROP /
 // QINQ_DROP per #9888/#10655). Accepting standalone non-0x8100 outer TPIDs

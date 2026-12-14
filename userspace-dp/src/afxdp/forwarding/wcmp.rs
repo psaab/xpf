@@ -23,8 +23,11 @@ pub(in crate::afxdp) const WCMP_MIN_BUCKETS: usize = 256;
 /// Routes requiring more buckets to satisfy the weight-accuracy bound fall back
 /// seamlessly to weighted rendezvous (`WcmpBucketTable::default()`) (#19732).
 pub(in crate::afxdp) const WCMP_MAX_BUCKETS: usize = 4096;
-/// Maximum allowed per-candidate absolute share error in basis points (100 bps = 1.00%).
-const WCMP_MAX_SHARE_ERROR_BPS: u128 = 100;
+/// Maximum allowed Total Variation Distance (TVD) between realized bucket
+/// shares and target weight shares, in basis points (100 bps = 1.00%).
+/// Using TVD instead of L-infinity prevents high-fanout tables from masking
+/// large aggregate distortion across hundreds of lightweight members (#19732).
+const WCMP_MAX_TVD_BPS: u128 = 100;
 
 /// Choose the power-of-2 bucket table size for `num_candidates`.
 #[inline]
@@ -73,18 +76,21 @@ fn wcmp_counts_within_error_bound(total_buckets: usize, weights: &[u32], counts:
         return false;
     }
     let t = total_buckets as u128;
-    let max_weighted_diff = WCMP_MAX_SHARE_ERROR_BPS.saturating_mul(t.saturating_mul(sum));
+    let mut total_abs_diff = 0u128;
     for (&count, &raw_w) in counts.iter().zip(weights.iter()) {
         if count == 0 {
             return false;
         }
         let lhs = (count as u128).saturating_mul(sum);
         let rhs = u128::from(raw_w.max(1)).saturating_mul(t);
-        if lhs.abs_diff(rhs).saturating_mul(10_000) > max_weighted_diff {
-            return false;
-        }
+        total_abs_diff = total_abs_diff.saturating_add(lhs.abs_diff(rhs));
     }
-    true
+    // TVD = total_abs_diff / (2 * t * sum) <= WCMP_MAX_TVD_BPS / 10_000.
+    total_abs_diff.saturating_mul(10_000)
+        <= 2u128
+            .saturating_mul(WCMP_MAX_TVD_BPS)
+            .saturating_mul(t)
+            .saturating_mul(sum)
 }
 
 /// Apportion `total_buckets` across `weights` using Hamilton / largest-remainder
@@ -163,12 +169,16 @@ pub(in crate::afxdp) fn build_wcmp_buckets<T>(
     ordered.sort_unstable_by_key(|&(id, idx, _)| (id, idx));
 
     let weights: Vec<u32> = ordered.iter().map(|&(_, _, w)| w).collect();
-    let Some(table_size) = wcmp_table_size_for_weights(&weights) else {
+    let Some(mut table_size) = wcmp_table_size_for_weights(&weights) else {
         return WcmpBucketTable::default();
     };
-    let counts = wcmp_bucket_counts(table_size, &weights);
-    if !wcmp_counts_within_error_bound(table_size, &weights, &counts) {
-        return WcmpBucketTable::default();
+    let mut counts = wcmp_bucket_counts(table_size, &weights);
+    while !wcmp_counts_within_error_bound(table_size, &weights, &counts) {
+        if table_size >= WCMP_MAX_BUCKETS {
+            return WcmpBucketTable::default();
+        }
+        table_size <<= 1;
+        counts = wcmp_bucket_counts(table_size, &weights);
     }
 
     let mut buckets = Vec::with_capacity(table_size);

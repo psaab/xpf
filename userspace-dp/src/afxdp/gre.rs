@@ -628,8 +628,16 @@ fn note_gre_pt_nibble_mismatch(
     let Some((outer_src, outer_dst)) = parse_outer_addresses(frame, meta) else {
         return;
     };
-    if match_tunnel_endpoint(forwarding, frame, outer_src, outer_dst, key, key_present, meta)
-        .is_none()
+    if match_tunnel_endpoint(
+        forwarding,
+        frame,
+        outer_src,
+        outer_dst,
+        key,
+        key_present,
+        meta,
+    )
+    .is_none()
     {
         return;
     }
@@ -1636,8 +1644,15 @@ pub(super) fn try_native_gre_decap_from_frame_with_guards(
     let inner_packet = &inner_packet[..inner_len];
 
     let (outer_src, outer_dst) = parse_outer_addresses(frame, meta)?;
-    let endpoint =
-        match_tunnel_endpoint(forwarding, frame, outer_src, outer_dst, key, key_present, meta)?;
+    let endpoint = match_tunnel_endpoint(
+        forwarding,
+        frame,
+        outer_src,
+        outer_dst,
+        key,
+        key_present,
+        meta,
+    )?;
     let (protocol, rel_l4_offset, payload_offset) =
         parse_inner_protocol_and_offsets(inner_packet, inner_family)?;
     if !outer_input_filter_allows(frame, meta) {

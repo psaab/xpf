@@ -72,6 +72,27 @@ pub(in crate::afxdp) fn prerouting_ingress_scope(
         forwarding,
         physical_ifindex,
         ingress_vlan_id,
+        None,
+        zone_override,
+        fabric_ingress_scope_ifindex,
+        false,
+    )
+}
+
+#[inline]
+pub(in crate::afxdp) fn prerouting_ingress_scope_with_logical(
+    forwarding: &ForwardingState,
+    physical_ifindex: i32,
+    ingress_vlan_id: u16,
+    logical_override: Option<i32>,
+    zone_override: Option<u32>,
+    fabric_ingress_scope_ifindex: Option<i32>,
+) -> PreroutingIngressScope<'_> {
+    prerouting_ingress_scope_provenance(
+        forwarding,
+        physical_ifindex,
+        ingress_vlan_id,
+        logical_override,
         zone_override,
         fabric_ingress_scope_ifindex,
         false,
@@ -99,6 +120,25 @@ pub(in crate::afxdp) fn prerouting_ingress_scope_ambiguous(
         ingress_vlan_id,
         None,
         None,
+        None,
+        true,
+    )
+}
+
+#[inline]
+pub(in crate::afxdp) fn prerouting_ingress_scope_ambiguous_with_logical(
+    forwarding: &ForwardingState,
+    physical_ifindex: i32,
+    ingress_vlan_id: u16,
+    logical_override: Option<i32>,
+) -> PreroutingIngressScope<'_> {
+    prerouting_ingress_scope_provenance(
+        forwarding,
+        physical_ifindex,
+        ingress_vlan_id,
+        logical_override,
+        None,
+        None,
         true,
     )
 }
@@ -108,18 +148,24 @@ fn prerouting_ingress_scope_provenance(
     forwarding: &ForwardingState,
     physical_ifindex: i32,
     ingress_vlan_id: u16,
+    logical_override: Option<i32>,
     zone_override: Option<u32>,
     fabric_ingress_scope_ifindex: Option<i32>,
     ambiguous_provenance: bool,
 ) -> PreroutingIngressScope<'_> {
-    let logical_ifindex =
-        resolve_ingress_logical_ifindex(forwarding, physical_ifindex, ingress_vlan_id)
-            .unwrap_or(physical_ifindex);
-    let unknown_vlan = crate::afxdp::forwarding::unknown_ingress_vlan(
-        forwarding,
-        physical_ifindex,
-        ingress_vlan_id,
-    );
+    let (logical_ifindex, unknown_vlan) = if let Some(logical) = logical_override {
+        (logical, false)
+    } else {
+        (
+            resolve_ingress_logical_ifindex(forwarding, physical_ifindex, ingress_vlan_id)
+                .unwrap_or(physical_ifindex),
+            crate::afxdp::forwarding::unknown_ingress_vlan(
+                forwarding,
+                physical_ifindex,
+                ingress_vlan_id,
+            ),
+        )
+    };
     // #10313/#10656: preserve physical parent/unit config identity for
     // interface/RI scope, but don't let any fallback zone answer an unknown
     // VID. A fabric-encoded override remains authoritative; only the local

@@ -682,6 +682,7 @@ use nat_exception::record_source_nat_failure;
 use prerouting_dnat::{PreroutingDnatVerdict, prerouting_dnat_verdict};
 use prerouting_scope::{
     PreroutingIngressScope, prerouting_ingress_scope, prerouting_ingress_scope_ambiguous,
+    prerouting_ingress_scope_ambiguous_with_logical, prerouting_ingress_scope_with_logical,
 };
 pub(in crate::afxdp) use prerouting_dnat::PreroutingDnatVerdict as PreroutingDnatVerdictForStage11;
 pub(in crate::afxdp) use prerouting_dnat::prerouting_dnat_verdict_peek as prerouting_dnat_verdict_peek_for_poll_stages;
@@ -2004,6 +2005,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     desc,
                     packet_frame,
                     meta,
+                    qinq_logical_override,
                     !is_injected && owned_packet_frame.is_none() && !absent_fabric_ingress_suspect,
                     now_ns,
                     &mut binding.last_learned_neighbor,
@@ -5837,16 +5839,18 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // constrained match. Claimed zone never granted.
                         let ambiguous_provenance = ambiguous_zone.is_some();
                         let prerouting_scope = if ambiguous_provenance {
-                            prerouting_ingress_scope_ambiguous(
+                            prerouting_ingress_scope_ambiguous_with_logical(
                                 worker_ctx.forwarding,
                                 meta.ingress_ifindex as i32,
                                 meta.ingress_vlan_id,
+                                qinq_logical_override,
                             )
                         } else {
-                            prerouting_ingress_scope(
+                            prerouting_ingress_scope_with_logical(
                                 worker_ctx.forwarding,
                                 meta.ingress_ifindex as i32,
                                 meta.ingress_vlan_id,
+                                qinq_logical_override,
                                 ingress_zone_override,
                                 ingress_nat_scope_ifindex,
                             )

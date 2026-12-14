@@ -2,6 +2,7 @@ package userspace
 
 import (
 	"math"
+	"math/big"
 	"net/netip"
 	"sort"
 	"strings"
@@ -10,6 +11,12 @@ import (
 	"github.com/psaab/xpf/pkg/routing"
 	"github.com/vishvananda/netlink"
 )
+
+// addLearnedRouteSnapshots keeps the 3-argument test/internal signature while
+// delegating to the recursive-WCMP-aware implementation in routes.go (#19730).
+func addLearnedRouteSnapshots(cfg *config.Config, existing []RouteSnapshot, addSnapshot func(RouteSnapshot)) (bool, map[int]int, error) {
+	return addLearnedRouteSnapshotsWithRecursiveWCMP(cfg, existing, nil, addSnapshot)
+}
 
 // buildStaticTierNextHopsAndWeights encodes a single static-route tier's
 // next-hops and optional WCMP weights for RouteSnapshot (#19587).
@@ -44,11 +51,14 @@ func buildStaticTierNextHopsAndWeights(
 
 // skippedRecursiveStaticWCMP records an all-recursive bare-gateway static route
 // that buildRouteSnapshots withheld so FRR's resolved kernel copy fills the
-// gap (#11317), carrying authored WCMP tiers so addLearnedRouteSnapshots can
-// re-associate configured weights with each resolved leg (#19730).
+// gap (#11317), carrying authored tiers in preference/metric order so
+// addLearnedRouteSnapshots can re-associate configured weights with each
+// resolved leg (#19730).
 type skippedRecursiveStaticWCMP struct {
 	tiers []config.StaticRouteNextHopTier
 }
+
+type recursiveLPMSnapshotCache map[routeSnapshotTableFamily][]recursiveLPMEntry
 
 func staticTierHasNonDefaultWeight(tier config.StaticRouteNextHopTier) bool {
 	if len(tier.NextHops) < 2 {
@@ -92,6 +102,30 @@ func recordSkippedRecursiveWCMP(
 	(*dst)[key] = append((*dst)[key], skippedRecursiveStaticWCMP{tiers: tiers})
 }
 
+func resolveLearnedStaticRouteWeights(
+	cfg *config.Config,
+	table, family, dest, key string,
+	lr routing.LearnedRoute,
+	skippedRecursiveWCMP map[string][]skippedRecursiveStaticWCMP,
+	cache *recursiveLPMSnapshotCache,
+	existing []RouteSnapshot,
+	sorted []routing.LearnedRoute,
+	instByTableID map[int]string,
+) []uint32 {
+	weights := nonDefaultRouteWeights(lr.NextHopWeights)
+	if len(skippedRecursiveWCMP) > 0 && lr.Protocol == "static" &&
+		!lr.Discard && !lr.Reject && len(lr.NextHops) > 1 {
+		if candidates := skippedRecursiveWCMP[key]; len(candidates) > 0 {
+			if joined := joinRecursiveStaticWCMPWeights(
+				cfg, table, family, dest, lr.NextHops, candidates, cache, existing, sorted, instByTableID,
+			); len(joined) == len(lr.NextHops) {
+				weights = nonDefaultRouteWeights(joined)
+			}
+		}
+	}
+	return weights
+}
+
 type recursiveLPMEntry struct {
 	prefix     netip.Prefix
 	preference int
@@ -112,13 +146,19 @@ func splitSnapshotNextHop(raw string) (addr netip.Addr, ifName string) {
 	return addr, ifName
 }
 
-func buildRecursiveLPMTable(
-	table, family, skipDest string,
+func getOrBuildRecursiveLPMTable(
+	cache *recursiveLPMSnapshotCache,
+	table, family string,
 	existing []RouteSnapshot,
 	learned []routing.LearnedRoute,
 	instByTableID map[int]string,
 ) []recursiveLPMEntry {
-	skipPrefix, _ := netip.ParsePrefix(skipDest)
+	tf := routeSnapshotTableFamily{table: table, family: family}
+	if cache != nil && *cache != nil {
+		if cached, ok := (*cache)[tf]; ok {
+			return cached
+		}
+	}
 	var entries []recursiveLPMEntry
 	for _, snap := range existing {
 		if snap.Table != table || snap.Family != family ||
@@ -129,12 +169,8 @@ func buildRecursiveLPMTable(
 		if err != nil {
 			continue
 		}
-		pfx = pfx.Masked()
-		if skipPrefix.IsValid() && pfx == skipPrefix.Masked() {
-			continue
-		}
 		entries = append(entries, recursiveLPMEntry{
-			prefix:     pfx,
+			prefix:     pfx.Masked(),
 			preference: snap.Preference,
 			nextHops:   snap.NextHops,
 		})
@@ -162,32 +198,36 @@ func buildRecursiveLPMTable(
 		if err != nil {
 			continue
 		}
-		pfx = pfx.Masked()
-		if skipPrefix.IsValid() && pfx == skipPrefix.Masked() {
-			continue
-		}
 		pref := routing.LearnedRouteImportPreference
 		if dist, ok := learnedRouteProtocolDistance(lr.Protocol); ok {
 			pref = dist
 		}
 		entries = append(entries, recursiveLPMEntry{
-			prefix:     pfx,
+			prefix:     pfx.Masked(),
 			preference: pref,
 			nextHops:   lr.NextHops,
 		})
 	}
-	sort.Slice(entries, func(i, j int) bool {
+	sort.SliceStable(entries, func(i, j int) bool {
 		if entries[i].prefix.Bits() != entries[j].prefix.Bits() {
 			return entries[i].prefix.Bits() > entries[j].prefix.Bits()
 		}
-		// Connected routes (empty NextHops) outrank static/learned routes at the same prefix.
 		iConn := len(entries[i].nextHops) == 0
 		jConn := len(entries[j].nextHops) == 0
 		if iConn != jConn {
 			return iConn
 		}
-		return entries[i].preference < entries[j].preference
+		if entries[i].preference != entries[j].preference {
+			return entries[i].preference < entries[j].preference
+		}
+		return entries[i].prefix.String() < entries[j].prefix.String()
 	})
+	if cache != nil {
+		if *cache == nil {
+			*cache = make(recursiveLPMSnapshotCache)
+		}
+		(*cache)[tf] = entries
+	}
 	return entries
 }
 
@@ -222,7 +262,7 @@ func resolveRecursiveGatewayLegs(
 	if matched == nil || len(matched.nextHops) == 0 {
 		return nil
 	}
-	nextVisited := append(visited, matched.prefix)
+	nextVisited := append(visited[:len(visited):len(visited)], matched.prefix)
 	seenLeg := make(map[string]struct{}, len(matched.nextHops))
 	var out []string
 	addLeg := func(leg string) {
@@ -252,35 +292,76 @@ func resolveRecursiveGatewayLegs(
 	return out
 }
 
-func uint64GCD(a, b uint64) uint64 {
-	for b != 0 {
-		a, b = b, a%b
+func bigLCM(a, b *big.Int) *big.Int {
+	if a.Sign() == 0 || b.Sign() == 0 {
+		return big.NewInt(0)
 	}
-	return a
+	g := new(big.Int).GCD(nil, nil, a, b)
+	q := new(big.Int).Quo(a, g)
+	return q.Mul(q, b)
 }
 
-func uint64LCM(a, b uint64) uint64 {
-	if a == 0 || b == 0 {
-		return 0
+// reduceAndScaleBigWeights reduces positive big.Int weights by their GCD and,
+// if the largest reduced weight exceeds math.MaxUint32, proportionally scales
+// every leg down into [1..math.MaxUint32] rather than independently clamping
+// each leg (which would flatten unequal ratios to 1:1) (#19730).
+func reduceAndScaleBigWeights(raw []*big.Int) []uint32 {
+	if len(raw) == 0 {
+		return nil
 	}
-	g := uint64GCD(a, b)
-	q := a / g
-	if q > math.MaxUint64/b {
-		return a
+	var g *big.Int
+	for _, w := range raw {
+		if w == nil || w.Sign() <= 0 {
+			return nil
+		}
+		if g == nil {
+			g = new(big.Int).Set(w)
+		} else {
+			g.GCD(nil, nil, g, w)
+		}
 	}
-	return q * b
+	reduced := make([]*big.Int, len(raw))
+	maxW := big.NewInt(0)
+	for i, w := range raw {
+		r := new(big.Int).Quo(w, g)
+		reduced[i] = r
+		if r.Cmp(maxW) > 0 {
+			maxW = r
+		}
+	}
+	maxU32 := big.NewInt(math.MaxUint32)
+	out := make([]uint32, len(reduced))
+	if maxW.Cmp(maxU32) <= 0 {
+		for i, r := range reduced {
+			out[i] = uint32(r.Uint64())
+		}
+		return out
+	}
+	for i, r := range reduced {
+		scaled := new(big.Int).Mul(r, maxU32)
+		scaled.Quo(scaled, maxW)
+		if scaled.Sign() <= 0 {
+			out[i] = 1
+		} else {
+			out[i] = uint32(scaled.Uint64())
+		}
+	}
+	return out
 }
 
 // joinRecursiveStaticWCMPWeights maps authored static WCMP weights from a
 // skipped all-recursive static route onto FRR's kernel-resolved multipath legs
 // by resolving each configured bare gateway through the same table's transit
-// routes (#19730). Returns nil when no tier cleanly accounts for all kernel
-// legs so the caller falls back to the kernel's own weights.
+// routes (#19730). Tiers are evaluated in preference/metric order without
+// pre-skipping equal-cost tiers: if the highest-priority matching tier is
+// equal-cost, returns nil immediately so lower-preference backup weights never
+// overwrite an active equal-cost primary tier.
 func joinRecursiveStaticWCMPWeights(
 	cfg *config.Config,
 	table, family, dest string,
 	kernelNextHops []string,
 	candidates []skippedRecursiveStaticWCMP,
+	cache *recursiveLPMSnapshotCache,
 	existing []RouteSnapshot,
 	learned []routing.LearnedRoute,
 	instByTableID map[int]string,
@@ -288,9 +369,13 @@ func joinRecursiveStaticWCMPWeights(
 	if len(kernelNextHops) < 2 || len(candidates) == 0 {
 		return nil
 	}
-	lpm := buildRecursiveLPMTable(table, family, dest, existing, learned, instByTableID)
+	lpm := getOrBuildRecursiveLPMTable(cache, table, family, existing, learned, instByTableID)
 	if len(lpm) == 0 {
 		return nil
+	}
+	var initialVisited []netip.Prefix
+	if skipPrefix, err := netip.ParsePrefix(dest); err == nil {
+		initialVisited = []netip.Prefix{skipPrefix.Masked()}
 	}
 	normIf := func(ifName string) string {
 		if ifName == "" || cfg == nil {
@@ -307,13 +392,24 @@ func joinRecursiveStaticWCMPWeights(
 		ifName string
 	}
 
+	// Count distinct interfaces per gateway IP across kernelNextHops so
+	// address-only transit weights combine cleanly when unambiguous.
+	addrIfaces := make(map[netip.Addr]map[string]struct{}, len(kernelNextHops))
+	for _, knh := range kernelNextHops {
+		addr, ifName := splitSnapshotNextHop(knh)
+		if !addr.IsValid() {
+			continue
+		}
+		if addrIfaces[addr] == nil {
+			addrIfaces[addr] = make(map[string]struct{}, 1)
+		}
+		addrIfaces[addr][normIf(ifName)] = struct{}{}
+	}
+
 	for _, cand := range candidates {
 		for _, tier := range cand.tiers {
-			if !staticTierHasNonDefaultWeight(tier) {
-				continue
-			}
 			resolvedPerNH := make([][]string, len(tier.NextHops))
-			scale := uint64(1)
+			scale := big.NewInt(1)
 			for i, nh := range tier.NextHops {
 				if nh.Address == "" {
 					continue
@@ -322,75 +418,80 @@ func joinRecursiveStaticWCMPWeights(
 				if err != nil {
 					continue
 				}
-				legs := resolveRecursiveGatewayLegs(gw.Unmap(), lpm, nil, 0)
+				legs := resolveRecursiveGatewayLegs(gw.Unmap(), lpm, initialVisited, 0)
 				if len(legs) == 0 {
 					continue
 				}
 				resolvedPerNH[i] = legs
-				scale = uint64LCM(scale, uint64(len(legs)))
+				scale = bigLCM(scale, big.NewInt(int64(len(legs))))
 			}
-			exactWeights := make(map[exactLegKey]uint64)
-			addrOnlyWeights := make(map[netip.Addr]uint64)
+			exactWeights := make(map[exactLegKey]*big.Int)
+			addrOnlyWeights := make(map[netip.Addr]*big.Int)
 			for i, nh := range tier.NextHops {
 				legs := resolvedPerNH[i]
 				if len(legs) == 0 {
 					continue
 				}
-				w := uint64(1)
+				w := int64(1)
 				if nh.Weight > 1 {
-					w = uint64(nh.Weight)
+					w = int64(nh.Weight)
 				}
-				share := w * (scale / uint64(len(legs)))
+				share := new(big.Int).Quo(scale, big.NewInt(int64(len(legs))))
+				share.Mul(share, big.NewInt(w))
 				for _, leg := range legs {
 					addr, ifName := splitSnapshotNextHop(leg)
 					if !addr.IsValid() && ifName == "" {
 						continue
 					}
 					if ifName != "" {
-						exactWeights[exactLegKey{addr: addr, ifName: normIf(ifName)}] += share
+						ek := exactLegKey{addr: addr, ifName: normIf(ifName)}
+						if exactWeights[ek] == nil {
+							exactWeights[ek] = new(big.Int)
+						}
+						exactWeights[ek].Add(exactWeights[ek], share)
 					} else if addr.IsValid() {
-						addrOnlyWeights[addr] += share
+						if addrOnlyWeights[addr] == nil {
+							addrOnlyWeights[addr] = new(big.Int)
+						}
+						addrOnlyWeights[addr].Add(addrOnlyWeights[addr], share)
 					}
 				}
 			}
 			if len(exactWeights) == 0 && len(addrOnlyWeights) == 0 {
 				continue
 			}
-			rawWeights := make([]uint64, len(kernelNextHops))
+			rawWeights := make([]*big.Int, len(kernelNextHops))
 			allMatched := true
 			for k, knh := range kernelNextHops {
 				addr, ifName := splitSnapshotNextHop(knh)
-				var w uint64
+				total := new(big.Int)
 				if ifName != "" {
-					w = exactWeights[exactLegKey{addr: addr, ifName: normIf(ifName)}]
+					if ew := exactWeights[exactLegKey{addr: addr, ifName: normIf(ifName)}]; ew != nil {
+						total.Add(total, ew)
+					}
 				}
-				if w == 0 && addr.IsValid() {
-					w = addrOnlyWeights[addr]
+				if addr.IsValid() {
+					if aw := addrOnlyWeights[addr]; aw != nil &&
+						(!addr.IsLinkLocalUnicast() || len(addrIfaces[addr]) <= 1) {
+						total.Add(total, aw)
+					}
 				}
-				if w == 0 {
+				if total.Sign() <= 0 {
 					allMatched = false
 					break
 				}
-				rawWeights[k] = w
+				rawWeights[k] = total
 			}
 			if !allMatched {
 				continue
 			}
-			g := uint64(0)
-			for _, w := range rawWeights {
-				g = uint64GCD(g, w)
+			// Winning highest-priority tier matched all kernel legs: if it is
+			// equal-cost, return nil immediately so a lower-preference weighted
+			// backup tier never overwrites the active primary tier (#19730).
+			if !staticTierHasNonDefaultWeight(tier) {
+				return nil
 			}
-			out := make([]uint32, len(rawWeights))
-			for k, w := range rawWeights {
-				if g > 1 {
-					w /= g
-				}
-				if w > math.MaxUint32 {
-					w = math.MaxUint32
-				}
-				out[k] = uint32(w)
-			}
-			return out
+			return reduceAndScaleBigWeights(rawWeights)
 		}
 	}
 	return nil

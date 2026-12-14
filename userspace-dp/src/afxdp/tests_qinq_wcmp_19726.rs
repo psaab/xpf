@@ -1,10 +1,10 @@
-//! Regression tests for Wave 4 Lane 3 QinQ/GRE/WCMP defects (#19726–#19732).
+//! Regression tests for QinQ, GRE, and WCMP dataplane fixes (#19726–#19732).
 
 use super::frame::qinq::{ETHERTYPE_8021AD, ETHERTYPE_8021Q, ETHERTYPE_QINQ_LEGACY};
 use super::*;
 use crate::{
-    ConfigSnapshot, InterfaceAddressSnapshot, InterfaceSnapshot, NeighborSnapshot, RouteSnapshot,
-    TunnelEndpointSnapshot, ZoneSnapshot,
+    ConfigSnapshot, FirewallFilterSnapshot, FirewallTermSnapshot, InterfaceAddressSnapshot,
+    InterfaceSnapshot, NeighborSnapshot, RouteSnapshot, TunnelEndpointSnapshot, ZoneSnapshot,
 };
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -639,6 +639,233 @@ fn gre_decap_over_vrf_scoped_qinq_whole_and_fragmented_19727() {
 }
 
 #[test]
+fn gre_outer_input_filter_and_pbr_honor_qinq_logical_unit_19727() {
+    // Attach a discard input filter ONLY on the synthetic QinQ unit (100001),
+    // with NO filter on the physical parent (10). Before the #19727 fold,
+    // `evaluate_non_pbr_input_filter` re-resolved via two-field lookup to parent
+    // 10 and returned Accept (fail-open).
+    let mut snapshot = build_vrf_gre_over_qinq_snapshot_19727();
+    snapshot.filters = vec![FirewallFilterSnapshot {
+        name: "qinq-underlay-deny".to_string(),
+        family: "inet".to_string(),
+        terms: vec![FirewallTermSnapshot {
+            name: "deny-all".to_string(),
+            action: "discard".to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }];
+    snapshot.interfaces[1].filter_input_v4 = "qinq-underlay-deny".to_string();
+    let state = build_forwarding_state(&snapshot);
+
+    let (rx_blue, meta_blue) = build_qinq_gre_rx_frame_19727(
+        100,
+        200,
+        Ipv4Addr::new(192, 0, 2, 2),
+        Ipv4Addr::new(192, 0, 2, 1),
+        0x1234,
+    );
+    let mut binding = BindingWorker::new_for_mirror_test(0, 0, 10, 0);
+    let mut counters = BatchCounters::default();
+    let outcome = crate::afxdp::poll_descriptor::filter::enforce_tunnel_outer_input_filter(
+        &mut binding.tx_pipeline,
+        &state,
+        None,
+        10,
+        &rx_blue,
+        meta_blue,
+        &mut counters,
+        10_000,
+    );
+    assert!(
+        matches!(
+            outcome,
+            crate::afxdp::poll_descriptor::filter::TunnelOuterInputFilterOutcome::Rejected
+        ),
+        "QinQ unit discard filter must reject GRE outer frame (never fail open via parent)"
+    );
+
+    // Unconfigured inner VLAN (outer 100 / inner 299) MUST fail closed -> Rejected
+    // rather than falling back to parent 10 (which has no filter -> NotEvaluated).
+    let (rx_unknown, meta_unknown) = build_qinq_gre_rx_frame_19727(
+        100,
+        299,
+        Ipv4Addr::new(192, 0, 2, 2),
+        Ipv4Addr::new(192, 0, 2, 1),
+        0x1234,
+    );
+    let unknown_outcome = crate::afxdp::poll_descriptor::filter::enforce_tunnel_outer_input_filter(
+        &mut binding.tx_pipeline,
+        &state,
+        None,
+        10,
+        &rx_unknown,
+        meta_unknown,
+        &mut counters,
+        10_001,
+    );
+    assert!(
+        matches!(
+            unknown_outcome,
+            crate::afxdp::poll_descriptor::filter::TunnelOuterInputFilterOutcome::Rejected
+        ),
+        "unconfigured QinQ inner VLAN must fail closed -> Rejected"
+    );
+
+    // PBR routing-instance filter attached on QinQ unit (100001) must also resolve
+    // via frame-aware QinQ lookup rather than falling back to parent 10.
+    let mut pbr_snapshot = build_vrf_gre_over_qinq_snapshot_19727();
+    pbr_snapshot.filters = vec![FirewallFilterSnapshot {
+        name: "qinq-pbr".to_string(),
+        family: "inet".to_string(),
+        terms: vec![FirewallTermSnapshot {
+            name: "steer-red".to_string(),
+            routing_instance: "vrf-red".to_string(),
+            action: "accept".to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }];
+    pbr_snapshot.interfaces[1].filter_input_v4 = "qinq-pbr".to_string();
+    let pbr_state = build_forwarding_state(&pbr_snapshot);
+    let flow = crate::afxdp::frame::l3_enforcement_flow_from_frame(&rx_blue, meta_blue)
+        .expect("outer L3 flow");
+    let pbr = crate::afxdp::forwarding::ingress_route_table_override(
+        &pbr_state, &rx_blue, meta_blue, &flow, None, None, 10_002, None,
+    );
+    match pbr {
+        crate::afxdp::forwarding::RouteOverride::Table { table, .. } => {
+            assert_eq!(
+                table.as_str(),
+                "vrf-red.inet.0",
+                "PBR filter on QinQ synthetic unit must steer to vrf-red.inet.0"
+            );
+        }
+        crate::afxdp::forwarding::RouteOverride::None => panic!(
+            "PBR filter on QinQ synthetic unit must match via frame-aware resolution, got None"
+        ),
+        crate::afxdp::forwarding::RouteOverride::Drop => panic!(
+            "PBR filter on QinQ synthetic unit must match via frame-aware resolution, got Drop"
+        ),
+    }
+}
+
+#[test]
+fn gre_fragment_reassembly_isolates_qinq_inner_vlans_19727() {
+    let snapshot = build_vrf_gre_over_qinq_snapshot_19727();
+    let state = build_forwarding_state(&snapshot);
+    let mut reassembler = crate::afxdp::gre_reassembly::GreReassembler::new();
+    let mut allow_all = |_: &[u8], _: UserspaceDpMeta| true;
+
+    let (rx_blue, _) = build_qinq_gre_rx_frame_19727(
+        100,
+        200,
+        Ipv4Addr::new(192, 0, 2, 2),
+        Ipv4Addr::new(192, 0, 2, 1),
+        0x1234,
+    );
+    let (rx_red, _) = build_qinq_gre_rx_frame_19727(
+        100,
+        201,
+        Ipv4Addr::new(192, 0, 2, 2),
+        Ipv4Addr::new(192, 0, 2, 1),
+        0x1234,
+    );
+    let (rx_unknown, _) = build_qinq_gre_rx_frame_19727(
+        100,
+        299,
+        Ipv4Addr::new(192, 0, 2, 2),
+        Ipv4Addr::new(192, 0, 2, 1),
+        0x1234,
+    );
+
+    let blue_frags = crate::afxdp::outer_frag::fragment_outer_ipv4_frame(&rx_blue, 22, 44).unwrap();
+    let red_frags = crate::afxdp::outer_frag::fragment_outer_ipv4_frame(&rx_red, 22, 44).unwrap();
+    let unk_frags =
+        crate::afxdp::outer_frag::fragment_outer_ipv4_frame(&rx_unknown, 22, 44).unwrap();
+    assert_eq!(blue_frags.len(), 2);
+
+    let mk_meta = |len: usize, is_head: bool| UserspaceDpMeta {
+        ingress_ifindex: 10,
+        ingress_vlan_id: 100,
+        ingress_vlan_present: 1,
+        addr_family: libc::AF_INET as u8,
+        protocol: if is_head {
+            PROTO_GRE
+        } else {
+            crate::session::SHIM_PROTO_FRAGMENT_NO_L4
+        },
+        l3_offset: 22,
+        l4_offset: 42,
+        pkt_len: len as u16,
+        ..Default::default()
+    };
+
+    // 1. Buffer legitimate vrf-blue (inner 200) head fragment.
+    let head = crate::afxdp::poll_stages::stage_native_gre_decap(
+        &blue_frags[0],
+        mk_meta(blue_frags[0].len(), true),
+        &state,
+        &mut reassembler,
+        1_000,
+        &mut allow_all,
+    );
+    assert!(matches!(
+        head,
+        crate::afxdp::poll_stages::GreDecapStage::Buffered
+    ));
+
+    // 2. Attacker/sibling tail from vrf-red (inner 201) with identical outer tuple + ident
+    //    MUST NOT splice into the vrf-blue reassembly entry.
+    let cross_vrf_tail = crate::afxdp::poll_stages::stage_native_gre_decap(
+        &red_frags[1],
+        mk_meta(red_frags[1].len(), false),
+        &state,
+        &mut reassembler,
+        1_001,
+        &mut allow_all,
+    );
+    assert!(
+        matches!(
+            cross_vrf_tail,
+            crate::afxdp::poll_stages::GreDecapStage::Buffered
+        ),
+        "cross-VRF tail fragment (inner 201) must never splice into inner 200 head"
+    );
+
+    // 3. Unconfigured inner VLAN (inner 299) tail MUST fail closed without splicing.
+    let unk_tail = crate::afxdp::poll_stages::stage_native_gre_decap(
+        &unk_frags[1],
+        mk_meta(unk_frags[1].len(), false),
+        &state,
+        &mut reassembler,
+        1_002,
+        &mut allow_all,
+    );
+    assert!(matches!(
+        unk_tail,
+        crate::afxdp::poll_stages::GreDecapStage::Buffered
+    ));
+
+    // 4. Legitimate vrf-blue (inner 200) tail STILL completes reassembly cleanly.
+    let legit_tail = crate::afxdp::poll_stages::stage_native_gre_decap(
+        &blue_frags[1],
+        mk_meta(blue_frags[1].len(), false),
+        &state,
+        &mut reassembler,
+        1_003,
+        &mut allow_all,
+    );
+    match legit_tail {
+        crate::afxdp::poll_stages::GreDecapStage::Decapped(inner_meta, _) => {
+            assert_eq!(inner_meta.ingress_ifindex, 50);
+            assert_eq!(inner_meta.protocol, PROTO_TCP);
+        }
+        _ => panic!("expected legitimate vrf-blue tail to complete reassembly and decap"),
+    }
+}
+
+#[test]
 fn qinq_admitted_rx_learns_independent_synthetic_unit_neighbors_19728() {
     // Unnumbered physical trunk (ifindex 10) carrying two numbered stacked QinQ
     // units sharing outer VID 100:
@@ -902,13 +1129,520 @@ fn qinq_admitted_rx_learns_independent_synthetic_unit_neighbors_19728() {
         Some(mac_b2)
     );
     assert!(dynamic_neighbors.get(&(10, host_ip_2)).is_none());
+
+    // Caller-side wiring check for `poll_stages::stage_parse_flow_and_learn`:
+    // exercise the actual stage with caller-supplied `qinq_logical_override` for
+    // two hosts sharing outer VID 100 on unnumbered parent 10.
+    let host_ip_3a = Ipv4Addr::new(10, 1, 0, 71);
+    let host_ip_3b = Ipv4Addr::new(10, 1, 0, 72);
+    let mac_3a = [0x00, 0x11, 0x22, 0x33, 0x44, 0xc1];
+    let mac_3b = [0x00, 0x11, 0x22, 0x33, 0x44, 0xc2];
+    let (frame_3a, l3_3a) = make_ipv4_tcp_frame_19726(
+        [0x02, 0, 0, 0, 0, 0x10],
+        mac_3a,
+        Some((ETHERTYPE_8021AD, 100)),
+        Some(200),
+        host_ip_3a,
+        Ipv4Addr::new(10, 2, 0, 10),
+        41000,
+        443,
+        64,
+    );
+    let (frame_3b, l3_3b) = make_ipv4_tcp_frame_19726(
+        [0x02, 0, 0, 0, 0, 0x10],
+        mac_3b,
+        Some((ETHERTYPE_8021AD, 100)),
+        Some(201),
+        host_ip_3b,
+        Ipv4Addr::new(10, 2, 0, 10),
+        41001,
+        443,
+        64,
+    );
+    let mut area_stage = MmapArea::new(4096).expect("mmap");
+    let binding_lookup = WorkerBindingLookup::default();
+    let mirror_targets = MirrorTargetMap::default();
+    let ha_state = std::collections::BTreeMap::new();
+    let pptp_control =
+        std::sync::Arc::new(crate::session::pptp_control::PptpControlInbox::default());
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
+    let shared_nat_sessions = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+    let shared_forward_wire_sessions =
+        std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+    let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
+    let ike_exchanges = std::sync::Arc::new(crate::afxdp::forwarding::IkeExchangeTable::new());
+    let local_tunnel_deliveries = std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(
+        std::collections::BTreeMap::new(),
+    ));
+    let recent_exceptions = std::sync::Arc::new(std::sync::Mutex::new(ExceptionEventRing::new()));
+    let last_resolution = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let peer_worker_commands = Vec::new();
+    let ident = BindingIdentity {
+        slot: 0,
+        queue_id: 0,
+        worker_id: 0,
+        interface: std::sync::Arc::<str>::from("ge-0-0-0"),
+        ifindex: 10,
+    };
+    let rg_epochs = std::array::from_fn(|_| std::sync::atomic::AtomicU32::new(0));
+    let worker_ctx = WorkerContext {
+        ident: &ident,
+        forwarding: &state,
+        binding_lookup: &binding_lookup,
+        mirror_targets: &mirror_targets,
+        ha_state: &ha_state,
+        forwarding_active_rgs: &*crate::afxdp::EMPTY_FWD_ACTIVE_RGS_16217,
+        dynamic_neighbors: &dynamic_neighbors,
+        neighbor_resolver: None,
+        pptp_control: &pptp_control,
+        shared_sessions: &shared_sessions,
+        shared_nat_sessions: &shared_nat_sessions,
+        shared_forward_wire_sessions: &shared_forward_wire_sessions,
+        shared_owner_rg_indexes: &shared_owner_rg_indexes,
+        ike_exchanges: &ike_exchanges,
+        slow_path: None,
+        event_stream: None,
+        local_tunnel_deliveries: &local_tunnel_deliveries,
+        recent_exceptions: &recent_exceptions,
+        last_resolution: &last_resolution,
+        peer_worker_commands: &peer_worker_commands,
+        worker_commands_by_id: crate::afxdp::empty_worker_commands_by_id(),
+        rg_epochs: &rg_epochs,
+        cold_path_sample_mask: 0xff,
+    };
+
+    area_stage
+        .slice_mut(0, frame_3a.len())
+        .unwrap()
+        .copy_from_slice(&frame_3a);
+    let desc_3a = XdpDesc {
+        addr: 0,
+        len: frame_3a.len() as u32,
+        options: 0,
+    };
+    let meta_3a = UserspaceDpMeta {
+        ingress_ifindex: 10,
+        ingress_vlan_id: 100,
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_TCP,
+        l3_offset: l3_3a as u16,
+        l4_offset: (l3_3a + 20) as u16,
+        pkt_len: frame_3a.len() as u16,
+        ..Default::default()
+    };
+    let parsed_3a = crate::afxdp::poll_stages::stage_parse_flow_and_learn(
+        &area_stage,
+        desc_3a,
+        &frame_3a,
+        meta_3a,
+        Some(100001),
+        true,
+        3_000_000,
+        &mut dedup,
+        &worker_ctx,
+        None,
+    );
+    assert!(parsed_3a.is_some());
+
+    area_stage
+        .slice_mut(0, frame_3b.len())
+        .unwrap()
+        .copy_from_slice(&frame_3b);
+    let desc_3b = XdpDesc {
+        addr: 0,
+        len: frame_3b.len() as u32,
+        options: 0,
+    };
+    let meta_3b = UserspaceDpMeta {
+        ingress_ifindex: 10,
+        ingress_vlan_id: 100,
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_TCP,
+        l3_offset: l3_3b as u16,
+        l4_offset: (l3_3b + 20) as u16,
+        pkt_len: frame_3b.len() as u16,
+        ..Default::default()
+    };
+    let parsed_3b = crate::afxdp::poll_stages::stage_parse_flow_and_learn(
+        &area_stage,
+        desc_3b,
+        &frame_3b,
+        meta_3b,
+        Some(100002),
+        true,
+        3_000_001,
+        &mut dedup,
+        &worker_ctx,
+        None,
+    );
+    assert!(parsed_3b.is_some());
+
+    assert_eq!(
+        dynamic_neighbors
+            .get(&(100001, IpAddr::V4(host_ip_3a)))
+            .map(|e| e.mac),
+        Some(mac_3a)
+    );
+    assert_eq!(
+        dynamic_neighbors
+            .get(&(100002, IpAddr::V4(host_ip_3b)))
+            .map(|e| e.mac),
+        Some(mac_3b)
+    );
+    assert!(
+        dynamic_neighbors
+            .get(&(10, IpAddr::V4(host_ip_3a)))
+            .is_none()
+    );
+    assert!(
+        dynamic_neighbors
+            .get(&(10, IpAddr::V4(host_ip_3b)))
+            .is_none()
+    );
+
+    // End-to-end caller-side test through `poll_binding_process_descriptor_with_injection`:
+    // exercises slow-path admission (`poll_descriptor/mod.rs`), `stage_parse_flow_and_learn`
+    // (`poll_stages.rs`), AND established flow-cache hit re-learning
+    // (`poll_descriptor/flow_cache_hit.rs`) across two inner VLANs sharing outer VID 100
+    // on an unnumbered parent trunk.
+    let e2e_snapshot = ConfigSnapshot {
+        default_policy: "permit".to_string(),
+        zones: vec![
+            ZoneSnapshot {
+                name: "qinq-a".to_string(),
+                id: 1,
+                ..Default::default()
+            },
+            ZoneSnapshot {
+                name: "qinq-b".to_string(),
+                id: 2,
+                ..Default::default()
+            },
+            ZoneSnapshot {
+                name: "egress".to_string(),
+                id: 3,
+                ..Default::default()
+            },
+        ],
+        interfaces: vec![
+            InterfaceSnapshot {
+                name: "ge-0/0/0".to_string(),
+                linux_name: "ge-0-0-0".to_string(),
+                ifindex: 10,
+                mtu: 1500,
+                hardware_addr: "02:00:00:00:00:10".to_string(),
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "ge-0/0/0.100".to_string(),
+                is_unit: Some(true),
+                zone: "qinq-a".to_string(),
+                egress_zone: "qinq-a".to_string(),
+                linux_name: "ge-0-0-0.100".to_string(),
+                parent_linux_name: "ge-0-0-0".to_string(),
+                ifindex: 100001,
+                parent_ifindex: 10,
+                vlan_id: 100,
+                inner_vlan_id: 200,
+                outer_tpid: ETHERTYPE_8021AD,
+                mtu: 1500,
+                hardware_addr: "02:00:00:00:00:10".to_string(),
+                addresses: vec![InterfaceAddressSnapshot {
+                    family: "inet".to_string(),
+                    address: "10.11.0.1/24".to_string(),
+                    scope: 0,
+                    primary: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "ge-0/0/0.101".to_string(),
+                is_unit: Some(true),
+                zone: "qinq-b".to_string(),
+                egress_zone: "qinq-b".to_string(),
+                linux_name: "ge-0-0-0.101".to_string(),
+                parent_linux_name: "ge-0-0-0".to_string(),
+                ifindex: 100002,
+                parent_ifindex: 10,
+                vlan_id: 100,
+                inner_vlan_id: 201,
+                outer_tpid: ETHERTYPE_8021AD,
+                mtu: 1500,
+                hardware_addr: "02:00:00:00:00:10".to_string(),
+                addresses: vec![InterfaceAddressSnapshot {
+                    family: "inet".to_string(),
+                    address: "10.12.0.1/24".to_string(),
+                    scope: 0,
+                    primary: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "ge-0/0/1.0".to_string(),
+                is_unit: Some(true),
+                zone: "egress".to_string(),
+                egress_zone: "egress".to_string(),
+                linux_name: "ge-0-0-1".to_string(),
+                ifindex: 20,
+                mtu: 1500,
+                hardware_addr: "02:00:00:00:00:20".to_string(),
+                addresses: vec![InterfaceAddressSnapshot {
+                    family: "inet".to_string(),
+                    address: "10.99.0.1/24".to_string(),
+                    scope: 0,
+                    primary: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ],
+        neighbors: vec![NeighborSnapshot {
+            interface: "ge-0-0-1".to_string(),
+            ifindex: 20,
+            family: "inet".to_string(),
+            ip: "10.99.0.10".to_string(),
+            mac: "00:55:66:77:88:99".to_string(),
+            state: "permanent".to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut e2e_state = build_forwarding_state(&e2e_snapshot);
+    e2e_state.publish_epoch = 2;
+    let e2e_neighbors = std::sync::Arc::new(ShardedNeighborMap::new());
+    let mut e2e_bindings = vec![
+        BindingWorker::new_for_mirror_test(0, 0, 10, 0),
+        BindingWorker::new_for_mirror_test(1, 0, 20, 0),
+    ];
+    e2e_bindings[0].interface = std::sync::Arc::<str>::from("ge-0/0/0");
+    e2e_bindings[1].interface = std::sync::Arc::<str>::from("ge-0/0/1");
+    let e2e_binding_lookup = WorkerBindingLookup::from_bindings(&e2e_bindings);
+    let mut e2e_sessions = SessionTable::new();
+    let mut e2e_screen = ScreenState::new();
+    let e2e_ha = std::collections::BTreeMap::new();
+
+    let ip_a = Ipv4Addr::new(10, 11, 0, 50);
+    let ip_b = Ipv4Addr::new(10, 12, 0, 50);
+    let dst_ip = Ipv4Addr::new(10, 99, 0, 10);
+    let e2e_mac_a = [0x00, 0xaa, 0x11, 0x22, 0x33, 0x01];
+    let e2e_mac_b = [0x00, 0xbb, 0x11, 0x22, 0x33, 0x02];
+    let (pkt_a, l3_a) = make_ipv4_tcp_frame_19726(
+        [0x02, 0, 0, 0, 0, 0x10],
+        e2e_mac_a,
+        Some((ETHERTYPE_8021AD, 100)),
+        Some(200),
+        ip_a,
+        dst_ip,
+        42000,
+        443,
+        64,
+    );
+    let (pkt_b, l3_b) = make_ipv4_tcp_frame_19726(
+        [0x02, 0, 0, 0, 0, 0x10],
+        e2e_mac_b,
+        Some((ETHERTYPE_8021AD, 100)),
+        Some(201),
+        ip_b,
+        dst_ip,
+        42001,
+        443,
+        64,
+    );
+    let mk_e2e_meta = |len: usize, l3: usize, src: Ipv4Addr, sport: u16| {
+        let mut m = UserspaceDpMeta {
+            magic: USERSPACE_META_MAGIC,
+            version: USERSPACE_META_VERSION,
+            length: std::mem::size_of::<UserspaceDpMeta>() as u16,
+            ingress_ifindex: 10,
+            ingress_vlan_id: 100,
+            ingress_vlan_present: 1,
+            addr_family: libc::AF_INET as u8,
+            protocol: PROTO_TCP,
+            tcp_flags: 0x02,
+            l3_offset: l3 as u16,
+            l4_offset: (l3 + 20) as u16,
+            payload_offset: (l3 + 40) as u16,
+            pkt_len: len as u16,
+            config_generation: 7,
+            fib_generation: 9,
+            ..Default::default()
+        };
+        m.flow_src_addr[..4].copy_from_slice(&src.octets());
+        m.flow_dst_addr[..4].copy_from_slice(&dst_ip.octets());
+        m.flow_src_port = sport;
+        m.flow_dst_port = 443;
+        m
+    };
+
+    let mut run_e2e = |bindings: &mut [BindingWorker],
+                       frame: &[u8],
+                       meta: UserspaceDpMeta,
+                       now_ns: u64|
+     -> (BatchCounters, DebugPollCounters) {
+        crate::afxdp::tests_support::LiveTunnelAllocHarness::stage(bindings, 0, frame, meta);
+        let (left, rest) = bindings.split_at_mut(0);
+        let (binding, right) = rest.split_first_mut().unwrap();
+        let b_ident = binding.identity();
+        let area_handle = UmemAreaHandle::from_umem(&binding.umem);
+        let ctx = WorkerContext {
+            ident: &b_ident,
+            forwarding: &e2e_state,
+            binding_lookup: &e2e_binding_lookup,
+            mirror_targets: &mirror_targets,
+            ha_state: &e2e_ha,
+            forwarding_active_rgs: &*crate::afxdp::EMPTY_FWD_ACTIVE_RGS_16217,
+            dynamic_neighbors: &e2e_neighbors,
+            neighbor_resolver: None,
+            pptp_control: &pptp_control,
+            shared_sessions: &shared_sessions,
+            shared_nat_sessions: &shared_nat_sessions,
+            shared_forward_wire_sessions: &shared_forward_wire_sessions,
+            shared_owner_rg_indexes: &shared_owner_rg_indexes,
+            ike_exchanges: &ike_exchanges,
+            slow_path: None,
+            event_stream: None,
+            local_tunnel_deliveries: &local_tunnel_deliveries,
+            recent_exceptions: &recent_exceptions,
+            last_resolution: &last_resolution,
+            peer_worker_commands: &peer_worker_commands,
+            worker_commands_by_id: crate::afxdp::empty_worker_commands_by_id(),
+            rg_epochs: &rg_epochs,
+            cold_path_sample_mask: 0xff,
+        };
+        let mut batch = BatchCounters::default();
+        let mut dbg = DebugPollCounters::default();
+        let mut telemetry = TelemetryContext {
+            dbg: &mut dbg,
+            counters: &mut batch,
+        };
+        crate::afxdp::poll_descriptor::poll_binding_process_descriptor_with_injection(
+            binding,
+            0,
+            left,
+            right,
+            &area_handle,
+            1,
+            None,
+            &mut e2e_sessions,
+            &mut e2e_screen,
+            ValidationState {
+                snapshot_installed: true,
+                config_generation: 7,
+                fib_generation: 9,
+                neighbor_generation: 0,
+            },
+            now_ns,
+            now_ns / 1_000_000_000,
+            0,
+            0,
+            -1,
+            -1,
+            &ctx,
+            &mut telemetry,
+        );
+        assert_eq!(batch.validated_packets, 1, "packet must validate");
+        (batch, dbg)
+    };
+
+    // Slow-path admission + flow-cache seed on inner 200 and inner 201.
+    let (_batch_a1, dbg_a1) = run_e2e(
+        &mut e2e_bindings,
+        &pkt_a,
+        mk_e2e_meta(pkt_a.len(), l3_a, ip_a, 42000),
+        123_000_000_000,
+    );
+    let (_batch_b1, dbg_b1) = run_e2e(
+        &mut e2e_bindings,
+        &pkt_b,
+        mk_e2e_meta(pkt_b.len(), l3_b, ip_b, 42001),
+        123_000_001_000,
+    );
+    assert!(
+        dbg_a1.session_create >= 1 && dbg_a1.forward == 1,
+        "inner 200 flow must be admitted and forwarded: rx={} fwd={} create={}",
+        dbg_a1.rx,
+        dbg_a1.forward,
+        dbg_a1.session_create,
+    );
+    assert!(
+        dbg_b1.session_create >= 1 && dbg_b1.forward == 1,
+        "inner 201 flow must be admitted and forwarded: rx={} fwd={} create={}",
+        dbg_b1.rx,
+        dbg_b1.forward,
+        dbg_b1.session_create,
+    );
+    assert_eq!(
+        e2e_neighbors
+            .get(&(100001, IpAddr::V4(ip_a)))
+            .map(|e| e.mac),
+        Some(e2e_mac_a),
+        "slow-path poll_descriptor must learn inner 200 under synthetic key 100001"
+    );
+    assert_eq!(
+        e2e_neighbors
+            .get(&(100002, IpAddr::V4(ip_b)))
+            .map(|e| e.mac),
+        Some(e2e_mac_b),
+        "slow-path poll_descriptor must learn inner 201 under synthetic key 100002"
+    );
+    assert!(e2e_neighbors.get(&(10, IpAddr::V4(ip_a))).is_none());
+    assert!(e2e_neighbors.get(&(10, IpAddr::V4(ip_b))).is_none());
+
+    // Remove synthetic entries (bumping shard epochs) and replay both flows through
+    // the established flow-cache hit path (`flow_cache_hit.rs`) to prove it re-learns
+    // under the synthetic unit keys too.
+    e2e_neighbors.remove(&(100001, IpAddr::V4(ip_a)));
+    e2e_neighbors.remove(&(100002, IpAddr::V4(ip_b)));
+    e2e_bindings[0].last_learned_neighbor = LearnedNeighborDedup::default();
+    let (batch_a2, dbg_a2) = run_e2e(
+        &mut e2e_bindings,
+        &pkt_a,
+        mk_e2e_meta(pkt_a.len(), l3_a, ip_a, 42000),
+        123_000_002_000,
+    );
+    let (batch_b2, dbg_b2) = run_e2e(
+        &mut e2e_bindings,
+        &pkt_b,
+        mk_e2e_meta(pkt_b.len(), l3_b, ip_b, 42001),
+        123_000_003_000,
+    );
+    assert_eq!(
+        dbg_a2.session_hit, 1,
+        "inner 200 replay must hit established flow: hit={} miss={} bc_hits={}",
+        dbg_a2.session_hit, dbg_a2.session_miss, batch_a2.session_hits
+    );
+    assert_eq!(
+        dbg_b2.session_hit, 1,
+        "inner 201 replay must hit established flow: hit={} miss={} bc_hits={}",
+        dbg_b2.session_hit, dbg_b2.session_miss, batch_b2.session_hits
+    );
+    assert_eq!(
+        e2e_neighbors
+            .get(&(100001, IpAddr::V4(ip_a)))
+            .map(|e| e.mac),
+        Some(e2e_mac_a),
+        "flow-cache hit path must re-learn inner 200 under synthetic key 100001"
+    );
+    assert_eq!(
+        e2e_neighbors
+            .get(&(100002, IpAddr::V4(ip_b)))
+            .map(|e| e.mac),
+        Some(e2e_mac_b),
+        "flow-cache hit path must re-learn inner 201 under synthetic key 100002"
+    );
+    assert!(e2e_neighbors.get(&(10, IpAddr::V4(ip_a))).is_none());
+    assert!(e2e_neighbors.get(&(10, IpAddr::V4(ip_b))).is_none());
 }
 
 #[test]
-fn wcmp_256_and_512_member_weighted_routes_preserve_shares_19732() {
-    let make_candidates = |n: usize, heavy_weight: u32| -> Vec<RouteNextHopV4> {
-        (0..n)
-            .map(|i| RouteNextHopV4 {
+fn wcmp_256_and_high_fanout_tvd_fallback_19732() {
+    let make_candidates = |weights: &[u32]| -> Vec<RouteNextHopV4> {
+        weights
+            .iter()
+            .enumerate()
+            .map(|(i, &w)| RouteNextHopV4 {
                 ifindex: 10,
                 tunnel_endpoint_id: 0,
                 next_hop: Some(Ipv4Addr::new(
@@ -917,7 +1651,7 @@ fn wcmp_256_and_512_member_weighted_routes_preserve_shares_19732() {
                     ((i >> 8) & 0xff) as u8,
                     (i & 0xff) as u8,
                 )),
-                weight: if i == 0 { heavy_weight } else { 1 },
+                weight: w,
                 link_down: false,
                 logical_interface_id: 0,
             })
@@ -925,10 +1659,11 @@ fn wcmp_256_and_512_member_weighted_routes_preserve_shares_19732() {
     };
 
     // 1. 256-way weighted route: member 0 weight 255, members 1..255 weight 1 (total 510).
-    //    Pre-fix: sized to 256 buckets and collapsed every member to 1/256 (0.39%).
-    //    Post-fix: sized to 512 buckets; heavy member gets 256/512 (50.0%) and every
-    //    lightweight member retains >= 1 bucket.
-    let c256 = make_candidates(256, 255);
+    //    Grows to 512 buckets (TVD = 0.194% <= 1%): heavy member gets 256/512 (50.0%) and
+    //    every lightweight member retains >= 1 bucket.
+    let mut w256 = vec![1u32; 256];
+    w256[0] = 255;
+    let c256 = make_candidates(&w256);
     let table256 = crate::afxdp::forwarding::build_wcmp_buckets_v4(&c256);
     assert_eq!(
         table256.len(),
@@ -948,7 +1683,6 @@ fn wcmp_256_and_512_member_weighted_routes_preserve_shares_19732() {
         assert!(cnt >= 1, "light member {i} must retain >= 1 bucket");
     }
 
-    // End-to-end selection distribution across 8,192 distinct flow hashes.
     let mut heavy_selected = 0usize;
     let mut light_selected = 0usize;
     for h in 0..8192u64 {
@@ -974,24 +1708,75 @@ fn wcmp_256_and_512_member_weighted_routes_preserve_shares_19732() {
         "256-way selection must split ~50/50 (heavy={heavy_selected}, light={light_selected})"
     );
 
-    // 2. 512-way weighted route (255 + 511x1 = 766) must grow to 1024 buckets (~33.3% heavy).
-    let c512 = make_candidates(512, 255);
+    // 2. 512-way weighted route (255 + 511x1 = 766): preserves ~33.3% heavy share and
+    //    nonzero uniform light shares via TVD-bounded selection (bucket or rendezvous).
+    let mut w512 = vec![1u32; 512];
+    w512[0] = 255;
+    let c512 = make_candidates(&w512);
     let table512 = crate::afxdp::forwarding::build_wcmp_buckets_v4(&c512);
-    assert_eq!(table512.len(), 1024);
-    let heavy_512 = table512.as_slice().iter().filter(|&&idx| idx == 0).count();
+    let mut heavy_512 = 0usize;
+    let mut light_512 = 0usize;
+    for h in 0..600u64 {
+        let (picked, live) = crate::afxdp::forwarding::select_route_next_hop_with_buckets(
+            &c512,
+            Some(&table512),
+            h.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            |nh| u64::from(u32::from(nh.next_hop.unwrap())),
+            |nh| nh.weight,
+            |_| true,
+            |_| true,
+        )
+        .expect("512-way member selected");
+        assert!(live);
+        if picked.next_hop == c512[0].next_hop {
+            heavy_512 += 1;
+        } else {
+            light_512 += 1;
+        }
+    }
     assert!(
-        (335..=347).contains(&heavy_512),
-        "512-way heavy bucket count = {heavy_512}, want ~341/1024 (33.3%)"
+        (150..=250).contains(&heavy_512) && light_512 > 350,
+        "512-way 255:1x511 must give heavy ~33.3% (~200/600), got heavy={heavy_512}, light={light_512}"
     );
 
-    // 3. Equal-weight 256-way control stays compact at 256 buckets (1 each).
-    let c256_eq = make_candidates(256, 1);
+    // 3. Equal-weight 256-way control stays compact at 256 buckets (TVD = 0%).
+    let c256_eq = make_candidates(&vec![1u32; 256]);
     let table256_eq = crate::afxdp::forwarding::build_wcmp_buckets_v4(&c256_eq);
     assert_eq!(table256_eq.len(), 256);
 
-    // 4. Beyond WCMP_MAX_BUCKETS distortion guard: 4096-way 255:1x4095 returns an empty
-    //    bucket table so selection falls back to weighted rendezvous rather than equalizing.
-    let c4096 = make_candidates(4096, 255);
+    // 4. High-fanout TVD fallbacks: L-infinity would be vacuous on these shapes
+    //    (e.g. 1000x255 + 3000x1 has 72% aggregate distortion yet L-infinity = 0.074%).
+    //    All must return empty WcmpBucketTable so selection falls back to weighted rendezvous.
+    let mut w_1000_3000 = vec![255u32; 1000];
+    w_1000_3000.resize(4000, 1);
+    let c_1000_3000 = make_candidates(&w_1000_3000);
+    let t_1000_3000 = crate::afxdp::forwarding::build_wcmp_buckets_v4(&c_1000_3000);
+    assert!(
+        t_1000_3000.is_empty(),
+        "1000x255 + 3000x1 must trigger TVD fallback to weighted rendezvous"
+    );
+
+    let mut w_50_1998 = vec![255u32; 50];
+    w_50_1998.resize(2048, 1);
+    let c_50_1998 = make_candidates(&w_50_1998);
+    let t_50_1998 = crate::afxdp::forwarding::build_wcmp_buckets_v4(&c_50_1998);
+    assert!(
+        t_50_1998.is_empty(),
+        "50x255 + 1998x1 must trigger TVD fallback to weighted rendezvous"
+    );
+
+    let c_1500_eq = make_candidates(&vec![1u32; 1500]);
+    let t_1500_eq = crate::afxdp::forwarding::build_wcmp_buckets_v4(&c_1500_eq);
+    assert!(
+        t_1500_eq.is_empty(),
+        "1500x1 non-power-of-2 high-fanout must trigger TVD fallback (avoiding 2:1 skew)"
+    );
+
+    // 5. 4096-way 255:1x4095 also triggers TVD fallback and preserves heavy share via
+    //    `select_route_next_hop_with_buckets(&c4096, Some(&table4096), ...)`.
+    let mut w4096 = vec![1u32; 4096];
+    w4096[0] = 255;
+    let c4096 = make_candidates(&w4096);
     let table4096 = crate::afxdp::forwarding::build_wcmp_buckets_v4(&c4096);
     assert!(
         table4096.is_empty(),
@@ -1001,7 +1786,7 @@ fn wcmp_256_and_512_member_weighted_routes_preserve_shares_19732() {
     for h in 0..500u64 {
         let (picked, live) = crate::afxdp::forwarding::select_route_next_hop_with_buckets(
             &c4096,
-            None,
+            Some(&table4096),
             h.wrapping_mul(0x9e37_79b9_7f4a_7c15),
             |nh| u64::from(u32::from(nh.next_hop.unwrap())),
             |nh| nh.weight,

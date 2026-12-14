@@ -480,6 +480,25 @@ pub(super) fn stage_native_gre_decap(
             == crate::ip_proto::PROTO_GRE
         && crate::afxdp::gre::outer_frame_targets_gre_endpoint(raw_frame, meta, forwarding)
     {
+        // #19727: fail closed on any stacked QinQ fragment whose (parent, outer,
+        // inner) tuple does not resolve to a configured logical unit before
+        // running the underlay filter or admitting it into the reassembler.
+        if let Some(tags) = crate::afxdp::frame::qinq::parse_ethernet_tags(raw_frame)
+            && tags.inner_vlan_id > 0
+            && forwarding
+                .parity
+                .resolve_qinq_logical(
+                    meta.ingress_ifindex as i32,
+                    tags.outer_vlan_id,
+                    tags.inner_vlan_id,
+                )
+                .is_none()
+        {
+            forwarding
+                .gre_decap_counters
+                .note_reassembled_decap_refusal();
+            return GreDecapStage::Buffered;
+        }
         // #19528: evaluate the underlay input filter on every arriving
         // tunnel-terminated outer fragment BEFORE head admission / reassembly.
         // The wire fragment still carries IPv4 MF/offset or the IPv6 Fragment
@@ -749,12 +768,16 @@ pub(super) fn stage_wg_decap(
 /// Side effects: `worker_ctx.dynamic_neighbors` (interior mut),
 /// `last_learned_neighbor` (caller's &mut), kernel neighbor table.
 #[inline]
-#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
+)]
 pub(super) fn stage_parse_flow_and_learn(
     area: &MmapArea,
     desc: XdpDesc,
     packet_frame: &[u8],
     meta: UserspaceDpMeta,
+    qinq_logical_override: Option<i32>,
     learn_from_live_frame: bool,
     now_ns: u64,
     last_learned_neighbor: &mut LearnedNeighborDedup,
@@ -783,32 +806,9 @@ pub(super) fn stage_parse_flow_and_learn(
         None => None,
     };
     if learn_from_live_frame && let Some(flow) = flow.as_ref() {
-        // #14945: gate the pre-cache (pre-policy) source-neighbor learn on
-        // the per-worker dedup state. When the last-learned key matches
-        // this packet's source and the refresh interval has not elapsed,
-        // the sharded-map learn underneath would only re-confirm the same
-        // `(ingress, src_ip) -> src_mac` pair: `learn_dynamic_neighbor_with_mac`
-        // already elides that case through its dedup leg, but reaching it
-        // still pays the frame slice, the on-link check, and the epoch
-        // snapshot. The cheap key is derivable here from the frame's
-        // Ethernet source (bytes 6..12, same slice the learn reads); a
-        // short frame leaves the key unmatched and the full learn runs.
-        // Epoch/key changes are not visible to this gate — the dedup leg
-        // inside the learn remains the authority on those, and the first
-        // packet after the interval (or after any key change) runs it.
-        let qinq_logical_override = if !worker_ctx.forwarding.parity.qinq_to_logical.is_empty() {
-            crate::afxdp::frame::qinq::parse_ethernet_tags(packet_frame)
-                .filter(|tags| tags.inner_vlan_id > 0)
-                .and_then(|tags| {
-                    worker_ctx.forwarding.parity.resolve_qinq_logical(
-                        meta.ingress_ifindex as i32,
-                        tags.outer_vlan_id,
-                        tags.inner_vlan_id,
-                    )
-                })
-        } else {
-            None
-        };
+        // #14945/#19728: gate the pre-cache (pre-policy) source-neighbor learn on
+        // the per-worker dedup state using the caller-resolved QinQ logical unit
+        // when present (avoiding redundant L2 tag re-parsing on the hot path).
         let dedup_ingress_ifindex = qinq_logical_override.unwrap_or(meta.ingress_ifindex as i32);
         let src_mac: Option<[u8; 6]> = packet_frame
             .get(6..12)

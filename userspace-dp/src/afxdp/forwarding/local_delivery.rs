@@ -317,22 +317,11 @@ pub(in crate::afxdp) fn install_helper_local_session_on_miss(
     true
 }
 
-pub(in crate::afxdp) fn ingress_interface_local_resolution(
+pub(in crate::afxdp) fn ingress_interface_local_resolution_for_logical(
     state: &ForwardingState,
-    ingress_ifindex: i32,
-    ingress_vlan_id: u16,
+    logical_ifindex: i32,
     dst: IpAddr,
 ) -> Option<ForwardingResolution> {
-    let logical_ifindex = resolve_ingress_logical_ifindex(state, ingress_ifindex, ingress_vlan_id)
-        .or_else(|| {
-            state.egress.iter().find_map(|(ifindex, iface)| {
-                ((iface.bind_ifindex == ingress_ifindex || *ifindex == ingress_ifindex)
-                    && iface.vlan_id == ingress_vlan_id)
-                    .then_some(*ifindex)
-            })
-        })
-        .filter(|ifindex| *ifindex > 0)
-        .unwrap_or(ingress_ifindex);
     let iface = state.egress.get(&logical_ifindex)?;
     let matches_local = match dst {
         IpAddr::V4(ip) => iface.primary_v4 == Some(ip),
@@ -360,6 +349,25 @@ pub(in crate::afxdp) fn ingress_interface_local_resolution(
         transport_route_mtu: 0,
         outer_egress_ifindex: 0,
     })
+}
+
+pub(in crate::afxdp) fn ingress_interface_local_resolution(
+    state: &ForwardingState,
+    ingress_ifindex: i32,
+    ingress_vlan_id: u16,
+    dst: IpAddr,
+) -> Option<ForwardingResolution> {
+    let logical_ifindex = resolve_ingress_logical_ifindex(state, ingress_ifindex, ingress_vlan_id)
+        .or_else(|| {
+            state.egress.iter().find_map(|(ifindex, iface)| {
+                ((iface.bind_ifindex == ingress_ifindex || *ifindex == ingress_ifindex)
+                    && iface.vlan_id == ingress_vlan_id)
+                    .then_some(*ifindex)
+            })
+        })
+        .filter(|ifindex| *ifindex > 0)
+        .unwrap_or(ingress_ifindex);
+    ingress_interface_local_resolution_for_logical(state, logical_ifindex, dst)
 }
 
 pub(in crate::afxdp) fn ingress_interface_local_resolution_on_session_miss(

@@ -823,6 +823,21 @@ func compileInterfaces(node *Node, ifaces *InterfacesConfig, opts compileOpts, w
 					unit.OuterTPID = EtherType8021ad
 				}
 			}
+			// #19725: single-tag routed units only support 802.1Q (0x8100);
+			// reject/quarantine standalone non-0x8100 outer TPIDs before family
+			// compilation so lenient quarantine is atomic and never leaks
+			// addresses onto ifc.Tunnel.Addresses.
+			if unit.InnerVlanID == 0 && unit.OuterTPID != 0 && unit.OuterTPID != EtherType8021Q {
+				msg := fmt.Sprintf("interfaces %s unit %d: vlan-tags outer TPID 0x%04x requires an inner VLAN tag (single-tag units only support 0x8100) (#15035, #19725)",
+					ifName, unitNum, unit.OuterTPID)
+				if opts.lenientInterfaceNumericBounds {
+					if warnings != nil {
+						*warnings = append(*warnings, msg+fmt.Sprintf("; skipping unit %d", unitNum))
+					}
+					continue
+				}
+				return fmt.Errorf("%s", msg)
+			}
 			parseUnitLoopbackPeer(unit, unitNode)
 
 			// Handle two AST shapes via the shared familyMembers
@@ -1201,32 +1216,6 @@ func compileInterfaces(node *Node, ifaces *InterfacesConfig, opts compileOpts, w
 					// Interface-level tunnel: all unit addresses go to shared tunnel
 					ifc.Tunnel.Addresses = append(ifc.Tunnel.Addresses, unit.Addresses...)
 				}
-			}
-		}
-		// #19725: single-tag routed units only support 802.1Q (0x8100);
-		// non-0x8100 outer TPIDs (0x88a8 / 0x9100) require an inner tag so
-		// configured TPIDs never silently emit as 0x8100 or drop on ingress.
-		if len(ifc.Units) > 0 {
-			unitNums := make([]int, 0, len(ifc.Units))
-			for uNum := range ifc.Units {
-				unitNums = append(unitNums, uNum)
-			}
-			sort.Ints(unitNums)
-			for _, uNum := range unitNums {
-				u := ifc.Units[uNum]
-				if u == nil || u.InnerVlanID != 0 || u.OuterTPID == 0 || u.OuterTPID == EtherType8021Q {
-					continue
-				}
-				msg := fmt.Sprintf("interfaces %s unit %d: vlan-tags outer TPID 0x%04x requires an inner VLAN tag (single-tag units only support 0x8100) (#15035, #19725)",
-					ifName, uNum, u.OuterTPID)
-				if opts.lenientInterfaceNumericBounds {
-					if warnings != nil {
-						*warnings = append(*warnings, msg+fmt.Sprintf("; skipping unit %d", uNum))
-					}
-					delete(ifc.Units, uNum)
-					continue
-				}
-				return fmt.Errorf("%s", msg)
 			}
 		}
 		if warnings != nil {

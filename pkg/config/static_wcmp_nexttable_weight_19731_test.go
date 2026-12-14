@@ -4,7 +4,7 @@ import (
 	"testing"
 )
 
-// Regression tests for #19731 (PR42):
+// Regression tests for #19731:
 // A valid routing-instance named `weight` referenced in bare or qualified form
 // by a static route's `next-table` statement must pass strict commit across all
 // AST shapes, while genuine missing, non-numeric, and out-of-range WCMP weights
@@ -68,6 +68,28 @@ routing-options {
 				t.Fatalf("%s: NextTable = %q, want weight*", name, routes[0].NextTable)
 			}
 		})
+	}
+}
+
+func TestFusedNextHopTrailingNextTableWeight19731(t *testing.T) {
+	// Verify validateStaticNextHopModifierKeys stops at fused route-level
+	// `next-table weight` tails rather than treating `weight` as a modifier,
+	// while still validating weights that precede the fused tail.
+	mkTree := func(keys ...string) *ConfigTree {
+		tr := flatTreeFromSets(t, "set routing-instances weight instance-type virtual-router")
+		nh := &Node{Keys: keys}
+		rt := &Node{Keys: []string{"route", "10.0.0.0/8"}, Children: []*Node{nh}}
+		st := &Node{Keys: []string{"static"}, Children: []*Node{rt}}
+		ro := &Node{Keys: []string{"routing-options"}, Children: []*Node{st}}
+		tr.Children = append(tr.Children, ro)
+		return tr
+	}
+
+	if err := validateStaticNextHopWeightsAST(mkTree("next-hop", "192.0.2.1", "next-table", "weight")); err != nil {
+		t.Fatalf("fused trailing `next-table weight` must not trigger WCMP weight error, got %v", err)
+	}
+	if err := validateStaticNextHopWeightsAST(mkTree("next-hop", "192.0.2.1", "weight", "256", "next-table", "weight")); err == nil {
+		t.Fatalf("out-of-range weight before fused `next-table weight` must still be rejected")
 	}
 }
 

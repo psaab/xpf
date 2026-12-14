@@ -6,7 +6,7 @@ import (
 	"github.com/vishvananda/netlink"
 )
 
-// Regression tests for #19729 (PR40):
+// Regression tests for #19729:
 // Management VRF static routes must encode configured WCMP path weights into
 // netlink NexthopInfo.Hops (weight-1, with omitted/1 -> Hops 0) and include
 // Hops in mgmtStaticRouteKey so weight-only reversals replace installed routes

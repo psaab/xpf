@@ -1400,6 +1400,15 @@ pub(in crate::afxdp) fn enqueue_replayed_outer_fragments(
     }
 }
 
+#[path = "neighbor_dispatch_qinq.rs"]
+mod qinq;
+pub(in crate::afxdp) use qinq::{
+    learn_dynamic_neighbor_after_admission_ref_with_logical,
+    learn_dynamic_neighbor_after_admission_with_logical,
+    learn_dynamic_neighbor_from_packet_with_logical,
+};
+use qinq::{rx_learn_keys_with_logical, rx_src_ip_on_link};
+
 #[cfg(test)]
 pub(super) fn learn_dynamic_neighbor_from_packet(
     area: &MmapArea,
@@ -1424,35 +1433,6 @@ pub(super) fn learn_dynamic_neighbor_from_packet(
     );
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "#19728: carries resolved QinQ logical ingress into pre-policy RX learn"
-)]
-pub(super) fn learn_dynamic_neighbor_from_packet_with_logical(
-    area: &MmapArea,
-    desc: XdpDesc,
-    meta: UserspaceDpMeta,
-    logical_override: Option<i32>,
-    src_ip: IpAddr,
-    now_ns: u64,
-    last_learned_neighbor: &mut LearnedNeighborDedup,
-    forwarding: &ForwardingState,
-    dynamic_neighbors: &Arc<ShardedNeighborMap>,
-) {
-    learn_dynamic_neighbor_from_frame(
-        area,
-        desc,
-        meta,
-        logical_override,
-        src_ip,
-        now_ns,
-        last_learned_neighbor,
-        forwarding,
-        dynamic_neighbors,
-        false,
-    );
-}
-
 #[cfg(test)]
 thread_local! {
     /// #18533 round 2 test instrument: post-admission learns that went past
@@ -1461,7 +1441,7 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
-/// Outcome of `learn_dynamic_neighbor_after_admission_ref`, used by
+/// Outcome of `learn_dynamic_neighbor_after_admission_ref_with_logical`, used by
 /// `FlowCacheEntry` to memoize off-link negative verdicts and positive fresh
 /// learns per published forwarding epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1498,95 +1478,10 @@ pub(super) fn learn_dynamic_neighbor_after_admission(
     );
 }
 
-#[inline]
 #[expect(
     clippy::too_many_arguments,
-    reason = "#19728: carries resolved QinQ logical ingress into post-admission RX learn"
+    reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
 )]
-pub(super) fn learn_dynamic_neighbor_after_admission_with_logical(
-    meta: UserspaceDpMeta,
-    logical_override: Option<i32>,
-    src_ip: IpAddr,
-    src_mac: [u8; 6],
-    now_ns: u64,
-    last_learned_neighbor: &mut LearnedNeighborDedup,
-    forwarding: &ForwardingState,
-    dynamic_neighbors: &Arc<ShardedNeighborMap>,
-) {
-    let _ = learn_dynamic_neighbor_after_admission_ref_with_logical(
-        &meta,
-        logical_override,
-        src_ip,
-        src_mac,
-        now_ns,
-        last_learned_neighbor,
-        forwarding,
-        dynamic_neighbors,
-    );
-}
-
-#[inline]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "#19728: carries resolved QinQ logical ingress into post-admission RX learn"
-)]
-pub(in crate::afxdp) fn learn_dynamic_neighbor_after_admission_ref_with_logical(
-    meta: &UserspaceDpMeta,
-    logical_override: Option<i32>,
-    src_ip: IpAddr,
-    src_mac: [u8; 6],
-    now_ns: u64,
-    last_learned_neighbor: &mut LearnedNeighborDedup,
-    forwarding: &ForwardingState,
-    dynamic_neighbors: &Arc<ShardedNeighborMap>,
-) -> PostAdmissionNeighborLearnOutcome {
-    // #18533 round 2: every admitted cache hit reaches here. A fresh
-    // duplicate of the last learn under the same published snapshot is the
-    // coalesced no-op the dedup leg below would reach anyway; confirm it
-    // without the on-link scan, the owned-IP probes and the alias resolve.
-    if learned_neighbor_is_fresh(
-        last_learned_neighbor,
-        meta,
-        logical_override,
-        src_ip,
-        src_mac,
-        now_ns,
-        forwarding,
-        dynamic_neighbors,
-    ) {
-        return PostAdmissionNeighborLearnOutcome::Fresh;
-    }
-    #[cfg(test)]
-    POST_ADMISSION_FULL_LEARNS_FOR_TEST.with(|count| count.set(count.get() + 1));
-    let on_link = match logical_override {
-        Some(logical_ifindex) => forwarding.src_ip_on_link_for_logical(logical_ifindex, src_ip),
-        None => forwarding.src_ip_on_link_for_ingress(
-            meta.ingress_ifindex as i32,
-            meta.ingress_vlan_id,
-            src_ip,
-        ),
-    };
-    if !on_link {
-        return PostAdmissionNeighborLearnOutcome::OffLink;
-    }
-    if learn_dynamic_neighbor_with_mac(
-        meta,
-        logical_override,
-        src_ip,
-        src_mac,
-        last_learned_neighbor,
-        forwarding,
-        dynamic_neighbors,
-        false,
-        now_ns,
-    ) {
-        PostAdmissionNeighborLearnOutcome::Learned
-    } else {
-        PostAdmissionNeighborLearnOutcome::Skipped
-    }
-}
-
-#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 fn learn_dynamic_neighbor_from_frame(
     area: &MmapArea,
     desc: XdpDesc,
@@ -1607,18 +1502,11 @@ fn learn_dynamic_neighbor_from_frame(
     }
     let mut src_mac = [0u8; 6];
     src_mac.copy_from_slice(&frame[6..12]);
-    // #13948/#19728: keep the pre-policy learn in parity with the post-admission
-    // twin, validating on-link membership against the resolved QinQ logical unit
-    // when present while preserving synthetic fabric source handling (#12051).
-    let on_link = match logical_override {
-        Some(logical_ifindex) => forwarding.src_ip_on_link_for_logical(logical_ifindex, src_ip),
-        None => forwarding.src_ip_on_link_for_ingress(
-            meta.ingress_ifindex as i32,
-            meta.ingress_vlan_id,
-            src_ip,
-        ),
-    };
-    if !crate::afxdp::forwarding::is_synthetic_fabric_source_mac(&src_mac) && !on_link {
+    // #13948/#19728: validate on-link membership against the resolved QinQ
+    // logical unit when present while preserving synthetic fabric source MACs.
+    if !crate::afxdp::forwarding::is_synthetic_fabric_source_mac(&src_mac)
+        && !rx_src_ip_on_link(forwarding, &meta, logical_override, src_ip)
+    {
         return;
     }
     let _ = learn_dynamic_neighbor_with_mac(
@@ -1634,7 +1522,10 @@ fn learn_dynamic_neighbor_from_frame(
     );
 }
 
-#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
+)]
 fn learn_dynamic_neighbor_with_mac(
     meta: &UserspaceDpMeta,
     logical_override: Option<i32>,
@@ -1750,25 +1641,6 @@ pub(super) fn pair_write_needed(current: &[Option<[u8; 6]>], src_mac: [u8; 6]) -
     current.iter().any(|mac| *mac != Some(src_mac))
 }
 
-fn rx_learn_keys_with_logical(
-    forwarding: &ForwardingState,
-    ingress_ifindex: i32,
-    ingress_vlan_id: u16,
-    logical_override: Option<i32>,
-    src_ip: IpAddr,
-) -> ([(i32, IpAddr); 2], usize) {
-    // #19728: for stacked QinQ units, key dynamic neighbor learning strictly
-    // on the resolved synthetic unit ifindex (the exact key connected return
-    // FIB lookups query) so two inner VLANs sharing an outer VID never collide
-    // on the physical parent key.
-    if let Some(logical_ifindex) = logical_override
-        && logical_ifindex > 0
-    {
-        return ([(logical_ifindex, src_ip), (0, src_ip)], 1);
-    }
-    rx_learn_keys(forwarding, ingress_ifindex, ingress_vlan_id, src_ip)
-}
-
 fn rx_learn_keys(
     forwarding: &ForwardingState,
     ingress_ifindex: i32,
@@ -1876,7 +1748,11 @@ fn learned_neighbor_is_fresh(
     {
         return false;
     }
-    let n = if dedup.logical_alias_ifindex != 0 { 2 } else { 1 };
+    let n = if dedup.logical_alias_ifindex != 0 {
+        2
+    } else {
+        1
+    };
     dynamic_neighbors.shard_mac_epoch(dedup.shard_indices[0] as usize) == dedup.epochs[0]
         && (n == 1
             || dynamic_neighbors.shard_mac_epoch(dedup.shard_indices[1] as usize)
