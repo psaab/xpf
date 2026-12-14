@@ -357,7 +357,8 @@ fn dpi_custom_sni_suffix_overlay_overrides_generic_tls() {
             ip_proto: PROTO_TCP,
             dst_port_low: 0,
             dst_port_high: 0,
-            host_patterns: vec![HostPattern::parse("*.github.com").expect("pattern")],
+            host_patterns: Vec::new(),
+            sni_patterns: vec![HostPattern::parse("*.github.com").expect("pattern")],
             payload_prefix: Vec::new(),
         },
         "developer",
@@ -1115,4 +1116,79 @@ fn dpi_unknown_base_protocol_fails_closed_19633() {
     assert_ne!(v_http.app_id, 60131);
     assert!(!v_http.custom_match);
     assert_eq!(v_http.proto, L7Proto::Http);
+}
+
+#[test]
+fn dpi_sni_and_hostname_preserve_protocol_source_19634() {
+    let cat = DpiCatalog::from_snapshot(&DpiConfigSnapshot {
+        enabled: true,
+        custom_signatures: vec![
+            DpiCustomSignatureSnapshot {
+                app_id: 60140,
+                name: "tls-quic-only".to_string(),
+                sni_patterns: vec!["shared.example.com".to_string()],
+                ..Default::default()
+            },
+            DpiCustomSignatureSnapshot {
+                app_id: 60141,
+                name: "http-dns-only".to_string(),
+                hostnames: vec!["shared.example.com".to_string()],
+                ..Default::default()
+            },
+            DpiCustomSignatureSnapshot {
+                app_id: 60142,
+                name: "dual-distinct".to_string(),
+                hostnames: vec!["host-only.example.com".to_string()],
+                sni_patterns: vec!["sni-only.example.com".to_string()],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+
+    // Identical name "shared.example.com" across all four protocols:
+    // TLS and QUIC match SNI rule (60140), never hostname rule (60141).
+    let tls = build_tls_client_hello("shared.example.com");
+    let v_tls = cat.resolve_verdict(&inspect_l4_payload(PROTO_TCP, 50000, 443, &tls), PROTO_TCP, 443, &tls);
+    assert_eq!(v_tls.app_id, 60140);
+    assert!(v_tls.custom_match);
+
+    let quic = build_rfc9001_quic_v1_initial("shared.example.com");
+    let v_quic = cat.resolve_verdict(&inspect_l4_payload(PROTO_UDP, 50001, 443, &quic), PROTO_UDP, 443, &quic);
+    assert_eq!(v_quic.app_id, 60140);
+    assert!(v_quic.custom_match);
+
+    // HTTP Host and DNS QNAME match hostname rule (60141), never SNI rule (60140).
+    let http = b"GET / HTTP/1.1\r\nHost: shared.example.com\r\n\r\n";
+    let v_http = cat.resolve_verdict(&inspect_l4_payload(PROTO_TCP, 50002, 80, http), PROTO_TCP, 80, http);
+    assert_eq!(v_http.app_id, 60141);
+    assert!(v_http.custom_match);
+
+    let dns = build_dns_query("shared.example.com");
+    let v_dns = cat.resolve_verdict(&inspect_l4_payload(PROTO_UDP, 50003, 53, &dns), PROTO_UDP, 53, &dns);
+    assert_eq!(v_dns.app_id, 60141);
+    assert!(v_dns.custom_match);
+
+    // SNI-only rule alone must not match HTTP or DNS; hostname-only rule alone must not match TLS or QUIC.
+    let sni_only_cat = DpiCatalog::from_snapshot(&DpiConfigSnapshot {
+        enabled: true,
+        custom_signatures: vec![DpiCustomSignatureSnapshot {
+            app_id: 60143,
+            name: "sni-only-app".to_string(),
+            sni_patterns: vec!["shared.example.com".to_string()],
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    assert!(!sni_only_cat.resolve_verdict(&inspect_l4_payload(PROTO_TCP, 50002, 80, http), PROTO_TCP, 80, http).custom_match);
+    assert!(!sni_only_cat.resolve_verdict(&inspect_l4_payload(PROTO_UDP, 50003, 53, &dns), PROTO_UDP, 53, &dns).custom_match);
+
+    // Dual-distinct rule must not cross-match hostname pattern on TLS or SNI pattern on HTTP.
+    let tls_wrong = build_tls_client_hello("host-only.example.com");
+    let v_tls_wrong = cat.resolve_verdict(&inspect_l4_payload(PROTO_TCP, 50004, 443, &tls_wrong), PROTO_TCP, 443, &tls_wrong);
+    assert!(!v_tls_wrong.custom_match);
+
+    let http_wrong = b"GET / HTTP/1.1\r\nHost: sni-only.example.com\r\n\r\n";
+    let v_http_wrong = cat.resolve_verdict(&inspect_l4_payload(PROTO_TCP, 50005, 80, http_wrong), PROTO_TCP, 80, http_wrong);
+    assert!(!v_http_wrong.custom_match);
 }

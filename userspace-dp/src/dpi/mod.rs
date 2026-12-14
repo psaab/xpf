@@ -27,9 +27,9 @@ pub(crate) mod worker;
 mod dpi_tests;
 
 pub(crate) use catalog::DpiCatalog;
-pub(crate) use dissectors::{inspect_l4_payload, DissectResult};
+pub(crate) use dissectors::{DissectResult, HostSource, inspect_l4_payload};
 pub(crate) use late_binding::{
-    evaluate_late_binding_policy, LateBindingAction, LateBindingPolicyContext,
+    LateBindingAction, LateBindingPolicyContext, evaluate_late_binding_policy,
 };
 pub(crate) use worker::{DpiPacketOutcome, DpiWorkerState};
 
@@ -163,13 +163,18 @@ impl L7Proto {
     }
 
     /// Resolve a protocol name (short key, canonical `junos:*`, or common alias).
+    /// Strips at most one case-insensitive `junos:` or `junos-` prefix with zero
+    /// heap allocations so Go (`isValidCustomAppProtocolHint`) and Rust match 1:1 (#19633).
     pub(crate) fn from_name(name: &str) -> Option<Self> {
         let trimmed = name.trim();
-        let stripped = trimmed
-            .strip_prefix("junos:")
-            .or_else(|| trimmed.strip_prefix("JUNOS:"))
-            .or_else(|| trimmed.strip_prefix("junos-"))
-            .unwrap_or(trimmed);
+        let stripped = if trimmed.len() >= 6
+            && (trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"junos:")
+                || trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"junos-"))
+        {
+            &trimmed[6..]
+        } else {
+            trimmed
+        };
         if stripped.eq_ignore_ascii_case("tls")
             || stripped.eq_ignore_ascii_case("ssl")
             || stripped.eq_ignore_ascii_case("https")
@@ -185,7 +190,8 @@ impl L7Proto {
             Some(L7Proto::Dns)
         } else if stripped.eq_ignore_ascii_case("ssh") {
             Some(L7Proto::Ssh)
-        } else if stripped.eq_ignore_ascii_case("wireguard") || stripped.eq_ignore_ascii_case("wg") {
+        } else if stripped.eq_ignore_ascii_case("wireguard") || stripped.eq_ignore_ascii_case("wg")
+        {
             Some(L7Proto::WireGuard)
         } else if stripped.eq_ignore_ascii_case("ntp") {
             Some(L7Proto::Ntp)
@@ -226,7 +232,9 @@ impl Default for InlineHostBuf {
 
 impl std::fmt::Debug for InlineHostBuf {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("InlineHostBuf").field(&self.as_str()).finish()
+        f.debug_tuple("InlineHostBuf")
+            .field(&self.as_str())
+            .finish()
     }
 }
 
@@ -383,7 +391,9 @@ pub(crate) struct DpiWorkerStats {
 
 impl DpiWorkerStats {
     pub(crate) fn accumulate(&mut self, other: &Self) {
-        self.packets_inspected = self.packets_inspected.saturating_add(other.packets_inspected);
+        self.packets_inspected = self
+            .packets_inspected
+            .saturating_add(other.packets_inspected);
         self.bytes_inspected = self.bytes_inspected.saturating_add(other.bytes_inspected);
         self.flows_classified = self.flows_classified.saturating_add(other.flows_classified);
         self.flows_unknown_final = self
@@ -420,7 +430,8 @@ impl DpiWorkerStats {
             .flows_seeded_from_ha_sync
             .saturating_add(other.flows_seeded_from_ha_sync);
         for i in 0..L7Proto::COUNT {
-            self.per_proto_flows[i] = self.per_proto_flows[i].saturating_add(other.per_proto_flows[i]);
+            self.per_proto_flows[i] =
+                self.per_proto_flows[i].saturating_add(other.per_proto_flows[i]);
         }
     }
 }

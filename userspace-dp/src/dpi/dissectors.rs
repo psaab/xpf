@@ -5,13 +5,25 @@
 //! All slice accesses are bounds-checked so malformed or truncated packets can
 //! never panic or read out of bounds.
 
-use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM};
+use ring::aead::{self, AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::hkdf;
 
 use super::{InlineHostBuf, L7Proto};
 
 const PROTO_TCP: u8 = 6;
 const PROTO_UDP: u8 = 17;
+
+/// Protocol family that supplied [`DissectResult::host`] (#19634).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum HostSource {
+    #[default]
+    None = 0,
+    /// HTTP Host header or DNS QNAME (`hostname` schema field).
+    Hostname = 1,
+    /// TLS or QUIC Server Name Indication (`sni` schema field).
+    Sni = 2,
+}
 
 /// Outcome of inspecting a single L4 payload slice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -30,6 +42,18 @@ impl DissectResult {
             proto: L7Proto::Unknown,
             host: InlineHostBuf::empty(),
             final_confidence: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn host_source(&self) -> HostSource {
+        if self.host.is_empty() {
+            return HostSource::None;
+        }
+        match self.proto {
+            L7Proto::Tls | L7Proto::Quic => HostSource::Sni,
+            L7Proto::Http | L7Proto::Dns => HostSource::Hostname,
+            _ => HostSource::None,
         }
     }
 }
@@ -340,7 +364,8 @@ pub(crate) fn dissect_quic(payload: &[u8]) -> Option<DissectResult> {
     }
     let after_cids = scid_len_pos + 1 + scid_len;
     let pkt_type = (payload[0] & 0x30) >> 4;
-    let is_initial = (is_v1 && pkt_type == 0) || (is_v2 && pkt_type == 1) || (is_draft && pkt_type == 0);
+    let is_initial =
+        (is_v1 && pkt_type == 0) || (is_v2 && pkt_type == 1) || (is_draft && pkt_type == 0);
 
     let mut host = InlineHostBuf::empty();
     if is_initial {
@@ -398,11 +423,12 @@ fn decrypt_quic_initial_and_parse_sni(
         0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d,
         0xcb, 0xf9, 0xbd, 0x2e, 0xd9,
     ];
-    let (salt, key_label, iv_label, hp_label): (&[u8], &[u8], &[u8], &[u8]) = if version == 0x6b33_43cf {
-        (&SALT_V2, b"quicv2 key", b"quicv2 iv", b"quicv2 hp")
-    } else {
-        (&SALT_V1, b"quic key", b"quic iv", b"quic hp")
-    };
+    let (salt, key_label, iv_label, hp_label): (&[u8], &[u8], &[u8], &[u8]) =
+        if version == 0x6b33_43cf {
+            (&SALT_V2, b"quicv2 key", b"quicv2 iv", b"quicv2 hp")
+        } else {
+            (&SALT_V1, b"quic key", b"quic iv", b"quic hp")
+        };
 
     let initial_secret = hkdf::Salt::new(hkdf::HKDF_SHA256, salt).extract(dcid);
     let mut client_in = [0u8; 32];
@@ -581,13 +607,21 @@ fn decode_quic_varint(buf: &[u8], pos: usize) -> Option<(u64, usize)> {
 }
 
 /// DNS over UDP dissector + QNAME extraction.
-pub(crate) fn dissect_dns_udp(src_port: u16, dst_port: u16, payload: &[u8]) -> Option<DissectResult> {
+pub(crate) fn dissect_dns_udp(
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> Option<DissectResult> {
     let port_hint = dst_port == 53 || src_port == 53 || dst_port == 5353 || src_port == 5353;
     dissect_dns_message(payload, port_hint)
 }
 
 /// DNS over TCP dissector (2-byte length prefix + DNS message).
-pub(crate) fn dissect_dns_tcp(src_port: u16, dst_port: u16, payload: &[u8]) -> Option<DissectResult> {
+pub(crate) fn dissect_dns_tcp(
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> Option<DissectResult> {
     if payload.len() < 14 {
         return None;
     }
@@ -857,11 +891,7 @@ pub(crate) fn dissect_mysql(payload: &[u8]) -> Option<DissectResult> {
 }
 
 /// Redis RESP protocol dissector.
-pub(crate) fn dissect_redis(
-    src_port: u16,
-    dst_port: u16,
-    payload: &[u8],
-) -> Option<DissectResult> {
+pub(crate) fn dissect_redis(src_port: u16, dst_port: u16, payload: &[u8]) -> Option<DissectResult> {
     if payload.len() < 5 {
         return None;
     }
@@ -889,8 +919,9 @@ pub(crate) fn dissect_redis(
     let short_resp = payload.starts_with(b"+PONG\r\n")
         || (redis_port && (payload.starts_with(b"+OK\r\n") || payload.starts_with(b"PING\r\n")))
         || (payload.starts_with(b"-ERR ")
-            && find_crlf_or_lf(&payload[..payload.len().min(128)])
-                .is_some_and(|eol| payload.get(eol) == Some(&b'\r') && payload.get(eol + 1) == Some(&b'\n')));
+            && find_crlf_or_lf(&payload[..payload.len().min(128)]).is_some_and(|eol| {
+                payload.get(eol) == Some(&b'\r') && payload.get(eol + 1) == Some(&b'\n')
+            }));
     if short_resp {
         return Some(DissectResult {
             proto: L7Proto::Redis,

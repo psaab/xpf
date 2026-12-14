@@ -6,7 +6,7 @@
 
 use rustc_hash::FxHashMap;
 
-use super::{DissectResult, DpiPendingAction, DpiVerdict, InlineHostBuf, L7Proto};
+use super::{DissectResult, DpiPendingAction, DpiVerdict, HostSource, InlineHostBuf, L7Proto};
 
 pub(crate) const DEFAULT_DPI_MAX_PACKETS: u8 = 12;
 pub(crate) const MAX_DPI_MAX_PACKETS: u8 = 64;
@@ -118,7 +118,10 @@ pub(crate) struct DpiCustomRule {
     /// Optional destination port range (`0` = unconstrained).
     pub(crate) dst_port_low: u16,
     pub(crate) dst_port_high: u16,
+    /// HTTP Host / DNS QNAME patterns (`hostname` schema field, #19634).
     pub(crate) host_patterns: Vec<HostPattern>,
+    /// TLS / QUIC SNI patterns (`sni` schema field, #19634).
+    pub(crate) sni_patterns: Vec<HostPattern>,
     pub(crate) payload_prefix: Vec<u8>,
 }
 
@@ -127,6 +130,7 @@ impl DpiCustomRule {
         let best_host = self
             .host_patterns
             .iter()
+            .chain(self.sni_patterns.iter())
             .map(HostPattern::specificity_score)
             .max()
             .unwrap_or((0, 0));
@@ -171,12 +175,14 @@ impl DpiCustomRule {
                 return false;
             }
         }
-        if !self.host_patterns.is_empty() {
-            if dissected.host.is_empty()
-                || !self
-                    .host_patterns
-                    .iter()
-                    .any(|p| p.matches_host_buf(&dissected.host))
+        if !self.host_patterns.is_empty() || !self.sni_patterns.is_empty() {
+            let candidates = match dissected.host_source() {
+                HostSource::Hostname => &self.host_patterns,
+                HostSource::Sni => &self.sni_patterns,
+                HostSource::None => return false,
+            };
+            if candidates.is_empty()
+                || !candidates.iter().any(|p| p.matches_host_buf(&dissected.host))
             {
                 return false;
             }
@@ -190,6 +196,7 @@ impl DpiCustomRule {
         }
         // A custom rule must carry at least one L7, transport, port, or prefix constraint (#19632).
         !self.host_patterns.is_empty()
+            || !self.sni_patterns.is_empty()
             || !self.payload_prefix.is_empty()
             || self.base_proto.is_some()
             || self.dst_port_low != 0
@@ -314,9 +321,10 @@ impl DpiCatalog {
                     host_patterns.push(parsed);
                 }
             }
+            let mut sni_patterns = Vec::new();
             for pat in &sig.sni_patterns {
                 if let Some(parsed) = HostPattern::parse(pat) {
-                    host_patterns.push(parsed);
+                    sni_patterns.push(parsed);
                 }
             }
             // #19633: Fail closed on unknown non-empty base_protocol instead of
@@ -343,6 +351,7 @@ impl DpiCatalog {
                 dst_port_low: sig.dst_port_low,
                 dst_port_high: sig.dst_port_high,
                 host_patterns,
+                sni_patterns,
                 payload_prefix,
             });
         }
