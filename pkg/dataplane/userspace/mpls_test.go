@@ -1,8 +1,10 @@
 package userspace
 
 import (
+	"encoding/json"
 	"net"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/psaab/xpf/pkg/config"
@@ -178,5 +180,57 @@ func TestConvertKernelMPLSRouteMultiPathAndVRF19577(t *testing.T) {
 	}
 	if _, ok := convertKernelMPLSRoute(unknownVrf, vrfMap, lookup); ok {
 		t.Fatalf("expected unknown non-main kernel table route to be rejected fail-closed")
+	}
+}
+
+func TestConvertKernelMPLSRouteMixedUnlabeledPathEncodesEmptyArray19664(t *testing.T) {
+	lookup := func(idx int) kernelMPLSLinkInfo {
+		switch idx {
+		case 10:
+			return kernelMPLSLinkInfo{Name: "ge-0/0/0.0"}
+		case 11:
+			return kernelMPLSLinkInfo{Name: "ge-0/0/1.0"}
+		default:
+			return kernelMPLSLinkInfo{}
+		}
+	}
+
+	in100 := 100
+	mpRoute := netlink.Route{
+		MPLSDst:  &in100,
+		Protocol: netlink.RouteProtocol(unix.RTPROT_BGP),
+		MultiPath: []*netlink.NexthopInfo{
+			{
+				LinkIndex: 10,
+				Hops:      0,
+				Gw:        net.ParseIP("10.0.0.2"),
+				NewDst:    &netlink.MPLSDestination{Labels: []int{200}},
+			},
+			{
+				LinkIndex: 11,
+				Hops:      0,
+				Gw:        net.ParseIP("10.0.0.6"),
+				NewDst:    nil, // unlabeled PHP path (no NewDst attribute)
+			},
+		},
+	}
+	got, ok := convertKernelMPLSRoute(mpRoute, nil, lookup)
+	if !ok || got.Action != "swap" {
+		t.Fatalf("expected mixed multipath route to convert as swap, got ok=%v %+v", ok, got)
+	}
+	if len(got.PathOutLabels) != 2 || got.PathOutLabels[1] == nil || len(got.PathOutLabels[1]) != 0 {
+		t.Fatalf("expected non-nil empty inner slice for unlabeled path, got %#v", got.PathOutLabels)
+	}
+
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("json.Marshal(MplsLabelRouteSnapshot): %v", err)
+	}
+	s := string(raw)
+	if !strings.Contains(s, `"path_out_labels":[[200],[]]`) {
+		t.Fatalf("expected JSON to contain `\"path_out_labels\":[[200],[]]`, got: %s", s)
+	}
+	if strings.Contains(s, "null") {
+		t.Fatalf("mixed multipath MPLS route JSON must not contain null: %s", s)
 	}
 }

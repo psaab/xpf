@@ -7085,6 +7085,7 @@ fn wire_fixture_completeness_16132() {
                     {
                         assert!(
                             pending_attrs.contains("null_tolerant_vec")
+                                || pending_attrs.contains("null_tolerant_nested_vec")
                                 || pending_attrs.contains("null_tolerant_u64")
                                 || pending_attrs.contains("deserialize_present_key_ring")
                                 || pending_attrs.contains("deserialize_userspace_snapshot")

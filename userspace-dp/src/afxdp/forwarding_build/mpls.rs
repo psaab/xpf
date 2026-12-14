@@ -428,3 +428,180 @@ fn parse_cidr_v6(raw: &str) -> Option<(Ipv6Addr, u8)> {
         Some((ip, 128))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mpls::{MplsIngressOutcome, MplsLabelWord, process_mpls_ingress};
+    use crate::protocol::{
+        ConfigSnapshot, ControlRequest, InterfaceSnapshot, MplsConfigSnapshot,
+        MplsImpositionRouteSnapshot, MplsLabelRouteSnapshot, NeighborSnapshot,
+    };
+
+    fn make_labeled_ipv4_pkt(in_label: u32, src_last: u8, dst_last: u8) -> Vec<u8> {
+        let mut pkt = vec![0u8; 14 + 4 + 20];
+        pkt[0..6].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x0a]);
+        pkt[6..12].copy_from_slice(&[0x02, 0x99, 0x00, 0x00, 0x00, src_last]);
+        pkt[12..14].copy_from_slice(&0x8847u16.to_be_bytes());
+        let word = MplsLabelWord {
+            label: in_label,
+            tc: 0,
+            bos: true,
+            ttl: 64,
+        };
+        pkt[14..18].copy_from_slice(&word.encode());
+        pkt[18] = 0x45;
+        pkt[20..22].copy_from_slice(&20u16.to_be_bytes());
+        pkt[26] = 64;
+        pkt[30..34].copy_from_slice(&[10, 1, 0, src_last]);
+        pkt[34..38].copy_from_slice(&[10, 2, 0, dst_last]);
+        pkt
+    }
+
+    #[test]
+    fn mpls_mixed_swap_php_path_out_labels_json_roundtrip_19664() {
+        let base_snap = ConfigSnapshot {
+            version: 90,
+            generation: 1,
+            interfaces: vec![
+                InterfaceSnapshot {
+                    name: "ge-0/0/0.0".into(),
+                    linux_name: "ge-0-0-0".into(),
+                    ifindex: 10,
+                    hardware_addr: "02:00:00:00:00:0a".into(),
+                    mtu: 1500,
+                    family_mpls: true,
+                    ..Default::default()
+                },
+                InterfaceSnapshot {
+                    name: "ge-0/0/1.0".into(),
+                    linux_name: "ge-0-0-1".into(),
+                    ifindex: 11,
+                    hardware_addr: "02:00:00:00:00:0b".into(),
+                    mtu: 1500,
+                    family_mpls: true,
+                    ..Default::default()
+                },
+            ],
+            neighbors: vec![
+                NeighborSnapshot {
+                    ifindex: 10,
+                    family: "inet".into(),
+                    ip: "10.0.0.2".into(),
+                    mac: "02:00:00:00:00:22".into(),
+                    state: "reachable".into(),
+                    ..Default::default()
+                },
+                NeighborSnapshot {
+                    ifindex: 11,
+                    family: "inet".into(),
+                    ip: "10.0.0.6".into(),
+                    mac: "02:00:00:00:00:66".into(),
+                    state: "reachable".into(),
+                    ..Default::default()
+                },
+            ],
+            mpls: Some(MplsConfigSnapshot {
+                enabled_interfaces: vec!["ge-0/0/0.0".into(), "ge-0/0/1.0".into()],
+                label_routes: vec![MplsLabelRouteSnapshot {
+                    in_label: 100,
+                    action: "swap".into(),
+                    out_labels: vec![200],
+                    path_out_labels: vec![vec![200], vec![]],
+                    next_hops: vec!["10.0.0.2".into(), "10.0.0.6".into()],
+                    next_hop_weights: vec![1, 1],
+                    egress_interfaces: vec!["ge-0/0/0.0".into(), "ge-0/0/1.0".into()],
+                    source: "bgp".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let base_req = ControlRequest {
+            request_type: "apply_snapshot".into(),
+            snapshot: Some(base_snap),
+            ..Default::default()
+        };
+        let empty_inner_json = serde_json::to_string(&base_req).expect("serialize ControlRequest");
+        assert!(
+            empty_inner_json.contains(r#""path_out_labels":[[200],[]]"#),
+            "wire JSON must encode empty inner array: {empty_inner_json}"
+        );
+        let null_inner_json = empty_inner_json.replace(
+            r#""path_out_labels":[[200],[]]"#,
+            r#""path_out_labels":[[200],null]"#,
+        );
+        assert!(null_inner_json.contains(r#""path_out_labels":[[200],null]"#));
+
+        // Explicit outer `"path_out_labels":null` must also decode cleanly as empty Vec.
+        let null_outer_json = empty_inner_json.replace(
+            r#""path_out_labels":[[200],[]]"#,
+            r#""path_out_labels":null"#,
+        );
+        let null_outer_req: ControlRequest = serde_json::from_str(&null_outer_json)
+            .expect("ControlRequest must decode outer null path_out_labels");
+        assert!(
+            null_outer_req.snapshot.unwrap().mpls.unwrap().label_routes[0]
+                .path_out_labels
+                .is_empty()
+        );
+
+        for req_json in [empty_inner_json, null_inner_json] {
+            let req: ControlRequest = serde_json::from_str(&req_json)
+                .expect("ControlRequest must decode mixed path_out_labels");
+            let snap = req.snapshot.expect("snapshot present");
+            let lr = &snap.mpls.as_ref().unwrap().label_routes[0];
+            assert_eq!(lr.path_out_labels, vec![vec![200u32], vec![]]);
+
+            let fwd = build_forwarding_state(&snap);
+            let entry = fwd
+                .mpls
+                .lookup(100, true)
+                .expect("LFIB label 100 installed");
+            match &entry.action {
+                MplsAction::Swap { paths, .. } => {
+                    assert_eq!(paths.len(), 2, "both swap and PHP paths must be installed");
+                    assert!(!paths[0].is_php);
+                    assert_eq!(paths[0].out_labels.as_slice(), &[200]);
+                    assert_eq!(paths[0].egress_ifindex, 10);
+                    assert!(paths[1].is_php);
+                    assert!(paths[1].out_labels.is_empty());
+                    assert_eq!(paths[1].egress_ifindex, 11);
+                }
+                other => panic!("expected mixed Swap action, got {other:?}"),
+            }
+
+            let mut saw_swap = false;
+            let mut saw_php = false;
+            let mut out = vec![0u8; 256];
+            for i in 1u8..=32 {
+                let pkt = make_labeled_ipv4_pkt(100, i, i);
+                match process_mpls_ingress(&pkt, 10, &fwd.mpls, &mut out, |nh| Some(nh.dst_mac)) {
+                    MplsIngressOutcome::Transmit {
+                        egress_ifindex,
+                        len,
+                        ..
+                    } => {
+                        let et = u16::from_be_bytes([out[12], out[13]]);
+                        if egress_ifindex == 10 {
+                            assert_eq!(et, 0x8847);
+                            let word = MplsLabelWord::decode([out[14], out[15], out[16], out[17]]);
+                            assert_eq!(word.label, 200);
+                            saw_swap = true;
+                        } else if egress_ifindex == 11 {
+                            assert_eq!(et, 0x0800, "PHP path must emit unlabeled IPv4");
+                            assert_eq!(len, 14 + 20);
+                            saw_php = true;
+                        }
+                    }
+                    other => panic!("unexpected outcome: {other:?}"),
+                }
+            }
+            assert!(
+                saw_swap && saw_php,
+                "expected both swap and PHP paths exercised"
+            );
+        }
+    }
+}

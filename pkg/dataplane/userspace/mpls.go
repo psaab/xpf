@@ -451,7 +451,9 @@ func populateKernelMPLSMultiPath(
 		} else if isImpNull {
 			entry.PathOutLabels = append(entry.PathOutLabels, []uint32{3})
 		} else {
-			entry.PathOutLabels = append(entry.PathOutLabels, nil)
+			// Emit a non-nil empty inner slice so JSON encodes `[]` rather than
+			// `null` when combined with a labeled swap path (#19664).
+			entry.PathOutLabels = append(entry.PathOutLabels, []uint32{})
 		}
 	}
 	if !anyEgressIface {

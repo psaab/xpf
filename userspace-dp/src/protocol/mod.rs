@@ -111,6 +111,21 @@ where
     Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// Deserialize a `Vec<Vec<T>>` that tolerates explicit JSON `null` at BOTH
+/// the outer array level and any inner element level as empty vectors (#19664).
+pub(crate) fn null_tolerant_nested_vec<'de, D, T>(deserializer: D) -> Result<Vec<Vec<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    use serde::Deserialize as _;
+    let outer = Option::<Vec<Option<Vec<T>>>>::deserialize(deserializer)?.unwrap_or_default();
+    Ok(outer
+        .into_iter()
+        .map(|inner| inner.unwrap_or_default())
+        .collect())
+}
+
 /// #17134: the scalar sibling of `null_tolerant_vec` for `u64` counters
 /// (the typed `UserspaceSnapshot.workers` / `ring_entries`): an explicit
 /// JSON `null` from an older daemon decodes as 0 instead of rejecting the

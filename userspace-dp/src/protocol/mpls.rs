@@ -30,7 +30,7 @@ pub(crate) struct MplsLabelRouteSnapshot {
         rename = "path_out_labels",
         default,
         skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "crate::protocol::null_tolerant_vec"
+        deserialize_with = "crate::protocol::null_tolerant_nested_vec"
     )]
     pub path_out_labels: Vec<Vec<u32>>,
     /// Next-hop IP addresses (parallel to `next_hop_weights` / `egress_interfaces`).
