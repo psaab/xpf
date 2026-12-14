@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -79,6 +80,9 @@ func TestCLISizeValidationAndEffectiveMetadata(t *testing.T) {
 			var out, errBuf bytes.Buffer
 			if rc := run(tc.args, &out, &errBuf); rc == 0 {
 				t.Fatalf("expected %v to fail, got rc=0 stdout=%s", tc.args, out.String())
+			}
+			if !strings.Contains(errBuf.String(), "minimum valid frame size") {
+				t.Fatalf("expected minimum-size validation error for %v, got stderr=%q", tc.args, errBuf.String())
 			}
 		})
 	}
@@ -166,6 +170,9 @@ func TestCLIFlowCountValidationAndAgreement(t *testing.T) {
 				}
 				if rc := run(args, &out, &errBuf); rc == 0 {
 					t.Fatalf("expected %v to fail, got rc=0 stdout=%s", args, out.String())
+				}
+				if !strings.Contains(errBuf.String(), "invalid -flows") {
+					t.Fatalf("expected invalid -flows error for %v, got stderr=%q", args, errBuf.String())
 				}
 			})
 		}
@@ -276,6 +283,55 @@ func TestLoopbackSessionKeepsReceiverAliveAndUnblocksOnEarlyExit(t *testing.T) {
 		}
 		if elapsed > time.Second {
 			t.Fatalf("full-queue producer did not unblock promptly: %v", elapsed)
+		}
+	})
+
+	t.Run("finite_sink_timeout_after_full_delivery_succeeds", func(t *testing.T) {
+		// Even when sinkTimeout > 0 is short enough to expire right around
+		// shutdown, a run whose generator finished cleanly and delivered every
+		// frame must not fail spuriously.
+		for i := 0; i < 5; i++ {
+			mem := trafficgen.NewMemBackend(64, trafficgen.FaultInjector{})
+			gen := trafficgen.NewGenerator(trafficgen.GenConfig{
+				PacketSize: 64,
+				Flows:      2,
+				PPS:        0,
+				Batch:      16,
+				MaxPackets: 16,
+			}, mem)
+			sink := trafficgen.NewSink(mem)
+
+			_, err := runLoopbackSession(context.Background(), gen, sink, 25*time.Millisecond, time.Second)
+			_ = mem.Close()
+			if err != nil {
+				t.Fatalf("iter %d: unexpected error after full delivery: %v", i, err)
+			}
+			if gen.Sent() != 16 || sink.Valid() != 16 {
+				t.Fatalf("iter %d: sent=%d valid=%d want 16, 16", i, gen.Sent(), sink.Valid())
+			}
+		}
+	})
+
+	t.Run("duplicates_do_not_cut_drain_short", func(t *testing.T) {
+		mem := trafficgen.NewMemBackend(64, trafficgen.FaultInjector{DupEvery: 2})
+		defer mem.Close()
+
+		const total = 20
+		gen := trafficgen.NewGenerator(trafficgen.GenConfig{
+			PacketSize: 64,
+			Flows:      2,
+			PPS:        0,
+			Batch:      20,
+			MaxPackets: total,
+		}, mem)
+		sink := trafficgen.NewSink(mem)
+
+		if _, err := runLoopbackSession(context.Background(), gen, sink, 0, time.Second); err != nil {
+			t.Fatalf("runLoopbackSession: %v", err)
+		}
+		if accountedDeliveries(sink) != total {
+			t.Fatalf("accounted=%d want %d (valid=%d dup=%d recv=%d)",
+				accountedDeliveries(sink), total, sink.Valid(), sink.Dup(), sink.Received())
 		}
 	})
 }

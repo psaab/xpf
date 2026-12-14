@@ -430,6 +430,7 @@ func runLoopbackSession(
 
 	start := time.Now()
 	genErr := gen.Run(genCtx)
+	genAborted := genCtx.Err() != nil
 	secs := time.Since(start).Seconds()
 	if secs <= 0 {
 		secs = 1e-9
@@ -444,7 +445,7 @@ func runLoopbackSession(
 	var sinkErr error
 	sinkJoined := false
 	deadline := time.Now().Add(drainTimeout)
-	for sink.Received() < gen.Sent() && time.Now().Before(deadline) {
+	for accountedDeliveries(sink) < gen.Sent() && time.Now().Before(deadline) {
 		select {
 		case sinkErr = <-sinkDone:
 			sinkJoined = true
@@ -463,11 +464,21 @@ func runLoopbackSession(
 	if sinkErr != nil {
 		return secs, sinkErr
 	}
-	if sinkExitedEarly.Load() && ctx.Err() == nil {
-		return secs, fmt.Errorf("loopback receiver exited before generator completed (sent=%d recv=%d)",
-			gen.Sent(), sink.Received())
+	if sinkExitedEarly.Load() && ctx.Err() == nil && (genAborted || accountedDeliveries(sink) < gen.Sent()) {
+		return secs, fmt.Errorf("loopback receiver exited before generator completed (sent=%d accounted=%d)",
+			gen.Sent(), accountedDeliveries(sink))
 	}
 	return secs, nil
+}
+
+func accountedDeliveries(sink *trafficgen.Sink) uint64 {
+	v := sink.Valid()
+	d := sink.Dup()
+	unique := uint64(0)
+	if v > d {
+		unique = v - d
+	}
+	return unique + sink.Corrupt()
 }
 
 func buildLoopbackSinkReport(backend string, sink *trafficgen.Sink, sent uint64) sinkReport {
