@@ -59,6 +59,14 @@ func TestRelay6MultiIAReleaseAndDeclineSubsetReplies19764(t *testing.T) {
 	}
 	iaNA99 := &dhcpv6.OptIANA{IaId: [4]byte{0, 0, 0, 99}}
 	iaPD2 := &dhcpv6.OptIAPD{IaId: [4]byte{0, 0, 0, 2}}
+	seventeenIAs := make([]dhcpv6.Option, 17)
+	for idx := range seventeenIAs {
+		seventeenIAs[idx] = &dhcpv6.OptIANA{IaId: [4]byte{0, 0, 0, byte(idx + 1)}}
+	}
+	iaNA17NoBinding := &dhcpv6.OptIANA{
+		IaId:    [4]byte{0, 0, 0, 17},
+		Options: dhcpv6.IdentityOptions{Options: dhcpv6.Options{&dhcpv6.OptStatusCode{StatusCode: iana.StatusNoBinding}}},
+	}
 
 	cases := []struct {
 		name         string
@@ -180,6 +188,56 @@ func TestRelay6MultiIAReleaseAndDeclineSubsetReplies19764(t *testing.T) {
 			reqIAs:       []dhcpv6.Option{iaNA1, iaNA2},
 			replyType:    dhcpv6.MessageTypeReply,
 			replyIAs:     []dhcpv6.Option{iaNA2},
+			wantForward:  false,
+			wantDropNoRq: 1,
+		},
+		{
+			name:        "Release_17IAs_FullEcho_Forwarded",
+			reqType:     dhcpv6.MessageTypeRelease,
+			reqIAs:      seventeenIAs,
+			replyType:   dhcpv6.MessageTypeReply,
+			replyIAs:    seventeenIAs,
+			wantForward: true,
+		},
+		{
+			name:        "Decline_17IAs_FullEcho_Forwarded",
+			reqType:     dhcpv6.MessageTypeDecline,
+			reqIAs:      seventeenIAs,
+			replyType:   dhcpv6.MessageTypeReply,
+			replyIAs:    seventeenIAs,
+			wantForward: true,
+		},
+		{
+			name:        "Release_17IAs_SubsetWithinFirst16_Forwarded",
+			reqType:     dhcpv6.MessageTypeRelease,
+			reqIAs:      seventeenIAs,
+			replyType:   dhcpv6.MessageTypeReply,
+			replyIAs:    []dhcpv6.Option{iaNA2NoBinding},
+			wantForward: true,
+		},
+		{
+			name:        "Release_17IAs_IALessSuccess_Forwarded",
+			reqType:     dhcpv6.MessageTypeRelease,
+			reqIAs:      seventeenIAs,
+			replyType:   dhcpv6.MessageTypeReply,
+			replyIAs:    nil,
+			wantForward: true,
+		},
+		{
+			name:         "Release_17IAs_SubsetBeyond16Bound_FailClosed",
+			reqType:      dhcpv6.MessageTypeRelease,
+			reqIAs:       seventeenIAs,
+			replyType:    dhcpv6.MessageTypeReply,
+			replyIAs:     []dhcpv6.Option{iaNA17NoBinding},
+			wantForward:  false,
+			wantDropNoRq: 1,
+		},
+		{
+			name:         "Release_2IAs_17IAReplyOverflow_Dropped",
+			reqType:      dhcpv6.MessageTypeRelease,
+			reqIAs:       []dhcpv6.Option{iaNA1, iaNA2},
+			replyType:    dhcpv6.MessageTypeReply,
+			replyIAs:     seventeenIAs,
 			wantForward:  false,
 			wantDropNoRq: 1,
 		},

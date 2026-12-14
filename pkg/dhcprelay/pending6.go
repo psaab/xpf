@@ -22,17 +22,6 @@ type pending6Key struct {
 	iaid    [4]byte
 }
 
-// pending6Entry is the payload bound to a pending6Key (#14181, #19387): the
-// address of the client (or downstream relay) whose packet the relay forwarded
-// upstream, the recorded request message type, and whether a Solicit requested
-// RFC 8415 Rapid Commit (Option 14). A Relay-Reply is forwarded only when its
-// outer peer-address equals this recorded address, so a forged reply cannot
-// redirect a pending transaction to loopback or a third party. Stored as a
-// fixed 16-byte array plus scalar flags so the pending ring stays
-// allocation-free and carries cleanly across snapshot/adopt reloads; the empty
-// payload (unknown client — entries adopted from a pre-#14181 table shape in
-// tests, which never happens in production where insert always carries the
-// peer) fails closed on the reply path.
 // pending6MaxSubsetIAs bounds the number of distinct (IA type, IAID) pairs
 // retained on a Release or Decline pending entry so multi-IA subset replies
 // (RFC 8415 §18.3.7/§18.3.8) can be verified without heap allocation or
@@ -45,6 +34,7 @@ type pending6IA struct {
 	iaid   [4]byte
 }
 
+// pending6IALess defines the canonical total order over (iaType, iaid) pairs.
 func pending6IALess(a, b pending6IA) bool {
 	if a.iaType != b.iaType {
 		return a.iaType < b.iaType
@@ -52,14 +42,63 @@ func pending6IALess(a, b pending6IA) bool {
 	return pending6IAIDLess(a.iaid, b.iaid)
 }
 
+// pending6IASet is a stack-allocated, sorted, deduplicated set of at most
+// pending6MaxSubsetIAs lowest IA associations extracted in O(N) time with zero
+// heap allocations (#19764).
+type pending6IASet struct {
+	ias       [pending6MaxSubsetIAs]pending6IA
+	count     uint8
+	truncated bool
+}
+
+// add inserts ia into the bounded sorted set in O(pending6MaxSubsetIAs) time.
+func (s *pending6IASet) add(ia pending6IA) {
+	n := int(s.count)
+	for i := 0; i < n; i++ {
+		if s.ias[i] == ia {
+			return
+		}
+		if pending6IALess(ia, s.ias[i]) {
+			if n < pending6MaxSubsetIAs {
+				copy(s.ias[i+1:n+1], s.ias[i:n])
+				s.ias[i] = ia
+				s.count++
+			} else {
+				s.truncated = true
+				copy(s.ias[i+1:pending6MaxSubsetIAs], s.ias[i:pending6MaxSubsetIAs-1])
+				s.ias[i] = ia
+			}
+			return
+		}
+	}
+	if n < pending6MaxSubsetIAs {
+		s.ias[n] = ia
+		s.count++
+	} else {
+		s.truncated = true
+	}
+}
+
+// pending6Entry is the payload bound to a pending6Key (#14181, #19387): the
+// address of the client (or downstream relay) whose packet the relay forwarded
+// upstream, the recorded request message type, and whether a Solicit requested
+// RFC 8415 Rapid Commit (Option 14). A Relay-Reply is forwarded only when its
+// outer peer-address equals this recorded address, so a forged reply cannot
+// redirect a pending transaction to loopback or a third party. Stored as a
+// fixed 16-byte array plus scalar flags so the pending ring stays
+// allocation-free and carries cleanly across snapshot/adopt reloads; the empty
+// payload (unknown client — entries adopted from a pre-#14181 table shape in
+// tests, which never happens in production where insert always carries the
+// peer) fails closed on the reply path.
 type pending6Entry struct {
-	clientAddr     [16]byte
-	hasClientAddr  bool
-	requestType    dhcpv6.MessageType
-	hasRequestType bool
-	rapidCommit    bool
-	requestedIAs   [pending6MaxSubsetIAs]pending6IA
-	requestedIACnt uint8
+	clientAddr           [16]byte
+	hasClientAddr        bool
+	requestType          dhcpv6.MessageType
+	hasRequestType       bool
+	rapidCommit          bool
+	requestedIAs         [pending6MaxSubsetIAs]pending6IA
+	requestedIACnt       uint8
+	requestedIATruncated bool
 }
 
 // hasAllIAs reports whether every IA in replyIAs was recorded in this entry's
@@ -185,71 +224,114 @@ func dhcpv6ServerReplyTypeAllowed(innerType dhcpv6.MessageType) bool {
 // the transaction ID, Client Identifier, and the first IAID/type in stable
 // sorted order. The sorted IA choice avoids binding to option order, which a
 // server may change while retaining the same transaction identity. Messages
-// with no IA use type 0 and a zero IAID (e.g. Information-request).
+// with no IA use type 0 and a zero IAID (e.g. Information-request). Runs in
+// O(N) time with zero heap allocations.
 func pending6KeyFor(packet dhcpv6.DHCPv6) (pending6Key, bool) {
-	key, _, ok := pending6KeyAndIAsFor(packet)
-	return key, ok
-}
-
-// pending6KeyAndIAsFor extracts the primary pending6Key (lowest sorted IA, or
-// zero IA when none are present) together with the deduplicated sorted list of
-// all (IA type, IAID) associations carried by packet (#19764).
-func pending6KeyAndIAsFor(packet dhcpv6.DHCPv6) (pending6Key, []pending6IA, bool) {
 	if packet == nil {
-		return pending6Key{}, nil, false
+		return pending6Key{}, false
 	}
 	msg, err := packet.GetInnerMessage()
 	if err != nil || msg == nil {
-		return pending6Key{}, nil, false
+		return pending6Key{}, false
 	}
 	key := pending6Key{xid: msg.TransactionID}
 	if id := msg.Options.ClientID(); id != nil {
 		n, ok := copyPending6DUID(&key.duid, id)
 		if !ok {
-			return pending6Key{}, nil, false
+			return pending6Key{}, false
 		}
 		key.duidLen = n
 	}
 
-	var ias []pending6IA
+	haveIA := false
+	var minIA pending6IA
 	for _, option := range msg.Options.Options {
-		var ia pending6IA
-		switch opt := option.(type) {
-		case *dhcpv6.OptIANA:
-			ia = pending6IA{iaType: uint16(dhcpv6.OptionIANA), iaid: opt.IaId}
-		case *dhcpv6.OptIATA:
-			ia = pending6IA{iaType: uint16(dhcpv6.OptionIATA), iaid: opt.IaId}
-		case *dhcpv6.OptIAPD:
-			ia = pending6IA{iaType: uint16(dhcpv6.OptionIAPD), iaid: opt.IaId}
-		default:
+		ia, ok := pending6IAFromOption(option)
+		if !ok {
 			continue
 		}
-		dup := false
-		for _, existing := range ias {
-			if existing == ia {
-				dup = true
-				break
-			}
-		}
-		if !dup {
-			ias = append(ias, ia)
+		if !haveIA || pending6IALess(ia, minIA) {
+			minIA = ia
+			haveIA = true
 		}
 	}
-	// Insertion sort: DHCPv6 messages carry a tiny number of IAs.
-	for i := 1; i < len(ias); i++ {
-		cur := ias[i]
-		j := i - 1
-		for j >= 0 && pending6IALess(cur, ias[j]) {
-			ias[j+1] = ias[j]
-			j--
-		}
-		ias[j+1] = cur
+	if haveIA {
+		key.iaType = minIA.iaType
+		key.iaid = minIA.iaid
 	}
-	if len(ias) > 0 {
-		key.iaType = ias[0].iaType
-		key.iaid = ias[0].iaid
+	return key, true
+}
+
+// pending6IAFromOption extracts a (type, IAID) pair from an IA_NA, IA_TA, or
+// IA_PD option.
+func pending6IAFromOption(option dhcpv6.Option) (pending6IA, bool) {
+	switch opt := option.(type) {
+	case *dhcpv6.OptIANA:
+		return pending6IA{iaType: uint16(dhcpv6.OptionIANA), iaid: opt.IaId}, true
+	case *dhcpv6.OptIATA:
+		return pending6IA{iaType: uint16(dhcpv6.OptionIATA), iaid: opt.IaId}, true
+	case *dhcpv6.OptIAPD:
+		return pending6IA{iaType: uint16(dhcpv6.OptionIAPD), iaid: opt.IaId}, true
+	default:
+		return pending6IA{}, false
+	}
+}
+
+// pending6KeyAndIAsFor extracts the primary pending6Key (lowest sorted IA, or
+// zero IA when none are present) together with the bounded, deduplicated,
+// stack-allocated set of up to pending6MaxSubsetIAs lowest IA associations in
+// O(N) time with zero heap allocations (#19764).
+func pending6KeyAndIAsFor(packet dhcpv6.DHCPv6) (pending6Key, pending6IASet, bool) {
+	if packet == nil {
+		return pending6Key{}, pending6IASet{}, false
+	}
+	msg, err := packet.GetInnerMessage()
+	if err != nil || msg == nil {
+		return pending6Key{}, pending6IASet{}, false
+	}
+	key := pending6Key{xid: msg.TransactionID}
+	if id := msg.Options.ClientID(); id != nil {
+		n, ok := copyPending6DUID(&key.duid, id)
+		if !ok {
+			return pending6Key{}, pending6IASet{}, false
+		}
+		key.duidLen = n
+	}
+
+	var ias pending6IASet
+	for _, option := range msg.Options.Options {
+		ia, ok := pending6IAFromOption(option)
+		if !ok {
+			continue
+		}
+		ias.add(ia)
+	}
+	if ias.count > 0 {
+		key.iaType = ias.ias[0].iaType
+		key.iaid = ias.ias[0].iaid
 	}
 	return key, ias, true
+}
+
+// pending6IASetFor extracts the bounded stack-allocated IA set from packet
+// without re-extracting the DUID (#19764).
+func pending6IASetFor(packet dhcpv6.DHCPv6) pending6IASet {
+	var ias pending6IASet
+	if packet == nil {
+		return ias
+	}
+	msg, err := packet.GetInnerMessage()
+	if err != nil || msg == nil {
+		return ias
+	}
+	for _, option := range msg.Options.Options {
+		ia, ok := pending6IAFromOption(option)
+		if !ok {
+			continue
+		}
+		ias.add(ia)
+	}
+	return ias
 }
 
 // pending6MayReplyWithIASubset reports whether RFC 8415 allows a Reply to name
@@ -353,47 +435,38 @@ func fairSenderKeyV6FromWire(buf []byte) (fairSenderKeyV6, bool) {
 	return fairSenderKeyV6{}, false
 }
 
-// insertPending6 records the binding for a client request the relay is
-// about to forward upstream: the primary IA-bound key, plus — for the
-// request types in pending6MayReplyWithoutIA whose Reply may legally
-// omit every IA — an IA-less alias key carrying the same entry. The
-// alias lets a conformant IA-less Reply (Confirm NotOnLink, Release
-// or Decline Success) match the transaction that carried an IA, which
-// the IA-bound key alone could never do (#14599). The alias entry
-// carries the same recorded client address, request type, and rapidCommit
-// flag, so every #14181/#19387 check on the reply path (outer peer-address
-// equality and legitimate server answer type) applies unchanged, and an IA-less
-// Advertise or RECONFIGURE answering a Confirm still fails the
-// per-request type check. The alias consumes one extra ring slot;
-// eviction can only cause a legitimate reply to be dropped, never an
-// unsolicited one to be accepted (see pending.go).
-func insertPending6(table *pendingTableOf[pending6Key, pending6Entry], key pending6Key, requestType dhcpv6.MessageType, rapidCommit bool, peer net.IP) {
-	entry := pending6EntryFor(peer, requestType, rapidCommit)
-	if pending6MayReplyWithIASubset(requestType) && key.iaType != 0 {
-		entry.requestedIAs[0] = pending6IA{iaType: key.iaType, iaid: key.iaid}
-		entry.requestedIACnt = 1
-	}
-	insertPending6Entry(table, key, entry)
-}
-
-// insertPending6Packet extracts the primary pending6Key and (for Release /
-// Decline) bounded requested-IA set from packet, then inserts the primary and
-// IA-less alias entries (#14599, #19764). Returns false if packet cannot produce
-// a valid pending6Key (e.g. DUID longer than pending6MaxDUIDSize).
+// insertPending6Packet records the binding for a client request the relay is
+// about to forward upstream: the primary IA-bound key, plus — for the request
+// types in pending6MayReplyWithoutIA whose Reply may legally omit every IA
+// (Confirm NotOnLink, Release or Decline Success) — an IA-less alias key
+// carrying the same entry (#14599, #14181, #19387). For Release and Decline it
+// also captures the bounded requested-IA set without heap allocation so
+// multi-IA NoBinding subset replies can be validated safely (#19764). Returns
+// false if packet cannot produce a valid pending6Key (e.g. DUID longer than
+// pending6MaxDUIDSize).
 func insertPending6Packet(table *pendingTableOf[pending6Key, pending6Entry], packet dhcpv6.DHCPv6, peer net.IP) bool {
-	key, ias, ok := pending6KeyAndIAsFor(packet)
-	if !ok {
+	if packet == nil {
 		return false
 	}
 	requestType := packet.Type()
+	var (
+		key pending6Key
+		ias pending6IASet
+		ok  bool
+	)
+	if pending6MayReplyWithIASubset(requestType) {
+		key, ias, ok = pending6KeyAndIAsFor(packet)
+	} else {
+		key, ok = pending6KeyFor(packet)
+	}
+	if !ok {
+		return false
+	}
 	entry := pending6EntryFor(peer, requestType, dhcpv6HasRapidCommit(packet))
-	if pending6MayReplyWithIASubset(requestType) && len(ias) > 0 {
-		n := len(ias)
-		if n > pending6MaxSubsetIAs {
-			n = pending6MaxSubsetIAs
-		}
-		copy(entry.requestedIAs[:n], ias[:n])
-		entry.requestedIACnt = uint8(n)
+	if pending6MayReplyWithIASubset(requestType) && ias.count > 0 {
+		entry.requestedIAs = ias.ias
+		entry.requestedIACnt = ias.count
+		entry.requestedIATruncated = ias.truncated
 	}
 	insertPending6Entry(table, key, entry)
 	return true
@@ -414,13 +487,14 @@ func insertPending6Entry(table *pendingTableOf[pending6Key, pending6Entry], key 
 // IA was not the request's lowest IA, the IA-less alias entry is consulted and
 // admitted strictly when every IA returned in the Reply was requested (#19764).
 func lookupPending6Reply(table *pendingTableOf[pending6Key, pending6Entry], inner dhcpv6.DHCPv6) (pending6Entry, bool) {
-	key, replyIAs, ok := pending6KeyAndIAsFor(inner)
+	key, ok := pending6KeyFor(inner)
 	if !ok {
 		return pending6Entry{}, false
 	}
 	if entry, bound := table.lookup(key); bound {
-		if pending6MayReplyWithIASubset(entry.requestType) && entry.requestedIACnt > 0 && len(replyIAs) > 0 {
-			if !entry.hasAllIAs(replyIAs) {
+		if pending6MayReplyWithIASubset(entry.requestType) && entry.requestedIACnt > 0 && !entry.requestedIATruncated {
+			replyIAs := pending6IASetFor(inner)
+			if replyIAs.truncated || (replyIAs.count > 0 && !entry.hasAllIAs(replyIAs.ias[:replyIAs.count])) {
 				return pending6Entry{}, false
 			}
 		}
@@ -431,7 +505,11 @@ func lookupPending6Reply(table *pendingTableOf[pending6Key, pending6Entry], inne
 		return pending6Entry{}, false
 	}
 	entry, bound := table.lookup(alias)
-	if !bound || !pending6MayReplyWithIASubset(entry.requestType) || !entry.hasAllIAs(replyIAs) {
+	if !bound || !pending6MayReplyWithIASubset(entry.requestType) {
+		return pending6Entry{}, false
+	}
+	replyIAs := pending6IASetFor(inner)
+	if replyIAs.truncated || !entry.hasAllIAs(replyIAs.ias[:replyIAs.count]) {
 		return pending6Entry{}, false
 	}
 	return entry, true
