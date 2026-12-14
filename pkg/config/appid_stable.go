@@ -5,6 +5,7 @@ import (
 	"hash/fnv"
 	"log/slog"
 	"sort"
+	"strings"
 )
 
 // AssignedAppID is the assigned application id for one ID space (#16142):
@@ -31,10 +32,28 @@ const MaxCatalogAppID AssignedAppID = 65535
 const (
 	DPIReservedAppIDMin AssignedAppID = 60000
 	DPIReservedAppIDMax AssignedAppID = 60489
+	// DPICustomAppIDBase is the lowest ID for operator custom L7 DPI signatures.
+	DPICustomAppIDBase AssignedAppID = 60064
+	// MaxDPICustomApps is the exact capacity of the custom L7 AppID range.
+	MaxDPICustomApps = int(DPIReservedAppIDMax-DPICustomAppIDBase) + 1
 	// MaxAssignableCatalogAppIDs is the exact L4 catalog capacity excluding
 	// 0 (unknown sentinel) and the reserved L7 DPI range.
 	MaxAssignableCatalogAppIDs = int(MaxCatalogAppID) - int(DPIReservedAppIDMax-DPIReservedAppIDMin+1)
 )
+
+// CustomL7CandidateID maps an operator custom L7 application name to its pure,
+// deterministic FNV-1a/64 ID inside [DPICustomAppIDBase..DPIReservedAppIDMax]
+// (`60064..60489`) (#19583, #19630). Because the ID depends only on the
+// normalized name (never on peer set or node-local history), strict compile
+// rejects candidate collisions so adding a new custom app can never shift an
+// existing custom AppID and HA peers always compute identical IDs.
+func CustomL7CandidateID(name string) AssignedAppID {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte("dpi-custom:"))
+	_, _ = h.Write([]byte(strings.ToLower(strings.TrimSpace(name))))
+	s := h.Sum64()
+	return DPICustomAppIDBase + AssignedAppID(s%uint64(MaxDPICustomApps))
+}
 
 // NaturalAppIDCandidate maps an application NAME to its initial hash
 // candidate: FNV-1a/64 xor-folded to 16 bits, mapped into

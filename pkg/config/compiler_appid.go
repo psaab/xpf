@@ -13,7 +13,7 @@ const (
 	dpiMaxPackets    = 64
 	dpiMinBytes      = 256
 	dpiMaxBytes      = 262144
-	dpiMaxCustomApps = int(DPIReservedAppIDMax-60064) + 1
+	dpiMaxCustomApps = MaxDPICustomApps
 )
 
 // isImplementedAppIDChild reports whether a child under
@@ -322,11 +322,18 @@ func validateAppIDConfigBlock(appCfg *AppIDConfig, customNames, customCats map[s
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	seenAppID := make(map[AssignedAppID]string, len(names))
 	for _, name := range names {
 		app := appCfg.CustomApps[name]
 		lower := strings.ToLower(strings.TrimSpace(name))
 		if builtinL7DPIProtocolNames[lower] {
 			issues = append(issues, fmt.Sprintf("services application-identification application %q collides with built-in L7 protocol name", name))
+		}
+		candID := CustomL7CandidateID(name)
+		if prev, dup := seenAppID[candID]; dup {
+			issues = append(issues, fmt.Sprintf("services application-identification application %q collides with %q on custom L7 AppID %d; rename one application to preserve stable AppIDs", name, prev, candID))
+		} else {
+			seenAppID[candID] = name
 		}
 		customNames[lower] = true
 		if app == nil {

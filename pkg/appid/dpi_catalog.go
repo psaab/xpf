@@ -2,7 +2,6 @@ package appid
 
 import (
 	"fmt"
-	"hash/fnv"
 	"sort"
 	"strings"
 
@@ -24,11 +23,11 @@ const (
 	// DPIBuiltinAppIDBase is the base ID for built-in L7 DPI protocols.
 	DPIBuiltinAppIDBase config.AssignedAppID = config.DPIReservedAppIDMin
 	// DPICustomAppIDBase is the lowest ID for operator custom L7 DPI signatures.
-	DPICustomAppIDBase config.AssignedAppID = 60064
+	DPICustomAppIDBase config.AssignedAppID = config.DPICustomAppIDBase
 	// DPICustomAppIDMax is the highest ID for operator custom L7 DPI signatures.
 	DPICustomAppIDMax config.AssignedAppID = config.DPIReservedAppIDMax
 	// MaxDPICustomApps is the exact capacity of the custom L7 AppID range.
-	MaxDPICustomApps = int(DPICustomAppIDMax-DPICustomAppIDBase) + 1
+	MaxDPICustomApps = config.MaxDPICustomApps
 	// DefaultDPIMaxPackets is the default per-flow DPI inspection packet budget.
 	DefaultDPIMaxPackets = 12
 	// DefaultDPIMaxBytes is the default per-flow DPI inspection byte budget.
@@ -81,17 +80,12 @@ type CustomAppAssignment struct {
 	App   *config.AppIDCustomApp
 }
 
-func customL7CandidateID(name string) config.AssignedAppID {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte("dpi-custom:"))
-	_, _ = h.Write([]byte(strings.ToLower(strings.TrimSpace(name))))
-	s := h.Sum64()
-	return DPICustomAppIDBase + config.AssignedAppID(s%uint64(MaxDPICustomApps))
-}
-
 // CustomL7Assignments returns operator custom L7 applications sorted by name
-// with hash-stable FNV-1a IDs in [DPICustomAppIDBase..DPICustomAppIDMax]
-// (deterministic linear probe on rare hash collision; capped at MaxDPICustomApps).
+// with pure name-derived FNV-1a IDs in [DPICustomAppIDBase..DPICustomAppIDMax]
+// (#19583, #19630). Strict compile rejects candidate ID collisions so adding a
+// custom app can never shift an existing live ID; on tolerant loads, a later-
+// sorting colliding entry is quarantined instead of probing onto another app's
+// slot, preserving HA parity without node-local history.
 func CustomL7Assignments(cfg *config.Config) []CustomAppAssignment {
 	if cfg == nil || cfg.Services.AppID == nil || len(cfg.Services.AppID.CustomApps) == 0 {
 		return nil
@@ -107,14 +101,9 @@ func CustomL7Assignments(cfg *config.Config) []CustomAppAssignment {
 		if len(out) >= MaxDPICustomApps {
 			break
 		}
-		cand := customL7CandidateID(name)
-		id := cand
-		for probe := 0; probe < MaxDPICustomApps; probe++ {
-			if !taken[id] {
-				break
-			}
-			offset := int(id-DPICustomAppIDBase+1) % MaxDPICustomApps
-			id = DPICustomAppIDBase + config.AssignedAppID(offset)
+		id := config.CustomL7CandidateID(name)
+		if taken[id] {
+			continue
 		}
 		taken[id] = true
 		out = append(out, CustomAppAssignment{
