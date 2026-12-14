@@ -20,13 +20,56 @@ var (
 	tailscalePuntPollInterval     = 200 * time.Millisecond
 	tailscaleIdlePuntPollInterval = 1 * time.Second
 	tailscaleMapSyncInterval      = 5 * time.Second
-	tailscaleSTUNProbeInterval = 15 * time.Second
-	tailscaleRetryBaseInterval = 1 * time.Second
-	tailscaleRetryMaxInterval  = 30 * time.Second
+	tailscaleSTUNProbeInterval    = 15 * time.Second
+	tailscaleRetryBaseInterval    = 1 * time.Second
+	tailscaleRetryMaxInterval     = 30 * time.Second
 
-	tailscaleLoopModes      sync.Map // map[*Daemon]string ("active" | "standby_cleanup")
-	tailscaleUDPTransports  sync.Map // map[*Daemon]*daemonTailscaleUDPTransport
+	tailscaleLoopModes     sync.Map // map[*Daemon]string ("active" | "standby_cleanup")
+	tailscaleUDPTransports sync.Map // map[*Daemon]*daemonTailscaleUDPTransport
+	tailscaleHAWorkers     sync.Map // map[*Daemon]*tailscaleHAWorker
 )
+
+type tailscaleHAWorker struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+func (d *Daemon) getOrCreateTailscaleHAWorker() *tailscaleHAWorker {
+	if existing, ok := tailscaleHAWorkers.Load(d); ok {
+		return existing.(*tailscaleHAWorker)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	w := &tailscaleHAWorker{ctx: ctx, cancel: cancel}
+	actual, loaded := tailscaleHAWorkers.LoadOrStore(d, w)
+	if loaded {
+		cancel()
+	}
+	return actual.(*tailscaleHAWorker)
+}
+
+func (d *Daemon) cancelAndWaitTailscaleHAWorker(maxBudget time.Duration) {
+	existing, ok := tailscaleHAWorkers.LoadAndDelete(d)
+	if !ok {
+		return
+	}
+	w := existing.(*tailscaleHAWorker)
+	w.cancel()
+	done := make(chan struct{})
+	go func() {
+		w.wg.Wait()
+		close(done)
+	}()
+	if maxBudget <= 0 {
+		maxBudget = 300 * time.Millisecond
+	}
+	timer := time.NewTimer(maxBudget)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
+}
 
 func (d *Daemon) getOrCreateTailscaleTransport() *daemonTailscaleUDPTransport {
 	if existing, ok := tailscaleUDPTransports.Load(d); ok {
@@ -130,6 +173,9 @@ func (d *Daemon) reconcileTailscale(ctx context.Context, cfg *config.Config) {
 	}
 	ctrl := d.tailscale
 	d.tailscaleMu.Unlock()
+	// Always re-bind DISCO/STUN sender to the active transport so disable ->
+	// re-enable cycles never keep pointing at a closed transport instance (#19617).
+	ctrl.SetDiscoSender(transport.Send)
 	transport.SetRecvHandler(func(_ netip.AddrPort, payload []byte) {
 		if tailscale.IsSTUN(payload) {
 			ctrl.HandleInboundSTUN(payload)
@@ -173,14 +219,21 @@ func (d *Daemon) scheduleTailscaleHAReconcile() {
 	if !d.tailscaleHARunning.CompareAndSwap(false, true) {
 		return
 	}
+	w := d.getOrCreateTailscaleHAWorker()
+	w.wg.Add(1)
 	go func() {
+		defer w.wg.Done()
 		for {
+			if w.ctx.Err() != nil {
+				d.tailscaleHARunning.Store(false)
+				return
+			}
 			d.tailscaleHAPending.Store(false)
-			d.reconcileTailscaleGating()
-			if !d.tailscaleHAPending.Load() {
+			d.reconcileTailscaleGating(w.ctx)
+			if !d.tailscaleHAPending.Load() || w.ctx.Err() != nil {
 				d.tailscaleHARunning.Store(false)
 				// Re-check once after clearing running so no edge is missed.
-				if !d.tailscaleHAPending.Load() || !d.tailscaleHARunning.CompareAndSwap(false, true) {
+				if w.ctx.Err() != nil || !d.tailscaleHAPending.Load() || !d.tailscaleHARunning.CompareAndSwap(false, true) {
 					return
 				}
 			}
@@ -190,29 +243,40 @@ func (d *Daemon) scheduleTailscaleHAReconcile() {
 
 // reconcileTailscaleGating re-evaluates Tailscale HA RG ownership against the
 // active config (runs off the HA hot path via scheduleTailscaleHAReconcile).
-func (d *Daemon) reconcileTailscaleGating() {
+func (d *Daemon) reconcileTailscaleGating(parentCtx context.Context) {
 	if d == nil || d.store == nil {
+		return
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if parentCtx.Err() != nil {
 		return
 	}
 	cfg := d.store.ActiveConfig()
 	if cfg == nil || cfg.EffectiveTailscaleConfig() == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
 	defer cancel()
 	d.reconcileTailscale(ctx, cfg)
 }
 
-// stopTailscale latches tailscaleStopped, stops the background Tailscale
-// punt/map loop cleanly (waiting on its per-loop done channel with no shared
-// WaitGroup reuse), and stops the controller within maxBudget.
+// stopTailscale latches tailscaleStopped, cancels and joins any in-flight HA
+// reconcile worker, stops the background Tailscale punt/map loop cleanly, and
+// stops the controller within maxBudget.
 func (d *Daemon) stopTailscale(maxBudget time.Duration) {
 	if d == nil {
 		return
 	}
+	if maxBudget <= 0 {
+		maxBudget = 300 * time.Millisecond
+	}
 	d.tailscaleMu.Lock()
 	d.tailscaleStopped = true
 	d.tailscaleMu.Unlock()
+
+	d.cancelAndWaitTailscaleHAWorker(maxBudget)
 
 	d.tailscaleOpMu.Lock()
 	defer d.tailscaleOpMu.Unlock()
@@ -224,9 +288,6 @@ func (d *Daemon) stopTailscale(maxBudget time.Duration) {
 	d.tailscaleMu.Unlock()
 	if ctrl == nil {
 		return
-	}
-	if maxBudget <= 0 {
-		maxBudget = 300 * time.Millisecond
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), maxBudget)
 	defer cancel()
@@ -251,7 +312,17 @@ func (d *Daemon) ensureTailscaleLoopLocked(ctrl *tailscale.Controller) {
 	d.tailscaleMu.Unlock()
 
 	go func() {
-		defer close(done)
+		defer func() {
+			cancel()
+			d.tailscaleMu.Lock()
+			if d.tailscaleLoopDone == done {
+				d.tailscaleLoopCancel = nil
+				d.tailscaleLoopDone = nil
+				tailscaleLoopModes.Delete(d)
+			}
+			d.tailscaleMu.Unlock()
+			close(done)
+		}()
 		puntTicker := time.NewTicker(tailscalePuntPollInterval)
 		mapTicker := time.NewTicker(tailscaleMapSyncInterval)
 		stunInterval := tailscaleSTUNProbeInterval
@@ -332,7 +403,7 @@ func (d *Daemon) ensureTailscaleLoopLocked(ctrl *tailscale.Controller) {
 					probeSTUN()
 				}
 			case <-puntTicker.C:
-				drained, _ := ctrl.DrainAndProcessPunts(128)
+				drained, _ := ctrl.DrainAndProcessPuntsContext(loopCtx, 128)
 				derpCtx, derpCancel := context.WithTimeout(loopCtx, 2*time.Second)
 				derpDrained, _ := ctrl.DrainDERPRelay(derpCtx, 64)
 				derpCancel()
@@ -386,7 +457,17 @@ func (d *Daemon) ensureTailscaleStandbyCleanupLoopLocked(ctrl *tailscale.Control
 	d.tailscaleMu.Unlock()
 
 	go func() {
-		defer close(done)
+		defer func() {
+			cancel()
+			d.tailscaleMu.Lock()
+			if d.tailscaleLoopDone == done {
+				d.tailscaleLoopCancel = nil
+				d.tailscaleLoopDone = nil
+				tailscaleLoopModes.Delete(d)
+			}
+			d.tailscaleMu.Unlock()
+			close(done)
+		}()
 		delay := tailscaleRetryBaseInterval
 		if delay <= 0 {
 			delay = 100 * time.Millisecond
@@ -442,10 +523,10 @@ func (d *Daemon) stopTailscaleLoopLocked() {
 // routes into the daemon's EphemeralRIB / Linux kernel FIB for the configured
 // logical interface and routing-instance (#19609).
 type daemonTailscaleRouteManager struct {
-	daemon *Daemon
-	rib    *routing.EphemeralRIB // optional override for tests; defaults to daemon.routing.EphemeralRIB()
-	mu     sync.Mutex
-	routes map[string][]netip.Prefix
+	daemon     *Daemon
+	rib        *routing.EphemeralRIB // optional override for tests; defaults to daemon.routing.EphemeralRIB()
+	mu         sync.Mutex
+	lastSource string
 }
 
 const tailscaleRoutePreference = 110
@@ -509,7 +590,17 @@ func (rm *daemonTailscaleRouteManager) SyncTailscaleRoutes(iface, routingInstanc
 		iface = "ts0"
 	}
 	source := tailscaleRouteSourceName(iface)
+	rm.mu.Lock()
+	prevSource := rm.lastSource
+	rm.mu.Unlock()
+
 	if rib := rm.ephemeralRIB(); rib != nil {
+		// Unregister the previous interface's route source on live interface rename (#19609).
+		if prevSource != "" && prevSource != source {
+			if _, err := rib.UnregisterSource(prevSource); err != nil && !errors.Is(err, routing.ErrEphemeralSourceNotFound) {
+				return fmt.Errorf("tailscale withdraw previous route source (%s): %w", prevSource, err)
+			}
+		}
 		if len(prefixes) == 0 {
 			if _, err := rib.UnregisterSource(source); err != nil && !errors.Is(err, routing.ErrEphemeralSourceNotFound) {
 				return fmt.Errorf("tailscale withdraw routes (%s): %w", source, err)
@@ -543,14 +634,12 @@ func (rm *daemonTailscaleRouteManager) SyncTailscaleRoutes(iface, routingInstanc
 	}
 
 	rm.mu.Lock()
-	if rm.routes == nil {
-		rm.routes = make(map[string][]netip.Prefix)
-	}
-	key := routingInstance + "/" + iface
 	if len(prefixes) == 0 {
-		delete(rm.routes, key)
+		if rm.lastSource == source || rm.lastSource == prevSource {
+			rm.lastSource = ""
+		}
 	} else {
-		rm.routes[key] = append([]netip.Prefix(nil), prefixes...)
+		rm.lastSource = source
 	}
 	rm.mu.Unlock()
 	slog.Debug("tailscale routes synced",

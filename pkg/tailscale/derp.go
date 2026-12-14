@@ -117,7 +117,7 @@ func (r *DERPRelay) Send(srcPubHex, dstPubHex string, payload []byte) error {
 	if q == nil {
 		return errors.New("tailscale derp: unknown destination peer")
 	}
-	admitted, shed := q.Enqueue(netip.AddrPort{}, payload, true)
+	admitted, shed := q.EnqueueWithSender(netip.AddrPort{}, srcPubHex, payload, true)
 	if shed {
 		r.shedPackets.Add(1)
 		return ErrDERPBulkShed

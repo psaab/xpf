@@ -1,31 +1,36 @@
 package daemon
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/psaab/xpf/pkg/config"
+	"golang.org/x/sys/unix"
 )
 
 // daemonTailscaleUDPTransport is the daemon-owned UDP control transport used to
 // transmit outbound authenticated DISCO pongs and RFC 5389 STUN Binding
 // Requests from the active claimed Tailscale underlay (#19617, #19618).
 type daemonTailscaleUDPTransport struct {
-	mu      sync.Mutex
-	active  bool
-	iface   string
-	port    uint16
-	addr4   string
-	addr6   string
-	conn4   *net.UDPConn
-	conn6   *net.UDPConn
-	sendFn  func(to netip.AddrPort, payload []byte) error // optional test seam
-	onRecv  func(from netip.AddrPort, payload []byte)
-	stopCh  chan struct{}
-	recvWG  sync.WaitGroup
+	mu              sync.Mutex
+	active          bool
+	iface           string
+	routingInstance string
+	port            uint16
+	addr4           string
+	addr6           string
+	conn4           *net.UDPConn
+	conn6           *net.UDPConn
+	sendFn          func(to netip.AddrPort, payload []byte) error // optional test seam
+	onRecv          func(from netip.AddrPort, payload []byte)
+	recvWG          sync.WaitGroup
 }
 
 func newDaemonTailscaleUDPTransport() *daemonTailscaleUDPTransport {
@@ -50,10 +55,11 @@ func (t *daemonTailscaleUDPTransport) Configure(tc *config.TailscaleConfig, acti
 	if port == 0 {
 		port = config.DefaultTailscaleListenPort
 	}
-	changed := !t.active || t.iface != tc.Interface || t.port != port ||
-		t.addr4 != tc.TransportAddress || t.addr6 != tc.TransportAddress6
+	changed := !t.active || t.iface != tc.Interface || t.routingInstance != tc.RoutingInstance ||
+		t.port != port || t.addr4 != tc.TransportAddress || t.addr6 != tc.TransportAddress6
 	t.active = true
 	t.iface = tc.Interface
+	t.routingInstance = tc.RoutingInstance
 	t.port = port
 	t.addr4 = tc.TransportAddress
 	t.addr6 = tc.TransportAddress6
@@ -127,7 +133,7 @@ func (t *daemonTailscaleUDPTransport) ensureSocketLocked(isV6 bool) (*net.UDPCon
 		if t.conn6 != nil {
 			return t.conn6, nil
 		}
-		conn, err := listenTailscaleControlUDP("udp6", t.addr6, int(t.port))
+		conn, err := listenTailscaleControlUDP("udp6", t.addr6, t.routingInstance, int(t.port))
 		if err != nil {
 			return nil, err
 		}
@@ -138,7 +144,7 @@ func (t *daemonTailscaleUDPTransport) ensureSocketLocked(isV6 bool) (*net.UDPCon
 	if t.conn4 != nil {
 		return t.conn4, nil
 	}
-	conn, err := listenTailscaleControlUDP("udp4", t.addr4, int(t.port))
+	conn, err := listenTailscaleControlUDP("udp4", t.addr4, t.routingInstance, int(t.port))
 	if err != nil {
 		return nil, err
 	}
@@ -147,34 +153,64 @@ func (t *daemonTailscaleUDPTransport) ensureSocketLocked(isV6 bool) (*net.UDPCon
 	return conn, nil
 }
 
-func listenTailscaleControlUDP(network, bindAddr string, port int) (*net.UDPConn, error) {
-	var ip net.IP
-	if bindAddr != "" {
-		if parsed, err := netip.ParseAddr(bindAddr); err == nil {
-			ip = net.IP(parsed.AsSlice())
-		}
+func tailscaleControlSocketVRF(routingInstance string) string {
+	ri := strings.TrimSpace(routingInstance)
+	if ri == "" || ri == "main" || ri == "default" || ri == "inet.0" || ri == "inet6.0" {
+		return ""
 	}
-	// Prefer binding the claimed underlay address/port; if the port or non-local
-	// configured address cannot be bound by the control socket (e.g., already
-	// owned by another socket or lab test IP), fall back to an OS-assigned port
-	// so DISCO pongs and STUN probes still transmit cleanly.
-	if ip != nil || port > 0 {
-		if c, err := net.ListenUDP(network, &net.UDPAddr{IP: ip, Port: port}); err == nil {
+	if strings.HasPrefix(ri, "vrf-") {
+		return ri
+	}
+	return "vrf-" + ri
+}
+
+func listenTailscaleControlUDP(network, bindAddr, routingInstance string, port int) (*net.UDPConn, error) {
+	vrfDev := tailscaleControlSocketVRF(routingInstance)
+	lc := net.ListenConfig{
+		Control: func(_, _ string, c syscall.RawConn) error {
+			var sockErr error
+			if err := c.Control(func(fd uintptr) {
+				_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEADDR, 1)
+				_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1)
+				if vrfDev != "" {
+					// Best-effort VRF binding; ignore ENODEV/EPERM in unprivileged
+					// or non-VRF lab namespaces.
+					_ = unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, vrfDev)
+				}
+			}); err != nil {
+				return err
+			}
+			return sockErr
+		},
+	}
+
+	bindOne := func(host string, p int) (*net.UDPConn, error) {
+		pc, err := lc.ListenPacket(context.Background(), network, net.JoinHostPort(host, strconv.Itoa(p)))
+		if err != nil {
+			return nil, err
+		}
+		uc, ok := pc.(*net.UDPConn)
+		if !ok {
+			_ = pc.Close()
+			return nil, fmt.Errorf("tailscale transport: expected *net.UDPConn, got %T", pc)
+		}
+		return uc, nil
+	}
+
+	bindAddr = strings.TrimSpace(bindAddr)
+	if bindAddr != "" {
+		if c, err := bindOne(bindAddr, port); err == nil {
 			return c, nil
 		}
-		if ip != nil {
-			if c, err := net.ListenUDP(network, &net.UDPAddr{IP: ip, Port: 0}); err == nil {
-				return c, nil
-			}
-		}
+		// If the configured transport address is non-local (e.g., lab test VIP),
+		// bind wildcard while preserving the configured listen_port — NEVER fall
+		// back to an ephemeral :0 port that would poison STUN/peer endpoints (#19608/#19618).
+		return bindOne("", port)
 	}
-	return net.ListenUDP(network, &net.UDPAddr{Port: 0})
+	return bindOne("", port)
 }
 
 func (t *daemonTailscaleUDPTransport) startRecvLoopLocked(conn *net.UDPConn) {
-	if t.stopCh == nil {
-		t.stopCh = make(chan struct{})
-	}
 	t.recvWG.Add(1)
 	go func(c *net.UDPConn) {
 		defer t.recvWG.Done()
@@ -182,7 +218,17 @@ func (t *daemonTailscaleUDPTransport) startRecvLoopLocked(conn *net.UDPConn) {
 		for {
 			n, from, err := c.ReadFromUDPAddrPort(buf)
 			if err != nil {
-				return
+				if errors.Is(err, net.ErrClosed) {
+					return
+				}
+				t.mu.Lock()
+				closed := !t.active || (c != t.conn4 && c != t.conn6)
+				t.mu.Unlock()
+				if closed {
+					return
+				}
+				// Ignore transient ICMP / ECONNREFUSED errors on unconnected UDP sockets (#19617).
+				continue
 			}
 			if n <= 0 {
 				continue
@@ -200,10 +246,6 @@ func (t *daemonTailscaleUDPTransport) startRecvLoopLocked(conn *net.UDPConn) {
 }
 
 func (t *daemonTailscaleUDPTransport) closeSocketsLocked() {
-	if t.stopCh != nil {
-		close(t.stopCh)
-		t.stopCh = nil
-	}
 	if t.conn4 != nil {
 		_ = t.conn4.Close()
 		t.conn4 = nil

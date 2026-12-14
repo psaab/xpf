@@ -127,3 +127,42 @@ func TestRunSwarmFailsClosedOnEarlyStreamTermination19622(t *testing.T) {
 		t.Fatalf("RunSwarm must not publish a fairness report on early stream failure, got %+v", res)
 	}
 }
+
+func TestRunSwarmDeterministicZeroByteFailsClosed19623(t *testing.T) {
+	// A listener that accepts connections and closes immediately before any
+	// measurement data can be acknowledged guarantees a deterministic 0-byte
+	// participant with zero timing flakiness.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if tc, ok := c.(*net.TCPConn); ok {
+				_ = tc.SetLinger(0)
+			}
+			_ = c.Close()
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	res, err := RunSwarm(ctx, SwarmConfig{
+		TargetAddr:    ln.Addr().String(),
+		Nodes:         2,
+		Prefix:        "stalled-zero",
+		Duration:      200 * time.Millisecond,
+		UpConcurrency: 2,
+		PayloadBytes:  4096,
+	})
+	if err == nil {
+		t.Fatalf("expected deterministic zero-byte/reset failure, got nil err and res=%+v", res)
+	}
+}

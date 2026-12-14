@@ -7,10 +7,22 @@ import (
 	"fmt"
 	"net/netip"
 	"time"
+
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 )
+
+const maxPeerDERPActive = 4096
 
 // DERPRecvHandler receives inbound frames delivered over the active DERP relay.
 type DERPRecvHandler func(payload []byte)
+
+// derpDataplaneInjector is optionally implemented by DataplaneClient
+// (`*dpuserspace.Manager` / `*dpuserspace.LegacyDataPlaneAdapter`) to inject
+// inbound DERP-relayed WireGuard handshakes and transport packets into
+// `userspace-dp` (#19619).
+type derpDataplaneInjector interface {
+	TailscaleInjectDERP(req dpuserspace.TailscaleDerpInjectRequest) (*dpuserspace.TailscaleStatusWire, error)
+}
 
 // WithDERPTransport configures a bidirectional DERP relay transport on Controller (#19619).
 func WithDERPTransport(t DERPTransport) ControllerOption {
@@ -36,6 +48,18 @@ func (c *Controller) SetDERPRecvHandler(fn DERPRecvHandler) {
 // to supply a bidirectional relay transport bound to the coordination server.
 type derpTransportProvider interface {
 	DERPTransport() DERPTransport
+}
+
+// idleConnCloser is optionally implemented by ControlClient (e.g., *HTTPControlClient)
+// so idle HTTP keep-alive connections are released when a client is discarded.
+type idleConnCloser interface {
+	CloseIdleConnections()
+}
+
+func closeControlClient(ctrl ControlClient) {
+	if closer, ok := ctrl.(idleConnCloser); ok && ctrl != nil {
+		closer.CloseIdleConnections()
+	}
 }
 
 // activeDERPTransportLocked returns the active DERP transport and whether it is ready.
@@ -74,9 +98,47 @@ func (c *Controller) attachControlDERPLocked(ctrl ControlClient, regions []DERPR
 	}
 }
 
+// recordPeerDERPActiveLocked stamps recent DERP traffic for peerPubHex while
+// enforcing the bounded maxPeerDERPActive map cap. Caller holds c.mu.
+func (c *Controller) recordPeerDERPActiveLocked(peerPubHex string, now time.Time) {
+	if peerPubHex == "" {
+		return
+	}
+	if c.peerDERPActive == nil {
+		c.peerDERPActive = make(map[string]time.Time)
+	}
+	if _, exists := c.peerDERPActive[peerPubHex]; !exists && len(c.peerDERPActive) >= maxPeerDERPActive {
+		var oldestKey string
+		var oldestTS time.Time
+		first := true
+		for k, ts := range c.peerDERPActive {
+			if first || ts.Before(oldestTS) {
+				oldestKey, oldestTS, first = k, ts, false
+			}
+		}
+		if !first {
+			delete(c.peerDERPActive, oldestKey)
+		}
+	}
+	c.peerDERPActive[peerPubHex] = now
+}
+
 // RelayViaDERP sends a payload to peerPubHex through the configured DERP relay
 // fallback when direct UDP connectivity is unavailable. Refused on HA standby (#19619).
 func (c *Controller) RelayViaDERP(peerPubHex string, payload []byte) error {
+	return c.RelayViaDERPContext(context.Background(), peerPubHex, payload)
+}
+
+// RelayViaDERPContext sends a payload to peerPubHex through the configured DERP
+// relay honoring caller context cancellation (bounded by stopDeregisterTimeout)
+// so shutdown cancels immediately without stalling (#19619).
+func (c *Controller) RelayViaDERPContext(ctx context.Context, peerPubHex string, payload []byte) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	tr, ready := c.activeDERPTransportLocked()
 	haActive := c.haActive
@@ -91,28 +153,32 @@ func (c *Controller) RelayViaDERP(peerPubHex string, payload []byte) error {
 	if !ready {
 		return errors.New("tailscale: DERP relay unavailable")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), stopDeregisterTimeout)
+	rctx, cancel := context.WithTimeout(ctx, stopDeregisterTimeout)
 	defer cancel()
-	err := tr.Send(ctx, selfPub, peerPubHex, payload)
+	err := tr.Send(rctx, selfPub, peerPubHex, payload)
 	if err == nil {
 		now := c.nowFn()
 		c.mu.Lock()
 		c.derpFallbacks++
-		if c.peerDERPActive == nil {
-			c.peerDERPActive = make(map[string]time.Time)
-		}
-		c.peerDERPActive[peerPubHex] = now
+		c.recordPeerDERPActiveLocked(peerPubHex, now)
 		c.mu.Unlock()
-	} else {
+	} else if !errors.Is(err, context.Canceled) && !errors.Is(err, ErrDERPUnsupported) {
 		c.recordError(fmt.Errorf("tailscale derp relay to %s: %w", peerPubHex, err))
 	}
 	return err
 }
 
 // DrainDERPRelay drains up to max inbound relayed frames from the active DERP
-// transport, processing relayed DISCO packets and delivering payloads to the
+// transport, processing relayed DISCO packets, injecting relayed WireGuard
+// handshakes/transport data into userspace-dp, and delivering payloads to any
 // registered DERPRecvHandler (#19619).
 func (c *Controller) DrainDERPRelay(ctx context.Context, max int) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	c.mu.Lock()
 	tr, ready := c.activeDERPTransportLocked()
 	haActive := c.haActive
@@ -121,6 +187,7 @@ func (c *Controller) DrainDERPRelay(ctx context.Context, max int) (int, error) {
 	discoPriv := c.discoPriv
 	discoPub := c.discoPub
 	recvFn := c.derpRecvFn
+	dp := c.dp
 	c.mu.Unlock()
 
 	if !haActive || !registered || selfPub.IsZero() || tr == nil || !ready {
@@ -131,13 +198,30 @@ func (c *Controller) DrainDERPRelay(ctx context.Context, max int) (int, error) {
 	}
 	frames, err := tr.Recv(ctx, selfPub.Hex(), max)
 	if err != nil {
-		c.recordError(fmt.Errorf("tailscale derp recv: %w", err))
+		if errors.Is(err, ErrDERPUnsupported) {
+			// Coordination server does not implement HTTP DERP relay endpoints;
+			// transport is now marked unsupported so periodic polling stops cleanly.
+			return 0, nil
+		}
+		if !errors.Is(err, context.Canceled) {
+			c.recordError(fmt.Errorf("tailscale derp recv: %w", err))
+		}
 		return 0, err
 	}
+	injector, hasInjector := dp.(derpDataplaneInjector)
 	processed := 0
+	now := c.nowFn()
 	for _, f := range frames {
+		if ctx.Err() != nil {
+			break
+		}
 		if len(f.Payload) == 0 {
 			continue
+		}
+		if f.FromPubHex != "" {
+			c.mu.Lock()
+			c.recordPeerDERPActiveLocked(f.FromPubHex, now)
+			c.mu.Unlock()
 		}
 		if IsDisco(f.Payload) {
 			_, pong := c.processAuthenticatedDisco(netip.AddrPort{}, f.Payload, discoPriv, discoPub)
@@ -145,11 +229,19 @@ func (c *Controller) DrainDERPRelay(ctx context.Context, max int) (int, error) {
 				var senderDisco Key
 				copy(senderDisco[:], f.Payload[len(DiscoMagic):len(DiscoMagic)+32])
 				if peerPub := c.peerPubByDiscoHex(senderDisco.Hex()); peerPub != "" {
-					_ = c.RelayViaDERP(peerPub, pong)
+					_ = c.RelayViaDERPContext(ctx, peerPub, pong)
 				}
 			}
-		} else if recvFn != nil {
-			recvFn(f.Payload)
+		} else {
+			if hasInjector {
+				_, _ = injector.TailscaleInjectDERP(dpuserspace.TailscaleDerpInjectRequest{
+					FromPubHex: f.FromPubHex,
+					PayloadHex: hex.EncodeToString(f.Payload),
+				})
+			}
+			if recvFn != nil {
+				recvFn(f.Payload)
+			}
 		}
 		processed++
 	}
@@ -172,12 +264,27 @@ func (c *Controller) peerPubByDiscoHex(discoHex string) string {
 	return ""
 }
 
-// handlePuntedDERP handles a `"DERP"`-framed punt from userspace-dp:
-// `"DERP" (4B) || dst_peer_pubkey (32B) || encrypted_wg_payload` (#19619).
-func (c *Controller) handlePuntedDERP(raw []byte) error {
+func (c *Controller) isKnownPeer(pubKeyHex string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, p := range c.peers {
+		if p.PublicKeyHex == pubKeyHex {
+			return true
+		}
+	}
+	return false
+}
+
+// handlePuntedDERP handles an internally originated `"derp_egress"` punt from
+// userspace-dp: `"DERP" (4B) || dst_peer_pubkey (32B) || encrypted_wg_payload`.
+// Verifies dst_peer_pubkey belongs to a known active peer to prevent open relay (#19619).
+func (c *Controller) handlePuntedDERP(ctx context.Context, raw []byte) error {
 	if len(raw) <= 4+32 || string(raw[:4]) != "DERP" {
 		return nil
 	}
 	dstPubHex := hex.EncodeToString(raw[4 : 4+32])
-	return c.RelayViaDERP(dstPubHex, raw[4+32:])
+	if !c.isKnownPeer(dstPubHex) {
+		return fmt.Errorf("tailscale derp egress rejected: unknown peer %s", dstPubHex)
+	}
+	return c.RelayViaDERPContext(ctx, dstPubHex, raw[4+32:])
 }

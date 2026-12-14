@@ -14,11 +14,11 @@ import (
 // Peer connectivity classification (#19626):
 //   - offline:     coordinator reports Online == false
 //   - direct:      online with a direct endpoint AND validated transport proof
-//                  (live dataplane session, or fresh authenticated DISCO when no
-//                  dataplane row contradicts it)
+//     (live dataplane session, or fresh authenticated DISCO when no
+//     dataplane row contradicts it)
 //   - derp:        online with ready DERP transport AND validated recent relay activity
 //   - unconfirmed: online peer with candidate endpoint/region awaiting confirmed
-//                  direct or relay transport (or after session/path loss)
+//     direct or relay transport (or after session/path loss)
 func (c *Controller) Status() Status {
 	now := c.nowFn()
 

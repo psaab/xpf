@@ -261,18 +261,18 @@ type MapResponse struct {
 
 // PeerStatus is the operator-visible status of one Tailscale peer.
 type PeerStatus struct {
-	Hostname     string   `json:"hostname"`
-	PublicKeyHex string   `json:"public_key_hex"`
-	TailnetIPs   []string `json:"tailnet_ips,omitempty"`
-	Endpoint     string   `json:"endpoint,omitempty"`
+	Hostname          string   `json:"hostname"`
+	PublicKeyHex      string   `json:"public_key_hex"`
+	TailnetIPs        []string `json:"tailnet_ips,omitempty"`
+	Endpoint          string   `json:"endpoint,omitempty"`
 	DERPRegion        uint16   `json:"derp_region,omitempty"`
 	Direct            bool     `json:"direct"`
 	ConnectivityState string   `json:"connectivity_state,omitempty"`
 	Online            bool     `json:"online"`
-	HasSession   bool     `json:"has_session"`
-	AllowedIPs   []string `json:"allowed_ips,omitempty"`
-	RxPackets    uint64   `json:"rx_packets"`
-	TxPackets    uint64   `json:"tx_packets"`
+	HasSession        bool     `json:"has_session"`
+	AllowedIPs        []string `json:"allowed_ips,omitempty"`
+	RxPackets         uint64   `json:"rx_packets"`
+	TxPackets         uint64   `json:"tx_packets"`
 }
 
 // Status is the complete control-plane + AF_XDP fast-path status snapshot

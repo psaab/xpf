@@ -98,8 +98,8 @@ type Controller struct {
 	derpExplicit     bool
 	derpRecvFn       DERPRecvHandler
 	controlNewFn     func(loginServer string) ControlClient
-	discoSendFn  DiscoSender
-	nowFn        func() time.Time
+	discoSendFn      DiscoSender
+	nowFn            func() time.Time
 
 	nodePriv          Key
 	nodePub           Key
@@ -108,18 +108,18 @@ type Controller struct {
 	identityPersisted bool
 	identityStateDir  string
 
-	registered           bool
-	dataplaneActive      bool
-	claimedLogicalIdx    int32
-	haActive             bool
-	haGen           uint64
-	pendingCleanup  *pendingStandbyCleanup
-	ackedRegCfg     *config.TailscaleConfig
-	ackedNodePub    Key
-	ackedEndpoints  []netip.AddrPort
-	lastAuthKeyHash [32]byte
-	pendingSTUN     map[[12]byte]time.Time
-	reflexiveAddr   netip.AddrPort
+	registered        bool
+	dataplaneActive   bool
+	claimedLogicalIdx int32
+	haActive          bool
+	haGen             uint64
+	pendingCleanup    *pendingStandbyCleanup
+	ackedRegCfg       *config.TailscaleConfig
+	ackedNodePub      Key
+	ackedEndpoints    []netip.AddrPort
+	lastAuthKeyHash   [32]byte
+	pendingSTUN       map[[12]byte]time.Time
+	reflexiveAddr     netip.AddrPort
 
 	selfIPs          []netip.Addr
 	peers            []PeerInfo
@@ -274,22 +274,33 @@ func (c *Controller) Reconcile(ctx context.Context, cfg *config.TailscaleConfig,
 }
 
 // NeedsActiveReconcile reports whether an active configured node still has an
-// unfinished registration or dataplane claim that should be retried (#19612).
+// unfinished registration, dirty same-server registration edit, or dataplane
+// claim that should be retried (#19612, #19616).
 func (c *Controller) NeedsActiveReconcile() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.cfg != nil && c.haActive && (!c.registered || (c.dp != nil && !c.dataplaneActive))
+	return c.needsActiveReconcileLocked()
+}
+
+func (c *Controller) needsActiveReconcileLocked() bool {
+	if c.cfg == nil || !c.haActive {
+		return false
+	}
+	if !c.registered || (c.dp != nil && !c.dataplaneActive) {
+		return true
+	}
+	return c.ackedRegCfg == nil || registrationConfigChanged(c.ackedRegCfg, c.cfg)
 }
 
 // RetryActiveReconcile re-attempts active reconciliation under opMu only if the
-// controller is still configured, still HA-active, and still missing
-// registration or dataplane claim (#19612).
+// controller is still configured, still HA-active, and still needs registration
+// or dataplane reconciliation (#19612, #19616).
 func (c *Controller) RetryActiveReconcile(ctx context.Context) error {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 
 	c.mu.Lock()
-	if c.cfg == nil || !c.haActive || (c.registered && (c.dp == nil || c.dataplaneActive)) {
+	if !c.needsActiveReconcileLocked() {
 		c.mu.Unlock()
 		return nil
 	}
@@ -353,7 +364,7 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 			cleanupCtrl = ctrl
 			cleanupPub = nodePub
 			needWithdraw = len(prevAdvertised) > 0
-			needDeregister = nextCfg.Ephemeral
+			needDeregister = nextCfg.Ephemeral || (ackedRegCfg != nil && ackedRegCfg.Ephemeral)
 		} else if existingPending != nil && existingPending.ctrl != nil && !existingPending.nodePub.IsZero() {
 			cleanupCtrl = existingPending.ctrl
 			cleanupPub = existingPending.nodePub
@@ -491,6 +502,7 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 	// Compare against controlServerURL independently of prevCfg so a Stop/re-enable
 	// cycle onto a different server can never reuse the previous client (#19613).
 	if ctrl == nil || ctrlURL != nextCfg.LoginServer {
+		oldCtrl := ctrl
 		ctrl = controlNewFn(nextCfg.LoginServer)
 		wasRegistered = false
 		ackedRegCfg = nil
@@ -507,6 +519,9 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 		c.ackedNodePub.Zero()
 		c.ackedEndpoints = nil
 		c.mu.Unlock()
+		if oldCtrl != nil && oldCtrl != ctrl {
+			closeControlClient(oldCtrl)
+		}
 	}
 
 	authKey, err := resolveAuthKey(nextCfg)
@@ -616,9 +631,10 @@ func (c *Controller) SyncMap(ctx context.Context) error {
 		return nil
 	}
 	// If the logical interface was absent during initial claim (logical_ifindex == 0)
-	// and has since appeared in the OS, re-issue the claim to bind its exact ifindex (#19611).
-	if dp != nil && dpActive && claimedLogicalIdx == 0 && !nodePriv.IsZero() && cfg.Interface != "" {
-		if iface, err := net.InterfaceByName(cfg.Interface); err == nil && iface != nil && iface.Index > 0 {
+	// or was recreated with a new kernel ifindex, re-issue the claim to bind its
+	// exact current ifindex (#19611).
+	if dp != nil && dpActive && !nodePriv.IsZero() && cfg.Interface != "" {
+		if iface, err := net.InterfaceByName(cfg.Interface); err == nil && iface != nil && iface.Index > 0 && int32(iface.Index) != claimedLogicalIdx {
 			claimReq := buildClaimRequest(cfg, true, nodePriv)
 			if st, err := dp.TailscaleClaim(claimReq); err == nil {
 				c.mu.Lock()
@@ -638,11 +654,23 @@ func (c *Controller) SyncMap(ctx context.Context) error {
 	return c.applyMapOp(cfg, mapResp, true)
 }
 
-// DrainAndProcessPunts drains punted DISCO/STUN/handshake frames from userspace-dp,
-// authenticates DISCO packets with full XChaCha20-Poly1305 AEAD before updating
-// peer endpoints + pushing to userspace-dp + replying with DISCO pong, and
-// verifies STUN responses against pending crypto/rand transaction IDs.
+// DrainAndProcessPunts drains punted DISCO/STUN/handshake/DERP-egress frames
+// from userspace-dp using a background context.
 func (c *Controller) DrainAndProcessPunts(max uint32) (int, error) {
+	return c.DrainAndProcessPuntsContext(context.Background(), max)
+}
+
+// DrainAndProcessPuntsContext drains punted frames from userspace-dp,
+// authenticates DISCO packets with full XChaCha20-Poly1305 AEAD, verifies STUN
+// responses against pending crypto/rand transaction IDs, and relays internally
+// originated `"derp_egress"` frames while honoring ctx cancellation (#19619).
+func (c *Controller) DrainAndProcessPuntsContext(ctx context.Context, max uint32) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	c.mu.Lock()
 	dp := c.dp
 	haActive := c.haActive
@@ -661,13 +689,17 @@ func (c *Controller) DrainAndProcessPunts(max uint32) (int, error) {
 	}
 	if st != nil {
 		c.mu.Lock()
-		// Preserve cached per-peer rows when drain returns a compact O(1) summary (#19620).
-		if len(st.Peers) == 0 && st.PeerCount > 0 && c.lastDPStatus != nil && len(c.lastDPStatus.Peers) > 0 {
-			merged := *st
-			merged.Peers = c.lastDPStatus.Peers
-			c.lastDPStatus = &merged
-		} else {
-			c.lastDPStatus = st
+		// Re-check active ownership so a concurrent HA demotion/Stop cannot have
+		// its cleared status overwritten by an in-flight drain (#19620).
+		if c.haActive && c.cfg != nil {
+			// Preserve cached per-peer rows when drain returns a compact O(1) summary (#19620).
+			if len(st.Peers) == 0 && st.PeerCount > 0 && c.lastDPStatus != nil && len(c.lastDPStatus.Peers) > 0 {
+				merged := *st
+				merged.Peers = c.lastDPStatus.Peers
+				c.lastDPStatus = &merged
+			} else {
+				c.lastDPStatus = st
+			}
 		}
 		c.mu.Unlock()
 	}
@@ -676,6 +708,10 @@ func (c *Controller) DrainAndProcessPunts(max uint32) (int, error) {
 	endpointsUpdated := false
 	var sendErrs []error
 	for _, pkt := range punted {
+		if err := ctx.Err(); err != nil {
+			sendErrs = append(sendErrs, err)
+			break
+		}
 		raw, err := hex.DecodeString(pkt.PayloadHex)
 		if err != nil {
 			continue
@@ -707,8 +743,10 @@ func (c *Controller) DrainAndProcessPunts(max uint32) (int, error) {
 			}
 		case "stun":
 			c.HandleInboundSTUN(raw)
-		case "derp":
-			if err := c.handlePuntedDERP(raw); err != nil {
+		case "derp_egress":
+			// ONLY relay internally originated relay-only egress punts; untrusted
+			// inbound UDP packets tagged `"derp"` are NEVER re-relayed (#19619).
+			if err := c.handlePuntedDERP(ctx, raw); err != nil {
 				sendErrs = append(sendErrs, err)
 				continue
 			}
@@ -799,6 +837,16 @@ func (c *Controller) ProbeSTUN(ctx context.Context) error {
 // RepublishEndpointsIfChanged re-registers with the coordination server when a
 // verified STUN reflexive endpoint changed the node's advertised endpoint list (#19618).
 func (c *Controller) RepublishEndpointsIfChanged(ctx context.Context) error {
+	// Fast-path check under c.mu before taking c.opMu so idle punt ticks never
+	// contend with or stall behind slow registration/map ops (#19618/#19620).
+	c.mu.Lock()
+	if c.cfg == nil || !c.haActive || !c.registered || !c.reflexiveAddr.IsValid() ||
+		endpointsEqual(c.ackedEndpoints, effectiveEndpoints(c.cfg, c.reflexiveAddr)) {
+		c.mu.Unlock()
+		return nil
+	}
+	c.mu.Unlock()
+
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 
@@ -1002,6 +1050,9 @@ func (c *Controller) stopOp(ctx context.Context) error {
 	clear(c.lastAuthKeyHash[:])
 	clear(c.pendingSTUN)
 	c.mu.Unlock()
+	if ctrl != nil {
+		closeControlClient(ctrl)
+	}
 	return nil
 }
 
@@ -1064,6 +1115,11 @@ func (c *Controller) applyMapOp(cfg *config.TailscaleConfig, m *MapResponse, fro
 				delete(c.mapEndpoints, pub)
 			}
 		}
+		for pub := range c.peerDERPActive {
+			if _, ok := present[pub]; !ok {
+				delete(c.peerDERPActive, pub)
+			}
+		}
 	}
 
 	// Sync peers with PublicKey, Endpoint, AllowedIPs, and DERPRegion only
@@ -1101,16 +1157,20 @@ func (c *Controller) applyMapOp(cfg *config.TailscaleConfig, m *MapResponse, fro
 	c.acceptedRoutes = accepted
 	c.mu.Unlock()
 
+	var routeErr error
 	if routes != nil {
 		tableRoutes := make([]netip.Prefix, 0, 2+len(accepted))
 		tableRoutes = append(tableRoutes, TailnetV4, TailnetV6)
 		tableRoutes = append(tableRoutes, accepted...)
 		if err := routes.SyncTailscaleRoutes(cfg.Interface, cfg.RoutingInstance, tableRoutes); err != nil {
 			c.recordError(err)
-			return err
+			routeErr = err
 		}
 	}
 
+	// Always sync peers to dataplane even if local route installation returned a
+	// non-fatal error so active WireGuard peer state never stalls (#19609).
+	var dpErr error
 	if dp != nil {
 		st, err := dp.TailscaleSyncPeers(dpuserspace.TailscalePeerSyncRequest{
 			Interface: cfg.Interface,
@@ -1118,13 +1178,14 @@ func (c *Controller) applyMapOp(cfg *config.TailscaleConfig, m *MapResponse, fro
 		})
 		if err != nil {
 			c.recordError(err)
-			return fmt.Errorf("tailscale sync peers: %w", err)
+			dpErr = fmt.Errorf("tailscale sync peers: %w", err)
+		} else {
+			c.mu.Lock()
+			c.lastDPStatus = st
+			c.mu.Unlock()
 		}
-		c.mu.Lock()
-		c.lastDPStatus = st
-		c.mu.Unlock()
 	}
-	return nil
+	return errors.Join(routeErr, dpErr)
 }
 
 // processAuthenticatedDisco verifies an inbound DISCO packet with full
@@ -1197,10 +1258,7 @@ func (c *Controller) processAuthenticatedDisco(from netip.AddrPort, raw []byte, 
 					updated = true
 				}
 			} else {
-				if c.peerDERPActive == nil {
-					c.peerDERPActive = make(map[string]time.Time)
-				}
-				c.peerDERPActive[pub] = now
+				c.recordPeerDERPActiveLocked(pub, now)
 			}
 			c.peers[i].LastSeen = now.UTC()
 			c.discoResponses++
@@ -1249,9 +1307,13 @@ func buildClaimRequest(cfg *config.TailscaleConfig, haActive bool, nodePriv Key)
 			logicalIfindex = int32(iface.Index)
 		}
 	}
+	port := uint16(cfg.ListenPort)
+	if port == 0 {
+		port = config.DefaultTailscaleListenPort
+	}
 	return dpuserspace.TailscaleClaimRequest{
 		Interface:                cfg.Interface,
-		ListenPort:               uint16(cfg.ListenPort),
+		ListenPort:               port,
 		TransportAddr:            cfg.TransportAddress,
 		TransportAddr6:           cfg.TransportAddress6,
 		Zone:                     cfg.Zone,

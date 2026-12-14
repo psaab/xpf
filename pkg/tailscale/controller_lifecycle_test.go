@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -756,5 +757,308 @@ func TestReenableOnDifferentLoginServerDoesNotReuseOldClientOrLeakAuthKey19613(t
 	}
 	if srvB.RegisterCount() != 1 {
 		t.Fatalf("srvB RegisterCount = %d, want 1", srvB.RegisterCount())
+	}
+}
+
+func TestControllerDERPPuntIsolationUnknownPeerAndHTTP404Disable19619(t *testing.T) {
+	ctx := context.Background()
+	srv := NewLocalControlServer("tskey-derp-sec")
+	defer srv.Close()
+
+	// Register a known peer B on srv.
+	_, peerBPub, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewHTTPControlClient(srv.URL()).Register(ctx, RegisterRequest{
+		Hostname:     "peer-b",
+		PublicKeyHex: peerBPub.Hex(),
+		AuthKey:      "tskey-derp-sec",
+		Ephemeral:    true,
+	}); err != nil {
+		t.Fatalf("register peer B: %v", err)
+	}
+
+	dp := &fakeDataplane{}
+	ctrl := NewController(WithDataplane(dp))
+	cfg := &config.TailscaleConfig{
+		Interface:   "ts0",
+		Hostname:    "node-a",
+		LoginServer: srv.URL(),
+		AuthKey:     config.NewSecret("tskey-derp-sec"),
+		Ephemeral:   true,
+		ListenPort:  41641,
+	}
+	if err := ctrl.Reconcile(ctx, cfg, true); err != nil {
+		t.Fatalf("Reconcile A: %v", err)
+	}
+
+	buildDerpWire := func(dstPub [32]byte, payload []byte) string {
+		buf := make([]byte, 4+32+len(payload))
+		copy(buf[:4], "DERP")
+		copy(buf[4:36], dstPub[:])
+		copy(buf[36:], payload)
+		return hex.EncodeToString(buf)
+	}
+
+	// 1. Untrusted inbound UDP packet tagged kind="derp" MUST NOT be relayed!
+	dp.punted = []dpuserspace.TailscalePuntPacketWire{{
+		Interface:  "ts0",
+		SrcIP:      "203.0.113.99",
+		SrcPort:    12345,
+		Kind:       "derp",
+		PayloadHex: buildDerpWire(peerBPub, []byte("untrusted-udp-spoof")),
+	}}
+	if _, err := ctrl.DrainAndProcessPuntsContext(ctx, 16); err != nil {
+		t.Fatalf("unexpected error on ignored untrusted derp punt: %v", err)
+	}
+	if got := srv.derp.Recv(peerBPub.Hex(), 8); len(got) != 0 {
+		t.Fatalf("SECURITY BUG: untrusted inbound UDP 'derp' punt was relayed: %+v", got)
+	}
+
+	// 2. Trusted kind="derp_egress" targeting an UNKNOWN peer MUST be rejected (no open relay)!
+	unknownPub := [32]byte{0xde, 0xad, 0xbe, 0xef}
+	dp.punted = []dpuserspace.TailscalePuntPacketWire{{
+		Interface:  "ts0",
+		SrcIP:      "0.0.0.0",
+		SrcPort:    0,
+		Kind:       "derp_egress",
+		PayloadHex: buildDerpWire(unknownPub, []byte("open-relay-attempt")),
+	}}
+	if _, err := ctrl.DrainAndProcessPuntsContext(ctx, 16); err == nil {
+		t.Fatal("SECURITY BUG: derp_egress targeting unknown peer was not rejected")
+	}
+
+	// 3. Trusted kind="derp_egress" targeting known peer B MUST relay cleanly!
+	dp.punted = []dpuserspace.TailscalePuntPacketWire{{
+		Interface:  "ts0",
+		SrcIP:      "0.0.0.0",
+		SrcPort:    0,
+		Kind:       "derp_egress",
+		PayloadHex: buildDerpWire(peerBPub, []byte("legit-derp-egress")),
+	}}
+	if _, err := ctrl.DrainAndProcessPuntsContext(ctx, 16); err != nil {
+		t.Fatalf("legit derp_egress failed: %v", err)
+	}
+	relayed := srv.derp.Recv(peerBPub.Hex(), 8)
+	if len(relayed) != 1 || string(relayed[0].Payload) != "legit-derp-egress" {
+		t.Fatalf("expected relayed payload to peer B, got %+v", relayed)
+	}
+	selfPubA, _ := ctrl.IdentityKeys()
+	if relayed[0].FromPubHex != selfPubA.Hex() {
+		t.Fatalf("expected FromPubHex=%s, got %q", selfPubA.Hex(), relayed[0].FromPubHex)
+	}
+
+	// 4. Cancelled context MUST cancel DrainAndProcessPuntsContext immediately.
+	cctx, ccancel := context.WithCancel(ctx)
+	ccancel()
+	if _, err := ctrl.DrainAndProcessPuntsContext(cctx, 16); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	// 5. Coordinator returning HTTP 404 on /api/v1/derp/recv disables polling cleanly without spamming lastErr.
+	var derpHits atomic.Int32
+	noDerpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/v1/derp/") {
+			derpHits.Add(1)
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		http.Error(w, "unexpected", http.StatusInternalServerError)
+	}))
+	defer noDerpSrv.Close()
+	tr := NewHTTPControlClient(noDerpSrv.URL).DERPTransport()
+	if ht, ok := tr.(*httpDERPTransport); ok {
+		ht.SetReady(true)
+	}
+	ctrl2 := NewController(WithDERPTransport(tr))
+	ctrl2.mu.Lock()
+	ctrl2.haActive = true
+	ctrl2.registered = true
+	ctrl2.nodePub = selfPubA
+	ctrl2.mu.Unlock()
+
+	if _, err := ctrl2.DrainDERPRelay(ctx, 16); err != nil {
+		t.Fatalf("HTTP 404 DERP recv should disable cleanly without error, got %v", err)
+	}
+	if ctrl2.Status().LastError != "" {
+		t.Fatalf("HTTP 404 DERP recv polluted LastError: %q", ctrl2.Status().LastError)
+	}
+	if tr.Ready() {
+		t.Fatal("HTTP 404 DERP transport must mark Ready()=false")
+	}
+	// Second poll must NOT hit the server again.
+	_, _ = ctrl2.DrainDERPRelay(ctx, 16)
+	if derpHits.Load() != 1 {
+		t.Fatalf("expected 1 DERP HTTP request before disable, got %d", derpHits.Load())
+	}
+}
+
+func TestControllerDrainPuntPreservesCachedPeerRows19620(t *testing.T) {
+	ctx := context.Background()
+	srv := NewLocalControlServer("tskey-summary")
+	defer srv.Close()
+
+	_, peerPub, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewHTTPControlClient(srv.URL()).Register(ctx, RegisterRequest{
+		Hostname:     "peer-1",
+		PublicKeyHex: peerPub.Hex(),
+		AuthKey:      "tskey-summary",
+		Ephemeral:    true,
+		Endpoints:    []netip.AddrPort{netip.MustParseAddrPort("198.51.100.2:41641")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	dp := &summaryFakeDP{
+		fullPeers: []dpuserspace.TailscalePeerStatusWire{{
+			PublicKeyHex: peerPub.Hex(),
+			Endpoint:     "198.51.100.2:41641",
+			HasSession:   true,
+			RxPackets:    10,
+			TxPackets:    20,
+		}},
+	}
+	ctrl := NewController(WithDataplane(dp))
+	if err := ctrl.Reconcile(ctx, &config.TailscaleConfig{
+		Interface:   "ts0",
+		Hostname:    "gw-summary",
+		LoginServer: srv.URL(),
+		AuthKey:     config.NewSecret("tskey-summary"),
+		Ephemeral:   true,
+		ListenPort:  41641,
+	}, true); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+
+	// Drain returns compact summary (PeerCount=1, Peers=nil).
+	if _, err := ctrl.DrainAndProcessPuntsContext(ctx, 64); err != nil {
+		t.Fatalf("DrainAndProcessPuntsContext: %v", err)
+	}
+	st := ctrl.Status()
+	if len(st.Peers) != 1 || !st.Peers[0].HasSession || st.Peers[0].ConnectivityState != "direct" {
+		t.Fatalf("compact drain clobbered cached peer session state: %+v", st.Peers)
+	}
+}
+
+type summaryFakeDP struct {
+	fakeDataplane
+	fullPeers []dpuserspace.TailscalePeerStatusWire
+}
+
+func (d *summaryFakeDP) TailscaleSyncPeers(req dpuserspace.TailscalePeerSyncRequest) (*dpuserspace.TailscaleStatusWire, error) {
+	st, err := d.fakeDataplane.TailscaleSyncPeers(req)
+	if err != nil {
+		return nil, err
+	}
+	st.Peers = append([]dpuserspace.TailscalePeerStatusWire(nil), d.fullPeers...)
+	st.PeerCount = uint32(len(st.Peers))
+	return st, nil
+}
+
+func (d *summaryFakeDP) TailscaleDrainPunt(max uint32) ([]dpuserspace.TailscalePuntPacketWire, *dpuserspace.TailscaleStatusWire, error) {
+	punts, st, err := d.fakeDataplane.TailscaleDrainPunt(max)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Simulate compact O(1) summary returned by userspace-dp (#19620).
+	st.PeerCount = uint32(len(d.fullPeers))
+	st.Peers = nil
+	return punts, st, nil
+}
+
+func (d *summaryFakeDP) TailscaleStatus() (*dpuserspace.TailscaleStatusWire, error) {
+	// Return error so Controller.Status() falls back to its cached c.lastDPStatus,
+	// proving DrainAndProcessPunts preserved the cached peer rows across compact summaries.
+	return nil, errors.New("status unavailable")
+}
+
+func TestControllerSyncMapReclaimsOnLateOrRecreatedIfindex19611(t *testing.T) {
+	ctx := context.Background()
+	srv := NewLocalControlServer("tskey-19611")
+	defer srv.Close()
+
+	lo, err := net.InterfaceByName("lo")
+	if err != nil || lo == nil || lo.Index <= 0 {
+		t.Skip("loopback interface unavailable")
+	}
+
+	dp := &fakeDataplane{}
+	ctrl := NewController(WithDataplane(dp))
+	cfg := &config.TailscaleConfig{
+		Interface:   "lo",
+		Hostname:    "gw-ifindex",
+		LoginServer: srv.URL(),
+		AuthKey:     config.NewSecret("tskey-19611"),
+		Ephemeral:   true,
+		ListenPort:  41641,
+	}
+	if err := ctrl.Reconcile(ctx, cfg, true); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	// Simulate initial claim when interface was absent (claimedLogicalIdx == 0).
+	ctrl.mu.Lock()
+	ctrl.claimedLogicalIdx = 0
+	ctrl.mu.Unlock()
+	beforeClaims := len(dp.claims)
+
+	if err := ctrl.SyncMap(ctx); err != nil {
+		t.Fatalf("SyncMap: %v", err)
+	}
+	if len(dp.claims) != beforeClaims+1 {
+		t.Fatalf("expected SyncMap to re-claim after late interface appearance, claims=%d want=%d", len(dp.claims), beforeClaims+1)
+	}
+	if got := dp.claims[len(dp.claims)-1].LogicalIfindex; got != int32(lo.Index) {
+		t.Fatalf("re-claim LogicalIfindex = %d, want %d", got, lo.Index)
+	}
+
+	// Simulate link recreation with a stale old ifindex -> SyncMap must re-claim with current ifindex!
+	ctrl.mu.Lock()
+	ctrl.claimedLogicalIdx = int32(lo.Index) + 999
+	ctrl.mu.Unlock()
+	if err := ctrl.SyncMap(ctx); err != nil {
+		t.Fatalf("SyncMap recreated: %v", err)
+	}
+	if len(dp.claims) != beforeClaims+2 {
+		t.Fatalf("expected SyncMap to re-claim on recreated ifindex, claims=%d want=%d", len(dp.claims), beforeClaims+2)
+	}
+}
+
+func TestControllerNeedsActiveReconcileDetectsDirtyRegistrationEdit19612(t *testing.T) {
+	ctx := context.Background()
+	srv := NewLocalControlServer("tskey-dirty")
+	defer srv.Close()
+
+	ctrl := NewController()
+	cfg := &config.TailscaleConfig{
+		Interface:   "ts0",
+		Hostname:    "gw-orig",
+		LoginServer: srv.URL(),
+		AuthKey:     config.NewSecret("tskey-dirty"),
+		Ephemeral:   true,
+		ListenPort:  41641,
+	}
+	if err := ctrl.Reconcile(ctx, cfg, true); err != nil {
+		t.Fatalf("initial Reconcile: %v", err)
+	}
+	if ctrl.NeedsActiveReconcile() {
+		t.Fatal("expected NeedsActiveReconcile=false after clean Reconcile")
+	}
+
+	// Simulate a failed same-server edit (e.g., hostname change while server was down).
+	ctrl.mu.Lock()
+	ctrl.cfg.Hostname = "gw-renamed"
+	ctrl.mu.Unlock()
+	if !ctrl.NeedsActiveReconcile() {
+		t.Fatal("NeedsActiveReconcile must return true when c.cfg differs from c.ackedRegCfg")
+	}
+	if err := ctrl.RetryActiveReconcile(ctx); err != nil {
+		t.Fatalf("RetryActiveReconcile: %v", err)
+	}
+	if ctrl.NeedsActiveReconcile() {
+		t.Fatal("expected NeedsActiveReconcile=false after retry succeeds")
 	}
 }

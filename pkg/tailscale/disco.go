@@ -230,10 +230,11 @@ func ParseSTUNBindingResponse(pkt []byte) (txID [12]byte, mapped netip.AddrPort,
 
 // QueuedDatagram is one control/DISCO/DERP datagram queued in TransportQueue.
 type QueuedDatagram struct {
-	From    netip.AddrPort
-	Payload []byte
-	IsDisco bool
-	IsDERP  bool
+	From       netip.AddrPort
+	FromPubHex string
+	Payload    []byte
+	IsDisco    bool
+	IsDERP     bool
 }
 
 // TransportQueue mirrors ../teraplane/internal/tsconn's bounded receive queue
@@ -266,6 +267,11 @@ func NewTransportQueue(capacity int, derpBulkShed bool) *TransportQueue {
 // Enqueue admits a datagram with DISCO priority eviction and DERP bulk shedding.
 // Returns (admitted, derpShed). Oversized payloads (> MaxQueuedDatagramBytes) are rejected.
 func (q *TransportQueue) Enqueue(from netip.AddrPort, payload []byte, isDERP bool) (bool, bool) {
+	return q.EnqueueWithSender(from, "", payload, isDERP)
+}
+
+// EnqueueWithSender admits a datagram tagging its optional sender public key hex.
+func (q *TransportQueue) EnqueueWithSender(from netip.AddrPort, fromPubHex string, payload []byte, isDERP bool) (bool, bool) {
 	if len(payload) > MaxQueuedDatagramBytes {
 		q.rxDrops.Add(1)
 		return false, false
@@ -306,10 +312,11 @@ func (q *TransportQueue) Enqueue(from netip.AddrPort, payload []byte, isDERP boo
 	}
 
 	q.items = append(q.items, QueuedDatagram{
-		From:    from,
-		Payload: buf,
-		IsDisco: isDisco,
-		IsDERP:  isDERP,
+		From:       from,
+		FromPubHex: fromPubHex,
+		Payload:    buf,
+		IsDisco:    isDisco,
+		IsDERP:     isDERP,
 	})
 	q.rxTotal.Add(1)
 	if isDisco {

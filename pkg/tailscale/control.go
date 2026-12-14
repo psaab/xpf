@@ -238,19 +238,31 @@ func (c *HTTPControlClient) postMap(ctx context.Context, path string, payload an
 	return &m, nil
 }
 
+// CloseIdleConnections releases idle HTTP keep-alive connections held by this client.
+func (c *HTTPControlClient) CloseIdleConnections() {
+	if c != nil && c.client != nil {
+		c.client.CloseIdleConnections()
+	}
+}
+
 // DERPTransport returns a bidirectional HTTP DERP relay transport bound to this
 // coordination server (#19619).
 func (c *HTTPControlClient) DERPTransport() DERPTransport {
 	return &httpDERPTransport{client: c}
 }
 
+// ErrDERPUnsupported indicates the coordination server returned HTTP 404/501
+// for DERP relay endpoints so periodic DERP polling disables cleanly (#19619).
+var ErrDERPUnsupported = errors.New("tailscale derp: relay endpoints unsupported by control server")
+
 type httpDERPTransport struct {
-	client *HTTPControlClient
-	ready  atomic.Bool
+	client      *HTTPControlClient
+	ready       atomic.Bool
+	unsupported atomic.Bool
 }
 
 func (t *httpDERPTransport) Ready() bool {
-	if t == nil || t.client == nil || t.client.initErr != nil {
+	if t == nil || t.client == nil || t.client.initErr != nil || t.unsupported.Load() {
 		return false
 	}
 	return t.ready.Load()
@@ -258,6 +270,9 @@ func (t *httpDERPTransport) Ready() bool {
 
 func (t *httpDERPTransport) SetReady(v bool) {
 	if t != nil {
+		if v && t.unsupported.Load() {
+			return
+		}
 		t.ready.Store(v)
 	}
 }
@@ -297,6 +312,11 @@ func (t *httpDERPTransport) Send(ctx context.Context, srcPubHex, dstPubHex strin
 	}
 	defer drainAndCloseBody(resp.Body)
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusNotImplemented {
+			t.unsupported.Store(true)
+			t.ready.Store(false)
+			return fmt.Errorf("%w (HTTP %d)", ErrDERPUnsupported, resp.StatusCode)
+		}
 		if resp.StatusCode >= 500 {
 			t.ready.Store(false)
 		}
@@ -332,6 +352,11 @@ func (t *httpDERPTransport) Recv(ctx context.Context, pubKeyHex string, max int)
 	}
 	defer drainAndCloseBody(resp.Body)
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusNotImplemented {
+			t.unsupported.Store(true)
+			t.ready.Store(false)
+			return nil, fmt.Errorf("%w (HTTP %d)", ErrDERPUnsupported, resp.StatusCode)
+		}
 		if resp.StatusCode >= 500 {
 			t.ready.Store(false)
 		}
@@ -351,8 +376,9 @@ func (t *httpDERPTransport) Recv(ctx context.Context, pubKeyHex string, max int)
 			continue
 		}
 		out = append(out, QueuedDatagram{
-			Payload: raw,
-			IsDERP:  true,
+			FromPubHex: f.FromPubHex,
+			Payload:    raw,
+			IsDERP:     true,
 		})
 	}
 	return out, nil
@@ -689,6 +715,7 @@ func (s *LocalControlServer) handleDERPRecv(w http.ResponseWriter, r *http.Reque
 	frames := make([]DERPFrame, 0, len(drained))
 	for _, d := range drained {
 		frames = append(frames, DERPFrame{
+			FromPubHex: d.FromPubHex,
 			PayloadHex: hex.EncodeToString(d.Payload),
 		})
 	}

@@ -752,3 +752,193 @@ func TestDaemonTailscaleDERPRelayBidirectionalDeliveryAndReadiness19619(t *testi
 		t.Fatal("expected DERPReady=false after relay transport failure")
 	}
 }
+
+func TestDaemonTailscaleDisableReenableRebindsDiscoSender19617(t *testing.T) {
+	ctx := context.Background()
+	ctrlSrv := tailscale.NewLocalControlServer("")
+	defer ctrlSrv.Close()
+
+	peerConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP peer: %v", err)
+	}
+	defer peerConn.Close()
+	peerAddr := peerConn.LocalAddr().(*net.UDPAddr)
+	peerEP := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), uint16(peerAddr.Port))
+
+	_, peerPub, err := tailscale.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerDiscoPriv, peerDiscoPub, err := tailscale.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tailscale.NewHTTPControlClient(ctrlSrv.URL()).Register(ctx, tailscale.RegisterRequest{
+		Hostname:     "disco-peer-reenable",
+		PublicKeyHex: peerPub.Hex(),
+		DiscoKeyHex:  peerDiscoPub.Hex(),
+		Ephemeral:    true,
+		Endpoints:    []netip.AddrPort{peerEP},
+	}); err != nil {
+		t.Fatalf("register peer: %v", err)
+	}
+
+	d := &Daemon{}
+	defer d.stopTailscale(500 * time.Millisecond)
+
+	cfg := &config.Config{
+		Services: config.ServicesConfig{
+			Tailscale: &config.TailscaleConfig{
+				Interface:        "ts0",
+				Hostname:         "gw-reenable",
+				LoginServer:      ctrlSrv.URL(),
+				Ephemeral:        true,
+				ListenPort:       41642,
+				TransportAddress: "127.0.0.1",
+			},
+		},
+	}
+	// 1. Enable -> 2. Disable (closes transport) -> 3. Re-enable (creates new transport).
+	d.reconcileTailscale(ctx, cfg)
+	d.reconcileTailscale(ctx, &config.Config{})
+	d.reconcileTailscale(ctx, cfg)
+
+	d.tailscaleMu.Lock()
+	ctrl := d.tailscale
+	d.tailscaleMu.Unlock()
+	if ctrl == nil {
+		t.Fatal("expected controller after re-enable")
+	}
+	dp := &daemonTestTailscaleDP{}
+	ctrl.SetDataplane(dp)
+	if err := ctrl.SyncMap(ctx); err != nil {
+		t.Fatalf("SyncMap after re-enable: %v", err)
+	}
+
+	_, daemonDiscoPub := ctrl.IdentityKeys()
+	shared, err := tailscale.DeriveSharedSecret(peerDiscoPriv, daemonDiscoPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var txID [12]byte
+	txID[0] = 0x55
+	pingWire, err := tailscale.MarshalDiscoPacket(peerDiscoPub, shared, tailscale.DiscoMsgPing, txID, netip.AddrPort{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dp.mu.Lock()
+	dp.punted = []dpuserspace.TailscalePuntPacketWire{{
+		Interface:  "ts0",
+		SrcIP:      "127.0.0.1",
+		SrcPort:    peerEP.Port(),
+		Kind:       "disco",
+		PayloadHex: hex.EncodeToString(pingWire),
+	}}
+	dp.mu.Unlock()
+
+	if _, err := ctrl.DrainAndProcessPuntsContext(ctx, 16); err != nil {
+		t.Fatalf("DISCO pong after disable->re-enable failed (stale transport sender?): %v", err)
+	}
+	_ = peerConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 512)
+	n, _, err := peerConn.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("peer did not receive DISCO pong after disable->re-enable: %v", err)
+	}
+	pong, err := tailscale.UnmarshalDiscoPacket(buf[:n], shared)
+	if err != nil || pong.Type != tailscale.DiscoMsgPong || pong.TxID != txID {
+		t.Fatalf("unexpected DISCO pong after re-enable: pkt=%+v err=%v", pong, err)
+	}
+}
+
+func TestDaemonTailscaleRouteManagerUnregistersOldSourceOnRename19609(t *testing.T) {
+	applier := &spyTailscaleFIBApplier{}
+	rib := routing.NewEphemeralRIB(routing.EphemeralRIBOptions{Applier: applier})
+	rm := &daemonTailscaleRouteManager{rib: rib}
+
+	pfx := []netip.Prefix{netip.MustParsePrefix("100.64.0.0/10")}
+	if err := rm.SyncTailscaleRoutes("ts0", "", pfx); err != nil {
+		t.Fatalf("SyncTailscaleRoutes ts0: %v", err)
+	}
+	if len(rib.ActiveRoutes("")) != 1 {
+		t.Fatalf("expected 1 active route on ts0, got %+v", rib.ActiveRoutes(""))
+	}
+
+	// Live interface rename ts0 -> ts1 MUST unregister old source "tailscale-ts0".
+	if err := rm.SyncTailscaleRoutes("ts1", "", pfx); err != nil {
+		t.Fatalf("SyncTailscaleRoutes ts1: %v", err)
+	}
+	active := rib.ActiveRoutes("")
+	if len(active) != 1 {
+		t.Fatalf("expected 1 active route after rename (old source unregistered), got %+v", active)
+	}
+	for _, r := range active {
+		if len(r.NextHops) != 1 || r.NextHops[0].Interface != "ts1" {
+			t.Fatalf("expected route nexthop ts1, got %+v", r.NextHops)
+		}
+	}
+}
+
+func TestDaemonTailscaleIdlePuntPollingThrottle19620(t *testing.T) {
+	origActive := tailscalePuntPollInterval
+	origIdle := tailscaleIdlePuntPollInterval
+	origMap := tailscaleMapSyncInterval
+	origStun := tailscaleSTUNProbeInterval
+	tailscalePuntPollInterval = 100 * time.Millisecond
+	tailscaleIdlePuntPollInterval = 400 * time.Millisecond
+	tailscaleMapSyncInterval = time.Hour
+	tailscaleSTUNProbeInterval = time.Hour
+	defer func() {
+		tailscalePuntPollInterval = origActive
+		tailscaleIdlePuntPollInterval = origIdle
+		tailscaleMapSyncInterval = origMap
+		tailscaleSTUNProbeInterval = origStun
+	}()
+
+	var drainCalls atomic.Int32
+	dp := &countingDrainDP{calls: &drainCalls}
+	srv := tailscale.NewLocalControlServer("")
+	defer srv.Close()
+
+	d := &Daemon{}
+	defer d.stopTailscale(500 * time.Millisecond)
+
+	ctrl := tailscale.NewController(tailscale.WithDataplane(dp))
+	if err := ctrl.Reconcile(context.Background(), &config.TailscaleConfig{
+		Interface:   "ts0",
+		Hostname:    "gw-idle",
+		LoginServer: srv.URL(),
+		Ephemeral:   true,
+		ListenPort:  41643,
+	}, true); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+
+	d.tailscaleOpMu.Lock()
+	d.tailscale = ctrl
+	d.ensureTailscaleLoopLocked(ctrl)
+	d.tailscaleOpMu.Unlock()
+
+	// Over 650ms with 0 punted frames: first tick at 100ms resets ticker to 400ms,
+	// second tick at 500ms -> should see <= 3 calls (not 6-7 unthrottled 100ms calls).
+	time.Sleep(650 * time.Millisecond)
+	d.tailscaleOpMu.Lock()
+	d.stopTailscaleLoopLocked()
+	d.tailscaleOpMu.Unlock()
+
+	got := drainCalls.Load()
+	if got < 1 || got > 3 {
+		t.Fatalf("idle punt poll throttle violated: got %d drain calls in 650ms (want 1..3)", got)
+	}
+}
+
+type countingDrainDP struct {
+	daemonTestTailscaleDP
+	calls *atomic.Int32
+}
+
+func (c *countingDrainDP) TailscaleDrainPunt(max uint32) ([]dpuserspace.TailscalePuntPacketWire, *dpuserspace.TailscaleStatusWire, error) {
+	c.calls.Add(1)
+	return c.daemonTestTailscaleDP.TailscaleDrainPunt(max)
+}
