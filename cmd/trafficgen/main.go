@@ -16,7 +16,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -373,30 +373,10 @@ func runLoopback(ctx context.Context, args []string, stdout io.Writer) error {
 	}, tx)
 	sink := trafficgen.NewSink(rx)
 
-	sinkCtx, cancel := context.WithCancel(ctx)
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		_ = sink.Run(sinkCtx, 10*time.Second)
-	}()
-
-	start := time.Now()
-	if err := gen.Run(ctx); err != nil {
-		cancel()
-		wg.Wait()
+	secs, err := runLoopbackSession(ctx, gen, sink, 0, 2*time.Second)
+	if err != nil {
 		return err
 	}
-	secs := time.Since(start).Seconds()
-	if secs <= 0 {
-		secs = 1e-9
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	for sink.Received() < gen.Sent() && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	cancel()
-	wg.Wait()
 
 	rep := loopbackReport{
 		Gen: genReport{
@@ -419,6 +399,75 @@ func runLoopback(ctx context.Context, args []string, stdout io.Writer) error {
 		*backend, rep.Gen.SentPackets, rep.Sink.ValidPackets, rep.Sink.Loss, rep.Sink.Corrupt, rep.Sink.Foreign,
 		rep.Sink.Latency.P50, rep.Sink.Latency.P99, rep.Sink.Latency.P999,
 	))
+}
+
+func runLoopbackSession(
+	ctx context.Context,
+	gen *trafficgen.Generator,
+	sink *trafficgen.Sink,
+	sinkTimeout time.Duration,
+	drainTimeout time.Duration,
+) (float64, error) {
+	genCtx, cancelGen := context.WithCancel(ctx)
+	defer cancelGen()
+	sinkCtx, cancelSink := context.WithCancel(ctx)
+	defer cancelSink()
+
+	var stoppingSink atomic.Bool
+	var sinkExitedEarly atomic.Bool
+	sinkDone := make(chan error, 1)
+	go func() {
+		sErr := sink.Run(sinkCtx, sinkTimeout)
+		if !stoppingSink.Load() {
+			// Sink exited while producer may still be running; mark early exit
+			// before cancelling producer so a full queue cannot spin forever
+			// and the caller always observes the premature termination.
+			sinkExitedEarly.Store(true)
+			cancelGen()
+		}
+		sinkDone <- sErr
+	}()
+
+	start := time.Now()
+	genErr := gen.Run(genCtx)
+	secs := time.Since(start).Seconds()
+	if secs <= 0 {
+		secs = 1e-9
+	}
+	if genErr != nil {
+		stoppingSink.Store(true)
+		cancelSink()
+		<-sinkDone
+		return secs, genErr
+	}
+
+	var sinkErr error
+	sinkJoined := false
+	deadline := time.Now().Add(drainTimeout)
+	for sink.Received() < gen.Sent() && time.Now().Before(deadline) {
+		select {
+		case sinkErr = <-sinkDone:
+			sinkJoined = true
+		default:
+			time.Sleep(time.Millisecond)
+		}
+		if sinkJoined {
+			break
+		}
+	}
+	if !sinkJoined {
+		stoppingSink.Store(true)
+		cancelSink()
+		sinkErr = <-sinkDone
+	}
+	if sinkErr != nil {
+		return secs, sinkErr
+	}
+	if sinkExitedEarly.Load() && ctx.Err() == nil {
+		return secs, fmt.Errorf("loopback receiver exited before generator completed (sent=%d recv=%d)",
+			gen.Sent(), sink.Received())
+	}
+	return secs, nil
 }
 
 func buildSinkReport(backend string, sink *trafficgen.Sink) sinkReport {

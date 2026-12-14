@@ -2,8 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"testing"
+	"time"
+
+	"github.com/psaab/xpf/pkg/trafficgen"
 )
 
 func TestCLILoopbackJSON(t *testing.T) {
@@ -201,4 +205,77 @@ func TestCLIFlowCountValidationAndAgreement(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLoopbackSessionKeepsReceiverAliveAndUnblocksOnEarlyExit(t *testing.T) {
+	t.Run("long_paced_run_exceeds_queue_capacity_with_coupled_lifetime", func(t *testing.T) {
+		mem := trafficgen.NewMemBackend(8, trafficgen.FaultInjector{})
+		defer mem.Close()
+
+		const total = 60
+		gen := trafficgen.NewGenerator(trafficgen.GenConfig{
+			PacketSize: 64,
+			Flows:      4,
+			PPS:        400, // ~150ms > queue capacity 8
+			Batch:      4,
+			MaxPackets: total,
+		}, mem)
+		sink := trafficgen.NewSink(mem)
+
+		_, err := runLoopbackSession(context.Background(), gen, sink, 0, time.Second)
+		if err != nil {
+			t.Fatalf("runLoopbackSession failed: %v", err)
+		}
+		if gen.Sent() != total || sink.Valid() != total {
+			t.Fatalf("sent=%d valid=%d want %d", gen.Sent(), sink.Valid(), total)
+		}
+	})
+
+	t.Run("early_sink_exit_cancels_producer_and_returns_error", func(t *testing.T) {
+		mem := trafficgen.NewMemBackend(4, trafficgen.FaultInjector{})
+		defer mem.Close()
+
+		gen := trafficgen.NewGenerator(trafficgen.GenConfig{
+			PacketSize: 64,
+			Flows:      1,
+			PPS:        200, // 500 packets would take 2.5s >> 30ms sink timeout
+			Batch:      4,
+			MaxPackets: 500,
+		}, mem)
+		sink := trafficgen.NewSink(mem)
+
+		start := time.Now()
+		_, err := runLoopbackSession(context.Background(), gen, sink, 30*time.Millisecond, time.Second)
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected error when loopback receiver exits early")
+		}
+		if elapsed > time.Second {
+			t.Fatalf("producer did not unblock promptly after early sink exit: %v", elapsed)
+		}
+	})
+
+	t.Run("full_queue_spin_unblocks_on_early_sink_exit", func(t *testing.T) {
+		mem := trafficgen.NewMemBackend(4, trafficgen.FaultInjector{})
+		defer mem.Close()
+
+		gen := trafficgen.NewGenerator(trafficgen.GenConfig{
+			PacketSize: 64,
+			Flows:      1,
+			PPS:        0, // unlimited speed: saturates capacity-4 queue once sink exits
+			Batch:      4,
+			MaxPackets: 5_000_000,
+		}, mem)
+		sink := trafficgen.NewSink(mem)
+
+		start := time.Now()
+		_, err := runLoopbackSession(context.Background(), gen, sink, 20*time.Millisecond, time.Second)
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected error when sink exits early during full-queue backpressure")
+		}
+		if elapsed > time.Second {
+			t.Fatalf("full-queue producer did not unblock promptly: %v", elapsed)
+		}
+	})
 }
