@@ -637,6 +637,81 @@ EOF
 		fail=1
 	fi
 
+	# Test 11 (#19791 / ND05): unique_valid > sent rejected as invalid measurement.
+	cat >"$tmp/custom_sink.sh" <<'EOF'
+#!/usr/bin/env bash
+state_dir=$1; shift
+payload=$1; shift
+for _ in $(seq 1 250); do
+	[ -f "$state_dir/probe" ] && break
+	sleep 0.02
+done
+[ -f "$state_dir/probe" ] || { echo "custom_sink timed out waiting for probe" >&2; exit 1; }
+rm -f "$state_dir/probe"
+printf '%s\n' "$payload"
+EOF
+	chmod +x "$tmp/custom_sink.sh"
+
+	# 11a: 1005 unique valid receptions for 1000 sends MUST fail non-zero.
+	set +e
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":1005,\"validPackets\":1005,\"dup\":0,\"corrupt\":0,\"reorder\":0,\"loss\":0,\"latency\":{\"count\":1005,\"negative\":0,\"p50Ns\":10000,\"p99Ns\":20000,\"p999Ns\":30000}}' -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" \
+		--targets "0" \
+		--max 1000 \
+		--max-iterations 1 \
+		--settle 0 \
+		--json-out "$tmp/out11a.json" \
+		--quiet >/dev/null 2>&1
+	local rc11a=$?
+	set -e
+	if [ "$rc11a" -ne 0 ] && [ ! -f "$tmp/out11a.json" ]; then
+		printf "PASS  %-42s rc=%d\n" "ND05 excess unique receptions rejected" "$rc11a"
+	else
+		echo "FAIL  ND05 excess unique receptions accepted: rc=$rc11a" >&2
+		fail=1
+	fi
+
+	# 11b: dup > validPackets MUST fail non-zero.
+	set +e
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":1000,\"validPackets\":1000,\"dup\":1001,\"corrupt\":0,\"reorder\":0,\"loss\":0,\"latency\":{\"count\":1000,\"negative\":0,\"p50Ns\":10000,\"p99Ns\":20000,\"p999Ns\":30000}}' -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" \
+		--targets "0" \
+		--max 1000 \
+		--max-iterations 1 \
+		--settle 0 \
+		--json-out "$tmp/out11b.json" \
+		--quiet >/dev/null 2>&1
+	local rc11b=$?
+	set -e
+	if [ "$rc11b" -ne 0 ] && [ ! -f "$tmp/out11b.json" ]; then
+		printf "PASS  %-42s rc=%d\n" "ND05 dup > validPackets rejected" "$rc11b"
+	else
+		echo "FAIL  ND05 dup > validPackets accepted: rc=$rc11b" >&2
+		fail=1
+	fi
+
+	# 11c: Duplicate-adjusted exact control (1001 valid, 1 dup => 1000 unique == 1000 sent).
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":1001,\"validPackets\":1001,\"dup\":1,\"corrupt\":0,\"reorder\":0,\"loss\":0,\"latency\":{\"count\":1001,\"negative\":0,\"p50Ns\":10000,\"p99Ns\":20000,\"p999Ns\":30000}}' -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" \
+		--targets "0" \
+		--max 1000 \
+		--max-iterations 1 \
+		--settle 0 \
+		--json-out "$tmp/out11c.json" \
+		--quiet
+	if jq -e '.results[0] | .lossless_ceiling == true and .best_loss_pct == 0 and .rate_pps == 1000' "$tmp/out11c.json" >/dev/null; then
+		printf "PASS  %-42s 1001-1=1000 clean\n" "ND05 duplicate-adjusted exact control ok"
+	else
+		echo "FAIL  ND05 duplicate-adjusted exact control failed" >&2
+		fail=1
+	fi
+
 	if [ "$fail" -eq 0 ]; then
 		echo "ndr-bench selftest: ALL CHECKS PASSED"
 	else
@@ -757,14 +832,36 @@ RATE_OUT=""
 	p99=$(jq -r '.latency.p99Ns // 0' "$TMP/sink.json")
 	p999=$(jq -r '.latency.p999Ns // 0' "$TMP/sink.json")
 
+	local count_err
+	count_err=$(awk -v sent="$sent" -v secs="$secs" -v valid="$valid" -v dup="$dup" \
+	    -v corrupt="$corrupt" -v reorder="$reorder" -v loss="$loss" '
+	BEGIN {
+		if (sent < 0 || secs < 0 || valid < 0 || dup < 0 || corrupt < 0 || reorder < 0 || loss < 0) {
+			printf "negative counter(s) in probe report"
+			exit 0
+		}
+		if (dup > valid) {
+			printf "dup (%.0f) > validPackets (%.0f)", dup, valid
+			exit 0
+		}
+		unique_valid = valid - dup
+		if (unique_valid > sent) {
+			printf "unique_valid (%.0f) > sentPackets (%.0f) (contaminated trial or overlapping windows)", unique_valid, sent
+			exit 0
+		}
+	}')
+	if [ -n "$count_err" ]; then
+		die "invalid measurement at ${pps} pps: ${count_err}"
+	fi
+
 	# Use %.0f throughout to avoid 32-bit integer truncation under mawk.
 	PROBE_OUT=$(awk -v sent="$sent" -v secs="$secs" -v valid="$valid" -v dup="$dup" \
 	    -v corrupt="$corrupt" -v reorder="$reorder" -v loss="$loss" \
 	    -v pps="$pps" -v tol="$tol" -v gtol="$GEN_TOLERANCE" \
 	    -v p50="$p50" -v p99="$p99" -v p999="$p999" '
 	BEGIN {
-		unique_valid = (valid > dup) ? (valid - dup) : 0
-		sent_loss = (sent > unique_valid) ? (sent - unique_valid) : 0
+		unique_valid = valid - dup
+		sent_loss = sent - unique_valid
 		total_loss = (loss > sent_loss) ? loss : sent_loss
 		denom = (sent > unique_valid + total_loss) ? sent : (unique_valid + total_loss)
 		lossPct = (denom > 0) ? (100.0 * total_loss / denom) : 0.0
