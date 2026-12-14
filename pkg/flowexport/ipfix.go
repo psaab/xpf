@@ -1121,7 +1121,10 @@ func (e *IPFIXExporter) sendTemplatesOutcomes() []collectorWriteOutcome {
 
 	// #3748: on the same refresh cadence, advertise the 1-in-N sampling
 	// configuration (Options Template + Options Data Record) for sampled groups.
-	if e.emitSampler {
+	e.mu.Lock()
+	emitSampler := e.emitSampler
+	e.mu.Unlock()
+	if emitSampler {
 		e.sendSamplerOptionsLocked()
 	}
 
@@ -1269,15 +1272,40 @@ func (e *IPFIXExporter) TestExport() TestExportResult {
 // message's header, then increment for the record it carries. A collector that
 // tracks sequence numbers counts this record too, so skipping the increment
 // would look like the loss #2609 fixed.
-func (e *IPFIXExporter) sendSamplerOptionsLocked() {
-	body := make([]byte, 0, len(e.optionsTemplateSet)+len(e.optionsDataSet))
-	body = append(body, e.optionsTemplateSet...)
-	body = append(body, e.optionsDataSet...)
-
+// SetSamplingRate atomically updates the advertised RFC 7014 sampler options
+// (emitSampler, optionsTemplateSet, optionsDataSet) under e.mu without
+// acquiring sendMu, keeping retained sibling groups coherent with the
+// instance's shared sampling rate during partial rebuilds (#19707).
+func (e *IPFIXExporter) SetSamplingRate(rate int) {
 	e.mu.Lock()
+	defer e.mu.Unlock()
+	if rate > 1 {
+		e.emitSampler = true
+		if len(e.optionsTemplateSet) == 0 {
+			e.optionsTemplateSet = encodeIPFIXOptionsTemplateSet()
+		}
+		e.optionsDataSet = encodeIPFIXOptionsSamplerDataSet(e.sourceID, rate)
+	} else {
+		e.emitSampler = false
+		e.optionsDataSet = nil
+	}
+}
+
+func (e *IPFIXExporter) sendSamplerOptionsLocked() {
+	e.mu.Lock()
+	if !e.emitSampler || len(e.optionsTemplateSet) == 0 || len(e.optionsDataSet) == 0 {
+		e.mu.Unlock()
+		return
+	}
+	optTmpl := e.optionsTemplateSet
+	optData := e.optionsDataSet
 	seq := e.seq
 	e.seq++ // the Options Data Record counts toward the sequence (RFC 7011 §3.1)
 	e.mu.Unlock()
+
+	body := make([]byte, 0, len(optTmpl)+len(optData))
+	body = append(body, optTmpl...)
+	body = append(body, optData...)
 
 	now := time.Now()
 	hdr := ipfixHeader{

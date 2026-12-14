@@ -210,6 +210,41 @@ func (ec *ExportConfig) SamplingStats() (evaluated, selected, zoneFiltered uint6
 	return stats.evaluated.Load(), stats.selected.Load(), stats.zoneFiltered.Load()
 }
 
+// CloneWithSamplingPolicy returns a copy of ec carrying fresh sync.Once guards
+// while adopting SamplingRate and the shared per-instance sampleCounter and
+// samplingStats from policy (#19707). Collector bindings and template metadata
+// on ec remain untouched.
+func (ec *ExportConfig) CloneWithSamplingPolicy(policy *ExportConfig) *ExportConfig {
+	if ec == nil {
+		return nil
+	}
+	cp := &ExportConfig{
+		Collectors:          ec.Collectors,
+		InstanceName:        ec.InstanceName,
+		TemplateName:        ec.TemplateName,
+		FlowActiveTimeout:   ec.FlowActiveTimeout,
+		FlowInactiveTimeout: ec.FlowInactiveTimeout,
+		TemplateRefreshRate: ec.TemplateRefreshRate,
+		SamplingZones:       ec.SamplingZones,
+		SamplingRate:        ec.SamplingRate,
+		ServesInet:          ec.ServesInet,
+		ServesInet6:         ec.ServesInet6,
+		GroupIsV6:           ec.GroupIsV6,
+		V9TemplateOpts:      ec.V9TemplateOpts,
+		IncludeFlowDir:      ec.IncludeFlowDir,
+		IfNameProvider:      ec.IfNameProvider,
+		MetadataEnricher:    ec.MetadataEnricher,
+		sampleCounter:       ec.counter(),
+		samplingStats:       ec.stats(),
+	}
+	if policy != nil {
+		cp.SamplingRate = policy.SamplingRate
+		cp.sampleCounter = policy.counter()
+		cp.samplingStats = policy.stats()
+	}
+	return cp
+}
+
 func (ec *ExportConfig) stats() *SamplingStats {
 	ec.statsOnce.Do(func() {
 		if ec.samplingStats == nil {

@@ -239,6 +239,7 @@ type flowExporter interface {
 	IdleMarkerExpired() uint64
 	RejectedFlowEvictions() uint64
 	AbsorbSampledInto(dst flowExporter)
+	SetSamplingRate(rate int)
 	TestExport() flowexport.TestExportResult
 
 	// Test surface (see comment above); not called by production code.
@@ -308,6 +309,7 @@ func (w v9Exporter) AbsorbSampledInto(dst flowExporter) {
 		w.e.AbsorbSampledInto(d.e)
 	}
 }
+func (w v9Exporter) SetSamplingRate(int)                      {}
 func (w v9Exporter) TestExport() flowexport.TestExportResult { return w.e.TestExport() }
 
 type ipfixExporter struct{ e *flowexport.IPFIXExporter }
@@ -372,6 +374,7 @@ func (w ipfixExporter) AbsorbSampledInto(dst flowExporter) {
 		w.e.AbsorbSampledInto(d.e)
 	}
 }
+func (w ipfixExporter) SetSamplingRate(rate int)                { w.e.SetSamplingRate(rate) }
 func (w ipfixExporter) TestExport() flowexport.TestExportResult { return w.e.TestExport() }
 
 // flowGroup is one running template-group exporter and its resolved
@@ -704,6 +707,7 @@ func (ff *flowFamily) reconcile(cfg *config.Config) bool {
 			published = append(published, g)
 		}
 	}
+	alignInstanceSamplingRates(published, newByKey)
 	allExps := make([]flowExporter, 0, len(newExps)+len(retainedExps))
 	allExps = append(allExps, retainedExps...)
 	allExps = append(allExps, newExps...)
@@ -741,6 +745,37 @@ func (ff *flowFamily) reconcile(cfg *config.Config) bool {
 		"sampling_zones", len(ecs[0].SamplingZones.V4)+len(ecs[0].SamplingZones.V6),
 		"sampling_rate", ecs[0].SamplingRate)
 	return true
+}
+
+// alignInstanceSamplingRates ensures that when a same-instance partial rebuild
+// mixes freshly built and retained template groups, every sibling in that
+// instance shares the fresh generation's sampling rate, 1-in-N counter, and
+// advertised IPFIX sampler options regardless of fresh-first or retained-first
+// publication order (#19707).
+func alignInstanceSamplingRates(published []flowGroup, newByKey map[string]flowGroup) {
+	for i := 0; i < len(published); {
+		inst := published[i].ec.InstanceName
+		j := i
+		var freshPolicy *flowexport.ExportConfig
+		for j < len(published) && published[j].ec.InstanceName == inst {
+			if freshPolicy == nil {
+				if ng, ok := newByKey[flowGroupKey(published[j].ec)]; ok {
+					freshPolicy = ng.ec
+				}
+			}
+			j++
+		}
+		if freshPolicy != nil {
+			for k := i; k < j; k++ {
+				if _, isFresh := newByKey[flowGroupKey(published[k].ec)]; isFresh {
+					continue
+				}
+				published[k].ec = published[k].ec.CloneWithSamplingPolicy(freshPolicy)
+				published[k].exp.SetSamplingRate(freshPolicy.SamplingRate)
+			}
+		}
+		i = j
+	}
 }
 
 // retireGroups stops exactly the exporters of oldByKey not in publishedExp.
