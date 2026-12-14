@@ -708,16 +708,18 @@ type Store struct {
 	// commit time and comment of the generation stored in slot N, not the
 	// next-newer generation that superseded it. Zero/empty for the initial
 	// pre-first-commit empty tree or absent-active placeholder. Guarded by mu.
-	activeTimestamp time.Time
-	activeComment   string
+	activeTimestamp    time.Time
+	activeComment      string
+	activeSyncProduced bool
 
 	// confirmPrevTimestamp and confirmPrevComment preserve the activeTimestamp
 	// and activeComment of confirmPrevTree while a commit-confirmed window is
 	// pending (kept intact across nested commit-confirmed arms, matching
 	// confirmPrevTree) so PromoteRollback restores the rollback target's own
 	// commit metadata onto s.active (#19487). Guarded by mu.
-	confirmPrevTimestamp time.Time
-	confirmPrevComment   string
+	confirmPrevTimestamp    time.Time
+	confirmPrevComment      string
+	confirmPrevSyncProduced bool
 
 	// loadedConfirmPrev* and loadedSkewPrevActive* cache the persisted
 	// confirm-prev and pre-skew active metadata captured from rollback-meta.json
@@ -725,12 +727,14 @@ type Store struct {
 	// rewrite and before recoverPendingConfirmLocked consumes them (#19487).
 	// Always cleared once recoverPendingConfirmLocked finishes or any promotion
 	// advances s.active. Guarded by mu.
-	loadedConfirmPrevValid        bool
-	loadedConfirmPrevTimestamp    time.Time
-	loadedConfirmPrevComment      string
-	loadedSkewPrevActiveHash      string
-	loadedSkewPrevActiveTimestamp time.Time
-	loadedSkewPrevActiveComment   string
+	loadedConfirmPrevValid           bool
+	loadedConfirmPrevTimestamp       time.Time
+	loadedConfirmPrevComment         string
+	loadedConfirmPrevSyncProduced    bool
+	loadedSkewPrevActiveHash         string
+	loadedSkewPrevActiveTimestamp    time.Time
+	loadedSkewPrevActiveComment      string
+	loadedSkewPrevActiveSyncProduced bool
 
 	// commitClock overrides time.Now when stamping commit, commit-confirmed,
 	// and sync generations (SetCommitClockForTesting, #19487). Nil in
@@ -1522,12 +1526,14 @@ func (s *Store) SyncApplyGated(ctx context.Context, content string, chassisPrese
 	syncShiftedHistory := incomingDigest != activeDigest && !syncEquivalentToActive
 	var historyEntry *HistoryEntry
 	if syncShiftedHistory {
-		// #19487: stamp the outgoing active generation with its own commit
-		// timestamp and comment, not the incoming sync time.
+		// #19487 / #19598: stamp the outgoing active generation with its own
+		// commit timestamp, comment, and sync-origin marker, not the incoming
+		// sync time.
 		historyEntry = &HistoryEntry{
-			Config:    s.active.Clone(),
-			Timestamp: s.activeTimestamp,
-			Comment:   s.activeComment,
+			Config:       s.active.Clone(),
+			Timestamp:    s.activeTimestamp,
+			Comment:      s.activeComment,
+			SyncProduced: s.activeSyncProduced,
 		}
 	}
 	var candidate *config.ConfigTree
@@ -1563,6 +1569,7 @@ func (s *Store) SyncApplyGated(ctx context.Context, content string, chassisPrese
 	if syncAdvancedGeneration {
 		s.activeTimestamp = syncTime
 		s.activeComment = ""
+		s.activeSyncProduced = true
 	}
 	s.clearLoadedConfirmPrevLocked()
 	s.active = tree

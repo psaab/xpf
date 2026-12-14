@@ -2039,14 +2039,18 @@ owned by the `journal/` subpackage.
   remote syslog — not on-box journal survival. `system_action` is deliberately
   EXCLUDED from `ListCommitHistory` (`show system commit` shows config commits
   only).
-- **Commit-history rows (#16721, #17748, #19480)** — `ListCommitHistoryRows`
+- **Commit-history rows (#16721, #17748, #19480, #19598)** — `ListCommitHistoryRows`
   reconciles each filtered commit row's `ConfigHash` against the active
   tree and retained rollback ladder; it emits a label only for a matching
   generation. This keeps labels aligned after history pushes without
   commit rows (such as `SyncApply`), timeout rollback, and bounded journal
-  tails. A changed `config_sync` hash is a live-generation barrier so an
-  older identical-content commit cannot claim a sync-produced active tree;
-  a same-hash sync creates no barrier. Because a timed-out
+  tails. Both active and retained sync-produced generations carry a
+  persisted `SyncProduced` origin flag (`rollback-meta.json` `active_sync_produced`
+  / `sync_produced`), and a changed `config_sync` hash remains a live-generation
+  barrier for pre-#19598 sidecars, so an older identical-content local commit row
+  cannot claim either a live or retained sync-produced generation (e.g. A -> B ->
+  sync A -> C leaves slot 1 unlabeled and labels local A at slot 3); a same-hash
+  sync creates no barrier. Because a timed-out
   `commit_confirmed` tree is pushed into rollback slot 1 (#19480), its
   `commit_confirmed` row maps to its retained rollback slot (`1` right
   after timeout, shifting deeper on later commits) while being disqualified

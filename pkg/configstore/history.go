@@ -13,6 +13,11 @@ type HistoryEntry struct {
 	Config    *config.ConfigTree
 	Timestamp time.Time
 	Comment   string
+	// SyncProduced records that this generation was installed by HA config
+	// sync rather than a local commit (#19598), so commit-history slot
+	// labeling leaves it unmatched instead of binding an older same-hash
+	// local commit row to it.
+	SyncProduced bool
 }
 
 // FormatRollbackTimestamp formats a rollback slot's commit timestamp for
