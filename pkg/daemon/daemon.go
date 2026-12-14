@@ -846,6 +846,7 @@ type Daemon struct {
 	lldpMgr          *lldp.Manager
 	evpnMirror       *routing.EVPNFDBMirror
 	evpnExporter     *routing.EVPNLocalMACExporter
+	mplsWatcher      *routing.MPLSWatcher
 	lldpApplied      *lldp.LLDPConfig // last effective LLDP config Apply()'d (#2372 diff-guard); nil = stopped
 	lldpApplyInit    bool             // true once reconcileLLDP has run at least once
 	// lldpUnresolved is the set of configured LLDP interfaces the LAST

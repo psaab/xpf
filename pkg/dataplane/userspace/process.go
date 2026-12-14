@@ -616,6 +616,10 @@ func (m *Manager) ensureProcessLocked(cfg config.UserspaceConfig) (retErr error)
 					m.evpnSyncPending = true
 					m.replayCachedEVPNLocked()
 				}
+				if len(m.lastMPLSDynamicRoutes) > 0 {
+					m.mplsSyncPending = true
+					m.replayCachedMPLSLocked()
+				}
 				return nil
 			}
 		}

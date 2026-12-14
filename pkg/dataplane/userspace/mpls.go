@@ -515,7 +515,7 @@ func clampKernelMPWeight(hops int) uint16 {
 func kernelMPLSProtocolSource(proto netlink.RouteProtocol) string {
 	switch int(proto) {
 	case unix.RTPROT_STATIC:
-		return "static"
+		return "kernel-static"
 	case unix.RTPROT_BGP:
 		return "bgp"
 	case unix.RTPROT_ZEBRA, 196:

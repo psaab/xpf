@@ -45,6 +45,7 @@ mod idle_leases;
 mod inject_packet;
 mod l2;
 mod lb;
+mod mpls;
 mod neighbors;
 mod observability;
 mod pcp;
@@ -897,6 +898,10 @@ pub(crate) fn handle_stream(
                     request.evpn_local_fdb_limit,
                     &mut response,
                 );
+            }
+            "sync_mpls_routes" => {
+                mpls::sync_mpls_routes(&mut guard, &request.mpls_routes);
+                project_status(&mut guard);
             }
             "set_queue_state" => queue::set(
                 &mut guard,

@@ -601,9 +601,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 	// Apply()/Stop() on this already-constructed manager.
 	d.lldpMgr = lldp.New()
 	d.initEVPNMirror()
+	d.initMPLSWatcher()
 	if cfg := d.store.ActiveConfig(); cfg != nil {
 		d.reconcileLLDP(cfg)
 		d.reconcileEVPNMirror(cfg)
+		d.reconcileMPLSWatcher(cfg)
 	}
 
 	// Event-options engine safety net. The engine was already constructed and

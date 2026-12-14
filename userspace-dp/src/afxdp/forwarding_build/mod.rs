@@ -32,7 +32,7 @@ mod cos;
 mod fib;
 mod install_tables;
 mod interfaces;
-mod mpls;
+pub(in crate::afxdp) mod mpls;
 mod parity_ext;
 mod tunnels;
 mod validated;

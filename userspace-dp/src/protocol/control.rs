@@ -713,6 +713,14 @@ pub(crate) struct ControlRequest {
         skip_serializing_if = "is_zero_u32"
     )]
     pub evpn_local_fdb_limit: u32,
+    /// #19810: dynamic kernel AF_MPLS label routes pushed by `sync_mpls_routes`.
+    #[serde(
+        rename = "mpls_routes",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protocol::null_tolerant_vec"
+    )]
+    pub mpls_routes: Vec<super::mpls::MplsLabelRouteSnapshot>,
 }
 
 /// A wait-start loss baseline bound to one helper instance and status epoch.

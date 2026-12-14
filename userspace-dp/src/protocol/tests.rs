@@ -4324,6 +4324,7 @@ fn wire_invariant_default_specimens() {
             nat_log_drain_max: 256,
             evpn_domains: vec![populated_evpn_domain_sync.clone()],
             evpn_local_fdb_limit: 512,
+            mpls_routes: vec![populated_mpls_label_route.clone()],
             ..Default::default()
         }),
     );

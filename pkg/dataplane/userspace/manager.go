@@ -222,6 +222,10 @@ type Manager struct {
 	// so snapshot rebuilds and helper crash-restarts replay it automatically. Guarded by mu.
 	lastEvpnDomains []EvpnDomainSyncSnapshot
 	evpnSyncPending bool
+	// lastMPLSDynamicRoutes caches the most recent live AF_MPLS route sync (#19810)
+	// so snapshot rebuilds and helper restarts preserve dynamic LFIB state. Guarded by mu.
+	lastMPLSDynamicRoutes []MplsLabelRouteSnapshot
+	mplsSyncPending       bool
 	// sessionInventoryDebtGen is the helper process generation whose complete
 	// peer-owned session inventory has not yet been replayed. A helper restart
 	// starts with an empty table even when the cluster sync transport survives.

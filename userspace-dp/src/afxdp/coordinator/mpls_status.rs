@@ -1,10 +1,30 @@
 //! Coordinator projection of live MPLS LFIB state and atomic counters into
-//! `ProcessStatus.mpls`.
+//! `ProcessStatus.mpls`, plus live incremental `sync_mpls_routes` updates (#19810).
 
 use super::Coordinator;
-use crate::protocol::{MplsLabelCounterStatus, MplsStatusSnapshot};
+use crate::protocol::{
+    ConfigSnapshot, MplsLabelCounterStatus, MplsLabelRouteSnapshot, MplsStatusSnapshot,
+};
 
 impl Coordinator {
+    /// Incrementally update dynamic kernel AF_MPLS label routes in `ForwardingState.mpls`
+    /// without a full config snapshot commit, preserving configured static MPLS routes
+    /// (static > dynamic precedence), imposition rules, and monotonic counters (#19810).
+    pub(crate) fn sync_mpls_routes(
+        &mut self,
+        snapshot: Option<&ConfigSnapshot>,
+        dynamic_routes: &[MplsLabelRouteSnapshot],
+    ) {
+        let next = crate::afxdp::forwarding_build::mpls::rebuild_mpls_lfib_with_dynamic(
+            snapshot,
+            &self.forwarding,
+            dynamic_routes,
+        );
+        self.forwarding.has_mpls = next.has_mpls;
+        self.forwarding.mpls = next;
+        self.publish_runtime_view();
+    }
+
     /// Snapshot the published MPLS LFIB state and lock-free counters.
     /// Returns `None` when MPLS is not enabled in the active forwarding state
     /// (keeping non-MPLS `ProcessStatus` JSON unchanged via `skip_serializing_if`).

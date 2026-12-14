@@ -922,6 +922,8 @@ type ControlRequest struct {
 	EvpnDomains []EvpnDomainSyncSnapshot `json:"evpn_domains,omitempty"`
 	// #19809: optional entry cap for `export_local_fdb` (0 uses default bounded cap).
 	EvpnLocalFDBLimit uint32 `json:"evpn_local_fdb_limit,omitempty"`
+	// #19810: dynamic kernel AF_MPLS label routes pushed by `sync_mpls_routes`.
+	MPLSRoutes []MplsLabelRouteSnapshot `json:"mpls_routes,omitempty"`
 	// haActiveUntil carries, for an update_ha_state inventory, the deadline of
 	// every Active that only a transfer pre-activation authorized (#19103 fold
 	// 2). Unexported, so it never reaches the wire. The control primitive

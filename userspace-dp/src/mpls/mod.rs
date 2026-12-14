@@ -11,8 +11,8 @@ pub(crate) mod packet;
 mod tests;
 
 pub(crate) use lfib::{
-    MplsAction, MplsImpositionEntry, MplsLfib, MplsLfibBuilder, MplsNexthop, MplsPayloadHint,
-    MplsTtlMode,
+    is_dynamic_mpls_source, MplsAction, MplsImpositionEntry, MplsLfib, MplsLfibBuilder,
+    MplsNexthop, MplsPayloadHint, MplsStaticBase, MplsTtlMode,
 };
 pub(crate) use packet::{
     build_mpls_ttl_exceeded_icmp, impose_mpls_labels, inspect_mpls_ethertype, process_mpls_ingress,

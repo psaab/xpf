@@ -9,21 +9,27 @@ use smallvec::SmallVec;
 use super::*;
 use crate::mpls::lfib::compute_total_weight;
 use crate::mpls::{
-    is_valid_unicast_mac, is_valid_wire_label, MplsAction, MplsImpositionEntry, MplsLfib,
-    MplsLfibBuilder, MplsNexthop, MplsPayloadHint, MplsTtlMode, MPLS_LABEL_IMPLICIT_NULL,
-    MPLS_MAX_STACK_DEPTH,
+    is_dynamic_mpls_source, is_valid_unicast_mac, is_valid_wire_label, MplsAction,
+    MplsImpositionEntry, MplsLfib, MplsLfibBuilder, MplsNexthop, MplsPayloadHint, MplsStaticBase,
+    MplsTtlMode, MPLS_LABEL_IMPLICIT_NULL, MPLS_MAX_STACK_DEPTH,
 };
 use crate::protocol::{MplsImpositionRouteSnapshot, MplsLabelRouteSnapshot};
 
 /// Build the immutable `MplsLfib` for `state` from `snapshot`, carrying forward
 /// aggregate and per-label atomic counters from `previous`.
+/// Partitions configured static routes from dynamic kernel routes so static config
+/// deterministically overrides dynamic kernel routes on the same `in_label`, and
+/// retains `MplsStaticBase` for incremental `sync_mpls_routes` rebuilds (#19810).
 pub(super) fn build_mpls_lfib(
     snapshot: &ConfigSnapshot,
     state: &ForwardingState,
     previous: Option<&ForwardingState>,
 ) -> Arc<MplsLfib> {
     let mut builder = MplsLfibBuilder::with_previous(previous.map(|p| p.mpls.as_ref()));
-    let name_to_ifindex = collect_mpls_interfaces(snapshot, &mut builder);
+    let (name_to_ifindex, mut enabled_interfaces) = collect_mpls_interfaces(snapshot, &mut builder);
+    let mut static_label_routes = Vec::new();
+    let mut dynamic_label_routes = Vec::new();
+    let mut imposition_routes = Vec::new();
 
     if let Some(mpls_cfg) = &snapshot.mpls {
         for if_name in &mpls_cfg.enabled_interfaces {
@@ -31,24 +37,97 @@ pub(super) fn build_mpls_lfib(
                 && ifindex > 0
             {
                 builder.add_enabled_interface(ifindex, if_name.clone());
+                if !enabled_interfaces.iter().any(|(i, n)| *i == ifindex && n == if_name) {
+                    enabled_interfaces.push((ifindex, if_name.clone()));
+                }
             }
         }
         for lr in &mpls_cfg.label_routes {
+            if is_dynamic_mpls_source(&lr.source) {
+                dynamic_label_routes.push(lr.clone());
+            } else {
+                static_label_routes.push(lr.clone());
+            }
+        }
+        for lr in &dynamic_label_routes {
+            install_label_route(lr, state, &name_to_ifindex, &mut builder);
+        }
+        // Static config installed AFTER dynamic kernel routes => static wins on collision.
+        for lr in &static_label_routes {
             install_label_route(lr, state, &name_to_ifindex, &mut builder);
         }
         for imp in &mpls_cfg.imposition_routes {
             install_imposition_route(imp, state, &name_to_ifindex, &mut builder);
         }
+        imposition_routes = mpls_cfg.imposition_routes.clone();
     }
 
+    if !enabled_interfaces.is_empty()
+        || !static_label_routes.is_empty()
+        || !dynamic_label_routes.is_empty()
+        || !imposition_routes.is_empty()
+    {
+        builder.set_static_base(MplsStaticBase {
+            name_to_ifindex,
+            enabled_interfaces,
+            static_label_routes,
+            imposition_routes,
+        });
+    }
+
+    Arc::new(builder.build())
+}
+
+/// Incrementally rebuild `MplsLfib` with updated dynamic kernel `AF_MPLS` label
+/// routes (`sync_mpls_routes`), preserving configured static routes (with static
+/// winning over dynamic on identical `in_label`), imposition routes, enabled
+/// interfaces, and monotonic per-label + aggregate atomic counters (#19810).
+pub(in crate::afxdp) fn rebuild_mpls_lfib_with_dynamic(
+    snapshot: Option<&ConfigSnapshot>,
+    state: &ForwardingState,
+    dynamic_routes: &[MplsLabelRouteSnapshot],
+) -> Arc<MplsLfib> {
+    let prev = state.mpls.as_ref();
+    let mut base = prev.static_base.clone();
+    if base.name_to_ifindex.is_empty()
+        && let Some(snap) = snapshot
+    {
+        let mut dummy = MplsLfibBuilder::new();
+        let (names, ifaces) = collect_mpls_interfaces(snap, &mut dummy);
+        base.name_to_ifindex = names;
+        if base.enabled_interfaces.is_empty() {
+            base.enabled_interfaces = ifaces;
+        }
+    }
+
+    let mut builder = MplsLfibBuilder::with_previous(Some(prev));
+    for (ifindex, name) in &base.enabled_interfaces {
+        builder.add_enabled_interface(*ifindex, name.clone());
+    }
+    for lr in dynamic_routes {
+        let mut norm = lr.clone();
+        if !is_dynamic_mpls_source(&norm.source) {
+            norm.source = "kernel".to_string();
+        }
+        install_label_route(&norm, state, &base.name_to_ifindex, &mut builder);
+    }
+    // Static config always overlays dynamic routes deterministically.
+    for lr in &base.static_label_routes {
+        install_label_route(lr, state, &base.name_to_ifindex, &mut builder);
+    }
+    for imp in &base.imposition_routes {
+        install_imposition_route(imp, state, &base.name_to_ifindex, &mut builder);
+    }
+    builder.set_static_base(base);
     Arc::new(builder.build())
 }
 
 fn collect_mpls_interfaces(
     snapshot: &ConfigSnapshot,
     builder: &mut MplsLfibBuilder,
-) -> FxHashMap<String, i32> {
+) -> (FxHashMap<String, i32>, Vec<(i32, String)>) {
     let mut name_to_ifindex: FxHashMap<String, i32> = FxHashMap::default();
+    let mut enabled_interfaces: Vec<(i32, String)> = Vec::new();
     for iface in &snapshot.interfaces {
         if iface.admin_disabled || iface.ifindex <= 0 {
             continue;
@@ -59,9 +138,10 @@ fn collect_mpls_interfaces(
         }
         if iface.family_mpls {
             builder.add_enabled_interface(iface.ifindex, iface.name.clone());
+            enabled_interfaces.push((iface.ifindex, iface.name.clone()));
         }
     }
-    name_to_ifindex
+    (name_to_ifindex, enabled_interfaces)
 }
 
 fn install_label_route(

@@ -85,6 +85,9 @@ func (m *Manager) syncSnapshotLocked() error {
 		if m.evpnSyncPending {
 			m.replayCachedEVPNLocked()
 		}
+		if m.mplsSyncPending {
+			m.replayCachedMPLSLocked()
+		}
 		if m.geoIPSyncPending {
 			m.replayPendingGeoIPLocked()
 		}
@@ -306,6 +309,7 @@ func (m *Manager) syncSnapshotLocked() error {
 	// Merge any cached dynamic EVPN FDB into publishSnap so a restarted helper
 	// receives live Type-2/Type-3 state atomically inside apply_snapshot (#19576).
 	m.mergeCachedEVPNIntoSnapshotLocked(&publishSnap)
+	m.mergeCachedMPLSIntoSnapshotLocked(&publishSnap)
 	if err := m.ensureRequiredSnapshotProtocolLocked(&publishSnap); err != nil {
 		return m.disarmSnapshotProtocolFailClosedLocked(&publishSnap, err, true)
 	}
@@ -415,6 +419,9 @@ func (m *Manager) syncSnapshotLocked() error {
 	}
 	if m.evpnSyncPending {
 		m.replayCachedEVPNLocked()
+	}
+	if m.mplsSyncPending {
+		m.replayCachedMPLSLocked()
 	}
 	// #10034: Compile's successful apply tail also replays the HA inventory.
 	// A timeout-but-landed apply_snapshot is adopted as retry debt and

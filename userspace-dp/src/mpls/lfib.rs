@@ -256,6 +256,27 @@ pub(crate) struct MplsLabelMeta {
     pub(crate) counters: Arc<MplsLabelCounters>,
 }
 
+/// Configured (static) MPLS inputs retained on `MplsLfib` so incremental
+/// `sync_mpls_routes` can rebuild the LFIB against the live `ForwardingState`
+/// without requiring a full config snapshot commit, preserving deterministic
+/// static-over-dynamic precedence and monotonic counters (#19810).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MplsStaticBase {
+    pub(crate) name_to_ifindex: FxHashMap<String, i32>,
+    pub(crate) enabled_interfaces: Vec<(i32, String)>,
+    pub(crate) static_label_routes: Vec<crate::protocol::MplsLabelRouteSnapshot>,
+    pub(crate) imposition_routes: Vec<crate::protocol::MplsImpositionRouteSnapshot>,
+}
+
+/// Returns true when a label route provenance tag represents a dynamic kernel/FRR
+/// AF_MPLS route rather than a configured static MPLS route (#19810).
+pub(crate) fn is_dynamic_mpls_source(source: &str) -> bool {
+    matches!(
+        source.trim().to_ascii_lowercase().as_str(),
+        "kernel" | "kernel-static" | "ldp" | "bgp" | "sr-mpls" | "isis" | "ospf" | "zebra" | "dynamic"
+    )
+}
+
 /// Immutable, lock-free MPLS forwarding table stored in `ForwardingState`.
 #[derive(Debug)]
 pub(crate) struct MplsLfib {
@@ -279,6 +300,8 @@ pub(crate) struct MplsLfib {
     pub(crate) label_meta: Vec<MplsLabelMeta>,
     /// Aggregate atomic counters (shared across rebuilds for monotonic metrics).
     pub(crate) stats: Arc<MplsAggregateCounters>,
+    /// Retained static config base for incremental `sync_mpls_routes` rebuilds (#19810).
+    pub(crate) static_base: MplsStaticBase,
 }
 
 impl Default for MplsLfib {
@@ -301,6 +324,7 @@ impl MplsLfib {
             imposition_v6: FxHashMap::default(),
             label_meta: Vec::new(),
             stats: Arc::new(MplsAggregateCounters::default()),
+            static_base: MplsStaticBase::default(),
         }
     }
 
@@ -512,6 +536,7 @@ pub(crate) struct MplsLfibBuilder {
     meta_index: FxHashMap<(u32, bool), usize>,
     prev_counters: FxHashMap<(u32, bool), Arc<MplsLabelCounters>>,
     stats: Arc<MplsAggregateCounters>,
+    static_base: MplsStaticBase,
 }
 
 impl Default for MplsLfibBuilder {
@@ -549,7 +574,12 @@ impl MplsLfibBuilder {
             meta_index: FxHashMap::default(),
             prev_counters,
             stats,
+            static_base: MplsStaticBase::default(),
         }
+    }
+
+    pub(crate) fn set_static_base(&mut self, base: MplsStaticBase) {
+        self.static_base = base;
     }
 
     fn ensure_chunks(&mut self) {
@@ -880,6 +910,7 @@ impl MplsLfibBuilder {
         if !self.has_explicit_config {
             return MplsLfib {
                 stats: self.stats,
+                static_base: self.static_base,
                 ..MplsLfib::empty()
             };
         }
@@ -916,6 +947,7 @@ impl MplsLfibBuilder {
             imposition_v6: self.imposition_v6,
             label_meta: self.label_meta,
             stats: self.stats,
+            static_base: self.static_base,
         }
     }
 }

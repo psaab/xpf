@@ -1439,6 +1439,37 @@
       "max": 42,
       "paged": true
     },
+    "mpls_routes": [
+      {
+        "action": "swap",
+        "egress_interfaces": [
+          "ge-0/0/0.0"
+        ],
+        "exp_override": 5,
+        "in_label": 100,
+        "next_hop_weights": [
+          1
+        ],
+        "next_hops": [
+          "10.0.0.2"
+        ],
+        "out_labels": [
+          200,
+          300
+        ],
+        "path_out_labels": [
+          [
+            200,
+            300
+          ]
+        ],
+        "payload": "ipv4",
+        "source": "static",
+        "table": "cust-a.inet.0",
+        "table_id": 101,
+        "ttl_mode": "uniform"
+      }
+    ],
     "nat_log_drain_max": 256,
     "neighbor_generation": 0,
     "neighbor_replace": false,

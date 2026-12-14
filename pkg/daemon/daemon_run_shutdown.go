@@ -841,6 +841,12 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 			d.evpnMirror.Stop()
 		})
 	}
+	// Clean up live AF_MPLS netlink route watcher (#19810).
+	if d.mplsWatcher != nil {
+		budget.runStep("mpls-watcher-stop", shutdownLLDPStopCap, 0, func() {
+			d.mplsWatcher.Stop()
+		})
+	}
 
 	// Stop hardware flow-steering balancer and remove daemon-managed ntuple rules (#19108).
 	flowSteerOK := d.stopFlowSteeringWithBudget(budget.stepBudget(shutdownFlowSteeringStopCap, 0))

@@ -430,6 +430,7 @@ func (m *Manager) Compile(cfg *config.Config) (*dataplane.CompileResult, error) 
 		snap.GeoIP = m.lastGeoIP
 	}
 	m.mergeCachedEVPNIntoSnapshotLocked(snap)
+	m.mergeCachedMPLSIntoSnapshotLocked(snap)
 	// HARDENING (#15742/#15937/#19349): set the authorized-clear markers on
 	// THIS full build when it empties policies, zones, or interfaces, and
 	// re-affirm full-build provenance. Only full Compile marks (partials
