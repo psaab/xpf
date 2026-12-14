@@ -967,7 +967,12 @@ pub(crate) fn handle_stream(
             "nat_log_drain" => {
                 cgnat::nat_log_drain(&mut guard, request.nat_log_drain_max, &mut response)
             }
-            "nat_log_interim" => cgnat::nat_log_interim(&mut guard, &mut response),
+            "nat_log_interim" => cgnat::nat_log_interim(
+                &mut guard,
+                request.nat_log_interim_cursor,
+                request.nat_log_interim_limit,
+                &mut response,
+            ),
             "nat_log_test" => cgnat::nat_log_test(&mut guard, &mut response),
             "nat_consistency_audit" => cgnat::nat_consistency_audit(&mut guard, &mut response),
             "drain_session_deltas" => session_deltas::drain(

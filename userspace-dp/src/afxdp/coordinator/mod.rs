@@ -534,6 +534,10 @@ pub struct Coordinator {
     /// #19748: rotating start index across deduplicated CGNAT pool allocators
     /// for `drain_nat_logs` so a busy first pool cannot starve later pools.
     pub(in crate::afxdp) nat_log_drain_cursor: usize,
+    /// #19749: bounded-lifetime snapshot for paged `nat_log_interim` export so
+    /// large active-block populations never exceed `MAX_CONTROL_RESPONSE_BYTES`
+    /// and inter-page churn never skips or duplicates blocks.
+    pub(in crate::afxdp) nat_log_interim_snapshot: Option<cgnat::NatLogInterimSnapshot>,
     pub(crate) reconcile_calls: u64,
     /// #2522: count of teardowns that paid the 500ms mlx5 zero-copy
     /// EBUSY quiesce. Bumped only when live workers were torn down AND a
@@ -872,6 +876,7 @@ impl Coordinator {
             pba_export_snapshot: None,
             pba_import_snapshot_seen: None,
             nat_log_drain_cursor: 0,
+            nat_log_interim_snapshot: None,
             reconcile_calls: 0,
             reconcile_quiesce_count: 0,
             last_bind_failures: BTreeMap::new(),

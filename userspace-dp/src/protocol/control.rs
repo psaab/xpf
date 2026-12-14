@@ -722,6 +722,18 @@ pub(crate) struct ControlRequest {
         skip_serializing_if = "is_zero_u32"
     )]
     pub nat_log_drain_max: u32,
+    #[serde(
+        rename = "nat_log_interim_cursor",
+        default,
+        skip_serializing_if = "is_zero_u32"
+    )]
+    pub nat_log_interim_cursor: u32,
+    #[serde(
+        rename = "nat_log_interim_limit",
+        default,
+        skip_serializing_if = "is_zero_u32"
+    )]
+    pub nat_log_interim_limit: u32,
     /// #19576: dynamic EVPN domain state pushed by `sync_evpn_fdb`.
     #[serde(
         rename = "evpn_domains",
@@ -1477,6 +1489,18 @@ pub(crate) struct ControlResponse {
         skip_serializing_if = "is_zero_u64"
     )]
     pub nat_log_dropped: u64,
+    #[serde(
+        rename = "nat_log_interim_more",
+        default,
+        skip_serializing_if = "is_false"
+    )]
+    pub nat_log_interim_more: bool,
+    #[serde(
+        rename = "nat_log_interim_next_cursor",
+        default,
+        skip_serializing_if = "is_zero_u32"
+    )]
+    pub nat_log_interim_next_cursor: u32,
     #[serde(
         rename = "nat_consistency",
         default,

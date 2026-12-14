@@ -147,8 +147,14 @@ pub(super) fn nat_log_drain(guard: &mut ServerState, max: u32, response: &mut Co
     response.nat_log_dropped = dropped;
 }
 
-pub(super) fn nat_log_interim(guard: &mut ServerState, response: &mut ControlResponse) {
-    let (events, emitted, dropped) = guard.afxdp.snapshot_nat_log_interim();
+pub(super) fn nat_log_interim(
+    guard: &mut ServerState,
+    cursor: u32,
+    limit: u32,
+    response: &mut ControlResponse,
+) {
+    let (events, emitted, dropped, more, next_cursor) =
+        guard.afxdp.snapshot_nat_log_interim_paged(cursor, limit);
     let clock = ClockPair::sample();
     response.nat_log_events = events
         .into_iter()
@@ -156,6 +162,8 @@ pub(super) fn nat_log_interim(guard: &mut ServerState, response: &mut ControlRes
         .collect();
     response.nat_log_emitted = emitted;
     response.nat_log_dropped = dropped;
+    response.nat_log_interim_more = more;
+    response.nat_log_interim_next_cursor = next_cursor;
 }
 
 pub(super) fn nat_log_test(guard: &mut ServerState, response: &mut ControlResponse) {

@@ -335,13 +335,20 @@ func (d *Daemon) drainAndExportNATLogs() {
 	}
 }
 
+type natLogInterimPager interface {
+	EmitNATLogInterimPaged(onPage func([]dpuserspace.NATLogEventWire) error) (uint64, uint64, error)
+}
+
 func (d *Daemon) emitInterimNATLogs() {
 	mgr := d.userspaceManagerForCGNAT()
 	if mgr == nil {
 		return
 	}
-	events, _, _, err := mgr.EmitNATLogInterim()
-	if err != nil || len(events) == 0 {
+	d.emitInterimNATLogsFrom(mgr)
+}
+
+func (d *Daemon) emitInterimNATLogsFrom(pager natLogInterimPager) {
+	if pager == nil {
 		return
 	}
 	d.cgnatMu.Lock()
@@ -350,8 +357,27 @@ func (d *Daemon) emitInterimNATLogs() {
 	if exp == nil {
 		return
 	}
-	for _, ev := range wireEventsToAttribution(events) {
-		exp.Enqueue(ev)
+	const interimFlushBatchSize = 64
+	var pages, totalEvents int
+	_, _, err := pager.EmitNATLogInterimPaged(func(page []dpuserspace.NATLogEventWire) error {
+		pages++
+		attrs := wireEventsToAttribution(page)
+		totalEvents += len(attrs)
+		// Flush directly in bounded MTU-safe batches rather than flooding the
+		// 4096-slot async lifecycle queue, preventing silent drops on large
+		// interim populations while preserving real-time lifecycle headroom (#19749).
+		for start := 0; start < len(attrs); start += interimFlushBatchSize {
+			end := start + interimFlushBatchSize
+			if end > len(attrs) {
+				end = len(attrs)
+			}
+			exp.FlushBatch(attrs[start:end])
+		}
+		return nil
+	})
+	if err != nil {
+		slog.Warn("cgnat: interim attribution export failed",
+			"pages", pages, "events", totalEvents, "err", err)
 	}
 }
 

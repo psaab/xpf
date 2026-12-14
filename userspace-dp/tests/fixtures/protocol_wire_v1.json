@@ -1471,6 +1471,8 @@
       }
     ],
     "nat_log_drain_max": 256,
+    "nat_log_interim_cursor": 2048,
+    "nat_log_interim_limit": 2048,
     "neighbor_generation": 0,
     "neighbor_replace": false,
     "neighbors": null,
@@ -1943,6 +1945,8 @@
         "timestamp_ns": 1000000000
       }
     ],
+    "nat_log_interim_more": true,
+    "nat_log_interim_next_cursor": 2048,
     "observability": {
       "capture": {
         "armed": true,

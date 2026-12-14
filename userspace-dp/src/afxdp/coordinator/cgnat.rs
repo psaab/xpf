@@ -15,12 +15,25 @@ use std::net::{IpAddr, Ipv4Addr};
 /// responses always stay safely under `MAX_CONTROL_RESPONSE_BYTES` (Seat 2 #9).
 pub(crate) const PBA_SYNC_EXPORT_DEFAULT_PAGE: usize = 2048;
 
-/// Bounded lifetime (30s) for a multi-page `pba_sync_export` snapshot (#19743).
+/// Default and maximum per-page limit for paged `nat_log_interim` so interim
+/// attribution snapshots stay strictly below `MAX_CONTROL_RESPONSE_BYTES`
+/// regardless of active-block population (#19749).
+pub(crate) const NAT_LOG_INTERIM_DEFAULT_PAGE: usize = 2048;
+
+/// Bounded lifetime (30s) for multi-page CGNAT export snapshots (#19743, #19749).
 const PBA_EXPORT_SNAPSHOT_TTL_NS: u64 = 30_000_000_000;
+const NAT_LOG_INTERIM_SNAPSHOT_TTL_NS: u64 = 30_000_000_000;
 
 pub(in crate::afxdp) struct PbaExportSnapshot {
     created_at_ns: u64,
     records: Vec<(String, PbaBlockSyncRecord)>,
+}
+
+pub(in crate::afxdp) struct NatLogInterimSnapshot {
+    created_at_ns: u64,
+    emitted: u64,
+    dropped: u64,
+    events: Vec<(String, NatLogEvent)>,
 }
 
 pub(in crate::afxdp) type PbaImportKey = (IpAddr, u16, u16, IpAddr, u32);
@@ -260,28 +273,85 @@ impl Coordinator {
     }
 
     /// Stream `block-active` interim attribution records directly from every
-    /// active PBA block without dumping through the fixed-capacity `NatLogRing` (m1).
-    pub(crate) fn snapshot_nat_log_interim(&self) -> (Vec<(String, NatLogEvent)>, u64, u64) {
-        let now_ns = monotonic_nanos();
-        let mut seen = HashSet::new();
-        let mut events = Vec::new();
-        let mut emitted = 0u64;
-        let mut dropped = 0u64;
-        for rule in &self.forwarding.source_nat_rules {
-            if !is_cgnat_pool_rule(rule) || !rule.pool_allocator.is_pba_enabled() {
-                continue;
+    /// active PBA block using snapshot-isolated bounded paging so large
+    /// populations never exceed `MAX_CONTROL_RESPONSE_BYTES` and inter-page
+    /// churn never skips or duplicates blocks (#19581, #19749).
+    pub(crate) fn snapshot_nat_log_interim_paged(
+        &mut self,
+        cursor: u32,
+        limit: u32,
+    ) -> (Vec<(String, NatLogEvent)>, u64, u64, bool, u32) {
+        self.snapshot_nat_log_interim_paged_at(cursor, limit, monotonic_nanos())
+    }
+
+    pub(crate) fn snapshot_nat_log_interim_paged_at(
+        &mut self,
+        cursor: u32,
+        limit: u32,
+        now_ns: u64,
+    ) -> (Vec<(String, NatLogEvent)>, u64, u64, bool, u32) {
+        let page_size = if limit == 0 {
+            NAT_LOG_INTERIM_DEFAULT_PAGE
+        } else {
+            (limit as usize).min(NAT_LOG_INTERIM_DEFAULT_PAGE)
+        };
+        if cursor == 0 {
+            let mut seen = HashSet::new();
+            let mut events = Vec::new();
+            let mut emitted = 0u64;
+            let mut dropped = 0u64;
+            for rule in &self.forwarding.source_nat_rules {
+                if !is_cgnat_pool_rule(rule) || !rule.pool_allocator.is_pba_enabled() {
+                    continue;
+                }
+                if !seen.insert(rule.pool_allocator.debug_shared_identity()) {
+                    continue;
+                }
+                let snap = rule.pool_allocator.pba_snapshot();
+                emitted = emitted.saturating_add(snap.natlog_events_emitted_total);
+                dropped = dropped.saturating_add(snap.natlog_events_dropped_total);
+                for ev in rule.pool_allocator.snapshot_interim_nat_logs(now_ns) {
+                    events.push((rule.pool_name.clone(), ev));
+                }
             }
-            if !seen.insert(rule.pool_allocator.debug_shared_identity()) {
-                continue;
-            }
-            let snap = rule.pool_allocator.pba_snapshot();
-            emitted = emitted.saturating_add(snap.natlog_events_emitted_total);
-            dropped = dropped.saturating_add(snap.natlog_events_dropped_total);
-            for ev in rule.pool_allocator.snapshot_interim_nat_logs(now_ns) {
-                events.push((rule.pool_name.clone(), ev));
+            events.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.external_ip().cmp(&b.1.external_ip()))
+                    .then_with(|| a.1.port_low.cmp(&b.1.port_low))
+                    .then_with(|| a.1.port_high.cmp(&b.1.port_high))
+                    .then_with(|| a.1.subscriber_ip().cmp(&b.1.subscriber_ip()))
+                    .then_with(|| a.1.routing_scope.cmp(&b.1.routing_scope))
+            });
+            self.nat_log_interim_snapshot = Some(NatLogInterimSnapshot {
+                created_at_ns: now_ns,
+                emitted,
+                dropped,
+                events,
+            });
+        } else if let Some(ref snap) = self.nat_log_interim_snapshot {
+            if now_ns.saturating_sub(snap.created_at_ns) > NAT_LOG_INTERIM_SNAPSHOT_TTL_NS {
+                self.nat_log_interim_snapshot = None;
             }
         }
-        (events, emitted, dropped)
+
+        let Some(ref snap) = self.nat_log_interim_snapshot else {
+            return (Vec::new(), 0, 0, false, 0);
+        };
+        let emitted = snap.emitted;
+        let dropped = snap.dropped;
+        let start = cursor as usize;
+        if start >= snap.events.len() {
+            self.nat_log_interim_snapshot = None;
+            return (Vec::new(), emitted, dropped, false, 0);
+        }
+        let end = (start + page_size).min(snap.events.len());
+        let more = end < snap.events.len();
+        let next_cursor = if more { end as u32 } else { 0 };
+        let page = snap.events[start..end].to_vec();
+        if !more {
+            self.nat_log_interim_snapshot = None;
+        }
+        (page, emitted, dropped, more, next_cursor)
     }
 
     /// Emit one synthetic attribution log event on the first active pool (or
@@ -743,5 +813,137 @@ mod tests {
                 "tick {tick}: pool-b must drain every tick despite saturated pool-a"
             );
         }
+    }
+
+    #[test]
+    fn nat_log_interim_paged_snapshot_covers_all_active_blocks_19749() {
+        let mut coord = Coordinator::new();
+        let snaps = vec![
+            SourceNATRuleSnapshot {
+                rule_set: "rs-cgnat".into(),
+                name: "r-pool-a".into(),
+                from_zone: "trust".into(),
+                to_zone: "untrust".into(),
+                pool_name: "pool-a".into(),
+                pool_addresses: vec!["198.51.100.1/32".into()],
+                port_low: 1024,
+                port_high: 4023,
+                pba_block_size: 1,
+                pba_max_blocks_per_host: 1,
+                pba_active_block_timeout_secs: 60,
+                pba_block_hold_down_secs: 0,
+                ..Default::default()
+            },
+            SourceNATRuleSnapshot {
+                rule_set: "rs-cgnat".into(),
+                name: "r-pool-b".into(),
+                from_zone: "trust".into(),
+                to_zone: "untrust".into(),
+                pool_name: "pool-b".into(),
+                pool_addresses: vec!["198.51.101.1/32".into()],
+                port_low: 1024,
+                port_high: 4023,
+                pba_block_size: 1,
+                pba_max_blocks_per_host: 1,
+                pba_active_block_timeout_secs: 60,
+                pba_block_hold_down_secs: 0,
+                ..Default::default()
+            },
+        ];
+        coord.forwarding.source_nat_rules = parse_source_nat_rules(&snaps);
+
+        // Install 2500 active 1-port blocks across two pools (1500 in pool-a, 1000 in pool-b).
+        let t0 = 50_000_000_000u64;
+        let mut leases = Vec::with_capacity(2500);
+        for i in 0..1500u32 {
+            let port = 1024 + i as u16;
+            leases.push((
+                "pool-a".to_string(),
+                PbaBlockSyncRecord {
+                    subscriber_ip: IpAddr::V4(Ipv4Addr::new(
+                        10,
+                        0,
+                        ((i >> 8) & 0xff) as u8,
+                        (i & 0xff) as u8,
+                    )),
+                    routing_scope: 0,
+                    external_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+                    port_low: port,
+                    port_high: port,
+                    generation: (i + 1) as u64,
+                    remaining_active_ns: 60_000_000_000,
+                    remaining_hold_down_ns: 0,
+                    state: 1,
+                },
+            ));
+        }
+        for i in 0..1000u32 {
+            let port = 1024 + i as u16;
+            leases.push((
+                "pool-b".to_string(),
+                PbaBlockSyncRecord {
+                    subscriber_ip: IpAddr::V4(Ipv4Addr::new(
+                        10,
+                        1,
+                        ((i >> 8) & 0xff) as u8,
+                        (i & 0xff) as u8,
+                    )),
+                    routing_scope: 0,
+                    external_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 101, 1)),
+                    port_low: port,
+                    port_high: port,
+                    generation: (i + 1) as u64,
+                    remaining_active_ns: 60_000_000_000,
+                    remaining_hold_down_ns: 0,
+                    state: 1,
+                },
+            ));
+        }
+        assert_eq!(coord.import_pba_leases(&leases, true, true), 2500);
+
+        // Page 1: capped at 2048 events.
+        let (page1, _, _, more1, cur1) = coord.snapshot_nat_log_interim_paged_at(0, 0, t0);
+        assert_eq!(page1.len(), NAT_LOG_INTERIM_DEFAULT_PAGE);
+        assert!(more1);
+        assert_eq!(cur1, NAT_LOG_INTERIM_DEFAULT_PAGE as u32);
+        assert!(coord.nat_log_interim_snapshot.is_some());
+
+        // Expire all live imported leases in pool-a between page 1 and page 2:
+        // snapshot isolation must still deliver the remaining 452 blocks cleanly.
+        let _ = coord.forwarding.source_nat_rules[0]
+            .pool_allocator
+            .clear_imported_pba_leases();
+
+        let (page2, _, _, more2, cur2) =
+            coord.snapshot_nat_log_interim_paged_at(cur1, 0, t0 + 1_000_000_000);
+        assert_eq!(page2.len(), 2500 - NAT_LOG_INTERIM_DEFAULT_PAGE);
+        assert!(!more2);
+        assert_eq!(cur2, 0);
+        assert!(
+            coord.nat_log_interim_snapshot.is_none(),
+            "snapshot must be freed once final page completes"
+        );
+
+        let mut seen = BTreeSet::new();
+        for (pool, ev) in page1.into_iter().chain(page2.into_iter()) {
+            assert!(
+                seen.insert((pool.clone(), ev.port_low)),
+                "duplicate interim block ({pool}, {})",
+                ev.port_low
+            );
+        }
+        assert_eq!(seen.len(), 2500);
+
+        // Abandoned cursor expires cleanly after TTL.
+        let (_, _, _, more_ttl, cur_ttl) =
+            coord.snapshot_nat_log_interim_paged_at(0, 100, t0 + 2_000_000_000);
+        assert!(more_ttl);
+        let (after_ttl, _, _, more_after, _) = coord.snapshot_nat_log_interim_paged_at(
+            cur_ttl,
+            100,
+            t0 + 2_000_000_000 + NAT_LOG_INTERIM_SNAPSHOT_TTL_NS + 1,
+        );
+        assert!(after_ttl.is_empty() && !more_after);
+        assert!(coord.nat_log_interim_snapshot.is_none());
     }
 }

@@ -7,6 +7,8 @@ import (
 
 const pbaSyncExportPageLimit = 2048
 const pbaSyncImportBatchSize = 2048
+const natLogInterimPageLimit = 2048
+const natLogInterimMaxPages = 4096
 
 const (
 	pbaWireStateActive   uint8 = 1
@@ -188,22 +190,63 @@ func (m *Manager) DrainNATLogs(max uint32) ([]NATLogEventWire, uint64, uint64, e
 	return resp.NATLogEvents, resp.NATLogEmitted, resp.NATLogDropped, nil
 }
 
-// EmitNATLogInterim streams active `block-active` attribution records directly
-// from all active PBA blocks without routing through the fixed-size ring (#19581).
-func (m *Manager) EmitNATLogInterim() ([]NATLogEventWire, uint64, uint64, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.proc == nil {
-		return nil, 0, 0, errors.New("userspace dataplane helper not running")
+// EmitNATLogInterimPaged streams active `block-active` attribution records
+// directly from all active PBA blocks in bounded pages so high-scale CGNAT
+// populations never exceed MaxControlResponseBytes (#19581, #19749).
+// The callback is invoked per page outside m.mu so exporter I/O never stalls
+// concurrent dataplane control RPCs.
+func (m *Manager) EmitNATLogInterimPaged(onPage func([]NATLogEventWire) error) (uint64, uint64, error) {
+	var cursor uint32
+	var emitted, dropped uint64
+	for page := 0; page < natLogInterimMaxPages; page++ {
+		m.mu.Lock()
+		if m.proc == nil {
+			m.mu.Unlock()
+			return emitted, dropped, errors.New("userspace dataplane helper not running")
+		}
+		resp, err := m.requestDetailedLocked(ControlRequest{
+			Type:                "nat_log_interim",
+			SuppressStatus:      true,
+			NATLogInterimCursor: cursor,
+			NATLogInterimLimit:  natLogInterimPageLimit,
+		})
+		m.mu.Unlock()
+		if err != nil {
+			return emitted, dropped, err
+		}
+		emitted = resp.NATLogEmitted
+		dropped = resp.NATLogDropped
+		if cursor > 0 && len(resp.NATLogEvents) == 0 {
+			return emitted, dropped, errors.New("nat log interim snapshot expired mid-paging")
+		}
+		if len(resp.NATLogEvents) > 0 && onPage != nil {
+			if err := onPage(resp.NATLogEvents); err != nil {
+				return emitted, dropped, err
+			}
+		}
+		if !resp.NATLogInterimMore {
+			return emitted, dropped, nil
+		}
+		if resp.NATLogInterimNextCursor <= cursor {
+			return emitted, dropped, errors.New("nat log interim cursor did not advance")
+		}
+		cursor = resp.NATLogInterimNextCursor
 	}
-	resp, err := m.requestDetailedLocked(ControlRequest{
-		Type:           "nat_log_interim",
-		SuppressStatus: true,
+	return emitted, dropped, errors.New("nat log interim exceeded maximum page count")
+}
+
+// EmitNATLogInterim collects all active `block-active` attribution records
+// across bounded control-socket pages (#19581, #19749).
+func (m *Manager) EmitNATLogInterim() ([]NATLogEventWire, uint64, uint64, error) {
+	var all []NATLogEventWire
+	emitted, dropped, err := m.EmitNATLogInterimPaged(func(page []NATLogEventWire) error {
+		all = append(all, page...)
+		return nil
 	})
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, emitted, dropped, err
 	}
-	return resp.NATLogEvents, resp.NATLogEmitted, resp.NATLogDropped, nil
+	return all, emitted, dropped, nil
 }
 
 // EmitNATTestLog triggers a synthetic CGNAT attribution test event for

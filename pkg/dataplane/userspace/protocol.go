@@ -920,6 +920,8 @@ type ControlRequest struct {
 	PBASyncSnapshotBegin bool               `json:"pba_sync_snapshot_begin,omitempty"`
 	PBASyncSnapshotEnd   bool               `json:"pba_sync_snapshot_end,omitempty"`
 	NATLogDrainMax       uint32             `json:"nat_log_drain_max,omitempty"`
+	NATLogInterimCursor  uint32             `json:"nat_log_interim_cursor,omitempty"`
+	NATLogInterimLimit   uint32             `json:"nat_log_interim_limit,omitempty"`
 	// #19576: dynamic EVPN domain state pushed by `sync_evpn_fdb`.
 	EvpnDomains []EvpnDomainSyncSnapshot `json:"evpn_domains,omitempty"`
 	// #19809: optional entry cap for `export_local_fdb` (0 uses default bounded cap).
@@ -1032,14 +1034,16 @@ type ControlResponse struct {
 	ClearedBridgeMACs uint64                 `json:"cleared_bridge_macs,omitempty"`
 	BridgeDomains     []L2BridgeDomainStatus `json:"bridge_domains,omitempty"`
 	// #19581: CGNAT PBA sync (paged), RFC 8158 attribution log drain, and consistency audit responses.
-	PBASyncLeases     []PBABlockSyncWire        `json:"pba_sync_leases,omitempty"`
-	PBASyncMore       bool                      `json:"pba_sync_more,omitempty"`
-	PBASyncNextCursor uint32                    `json:"pba_sync_next_cursor,omitempty"`
-	PBASyncImported   uint64                    `json:"pba_sync_imported,omitempty"`
-	NATLogEvents      []NATLogEventWire         `json:"nat_log_events,omitempty"`
-	NATLogEmitted     uint64                    `json:"nat_log_emitted,omitempty"`
-	NATLogDropped     uint64                    `json:"nat_log_dropped,omitempty"`
-	NATConsistency    *NATConsistencyReportWire `json:"nat_consistency,omitempty"`
+	PBASyncLeases           []PBABlockSyncWire        `json:"pba_sync_leases,omitempty"`
+	PBASyncMore             bool                      `json:"pba_sync_more,omitempty"`
+	PBASyncNextCursor       uint32                    `json:"pba_sync_next_cursor,omitempty"`
+	PBASyncImported         uint64                    `json:"pba_sync_imported,omitempty"`
+	NATLogEvents            []NATLogEventWire         `json:"nat_log_events,omitempty"`
+	NATLogEmitted           uint64                    `json:"nat_log_emitted,omitempty"`
+	NATLogDropped           uint64                    `json:"nat_log_dropped,omitempty"`
+	NATLogInterimMore       bool                      `json:"nat_log_interim_more,omitempty"`
+	NATLogInterimNextCursor uint32                    `json:"nat_log_interim_next_cursor,omitempty"`
+	NATConsistency          *NATConsistencyReportWire `json:"nat_consistency,omitempty"`
 	// #19576: live VXLAN VTEPs and EVPN database operational replies.
 	VxlanVteps  []VxlanVtepStatus         `json:"vxlan_vteps,omitempty"`
 	EvpnEntries []EvpnDatabaseEntryStatus `json:"evpn_entries,omitempty"`
