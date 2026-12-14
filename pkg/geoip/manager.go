@@ -112,10 +112,46 @@ type Manager struct {
 
 	onUpdate func(*TableSnapshot)
 
+	// newTicker is an injectable timer seam for deterministic scheduler tests
+	// (#19708); nil uses time.NewTicker.
+	newTicker func(time.Duration) (<-chan time.Time, func())
+
 	loopMu     sync.Mutex
 	closed     bool
+	loopActive bool
+	loopSched  refreshScheduleConfig
 	loopCancel context.CancelFunc
 	loopDone   chan struct{}
+}
+
+type refreshScheduleConfig struct {
+	AutoUpdate     bool
+	Provider       Provider
+	URL            string
+	ASNURL         string
+	Token          string
+	Interval       time.Duration
+	ExpectedSHA256 string
+	ASNSHA256      string
+	StateDir       string
+	CountryDBPath  string
+	ASNDBPath      string
+}
+
+func scheduleConfigOf(cfg ManagerConfig) refreshScheduleConfig {
+	return refreshScheduleConfig{
+		AutoUpdate:     cfg.AutoUpdate,
+		Provider:       cfg.Provider,
+		URL:            cfg.URL,
+		ASNURL:         cfg.ASNURL,
+		Token:          cfg.Token,
+		Interval:       cfg.Interval,
+		ExpectedSHA256: cfg.ExpectedSHA256,
+		ASNSHA256:      cfg.ASNSHA256,
+		StateDir:       cfg.StateDir,
+		CountryDBPath:  cfg.CountryDBPath,
+		ASNDBPath:      cfg.ASNDBPath,
+	}
 }
 
 // NewManager creates a new GeoIP Manager. onUpdate (optional) is invoked
@@ -138,14 +174,20 @@ func (m *Manager) SetOnUpdate(fn func(*TableSnapshot)) {
 // starts or stops the auto-update refresh goroutine. No-ops cleanly when GeoIP
 // is unconfigured and already empty, or when already closed.
 func (m *Manager) ApplyConfig(cfg ManagerConfig) error {
+	sched := scheduleConfigOf(cfg)
+	wantLoop := cfg.AutoUpdate && cfg.Interval > 0
+
 	m.loopMu.Lock()
 	if m.closed {
 		m.loopMu.Unlock()
 		return nil
 	}
+	keepLoop := m.loopActive && wantLoop && m.loopSched == sched
 	m.loopMu.Unlock()
 
-	m.stopLoop()
+	if !keepLoop {
+		m.stopLoop()
+	}
 
 	m.mu.Lock()
 	m.cfg = cfg
@@ -191,8 +233,8 @@ func (m *Manager) ApplyConfig(cfg ManagerConfig) error {
 		}
 	}
 
-	if cfg.AutoUpdate && cfg.Interval > 0 {
-		m.startLoop(cfg.Interval)
+	if wantLoop && !keepLoop {
+		m.startLoop(sched)
 	}
 	return loadErr
 }
@@ -202,6 +244,7 @@ func (m *Manager) ApplyConfig(cfg ManagerConfig) error {
 func (m *Manager) Close() {
 	m.loopMu.Lock()
 	m.closed = true
+	m.loopActive = false
 	cancel := m.loopCancel
 	done := m.loopDone
 	m.loopCancel = nil
@@ -503,7 +546,7 @@ func (m *Manager) recordError(err error) {
 	m.mu.Unlock()
 }
 
-func (m *Manager) startLoop(interval time.Duration) {
+func (m *Manager) startLoop(sched refreshScheduleConfig) {
 	m.loopMu.Lock()
 	defer m.loopMu.Unlock()
 	if m.closed {
@@ -511,17 +554,27 @@ func (m *Manager) startLoop(interval time.Duration) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
+	m.loopActive = true
+	m.loopSched = sched
 	m.loopCancel = cancel
 	m.loopDone = done
+	tickerFactory := m.newTicker
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
+		var ch <-chan time.Time
+		var stop func()
+		if tickerFactory != nil {
+			ch, stop = tickerFactory(sched.Interval)
+		} else {
+			t := time.NewTicker(sched.Interval)
+			ch, stop = t.C, t.Stop
+		}
+		defer stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-ch:
 				_ = m.RefreshNow(ctx)
 			}
 		}
@@ -532,6 +585,7 @@ func (m *Manager) stopLoop() {
 	m.loopMu.Lock()
 	cancel := m.loopCancel
 	done := m.loopDone
+	m.loopActive = false
 	m.loopCancel = nil
 	m.loopDone = nil
 	m.loopMu.Unlock()
