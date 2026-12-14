@@ -298,3 +298,342 @@ fn gre_encap_over_ordinary_single_vlan_control_19726() {
     assert_eq!(tags.inner_vlan_id, 0);
     assert_eq!(tags.inner_ethertype, 0x0800);
 }
+
+fn build_vrf_gre_over_qinq_snapshot_19727() -> ConfigSnapshot {
+    // Physical parent (10) stays in default table ("").
+    // Stacked QinQ unit ge-0/0/0.100 (100001, outer 100 / inner 200) is in VRF "vrf-blue".
+    // Sibling stacked QinQ unit ge-0/0/0.101 (100002, outer 100 / inner 201) is in VRF "vrf-red".
+    // GRE tunnel endpoint gr-0/0/0.0 (50) serves transport_table "vrf-blue.inet.0".
+    ConfigSnapshot {
+        zones: vec![
+            ZoneSnapshot {
+                name: "trust".to_string(),
+                id: 1,
+                ..Default::default()
+            },
+            ZoneSnapshot {
+                name: "wan-blue".to_string(),
+                id: 2,
+                host_inbound_configured: true,
+                host_inbound_system_services: vec!["gre".to_string()],
+                ..Default::default()
+            },
+            ZoneSnapshot {
+                name: "wan-red".to_string(),
+                id: 3,
+                host_inbound_configured: true,
+                host_inbound_system_services: vec!["gre".to_string()],
+                ..Default::default()
+            },
+        ],
+        interfaces: vec![
+            InterfaceSnapshot {
+                name: "ge-0/0/0".to_string(),
+                linux_name: "ge-0-0-0".to_string(),
+                ifindex: 10,
+                mtu: 1500,
+                hardware_addr: "02:00:00:00:00:10".to_string(),
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "ge-0/0/0.100".to_string(),
+                is_unit: Some(true),
+                zone: "wan-blue".to_string(),
+                routing_instance: "vrf-blue".to_string(),
+                routing_domain: 101,
+                linux_name: "ge-0-0-0.100".to_string(),
+                parent_linux_name: "ge-0-0-0".to_string(),
+                ifindex: 100001,
+                parent_ifindex: 10,
+                vlan_id: 100,
+                inner_vlan_id: 200,
+                outer_tpid: ETHERTYPE_8021AD,
+                mtu: 1500,
+                hardware_addr: "02:00:00:00:00:10".to_string(),
+                addresses: vec![InterfaceAddressSnapshot {
+                    family: "inet".to_string(),
+                    address: "192.0.2.1/24".to_string(),
+                    scope: 0,
+                    primary: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "ge-0/0/0.101".to_string(),
+                is_unit: Some(true),
+                zone: "wan-red".to_string(),
+                routing_instance: "vrf-red".to_string(),
+                routing_domain: 102,
+                linux_name: "ge-0-0-0.101".to_string(),
+                parent_linux_name: "ge-0-0-0".to_string(),
+                ifindex: 100002,
+                parent_ifindex: 10,
+                vlan_id: 100,
+                inner_vlan_id: 201,
+                outer_tpid: ETHERTYPE_8021AD,
+                mtu: 1500,
+                hardware_addr: "02:00:00:00:00:10".to_string(),
+                addresses: vec![InterfaceAddressSnapshot {
+                    family: "inet".to_string(),
+                    address: "192.0.2.1/24".to_string(),
+                    scope: 0,
+                    primary: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "gr-0/0/0.0".to_string(),
+                is_unit: Some(true),
+                zone: "trust".to_string(),
+                linux_name: "gr-0-0-0".to_string(),
+                ifindex: 50,
+                tunnel: true,
+                tunnel_mode: "gre".to_string(),
+                mtu: 1476,
+                addresses: vec![InterfaceAddressSnapshot {
+                    family: "inet".to_string(),
+                    address: "10.255.0.1/30".to_string(),
+                    scope: 0,
+                    primary: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ],
+        neighbors: vec![NeighborSnapshot {
+            ifindex: 100001,
+            family: "inet".to_string(),
+            ip: "192.0.2.2".to_string(),
+            mac: "00:aa:bb:cc:dd:ee".to_string(),
+            state: "permanent".to_string(),
+            ..Default::default()
+        }],
+        tunnel_endpoints: vec![TunnelEndpointSnapshot {
+            id: 1,
+            interface: "gr-0/0/0.0".to_string(),
+            linux_name: "gr-0-0-0".to_string(),
+            ifindex: 50,
+            mode: "gre".to_string(),
+            outer_family: "inet".to_string(),
+            source: "192.0.2.1".to_string(),
+            destination: "192.0.2.2".to_string(),
+            key: 0x1234,
+            ttl: 64,
+            transport_table: "vrf-blue.inet.0".to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+fn build_qinq_gre_rx_frame_19727(
+    outer_vid: u16,
+    inner_vid: u16,
+    outer_src: Ipv4Addr,
+    outer_dst: Ipv4Addr,
+    gre_key: u32,
+) -> (Vec<u8>, UserspaceDpMeta) {
+    let (inner_frame, inner_l3) = make_ipv4_tcp_frame_19726(
+        [0x02, 0, 0, 0, 0, 0x10],
+        [0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee],
+        None,
+        None,
+        Ipv4Addr::new(10, 200, 0, 42),
+        Ipv4Addr::new(10, 1, 1, 1),
+        443,
+        12345,
+        64,
+    );
+    let inner_ip = &inner_frame[inner_l3..];
+
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&[0x02, 0, 0, 0, 0, 0x10]);
+    frame.extend_from_slice(&[0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
+    frame.extend_from_slice(&ETHERTYPE_8021AD.to_be_bytes());
+    frame.extend_from_slice(&(outer_vid & 0x0fff).to_be_bytes());
+    frame.extend_from_slice(&ETHERTYPE_8021Q.to_be_bytes());
+    frame.extend_from_slice(&(inner_vid & 0x0fff).to_be_bytes());
+    frame.extend_from_slice(&0x0800u16.to_be_bytes());
+    let l3_offset = frame.len();
+    assert_eq!(l3_offset, 22);
+
+    let gre_len = 8usize; // flags+proto (4) + key (4)
+    let total_len = (20 + gre_len + inner_ip.len()) as u16;
+    let mut outer_ip = [0u8; 20];
+    outer_ip[0] = 0x45;
+    outer_ip[2..4].copy_from_slice(&total_len.to_be_bytes());
+    outer_ip[4..6].copy_from_slice(&0x1122u16.to_be_bytes());
+    outer_ip[8] = 64;
+    outer_ip[9] = PROTO_GRE;
+    outer_ip[12..16].copy_from_slice(&outer_src.octets());
+    outer_ip[16..20].copy_from_slice(&outer_dst.octets());
+    let csum = crate::afxdp::frame::checksum::checksum16(&outer_ip);
+    outer_ip[10..12].copy_from_slice(&csum.to_be_bytes());
+    frame.extend_from_slice(&outer_ip);
+
+    frame.extend_from_slice(&0x2000u16.to_be_bytes()); // GRE K-bit
+    frame.extend_from_slice(&0x0800u16.to_be_bytes()); // Inner IPv4
+    frame.extend_from_slice(&gre_key.to_be_bytes());
+    frame.extend_from_slice(inner_ip);
+
+    let meta = UserspaceDpMeta {
+        ingress_ifindex: 10,
+        ingress_vlan_id: outer_vid,
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_GRE,
+        l3_offset: l3_offset as u16,
+        l4_offset: (l3_offset + 20) as u16,
+        pkt_len: frame.len() as u16,
+        ..Default::default()
+    };
+    (frame, meta)
+}
+
+#[test]
+fn gre_decap_over_vrf_scoped_qinq_whole_and_fragmented_19727() {
+    let snapshot = build_vrf_gre_over_qinq_snapshot_19727();
+    let state = build_forwarding_state(&snapshot);
+    let mut reassembler = crate::afxdp::gre_reassembly::GreReassembler::new();
+    let mut allow_all = |_: &[u8], _: UserspaceDpMeta| true;
+
+    // 1. Valid peer GRE datagram arriving on vrf-blue QinQ unit (outer 100 / inner 200)
+    //    must match vrf-blue transport instance and decapsulate onto gr-0/0/0.0 (ifindex 50).
+    let (rx_blue, meta_blue) = build_qinq_gre_rx_frame_19727(
+        100,
+        200,
+        Ipv4Addr::new(192, 0, 2, 2),
+        Ipv4Addr::new(192, 0, 2, 1),
+        0x1234,
+    );
+    let stage = crate::afxdp::poll_stages::stage_native_gre_decap(
+        &rx_blue,
+        meta_blue,
+        &state,
+        &mut reassembler,
+        1_000,
+        &mut allow_all,
+    );
+    match stage {
+        crate::afxdp::poll_stages::GreDecapStage::Decapped(inner_meta, _inner_frame) => {
+            assert_eq!(inner_meta.ingress_ifindex, 50);
+            assert_eq!(inner_meta.addr_family, libc::AF_INET as u8);
+            assert_eq!(inner_meta.protocol, PROTO_TCP);
+        }
+        _ => panic!("expected Decapped for vrf-blue QinQ GRE"),
+    }
+
+    // 2. Fragmented outer GRE datagram on vrf-blue QinQ unit: split at 24-byte payload
+    //    boundary (covering GRE header + key in head fragment, rest of inner IP in tail).
+    let frags = crate::afxdp::outer_frag::fragment_outer_ipv4_frame(&rx_blue, 22, 44)
+        .expect("split outer GRE into 2 IPv4 fragments");
+    assert_eq!(frags.len(), 2, "expected 2 fragments");
+    let head_meta = UserspaceDpMeta {
+        ingress_ifindex: 10,
+        ingress_vlan_id: 100,
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_GRE,
+        l3_offset: 22,
+        l4_offset: 42,
+        pkt_len: frags[0].len() as u16,
+        ..Default::default()
+    };
+    let tail_meta = UserspaceDpMeta {
+        ingress_ifindex: 10,
+        ingress_vlan_id: 100,
+        addr_family: libc::AF_INET as u8,
+        protocol: crate::session::SHIM_PROTO_FRAGMENT_NO_L4,
+        l3_offset: 22,
+        l4_offset: 42,
+        pkt_len: frags[1].len() as u16,
+        ..Default::default()
+    };
+    assert!(
+        crate::afxdp::gre::outer_head_admits_gre_endpoint(&frags[0], head_meta, &state),
+        "vrf-blue QinQ fragment head must be admitted"
+    );
+    let head_stage = crate::afxdp::poll_stages::stage_native_gre_decap(
+        &frags[0],
+        head_meta,
+        &state,
+        &mut reassembler,
+        2_000,
+        &mut allow_all,
+    );
+    assert!(matches!(
+        head_stage,
+        crate::afxdp::poll_stages::GreDecapStage::Buffered
+    ));
+    let tail_stage = crate::afxdp::poll_stages::stage_native_gre_decap(
+        &frags[1],
+        tail_meta,
+        &state,
+        &mut reassembler,
+        2_001,
+        &mut allow_all,
+    );
+    match tail_stage {
+        crate::afxdp::poll_stages::GreDecapStage::Decapped(inner_meta, _inner_frame) => {
+            assert_eq!(inner_meta.ingress_ifindex, 50);
+            assert_eq!(inner_meta.protocol, PROTO_TCP);
+        }
+        _ => panic!("expected Decapped after vrf-blue QinQ GRE reassembly"),
+    }
+
+    // 3. Wrong-VRF control: identical GRE tuple/key arriving on vrf-red QinQ unit
+    //    (outer 100 / inner 201) MUST be rejected on both whole-datagram and fragment head.
+    let (rx_red, meta_red) = build_qinq_gre_rx_frame_19727(
+        100,
+        201,
+        Ipv4Addr::new(192, 0, 2, 2),
+        Ipv4Addr::new(192, 0, 2, 1),
+        0x1234,
+    );
+    let red_stage = crate::afxdp::poll_stages::stage_native_gre_decap(
+        &rx_red,
+        meta_red,
+        &state,
+        &mut reassembler,
+        3_000,
+        &mut allow_all,
+    );
+    assert!(
+        matches!(
+            red_stage,
+            crate::afxdp::poll_stages::GreDecapStage::NotGre(_)
+        ),
+        "wrong-VRF QinQ GRE must not decapsulate"
+    );
+    let red_frags = crate::afxdp::outer_frag::fragment_outer_ipv4_frame(&rx_red, 22, 44).unwrap();
+    let red_head_meta = UserspaceDpMeta {
+        pkt_len: red_frags[0].len() as u16,
+        ..head_meta
+    };
+    assert!(
+        !crate::afxdp::gre::outer_head_admits_gre_endpoint(&red_frags[0], red_head_meta, &state),
+        "wrong-VRF QinQ fragment head must be rejected"
+    );
+
+    // 4. Unconfigured inner VLAN control (outer 100 / inner 299) must fail closed
+    //    rather than falling back to physical parent 10.
+    let (rx_unknown, meta_unknown) = build_qinq_gre_rx_frame_19727(
+        100,
+        299,
+        Ipv4Addr::new(192, 0, 2, 2),
+        Ipv4Addr::new(192, 0, 2, 1),
+        0x1234,
+    );
+    let unknown_stage = crate::afxdp::poll_stages::stage_native_gre_decap(
+        &rx_unknown,
+        meta_unknown,
+        &state,
+        &mut reassembler,
+        4_000,
+        &mut allow_all,
+    );
+    assert!(matches!(
+        unknown_stage,
+        crate::afxdp::poll_stages::GreDecapStage::NotGre(_)
+    ));
+}

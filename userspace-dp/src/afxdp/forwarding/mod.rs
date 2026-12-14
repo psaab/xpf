@@ -396,7 +396,7 @@ pub(super) fn resolve_ingress_logical_ifindex(
 /// frames (`(bind_ifindex, outer_vlan, inner_vlan)`). Falls back to the
 /// single-tag `(ingress_ifindex, ingress_vlan_id)` map for non-QinQ frames.
 #[inline]
-pub(super) fn resolve_ingress_logical_ifindex_with_frame(
+pub(in crate::afxdp) fn resolve_ingress_logical_ifindex_with_frame(
     forwarding: &ForwardingState,
     ingress_ifindex: i32,
     ingress_vlan_id: u16,

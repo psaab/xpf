@@ -416,10 +416,11 @@ pub(in crate::afxdp) fn enforce_tunnel_outer_input_filter(
     counters: &mut BatchCounters,
     now_ns: u64,
 ) -> TunnelOuterInputFilterOutcome {
-    let ingress_logical_ifindex = resolve_ingress_logical_ifindex(
+    let ingress_logical_ifindex = crate::afxdp::forwarding::resolve_ingress_logical_ifindex_with_frame(
         forwarding,
         meta.ingress_ifindex as i32,
         meta.ingress_vlan_id,
+        packet_frame,
     )
     .unwrap_or(meta.ingress_ifindex as i32);
     let is_v6 = matches!(meta.addr_family as i32, libc::AF_INET6);

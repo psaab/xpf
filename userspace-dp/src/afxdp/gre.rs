@@ -519,8 +519,17 @@ pub(in crate::afxdp) fn outer_head_admits_gre_endpoint(
     } else {
         0
     };
-    match_tunnel_endpoint_counted(forwarding, outer_src, outer_dst, key, key_present, meta, false)
-        .is_some()
+    match_tunnel_endpoint_counted(
+        forwarding,
+        frame,
+        outer_src,
+        outer_dst,
+        key,
+        key_present,
+        meta,
+        false,
+    )
+    .is_some()
 }
 
 /// Cold-path bookkeeping for the version refusal above.
@@ -549,7 +558,9 @@ fn note_unsupported_gre_version(frame: &[u8], meta: UserspaceDpMeta, forwarding:
     // traffic gauge instead of a fault signal. Mirror the kind, transport
     // domain, resolved-egress (#11567), and #11054 ingress host-inbound gates
     // used by the decap matcher.
-    let ingress_logical_ifindex = gre_ingress_logical_ifindex(forwarding, meta);
+    let Some(ingress_logical_ifindex) = gre_ingress_logical_ifindex(forwarding, frame, meta) else {
+        return;
+    };
     let ingress_zone_id = forwarding
         .ifindex_to_zone_id
         .get(&ingress_logical_ifindex)
@@ -617,7 +628,9 @@ fn note_gre_pt_nibble_mismatch(
     let Some((outer_src, outer_dst)) = parse_outer_addresses(frame, meta) else {
         return;
     };
-    if match_tunnel_endpoint(forwarding, outer_src, outer_dst, key, key_present, meta).is_none() {
+    if match_tunnel_endpoint(forwarding, frame, outer_src, outer_dst, key, key_present, meta)
+        .is_none()
+    {
         return;
     }
     forwarding
@@ -914,16 +927,33 @@ fn gre_inner_nibble_matches(inner_packet: &[u8], inner_family: u8) -> bool {
     matches!(inner_packet.first(), Some(b) if b >> 4 == expected)
 }
 
-/// #10653: resolve received `meta` to the LOGICAL ingress unit. Tagged trunk
-/// frames use their VLAN unit, not the physical parent, matching the zone /
-/// filter / NAT identity (#3021/#5802/#9956); untagged frames use the parent.
-fn gre_ingress_logical_ifindex(forwarding: &ForwardingState, meta: UserspaceDpMeta) -> i32 {
-    resolve_ingress_logical_ifindex(
-        forwarding,
-        meta.ingress_ifindex as i32,
-        meta.ingress_vlan_id,
+/// #10653/#19727: resolve received `frame` + `meta` to the LOGICAL ingress
+/// unit. Stacked QinQ frames resolve via `(parent, outer_vlan, inner_vlan)`
+/// and fail closed (`None`) when the inner VLAN is unconfigured so they never
+/// fall back to the physical parent's routing instance; single-tag VLAN frames
+/// use their two-field logical unit and untagged frames use the parent.
+fn gre_ingress_logical_ifindex(
+    forwarding: &ForwardingState,
+    frame: &[u8],
+    meta: UserspaceDpMeta,
+) -> Option<i32> {
+    if let Some(tags) = crate::afxdp::frame::qinq::parse_ethernet_tags(frame)
+        && tags.inner_vlan_id > 0
+    {
+        return forwarding.parity.resolve_qinq_logical(
+            meta.ingress_ifindex as i32,
+            tags.outer_vlan_id,
+            tags.inner_vlan_id,
+        );
+    }
+    Some(
+        resolve_ingress_logical_ifindex(
+            forwarding,
+            meta.ingress_ifindex as i32,
+            meta.ingress_vlan_id,
+        )
+        .unwrap_or(meta.ingress_ifindex as i32),
     )
-    .unwrap_or(meta.ingress_ifindex as i32)
 }
 
 /// #10653: routing-instance name of the already-resolved LOGICAL ingress unit.
@@ -1284,21 +1314,36 @@ fn gre_transport_tunnel_member_live(forwarding: &ForwardingState, tunnel_endpoin
 /// not be reattributed as tunnel ingress.
 fn match_tunnel_endpoint<'a>(
     forwarding: &'a ForwardingState,
+    frame: &[u8],
     outer_src: IpAddr,
     outer_dst: IpAddr,
     key: u32,
     key_present: bool,
     meta: UserspaceDpMeta,
 ) -> Option<&'a TunnelEndpoint> {
-    match_tunnel_endpoint_counted(forwarding, outer_src, outer_dst, key, key_present, meta, true)
+    match_tunnel_endpoint_counted(
+        forwarding,
+        frame,
+        outer_src,
+        outer_dst,
+        key,
+        key_present,
+        meta,
+        true,
+    )
 }
 
 /// #16028: `counted=false` runs the identical predicate with every
 /// counter charge redirected to a scratch store (see
 /// [`outer_head_admits_gre_endpoint`]); `counted=true` is the
 /// production decap path, byte-identical to the pre-#16028 matcher.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#19727: frame slice threaded for QinQ ingress logical lookup"
+)]
 fn match_tunnel_endpoint_counted<'a>(
     forwarding: &'a ForwardingState,
+    frame: &[u8],
     outer_src: IpAddr,
     outer_dst: IpAddr,
     key: u32,
@@ -1310,11 +1355,21 @@ fn match_tunnel_endpoint_counted<'a>(
     // scratch; counted=true is the production store.
     if !counted {
         return GreDecapCounters::with_scratch(|scratch| {
-            match_tunnel_endpoint_inner(forwarding, outer_src, outer_dst, key, key_present, meta, scratch)
+            match_tunnel_endpoint_inner(
+                forwarding,
+                frame,
+                outer_src,
+                outer_dst,
+                key,
+                key_present,
+                meta,
+                scratch,
+            )
         });
     }
     match_tunnel_endpoint_inner(
         forwarding,
+        frame,
         outer_src,
         outer_dst,
         key,
@@ -1324,8 +1379,13 @@ fn match_tunnel_endpoint_counted<'a>(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#19727: frame slice threaded for QinQ ingress logical lookup"
+)]
 fn match_tunnel_endpoint_inner<'a>(
     forwarding: &'a ForwardingState,
+    frame: &[u8],
     outer_src: IpAddr,
     outer_dst: IpAddr,
     key: u32,
@@ -1334,7 +1394,7 @@ fn match_tunnel_endpoint_inner<'a>(
     counters: &GreDecapCounters,
 ) -> Option<&'a TunnelEndpoint> {
     let outer_family = meta.addr_family as i32;
-    let ingress_logical_ifindex = gre_ingress_logical_ifindex(forwarding, meta);
+    let ingress_logical_ifindex = gre_ingress_logical_ifindex(forwarding, frame, meta)?;
     let ingress_zone_id = forwarding
         .ifindex_to_zone_id
         .get(&ingress_logical_ifindex)
@@ -1576,7 +1636,8 @@ pub(super) fn try_native_gre_decap_from_frame_with_guards(
     let inner_packet = &inner_packet[..inner_len];
 
     let (outer_src, outer_dst) = parse_outer_addresses(frame, meta)?;
-    let endpoint = match_tunnel_endpoint(forwarding, outer_src, outer_dst, key, key_present, meta)?;
+    let endpoint =
+        match_tunnel_endpoint(forwarding, frame, outer_src, outer_dst, key, key_present, meta)?;
     let (protocol, rel_l4_offset, payload_offset) =
         parse_inner_protocol_and_offsets(inner_packet, inner_family)?;
     if !outer_input_filter_allows(frame, meta) {
