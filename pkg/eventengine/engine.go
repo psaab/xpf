@@ -482,9 +482,14 @@ type Engine struct {
 	// beforeCandidateCheckFn is a test-only seam (#19262). When non-nil,
 	// applyOnce invokes it after CommitCheckAs and before
 	// CandidateEqualsActiveAs while holding its exclusive system config lock,
-	// allowing deterministic tests of concurrent API/gRPC/CLI mutation and
-	// rollback attempts mid-batch.
+	// allowing deterministic tests of concurrent API/gRPC/CLI mutation,
+	// rollback attempts, or opposing RPM verdicts mid-batch (#19755).
 	beforeCandidateCheckFn func()
+
+	// beforePromoteFn is a test-only seam (#19755). When non-nil, applyOnce
+	// invokes it after reserveGlobalCommit and AuthorizeSystemCommitAs and
+	// immediately before the final freshness fence prior to promotion.
+	beforePromoteFn func()
 
 	// Injectable retry-backoff timer for tests; nil means newRetryTimer
 	// (backed by time.NewTimer). Returns the fire channel plus a stop func
@@ -1451,6 +1456,14 @@ func (e *Engine) applyOnce(ctx context.Context, a plannedAction) error {
 		e.beforeCandidateCheckFn()
 	}
 
+	// #19755: re-check freshness after staging and CommitCheckAs so an opposing
+	// RPM verdict that arrived during candidate validation aborts before
+	// CandidateEqualsActiveAs (avoiding a bogus no-op cooldown arm) and before
+	// reserving global commit budget.
+	if reason := e.staleReason(a); reason != "" {
+		return staleErr(reason)
+	}
+
 	// #15022 (A14-03): a batch that restores values already active (the
 	// ordinary restore-on-success shape — a no-within policy on
 	// ping_test_completed re-setting what the active config already carries)
@@ -1506,6 +1519,18 @@ func (e *Engine) applyOnce(ctx context.Context, a plannedAction) error {
 			return errBatch("authorize commit: %w", configstore.ErrCommitConfirmedRolledBack)
 		}
 		return errBatch("authorize commit: %w", configstore.ErrCommitCandidateChanged)
+	}
+
+	if e.beforePromoteFn != nil {
+		e.beforePromoteFn()
+	}
+
+	// #19755: final freshness fence immediately before promotion without
+	// holding e.mu across commit/apply. Refund the reserved global budget slot
+	// if an opposing verdict (or policy change) arrived after authorization.
+	if reason := e.staleReason(a); reason != "" {
+		e.refundGlobalCommit(reservedAt)
+		return staleErr(reason)
 	}
 
 	// #3754: stamp a deterministic audit description so the autonomous
