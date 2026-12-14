@@ -90,6 +90,9 @@ type Controller struct {
 	registered      bool
 	dataplaneActive bool
 	haActive        bool
+	ackedRegCfg     *config.TailscaleConfig
+	ackedNodePub    Key
+	ackedEndpoints  []netip.AddrPort
 	lastAuthKeyHash [32]byte
 	pendingSTUN     map[[12]byte]time.Time
 	reflexiveAddr   netip.AddrPort
@@ -235,13 +238,15 @@ func (c *Controller) Reconcile(ctx context.Context, cfg *config.TailscaleConfig,
 	nextCfg := cloneTailscaleConfig(cfg)
 
 	c.mu.Lock()
-	prevCfg := cloneTailscaleConfig(c.cfg)
 	dp := c.dp
 	routes := c.routes
 	ctrl := c.control
 	ctrlURL := c.controlServerURL
 	wasRegistered := c.registered
 	wasDPActive := c.dataplaneActive
+	ackedRegCfg := cloneTailscaleConfig(c.ackedRegCfg)
+	ackedNodePub := c.ackedNodePub
+	ackedEndpoints := append([]netip.AddrPort(nil), c.ackedEndpoints...)
 	prevAuthKeyHash := c.lastAuthKeyHash
 	prevAdvertised := append([]netip.Prefix(nil), c.advertised...)
 	nodePriv, nodePub := c.nodePriv, c.nodePub
@@ -302,6 +307,9 @@ func (c *Controller) Reconcile(ctx context.Context, cfg *config.TailscaleConfig,
 		c.mu.Lock()
 		c.registered = false
 		c.dataplaneActive = false
+		c.ackedRegCfg = nil
+		c.ackedNodePub.Zero()
+		c.ackedEndpoints = nil
 		c.advertised = nil
 		c.acceptedRoutes = nil
 		c.selfIPs = nil
@@ -336,6 +344,9 @@ func (c *Controller) Reconcile(ctx context.Context, cfg *config.TailscaleConfig,
 				c.discoPriv.Zero()
 			}
 			c.registered = false
+			c.ackedRegCfg = nil
+			c.ackedNodePub.Zero()
+			c.ackedEndpoints = nil
 		}
 		c.nodePriv, c.nodePub = np, npub
 		c.discoPriv, c.discoPub = dpKey, dpub
@@ -352,14 +363,19 @@ func (c *Controller) Reconcile(ctx context.Context, cfg *config.TailscaleConfig,
 	// Active node: initialize control client if login-server changed or unset.
 	// Compare against controlServerURL independently of prevCfg so a Stop/re-enable
 	// cycle onto a different server can never reuse the previous client (#19613).
-	needReregister := !wasRegistered || prevCfg == nil || registrationConfigChanged(prevCfg, nextCfg)
 	if ctrl == nil || ctrlURL != nextCfg.LoginServer {
 		ctrl = controlNewFn(nextCfg.LoginServer)
-		needReregister = true
+		wasRegistered = false
+		ackedRegCfg = nil
+		ackedNodePub = Key{}
+		ackedEndpoints = nil
 		c.mu.Lock()
 		c.control = ctrl
 		c.controlServerURL = nextCfg.LoginServer
 		c.registered = false
+		c.ackedRegCfg = nil
+		c.ackedNodePub.Zero()
+		c.ackedEndpoints = nil
 		c.mu.Unlock()
 	}
 
@@ -369,12 +385,19 @@ func (c *Controller) Reconcile(ctx context.Context, cfg *config.TailscaleConfig,
 		return err
 	}
 	authKeyHash := sha256.Sum256([]byte(authKey))
-	if wasRegistered && authKeyHash != prevAuthKeyHash {
-		needReregister = true
-	}
 
 	advertised := nextCfg.EffectiveAdvertisePrefixes()
 	endpoints := configuredEndpoints(nextCfg)
+
+	// Compare desired registration fields against the last ACKNOWLEDGED
+	// registration config (not the speculatively stored c.cfg) so a transient
+	// same-server Register failure forces Register again on retry (#19616).
+	needReregister := !wasRegistered ||
+		ackedRegCfg == nil ||
+		ackedNodePub != nodePub ||
+		registrationConfigChanged(ackedRegCfg, nextCfg) ||
+		!endpointsEqual(ackedEndpoints, endpoints) ||
+		(wasRegistered && authKeyHash != prevAuthKeyHash)
 
 	var mapResp *MapResponse
 	if needReregister {
@@ -417,6 +440,11 @@ func (c *Controller) Reconcile(ctx context.Context, cfg *config.TailscaleConfig,
 	c.mu.Lock()
 	c.registered = true
 	c.dataplaneActive = dp != nil
+	if needReregister {
+		c.ackedRegCfg = cloneTailscaleConfig(nextCfg)
+		c.ackedNodePub = nodePub
+		c.ackedEndpoints = append([]netip.AddrPort(nil), endpoints...)
+	}
 	c.lastAuthKeyHash = authKeyHash
 	c.advertised = advertised
 	if dpStatus != nil {
@@ -626,6 +654,9 @@ func (c *Controller) stopOp(ctx context.Context) error {
 	c.registered = false
 	c.dataplaneActive = false
 	c.haActive = false
+	c.ackedRegCfg = nil
+	c.ackedNodePub.Zero()
+	c.ackedEndpoints = nil
 	c.cfg = nil
 	c.control = nil
 	c.controlServerURL = ""
@@ -987,6 +1018,18 @@ func boundedContext(ctx context.Context, maxDur time.Duration) (context.Context,
 		return context.WithTimeout(context.Background(), maxDur)
 	}
 	return context.WithTimeout(ctx, maxDur)
+}
+
+func endpointsEqual(a, b []netip.AddrPort) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func configuredEndpoints(cfg *config.TailscaleConfig) []netip.AddrPort {

@@ -3,15 +3,120 @@ package tailscale
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/psaab/xpf/pkg/config"
 )
+
+type faultControlClient struct {
+	inner             ControlClient
+	failNextRegister  atomic.Int32
+	failNextRoutes    atomic.Int32
+	registerCallCount atomic.Int32
+	routesCallCount   atomic.Int32
+	deregisterCalls   atomic.Int32
+}
+
+func (f *faultControlClient) Register(ctx context.Context, req RegisterRequest) (*MapResponse, error) {
+	f.registerCallCount.Add(1)
+	if f.failNextRegister.Load() > 0 && f.failNextRegister.Add(-1) >= 0 {
+		return nil, errors.New("injected transient register failure")
+	}
+	return f.inner.Register(ctx, req)
+}
+
+func (f *faultControlClient) FetchMap(ctx context.Context, pubKeyHex string) (*MapResponse, error) {
+	return f.inner.FetchMap(ctx, pubKeyHex)
+}
+
+func (f *faultControlClient) UpdateRoutes(ctx context.Context, req RouteUpdateRequest) (*MapResponse, error) {
+	f.routesCallCount.Add(1)
+	if f.failNextRoutes.Load() > 0 && f.failNextRoutes.Add(-1) >= 0 {
+		return nil, errors.New("injected transient update-routes failure")
+	}
+	return f.inner.UpdateRoutes(ctx, req)
+}
+
+func (f *faultControlClient) Deregister(ctx context.Context, pubKeyHex string) error {
+	f.deregisterCalls.Add(1)
+	return f.inner.Deregister(ctx, pubKeyHex)
+}
+
+func TestFailedSameServerRegistrationRetriesRegisterNotUpdateRoutes19616(t *testing.T) {
+	ctx := context.Background()
+	srv := NewLocalControlServer("")
+	defer srv.Close()
+
+	fc := &faultControlClient{inner: NewHTTPControlClient(srv.URL())}
+	ctrl := NewController(WithControlFactory(func(string) ControlClient { return fc }))
+
+	// Register peer observer so we can inspect what endpoint the coordinator publishes.
+	_, obsPub, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	obsClient := NewHTTPControlClient(srv.URL())
+	if _, err := obsClient.Register(ctx, RegisterRequest{
+		Hostname:     "observer",
+		PublicKeyHex: obsPub.Hex(),
+		Ephemeral:    true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgA := &config.TailscaleConfig{
+		Interface:        "ts0",
+		Hostname:         "gw-v1",
+		LoginServer:      srv.URL(),
+		TransportAddress: "203.0.113.10",
+		ListenPort:       41641,
+		Ephemeral:        true,
+	}
+	if err := ctrl.Reconcile(ctx, cfgA, true); err != nil {
+		t.Fatalf("initial Reconcile: %v", err)
+	}
+	if fc.registerCallCount.Load() != 1 {
+		t.Fatalf("registerCallCount = %d, want 1", fc.registerCallCount.Load())
+	}
+
+	// Edit hostname + transport address on the same server, fail the first Register.
+	cfgB := *cfgA
+	cfgB.Hostname = "gw-v2"
+	cfgB.TransportAddress = "203.0.113.20"
+	fc.failNextRegister.Store(1)
+	if err := ctrl.Reconcile(ctx, &cfgB, true); err == nil {
+		t.Fatal("expected injected Register failure")
+	}
+
+	// Retry identical config B: MUST call Register (NOT UpdateRoutes) and publish new endpoint!
+	routesBefore := fc.routesCallCount.Load()
+	if err := ctrl.Reconcile(ctx, &cfgB, true); err != nil {
+		t.Fatalf("retry Reconcile cfgB: %v", err)
+	}
+	if fc.registerCallCount.Load() != 3 {
+		t.Fatalf("expected retry to call Register (count 3), got register=%d routes=%d",
+			fc.registerCallCount.Load(), fc.routesCallCount.Load())
+	}
+	if fc.routesCallCount.Load() != routesBefore {
+		t.Fatalf("retry must not downgrade failed Register to UpdateRoutes: routesBefore=%d after=%d",
+			routesBefore, fc.routesCallCount.Load())
+	}
+
+	m, err := obsClient.FetchMap(ctx, obsPub.Hex())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Peers) != 1 || m.Peers[0].Hostname != "gw-v2" || m.Peers[0].ActiveEndpoint.String() != "203.0.113.20:41641" {
+		t.Fatalf("coordinator did not publish updated hostname/endpoint: %+v", m.Peers)
+	}
+}
 
 func TestLiveIdentityPersistenceAndStateDirSwitch19614(t *testing.T) {
 	ctx := context.Background()
