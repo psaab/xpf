@@ -622,6 +622,7 @@ func (m *Manager) ensureProcessLocked(cfg config.UserspaceConfig) (retErr error)
 				if m.mplsDynamicSynced {
 					m.mplsSyncPending = true
 				}
+				m.resetForwardingGroupsHelperAckLocked()
 				return nil
 			}
 		}
@@ -1321,6 +1322,7 @@ func (m *Manager) resetAfterHelperGoneLocked() {
 
 	m.publishedSnapshot = 0
 	m.resetGeoIPHelperAckLocked()
+	m.resetForwardingGroupsHelperAckLocked()
 	m.publishXSKLivenessProvenLocked()
 	// #19167 fold 2: the dedup hash describes what the GONE helper acknowledged.
 	// Kept, a rebuilt snapshot equal to it would be skipped as "unchanged" for

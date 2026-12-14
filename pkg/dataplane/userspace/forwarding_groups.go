@@ -5,6 +5,8 @@ package userspace
 
 import (
 	"fmt"
+	"log/slog"
+	"slices"
 	"strings"
 
 	"github.com/psaab/xpf/pkg/appid"
@@ -114,6 +116,164 @@ func formatPortRangeWire(r forwarding.PortRange) string {
 	return fmt.Sprintf("%d-%d", r.Min, r.Max)
 }
 
+type forwardingGroupsEligCacheEntry struct {
+	req        *ForwardingGroupsEligRequest
+	desiredGen uint64
+	ackedGen   uint64
+	pending    bool
+}
+
+type forwardingGroupsReplayCache struct {
+	hasProgram        bool
+	programReq        *ForwardingGroupsInstallRequest
+	programDesiredGen uint64
+	programAckedGen   uint64
+	programPending    bool
+
+	elig map[uint8]*forwardingGroupsEligCacheEntry
+}
+
+func (m *Manager) ensureForwardingGroupsCacheLocked() *forwardingGroupsReplayCache {
+	if m.fwdGroupsCache == nil {
+		m.fwdGroupsCache = &forwardingGroupsReplayCache{
+			elig: make(map[uint8]*forwardingGroupsEligCacheEntry),
+		}
+	}
+	return m.fwdGroupsCache
+}
+
+// ForwardingGroupsSyncGenerations reports the desired/acknowledged forwarding
+// group program generations, whether program replay is pending, and how many
+// eligibility tables still have pending replay (#19652).
+func (m *Manager) ForwardingGroupsSyncGenerations() (desired, acked uint64, programPending bool, pendingEligTables int) {
+	if m == nil {
+		return 0, 0, false, 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c := m.fwdGroupsCache
+	if c == nil {
+		return 0, 0, false, 0
+	}
+	for _, entry := range c.elig {
+		if entry.pending {
+			pendingEligTables++
+		}
+	}
+	return c.programDesiredGen, c.programAckedGen, c.programPending, pendingEligTables
+}
+
+// resetForwardingGroupsHelperAckLocked clears the departed/fresh helper's
+// acknowledgement generations and marks every cached eligibility table and the
+// cached program pending replay after the replacement helper resolves
+// interfaces via apply_snapshot (#19652). Caller holds m.mu.
+func (m *Manager) resetForwardingGroupsHelperAckLocked() {
+	c := m.fwdGroupsCache
+	if c == nil {
+		return
+	}
+	c.programAckedGen = 0
+	c.programPending = c.hasProgram
+	for _, entry := range c.elig {
+		entry.ackedGen = 0
+		entry.pending = true
+	}
+}
+
+// helperReadyForForwardingGroupsLocked reports whether the live helper can
+// resolve interface names for forwarding_groups_install / replay (#19652).
+// In production this requires both a running helper and a published snapshot
+// (publishedSnapshot != 0). Unit tests that install controlRequestHook without
+// a helper process (m.proc == nil) dispatch immediately for wire-format checks.
+// Caller holds m.mu.
+func (m *Manager) helperReadyForForwardingGroupsLocked() bool {
+	if m.controlRequestHook != nil {
+		if m.proc == nil {
+			return true
+		}
+		return m.publishedSnapshot != 0
+	}
+	return m.proc != nil && m.proc.Process != nil && m.publishedSnapshot != 0
+}
+
+func (m *Manager) forwardingGroupsDispatchLocked(req ControlRequest) (*ControlResponse, error) {
+	if m.controlRequestHook != nil {
+		if err := m.controlRequestHook(req, nil); err != nil {
+			if strings.Contains(err.Error(), unknownVerbPrefix) {
+				return &ControlResponse{OK: true}, nil
+			}
+			return nil, err
+		}
+		return &ControlResponse{OK: true}, nil
+	}
+	if m.proc == nil || m.proc.Process == nil {
+		return nil, nil
+	}
+	resp, err := m.requestDetailedLocked(req)
+	if err != nil {
+		if strings.Contains(err.Error(), unknownVerbPrefix) {
+			// Rolling upgrade against a pre-#19579 helper degrades cleanly.
+			return &ControlResponse{OK: true}, nil
+		}
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// replayPendingForwardingGroupsLocked replays any unacknowledged BGP/BMP
+// eligibility tables (in ascending table ID order) followed by the cached
+// forwarding-group program once the helper has resolved interfaces via
+// apply_snapshot (#19652). Any failed RPC retains its pending bit as retry
+// debt for subsequent status ticks. Caller holds m.mu.
+func (m *Manager) replayPendingForwardingGroupsLocked() {
+	c := m.fwdGroupsCache
+	if c == nil || !m.helperReadyForForwardingGroupsLocked() {
+		return
+	}
+	var pendingTables []uint8
+	for tableID, entry := range c.elig {
+		if entry.pending {
+			pendingTables = append(pendingTables, tableID)
+		}
+	}
+	if len(pendingTables) == 0 && (!c.hasProgram || !c.programPending) {
+		return
+	}
+	slices.Sort(pendingTables)
+	for _, tableID := range pendingTables {
+		entry := c.elig[tableID]
+		if entry == nil || !entry.pending {
+			continue
+		}
+		_, err := m.forwardingGroupsDispatchLocked(ControlRequest{
+			Type:                 "forwarding_groups_elig",
+			SuppressStatus:       true,
+			ForwardingGroupsElig: entry.req,
+		})
+		if err != nil {
+			slog.Debug("userspace: forwarding-group eligibility replay failed; retaining retry debt",
+				"table_id", tableID, "generation", entry.desiredGen, "err", err)
+			return
+		}
+		entry.ackedGen = entry.desiredGen
+		entry.pending = false
+	}
+	if c.hasProgram && c.programPending {
+		_, err := m.forwardingGroupsDispatchLocked(ControlRequest{
+			Type:                    "forwarding_groups_install",
+			SuppressStatus:          true,
+			ForwardingGroupsInstall: c.programReq,
+		})
+		if err != nil {
+			slog.Debug("userspace: forwarding-group program replay failed; retaining retry debt",
+				"generation", c.programDesiredGen, "err", err)
+			return
+		}
+		c.programAckedGen = c.programDesiredGen
+		c.programPending = false
+	}
+}
+
 func (m *Manager) forwardingGroupsDispatch(req ControlRequest) (*ControlResponse, error) {
 	if m == nil {
 		return nil, nil
@@ -218,12 +378,30 @@ func (m *Manager) InstallForwardingGroups(spec forwarding.ProgramDataplaneSpec) 
 		}
 		payload.Policies = append(payload.Policies, pw)
 	}
-	_, err := m.forwardingGroupsDispatch(ControlRequest{
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c := m.ensureForwardingGroupsCacheLocked()
+	c.hasProgram = true
+	c.programReq = payload
+	c.programDesiredGen++
+	c.programPending = true
+	if !m.helperReadyForForwardingGroupsLocked() {
+		return nil
+	}
+	_, err := m.forwardingGroupsDispatchLocked(ControlRequest{
 		Type:                    "forwarding_groups_install",
 		SuppressStatus:          true,
 		ForwardingGroupsInstall: payload,
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	c.programAckedGen = c.programDesiredGen
+	c.programPending = false
+	return nil
 }
 
 // UpdateForwardingGroupsElig pushes a routing table's BGP/BMP eligibility trie
@@ -236,16 +414,39 @@ func (m *Manager) UpdateForwardingGroupsElig(tableIdx uint8, state forwarding.El
 			Mask:   e.Mask,
 		})
 	}
-	_, err := m.forwardingGroupsDispatch(ControlRequest{
-		Type:           "forwarding_groups_elig",
-		SuppressStatus: true,
-		ForwardingGroupsElig: &ForwardingGroupsEligRequest{
-			TableID: tableIdx,
-			State:   state.String(),
-			Entries: entries,
-		},
+	payload := &ForwardingGroupsEligRequest{
+		TableID: tableIdx,
+		State:   state.String(),
+		Entries: entries,
+	}
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c := m.ensureForwardingGroupsCacheLocked()
+	entry := c.elig[tableIdx]
+	if entry == nil {
+		entry = &forwardingGroupsEligCacheEntry{}
+		c.elig[tableIdx] = entry
+	}
+	entry.req = payload
+	entry.desiredGen++
+	entry.pending = true
+	if !m.helperReadyForForwardingGroupsLocked() {
+		return nil
+	}
+	_, err := m.forwardingGroupsDispatchLocked(ControlRequest{
+		Type:                 "forwarding_groups_elig",
+		SuppressStatus:       true,
+		ForwardingGroupsElig: payload,
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	entry.ackedGen = entry.desiredGen
+	entry.pending = false
+	return nil
 }
 
 // ForwardingGroupsStats reads live dataplane counters from the running userspace

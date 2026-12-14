@@ -91,6 +91,7 @@ func (m *Manager) syncSnapshotLocked() error {
 		if m.geoIPSyncPending {
 			m.replayPendingGeoIPLocked()
 		}
+		m.replayPendingForwardingGroupsLocked()
 		return nil
 	}
 	// #8597 K82: the catch-up below presupposes the helper is holding a snapshot
@@ -139,6 +140,7 @@ func (m *Manager) syncSnapshotLocked() error {
 		}
 		m.rebuildNeighborIndex()
 		m.rebuildMonitoredIfindexes()
+		m.replayPendingForwardingGroupsLocked()
 		return nil
 	}
 	// Keep the retained authority detached until the publish is acknowledged.
@@ -387,6 +389,7 @@ func (m *Manager) syncSnapshotLocked() error {
 	freshHelperPublish := m.publishedSnapshot == 0
 	m.publishedSnapshot = m.lastSnapshot.Generation
 	m.noteSnapshotGeoIPAckedLocked(publishSnap.GeoIP)
+	m.replayPendingForwardingGroupsLocked()
 	m.publishXSKLivenessProvenLocked()
 	m.publishedPlanKey = snapshotBindingPlanKey(&publishSnap)
 	// #2079: deferred full apply_snapshot succeeded — record applied.

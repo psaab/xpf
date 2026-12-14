@@ -738,6 +738,9 @@ type Manager struct {
 	geoIPRetryAttempts int
 	geoIPNextRetryAt   time.Time
 	geoIPNowFn         func() time.Time
+	// #19652: cached forwarding-group program and BGP/BMP eligibility tables
+	// replayed by generation after helper restart and interface resolution.
+	fwdGroupsCache *forwardingGroupsReplayCache
 	// #1866 D3: canonical summary of the WG endpoint set in the last
 	// successfully published snapshot, for publish-boundary transition
 	// logging (logWgEndpointSetTransitionLocked).

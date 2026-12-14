@@ -833,6 +833,7 @@ func (m *Manager) applyCompiledSnapshot(
 	m.pendingFullSnapshotMetadata = false
 	m.publishedSnapshot = snap.Generation
 	m.noteSnapshotGeoIPAckedLocked(publishSnap.GeoIP)
+	m.replayPendingForwardingGroupsLocked()
 	m.publishXSKLivenessProvenLocked()
 	m.publishedPlanKey = snapshotBindingPlanKey(&publishSnap)
 	// #2079: this full apply_snapshot succeeded — record the applied
