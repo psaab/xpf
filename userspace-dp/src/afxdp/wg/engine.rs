@@ -1850,8 +1850,7 @@ impl WgEngine {
     /// `pubkey` in the demux table (allows idempotent peer sync without
     /// hitting `LocalIndexCollision`).
     pub(crate) fn peer_has_local_index(&self, pubkey: &[u8; 32], local_index: u32) -> bool {
-        let dir = self.sessions_by_local_index.load_dir();
-        let bucket = dir.load_bucket(local_index);
+        let bucket = self.sessions_by_local_index.load_bucket(local_index);
         bucket
             .get(local_index)
             .is_some_and(|s| s.peer_pubkey == *pubkey)
@@ -1861,8 +1860,7 @@ impl WgEngine {
     /// a different peer in the demux table so `sync_peers` can fail closed
     /// before mutating `WgEngine`.
     pub(crate) fn has_foreign_local_index(&self, pubkey: &[u8; 32], local_index: u32) -> bool {
-        let dir = self.sessions_by_local_index.load_dir();
-        let bucket = dir.load_bucket(local_index);
+        let bucket = self.sessions_by_local_index.load_bucket(local_index);
         bucket
             .get(local_index)
             .is_some_and(|s| s.peer_pubkey != *pubkey)
@@ -2212,8 +2210,7 @@ impl WgEngine {
     #[inline]
     pub(crate) fn has_live_session(&self, receiver_index: u32) -> bool {
         let now_ns = self.now_ns();
-        let dir = self.sessions_by_local_index.load_dir();
-        let bucket = dir.load_bucket(receiver_index);
+        let bucket = self.sessions_by_local_index.load_bucket(receiver_index);
         bucket
             .get(receiver_index)
             .is_some_and(|session| !session.expired_at(now_ns))
@@ -2238,8 +2235,7 @@ impl WgEngine {
                 .counters
                 .count_decap_err(DecapError::CounterRejectAfterMessages));
         }
-        let dir = self.sessions_by_local_index.load_dir();
-        let bucket = dir.load_bucket(hdr.receiver_index);
+        let bucket = self.sessions_by_local_index.load_bucket(hdr.receiver_index);
         let session = bucket
             .get(hdr.receiver_index)
             .ok_or_else(|| self.counters.count_decap_err(DecapError::UnknownSession))?;
@@ -2311,8 +2307,7 @@ impl WgEngine {
                 .counters
                 .count_decap_err(DecapError::CounterRejectAfterMessages));
         }
-        let dir = self.sessions_by_local_index.load_dir();
-        let bucket = dir.load_bucket(receiver_index);
+        let bucket = self.sessions_by_local_index.load_bucket(receiver_index);
         let session = bucket
             .get(receiver_index)
             .ok_or_else(|| self.counters.count_decap_err(DecapError::UnknownSession))?;

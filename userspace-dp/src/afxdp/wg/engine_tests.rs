@@ -3802,59 +3802,300 @@ fn seed_live_endpoints_preserves_roams_and_excludes_edited_19782() {
     );
 }
 
-/// #19783: fleet-scale (1024-peer) convergence, slot-full rekey turnover, and
-/// peer-removal drain must scale linearly (O(1) amortized copies per install
-/// and eviction) rather than cloning the entire demux table on each transition.
+/// #19783: pin cache-line isolation of `DemuxTable::{dir, len}` and
+/// single-cache-line sizing of inline `DemuxBucket` (`ArcInner` 16B +
+/// `DemuxBucket` <= 48B fits in <= 64B with zero secondary heap allocation).
+#[test]
+fn demux_layout_cache_line_and_bucket_size_19783() {
+    use super::super::demux::{DemuxBucket, DemuxTable};
+    use std::mem::{align_of, offset_of, size_of};
+
+    assert!(
+        align_of::<DemuxTable>() >= 64,
+        "DemuxTable must be 64B-aligned to avoid false sharing with adjacent fields"
+    );
+    assert!(
+        offset_of!(DemuxTable, len) >= 64,
+        "DemuxTable::len must live on a separate 64B cache line from DemuxTable::dir (offset={})",
+        offset_of!(DemuxTable, len)
+    );
+    assert_eq!(
+        size_of::<(u32, Arc<WgSession>)>(),
+        16,
+        "demux entry pair must remain 16 bytes"
+    );
+    assert!(
+        size_of::<DemuxBucket>() <= 48,
+        "DemuxBucket ({} bytes) must stay <= 48B so Arc<DemuxBucket> fits in one 64B cache line",
+        size_of::<DemuxBucket>()
+    );
+}
+
+/// #19783: warm RX fast-path demux & decap operations (`load_bucket`,
+/// `has_live_session`, `try_decap`, `try_decap_in_place`, `try_decap_batch_into`)
+/// must perform zero heap allocations.
+#[test]
+fn demux_rx_fast_path_zero_alloc_19783() {
+    use super::super::session::SessionRole;
+
+    let (a_priv, a_pub) = keypair();
+    let (b_priv, b_pub) = keypair();
+    let sender = WgEngine::new(WgEngineConfig {
+        local_private_key: a_priv.into(),
+        listen_port: 51820,
+        peers: vec![WgPeerConfig {
+            pubkey: b_pub,
+            endpoint: None,
+            endpoint_host: None,
+            persistent_keepalive: 0,
+            allowed_ips: vec!["10.0.0.0/24".parse().unwrap()],
+            preshared_key: [0u8; 32].into(),
+        }],
+    });
+    let receiver = WgEngine::new(WgEngineConfig {
+        local_private_key: b_priv.into(),
+        listen_port: 51821,
+        peers: vec![WgPeerConfig {
+            pubkey: a_pub,
+            endpoint: None,
+            endpoint_host: None,
+            persistent_keepalive: 0,
+            allowed_ips: vec!["10.0.0.0/24".parse().unwrap()],
+            preshared_key: [0u8; 32].into(),
+        }],
+    });
+
+    let k_ab = [0x31u8; 32];
+    let k_ba = [0x42u8; 32];
+    let rx_idx = 0x0002_0001u32;
+    sender
+        .install_raw_session(
+            &b_pub,
+            &k_ab,
+            &k_ba,
+            0x0001_0001,
+            rx_idx,
+            SessionRole::Initiator,
+        )
+        .unwrap();
+    receiver
+        .install_raw_session(
+            &a_pub,
+            &k_ba,
+            &k_ab,
+            rx_idx,
+            0x0001_0001,
+            SessionRole::Initiator,
+        )
+        .unwrap();
+
+    let inner = [
+        0x45, 0x00, 0x00, 0x20, 0, 1, 0, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2, 0, 1, 0, 2, 0,
+        12, 0, 0, 1, 2, 3, 4,
+    ];
+    let mut warmup_wire = [0u8; 256];
+    let mut wire1 = [0u8; 256];
+    let mut wire2 = [0u8; 256];
+    let mut wire3 = [0u8; 256];
+    let w0 = sender
+        .try_encap(&b_pub, &inner, &mut warmup_wire)
+        .unwrap()
+        .len;
+    let w1 = sender.try_encap(&b_pub, &inner, &mut wire1).unwrap().len;
+    let w2 = sender.try_encap(&b_pub, &inner, &mut wire2).unwrap().len;
+    let w3 = sender.try_encap(&b_pub, &inner, &mut wire3).unwrap().len;
+
+    // Warm up thread-local arc-swap debt slots and one-time state.
+    let mut plain_warm = [0u8; 256];
+    let _ = receiver
+        .try_decap(&warmup_wire[..w0], &mut plain_warm)
+        .unwrap();
+    assert!(receiver.has_live_session(rx_idx));
+
+    let mut plain1 = [0u8; 256];
+    let mut plain3 = [0u8; 256];
+    let mut batch_res: [Result<DecapOutcome, DecapError>; 1] = [Err(DecapError::MalformedHeader)];
+
+    let (ok_all, allocs) = crate::test_alloc::count_allocs(|| {
+        let bucket = receiver.sessions_by_local_index.load_bucket(rx_idx);
+        let hit = bucket.get(rx_idx).is_some();
+        drop(bucket);
+        let live = receiver.has_live_session(rx_idx);
+        let d1 = receiver.try_decap(&wire1[..w1], &mut plain1).is_ok();
+        let d2 = receiver.try_decap_in_place(&mut wire2[..w2]).is_ok();
+        let recs: [&[u8]; 1] = [&wire3[..w3]];
+        let mut outs: [&mut [u8]; 1] = [&mut plain3];
+        let n = receiver.try_decap_batch_into(&recs, &mut outs, &mut batch_res);
+        hit && live && d1 && d2 && n == 1 && batch_res[0].is_ok()
+    });
+    assert!(ok_all, "all warm RX demux/decap fast paths must succeed");
+    assert_eq!(
+        allocs, 0,
+        "warm RX demux/decap fast paths must perform zero heap allocations"
+    );
+}
+
+/// #19783: exercise single-key `remove_locked` hysteresis shrink (`64 -> 32 -> 16`),
+/// existing-key `insert_locked` replacement, and zero/one/multi-item
+/// `remove_batch_locked` paths directly on `DemuxTable`.
+#[test]
+fn demux_table_single_remove_shrink_and_replace_19783() {
+    use super::super::demux::DemuxTable;
+    use super::super::session::SessionRole;
+
+    let table = DemuxTable::new();
+    let k_s = [0x11u8; 32];
+    let k_r = [0x22u8; 32];
+    let peer_pk = [0x33u8; 32];
+
+    let mk = |idx: u32, peer_idx: u32| {
+        Arc::new(WgSession::new_from_raw_keys(
+            &k_s,
+            &k_r,
+            idx,
+            peer_idx,
+            peer_pk,
+            SessionRole::Initiator,
+            1_000,
+        ))
+    };
+
+    // Insert 33 entries -> directory grows 16 -> 32 -> 64 shards.
+    for i in 1..=33u32 {
+        table.insert_locked(i, mk(i, i + 100));
+    }
+    let (_, _, _, shards_64) = table.stats_for_test();
+    assert_eq!(shards_64, 64);
+    assert_eq!(table.load().len(), 33);
+
+    // Existing-key replacement via `insert_locked` updates the entry in place
+    // without growing `len` or perturbing sibling entries.
+    let replacement = mk(7, 9_999);
+    let replacement_ptr = Arc::as_ptr(&replacement);
+    table.insert_locked(7, replacement);
+    assert_eq!(table.load().len(), 33);
+    let got = table.load_bucket(7);
+    assert_eq!(Arc::as_ptr(got.get(7).unwrap()), replacement_ptr);
+    drop(got);
+
+    // 0-item and 1-item `remove_batch_locked` fast paths + missing key.
+    assert_eq!(table.remove_batch_locked(std::iter::empty()), 0);
+    assert_eq!(table.remove_batch_locked([999_999u32]), 0);
+    assert_eq!(table.remove_batch_locked([33u32]), 1);
+    assert_eq!(table.load().len(), 32);
+
+    // Non-shrinking multi-item `remove_batch_locked` (32 -> 28 > 64 / 8).
+    assert_eq!(table.remove_batch_locked([29, 30, 31, 32, 888_888]), 4);
+    assert_eq!(table.load().len(), 28);
+    assert_eq!(table.stats_for_test().3, 64);
+
+    // Single-key `remove_locked` down to len == 8 (8 * 8 <= 64) must trigger
+    // hysteresis shrink 64 -> 32 via the `remove_locked` skip path.
+    for i in 9..=28u32 {
+        assert!(table.remove_locked(i));
+    }
+    assert_eq!(table.load().len(), 8);
+    assert_eq!(
+        table.stats_for_test().3,
+        32,
+        "single-key remove_locked must shrink 64 -> 32 at len == 8"
+    );
+    assert!(!table.contains_key(9));
+    for i in 1..=8u32 {
+        assert!(
+            table.contains_key(i),
+            "surviving key {i} must remain present"
+        );
+    }
+
+    // Continue single-key `remove_locked` down to len == 4 (4 * 8 <= 32) -> 16.
+    for i in 5..=8u32 {
+        assert!(table.remove_locked(i));
+    }
+    assert_eq!(table.load().len(), 4);
+    assert_eq!(
+        table.stats_for_test().3,
+        16,
+        "single-key remove_locked must shrink 32 -> 16 at len == 4"
+    );
+    for i in 1..=4u32 {
+        assert!(table.contains_key(i));
+    }
+}
+
+/// #19783: two-scale (P=128 vs P=1024) convergence, slot-full rekey turnover,
+/// and peer-removal drain must scale linearly (O(1) amortized copies per
+/// install and eviction) rather than cloning the entire demux table on each
+/// transition.
 #[test]
 fn demux_table_scaling_subquadratic_19783() {
     use super::super::session::SessionRole;
 
     let (local_priv, _) = keypair();
-    const PEERS: usize = 1024;
-    let mut configs = Vec::with_capacity(PEERS);
-    let mut pubkeys = Vec::with_capacity(PEERS);
-    for i in 0..PEERS {
-        let mut pk = [0u8; 32];
-        pk[0] = 0x55;
-        pk[1..5].copy_from_slice(&(i as u32 + 1).to_le_bytes());
-        pk[31] = 0x22;
-        pubkeys.push(pk);
-        configs.push(WgPeerConfig {
-            pubkey: pk,
-            endpoint: None,
-            endpoint_host: None,
-            persistent_keepalive: 0,
-            allowed_ips: vec![
-                format!("10.{}.{}.0/24", (i >> 8) & 0xff, i & 0xff)
-                    .parse()
-                    .unwrap(),
-            ],
-            preshared_key: [0u8; 32].into(),
-        });
-    }
-
-    let engine = WgEngine::new(WgEngineConfig {
-        local_private_key: local_priv.into(),
-        listen_port: 51820,
-        peers: configs,
-    });
     let k_send = [0x11u8; 32];
     let k_recv = [0x22u8; 32];
 
-    // Phase 1: 1024-peer fresh convergence (1024 installs).
-    // Flat CoW FxHashMap copied P*(P-1)/2 = 523,776 entries here.
-    engine.sessions_by_local_index.reset_stats_for_test();
-    for (i, pk) in pubkeys.iter().enumerate() {
-        let idx = 0x1000_0000u32 + i as u32;
-        engine
-            .install_raw_session(pk, &k_send, &k_recv, idx, idx + 1, SessionRole::Initiator)
-            .expect("initial install must succeed");
-    }
-    let (conv_copied, _conv_writes, conv_resizes, conv_shards) =
-        engine.sessions_by_local_index.stats_for_test();
+    let build_and_converge = |peer_count: usize| -> (WgEngine, Vec<[u8; 32]>, u64, u64, usize) {
+        let mut configs = Vec::with_capacity(peer_count);
+        let mut pubkeys = Vec::with_capacity(peer_count);
+        for i in 0..peer_count {
+            let mut pk = [0u8; 32];
+            pk[0] = 0x55;
+            pk[1..5].copy_from_slice(&(i as u32 + 1).to_le_bytes());
+            pk[31] = 0x22;
+            pubkeys.push(pk);
+            configs.push(WgPeerConfig {
+                pubkey: pk,
+                endpoint: None,
+                endpoint_host: None,
+                persistent_keepalive: 0,
+                allowed_ips: vec![
+                    format!("10.{}.{}.0/24", (i >> 8) & 0xff, i & 0xff)
+                        .parse()
+                        .unwrap(),
+                ],
+                preshared_key: [0u8; 32].into(),
+            });
+        }
+        let engine = WgEngine::new(WgEngineConfig {
+            local_private_key: local_priv.into(),
+            listen_port: 51820,
+            peers: configs,
+        });
+        engine.sessions_by_local_index.reset_stats_for_test();
+        for (i, pk) in pubkeys.iter().enumerate() {
+            let idx = 0x1000_0000u32 + i as u32;
+            engine
+                .install_raw_session(pk, &k_send, &k_recv, idx, idx + 1, SessionRole::Initiator)
+                .expect("initial install must succeed");
+        }
+        let (copied, _writes, resizes, shards) = engine.sessions_by_local_index.stats_for_test();
+        (engine, pubkeys, copied, resizes, shards)
+    };
+
+    // Two-scale convergence check: P=128 vs P=1024 (8x peer inventory).
+    // Flat CoW FxHashMap scales 64x (8,128 -> 523,776 copies); sharded
+    // DemuxTable scales linearly (~1.7 copies/peer at both scales).
+    const SMALL_PEERS: usize = 128;
+    const PEERS: usize = 1024;
+    let (_small_engine, _small_pks, small_copied, small_resizes, small_shards) =
+        build_and_converge(SMALL_PEERS);
+    assert!(
+        small_copied < (SMALL_PEERS as u64) * 4,
+        "128-peer convergence must copy O(P) entries (< 512), copied {small_copied}"
+    );
+    assert!(small_resizes > 0 && small_shards >= SMALL_PEERS);
+
+    let (engine, pubkeys, conv_copied, conv_resizes, conv_shards) = build_and_converge(PEERS);
     assert!(
         conv_copied < (PEERS as u64) * 4,
         "1024-peer convergence must copy O(P) entries (< 4096), copied {conv_copied}"
+    );
+    let per_peer_small = small_copied as f64 / SMALL_PEERS as f64;
+    let per_peer_large = conv_copied as f64 / PEERS as f64;
+    assert!(
+        per_peer_large <= per_peer_small + 1.5,
+        "per-peer copy cost must stay O(1) across 8x scale (128: {per_peer_small:.2}, 1024: {per_peer_large:.2})"
     );
     assert!(
         conv_resizes > 0 && conv_shards >= PEERS,
@@ -3906,31 +4147,39 @@ fn demux_table_scaling_subquadratic_19783() {
         assert!(engine.has_live_session(0x3000_0000u32 + i as u32));
     }
 
-    // Phase 3: drain all peers via reconcile and confirm directory shrinks cleanly.
+    // Phase 3: drain all peers via reconcile and confirm non-mutating empty
+    // directory swap with zero entry copies.
     engine.sessions_by_local_index.reset_stats_for_test();
     engine.reconcile_peers(&[]);
-    let (drain_copied, _drain_writes, _drain_resizes, post_drain_shards) =
+    let (drain_copied, _drain_writes, drain_resizes, post_drain_shards) =
         engine.sessions_by_local_index.stats_for_test();
     assert!(engine.sessions_by_local_index.load().is_empty());
     assert_eq!(
         post_drain_shards, 16,
         "directory must shrink back to MIN_SHARDS after draining all peers"
     );
-    assert!(
-        drain_copied < (PEERS as u64) * 2,
-        "draining 2048 entries must stay linear, copied {drain_copied}"
+    assert_eq!(
+        drain_resizes, 1,
+        "draining all peers must publish one fresh empty directory without mutating the old one"
+    );
+    assert_eq!(
+        drain_copied, 0,
+        "draining all peers into an empty directory must copy 0 entries"
     );
 }
 
 /// #19783: lock-free readers on a stable anchor peer must never observe
 /// `UnknownSession` or failed decap while the demux directory dynamically
-/// grows (16 -> 512 shards), rotates peer slots, and shrinks back (512 -> 16).
+/// grows (16 -> 1024 shards), rotates peer slots, and shrinks back (1024 -> 16).
 #[test]
 fn demux_table_concurrent_resize_and_rotation_19783() {
     use super::super::session::SessionRole;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier};
     use std::thread;
+
+    // #6157: serialize multi-thread concurrency stress tests against peer tests.
+    let _serial = wg_engine_test_serial();
 
     let (a_priv, a_pub) = keypair();
     let (b_priv, b_pub) = keypair();
@@ -4041,7 +4290,8 @@ fn demux_table_concurrent_resize_and_rotation_19783() {
     }
 
     start.wait();
-    // Grow from 16 -> 512 shards, rotate every churn peer twice, then shrink back to 16.
+    // Grow from 16 -> 1024 shards (601 live entries across 300 churn peers * 2
+    // slots + 1 anchor), rotate every churn peer twice, then shrink back to 16.
     for round in 0..3u32 {
         for (i, pk) in churn_pubkeys.iter().enumerate() {
             let idx = 0x5000_0000u32 + (round << 16) + i as u32;
@@ -4050,7 +4300,17 @@ fn demux_table_concurrent_resize_and_rotation_19783() {
                 .expect("churn install must succeed");
         }
     }
+    let (_, _, _, peak_shards) = receiver.sessions_by_local_index.stats_for_test();
+    assert_eq!(
+        peak_shards, 1024,
+        "300 churn peers * 2 live slots + 1 anchor must grow directory to 1024 shards"
+    );
     receiver.reconcile_peers(&churn_configs[..1]);
+    let (_, _, _, post_shrink_shards) = receiver.sessions_by_local_index.stats_for_test();
+    assert_eq!(
+        post_shrink_shards, 16,
+        "removing all 300 churn peers must shrink directory back to 16 shards"
+    );
     stop.store(true, Ordering::Relaxed);
     let total_ok: u64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
     assert!(
