@@ -95,17 +95,18 @@ spec:
                   exit 1
                 fi
                 case "$KUBERNETES_SERVICE_HOST" in
-                  *:*) api_host="[$KUBERNETES_SERVICE_HOST]" ;;
-                  *)   api_host="$KUBERNETES_SERVICE_HOST" ;;
+                  \[*\]) api_host="$KUBERNETES_SERVICE_HOST" ;;
+                  *:*)   api_host="[$KUBERNETES_SERVICE_HOST]" ;;
+                  *)     api_host="$KUBERNETES_SERVICE_HOST" ;;
                 esac
                 api_url="https://${api_host}:${KUBERNETES_SERVICE_PORT_HTTPS:-443}/api/v1/nodes/${NODE_NAME}"
-                sa_token=$(cat "$SA_DIR/token")
                 if command -v curl >/dev/null 2>&1; then
-                  node_json=$(curl -fsS --cacert "$SA_DIR/ca.crt" \
-                    -H "Authorization: Bearer ${sa_token}" \
-                    "$api_url")
+                  # Pass Bearer token via curl stdin config (-K -) so it never
+                  # appears in /proc/<pid>/cmdline or process environment.
+                  node_json=$(printf 'header = "Authorization: Bearer %s"\n' "$(tr -d '\r\n' < "$SA_DIR/token")" | \
+                    curl -fsS --connect-timeout 5 --max-time 15 --cacert "$SA_DIR/ca.crt" -K - "$api_url")
                 elif command -v python3 >/dev/null 2>&1; then
-                  node_json=$(API_URL="$api_url" SA_CA="$SA_DIR/ca.crt" SA_TOKEN="$sa_token" python3 -c 'import os, ssl, urllib.request; req = urllib.request.Request(os.environ["API_URL"], headers={"Authorization": "Bearer " + os.environ["SA_TOKEN"]}); ctx = ssl.create_default_context(cafile=os.environ["SA_CA"]); print(urllib.request.urlopen(req, context=ctx, timeout=15).read().decode("utf-8"))')
+                  node_json=$(API_URL="$api_url" SA_CA="$SA_DIR/ca.crt" SA_TOKEN_FILE="$SA_DIR/token" python3 -c 'import os, ssl, urllib.request; tok = open(os.environ["SA_TOKEN_FILE"], "r", encoding="utf-8").read().strip(); req = urllib.request.Request(os.environ["API_URL"], headers={"Authorization": "Bearer " + tok}); ctx = ssl.create_default_context(cafile=os.environ["SA_CA"]); print(urllib.request.urlopen(req, context=ctx, timeout=15).read().decode("utf-8"))')
                 else
                   echo "FATAL: neither curl nor python3 is available to query node podCIDR" >&2
                   exit 1
@@ -113,7 +114,7 @@ spec:
                 if command -v python3 >/dev/null 2>&1; then
                   pod_cidr=$(printf '%s' "$node_json" | python3 -c 'import json, sys; spec = json.load(sys.stdin).get("spec") or {}; cidrs = spec.get("podCIDRs") or []; print(spec.get("podCIDR") or (cidrs[0] if cidrs else ""))')
                 elif command -v jq >/dev/null 2>&1; then
-                  pod_cidr=$(printf '%s' "$node_json" | jq -r '.spec.podCIDR // .spec.podCIDRs[0] // empty')
+                  pod_cidr=$(printf '%s' "$node_json" | jq -r '(.spec.podCIDR | select(. != null and . != "")) // .spec.podCIDRs[0] // empty')
                 else
                   pod_cidr=$(printf '%s' "$node_json" | tr -d '\n\r ' | sed -nE 's/.*"podCIDR":"([^"]+)".*/\1/p')
                 fi
@@ -129,9 +130,32 @@ spec:
                   exit 1
                   ;;
               esac
-              if ! printf '%s\n' "$pod_cidr" | grep -qE '^([0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}|[0-9a-fA-F:]+/[0-9]{1,3})$'; then
-                echo "FATAL: malformed node podCIDR '${pod_cidr}'" >&2
-                exit 1
+              if command -v python3 >/dev/null 2>&1; then
+                if ! python3 -c 'import ipaddress, sys; ipaddress.ip_network(sys.argv[1], strict=False)' "$pod_cidr" 2>/dev/null; then
+                  echo "FATAL: malformed node podCIDR '${pod_cidr}'" >&2
+                  exit 1
+                fi
+              else
+                cidr_ip=${pod_cidr%/*}
+                cidr_bits=${pod_cidr#*/}
+                if [ "$cidr_ip" = "$pod_cidr" ] || ! printf '%s\n' "$cidr_bits" | grep -qE '^[0-9]{1,3}$'; then
+                  echo "FATAL: malformed node podCIDR '${pod_cidr}'" >&2
+                  exit 1
+                fi
+                case "$cidr_ip" in
+                  *:*)
+                    if [ "$cidr_bits" -gt 128 ] || ! printf '%s\n' "$cidr_ip" | grep -qE '^[0-9a-fA-F:]+$'; then
+                      echo "FATAL: malformed IPv6 node podCIDR '${pod_cidr}'" >&2
+                      exit 1
+                    fi
+                    ;;
+                  *)
+                    if [ "$cidr_bits" -gt 32 ] || ! printf '%s\n' "$cidr_ip" | awk -F. 'NF==4 && $1+0==$1 && $2+0==$2 && $3+0==$3 && $4+0==$4 && $1>=0 && $1<=255 && $2>=0 && $2<=255 && $3>=0 && $3<=255 && $4>=0 && $4<=255 { ok=1 } END { exit !ok }'; then
+                      echo "FATAL: malformed IPv4 node podCIDR '${pod_cidr}'" >&2
+                      exit 1
+                    fi
+                    ;;
+                esac
               fi
 
               # Atomic binary replacement avoids ETXTBSY if kubelet is invoking xpf-cni.
