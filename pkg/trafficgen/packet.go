@@ -122,6 +122,36 @@ func MinFrameSize(family, proto byte, vlan uint16) int {
 	return min
 }
 
+// EffectiveIMIXSizes returns the 12-slot 7:4:1 IMIX schedule adjusted so every
+// bin meets MinFrameSize for the given family, protocol, and VLAN tag.
+func EffectiveIMIXSizes(family, proto byte, vlan uint16) []int {
+	min := MinFrameSize(family, proto, vlan)
+	out := make([]int, len(DefaultIMIXSizes))
+	for i, sz := range DefaultIMIXSizes {
+		if sz < min {
+			out[i] = min
+		} else {
+			out[i] = sz
+		}
+	}
+	return out
+}
+
+// UniqueEffectiveSizes returns the distinct effective frame sizes from sched in
+// first-seen order.
+func UniqueEffectiveSizes(sched []int) []int {
+	seen := make(map[int]struct{}, len(sched))
+	out := make([]int, 0, len(sched))
+	for _, sz := range sched {
+		if _, ok := seen[sz]; ok {
+			continue
+		}
+		seen[sz] = struct{}{}
+		out = append(out, sz)
+	}
+	return out
+}
+
 // buildTemplateV4 builds an Ethernet[+802.1Q] + IPv4 + L4 (UDP/TCP/ICMP/GRE)
 // frame template. Per-packet fields are stamped by stampPacketV4.
 func buildTemplateV4(proto byte, size int, dstMAC, srcMAC [6]byte, dstIP uint32, ttl byte, sport, dport, vlan uint16) []byte {

@@ -479,3 +479,63 @@ func TestIMIXDistributionWeights(t *testing.T) {
 		t.Fatalf("IMIX counts=%v want 64:70 576:40 1500:10", counts)
 	}
 }
+
+func TestGeneratorRejectsUndersizedFixedFramesAndReportsEffectiveIMIX(t *testing.T) {
+	badCases := []struct {
+		name   string
+		family byte
+		proto  byte
+		vlan   uint16
+		size   int
+	}{
+		{"tcp_64", 4, ProtoTCP, 0, 64},
+		{"tagged_udp_64", 4, ProtoUDP, 100, 64},
+		{"gre_64", 4, ProtoGRE, 0, 64},
+		{"ipv6_udp_64", 6, ProtoUDP, 0, 64},
+	}
+	for _, tc := range badCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			mem := NewMemBackend(16, FaultInjector{})
+			defer mem.Close()
+			gen := NewGenerator(GenConfig{
+				Family:     tc.family,
+				Proto:      tc.proto,
+				VLAN:       tc.vlan,
+				PacketSize: tc.size,
+				MaxPackets: 1,
+			}, mem)
+			if err := gen.Run(context.Background()); err == nil {
+				t.Fatalf("expected Generator.Run to reject undersized frame %d for %s", tc.size, tc.name)
+			}
+		})
+	}
+
+	// Effective IMIX for TCP must match actual transmitted lengths (76/576/1500).
+	mem := NewMemBackend(256, FaultInjector{})
+	defer mem.Close()
+	gen := NewGenerator(GenConfig{
+		IMIX:       true,
+		Proto:      ProtoTCP,
+		Flows:      4,
+		Batch:      12,
+		MaxPackets: 120,
+	}, mem)
+	sched, err := gen.EffectiveSizes()
+	if err != nil {
+		t.Fatalf("EffectiveSizes: %v", err)
+	}
+	if len(sched) != 12 || sched[0] != 76 || sched[7] != 576 || sched[11] != 1500 {
+		t.Fatalf("unexpected TCP IMIX schedule: %v", sched)
+	}
+	if err := gen.Run(context.Background()); err != nil {
+		t.Fatalf("gen.Run: %v", err)
+	}
+	counts := map[int]int{}
+	for mem.Recv(func(frame []byte, _ int64) {
+		counts[len(frame)]++
+	}) > 0 {
+	}
+	if counts[76] != 70 || counts[576] != 40 || counts[1500] != 10 {
+		t.Fatalf("TCP IMIX counts=%v want 76:70 576:40 1500:10", counts)
+	}
+}

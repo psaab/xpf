@@ -24,16 +24,17 @@ import (
 )
 
 type genReport struct {
-	Mode        string  `json:"mode"`
-	Backend     string  `json:"backend"`
-	Proto       string  `json:"proto"`
-	Size        string  `json:"size"`
-	Flows       int     `json:"flows"`
-	SentPackets uint64  `json:"sentPackets"`
-	SentBytes   uint64  `json:"sentBytes"`
-	Seconds     float64 `json:"seconds"`
-	AchievedPps float64 `json:"achievedPps"`
-	AchievedBps float64 `json:"achievedBps"`
+	Mode           string  `json:"mode"`
+	Backend        string  `json:"backend"`
+	Proto          string  `json:"proto"`
+	Size           string  `json:"size"`
+	EffectiveSizes []int   `json:"effectiveSizes,omitempty"`
+	Flows          int     `json:"flows"`
+	SentPackets    uint64  `json:"sentPackets"`
+	SentBytes      uint64  `json:"sentBytes"`
+	Seconds        float64 `json:"seconds"`
+	AchievedPps    float64 `json:"achievedPps"`
+	AchievedBps    float64 `json:"achievedBps"`
 }
 
 type sinkReport struct {
@@ -121,15 +122,30 @@ func parseMAC(s string) ([6]byte, error) {
 	return out, nil
 }
 
-func parseSizeFlag(raw string, imixFlag bool) (int, bool, string, error) {
+func parseSizeFlag(raw string, imixFlag bool, family, proto byte, vlan uint16) (int, bool, string, []int, error) {
+	minSz := trafficgen.MinFrameSize(family, proto, vlan)
 	if imixFlag || strings.EqualFold(strings.TrimSpace(raw), "imix") {
-		return 64, true, "imix", nil
+		sched := trafficgen.EffectiveIMIXSizes(family, proto, vlan)
+		uniq := trafficgen.UniqueEffectiveSizes(sched)
+		label := "imix"
+		if minSz > 64 {
+			parts := make([]string, len(uniq))
+			for i, sz := range uniq {
+				parts[i] = strconv.Itoa(sz)
+			}
+			label = fmt.Sprintf("imix(%s)", strings.Join(parts, "/"))
+		}
+		return minSz, true, label, uniq, nil
 	}
 	sz, err := strconv.Atoi(strings.TrimSpace(raw))
 	if err != nil || sz < 64 || sz > 9000 {
-		return 0, false, "", fmt.Errorf("invalid -size %q (want 64..9000 or imix)", raw)
+		return 0, false, "", nil, fmt.Errorf("invalid -size %q (want %d..9000 or imix)", raw, minSz)
 	}
-	return sz, false, strconv.Itoa(sz), nil
+	if sz < minSz {
+		return 0, false, "", nil, fmt.Errorf("invalid -size %d for %s (vlan %d): minimum valid frame size is %d bytes",
+			sz, trafficgen.ProtoName(proto), vlan, minSz)
+	}
+	return sz, false, strconv.Itoa(sz), []int{sz}, nil
 }
 
 func runGen(ctx context.Context, args []string, stdout io.Writer) error {
@@ -160,11 +176,11 @@ func runGen(ctx context.Context, args []string, stdout io.Writer) error {
 	if *vlan > 4095 {
 		return fmt.Errorf("invalid -vlan %d (want 0..4095)", *vlan)
 	}
-	pktSize, useIMIX, sizeLabel, err := parseSizeFlag(*sizeStr, *imix)
+	proto, err := trafficgen.ProtoNumber(*protoName)
 	if err != nil {
 		return err
 	}
-	proto, err := trafficgen.ProtoNumber(*protoName)
+	pktSize, useIMIX, sizeLabel, effectiveSizes, err := parseSizeFlag(*sizeStr, *imix, 4, proto, uint16(*vlan))
 	if err != nil {
 		return err
 	}
@@ -229,16 +245,17 @@ func runGen(ctx context.Context, args []string, stdout io.Writer) error {
 		secs = 1e-9
 	}
 	rep := genReport{
-		Mode:        "gen",
-		Backend:     *backend,
-		Proto:       trafficgen.ProtoName(proto),
-		Size:        sizeLabel,
-		Flows:       *flows,
-		SentPackets: gen.Sent(),
-		SentBytes:   gen.Bytes(),
-		Seconds:     secs,
-		AchievedPps: float64(gen.Sent()) / secs,
-		AchievedBps: float64(gen.Bytes()*8) / secs,
+		Mode:           "gen",
+		Backend:        *backend,
+		Proto:          trafficgen.ProtoName(proto),
+		Size:           sizeLabel,
+		EffectiveSizes: effectiveSizes,
+		Flows:          *flows,
+		SentPackets:    gen.Sent(),
+		SentBytes:      gen.Bytes(),
+		Seconds:        secs,
+		AchievedPps:    float64(gen.Sent()) / secs,
+		AchievedBps:    float64(gen.Bytes()*8) / secs,
 	}
 	return emitOutput(stdout, *jsonOut, rep, fmt.Sprintf(
 		"sent=%d bytes=%d secs=%.3f pps=%.0f mbps=%.2f\n",
@@ -305,11 +322,11 @@ func runLoopback(ctx context.Context, args []string, stdout io.Writer) error {
 	if *vlan > 4095 {
 		return fmt.Errorf("invalid -vlan %d (want 0..4095)", *vlan)
 	}
-	pktSize, useIMIX, sizeLabel, err := parseSizeFlag(*sizeStr, *imix)
+	proto, err := trafficgen.ProtoNumber(*protoName)
 	if err != nil {
 		return err
 	}
-	proto, err := trafficgen.ProtoNumber(*protoName)
+	pktSize, useIMIX, sizeLabel, effectiveSizes, err := parseSizeFlag(*sizeStr, *imix, 4, proto, uint16(*vlan))
 	if err != nil {
 		return err
 	}
@@ -377,16 +394,17 @@ func runLoopback(ctx context.Context, args []string, stdout io.Writer) error {
 
 	rep := loopbackReport{
 		Gen: genReport{
-			Mode:        "gen",
-			Backend:     *backend,
-			Proto:       trafficgen.ProtoName(proto),
-			Size:        sizeLabel,
-			Flows:       *flows,
-			SentPackets: gen.Sent(),
-			SentBytes:   gen.Bytes(),
-			Seconds:     secs,
-			AchievedPps: float64(gen.Sent()) / secs,
-			AchievedBps: float64(gen.Bytes()*8) / secs,
+			Mode:           "gen",
+			Backend:        *backend,
+			Proto:          trafficgen.ProtoName(proto),
+			Size:           sizeLabel,
+			EffectiveSizes: effectiveSizes,
+			Flows:          *flows,
+			SentPackets:    gen.Sent(),
+			SentBytes:      gen.Bytes(),
+			Seconds:        secs,
+			AchievedPps:    float64(gen.Sent()) / secs,
+			AchievedBps:    float64(gen.Bytes()*8) / secs,
 		},
 		Sink: buildSinkReport(*backend, sink),
 	}

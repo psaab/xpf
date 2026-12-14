@@ -79,7 +79,7 @@ func NewGenerator(cfg GenConfig, tx TxBackend) *Generator {
 		cfg.SrcIP = 0x0a000001 // 10.0.0.1
 	}
 	if cfg.PacketSize <= 0 {
-		cfg.PacketSize = 64
+		cfg.PacketSize = MinFrameSize(cfg.Family, cfg.Proto, cfg.VLAN)
 	}
 	return &Generator{cfg: cfg, tx: tx}
 }
@@ -87,14 +87,31 @@ func NewGenerator(cfg GenConfig, tx TxBackend) *Generator {
 func (g *Generator) Sent() uint64  { return atomic.LoadUint64(&g.sent) }
 func (g *Generator) Bytes() uint64 { return atomic.LoadUint64(&g.bytes) }
 
-func (g *Generator) sizeSchedule() []int {
-	if len(g.cfg.Sizes) > 0 {
-		return g.cfg.Sizes
+// EffectiveSizes validates and returns the exact constructed frame size
+// schedule for this generator configuration. Fixed or custom sizes below
+// MinFrameSize are rejected; IMIX raises undersized bins to MinFrameSize.
+func (g *Generator) EffectiveSizes() ([]int, error) {
+	c := g.cfg
+	minSz := MinFrameSize(c.Family, c.Proto, c.VLAN)
+	if len(c.Sizes) > 0 {
+		out := make([]int, len(c.Sizes))
+		for i, sz := range c.Sizes {
+			if sz < minSz {
+				return nil, fmt.Errorf("trafficgen: frame size %d is below minimum %d for ipv%d/%s (vlan %d)",
+					sz, minSz, c.Family, ProtoName(c.Proto), c.VLAN)
+			}
+			out[i] = sz
+		}
+		return out, nil
 	}
-	if g.cfg.IMIX {
-		return DefaultIMIXSizes
+	if c.IMIX {
+		return EffectiveIMIXSizes(c.Family, c.Proto, c.VLAN), nil
 	}
-	return []int{g.cfg.PacketSize}
+	if c.PacketSize < minSz {
+		return nil, fmt.Errorf("trafficgen: frame size %d is below minimum %d for ipv%d/%s (vlan %d)",
+			c.PacketSize, minSz, c.Family, ProtoName(c.Proto), c.VLAN)
+	}
+	return []int{c.PacketSize}, nil
 }
 
 // Run transmits until Duration elapses, MaxPackets are sent, ctx is cancelled,
@@ -115,7 +132,10 @@ func (g *Generator) Run(ctx context.Context) error {
 		return fmt.Errorf("trafficgen: invalid VLAN ID %d (want 0..4095)", c.VLAN)
 	}
 
-	sched := g.sizeSchedule()
+	sched, err := g.EffectiveSizes()
+	if err != nil {
+		return err
+	}
 	tmpls := make([][]byte, len(sched))
 	maxLen := 0
 	for i, sz := range sched {
