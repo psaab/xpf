@@ -31,6 +31,10 @@ const (
 	// stunProbeTTL bounds how long a pending STUN transaction ID stays valid.
 	stunProbeTTL = 30 * time.Second
 
+	// discoEndpointTTL bounds how long an authenticated DISCO-learned roaming
+	// endpoint overrides a stale coordinator-advertised endpoint (#19621).
+	discoEndpointTTL = 2 * time.Minute
+
 	// stopDeregisterTimeout bounds control-plane deregistration during shutdown.
 	stopDeregisterTimeout = 3 * time.Second
 )
@@ -64,6 +68,12 @@ type pendingStandbyCleanup struct {
 	nodePub        Key
 	withdrawRoutes bool
 	deregister     bool
+}
+
+type learnedEndpoint struct {
+	ep          netip.AddrPort
+	learnedAt   time.Time
+	mapBaseline netip.AddrPort
 }
 
 // Controller manages native Tailscale node coordination, HA standby gating,
@@ -107,9 +117,11 @@ type Controller struct {
 	pendingSTUN     map[[12]byte]time.Time
 	reflexiveAddr   netip.AddrPort
 
-	selfIPs        []netip.Addr
-	peers          []PeerInfo
-	acceptedRoutes []netip.Prefix
+	selfIPs          []netip.Addr
+	peers            []PeerInfo
+	learnedEndpoints map[string]learnedEndpoint
+	mapEndpoints     map[string]netip.AddrPort
+	acceptedRoutes   []netip.Prefix
 	advertised     []netip.Prefix
 	lastDPStatus   *dpuserspace.TailscaleStatusWire
 	lastErr        string
@@ -147,8 +159,10 @@ func WithDiscoSender(fn DiscoSender) ControllerOption {
 // NewController constructs a native Tailscale controller.
 func NewController(opts ...ControllerOption) *Controller {
 	c := &Controller{
-		nowFn:       time.Now,
-		pendingSTUN: make(map[[12]byte]time.Time),
+		nowFn:            time.Now,
+		pendingSTUN:      make(map[[12]byte]time.Time),
+		learnedEndpoints: make(map[string]learnedEndpoint),
+		mapEndpoints:     make(map[string]netip.AddrPort),
 		controlNewFn: func(loginServer string) ControlClient {
 			return NewHTTPControlClient(loginServer)
 		},
@@ -386,6 +400,8 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 		c.acceptedRoutes = nil
 		c.selfIPs = nil
 		c.peers = nil
+		clear(c.learnedEndpoints)
+		clear(c.mapEndpoints)
 		clear(c.lastAuthKeyHash[:])
 		if c.haGen == curHAGen {
 			if (needWithdraw || needDeregister) && cleanupCtrl != nil && !cleanupPub.IsZero() {
@@ -545,7 +561,7 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 	}
 	c.mu.Unlock()
 
-	return c.applyMapOp(nextCfg, mapResp)
+	return c.applyMapOp(nextCfg, mapResp, true)
 }
 
 // SyncMap polls the control plane for peer/route updates and syncs them into
@@ -570,7 +586,7 @@ func (c *Controller) SyncMap(ctx context.Context) error {
 		c.recordError(err)
 		return err
 	}
-	return c.applyMapOp(cfg, mapResp)
+	return c.applyMapOp(cfg, mapResp, true)
 }
 
 // DrainAndProcessPunts drains punted DISCO/STUN/handshake frames from userspace-dp,
@@ -642,7 +658,7 @@ func (c *Controller) DrainAndProcessPunts(max uint32) (int, error) {
 			_ = c.applyMapOp(curCfg, &MapResponse{
 				Self:  PeerInfo{TailnetIPs: selfIPs},
 				Peers: peers,
-			})
+			}, false)
 		}
 		c.opMu.Unlock()
 	}
@@ -834,6 +850,8 @@ func (c *Controller) stopOp(ctx context.Context) error {
 	c.control = nil
 	c.controlServerURL = ""
 	c.peers = nil
+	clear(c.learnedEndpoints)
+	clear(c.mapEndpoints)
 	c.selfIPs = nil
 	c.advertised = nil
 	c.acceptedRoutes = nil
@@ -976,29 +994,63 @@ func (c *Controller) Status() Status {
 	return st
 }
 
-func (c *Controller) applyMapOp(cfg *config.TailscaleConfig, m *MapResponse) error {
+func (c *Controller) applyMapOp(cfg *config.TailscaleConfig, m *MapResponse, fromExternalMap bool) error {
 	if m == nil {
 		return nil
 	}
 	accepted := computeAcceptedRoutes(cfg, m.Peers)
+	now := c.nowFn()
 
 	c.mu.Lock()
 	dp := c.dp
 	routes := c.routes
-
-	// Preserve any authenticated DISCO-learned active endpoints across map refreshes.
-	prevActive := make(map[string]netip.AddrPort, len(c.peers))
-	for _, old := range c.peers {
-		if old.ActiveEndpoint.IsValid() {
-			prevActive[old.PublicKeyHex] = old.ActiveEndpoint
-		}
+	if c.learnedEndpoints == nil {
+		c.learnedEndpoints = make(map[string]learnedEndpoint)
 	}
+	if c.mapEndpoints == nil {
+		c.mapEndpoints = make(map[string]netip.AddrPort)
+	}
+
+	// Preserve authenticated DISCO-learned roaming endpoints across stale map
+	// refreshes until discoEndpointTTL expires or the coordinator publishes a
+	// newer authoritative endpoint different from the pre-roam baseline (#19621).
 	mergedPeers := make([]PeerInfo, len(m.Peers))
 	copy(mergedPeers, m.Peers)
+	present := make(map[string]struct{}, len(mergedPeers))
 	for i := range mergedPeers {
-		if !mergedPeers[i].ActiveEndpoint.IsValid() {
-			if ep, ok := prevActive[mergedPeers[i].PublicKeyHex]; ok {
-				mergedPeers[i].ActiveEndpoint = ep
+		pub := mergedPeers[i].PublicKeyHex
+		present[pub] = struct{}{}
+		mapEP := mergedPeers[i].ActiveEndpoint
+		if !mapEP.IsValid() && len(mergedPeers[i].Endpoints) > 0 {
+			mapEP = mergedPeers[i].Endpoints[0]
+		}
+		if fromExternalMap {
+			if mapEP.IsValid() {
+				c.mapEndpoints[pub] = mapEP
+			} else {
+				delete(c.mapEndpoints, pub)
+			}
+		}
+		if le, ok := c.learnedEndpoints[pub]; ok {
+			if now.Sub(le.learnedAt) > discoEndpointTTL {
+				delete(c.learnedEndpoints, pub)
+			} else if fromExternalMap && mapEP.IsValid() && mapEP != le.mapBaseline && mapEP != le.ep {
+				// Coordinator published a newer authoritative endpoint.
+				delete(c.learnedEndpoints, pub)
+			} else {
+				mergedPeers[i].ActiveEndpoint = le.ep
+			}
+		}
+	}
+	for pub := range c.learnedEndpoints {
+		if _, ok := present[pub]; !ok {
+			delete(c.learnedEndpoints, pub)
+		}
+	}
+	if fromExternalMap {
+		for pub := range c.mapEndpoints {
+			if _, ok := present[pub]; !ok {
+				delete(c.mapEndpoints, pub)
 			}
 		}
 	}
@@ -1103,14 +1155,32 @@ func (c *Controller) processAuthenticatedDisco(from netip.AddrPort, raw []byte, 
 		return false, nil
 	}
 
+	now := c.nowFn()
 	c.mu.Lock()
+	if c.learnedEndpoints == nil {
+		c.learnedEndpoints = make(map[string]learnedEndpoint)
+	}
 	for i := range c.peers {
 		if c.peers[i].DiscoKeyHex == senderHex {
+			pub := c.peers[i].PublicKeyHex
+			baseline := c.mapEndpoints[pub]
+			if !baseline.IsValid() {
+				if c.peers[i].ActiveEndpoint.IsValid() {
+					baseline = c.peers[i].ActiveEndpoint
+				} else if len(c.peers[i].Endpoints) > 0 {
+					baseline = c.peers[i].Endpoints[0]
+				}
+			}
+			c.learnedEndpoints[pub] = learnedEndpoint{
+				ep:          from,
+				learnedAt:   now,
+				mapBaseline: baseline,
+			}
 			if c.peers[i].ActiveEndpoint != from {
 				c.peers[i].ActiveEndpoint = from
 				updated = true
 			}
-			c.peers[i].LastSeen = c.nowFn().UTC()
+			c.peers[i].LastSeen = now.UTC()
 			c.discoResponses++
 			break
 		}

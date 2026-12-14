@@ -2,15 +2,18 @@ package tailscale
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/psaab/xpf/pkg/config"
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
@@ -195,6 +198,135 @@ func TestDemotionFailedRouteWithdrawalRetriesAndPromotionCancelsStale19625(t *te
 	}
 	if len(mActive.Peers) != 1 || len(mActive.Peers[0].AdvertisedRoutes) != 1 {
 		t.Fatalf("promoted node routes must stay advertised, got %+v", mActive.Peers)
+	}
+}
+
+func TestDiscoLearnedRoamingEndpointSurvivesStaleMapRefreshAndExpires19621(t *testing.T) {
+	ctx := context.Background()
+	srv := NewLocalControlServer("")
+	defer srv.Close()
+
+	_, peerPub, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerDiscoPriv, peerDiscoPub, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	epA := netip.MustParseAddrPort("198.51.100.10:41641")
+	epB := netip.MustParseAddrPort("198.51.100.20:49999")
+	epC := netip.MustParseAddrPort("198.51.100.30:41641")
+
+	peerClient := NewHTTPControlClient(srv.URL())
+	if _, err := peerClient.Register(ctx, RegisterRequest{
+		Hostname:     "roaming-peer",
+		PublicKeyHex: peerPub.Hex(),
+		DiscoKeyHex:  peerDiscoPub.Hex(),
+		Ephemeral:    true,
+		Endpoints:    []netip.AddrPort{epA},
+	}); err != nil {
+		t.Fatalf("peer register A: %v", err)
+	}
+
+	now := time.Date(2026, 12, 14, 20, 0, 0, 0, time.UTC)
+	dp := &fakeDataplane{}
+	ctrl := NewController(WithDataplane(dp))
+	ctrl.nowFn = func() time.Time { return now }
+
+	cfg := &config.TailscaleConfig{
+		Interface:   "ts0",
+		Hostname:    "gw-roam",
+		LoginServer: srv.URL(),
+		Ephemeral:   true,
+		ListenPort:  41641,
+	}
+	if err := ctrl.Reconcile(ctx, cfg, true); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+
+	// Learn roaming endpoint B via authenticated DISCO ping.
+	_, localDiscoPub := ctrl.IdentityKeys()
+	shared, err := DeriveSharedSecret(peerDiscoPriv, localDiscoPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tx [12]byte
+	tx[0] = 0x42
+	discoWire, err := MarshalDiscoPacket(peerDiscoPub, shared, DiscoMsgPing, tx, epB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dp.mu.Lock()
+	dp.punted = append(dp.punted, dpuserspace.TailscalePuntPacketWire{
+		Interface:  "ts0",
+		SrcIP:      epB.Addr().String(),
+		SrcPort:    epB.Port(),
+		DstIP:      "203.0.113.10",
+		DstPort:    41641,
+		Kind:       "disco",
+		PayloadHex: hex.EncodeToString(discoWire),
+	})
+	dp.mu.Unlock()
+	if _, err := ctrl.DrainAndProcessPunts(16); err != nil {
+		t.Fatalf("DrainAndProcessPunts: %v", err)
+	}
+
+	// Apply stale coordinator map (still advertising A) TWICE -> must preserve B!
+	for i := range 2 {
+		if err := ctrl.SyncMap(ctx); err != nil {
+			t.Fatalf("SyncMap %d: %v", i, err)
+		}
+		if got := ctrl.Status().Peers[0].Endpoint; got != epB.String() {
+			t.Fatalf("SyncMap %d reverted DISCO roaming endpoint to %q, want %q", i, got, epB.String())
+		}
+		lastSync := dp.peerSyncs[len(dp.peerSyncs)-1]
+		if got := lastSync.Peers[0].Endpoint; got != epB.String() {
+			t.Fatalf("helper sync %d reverted endpoint to %q, want %q", i, got, epB.String())
+		}
+	}
+
+	// Coordinator publishes brand-new authoritative endpoint C -> must adopt C!
+	if _, err := peerClient.Register(ctx, RegisterRequest{
+		Hostname:     "roaming-peer",
+		PublicKeyHex: peerPub.Hex(),
+		DiscoKeyHex:  peerDiscoPub.Hex(),
+		Ephemeral:    true,
+		Endpoints:    []netip.AddrPort{epC},
+	}); err != nil {
+		t.Fatalf("peer register C: %v", err)
+	}
+	if err := ctrl.SyncMap(ctx); err != nil {
+		t.Fatalf("SyncMap authoritative C: %v", err)
+	}
+	if got := ctrl.Status().Peers[0].Endpoint; got != epC.String() {
+		t.Fatalf("authoritative endpoint C not adopted: got %q, want %q", got, epC.String())
+	}
+
+	// Learn B again, then advance time past discoEndpointTTL -> must expire back to C!
+	dp.mu.Lock()
+	dp.punted = append(dp.punted, dpuserspace.TailscalePuntPacketWire{
+		Interface:  "ts0",
+		SrcIP:      epB.Addr().String(),
+		SrcPort:    epB.Port(),
+		DstIP:      "203.0.113.10",
+		DstPort:    41641,
+		Kind:       "disco",
+		PayloadHex: hex.EncodeToString(discoWire),
+	})
+	dp.mu.Unlock()
+	if _, err := ctrl.DrainAndProcessPunts(16); err != nil {
+		t.Fatalf("DrainAndProcessPunts 2: %v", err)
+	}
+	if got := ctrl.Status().Peers[0].Endpoint; got != epB.String() {
+		t.Fatalf("expected B before expiry, got %q", got)
+	}
+	now = now.Add(discoEndpointTTL + time.Second)
+	if err := ctrl.SyncMap(ctx); err != nil {
+		t.Fatalf("SyncMap after expiry: %v", err)
+	}
+	if got := ctrl.Status().Peers[0].Endpoint; got != epC.String() {
+		t.Fatalf("expected expired DISCO endpoint to revert to %q, got %q", epC.String(), got)
 	}
 }
 
