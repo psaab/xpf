@@ -1,38 +1,115 @@
-//! Noise IK handshake initiation, inbound consume/respond, rekey timer driver,
-//! and outer UDP control loop for native Tailscale termination (#19608 / SYS-18).
+//! Noise IK handshake initiation, inbound consume/respond, MAC2 cookie challenge,
+//! rekey timer driver, DERP-only handshake relay fallback, and dual-stack outer
+//! UDP control loop for native Tailscale termination (#19608 / SYS-18, #19619).
 //!
-//! Keeps the worker AF_XDP RX/TX fast paths strictly lock-free:
+//! Keeps the worker AF_XDP RX/TX fast paths strictly lock-free and allocation-free:
 //! - Worker TX calls `WgEngine::request_handshake` (relaxed atomic) on
-//!   `EncapError::NoSession` and pokes the control thread condvar.
-//! - Worker RX enqueues valid-length WireGuard type-1/2/3 handshake frames into
-//!   a bounded inbox and wakes the control thread.
-//! - The supervised control thread owns all Noise IK handshake crypto, rekey
-//!   timers (`expire_sessions` + `timer_pass_for_peer`), and outer UDP sends.
+//!   `EncapError::NoSession` and calls `notify_fast()` ONLY on the rate-limited
+//!   `true` edge.
+//! - Worker RX copies valid-length WireGuard type-1/2/3 handshake frames into a
+//!   pre-allocated fixed-slot inline ring via non-blocking `try_lock()` (zero
+//!   heap allocations, never blocks AF_XDP workers).
+//! - The supervised control thread owns all Noise IK handshake crypto, MAC2
+//!   under-load cookie challenges, rekey timers (`expire_sessions` +
+//!   `timer_pass_for_peer`), worker-observed roam endpoint adoption, and outer
+//!   dual-stack UDP sends (`SO_REUSEADDR` + `SO_REUSEPORT` + optional VRF
+//!   `SO_BINDTODEVICE`).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use rustc_hash::FxHashMap;
 
 use super::punt::{DiscoPriorityPuntQueue, TailscaleDatagramClass, classify_tailscale_payload};
-use super::TailscaleClaimConfig;
+use super::{TailscaleClaimConfig, TailscalePeerMeta};
 use crate::afxdp::wg::cookie::WG_MSG_COOKIE_LEN;
-use crate::afxdp::wg::engine::WgEngine;
+use crate::afxdp::wg::engine::{InitiationAction, WgEngine};
 use crate::afxdp::wg::session::{REKEY_ATTEMPT_TIME_NS, REKEY_TIMEOUT_NS};
 use crate::afxdp::wg::timers::KeepaliveKind;
 use crate::afxdp::wg::{
-    WG_DATA_HEADER_LEN, WG_MSG_INIT_LEN, WG_MSG_RESPONSE_LEN, WG_TYPE_COOKIE, WG_TYPE_INITIATION,
-    WG_TYPE_RESPONSE, POLY1305_TAG_LEN,
+    POLY1305_TAG_LEN, WG_DATA_HEADER_LEN, WG_MSG_INIT_LEN, WG_MSG_RESPONSE_LEN, WG_TYPE_COOKIE,
+    WG_TYPE_INITIATION, WG_TYPE_RESPONSE,
 };
 use crate::afxdp::{EpochArcSwap, HAGroupRuntime, monotonic_nanos};
 
 const MAX_INBOUND_HANDSHAKES: usize = 256;
+const MAX_HANDSHAKE_FRAME_BYTES: usize = 256;
+const MAX_INBOUND_DRAIN_PER_TICK: usize = 64;
 const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Control-thread bind identity: `(listen_port, transport_addr, transport_addr6, routing_instance)`.
+pub(super) type TailscaleBindKey = (u16, Option<Ipv4Addr>, Option<Ipv6Addr>, String);
+
+/// Fixed-size inline inbound handshake slot — zero per-packet heap allocations on RX.
+#[derive(Clone, Copy)]
+struct HandshakeInboxSlot {
+    from: SocketAddr,
+    len: u16,
+    data: [u8; MAX_HANDSHAKE_FRAME_BYTES],
+}
+
+impl Default for HandshakeInboxSlot {
+    fn default() -> Self {
+        Self {
+            from: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            len: 0,
+            data: [0u8; MAX_HANDSHAKE_FRAME_BYTES],
+        }
+    }
+}
+
+/// Pre-allocated fixed-capacity ring buffer of inbound handshake frames.
+struct HandshakeInboxRing {
+    slots: Box<[HandshakeInboxSlot]>,
+    head: usize,
+    len: usize,
+}
+
+impl HandshakeInboxRing {
+    fn new(cap: usize) -> Self {
+        Self {
+            slots: vec![HandshakeInboxSlot::default(); cap.max(1)].into_boxed_slice(),
+            head: 0,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push_back(&mut self, from: SocketAddr, msg: &[u8]) -> bool {
+        let cap = self.slots.len();
+        if self.len >= cap || msg.len() > MAX_HANDSHAKE_FRAME_BYTES {
+            return false;
+        }
+        let tail = (self.head + self.len) % cap;
+        let slot = &mut self.slots[tail];
+        slot.from = from;
+        slot.len = msg.len() as u16;
+        slot.data[..msg.len()].copy_from_slice(msg);
+        self.len += 1;
+        true
+    }
+
+    #[inline]
+    fn pop_front(&mut self) -> Option<HandshakeInboxSlot> {
+        if self.len == 0 {
+            return None;
+        }
+        let slot = self.slots[self.head];
+        self.head = (self.head + 1) % self.slots.len();
+        self.len -= 1;
+        Some(slot)
+    }
+
+    fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+}
 
 /// Per-peer active Noise IK handshake attempt window (5s retry pacing, 90s give-up).
 struct TailscaleHandshakeAttempt {
@@ -43,52 +120,79 @@ struct TailscaleHandshakeAttempt {
 
 /// Shared state between `TailscaleRuntime` and its supervised `tailscale-wg-ctrl` thread.
 pub(super) struct TailscaleHandshakeShared {
-    inbox: Mutex<VecDeque<(SocketAddr, Vec<u8>)>>,
+    inbox: Mutex<HandshakeInboxRing>,
     attempts: Mutex<FxHashMap<[u8; 32], TailscaleHandshakeAttempt>>,
-    wake_mu: Mutex<u64>,
+    wake_seq: AtomicU64,
+    wake_mu: Mutex<()>,
     wake_cv: Condvar,
-    /// When false (unit tests that want deterministic manual ticks), the
-    /// background UDP thread is not auto-spawned.
+    /// When false (unit tests that want deterministic manual ticks or avoid racing
+    /// on host wildcard `:41641`), the background UDP thread is not auto-spawned.
     auto_thread: AtomicBool,
 }
 
 impl TailscaleHandshakeShared {
     pub(super) fn new() -> Self {
         Self {
-            inbox: Mutex::new(VecDeque::with_capacity(32)),
+            inbox: Mutex::new(HandshakeInboxRing::new(MAX_INBOUND_HANDSHAKES)),
             attempts: Mutex::new(FxHashMap::default()),
-            wake_mu: Mutex::new(0),
+            wake_seq: AtomicU64::new(0),
+            wake_mu: Mutex::new(()),
             wake_cv: Condvar::new(),
-            auto_thread: AtomicBool::new(true),
+            // Default false under unit tests so tests never race on wildcard `:41641`;
+            // real-UDP tests opt in explicitly via `set_auto_thread(true)`.
+            auto_thread: AtomicBool::new(!cfg!(test)),
         }
     }
 
+    /// Slow-path blocking wake (claim/sync/stop).
     pub(super) fn notify(&self) {
-        let mut seq = self.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
-        *seq = seq.wrapping_add(1);
+        self.wake_seq.fetch_add(1, Ordering::Release);
+        let _guard = self.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.wake_cv.notify_all();
     }
 
+    /// Lock-free / non-blocking wake for AF_XDP RX/TX workers (#19608).
+    /// Increments `wake_seq` atomically first; if `wake_mu` is currently held by
+    /// the control thread about to sleep, the control thread observes the updated
+    /// `wake_seq` before entering `wait_timeout` and never misses the wakeup.
+    #[inline]
+    pub(super) fn notify_fast(&self) {
+        self.wake_seq.fetch_add(1, Ordering::Release);
+        if let Ok(_guard) = self.wake_mu.try_lock() {
+            self.wake_cv.notify_all();
+        }
+    }
+
+    /// Enqueue an inbound handshake frame into the pre-allocated inline ring
+    /// without heap allocation or blocking on `inbox` (#19608).
+    #[inline]
     pub(super) fn enqueue_inbound(&self, from: SocketAddr, msg: &[u8]) -> bool {
-        let mut q = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
-        if q.len() >= MAX_INBOUND_HANDSHAKES {
+        let Ok(mut ring) = self.inbox.try_lock() else {
+            return false;
+        };
+        if !ring.push_back(from, msg) {
             return false;
         }
-        q.push_back((from, msg.to_vec()));
-        drop(q);
-        self.notify();
+        drop(ring);
+        self.notify_fast();
         true
     }
 
     pub(super) fn clear(&self) {
-        self.inbox
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.inbox.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.attempts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_auto_thread(&self, enabled: bool) {
+        self.auto_thread.store(enabled, Ordering::Release);
+    }
+
+    pub(super) fn auto_thread_enabled(&self) -> bool {
+        self.auto_thread.load(Ordering::Acquire)
     }
 }
 
@@ -96,7 +200,13 @@ impl TailscaleHandshakeShared {
 pub(super) struct TailscaleControlThreadHandle {
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
-    bind_key: (u16, Option<Ipv4Addr>, Option<Ipv6Addr>),
+    bind_key: TailscaleBindKey,
+}
+
+impl TailscaleControlThreadHandle {
+    pub(super) fn matches_bind(&self, key: &TailscaleBindKey) -> bool {
+        self.bind_key == *key && self.join.is_some()
+    }
 }
 
 /// Returns true iff `payload` is a valid-length WireGuard type-1 initiation (148 B),
@@ -115,38 +225,54 @@ pub(super) fn is_valid_wg_handshake_frame(payload: &[u8]) -> bool {
 }
 
 /// Process one inbound WireGuard Noise IK handshake/cookie datagram against `engine`
-/// and return any immediate wire replies (`msg2` response or post-`msg2` confirmation
-/// keepalive) to transmit back to `from`.
-pub(super) fn process_inbound_handshake_msg(
+/// (including MAC2 cookie challenges under load) and return immediate wire replies
+/// `(peer_pubkey_opt, dst, payload)` to transmit back to `from`.
+fn process_inbound_handshake_inner(
     engine: &WgEngine,
-    from: SocketAddr,
+    from: Option<SocketAddr>,
     msg: &[u8],
     now_ns: u64,
-) -> Vec<(SocketAddr, Vec<u8>)> {
+) -> Vec<(Option<[u8; 32]>, Option<SocketAddr>, Vec<u8>)> {
     if !is_valid_wg_handshake_frame(msg) {
         return Vec::new();
     }
     let mut out = Vec::new();
+    let cookie_addr = from.unwrap_or(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
     match msg[0] {
         WG_TYPE_INITIATION => {
-            let mut resp_buf = [0u8; WG_MSG_RESPONSE_LEN];
-            if let Ok((peer_pubkey, _local_index)) =
-                engine.consume_initiation_create_response(msg, &mut resp_buf)
-            {
-                engine.adopt_live_endpoint(&peer_pubkey, from);
-                out.push((from, resp_buf.to_vec()));
+            let mut cookie_buf = [0u8; WG_MSG_COOKIE_LEN];
+            match engine.classify_initiation(msg, cookie_addr, &mut cookie_buf, now_ns) {
+                InitiationAction::Process => {
+                    let mut resp_buf = [0u8; WG_MSG_RESPONSE_LEN];
+                    if let Ok((peer_pubkey, _local_index)) =
+                        engine.consume_initiation_create_response(msg, &mut resp_buf)
+                    {
+                        engine.note_handshake_sent(&peer_pubkey, now_ns);
+                        if let Some(ep) = from.filter(|a| !a.ip().is_unspecified() && a.port() > 0)
+                        {
+                            engine.adopt_live_endpoint(&peer_pubkey, ep);
+                        }
+                        out.push((Some(peer_pubkey), from, resp_buf.to_vec()));
+                    }
+                }
+                InitiationAction::SendCookie(len) => {
+                    out.push((None, from, cookie_buf[..len].to_vec()));
+                }
+                InitiationAction::Drop => {}
             }
         }
         WG_TYPE_RESPONSE => {
             if let Ok((peer_pubkey, _local_index)) = engine.consume_response(msg) {
-                engine.adopt_live_endpoint(&peer_pubkey, from);
+                if let Some(ep) = from.filter(|a| !a.ip().is_unspecified() && a.port() > 0) {
+                    engine.adopt_live_endpoint(&peer_pubkey, ep);
+                }
                 // Immediately send a 32-byte encrypted WireGuard keepalive so the
                 // responder receives an authenticated transport frame and promotes
                 // its `next` session to `current` (enabling immediate responder TX).
                 let mut ka_buf = [0u8; WG_DATA_HEADER_LEN + POLY1305_TAG_LEN];
                 if let Ok(outcome) = engine.create_keepalive(&peer_pubkey, &mut ka_buf) {
                     engine.note_encap_sent(&peer_pubkey, outcome);
-                    out.push((from, ka_buf[..outcome.len].to_vec()));
+                    out.push((Some(peer_pubkey), from, ka_buf[..outcome.len].to_vec()));
                 }
             }
         }
@@ -158,27 +284,70 @@ pub(super) fn process_inbound_handshake_msg(
     out
 }
 
-/// Drain queued inbound handshakes, run `expire_sessions` + per-peer
-/// `timer_pass_for_peer` + handshake attempt state machine, and return all
-/// outbound UDP datagrams `(dst, payload)` to transmit.
-pub(super) fn drive_handshake_tick_for_engine(
+/// Process one direct-UDP inbound WireGuard handshake/cookie frame and return
+/// `(dst, payload)` replies.
+pub(super) fn process_inbound_handshake_msg(
+    engine: &WgEngine,
+    from: SocketAddr,
+    msg: &[u8],
+    now_ns: u64,
+) -> Vec<(SocketAddr, Vec<u8>)> {
+    process_inbound_handshake_inner(engine, Some(from), msg, now_ns)
+        .into_iter()
+        .filter_map(|(_, dst, payload)| dst.map(|d| (d, payload)))
+        .collect()
+}
+
+/// Process one DERP-relayed inbound WireGuard handshake/cookie frame without
+/// overwriting `live_endpoint` and return `(peer_pubkey, payload)` replies to
+/// enqueue onto `derp_egress` (#19619).
+pub(super) fn process_inbound_derp_handshake_msg(
+    engine: &WgEngine,
+    fallback_peer_pubkey: Option<[u8; 32]>,
+    msg: &[u8],
+    now_ns: u64,
+) -> Vec<([u8; 32], Vec<u8>)> {
+    process_inbound_handshake_inner(engine, None, msg, now_ns)
+        .into_iter()
+        .filter_map(|(pk, _, payload)| pk.or(fallback_peer_pubkey).map(|p| (p, payload)))
+        .collect()
+}
+
+/// Drain up to `MAX_INBOUND_DRAIN_PER_TICK` queued inbound handshakes, adopt
+/// worker-observed roaming endpoints, run `expire_sessions` + per-peer
+/// `timer_pass_for_peer` + handshake attempt state machine (supporting BOTH
+/// direct-UDP and DERP-only peers), and return all direct-UDP `(dst, payload)`
+/// datagrams to transmit.
+pub(super) fn drive_handshake_tick_with_derp(
     engine: &WgEngine,
     shared: &TailscaleHandshakeShared,
+    peers: Option<&FxHashMap<[u8; 32], Arc<TailscalePeerMeta>>>,
+    punt_queue: Option<&DiscoPriorityPuntQueue>,
+    stop: Option<&AtomicBool>,
     now_ns: u64,
 ) -> Vec<(SocketAddr, Vec<u8>)> {
     let mut outbound = Vec::new();
 
-    // 1. Drain and process all queued inbound handshake frames.
-    loop {
+    // 1. Drain a bounded batch of queued inbound handshake frames per tick.
+    for _ in 0..MAX_INBOUND_DRAIN_PER_TICK {
+        if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return outbound;
+        }
         let next = shared
             .inbox
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pop_front();
-        let Some((from, msg)) = next else {
+        let Some(slot) = next else {
             break;
         };
-        outbound.extend(process_inbound_handshake_msg(engine, from, &msg, now_ns));
+        let len = (slot.len as usize).min(MAX_HANDSHAKE_FRAME_BYTES);
+        outbound.extend(process_inbound_handshake_msg(
+            engine,
+            slot.from,
+            &slot.data[..len],
+            now_ns,
+        ));
     }
 
     // 2. Expire stale sessions (180s REJECT_AFTER_TIME).
@@ -193,8 +362,24 @@ pub(super) fn drive_handshake_tick_for_engine(
     let mut init_buf = [0u8; WG_MSG_INIT_LEN];
     let mut ka_buf = [0u8; WG_DATA_HEADER_LEN + POLY1305_TAG_LEN];
 
-    for (peer_pubkey, effective_endpoint) in peer_eps {
-        let actions = engine.timer_pass_for_peer(&peer_pubkey, now_ns, effective_endpoint.is_some());
+    for (peer_pubkey, mut effective_endpoint) in peer_eps {
+        if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+            break;
+        }
+        // Adopt any authenticated worker-observed roaming endpoint (#19608).
+        if let Some(obs) = engine.take_worker_observed_endpoint(&peer_pubkey) {
+            engine.adopt_live_endpoint(&peer_pubkey, obs);
+            effective_endpoint = Some(obs);
+        }
+
+        let derp_region = peers
+            .and_then(|map| map.get(&peer_pubkey))
+            .map(|p| p.derp_region)
+            .unwrap_or(0);
+        let can_derp = effective_endpoint.is_none() && derp_region > 0 && punt_queue.is_some();
+        let has_path = effective_endpoint.is_some() || can_derp;
+
+        let actions = engine.timer_pass_for_peer(&peer_pubkey, now_ns, has_path);
 
         // Check existing attempt for completion or 90s give-up.
         let mut gave_up = false;
@@ -216,10 +401,16 @@ pub(super) fn drive_handshake_tick_for_engine(
         if !gave_up {
             if let Some(att) = attempts.get_mut(&peer_pubkey) {
                 if now_ns.saturating_sub(att.last_tx_ns) >= REKEY_TIMEOUT_NS {
-                    if let Some(ep) = effective_endpoint {
-                        if engine.create_initiation(&peer_pubkey, &mut init_buf).is_ok() {
-                            engine.note_handshake_sent(&peer_pubkey, now_ns);
+                    if has_path
+                        && engine
+                            .create_initiation(&peer_pubkey, &mut init_buf)
+                            .is_ok()
+                    {
+                        engine.note_handshake_sent(&peer_pubkey, now_ns);
+                        if let Some(ep) = effective_endpoint {
                             outbound.push((ep, init_buf.to_vec()));
+                        } else if let Some(pq) = punt_queue {
+                            let _ = pq.enqueue_derp_egress_fallback(&peer_pubkey, &init_buf);
                         }
                     }
                     att.last_tx_ns = now_ns;
@@ -230,44 +421,54 @@ pub(super) fn drive_handshake_tick_for_engine(
                 let should_initiate = rekey_edge
                     || (nosession_edge && !engine.peer_has_confirmed_session(&peer_pubkey))
                     || actions.initiate.is_some();
-                if should_initiate {
-                    if let Some(ep) = effective_endpoint {
-                        engine.clear_t7_arm(&peer_pubkey);
-                        let baseline = engine.current_session_local_index(&peer_pubkey);
-                        if engine.create_initiation(&peer_pubkey, &mut init_buf).is_ok() {
-                            engine.note_handshake_sent(&peer_pubkey, now_ns);
+                if should_initiate && has_path {
+                    engine.clear_t7_arm(&peer_pubkey);
+                    let baseline = engine.current_session_local_index(&peer_pubkey);
+                    if engine
+                        .create_initiation(&peer_pubkey, &mut init_buf)
+                        .is_ok()
+                    {
+                        engine.note_handshake_sent(&peer_pubkey, now_ns);
+                        if let Some(ep) = effective_endpoint {
                             outbound.push((ep, init_buf.to_vec()));
-                            attempts.insert(
-                                peer_pubkey,
-                                TailscaleHandshakeAttempt {
-                                    started_ns: now_ns,
-                                    last_tx_ns: now_ns,
-                                    baseline_session: baseline,
-                                },
-                            );
+                        } else if let Some(pq) = punt_queue {
+                            let _ = pq.enqueue_derp_egress_fallback(&peer_pubkey, &init_buf);
                         }
+                        attempts.insert(
+                            peer_pubkey,
+                            TailscaleHandshakeAttempt {
+                                started_ns: now_ns,
+                                last_tx_ns: now_ns,
+                                baseline_session: baseline,
+                            },
+                        );
                     }
                 }
             }
         }
 
-        if let Some(ka_kind) = actions.send_keepalive {
-            if let Some(ep) = effective_endpoint {
-                match engine.create_keepalive(&peer_pubkey, &mut ka_buf) {
-                    Ok(outcome) => {
-                        engine.note_encap_sent(&peer_pubkey, outcome);
-                        if matches!(ka_kind, KeepaliveKind::Persistent) {
-                            engine.note_t8_attempt(&peer_pubkey, now_ns);
-                        }
-                        outbound.push((ep, ka_buf[..outcome.len].to_vec()));
+        if let Some(ka_kind) = actions.send_keepalive
+            && has_path
+        {
+            match engine.create_keepalive(&peer_pubkey, &mut ka_buf) {
+                Ok(outcome) => {
+                    engine.note_encap_sent(&peer_pubkey, outcome);
+                    if matches!(ka_kind, KeepaliveKind::Persistent) {
+                        engine.note_t8_attempt(&peer_pubkey, now_ns);
                     }
-                    Err(_) => match ka_kind {
-                        KeepaliveKind::Passive => {
-                            engine.pace_passive_keepalive_skip(&peer_pubkey, now_ns)
-                        }
-                        KeepaliveKind::Persistent => engine.note_t8_attempt(&peer_pubkey, now_ns),
-                    },
+                    let slice = &ka_buf[..outcome.len];
+                    if let Some(ep) = effective_endpoint {
+                        outbound.push((ep, slice.to_vec()));
+                    } else if let Some(pq) = punt_queue {
+                        let _ = pq.enqueue_derp_egress_fallback(&peer_pubkey, slice);
+                    }
                 }
+                Err(_) => match ka_kind {
+                    KeepaliveKind::Passive => {
+                        engine.pace_passive_keepalive_skip(&peer_pubkey, now_ns)
+                    }
+                    KeepaliveKind::Persistent => engine.note_t8_attempt(&peer_pubkey, now_ns),
+                },
             }
         }
     }
@@ -275,38 +476,159 @@ pub(super) fn drive_handshake_tick_for_engine(
     outbound
 }
 
-/// Bind an outer UDP control socket for Tailscale Noise IK handshake transmission
-/// and direct-UDP fallback receipt.
+/// Test-friendly helper that drives a single tick without DERP fallback.
+#[cfg(test)]
+pub(super) fn drive_handshake_tick_for_engine(
+    engine: &WgEngine,
+    shared: &TailscaleHandshakeShared,
+    now_ns: u64,
+) -> Vec<(SocketAddr, Vec<u8>)> {
+    drive_handshake_tick_with_derp(engine, shared, None, None, None, now_ns)
+}
+
+/// Dual-stack outer UDP control sockets (`SO_REUSEADDR` + `SO_REUSEPORT`).
+struct TailscaleControlSockets {
+    sock4: Option<UdpSocket>,
+    sock6: Option<UdpSocket>,
+}
+
+impl TailscaleControlSockets {
+    fn send_to(&self, payload: &[u8], dst: SocketAddr) {
+        match dst {
+            SocketAddr::V4(_) => {
+                if let Some(ref s) = self.sock4 {
+                    let _ = s.send_to(payload, dst);
+                }
+            }
+            SocketAddr::V6(_) => {
+                if let Some(ref s) = self.sock6 {
+                    let _ = s.send_to(payload, dst);
+                }
+            }
+        }
+    }
+}
+
+/// Bind a non-blocking UDP socket with `SO_REUSEADDR` + `SO_REUSEPORT` (plus
+/// `IPV6_V6ONLY = 1` for IPv6 and best-effort `SO_BINDTODEVICE` when a VRF
+/// routing-instance is configured) via the shared `wg_control::sock` boundary.
+fn bind_reuseport_udp(addr: SocketAddr, vrf_dev: Option<&str>) -> Option<UdpSocket> {
+    crate::afxdp::coordinator::bind_tailscale_reuseport_udp(addr, vrf_dev).ok()
+}
+
+/// Bind dual-stack IPv4 and IPv6 outer UDP control sockets on `listen_port` with
+/// `SO_REUSEADDR` + `SO_REUSEPORT` (NEVER silently falling back to `:0` when
+/// `listen_port > 0`, #19608/#19617/#19618).
 fn bind_tailscale_control_udp(
     listen_port: u16,
     transport_addr: Option<Ipv4Addr>,
     transport_addr6: Option<Ipv6Addr>,
-) -> Option<UdpSocket> {
-    let mut candidates: Vec<SocketAddr> = Vec::with_capacity(4);
-    if let Some(v4) = transport_addr {
-        candidates.push(SocketAddr::new(IpAddr::V4(v4), listen_port));
-    }
-    if let Some(v6) = transport_addr6 {
-        candidates.push(SocketAddr::new(IpAddr::V6(v6), listen_port));
-    }
-    candidates.push(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), listen_port));
-    candidates.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), listen_port));
-    candidates.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+    routing_instance: &str,
+) -> TailscaleControlSockets {
+    let vrf_name = if routing_instance.is_empty()
+        || routing_instance == "main"
+        || routing_instance == "default"
+    {
+        None
+    } else if routing_instance.starts_with("vrf-") {
+        Some(routing_instance.to_string())
+    } else {
+        Some(format!("vrf-{routing_instance}"))
+    };
+    let vrf_dev = vrf_name.as_deref();
 
-    for addr in candidates {
-        if let Ok(sock) = UdpSocket::bind(addr) {
-            let _ = sock.set_nonblocking(true);
-            return Some(sock);
-        }
-    }
-    None
+    let sock4 = if let Some(v4) = transport_addr {
+        bind_reuseport_udp(SocketAddr::new(IpAddr::V4(v4), listen_port), vrf_dev).or_else(|| {
+            bind_reuseport_udp(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), listen_port),
+                vrf_dev,
+            )
+        })
+    } else if transport_addr6.is_none() {
+        bind_reuseport_udp(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), listen_port),
+            vrf_dev,
+        )
+    } else {
+        None
+    };
+
+    let sock6 = if let Some(v6) = transport_addr6 {
+        bind_reuseport_udp(SocketAddr::new(IpAddr::V6(v6), listen_port), vrf_dev).or_else(|| {
+            bind_reuseport_udp(
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), listen_port),
+                vrf_dev,
+            )
+        })
+    } else if transport_addr.is_none() {
+        bind_reuseport_udp(
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), listen_port),
+            vrf_dev,
+        )
+    } else {
+        None
+    };
+
+    TailscaleControlSockets { sock4, sock6 }
 }
 
-#[expect(clippy::too_many_arguments, reason = "supervised control thread state handles")]
+fn drain_control_socket(
+    sock: &UdpSocket,
+    sockets: &TailscaleControlSockets,
+    engine: &WgEngine,
+    punt_queue: &DiscoPriorityPuntQueue,
+    listen_port: u16,
+    rx_buf: &mut [u8; 2048],
+    stop: &AtomicBool,
+) {
+    const WG_KEEPALIVE_LEN: usize = WG_DATA_HEADER_LEN + POLY1305_TAG_LEN;
+    for _ in 0..MAX_INBOUND_DRAIN_PER_TICK {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let (n, from) = match sock.recv_from(rx_buf) {
+            Ok(pair) => pair,
+            Err(_) => break,
+        };
+        let pkt = &rx_buf[..n];
+        let class = classify_tailscale_payload(pkt);
+        match class {
+            TailscaleDatagramClass::WgHandshake if is_valid_wg_handshake_frame(pkt) => {
+                let replies = process_inbound_handshake_msg(engine, from, pkt, monotonic_nanos());
+                for (dst, payload) in replies {
+                    sockets.send_to(&payload, dst);
+                }
+            }
+            TailscaleDatagramClass::WgTransportData if pkt.len() == WG_KEEPALIVE_LEN => {
+                // Only decap 32-byte empty WireGuard confirmation keepalives on
+                // the control UDP socket so responder `next -> current` promotion
+                // works without ever decrypting & discarding real user data (#19608).
+                let mut tmp = [0u8; 64];
+                let _ = engine.try_decap(pkt, &mut tmp);
+            }
+            TailscaleDatagramClass::Disco | TailscaleDatagramClass::Stun => {
+                let dst_ip = sock
+                    .local_addr()
+                    .map(|a| a.ip())
+                    .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+                let dst_port = sock.local_addr().map(|a| a.port()).unwrap_or(listen_port);
+                let _ =
+                    punt_queue.enqueue_slice(from.ip(), from.port(), dst_ip, dst_port, class, pkt);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "supervised control thread state handles"
+)]
 pub(super) fn spawn_tailscale_control_thread(
-    bind_key: (u16, Option<Ipv4Addr>, Option<Ipv6Addr>),
+    bind_key: TailscaleBindKey,
     claim: Arc<ArcSwapOption<TailscaleClaimConfig>>,
     wg_engine: Arc<ArcSwapOption<WgEngine>>,
+    peers: Arc<ArcSwap<FxHashMap<[u8; 32], Arc<TailscalePeerMeta>>>>,
     ha_rg_runtime: Arc<EpochArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
     standalone_ha_active: Arc<AtomicBool>,
     punt_queue: Arc<DiscoPriorityPuntQueue>,
@@ -314,13 +636,19 @@ pub(super) fn spawn_tailscale_control_thread(
 ) -> TailscaleControlThreadHandle {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop);
+    let key_clone = bind_key.clone();
     let join = std::thread::Builder::new()
         .name("tailscale-wg-ctrl".into())
         .spawn(move || {
-            let (listen_port, transport_addr, transport_addr6) = bind_key;
-            let sock = bind_tailscale_control_udp(listen_port, transport_addr, transport_addr6);
+            let (listen_port, transport_addr, transport_addr6, routing_instance) = key_clone;
+            let sockets = bind_tailscale_control_udp(
+                listen_port,
+                transport_addr,
+                transport_addr6,
+                &routing_instance,
+            );
             let mut rx_buf = [0u8; 2048];
-            let mut last_seq = *shared.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
+            let mut last_seq = shared.wake_seq.load(Ordering::Acquire);
 
             while !stop_clone.load(Ordering::Acquire) {
                 let ha_active = {
@@ -341,83 +669,59 @@ pub(super) fn spawn_tailscale_control_thread(
                 if ha_active {
                     let engine_guard = wg_engine.load();
                     if let Some(engine) = engine_guard.as_ref() {
-                        // Drain direct UDP socket RX (handles Noise IK handshakes &
-                        // confirmation keepalives arriving on the kernel UDP socket).
-                        if let Some(ref s) = sock {
-                            for _ in 0..64 {
-                                let (n, from) = match s.recv_from(&mut rx_buf) {
-                                    Ok(pair) => pair,
-                                    Err(_) => break,
-                                };
-                                let pkt = &rx_buf[..n];
-                                let class = classify_tailscale_payload(pkt);
-                                match class {
-                                    TailscaleDatagramClass::WgHandshake
-                                        if is_valid_wg_handshake_frame(pkt) =>
-                                    {
-                                        let replies = process_inbound_handshake_msg(
-                                            engine,
-                                            from,
-                                            pkt,
-                                            monotonic_nanos(),
-                                        );
-                                        for (dst, payload) in replies {
-                                            let _ = s.send_to(&payload, dst);
-                                        }
-                                    }
-                                    TailscaleDatagramClass::WgTransportData => {
-                                        // Handle confirmation keepalives arriving on the UDP
-                                        // control socket so responder `next -> current`
-                                        // promotion succeeds even without AF_XDP steering.
-                                        let mut tmp = [0u8; 2048];
-                                        let _ = engine.try_decap(pkt, &mut tmp);
-                                    }
-                                    TailscaleDatagramClass::Disco
-                                    | TailscaleDatagramClass::Stun => {
-                                        let dst_ip = s
-                                            .local_addr()
-                                            .map(|a| a.ip())
-                                            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-                                        let dst_port =
-                                            s.local_addr().map(|a| a.port()).unwrap_or(listen_port);
-                                        let _ = punt_queue.enqueue_slice(
-                                            from.ip(),
-                                            from.port(),
-                                            dst_ip,
-                                            dst_port,
-                                            class,
-                                            pkt,
-                                        );
-                                    }
-                                    _ => {}
-                                }
-                            }
+                        if let Some(ref s4) = sockets.sock4 {
+                            drain_control_socket(
+                                s4,
+                                &sockets,
+                                engine,
+                                &punt_queue,
+                                listen_port,
+                                &mut rx_buf,
+                                &stop_clone,
+                            );
+                        }
+                        if let Some(ref s6) = sockets.sock6 {
+                            drain_control_socket(
+                                s6,
+                                &sockets,
+                                engine,
+                                &punt_queue,
+                                listen_port,
+                                &mut rx_buf,
+                                &stop_clone,
+                            );
                         }
 
                         // Drive queued AF_XDP inbound handshakes + initiation/rekey timers.
-                        let outbound =
-                            drive_handshake_tick_for_engine(engine, &shared, monotonic_nanos());
-                        if let Some(ref s) = sock {
-                            for (dst, payload) in outbound {
-                                let _ = s.send_to(&payload, dst);
-                            }
+                        let peers_guard = peers.load();
+                        let outbound = drive_handshake_tick_with_derp(
+                            engine,
+                            &shared,
+                            Some(peers_guard.as_ref()),
+                            Some(&punt_queue),
+                            Some(&stop_clone),
+                            monotonic_nanos(),
+                        );
+                        for (dst, payload) in outbound {
+                            sockets.send_to(&payload, dst);
                         }
                     }
                 }
 
                 // Wait on condvar up to CONTROL_POLL_INTERVAL (wakes immediately on stop/notify).
                 let guard = shared.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
+                let cur_seq = shared.wake_seq.load(Ordering::Acquire);
                 if stop_clone.load(Ordering::Acquire) {
                     break;
                 }
-                if *guard == last_seq {
-                    let (g, _) = shared
+                if cur_seq == last_seq {
+                    let (_g, _) = shared
                         .wake_cv
                         .wait_timeout(guard, CONTROL_POLL_INTERVAL)
                         .unwrap_or_else(|e| e.into_inner());
-                    last_seq = *g;
+                    last_seq = shared.wake_seq.load(Ordering::Acquire);
                 } else {
-                    last_seq = *guard;
+                    last_seq = cur_seq;
                 }
             }
         })
@@ -444,19 +748,69 @@ pub(super) fn stop_tailscale_control_thread(
     }
 }
 
-impl TailscaleControlThreadHandle {
-    pub(super) fn matches_bind(&self, key: (u16, Option<Ipv4Addr>, Option<Ipv6Addr>)) -> bool {
-        self.bind_key == key && self.join.is_some()
-    }
-}
-
-impl TailscaleHandshakeShared {
-    #[cfg(test)]
-    pub(super) fn set_auto_thread(&self, enabled: bool) {
-        self.auto_thread.store(enabled, Ordering::Release);
-    }
-
-    pub(super) fn auto_thread_enabled(&self) -> bool {
-        self.auto_thread.load(Ordering::Acquire)
+impl super::TailscaleRuntime {
+    /// Inject an inbound DERP-relayed WireGuard handshake or encrypted transport
+    /// payload delivered by the Go controller's `DERPRecvHandler` (#19619).
+    pub(crate) fn inject_derp_payload(
+        &self,
+        req: &crate::protocol::TailscaleDerpInjectRequest,
+    ) -> Result<crate::protocol::TailscaleStatusWire, String> {
+        let claim_guard = self.claim.load();
+        let Some(claim) = claim_guard.as_ref() else {
+            return Err("tailscale_inject_derp: no Tailscale interface claimed".into());
+        };
+        if !self.is_ha_active_for(claim) {
+            self.standby_counters
+                .ha_standby_drops
+                .fetch_add(1, Ordering::Relaxed);
+            return Err("tailscale_inject_derp: HA standby".into());
+        }
+        let engine_guard = self.wg_engine.load();
+        let Some(engine) = engine_guard.as_ref() else {
+            return Err("tailscale_inject_derp: no WgEngine initialized".into());
+        };
+        let payload =
+            super::punt::decode_hex_bytes(&req.payload_hex, super::punt::MAX_PUNT_PAYLOAD_BYTES)
+                .map_err(|e| format!("tailscale_inject_derp: invalid payload_hex: {e}"))?;
+        let from_pub = if req.from_pub_hex.is_empty() {
+            None
+        } else {
+            Some(
+                super::punt::decode_hex_32(&req.from_pub_hex)
+                    .map_err(|e| format!("tailscale_inject_derp: invalid from_pub_hex: {e}"))?,
+            )
+        };
+        if is_valid_wg_handshake_frame(&payload) {
+            let replies =
+                process_inbound_derp_handshake_msg(engine, from_pub, &payload, monotonic_nanos());
+            for (pk, reply) in replies {
+                let _ = self.punt_queue.enqueue_derp_egress_fallback(&pk, &reply);
+            }
+            return Ok(self.status_summary());
+        }
+        if classify_tailscale_payload(&payload) == TailscaleDatagramClass::WgTransportData {
+            let mut decapped = [0u8; super::punt::MAX_PUNT_PAYLOAD_BYTES];
+            match engine.try_decap(&payload, &mut decapped) {
+                Ok(outcome) => {
+                    self.rx_counters
+                        .wg_fastpath_rx_packets
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.rx_counters
+                        .wg_fastpath_rx_bytes
+                        .fetch_add(outcome.len as u64, Ordering::Relaxed);
+                    self.bump_peer_rx(&outcome.peer_pubkey);
+                }
+                Err(crate::afxdp::wg::engine::DecapError::Keepalive(_)) => {
+                    // Validated 0-byte WireGuard confirmation keepalive promoted
+                    // responder `next -> current`; not a drop.
+                }
+                Err(_) => {
+                    self.rx_counters
+                        .wg_fastpath_drops
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        Ok(self.status_summary())
     }
 }

@@ -98,11 +98,12 @@ use attempt::{
     start_attempt,
 };
 use dispatch::{EncapOutcome, InboundOutcome, dispatch_inbound, encap_and_send};
-use sock::{
-    PollWait, WgRecv, bind_wg_socket_with_device, canonicalize_endpoint,
-    poll_timeout_ms, set_recv_tos_options, wg_poll_wait, wg_poll_wait_with_wake, wg_recvmsg,
-};
+pub(crate) use sock::bind_tailscale_reuseport_udp;
 pub(super) use sock::wg_outer_bind_device_for_transport_table;
+use sock::{
+    PollWait, WgRecv, bind_wg_socket_with_device, canonicalize_endpoint, poll_timeout_ms,
+    set_recv_tos_options, wg_poll_wait, wg_poll_wait_with_wake, wg_recvmsg,
+};
 
 // tunnel_supervision.rs names the last-resort outer-MTU fallback at
 // `wg_control::WG_DEFAULT_OUTER_MTU` — re-export at the historical path
@@ -140,7 +141,10 @@ const WG_TIMER_TICK_NS: u64 = 1_000_000_000;
 /// the #1872 tombstone + backoff respawn machinery).
 const WG_TUN_FATAL_READ_LIMIT: u32 = 8;
 
-#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
+)]
 pub(super) fn wg_control_loop(
     tunnel_name: String,
     tunnel_endpoint_id: u16,
@@ -197,10 +201,7 @@ pub(super) fn wg_control_loop(
     // this ArcSwap on each authenticated record.
     wg_uncovered_queues: Arc<
         EpochArcSwap<
-            BTreeMap<
-                u32,
-                Arc<crate::afxdp::wg_uncovered_forward::WgUncoveredIngressQueue>,
-            >,
+            BTreeMap<u32, Arc<crate::afxdp::wg_uncovered_forward::WgUncoveredIngressQueue>>,
         >,
     >,
 ) {
@@ -334,7 +335,10 @@ pub(super) fn wg_control_loop(
 /// plaintext is refused under #10527. Production `wg_control_loop` passes the
 /// shim-map view.
 #[cfg(test)]
-#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
+)]
 fn run_wg_control_loop(
     tunnel_name: &str,
     engine: &crate::afxdp::wg::WgEngine,
@@ -395,12 +399,15 @@ fn run_wg_control_loop(
 /// registers a stand-in here (a datagram socketpair keeps TUN packet boundaries)
 /// drives the whole path, spawn included. Compiled out of production builds.
 #[cfg(test)]
-pub(super) static TEST_WG_TUN_STANDINS: Mutex<Vec<(String, std::fs::File)>> = Mutex::new(Vec::new());
+pub(super) static TEST_WG_TUN_STANDINS: Mutex<Vec<(String, std::fs::File)>> =
+    Mutex::new(Vec::new());
 
 fn open_wg_tun(tunnel_name: &str) -> Result<(std::fs::File, String), String> {
     #[cfg(test)]
     {
-        let mut standins = TEST_WG_TUN_STANDINS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut standins = TEST_WG_TUN_STANDINS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = standins.iter().position(|(name, _)| name == tunnel_name) {
             let (name, file) = standins.remove(pos);
             return Ok((file, name));
@@ -419,12 +426,22 @@ pub(super) fn tun_standin_pair_9521() -> (std::fs::File, std::fs::File) {
     use std::os::fd::FromRawFd;
     let mut fds = [0i32; 2];
     let rc = unsafe {
-        libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr())
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+            0,
+            fds.as_mut_ptr(),
+        )
     };
     assert_eq!(rc, 0, "socketpair");
     set_fd_nonblocking(fds[0]).expect("thread end non-blocking");
     set_fd_nonblocking(fds[1]).expect("test end non-blocking");
-    unsafe { (std::fs::File::from_raw_fd(fds[0]), std::fs::File::from_raw_fd(fds[1])) }
+    unsafe {
+        (
+            std::fs::File::from_raw_fd(fds[0]),
+            std::fs::File::from_raw_fd(fds[1]),
+        )
+    }
 }
 
 /// #9521 test helper: register a stand-in for `tunnel_name` so a thread the
@@ -527,7 +544,10 @@ fn init_consumer_state(
 /// The per-tunnel control loop proper, on pre-opened fds so the loop
 /// logic is unit-testable without a real TUN device (the production
 /// caller binds the socket and attaches the persistent wgN TUN above).
-#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
+)]
 fn run_wg_control_loop_with_kernel_path_and_forward(
     tunnel_name: &str,
     engine: &crate::afxdp::wg::WgEngine,
@@ -560,10 +580,7 @@ fn run_wg_control_loop_with_kernel_path_and_forward(
     forward_queues: Option<
         Arc<
             EpochArcSwap<
-                BTreeMap<
-                    u32,
-                    Arc<crate::afxdp::wg_uncovered_forward::WgUncoveredIngressQueue>,
-                >,
+                BTreeMap<u32, Arc<crate::afxdp::wg_uncovered_forward::WgUncoveredIngressQueue>>,
             >,
         >,
     >,
@@ -694,8 +711,7 @@ fn run_wg_control_loop_with_kernel_path_and_forward(
                         if !tun_origin_attached {
                             continue;
                         }
-                        if let Err(err) =
-                            crate::slowpath::write_packet_nonblocking(tun_fd, &packet)
+                        if let Err(err) = crate::slowpath::write_packet_nonblocking(tun_fd, &packet)
                         {
                             if crate::afxdp::tunnel::local_tunnel_write_error_is_fatal(&err) {
                                 record_local_tunnel_exception(
@@ -916,7 +932,8 @@ fn run_wg_control_loop_with_kernel_path_and_forward(
                         tunnel_name,
                         recent_exceptions,
                     );
-                    if tun_origin_due && matches!(encap_outcome, EncapOutcome::Sent)
+                    if tun_origin_due
+                        && matches!(encap_outcome, EncapOutcome::Sent)
                         && let Some(parsed) = &tun_origin_parsed
                     {
                         match tun_origin::build_wg_tun_origin_entries(
@@ -1025,7 +1042,13 @@ fn run_wg_control_loop_with_kernel_path_and_forward(
                 // roam and a socket-observed roam are indistinguishable
                 // afterwards — one representation of "where this peer is",
                 // not two that can disagree.
-                adopt_worker_observation(engine, pk, &mut effective_endpoints, &mut last_authenticated_rx, now);
+                adopt_worker_observation(
+                    engine,
+                    pk,
+                    &mut effective_endpoints,
+                    &mut last_authenticated_rx,
+                    now,
+                );
                 let effective_endpoint = effective_endpoints.get(pk).copied();
                 let endpoint_known = effective_endpoint.is_some();
                 let actions = engine.timer_pass_for_peer(pk, now, endpoint_known);
@@ -1081,9 +1104,7 @@ fn run_wg_control_loop_with_kernel_path_and_forward(
         if !did_work {
             let timeout_ms = poll_timeout_ms(next_deadline, now);
             let wait = match delivery_wake_fd {
-                Some(wake_fd) => {
-                    wg_poll_wait_with_wake(socket_fd, tun_fd, wake_fd, timeout_ms)
-                }
+                Some(wake_fd) => wg_poll_wait_with_wake(socket_fd, tun_fd, wake_fd, timeout_ms),
                 None => wg_poll_wait(socket_fd, tun_fd, timeout_ms),
             };
             match wait {
@@ -1104,7 +1125,10 @@ fn run_wg_control_loop_with_kernel_path_and_forward(
 /// the production G6a zero-worker fallback is exercised rather than a hidden
 /// pre-Half-B direct-TUN path. New traversal cells pass a populated map to
 /// `run_wg_control_loop_with_kernel_path_and_forward`.
-#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
+)]
 fn run_wg_control_loop_with_kernel_path(
     tunnel_name: &str,
     engine: &crate::afxdp::wg::WgEngine,
@@ -1133,10 +1157,7 @@ fn run_wg_control_loop_with_kernel_path(
 ) {
     let empty_worker_queues: Arc<
         EpochArcSwap<
-            BTreeMap<
-                u32,
-                Arc<crate::afxdp::wg_uncovered_forward::WgUncoveredIngressQueue>,
-            >,
+            BTreeMap<u32, Arc<crate::afxdp::wg_uncovered_forward::WgUncoveredIngressQueue>>,
         >,
     > = Arc::new(EpochArcSwap::from_pointee(BTreeMap::new()));
     run_wg_control_loop_with_kernel_path_and_forward(
@@ -1328,10 +1349,7 @@ mod endpoint_adoption_7158_tests {
              this is the DDNS move the feature exists for (#7158)"
         );
         assert_eq!(
-            engine
-                .peer_for_dest("10.0.0.1".parse().unwrap())
-                .unwrap()
-                .1,
+            engine.peer_for_dest("10.0.0.1".parse().unwrap()).unwrap().1,
             Some(resolved),
             "#13664: an accepted DNS answer must also reach dataplane egress"
         );
@@ -1360,7 +1378,15 @@ mod endpoint_adoption_7158_tests {
         // Heard from one nanosecond ago.
         heard.insert(PK, now - 1);
 
-        apply_resolved_endpoints(None, Some(&resolver), &[PK], &mut effective, &heard, now, "wg0");
+        apply_resolved_endpoints(
+            None,
+            Some(&resolver),
+            &[PK],
+            &mut effective,
+            &heard,
+            now,
+            "wg0",
+        );
 
         assert_eq!(
             effective.get(&PK).copied(),
@@ -1388,7 +1414,15 @@ mod endpoint_adoption_7158_tests {
         // Silent for exactly the hold: the boundary is inclusive-yields.
         heard.insert(PK, now - WG_ENDPOINT_ROAM_HOLD_NS);
 
-        apply_resolved_endpoints(None, Some(&resolver), &[PK], &mut effective, &heard, now, "wg0");
+        apply_resolved_endpoints(
+            None,
+            Some(&resolver),
+            &[PK],
+            &mut effective,
+            &heard,
+            now,
+            "wg0",
+        );
 
         assert_eq!(
             effective.get(&PK).copied(),
@@ -1450,7 +1484,15 @@ mod endpoint_adoption_7158_tests {
              stamp or a deleted refresh breaks this cell"
         );
         // DNS offers Y while the peer is live: the hold preserves X.
-        apply_resolved_endpoints(None, Some(&resolver), &[init_pub], &mut effective, &heard, now, "wg0");
+        apply_resolved_endpoints(
+            None,
+            Some(&resolver),
+            &[init_pub],
+            &mut effective,
+            &heard,
+            now,
+            "wg0",
+        );
         assert_eq!(
             effective.get(&init_pub),
             Some(&x),
@@ -1463,9 +1505,23 @@ mod endpoint_adoption_7158_tests {
             resp.note_worker_observed_endpoint(&init_pub, x),
             "post-take the generation bumped past the stamped snapshot: must re-report through the slow path"
         );
-        assert!(adopt_worker_observation(&resp, &init_pub, &mut effective, &mut heard, now2));
+        assert!(adopt_worker_observation(
+            &resp,
+            &init_pub,
+            &mut effective,
+            &mut heard,
+            now2
+        ));
         assert_eq!(heard.get(&init_pub), Some(&now2));
-        apply_resolved_endpoints(None, Some(&resolver), &[init_pub], &mut effective, &heard, now2, "wg0");
+        apply_resolved_endpoints(
+            None,
+            Some(&resolver),
+            &[init_pub],
+            &mut effective,
+            &heard,
+            now2,
+            "wg0",
+        );
         assert_eq!(
             effective.get(&init_pub),
             Some(&x),

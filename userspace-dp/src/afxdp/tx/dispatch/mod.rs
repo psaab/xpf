@@ -236,7 +236,10 @@ pub(in crate::afxdp) fn compute_forwarded_egress_ptb_with_dynamic(
     )
 }
 
-#[expect(clippy::too_many_arguments, reason = "#19326: mirrors compute_forwarded_egress_ptb_with_dynamic with pre-encap DSCP rewrite")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#19326: mirrors compute_forwarded_egress_ptb_with_dynamic with pre-encap DSCP rewrite"
+)]
 pub(in crate::afxdp) fn compute_forwarded_egress_ptb_with_dynamic_and_dscp(
     source_frame: &[u8],
     meta: ForwardPacketMeta,
@@ -331,7 +334,10 @@ pub(in crate::afxdp) fn compute_forwarded_egress_ptb_with_dynamic_and_dscp(
             forwarding,
         );
         if mpls_imposition_overhead > 0 && egress_mtu > 0 {
-            (egress_mtu.saturating_sub(mpls_imposition_overhead).max(1), false)
+            (
+                egress_mtu.saturating_sub(mpls_imposition_overhead).max(1),
+                false,
+            )
         } else {
             (egress_mtu, false)
         }
@@ -751,7 +757,8 @@ fn build_sub1280_tunnel_outer_fragments_with_dscp(
     let fragments = if outer_total <= outer_mtu {
         vec![built.buf]
     } else {
-        let frags = crate::afxdp::outer_frag::fragment_outer_ipv4_frame(&built, outer_l3, outer_mtu);
+        let frags =
+            crate::afxdp::outer_frag::fragment_outer_ipv4_frame(&built, outer_l3, outer_mtu);
         crate::afxdp::cos::redirect_pool::recycle(built);
         frags?
     };
@@ -1135,8 +1142,7 @@ fn enqueue_copy_fallback_frame(
                         || forwarding.tailscale.matches_egress_ifindex_in(
                             forwarding,
                             request.decision.resolution.egress_ifindex,
-                        )
-                    {
+                        ) {
                         None
                     } else {
                         request.dscp_rewrite
@@ -1306,7 +1312,10 @@ pub(in crate::afxdp) fn enqueue_pending_forwards(
     )
 }
 
-#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
+)]
 pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
     left: &mut [BindingWorker],
     ingress_index: usize,
@@ -1384,21 +1393,21 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
             &request.frame,
             PendingForwardFrame::Prebuilt(_) | PendingForwardFrame::PrebuiltTransit { .. }
         ) && request
-                .meta
-                .l3_addrs_unfiltered()
-                .is_some_and(|(source, _)| {
-                    crate::afxdp::poll_descriptor::transit_source_class_drop(
-                        forwarding,
-                        request.decision.resolution.disposition,
-                        source,
-                        request
-                            .flow_key
-                            .as_ref()
-                            .map_or(0, |flow| flow.routing_domain),
-                        request.meta,
-                        None,
-                    )
-                })
+            .meta
+            .l3_addrs_unfiltered()
+            .is_some_and(|(source, _)| {
+                crate::afxdp::poll_descriptor::transit_source_class_drop(
+                    forwarding,
+                    request.decision.resolution.disposition,
+                    source,
+                    request
+                        .flow_key
+                        .as_ref()
+                        .map_or(0, |flow| flow.routing_domain),
+                    request.meta,
+                    None,
+                )
+            })
         {
             dbg_count!(dbg.policy_deny += 1);
             counters.record_transit_source_martian_drop();
@@ -1420,22 +1429,22 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
             &request.frame,
             PendingForwardFrame::Prebuilt(_) | PendingForwardFrame::PrebuiltTransit { .. }
         ) && request
-                .meta
-                .l3_addrs_unfiltered()
-                .is_some_and(|(_, destination)| {
-                    crate::afxdp::poll_descriptor::transit_destination_class_drop(
-                        forwarding,
-                        request.decision.resolution.disposition,
-                        destination,
-                        request.decision.nat.rewrite_dst,
-                        request
-                            .flow_key
-                            .as_ref()
-                            .map_or(0, |flow| flow.routing_domain),
-                        request.meta,
-                        None,
-                    )
-                })
+            .meta
+            .l3_addrs_unfiltered()
+            .is_some_and(|(_, destination)| {
+                crate::afxdp::poll_descriptor::transit_destination_class_drop(
+                    forwarding,
+                    request.decision.resolution.disposition,
+                    destination,
+                    request.decision.nat.rewrite_dst,
+                    request
+                        .flow_key
+                        .as_ref()
+                        .map_or(0, |flow| flow.routing_domain),
+                    request.meta,
+                    None,
+                )
+            })
         {
             counters.record_martian_drop();
             record_exception(
@@ -1579,27 +1588,24 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
             // PrebuiltTransit reads the received frame from its original
             // descriptor (or already-owned GRE-decapsulated frame); plain
             // Prebuilt continues to mirror its generated wire bytes.
-            let (mirror_frame, mirror_meta): (&[u8], ForwardPacketMeta) =
-                match &request.frame {
-                    PendingForwardFrame::PrebuiltTransit {
-                        ingress_source,
-                        ingress_meta,
-                        ..
-                    } => {
-                        let ingress_frame = match ingress_source {
-                            PrebuiltTransitIngress::Descriptor => ingress_area
-                                .area()
-                                .slice(request.desc.addr as usize, request.desc.len as usize)
-                                .unwrap_or(&[]),
-                            PrebuiltTransitIngress::Owned(frame) => frame.as_slice(),
-                        };
-                        (ingress_frame, *ingress_meta)
-                    }
-                    PendingForwardFrame::Prebuilt(prebuilt) => {
-                        (prebuilt.as_slice(), request.meta)
-                    }
-                    _ => unreachable!("prebuilt dispatch arm"),
-                };
+            let (mirror_frame, mirror_meta): (&[u8], ForwardPacketMeta) = match &request.frame {
+                PendingForwardFrame::PrebuiltTransit {
+                    ingress_source,
+                    ingress_meta,
+                    ..
+                } => {
+                    let ingress_frame = match ingress_source {
+                        PrebuiltTransitIngress::Descriptor => ingress_area
+                            .area()
+                            .slice(request.desc.addr as usize, request.desc.len as usize)
+                            .unwrap_or(&[]),
+                        PrebuiltTransitIngress::Owned(frame) => frame.as_slice(),
+                    };
+                    (ingress_frame, *ingress_meta)
+                }
+                PendingForwardFrame::Prebuilt(prebuilt) => (prebuilt.as_slice(), request.meta),
+                _ => unreachable!("prebuilt dispatch arm"),
+            };
             let mut staged_mirror = stage_sampled_mirror_clone(
                 forwarding,
                 mirror_meta.ingress_ifindex as i32,
@@ -1791,6 +1797,33 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                 recycle_ingress_frame(ingress_binding, source_offset, now_ns);
                 continue;
             }
+            // Relay-only Tailscale peer (#19619): when `ts0` has no XSK binding
+            // because the selected peer has `endpoint == None && derp_region > 0`,
+            // run inner rewrites + `encap_egress_frame` to enqueue onto `derp_egress`
+            // (or trigger a Noise IK handshake) instead of dropping at no_egress_binding.
+            if forwarding.tailscale.is_relay_only_egress_candidate(
+                &request.decision,
+                forwarding,
+                source_frame,
+                request.meta.addr_family,
+                request.meta.l3_offset,
+            ) {
+                let _ = crate::afxdp::frame::build_forwarded_frame_from_frame_with_options(
+                    source_frame,
+                    request.meta,
+                    &request.decision,
+                    forwarding,
+                    ForwardFrameBuildOptions {
+                        apply_nat_on_fabric: request.apply_nat_on_fabric,
+                        expected_ports,
+                        dscp_rewrite: request.dscp_rewrite,
+                        allow_sub1280_outer_frag: false,
+                    },
+                    dynamic_neighbors,
+                );
+                recycle_ingress_frame(ingress_binding, source_offset, now_ns);
+                continue;
+            }
             dbg_count!(dbg.no_egress_binding += 1);
             counters.record_no_egress_binding_drop();
             #[cfg(feature = "debug-log")]
@@ -1890,18 +1923,16 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                             worker_commands_by_id,
                         );
                     }
-                } else if let Some(segmented) =
-                    segment_forwarded_tcp_frames_from_frame_with_dscp(
-                        source_frame,
-                        request.meta,
-                        &request.decision,
-                        forwarding,
-                        request.apply_nat_on_fabric,
-                        expected_ports,
-                        dynamic_neighbors,
-                        request.dscp_rewrite,
-                    )
-                {
+                } else if let Some(segmented) = segment_forwarded_tcp_frames_from_frame_with_dscp(
+                    source_frame,
+                    request.meta,
+                    &request.decision,
+                    forwarding,
+                    request.apply_nat_on_fabric,
+                    expected_ports,
+                    dynamic_neighbors,
+                    request.dscp_rewrite,
+                ) {
                     // #14661: segmented copies ride TxRequest with
                     // overlap_admissions: None below, so the taken tokens
                     // have no queue-service owner. Commit explicitly —
@@ -1967,8 +1998,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                     || forwarding.tailscale.matches_egress_ifindex_in(
                                         forwarding,
                                         request.decision.resolution.egress_ifindex,
-                                    )
-                                {
+                                    ) {
                                     None
                                 } else {
                                     request.dscp_rewrite
@@ -2234,7 +2264,8 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                             false
                         } else if let Some(tx_offset) = direct_tx_offset {
                             if request.decision.resolution.tunnel_endpoint_id != 0 {
-                                let l3_off = (request.meta.l3_offset as usize).min(source_frame.len());
+                                let l3_off =
+                                    (request.meta.l3_offset as usize).min(source_frame.len());
                                 if l3_off < source_frame.len() {
                                     crate::afxdp::capture::capture_tunnel_inner_out(
                                         target_binding,
@@ -2245,7 +2276,10 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                 }
                             }
                             let rewrite_span =
-                                crate::afxdp::stage_profile::start_binding_stage_span(target_binding, now_ns);
+                                crate::afxdp::stage_profile::start_binding_stage_span(
+                                    target_binding,
+                                    now_ns,
+                                );
                             let target_area = target_binding.umem.area();
                             // Prefetch target frame to warm cache before copy.
                             #[cfg(target_arch = "x86_64")]
@@ -2921,7 +2955,9 @@ fn forwarded_tcp_may_need_segmentation(
         || forwarding
             .tailscale
             .matches_egress_ifindex_in(forwarding, decision.resolution.egress_ifindex)
-        || decision.resolution.fabric_redirect_peer_uses_native_tunnel()
+        || decision
+            .resolution
+            .fabric_redirect_peer_uses_native_tunnel()
         || decision.resolution.fabric_redirect_peer_nat64()
     {
         return false;

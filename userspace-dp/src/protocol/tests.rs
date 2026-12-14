@@ -3262,8 +3262,13 @@ fn wire_invariant_default_specimens() {
         dump(&TailscaleControlRequest {
             claim: Some(TailscaleClaimRequest::default()),
             peer_sync: Some(TailscalePeerSyncRequest::default()),
+            derp_inject: Some(TailscaleDerpInjectRequest::default()),
             max_punt_drain: 64,
         }),
+    );
+    s.insert(
+        "tailscale_derp_inject_request".into(),
+        dump(&TailscaleDerpInjectRequest::default()),
     );
     s.insert(
         "tailscale_claim_request".into(),
@@ -4117,18 +4122,36 @@ fn wire_invariant_default_specimens() {
         trace: Some(populated_trace_resp.clone()),
         profile: Some(populated_profile_resp.clone()),
     };
-    s.insert("capture_control_request".into(), dump(&populated_capture_req));
+    s.insert(
+        "capture_control_request".into(),
+        dump(&populated_capture_req),
+    );
     s.insert("trace_control_request".into(), dump(&populated_trace_req));
-    s.insert("profile_control_request".into(), dump(&populated_profile_req));
-    s.insert("observability_control_request".into(), dump(&populated_obs_req));
+    s.insert(
+        "profile_control_request".into(),
+        dump(&populated_profile_req),
+    );
+    s.insert(
+        "observability_control_request".into(),
+        dump(&populated_obs_req),
+    );
     s.insert("capture_packet_wire".into(), dump(&populated_capture_pkt));
-    s.insert("capture_control_response".into(), dump(&populated_capture_resp));
+    s.insert(
+        "capture_control_response".into(),
+        dump(&populated_capture_resp),
+    );
     s.insert("trace_stage_wire".into(), dump(&populated_trace_stage));
     s.insert("trace_record_wire".into(), dump(&populated_trace_record));
     s.insert("trace_control_response".into(), dump(&populated_trace_resp));
     s.insert("profile_stage_wire".into(), dump(&populated_profile_stage));
-    s.insert("profile_control_response".into(), dump(&populated_profile_resp));
-    s.insert("observability_control_response".into(), dump(&populated_obs_resp));
+    s.insert(
+        "profile_control_response".into(),
+        dump(&populated_profile_resp),
+    );
+    s.insert(
+        "observability_control_response".into(),
+        dump(&populated_obs_resp),
+    );
     s.insert(
         "control_request_populated".into(),
         dump(&ControlRequest {
@@ -4262,6 +4285,10 @@ fn wire_invariant_default_specimens() {
                         remove: false,
                         ..Default::default()
                     }],
+                }),
+                derp_inject: Some(TailscaleDerpInjectRequest {
+                    from_pub_hex: "aa".repeat(32),
+                    payload_hex: "04000000".into(),
                 }),
                 max_punt_drain: 256,
             }),
@@ -4768,10 +4795,7 @@ fn wire_invariant_default_specimens() {
             ..Default::default()
         }),
     );
-    s.insert(
-        "mpls_config_snapshot".into(),
-        dump(&populated_mpls_config),
-    );
+    s.insert("mpls_config_snapshot".into(), dump(&populated_mpls_config));
     s.insert(
         "mpls_label_route_snapshot".into(),
         dump(&populated_mpls_label_route),
@@ -4780,10 +4804,7 @@ fn wire_invariant_default_specimens() {
         "mpls_imposition_route_snapshot".into(),
         dump(&populated_mpls_imposition),
     );
-    s.insert(
-        "mpls_status_snapshot".into(),
-        dump(&populated_mpls_status),
-    );
+    s.insert("mpls_status_snapshot".into(), dump(&populated_mpls_status));
     s.insert(
         "mpls_label_counter_status".into(),
         dump(&populated_mpls_label_counter),

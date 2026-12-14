@@ -246,23 +246,63 @@ fn set_socket_bind_device(fd: i32, bind_device: Option<&str>) -> io::Result<()> 
 }
 
 fn bind_v4(port: u16, bind_device: Option<&str>) -> io::Result<UdpSocket> {
+    bind_v4_inner(
+        std::net::Ipv4Addr::UNSPECIFIED,
+        port,
+        bind_device,
+        false,
+        false,
+        true,
+    )
+}
+
+fn bind_v4_inner(
+    ip: std::net::Ipv4Addr,
+    port: u16,
+    bind_device: Option<&str>,
+    reuseport: bool,
+    nonblocking: bool,
+    pktinfo: bool,
+) -> io::Result<UdpSocket> {
+    let mut flags = libc::SOCK_DGRAM | libc::SOCK_CLOEXEC;
+    if nonblocking {
+        flags |= libc::SOCK_NONBLOCK;
+    }
+    let one: libc::c_int = 1;
     let fd = unsafe {
-        libc::socket(
-            libc::AF_INET,
-            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
-            0,
-        )
+        let fd = libc::socket(libc::AF_INET, flags, 0);
+        if fd >= 0 && reuseport {
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                &one as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEPORT,
+                &one as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        fd
     };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
     let sock = unsafe { UdpSocket::from_raw_fd(fd) };
     set_socket_bind_device(fd, bind_device)?;
-    set_recv_pktinfo_options(fd, false);
+    if pktinfo {
+        set_recv_pktinfo_options(fd, false);
+    }
     let addr = libc::sockaddr_in {
         sin_family: libc::AF_INET as libc::sa_family_t,
         sin_port: port.to_be(),
-        sin_addr: libc::in_addr { s_addr: 0 },
+        sin_addr: libc::in_addr {
+            s_addr: u32::from_ne_bytes(ip.octets()),
+        },
         sin_zero: [0; 8],
     };
     let rc = unsafe {
@@ -280,8 +320,32 @@ fn bind_v4(port: u16, bind_device: Option<&str>) -> io::Result<UdpSocket> {
 
 /// Create a `[::]:port` UDP socket with `IPV6_V6ONLY` cleared before bind.
 fn bind_dual_stack_v6(port: u16, bind_device: Option<&str>) -> Result<UdpSocket, V6BindError> {
-    // socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0)
-    let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    bind_v6_inner(
+        std::net::Ipv6Addr::UNSPECIFIED,
+        port,
+        bind_device,
+        false,
+        false,
+        false,
+        true,
+    )
+}
+
+fn bind_v6_inner(
+    ip: std::net::Ipv6Addr,
+    port: u16,
+    bind_device: Option<&str>,
+    v6_only: bool,
+    reuseport: bool,
+    nonblocking: bool,
+    pktinfo: bool,
+) -> Result<UdpSocket, V6BindError> {
+    let mut flags = libc::SOCK_DGRAM | libc::SOCK_CLOEXEC;
+    if nonblocking {
+        flags |= libc::SOCK_NONBLOCK;
+    }
+    // socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC [| SOCK_NONBLOCK], 0)
+    let fd = unsafe { libc::socket(libc::AF_INET6, flags, 0) };
     if fd < 0 {
         return Err(classify_v6_bind_error(
             V6BindStage::Socket,
@@ -290,14 +354,30 @@ fn bind_dual_stack_v6(port: u16, bind_device: Option<&str>) -> Result<UdpSocket,
     }
     // Own the fd immediately so any early return closes it.
     let sock = unsafe { UdpSocket::from_raw_fd(fd) };
-    // Clear IPV6_V6ONLY BEFORE bind.
-    let off: libc::c_int = 0;
+    let v6_flag: libc::c_int = i32::from(v6_only);
+    let one: libc::c_int = 1;
     let rc = unsafe {
+        if reuseport {
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                &one as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEPORT,
+                &one as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
         libc::setsockopt(
             fd,
             libc::IPPROTO_IPV6,
             libc::IPV6_V6ONLY,
-            &off as *const _ as *const libc::c_void,
+            &v6_flag as *const _ as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         )
     };
@@ -310,14 +390,17 @@ fn bind_dual_stack_v6(port: u16, bind_device: Option<&str>) -> Result<UdpSocket,
     if let Err(err) = set_socket_bind_device(fd, bind_device) {
         return Err(classify_v6_bind_error(V6BindStage::BindDevice, err));
     }
-    // #9594: ask for the receiving interface BEFORE bind.
-    set_recv_pktinfo_options(fd, true);
-    // bind([::]:port)
+    if pktinfo {
+        // #9594: ask for the receiving interface BEFORE bind.
+        set_recv_pktinfo_options(fd, true);
+    }
     let addr = libc::sockaddr_in6 {
         sin6_family: libc::AF_INET6 as libc::sa_family_t,
         sin6_port: port.to_be(),
         sin6_flowinfo: 0,
-        sin6_addr: libc::in6_addr { s6_addr: [0u8; 16] },
+        sin6_addr: libc::in6_addr {
+            s6_addr: ip.octets(),
+        },
         sin6_scope_id: 0,
     };
     let rc = unsafe {
@@ -334,6 +417,34 @@ fn bind_dual_stack_v6(port: u16, bind_device: Option<&str>) -> Result<UdpSocket,
         ));
     }
     Ok(sock)
+}
+
+/// #19608/#19617/#19618: Bind a non-blocking Tailscale outer UDP control socket
+/// with `SO_REUSEADDR` + `SO_REUSEPORT` (and `IPV6_V6ONLY = 1` for IPv6 so
+/// separate v4/v6 sockets share `listen_port` with Go's DISCO/STUN socket).
+pub(crate) fn bind_tailscale_reuseport_udp(
+    addr: SocketAddr,
+    bind_device: Option<&str>,
+) -> io::Result<UdpSocket> {
+    let bind_once = |dev: Option<&str>| -> io::Result<UdpSocket> {
+        match addr {
+            SocketAddr::V4(v4) => bind_v4_inner(*v4.ip(), v4.port(), dev, true, true, false),
+            SocketAddr::V6(v6) => bind_v6_inner(*v6.ip(), v6.port(), dev, true, true, true, false)
+                .map_err(V6BindError::into_io_error),
+        }
+    };
+    match bind_once(bind_device) {
+        Ok(s) => Ok(s),
+        Err(err)
+            if bind_device.is_some()
+                && matches!(err.raw_os_error(), Some(libc::ENODEV | libc::EPERM)) =>
+        {
+            // Best-effort VRF binding in lab/unprivileged test namespaces without
+            // a kernel VRF netdev: retry without SO_BINDTODEVICE.
+            bind_once(None)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Canonicalize a learned peer endpoint: the dual-stack `[::]` socket
@@ -380,10 +491,9 @@ pub(super) fn wg_send_to(
     outer_tos: Option<u8>,
 ) -> io::Result<usize> {
     let wire_target = match target {
-        SocketAddr::V4(v4) if socket_is_v6 => SocketAddr::new(
-            std::net::IpAddr::V6(v4.ip().to_ipv6_mapped()),
-            v4.port(),
-        ),
+        SocketAddr::V4(v4) if socket_is_v6 => {
+            SocketAddr::new(std::net::IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port())
+        }
         other => other,
     };
     let mut cbuf = CmsgBuf([0u8; 256]);
@@ -466,8 +576,7 @@ pub(super) fn populate_send_cmsg(
             };
             (*cmsg).cmsg_level = libc::IPPROTO_IP;
             (*cmsg).cmsg_type = libc::IP_PKTINFO;
-            (*cmsg).cmsg_len =
-                libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as u32) as _;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as u32) as _;
             std::ptr::copy_nonoverlapping(
                 &info as *const libc::in_pktinfo as *const u8,
                 libc::CMSG_DATA(cmsg),
@@ -486,8 +595,7 @@ pub(super) fn populate_send_cmsg(
             };
             (*cmsg).cmsg_level = libc::IPPROTO_IPV6;
             (*cmsg).cmsg_type = libc::IPV6_PKTINFO;
-            (*cmsg).cmsg_len =
-                libc::CMSG_LEN(std::mem::size_of::<libc::in6_pktinfo>() as u32) as _;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::in6_pktinfo>() as u32) as _;
             std::ptr::copy_nonoverlapping(
                 &info as *const libc::in6_pktinfo as *const u8,
                 libc::CMSG_DATA(cmsg),

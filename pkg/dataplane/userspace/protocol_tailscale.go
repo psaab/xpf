@@ -2,11 +2,19 @@ package userspace
 
 // TailscaleControlRequest is carried in ControlRequest.Tailscale for the
 // additive `tailscale_claim`, `tailscale_sync_peers`, `tailscale_drain_punt`,
-// and `tailscale_status` control-socket verbs (#19578).
+// `tailscale_inject_derp`, and `tailscale_status` control-socket verbs (#19578, #19619).
 type TailscaleControlRequest struct {
-	Claim        *TailscaleClaimRequest    `json:"claim,omitempty"`
-	PeerSync     *TailscalePeerSyncRequest `json:"peer_sync,omitempty"`
-	MaxPuntDrain uint32                    `json:"max_punt_drain,omitempty"`
+	Claim        *TailscaleClaimRequest      `json:"claim,omitempty"`
+	PeerSync     *TailscalePeerSyncRequest   `json:"peer_sync,omitempty"`
+	DERPInject   *TailscaleDerpInjectRequest `json:"derp_inject,omitempty"`
+	MaxPuntDrain uint32                      `json:"max_punt_drain,omitempty"`
+}
+
+// TailscaleDerpInjectRequest delivers an inbound DERP-relayed WireGuard
+// handshake or transport payload from the Go controller into `userspace-dp` (#19619).
+type TailscaleDerpInjectRequest struct {
+	FromPubHex string `json:"from_pub_hex"`
+	PayloadHex string `json:"payload_hex"`
 }
 
 // TailscaleClaimRequest claims/updates the Tailscale UDP transport port and

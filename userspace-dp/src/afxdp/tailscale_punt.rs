@@ -49,8 +49,12 @@ pub(crate) enum TailscaleDatagramClass {
     Stun,
     /// WireGuard handshake initiation/response/cookie (types 1, 2, 3): punted to Go controller.
     WgHandshake,
-    /// Relayed DERP bulk datagram: shed under queue pressure when `derp_bulk_shed` is enabled.
+    /// Untrusted inbound UDP datagram carrying `"DERP"` magic: shed under queue
+    /// pressure and never re-relayed as egress (#19619).
     Derp,
+    /// Internally originated relay-only egress WireGuard/handshake payload framed as
+    /// `"DERP" || dst_peer_pubkey[32] || wg_payload` for Go `DERPTransport` (#19619).
+    DerpEgress,
     /// Other non-DISCO/non-STUN bulk control frame on the claimed UDP port.
     Control,
 }
@@ -63,13 +67,14 @@ impl TailscaleDatagramClass {
             Self::Stun => "stun",
             Self::WgHandshake => "handshake",
             Self::Derp => "derp",
+            Self::DerpEgress => "derp_egress",
             Self::Control => "control",
         }
     }
 
     #[inline]
     fn is_bulk_sheddable(self) -> bool {
-        matches!(self, Self::Derp | Self::Control)
+        matches!(self, Self::Derp | Self::DerpEgress | Self::Control)
     }
 }
 
@@ -79,10 +84,7 @@ pub(crate) fn classify_tailscale_payload(payload: &[u8]) -> TailscaleDatagramCla
     if payload.len() >= DISCO_MAGIC.len() && payload[..6] == DISCO_MAGIC {
         return TailscaleDatagramClass::Disco;
     }
-    if payload.len() >= 20
-        && (payload[0] & 0xc0) == 0
-        && payload[4..8] == STUN_MAGIC_COOKIE
-    {
+    if payload.len() >= 20 && (payload[0] & 0xc0) == 0 && payload[4..8] == STUN_MAGIC_COOKIE {
         return TailscaleDatagramClass::Stun;
     }
     if payload.len() >= 4 && payload[1] == 0 && payload[2] == 0 && payload[3] == 0 {
@@ -355,7 +357,9 @@ impl DiscoPriorityPuntQueue {
                 }
             }
             if dropped > 0 {
-                self.counters.queue_drops.fetch_add(dropped, Ordering::Relaxed);
+                self.counters
+                    .queue_drops
+                    .fetch_add(dropped, Ordering::Relaxed);
             }
             self.depth.store(next.total_len() as u32, Ordering::Relaxed);
             self.capacity.store(cap, Ordering::Release);
@@ -401,7 +405,9 @@ impl DiscoPriorityPuntQueue {
             idx
         } else if class == TailscaleDatagramClass::Disco {
             if let Some(victim_idx) = q.bulk.pop_front() {
-                self.counters.disco_evictions.fetch_add(1, Ordering::Relaxed);
+                self.counters
+                    .disco_evictions
+                    .fetch_add(1, Ordering::Relaxed);
                 victim_idx
             } else {
                 self.counters.queue_drops.fetch_add(1, Ordering::Relaxed);
@@ -489,7 +495,7 @@ impl DiscoPriorityPuntQueue {
             0,
             IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             0,
-            TailscaleDatagramClass::Derp,
+            TailscaleDatagramClass::DerpEgress,
             &buf[..total_len],
         )
     }
@@ -497,7 +503,10 @@ impl DiscoPriorityPuntQueue {
 
 /// Write outer Ethernet(+optional 802.1Q VLAN) + IPv4/IPv6 + UDP headers around
 /// an already-written WG payload at `out[outer_eth_len + outer_ip_len + 8..]`.
-#[expect(clippy::too_many_arguments, reason = "outer L2/L3/L4 wire header fields")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "outer L2/L3/L4 wire header fields"
+)]
 pub(super) fn write_outer_l2_l3_udp_headers(
     out: &mut [u8],
     dst_mac: [u8; 6],
@@ -652,6 +661,25 @@ pub(crate) fn decode_hex_32_zeroizing(hex: &str) -> Result<Zeroizing<[u8; 32]>, 
         let hi = hex_nibble(bytes[i * 2]).ok_or_else(|| "invalid hex char".to_string())?;
         let lo = hex_nibble(bytes[i * 2 + 1]).ok_or_else(|| "invalid hex char".to_string())?;
         out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+pub(crate) fn decode_hex_bytes(hex: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let trimmed = hex.trim();
+    if trimmed.len() % 2 != 0 {
+        return Err("odd hex length".to_string());
+    }
+    let byte_len = trimmed.len() / 2;
+    if byte_len > max_bytes {
+        return Err(format!("payload {} exceeds cap {}", byte_len, max_bytes));
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = Vec::with_capacity(byte_len);
+    for i in 0..byte_len {
+        let hi = hex_nibble(bytes[i * 2]).ok_or_else(|| "invalid hex char".to_string())?;
+        let lo = hex_nibble(bytes[i * 2 + 1]).ok_or_else(|| "invalid hex char".to_string())?;
+        out.push((hi << 4) | lo);
     }
     Ok(out)
 }

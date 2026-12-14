@@ -1645,6 +1645,10 @@
         "transport_addr6": "2001:db8::10",
         "zone": "tailscale"
       },
+      "derp_inject": {
+        "from_pub_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "payload_hex": "04000000"
+      },
       "max_punt_drain": 256,
       "peer_sync": {
         "interface": "ts0",
@@ -7342,6 +7346,10 @@
       "transport_addr6": "",
       "zone": ""
     },
+    "derp_inject": {
+      "from_pub_hex": "",
+      "payload_hex": ""
+    },
     "max_punt_drain": 64,
     "peer_sync": {
       "interface": "",
@@ -7386,6 +7394,10 @@
       "wg_fastpath_tx_packets": 0,
       "zone": ""
     }
+  },
+  "tailscale_derp_inject_request": {
+    "from_pub_hex": "",
+    "payload_hex": ""
   },
   "tailscale_peer_status_wire": {
     "allowed_ips": [],

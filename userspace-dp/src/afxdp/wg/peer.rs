@@ -104,7 +104,10 @@ impl std::fmt::Debug for PeerConfig {
         f.debug_struct("PeerConfig")
             .field("endpoint", &self.endpoint)
             .field("persistent_keepalive", &self.persistent_keepalive)
-            .field("preshared_key", &if psk_set { "<redacted>" } else { "<unset>" })
+            .field(
+                "preshared_key",
+                &if psk_set { "<redacted>" } else { "<unset>" },
+            )
             .finish()
     }
 }
@@ -225,9 +228,7 @@ pub(crate) fn encode_roam_endpoint(endpoint: SocketAddr) -> [u64; 5] {
         SocketAddr::V4(v4) => {
             let octets = v4.ip().octets();
             [
-                (4u64 << 56)
-                    | ((v4.port() as u64) << 32)
-                    | (u32::from_be_bytes(octets) as u64),
+                (4u64 << 56) | ((v4.port() as u64) << 32) | (u32::from_be_bytes(octets) as u64),
                 0,
                 0,
                 0,
@@ -628,6 +629,15 @@ impl Peer {
         self.live_endpoint.store(Some(Arc::new(endpoint)));
     }
 
+    /// #19608/#19621: clear any cached `live_endpoint` override so egress and
+    /// handshake sends immediately follow the updated authoritative `config.endpoint`
+    /// (including `None` when a peer transitions to DERP-only relay).
+    pub(crate) fn clear_live_endpoint(&self) {
+        if self.live_endpoint.load().is_some() {
+            self.live_endpoint.store(None);
+        }
+    }
+
     /// #16711: the fresh learned outer PMTU for this peer, if any.
     /// The sequence check makes the MTU and aging stamp one coherent
     /// snapshot even while a validated PTB is being recorded.
@@ -727,8 +737,7 @@ impl Peer {
         // Publish both atomics under one even generation. Readers retry
         // rather than treating a pre-CAS timestamp as proof that an expired
         // MTU is fresh.
-        self.pmtu_seq
-            .store(seq.wrapping_add(2), Ordering::Release);
+        self.pmtu_seq.store(seq.wrapping_add(2), Ordering::Release);
         changed
     }
 
@@ -744,7 +753,10 @@ impl Peer {
     /// order equals numeric order.
     #[inline]
     pub(crate) fn check_and_update_tai64n(&self, ts: &[u8; TAI64N_LEN]) -> bool {
-        let mut hw = self.greatest_tai64n.lock().unwrap_or_else(|e| e.into_inner());
+        let mut hw = self
+            .greatest_tai64n
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if *ts > *hw {
             *hw = *ts;
             true
@@ -762,7 +774,10 @@ impl Peer {
     /// must be snapshotted and re-seeded per pubkey. Slow control-thread
     /// path only.
     pub(crate) fn greatest_tai64n(&self) -> [u8; TAI64N_LEN] {
-        *self.greatest_tai64n.lock().unwrap_or_else(|e| e.into_inner())
+        *self
+            .greatest_tai64n
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// #4103: seed this peer's responder anti-replay high-water from a
@@ -772,7 +787,10 @@ impl Peer {
     /// that already advanced the fresh peer cannot be pulled backwards by
     /// a stale seed. Slow path / build-time only.
     pub(crate) fn seed_greatest_tai64n(&self, hw: [u8; TAI64N_LEN]) {
-        let mut cur = self.greatest_tai64n.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cur = self
+            .greatest_tai64n
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if hw > *cur {
             *cur = hw;
         }
@@ -905,9 +923,18 @@ mod peer_layout_tests {
             core::mem::offset_of!(Peer, t7_armed_send_ns) / 64,
         ];
         for (idx, &tline) in timer_lines.iter().enumerate() {
-            assert_ne!(cur_line, tline, "Peer::current must not share a cache line with timer atomic #{idx}");
-            assert_ne!(prev_line, tline, "Peer::previous must not share a cache line with timer atomic #{idx}");
-            assert_ne!(next_line, tline, "Peer::next must not share a cache line with timer atomic #{idx}");
+            assert_ne!(
+                cur_line, tline,
+                "Peer::current must not share a cache line with timer atomic #{idx}"
+            );
+            assert_ne!(
+                prev_line, tline,
+                "Peer::previous must not share a cache line with timer atomic #{idx}"
+            );
+            assert_ne!(
+                next_line, tline,
+                "Peer::next must not share a cache line with timer atomic #{idx}"
+            );
         }
     }
 }

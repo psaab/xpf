@@ -1,6 +1,7 @@
 package userspace
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -81,7 +82,7 @@ func TestTailscaleDrainPuntReleasesManagerLockDuringIPC19620(t *testing.T) {
 	go func() {
 		_, st, err := m.TailscaleDrainPunt(128)
 		if err == nil && (st == nil || st.PeerCount != 100 || len(st.Peers) != 0) {
-			errCh <- err
+			errCh <- fmt.Errorf("unexpected drain summary status: %+v", st)
 			return
 		}
 		errCh <- err

@@ -235,6 +235,7 @@ func wireSpecimenTypes() map[string]any {
 		"tailscale_claim_request":                       &TailscaleClaimRequest{},
 		"tailscale_control_request":                     &TailscaleControlRequest{},
 		"tailscale_control_response":                    &TailscaleControlResponse{},
+		"tailscale_derp_inject_request":                 &TailscaleDerpInjectRequest{},
 		"tailscale_peer_status_wire":                    &TailscalePeerStatusWire{},
 		"tailscale_peer_sync_request":                   &TailscalePeerSyncRequest{},
 		"tailscale_peer_wire":                           &TailscalePeerWire{},

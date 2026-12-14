@@ -54,15 +54,16 @@ use super::framing::{encode_data_header, parse_data_header};
 // PendingHandshake is defined alongside the handshake orchestration in
 // handshake_session.rs (same `wg` module); the engine struct holds a map of
 // them, so it imports the type here.
+#[cfg(test)]
+use super::WG_SMALL_ORDER_KEYS;
 use super::handshake_session::PendingHandshake;
 use super::peer::{Peer, PeerConfig, encode_roam_endpoint};
 use super::session::{REJECT_AFTER_MESSAGES, ReplayDecision, WgSession};
 use super::tai64n::Tai64nClock;
 use super::{
-    POLY1305_TAG_LEN, WG_DATA_HEADER_LEN, WG_KEY_LEN, WG_NOISE_PATTERN, WG_PROTOCOL_ID_BYTES, WG_ZERO_PSK, pad_to_16, padded_len_capped,
+    POLY1305_TAG_LEN, WG_DATA_HEADER_LEN, WG_KEY_LEN, WG_NOISE_PATTERN, WG_PROTOCOL_ID_BYTES,
+    WG_ZERO_PSK, pad_to_16, padded_len_capped,
 };
-#[cfg(test)]
-use super::WG_SMALL_ORDER_KEYS;
 use arc_swap::ArcSwap;
 use curve25519_dalek::MontgomeryPoint;
 use rustc_hash::FxHashMap;
@@ -94,10 +95,16 @@ pub(crate) struct EncapOutcome {
     /// encapsulated wire image starts at offset 0.
     pub(crate) len: usize,
     /// The receiver_index used (peer-chosen). Useful for tracing.
-    #[expect(dead_code, reason = "test-only tracing field read by wg tests (#17212)")]
+    #[expect(
+        dead_code,
+        reason = "test-only tracing field read by wg tests (#17212)"
+    )]
     pub(crate) receiver_index: u32,
     /// The counter value used (engine-chosen). Useful for tracing.
-    #[expect(dead_code, reason = "test-only tracing field read by wg tests (#17212)")]
+    #[expect(
+        dead_code,
+        reason = "test-only tracing field read by wg tests (#17212)"
+    )]
     pub(crate) counter: u64,
     /// Whether this record is an empty keepalive (#13667).
     /// `note_encap_sent` must receive this verbatim.
@@ -518,8 +525,7 @@ pub(crate) struct WgEngine {
     /// (all serialized by `reconcile_lock`) so `try_decap` and
     /// `has_live_session` take ZERO `RwLock` acquisitions and ZERO per-packet
     /// `Arc` refcount bounces.
-    pub(in crate::afxdp::wg) sessions_by_local_index:
-        ArcSwap<FxHashMap<u32, Arc<WgSession>>>,
+    pub(in crate::afxdp::wg) sessions_by_local_index: ArcSwap<FxHashMap<u32, Arc<WgSession>>>,
     /// #5164: the "please initiate a handshake" (NoSession) and "rekey"
     /// worker→control edges are now PER-PEER, stored on each `Peer`
     /// (`handshake_request_pending` / `handshake_request_last_ns` /
@@ -984,7 +990,6 @@ impl WgEngine {
             .map(|indexed| indexed.peer.pubkey)
     }
 
-
     /// #1434 B1b cryptokey routing on EGRESS: longest-prefix-match the
     /// inner destination IP against the AllowedIPs table and return the
     /// owning peer's (pubkey, live-or-configured endpoint). `None`
@@ -1092,6 +1097,68 @@ impl WgEngine {
             self.endpoint_peers_by_ip.store(Arc::new(endpoints));
         } else {
             peer.adopt_live_endpoint(endpoint);
+        }
+    }
+
+    /// #19608/#19621: sync a peer's live endpoint to the authoritative control-plane
+    /// target (or clear it to `None` when transitioning to DERP-only relay), updating
+    /// `endpoint_peers_by_ip` atomically under `reconcile_lock`.
+    pub(crate) fn set_authoritative_endpoint(
+        &self,
+        peer_pubkey: &[u8; WG_KEY_LEN],
+        endpoint: Option<std::net::SocketAddr>,
+    ) {
+        let _guard = self
+            .reconcile_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let table = self.load_table();
+        let Some(&idx) = table.peer_index_by_pubkey.get(peer_pubkey) else {
+            return;
+        };
+        let Some(entry) = table.peers.get(idx as usize) else {
+            return;
+        };
+        let peer = &entry.peer;
+        let old_endpoint = peer.live_endpoint().or(entry.config.endpoint);
+        let old_canonical = old_endpoint.map(super::canonicalize_endpoint);
+        let new_canonical = endpoint.map(super::canonicalize_endpoint);
+        if old_canonical != new_canonical {
+            let mut endpoints = (**self.endpoint_peers_by_ip.load()).clone();
+            if let Some(old) = old_canonical {
+                let remove_key = if let Some(peers) = endpoints.get_mut(&old.ip()) {
+                    peers.retain(|candidate| candidate.peer.pubkey != *peer_pubkey);
+                    peers.is_empty()
+                } else {
+                    false
+                };
+                if remove_key {
+                    endpoints.remove(&old.ip());
+                }
+            }
+            if let Some(new_ep) = new_canonical {
+                let peers = endpoints.entry(new_ep.ip()).or_default();
+                peers.retain(|candidate| candidate.peer.pubkey != *peer_pubkey);
+                let insert_at = peers.partition_point(|candidate| candidate.table_index < idx);
+                peers.insert(
+                    insert_at,
+                    EndpointPeerIndexEntry {
+                        table_index: idx,
+                        endpoint: new_ep,
+                        peer: peer.clone(),
+                    },
+                );
+            }
+            if endpoint == entry.config.endpoint {
+                peer.clear_live_endpoint();
+            } else if let Some(ep) = endpoint {
+                peer.adopt_live_endpoint(ep);
+            } else {
+                peer.clear_live_endpoint();
+            }
+            self.endpoint_peers_by_ip.store(Arc::new(endpoints));
+        } else if endpoint == entry.config.endpoint {
+            peer.clear_live_endpoint();
         }
     }
 
@@ -1455,14 +1522,13 @@ impl WgEngine {
         for (table_index, entry) in new_peers.iter().enumerate() {
             if let Some(endpoint) = entry.peer.live_endpoint().or(entry.config.endpoint) {
                 let endpoint = super::canonicalize_endpoint(endpoint);
-                endpoint_peers_by_ip
-                    .entry(endpoint.ip())
-                    .or_default()
-                    .push(EndpointPeerIndexEntry {
+                endpoint_peers_by_ip.entry(endpoint.ip()).or_default().push(
+                    EndpointPeerIndexEntry {
                         table_index: table_index as u32,
                         endpoint,
                         peer: entry.peer.clone(),
-                    });
+                    },
+                );
             }
         }
         self.endpoint_peers_by_ip
@@ -1734,11 +1800,10 @@ impl WgEngine {
             .is_some_and(|s| s.peer_pubkey != *pubkey)
     }
 
-    /// #19578: lock-free check whether `pubkey` currently has an active
-    /// transport session (either Noise-negotiated or pre-seeded).
+    /// #19578/#19626: lock-free check whether `pubkey` currently has a usable,
+    /// non-expired transport session (either Noise-negotiated or pre-seeded).
     pub(crate) fn peer_has_active_session(&self, pubkey: &[u8; 32]) -> bool {
-        self.peer_arc(pubkey)
-            .is_some_and(|p| p.current.load().is_some())
+        self.peer_has_usable_session(pubkey, self.now_ns())
     }
 
     /// #19592: shared fast-path keypair install hook (ready for Tailscale
@@ -2152,8 +2217,7 @@ impl WgEngine {
         let table = self.table.load();
         let now_ns = self.now_ns();
         for i in 0..count {
-            results[i] =
-                self.decap_with_snapshots(&sessions, &table, now_ns, records[i], outs[i]);
+            results[i] = self.decap_with_snapshots(&sessions, &table, now_ns, records[i], outs[i]);
         }
         count
     }

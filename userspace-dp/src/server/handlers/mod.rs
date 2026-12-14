@@ -36,6 +36,7 @@
 //     (#5294/#16584).
 
 mod binding;
+mod cgnat;
 mod export;
 mod forwarding;
 mod forwarding_groups;
@@ -45,7 +46,6 @@ mod inject_packet;
 mod l2;
 mod lb;
 mod neighbors;
-mod cgnat;
 mod observability;
 mod pcp;
 mod policy_list;
@@ -577,14 +577,18 @@ pub(crate) fn handle_stream(
         }
     }
 
-    // #19578: serve read/drain Tailscale control verbs off the global
-    // `ServerState` mutex by cloning the `Arc<TailscaleRuntime>` in a
-    // nanosecond critical section before hex-encoding punted frames or
-    // building peer status rows.
+    // #19578/#19608/#19620: serve ALL Tailscale control verbs off the global
+    // `ServerState` mutex by cloning `Arc<TailscaleRuntime>` in a nanosecond
+    // critical section so `tailscale-wg-ctrl` thread joins (`apply_claim`),
+    // peer sync, DERP injection, and punt hex-encoding never block `ServerState`.
     let tailscale_off_lock = mode == SocketMode::Main
         && matches!(
             request.request_type.as_str(),
-            "tailscale_drain_punt" | "tailscale_status"
+            "tailscale_claim"
+                | "tailscale_sync_peers"
+                | "tailscale_drain_punt"
+                | "tailscale_inject_derp"
+                | "tailscale_status"
         );
     if tailscale_off_lock {
         let ts_runtime = {
@@ -598,10 +602,26 @@ pub(crate) fn handle_stream(
             }
             Arc::clone(&guard.afxdp.tailscale)
         };
-        if request.request_type == "tailscale_drain_punt" {
-            tailscale::drain_punt_off_lock(&ts_runtime, request.tailscale.as_ref(), &mut response);
-        } else {
-            tailscale::status_off_lock(&ts_runtime, &mut response);
+        match request.request_type.as_str() {
+            "tailscale_claim" => {
+                tailscale::claim_off_lock(&ts_runtime, request.tailscale, &mut response);
+            }
+            "tailscale_sync_peers" => {
+                tailscale::sync_peers_off_lock(&ts_runtime, request.tailscale, &mut response);
+            }
+            "tailscale_drain_punt" => {
+                tailscale::drain_punt_off_lock(
+                    &ts_runtime,
+                    request.tailscale.as_ref(),
+                    &mut response,
+                );
+            }
+            "tailscale_inject_derp" => {
+                tailscale::inject_derp_off_lock(&ts_runtime, request.tailscale, &mut response);
+            }
+            _ => {
+                tailscale::status_off_lock(&ts_runtime, &mut response);
+            }
         }
         if !suppress_status {
             attach_status_after_wait(&state, &running, &mut response);
@@ -723,10 +743,6 @@ pub(crate) fn handle_stream(
                     response.ok = false;
                     response.error = "missing geoip payload".to_string();
                 }
-            }
-            "tailscale_claim" => tailscale::claim(&mut guard, request.tailscale, &mut response),
-            "tailscale_sync_peers" => {
-                tailscale::sync_peers(&mut guard, request.tailscale, &mut response)
             }
             "update_fabrics" => {
                 if let Some(fabrics) = request.fabrics.as_ref() {

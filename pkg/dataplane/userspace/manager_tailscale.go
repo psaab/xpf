@@ -192,6 +192,33 @@ func (m *Manager) TailscaleDrainPunt(max uint32) ([]TailscalePuntPacketWire, *Ta
 	return resp.Tailscale.Punted, resp.Tailscale.Status, nil
 }
 
+// TailscaleInjectDERP delivers an inbound DERP-relayed WireGuard handshake or
+// encrypted transport payload to `xpf-userspace-dp` off m.mu (#19619).
+func (m *Manager) TailscaleInjectDERP(req TailscaleDerpInjectRequest) (*TailscaleStatusWire, error) {
+	m.mu.Lock()
+	if m.proc == nil && m.controlLockedTransportHook == nil {
+		m.mu.Unlock()
+		return nil, errors.New("userspace dataplane helper not running")
+	}
+	sock := m.cfg.ControlSocket
+	m.mu.Unlock()
+
+	resp, err := m.requestDetailedAtSocket(ControlRequest{
+		Type:           "tailscale_inject_derp",
+		SuppressStatus: true,
+		Tailscale: &TailscaleControlRequest{
+			DERPInject: &req,
+		},
+	}, sock)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Tailscale == nil {
+		return nil, nil
+	}
+	return resp.Tailscale.Status, nil
+}
+
 // TailscaleStatus queries live Tailscale AF_XDP fast-path status and counters
 // without holding m.mu across socket IPC (#19620).
 func (m *Manager) TailscaleStatus() (*TailscaleStatusWire, error) {
@@ -240,6 +267,14 @@ func (a *LegacyDataPlaneAdapter) TailscaleDrainPunt(max uint32) ([]TailscalePunt
 		return nil, nil, err
 	}
 	return m.TailscaleDrainPunt(max)
+}
+
+func (a *LegacyDataPlaneAdapter) TailscaleInjectDERP(req TailscaleDerpInjectRequest) (*TailscaleStatusWire, error) {
+	m, err := a.managerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	return m.TailscaleInjectDERP(req)
 }
 
 func (a *LegacyDataPlaneAdapter) TailscaleStatus() (*TailscaleStatusWire, error) {

@@ -74,8 +74,20 @@ pub(crate) struct TailscaleControlRequest {
     pub claim: Option<TailscaleClaimRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_sync: Option<TailscalePeerSyncRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derp_inject: Option<TailscaleDerpInjectRequest>,
     #[serde(default)]
     pub max_punt_drain: u32,
+}
+
+/// Injects an inbound DERP-relayed WireGuard handshake or encrypted transport
+/// frame from the Go controller into `TailscaleRuntime` (#19619).
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub(crate) struct TailscaleDerpInjectRequest {
+    #[serde(default)]
+    pub from_pub_hex: String,
+    #[serde(default)]
+    pub payload_hex: String,
 }
 
 /// Claims/updates (or releases) the Tailscale UDP transport port and fast-path runtime state.
@@ -130,7 +142,10 @@ impl fmt::Debug for TailscaleClaimRequest {
             .field("punt_queue_capacity", &self.punt_queue_capacity)
             .field("logical_ifindex", &self.logical_ifindex)
             .field("release", &self.release)
-            .field("tailscale_local_privkey_hex", &self.tailscale_local_privkey_hex)
+            .field(
+                "tailscale_local_privkey_hex",
+                &self.tailscale_local_privkey_hex,
+            )
             .finish()
     }
 }
@@ -194,7 +209,11 @@ impl fmt::Debug for TailscalePeerWire {
 pub(crate) struct TailscaleControlResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<TailscaleStatusWire>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "null_tolerant_vec")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_tolerant_vec"
+    )]
     pub punted: Vec<TailscalePuntPacketWire>,
 }
 

@@ -29,18 +29,18 @@ use ipnet::IpNet;
 use rustc_hash::FxHashMap;
 use zeroize::Zeroizing;
 
+use self::handshake::{
+    TailscaleControlThreadHandle, TailscaleHandshakeShared, is_valid_wg_handshake_frame,
+    spawn_tailscale_control_thread, stop_tailscale_control_thread,
+};
+#[cfg(test)]
+use self::handshake::{drive_handshake_tick_for_engine, drive_handshake_tick_with_derp};
+#[cfg(test)]
+pub(crate) use self::punt::{AlignedPuntCounters, DISCO_MAGIC, STUN_MAGIC_COOKIE};
 pub(crate) use self::punt::{
     AlignedRxCounters, AlignedStandbyCounters, AlignedTxCounters, DEFAULT_PUNT_QUEUE_CAPACITY,
     TailscaleDatagramClass, classify_tailscale_payload, decode_hex_32, decode_hex_32_zeroizing,
     encode_hex,
-};
-#[cfg(test)]
-pub(crate) use self::punt::{AlignedPuntCounters, DISCO_MAGIC, STUN_MAGIC_COOKIE};
-#[cfg(test)]
-use self::handshake::drive_handshake_tick_for_engine;
-use self::handshake::{
-    TailscaleControlThreadHandle, TailscaleHandshakeShared, is_valid_wg_handshake_frame,
-    spawn_tailscale_control_thread, stop_tailscale_control_thread,
 };
 use self::punt::{DiscoPriorityPuntQueue, write_outer_l2_l3_udp_headers};
 
@@ -57,9 +57,7 @@ use crate::afxdp::logical_ingress::{LogicalIngressParams, build_logical_ingress_
 use crate::afxdp::poll_stages::WgDecapStage;
 use crate::afxdp::wg::engine::{DecapError, EncapError, WgEngine, WgEngineConfig, WgPeerConfig};
 use crate::afxdp::wg::session::SessionRole;
-use crate::afxdp::wg::{
-    POLY1305_TAG_LEN, WG_DATA_HEADER_LEN, WG_ZERO_PSK, padded_len_capped,
-};
+use crate::afxdp::wg::{POLY1305_TAG_LEN, WG_DATA_HEADER_LEN, WG_ZERO_PSK, padded_len_capped};
 use crate::afxdp::{
     ForwardPacketMeta, ForwardingDisposition, ForwardingState, HAGroupRuntime, SessionDecision,
     ShardedNeighborMap, UserspaceDpMeta, lookup_forwarding_resolution_in_table_with_dynamic,
@@ -80,13 +78,13 @@ pub(crate) const MAX_ALLOWED_IPS_PER_PEER: usize = 256;
 /// Maximum identifier length for interface / zone / routing-instance names.
 const MAX_IDENT_LEN: usize = 128;
 
-struct TailscalePeerMeta {
-    pubkey: [u8; 32],
-    endpoint: Option<SocketAddr>,
-    allowed_ips: Vec<IpNet>,
-    derp_region: u16,
-    rx_packets: Arc<AtomicU64>,
-    tx_packets: Arc<AtomicU64>,
+pub(super) struct TailscalePeerMeta {
+    pub(super) pubkey: [u8; 32],
+    pub(super) endpoint: Option<SocketAddr>,
+    pub(super) allowed_ips: Vec<IpNet>,
+    pub(super) derp_region: u16,
+    pub(super) rx_packets: Arc<AtomicU64>,
+    pub(super) tx_packets: Arc<AtomicU64>,
 }
 
 #[derive(Clone)]
@@ -113,7 +111,7 @@ pub(crate) struct TailscaleRuntime {
     /// Lock-free `#19592` WireGuard engine.
     wg_engine: Arc<ArcSwapOption<WgEngine>>,
     /// Lock-free peer table snapshot (swapped under `control_lock`).
-    peers: ArcSwap<FxHashMap<[u8; 32], Arc<TailscalePeerMeta>>>,
+    peers: Arc<ArcSwap<FxHashMap<[u8; 32], Arc<TailscalePeerMeta>>>>,
     /// Authoritative HA RG runtime shared with `Coordinator.ha.rg_runtime` (10s lease-aware).
     ha_rg_runtime: Arc<EpochArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
     /// Standalone active flag used ONLY when `ha_rg_id == 0`.
@@ -161,7 +159,7 @@ impl TailscaleRuntime {
             claimed_fast: AtomicBool::new(false),
             claim: Arc::new(ArcSwapOption::empty()),
             wg_engine: Arc::new(ArcSwapOption::empty()),
-            peers: ArcSwap::from_pointee(FxHashMap::default()),
+            peers: Arc::new(ArcSwap::from_pointee(FxHashMap::default())),
             ha_rg_runtime,
             standalone_ha_active: Arc::new(AtomicBool::new(false)),
             control_lock: Mutex::new(()),
@@ -182,9 +180,9 @@ impl TailscaleRuntime {
         self.claimed_fast.load(Ordering::Relaxed)
     }
 
-    /// Lock-free check whether `egress_ifindex` is the claimed Tailscale logical
-    /// interface, resolving `logical_ifindex == 0` through `forwarding` using the
-    /// same SSOT (`resolve_tailscale_logical_ifindex`) as RX decap.
+    /// Lock-free O(1) check whether `egress_ifindex` is the claimed Tailscale
+    /// logical interface, avoiding linear forwarding-table scans on every
+    /// forwarded packet (#19611) and tolerating recreated `ts0` link ifindexes.
     #[inline]
     pub(in crate::afxdp) fn matches_egress_ifindex_in(
         &self,
@@ -195,14 +193,39 @@ impl TailscaleRuntime {
             return false;
         }
         let claim = self.claim.load();
-        claim.as_ref().is_some_and(|c| {
-            resolve_tailscale_logical_ifindex(c, forwarding) == Some(egress_ifindex)
-        })
+        let Some(c) = claim.as_ref() else {
+            return false;
+        };
+        if c.logical_ifindex > 0 {
+            if c.logical_ifindex == egress_ifindex {
+                return true;
+            }
+            // If the previously claimed logical_ifindex is still bound to the
+            // claimed interface name, this egress_ifindex is a different link.
+            if forwarding
+                .ifindex_to_name
+                .get(&c.logical_ifindex)
+                .is_some_and(|n| n == &c.interface)
+            {
+                return false;
+            }
+        }
+        if c.interface.is_empty() {
+            return false;
+        }
+        forwarding
+            .ifindex_to_name
+            .get(&egress_ifindex)
+            .is_some_and(|n| n == &c.interface)
+            || forwarding
+                .ifindex_to_config_name
+                .get(&egress_ifindex)
+                .is_some_and(|n| n == &c.interface)
     }
 
     /// 10s lease-aware, fail-closed HA active check bound to `Coordinator.ha.rg_runtime`.
     #[inline]
-    fn is_ha_active_for(&self, claim: &TailscaleClaimConfig) -> bool {
+    pub(super) fn is_ha_active_for(&self, claim: &TailscaleClaimConfig) -> bool {
         if claim.ha_rg_id <= 0 {
             return self.standalone_ha_active.load(Ordering::Acquire);
         }
@@ -276,17 +299,17 @@ impl TailscaleRuntime {
         };
 
         let existing_engine = self.wg_engine.load_full();
-        let new_privkey: Option<Zeroizing<[u8; 32]>> = if !req.tailscale_local_privkey_hex.is_empty()
-        {
-            let decoded = decode_hex_32_zeroizing(&req.tailscale_local_privkey_hex)
-                .map_err(|e| format!("tailscale_claim: invalid local private key: {e}"))?;
-            if *decoded == [0u8; 32] {
-                return Err("tailscale_claim: local private key must be non-zero".into());
-            }
-            Some(decoded)
-        } else {
-            None
-        };
+        let new_privkey: Option<Zeroizing<[u8; 32]>> =
+            if !req.tailscale_local_privkey_hex.is_empty() {
+                let decoded = decode_hex_32_zeroizing(&req.tailscale_local_privkey_hex)
+                    .map_err(|e| format!("tailscale_claim: invalid local private key: {e}"))?;
+                if *decoded == [0u8; 32] {
+                    return Err("tailscale_claim: local private key must be non-zero".into());
+                }
+                Some(decoded)
+            } else {
+                None
+            };
 
         let need_new_engine = match (&existing_engine, &new_privkey) {
             (None, None) => {
@@ -333,17 +356,27 @@ impl TailscaleRuntime {
             derp_bulk_shed: req.derp_bulk_shed,
             logical_ifindex: req.logical_ifindex,
         });
+        let is_active = self.is_ha_active_for(&cfg);
+        let bind_key = (
+            req.listen_port,
+            transport_addr,
+            transport_addr6,
+            req.routing_instance.clone(),
+        );
         self.claim.store(Some(cfg));
         self.claimed_fast.store(true, Ordering::Release);
 
-        let bind_key = (req.listen_port, transport_addr, transport_addr6);
-        if self.handshake_shared.auto_thread_enabled() {
+        // HA standby nodes MUST NOT spawn `tailscale-wg-ctrl` or bind/hold UDP
+        // listen_port sockets (#19608/#19617/#19618).
+        if !is_active {
+            stop_tailscale_control_thread(&self.control_thread, &self.handshake_shared);
+        } else if self.handshake_shared.auto_thread_enabled() {
             let need_spawn = {
                 let guard = self
                     .control_thread
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                !guard.as_ref().is_some_and(|h| h.matches_bind(bind_key))
+                !guard.as_ref().is_some_and(|h| h.matches_bind(&bind_key))
             };
             if need_spawn {
                 stop_tailscale_control_thread(&self.control_thread, &self.handshake_shared);
@@ -351,6 +384,7 @@ impl TailscaleRuntime {
                     bind_key,
                     Arc::clone(&self.claim),
                     Arc::clone(&self.wg_engine),
+                    Arc::clone(&self.peers),
                     Arc::clone(&self.ha_rg_runtime),
                     Arc::clone(&self.standalone_ha_active),
                     Arc::clone(&self.punt_queue),
@@ -435,10 +469,12 @@ impl TailscaleRuntime {
             let endpoint = if pw.endpoint.is_empty() {
                 None
             } else {
-                let sa = pw
-                    .endpoint
-                    .parse::<SocketAddr>()
-                    .map_err(|e| format!("tailscale_sync_peers: invalid endpoint {}: {e}", pw.endpoint))?;
+                let sa = pw.endpoint.parse::<SocketAddr>().map_err(|e| {
+                    format!(
+                        "tailscale_sync_peers: invalid endpoint {}: {e}",
+                        pw.endpoint
+                    )
+                })?;
                 if sa.port() == 0 || sa.ip().is_unspecified() {
                     return Err(format!(
                         "tailscale_sync_peers: endpoint {} must have non-zero IP and port",
@@ -526,9 +562,7 @@ impl TailscaleRuntime {
         }
 
         let current_peers = self.peers.load();
-        let has_explicit_removes = ops
-            .iter()
-            .any(|op| matches!(op, ValidatedOp::Remove(_)));
+        let has_explicit_removes = ops.iter().any(|op| matches!(op, ValidatedOp::Remove(_)));
         // Full-snapshot replacement semantics (#19610): when the request carries
         // no explicit incremental `remove: true` ops (all production Go map syncs
         // and HA demotion clears with empty `peers`), rebuild `next_peers` from
@@ -599,6 +633,12 @@ impl TailscaleRuntime {
             .collect();
 
         engine.reconcile_peers(&wg_configs);
+        // Sync authoritative endpoints (including `None` for DERP-only fallback)
+        // so stale `WgPeer::live_endpoint` overrides never pin AF_XDP TX or
+        // rekeys to an outdated address after DISCO roaming or coordinator moves (#19608/#19621).
+        for p in next_peers.values() {
+            engine.set_authoritative_endpoint(&p.pubkey, p.endpoint);
+        }
 
         for spec in installs {
             if engine.peer_has_local_index(&spec.pubkey, spec.local_index) {
@@ -826,13 +866,20 @@ impl TailscaleRuntime {
         }
 
         if class == TailscaleDatagramClass::WgHandshake && is_valid_wg_handshake_frame(record) {
-            self.punt_queue
-                .counters
-                .handshake_punted
-                .fetch_add(1, Ordering::Relaxed);
-            let _ = self
+            if self
                 .handshake_shared
-                .enqueue_inbound(SocketAddr::new(src_ip, src_port), record);
+                .enqueue_inbound(SocketAddr::new(src_ip, src_port), record)
+            {
+                self.punt_queue
+                    .counters
+                    .handshake_punted
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.punt_queue
+                    .counters
+                    .queue_drops
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             return WgDecapStage::Buffered;
         }
 
@@ -898,8 +945,9 @@ impl TailscaleRuntime {
         let engine_guard = self.wg_engine.load();
         let engine = engine_guard.as_ref()?;
         let inner_dst = decision.nat.rewrite_dst.or_else(|| {
-            let l3 = frame_l3_offset(inner_frame)
-                .or_else(|| nibble_trusted_stamp(inner_frame, inner_l3_offset, inner_addr_family))?;
+            let l3 = frame_l3_offset(inner_frame).or_else(|| {
+                nibble_trusted_stamp(inner_frame, inner_l3_offset, inner_addr_family)
+            })?;
             let pkt = inner_frame.get(l3..)?;
             inner_dst_ip(pkt, inner_addr_family)
         })?;
@@ -908,6 +956,51 @@ impl TailscaleRuntime {
         let judged_outer =
             self.resolve_underlay_egress(claim, forwarding, peer_endpoint.ip(), dynamic_neighbors)?;
         Some(judged_outer.egress_ifindex)
+    }
+
+    /// Lock-free check whether a forwarded packet egressing `ts0` targets a
+    /// DERP-only peer (`endpoint == None && derp_region > 0`) that has no XSK
+    /// physical TX binding and must run through `encap_egress_frame` ->
+    /// `derp_egress` punt fallback (#19619).
+    #[inline]
+    pub(in crate::afxdp) fn is_relay_only_egress_candidate(
+        &self,
+        decision: &SessionDecision,
+        forwarding: &ForwardingState,
+        inner_frame: &[u8],
+        inner_addr_family: u8,
+        inner_l3_offset: u16,
+    ) -> bool {
+        if !self.matches_egress_ifindex_in(forwarding, decision.resolution.egress_ifindex) {
+            return false;
+        }
+        let claim_guard = self.claim.load();
+        let Some(claim) = claim_guard.as_ref() else {
+            return false;
+        };
+        if !self.is_ha_active_for(claim) {
+            return false;
+        }
+        let engine_guard = self.wg_engine.load();
+        let Some(engine) = engine_guard.as_ref() else {
+            return false;
+        };
+        let Some(inner_dst) = decision.nat.rewrite_dst.or_else(|| {
+            let l3 = frame_l3_offset(inner_frame).or_else(|| {
+                nibble_trusted_stamp(inner_frame, inner_l3_offset, inner_addr_family)
+            })?;
+            let pkt = inner_frame.get(l3..)?;
+            inner_dst_ip(pkt, inner_addr_family)
+        }) else {
+            return false;
+        };
+        let Some((peer_pubkey, None)) = engine.peer_for_dest(inner_dst) else {
+            return false;
+        };
+        self.peers
+            .load()
+            .get(&peer_pubkey)
+            .is_some_and(|p| p.derp_region > 0)
     }
 
     /// Compute inner MTU for PMTUD/PTB on a Tailscale logical egress flow.
@@ -1000,8 +1093,9 @@ impl TailscaleRuntime {
                         self.bump_peer_tx(&peer_pubkey, 1);
                     }
                     Err(EncapError::NoSession) => {
-                        engine.request_handshake(&peer_pubkey, monotonic_nanos());
-                        self.handshake_shared.notify();
+                        if engine.request_handshake(&peer_pubkey, monotonic_nanos()) {
+                            self.handshake_shared.notify_fast();
+                        }
                     }
                     Err(_) => {}
                 }
@@ -1076,8 +1170,9 @@ impl TailscaleRuntime {
             ) {
                 Ok(o) => o,
                 Err(EncapError::NoSession) => {
-                    engine.request_handshake(&peer_pubkey, monotonic_nanos());
-                    self.handshake_shared.notify();
+                    if engine.request_handshake(&peer_pubkey, monotonic_nanos()) {
+                        self.handshake_shared.notify_fast();
+                    }
                     return None;
                 }
                 Err(_) => return None,
@@ -1153,7 +1248,7 @@ impl TailscaleRuntime {
                     derp_region: p.derp_region,
                     has_session: engine_guard
                         .as_ref()
-                        .is_some_and(|e| e.peer_has_active_session(&p.pubkey)),
+                        .is_some_and(|e| e.peer_has_confirmed_session(&p.pubkey)),
                     rx_packets: p.rx_packets.load(Ordering::Relaxed),
                     tx_packets: p.tx_packets.load(Ordering::Relaxed),
                 })
@@ -1237,27 +1332,15 @@ impl TailscaleRuntime {
                 .counters
                 .disco_evictions
                 .load(Ordering::Relaxed),
-            stun_punted: self
-                .punt_queue
-                .counters
-                .stun_punted
-                .load(Ordering::Relaxed),
+            stun_punted: self.punt_queue.counters.stun_punted.load(Ordering::Relaxed),
             handshake_punted: self
                 .punt_queue
                 .counters
                 .handshake_punted
                 .load(Ordering::Relaxed),
-            derp_shed: self
-                .punt_queue
-                .counters
-                .derp_shed
-                .load(Ordering::Relaxed),
+            derp_shed: self.punt_queue.counters.derp_shed.load(Ordering::Relaxed),
             punt_queue_depth: self.punt_queue.depth(),
-            punt_queue_drops: self
-                .punt_queue
-                .counters
-                .queue_drops
-                .load(Ordering::Relaxed),
+            punt_queue_drops: self.punt_queue.counters.queue_drops.load(Ordering::Relaxed),
             ha_standby_drops: self
                 .standby_counters
                 .ha_standby_drops
@@ -1267,7 +1350,7 @@ impl TailscaleRuntime {
     }
 
     #[inline]
-    fn bump_peer_rx(&self, pubkey: &[u8; 32]) {
+    pub(super) fn bump_peer_rx(&self, pubkey: &[u8; 32]) {
         let guard = self.peers.load();
         if let Some(p) = guard.get(pubkey) {
             p.rx_packets.fetch_add(1, Ordering::Relaxed);
@@ -1288,7 +1371,13 @@ fn resolve_tailscale_logical_ifindex(
     claim: &TailscaleClaimConfig,
     forwarding: &ForwardingState,
 ) -> Option<i32> {
-    if claim.logical_ifindex > 0 {
+    if claim.logical_ifindex > 0
+        && (claim.interface.is_empty()
+            || forwarding
+                .ifindex_to_name
+                .get(&claim.logical_ifindex)
+                .is_none_or(|n| n == &claim.interface))
+    {
         return Some(claim.logical_ifindex);
     }
     if claim.interface.is_empty() {
@@ -1328,10 +1417,7 @@ fn parse_outer_ips(outer: &[u8], meta: UserspaceDpMeta) -> Option<(IpAddr, IpAdd
             let mut d = [0u8; 16];
             s.copy_from_slice(src);
             d.copy_from_slice(dst);
-            Some((
-                IpAddr::V6(Ipv6Addr::from(s)),
-                IpAddr::V6(Ipv6Addr::from(d)),
-            ))
+            Some((IpAddr::V6(Ipv6Addr::from(s)), IpAddr::V6(Ipv6Addr::from(d))))
         }
         _ => None,
     }

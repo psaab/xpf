@@ -169,7 +169,10 @@ impl TailscaleRuntime {
         Ok(n)
     }
 
-    #[expect(clippy::too_many_arguments, reason = "explicit outer L2/L3/L4 header parameters")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit outer L2/L3/L4 header parameters"
+    )]
     fn build_outer_udp_frame(
         &self,
         dst_mac: [u8; 6],
@@ -688,14 +691,30 @@ fn real_afxdp_stage_wg_decap_decaps_and_punts_with_filter_and_ecn() {
 
     // 1. Pre-AEAD underlay input filter denial returns FilterDropped before decrypt.
     let mut deny_filter = |_: &[u8], _: UserspaceDpMeta| false;
-    let denied = stage_wg_decap(&raw_frame, meta, &fwd, &scratch, &mut reasm, 0, &mut deny_filter);
+    let denied = stage_wg_decap(
+        &raw_frame,
+        meta,
+        &fwd,
+        &scratch,
+        &mut reasm,
+        0,
+        &mut deny_filter,
+    );
     assert!(matches!(denied, WgDecapStage::FilterDropped));
     assert_eq!(ts_rx.status().wg_fastpath_rx_packets, 0);
 
     // 2. Permitted frame decaps into synthetic Ethernet frame bound to logical_ifindex 77,
     //    with RFC 6040 ECN upgraded to CE (0x03) and inherited generations!
     let mut allow_filter = |_: &[u8], _: UserspaceDpMeta| true;
-    let res = stage_wg_decap(&raw_frame, meta, &fwd, &scratch, &mut reasm, 0, &mut allow_filter);
+    let res = stage_wg_decap(
+        &raw_frame,
+        meta,
+        &fwd,
+        &scratch,
+        &mut reasm,
+        0,
+        &mut allow_filter,
+    );
     match res {
         WgDecapStage::Decapped(inner_meta, synth) => {
             assert_eq!(inner_meta.ingress_ifindex, 77);
@@ -1312,10 +1331,7 @@ fn live_afxdp_egress_target_and_l3_encap_to_decap_roundtrip() {
     // 2. flow_cache_hit_requires_pending_forward MUST be true (never inline/in-place cleartext rewrite)!
     assert!(
         crate::afxdp::tx::dispatch::flow_cache_hit_requires_pending_forward(
-            &lan_in,
-            in_meta,
-            &decision,
-            &fwd_tx,
+            &lan_in, in_meta, &decision, &fwd_tx,
         ),
         "Tailscale logical egress must force pending_forward copy/encap path"
     );
@@ -1555,7 +1571,9 @@ fn drain_punt_status_summary_is_peer_count_independent_19620() {
     let sum_small = rt.status_summary();
     assert_eq!(sum_small.peer_count, 1);
     assert!(sum_small.peers.is_empty());
-    let bytes_small = serde_json::to_vec(&sum_small).expect("serialize small").len();
+    let bytes_small = serde_json::to_vec(&sum_small)
+        .expect("serialize small")
+        .len();
 
     // 256 peer cardinality with 16 prefixes each
     rt.sync_peers(&TailscalePeerSyncRequest {
@@ -1569,7 +1587,9 @@ fn drain_punt_status_summary_is_peer_count_independent_19620() {
         sum_large.peers.is_empty(),
         "status_summary must not serialize per-peer rows on routine punt drain"
     );
-    let bytes_large = serde_json::to_vec(&sum_large).expect("serialize large").len();
+    let bytes_large = serde_json::to_vec(&sum_large)
+        .expect("serialize large")
+        .len();
     assert!(
         bytes_large.abs_diff(bytes_small) <= 4,
         "status_summary serialized size must stay O(1): small={bytes_small} large={bytes_large}"
@@ -1663,22 +1683,23 @@ fn production_metadata_only_noise_ik_handshake_rekey_and_helper_restart_19608() 
     let priv_a_hex = sample_privkey_hex(0x41);
     let priv_b_hex = sample_privkey_hex(0x52);
 
-    let setup_node = |priv_hex: &str, local_ip: Ipv4Addr, logical_ifindex: i32| -> Arc<TailscaleRuntime> {
-        let rt = Arc::new(TailscaleRuntime::default());
-        rt.disable_auto_control_thread();
-        rt.apply_claim(&TailscaleClaimRequest {
-            interface: "ts0".into(),
-            listen_port: 41641,
-            transport_addr: local_ip.to_string(),
-            zone: "tailscale".into(),
-            logical_ifindex,
-            ha_active: true,
-            tailscale_local_privkey_hex: priv_hex.into(),
-            ..Default::default()
-        })
-        .expect("claim");
-        rt
-    };
+    let setup_node =
+        |priv_hex: &str, local_ip: Ipv4Addr, logical_ifindex: i32| -> Arc<TailscaleRuntime> {
+            let rt = Arc::new(TailscaleRuntime::default());
+            rt.disable_auto_control_thread();
+            rt.apply_claim(&TailscaleClaimRequest {
+                interface: "ts0".into(),
+                listen_port: 41641,
+                transport_addr: local_ip.to_string(),
+                zone: "tailscale".into(),
+                logical_ifindex,
+                ha_active: true,
+                tailscale_local_privkey_hex: priv_hex.into(),
+                ..Default::default()
+            })
+            .expect("claim");
+            rt
+        };
 
     let node_a = setup_node(&priv_a_hex, ip_a, 77);
     let node_b = setup_node(&priv_b_hex, ip_b, 88);
@@ -1735,11 +1756,11 @@ fn production_metadata_only_noise_ik_handshake_rekey_and_helper_restart_19608() 
         let mut allow = |_: &[u8], _: UserspaceDpMeta| true;
 
         let mut feed_udp = |dst_ts: &Arc<TailscaleRuntime>,
-                        src_ts: &Arc<TailscaleRuntime>,
-                        src_ip: Ipv4Addr,
-                        dst_ip: Ipv4Addr,
-                        dst_fwd: &ForwardingState,
-                        payload: &[u8]| {
+                            src_ts: &Arc<TailscaleRuntime>,
+                            src_ip: Ipv4Addr,
+                            dst_ip: Ipv4Addr,
+                            dst_fwd: &ForwardingState,
+                            payload: &[u8]| {
             let mut wire = vec![0u8; 512];
             let len = src_ts
                 .build_outer_udp_frame(
@@ -1799,8 +1820,14 @@ fn production_metadata_only_noise_ik_handshake_rekey_and_helper_restart_19608() 
 
     let t0 = monotonic_nanos();
     pump_handshake(&node_a, &node_b, ip_a, ip_b, &fwd_a, &fwd_b, t0);
-    assert!(node_a.status().peers[0].has_session, "node A must have negotiated session");
-    assert!(node_b.status().peers[0].has_session, "node B must have negotiated session");
+    assert!(
+        node_a.status().peers[0].has_session,
+        "node A must have negotiated session"
+    );
+    assert!(
+        node_b.status().peers[0].has_session,
+        "node B must have negotiated session"
+    );
 
     // 2. Bidirectional encrypted fast-path traffic A -> B AND B -> A!
     let verify_bidir = |a: &Arc<TailscaleRuntime>,
@@ -1856,7 +1883,14 @@ fn production_metadata_only_noise_ik_handshake_rekey_and_helper_restart_19608() 
         }
     };
 
-    verify_bidir(&node_a, &node_b, &fwd_a, &fwd_b, b"hello-noise-ab", b"reply-noise-ba");
+    verify_bidir(
+        &node_a,
+        &node_b,
+        &fwd_a,
+        &fwd_b,
+        b"hello-noise-ab",
+        b"reply-noise-ba",
+    );
 
     // 3. Rekey: request rekey on A, negotiate fresh session with new local_index, verify traffic!
     let idx_before = node_a
@@ -1865,21 +1899,41 @@ fn production_metadata_only_noise_ik_handshake_rekey_and_helper_restart_19608() 
         .unwrap()
         .current_session_local_index(&pub_b);
     node_a.wg_engine.load_full().unwrap().request_rekey(&pub_b);
-    pump_handshake(&node_a, &node_b, ip_a, ip_b, &fwd_a, &fwd_b, t0 + 10_000_000_000);
+    pump_handshake(
+        &node_a,
+        &node_b,
+        ip_a,
+        ip_b,
+        &fwd_a,
+        &fwd_b,
+        t0 + 10_000_000_000,
+    );
     let idx_after = node_a
         .wg_engine
         .load_full()
         .unwrap()
         .current_session_local_index(&pub_b);
-    assert_ne!(idx_before, idx_after, "rekey must install a fresh session local_index");
-    verify_bidir(&node_a, &node_b, &fwd_a, &fwd_b, b"post-rekey-ab", b"post-rekey-ba");
+    assert_ne!(
+        idx_before, idx_after,
+        "rekey must install a fresh session local_index"
+    );
+    verify_bidir(
+        &node_a,
+        &node_b,
+        &fwd_a,
+        &fwd_b,
+        b"post-rekey-ab",
+        b"post-rekey-ba",
+    );
 
     // 4. Fresh helper restart on node A (replay ONLY claim + key-stripped peer metadata):
     // Wait > 2 whitened TAI64N ticks (~35ms) so the fresh helper's wall-clock
     // TAI64N advances past the pre-restart rekey's whitened tick (RFC anti-replay).
     std::thread::sleep(std::time::Duration::from_millis(40));
     let node_a_restarted = setup_node(&priv_a_hex, ip_a, 77);
-    node_a_restarted.sync_peers(&sync_a_req).expect("replay sync A");
+    node_a_restarted
+        .sync_peers(&sync_a_req)
+        .expect("replay sync A");
     assert!(!node_a_restarted.status().peers[0].has_session);
     let fwd_a2 = build_fwd(&node_a_restarted, ip_a, ip_b, 77);
 
@@ -1920,6 +1974,8 @@ fn tailscale_control_thread_negotiates_over_real_udp_sockets_19608() {
 
     let rt_a = Arc::new(TailscaleRuntime::default());
     let rt_b = Arc::new(TailscaleRuntime::default());
+    rt_a.handshake_shared.set_auto_thread(true);
+    rt_b.handshake_shared.set_auto_thread(true);
 
     rt_a.apply_claim(&TailscaleClaimRequest {
         interface: "ts0".into(),
@@ -1986,5 +2042,439 @@ fn tailscale_control_thread_negotiates_over_real_udp_sockets_19608() {
     assert!(
         rt_b.status().peers[0].has_session,
         "node B control thread did not complete live UDP Noise IK handshake"
+    );
+}
+
+#[test]
+fn standby_apply_claim_does_not_spawn_control_thread_19608() {
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind probe");
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let rt = TailscaleRuntime::default();
+    rt.handshake_shared.set_auto_thread(true);
+
+    // HA standby claim MUST NOT spawn tailscale-wg-ctrl or hold UDP sockets.
+    rt.apply_claim(&TailscaleClaimRequest {
+        interface: "ts0".into(),
+        listen_port: port,
+        transport_addr: "127.0.0.1".into(),
+        ha_active: false,
+        tailscale_local_privkey_hex: sample_privkey_hex(0x81).into(),
+        ..Default::default()
+    })
+    .expect("standby claim");
+    assert!(
+        rt.control_thread.lock().unwrap().is_none(),
+        "HA standby claim must not spawn tailscale-wg-ctrl thread"
+    );
+
+    // Promotion to active MUST spawn the control thread.
+    rt.apply_claim(&TailscaleClaimRequest {
+        interface: "ts0".into(),
+        listen_port: port,
+        transport_addr: "127.0.0.1".into(),
+        ha_active: true,
+        tailscale_local_privkey_hex: sample_privkey_hex(0x81).into(),
+        ..Default::default()
+    })
+    .expect("active claim");
+    assert!(
+        rt.control_thread.lock().unwrap().is_some(),
+        "HA active claim must spawn tailscale-wg-ctrl thread"
+    );
+
+    // Demotion back to standby MUST stop the control thread.
+    rt.apply_claim(&TailscaleClaimRequest {
+        interface: "ts0".into(),
+        listen_port: port,
+        transport_addr: "127.0.0.1".into(),
+        ha_active: false,
+        tailscale_local_privkey_hex: sample_privkey_hex(0x81).into(),
+        ..Default::default()
+    })
+    .expect("demote claim");
+    assert!(
+        rt.control_thread.lock().unwrap().is_none(),
+        "HA demotion must stop tailscale-wg-ctrl thread"
+    );
+}
+
+#[test]
+fn sync_peers_updates_and_clears_wg_live_endpoint_19608() {
+    let rt = TailscaleRuntime::default();
+    rt.apply_claim(&TailscaleClaimRequest {
+        interface: "ts0".into(),
+        listen_port: 41641,
+        ha_active: true,
+        tailscale_local_privkey_hex: sample_privkey_hex(0x82).into(),
+        ..Default::default()
+    })
+    .expect("claim");
+    let peer_pk = [0x33u8; 32];
+    let peer_hex = encode_hex(&peer_pk);
+
+    rt.sync_peers(&TailscalePeerSyncRequest {
+        interface: "ts0".into(),
+        peers: vec![TailscalePeerWire {
+            public_key_hex: peer_hex.clone(),
+            endpoint: "198.51.100.1:41641".into(),
+            allowed_ips: vec!["100.64.0.2/32".into()],
+            ..Default::default()
+        }],
+    })
+    .expect("initial sync");
+
+    // Simulate handshake learning a live_endpoint override.
+    let eng = rt.wg_engine.load_full().unwrap();
+    eng.adopt_live_endpoint(&peer_pk, "198.51.100.1:41641".parse().unwrap());
+
+    // 1. Go DISCO roam pushes a new endpoint: live_endpoint must NOT pin the old address.
+    rt.sync_peers(&TailscalePeerSyncRequest {
+        interface: "ts0".into(),
+        peers: vec![TailscalePeerWire {
+            public_key_hex: peer_hex.clone(),
+            endpoint: "203.0.113.55:41641".into(),
+            allowed_ips: vec!["100.64.0.2/32".into()],
+            ..Default::default()
+        }],
+    })
+    .expect("roam sync");
+    let eps = eng.peer_endpoints();
+    assert_eq!(
+        eps[0].1,
+        Some("203.0.113.55:41641".parse().unwrap()),
+        "WgEngine effective endpoint stayed pinned on stale live_endpoint after roam"
+    );
+
+    // 2. Transition to DERP-only (empty endpoint): live_endpoint MUST clear to None!
+    rt.sync_peers(&TailscalePeerSyncRequest {
+        interface: "ts0".into(),
+        peers: vec![TailscalePeerWire {
+            public_key_hex: peer_hex,
+            endpoint: String::new(),
+            allowed_ips: vec!["100.64.0.2/32".into()],
+            derp_region: 900,
+            ..Default::default()
+        }],
+    })
+    .expect("derp-only sync");
+    let eps_derp = eng.peer_endpoints();
+    assert_eq!(
+        eps_derp[0].1, None,
+        "WgEngine effective endpoint stayed pinned after DERP-only transition"
+    );
+}
+
+#[test]
+fn derp_only_noise_ik_handshake_and_egress_fallback_bidirectional_19619() {
+    let rt_a = TailscaleRuntime::default();
+    let rt_b = TailscaleRuntime::default();
+
+    rt_a.apply_claim(&TailscaleClaimRequest {
+        interface: "ts0".into(),
+        listen_port: 41641,
+        ha_active: true,
+        logical_ifindex: 77,
+        tailscale_local_privkey_hex: sample_privkey_hex(0x91).into(),
+        ..Default::default()
+    })
+    .expect("claim A");
+    rt_b.apply_claim(&TailscaleClaimRequest {
+        interface: "ts0".into(),
+        listen_port: 41641,
+        ha_active: true,
+        logical_ifindex: 88,
+        tailscale_local_privkey_hex: sample_privkey_hex(0x92).into(),
+        ..Default::default()
+    })
+    .expect("claim B");
+
+    let pub_a = rt_a.wg_engine.load_full().unwrap().local_public_key();
+    let pub_b = rt_b.wg_engine.load_full().unwrap().local_public_key();
+
+    // Both peers are DERP-only: endpoint == "" and derp_region == 900.
+    rt_a.sync_peers(&TailscalePeerSyncRequest {
+        interface: "ts0".into(),
+        peers: vec![TailscalePeerWire {
+            public_key_hex: encode_hex(&pub_b),
+            endpoint: String::new(),
+            allowed_ips: vec!["100.64.0.2/32".into()],
+            derp_region: 900,
+            ..Default::default()
+        }],
+    })
+    .expect("sync A");
+    rt_b.sync_peers(&TailscalePeerSyncRequest {
+        interface: "ts0".into(),
+        peers: vec![TailscalePeerWire {
+            public_key_hex: encode_hex(&pub_a),
+            endpoint: String::new(),
+            allowed_ips: vec!["100.64.0.1/32".into()],
+            derp_region: 900,
+            ..Default::default()
+        }],
+    })
+    .expect("sync B");
+
+    let mut fwd_a = ForwardingState::default();
+    fwd_a.ifindex_to_name.insert(77, "ts0".into());
+
+    let inner_ip =
+        sample_ipv4_udp_packet([100, 64, 0, 1], [100, 64, 0, 2], 0, b"derp-bidir-payload");
+    let mut inner_eth = vec![0u8; 14 + inner_ip.len()];
+    inner_eth[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    inner_eth[14..].copy_from_slice(&inner_ip);
+    let in_meta = ForwardPacketMeta {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_UDP,
+        l3_offset: 14,
+        l4_offset: 34,
+        ..Default::default()
+    };
+    let decision = SessionDecision {
+        resolution: crate::afxdp::ForwardingResolution {
+            disposition: ForwardingDisposition::ForwardCandidate,
+            local_ifindex: 0,
+            egress_ifindex: 77,
+            tx_ifindex: 0,
+            tunnel_endpoint_id: 0,
+            next_hop: None,
+            neighbor_mac: None,
+            src_mac: None,
+            tx_vlan_id: 0,
+            source_ifindex: 0,
+            route_mtu: 0,
+            transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
+        },
+        nat: crate::afxdp::NatDecision::default(),
+        install_table_domain: 0,
+        install_table_check: 0,
+    };
+
+    // TX dispatch MUST identify this relay-only peer so it doesn't drop at no_egress_binding.
+    assert!(
+        rt_a.is_relay_only_egress_candidate(
+            &decision,
+            &fwd_a,
+            &inner_eth,
+            in_meta.addr_family,
+            in_meta.l3_offset
+        ),
+        "DERP-only peer must be detected as relay-only egress candidate"
+    );
+
+    // First encap_egress_frame has NoSession -> arms handshake request on A.
+    assert!(
+        rt_a.encap_egress_frame(&inner_eth, in_meta, &decision, &fwd_a, None)
+            .is_none()
+    );
+
+    // Tick A with DERP enabled -> emits msg1 onto `derp_egress` punt queue (NOT `derp`!).
+    let eng_a = rt_a.wg_engine.load_full().unwrap();
+    let peers_a = rt_a.peers.load();
+    let direct_out = drive_handshake_tick_with_derp(
+        &eng_a,
+        &rt_a.handshake_shared,
+        Some(peers_a.as_ref()),
+        Some(&rt_a.punt_queue),
+        None,
+        monotonic_nanos(),
+    );
+    assert!(
+        direct_out.is_empty(),
+        "DERP-only peer must not emit direct UDP"
+    );
+    let punts_a1 = rt_a.drain_punted(8);
+    assert_eq!(punts_a1.len(), 1, "expected 1 DERP msg1 punt from A");
+    assert_eq!(punts_a1[0].kind, "derp_egress");
+    let raw_msg1 = super::punt::decode_hex_bytes(&punts_a1[0].payload_hex, 2048).unwrap();
+    assert_eq!(&raw_msg1[..4], b"DERP");
+    assert_eq!(&raw_msg1[4..36], &pub_b);
+
+    // Inject msg1 into B -> B responds with msg2 on `derp_egress`.
+    rt_b.inject_derp_payload(&crate::protocol::TailscaleDerpInjectRequest {
+        from_pub_hex: encode_hex(&pub_a),
+        payload_hex: encode_hex(&raw_msg1[36..]),
+    })
+    .expect("inject msg1 into B");
+    let punts_b = rt_b.drain_punted(8);
+    assert_eq!(punts_b.len(), 1, "expected msg2 reply from B");
+    assert_eq!(punts_b[0].kind, "derp_egress");
+    let raw_msg2 = super::punt::decode_hex_bytes(&punts_b[0].payload_hex, 2048).unwrap();
+    assert_eq!(&raw_msg2[4..36], &pub_a);
+
+    // Inject msg2 into A -> A responds with 32-byte confirmation keepalive on `derp_egress`.
+    rt_a.inject_derp_payload(&crate::protocol::TailscaleDerpInjectRequest {
+        from_pub_hex: encode_hex(&pub_b),
+        payload_hex: encode_hex(&raw_msg2[36..]),
+    })
+    .expect("inject msg2 into A");
+    let punts_a2 = rt_a.drain_punted(8);
+    assert_eq!(punts_a2.len(), 1, "expected confirmation keepalive from A");
+    assert_eq!(punts_a2[0].kind, "derp_egress");
+    let raw_ka = super::punt::decode_hex_bytes(&punts_a2[0].payload_hex, 2048).unwrap();
+
+    // Inject confirmation keepalive into B -> BOTH nodes now have confirmed Noise IK sessions!
+    rt_b.inject_derp_payload(&crate::protocol::TailscaleDerpInjectRequest {
+        from_pub_hex: encode_hex(&pub_a),
+        payload_hex: encode_hex(&raw_ka[36..]),
+    })
+    .expect("inject keepalive into B");
+    assert!(
+        rt_a.status().peers[0].has_session,
+        "A must have DERP session"
+    );
+    assert!(
+        rt_b.status().peers[0].has_session,
+        "B must have DERP session"
+    );
+
+    // Now send real inner IPv4 packet from A -> encap_egress_frame -> `derp_egress` -> B decrypts!
+    assert!(
+        rt_a.encap_egress_frame(&inner_eth, in_meta, &decision, &fwd_a, None)
+            .is_none()
+    );
+    let data_punts = rt_a.drain_punted(8);
+    assert_eq!(
+        data_punts.len(),
+        1,
+        "expected encrypted data frame on derp_egress"
+    );
+    assert_eq!(data_punts[0].kind, "derp_egress");
+    let raw_data = super::punt::decode_hex_bytes(&data_punts[0].payload_hex, 2048).unwrap();
+    rt_b.inject_derp_payload(&crate::protocol::TailscaleDerpInjectRequest {
+        from_pub_hex: encode_hex(&pub_a),
+        payload_hex: encode_hex(&raw_data[36..]),
+    })
+    .expect("inject encrypted data into B");
+
+    let st_b = rt_b.status();
+    assert_eq!(
+        st_b.wg_fastpath_rx_packets, 1,
+        "B should have decrypted the DERP-relayed data packet"
+    );
+    assert_eq!(
+        st_b.wg_fastpath_drops, 0,
+        "DERP confirmation keepalive must not count as a drop"
+    );
+    assert!(
+        st_b.wg_fastpath_rx_bytes >= inner_ip.len() as u64,
+        "B rx_bytes must account for inner payload"
+    );
+}
+
+#[test]
+fn recreated_ts0_ifindex_matches_in_o1_19611() {
+    let rt = TailscaleRuntime::default();
+    rt.apply_claim(&TailscaleClaimRequest {
+        interface: "ts0".into(),
+        listen_port: 41641,
+        ha_active: true,
+        logical_ifindex: 77,
+        tailscale_local_privkey_hex: sample_privkey_hex(0x93).into(),
+        ..Default::default()
+    })
+    .expect("claim");
+
+    // Simulate `ts0` being recreated in kernel with new ifindex 88 while unrelated eth1 is 99.
+    let mut fwd = ForwardingState::default();
+    fwd.ifindex_to_name.insert(88, "ts0".into());
+    fwd.ifindex_to_name.insert(99, "eth1".into());
+
+    assert!(
+        rt.matches_egress_ifindex_in(&fwd, 88),
+        "recreated ts0 at ifindex 88 must still match in O(1)"
+    );
+    assert!(
+        !rt.matches_egress_ifindex_in(&fwd, 99),
+        "unrelated eth1 at ifindex 99 must not match"
+    );
+}
+
+#[test]
+fn drain_punt_summary_omits_peers_while_status_includes_them_19620() {
+    let rt = TailscaleRuntime::default();
+    rt.apply_claim(&TailscaleClaimRequest {
+        interface: "ts0".into(),
+        listen_port: 41641,
+        ha_active: true,
+        tailscale_local_privkey_hex: sample_privkey_hex(0x94).into(),
+        ..Default::default()
+    })
+    .expect("claim");
+    rt.sync_peers(&TailscalePeerSyncRequest {
+        interface: "ts0".into(),
+        peers: vec![
+            TailscalePeerWire {
+                public_key_hex: encode_hex(&[0x41u8; 32]),
+                allowed_ips: vec!["100.64.0.2/32".into()],
+                ..Default::default()
+            },
+            TailscalePeerWire {
+                public_key_hex: encode_hex(&[0x42u8; 32]),
+                allowed_ips: vec!["100.64.0.3/32".into()],
+                ..Default::default()
+            },
+        ],
+    })
+    .expect("sync");
+
+    let summary = rt.status_summary();
+    assert_eq!(summary.peer_count, 2);
+    assert!(
+        summary.peers.is_empty(),
+        "status_summary must omit per-peer rows"
+    );
+
+    let full = rt.status();
+    assert_eq!(full.peer_count, 2);
+    assert_eq!(full.peers.len(), 2, "full status must return all peer rows");
+}
+
+#[test]
+fn expired_wg_session_reports_has_session_false_19626() {
+    let rt = TailscaleRuntime::default();
+    rt.apply_claim(&TailscaleClaimRequest {
+        interface: "ts0".into(),
+        listen_port: 41641,
+        ha_active: true,
+        tailscale_local_privkey_hex: sample_privkey_hex(0x95).into(),
+        ..Default::default()
+    })
+    .expect("claim");
+    let peer_pk = [0x55u8; 32];
+    rt.sync_peers(&TailscalePeerSyncRequest {
+        interface: "ts0".into(),
+        peers: vec![TailscalePeerWire {
+            public_key_hex: encode_hex(&peer_pk),
+            endpoint: "198.51.100.9:41641".into(),
+            allowed_ips: vec!["100.64.0.9/32".into()],
+            local_index: 7001,
+            peer_index: 7002,
+            tailscale_send_key_hex: encode_hex(&[0xaau8; 32]).into(),
+            tailscale_recv_key_hex: encode_hex(&[0xbbu8; 32]).into(),
+            initiator: true,
+            ..Default::default()
+        }],
+    })
+    .expect("sync");
+
+    assert!(
+        rt.status().peers[0].has_session,
+        "fresh session must report has_session=true"
+    );
+    // Advance engine clock past REJECT_AFTER_TIME (180s) without calling expire_sessions yet.
+    let eng = rt.wg_engine.load_full().unwrap();
+    let expired_ts = monotonic_nanos() + 200_000_000_000;
+    assert!(
+        !eng.peer_has_usable_session(&peer_pk, expired_ts),
+        "expired session (>180s) must not be usable"
+    );
+    let _ = eng.expire_sessions(expired_ts);
+    assert!(
+        !rt.status().peers[0].has_session,
+        "expired session must report has_session=false"
     );
 }

@@ -7,6 +7,7 @@ mod dpi_status;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(crate) use ctrl_stamp::{CtrlStamp, UserspaceCtrlGenValue};
+mod cgnat;
 mod fib_dump;
 mod ha_state;
 mod idle_lease_sync_8121;
@@ -15,7 +16,6 @@ mod l2;
 mod learned_route_capped_now;
 mod mpls_status;
 mod neighbor_manager;
-mod cgnat;
 mod pcp;
 mod reconcile;
 mod refresh_bindings;
@@ -28,6 +28,7 @@ mod supervisor;
 mod tunnel_registry;
 mod tunnel_supervision;
 mod wg_control;
+pub(in crate::afxdp) use wg_control::bind_tailscale_reuseport_udp;
 mod worker_manager;
 pub(crate) use bpf_maps::BpfMaps;
 pub(crate) use idle_lease_sync_8121::{
@@ -60,8 +61,7 @@ use cos_leases::{
 // unused-imports warning.
 #[cfg(test)]
 use cos_leases::{
-    aggregate_cos_statuses_across_workers,
-    build_cos_owner_worker_by_queue_from_binding_ifindexes,
+    aggregate_cos_statuses_across_workers, build_cos_owner_worker_by_queue_from_binding_ifindexes,
     build_cos_owner_worker_by_queue_with_fallback_ifindexes,
     build_shared_cos_queue_leases_reusing_existing,
     build_shared_cos_queue_vtime_floors_reusing_existing, build_shared_cos_root_leases,
@@ -1642,7 +1642,10 @@ impl Coordinator {
         };
 
         let old_manager_keys = if replace {
-            crate::sync_util::lock_tolerant(&self.neighbors.manager_keys).iter().copied().collect::<Vec<_>>()
+            crate::sync_util::lock_tolerant(&self.neighbors.manager_keys)
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()
         } else {
             Vec::new()
         };
@@ -1944,10 +1947,9 @@ impl Coordinator {
         // `self.slow_path` is still installed here (it is taken only below),
         // and its ReinjectCore is the same core the next reconcile reuses,
         // so the Denied completions stay valid across the stop.
-        if let (Some(transport), Some(slow)) = (
-            ipsec_inner_transport.as_ref(),
-            self.slow_path.as_ref(),
-        ) {
+        if let (Some(transport), Some(slow)) =
+            (ipsec_inner_transport.as_ref(), self.slow_path.as_ref())
+        {
             let mut verdicts = Vec::new();
             transport.take_reaped_terminal_verdicts(&mut verdicts);
             for verdict in verdicts {
@@ -2117,10 +2119,9 @@ impl Coordinator {
             // aggregate admission ceiling, refusing legitimate imports. A
             // teardown must leave every surface empty, poisoned or not.
             lock_shared_recover(&self.sessions.nat).clear();
-            self.sessions.owner_rg_indexes.clear(
-                &self.sessions.synced,
-                &self.sessions.forward_wire,
-            );
+            self.sessions
+                .owner_rg_indexes
+                .clear(&self.sessions.synced, &self.sessions.forward_wire);
         } else {
             // #19030 / #18792: all workers have been stopped and joined above
             // while `sessions.synced` is preserved for bring-up replay. Mark
@@ -2299,12 +2300,9 @@ impl Coordinator {
         self.stamp_shared_authority_on_preserved_forwards();
         for entry in entries {
             let entry = rebuilt.get(&entry.key).unwrap_or(entry);
-            let is_reearnable = self
-                .sessions
-                .synced
-                .with_entry(&entry.key, |cur| {
-                    cur.is_some_and(|e| e.origin.is_reearnable_local_authority())
-                });
+            let is_reearnable = self.sessions.synced.with_entry(&entry.key, |cur| {
+                cur.is_some_and(|e| e.origin.is_reearnable_local_authority())
+            });
             if is_reearnable {
                 let _shard = self.sessions.synced.lock_shard_for(&entry.key);
                 if _shard
@@ -2576,11 +2574,7 @@ impl Coordinator {
                 if entry.metadata.is_reverse || entry.decision.resolution.tunnel_endpoint_id != 0 {
                     continue;
                 }
-                let target = entry
-                    .decision
-                    .nat
-                    .rewrite_dst
-                    .unwrap_or(entry.key.dst_ip);
+                let target = entry.decision.nat.rewrite_dst.unwrap_or(entry.key.dst_ip);
                 let table = crate::afxdp::session_glue::install_table_name_for_session(
                     snapshot,
                     entry.decision,
@@ -2596,7 +2590,8 @@ impl Coordinator {
                     .resolution;
                 let direct = matches!(
                     answer.disposition,
-                    ForwardingDisposition::ForwardCandidate | ForwardingDisposition::MissingNeighbor
+                    ForwardingDisposition::ForwardCandidate
+                        | ForwardingDisposition::MissingNeighbor
                 ) && answer.egress_ifindex > 0
                     && answer.tunnel_endpoint_id == 0
                     && answer.next_hop == Some(target);
@@ -2871,9 +2866,7 @@ impl Coordinator {
     /// would have measured the coordinator again instead of its callers.
     #[cfg(test)]
     pub(crate) fn seed_flood_counter_for_test(&mut self, zone: u32, name: &str) {
-        use crate::afxdp::flood_counters::{
-            flush_recorded_flood_counters, record_zone_flood_drop,
-        };
+        use crate::afxdp::flood_counters::{flush_recorded_flood_counters, record_zone_flood_drop};
         use crate::afxdp::zone_slot_counters::ZoneSlotMap;
         let (map, caches) = ZoneSlotMap::build(
             &[zone],
@@ -3021,7 +3014,9 @@ impl Coordinator {
         // flips versus the last publish (first publish only seeds).
         let enabled = self.forwarding.pptp_enabled();
         match self.pptp_last_enabled {
-            None => { self.pptp_last_enabled = Some(enabled); }
+            None => {
+                self.pptp_last_enabled = Some(enabled);
+            }
             Some(prev) if prev != enabled => {
                 self.pptp_epoch_counter = self.pptp_epoch_counter.saturating_add(1);
                 self.pptp_last_enabled = Some(enabled);
@@ -3338,8 +3333,7 @@ mod tests;
 /// populated coordinator without widening afxdp worker plumbing.
 #[cfg(test)]
 pub(crate) struct ListTestWorker {
-    queue:
-        std::sync::Arc<crate::afxdp::WorkerCommandQueue>,
+    queue: std::sync::Arc<crate::afxdp::WorkerCommandQueue>,
     table: crate::session::SessionTable,
 }
 
@@ -3397,7 +3391,9 @@ impl ListTestWorker {
             install_table_domain: 0,
             install_table_check: 0,
         };
-        let metadata = crate::session::SessionMetadata { peer_egress_ifindex: None, forward_wire_alias_origin: false,
+        let metadata = crate::session::SessionMetadata {
+            peer_egress_ifindex: None,
+            forward_wire_alias_origin: false,
             ingress_zone: 1,
             egress_zone: 2,
             ingress_zone_check: 0,
