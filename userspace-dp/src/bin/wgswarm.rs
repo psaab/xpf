@@ -156,6 +156,7 @@ struct SwarmReportJson {
     workers: usize,
     payload_bytes: usize,
     batch_size: usize,
+    requested_reorder_depth: usize,
     reorder_depth: usize,
     replay_window: u64,
     elapsed_secs: f64,
@@ -498,8 +499,7 @@ fn run_bench(cfg: BenchConfig, hooks: &BenchHooks) -> Result<SwarmReportJson, St
     //    reservation across `num_workers` plus simulated reorder up to
     //    `reorder_depth` (clamped to REPLAY_WINDOW = 131,008) produces ZERO
     //    duplicates and ZERO out-of-window drops.
-    let (max_disp, dup_nonces, oow_nonces) =
-        verify_nonce_interleave(num_workers, batch_size, reorder_depth);
+    let interleave = verify_nonce_interleave(num_workers, batch_size, reorder_depth);
 
     // 3. Multi-peer fleet benchmark: workers round-robin across all peers in
     //    batches so every peer gets balanced service, testing lock-free demux,
@@ -726,7 +726,8 @@ fn run_bench(cfg: BenchConfig, hooks: &BenchHooks) -> Result<SwarmReportJson, St
         workers: num_workers,
         payload_bytes,
         batch_size,
-        reorder_depth,
+        requested_reorder_depth: reorder_depth,
+        reorder_depth: interleave.effective_depth,
         replay_window: REPLAY_WINDOW,
         elapsed_secs,
         total_packets,
@@ -738,21 +739,38 @@ fn run_bench(cfg: BenchConfig, hooks: &BenchHooks) -> Result<SwarmReportJson, St
         peer_spread_ratio: spread,
         total_replay_drops,
         total_crypto_drops,
-        nonce_interleave_max_displacement: max_disp,
-        nonce_interleave_duplicates: dup_nonces,
-        nonce_interleave_out_of_window: oow_nonces,
+        nonce_interleave_max_displacement: interleave.max_displacement,
+        nonce_interleave_duplicates: interleave.duplicates,
+        nonce_interleave_out_of_window: interleave.out_of_window,
         per_peer,
     })
 }
 
-/// Verify concurrent multi-worker batched nonce reservation + deep reorder
-/// arrival against the 131,008-counter RFC 6479 replay filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NonceInterleaveResult {
+    effective_depth: usize,
+    max_displacement: u64,
+    duplicates: u64,
+    out_of_window: u64,
+}
+
+/// Verify concurrent multi-worker batched nonce reservation + controlled
+/// reorder arrival against the 131,008-counter RFC 6479 replay filter.
 ///
-/// Returns `(max_displacement, duplicate_rejects, out_of_window_rejects)`.
-fn verify_nonce_interleave(workers: usize, batch: usize, reorder_depth: usize) -> (u64, u64, u64) {
+/// Establishes a deterministic ascending baseline after concurrent reservation
+/// (preserving any duplicate counters for independent detection), then applies
+/// chunk reversal bounded strictly by `effective_depth <= REPLAY_WINDOW` so
+/// worker thread scheduling order cannot inflate displacement beyond the
+/// requested depth (#19781).
+fn verify_nonce_interleave(
+    workers: usize,
+    batch: usize,
+    reorder_depth: usize,
+) -> NonceInterleaveResult {
     let clamped_depth = reorder_depth.min(REPLAY_WINDOW as usize);
     let counter = Arc::new(AtomicU64::new(0));
-    let batches_per_worker = (clamped_depth / (workers * batch).max(1)).max(4);
+    let min_counters = clamped_depth.saturating_add(1);
+    let batches_per_worker = min_counters.div_ceil((workers * batch).max(1)).max(4);
     let barrier = Arc::new(Barrier::new(workers));
     let mut handles = Vec::with_capacity(workers);
     for _ in 0..workers {
@@ -770,16 +788,34 @@ fn verify_nonce_interleave(workers: usize, batch: usize, reorder_depth: usize) -
             mine
         }));
     }
-    let mut arrivals: Vec<u64> = handles
+    let arrivals: Vec<u64> = handles
         .into_iter()
         .flat_map(|h| h.join().expect("nonce worker"))
         .collect();
 
-    // Reverse chunks of up to `clamped_depth` (<= REPLAY_WINDOW) to stress
-    // deep multi-queue reordering across the 131,008-counter window.
-    let stride = clamped_depth.max(1);
-    for chunk in arrivals.chunks_mut(stride) {
-        chunk.reverse();
+    verify_reserved_and_reorder(arrivals, reorder_depth)
+}
+
+/// Sort concurrently reserved counters into a deterministic baseline order
+/// (retaining any duplicate values), apply a controlled chunk-reversal
+/// permutation bounded strictly by `effective_depth`, and verify against the
+/// RFC 6479 replay filter (#19781).
+fn verify_reserved_and_reorder(
+    mut arrivals: Vec<u64>,
+    reorder_depth: usize,
+) -> NonceInterleaveResult {
+    arrivals.sort_unstable();
+    let effective_depth = reorder_depth
+        .min(REPLAY_WINDOW as usize)
+        .min(arrivals.len().saturating_sub(1));
+
+    // Reversing contiguous chunks of `effective_depth + 1` counters produces
+    // an exact maximum displacement of `effective_depth` (0 when depth == 0).
+    if effective_depth > 0 {
+        let stride = effective_depth + 1;
+        for chunk in arrivals.chunks_mut(stride) {
+            chunk.reverse();
+        }
     }
 
     let mut filter = ReplayFilter::default();
@@ -787,8 +823,8 @@ fn verify_nonce_interleave(workers: usize, batch: usize, reorder_depth: usize) -
     let mut max_disp = 0u64;
     let mut dups = 0u64;
     let mut oow = 0u64;
-    for &c in &arrivals {
-        if c > top {
+    for (idx, &c) in arrivals.iter().enumerate() {
+        if idx == 0 || c > top {
             top = c;
         } else {
             max_disp = max_disp.max(top - c);
@@ -799,7 +835,12 @@ fn verify_nonce_interleave(workers: usize, batch: usize, reorder_depth: usize) -
             Err(false) => dups += 1,
         }
     }
-    (max_disp, dups, oow)
+    NonceInterleaveResult {
+        effective_depth,
+        max_displacement: max_disp,
+        duplicates: dups,
+        out_of_window: oow,
+    }
 }
 
 fn main() -> ExitCode {
@@ -831,29 +872,94 @@ mod tests {
 
     #[test]
     fn wgswarm_nonce_interleave_deep_reorder_passes_131k_window() {
-        let (max_disp, dups, oow) = verify_nonce_interleave(4, 64, 32_768);
-        assert_eq!(dups, 0, "no duplicate nonces may ever be reserved");
+        let res = verify_nonce_interleave(4, 64, 32_768);
         assert_eq!(
-            oow, 0,
+            res.duplicates, 0,
+            "no duplicate nonces may ever be reserved"
+        );
+        assert_eq!(
+            res.out_of_window, 0,
             "deep reorder inside 131,008 window must not drop out-of-window"
         );
-        assert!(
-            max_disp > 8_128,
-            "must exercise reorder deeper than legacy 8,128 window"
-        );
-        assert!(max_disp <= REPLAY_WINDOW);
-
-        // Oversized reorder_depth (> 131,008) clamps cleanly without false duplicates.
-        let (max_disp2, dups2, oow2) = verify_nonce_interleave(4, 64, 250_000);
+        assert_eq!(res.effective_depth, 32_768);
         assert_eq!(
-            dups2, 0,
+            res.max_displacement, 32_768,
+            "controlled reorder must hit requested depth exactly without overshoot"
+        );
+        assert!(res.max_displacement <= REPLAY_WINDOW);
+
+        // Oversized reorder_depth (> 131,008) clamps cleanly to REPLAY_WINDOW
+        // and reports effective_depth == REPLAY_WINDOW.
+        let res2 = verify_nonce_interleave(4, 64, 250_000);
+        assert_eq!(
+            res2.duplicates, 0,
             "clamped oversized reorder_depth must report zero duplicates"
         );
         assert_eq!(
-            oow2, 0,
+            res2.out_of_window, 0,
             "clamped oversized reorder_depth must stay within 131,008 window"
         );
-        assert!(max_disp2 <= REPLAY_WINDOW);
+        assert_eq!(res2.effective_depth, REPLAY_WINDOW as usize);
+        assert_eq!(res2.max_displacement, REPLAY_WINDOW);
+    }
+
+    #[test]
+    fn wgswarm_reorder_fixture_bounds_displacement_under_reversed_workers_19781() {
+        // Reversed worker reservation order: worker 1 reserved 0..256 first,
+        // worker 0 reserved 256..512 second; concatenating in handle order
+        // gives [256..512, 0..256] (uncontrolled displacement = 511).
+        let mut reversed_workers: Vec<u64> = (256..512).collect();
+        reversed_workers.extend(0..256);
+
+        // Depth 0 must yield zero displacement even when workers reserved in reverse.
+        let zero = verify_reserved_and_reorder(reversed_workers.clone(), 0);
+        assert_eq!(zero.effective_depth, 0);
+        assert_eq!(
+            zero.max_displacement, 0,
+            "depth 0 must produce zero displacement regardless of worker order"
+        );
+        assert_eq!(zero.duplicates, 0);
+        assert_eq!(zero.out_of_window, 0);
+
+        // Small nonzero depth must obey the requested bound (32, not 511).
+        let small = verify_reserved_and_reorder(reversed_workers, 32);
+        assert_eq!(small.effective_depth, 32);
+        assert_eq!(
+            small.max_displacement, 32,
+            "depth 32 must produce exact bounded displacement 32"
+        );
+        assert_eq!(small.duplicates, 0);
+        assert_eq!(small.out_of_window, 0);
+
+        // Concurrent multi-worker run at depth 0 must also yield zero displacement.
+        let live_zero = verify_nonce_interleave(4, 64, 0);
+        assert_eq!(live_zero.effective_depth, 0);
+        assert_eq!(live_zero.max_displacement, 0);
+        assert_eq!(live_zero.duplicates, 0);
+        assert_eq!(live_zero.out_of_window, 0);
+
+        // Duplicate detection remains independent of sorting/permutation.
+        let with_dup = vec![3, 1, 2, 1, 0];
+        let dup_res = verify_reserved_and_reorder(with_dup, 0);
+        assert_eq!(
+            dup_res.duplicates, 1,
+            "duplicate reserved counter must be flagged"
+        );
+        assert_eq!(dup_res.out_of_window, 0);
+
+        // Report records effective (clamped) reorder_depth alongside requested depth.
+        let cfg = BenchConfig {
+            num_peers: 1,
+            num_workers: 2,
+            packets_per_peer: 64,
+            payload_bytes: 128,
+            batch_size: 64,
+            reorder_depth: 250_000,
+        };
+        let report = run_bench(cfg, &BenchHooks::default()).expect("clamped bench succeeds");
+        assert_eq!(report.requested_reorder_depth, 250_000);
+        assert_eq!(report.reorder_depth, REPLAY_WINDOW as usize);
+        assert_eq!(report.nonce_interleave_max_displacement, REPLAY_WINDOW);
     }
 
     #[test]
