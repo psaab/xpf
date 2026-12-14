@@ -827,15 +827,10 @@ func (r *EphemeralRIB) DeleteRoute(source, table string, prefix netip.Prefix) er
 }
 
 // ExpireNow sweeps all sources whose lease deadline has passed at now,
-// withdrawing their routes and re-selecting fallback candidates. Returns the
-// sorted names of expired sources.
+// withdrawing their routes, re-selecting fallback candidates, and retrying any
+// due FIB repair debt with bounded backoff (#19595). Returns the sorted names
+// of expired sources.
 func (r *EphemeralRIB) ExpireNow(now time.Time) []string {
-	type expiredBatch struct {
-		source  string
-		touched []ephRouteKey
-		ops     []EphemeralFIBOp
-	}
-
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
 
@@ -845,44 +840,26 @@ func (r *EphemeralRIB) ExpireNow(now time.Time) []string {
 		return nil
 	}
 	var expiredNames []string
-	var batches []expiredBatch
 	for name, s := range r.sources {
 		if !s.expiresAt.IsZero() && now.After(s.expiresAt) {
 			expiredNames = append(expiredNames, name)
 		}
 	}
 	sort.Strings(expiredNames)
+	expiredKeyOrigin := make(map[ephRouteKey]string)
 	for _, name := range expiredNames {
 		s := r.sources[name]
 		if s == nil {
 			continue
 		}
 		_, touched := r.removeSourceKeysLocked(name, s)
-		sortRouteKeys(touched)
-		var ops []EphemeralFIBOp
 		for _, k := range touched {
-			prog, hasProg := r.programmed[k]
-			ops = append(ops, computeKeyDelta(prog, hasProg, r.desiredBestLocked(k))...)
+			expiredKeyOrigin[k] = name
 		}
-		batches = append(batches, expiredBatch{source: name, touched: touched, ops: ops})
 	}
-	applier := r.applier
-	onChange := r.onChange
 	r.mu.Unlock()
 
-	for _, b := range batches {
-		for _, op := range b.ops {
-			_ = r.applyOpUpdateProgrammed(applier, op)
-		}
-		r.mu.Lock()
-		for _, k := range b.touched {
-			r.syncKeyActiveLocked(k)
-		}
-		r.mu.Unlock()
-		if onChange != nil && len(b.ops) > 0 {
-			onChange(b.source, b.ops)
-		}
-	}
+	r.reconcileExpiryAndDirty(now, expiredNames, expiredKeyOrigin)
 	return expiredNames
 }
 

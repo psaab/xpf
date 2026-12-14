@@ -3,6 +3,7 @@ package routing
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"time"
 )
@@ -335,4 +336,104 @@ func (r *EphemeralRIB) executeTransaction(
 		return nil, errors.Join(applyErr, compErrs)
 	}
 	return nil, applyErr
+}
+
+// reconcileExpiryAndDirty executes FIB reconciliation for newly expired keys
+// plus any keys in r.dirty whose bounded backoff deadline has elapsed at now.
+// Caller MUST hold r.applyMu and MUST NOT hold r.mu.
+//
+// Unlike transactional mutations, expired sources remain removed from r.sources
+// even if a kernel withdrawal or fallback install fails transiently: the
+// diverged key is retained in r.programmed + r.dirty and retried with bounded
+// exponential backoff on subsequent sweeps (and withdrawn on Close). Active
+// route state and onChange notifications reflect only confirmed FIB operations.
+func (r *EphemeralRIB) reconcileExpiryAndDirty(
+	now time.Time,
+	expiredNames []string,
+	expiredKeyOrigin map[ephRouteKey]string,
+) {
+	type keyWork struct {
+		key          ephRouteKey
+		originSource string
+		ops          []EphemeralFIBOp
+	}
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	keyOrigins := make(map[ephRouteKey]string, len(expiredKeyOrigin)+len(r.dirty))
+	for k, src := range expiredKeyOrigin {
+		keyOrigins[k] = src
+	}
+	for k, entry := range r.dirty {
+		if _, already := keyOrigins[k]; already {
+			continue
+		}
+		if entry.nextRetryAt.IsZero() || !now.Before(entry.nextRetryAt) {
+			keyOrigins[k] = entry.originSource
+		}
+	}
+	if len(keyOrigins) == 0 {
+		r.mu.Unlock()
+		return
+	}
+
+	keys := make([]ephRouteKey, 0, len(keyOrigins))
+	for k := range keyOrigins {
+		keys = append(keys, k)
+	}
+	sortRouteKeys(keys)
+
+	work := make([]keyWork, 0, len(keys))
+	for _, k := range keys {
+		prog, hasProg := r.programmed[k]
+		desired := r.desiredBestLocked(k)
+		origin := keyOrigins[k]
+		if desired != nil {
+			origin = desired.Source
+		}
+		ops := computeKeyDelta(prog, hasProg, desired)
+		work = append(work, keyWork{key: k, originSource: origin, ops: ops})
+	}
+	applier := r.applier
+	onChange := r.onChange
+	r.mu.Unlock()
+
+	var succeededOps []EphemeralFIBOp
+	for _, kw := range work {
+		var keyErr error
+		for _, op := range kw.ops {
+			if err := r.applyOpUpdateProgrammed(applier, op); err != nil {
+				keyErr = err
+				slog.Warn("ephemeral RIB reconciliation op failed; retaining repair debt for retry (#19595)",
+					"op", op.Kind, "table_id", op.TableID, "prefix", op.Route.Prefix.String(),
+					"source", kw.originSource, "err", err)
+				break
+			}
+			succeededOps = append(succeededOps, op)
+		}
+
+		r.mu.Lock()
+		r.syncKeyActiveLocked(kw.key)
+		prog, hasProg := r.programmed[kw.key]
+		if len(computeKeyDelta(prog, hasProg, r.desiredBestLocked(kw.key))) > 0 {
+			r.recordDirtyLocked(kw.key, kw.originSource, now, keyErr)
+			r.ensureReaperLocked()
+		} else {
+			delete(r.dirty, kw.key)
+		}
+		r.mu.Unlock()
+	}
+
+	if onChange != nil && len(succeededOps) > 0 {
+		changeSource := "reconcile"
+		if len(expiredNames) == 1 {
+			changeSource = expiredNames[0]
+		} else if len(expiredNames) > 1 {
+			changeSource = "expire"
+		}
+		onChange(changeSource, succeededOps)
+	}
 }
