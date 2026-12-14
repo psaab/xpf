@@ -231,7 +231,10 @@ func TestDiscoLearnedRoamingEndpointSurvivesStaleMapRefreshAndExpires19621(t *te
 
 	now := time.Date(2026, 12, 14, 20, 0, 0, 0, time.UTC)
 	dp := &fakeDataplane{}
-	ctrl := NewController(WithDataplane(dp))
+	ctrl := NewController(
+		WithDataplane(dp),
+		WithDiscoSender(func(netip.AddrPort, []byte) error { return nil }),
+	)
 	ctrl.nowFn = func() time.Time { return now }
 
 	cfg := &config.TailscaleConfig{

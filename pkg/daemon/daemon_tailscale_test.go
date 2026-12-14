@@ -2,11 +2,15 @@ package daemon
 
 import (
 	"context"
+	"encoding/hex"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,6 +18,7 @@ import (
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/configstore"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	"github.com/psaab/xpf/pkg/routing"
 	"github.com/psaab/xpf/pkg/tailscale"
 )
@@ -432,5 +437,168 @@ func TestDaemonTailscaleRouteManagerPublishesAndWithdrawsFIBRoutes19609(t *testi
 	applier.mu.Unlock()
 	if remainingInstalled != 0 {
 		t.Fatalf("expected 0 routes remaining in FIB applier after demotion, got %d", remainingInstalled)
+	}
+}
+
+type daemonTestTailscaleDP struct {
+	mu     sync.Mutex
+	punted []dpuserspace.TailscalePuntPacketWire
+	status dpuserspace.TailscaleStatusWire
+}
+
+func (f *daemonTestTailscaleDP) TailscaleClaim(req dpuserspace.TailscaleClaimRequest) (*dpuserspace.TailscaleStatusWire, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.status.Claimed = !req.Release
+	f.status.Interface = req.Interface
+	f.status.HAActive = req.HAActive
+	cp := f.status
+	return &cp, nil
+}
+
+func (f *daemonTestTailscaleDP) TailscaleSyncPeers(req dpuserspace.TailscalePeerSyncRequest) (*dpuserspace.TailscaleStatusWire, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.status.PeerCount = uint32(len(req.Peers))
+	cp := f.status
+	return &cp, nil
+}
+
+func (f *daemonTestTailscaleDP) TailscaleDrainPunt(max uint32) ([]dpuserspace.TailscalePuntPacketWire, *dpuserspace.TailscaleStatusWire, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := append([]dpuserspace.TailscalePuntPacketWire(nil), f.punted...)
+	f.punted = nil
+	cp := f.status
+	return out, &cp, nil
+}
+
+func (f *daemonTestTailscaleDP) TailscaleStatus() (*dpuserspace.TailscaleStatusWire, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cp := f.status
+	return &cp, nil
+}
+
+func TestDaemonTailscaleSendsAuthenticatedDiscoPongAndSurfacesErrors19617(t *testing.T) {
+	ctx := context.Background()
+	ctrlSrv := tailscale.NewLocalControlServer("")
+	defer ctrlSrv.Close()
+
+	// Real loopback UDP peer socket waiting for the daemon's DISCO pong reply.
+	peerConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP peer: %v", err)
+	}
+	defer peerConn.Close()
+	peerAddr := peerConn.LocalAddr().(*net.UDPAddr)
+	peerEP := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), uint16(peerAddr.Port))
+
+	_, peerPub, err := tailscale.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerDiscoPriv, peerDiscoPub, err := tailscale.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tailscale.NewHTTPControlClient(ctrlSrv.URL()).Register(ctx, tailscale.RegisterRequest{
+		Hostname:     "disco-peer",
+		PublicKeyHex: peerPub.Hex(),
+		DiscoKeyHex:  peerDiscoPub.Hex(),
+		Ephemeral:    true,
+		Endpoints:    []netip.AddrPort{peerEP},
+	}); err != nil {
+		t.Fatalf("register peer: %v", err)
+	}
+
+	d := &Daemon{}
+	defer d.stopTailscale(500 * time.Millisecond)
+
+	cfg := &config.Config{
+		Services: config.ServicesConfig{
+			Tailscale: &config.TailscaleConfig{
+				Interface:   "ts0",
+				Hostname:    "daemon-disco-gw",
+				LoginServer: ctrlSrv.URL(),
+				Ephemeral:   true,
+				ListenPort:  41641,
+			},
+		},
+	}
+	d.reconcileTailscale(ctx, cfg)
+
+	d.tailscaleMu.Lock()
+	ctrl := d.tailscale
+	d.tailscaleMu.Unlock()
+	if ctrl == nil {
+		t.Fatal("expected daemon to construct tailscale controller")
+	}
+
+	dp := &daemonTestTailscaleDP{}
+	ctrl.SetDataplane(dp)
+	_, localDiscoPub := ctrl.IdentityKeys()
+	shared, err := tailscale.DeriveSharedSecret(peerDiscoPriv, localDiscoPub)
+	if err != nil {
+		t.Fatalf("DeriveSharedSecret: %v", err)
+	}
+
+	var txID [12]byte
+	txID[0] = 0x77
+	pingWire, err := tailscale.MarshalDiscoPacket(peerDiscoPub, shared, tailscale.DiscoMsgPing, txID, peerEP)
+	if err != nil {
+		t.Fatalf("MarshalDiscoPacket: %v", err)
+	}
+
+	// Queue authenticated ping; the daemon's real UDP transport must deliver one matching pong.
+	dp.mu.Lock()
+	dp.punted = append(dp.punted, dpuserspace.TailscalePuntPacketWire{
+		Interface:  "ts0",
+		SrcIP:      peerEP.Addr().String(),
+		SrcPort:    peerEP.Port(),
+		DstIP:      "127.0.0.1",
+		DstPort:    41641,
+		Kind:       "disco",
+		PayloadHex: hex.EncodeToString(pingWire),
+	})
+	dp.mu.Unlock()
+
+	_ = peerConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 1500)
+	n, _, err := peerConn.ReadFromUDPAddrPort(buf)
+	if err != nil {
+		t.Fatalf("expected daemon-constructed controller to deliver real UDP DISCO pong, got read err: %v", err)
+	}
+	pong, err := tailscale.UnmarshalDiscoPacket(buf[:n], shared)
+	if err != nil {
+		t.Fatalf("UnmarshalDiscoPacket(pong): %v", err)
+	}
+	if pong.Type != tailscale.DiscoMsgPong || pong.TxID != txID || pong.SenderKey != localDiscoPub {
+		t.Fatalf("unexpected DISCO pong: %+v", pong)
+	}
+
+	// Inject a failing transport and verify send error is surfaced and recorded.
+	tr := d.getOrCreateTailscaleTransport()
+	tr.mu.Lock()
+	tr.sendFn = func(netip.AddrPort, []byte) error { return errors.New("injected udp send failure") }
+	tr.mu.Unlock()
+
+	dp.mu.Lock()
+	dp.punted = append(dp.punted, dpuserspace.TailscalePuntPacketWire{
+		Interface:  "ts0",
+		SrcIP:      peerEP.Addr().String(),
+		SrcPort:    peerEP.Port(),
+		DstIP:      "127.0.0.1",
+		DstPort:    41641,
+		Kind:       "disco",
+		PayloadHex: hex.EncodeToString(pingWire),
+	})
+	dp.mu.Unlock()
+
+	if _, err := ctrl.DrainAndProcessPunts(16); err == nil || !strings.Contains(err.Error(), "injected udp send failure") {
+		t.Fatalf("expected DrainAndProcessPunts to propagate send error, got %v", err)
+	}
+	if lastErr := ctrl.Status().LastError; !strings.Contains(lastErr, "injected udp send failure") {
+		t.Fatalf("expected Status().LastError to record DISCO send error, got %q", lastErr)
 	}
 }

@@ -22,8 +22,24 @@ var (
 	tailscaleRetryBaseInterval = 1 * time.Second
 	tailscaleRetryMaxInterval  = 30 * time.Second
 
-	tailscaleLoopModes sync.Map // map[*Daemon]string ("active" | "standby_cleanup")
+	tailscaleLoopModes      sync.Map // map[*Daemon]string ("active" | "standby_cleanup")
+	tailscaleUDPTransports  sync.Map // map[*Daemon]*daemonTailscaleUDPTransport
 )
+
+func (d *Daemon) getOrCreateTailscaleTransport() *daemonTailscaleUDPTransport {
+	if existing, ok := tailscaleUDPTransports.Load(d); ok {
+		return existing.(*daemonTailscaleUDPTransport)
+	}
+	tr := newDaemonTailscaleUDPTransport()
+	actual, _ := tailscaleUDPTransports.LoadOrStore(d, tr)
+	return actual.(*daemonTailscaleUDPTransport)
+}
+
+func (d *Daemon) closeTailscaleTransport() {
+	if existing, ok := tailscaleUDPTransports.LoadAndDelete(d); ok {
+		existing.(*daemonTailscaleUDPTransport).Close()
+	}
+}
 
 type tailscaleReplayHookSetter interface {
 	SetTailscaleReplayHook(fn func())
@@ -91,6 +107,7 @@ func (d *Daemon) reconcileTailscale(ctx context.Context, cfg *config.Config) {
 	}
 	if tc == nil {
 		d.stopTailscaleLoopLocked()
+		d.closeTailscaleTransport()
 		d.tailscaleMu.Lock()
 		ctrl := d.tailscale
 		d.tailscaleMu.Unlock()
@@ -100,11 +117,13 @@ func (d *Daemon) reconcileTailscale(ctx context.Context, cfg *config.Config) {
 		return
 	}
 
+	transport := d.getOrCreateTailscaleTransport()
 	d.tailscaleMu.Lock()
 	if d.tailscale == nil {
 		d.tailscale = tailscale.NewController(
 			tailscale.WithRouteManager(&daemonTailscaleRouteManager{daemon: d}),
 			tailscale.WithPolicyChecker(&daemonTailscalePolicyChecker{daemon: d}),
+			tailscale.WithDiscoSender(transport.Send),
 		)
 	}
 	ctrl := d.tailscale
@@ -117,6 +136,7 @@ func (d *Daemon) reconcileTailscale(ctx context.Context, cfg *config.Config) {
 		}
 	}
 	haActive := d.isTailscaleRGActive(tc.RedundancyGroup)
+	transport.Configure(tc, haActive)
 	if err := ctrl.Reconcile(ctx, tc, haActive); err != nil {
 		slog.Warn("tailscale reconcile failed", "interface", tc.Interface, "err", tailscale.SanitizeError(err.Error()))
 	}
@@ -191,6 +211,7 @@ func (d *Daemon) stopTailscale(maxBudget time.Duration) {
 	defer d.tailscaleOpMu.Unlock()
 
 	d.stopTailscaleLoopLocked()
+	d.closeTailscaleTransport()
 	d.tailscaleMu.Lock()
 	ctrl := d.tailscale
 	d.tailscaleMu.Unlock()

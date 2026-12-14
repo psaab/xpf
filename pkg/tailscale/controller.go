@@ -196,6 +196,13 @@ func (c *Controller) SetPolicyChecker(pc PolicyChecker) {
 	c.mu.Unlock()
 }
 
+// SetDiscoSender binds or replaces the outbound DISCO/UDP control reply sender (#19617).
+func (c *Controller) SetDiscoSender(fn DiscoSender) {
+	c.mu.Lock()
+	c.discoSendFn = fn
+	c.mu.Unlock()
+}
+
 // IdentityKeys returns the node and DISCO public keys (zero if identity not yet initialized).
 func (c *Controller) IdentityKeys() (nodePub Key, discoPub Key) {
 	c.mu.Lock()
@@ -618,6 +625,7 @@ func (c *Controller) DrainAndProcessPunts(max uint32) (int, error) {
 
 	processed := 0
 	endpointsUpdated := false
+	var sendErrs []error
 	for _, pkt := range punted {
 		raw, err := hex.DecodeString(pkt.PayloadHex)
 		if err != nil {
@@ -634,8 +642,19 @@ func (c *Controller) DrainAndProcessPunts(max uint32) (int, error) {
 			if updated {
 				endpointsUpdated = true
 			}
-			if len(pong) > 0 && discoSendFn != nil {
-				_ = discoSendFn(from, pong)
+			if len(pong) > 0 {
+				if discoSendFn == nil {
+					err := errors.New("tailscale disco reply dropped: no DISCO sender configured")
+					c.recordError(err)
+					sendErrs = append(sendErrs, err)
+					continue
+				}
+				if err := discoSendFn(from, pong); err != nil {
+					wrapped := fmt.Errorf("tailscale disco reply to %s: %w", from, err)
+					c.recordError(wrapped)
+					sendErrs = append(sendErrs, wrapped)
+					continue
+				}
 			}
 		case "stun":
 			if txID, mapped, ok := ParseSTUNBindingResponse(raw); ok && mapped.IsValid() {
@@ -662,7 +681,7 @@ func (c *Controller) DrainAndProcessPunts(max uint32) (int, error) {
 		}
 		c.opMu.Unlock()
 	}
-	return processed, nil
+	return processed, errors.Join(sendErrs...)
 }
 
 // EvaluateForwarding checks zone security policy and whether exit-node SNAT
