@@ -537,12 +537,7 @@ func (c *CLI) showFlowSession(args []string) error {
 			outSrcIP, outSrcPort, outDstIP, outDstPort, protoName,
 			outIf, outZone, val.RevPackets, val.RevBytes)
 		if appName := appid.ResolveSessionNameWithIndex(f.appNames, f.cfg, f.appFallback, key.Protocol, srcPort, dstPort, val.AppID); appName != "" {
-			safeApp := termsafe.SanitizeForDisplay(appName)
-			if cat := appid.CategoryForApp(f.cfg, appName, val.AppID); cat != "" {
-				fmt.Printf("  Application: %s (Category: %s)\n", safeApp, termsafe.SanitizeForDisplay(cat))
-			} else {
-				fmt.Printf("  Application: %s\n", safeApp)
-			}
+			fmt.Print(formatFlowApplicationLine(f.cfg, appName, val.AppID))
 		}
 		fmt.Println()
 	}
@@ -672,12 +667,7 @@ func (c *CLI) showFlowSession(args []string) error {
 			outSrcIP, outSrcPort, outDstIP, outDstPort, protoName,
 			outIf, outZone, val.RevPackets, val.RevBytes)
 		if appName := appid.ResolveSessionNameWithIndex(f.appNames, f.cfg, f.appFallback, key.Protocol, srcPort, dstPort, val.AppID); appName != "" {
-			safeApp := termsafe.SanitizeForDisplay(appName)
-			if cat := appid.CategoryForApp(f.cfg, appName, val.AppID); cat != "" {
-				fmt.Printf("  Application: %s (Category: %s)\n", safeApp, termsafe.SanitizeForDisplay(cat))
-			} else {
-				fmt.Printf("  Application: %s\n", safeApp)
-			}
+			fmt.Print(formatFlowApplicationLine(f.cfg, appName, val.AppID))
 		}
 		fmt.Println()
 	}
@@ -949,12 +939,7 @@ func (c *CLI) showFlowSession(args []string) error {
 						}
 					}
 					if se.Application != "" {
-						safeApp := termsafe.SanitizeForDisplay(se.Application)
-						if cat := appid.CategoryForApp(f.cfg, se.Application, 0); cat != "" {
-							fmt.Printf("  Application: %s (Category: %s)\n", safeApp, termsafe.SanitizeForDisplay(cat))
-						} else {
-							fmt.Printf("  Application: %s\n", safeApp)
-						}
+						fmt.Print(formatFlowApplicationLine(f.cfg, se.Application, 0))
 					}
 					fmt.Println()
 				}
@@ -970,6 +955,17 @@ func (c *CLI) showFlowSession(args []string) error {
 		}
 	}
 	return nil
+}
+
+// formatFlowApplicationLine formats the detailed flow session Application line,
+// appending `(Category: ...)` whenever the runtime L7 catalog (built-in,
+// explicit custom, or implicit "custom" default) resolves a category (#19637).
+func formatFlowApplicationLine(cfg *config.Config, appName string, appID config.AssignedAppID) string {
+	safeApp := termsafe.SanitizeForDisplay(appName)
+	if cat := appid.CategoryForApp(cfg, appName, appID); cat != "" {
+		return fmt.Sprintf("  Application: %s (Category: %s)\n", safeApp, termsafe.SanitizeForDisplay(cat))
+	}
+	return fmt.Sprintf("  Application: %s\n", safeApp)
 }
 
 // fetchPeerSessions dials the cluster peer's gRPC and returns its full session list.

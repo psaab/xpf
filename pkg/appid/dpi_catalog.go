@@ -32,6 +32,9 @@ const (
 	DefaultDPIMaxPackets = 12
 	// DefaultDPIMaxBytes is the default per-flow DPI inspection byte budget.
 	DefaultDPIMaxBytes = 65536
+	// DefaultDPICustomCategory is the runtime default category assigned by
+	// userspace-dp/src/dpi/catalog.rs when a custom signature omits `category` (#19637).
+	DefaultDPICustomCategory = "custom"
 )
 
 // BuiltinL7Protocol describes one built-in pure-Rust L7 DPI protocol signature.
@@ -140,21 +143,46 @@ func ResolveDPIAppName(cfg *config.Config, appID config.AssignedAppID) string {
 }
 
 // CategoryForApp returns the L7 application category for a resolved app name
-// or app_id (e.g. "web", "encrypted", "database", or custom category).
+// or app_id (e.g. "web", "encrypted", "database", explicit custom category, or
+// DefaultDPICustomCategory "custom" for recognized uncategorized custom apps) (#19637).
+// Unknown IDs and non-L7 applications return "".
 func CategoryForApp(cfg *config.Config, appName string, appID config.AssignedAppID) string {
 	if p, ok := builtinL7ByID[appID]; ok {
 		return p.Category
 	}
-	if p, ok := builtinL7ByName[strings.ToLower(strings.TrimSpace(appName))]; ok {
-		return p.Category
+	trimmedName := strings.TrimSpace(appName)
+	if appID == 0 {
+		if p, ok := builtinL7ByName[strings.ToLower(trimmedName)]; ok {
+			return p.Category
+		}
 	}
-	if cfg != nil && cfg.Services.AppID != nil {
-		if c := cfg.Services.AppID.CustomApps[appName]; c != nil && c.Category != "" {
-			return c.Category
+	if cfg == nil || cfg.Services.AppID == nil {
+		return ""
+	}
+	if appID != 0 {
+		// Short-circuit O(1) for non-custom L4 AppIDs outside
+		// [DPICustomAppIDBase..DPICustomAppIDMax] so L4 sessions never scan
+		// CustomL7Assignments or fall through to name matching (#19637).
+		if appID < DPICustomAppIDBase || appID > DPICustomAppIDMax {
+			return ""
 		}
 		for _, c := range CustomL7Assignments(cfg) {
-			if c.AppID == appID && c.App != nil && c.App.Category != "" {
-				return c.App.Category
+			if c.AppID == appID && c.App != nil {
+				if cat := strings.TrimSpace(c.App.Category); cat != "" {
+					return cat
+				}
+				return DefaultDPICustomCategory
+			}
+		}
+		return ""
+	}
+	if trimmedName != "" {
+		for _, c := range CustomL7Assignments(cfg) {
+			if c.App != nil && strings.EqualFold(strings.TrimSpace(c.Name), trimmedName) {
+				if cat := strings.TrimSpace(c.App.Category); cat != "" {
+					return cat
+				}
+				return DefaultDPICustomCategory
 			}
 		}
 	}

@@ -95,6 +95,7 @@ func TestDuplicateNormalizedCustomNameQuarantined19631(t *testing.T) {
 			ApplicationIdentification: true,
 			AppID: &config.AppIDConfig{
 				CustomApps: map[string]*config.AppIDCustomApp{
+					"   ": {Name: "   ", SNIs: []string{"blank.example.com"}},
 					"Svc": {Name: "Svc", SNIs: []string{"upper.example.com"}},
 					"svc": {Name: "svc", SNIs: []string{"lower.example.com"}},
 				},
@@ -103,9 +104,67 @@ func TestDuplicateNormalizedCustomNameQuarantined19631(t *testing.T) {
 	}
 	assignments := CustomL7Assignments(cfg)
 	if len(assignments) != 1 {
-		t.Fatalf("expected duplicate normalized custom app to be quarantined, got %+v", assignments)
+		t.Fatalf("expected empty/whitespace and duplicate normalized custom apps to be quarantined, got %+v", assignments)
 	}
 	if assignments[0].Name != "Svc" {
 		t.Fatalf("expected sorted-first survivor Svc, got %q", assignments[0].Name)
+	}
+}
+
+func TestCategoryForAppUncategorizedCustomDefaultsToCustom19637(t *testing.T) {
+	cfg := &config.Config{
+		Services: config.ServicesConfig{
+			ApplicationIdentification: true,
+			AppID: &config.AppIDConfig{
+				CustomApps: map[string]*config.AppIDCustomApp{
+					"bare-custom": {
+						Name: "bare-custom",
+						SNIs: []string{"bare.example.com"},
+					},
+					"tagged-custom": {
+						Name:     "tagged-custom",
+						Category: "internal",
+						SNIs:     []string{"tagged.example.com"},
+					},
+				},
+			},
+		},
+	}
+	bareID := config.CustomL7CandidateID("bare-custom")
+	taggedID := config.CustomL7CandidateID("tagged-custom")
+
+	if got := CategoryForApp(cfg, "bare-custom", bareID); got != DefaultDPICustomCategory {
+		t.Fatalf("bare-custom by ID+name = %q, want %q", got, DefaultDPICustomCategory)
+	}
+	if got := CategoryForApp(cfg, "", bareID); got != DefaultDPICustomCategory {
+		t.Fatalf("bare-custom by ID only = %q, want %q", got, DefaultDPICustomCategory)
+	}
+	if got := CategoryForApp(cfg, "bare-custom", 0); got != DefaultDPICustomCategory {
+		t.Fatalf("bare-custom by name only = %q, want %q", got, DefaultDPICustomCategory)
+	}
+	if got := CategoryForApp(cfg, "BARE-CUSTOM", 0); got != DefaultDPICustomCategory {
+		t.Fatalf("bare-custom by case-folded name = %q, want %q", got, DefaultDPICustomCategory)
+	}
+	if got := CategoryForApp(cfg, "tagged-custom", taggedID); got != "internal" {
+		t.Fatalf("tagged-custom = %q, want internal", got)
+	}
+	if got := CategoryForApp(cfg, "junos:TLS", 60001); got != "encrypted" {
+		t.Fatalf("junos:TLS = %q, want encrypted", got)
+	}
+	// Unknown IDs, L4 IDs sharing a custom L7 name, and non-L7 names must retain empty category.
+	if got := CategoryForApp(cfg, "bare-custom", 123); got != "" {
+		t.Fatalf("L4 appID sharing custom name = %q, want empty", got)
+	}
+	if got := CategoryForApp(cfg, "tagged-custom", 123); got != "" {
+		t.Fatalf("L4 appID sharing tagged custom name = %q, want empty", got)
+	}
+	if got := CategoryForApp(cfg, "UNKNOWN", 9999); got != "" {
+		t.Fatalf("unknown ID = %q, want empty", got)
+	}
+	if got := CategoryForApp(cfg, "junos-http", 123); got != "" {
+		t.Fatalf("non-L7 app = %q, want empty", got)
+	}
+	if got := CategoryForApp(nil, "bare-custom", bareID); got != "" {
+		t.Fatalf("nil config custom app = %q, want empty", got)
 	}
 }
