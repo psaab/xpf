@@ -176,11 +176,12 @@ struct MaglevTurn {
 impl Ord for MaglevTurn {
     #[inline(always)]
     fn cmp(&self, other: &Self) -> Ordering {
-        // Min-heap on exact rational `(claimed + 1) / weight`, tie-broken by
-        // ascending `perm_pos` so equal weights preserve classic Maglev round order.
-        // Max product: (MAGLEV_MAX_M + 1) * u16::MAX = 65538 * 65535 << u64::MAX.
-        let lhs = (self.claimed + 1) * other.weight;
-        let rhs = (other.claimed + 1) * self.weight;
+        // Min-heap on exact Webster / Sainte-Laguë priority `(2 * claimed + 1) / weight`,
+        // tie-broken by ascending `perm_pos` so equal weights preserve classic Maglev
+        // round order without starving small-weight backends when sum(weights) > m (#19716).
+        // Max product: (2 * MAGLEV_MAX_M + 1) * u16::MAX = 131_075 * 65_535 << u64::MAX.
+        let lhs = (2 * self.claimed + 1) * other.weight;
+        let rhs = (2 * other.claimed + 1) * self.weight;
         rhs.cmp(&lhs)
             .then_with(|| other.perm_pos.cmp(&self.perm_pos))
     }

@@ -291,6 +291,30 @@ fn maglev_large_coprime_weights_remain_proportional_19716() {
         assert_eq!(counts[light_idx], 1);
     }
 
+    // Many small-weight backends alongside one max-weight backend ([65535, 1 x 100])
+    // where sum(weights) > MAGLEV_M must NOT starve small-weight backends to 0 slots
+    // (Webster / Sainte-Laguë vs D'Hondt).
+    let mut mixed_ids = Vec::with_capacity(101);
+    let mut mixed_weights = Vec::with_capacity(101);
+    mixed_ids.push(maglev_id_v4(Ipv4Addr::new(10, 0, 4, 1)));
+    mixed_weights.push(65535u16);
+    for i in 1..=100u8 {
+        mixed_ids.push(maglev_id_v4(Ipv4Addr::new(10, 0, 5, i)));
+        mixed_weights.push(1u16);
+    }
+    let mixed_table = build_maglev_table(&mixed_ids, &mixed_weights).expect("mixed table");
+    let mut mixed_counts = vec![0usize; 101];
+    for &slot in mixed_table.iter() {
+        mixed_counts[slot as usize] += 1;
+    }
+    for (idx, &cnt) in mixed_counts.iter().enumerate().skip(1) {
+        assert_eq!(
+            cnt, 1,
+            "live weight=1 backend {idx} must receive 1 proportional slot, not be starved to 0"
+        );
+    }
+    assert_eq!(mixed_counts[0], MAGLEV_M - 100);
+
     // Deterministic output across repeated builds.
     let fwd_again = build_maglev_table(&ids, &[65535, 65534, 0]).expect("fwd table 2");
     assert_eq!(&*fwd, &*fwd_again);
