@@ -12,9 +12,13 @@ import (
 	"github.com/psaab/xpf/pkg/tailscale"
 )
 
-const (
-	tailscalePuntPollInterval = 200 * time.Millisecond
-	tailscaleMapSyncInterval  = 5 * time.Second
+var (
+	tailscalePuntPollInterval  = 200 * time.Millisecond
+	tailscaleMapSyncInterval   = 5 * time.Second
+	tailscaleRetryBaseInterval = 1 * time.Second
+	tailscaleRetryMaxInterval  = 30 * time.Second
+
+	tailscaleLoopModes sync.Map // map[*Daemon]string ("active" | "standby_cleanup")
 )
 
 type tailscaleReplayHookSetter interface {
@@ -114,6 +118,8 @@ func (d *Daemon) reconcileTailscale(ctx context.Context, cfg *config.Config) {
 	}
 	if haActive {
 		d.ensureTailscaleLoopLocked(ctrl)
+	} else if ctrl.HasPendingStandbyCleanup() {
+		d.ensureTailscaleStandbyCleanupLoopLocked(ctrl)
 	} else {
 		d.stopTailscaleLoopLocked()
 	}
@@ -197,6 +203,9 @@ func (d *Daemon) stopTailscale(maxBudget time.Duration) {
 
 // Caller holds d.tailscaleOpMu.
 func (d *Daemon) ensureTailscaleLoopLocked(ctrl *tailscale.Controller) {
+	if mode, ok := tailscaleLoopModes.Load(d); ok && mode == "standby_cleanup" {
+		d.stopTailscaleLoopLocked()
+	}
 	d.tailscaleMu.Lock()
 	if d.tailscaleStopped || d.tailscaleLoopCancel != nil {
 		d.tailscaleMu.Unlock()
@@ -206,6 +215,7 @@ func (d *Daemon) ensureTailscaleLoopLocked(ctrl *tailscale.Controller) {
 	done := make(chan struct{})
 	d.tailscaleLoopCancel = cancel
 	d.tailscaleLoopDone = done
+	tailscaleLoopModes.Store(d, "active")
 	d.tailscaleMu.Unlock()
 
 	go func() {
@@ -214,16 +224,131 @@ func (d *Daemon) ensureTailscaleLoopLocked(ctrl *tailscale.Controller) {
 		mapTicker := time.NewTicker(tailscaleMapSyncInterval)
 		defer puntTicker.Stop()
 		defer mapTicker.Stop()
+
+		retryDelay := tailscaleRetryBaseInterval
+		if retryDelay <= 0 {
+			retryDelay = 100 * time.Millisecond
+		}
+		retryMax := tailscaleRetryMaxInterval
+		if retryMax < retryDelay {
+			retryMax = retryDelay
+		}
+		var retryTimer *time.Timer
+		var retryCh <-chan time.Time
+		armRetry := func(delay time.Duration) {
+			if retryTimer == nil {
+				retryTimer = time.NewTimer(delay)
+			} else {
+				if !retryTimer.Stop() {
+					select {
+					case <-retryTimer.C:
+					default:
+					}
+				}
+				retryTimer.Reset(delay)
+			}
+			retryCh = retryTimer.C
+		}
+		defer func() {
+			if retryTimer != nil {
+				retryTimer.Stop()
+			}
+		}()
+
+		if ctrl.NeedsActiveReconcile() {
+			armRetry(retryDelay)
+		}
+
 		for {
 			select {
 			case <-loopCtx.Done():
 				return
+			case <-retryCh:
+				retryCh = nil
+				if !ctrl.NeedsActiveReconcile() {
+					retryDelay = tailscaleRetryBaseInterval
+					continue
+				}
+				retryCtx, retryCancel := context.WithTimeout(loopCtx, 5*time.Second)
+				err := ctrl.RetryActiveReconcile(retryCtx)
+				retryCancel()
+				if err != nil {
+					slog.Warn("tailscale registration retry failed", "err", tailscale.SanitizeError(err.Error()))
+				}
+				if ctrl.NeedsActiveReconcile() {
+					retryDelay *= 2
+					if retryDelay > retryMax {
+						retryDelay = retryMax
+					}
+					armRetry(retryDelay)
+				} else {
+					retryDelay = tailscaleRetryBaseInterval
+				}
 			case <-puntTicker.C:
 				_, _ = ctrl.DrainAndProcessPunts(128)
 			case <-mapTicker.C:
+				if ctrl.NeedsActiveReconcile() {
+					if retryCh == nil {
+						armRetry(retryDelay)
+					}
+					continue
+				}
 				syncCtx, syncCancel := context.WithTimeout(loopCtx, 3*time.Second)
 				_ = ctrl.SyncMap(syncCtx)
 				syncCancel()
+			}
+		}
+	}()
+}
+
+// Caller holds d.tailscaleOpMu.
+func (d *Daemon) ensureTailscaleStandbyCleanupLoopLocked(ctrl *tailscale.Controller) {
+	if mode, ok := tailscaleLoopModes.Load(d); ok && mode == "active" {
+		d.stopTailscaleLoopLocked()
+	}
+	d.tailscaleMu.Lock()
+	if d.tailscaleStopped || d.tailscaleLoopCancel != nil {
+		d.tailscaleMu.Unlock()
+		return
+	}
+	loopCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	d.tailscaleLoopCancel = cancel
+	d.tailscaleLoopDone = done
+	tailscaleLoopModes.Store(d, "standby_cleanup")
+	d.tailscaleMu.Unlock()
+
+	go func() {
+		defer close(done)
+		delay := tailscaleRetryBaseInterval
+		if delay <= 0 {
+			delay = 100 * time.Millisecond
+		}
+		maxDelay := tailscaleRetryMaxInterval
+		if maxDelay < delay {
+			maxDelay = delay
+		}
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		for {
+			select {
+			case <-loopCtx.Done():
+				return
+			case <-timer.C:
+				if !ctrl.HasPendingStandbyCleanup() {
+					return
+				}
+				retryCtx, retryCancel := context.WithTimeout(loopCtx, 5*time.Second)
+				err := ctrl.RetryPendingStandbyCleanup(retryCtx)
+				retryCancel()
+				if err == nil || !ctrl.HasPendingStandbyCleanup() {
+					return
+				}
+				delay *= 2
+				if delay > maxDelay {
+					delay = maxDelay
+				}
+				timer.Reset(delay)
 			}
 		}
 	}()
@@ -236,6 +361,7 @@ func (d *Daemon) stopTailscaleLoopLocked() {
 	done := d.tailscaleLoopDone
 	d.tailscaleLoopCancel = nil
 	d.tailscaleLoopDone = nil
+	tailscaleLoopModes.Delete(d)
 	d.tailscaleMu.Unlock()
 	if cancel != nil {
 		cancel()

@@ -241,6 +241,36 @@ func (c *Controller) ReflexiveEndpoint() netip.AddrPort {
 func (c *Controller) Reconcile(ctx context.Context, cfg *config.TailscaleConfig, haActive bool) error {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
+	return c.reconcileOp(ctx, cfg, haActive)
+}
+
+// NeedsActiveReconcile reports whether an active configured node still has an
+// unfinished registration or dataplane claim that should be retried (#19612).
+func (c *Controller) NeedsActiveReconcile() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cfg != nil && c.haActive && (!c.registered || (c.dp != nil && !c.dataplaneActive))
+}
+
+// RetryActiveReconcile re-attempts active reconciliation under opMu only if the
+// controller is still configured, still HA-active, and still missing
+// registration or dataplane claim (#19612).
+func (c *Controller) RetryActiveReconcile(ctx context.Context) error {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+
+	c.mu.Lock()
+	if c.cfg == nil || !c.haActive || (c.registered && (c.dp == nil || c.dataplaneActive)) {
+		c.mu.Unlock()
+		return nil
+	}
+	cfg := cloneTailscaleConfig(c.cfg)
+	c.mu.Unlock()
+
+	return c.reconcileOp(ctx, cfg, true)
+}
+
+func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfig, haActive bool) error {
 
 	if cfg == nil {
 		return c.stopOp(ctx)
