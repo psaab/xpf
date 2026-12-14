@@ -329,7 +329,7 @@ func streamCapturePackets(
 				return
 			}
 		}
-		if !drained.Armed && (len(drained.Packets) == 0 || drained.PendingPackets == 0) {
+		if !drained.Armed && drained.PendingPackets == 0 {
 			return
 		}
 		select {

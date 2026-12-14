@@ -45,14 +45,30 @@ fn resolve_capture_interface_scope_from_rows(
     let mut vlan = CaptureVlanFilter::default();
     if !interfaces.is_empty() {
         let mut direct_rows = Vec::new();
-        let mut has_child_match = false;
+        let mut child_rows = Vec::new();
         for row in interfaces {
             if row.name == trimmed || row.linux_name == trimmed {
                 direct_rows.push(row);
             } else if row.parent_linux_name == trimmed {
-                has_child_match = true;
+                child_rows.push(row);
             }
         }
+        let base_ifindexes: Vec<i32> = direct_rows
+            .iter()
+            .filter(|r| r.vlan_id == 0 && r.parent_ifindex == 0 && r.ifindex > 0)
+            .map(|r| r.ifindex)
+            .collect();
+        if !base_ifindexes.is_empty() {
+            for row in interfaces {
+                if row.parent_ifindex > 0
+                    && base_ifindexes.contains(&row.parent_ifindex)
+                    && !child_rows.iter().any(|c| std::ptr::eq(*c, row))
+                {
+                    child_rows.push(row);
+                }
+            }
+        }
+        let has_child_match = !child_rows.is_empty();
         // Preserve unit-level VLAN/QinQ scope when the request names a single
         // logical VLAN unit so raw RX/TX frames on the shared parent AF_XDP
         // binding exclude sibling units (#19697).
@@ -83,17 +99,12 @@ fn resolve_capture_interface_scope_from_rows(
                 };
             }
         }
-        for row in interfaces {
-            let matches = row.name == trimmed
-                || row.linux_name == trimmed
-                || row.parent_linux_name == trimmed;
-            if matches {
-                if row.ifindex > 0 && !out.contains(&row.ifindex) {
-                    out.push(row.ifindex);
-                }
-                if row.parent_ifindex > 0 && !out.contains(&row.parent_ifindex) {
-                    out.push(row.parent_ifindex);
-                }
+        for row in direct_rows.iter().chain(child_rows.iter()) {
+            if row.ifindex > 0 && !out.contains(&row.ifindex) {
+                out.push(row.ifindex);
+            }
+            if row.parent_ifindex > 0 && !out.contains(&row.parent_ifindex) {
+                out.push(row.parent_ifindex);
             }
         }
     }

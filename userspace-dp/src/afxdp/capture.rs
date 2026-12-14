@@ -336,7 +336,7 @@ impl CaptureFilter {
         let mut tag0: Option<(u16, u16)> = None;
         let mut tag1: Option<(u16, u16)> = None;
         let mut extra_tags = false;
-        while et == 0x8100 || et == 0x88a8 {
+        while et == 0x8100 || et == 0x88a8 || (tag0.is_none() && et == 0x9100) {
             if data.len() < off + 4 {
                 return false;
             }
@@ -454,6 +454,9 @@ impl CaptureFilter {
             return true;
         }
         let walk = super::walk_ipv6_ext_chain(data, off);
+        if self.proto == 51 && walk.ah_present && !self.has_port_filter() {
+            return true;
+        }
         match walk.outcome {
             super::ExtChainOutcome::L4(l4_off, proto) => {
                 if self.proto != 0 && proto != self.proto {
@@ -805,6 +808,16 @@ pub(in crate::afxdp) fn sync_observability_mask_bit(
     }
 }
 
+/// Immutable tombstone for the most recently completed (idle-released) capture
+/// session so trailing session-scoped drains return an idempotent terminal
+/// response and stale preempted callers can never overwrite newer sessions
+/// backward (#19680).
+struct CompletedCaptureSummary {
+    session_id: u64,
+    captured_total: u64,
+    dropped_total: u64,
+}
+
 /// Shared coordinator-owned packet capture hub.
 #[repr(C, align(64))]
 pub(crate) struct CaptureHub {
@@ -812,12 +825,7 @@ pub(crate) struct CaptureHub {
     armed_session: AtomicU64,
     generation: AtomicU64,
     active: ArcSwapOption<ActiveCapture>,
-    /// Lightweight tombstone for the most recently completed (idle-released)
-    /// capture session so a trailing session-scoped drain returns an idempotent
-    /// empty terminal response instead of failing after ring release (#19680).
-    completed_session_id: AtomicU64,
-    completed_captured_total: AtomicU64,
-    completed_dropped_total: AtomicU64,
+    completed: ArcSwapOption<CompletedCaptureSummary>,
 }
 
 impl std::fmt::Debug for CaptureHub {
@@ -835,9 +843,7 @@ impl CaptureHub {
             armed_session: AtomicU64::new(0),
             generation: AtomicU64::new(0),
             active: ArcSwapOption::empty(),
-            completed_session_id: AtomicU64::new(0),
-            completed_captured_total: AtomicU64::new(0),
-            completed_dropped_total: AtomicU64::new(0),
+            completed: ArcSwapOption::empty(),
         }
     }
 
@@ -879,25 +885,26 @@ impl CaptureHub {
         if !force_if_disarmed && expected.rings.iter().any(|r| r.pending() > 0) {
             return;
         }
+        let prev = self
+            .active
+            .compare_and_swap(expected, None::<Arc<ActiveCapture>>);
+        let won = prev.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, expected));
+        if !won {
+            return;
+        }
         if force_if_disarmed {
-            self.completed_session_id.store(0, Ordering::Release);
+            self.completed.store(None);
         } else {
             let mut dropped_total = expected.dropped_unmapped.load(Ordering::Relaxed);
             for ring in &expected.rings {
                 dropped_total = dropped_total.saturating_add(ring.dropped());
             }
-            self.completed_captured_total.store(
-                expected.captured_total.load(Ordering::Acquire),
-                Ordering::Relaxed,
-            );
-            self.completed_dropped_total
-                .store(dropped_total, Ordering::Relaxed);
-            self.completed_session_id
-                .store(expected.session_id, Ordering::Release);
+            self.completed.store(Some(Arc::new(CompletedCaptureSummary {
+                session_id: expected.session_id,
+                captured_total: expected.captured_total.load(Ordering::Acquire),
+                dropped_total,
+            })));
         }
-        let _ = self
-            .active
-            .compare_and_swap(expected, None::<Arc<ActiveCapture>>);
     }
 
     /// Arm a new capture session, pre-allocating one bounded SPSC ring per worker.
@@ -967,7 +974,7 @@ impl CaptureHub {
             drain_cursor: AtomicUsize::new(0),
             rings,
         });
-        self.completed_session_id.store(0, Ordering::Release);
+        self.completed.store(None);
         self.active.store(Some(active));
         self.armed_session.store(session_id, Ordering::SeqCst);
         sync_observability_mask_bit(
@@ -1178,12 +1185,14 @@ impl CaptureHub {
             if let Some(exp) = expected_session_id
                 && exp != 0
             {
-                if self.completed_session_id.load(Ordering::Acquire) == exp {
+                if let Some(done) = self.completed.load_full()
+                    && done.session_id == exp
+                {
                     return Ok(CaptureDrainResult {
                         session_id: exp,
                         armed: false,
-                        captured_total: self.completed_captured_total.load(Ordering::Relaxed),
-                        dropped_total: self.completed_dropped_total.load(Ordering::Relaxed),
+                        captured_total: done.captured_total,
+                        dropped_total: done.dropped_total,
                         pending_packets: 0,
                         remaining_ms: 0,
                         packets: Vec::new(),
@@ -1233,6 +1242,10 @@ impl CaptureHub {
                 ring.drain_into(&mut packets, want);
             }
         }
+        // Check expiry/disarm BEFORE summing pending_packets so any packet
+        // pushed by a worker just before disarm is observed in pending_packets
+        // rather than raced past and lost on idle ring release (#19680).
+        let armed = self.check_expiry_with_mask(now_ns, shared_mask);
         let mut dropped_total = active.dropped_unmapped.load(Ordering::Relaxed);
         let mut pending_packets = 0u64;
         for ring in &active.rings {
@@ -1241,7 +1254,6 @@ impl CaptureHub {
         }
         // Sort across workers by nanosecond capture timestamp for clean PCAPNG order.
         packets.sort_unstable_by_key(|p| (p.ts_sec, p.ts_nsec));
-        let armed = self.check_expiry_with_mask(now_ns, shared_mask);
         let remaining_ms = if armed {
             active.deadline_ns.saturating_sub(now_ns) / 1_000_000
         } else {
@@ -1249,7 +1261,7 @@ impl CaptureHub {
         };
         let captured_total = active.captured_total.load(Ordering::Acquire);
         let session_id = active.session_id;
-        if !armed {
+        if !armed && pending_packets == 0 {
             self.release_active_if_idle(&active, false);
         }
         Ok(CaptureDrainResult {

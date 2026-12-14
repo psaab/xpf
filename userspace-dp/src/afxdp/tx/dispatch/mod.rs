@@ -927,7 +927,8 @@ fn is_native_tunnel_request(request: &PendingForwardRequest, forwarding: &Forwar
 
 /// Capture the exact pre-encapsulation inner L3 packet (`CAP_DIR_TUNNEL_OUT`,
 /// `LINKTYPE_RAW`) when capture is armed on a native tunnel egress path (#19679).
-/// Disarmed workers execute only the inline `any_armed_mask()` load.
+/// Disarmed workers execute ONLY the inline cache-line-0 `any_armed_mask()` load
+/// before touching any tunnel/Tailscale metadata.
 #[inline]
 fn maybe_capture_outbound_tunnel_inner(
     target_binding: &BindingWorker,
@@ -935,15 +936,16 @@ fn maybe_capture_outbound_tunnel_inner(
     request: &PendingForwardRequest,
     expected_ports: Option<(u16, u16)>,
     forwarding: &ForwardingState,
+    dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
     now_ns: u64,
 ) {
-    if !is_native_tunnel_request(request, forwarding) {
-        return;
-    }
     let Some(obs) = target_binding.telemetry.observability.as_ref() else {
         return;
     };
     if (obs.any_armed_mask() & crate::afxdp::stage_profile::OBS_BIT_CAPTURE) == 0 {
+        return;
+    }
+    if !is_native_tunnel_request(request, forwarding) {
         return;
     }
     capture_outbound_tunnel_inner_cold(
@@ -952,6 +954,7 @@ fn maybe_capture_outbound_tunnel_inner(
         request,
         expected_ports,
         forwarding,
+        dynamic_neighbors,
         now_ns,
     );
 }
@@ -963,10 +966,79 @@ fn capture_outbound_tunnel_inner_cold(
     request: &PendingForwardRequest,
     expected_ports: Option<(u16, u16)>,
     forwarding: &ForwardingState,
+    dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
     now_ns: u64,
 ) {
     let tunnel_ifindex = request.decision.resolution.egress_ifindex;
-    if !request.decision.nat.nat64 {
+    if request.decision.nat.nat64 {
+        let (v4_egress_mtu, v6_egress_mtu) = if request.meta.addr_family as i32 == libc::AF_INET6 {
+            (
+                nat64_v4_egress_mtu_with_dynamic(
+                    source_frame,
+                    request.meta,
+                    &request.decision,
+                    forwarding,
+                    dynamic_neighbors,
+                ),
+                0,
+            )
+        } else {
+            let l3 = frame_l3_offset(source_frame).unwrap_or(request.meta.l3_offset as usize);
+            let input_df = source_frame.get(l3 + 6).is_some_and(|b| b & 0x40 != 0);
+            (
+                0,
+                if input_df {
+                    0
+                } else {
+                    nat64_v6_egress_mtu_with_dynamic(
+                        source_frame,
+                        request.meta,
+                        &request.decision,
+                        forwarding,
+                        dynamic_neighbors,
+                    )
+                },
+            )
+        };
+        let mut inner_decision = request.decision.clone();
+        inner_decision.resolution.tunnel_endpoint_id = 0;
+        inner_decision.resolution.tx_vlan_id = 0;
+        if inner_decision.resolution.neighbor_mac.is_none() {
+            inner_decision.resolution.neighbor_mac = Some([0u8; 6]);
+        }
+        if inner_decision.resolution.src_mac.is_none() {
+            inner_decision.resolution.src_mac = Some([0u8; 6]);
+        }
+        if let Some(inner_frames) = crate::afxdp::frame::build_nat64_forwarded_frames_with_dscp(
+            source_frame,
+            request.meta,
+            &inner_decision,
+            request.nat64_reverse.as_ref(),
+            forwarding.nat64.no_v6_frag_header,
+            forwarding,
+            v4_egress_mtu,
+            v6_egress_mtu,
+            dynamic_neighbors,
+            request.dscp_rewrite,
+        ) {
+            for (mut frame, _) in inner_frames {
+                if let Some(dscp) = request.dscp_rewrite {
+                    let _ = crate::afxdp::frame::apply_dscp_rewrite_to_frame(&mut frame, dscp);
+                }
+                let l3_off = frame_l3_offset(&frame).unwrap_or(14);
+                if l3_off < frame.len() {
+                    crate::afxdp::capture::capture_tunnel_inner_out(
+                        target_binding,
+                        tunnel_ifindex,
+                        &frame[l3_off..],
+                        now_ns,
+                    );
+                }
+                crate::afxdp::cos::redirect_pool::recycle(frame);
+            }
+            return;
+        }
+    } else {
         let mut decision_owned;
         let decision_ref = if request.decision.resolution.tunnel_endpoint_id == 0
             && (request.decision.resolution.neighbor_mac.is_none()
@@ -1326,6 +1398,7 @@ fn enqueue_copy_fallback_frame(
                         request,
                         expected_ports,
                         forwarding,
+                        inputs.dynamic_neighbors,
                         inputs.now_ns,
                     );
                 }
@@ -2064,6 +2137,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                             request,
                             expected_ports,
                             forwarding,
+                            dynamic_neighbors,
                             now_ns,
                         );
                     }
@@ -2202,6 +2276,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                             request,
                             expected_ports,
                             forwarding,
+                            dynamic_neighbors,
                             now_ns,
                         );
                     }
@@ -2772,6 +2847,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                         request,
                         expected_ports,
                         forwarding,
+                        dynamic_neighbors,
                         now_ns,
                     );
                     if let Some(commit) = outer_wg_commit.take() {

@@ -270,4 +270,42 @@ func TestStreamDataplaneCaptureLoopFinalNonemptyTimeoutAndBacklog19680(t *testin
 	if written != 3 || dp2.calls != 2 {
 		t.Fatalf("got written=%d calls=%d, want 3, 2", written, dp2.calls)
 	}
+
+	// Case 3: Armed=false with empty Packets but PendingPackets > 0 (disarm-window race)
+	// must NOT terminate prematurely before draining the trailing packet.
+	dp3 := &scriptedDrainObsDP{
+		responses: []*dpuserspace.CaptureControlResponse{
+			{
+				SessionID:      7,
+				Armed:          false,
+				CapturedTotal:  1,
+				PendingPackets: 1,
+				Packets:        nil,
+			},
+			{
+				SessionID:      7,
+				Armed:          false,
+				CapturedTotal:  1,
+				PendingPackets: 0,
+				Packets:        []dpuserspace.CapturePacketWire{pkt},
+			},
+		},
+	}
+	written = 0
+	err = streamDataplaneCaptureLoop(
+		context.Background(),
+		dp3,
+		7,
+		dataplaneCaptureArgs{count: 10, format: "pcapng"},
+		func(dpuserspace.CapturePacketWire) error {
+			written++
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("empty-pending-race drain failed: %v", err)
+	}
+	if written != 1 || dp3.calls != 2 {
+		t.Fatalf("got written=%d calls=%d, want 1, 2", written, dp3.calls)
+	}
 }

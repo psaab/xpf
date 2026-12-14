@@ -457,6 +457,29 @@ fn capture_ipv6_extension_header_protocol_and_port_filters_19687() {
     assert!(!port_only.matches_inner_ip(&non_first_v6_frag));
     assert!(!proto_f.matches_inner_ip(&non_first_v6_frag));
     assert!(addr_only.matches_inner_ip(&non_first_v6_frag));
+
+    // IPv6 Authentication Header (NH=51) before UDP must match `proto=51`
+    // without a port filter while rejecting port filters.
+    let mut v6_ah = Vec::new();
+    v6_ah.extend_from_slice(&[0x60, 0, 0, 0]);
+    v6_ah.extend_from_slice(&20u16.to_be_bytes());
+    v6_ah.push(51); // AH
+    v6_ah.push(64);
+    v6_ah.extend_from_slice(&src);
+    v6_ah.extend_from_slice(&dst);
+    // AH header: NH=17 (UDP), len=1 ((1+2)*4 = 12 bytes), reserved=0, SPI=1, seq=1
+    v6_ah.extend_from_slice(&[17, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1]);
+    // UDP header: sport=41000, dport=5353, len=8, csum=0
+    v6_ah.extend_from_slice(&41000u16.to_be_bytes());
+    v6_ah.extend_from_slice(&5353u16.to_be_bytes());
+    v6_ah.extend_from_slice(&8u16.to_be_bytes());
+    v6_ah.extend_from_slice(&0u16.to_be_bytes());
+    let mut ah_f = CaptureFilter::default();
+    ah_f.proto = 51;
+    assert!(ah_f.matches_inner_ip(&v6_ah));
+    let mut ah_port_f = ah_f.clone();
+    ah_port_f.dst_port = 5353;
+    assert!(!ah_port_f.matches_inner_ip(&v6_ah));
 }
 
 #[test]
@@ -560,6 +583,14 @@ fn capture_vlan_unit_scope_excludes_sibling_units_and_preserves_budget_19697() {
     };
     assert!(qf.matches_l2(&pkt_qinq_200));
     assert!(!qf.matches_l2(&pkt_qinq_201));
+
+    // Legacy 0x9100 outer TPID QinQ must also be parsed and matched cleanly.
+    let mut pkt_qinq_9100 = pkt_qinq_200.clone();
+    pkt_qinq_9100[12..14].copy_from_slice(&0x9100u16.to_be_bytes());
+    let mut qf_9100 = qf.clone();
+    qf_9100.vlan.outer_tpid = 0x9100;
+    assert!(qf_9100.matches_l2(&pkt_qinq_9100));
+    assert!(!qf.matches_l2(&pkt_qinq_9100));
     assert!(!qf.matches_l2(&build_eth_ipv4_udp(
         Some(100),
         [10, 0, 0, 1],
@@ -1014,4 +1045,205 @@ fn outbound_tunnel_inner_capture_gre_and_wireguard_19679() {
         41234
     );
     assert_eq!(u16::from_be_bytes([cap_wg.data[22], cap_wg.data[23]]), 8443);
+}
+
+#[test]
+fn outbound_tunnel_inner_capture_xlate64_gre_19679() {
+    use crate::afxdp::ObservabilityHub;
+    use crate::afxdp::forwarding_build::build_forwarding_state;
+    use crate::afxdp::test_fixtures::native_gre_snapshot;
+    use crate::afxdp::tx::dispatch::enqueue_pending_forwards;
+    use crate::afxdp::types::{
+        ForwardingDisposition, ForwardingResolution, MirrorTargetMap, PendingForwardFrame,
+        PendingForwardRequest, UserspaceDpMeta, WorkerBindingLookup,
+    };
+    use crate::afxdp::worker::BindingWorker;
+    use crate::afxdp::{
+        BatchCounters, BindingLiveState, DebugPollCounters, ExceptionEventRing,
+        LocalTunnelDelivery, USERSPACE_META_MAGIC, USERSPACE_META_VERSION,
+    };
+    use crate::nat::NatDecision;
+    use crate::protocol::InterfaceSnapshot;
+    use crate::session::SessionDecision;
+    use crate::xsk_ffi::xdp::XdpDesc;
+    use arc_swap::ArcSwap;
+    use std::collections::BTreeMap;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::{Arc, Mutex};
+
+    const INGRESS_IFINDEX: i32 = 11;
+    const GRE_IFINDEX: i32 = 362;
+    const UNDERLAY_BIND_IFINDEX: i32 = 6;
+
+    // Build Ethernet + IPv6 + UDP packet destined to NAT64 prefix 64:ff9b::10.123.0.10.
+    let src6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5];
+    let dst6: [u8; 16] = [
+        0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 10, 123, 0, 10,
+    ];
+    let mut v6_pkt = Vec::new();
+    v6_pkt.extend_from_slice(&[0x02, 0xbf, 0x72, 0x00, 0x11, 0x01]);
+    v6_pkt.extend_from_slice(&[0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
+    v6_pkt.extend_from_slice(&0x86ddu16.to_be_bytes());
+    let payload = b"nat64-gre";
+    let udp_len = (8 + payload.len()) as u16;
+    v6_pkt.extend_from_slice(&[0x60, 0x00, 0x00, 0x00]);
+    v6_pkt.extend_from_slice(&udp_len.to_be_bytes());
+    v6_pkt.push(17); // UDP
+    v6_pkt.push(64); // hop limit
+    v6_pkt.extend_from_slice(&src6);
+    v6_pkt.extend_from_slice(&dst6);
+    v6_pkt.extend_from_slice(&42000u16.to_be_bytes());
+    v6_pkt.extend_from_slice(&5353u16.to_be_bytes());
+    v6_pkt.extend_from_slice(&udp_len.to_be_bytes());
+    v6_pkt.extend_from_slice(&0u16.to_be_bytes());
+    v6_pkt.extend_from_slice(payload);
+
+    let mut meta = UserspaceDpMeta {
+        magic: USERSPACE_META_MAGIC,
+        version: USERSPACE_META_VERSION,
+        length: std::mem::size_of::<UserspaceDpMeta>() as u16,
+        l3_offset: 14,
+        l4_offset: 54,
+        addr_family: libc::AF_INET6 as u8,
+        protocol: 17,
+        pkt_len: v6_pkt.len() as u16,
+        ingress_ifindex: INGRESS_IFINDEX as u32,
+        flow_src_port: 42000,
+        flow_dst_port: 5353,
+        ..UserspaceDpMeta::default()
+    };
+    meta.flow_src_addr = src6;
+    meta.flow_dst_addr = dst6;
+
+    let mut gre_snap = native_gre_snapshot(true);
+    gre_snap.interfaces.push(InterfaceSnapshot {
+        name: "ge-0/0/1.0".to_string(),
+        zone: "wan".to_string(),
+        linux_name: "ge-0-0-1".to_string(),
+        ifindex: INGRESS_IFINDEX,
+        mtu: 1500,
+        hardware_addr: "02:bf:72:00:11:01".to_string(),
+        ..Default::default()
+    });
+    let gre_fwd = build_forwarding_state(&gre_snap);
+
+    let obs = Arc::new(ObservabilityHub::new());
+    let mut cfg = CaptureSessionConfig::default();
+    cfg.max_packets = 16;
+    cfg.timeout_secs = 30;
+    cfg.filter.direction_mask = CAP_DIR_TUNNEL_OUT;
+    cfg.filter.ifindexes[0] = GRE_IFINDEX;
+    cfg.filter.ifindex_count = 1;
+    let sid = obs.arm_capture(cfg, 2, 1_000_000_000).expect("arm");
+
+    let mut bindings = vec![
+        BindingWorker::new_for_mirror_test(0, 0, INGRESS_IFINDEX, 0),
+        BindingWorker::new_for_mirror_test(1, 0, UNDERLAY_BIND_IFINDEX, 0),
+    ];
+    bindings[0].telemetry.observability = Some(Arc::clone(&obs));
+    bindings[1].telemetry.observability = Some(Arc::clone(&obs));
+    unsafe { bindings[0].umem.area().slice_mut_unchecked(0, v6_pkt.len()) }
+        .expect("umem")
+        .copy_from_slice(&v6_pkt);
+
+    let decision = SessionDecision {
+        resolution: ForwardingResolution {
+            disposition: ForwardingDisposition::ForwardCandidate,
+            local_ifindex: 0,
+            egress_ifindex: GRE_IFINDEX,
+            tx_ifindex: UNDERLAY_BIND_IFINDEX,
+            tunnel_endpoint_id: 1,
+            next_hop: None,
+            neighbor_mac: Some([0x00, 0x11, 0x22, 0x33, 0x44, 0x55]),
+            src_mac: Some([0x02, 0xbf, 0x72, 0x00, 0x50, 0x08]),
+            tx_vlan_id: 80,
+            source_ifindex: 0,
+            route_mtu: 0,
+            transport_route_mtu: 0,
+            outer_egress_ifindex: 12,
+        },
+        nat: NatDecision {
+            nat64: true,
+            rewrite_src: Some(IpAddr::V4(Ipv4Addr::new(10, 99, 0, 7))),
+            rewrite_dst: Some(IpAddr::V4(Ipv4Addr::new(10, 123, 0, 10))),
+            rewrite_src_port: Some(51007),
+            ..NatDecision::default()
+        },
+        install_table_domain: 0,
+        install_table_check: 0,
+    };
+
+    let lookup = WorkerBindingLookup::from_bindings(&bindings);
+    let mirror_targets = MirrorTargetMap::default();
+    let mut pending = vec![PendingForwardRequest {
+        target_ifindex: UNDERLAY_BIND_IFINDEX,
+        target_binding_index: None,
+        ingress_queue_id: 0,
+        desc: XdpDesc {
+            addr: 0,
+            len: v6_pkt.len() as u32,
+            options: 0,
+        },
+        meta: meta.into(),
+        decision,
+        nat64_reverse: None,
+        apply_nat_on_fabric: false,
+        expected_ports: Some((42000, 5353)),
+        flow_key: None,
+        cos_queue_id: None,
+        cos_tx_selection_resolved: false,
+        dscp_rewrite: Some(46),
+        frame: PendingForwardFrame::Live,
+        overlap_admissions: None,
+    }];
+    let mut post_recycles = Vec::new();
+    let ingress_ident = bindings[0].identity();
+    let ingress_live = &*bindings[0].live as *const BindingLiveState;
+    let local_tunnel_deliveries: Arc<ArcSwap<BTreeMap<i32, LocalTunnelDelivery>>> =
+        Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
+    let recent_exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+    let worker_commands_by_id = BTreeMap::new();
+    let mut dbg = DebugPollCounters::default();
+    let (left, rest) = bindings.split_at_mut(0);
+    let (ingress, right) = rest.split_first_mut().expect("ingress");
+
+    enqueue_pending_forwards(
+        left,
+        0,
+        ingress,
+        right,
+        &lookup,
+        &mirror_targets,
+        &mut pending,
+        &mut post_recycles,
+        1_000_000_100,
+        &gre_fwd,
+        None,
+        &ingress_ident,
+        unsafe { &*ingress_live },
+        None,
+        &local_tunnel_deliveries,
+        &recent_exceptions,
+        &mut dbg,
+        &mut BatchCounters::default(),
+        0,
+        &worker_commands_by_id,
+    );
+    assert_eq!(bindings[1].tx_pipeline.pending_tx_local.len(), 1);
+    let drained = obs
+        .drain_capture(Some(sid), 16, 1_000_000_200)
+        .expect("drain");
+    assert_eq!(drained.packets.len(), 1);
+    let cap = &drained.packets[0];
+    assert_eq!(cap.direction, CAP_DIR_TUNNEL_OUT);
+    assert_eq!(cap.link_type, LINKTYPE_RAW);
+    assert_eq!(cap.ifindex, GRE_IFINDEX);
+    // Must be the TRANSLATED IPv4 inner packet, NOT raw untranslated IPv6.
+    assert_eq!(cap.data[0] >> 4, 4, "NAT64 inner capture must emit IPv4");
+    assert_eq!(cap.data[1] >> 2, 46, "DSCP rewrite must be reflected");
+    assert_eq!(cap.data[8], 63, "hop limit -> TTL must be decremented");
+    assert_eq!(&cap.data[12..16], &[10, 99, 0, 7]);
+    assert_eq!(&cap.data[16..20], &[10, 123, 0, 10]);
+    assert_eq!(u16::from_be_bytes([cap.data[20], cap.data[21]]), 51007);
+    assert_eq!(u16::from_be_bytes([cap.data[22], cap.data[23]]), 5353);
 }

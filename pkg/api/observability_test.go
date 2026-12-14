@@ -341,4 +341,23 @@ func TestCaptureHandlerDrainsMultiBatchTimeoutBacklogWithoutExtraPoll19680(t *te
 	if dp.drainCalls != 2 {
 		t.Fatalf("drainCalls = %d, want 2 (must drain backlog then stop cleanly when PendingPackets==0)", dp.drainCalls)
 	}
+
+	// Empty disarm-race batch with PendingPackets > 0 must NOT short-circuit before trailing packet is drained.
+	dpRace := &backlogObsDP{
+		fakeObsDP: &fakeObsDP{Manager: dataplane.New()},
+		drains: []*dpuserspace.CaptureControlResponse{
+			{SessionID: 77, Armed: false, CapturedTotal: 1, PendingPackets: 1, Packets: nil},
+			{SessionID: 77, Armed: false, CapturedTotal: 1, PendingPackets: 0, Packets: []dpuserspace.CapturePacketWire{pkt}},
+		},
+	}
+	sRace := &Server{dp: dpRace}
+	rRace := httptest.NewRequest(http.MethodPost, "/api/v1/capture?direction=rx&count=10&timeout=5", nil)
+	wRace := httptest.NewRecorder()
+	sRace.captureHandler(wRace, rRace)
+	if wRace.Code != http.StatusOK {
+		t.Fatalf("race status = %d, want 200", wRace.Code)
+	}
+	if dpRace.drainCalls != 2 {
+		t.Fatalf("race drainCalls = %d, want 2 (must not drop trailing packet when Packets is empty but PendingPackets>0)", dpRace.drainCalls)
+	}
 }
