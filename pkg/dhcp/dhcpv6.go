@@ -317,6 +317,10 @@ acquireLoop:
 		if err := m.commitLease(key, result.lease, committed, reconciledPDs, committedPDs, applyPDs); err != nil {
 			slog.Warn("DHCPv6: failed to apply address",
 				"interface", ifaceName, "err", err)
+			committed = m.currentLease(key)
+			if committed == nil {
+				leaseExpiryPending = false
+			}
 			continue
 		}
 		committed = result.lease
@@ -436,7 +440,10 @@ func (m *Manager) commitV6RenewalResult(
 			msg = "DHCPv6: failed to apply rebound lease, re-acquiring"
 		}
 		slog.Warn(msg, "interface", ifaceName, "err", cerr)
-		if plan.finiteExp {
+		(*committed) = m.currentLease(key)
+		if (*committed) == nil {
+			(*leaseExpiryPending) = false
+		} else if plan.finiteExp {
 			(*leaseExpiryAt) = plan.expiryAt
 			(*leaseExpiryPending) = true
 		}

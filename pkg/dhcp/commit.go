@@ -1,6 +1,7 @@
 package dhcp
 
 import (
+	"log/slog"
 	"net/netip"
 	"slices"
 	"time"
@@ -328,17 +329,37 @@ func reconcileDelegatedPDs(prior, live, withdrawn []DelegatedPrefix, now ...time
 // store when applyPDs is true. On error (address apply failed) nothing is
 // stored and the caller falls back to re-acquisition.
 func (m *Manager) commitLease(key clientKey, lease, prev *Lease, prefixes, prevPDs []DelegatedPrefix, applyPDs bool) error {
-	// #14998: an address-less successor over a held address (explicit
-	// IA_NA invalidation that still carried a live IA_PD) must remove the
-	// old kernel address; otherwise the WAN address is orphaned while the
-	// stored lease no longer carries it.
-	if prev != nil && prev.Address.IsValid() && prev.Address != lease.Address {
+	prevHasAddr := prev != nil && prev.Address.IsValid()
+	addrChanged := prevHasAddr && prev.Address != lease.Address
+	sameIPDiffPrefix := addrChanged && lease.Address.IsValid() && prev.Address.Addr() == lease.Address.Addr()
+
+	// #19758: stage a distinct replacement IP BEFORE removing prev so a
+	// transient AddrReplace failure leaves the held kernel address intact and
+	// consistent with m.leases. When the replacement keeps the same IP with a
+	// different prefix length, remove prev first and restore (or withdraw and
+	// notify) on apply failure so manager state never claims an address that
+	// was already deleted from the kernel. An address-less successor (#14998)
+	// removes prev below and proceeds to store the address-less lease.
+	if sameIPDiffPrefix {
 		m.removeAddress(key.iface, prev)
 	}
 	if lease.Address.IsValid() {
 		if err := m.applyAddress(key.iface, lease); err != nil {
+			if sameIPDiffPrefix {
+				if restoreErr := m.applyAddress(key.iface, prev); restoreErr != nil {
+					slog.Warn("DHCP: failed to restore previous address after failed replacement; withdrawing removed address",
+						"interface", key.iface, "prev", prev.Address, "new", lease.Address,
+						"apply_err", err, "restore_err", restoreErr)
+					m.withdrawRemovedPrevAddress(key, prev)
+				}
+			}
 			return err
 		}
+		if addrChanged && !sameIPDiffPrefix {
+			m.removeAddress(key.iface, prev)
+		}
+	} else if addrChanged {
+		m.removeAddress(key.iface, prev)
 	}
 
 	var depChanged bool
@@ -376,6 +397,59 @@ func (m *Manager) commitLease(key clientKey, lease, prev *Lease, prefixes, prevP
 	}
 	m.notifyLeaseStateChanged(prev, lease, applyPDs && (delegatedPrefixesChanged(prevPDs, prefixes) || depChanged), true)
 	return nil
+}
+
+// currentLease returns the live *Lease stored under key, or nil (#19758).
+func (m *Manager) currentLease(key clientKey) *Lease {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.leases[key]
+}
+
+// withdrawRemovedPrevAddress reconciles manager state, durable storage, and
+// downstream consumers after prev.Address was deleted from the kernel and
+// could not be restored following a failed same-IP prefix replacement (#19758).
+func (m *Manager) withdrawRemovedPrevAddress(key clientKey, prev *Lease) {
+	if prev == nil || !prev.Address.IsValid() {
+		return
+	}
+	m.mu.Lock()
+	if m.resetFenced {
+		m.mu.Unlock()
+		return
+	}
+	cur := m.leases[key]
+	if cur == nil || cur.Address != prev.Address {
+		m.mu.Unlock()
+		return
+	}
+	var updated *Lease
+	if key.family == AFInet6 && len(m.delegatedPDs[key.iface]) > 0 {
+		cp := *cur
+		cp.Address = netip.Prefix{}
+		updated = &cp
+		m.leases[key] = updated
+	} else {
+		delete(m.leases, key)
+	}
+	m.mu.Unlock()
+
+	if updated != nil {
+		if !m.persistLease(key, updated) {
+			m.mu.Lock()
+			if m.leases[key] == updated {
+				updated.raPersistDirty = true
+			}
+			m.mu.Unlock()
+		}
+		m.notifyLeaseStateChanged(cur, updated, false, true)
+	} else {
+		m.deletePersistedLease(key)
+		if cur.Gateway.IsValid() {
+			m.fireGatewayChange()
+		}
+		m.scheduleRecompile()
+	}
 }
 
 // raExpiryPersistNeeded reports whether an RA expiry changed enough relative

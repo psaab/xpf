@@ -220,6 +220,10 @@ func (m *Manager) runDHCPv4(ctx context.Context, ifaceName string) {
 		if err := m.commitLease(key, lease, committed, nil, nil, false); err != nil {
 			slog.Warn("DHCPv4: failed to apply address",
 				"interface", ifaceName, "err", err)
+			committed = m.currentLease(key)
+			if committed == nil {
+				leaseExpiryPending = false
+			}
 			continue
 		}
 		committed = lease
@@ -385,8 +389,13 @@ func (m *Manager) runV4RenewalCycle(ctx context.Context, ifaceName string, key c
 					if cerr := m.commitLease(key, renewed, (*committed), nil, nil, false); cerr != nil {
 						slog.Warn("DHCPv4: failed to apply renewed lease, re-acquiring",
 							"interface", ifaceName, "err", cerr)
-						(*leaseExpiryAt) = deadline
-						(*leaseExpiryPending) = true
+						(*committed) = m.currentLease(key)
+						if (*committed) == nil {
+							(*leaseExpiryPending) = false
+						} else {
+							(*leaseExpiryAt) = deadline
+							(*leaseExpiryPending) = true
+						}
 						cancelLease()
 						break
 					}
@@ -510,8 +519,13 @@ func (m *Manager) runV4RenewalCycle(ctx context.Context, ifaceName string, key c
 			if cerr := m.commitLease(key, renewed, (*committed), nil, nil, false); cerr != nil {
 				slog.Warn("DHCPv4: failed to apply rebound lease, re-acquiring",
 					"interface", ifaceName, "err", cerr)
-				(*leaseExpiryAt) = deadline
-				(*leaseExpiryPending) = true
+				(*committed) = m.currentLease(key)
+				if (*committed) == nil {
+					(*leaseExpiryPending) = false
+				} else {
+					(*leaseExpiryAt) = deadline
+					(*leaseExpiryPending) = true
+				}
 				cancelLease()
 				break
 			}

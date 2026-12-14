@@ -659,6 +659,9 @@ type Manager struct {
 	// tests can pin elapsed-age and clock-skew calculations deterministically
 	// (#19283). nil in production.
 	nowForTest func() time.Time
+	// applyAddressForTest observes or fails address installation without a live
+	// netlink handle (#19758). nil in production.
+	applyAddressForTest func(ifaceName string, lease *Lease) error
 	// removeAddressForTest observes address removal without a live netlink
 	// handle. nil in production.
 	removeAddressForTest func(ifaceName string, lease *Lease)
@@ -1571,6 +1574,9 @@ func (m *Manager) applyAddress(ifaceName string, lease *Lease) error {
 		return errDHCPResetFenced
 	}
 	if m.nlHandle == nil {
+		if m.applyAddressForTest != nil {
+			return m.applyAddressForTest(ifaceName, lease)
+		}
 		return nil // test-constructed Manager without netlink
 	}
 	link, err := m.nlHandle.LinkByName(ifaceName)

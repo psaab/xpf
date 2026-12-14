@@ -805,6 +805,9 @@ func (m *Manager) reestablishV6MissingIA(
 			if cerr := m.commitLease(key, merged, (*committed), (*committedPDs), (*committedPDs), false); cerr != nil {
 				slog.Warn("DHCPv6: failed to apply re-established IA_NA address",
 					"interface", ifaceName, "address", merged.Address, "err", cerr)
+				if cur := m.currentLease(key); cur != nil {
+					(*committed) = cur
+				}
 				return v6StepContinue
 			}
 			(*committed) = merged
