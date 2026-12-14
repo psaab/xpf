@@ -261,8 +261,8 @@ func (r *NATRule) EffectivePersistentNAT(cfg *Config) (*PersistentNATConfig, boo
 		}
 		return nil, false
 	}
-	if st.Invalid != "" || rulePersistentTailConflicts14626(st, poolCfg) {
-		if poolCfg != nil {
+	if st.Invalid != "" || rulePersistentTailConflicts14626(st, poolCfg) || (pool != nil && pool.BlockAllocation != nil) {
+		if poolCfg != nil && (pool == nil || pool.BlockAllocation == nil) {
 			return poolCfg, true
 		}
 		return nil, false
@@ -332,6 +332,9 @@ func validateSourceNATRulePersistentNATStrict14626(cfg *Config) error {
 			}
 			if pool != nil && pool.Deterministic != nil {
 				return fmt.Errorf("%s: rule-level `persistent-nat` on deterministic pool %q (#14626): deterministic and persistent-nat are mutually exclusive", where, rule.Then.PoolName)
+			}
+			if pool != nil && pool.BlockAllocation != nil {
+				return fmt.Errorf("%s: rule-level `persistent-nat` on block-allocation pool %q (#19738): port block-allocation and persistent-nat are mutually exclusive", where, rule.Then.PoolName)
 			}
 			if rulePersistentTailConflicts14626(st, poolCfg) {
 				res := st.resolved14626()
