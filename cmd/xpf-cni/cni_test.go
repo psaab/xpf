@@ -593,3 +593,103 @@ func TestCNIMultiAttachmentIndependentIdentityAndLifecycle19672(t *testing.T) {
 		}
 	})
 }
+
+func TestCNIIPAMMultiRangeFallbackAndUnsupportedShapeRejection19673(t *testing.T) {
+	t.Run("fallback_to_second_range_when_first_slash30_full", func(t *testing.T) {
+		dir := t.TempDir()
+		fb := newFakeCNIBackend()
+		fb.ipamBackend = NewLinuxBackend()
+		confJSON := `{
+			"cniVersion": "1.0.0",
+			"name": "multi-range-net",
+			"type": "xpf-cni",
+			"mode": "veth",
+			"gateway": "169.254.1.1",
+			"ipam": {
+				"type": "host-local",
+				"dataDir": "` + dir + `",
+				"ranges": [[
+					{"subnet": "10.88.1.0/30", "gateway": "10.88.1.1"},
+					{"subnet": "10.88.2.0/30", "gateway": "10.88.2.1"}
+				]]
+			}
+		}`
+
+		addPod := func(cid string) (CNIResult, error) {
+			var out bytes.Buffer
+			err := Dispatch(CmdArgs{
+				Command:     "ADD",
+				ContainerID: cid,
+				Netns:       "/var/run/netns/" + cid,
+				IfName:      "eth0",
+			}, strings.NewReader(confJSON), &out, fb)
+			if err != nil {
+				return CNIResult{}, err
+			}
+			var res CNIResult
+			if uerr := json.Unmarshal(out.Bytes(), &res); uerr != nil {
+				t.Fatalf("decode ADD %s: %v", cid, uerr)
+			}
+			return res, nil
+		}
+
+		// First /30 has one usable address (.2).
+		r1, err := addPod("pod-r1")
+		if err != nil {
+			t.Fatalf("ADD pod-r1: %v", err)
+		}
+		if r1.IPs[0].Address != "10.88.1.2/32" || r1.IPs[0].Gateway != "10.88.1.1" {
+			t.Fatalf("unexpected pod-r1 result: %+v", r1.IPs[0])
+		}
+
+		// Second pod must spill over into the second range (10.88.2.2/32)
+		// rather than falsely declaring exhaustion!
+		r2, err := addPod("pod-r2")
+		if err != nil {
+			t.Fatalf("ADD pod-r2 should allocate from second range, got err: %v", err)
+		}
+		if r2.IPs[0].Address != "10.88.2.2/32" || r2.IPs[0].Gateway != "10.88.2.1" {
+			t.Fatalf("unexpected pod-r2 result: %+v", r2.IPs[0])
+		}
+
+		// Third pod must exhaust only after ALL configured ranges are full.
+		if r3, err := addPod("pod-r3"); err == nil {
+			t.Fatalf("expected exhaustion after both /30 ranges filled, got %+v", r3)
+		}
+	})
+
+	t.Run("rejects_unsupported_shapes_at_load_time", func(t *testing.T) {
+		badConfigs := []struct {
+			name string
+			json string
+		}{
+			{
+				name: "multiple_range_sets",
+				json: `{"cniVersion":"1.0.0","name":"n","type":"xpf-cni","ipam":{"type":"host-local","ranges":[[{"subnet":"10.1.0.0/24"}],[{"subnet":"fd00:1::/64"}]]}}`,
+			},
+			{
+				name: "empty_range_set",
+				json: `{"cniVersion":"1.0.0","name":"n","type":"xpf-cni","ipam":{"type":"host-local","ranges":[[]]}}`,
+			},
+			{
+				name: "subnet_and_ranges_combined",
+				json: `{"cniVersion":"1.0.0","name":"n","type":"xpf-cni","ipam":{"type":"host-local","subnet":"10.1.0.0/24","ranges":[[{"subnet":"10.2.0.0/24"}]]}}`,
+			},
+			{
+				name: "unsupported_ipam_type",
+				json: `{"cniVersion":"1.0.0","name":"n","type":"xpf-cni","ipam":{"type":"dhcp","subnet":"10.1.0.0/24"}}`,
+			},
+			{
+				name: "range_gateway_family_mismatch",
+				json: `{"cniVersion":"1.0.0","name":"n","type":"xpf-cni","ipam":{"type":"host-local","ranges":[[{"subnet":"10.1.0.0/24","gateway":"fe80::1"}]]}}`,
+			},
+		}
+		for _, tc := range badConfigs {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := LoadNetConf([]byte(tc.json)); err == nil {
+					t.Fatalf("LoadNetConf(%s) unexpectedly accepted invalid/unsupported IPAM shape", tc.name)
+				}
+			})
+		}
+	})
+}

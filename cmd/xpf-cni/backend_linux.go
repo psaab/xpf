@@ -68,7 +68,7 @@ func (b *LinuxBackend) AllocateIP(conf *NetConf, args CmdArgs) (netip.Prefix, er
 		}
 		return pfx, nil
 	}
-	subnet, err := parseIPAMSubnet(conf.IPAM)
+	ranges, err := parseIPAMRanges(conf.IPAM)
 	if err != nil {
 		return netip.Prefix{}, err
 	}
@@ -88,23 +88,28 @@ func (b *LinuxBackend) AllocateIP(conf *NetConf, args CmdArgs) (netip.Prefix, er
 		used := map[netip.Addr]bool{}
 		for _, v := range st.Allocations {
 			if pfx, err := netip.ParsePrefix(v); err == nil {
-				used[pfx.Addr()] = true
+				used[pfx.Addr().Unmap()] = true
 			}
 		}
-		cand := subnet.Addr().Next().Next() // skip network address and .1 gateway
-		for subnet.Contains(cand) {
-			if !isIPv4Broadcast(subnet, cand) && !used[cand] {
-				pfx := netip.PrefixFrom(cand, subnet.Bits())
-				st.Allocations[leaseKey] = pfx.String()
-				if err := saveIPAMStateAtomic(statePath, st); err != nil {
-					return err
+		for _, r := range ranges {
+			cand := r.Subnet.Addr().Next().Next() // skip network address and .1 gateway
+			for cand.IsValid() && r.Subnet.Contains(cand) {
+				if !isIPv4Broadcast(r.Subnet, cand) && !used[cand] {
+					pfx := netip.PrefixFrom(cand, r.Subnet.Bits())
+					st.Allocations[leaseKey] = pfx.String()
+					if err := saveIPAMStateAtomic(statePath, st); err != nil {
+						return err
+					}
+					assigned = pfx
+					return nil
 				}
-				assigned = pfx
-				return nil
+				cand = cand.Next()
 			}
-			cand = cand.Next()
 		}
-		return fmt.Errorf("ipam subnet %s exhausted", subnet)
+		if len(ranges) == 1 {
+			return fmt.Errorf("ipam subnet %s exhausted", ranges[0].Subnet)
+		}
+		return fmt.Errorf("ipam ranges exhausted (%d configured)", len(ranges))
 	})
 	return assigned, err
 }
@@ -127,21 +132,6 @@ func (b *LinuxBackend) ReleaseIP(conf *NetConf, args CmdArgs) error {
 	})
 }
 
-func parseIPAMSubnet(cfg IPAMConfig) (netip.Prefix, error) {
-	subnetRaw := cfg.Subnet
-	if subnetRaw == "" && len(cfg.Ranges) > 0 && len(cfg.Ranges[0]) > 0 {
-		subnetRaw = cfg.Ranges[0][0].Subnet
-	}
-	if subnetRaw == "" {
-		return netip.Prefix{}, errors.New("ipam requires subnet, ranges, or static address")
-	}
-	subnet, err := netip.ParsePrefix(subnetRaw)
-	if err != nil {
-		return netip.Prefix{}, fmt.Errorf("parse ipam subnet %q: %w", subnetRaw, err)
-	}
-	return subnet.Masked(), nil
-}
-
 func isIPv4Broadcast(subnet netip.Prefix, addr netip.Addr) bool {
 	if !addr.Is4() || subnet.Bits() >= 31 {
 		return false
@@ -160,7 +150,7 @@ func (b *LinuxBackend) WirePod(conf *NetConf, args CmdArgs, podIP netip.Prefix) 
 	if conf.Mode == "memif" {
 		return wireMemifPod(conf, hostIf)
 	}
-	gwAddr, err := netip.ParseAddr(conf.Gateway)
+	gwAddr, err := effectiveGateway(conf, podIP.Addr())
 	if err != nil {
 		return PodWireResult{}, err
 	}
@@ -385,11 +375,15 @@ type attachPortRequest struct {
 // AttachDataplane notifies the local xpfd Unix control socket (Phase-1 CNI
 // daemon attachment contract; endpoint served when xpfd CNI API is enabled).
 func (b *LinuxBackend) AttachDataplane(conf *NetConf, hostIf string, podIP netip.Prefix, wire PodWireResult) error {
+	gwAddr, err := effectiveGateway(conf, podIP.Addr())
+	if err != nil {
+		return err
+	}
 	body, err := json.Marshal(attachPortRequest{
 		HostIf:    hostIf,
 		Mode:      conf.Mode,
-		PodIP:     podIP.Addr().String(),
-		Gateway:   conf.Gateway,
+		PodIP:     podIP.Addr().Unmap().String(),
+		Gateway:   gwAddr.String(),
 		Zone:      conf.Zone,
 		VRF:       conf.VRF,
 		MemifSock: wire.MemifSock,

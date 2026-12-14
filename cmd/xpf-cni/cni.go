@@ -204,7 +204,126 @@ func LoadNetConf(raw []byte) (*NetConf, error) {
 	if conf.MTU < 68 || conf.MTU > 65535 {
 		return nil, &CNIError{CNIVersion: conf.CNIVersion, Code: 7, Msg: fmt.Sprintf("invalid mtu %d", conf.MTU)}
 	}
+	if err := validateIPAMConfig(&conf); err != nil {
+		return nil, &CNIError{CNIVersion: conf.CNIVersion, Code: 7, Msg: err.Error()}
+	}
 	return &conf, nil
+}
+
+type parsedIPAMRange struct {
+	Subnet  netip.Prefix
+	Gateway netip.Addr
+}
+
+func validateIPAMType(ipamType string) error {
+	switch ipamType {
+	case "", "host-local", "static", "xpf-ipam":
+		return nil
+	default:
+		return fmt.Errorf("unsupported ipam.type %q (supported: host-local, static, xpf-ipam)", ipamType)
+	}
+}
+
+func parseIPAMRanges(cfg IPAMConfig) ([]parsedIPAMRange, error) {
+	if err := validateIPAMType(cfg.Type); err != nil {
+		return nil, err
+	}
+	if cfg.Subnet != "" && len(cfg.Ranges) > 0 {
+		return nil, errors.New("ipam cannot specify both subnet and ranges")
+	}
+	if len(cfg.Ranges) > 1 {
+		return nil, fmt.Errorf("ipam.ranges with %d range sets is unsupported (single-IP attachment supports at most 1 range set)", len(cfg.Ranges))
+	}
+	if len(cfg.Ranges) == 1 {
+		if len(cfg.Ranges[0]) == 0 {
+			return nil, errors.New("ipam.ranges[0] must contain at least one range")
+		}
+		out := make([]parsedIPAMRange, 0, len(cfg.Ranges[0]))
+		for i, r := range cfg.Ranges[0] {
+			if r.Subnet == "" {
+				return nil, fmt.Errorf("ipam.ranges[0][%d] missing subnet", i)
+			}
+			pfx, err := netip.ParsePrefix(r.Subnet)
+			if err != nil {
+				return nil, fmt.Errorf("parse ipam.ranges[0][%d].subnet %q: %w", i, r.Subnet, err)
+			}
+			pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()).Masked()
+			var gw netip.Addr
+			if r.Gateway != "" {
+				gw, err = netip.ParseAddr(r.Gateway)
+				if err != nil {
+					return nil, fmt.Errorf("parse ipam.ranges[0][%d].gateway %q: %w", i, r.Gateway, err)
+				}
+				gw = gw.Unmap()
+				if gw.Is6() != pfx.Addr().Is6() {
+					return nil, fmt.Errorf("ipam.ranges[0][%d] subnet %s and gateway %s address family mismatch", i, pfx, gw)
+				}
+			}
+			out = append(out, parsedIPAMRange{Subnet: pfx, Gateway: gw})
+		}
+		return out, nil
+	}
+	if cfg.Subnet == "" {
+		return nil, errors.New("ipam requires subnet, ranges, or static address")
+	}
+	pfx, err := netip.ParsePrefix(cfg.Subnet)
+	if err != nil {
+		return nil, fmt.Errorf("parse ipam subnet %q: %w", cfg.Subnet, err)
+	}
+	pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()).Masked()
+	return []parsedIPAMRange{{Subnet: pfx}}, nil
+}
+
+func validateIPAMConfig(conf *NetConf) error {
+	if err := validateIPAMType(conf.IPAM.Type); err != nil {
+		return err
+	}
+	if conf.IPAM.StaticIP != "" {
+		if conf.IPAM.Subnet != "" || len(conf.IPAM.Ranges) > 0 {
+			return errors.New("ipam static address cannot be combined with subnet or ranges")
+		}
+		if _, err := netip.ParsePrefix(conf.IPAM.StaticIP); err != nil {
+			return fmt.Errorf("parse static ip %q: %w", conf.IPAM.StaticIP, err)
+		}
+		return nil
+	}
+	if conf.IPAM.Subnet != "" || len(conf.IPAM.Ranges) > 0 {
+		_, err := parseIPAMRanges(conf.IPAM)
+		return err
+	}
+	return nil
+}
+
+func effectiveGateway(conf *NetConf, podAddr netip.Addr) (netip.Addr, error) {
+	addr := podAddr.Unmap()
+	if len(conf.IPAM.Ranges) == 1 {
+		for _, r := range conf.IPAM.Ranges[0] {
+			if r.Gateway == "" || r.Subnet == "" {
+				continue
+			}
+			pfx, err := netip.ParsePrefix(r.Subnet)
+			if err != nil {
+				continue
+			}
+			pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()).Masked()
+			if pfx.Contains(addr) {
+				gw, err := netip.ParseAddr(r.Gateway)
+				if err != nil {
+					return netip.Addr{}, fmt.Errorf("invalid range gateway %q: %w", r.Gateway, err)
+				}
+				return gw.Unmap(), nil
+			}
+		}
+	}
+	gwRaw := conf.Gateway
+	if gwRaw == "" {
+		gwRaw = defaultGateway
+	}
+	gw, err := netip.ParseAddr(gwRaw)
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("invalid gateway %q: %w", gwRaw, err)
+	}
+	return gw.Unmap(), nil
 }
 
 // HostIfName derives a collision-resistant, Linux-valid (15 chars <= IFNAMSIZ)
@@ -305,9 +424,9 @@ func dispatchAdd(conf *NetConf, args CmdArgs, stdout io.Writer, backend Backend)
 	attached = true
 
 	installed := installedPodPrefix(podIP)
-	gwAddr, err := netip.ParseAddr(conf.Gateway)
+	gwAddr, err := effectiveGateway(conf, installed.Addr())
 	if err != nil {
-		return &CNIError{CNIVersion: conf.CNIVersion, Code: 7, Msg: fmt.Sprintf("invalid gateway %q: %v", conf.Gateway, err)}
+		return &CNIError{CNIVersion: conf.CNIVersion, Code: 7, Msg: err.Error()}
 	}
 	podIdx := 1
 	ipCfg := CNIIPConfig{
