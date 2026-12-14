@@ -1751,8 +1751,12 @@ type ShowCompareRequest struct {
 	// against the ACTIVE configuration instead of the candidate. Needs
 	// no candidate and is priced as a committed-config read.
 	ActiveBaseline bool `protobuf:"varint,3,opt,name=active_baseline,json=activeBaseline,proto3" json:"active_baseline,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// #19605 / #19607: compute the structured restart-impact plan server-side
+	// from authorized unredacted snapshot pairs (expanded for the local cluster
+	// node before path scoping) and return only the rendered impact summary.
+	Impact        bool `protobuf:"varint,4,opt,name=impact,proto3" json:"impact,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ShowCompareRequest) Reset() {
@@ -1802,6 +1806,13 @@ func (x *ShowCompareRequest) GetPath() []string {
 func (x *ShowCompareRequest) GetActiveBaseline() bool {
 	if x != nil {
 		return x.ActiveBaseline
+	}
+	return false
+}
+
+func (x *ShowCompareRequest) GetImpact() bool {
+	if x != nil {
+		return x.Impact
 	}
 	return false
 }
@@ -10876,12 +10887,13 @@ const file_xpf_proto_rawDesc = "" +
 	"\x06target\x18\x02 \x01(\x0e2\x14.xpf.v1.ConfigTargetR\x06target\x12\x12\n" +
 	"\x04path\x18\x03 \x03(\tR\x04path\",\n" +
 	"\x12ShowConfigResponse\x12\x16\n" +
-	"\x06output\x18\x01 \x01(\tR\x06output\"p\n" +
+	"\x06output\x18\x01 \x01(\tR\x06output\"\x88\x01\n" +
 	"\x12ShowCompareRequest\x12\x1d\n" +
 	"\n" +
 	"rollback_n\x18\x01 \x01(\x05R\trollbackN\x12\x12\n" +
 	"\x04path\x18\x02 \x03(\tR\x04path\x12'\n" +
-	"\x0factive_baseline\x18\x03 \x01(\bR\x0eactiveBaseline\"-\n" +
+	"\x0factive_baseline\x18\x03 \x01(\bR\x0eactiveBaseline\x12\x16\n" +
+	"\x06impact\x18\x04 \x01(\bR\x06impact\"-\n" +
 	"\x13ShowCompareResponse\x12\x16\n" +
 	"\x06output\x18\x01 \x01(\tR\x06output\"e\n" +
 	"\x13ShowRollbackRequest\x12\f\n" +

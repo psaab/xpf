@@ -168,6 +168,10 @@ message ShowCompareRequest {
   // against the ACTIVE configuration instead of the candidate. Needs
   // no candidate and is priced as a committed-config read.
   bool active_baseline = 3;
+  // #19605 / #19607: compute the structured restart-impact plan server-side
+  // from authorized unredacted snapshot pairs (expanded for the local cluster
+  // node before path scoping) and return only the rendered impact summary.
+  bool impact = 4;
 }
 message ShowCompareResponse { string output = 1; }
 
