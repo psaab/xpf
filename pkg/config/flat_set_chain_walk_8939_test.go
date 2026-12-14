@@ -638,6 +638,42 @@ func TestFlatSetChainWalkRatchet8939(t *testing.T) {
 				splitLines = append([]string{asLine}, splitLines...)
 			}
 		}
+		// #19723: strict commit now requires complete VIP service keys
+		// (address, protocol, port), which would otherwise move partial
+		// `services load-balancer vip arg1` probes to `unmeasured` and blind
+		// the #8939 chain-loss ratchet. Prepend identical missing required
+		// service-key context lines to both packedLines and splitLines outside
+		// the measured leaf window and offset the prefix classifier by
+		// contextPrefixLen.
+		contextPrefixLen := 0
+		if len(cont) == 4 && cont[0] == "services" && cont[1] == "load-balancer" && cont[2] == "vip" {
+			hasAddr, hasProto, hasPort := false, false, false
+			for _, lf := range leaves {
+				switch lf.name {
+				case "address":
+					hasAddr = true
+				case "protocol":
+					hasProto = true
+				case "port":
+					hasPort = true
+				}
+			}
+			var ctxLines []string
+			if !hasAddr {
+				ctxLines = append(ctxLines, base+" address 203.0.113.10")
+			}
+			if !hasProto {
+				ctxLines = append(ctxLines, base+" protocol tcp")
+			}
+			if !hasPort {
+				ctxLines = append(ctxLines, base+" port 443")
+			}
+			if len(ctxLines) > 0 {
+				packedLines = append(append([]string(nil), ctxLines...), packedLines...)
+				splitLines = append(append([]string(nil), ctxLines...), splitLines...)
+				contextPrefixLen = len(ctxLines)
+			}
+		}
 		packed, ep := flatSetCompile(packedLines)
 		split, es := flatSetCompile(splitLines)
 		if ep != nil || es != nil || packed == nil || split == nil {
@@ -713,11 +749,11 @@ func TestFlatSetChainWalkRatchet8939(t *testing.T) {
 		// this separates the two fix shapes: a recursive descent recovers leaf
 		// B and still drops C, which is `partial`; total loss is `total`.
 		kind := "differs"
-		if prefix, e := flatSetCompile(splitLines[:1]); e == nil && prefix != nil &&
+		if prefix, e := flatSetCompile(splitLines[:contextPrefixLen+1]); e == nil && prefix != nil &&
 			reflect.DeepEqual(packed, prefix) {
 			kind = "total"
-		} else if len(splitLines) > 2 {
-			if prefix, e := flatSetCompile(splitLines[:2]); e == nil && prefix != nil &&
+		} else if len(splitLines) > contextPrefixLen+2 {
+			if prefix, e := flatSetCompile(splitLines[:contextPrefixLen+2]); e == nil && prefix != nil &&
 				reflect.DeepEqual(packed, prefix) {
 				kind = "partial(descent-shaped)"
 			}
