@@ -97,6 +97,7 @@ type TermDataplaneSpec struct {
 	SrcPorts     []PortRange
 	DstPorts     []PortRange
 	Applications []string
+	AppIDs       []uint32
 	GroupIndex   int // -1 for fib
 }
 
@@ -199,6 +200,7 @@ func buildProgramDataplaneSpec(prog *compiledProgram) ProgramDataplaneSpec {
 				SrcPorts:     append([]PortRange(nil), t.SrcPorts...),
 				DstPorts:     append([]PortRange(nil), t.DstPorts...),
 				Applications: append([]string(nil), t.AppNames...),
+				AppIDs:       append([]uint32(nil), t.AppIDs...),
 				GroupIndex:   t.GroupIndex,
 			}
 			for _, pfx := range t.SrcPrefixes {

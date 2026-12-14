@@ -142,6 +142,42 @@ func ResolveDPIAppName(cfg *config.Config, appID config.AssignedAppID) string {
 	return ""
 }
 
+// ResolveAppIDByName resolves a configured application name (built-in L7 DPI
+// protocol key/name, custom L7 DPI application name, or static L4 application
+// name from BuildCatalog) to its stable AssignedAppID (#19645). Returns
+// (0, false) if the name is unknown so callers can fail closed rather than
+// emitting an empty application predicate.
+func ResolveAppIDByName(cfg *config.Config, name string) (config.AssignedAppID, bool) {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return 0, false
+	}
+	if p, ok := builtinL7ByName[lower]; ok {
+		return p.AppID, true
+	}
+	for _, c := range CustomL7Assignments(cfg) {
+		if strings.ToLower(strings.TrimSpace(c.Name)) == lower {
+			return c.AppID, true
+		}
+	}
+	if cfg != nil {
+		if cat, err := BuildCatalog(cfg); err == nil {
+			var matched config.AssignedAppID
+			for id, appName := range cat.AppNames {
+				if strings.ToLower(strings.TrimSpace(appName)) == lower {
+					if matched == 0 || id < matched {
+						matched = id
+					}
+				}
+			}
+			if matched != 0 {
+				return matched, true
+			}
+		}
+	}
+	return 0, false
+}
+
 // CategoryForApp returns the L7 application category for a resolved app name
 // or app_id (e.g. "web", "encrypted", "database", explicit custom category, or
 // DefaultDPICustomCategory "custom" for recognized uncategorized custom apps) (#19637).

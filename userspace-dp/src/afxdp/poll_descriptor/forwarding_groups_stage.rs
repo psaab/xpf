@@ -8,6 +8,16 @@ pub(super) enum ForwardingGroupMissOutcome {
     Drop,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ForwardingGroupRewalkOutcome {
+    Unchanged(FwdDecision),
+    Resteered {
+        decision: FwdDecision,
+        resolution: ForwardingResolution,
+    },
+    Drop(FwdDecision),
+}
+
 /// Accounts one successfully forwarded packet/frame against the selected
 /// forwarding-group member's worker-sharded counters (#19648).
 ///
@@ -105,10 +115,11 @@ pub(super) fn resolve_member_egress(
 }
 
 /// Evaluates intent-based forwarding groups on a transit session-miss FIB
-/// resolution using the resolved `logical_ingress_ifindex` (#19647) and
-/// enforcing explicit member egress resolution (#19646). Returns both the
-/// miss disposition and the pinned `FwdDecision` for session/TX accounting
-/// (#19648).
+/// resolution using the resolved `logical_ingress_ifindex` (#19647), enforcing
+/// explicit member egress resolution (#19646), and passing the real static/DPI
+/// `app_id` and `app_final` flag (#19645). Returns both the miss disposition
+/// and the pinned `FwdDecision` for session/TX accounting (#19648) and
+/// late-binding DPI re-walk (#19645).
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_forwarding_groups_on_miss(
@@ -120,6 +131,8 @@ pub(super) fn apply_forwarding_groups_on_miss(
     flow: &SessionKey,
     effective_resolution_target: IpAddr,
     protocol: u8,
+    app_id: u32,
+    app_final: bool,
     pkt_bytes: u64,
     resolution: &mut ForwardingResolution,
 ) -> (ForwardingGroupMissOutcome, FwdDecision) {
@@ -133,13 +146,13 @@ pub(super) fn apply_forwarding_groups_on_miss(
         proto: protocol,
         src_port: flow.src_port,
         dst_port: flow.dst_port,
-        app_id: 0,
+        app_id,
     };
     let Some(out) = forwarding.forwarding_groups.evaluate_packet(
         &fg_pkt,
         pkt_bytes,
         FwdDecision::UNDECIDED,
-        true,
+        app_final,
     ) else {
         return (ForwardingGroupMissOutcome::Continue, FwdDecision::UNDECIDED);
     };
@@ -162,5 +175,92 @@ pub(super) fn apply_forwarding_groups_on_miss(
             (ForwardingGroupMissOutcome::Continue, out.decision)
         }
         ForwardingVerdict::Fib => (ForwardingGroupMissOutcome::Continue, out.decision),
+    }
+}
+
+/// Runs the one-shot late-binding DPI forwarding-group re-walk once L7 DPI
+/// classification finalizes on an established flow (#19645).
+///
+/// Only re-steers when an application-specific term matches `dpi_app_id` and
+/// selects a different member/verdict; otherwise keeps the standing decision
+/// and marks `APP_BOUND = true` so subsequent packets skip re-walking.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rewalk_forwarding_groups_on_dpi_final(
+    forwarding: &ForwardingState,
+    ha_state: &BTreeMap<i32, HAGroupRuntime>,
+    dynamic_neighbors: &Arc<ShardedNeighborMap>,
+    now_secs: u64,
+    logical_ingress_ifindex: i32,
+    flow: &SessionKey,
+    effective_resolution_target: IpAddr,
+    protocol: u8,
+    dpi_app_id: u32,
+    pkt_bytes: u64,
+    standing: FwdDecision,
+) -> ForwardingGroupRewalkOutcome {
+    if standing.is_undecided()
+        || standing.app_bound()
+        || !forwarding.forwarding_groups.is_configured()
+    {
+        return ForwardingGroupRewalkOutcome::Unchanged(standing);
+    }
+    let fg_pkt = PacketTuple {
+        ingress_ifindex: logical_ingress_ifindex,
+        src_ip: flow.src_ip,
+        dst_ip: effective_resolution_target,
+        proto: protocol,
+        src_port: flow.src_port,
+        dst_port: flow.dst_port,
+        app_id: dpi_app_id,
+    };
+    let Some(out) = forwarding
+        .forwarding_groups
+        .evaluate_packet(&fg_pkt, pkt_bytes, standing, true)
+    else {
+        return ForwardingGroupRewalkOutcome::Unchanged(standing);
+    };
+    if out.decision.decision() == standing.decision() {
+        return ForwardingGroupRewalkOutcome::Unchanged(out.decision);
+    }
+    match out.verdict {
+        ForwardingVerdict::Drop => ForwardingGroupRewalkOutcome::Drop(out.decision),
+        ForwardingVerdict::Member {
+            egress_ifindex,
+            next_hop,
+            ..
+        } => {
+            let resolution = resolve_member_egress(
+                forwarding,
+                ha_state,
+                dynamic_neighbors,
+                now_secs,
+                egress_ifindex,
+                next_hop,
+                effective_resolution_target,
+            );
+            ForwardingGroupRewalkOutcome::Resteered {
+                decision: out.decision,
+                resolution,
+            }
+        }
+        ForwardingVerdict::Fib => {
+            let resolution = enforce_ha_resolution_snapshot(
+                forwarding,
+                ha_state,
+                now_secs,
+                lookup_forwarding_resolution_with_dynamic_for_flow(
+                    forwarding,
+                    dynamic_neighbors,
+                    effective_resolution_target,
+                    flow,
+                )
+                .resolution,
+            );
+            ForwardingGroupRewalkOutcome::Resteered {
+                decision: out.decision,
+                resolution,
+            }
+        }
     }
 }

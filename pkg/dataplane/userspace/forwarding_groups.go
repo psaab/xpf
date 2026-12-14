@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/psaab/xpf/pkg/appid"
 	"github.com/psaab/xpf/pkg/forwarding"
 )
 
@@ -182,11 +183,29 @@ func (m *Manager) InstallForwardingGroups(spec forwarding.ProgramDataplaneSpec) 
 			Terms:      make([]ForwardingPolicyTermWire, 0, len(p.Terms)),
 		}
 		for _, t := range p.Terms {
+			appIDs := append([]uint32(nil), t.AppIDs...)
+			if len(appIDs) == 0 && len(t.Applications) > 0 {
+				seen := make(map[uint32]struct{}, len(t.Applications))
+				for _, appName := range t.Applications {
+					if id, ok := appid.ResolveAppIDByName(nil, appName); ok && id != 0 {
+						u := uint32(id)
+						if _, dup := seen[u]; !dup {
+							seen[u] = struct{}{}
+							appIDs = append(appIDs, u)
+						}
+					}
+				}
+				if len(appIDs) == 0 {
+					// Fail closed: preserve non-empty app constraint on wire (#19645).
+					appIDs = []uint32{forwarding.UnmatchedAppIDSentinel}
+				}
+			}
 			tw := ForwardingPolicyTermWire{
 				Name:        t.Name,
 				SrcPrefixes: append([]string(nil), t.SrcPrefixes...),
 				DstPrefixes: append([]string(nil), t.DstPrefixes...),
 				Protocols:   WireUint8List(append([]uint8(nil), t.Protocols...)),
+				AppIDs:      appIDs,
 				GroupIndex:  int32(t.GroupIndex),
 			}
 			for _, pr := range t.SrcPorts {

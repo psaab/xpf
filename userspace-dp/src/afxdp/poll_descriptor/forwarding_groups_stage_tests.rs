@@ -1,5 +1,6 @@
 use super::forwarding_groups_stage::{
-    ForwardingGroupMissOutcome, account_forwarding_group_tx, apply_forwarding_groups_on_miss,
+    ForwardingGroupMissOutcome, ForwardingGroupRewalkOutcome, account_forwarding_group_tx,
+    apply_forwarding_groups_on_miss, rewalk_forwarding_groups_on_dpi_final,
 };
 use super::*;
 use crate::forwarding_groups::policy::{
@@ -182,6 +183,8 @@ fn vlan_units_match_distinct_forwarding_policies_independently_of_parent_19647()
         &flow,
         flow.dst_ip,
         flow.protocol,
+        0,
+        true,
         100,
         &mut res80,
     );
@@ -204,6 +207,8 @@ fn vlan_units_match_distinct_forwarding_policies_independently_of_parent_19647()
         &flow,
         flow.dst_ip,
         flow.protocol,
+        0,
+        true,
         100,
         &mut res90,
     );
@@ -226,6 +231,8 @@ fn vlan_units_match_distinct_forwarding_policies_independently_of_parent_19647()
         &flow,
         flow.dst_ip,
         flow.protocol,
+        0,
+        true,
         100,
         &mut res_parent,
     );
@@ -278,6 +285,8 @@ fn vlan_units_match_distinct_forwarding_policies_independently_of_parent_19647()
         &flow,
         flow.dst_ip,
         flow.protocol,
+        0,
+        true,
         100,
         &mut res80_parent_only,
     );
@@ -368,6 +377,8 @@ fn interface_only_and_next_hop_plus_interface_members_enforce_selected_egress_19
         &flow,
         dst,
         6,
+        0,
+        true,
         120,
         &mut res_iface_only,
     );
@@ -399,6 +410,8 @@ fn interface_only_and_next_hop_plus_interface_members_enforce_selected_egress_19
         &flow,
         unresolved_dst,
         6,
+        0,
+        true,
         120,
         &mut res_missing,
     );
@@ -454,6 +467,8 @@ fn interface_only_and_next_hop_plus_interface_members_enforce_selected_egress_19
         &flow,
         dst,
         6,
+        0,
+        true,
         120,
         &mut res_constrained,
     );
@@ -513,6 +528,8 @@ fn interface_only_and_next_hop_plus_interface_members_enforce_selected_egress_19
         &flow,
         dst,
         6,
+        0,
+        true,
         120,
         &mut res_drop,
     );
@@ -588,6 +605,8 @@ fn member_counters_account_only_forwarded_miss_and_hit_traffic_across_shards_196
         &flow,
         dst,
         6,
+        0,
+        true,
         512,
         &mut res_unres,
     );
@@ -651,6 +670,8 @@ fn member_counters_account_only_forwarded_miss_and_hit_traffic_across_shards_196
         &flow,
         dst,
         6,
+        0,
+        true,
         150,
         &mut res_ok,
     );
@@ -691,4 +712,187 @@ fn member_counters_account_only_forwarded_miss_and_hit_traffic_across_shards_196
         (11, 11 * 150),
         "N+1 forwarded frames across miss and hits must add exact N+1 packets and bytes"
     );
+}
+
+#[test]
+fn application_scoped_term_steers_only_matching_app_before_and_after_dpi_19645() {
+    let forwarding = seed_two_uplink_forwarding_state_19647();
+    let ha_state = BTreeMap::new();
+    let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
+    let dst = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 50));
+
+    const APP_TLS: u32 = 60001;
+    const APP_HTTP: u32 = 60002;
+
+    // Term 1 steers junos:TLS (60001) on TCP/443 to uplink 11 (member 4).
+    // Term 2 steers everything else to uplink 12 (member 5).
+    forwarding.forwarding_groups.install_program(&ProgramSpec {
+        groups: vec![
+            GroupSpec {
+                name: "tls-wan".to_string(),
+                fallback: FallbackAction::Fib,
+                gated: false,
+                members: vec![MemberSpec {
+                    id: 4,
+                    name: "wan11".to_string(),
+                    next_hop: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 101, 1))),
+                    egress_ifindex: 11,
+                    weight: 100,
+                    live: true,
+                    eligible: true,
+                    elig_tab: 0,
+                    elig_bit: 0,
+                }],
+            },
+            GroupSpec {
+                name: "default-wan".to_string(),
+                fallback: FallbackAction::Fib,
+                gated: false,
+                members: vec![MemberSpec {
+                    id: 5,
+                    name: "wan12".to_string(),
+                    next_hop: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 102, 1))),
+                    egress_ifindex: 12,
+                    weight: 100,
+                    live: true,
+                    eligible: true,
+                    elig_tab: 0,
+                    elig_bit: 0,
+                }],
+            },
+        ],
+        policies: vec![PolicySpec {
+            name: "app-policy".to_string(),
+            ingress_ifindexes: vec![6],
+            terms: vec![
+                TermSpec {
+                    name: "tls-only".to_string(),
+                    src_prefixes: vec![],
+                    dst_prefixes: vec![],
+                    protocols: vec![6],
+                    src_ports: vec![],
+                    dst_ports: vec![crate::forwarding_groups::policy::PortRange {
+                        min: 443,
+                        max: 443,
+                    }],
+                    app_ids: vec![APP_TLS],
+                    group_index: Some(0),
+                },
+                TermSpec {
+                    name: "other".to_string(),
+                    src_prefixes: vec![],
+                    dst_prefixes: vec![],
+                    protocols: vec![],
+                    src_ports: vec![],
+                    dst_ports: vec![],
+                    app_ids: vec![],
+                    group_index: Some(1),
+                },
+            ],
+        }],
+    });
+
+    let flow_tls = SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: 6,
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 10)),
+        dst_ip: dst,
+        src_port: 51001,
+        dst_port: 443,
+        discriminator: Default::default(),
+        routing_domain: 0,
+    };
+    let flow_http = SessionKey {
+        src_port: 51002,
+        ..flow_tls.clone()
+    };
+
+    // Before DPI classification (app_id=0, app_final=false): BOTH flows sharing
+    // TCP/443 must take the non-app default group (uplink 12, member 5) with
+    // app_bound=false — the TLS-only term MUST NOT over-match unclassified traffic.
+    let mut res_tls = default_fib_resolution_19647();
+    let (_, dec_tls_p1) = apply_forwarding_groups_on_miss(
+        &forwarding,
+        &ha_state,
+        &dynamic_neighbors,
+        10,
+        6,
+        &flow_tls,
+        dst,
+        6,
+        0,
+        false,
+        100,
+        &mut res_tls,
+    );
+    assert_eq!(dec_tls_p1.member_id(), Some(5));
+    assert!(!dec_tls_p1.app_bound());
+    assert_eq!(res_tls.egress_ifindex, 12);
+
+    let mut res_http = default_fib_resolution_19647();
+    let (_, dec_http_p1) = apply_forwarding_groups_on_miss(
+        &forwarding,
+        &ha_state,
+        &dynamic_neighbors,
+        10,
+        6,
+        &flow_http,
+        dst,
+        6,
+        0,
+        false,
+        100,
+        &mut res_http,
+    );
+    assert_eq!(dec_http_p1.member_id(), Some(5));
+    assert!(!dec_http_p1.app_bound());
+    assert_eq!(res_http.egress_ifindex, 12);
+
+    // After DPI finalizes flow_tls as junos:TLS (60001) -> re-steered to uplink 11 (member 4).
+    let rw_tls = rewalk_forwarding_groups_on_dpi_final(
+        &forwarding,
+        &ha_state,
+        &dynamic_neighbors,
+        10,
+        6,
+        &flow_tls,
+        dst,
+        6,
+        APP_TLS,
+        200,
+        dec_tls_p1,
+    );
+    match rw_tls {
+        ForwardingGroupRewalkOutcome::Resteered {
+            decision,
+            resolution,
+        } => {
+            assert_eq!(decision.member_id(), Some(4));
+            assert!(decision.app_bound());
+            assert_eq!(resolution.egress_ifindex, 11);
+        }
+        other => panic!("expected Resteered for matching app TLS, got {other:?}"),
+    }
+
+    // After DPI finalizes flow_http as junos:HTTP (60002) -> MUST stay on uplink 12 (member 5).
+    let rw_http = rewalk_forwarding_groups_on_dpi_final(
+        &forwarding,
+        &ha_state,
+        &dynamic_neighbors,
+        10,
+        6,
+        &flow_http,
+        dst,
+        6,
+        APP_HTTP,
+        200,
+        dec_http_p1,
+    );
+    match rw_http {
+        ForwardingGroupRewalkOutcome::Unchanged(decision) => {
+            assert_eq!(decision.member_id(), Some(5));
+            assert!(decision.app_bound());
+        }
+        other => panic!("non-matching app HTTP must stay on default member 5, got {other:?}"),
+    }
 }

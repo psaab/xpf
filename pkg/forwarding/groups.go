@@ -181,6 +181,13 @@ func (pr PortRange) matches(port uint16) bool {
 	return port >= pr.Min && port <= hi
 }
 
+// UnmatchedAppIDSentinel is emitted on the dataplane wire when a forwarding
+// policy term specifies application names but none resolve to a known AppID
+// (#19645). Because runtime packet AppIDs are u16 (<= 65535), this sentinel
+// keeps the predicate non-empty and unmatchable rather than degrading the term
+// into an application-agnostic wildcard.
+const UnmatchedAppIDSentinel uint32 = 0xFFFF_FFFF
+
 // TermSpec describes one match-and-action term in a forwarding policy.
 type TermSpec struct {
 	Name         string
@@ -190,6 +197,7 @@ type TermSpec struct {
 	SrcPorts     []PortRange
 	DstPorts     []PortRange
 	Applications []string // L7/DPI application names (case-insensitive)
+	AppIDs       []uint32 // resolved stable AppIDs for dataplane wire (#19645)
 	Group        string   // "" means explicit `then fib`
 }
 
@@ -420,6 +428,7 @@ type compiledTerm struct {
 	DstPorts     []PortRange
 	Applications map[string]bool
 	AppNames     []string
+	AppIDs       []uint32
 	GroupIndex   int // -1 for explicit fib
 	GroupName    string
 }
@@ -1142,6 +1151,7 @@ func (m *Manager) compileWithConfigLocked(cfg ProgramConfig) (*compiledProgram, 
 				DstPorts:     append([]PortRange(nil), term.DstPorts...),
 				Applications: apps,
 				AppNames:     appNames,
+				AppIDs:       append([]uint32(nil), term.AppIDs...),
 				GroupIndex:   gi,
 				GroupName:    term.Group,
 			})

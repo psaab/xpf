@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/psaab/xpf/pkg/appid"
 	"github.com/psaab/xpf/pkg/bmp"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/forwarding"
@@ -444,6 +445,23 @@ func buildForwardingProgramConfig(cfg *config.Config) forwarding.ProgramConfig {
 				Name:         t.Name,
 				Applications: append([]string(nil), t.Applications...),
 				Group:        t.ForwardingGroup,
+			}
+			if len(t.Applications) > 0 {
+				seenID := make(map[uint32]struct{}, len(t.Applications))
+				for _, appName := range t.Applications {
+					if id, ok := appid.ResolveAppIDByName(cfg, appName); ok && id != 0 {
+						u := uint32(id)
+						if _, dup := seenID[u]; !dup {
+							seenID[u] = struct{}{}
+							ts.AppIDs = append(ts.AppIDs, u)
+						}
+					}
+				}
+				if len(ts.AppIDs) == 0 {
+					// Fail closed: keep the application predicate non-empty so
+					// an unresolved app name never over-matches all traffic (#19645).
+					ts.AppIDs = []uint32{forwarding.UnmatchedAppIDSentinel}
+				}
 			}
 			if t.ForwardFIB {
 				ts.Group = ""

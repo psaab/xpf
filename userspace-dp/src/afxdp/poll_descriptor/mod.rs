@@ -4334,6 +4334,86 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     continue;
                                 }
                             }
+                            // #19645: once L7 DPI finalizes on a forward
+                            // session whose pinned forwarding-group decision is
+                            // still awaiting app classification, run the
+                            // one-shot late-binding re-walk and re-steer if an
+                            // application-specific term matched.
+                            if !resolved.metadata.is_reverse
+                                && worker_ctx
+                                    .forwarding
+                                    .forwarding_groups
+                                    .is_configured()
+                            {
+                                let standing_fg = crate::forwarding_groups::FwdDecision(
+                                    sessions.fwd_group_decision_for(&flow.forward_key),
+                                );
+                                if !standing_fg.is_undecided() && !standing_fg.app_bound() {
+                                    let (dpi_app_id, dpi_finalized, _) =
+                                        sessions.dpi_state_for(&flow.forward_key);
+                                    if !dpi_finalized {
+                                        flow_cache_install_failed = true;
+                                    } else {
+                                        let fg_target = resolved
+                                            .decision
+                                            .nat
+                                            .rewrite_dst
+                                            .unwrap_or(flow.forward_key.dst_ip);
+                                        match forwarding_groups_stage::rewalk_forwarding_groups_on_dpi_final(
+                                            worker_ctx.forwarding,
+                                            worker_ctx.ha_state,
+                                            worker_ctx.dynamic_neighbors,
+                                            now_secs,
+                                            logical_ingress_ifindex,
+                                            &flow.forward_key,
+                                            fg_target,
+                                            meta.protocol,
+                                            dpi_app_id as u32,
+                                            packet_frame.len() as u64,
+                                            standing_fg,
+                                        ) {
+                                            forwarding_groups_stage::ForwardingGroupRewalkOutcome::Unchanged(dec) => {
+                                                sessions.set_fwd_group_decision(&flow.forward_key, dec.0);
+                                            }
+                                            forwarding_groups_stage::ForwardingGroupRewalkOutcome::Resteered {
+                                                decision: dec,
+                                                resolution: new_res,
+                                            } => {
+                                                sessions.set_fwd_group_decision(&flow.forward_key, dec.0);
+                                                sessions.update_decision_for_dpi_pbr(
+                                                    &flow.forward_key,
+                                                    new_res,
+                                                    resolved.decision.install_table_domain,
+                                                    resolved.decision.install_table_check,
+                                                );
+                                                resolved.decision.resolution = new_res;
+                                                collect_revoked_flow_cache_keys(
+                                                    &resolved.key,
+                                                    &flow.forward_key,
+                                                    resolved.decision.nat,
+                                                    &mut binding
+                                                        .scratch
+                                                        .scratch_filter_revoked_keys,
+                                                );
+                                                flow_cache_install_failed = true;
+                                            }
+                                            forwarding_groups_stage::ForwardingGroupRewalkOutcome::Drop(dec) => {
+                                                sessions.set_fwd_group_decision(&flow.forward_key, dec.0);
+                                                collect_revoked_flow_cache_keys(
+                                                    &resolved.key,
+                                                    &flow.forward_key,
+                                                    resolved.decision.nat,
+                                                    &mut binding
+                                                        .scratch
+                                                        .scratch_filter_revoked_keys,
+                                                );
+                                                binding.scratch.scratch_recycle.push(desc.addr);
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         if let Some(debug) = debug.as_mut() {
                             debug.from_zone = Some(resolved.metadata.ingress_zone);
@@ -6522,6 +6602,18 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         if resolved_in_table
                             && resolution.disposition != ForwardingDisposition::LocalDelivery
                         {
+                            let miss_app_id = if worker_ctx.forwarding.has_dpi {
+                                0u32
+                            } else {
+                                worker_ctx.forwarding.app_catalog.lookup_admitted(
+                                    flow.forward_key.protocol,
+                                    flow.forward_key.src_port,
+                                    flow.forward_key.dst_port,
+                                    false,
+                                    None,
+                                ) as u32
+                            };
+                            let miss_app_final = !worker_ctx.forwarding.has_dpi;
                             let (fg_outcome, fg_dec) =
                                 forwarding_groups_stage::apply_forwarding_groups_on_miss(
                                     worker_ctx.forwarding,
@@ -6532,6 +6624,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     &flow.forward_key,
                                     effective_resolution_target,
                                     meta.protocol,
+                                    miss_app_id,
+                                    miss_app_final,
                                     packet_frame.len() as u64,
                                     &mut resolution,
                                 );
@@ -9758,6 +9852,72 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                     dbg_count!(telemetry.dbg.policy_deny += 1);
                                                     binding.scratch.scratch_recycle.push(desc.addr);
                                                     continue;
+                                                }
+                                            }
+                                            // #19645: if DPI finalized already on Packet 1
+                                            // (e.g. QUIC Initial / DNS / single-packet L7),
+                                            // run the forwarding-group re-walk immediately;
+                                            // otherwise keep flow-cache seeding deferred
+                                            // until a subsequent hit finalizes classification.
+                                            if worker_ctx
+                                                .forwarding
+                                                .forwarding_groups
+                                                .is_configured()
+                                                && !session_fwd_group_decision.is_undecided()
+                                                && !session_fwd_group_decision.app_bound()
+                                            {
+                                                let (dpi_app_id, dpi_finalized, _) =
+                                                    sessions.dpi_state_for(&flow.forward_key);
+                                                if !dpi_finalized {
+                                                    flow_cache_install_failed = true;
+                                                } else {
+                                                    match forwarding_groups_stage::rewalk_forwarding_groups_on_dpi_final(
+                                                        worker_ctx.forwarding,
+                                                        worker_ctx.ha_state,
+                                                        worker_ctx.dynamic_neighbors,
+                                                        now_secs,
+                                                        logical_ingress_ifindex,
+                                                        &flow.forward_key,
+                                                        effective_resolution_target,
+                                                        meta.protocol,
+                                                        dpi_app_id as u32,
+                                                        packet_frame.len() as u64,
+                                                        session_fwd_group_decision,
+                                                    ) {
+                                                        forwarding_groups_stage::ForwardingGroupRewalkOutcome::Unchanged(dec) => {
+                                                            session_fwd_group_decision = dec;
+                                                            sessions.set_fwd_group_decision(
+                                                                &flow.forward_key,
+                                                                dec.0,
+                                                            );
+                                                        }
+                                                        forwarding_groups_stage::ForwardingGroupRewalkOutcome::Resteered {
+                                                            decision: dec,
+                                                            resolution: new_res,
+                                                        } => {
+                                                            session_fwd_group_decision = dec;
+                                                            sessions.set_fwd_group_decision(
+                                                                &flow.forward_key,
+                                                                dec.0,
+                                                            );
+                                                            sessions.update_decision_for_dpi_pbr(
+                                                                &flow.forward_key,
+                                                                new_res,
+                                                                decision.install_table_domain,
+                                                                decision.install_table_check,
+                                                            );
+                                                            decision.resolution = new_res;
+                                                            flow_cache_install_failed = true;
+                                                        }
+                                                        forwarding_groups_stage::ForwardingGroupRewalkOutcome::Drop(dec) => {
+                                                            sessions.set_fwd_group_decision(
+                                                                &flow.forward_key,
+                                                                dec.0,
+                                                            );
+                                                            binding.scratch.scratch_recycle.push(desc.addr);
+                                                            continue;
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
