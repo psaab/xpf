@@ -197,6 +197,8 @@ impl VxlanDomainRuntime {
 
     /// O(1), zero-allocation remote VTEP allowlist check for VXLAN decap.
     /// Returns `(has_allowlist, allowed)`.
+    /// When `self.evpn_enabled`, never fails open on an empty effective VTEP set (#19663):
+    /// EVPN peers are authoritative, so withdrawing the last EVPN peer denies decap.
     #[inline]
     pub(crate) fn check_allowed_remote_vtep(
         &self,
@@ -209,12 +211,32 @@ impl VxlanDomainRuntime {
             if let Some(dom) = live.get(&bd_id)
                 && dom.vni == self.vni
             {
-                let has = !dom.merged_vtep_set.is_empty();
-                return (has, !has || dom.merged_vtep_set.contains(&remote_vtep));
+                return (true, dom.merged_vtep_set.contains(&remote_vtep));
             }
+            return (true, self.fallback_vtep_set.contains(&remote_vtep));
         }
         let has = !self.fallback_vtep_set.is_empty();
         (has, !has || self.fallback_vtep_set.contains(&remote_vtep))
+    }
+
+    /// Strict O(1), zero-allocation membership check against the effective remote
+    /// VTEP set (returns `false` when empty — never fails open, #19663).
+    #[inline]
+    pub(crate) fn has_effective_remote_vtep(
+        &self,
+        bd_id: u16,
+        runtime: &SharedL2Runtime,
+        remote_vtep: IpAddr,
+    ) -> bool {
+        if self.evpn_enabled {
+            let live = runtime.evpn_domains.load();
+            if let Some(dom) = live.get(&bd_id)
+                && dom.vni == self.vni
+            {
+                return dom.merged_vtep_set.contains(&remote_vtep);
+            }
+        }
+        self.fallback_vtep_set.contains(&remote_vtep)
     }
 
     /// Canonical underlay FIB table name matching `self.local_vtep`'s address family.

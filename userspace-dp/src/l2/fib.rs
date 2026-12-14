@@ -847,6 +847,31 @@ impl ShardedL2Fib {
         removed
     }
 
+    /// Prune dynamic data-learned `RemoteVtep` MAC entries that fail `keep(bd_id, vni, vtep_ip)`
+    /// while leaving static/EVPN-owned and local-port entries untouched (#19663).
+    pub(crate) fn prune_dynamic_remote_vteps<F>(&self, keep: F) -> usize
+    where
+        F: Fn(u16, u32, IpAddr) -> bool,
+    {
+        let limits_map = self.limits.load();
+        let mut removed = 0;
+        for shard in self.shards.iter() {
+            let mut guard = shard.lock.write().unwrap_or_else(|e| e.into_inner());
+            removed += guard.delete_where(&limits_map, |s| {
+                if s.is_static {
+                    return false;
+                }
+                if let L2Endpoint::RemoteVtep { vni, vtep_ip, .. } = s.endpoint {
+                    let bd_id = (s.key >> 48) as u16;
+                    !keep(bd_id, vni, vtep_ip)
+                } else {
+                    false
+                }
+            });
+        }
+        removed
+    }
+
     /// Sweep expired dynamic entries across all 64 shards using per-domain aging timeouts.
     pub(crate) fn sweep_aged(&self, now_ns: u64) -> usize {
         let limits_map = self.limits.load();

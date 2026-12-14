@@ -426,7 +426,7 @@ fn evaluate_l2_unicast(
         ));
     }
 
-    let (dst_ep, _is_static) = runtime.fib.lookup(bd.bd_id, dst_mac)?;
+    let (dst_ep, is_static) = runtime.fib.lookup(bd.bd_id, dst_mac)?;
     if let L2Endpoint::Bvi { irb_ifindex } = dst_ep {
         if let Some(bvi) = &bd.bvi {
             return Some(handle_bvi_unicast(
@@ -474,6 +474,7 @@ fn evaluate_l2_unicast(
     if let L2Endpoint::RemoteVtep { vni, vtep_ip, .. } = dst_ep {
         if let Some(vx) = &bd.vxlan
             && vx.vni == vni
+            && (is_static || vx.has_effective_remote_vtep(bd.bd_id, runtime, vtep_ip))
         {
             if let Err(reason) =
                 check_bd_output_acl_for_vxlan(l2_state, bd, runtime, raw_frame, now_ns)
@@ -710,11 +711,12 @@ pub(crate) fn evaluate_l3_to_bvi_egress(
     runtime.stats.bvi_inject.fetch_add(1, Ordering::Relaxed);
 
     if (dst_mac[0] & 0x01) == 0
-        && let Some((dst_ep, _)) = runtime.fib.lookup(bd.bd_id, dst_mac)
+        && let Some((dst_ep, is_static)) = runtime.fib.lookup(bd.bd_id, dst_mac)
     {
         if let L2Endpoint::RemoteVtep { vni, vtep_ip, .. } = dst_ep
             && let Some(vx) = &bd.vxlan
             && vx.vni == vni
+            && (is_static || vx.has_effective_remote_vtep(bd.bd_id, runtime, vtep_ip))
         {
             if let Err(reason) =
                 check_bd_output_acl_for_vxlan(l2_state, bd, runtime, routed_frame, now_ns)

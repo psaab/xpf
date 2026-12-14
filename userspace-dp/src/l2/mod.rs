@@ -667,8 +667,28 @@ impl SharedL2Runtime {
             }
         }
 
+        // Prune stale dynamic RemoteVtep entries BEFORE static/EVPN reconcile so
+        // freed slots are immediately available on tight shards (#19663).
+        self.prune_stale_dynamic_remote_vteps(state);
         self.reconcile_static_and_evpn_macs(state, now_ns);
         self.prune_acl_caches(&state.acls);
+    }
+
+    /// Prune dynamic data-learned `RemoteVtep` entries whose VNI no longer matches
+    /// or whose VTEP is absent from the domain's effective remote VTEP set (#19663).
+    fn prune_stale_dynamic_remote_vteps(&self, state: &L2State) {
+        let _ = self.fib.prune_dynamic_remote_vteps(|bd_id, vni, vtep_ip| {
+            let Some(&bd_idx) = state.domain_by_id.get(&bd_id) else {
+                return false;
+            };
+            let Some(bd) = state.domains.get(bd_idx as usize) else {
+                return false;
+            };
+            let Some(vx) = bd.vxlan.as_ref() else {
+                return false;
+            };
+            vx.vni == vni && vx.has_effective_remote_vtep(bd_id, self, vtep_ip)
+        });
     }
 
     /// Reconcile EVPN Type-2 remote MACs, configured static MACs, and BVI MACs atomically
@@ -870,6 +890,7 @@ impl SharedL2Runtime {
             );
         }
         self.evpn_domains.store(Arc::new(next));
+        self.prune_stale_dynamic_remote_vteps(state);
         self.reconcile_static_and_evpn_macs(state, now_ns);
     }
 

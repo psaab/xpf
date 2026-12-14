@@ -1118,3 +1118,263 @@ fn vxlan_vni_change_does_not_reuse_old_evpn_entries_19662() {
             .contains(&old_vtep)
     );
 }
+
+#[test]
+fn vxlan_removing_remote_vtep_prunes_dynamic_learned_unicast_19663() {
+    let (state_ab, runtime) = sample_vxlan_state(0, 0);
+    let mac_a = [0x02, 0xaa, 0x10, 0x00, 0x00, 0x01];
+    let mac_b = [0x02, 0xbb, 0x10, 0x00, 0x00, 0x02];
+    let local_host = [0x02, 0xcc, 0x10, 0x00, 0x00, 0x03];
+    let vtep_a = IpAddr::V4(Ipv4Addr::new(10, 255, 0, 2));
+    let vtep_b = IpAddr::V4(Ipv4Addr::new(10, 255, 0, 3));
+
+    // Data-plane learn mac_a behind VTEP A and mac_b behind VTEP B via VXLAN decap.
+    let inner_a = build_eth_pkt(local_host, mac_a, None, None, 0x0800, &[0x45; 20]);
+    let pkt_a = build_vxlan_wire_v4(
+        Ipv4Addr::new(10, 255, 0, 2),
+        Ipv4Addr::new(10, 255, 0, 1),
+        VXLAN_DEFAULT_PORT,
+        VXLAN_FLAG_I,
+        [0, 0, 0],
+        10100,
+        0,
+        &inner_a,
+    );
+    let _ = evaluate_vxlan_decap(
+        &state_ab,
+        &runtime,
+        0,
+        0,
+        &pkt_a,
+        2_000_000_000,
+        |ip, tbl| ip == IpAddr::V4(Ipv4Addr::new(10, 255, 0, 1)) && tbl == "inet.0",
+        |_| true,
+    );
+    let inner_b = build_eth_pkt(local_host, mac_b, None, None, 0x0800, &[0x45; 20]);
+    let pkt_b = build_vxlan_wire_v4(
+        Ipv4Addr::new(10, 255, 0, 3),
+        Ipv4Addr::new(10, 255, 0, 1),
+        VXLAN_DEFAULT_PORT,
+        VXLAN_FLAG_I,
+        [0, 0, 0],
+        10100,
+        0,
+        &inner_b,
+    );
+    let _ = evaluate_vxlan_decap(
+        &state_ab,
+        &runtime,
+        0,
+        0,
+        &pkt_b,
+        2_000_000_000,
+        |ip, tbl| ip == IpAddr::V4(Ipv4Addr::new(10, 255, 0, 1)) && tbl == "inet.0",
+        |_| true,
+    );
+    assert!(runtime.fib.lookup(1, mac_a).is_some());
+    assert!(runtime.fib.lookup(1, mac_b).is_some());
+
+    // Remove static VTEP A (10.255.0.2), keeping ONLY static VTEP B (10.255.0.3) on the same BD/VNI.
+    let snap_only_b = ConfigSnapshot {
+        bridge_domains: vec![BridgeDomainSnapshot {
+            name: "bd100".into(),
+            vlan_ids: vec![100],
+            members: vec![BridgeMemberSnapshot {
+                name: "ge-0/0/0.0".into(),
+                ifindex: 10,
+                bind_ifindex: 10,
+                vlan_id: 0,
+                mtu: 1500,
+                link_up: Some(true),
+                ..Default::default()
+            }],
+            vxlan: Some(BridgeVxlanSnapshot {
+                vni: 10100,
+                local_vtep: "10.255.0.1".into(),
+                dst_port: VXLAN_DEFAULT_PORT,
+                ingress_node_replication: true,
+                evpn_enabled: false,
+                static_remote_vteps: vec!["10.255.0.3".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let state_b = build_l2_state(&snap_only_b, &runtime);
+    runtime.reconcile_state(&state_b, 3_000_000_000);
+
+    // mac_a (learned behind removed VTEP A) must be pruned; mac_b (behind VTEP B) survives.
+    assert!(
+        runtime.fib.lookup(1, mac_a).is_none(),
+        "dynamic MAC learned behind removed VTEP A must be pruned"
+    );
+    assert!(
+        runtime.fib.lookup(1, mac_b).is_some(),
+        "dynamic MAC learned behind retained VTEP B must remain"
+    );
+
+    // Local ingress destined for mac_a must flood through VTEP B, NOT unicast to removed VTEP A.
+    let to_a = build_eth_pkt(mac_a, local_host, None, None, 0x0800, &[0x45; 20]);
+    match evaluate_l2_ingress(&state_b, &runtime, 10, 0, &to_a, 4_000_000_000, |_| true) {
+        L2IngressAction::FloodTx { vxlan_targets, .. } => {
+            assert_eq!(vxlan_targets.as_slice(), &[(1, 10100, vtep_b)]);
+            assert!(
+                !vxlan_targets.iter().any(|(_, _, ip)| *ip == vtep_a),
+                "removed VTEP A must not receive flooded traffic"
+            );
+        }
+        other => panic!("expected FloodTx to remaining VTEP B, got {other:?}"),
+    }
+
+    // Local ingress destined for mac_b still unicasts straight to VTEP B.
+    let to_b = build_eth_pkt(mac_b, local_host, None, None, 0x0800, &[0x45; 20]);
+    match evaluate_l2_ingress(&state_b, &runtime, 10, 0, &to_b, 4_000_000_000, |_| true) {
+        L2IngressAction::UnicastVxlan { remote_vtep, .. } => {
+            assert_eq!(remote_vtep, vtep_b);
+        }
+        other => panic!("expected UnicastVxlan to retained VTEP B, got {other:?}"),
+    }
+
+    // Remove the LAST static VTEP ([B] -> []): mac_b must also be pruned (never fail open!).
+    let snap_empty_static = ConfigSnapshot {
+        bridge_domains: vec![BridgeDomainSnapshot {
+            name: "bd100".into(),
+            vlan_ids: vec![100],
+            members: vec![BridgeMemberSnapshot {
+                name: "ge-0/0/0.0".into(),
+                ifindex: 10,
+                bind_ifindex: 10,
+                vlan_id: 0,
+                mtu: 1500,
+                link_up: Some(true),
+                ..Default::default()
+            }],
+            vxlan: Some(BridgeVxlanSnapshot {
+                vni: 10100,
+                local_vtep: "10.255.0.1".into(),
+                dst_port: VXLAN_DEFAULT_PORT,
+                ingress_node_replication: true,
+                evpn_enabled: false,
+                static_remote_vteps: vec![],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let state_empty = build_l2_state(&snap_empty_static, &runtime);
+    runtime.reconcile_state(&state_empty, 5_000_000_000);
+    assert!(
+        runtime.fib.lookup(1, mac_b).is_none(),
+        "removing the last static VTEP ([B] -> []) must prune dynamic mac_b"
+    );
+    match evaluate_l2_ingress(&state_empty, &runtime, 10, 0, &to_b, 6_000_000_000, |_| {
+        true
+    }) {
+        L2IngressAction::UnicastVxlan { .. } => {
+            panic!("empty static VTEP list must never unicast VXLAN to removed VTEP B")
+        }
+        _ => {}
+    }
+
+    // EVPN last-peer withdrawal: learn dynamic MAC behind EVPN-only VTEP C, then withdraw C.
+    let vtep_c = IpAddr::V4(Ipv4Addr::new(10, 255, 0, 9));
+    let mac_c = [0x02, 0xdd, 0x10, 0x00, 0x00, 0x09];
+    let snap_evpn_only = ConfigSnapshot {
+        bridge_domains: vec![BridgeDomainSnapshot {
+            name: "bd100".into(),
+            vlan_ids: vec![100],
+            members: vec![BridgeMemberSnapshot {
+                name: "ge-0/0/0.0".into(),
+                ifindex: 10,
+                bind_ifindex: 10,
+                vlan_id: 0,
+                mtu: 1500,
+                link_up: Some(true),
+                ..Default::default()
+            }],
+            vxlan: Some(BridgeVxlanSnapshot {
+                vni: 10100,
+                local_vtep: "10.255.0.1".into(),
+                dst_port: VXLAN_DEFAULT_PORT,
+                ingress_node_replication: true,
+                evpn_enabled: true,
+                static_remote_vteps: vec![],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let state_evpn = build_l2_state(&snap_evpn_only, &runtime);
+    runtime.reconcile_state(&state_evpn, 7_000_000_000);
+    runtime.sync_evpn_domains(
+        &state_evpn,
+        &[EvpnDomainSyncSnapshot {
+            bridge_domain: "bd100".into(),
+            vni: 10100,
+            remote_vteps: vec!["10.255.0.9".into()],
+            remote_macs: vec![],
+        }],
+        7_500_000_000,
+    );
+    let inner_c = build_eth_pkt(local_host, mac_c, None, None, 0x0800, &[0x45; 20]);
+    let pkt_c = build_vxlan_wire_v4(
+        Ipv4Addr::new(10, 255, 0, 9),
+        Ipv4Addr::new(10, 255, 0, 1),
+        VXLAN_DEFAULT_PORT,
+        VXLAN_FLAG_I,
+        [0, 0, 0],
+        10100,
+        0,
+        &inner_c,
+    );
+    let _ = evaluate_vxlan_decap(
+        &state_evpn,
+        &runtime,
+        0,
+        0,
+        &pkt_c,
+        8_000_000_000,
+        |ip, tbl| ip == IpAddr::V4(Ipv4Addr::new(10, 255, 0, 1)) && tbl == "inet.0",
+        |_| true,
+    );
+    assert!(runtime.fib.lookup(1, mac_c).is_some());
+    assert!(
+        state_evpn.domains[0]
+            .vxlan
+            .as_ref()
+            .unwrap()
+            .has_effective_remote_vtep(1, &runtime, vtep_c)
+    );
+
+    // Withdraw the last EVPN peer: dynamic mac_c must be pruned AND decap from VTEP C denied!
+    runtime.sync_evpn_domains(
+        &state_evpn,
+        &[EvpnDomainSyncSnapshot {
+            bridge_domain: "bd100".into(),
+            vni: 10100,
+            remote_vteps: vec![],
+            remote_macs: vec![],
+        }],
+        9_000_000_000,
+    );
+    assert!(
+        runtime.fib.lookup(1, mac_c).is_none(),
+        "withdrawing the last EVPN peer must prune dynamic mac_c"
+    );
+    match evaluate_vxlan_decap(
+        &state_evpn,
+        &runtime,
+        0,
+        0,
+        &pkt_c,
+        9_500_000_000,
+        |ip, tbl| ip == IpAddr::V4(Ipv4Addr::new(10, 255, 0, 1)) && tbl == "inet.0",
+        |_| true,
+    ) {
+        VxlanDecapAction::Drop(VxlanDropReason::UnauthorizedSource) => {}
+        other => panic!("EVPN empty effective VTEP set must fail closed on decap, got {other:?}"),
+    }
+}
