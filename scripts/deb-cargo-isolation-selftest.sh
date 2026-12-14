@@ -24,6 +24,10 @@
 #   7. Packaging/deploy/repo gates: debian/rules verifies helper stamp and
 #      records X-Xpf-Helper-Source-Stamp; deploy_select_deb_for_checkout and
 #      scripts/dist/build-apt-repo.sh refuse missing or mismatched stamps.
+#   8. #19678 cross-target builds: CARGO_BUILD_TARGET stages from
+#      <target-dir>/<triple>/release/xpf-userspace-dp without falling back to
+#      native release/, passes --target on owner-switch clean, and verifies
+#      ELF e_machine + embedded source-stamp without executing foreign binaries.
 set -uo pipefail
 
 # shellcheck disable=SC1007
@@ -543,6 +547,209 @@ cell2_build_rs_invariants
 cell3_source_stamp
 cells456_real_cargo
 cell7_packaging_and_deploy_gates
+
+# ── Cell 8: #19678 cross-target Cargo path, --target clean & ELF verify ──────
+make_synthetic_elf() {
+	local out="$1" em="$2" stamp="$3"
+	python3 - "$out" "$em" "$stamp" <<'PY'
+import struct, sys
+out, em_s, stamp = sys.argv[1:4]
+em = int(em_s)
+payload = b"xpf-userspace-dp source-stamp=" + stamp.encode("ascii") + b"\x00"
+# Minimal ELF64 little-endian header (64B) + 2 section headers (null + .rodata)
+e_shoff = 64 + len(payload)
+pad = (8 - (e_shoff % 8)) % 8
+e_shoff += pad
+hdr = bytearray(64)
+hdr[0:4] = b"\x7fELF"
+hdr[4] = 2   # ELFCLASS64
+hdr[5] = 1   # ELFDATA2LSB
+hdr[6] = 1   # EV_CURRENT
+struct.pack_into("<HHI", hdr, 16, 2, em, 1)  # ET_EXEC, e_machine, EV_CURRENT
+struct.pack_into("<Q", hdr, 40, e_shoff)     # e_shoff
+struct.pack_into("<HHHHHH", hdr, 52, 64, 0, 0, 64, 2, 0)
+sh_null = bytes(64)
+sh_rodata = bytearray(64)
+# sh_type=SHT_PROGBITS(1), sh_flags=SHF_ALLOC(2), sh_offset=64, sh_size=len(payload)
+struct.pack_into("<IQQQQ", sh_rodata, 4, 1, 2, 0, 64, len(payload))
+with open(out, "wb") as f:
+    f.write(hdr)
+    f.write(payload)
+    f.write(b"\x00" * pad)
+    f.write(sh_null)
+    f.write(sh_rodata)
+PY
+	chmod 0755 "$out"
+}
+
+cell8_cross_target_build_and_verify() {
+	local cargo_bin="${CARGO:-$(command -v cargo 2>/dev/null || echo "$HOME/.cargo/bin/cargo")}"
+	local wtA="$WORK/c8-wtA" wtB="$WORK/c8-wtB"
+	make_dp_fixture "$wtA" "CROSS_A"
+	make_dp_fixture "$wtB" "CROSS_B"
+	local stampA stampB
+	stampA=$(sh "$wtA/userspace-dp/build_support/dp-source-stamp.sh" "$wtA/userspace-dp")
+	stampB=$(sh "$wtB/userspace-dp/build_support/dp-source-stamp.sh" "$wtB/userspace-dp")
+
+	# 8a: real Cargo explicit target on host triple stages from <target-dir>/<triple>/release/.
+	local host_triple="x86_64-unknown-linux-gnu" foreign_triple="aarch64-unknown-linux-gnu" foreign_em="183" foreign_deb="arm64"
+	if [[ "$(uname -m)" == "aarch64" || "$(uname -m)" == "arm64" ]]; then
+		host_triple="aarch64-unknown-linux-gnu"
+		foreign_triple="x86_64-unknown-linux-gnu"
+		foreign_em="62"
+		foreign_deb="amd64"
+	fi
+	local pin=""
+	if [[ -x "$cargo_bin" ]]; then
+		pin=$(sh "$ROOT/userspace-dp/build_support/dp-toolchain.sh" "$ROOT/userspace-dp/rust-toolchain.toml" "$cargo_bin" 2>/dev/null || true)
+	fi
+	if [[ -n "$pin" ]]; then
+		local t8a="$WORK/c8a-target"
+		mkdir -p "$t8a"
+		if CARGO="$cargo_bin" CARGO_NET_OFFLINE=true CARGO_BUILD_TARGET="$host_triple" \
+			sh "$wtA/userspace-dp/build_support/build-helper.sh" "$t8a" "$wtA/xpf-userspace-dp" >"$WORK/c8a.log" 2>&1 && \
+			[[ -f "$t8a/$host_triple/release/xpf-userspace-dp" && ! -e "$t8a/release/xpf-userspace-dp" ]]; then
+			ok "8a fresh explicit CARGO_BUILD_TARGET=$host_triple stages from target-qualified release dir"
+		else
+			bad "8a explicit-target build failed: $(tail -10 "$WORK/c8a.log")"
+		fi
+	else
+		echo "SKIP: 8a (pinned cargo toolchain unavailable)"
+	fi
+
+	# Synthetic fake cargo shim for deterministic foreign-arch cross-build cells (8b-8f).
+	local fake_cargo="$WORK/c8-fake-cargo" cargo_log="$WORK/c8-cargo.log"
+	cat >"$fake_cargo" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_CARGO_LOG"
+# Handle toolchain check: cargo +pin --version
+for a in "$@"; do
+    if [ "$a" = "--version" ]; then
+        echo "cargo 1.98.1-fixture"
+        exit 0
+    fi
+done
+shift # drop +pin
+sub=$1
+shift
+if [ "$sub" = "build" ] && [ "${FAKE_CARGO_SKIP_EMIT:-0}" != "1" ]; then
+    t="${CARGO_BUILD_TARGET:-}"
+    if [ -n "$t" ]; then
+        out_dir="$CARGO_TARGET_DIR/$t/release"
+    else
+        out_dir="$CARGO_TARGET_DIR/release"
+    fi
+    mkdir -p "$out_dir"
+    python3 - "$out_dir/xpf-userspace-dp" "$FAKE_ELF_EM" "$XPF_DP_SOURCE_STAMP" <<'PY'
+import struct, sys
+out, em_s, stamp = sys.argv[1:4]
+em = int(em_s)
+payload = b"xpf-userspace-dp source-stamp=" + stamp.encode("ascii") + b"\x00"
+e_shoff = 64 + len(payload)
+pad = (8 - (e_shoff % 8)) % 8
+e_shoff += pad
+hdr = bytearray(64)
+hdr[0:4] = b"\x7fELF"
+hdr[4] = 2
+hdr[5] = 1
+hdr[6] = 1
+struct.pack_into("<HHI", hdr, 16, 2, em, 1)
+struct.pack_into("<Q", hdr, 40, e_shoff)
+struct.pack_into("<HHHHHH", hdr, 52, 64, 0, 0, 64, 2, 0)
+sh_null = bytes(64)
+sh_rodata = bytearray(64)
+struct.pack_into("<IQQQQ", sh_rodata, 4, 1, 2, 0, 64, len(payload))
+with open(out, "wb") as f:
+    f.write(hdr)
+    f.write(payload)
+    f.write(b"\x00" * pad)
+    f.write(sh_null)
+    f.write(sh_rodata)
+PY
+    chmod 0755 "$out_dir/xpf-userspace-dp"
+fi
+exit 0
+EOF
+	chmod 0755 "$fake_cargo"
+
+	# 8b: Seed native release/ with a matching-stamp native binary; cross build MUST stage
+	# the foreign target-qualified ELF and verify it without executing it.
+	local t8b="$WORK/c8b-target"
+	mkdir -p "$t8b/release"
+	local native_em="62"
+	[[ "$(uname -m)" == "aarch64" || "$(uname -m)" == "arm64" ]] && native_em="183"
+	make_synthetic_elf "$t8b/release/xpf-userspace-dp" "$native_em" "$stampA"
+	: >"$cargo_log"
+	if FAKE_CARGO_LOG="$cargo_log" FAKE_ELF_EM="$foreign_em" \
+		CARGO="$fake_cargo" CARGO_BUILD_TARGET="$foreign_triple" DEB_HOST_ARCH="$foreign_deb" \
+		sh "$wtA/userspace-dp/build_support/build-helper.sh" "$t8b" "$wtA/cross-bin" >"$WORK/c8b.log" 2>&1; then
+		local got_em
+		got_em=$(python3 -c 'import struct,sys; d=open(sys.argv[1],"rb").read(); print(struct.unpack("<H",d[18:20])[0])' "$wtA/cross-bin")
+		if [[ "$got_em" == "$foreign_em" ]] && \
+			CARGO_BUILD_TARGET="$foreign_triple" DEB_HOST_ARCH="$foreign_deb" \
+				sh "$wtA/userspace-dp/build_support/build-helper.sh" --verify "$wtA/cross-bin" >/dev/null 2>&1; then
+			ok "8b foreign-target build stages target-qualified e_machine=$foreign_em ELF (ignoring seeded native) and --verify passes without executing"
+		else
+			bad "8b cross build staged wrong e_machine='$got_em' or --verify failed"
+		fi
+	else
+		bad "8b foreign-target build-helper.sh failed: $(cat "$WORK/c8b.log")"
+	fi
+
+	# 8c: Stale native binary with matching stamp MUST be refused by --verify under
+	# CARGO_BUILD_TARGET=<foreign> or DEB_HOST_ARCH=<foreign>.
+	if CARGO_BUILD_TARGET="$foreign_triple" \
+		sh "$wtA/userspace-dp/build_support/build-helper.sh" --verify "$t8b/release/xpf-userspace-dp" >/dev/null 2>&1; then
+		bad "8c1 --verify accepted native binary under CARGO_BUILD_TARGET=$foreign_triple"
+	elif DEB_HOST_ARCH="$foreign_deb" \
+		sh "$wtA/userspace-dp/build_support/build-helper.sh" --verify "$t8b/release/xpf-userspace-dp" >/dev/null 2>&1; then
+		bad "8c2 --verify accepted native binary under DEB_HOST_ARCH=$foreign_deb"
+	else
+		ok "8c --verify refuses same-stamp native binary when foreign CARGO_BUILD_TARGET or DEB_HOST_ARCH is set"
+	fi
+
+	# 8d: Foreign ELF with wrong source-stamp MUST be refused by --verify.
+	make_synthetic_elf "$WORK/c8d-bad-foreign" "$foreign_em" "$stampB"
+	if CARGO_BUILD_TARGET="$foreign_triple" \
+		sh "$wtA/userspace-dp/build_support/build-helper.sh" --verify "$WORK/c8d-bad-foreign" >/dev/null 2>&1; then
+		bad "8d --verify accepted foreign ELF with wrong source-stamp"
+	else
+		ok "8d --verify refuses foreign ELF with mismatched source-stamp"
+	fi
+
+	# 8e: Missing target-qualified artifact MUST FAIL and NEVER fall back to $target_dir/release/.
+	local t8e="$WORK/c8e-target"
+	mkdir -p "$t8e/release"
+	make_synthetic_elf "$t8e/release/xpf-userspace-dp" "$native_em" "$stampA"
+	if FAKE_CARGO_LOG="$cargo_log" FAKE_CARGO_SKIP_EMIT=1 FAKE_ELF_EM="$foreign_em" \
+		CARGO="$fake_cargo" CARGO_BUILD_TARGET="$foreign_triple" \
+		sh "$wtA/userspace-dp/build_support/build-helper.sh" "$t8e" "$wtA/no-fallback-bin" >"$WORK/c8e.log" 2>&1; then
+		bad "8e build-helper.sh fell back to unqualified release/ when target-qualified artifact was missing"
+	else
+		ok "8e missing target-qualified artifact fails closed without falling back to native release/"
+	fi
+
+	# 8f: Owner-switch clean passes --target "$CARGO_BUILD_TARGET".
+	: >"$cargo_log"
+	if FAKE_CARGO_LOG="$cargo_log" FAKE_ELF_EM="$foreign_em" \
+		CARGO="$fake_cargo" CARGO_BUILD_TARGET="$foreign_triple" \
+		sh "$wtB/userspace-dp/build_support/build-helper.sh" "$t8b" "$wtB/cross-bin" >"$WORK/c8f.log" 2>&1 && \
+		grep -qE "clean .*--target ${foreign_triple}" "$cargo_log"; then
+		ok "8f owner-switch clean passes --target $foreign_triple to dp-cargo.sh"
+	else
+		bad "8f owner-switch clean did not pass --target $foreign_triple: log='$(cat "$cargo_log")' err='$(cat "$WORK/c8f.log")'"
+	fi
+
+	# 8g: debian/rules exports DEB_HOST_ARCH and requires CARGO_BUILD_TARGET when XPF_ALLOW_CROSS_DEB=1.
+	if grep -q '^export DEB_HOST_ARCH$' "$ROOT/debian/rules" && \
+		grep -q 'CARGO_BUILD_TARGET to be set' "$ROOT/debian/rules"; then
+		ok "8g debian/rules exports DEB_HOST_ARCH and requires CARGO_BUILD_TARGET under XPF_ALLOW_CROSS_DEB=1"
+	else
+		bad "8g debian/rules missing DEB_HOST_ARCH export or CARGO_BUILD_TARGET guard"
+	fi
+}
+
+cell8_cross_target_build_and_verify
 
 echo "deb-cargo-isolation-selftest: passed=$PASS failed=$FAIL"
 [[ "$FAIL" -eq 0 ]]

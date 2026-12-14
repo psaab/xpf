@@ -30,6 +30,7 @@ export DH_VERBOSE = 1
 export DEB_BUILD_MAINT_OPTIONS = hardening=+all
 DEB_BUILD_ARCH ?= $(shell dpkg-architecture -qDEB_BUILD_ARCH 2>/dev/null || uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')
 DEB_HOST_ARCH ?= $(shell dpkg-architecture -qDEB_HOST_ARCH 2>/dev/null || uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')
+export DEB_HOST_ARCH
 export GOARCH ?= $(DEB_HOST_ARCH)
 
 # #18178: dpkg-buildpackage writes .deb files to the source parent by
@@ -71,9 +72,15 @@ STAGED = /usr/local/share/xpf/staged
 # package without changing the dev/test unit source; the binary the
 # gate runs is the live /usr/local/sbin/xpfd symlink.
 override_dh_auto_build:
-	@if [ "$(DEB_BUILD_ARCH)" != "$(DEB_HOST_ARCH)" ] && [ "$${XPF_ALLOW_CROSS_DEB:-}" != "1" ]; then \
-	    echo "FATAL: cross-arch .deb build ($(DEB_BUILD_ARCH) -> $(DEB_HOST_ARCH)) requires native host or explicit cross-target toolchain (set XPF_ALLOW_CROSS_DEB=1 only when CARGO_BUILD_TARGET + arm64 libxdp/libbpf sysroot are configured)" >&2; \
-	    exit 1; \
+	@if [ "$(DEB_BUILD_ARCH)" != "$(DEB_HOST_ARCH)" ]; then \
+	    if [ "$${XPF_ALLOW_CROSS_DEB:-}" != "1" ]; then \
+	        echo "FATAL: cross-arch .deb build ($(DEB_BUILD_ARCH) -> $(DEB_HOST_ARCH)) requires native host or explicit cross-target toolchain (set XPF_ALLOW_CROSS_DEB=1 only when CARGO_BUILD_TARGET + arm64 libxdp/libbpf sysroot are configured)" >&2; \
+	        exit 1; \
+	    fi; \
+	    if [ -z "$${CARGO_BUILD_TARGET:-}" ]; then \
+	        echo "FATAL: cross-arch .deb build ($(DEB_BUILD_ARCH) -> $(DEB_HOST_ARCH)) with XPF_ALLOW_CROSS_DEB=1 requires CARGO_BUILD_TARGET to be set (#19678)" >&2; \
+	        exit 1; \
+	    fi; \
 	fi
 	$(MAKE) build build-ctl build-cni build-userspace-dp
 	@# Match ExecStart tolerating leading whitespace and spaces around '='
