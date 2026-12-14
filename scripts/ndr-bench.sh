@@ -498,6 +498,56 @@ EOF
 		fail=1
 	fi
 
+	# Test 9 (#19789 / ND03): exhausted search without convergence must NOT report converged.
+	"$self" \
+		--sink "$tmp/pdr_loss_sink.sh $tmp 500 -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" \
+		--targets "0" \
+		--max 1000 \
+		--max-iterations 1 \
+		--settle 0 \
+		--json-out "$tmp/out9a.json" \
+		--md-out "$tmp/out9a.md" \
+		--quiet
+	if jq -e '.results[0] | .converged == false and .has_passing_probe == false and .stop_reason == "iteration-limit" and .final_lo_pps == 0 and .final_hi_pps == 1000' "$tmp/out9a.json" >/dev/null \
+		&& grep -q "| iteration-limit |" "$tmp/out9a.md" \
+		&& ! grep -q "| converged |" "$tmp/out9a.md"; then
+		printf "PASS  %-42s iteration-limit [0..1000]\n" "ND03 1-iter lossy ceiling not converged"
+	else
+		echo "FAIL  ND03 1-iter lossy ceiling wrongly reported converged" >&2
+		fail=1
+	fi
+
+	# 9b: Iteration exhaustion with a passing probe but unreached precision is also iteration-limit.
+	"$self" \
+		--sink "$tmp/sink.sh $tmp -json" \
+		--gen  "$tmp/gen.sh $tmp -size {SIZE} -pps {PPS} -json" \
+		--profiles "64" \
+		--targets "0" \
+		--max 1000000 \
+		--precision 2 \
+		--max-iterations 2 \
+		--settle 0 \
+		--json-out "$tmp/out9b.json" \
+		--md-out "$tmp/out9b.md" \
+		--quiet
+	if jq -e '.results[0] | .converged == false and .has_passing_probe == true and .stop_reason == "iteration-limit" and .final_lo_pps == 500000 and .final_hi_pps == 1000000' "$tmp/out9b.json" >/dev/null \
+		&& grep -q "| iteration-limit |" "$tmp/out9b.md"; then
+		printf "PASS  %-42s iteration-limit [500k..1M]\n" "ND03 unreached precision not converged"
+	else
+		echo "FAIL  ND03 unreached precision wrongly reported converged" >&2
+		fail=1
+	fi
+
+	# 9c: Control — genuinely converged search in Test 1 reports converged=true.
+	if jq -e '.results[] | select(.profile=="64" and .tolerance_pct==0) | .converged == true and .has_passing_probe == true and .stop_reason == "converged"' "$tmp/out1.json" >/dev/null; then
+		printf "PASS  %-42s converged=true\n" "ND03 converged control reports converged"
+	else
+		echo "FAIL  ND03 converged control did not report converged" >&2
+		fail=1
+	fi
+
 	if [ "$fail" -eq 0 ]; then
 		echo "ndr-bench selftest: ALL CHECKS PASSED"
 	else
@@ -636,6 +686,7 @@ run_search() {
 	local profile=$1 tol=$2
 	local lo=$LO_INIT hi=$HI_INIT best=0
 	local gen_bound=false ceiling_met=false lossless_ceiling=false floor_failed=false
+	local has_passing_probe=false converged=false stop_reason=""
 	local iter=0
 	local best_p50=0 best_p99=0 best_p999=0 best_loss_pct="0"
 	local probes_file="$TMP/probes_${profile}_${tol}.jsonl"
@@ -703,6 +754,7 @@ run_search() {
 		read -r verdict achieved p50 p99 p999 loss_pct zero_loss <<<"$RATE_OUT"
 		if [ "$verdict" = "clean" ]; then
 			best=$lo
+			has_passing_probe=true
 			best_p50=$p50; best_p99=$p99; best_p999=$p999; best_loss_pct=$loss_pct
 		else
 			floor_failed=true
@@ -718,6 +770,8 @@ run_search() {
 		case $verdict in
 			clean)
 				best=$hi
+				lo=$hi
+				has_passing_probe=true
 				ceiling_met=true
 				if [ "$zero_loss" = "1" ]; then
 					lossless_ceiling=true
@@ -753,6 +807,7 @@ run_search() {
 				clean)
 					lo=$mid
 					best=$mid
+					has_passing_probe=true
 					best_p50=$p50; best_p99=$p99; best_p999=$p999; best_loss_pct=$loss_pct
 					;;
 				gen-limited)
@@ -767,6 +822,34 @@ run_search() {
 		done
 	fi
 
+	local bracket_met=false
+	if [ "$hi" -le "$lo" ] || [ "$hi" -le 0 ] || [ $(( (lo + hi) / 2 )) -le "$lo" ]; then
+		bracket_met=true
+	else
+		local final_span
+		final_span=$(awk -v h="$hi" -v l="$lo" 'BEGIN{printf "%.4f", (h-l)*100.0/h}')
+		if [ "$(awk -v s="$final_span" -v p="$PRECISION" 'BEGIN{print (s <= p) ? 1 : 0}')" = "1" ]; then
+			bracket_met=true
+		fi
+	fi
+
+	if [ "$floor_failed" = "true" ]; then
+		stop_reason="floor-failed"
+	elif [ "$lossless_ceiling" = "true" ]; then
+		stop_reason="lossless-ceiling"
+	elif [ "$ceiling_met" = "true" ]; then
+		stop_reason="tolerated-loss-ceiling"
+	elif [ "$gen_bound" = "true" ]; then
+		stop_reason="generator-bound"
+	elif [ "$has_passing_probe" = "true" ] && [ "$bracket_met" = "true" ]; then
+		converged=true
+		stop_reason="converged"
+	elif [ "$iter" -ge "$MAX_ITERATIONS" ] && [ "$bracket_met" = "false" ]; then
+		stop_reason="iteration-limit"
+	else
+		stop_reason="no-passing-rate"
+	fi
+
 	local mpps
 	mpps=$(awk -v b="$best" 'BEGIN{printf "%.6f", b/1e6}')
 	jq -n \
@@ -779,6 +862,11 @@ run_search() {
 		--argjson ceiling_met "$ceiling_met" \
 		--argjson lossless "$lossless_ceiling" \
 		--argjson floor_failed "$floor_failed" \
+		--argjson has_passing_probe "$has_passing_probe" \
+		--argjson converged "$converged" \
+		--arg stop_reason "$stop_reason" \
+		--argjson final_lo "$lo" \
+		--argjson final_hi "$hi" \
 		--argjson p50 "$best_p50" \
 		--argjson p99 "$best_p99" \
 		--argjson p999 "$best_p999" \
@@ -795,6 +883,11 @@ run_search() {
 			ceiling_met: $ceiling_met,
 			lossless_ceiling: $lossless,
 			floor_failed: $floor_failed,
+			has_passing_probe: $has_passing_probe,
+			converged: $converged,
+			stop_reason: $stop_reason,
+			final_lo_pps: $final_lo,
+			final_hi_pps: $final_hi,
 			best_loss_pct: $loss_pct,
 			latency_p50_ns: $p50,
 			latency_p99_ns: $p99,
@@ -845,7 +938,7 @@ SUMMARY_MD="$TMP/summary.md"
 			(.latency_p50_ns | tostring),
 			(.latency_p99_ns | tostring),
 			(.latency_p999_ns | tostring),
-			(if .floor_failed then "floor-failed" elif .lossless_ceiling then "lossless-ceiling" elif .ceiling_met then "tolerated-loss-ceiling" elif .generator_bound then "generator-bound" else "converged" end)
+			.stop_reason
 		] | "| " + join(" | ") + " |"' "$SUMMARY_JSON"
 } >"$SUMMARY_MD"
 
