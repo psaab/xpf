@@ -220,9 +220,12 @@ type Manager struct {
 	lbSyncPending bool
 	// lastPBASyncLeases caches the most recent HA-replicated CGNAT PBA block
 	// lease set (#19581) so helper restarts automatically replay it.
+	// lastPBASyncAt records the monotonic receipt time so delayed replays age
+	// relative durations and omit expired hold-down leases (#19746).
 	// pbaSyncHasSnapshot distinguishes an authoritative empty full-set flush
 	// from never having received a snapshot (#19745). Guarded by mu.
 	lastPBASyncLeases  []PBABlockSyncWire
+	lastPBASyncAt      time.Time
 	pbaSyncHasSnapshot bool
 	pbaSyncPending     bool
 	// lastEvpnDomains caches the most recent EVPN Type-2/Type-3 FDB push (#19576)

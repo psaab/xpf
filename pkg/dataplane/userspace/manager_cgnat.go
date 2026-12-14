@@ -1,9 +1,17 @@
 package userspace
 
-import "errors"
+import (
+	"errors"
+	"time"
+)
 
 const pbaSyncExportPageLimit = 2048
 const pbaSyncImportBatchSize = 2048
+
+const (
+	pbaWireStateActive   uint8 = 1
+	pbaWireStateHoldDown uint8 = 2
+)
 
 // PBAExportSyncLeases exports active and hold-down PBA block leases from the
 // userspace dataplane using paged control RPCs so high-scale CGNAT pools never
@@ -52,6 +60,7 @@ func (m *Manager) PBAImportSyncLeases(records []PBABlockSyncWire) (uint64, error
 	} else {
 		m.lastPBASyncLeases = nil
 	}
+	m.lastPBASyncAt = m.nowTime()
 	m.pbaSyncHasSnapshot = true
 	if m.proc == nil {
 		m.pbaSyncPending = true
@@ -100,10 +109,46 @@ func (m *Manager) sendPBASyncImportLocked(records []PBABlockSyncWire) (uint64, e
 	return total, nil
 }
 
+// ageCachedPBALeases adjusts cached relative PBA durations by elapsed time
+// since receipt without mutating the cached slice, omitting hold-down leases
+// whose quarantine deadline has already passed (#19746).
+func ageCachedPBALeases(records []PBABlockSyncWire, elapsed time.Duration) []PBABlockSyncWire {
+	if len(records) == 0 {
+		return nil
+	}
+	var elapsedNS uint64
+	if elapsed > 0 {
+		elapsedNS = uint64(elapsed.Nanoseconds())
+	}
+	aged := make([]PBABlockSyncWire, 0, len(records))
+	for _, rec := range records {
+		switch rec.State {
+		case pbaWireStateHoldDown:
+			if rec.RemainingHoldDownNS <= elapsedNS {
+				continue
+			}
+			rec.RemainingHoldDownNS -= elapsedNS
+		case pbaWireStateActive:
+			if rec.RemainingActiveNS > 0 {
+				if rec.RemainingActiveNS <= elapsedNS {
+					rec.RemainingActiveNS = 0
+				} else {
+					rec.RemainingActiveNS -= elapsedNS
+				}
+			}
+		}
+		aged = append(aged, rec)
+	}
+	if len(aged) == 0 {
+		return nil
+	}
+	return aged
+}
+
 // replayCachedPBALeasesLocked replays the cached authoritative HA PBA lease
 // snapshot (including an authoritative empty flush, #19745) after a transient
 // RPC failure or helper respawn once the config snapshot has been published
-// (#19581).
+// (#19581). Relative durations are aged by elapsed residence time (#19746).
 func (m *Manager) replayCachedPBALeasesLocked() {
 	if m.proc == nil {
 		return
@@ -112,7 +157,12 @@ func (m *Manager) replayCachedPBALeasesLocked() {
 		m.pbaSyncPending = false
 		return
 	}
-	if _, err := m.sendPBASyncImportLocked(m.lastPBASyncLeases); err != nil {
+	var elapsed time.Duration
+	if !m.lastPBASyncAt.IsZero() {
+		elapsed = m.nowTime().Sub(m.lastPBASyncAt)
+	}
+	records := ageCachedPBALeases(m.lastPBASyncLeases, elapsed)
+	if _, err := m.sendPBASyncImportLocked(records); err != nil {
 		m.pbaSyncPending = true
 		return
 	}
