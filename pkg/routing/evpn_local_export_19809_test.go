@@ -719,3 +719,28 @@ func evpnLocalExportNetnsChild19809(t *testing.T) {
 
 	t.Log("NETNS-CHILD-PASSED-19809")
 }
+
+func TestEVPNFDBMirrorConcurrentApplyCancelNoRace19809(t *testing.T) {
+	cfg := testEVPNExportConfig19809(10100, 0)
+	for iter := 0; iter < 32; iter++ {
+		mirror := NewEVPNFDBMirror(&fakeEVPNProvider19576{}, 10*time.Millisecond, nil)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			mirror.Apply(context.Background(), cfg)
+		}()
+		go func() {
+			defer wg.Done()
+			mirror.Cancel()
+		}()
+		wg.Wait()
+
+		// Post-Cancel Apply must be a strict no-op and never spawn a new loop.
+		mirror.Stop()
+		mirror.Apply(context.Background(), cfg)
+		if mirror.running.Load() {
+			t.Fatalf("iter %d: EVPNFDBMirror.Apply spawned a runLoop after Cancel/Stop", iter)
+		}
+	}
+}

@@ -821,12 +821,13 @@ func (m *EVPNFDBMirror) Apply(parentCtx context.Context, cfg *config.Config) {
 	}
 	m.lifecycleMu.Lock()
 	defer m.lifecycleMu.Unlock()
-	if m.stopped {
-		return
-	}
 	desired, localAddrs, hasEVPN := extractDesiredEVPNDomains19576(cfg)
 
 	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return
+	}
 	m.desired = desired
 	m.localAddrs = localAddrs
 	if !hasEVPN {
