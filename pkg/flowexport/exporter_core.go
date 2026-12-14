@@ -168,7 +168,7 @@ func (c *exporterCore) buildFlowRecord(rec logging.EventRecord, evt SessionClose
 	}
 	endReason := evt.FlowEndReason
 	if endReason == 0 {
-		endReason = deriveFlowEndReason(rec.Type, rec.Reason)
+		endReason = deriveFlowEndReasonFromRecord(rec)
 	}
 	fwEvent := evt.FirewallEvent
 	if fwEvent == 0 {
@@ -216,25 +216,57 @@ func (c *exporterCore) buildFlowRecord(rec logging.EventRecord, evt SessionClose
 	return fr, stats
 }
 
+// deriveFlowEndReasonFromRecord maps a decoded logging.EventRecord to an RFC
+// 5102 flowEndReason (IE 136) code (#19700). Real SESSION_CLOSE frames decoded
+// by pkg/logging populate rec.CloseReason (leaving rec.Reason empty), so
+// SESSION_CLOSE prefers rec.CloseReason when present and meaningful, falling
+// back to rec.Reason for legacy/synthetic records before defaulting to
+// FlowEndReasonEndOfFlow. Explicit evt.FlowEndReason overrides are handled by
+// the caller before consulting this helper.
+func deriveFlowEndReasonFromRecord(rec logging.EventRecord) uint8 {
+	if rec.Type == "SESSION_CLOSE" && rec.CloseReason != "" && rec.CloseReason != "N/A" {
+		if code := deriveFlowEndReasonFromString(rec.CloseReason); code != 0 {
+			return code
+		}
+	}
+	return deriveFlowEndReason(rec.Type, rec.Reason)
+}
+
 // deriveFlowEndReason maps a logging event type/reason string to an RFC 5102
 // flowEndReason (IE 136) code without heap allocations. Checks "active" before
 // "timeout" so "active timeout" maps to FlowEndReasonActive rather than Idle.
 func deriveFlowEndReason(evType, reason string) uint8 {
-	if reason != "" {
-		switch {
-		case strings.Contains(reason, "active") || strings.Contains(reason, "ACTIVE"):
-			return FlowEndReasonActive
-		case strings.Contains(reason, "idle") || strings.Contains(reason, "timeout") || strings.Contains(reason, "TIMEOUT") || strings.Contains(reason, "IDLE"):
-			return FlowEndReasonIdle
-		case strings.Contains(reason, "forced") || strings.Contains(reason, "clear") || strings.Contains(reason, "admin") || strings.Contains(reason, "FORCED") || strings.Contains(reason, "CLEAR"):
-			return FlowEndReasonForcedEnd
-		case strings.Contains(reason, "evict") || strings.Contains(reason, "resource") || strings.Contains(reason, "full") || strings.Contains(reason, "EVICT"):
-			return FlowEndReasonLackOfResources
-		case strings.Contains(reason, "FIN") || strings.Contains(reason, "RST") || strings.Contains(reason, "fin") || strings.Contains(reason, "rst") || strings.Contains(reason, "close"):
-			return FlowEndReasonEndOfFlow
-		}
+	if code := deriveFlowEndReasonFromString(reason); code != 0 {
+		return code
 	}
 	if evType == "SESSION_CLOSE" {
+		return FlowEndReasonEndOfFlow
+	}
+	return 0
+}
+
+func deriveFlowEndReasonFromString(reason string) uint8 {
+	if reason == "" {
+		return 0
+	}
+	switch {
+	case strings.Contains(reason, "active") || strings.Contains(reason, "ACTIVE") || strings.Contains(reason, "Active"):
+		return FlowEndReasonActive
+	case strings.Contains(reason, "idle") || strings.Contains(reason, "IDLE") || strings.Contains(reason, "Idle") ||
+		strings.Contains(reason, "timeout") || strings.Contains(reason, "TIMEOUT") || strings.Contains(reason, "Timeout") ||
+		strings.Contains(reason, "aged") || strings.Contains(reason, "AGED") || strings.Contains(reason, "Aged"):
+		return FlowEndReasonIdle
+	case strings.Contains(reason, "forced") || strings.Contains(reason, "FORCED") || strings.Contains(reason, "Forced") ||
+		strings.Contains(reason, "clear") || strings.Contains(reason, "CLEAR") || strings.Contains(reason, "Clear") ||
+		strings.Contains(reason, "admin") || strings.Contains(reason, "ADMIN") || strings.Contains(reason, "Admin") ||
+		strings.Contains(reason, "delete") || strings.Contains(reason, "DELETE") || strings.Contains(reason, "Delete"):
+		return FlowEndReasonForcedEnd
+	case strings.Contains(reason, "evict") || strings.Contains(reason, "EVICT") ||
+		strings.Contains(reason, "resource") || strings.Contains(reason, "full"):
+		return FlowEndReasonLackOfResources
+	case strings.Contains(reason, "FIN") || strings.Contains(reason, "RST") ||
+		strings.Contains(reason, "fin") || strings.Contains(reason, "rst") ||
+		strings.Contains(reason, "close"):
 		return FlowEndReasonEndOfFlow
 	}
 	return 0
