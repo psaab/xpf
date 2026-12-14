@@ -233,7 +233,8 @@ func (d *Daemon) tryIPsecPeerFailoverTick(ctx context.Context) {
 		prepared = ipsec.PrepareConfig(cfg)
 	}
 	passive := d.passiveIPsecVPNs(cfg)
-	if len(d.ipsec.MultiAddrTargets(prepared, passive)) == 0 {
+	targets := d.ipsec.MultiAddrTargets(prepared, passive)
+	if len(targets) == 0 {
 		d.ipsec.PrunePeerFailoverTargets(nil)
 		return
 	}
@@ -246,7 +247,7 @@ func (d *Daemon) tryIPsecPeerFailoverTick(ctx context.Context) {
 	}()
 
 	gen := d.ipsecApplyGeneration(cfg)
-	decisions, err := d.ipsec.ReconcilePeerFailover(prepared, gen, ipsec.ApplyHooks{
+	decisions, err := d.ipsec.ReconcilePeerFailoverForTargets(prepared, targets, gen, ipsec.ApplyHooks{
 		Written: func() {
 			d.ipsecLoadedCfg.Store(nil)
 			d.rememberWrittenIPsecGeneration(gen, cfg)

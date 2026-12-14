@@ -1,6 +1,7 @@
 package ipsec
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -292,4 +293,167 @@ func TestMixedFamilyInitialRenderAndFailoverOrder19628(t *testing.T) {
 			t.Fatalf("v6 failover decision = %+v, want 2001:db8::1 -> 2001:db8::2", decs)
 		}
 	})
+}
+
+func TestSummarizeConnSAStatesMixedAndFallback19629(t *testing.T) {
+	sas := []SAStatus{
+		{ConnectionName: "gw-est-first", Name: "child1", State: "INSTALLED"},
+		{ConnectionName: "gw-est-first", Name: "child2", State: "CONNECTING"},
+		{ConnectionName: "gw-conn-first", Name: "child1", State: "CONNECTING"},
+		{ConnectionName: "gw-conn-first", Name: "child2", State: "ESTABLISHED"},
+		{ConnectionName: "", Name: "gw-name-fallback", State: "CREATED"},
+		{ConnectionName: "gw-deleting", Name: "child1", State: "DELETING"},
+	}
+
+	got := summarizeConnSAStates(sas)
+	if !got["gw-est-first"].hasEstablished || !got["gw-est-first"].hasConnecting {
+		t.Fatalf("gw-est-first = %+v, want both flags set", got["gw-est-first"])
+	}
+	if !got["gw-conn-first"].hasEstablished || !got["gw-conn-first"].hasConnecting {
+		t.Fatalf("gw-conn-first = %+v, want both flags set", got["gw-conn-first"])
+	}
+	if got["gw-name-fallback"].hasEstablished || !got["gw-name-fallback"].hasConnecting {
+		t.Fatalf("gw-name-fallback = %+v, want connecting only via Name fallback", got["gw-name-fallback"])
+	}
+	if _, ok := got["gw-deleting"]; ok {
+		t.Fatalf("gw-deleting should not be flagged active or connecting, got %+v", got["gw-deleting"])
+	}
+
+	// Verify evaluator preserves established-over-connecting precedence and rotates only connecting-only.
+	m := NewWithConfigDir(t.TempDir())
+	now := time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC)
+	m.ConfigurePeerFailover(PeerFailoverConfig{
+		Timeout: 10 * time.Second,
+		Now:     func() time.Time { return now },
+	})
+	targets := []MultiAddrTarget{
+		{ConnName: "gw-est-first", Addrs: []string{"198.51.100.1", "198.51.100.2"}, ChildNames: []string{"c1"}},
+		{ConnName: "gw-conn-first", Addrs: []string{"198.51.100.3", "198.51.100.4"}, ChildNames: []string{"c2"}},
+		{ConnName: "gw-name-fallback", Addrs: []string{"198.51.100.5", "198.51.100.6"}, ChildNames: []string{"c3"}},
+	}
+	if decs := m.evaluatePeerFailoverWithSAs(now, targets, sas); len(decs) != 0 {
+		t.Fatalf("initial sample rotated early: %+v", decs)
+	}
+	decs := m.evaluatePeerFailoverWithSAs(now.Add(10*time.Second), targets, sas)
+	if len(decs) != 1 || decs[0].ConnName != "gw-name-fallback" || decs[0].ToPeer != "198.51.100.6" {
+		t.Fatalf("expected only gw-name-fallback to rotate, got %+v", decs)
+	}
+
+	// Verify ReconcilePeerFailover's post-apply missingImmediate path uses the
+	// same single-pass SA summary: only the gateway still absent post-apply is initiated.
+	t.Run("post-apply missingImmediate honors summary flags and Name fallback", func(t *testing.T) {
+		dir := t.TempDir()
+		rm := NewWithConfigDir(dir)
+		rnow := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC)
+		rm.ConfigurePeerFailover(PeerFailoverConfig{
+			Timeout: 10 * time.Second,
+			Now:     func() time.Time { return rnow },
+		})
+
+		cfg := multiAddrTestConfig("198.51.100.1,198.51.100.2", "immediately")
+		cfg.Gateways["gw2"] = &config.IPsecGateway{
+			Name:         "gw2",
+			Address:      "198.51.100.3,198.51.100.4",
+			Addresses:    config.SplitIPsecEndpointList("198.51.100.3,198.51.100.4"),
+			LocalAddress: "198.51.100.10",
+			IKEPolicy:    "pol1",
+		}
+		cfg.VPNs["vpn2"] = &config.IPsecVPN{
+			Name:             "vpn2",
+			Gateway:          "gw2",
+			GatewayRef:       "gw2",
+			BindInterface:    "st0.1",
+			IPsecPolicy:      "epol1",
+			EstablishTunnels: "immediately",
+		}
+		cfg.Gateways["gw3"] = &config.IPsecGateway{
+			Name:         "gw3",
+			Address:      "198.51.100.5,198.51.100.6",
+			Addresses:    config.SplitIPsecEndpointList("198.51.100.5,198.51.100.6"),
+			LocalAddress: "198.51.100.10",
+			IKEPolicy:    "pol1",
+		}
+		cfg.VPNs["vpn3"] = &config.IPsecVPN{
+			Name:             "vpn3",
+			Gateway:          "gw3",
+			GatewayRef:       "gw3",
+			BindInterface:    "st0.2",
+			IPsecPolicy:      "epol1",
+			EstablishTunnels: "immediately",
+		}
+
+		listCalls := 0
+		var initiated []string
+		rm.swanctl = func(args ...string) ([]byte, error) {
+			if len(args) > 0 && args[0] == "--list-sas" {
+				listCalls++
+				// Calls 1-2: dwell start + rotation trigger (empty);
+				// Call 3: terminateRemovedConns during rotation apply (empty so ApplyGeneration does not reinitiate);
+				// Call 4: post-apply missingImmediate check reports gw1 ESTABLISHED and gw2 CONNECTING, leaving only gw3 absent.
+				if listCalls >= 4 {
+					return []byte("gw1: #1, ESTABLISHED, IKEv2, a_i* b_r\n  local '198.51.100.10' @ 198.51.100.10[500]\n  remote '198.51.100.2' @ 198.51.100.2[500]\ngw2: #2, CONNECTING, IKEv2, c_i* d_r\n  local '198.51.100.10' @ 198.51.100.10[500]\n  remote '198.51.100.4' @ 198.51.100.4[500]\n"), nil
+				}
+				return nil, nil
+			}
+			if len(args) > 0 && args[0] == "--load-all" {
+				return []byte("loaded 3 of 3 connections, 0 failed to load\n"), nil
+			}
+			if len(args) > 0 && args[0] == "--initiate" {
+				initiated = append(initiated, strings.Join(args, " "))
+			}
+			return []byte("ok\n"), nil
+		}
+
+		if err := rm.Apply(cfg); err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+		if _, err := rm.ReconcilePeerFailover(cfg, UnknownGeneration, ApplyHooks{}); err != nil {
+			t.Fatalf("dwell start: %v", err)
+		}
+		rnow = rnow.Add(10 * time.Second)
+		gotDecs, err := rm.ReconcilePeerFailover(cfg, UnknownGeneration, ApplyHooks{})
+		if err != nil {
+			t.Fatalf("ReconcilePeerFailover: %v", err)
+		}
+		if len(gotDecs) != 3 {
+			t.Fatalf("expected all 3 immediate gateways to rotate, got %+v", gotDecs)
+		}
+		if len(initiated) != 1 || !strings.Contains(initiated[0], "vpn3") {
+			t.Fatalf("expected post-apply initiation ONLY for absent gw3/vpn3, got %v", initiated)
+		}
+	})
+}
+
+func BenchmarkEvaluatePeerFailoverScaling19629(b *testing.B) {
+	for _, n := range []int{16, 64, 256, 1024} {
+		b.Run(fmt.Sprintf("T%d_S%d", n, n), func(b *testing.B) {
+			m := NewWithConfigDir(b.TempDir())
+			now := time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC)
+			m.ConfigurePeerFailover(PeerFailoverConfig{
+				Timeout: 15 * time.Second,
+				Now:     func() time.Time { return now },
+			})
+			targets := make([]MultiAddrTarget, n)
+			sas := make([]SAStatus, n)
+			for i := 0; i < n; i++ {
+				name := fmt.Sprintf("gw-%04d", i)
+				targets[i] = MultiAddrTarget{
+					ConnName:   name,
+					Addrs:      []string{"198.51.100.1", "198.51.100.2"},
+					ChildNames: []string{"vpn-" + name},
+				}
+				sas[i] = SAStatus{
+					ConnectionName: name,
+					Name:           "vpn-" + name,
+					State:          "ESTABLISHED",
+				}
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if decs := m.evaluatePeerFailoverWithSAs(now, targets, sas); len(decs) != 0 {
+					b.Fatalf("unexpected rotation for established fleet: %d", len(decs))
+				}
+			}
+		})
+	}
 }

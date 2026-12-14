@@ -124,7 +124,10 @@ func (m *Manager) MultiAddrTargets(ipsecCfg *config.IPsecConfig, passiveVPNs map
 // peer (#19368). Connections with an established/installed SA never rotate,
 // and idle on-traffic connections with no active dial attempt never rotate.
 func (m *Manager) EvaluatePeerFailover(ipsecCfg *config.IPsecConfig, passiveVPNs map[string]bool) ([]PeerFailoverDecision, error) {
-	targets := m.MultiAddrTargets(ipsecCfg, passiveVPNs)
+	return m.evaluatePeerFailoverForTargets(m.MultiAddrTargets(ipsecCfg, passiveVPNs))
+}
+
+func (m *Manager) evaluatePeerFailoverForTargets(targets []MultiAddrTarget) ([]PeerFailoverDecision, error) {
 	t := m.failoverTracker()
 	if len(targets) == 0 {
 		t.prune(nil)
@@ -146,7 +149,15 @@ func (m *Manager) EvaluatePeerFailover(ipsecCfg *config.IPsecConfig, passiveVPNs
 // indeterminate reload), and post-apply initiation runs only when the
 // candidate is proven loaded and the connection has no failed teardown debt.
 func (m *Manager) ReconcilePeerFailover(ipsecCfg *config.IPsecConfig, generation string, hooks ApplyHooks) ([]PeerFailoverDecision, error) {
-	decisions, err := m.EvaluatePeerFailover(ipsecCfg, hooks.PassiveVPNs)
+	targets := m.MultiAddrTargets(ipsecCfg, hooks.PassiveVPNs)
+	return m.ReconcilePeerFailoverForTargets(ipsecCfg, targets, generation, hooks)
+}
+
+// ReconcilePeerFailoverForTargets runs ReconcilePeerFailover using a
+// caller-computed MultiAddrTargets slice so periodic daemon ticks avoid
+// rendering swanctl config twice per poll (#19627, #19629).
+func (m *Manager) ReconcilePeerFailoverForTargets(ipsecCfg *config.IPsecConfig, targets []MultiAddrTarget, generation string, hooks ApplyHooks) ([]PeerFailoverDecision, error) {
+	decisions, err := m.evaluatePeerFailoverForTargets(targets)
 	if err != nil || len(decisions) == 0 {
 		return decisions, err
 	}
@@ -204,9 +215,10 @@ func (m *Manager) ReconcilePeerFailover(ipsecCfg *config.IPsecConfig, generation
 	}
 	if len(missingImmediate) > 0 {
 		if postSAs, lerr := m.listSAsForTerminate(); lerr == nil {
+			postStates := summarizeConnSAStates(postSAs)
 			for _, d := range missingImmediate {
-				est, conn := classifyConnSAStates(d.ConnName, postSAs)
-				if est || conn {
+				st := postStates[d.ConnName]
+				if st.hasEstablished || st.hasConnecting {
 					continue
 				}
 				for _, child := range d.InitiateChildren {
@@ -376,8 +388,12 @@ func (t *peerFailoverTracker) recordRotations(now time.Time, decisions []PeerFai
 }
 
 // evaluatePeerFailoverWithSAs advances failover health tracking for targets
-// using the supplied SA snapshot and monotonic clock reading.
+// using the supplied SA snapshot and monotonic clock reading. SA state
+// indexing and activeRemotePeers snapshotting run before acquiring t.mu so
+// t.mu and m.mu are never nested and state-file seeding never runs under t.mu.
 func (m *Manager) evaluatePeerFailoverWithSAs(now time.Time, targets []MultiAddrTarget, sas []SAStatus) []PeerFailoverDecision {
+	saStates := summarizeConnSAStates(sas)
+	activePeers := m.snapshotActiveRemotePeers()
 	t := m.failoverTracker()
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -425,7 +441,8 @@ func (m *Manager) evaluatePeerFailoverWithSAs(now time.Time, targets []MultiAddr
 			entry.lastFailoverAt = now
 		}
 
-		hasEstablished, hasConnecting := classifyConnSAStates(target.ConnName, sas)
+		saState := saStates[target.ConnName]
+		hasEstablished, hasConnecting := saState.hasEstablished, saState.hasConnecting
 		if hasEstablished {
 			entry.unhealthySince = time.Time{}
 			entry.sawConnecting = false
@@ -433,7 +450,7 @@ func (m *Manager) evaluatePeerFailoverWithSAs(now time.Time, targets []MultiAddr
 			continue
 		}
 
-		curIdx := activePeerIndex(target.Addrs, m.activeRemotePeer(target.ConnName))
+		curIdx := activePeerIndex(target.Addrs, activePeers[target.ConnName])
 		currentPeer := target.Addrs[curIdx]
 		nextPeer := target.Addrs[(curIdx+1)%len(target.Addrs)]
 		dwell := peerFailoverDwell(timeout, maxBackoff, len(target.Addrs), entry.consecutiveFails)
@@ -701,22 +718,39 @@ func isConnectingSAState(state string) bool {
 	}
 }
 
-func classifyConnSAStates(connName string, sas []SAStatus) (hasEstablished, hasConnecting bool) {
+type connSAStateSummary struct {
+	hasEstablished bool
+	hasConnecting  bool
+}
+
+// summarizeConnSAStates indexes SA states by effective connection name
+// (ConnectionName falling back to Name) in a single O(S) pass (#19629).
+// Established and connecting flags are ORed independently so callers preserve
+// established-over-connecting precedence across mixed child SAs.
+func summarizeConnSAStates(sas []SAStatus) map[string]connSAStateSummary {
+	if len(sas) == 0 {
+		return nil
+	}
+	summary := make(map[string]connSAStateSummary, len(sas))
 	for _, sa := range sas {
 		saConn := sa.ConnectionName
 		if saConn == "" {
 			saConn = sa.Name
 		}
-		if saConn != connName {
+		if saConn == "" {
 			continue
 		}
+		st := summary[saConn]
 		if isActiveSAState(sa.State) {
-			hasEstablished = true
+			st.hasEstablished = true
 		} else if isConnectingSAState(sa.State) {
-			hasConnecting = true
+			st.hasConnecting = true
+		} else {
+			continue
 		}
+		summary[saConn] = st
 	}
-	return hasEstablished, hasConnecting
+	return summary
 }
 
 func (m *Manager) effectiveRemotePeer(connName string, overrides map[string]string) string {
@@ -726,6 +760,16 @@ func (m *Manager) effectiveRemotePeer(connName string, overrides map[string]stri
 		}
 	}
 	return m.activeRemotePeer(connName)
+}
+
+func (m *Manager) snapshotActiveRemotePeers() map[string]string {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.seedFromStateLocked()
+	return m.cloneActiveRemotePeersLocked()
 }
 
 func (m *Manager) activeRemotePeer(connName string) string {
