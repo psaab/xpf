@@ -487,7 +487,7 @@ func (d *Daemon) reconcileDHCPv6PDAddresses(cfg *config.Config) (converged bool)
 	if d == nil || cfg == nil || d.opts.NoDataplane || d.inBootstrap() || d.isResetting() || d.directVIPShuttingDown.Load() {
 		return true
 	}
-	if d.dhcp == nil && !d.pdAddrActive.Load() {
+	if d.dhcp == nil && !d.pdAddrActive.Load() && !d.pdAddrDirty.Load() {
 		return true
 	}
 
@@ -510,13 +510,15 @@ func (d *Daemon) reconcileDHCPv6PDAddresses(cfg *config.Config) (converged bool)
 	desired := desiredDHCPv6PDAddresses(cfg, livePDs, pinsFor, masters, pdAddrTimeNowFn())
 
 	// Fast path: once post-boot cleanup has verified no leftover ProtoDHCPv6PD
-	// rows remain and nothing is desired or tracked active, skip netlink I/O.
-	if len(desired) == 0 && !d.pdAddrActive.Load() && d.pdAddrBootCleaned.Load() {
+	// rows remain and nothing is desired, tracked active, or dirty from a prior
+	// failed reconcile, skip netlink I/O.
+	if len(desired) == 0 && !d.pdAddrActive.Load() && d.pdAddrBootCleaned.Load() && !d.pdAddrDirty.Load() {
 		return true
 	}
 
 	rawRows, err := pdAddrDumpFn()
 	if err != nil {
+		d.pdAddrDirty.Store(true)
 		slog.Warn("dhcpv6-pd: address ownership dump failed; skipping PD LAN address reconcile", "err", err)
 		return false
 	}
@@ -647,6 +649,7 @@ func (d *Daemon) reconcileDHCPv6PDAddresses(cfg *config.Config) (converged bool)
 	}
 
 	d.pdAddrActive.Store(len(desired) > 0 || remainingStamped > 0)
+	d.pdAddrDirty.Store(!converged)
 	d.queueDHCPv6PDSnapshotRefresh(cfg, changedNetdevs)
 	return converged
 }

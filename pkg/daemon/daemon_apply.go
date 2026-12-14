@@ -753,7 +753,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *config.Config) (ret
 	// VLAN/bond/bridge links exist and networkd has converged) and BEFORE
 	// applyFRRFull / reconcileRouteLeakSnapshot (so the connected sub-prefix
 	// route exists in the kernel alongside the WPD-5 discard route).
-	d.reconcileDHCPv6PDAddresses(cfg)
+	pdConverged := d.reconcileDHCPv6PDAddresses(cfg)
 
 	// #9947 F-007: apply the FRR managed section (step 3) on the full path
 	// and capture a NON-CONVERGED reload as its own deferred error. A hard
@@ -841,8 +841,14 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *config.Config) (ret
 	// converge PD LAN addresses and FRR WPD-5 discard routes synchronously
 	// within this commit instead of waiting for the 2 s debounced callback.
 	pdCountAfter := d.dhcpPDCount()
-	if pdCountAfter != pdCountBefore || d.pdAddrActive.Load() {
-		d.reconcileDHCPv6PDAddresses(cfg)
+	if pdCountAfter != pdCountBefore || d.pdAddrActive.Load() || !pdConverged {
+		pdConverged = d.reconcileDHCPv6PDAddresses(cfg)
+	}
+	if cfg.Chassis.Cluster == nil && !pdConverged {
+		// #19761: keep standalone RA digest unlatched and arm standalone retry
+		// when full-apply PD LAN address reconciliation did not converge.
+		d.clearStandaloneRAHash()
+		d.nudgeStandaloneRARenew()
 	}
 	if pdCountAfter < pdCountBefore {
 		if postFRRErr := d.applyFRRFull(cfg, commitOverlay); postFRRErr != nil {

@@ -2007,6 +2007,7 @@ type Daemon struct {
 	pdAddrReconcileMu sync.Mutex
 	pdAddrActive      atomic.Bool
 	pdAddrBootCleaned atomic.Bool
+	pdAddrDirty       atomic.Bool // #19761: true while latest reconcileDHCPv6PDAddresses returned converged=false
 	raApplyFn         func([]*config.RAInterfaceConfig) error
 	// raStatusFn supplies live sender source addresses so ownership changes can
 	// silently stop a sender even after its RA config was removed. Nil means

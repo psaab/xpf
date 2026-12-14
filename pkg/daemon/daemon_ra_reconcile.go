@@ -128,7 +128,23 @@ func (d *Daemon) reconcileClusterRAServices(reason string) {
 // The input is cloned before sorting: buildRAConfigs returns fresh configs,
 // but the caller keeps using the slice after this call (ra.Apply already
 // consumed it), and sortRAPrefixes mutates prefix order in place.
+func (d *Daemon) clearStandaloneRAHash() {
+	d.raReconcileMu.Lock()
+	d.lastStandaloneRAHash = ""
+	d.raReconcileMu.Unlock()
+}
+
 func (d *Daemon) syncStandaloneRAHash(desired []*config.RAInterfaceConfig) {
+	// #19761: if DHCPv6-PD LAN address reconciliation has outstanding debt on
+	// this standalone apply, refuse to latch lastStandaloneRAHash (clearing any
+	// stale equal digest) and wake standaloneRARenewLoop so the missing/stale
+	// router address is retried automatically without waiting for another
+	// config commit or PD renewal.
+	if d.pdAddrDirty.Load() {
+		d.clearStandaloneRAHash()
+		d.nudgeStandaloneRARenew()
+		return
+	}
 	cloned := make([]*config.RAInterfaceConfig, 0, len(desired))
 	for _, c := range desired {
 		if c == nil {
@@ -195,16 +211,21 @@ func (d *Daemon) reconcileStandaloneRAServices(reason string) bool {
 		}
 	}
 	newHash := raDesiredHash(desired)
-	if newHash == d.lastStandaloneRAHash && !d.raHasDeadSenders() {
+	pdDirty := d.pdAddrDirty.Load()
+	if newHash == d.lastStandaloneRAHash && !d.raHasDeadSenders() && !pdDirty {
 		return true
 	}
-	// #19359: refresh kernel ValidLft/PreferedLft on PD-derived LAN addresses
-	// when a content-identical standalone PD renewal moves the absolute expiry.
-	// If PD address reconciliation fails transiently, leave lastStandaloneRAHash
-	// unlatched and return false so standaloneRARenewLoop retries on its timer.
+	// #19359/#19761: refresh kernel ValidLft/PreferedLft on PD-derived LAN
+	// addresses when a standalone PD renewal moves the absolute expiry or when
+	// an earlier full apply left PD address debt (pdAddrDirty). If PD address
+	// reconciliation fails transiently, leave lastStandaloneRAHash unlatched
+	// and return false so standaloneRARenewLoop retries on its timer.
 	pdConverged := true
-	if newHash != d.lastStandaloneRAHash {
+	if newHash != d.lastStandaloneRAHash || pdDirty {
 		pdConverged = d.reconcileDHCPv6PDAddresses(cfg)
+	}
+	if newHash == d.lastStandaloneRAHash && !d.raHasDeadSenders() {
+		return pdConverged
 	}
 	if len(desired) == 0 {
 		// No RA desired: withdraw through the applier seam so a test spy
