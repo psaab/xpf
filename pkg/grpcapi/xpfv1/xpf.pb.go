@@ -1818,10 +1818,14 @@ func (x *ShowCompareRequest) GetImpact() bool {
 }
 
 type ShowCompareResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Output        string                 `protobuf:"bytes,1,opt,name=output,proto3" json:"output,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Output string                 `protobuf:"bytes,1,opt,name=output,proto3" json:"output,omitempty"`
+	// #19605: true when the server evaluated ShowCompareRequest.impact
+	// server-side. Older daemons leave this false so a newer CLI fails closed
+	// instead of silently printing a raw unified diff as an impact plan.
+	ImpactComputed bool `protobuf:"varint,2,opt,name=impact_computed,json=impactComputed,proto3" json:"impact_computed,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *ShowCompareResponse) Reset() {
@@ -1859,6 +1863,13 @@ func (x *ShowCompareResponse) GetOutput() string {
 		return x.Output
 	}
 	return ""
+}
+
+func (x *ShowCompareResponse) GetImpactComputed() bool {
+	if x != nil {
+		return x.ImpactComputed
+	}
+	return false
 }
 
 type ShowRollbackRequest struct {
@@ -10893,9 +10904,10 @@ const file_xpf_proto_rawDesc = "" +
 	"rollback_n\x18\x01 \x01(\x05R\trollbackN\x12\x12\n" +
 	"\x04path\x18\x02 \x03(\tR\x04path\x12'\n" +
 	"\x0factive_baseline\x18\x03 \x01(\bR\x0eactiveBaseline\x12\x16\n" +
-	"\x06impact\x18\x04 \x01(\bR\x06impact\"-\n" +
+	"\x06impact\x18\x04 \x01(\bR\x06impact\"V\n" +
 	"\x13ShowCompareResponse\x12\x16\n" +
-	"\x06output\x18\x01 \x01(\tR\x06output\"e\n" +
+	"\x06output\x18\x01 \x01(\tR\x06output\x12'\n" +
+	"\x0fimpact_computed\x18\x02 \x01(\bR\x0eimpactComputed\"e\n" +
 	"\x13ShowRollbackRequest\x12\f\n" +
 	"\x01n\x18\x01 \x01(\x05R\x01n\x12,\n" +
 	"\x06format\x18\x02 \x01(\x0e2\x14.xpf.v1.ConfigFormatR\x06format\x12\x12\n" +

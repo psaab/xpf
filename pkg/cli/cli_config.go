@@ -593,6 +593,9 @@ func (c *CLI) handleConfigShow(args []string) error {
 				if c.snapshotsCaptured15995() {
 					activeTree = c.renderSnapshot15995("active")
 					candTree = c.renderSnapshot15995("candidate")
+					if c.renderNodeIDSet15995 {
+						nodeID = c.renderNodeID15995
+					}
 				} else {
 					_, activeTree, candTree, nodeID, _ = c.store.CompareSnapshotWithNode()
 				}

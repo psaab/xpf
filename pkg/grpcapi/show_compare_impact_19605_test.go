@@ -74,6 +74,9 @@ protocols {
 	if err != nil {
 		t.Fatalf("ShowCompare(Impact, root rotation): %v", err)
 	}
+	if !respRoot.GetImpactComputed() {
+		t.Fatalf("#19605: ShowCompare(Impact=true) returned ImpactComputed=false, want true")
+	}
 	activeTree, candTree := store.CompareTrees()
 	wantRoot := config.RenderImpactPlan(config.PlanConfigImpact(activeTree, candTree))
 	if respRoot.Output != wantRoot {

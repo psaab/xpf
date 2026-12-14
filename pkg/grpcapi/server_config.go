@@ -566,7 +566,10 @@ func (s *Server) ShowCompare(ctx context.Context, req *pb.ShowCompareRequest) (*
 		}
 		if req.Impact {
 			plan := config.PlanConfigImpactAtPathForNode(snaps.Primary, snaps.Other, req.Path, snaps.NodeID)
-			return &pb.ShowCompareResponse{Output: config.RenderImpactPlan(plan)}, nil
+			return &pb.ShowCompareResponse{
+				Output:         config.RenderImpactPlan(plan),
+				ImpactComputed: true,
+			}, nil
 		}
 		hasCandidate := snaps.Other != nil || req.ActiveBaseline
 		return &pb.ShowCompareResponse{Output: configstore.RenderCompareRedacted(snaps.Primary, snaps.Other, req.Path, hasCandidate)}, nil
@@ -581,14 +584,20 @@ func (s *Server) ShowCompare(ctx context.Context, req *pb.ShowCompareRequest) (*
 				return nil, status.Errorf(codes.InvalidArgument, "not in configuration mode")
 			}
 			plan := config.PlanConfigImpactAtPathForNode(cap.Slot, cap.Other, req.Path, cap.NodeID)
-			return &pb.ShowCompareResponse{Output: config.RenderImpactPlan(plan)}, nil
+			return &pb.ShowCompareResponse{
+				Output:         config.RenderImpactPlan(plan),
+				ImpactComputed: true,
+			}, nil
 		}
 		_, active, candidate, nodeID, _ := s.store.CompareSnapshotWithNode()
 		if candidate == nil {
 			return nil, status.Errorf(codes.InvalidArgument, "not in configuration mode")
 		}
 		plan := config.PlanConfigImpactAtPathForNode(active, candidate, req.Path, nodeID)
-		return &pb.ShowCompareResponse{Output: config.RenderImpactPlan(plan)}, nil
+		return &pb.ShowCompareResponse{
+			Output:         config.RenderImpactPlan(plan),
+			ImpactComputed: true,
+		}, nil
 	}
 	// #15657 V45-03: the operational baseline diffs the rollback slot
 	// (0 = active) against ACTIVE — no candidate read, no config mode.

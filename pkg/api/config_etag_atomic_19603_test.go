@@ -147,11 +147,11 @@ system {
 	default:
 	}
 
-	// Also verify gated snapshot capture (restConfigReadSnapshots) serves the
+	// Also verify gated snapshot capture (activeWholeSnap15994) serves the
 	// captured ActiveCfg + Primary ETag rather than re-reading a later active.
-	_, snapTree, _, _ := store.ShowConfigSnapshot("active")
-	snapCfg, snapETag := store.ActiveConfigAndETag()
-	snapHost := snapCfg.System.HostName
+	snaps, _ := srv.activeWholeSnap15994(store.ActiveConfig())
+	snapETag := configstore.ConfigTreeETag(snaps.Primary)
+	snapHost := snaps.ActiveCfg.System.HostName
 	// Mutate live store to the opposite generation.
 	if err := store.Rollback(1); err != nil {
 		t.Fatalf("Rollback(1) for gated check: %v", err)
@@ -161,11 +161,7 @@ system {
 	}
 	req := withRESTConfigReadSnapshots(
 		httptest.NewRequest(http.MethodGet, "/api/v1/config", nil),
-		restConfigReadSnapshots{
-			Primary:   snapTree,
-			ActiveCfg: snapCfg,
-			Present:   true,
-		},
+		snaps,
 	)
 	rec := httptest.NewRecorder()
 	srv.configHandler(rec, req)

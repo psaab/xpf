@@ -180,7 +180,7 @@ func (s *Server) authorizeRPCConfigReadWithContext(ctx context.Context, cfg *con
 		// Fold 3: atomic policy+arms capture; Present distinguishes a
 		// captured absent candidate (Other nil) from no capture.
 		var trees []*config.ConfigTree
-		snaps := configReadSnapshots{Present: true}
+		snaps := configReadSnapshots{Present: true, NodeID: -1}
 		priceCfg := cfg
 		if len(r.GetPath()) == 0 && s.store != nil {
 			// Unscoped: substitute contained+expanded pricing over
@@ -235,7 +235,7 @@ func (s *Server) authorizeRPCConfigReadWithContext(ctx context.Context, cfg *con
 				snaps.Primary, snaps.Other = active, candidate
 			}
 		}
-		if r.GetImpact() {
+		if r.GetImpact() && len(r.GetPath()) > 0 {
 			return snaps, config.AuthorizeExpandedConfigShowPathRendered(priceCfg, class, r.GetPath(), "", snaps.NodeID, trees)
 		}
 		return snaps, config.AuthorizeConfigShowCompareAtPathRendered(priceCfg, class, r.GetPath(), trees)

@@ -556,6 +556,9 @@ func (c *ctl) showCompareImpact(comparePath []string) error {
 	if err != nil {
 		return fmt.Errorf("%w", err)
 	}
+	if !resp.GetImpactComputed() {
+		return fmt.Errorf("daemon does not support server-side compare impact")
+	}
 	fmt.Print(resp.Output)
 	return nil
 }

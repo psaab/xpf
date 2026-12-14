@@ -223,6 +223,8 @@ type CLI struct {
 	// priced path, not a re-read cursor (fold 3 PATH-TOCTOU).
 	renderPath15995        []string
 	renderComparePath15995 []string
+	renderNodeID15995      int
+	renderNodeIDSet15995   bool
 	// renderSlotErr16613 is the rollback slot error captured with the
 	// priced snapshots above (#16613, carried inside RollbackCapture
 	// since #17215): the gates price a nil slot tree as "renders

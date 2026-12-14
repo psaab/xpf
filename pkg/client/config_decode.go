@@ -21,13 +21,26 @@ import (
 // preserves that ingest guard intact: non-secret compiled fields decode into
 // the embedded *config.Config, while populated redacted Secret fields remain
 // zero-valued in Config and are reported explicitly in RedactedSecrets by
-// field path so callers can distinguish redacted-present credentials from
-// unset ones without revealing or ingesting secret material.
+// canonical field path so callers can distinguish redacted-present credentials
+// from unset ones without revealing or ingesting secret material.
+//
+// SNMPv1/v2c communities and trap-groups are serialized by
+// config.SNMPConfig.MarshalJSON as sorted JSON arrays (not maps) so community
+// strings never leak as JSON object keys; those read-only slices are exposed
+// on SNMPCommunities and SNMPTrapGroups with their redacted Name cleared to ""
+// and recorded in RedactedSecrets.
 type ActiveConfig struct {
 	*config.Config
-	// RedactedSecrets lists sorted field paths (for example
-	// "System.RootAuthentication.EncryptedPassword" or
-	// "System.Services.WebManagement.APIAuth.APIKeys[0]") whose wire value was
+	// SNMPCommunities holds the read-only projection of System.SNMP.Communities
+	// emitted as a JSON array by SNMPConfig.MarshalJSON (#19602).
+	SNMPCommunities []*config.SNMPCommunity
+	// SNMPTrapGroups holds the read-only projection of System.SNMP.TrapGroups
+	// emitted as a JSON array by SNMPConfig.MarshalJSON (#19602).
+	SNMPTrapGroups []*config.SNMPTrapGroup
+	// RedactedSecrets lists sorted canonical field paths (for example
+	// "System.RootAuthentication.EncryptedPassword",
+	// "System.Services.WebManagement.APIAuth.APIKeys[0]", or
+	// "System.SNMP.Communities[0].Name") whose wire value was
 	// config.SecretRedacted ("<redacted>").
 	RedactedSecrets []string
 }
@@ -38,7 +51,7 @@ func (a *ActiveConfig) HasRedactedSecrets() bool {
 	return a != nil && len(a.RedactedSecrets) > 0
 }
 
-// IsSecretRedacted reports whether path is listed in RedactedSecrets.
+// IsSecretRedacted reports whether canonical path is listed in RedactedSecrets.
 func (a *ActiveConfig) IsSecretRedacted(path string) bool {
 	if a == nil || len(a.RedactedSecrets) == 0 {
 		return false
@@ -47,7 +60,17 @@ func (a *ActiveConfig) IsSecretRedacted(path string) bool {
 	return idx < len(a.RedactedSecrets) && a.RedactedSecrets[idx] == path
 }
 
-var configSecretType = reflect.TypeOf(config.Secret{})
+var (
+	configSecretType = reflect.TypeOf(config.Secret{})
+	snmpConfigType   = reflect.TypeOf(config.SNMPConfig{})
+)
+
+type activeConfigDecodeState struct {
+	redacted        []string
+	snmpCommunities []*config.SNMPCommunity
+	snmpTrapGroups  []*config.SNMPTrapGroup
+	err             error
+}
 
 func decodeActiveConfig(raw []byte) (*ActiveConfig, error) {
 	trimmed := bytes.TrimSpace(raw)
@@ -62,8 +85,11 @@ func decodeActiveConfig(raw []byte) (*ActiveConfig, error) {
 		return nil, err
 	}
 
-	var redacted []string
-	doc = stripRedactedSecretsForRead(doc, reflect.TypeOf(config.Config{}), "", &redacted)
+	var state activeConfigDecodeState
+	doc = stripRedactedSecretsForRead(doc, reflect.TypeOf(config.Config{}), "", &state)
+	if state.err != nil {
+		return nil, state.err
+	}
 
 	sanitized, err := json.Marshal(doc)
 	if err != nil {
@@ -73,15 +99,17 @@ func decodeActiveConfig(raw []byte) (*ActiveConfig, error) {
 	if err := json.Unmarshal(sanitized, &cfg); err != nil {
 		return nil, err
 	}
-	sort.Strings(redacted)
+	sort.Strings(state.redacted)
 	return &ActiveConfig{
 		Config:          &cfg,
-		RedactedSecrets: redacted,
+		SNMPCommunities: state.snmpCommunities,
+		SNMPTrapGroups:  state.snmpTrapGroups,
+		RedactedSecrets: state.redacted,
 	}, nil
 }
 
-func stripRedactedSecretsForRead(val any, t reflect.Type, path string, redacted *[]string) any {
-	if val == nil || t == nil {
+func stripRedactedSecretsForRead(val any, t reflect.Type, path string, state *activeConfigDecodeState) any {
+	if val == nil || t == nil || state.err != nil {
 		return val
 	}
 	for t.Kind() == reflect.Pointer {
@@ -89,7 +117,7 @@ func stripRedactedSecretsForRead(val any, t reflect.Type, path string, redacted 
 	}
 	if t == configSecretType {
 		if s, ok := val.(string); ok && s == config.SecretRedacted {
-			*redacted = append(*redacted, path)
+			state.redacted = append(state.redacted, path)
 			return ""
 		}
 		return val
@@ -103,15 +131,48 @@ func stripRedactedSecretsForRead(val any, t reflect.Type, path string, redacted 
 		}
 		fields := structJSONFields(t)
 		for k, elem := range m {
-			ft, found := matchStructJSONField(fields, k)
+			spec, found := matchStructJSONField(fields, k)
 			if !found {
 				continue
 			}
-			childPath := k
+			// Always build paths from canonical struct field name (spec.name),
+			// not raw wire key k, so case-folded JSON keys still resolve to
+			// deterministic RedactedSecrets paths.
+			childPath := spec.name
 			if path != "" {
-				childPath = path + "." + k
+				childPath = path + "." + spec.name
 			}
-			m[k] = stripRedactedSecretsForRead(elem, ft, childPath, redacted)
+			// SNMPConfig.MarshalJSON serializes Communities and TrapGroups maps
+			// as sorted JSON arrays with redacted Name so secret community
+			// strings never leak as map keys (#2053/#16728). Project those
+			// arrays onto ActiveConfig and remove the array keys before
+			// unmarshaling into config.Config's map fields.
+			if t == snmpConfigType {
+				if arr, isArr := elem.([]any); isArr {
+					switch spec.name {
+					case "Communities":
+						stripRedactedNameInSlice(arr, childPath, state)
+						if err := decodeJSONSlice(arr, &state.snmpCommunities); err != nil {
+							state.err = fmt.Errorf("decode %s: %w", childPath, err)
+							return m
+						}
+						delete(m, k)
+						continue
+					case "TrapGroups":
+						stripRedactedNameInSlice(arr, childPath, state)
+						if err := decodeJSONSlice(arr, &state.snmpTrapGroups); err != nil {
+							state.err = fmt.Errorf("decode %s: %w", childPath, err)
+							return m
+						}
+						delete(m, k)
+						continue
+					}
+				}
+			}
+			m[k] = stripRedactedSecretsForRead(elem, spec.typ, childPath, state)
+			if state.err != nil {
+				return m
+			}
 		}
 		return m
 	case reflect.Slice, reflect.Array:
@@ -121,7 +182,10 @@ func stripRedactedSecretsForRead(val any, t reflect.Type, path string, redacted 
 		}
 		elemType := t.Elem()
 		for i, elem := range arr {
-			arr[i] = stripRedactedSecretsForRead(elem, elemType, fmt.Sprintf("%s[%d]", path, i), redacted)
+			arr[i] = stripRedactedSecretsForRead(elem, elemType, fmt.Sprintf("%s[%d]", path, i), state)
+			if state.err != nil {
+				return arr
+			}
 		}
 		return arr
 	case reflect.Map:
@@ -131,12 +195,40 @@ func stripRedactedSecretsForRead(val any, t reflect.Type, path string, redacted 
 		}
 		elemType := t.Elem()
 		for k, elem := range m {
-			m[k] = stripRedactedSecretsForRead(elem, elemType, fmt.Sprintf("%s[%s]", path, k), redacted)
+			m[k] = stripRedactedSecretsForRead(elem, elemType, fmt.Sprintf("%s[%s]", path, k), state)
+			if state.err != nil {
+				return m
+			}
 		}
 		return m
 	default:
 		return val
 	}
+}
+
+func stripRedactedNameInSlice(arr []any, basePath string, state *activeConfigDecodeState) {
+	for i, item := range arr {
+		obj, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		for k, v := range obj {
+			if strings.EqualFold(k, "Name") {
+				if s, ok := v.(string); ok && s == config.SecretRedacted {
+					state.redacted = append(state.redacted, fmt.Sprintf("%s[%d].Name", basePath, i))
+					obj[k] = ""
+				}
+			}
+		}
+	}
+}
+
+func decodeJSONSlice(arr []any, dst any) error {
+	raw, err := json.Marshal(arr)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, dst)
 }
 
 type jsonFieldSpec struct {
@@ -178,16 +270,16 @@ func collectStructJSONFields(t reflect.Type, out *[]jsonFieldSpec) {
 	}
 }
 
-func matchStructJSONField(fields []jsonFieldSpec, key string) (reflect.Type, bool) {
+func matchStructJSONField(fields []jsonFieldSpec, key string) (jsonFieldSpec, bool) {
 	for _, f := range fields {
 		if f.name == key {
-			return f.typ, true
+			return f, true
 		}
 	}
 	for _, f := range fields {
 		if strings.EqualFold(f.name, key) {
-			return f.typ, true
+			return f, true
 		}
 	}
-	return nil, false
+	return jsonFieldSpec{}, false
 }

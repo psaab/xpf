@@ -88,7 +88,7 @@ func (c *CLI) checkConfigShowRegex(args []string) error {
 					}
 					nodeID = nid
 					trees = []*config.ConfigTree{active, candidate}
-					c.setCompareSnapshots15995(active, candidate)
+					c.setCompareSnapshots15995(active, candidate, nodeID)
 				}
 			}
 			// Fold 3 PATH-TOCTOU: carry the priced compare path.
@@ -539,14 +539,17 @@ func (c *CLI) setRenderSnapshots15995(slotOrActive, other *config.ConfigTree) {
 	c.renderSnapshots15995["other"] = other
 }
 
-// setCompareSnapshots15995 records both candidate-compare arms (same
-// presence contract as setRenderSnapshots15995).
-func (c *CLI) setCompareSnapshots15995(active, candidate *config.ConfigTree) {
+// setCompareSnapshots15995 records both candidate-compare arms and the
+// atomically captured cluster nodeID (same presence contract as
+// setRenderSnapshots15995).
+func (c *CLI) setCompareSnapshots15995(active, candidate *config.ConfigTree, nodeID int) {
 	if c.renderSnapshots15995 == nil {
 		c.renderSnapshots15995 = map[string]*config.ConfigTree{}
 	}
 	c.renderSnapshots15995["active"] = active
 	c.renderSnapshots15995["candidate"] = candidate
+	c.renderNodeID15995 = nodeID
+	c.renderNodeIDSet15995 = true
 }
 
 // setCandidateSnapshot15995 records the priced candidate tree for a
@@ -568,6 +571,8 @@ func (c *CLI) setCandidateSnapshot15995(candidate *config.ConfigTree) {
 // frame (or a direct gate call) clears a previous slot error.
 func (c *CLI) setRenderSnapshots16613(cap configstore.RollbackCapture) {
 	c.setRenderSnapshots15995(cap.Slot, cap.Other)
+	c.renderNodeID15995 = cap.NodeID
+	c.renderNodeIDSet15995 = true
 	c.renderSlotErr16613 = cap.Err
 }
 

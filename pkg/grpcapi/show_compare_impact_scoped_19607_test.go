@@ -194,3 +194,31 @@ apply-groups "${node}";
 		t.Fatalf("#19606/#19607: remote node1 scoped impact raised false alarm for node0-only edit:\n%s", respNode0.Output)
 	}
 }
+
+// #19607: unscoped ShowCompare{Impact: true, Path: nil} when s.store == nil
+// must fail closed for a restricted login class (never short-circuiting through
+// AuthorizeExpandedConfigShowPathRendered with empty path).
+func TestShowCompareImpactUnscopedNilStoreFailsClosed_19607(t *testing.T) {
+	tree, errs := config.NewParser(`
+system {
+    login {
+        class restricted-ops {
+            permissions [ view configure ];
+            deny-configuration "^system";
+        }
+    }
+}
+`).Parse()
+	if len(errs) > 0 {
+		t.Fatalf("Parse: %v", errs)
+	}
+	cfg, err := config.CompileConfig(tree)
+	if err != nil {
+		t.Fatalf("CompileConfig: %v", err)
+	}
+	srv := &Server{store: nil}
+	req := &pb.ShowCompareRequest{Impact: true}
+	if _, err := srv.authorizeRPCConfigRead(cfg, "restricted-ops", "/"+serviceName+"/ShowCompare", req); err == nil {
+		t.Fatal("#19607: unscoped ShowCompare{Impact:true} with nil store allowed restricted class, want fail-closed denial")
+	}
+}

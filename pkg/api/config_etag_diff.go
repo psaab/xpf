@@ -138,18 +138,24 @@ func (s *Server) configDiffGetHandler(w http.ResponseWriter, r *http.Request) {
 			diffText = configstore.RenderCompareRedacted(base, target, nil, true)
 		}
 	} else {
-		nodeID = s.store.NodeID()
 		if rollbackN > 0 {
-			var err error
-			diffText, err = s.store.ShowCompareRollbackRedacted(rollbackN)
-			if err != nil {
-				writeError(w, http.StatusBadRequest, err.Error())
+			cap := s.store.CaptureRollback(rollbackN, false)
+			if cap.Err != nil {
+				writeError(w, http.StatusBadRequest, cap.Err.Error())
 				return
 			}
-			base, target = s.store.RollbackCompareTrees(rollbackN, false)
+			if cap.Other == nil {
+				writeError(w, http.StatusBadRequest, "not in configuration mode")
+				return
+			}
+			base, target = cap.Slot, cap.Other
+			nodeID = cap.NodeID
+			diffText = configstore.RenderCompareRedacted(base, target, nil, true)
 		} else {
-			diffText = s.store.ShowCompareRedacted()
-			base, target = s.store.CompareTrees()
+			_, base, target, nodeID, _ = s.store.CompareSnapshotWithNode()
+			if target != nil {
+				diffText = configstore.RenderCompareRedacted(base, target, nil, true)
+			}
 		}
 	}
 
@@ -205,7 +211,7 @@ func (s *Server) configDiffPostHandler(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, fmt.Sprintf("candidate parse error: %s", strings.Join(msgs, "; ")))
 				return
 			}
-			base, _ = s.store.CompareTrees()
+			_, base, nodeID, _ = s.store.ShowConfigSnapshot("active")
 			target = parsed
 		}
 		if err := config.SchemaValidate(target); err != nil {
@@ -228,16 +234,23 @@ func (s *Server) configDiffPostHandler(w http.ResponseWriter, r *http.Request) {
 			diffText = configstore.RenderCompareRedacted(base, target, nil, true)
 		}
 	} else if req.Rollback > 0 {
-		var err error
-		diffText, err = s.store.ShowCompareRollbackRedacted(req.Rollback)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+		cap := s.store.CaptureRollback(req.Rollback, false)
+		if cap.Err != nil {
+			writeError(w, http.StatusBadRequest, cap.Err.Error())
 			return
 		}
-		base, target = s.store.RollbackCompareTrees(req.Rollback, false)
+		if cap.Other == nil {
+			writeError(w, http.StatusBadRequest, "not in configuration mode")
+			return
+		}
+		base, target = cap.Slot, cap.Other
+		nodeID = cap.NodeID
+		diffText = configstore.RenderCompareRedacted(base, target, nil, true)
 	} else {
-		diffText = s.store.ShowCompareRedacted()
-		base, target = s.store.CompareTrees()
+		_, base, target, nodeID, _ = s.store.CompareSnapshotWithNode()
+		if target != nil {
+			diffText = configstore.RenderCompareRedacted(base, target, nil, true)
+		}
 	}
 
 	if target == nil {

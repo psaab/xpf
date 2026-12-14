@@ -14,11 +14,12 @@ import (
 
 type impactRecorderClient struct {
 	pb.BpfrxServiceClient
-	compareCalls   []*pb.ShowCompareRequest
-	showConfigRuns int
-	commitCheckRun int
-	globalOutput   string
-	scopedOutput   string
+	compareCalls    []*pb.ShowCompareRequest
+	showConfigRuns  int
+	commitCheckRun  int
+	globalOutput    string
+	scopedOutput    string
+	legacyNoSupport bool
 }
 
 func (f *impactRecorderClient) ShowConfig(_ context.Context, _ *pb.ShowConfigRequest, _ ...grpc.CallOption) (*pb.ShowConfigResponse, error) {
@@ -28,10 +29,13 @@ func (f *impactRecorderClient) ShowConfig(_ context.Context, _ *pb.ShowConfigReq
 
 func (f *impactRecorderClient) ShowCompare(_ context.Context, in *pb.ShowCompareRequest, _ ...grpc.CallOption) (*pb.ShowCompareResponse, error) {
 	f.compareCalls = append(f.compareCalls, in)
-	if len(in.GetPath()) > 0 {
-		return &pb.ShowCompareResponse{Output: f.scopedOutput}, nil
+	if f.legacyNoSupport {
+		return &pb.ShowCompareResponse{Output: "--- active\n+++ candidate\n"}, nil
 	}
-	return &pb.ShowCompareResponse{Output: f.globalOutput}, nil
+	if len(in.GetPath()) > 0 {
+		return &pb.ShowCompareResponse{Output: f.scopedOutput, ImpactComputed: true}, nil
+	}
+	return &pb.ShowCompareResponse{Output: f.globalOutput, ImpactComputed: true}, nil
 }
 
 func (f *impactRecorderClient) CommitCheck(_ context.Context, _ *pb.CommitCheckRequest, _ ...grpc.CallOption) (*pb.CommitCheckResponse, error) {
@@ -114,5 +118,20 @@ func TestShowCompareImpactAndCommitCheckImpactRemote19589(t *testing.T) {
 		if !strings.Contains(checkOut, "port mtu changed") || !strings.Contains(checkOut, "configuration check succeeds") {
 			t.Fatalf("unexpected commit check %s output:\n%s", arg, checkOut)
 		}
+	}
+
+	// 4. Rolling-upgrade safety (#19605): an older daemon that ignores
+	// ShowCompareRequest.impact leaves ImpactComputed=false and returns a raw
+	// unified diff; the CLI must fail closed instead of printing it as impact.
+	fake.legacyNoSupport = true
+	var legacyErr error
+	legacyOut := captureRemoteStdout(t, func() {
+		legacyErr = c.handleConfigShow([]string{"|", "compare", "impact"}, nil)
+	})
+	if legacyErr == nil || !strings.Contains(legacyErr.Error(), "daemon does not support server-side compare impact") {
+		t.Fatalf("#19605 rolling-upgrade: err = %v, want unsupported server-side compare impact error", legacyErr)
+	}
+	if strings.Contains(legacyOut, "+++ candidate") {
+		t.Fatalf("#19605 rolling-upgrade: CLI printed raw unified diff on unsupported daemon:\n%s", legacyOut)
 	}
 }

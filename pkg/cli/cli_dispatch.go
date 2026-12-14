@@ -114,11 +114,13 @@ func (c *CLI) dispatch(line string) error {
 	// that frame prices and clears its own snapshots.)
 	c.renderSnapshots15995 = nil
 	c.renderPath15995, c.renderComparePath15995 = nil, nil
+	c.renderNodeID15995, c.renderNodeIDSet15995 = -1, false
 	c.renderSlotErr16613 = nil
 	c.renderActiveCfg, c.renderActiveCfgSet = nil, false
 	defer func() {
 		c.renderSnapshots15995 = nil
 		c.renderPath15995, c.renderComparePath15995 = nil, nil
+		c.renderNodeID15995, c.renderNodeIDSet15995 = -1, false
 		c.renderSlotErr16613 = nil
 		c.renderActiveCfg, c.renderActiveCfgSet = nil, false
 	}()

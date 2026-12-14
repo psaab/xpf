@@ -173,7 +173,13 @@ message ShowCompareRequest {
   // node before path scoping) and return only the rendered impact summary.
   bool impact = 4;
 }
-message ShowCompareResponse { string output = 1; }
+message ShowCompareResponse {
+  string output = 1;
+  // #19605: true when the server evaluated ShowCompareRequest.impact
+  // server-side. Older daemons leave this false so a newer CLI fails closed
+  // instead of silently printing a raw unified diff as an impact plan.
+  bool impact_computed = 2;
+}
 
 message ShowRollbackRequest {
   int32 n = 1; // 0 = active configuration, 1..N = history slots (#15657)
