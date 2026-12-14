@@ -279,3 +279,54 @@ func TestLoopbackSessionKeepsReceiverAliveAndUnblocksOnEarlyExit(t *testing.T) {
 		}
 	})
 }
+
+func TestLoopbackReportReconcilesTailAndAbsentFlowLoss(t *testing.T) {
+	t.Run("tail_drop_reported_in_loopback_report", func(t *testing.T) {
+		mem := trafficgen.NewMemBackend(64, trafficgen.FaultInjector{DropEvery: 10})
+		defer mem.Close()
+
+		gen := trafficgen.NewGenerator(trafficgen.GenConfig{
+			PacketSize: 64,
+			Flows:      1,
+			Batch:      10,
+			MaxPackets: 10,
+		}, mem)
+		sink := trafficgen.NewSink(mem)
+
+		if _, err := runLoopbackSession(context.Background(), gen, sink, 0, 40*time.Millisecond); err != nil {
+			t.Fatalf("runLoopbackSession: %v", err)
+		}
+		rep := buildLoopbackSinkReport("mem", sink, gen.Sent())
+		if rep.ValidPackets != 9 {
+			t.Fatalf("valid=%d want 9", rep.ValidPackets)
+		}
+		if rep.Loss != 1 || rep.LossPct != 10.0 {
+			t.Fatalf("reconciled loss=(%d, %.4f%%) want (1, 10.0000%%)", rep.Loss, rep.LossPct)
+		}
+	})
+
+	t.Run("absent_flow_reported_in_loopback_report", func(t *testing.T) {
+		// Drop every even frame -> flow 1 (odd idx 1,3,5,...) is completely absent.
+		mem := trafficgen.NewMemBackend(64, trafficgen.FaultInjector{DropEvery: 2})
+		defer mem.Close()
+
+		gen := trafficgen.NewGenerator(trafficgen.GenConfig{
+			PacketSize: 64,
+			Flows:      2,
+			Batch:      16,
+			MaxPackets: 20,
+		}, mem)
+		sink := trafficgen.NewSink(mem)
+
+		if _, err := runLoopbackSession(context.Background(), gen, sink, 0, 40*time.Millisecond); err != nil {
+			t.Fatalf("runLoopbackSession: %v", err)
+		}
+		rep := buildLoopbackSinkReport("mem", sink, gen.Sent())
+		if rep.FlowsSeen != 1 || rep.ValidPackets != 10 {
+			t.Fatalf("flowsSeen=%d valid=%d want 1, 10", rep.FlowsSeen, rep.ValidPackets)
+		}
+		if rep.Loss != 10 || rep.LossPct != 50.0 {
+			t.Fatalf("reconciled loss=(%d, %.4f%%) want (10, 50.0000%%)", rep.Loss, rep.LossPct)
+		}
+	})
+}

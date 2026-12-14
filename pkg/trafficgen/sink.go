@@ -202,3 +202,32 @@ func (s *Sink) LossPct() float64 {
 	}
 	return 100.0 * float64(l) / float64(unique+l)
 }
+
+// ReconcileLoss returns reconciled packet loss and loss percentage for a paired
+// run where the generator transmitted sent frames. It accounts for missing tail
+// frames and wholly absent flows without double-counting interior sequence gaps
+// or duplicates. Corrupted frames are not valid deliveries and therefore count
+// toward reconciled loss (consistent with interior sequence-gap accounting and
+// separate from the Corrupt diagnostic counter).
+func (s *Sink) ReconcileLoss(sent uint64) (uint64, float64) {
+	v := s.Valid()
+	d := s.Dup()
+	unique := uint64(0)
+	if v > d {
+		unique = v - d
+	}
+	loss := s.Loss()
+	if sent > unique {
+		if missing := sent - unique; missing > loss {
+			loss = missing
+		}
+	}
+	denom := unique + loss
+	if sent > denom {
+		denom = sent
+	}
+	if denom == 0 {
+		return 0, 0
+	}
+	return loss, 100.0 * float64(loss) / float64(denom)
+}

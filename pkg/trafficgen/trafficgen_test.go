@@ -628,3 +628,81 @@ func TestLowRatePacingNotSuppressedByLargeBatch(t *testing.T) {
 		}
 	})
 }
+
+func TestSinkReconcileLossTailAndAbsentFlow(t *testing.T) {
+	t.Run("missing_final_packet", func(t *testing.T) {
+		mem := NewMemBackend(64, FaultInjector{DropEvery: 10})
+		sink := runFaultCase(t, mem, 10)
+		// Standalone sink sees 0 interior gaps because only packet 10 (tail) dropped.
+		if sink.Loss() != 0 {
+			t.Fatalf("raw sink.Loss=%d want 0 for pure tail drop", sink.Loss())
+		}
+		loss, lossPct := sink.ReconcileLoss(10)
+		if loss != 1 || lossPct != 10.0 {
+			t.Fatalf("ReconcileLoss=(%d, %.4f%%) want (1, 10.0000%%)", loss, lossPct)
+		}
+	})
+
+	t.Run("interior_plus_tail_no_double_count", func(t *testing.T) {
+		mem := NewMemBackend(512, FaultInjector{DropEvery: 10})
+		sink := runFaultCase(t, mem, 100)
+		if sink.Loss() != 9 {
+			t.Fatalf("raw sink.Loss=%d want 9", sink.Loss())
+		}
+		loss, lossPct := sink.ReconcileLoss(100)
+		if loss != 10 || lossPct != 10.0 {
+			t.Fatalf("ReconcileLoss=(%d, %.4f%%) want (10, 10.0000%%)", loss, lossPct)
+		}
+	})
+
+	t.Run("wholly_absent_flow", func(t *testing.T) {
+		sink := NewSink(nil)
+		tmpl := buildTemplateV4(ProtoUDP, 64, [6]byte{}, [6]byte{}, 0x0a000002, 64, 1234, 5201, 0)
+		buf := make([]byte, len(tmpl))
+		// Generator sent 20 frames across flows 0 and 1 (10 each); deliver only flow 0.
+		for seq := uint32(0); seq < 10; seq++ {
+			stampPacketV4(buf, tmpl, 0, seq, 0x0a000001, 0x0a000002, 1234, 0, true)
+			sink.HandleFrame(buf, 0)
+		}
+		if sink.Loss() != 0 || sink.FlowsSeen() != 1 {
+			t.Fatalf("raw sink loss=%d flows=%d want 0, 1", sink.Loss(), sink.FlowsSeen())
+		}
+		loss, lossPct := sink.ReconcileLoss(20)
+		if loss != 10 || lossPct != 50.0 {
+			t.Fatalf("ReconcileLoss=(%d, %.4f%%) want (10, 50.0000%%)", loss, lossPct)
+		}
+	})
+
+	t.Run("duplicates_do_not_mask_tail_loss", func(t *testing.T) {
+		sink := NewSink(nil)
+		tmpl := buildTemplateV4(ProtoUDP, 64, [6]byte{}, [6]byte{}, 0x0a000002, 64, 1234, 5201, 0)
+		buf := make([]byte, len(tmpl))
+		// Sent 10 unique frames (seq 0..9); deliver 0..8 plus a duplicate of 0 (tail 9 dropped).
+		for seq := uint32(0); seq < 9; seq++ {
+			stampPacketV4(buf, tmpl, 0, seq, 0x0a000001, 0x0a000002, 1234, 0, true)
+			sink.HandleFrame(buf, 0)
+		}
+		stampPacketV4(buf, tmpl, 0, 0, 0x0a000001, 0x0a000002, 1234, 0, true)
+		sink.HandleFrame(buf, 0)
+
+		if sink.Valid() != 10 || sink.Dup() != 1 {
+			t.Fatalf("valid=%d dup=%d want 10, 1", sink.Valid(), sink.Dup())
+		}
+		loss, lossPct := sink.ReconcileLoss(10)
+		if loss != 1 || lossPct != 10.0 {
+			t.Fatalf("ReconcileLoss=(%d, %.4f%%) want (1, 10.0000%%)", loss, lossPct)
+		}
+	})
+
+	t.Run("corrupted_tail_counted_consistently", func(t *testing.T) {
+		mem := NewMemBackend(128, FaultInjector{CorruptEvery: 4})
+		sink := runFaultCase(t, mem, 40)
+		if sink.Corrupt() != 10 {
+			t.Fatalf("corrupt=%d want 10", sink.Corrupt())
+		}
+		loss, lossPct := sink.ReconcileLoss(40)
+		if loss != 10 || lossPct != 25.0 {
+			t.Fatalf("ReconcileLoss=(%d, %.4f%%) want (10, 25.0000%%)", loss, lossPct)
+		}
+	})
+}

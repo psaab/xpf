@@ -392,7 +392,7 @@ func runLoopback(ctx context.Context, args []string, stdout io.Writer) error {
 			AchievedPps:    float64(gen.Sent()) / secs,
 			AchievedBps:    float64(gen.Bytes()*8) / secs,
 		},
-		Sink: buildSinkReport(*backend, sink),
+		Sink: buildLoopbackSinkReport(*backend, sink, gen.Sent()),
 	}
 	return emitOutput(stdout, *jsonOut, rep, fmt.Sprintf(
 		"loopback(%s) sent=%d valid=%d loss=%d corrupt=%d foreign=%d p50=%v p99=%v p999=%v\n",
@@ -468,6 +468,12 @@ func runLoopbackSession(
 			gen.Sent(), sink.Received())
 	}
 	return secs, nil
+}
+
+func buildLoopbackSinkReport(backend string, sink *trafficgen.Sink, sent uint64) sinkReport {
+	rep := buildSinkReport(backend, sink)
+	rep.Loss, rep.LossPct = sink.ReconcileLoss(sent)
+	return rep
 }
 
 func buildSinkReport(backend string, sink *trafficgen.Sink) sinkReport {
