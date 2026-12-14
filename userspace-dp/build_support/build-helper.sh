@@ -111,17 +111,24 @@ host_em = int(host_em_s)
 with open(path, "rb") as f:
     data = f.read()
 
-if len(data) < 20 or data[:4] != b"\x7fELF":
-    sys.stderr.write(f"not an ELF binary: {path}\n")
+if len(data) < 64 or data[:4] != b"\x7fELF":
+    sys.stderr.write(f"not a 64-bit ELF binary: {path}\n")
     sys.exit(2)
 
 ei_class, ei_data = data[4], data[5]
-if ei_class not in (1, 2) or ei_data not in (1, 2):
-    sys.stderr.write(f"unsupported ELF header (class={ei_class}, data={ei_data}): {path}\n")
+if ei_class != 2 or ei_data != 1:
+    sys.stderr.write(
+        f"unsupported ELF format (class={ei_class}, data={ei_data}; expected ELF64 little-endian): {path}\n"
+    )
     sys.exit(2)
 
-endian = "<" if ei_data == 1 else ">"
-got_em = struct.unpack(endian + "H", data[18:20])[0]
+e_type, got_em = struct.unpack_from("<HH", data, 16)
+if e_type not in (2, 3):
+    sys.stderr.write(
+        f"unsupported ELF e_type={e_type} for {path} (expected ET_EXEC=2 or ET_DYN=3)\n"
+    )
+    sys.exit(2)
+
 if got_em != expected_em:
     sys.stderr.write(
         f"ELF e_machine mismatch for {path}: got {got_em}, expected {expected_em}\n"
@@ -130,30 +137,49 @@ if got_em != expected_em:
 
 if got_em != host_em:
     # Foreign-arch cross binary: verify embedded marker + source stamp in
-    # SHF_ALLOC SHT_PROGBITS sections (or full binary if section headers are
-    # stripped) without executing the binary.
+    # SHF_ALLOC SHT_PROGBITS sections (or PT_LOAD segments when section headers
+    # are stripped) without executing the binary; fail closed on malformed tables.
     marker = b"xpf-userspace-dp source-stamp="
     stamp_bytes = expected_stamp.encode("ascii")
-    haystack = data
-    if ei_class == 2 and len(data) >= 64:
-        e_shoff = struct.unpack(endian + "Q", data[40:48])[0]
-        e_shentsize, e_shnum = struct.unpack(endian + "HH", data[58:62])
-        if (
-            e_shoff
-            and e_shentsize >= 64
-            and e_shnum > 0
-            and e_shoff + e_shentsize * e_shnum <= len(data)
-        ):
-            chunks = []
-            for i in range(e_shnum):
-                off = e_shoff + i * e_shentsize
-                sh_type, sh_flags, _, sh_offset, sh_size = struct.unpack(
-                    endian + "IQQQQ", data[off + 4 : off + 40]
-                )
-                if sh_type == 1 and (sh_flags & 2) and sh_offset + sh_size <= len(data):
-                    chunks.append(data[sh_offset : sh_offset + sh_size])
-            if chunks:
-                haystack = b"\x00".join(chunks)
+    e_phoff, e_shoff = struct.unpack_from("<QQ", data, 32)
+    e_phentsize, e_phnum, e_shentsize, e_shnum = struct.unpack_from("<HHHH", data, 54)
+    chunks = []
+    if e_shoff != 0:
+        if e_shentsize < 64 or e_shoff + e_shentsize > len(data):
+            sys.stderr.write(f"truncated or malformed ELF section header table in {path}\n")
+            sys.exit(2)
+        if e_shnum == 0:
+            # Extended ELF section count lives in section header 0's sh_size.
+            e_shnum = struct.unpack_from("<Q", data, e_shoff + 32)[0]
+        if e_shnum == 0 or e_shoff + e_shentsize * e_shnum > len(data):
+            sys.stderr.write(f"out-of-bounds ELF section header table in {path}\n")
+            sys.exit(2)
+        for i in range(e_shnum):
+            off = e_shoff + i * e_shentsize
+            sh_type, sh_flags, _, sh_offset, sh_size = struct.unpack_from(
+                "<IQQQQ", data, off + 4
+            )
+            if sh_type == 1 and (sh_flags & 2):
+                if sh_offset + sh_size > len(data):
+                    sys.stderr.write(f"out-of-bounds ELF PROGBITS section {i} in {path}\n")
+                    sys.exit(2)
+                chunks.append(data[sh_offset : sh_offset + sh_size])
+    elif e_phoff != 0:
+        if e_phentsize < 56 or e_phnum == 0 or e_phoff + e_phentsize * e_phnum > len(data):
+            sys.stderr.write(f"truncated or malformed ELF program header table in {path}\n")
+            sys.exit(2)
+        for i in range(e_phnum):
+            off = e_phoff + i * e_phentsize
+            p_type, _, p_offset, _, _, p_filesz = struct.unpack_from("<IIQQQQ", data, off)
+            if p_type == 1:
+                if p_offset + p_filesz > len(data):
+                    sys.stderr.write(f"out-of-bounds ELF PT_LOAD segment {i} in {path}\n")
+                    sys.exit(2)
+                chunks.append(data[p_offset : p_offset + p_filesz])
+    if not chunks:
+        sys.stderr.write(f"foreign ELF {path} contains no readable PROGBITS/PT_LOAD payload\n")
+        sys.exit(2)
+    haystack = b"\x00".join(chunks)
     if marker not in haystack:
         sys.stderr.write(
             f"foreign ELF {path} missing embedded xpf-userspace-dp version marker\n"
@@ -219,12 +245,17 @@ mkdir -p "$out_dir"
 
 build_target=${CARGO_BUILD_TARGET:-}
 validate_build_target "$build_target"
+# Validate target/DEB_HOST_ARCH parity BEFORE compiling (including catching
+# cross DEB_HOST_ARCH with empty CARGO_BUILD_TARGET).
+expected_build_em=$(resolve_expected_elf_machine)
+host_build_em=$(elf_machine_for_uname "$(uname -m)")
 if [ -n "$build_target" ]; then
-    # Verify target arch agrees with DEB_HOST_ARCH (if set) before compiling.
-    resolve_expected_elf_machine >/dev/null
     artifact_dir="$target_dir/$build_target/release"
     owner_file="$target_dir/.xpf-userspace-dp-owner.$build_target"
 else
+    if [ "$expected_build_em" != "$host_build_em" ]; then
+        fail "DEB_HOST_ARCH='${DEB_HOST_ARCH:-}' (e_machine=$expected_build_em) disagrees with native host (e_machine=$host_build_em) while CARGO_BUILD_TARGET is unset"
+    fi
     artifact_dir="$target_dir/release"
     owner_file="$target_dir/.xpf-userspace-dp-owner"
 fi

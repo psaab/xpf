@@ -696,37 +696,58 @@ EOF
 		bad "8b foreign-target build-helper.sh failed: $(cat "$WORK/c8b.log")"
 	fi
 
-	# 8c: Stale native binary with matching stamp MUST be refused by --verify under
+	# 8c: Real runnable native binary with matching stamp MUST pass native --verify
+	# (positive control) and MUST be refused with "ELF e_machine mismatch" under
 	# CARGO_BUILD_TARGET=<foreign> or DEB_HOST_ARCH=<foreign>.
-	if CARGO_BUILD_TARGET="$foreign_triple" \
-		sh "$wtA/userspace-dp/build_support/build-helper.sh" --verify "$t8b/release/xpf-userspace-dp" >/dev/null 2>&1; then
-		bad "8c1 --verify accepted native binary under CARGO_BUILD_TARGET=$foreign_triple"
-	elif DEB_HOST_ARCH="$foreign_deb" \
-		sh "$wtA/userspace-dp/build_support/build-helper.sh" --verify "$t8b/release/xpf-userspace-dp" >/dev/null 2>&1; then
-		bad "8c2 --verify accepted native binary under DEB_HOST_ARCH=$foreign_deb"
+	local native_real_bin="$wtA/xpf-userspace-dp"
+	if [[ -x "$native_real_bin" ]]; then
+		if ! sh "$wtA/userspace-dp/build_support/build-helper.sh" --verify "$native_real_bin" >"$WORK/c8c-pos.log" 2>&1; then
+			bad "8c0 positive control: native --verify rejected real native binary: $(cat "$WORK/c8c-pos.log")"
+		elif CARGO_BUILD_TARGET="$foreign_triple" \
+			sh "$wtA/userspace-dp/build_support/build-helper.sh" --verify "$native_real_bin" >"$WORK/c8c1.log" 2>&1; then
+			bad "8c1 --verify accepted real native binary under CARGO_BUILD_TARGET=$foreign_triple"
+		elif ! grep -q 'ELF e_machine mismatch' "$WORK/c8c1.log"; then
+			bad "8c1 --verify failed without expected 'ELF e_machine mismatch' diagnostic: $(cat "$WORK/c8c1.log")"
+		elif DEB_HOST_ARCH="$foreign_deb" \
+			sh "$wtA/userspace-dp/build_support/build-helper.sh" --verify "$native_real_bin" >"$WORK/c8c2.log" 2>&1; then
+			bad "8c2 --verify accepted real native binary under DEB_HOST_ARCH=$foreign_deb"
+		elif ! grep -q 'ELF e_machine mismatch' "$WORK/c8c2.log"; then
+			bad "8c2 --verify failed without expected 'ELF e_machine mismatch' diagnostic: $(cat "$WORK/c8c2.log")"
+		else
+			ok "8c real native binary passes native --verify and fails with 'ELF e_machine mismatch' under foreign CARGO_BUILD_TARGET and DEB_HOST_ARCH"
+		fi
 	else
-		ok "8c --verify refuses same-stamp native binary when foreign CARGO_BUILD_TARGET or DEB_HOST_ARCH is set"
+		echo "SKIP: 8c (real native binary from 8a unavailable)"
 	fi
 
-	# 8d: Foreign ELF with wrong source-stamp MUST be refused by --verify.
+	# 8d: Foreign ELF with wrong source-stamp MUST be refused with exact diagnostic.
 	make_synthetic_elf "$WORK/c8d-bad-foreign" "$foreign_em" "$stampB"
 	if CARGO_BUILD_TARGET="$foreign_triple" \
-		sh "$wtA/userspace-dp/build_support/build-helper.sh" --verify "$WORK/c8d-bad-foreign" >/dev/null 2>&1; then
+		sh "$wtA/userspace-dp/build_support/build-helper.sh" --verify "$WORK/c8d-bad-foreign" >"$WORK/c8d.log" 2>&1; then
 		bad "8d --verify accepted foreign ELF with wrong source-stamp"
+	elif grep -q 'missing expected source-stamp' "$WORK/c8d.log"; then
+		ok "8d --verify refuses foreign ELF with 'missing expected source-stamp'"
 	else
-		ok "8d --verify refuses foreign ELF with mismatched source-stamp"
+		bad "8d --verify failed for unexpected reason: $(cat "$WORK/c8d.log")"
 	fi
 
-	# 8e: Missing target-qualified artifact MUST FAIL and NEVER fall back to $target_dir/release/.
+	# 8e: Missing target-qualified artifact MUST FAIL with exact diagnostic and NEVER
+	# fall back to a seeded real runnable native binary in $target_dir/release/.
 	local t8e="$WORK/c8e-target"
 	mkdir -p "$t8e/release"
-	make_synthetic_elf "$t8e/release/xpf-userspace-dp" "$native_em" "$stampA"
+	if [[ -x "$native_real_bin" ]]; then
+		cp "$native_real_bin" "$t8e/release/xpf-userspace-dp"
+	else
+		make_synthetic_elf "$t8e/release/xpf-userspace-dp" "$native_em" "$stampA"
+	fi
 	if FAKE_CARGO_LOG="$cargo_log" FAKE_CARGO_SKIP_EMIT=1 FAKE_ELF_EM="$foreign_em" \
 		CARGO="$fake_cargo" CARGO_BUILD_TARGET="$foreign_triple" \
 		sh "$wtA/userspace-dp/build_support/build-helper.sh" "$t8e" "$wtA/no-fallback-bin" >"$WORK/c8e.log" 2>&1; then
 		bad "8e build-helper.sh fell back to unqualified release/ when target-qualified artifact was missing"
+	elif grep -q "expected Cargo artifact missing at '$t8e/$foreign_triple/release/xpf-userspace-dp'" "$WORK/c8e.log"; then
+		ok "8e missing target-qualified artifact fails closed with exact missing-path diagnostic (no fallback to native release/)"
 	else
-		ok "8e missing target-qualified artifact fails closed without falling back to native release/"
+		bad "8e missing target-qualified artifact failed for unexpected reason: $(cat "$WORK/c8e.log")"
 	fi
 
 	# 8f: Owner-switch clean passes --target "$CARGO_BUILD_TARGET".
@@ -740,12 +761,17 @@ EOF
 		bad "8f owner-switch clean did not pass --target $foreign_triple: log='$(cat "$cargo_log")' err='$(cat "$WORK/c8f.log")'"
 	fi
 
-	# 8g: debian/rules exports DEB_HOST_ARCH and requires CARGO_BUILD_TARGET when XPF_ALLOW_CROSS_DEB=1.
-	if grep -q '^export DEB_HOST_ARCH$' "$ROOT/debian/rules" && \
-		grep -q 'CARGO_BUILD_TARGET to be set' "$ROOT/debian/rules"; then
-		ok "8g debian/rules exports DEB_HOST_ARCH and requires CARGO_BUILD_TARGET under XPF_ALLOW_CROSS_DEB=1"
+	# 8g: Executing debian/rules override_dh_auto_build with cross DEB_HOST_ARCH +
+	# XPF_ALLOW_CROSS_DEB=1 and empty CARGO_BUILD_TARGET MUST fail closed.
+	if env -u MAKEFLAGS -u MFLAGS -u CARGO_BUILD_TARGET \
+		DEB_BUILD_ARCH=amd64 DEB_HOST_ARCH=arm64 XPF_ALLOW_CROSS_DEB=1 \
+		make -C "$ROOT" -f debian/rules override_dh_auto_build >"$WORK/c8g.log" 2>&1; then
+		bad "8g debian/rules override_dh_auto_build succeeded under XPF_ALLOW_CROSS_DEB=1 without CARGO_BUILD_TARGET"
+	elif grep -q '^export DEB_HOST_ARCH$' "$ROOT/debian/rules" && \
+		grep -q 'requires CARGO_BUILD_TARGET to be set' "$WORK/c8g.log"; then
+		ok "8g debian/rules exports DEB_HOST_ARCH and fails closed at runtime under XPF_ALLOW_CROSS_DEB=1 without CARGO_BUILD_TARGET"
 	else
-		bad "8g debian/rules missing DEB_HOST_ARCH export or CARGO_BUILD_TARGET guard"
+		bad "8g debian/rules cross guard failed for unexpected reason: $(cat "$WORK/c8g.log")"
 	fi
 }
 
