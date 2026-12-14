@@ -200,6 +200,14 @@ func (m *Manager) ApplyConfig(cfg ManagerConfig) error {
 	var loadErr error
 	if cfg.CountryDBPath != "" || cfg.ASNDBPath != "" {
 		loadErr = m.ReloadFromDisk()
+	} else if cfg.AutoUpdate {
+		// #19709: Auto-update without explicit country-db/asn-db resolves
+		// default destinations under StateDir. Load any existing downloaded
+		// files on boot/reapply without wiping active tables or pushing an
+		// empty snapshot when files have not yet been downloaded.
+		if cPath, aPath := activeLoadPaths(cfg); cPath != "" || aPath != "" {
+			loadErr = m.ReloadFromDisk()
+		}
 	} else {
 		// Cleared config: only bump generation & notify dataplane if a DB was
 		// previously loaded (avoid churn on unrelated commits when unconfigured).
@@ -263,6 +271,64 @@ func (m *Manager) Close() {
 	m.mu.Unlock()
 }
 
+func resolveAutoPaths(cfg ManagerConfig) (countryPath, asnPath string) {
+	countryPath = cfg.CountryDBPath
+	asnPath = cfg.ASNDBPath
+	if cfg.AutoUpdate && cfg.StateDir != "" {
+		if countryPath == "" && (cfg.Provider != ProviderCustom || cfg.URL != "") {
+			countryPath = filepath.Join(cfg.StateDir, DefaultFileName(DownloadRequest{Provider: cfg.Provider, ASN: false}))
+		}
+		if asnPath == "" && cfg.Provider != ProviderIPinfo && (cfg.Provider != ProviderCustom || cfg.ASNURL != "") {
+			asnPath = filepath.Join(cfg.StateDir, DefaultFileName(DownloadRequest{Provider: cfg.Provider, ASN: true}))
+		}
+	}
+	return countryPath, asnPath
+}
+
+// activeLoadPaths returns the country and ASN paths that ReloadFromDisk should
+// open for cfg. Explicit paths are always returned (missing explicit paths
+// fail reload); auto-update default paths under StateDir are included once the
+// file exists on disk (#19709).
+func activeLoadPaths(cfg ManagerConfig) (countryPath, asnPath string) {
+	autoC, autoA := resolveAutoPaths(cfg)
+	if cfg.CountryDBPath != "" {
+		countryPath = cfg.CountryDBPath
+	} else if autoC != "" && statFileStamp(autoC).valid {
+		countryPath = autoC
+	}
+	if cfg.ASNDBPath != "" {
+		asnPath = cfg.ASNDBPath
+	} else if autoA != "" && statFileStamp(autoA).valid {
+		asnPath = autoA
+	}
+	return countryPath, asnPath
+}
+
+func (m *Manager) needsReload() bool {
+	m.mu.RLock()
+	cfg := m.cfg
+	prevCountry := m.country
+	prevASN := m.asn
+	prevCountryStamp := m.countryStamp
+	prevASNStamp := m.asnStamp
+	m.mu.RUnlock()
+
+	cPath, aPath := activeLoadPaths(cfg)
+	if cPath != "" {
+		cStamp := statFileStamp(cPath)
+		if prevCountry == nil || !cStamp.valid || cStamp != prevCountryStamp {
+			return true
+		}
+	}
+	if aPath != "" {
+		aStamp := statFileStamp(aPath)
+		if prevASN == nil || !aStamp.valid || aStamp != prevASNStamp {
+			return true
+		}
+	}
+	return false
+}
+
 // ReloadFromDisk opens and validates the configured country and ASN MMDB files,
 // extracts their prefix tables, and atomically swaps the live state. If the
 // configured files are unchanged on disk since the last successful load, this
@@ -277,12 +343,16 @@ func (m *Manager) ReloadFromDisk() error {
 	prevASNStamp := m.asnStamp
 	m.mu.RUnlock()
 
-	cStamp := statFileStamp(cfg.CountryDBPath)
-	aStamp := statFileStamp(cfg.ASNDBPath)
-	countryUnchanged := (cfg.CountryDBPath == "" && prevCountry == nil) ||
-		(cfg.CountryDBPath != "" && prevCountry != nil && cStamp.valid && cStamp == prevCountryStamp)
-	asnUnchanged := (cfg.ASNDBPath == "" && (prevASN == nil || (prevASN == prevCountry && countryUnchanged))) ||
-		(cfg.ASNDBPath != "" && prevASN != nil && aStamp.valid && aStamp == prevASNStamp)
+	countryPath, asnPath := activeLoadPaths(cfg)
+	if countryPath == "" && asnPath == "" {
+		return nil
+	}
+	cStamp := statFileStamp(countryPath)
+	aStamp := statFileStamp(asnPath)
+	countryUnchanged := (countryPath == "" && prevCountry == nil) ||
+		(countryPath != "" && prevCountry != nil && cStamp.valid && cStamp == prevCountryStamp)
+	asnUnchanged := (asnPath == "" && (prevASN == nil || (prevASN == prevCountry && countryUnchanged))) ||
+		(asnPath != "" && prevASN != nil && aStamp.valid && aStamp == prevASNStamp)
 	if countryUnchanged && asnUnchanged {
 		return nil
 	}
@@ -291,25 +361,25 @@ func (m *Manager) ReloadFromDisk() error {
 	var newASN *DB
 	var err error
 
-	if cfg.CountryDBPath != "" {
-		newCountry, err = Open(cfg.CountryDBPath)
+	if countryPath != "" {
+		newCountry, err = Open(countryPath)
 		if err != nil {
 			m.recordError(err)
 			return err
 		}
 		if !newCountry.Meta().Kind.Answers(KindCountry) {
 			_ = newCountry.Close()
-			err = fmt.Errorf("geoip country-db %s answers %s, not country", cfg.CountryDBPath, newCountry.Meta().Kind)
+			err = fmt.Errorf("geoip country-db %s answers %s, not country", countryPath, newCountry.Meta().Kind)
 			m.recordError(err)
 			return err
 		}
 	}
 
-	if cfg.ASNDBPath != "" {
-		if cfg.ASNDBPath == cfg.CountryDBPath && newCountry != nil && newCountry.Meta().Kind.Answers(KindASN) {
+	if asnPath != "" {
+		if asnPath == countryPath && newCountry != nil && newCountry.Meta().Kind.Answers(KindASN) {
 			newASN = newCountry
 		} else {
-			newASN, err = Open(cfg.ASNDBPath)
+			newASN, err = Open(asnPath)
 			if err != nil {
 				if newCountry != nil {
 					_ = newCountry.Close()
@@ -322,7 +392,7 @@ func (m *Manager) ReloadFromDisk() error {
 				if newCountry != nil {
 					_ = newCountry.Close()
 				}
-				err = fmt.Errorf("geoip asn-db %s answers %s, not asn", cfg.ASNDBPath, newASN.Meta().Kind)
+				err = fmt.Errorf("geoip asn-db %s answers %s, not asn", asnPath, newASN.Meta().Kind)
 				m.recordError(err)
 				return err
 			}
@@ -402,10 +472,7 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 	changed := false
 	var firstErr error
 
-	countryDest := cfg.CountryDBPath
-	if countryDest == "" && cfg.StateDir != "" {
-		countryDest = filepath.Join(cfg.StateDir, DefaultFileName(DownloadRequest{Provider: cfg.Provider, ASN: false}))
-	}
+	countryDest, asnDest := resolveAutoPaths(cfg)
 	if countryDest != "" && (cfg.Provider != ProviderCustom || cfg.URL != "") {
 		res, err := DownloadWithFallback(ctx, DownloadRequest{
 			Provider:       cfg.Provider,
@@ -423,9 +490,6 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 			if res.ETag != "" {
 				m.countryETag = res.ETag
 			}
-			if m.cfg.CountryDBPath == "" {
-				m.cfg.CountryDBPath = countryDest
-			}
 			m.mu.Unlock()
 			if !res.NotModified {
 				changed = true
@@ -435,10 +499,6 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 
 	// IPinfo Lite carries both country and ASN in one file; skip separate ASN fetch.
 	if cfg.Provider != ProviderIPinfo {
-		asnDest := cfg.ASNDBPath
-		if asnDest == "" && cfg.StateDir != "" && (cfg.Provider != ProviderCustom || cfg.ASNURL != "") {
-			asnDest = filepath.Join(cfg.StateDir, DefaultFileName(DownloadRequest{Provider: cfg.Provider, ASN: true}))
-		}
 		if asnDest != "" && (cfg.Provider != ProviderCustom || cfg.ASNURL != "") {
 			res, err := DownloadWithFallback(ctx, DownloadRequest{
 				Provider:       cfg.Provider,
@@ -458,9 +518,6 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 				if res.ETag != "" {
 					m.asnETag = res.ETag
 				}
-				if m.cfg.ASNDBPath == "" {
-					m.cfg.ASNDBPath = asnDest
-				}
 				m.mu.Unlock()
 				if !res.NotModified {
 					changed = true
@@ -469,7 +526,7 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 		}
 	}
 
-	if changed {
+	if changed || m.needsReload() {
 		if err := m.ReloadFromDisk(); err != nil {
 			return err
 		}
