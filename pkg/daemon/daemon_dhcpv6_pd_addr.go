@@ -527,6 +527,7 @@ func (d *Daemon) reconcileDHCPv6PDAddresses(cfg *config.Config) (converged bool)
 	idxToName := make(map[int]string)
 	var resolved []resolvedAddrRow
 	stampedCount := 0
+	unresolvedStamped := false
 	for _, r := range rawRows {
 		if !r.Prefix.IsValid() || !r.Prefix.Addr().Is6() {
 			continue
@@ -541,13 +542,22 @@ func (d *Daemon) reconcileDHCPv6PDAddresses(cfg *config.Config) (converged bool)
 			}
 			idxToName[r.LinkIndex] = name
 		}
+		if r.DHCPv6PDStamped() && name == "" {
+			// #19762: do not blindly delete an unidentified row, and do not
+			// report converged=true while a stamped PD row could not be
+			// resolved to a netdev — keep retry debt open until the lookup
+			// recovers or the link disappears from the dump.
+			unresolvedStamped = true
+			slog.Warn("dhcpv6-pd: failed to resolve link name for stamped PD LAN address; deferring withdrawal",
+				"ifindex", r.LinkIndex, "addr", r.Prefix.String())
+		}
 		resolved = append(resolved, resolvedAddrRow{Row: r, Netdev: name})
 	}
 
 	plan := planDHCPv6PDAddrReconcile(desired, resolved, nonRethStaticAddressIdentitiesByNetdev(cfg))
 	changedNetdevs := make(map[string]bool)
 	remainingStamped := stampedCount
-	converged = true
+	converged = !unresolvedStamped
 
 	for _, conflict := range plan.ForeignConflict {
 		slog.Warn("dhcpv6-pd: preserving existing non-PD address occupying target LAN IP",
