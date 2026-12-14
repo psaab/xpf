@@ -38,7 +38,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub(crate) use dnat::{
-    DnatReverseKeyV4, DnatReverseKeyV6, DnatReverseMatchV4, DnatReverseMatchV6, LbDnatStore,
+    DnatForwardKeyV4, DnatForwardKeyV6, DnatReverseKeyV4, DnatReverseKeyV6, DnatReverseMatchV4,
+    DnatReverseMatchV6, LbDnatStore,
 };
 pub(crate) use flow_cache::{LbFlowKeyV4, LbFlowKeyV6, WorkerLbFlowCache};
 pub(crate) use maglev::{
@@ -490,7 +491,9 @@ impl LbEngine {
                         }
                         let counters = prev_vip
                             .and_then(|pv| {
-                                pv.by_addr.get(&be_v4).map(|&i| pv.backends[i].counters.clone())
+                                pv.by_addr
+                                    .get(&be_v4)
+                                    .map(|&i| pv.backends[i].counters.clone())
                             })
                             .unwrap_or_else(|| Arc::new(ShardedBackendCounters::new()));
                         by_addr.insert(be_v4, backends.len());
@@ -558,7 +561,9 @@ impl LbEngine {
                         }
                         let counters = prev_vip
                             .and_then(|pv| {
-                                pv.by_addr.get(&be_v6).map(|&i| pv.backends[i].counters.clone())
+                                pv.by_addr
+                                    .get(&be_v6)
+                                    .map(|&i| pv.backends[i].counters.clone())
                             })
                             .unwrap_or_else(|| Arc::new(ShardedBackendCounters::new()));
                         by_addr.insert(be_v6, backends.len());
@@ -663,17 +668,35 @@ impl LbEngine {
             dst_port,
             proto,
         };
-        let bare_syn = proto == PROTO_TCP && (tcp_flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) == TCP_FLAG_SYN;
+        let bare_syn =
+            proto == PROTO_TCP && (tcp_flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) == TCP_FLAG_SYN;
         let mut from_cache = false;
         let be_idx = if !bare_syn {
-            if let Some(pinned_ip) = flow_cache.v4().and_then(|c| c.lookup(fkey, fh, now_ns)) {
-                if let Some(&idx) = vip.by_addr.get(&pinned_ip) {
-                    from_cache = true;
-                    idx
-                } else {
-                    let maglev = vip.table.as_deref()?;
-                    maglev[(fh as usize) % maglev.len()] as usize
-                }
+            let pinned_ip = flow_cache
+                .v4()
+                .and_then(|c| c.lookup(fkey, fh, now_ns))
+                .or_else(|| {
+                    if vip.mode == LbMode::Dnat {
+                        self.dnat.lookup_forward_backend_v4(
+                            DnatForwardKeyV4 {
+                                routing_domain,
+                                proto,
+                                client_ip: u32::from(src_ip),
+                                vip_ip: u32::from(dst_ip),
+                                client_port: src_port,
+                                vip_port: dst_port,
+                            },
+                            now_ns,
+                        )
+                    } else {
+                        None
+                    }
+                });
+            if let Some(pinned_ip) = pinned_ip
+                && let Some(&idx) = vip.by_addr.get(&pinned_ip)
+            {
+                from_cache = true;
+                idx
             } else {
                 let maglev = vip.table.as_deref()?;
                 maglev[(fh as usize) % maglev.len()] as usize
@@ -782,25 +805,10 @@ impl LbEngine {
         now_ns: u64,
     ) -> Option<LbForwardDecisionV4> {
         let plan = self.plan_forward_v4(
-            table,
-            flow_cache,
-            0,
-            src_ip,
-            dst_ip,
-            src_port,
-            dst_port,
-            proto,
-            tcp_flags,
-            now_ns,
+            table, flow_cache, 0, src_ip, dst_ip, src_port, dst_port, proto, tcp_flags, now_ns,
         )?;
         let committed = self.commit_forward_v4(
-            table,
-            flow_cache,
-            &plan,
-            worker_id,
-            tcp_flags,
-            l3_bytes,
-            now_ns,
+            table, flow_cache, &plan, worker_id, tcp_flags, l3_bytes, now_ns,
         )?;
         Some(LbForwardDecisionV4 {
             mode: plan.mode,
@@ -935,17 +943,35 @@ impl LbEngine {
             dst_port,
             proto,
         };
-        let bare_syn = proto == PROTO_TCP && (tcp_flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) == TCP_FLAG_SYN;
+        let bare_syn =
+            proto == PROTO_TCP && (tcp_flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) == TCP_FLAG_SYN;
         let mut from_cache = false;
         let be_idx = if !bare_syn {
-            if let Some(pinned_ip) = flow_cache.v6().and_then(|c| c.lookup(fkey, fh, now_ns)) {
-                if let Some(&idx) = vip.by_addr.get(&pinned_ip) {
-                    from_cache = true;
-                    idx
-                } else {
-                    let maglev = vip.table.as_deref()?;
-                    maglev[(fh as usize) % maglev.len()] as usize
-                }
+            let pinned_ip = flow_cache
+                .v6()
+                .and_then(|c| c.lookup(fkey, fh, now_ns))
+                .or_else(|| {
+                    if vip.mode == LbMode::Dnat {
+                        self.dnat.lookup_forward_backend_v6(
+                            DnatForwardKeyV6 {
+                                routing_domain,
+                                proto,
+                                client_ip: src_ip.octets(),
+                                vip_ip: dst_ip.octets(),
+                                client_port: src_port,
+                                vip_port: dst_port,
+                            },
+                            now_ns,
+                        )
+                    } else {
+                        None
+                    }
+                });
+            if let Some(pinned_ip) = pinned_ip
+                && let Some(&idx) = vip.by_addr.get(&pinned_ip)
+            {
+                from_cache = true;
+                idx
             } else {
                 let maglev = vip.table.as_deref()?;
                 maglev[(fh as usize) % maglev.len()] as usize
@@ -1051,25 +1077,10 @@ impl LbEngine {
         now_ns: u64,
     ) -> Option<LbForwardDecisionV6> {
         let plan = self.plan_forward_v6(
-            table,
-            flow_cache,
-            0,
-            src_ip,
-            dst_ip,
-            src_port,
-            dst_port,
-            proto,
-            tcp_flags,
-            now_ns,
+            table, flow_cache, 0, src_ip, dst_ip, src_port, dst_port, proto, tcp_flags, now_ns,
         )?;
         let committed = self.commit_forward_v6(
-            table,
-            flow_cache,
-            &plan,
-            worker_id,
-            tcp_flags,
-            l3_bytes,
-            now_ns,
+            table, flow_cache, &plan, worker_id, tcp_flags, l3_bytes, now_ns,
         )?;
         Some(LbForwardDecisionV6 {
             mode: plan.mode,

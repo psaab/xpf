@@ -1678,10 +1678,403 @@ fn packet_cross_vlan_ipv6_exthdr_udp_zero_csum_fragment_and_outer_id() {
 }
 
 #[test]
+fn graceful_drain_preserves_established_tcp_affinity_after_idle_19724() {
+    let engine = LbEngine::new();
+    let vip_v4 = Ipv4Addr::new(203, 0, 113, 74);
+    let snat_v4 = Ipv4Addr::new(10, 99, 0, 74);
+    let be1 = Ipv4Addr::new(10, 0, 74, 1);
+    let be2 = Ipv4Addr::new(10, 0, 74, 2);
+    let client_v4 = Ipv4Addr::new(192, 0, 2, 74);
+    let sport = 52400u16;
+
+    engine.update_program(LbProgram {
+        vips: vec![LbVipConfig {
+            name: "drain-idle-v4".into(),
+            addr: IpAddr::V4(vip_v4),
+            proto: PROTO_TCP,
+            port: 443,
+            mode: LbMode::Dnat,
+            encap_source: None,
+            snat_source: Some(IpAddr::V4(snat_v4)),
+            redundancy_group: 0,
+            backends: vec![
+                LbBackendConfig {
+                    addr: IpAddr::V4(be1),
+                    weight: 100,
+                    target_port: 8443,
+                    mac: None,
+                    egress_ifindex: 0,
+                },
+                LbBackendConfig {
+                    addr: IpAddr::V4(be2),
+                    weight: 100,
+                    target_port: 8443,
+                    mac: None,
+                    egress_ifindex: 0,
+                },
+            ],
+        }],
+        table_size: MAGLEV_M,
+    });
+
+    let mut fc = WorkerLbFlowCache::default();
+    let t0 = 10_000_000_000u64;
+
+    // 1. Complete 3-way TCP handshake to establish connection (RFC 5382 7440s idle).
+    let chosen_be = {
+        let guard = engine.load_table();
+        let table = guard.as_deref().unwrap();
+        let syn = engine
+            .select_forward_v4(
+                table, &mut fc, 0, client_v4, vip_v4, sport, 443, PROTO_TCP, 0x02, 60, t0,
+            )
+            .expect("initial SYN");
+        let chosen = syn.backend_ip;
+        let rev = engine
+            .lookup_reverse_dnat_v4(
+                0,
+                chosen,
+                snat_v4,
+                8443,
+                sport,
+                PROTO_TCP,
+                0x12,
+                t0 + 1_000_000,
+            )
+            .expect("SYN-ACK reverse");
+        assert_eq!(rev.orig_client_ip, Some(client_v4));
+        let ack = engine
+            .select_forward_v4(
+                table,
+                &mut fc,
+                0,
+                client_v4,
+                vip_v4,
+                sport,
+                443,
+                PROTO_TCP,
+                0x10,
+                52,
+                t0 + 2_000_000,
+            )
+            .expect("handshake ACK");
+        assert_eq!(ack.backend_ip, chosen);
+        chosen
+    };
+    let active_be = if chosen_be == be1 { be2 } else { be1 };
+
+    // 2. Gracefully drain `chosen_be` (weight=0) while `active_be` stays active.
+    engine.update_program(LbProgram {
+        vips: vec![LbVipConfig {
+            name: "drain-idle-v4".into(),
+            addr: IpAddr::V4(vip_v4),
+            proto: PROTO_TCP,
+            port: 443,
+            mode: LbMode::Dnat,
+            encap_source: None,
+            snat_source: Some(IpAddr::V4(snat_v4)),
+            redundancy_group: 0,
+            backends: vec![
+                LbBackendConfig {
+                    addr: IpAddr::V4(chosen_be),
+                    weight: 0,
+                    target_port: 8443,
+                    mac: None,
+                    egress_ifindex: 0,
+                },
+                LbBackendConfig {
+                    addr: IpAddr::V4(active_be),
+                    weight: 100,
+                    target_port: 8443,
+                    mac: None,
+                    egress_ifindex: 0,
+                },
+            ],
+        }],
+        table_size: MAGLEV_M,
+    });
+
+    // 3. Idle 121 seconds (> 120s LB_FLOW_CACHE_IDLE_NS, < 7440s established TTL).
+    let t_after_121s = t0 + 2_000_000 + flow_cache::LB_FLOW_CACHE_IDLE_NS + 1_000_000_000;
+    {
+        let guard = engine.load_table();
+        let table = guard.as_deref().unwrap();
+
+        // Resumed PSH-ACK must stay pinned to drained `chosen_be` with 0 heap allocations.
+        let (resumed, allocs) = crate::test_alloc::count_allocs(|| {
+            engine.select_forward_v4(
+                table,
+                &mut fc,
+                0,
+                client_v4,
+                vip_v4,
+                sport,
+                443,
+                PROTO_TCP,
+                0x18, // PSH-ACK
+                128,
+                t_after_121s,
+            )
+        });
+        let resumed = resumed.expect("resumed established flow after 121s idle");
+        assert_eq!(
+            resumed.backend_ip, chosen_be,
+            "established TCP flow idle 121s must remain pinned to drained backend"
+        );
+        assert!(resumed.from_cache);
+        assert_eq!(
+            allocs, 0,
+            "resumed established forward lookup+commit must perform 0 heap allocations"
+        );
+        assert_eq!(
+            engine.dnat_store().active_count(),
+            1,
+            "resuming established flow must not allocate a duplicate DNAT entry on active backend"
+        );
+
+        // Cold worker cache (RSS shift) also stays pinned to drained `chosen_be`.
+        let cold_fc = WorkerLbFlowCache::default();
+        let cross_worker = engine
+            .plan_forward_v4(
+                table,
+                &cold_fc,
+                0,
+                client_v4,
+                vip_v4,
+                sport,
+                443,
+                PROTO_TCP,
+                0x10,
+                t_after_121s + 1_000_000,
+            )
+            .expect("cross-worker established flow");
+        assert_eq!(cross_worker.backend_ip, chosen_be);
+        assert!(cross_worker.from_cache);
+
+        // Fresh bare SYN on the same 5-tuple MUST reselect active backend (honoring drain).
+        let fresh_syn = engine
+            .plan_forward_v4(
+                table,
+                &fc,
+                0,
+                client_v4,
+                vip_v4,
+                sport,
+                443,
+                PROTO_TCP,
+                0x02, // bare SYN
+                t_after_121s + 2_000_000,
+            )
+            .expect("fresh SYN");
+        assert_eq!(
+            fresh_syn.backend_ip, active_be,
+            "fresh bare SYN must select active backend, not drained backend"
+        );
+        assert!(!fresh_syn.from_cache);
+
+        // Forward FIN-ACK delivers to `chosen_be` and invalidates forward affinity (Closing).
+        let fin = engine
+            .select_forward_v4(
+                table,
+                &mut fc,
+                0,
+                client_v4,
+                vip_v4,
+                sport,
+                443,
+                PROTO_TCP,
+                0x11, // FIN-ACK
+                52,
+                t_after_121s + 3_000_000,
+            )
+            .expect("FIN-ACK");
+        assert_eq!(fin.backend_ip, chosen_be);
+
+        let after_fin = engine
+            .plan_forward_v4(
+                table,
+                &fc,
+                0,
+                client_v4,
+                vip_v4,
+                sport,
+                443,
+                PROTO_TCP,
+                0x10, // ACK after FIN invalidation
+                t_after_121s + 4_000_000,
+            )
+            .expect("post-FIN reselect");
+        assert_eq!(
+            after_fin.backend_ip, active_be,
+            "FIN/RST must invalidate forward affinity so stale state is not reused"
+        );
+        assert!(!after_fin.from_cache);
+    }
+
+    // 4. Symmetric IPv6 check: established TCP stays pinned after 121s idle on drained backend.
+    let vip_v6: Ipv6Addr = "2001:db8:74::443".parse().unwrap();
+    let be1_v6: Ipv6Addr = "2001:db8:be::1".parse().unwrap();
+    let be2_v6: Ipv6Addr = "2001:db8:be::2".parse().unwrap();
+    let client_v6: Ipv6Addr = "2001:db8:c::74".parse().unwrap();
+
+    engine.update_program(LbProgram {
+        vips: vec![LbVipConfig {
+            name: "drain-idle-v6".into(),
+            addr: IpAddr::V6(vip_v6),
+            proto: PROTO_TCP,
+            port: 443,
+            mode: LbMode::Dnat,
+            encap_source: None,
+            snat_source: None,
+            redundancy_group: 0,
+            backends: vec![
+                LbBackendConfig {
+                    addr: IpAddr::V6(be1_v6),
+                    weight: 100,
+                    target_port: 8443,
+                    mac: None,
+                    egress_ifindex: 0,
+                },
+                LbBackendConfig {
+                    addr: IpAddr::V6(be2_v6),
+                    weight: 100,
+                    target_port: 8443,
+                    mac: None,
+                    egress_ifindex: 0,
+                },
+            ],
+        }],
+        table_size: MAGLEV_M,
+    });
+
+    let chosen_v6 = {
+        let guard = engine.load_table();
+        let table = guard.as_deref().unwrap();
+        let syn = engine
+            .select_forward_v6(
+                table, &mut fc, 0, client_v6, vip_v6, sport, 443, PROTO_TCP, 0x02, 80, t0,
+            )
+            .expect("v6 SYN");
+        let chosen = syn.backend_ip;
+        let _ = engine
+            .lookup_reverse_dnat_v6(
+                0,
+                chosen,
+                client_v6,
+                8443,
+                sport,
+                PROTO_TCP,
+                0x12,
+                t0 + 1_000_000,
+            )
+            .expect("v6 SYN-ACK");
+        let _ = engine
+            .select_forward_v6(
+                table,
+                &mut fc,
+                0,
+                client_v6,
+                vip_v6,
+                sport,
+                443,
+                PROTO_TCP,
+                0x10,
+                72,
+                t0 + 2_000_000,
+            )
+            .expect("v6 ACK");
+        chosen
+    };
+    let active_v6 = if chosen_v6 == be1_v6 { be2_v6 } else { be1_v6 };
+
+    engine.update_program(LbProgram {
+        vips: vec![LbVipConfig {
+            name: "drain-idle-v6".into(),
+            addr: IpAddr::V6(vip_v6),
+            proto: PROTO_TCP,
+            port: 443,
+            mode: LbMode::Dnat,
+            encap_source: None,
+            snat_source: None,
+            redundancy_group: 0,
+            backends: vec![
+                LbBackendConfig {
+                    addr: IpAddr::V6(chosen_v6),
+                    weight: 0,
+                    target_port: 8443,
+                    mac: None,
+                    egress_ifindex: 0,
+                },
+                LbBackendConfig {
+                    addr: IpAddr::V6(active_v6),
+                    weight: 100,
+                    target_port: 8443,
+                    mac: None,
+                    egress_ifindex: 0,
+                },
+            ],
+        }],
+        table_size: MAGLEV_M,
+    });
+
+    {
+        let guard = engine.load_table();
+        let table = guard.as_deref().unwrap();
+        let resumed_v6 = engine
+            .select_forward_v6(
+                table,
+                &mut fc,
+                0,
+                client_v6,
+                vip_v6,
+                sport,
+                443,
+                PROTO_TCP,
+                0x18,
+                128,
+                t_after_121s,
+            )
+            .expect("v6 resumed after 121s idle");
+        assert_eq!(resumed_v6.backend_ip, chosen_v6);
+        assert!(resumed_v6.from_cache);
+
+        let syn_v6 = engine
+            .plan_forward_v6(
+                table,
+                &fc,
+                0,
+                client_v6,
+                vip_v6,
+                sport,
+                443,
+                PROTO_TCP,
+                0x02,
+                t_after_121s + 1_000_000,
+            )
+            .expect("v6 fresh SYN");
+        assert_eq!(syn_v6.backend_ip, active_v6);
+        assert!(!syn_v6.from_cache);
+    }
+
+    // 5. After sweep past established TTL and VIP removal, has_vips() returns false (zero-cost bypass).
+    engine.update_program(LbProgram {
+        vips: vec![],
+        table_size: MAGLEV_M,
+    });
+    engine
+        .dnat_store()
+        .sweep_now(t_after_121s + LB_DNAT_TCP_ESTABLISHED_IDLE_NS + 10_000_000_000);
+    assert_eq!(engine.dnat_store().active_count(), 0);
+    assert!(!engine.has_vips());
+}
+
+#[test]
 fn cache_line_alignment_and_isolation_invariants() {
     assert_eq!(std::mem::align_of::<CounterSlot>(), 64);
     assert_eq!(std::mem::align_of::<dnat::DnatShardV4>(), 64);
     assert_eq!(std::mem::align_of::<dnat::DnatShardV6>(), 64);
+    assert_eq!(std::mem::align_of::<dnat::DnatForwardShardV4>(), 64);
+    assert_eq!(std::mem::align_of::<dnat::DnatForwardShardV6>(), 64);
     assert_eq!(std::mem::align_of::<LbEngine>(), 64);
     assert!(
         std::mem::offset_of!(LbEngine, update_state) >= 64,

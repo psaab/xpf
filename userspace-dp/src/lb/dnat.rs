@@ -83,10 +83,33 @@ fn pat_candidate_port(orig_port: u16, client_salt: u32, step: u32) -> u16 {
     if step == 0 {
         return orig_port;
     }
-    let mixed = (orig_port as u32)
-        .wrapping_add(step.wrapping_mul(7919))
+    let mixed = (orig_port as u32).wrapping_add(step.wrapping_mul(7919))
         ^ client_salt.wrapping_mul(0x9e37_79b9);
     1024 + (mixed % 64512) as u16
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DnatForwardKeyV4 {
+    pub(crate) routing_domain: u32,
+    pub(crate) proto: u8,
+    pub(crate) client_ip: u32,
+    pub(crate) vip_ip: u32,
+    pub(crate) client_port: u16,
+    pub(crate) vip_port: u16,
+}
+
+impl DnatForwardKeyV4 {
+    #[inline(always)]
+    fn shard_idx(&self) -> usize {
+        let mut h = self.client_ip ^ self.vip_ip.rotate_left(13);
+        h ^= ((self.client_port as u32) << 16) | (self.vip_port as u32);
+        h ^= self.routing_domain.wrapping_mul(0x27d4_eb2d);
+        h ^= (self.proto as u32).wrapping_mul(0x9e37_79b9);
+        h ^= h >> 16;
+        h = h.wrapping_mul(0x85eb_ca6b);
+        h ^= h >> 13;
+        (h as usize) & (LB_DNAT_SHARDS - 1)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -138,10 +161,36 @@ impl DnatReverseEntryV4 {
     }
 
     #[inline(always)]
+    fn is_closing(&self) -> bool {
+        LbDnatTcpState::from_u8(self.state.load(Ordering::Relaxed)) == LbDnatTcpState::Closing
+    }
+
+    #[inline(always)]
+    fn forward_key(&self, rkey: &DnatReverseKeyV4) -> DnatForwardKeyV4 {
+        DnatForwardKeyV4 {
+            routing_domain: rkey.routing_domain,
+            proto: rkey.proto,
+            client_ip: self.orig_client_ip.map(u32::from).unwrap_or(rkey.client_ip),
+            vip_ip: u32::from(self.vip_ip),
+            client_port: if self.orig_client_port != 0 {
+                self.orig_client_port
+            } else {
+                rkey.client_port
+            },
+            vip_port: if self.vip_port != 0 {
+                self.vip_port
+            } else {
+                rkey.backend_port
+            },
+        }
+    }
+
+    #[inline(always)]
     fn advance_forward(&self, proto: u8, tcp_flags: u8, now_ns: u64) {
         if proto == PROTO_TCP {
             if (tcp_flags & (TCP_FLAG_FIN | TCP_FLAG_RST)) != 0 {
-                self.state.store(LbDnatTcpState::Closing as u8, Ordering::Relaxed);
+                self.state
+                    .store(LbDnatTcpState::Closing as u8, Ordering::Relaxed);
             } else if (tcp_flags & TCP_FLAG_ACK) != 0 {
                 let _ = self.state.compare_exchange(
                     LbDnatTcpState::Replied as u8,
@@ -158,7 +207,8 @@ impl DnatReverseEntryV4 {
     fn advance_reverse(&self, proto: u8, tcp_flags: u8, now_ns: u64) {
         if proto == PROTO_TCP {
             if (tcp_flags & (TCP_FLAG_FIN | TCP_FLAG_RST)) != 0 {
-                self.state.store(LbDnatTcpState::Closing as u8, Ordering::Relaxed);
+                self.state
+                    .store(LbDnatTcpState::Closing as u8, Ordering::Relaxed);
             } else {
                 let _ = self.state.compare_exchange(
                     LbDnatTcpState::New as u8,
@@ -169,6 +219,42 @@ impl DnatReverseEntryV4 {
             }
         }
         self.last_seen_ns.store(now_ns, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DnatForwardKeyV6 {
+    pub(crate) routing_domain: u32,
+    pub(crate) proto: u8,
+    pub(crate) client_ip: [u8; 16],
+    pub(crate) vip_ip: [u8; 16],
+    pub(crate) client_port: u16,
+    pub(crate) vip_port: u16,
+}
+
+impl DnatForwardKeyV6 {
+    #[inline(always)]
+    fn shard_idx(&self) -> usize {
+        let c0 = u32::from_be_bytes([
+            self.client_ip[12],
+            self.client_ip[13],
+            self.client_ip[14],
+            self.client_ip[15],
+        ]);
+        let v0 = u32::from_be_bytes([
+            self.vip_ip[12],
+            self.vip_ip[13],
+            self.vip_ip[14],
+            self.vip_ip[15],
+        ]);
+        let mut h = c0 ^ v0.rotate_left(13);
+        h ^= ((self.client_port as u32) << 16) | (self.vip_port as u32);
+        h ^= self.routing_domain.wrapping_mul(0x27d4_eb2d);
+        h ^= (self.proto as u32).wrapping_mul(0x9e37_79b9);
+        h ^= h >> 16;
+        h = h.wrapping_mul(0x85eb_ca6b);
+        h ^= h >> 13;
+        (h as usize) & (LB_DNAT_SHARDS - 1)
     }
 }
 
@@ -227,10 +313,39 @@ impl DnatReverseEntryV6 {
     }
 
     #[inline(always)]
+    fn is_closing(&self) -> bool {
+        LbDnatTcpState::from_u8(self.state.load(Ordering::Relaxed)) == LbDnatTcpState::Closing
+    }
+
+    #[inline(always)]
+    fn forward_key(&self, rkey: &DnatReverseKeyV6) -> DnatForwardKeyV6 {
+        DnatForwardKeyV6 {
+            routing_domain: rkey.routing_domain,
+            proto: rkey.proto,
+            client_ip: self
+                .orig_client_ip
+                .map(|ip| ip.octets())
+                .unwrap_or(rkey.client_ip),
+            vip_ip: self.vip_ip.octets(),
+            client_port: if self.orig_client_port != 0 {
+                self.orig_client_port
+            } else {
+                rkey.client_port
+            },
+            vip_port: if self.vip_port != 0 {
+                self.vip_port
+            } else {
+                rkey.backend_port
+            },
+        }
+    }
+
+    #[inline(always)]
     fn advance_forward(&self, proto: u8, tcp_flags: u8, now_ns: u64) {
         if proto == PROTO_TCP {
             if (tcp_flags & (TCP_FLAG_FIN | TCP_FLAG_RST)) != 0 {
-                self.state.store(LbDnatTcpState::Closing as u8, Ordering::Relaxed);
+                self.state
+                    .store(LbDnatTcpState::Closing as u8, Ordering::Relaxed);
             } else if (tcp_flags & TCP_FLAG_ACK) != 0 {
                 let _ = self.state.compare_exchange(
                     LbDnatTcpState::Replied as u8,
@@ -247,7 +362,8 @@ impl DnatReverseEntryV6 {
     fn advance_reverse(&self, proto: u8, tcp_flags: u8, now_ns: u64) {
         if proto == PROTO_TCP {
             if (tcp_flags & (TCP_FLAG_FIN | TCP_FLAG_RST)) != 0 {
-                self.state.store(LbDnatTcpState::Closing as u8, Ordering::Relaxed);
+                self.state
+                    .store(LbDnatTcpState::Closing as u8, Ordering::Relaxed);
             } else {
                 let _ = self.state.compare_exchange(
                     LbDnatTcpState::New as u8,
@@ -269,6 +385,16 @@ pub(crate) struct DnatShardV4 {
 #[repr(align(64))]
 pub(crate) struct DnatShardV6 {
     map: RwLock<FxHashMap<DnatReverseKeyV6, DnatReverseEntryV6>>,
+}
+
+#[repr(align(64))]
+pub(crate) struct DnatForwardShardV4 {
+    map: RwLock<FxHashMap<DnatForwardKeyV4, DnatReverseKeyV4>>,
+}
+
+#[repr(align(64))]
+pub(crate) struct DnatForwardShardV6 {
+    map: RwLock<FxHashMap<DnatForwardKeyV6, DnatReverseKeyV6>>,
 }
 
 /// Outcome of recording a forward DNAT (+ optional SNAT/PAT) session.
@@ -306,6 +432,8 @@ struct SweepCursor(AtomicUsize);
 pub(crate) struct LbDnatStore {
     shards_v4: Box<[DnatShardV4; LB_DNAT_SHARDS]>,
     shards_v6: Box<[DnatShardV6; LB_DNAT_SHARDS]>,
+    fwd_shards_v4: Box<[DnatForwardShardV4; LB_DNAT_SHARDS]>,
+    fwd_shards_v6: Box<[DnatForwardShardV6; LB_DNAT_SHARDS]>,
     active_v4: AtomicU64,
     active_v6: AtomicU64,
     sweep_cursor: SweepCursor,
@@ -321,11 +449,19 @@ impl LbDnatStore {
     pub(crate) fn new() -> Self {
         let mut v4 = Vec::with_capacity(LB_DNAT_SHARDS);
         let mut v6 = Vec::with_capacity(LB_DNAT_SHARDS);
+        let mut fwd_v4 = Vec::with_capacity(LB_DNAT_SHARDS);
+        let mut fwd_v6 = Vec::with_capacity(LB_DNAT_SHARDS);
         for _ in 0..LB_DNAT_SHARDS {
             v4.push(DnatShardV4 {
                 map: RwLock::new(FxHashMap::default()),
             });
             v6.push(DnatShardV6 {
+                map: RwLock::new(FxHashMap::default()),
+            });
+            fwd_v4.push(DnatForwardShardV4 {
+                map: RwLock::new(FxHashMap::default()),
+            });
+            fwd_v6.push(DnatForwardShardV6 {
                 map: RwLock::new(FxHashMap::default()),
             });
         }
@@ -335,6 +471,14 @@ impl LbDnatStore {
                 .try_into()
                 .unwrap_or_else(|_| unreachable!("exact LB_DNAT_SHARDS")),
             shards_v6: v6
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("exact LB_DNAT_SHARDS")),
+            fwd_shards_v4: fwd_v4
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("exact LB_DNAT_SHARDS")),
+            fwd_shards_v6: fwd_v6
                 .into_boxed_slice()
                 .try_into()
                 .unwrap_or_else(|_| unreachable!("exact LB_DNAT_SHARDS")),
@@ -352,6 +496,106 @@ impl LbDnatStore {
     #[inline(always)]
     pub(crate) fn has_active_v6(&self) -> bool {
         self.active_v6.load(Ordering::Relaxed) > 0
+    }
+
+    /// Pure read-only sharded lookup of a live (non-expired, non-closing) DNAT
+    /// session's backend IP for a forward IPv4 client->VIP 5-tuple (#19724).
+    /// Zero heap allocations; acquires at most one shard read lock at a time.
+    #[inline]
+    pub(crate) fn lookup_forward_backend_v4(
+        &self,
+        fwd_key: DnatForwardKeyV4,
+        now_ns: u64,
+    ) -> Option<Ipv4Addr> {
+        if !self.has_active_v4() {
+            return None;
+        }
+        let rkey = {
+            let shard = &self.fwd_shards_v4[fwd_key.shard_idx()];
+            let r = shard.map.read().unwrap_or_else(|e| e.into_inner());
+            *r.get(&fwd_key)?
+        };
+        let shard = &self.shards_v4[rkey.shard_idx()];
+        let r = shard.map.read().unwrap_or_else(|e| e.into_inner());
+        let entry = r.get(&rkey)?;
+        if entry.is_expired(rkey.proto, now_ns)
+            || entry.is_closing()
+            || entry.forward_key(&rkey) != fwd_key
+        {
+            return None;
+        }
+        Some(Ipv4Addr::from(rkey.backend_ip))
+    }
+
+    /// Pure read-only sharded lookup of a live (non-expired, non-closing) DNAT
+    /// session's backend IP for a forward IPv6 client->VIP 5-tuple (#19724).
+    /// Zero heap allocations; acquires at most one shard read lock at a time.
+    #[inline]
+    pub(crate) fn lookup_forward_backend_v6(
+        &self,
+        fwd_key: DnatForwardKeyV6,
+        now_ns: u64,
+    ) -> Option<Ipv6Addr> {
+        if !self.has_active_v6() {
+            return None;
+        }
+        let rkey = {
+            let shard = &self.fwd_shards_v6[fwd_key.shard_idx()];
+            let r = shard.map.read().unwrap_or_else(|e| e.into_inner());
+            *r.get(&fwd_key)?
+        };
+        let shard = &self.shards_v6[rkey.shard_idx()];
+        let r = shard.map.read().unwrap_or_else(|e| e.into_inner());
+        let entry = r.get(&rkey)?;
+        if entry.is_expired(rkey.proto, now_ns)
+            || entry.is_closing()
+            || entry.forward_key(&rkey) != fwd_key
+        {
+            return None;
+        }
+        Some(Ipv6Addr::from(rkey.backend_ip))
+    }
+
+    fn insert_forward_v4(&self, fwd_key: DnatForwardKeyV4, rkey: DnatReverseKeyV4) {
+        let shard = &self.fwd_shards_v4[fwd_key.shard_idx()];
+        let mut guard = shard.map.write().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= LB_DNAT_MAX_PER_SHARD && !guard.contains_key(&fwd_key) {
+            return;
+        }
+        guard.insert(fwd_key, rkey);
+    }
+
+    fn remove_forward_if_matches_v4(
+        &self,
+        fwd_key: DnatForwardKeyV4,
+        expected_rkey: DnatReverseKeyV4,
+    ) {
+        let shard = &self.fwd_shards_v4[fwd_key.shard_idx()];
+        let mut guard = shard.map.write().unwrap_or_else(|e| e.into_inner());
+        if guard.get(&fwd_key) == Some(&expected_rkey) {
+            guard.remove(&fwd_key);
+        }
+    }
+
+    fn insert_forward_v6(&self, fwd_key: DnatForwardKeyV6, rkey: DnatReverseKeyV6) {
+        let shard = &self.fwd_shards_v6[fwd_key.shard_idx()];
+        let mut guard = shard.map.write().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= LB_DNAT_MAX_PER_SHARD && !guard.contains_key(&fwd_key) {
+            return;
+        }
+        guard.insert(fwd_key, rkey);
+    }
+
+    fn remove_forward_if_matches_v6(
+        &self,
+        fwd_key: DnatForwardKeyV6,
+        expected_rkey: DnatReverseKeyV6,
+    ) {
+        let shard = &self.fwd_shards_v6[fwd_key.shard_idx()];
+        let mut guard = shard.map.write().unwrap_or_else(|e| e.into_inner());
+        if guard.get(&fwd_key) == Some(&expected_rkey) {
+            guard.remove(&fwd_key);
+        }
     }
 
     /// Record or refresh a forward client->VIP->backend DNAT session (IPv4).
@@ -387,7 +631,11 @@ impl LbDnatStore {
                 let mut key = base_key;
                 key.client_port = cand_port;
                 let translated_sport = (cand_port != orig_sport).then_some(cand_port);
-                let stored_orig_port = if cand_port != orig_sport { orig_sport } else { 0 };
+                let stored_orig_port = if cand_port != orig_sport {
+                    orig_sport
+                } else {
+                    0
+                };
                 let shard = &self.shards_v4[key.shard_idx()];
                 let r = shard.map.read().unwrap_or_else(|e| e.into_inner());
                 if let Some(existing) = r.get(&key) {
@@ -413,71 +661,95 @@ impl LbDnatStore {
             let mut key = base_key;
             key.client_port = cand_port;
             let translated_sport = (cand_port != orig_sport).then_some(cand_port);
-            let stored_orig_port = if cand_port != orig_sport { orig_sport } else { 0 };
+            let stored_orig_port = if cand_port != orig_sport {
+                orig_sport
+            } else {
+                0
+            };
             let shard = &self.shards_v4[key.shard_idx()];
 
             // Write path: insert, refresh same-client SYN, or reclaim expired slot.
-            let mut guard = shard.map.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = guard.get(&key) {
-                let expired = existing.is_expired(key.proto, now_ns);
-                let same_owner = existing.vip_ip == vip_ip
-                    && existing.vip_port == vip_port
-                    && existing.orig_client_ip == orig_client_ip
-                    && existing.orig_client_port == stored_orig_port
-                    && existing.redundancy_group == redundancy_group;
-                if !expired && !same_owner {
-                    // Never hijack an active session belonging to another client.
-                    continue;
-                }
-                if !expired && !bare_syn && same_owner {
-                    existing.advance_forward(key.proto, tcp_flags, now_ns);
-                    return Some(DnatForwardRecord {
-                        is_new: false,
-                        translated_sport,
-                    });
-                }
-                // Replace same-owner bare-SYN or expired slot (shard len unchanged).
-                let new_entry = DnatReverseEntryV4 {
-                    vip_ip,
-                    vip_port,
-                    orig_client_ip,
-                    orig_client_port: stored_orig_port,
-                    redundancy_group,
-                    state: AtomicU8::new(LbDnatTcpState::New as u8),
-                    last_seen_ns: AtomicU64::new(now_ns),
-                };
-                new_entry.advance_forward(key.proto, tcp_flags, now_ns);
-                guard.insert(key, new_entry);
-                return Some(DnatForwardRecord {
-                    is_new: true,
-                    translated_sport,
-                });
-            }
+            let mut expired_fwds: Vec<(DnatForwardKeyV4, DnatReverseKeyV4)> = Vec::new();
+            let inserted_fwd: DnatForwardKeyV4;
+            {
+                let mut guard = shard.map.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = guard.get(&key) {
+                    let expired = existing.is_expired(key.proto, now_ns);
+                    let same_owner = existing.vip_ip == vip_ip
+                        && existing.vip_port == vip_port
+                        && existing.orig_client_ip == orig_client_ip
+                        && existing.orig_client_port == stored_orig_port
+                        && existing.redundancy_group == redundancy_group;
+                    if !expired && !same_owner {
+                        // Never hijack an active session belonging to another client.
+                        continue;
+                    }
+                    if !expired && !bare_syn && same_owner {
+                        existing.advance_forward(key.proto, tcp_flags, now_ns);
+                        return Some(DnatForwardRecord {
+                            is_new: false,
+                            translated_sport,
+                        });
+                    }
+                    if expired && !same_owner {
+                        expired_fwds.push((existing.forward_key(&key), key));
+                    }
+                    // Replace same-owner bare-SYN or expired slot (shard len unchanged).
+                    let new_entry = DnatReverseEntryV4 {
+                        vip_ip,
+                        vip_port,
+                        orig_client_ip,
+                        orig_client_port: stored_orig_port,
+                        redundancy_group,
+                        state: AtomicU8::new(LbDnatTcpState::New as u8),
+                        last_seen_ns: AtomicU64::new(now_ns),
+                    };
+                    new_entry.advance_forward(key.proto, tcp_flags, now_ns);
+                    inserted_fwd = new_entry.forward_key(&key);
+                    guard.insert(key, new_entry);
+                } else {
+                    if guard.len() >= LB_DNAT_MAX_PER_SHARD {
+                        let before = guard.len();
+                        guard.retain(|k, e| {
+                            if e.is_expired(k.proto, now_ns) {
+                                expired_fwds.push((e.forward_key(k), *k));
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        let removed = before.saturating_sub(guard.len());
+                        if removed > 0 {
+                            self.active_v4.fetch_sub(removed as u64, Ordering::Relaxed);
+                        }
+                        if guard.len() >= LB_DNAT_MAX_PER_SHARD {
+                            drop(guard);
+                            for (old_fwd, old_rkey) in expired_fwds {
+                                self.remove_forward_if_matches_v4(old_fwd, old_rkey);
+                            }
+                            return None;
+                        }
+                    }
 
-            if guard.len() >= LB_DNAT_MAX_PER_SHARD {
-                let before = guard.len();
-                guard.retain(|k, e| !e.is_expired(k.proto, now_ns));
-                let removed = before.saturating_sub(guard.len());
-                if removed > 0 {
-                    self.active_v4.fetch_sub(removed as u64, Ordering::Relaxed);
-                }
-                if guard.len() >= LB_DNAT_MAX_PER_SHARD {
-                    return None;
+                    let new_entry = DnatReverseEntryV4 {
+                        vip_ip,
+                        vip_port,
+                        orig_client_ip,
+                        orig_client_port: stored_orig_port,
+                        redundancy_group,
+                        state: AtomicU8::new(LbDnatTcpState::New as u8),
+                        last_seen_ns: AtomicU64::new(now_ns),
+                    };
+                    new_entry.advance_forward(key.proto, tcp_flags, now_ns);
+                    inserted_fwd = new_entry.forward_key(&key);
+                    guard.insert(key, new_entry);
+                    self.active_v4.fetch_add(1, Ordering::Relaxed);
                 }
             }
-
-            let new_entry = DnatReverseEntryV4 {
-                vip_ip,
-                vip_port,
-                orig_client_ip,
-                orig_client_port: stored_orig_port,
-                redundancy_group,
-                state: AtomicU8::new(LbDnatTcpState::New as u8),
-                last_seen_ns: AtomicU64::new(now_ns),
-            };
-            new_entry.advance_forward(key.proto, tcp_flags, now_ns);
-            guard.insert(key, new_entry);
-            self.active_v4.fetch_add(1, Ordering::Relaxed);
+            for (old_fwd, old_rkey) in expired_fwds {
+                self.remove_forward_if_matches_v4(old_fwd, old_rkey);
+            }
+            self.insert_forward_v4(inserted_fwd, key);
             return Some(DnatForwardRecord {
                 is_new: true,
                 translated_sport,
@@ -580,7 +852,11 @@ impl LbDnatStore {
                 let mut key = base_key;
                 key.client_port = cand_port;
                 let translated_sport = (cand_port != orig_sport).then_some(cand_port);
-                let stored_orig_port = if cand_port != orig_sport { orig_sport } else { 0 };
+                let stored_orig_port = if cand_port != orig_sport {
+                    orig_sport
+                } else {
+                    0
+                };
                 let shard = &self.shards_v6[key.shard_idx()];
                 let r = shard.map.read().unwrap_or_else(|e| e.into_inner());
                 if let Some(existing) = r.get(&key) {
@@ -606,68 +882,92 @@ impl LbDnatStore {
             let mut key = base_key;
             key.client_port = cand_port;
             let translated_sport = (cand_port != orig_sport).then_some(cand_port);
-            let stored_orig_port = if cand_port != orig_sport { orig_sport } else { 0 };
+            let stored_orig_port = if cand_port != orig_sport {
+                orig_sport
+            } else {
+                0
+            };
             let shard = &self.shards_v6[key.shard_idx()];
 
-            let mut guard = shard.map.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = guard.get(&key) {
-                let expired = existing.is_expired(key.proto, now_ns);
-                let same_owner = existing.vip_ip == vip_ip
-                    && existing.vip_port == vip_port
-                    && existing.orig_client_ip == orig_client_ip
-                    && existing.orig_client_port == stored_orig_port
-                    && existing.redundancy_group == redundancy_group;
-                if !expired && !same_owner {
-                    continue;
-                }
-                if !expired && !bare_syn && same_owner {
-                    existing.advance_forward(key.proto, tcp_flags, now_ns);
-                    return Some(DnatForwardRecord {
-                        is_new: false,
-                        translated_sport,
-                    });
-                }
-                let new_entry = DnatReverseEntryV6 {
-                    vip_ip,
-                    vip_port,
-                    orig_client_ip,
-                    orig_client_port: stored_orig_port,
-                    redundancy_group,
-                    state: AtomicU8::new(LbDnatTcpState::New as u8),
-                    last_seen_ns: AtomicU64::new(now_ns),
-                };
-                new_entry.advance_forward(key.proto, tcp_flags, now_ns);
-                guard.insert(key, new_entry);
-                return Some(DnatForwardRecord {
-                    is_new: true,
-                    translated_sport,
-                });
-            }
+            let mut expired_fwds: Vec<(DnatForwardKeyV6, DnatReverseKeyV6)> = Vec::new();
+            let inserted_fwd: DnatForwardKeyV6;
+            {
+                let mut guard = shard.map.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = guard.get(&key) {
+                    let expired = existing.is_expired(key.proto, now_ns);
+                    let same_owner = existing.vip_ip == vip_ip
+                        && existing.vip_port == vip_port
+                        && existing.orig_client_ip == orig_client_ip
+                        && existing.orig_client_port == stored_orig_port
+                        && existing.redundancy_group == redundancy_group;
+                    if !expired && !same_owner {
+                        continue;
+                    }
+                    if !expired && !bare_syn && same_owner {
+                        existing.advance_forward(key.proto, tcp_flags, now_ns);
+                        return Some(DnatForwardRecord {
+                            is_new: false,
+                            translated_sport,
+                        });
+                    }
+                    if expired && !same_owner {
+                        expired_fwds.push((existing.forward_key(&key), key));
+                    }
+                    let new_entry = DnatReverseEntryV6 {
+                        vip_ip,
+                        vip_port,
+                        orig_client_ip,
+                        orig_client_port: stored_orig_port,
+                        redundancy_group,
+                        state: AtomicU8::new(LbDnatTcpState::New as u8),
+                        last_seen_ns: AtomicU64::new(now_ns),
+                    };
+                    new_entry.advance_forward(key.proto, tcp_flags, now_ns);
+                    inserted_fwd = new_entry.forward_key(&key);
+                    guard.insert(key, new_entry);
+                } else {
+                    if guard.len() >= LB_DNAT_MAX_PER_SHARD {
+                        let before = guard.len();
+                        guard.retain(|k, e| {
+                            if e.is_expired(k.proto, now_ns) {
+                                expired_fwds.push((e.forward_key(k), *k));
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        let removed = before.saturating_sub(guard.len());
+                        if removed > 0 {
+                            self.active_v6.fetch_sub(removed as u64, Ordering::Relaxed);
+                        }
+                        if guard.len() >= LB_DNAT_MAX_PER_SHARD {
+                            drop(guard);
+                            for (old_fwd, old_rkey) in expired_fwds {
+                                self.remove_forward_if_matches_v6(old_fwd, old_rkey);
+                            }
+                            return None;
+                        }
+                    }
 
-            if guard.len() >= LB_DNAT_MAX_PER_SHARD {
-                let before = guard.len();
-                guard.retain(|k, e| !e.is_expired(k.proto, now_ns));
-                let removed = before.saturating_sub(guard.len());
-                if removed > 0 {
-                    self.active_v6.fetch_sub(removed as u64, Ordering::Relaxed);
-                }
-                if guard.len() >= LB_DNAT_MAX_PER_SHARD {
-                    return None;
+                    let new_entry = DnatReverseEntryV6 {
+                        vip_ip,
+                        vip_port,
+                        orig_client_ip,
+                        orig_client_port: stored_orig_port,
+                        redundancy_group,
+                        state: AtomicU8::new(LbDnatTcpState::New as u8),
+                        last_seen_ns: AtomicU64::new(now_ns),
+                    };
+                    new_entry.advance_forward(key.proto, tcp_flags, now_ns);
+                    inserted_fwd = new_entry.forward_key(&key);
+                    guard.insert(key, new_entry);
+                    self.active_v6.fetch_add(1, Ordering::Relaxed);
                 }
             }
-
-            let new_entry = DnatReverseEntryV6 {
-                vip_ip,
-                vip_port,
-                orig_client_ip,
-                orig_client_port: stored_orig_port,
-                redundancy_group,
-                state: AtomicU8::new(LbDnatTcpState::New as u8),
-                last_seen_ns: AtomicU64::new(now_ns),
-            };
-            new_entry.advance_forward(key.proto, tcp_flags, now_ns);
-            guard.insert(key, new_entry);
-            self.active_v6.fetch_add(1, Ordering::Relaxed);
+            for (old_fwd, old_rkey) in expired_fwds {
+                self.remove_forward_if_matches_v6(old_fwd, old_rkey);
+            }
+            self.insert_forward_v6(inserted_fwd, key);
             return Some(DnatForwardRecord {
                 is_new: true,
                 translated_sport,
@@ -734,6 +1034,62 @@ impl LbDnatStore {
         })
     }
 
+    fn sweep_shard_v4(&self, idx: usize, now_ns: u64) {
+        let mut expired_fwds: Vec<(DnatForwardKeyV4, DnatReverseKeyV4)> = Vec::new();
+        {
+            let mut guard = self.shards_v4[idx]
+                .map
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if !guard.is_empty() {
+                let before = guard.len();
+                guard.retain(|k, e| {
+                    if e.is_expired(k.proto, now_ns) {
+                        expired_fwds.push((e.forward_key(k), *k));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                let removed = before.saturating_sub(guard.len());
+                if removed > 0 {
+                    self.active_v4.fetch_sub(removed as u64, Ordering::Relaxed);
+                }
+            }
+        }
+        for (fwd, rkey) in expired_fwds {
+            self.remove_forward_if_matches_v4(fwd, rkey);
+        }
+    }
+
+    fn sweep_shard_v6(&self, idx: usize, now_ns: u64) {
+        let mut expired_fwds: Vec<(DnatForwardKeyV6, DnatReverseKeyV6)> = Vec::new();
+        {
+            let mut guard = self.shards_v6[idx]
+                .map
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if !guard.is_empty() {
+                let before = guard.len();
+                guard.retain(|k, e| {
+                    if e.is_expired(k.proto, now_ns) {
+                        expired_fwds.push((e.forward_key(k), *k));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                let removed = before.saturating_sub(guard.len());
+                if removed > 0 {
+                    self.active_v6.fetch_sub(removed as u64, Ordering::Relaxed);
+                }
+            }
+        }
+        for (fwd, rkey) in expired_fwds {
+            self.remove_forward_if_matches_v6(fwd, rkey);
+        }
+    }
+
     /// Incremental off-hot-path housekeeping sweep: reaps expired entries from
     /// 1 IPv4 shard and 1 IPv6 shard per tick (zero RX-path stop-the-world stalls).
     pub(crate) fn sweep_one_shard(&self, now_ns: u64) {
@@ -744,32 +1100,10 @@ impl LbDnatStore {
         }
         let idx = self.sweep_cursor.0.fetch_add(1, Ordering::Relaxed) & (LB_DNAT_SHARDS - 1);
         if has_v4 {
-            let mut guard = self.shards_v4[idx]
-                .map
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            if !guard.is_empty() {
-                let before = guard.len();
-                guard.retain(|k, e| !e.is_expired(k.proto, now_ns));
-                let removed = before.saturating_sub(guard.len());
-                if removed > 0 {
-                    self.active_v4.fetch_sub(removed as u64, Ordering::Relaxed);
-                }
-            }
+            self.sweep_shard_v4(idx, now_ns);
         }
         if has_v6 {
-            let mut guard = self.shards_v6[idx]
-                .map
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            if !guard.is_empty() {
-                let before = guard.len();
-                guard.retain(|k, e| !e.is_expired(k.proto, now_ns));
-                let removed = before.saturating_sub(guard.len());
-                if removed > 0 {
-                    self.active_v6.fetch_sub(removed as u64, Ordering::Relaxed);
-                }
-            }
+            self.sweep_shard_v6(idx, now_ns);
         }
     }
 
@@ -777,30 +1111,8 @@ impl LbDnatStore {
     #[cfg(test)]
     pub(crate) fn sweep_now(&self, now_ns: u64) {
         for idx in 0..LB_DNAT_SHARDS {
-            let mut guard = self.shards_v4[idx]
-                .map
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            if !guard.is_empty() {
-                let before = guard.len();
-                guard.retain(|k, e| !e.is_expired(k.proto, now_ns));
-                let removed = before.saturating_sub(guard.len());
-                if removed > 0 {
-                    self.active_v4.fetch_sub(removed as u64, Ordering::Relaxed);
-                }
-            }
-            let mut guard6 = self.shards_v6[idx]
-                .map
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            if !guard6.is_empty() {
-                let before = guard6.len();
-                guard6.retain(|k, e| !e.is_expired(k.proto, now_ns));
-                let removed = before.saturating_sub(guard6.len());
-                if removed > 0 {
-                    self.active_v6.fetch_sub(removed as u64, Ordering::Relaxed);
-                }
-            }
+            self.sweep_shard_v4(idx, now_ns);
+            self.sweep_shard_v6(idx, now_ns);
         }
     }
 
