@@ -3,9 +3,14 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -692,4 +697,181 @@ func TestCNIIPAMMultiRangeFallbackAndUnsupportedShapeRejection19673(t *testing.T
 			})
 		}
 	})
+}
+
+func extractInstallCNIScript(t *testing.T, manifest string) string {
+	t.Helper()
+	lines := strings.Split(manifest, "\n")
+	inInit := false
+	inScript := false
+	scriptIndent := 0
+	var out []string
+	for _, line := range lines {
+		if !inInit {
+			if strings.Contains(line, "- name: install-cni") {
+				inInit = true
+			}
+			continue
+		}
+		if !inScript {
+			if strings.TrimSpace(line) == "- |" {
+				inScript = true
+			}
+			continue
+		}
+		if strings.TrimSpace(line) == "" {
+			out = append(out, "")
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		if scriptIndent == 0 {
+			scriptIndent = indent
+		}
+		if indent < scriptIndent {
+			break
+		}
+		out = append(out, line[scriptIndent:])
+	}
+	if len(out) == 0 {
+		t.Fatal("failed to extract install-cni shell script from deploy/k8s/xpf-daemonset.yaml")
+	}
+	return strings.Join(out, "\n") + "\n"
+}
+
+func TestDaemonSetInstallCNIResolvesPerNodePodCIDR19674(t *testing.T) {
+	dsPath := filepath.Join("..", "..", "deploy", "k8s", "xpf-daemonset.yaml")
+	tmplPath := filepath.Join("..", "..", "deploy", "k8s", "10-xpf.conflist")
+	rawDS, err := os.ReadFile(dsPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", dsPath, err)
+	}
+	dsText := string(rawDS)
+	if strings.Contains(dsText, "10.42.0.0/24") {
+		t.Fatalf("xpf-daemonset.yaml still hardcodes shared pod CIDR 10.42.0.0/24")
+	}
+	script := extractInstallCNIScript(t, dsText)
+
+	nodeCIDRs := map[string]string{
+		"node-a":       `{"metadata":{"name":"node-a"},"spec":{"podCIDR":"10.42.1.0/24"}}`,
+		"node-b":       `{"metadata":{"name":"node-b"},"spec":{"podCIDRs":["10.42.2.0/24"]}}`,
+		"node-missing": `{"metadata":{"name":"node-missing"},"spec":{}}`,
+	}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-sa-token" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		node := strings.TrimPrefix(r.URL.Path, "/api/v1/nodes/")
+		body, ok := nodeCIDRs[node]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saDir := t.TempDir()
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	if err := os.WriteFile(filepath.Join(saDir, "ca.crt"), certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(saDir, "token"), []byte("test-sa-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fakeBin := filepath.Join(t.TempDir(), "xpf-cni")
+	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	runInstall := func(nodeName string) (string, error) {
+		binDst := t.TempDir()
+		confDst := t.TempDir()
+		cmd := exec.Command("/bin/sh", "-eu", "-c", script)
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"NODE_NAME=" + nodeName,
+			"KUBERNETES_SERVICE_HOST=" + u.Hostname(),
+			"KUBERNETES_SERVICE_PORT_HTTPS=" + u.Port(),
+			"XPF_K8S_SA_DIR=" + saDir,
+			"XPF_CNI_BIN_SRC=" + fakeBin,
+			"XPF_CNI_BIN_DST=" + binDst,
+			"XPF_CNI_CONF_TMPL=" + tmplPath,
+			"XPF_CNI_CONF_DST=" + confDst,
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return filepath.Join(confDst, "10-xpf.conflist"), errors.New(string(out))
+		}
+		return filepath.Join(confDst, "10-xpf.conflist"), nil
+	}
+
+	// Missing node podCIDR must fail closed and never install a shared conflist.
+	missingConf, err := runInstall("node-missing")
+	if err == nil {
+		t.Fatalf("install-cni succeeded despite missing spec.podCIDR on node-missing")
+	}
+	if _, statErr := os.Stat(missingConf); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected no conflist written when podCIDR is missing, stat err=%v", statErr)
+	}
+
+	// Two nodes with distinct podCIDRs must render valid conflists that yield
+	// disjoint first-pod allocations from empty node-local IPAM directories.
+	allocateFirst := func(conflistPath string) netip.Prefix {
+		t.Helper()
+		raw, err := os.ReadFile(conflistPath)
+		if err != nil {
+			t.Fatalf("read rendered conflist %s: %v", conflistPath, err)
+		}
+		if strings.Contains(string(raw), "__XPF_NODE_POD_CIDR__") {
+			t.Fatalf("rendered conflist still contains placeholder: %s", string(raw))
+		}
+		var list struct {
+			CNIVersion string            `json:"cniVersion"`
+			Name       string            `json:"name"`
+			Plugins    []json.RawMessage `json:"plugins"`
+		}
+		if err := json.Unmarshal(raw, &list); err != nil {
+			t.Fatalf("decode rendered conflist: %v", err)
+		}
+		var plug map[string]any
+		if err := json.Unmarshal(list.Plugins[0], &plug); err != nil {
+			t.Fatalf("decode plugin entry: %v", err)
+		}
+		plug["cniVersion"] = list.CNIVersion
+		plug["name"] = list.Name
+		plugBytes, err := json.Marshal(plug)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conf, err := LoadNetConf(plugBytes)
+		if err != nil {
+			t.Fatalf("LoadNetConf rendered plugin: %v", err)
+		}
+		conf.IPAM.DataDir = t.TempDir()
+		ip, err := NewLinuxBackend().AllocateIP(conf, CmdArgs{ContainerID: "first-pod", IfName: "eth0"})
+		if err != nil {
+			t.Fatalf("AllocateIP from rendered conflist: %v", err)
+		}
+		return ip
+	}
+
+	confA, err := runInstall("node-a")
+	if err != nil {
+		t.Fatalf("install-cni node-a failed: %v", err)
+	}
+	confB, err := runInstall("node-b")
+	if err != nil {
+		t.Fatalf("install-cni node-b failed: %v", err)
+	}
+	ipA := allocateFirst(confA)
+	ipB := allocateFirst(confB)
+	if ipA.Addr() == ipB.Addr() || ipA.Addr() != netip.MustParseAddr("10.42.1.2") || ipB.Addr() != netip.MustParseAddr("10.42.2.2") {
+		t.Fatalf("two nodes must allocate disjoint per-node pod IPs; got node-a=%s node-b=%s", ipA, ipB)
+	}
 }
