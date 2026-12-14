@@ -19,7 +19,9 @@ use super::capture::sync_observability_mask_bit;
 use arc_swap::ArcSwapOption;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering,
+};
 
 #[path = "trace_record.rs"]
 mod record;
@@ -117,6 +119,8 @@ struct AtomicTraceSlot {
     nat_applied: AtomicBool,
     nat_kind: AtomicU8,
     nat_rule_id: AtomicU32,
+    nat_src_addr_family: AtomicU8,
+    nat_dst_addr_family: AtomicU8,
     nat_src_ip_lo: AtomicU64,
     nat_src_ip_hi: AtomicU64,
     nat_dst_ip_lo: AtomicU64,
@@ -162,6 +166,8 @@ impl AtomicTraceSlot {
             nat_applied: AtomicBool::new(false),
             nat_kind: AtomicU8::new(0),
             nat_rule_id: AtomicU32::new(0),
+            nat_src_addr_family: AtomicU8::new(0),
+            nat_dst_addr_family: AtomicU8::new(0),
             nat_src_ip_lo: AtomicU64::new(0),
             nat_src_ip_hi: AtomicU64::new(0),
             nat_dst_ip_lo: AtomicU64::new(0),
@@ -228,6 +234,10 @@ impl AtomicTraceSlot {
         self.nat_applied.store(rec.nat_applied, Ordering::Relaxed);
         self.nat_kind.store(rec.nat_kind, Ordering::Relaxed);
         self.nat_rule_id.store(rec.nat_rule_id, Ordering::Relaxed);
+        self.nat_src_addr_family
+            .store(rec.nat_src_addr_family, Ordering::Relaxed);
+        self.nat_dst_addr_family
+            .store(rec.nat_dst_addr_family, Ordering::Relaxed);
         Self::store_ip(&self.nat_src_ip_lo, &self.nat_src_ip_hi, &rec.nat_src_ip);
         Self::store_ip(&self.nat_dst_ip_lo, &self.nat_dst_ip_hi, &rec.nat_dst_ip);
         self.nat_src_port.store(rec.nat_src_port, Ordering::Relaxed);
@@ -286,6 +296,8 @@ impl AtomicTraceSlot {
             nat_applied: self.nat_applied.load(Ordering::Relaxed),
             nat_kind: self.nat_kind.load(Ordering::Relaxed),
             nat_rule_id: self.nat_rule_id.load(Ordering::Relaxed),
+            nat_src_addr_family: self.nat_src_addr_family.load(Ordering::Relaxed),
+            nat_dst_addr_family: self.nat_dst_addr_family.load(Ordering::Relaxed),
             nat_src_ip: Self::load_ip(&self.nat_src_ip_lo, &self.nat_src_ip_hi),
             nat_dst_ip: Self::load_ip(&self.nat_dst_ip_lo, &self.nat_dst_ip_hi),
             nat_src_port: self.nat_src_port.load(Ordering::Relaxed),
@@ -373,6 +385,8 @@ impl PacketTraceBuilder {
                 dst_ip: dst_bytes,
                 src_port,
                 dst_port,
+                nat_src_addr_family: addr_family,
+                nat_dst_addr_family: addr_family,
                 nat_src_ip: src_bytes,
                 nat_dst_ip: dst_bytes,
                 nat_src_port: src_port,
@@ -480,13 +494,15 @@ impl PacketTraceBuilder {
         post_src_port: u16,
         post_dst_port: u16,
     ) {
-        let (_, src_bytes) = ip_to_bytes(post_src_ip);
-        let (_, dst_bytes) = ip_to_bytes(post_dst_ip);
+        let (src_fam, src_bytes) = ip_to_bytes(post_src_ip);
+        let (dst_fam, dst_bytes) = ip_to_bytes(post_dst_ip);
         self.record.nat_applied = nat_kind != TRACE_NAT_NONE;
         self.record.nat_kind |= nat_kind;
         if rule_id != 0 {
             self.record.nat_rule_id = rule_id;
         }
+        self.record.nat_src_addr_family = src_fam;
+        self.record.nat_dst_addr_family = dst_fam;
         self.record.nat_src_ip = src_bytes;
         self.record.nat_dst_ip = dst_bytes;
         self.record.nat_src_port = post_src_port;
@@ -714,11 +730,21 @@ impl PacketTraceBuilder {
                 self.record_egress(TraceVerdict::LocalDelivery, res.local_ifindex, 0);
             }
             ForwardingDisposition::NoRoute => {
-                self.record_fib(TraceStageOutcome::Miss, decision.install_table_domain, 0, None);
+                self.record_fib(
+                    TraceStageOutcome::Miss,
+                    decision.install_table_domain,
+                    0,
+                    None,
+                );
                 self.record_drop(TraceDropReason::NoRoute);
             }
             ForwardingDisposition::DiscardRoute => {
-                self.record_fib(TraceStageOutcome::Drop, decision.install_table_domain, 0, None);
+                self.record_fib(
+                    TraceStageOutcome::Drop,
+                    decision.install_table_domain,
+                    0,
+                    None,
+                );
                 self.record_drop(TraceDropReason::DiscardRoute);
             }
             ForwardingDisposition::RejectRoute => {
@@ -739,13 +765,15 @@ impl PacketTraceBuilder {
                 );
                 self.record_drop(TraceDropReason::MissingNeighbor);
             }
-            ForwardingDisposition::HAInactive | ForwardingDisposition::ClusterTerminalHAInactive => {
+            ForwardingDisposition::HAInactive
+            | ForwardingDisposition::ClusterTerminalHAInactive => {
                 self.record_drop(TraceDropReason::HaInactive);
             }
             ForwardingDisposition::PolicyDenied => {
                 self.record_drop(TraceDropReason::PolicyDeny);
             }
-            ForwardingDisposition::NextTableUnsupported | ForwardingDisposition::TableUnavailable => {
+            ForwardingDisposition::NextTableUnsupported
+            | ForwardingDisposition::TableUnavailable => {
                 self.record_drop(TraceDropReason::NoRoute);
             }
         }
@@ -863,9 +891,15 @@ impl TraceHub {
         for _ in 0..max_packets {
             slots.push(AtomicTraceSlot::new());
         }
-        let mut session_id = self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let mut session_id = self
+            .generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
         if session_id == 0 {
-            session_id = self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            session_id = self
+                .generation
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
         }
         let active = Arc::new(ActiveTrace {
             session_id,

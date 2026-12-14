@@ -14,8 +14,8 @@ fn trace_builder_records_full_pipeline_ipv4_and_ipv6_with_pre_post_rewrite() {
     hub.arm(cfg, 1_000_000_000);
 
     // Non-matching port does not allocate a trace builder.
-    assert!(hub
-        .maybe_start_packet(
+    assert!(
+        hub.maybe_start_packet(
             1_000_001_000,
             0,
             10,
@@ -29,7 +29,8 @@ fn trace_builder_records_full_pipeline_ipv4_and_ipv6_with_pre_post_rewrite() {
             80,
             128,
         )
-        .is_none());
+        .is_none()
+    );
 
     // Matching packet records every stage verdict including SNAT pre/post 5-tuple.
     let mut builder = hub
@@ -80,7 +81,10 @@ fn trace_builder_records_full_pipeline_ipv4_and_ipv6_with_pre_post_rewrite() {
     assert_eq!(r.ingress_zone_id, 2);
     assert_eq!(r.egress_zone_id, 3);
     assert_eq!(ip_bytes_to_string(r.addr_family, &r.src_ip), "10.0.1.5");
-    assert_eq!(ip_bytes_to_string(r.addr_family, &r.nat_src_ip), "203.0.113.1");
+    assert_eq!(
+        ip_bytes_to_string(r.addr_family, &r.nat_src_ip),
+        "203.0.113.1"
+    );
     assert_eq!(r.src_port, 40000);
     assert_eq!(r.nat_src_port, 50123);
     assert!(r.nat_applied);
@@ -169,9 +173,118 @@ fn trace_hub_auto_disarms_on_cap_and_timeout_and_records_drop_reason() {
     assert_ne!(sid2, sid3);
     stale_builder.record_drop(TraceDropReason::NoRoute);
     assert!(!stale_builder.commit(&hub, 20_600_000_000));
-    assert!(hub.is_armed(), "stale session commit must not disarm session 3");
+    assert!(
+        hub.is_armed(),
+        "stale session commit must not disarm session 3"
+    );
     assert_eq!(hub.snapshot(20_600_000_000).records.len(), 0);
 
     assert!(!hub.check_expiry(22_500_000_000));
     assert!(!hub.is_armed());
+}
+
+#[test]
+fn trace_nat64_preserves_independent_post_nat_address_families_19686() {
+    let hub = TraceHub::new();
+    let mut cfg = TraceSessionConfig::default();
+    cfg.max_packets = 4;
+    cfg.timeout_secs = 30;
+    hub.arm(cfg, 1_000_000_000);
+
+    // 1. Forward NAT64: IPv6 -> IPv4.
+    let v6_src = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 5));
+    let v6_dst = IpAddr::V6(Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0xc000, 0x020a));
+    let mut fwd = hub
+        .maybe_start_packet(
+            1_000_001_000,
+            0,
+            10,
+            0,
+            0,
+            1,
+            6,
+            v6_src,
+            v6_dst,
+            40000,
+            443,
+            128,
+        )
+        .expect("start forward nat64 trace");
+    fwd.record_nat(
+        TRACE_NAT_NAT64 | TRACE_NAT_SNAT | TRACE_NAT_DNAT,
+        0,
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+        50001,
+        443,
+    );
+    fwd.record_egress(TraceVerdict::Forward, 20, 0);
+    assert!(fwd.commit(&hub, 1_000_002_000));
+
+    // 2. Reverse NAT64: IPv4 -> IPv6.
+    let v4_src = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+    let v4_dst = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+    let mut rev = hub
+        .maybe_start_packet(
+            1_000_003_000,
+            0,
+            20,
+            0,
+            0,
+            2,
+            6,
+            v4_src,
+            v4_dst,
+            443,
+            50001,
+            128,
+        )
+        .expect("start reverse nat64 trace");
+    rev.record_nat(
+        TRACE_NAT_NAT64 | TRACE_NAT_SNAT | TRACE_NAT_DNAT,
+        0,
+        v6_dst,
+        v6_src,
+        443,
+        40000,
+    );
+    rev.record_egress(TraceVerdict::Forward, 10, 0);
+    assert!(rev.commit(&hub, 1_000_004_000));
+
+    let snap = hub.snapshot(1_000_005_000);
+    assert_eq!(snap.records.len(), 2);
+
+    let r_fwd = &snap.records[0];
+    assert_eq!(r_fwd.addr_family, libc::AF_INET6 as u8);
+    assert_eq!(r_fwd.nat_src_addr_family, libc::AF_INET as u8);
+    assert_eq!(r_fwd.nat_dst_addr_family, libc::AF_INET as u8);
+    assert_eq!(
+        ip_bytes_to_string(r_fwd.addr_family, &r_fwd.src_ip),
+        "2001:db8:1::5"
+    );
+    assert_eq!(
+        ip_bytes_to_string(r_fwd.nat_src_addr_family, &r_fwd.nat_src_ip),
+        "198.51.100.1"
+    );
+    assert_eq!(
+        ip_bytes_to_string(r_fwd.nat_dst_addr_family, &r_fwd.nat_dst_ip),
+        "192.0.2.10"
+    );
+
+    let r_rev = &snap.records[1];
+    assert_eq!(r_rev.addr_family, libc::AF_INET as u8);
+    assert_eq!(r_rev.nat_src_addr_family, libc::AF_INET6 as u8);
+    assert_eq!(r_rev.nat_dst_addr_family, libc::AF_INET6 as u8);
+    assert_eq!(
+        ip_bytes_to_string(r_rev.addr_family, &r_rev.src_ip),
+        "192.0.2.10"
+    );
+    assert_eq!(
+        ip_bytes_to_string(r_rev.nat_src_addr_family, &r_rev.nat_src_ip),
+        "64:ff9b::c000:20a"
+    );
+    assert_eq!(
+        ip_bytes_to_string(r_rev.nat_dst_addr_family, &r_rev.nat_dst_ip),
+        "2001:db8:1::5"
+    );
 }

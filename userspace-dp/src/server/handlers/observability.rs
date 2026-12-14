@@ -567,12 +567,22 @@ fn attach_trace_snapshot(guard: &ServerState, now_ns: u64, response: &mut Contro
                 nat_kind: nat_kind_label(r.nat_kind),
                 nat_rule_id: r.nat_rule_id,
                 nat_src_ip: if r.nat_applied {
-                    ip_bytes_to_string(r.addr_family, &r.nat_src_ip)
+                    let fam = if r.nat_src_addr_family != 0 {
+                        r.nat_src_addr_family
+                    } else {
+                        r.addr_family
+                    };
+                    ip_bytes_to_string(fam, &r.nat_src_ip)
                 } else {
                     String::new()
                 },
                 nat_dst_ip: if r.nat_applied {
-                    ip_bytes_to_string(r.addr_family, &r.nat_dst_ip)
+                    let fam = if r.nat_dst_addr_family != 0 {
+                        r.nat_dst_addr_family
+                    } else {
+                        r.addr_family
+                    };
+                    ip_bytes_to_string(fam, &r.nat_dst_ip)
                 } else {
                     String::new()
                 },

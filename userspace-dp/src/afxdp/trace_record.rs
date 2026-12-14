@@ -316,6 +316,8 @@ pub(crate) struct TraceRecord {
     pub nat_applied: bool,
     pub nat_kind: u8,
     pub nat_rule_id: u32,
+    pub nat_src_addr_family: u8,
+    pub nat_dst_addr_family: u8,
     pub nat_src_ip: [u8; 16],
     pub nat_dst_ip: [u8; 16],
     pub nat_src_port: u16,
