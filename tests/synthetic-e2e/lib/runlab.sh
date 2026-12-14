@@ -16,6 +16,16 @@ SCRIPT="$HERE/$SCENARIO/run.sh"
 
 [ -x "$SCRIPT" ] || { echo "runlab: missing executable $SCRIPT" >&2; exit 2; }
 
+if ! [[ "$TIMEOUT_SECS" =~ ^[1-9][0-9]*$ ]]; then
+	echo "runlab: FAIL: invalid timeout-secs '${TIMEOUT_SECS}' (want positive integer)" >&2
+	exit 2
+fi
+
+if ! command -v timeout >/dev/null 2>&1; then
+	echo "runlab: FAIL: timeout is required to enforce ${TIMEOUT_SECS}s hard scenario deadline" >&2
+	exit 1
+fi
+
 NEED_UNSHARE=0
 if [ "$(id -u)" -eq 0 ]; then
 	if ! command -v unshare >/dev/null 2>&1; then
@@ -25,36 +35,18 @@ if [ "$(id -u)" -eq 0 ]; then
 	NEED_UNSHARE=1
 fi
 
-run_isolated() {
-	if [ "$NEED_UNSHARE" -eq 1 ]; then
-		# Private mount + network namespace with private tmpfs on /run/netns:
-		# every `ip netns add` and veth inside the scenario lives strictly inside
-		# this ephemeral sandbox and vanishes atomically on exit or SIGKILL.
-		# shellcheck disable=SC2016
+if [ "$NEED_UNSHARE" -eq 1 ]; then
+	# Private mount + network namespace with private tmpfs on /run/netns:
+	# every `ip netns add` and veth inside the scenario lives strictly inside
+	# this ephemeral sandbox and vanishes atomically on exit or SIGKILL.
+	# shellcheck disable=SC2016
+	timeout --signal=TERM --kill-after=5 "${TIMEOUT_SECS}" \
 		unshare --mount --net --propagation private bash -euo pipefail -c '
 			mkdir -p /run/netns
 			mount -t tmpfs -o mode=0755 tmpfs /run/netns
 			export XPF_SYNTHETIC_E2E_ISOLATED=1
 			exec bash "$1"
 		' _ "$SCRIPT"
-	else
-		bash "$SCRIPT"
-	fi
-}
-
-if command -v timeout >/dev/null 2>&1; then
-	if [ "$NEED_UNSHARE" -eq 1 ]; then
-		# shellcheck disable=SC2016
-		timeout --signal=TERM --kill-after=5 "${TIMEOUT_SECS}" \
-			unshare --mount --net --propagation private bash -euo pipefail -c '
-				mkdir -p /run/netns
-				mount -t tmpfs -o mode=0755 tmpfs /run/netns
-				export XPF_SYNTHETIC_E2E_ISOLATED=1
-				exec bash "$1"
-			' _ "$SCRIPT"
-	else
-		timeout --signal=TERM --kill-after=5 "${TIMEOUT_SECS}" bash "$SCRIPT"
-	fi
 else
-	run_isolated
+	timeout --signal=TERM --kill-after=5 "${TIMEOUT_SECS}" bash "$SCRIPT"
 fi

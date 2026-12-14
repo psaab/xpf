@@ -119,6 +119,49 @@ EOF
 		trap - EXIT
 		echo "PASS  runlab.sh fails closed when root lacks unshare"
 
+		# Verify runlab.sh fails closed when timeout is missing (never runs a
+		# blocking scenario unbounded) and terminates a blocking scenario when
+		# timeout is present.
+		tmp_to=$(mktemp -d)
+		trap 'rm -rf "$tmp_to"' EXIT
+		mkdir -p "$tmp_to/lib" "$tmp_to/99-hang" "$tmp_to/bin"
+		cp "$HERE/lib/runlab.sh" "$tmp_to/lib/runlab.sh"
+		cat >"$tmp_to/99-hang/run.sh" <<EOF
+#!/usr/bin/env bash
+touch "$tmp_to/started"
+sleep 30
+EOF
+		chmod +x "$tmp_to/99-hang/run.sh"
+		printf '#!/usr/bin/env bash\necho 1000\n' >"$tmp_to/bin/id"
+		chmod +x "$tmp_to/bin/id"
+		for tool in bash dirname sleep touch; do
+			ln -sf "$(command -v "$tool")" "$tmp_to/bin/$tool"
+		done
+		set +e
+		PATH="$tmp_to/bin" "$tmp_to/bin/bash" "$tmp_to/lib/runlab.sh" 1 99-hang >/dev/null 2>&1
+		to_missing_rc=$?
+		set -e
+		if [ "$to_missing_rc" -eq 0 ] || [ "$to_missing_rc" -eq 77 ]; then
+			echo "FAIL  runlab.sh should fail closed when timeout is missing (got rc=$to_missing_rc)" >&2
+			exit 1
+		fi
+		if [ -e "$tmp_to/started" ]; then
+			echo "FAIL  runlab.sh executed blocking scenario despite missing timeout" >&2
+			exit 1
+		fi
+		ln -sf "$(command -v timeout)" "$tmp_to/bin/timeout"
+		set +e
+		PATH="$tmp_to/bin" "$tmp_to/bin/bash" "$tmp_to/lib/runlab.sh" 1 99-hang >/dev/null 2>&1
+		to_hit_rc=$?
+		set -e
+		if [ "$to_hit_rc" -ne 124 ]; then
+			echo "FAIL  expected timeout exit code 124 for hanging scenario, got $to_hit_rc" >&2
+			exit 1
+		fi
+		rm -rf "$tmp_to"
+		trap - EXIT
+		echo "PASS  runlab.sh enforces hard timeout and fails closed when timeout is missing"
+
 		echo "synthetic-e2e selftest: ALL CHECKS PASSED"
 		;;
 	all)
