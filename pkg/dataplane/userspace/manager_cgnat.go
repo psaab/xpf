@@ -26,6 +26,9 @@ func (m *Manager) PBAExportSyncLeases() ([]PBABlockSyncWire, error) {
 		if err != nil {
 			return nil, err
 		}
+		if cursor > 0 && len(resp.PBASyncLeases) == 0 {
+			return nil, errors.New("pba sync export snapshot expired mid-paging")
+		}
 		all = append(all, resp.PBASyncLeases...)
 		if !resp.PBASyncMore || resp.PBASyncNextCursor <= cursor {
 			break

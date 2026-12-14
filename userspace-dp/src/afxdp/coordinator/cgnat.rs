@@ -14,54 +14,105 @@ use std::net::{IpAddr, Ipv4Addr};
 /// responses always stay safely under `MAX_CONTROL_RESPONSE_BYTES` (Seat 2 #9).
 pub(crate) const PBA_SYNC_EXPORT_DEFAULT_PAGE: usize = 2048;
 
+/// Bounded lifetime (30s) for a multi-page `pba_sync_export` snapshot (#19743).
+const PBA_EXPORT_SNAPSHOT_TTL_NS: u64 = 30_000_000_000;
+
+pub(in crate::afxdp) struct PbaExportSnapshot {
+    created_at_ns: u64,
+    records: Vec<(String, PbaBlockSyncRecord)>,
+}
+
 fn is_cgnat_pool_rule(r: &SourceNatRule) -> bool {
     r.pool_mode && r.pool_failure.is_none() && !r.off && !r.lenient_match_dropped
 }
 
 impl Coordinator {
     /// Export active and hold-down PBA block leases across every distinct pool
-    /// allocator with deterministic paging `(records, more, next_cursor)`.
+    /// allocator with snapshot-isolated deterministic paging
+    /// `(records, more, next_cursor)` (#19743).
     pub(crate) fn export_pba_leases_paged(
-        &self,
+        &mut self,
         cursor: u32,
         limit: u32,
     ) -> (Vec<(String, PbaBlockSyncRecord)>, bool, u32) {
-        let now_ns = monotonic_nanos();
+        self.export_pba_leases_paged_at(cursor, limit, monotonic_nanos())
+    }
+
+    pub(crate) fn export_pba_leases_paged_at(
+        &mut self,
+        cursor: u32,
+        limit: u32,
+        now_ns: u64,
+    ) -> (Vec<(String, PbaBlockSyncRecord)>, bool, u32) {
         let page_limit = if limit == 0 {
             PBA_SYNC_EXPORT_DEFAULT_PAGE
         } else {
             (limit as usize).min(PBA_SYNC_EXPORT_DEFAULT_PAGE)
         };
-        let mut seen = HashSet::new();
-        let mut all = Vec::new();
-        for rule in &self.forwarding.source_nat_rules {
-            if !is_cgnat_pool_rule(rule) || !rule.pool_allocator.is_pba_enabled() {
-                continue;
+        if cursor == 0 {
+            let mut seen = HashSet::new();
+            let mut all = Vec::new();
+            for rule in &self.forwarding.source_nat_rules {
+                if !is_cgnat_pool_rule(rule) || !rule.pool_allocator.is_pba_enabled() {
+                    continue;
+                }
+                if !seen.insert(rule.pool_allocator.debug_shared_identity()) {
+                    continue;
+                }
+                let _ = rule.pool_allocator.sweep_pba_expired(now_ns);
+                for rec in rule.pool_allocator.export_pba_leases(now_ns) {
+                    all.push((rule.pool_name.clone(), rec));
+                }
             }
-            if !seen.insert(rule.pool_allocator.debug_shared_identity()) {
-                continue;
+            all.sort_by(|(pa, a), (pb, b)| {
+                pa.cmp(pb)
+                    .then_with(|| a.external_ip.cmp(&b.external_ip))
+                    .then_with(|| a.port_low.cmp(&b.port_low))
+                    .then_with(|| a.subscriber_ip.cmp(&b.subscriber_ip))
+                    .then_with(|| a.routing_scope.cmp(&b.routing_scope))
+            });
+            if all.len() <= page_limit {
+                self.pba_export_snapshot = None;
+                return (all, false, 0);
             }
-            let _ = rule.pool_allocator.sweep_pba_expired(now_ns);
-            for rec in rule.pool_allocator.export_pba_leases(now_ns) {
-                all.push((rule.pool_name.clone(), rec));
-            }
+            let page = all[..page_limit].to_vec();
+            self.pba_export_snapshot = Some(PbaExportSnapshot {
+                created_at_ns: now_ns,
+                records: all,
+            });
+            return (page, true, page_limit as u32);
         }
-        // Deterministic ordering across pages.
-        all.sort_by(|(pa, a), (pb, b)| {
-            pa.cmp(pb)
-                .then_with(|| a.external_ip.cmp(&b.external_ip))
-                .then_with(|| a.port_low.cmp(&b.port_low))
-                .then_with(|| a.subscriber_ip.cmp(&b.subscriber_ip))
-                .then_with(|| a.routing_scope.cmp(&b.routing_scope))
-        });
-        let start = cursor as usize;
-        if start >= all.len() {
+
+        let Some(snap) = self.pba_export_snapshot.as_ref() else {
+            return (Vec::new(), false, 0);
+        };
+        if now_ns.saturating_sub(snap.created_at_ns) > PBA_EXPORT_SNAPSHOT_TTL_NS {
+            self.pba_export_snapshot = None;
             return (Vec::new(), false, 0);
         }
-        let end = (start + page_limit).min(all.len());
-        let more = end < all.len();
+        let start = cursor as usize;
+        if start >= snap.records.len() {
+            self.pba_export_snapshot = None;
+            return (Vec::new(), false, 0);
+        }
+        let elapsed_ns = now_ns.saturating_sub(snap.created_at_ns);
+        let end = (start + page_limit).min(snap.records.len());
+        let more = end < snap.records.len();
         let next_cursor = if more { end as u32 } else { 0 };
-        (all[start..end].to_vec(), more, next_cursor)
+        let page: Vec<(String, PbaBlockSyncRecord)> = snap.records[start..end]
+            .iter()
+            .map(|(pool, rec)| {
+                let mut aged = rec.clone();
+                aged.remaining_active_ns = aged.remaining_active_ns.saturating_sub(elapsed_ns);
+                aged.remaining_hold_down_ns =
+                    aged.remaining_hold_down_ns.saturating_sub(elapsed_ns);
+                (pool.clone(), aged)
+            })
+            .collect();
+        if !more {
+            self.pba_export_snapshot = None;
+        }
+        (page, more, next_cursor)
     }
 
     /// Import HA-replicated PBA block leases onto the standby dataplane. When
@@ -250,9 +301,7 @@ impl Coordinator {
             .into_iter()
             .filter(|v| pass1_keys.contains(&(v.check.clone(), v.pool_name.clone())))
             .collect();
-        let transient = pass1_violations
-            .len()
-            .saturating_sub(persistent.len()) as u32;
+        let transient = pass1_violations.len().saturating_sub(persistent.len()) as u32;
         NatConsistencyReportWire {
             consistent: persistent.is_empty(),
             pools_audited: pools as u64,
@@ -264,5 +313,165 @@ impl Coordinator {
             transient_findings: transient as u64,
             violations: persistent,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nat::{
+        InterfaceNatAllocators, NatHolder, NatScopeCtx, SourceNatLookup,
+        match_source_nat_result_for_tuple, parse_source_nat_rules, release_source_nat_allocation,
+    };
+    use crate::protocol::SourceNATRuleSnapshot;
+    use crate::session::SessionKey;
+    use std::net::Ipv4Addr;
+
+    fn make_pba_coordinator(
+        pool_name: &str,
+        ext_ip: &str,
+        port_low: u16,
+        port_high: u16,
+        block_size: u16,
+        hold_down_secs: u32,
+        active_timeout_secs: u32,
+    ) -> Coordinator {
+        let mut coord = Coordinator::new();
+        let snap = SourceNATRuleSnapshot {
+            rule_set: "rs-cgnat".into(),
+            name: format!("r-{pool_name}"),
+            from_zone: "trust".into(),
+            to_zone: "untrust".into(),
+            pool_name: pool_name.into(),
+            pool_addresses: vec![format!("{ext_ip}/32")],
+            port_low,
+            port_high,
+            pba_block_size: block_size,
+            pba_max_blocks_per_host: 1,
+            pba_active_block_timeout_secs: active_timeout_secs,
+            pba_block_hold_down_secs: hold_down_secs,
+            ..Default::default()
+        };
+        coord.forwarding.source_nat_rules = parse_source_nat_rules(&[snap]);
+        coord
+    }
+
+    #[test]
+    fn pba_paged_export_snapshot_survives_inter_page_expiry_without_skip_19743() {
+        let mut coord = make_pba_coordinator("pba1", "203.0.113.10", 1024, 3072, 1, 5, 0);
+        let iface_allocs = InterfaceNatAllocators::default();
+        let scope = NatScopeCtx::default();
+        let t0 = 10_000_000_000u64;
+
+        // Allocate 2049 distinct 1-port PBA blocks across 2049 subscribers.
+        let mut first_key = None;
+        let mut first_nat = None;
+        for idx in 0..2049u32 {
+            let sub = IpAddr::V4(Ipv4Addr::new(100, 64, (idx >> 8) as u8, (idx & 0xff) as u8));
+            let dst = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+            let mut counter = None;
+            let SourceNatLookup::Matched(nat) = match_source_nat_result_for_tuple(
+                &iface_allocs,
+                &coord.forwarding.source_nat_rules,
+                &scope,
+                "trust",
+                "untrust",
+                sub,
+                dst,
+                Some(17),
+                40000,
+                53,
+                None,
+                None,
+                t0,
+                false,
+                false,
+                NatHolder::Untracked,
+                &mut counter,
+            ) else {
+                panic!("PBA allocation {idx} failed");
+            };
+            if nat.rewrite_src_port == Some(1024) {
+                first_key = Some(SessionKey {
+                    addr_family: libc::AF_INET as u8,
+                    protocol: 17,
+                    src_ip: sub,
+                    dst_ip: dst,
+                    src_port: 40000,
+                    dst_port: 53,
+                    discriminator: Default::default(),
+                    routing_domain: 0,
+                });
+                first_nat = Some(nat);
+            }
+        }
+        // Release the lowest-port block (port 1024) at t0 -> enters 5s hold-down.
+        let k0 = first_key.expect("port 1024 allocated");
+        let n0 = first_nat.expect("port 1024 nat decision");
+        assert!(release_source_nat_allocation(
+            &iface_allocs,
+            &coord.forwarding.source_nat_rules,
+            &k0,
+            n0,
+            false,
+            t0,
+        ));
+
+        // Page 1 at t0 + 1s (before port 1024's hold-down expires): 2048 leases.
+        let (page1, more1, cursor1) = coord.export_pba_leases_paged_at(0, 2048, t0 + 1_000_000_000);
+        assert_eq!(page1.len(), 2048);
+        assert!(more1);
+        assert_eq!(cursor1, 2048);
+
+        // Before page 2, port 1024's 5s hold-down expires at t0 + 6s and is swept!
+        let swept = coord.forwarding.source_nat_rules[0]
+            .pool_allocator
+            .sweep_pba_expired(t0 + 6_000_000_000);
+        assert_eq!(
+            swept, 1,
+            "lowest-key hold-down block must expire between pages"
+        );
+
+        // Page 2 MUST still deliver the 2049th live lease (port 3072) instead of
+        // returning empty because the live vector shrank to 2048!
+        let (page2, more2, cursor2) =
+            coord.export_pba_leases_paged_at(cursor1, 2048, t0 + 6_000_000_000);
+        assert_eq!(
+            page2.len(),
+            1,
+            "tail live lease must not be skipped on inter-page expiry"
+        );
+        assert!(!more2);
+        assert_eq!(cursor2, 0);
+        assert!(
+            coord.pba_export_snapshot.is_none(),
+            "snapshot must be released on final page"
+        );
+
+        // Verify exact 2049 unique ports (1024..=3072) across page1 + page2.
+        let mut seen_ports = HashSet::new();
+        for (_, rec) in page1.into_iter().chain(page2.into_iter()) {
+            assert!(
+                seen_ports.insert(rec.port_low),
+                "duplicate port {}",
+                rec.port_low
+            );
+        }
+        assert_eq!(seen_ports.len(), 2049);
+        assert!(
+            seen_ports.contains(&3072),
+            "tail live block 3072 must be exported"
+        );
+
+        // Verify snapshot TTL expires abandoned cursors cleanly.
+        let (_, more_ttl, cur_ttl) = coord.export_pba_leases_paged_at(0, 1024, t0 + 7_000_000_000);
+        assert!(more_ttl);
+        let (after_ttl, more_after, _) = coord.export_pba_leases_paged_at(
+            cur_ttl,
+            1024,
+            t0 + 7_000_000_000 + PBA_EXPORT_SNAPSHOT_TTL_NS + 1,
+        );
+        assert!(after_ttl.is_empty() && !more_after);
+        assert!(coord.pba_export_snapshot.is_none());
     }
 }

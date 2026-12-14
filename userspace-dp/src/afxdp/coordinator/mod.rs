@@ -524,6 +524,9 @@ pub struct Coordinator {
     /// #18534: source of `ForwardingState::publish_epoch`, advanced on every
     /// forwarding publish.
     pub(crate) forwarding_publish_epoch_counter: u64,
+    /// #19743: bounded-lifetime snapshot for multi-page `pba_sync_export` so
+    /// lower-key expirations or insertions between pages never shift cursors.
+    pub(in crate::afxdp) pba_export_snapshot: Option<cgnat::PbaExportSnapshot>,
     pub(crate) reconcile_calls: u64,
     /// #2522: count of teardowns that paid the 500ms mlx5 zero-copy
     /// EBUSY quiesce. Bumped only when live workers were torn down AND a
@@ -859,6 +862,7 @@ impl Coordinator {
             pptp_epoch_counter: 0,
             geoip_epoch_counter: 0,
             forwarding_publish_epoch_counter: 0,
+            pba_export_snapshot: None,
             reconcile_calls: 0,
             reconcile_quiesce_count: 0,
             last_bind_failures: BTreeMap::new(),
