@@ -1159,6 +1159,10 @@ func (d *Daemon) monitorLinkState(ctx context.Context) {
 					seeded = true
 				}
 			}
+			if update.Header.Type == unix.RTM_DELLINK {
+				d.retireLinkState(prevOper, attrs.Index, attrs.Name, linkAdminUp(attrs), seeded)
+				return
+			}
 			d.applyLinkState(prevOper, attrs.Index, attrs.Name,
 				linkOperUp(attrs), linkAdminUp(attrs), seeded)
 		},
@@ -1177,6 +1181,7 @@ func (d *Daemon) resyncLinkState(prevOper map[int]bool, emit bool) bool {
 	if lister == nil {
 		lister = netlink.LinkList
 	}
+	now := time.Now()
 	links, err := lister()
 	if err != nil {
 		slog.Warn("SNMP link monitor: link re-sync failed", "err", err)
@@ -1191,13 +1196,26 @@ func (d *Daemon) resyncLinkState(prevOper map[int]bool, emit bool) bool {
 			cache.invalidateAll()
 		}
 	}
+	live := make(map[int]struct{}, len(links))
 	for _, l := range links {
 		attrs := l.Attrs()
+		if attrs == nil {
+			continue
+		}
+		live[attrs.Index] = struct{}{}
 		if attrs.Name == "lo" {
 			continue
 		}
 		d.applyLinkState(prevOper, attrs.Index, attrs.Name,
 			linkOperUp(attrs), linkAdminUp(attrs), emit)
+	}
+	for idx := range prevOper {
+		if _, ok := live[idx]; !ok {
+			delete(prevOper, idx)
+		}
+	}
+	if tracker := d.snmpLastChange.Load(); tracker != nil {
+		tracker.pruneKernel(live, now)
 	}
 	return true
 }
@@ -1270,6 +1288,36 @@ func (d *Daemon) applyLinkState(prevOper map[int]bool, index int, name string, u
 	}
 	if emit {
 		d.emitLinkStateTrap(index, name, up, adminUp)
+	}
+}
+
+// retireLinkState removes a deleted kernel link (RTM_DELLINK) from prevOper
+// and the running SNMP agent's ifLastChange tracker (#19751). Synthetic RETH
+// rows referencing the deleted member transition to oper-down rather than
+// being retired, and a linkDown trap is emitted if the link was previously
+// known up.
+func (d *Daemon) retireLinkState(prevOper map[int]bool, index int, name string, adminUp, emit bool) {
+	was, known := prevOper[index]
+	delete(prevOper, index)
+	if cache := d.snmpSpeedCache.Load(); cache != nil {
+		cache.invalidate(index)
+	}
+	if tracker := d.snmpLastChange.Load(); tracker != nil {
+		now := time.Now()
+		tracker.retire(index, now)
+		for _, r := range d.daemonSNMPRethInfos() {
+			if r.MemberName != name {
+				continue
+			}
+			if emit {
+				tracker.recordTransition(snmpRethIndexBase+r.Index, 2, now)
+			} else {
+				tracker.observe(snmpRethIndexBase+r.Index, 2, now)
+			}
+		}
+	}
+	if emit && known && was {
+		d.emitLinkStateTrap(index, name, false, adminUp)
 	}
 }
 

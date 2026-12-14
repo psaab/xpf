@@ -398,6 +398,69 @@ func (t *lastChangeTracker) recordTransition(ifIndex, oper int, now time.Time) u
 	return t.changed[ifIndex]
 }
 
+// retire removes a deleted kernel link's ifLastChange state so historical
+// ifindexes do not accumulate across link churn and a later link reusing the
+// same ifIndex is treated as newly seen instead of inheriting a stale
+// timestamp (#19751). If a newer event (lastAt[ifIndex] > now) has already
+// been recorded, the entry is kept to preserve event ordering.
+func (t *lastChangeTracker) retire(ifIndex int, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if last, ok := t.lastAt[ifIndex]; ok && now.Before(last) {
+		return
+	}
+	delete(t.prevOper, ifIndex)
+	delete(t.changed, ifIndex)
+	delete(t.lastAt, ifIndex)
+}
+
+// pruneKernel deletes kernel ifindex entries (< snmpRethIndexBase) that are
+// absent from live, preserving synthetic RETH identities (>= snmpRethIndexBase)
+// and any entry whose latest recorded event is newer than now (#19751).
+func (t *lastChangeTracker) pruneKernel(live map[int]struct{}, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for idx := range t.prevOper {
+		if idx >= snmpRethIndexBase {
+			continue
+		}
+		if _, ok := live[idx]; ok {
+			continue
+		}
+		if last, ok := t.lastAt[idx]; ok && now.Before(last) {
+			continue
+		}
+		delete(t.prevOper, idx)
+		delete(t.changed, idx)
+		delete(t.lastAt, idx)
+	}
+	for idx := range t.changed {
+		if idx >= snmpRethIndexBase {
+			continue
+		}
+		if _, ok := live[idx]; ok {
+			continue
+		}
+		if last, ok := t.lastAt[idx]; ok && now.Before(last) {
+			continue
+		}
+		delete(t.changed, idx)
+		delete(t.lastAt, idx)
+	}
+	for idx, last := range t.lastAt {
+		if idx >= snmpRethIndexBase {
+			continue
+		}
+		if _, ok := live[idx]; ok {
+			continue
+		}
+		if now.Before(last) {
+			continue
+		}
+		delete(t.lastAt, idx)
+	}
+}
+
 func (t *lastChangeTracker) reset() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -709,9 +772,11 @@ func buildSNMPIfDataWith(withReth bool, tracker *lastChangeTracker, speedCache *
 			linksByIndex[link.Attrs().Index] = link
 		}
 	}
+	liveKernel := make(map[int]struct{}, len(links))
 	var result []snmp.IfData
 	for _, link := range links {
 		attrs := link.Attrs()
+		liveKernel[attrs.Index] = struct{}{}
 		ifType := 6 // ethernetCsmacd
 		switch link.Type() {
 		case "vrf":
@@ -756,6 +821,7 @@ func buildSNMPIfDataWith(withReth bool, tracker *lastChangeTracker, speedCache *
 		entry.LastChange = tracker.observe(attrs.Index, oper, now)
 		result = append(result, entry)
 	}
+	tracker.pruneKernel(liveKernel, now)
 	if withReth {
 		var reths []snmpRethInfo
 		if rethFn != nil {
