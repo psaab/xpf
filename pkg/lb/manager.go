@@ -47,9 +47,8 @@ type agentEntry struct {
 type agentBackendSpec struct {
 	Address    string
 	Weight     uint16
-	TargetPort uint16
-	MAC        string
-	Interface  string
+	TargetPort uint16 // 0 = omitted by agent (inherit current static seed TargetPort)
+	MAC        string // "" = omitted by agent (inherit current static seed MAC)
 }
 
 // ValidateAgentName enforces a strict identifier charset `^[A-Za-z0-9._-]{1,128}$`
@@ -294,12 +293,6 @@ func (m *Manager) SyncBackends(agentName, vipName string, backends []BackendInpu
 	}
 	vipAddr = vipAddr.Unmap()
 
-	// Index static seeds so an agent omitting optional target-port/MAC/interface inherits them.
-	seedByAddr := make(map[string]*config.LoadBalancerBackend, len(vip.Backends))
-	for _, sb := range vip.Backends {
-		seedByAddr[sb.Address] = sb
-	}
-
 	entries := make([]agentBackendSpec, 0, len(backends))
 	for _, b := range backends {
 		addr, err := netip.ParseAddr(strings.TrimSpace(b.Address))
@@ -330,23 +323,13 @@ func (m *Manager) SyncBackends(agentName, vipName string, backends []BackendInpu
 		if b.Drain {
 			weight = 0
 		}
-		tp := b.TargetPort
-		var iface string
-		if seed := seedByAddr[addr.String()]; seed != nil {
-			if tp == 0 {
-				tp = uint16(seed.TargetPort)
-			}
-			if mac == "" {
-				mac = seed.MAC
-			}
-			iface = seed.Interface
-		}
+		// Store only the agent's explicit overrides; omitted fields inherit dynamically
+		// from the current committed static seed at snapshot time (#19719).
 		entries = append(entries, agentBackendSpec{
 			Address:    addr.String(),
 			Weight:     weight,
-			TargetPort: tp,
+			TargetPort: b.TargetPort,
 			MAC:        mac,
-			Interface:  iface,
 		})
 	}
 
@@ -539,13 +522,7 @@ func (m *Manager) snapshotEffectiveProgram() (Program, map[string]string) {
 	for name, a := range m.agents {
 		mcopy := make(map[string][]agentBackendSpec, len(a.backends))
 		for vipName, bes := range a.backends {
-			bcopy := append([]agentBackendSpec(nil), bes...)
-			for _, b := range bcopy {
-				if b.Interface != "" {
-					ifaceSet[b.Interface] = struct{}{}
-				}
-			}
-			mcopy[vipName] = bcopy
+			mcopy[vipName] = append([]agentBackendSpec(nil), bes...)
 		}
 		agentCopies[name] = mcopy
 	}
@@ -622,16 +599,35 @@ func effectiveBackendsForVIPPure(
 	agents map[string]map[string][]agentBackendSpec,
 	ifIndexes map[string]int32,
 ) ([]ProgramBackend, string) {
+	seedByAddr := make(map[string]*config.LoadBalancerBackend, len(vip.Backends))
+	for _, sb := range vip.Backends {
+		if sb != nil {
+			seedByAddr[sb.Address] = sb
+		}
+	}
+
 	var fromAgents []ProgramBackend
 	for _, aBackends := range agents {
 		if bes := aBackends[vipName]; len(bes) > 0 {
 			for _, b := range bes {
+				tp := b.TargetPort
+				mac := b.MAC
+				var iface string
+				if seed := seedByAddr[b.Address]; seed != nil {
+					if tp == 0 {
+						tp = uint16(seed.TargetPort)
+					}
+					if mac == "" {
+						mac = seed.MAC
+					}
+					iface = seed.Interface
+				}
 				fromAgents = append(fromAgents, ProgramBackend{
 					Address:       b.Address,
 					Weight:        b.Weight,
-					TargetPort:    b.TargetPort,
-					MAC:           b.MAC,
-					EgressIfIndex: ifIndexes[b.Interface],
+					TargetPort:    tp,
+					MAC:           mac,
+					EgressIfIndex: ifIndexes[iface],
 				})
 			}
 		}

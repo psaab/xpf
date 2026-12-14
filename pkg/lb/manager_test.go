@@ -425,6 +425,122 @@ func TestManagerTiedAgentWeightsDeterministicMetadata19718(t *testing.T) {
 	}
 }
 
+func TestManagerCommittedSeedChangesReflectUnderLiveAgent19719(t *testing.T) {
+	now := time.Date(2026, 12, 14, 21, 0, 0, 0, time.UTC)
+	var pushes []Program
+	mgr := New(func(p Program) error {
+		pushes = append(pushes, p)
+		return nil
+	}, nil)
+	mgr.nowFn = func() time.Time { return now }
+	mgr.SetIfIndexResolver(func(ifname string) int32 {
+		switch ifname {
+		case "eth1":
+			return 11
+		case "eth2":
+			return 22
+		default:
+			return 0
+		}
+	})
+
+	cfgV1 := &config.LoadBalancerConfig{
+		VIPs: map[string]*config.LoadBalancerVIP{
+			"web": {
+				Name:     "web",
+				Address:  "203.0.113.10",
+				Protocol: "tcp",
+				Port:     443,
+				Mode:     "dnat",
+				Backends: []*config.LoadBalancerBackend{
+					{Address: "10.0.1.11", Weight: 100, HasWeight: true, TargetPort: 8443, MAC: "02:00:00:00:00:11", Interface: "eth1"},
+					{Address: "10.0.1.12", Weight: 100, HasWeight: true, TargetPort: 8443, MAC: "02:00:00:00:00:12", Interface: "eth1"},
+				},
+			},
+		},
+	}
+	if err := mgr.SetConfig(cfgV1); err != nil {
+		t.Fatalf("SetConfig(v1): %v", err)
+	}
+	if err := mgr.RegisterAgent("hc-1", 30); err != nil {
+		t.Fatalf("RegisterAgent: %v", err)
+	}
+	// Agent omits TargetPort/MAC on 10.0.1.11 (inherits from seed),
+	// and supplies explicit TargetPort/MAC overrides on 10.0.1.12.
+	if err := mgr.SyncBackends("hc-1", "web", []BackendInput{
+		{Address: "10.0.1.11", Weight: 100},
+		{Address: "10.0.1.12", Weight: 100, TargetPort: 7443, MAC: "02:aa:bb:cc:dd:ee"},
+	}); err != nil {
+		t.Fatalf("SyncBackends: %v", err)
+	}
+
+	// Keepalive-only lease renewal without re-syncing backends.
+	now = now.Add(15 * time.Second)
+	if err := mgr.RegisterAgent("hc-1", 30); err != nil {
+		t.Fatalf("RegisterAgent keepalive: %v", err)
+	}
+
+	// Operator commits updated seed port, MAC, and interface during the live lease.
+	pushesBefore := len(pushes)
+	cfgV2 := &config.LoadBalancerConfig{
+		VIPs: map[string]*config.LoadBalancerVIP{
+			"web": {
+				Name:     "web",
+				Address:  "203.0.113.10",
+				Protocol: "tcp",
+				Port:     443,
+				Mode:     "dnat",
+				Backends: []*config.LoadBalancerBackend{
+					{Address: "10.0.1.11", Weight: 100, HasWeight: true, TargetPort: 9443, MAC: "02:00:00:00:00:91", Interface: "eth2"},
+					{Address: "10.0.1.12", Weight: 100, HasWeight: true, TargetPort: 9443, MAC: "02:00:00:00:00:92", Interface: "eth2"},
+				},
+			},
+		},
+	}
+	if err := mgr.SetConfig(cfgV2); err != nil {
+		t.Fatalf("SetConfig(v2): %v", err)
+	}
+	if len(pushes) != pushesBefore+1 {
+		t.Fatalf("expected committed seed change to push updated program, pushes=%d->%d", pushesBefore, len(pushes))
+	}
+
+	prog := pushes[len(pushes)-1]
+	if len(prog.VIPs) != 1 || len(prog.VIPs[0].Backends) != 2 {
+		t.Fatalf("unexpected program after seed change: %+v", prog)
+	}
+	be11 := prog.VIPs[0].Backends[0]
+	be12 := prog.VIPs[0].Backends[1]
+	if be11.Address != "10.0.1.11" || be11.TargetPort != 9443 || be11.MAC != "02:00:00:00:00:91" || be11.EgressIfIndex != 22 {
+		t.Fatalf("omitted agent fields must inherit updated seed immediately, got %+v", be11)
+	}
+	if be12.Address != "10.0.1.12" || be12.TargetPort != 7443 || be12.MAC != "02:aa:bb:cc:dd:ee" || be12.EgressIfIndex != 22 {
+		t.Fatalf("explicit agent overrides must stay intact while seed interface updates, got %+v", be12)
+	}
+
+	// Removing static seed for 10.0.1.11 clears previously inherited seed metadata.
+	cfgV3 := &config.LoadBalancerConfig{
+		VIPs: map[string]*config.LoadBalancerVIP{
+			"web": {
+				Name:     "web",
+				Address:  "203.0.113.10",
+				Protocol: "tcp",
+				Port:     443,
+				Mode:     "dnat",
+				Backends: []*config.LoadBalancerBackend{
+					{Address: "10.0.1.12", Weight: 100, HasWeight: true, TargetPort: 9443, MAC: "02:00:00:00:00:92", Interface: "eth2"},
+				},
+			},
+		},
+	}
+	if err := mgr.SetConfig(cfgV3); err != nil {
+		t.Fatalf("SetConfig(v3): %v", err)
+	}
+	be11After := mgr.EffectiveProgram().VIPs[0].Backends[0]
+	if be11After.TargetPort != 0 || be11After.MAC != "" || be11After.EgressIfIndex != 0 {
+		t.Fatalf("removing static seed must clear previously inherited fields, got %+v", be11After)
+	}
+}
+
 func findVIP(t *testing.T, st StateSnapshot, name string) VIPState {
 	t.Helper()
 	for _, v := range st.VIPs {
