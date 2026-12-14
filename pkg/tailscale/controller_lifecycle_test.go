@@ -5,12 +5,87 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/psaab/xpf/pkg/config"
 )
+
+func TestLiveIdentityPersistenceAndStateDirSwitch19614(t *testing.T) {
+	ctx := context.Background()
+	srv := NewLocalControlServer("")
+	defer srv.Close()
+
+	dp := &fakeDataplane{}
+	ctrl := NewController(WithDataplane(dp))
+
+	// 1. Start in ephemeral mode.
+	cfgEph := &config.TailscaleConfig{
+		Interface:   "ts0",
+		Hostname:    "node-id",
+		LoginServer: srv.URL(),
+		Ephemeral:   true,
+		ListenPort:  41641,
+	}
+	if err := ctrl.Reconcile(ctx, cfgEph, true); err != nil {
+		t.Fatalf("Reconcile ephemeral: %v", err)
+	}
+	ephNodePub, ephDiscoPub := ctrl.IdentityKeys()
+	if ephNodePub.IsZero() || ephDiscoPub.IsZero() {
+		t.Fatal("expected non-zero ephemeral identity keys")
+	}
+
+	// 2. Live transition ephemeral -> persistent with stateDirA.
+	stateDirA := filepath.Join(t.TempDir(), "state-a")
+	cfgPersistA := *cfgEph
+	cfgPersistA.Ephemeral = false
+	cfgPersistA.StateDir = stateDirA
+	if err := ctrl.Reconcile(ctx, &cfgPersistA, true); err != nil {
+		t.Fatalf("Reconcile ephemeral->persistent: %v", err)
+	}
+	liveNodePubA, liveDiscoPubA := ctrl.IdentityKeys()
+	if liveNodePubA != ephNodePub || liveDiscoPubA != ephDiscoPub {
+		t.Fatalf("expected active ephemeral identity to persist unchanged: got (%s,%s) want (%s,%s)",
+			liveNodePubA.Short(), liveDiscoPubA.Short(), ephNodePub.Short(), ephDiscoPub.Short())
+	}
+	// Fresh controller after restart MUST load the exact same identity from stateDirA.
+	restartedA := NewController()
+	if err := restartedA.Reconcile(ctx, &cfgPersistA, true); err != nil {
+		t.Fatalf("restartedA Reconcile: %v", err)
+	}
+	rNodeA, rDiscoA := restartedA.IdentityKeys()
+	if rNodeA != liveNodePubA || rDiscoA != liveDiscoPubA {
+		t.Fatalf("restart identity mismatch for stateDirA: live=(%s,%s) restart=(%s,%s)",
+			liveNodePubA.Short(), liveDiscoPubA.Short(), rNodeA.Short(), rDiscoA.Short())
+	}
+
+	// 3. Pre-populate stateDirB with a distinct identity and live-switch stateDirA -> stateDirB.
+	stateDirB := filepath.Join(t.TempDir(), "state-b")
+	seedB := NewController()
+	cfgPersistB := cfgPersistA
+	cfgPersistB.StateDir = stateDirB
+	if err := seedB.Reconcile(ctx, &cfgPersistB, true); err != nil {
+		t.Fatalf("seedB Reconcile: %v", err)
+	}
+	wantNodeB, wantDiscoB := seedB.IdentityKeys()
+	if wantNodeB == liveNodePubA {
+		t.Fatal("expected distinct identity in stateDirB")
+	}
+
+	if err := ctrl.Reconcile(ctx, &cfgPersistB, true); err != nil {
+		t.Fatalf("live switch stateDirA->stateDirB: %v", err)
+	}
+	gotNodeB, gotDiscoB := ctrl.IdentityKeys()
+	if gotNodeB != wantNodeB || gotDiscoB != wantDiscoB {
+		t.Fatalf("live StateDir switch did not load stateDirB identity: got=(%s,%s) want=(%s,%s)",
+			gotNodeB.Short(), gotDiscoB.Short(), wantNodeB.Short(), wantDiscoB.Short())
+	}
+	if ctrl.Status().PublicKeyHex != wantNodeB.Hex() {
+		t.Fatalf("Status().PublicKeyHex = %s, want %s", ctrl.Status().PublicKeyHex, wantNodeB.Hex())
+	}
+}
 
 func TestReenableOnDifferentLoginServerDoesNotReuseOldClientOrLeakAuthKey19613(t *testing.T) {
 	ctx := context.Background()

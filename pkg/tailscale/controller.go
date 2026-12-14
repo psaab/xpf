@@ -5,18 +5,13 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
@@ -85,10 +80,12 @@ type Controller struct {
 	discoSendFn  DiscoSender
 	nowFn        func() time.Time
 
-	nodePriv  Key
-	nodePub   Key
-	discoPriv Key
-	discoPub  Key
+	nodePriv          Key
+	nodePub           Key
+	discoPriv         Key
+	discoPub          Key
+	identityPersisted bool
+	identityStateDir  string
 
 	registered      bool
 	dataplaneActive bool
@@ -249,6 +246,8 @@ func (c *Controller) Reconcile(ctx context.Context, cfg *config.TailscaleConfig,
 	prevAdvertised := append([]netip.Prefix(nil), c.advertised...)
 	nodePriv, nodePub := c.nodePriv, c.nodePub
 	discoPriv, discoPub := c.discoPriv, c.discoPub
+	identityPersisted := c.identityPersisted
+	identityStateDir := c.identityStateDir
 	controlNewFn := c.controlNewFn
 	c.cfg = nextCfg
 	c.haActive = haActive
@@ -318,19 +317,36 @@ func (c *Controller) Reconcile(ctx context.Context, cfg *config.TailscaleConfig,
 		return nil
 	}
 
-	// Active node: load or create identity (hardened against symlinks/corruption).
-	if nodePriv.IsZero() || discoPriv.IsZero() {
-		np, npub, dpKey, dpub, err := loadOrCreateIdentity(nextCfg)
-		if err != nil {
-			c.recordError(err)
-			return err
+	// Active node: reconcile identity storage explicitly across cold start,
+	// ephemeral->persistent transitions, and StateDir switches (#19614).
+	np, npub, dpKey, dpub, nextPersisted, nextStateDir, identityChanged, err := reconcileIdentity(
+		nextCfg, nodePriv, nodePub, discoPriv, discoPub, identityPersisted, identityStateDir,
+	)
+	if err != nil {
+		c.recordError(err)
+		return err
+	}
+	if identityChanged || nextPersisted != identityPersisted || nextStateDir != identityStateDir {
+		c.mu.Lock()
+		if identityChanged {
+			if c.nodePriv != np {
+				c.nodePriv.Zero()
+			}
+			if c.discoPriv != dpKey {
+				c.discoPriv.Zero()
+			}
+			c.registered = false
 		}
+		c.nodePriv, c.nodePub = np, npub
+		c.discoPriv, c.discoPub = dpKey, dpub
+		c.identityPersisted = nextPersisted
+		c.identityStateDir = nextStateDir
+		c.mu.Unlock()
 		nodePriv, nodePub = np, npub
 		discoPriv, discoPub = dpKey, dpub
-		c.mu.Lock()
-		c.nodePriv, c.nodePub = nodePriv, nodePub
-		c.discoPriv, c.discoPub = discoPriv, discoPub
-		c.mu.Unlock()
+		if identityChanged {
+			wasRegistered = false
+		}
 	}
 
 	// Active node: initialize control client if login-server changed or unset.
@@ -615,6 +631,8 @@ func (c *Controller) stopOp(ctx context.Context) error {
 	c.discoPriv.Zero()
 	c.nodePub.Zero()
 	c.discoPub.Zero()
+	c.identityPersisted = false
+	c.identityStateDir = ""
 	clear(c.lastAuthKeyHash[:])
 	clear(c.pendingSTUN)
 	c.mu.Unlock()
@@ -951,6 +969,7 @@ func registrationConfigChanged(prev, next *config.TailscaleConfig) bool {
 		prev.TransportAddress != next.TransportAddress ||
 		prev.TransportAddress6 != next.TransportAddress6 ||
 		prev.Ephemeral != next.Ephemeral ||
+		prev.StateDir != next.StateDir ||
 		prev.AuthKeyFile != next.AuthKeyFile ||
 		prev.AuthKey.Reveal() != next.AuthKey.Reveal()
 }
@@ -960,202 +979,6 @@ func boundedContext(ctx context.Context, maxDur time.Duration) (context.Context,
 		return context.WithTimeout(context.Background(), maxDur)
 	}
 	return context.WithTimeout(ctx, maxDur)
-}
-
-type persistedIdentity struct {
-	NodePrivHex  string `json:"node_priv_hex"`
-	DiscoPrivHex string `json:"disco_priv_hex"`
-}
-
-// loadOrCreateIdentity loads a persisted Tailscale identity from state-dir or
-// generates a fresh keypair and persists it atomically.
-//
-// Security hardening:
-//   - Rejects symlinks on stateDir and node-identity.json.
-//   - Enforces 0700 directory and <= 0600 file permissions.
-//   - Fails closed on corrupt node-identity.json (NEVER silently overwrites it!).
-//   - Persists atomically via temp file (O_CREATE|O_EXCL|O_NOFOLLOW, 0600) +
-//     fsync + rename + directory fsync, zeroizing serialized secret bytes.
-func loadOrCreateIdentity(cfg *config.TailscaleConfig) (nodePriv, nodePub, discoPriv, discoPub Key, err error) {
-	statePath := ""
-	if !cfg.Ephemeral && cfg.StateDir != "" {
-		if err := validateStateDir(cfg.StateDir); err != nil {
-			return Key{}, Key{}, Key{}, Key{}, err
-		}
-		statePath = filepath.Join(cfg.StateDir, "node-identity.json")
-		fi, statErr := os.Lstat(statePath)
-		if statErr == nil {
-			if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-				return Key{}, Key{}, Key{}, Key{}, fmt.Errorf("tailscale state-dir: %q must be a regular non-symlink file", statePath)
-			}
-			if fi.Mode().Perm()&0o077 != 0 {
-				return Key{}, Key{}, Key{}, Key{}, fmt.Errorf("tailscale state-dir: %q permissions %04o are too permissive (require <= 0600)", statePath, fi.Mode().Perm())
-			}
-			raw, readErr := readRegularFileBounded(statePath, maxIdentityFileBytes)
-			if readErr != nil {
-				return Key{}, Key{}, Key{}, Key{}, fmt.Errorf("tailscale state-dir read %q: %w", statePath, readErr)
-			}
-			defer clear(raw)
-			var id persistedIdentity
-			if err := json.Unmarshal(raw, &id); err != nil {
-				return Key{}, Key{}, Key{}, Key{}, fmt.Errorf("tailscale state-dir corrupt identity %q (refusing to overwrite): %w", statePath, err)
-			}
-			np, err1 := ParseKeyHex(id.NodePrivHex)
-			dp, err2 := ParseKeyHex(id.DiscoPrivHex)
-			if err1 != nil || err2 != nil || np.IsZero() || dp.IsZero() {
-				return Key{}, Key{}, Key{}, Key{}, fmt.Errorf("tailscale state-dir invalid keys in %q (refusing to overwrite)", statePath)
-			}
-			np = ClampPrivateKey(np)
-			dp = ClampPrivateKey(dp)
-			pub, err3 := PublicFromPrivate(np)
-			dpub, err4 := PublicFromPrivate(dp)
-			if err3 != nil || err4 != nil {
-				np.Zero()
-				dp.Zero()
-				return Key{}, Key{}, Key{}, Key{}, fmt.Errorf("tailscale state-dir key derivation failed for %q", statePath)
-			}
-			return np, pub, dp, dpub, nil
-		}
-		if !errors.Is(statErr, os.ErrNotExist) {
-			return Key{}, Key{}, Key{}, Key{}, fmt.Errorf("tailscale state-dir stat %q: %w", statePath, statErr)
-		}
-	}
-
-	np, pub, err := GenerateKeypair()
-	if err != nil {
-		return Key{}, Key{}, Key{}, Key{}, err
-	}
-	dp, dpub, err := GenerateKeypair()
-	if err != nil {
-		np.Zero()
-		return Key{}, Key{}, Key{}, Key{}, err
-	}
-
-	if statePath != "" {
-		if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
-			np.Zero()
-			dp.Zero()
-			return Key{}, Key{}, Key{}, Key{}, err
-		}
-		if err := os.Chmod(cfg.StateDir, 0o700); err != nil {
-			np.Zero()
-			dp.Zero()
-			return Key{}, Key{}, Key{}, Key{}, err
-		}
-		raw, err := json.Marshal(persistedIdentity{
-			NodePrivHex:  np.Hex(),
-			DiscoPrivHex: dp.Hex(),
-		})
-		if err != nil {
-			np.Zero()
-			dp.Zero()
-			return Key{}, Key{}, Key{}, Key{}, fmt.Errorf("tailscale marshal identity: %w", err)
-		}
-		defer clear(raw)
-		if err := writeFileAtomicNoFollow(cfg.StateDir, statePath, raw); err != nil {
-			np.Zero()
-			dp.Zero()
-			return Key{}, Key{}, Key{}, Key{}, err
-		}
-	}
-	return np, pub, dp, dpub, nil
-}
-
-func validateStateDir(dir string) error {
-	fi, err := os.Lstat(dir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return fmt.Errorf("tailscale state-dir %q: %w", dir, err)
-	}
-	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-		return fmt.Errorf("tailscale state-dir %q must be a real directory (not a symlink)", dir)
-	}
-	if fi.Mode().Perm()&0o077 != 0 {
-		return fmt.Errorf("tailscale state-dir %q permissions %04o are too permissive (require 0700)", dir, fi.Mode().Perm())
-	}
-	return nil
-}
-
-func writeFileAtomicNoFollow(dir, target string, data []byte) error {
-	var randBuf [8]byte
-	if _, err := rand.Read(randBuf[:]); err != nil {
-		return err
-	}
-	tmpPath := filepath.Join(dir, fmt.Sprintf(".node-identity-%s.tmp", hex.EncodeToString(randBuf[:])))
-	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
-	if err != nil {
-		return fmt.Errorf("tailscale create identity temp file: %w", err)
-	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("tailscale write identity temp file: %w", err)
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("tailscale fsync identity temp file: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("tailscale close identity temp file: %w", err)
-	}
-	if err := os.Rename(tmpPath, target); err != nil {
-		return fmt.Errorf("tailscale rename identity file: %w", err)
-	}
-	cleanup = false
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
-	return nil
-}
-
-// resolveAuthKey loads the auth key from AuthKeyFile (rejecting symlinks,
-// non-regular files like FIFOs/devices, overly permissive modes > 0600, and
-// oversized files > 4 KiB) or falls back to inline AuthKey.
-func resolveAuthKey(cfg *config.TailscaleConfig) (string, error) {
-	if cfg.AuthKeyFile != "" {
-		raw, err := readRegularFileBounded(cfg.AuthKeyFile, maxAuthKeyFileBytes)
-		if err != nil {
-			return "", fmt.Errorf("tailscale auth-key-file %q: %w", cfg.AuthKeyFile, err)
-		}
-		defer clear(raw)
-		return strings.TrimSpace(string(raw)), nil
-	}
-	return strings.TrimSpace(cfg.AuthKey.Reveal()), nil
-}
-
-func readRegularFileBounded(path string, maxBytes int64) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, errors.New("must be a regular file")
-	}
-	if fi.Mode().Perm()&0o077 != 0 {
-		return nil, fmt.Errorf("permissions %04o are too permissive (require <= 0600)", fi.Mode().Perm())
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		clear(data)
-		return nil, fmt.Errorf("file exceeds %d-byte limit", maxBytes)
-	}
-	return data, nil
 }
 
 func configuredEndpoints(cfg *config.TailscaleConfig) []netip.AddrPort {
