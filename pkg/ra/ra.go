@@ -1440,6 +1440,10 @@ type SenderInfo struct {
 	// (#2033). Non-active states are deliberately distinct so operators do
 	// not read a silent router as still advertising.
 	State string
+	// FailureReason explains why a sender is in State "failed" (e.g.,
+	// "sender not started", "socket open failed", "repeated send failures").
+	// Empty for active and draining senders (#19653).
+	FailureReason string
 	// JoinTimedOut is set on a draining entry whose owner wedged past
 	// claimWaitTimeout, so releaseDrain handed the owed goodbye/replacement to
 	// the detached reclaimer (#5094). It lets the display distinguish a normal
@@ -1460,9 +1464,15 @@ func (m *Manager) Status() []SenderInfo {
 		// coerced to 1800; an unset default-lifetime shows the derived
 		// min(3*effective max, 9000) default (1800s at max 600s).
 		lifetime := s.cfg.EffectiveRouterLifetime()
+		srcAddr := ""
+		if a := s.getSrcAddr(); a.IsValid() {
+			srcAddr = a.String()
+		} else if s.cfg.SourceLinkLocal != "" {
+			srcAddr = s.cfg.SourceLinkLocal
+		}
 		info := SenderInfo{
 			Interface:   s.cfg.Interface,
-			SrcAddr:     s.getSrcAddr().String(),
+			SrcAddr:     srcAddr,
 			Lifetime:    lifetime,
 			MaxInterval: s.cfg.MaxAdvInterval,
 			MinInterval: s.cfg.MinAdvInterval,
@@ -1475,6 +1485,11 @@ func (m *Manager) Status() []SenderInfo {
 		}
 		if s.dead() {
 			info.State = "failed"
+			if s.sendDead.Load() {
+				info.FailureReason = "repeated send failures"
+			} else {
+				info.FailureReason = "socket open failed"
+			}
 		}
 		if info.MaxInterval <= 0 {
 			info.MaxInterval = defaultMaxAdvInterval
@@ -1531,9 +1546,10 @@ func (m *Manager) Status() []SenderInfo {
 			continue
 		}
 		info := SenderInfo{
-			Interface: name,
-			State:     "failed",
-			LastRA:    "never",
+			Interface:     name,
+			State:         "failed",
+			FailureReason: "sender not started",
+			LastRA:        "never",
 		}
 		if cfg != nil {
 			info.SrcAddr = cfg.SourceLinkLocal
