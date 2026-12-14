@@ -27,8 +27,9 @@ func (s *Server) vrrpHandler(w http.ResponseWriter, _ *http.Request) {
 			instances = append(instances, vrrp.CollectRethInstances(cfg, s.vrrpLocalPrioritiesFn())...)
 		}
 		var runtimeByKey map[string]vrrp.VRRPEvent
+		var unbuiltByKey map[string]string
 		if s.vrrpMgr != nil {
-			runtimeByKey = s.vrrpMgr.InstanceStatesByKey()
+			runtimeByKey, unbuiltByKey = s.vrrpMgr.RuntimeStatusSnapshot()
 		}
 		for _, inst := range instances {
 			addrs := inst.VirtualAddresses
@@ -39,10 +40,18 @@ func (s *Server) vrrpHandler(w http.ResponseWriter, _ *http.Request) {
 			state := "INIT"
 			effectivePriority := inst.Priority
 			trackDown := false
+			failureReason := ""
 			if ev, ok := runtimeByKey[key]; ok {
 				state = ev.State.String()
 				effectivePriority = ev.EffectivePriority
 				trackDown = ev.TrackDown
+				if reason, failed := unbuiltByKey[key]; failed {
+					failureReason = reason
+				}
+			} else if reason, failed := unbuiltByKey[key]; failed {
+				state = "UNBUILT"
+				effectivePriority = 0
+				failureReason = reason
 			}
 			resp.Instances = append(resp.Instances, VRRPInstanceInfo{
 				Interface:         inst.Interface,
@@ -51,6 +60,7 @@ func (s *Server) vrrpHandler(w http.ResponseWriter, _ *http.Request) {
 				Priority:          inst.Priority,
 				EffectivePriority: effectivePriority,
 				TrackDown:         trackDown,
+				FailureReason:     failureReason,
 				VirtualAddresses:  addrs,
 				Preempt:           inst.Preempt,
 			})

@@ -58,6 +58,28 @@ func (m *Manager) SetTrackDownForTesting(iface string, groupID int, family strin
 	return true
 }
 
+// ConfigureBuildSeamsForTesting installs custom interface-resolution and no-op
+// socket/run seams on a Manager so external tests can drive UpdateInstances
+// through missing-interface, partial-build, and retry-recovery lifecycles
+// without touching host networking (#19656).
+func (m *Manager) ConfigureBuildSeamsForTesting(
+	resolve func(name string) (*net.Interface, error),
+	initialState VRRPState,
+) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.resolveIface = resolve
+	m.openInstanceSocket = func(*vrrpInstance) error { return nil }
+	m.runInstance = func(vi *vrrpInstance) {
+		vi.setState(initialState)
+		close(vi.stopped)
+	}
+	m.stopInstance = func(vi *vrrpInstance) { vi.stop() }
+	m.subscribeAddrs = func(chan<- netlink.AddrUpdate, <-chan struct{}) error {
+		return errors.New("address watcher disabled by test fixture")
+	}
+}
+
 // Test seams for the #17052 mode-parity cell (pkg/cluster/test_seams.go
 // precedent): the daemon parity test must observe the REAL VRRP VIP leg
 // (CollectRethInstances -> sendGARPReservedMode), which needs the

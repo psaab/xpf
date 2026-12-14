@@ -819,6 +819,7 @@ type VRRPInstanceInfo struct {
 	Priority          int      `json:"priority"`
 	EffectivePriority int      `json:"effective_priority"`
 	TrackDown         bool     `json:"track_down,omitempty"`
+	FailureReason     string   `json:"failure_reason,omitempty"`
 	VirtualAddresses  []string `json:"virtual_addresses"`
 	Preempt           bool     `json:"preempt"`
 }

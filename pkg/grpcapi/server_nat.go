@@ -574,18 +574,27 @@ func (s *Server) GetVRRPStatus(_ context.Context, _ *pb.GetVRRPStatusRequest) (*
 			instances = append(instances, vrrp.CollectRethInstances(cfg, s.cluster.LocalPriorities())...)
 		}
 		var runtimeByKey map[string]vrrp.VRRPEvent
+		var unbuiltByKey map[string]string
 		if s.vrrpMgr != nil {
-			runtimeByKey = s.vrrpMgr.InstanceStatesByKey()
+			runtimeByKey, unbuiltByKey = s.vrrpMgr.RuntimeStatusSnapshot()
 		}
 		for _, inst := range instances {
 			key := vrrp.StateKey(inst.Interface, inst.GroupID, inst.Family)
 			state := "INIT"
 			effectivePriority := inst.Priority
 			trackDown := false
+			failureReason := ""
 			if ev, ok := runtimeByKey[key]; ok {
 				state = ev.State.String()
 				effectivePriority = ev.EffectivePriority
 				trackDown = ev.TrackDown
+				if reason, failed := unbuiltByKey[key]; failed {
+					failureReason = reason
+				}
+			} else if reason, failed := unbuiltByKey[key]; failed {
+				state = "UNBUILT"
+				effectivePriority = 0
+				failureReason = reason
 			}
 			resp.Instances = append(resp.Instances, &pb.VRRPInstanceInfo{
 				Interface:         inst.Interface,
@@ -594,6 +603,7 @@ func (s *Server) GetVRRPStatus(_ context.Context, _ *pb.GetVRRPStatusRequest) (*
 				Priority:          int32(inst.Priority),
 				EffectivePriority: int32(effectivePriority),
 				TrackDown:         trackDown,
+				FailureReason:     failureReason,
 				VirtualAddresses:  inst.VirtualAddresses,
 				Preempt:           inst.Preempt,
 			})

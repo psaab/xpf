@@ -1124,6 +1124,7 @@ message VRRPInstanceInfo {
   bool preempt = 6;
   int32 effective_priority = 7;
   bool track_down = 8;
+  string failure_reason = 9;
 }
 
 // --- Policy match ---

@@ -8239,6 +8239,7 @@ type VRRPInstanceInfo struct {
 	Preempt           bool                   `protobuf:"varint,6,opt,name=preempt,proto3" json:"preempt,omitempty"`
 	EffectivePriority int32                  `protobuf:"varint,7,opt,name=effective_priority,json=effectivePriority,proto3" json:"effective_priority,omitempty"`
 	TrackDown         bool                   `protobuf:"varint,8,opt,name=track_down,json=trackDown,proto3" json:"track_down,omitempty"`
+	FailureReason     string                 `protobuf:"bytes,9,opt,name=failure_reason,json=failureReason,proto3" json:"failure_reason,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -8327,6 +8328,13 @@ func (x *VRRPInstanceInfo) GetTrackDown() bool {
 		return x.TrackDown
 	}
 	return false
+}
+
+func (x *VRRPInstanceInfo) GetFailureReason() string {
+	if x != nil {
+		return x.FailureReason
+	}
+	return ""
 }
 
 type MatchPoliciesRequest struct {
@@ -11634,7 +11642,7 @@ const file_xpf_proto_rawDesc = "" +
 	"\x14GetVRRPStatusRequest\"v\n" +
 	"\x15GetVRRPStatusResponse\x126\n" +
 	"\tinstances\x18\x01 \x03(\v2\x18.xpf.v1.VRRPInstanceInfoR\tinstances\x12%\n" +
-	"\x0eservice_status\x18\x02 \x01(\tR\rserviceStatus\"\x92\x02\n" +
+	"\x0eservice_status\x18\x02 \x01(\tR\rserviceStatus\"\xb9\x02\n" +
 	"\x10VRRPInstanceInfo\x12\x1c\n" +
 	"\tinterface\x18\x01 \x01(\tR\tinterface\x12\x19\n" +
 	"\bgroup_id\x18\x02 \x01(\x05R\agroupId\x12\x14\n" +
@@ -11644,7 +11652,8 @@ const file_xpf_proto_rawDesc = "" +
 	"\apreempt\x18\x06 \x01(\bR\apreempt\x12-\n" +
 	"\x12effective_priority\x18\a \x01(\x05R\x11effectivePriority\x12\x1d\n" +
 	"\n" +
-	"track_down\x18\b \x01(\bR\ttrackDown\"\xc6\x04\n" +
+	"track_down\x18\b \x01(\bR\ttrackDown\x12%\n" +
+	"\x0efailure_reason\x18\t \x01(\tR\rfailureReason\"\xc6\x04\n" +
 	"\x14MatchPoliciesRequest\x12\x1b\n" +
 	"\tfrom_zone\x18\x01 \x01(\tR\bfromZone\x12\x17\n" +
 	"\ato_zone\x18\x02 \x01(\tR\x06toZone\x12\x1b\n" +

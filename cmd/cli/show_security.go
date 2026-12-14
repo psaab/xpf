@@ -1053,7 +1053,7 @@ func (c *ctl) showVRRP() error {
 		"Interface", "Group", "State", "EffPrio", "CfgPrio", "Track", "VIP", "Preempt")
 	for _, inst := range resp.Instances {
 		eff := inst.EffectivePriority
-		if eff == 0 && !inst.TrackDown && inst.Priority > 0 {
+		if eff == 0 && !inst.TrackDown && inst.Priority > 0 && inst.State != "UNBUILT" {
 			eff = inst.Priority
 		}
 		track := "ok"
@@ -1067,6 +1067,9 @@ func (c *ctl) showVRRP() error {
 		vip := strings.Join(inst.VirtualAddresses, ",")
 		fmt.Printf("%-14s %-6d %-8s %-10d %-10d %-8s %-16s %-8s\n",
 			inst.Interface, inst.GroupId, inst.State, eff, inst.Priority, track, vip, preempt)
+		if inst.FailureReason != "" {
+			fmt.Printf("  Error: %s\n", inst.FailureReason)
+		}
 	}
 	return nil
 }

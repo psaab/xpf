@@ -1356,12 +1356,12 @@ func (m *Manager) Status() string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	if len(m.instances) == 0 {
+	if len(m.instances) == 0 && len(m.unbuiltDesired) == 0 {
 		return "VRRP: no instances configured\n"
 	}
 
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("VRRP: %d instance(s) running\n\n", len(m.instances)))
+	m.formatStatusHeaderLocked(&sb)
 
 	// Sort keys for deterministic output.
 	keys := make([]instanceKey, 0, len(m.instances))
@@ -1410,6 +1410,7 @@ func (m *Manager) Status() string {
 			sb.WriteString(fmt.Sprintf("    VIP: %s\n", vip))
 		}
 	}
+	m.appendUnbuiltStatusLocked(&sb)
 
 	return sb.String()
 }

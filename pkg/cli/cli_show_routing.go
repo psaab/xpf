@@ -631,10 +631,12 @@ func (c *CLI) showVRRP() error {
 		return nil
 	}
 
-	// Get runtime states and effective tracked priorities from one VRRP snapshot (#19655).
+	// Get runtime states, effective tracked priorities, and unbuilt desired
+	// reasons from one atomic VRRP snapshot (#19655/#19656).
 	var runtimeByKey map[string]vrrp.VRRPEvent
+	var unbuiltByKey map[string]string
 	if c.vrrpMgr != nil {
-		runtimeByKey = c.vrrpMgr.InstanceStatesByKey()
+		runtimeByKey, unbuiltByKey = c.vrrpMgr.RuntimeStatusSnapshot()
 		fmt.Println(c.vrrpMgr.Status())
 	}
 
@@ -645,10 +647,18 @@ func (c *CLI) showVRRP() error {
 		state := "INIT"
 		effectivePriority := inst.Priority
 		trackDown := false
+		failureReason := ""
 		if ev, ok := runtimeByKey[key]; ok {
 			state = ev.State.String()
 			effectivePriority = ev.EffectivePriority
 			trackDown = ev.TrackDown
+			if reason, failed := unbuiltByKey[key]; failed {
+				failureReason = reason
+			}
+		} else if reason, failed := unbuiltByKey[key]; failed {
+			state = "UNBUILT"
+			effectivePriority = 0
+			failureReason = reason
 		}
 		track := "ok"
 		if trackDown {
@@ -661,6 +671,9 @@ func (c *CLI) showVRRP() error {
 		vip := strings.Join(inst.VirtualAddresses, ",")
 		fmt.Printf("%-14s %-6d %-8s %-10d %-10d %-8s %-16s %-8s\n",
 			inst.Interface, inst.GroupID, state, effectivePriority, inst.Priority, track, vip, preempt)
+		if failureReason != "" {
+			fmt.Printf("  Error: %s\n", failureReason)
+		}
 	}
 	return nil
 }
