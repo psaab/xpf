@@ -332,9 +332,20 @@ func mgmtStaticRoutesPlan(
 						continue
 					}
 					seen[key] = struct{}{}
+					// #19729: Linux multipath weight is encoded as Hops+1
+					// (1..255 -> Hops 0..254; omitted/0 normalizes to weight 1 -> Hops 0).
+					nhHops := 0
+					if nextHop.Weight > 1 {
+						w := nextHop.Weight
+						if w > config.MaxStaticNextHopWeight {
+							w = config.MaxStaticNextHopWeight
+						}
+						nhHops = w - 1
+					}
 					byPriority[tier.ManagementPrio] = append(byPriority[tier.ManagementPrio], &netlink.NexthopInfo{
 						LinkIndex: linkIndex,
 						Gw:        gateway,
+						Hops:      nhHops,
 					})
 				}
 				if !routeScoped || !routeAvailable {
@@ -355,7 +366,10 @@ func mgmtStaticRoutesPlan(
 					if hops[i].LinkIndex != hops[j].LinkIndex {
 						return hops[i].LinkIndex < hops[j].LinkIndex
 					}
-					return hops[i].Gw.String() < hops[j].Gw.String()
+					if hops[i].Gw.String() != hops[j].Gw.String() {
+						return hops[i].Gw.String() < hops[j].Gw.String()
+					}
+					return hops[i].Hops < hops[j].Hops
 				})
 				route := netlink.Route{
 					Family:   family,
@@ -760,7 +774,7 @@ func mgmtStaticRouteKey(route netlink.Route, family int) string {
 		if hop == nil {
 			continue
 		}
-		legs = append(legs, fmt.Sprintf("%d|%s", hop.LinkIndex, hop.Gw.String()))
+		legs = append(legs, fmt.Sprintf("%d|%s|%d", hop.LinkIndex, hop.Gw.String(), hop.Hops))
 	}
 	sort.Strings(legs)
 	for _, leg := range legs {
