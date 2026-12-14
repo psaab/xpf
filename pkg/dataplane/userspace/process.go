@@ -623,6 +623,7 @@ func (m *Manager) ensureProcessLocked(cfg config.UserspaceConfig) (retErr error)
 					m.mplsSyncPending = true
 				}
 				m.resetForwardingGroupsHelperAckLocked()
+				m.notifyHelperGenChangedLocked(m.procGen)
 				return nil
 			}
 		}
@@ -1294,6 +1295,7 @@ func (m *Manager) resetAfterHelperGoneLocked() {
 		m.syncCancel = nil
 	}
 	m.clearLastStatusLocked()
+	m.notifyHelperGenChangedLocked(0)
 	m.markCtrlDisabledLocked()
 	m.neighborsPrewarmed = false
 	m.ctrlEnableAt = time.Time{}

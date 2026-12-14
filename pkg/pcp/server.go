@@ -371,19 +371,20 @@ type subKey struct {
 // Server is one RFC 6887 PCP v2 server state machine.
 // All exported methods are safe for concurrent use.
 type Server struct {
-	mu        sync.Mutex
-	cfg       Config
-	backend   Backend
-	syncHook  func(SyncEvent)
-	leases    map[leaseKey]*lease
-	inFlight  map[leaseKey]bool
-	perSub    map[subKey]int
-	expiry    leaseHeap
-	clients   map[clientBucketKey]*list.Element
-	clientLRU *list.List
-	global    bucket
-	epoch     time.Time
-	resetGen  uint64
+	mu           sync.Mutex
+	cfg          Config
+	backend      Backend
+	syncHook     func(SyncEvent)
+	preCheckHook func(time.Time)
+	leases       map[leaseKey]*lease
+	inFlight     map[leaseKey]bool
+	perSub       map[subKey]int
+	expiry       leaseHeap
+	clients      map[clientBucketKey]*list.Element
+	clientLRU    *list.List
+	global       bucket
+	epoch        time.Time
+	resetGen     uint64
 
 	expiryMu     sync.Mutex
 	expiryCancel context.CancelFunc
@@ -423,6 +424,24 @@ func (s *Server) SetSyncHook(fn func(SyncEvent)) {
 	s.mu.Unlock()
 }
 
+// SetPreCheckHook installs an optional hook invoked outside s.mu before
+// handling requests, expiring leases, or reading live epoch/lease/stats views
+// (used to fence PCP state to userspace helper generations, #19737).
+func (s *Server) SetPreCheckHook(fn func(time.Time)) {
+	s.mu.Lock()
+	s.preCheckHook = fn
+	s.mu.Unlock()
+}
+
+func (s *Server) runPreCheck(now time.Time) {
+	s.mu.Lock()
+	fn := s.preCheckHook
+	s.mu.Unlock()
+	if fn != nil {
+		fn(now)
+	}
+}
+
 // SetConfig updates the live PCP configuration. Existing leases retain their
 // granted lifetimes; new limits apply to subsequent requests.
 func (s *Server) SetConfig(cfg Config) {
@@ -447,6 +466,7 @@ func (s *Server) Config() Config {
 
 // Epoch returns the RFC 6887 monotonic Epoch Time (seconds since last reset).
 func (s *Server) Epoch(now time.Time) uint32 {
+	s.runPreCheck(now)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.epochLocked(now)
@@ -551,6 +571,7 @@ func (s *Server) unlinkLocked(l *lease, kind LeaseEventKind) (PinGrant, LeaseEve
 // Expire releases all leases whose lifetime has elapsed at `now` and trims
 // idle/refilled entries from the bounded per-client rate-limiter table.
 func (s *Server) Expire(now time.Time) int {
+	s.runPreCheck(now)
 	s.mu.Lock()
 	var syncEvents []SyncEvent
 	var toUnpin []PinGrant
@@ -676,6 +697,7 @@ func (s *Server) Leases() []LeaseInfo {
 // LeasesAt expires any leases due at `now` and returns a snapshot of remaining
 // active PCP leases (#19736).
 func (s *Server) LeasesAt(now time.Time) []LeaseInfo {
+	s.runPreCheck(now)
 	if s.hasExpiredDue(now) {
 		s.Expire(now)
 	}
@@ -751,6 +773,7 @@ func isForbiddenPCPAddr(a netip.Addr) bool {
 // Handle processes one PCP request datagram and returns the response wire bytes
 // or nil when the request must be silently dropped per RFC 6887.
 func (s *Server) Handle(now time.Time, pkt []byte, src netip.AddrPort, inIf uint16) []byte {
+	s.runPreCheck(now)
 	s.stats.requests.Add(1)
 	srcAddr := src.Addr().Unmap()
 	if !srcAddr.IsValid() {

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
@@ -21,6 +22,14 @@ import (
 type pcpDataplaneClient interface {
 	PCPPin(req dpuserspace.PCPPinControlRequest) (*dpuserspace.PCPPinControlResponse, error)
 	PCPUnpin(req dpuserspace.PCPUnpinControlRequest) (bool, error)
+}
+
+type pcpGenerationClient interface {
+	HelperGeneration() uint64
+}
+
+type pcpGenerationNotifier interface {
+	SetOnHelperGenerationChanged(fn func(uint64))
 }
 
 type pcpInsideMeta struct {
@@ -61,6 +70,9 @@ type daemonPCPBackend struct {
 	retryCancel context.CancelFunc
 	retryDone   chan struct{}
 	unpinWakeCh chan struct{}
+
+	genMu            sync.Mutex
+	trackedHelperGen atomic.Uint64
 }
 
 type pcpPinMeta struct {
@@ -313,6 +325,42 @@ func (b *daemonPCPBackend) resetPins() {
 	clear(b.pinMetaByID)
 	clear(b.pendingUnpins)
 	b.mu.Unlock()
+}
+
+// reconcileHelperGeneration fences PCP leases, backend pin metadata, and the
+// RFC 6887 §8.5 epoch to the userspace helper process generation (#19737).
+// When the helper restarts or dies (losing its in-memory allocator pins),
+// Go leases and stale tokens are reset atomically so idle MAPs are never
+// advertised after dataplane store loss.
+func (b *daemonPCPBackend) reconcileHelperGeneration(srv *pcp.Server, now time.Time) {
+	if b == nil || srv == nil {
+		return
+	}
+	dp := b.dpClientFn()
+	genClient, ok := dp.(pcpGenerationClient)
+	if !ok {
+		return
+	}
+	curGen := genClient.HelperGeneration()
+	if b.trackedHelperGen.Load() == curGen {
+		return
+	}
+	b.genMu.Lock()
+	defer b.genMu.Unlock()
+	tracked := b.trackedHelperGen.Load()
+	if tracked == curGen {
+		return
+	}
+	if tracked == 0 {
+		b.trackedHelperGen.Store(curGen)
+		return
+	}
+	slog.Warn("pcp: userspace helper generation changed; resetting leases and epoch",
+		"old_gen", tracked, "new_gen", curGen)
+	srv.Reset(now, func() {
+		b.resetPins()
+		b.trackedHelperGen.Store(curGen)
+	})
 }
 
 func (b *daemonPCPBackend) IsInside(ifID uint16) bool {
@@ -602,6 +650,11 @@ func (b *daemonPCPBackend) Pin(req pcp.PinReq) (pcp.PinGrant, pcp.PinStatus) {
 	dp := b.dpClientFn()
 	if dp == nil {
 		return pcp.PinGrant{}, pcp.PinUnavailable
+	}
+	if genClient, ok := dp.(pcpGenerationClient); ok {
+		if gen := genClient.HelperGeneration(); gen != 0 {
+			b.trackedHelperGen.CompareAndSwap(0, gen)
+		}
 	}
 	sugIP := ""
 	if req.SuggestedIP.IsValid() && !req.SuggestedIP.IsUnspecified() {
@@ -1096,7 +1149,25 @@ func (d *Daemon) pcpDPClient() pcpDataplaneClient {
 	if c, ok := rt.(pcpDataplaneClient); ok {
 		return c
 	}
+	if adapter, ok := rt.(interface{ Manager() *dpuserspace.Manager }); ok {
+		if mgr := adapter.Manager(); mgr != nil {
+			return mgr
+		}
+	}
 	return nil
+}
+
+func (d *Daemon) reconcilePCPHelperGenerationNow() {
+	if d == nil || d.pcpShuttingDown.Load() {
+		return
+	}
+	d.pcpMu.Lock()
+	srv := d.pcpSrv
+	backend := d.pcpBackend
+	d.pcpMu.Unlock()
+	if srv != nil && backend != nil {
+		backend.reconcileHelperGeneration(srv, time.Now())
+	}
 }
 
 // reconcilePCP starts, updates, or stops the RFC 6887 PCP server based on the
@@ -1125,8 +1196,12 @@ func (d *Daemon) reconcilePCP(cfg *config.Config) {
 			d.pcpSrv = nil
 		}
 		if d.pcpBackend != nil {
+			if notifier, ok := d.pcpBackend.dpClientFn().(pcpGenerationNotifier); ok {
+				notifier.SetOnHelperGenerationChanged(nil)
+			}
 			d.pcpBackend.stopUnpinRetryLoop()
 			d.pcpBackend.resetPins()
+			d.pcpBackend.trackedHelperGen.Store(0)
 			d.pcpBackend.updateConfig(cfg, nil)
 		}
 		return
@@ -1144,6 +1219,19 @@ func (d *Daemon) reconcilePCP(cfg *config.Config) {
 	} else {
 		d.pcpSrv.SetConfig(resolved)
 	}
+	// #19737: fence PCP leases/epoch to userspace helper generation both
+	// synchronously on every PCP operation and asynchronously on helper exit/start.
+	srvRef := d.pcpSrv
+	backendRef := d.pcpBackend
+	srvRef.SetPreCheckHook(func(now time.Time) {
+		backendRef.reconcileHelperGeneration(srvRef, now)
+	})
+	if notifier, ok := backendRef.dpClientFn().(pcpGenerationNotifier); ok {
+		notifier.SetOnHelperGenerationChanged(func(_ uint64) {
+			d.reconcilePCPHelperGenerationNow()
+		})
+	}
+	backendRef.reconcileHelperGeneration(srvRef, time.Now())
 	// #19736: tie the single expiry ticker to Server lifetime rather than
 	// Listener lifetime so leases expire even when zero bindings resolve.
 	d.pcpSrv.StartExpiry(context.Background(), time.Second, time.Now)
@@ -1191,6 +1279,9 @@ func (d *Daemon) stopPCP() {
 		srv.StopExpiry()
 	}
 	if backend != nil {
+		if notifier, ok := backend.dpClientFn().(pcpGenerationNotifier); ok {
+			notifier.SetOnHelperGenerationChanged(nil)
+		}
 		backend.stopUnpinRetryLoop()
 	}
 }

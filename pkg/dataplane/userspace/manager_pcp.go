@@ -2,6 +2,31 @@ package userspace
 
 import "errors"
 
+// HelperGeneration returns the active helper process generation (`m.procGen`)
+// while a helper process is running, or 0 when no helper is alive (#19737).
+func (m *Manager) HelperGeneration() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.proc == nil {
+		return 0
+	}
+	return m.procGen
+}
+
+// SetOnHelperGenerationChanged registers a callback invoked asynchronously when
+// the helper process generation starts (gen > 0) or departs (gen == 0) (#19737).
+func (m *Manager) SetOnHelperGenerationChanged(fn func(uint64)) {
+	m.mu.Lock()
+	m.onHelperGenChange = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) notifyHelperGenChangedLocked(gen uint64) {
+	if fn := m.onHelperGenChange; fn != nil {
+		go fn(gen)
+	}
+}
+
 // PCPPin atomically pins or renews an RFC 6887 PCP mapping in the userspace
 // dataplane NAT pool allocator (#19582).
 func (m *Manager) PCPPin(req PCPPinControlRequest) (*PCPPinControlResponse, error) {

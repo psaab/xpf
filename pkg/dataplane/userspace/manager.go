@@ -210,6 +210,10 @@ type Manager struct {
 	// which counts CONFIG snapshots: one config can outlive many helper
 	// processes across a crash-restart, and one helper can serve many configs.
 	procGen uint64
+	// onHelperGenChange is an optional asynchronous callback invoked on helper
+	// start/stop transitions so control-plane state fenced to helper memory
+	// (e.g. PCP leases/epoch, #19737) resets immediately on store loss.
+	onHelperGenChange func(uint64)
 	// lastLBSync caches the most recent Maglev L4 LB program (#19580) so helper
 	// startup and crash-recovery respawns automatically replay it. Guarded by mu.
 	lastLBSync    *LBSyncRequest

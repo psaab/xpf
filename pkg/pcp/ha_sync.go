@@ -181,6 +181,7 @@ func (s *Server) ImportSyncLease(now time.Time, rec SyncLease) bool {
 
 // Stats returns a snapshot of server counters and active gauge values.
 func (s *Server) Stats(now time.Time) Stats {
+	s.runPreCheck(now)
 	st := &s.stats
 	var out Stats
 	out.Requests = st.requests.Load()
