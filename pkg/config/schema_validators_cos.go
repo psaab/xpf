@@ -149,9 +149,16 @@ func ValidatePolicerPpsLimit(raw string) error {
 	return nil
 }
 
+// maxPolicerBurstPackets19644 is the exact representable ceiling for the
+// userspace packet policer's packed u32 token bucket (ThreeColorPolicerHot
+// packs two u32 buckets in one cache-line-isolated AtomicU64, TOKEN_BYTE_CAP =
+// u32::MAX = 4294967295). Rejecting values above this ceiling at commit avoids
+// silently shrinking an accepted burst like `5g` by 705,032,705 packets (#19644).
+const maxPolicerBurstPackets19644 uint64 = math.MaxUint32
+
 // ValidatePolicerBurstPackets validates a firewall policer `if-exceeding
-// burst-packets` value (#19585): positive burst size in packets (bare integer
-// or optional k/m/g suffix).
+// burst-packets` value (#19585, #19644): positive burst size in packets (bare
+// integer or optional k/m/g suffix), bounded by maxPolicerBurstPackets19644.
 func ValidatePolicerBurstPackets(raw string) error {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -163,6 +170,9 @@ func ValidatePolicerBurstPackets(raw string) error {
 	}
 	if n == 0 {
 		return fmt.Errorf("burst-packets must be positive (at least 1 packet)")
+	}
+	if n > maxPolicerBurstPackets19644 {
+		return fmt.Errorf("burst-packets must not exceed %d packets (max packed token bucket), got %d", maxPolicerBurstPackets19644, n)
 	}
 	return nil
 }

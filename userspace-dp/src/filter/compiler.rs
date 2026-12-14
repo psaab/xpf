@@ -7,13 +7,16 @@
 // action / flex lowering + term assembly). #11333 gives each term its own bucket.
 
 use super::*;
+
+#[path = "compiler_policer.rs"]
+mod compiler_policer;
+use compiler_policer::build_single_rate_policer_state;
 struct PolicerRuntimeTemplate {
     /// Preserve the historical name-derived ID for unreferenced definitions.
     runtime_id: u32,
     id_namespace: &'static [u8],
     state: ThreeColorPolicerState,
 }
-
 
 /// Build the complete FilterState from snapshot data.
 ///
@@ -86,7 +89,10 @@ pub(crate) fn parse_filter_state_with_three_color_preserving(
 /// #19584: build the complete FilterState bound to a shared lock-free
 /// [`GeoTableHandle`](crate::geoip::GeoTableHandle) so live GeoIP DB reloads
 /// are immediately visible to every compiled filter without rebuilding state.
-#[expect(clippy::too_many_arguments, reason = "#19584: matches filter compiler entrypoint shape")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#19584: matches filter compiler entrypoint shape"
+)]
 pub(crate) fn parse_filter_state_with_three_color_preserving_and_geo(
     filters: &[FirewallFilterSnapshot],
     policers: &[PolicerSnapshot],
@@ -103,11 +109,7 @@ pub(crate) fn parse_filter_state_with_three_color_preserving_and_geo(
     };
     let mut templates = rustc_hash::FxHashMap::default();
     let mut template_ids = rustc_hash::FxHashSet::default();
-    load_three_color_policer_templates(
-        &mut templates,
-        three_color_policers,
-        &mut template_ids,
-    );
+    load_three_color_policer_templates(&mut templates, three_color_policers, &mut template_ids);
     lower_single_rate_policer_templates(&mut templates, policers, &mut template_ids);
 
     // #6540: definedness comes from both wire collections, not runtime
@@ -174,10 +176,8 @@ fn lower_single_rate_policer_templates(
         if templates.contains_key(&snap.name) {
             continue;
         }
-        let runtime_id = unique_runtime_id(
-            single_rate_policer_runtime_id(&snap.name),
-            used_runtime_ids,
-        );
+        let runtime_id =
+            unique_runtime_id(single_rate_policer_runtime_id(&snap.name), used_runtime_ids);
         let state = match build_single_rate_policer_state(snap) {
             Some(state) => state,
             // A discard or DSCP-remark policer with zero/invalid rate/burst fails
@@ -594,7 +594,9 @@ fn resolve_interface_filter(
         // sibling must not overwrite it (plain insert was last-wins,
         // which silently reversed the #10816 winner).
         if first_wins {
-            fast_map.entry(iface.ifindex).or_insert_with(|| filter.clone());
+            fast_map
+                .entry(iface.ifindex)
+                .or_insert_with(|| filter.clone());
         } else {
             fast_map.insert(iface.ifindex, filter.clone());
         }
@@ -678,7 +680,6 @@ fn resolve_lo0_filter(
         filter: filter_name.to_string(),
     })
 }
-
 
 fn unique_three_color_policer_runtime_id(
     name: &str,
@@ -780,100 +781,6 @@ fn single_rate_policer_runtime_id(name: &str) -> u32 {
 /// pass/drop decision and CBS is reused as EBS. `color-blind` is always true: a
 /// single-rate policer has no notion of inherited packet color.
 ///
-/// A non-discard policer (`then loss-priority` / `then forwarding-class`) is
-/// METERED but not acted upon — the marking action is not wired here (same
-/// limitation as three-color `then loss-priority`, documented in the module
-/// README). Returns `None` for a zero rate/burst so the caller can fail-closed
-/// (discard) or skip (meter-only).
-fn parse_policer_dscp_rewrite(then_action: &str) -> Option<u8> {
-    let rest = then_action.strip_prefix("dscp ")?.trim();
-    if let Ok(v) = rest.parse::<u8>() {
-        return (v <= 63).then_some(v);
-    }
-    match rest.to_ascii_lowercase().as_str() {
-        "ef" => Some(46),
-        "cs0" | "be" => Some(0),
-        "cs1" => Some(8),
-        "cs2" => Some(16),
-        "cs3" => Some(24),
-        "cs4" => Some(32),
-        "cs5" => Some(40),
-        "cs6" => Some(48),
-        "cs7" => Some(56),
-        "af11" => Some(10),
-        "af12" => Some(12),
-        "af13" => Some(14),
-        "af21" => Some(18),
-        "af22" => Some(20),
-        "af23" => Some(22),
-        "af31" => Some(26),
-        "af32" => Some(28),
-        "af33" => Some(30),
-        "af41" => Some(34),
-        "af42" => Some(36),
-        "af43" => Some(38),
-        _ => None,
-    }
-}
-
-fn build_single_rate_policer_state(snap: &PolicerSnapshot) -> Option<ThreeColorPolicerState> {
-    let has_pps = snap.pps_limit > 0 || snap.burst_packets > 0;
-    let has_byte = snap.bandwidth_bps > 0 || snap.burst_bytes > 0;
-    // #19585: fail closed if both PPS and byte-rate fields are set on wire.
-    if has_pps && has_byte {
-        return Some(ThreeColorPolicerState::fail_closed(true));
-    }
-    let treatments = if snap.discard_excess {
-        ThreeColorTreatments {
-            green: ColorTreatment::default(),
-            yellow: ColorTreatment::drop(),
-            red: ColorTreatment::drop(),
-        }
-    } else if snap.then_action.starts_with("dscp ") {
-        // #19585: fail closed on unresolvable `then dscp <val>` instead of
-        // degrading to a meter-only no-op.
-        let Some(dscp) = parse_policer_dscp_rewrite(&snap.then_action) else {
-            return Some(ThreeColorPolicerState::fail_closed(true));
-        };
-        let remark = ColorTreatment {
-            dscp_rewrite: Some(dscp),
-            drop: false,
-        };
-        ThreeColorTreatments {
-            green: ColorTreatment::default(),
-            yellow: remark,
-            red: remark,
-        }
-    } else {
-        ThreeColorTreatments::default()
-    };
-    // #19585: per-packet (PPS) policer mode when pps_limit or burst_packets is configured.
-    if has_pps {
-        if snap.pps_limit == 0 || snap.burst_packets == 0 {
-            return None;
-        }
-        return ThreeColorPolicerState::pps_with_treatments(
-            snap.pps_limit,
-            snap.burst_packets,
-            treatments,
-        )
-        .ok();
-    }
-    let committed_rate_bytes_per_sec = snap.bandwidth_bps / 8;
-    let burst_bytes = snap.burst_bytes;
-    if committed_rate_bytes_per_sec == 0 || burst_bytes == 0 {
-        return None;
-    }
-    ThreeColorPolicerState::sr_tcm_with_treatments(
-        committed_rate_bytes_per_sec,
-        burst_bytes,
-        burst_bytes,
-        true,
-        treatments,
-    )
-    .ok()
-}
-
 fn build_three_color_policer_state(
     snap: &ThreeColorPolicerSnapshot,
 ) -> Option<ThreeColorPolicerState> {
@@ -1018,7 +925,11 @@ fn parse_term(
     // keeps each instance's own counter and still rejects a renamed term
     // at the same position (renamed_term_does_not_inherit_counter_15108).
     if let Some(previous_term) = previous
-        .and_then(|state| state.filters.get(&qualify_filter_key(filter_family, filter_name)))
+        .and_then(|state| {
+            state
+                .filters
+                .get(&qualify_filter_key(filter_family, filter_name))
+        })
         .and_then(|filter| {
             filter
                 .terms
@@ -1176,12 +1087,14 @@ fn preflight_term_markers(
     // hand-built snapshots that carry only the sentinel flex_match.
     if let Some(fm) = snap.flex_match.as_ref() {
         if !matches!(fm.match_start.as_str(), "" | "layer-3" | "layer-4") {
-            return Err(SnapshotIntegrityError::UnrepresentableFilterFlexMatchStart {
-                family: filter_family.to_string(),
-                filter: filter_name.to_string(),
-                term: snap.name.clone(),
-                match_start: fm.match_start.clone(),
-            });
+            return Err(
+                SnapshotIntegrityError::UnrepresentableFilterFlexMatchStart {
+                    family: filter_family.to_string(),
+                    filter: filter_name.to_string(),
+                    term: snap.name.clone(),
+                    match_start: fm.match_start.clone(),
+                },
+            );
         }
     }
     Ok(())
@@ -1441,7 +1354,10 @@ fn check_cross_field_satisfiability(
     let ports_present = snap.source_ports.iter().any(|p| port_is_real(p))
         || snap.destination_ports.iter().any(|p| port_is_real(p))
         || snap.source_ports_except.iter().any(|p| port_is_real(p))
-        || snap.destination_ports_except.iter().any(|p| port_is_real(p));
+        || snap
+            .destination_ports_except
+            .iter()
+            .any(|p| port_is_real(p));
     let tcp_flags_present =
         snap.tcp_flags.is_some_and(|m| m != 0) || snap.tcp_flags_forbidden.is_some_and(|m| m != 0);
     let icmp_present = !snap.icmp_types.is_empty() || !snap.icmp_codes.is_empty();
@@ -1493,9 +1409,10 @@ fn check_cross_field_satisfiability(
     // terminal protocol before matching. The Go strict gate rejects it
     // at commit; a leniently-loaded snapshot fails closed here.
     if filter_family == "inet6" {
-        if let Some(&proto) = protocols.iter().find(|&&p| {
-            matches!(p, 0 | 43 | 44 | 51 | 60 | 135 | 139 | 140 | 253 | 254)
-        }) {
+        if let Some(&proto) = protocols
+            .iter()
+            .find(|&&p| matches!(p, 0 | 43 | 44 | 51 | 60 | 135 | 139 | 140 | 253 | 254))
+        {
             return Err(SnapshotIntegrityError::UnsatisfiableFilterCrossField {
                 family: filter_family.to_string(),
                 filter: filter_name.to_string(),
@@ -1520,10 +1437,7 @@ fn check_cross_field_satisfiability(
         }
     }
     if tcp_flags_present {
-        if let Some(&proto) = protocols
-            .iter()
-            .find(|&&p| p != crate::ip_proto::PROTO_TCP)
-        {
+        if let Some(&proto) = protocols.iter().find(|&&p| p != crate::ip_proto::PROTO_TCP) {
             return Err(SnapshotIntegrityError::UnsatisfiableFilterCrossField {
                 family: filter_family.to_string(),
                 filter: filter_name.to_string(),
@@ -1604,7 +1518,10 @@ fn parse_term_ports(snap: &FirewallTermSnapshot) -> TermPortMatch {
     let source_except = snap.source_ports.iter().all(|p| !port_is_real(p))
         && snap.source_ports_except.iter().any(|p| port_is_real(p));
     let dest_except = snap.destination_ports.iter().all(|p| !port_is_real(p))
-        && snap.destination_ports_except.iter().any(|p| port_is_real(p));
+        && snap
+            .destination_ports_except
+            .iter()
+            .any(|p| port_is_real(p));
     let source_specs: &[String] = if source_except {
         &snap.source_ports_except
     } else {
@@ -1712,7 +1629,10 @@ fn lower_flex_match(flex_match: Option<&FlexMatchSnapshot>) -> TermFlexMatch {
 /// Assemble the `FilterTerm` from the lowered match scope, action, and
 /// modifiers. Pure construction — every fail-closed validation already ran
 /// in the preflight helpers above.
-#[expect(clippy::too_many_arguments, reason = "#19584: carries compiled geo match into pure term assembly")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#19584: carries compiled geo match into pure term assembly"
+)]
 fn build_filter_term(
     snap: &FirewallTermSnapshot,
     id: u32,
@@ -1813,9 +1733,7 @@ fn build_filter_term(
         // (new Go, old Rust) also keeps falling through: the old Rust
         // ignores next_term and treats every empty action as fall-through,
         // so implicit accept requires BOTH upgrades together.
-        continue_term: snap.next_term
-            && snap.action.is_empty()
-            && snap.routing_instance.is_empty(),
+        continue_term: snap.next_term && snap.action.is_empty() && snap.routing_instance.is_empty(),
         count: snap.count.clone(),
         has_count: !snap.count.is_empty(),
         log: snap.log,
@@ -1955,7 +1873,10 @@ fn parse_packet_length_spec(spec: &str) -> Option<PacketLengthRange> {
         return Some(PacketLengthRange { low, high });
     }
     let val = parse_packet_length_u16(trimmed)?;
-    Some(PacketLengthRange { low: val, high: val })
+    Some(PacketLengthRange {
+        low: val,
+        high: val,
+    })
 }
 
 fn parse_term_packet_lengths(snap: &FirewallTermSnapshot) -> (PacketLengthMatcher, bool) {

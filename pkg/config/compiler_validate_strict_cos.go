@@ -190,6 +190,8 @@ func firewallPolicerLimitErrors(cfg *Config) []error {
 			}
 			if pol.BurstPackets == 0 {
 				errs = append(errs, missingFirewallPolicerBurstPacketsError(displayName))
+			} else if pol.BurstPackets > maxPolicerBurstPackets19644 {
+				errs = append(errs, firewallPolicerBurstPacketsCeilingError(displayName, pol.BurstPackets))
 			}
 			continue
 		}
@@ -227,6 +229,9 @@ func firewallPolicerLimitError(name string, pol *PolicerConfig) error {
 		}
 		if pol.BurstPackets == 0 {
 			return missingFirewallPolicerBurstPacketsError(displayName)
+		}
+		if pol.BurstPackets > maxPolicerBurstPackets19644 {
+			return firewallPolicerBurstPacketsCeilingError(displayName, pol.BurstPackets)
 		}
 		return nil
 	}
@@ -267,6 +272,10 @@ func missingFirewallPolicerBurstPacketsError(displayName string) error {
 
 func mixedFirewallPolicerModeError(displayName string) error {
 	return fmt.Errorf("firewall policer %q cannot mix byte-rate (`bandwidth-limit`/`burst-size-limit`) and per-packet (`pps-limit`/`burst-packets`) limits in the same policer", displayName)
+}
+
+func firewallPolicerBurstPacketsCeilingError(displayName string, burst uint64) error {
+	return fmt.Errorf("firewall policer %q burst-packets must not exceed %d packets (max packed token bucket), got %d", displayName, maxPolicerBurstPackets19644, burst)
 }
 
 func firewallPolicerBurstFloorError(displayName string, burst uint64) error {

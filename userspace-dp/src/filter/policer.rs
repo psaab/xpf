@@ -149,6 +149,7 @@ pub(crate) struct ThreeColorDecision {
 pub(crate) enum PolicerConfigError {
     ZeroRate,
     ZeroBurst,
+    BurstExceedsMax,
     PeakRateBelowCommittedRate,
     PeakBurstBelowCommittedBurst,
 }
@@ -326,7 +327,9 @@ impl ThreeColorPolicerState {
         if burst_packets == 0 {
             return Err(PolicerConfigError::ZeroBurst);
         }
-        let burst_packets = clamp_burst(burst_packets);
+        if burst_packets > TOKEN_BYTE_CAP {
+            return Err(PolicerConfigError::BurstExceedsMax);
+        }
         Ok(Self {
             config: ThreeColorPolicerConfig {
                 mode: ThreeColorMode::SingleRate,
@@ -706,7 +709,9 @@ impl ThreeColorPolicerState {
             .is_err()
         {
             #[cfg(test)]
-            self.hot.refill_gate_contended.store(true, Ordering::Release);
+            self.hot
+                .refill_gate_contended
+                .store(true, Ordering::Release);
             std::hint::spin_loop();
         }
         let _gate = RefillGateGuard(&self.hot.refill_gate);

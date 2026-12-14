@@ -1584,3 +1584,149 @@ fn pps_policer_exact_rate_actions_and_multiworker_flood_19585() {
         "mixed PPS + byte-rate policer on wire must fail closed"
     );
 }
+
+#[test]
+fn pps_burst_packets_above_u32_max_rejected_without_clamping_19644() {
+    // #19644: u32::MAX (4_294_967_295) fits the packed AtomicU64 token bucket
+    // exactly; u32::MAX + 1 (4_294_967_296) and 5g (5_000_000_000) must be
+    // rejected at policer construction and fail closed during filter compile
+    // rather than silently clamping to u32::MAX.
+    let max_ok = ThreeColorPolicerState::pps(1000, u32::MAX as u64)
+        .expect("u32::MAX burst_packets must succeed");
+    assert_eq!(
+        max_ok.meter(0, 64, PacketColor::Green).color,
+        PacketColor::Green
+    );
+    assert_eq!(
+        ThreeColorPolicerState::pps(1000, u32::MAX as u64 + 1).unwrap_err(),
+        PolicerConfigError::BurstExceedsMax
+    );
+    assert_eq!(
+        ThreeColorPolicerState::pps(1000, 5_000_000_000).unwrap_err(),
+        PolicerConfigError::BurstExceedsMax
+    );
+
+    let state = parse_filter_state(
+        &[FirewallFilterSnapshot {
+            family: "inet".into(),
+            name: "lo0-burst-19644".into(),
+            terms: vec![
+                FirewallTermSnapshot {
+                    name: "max-u32".into(),
+                    destination_ports: vec!["1001".into()],
+                    protocols: vec!["tcp".into()],
+                    policer: "pol-max-u32".into(),
+                    action: "accept".into(),
+                    ..Default::default()
+                },
+                FirewallTermSnapshot {
+                    name: "over-u32-by-one".into(),
+                    destination_ports: vec!["1002".into()],
+                    protocols: vec!["tcp".into()],
+                    policer: "pol-over-u32".into(),
+                    action: "accept".into(),
+                    ..Default::default()
+                },
+                FirewallTermSnapshot {
+                    name: "over-5g".into(),
+                    destination_ports: vec!["1003".into()],
+                    protocols: vec!["tcp".into()],
+                    policer: "pol-5g".into(),
+                    action: "accept".into(),
+                    ..Default::default()
+                },
+                FirewallTermSnapshot {
+                    name: "over-5g-meter-only".into(),
+                    destination_ports: vec!["1004".into()],
+                    protocols: vec!["tcp".into()],
+                    policer: "pol-5g-meter".into(),
+                    action: "accept".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+        &[
+            PolicerSnapshot {
+                name: "pol-max-u32".into(),
+                pps_limit: 1000,
+                burst_packets: u32::MAX as u64,
+                discard_excess: true,
+                then_action: "discard".into(),
+                ..Default::default()
+            },
+            PolicerSnapshot {
+                name: "pol-over-u32".into(),
+                pps_limit: 1000,
+                burst_packets: u32::MAX as u64 + 1,
+                discard_excess: true,
+                then_action: "discard".into(),
+                ..Default::default()
+            },
+            PolicerSnapshot {
+                name: "pol-5g".into(),
+                pps_limit: 1000,
+                burst_packets: 5_000_000_000,
+                discard_excess: true,
+                then_action: "discard".into(),
+                ..Default::default()
+            },
+            PolicerSnapshot {
+                name: "pol-5g-meter".into(),
+                pps_limit: 1000,
+                burst_packets: 5_000_000_000,
+                ..Default::default()
+            },
+        ],
+        &[],
+        "lo0-burst-19644",
+        "",
+    )
+    .expect("snapshot compiles");
+
+    let src = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    let dst = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let extra = TermMatchExtra::default();
+
+    let r_ok = evaluate_lo0_filter_counted(
+        &state,
+        false,
+        src,
+        dst,
+        PROTO_TCP,
+        12345,
+        1001,
+        0,
+        extra,
+        64,
+        Some(0),
+    );
+    assert!(
+        !r_ok.policer_drop,
+        "burst_packets == u32::MAX must admit within burst"
+    );
+
+    for (port, label) in [
+        (1002u16, "u32::MAX + 1"),
+        (1003u16, "5g discard"),
+        (1004u16, "5g meter-only"),
+    ] {
+        let r = evaluate_lo0_filter_counted(
+            &state,
+            false,
+            src,
+            dst,
+            PROTO_TCP,
+            12345,
+            port,
+            0,
+            extra,
+            64,
+            Some(0),
+        );
+        assert!(
+            r.policer_drop,
+            "burst_packets {label} must fail closed rather than silently clamp"
+        );
+    }
+}
