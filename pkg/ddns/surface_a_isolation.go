@@ -119,6 +119,67 @@ func surfaceAScopeBudget(ctx context.Context, remainingWork int, floor, cap time
 	return budget, true
 }
 
+// surfaceAPass2Reserve computes how much of a bounded pass deadline to hold
+// back for Pass 2 withdrawals when both Pass 1 and Pass 2 have pending wire
+// work (#19763). Proportional to pass2Work/(pass1Work+pass2Work), floored at
+// min(minBudget, rem/4) so at least one withdrawal makes progress and capped
+// at rem/2 so Pass 1 always keeps at least half the pass when pass1Work > 0.
+func surfaceAPass2Reserve(rem time.Duration, pass1Work, pass2Work int, minBudget time.Duration) time.Duration {
+	if rem <= 0 || pass2Work <= 0 || pass1Work <= 0 {
+		return 0
+	}
+	reserve := rem * time.Duration(pass2Work) / time.Duration(pass1Work+pass2Work)
+	floor := minBudget
+	if floor <= 0 || floor > rem/4 {
+		floor = rem / 4
+	}
+	if reserve < floor {
+		reserve = floor
+	}
+	if maxReserve := rem / 2; reserve > maxReserve {
+		reserve = maxReserve
+	}
+	return reserve
+}
+
+// surfaceAPass1StartIndex finds the starting slice index for Pass 1 from the
+// persisted continuation cursor (#19763). Exact match wins; if the cursor's
+// scope was removed, advances to the first lexicographically greater scopeID,
+// wrapping to 0 when past the end.
+func surfaceAPass1StartIndex(scopes []SurfaceAScope, cursor string) int {
+	if cursor == "" || len(scopes) == 0 {
+		return 0
+	}
+	firstGreater := -1
+	for i, sc := range scopes {
+		id := sc.scopeID()
+		if id == cursor {
+			return i
+		}
+		if firstGreater < 0 && id > cursor {
+			firstGreater = i
+		}
+	}
+	if firstGreater >= 0 {
+		return firstGreater
+	}
+	return 0
+}
+
+// surfaceAPass2StartIndex finds the starting slice index for Pass 2 withdrawals
+// from the persisted continuation cursor (#19763).
+func surfaceAPass2StartIndex(owned []ownedRecord, cursor string) int {
+	if cursor == "" || len(owned) == 0 {
+		return 0
+	}
+	for i, r := range owned {
+		if ownedRecordKey(r.scopeOf(), r.Identity, r.Address) >= cursor {
+			return i
+		}
+	}
+	return 0
+}
+
 // surfaceACheckIPObserveContext derives a bounded observe sub-context for an
 // external checkip probe inside a scope (#19517). It reserves at least half of
 // the scope's remaining budget for publish and caps the probe strictly below

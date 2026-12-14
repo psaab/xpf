@@ -426,6 +426,15 @@ type SurfaceAManager struct {
 	// NOT consume the latch (it never publishes), so the force survives until the
 	// state file is healthy.
 	forceRefresh bool
+	// forceRefreshPending retains per-scope forced-refresh intent across passes
+	// when a bounded pass deadline cuts Pass 1 short before reaching every
+	// configured scope (#19763). Guarded by mu.
+	forceRefreshPending map[string]struct{}
+	// pass1Cursor / pass2Cursor persist fair continuation cursors across
+	// bounded passes so numerous slow-but-succeeding early scopes cannot starve
+	// later publications or Pass 2 withdrawals (#19763). Guarded by mu.
+	pass1Cursor string
+	pass2Cursor string
 
 	// newBackend resolves the live Backend for a provider at reconcile time
 	// (resolve-per-Reconcile, plan §6 fork 1). When nil (tests injecting a fixed
@@ -923,13 +932,20 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 	}
 	m.cleanupInFlight = true
 
-	// Consume the operator force-now latch (#3276) for THIS pass: a force makes
-	// every configured scope refresh-due so the RG owner re-asserts the wire
-	// record even for an unchanged address inside the forced-refresh floor. The
-	// latch is cleared before Pass 1 so it forces exactly one publish round; the
-	// per-RG gate below still decides which scopes this node may actually write.
-	force := m.forceRefresh
-	m.forceRefresh = false
+	// Consume the operator force-now latch (#3276) into per-scope pending
+	// intent (#19763): every currently configured scope gets one forced refresh
+	// even if a bounded pass deadline splits coverage across multiple passes.
+	// Scopes not reached in this pass retain their pending entry for the next
+	// pass; removed scopes are pruned below.
+	if m.forceRefresh {
+		m.forceRefresh = false
+		if m.forceRefreshPending == nil {
+			m.forceRefreshPending = make(map[string]struct{}, len(scopes))
+		}
+		for _, sc := range scopes {
+			m.forceRefreshPending[sc.scopeID()] = struct{}{}
+		}
+	}
 
 	// #15992: refresh the forgeable-rcode posture gauge from this pass's
 	// catalog so it stays visible for as long as any non-loopback unsigned
@@ -976,6 +992,14 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 	for _, sc := range scopes {
 		desired[sc.scopeID()] = sc
 	}
+	for sid := range m.forceRefreshPending {
+		if _, ok := desired[sid]; !ok {
+			delete(m.forceRefreshPending, sid)
+		}
+	}
+	if len(m.forceRefreshPending) == 0 {
+		m.forceRefreshPending = nil
+	}
 
 	// Reap superseded HTTP transports (#2956): the per-binding client cache is
 	// populated lazily by resolveBackend/CheckIPClient and keyed on the
@@ -1003,20 +1027,40 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 		m.httpClients.reap(live)
 	}
 
-	// #19517: count only scopes likely to issue wire I/O across Pass 1 and Pass
-	// 2 (excluding locally-skippable backed-off checkip scopes, adopt-in-place
-	// records, withdraw-backed-off records, withdrawUnsupported records, and
-	// #3735 orphans) so a bounded pass context is divided fairly without
-	// starving healthy scopes behind zero-I/O entries.
+	// #19517/#19763: count scopes likely to issue wire I/O across Pass 1 and
+	// Pass 2, reserve a bounded Pass 2 slice when pending withdrawals exist,
+	// and rotate Pass 1 from pass1Cursor so slow-but-succeeding early scopes
+	// cannot starve later publications, withdrawals, or forced refreshes.
 	startNow := m.currentTime()
 	minBudget := m.effectiveScopeMinTimeout()
-	remainingWork := m.countPass1WorkLocked(scopes, admit, startNow) +
-		m.countPass2WorkLocked(m.state.all(), desired, admit, catalog, nil, nil, startNow)
+	pass1Work := m.countPass1WorkLocked(scopes, admit, startNow)
+	pass2Work := m.countPass2WorkLocked(m.state.all(), desired, admit, catalog, nil, nil, startNow)
+	pass1Ctx := ctx
+	var pass1Cancel context.CancelFunc
+	if pass2Work > 0 {
+		if dl, hasDL := ctx.Deadline(); hasDL {
+			rem := time.Until(dl)
+			if reserve := surfaceAPass2Reserve(rem, pass1Work, pass2Work, minBudget); reserve > 0 && reserve < rem {
+				pass1Ctx, pass1Cancel = context.WithDeadline(ctx, dl.Add(-reserve))
+			}
+		}
+	}
+	remainingPass1 := pass1Work
+	if remainingPass1 < 1 {
+		remainingPass1 = 1
+	}
 
 	// Pass 1 — publish / refresh / withdraw-on-address-loss each configured
-	// scope, each bounded by its own sub-deadline derived from ctx (#19517).
-	for _, sc := range scopes {
-		if ctx.Err() != nil {
+	// scope, starting at m.pass1Cursor and wrapping around (#19763).
+	pass1Start := surfaceAPass1StartIndex(scopes, m.pass1Cursor)
+	pass1CutShort := false
+	pass1Attempted := 0
+	for off := 0; off < len(scopes); off++ {
+		sc := scopes[(pass1Start+off)%len(scopes)]
+		sid := sc.scopeID()
+		if pass1Ctx.Err() != nil {
+			m.pass1Cursor = sid
+			pass1CutShort = true
 			break
 		}
 		if !admit(sc.Key) {
@@ -1024,28 +1068,55 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 			// peer that masters this RG owns the refresh. Clear any stale
 			// observation-failure state captured before demotion so this standby
 			// does not stay stuck in SurfaceAStateError / ObserveFailing (#19389).
-			clearRuntimeObserveState(m.runtime[sc.scopeID()])
+			clearRuntimeObserveState(m.runtime[sid])
+			delete(m.forceRefreshPending, sid)
 			slog.Debug("ddns surface-a: scope not writable from this node (per-RG gate closed); not publishing, not withdrawing",
 				"fqdn", sc.FQDN, "rg", sc.Key.RGOwner, "iface", sc.Key.Interface)
 			continue
 		}
-		if backedOff, kind, until := m.checkIPScopeBackedOffLocked(sc, m.runtime[sc.scopeID()], m.currentTime()); backedOff {
+		if backedOff, kind, until := m.checkIPScopeBackedOffLocked(sc, m.runtime[sid], m.currentTime()); backedOff {
 			m.backedOff++
 			slog.Debug("ddns surface-a: checkip scope in backoff; skipping observe and publish this pass",
 				"fqdn", sc.FQDN, "kind", kind, "next-eligible", until)
 			continue
 		}
-		budget, ok := surfaceAScopeBudget(ctx, remainingWork, minBudget, defaultSurfaceAScopeTimeout)
-		if !ok {
+		budget, ok := surfaceAScopeBudget(pass1Ctx, remainingPass1, minBudget, defaultSurfaceAScopeTimeout)
+		if !ok || (pass1Attempted > 0 && budget < minBudget) {
+			// #19763: once Pass 1 has already made progress and remaining time
+			// has dropped below minBudget, stop cleanly instead of starting
+			// another scope with a truncated budget that would halve check-IP
+			// observe time and falsely arm observe backoff on healthy endpoints.
+			m.pass1Cursor = sid
+			pass1CutShort = true
 			break
 		}
-		if remainingWork > 1 {
-			remainingWork--
+		pass1Attempted++
+		if remainingPass1 > 1 {
+			remainingPass1--
 		}
-		scopeCtx, scopeCancel := context.WithTimeout(ctx, budget)
-		err := m.reconcileScopeLocked(ctx, scopeCtx, sc, observe, force)
+		_, scopeForce := m.forceRefreshPending[sid]
+		scopeCtx, scopeCancel := context.WithTimeout(pass1Ctx, budget)
+		err := m.reconcileScopeLocked(pass1Ctx, scopeCtx, sc, observe, scopeForce)
+		scopeExpiredByPass := pass1Ctx.Err() != nil
 		scopeCancel()
 		noteErr(err)
+		if scopeExpiredByPass {
+			// Cut short by the Pass 1 deadline / Pass 2 handoff: resume right
+			// at this scope next pass and retain its forced-refresh intent.
+			m.pass1Cursor = sid
+			pass1CutShort = true
+			break
+		}
+		delete(m.forceRefreshPending, sid)
+	}
+	if pass1Cancel != nil {
+		pass1Cancel()
+	}
+	if !pass1CutShort {
+		m.pass1Cursor = ""
+	}
+	if len(m.forceRefreshPending) == 0 {
+		m.forceRefreshPending = nil
 	}
 
 	// liveByPolicy / liveByFP describe the {FQDN, AddrText} records a STILL-
@@ -1093,8 +1164,14 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 	// MUST send a real DNS DELETE, not silently drop ownership and orphan the RR).
 	pass2Owned := m.state.all()
 	pass2Remaining := m.countPass2WorkLocked(pass2Owned, desired, admit, catalog, liveByPolicy, liveByFP, m.currentTime())
-	for _, owned := range pass2Owned {
+	pass2Start := surfaceAPass2StartIndex(pass2Owned, m.pass2Cursor)
+	pass2CutShort := false
+	for off := 0; off < len(pass2Owned); off++ {
+		owned := pass2Owned[(pass2Start+off)%len(pass2Owned)]
+		okey := ownedRecordKey(owned.scopeOf(), owned.Identity, owned.Address)
 		if ctx.Err() != nil {
+			m.pass2Cursor = okey
+			pass2CutShort = true
 			break
 		}
 		osc := owned.scopeOf()
@@ -1198,6 +1275,8 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 		}
 		budget, ok := surfaceAScopeBudget(ctx, pass2Remaining, minBudget, defaultSurfaceAScopeTimeout)
 		if !ok {
+			m.pass2Cursor = okey
+			pass2CutShort = true
 			break
 		}
 		if pass2Remaining > 1 {
@@ -1207,6 +1286,9 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 		werr := m.withdrawScopeLocked(ctx, scopeCtx, owned, backend, rt, sid, owned.FQDN, 0)
 		scopeCancel()
 		noteErr(werr)
+	}
+	if !pass2CutShort {
+		m.pass2Cursor = ""
 	}
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) && firstErr == nil {
 		noteErr(ctx.Err())
