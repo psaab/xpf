@@ -149,6 +149,27 @@ func buildNAT64SnapshotsWithFeeds(cfg *config.Config, feedOverlay map[string][]s
 				if reason := config.SourceNATPoolUnusableReason(pool); reason != "" {
 					poolUnusable = true
 					poolUnusableReason = reason
+				} else if len(pool.ExcludeAddresses) > 0 {
+					// #19740: apply source-pool address exclusions before
+					// publishing NAT64 pool members so NAT64 never mints
+					// operator-excluded IPv4 hosts and fails closed if all
+					// members are excluded or an exclusion spec is malformed.
+					filtered, exErr := config.FilterSourceNATPoolExcludedV4Hosts(poolAddresses, pool.ExcludeAddresses)
+					if exErr != nil {
+						poolAddresses = []string{}
+						poolUnusable = true
+						poolUnusableReason = "invalid_pool_exclude"
+					} else if len(filtered) == 0 {
+						poolAddresses = []string{}
+						poolUnusable = true
+						poolUnusableReason = "all_addresses_excluded"
+					} else {
+						poolAddresses = filtered
+						portLow, portHigh = nat64PoolPortRange(pool)
+						if bs, bpi, pl, base, okDet := deterministicNAT64V6Fields(pool); okDet {
+							detBlockSize, detBlocksPerIP, detHostPrefixLen, detHostBaseV6 = bs, bpi, pl, base
+						}
+					}
 				} else {
 					portLow, portHigh = nat64PoolPortRange(pool)
 					if bs, bpi, pl, base, okDet := deterministicNAT64V6Fields(pool); okDet {

@@ -598,7 +598,7 @@ func isV4Excluded(v uint32, ranges []v4ExcludeRange) bool {
 func expandPoolV4(pool *config.NATPool, mode Mode) ([]net.IP, *LookupError) {
 	addrs := config.SourceNATPoolMembers(pool)
 	var exclRanges []v4ExcludeRange
-	if mode == ModeV4 && pool != nil && len(pool.ExcludeAddresses) > 0 {
+	if pool != nil && len(pool.ExcludeAddresses) > 0 {
 		var lerr *LookupError
 		exclRanges, lerr = parseV4ExcludeRanges(pool.ExcludeAddresses)
 		if lerr != nil {

@@ -380,3 +380,87 @@ func sourceNATPoolExcludedV4Hosts(pool *NATPool) uint64 {
 	}
 	return total
 }
+
+// FilterSourceNATPoolExcludedV4Hosts removes bare IPv4 or /32 host entries in
+// `members` covered by `excludes` (bare IP, canonical CIDR, or "lo to hi"
+// range), preserving the relative order of remaining members (#19740). Non-host
+// or IPv6 entries are left untouched so downstream validators still report them.
+// Returns an error if any exclusion spec is malformed so callers fail closed.
+func FilterSourceNATPoolExcludedV4Hosts(members, excludes []string) ([]string, error) {
+	if len(excludes) == 0 || len(members) == 0 {
+		return members, nil
+	}
+	type v4Range struct {
+		lo, hi uint32
+	}
+	v4ToU32 := func(a netip.Addr) uint32 {
+		b := a.As4()
+		return uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
+	}
+	var excl []v4Range
+	for _, raw := range excludes {
+		s := strings.TrimSpace(raw)
+		if loStr, hiStr, ok := strings.Cut(s, " to "); ok {
+			lo, e1 := netip.ParseAddr(strings.TrimSpace(loStr))
+			hi, e2 := netip.ParseAddr(strings.TrimSpace(hiStr))
+			if e1 != nil || e2 != nil || lo.Is4() != hi.Is4() || lo.Compare(hi) > 0 {
+				return nil, fmt.Errorf("invalid exclude range %q", raw)
+			}
+			if lo.Is4() {
+				excl = append(excl, v4Range{lo: v4ToU32(lo), hi: v4ToU32(hi)})
+			}
+			continue
+		}
+		if strings.Contains(s, "/") {
+			p, err := netip.ParsePrefix(s)
+			if err != nil {
+				return nil, fmt.Errorf("invalid exclude prefix %q", raw)
+			}
+			if p.Addr().Is4() {
+				bits := p.Bits()
+				lo := v4ToU32(p.Masked().Addr())
+				var hostMask uint32
+				if bits == 0 {
+					hostMask = ^uint32(0)
+				} else {
+					hostMask = (uint32(1) << (32 - bits)) - 1
+				}
+				excl = append(excl, v4Range{lo: lo, hi: lo | hostMask})
+			}
+			continue
+		}
+		a, err := netip.ParseAddr(s)
+		if err != nil {
+			return nil, fmt.Errorf("invalid exclude address %q", raw)
+		}
+		if a.Is4() {
+			v := v4ToU32(a)
+			excl = append(excl, v4Range{lo: v, hi: v})
+		}
+	}
+	if len(excl) == 0 {
+		return members, nil
+	}
+	isExcluded := func(v uint32) bool {
+		for _, r := range excl {
+			if v >= r.lo && v <= r.hi {
+				return true
+			}
+		}
+		return false
+	}
+	out := make([]string, 0, len(members))
+	for _, m := range members {
+		if p, err := netip.ParsePrefix(m); err == nil && p.Addr().Is4() && p.Bits() == 32 {
+			if isExcluded(v4ToU32(p.Addr())) {
+				continue
+			}
+		} else if a, err := netip.ParseAddr(m); err == nil && a.Is4() {
+			if isExcluded(v4ToU32(a)) {
+				continue
+			}
+		}
+		out = append(out, m)
+	}
+	return out, nil
+}
