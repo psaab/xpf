@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/configstore"
+	"github.com/psaab/xpf/pkg/routing"
 	"github.com/psaab/xpf/pkg/tailscale"
 )
 
@@ -286,5 +288,149 @@ func TestDaemonTailscaleRetriesFailedInitialRegistration19612(t *testing.T) {
 	d.reconcileTailscale(ctx, &config.Config{})
 	if st2 := d.tailscaleStatus(); st2.Enabled {
 		t.Fatalf("expected disabled status after removal, got %+v", st2)
+	}
+}
+
+type spyTailscaleFIBApplier struct {
+	mu        sync.Mutex
+	installed map[string]routing.EphemeralRouteCandidate
+	ops       []routing.EphemeralFIBOp
+}
+
+func (s *spyTailscaleFIBApplier) ApplyEphemeralRoute(op routing.EphemeralFIBOp) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.installed == nil {
+		s.installed = make(map[string]routing.EphemeralRouteCandidate)
+	}
+	s.ops = append(s.ops, op)
+	key := op.Table + ":" + op.Route.Prefix.String()
+	if op.Kind == routing.EphemeralOpWithdraw {
+		delete(s.installed, key)
+	} else {
+		s.installed[key] = op.Route
+	}
+	return nil
+}
+
+func (s *spyTailscaleFIBApplier) lookup(table string, pfx netip.Prefix) (routing.EphemeralRouteCandidate, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.installed[table+":"+pfx.Masked().String()]
+	return c, ok
+}
+
+func TestDaemonTailscaleRouteManagerPublishesAndWithdrawsFIBRoutes19609(t *testing.T) {
+	ctx := context.Background()
+	ctrlSrv := tailscale.NewLocalControlServer("")
+	defer ctrlSrv.Close()
+
+	// Register a peer advertising 10.99.0.0/24 and 10.98.0.0/24.
+	_, peerPub, err := tailscale.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerClient := tailscale.NewHTTPControlClient(ctrlSrv.URL())
+	if _, err := peerClient.Register(ctx, tailscale.RegisterRequest{
+		Hostname:         "subnet-peer",
+		PublicKeyHex:     peerPub.Hex(),
+		Ephemeral:        true,
+		AdvertisedRoutes: []netip.Prefix{netip.MustParsePrefix("10.99.0.0/24"), netip.MustParsePrefix("10.98.0.0/24")},
+	}); err != nil {
+		t.Fatalf("peer register: %v", err)
+	}
+
+	applier := &spyTailscaleFIBApplier{}
+	rib := routing.NewEphemeralRIB(routing.EphemeralRIBOptions{Applier: applier})
+	defer rib.Close()
+
+	store := commitTestConfig(t,
+		"routing-instances vr-ts instance-type virtual-router",
+	)
+	rm := &daemonTailscaleRouteManager{
+		daemon: &Daemon{store: store},
+		rib:    rib,
+	}
+	ctrl := tailscale.NewController(tailscale.WithRouteManager(rm))
+
+	cfg := &config.TailscaleConfig{
+		Interface:       "ts0",
+		Hostname:        "gw-fib",
+		LoginServer:     ctrlSrv.URL(),
+		RoutingInstance: "vr-ts",
+		AcceptRoutes:    true,
+		Ephemeral:       true,
+		ListenPort:      41641,
+		RedundancyGroup: 1,
+	}
+	vrTable := config.StableRoutingInstanceTableID("vr-ts")
+	vrTableStr := strconv.Itoa(vrTable)
+
+	// 1. Active reconcile with AcceptRoutes=true installs TailnetV4, TailnetV6, and both accepted subnets in vr-ts FIB.
+	if err := ctrl.Reconcile(ctx, cfg, true); err != nil {
+		t.Fatalf("Reconcile active: %v", err)
+	}
+	activeRoutes := rib.ActiveRoutes("")
+	if len(activeRoutes) != 4 {
+		t.Fatalf("expected 4 active RIB/FIB routes (TailnetV4, TailnetV6, 2 accepted), got %d: %+v", len(activeRoutes), activeRoutes)
+	}
+	for _, wantPfx := range []netip.Prefix{
+		tailscale.TailnetV4,
+		tailscale.TailnetV6,
+		netip.MustParsePrefix("10.99.0.0/24"),
+		netip.MustParsePrefix("10.98.0.0/24"),
+	} {
+		if _, ok := applier.lookup(vrTableStr, wantPfx); !ok {
+			t.Fatalf("expected FIB route %s in table %s", wantPfx, vrTableStr)
+		}
+	}
+	for _, r := range activeRoutes {
+		if r.TableID != vrTable {
+			t.Fatalf("route %s installed in table %d, want vr-ts table %d", r.Prefix, r.TableID, vrTable)
+		}
+		if len(r.NextHops) != 1 || r.NextHops[0].Interface != "ts0" {
+			t.Fatalf("route %s unexpected next-hops: %+v", r.Prefix, r.NextHops)
+		}
+	}
+
+	// 2. Peer withdraws 10.98.0.0/24 -> FIB removes 10.98.0.0/24 and keeps 10.99.0.0/24.
+	if _, err := peerClient.UpdateRoutes(ctx, tailscale.RouteUpdateRequest{
+		PublicKeyHex:     peerPub.Hex(),
+		AdvertisedRoutes: []netip.Prefix{netip.MustParsePrefix("10.99.0.0/24")},
+	}); err != nil {
+		t.Fatalf("peer UpdateRoutes: %v", err)
+	}
+	if err := ctrl.SyncMap(ctx); err != nil {
+		t.Fatalf("SyncMap after withdrawal: %v", err)
+	}
+	if _, ok := applier.lookup(vrTableStr, netip.MustParsePrefix("10.98.0.0/24")); ok {
+		t.Fatal("withdrawn subnet 10.98.0.0/24 remained in FIB")
+	}
+	if _, ok := applier.lookup(vrTableStr, netip.MustParsePrefix("10.99.0.0/24")); !ok {
+		t.Fatal("retained subnet 10.99.0.0/24 missing from FIB")
+	}
+
+	// 3. Disable AcceptRoutes -> only TailnetV4 and TailnetV6 remain in FIB.
+	cfgNoAccept := *cfg
+	cfgNoAccept.AcceptRoutes = false
+	if err := ctrl.Reconcile(ctx, &cfgNoAccept, true); err != nil {
+		t.Fatalf("Reconcile AcceptRoutes=false: %v", err)
+	}
+	if len(rib.ActiveRoutes("")) != 2 {
+		t.Fatalf("expected 2 tailnet FIB routes when AcceptRoutes=false, got %+v", rib.ActiveRoutes(""))
+	}
+
+	// 4. HA demotion -> all Tailscale FIB routes withdrawn (zero stale routes).
+	if err := ctrl.Reconcile(ctx, &cfgNoAccept, false); err != nil {
+		t.Fatalf("Reconcile demote: %v", err)
+	}
+	if len(rib.ActiveRoutes("")) != 0 {
+		t.Fatalf("expected 0 FIB routes after HA demotion, got %+v", rib.ActiveRoutes(""))
+	}
+	applier.mu.Lock()
+	remainingInstalled := len(applier.installed)
+	applier.mu.Unlock()
+	if remainingInstalled != 0 {
+		t.Fatalf("expected 0 routes remaining in FIB applier after demotion, got %d", remainingInstalled)
 	}
 }

@@ -2,13 +2,17 @@ package daemon
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/routing"
 	"github.com/psaab/xpf/pkg/tailscale"
 )
 
@@ -371,15 +375,110 @@ func (d *Daemon) stopTailscaleLoopLocked() {
 	}
 }
 
-// daemonTailscaleRouteManager bridges Tailscale accepted subnet routes with the
-// daemon routing subsystem and logs route changes for operator visibility.
+// daemonTailscaleRouteManager bridges Tailscale tailnet and accepted subnet
+// routes into the daemon's EphemeralRIB / Linux kernel FIB for the configured
+// logical interface and routing-instance (#19609).
 type daemonTailscaleRouteManager struct {
 	daemon *Daemon
+	rib    *routing.EphemeralRIB // optional override for tests; defaults to daemon.routing.EphemeralRIB()
 	mu     sync.Mutex
 	routes map[string][]netip.Prefix
 }
 
+const tailscaleRoutePreference = 110
+
+func tailscaleRouteSourceName(iface string) string {
+	iface = strings.TrimSpace(iface)
+	if iface == "" {
+		iface = "ts0"
+	}
+	var b strings.Builder
+	b.WriteString("tailscale-")
+	for i := 0; i < len(iface) && b.Len() < 60; i++ {
+		c := iface[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
+}
+
+func (rm *daemonTailscaleRouteManager) ephemeralRIB() *routing.EphemeralRIB {
+	if rm == nil {
+		return nil
+	}
+	if rm.rib != nil {
+		return rm.rib
+	}
+	if rm.daemon != nil && rm.daemon.routing != nil {
+		return rm.daemon.routing.EphemeralRIB()
+	}
+	return nil
+}
+
+func (rm *daemonTailscaleRouteManager) resolveTable(routingInstance string) (string, error) {
+	ri := strings.TrimSpace(routingInstance)
+	if ri == "" || ri == "main" || ri == "default" || ri == "inet.0" || ri == "inet6.0" {
+		return "main", nil
+	}
+	if rm.daemon != nil && rm.daemon.store != nil {
+		if cfg := rm.daemon.store.ActiveConfig(); cfg != nil && len(cfg.RoutingInstances) > 0 {
+			found := false
+			for _, inst := range cfg.RoutingInstances {
+				if inst != nil && inst.Name == ri {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return "", fmt.Errorf("tailscale routes: unknown routing-instance %q", ri)
+			}
+		}
+	}
+	return strconv.Itoa(config.StableRoutingInstanceTableID(ri)), nil
+}
+
 func (rm *daemonTailscaleRouteManager) SyncTailscaleRoutes(iface, routingInstance string, prefixes []netip.Prefix) error {
+	if strings.TrimSpace(iface) == "" {
+		iface = "ts0"
+	}
+	source := tailscaleRouteSourceName(iface)
+	if rib := rm.ephemeralRIB(); rib != nil {
+		if len(prefixes) == 0 {
+			if _, err := rib.UnregisterSource(source); err != nil && !errors.Is(err, routing.ErrEphemeralSourceNotFound) {
+				return fmt.Errorf("tailscale withdraw routes (%s): %w", source, err)
+			}
+		} else {
+			table, err := rm.resolveTable(routingInstance)
+			if err != nil {
+				return err
+			}
+			if _, err := rib.RegisterSource(source, tailscaleRoutePreference, routing.MaxEphemeralTTL); err != nil {
+				return fmt.Errorf("tailscale register route source (%s): %w", source, err)
+			}
+			ephRoutes := make([]routing.EphemeralRoute, 0, len(prefixes))
+			for _, p := range prefixes {
+				if !p.IsValid() {
+					continue
+				}
+				ephRoutes = append(ephRoutes, routing.EphemeralRoute{
+					Table:  table,
+					Prefix: p.Masked(),
+					NextHops: []routing.EphemeralNextHop{{
+						Interface: iface,
+					}},
+					Preference: tailscaleRoutePreference,
+				})
+			}
+			if _, err := rib.SyncRoutes(source, ephRoutes); err != nil {
+				return fmt.Errorf("tailscale sync routes (%s table %s): %w", source, table, err)
+			}
+		}
+	}
+
 	rm.mu.Lock()
 	if rm.routes == nil {
 		rm.routes = make(map[string][]netip.Prefix)
