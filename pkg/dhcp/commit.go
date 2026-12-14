@@ -332,20 +332,31 @@ func (m *Manager) commitLease(key clientKey, lease, prev *Lease, prefixes, prevP
 	prevHasAddr := prev != nil && prev.Address.IsValid()
 	addrChanged := prevHasAddr && prev.Address != lease.Address
 	sameIPDiffPrefix := addrChanged && lease.Address.IsValid() && prev.Address.Addr() == lease.Address.Addr()
+	// #19758: on Linux with the default promote_secondaries=0, adding a second
+	// IPv4 address in the same subnet marks it IFA_F_SECONDARY; removing the
+	// primary prev afterward cascades in the kernel and deletes the newly
+	// installed address too. Route same-subnet IPv4 replacements through the
+	// remove-then-apply path with restore/withdraw fallback, while preserving
+	// zero-downtime staging for cross-subnet IPv4 and all distinct IPv6 IPs.
+	sameSubnetV4 := addrChanged && lease.Address.IsValid() &&
+		prev.Address.Addr().Is4() && lease.Address.Addr().Is4() &&
+		prev.Address.Masked() == lease.Address.Masked()
+	removeBeforeApply := sameIPDiffPrefix || sameSubnetV4
 
-	// #19758: stage a distinct replacement IP BEFORE removing prev so a
-	// transient AddrReplace failure leaves the held kernel address intact and
-	// consistent with m.leases. When the replacement keeps the same IP with a
-	// different prefix length, remove prev first and restore (or withdraw and
-	// notify) on apply failure so manager state never claims an address that
-	// was already deleted from the kernel. An address-less successor (#14998)
-	// removes prev below and proceeds to store the address-less lease.
-	if sameIPDiffPrefix {
+	// #19758: stage a distinct cross-subnet IPv4 or IPv6 replacement BEFORE
+	// removing prev so a transient AddrReplace failure leaves the held kernel
+	// address intact and consistent with m.leases. When the replacement must
+	// delete prev first (same-IP prefix change or same-subnet IPv4), restore
+	// prev (or withdraw and notify) on apply failure so manager state never
+	// claims an address that was already deleted from the kernel. An
+	// address-less successor (#14998) removes prev below and proceeds to store
+	// the address-less lease.
+	if removeBeforeApply {
 		m.removeAddress(key.iface, prev)
 	}
 	if lease.Address.IsValid() {
 		if err := m.applyAddress(key.iface, lease); err != nil {
-			if sameIPDiffPrefix {
+			if removeBeforeApply {
 				if restoreErr := m.applyAddress(key.iface, prev); restoreErr != nil {
 					slog.Warn("DHCP: failed to restore previous address after failed replacement; withdrawing removed address",
 						"interface", key.iface, "prev", prev.Address, "new", lease.Address,
@@ -355,7 +366,7 @@ func (m *Manager) commitLease(key clientKey, lease, prev *Lease, prefixes, prevP
 			}
 			return err
 		}
-		if addrChanged && !sameIPDiffPrefix {
+		if addrChanged && !removeBeforeApply {
 			m.removeAddress(key.iface, prev)
 		}
 	} else if addrChanged {
