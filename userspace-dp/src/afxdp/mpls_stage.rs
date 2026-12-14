@@ -164,6 +164,12 @@ fn resolve_live_mpls_path_mac(
     if nh.redundancy_group > 0 && !batch_ha.is_forwarding_active(nh.redundancy_group, now_secs) {
         return None;
     }
+    if forwarding.egress_link_down.contains(&nh.egress_ifindex)
+        || (nh.tx_ifindex != nh.egress_ifindex
+            && forwarding.egress_link_down.contains(&nh.tx_ifindex))
+    {
+        return None;
+    }
     if let Some(ip) = nh.next_hop_ip {
         return crate::afxdp::forwarding::lookup_neighbor_entry(
             forwarding,
@@ -853,6 +859,283 @@ mod mpls_stage_tests {
             }),
             MplsIngressOutcome::Drop(MplsDropReason::NoNeighbor),
             "withdrawn neighbor must not fall back to stale copied dst_mac"
+        );
+    }
+
+    #[test]
+    fn mpls_wcmp_excludes_link_down_egress_and_restores_on_up_19667() {
+        use crate::afxdp::forwarding_build::build_forwarding_state;
+        use crate::mpls::MplsLabelWord;
+        use crate::protocol::{
+            ConfigSnapshot, InterfaceSnapshot, MplsConfigSnapshot, MplsLabelRouteSnapshot,
+            NeighborSnapshot,
+        };
+        use std::collections::BTreeMap;
+
+        let build_snap = |link11_up: bool| ConfigSnapshot {
+            interfaces: vec![
+                InterfaceSnapshot {
+                    name: "ge-0/0/0.0".into(),
+                    linux_name: "ge-0-0-0".into(),
+                    ifindex: 10,
+                    hardware_addr: "02:00:00:00:00:0a".into(),
+                    mtu: 1500,
+                    family_mpls: true,
+                    link_up: Some(true),
+                    ..Default::default()
+                },
+                InterfaceSnapshot {
+                    name: "ge-0/0/1.0".into(),
+                    linux_name: "ge-0-0-1".into(),
+                    ifindex: 11,
+                    hardware_addr: "02:00:00:00:00:0b".into(),
+                    mtu: 1500,
+                    family_mpls: true,
+                    link_up: Some(link11_up),
+                    ..Default::default()
+                },
+                InterfaceSnapshot {
+                    name: "ge-0/0/2.0".into(),
+                    linux_name: "ge-0-0-2".into(),
+                    ifindex: 12,
+                    hardware_addr: "02:00:00:00:00:0c".into(),
+                    mtu: 1500,
+                    family_mpls: true,
+                    link_up: Some(true),
+                    ..Default::default()
+                },
+            ],
+            neighbors: vec![
+                NeighborSnapshot {
+                    ifindex: 11,
+                    ip: "10.0.0.2".into(),
+                    mac: "02:aa:00:00:00:11".into(),
+                    state: "permanent".into(),
+                    ..Default::default()
+                },
+                NeighborSnapshot {
+                    ifindex: 12,
+                    ip: "10.0.0.6".into(),
+                    mac: "02:bb:00:00:00:12".into(),
+                    state: "permanent".into(),
+                    ..Default::default()
+                },
+            ],
+            mpls: Some(MplsConfigSnapshot {
+                enabled_interfaces: vec![
+                    "ge-0/0/0.0".into(),
+                    "ge-0/0/1.0".into(),
+                    "ge-0/0/2.0".into(),
+                ],
+                label_routes: vec![MplsLabelRouteSnapshot {
+                    in_label: 100,
+                    action: "swap".into(),
+                    out_labels: vec![200],
+                    path_out_labels: vec![vec![201], vec![202]],
+                    next_hops: vec!["10.0.0.2".into(), "10.0.0.6".into()],
+                    next_hop_weights: vec![3, 1],
+                    egress_interfaces: vec!["ge-0/0/1.0".into(), "ge-0/0/2.0".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let dynamic = Arc::new(ShardedNeighborMap::new());
+        let ha_state: BTreeMap<i32, HAGroupRuntime> = BTreeMap::new();
+        let batch_ha = BatchHaTable::from_map(&ha_state);
+        let run_flows = |fwd: &ForwardingState| -> (usize, usize) {
+            let mut hit_11 = 0usize;
+            let mut hit_12 = 0usize;
+            let mut out = vec![0u8; 128];
+            for i in 1u8..=64 {
+                let mut pkt = vec![0u8; 14 + 4 + 20];
+                pkt[0..6].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x0a]);
+                pkt[6..12].copy_from_slice(&[0x02, 0x99, 0x00, 0x00, 0x00, i]);
+                pkt[12..14].copy_from_slice(&0x8847u16.to_be_bytes());
+                let word = MplsLabelWord {
+                    label: 100,
+                    tc: 0,
+                    bos: true,
+                    ttl: 64,
+                };
+                pkt[14..18].copy_from_slice(&word.encode());
+                pkt[18] = 0x45;
+                pkt[20..22].copy_from_slice(&20u16.to_be_bytes());
+                pkt[26] = 64;
+                pkt[30..34].copy_from_slice(&[10, 1, 0, i]);
+                pkt[34..38].copy_from_slice(&[10, 2, 0, i]);
+                match process_mpls_ingress(&pkt, 10, &fwd.mpls, &mut out, |nh| {
+                    resolve_live_mpls_path_mac(nh, fwd, &batch_ha, 10, &dynamic)
+                }) {
+                    MplsIngressOutcome::Transmit {
+                        egress_ifindex: 11 | 110,
+                        ..
+                    } => hit_11 += 1,
+                    MplsIngressOutcome::Transmit {
+                        egress_ifindex: 12, ..
+                    } => hit_12 += 1,
+                    other => panic!("unexpected MPLS outcome: {other:?}"),
+                }
+            }
+            (hit_11, hit_12)
+        };
+
+        // 1. Both links up -> both weighted paths receive flows.
+        let fwd_up = build_forwarding_state(&build_snap(true));
+        let (up11, up12) = run_flows(&fwd_up);
+        assert!(
+            up11 > 0 && up12 > 0,
+            "expected both up links selected, got ({up11}, {up12})"
+        );
+
+        // 2. Link 11 carrier down (permanent neighbor still present) -> ZERO selections on 11, ALL 64 on 12.
+        let fwd_down = build_forwarding_state(&build_snap(false));
+        assert!(fwd_down.egress_link_down.contains(&11));
+        let (down11, down12) = run_flows(&fwd_down);
+        assert_eq!(
+            down11, 0,
+            "carrier-down link 11 must receive zero WCMP selections"
+        );
+        assert_eq!(
+            down12, 64,
+            "healthy alternate link 12 must receive all 64 flows"
+        );
+
+        // 3. Link 11 carrier restored -> weighted selection resumes on 11.
+        let fwd_back = build_forwarding_state(&build_snap(true));
+        assert!(!fwd_back.egress_link_down.contains(&11));
+        let (back11, back12) = run_flows(&fwd_back);
+        assert!(
+            back11 > 0 && back12 > 0,
+            "expected link 11 restored in WCMP, got ({back11}, {back12})"
+        );
+
+        // 4. Verify single-evaluation HPC invariant (#19666/#19667): each candidate
+        //    resolves at most once per packet (2 calls for 2-way WCMP, not 2*N+1 = 5).
+        let resolve_calls = std::cell::Cell::new(0usize);
+        let mut pkt1 = vec![0u8; 14 + 4 + 20];
+        pkt1[0..6].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x0a]);
+        pkt1[6..12].copy_from_slice(&[0x02, 0x99, 0x00, 0x00, 0x00, 0x01]);
+        pkt1[12..14].copy_from_slice(&0x8847u16.to_be_bytes());
+        pkt1[14..18].copy_from_slice(
+            &MplsLabelWord {
+                label: 100,
+                tc: 0,
+                bos: true,
+                ttl: 64,
+            }
+            .encode(),
+        );
+        pkt1[18] = 0x45;
+        pkt1[20..22].copy_from_slice(&20u16.to_be_bytes());
+        pkt1[26] = 64;
+        let mut out1 = vec![0u8; 128];
+        let _ = process_mpls_ingress(&pkt1, 10, &fwd_back.mpls, &mut out1, |nh| {
+            resolve_calls.set(resolve_calls.get() + 1);
+            resolve_live_mpls_path_mac(nh, &fwd_back, &batch_ha, 10, &dynamic)
+        });
+        assert_eq!(
+            resolve_calls.get(),
+            2,
+            "select_nexthop_resolved must evaluate each WCMP candidate at most once"
+        );
+
+        // 5. Parent physical tx_ifindex carrier-down excludes a VLAN subinterface path
+        //    even when the subinterface row itself reports link_up = Some(true).
+        let snap_vlan_parent_down = ConfigSnapshot {
+            interfaces: vec![
+                InterfaceSnapshot {
+                    name: "ge-0/0/0.0".into(),
+                    linux_name: "ge-0-0-0".into(),
+                    ifindex: 10,
+                    hardware_addr: "02:00:00:00:00:0a".into(),
+                    mtu: 1500,
+                    family_mpls: true,
+                    link_up: Some(true),
+                    ..Default::default()
+                },
+                InterfaceSnapshot {
+                    name: "ge-0/0/1".into(),
+                    linux_name: "ge-0-0-1".into(),
+                    ifindex: 11,
+                    hardware_addr: "02:00:00:00:00:0b".into(),
+                    mtu: 1500,
+                    link_up: Some(false),
+                    ..Default::default()
+                },
+                InterfaceSnapshot {
+                    name: "ge-0/0/1.100".into(),
+                    linux_name: "ge-0-0-1.100".into(),
+                    parent_linux_name: "ge-0-0-1".into(),
+                    ifindex: 110,
+                    parent_ifindex: 11,
+                    vlan_id: 100,
+                    hardware_addr: "02:00:00:00:00:0b".into(),
+                    mtu: 1500,
+                    family_mpls: true,
+                    link_up: Some(true),
+                    ..Default::default()
+                },
+                InterfaceSnapshot {
+                    name: "ge-0/0/2.0".into(),
+                    linux_name: "ge-0-0-2".into(),
+                    ifindex: 12,
+                    hardware_addr: "02:00:00:00:00:0c".into(),
+                    mtu: 1500,
+                    family_mpls: true,
+                    link_up: Some(true),
+                    ..Default::default()
+                },
+            ],
+            neighbors: vec![
+                NeighborSnapshot {
+                    ifindex: 110,
+                    ip: "10.0.0.2".into(),
+                    mac: "02:aa:00:00:00:11".into(),
+                    state: "permanent".into(),
+                    ..Default::default()
+                },
+                NeighborSnapshot {
+                    ifindex: 12,
+                    ip: "10.0.0.6".into(),
+                    mac: "02:bb:00:00:00:12".into(),
+                    state: "permanent".into(),
+                    ..Default::default()
+                },
+            ],
+            mpls: Some(MplsConfigSnapshot {
+                enabled_interfaces: vec![
+                    "ge-0/0/0.0".into(),
+                    "ge-0/0/1.100".into(),
+                    "ge-0/0/2.0".into(),
+                ],
+                label_routes: vec![MplsLabelRouteSnapshot {
+                    in_label: 100,
+                    action: "swap".into(),
+                    out_labels: vec![200],
+                    path_out_labels: vec![vec![201], vec![202]],
+                    next_hops: vec!["10.0.0.2".into(), "10.0.0.6".into()],
+                    next_hop_weights: vec![3, 1],
+                    egress_interfaces: vec!["ge-0/0/1.100".into(), "ge-0/0/2.0".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let fwd_parent_down = build_forwarding_state(&snap_vlan_parent_down);
+        assert!(fwd_parent_down.egress_link_down.contains(&11));
+        assert!(!fwd_parent_down.egress_link_down.contains(&110));
+        let (p_sub, p_alt) = run_flows(&fwd_parent_down);
+        assert_eq!(
+            p_sub, 0,
+            "VLAN subinterface on carrier-down parent tx_ifindex must be excluded"
+        );
+        assert_eq!(
+            p_alt, 64,
+            "healthy alternate link 12 must receive all 64 flows"
         );
     }
 }
