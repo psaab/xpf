@@ -1017,3 +1017,104 @@ fn vxlan_remote_overlay_ndp_na_learning_and_rfc6864_df_and_precedence() {
     bad_v6[14 + 40 + 7] = 0;
     assert!(crate::l2::vxlan::parse_outer_udp(&bad_v6).is_none(), "zero UDPv6 csum must be rejected");
 }
+
+#[test]
+fn vxlan_vni_change_does_not_reuse_old_evpn_entries_19662() {
+    let (state_old, runtime) = sample_vxlan_state(0, 0);
+    let old_mac = [0x02, 0xee, 0x00, 0x00, 0x10, 0x10];
+    let old_vtep = IpAddr::V4(Ipv4Addr::new(10, 255, 0, 9));
+
+    // Populate live EVPN state on VNI 10100.
+    runtime.sync_evpn_domains(
+        &state_old,
+        &[EvpnDomainSyncSnapshot {
+            bridge_domain: "bd100".into(),
+            vni: 10100,
+            remote_vteps: vec!["10.255.0.9".into()],
+            remote_macs: vec![EvpnRemoteMacSnapshot {
+                mac: "02:ee:00:00:10:10".into(),
+                remote_vtep: "10.255.0.9".into(),
+                vni: 10100,
+            }],
+        }],
+        2_000_000_000,
+    );
+    assert!(runtime.fib.lookup(1, old_mac).is_some());
+
+    // Change bd100's VNI from 10100 to 10200 (keeping BD name & bd_id) without a mirror refresh.
+    // Even if snapshot still carries a stale VNI-10100 MAC row, Rust must reject it.
+    let snap_new = ConfigSnapshot {
+        bridge_domains: vec![BridgeDomainSnapshot {
+            name: "bd100".into(),
+            vlan_ids: vec![100],
+            members: vec![BridgeMemberSnapshot {
+                name: "ge-0/0/0.0".into(),
+                ifindex: 10,
+                bind_ifindex: 10,
+                vlan_id: 0,
+                mtu: 1500,
+                link_up: Some(true),
+                ..Default::default()
+            }],
+            vxlan: Some(BridgeVxlanSnapshot {
+                vni: 10200,
+                local_vtep: "10.255.0.1".into(),
+                dst_port: VXLAN_DEFAULT_PORT,
+                ingress_node_replication: true,
+                evpn_enabled: true,
+                static_remote_vteps: vec!["10.255.0.2".into()],
+                evpn_remote_macs: vec![EvpnRemoteMacSnapshot {
+                    mac: "02:ee:00:00:10:11".into(),
+                    remote_vtep: "10.255.0.9".into(),
+                    vni: 10100,
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let state_new = build_l2_state(&snap_new, &runtime);
+    runtime.reconcile_state(&state_new, 3_000_000_000);
+
+    let bd = &state_new.domains[0];
+    let vx = bd.vxlan.as_ref().unwrap();
+    assert_eq!(bd.bd_id, 1, "same BD name retains stable bd_id");
+    assert!(
+        runtime.fib.lookup(bd.bd_id, old_mac).is_none(),
+        "old VNI 10100 EVPN MAC must be swept on VNI change"
+    );
+    assert!(
+        runtime
+            .fib
+            .lookup(bd.bd_id, [0x02, 0xee, 0x00, 0x00, 0x10, 0x11])
+            .is_none(),
+        "mismatched-VNI snapshot EVPN MAC must not be installed"
+    );
+    let eff = vx.effective_remote_vteps(bd.bd_id, &runtime);
+    assert!(
+        !eff.contains(&old_vtep),
+        "old VNI 10100 EVPN VTEP must not appear on VNI 10200: {eff:?}"
+    );
+
+    // Delayed replay of an old VNI-10100 live sync update must also be rejected.
+    runtime.sync_evpn_domains(
+        &state_new,
+        &[EvpnDomainSyncSnapshot {
+            bridge_domain: "bd100".into(),
+            vni: 10100,
+            remote_vteps: vec!["10.255.0.9".into()],
+            remote_macs: vec![EvpnRemoteMacSnapshot {
+                mac: "02:ee:00:00:10:10".into(),
+                remote_vtep: "10.255.0.9".into(),
+                vni: 10100,
+            }],
+        }],
+        4_000_000_000,
+    );
+    assert!(runtime.fib.lookup(bd.bd_id, old_mac).is_none());
+    assert!(
+        !vx.effective_remote_vteps(bd.bd_id, &runtime)
+            .contains(&old_vtep)
+    );
+}

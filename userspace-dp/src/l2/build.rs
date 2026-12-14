@@ -141,6 +141,10 @@ fn compile_bd_vxlan(
     }
     let mut snapshot_evpn_macs = Vec::with_capacity(vx_snap.evpn_remote_macs.len());
     for m in &vx_snap.evpn_remote_macs {
+        // Reject snapshot EVPN MAC entries tagged with a mismatched VNI (#19662).
+        if m.vni != 0 && m.vni != vx_snap.vni {
+            continue;
+        }
         if let Some(mac) = parse_mac(&m.mac)
             && let Ok(vtep_ip) = m.remote_vtep.trim().parse::<IpAddr>()
             && vtep_ip.is_ipv4() == local_vtep.is_ipv4()

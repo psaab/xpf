@@ -186,7 +186,9 @@ impl VxlanDomainRuntime {
     ) -> Arc<[IpAddr]> {
         if self.evpn_enabled {
             let live = runtime.evpn_domains.load();
-            if let Some(dom) = live.get(&bd_id) {
+            if let Some(dom) = live.get(&bd_id)
+                && dom.vni == self.vni
+            {
                 return Arc::clone(&dom.merged_vteps);
             }
         }
@@ -204,7 +206,9 @@ impl VxlanDomainRuntime {
     ) -> (bool, bool) {
         if self.evpn_enabled {
             let live = runtime.evpn_domains.load();
-            if let Some(dom) = live.get(&bd_id) {
+            if let Some(dom) = live.get(&bd_id)
+                && dom.vni == self.vni
+            {
                 let has = !dom.merged_vtep_set.is_empty();
                 return (has, !has || dom.merged_vtep_set.contains(&remote_vtep));
             }

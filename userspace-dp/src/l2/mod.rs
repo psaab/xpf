@@ -630,7 +630,8 @@ impl SharedL2Runtime {
     }
 
     /// Reconcile static/BVI MACs atomically (mark-and-sweep via epoch, zero wipe window),
-    /// prune removed bridge domains, and prune deleted ACL counters/policers.
+    /// prune removed bridge domains, prune VNI-mismatched live EVPN overlays (#19662),
+    /// and prune deleted ACL counters/policers.
     pub(crate) fn reconcile_state(&self, state: &L2State, now_ns: u64) {
         let valid_bds: Vec<u16> = state.domains.iter().map(|d| d.bd_id).collect();
         self.fib.retain_domains(&valid_bds);
@@ -638,6 +639,32 @@ impl SharedL2Runtime {
         {
             let mut guard = self.bd_ids.write().unwrap_or_else(|e| e.into_inner());
             guard.prune_except(&active_names);
+        }
+
+        // Prune live EVPN domain entries whose BD was removed, disabled EVPN, or changed VNI (#19662).
+        {
+            let cur_evpn = self.evpn_domains.load();
+            if !cur_evpn.is_empty() {
+                let mut changed = false;
+                let mut next: FxHashMap<u16, Arc<vxlan::EvpnLiveDomain>> =
+                    FxHashMap::with_capacity_and_hasher(cur_evpn.len(), Default::default());
+                for (&bd_id, dom) in cur_evpn.iter() {
+                    let keep = state
+                        .domain_by_id
+                        .get(&bd_id)
+                        .and_then(|&idx| state.domains.get(idx as usize))
+                        .and_then(|bd| bd.vxlan.as_ref())
+                        .is_some_and(|vx| vx.evpn_enabled && vx.vni == dom.vni);
+                    if keep {
+                        next.insert(bd_id, Arc::clone(dom));
+                    } else {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.evpn_domains.store(Arc::new(next));
+                }
+            }
         }
 
         self.reconcile_static_and_evpn_macs(state, now_ns);
@@ -665,6 +692,7 @@ impl SharedL2Runtime {
             {
                 let evpn_macs: &[([u8; 6], IpAddr)] = live_evpn
                     .get(&bd.bd_id)
+                    .filter(|dom| dom.vni == vx.vni)
                     .map(|dom| dom.remote_macs.as_slice())
                     .unwrap_or_else(|| vx.snapshot_evpn_macs.as_slice());
                 for &(mac, vtep_ip) in evpn_macs {
@@ -768,6 +796,7 @@ impl SharedL2Runtime {
         updates: &[crate::protocol::EvpnDomainSyncSnapshot],
         now_ns: u64,
     ) {
+        let prev_live = self.evpn_domains.load();
         let mut next: FxHashMap<u16, Arc<vxlan::EvpnLiveDomain>> = FxHashMap::default();
         for upd in updates {
             let Some(bd_id) = state.domain_id_by_name(&upd.bridge_domain) else {
@@ -782,6 +811,19 @@ impl SharedL2Runtime {
             let Some(vx) = bd.vxlan.as_ref() else {
                 continue;
             };
+            if !vx.evpn_enabled {
+                continue;
+            }
+            // Fence live sync updates by VNI (#19662): reject delayed updates from an
+            // older VNI without clobbering any already-valid live state for the new VNI.
+            if upd.vni != vx.vni {
+                if let Some(prev) = prev_live.get(&bd_id)
+                    && prev.vni == vx.vni
+                {
+                    next.insert(bd_id, Arc::clone(prev));
+                }
+                continue;
+            }
             let valid_remote_vtep = |ip: IpAddr| -> bool {
                 ip != vx.local_vtep
                     && ip.is_ipv4() == vx.local_vtep.is_ipv4()
@@ -800,6 +842,9 @@ impl SharedL2Runtime {
             }
             let mut remote_macs: Vec<([u8; 6], IpAddr)> = Vec::with_capacity(upd.remote_macs.len());
             for m in &upd.remote_macs {
+                if m.vni != 0 && m.vni != vx.vni {
+                    continue;
+                }
                 if let Some(mac) = parse_mac(&m.mac)
                     && let Ok(ip) = m.remote_vtep.trim().parse::<IpAddr>()
                     && valid_remote_vtep(ip)

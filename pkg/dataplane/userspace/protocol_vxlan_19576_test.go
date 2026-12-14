@@ -127,4 +127,22 @@ func TestBuildBridgeVXLANSnapshotAndFormatters19576(t *testing.T) {
 	if len(snap.BridgeDomains[0].VXLAN.EVPNRemoteVteps) != 1 || len(snap.BridgeDomains[0].VXLAN.EVPNRemoteMACs) != 1 {
 		t.Fatalf("mergeCachedEVPNIntoSnapshotLocked did not populate EVPN fields: %+v", snap.BridgeDomains[0].VXLAN)
 	}
+
+	// #19662: changing bd200's VNI from 10200 to 10300 must NOT merge cached VNI-10200 peers/MACs.
+	snapNewVNI := &ConfigSnapshot{
+		BridgeDomains: []BridgeDomainSnapshot{
+			{
+				Name: "bd200",
+				VXLAN: &BridgeVXLANSnapshot{
+					VNI:         10300,
+					LocalVtep:   "10.255.1.1",
+					EVPNEnabled: true,
+				},
+			},
+		},
+	}
+	mgr.mergeCachedEVPNIntoSnapshotLocked(snapNewVNI)
+	if len(snapNewVNI.BridgeDomains[0].VXLAN.EVPNRemoteVteps) != 0 || len(snapNewVNI.BridgeDomains[0].VXLAN.EVPNRemoteMACs) != 0 {
+		t.Fatalf("VNI change must not merge stale cached EVPN rows from old VNI: %+v", snapNewVNI.BridgeDomains[0].VXLAN)
+	}
 }

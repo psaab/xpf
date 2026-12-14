@@ -233,11 +233,20 @@ func (m *Manager) mergeCachedEVPNIntoSnapshotLocked(snap *ConfigSnapshot) {
 			continue
 		}
 		cached, ok := byBD[snap.BridgeDomains[i].Name]
-		if !ok {
+		// Bind cached EVPN rows to both bridge-domain name and VNI (#19662) so a
+		// same-name VNI change never stamps old-overlay peers onto the new VNI.
+		if !ok || cached.VNI != vx.VNI {
 			continue
 		}
 		vx.EVPNRemoteVteps = append([]string(nil), cached.RemoteVteps...)
-		vx.EVPNRemoteMACs = append([]EvpnRemoteMacSnapshot(nil), cached.RemoteMACs...)
+		macs := make([]EvpnRemoteMacSnapshot, 0, len(cached.RemoteMACs))
+		for _, rm := range cached.RemoteMACs {
+			if rm.VNI != 0 && rm.VNI != vx.VNI {
+				continue
+			}
+			macs = append(macs, rm)
+		}
+		vx.EVPNRemoteMACs = macs
 	}
 }
 
