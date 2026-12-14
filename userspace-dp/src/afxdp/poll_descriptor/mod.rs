@@ -2011,8 +2011,18 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     Some(&mut parsed_l3_info),
                 );
                 obs_batch.end_stage(crate::afxdp::stage_profile::ProfileStage::Parse, parse_t0, 1);
+                let trace_physical_ifindex = if owned_packet_frame.is_some() {
+                    logical_ingress_ifindex
+                } else {
+                    binding.ifindex
+                };
                 let mut pkt_trace = obs_batch.start_trace(
-                    logical_ingress_ifindex, binding.queue_id, meta, flow.as_ref(), owned_packet_frame.is_some(),
+                    logical_ingress_ifindex,
+                    trace_physical_ifindex,
+                    binding.queue_id,
+                    meta,
+                    flow.as_ref(),
+                    owned_packet_frame.is_some(),
                 );
                 // #7699 stage 7b: THE PPTP DATA-CHANNEL RESOLVE.
                 //

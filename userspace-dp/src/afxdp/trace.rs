@@ -28,9 +28,9 @@ mod record;
 
 #[allow(unused_imports)]
 pub(crate) use record::{
-    DEFAULT_TRACE_MAX_PACKETS, DEFAULT_TRACE_TIMEOUT_SECS, MAX_TRACE_SLOTS, MAX_TRACE_STAGES,
-    MAX_TRACE_TIMEOUT_SECS, TRACE_NAT_DNAT, TRACE_NAT_NAT64, TRACE_NAT_NONE, TRACE_NAT_NPTV6,
-    TRACE_NAT_SNAT, TRACE_NAT_STATIC, TraceDropReason, TraceFilter, TraceRecord,
+    DEFAULT_TRACE_MAX_PACKETS, DEFAULT_TRACE_TIMEOUT_SECS, MAX_TRACE_IFINDEXES, MAX_TRACE_SLOTS,
+    MAX_TRACE_STAGES, MAX_TRACE_TIMEOUT_SECS, TRACE_NAT_DNAT, TRACE_NAT_NAT64, TRACE_NAT_NONE,
+    TRACE_NAT_NPTV6, TRACE_NAT_SNAT, TRACE_NAT_STATIC, TraceDropReason, TraceFilter, TraceRecord,
     TraceSessionConfig, TraceStageEntry, TraceStageKind, TraceStageOutcome, TraceVerdict,
     ip_bytes_to_string, ip_to_bytes, nat_kind_label,
 };
@@ -780,11 +780,13 @@ impl PacketTraceBuilder {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::afxdp) fn start_from_flow(
         obs: &super::stage_profile::ObservabilityHub,
         now_ns: u64,
         worker_id: u32,
         ingress_ifindex: i32,
+        physical_ingress_ifindex: i32,
         ingress_queue: u32,
         meta: super::types::UserspaceDpMeta,
         flow: Option<&super::types::SessionFlow>,
@@ -795,6 +797,7 @@ impl PacketTraceBuilder {
             now_ns,
             worker_id,
             ingress_ifindex,
+            physical_ingress_ifindex,
             ingress_queue,
             meta.ingress_vlan_id,
             meta.ingress_zone as u16,
@@ -973,6 +976,7 @@ impl TraceHub {
         now_ns: u64,
         worker_id: u32,
         ingress_ifindex: i32,
+        physical_ingress_ifindex: i32,
         ingress_queue: u32,
         vlan_id: u16,
         ingress_zone_id: u16,
@@ -1003,6 +1007,7 @@ impl TraceHub {
         }
         if !active.filter.matches(
             ingress_ifindex,
+            physical_ingress_ifindex,
             ingress_zone_id,
             protocol,
             src_ip,
@@ -1049,6 +1054,7 @@ impl TraceHub {
         self.maybe_start_packet_with_mask(
             now_ns,
             worker_id,
+            ingress_ifindex,
             ingress_ifindex,
             ingress_queue,
             vlan_id,

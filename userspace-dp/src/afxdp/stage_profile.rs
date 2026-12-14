@@ -495,9 +495,15 @@ impl StageProfileHub {
             now_ns.saturating_add(eff_timeout.saturating_mul(1_000_000_000)),
             Ordering::Release,
         );
-        let mut generation = self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let mut generation = self
+            .generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
         if generation == 0 {
-            generation = self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            generation = self
+                .generation
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
         }
         self.armed_session.store(generation, Ordering::SeqCst);
         sync_observability_mask_bit(&self.armed_session, shared_mask, OBS_BIT_PROFILE);
@@ -505,7 +511,13 @@ impl StageProfileHub {
     }
 
     #[cfg(test)]
-    pub(crate) fn arm(&self, stride: u32, timeout_secs: u64, reset_counters: bool, now_ns: u64) -> u64 {
+    pub(crate) fn arm(
+        &self,
+        stride: u32,
+        timeout_secs: u64,
+        reset_counters: bool,
+        now_ns: u64,
+    ) -> u64 {
         self.arm_with_mask(stride, timeout_secs, reset_counters, now_ns, None)
     }
 
@@ -812,6 +824,7 @@ impl ObservabilityHub {
         now_ns: u64,
         worker_id: u32,
         ingress_ifindex: i32,
+        physical_ingress_ifindex: i32,
         ingress_queue: u32,
         vlan_id: u16,
         ingress_zone_id: u16,
@@ -826,6 +839,7 @@ impl ObservabilityHub {
             now_ns,
             worker_id,
             ingress_ifindex,
+            physical_ingress_ifindex,
             ingress_queue,
             vlan_id,
             ingress_zone_id,
@@ -979,10 +993,13 @@ fn start_binding_stage_span_cold(
     if sid == 0 {
         return None;
     }
-    let now = if now_ns == 0 { monotonic_nanos() } else { now_ns };
+    let now = if now_ns == 0 {
+        monotonic_nanos()
+    } else {
+        now_ns
+    };
     if now >= obs.profile.deadline_ns.load(Ordering::Acquire) {
-        obs.profile
-            .disarm_if_session(sid, Some(&obs.any_armed.0));
+        obs.profile.disarm_if_session(sid, Some(&obs.any_armed.0));
         return None;
     }
     let seq = *span_seq;

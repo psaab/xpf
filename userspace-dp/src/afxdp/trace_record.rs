@@ -336,10 +336,18 @@ pub(crate) struct TraceRecord {
     pub stages: [TraceStageEntry; MAX_TRACE_STAGES],
 }
 
+pub(crate) const MAX_TRACE_IFINDEXES: usize = 32;
+
 /// Filter selecting which packets are traced while trace is armed.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct TraceFilter {
-    pub ingress_ifindex: i32, // 0 = any
+    /// Exact logical ingress ifindexes to match (`ingress_ifindex_count == 0`
+    /// and `ingress_parent_ifindex == 0` means match any interface).
+    pub ingress_ifindexes: [i32; MAX_TRACE_IFINDEXES],
+    pub ingress_ifindex_count: u8,
+    /// When nonzero, matches any logical unit arriving on this physical parent
+    /// trunk (independent of child count or snapshot row order) (#19698).
+    pub ingress_parent_ifindex: i32,
     pub ingress_zone_id: u16, // 0 = any
     pub protocol: u8,         // 0 = any
     pub src: CapturePrefixFilter,
@@ -348,11 +356,53 @@ pub(crate) struct TraceFilter {
     pub dst_port: u16, // 0 = any
 }
 
+impl Default for TraceFilter {
+    fn default() -> Self {
+        Self {
+            ingress_ifindexes: [0; MAX_TRACE_IFINDEXES],
+            ingress_ifindex_count: 0,
+            ingress_parent_ifindex: 0,
+            ingress_zone_id: 0,
+            protocol: 0,
+            src: CapturePrefixFilter::default(),
+            dst: CapturePrefixFilter::default(),
+            src_port: 0,
+            dst_port: 0,
+        }
+    }
+}
+
 impl TraceFilter {
     #[inline]
+    pub(crate) fn matches_ingress_interface(
+        &self,
+        logical_ingress_ifindex: i32,
+        physical_ingress_ifindex: i32,
+    ) -> bool {
+        if self.ingress_ifindex_count == 0 && self.ingress_parent_ifindex == 0 {
+            return true;
+        }
+        if self.ingress_parent_ifindex != 0
+            && (physical_ingress_ifindex == self.ingress_parent_ifindex
+                || logical_ingress_ifindex == self.ingress_parent_ifindex)
+        {
+            return true;
+        }
+        let n = (self.ingress_ifindex_count as usize).min(MAX_TRACE_IFINDEXES);
+        for &target in &self.ingress_ifindexes[..n] {
+            if target != 0 && target == logical_ingress_ifindex {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn matches(
         &self,
         ingress_ifindex: i32,
+        physical_ingress_ifindex: i32,
         ingress_zone_id: u16,
         protocol: u8,
         src_ip: IpAddr,
@@ -360,7 +410,7 @@ impl TraceFilter {
         src_port: u16,
         dst_port: u16,
     ) -> bool {
-        if self.ingress_ifindex != 0 && self.ingress_ifindex != ingress_ifindex {
+        if !self.matches_ingress_interface(ingress_ifindex, physical_ingress_ifindex) {
             return false;
         }
         if self.ingress_zone_id != 0 && self.ingress_zone_id != ingress_zone_id {

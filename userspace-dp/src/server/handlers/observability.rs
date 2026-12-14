@@ -9,7 +9,9 @@ use crate::afxdp::capture::{
     CaptureVlanFilter, MAX_CAPTURE_IFINDEXES, direction_label, parse_capture_direction,
     parse_proto_filter,
 };
-use crate::afxdp::trace::{TraceFilter, TraceSessionConfig, ip_bytes_to_string, nat_kind_label};
+use crate::afxdp::trace::{
+    MAX_TRACE_IFINDEXES, TraceFilter, TraceSessionConfig, ip_bytes_to_string, nat_kind_label,
+};
 use crate::protocol::{
     CaptureControlRequest, CaptureControlResponse, CapturePacketWire, ControlResponse,
     ObservabilityControlRequest, ObservabilityControlResponse, ProfileControlResponse,
@@ -117,35 +119,98 @@ fn resolve_capture_interface_scope(
     resolve_capture_interface_scope_from_rows(interfaces, &guard.status.bindings, iface)
 }
 
-fn resolve_ifindexes_by_name(guard: &ServerState, iface: &str) -> Vec<i32> {
+/// Resolve a trace `interface` selector into `(logical_ifindexes, parent_ifindex)`.
+///
+/// - A physical trunk / base port returns its physical `parent_ifindex` AND all
+///   associated logical child ifindexes (independent of snapshot row order) so
+///   tagged ingress arriving on child units matches a parent-scoped trace (#19698).
+/// - A named logical child unit (VLAN / QinQ) returns ONLY its own logical
+///   ifindex(es) with `parent_ifindex = 0` so sibling units and untagged parent
+///   traffic remain excluded.
+fn resolve_trace_interface_scope_from_rows(
+    interfaces: &[crate::protocol::InterfaceSnapshot],
+    bindings: &[crate::protocol::BindingStatus],
+    iface: &str,
+) -> (Vec<i32>, i32) {
     let trimmed = iface.trim();
     if trimmed.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
+    let mut direct_rows = Vec::new();
+    let mut child_rows = Vec::new();
+    for row in interfaces {
+        if row.name == trimmed || row.linux_name == trimmed {
+            direct_rows.push(row);
+        } else if row.parent_linux_name == trimmed {
+            child_rows.push(row);
+        }
+    }
+    let base_ifindexes: Vec<i32> = direct_rows
+        .iter()
+        .filter(|r| r.vlan_id == 0 && r.parent_ifindex == 0 && r.ifindex > 0)
+        .map(|r| r.ifindex)
+        .collect();
+    if !base_ifindexes.is_empty() {
+        for row in interfaces {
+            if row.parent_ifindex > 0
+                && base_ifindexes.contains(&row.parent_ifindex)
+                && !child_rows.iter().any(|c| std::ptr::eq(*c, row))
+            {
+                child_rows.push(row);
+            }
+        }
+    }
+
     let mut out = Vec::new();
-    if let Some(snap) = guard.snapshot.as_ref() {
-        for row in &snap.interfaces {
-            let matches = row.name == trimmed
-                || row.linux_name == trimmed
-                || row.parent_linux_name == trimmed;
-            if matches {
-                if row.ifindex > 0 && !out.contains(&row.ifindex) {
-                    out.push(row.ifindex);
-                }
-                if row.parent_ifindex > 0 && !out.contains(&row.parent_ifindex) {
-                    out.push(row.parent_ifindex);
-                }
+    let mut parent_ifindex = 0i32;
+    let is_physical_parent = !child_rows.is_empty() || !base_ifindexes.is_empty();
+    if is_physical_parent {
+        parent_ifindex = base_ifindexes
+            .first()
+            .copied()
+            .or_else(|| {
+                child_rows
+                    .iter()
+                    .find_map(|r| (r.parent_ifindex > 0).then_some(r.parent_ifindex))
+            })
+            .unwrap_or(0);
+        if parent_ifindex > 0 {
+            out.push(parent_ifindex);
+        }
+        for row in direct_rows.iter().chain(child_rows.iter()) {
+            if row.ifindex > 0 && !out.contains(&row.ifindex) {
+                out.push(row.ifindex);
+            }
+        }
+    } else {
+        for row in &direct_rows {
+            if row.ifindex > 0 && !out.contains(&row.ifindex) {
+                out.push(row.ifindex);
             }
         }
     }
     if out.is_empty() {
-        for b in &guard.status.bindings {
-            if b.interface == trimmed && b.ifindex > 0 && !out.contains(&b.ifindex) {
-                out.push(b.ifindex);
+        for b in bindings {
+            if b.interface == trimmed && b.ifindex > 0 {
+                if !out.contains(&b.ifindex) {
+                    out.push(b.ifindex);
+                }
+                if parent_ifindex == 0 {
+                    parent_ifindex = b.ifindex;
+                }
             }
         }
     }
-    out
+    (out, parent_ifindex)
+}
+
+fn resolve_trace_interface_scope(guard: &ServerState, iface: &str) -> (Vec<i32>, i32) {
+    let interfaces = guard
+        .snapshot
+        .as_ref()
+        .map(|s| s.interfaces.as_slice())
+        .unwrap_or(&[]);
+    resolve_trace_interface_scope_from_rows(interfaces, &guard.status.bindings, iface)
 }
 
 fn interface_name_for_ifindex(guard: &ServerState, ifindex: i32) -> String {
@@ -448,28 +513,34 @@ fn build_trace_filter(
             trace_req.ingress_ifindex
         ));
     }
-    let ingress_ifindex = if trace_req.ingress_ifindex > 0 {
-        trace_req.ingress_ifindex
+    let mut ingress_ifindexes = [0i32; MAX_TRACE_IFINDEXES];
+    let mut ingress_ifindex_count = 0usize;
+    let mut ingress_parent_ifindex = 0i32;
+    if trace_req.ingress_ifindex > 0 {
+        ingress_ifindexes[0] = trace_req.ingress_ifindex;
+        ingress_ifindex_count = 1;
     } else if !trace_req.interface.trim().is_empty() {
-        match resolve_ifindexes_by_name(guard, &trace_req.interface)
-            .into_iter()
-            .next()
-        {
-            Some(idx) if idx > 0 => idx,
-            _ => {
-                return Err(format!(
-                    "trace interface {:?} resolved to no active dataplane ifindex",
-                    trace_req.interface
-                ));
+        let (resolved, parent) = resolve_trace_interface_scope(guard, &trace_req.interface);
+        ingress_parent_ifindex = parent;
+        for idx in resolved {
+            if idx > 0 && ingress_ifindex_count < MAX_TRACE_IFINDEXES {
+                ingress_ifindexes[ingress_ifindex_count] = idx;
+                ingress_ifindex_count += 1;
             }
         }
-    } else {
-        0
-    };
+        if ingress_ifindex_count == 0 && ingress_parent_ifindex == 0 {
+            return Err(format!(
+                "trace interface {:?} resolved to no active dataplane ifindex",
+                trace_req.interface
+            ));
+        }
+    }
     let ingress_zone_id = zone_id_by_name(guard, &trace_req.zone)
         .ok_or_else(|| format!("unknown trace zone {:?}", trace_req.zone))?;
     Ok(TraceFilter {
-        ingress_ifindex,
+        ingress_ifindexes,
+        ingress_ifindex_count: ingress_ifindex_count as u8,
+        ingress_parent_ifindex,
         ingress_zone_id,
         protocol,
         src,
@@ -766,5 +837,70 @@ mod tests {
         assert!(p_ifindexes.contains(&10));
         assert!(p_ifindexes.contains(&20));
         assert!(!p_vlan.active);
+    }
+
+    #[test]
+    fn trace_physical_trunk_matches_all_children_independent_of_row_order_19698() {
+        let base_first = vec![
+            InterfaceSnapshot {
+                name: "ge-0/0/0".to_string(),
+                linux_name: "ge-0-0-0".to_string(),
+                ifindex: 5,
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "ge-0/0/0.10".to_string(),
+                linux_name: "ge-0-0-0.10".to_string(),
+                parent_linux_name: "ge-0-0-0".to_string(),
+                ifindex: 10,
+                parent_ifindex: 5,
+                vlan_id: 10,
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "ge-0/0/0.20".to_string(),
+                linux_name: "ge-0-0-0.20".to_string(),
+                parent_linux_name: "ge-0-0-0".to_string(),
+                ifindex: 20,
+                parent_ifindex: 5,
+                vlan_id: 20,
+                ..Default::default()
+            },
+        ];
+        let mut children_first = base_first.clone();
+        children_first.reverse();
+
+        for rows in [&base_first, &children_first] {
+            for query in ["ge-0/0/0", "ge-0-0-0"] {
+                let (ifindexes, parent) = resolve_trace_interface_scope_from_rows(rows, &[], query);
+                assert_eq!(parent, 5, "query={query}");
+                assert!(
+                    ifindexes.contains(&5) && ifindexes.contains(&10) && ifindexes.contains(&20)
+                );
+
+                let mut f = TraceFilter::default();
+                f.ingress_parent_ifindex = parent;
+                for (i, &idx) in ifindexes.iter().take(MAX_TRACE_IFINDEXES).enumerate() {
+                    f.ingress_ifindexes[i] = idx;
+                    f.ingress_ifindex_count = (i + 1) as u8;
+                }
+                assert!(f.matches_ingress_interface(5, 5), "untagged base");
+                assert!(f.matches_ingress_interface(10, 5), "child VLAN 10");
+                assert!(f.matches_ingress_interface(20, 5), "child VLAN 20");
+                assert!(!f.matches_ingress_interface(99, 99), "unrelated interface");
+            }
+
+            // Child-scoped request matches ONLY that child unit, never parent or sibling.
+            let (child_ifindexes, child_parent) =
+                resolve_trace_interface_scope_from_rows(rows, &[], "ge-0/0/0.10");
+            assert_eq!(child_parent, 0);
+            assert_eq!(child_ifindexes, vec![10]);
+            let mut cf = TraceFilter::default();
+            cf.ingress_ifindexes[0] = 10;
+            cf.ingress_ifindex_count = 1;
+            assert!(cf.matches_ingress_interface(10, 5));
+            assert!(!cf.matches_ingress_interface(20, 5));
+            assert!(!cf.matches_ingress_interface(5, 5));
+        }
     }
 }

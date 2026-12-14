@@ -288,3 +288,164 @@ fn trace_nat64_preserves_independent_post_nat_address_families_19686() {
         "2001:db8:1::5"
     );
 }
+
+#[test]
+fn trace_physical_trunk_filter_captures_tagged_children_and_child_stays_selective_19698() {
+    let hub = TraceHub::new();
+    let mut cfg = TraceSessionConfig::default();
+    cfg.max_packets = 8;
+    cfg.timeout_secs = 30;
+    cfg.filter.ingress_parent_ifindex = 5;
+    cfg.filter.ingress_ifindexes[0] = 5;
+    cfg.filter.ingress_ifindexes[1] = 10;
+    cfg.filter.ingress_ifindexes[2] = 20;
+    cfg.filter.ingress_ifindex_count = 3;
+    hub.arm(cfg, 1_000_000_000);
+
+    let src = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1));
+    let dst = IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2));
+
+    // Tagged child VLAN 10 and VLAN 20 arriving on physical trunk 5 both match.
+    assert!(
+        hub.maybe_start_packet_with_mask(
+            1_000_001_000,
+            0,
+            10,
+            5,
+            0,
+            10,
+            1,
+            6,
+            src,
+            dst,
+            1000,
+            443,
+            64,
+            None
+        )
+        .is_some()
+    );
+    assert!(
+        hub.maybe_start_packet_with_mask(
+            1_000_002_000,
+            0,
+            20,
+            5,
+            0,
+            20,
+            1,
+            6,
+            src,
+            dst,
+            1001,
+            443,
+            64,
+            None
+        )
+        .is_some()
+    );
+    // Even a 33rd child VLAN arriving on trunk 5 matches via ingress_parent_ifindex.
+    assert!(
+        hub.maybe_start_packet_with_mask(
+            1_000_003_000,
+            0,
+            333,
+            5,
+            0,
+            333,
+            1,
+            6,
+            src,
+            dst,
+            1002,
+            443,
+            64,
+            None
+        )
+        .is_some()
+    );
+    // Untagged physical trunk packet matches.
+    assert!(
+        hub.maybe_start_packet_with_mask(
+            1_000_004_000,
+            0,
+            5,
+            5,
+            0,
+            0,
+            1,
+            6,
+            src,
+            dst,
+            1003,
+            443,
+            64,
+            None
+        )
+        .is_some()
+    );
+    // Unrelated port 9 is rejected.
+    assert!(
+        hub.maybe_start_packet_with_mask(
+            1_000_005_000,
+            0,
+            9,
+            9,
+            0,
+            0,
+            1,
+            6,
+            src,
+            dst,
+            1004,
+            443,
+            64,
+            None
+        )
+        .is_none()
+    );
+
+    // Child-only trace stays selective to VLAN 10.
+    let mut child_cfg = TraceSessionConfig::default();
+    child_cfg.filter.ingress_ifindexes[0] = 10;
+    child_cfg.filter.ingress_ifindex_count = 1;
+    hub.arm(child_cfg, 2_000_000_000);
+    assert!(
+        hub.maybe_start_packet_with_mask(
+            2_000_001_000,
+            0,
+            10,
+            5,
+            0,
+            10,
+            1,
+            6,
+            src,
+            dst,
+            1000,
+            443,
+            64,
+            None
+        )
+        .is_some()
+    );
+    assert!(
+        hub.maybe_start_packet_with_mask(
+            2_000_002_000,
+            0,
+            20,
+            5,
+            0,
+            20,
+            1,
+            6,
+            src,
+            dst,
+            1001,
+            443,
+            64,
+            None
+        )
+        .is_none()
+    );
+}

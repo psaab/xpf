@@ -72,7 +72,14 @@ impl<'a> PollBatchObs<'a> {
         if (self.mask & OBS_BIT_CAPTURE) != 0
             && let Some(obs) = self.obs
         {
-            capture_rx_cold(obs, self.worker_id, ifindex, queue_id, raw_frame, self.now_ns);
+            capture_rx_cold(
+                obs,
+                self.worker_id,
+                ifindex,
+                queue_id,
+                raw_frame,
+                self.now_ns,
+            );
         }
     }
 
@@ -100,9 +107,11 @@ impl<'a> PollBatchObs<'a> {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn start_trace(
         &self,
         ingress_ifindex: i32,
+        physical_ingress_ifindex: i32,
         ingress_queue: u32,
         meta: UserspaceDpMeta,
         flow: Option<&SessionFlow>,
@@ -117,6 +126,7 @@ impl<'a> PollBatchObs<'a> {
             self.now_ns,
             self.worker_id,
             ingress_ifindex,
+            physical_ingress_ifindex,
             ingress_queue,
             meta,
             flow,
@@ -256,6 +266,7 @@ fn start_trace_cold(
     now_ns: u64,
     worker_id: u32,
     ingress_ifindex: i32,
+    physical_ingress_ifindex: i32,
     ingress_queue: u32,
     meta: UserspaceDpMeta,
     flow: Option<&SessionFlow>,
@@ -266,6 +277,7 @@ fn start_trace_cold(
         now_ns,
         worker_id,
         ingress_ifindex,
+        physical_ingress_ifindex,
         ingress_queue,
         meta,
         flow,
