@@ -132,9 +132,16 @@ func TestVlanTagsOuterOnlyStillCompiles16433(t *testing.T) {
 	if u := compileVlanUnit15035(t, flatVlanTagsTree16433(t, "vlan-tags outer 0"), "ge-0/0/0", 0); u.VlanID != 0 {
 		t.Fatalf("outer 0: VlanID=%d, want 0", u.VlanID)
 	}
-	// #19587: valid TPID-prefixed 802.1ad outer tag now compiles with OuterTPID=0x88a8.
-	if u := compileVlanUnit15035(t, flatVlanTagsTree16433(t, "vlan-tags outer 0x88a8.100"), "ge-0/0/0", 0); u.VlanID != 100 || u.OuterTPID != 0x88a8 {
-		t.Fatalf("TPID outer: VlanID=%d OuterTPID=0x%x, want 100/0x88a8", u.VlanID, u.OuterTPID)
+	// #19587 / #19725: explicit 0x8100 single outer tag and stacked 0x88a8+inner
+	// compile cleanly; standalone 0x88a8 outer-only rejects at strict commit.
+	if u := compileVlanUnit15035(t, flatVlanTagsTree16433(t, "vlan-tags outer 0x8100.100"), "ge-0/0/0", 0); u.VlanID != 100 || u.OuterTPID != 0x8100 {
+		t.Fatalf("0x8100 TPID outer: VlanID=%d OuterTPID=0x%x, want 100/0x8100", u.VlanID, u.OuterTPID)
+	}
+	if u := compileVlanUnit15035(t, flatVlanTagsTree16433(t, "vlan-tags outer 0x88a8.100 inner 200"), "ge-0/0/0", 0); u.VlanID != 100 || u.InnerVlanID != 200 || u.OuterTPID != 0x88a8 {
+		t.Fatalf("stacked TPID outer+inner: VlanID=%d Inner=%d OuterTPID=0x%x, want 100/200/0x88a8", u.VlanID, u.InnerVlanID, u.OuterTPID)
+	}
+	if _, err := CompileConfig(flatVlanTagsTree16433(t, "vlan-tags outer 0x88a8.100")); err == nil {
+		t.Fatalf("standalone 0x88a8 outer-only must reject at strict commit (#19725)")
 	}
 }
 

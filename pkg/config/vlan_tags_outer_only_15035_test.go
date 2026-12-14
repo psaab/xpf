@@ -99,22 +99,12 @@ func TestVlanTagsOuterZeroStaysUntagged15035(t *testing.T) {
 }
 
 func TestVlanTagsOuterTPIDPrefixedRejected15035(t *testing.T) {
-	// #19587: valid IEEE 802.1ad / 802.1Q / 0x9100 TPID-prefixed outer tags now
-	// compile with OuterTPID populated; unsupported TPIDs (e.g. 0x1234.100) still reject.
-	for name, tc := range map[string]struct {
-		tree     *ConfigTree
-		wantTPID uint16
-	}{
-		"flat 0x88a8.100": {
-			flatTreeFromSets(t,
-				"set interfaces ge-0/0/0 flexible-vlan-tagging",
-				"set interfaces ge-0/0/0 unit 0 vlan-tags outer 0x88a8.100",
-				"set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
-			),
-			0x88a8,
-		},
-		"hier 0x8100.100": {
-			hierTree(t, `interfaces {
+	// #19587 / #19725: explicit 802.1Q (0x8100) single outer tags and stacked
+	// 802.1ad/0x9100 outer+inner QinQ tags compile with OuterTPID populated;
+	// standalone non-0x8100 outer TPIDs (0x88a8 / 0x9100 without an inner tag)
+	// and unsupported TPIDs (e.g. 0x1234.100) must reject at strict commit so
+	// accepted config never silently emits 0x8100 on egress or drops on ingress.
+	u := compileVlanUnit15035(t, hierTree(t, `interfaces {
     ge-0/0/0 {
         flexible-vlan-tagging;
         unit 0 {
@@ -122,11 +112,27 @@ func TestVlanTagsOuterTPIDPrefixedRejected15035(t *testing.T) {
             family inet { address 10.0.1.1/24; }
         }
     }
-}`),
-			0x8100,
-		},
-		"hier block 0x88a8.100": {
-			hierTree(t, `interfaces {
+}`), "ge-0/0/0", 0)
+	if u.VlanID != 100 || u.OuterTPID != 0x8100 || u.InnerVlanID != 0 {
+		t.Fatalf("0x8100 outer-only mismatch: VlanID=%d Inner=%d OuterTPID=0x%x want 100/0/0x8100",
+			u.VlanID, u.InnerVlanID, u.OuterTPID)
+	}
+	u = compileVlanUnit15035(t, flatTreeFromSets(t,
+		"set interfaces ge-0/0/0 flexible-vlan-tagging",
+		"set interfaces ge-0/0/0 unit 0 vlan-tags outer 0x88a8.100 inner 0x8100.200",
+		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
+	), "ge-0/0/0", 0)
+	if u.VlanID != 100 || u.InnerVlanID != 200 || u.OuterTPID != 0x88a8 {
+		t.Fatalf("stacked 0x88a8+0x8100 mismatch: VlanID=%d Inner=%d OuterTPID=0x%x want 100/200/0x88a8",
+			u.VlanID, u.InnerVlanID, u.OuterTPID)
+	}
+	for name, tree := range map[string]*ConfigTree{
+		"flat standalone 0x88a8.100": flatTreeFromSets(t,
+			"set interfaces ge-0/0/0 flexible-vlan-tagging",
+			"set interfaces ge-0/0/0 unit 0 vlan-tags outer 0x88a8.100",
+			"set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
+		),
+		"hier block standalone 0x88a8.100": hierTree(t, `interfaces {
     ge-0/0/0 {
         flexible-vlan-tagging;
         unit 0 {
@@ -135,22 +141,22 @@ func TestVlanTagsOuterTPIDPrefixedRejected15035(t *testing.T) {
         }
     }
 }`),
-			0x88a8,
-		},
+		"flat standalone 0x9100.100": flatTreeFromSets(t,
+			"set interfaces ge-0/0/0 flexible-vlan-tagging",
+			"set interfaces ge-0/0/0 unit 0 vlan-tags outer 0x9100.100",
+			"set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
+		),
+		"unsupported 0x1234.100": flatTreeFromSets(t,
+			"set interfaces ge-0/0/0 flexible-vlan-tagging",
+			"set interfaces ge-0/0/0 unit 0 vlan-tags outer 0x1234.100",
+			"set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
+		),
 	} {
 		t.Run(name, func(t *testing.T) {
-			u := compileVlanUnit15035(t, tc.tree, "ge-0/0/0", 0)
-			if u.VlanID != 100 || u.OuterTPID != tc.wantTPID {
-				t.Fatalf("TPID outer tag mismatch: VlanID=%d OuterTPID=0x%x want 100/0x%x", u.VlanID, u.OuterTPID, tc.wantTPID)
+			if _, err := CompileConfig(tree); err == nil {
+				t.Fatalf("%s: expected strict commit reject, got nil", name)
 			}
 		})
-	}
-	if _, err := CompileConfig(flatTreeFromSets(t,
-		"set interfaces ge-0/0/0 flexible-vlan-tagging",
-		"set interfaces ge-0/0/0 unit 0 vlan-tags outer 0x1234.100",
-		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
-	)); err == nil {
-		t.Fatalf("unsupported outer TPID 0x1234 must be rejected")
 	}
 }
 

@@ -88,12 +88,13 @@ import (
 // stacked-VLAN. invalid holds a `vlan-tags` statement that is neither the
 // supported `outer <vid>` form nor an inner spelling (#16433).
 type qinqUnitStack struct {
-	outer           []string // vlan-id / vlan-tags outer statements
-	inner           []string // inner-vlan-id / vlan-tags inner statements
-	invalid         []string // #16433: malformed `vlan-tags` statements
-	invalidInner    bool     // sticky invalid inner tag / inner-range / inner VID 0
-	outerZero       bool     // outer tag had VID 0 (untagged sentinel; illegal with inner)
-	missingFlexible bool     // stacked QinQ requires flexible-vlan-tagging on parent
+	outer              []string // vlan-id / vlan-tags outer statements
+	inner              []string // inner-vlan-id / vlan-tags inner statements
+	invalid            []string // #16433: malformed `vlan-tags` statements
+	standaloneNon8021Q []string // #19725: non-0x8100 outer TPID without inner tag
+	invalidInner       bool     // sticky invalid inner tag / inner-range / inner VID 0
+	outerZero          bool     // outer tag had VID 0 (untagged sentinel; illegal with inner)
+	missingFlexible    bool     // stacked QinQ requires flexible-vlan-tagging on parent
 }
 
 // qinqFinding records one (interface, unit) whose canonical stack carries
@@ -110,9 +111,15 @@ type qinqFinding struct {
 func (f qinqFinding) message() string {
 	if len(f.stack.invalid) > 0 {
 		return fmt.Sprintf("interfaces %s unit %s: unsupported `vlan-tags` statement `%s` — "+
-			"only `vlan-tags outer [tpid.]<vid>` and `vlan-tags outer [tpid.]<vid> inner [0x8100.]<vid>` "+
+			"only `vlan-tags outer [0x8100.]<vid>` and `vlan-tags outer [tpid.]<vid> inner [0x8100.]<vid>` "+
 			"are supported; remove unsupported extra/invalid token(s) (#16433, #19587)",
 			f.iface, f.unit, strings.Join(f.stack.invalid, "`, `"))
+	}
+	if len(f.stack.standaloneNon8021Q) > 0 && len(f.stack.inner) == 0 {
+		return fmt.Sprintf("interfaces %s unit %s: unsupported standalone non-802.1Q `vlan-tags` statement `%s` — "+
+			"single-tag routed units only support 802.1Q (0x8100); non-0x8100 outer TPIDs (0x88a8, 0x9100) "+
+			"require an inner VLAN tag (`vlan-tags outer [tpid.]<vid> inner [0x8100.]<vid>`) (#15035, #19725)",
+			f.iface, f.unit, strings.Join(f.stack.standaloneNon8021Q, "`, `"))
 	}
 	if f.stack.missingFlexible {
 		return fmt.Sprintf("interfaces %s unit %s: invalid QinQ stack `%s` — "+
@@ -267,14 +274,18 @@ func unitVLANStack(unit *Node) qinqUnitStack {
 				} else {
 					outerBad := false
 					innerBad := false
+					var outerTPID uint16
 					if hasOuter {
-						_, vid, err := parseTPIDVlanToken(outerTok, false)
+						tpid, vid, err := parseTPIDVlanToken(outerTok, false)
 						if err != nil {
 							outerBad = true
-						} else if vid == 0 {
-							st.outerZero = true
-							if hasInner {
-								innerBad = true
+						} else {
+							outerTPID = tpid
+							if vid == 0 {
+								st.outerZero = true
+								if hasInner {
+									innerBad = true
+								}
 							}
 						}
 					}
@@ -290,11 +301,15 @@ func unitVLANStack(unit *Node) qinqUnitStack {
 					} else if outerBad {
 						st.invalid = append(st.invalid, renderVLANStmt(c))
 					} else {
+						rendered := renderVLANStmt(c)
 						if hasOuter {
-							st.outer = append(st.outer, renderVLANStmt(c))
+							st.outer = append(st.outer, rendered)
+							if outerTPID != 0 && outerTPID != EtherType8021Q {
+								st.standaloneNon8021Q = append(st.standaloneNon8021Q, rendered)
+							}
 						}
 						if hasInner {
-							st.inner = append(st.inner, renderVLANStmt(c))
+							st.inner = append(st.inner, rendered)
 						}
 					}
 				}
@@ -336,6 +351,8 @@ func collectQinQFromInterfacesNode(ifacesNode *Node, out map[string]qinqFinding)
 				break
 			}
 		}
+		unitOrder := make([]string, 0)
+		unitStacks := make(map[string]qinqUnitStack)
 		for _, unitInst := range interfaceUnitsOf(iface) {
 			unit := unitInst.node
 			// The packed unit form itself may carry vlan leaves on its
@@ -344,26 +361,50 @@ func collectQinQFromInterfacesNode(ifacesNode *Node, out map[string]qinqFinding)
 				unit = unitBody
 			}
 			st := unitVLANStack(unit)
-			// #19587: valid 802.1ad QinQ stacks (outer 1..4094 + single inner
+			prev, seen := unitStacks[unitInst.name]
+			if !seen {
+				unitOrder = append(unitOrder, unitInst.name)
+				unitStacks[unitInst.name] = st
+				continue
+			}
+			prev.outer = append(prev.outer, st.outer...)
+			prev.inner = append(prev.inner, st.inner...)
+			prev.invalid = append(prev.invalid, st.invalid...)
+			prev.standaloneNon8021Q = append(prev.standaloneNon8021Q, st.standaloneNon8021Q...)
+			prev.invalidInner = prev.invalidInner || st.invalidInner
+			prev.outerZero = prev.outerZero || st.outerZero
+			prev.missingFlexible = prev.missingFlexible || st.missingFlexible
+			unitStacks[unitInst.name] = prev
+		}
+		for _, unitName := range unitOrder {
+			st := unitStacks[unitName]
+			if len(st.inner) > 0 {
+				// Paired with an inner tag: non-0x8100 outer TPID is a stacked
+				// QinQ tag rather than an unsupported standalone S-tag (#19725).
+				st.standaloneNon8021Q = nil
+			}
+			// #19587/#19725: valid 802.1ad QinQ stacks (outer 1..4094 + single inner
 			// 1..4094 under `flexible-vlan-tagging`) are supported end-to-end.
-			// Reject malformed `vlan-tags`, sticky invalid inner tags, inner
-			// without positive outer, or QinQ without `flexible-vlan-tagging`.
+			// Reject malformed `vlan-tags`, standalone non-0x8100 outer TPIDs,
+			// sticky invalid inner tags, inner without positive outer, or QinQ
+			// without `flexible-vlan-tagging`.
 			if len(st.inner) > 0 && !st.invalidInner && len(st.outer) > 0 && !st.outerZero && !hasFlexibleTagging {
 				st.missingFlexible = true
 			}
-			if len(st.invalid) == 0 && !st.invalidInner && !st.missingFlexible &&
+			if len(st.invalid) == 0 && len(st.standaloneNon8021Q) == 0 && !st.invalidInner && !st.missingFlexible &&
 				(len(st.inner) == 0 || (len(st.outer) > 0 && !st.outerZero)) {
 				continue
 			}
-			key := ifName + "\x00" + unitInst.name
+			key := ifName + "\x00" + unitName
 			finding, seen := out[key]
 			if !seen {
-				out[key] = qinqFinding{iface: ifName, unit: unitInst.name, stack: st}
+				out[key] = qinqFinding{iface: ifName, unit: unitName, stack: st}
 				continue
 			}
 			finding.stack.outer = append(finding.stack.outer, st.outer...)
 			finding.stack.inner = append(finding.stack.inner, st.inner...)
 			finding.stack.invalid = append(finding.stack.invalid, st.invalid...)
+			finding.stack.standaloneNon8021Q = append(finding.stack.standaloneNon8021Q, st.standaloneNon8021Q...)
 			finding.stack.invalidInner = finding.stack.invalidInner || st.invalidInner
 			finding.stack.outerZero = finding.stack.outerZero || st.outerZero
 			finding.stack.missingFlexible = finding.stack.missingFlexible || st.missingFlexible
