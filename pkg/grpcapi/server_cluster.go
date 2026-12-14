@@ -249,7 +249,11 @@ func (s *Server) matchLive(cfg *config.Config) policymatch.Live {
 	if s.feedOverlayFn != nil {
 		overlay = s.feedOverlayFn()
 	}
-	live := policymatch.Live{FeedOverlay: overlay, PolicyInactiveForFn: s.policyInactiveForFn(cfg)}
+	live := policymatch.Live{
+		FeedOverlay:         overlay,
+		PolicyInactiveForFn: s.policyInactiveForFn(cfg),
+		GeoIP:               policymatch.NewGeoIPSnapshotFromLive(s.geoIPStatusFn, s.geoIPLookupFn),
+	}
 	if s.feedsFn != nil {
 		live.Feeds = policymatch.FeedInfos(s.feedsFn(), func(i feeds.FeedInfo) bool { return i.PublicationDebt })
 	}
@@ -263,6 +267,7 @@ func verdictToProto(v policymatch.Verdict, res policymatch.Result) *pb.MatchPoli
 	out := &pb.MatchPoliciesResponse{
 		PostNatInputNote: v.PostNATInputNote, Matched: v.Matched, Action: v.Action,
 		QueriedFromZone: v.QueriedFromZone, QueriedToZone: v.QueriedToZone,
+		GeoipGeneration: v.GeoIPGeneration,
 	}
 	if v.HostInboundStatus != "" {
 		out.HostInbound = hostInboundToProto(res.HostInbound)
@@ -290,6 +295,9 @@ func verdictToProto(v policymatch.Verdict, res policymatch.Result) *pb.MatchPoli
 		out.DynamicAppIndeterminate = v.DynamicAppIndeterminate
 		out.DynamicAppCandidates = v.DynamicAppCandidates
 		out.DynamicAppNote = v.DynamicAppNote
+		out.GeoipUnresolved = v.GeoIPUnresolved
+		out.GeoipUnresolvedPolicies = v.GeoIPUnresolvedPolicies
+		out.GeoipUnresolvedNote = v.GeoIPUnresolvedNote
 		out.RouteDropBeforePolicy = v.RouteDropBeforePolicy
 		out.RouteDropClass = v.RouteDropClass
 		out.RouteDropNote = v.RouteDropNote

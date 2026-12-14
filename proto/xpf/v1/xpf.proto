@@ -1391,6 +1391,15 @@ message MatchPoliciesResponse {
   bool dynamic_app_indeterminate = 38;
   repeated string dynamic_app_candidates = 39;
   string dynamic_app_note = 40;
+  // #19639 (PM02): true when one or more L3/L4-matching candidate policies
+  // carry GeoIP country or ASN constraints that could not be evaluated due to
+  // an unavailable GeoIP database or omitted query IP. geoip_generation
+  // identifies the immutable GeoIP snapshot generation when GeoIP was
+  // consulted.
+  bool geoip_unresolved = 41;
+  repeated string geoip_unresolved_policies = 42;
+  string geoip_unresolved_note = 43;
+  uint64 geoip_generation = 44;
 }
 
 // HostInboundAdmissionStatus classifies how the ingress zone's

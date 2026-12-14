@@ -8704,6 +8704,15 @@ type MatchPoliciesResponse struct {
 	DynamicAppIndeterminate bool     `protobuf:"varint,38,opt,name=dynamic_app_indeterminate,json=dynamicAppIndeterminate,proto3" json:"dynamic_app_indeterminate,omitempty"`
 	DynamicAppCandidates    []string `protobuf:"bytes,39,rep,name=dynamic_app_candidates,json=dynamicAppCandidates,proto3" json:"dynamic_app_candidates,omitempty"`
 	DynamicAppNote          string   `protobuf:"bytes,40,opt,name=dynamic_app_note,json=dynamicAppNote,proto3" json:"dynamic_app_note,omitempty"`
+	// #19639 (PM02): true when one or more L3/L4-matching candidate policies
+	// carry GeoIP country or ASN constraints that could not be evaluated due to
+	// an unavailable GeoIP database or omitted query IP. geoip_generation
+	// identifies the immutable GeoIP snapshot generation when GeoIP was
+	// consulted.
+	GeoipUnresolved         bool     `protobuf:"varint,41,opt,name=geoip_unresolved,json=geoipUnresolved,proto3" json:"geoip_unresolved,omitempty"`
+	GeoipUnresolvedPolicies []string `protobuf:"bytes,42,rep,name=geoip_unresolved_policies,json=geoipUnresolvedPolicies,proto3" json:"geoip_unresolved_policies,omitempty"`
+	GeoipUnresolvedNote     string   `protobuf:"bytes,43,opt,name=geoip_unresolved_note,json=geoipUnresolvedNote,proto3" json:"geoip_unresolved_note,omitempty"`
+	GeoipGeneration         uint64   `protobuf:"varint,44,opt,name=geoip_generation,json=geoipGeneration,proto3" json:"geoip_generation,omitempty"`
 	unknownFields           protoimpl.UnknownFields
 	sizeCache               protoimpl.SizeCache
 }
@@ -9016,6 +9025,34 @@ func (x *MatchPoliciesResponse) GetDynamicAppNote() string {
 		return x.DynamicAppNote
 	}
 	return ""
+}
+
+func (x *MatchPoliciesResponse) GetGeoipUnresolved() bool {
+	if x != nil {
+		return x.GeoipUnresolved
+	}
+	return false
+}
+
+func (x *MatchPoliciesResponse) GetGeoipUnresolvedPolicies() []string {
+	if x != nil {
+		return x.GeoipUnresolvedPolicies
+	}
+	return nil
+}
+
+func (x *MatchPoliciesResponse) GetGeoipUnresolvedNote() string {
+	if x != nil {
+		return x.GeoipUnresolvedNote
+	}
+	return ""
+}
+
+func (x *MatchPoliciesResponse) GetGeoipGeneration() uint64 {
+	if x != nil {
+		return x.GeoipGeneration
+	}
+	return 0
 }
 
 // HostInboundAdmission is the structured host-inbound-traffic classifier verdict
@@ -11610,7 +11647,7 @@ const file_xpf_proto_rawDesc = "" +
 	"\n" +
 	"_icmp_typeB\f\n" +
 	"\n" +
-	"_icmp_code\"\x91\x0e\n" +
+	"_icmp_code\"\xd7\x0f\n" +
 	"\x15MatchPoliciesResponse\x12\x1f\n" +
 	"\vpolicy_name\x18\x01 \x01(\tR\n" +
 	"policyName\x12\x16\n" +
@@ -11653,7 +11690,11 @@ const file_xpf_proto_rawDesc = "" +
 	"\x17functional_zone_transit\x18% \x01(\bR\x15functionalZoneTransit\x12:\n" +
 	"\x19dynamic_app_indeterminate\x18& \x01(\bR\x17dynamicAppIndeterminate\x124\n" +
 	"\x16dynamic_app_candidates\x18' \x03(\tR\x14dynamicAppCandidates\x12(\n" +
-	"\x10dynamic_app_note\x18( \x01(\tR\x0edynamicAppNoteB\f\n" +
+	"\x10dynamic_app_note\x18( \x01(\tR\x0edynamicAppNote\x12)\n" +
+	"\x10geoip_unresolved\x18) \x01(\bR\x0fgeoipUnresolved\x12:\n" +
+	"\x19geoip_unresolved_policies\x18* \x03(\tR\x17geoipUnresolvedPolicies\x122\n" +
+	"\x15geoip_unresolved_note\x18+ \x01(\tR\x13geoipUnresolvedNote\x12)\n" +
+	"\x10geoip_generation\x18, \x01(\x04R\x0fgeoipGenerationB\f\n" +
 	"\n" +
 	"_policy_id\"\x9e\x01\n" +
 	"\x14HostInboundAdmission\x12:\n" +

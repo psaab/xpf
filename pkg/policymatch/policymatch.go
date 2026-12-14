@@ -464,6 +464,12 @@ type Query struct {
 	DynamicApplication  string
 	ApplicationCategory string
 
+	// GeoIP is an optional immutable, generation-identified GeoIP snapshot
+	// (#19639 / PM02). When nil (or missing the required country/ASN family),
+	// any L3/L4-matching policy with country or ASN criteria yields
+	// GeoIPUnresolved instead of a definite verdict.
+	GeoIP *GeoIPSnapshot
+
 	// FeedOverlay is the dynamic-address feed-prefix overlay (#2049): an
 	// address-name -> union-of-live-feed-CIDR-strings map, the same shape the
 	// snapshot builder consumes. The simulator evaluates installed content but
@@ -1090,6 +1096,36 @@ type Result struct {
 	// a definite terminal rule or verdict.
 	DynamicAppIndeterminate     bool
 	DynamicAppCandidatePolicies []string
+	// #19639 (PM02): GeoIPUnresolved marks a result unresolved when one or more
+	// L3/L4-matching policies constrain GeoIP country or ASN and the required
+	// database snapshot or query IP was unavailable. GeoIPGeneration records
+	// the immutable GeoIP snapshot generation whenever GeoIP was consulted.
+	GeoIPUnresolved         bool
+	GeoIPUnresolvedPolicies []string
+	GeoIPUnresolvedReason   string
+	GeoIPGeneration         uint64
+}
+
+// GeoIPUnresolvedNotePrefix is the stable operator-facing marker for an
+// unresolved simulator answer caused by unavailable GeoIP/ASN data.
+const GeoIPUnresolvedNotePrefix = "unresolved (GeoIP/ASN data required):"
+
+// GeoIPUnresolvedNote explains why a GeoIP/ASN-constrained policy query could
+// not be resolved to a definite verdict (#19639).
+func (r Result) GeoIPUnresolvedNote() string {
+	if !r.GeoIPUnresolved {
+		return ""
+	}
+	note := GeoIPUnresolvedNotePrefix + " rule(s)"
+	if len(r.GeoIPUnresolvedPolicies) > 0 {
+		note += " " + strings.Join(r.GeoIPUnresolvedPolicies, ", ")
+	}
+	if r.GeoIPUnresolvedReason != "" {
+		note += " could not be evaluated (" + r.GeoIPUnresolvedReason + ")"
+	} else {
+		note += " could not be evaluated without a GeoIP/ASN database snapshot"
+	}
+	return note
 }
 
 // DynamicAppNotePrefix is the stable operator-facing marker for an
@@ -1421,6 +1457,8 @@ func (r Result) DisplayAction() string {
 	switch {
 	case r.FeedPublicationDebt:
 		return r.FeedPublicationDebtNote()
+	case r.GeoIPUnresolved:
+		return r.GeoIPUnresolvedNote()
 	case r.DynamicAppIndeterminate:
 		return r.DynamicAppNote()
 	case r.ContentRejected:
@@ -1724,6 +1762,13 @@ func Match(cfg *config.Config, q Query) (res Result) {
 	// is part of the cached query snapshot and matches the dataplane's ID walk.
 	ids := snapshot.policyIDs
 	addressMemo := addressExpansionMemo{snapshot: snapshot}
+	if q.GeoIP != nil {
+		defer func() {
+			if addressMemo.geoConsulted {
+				res.GeoIPGeneration = q.GeoIP.Generation
+			}
+		}()
+	}
 	if len(q.FeedPublicationDebt) > 0 {
 		addressMemo.publicationDebt = q.FeedPublicationDebt
 		defer func() {
@@ -1813,6 +1858,32 @@ func Match(cfg *config.Config, q Query) (res Result) {
 			dynCandidates = append(dynCandidates, name)
 		}
 	}
+	var geoUnresolved []string
+	geoUnresolvedSeen := map[string]struct{}{}
+	recordGeoUnresolved := func(name string) {
+		if _, ok := geoUnresolvedSeen[name]; !ok {
+			geoUnresolvedSeen[name] = struct{}{}
+			geoUnresolved = append(geoUnresolved, name)
+		}
+	}
+	unresolvedResult := func() (Result, bool) {
+		if len(geoUnresolved) > 0 {
+			return Result{
+				GeoIPUnresolved:         true,
+				GeoIPUnresolvedPolicies: geoUnresolved,
+				GeoIPUnresolvedReason:   addressMemoPtr.geoUnresolvedReason,
+				Action:                  config.PolicyDeny,
+			}, true
+		}
+		if len(dynCandidates) > 0 {
+			return Result{
+				DynamicAppIndeterminate:     true,
+				DynamicAppCandidatePolicies: dynCandidates,
+				Action:                      config.PolicyDeny,
+			}, true
+		}
+		return Result{}, false
+	}
 
 	// Transit zone-pair tiers (#17075): ONE stream walk replaces the three
 	// hand-written tier loops. ZonePairStream yields exact, then
@@ -1825,18 +1896,16 @@ func Match(cfg *config.Config, q Query) (res Result) {
 		dq := snapshot.dnsQuarantineFor(ref.SetIdx, ref.SliceIdx)
 		switch ruleMatchOutcomeWithMemo(cfg, q, ref.Policy, dq, addressMemoPtr) {
 		case ruleMatchYes:
-			if len(dynCandidates) > 0 {
-				return Result{
-					DynamicAppIndeterminate:     true,
-					DynamicAppCandidatePolicies: dynCandidates,
-					Action:                      config.PolicyDeny,
-				}
+			if r, ok := unresolvedResult(); ok {
+				return r
 			}
 			return matchOr(matchedResult(ids, ref.Policy, dq, false, ref.From, ref.To, ref.SetIdx, ref.SliceIdx))
+		case ruleMatchGeoUnresolved:
+			recordGeoUnresolved(ref.Policy.Name)
 		case ruleMatchDynamicIndeterminate:
 			recordDynCandidate(ref.Policy.Name)
 		default:
-			if len(dynCandidates) == 0 {
+			if len(dynCandidates) == 0 && len(geoUnresolved) == 0 {
 				noteFrag(ref.Policy, dq, false, ref.From, ref.To, ref.SetIdx, ref.SliceIdx)
 			}
 		}
@@ -1866,28 +1935,22 @@ func Match(cfg *config.Config, q Query) (res Result) {
 		dq := snapshot.dnsQuarantineFor(globalSetIdx, sliceIdx)
 		switch ruleMatchOutcomeWithMemo(cfg, q, pol, dq, addressMemoPtr) {
 		case ruleMatchYes:
-			if len(dynCandidates) > 0 {
-				return Result{
-					DynamicAppIndeterminate:     true,
-					DynamicAppCandidatePolicies: dynCandidates,
-					Action:                      config.PolicyDeny,
-				}
+			if r, ok := unresolvedResult(); ok {
+				return r
 			}
 			return matchOr(matchedResult(ids, pol, dq, true, gFrom, gTo, globalSetIdx, sliceIdx))
+		case ruleMatchGeoUnresolved:
+			recordGeoUnresolved(pol.Name)
 		case ruleMatchDynamicIndeterminate:
 			recordDynCandidate(pol.Name)
 		default:
-			if len(dynCandidates) == 0 {
+			if len(dynCandidates) == 0 && len(geoUnresolved) == 0 {
 				noteFrag(pol, dq, true, gFrom, gTo, globalSetIdx, sliceIdx)
 			}
 		}
 	}
-	if len(dynCandidates) > 0 {
-		return Result{
-			DynamicAppIndeterminate:     true,
-			DynamicAppCandidatePolicies: dynCandidates,
-			Action:                      config.PolicyDeny,
-		}
+	if r, ok := unresolvedResult(); ok {
+		return r
 	}
 
 	// Tier 5: configured default-policy (NOT a hard-coded deny).
@@ -1967,6 +2030,32 @@ func matchJunosHostWithMemo(
 			dynCandidates = append(dynCandidates, name)
 		}
 	}
+	var geoUnresolved []string
+	geoUnresolvedSeen := map[string]struct{}{}
+	recordGeoUnresolved := func(name string) {
+		if _, ok := geoUnresolvedSeen[name]; !ok {
+			geoUnresolvedSeen[name] = struct{}{}
+			geoUnresolved = append(geoUnresolved, name)
+		}
+	}
+	unresolvedResult := func() (Result, bool) {
+		if len(geoUnresolved) > 0 {
+			return Result{
+				GeoIPUnresolved:         true,
+				GeoIPUnresolvedPolicies: geoUnresolved,
+				GeoIPUnresolvedReason:   addressMemo.geoUnresolvedReason,
+				Action:                  config.PolicyDeny,
+			}, true
+		}
+		if len(dynCandidates) > 0 {
+			return Result{
+				DynamicAppIndeterminate:     true,
+				DynamicAppCandidatePolicies: dynCandidates,
+				Action:                      config.PolicyDeny,
+			}, true
+		}
+		return Result{}, false
+	}
 
 	// Host zone-pair tiers (#17075): ONE stream walk. The stream yields the
 	// exact ingress -> junos-host tier (tier 0) then any -> junos-host
@@ -1982,18 +2071,16 @@ func matchJunosHostWithMemo(
 		dq := snapshot.dnsQuarantineFor(ref.SetIdx, ref.SliceIdx)
 		switch ruleMatchOutcomeWithMemo(cfg, q, ref.Policy, dq, addressMemo) {
 		case ruleMatchYes:
-			if len(dynCandidates) > 0 {
-				return withHI(Result{
-					DynamicAppIndeterminate:     true,
-					DynamicAppCandidatePolicies: dynCandidates,
-					Action:                      config.PolicyDeny,
-				})
+			if r, ok := unresolvedResult(); ok {
+				return withHI(r)
 			}
 			return withHI(frag.override(matchedResult(ids, ref.Policy, dq, false, ref.From, ref.To, ref.SetIdx, ref.SliceIdx)))
+		case ruleMatchGeoUnresolved:
+			recordGeoUnresolved(ref.Policy.Name)
 		case ruleMatchDynamicIndeterminate:
 			recordDynCandidate(ref.Policy.Name)
 		default:
-			if len(dynCandidates) == 0 {
+			if len(dynCandidates) == 0 && len(geoUnresolved) == 0 {
 				frag.note(ref.Policy, dq, false, ref.From, ref.To, ref.SetIdx, ref.SliceIdx)
 			}
 		}
@@ -2024,28 +2111,22 @@ func matchJunosHostWithMemo(
 		dq := snapshot.dnsQuarantineFor(globalSetIdx, sliceIdx)
 		switch ruleMatchOutcomeWithMemo(cfg, q, pol, dq, addressMemo) {
 		case ruleMatchYes:
-			if len(dynCandidates) > 0 {
-				return withHI(Result{
-					DynamicAppIndeterminate:     true,
-					DynamicAppCandidatePolicies: dynCandidates,
-					Action:                      config.PolicyDeny,
-				})
+			if r, ok := unresolvedResult(); ok {
+				return withHI(r)
 			}
 			return withHI(frag.override(matchedResult(ids, pol, dq, true, gFrom, gTo, globalSetIdx, sliceIdx)))
+		case ruleMatchGeoUnresolved:
+			recordGeoUnresolved(pol.Name)
 		case ruleMatchDynamicIndeterminate:
 			recordDynCandidate(pol.Name)
 		default:
-			if len(dynCandidates) == 0 {
+			if len(dynCandidates) == 0 && len(geoUnresolved) == 0 {
 				frag.note(pol, dq, true, gFrom, gTo, globalSetIdx, sliceIdx)
 			}
 		}
 	}
-	if len(dynCandidates) > 0 {
-		return withHI(Result{
-			DynamicAppIndeterminate:     true,
-			DynamicAppCandidatePolicies: dynCandidates,
-			Action:                      config.PolicyDeny,
-		})
+	if r, ok := unresolvedResult(); ok {
+		return withHI(r)
 	}
 	// No host-bound rule matched: local delivery proceeds. Do NOT fall through
 	// to the transit default — the dataplane host gate returns None here.
@@ -2565,6 +2646,27 @@ func ruleMatchOutcomeWithMemo(cfg *config.Config, q Query, pol *config.Policy, d
 			return ruleMatchNo
 		}
 	}
+	// #19639 (PM02): GeoIP country and ASN evaluation against the immutable
+	// GeoIP snapshot (mirrors policy.rs:5185 before late-binding DPI).
+	geoOutcome, geoConsulted, geoReason := evalGeoMatch(pol, q)
+	if addressMemo != nil {
+		if geoConsulted {
+			addressMemo.geoConsulted = true
+		}
+		if geoOutcome == ruleMatchGeoUnresolved && addressMemo.geoUnresolvedReason == "" {
+			addressMemo.geoUnresolvedReason = geoReason
+		}
+	}
+	if geoOutcome == ruleMatchNo {
+		srcMemo.adoptCache()
+		dstMemo.adoptCache()
+		return ruleMatchNo
+	}
+	if geoOutcome == ruleMatchGeoUnresolved {
+		srcMemo.commitTo(addressMemo)
+		dstMemo.commitTo(addressMemo)
+		return ruleMatchGeoUnresolved
+	}
 	// #19638 (PM01): L7 dynamic-application / application-category evaluation.
 	dynOutcome := evalDynamicAppMatch(cfg, pol, q.DynamicApplication, q.ApplicationCategory)
 	if dynOutcome == ruleMatchNo {
@@ -2595,6 +2697,9 @@ type addressExpansionMemo struct {
 	// parent is set only on a per-rule scope (#14337); commitTo/adoptCache
 	// write through it. Nil on the query-global memo.
 	parent *addressExpansionMemo
+	// #19639 (PM02): query-level GeoIP consultation tracking.
+	geoConsulted        bool
+	geoUnresolvedReason string
 }
 
 // ruleScope returns a per-rule child memo (#14337): it shares the parent's

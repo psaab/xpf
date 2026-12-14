@@ -67,6 +67,7 @@ type Live struct {
 	FeedOverlay         map[string][]string
 	Feeds               map[string]FeedInfo
 	PolicyInactiveForFn func(*config.Policy) bool
+	GeoIP               *GeoIPSnapshot
 }
 
 // FeedInfo is the minimal feed shape Assemble needs (PublicationDebt only),
@@ -125,6 +126,7 @@ func Assemble(_ *config.Config, r Request, live Live) Query {
 		IngressInterface:    r.IngressInterface,
 		DynamicApplication:  r.DynamicApplication,
 		ApplicationCategory: r.ApplicationCategory,
+		GeoIP:               live.GeoIP,
 		FeedOverlay:         live.FeedOverlay,
 		FeedPublicationDebt: live.PublicationDebt(),
 		PolicyInactiveForFn: live.PolicyInactiveForFn,
@@ -191,6 +193,10 @@ type Verdict struct {
 	DynamicAppIndeterminate    bool
 	DynamicAppCandidates       []string
 	DynamicAppNote             string
+	GeoIPUnresolved            bool
+	GeoIPUnresolvedPolicies    []string
+	GeoIPUnresolvedNote        string
+	GeoIPGeneration            uint64
 	PostNATInputNote           string
 	HostInboundStatus          string // "" = absent
 	HostInboundToken           string
@@ -208,6 +214,7 @@ func VerdictFrom(res Result, queriedFrom, queriedTo string) Verdict {
 		QueriedToZone:    queriedTo,
 		PostNATInputNote: res.PostNATInputNote,
 		Action:           res.DisplayAction(),
+		GeoIPGeneration:  res.GeoIPGeneration,
 	}
 	// HostInbound rides matched-host and unmatched-host verdicts only.
 	if res.HostInbound != nil && res.HostInbound.Status != dpuserspace.HostInboundNotComputed {
@@ -237,6 +244,9 @@ func VerdictFrom(res Result, queriedFrom, queriedTo string) Verdict {
 		v.DynamicAppIndeterminate = res.DynamicAppIndeterminate
 		v.DynamicAppCandidates = res.DynamicAppCandidatePolicies
 		v.DynamicAppNote = res.DynamicAppNote()
+		v.GeoIPUnresolved = res.GeoIPUnresolved
+		v.GeoIPUnresolvedPolicies = res.GeoIPUnresolvedPolicies
+		v.GeoIPUnresolvedNote = res.GeoIPUnresolvedNote()
 		v.UnzonedIngress = res.UnzonedIngress
 		v.HostOriginated = res.HostOriginated
 		v.FunctionalZoneTransit = res.FunctionalZoneTransit

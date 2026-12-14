@@ -1008,6 +1008,13 @@ type MatchPoliciesResult struct {
 	DynamicAppIndeterminate bool     `json:"dynamic_app_indeterminate,omitempty"`
 	DynamicAppCandidates    []string `json:"dynamic_app_candidates,omitempty"`
 	DynamicAppNote          string   `json:"dynamic_app_note,omitempty"`
+	// #19639 (PM02): GeoIPUnresolved marks a result unresolved when GeoIP/ASN
+	// constraints on an L3/L4-matching policy could not be evaluated.
+	// GeoIPGeneration identifies the immutable GeoIP snapshot generation used.
+	GeoIPUnresolved         bool     `json:"geoip_unresolved,omitempty"`
+	GeoIPUnresolvedPolicies []string `json:"geoip_unresolved_policies,omitempty"`
+	GeoIPUnresolvedNote     string   `json:"geoip_unresolved_note,omitempty"`
+	GeoIPGeneration         uint64   `json:"geoip_generation,omitempty"`
 	// PostNATInputNote is present when inbound destination NAT is configured;
 	// destination-ip/port selectors must already be post-translation and
 	// to-zone must be the zone of the translated (real-server) destination,

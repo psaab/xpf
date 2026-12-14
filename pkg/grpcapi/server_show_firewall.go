@@ -458,6 +458,8 @@ func (s *Server) showTestPolicy(req *pb.ShowTextRequest, cfg *config.Config, buf
 		switch {
 		case res.FeedPublicationDebt:
 			fmt.Fprintf(buf, "%s\n", res.FeedPublicationDebtNote())
+		case res.GeoIPUnresolved:
+			fmt.Fprintf(buf, "%s\n", res.GeoIPUnresolvedNote())
 		case res.DynamicAppIndeterminate:
 			fmt.Fprintf(buf, "%s\n", res.DynamicAppNote())
 		case res.ContentRejected:

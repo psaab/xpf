@@ -792,6 +792,7 @@ func verdictToREST(v policymatch.Verdict) MatchPoliciesResult {
 		FragmentAssociatedDeny: v.FragmentAssociatedDeny, FragmentDenyNote: v.FragmentDenyNote,
 		FeedPublicationDebt: v.FeedPublicationDebt, FeedPublicationDebtFeeds: v.FeedPublicationDebtFeeds, FeedPublicationDebtNote: v.FeedPublicationDebtNote,
 		DynamicAppIndeterminate: v.DynamicAppIndeterminate, DynamicAppCandidates: v.DynamicAppCandidates, DynamicAppNote: v.DynamicAppNote,
+		GeoIPUnresolved: v.GeoIPUnresolved, GeoIPUnresolvedPolicies: v.GeoIPUnresolvedPolicies, GeoIPUnresolvedNote: v.GeoIPUnresolvedNote, GeoIPGeneration: v.GeoIPGeneration,
 		PostNATInputNote: v.PostNATInputNote,
 	}
 	if v.PolicyIDSet {

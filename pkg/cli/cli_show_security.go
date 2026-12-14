@@ -618,7 +618,9 @@ func (c *CLI) showMatchPolicies(cfg *config.Config, args []string) error {
 	if err := req17198.Validate(cfg); err != nil {
 		return err
 	}
-	res, err := policymatch.Evaluate(cfg, req17198, c.matchLive(cfg))
+	live := c.matchLive(cfg)
+	live.GeoIP = policymatch.NewGeoIPSnapshotFromLive(c.geoipStatusFn, c.geoipLookupFn)
+	res, err := policymatch.Evaluate(cfg, req17198, live)
 	if err != nil {
 		return err
 	}
@@ -627,6 +629,10 @@ func (c *CLI) showMatchPolicies(cfg *config.Config, args []string) error {
 	}
 	if res.FeedPublicationDebt {
 		fmt.Println(res.FeedPublicationDebtNote())
+		return nil
+	}
+	if res.GeoIPUnresolved {
+		fmt.Println(res.GeoIPUnresolvedNote())
 		return nil
 	}
 	if res.DynamicAppIndeterminate {
