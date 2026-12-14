@@ -546,13 +546,20 @@ fn run_sweep_batch(opts: &Options, batch_size: usize) -> SweepResult {
     let mut stats = StageStats::new(bracket_ns);
     let mut sc = SweepScratch::new(batch_size, opts.pkt_size);
 
-    let total_run = opts.warmup + opts.packets;
-    let mut processed = 0usize;
-    while processed < total_run {
-        let measuring = processed >= opts.warmup;
-        let n = batch_size.min(total_run - processed);
-        run_sweep_step(&fx, &mut sc, &mut stats, n, measuring);
-        processed += n;
+    // Separate warmup and measurement loops (#19694) so a batch straddling
+    // opts.warmup never consumes measured packets into the warmup phase.
+    let mut warmup_rem = opts.warmup;
+    while warmup_rem > 0 {
+        let n = batch_size.min(warmup_rem);
+        run_sweep_step(&fx, &mut sc, &mut stats, n, false);
+        warmup_rem -= n;
+    }
+
+    let mut measure_rem = opts.packets;
+    while measure_rem > 0 {
+        let n = batch_size.min(measure_rem);
+        run_sweep_step(&fx, &mut sc, &mut stats, n, true);
+        measure_rem -= n;
     }
 
     let rows = stats.report_rows();
@@ -678,14 +685,53 @@ mod tests {
 
     #[test]
     fn stageprofile_rejects_invalid_config_and_oversized_pkts() {
-        assert!(
-            parse_args(["stageprofile".into(), "--config".into(), "bogus".into()]).is_err()
-        );
-        assert!(
-            parse_args(["stageprofile".into(), "--frames".into(), "999999".into()]).is_err()
-        );
-        assert!(
-            parse_args(["stageprofile".into(), "--frames".into(), "0".into()]).is_err()
-        );
+        assert!(parse_args(["stageprofile".into(), "--config".into(), "bogus".into()]).is_err());
+        assert!(parse_args(["stageprofile".into(), "--frames".into(), "999999".into()]).is_err());
+        assert!(parse_args(["stageprofile".into(), "--frames".into(), "0".into()]).is_err());
+    }
+
+    #[test]
+    fn stageprofile_unaligned_warmup_measures_exact_packet_budget_19694() {
+        // Warmup shorter than a single batch (warmup=1, packets=8, batch=16)
+        // previously swallowed the entire run into warmup and emitted zero rows.
+        let short_opts = Options {
+            config: "full".to_string(),
+            frames: vec![16],
+            pkt_size: 64,
+            packets: 8,
+            warmup: 1,
+            flows: 8,
+            filter_rules: 4,
+            csv_path: None,
+        };
+        let short_res = run_sweep_batch(&short_opts, 16);
+        assert_eq!(short_res.rows.len(), STAGE_COUNT);
+        assert_eq!(short_res.session_hits, 8);
+        assert_eq!(short_res.nat_rewrites, 8);
+        for &(_stage, _ns, pkts, _share) in &short_res.rows {
+            assert_eq!(pkts, 8);
+        }
+
+        // Default warmup=20_000 is not divisible by batch_size=64 or 256;
+        // every sweep batch size must measure the exact requested packet budget.
+        let unaligned_opts = Options {
+            config: "full".to_string(),
+            frames: vec![64, 256],
+            pkt_size: 64,
+            packets: 1024,
+            warmup: 20_000,
+            flows: 16,
+            filter_rules: 4,
+            csv_path: None,
+        };
+        for bs in [64usize, 256usize] {
+            let res = run_sweep_batch(&unaligned_opts, bs);
+            assert_eq!(res.rows.len(), STAGE_COUNT);
+            assert_eq!(res.session_hits, 1024, "batch_size={bs}");
+            assert_eq!(res.nat_rewrites, 1024, "batch_size={bs}");
+            for &(stage, _ns, pkts, _share) in &res.rows {
+                assert_eq!(pkts, 1024, "stage={stage} batch_size={bs}");
+            }
+        }
     }
 }
