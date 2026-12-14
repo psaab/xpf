@@ -2411,6 +2411,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                             let rewrite_span =
                                 crate::afxdp::stage_profile::start_binding_stage_span(
                                     target_binding,
+                                    crate::afxdp::stage_profile::ProfileStage::Rewrite,
                                     now_ns,
                                 );
                             let target_area = target_binding.umem.area();

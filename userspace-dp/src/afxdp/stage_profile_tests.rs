@@ -160,7 +160,7 @@ fn stage_profile_reset_epoch_discards_paused_pre_reset_rx_and_tx_spans_19691() {
     let t0 = pre_reset_batch.start_span();
     pre_reset_batch.end_span(ProfileStage::Parse, t0, 32);
 
-    let pre_reset_tx = start_binding_stage_span(&mut binding, 1_000_000_150)
+    let pre_reset_tx = start_binding_stage_span(&mut binding, ProfileStage::Rewrite, 1_000_000_150)
         .expect("start pre-reset TX span");
 
     // Control plane resets (or re-arms with reset=true) while the worker is mid-batch / mid-TX.
@@ -194,8 +194,9 @@ fn stage_profile_reset_epoch_discards_paused_pre_reset_rx_and_tx_spans_19691() {
     post_reset_batch.end_span(ProfileStage::Parse, t1, 8);
     obs.flush_profile_batch(post_reset_batch, 0);
 
-    let post_reset_tx = start_binding_stage_span(&mut binding, 1_000_000_450)
-        .expect("start post-reset TX span");
+    let post_reset_tx =
+        start_binding_stage_span(&mut binding, ProfileStage::Rewrite, 1_000_000_450)
+            .expect("start post-reset TX span");
     end_binding_stage_span(&binding, ProfileStage::Rewrite, Some(post_reset_tx), 4);
 
     let snap_new = obs.profile_snapshot(1_000_000_500);
@@ -209,4 +210,43 @@ fn stage_profile_reset_epoch_discards_paused_pre_reset_rx_and_tx_spans_19691() {
     assert_eq!(parse.packets, 8);
     assert_eq!(rewrite.calls, 1);
     assert_eq!(rewrite.packets, 4);
+}
+
+#[test]
+fn stage_profile_per_stage_span_sequences_prevent_stride_aliasing_19692() {
+    let obs = Arc::new(ObservabilityHub::new());
+    obs.profile.publish_calibration(TimerCalibration {
+        clock_source: ClockSource::ClockGettime,
+        ns_per_tick_q32: 1u64 << 32,
+        bracket_overhead_ticks: 0,
+    });
+    // Default stride = 16: with a single shared counter, alternating Rewrite (even)
+    // and CosTx (odd) calls would sample Rewrite at 1/8 and starve CosTx at 0!
+    obs.arm_profile(16, 10, true, 1_000_000_000);
+
+    let mut binding = super::super::worker::BindingWorker::new_for_mirror_test(0, 0, 10, 0);
+    binding.telemetry.observability = Some(Arc::clone(&obs));
+
+    for i in 0..64u64 {
+        let now = 1_000_000_100 + i * 10;
+        let rw = start_binding_stage_span(&mut binding, ProfileStage::Rewrite, now);
+        end_binding_stage_span(&binding, ProfileStage::Rewrite, rw, 1);
+
+        let tx = start_binding_stage_span(&mut binding, ProfileStage::CosTx, now + 5);
+        end_binding_stage_span(&binding, ProfileStage::CosTx, tx, 1);
+    }
+
+    let snap = obs.profile_snapshot(1_000_010_000);
+    let rewrite = snap.stages.iter().find(|r| r.stage == "rewrite").unwrap();
+    let cos_tx = snap.stages.iter().find(|r| r.stage == "cos_tx").unwrap();
+    assert_eq!(
+        rewrite.calls, 4,
+        "Rewrite should sample exactly 64 / 16 = 4 calls"
+    );
+    assert_eq!(rewrite.packets, 4);
+    assert_eq!(
+        cos_tx.calls, 4,
+        "CosTx must not be starved by alternating Rewrite calls"
+    );
+    assert_eq!(cos_tx.packets, 4);
 }

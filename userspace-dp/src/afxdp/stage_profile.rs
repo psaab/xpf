@@ -1064,13 +1064,18 @@ pub(in crate::afxdp) fn attach_worker_observability(
 #[inline]
 pub(in crate::afxdp) fn start_binding_stage_span(
     binding: &mut super::worker::BindingWorker,
+    stage: ProfileStage,
     now_ns: u64,
 ) -> Option<BindingStageSpan> {
     let obs = binding.telemetry.observability.as_ref()?;
     if (obs.any_armed_mask() & OBS_BIT_PROFILE) == 0 {
         return None;
     }
-    start_binding_stage_span_cold(obs, &mut binding.telemetry.profile_tx_span_seq, now_ns)
+    start_binding_stage_span_cold(
+        obs,
+        &mut binding.telemetry.profile_stage_span_seq[stage as usize],
+        now_ns,
+    )
 }
 
 #[inline(never)]

@@ -17,7 +17,11 @@ use crate::xsk_ffi::xdp::XdpDesc;
 
 #[inline]
 pub(super) fn reserve_and_write_descriptors(binding: &mut BindingWorker) -> u32 {
-    let prof_span = crate::afxdp::stage_profile::start_binding_stage_span(binding, 0);
+    let prof_span = crate::afxdp::stage_profile::start_binding_stage_span(
+        binding,
+        crate::afxdp::stage_profile::ProfileStage::CosTx,
+        0,
+    );
     let mut writer = binding
         .xsk
         .tx

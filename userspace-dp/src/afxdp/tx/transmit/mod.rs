@@ -370,7 +370,11 @@ pub(in crate::afxdp) fn transmit_batch(
         return Err(TxError::Retry(TxRetryReason::NoPreparedTxFrame));
     }
 
-    let prof_span = crate::afxdp::stage_profile::start_binding_stage_span(binding, now_ns);
+    let prof_span = crate::afxdp::stage_profile::start_binding_stage_span(
+        binding,
+        crate::afxdp::stage_profile::ProfileStage::CosTx,
+        now_ns,
+    );
     let mut writer = binding
         .xsk
         .tx

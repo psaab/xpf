@@ -49,6 +49,8 @@ pub(crate) struct WorkerTelemetry {
     pub(in crate::afxdp) observability: Option<std::sync::Arc<crate::afxdp::ObservabilityHub>>,
     /// #19586: monotonic batch counter for power-of-two profiler stride sampling on RX.
     pub(in crate::afxdp) profile_batch_seq: u64,
-    /// #19586: monotonic span counter for power-of-two profiler stride sampling on TX/rewrite.
-    pub(in crate::afxdp) profile_tx_span_seq: u64,
+    /// #19586/#19692: independent per-stage monotonic span counters for
+    /// power-of-two profiler stride sampling on standalone TX/rewrite/CoS spans.
+    pub(in crate::afxdp) profile_stage_span_seq:
+        [u64; crate::afxdp::stage_profile::ProfileStage::COUNT],
 }

@@ -173,7 +173,11 @@ pub(super) fn service_exact_local_queue_direct_with_wfq(
         return ExactServiceOutcome::EmptyBuild;
     }
 
-    let prof_span = crate::afxdp::stage_profile::start_binding_stage_span(binding, now_ns);
+    let prof_span = crate::afxdp::stage_profile::start_binding_stage_span(
+        binding,
+        crate::afxdp::stage_profile::ProfileStage::CosTx,
+        now_ns,
+    );
     let mut writer = binding
         .xsk
         .tx
@@ -478,7 +482,11 @@ fn service_exact_local_queue_direct_flow_fair(
         return ExactServiceOutcome::EmptyBuild;
     }
 
-    let prof_span = crate::afxdp::stage_profile::start_binding_stage_span(binding, now_ns);
+    let prof_span = crate::afxdp::stage_profile::start_binding_stage_span(
+        binding,
+        crate::afxdp::stage_profile::ProfileStage::CosTx,
+        now_ns,
+    );
     let mut writer = binding
         .xsk
         .tx
