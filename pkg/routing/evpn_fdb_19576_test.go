@@ -15,6 +15,7 @@ import (
 type fakeEVPNProvider19576 struct {
 	mu      sync.Mutex
 	entries []EVPNFDBEntry
+	err     error
 	calls   atomic.Int64
 }
 
@@ -24,6 +25,12 @@ func (f *fakeEVPNProvider19576) set(entries []EVPNFDBEntry) {
 	f.entries = append([]EVPNFDBEntry(nil), entries...)
 }
 
+func (f *fakeEVPNProvider19576) setErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.err = err
+}
+
 func (f *fakeEVPNProvider19576) ListEVPNFDB(ctx context.Context, _ []uint32) ([]EVPNFDBEntry, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -31,6 +38,9 @@ func (f *fakeEVPNProvider19576) ListEVPNFDB(ctx context.Context, _ []uint32) ([]
 	f.calls.Add(1)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.err != nil {
+		return nil, f.err
+	}
 	return append([]EVPNFDBEntry(nil), f.entries...), nil
 }
 
@@ -421,5 +431,171 @@ func TestEVPNType2BestpathWinsOverValidBackup19660(t *testing.T) {
 	}
 	if macToVTEP["02:33:33:33:33:33"] != "10.255.0.2" {
 		t.Fatalf("object bestpath {overall:true} must win over {overall:false}, got %q", macToVTEP["02:33:33:33:33:33"])
+	}
+}
+
+func TestEVPNTransientFRRFailureRetainsStateUntilAuthoritativeEmpty19661(t *testing.T) {
+	frrProv := &fakeEVPNProvider19576{}
+	emptyNetlink := &fakeEVPNProvider19576{} // simulates pure userspace with no kernel VXLAN netdevs
+
+	frrProv.set([]EVPNFDBEntry{
+		{VNI: 10100, RemoteVTEP: netip.MustParseAddr("10.255.0.2"), IsIMET: true, Bestpath: true},
+		{VNI: 10100, MAC: "02:aa:bb:cc:dd:01", RemoteVTEP: netip.MustParseAddr("10.255.0.2"), IsIMET: false, Bestpath: true},
+	})
+
+	comp := &CompositeEVPNFDBProvider{
+		Providers: []EVPNFDBProvider{frrProv, emptyNetlink},
+	}
+	var pushCount atomic.Int32
+	m := NewEVPNFDBMirror(comp, time.Hour, func(st []EVPNDomainState) error {
+		pushCount.Add(1)
+		return nil
+	})
+	m.mu.Lock()
+	m.desired, m.localAddrs, _ = extractDesiredEVPNDomains19576(testEVPNConfig19576(true))
+	m.mu.Unlock()
+
+	ctx := context.Background()
+	// 1. Initial healthy sync populates FRR-originated VTEP + Type-2 MAC.
+	if err := m.SyncOnce(ctx); err != nil {
+		t.Fatalf("initial SyncOnce: %v", err)
+	}
+	if m.Stale() {
+		t.Fatal("mirror must not be stale after all providers succeed")
+	}
+	snap := m.Snapshot()
+	if len(snap) != 1 || len(snap[0].RemoteMACs) != 1 || len(snap[0].LearnedRemoteVTEPs) != 1 {
+		t.Fatalf("expected 1 learned VTEP and 1 remote MAC, got %+v", snap)
+	}
+	if pushCount.Load() != 1 {
+		t.Fatalf("pushCount = %d, want 1", pushCount.Load())
+	}
+
+	// 2. Transient FRR read failure + empty netlink must retain FRR-originated rows and report Stale().
+	frrProv.setErr(fmt.Errorf("vtysh timeout"))
+	if err := m.SyncOnce(ctx); err != nil {
+		t.Fatalf("partial-failure SyncOnce should succeed with retained state: %v", err)
+	}
+	if !m.Stale() || len(m.StaleErrors()) != 1 {
+		t.Fatalf("expected Stale()=true with 1 error, got stale=%v errs=%v", m.Stale(), m.StaleErrors())
+	}
+	snap = m.Snapshot()
+	if len(snap) != 1 || len(snap[0].RemoteMACs) != 1 || snap[0].RemoteMACs[0].MAC != "02:aa:bb:cc:dd:01" || len(snap[0].LearnedRemoteVTEPs) != 1 {
+		t.Fatalf("transient FRR failure must retain healthy EVPN-only routes, got %+v", snap)
+	}
+	if pushCount.Load() != 1 {
+		t.Fatalf("retained state must not trigger spurious withdrawal push, pushCount=%d", pushCount.Load())
+	}
+
+	// 3. Authoritative empty FRR response clears staleness and withdraws FRR-originated rows.
+	frrProv.setErr(nil)
+	frrProv.set(nil)
+	if err := m.SyncOnce(ctx); err != nil {
+		t.Fatalf("recovery empty SyncOnce: %v", err)
+	}
+	if m.Stale() || len(m.StaleErrors()) != 0 {
+		t.Fatalf("expected Stale()=false after authoritative empty FRR response, got stale=%v errs=%v", m.Stale(), m.StaleErrors())
+	}
+	snap = m.Snapshot()
+	if len(snap) != 1 || len(snap[0].RemoteMACs) != 0 || len(snap[0].LearnedRemoteVTEPs) != 0 {
+		t.Fatalf("authoritative empty FRR response must withdraw FRR-originated rows, got %+v", snap)
+	}
+	if pushCount.Load() != 2 {
+		t.Fatalf("authoritative withdrawal must trigger push, pushCount=%d", pushCount.Load())
+	}
+
+	// 4. VNI change in Apply prunes old VNI from CompositeEVPNFDBProvider.lastGood so
+	//    a subsequent FRR failure on the new VNI cannot resurrect old VNI rows even if
+	//    the BD switches back to the old VNI.
+	frrProv.set([]EVPNFDBEntry{
+		{VNI: 10100, RemoteVTEP: netip.MustParseAddr("10.255.0.2"), IsIMET: true, Bestpath: true},
+		{VNI: 10100, MAC: "02:aa:bb:cc:dd:01", RemoteVTEP: netip.MustParseAddr("10.255.0.2"), IsIMET: false, Bestpath: true},
+	})
+	if err := m.SyncOnce(ctx); err != nil {
+		t.Fatalf("repopulate VNI 10100: %v", err)
+	}
+	cfgVNI2 := testEVPNConfig19576(true)
+	cfgVNI2.BridgeDomains[0].VXLAN.VNI = 10200
+	comp.PruneVNIs(map[uint32]bool{10200: true})
+	frrProv.setErr(fmt.Errorf("frr unavailable"))
+	gotAfterPrune, err := comp.ListEVPNFDB(ctx, []uint32{10100})
+	if err != nil {
+		t.Fatalf("ListEVPNFDB after prune: %v", err)
+	}
+	if len(gotAfterPrune) != 0 {
+		t.Fatalf("PruneVNIs must purge old VNI 10100 rows from lastGood, got %+v", gotAfterPrune)
+	}
+
+	// 5. Cancelled context must not mutate lastGood or staleErrs.
+	frrProv.setErr(nil)
+	frrProv.set([]EVPNFDBEntry{
+		{VNI: 10100, RemoteVTEP: netip.MustParseAddr("10.255.0.2"), IsIMET: true, Bestpath: true},
+	})
+	if _, err := comp.ListEVPNFDB(ctx, []uint32{10100}); err != nil {
+		t.Fatalf("seed healthy before cancel: %v", err)
+	}
+	if comp.Stale() {
+		t.Fatal("expected clean non-stale composite before cancel")
+	}
+	cctx, ccancel := context.WithCancel(ctx)
+	ccancel()
+	if _, err := comp.ListEVPNFDB(cctx, []uint32{10100}); err == nil {
+		t.Fatal("expected canceled context error from ListEVPNFDB")
+	}
+	if comp.Stale() {
+		t.Fatal("canceled context must not mark composite provider stale")
+	}
+
+	// 6. onUpdate callback failure sets Stale() == true on mirror until a later push succeeds.
+	var failUpdate atomic.Bool
+	failUpdate.Store(true)
+	mCB := NewEVPNFDBMirror(frrProv, time.Hour, func(st []EVPNDomainState) error {
+		if failUpdate.Load() {
+			return fmt.Errorf("dataplane ipc busy")
+		}
+		return nil
+	})
+	mCB.mu.Lock()
+	mCB.desired, mCB.localAddrs, _ = extractDesiredEVPNDomains19576(testEVPNConfig19576(true))
+	mCB.mu.Unlock()
+	if err := mCB.SyncOnce(ctx); err == nil {
+		t.Fatal("expected onUpdate error from SyncOnce")
+	}
+	if !mCB.Stale() || len(mCB.StaleErrors()) != 1 {
+		t.Fatalf("onUpdate failure must report Stale()=true, got stale=%v errs=%v", mCB.Stale(), mCB.StaleErrors())
+	}
+	failUpdate.Store(false)
+	if err := mCB.SyncOnce(ctx); err != nil {
+		t.Fatalf("recovery SyncOnce: %v", err)
+	}
+	if mCB.Stale() {
+		t.Fatal("mirror must clear Stale() after successful push")
+	}
+
+	// 7. Stop() clears provider cache and Apply(!hasEVPN) cleanly stops background loop before teardown.
+	comp2 := &CompositeEVPNFDBProvider{Providers: []EVPNFDBProvider{frrProv, emptyNetlink}}
+	mLife := NewEVPNFDBMirror(comp2, 5*time.Millisecond, func(st []EVPNDomainState) error { return nil })
+	mLife.Apply(ctx, testEVPNConfig19576(true))
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) && len(mLife.Snapshot()) == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	mLife.Apply(ctx, testEVPNConfig19576(false))
+	if mLife.Running() {
+		t.Fatal("Apply(!hasEVPN) must stop background loop")
+	}
+	snapTear := mLife.Snapshot()
+	if len(snapTear) != 1 || len(snapTear[0].LearnedRemoteVTEPs) != 0 || len(snapTear[0].RemoteMACs) != 0 {
+		t.Fatalf("Apply(!hasEVPN) teardown must clear dynamic EVPN state, got %+v", snapTear)
+	}
+	mLife.Apply(ctx, testEVPNConfig19576(true))
+	mLife.Stop()
+	frrProv.setErr(fmt.Errorf("frr down after stop"))
+	afterStop, err := comp2.ListEVPNFDB(ctx, []uint32{10100})
+	if err != nil {
+		t.Fatalf("ListEVPNFDB after Stop: %v", err)
+	}
+	if len(afterStop) != 0 {
+		t.Fatalf("Stop() must reset composite provider cache, got %+v", afterStop)
 	}
 }

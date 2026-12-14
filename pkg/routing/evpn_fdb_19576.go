@@ -464,33 +464,176 @@ func extractFRREVPNType3IP19576(prefix string) netip.Addr {
 }
 
 // CompositeEVPNFDBProvider merges EVPN Type-2/Type-3 observations from multiple
-// providers (FRR BGP EVPN RIB + Linux netlink VXLAN FDB), succeeding whenever
-// at least one provider succeeds (#19576).
+// providers (FRR BGP EVPN RIB + Linux netlink VXLAN FDB) while retaining each
+// provider's last successful snapshot across transient single-provider failures
+// (#19661). Only an authoritative successful empty result from a provider
+// withdraws that provider's prior observations.
 type CompositeEVPNFDBProvider struct {
 	Providers []EVPNFDBProvider
+
+	mu        sync.Mutex
+	lastGood  map[int][]EVPNFDBEntry
+	staleErrs map[int]error
 }
 
-// ListEVPNFDB queries every configured provider and concatenates their entries.
-func (c CompositeEVPNFDBProvider) ListEVPNFDB(ctx context.Context, vnis []uint32) ([]EVPNFDBEntry, error) {
-	var all []EVPNFDBEntry
-	var lastErr error
-	succeeded := 0
-	for _, p := range c.Providers {
+// ListEVPNFDB queries every configured provider, updates per-provider last-good
+// snapshots on success, retains last-good rows (filtered to requested VNIs) and
+// records staleness on per-provider failure, and succeeds whenever at least one
+// provider succeeds.
+func (c *CompositeEVPNFDBProvider) ListEVPNFDB(ctx context.Context, vnis []uint32) ([]EVPNFDBEntry, error) {
+	if c == nil {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	wantVNI := make(map[uint32]bool, len(vnis))
+	for _, v := range vnis {
+		if v > 0 {
+			wantVNI[v] = true
+		}
+	}
+	type providerResult struct {
+		idx     int
+		entries []EVPNFDBEntry
+		err     error
+	}
+	results := make([]providerResult, 0, len(c.Providers))
+	for idx, p := range c.Providers {
 		if p == nil {
 			continue
 		}
 		entries, err := p.ListEVPNFDB(ctx, vnis)
-		if err != nil {
-			lastErr = err
+		results = append(results, providerResult{idx: idx, entries: entries, err: err})
+	}
+	// Never mutate lastGood/staleErrs when cancellation aborted the poll (#19661).
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lastGood == nil {
+		c.lastGood = make(map[int][]EVPNFDBEntry, len(results))
+	}
+	if c.staleErrs == nil {
+		c.staleErrs = make(map[int]error)
+	}
+
+	var all []EVPNFDBEntry
+	var lastErr error
+	succeeded := 0
+	for _, r := range results {
+		if r.err != nil {
+			lastErr = r.err
+			c.staleErrs[r.idx] = r.err
+			if len(wantVNI) > 0 && len(c.lastGood[r.idx]) > 0 {
+				kept := make([]EVPNFDBEntry, 0, len(c.lastGood[r.idx]))
+				for _, cached := range c.lastGood[r.idx] {
+					if wantVNI[cached.VNI] {
+						kept = append(kept, cached)
+						all = append(all, cached)
+					}
+				}
+				c.lastGood[r.idx] = kept
+			} else {
+				all = append(all, c.lastGood[r.idx]...)
+			}
 			continue
 		}
 		succeeded++
-		all = append(all, entries...)
+		delete(c.staleErrs, r.idx)
+		c.lastGood[r.idx] = append([]EVPNFDBEntry(nil), r.entries...)
+		all = append(all, r.entries...)
 	}
 	if succeeded == 0 && lastErr != nil {
 		return nil, lastErr
 	}
 	return all, nil
+}
+
+// Stale reports whether any constituent provider failed on its latest poll and
+// is currently serving retained last-good observations (#19661).
+func (c *CompositeEVPNFDBProvider) Stale() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.staleErrs) > 0
+}
+
+// StaleErrors returns per-provider errors from the latest poll in provider order.
+func (c *CompositeEVPNFDBProvider) StaleErrors() []error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.staleErrs) == 0 {
+		return nil
+	}
+	idxs := make([]int, 0, len(c.staleErrs))
+	for idx := range c.staleErrs {
+		idxs = append(idxs, idx)
+	}
+	sort.Ints(idxs)
+	out := make([]error, 0, len(idxs))
+	for _, idx := range idxs {
+		out = append(out, c.staleErrs[idx])
+	}
+	return out
+}
+
+// PruneVNIs removes retained last-good entries for VNIs no longer present in
+// activeVNIs so VNI edits or removals cannot resurrect stale observations on a
+// subsequent provider failure (#19661/#19662).
+func (c *CompositeEVPNFDBProvider) PruneVNIs(activeVNIs map[uint32]bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for idx, rows := range c.lastGood {
+		if len(rows) == 0 {
+			continue
+		}
+		if len(activeVNIs) == 0 {
+			c.lastGood[idx] = nil
+			continue
+		}
+		kept := make([]EVPNFDBEntry, 0, len(rows))
+		for _, row := range rows {
+			if activeVNIs[row.VNI] {
+				kept = append(kept, row)
+			}
+		}
+		c.lastGood[idx] = kept
+	}
+}
+
+// ResetCache drops retained per-provider snapshots and staleness errors.
+func (c *CompositeEVPNFDBProvider) ResetCache() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.lastGood)
+	clear(c.staleErrs)
+}
+
+type evpnProviderStaleReporter19661 interface {
+	Stale() bool
+	StaleErrors() []error
+}
+
+type evpnProviderCacheResetter19661 interface {
+	ResetCache()
+}
+
+type evpnProviderVNIPruner19661 interface {
+	PruneVNIs(activeVNIs map[uint32]bool)
 }
 
 func isAllZeroMAC19576(mac net.HardwareAddr) bool {
@@ -523,20 +666,21 @@ type EVPNFDBMirror struct {
 	onUpdate       func([]EVPNDomainState) error
 	nudgeCh        chan struct{}
 
-	mu         sync.RWMutex
-	desired    map[string]evpnDomainDesired // bdName -> desired config
-	localAddrs map[netip.Addr]bool          // all local router IPs (self-VTEP loop guard)
-	state      []EVPNDomainState            // last successfully pushed sorted snapshot
-	cancel     context.CancelFunc
-	wg         sync.WaitGroup
-	running    atomic.Bool
+	mu          sync.RWMutex
+	desired     map[string]evpnDomainDesired // bdName -> desired config
+	localAddrs  map[netip.Addr]bool          // all local router IPs (self-VTEP loop guard)
+	state       []EVPNDomainState            // last successfully pushed sorted snapshot
+	lastSyncErr error                        // non-nil when latest provider poll failed completely
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
+	running     atomic.Bool
 }
 
 // NewEVPNFDBMirror creates a new idle EVPN FDB mirror. No goroutines are spawned
 // until Apply sees at least one EVPN-enabled VXLAN bridge domain.
 func NewEVPNFDBMirror(provider EVPNFDBProvider, resyncInterval time.Duration, onUpdate func([]EVPNDomainState) error) *EVPNFDBMirror {
 	if provider == nil {
-		provider = CompositeEVPNFDBProvider{
+		provider = &CompositeEVPNFDBProvider{
 			Providers: []EVPNFDBProvider{
 				FRREVPNFDBProvider{},
 				NetlinkEVPNFDBProvider{},
@@ -559,6 +703,43 @@ func NewEVPNFDBMirror(provider EVPNFDBProvider, resyncInterval time.Duration, on
 // Running reports whether the background EVPN FDB poll loop is active.
 func (m *EVPNFDBMirror) Running() bool {
 	return m != nil && m.running.Load()
+}
+
+// Stale reports whether the mirror is serving retained EVPN state due to a
+// partial or complete provider failure on the latest sync (#19661).
+func (m *EVPNFDBMirror) Stale() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	syncErr := m.lastSyncErr
+	m.mu.RUnlock()
+	if syncErr != nil {
+		return true
+	}
+	if sr, ok := m.provider.(evpnProviderStaleReporter19661); ok {
+		return sr.Stale()
+	}
+	return false
+}
+
+// StaleErrors returns any current provider staleness or sync errors (#19661).
+func (m *EVPNFDBMirror) StaleErrors() []error {
+	if m == nil {
+		return nil
+	}
+	if sr, ok := m.provider.(evpnProviderStaleReporter19661); ok {
+		if errs := sr.StaleErrors(); len(errs) > 0 {
+			return errs
+		}
+	}
+	m.mu.RLock()
+	syncErr := m.lastSyncErr
+	m.mu.RUnlock()
+	if syncErr != nil {
+		return []error{syncErr}
+	}
+	return nil
 }
 
 // Snapshot returns a deep copy of the last successfully reconciled EVPN domain states.
@@ -600,17 +781,25 @@ func (m *EVPNFDBMirror) Apply(parentCtx context.Context, cfg *config.Config) {
 	if !hasEVPN {
 		cancel := m.cancel
 		m.cancel = nil
+		m.mu.Unlock()
+		// Wait for any active poll loop to exit BEFORE computing staticState/changed
+		// so an in-flight SyncOnce cannot race and overwrite m.state after teardown (#19661).
+		if cancel != nil {
+			cancel()
+			m.wg.Wait()
+		}
+		if r, ok := m.provider.(evpnProviderCacheResetter19661); ok {
+			r.ResetCache()
+		}
+		m.mu.Lock()
 		staticState := m.mergeLocked(nil)
 		changed := !reflect.DeepEqual(m.state, staticState)
 		cb := m.onUpdate
 		if !changed {
 			m.state = staticState
 		}
+		m.lastSyncErr = nil
 		m.mu.Unlock()
-		if cancel != nil {
-			cancel()
-			m.wg.Wait()
-		}
 		if changed {
 			if cb != nil {
 				if err := cb(cloneEVPNDomainStates(staticState)); err != nil {
@@ -624,6 +813,12 @@ func (m *EVPNFDBMirror) Apply(parentCtx context.Context, cfg *config.Config) {
 		return
 	}
 
+	activeVNIs := make(map[uint32]bool, len(desired))
+	for _, d := range desired {
+		if d.evpnEnabled && d.vni > 0 {
+			activeVNIs[d.vni] = true
+		}
+	}
 	needStart := m.cancel == nil
 	var loopCtx context.Context
 	if needStart {
@@ -637,6 +832,10 @@ func (m *EVPNFDBMirror) Apply(parentCtx context.Context, cfg *config.Config) {
 		m.wg.Add(1)
 	}
 	m.mu.Unlock()
+
+	if p, ok := m.provider.(evpnProviderVNIPruner19661); ok {
+		p.PruneVNIs(activeVNIs)
+	}
 
 	if needStart {
 		go m.runLoop(loopCtx)
@@ -662,6 +861,12 @@ func (m *EVPNFDBMirror) Stop() {
 		cancel()
 		m.wg.Wait()
 	}
+	if r, ok := m.provider.(evpnProviderCacheResetter19661); ok {
+		r.ResetCache()
+	}
+	m.mu.Lock()
+	m.lastSyncErr = nil
+	m.mu.Unlock()
 }
 
 func (m *EVPNFDBMirror) runLoop(ctx context.Context) {
@@ -719,7 +924,18 @@ func (m *EVPNFDBMirror) SyncOnce(ctx context.Context) error {
 		var err error
 		entries, err = m.provider.ListEVPNFDB(ctx, vnis)
 		if err != nil {
+			if ctx.Err() == nil {
+				m.mu.Lock()
+				m.lastSyncErr = err
+				m.mu.Unlock()
+			}
 			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if sr, ok := m.provider.(evpnProviderStaleReporter19661); ok && sr.Stale() {
+			slog.Debug("evpn fdb mirror partial provider failure; retaining last-good rows", "stale_errors", len(sr.StaleErrors()))
 		}
 	}
 
@@ -731,12 +947,16 @@ func (m *EVPNFDBMirror) SyncOnce(ctx context.Context) error {
 
 	if changed && cb != nil {
 		if err := cb(cloneEVPNDomainStates(next)); err != nil {
+			m.mu.Lock()
+			m.lastSyncErr = err
+			m.mu.Unlock()
 			return err
 		}
 	}
 
 	m.mu.Lock()
 	m.state = next
+	m.lastSyncErr = nil
 	m.mu.Unlock()
 	return nil
 }
