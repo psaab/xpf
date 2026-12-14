@@ -473,13 +473,15 @@ func validateStaticRouteLabels(scope string, routes []*StaticRoute) error {
 func validateMPLSLabelRoute(lr *MPLSLabelRoute, knownVRFs map[string]struct{}) error {
 	switch lr.Action {
 	case "swap", "php":
-		if len(lr.NextHops) == 0 && len(lr.EgressInterfaces) == 0 {
-			return fmt.Errorf("label-route %d (%s): must specify at least one next-hop or egress interface", lr.InLabel, lr.Action)
+		// Ethernet MPLS switching paths require an IP next-hop so L2 destination
+		// MAC resolution (static or dynamic ARP/NDP) has a neighbor lookup key (#19665).
+		if len(lr.NextHops) == 0 {
+			return fmt.Errorf("label-route %d (%s): must specify at least one next-hop IP address for Ethernet L2 neighbor resolution", lr.InLabel, lr.Action)
 		}
-		if len(lr.Weights) > 0 && len(lr.NextHops) > 0 && len(lr.Weights) != len(lr.NextHops) {
+		if len(lr.Weights) > 0 && len(lr.Weights) != len(lr.NextHops) {
 			return fmt.Errorf("label-route %d: weight count (%d) must match next-hop count (%d)", lr.InLabel, len(lr.Weights), len(lr.NextHops))
 		}
-		if len(lr.EgressInterfaces) > 0 && len(lr.NextHops) > 0 && len(lr.EgressInterfaces) != len(lr.NextHops) {
+		if len(lr.EgressInterfaces) > 0 && len(lr.EgressInterfaces) != len(lr.NextHops) {
 			return fmt.Errorf("label-route %d: interface count (%d) must match next-hop count (%d)", lr.InLabel, len(lr.EgressInterfaces), len(lr.NextHops))
 		}
 	case "vrf-pop":

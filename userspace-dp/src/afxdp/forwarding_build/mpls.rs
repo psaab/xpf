@@ -281,6 +281,11 @@ fn resolve_mpls_egress_path(
         .and_then(|ip| state.neighbors.get(&(egress_ifindex, ip)).map(|n| n.mac))
         .filter(|&mac| is_valid_unicast_mac(mac))
         .unwrap_or([0u8; 6]);
+    // An Ethernet switching path with neither a valid cached MAC nor an IP
+    // next-hop key can never resolve a destination MAC at runtime (#19665).
+    if next_hop.is_none() && !is_valid_unicast_mac(dst_mac) {
+        return None;
+    }
 
     Some(MplsNexthop {
         egress_ifindex,
@@ -602,6 +607,111 @@ mod tests {
                 saw_swap && saw_php,
                 "expected both swap and PHP paths exercised"
             );
+        }
+    }
+
+
+    #[test]
+    fn mpls_interface_only_path_without_nexthop_omitted_while_gateway_forwards_19665() {
+        let snap = ConfigSnapshot {
+            interfaces: vec![
+                InterfaceSnapshot {
+                    name: "ge-0/0/0.0".into(),
+                    linux_name: "ge-0-0-0".into(),
+                    ifindex: 10,
+                    hardware_addr: "02:00:00:00:00:0a".into(),
+                    mtu: 1500,
+                    family_mpls: true,
+                    ..Default::default()
+                },
+                InterfaceSnapshot {
+                    name: "ge-0/0/1.0".into(),
+                    linux_name: "ge-0-0-1".into(),
+                    ifindex: 11,
+                    hardware_addr: "02:00:00:00:00:0b".into(),
+                    mtu: 1500,
+                    family_mpls: true,
+                    ..Default::default()
+                },
+            ],
+            neighbors: vec![NeighborSnapshot {
+                ifindex: 11,
+                ip: "10.0.0.2".into(),
+                mac: "02:00:00:00:00:22".into(),
+                state: "reachable".into(),
+                ..Default::default()
+            }],
+            mpls: Some(MplsConfigSnapshot {
+                enabled_interfaces: vec!["ge-0/0/0.0".into(), "ge-0/0/1.0".into()],
+                label_routes: vec![
+                    MplsLabelRouteSnapshot {
+                        in_label: 110,
+                        action: "swap".into(),
+                        out_labels: vec![210],
+                        egress_interfaces: vec!["ge-0/0/1.0".into()],
+                        ..Default::default()
+                    },
+                    MplsLabelRouteSnapshot {
+                        in_label: 111,
+                        action: "php".into(),
+                        egress_interfaces: vec!["ge-0/0/1.0".into()],
+                        ..Default::default()
+                    },
+                    MplsLabelRouteSnapshot {
+                        in_label: 120,
+                        action: "swap".into(),
+                        out_labels: vec![220],
+                        next_hops: vec!["10.0.0.2".into()],
+                        egress_interfaces: vec!["ge-0/0/1.0".into()],
+                        ..Default::default()
+                    },
+                    MplsLabelRouteSnapshot {
+                        in_label: 121,
+                        action: "php".into(),
+                        next_hops: vec!["10.0.0.2".into()],
+                        egress_interfaces: vec!["ge-0/0/1.0".into()],
+                        ..Default::default()
+                    },
+                    // Initially unresolved gateway-backed path MUST still install so dynamic ARP/NDP can resolve it.
+                    MplsLabelRouteSnapshot {
+                        in_label: 122,
+                        action: "swap".into(),
+                        out_labels: vec![222],
+                        next_hops: vec!["10.0.0.99".into()],
+                        egress_interfaces: vec!["ge-0/0/1.0".into()],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let fwd = build_forwarding_state(&snap);
+        assert!(
+            fwd.mpls.lookup(110, true).is_none(),
+            "interface-only swap without IP next-hop must not be installed"
+        );
+        assert!(
+            fwd.mpls.lookup(111, true).is_none(),
+            "interface-only PHP without IP next-hop must not be installed"
+        );
+        assert!(
+            fwd.mpls.lookup(122, true).is_some(),
+            "initially unresolved gateway-backed path must stay installed for live neighbor resolution"
+        );
+
+        let mut out = vec![0u8; 256];
+        for (in_label, expect_et) in [(120u32, 0x8847u16), (121u32, 0x0800u16)] {
+            let pkt = make_labeled_ipv4_pkt(in_label, 1, 2);
+            match process_mpls_ingress(&pkt, 10, &fwd.mpls, &mut out, |nh| Some(nh.dst_mac)) {
+                MplsIngressOutcome::Transmit { egress_ifindex, .. } => {
+                    assert_eq!(egress_ifindex, 11);
+                    assert_eq!(&out[0..6], &[0x02, 0x00, 0x00, 0x00, 0x00, 0x22]);
+                    assert_eq!(u16::from_be_bytes([out[12], out[13]]), expect_et);
+                }
+                other => panic!("gateway-backed label {in_label} must transmit, got {other:?}"),
+            }
         }
     }
 }

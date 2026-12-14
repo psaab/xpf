@@ -115,7 +115,23 @@ func TestCompileMPLSValidationGuards19577(t *testing.T) {
 		{
 			name: "swap_without_nexthop_or_interface",
 			sets: []string{"set mpls label-route 100 swap 200"},
-			want: "at least one next-hop or egress interface",
+			want: "at least one next-hop",
+		},
+		{
+			name: "swap_interface_only_without_nexthop_19665",
+			sets: []string{
+				"set mpls label-route 100 swap 200",
+				"set mpls label-route 100 interface ge-0/0/1.0",
+			},
+			want: "at least one next-hop",
+		},
+		{
+			name: "php_interface_only_without_nexthop_19665",
+			sets: []string{
+				"set mpls label-route 300 php",
+				"set mpls label-route 300 interface ge-0/0/1.0",
+			},
+			want: "at least one next-hop",
 		},
 		{
 			name: "vrf_pop_undefined_instance",
