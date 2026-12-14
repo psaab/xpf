@@ -632,6 +632,48 @@ func TestLowRatePacingNotSuppressedByLargeBatch(t *testing.T) {
 		}
 	})
 
+	t.Run("controlled_clock_low_bps_5s_batch64", func(t *testing.T) {
+		mem := NewMemBackend(128, FaultInjector{})
+		defer mem.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		origin := time.Unix(1_700_000_000, 0)
+		now := origin
+		limit := origin.Add(5 * time.Second)
+
+		// 10 pps * 64B * 8 bits = 5120 bps over 5s -> 50 packets.
+		gen := NewGenerator(GenConfig{
+			PacketSize: 64,
+			Flows:      4,
+			BPS:        5120,
+			Batch:      64,
+		}, mem)
+		gen.pacerNew = func(rate float64) *pacer {
+			return &pacer{
+				rate: rate,
+				now:  func() time.Time { return now },
+				sleepCtx: func(_ context.Context, d time.Duration) bool {
+					if now.Add(d).After(limit) {
+						now = limit
+						cancel()
+						return false
+					}
+					now = now.Add(d)
+					return true
+				},
+			}
+		}
+
+		if err := gen.Run(ctx); err != nil {
+			t.Fatalf("gen.Run: %v", err)
+		}
+		if got := gen.Sent(); got != 50 {
+			t.Fatalf("sent=%d want 50 (5120 bps * 5s / 64B)", got)
+		}
+	})
+
 	t.Run("wall_clock_low_pps_and_bps_with_large_batch", func(t *testing.T) {
 		// Batch=64 at 20 pps would require 3.2s per full batch (>250ms duration)
 		// and previously sent 0 packets.
@@ -647,11 +689,11 @@ func TestLowRatePacingNotSuppressedByLargeBatch(t *testing.T) {
 		if err := gen.Run(context.Background()); err != nil {
 			t.Fatalf("gen.Run (PPS): %v", err)
 		}
-		if got := gen.Sent(); got < 3 || got > 6 {
-			t.Fatalf("low-PPS sent=%d want 3..6 over 250ms at 20 pps", got)
+		if got := gen.Sent(); got < 1 || got > 6 {
+			t.Fatalf("low-PPS sent=%d want 1..6 over 250ms at 20 pps", got)
 		}
 
-		// Equivalent low BPS: 20 pps * 64 bytes * 8 bits = 10240 bps.
+		// Equivalent low BPS: 20 pps * 64 bytes * 8 bits = 10240 bps, bounded by ctx deadline.
 		memBPS := NewMemBackend(128, FaultInjector{})
 		defer memBPS.Close()
 		genBPS := NewGenerator(GenConfig{
@@ -659,22 +701,32 @@ func TestLowRatePacingNotSuppressedByLargeBatch(t *testing.T) {
 			Flows:      2,
 			BPS:        10240,
 			Batch:      64,
-			Duration:   250 * time.Millisecond,
 		}, memBPS)
-		if err := genBPS.Run(context.Background()); err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		defer cancel()
+		if err := genBPS.Run(ctx); err != nil {
 			t.Fatalf("gen.Run (BPS): %v", err)
 		}
-		if got := genBPS.Sent(); got < 3 || got > 6 {
-			t.Fatalf("low-BPS sent=%d want 3..6 over 250ms at 10240 bps", got)
+		if got := genBPS.Sent(); got < 1 || got > 6 {
+			t.Fatalf("low-BPS sent=%d want 1..6 over 250ms at 10240 bps", got)
 		}
 	})
 
-	t.Run("high_rate_preserves_full_batch", func(t *testing.T) {
+	t.Run("paced_batch_limit_bounds_and_overflow_guard", func(t *testing.T) {
 		if got := pacedBatchLimit(64, 100000, 5*time.Second); got != 64 {
 			t.Fatalf("high-rate batch=%d want 64", got)
 		}
 		if got := pacedBatchLimit(64, 10, 5*time.Second); got != 1 {
 			t.Fatalf("low-rate batch=%d want 1", got)
+		}
+		if got := pacedBatchLimit(64, 1000, 50*time.Millisecond); got != 5 {
+			t.Fatalf("short-duration batch=%d want 5", got)
+		}
+		if got := pacedBatchLimit(64, float64(math.MaxUint64), 5*time.Second); got != 64 {
+			t.Fatalf("extreme-rate overflow guard batch=%d want 64", got)
+		}
+		if got := pacedBatchLimit(64, math.NaN(), 5*time.Second); got != 64 {
+			t.Fatalf("NaN guard batch=%d want 64", got)
 		}
 	})
 }

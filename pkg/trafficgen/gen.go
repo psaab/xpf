@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"runtime"
 	"sync/atomic"
 	"time"
@@ -165,6 +166,14 @@ func (g *Generator) Run(ctx context.Context) error {
 	var pc *pacer
 	perPacket := false
 	effBatch := c.Batch
+	paceDur := c.Duration
+	if paceDur <= 0 {
+		if dl, ok := ctx.Deadline(); ok {
+			if rem := time.Until(dl); rem > 0 {
+				paceDur = rem
+			}
+		}
+	}
 	mkPacer := g.pacerNew
 	if mkPacer == nil {
 		mkPacer = newPacer
@@ -172,7 +181,7 @@ func (g *Generator) Run(ctx context.Context) error {
 	switch {
 	case c.PPS > 0:
 		pc, perPacket = mkPacer(float64(c.PPS)), true
-		effBatch = pacedBatchLimit(c.Batch, float64(c.PPS), c.Duration)
+		effBatch = pacedBatchLimit(c.Batch, float64(c.PPS), paceDur)
 	case c.BPS > 0:
 		bytesPerSec := float64(c.BPS) / 8
 		pc = mkPacer(bytesPerSec)
@@ -181,7 +190,7 @@ func (g *Generator) Run(ctx context.Context) error {
 			totalTmplBytes += len(t)
 		}
 		avgFrameBytes := float64(totalTmplBytes) / float64(len(tmpls))
-		effBatch = pacedBatchLimit(c.Batch, bytesPerSec/avgFrameBytes, c.Duration)
+		effBatch = pacedBatchLimit(c.Batch, bytesPerSec/avgFrameBytes, paceDur)
 	}
 
 	flows := uint64(c.Flows)
@@ -292,21 +301,21 @@ func (g *Generator) flushTx() {
 }
 
 func pacedBatchLimit(configuredBatch int, pps float64, dur time.Duration) int {
-	if configuredBatch <= 1 || pps <= 0 {
+	if configuredBatch <= 1 || pps <= 0 || math.IsNaN(pps) {
 		return configuredBatch
 	}
 	quantum := 10 * time.Millisecond
 	if dur > 0 && dur/10 < quantum {
 		quantum = dur / 10
 	}
-	maxByRate := int(pps * quantum.Seconds())
-	if maxByRate < 1 {
-		maxByRate = 1
+	limit := pps * quantum.Seconds()
+	if math.IsNaN(limit) || limit >= float64(configuredBatch) {
+		return configuredBatch
 	}
-	if maxByRate < configuredBatch {
-		return maxByRate
+	if limit < 1 {
+		return 1
 	}
-	return configuredBatch
+	return int(limit)
 }
 
 func tcpCadence(seq uint32) byte {
