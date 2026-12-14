@@ -302,6 +302,7 @@ pub(super) fn stage_flow_cache_hit(
     } else {
         None
     };
+    let sess_t0 = hints.start_stage();
     // #10670: the cache key omits the validated fabric arrival zone. Check
     // the live session before lookup_counted can account a foreign packet as
     // a cache hit or touch the owner's entry. Preserve same-zone hits; foreign
@@ -616,6 +617,12 @@ pub(super) fn stage_flow_cache_hit(
                 flow_state.flow_cache.reclassify_hit_as_miss_arm(
                     crate::afxdp::flow_cache::FlowCacheEvictionArm::PostHitDenySuperseded,
                 );
+            } else {
+                hints.end_stage(
+                    crate::afxdp::stage_profile::ProfileStage::SessionLookup,
+                    sess_t0,
+                    1,
+                );
             }
             return outcome;
         }
@@ -648,6 +655,11 @@ pub(super) fn stage_flow_cache_hit(
                 transit_domain,
             )
         {
+            hints.end_stage(
+                crate::afxdp::stage_profile::ProfileStage::SessionLookup,
+                sess_t0,
+                1,
+            );
             hints.set_trace_outcome(super::observability::FlowCacheTraceOutcome::MartianDrop);
             scratch.scratch_recycle.push(desc.addr);
             telemetry.counters.record_martian_drop();
@@ -673,6 +685,11 @@ pub(super) fn stage_flow_cache_hit(
                         .matches_with_nat(source, destination, cached_decision.nat)
                 })
         {
+            hints.end_stage(
+                crate::afxdp::stage_profile::ProfileStage::SessionLookup,
+                sess_t0,
+                1,
+            );
             hints.set_trace_outcome(super::observability::FlowCacheTraceOutcome::IpsecFenceDrop);
             scratch.scratch_recycle.push(desc.addr);
             dbg_count!(telemetry.dbg.policy_deny += 1);
@@ -685,6 +702,11 @@ pub(super) fn stage_flow_cache_hit(
         // here before liveness, TTL, filters, accounting or TX side effects.
         if !transit_class_memo_hit {
             if transit_source_class_drop_in(worker_ctx.forwarding, flow.src_ip, transit_domain) {
+                hints.end_stage(
+                    crate::afxdp::stage_profile::ProfileStage::SessionLookup,
+                    sess_t0,
+                    1,
+                );
                 hints.set_trace_outcome(super::observability::FlowCacheTraceOutcome::MartianDrop);
                 scratch.scratch_recycle.push(desc.addr);
                 telemetry.counters.record_transit_source_martian_drop();
@@ -702,6 +724,11 @@ pub(super) fn stage_flow_cache_hit(
             ForwardingDisposition::ForwardCandidate | ForwardingDisposition::FabricRedirect
         ) && l2_group_unicast_ip
         {
+            hints.end_stage(
+                crate::afxdp::stage_profile::ProfileStage::SessionLookup,
+                sess_t0,
+                1,
+            );
             hints.set_trace_outcome(super::observability::FlowCacheTraceOutcome::MartianDrop);
             scratch.scratch_recycle.push(desc.addr);
             telemetry.counters.record_transit_l2_group_drop();
@@ -832,6 +859,11 @@ pub(super) fn stage_flow_cache_hit(
             );
             return FlowCacheOutcome::FallThrough;
         }
+        hints.end_stage(
+            crate::afxdp::stage_profile::ProfileStage::SessionLookup,
+            sess_t0,
+            1,
+        );
         // #3779: TTL/hop-limit check BEFORE any egress side effect. The slow
         // paths (session-hit `poll_descriptor/mod.rs`, session-miss) test TTL
         // before egress accounting, but the cache-hit path used to run the
@@ -865,6 +897,7 @@ pub(super) fn stage_flow_cache_hit(
         }
         // (The fused `probe_hit` above already performed the #9991
         // keepalive + accounting for this hit.)
+        let flt_t0 = hints.start_stage();
         if cached_descriptor
             .tx_selection
             .filter_forwarding_class_fallback_pinned
@@ -954,6 +987,7 @@ pub(super) fn stage_flow_cache_hit(
             output_reject_reply_enqueued,
             now_ns,
         );
+        hints.end_stage(crate::afxdp::stage_profile::ProfileStage::Filter, flt_t0, 1);
         if cached_descriptor.tx_selection.drop || policer_action.drop {
             hints.set_trace_outcome(if cached_descriptor.tx_selection.drop {
                 super::observability::FlowCacheTraceOutcome::OutputFilterDrop

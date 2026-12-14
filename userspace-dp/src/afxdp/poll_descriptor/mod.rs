@@ -3177,7 +3177,6 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     };
                     let mut fc_trace_outcome =
                         observability::FlowCacheTraceOutcome::Unknown;
-                    let sess_t0 = obs_batch.start_stage();
                     let fc_out = stage_flow_cache_hit(
                         &mut binding.flow,
                         &mut inline_tx,
@@ -3219,7 +3218,6 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             profile_acc: obs_batch.profile_acc_mut(),
                         },
                     );
-                    obs_batch.end_stage(crate::afxdp::stage_profile::ProfileStage::SessionLookup, sess_t0, 1);
                     match fc_out {
                         FlowCacheOutcome::Consumed => {
                             obs_batch.trace_flow_cache_hit(
@@ -3684,44 +3682,53 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 let mut trace_policy: Option<(crate::afxdp::trace::TraceStageOutcome, u32, u16)> =
                     None;
                 let mut decision = if let Some(flow) = flow.as_ref() {
-                    if !owner_syn_reuse
-                        && let Some(mut resolved) =
-                            resolve_flow_session_decision_with_conntrack_and_payload_and_ack(
-                                sessions,
-                                binding.bpf_maps.session_map.handle(),
-                                crate::afxdp::session_glue::SharedSessionRefs {
-                                    sessions: worker_ctx.shared_sessions,
-                                    nat_sessions: worker_ctx.shared_nat_sessions,
-                                    forward_wire_sessions: worker_ctx.shared_forward_wire_sessions,
-                                    owner_rg_indexes: &worker_ctx.shared_owner_rg_indexes,
-                                    peer_worker_commands: worker_ctx.peer_worker_commands,
-                                    worker_commands_by_id: worker_ctx.worker_commands_by_id,
-                                    conntrack: crate::afxdp::session_glue::ConntrackFds {
-                                        v4: conntrack_v4_fd,
-                                        v6: conntrack_v6_fd,
-                                    },
-                                    tick: crate::afxdp::session_glue::Tick::from_ns(now_ns),
+                    let resolved_session = if !owner_syn_reuse {
+                        let sess_t0 = obs_batch.start_stage();
+                        let res = resolve_flow_session_decision_with_conntrack_and_payload_and_ack(
+                            sessions,
+                            binding.bpf_maps.session_map.handle(),
+                            crate::afxdp::session_glue::SharedSessionRefs {
+                                sessions: worker_ctx.shared_sessions,
+                                nat_sessions: worker_ctx.shared_nat_sessions,
+                                forward_wire_sessions: worker_ctx.shared_forward_wire_sessions,
+                                owner_rg_indexes: &worker_ctx.shared_owner_rg_indexes,
+                                peer_worker_commands: worker_ctx.peer_worker_commands,
+                                worker_commands_by_id: worker_ctx.worker_commands_by_id,
+                                conntrack: crate::afxdp::session_glue::ConntrackFds {
+                                    v4: conntrack_v4_fd,
+                                    v6: conntrack_v6_fd,
                                 },
-                                worker_ctx.forwarding,
-                                worker_ctx.ha_state,
-                                worker_ctx.dynamic_neighbors,
-                                flow,
-                                meta.protocol,
-                                meta.tcp_flags,
-                                tcp_payload_len(packet_frame, meta),
-                                meta.ingress_ifindex as i32,
-                                meta.ingress_vlan_id,
-                                fabric_ingress_for_session,
-                                fabric_link_ingress,
-                                ha_startup_grace_until_secs,
-                                worker_id,
-                                unique_unstamped_fabric_nat_match.take(),
-                                // #16042: parsed ack for the promote gate.
-                                pending_tcp_seq_note.map(|(_, ack, _, _)| ack),
-                                session_hit_fabric_adopted,
-                                session_hit_adopted_recovery,
-                            )
-                    {
+                                tick: crate::afxdp::session_glue::Tick::from_ns(now_ns),
+                            },
+                            worker_ctx.forwarding,
+                            worker_ctx.ha_state,
+                            worker_ctx.dynamic_neighbors,
+                            flow,
+                            meta.protocol,
+                            meta.tcp_flags,
+                            tcp_payload_len(packet_frame, meta),
+                            meta.ingress_ifindex as i32,
+                            meta.ingress_vlan_id,
+                            fabric_ingress_for_session,
+                            fabric_link_ingress,
+                            ha_startup_grace_until_secs,
+                            worker_id,
+                            unique_unstamped_fabric_nat_match.take(),
+                            // #16042: parsed ack for the promote gate.
+                            pending_tcp_seq_note.map(|(_, ack, _, _)| ack),
+                            session_hit_fabric_adopted,
+                            session_hit_adopted_recovery,
+                        );
+                        obs_batch.end_stage(
+                            crate::afxdp::stage_profile::ProfileStage::SessionLookup,
+                            sess_t0,
+                            1,
+                        );
+                        res
+                    } else {
+                        None
+                    };
+                    if let Some(mut resolved) = resolved_session {
                         trace_session_hit = true;
                         if resolved.metadata.policy_id != 0 || resolved.metadata.egress_zone != 0 {
                             trace_policy = Some((
@@ -5596,7 +5603,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 now_ns,
                                 worker_ctx.dynamic_neighbors,
                             ) {
-                            resolve_flow_session_decision_with_conntrack_and_payload_and_ack(
+                            let sess_t0 = obs_batch.start_stage();
+                            let adopted_res = resolve_flow_session_decision_with_conntrack_and_payload_and_ack(
                                     sessions,
                                     binding.bpf_maps.session_map.handle(),
                                     crate::afxdp::session_glue::SharedSessionRefs {
@@ -5645,7 +5653,13 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     resolved.decision.resolution.disposition,
                                     ForwardingDisposition::ForwardCandidate
                                 )
-                            })
+                            });
+                            obs_batch.end_stage(
+                                crate::afxdp::stage_profile::ProfileStage::SessionLookup,
+                                sess_t0,
+                                1,
+                            );
+                            adopted_res
                         } else {
                             None
                         };

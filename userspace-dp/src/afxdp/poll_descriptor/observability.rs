@@ -1015,4 +1015,355 @@ mod tests {
         let unk_rec = &snap.records[2];
         assert_eq!(unk_rec.verdict, TraceVerdict::Unknown);
     }
+
+    #[test]
+    fn flow_cache_hit_attributes_session_lookup_filter_and_rewrite_separately_19689() {
+        use super::super::flow_cache_hit::{
+            FlowCacheHitHints, FlowCacheOutcome, InlineTxBindings, InlineTxTarget,
+            stage_flow_cache_hit,
+        };
+        use crate::afxdp::flow_cache::{FlowCacheEntry, FlowCacheStamp, RewriteDescriptor};
+        use crate::afxdp::types::{
+            DebugPollCounters, EgressInterface, LearnedNeighborDedup, MirrorTargetMap,
+            ValidationState, WorkerBindingLookup,
+        };
+        use crate::afxdp::umem::UmemAreaHandle;
+        use crate::afxdp::worker::BindingWorker;
+        use crate::afxdp::{
+            BatchCounters, CachedTxSelectionDescriptor, ExceptionEventRing, ForwardingActiveRgs,
+            HAGroupRuntime, LocalTunnelDelivery, MAX_RG_EPOCHS, ShardedNeighborMap,
+            ShardedSharedSessions, SharedSessionOwnerRgIndexes, TelemetryContext,
+            USERSPACE_META_MAGIC, USERSPACE_META_VERSION, WorkerCommandQueues, WorkerContext,
+        };
+        use crate::xsk_ffi::xdp::XdpDesc;
+        use arc_swap::ArcSwap;
+        use std::collections::BTreeMap;
+        use std::sync::atomic::AtomicU32;
+        use std::sync::{Arc, Mutex};
+
+        let src = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 100));
+        let dst = IpAddr::V4(Ipv4Addr::new(172, 16, 50, 200));
+        let key = SessionKey {
+            addr_family: libc::AF_INET as u8,
+            protocol: 17,
+            src_ip: src,
+            dst_ip: dst,
+            src_port: 41000,
+            dst_port: 53,
+            routing_domain: 0,
+            discriminator: TunnelDiscriminator::None,
+        };
+        let flow = SessionFlow {
+            src_ip: src,
+            dst_ip: dst,
+            forward_key: key.clone(),
+        };
+
+        // Build minimal valid Ethernet + IPv4 + UDP frame.
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0x00, 0x01]);
+        frame.extend_from_slice(&[0x02, 0xbf, 0x72, 0x00, 0x01, 0x01]);
+        frame.extend_from_slice(&0x0800u16.to_be_bytes());
+        let total_len = (20 + 8 + 4) as u16;
+        let mut ip = [0u8; 20];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&total_len.to_be_bytes());
+        ip[8] = 64;
+        ip[9] = 17;
+        ip[12..16].copy_from_slice(&[10, 0, 1, 100]);
+        ip[16..20].copy_from_slice(&[172, 16, 50, 200]);
+        frame.extend_from_slice(&ip);
+        frame.extend_from_slice(&41000u16.to_be_bytes());
+        frame.extend_from_slice(&53u16.to_be_bytes());
+        frame.extend_from_slice(&12u16.to_be_bytes());
+        frame.extend_from_slice(&0u16.to_be_bytes());
+        frame.extend_from_slice(b"prof");
+
+        let meta = UserspaceDpMeta {
+            magic: USERSPACE_META_MAGIC,
+            version: USERSPACE_META_VERSION,
+            length: std::mem::size_of::<UserspaceDpMeta>() as u16,
+            l3_offset: 14,
+            l4_offset: 34,
+            addr_family: libc::AF_INET as u8,
+            protocol: 17,
+            pkt_len: frame.len() as u16,
+            ingress_ifindex: 10,
+            ..UserspaceDpMeta::default()
+        };
+
+        let mut decision = test_forward_decision(10);
+        decision.resolution.neighbor_mac = Some([0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        decision.resolution.src_mac = Some([0x02, 0xbf, 0x72, 0x00, 0x01, 0x01]);
+        decision.resolution.route_mtu = 1500;
+        let sess_meta = test_session_metadata(10, 2);
+
+        let mut forwarding = ForwardingState::default();
+        forwarding.egress.insert(
+            10,
+            EgressInterface {
+                bind_ifindex: 10,
+                vlan_id: 0,
+                mtu: 1500,
+                src_mac: [0x02, 0xbf, 0x72, 0x00, 0x01, 0x01],
+                zone_id: 2,
+                redundancy_group: 0,
+                primary_v4: Some(Ipv4Addr::new(10, 0, 1, 1)),
+                primary_v6: None,
+            },
+        );
+        let descriptor = RewriteDescriptor {
+            dst_mac: [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+            src_mac: [0x02, 0xbf, 0x72, 0x00, 0x01, 0x01],
+            fabric_redirect: false,
+            tx_vlan_id: 0,
+            ether_type: 0x0800,
+            eth_header: [0; 18],
+            eth_len: 0,
+            rewrite_src_ip: None,
+            rewrite_dst_ip: None,
+            rewrite_src_port: None,
+            rewrite_dst_port: None,
+            ip_csum_delta: 0,
+            l4_csum_delta: 0,
+            egress_ifindex: 10,
+            tx_ifindex: 10,
+            target_binding_index: Some(0),
+            input_filter_log: None,
+            input_filter_counters: crate::filter::CachedFilterCounters::default(),
+            tx_selection: CachedTxSelectionDescriptor::default(),
+            nat64: false,
+            nptv6: false,
+            apply_nat_on_fabric: false,
+            last_queue_id: None,
+        };
+
+        let mut sessions = SessionTable::new();
+        assert!(sessions.install_with_protocol_with_origin_and_source_nat(
+            key.clone(),
+            decision,
+            sess_meta.clone(),
+            SessionOrigin::ForwardFlow,
+            1_000_000_000,
+            17,
+            0,
+            None,
+        ));
+        let mut b_in = BindingWorker::new_for_mirror_test(0, 0, 10, 0);
+        b_in.flow.flow_cache.insert(FlowCacheEntry {
+            key: key.clone(),
+            ingress_ifindex: 10,
+            logical_ingress_ifindex: 10,
+            decision,
+            metadata: sess_meta,
+            descriptor,
+            stamp: FlowCacheStamp {
+                config_generation: 0,
+                fib_generation: 0,
+                owner_rg_id: 0,
+                owner_rg_epoch: 0,
+                owner_rg_lease_until: 0,
+            },
+            policy_deny: None,
+            deny_expires_at_secs: 0,
+            cluster_terminal_source_ifindex: 0,
+            cluster_terminal_stamp_owner_rg: 0,
+            observed_bytes: 0,
+            last_used_epoch: 0,
+            neighbor_mac_epoch: 0,
+            neighbor_shard: crate::afxdp::flow_cache::NEIGHBOR_SHARD_NONE,
+            fabric_established: false,
+            dest_owner_memo: Default::default(),
+            backing_install_epoch: crate::session::PROBE_ANY_INCARNATION,
+            backing_handle_hint: std::cell::Cell::new(u32::MAX),
+            backing_fwd_handle_hint: std::cell::Cell::new(u32::MAX),
+        });
+
+        let area = UmemAreaHandle::from_umem(&b_in.umem);
+        let frame_offset = 0u64;
+        unsafe {
+            area.area()
+                .slice_mut_unchecked(frame_offset as usize, frame.len())
+                .expect("umem slice")
+                .copy_from_slice(&frame);
+        }
+        let desc = XdpDesc {
+            addr: frame_offset,
+            len: frame.len() as u32,
+            options: 0,
+        };
+        let lookup = WorkerBindingLookup::from_bindings(std::slice::from_ref(&b_in));
+        let mirror_targets = MirrorTargetMap::default();
+        let ident = b_in.identity();
+        let live = Arc::clone(&b_in.live);
+        let ha_state = BTreeMap::<i32, HAGroupRuntime>::new();
+        let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
+        let shared_sessions = Arc::new(ShardedSharedSessions::new());
+        let shared_nat_sessions = Arc::new(Mutex::new(crate::afxdp::FastMap::default()));
+        let shared_forward_wire_sessions = Arc::new(Mutex::new(crate::afxdp::FastMap::default()));
+        let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
+        let ike_exchanges = Arc::new(crate::afxdp::forwarding::IkeExchangeTable::new());
+        let local_tunnel_deliveries: Arc<ArcSwap<BTreeMap<i32, LocalTunnelDelivery>>> =
+            Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
+        let recent_exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+        let last_resolution = Arc::new(Mutex::new(None));
+        let peer_worker_commands = Vec::new();
+        let worker_commands_by_id = WorkerCommandQueues::new(BTreeMap::new());
+        let pptp_control = Arc::new(crate::session::pptp_control::PptpControlInbox::default());
+        let rg_epochs: [AtomicU32; MAX_RG_EPOCHS] = std::array::from_fn(|_| AtomicU32::new(0));
+        let fresh_active_rgs = ForwardingActiveRgs::new();
+        let worker_ctx = WorkerContext {
+            ident: &ident,
+            binding_lookup: &lookup,
+            mirror_targets: &mirror_targets,
+            forwarding: &forwarding,
+            ha_state: &ha_state,
+            forwarding_active_rgs: &fresh_active_rgs,
+            dynamic_neighbors: &dynamic_neighbors,
+            pptp_control: &pptp_control,
+            neighbor_resolver: None,
+            shared_sessions: &shared_sessions,
+            shared_nat_sessions: &shared_nat_sessions,
+            shared_forward_wire_sessions: &shared_forward_wire_sessions,
+            shared_owner_rg_indexes: &shared_owner_rg_indexes,
+            ike_exchanges: &ike_exchanges,
+            slow_path: None,
+            event_stream: None,
+            local_tunnel_deliveries: &local_tunnel_deliveries,
+            recent_exceptions: &recent_exceptions,
+            last_resolution: &last_resolution,
+            peer_worker_commands: &peer_worker_commands,
+            worker_commands_by_id: &worker_commands_by_id,
+            rg_epochs: &rg_epochs,
+            cold_path_sample_mask: 0,
+        };
+
+        let obs = ObservabilityHub::new();
+        obs.arm_profile(1, 10, true, 1_000_000_000);
+        let mut acc = obs
+            .maybe_begin_profile_batch(0, 1_000_000_100)
+            .expect("begin profile batch");
+
+        let mut inline_tx = InlineTxBindings {
+            ingress: InlineTxTarget {
+                tx_pipeline: &mut b_in.tx_pipeline,
+                tx_counters: &mut b_in.tx_counters,
+            },
+            left: &mut [],
+            right: &mut [],
+        };
+        let mut mirror_sample_counter = 0u64;
+        let mut owned_packet_frame = None;
+        let mut last_learned_neighbor = LearnedNeighborDedup::default();
+        let mut dbg = DebugPollCounters::default();
+        let mut counters = BatchCounters::default();
+        let mut telemetry = TelemetryContext {
+            dbg: &mut dbg,
+            counters: &mut counters,
+        };
+        let raw_frame = area
+            .area()
+            .slice(frame_offset as usize, frame.len())
+            .expect("raw frame");
+
+        // 1. Flow-cache HIT must attribute SessionLookup, Filter, and Rewrite separately.
+        let out_hit = stage_flow_cache_hit(
+            &mut b_in.flow,
+            &mut inline_tx,
+            &mut b_in.scratch,
+            &mut mirror_sample_counter,
+            &live,
+            0,
+            0,
+            &b_in.umem,
+            desc,
+            &area,
+            raw_frame,
+            &mut owned_packet_frame,
+            meta,
+            &flow,
+            false,
+            None,
+            false,
+            false,
+            ValidationState::default(),
+            &mut sessions,
+            crate::afxdp::bpf_map::CONNTRACK_TEST_MAP_FD,
+            -1,
+            1_000_000_200,
+            1,
+            &worker_ctx,
+            &mut last_learned_neighbor,
+            &mut telemetry,
+            FlowCacheHitHints {
+                logical_ingress_ifindex: Some(10),
+                profile_acc: Some(&mut acc),
+                ..FlowCacheHitHints::default()
+            },
+        );
+        assert!(matches!(out_hit, FlowCacheOutcome::Consumed));
+
+        // 2. Flow-cache MISS (FallThrough) must NOT charge Filter or Rewrite (nor double-charge SessionLookup).
+        let mut miss_key = key.clone();
+        miss_key.src_port = 49999;
+        let miss_flow = SessionFlow {
+            src_ip: src,
+            dst_ip: dst,
+            forward_key: miss_key,
+        };
+        let out_miss = stage_flow_cache_hit(
+            &mut b_in.flow,
+            &mut inline_tx,
+            &mut b_in.scratch,
+            &mut mirror_sample_counter,
+            &live,
+            0,
+            0,
+            &b_in.umem,
+            desc,
+            &area,
+            raw_frame,
+            &mut owned_packet_frame,
+            meta,
+            &miss_flow,
+            false,
+            None,
+            false,
+            false,
+            ValidationState::default(),
+            &mut sessions,
+            crate::afxdp::bpf_map::CONNTRACK_TEST_MAP_FD,
+            -1,
+            1_000_000_300,
+            1,
+            &worker_ctx,
+            &mut last_learned_neighbor,
+            &mut telemetry,
+            FlowCacheHitHints {
+                logical_ingress_ifindex: Some(10),
+                profile_acc: Some(&mut acc),
+                ..FlowCacheHitHints::default()
+            },
+        );
+        assert!(matches!(out_miss, FlowCacheOutcome::FallThrough));
+
+        obs.flush_profile_batch(acc, 0);
+        let snap = obs.profile_snapshot(1_000_000_400);
+        let sl = snap
+            .stages
+            .iter()
+            .find(|r| r.stage == "session_lookup")
+            .unwrap();
+        let flt = snap.stages.iter().find(|r| r.stage == "filter").unwrap();
+        let rw = snap.stages.iter().find(|r| r.stage == "rewrite").unwrap();
+        assert_eq!(sl.calls, 1, "exactly 1 SessionLookup call on cache hit");
+        assert_eq!(sl.packets, 1);
+        assert_eq!(
+            flt.calls, 1,
+            "cached filter replay must be charged to Filter"
+        );
+        assert_eq!(flt.packets, 1);
+        assert_eq!(rw.calls, 1, "inline rewrite must be charged to Rewrite");
+        assert_eq!(rw.packets, 1);
+    }
 }
