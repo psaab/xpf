@@ -425,6 +425,20 @@ func (c *Controller) Reconcile(ctx context.Context, cfg *config.TailscaleConfig,
 		}
 	}
 
+	// Record remote registration ownership IMMEDIATELY after Register/UpdateRoutes
+	// succeeds (before helper claim) so a subsequent dataplane claim failure never
+	// forgets remote ownership when Stop or HA demotion runs (#19624).
+	c.mu.Lock()
+	c.registered = true
+	if needReregister {
+		c.ackedRegCfg = cloneTailscaleConfig(nextCfg)
+		c.ackedNodePub = nodePub
+		c.ackedEndpoints = append([]netip.AddrPort(nil), endpoints...)
+	}
+	c.lastAuthKeyHash = authKeyHash
+	c.advertised = advertised
+	c.mu.Unlock()
+
 	// Registration succeeded: NOW claim active AF_XDP fast path (never before auth!).
 	var dpStatus *dpuserspace.TailscaleStatusWire
 	if dp != nil {
@@ -438,15 +452,7 @@ func (c *Controller) Reconcile(ctx context.Context, cfg *config.TailscaleConfig,
 	}
 
 	c.mu.Lock()
-	c.registered = true
 	c.dataplaneActive = dp != nil
-	if needReregister {
-		c.ackedRegCfg = cloneTailscaleConfig(nextCfg)
-		c.ackedNodePub = nodePub
-		c.ackedEndpoints = append([]netip.AddrPort(nil), endpoints...)
-	}
-	c.lastAuthKeyHash = authKeyHash
-	c.advertised = advertised
 	if dpStatus != nil {
 		c.lastDPStatus = dpStatus
 	}

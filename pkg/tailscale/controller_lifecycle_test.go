@@ -13,7 +13,77 @@ import (
 	"testing"
 
 	"github.com/psaab/xpf/pkg/config"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 )
+
+type failingClaimDataplane struct {
+	fakeDataplane
+	failClaim atomic.Bool
+}
+
+func (f *failingClaimDataplane) TailscaleClaim(req dpuserspace.TailscaleClaimRequest) (*dpuserspace.TailscaleStatusWire, error) {
+	if !req.Release && f.failClaim.Load() {
+		return nil, errors.New("userspace dataplane helper not running")
+	}
+	return f.fakeDataplane.TailscaleClaim(req)
+}
+
+func TestRegisterSuccessThenClaimFailureStillDeregistersOnStop19624(t *testing.T) {
+	ctx := context.Background()
+	srv := NewLocalControlServer("")
+	defer srv.Close()
+
+	// Observer peer to inspect coordinator map.
+	_, obsPub, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	obsClient := NewHTTPControlClient(srv.URL())
+	if _, err := obsClient.Register(ctx, RegisterRequest{
+		Hostname:     "observer",
+		PublicKeyHex: obsPub.Hex(),
+		Ephemeral:    true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	dp := &failingClaimDataplane{}
+	dp.failClaim.Store(true)
+	ctrl := NewController(WithDataplane(dp))
+
+	cfg := &config.TailscaleConfig{
+		Interface:       "ts0",
+		Hostname:        "ephemeral-claim-fail",
+		LoginServer:     srv.URL(),
+		Ephemeral:       true,
+		AdvertiseRoutes: []string{"10.88.0.0/24"},
+		ListenPort:      41641,
+	}
+	if err := ctrl.Reconcile(ctx, cfg, true); err == nil {
+		t.Fatal("expected Reconcile to return helper claim error")
+	}
+
+	// Coordinator accepted registration before helper claim failed.
+	mBefore, err := obsClient.FetchMap(ctx, obsPub.Hex())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mBefore.Peers) != 1 {
+		t.Fatalf("expected ephemeral node registered on coordinator before Stop, got %+v", mBefore.Peers)
+	}
+
+	// Remove service before helper recovers: Stop MUST deregister the ephemeral node!
+	if err := ctrl.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	mAfter, err := obsClient.FetchMap(ctx, obsPub.Hex())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mAfter.Peers) != 0 {
+		t.Fatalf("ephemeral node leaked on coordinator after Stop following claim failure: %+v", mAfter.Peers)
+	}
+}
 
 type faultControlClient struct {
 	inner             ControlClient
