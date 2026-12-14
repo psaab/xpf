@@ -196,10 +196,11 @@ func (s *Server) authorizeRESTConfigRead(r *http.Request, cfg *config.Config, p 
 			}
 			return snaps, config.AuthorizeConfigShowCompareAtTree(priceCfg, class, cap.Slot, cap.Other)
 		}
-		scfg, active, candidate, _ := s.store.CompareSnapshot()
+		scfg, active, candidate, nid, _ := s.store.CompareSnapshotWithNode()
 		if scfg != nil {
 			priceCfg = scfg
 		}
+		snaps.NodeID = nid
 		snaps.Primary, snaps.Other = active, candidate
 		snaps.Renders = candidate != nil
 		return snaps, config.AuthorizeConfigShowCompareAtTree(priceCfg, class, active, candidate)
@@ -308,10 +309,11 @@ func (s *Server) authorizeRESTConfigDiffPost(r *http.Request, cfg *config.Config
 		}
 		return snaps, config.AuthorizeConfigShowCompareAtTree(priceCfg, class, cap.Slot, cap.Other)
 	}
-	scfg, active, candidate, _ := s.store.CompareSnapshot()
+	scfg, active, candidate, nid, _ := s.store.CompareSnapshotWithNode()
 	if scfg != nil {
 		priceCfg = scfg
 	}
+	snaps.NodeID = nid
 	snaps.Primary, snaps.Other = active, candidate
 	snaps.Renders = candidate != nil
 	return snaps, config.AuthorizeConfigShowCompareAtTree(priceCfg, class, active, candidate)

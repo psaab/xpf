@@ -121,6 +121,7 @@ func (s *Server) configDiffGetHandler(w http.ResponseWriter, r *http.Request) {
 
 	var base, target *config.ConfigTree
 	var diffText string
+	nodeID := -1
 
 	if snaps, has := restConfigReadSnapshotsFrom(r); has && snaps.Present {
 		if snaps.SlotErr != nil {
@@ -132,10 +133,12 @@ func (s *Server) configDiffGetHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		base, target = snaps.Primary, snaps.Other
+		nodeID = snaps.NodeID
 		if snaps.Renders {
 			diffText = configstore.RenderCompareRedacted(base, target, nil, true)
 		}
 	} else {
+		nodeID = s.store.NodeID()
 		if rollbackN > 0 {
 			var err error
 			diffText, err = s.store.ShowCompareRollbackRedacted(rollbackN)
@@ -158,7 +161,7 @@ func (s *Server) configDiffGetHandler(w http.ResponseWriter, r *http.Request) {
 	if checkIfNoneMatch(w, r, etag) {
 		return
 	}
-	plan := config.PlanConfigImpact(base, target)
+	plan := config.PlanConfigImpactForNode(base, target, nodeID)
 	writeOK(w, ConfigDiffResponse{
 		Diff:   diffText,
 		Impact: plan,
@@ -182,6 +185,7 @@ func (s *Server) configDiffPostHandler(w http.ResponseWriter, r *http.Request) {
 
 	var base, target *config.ConfigTree
 	var diffText string
+	nodeID := s.store.NodeID()
 	snaps, hasSnaps := restConfigReadSnapshotsFrom(r)
 	if req.Candidate != "" {
 		if len(req.Candidate) > configstore.MaxConfigSize {
@@ -190,6 +194,7 @@ func (s *Server) configDiffPostHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		if hasSnaps && snaps.Present && snaps.Other != nil {
 			base, target = snaps.Primary, snaps.Other
+			nodeID = snaps.NodeID
 		} else {
 			parsed, errs := config.NewParser(req.Candidate).Parse()
 			if len(errs) > 0 {
@@ -218,6 +223,7 @@ func (s *Server) configDiffPostHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		base, target = snaps.Primary, snaps.Other
+		nodeID = snaps.NodeID
 		if snaps.Renders {
 			diffText = configstore.RenderCompareRedacted(base, target, nil, true)
 		}
@@ -238,7 +244,7 @@ func (s *Server) configDiffPostHandler(w http.ResponseWriter, r *http.Request) {
 		target = base
 	}
 	etag := configstore.ConfigTreeETagDiff(base, target)
-	plan := config.PlanConfigImpact(base, target)
+	plan := config.PlanConfigImpactForNode(base, target, nodeID)
 	setConfigETag(w, etag)
 	writeOK(w, ConfigDiffResponse{
 		Diff:   diffText,

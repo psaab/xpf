@@ -201,10 +201,11 @@ func (s *Server) authorizeRPCConfigReadWithContext(ctx context.Context, cfg *con
 				}
 				return snaps, config.AuthorizeConfigShowCompareAtTree(priceCfg, class, cap.Slot, cap.Other)
 			}
-			scfg, active, candidate, _ := s.store.CompareSnapshot()
+			scfg, active, candidate, nid, _ := s.store.CompareSnapshotWithNode()
 			if scfg != nil {
 				priceCfg = scfg
 			}
+			snaps.NodeID = nid
 			snaps.Primary, snaps.Other = active, candidate
 			return snaps, config.AuthorizeConfigShowCompareAtTree(priceCfg, class, active, candidate)
 		}
@@ -225,10 +226,11 @@ func (s *Server) authorizeRPCConfigReadWithContext(ctx context.Context, cfg *con
 					return snaps, grpcConfigReadSlotError{err: cap.Err}
 				}
 			} else {
-				scfg, active, candidate, _ := s.store.CompareSnapshot()
+				scfg, active, candidate, nid, _ := s.store.CompareSnapshotWithNode()
 				if scfg != nil {
 					priceCfg = scfg
 				}
+				snaps.NodeID = nid
 				trees = []*config.ConfigTree{active, candidate}
 				snaps.Primary, snaps.Other = active, candidate
 			}

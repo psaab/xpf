@@ -120,13 +120,21 @@ var dataplaneSystemAttrs = map[string]bool{
 }
 
 // PlanConfigImpact computes a deterministic, classified restart-impact plan
-// comparing oldTree (active) to newTree (candidate). Inactive nodes are
-// stripped before comparison so inactive-only comments do not trigger false
-// restarts, while toggling `inactive:` on an active stanza is observed as an
-// add or delete of that effective subtree.
+// comparing oldTree (active) to newTree (candidate) using generic standalone
+// group expansion (nodeID < 0). Inactive nodes are stripped before comparison
+// so inactive-only comments do not trigger false restarts, while toggling
+// `inactive:` on an active stanza is observed as an add or delete of that
+// effective subtree.
 func PlanConfigImpact(oldTree, newTree *ConfigTree) *ImpactPlan {
-	oldEff, oldErr := effectiveTreeForImpact(oldTree)
-	newEff, newErr := effectiveTreeForImpact(newTree)
+	return PlanConfigImpactForNode(oldTree, newTree, -1)
+}
+
+// PlanConfigImpactForNode computes a restart-impact plan expanding `${node}`
+// group references for the specified cluster member (`nodeID >= 0`) or using
+// the generic standalone fallback when `nodeID < 0` (#19606).
+func PlanConfigImpactForNode(oldTree, newTree *ConfigTree, nodeID int) *ImpactPlan {
+	oldEff, oldErr := effectiveTreeForImpactForNode(oldTree, nodeID)
+	newEff, newErr := effectiveTreeForImpactForNode(newTree, nodeID)
 	plan := planConfigImpactEffective(oldEff, newEff)
 	plan.Warnings = appendExpansionWarningsForImpact(oldTree == newTree, oldErr, newErr)
 	return plan
@@ -137,11 +145,18 @@ func PlanConfigImpact(oldTree, newTree *ConfigTree) *ImpactPlan {
 // inspect or disclose deltas outside path (#19589). An empty path is equivalent
 // to PlanConfigImpact.
 func PlanConfigImpactAtPath(oldTree, newTree *ConfigTree, path []string) *ImpactPlan {
+	return PlanConfigImpactAtPathForNode(oldTree, newTree, path, -1)
+}
+
+// PlanConfigImpactAtPathForNode expands both trees for nodeID before narrowing
+// to path so inherited changes from `${node}` groups under path are evaluated
+// for the actual cluster member (#19606).
+func PlanConfigImpactAtPathForNode(oldTree, newTree *ConfigTree, path []string, nodeID int) *ImpactPlan {
 	if len(path) == 0 {
-		return PlanConfigImpact(oldTree, newTree)
+		return PlanConfigImpactForNode(oldTree, newTree, nodeID)
 	}
-	oldEff, oldErr := effectiveTreeForImpact(oldTree)
-	newEff, newErr := effectiveTreeForImpact(newTree)
+	oldEff, oldErr := effectiveTreeForImpactForNode(oldTree, nodeID)
+	newEff, newErr := effectiveTreeForImpactForNode(newTree, nodeID)
 	oldScoped := wrapScopedSelectionForImpact(selectScoped(oldEff, path, scopedCleartext))
 	newScoped := wrapScopedSelectionForImpact(selectScoped(newEff, path, scopedCleartext))
 	plan := planConfigImpactEffective(oldScoped, newScoped)
@@ -374,7 +389,7 @@ func RenderImpactPlan(plan *ImpactPlan) string {
 	return b.String()
 }
 
-func effectiveTreeForImpact(t *ConfigTree) (*ConfigTree, error) {
+func effectiveTreeForImpactForNode(t *ConfigTree, nodeID int) (*ConfigTree, error) {
 	if t == nil {
 		return &ConfigTree{}, nil
 	}
@@ -384,10 +399,18 @@ func effectiveTreeForImpact(t *ConfigTree) (*ConfigTree, error) {
 	eff := t.cloneForExpansion()
 	expanded := eff.Clone()
 	var expandErr error
-	if _, err := expanded.ExpandGroupsNodeFallback15031(false); err == nil {
-		eff = expanded
+	if nodeID >= 0 {
+		if err := expanded.ExpandGroupsWithVars(map[string]string{"node": fmt.Sprintf("node%d", nodeID)}); err == nil {
+			eff = expanded
+		} else {
+			expandErr = err
+		}
 	} else {
-		expandErr = err
+		if _, err := expanded.ExpandGroupsNodeFallback15031(false); err == nil {
+			eff = expanded
+		} else {
+			expandErr = err
+		}
 	}
 	stripAnnotationsForImpact(eff.Children)
 	return eff, expandErr

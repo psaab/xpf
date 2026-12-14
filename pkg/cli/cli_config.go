@@ -333,14 +333,14 @@ func (c *CLI) handleCommit(args []string) error {
 		}
 		printConfigWarnings(compiled.Warnings)
 		if showImpact {
-			scfg, activeTree, candTree, _ := c.store.CompareSnapshot()
+			scfg, activeTree, candTree, nodeID, _ := c.store.CompareSnapshotWithNode()
 			if c.UserClass() != "" {
 				if err := config.AuthorizeConfigShowCompareAtTree(scfg, c.UserClass(), activeTree, candTree); err != nil {
 					return err
 				}
 			}
 			if candTree != nil {
-				fmt.Print(config.RenderImpactPlan(config.PlanConfigImpact(activeTree, candTree)))
+				fmt.Print(config.RenderImpactPlan(config.PlanConfigImpactForNode(activeTree, candTree, nodeID)))
 			}
 		}
 		fmt.Println("configuration check succeeds")
@@ -589,17 +589,18 @@ func (c *CLI) handleConfigShow(args []string) error {
 			}
 			if len(pipeRest) == 2 && pipeRest[1] == "impact" {
 				var activeTree, candTree *config.ConfigTree
+				nodeID := c.store.NodeID()
 				if c.snapshotsCaptured15995() {
 					activeTree = c.renderSnapshot15995("active")
 					candTree = c.renderSnapshot15995("candidate")
 				} else {
-					activeTree, candTree = c.store.CompareTrees()
+					_, activeTree, candTree, nodeID, _ = c.store.CompareSnapshotWithNode()
 				}
 				if candTree == nil {
 					fmt.Print("No candidate configuration (not in configuration mode)\n")
 					return nil
 				}
-				fmt.Print(config.RenderImpactPlan(config.PlanConfigImpactAtPath(activeTree, candTree, comparePath)))
+				fmt.Print(config.RenderImpactPlan(config.PlanConfigImpactAtPathForNode(activeTree, candTree, comparePath, nodeID)))
 				return nil
 			}
 			if len(pipeRest) == 3 && pipeRest[1] == "rollback" {

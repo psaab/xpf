@@ -157,6 +157,14 @@ func (s *Store) ShowConfigSnapshot(target string) (*config.Config, *config.Confi
 // CompareSnapshot is ShowConfigSnapshot for a candidate compare: the
 // compiled policy plus deep copies of both arms under one lock.
 func (s *Store) CompareSnapshot() (*config.Config, *config.ConfigTree, *config.ConfigTree, uint64) {
+	cfg, active, candidate, _, gen := s.CompareSnapshotWithNode()
+	return cfg, active, candidate, gen
+}
+
+// CompareSnapshotWithNode atomically captures the compiled policy, deep copies
+// of active and candidate trees, the store's cluster node ID, and the active
+// publication generation under one read lock (#19606).
+func (s *Store) CompareSnapshotWithNode() (*config.Config, *config.ConfigTree, *config.ConfigTree, int, uint64) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var gen uint64
@@ -170,7 +178,7 @@ func (s *Store) CompareSnapshot() (*config.Config, *config.ConfigTree, *config.C
 	if s.candidate != nil {
 		candidate = s.candidate.Clone()
 	}
-	return s.compiled, active, candidate, gen
+	return s.compiled, active, candidate, s.nodeID, gen
 }
 
 // RollbackCapture is one atomic rollback read capture: the compiled
