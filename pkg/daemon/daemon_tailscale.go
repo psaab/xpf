@@ -35,7 +35,8 @@ type tailscaleHAWorker struct {
 	wg     sync.WaitGroup
 }
 
-func (d *Daemon) getOrCreateTailscaleHAWorker() *tailscaleHAWorker {
+// Caller holds d.tailscaleMu.
+func (d *Daemon) getOrCreateTailscaleHAWorkerLocked() *tailscaleHAWorker {
 	if existing, ok := tailscaleHAWorkers.Load(d); ok {
 		return existing.(*tailscaleHAWorker)
 	}
@@ -48,13 +49,23 @@ func (d *Daemon) getOrCreateTailscaleHAWorker() *tailscaleHAWorker {
 	return actual.(*tailscaleHAWorker)
 }
 
-func (d *Daemon) cancelAndWaitTailscaleHAWorker(maxBudget time.Duration) {
+// detachAndCancelTailscaleHAWorkerLocked removes and cancels any active HA
+// reconcile worker for d under d.tailscaleMu so no concurrent
+// scheduleTailscaleHAReconcile can Add(1) or re-insert an entry after stop.
+func (d *Daemon) detachAndCancelTailscaleHAWorkerLocked() *tailscaleHAWorker {
 	existing, ok := tailscaleHAWorkers.LoadAndDelete(d)
 	if !ok {
-		return
+		return nil
 	}
 	w := existing.(*tailscaleHAWorker)
 	w.cancel()
+	return w
+}
+
+func waitTailscaleHAWorker(w *tailscaleHAWorker, maxBudget time.Duration) {
+	if w == nil {
+		return
+	}
 	done := make(chan struct{})
 	go func() {
 		w.wg.Wait()
@@ -210,17 +221,21 @@ func (d *Daemon) scheduleTailscaleHAReconcile() {
 		return
 	}
 	d.tailscaleMu.Lock()
-	stopped := d.tailscaleStopped
-	d.tailscaleMu.Unlock()
-	if stopped {
+	if d.tailscaleStopped {
+		d.tailscaleMu.Unlock()
 		return
 	}
 	d.tailscaleHAPending.Store(true)
 	if !d.tailscaleHARunning.CompareAndSwap(false, true) {
+		d.tailscaleMu.Unlock()
 		return
 	}
-	w := d.getOrCreateTailscaleHAWorker()
+	// Hold d.tailscaleMu across worker creation and wg.Add(1) so stopTailscale's
+	// LoadAndDelete + cancel + wg.Wait() is strictly linearized with Add(1)
+	// and can never panic on WaitGroup Add/Wait race or leak a post-stop entry.
+	w := d.getOrCreateTailscaleHAWorkerLocked()
 	w.wg.Add(1)
+	d.tailscaleMu.Unlock()
 	go func() {
 		defer w.wg.Done()
 		for {
@@ -274,9 +289,10 @@ func (d *Daemon) stopTailscale(maxBudget time.Duration) {
 	}
 	d.tailscaleMu.Lock()
 	d.tailscaleStopped = true
+	haWorker := d.detachAndCancelTailscaleHAWorkerLocked()
 	d.tailscaleMu.Unlock()
 
-	d.cancelAndWaitTailscaleHAWorker(maxBudget)
+	waitTailscaleHAWorker(haWorker, maxBudget)
 
 	d.tailscaleOpMu.Lock()
 	defer d.tailscaleOpMu.Unlock()

@@ -942,3 +942,36 @@ func (c *countingDrainDP) TailscaleDrainPunt(max uint32) ([]dpuserspace.Tailscal
 	c.calls.Add(1)
 	return c.daemonTestTailscaleDP.TailscaleDrainPunt(max)
 }
+
+func TestDaemonTailscaleScheduleHAReconcileStopNoRaceOrLeak(t *testing.T) {
+	for iter := 0; iter < 64; iter++ {
+		d := &Daemon{}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for g := 0; g < 6; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for i := 0; i < 16; i++ {
+					d.scheduleTailscaleHAReconcile()
+				}
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			d.stopTailscale(200 * time.Millisecond)
+		}()
+		close(start)
+		wg.Wait()
+
+		// Calling scheduleTailscaleHAReconcile after stopTailscale must be a no-op
+		// and must never insert a new worker entry into tailscaleHAWorkers.
+		d.scheduleTailscaleHAReconcile()
+		if _, leaked := tailscaleHAWorkers.Load(d); leaked {
+			t.Fatalf("iter %d: tailscaleHAWorkers leaked an entry after stopTailscale", iter)
+		}
+	}
+}
