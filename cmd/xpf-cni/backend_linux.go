@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -38,6 +39,11 @@ type ipamState struct {
 	Allocations map[string]string `json:"allocations"`
 }
 
+func ipamStateFilename(network string) string {
+	sum := sha256.Sum256([]byte(network))
+	return sanitizeName(network) + "-" + hex.EncodeToString(sum[:6]) + ".json"
+}
+
 func (b *LinuxBackend) withIPAMLock(conf *NetConf, fn func(statePath string) error) error {
 	dataDir := conf.IPAM.DataDir
 	if dataDir == "" {
@@ -46,7 +52,7 @@ func (b *LinuxBackend) withIPAMLock(conf *NetConf, fn func(statePath string) err
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return err
 	}
-	statePath := filepath.Join(dataDir, sanitizeName(conf.Name)+".json")
+	statePath := filepath.Join(dataDir, ipamStateFilename(conf.Name))
 	lockPath := statePath + ".lock"
 	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW, 0o600)
 	if err != nil {
@@ -60,38 +66,45 @@ func (b *LinuxBackend) withIPAMLock(conf *NetConf, fn func(statePath string) err
 	return fn(statePath)
 }
 
-func (b *LinuxBackend) AllocateIP(conf *NetConf, args CmdArgs) (netip.Prefix, error) {
+func (b *LinuxBackend) AllocateIP(conf *NetConf, args CmdArgs) (netip.Prefix, bool, error) {
 	if conf.IPAM.StaticIP != "" {
 		pfx, err := netip.ParsePrefix(conf.IPAM.StaticIP)
 		if err != nil {
-			return netip.Prefix{}, fmt.Errorf("parse static ip %q: %w", conf.IPAM.StaticIP, err)
+			return netip.Prefix{}, false, fmt.Errorf("parse static ip %q: %w", conf.IPAM.StaticIP, err)
 		}
-		addr := pfx.Addr().Unmap()
+		pfx = normalizePrefix(pfx)
 		if conf.Gateway != "" {
-			gwAddr, err := effectiveGateway(conf, addr)
+			gwAddr, err := effectiveGateway(conf, pfx.Addr())
 			if err != nil {
-				return netip.Prefix{}, err
+				return netip.Prefix{}, false, err
 			}
-			if addr == gwAddr {
-				return netip.Prefix{}, fmt.Errorf("static ip %s conflicts with configured gateway %s", addr, gwAddr)
+			if pfx.Addr().Is6() != gwAddr.Is6() {
+				return netip.Prefix{}, false, fmt.Errorf("static ip %s and gateway %s address family mismatch", pfx.Addr(), gwAddr)
+			}
+			if pfx.Addr() == gwAddr {
+				return netip.Prefix{}, false, fmt.Errorf("static ip %s conflicts with configured gateway %s", pfx.Addr(), gwAddr)
 			}
 		}
-		return netip.PrefixFrom(addr, pfx.Bits()), nil
+		return pfx, false, nil
 	}
 	ranges, err := parseIPAMRanges(conf.IPAM)
 	if err != nil {
-		return netip.Prefix{}, err
+		return netip.Prefix{}, false, err
 	}
 	rangeGWs := make([]netip.Addr, len(ranges))
 	for i, r := range ranges {
 		gwAddr, err := rangeEffectiveGateway(conf, r)
 		if err != nil {
-			return netip.Prefix{}, err
+			return netip.Prefix{}, false, err
+		}
+		if gwAddr.IsValid() && r.Subnet.Addr().Is6() != gwAddr.Is6() {
+			return netip.Prefix{}, false, fmt.Errorf("ipam range %d subnet %s and effective gateway %s address family mismatch", i, r.Subnet, gwAddr)
 		}
 		rangeGWs[i] = gwAddr
 	}
 	leaseKey := AttachmentKey(args.ContainerID, args.IfName)
 	var assigned netip.Prefix
+	preExisting := false
 	err = b.withIPAMLock(conf, func(statePath string) error {
 		st, err := loadIPAMStateStrict(statePath)
 		if err != nil {
@@ -99,7 +112,8 @@ func (b *LinuxBackend) AllocateIP(conf *NetConf, args CmdArgs) (netip.Prefix, er
 		}
 		if existing, ok := st.Allocations[leaseKey]; ok {
 			if pfx, err := netip.ParsePrefix(existing); err == nil {
-				assigned = pfx
+				assigned = normalizePrefix(pfx)
+				preExisting = true
 				return nil
 			}
 		}
@@ -130,7 +144,7 @@ func (b *LinuxBackend) AllocateIP(conf *NetConf, args CmdArgs) (netip.Prefix, er
 		}
 		return fmt.Errorf("ipam ranges exhausted (%d configured)", len(ranges))
 	})
-	return assigned, err
+	return assigned, preExisting, err
 }
 
 func (b *LinuxBackend) ReleaseIP(conf *NetConf, args CmdArgs) error {
@@ -164,11 +178,27 @@ func isIPv4Broadcast(subnet netip.Prefix, addr netip.Addr) bool {
 	return val == bcast
 }
 
+func isLinkNotFound(err error) bool {
+	var notFound netlink.LinkNotFoundError
+	return errors.As(err, &notFound) || errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENODEV)
+}
+
+func deleteLinkConfirmAbsent(name string) error {
+	l, err := netlink.LinkByName(name)
+	if err != nil {
+		if isLinkNotFound(err) {
+			return nil
+		}
+		return errors.Join(errHostLinkRetained, fmt.Errorf("lookup link %q for rollback: %w", name, err))
+	}
+	if err := netlink.LinkDel(l); err != nil && !isLinkNotFound(err) {
+		return errors.Join(errHostLinkRetained, fmt.Errorf("rollback link %q: %w", name, err))
+	}
+	return nil
+}
+
 func (b *LinuxBackend) WirePod(conf *NetConf, args CmdArgs, podIP netip.Prefix) (PodWireResult, error) {
 	hostIf := HostIfName(conf.Name, args.ContainerID, args.IfName)
-	if conf.Mode == "memif" {
-		return wireMemifPod(conf, hostIf)
-	}
 	gwAddr, err := effectiveGateway(conf, podIP.Addr())
 	if err != nil {
 		return PodWireResult{}, err
@@ -179,15 +209,16 @@ func (b *LinuxBackend) WirePod(conf *NetConf, args CmdArgs, podIP netip.Prefix) 
 	if podIP.Addr().Unmap() == gwAddr.Unmap() {
 		return PodWireResult{}, fmt.Errorf("pod IP %s conflicts with configured gateway %s", podIP.Addr().Unmap(), gwAddr.Unmap())
 	}
+	if conf.Mode == "memif" {
+		return wireMemifPod(conf, hostIf)
+	}
 	hostMAC, podMAC, err := wireVethInPodNS(conf, args, hostIf, podIP, gwAddr)
 	if err != nil {
 		return PodWireResult{}, err
 	}
 	if err := configureHostVeth(hostIf); err != nil {
-		if hl, lerr := netlink.LinkByName(hostIf); lerr == nil {
-			if delErr := netlink.LinkDel(hl); delErr != nil {
-				return PodWireResult{}, errors.Join(err, errHostLinkRetained, fmt.Errorf("rollback host veth %q: %w", hostIf, delErr))
-			}
+		if rbErr := deleteLinkConfirmAbsent(hostIf); rbErr != nil {
+			return PodWireResult{}, errors.Join(err, rbErr)
 		}
 		return PodWireResult{}, err
 	}
@@ -232,32 +263,46 @@ func wireVethInPodNS(conf *NetConf, args CmdArgs, hostIf string, podIP netip.Pre
 	la.MTU = conf.MTU
 	veth := &netlink.Veth{LinkAttrs: la, PeerName: hostIf}
 	if err := netlink.LinkAdd(veth); err != nil {
-		return "", "", fmt.Errorf("create veth %s/%s: %w", args.IfName, hostIf, err)
-	}
-	rollbackPodVeth := func() {
-		if pl, err := netlink.LinkByName(args.IfName); err == nil {
-			_ = netlink.LinkDel(pl)
+		if errors.Is(err, unix.EEXIST) || os.IsExist(err) {
+			return "", "", errors.Join(errHostLinkRetained, fmt.Errorf("create veth %s/%s: %w", args.IfName, hostIf, err))
 		}
+		return "", "", fmt.Errorf("create veth %s/%s: %w", args.IfName, hostIf, err)
 	}
 
 	hostLink, err := netlink.LinkByName(hostIf)
 	if err != nil {
-		rollbackPodVeth()
+		if rbErr := deleteLinkConfirmAbsent(args.IfName); rbErr != nil {
+			return "", "", errors.Join(err, rbErr)
+		}
 		return "", "", err
 	}
 	hostMAC := hostLink.Attrs().HardwareAddr.String()
 	if err := netlink.LinkSetNsFd(hostLink, int(origNS)); err != nil {
-		rollbackPodVeth()
+		if rbErr := deleteLinkConfirmAbsent(args.IfName); rbErr != nil {
+			return "", "", errors.Join(fmt.Errorf("move host veth to host netns: %w", err), rbErr)
+		}
 		return "", "", fmt.Errorf("move host veth to host netns: %w", err)
 	}
 
 	podLink, err := netlink.LinkByName(args.IfName)
 	if err != nil {
+		if rbErr := deleteLinkConfirmAbsent(args.IfName); rbErr != nil {
+			return "", "", errors.Join(err, rbErr)
+		}
+		// Host peer was already moved to origNS; confirm its removal there too.
+		if setErr := netns.Set(origNS); setErr != nil {
+			return "", "", errors.Join(err, errHostLinkRetained, fmt.Errorf("return to host netns for rollback: %w", setErr))
+		}
+		if rbErr := deleteLinkConfirmAbsent(hostIf); rbErr != nil {
+			return "", "", errors.Join(err, rbErr)
+		}
 		return "", "", err
 	}
 	podMAC := podLink.Attrs().HardwareAddr.String()
 	if err := configurePodLink(podLink, podIP, gwAddr); err != nil {
-		_ = netlink.LinkDel(podLink)
+		if delErr := netlink.LinkDel(podLink); delErr != nil && !isLinkNotFound(delErr) {
+			return "", "", errors.Join(err, errHostLinkRetained, fmt.Errorf("rollback pod veth %q: %w", args.IfName, delErr))
+		}
 		return "", "", err
 	}
 	return hostMAC, podMAC, nil
@@ -443,7 +488,8 @@ func (b *LinuxBackend) CheckPod(conf *NetConf, args CmdArgs) error {
 		return nil
 	}
 	var lease *netip.Prefix
-	if conf.PrevResult == nil {
+	hasFileIPAM := conf.IPAM.StaticIP == "" && (conf.IPAM.Subnet != "" || len(conf.IPAM.Ranges) > 0)
+	if conf.PrevResult == nil || hasFileIPAM {
 		var err error
 		lease, err = b.lookupLease(conf, args)
 		if err != nil {
@@ -454,8 +500,20 @@ func (b *LinuxBackend) CheckPod(conf *NetConf, args CmdArgs) error {
 	if err != nil {
 		return err
 	}
-	if _, err := netlink.LinkByName(hostIf); err != nil {
+	if hasFileIPAM {
+		if lease == nil || !lease.IsValid() {
+			return fmt.Errorf("retained IPAM lease missing for attachment %s/%s", args.ContainerID, args.IfName)
+		}
+		if lease.Addr().Unmap() != want.PodIP.Addr().Unmap() {
+			return fmt.Errorf("retained IPAM lease %s disagrees with expected pod IP %s", lease.Addr().Unmap(), want.PodIP.Addr().Unmap())
+		}
+	}
+	hl, err := netlink.LinkByName(hostIf)
+	if err != nil {
 		return fmt.Errorf("host veth %q missing: %w", hostIf, err)
+	}
+	if hl.Attrs().Flags&net.FlagUp == 0 {
+		return fmt.Errorf("host veth %q is not UP", hostIf)
 	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -508,13 +566,15 @@ func (b *LinuxBackend) TeardownPod(conf *NetConf, args CmdArgs) error {
 	}
 	l, err := netlink.LinkByName(hostIf)
 	if err != nil {
-		var notFound netlink.LinkNotFoundError
-		if errors.As(err, &notFound) {
+		if isLinkNotFound(err) {
 			return nil
 		}
 		return err
 	}
-	return netlink.LinkDel(l)
+	if err := netlink.LinkDel(l); err != nil && !isLinkNotFound(err) {
+		return err
+	}
+	return nil
 }
 
 type attachPortRequest struct {

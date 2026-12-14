@@ -134,7 +134,7 @@ type PodWireResult struct {
 
 // Backend abstracts Linux netns/netlink/memif/IPAM/xpfd operations.
 type Backend interface {
-	AllocateIP(conf *NetConf, args CmdArgs) (netip.Prefix, error)
+	AllocateIP(conf *NetConf, args CmdArgs) (podIP netip.Prefix, preExisting bool, err error)
 	ReleaseIP(conf *NetConf, args CmdArgs) error
 	WirePod(conf *NetConf, args CmdArgs, podIP netip.Prefix) (PodWireResult, error)
 	CheckPod(conf *NetConf, args CmdArgs) error
@@ -216,6 +216,25 @@ type parsedIPAMRange struct {
 	Gateway netip.Addr
 }
 
+// normalizePrefix unmaps IPv4-mapped IPv6 prefixes (adjusting prefix length by
+// subtracting 96) so netip.PrefixFrom never yields a zero invalid prefix.
+func normalizePrefix(pfx netip.Prefix) netip.Prefix {
+	if !pfx.IsValid() {
+		return pfx
+	}
+	addr := pfx.Addr()
+	bits := pfx.Bits()
+	if addr.Is4In6() {
+		addr = addr.Unmap()
+		if bits >= 96 {
+			bits -= 96
+		} else {
+			bits = 0
+		}
+	}
+	return netip.PrefixFrom(addr, bits)
+}
+
 func validateIPAMType(ipamType string) error {
 	switch ipamType {
 	case "", "host-local", "static", "xpf-ipam":
@@ -248,7 +267,7 @@ func parseIPAMRanges(cfg IPAMConfig) ([]parsedIPAMRange, error) {
 			if err != nil {
 				return nil, fmt.Errorf("parse ipam.ranges[0][%d].subnet %q: %w", i, r.Subnet, err)
 			}
-			pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()).Masked()
+			pfx = normalizePrefix(pfx).Masked()
 			var gw netip.Addr
 			if r.Gateway != "" {
 				gw, err = netip.ParseAddr(r.Gateway)
@@ -271,7 +290,7 @@ func parseIPAMRanges(cfg IPAMConfig) ([]parsedIPAMRange, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse ipam subnet %q: %w", cfg.Subnet, err)
 	}
-	pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()).Masked()
+	pfx = normalizePrefix(pfx).Masked()
 	return []parsedIPAMRange{{Subnet: pfx}}, nil
 }
 
@@ -287,18 +306,34 @@ func validateIPAMConfig(conf *NetConf) error {
 		if err != nil {
 			return fmt.Errorf("parse static ip %q: %w", conf.IPAM.StaticIP, err)
 		}
+		pfx = normalizePrefix(pfx)
 		gwAddr, err := effectiveGateway(conf, pfx.Addr())
 		if err != nil {
 			return err
 		}
-		if pfx.Addr().Unmap() == gwAddr {
-			return fmt.Errorf("static ip %s conflicts with configured gateway %s", pfx.Addr().Unmap(), gwAddr)
+		if pfx.Addr().Is6() != gwAddr.Is6() {
+			return fmt.Errorf("static ip %s and gateway %s address family mismatch", pfx.Addr(), gwAddr)
+		}
+		if pfx.Addr() == gwAddr {
+			return fmt.Errorf("static ip %s conflicts with configured gateway %s", pfx.Addr(), gwAddr)
 		}
 		return nil
 	}
 	if conf.IPAM.Subnet != "" || len(conf.IPAM.Ranges) > 0 {
-		_, err := parseIPAMRanges(conf.IPAM)
-		return err
+		ranges, err := parseIPAMRanges(conf.IPAM)
+		if err != nil {
+			return err
+		}
+		for i, r := range ranges {
+			gwAddr, err := rangeEffectiveGateway(conf, r)
+			if err != nil {
+				return err
+			}
+			if gwAddr.IsValid() && r.Subnet.Addr().Is6() != gwAddr.Is6() {
+				return fmt.Errorf("ipam range %d subnet %s and effective gateway %s address family mismatch", i, r.Subnet, gwAddr)
+			}
+		}
+		return nil
 	}
 	return nil
 }
@@ -321,20 +356,24 @@ func effectiveGateway(conf *NetConf, podAddr netip.Addr) (netip.Addr, error) {
 	addr := podAddr.Unmap()
 	if len(conf.IPAM.Ranges) == 1 {
 		for _, r := range conf.IPAM.Ranges[0] {
-			if r.Gateway == "" || r.Subnet == "" {
+			if r.Subnet == "" {
 				continue
 			}
 			pfx, err := netip.ParsePrefix(r.Subnet)
 			if err != nil {
 				continue
 			}
-			pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()).Masked()
+			pfx = normalizePrefix(pfx).Masked()
 			if pfx.Contains(addr) {
-				gw, err := netip.ParseAddr(r.Gateway)
-				if err != nil {
-					return netip.Addr{}, fmt.Errorf("invalid range gateway %q: %w", r.Gateway, err)
+				if r.Gateway != "" {
+					gw, err := netip.ParseAddr(r.Gateway)
+					if err != nil {
+						return netip.Addr{}, fmt.Errorf("invalid range gateway %q: %w", r.Gateway, err)
+					}
+					return gw.Unmap(), nil
 				}
-				return gw.Unmap(), nil
+				// Stop at the first containing range to match AllocateIP order.
+				break
 			}
 		}
 	}
@@ -402,13 +441,13 @@ func dispatchAdd(conf *NetConf, args CmdArgs, stdout io.Writer, backend Backend)
 	if err := validateCleanAbsPath("CNI_NETNS", args.Netns); err != nil {
 		return &CNIError{CNIVersion: conf.CNIVersion, Code: 4, Msg: err.Error()}
 	}
-	podIP, err := backend.AllocateIP(conf, args)
+	podIP, preExisting, err := backend.AllocateIP(conf, args)
 	if err != nil {
 		return &CNIError{CNIVersion: conf.CNIVersion, Code: 100, Msg: fmt.Sprintf("ipam allocate: %v", err)}
 	}
 	wired := false
 	attached := false
-	retainIPOnRollback := false
+	retainIPOnRollback := preExisting
 	hostIf := HostIfName(conf.Name, args.ContainerID, args.IfName)
 	success := false
 	defer func() {
@@ -418,17 +457,30 @@ func dispatchAdd(conf *NetConf, args CmdArgs, stdout io.Writer, backend Backend)
 		if attached {
 			_ = backend.DetachDataplane(conf, hostIf)
 		}
-		if wired {
+		if wired && !preExisting {
 			if err := backend.TeardownPod(conf, args); err != nil {
 				// Retain IPAM ownership while teardown fails so another pod
 				// cannot reuse an address whose link may still be present.
 				return
 			}
-		} else if retainIPOnRollback {
+		}
+		if retainIPOnRollback {
 			return
 		}
 		_ = backend.ReleaseIP(conf, args)
 	}()
+
+	installed := installedPodPrefix(podIP)
+	gwAddr, err := effectiveGateway(conf, installed.Addr())
+	if err != nil {
+		return &CNIError{CNIVersion: conf.CNIVersion, Code: 7, Msg: err.Error()}
+	}
+	if installed.Addr().Is6() != gwAddr.Is6() {
+		return &CNIError{CNIVersion: conf.CNIVersion, Code: 7, Msg: fmt.Sprintf("pod IP %s and gateway %s address family mismatch", installed.Addr(), gwAddr)}
+	}
+	if installed.Addr() == gwAddr {
+		return &CNIError{CNIVersion: conf.CNIVersion, Code: 7, Msg: fmt.Sprintf("pod IP %s conflicts with configured gateway %s", installed.Addr(), gwAddr)}
+	}
 
 	wire, err := backend.WirePod(conf, args, podIP)
 	if err != nil {
@@ -446,11 +498,6 @@ func dispatchAdd(conf *NetConf, args CmdArgs, stdout io.Writer, backend Backend)
 	}
 	attached = true
 
-	installed := installedPodPrefix(podIP)
-	gwAddr, err := effectiveGateway(conf, installed.Addr())
-	if err != nil {
-		return &CNIError{CNIVersion: conf.CNIVersion, Code: 7, Msg: err.Error()}
-	}
 	podIdx := 1
 	ipCfg := CNIIPConfig{
 		Interface: &podIdx,
@@ -613,7 +660,7 @@ func resolveExpectedStateFromPrevResult(conf *NetConf, args CmdArgs, prev *CNIRe
 	if err != nil {
 		return expectedPodState{}, fmt.Errorf("parse prevResult address %q: %w", matched.Address, err)
 	}
-	pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits())
+	pfx = normalizePrefix(pfx)
 
 	var gw netip.Addr
 	if matched.Gateway != "" {

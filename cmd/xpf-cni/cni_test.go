@@ -28,6 +28,7 @@ type fakeCNIBackend struct {
 	wired        map[string]PodWireResult
 	attached     map[string]netip.Prefix
 	ipamBackend  *LinuxBackend
+	failWireErr  error
 	failAttach   bool
 	failTeardown bool
 	nextOctet    byte
@@ -44,24 +45,28 @@ func newFakeCNIBackend() *fakeCNIBackend {
 	}
 }
 
-func (f *fakeCNIBackend) AllocateIP(conf *NetConf, args CmdArgs) (netip.Prefix, error) {
+func (f *fakeCNIBackend) AllocateIP(conf *NetConf, args CmdArgs) (netip.Prefix, bool, error) {
 	key := HostIfName(conf.Name, args.ContainerID, args.IfName)
 	if f.ipamBackend != nil {
-		pfx, err := f.ipamBackend.AllocateIP(conf, args)
+		pfx, preExisting, err := f.ipamBackend.AllocateIP(conf, args)
 		if err == nil {
 			f.allocs[key] = pfx
 		}
-		return pfx, err
+		return pfx, preExisting, err
 	}
 	if f.fixedPrefix.IsValid() {
+		_, preExisting := f.allocs[key]
 		f.allocs[key] = f.fixedPrefix
-		return f.fixedPrefix, nil
+		return f.fixedPrefix, preExisting, nil
+	}
+	if existing, ok := f.allocs[key]; ok {
+		return existing, true, nil
 	}
 	ip := netip.AddrFrom4([4]byte{10, 42, 0, f.nextOctet})
 	f.nextOctet++
 	pfx := netip.PrefixFrom(ip, 24)
 	f.allocs[key] = pfx
-	return pfx, nil
+	return pfx, false, nil
 }
 
 func (f *fakeCNIBackend) ReleaseIP(conf *NetConf, args CmdArgs) error {
@@ -75,6 +80,9 @@ func (f *fakeCNIBackend) ReleaseIP(conf *NetConf, args CmdArgs) error {
 }
 
 func (f *fakeCNIBackend) WirePod(conf *NetConf, args CmdArgs, podIP netip.Prefix) (PodWireResult, error) {
+	if f.failWireErr != nil {
+		return PodWireResult{}, f.failWireErr
+	}
 	hostIf := HostIfName(conf.Name, args.ContainerID, args.IfName)
 	w := PodWireResult{
 		HostIfName: hostIf,
@@ -241,22 +249,22 @@ func TestLinuxBackendFileIPAMBroadcastExclusionAndCorruptStateFailClosed(t *test
 			DataDir: dir,
 		},
 	}
-	p1, err := b.AllocateIP(conf, CmdArgs{ContainerID: "pod-1", IfName: "eth0"})
+	p1, _, err := b.AllocateIP(conf, CmdArgs{ContainerID: "pod-1", IfName: "eth0"})
 	if err != nil || p1 != netip.MustParsePrefix("10.88.0.2/30") {
 		t.Fatalf("expected 10.88.0.2/30, got %v err=%v", p1, err)
 	}
 	// Second pod must exhaust rather than allocating broadcast 10.88.0.3!
-	if p2, err := b.AllocateIP(conf, CmdArgs{ContainerID: "pod-2", IfName: "eth0"}); err == nil {
+	if p2, _, err := b.AllocateIP(conf, CmdArgs{ContainerID: "pod-2", IfName: "eth0"}); err == nil {
 		t.Fatalf("expected subnet exhausted (broadcast .3 excluded), got %s", p2)
 	}
 	if err := b.ReleaseIP(conf, CmdArgs{ContainerID: "pod-1", IfName: "eth0"}); err != nil {
 		t.Fatalf("ReleaseIP: %v", err)
 	}
 	// Corrupt IPAM state file must fail closed rather than wiping state.
-	if err := os.WriteFile(filepath.Join(dir, "tiny-net.json"), []byte("{corrupt"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, ipamStateFilename("tiny-net")), []byte("{corrupt"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.AllocateIP(conf, CmdArgs{ContainerID: "pod-3", IfName: "eth0"}); err == nil {
+	if _, _, err := b.AllocateIP(conf, CmdArgs{ContainerID: "pod-3", IfName: "eth0"}); err == nil {
 		t.Fatalf("expected corrupt IPAM state to fail closed")
 	}
 }
@@ -471,6 +479,59 @@ func TestCNIFailedTeardownRetainsIPUntilRetrySucceeds19671(t *testing.T) {
 			t.Fatalf("expected pod-reuse to receive freed 10.91.0.2/32, got %s", res.IPs[0].Address)
 		}
 	})
+
+	t.Run("wirepod_errHostLinkRetained_and_duplicate_add_preserve_lease", func(t *testing.T) {
+		dir := t.TempDir()
+		fb := newFakeCNIBackend()
+		fb.ipamBackend = NewLinuxBackend()
+		confJSON := `{
+			"cniVersion": "1.0.0",
+			"name": "dup-add-net",
+			"type": "xpf-cni",
+			"mode": "veth",
+			"gateway": "169.254.1.1",
+			"ipam": {"type": "host-local", "subnet": "10.92.0.0/29", "dataDir": "` + dir + `"}
+		}`
+		// 1. WirePod returning errHostLinkRetained must preserve newly allocated lease.
+		fb.failWireErr = errors.Join(errors.New("configureHostVeth failed"), errHostLinkRetained)
+		stuckArgs := CmdArgs{Command: "ADD", ContainerID: "pod-wire-stuck", Netns: "/var/run/netns/pws", IfName: "eth0"}
+		if err := Dispatch(stuckArgs, strings.NewReader(confJSON), &bytes.Buffer{}, fb); err == nil {
+			t.Fatalf("expected ADD error when WirePod returns errHostLinkRetained")
+		}
+		fb.failWireErr = nil
+		var out bytes.Buffer
+		liveArgs := CmdArgs{Command: "ADD", ContainerID: "pod-live", Netns: "/var/run/netns/pl", IfName: "eth0"}
+		if err := Dispatch(liveArgs, strings.NewReader(confJSON), &out, fb); err != nil {
+			t.Fatalf("ADD pod-live: %v", err)
+		}
+		var liveRes CNIResult
+		if err := json.Unmarshal(out.Bytes(), &liveRes); err != nil {
+			t.Fatal(err)
+		}
+		if liveRes.IPs[0].Address != "10.92.0.3/32" {
+			t.Fatalf("expected pod-live to receive 10.92.0.3/32 (preserving 10.92.0.2), got %s", liveRes.IPs[0].Address)
+		}
+
+		// 2. Duplicate/retried ADD for pod-live that fails (e.g. EEXIST or attach
+		// error) must NOT release pod-live's pre-existing 10.92.0.3 lease.
+		fb.failWireErr = errors.New("create veth: file exists")
+		if err := Dispatch(liveArgs, strings.NewReader(confJSON), &bytes.Buffer{}, fb); err == nil {
+			t.Fatalf("expected duplicate ADD to fail when WirePod fails")
+		}
+		fb.failWireErr = nil
+		out.Reset()
+		nextArgs := CmdArgs{Command: "ADD", ContainerID: "pod-next", Netns: "/var/run/netns/pn", IfName: "eth0"}
+		if err := Dispatch(nextArgs, strings.NewReader(confJSON), &out, fb); err != nil {
+			t.Fatalf("ADD pod-next: %v", err)
+		}
+		var nextRes CNIResult
+		if err := json.Unmarshal(out.Bytes(), &nextRes); err != nil {
+			t.Fatal(err)
+		}
+		if nextRes.IPs[0].Address != "10.92.0.4/32" {
+			t.Fatalf("duplicate ADD wiped pod-live's lease: pod-next got %s, want 10.92.0.4/32", nextRes.IPs[0].Address)
+		}
+	})
 }
 
 func TestCNIMultiAttachmentIndependentIdentityAndLifecycle19672(t *testing.T) {
@@ -581,11 +642,11 @@ func TestCNIMultiAttachmentIndependentIdentityAndLifecycle19672(t *testing.T) {
 		}
 		a0 := CmdArgs{ContainerID: "sandbox-multi", IfName: "eth0"}
 		a1 := CmdArgs{ContainerID: "sandbox-multi", IfName: "eth1"}
-		p0, err := b.AllocateIP(conf, a0)
+		p0, _, err := b.AllocateIP(conf, a0)
 		if err != nil {
 			t.Fatalf("AllocateIP eth0: %v", err)
 		}
-		p1, err := b.AllocateIP(conf, a1)
+		p1, _, err := b.AllocateIP(conf, a1)
 		if err != nil {
 			t.Fatalf("AllocateIP eth1: %v", err)
 		}
@@ -596,12 +657,17 @@ func TestCNIMultiAttachmentIndependentIdentityAndLifecycle19672(t *testing.T) {
 			t.Fatalf("ReleaseIP eth1: %v", err)
 		}
 		// eth0 lease must still be preserved (next pod must NOT get p0!).
-		pOther, err := b.AllocateIP(conf, CmdArgs{ContainerID: "other-pod", IfName: "eth0"})
+		pOther, _, err := b.AllocateIP(conf, CmdArgs{ContainerID: "other-pod", IfName: "eth0"})
 		if err != nil {
 			t.Fatalf("AllocateIP other-pod: %v", err)
 		}
 		if pOther.Addr() == p0.Addr() {
 			t.Fatalf("releasing eth1 freed eth0's IP %s", p0.Addr())
+		}
+		// Distinct network names that sanitize identically ("net.a" vs "net_a")
+		// must map to distinct IPAM state files.
+		if ipamStateFilename("net.a") == ipamStateFilename("net_a") {
+			t.Fatalf("state filename collision for net.a vs net_a: %q", ipamStateFilename("net.a"))
 		}
 	})
 }
@@ -695,6 +761,14 @@ func TestCNIIPAMMultiRangeFallbackAndUnsupportedShapeRejection19673(t *testing.T
 				name: "range_gateway_family_mismatch",
 				json: `{"cniVersion":"1.0.0","name":"n","type":"xpf-cni","ipam":{"type":"host-local","ranges":[[{"subnet":"10.1.0.0/24","gateway":"fe80::1"}]]}}`,
 			},
+			{
+				name: "memif_subnet_gateway_family_mismatch",
+				json: `{"cniVersion":"1.0.0","name":"n","type":"xpf-cni","mode":"memif","gateway":"169.254.1.1","ipam":{"type":"host-local","subnet":"fd00:1::/64"}}`,
+			},
+			{
+				name: "static_ip_gateway_family_mismatch",
+				json: `{"cniVersion":"1.0.0","name":"n","type":"xpf-cni","mode":"memif","gateway":"169.254.1.1","ipam":{"type":"static","address":"fd00:1::10/64"}}`,
+			},
 		}
 		for _, tc := range badConfigs {
 			t.Run(tc.name, func(t *testing.T) {
@@ -702,6 +776,32 @@ func TestCNIIPAMMultiRangeFallbackAndUnsupportedShapeRejection19673(t *testing.T
 					t.Fatalf("LoadNetConf(%s) unexpectedly accepted invalid/unsupported IPAM shape", tc.name)
 				}
 			})
+		}
+	})
+
+	t.Run("overlapping_ranges_and_ipv4_mapped_v6_normalization", func(t *testing.T) {
+		// Range 0 has no per-range gateway and overlaps range 1 (which has a gateway);
+		// effectiveGateway must stop at range 0 and use top-level conf.Gateway.
+		conf := &NetConf{
+			CNIVersion: "1.0.0",
+			Name:       "overlap-net",
+			Gateway:    "169.254.1.1",
+			IPAM: IPAMConfig{
+				Type: "host-local",
+				Ranges: [][]IPAMRange{{
+					{Subnet: "10.88.0.0/24"},
+					{Subnet: "10.88.0.0/16", Gateway: "10.88.0.99"},
+				}},
+			},
+		}
+		gw, err := effectiveGateway(conf, netip.MustParseAddr("10.88.0.10"))
+		if err != nil || gw != netip.MustParseAddr("169.254.1.1") {
+			t.Fatalf("expected top-level gw 169.254.1.1 for first containing range, got %v err=%v", gw, err)
+		}
+		// IPv4-mapped IPv6 prefix ::ffff:10.42.0.0/120 must normalize cleanly to 10.42.0.0/24.
+		norm := normalizePrefix(netip.MustParsePrefix("::ffff:10.42.0.0/120"))
+		if norm != netip.MustParsePrefix("10.42.0.0/24") {
+			t.Fatalf("normalizePrefix failed on IPv4-mapped IPv6 prefix: got %v", norm)
 		}
 	})
 }
@@ -760,8 +860,10 @@ func TestDaemonSetInstallCNIResolvesPerNodePodCIDR19674(t *testing.T) {
 
 	nodeCIDRs := map[string]string{
 		"node-a":       `{"metadata":{"name":"node-a"},"spec":{"podCIDR":"10.42.1.0/24"}}`,
-		"node-b":       `{"metadata":{"name":"node-b"},"spec":{"podCIDRs":["10.42.2.0/24"]}}`,
+		"node-b":       `{"metadata":{"name":"node-b"},"spec":{"podCIDR":"","podCIDRs":["10.42.2.0/24"]}}`,
 		"node-missing": `{"metadata":{"name":"node-missing"},"spec":{}}`,
+		"node-bad-v4":  `{"metadata":{"name":"node-bad-v4"},"spec":{"podCIDR":"999.999.999.999/99"}}`,
+		"node-bad-v6":  `{"metadata":{"name":"node-bad-v6"},"spec":{"podCIDR":"deadbeef/999"}}`,
 	}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer test-sa-token" {
@@ -818,13 +920,15 @@ func TestDaemonSetInstallCNIResolvesPerNodePodCIDR19674(t *testing.T) {
 		return filepath.Join(confDst, "10-xpf.conflist"), nil
 	}
 
-	// Missing node podCIDR must fail closed and never install a shared conflist.
-	missingConf, err := runInstall("node-missing")
-	if err == nil {
-		t.Fatalf("install-cni succeeded despite missing spec.podCIDR on node-missing")
-	}
-	if _, statErr := os.Stat(missingConf); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("expected no conflist written when podCIDR is missing, stat err=%v", statErr)
+	// Missing or invalid node podCIDR must fail closed and never install a conflist.
+	for _, badNode := range []string{"node-missing", "node-bad-v4", "node-bad-v6"} {
+		badConf, err := runInstall(badNode)
+		if err == nil {
+			t.Fatalf("install-cni succeeded despite invalid/missing spec.podCIDR on %s", badNode)
+		}
+		if _, statErr := os.Stat(badConf); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected no conflist written for %s, stat err=%v", badNode, statErr)
+		}
 	}
 
 	// Two nodes with distinct podCIDRs must render valid conflists that yield
@@ -861,7 +965,7 @@ func TestDaemonSetInstallCNIResolvesPerNodePodCIDR19674(t *testing.T) {
 			t.Fatalf("LoadNetConf rendered plugin: %v", err)
 		}
 		conf.IPAM.DataDir = t.TempDir()
-		ip, err := NewLinuxBackend().AllocateIP(conf, CmdArgs{ContainerID: "first-pod", IfName: "eth0"})
+		ip, _, err := NewLinuxBackend().AllocateIP(conf, CmdArgs{ContainerID: "first-pod", IfName: "eth0"})
 		if err != nil {
 			t.Fatalf("AllocateIP from rendered conflist: %v", err)
 		}
@@ -926,7 +1030,7 @@ func TestCNIIPAMExcludesConfiguredGatewayAndRejectsStaticConflict19675(t *testin
 			Gateway:    "10.88.0.2",
 			IPAM:       IPAMConfig{Type: "host-local", Subnet: "10.88.0.0/30", DataDir: t.TempDir()},
 		}
-		if p, err := b.AllocateIP(conf, CmdArgs{ContainerID: "pod-1", IfName: "eth0"}); err == nil {
+		if p, _, err := b.AllocateIP(conf, CmdArgs{ContainerID: "pod-1", IfName: "eth0"}); err == nil {
 			t.Fatalf("expected /30 with .2 gateway to exhaust without handing out .2 or .3, got %s", p)
 		}
 	})
@@ -940,14 +1044,14 @@ func TestCNIIPAMExcludesConfiguredGatewayAndRejectsStaticConflict19675(t *testin
 			Gateway:    "fd00:42::2",
 			IPAM:       IPAMConfig{Type: "host-local", Subnet: "fd00:42::/126", DataDir: t.TempDir()},
 		}
-		p1, err := b.AllocateIP(conf, CmdArgs{ContainerID: "pod-v6-1", IfName: "eth0"})
+		p1, _, err := b.AllocateIP(conf, CmdArgs{ContainerID: "pod-v6-1", IfName: "eth0"})
 		if err != nil {
 			t.Fatalf("AllocateIP IPv6: %v", err)
 		}
 		if p1.Addr() != netip.MustParseAddr("fd00:42::3") {
 			t.Fatalf("expected fd00:42::3 (skipping gw fd00:42::2), got %s", p1)
 		}
-		if p2, err := b.AllocateIP(conf, CmdArgs{ContainerID: "pod-v6-2", IfName: "eth0"}); err == nil {
+		if p2, _, err := b.AllocateIP(conf, CmdArgs{ContainerID: "pod-v6-2", IfName: "eth0"}); err == nil {
 			t.Fatalf("expected /126 exhaustion after ::3, got %s", p2)
 		}
 	})
@@ -968,7 +1072,7 @@ func TestCNIIPAMExcludesConfiguredGatewayAndRejectsStaticConflict19675(t *testin
 				}},
 			},
 		}
-		p1, err := b.AllocateIP(conf, CmdArgs{ContainerID: "pod-1", IfName: "eth0"})
+		p1, _, err := b.AllocateIP(conf, CmdArgs{ContainerID: "pod-1", IfName: "eth0"})
 		if err != nil {
 			t.Fatalf("AllocateIP: %v", err)
 		}
@@ -997,7 +1101,7 @@ func TestCNIIPAMExcludesConfiguredGatewayAndRejectsStaticConflict19675(t *testin
 				Gateway:    tc.gw,
 				IPAM:       IPAMConfig{Type: "static", StaticIP: tc.ip},
 			}
-			if _, err := b.AllocateIP(conf, CmdArgs{ContainerID: "p", IfName: "eth0"}); err == nil {
+			if _, _, err := b.AllocateIP(conf, CmdArgs{ContainerID: "p", IfName: "eth0"}); err == nil {
 				t.Fatalf("AllocateIP must reject static ip %s conflicting with gateway %s", tc.ip, tc.gw)
 			}
 			if _, err := b.WirePod(conf, CmdArgs{ContainerID: "p", IfName: "eth0", Netns: "/nonexistent"}, netip.MustParsePrefix(tc.ip)); err == nil || !strings.Contains(err.Error(), "conflicts with configured gateway") {
@@ -1137,16 +1241,33 @@ func TestCNICheckValidatesPrevResultAddressAndRoutes19676(t *testing.T) {
 	})
 
 	t.Run("real_netns_checkpod_ipv4_and_ipv6", func(t *testing.T) {
-		if os.Geteuid() != 0 {
-			t.Skip("real netns CHECK test requires root/CAP_NET_ADMIN")
+		// Always isolate into a private user+net namespace via `unshare -Urn`
+		// so unprivileged `go test` runs the real kernel netns checks without
+		// skipping and privileged runs never mutate the host netns.
+		if os.Getenv("XPF_CNI_IN_NETNS") == "" {
+			self, err := os.Executable()
+			if err != nil {
+				t.Fatalf("os.Executable: %v", err)
+			}
+			cmd := exec.Command("unshare", "-Urn", self,
+				"-test.run", "^TestCNICheckValidatesPrevResultAddressAndRoutes19676/real_netns_checkpod_ipv4_and_ipv6$",
+				"-test.v",
+			)
+			cmd.Env = append(os.Environ(), "XPF_CNI_IN_NETNS=1")
+			out, err := cmd.CombinedOutput()
+			t.Logf("unshare -Urn output:\n%s", out)
+			if err != nil {
+				t.Fatalf("netns re-exec failed: %v", err)
+			}
+			return
 		}
 		for _, tc := range []struct {
 			name    string
-			allocIP netip.Prefix
+			subnet  string
 			gateway string
 		}{
-			{"ipv4", netip.MustParsePrefix("10.203.0.10/24"), "169.254.1.1"},
-			{"ipv6", netip.MustParsePrefix("fd00:203::10/64"), "fe80::1"},
+			{"ipv4", "10.203.0.0/24", "169.254.1.1"},
+			{"ipv6", "fd00:203::/64", "fe80::1"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				runtime.LockOSThread()
@@ -1163,7 +1284,7 @@ func TestCNICheckValidatesPrevResultAddressAndRoutes19676(t *testing.T) {
 
 				podNS, err := netns.New()
 				if err != nil {
-					t.Skipf("cannot create netns: %v", err)
+					t.Fatalf("netns.New inside isolated unshare -Urn: %v", err)
 				}
 				// netns.New switches the current thread into podNS; immediately return to origNS.
 				if err := netns.Set(origNS); err != nil {
@@ -1174,36 +1295,69 @@ func TestCNICheckValidatesPrevResultAddressAndRoutes19676(t *testing.T) {
 
 				nsPath := fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), int(podNS))
 				b := NewLinuxBackend()
-				b.DefaultIPAMDir = t.TempDir()
-				installed := installedPodPrefix(tc.allocIP)
+				ipamDir := t.TempDir()
+				b.DefaultIPAMDir = ipamDir
 				gwAddr := netip.MustParseAddr(tc.gateway)
-				podIdx := 1
+				args := CmdArgs{ContainerID: "cid-" + tc.name, Netns: nsPath, IfName: "eth0"}
 				conf := &NetConf{
 					CNIVersion: "1.0.0",
 					Name:       "nschk-" + tc.name,
 					Mode:       "veth",
 					Gateway:    tc.gateway,
 					MTU:        1500,
-					PrevResult: &CNIResult{
-						CNIVersion: "1.0.0",
-						Interfaces: []CNIInterface{
-							{Name: HostIfName("nschk-"+tc.name, "cid-"+tc.name, "eth0")},
-							{Name: "eth0", Sandbox: nsPath},
-						},
-						IPs:    []CNIIPConfig{{Interface: &podIdx, Address: installed.String(), Gateway: tc.gateway}},
-						Routes: installedPodRoutes(installed.Addr(), gwAddr),
+					IPAM: IPAMConfig{
+						Type:    "host-local",
+						Subnet:  tc.subnet,
+						DataDir: ipamDir,
 					},
 				}
-				args := CmdArgs{ContainerID: "cid-" + tc.name, Netns: nsPath, IfName: "eth0"}
+				allocIP, _, err := b.AllocateIP(conf, args)
+				if err != nil {
+					t.Fatalf("AllocateIP: %v", err)
+				}
+				installed := installedPodPrefix(allocIP)
+				hostIf := HostIfName(conf.Name, args.ContainerID, args.IfName)
+				podIdx := 1
+				prevRes := &CNIResult{
+					CNIVersion: "1.0.0",
+					Interfaces: []CNIInterface{
+						{Name: hostIf},
+						{Name: "eth0", Sandbox: nsPath},
+					},
+					IPs:    []CNIIPConfig{{Interface: &podIdx, Address: installed.String(), Gateway: tc.gateway}},
+					Routes: installedPodRoutes(installed.Addr(), gwAddr),
+				}
+				conf.PrevResult = prevRes
 
-				if _, err := b.WirePod(conf, args, tc.allocIP); err != nil {
+				if _, err := b.WirePod(conf, args, allocIP); err != nil {
 					t.Fatalf("WirePod: %v", err)
 				}
 				defer func() { _ = b.TeardownPod(conf, args) }()
 
-				// 1. Intact pod interface passes CHECK.
+				// 1. Intact pod interface passes CHECK both with prevResult and
+				// with prevResult == nil (exercising b.lookupLease).
 				if err := b.CheckPod(conf, args); err != nil {
-					t.Fatalf("CheckPod failed on intact %s pod: %v", tc.name, err)
+					t.Fatalf("CheckPod(prevResult) failed on intact %s pod: %v", tc.name, err)
+				}
+				conf.PrevResult = nil
+				if err := b.CheckPod(conf, args); err != nil {
+					t.Fatalf("CheckPod(lease fallback) failed on intact %s pod: %v", tc.name, err)
+				}
+				conf.PrevResult = prevRes
+
+				// 2. Host veth brought DOWN -> CHECK must fail; bring back UP -> passes.
+				hl, err := netlink.LinkByName(hostIf)
+				if err != nil {
+					t.Fatalf("LinkByName host veth %q: %v", hostIf, err)
+				}
+				if err := netlink.LinkSetDown(hl); err != nil {
+					t.Fatalf("LinkSetDown host veth: %v", err)
+				}
+				if err := b.CheckPod(conf, args); err == nil {
+					t.Fatalf("CheckPod passed while host veth %q was DOWN (%s)", hostIf, tc.name)
+				}
+				if err := netlink.LinkSetUp(hl); err != nil {
+					t.Fatalf("LinkSetUp host veth: %v", err)
 				}
 
 				inPodNS := func(fn func(pl netlink.Link) error) {
@@ -1221,7 +1375,7 @@ func TestCNICheckValidatesPrevResultAddressAndRoutes19676(t *testing.T) {
 					}
 				}
 
-				// 2. Remove default route (interface stays UP) -> CHECK must fail.
+				// 3. Remove default route (interface stays UP) -> CHECK must fail.
 				inPodNS(func(pl netlink.Link) error {
 					_, defR := podLinkNetlinkRoutes(pl.Attrs().Index, gwAddr)
 					return netlink.RouteDel(defR)
@@ -1234,7 +1388,7 @@ func TestCNICheckValidatesPrevResultAddressAndRoutes19676(t *testing.T) {
 					return netlink.RouteAdd(defR)
 				})
 
-				// 3. Remove on-link gateway route (interface stays UP) -> CHECK must fail.
+				// 4. Remove on-link gateway route (interface stays UP) -> CHECK must fail.
 				inPodNS(func(pl netlink.Link) error {
 					gwR, defR := podLinkNetlinkRoutes(pl.Attrs().Index, gwAddr)
 					_ = netlink.RouteDel(defR)
@@ -1251,16 +1405,16 @@ func TestCNICheckValidatesPrevResultAddressAndRoutes19676(t *testing.T) {
 					return netlink.RouteAdd(defR)
 				})
 
-				// 4. Remove pod IP address (interface stays UP) -> CHECK must fail.
+				// 5. Remove pod IP address (interface stays UP) -> CHECK must fail.
 				inPodNS(func(pl netlink.Link) error {
-					return netlink.AddrDel(pl, podLinkNetlinkAddr(tc.allocIP))
+					return netlink.AddrDel(pl, podLinkNetlinkAddr(allocIP))
 				})
 				if err := b.CheckPod(conf, args); err == nil {
 					t.Fatalf("CheckPod passed after removing pod IP address (%s)", tc.name)
 				}
 				// Restore address & routes -> CHECK must pass again.
 				inPodNS(func(pl netlink.Link) error {
-					if err := netlink.AddrAdd(pl, podLinkNetlinkAddr(tc.allocIP)); err != nil {
+					if err := netlink.AddrAdd(pl, podLinkNetlinkAddr(allocIP)); err != nil {
 						return err
 					}
 					gwR, defR := podLinkNetlinkRoutes(pl.Attrs().Index, gwAddr)
@@ -1274,6 +1428,14 @@ func TestCNICheckValidatesPrevResultAddressAndRoutes19676(t *testing.T) {
 				})
 				if err := b.CheckPod(conf, args); err != nil {
 					t.Fatalf("CheckPod failed after restoring %s pod state: %v", tc.name, err)
+				}
+
+				// 6. Drop IPAM lease from state file -> CHECK must fail even with prevResult.
+				if err := b.ReleaseIP(conf, args); err != nil {
+					t.Fatalf("ReleaseIP: %v", err)
+				}
+				if err := b.CheckPod(conf, args); err == nil {
+					t.Fatalf("CheckPod passed after IPAM lease was dropped (%s)", tc.name)
 				}
 			})
 		}
