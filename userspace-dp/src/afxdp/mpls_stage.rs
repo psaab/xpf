@@ -86,7 +86,9 @@ pub(in crate::afxdp) fn stage_mpls_ingress(
         logical_ingress_ifindex,
         &forwarding.mpls,
         &mut pooled,
-        |nh: &MplsNexthop| resolve_live_mpls_path_mac(nh, batch_ha, now_secs, dynamic_neighbors),
+        |nh: &MplsNexthop| {
+            resolve_live_mpls_path_mac(nh, forwarding, batch_ha, now_secs, dynamic_neighbors)
+        },
     );
 
     match outcome {
@@ -148,10 +150,13 @@ pub(in crate::afxdp) fn stage_mpls_ingress(
     }
 }
 
-/// Checks HA active RG and resolves live neighbor MAC for one WCMP candidate.
+/// Checks HA active RG, egress operational link availability (#19667), and
+/// resolves authoritative live neighbor MAC for one WCMP candidate against
+/// `forwarding.neighbors` and `dynamic_neighbors` (#19666), allocation-free.
 #[inline]
 fn resolve_live_mpls_path_mac(
     nh: &MplsNexthop,
+    forwarding: &ForwardingState,
     batch_ha: &BatchHaTable<'_>,
     now_secs: u64,
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
@@ -159,14 +164,20 @@ fn resolve_live_mpls_path_mac(
     if nh.redundancy_group > 0 && !batch_ha.is_forwarding_active(nh.redundancy_group, now_secs) {
         return None;
     }
+    if let Some(ip) = nh.next_hop_ip {
+        return crate::afxdp::forwarding::lookup_neighbor_entry(
+            forwarding,
+            Some(dynamic_neighbors),
+            nh.egress_ifindex,
+            ip,
+        )
+        .map(|entry| entry.mac)
+        .filter(|&mac| is_valid_unicast_mac(mac));
+    }
     if is_valid_unicast_mac(nh.dst_mac) {
         return Some(nh.dst_mac);
     }
-    let ip = nh.next_hop_ip?;
-    dynamic_neighbors
-        .get(&(nh.egress_ifindex, ip))
-        .map(|entry| entry.mac)
-        .filter(|&mac| is_valid_unicast_mac(mac))
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -718,6 +729,130 @@ mod mpls_stage_tests {
             mpls_imposition_overhead_for_frame(&pkt_g[..frame_len], meta, &decision, &forwarding),
             4,
             "native VRF interface (domain 7, install_table_domain=0) must match VRF domain 7"
+        );
+    }
+
+    #[test]
+    fn mpls_live_neighbor_replacement_and_withdrawal_without_lfib_rebuild_19666() {
+        use crate::afxdp::forwarding_build::build_forwarding_state;
+        use crate::mpls::MplsLabelWord;
+        use crate::mpls::lfib::MplsDropReason;
+        use crate::protocol::{
+            ConfigSnapshot, InterfaceSnapshot, MplsConfigSnapshot, MplsLabelRouteSnapshot,
+            NeighborSnapshot,
+        };
+        use std::collections::BTreeMap;
+
+        let mac_a = [0x02, 0xaa, 0x00, 0x00, 0x00, 0x01];
+        let mac_b = [0x02, 0xbb, 0x00, 0x00, 0x00, 0x02];
+        let nh_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+
+        let snap = ConfigSnapshot {
+            interfaces: vec![
+                InterfaceSnapshot {
+                    name: "ge-0/0/0.0".into(),
+                    linux_name: "ge-0-0-0".into(),
+                    ifindex: 10,
+                    hardware_addr: "02:00:00:00:00:0a".into(),
+                    mtu: 1500,
+                    family_mpls: true,
+                    ..Default::default()
+                },
+                InterfaceSnapshot {
+                    name: "ge-0/0/1.0".into(),
+                    linux_name: "ge-0-0-1".into(),
+                    ifindex: 11,
+                    hardware_addr: "02:00:00:00:00:0b".into(),
+                    mtu: 1500,
+                    family_mpls: true,
+                    ..Default::default()
+                },
+            ],
+            neighbors: vec![NeighborSnapshot {
+                ifindex: 11,
+                ip: "10.0.0.2".into(),
+                mac: "02:aa:00:00:00:01".into(),
+                state: "permanent".into(),
+                ..Default::default()
+            }],
+            mpls: Some(MplsConfigSnapshot {
+                enabled_interfaces: vec!["ge-0/0/0.0".into(), "ge-0/0/1.0".into()],
+                label_routes: vec![MplsLabelRouteSnapshot {
+                    in_label: 100,
+                    action: "swap".into(),
+                    out_labels: vec![200],
+                    next_hops: vec!["10.0.0.2".into()],
+                    egress_interfaces: vec!["ge-0/0/1.0".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let mut forwarding = build_forwarding_state(&snap);
+        let original_lfib = Arc::clone(&forwarding.mpls);
+        let dynamic = Arc::new(ShardedNeighborMap::new());
+        dynamic.insert_permanent((11, nh_ip), NeighborEntry { mac: mac_a });
+        let ha_state: BTreeMap<i32, HAGroupRuntime> = BTreeMap::new();
+        let batch_ha = BatchHaTable::from_map(&ha_state);
+
+        // Build a minimal labeled IPv4 packet for label 100.
+        let mut pkt = vec![0u8; 14 + 4 + 20];
+        pkt[0..6].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x0a]);
+        pkt[6..12].copy_from_slice(&[0x02, 0x99, 0x00, 0x00, 0x00, 0x01]);
+        pkt[12..14].copy_from_slice(&0x8847u16.to_be_bytes());
+        let word = MplsLabelWord {
+            label: 100,
+            tc: 0,
+            bos: true,
+            ttl: 64,
+        };
+        pkt[14..18].copy_from_slice(&word.encode());
+        pkt[18] = 0x45;
+        pkt[20..22].copy_from_slice(&20u16.to_be_bytes());
+        pkt[26] = 64;
+
+        let mut out = vec![0u8; 128];
+        // 1. Initial forwarding uses MAC A.
+        match process_mpls_ingress(&pkt, 10, &forwarding.mpls, &mut out, |nh| {
+            resolve_live_mpls_path_mac(nh, &forwarding, &batch_ha, 10, &dynamic)
+        }) {
+            MplsIngressOutcome::Transmit { .. } => assert_eq!(&out[0..6], &mac_a),
+            other => panic!("initial MPLS swap must transmit with MAC A, got {other:?}"),
+        }
+
+        // 2. Incremental neighbor replacement (A -> B) WITHOUT rebuilding LFIB Arc.
+        forwarding
+            .neighbors
+            .insert((11, nh_ip), NeighborEntry { mac: mac_b });
+        dynamic.insert_permanent((11, nh_ip), NeighborEntry { mac: mac_b });
+        assert!(
+            Arc::ptr_eq(&forwarding.mpls, &original_lfib),
+            "LFIB Arc must not be rebuilt to observe incremental neighbor MAC replacement"
+        );
+        match process_mpls_ingress(&pkt, 10, &forwarding.mpls, &mut out, |nh| {
+            resolve_live_mpls_path_mac(nh, &forwarding, &batch_ha, 10, &dynamic)
+        }) {
+            MplsIngressOutcome::Transmit { .. } => {
+                assert_eq!(&out[0..6], &mac_b, "MPLS must immediately switch to MAC B");
+            }
+            other => panic!("replaced neighbor must transmit with MAC B, got {other:?}"),
+        }
+
+        // 3. Incremental withdrawal of a non-permanent neighbor WITHOUT rebuilding LFIB Arc
+        //    must stop selecting the path (Drop(NoNeighbor)), never falling back to copied MAC A.
+        let dynamic_withdrawn = Arc::new(ShardedNeighborMap::new());
+        dynamic_withdrawn.insert((11, nh_ip), NeighborEntry { mac: mac_b });
+        forwarding.neighbors.remove(&(11, nh_ip));
+        dynamic_withdrawn.remove(&(11, nh_ip));
+        assert!(Arc::ptr_eq(&forwarding.mpls, &original_lfib));
+        assert_eq!(
+            process_mpls_ingress(&pkt, 10, &forwarding.mpls, &mut out, |nh| {
+                resolve_live_mpls_path_mac(nh, &forwarding, &batch_ha, 10, &dynamic_withdrawn)
+            }),
+            MplsIngressOutcome::Drop(MplsDropReason::NoNeighbor),
+            "withdrawn neighbor must not fall back to stale copied dst_mac"
         );
     }
 }

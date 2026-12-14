@@ -422,26 +422,64 @@ impl MplsLfib {
         Some(&paths[0])
     }
 
-    /// Weighted ECMP/WCMP nexthop selection filtered by a live predicate (e.g.
-    /// active HA redundancy group and resolved non-zero neighbor MAC), zero allocations.
+    /// Stack-buffered, zero-allocation weighted ECMP/WCMP nexthop selection that
+    /// resolves each candidate path at most ONCE per packet (#19666/#19667),
+    /// eliminating redundant live neighbor lookups and selection-to-MAC TOCTOU races.
     #[inline]
-    pub(crate) fn select_nexthop_where<'a, F>(
+    pub(crate) fn select_nexthop_resolved<'a, F>(
         paths: &'a [MplsNexthop],
         flow_hash: u32,
-        mut predicate: F,
-    ) -> Option<&'a MplsNexthop>
+        mut resolve: F,
+    ) -> Option<(&'a MplsNexthop, [u8; 6])>
     where
-        F: FnMut(&MplsNexthop) -> bool,
+        F: FnMut(&MplsNexthop) -> Option<[u8; 6]>,
     {
         if paths.is_empty() {
             return None;
         }
+        if paths.len() == 1 {
+            let path = &paths[0];
+            return resolve(path).map(|mac| (path, mac));
+        }
+        const INLINE_CAP: usize = 32;
+        if paths.len() <= INLINE_CAP {
+            let mut resolved_idx = [0usize; INLINE_CAP];
+            let mut resolved_mac = [[0u8; 6]; INLINE_CAP];
+            let mut resolved_weight = [0u32; INLINE_CAP];
+            let mut count = 0usize;
+            let mut eligible_weight = 0u32;
+            for (idx, path) in paths.iter().enumerate() {
+                if let Some(mac) = resolve(path) {
+                    let w = u32::from(path.weight.max(1));
+                    resolved_idx[count] = idx;
+                    resolved_mac[count] = mac;
+                    resolved_weight[count] = w;
+                    count += 1;
+                    eligible_weight = eligible_weight.saturating_add(w);
+                }
+            }
+            if count == 0 || eligible_weight == 0 {
+                return None;
+            }
+            if count == 1 || eligible_weight <= 1 {
+                return Some((&paths[resolved_idx[0]], resolved_mac[0]));
+            }
+            let target = flow_hash % eligible_weight;
+            let mut acc = 0u32;
+            for i in 0..count {
+                acc = acc.saturating_add(resolved_weight[i]);
+                if target < acc {
+                    return Some((&paths[resolved_idx[i]], resolved_mac[i]));
+                }
+            }
+            return Some((&paths[resolved_idx[0]], resolved_mac[0]));
+        }
         let mut eligible_weight = 0u32;
-        let mut first_eligible = None;
+        let mut first_eligible: Option<(&'a MplsNexthop, [u8; 6])> = None;
         for path in paths {
-            if predicate(path) {
+            if let Some(mac) = resolve(path) {
                 if first_eligible.is_none() {
-                    first_eligible = Some(path);
+                    first_eligible = Some((path, mac));
                 }
                 eligible_weight = eligible_weight.saturating_add(u32::from(path.weight.max(1)));
             }
@@ -455,12 +493,12 @@ impl MplsLfib {
         let target = flow_hash % eligible_weight;
         let mut acc = 0u32;
         for path in paths {
-            if !predicate(path) {
+            let Some(mac) = resolve(path) else {
                 continue;
-            }
-            acc += u32::from(path.weight.max(1));
+            };
+            acc = acc.saturating_add(u32::from(path.weight.max(1)));
             if target < acc {
-                return Some(path);
+                return Some((path, mac));
             }
         }
         first_eligible

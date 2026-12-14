@@ -512,13 +512,12 @@ where
     F: Fn(&MplsNexthop) -> Option<[u8; 6]>,
 {
     let flow_hash = mpls_flow_hash(frame, hdr.l2_len);
-    let Some(path) = MplsLfib::select_nexthop_where(paths, flow_hash, |p| {
-        is_valid_unicast_mac(p.src_mac) && resolve_path(p).is_some()
+    let Some((path, dst_mac)) = MplsLfib::select_nexthop_resolved(paths, flow_hash, |p| {
+        if !is_valid_unicast_mac(p.src_mac) {
+            return None;
+        }
+        resolve_path(p)
     }) else {
-        lfib.stats.no_neighbor_drops.inc();
-        return MplsIngressOutcome::Drop(MplsDropReason::NoNeighbor);
-    };
-    let Some(dst_mac) = resolve_path(path) else {
         lfib.stats.no_neighbor_drops.inc();
         return MplsIngressOutcome::Drop(MplsDropReason::NoNeighbor);
     };
@@ -616,13 +615,12 @@ where
     F: Fn(&MplsNexthop) -> Option<[u8; 6]>,
 {
     let flow_hash = mpls_flow_hash(frame, hdr.l2_len);
-    let Some(path) = MplsLfib::select_nexthop_where(paths, flow_hash, |p| {
-        is_valid_unicast_mac(p.src_mac) && resolve_path(p).is_some()
+    let Some((path, dst_mac)) = MplsLfib::select_nexthop_resolved(paths, flow_hash, |p| {
+        if !is_valid_unicast_mac(p.src_mac) {
+            return None;
+        }
+        resolve_path(p)
     }) else {
-        lfib.stats.no_neighbor_drops.inc();
-        return MplsIngressOutcome::Drop(MplsDropReason::NoNeighbor);
-    };
-    let Some(dst_mac) = resolve_path(path) else {
         lfib.stats.no_neighbor_drops.inc();
         return MplsIngressOutcome::Drop(MplsDropReason::NoNeighbor);
     };
