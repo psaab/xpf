@@ -286,13 +286,9 @@ failure.
     - **Repair:** run `sudo ip link set mlx0 vf <id> vlan 0` on the host,
       plus `incus config set <remote>:<vm> volatile.wan-vf.last_state.vf.vlan=0`
       so that the restore on stop writes 0.
-    - **Not durable:** VF allocation is not pinned, so a different VF can
-      bring the fault back. This out-of-band repair is the sanctioned
-      exception to the plan's "never set VF VLAN by hand" rule until #18582
-      makes WAN VFs clear their VLAN on start. Two durable options are
-      `vlan: "0"` on the device, which 7.0.1 accepts, or upgrading incus to
-      7.6.0 or later.
-      <!-- Expires-when: #18582 closed -->
+    - **Fixed (`#18582`, commit `9ba6bf66a7`):** WAN VF devices now set
+      `vlan: "0"` with a host VLAN preflight so stale port VLANs are cleared
+      automatically on VM start; manual VF VLAN edits are no longer needed.
 
 ## Reading results
 
