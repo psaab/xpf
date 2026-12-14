@@ -246,6 +246,7 @@ func (m *Manager) RegisterAgent(name string, ttlSeconds int) error {
 
 	m.mu.Lock()
 	a := m.agents[name]
+	reconcileExpired := false
 	if a == nil {
 		if len(m.agents) >= MaxAgents {
 			m.mu.Unlock()
@@ -253,10 +254,24 @@ func (m *Manager) RegisterAgent(name string, ttlSeconds int) error {
 		}
 		a = &agentEntry{backends: make(map[string][]agentBackendSpec)}
 		m.agents[name] = a
+	} else if !a.deadline.IsZero() && now.After(a.deadline) {
+		// Treat registration after lease expiry (before the background sweep)
+		// as a fresh agent incarnation: discard stale backend overlays and
+		// reconcile affected VIPs back to live agents or static seeds (#19721).
+		reconcileExpired = len(a.backends) > 0
+		a = &agentEntry{backends: make(map[string][]agentBackendSpec)}
+		m.agents[name] = a
+		if reconcileExpired {
+			m.syncPending = true
+		}
 	}
 	a.ttl = time.Duration(ttlSeconds) * time.Second
 	a.deadline = now.Add(a.ttl)
 	m.mu.Unlock()
+
+	if reconcileExpired {
+		return m.syncProgram(false)
+	}
 	return nil
 }
 

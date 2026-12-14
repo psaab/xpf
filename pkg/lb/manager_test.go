@@ -664,6 +664,83 @@ func TestManagerVIPFamilyChangePrunesIncompatibleOverlay19720(t *testing.T) {
 	}
 }
 
+func TestManagerRegisterBetweenExpiryAndSweepDiscardsStaleOverlay19721(t *testing.T) {
+	newSeeded := func() (*Manager, *time.Time, *[]Program) {
+		now := time.Date(2026, 12, 14, 21, 0, 0, 0, time.UTC)
+		var pushes []Program
+		mgr := New(func(p Program) error {
+			pushes = append(pushes, p)
+			return nil
+		}, nil)
+		mgr.nowFn = func() time.Time { return now }
+		if err := mgr.SetConfig(testLBConfig()); err != nil {
+			t.Fatalf("SetConfig: %v", err)
+		}
+		if err := mgr.RegisterAgent("hc-1", 10); err != nil {
+			t.Fatalf("RegisterAgent: %v", err)
+		}
+		if err := mgr.SyncBackends("hc-1", "web", []BackendInput{
+			{Address: "10.0.1.77", Weight: 100},
+		}); err != nil {
+			t.Fatalf("SyncBackends: %v", err)
+		}
+		return mgr, &now, &pushes
+	}
+
+	// Case A: Agent re-registers AFTER lease deadline (t+11s) but BEFORE sweep runs.
+	mgrBefore, nowBefore, pushesBefore := newSeeded()
+	// Live keepalive before expiry (t+5s) must retain overlay and not push.
+	*nowBefore = nowBefore.Add(5 * time.Second)
+	if err := mgrBefore.RegisterAgent("hc-1", 10); err != nil {
+		t.Fatalf("live RegisterAgent keepalive: %v", err)
+	}
+	if len(*pushesBefore) != 2 {
+		t.Fatalf("live keepalive must not push, got %d pushes", len(*pushesBefore))
+	}
+	if got := findVIP(t, mgrBefore.State(), "web").Source; got != "health-agent" {
+		t.Fatalf("live keepalive must preserve overlay, got source=%q", got)
+	}
+
+	// Now advance past the refreshed deadline (t+16s > t+15s) WITHOUT running ExpireAt.
+	*nowBefore = nowBefore.Add(11 * time.Second)
+	if err := mgrBefore.RegisterAgent("hc-1", 30); err != nil {
+		t.Fatalf("post-expiry RegisterAgent before sweep: %v", err)
+	}
+
+	// Case B: Identical flow where ExpireAt sweeps BEFORE re-registration.
+	mgrAfter, nowAfter, pushesAfter := newSeeded()
+	*nowAfter = nowAfter.Add(11 * time.Second)
+	if n := mgrAfter.ExpireAt(*nowAfter); n != 1 {
+		t.Fatalf("expected 1 expired agent on sweep, got %d", n)
+	}
+	if err := mgrAfter.RegisterAgent("hc-1", 30); err != nil {
+		t.Fatalf("post-sweep RegisterAgent: %v", err)
+	}
+
+	// Effective program, pushed program, State(), and Agents() must be identical.
+	dBefore := programDigest(mgrBefore.EffectiveProgram())
+	dAfter := programDigest(mgrAfter.EffectiveProgram())
+	if dBefore != dAfter {
+		t.Fatalf("re-register before sweep diverged from post-sweep:\nbefore=%s\nafter =%s", dBefore, dAfter)
+	}
+	if len(*pushesBefore) != 3 || len(*pushesAfter) != 3 {
+		t.Fatalf("expected fallback push in both cases (3 pushes), got before=%d after=%d",
+			len(*pushesBefore), len(*pushesAfter))
+	}
+	if programDigest((*pushesBefore)[2]) != programDigest((*pushesAfter)[2]) {
+		t.Fatalf("pushed fallback programs differed")
+	}
+
+	webBefore := findVIP(t, mgrBefore.State(), "web")
+	if webBefore.Source != "static-seed" || len(webBefore.Backends) != 2 {
+		t.Fatalf("expected fallback to 2 static seeds after expired re-register, got %+v", webBefore)
+	}
+	agentsBefore := mgrBefore.Agents()
+	if len(agentsBefore) != 1 || agentsBefore[0].VIPs != 0 || agentsBefore[0].Backends != 0 || agentsBefore[0].TTLSeconds != 30 {
+		t.Fatalf("expected clean new agent incarnation with 0 stale backends, got %+v", agentsBefore)
+	}
+}
+
 func findVIP(t *testing.T, st StateSnapshot, name string) VIPState {
 	t.Helper()
 	for _, v := range st.VIPs {
