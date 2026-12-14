@@ -934,3 +934,173 @@ fn l2_access_port_untagged_ingress_and_egress_with_trunk_peer_19658() {
         }
     }
 }
+
+#[test]
+fn l2_static_mac_replacement_in_full_shard_retries_after_sweep_19659() {
+    use super::build::build_l2_state;
+    use crate::protocol::{
+        BridgeDomainSnapshot, BridgeMemberSnapshot, BridgeStaticMacSnapshot, ConfigSnapshot,
+    };
+    let runtime = SharedL2Runtime::new();
+    let mut base_snap = ConfigSnapshot::default();
+    base_snap.bridge_domains.push(BridgeDomainSnapshot {
+        name: "bd-full".to_string(),
+        vlan_ids: vec![10],
+        members: vec![BridgeMemberSnapshot {
+            name: "ge-0/0/1.0".to_string(),
+            ifindex: 10,
+            bind_ifindex: 10,
+            vlan_id: 0,
+            mtu: 1500,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let init_state = build_l2_state(&base_snap, &runtime);
+    let bd_id = init_state.domains[0].bd_id;
+
+    // Collect L2_FIB_SHARD_MAX_LOAD + 1 distinct unicast MACs that map to shard 0.
+    let target_shard = 0usize;
+    let need = fib::L2_FIB_SHARD_MAX_LOAD + 1;
+    let mut shard_macs: Vec<[u8; 6]> = Vec::with_capacity(need);
+    let mut seq: u32 = 1;
+    while shard_macs.len() < need {
+        let mac = [
+            0x02,
+            0x55,
+            ((seq >> 24) & 0xff) as u8,
+            ((seq >> 16) & 0xff) as u8,
+            ((seq >> 8) & 0xff) as u8,
+            (seq & 0xff) as u8,
+        ];
+        if runtime.fib.shard_index_for(bd_id, mac) == target_shard {
+            shard_macs.push(mac);
+        }
+        seq += 1;
+    }
+    let fmt_mac = |m: [u8; 6]| {
+        format!(
+            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            m[0], m[1], m[2], m[3], m[4], m[5]
+        )
+    };
+
+    // Fill shard 0 to exact L2_FIB_SHARD_MAX_LOAD (384) static entries.
+    let mut snap1 = base_snap.clone();
+    snap1.bridge_domains[0].static_macs = shard_macs[..fib::L2_FIB_SHARD_MAX_LOAD]
+        .iter()
+        .map(|&m| BridgeStaticMacSnapshot {
+            mac: fmt_mac(m),
+            interface: "ge-0/0/1.0".to_string(),
+            vlan_id: 10,
+        })
+        .collect();
+    let state1 = build_l2_state(&snap1, &runtime);
+    runtime.reconcile_state(&state1, 1_000);
+    assert_eq!(runtime.fib.len(), fib::L2_FIB_SHARD_MAX_LOAD);
+    assert_eq!(runtime.stats.learn_full.load(Ordering::Relaxed), 0);
+
+    // Replace the last static MAC with a distinct same-shard MAC while shard 0 is full.
+    let removed_mac = shard_macs[fib::L2_FIB_SHARD_MAX_LOAD - 1];
+    let added_mac = shard_macs[fib::L2_FIB_SHARD_MAX_LOAD];
+    let mut snap2 = base_snap;
+    snap2.bridge_domains[0].static_macs = shard_macs[..fib::L2_FIB_SHARD_MAX_LOAD - 1]
+        .iter()
+        .chain(std::iter::once(&added_mac))
+        .map(|&m| BridgeStaticMacSnapshot {
+            mac: fmt_mac(m),
+            interface: "ge-0/0/1.0".to_string(),
+            vlan_id: 10,
+        })
+        .collect();
+    let state2 = build_l2_state(&snap2, &runtime);
+    runtime.reconcile_state(&state2, 2_000);
+
+    assert!(
+        runtime.fib.lookup(bd_id, removed_mac).is_none(),
+        "stale replaced static MAC must be swept"
+    );
+    assert!(
+        runtime.fib.lookup(bd_id, added_mac).is_some(),
+        "replacement static MAC in full shard must be installed after sweep"
+    );
+    for &kept in &shard_macs[..fib::L2_FIB_SHARD_MAX_LOAD - 1] {
+        assert!(
+            runtime.fib.lookup(bd_id, kept).is_some(),
+            "unchanged static MAC must remain installed"
+        );
+    }
+    assert_eq!(runtime.fib.len(), fib::L2_FIB_SHARD_MAX_LOAD);
+    assert_eq!(
+        runtime.stats.learn_full.load(Ordering::Relaxed),
+        0,
+        "full-shard replacement that fits after sweep must not count learn_full"
+    );
+
+    // Also verify atomic per-shard sweep+retry evicts a dynamic entry so a high-priority
+    // static MAC never loses to dynamic MACs, and counts learn_full when full of active statics.
+    let dyn_mac = shard_macs[fib::L2_FIB_SHARD_MAX_LOAD - 1]; // currently absent after sweep
+    let mut extra_macs: Vec<[u8; 6]> = Vec::new();
+    while extra_macs.len() < 2 {
+        let mac = [
+            0x02,
+            0x55,
+            ((seq >> 24) & 0xff) as u8,
+            ((seq >> 16) & 0xff) as u8,
+            ((seq >> 8) & 0xff) as u8,
+            (seq & 0xff) as u8,
+        ];
+        if runtime.fib.shard_index_for(bd_id, mac) == target_shard {
+            extra_macs.push(mac);
+        }
+        seq += 1;
+    }
+    // Delete one static to make room for a dynamic learn, filling shard 0 with 383 statics + 1 dynamic.
+    assert!(runtime.fib.delete(bd_id, added_mac));
+    let ep_local = L2Endpoint::LocalPort {
+        ifindex: 10,
+        bind_ifindex: 10,
+        vlan_id: 0,
+        redundancy_group: 0,
+        split_horizon_group: 0,
+    };
+    let _ = runtime.fib.learn(bd_id, dyn_mac, ep_local, 2_500);
+    assert_eq!(runtime.fib.len(), fib::L2_FIB_SHARD_MAX_LOAD);
+
+    // Reconcile 384 active statics (replacing nothing stale, shard full because of dyn_mac):
+    // atomic sweep+retry evicts dyn_mac so the configured static MAC succeeds!
+    let mut snap3 = snap2.clone();
+    snap3.bridge_domains[0].static_macs = shard_macs[..fib::L2_FIB_SHARD_MAX_LOAD - 1]
+        .iter()
+        .chain(std::iter::once(&extra_macs[0]))
+        .map(|&m| BridgeStaticMacSnapshot {
+            mac: fmt_mac(m),
+            interface: "ge-0/0/1.0".to_string(),
+            vlan_id: 10,
+        })
+        .collect();
+    let state3 = build_l2_state(&snap3, &runtime);
+    runtime.reconcile_state(&state3, 3_000);
+    assert!(
+        runtime.fib.lookup(bd_id, extra_macs[0]).is_some(),
+        "configured static MAC must evict dynamic entry in full shard"
+    );
+    assert_eq!(runtime.stats.learn_full.load(Ordering::Relaxed), 0);
+
+    // Adding a 385th active static to the same full-of-statics shard must increment learn_full.
+    let mut snap4 = snap3;
+    snap4.bridge_domains[0]
+        .static_macs
+        .push(BridgeStaticMacSnapshot {
+            mac: fmt_mac(extra_macs[1]),
+            interface: "ge-0/0/1.0".to_string(),
+            vlan_id: 10,
+        });
+    let state4 = build_l2_state(&snap4, &runtime);
+    runtime.reconcile_state(&state4, 4_000);
+    assert_eq!(
+        runtime.stats.learn_full.load(Ordering::Relaxed),
+        1,
+        "overflowing a shard full of active statics must increment learn_full"
+    );
+}

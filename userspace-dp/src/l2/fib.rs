@@ -413,6 +413,32 @@ impl L2FibShard {
         false
     }
 
+    /// Evict the oldest dynamic (non-static) entry in this shard so high-priority
+    /// BVI or configured static MAC upserts never lose to dynamic entries (#19659).
+    fn evict_one_dynamic(&mut self, limits: &FxHashMap<u16, Arc<DomainLimitsEntry>>) -> bool {
+        let mut victim: Option<(usize, u64)> = None;
+        for (i, slot) in self.slots.iter().enumerate() {
+            if slot.key == 0 || slot.is_static {
+                continue;
+            }
+            if victim.is_none_or(|(_, oldest_ns)| slot.last_seen_ns < oldest_ns) {
+                victim = Some((i, slot.last_seen_ns));
+            }
+        }
+        let Some((idx, _)) = victim else {
+            return false;
+        };
+        let (bd_id, was_static) = self.delete_at(idx);
+        if let Some(lim) = limits.get(&bd_id) {
+            if was_static {
+                lim.dec_static();
+            } else {
+                lim.dec_dynamic();
+            }
+        }
+        true
+    }
+
     /// Tombstone-free backward-shift deletion (keeps probe chains unbroken).
     /// Returns `(removed_bd_id, was_static)` so caller updates per-BD counters.
     fn delete_at(&mut self, mut i: usize) -> (u16, bool) {
@@ -527,6 +553,18 @@ impl Default for ShardedL2Fib {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// One capacity-rejected static/BVI/EVPN upsert deferred until the stale-static
+/// sweep holds the owning shard's write lock (#19659).
+pub(crate) struct DeferredStaticUpsert {
+    pub(crate) bd_id: u16,
+    pub(crate) mac: [u8; 6],
+    pub(crate) endpoint: L2Endpoint,
+    /// True for BVI and configured static MACs: allowed to evict a dynamic MAC
+    /// if the shard is still full after sweeping stale static entries, and
+    /// counted as a failure if the shard is full of active static entries.
+    pub(crate) high_priority: bool,
 }
 
 impl ShardedL2Fib {
@@ -698,6 +736,57 @@ impl ShardedL2Fib {
         removed
     }
 
+    /// Atomically sweep stale static entries and retry deferred static/BVI/EVPN
+    /// upserts within the **same** per-shard write lock so concurrent `learn()`
+    /// calls cannot steal newly freed slots (#19659).
+    /// Returns `(stale_removed, high_priority_failures)`.
+    pub(crate) fn sweep_stale_static_and_retry_deferred(
+        &self,
+        active_epoch: u64,
+        now_ns: u64,
+        deferred: &[DeferredStaticUpsert],
+    ) -> (usize, usize) {
+        if deferred.is_empty() {
+            return (self.sweep_stale_static_entries(active_epoch), 0);
+        }
+        let mut per_shard: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+        for (idx, item) in deferred.iter().enumerate() {
+            if item.bd_id == 0 {
+                continue;
+            }
+            let _ = self.ensure_domain_entry(item.bd_id);
+            let key = pack_l2_key(item.bd_id, item.mac);
+            let shard_idx = shard_for_key(key, self.hash_seed);
+            per_shard.entry(shard_idx).or_default().push(idx);
+        }
+
+        let limits_map = self.limits.load();
+        let mut removed = 0usize;
+        let mut high_priority_failures = 0usize;
+        for (shard_idx, shard) in self.shards.iter().enumerate() {
+            let mut guard = shard.lock.write().unwrap_or_else(|e| e.into_inner());
+            removed += guard.delete_where(&limits_map, |s| {
+                s.is_static && s.static_epoch != active_epoch
+            });
+            let Some(indices) = per_shard.get(&shard_idx) else {
+                continue;
+            };
+            for &idx in indices {
+                let item = &deferred[idx];
+                let key = pack_l2_key(item.bd_id, item.mac);
+                let lim = limits_map.get(&item.bd_id).map(|e| e.as_ref());
+                let mut ok = guard.insert_static(key, item.endpoint, now_ns, active_epoch, lim);
+                if !ok && item.high_priority && guard.evict_one_dynamic(&limits_map) {
+                    ok = guard.insert_static(key, item.endpoint, now_ns, active_epoch, lim);
+                }
+                if !ok && item.high_priority {
+                    high_priority_failures += 1;
+                }
+            }
+        }
+        (removed, high_priority_failures)
+    }
+
     /// Remove a single MAC entry (static or dynamic).
     pub(crate) fn delete(&self, bd_id: u16, mac: [u8; 6]) -> bool {
         if bd_id == 0 {
@@ -787,6 +876,11 @@ impl ShardedL2Fib {
             total += guard.count;
         }
         total
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shard_index_for(&self, bd_id: u16, mac: [u8; 6]) -> usize {
+        shard_for_key(pack_l2_key(bd_id, mac), self.hash_seed)
     }
 
     /// Count live entries (dynamic + static) in one bridge domain in O(1).

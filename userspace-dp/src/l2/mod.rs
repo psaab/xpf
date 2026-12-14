@@ -648,9 +648,15 @@ impl SharedL2Runtime {
     /// in a single epoch mark-and-sweep pass (zero disappearance window, #19575/#19576).
     /// Precedence: BVI > configured static MAC > EVPN Type-2 remote MAC (EVPN is inserted
     /// first so configured static MACs and BVI MACs always win).
+    /// Entries rejected on pass 1 solely because a shard was full while stale static
+    /// entries still occupied slots are retried immediately after the sweep (#19659).
     pub(crate) fn reconcile_static_and_evpn_macs(&self, state: &L2State, now_ns: u64) {
         let live_evpn = self.evpn_domains.load();
         let epoch = self.fib.next_static_epoch();
+        let mut deferred_evpn: Vec<(u16, [u8; 6], L2Endpoint)> = Vec::new();
+        let mut deferred_static: Vec<(u16, [u8; 6], L2Endpoint)> = Vec::new();
+        let mut deferred_bvi: Vec<(u16, [u8; 6], L2Endpoint)> = Vec::new();
+
         for bd in &state.domains {
             self.fib
                 .set_domain_limits(bd.bd_id, bd.mac_table_size, bd.mac_aging_ns);
@@ -662,18 +668,18 @@ impl SharedL2Runtime {
                     .map(|dom| dom.remote_macs.as_slice())
                     .unwrap_or_else(|| vx.snapshot_evpn_macs.as_slice());
                 for &(mac, vtep_ip) in evpn_macs {
-                    let _ = self.fib.insert_static_with_epoch(
-                        bd.bd_id,
-                        mac,
-                        L2Endpoint::RemoteVtep {
-                            vni: vx.vni,
-                            vtep_ip,
-                            split_horizon_group: vxlan::VXLAN_SPLIT_HORIZON_GROUP,
-                            redundancy_group: vx.underlay_rg,
-                        },
-                        now_ns,
-                        epoch,
-                    );
+                    let ep = L2Endpoint::RemoteVtep {
+                        vni: vx.vni,
+                        vtep_ip,
+                        split_horizon_group: vxlan::VXLAN_SPLIT_HORIZON_GROUP,
+                        redundancy_group: vx.underlay_rg,
+                    };
+                    if !self
+                        .fib
+                        .insert_static_with_epoch(bd.bd_id, mac, ep, now_ns, epoch)
+                    {
+                        deferred_evpn.push((bd.bd_id, mac, ep));
+                    }
                 }
             }
             for sm in &bd.static_macs {
@@ -681,22 +687,77 @@ impl SharedL2Runtime {
                     .fib
                     .insert_static_with_epoch(bd.bd_id, sm.mac, sm.endpoint, now_ns, epoch)
                 {
-                    self.stats.learn_full.fetch_add(1, Ordering::Relaxed);
+                    deferred_static.push((bd.bd_id, sm.mac, sm.endpoint));
                 }
             }
             if let Some(bvi) = &bd.bvi {
-                let _ = self.fib.insert_static_with_epoch(
-                    bd.bd_id,
-                    bvi.mac,
-                    L2Endpoint::Bvi {
-                        irb_ifindex: bvi.irb_ifindex,
-                    },
-                    now_ns,
-                    epoch,
-                );
+                let ep = L2Endpoint::Bvi {
+                    irb_ifindex: bvi.irb_ifindex,
+                };
+                if !self
+                    .fib
+                    .insert_static_with_epoch(bd.bd_id, bvi.mac, ep, now_ns, epoch)
+                {
+                    deferred_bvi.push((bd.bd_id, bvi.mac, ep));
+                }
             }
         }
-        let _ = self.fib.sweep_stale_static_entries(epoch);
+        if deferred_bvi.is_empty() && deferred_static.is_empty() && deferred_evpn.is_empty() {
+            let _ = self.fib.sweep_stale_static_entries(epoch);
+            return;
+        }
+        let mut bvi_keys: FxHashSet<(u16, [u8; 6])> = FxHashSet::default();
+        let mut static_keys: FxHashSet<(u16, [u8; 6])> = FxHashSet::default();
+        for bd in &state.domains {
+            if let Some(bvi) = &bd.bvi {
+                bvi_keys.insert((bd.bd_id, bvi.mac));
+            }
+            if !deferred_evpn.is_empty() {
+                for sm in &bd.static_macs {
+                    static_keys.insert((bd.bd_id, sm.mac));
+                }
+            }
+        }
+        let mut ordered =
+            Vec::with_capacity(deferred_bvi.len() + deferred_static.len() + deferred_evpn.len());
+        for (bd_id, mac, endpoint) in deferred_bvi {
+            ordered.push(fib::DeferredStaticUpsert {
+                bd_id,
+                mac,
+                endpoint,
+                high_priority: true,
+            });
+        }
+        for (bd_id, mac, endpoint) in deferred_static {
+            if bvi_keys.contains(&(bd_id, mac)) {
+                continue;
+            }
+            ordered.push(fib::DeferredStaticUpsert {
+                bd_id,
+                mac,
+                endpoint,
+                high_priority: true,
+            });
+        }
+        for (bd_id, mac, endpoint) in deferred_evpn {
+            if bvi_keys.contains(&(bd_id, mac)) || static_keys.contains(&(bd_id, mac)) {
+                continue;
+            }
+            ordered.push(fib::DeferredStaticUpsert {
+                bd_id,
+                mac,
+                endpoint,
+                high_priority: false,
+            });
+        }
+        let (_, failures) = self
+            .fib
+            .sweep_stale_static_and_retry_deferred(epoch, now_ns, &ordered);
+        if failures > 0 {
+            self.stats
+                .learn_full
+                .fetch_add(failures as u64, Ordering::Relaxed);
+        }
     }
 
     /// Apply a live `sync_evpn_fdb` push from the control plane and reconcile Type-2 MACs (#19576).
