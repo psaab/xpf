@@ -1643,6 +1643,14 @@ fn pps_burst_packets_above_u32_max_rejected_without_clamping_19644() {
                     action: "accept".into(),
                     ..Default::default()
                 },
+                FirewallTermSnapshot {
+                    name: "over-5g-zero-rate".into(),
+                    destination_ports: vec!["1005".into()],
+                    protocols: vec!["tcp".into()],
+                    policer: "pol-5g-zero-rate".into(),
+                    action: "accept".into(),
+                    ..Default::default()
+                },
             ],
             ..Default::default()
         }],
@@ -1674,6 +1682,12 @@ fn pps_burst_packets_above_u32_max_rejected_without_clamping_19644() {
             PolicerSnapshot {
                 name: "pol-5g-meter".into(),
                 pps_limit: 1000,
+                burst_packets: 5_000_000_000,
+                ..Default::default()
+            },
+            PolicerSnapshot {
+                name: "pol-5g-zero-rate".into(),
+                pps_limit: 0,
                 burst_packets: 5_000_000_000,
                 ..Default::default()
             },
@@ -1710,6 +1724,7 @@ fn pps_burst_packets_above_u32_max_rejected_without_clamping_19644() {
         (1002u16, "u32::MAX + 1"),
         (1003u16, "5g discard"),
         (1004u16, "5g meter-only"),
+        (1005u16, "5g zero-rate"),
     ] {
         let r = evaluate_lo0_filter_counted(
             &state,

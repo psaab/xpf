@@ -73,8 +73,11 @@ pub(super) fn build_single_rate_policer_state(
         ThreeColorTreatments::default()
     };
     // #19585/#19644: per-packet (PPS) policer mode; fail closed above u32::MAX burst
-    // instead of silently shrinking the packed u32 token bucket.
+    // (even when pps_limit == 0) instead of silently shrinking or skipping metering.
     if has_pps {
+        if snap.burst_packets > u32::MAX as u64 {
+            return Some(ThreeColorPolicerState::fail_closed(true));
+        }
         if snap.pps_limit == 0 || snap.burst_packets == 0 {
             return None;
         }

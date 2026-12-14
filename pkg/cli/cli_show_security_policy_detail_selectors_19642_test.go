@@ -78,6 +78,9 @@ func TestCLIShowPoliciesDetailRendersNewSelectors19642(t *testing.T) {
 		if next := strings.Index(rest, "Policy: "); next >= 0 {
 			rest = rest[:next]
 		}
+		if next := strings.Index(rest, "\nGlobal policies:"); next >= 0 {
+			rest = rest[:next]
+		}
 		// Strip sequence number line so two rules differing only in a selector
 		// have identical bodies if and only if that selector was omitted.
 		var lines []string
